@@ -1,0 +1,17 @@
+name: PR Compliance & Triage Assistant
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+      - reopened
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-assistant:
+    uses: UniOHOS/.github/.github/workflows/reusable-pr-assistant.yml@main
