@@ -1,12 +1,15 @@
 # Copyright (C) 2023 Huawei Device Co., Ltd.
 # Licensed under the Apache License, Version 2.0 (the "License");
-# Track 5: Full-Blood US 6GHz 320MHz EHT + MT6639 Dual-RF DBDC SAP/STA Coexist (ap0)
+# Mod06 MT6639 Wi-Fi 7 native CN full tri-band (2.4G 1-13 + 5G 36-177 + 6G 320MHz) + dynamic PS + wlan1 SAP coexist
+# Deploy target (MUST sync both paths identically):
+#   - system_b:/system/etc/param/wifi.para
+#   - vendor_b:/etc/param/wifi.para
 
 ohos.boot.odm.conn.schiptype=mt6639
 const.wifi.country_code.conf=0
-const.wifi.country_code.runmode=factory
-const.wifi.country_code.factory=US
-persist.wifi.country_code.dynamic_update=US
+const.wifi.country_code.runmode=normal
+const.wifi.country_code.factory=CN
+persist.wifi.country_code.dynamic_update=CN
 const.wifi.wifi7_supported=true
 const.wifi.6ghz_supported=true
 const.wifi.triband_supported=true
@@ -15,12 +18,12 @@ const.wifi.support_sapcoexist=true
 const.wifi.softap_supported=true
 const.wifi.p2p_supported=true
 wifi.interface=wlan0
-wifi.ap.interface=ap0
-const.wifi.ap_iface_name=ap0
-persist.wifi.6ghz.cam_mode=1
+wifi.ap.interface=wlan1
+const.wifi.ap_iface_name=wlan1
+persist.wifi.6ghz.cam_mode=0
 persist.wifi.is_connect_from_user=-1
-const.wifi.wifi_first_dns=8.8.8.8
+const.wifi.wifi_first_dns=223.5.5.5
 const.wifi.wifi_second_dns=180.76.76.76
 const.wifi.update_connect_time_record_interval=1800000
-const.wifi.sta_connected_scan_interval=120
+const.wifi.sta_connected_scan_interval=300
 const.wifi.scan_interval_normal=120

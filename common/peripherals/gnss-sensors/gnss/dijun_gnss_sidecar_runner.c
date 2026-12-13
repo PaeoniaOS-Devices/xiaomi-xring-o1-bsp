@@ -39,7 +39,7 @@
 
 #include "dijun_mtk_mnl_proto.h"
 
-#define RUNNER_BUILD_ID          "w43-p1-gnss-sidecar-20261126"
+#define RUNNER_BUILD_ID          "w49g-t1-gnss-sidecar-20261130"
 #define RUNNER_DEFAULT_SOCK      DIJUN_GNSS_DEFAULT_SIDECAR_SOCK
 #define RUNNER_DEFAULT_GNSSD     "/vendor/bin/gnss_daemon"
 #define RUNNER_DEFAULT_AGNSS     "/vendor/bin/agnss_proxy"
@@ -479,15 +479,28 @@ static int create_ctrl_stream_socket(const char *ctrl_dir, const char *sock_name
     return fd;
 }
 
+static const char *resolve_active_gnss_dev_rel(const RunnerCfg *cfg)
+{
+    static const char *const kOrder[4] = {
+        "wwanD0GCCI0",
+        "wwanD0GNSS",
+        "gps2scp",
+        "stpgps",
+    };
+    for (size_t i = 0; i < 4U; ++i) {
+        if (file_exists_at(cfg->dev_dir, kOrder[i])) {
+            return kOrder[i];
+        }
+    }
+    return NULL;
+}
+
 static int child_dev_gate_ready(const RunnerCfg *cfg, const ManagedChild *ch)
 {
     if (cfg->ignore_dev_gate) return 1;
     if (ch->is_gnssd) {
-        /* Launch gnss_daemon if ANY T800/MT6639 GNSS transport node exists */
-        return file_exists_at(cfg->dev_dir, "wwanD0GCCI0") ||
-               file_exists_at(cfg->dev_dir, "wwanD0GNSS") ||
-               file_exists_at(cfg->dev_dir, "gps2scp") ||
-               file_exists_at(cfg->dev_dir, "stpgps");
+        /* Launch gnss_daemon if ANY T800/MT6639 GNSS transport node exists (wwanD0GCCI0 primary) */
+        return resolve_active_gnss_dev_rel(cfg) != NULL ? 1 : 0;
     }
     if (ch->gate_dev_rel && !file_exists_at(cfg->dev_dir, ch->gate_dev_rel)) {
         return 0;
@@ -546,6 +559,14 @@ static void maybe_spawn_child(const RunnerCfg *cfg, ManagedChild *ch, uint64_t n
             snprintf(envk, sizeof(envk), "ANDROID_SOCKET_%s", ctrl2);
             snprintf(envv, sizeof(envv), "%d", cfd2);
             setenv(envk, envv, 1);
+        }
+        if (ch->is_gnssd) {
+            const char *dev_rel = resolve_active_gnss_dev_rel(cfg);
+            if (dev_rel != NULL) {
+                char dev_full[384];
+                snprintf(dev_full, sizeof(dev_full), "%s/%s", cfg->dev_dir, dev_rel);
+                setenv("DIJUN_GNSS_DEV_NODE", dev_full, 1);
+            }
         }
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);

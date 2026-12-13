@@ -1,0 +1,401 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!-- Copyright (C) 2021 Huawei Device Co., Ltd.
+     dijun (XRING O1 VC8000D/E) Mod #03 aligned codec capabilities:
+     8192x8192 240Mbps 7864320 MB/s H.264/HEVC HW decode & encode (10-bit P010, no B-frame),
+     VP9 7680x7680 120Mbps & AV1 (video/av1) 8192x8192 120Mbps HW decode,
+     2x2 portrait zero-copy alignment, and 80Mbps software fallback ceiling. -->
+<Codecs>
+    <AudioCodecs>
+        <AudioDecoder>
+            <Item codecName="avdec_mp3" />
+            <Item codecType="AUDIO_DECODER" />
+            <Item mimeType="audio/mpeg" />
+            <Item isVendor="false" />
+            <Item bitrate="1-384000" />
+            <Item channels="1-2" />
+            <Item mpegVersion="1" />
+            <Item sampleRate="8000,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000" />
+            <Item format="S16LE" />
+        </AudioDecoder>
+        <AudioDecoder>
+            <Item codecName="avdec_aac" />
+            <Item codecType="AUDIO_DECODER" />
+            <Item mimeType="audio/mp4a-latm" />
+            <Item isVendor="false" />
+            <Item bitrate="1-384000" />
+            <Item channels="1-2" />
+            <Item mpegVersion="4" />
+            <Item format="S16LE" />
+            <Item sampleRate="8000,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000" />
+            <Item streamFormat="adts" />
+            <Item profiles="AAC_LC" />
+            <Item layout="non-interleaved" />
+        </AudioDecoder>
+        <AudioDecoder>
+            <Item codecName="avdec_vorbis" />
+            <Item codecType="AUDIO_DECODER" />
+            <Item mimeType="audio/vorbis" />
+            <Item isVendor="false" />
+            <Item bitrate="1-384000" />
+            <Item channels="1-7" />
+            <Item format="S16LE" />
+            <Item sampleRate="8000,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000,176400,192000" />
+        </AudioDecoder>
+        <AudioDecoder>
+            <Item codecName="avdec_flac" />
+            <Item codecType="AUDIO_DECODER" />
+            <Item mimeType="audio/flac" />
+            <Item isVendor="false" />
+            <Item bitrate="1-384000" />
+            <Item channels="1-2" />
+            <Item framed="true" />
+            <Item format="S16LE" />
+            <Item layout="interleaved,non-interleaved" />
+            <Item sampleRate="8000,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000" />
+        </AudioDecoder>
+        <AudioDecoder>
+            <Item codecName="avdec_opus" />
+            <Item codecType="AUDIO_DECODER" />
+            <Item mimeType="audio/opus" />
+            <Item isVendor="false" />
+            <Item bitrate="1-384000" />
+            <Item channels="1-2" />
+            <Item format="S16LE" />
+            <Item sampleRate="48000" />
+        </AudioDecoder>
+        <AudioEncoder>
+            <Item codecName="avenc_aac" />
+            <Item codecType="AUDIO_ENCODER" />
+            <Item mimeType="audio/mp4a-latm" />
+            <Item isVendor="false" />
+            <Item bitrate="8000-384000" />
+            <Item channels="1-2" />
+            <Item format="S32LE" />
+            <Item mpegVersion="4" />
+            <Item sampleRate="8000,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000" />
+            <Item streamFormat="raw" />
+        </AudioEncoder>
+        <AudioEncoder>
+            <Item codecName="avenc_opus" />
+            <Item codecType="AUDIO_ENCODER" />
+            <Item mimeType="audio/opus" />
+            <Item isVendor="false" />
+            <Item bitrate="1-384000" />
+            <Item channels="1-2" />
+            <Item format="S16LE" />
+            <Item sampleRate="48000" />
+        </AudioEncoder>
+    </AudioCodecs>
+    <VideoCodecs>
+        <VideoDecoder>
+            <Item codecName="OMX.hisi.video.decoder.avc" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/avc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AVCBaseline,AVCMain,AVCHigh,AVCHigh10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.hisi.video.decoder.hevc" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/hevc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="HEVCMain,HEVCMain10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.xring.video.decoder.avc" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/avc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AVCBaseline,AVCMain,AVCHigh,AVCHigh10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.xring.video.decoder.hevc" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/hevc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="HEVCMain,HEVCMain10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.xring.video.decoder.vp9" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/vp9" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-7680" />
+            <Item height="16-7680" />
+            <Item bitrate="100000-120000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-230400" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="VP9Profile0,VP9Profile2" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.hisi.video.decoder.vp9" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/vp9" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-7680" />
+            <Item height="16-7680" />
+            <Item bitrate="100000-120000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-230400" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="VP9Profile0,VP9Profile2" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.hisi.video.decoder.av1" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/av1" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-120000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AV1Main" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.xring.video.decoder.av1" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/av1" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-120000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AV1Main" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="OMX.dijun.video.decoder.av1" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/av1" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-120000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AV1Main" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-120,7680x4320@1-30" />
+        </VideoDecoder>
+        <VideoEncoder>
+            <Item codecName="OMX.hisi.video.encoder.avc" />
+            <Item codecType="VIDEO_ENCODER" />
+            <Item mimeType="video/avc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item bitrateMode="VBR,CBR,CQ" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AVCBaseline,AVCMain,AVCHigh,AVCHigh10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-60,7680x4320@1-24" />
+        </VideoEncoder>
+        <VideoEncoder>
+            <Item codecName="OMX.hisi.video.encoder.hevc" />
+            <Item codecType="VIDEO_ENCODER" />
+            <Item mimeType="video/hevc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item bitrateMode="VBR,CBR,CQ" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="HEVCMain,HEVCMain10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-60,7680x4320@1-24" />
+        </VideoEncoder>
+        <VideoEncoder>
+            <Item codecName="OMX.xring.video.encoder.avc" />
+            <Item codecType="VIDEO_ENCODER" />
+            <Item mimeType="video/avc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item bitrateMode="VBR,CBR,CQ" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="AVCBaseline,AVCMain,AVCHigh,AVCHigh10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-60,7680x4320@1-24" />
+        </VideoEncoder>
+        <VideoEncoder>
+            <Item codecName="OMX.xring.video.encoder.hevc" />
+            <Item codecType="VIDEO_ENCODER" />
+            <Item mimeType="video/hevc" />
+            <Item isVendor="true" />
+            <Item alignment="2-2" />
+            <Item bitrateMode="VBR,CBR,CQ" />
+            <Item width="16-8192" />
+            <Item height="16-8192" />
+            <Item bitrate="100000-240000000" />
+            <Item frameRate="1-240" />
+            <Item blockPerFrame="1-262144" />
+            <Item blockPerSecond="1-7864320" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21,YUVI420,P010" />
+            <Item profiles="HEVCMain,HEVCMain10" />
+            <Item measuredFrameRate="1920x1080@1-240,3840x2160@1-60,7680x4320@1-24" />
+        </VideoEncoder>
+        <VideoDecoder>
+            <Item codecName="avdec_h264" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/avc" />
+            <Item isVendor="false" />
+            <Item alignment="0-0" />
+            <Item width="2-3840" />
+            <Item height="2-2160" />
+            <Item bitrate="1-80000000" />
+            <Item frameRate="1-60" />
+            <Item blockPerFrame="1-36864" />
+            <Item blockPerSecond="1-2211840" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21" />
+            <Item profiles="AVCBaseline,AVCMain,AVCHigh" />
+            <Item measuredFrameRate="1920x1080@1-60,3840x2160@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="avdec_hevc" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/hevc" />
+            <Item isVendor="false" />
+            <Item alignment="0-0" />
+            <Item width="2-3840" />
+            <Item height="2-2160" />
+            <Item bitrate="1-80000000" />
+            <Item frameRate="1-60" />
+            <Item blockPerFrame="1-36864" />
+            <Item blockPerSecond="1-2211840" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21" />
+            <Item profiles="HEVCMain,HEVCMain10" />
+            <Item measuredFrameRate="1920x1080@1-60,3840x2160@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="avdec_h263" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/h263" />
+            <Item isVendor="false" />
+            <Item alignment="0-0" />
+            <Item width="20-1408" />
+            <Item height="20-1152" />
+            <Item bitrate="1-3000000" />
+            <Item frameRate="1-30" />
+            <Item blockPerFrame="1-6336" />
+            <Item blockPerSecond="1-190080" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21" />
+            <Item profiles="H263Baseline,H263Version1BackwardCompatibility" />
+            <Item measuredFrameRate="352x288@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="avdec_mpeg2" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/mpeg2" />
+            <Item isVendor="false" />
+            <Item alignment="0-0" />
+            <Item width="2-1920" />
+            <Item height="2-1088" />
+            <Item bitrate="1-3000000" />
+            <Item frameRate="1-30" />
+            <Item blockPerFrame="1-8160" />
+            <Item blockPerSecond="1-244800" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21" />
+            <Item profiles="MPEG2Simple,MPEG2Main" />
+            <Item measuredFrameRate="1920x1080@1-30" />
+        </VideoDecoder>
+        <VideoDecoder>
+            <Item codecName="avdec_mpeg4" />
+            <Item codecType="VIDEO_DECODER" />
+            <Item mimeType="video/mp4v-es" />
+            <Item isVendor="false" />
+            <Item alignment="0-0" />
+            <Item width="2-1920" />
+            <Item height="2-1088" />
+            <Item bitrate="1-3000000" />
+            <Item frameRate="1-30" />
+            <Item blockPerFrame="1-8160" />
+            <Item blockPerSecond="1-244800" />
+            <Item blockSize="16x16" />
+            <Item format="NV12,NV21" />
+            <Item profiles="MPEG4Simple,MPEG4AdvancedSimple" />
+            <Item measuredFrameRate="1920x1080@1-30" />
+        </VideoDecoder>
+    </VideoCodecs>
+</Codecs>

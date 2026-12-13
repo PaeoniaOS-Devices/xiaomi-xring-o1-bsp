@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# XRING O1 (dijun) Core Two-Phase SELinux, Dual-Mode Power & Default Color Parameters
+persist.dijun.selinux_phase=2
+persist.dijun.unattended_mode=0
+const.product.color=black

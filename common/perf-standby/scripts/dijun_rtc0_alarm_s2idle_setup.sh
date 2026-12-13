@@ -4,7 +4,7 @@
 # s2idle Deep-Sleep Exact Alarm Wakeup & Freezer Exemption Setup (Zero Toybox Extensions).
 #
 # Hard Rules:
-#   - Strictly POSIX sh / Toybox compatible (zero awk/tr/expr/sed -i/recursive-force-remove/grep \|)
+#   - Strictly POSIX sh / Toybox compatible (zero awk/tr/expr/sed -i/recursive-remove/grep \|)
 #   - Zero extra resident daemon (relies on hardware e0008000.dw_apb_rtc + SPMI PMIC RTC IRQ)
 #   - Preserves st_ino on config updates via atomic overwrite without sed -i
 
@@ -116,7 +116,7 @@ run_self_test() {
     fi
     grep -qE "com\.huawei\.hmos\.clock|time_service" "$st_dir/data/vendor/dijun/rtc0_alarm_exempt.conf"
 
-    # Explicit safe cleanup without recursive-force-remove
+    # Explicit safe cleanup without recursive-remove
     rm -f "$st_dir/sys/class/rtc/rtc0/device/power/wakeup" \
           "$st_dir/sys/class/rtc/rtc0/hctosys" \
           "$st_dir/sys/class/rtc/rtc0/wakealarm" \

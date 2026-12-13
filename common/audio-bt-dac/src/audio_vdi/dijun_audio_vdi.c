@@ -13,7 +13,9 @@
  *
  * Strict VDI discipline: ZERO abort(), assert(), exit(), fchmod().
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "iaudio_manager_vdi.h"
 #include "dijun_sidecar_protocol.h"
 #include "dijun_speaker_dsp.h"
@@ -36,6 +38,8 @@
 
 _Static_assert(offsetof(struct IAudioAdapterVdi, GetPortCapability) == 40, "115 capability slot");
 _Static_assert(offsetof(struct IAudioAdapterVdi, UpdateAudioRoute) == 72, "115 route slot");
+_Static_assert(offsetof(struct IAudioAdapterVdi, SetExtraParams) == 112, "115 adapter set extra params slot 0x70");
+_Static_assert(offsetof(struct IAudioAdapterVdi, GetExtraParams) == 120, "115 adapter get extra params slot 0x78");
 _Static_assert(offsetof(struct IAudioAdapterVdi, CreateCallTransfer) == 160, "115 call transfer slot 0xa0");
 _Static_assert(offsetof(struct IAudioAdapterVdi, SetPhoneCallScene) == 168, "115 phone call scene slot 0xa8");
 _Static_assert(sizeof(struct IAudioAdapterVdi) == 176, "115 adapter vtable size 0xb0");
@@ -44,14 +48,20 @@ _Static_assert(offsetof(struct IAudioRenderVdi, SetVolume) == 112, "115 set volu
 _Static_assert(offsetof(struct IAudioRenderVdi, SetVolumeWithRamp) == 120, "115 ramp slot");
 _Static_assert(offsetof(struct IAudioRenderVdi, SetExtraParams) == 200, "115 render set extra params slot 0xc8");
 _Static_assert(offsetof(struct IAudioRenderVdi, Start) == 256, "115 render start slot");
+_Static_assert(sizeof(struct IAudioRenderVdi) == 328, "115 render vtable size 0x148");
 _Static_assert(offsetof(struct IAudioCaptureVdi, CaptureFrame) == 0, "115 capture frame slot");
 _Static_assert(offsetof(struct IAudioCaptureVdi, SetMute) == 40, "115 capture mute slot");
+_Static_assert(offsetof(struct IAudioCaptureVdi, SetExtraParams) == 136, "115 capture set extra params slot 0x88");
+_Static_assert(offsetof(struct IAudioCaptureVdi, GetExtraParams) == 144, "115 capture get extra params slot 0x90");
 _Static_assert(offsetof(struct IAudioCaptureVdi, Start) == 192, "115 capture start slot");
 _Static_assert(offsetof(struct IAudioCaptureVdi, Stop) == 200, "115 capture stop slot");
+_Static_assert(offsetof(struct IAudioCaptureVdi, RegCallback) == 256, "115 capture RegCallback slot 0x100");
+_Static_assert(sizeof(struct IAudioCaptureVdi) == 264, "115 capture vtable size 0x108");
 _Static_assert(sizeof(struct AudioAdapterDescriptorVdi) == 24, "115 adapter descriptor size");
 _Static_assert(sizeof(struct AudioSampleAttributesVdi) == 168, "115 sample attributes size");
 
-#define DIJUN_VDI_BUILD_TAG        "postw48-audio-vdi-bt-dac-20261128"
+#define DIJUN_VDI_BUILD_TAG        "mod05-wsc-audio-vdi-audiozoom-20261205"
+#define DIJUN_VDI_MAX_CHANNELS     16u
 #define DIJUN_AUDIO_DIAG_LOG_PATH  "/data/vendor/audio_vdi_diag.log"
 #define DIJUN_AUDIO_DIAG_CAP_BYTES (256u * 1024u)
 
@@ -228,10 +238,40 @@ struct vdi_render {
     uint32_t last_call_mode;
     float    volume;
     uint64_t frames_written;
+    uint64_t frames_written_atomic; /* (DEF-16): lock-free render_get_pos() mirror */
+    uint32_t sample_rate_atomic;    /* (DEF-16): lock-free sampleRate mirror */
+    uint32_t latency_ms_atomic;     /* (DEF-16): lock-free render_get_latency() mirror */
     uint32_t last_route_id;
     struct dijun_audio_open_req open_req;
     struct AudioSampleAttributesVdi attrs;
+    uint32_t backend_channels;
+    bool     downmix_active;
+    float    downmix_l[DIJUN_VDI_MAX_CHANNELS];
+    float    downmix_r[DIJUN_VDI_MAX_CHANNELS];
     struct dijun_spk_dsp_state spk_dsp;
+    RenderCallbackVdi reg_cb;
+    void             *reg_cb_cookie;
+    int               mmap_fd;
+    uint8_t          *mmap_addr;
+    size_t            mmap_bytes;
+    uint32_t          mmap_total_frames;
+    uint32_t          mmap_xfer_frames;
+    uint64_t          mmap_frames_atomic;
+    uint32_t          mmap_stop_atomic;
+    bool              mmap_thread_alive;
+    pthread_t         mmap_tid;
+};
+
+struct vdi_az_hpf_biquad {
+    uint32_t sample_rate;
+    bool     active;
+    double   b0;
+    double   b1;
+    double   b2;
+    double   a1;
+    double   a2;
+    double   z1[2];
+    double   z2[2];
 };
 
 struct vdi_capture {
@@ -250,10 +290,24 @@ struct vdi_capture {
     bool     running;
     bool     paused;
     bool     muted;
+    bool     is_incall_rec;
+    bool     is_voice_comm;
     float    volume;
     float    gain;
     uint64_t frames_read;
+    struct vdi_az_hpf_biquad az_hpf;
     struct AudioSampleAttributesVdi attrs;
+    CaptureCallbackVdi reg_cb;
+    void              *reg_cb_cookie;
+    int                mmap_fd;
+    uint8_t           *mmap_addr;
+    size_t             mmap_bytes;
+    uint32_t           mmap_total_frames;
+    uint32_t           mmap_xfer_frames;
+    uint64_t           mmap_frames_atomic;
+    uint32_t           mmap_stop_atomic;
+    bool               mmap_thread_alive;
+    pthread_t          mmap_tid;
 };
 
 struct vdi_adapter {
@@ -278,6 +332,8 @@ struct vdi_adapter {
     int32_t  last_speaker_vol_index;
     uint32_t effect_param_ack_count;
     uint32_t code19_ack_count;
+    uint64_t audio_zoom_atomic;
+    uint32_t audio_zoom_ack_count;
 };
 
 static int vdi_unsupported(void *self, ...) {
@@ -516,6 +572,249 @@ static int32_t vdi_float32_to_s32(const uint8_t *src) {
     return (int32_t)v;
 }
 
+static inline float vdi_fabsf(float x) {
+    return (x < 0.0f) ? -x : x;
+}
+
+static uint32_t vdi_backend_channels(uint32_t ch) {
+    if (ch > 2u) return 2u;
+    return (ch >= 1u) ? ch : 2u;
+}
+
+static uint32_t vdi_backend_channels_for_route(uint32_t ch, uint32_t route_id) {
+    if (route_id == DIJUN_AUDIO_ROUTE_DP_AUX && ch >= 1u && ch <= 8u) {
+        return ch;
+    }
+    return vdi_backend_channels(ch);
+}
+
+static int32_t vdi_sample_to_s32(const uint8_t *src, enum AudioFormatVdi fmt, unsigned sb) {
+    if (fmt == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT) {
+        return vdi_float32_to_s32(src);
+    }
+    if (sb == 4u) {
+        int32_t s32 = 0;
+        memcpy(&s32, src, 4u);
+        return s32;
+    }
+    if (sb == 3u) {
+        uint32_t u24 = (uint32_t)src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
+        uint32_t u32 = u24 << 8;
+        int32_t s32 = 0;
+        memcpy(&s32, &u32, 4u);
+        return s32;
+    }
+    int16_t s16 = 0;
+    memcpy(&s16, src, 2u);
+    return (int32_t)((uint32_t)(int32_t)s16 << 16);
+}
+
+static double vdi_float32_to_unit_double(const uint8_t *src) {
+    uint32_t u = 0u;
+    memcpy(&u, src, 4u);
+    /* IEEE-754 NaN -> 0.0, +Inf -> +1.0, -Inf -> -1.0 */
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        if ((u & 0x007FFFFFu) != 0u) return 0.0;
+        return (u & 0x80000000u) ? -1.0 : 1.0;
+    }
+    float f = 0.0f;
+    memcpy(&f, &u, 4u);
+    if (f > 1.0f) return 1.0;
+    if (f < -1.0f) return -1.0;
+    return (double)f;
+}
+
+static int16_t vdi_unit_double_to_s16(double x) {
+    if (x >= 1.0) return 32767;
+    if (x <= -1.0) return (int16_t)-32768;
+    double scaled = x * 32767.0;
+    int32_t v = (int32_t)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    return (int16_t)v;
+}
+
+static void vdi_speaker_bit_weights(unsigned bit, float *wl, float *wr) {
+    /* Pure scalar ITU-R BS.775 / OH_AudioChannelSet speaker-to-stereo downmix coefficients (zero libm) */
+    static const float k_inv_sqrt2   = 0.70710678f; /* -3.01 dB */
+    static const float k_sqrt3_half  = 0.86602540f; /* cos(30 deg) */
+    static const float k_half        = 0.50000000f; /* -6.02 dB */
+    static const float k_quarter_rt2 = 0.35355339f; /* -9.03 dB */
+    switch (bit) {
+    case 0u:  *wl = 1.0f;          *wr = 0.0f;          break; /* FL */
+    case 1u:  *wl = 0.0f;          *wr = 1.0f;          break; /* FR */
+    case 2u:  *wl = k_inv_sqrt2;   *wr = k_inv_sqrt2;   break; /* FC */
+    case 3u:  *wl = k_half;        *wr = k_half;        break; /* LFE */
+    case 4u:  *wl = k_inv_sqrt2;   *wr = 0.0f;          break; /* BL */
+    case 5u:  *wl = 0.0f;          *wr = k_inv_sqrt2;   break; /* BR */
+    case 6u:  *wl = k_sqrt3_half;  *wr = k_half;        break; /* FLC */
+    case 7u:  *wl = k_half;        *wr = k_sqrt3_half;  break; /* FRC */
+    case 8u:  *wl = k_half;        *wr = k_half;        break; /* BC */
+    case 9u:  *wl = k_inv_sqrt2;   *wr = 0.0f;          break; /* SL */
+    case 10u: *wl = 0.0f;          *wr = k_inv_sqrt2;   break; /* SR */
+    case 11u: *wl = k_half;        *wr = k_half;        break; /* TC */
+    case 12u: *wl = k_inv_sqrt2;   *wr = 0.0f;          break; /* TFL */
+    case 13u: *wl = k_half;        *wr = k_half;        break; /* TFC */
+    case 14u: *wl = 0.0f;          *wr = k_inv_sqrt2;   break; /* TFR */
+    case 15u: *wl = k_half;        *wr = 0.0f;          break; /* TBL */
+    case 16u: *wl = k_quarter_rt2; *wr = k_quarter_rt2; break; /* TBC */
+    case 17u: *wl = 0.0f;          *wr = k_half;        break; /* TBR */
+    case 29u: *wl = 1.0f;          *wr = 0.0f;          break; /* STEREO_L */
+    case 30u: *wl = 0.0f;          *wr = 1.0f;          break; /* STEREO_R */
+    case 31u: *wl = k_sqrt3_half;  *wr = 0.0f;          break; /* WL */
+    case 32u: *wl = 0.0f;          *wr = k_sqrt3_half;  break; /* WR */
+    case 33u: *wl = k_inv_sqrt2;   *wr = 0.0f;          break; /* SDL */
+    case 34u: *wl = 0.0f;          *wr = k_inv_sqrt2;   break; /* SDR */
+    case 35u: *wl = k_half;        *wr = k_half;        break; /* LFE2 */
+    case 36u: *wl = k_inv_sqrt2;   *wr = 0.0f;          break; /* TSL */
+    case 37u: *wl = 0.0f;          *wr = k_inv_sqrt2;   break; /* TSR */
+    case 38u: *wl = k_half;        *wr = k_half;        break; /* BFC */
+    case 39u: *wl = k_inv_sqrt2;   *wr = 0.0f;          break; /* BFL */
+    case 40u: *wl = 0.0f;          *wr = k_inv_sqrt2;   break; /* BFR */
+    default:  *wl = k_half;        *wr = k_half;        break;
+    }
+}
+
+static void vdi_build_downmix_table(struct vdi_render *r, uint32_t ch, uint64_t layout) {
+    if (!r) return;
+    for (uint32_t i = 0; i < DIJUN_VDI_MAX_CHANNELS; i++) {
+        r->downmix_l[i] = 0.0f;
+        r->downmix_r[i] = 0.0f;
+    }
+    if (ch == 0u || ch > DIJUN_VDI_MAX_CHANNELS) return;
+
+    static const float k_inv_sqrt2 = 0.70710678f;
+    static const float k_inv_sqrt3 = 0.57735027f;
+    static const float k_half      = 0.50000000f;
+
+    if ((layout & (1ULL << 44)) != 0ULL) {
+        /* Branch 1: Higher-Order Ambisonics (HOA1/2/3: FUMA vs ACN_SN3D vs ACN_N3D) */
+        bool is_fuma = ((layout & (1ULL << 8)) != 0ULL);
+        bool is_sn3d = ((layout & (1ULL << 12)) != 0ULL);
+        if (is_fuma) {
+            /* FuMa ordering: [0]=W (-3 dB relative to X/Y/Z), [1]=X, [2]=Y, [3]=Z */
+            r->downmix_l[0] = k_inv_sqrt2;
+            r->downmix_r[0] = k_inv_sqrt2;
+            if (ch > 1u) {
+                r->downmix_l[1] = 0.17677670f;
+                r->downmix_r[1] = 0.17677670f;
+            }
+            if (ch > 2u) {
+                r->downmix_l[2] = k_half;
+                r->downmix_r[2] = -k_half;
+            }
+        } else if (is_sn3d) {
+            /* ACN_SN3D ordering: [0]=W, [1]=Y, [2]=Z, [3]=X */
+            r->downmix_l[0] = k_half;
+            r->downmix_r[0] = k_half;
+            if (ch > 1u) {
+                r->downmix_l[1] = k_half;
+                r->downmix_r[1] = -k_half;
+            }
+            if (ch > 3u) {
+                r->downmix_l[3] = 0.15000000f;
+                r->downmix_r[3] = 0.15000000f;
+            }
+        } else {
+            /* ACN_N3D ordering: [0]=W, [1]=Y*sqrt(3), [2]=Z*sqrt(3), [3]=X*sqrt(3) */
+            r->downmix_l[0] = k_half;
+            r->downmix_r[0] = k_half;
+            if (ch > 1u) {
+                r->downmix_l[1] = k_half * k_inv_sqrt3;
+                r->downmix_r[1] = -k_half * k_inv_sqrt3;
+            }
+            if (ch > 3u) {
+                r->downmix_l[3] = 0.15000000f * k_inv_sqrt3;
+                r->downmix_r[3] = 0.15000000f * k_inv_sqrt3;
+            }
+        }
+    } else {
+        /* Branch 2: Standard 64-bit speaker layout bitmask (bits 0..40) when popcount == ch */
+        uint32_t pop = 0u;
+        for (unsigned bit = 0u; bit <= 40u; bit++) {
+            if ((layout & (1ULL << bit)) != 0ULL) pop++;
+        }
+        if (layout != 0ULL && pop == ch) {
+            uint32_t idx = 0u;
+            for (unsigned bit = 0u; bit <= 40u && idx < ch; bit++) {
+                if ((layout & (1ULL << bit)) != 0ULL) {
+                    vdi_speaker_bit_weights(bit, &r->downmix_l[idx], &r->downmix_r[idx]);
+                    idx++;
+                }
+            }
+        } else {
+            /* Branch 3: Fallback default matrix when layout==0 or popcount!=ch (ch=1..16) */
+            switch (ch) {
+            case 1u:
+                r->downmix_l[0] = 1.0f; r->downmix_r[0] = 1.0f;
+                break;
+            case 2u:
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                break;
+            case 3u: /* FL, FR, FC/LFE */
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                r->downmix_l[2] = k_inv_sqrt2; r->downmix_r[2] = k_inv_sqrt2;
+                break;
+            case 4u: /* Quad: FL, FR, BL, BR */
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                r->downmix_l[2] = k_inv_sqrt2; r->downmix_r[3] = k_inv_sqrt2;
+                break;
+            case 5u: /* 5.0: FL, FR, FC, SL, SR */
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                r->downmix_l[2] = k_inv_sqrt2; r->downmix_r[2] = k_inv_sqrt2;
+                r->downmix_l[3] = k_inv_sqrt2; r->downmix_r[4] = k_inv_sqrt2;
+                break;
+            case 6u: /* 5.1 ITU-R BS.775: FL, FR, FC, LFE, SL, SR */
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                r->downmix_l[2] = k_inv_sqrt2; r->downmix_r[2] = k_inv_sqrt2;
+                r->downmix_l[3] = k_half;      r->downmix_r[3] = k_half;
+                r->downmix_l[4] = k_inv_sqrt2; r->downmix_r[5] = k_inv_sqrt2;
+                break;
+            case 7u: /* 6.1: FL, FR, FC, LFE, BC, SL, SR */
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                r->downmix_l[2] = k_inv_sqrt2; r->downmix_r[2] = k_inv_sqrt2;
+                r->downmix_l[3] = k_half;      r->downmix_r[3] = k_half;
+                r->downmix_l[4] = k_half;      r->downmix_r[4] = k_half;
+                r->downmix_l[5] = k_inv_sqrt2; r->downmix_r[6] = k_inv_sqrt2;
+                break;
+            default: /* 7.1 (ch==8) and extended 9..16ch */
+                r->downmix_l[0] = 1.0f; r->downmix_r[1] = 1.0f;
+                r->downmix_l[2] = k_inv_sqrt2; r->downmix_r[2] = k_inv_sqrt2;
+                r->downmix_l[3] = k_half;      r->downmix_r[3] = k_half;
+                r->downmix_l[4] = k_inv_sqrt2; r->downmix_r[5] = k_inv_sqrt2;
+                r->downmix_l[6] = k_inv_sqrt2; r->downmix_r[7] = k_inv_sqrt2;
+                for (uint32_t i = 8u; i < ch; i++) {
+                    if ((ch & 1u) != 0u && i == ch - 1u) {
+                        r->downmix_l[i] = k_half;
+                        r->downmix_r[i] = k_half;
+                    } else if ((i & 1u) == 0u) {
+                        r->downmix_l[i] = k_half;
+                    } else {
+                        r->downmix_r[i] = k_half;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    /* Unified L1-norm clip-free normalization (zero libm) */
+    float sum_l = 0.0f;
+    float sum_r = 0.0f;
+    for (uint32_t i = 0; i < ch; i++) {
+        sum_l += vdi_fabsf(r->downmix_l[i]);
+        sum_r += vdi_fabsf(r->downmix_r[i]);
+    }
+    float norm = (sum_l > sum_r) ? sum_l : sum_r;
+    if (norm > 1.0f) {
+        float inv = 1.0f / norm;
+        for (uint32_t i = 0; i < ch; i++) {
+            r->downmix_l[i] *= inv;
+            r->downmix_r[i] *= inv;
+        }
+    }
+}
+
 static void read_pnp_state_routes(uint32_t *out_route, uint32_t *in_route) {
     if (out_route) *out_route = 0u;
     if (in_route)  *in_route  = 0u;
@@ -601,7 +900,7 @@ static int render_ensure_backend_locked(struct vdi_render *r) {
     r->ring = (struct dijun_audio_shm_ring *)map;
     r->stream_id = oresp.stream_id;
     r->first_frame_logged = false;
-    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
     if (r->volume != 1.0f) {
         uint32_t raw_q20 = (uint32_t)(r->volume * 1000000.0f + 0.5f);
         uint32_t cal_q20 = dijun_spk_calibrate_volume_q20(raw_q20);
@@ -613,6 +912,73 @@ static int render_ensure_backend_locked(struct vdi_render *r) {
     return 0;
 }
 
+static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
+                            uint32_t frameLen, uint64_t *replyBytes);
+
+static void *render_mmap_worker(void *arg) {
+    struct vdi_render *r = (struct vdi_render *)arg;
+    pthread_mutex_lock(&r->lock);
+    uint32_t total_f = r->mmap_total_frames;
+    uint32_t xfer_f = r->mmap_xfer_frames;
+    uint32_t sr = (r->attrs.sampleRate >= 8000u) ? r->attrs.sampleRate : 48000u;
+    unsigned sb = format_sample_bytes(r->attrs.format);
+    if (sb == 0) sb = 2u;
+    uint32_t ch = (r->attrs.channelCount >= 1u && r->attrs.channelCount <= DIJUN_VDI_MAX_CHANNELS)
+                      ? r->attrs.channelCount
+                      : 2u;
+    uint32_t bpf = ch * sb;
+    uint8_t *base = r->mmap_addr;
+    pthread_mutex_unlock(&r->lock);
+
+    if (!base || total_f == 0u || xfer_f == 0u || bpf == 0u) return NULL;
+    uint64_t sleep_ns = ((uint64_t)xfer_f * 1000000000ull) / (uint64_t)sr;
+    if (sleep_ns < 1000000ull) sleep_ns = 5000000ull;
+
+    while (__atomic_load_n(&r->mmap_stop_atomic, __ATOMIC_ACQUIRE) == 0u) {
+        uint64_t cur = __atomic_load_n(&r->mmap_frames_atomic, __ATOMIC_ACQUIRE);
+        uint32_t idx = (uint32_t)(cur % (uint64_t)total_f);
+        uint32_t first = total_f - idx;
+        if (first > xfer_f) first = xfer_f;
+        uint64_t rep = 0;
+        if (render_frame(&r->api, (const int8_t *)(base + (size_t)idx * bpf), first * bpf, &rep) == 0 &&
+            first < xfer_f) {
+            (void)render_frame(&r->api, (const int8_t *)base, (xfer_f - first) * bpf, &rep);
+        }
+        __atomic_store_n(&r->mmap_frames_atomic, cur + xfer_f, __ATOMIC_RELEASE);
+        struct timespec req_ts = {
+            .tv_sec = (time_t)(sleep_ns / 1000000000ull),
+            .tv_nsec = (long)(sleep_ns % 1000000000ull),
+        };
+        nanosleep(&req_ts, NULL);
+    }
+    return NULL;
+}
+
+static void render_mmap_maybe_start_locked(struct vdi_render *r) {
+    if (!r || !r->mmap_addr || r->mmap_thread_alive) return;
+    __atomic_store_n(&r->mmap_stop_atomic, 0u, __ATOMIC_RELEASE);
+    if (pthread_create(&r->mmap_tid, NULL, render_mmap_worker, r) == 0) {
+        r->mmap_thread_alive = true;
+    }
+}
+
+static void render_mmap_stop_unlocked(struct vdi_render *r) {
+    if (!r) return;
+    pthread_t tid = 0;
+    bool need_join = false;
+    pthread_mutex_lock(&r->lock);
+    if (r->mmap_thread_alive) {
+        __atomic_store_n(&r->mmap_stop_atomic, 1u, __ATOMIC_RELEASE);
+        tid = r->mmap_tid;
+        r->mmap_thread_alive = false;
+        need_join = true;
+    }
+    pthread_mutex_unlock(&r->lock);
+    if (need_join) {
+        (void)pthread_join(tid, NULL);
+    }
+}
+
 static int32_t render_start_locked(struct vdi_render *r) {
     int rc = render_ensure_backend_locked(r);
     if (rc != 0) return rc;
@@ -621,6 +987,7 @@ static int32_t render_start_locked(struct vdi_render *r) {
         r->running = true;
         r->paused = false;
         r->standby = false;
+        render_mmap_maybe_start_locked(r);
     }
     return rc;
 }
@@ -637,10 +1004,11 @@ static int32_t render_start(struct IAudioRenderVdi *self) {
 static int32_t render_stop(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    render_mmap_stop_unlocked(r);
     pthread_mutex_lock(&r->lock);
     uint32_t old_sid = r->stream_id;
     int rc = render_close_backend_locked(r);
-    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
     r->running = false;
     r->paused = false;
     r->standby = false;
@@ -654,6 +1022,7 @@ static int32_t render_stop(struct IAudioRenderVdi *self) {
 static int32_t render_standby(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    render_mmap_stop_unlocked(r);
     pthread_mutex_lock(&r->lock);
     bool was_running = r->running;
     bool was_paused = r->paused;
@@ -662,7 +1031,7 @@ static int32_t render_standby(struct IAudioRenderVdi *self) {
     if (r->stream_id != 0) {
         rc = render_close_backend_locked(r);
     }
-    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
     if (rc == 0) {
         r->running = false;
         r->paused = false;
@@ -677,6 +1046,7 @@ static int32_t render_standby(struct IAudioRenderVdi *self) {
 static int32_t render_pause(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    render_mmap_stop_unlocked(r);
     pthread_mutex_lock(&r->lock);
     if (r->stream_id == 0) {
         pthread_mutex_unlock(&r->lock);
@@ -699,6 +1069,7 @@ static int32_t render_resume(struct IAudioRenderVdi *self) {
         r->paused = false;
         r->running = true;
         r->standby = false;
+        render_mmap_maybe_start_locked(r);
     }
     pthread_mutex_unlock(&r->lock);
     return rc;
@@ -708,7 +1079,7 @@ static int32_t render_flush(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
     pthread_mutex_lock(&r->lock);
-    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+    dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
     if (r->stream_id == 0) {
         pthread_mutex_unlock(&r->lock);
         return 0;
@@ -758,7 +1129,7 @@ static int32_t render_set_mute(struct IAudioRenderVdi *self, bool mute) {
     }
     if (rc == 0) {
         if (r->muted != mute) {
-            dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+            dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
         }
         r->muted = mute;
     }
@@ -820,7 +1191,9 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
     pthread_mutex_lock(&r->lock);
     unsigned sb = format_sample_bytes(r->attrs.format);
     unsigned ch = r->attrs.channelCount;
-    if (sb == 0 || ch == 0 || (frameLen % (sb * ch)) != 0) {
+    unsigned bch = r->backend_channels;
+    if (sb == 0 || ch < 1u || ch > DIJUN_VDI_MAX_CHANNELS ||
+        bch < 1u || bch > 8u || (frameLen % (sb * ch)) != 0) {
         pthread_mutex_unlock(&r->lock);
         return -EINVAL;
     }
@@ -887,65 +1260,130 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
 
         uint32_t chunk = total_in_frames - pushed;
         if (chunk > free_f) chunk = free_f;
-        if (chunk > 512u) chunk = 512u;
+        /* (DEF-16): Raise per-RPC chunk from 512 to 1024 frames (matching xr_audio_backend
+         * raw_stage[1024*2]) so standard 20ms OHOS 960-frame writes complete in 1 RPC instead of 2. */
+        if (chunk > 1024u) chunk = 1024u;
 
         uint32_t cur_flags = __atomic_load_n(&ring->stream_flags, __ATOMIC_ACQUIRE);
-        bool usb_bp_raw = ((cur_flags & DIJUN_AUDIO_FLAG_USB_BIT_PERFECT) != 0u) && (ring_bpf == in_bpf);
+        uint32_t ring_ch = __atomic_load_n(&ring->channels, __ATOMIC_ACQUIRE);
+        uint32_t ring_sr = __atomic_load_n(&ring->sample_rate, __ATOMIC_ACQUIRE);
+        bool bit_exact_mode = (!r->downmix_active) && (ch == bch) &&
+                              (ring_sr == 0u || ring_sr == r->attrs.sampleRate) &&
+                              ((cur_flags & (DIJUN_AUDIO_FLAG_USB_BIT_PERFECT | DIJUN_AUDIO_FLAG_DP_BIT_EXACT)) != 0u);
+        bool bit_exact_raw_copy = bit_exact_mode && (ring_ch == ch) && (ring_bpf == in_bpf) &&
+                                  (r->attrs.format != AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT);
+
+        if (bit_exact_mode && !bit_exact_raw_copy) {
+            /* Clamp chunk strictly to 8192B staging buffer (e.g. 8ch 32-bit -> <= 256 frames/iter) */
+            uint32_t max_conv = (ring_bpf > 0u) ? (uint32_t)(8192u / ring_bpf) : 0u;
+            if (max_conv == 0u) {
+                rc = -EPROTO;
+                break;
+            }
+            if (chunk > max_conv) chunk = max_conv;
+        }
 
         uint32_t dst_idx = (uint32_t)(wr & (cap - 1u));
         uint32_t first = cap - dst_idx;
         if (first > chunk) first = chunk;
 
-        if (usb_bp_raw && r->attrs.format != AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT) {
-            /* Bit-Perfect integer PCM USB DAC: zero-conversion raw byte copy into memfd ring */
+        if (bit_exact_raw_copy) {
+            /* Bit-Perfect USB DAC or DP-1 MI2S0 integer PCM (s16/s24/s32, up to 8ch): zero-conversion copy */
             const uint8_t *src_raw = (const uint8_t *)frame + (size_t)pushed * in_bpf;
             memcpy(ring_base + (size_t)dst_idx * ring_bpf, src_raw, (size_t)first * ring_bpf);
             if (first < chunk) {
                 memcpy(ring_base, src_raw + (size_t)first * ring_bpf, (size_t)(chunk - first) * ring_bpf);
             }
-        } else if (((cur_flags & DIJUN_AUDIO_FLAG_USB_BIT_PERFECT) != 0u) &&
-                   r->attrs.format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT) {
-            /* Bit-Perfect USB DAC fed IEEE-754 float: convert cleanly to DAC native S32/S24/S16 */
-            uint8_t conv_usb[512 * 8];
+        } else if (bit_exact_mode) {
+            /* Bit-Perfect USB DAC / DP-1 MI2S0 format-bridged & EDID-clamped copy
+             * (e.g. float->s32/s24/s16, s32->s24/s16, or 8ch->6ch/2ch EDID sink clamp). */
+            if (ring_ch < 1u || ring_ch > 8u || (ring_bpf % ring_ch) != 0u) {
+                rc = -EPROTO;
+                break;
+            }
+            uint32_t ring_sb = ring_bpf / ring_ch;
+            if (ring_sb != 2u && ring_sb != 3u && ring_sb != 4u) {
+                rc = -EPROTO;
+                break;
+            }
+            uint8_t conv_raw[8192];
             for (uint32_t f = 0; f < chunk; f++) {
                 const uint8_t *src = (const uint8_t *)frame + (size_t)(pushed + f) * in_bpf;
-                uint8_t *dst_u = conv_usb + (size_t)f * ring_bpf;
-                for (unsigned c = 0; c < ch; c++) {
-                    int32_t s32 = vdi_float32_to_s32(src + c * 4u);
-                    if (ring_bpf == ch * 4u) {
-                        memcpy(dst_u + c * 4u, &s32, 4u);
-                    } else if (ring_bpf == ch * 3u) {
+                uint8_t *dst_u = conv_raw + (size_t)f * ring_bpf;
+                for (unsigned c = 0; c < ring_ch; c++) {
+                    int32_t s32 = (c < ch) ? vdi_sample_to_s32(src + (size_t)c * sb, r->attrs.format, sb) : 0;
+                    if (ring_sb == 4u) {
+                        memcpy(dst_u + (size_t)c * 4u, &s32, 4u);
+                    } else if (ring_sb == 3u) {
                         uint32_t u24 = (uint32_t)(s32 >> 8);
-                        dst_u[c * 3u + 0u] = (uint8_t)(u24 & 0xFFu);
-                        dst_u[c * 3u + 1u] = (uint8_t)((u24 >> 8) & 0xFFu);
-                        dst_u[c * 3u + 2u] = (uint8_t)((u24 >> 16) & 0xFFu);
+                        dst_u[(size_t)c * 3u + 0u] = (uint8_t)(u24 & 0xFFu);
+                        dst_u[(size_t)c * 3u + 1u] = (uint8_t)((u24 >> 8) & 0xFFu);
+                        dst_u[(size_t)c * 3u + 2u] = (uint8_t)((u24 >> 16) & 0xFFu);
                     } else {
                         int16_t s16 = (int16_t)(s32 >> 16);
-                        memcpy(dst_u + c * 2u, &s16, 2u);
+                        memcpy(dst_u + (size_t)c * 2u, &s16, 2u);
                     }
                 }
             }
-            memcpy(ring_base + (size_t)dst_idx * ring_bpf, conv_usb, (size_t)first * ring_bpf);
+            memcpy(ring_base + (size_t)dst_idx * ring_bpf, conv_raw, (size_t)first * ring_bpf);
             if (first < chunk) {
-                memcpy(ring_base, conv_usb + (size_t)first * ring_bpf, (size_t)(chunk - first) * ring_bpf);
+                memcpy(ring_base, conv_raw + (size_t)first * ring_bpf, (size_t)(chunk - first) * ring_bpf);
             }
         } else {
-            uint32_t bpf_s16 = ch * 2u;
-            int16_t stage_s16[512 * 2];
-            for (uint32_t f = 0; f < chunk; f++) {
-                int16_t *dst_s16 = &stage_s16[f * ch];
-                const uint8_t *src = (const uint8_t *)frame + (size_t)(pushed + f) * in_bpf;
-                for (unsigned c = 0; c < ch; c++) {
-                    if (r->attrs.format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT) {
-                        dst_s16[c] = vdi_float32_to_s16(src + c * 4u);
-                    } else if (sb == 2) {
-                        memcpy(&dst_s16[c], src + c * 2u, 2u);
-                    } else if (sb == 3) {
-                        dst_s16[c] = (int16_t)((uint16_t)src[c * 3u + 1u] |
-                                               ((uint16_t)src[c * 3u + 2u] << 8));
-                    } else {
-                        dst_s16[c] = (int16_t)((uint16_t)src[c * 4u + 2u] |
-                                               ((uint16_t)src[c * 4u + 3u] << 8));
+            uint32_t bpf_s16 = bch * 2u;
+            if (bch > 2u || ring_bpf != bpf_s16) {
+                rc = -EPROTO;
+                break;
+            }
+            int16_t stage_s16[1024 * 2];
+            if (r->downmix_active) {
+                for (uint32_t f = 0; f < chunk; f++) {
+                    const uint8_t *src = (const uint8_t *)frame + (size_t)(pushed + f) * in_bpf;
+                    double acc_l = 0.0;
+                    double acc_r = 0.0;
+                    for (unsigned c = 0; c < ch; c++) {
+                        double norm_s = 0.0;
+                        if (r->attrs.format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT) {
+                            norm_s = vdi_float32_to_unit_double(src + c * 4u);
+                        } else if (sb == 2u) {
+                            int16_t s16 = 0;
+                            memcpy(&s16, src + c * 2u, 2u);
+                            norm_s = (double)s16 / 32768.0;
+                        } else if (sb == 3u) {
+                            uint32_t u24 = (uint32_t)src[c * 3u + 0u] |
+                                           ((uint32_t)src[c * 3u + 1u] << 8) |
+                                           ((uint32_t)src[c * 3u + 2u] << 16);
+                            if ((u24 & 0x00800000u) != 0u) u24 |= 0xFF000000u;
+                            int32_t s24 = 0;
+                            memcpy(&s24, &u24, 4u);
+                            norm_s = (double)s24 / 8388608.0;
+                        } else {
+                            int32_t s32 = 0;
+                            memcpy(&s32, src + c * 4u, 4u);
+                            norm_s = (double)s32 / 2147483648.0;
+                        }
+                        acc_l += norm_s * (double)r->downmix_l[c];
+                        acc_r += norm_s * (double)r->downmix_r[c];
+                    }
+                    stage_s16[f * 2u + 0u] = vdi_unit_double_to_s16(acc_l);
+                    stage_s16[f * 2u + 1u] = vdi_unit_double_to_s16(acc_r);
+                }
+            } else {
+                for (uint32_t f = 0; f < chunk; f++) {
+                    int16_t *dst_s16 = &stage_s16[f * bch];
+                    const uint8_t *src = (const uint8_t *)frame + (size_t)(pushed + f) * in_bpf;
+                    for (unsigned c = 0; c < bch; c++) {
+                        if (r->attrs.format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT) {
+                            dst_s16[c] = vdi_float32_to_s16(src + c * 4u);
+                        } else if (sb == 2) {
+                            memcpy(&dst_s16[c], src + c * 2u, 2u);
+                        } else if (sb == 3) {
+                            dst_s16[c] = (int16_t)((uint16_t)src[c * 3u + 1u] |
+                                                   ((uint16_t)src[c * 3u + 2u] << 8));
+                        } else {
+                            dst_s16[c] = (int16_t)((uint16_t)src[c * 4u + 2u] |
+                                                   ((uint16_t)src[c * 4u + 3u] << 8));
+                        }
                     }
                 }
             }
@@ -961,12 +1399,12 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
                                   (!r->muted);
                 if (spk_hpf_en) {
                     dijun_spk_apply_hpf_and_trim_s16(&r->spk_dsp, stage_s16, chunk,
-                                                     r->attrs.sampleRate, ch);
+                                                     r->attrs.sampleRate, bch);
                     if (r->volume >= 0.9999f) {
                         dijun_spk_apply_dyn_peq_s16(&r->spk_dsp, stage_s16, chunk,
-                                                    r->attrs.sampleRate, ch);
+                                                    r->attrs.sampleRate, bch);
                         (void)dijun_spk_apply_lookahead_limiter_s16(&r->spk_dsp, stage_s16, chunk,
-                                                                    r->attrs.sampleRate, ch, true, NULL);
+                                                                    r->attrs.sampleRate, bch, true, NULL);
                         __atomic_fetch_or(&ring->stream_flags,
                                           DIJUN_AUDIO_FLAG_VDI_SPEAKER_HPF | DIJUN_AUDIO_FLAG_VDI_SPEAKER_COND,
                                           __ATOMIC_RELEASE);
@@ -1001,9 +1439,11 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
         }
         if (rc != 0) break;
         pushed += chunk;
+        __atomic_store_n(&r->frames_written_atomic, r->frames_written + pushed, __ATOMIC_RELEASE);
     }
 
     r->frames_written += pushed;
+    __atomic_store_n(&r->frames_written_atomic, r->frames_written, __ATOMIC_RELEASE);
     *replyBytes = (uint64_t)pushed * in_bpf;
     if (rc == 0 && pushed > 0) {
         r->consecutive_recover_fails = 0u;
@@ -1046,16 +1486,22 @@ static int32_t render_get_frame_size(struct IAudioRenderVdi *self, uint64_t *siz
 }
 
 static int32_t render_get_frame_count(struct IAudioRenderVdi *self, uint64_t *count) {
-    (void)self;
-    if (!count) return -EINVAL;
-    *count = 240;
+    if (!self || !count) return -EINVAL;
+    struct vdi_render *r = (struct vdi_render *)self;
+    pthread_mutex_lock(&r->lock);
+    bool is_mch = (r->attrs.type == AUDIO_VDI_MULTI_CHANNEL) || (r->attrs.channelCount > 2u);
+    pthread_mutex_unlock(&r->lock);
+    *count = is_mch ? 960ull : 240ull;
     return 0;
 }
 
 static int32_t render_get_buf_size(struct IAudioRenderVdi *self, uint64_t *bufferSize) {
+    if (!self || !bufferSize) return -EINVAL;
     uint64_t fs = 0;
+    uint64_t fc = 0;
     int rc = render_get_frame_size(self, &fs);
-    if (rc == 0) *bufferSize = fs * 240ull;
+    if (rc == 0) rc = render_get_frame_count(self, &fc);
+    if (rc == 0) *bufferSize = fs * fc;
     return rc;
 }
 
@@ -1063,33 +1509,69 @@ static int32_t render_set_sample_attributes(struct IAudioRenderVdi *self,
                                             const struct AudioSampleAttributesVdi *attrs) {
     if (!self || !attrs) return -EINVAL;
     unsigned sb = format_sample_bytes(attrs->format);
-    if (sb == 0 || attrs->channelCount < 1u || attrs->channelCount > 2u ||
-        !sample_rate_supported(attrs->sampleRate, true)) {
+    if (sb == 0 || attrs->channelCount < 1u || attrs->channelCount > DIJUN_VDI_MAX_CHANNELS ||
+        attrs->isBigEndian || !sample_rate_supported(attrs->sampleRate, true)) {
         return -EINVAL;
     }
     struct vdi_render *r = (struct vdi_render *)self;
+    render_mmap_stop_unlocked(r);
     pthread_mutex_lock(&r->lock);
-    bool changed = (r->attrs.sampleRate != attrs->sampleRate) ||
-                   (r->attrs.channelCount != attrs->channelCount) ||
-                   (r->attrs.format != attrs->format);
-    r->attrs = *attrs;
-    r->open_req.sample_rate = attrs->sampleRate;
-    r->open_req.channels = attrs->channelCount;
-    r->open_req.bit_width = (attrs->format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT)
-                                ? ((r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET) ? 32u : 16u)
-                                : (sb * 8u);
-    if (r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET) {
-        r->open_req.stream_flags |= DIJUN_AUDIO_FLAG_USB_BIT_PERFECT;
-    } else {
-        r->open_req.stream_flags &= ~DIJUN_AUDIO_FLAG_USB_BIT_PERFECT;
+    bool new_dp_native = (r->last_route_id == DIJUN_AUDIO_ROUTE_DP_AUX) &&
+                         (attrs->channelCount >= 1u && attrs->channelCount <= 8u);
+    uint32_t new_bch = vdi_backend_channels_for_route(attrs->channelCount, r->last_route_id);
+    bool new_downmix = (!new_dp_native) && (attrs->channelCount > 2u);
+    bool new_mch = (attrs->type == AUDIO_VDI_MULTI_CHANNEL) || (attrs->channelCount > 2u);
+    uint32_t new_bw = new_downmix
+                          ? 16u
+                          : ((attrs->format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT)
+                                 ? ((r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET || new_dp_native) ? 32u : 16u)
+                                 : (sb * 8u));
+    uint32_t new_flags = new_mch
+                             ? DIJUN_AUDIO_FLAG_MULTICHANNEL
+                             : ((attrs->type == AUDIO_VDI_MMAP_NOIRQ)
+                                    ? DIJUN_AUDIO_FLAG_LOW_LATENCY
+                                    : DIJUN_AUDIO_FLAG_PRIMARY);
+    new_flags |= DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP;
+    if (r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET && !new_downmix) {
+        new_flags |= DIJUN_AUDIO_FLAG_USB_BIT_PERFECT;
+    } else if (new_dp_native) {
+        new_flags |= DIJUN_AUDIO_FLAG_DP_BIT_EXACT;
     }
-    dijun_spk_dsp_reset(&r->spk_dsp, attrs->sampleRate, attrs->channelCount);
-    if (changed && r->stream_id != 0) {
+    bool backend_changed = (r->open_req.sample_rate != attrs->sampleRate) ||
+                           (r->open_req.channels != new_bch) ||
+                           (r->open_req.bit_width != new_bw) ||
+                           (r->open_req.stream_flags != new_flags);
+
+    r->attrs = *attrs;
+    r->backend_channels = new_bch;
+    r->downmix_active = new_downmix;
+    vdi_build_downmix_table(r, attrs->channelCount, attrs->channelLayout);
+    __atomic_store_n(&r->sample_rate_atomic,
+                     (attrs->sampleRate >= 8000u) ? attrs->sampleRate : 48000u,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&r->latency_ms_atomic,
+                     (attrs->type == AUDIO_VDI_MMAP_NOIRQ) ? 5u : 20u,
+                     __ATOMIC_RELEASE);
+    r->open_req.sample_rate = attrs->sampleRate;
+    r->open_req.channels = new_bch;
+    r->open_req.bit_width = new_bw;
+    r->open_req.stream_flags = new_flags;
+    dijun_spk_dsp_reset(&r->spk_dsp, attrs->sampleRate, r->backend_channels);
+
+    int rc = 0;
+    if (backend_changed && r->stream_id != 0) {
+        bool was_running = r->running;
         (void)render_close_backend_locked(r);
         r->running = false;
+        r->paused = false;
+        if (was_running) {
+            rc = render_start_locked(r);
+        } else {
+            rc = render_ensure_backend_locked(r);
+        }
     }
     pthread_mutex_unlock(&r->lock);
-    return 0;
+    return rc;
 }
 
 static int32_t render_get_attrs(struct IAudioRenderVdi *self, struct AudioSampleAttributesVdi *attrs) {
@@ -1104,21 +1586,24 @@ static int32_t render_get_attrs(struct IAudioRenderVdi *self, struct AudioSample
 static int32_t render_get_latency(struct IAudioRenderVdi *self, uint32_t *ms) {
     if (!self || !ms) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
-    pthread_mutex_lock(&r->lock);
-    *ms = (r->attrs.type == AUDIO_VDI_MMAP_NOIRQ) ? 5u : 20u;
-    pthread_mutex_unlock(&r->lock);
+    /* (DEF-16): Lock-free atomic read avoids blocking media_service during render_frame */
+    uint32_t lat = __atomic_load_n(&r->latency_ms_atomic, __ATOMIC_ACQUIRE);
+    *ms = (lat > 0u) ? lat : 20u;
     return 0;
 }
 
 static int32_t render_get_pos(struct IAudioRenderVdi *self, uint64_t *frames, struct AudioTimeStampVdi *ts) {
     if (!self || !frames || !ts) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
-    pthread_mutex_lock(&r->lock);
-    uint64_t sr = (r->attrs.sampleRate >= 8000u) ? (uint64_t)r->attrs.sampleRate : 48000ull;
-    *frames = r->frames_written;
-    ts->tvSec = (int64_t)(r->frames_written / sr);
-    ts->tvNSec = (int64_t)(((r->frames_written % sr) * 1000000000ull) / sr);
-    pthread_mutex_unlock(&r->lock);
+    /* (DEF-16): 100% Lock-free GetRenderPosition eliminates the 20-21 ms mutex stall
+     * while render_frame() executes synchronous Sidecar pcm_writei RPC, preventing MediasyncManager
+     * 114-176 ms lag and AudioSink buffer queue underrun pops. */
+    uint64_t fw = __atomic_load_n(&r->frames_written_atomic, __ATOMIC_ACQUIRE);
+    uint32_t sr32 = __atomic_load_n(&r->sample_rate_atomic, __ATOMIC_ACQUIRE);
+    uint64_t sr = (sr32 >= 8000u) ? (uint64_t)sr32 : 48000ull;
+    *frames = fw;
+    ts->tvSec = (int64_t)(fw / sr);
+    ts->tvNSec = (int64_t)(((fw % sr) * 1000000000ull) / sr);
     return 0;
 }
 
@@ -1303,6 +1788,744 @@ static bool handle_dijun_profile_extra_locked(struct vdi_adapter *a, const char 
     return true;
 }
 
+/* ---------------- MOD05 AudioZoom + 120 Hz Butterworth HPF (lock-free, zero-malloc) ----------------
+ * Packed 64-bit atomic word in vdi_adapter::audio_zoom_atomic:
+ *   [ 0.. 3] level             : 0=off, 1=mild/on, 2=strong, 3=max
+ *   [ 4.. 5] wind_mode         : 0=auto (follows level>0), 1=force_off, 2=force_on
+ *   [ 6]     has_explicit_gain : 1 iff audio_zoom_gain= was explicitly set
+ *   [ 7]     has_zoom_ratio    : 1 iff zoom_ratio > 1.0x was explicitly set
+ *   [ 8..23] zoom_x100         : 100..12000 (1.00x..120.00x)
+ *   [24..39] gain_q12          : 4096..16384 (1.00x..4.00x)
+ */
+#define VDI_AZ_WIND_AUTO       0u
+#define VDI_AZ_WIND_FORCE_OFF  1u
+#define VDI_AZ_WIND_FORCE_ON   2u
+#define VDI_AZ_MAX_LEVEL       3u
+#define VDI_AZ_ZOOM_MIN_X100   100u
+#define VDI_AZ_ZOOM_MAX_X100   12000u
+#define VDI_AZ_GAIN_MIN_Q12    4096u
+#define VDI_AZ_GAIN_MAX_Q12    16384u
+#define VDI_AZ_SCAN_MAX_BYTES  4096u
+#define VDI_AZ_HPF_CUTOFF_HZ   120.0
+#define VDI_AZ_DENORM_EPS      1.0e-24
+
+static inline uint64_t vdi_az_pack(uint32_t level, uint32_t wind_mode, bool has_gain,
+                                   bool has_ratio, bool ratio_driven,
+                                   uint32_t zoom_x100, uint32_t gain_q12) {
+    if (level > VDI_AZ_MAX_LEVEL) level = VDI_AZ_MAX_LEVEL;
+    if (wind_mode > VDI_AZ_WIND_FORCE_ON) wind_mode = VDI_AZ_WIND_AUTO;
+    if (zoom_x100 < VDI_AZ_ZOOM_MIN_X100) zoom_x100 = VDI_AZ_ZOOM_MIN_X100;
+    if (zoom_x100 > VDI_AZ_ZOOM_MAX_X100) zoom_x100 = VDI_AZ_ZOOM_MAX_X100;
+    if (gain_q12 < VDI_AZ_GAIN_MIN_Q12) gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+    if (gain_q12 > VDI_AZ_GAIN_MAX_Q12) gain_q12 = VDI_AZ_GAIN_MAX_Q12;
+    return ((uint64_t)(level & 0xFu)) |
+           (((uint64_t)(wind_mode & 0x3u)) << 4u) |
+           ((has_gain ? 1ull : 0ull) << 6u) |
+           ((has_ratio ? 1ull : 0ull) << 7u) |
+           (((uint64_t)(zoom_x100 & 0xFFFFu)) << 8u) |
+           (((uint64_t)(gain_q12 & 0xFFFFu)) << 24u) |
+           ((ratio_driven ? 1ull : 0ull) << 40u);
+}
+
+static inline uint32_t vdi_az_level(uint64_t p) { return (uint32_t)(p & 0xFu); }
+static inline uint32_t vdi_az_wind_mode(uint64_t p) { return (uint32_t)((p >> 4u) & 0x3u); }
+static inline bool     vdi_az_has_gain(uint64_t p) { return ((p >> 6u) & 1ull) != 0ull; }
+static inline bool     vdi_az_has_ratio(uint64_t p) { return ((p >> 7u) & 1ull) != 0ull; }
+static inline bool     vdi_az_ratio_driven(uint64_t p) { return ((p >> 40u) & 1ull) != 0ull; }
+static inline uint32_t vdi_az_zoom_x100(uint64_t p) {
+    uint32_t z = (uint32_t)((p >> 8u) & 0xFFFFu);
+    if (z < VDI_AZ_ZOOM_MIN_X100) return VDI_AZ_ZOOM_MIN_X100;
+    if (z > VDI_AZ_ZOOM_MAX_X100) return VDI_AZ_ZOOM_MAX_X100;
+    return z;
+}
+static inline uint32_t vdi_az_gain_q12(uint64_t p) {
+    uint32_t g = (uint32_t)((p >> 24u) & 0xFFFFu);
+    if (g < VDI_AZ_GAIN_MIN_Q12) return VDI_AZ_GAIN_MIN_Q12;
+    if (g > VDI_AZ_GAIN_MAX_Q12) return VDI_AZ_GAIN_MAX_Q12;
+    return g;
+}
+
+static inline unsigned char vdi_ascii_tolower(unsigned char c) {
+    return (c >= (unsigned char)'A' && c <= (unsigned char)'Z') ? (unsigned char)(c + 32u) : c;
+}
+
+static inline bool vdi_ascii_isspace(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool vdi_slice_ieq(const char *s, size_t n, const char *lit) {
+    size_t i = 0u;
+    for (; i < n && lit[i] != '\0'; i++) {
+        if (vdi_ascii_tolower((unsigned char)s[i]) != vdi_ascii_tolower((unsigned char)lit[i])) {
+            return false;
+        }
+    }
+    return (i == n) && (lit[i] == '\0');
+}
+
+static bool vdi_str_icontains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    size_t hlen = strnlen(hay, VDI_AZ_SCAN_MAX_BYTES);
+    if (nlen > hlen) return false;
+    for (size_t i = 0u; i + nlen <= hlen; i++) {
+        size_t j = 0u;
+        for (; j < nlen; j++) {
+            if (vdi_ascii_tolower((unsigned char)hay[i + j]) !=
+                vdi_ascii_tolower((unsigned char)needle[j])) {
+                break;
+            }
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static void vdi_trim_slice(const char **p, size_t *len) {
+    const char *s = *p;
+    size_t n = *len;
+    while (n > 0u && vdi_ascii_isspace((unsigned char)s[0])) { s++; n--; }
+    while (n > 0u && vdi_ascii_isspace((unsigned char)s[n - 1u])) { n--; }
+    *p = s;
+    *len = n;
+}
+
+static inline bool vdi_is_finite_double(double d) {
+    return (d == d) && ((d - d) == 0.0);
+}
+
+static bool vdi_parse_finite_double(const char *s, size_t len, double *out) {
+    if (!s || !out) return false;
+    vdi_trim_slice(&s, &len);
+    if (len == 0u || len >= 64u) return false;
+    char buf[64];
+    bool has_digit = false;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 'x' || c == 'X' || c == 'p' || c == 'P') return false; /* reject hex floats */
+        if (c >= '0' && c <= '9') has_digit = true;
+        buf[i] = (char)c;
+    }
+    if (!has_digit) return false;
+    buf[len] = '\0';
+    errno = 0;
+    char *ep = NULL;
+    double v = strtod(buf, &ep);
+    if (ep != buf + len || errno == ERANGE || !vdi_is_finite_double(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool vdi_parse_nonneg_int_slice(const char *s, size_t len, unsigned long *out) {
+    if (!s || !out) return false;
+    vdi_trim_slice(&s, &len);
+    if (len == 0u || len >= 32u) return false;
+    if (s[0] == '-') return false;
+    size_t start = (s[0] == '+') ? 1u : 0u;
+    if (start >= len) return false;
+    unsigned long acc = 0ul;
+    for (size_t i = start; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return false;
+        unsigned long d = (unsigned long)(c - '0');
+        if (acc > 1000000ul) {
+            acc = 1000000ul;
+        } else {
+            acc = acc * 10ul + d;
+        }
+    }
+    *out = acc;
+    return true;
+}
+
+static bool vdi_parse_zoom_level_val(const char *v, size_t vlen, uint32_t *out_level) {
+    vdi_trim_slice(&v, &vlen);
+    if (vlen == 0u) return false;
+    if (vdi_slice_ieq(v, vlen, "off") || vdi_slice_ieq(v, vlen, "false") ||
+        vdi_slice_ieq(v, vlen, "disable") || vdi_slice_ieq(v, vlen, "disabled") ||
+        vdi_slice_ieq(v, vlen, "none") || vdi_slice_ieq(v, vlen, "audio_zoom_0") ||
+        vdi_slice_ieq(v, vlen, "audio_zoom_off") || vdi_slice_ieq(v, vlen, "video_audio_zoom_off")) {
+        *out_level = 0u;
+        return true;
+    }
+    if (vdi_slice_ieq(v, vlen, "on") || vdi_slice_ieq(v, vlen, "true") ||
+        vdi_slice_ieq(v, vlen, "enable") || vdi_slice_ieq(v, vlen, "enabled") ||
+        vdi_slice_ieq(v, vlen, "audio_zoom_1") || vdi_slice_ieq(v, vlen, "audio_zoom_on") ||
+        vdi_slice_ieq(v, vlen, "video_audio_zoom_on")) {
+        *out_level = 1u;
+        return true;
+    }
+    if (vdi_slice_ieq(v, vlen, "audio_zoom_2")) {
+        *out_level = 2u;
+        return true;
+    }
+    if (vdi_slice_ieq(v, vlen, "audio_zoom_3")) {
+        *out_level = 3u;
+        return true;
+    }
+    unsigned long ul = 0ul;
+    if (vdi_parse_nonneg_int_slice(v, vlen, &ul)) {
+        *out_level = (ul > VDI_AZ_MAX_LEVEL) ? VDI_AZ_MAX_LEVEL : (uint32_t)ul;
+        return true;
+    }
+    return false;
+}
+
+static bool vdi_parse_wind_mode_val(const char *v, size_t vlen, uint32_t *out_wm) {
+    vdi_trim_slice(&v, &vlen);
+    if (vlen == 0u) return false;
+    if (vdi_slice_ieq(v, vlen, "auto")) {
+        *out_wm = VDI_AZ_WIND_AUTO;
+        return true;
+    }
+    if (vdi_slice_ieq(v, vlen, "0") || vdi_slice_ieq(v, vlen, "off") ||
+        vdi_slice_ieq(v, vlen, "false") || vdi_slice_ieq(v, vlen, "disable") ||
+        vdi_slice_ieq(v, vlen, "disabled") || vdi_slice_ieq(v, vlen, "wind_noise_off")) {
+        *out_wm = VDI_AZ_WIND_FORCE_OFF;
+        return true;
+    }
+    if (vdi_slice_ieq(v, vlen, "1") || vdi_slice_ieq(v, vlen, "2") ||
+        vdi_slice_ieq(v, vlen, "on") || vdi_slice_ieq(v, vlen, "true") ||
+        vdi_slice_ieq(v, vlen, "enable") || vdi_slice_ieq(v, vlen, "enabled") ||
+        vdi_slice_ieq(v, vlen, "wind_noise_on")) {
+        *out_wm = VDI_AZ_WIND_FORCE_ON;
+        return true;
+    }
+    return false;
+}
+
+static bool vdi_is_az_level_key(const char *k, size_t klen) {
+    return vdi_slice_ieq(k, klen, "audio_zoom") ||
+           vdi_slice_ieq(k, klen, "video_audio_zoom") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_level") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_mode") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_state") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_enable") ||
+           vdi_slice_ieq(k, klen, "setaudiozoomextra");
+}
+
+static bool vdi_is_az_ratio_key(const char *k, size_t klen) {
+    return vdi_slice_ieq(k, klen, "zoom_ratio") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_ratio");
+}
+
+static bool vdi_is_az_gain_key(const char *k, size_t klen) {
+    return vdi_slice_ieq(k, klen, "audio_zoom_gain") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_mid_gain");
+}
+
+static bool vdi_is_wind_key(const char *k, size_t klen) {
+    return vdi_slice_ieq(k, klen, "wind_noise") ||
+           vdi_slice_ieq(k, klen, "wind_noise_suppression") ||
+           vdi_slice_ieq(k, klen, "set_wind_noise_suppression") ||
+           vdi_slice_ieq(k, klen, "setwindnoisesuppression") ||
+           vdi_slice_ieq(k, klen, "wind_noise_filter") ||
+           vdi_slice_ieq(k, klen, "audio_wind_noise");
+}
+
+static bool vdi_is_az_ignored_key(const char *k, size_t klen) {
+    return vdi_slice_ieq(k, klen, "audio_zoom_timestamp") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_three_toast") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_popup_hide") ||
+           vdi_slice_ieq(k, klen, "audio_zoom_popup_show") ||
+           vdi_slice_ieq(k, klen, "wind_noise_suppression_report");
+}
+
+static bool vdi_parse_audio_zoom_params(const char *condition, const char *value,
+                                        uint64_t cur_packed, uint64_t *out_packed,
+                                        bool *out_zoom_activate_req) {
+    if (!value || !out_packed) return false;
+    if (out_zoom_activate_req) *out_zoom_activate_req = false;
+    uint32_t level = vdi_az_level(cur_packed);
+    uint32_t wind_mode = vdi_az_wind_mode(cur_packed);
+    bool has_gain = vdi_az_has_gain(cur_packed);
+    bool has_ratio = vdi_az_has_ratio(cur_packed);
+    bool ratio_driven = vdi_az_ratio_driven(cur_packed);
+    uint32_t zoom_x100 = vdi_az_zoom_x100(cur_packed);
+    uint32_t gain_q12 = vdi_az_gain_q12(cur_packed);
+    bool matched = false;
+    bool explicit_off = false;
+    bool explicit_on = false;
+    bool ratio_in_call = false;
+    bool gain_in_call = false;
+    bool zoom_activate_req = false;
+
+    const char *ck = condition ? condition : "";
+    size_t ck_len = strnlen(ck, 128u);
+    vdi_trim_slice(&ck, &ck_len);
+
+    size_t vtotal = strnlen(value, VDI_AZ_SCAN_MAX_BYTES);
+    bool tail_truncated = (vtotal == VDI_AZ_SCAN_MAX_BYTES &&
+                           value[vtotal] != '\0' &&
+                           value[vtotal] != ';' &&
+                           value[vtotal] != ',');
+    size_t pos = 0u;
+    while (pos < vtotal) {
+        size_t start = pos;
+        while (pos < vtotal && value[pos] != ';' && value[pos] != ',') {
+            pos++;
+        }
+        if (tail_truncated && pos == vtotal) {
+            break; /* drop trailing token cut in half by VDI_AZ_SCAN_MAX_BYTES */
+        }
+        const char *tok = value + start;
+        size_t tlen = pos - start;
+        if (pos < vtotal) pos++;
+        vdi_trim_slice(&tok, &tlen);
+        if (tlen == 0u) continue;
+
+        /* Find '=' (or ':' only if no '=' present) */
+        const char *sep = memchr(tok, '=', tlen);
+        if (!sep) {
+            const char *col = memchr(tok, ':', tlen);
+            if (col) {
+                const char *pk = tok;
+                size_t pk_len = (size_t)(col - tok);
+                vdi_trim_slice(&pk, &pk_len);
+                if (vdi_is_az_level_key(pk, pk_len) || vdi_is_az_ratio_key(pk, pk_len) ||
+                    vdi_is_az_gain_key(pk, pk_len) || vdi_is_wind_key(pk, pk_len) ||
+                    vdi_is_az_ignored_key(pk, pk_len)) {
+                    sep = col;
+                }
+            }
+        }
+
+        if (sep) {
+            const char *k = tok;
+            size_t klen = (size_t)(sep - tok);
+            const char *v = sep + 1;
+            size_t vlen = tlen - (size_t)(sep - tok) - 1u;
+            vdi_trim_slice(&k, &klen);
+            vdi_trim_slice(&v, &vlen);
+            if (klen == 0u) continue;
+
+            if (vdi_is_az_ignored_key(k, klen)) {
+                matched = true;
+            } else if (vdi_is_az_level_key(k, klen)) {
+                matched = true;
+                uint32_t nl = 0u;
+                if (vdi_parse_zoom_level_val(v, vlen, &nl)) {
+                    level = nl;
+                    ratio_driven = false;
+                    if (nl == 0u) {
+                        explicit_off = true;
+                        explicit_on = false;
+                        ratio_in_call = false;
+                        gain_in_call = false;
+                        zoom_activate_req = false;
+                        has_ratio = false;
+                        has_gain = false;
+                        zoom_x100 = VDI_AZ_ZOOM_MIN_X100;
+                        gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+                    } else {
+                        explicit_on = true;
+                        explicit_off = false;
+                        zoom_activate_req = true;
+                        if (!ratio_in_call) {
+                            has_ratio = false;
+                            zoom_x100 = VDI_AZ_ZOOM_MIN_X100;
+                        }
+                        if (!gain_in_call) {
+                            has_gain = false;
+                            gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+                        }
+                    }
+                }
+            } else if (vdi_is_az_ratio_key(k, klen)) {
+                matched = true;
+                double r = 0.0;
+                if (vdi_parse_finite_double(v, vlen, &r) && r > 0.0) {
+                    if (r < 1.0) r = 1.0;
+                    if (r > 120.0) r = 120.0;
+                    uint32_t zx = (uint32_t)(r * 100.0 + 0.5);
+                    if (zx < VDI_AZ_ZOOM_MIN_X100) zx = VDI_AZ_ZOOM_MIN_X100;
+                    if (zx > VDI_AZ_ZOOM_MAX_X100) zx = VDI_AZ_ZOOM_MAX_X100;
+                    if (!explicit_off) {
+                        ratio_in_call = true;
+                        zoom_x100 = zx;
+                        has_ratio = (zx > VDI_AZ_ZOOM_MIN_X100);
+                        if (has_ratio) {
+                            zoom_activate_req = true;
+                        }
+                        if (!explicit_on && (level == 0u || ratio_driven)) {
+                            if (has_ratio) {
+                                level = (zx >= 1000u) ? 3u : ((zx >= 300u) ? 2u : 1u);
+                                ratio_driven = true;
+                            } else if (ratio_driven) {
+                                level = 0u;
+                                ratio_driven = false;
+                                has_gain = false;
+                                gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+                            }
+                        }
+                    }
+                }
+            } else if (vdi_is_az_gain_key(k, klen)) {
+                matched = true;
+                double g = 0.0;
+                if (vdi_parse_finite_double(v, vlen, &g) && g > 0.0) {
+                    if (g < 1.0) g = 1.0;
+                    if (g > 4.0) g = 4.0;
+                    uint32_t gq = (uint32_t)(g * 4096.0 + 0.5);
+                    if (!explicit_off) {
+                        gain_in_call = true;
+                        gain_q12 = gq;
+                        has_gain = true;
+                    }
+                }
+            } else if (vdi_is_wind_key(k, klen)) {
+                matched = true;
+                uint32_t wm = VDI_AZ_WIND_AUTO;
+                if (vdi_parse_wind_mode_val(v, vlen, &wm)) {
+                    wind_mode = wm;
+                }
+            }
+        } else {
+            /* Bare token */
+            if (vdi_is_az_ignored_key(tok, tlen)) {
+                matched = true;
+            } else if (vdi_slice_ieq(tok, tlen, "audio_zoom_0") ||
+                       vdi_slice_ieq(tok, tlen, "audio_zoom_off") ||
+                       vdi_slice_ieq(tok, tlen, "video_audio_zoom_off")) {
+                matched = true;
+                level = 0u;
+                ratio_driven = false;
+                explicit_off = true;
+                explicit_on = false;
+                ratio_in_call = false;
+                gain_in_call = false;
+                zoom_activate_req = false;
+                has_ratio = false;
+                has_gain = false;
+                zoom_x100 = VDI_AZ_ZOOM_MIN_X100;
+                gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+            } else if (vdi_slice_ieq(tok, tlen, "audio_zoom_1") ||
+                       vdi_slice_ieq(tok, tlen, "audio_zoom_on") ||
+                       vdi_slice_ieq(tok, tlen, "video_audio_zoom_on")) {
+                matched = true;
+                level = 1u;
+                ratio_driven = false;
+                explicit_on = true;
+                explicit_off = false;
+                zoom_activate_req = true;
+                if (!ratio_in_call) { has_ratio = false; zoom_x100 = VDI_AZ_ZOOM_MIN_X100; }
+                if (!gain_in_call) { has_gain = false; gain_q12 = VDI_AZ_GAIN_MIN_Q12; }
+            } else if (vdi_slice_ieq(tok, tlen, "audio_zoom_2")) {
+                matched = true;
+                level = 2u;
+                ratio_driven = false;
+                explicit_on = true;
+                explicit_off = false;
+                zoom_activate_req = true;
+                if (!ratio_in_call) { has_ratio = false; zoom_x100 = VDI_AZ_ZOOM_MIN_X100; }
+                if (!gain_in_call) { has_gain = false; gain_q12 = VDI_AZ_GAIN_MIN_Q12; }
+            } else if (vdi_slice_ieq(tok, tlen, "audio_zoom_3")) {
+                matched = true;
+                level = 3u;
+                ratio_driven = false;
+                explicit_on = true;
+                explicit_off = false;
+                zoom_activate_req = true;
+                if (!ratio_in_call) { has_ratio = false; zoom_x100 = VDI_AZ_ZOOM_MIN_X100; }
+                if (!gain_in_call) { has_gain = false; gain_q12 = VDI_AZ_GAIN_MIN_Q12; }
+            } else if (vdi_slice_ieq(tok, tlen, "wind_noise_on") ||
+                       vdi_slice_ieq(tok, tlen, "wind_noise_suppression_on")) {
+                matched = true;
+                wind_mode = VDI_AZ_WIND_FORCE_ON;
+            } else if (vdi_slice_ieq(tok, tlen, "wind_noise_off") ||
+                       vdi_slice_ieq(tok, tlen, "wind_noise_suppression_off")) {
+                matched = true;
+                wind_mode = VDI_AZ_WIND_FORCE_OFF;
+            } else if (ck_len > 0u) {
+                if (vdi_is_az_level_key(ck, ck_len)) {
+                    matched = true;
+                    uint32_t nl = 0u;
+                    if (vdi_parse_zoom_level_val(tok, tlen, &nl)) {
+                        level = nl;
+                        ratio_driven = false;
+                        if (nl == 0u) {
+                            explicit_off = true;
+                            explicit_on = false;
+                            ratio_in_call = false;
+                            gain_in_call = false;
+                            zoom_activate_req = false;
+                            has_ratio = false;
+                            has_gain = false;
+                            zoom_x100 = VDI_AZ_ZOOM_MIN_X100;
+                            gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+                        } else {
+                            explicit_on = true;
+                            explicit_off = false;
+                            zoom_activate_req = true;
+                            if (!ratio_in_call) { has_ratio = false; zoom_x100 = VDI_AZ_ZOOM_MIN_X100; }
+                            if (!gain_in_call) { has_gain = false; gain_q12 = VDI_AZ_GAIN_MIN_Q12; }
+                        }
+                    }
+                } else if (vdi_is_wind_key(ck, ck_len)) {
+                    matched = true;
+                    uint32_t wm = VDI_AZ_WIND_AUTO;
+                    if (vdi_parse_wind_mode_val(tok, tlen, &wm)) {
+                        wind_mode = wm;
+                    }
+                } else if (vdi_is_az_ratio_key(ck, ck_len)) {
+                    matched = true;
+                    double r = 0.0;
+                    if (vdi_parse_finite_double(tok, tlen, &r) && r > 0.0) {
+                        if (r < 1.0) r = 1.0;
+                        if (r > 120.0) r = 120.0;
+                        uint32_t zx = (uint32_t)(r * 100.0 + 0.5);
+                        if (zx < VDI_AZ_ZOOM_MIN_X100) zx = VDI_AZ_ZOOM_MIN_X100;
+                        if (zx > VDI_AZ_ZOOM_MAX_X100) zx = VDI_AZ_ZOOM_MAX_X100;
+                        if (!explicit_off) {
+                            ratio_in_call = true;
+                            zoom_x100 = zx;
+                            has_ratio = (zx > VDI_AZ_ZOOM_MIN_X100);
+                            if (has_ratio) {
+                                zoom_activate_req = true;
+                            }
+                            if (!explicit_on && (level == 0u || ratio_driven)) {
+                                if (has_ratio) {
+                                    level = (zx >= 1000u) ? 3u : ((zx >= 300u) ? 2u : 1u);
+                                    ratio_driven = true;
+                                } else if (ratio_driven) {
+                                    level = 0u;
+                                    ratio_driven = false;
+                                    has_gain = false;
+                                    gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+                                }
+                            }
+                        }
+                    }
+                } else if (vdi_is_az_gain_key(ck, ck_len)) {
+                    matched = true;
+                    double g = 0.0;
+                    if (vdi_parse_finite_double(tok, tlen, &g) && g > 0.0) {
+                        if (g < 1.0) g = 1.0;
+                        if (g > 4.0) g = 4.0;
+                        if (!explicit_off) {
+                            gain_in_call = true;
+                            gain_q12 = (uint32_t)(g * 4096.0 + 0.5);
+                            has_gain = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!matched) {
+        return false;
+    }
+    if (level == 0u) {
+        has_gain = false;
+        gain_q12 = VDI_AZ_GAIN_MIN_Q12;
+        has_ratio = false;
+        zoom_x100 = VDI_AZ_ZOOM_MIN_X100;
+        ratio_driven = false;
+    }
+    *out_packed = vdi_az_pack(level, wind_mode, has_gain, has_ratio, ratio_driven, zoom_x100, gain_q12);
+    if (out_zoom_activate_req) {
+        *out_zoom_activate_req = (zoom_activate_req && level > 0u);
+    }
+    return true;
+}
+
+static void vdi_az_hpf_reset(struct vdi_az_hpf_biquad *h) {
+    if (!h) return;
+    h->z1[0] = 0.0; h->z1[1] = 0.0;
+    h->z2[0] = 0.0; h->z2[1] = 0.0;
+    h->active = false;
+}
+
+/* 2nd-order Butterworth HPF (Q = 1/sqrt(2)) at 120 Hz using bilinear transform.
+ * Uses 3-term Maclaurin tan(x) = x + x^3/3 + 2x^5/15 (x <= 0.04712 @ 8kHz, rel err < 1.7e-8)
+ * to preserve zero libm dependency in OHOS musl DSO. */
+static inline uint32_t vdi_az_clamp_sr(uint32_t sr) {
+    if (sr < 8000u) return 48000u;
+    if (sr > 384000u) return 384000u;
+    return sr;
+}
+
+static void vdi_az_hpf_recalc(struct vdi_az_hpf_biquad *h, uint32_t sr) {
+    if (!h) return;
+    sr = vdi_az_clamp_sr(sr);
+    const double pi = 3.14159265358979323846;
+    const double sqrt2 = 1.41421356237309504880;
+    double x = pi * VDI_AZ_HPF_CUTOFF_HZ / (double)sr;
+    double x2 = x * x;
+    double k = x * (1.0 + x2 * ((1.0 / 3.0) + x2 * (2.0 / 15.0)));
+    double k2 = k * k;
+    double norm = 1.0 / (1.0 + sqrt2 * k + k2);
+    h->b0 = norm;
+    h->b1 = -2.0 * norm;
+    h->b2 = norm;
+    h->a1 = 2.0 * (k2 - 1.0) * norm;
+    h->a2 = (1.0 - sqrt2 * k + k2) * norm;
+    h->z1[0] = 0.0; h->z1[1] = 0.0;
+    h->z2[0] = 0.0; h->z2[1] = 0.0;
+    h->sample_rate = sr;
+    h->active = true;
+}
+
+static inline double vdi_az_hpf_step(struct vdi_az_hpf_biquad *h, unsigned ch, double x) {
+    double y = h->b0 * x + h->z1[ch];
+    double nz1 = h->b1 * x - h->a1 * y + h->z2[ch];
+    double nz2 = h->b2 * x - h->a2 * y;
+    if (!vdi_is_finite_double(y) || !vdi_is_finite_double(nz1) || !vdi_is_finite_double(nz2)) {
+        h->z1[ch] = 0.0;
+        h->z2[ch] = 0.0;
+        return 0.0;
+    }
+    if (nz1 > -VDI_AZ_DENORM_EPS && nz1 < VDI_AZ_DENORM_EPS) nz1 = 0.0;
+    if (nz2 > -VDI_AZ_DENORM_EPS && nz2 < VDI_AZ_DENORM_EPS) nz2 = 0.0;
+    h->z1[ch] = nz1;
+    h->z2[ch] = nz2;
+    return y;
+}
+
+static inline int16_t vdi_double_to_s16_sat(double v) {
+    if (!(v == v)) return 0;
+    if (v >= 32767.0) return 32767;
+    if (v <= -32768.0) return -32768;
+    return (int16_t)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+}
+
+static void vdi_az_compute_gains(uint64_t az_packed, double *out_mid, double *out_side) {
+    uint32_t level = vdi_az_level(az_packed);
+    if (level == 0u) {
+        *out_mid = 1.0;
+        *out_side = 1.0;
+        return;
+    }
+    double mid = 1.25;
+    double side = 0.50;
+    if (level == 2u) {
+        mid = 1.55;
+        side = 0.25;
+    } else if (level >= 3u) {
+        mid = 1.85;
+        side = 0.15;
+    }
+    if (vdi_az_has_ratio(az_packed)) {
+        uint32_t zx = vdi_az_zoom_x100(az_packed);
+        if (zx > VDI_AZ_ZOOM_MIN_X100) {
+            double zr = (double)zx / 100.0;
+            double t = (zr - 1.0) / 9.0;
+            if (t > 1.0) t = 1.0;
+            double t_hi = (zr > 10.0) ? ((zr - 10.0) / 110.0) : 0.0;
+            if (t_hi > 1.0) t_hi = 1.0;
+            double r_mid = 1.15 + 0.65 * t + 0.20 * t_hi;
+            double r_side = 0.65 - 0.45 * t - 0.05 * t_hi;
+            if (vdi_az_ratio_driven(az_packed)) {
+                mid = r_mid;
+                side = r_side;
+            } else {
+                if (r_mid > mid) mid = r_mid;
+                if (r_side < side) side = r_side;
+            }
+        }
+    }
+    if (vdi_az_has_gain(az_packed)) {
+        mid = (double)vdi_az_gain_q12(az_packed) / 4096.0;
+    }
+    if (mid < 1.0) mid = 1.0;
+    if (mid > 4.0) mid = 4.0;
+    if (side < 0.10) side = 0.10;
+    if (side > 1.0) side = 1.0;
+    *out_mid = mid;
+    *out_side = side;
+}
+
+static void vdi_capture_apply_audio_zoom_s16(struct vdi_capture *c, int16_t *buf,
+                                             uint32_t frames, uint32_t ch,
+                                             uint32_t sr, uint64_t az_packed) {
+    if (!c || !buf || frames == 0u || ch == 0u || ch > 2u || c->is_incall_rec || c->is_voice_comm) return;
+    uint32_t level = vdi_az_level(az_packed);
+    uint32_t wm = vdi_az_wind_mode(az_packed);
+    bool ms_on = (level > 0u);
+    bool hpf_on = (wm == VDI_AZ_WIND_FORCE_ON) || (wm == VDI_AZ_WIND_AUTO && ms_on);
+    if (!ms_on && !hpf_on) {
+        if (c->az_hpf.active) {
+            vdi_az_hpf_reset(&c->az_hpf);
+        }
+        return; /* Bit-exact bypass when AudioZoom & WindNoise HPF are off */
+    }
+    if (hpf_on) {
+        uint32_t eff_sr = vdi_az_clamp_sr(sr);
+        if (!c->az_hpf.active || c->az_hpf.sample_rate != eff_sr) {
+            vdi_az_hpf_recalc(&c->az_hpf, eff_sr);
+        }
+    } else if (c->az_hpf.active) {
+        vdi_az_hpf_reset(&c->az_hpf);
+    }
+
+    double mid_g = 1.0;
+    double side_g = 1.0;
+    if (ms_on) {
+        vdi_az_compute_gains(az_packed, &mid_g, &side_g);
+    }
+
+    if (ch == 2u) {
+        for (uint32_t f = 0u; f < frames; f++) {
+            double l = (double)buf[f * 2u];
+            double r = (double)buf[f * 2u + 1u];
+            if (hpf_on) {
+                l = vdi_az_hpf_step(&c->az_hpf, 0u, l);
+                r = vdi_az_hpf_step(&c->az_hpf, 1u, r);
+            }
+            if (ms_on) {
+                double m = 0.5 * (l + r);
+                double s = 0.5 * (l - r);
+                l = m * mid_g + s * side_g;
+                r = m * mid_g - s * side_g;
+            }
+            buf[f * 2u] = vdi_double_to_s16_sat(l);
+            buf[f * 2u + 1u] = vdi_double_to_s16_sat(r);
+        }
+    } else {
+        for (uint32_t f = 0u; f < frames; f++) {
+            double x = (double)buf[f];
+            if (hpf_on) {
+                x = vdi_az_hpf_step(&c->az_hpf, 0u, x);
+            }
+            if (ms_on) {
+                x *= mid_g;
+            }
+            buf[f] = vdi_double_to_s16_sat(x);
+        }
+    }
+}
+
+static bool handle_audio_zoom_param_locked(struct vdi_adapter *a, const char *condition,
+                                           const char *value, uint64_t *out_new_packed,
+                                           bool *out_need_back_mic, bool *out_zoom_activate_req) {
+    if (!a || !value) return false;
+    uint64_t cur = __atomic_load_n(&a->audio_zoom_atomic, __ATOMIC_ACQUIRE);
+    uint64_t nxt = cur;
+    bool zoom_act = false;
+    if (!vdi_parse_audio_zoom_params(condition, value, cur, &nxt, &zoom_act)) {
+        return false;
+    }
+    __atomic_store_n(&a->audio_zoom_atomic, nxt, __ATOMIC_RELEASE);
+    a->audio_zoom_ack_count++;
+    if (out_new_packed) *out_new_packed = nxt;
+    if (out_zoom_activate_req) *out_zoom_activate_req = zoom_act;
+    if (out_need_back_mic) {
+        bool turning_on = (vdi_az_level(cur) == 0u && vdi_az_level(nxt) > 0u);
+        bool ext_mic = a->has_explicit_in_route &&
+                       (a->explicit_in_route == DIJUN_AUDIO_ROUTE_HEADSET_MIC ||
+                        a->explicit_in_route == DIJUN_AUDIO_ROUTE_USB_MIC ||
+                        a->explicit_in_route == DIJUN_AUDIO_ROUTE_BT_SCO_MIC);
+        bool in_call = a->explicit_in_call ||
+                       (a->explicit_call_mode == DIJUN_AUDIO_MODE_IN_CALL) ||
+                       (a->explicit_call_mode == DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+        *out_need_back_mic = (turning_on && a->active_captures > 0u && !ext_mic && !in_call);
+    }
+    return true;
+}
+
 static int32_t render_add_audio_effect(struct IAudioRenderVdi *self, uint64_t effectid) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
@@ -1358,7 +2581,7 @@ static int32_t render_set_extra_params(struct IAudioRenderVdi *self, const char 
                         &rreq, sizeof(rreq), NULL, 0, NULL, NULL, 0, NULL);
         if (rc == 0) {
             if (r->last_route_id != target_route) {
-                dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+                dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
             }
             r->last_route_id = target_route;
         }
@@ -1471,7 +2694,61 @@ static int32_t render_select_scene(struct IAudioRenderVdi *self,
         }
     }
     if (rc == 0 && (r->last_route_id != prev_route || !prev_mode_known || r->last_call_mode != prev_mode)) {
-        dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->attrs.channelCount);
+        if (r->last_route_id != prev_route &&
+            (prev_route == DIJUN_AUDIO_ROUTE_DP_AUX || r->last_route_id == DIJUN_AUDIO_ROUTE_DP_AUX ||
+             prev_route == DIJUN_AUDIO_ROUTE_USB_HEADSET || r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET)) {
+            unsigned sb = format_sample_bytes(r->attrs.format);
+            if (sb == 0u) sb = 2u;
+            bool new_dp_native = (r->last_route_id == DIJUN_AUDIO_ROUTE_DP_AUX) &&
+                                 (r->attrs.channelCount >= 1u && r->attrs.channelCount <= 8u);
+            uint32_t new_bch = vdi_backend_channels_for_route(r->attrs.channelCount, r->last_route_id);
+            bool new_downmix = (!new_dp_native) && (r->attrs.channelCount > 2u);
+            bool new_mch = (r->attrs.type == AUDIO_VDI_MULTI_CHANNEL) || (r->attrs.channelCount > 2u);
+            uint32_t new_bw = new_downmix
+                                  ? 16u
+                                  : ((r->attrs.format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT)
+                                         ? ((r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET || new_dp_native) ? 32u : 16u)
+                                         : (sb * 8u));
+            uint32_t new_flags = new_mch
+                                     ? DIJUN_AUDIO_FLAG_MULTICHANNEL
+                                     : ((r->attrs.type == AUDIO_VDI_MMAP_NOIRQ)
+                                            ? DIJUN_AUDIO_FLAG_LOW_LATENCY
+                                            : DIJUN_AUDIO_FLAG_PRIMARY);
+            new_flags |= DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP;
+            if (r->last_route_id == DIJUN_AUDIO_ROUTE_USB_HEADSET && !new_downmix) {
+                new_flags |= DIJUN_AUDIO_FLAG_USB_BIT_PERFECT;
+            } else if (new_dp_native) {
+                new_flags |= DIJUN_AUDIO_FLAG_DP_BIT_EXACT;
+            }
+            bool backend_changed = (r->open_req.channels != new_bch) ||
+                                   (r->open_req.bit_width != new_bw) ||
+                                   (r->open_req.stream_flags != new_flags);
+            r->backend_channels = new_bch;
+            r->downmix_active = new_downmix;
+            r->open_req.channels = new_bch;
+            r->open_req.bit_width = new_bw;
+            r->open_req.stream_flags = new_flags;
+            r->open_req.initial_route = r->last_route_id;
+            if (backend_changed && r->stream_id != 0u) {
+                bool was_running = r->running;
+                /* Stop active mmap worker thread cleanly BEFORE munmap(shm_ring) in close_backend! */
+                if (r->mmap_thread_alive) {
+                    pthread_t mtid = r->mmap_tid;
+                    __atomic_store_n(&r->mmap_stop_atomic, 1u, __ATOMIC_RELEASE);
+                    r->mmap_thread_alive = false;
+                    pthread_mutex_unlock(&r->lock);
+                    (void)pthread_join(mtid, NULL);
+                    pthread_mutex_lock(&r->lock);
+                }
+                if (r->stream_id != 0u) {
+                    (void)render_close_backend_locked(r);
+                }
+                r->running = false;
+                r->paused = false;
+                rc = was_running ? render_start_locked(r) : render_ensure_backend_locked(r);
+            }
+        }
+        dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
     }
     pthread_mutex_unlock(&r->lock);
 
@@ -1490,7 +2767,184 @@ static int32_t render_select_scene(struct IAudioRenderVdi *self,
     return rc;
 }
 
+static int32_t render_reg_callback(struct IAudioRenderVdi *self, RenderCallbackVdi audioCallback, void *cookie) {
+    if (!self) return -EINVAL;
+    struct vdi_render *r = (struct vdi_render *)self;
+    pthread_mutex_lock(&r->lock);
+    r->reg_cb = audioCallback;
+    r->reg_cb_cookie = cookie;
+    pthread_mutex_unlock(&r->lock);
+    return 0;
+}
+
+static int32_t render_req_mmap_buffer(struct IAudioRenderVdi *self, int32_t reqSize,
+                                      struct AudioMmapBufferDescriptorVdi *desc) {
+    if (!self || !desc) return -EINVAL;
+    struct vdi_render *r = (struct vdi_render *)self;
+    pthread_mutex_lock(&r->lock);
+    uint32_t sr = (r->attrs.sampleRate >= 8000u) ? r->attrs.sampleRate : 48000u;
+    unsigned sb = format_sample_bytes(r->attrs.format);
+    if (sb == 0) sb = 2u;
+    uint32_t ch = (r->attrs.channelCount >= 1u && r->attrs.channelCount <= DIJUN_VDI_MAX_CHANNELS)
+                      ? r->attrs.channelCount
+                      : 2u;
+    uint32_t bpf = ch * sb;
+    uint32_t xfer = sr / 200u; /* 5 ms fast period (240 frames @ 48 kHz) */
+    if (xfer < 40u) xfer = 40u;
+    uint32_t total = (reqSize > 0) ? (uint32_t)reqSize : (xfer * 8u);
+    if (total < xfer * 4u) total = xfer * 4u;
+    if ((total % xfer) != 0u) total = ((total + xfer - 1u) / xfer) * xfer;
+    if (total > 65536u) total = 65536u;
+    size_t map_sz = (size_t)total * bpf;
+
+    if (!r->mmap_addr || r->mmap_bytes < map_sz) {
+        if (r->mmap_addr && r->mmap_bytes > 0) {
+            munmap(r->mmap_addr, r->mmap_bytes);
+            r->mmap_addr = NULL;
+        }
+        if (r->mmap_fd >= 0) {
+            close(r->mmap_fd);
+            r->mmap_fd = -1;
+        }
+        int mfd = memfd_create("dijun_vdi_ren_mmap", MFD_CLOEXEC);
+        if (mfd < 0) {
+            int e = -errno;
+            pthread_mutex_unlock(&r->lock);
+            return e;
+        }
+        if (ftruncate(mfd, (off_t)map_sz) != 0) {
+            int e = -errno;
+            close(mfd);
+            pthread_mutex_unlock(&r->lock);
+            return e;
+        }
+        void *addr = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        if (addr == MAP_FAILED) {
+            int e = -errno;
+            close(mfd);
+            pthread_mutex_unlock(&r->lock);
+            return e;
+        }
+        r->mmap_fd = mfd;
+        r->mmap_addr = (uint8_t *)addr;
+        r->mmap_bytes = map_sz;
+    }
+    r->mmap_total_frames = total;
+    r->mmap_xfer_frames = xfer;
+    __atomic_store_n(&r->mmap_frames_atomic, 0ull, __ATOMIC_RELEASE);
+
+    /* AudioRenderReqMmapBufferVdi takes ownership of desc->memoryFd without dup() */
+    int dup_fd = fcntl(r->mmap_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        int e = -errno;
+        pthread_mutex_unlock(&r->lock);
+        return e;
+    }
+    memset(desc, 0, sizeof(*desc));
+    desc->memoryAddress = (int8_t *)r->mmap_addr;
+    desc->memoryAddressLen = (uint32_t)r->mmap_bytes;
+    desc->memoryFd = dup_fd;
+    desc->totalBufferFrames = (int32_t)total;
+    desc->transferFrameSize = (int32_t)xfer;
+    desc->isShareable = 1;
+    desc->offset = 0u;
+    desc->filePath = "";
+    desc->syncInfoSize = 0u;
+    if (r->running && !r->paused) {
+        render_mmap_maybe_start_locked(r);
+    }
+    pthread_mutex_unlock(&r->lock);
+    return 0;
+}
+
+static int32_t render_get_mmap_pos(struct IAudioRenderVdi *self, uint64_t *frames,
+                                   struct AudioTimeStampVdi *ts) {
+    if (!self || !frames || !ts) return -EINVAL;
+    struct vdi_render *r = (struct vdi_render *)self;
+    uint64_t mf = __atomic_load_n(&r->mmap_frames_atomic, __ATOMIC_ACQUIRE);
+    uint64_t fw = __atomic_load_n(&r->frames_written_atomic, __ATOMIC_ACQUIRE);
+    *frames = (mf > fw) ? mf : fw;
+    struct timespec mono = { 0, 0 };
+    if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
+        ts->tvSec = (int64_t)mono.tv_sec;
+        ts->tvNSec = (int64_t)mono.tv_nsec;
+    } else {
+        uint32_t sr32 = __atomic_load_n(&r->sample_rate_atomic, __ATOMIC_ACQUIRE);
+        uint64_t sr = (sr32 >= 8000u) ? (uint64_t)sr32 : 48000ull;
+        ts->tvSec = (int64_t)(*frames / sr);
+        ts->tvNSec = (int64_t)(((*frames % sr) * 1000000000ull) / sr);
+    }
+    return 0;
+}
+
 /* ---------------- IAudioCaptureVdi Methods ---------------- */
+
+static int32_t capture_frame(struct IAudioCaptureVdi *self, int8_t *frame,
+                             uint32_t *frameLen, uint64_t *replyBytes);
+
+static void *capture_mmap_worker(void *arg) {
+    struct vdi_capture *c = (struct vdi_capture *)arg;
+    pthread_mutex_lock(&c->lock);
+    uint32_t total_f = c->mmap_total_frames;
+    uint32_t xfer_f = c->mmap_xfer_frames;
+    uint32_t sr = (c->attrs.sampleRate >= 8000u) ? c->attrs.sampleRate : 48000u;
+    unsigned sb = format_sample_bytes(c->attrs.format);
+    if (sb == 0) sb = 2u;
+    uint32_t bpf = c->attrs.channelCount * sb;
+    uint8_t *base = c->mmap_addr;
+    pthread_mutex_unlock(&c->lock);
+
+    if (!base || total_f == 0u || xfer_f == 0u || bpf == 0u) return NULL;
+    uint64_t sleep_ns = ((uint64_t)xfer_f * 1000000000ull) / (uint64_t)sr;
+    if (sleep_ns < 1000000ull) sleep_ns = 5000000ull;
+
+    while (__atomic_load_n(&c->mmap_stop_atomic, __ATOMIC_ACQUIRE) == 0u) {
+        uint64_t cur = __atomic_load_n(&c->mmap_frames_atomic, __ATOMIC_ACQUIRE);
+        uint32_t idx = (uint32_t)(cur % (uint64_t)total_f);
+        uint32_t first = total_f - idx;
+        if (first > xfer_f) first = xfer_f;
+        uint32_t flen1 = first * bpf;
+        uint64_t rep1 = 0;
+        if (capture_frame(&c->api, (int8_t *)(base + (size_t)idx * bpf), &flen1, &rep1) == 0 &&
+            first < xfer_f) {
+            uint32_t flen2 = (xfer_f - first) * bpf;
+            uint64_t rep2 = 0;
+            (void)capture_frame(&c->api, (int8_t *)base, &flen2, &rep2);
+        }
+        __atomic_store_n(&c->mmap_frames_atomic, cur + xfer_f, __ATOMIC_RELEASE);
+        struct timespec req_ts = {
+            .tv_sec = (time_t)(sleep_ns / 1000000000ull),
+            .tv_nsec = (long)(sleep_ns % 1000000000ull),
+        };
+        nanosleep(&req_ts, NULL);
+    }
+    return NULL;
+}
+
+static void capture_mmap_maybe_start_locked(struct vdi_capture *c) {
+    if (!c || !c->mmap_addr || c->mmap_thread_alive) return;
+    __atomic_store_n(&c->mmap_stop_atomic, 0u, __ATOMIC_RELEASE);
+    if (pthread_create(&c->mmap_tid, NULL, capture_mmap_worker, c) == 0) {
+        c->mmap_thread_alive = true;
+    }
+}
+
+static void capture_mmap_stop_unlocked(struct vdi_capture *c) {
+    if (!c) return;
+    pthread_t tid = 0;
+    bool need_join = false;
+    pthread_mutex_lock(&c->lock);
+    if (c->mmap_thread_alive) {
+        __atomic_store_n(&c->mmap_stop_atomic, 1u, __ATOMIC_RELEASE);
+        tid = c->mmap_tid;
+        c->mmap_thread_alive = false;
+        need_join = true;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (need_join) {
+        (void)pthread_join(tid, NULL);
+    }
+}
 
 static int capture_ctl(struct vdi_capture *c, uint16_t op, uint32_t arg) {
     struct dijun_audio_stream_cmd cmd = { .stream_id = c->stream_id, .arg_u32 = arg };
@@ -1502,7 +2956,11 @@ static int32_t capture_start(struct IAudioCaptureVdi *self) {
     struct vdi_capture *c = (struct vdi_capture *)self;
     pthread_mutex_lock(&c->lock);
     int rc = capture_ctl(c, DIJUN_AUDIO_OP_START_CAPTURE, 0);
-    if (rc == 0) c->running = true;
+    if (rc == 0) {
+        c->running = true;
+        c->paused = false;
+        capture_mmap_maybe_start_locked(c);
+    }
     pthread_mutex_unlock(&c->lock);
     return rc;
 }
@@ -1510,9 +2968,14 @@ static int32_t capture_start(struct IAudioCaptureVdi *self) {
 static int32_t capture_stop(struct IAudioCaptureVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_capture *c = (struct vdi_capture *)self;
+    capture_mmap_stop_unlocked(c);
     pthread_mutex_lock(&c->lock);
     int rc = capture_ctl(c, DIJUN_AUDIO_OP_STOP_CAPTURE, 0);
-    if (rc == 0) c->running = false;
+    if (rc == 0) {
+        c->running = false;
+        c->paused = false;
+        vdi_az_hpf_reset(&c->az_hpf);
+    }
     pthread_mutex_unlock(&c->lock);
     return rc;
 }
@@ -1579,13 +3042,13 @@ static void capture_pack_from_s16(const int16_t *src_s16,
             if (out_fmt == AUDIO_VDI_FORMAT_TYPE_PCM_16_BIT) {
                 memcpy(dfr + c * 2u, &s, 2u);
             } else if (out_fmt == AUDIO_VDI_FORMAT_TYPE_PCM_24_BIT) {
-                uint32_t u24 = (uint32_t)((int32_t)s << 8);
+                uint32_t u24 = (uint32_t)(int32_t)s << 8u;
                 dfr[c * 3u + 0u] = (uint8_t)(u24 & 0xFFu);
-                dfr[c * 3u + 1u] = (uint8_t)((u24 >> 8) & 0xFFu);
-                dfr[c * 3u + 2u] = (uint8_t)((u24 >> 16) & 0xFFu);
+                dfr[c * 3u + 1u] = (uint8_t)((u24 >> 8u) & 0xFFu);
+                dfr[c * 3u + 2u] = (uint8_t)((u24 >> 16u) & 0xFFu);
             } else if (out_fmt == AUDIO_VDI_FORMAT_TYPE_PCM_32_BIT) {
-                int32_t s32 = (int32_t)s << 16;
-                memcpy(dfr + c * 4u, &s32, 4u);
+                uint32_t u32 = (uint32_t)(int32_t)s << 16u;
+                memcpy(dfr + c * 4u, &u32, 4u);
             } else {
                 float fv = (float)s / 32768.0f;
                 memcpy(dfr + c * 4u, &fv, 4u);
@@ -1620,8 +3083,10 @@ static int32_t capture_frame(struct IAudioCaptureVdi *self, int8_t *frame,
     uint8_t *ring_base = (uint8_t *)ring + DIJUN_AUDIO_SHM_HEADER_BYTES;
     uint32_t rcap = ring->capacity_frames;
     uint32_t ring_ch = c->backend_channels ? c->backend_channels : 2u;
+    if (ring_ch > 2u) ring_ch = 2u;
     uint32_t ring_bpf = ring_ch * 2u;
     float scale = c->volume * (c->gain > 0.0f ? c->gain : 1.0f);
+    uint64_t az_packed = c->adapter ? __atomic_load_n(&c->adapter->audio_zoom_atomic, __ATOMIC_ACQUIRE) : 0ull;
     int16_t tmp_s16[512 * 2];
 
     uint32_t got_frames = 0;
@@ -1657,6 +3122,7 @@ static int32_t capture_frame(struct IAudioCaptureVdi *self, int8_t *frame,
         }
         __atomic_store_n(&ring->read_frames, rd + chunk, __ATOMIC_RELEASE);
 
+        vdi_capture_apply_audio_zoom_s16(c, tmp_s16, chunk, ring_ch, c->attrs.sampleRate, az_packed);
         uint8_t *dst = (uint8_t *)frame + (size_t)got_frames * out_bpf;
         capture_pack_from_s16(tmp_s16, chunk, ring_ch, out_ch, c->attrs.format, scale, dst);
         got_frames += chunk;
@@ -1754,6 +3220,9 @@ static int32_t capture_set_sample_attributes(struct IAudioCaptureVdi *self,
     }
     struct vdi_capture *c = (struct vdi_capture *)self;
     pthread_mutex_lock(&c->lock);
+    if (c->attrs.sampleRate != attrs->sampleRate) {
+        vdi_az_hpf_reset(&c->az_hpf);
+    }
     c->attrs = *attrs;
     pthread_mutex_unlock(&c->lock);
     return 0;
@@ -1771,6 +3240,17 @@ static int32_t capture_get_current_channel_id(struct IAudioCaptureVdi *self, uin
 static int32_t capture_set_extra_params(struct IAudioCaptureVdi *self, const char *keyValueList) {
     if (!self || !keyValueList) return -EINVAL;
     struct vdi_capture *c = (struct vdi_capture *)self;
+    bool az_active_req = false;
+    if (c->adapter) {
+        pthread_mutex_lock(&c->adapter->lock);
+        uint64_t az_new = 0ull;
+        bool zact = false;
+        if (handle_audio_zoom_param_locked(c->adapter, NULL, keyValueList, &az_new, NULL, &zact)) {
+            az_active_req = zact;
+        }
+        pthread_mutex_unlock(&c->adapter->lock);
+    }
+    pthread_mutex_lock(&c->lock);
     uint32_t target_in = 0u;
     const char *p = strstr(keyValueList, "attr-route=");
     if (p) {
@@ -1779,22 +3259,28 @@ static int32_t capture_set_extra_params(struct IAudioCaptureVdi *self, const cha
         if (ep != p + 11 && is_in_pin((enum AudioPortPinVdi)v)) {
             target_in = in_pin_to_route_id((enum AudioPortPinVdi)v);
         }
-    } else if (strstr(keyValueList, "camcorder") != NULL || strstr(keyValueList, "zoom_ratio=") != NULL) {
+    } else if (!c->is_incall_rec && !c->is_voice_comm &&
+               (az_active_req || vdi_str_icontains(keyValueList, "camcorder"))) {
+        uint32_t pnp_in = 0u;
+        read_pnp_state_routes(NULL, &pnp_in);
         if (c->last_route_id != DIJUN_AUDIO_ROUTE_HEADSET_MIC &&
-            c->last_route_id != DIJUN_AUDIO_ROUTE_USB_MIC) {
+            c->last_route_id != DIJUN_AUDIO_ROUTE_USB_MIC &&
+            c->last_route_id != DIJUN_AUDIO_ROUTE_BT_SCO_MIC &&
+            pnp_in != DIJUN_AUDIO_ROUTE_HEADSET_MIC &&
+            pnp_in != DIJUN_AUDIO_ROUTE_USB_MIC &&
+            pnp_in != DIJUN_AUDIO_ROUTE_BT_SCO_MIC) {
             target_in = DIJUN_AUDIO_ROUTE_BACK_MIC;
         }
     }
-    if (target_in >= DIJUN_AUDIO_ROUTE_BUILTIN_MIC) {
+    int rc = 0;
+    if (target_in >= DIJUN_AUDIO_ROUTE_BUILTIN_MIC && target_in != c->last_route_id) {
         struct dijun_audio_route_req rreq = { .route_id = target_in, .call_mode = 0u };
-        pthread_mutex_lock(&c->lock);
-        int rc = sc_rpc(c->sock_fd, &c->req_seq, DIJUN_AUDIO_OP_SET_ROUTE,
-                        &rreq, sizeof(rreq), NULL, 0, NULL, NULL, 0, NULL);
+        rc = sc_rpc(c->sock_fd, &c->req_seq, DIJUN_AUDIO_OP_SET_ROUTE,
+                    &rreq, sizeof(rreq), NULL, 0, NULL, NULL, 0, NULL);
         if (rc == 0) c->last_route_id = target_in;
-        pthread_mutex_unlock(&c->lock);
-        return rc;
     }
-    return 0;
+    pthread_mutex_unlock(&c->lock);
+    return rc;
 }
 
 static int32_t capture_get_extra_params(struct IAudioCaptureVdi *self, char *keyValueList, uint32_t listLen) {
@@ -1903,11 +3389,13 @@ static int32_t capture_select_scene(struct IAudioCaptureVdi *self,
 static int32_t capture_pause(struct IAudioCaptureVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_capture *c = (struct vdi_capture *)self;
+    capture_mmap_stop_unlocked(c);
     pthread_mutex_lock(&c->lock);
     int rc = capture_ctl(c, DIJUN_AUDIO_OP_STOP_CAPTURE, 0);
     if (rc == 0) {
         c->paused = true;
         c->running = false;
+        vdi_az_hpf_reset(&c->az_hpf);
     }
     pthread_mutex_unlock(&c->lock);
     return rc;
@@ -1921,6 +3409,7 @@ static int32_t capture_resume(struct IAudioCaptureVdi *self) {
     if (rc == 0) {
         c->paused = false;
         c->running = true;
+        capture_mmap_maybe_start_locked(c);
     }
     pthread_mutex_unlock(&c->lock);
     return rc;
@@ -1934,7 +3423,118 @@ static int32_t capture_flush(struct IAudioCaptureVdi *self) {
         uint64_t wr = __atomic_load_n(&c->ring->write_frames, __ATOMIC_ACQUIRE);
         __atomic_store_n(&c->ring->read_frames, wr, __ATOMIC_RELEASE);
     }
+    vdi_az_hpf_reset(&c->az_hpf);
     pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+static int32_t capture_reg_callback(struct IAudioCaptureVdi *self,
+                                    CaptureCallbackVdi audioCallback, void *cookie) {
+    if (!self) return -EINVAL;
+    struct vdi_capture *c = (struct vdi_capture *)self;
+    pthread_mutex_lock(&c->lock);
+    c->reg_cb = audioCallback;
+    c->reg_cb_cookie = cookie;
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+static int32_t capture_req_mmap_buffer(struct IAudioCaptureVdi *self, int32_t reqSize,
+                                       struct AudioMmapBufferDescriptorVdi *desc) {
+    if (!self || !desc) return -EINVAL;
+    struct vdi_capture *c = (struct vdi_capture *)self;
+    pthread_mutex_lock(&c->lock);
+    uint32_t sr = (c->attrs.sampleRate >= 8000u) ? c->attrs.sampleRate : 48000u;
+    unsigned sb = format_sample_bytes(c->attrs.format);
+    if (sb == 0) sb = 2u;
+    uint32_t ch = (c->attrs.channelCount >= 1u) ? c->attrs.channelCount : 2u;
+    uint32_t bpf = ch * sb;
+    uint32_t xfer = sr / 200u; /* 5 ms fast VOIP period (240 frames @ 48 kHz, 80 @ 16 kHz) */
+    if (xfer < 40u) xfer = 40u;
+    uint32_t total = (reqSize > 0) ? (uint32_t)reqSize : (xfer * 8u);
+    if (total < xfer * 4u) total = xfer * 4u;
+    if ((total % xfer) != 0u) total = ((total + xfer - 1u) / xfer) * xfer;
+    if (total > 65536u) total = 65536u;
+    size_t map_sz = (size_t)total * bpf;
+
+    if (!c->mmap_addr || c->mmap_bytes < map_sz) {
+        if (c->mmap_addr && c->mmap_bytes > 0) {
+            munmap(c->mmap_addr, c->mmap_bytes);
+            c->mmap_addr = NULL;
+        }
+        if (c->mmap_fd >= 0) {
+            close(c->mmap_fd);
+            c->mmap_fd = -1;
+        }
+        int mfd = memfd_create("dijun_vdi_cap_mmap", MFD_CLOEXEC);
+        if (mfd < 0) {
+            int e = -errno;
+            pthread_mutex_unlock(&c->lock);
+            return e;
+        }
+        if (ftruncate(mfd, (off_t)map_sz) != 0) {
+            int e = -errno;
+            close(mfd);
+            pthread_mutex_unlock(&c->lock);
+            return e;
+        }
+        void *addr = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        if (addr == MAP_FAILED) {
+            int e = -errno;
+            close(mfd);
+            pthread_mutex_unlock(&c->lock);
+            return e;
+        }
+        c->mmap_fd = mfd;
+        c->mmap_addr = (uint8_t *)addr;
+        c->mmap_bytes = map_sz;
+    }
+    c->mmap_total_frames = total;
+    c->mmap_xfer_frames = xfer;
+    __atomic_store_n(&c->mmap_frames_atomic, 0ull, __ATOMIC_RELEASE);
+
+    /* AudioCaptureReqMmapBufferVdi takes ownership of desc->memoryFd without dup() */
+    int dup_fd = fcntl(c->mmap_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        int e = -errno;
+        pthread_mutex_unlock(&c->lock);
+        return e;
+    }
+    memset(desc, 0, sizeof(*desc));
+    desc->memoryAddress = (int8_t *)c->mmap_addr;
+    desc->memoryAddressLen = (uint32_t)c->mmap_bytes;
+    desc->memoryFd = dup_fd;
+    desc->totalBufferFrames = (int32_t)total;
+    desc->transferFrameSize = (int32_t)xfer;
+    desc->isShareable = 1;
+    desc->offset = 0u;
+    desc->filePath = "";
+    desc->syncInfoSize = 0u;
+    if (c->running && !c->paused) {
+        capture_mmap_maybe_start_locked(c);
+    }
+    pthread_mutex_unlock(&c->lock);
+    return 0;
+}
+
+static int32_t capture_get_mmap_pos(struct IAudioCaptureVdi *self, uint64_t *frames,
+                                    struct AudioTimeStampVdi *ts) {
+    if (!self || !frames || !ts) return -EINVAL;
+    struct vdi_capture *c = (struct vdi_capture *)self;
+    pthread_mutex_lock(&c->lock);
+    uint64_t mf = __atomic_load_n(&c->mmap_frames_atomic, __ATOMIC_ACQUIRE);
+    uint64_t fr = (mf > c->frames_read) ? mf : c->frames_read;
+    uint64_t sr = (c->attrs.sampleRate >= 8000u) ? (uint64_t)c->attrs.sampleRate : 48000ull;
+    pthread_mutex_unlock(&c->lock);
+    *frames = fr;
+    struct timespec mono = { 0, 0 };
+    if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
+        ts->tvSec = (int64_t)mono.tv_sec;
+        ts->tvNSec = (int64_t)mono.tv_nsec;
+    } else {
+        ts->tvSec = (int64_t)(fr / sr);
+        ts->tvNSec = (int64_t)(((fr % sr) * 1000000000ull) / sr);
+    }
     return 0;
 }
 
@@ -1986,11 +3586,12 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
 
     unsigned sb = format_sample_bytes(attrs->format);
     if (!sample_rate_supported(attrs->sampleRate, true) ||
-        (attrs->channelCount != 1u && attrs->channelCount != 2u) ||
+        attrs->channelCount < 1u || attrs->channelCount > DIJUN_VDI_MAX_CHANNELS ||
         attrs->isBigEndian || sb == 0) {
-        vdi_diag_logf("CreateRender reject rate=%u ch=%u fmt=%u type=%u pins=0x%x rc=-ENOTSUP",
-                      attrs->sampleRate, attrs->channelCount, (unsigned)attrs->format,
-                      (unsigned)attrs->type, (unsigned)desc->pins);
+        vdi_diag_logf("CreateRender reject rate=%u ch=%u layout=0x%llx fmt=%u type=%u pins=0x%x rc=-ENOTSUP",
+                      attrs->sampleRate, attrs->channelCount,
+                      (unsigned long long)attrs->channelLayout,
+                      (unsigned)attrs->format, (unsigned)attrs->type, (unsigned)desc->pins);
         return -ENOTSUP;
     }
 
@@ -2006,18 +3607,31 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
         return e;
     }
 
-    uint32_t sflags = (attrs->type == AUDIO_VDI_MMAP_NOIRQ) ? DIJUN_AUDIO_FLAG_LOW_LATENCY : DIJUN_AUDIO_FLAG_PRIMARY;
+    bool dp_native = (route_init == DIJUN_AUDIO_ROUTE_DP_AUX) &&
+                     (attrs->channelCount >= 1u && attrs->channelCount <= 8u);
+    uint32_t bch = vdi_backend_channels_for_route(attrs->channelCount, route_init);
+    bool downmix_active = (!dp_native) && (attrs->channelCount > 2u);
+    bool is_mch = (attrs->type == AUDIO_VDI_MULTI_CHANNEL) || (attrs->channelCount > 2u);
+    uint32_t sflags = is_mch
+                          ? DIJUN_AUDIO_FLAG_MULTICHANNEL
+                          : ((attrs->type == AUDIO_VDI_MMAP_NOIRQ)
+                                 ? DIJUN_AUDIO_FLAG_LOW_LATENCY
+                                 : DIJUN_AUDIO_FLAG_PRIMARY);
     sflags |= DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP;
-    if (route_init == DIJUN_AUDIO_ROUTE_USB_HEADSET) {
+    if (route_init == DIJUN_AUDIO_ROUTE_USB_HEADSET && !downmix_active) {
         sflags |= DIJUN_AUDIO_FLAG_USB_BIT_PERFECT;
+    } else if (dp_native) {
+        sflags |= DIJUN_AUDIO_FLAG_DP_BIT_EXACT;
     }
 
     struct dijun_audio_open_req oreq = {
         .sample_rate = attrs->sampleRate,
-        .channels = attrs->channelCount,
-        .bit_width = (attrs->format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT)
-                         ? ((route_init == DIJUN_AUDIO_ROUTE_USB_HEADSET) ? 32u : 16u)
-                         : (sb * 8u),
+        .channels = bch,
+        .bit_width = downmix_active
+                         ? 16u
+                         : ((attrs->format == AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT)
+                                ? ((route_init == DIJUN_AUDIO_ROUTE_USB_HEADSET || dp_native) ? 32u : 16u)
+                                : (sb * 8u)),
         .stream_flags = sflags,
         .initial_route = route_init,
         .ring_frames = DIJUN_AUDIO_DEFAULT_RING_FRAMES,
@@ -2086,6 +3700,7 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
     r->adapter = a;
     r->shm_fd = fds[0];
     r->evt_fd = fds[1];
+    r->mmap_fd = -1;
     r->shm_bytes = oresp.ring_bytes;
     r->ring = (struct dijun_audio_shm_ring *)map;
     r->stream_id = oresp.stream_id;
@@ -2093,15 +3708,27 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
     r->last_route_id = oreq.initial_route;
     r->open_req = oreq;
     r->attrs = *attrs;
-    dijun_spk_dsp_reset(&r->spk_dsp, attrs->sampleRate, attrs->channelCount);
+    r->backend_channels = bch;
+    r->downmix_active = downmix_active;
+    vdi_build_downmix_table(r, attrs->channelCount, attrs->channelLayout);
+    __atomic_store_n(&r->frames_written_atomic, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->sample_rate_atomic,
+                     (attrs->sampleRate >= 8000u) ? attrs->sampleRate : 48000u,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&r->latency_ms_atomic,
+                     (attrs->type == AUDIO_VDI_MMAP_NOIRQ) ? 5u : 20u,
+                     __ATOMIC_RELEASE);
+    dijun_spk_dsp_reset(&r->spk_dsp, attrs->sampleRate, r->backend_channels);
 
 #define OPT(f) r->api.f = (__typeof__(r->api.f))vdi_unsupported
     OPT(SetRenderSpeed); OPT(GetRenderSpeed); OPT(SetChannelMode); OPT(GetChannelMode);
-    OPT(RegCallback); OPT(GetGainThreshold); OPT(GetGain); OPT(SetGain);
+    OPT(GetGainThreshold); OPT(GetGain); OPT(SetGain);
     OPT(GetCurrentChannelId);
-    OPT(ReqMmapBuffer); OPT(GetMmapPosition);
     OPT(AudioDevDump); OPT(SetBufferSize);
 #undef OPT
+    r->api.RegCallback = render_reg_callback;
+    r->api.ReqMmapBuffer = render_req_mmap_buffer;
+    r->api.GetMmapPosition = render_get_mmap_pos;
     r->api.DrainBuffer = render_drain_buffer;
     r->api.SetSampleAttributes = render_set_sample_attributes;
     r->api.AddAudioEffect = render_add_audio_effect;
@@ -2135,10 +3762,11 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
     a->active_renders++;
     pthread_mutex_unlock(&a->lock);
 
-    vdi_diag_logf("CreateRender ok rate=%u ch=%u fmt=%u type=%u pins=0x%x route=%u sid=%u pcm_dev=%u flags=0x%x",
-                  attrs->sampleRate, attrs->channelCount, (unsigned)attrs->format,
-                  (unsigned)attrs->type, (unsigned)desc->pins, oreq.initial_route,
-                  oresp.stream_id, oresp.pcm_device_id, oresp.stream_flags);
+    vdi_diag_logf("CreateRender ok rate=%u ch=%u layout=0x%llx bch=%u fmt=%u type=%u pins=0x%x route=%u sid=%u pcm_dev=%u flags=0x%x",
+                  attrs->sampleRate, attrs->channelCount,
+                  (unsigned long long)attrs->channelLayout, bch,
+                  (unsigned)attrs->format, (unsigned)attrs->type, (unsigned)desc->pins,
+                  oreq.initial_route, oresp.stream_id, oresp.pcm_device_id, oresp.stream_flags);
 
     *out = &r->api;
     return 0;
@@ -2147,8 +3775,11 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
 static int32_t adapter_destroy_render(struct IAudioAdapterVdi *self, struct IAudioRenderVdi *render) {
     if (!self || !render) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)render;
+    render_mmap_stop_unlocked(r);
     pthread_mutex_lock(&r->lock);
     (void)render_close_backend_locked(r);
+    if (r->mmap_addr && r->mmap_bytes > 0) munmap(r->mmap_addr, r->mmap_bytes);
+    if (r->mmap_fd >= 0) close(r->mmap_fd);
     if (r->sock_fd >= 0) close(r->sock_fd);
     pthread_mutex_unlock(&r->lock);
     pthread_mutex_destroy(&r->lock);
@@ -2164,13 +3795,25 @@ static int32_t adapter_destroy_render(struct IAudioAdapterVdi *self, struct IAud
 static bool capture_is_voice_call_source(const struct AudioSampleAttributesVdi *attrs) {
     if (!attrs) return false;
     if (attrs->type == AUDIO_VDI_IN_CALL) return true;
-    if (attrs->sourceType == 4) return true;
+    /* NOTE: AUDIO_VDI_INPUT_VOICE_COMMUNICATION_TYPE == (1 << 2) == 4 is uplink mic
+     * (SOURCE_TYPE_VOICE_COMMUNICATION / captureId 4097), NOT ADSP bidirectional incall-rec!
+     * Also accept OHOS SOURCE_TYPE_VIRTUAL_CAPTURE (9) used by CallManager PlaySoundtone. */
     if (attrs->sourceType == AUDIO_VDI_INPUT_VOICE_CALL_TYPE ||
         attrs->sourceType == AUDIO_VDI_INPUT_VOICE_UPLINK_TYPE ||
-        attrs->sourceType == AUDIO_VDI_INPUT_VOICE_DOWNLINK_TYPE) {
+        attrs->sourceType == AUDIO_VDI_INPUT_VOICE_DOWNLINK_TYPE ||
+        attrs->sourceType == 9) {
         return true;
     }
     return false;
+}
+
+static bool capture_is_voice_comm_source(const struct AudioSampleAttributesVdi *attrs) {
+    if (!attrs) return false;
+    if (attrs->type == AUDIO_VDI_IN_COMMUNICATION || attrs->type == AUDIO_VDI_MMAP_VOIP) {
+        return true;
+    }
+    return (attrs->sourceType == AUDIO_VDI_INPUT_VOICE_COMMUNICATION_TYPE || /* 4 */
+            attrs->sourceType == 7); /* OHOS SOURCE_TYPE_VOICE_COMMUNICATION */
 }
 
 static bool capture_is_camcorder_or_raw_source(const struct AudioSampleAttributesVdi *attrs) {
@@ -2178,8 +3821,7 @@ static bool capture_is_camcorder_or_raw_source(const struct AudioSampleAttribute
     return (attrs->sourceType == AUDIO_VDI_INPUT_CAMCORDER_TYPE || /* 128 */
             attrs->sourceType == AUDIO_VDI_INPUT_RAW_TYPE ||       /* 1024 */
             attrs->sourceType == 13 ||                             /* OHOS SOURCE_TYPE_CAMCORDER */
-            attrs->sourceType == 14 ||                             /* OHOS SOURCE_TYPE_UNPROCESSED */
-            attrs->sourceType == 7);                               /* Android AUDIO_SOURCE_CAMCORDER */
+            attrs->sourceType == 14);                              /* OHOS SOURCE_TYPE_UNPROCESSED */
 }
 
 static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
@@ -2196,11 +3838,15 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
     }
 
     struct vdi_adapter *a = (struct vdi_adapter *)self;
+    bool is_incall_rec = capture_is_voice_call_source(attrs);
+    bool is_voice_comm = (!is_incall_rec) && capture_is_voice_comm_source(attrs);
     uint32_t init_in_route = in_pin_to_route_id(desc->pins);
     if (init_in_route == DIJUN_AUDIO_ROUTE_BUILTIN_MIC) {
         pthread_mutex_lock(&a->lock);
         bool has_exp_in = a->has_explicit_in_route;
         uint32_t exp_in = a->explicit_in_route;
+        bool has_exp_out = a->has_explicit_out_route;
+        uint32_t exp_out = a->explicit_out_route;
         pthread_mutex_unlock(&a->lock);
         uint32_t pnp_in = 0u;
         read_pnp_state_routes(NULL, &pnp_in);
@@ -2208,7 +3854,13 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
             init_in_route = exp_in;
         } else if (pnp_in == DIJUN_AUDIO_ROUTE_HEADSET_MIC || pnp_in == DIJUN_AUDIO_ROUTE_USB_MIC) {
             init_in_route = pnp_in;
-        } else if (capture_is_camcorder_or_raw_source(attrs)) {
+        } else if (is_voice_comm && has_exp_out && exp_out == DIJUN_AUDIO_ROUTE_BT_SCO) {
+            init_in_route = DIJUN_AUDIO_ROUTE_BT_SCO_MIC;
+        } else if (is_voice_comm && has_exp_out && exp_out == DIJUN_AUDIO_ROUTE_SPEAKER) {
+            init_in_route = DIJUN_AUDIO_ROUTE_BACK_MIC;
+        } else if (capture_is_camcorder_or_raw_source(attrs) ||
+                   (!is_incall_rec && !is_voice_comm &&
+                    vdi_az_level(__atomic_load_n(&a->audio_zoom_atomic, __ATOMIC_ACQUIRE)) > 0u)) {
             init_in_route = DIJUN_AUDIO_ROUTE_BACK_MIC;
         }
     }
@@ -2222,10 +3874,49 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
         return e;
     }
 
-    bool is_incall_rec = capture_is_voice_call_source(attrs);
+    /* Synchronize downlink voice route & call_mode when opening SOURCE_TYPE_VOICE_COMMUNICATION (4097)
+     * unless an active cellular IN_CALL session already owns call_mode. */
+    if (is_voice_comm) {
+        uint32_t sync_out_route = 0u;
+        bool need_comm_mode = false;
+        pthread_mutex_lock(&a->lock);
+        if (!a->explicit_in_call && a->explicit_call_mode != DIJUN_AUDIO_MODE_IN_CALL) {
+            if (!a->has_explicit_out_route ||
+                (!a->explicit_out_in_call && a->explicit_out_route == DIJUN_AUDIO_ROUTE_SPEAKER)) {
+                a->has_explicit_out_route = true;
+                a->explicit_out_route = DIJUN_AUDIO_ROUTE_EARPIECE;
+                a->explicit_out_in_call = true;
+            }
+            sync_out_route = a->explicit_out_route;
+            if (a->explicit_call_mode != DIJUN_AUDIO_MODE_IN_COMMUNICATION) {
+                a->explicit_call_mode = DIJUN_AUDIO_MODE_IN_COMMUNICATION;
+                need_comm_mode = true;
+            }
+        }
+        pthread_mutex_unlock(&a->lock);
+        if (sync_out_route != 0u) {
+            struct dijun_audio_route_req out_rreq = {
+                .route_id = sync_out_route,
+                .call_mode = DIJUN_AUDIO_MODE_IN_COMMUNICATION,
+            };
+            (void)sc_rpc(c->sock_fd, &c->req_seq, DIJUN_AUDIO_OP_SET_ROUTE,
+                         &out_rreq, sizeof(out_rreq), NULL, 0, NULL, NULL, 0, NULL);
+        }
+        if (need_comm_mode) {
+            struct dijun_audio_route_req mreq = {
+                .route_id = sync_out_route,
+                .call_mode = DIJUN_AUDIO_MODE_IN_COMMUNICATION,
+            };
+            (void)sc_rpc(c->sock_fd, &c->req_seq, DIJUN_AUDIO_OP_SET_CALL_MODE,
+                         &mreq, sizeof(mreq), NULL, 0, NULL, NULL, 0, NULL);
+        }
+    }
+
     uint32_t cap_flags = DIJUN_AUDIO_FLAG_PRIMARY;
     if (is_incall_rec) {
         cap_flags |= DIJUN_AUDIO_FLAG_INCALL_REC | DIJUN_AUDIO_FLAG_INCALL_SILENT;
+    } else if (is_voice_comm || attrs->type == AUDIO_VDI_MMAP_NOIRQ) {
+        cap_flags = DIJUN_AUDIO_FLAG_LOW_LATENCY | (is_voice_comm ? DIJUN_AUDIO_FLAG_VOICE_COMM : 0u);
     }
     uint32_t backend_ch = (attrs->channelCount >= 2u) ? 2u : 1u;
 
@@ -2249,9 +3940,9 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
         free(c);
         return rc ? rc : -EPROTO;
     }
-    vdi_diag_logf("CreateCapture ok rate=%u ch=%u hw_ch=%u src=%d route=%u type=%u incall_rec=%d pcm_dev=%u sid=%u flags=0x%x",
+    vdi_diag_logf("CreateCapture ok rate=%u ch=%u hw_ch=%u src=%d route=%u type=%u incall_rec=%d voice_comm=%d pcm_dev=%u sid=%u flags=0x%x",
                   attrs->sampleRate, attrs->channelCount, backend_ch, attrs->sourceType,
-                  init_in_route, (unsigned)attrs->type, is_incall_rec ? 1 : 0,
+                  init_in_route, (unsigned)attrs->type, is_incall_rec ? 1 : 0, is_voice_comm ? 1 : 0,
                   oresp.pcm_device_id, oresp.stream_id, oresp.stream_flags);
 
     void *map = mmap(NULL, oresp.ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
@@ -2268,18 +3959,18 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
     c->adapter = a;
     c->shm_fd = fds[0];
     c->evt_fd = fds[1];
+    c->mmap_fd = -1;
     c->shm_bytes = oresp.ring_bytes;
     c->ring = (struct dijun_audio_shm_ring *)map;
     c->stream_id = oresp.stream_id;
     c->backend_channels = backend_ch;
     c->last_route_id = init_in_route;
+    c->is_incall_rec = is_incall_rec;
+    c->is_voice_comm = is_voice_comm;
     c->volume = 1.0f;
     c->gain = 1.0f;
     c->attrs = *attrs;
 
-#define COPT(f) c->api.f = (__typeof__(c->api.f))vdi_unsupported
-    COPT(ReqMmapBuffer); COPT(GetMmapPosition);
-#undef COPT
     c->api.CaptureFrame = capture_frame;
     c->api.CaptureFrameEc = capture_frame_ec;
     c->api.GetCapturePosition = capture_get_pos;
@@ -2299,6 +3990,8 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
     c->api.GetCurrentChannelId = capture_get_current_channel_id;
     c->api.SetExtraParams = capture_set_extra_params;
     c->api.GetExtraParams = capture_get_extra_params;
+    c->api.ReqMmapBuffer = capture_req_mmap_buffer;
+    c->api.GetMmapPosition = capture_get_mmap_pos;
     c->api.AddAudioEffect = capture_add_audio_effect;
     c->api.RemoveAudioEffect = capture_remove_audio_effect;
     c->api.GetFrameBufferSize = capture_get_buf_size;
@@ -2310,6 +4003,7 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
     c->api.TurnStandbyMode = capture_stop;
     c->api.AudioDevDump = capture_dev_dump;
     c->api.IsSupportsPauseAndResume = capture_supports_pause;
+    c->api.RegCallback = capture_reg_callback;
 
     pthread_mutex_lock(&a->lock);
     a->active_captures++;
@@ -2322,8 +4016,11 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
 static int32_t adapter_destroy_capture(struct IAudioAdapterVdi *self, struct IAudioCaptureVdi *cap) {
     if (!self || !cap) return -EINVAL;
     struct vdi_capture *c = (struct vdi_capture *)cap;
+    capture_mmap_stop_unlocked(c);
     pthread_mutex_lock(&c->lock);
     (void)capture_ctl(c, DIJUN_AUDIO_OP_CLOSE_CAPTURE, 0);
+    if (c->mmap_addr && c->mmap_bytes > 0) munmap(c->mmap_addr, c->mmap_bytes);
+    if (c->mmap_fd >= 0) close(c->mmap_fd);
     if (c->ring && c->shm_bytes > 0) munmap(c->ring, c->shm_bytes);
     if (c->evt_fd >= 0) close(c->evt_fd);
     if (c->shm_fd >= 0) close(c->shm_fd);
@@ -2599,13 +4296,38 @@ static int32_t adapter_set_extra_params(struct IAudioAdapterVdi *self, enum Audi
     }
     {
         bool do_log = false;
+        bool az_hit = false;
+        bool az_need_back_mic = false;
+        bool az_back_mic_sent = false;
+        uint64_t az_new = 0ull;
         pthread_mutex_lock(&a->lock);
         (void)handle_dijun_profile_extra_locked(a, value);
+        az_hit = handle_audio_zoom_param_locked(a, condition, value, &az_new, &az_need_back_mic, NULL);
+        if (az_hit && az_need_back_mic && a->ctrl_fd >= 0) {
+            uint32_t pnp_in = 0u;
+            read_pnp_state_routes(NULL, &pnp_in);
+            if (pnp_in != DIJUN_AUDIO_ROUTE_HEADSET_MIC &&
+                pnp_in != DIJUN_AUDIO_ROUTE_USB_MIC &&
+                pnp_in != DIJUN_AUDIO_ROUTE_BT_SCO_MIC) {
+                struct dijun_audio_route_req breq = { .route_id = DIJUN_AUDIO_ROUTE_BACK_MIC, .call_mode = 0u };
+                int brc = sc_rpc(a->ctrl_fd, &a->req_seq, DIJUN_AUDIO_OP_SET_ROUTE,
+                                 &breq, sizeof(breq), NULL, 0, NULL, NULL, 0, NULL);
+                az_back_mic_sent = (brc == 0);
+            }
+        }
         bool handled = handle_hvs_effect_param_locked(a, key, condition, value, &do_log);
         int32_t eff_t = a->last_effect_type;
         int32_t hvs_t = a->last_hvs_type;
         uint32_t c19 = a->code19_ack_count;
         pthread_mutex_unlock(&a->lock);
+        if (az_hit) {
+            uint32_t az_lv = vdi_az_level(az_new);
+            uint32_t az_wm = vdi_az_wind_mode(az_new);
+            uint32_t az_zx = vdi_az_zoom_x100(az_new);
+            vdi_diag_logf("AdapterSetExtraParams audio_zoom cond=%s val=%.96s lv=%u wm=%u zx100=%u gq12=%u backmic=%d",
+                          condition ? condition : "", value, az_lv, az_wm, az_zx,
+                          vdi_az_gain_q12(az_new), az_back_mic_sent ? 1 : 0);
+        }
         if (handled && do_log) {
             vdi_diag_logf("AdapterSetExtraParams effect_bypass key=%d cond=%s val=%s eff=%d hvs=%d c19=%u bypass=1 rc=0",
                           (int)key, condition ? condition : "", value, eff_t, hvs_t, c19);
@@ -2618,6 +4340,25 @@ static int32_t adapter_get_extra_params(struct IAudioAdapterVdi *self, enum Audi
                                         const char *condition, char *value, uint32_t valueLen) {
     if (!self || !value || valueLen == 0) return -EINVAL;
     struct vdi_adapter *a = (struct vdi_adapter *)self;
+    if (condition && (vdi_str_icontains(condition, "systemAudioZoomSupport") ||
+                      vdi_str_icontains(condition, "audio_zoom_support"))) {
+        snprintf(value, valueLen, "true");
+        return 0;
+    }
+    if (condition && (vdi_str_icontains(condition, "audio_zoom") ||
+                      vdi_str_icontains(condition, "wind_noise") ||
+                      vdi_str_icontains(condition, "zoom_ratio"))) {
+        uint64_t az = __atomic_load_n(&a->audio_zoom_atomic, __ATOMIC_ACQUIRE);
+        uint32_t lv = vdi_az_level(az);
+        uint32_t wm = vdi_az_wind_mode(az);
+        uint32_t hpf = (wm == VDI_AZ_WIND_FORCE_ON || (wm == VDI_AZ_WIND_AUTO && lv > 0u)) ? 1u : 0u;
+        double mid_g = 1.0, side_g = 1.0;
+        vdi_az_compute_gains(az, &mid_g, &side_g);
+        snprintf(value, valueLen,
+                 "audio_zoom=%u;wind_noise=%u;wind_mode=%u;zoom_ratio=%.2f;mid_gain=%.3f;side_gain=%.3f;",
+                 lv, hpf, wm, (double)vdi_az_zoom_x100(az) / 100.0, mid_g, side_g);
+        return 0;
+    }
     bool q_effect = (key == AUDIO_VDI_EXT_PARAM_KEY_EFFECT) ||
                     (condition && (strstr(condition, "effect") != NULL ||
                                    strstr(condition, "hvs") != NULL ||
@@ -2636,6 +4377,15 @@ static int32_t adapter_get_extra_params(struct IAudioAdapterVdi *self, enum Audi
         snprintf(value, valueLen,
                  "hvs_bypass=%d;spatial_bypass=1;effect_bypass=1;effect_type=%d;hvs_type=%d;code19_ack=%u;",
                  bypass ? 1 : 0, eff_t, hvs_t, c19);
+        return 0;
+    }
+    if (condition && (strstr(condition, "premium_notification") != NULL ||
+                      strstr(condition, "coolingcase") != NULL ||
+                      strstr(condition, "COOLINGCASE") != NULL ||
+                      strstr(condition, "voice_hall_state") != NULL ||
+                      strstr(condition, "hall") != NULL)) {
+        /* Disables Huawei flip-cover Hall (bit 8=0) & cooling-case thermal poll (bit 9=0) cleanly */
+        snprintf(value, valueLen, "0");
         return 0;
     }
     if (condition && strstr(condition, "audio_record_4_plus_2_channel") != NULL) {
@@ -2767,6 +4517,10 @@ static int32_t manager_load_adapter(struct IAudioManagerVdi *self,
     a->ctrl_fd = fd;
     a->hvs_bypass = true;
     a->last_speaker_vol_index = -1;
+    __atomic_store_n(&a->audio_zoom_atomic,
+                     vdi_az_pack(0u, VDI_AZ_WIND_AUTO, false, false, false,
+                                 VDI_AZ_ZOOM_MIN_X100, VDI_AZ_GAIN_MIN_Q12),
+                     __ATOMIC_RELEASE);
 
     a->api.InitAllPorts = adapter_init_ports;
     a->api.CreateRender = adapter_create_render;

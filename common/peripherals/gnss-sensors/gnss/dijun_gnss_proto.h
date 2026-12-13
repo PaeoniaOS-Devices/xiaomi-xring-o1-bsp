@@ -16,6 +16,9 @@ extern "C" {
 
 #define DIJUN_GNSS_DEFAULT_INNER_SOCK   "/dev/unix/socket/dijun.gnss"
 #define DIJUN_GNSS_DEFAULT_SIDECAR_SOCK "/dev/unix/socket/dijun/gnss.v1"
+#define DIJUN_GNSS_PRIMARY_CCI_DEV      "/dev/wwanD0GCCI0"
+#define DIJUN_GNSS_SECONDARY_GNSS_DEV   "/dev/wwanD0GNSS"
+#define DIJUN_GNSS_FALLBACK_SCP_DEV     "/dev/gps2scp"
 #define DIJUN_GNSS_DEFAULT_STPGPS_DEV   "/dev/stpgps"
 
 #define DIJUN_UID_SYSTEM        1000U
@@ -205,6 +208,30 @@ typedef struct {
     void  *reserved[3];
 } OhosAgnssModuleInterface;
 
+/* Verified from .115 libgnss_interface_service_2.0.z.so:
+ *   EnableGnss (0x6ba0..0x6bd0) -> GetModuleInterface(3) [OHOS_GNSS_MOD_NI]
+ *   SendNiUserResponse (0x82d4..0x82f8) -> +0x10
+ *   SendNetworkInitiatedMsg (0x84cc..0x84f0) -> +0x18 */
+typedef struct {
+    size_t size; /* +0x00 = 0x10 */
+    void (*niNotifyCb)(void *notification); /* +0x08 */
+} OhosGnssNiCallbackIfaces;
+
+typedef struct {
+    size_t size; /* +0x00 = 0x20 */
+    void (*init)(OhosGnssNiCallbackIfaces *callbacks); /* +0x08 */
+    void (*sendNiUserResponse)(int32_t gnssNiNotificationId, int32_t userResponse); /* +0x10 */
+    void (*sendNetworkInitiatedMsg)(uint8_t *msg, size_t length); /* +0x18 */
+} OhosGnssNiModuleInterface;
+
+typedef struct {
+    size_t size;
+    void (*init)(void *callbacks);
+    int  (*addGnssGeofence)(int32_t fenceIndex, double lat, double lon, double radius,
+                            int32_t monitorTransitions);
+    int  (*deleteGnssGeofence)(int32_t fenceIndex);
+} OhosGnssGeofencingModuleInterface;
+
 typedef struct {
     size_t size;
     int  (*enableGnss)(OhosGnssCallbackStruct *callbacks);
@@ -230,6 +257,8 @@ _Static_assert(sizeof(OhosGnssMeasurementInfo) == 0x5c80, "OhosGnssMeasurementIn
 _Static_assert(sizeof(OhosGnssCallbackStruct) == 0x58, "OhosGnssCallbackStruct must be 0x58B");
 _Static_assert(sizeof(OhosGnssVendorDevice) == 0x60, "OhosGnssVendorDevice must be 0x60B");
 _Static_assert(sizeof(OhosAgnssModuleInterface) == 0x40, "OhosAgnssModuleInterface must be 0x40B");
+_Static_assert(sizeof(OhosGnssNiCallbackIfaces) == 0x10, "OhosGnssNiCallbackIfaces must be 0x10B");
+_Static_assert(sizeof(OhosGnssNiModuleInterface) == 0x20, "OhosGnssNiModuleInterface must be 0x20B");
 #endif
 
 /* ============================================================================

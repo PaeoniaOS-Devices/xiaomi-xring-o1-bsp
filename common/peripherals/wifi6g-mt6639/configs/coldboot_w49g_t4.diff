@@ -1,0 +1,30 @@
+--- a/vendor_b/bin/dijun_m4_coldboot.sh
++++ b/vendor_b/bin/dijun_m4_coldboot.sh
+@@ -1170,4 +1170,18 @@
+     log_msg "step6_wifi_host_reapply_regdom=US"
+ fi
++if [ -x /vendor/bin/dijun_mt6639_ctl ]; then
++    if [ -d /sys/class/net/wlan0 ]; then
++        /vendor/bin/dijun_mt6639_ctl --ifname wlan0 apply-6g-320 none >> "$LOG" 2>&1 || true
++    fi
++    /vendor/bin/dijun_mt6639_ctl heal-hotspot-conf /data/service/el1/public/wifi/hotspot_config.conf >> "$LOG" 2>&1 || true
++    chown wifi:wifi /data/service/el1/public/wifi/hotspot_config.conf 2>/dev/null || chown 1010:1010 /data/service/el1/public/wifi/hotspot_config.conf 2>/dev/null || true
++    log_msg "step6_w49g_t4_pre_wms_6g320_and_hotspot_conf=ok"
++fi
++if [ -f /system/etc/wifi/hostapd_coex.conf ] && [ -d /data/service/el1/public/wifi/wpa_supplicant ]; then
++    cp -f /system/etc/wifi/hostapd_coex.conf /data/service/el1/public/wifi/wpa_supplicant/hostapd.conf 2>/dev/null || true
++    cp -f /system/etc/wifi/hostapd_coex.conf /data/service/el1/public/wifi/wpa_supplicant/hostapd_coex.conf 2>/dev/null || true
++    chmod 0660 /data/service/el1/public/wifi/wpa_supplicant/hostapd.conf /data/service/el1/public/wifi/wpa_supplicant/hostapd_coex.conf 2>/dev/null || true
++    chown wifi:wifi /data/service/el1/public/wifi/wpa_supplicant/hostapd.conf /data/service/el1/public/wifi/wpa_supplicant/hostapd_coex.conf 2>/dev/null || chown 1010:1010 /data/service/el1/public/wifi/wpa_supplicant/hostapd.conf /data/service/el1/public/wifi/wpa_supplicant/hostapd_coex.conf 2>/dev/null || true
++fi
+ usleep 400000 2>/dev/null || sleep 1
+ param set ohos.ctl.start wifi_manager_service 2>/dev/null || true
+@@ -1681,6 +1695,6 @@
+
+     if [ -x "$_t5_ctl" ]; then
+-        "$_t5_ctl" --ifname wlan0 ensure-ap ap0 >/dev/null 2>&1 || true
+-        "$_t5_ctl" --ifname wlan0 apply-6g-320 ap0 >/dev/null 2>&1 || true
++        "$_t5_ctl" --ifname wlan0 apply-6g-320 none >/dev/null 2>&1 || true
++        "$_t5_ctl" heal-hotspot-conf "${_t5_root}/data/service/el1/public/wifi/hotspot_config.conf" >/dev/null 2>&1 || true
+         # BUG-WIFI-07: Optional explicit CN regdom override for legacy 2.4GHz Ch12/13 IoT onboarding
+         if [ -f "${_t5_root}/data/vendor/dijun/wifi_regdom.conf" ]; then

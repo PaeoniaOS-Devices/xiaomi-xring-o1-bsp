@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: Apache-2.0
 ;; ============================================================================
 ;; Track 5 (w49b-t5-wifi320-loc-ril) Surgical SELinux CIL Delta
 ;; Target consumer: w49b-t6 single-point policy.31 / developer_policy convergence

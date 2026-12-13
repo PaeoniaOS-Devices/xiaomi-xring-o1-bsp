@@ -1,0 +1,11 @@
+{
+    global:
+        BatteryInterfaceImplGetInstance;
+        _ZTVN4OHOS3HDI7Battery4V2_020BatteryInterfaceImplE;
+        _ZTTN4OHOS3HDI7Battery4V2_020BatteryInterfaceImplE;
+        _ZTCN4OHOS3HDI7Battery4V2_020BatteryInterfaceImplE0_NS2_17IBatteryInterfaceE;
+        _ZTCN4OHOS3HDI7Battery4V2_020BatteryInterfaceImplE0_NS0_7HdiBaseE;
+        _ZN4OHOS3HDI7Battery4V2_020BatteryInterfaceImpl*;
+    local:
+        *;
+};

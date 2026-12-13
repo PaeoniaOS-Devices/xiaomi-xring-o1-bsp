@@ -1,16 +1,17 @@
-# Track 5 MT6639 Wi-Fi 7 Triband (2.4/5/6GHz 320MHz 5764.8 Mbps, OS4 Zero-Atten TX, Dual-RF DBDC ap0 Coexist)
+# Mod06 MT6639 Wi-Fi 7 native CN full tri-band (2.4G 1-13 + 5G 36-177 + 6G 320MHz) + dynamic PS + wlan1 SAP coexist
+# Deploy target: vendor_b:/etc/param/wifi_mt6639_full.para
 ohos.boot.odm.conn.schiptype=mt6639
-const.wifi.country_code=US
+const.wifi.country_code=CN
 const.wifi.country_code.conf=0
-const.wifi.country_code.runmode=factory
-const.wifi.country_code.factory=US
-persist.wifi.country_code.dynamic_update=US
-persist.global.wifi.country_code=US
-persist.sys.wifi.country_code=US
+const.wifi.country_code.runmode=normal
+const.wifi.country_code.factory=CN
+persist.wifi.country_code.dynamic_update=CN
+persist.global.wifi.country_code=CN
+persist.sys.wifi.country_code=CN
 wifi.interface=wlan0
 wifi.concurrent.interface=p2p0
-wifi.ap.interface=ap0
-const.wifi.ap_iface_name=ap0
+wifi.ap.interface=wlan1
+const.wifi.ap_iface_name=wlan1
 const.wifi.wifi7_supported=true
 const.wifi.6ghz_supported=true
 const.wifi.triband_supported=true
@@ -18,6 +19,6 @@ const.wifi.hw_nearlink_tribandsupport=false
 const.wifi.p2p_supported=true
 const.wifi.softap_supported=true
 const.wifi.support_sapcoexist=true
-persist.wifi.6ghz.cam_mode=1
-const.wifi.sta_connected_scan_interval=120
+persist.wifi.6ghz.cam_mode=0
+const.wifi.sta_connected_scan_interval=300
 const.wifi.scan_interval_normal=120

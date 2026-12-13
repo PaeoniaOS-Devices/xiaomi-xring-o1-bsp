@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -51,12 +52,14 @@ void copy_cstr(char *dst, size_t cap, const char *src)
 
 DijunCamClientSession::DijunCamClientSession()
     : sock_fd_(-1),
+      abort_efd_(eventfd(0u, EFD_CLOEXEC | EFD_NONBLOCK)),
       session_id_(0),
       last_aborted_sid_(0),
       route_(DIJUN_CAM_ROUTE_NONE),
       seq_gen_(1),
       preempted_flag_(0),
       abort_frame_wait_(0),
+      soft_aborted_inflight_(0),
       preempt_cb_(nullptr),
       preempt_ctx_(nullptr),
       avail_cb_(nullptr),
@@ -70,7 +73,27 @@ DijunCamClientSession::DijunCamClientSession()
 DijunCamClientSession::~DijunCamClientSession()
 {
     Disconnect();
+    if (abort_efd_ >= 0) {
+        close(abort_efd_);
+        abort_efd_ = -1;
+    }
     pthread_mutex_destroy(&io_lock_);
+}
+
+void DijunCamClientSession::SetAbortFrameWait(bool abort, bool drop_socket)
+{
+    const int mode = abort ? (drop_socket ? 2 : 1) : 0;
+    __atomic_store_n(&abort_frame_wait_, mode, __ATOMIC_RELEASE);
+    if (abort_efd_ >= 0) {
+        if (abort) {
+            const uint64_t one = 1ULL;
+            (void)write(abort_efd_, &one, sizeof(one));
+        } else {
+            uint64_t tmp = 0ULL;
+            while (read(abort_efd_, &tmp, sizeof(tmp)) > 0) {
+            }
+        }
+    }
 }
 
 void DijunCamClientSession::SetPreemptCallback(DijunCamPreemptCallback cb, void *user_ctx)
@@ -189,35 +212,59 @@ int DijunCamClientSession::WaitMatchingReply(
     const uint64_t start_ms = client_monotonic_ms();
     const uint64_t budget_ms = (timeout_ms > 0) ? static_cast<uint64_t>(timeout_ms) : 0ULL;
     const bool is_frame_wait =
-        (expected_op1 == DIJUN_CAM_EVT_FRAME_READY || expected_op2 == DIJUN_CAM_OP_QUEUE_FRAME);
+        (expected_op1 == DIJUN_CAM_EVT_FRAME_READY ||
+         expected_op2 == DIJUN_CAM_OP_QUEUE_FRAME ||
+         expected_op1 == DIJUN_CAM_OP_CAPTURE_STILL ||
+         expected_op2 == DIJUN_CAM_OP_CAPTURE_STILL ||
+         expected_op1 == DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW ||
+         expected_op2 == DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW);
     for (;;) {
         if (sock_fd_ < 0) {
             return -ENOTCONN;
         }
-        if (is_frame_wait && __atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) != 0) {
-            if (session_id_ != 0ULL) {
-                __atomic_store_n(&last_aborted_sid_, session_id_, __ATOMIC_RELEASE);
+        const int abt_mode = is_frame_wait ? __atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) : 0;
+        if (abt_mode != 0) {
+            if (abt_mode == 2) {
+                if (session_id_ != 0ULL) {
+                    __atomic_store_n(&last_aborted_sid_, session_id_, __ATOMIC_RELEASE);
+                }
+                close(sock_fd_);
+                __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
+                __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
+            } else {
+                /* Soft abort (same-camera CancelCapture / ReleaseStreams):
+                 * Preserve sock_fd_ & session_id_ so warm ISP session is NEVER torn down;
+                 * late frame reply is drained via strict seq_id correlation below. */
+                __atomic_store_n(&soft_aborted_inflight_, 1, __ATOMIC_RELEASE);
             }
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
             return -ECANCELED;
         }
         const uint64_t now_ms = client_monotonic_ms();
         const uint64_t elapsed_ms = (now_ms >= start_ms) ? (now_ms - start_ms) : 0ULL;
         const int rem_ms = (elapsed_ms < budget_ms) ? static_cast<int>(budget_ms - elapsed_ms) : 0;
-        struct pollfd pfd;
-        pfd.fd = sock_fd_;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
+        struct pollfd pfds[2];
+        pfds[0].fd = sock_fd_;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        nfds_t nfds = 1;
+        if (is_frame_wait && abort_efd_ >= 0) {
+            pfds[1].fd = abort_efd_;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
         const int step_cap = is_frame_wait ? 10 : 20;
         int wait_step = (rem_ms > step_cap) ? step_cap : rem_ms;
-        int pr = poll(&pfd, 1, wait_step);
+        int pr = poll(pfds, nfds, wait_step);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
             }
             return -errno;
+        }
+        if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN) != 0 && (pfds[0].revents & POLLIN) == 0) {
+            continue;
         }
         if (pr == 0) {
             if (rem_ms <= 0) {
@@ -227,7 +274,7 @@ int DijunCamClientSession::WaitMatchingReply(
         }
         /* W42-CAM: Always drain POLLIN before checking POLLHUP so unread packets
          * queued prior to peer close are never prematurely discarded on AF_UNIX. */
-        if (pfd.revents & POLLIN) {
+        if (pfds[0].revents & POLLIN) {
             struct dijun_sc_hdr40 hdr;
             int rx_fds[DIJUN_SC_MAX_FDS];
             int rc = dijun_sc_recv(sock_fd_, &hdr, scratch, sizeof(scratch), rx_fds, nullptr);
@@ -277,6 +324,7 @@ int DijunCamClientSession::WaitMatchingReply(
              * so client & server sequence state can NEVER drift out-of-sync. */
             if (expected_seq != 0u && hdr.seq_id != 0u && hdr.seq_id != expected_seq) {
                 dijun_close_fds(rx_fds, hdr.fd_count);
+                __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
                 continue;
             }
             if (hdr.opcode == expected_op1 || (expected_op2 != 0 && hdr.opcode == expected_op2)) {
@@ -304,7 +352,7 @@ int DijunCamClientSession::WaitMatchingReply(
             dijun_close_fds(rx_fds, hdr.fd_count);
             continue;
         }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             if (sock_fd_ >= 0) {
                 close(sock_fd_);
                 __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
@@ -757,6 +805,7 @@ int DijunCamClientSession::ReleaseSession(uint32_t reason)
         int v = atoi(env_rto);
         if (v >= 20 && v <= 5000) rel_timeout_ms = v;
     }
+    (void)__atomic_exchange_n(&soft_aborted_inflight_, 0, __ATOMIC_ACQ_REL);
 
     int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
     if (rc == 0) {
@@ -814,6 +863,7 @@ int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32
         int v = atoi(env_rto);
         if (v >= 20 && v <= 5000) rel_timeout_ms = v;
     }
+    (void)__atomic_exchange_n(&soft_aborted_inflight_, 0, __ATOMIC_ACQ_REL);
 
     int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
     if (rc == 0) {

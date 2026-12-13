@@ -73,17 +73,44 @@ def _select_dco_revs(root: str, all_commits: bool) -> list[str]:
 def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> int:
     failures: list[str] = []
     checked_files = 0
+    real_root = os.path.realpath(root)
+    smap: dict[str, str] = {}
 
     for dp, dn, fn in os.walk(root):
         dn[:] = [d for d in dn if d not in (".git", "node_modules", "dist", "build", "__pycache__")]
+        for dname in list(dn):
+            dfull = os.path.join(dp, dname)
+            if os.path.islink(dfull):
+                drel = os.path.relpath(dfull, root).replace("\\", "/")
+                dtgt = os.readlink(dfull)
+                smap[drel] = dtgt
+                if dtgt.startswith(("/", "~")):
+                    failures.append(f"symlink_escape:{drel}->{dtgt}")
+                else:
+                    dnorm = os.path.normpath(os.path.join(os.path.dirname(drel), dtgt)).replace("\\", "/")
+                    if dnorm == ".." or dnorm.startswith("../") or dnorm == "." or drel.startswith(dnorm + "/"):
+                        failures.append(f"symlink_escape:{drel}->{dtgt}")
+                    elif not os.path.exists(os.path.normpath(os.path.join(dp, dtgt))):
+                        failures.append(f"broken_symlink:{drel}->{dtgt}")
+                dn.remove(dname)
         for name in fn:
             full = os.path.join(dp, name)
             rel = os.path.relpath(full, root).replace("\\", "/")
             if os.path.islink(full):
                 target = os.readlink(full)
+                smap[rel] = target
+                if target.startswith(("/", "~")):
+                    failures.append(f"symlink_escape:{rel}->{target}")
+                    continue
+                norm_rel = os.path.normpath(os.path.join(os.path.dirname(rel), target)).replace("\\", "/")
+                if norm_rel == ".." or norm_rel.startswith("../") or norm_rel == "." or rel.startswith(norm_rel + "/"):
+                    failures.append(f"symlink_escape:{rel}->{target}")
+                    continue
                 resolved = os.path.normpath(os.path.join(os.path.dirname(full), target))
                 if not os.path.exists(resolved):
                     failures.append(f"broken_symlink:{rel}->{target}")
+                elif not (os.path.realpath(resolved) == real_root or os.path.realpath(resolved).startswith(real_root + os.sep)):
+                    failures.append(f"symlink_escape:{rel}->{target}")
                 continue
             low = name.lower()
             if low.endswith(FORBIDDEN_EXTS):
@@ -99,6 +126,33 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
             if b"\x00" in raw:
                 failures.append(f"binary_nul_blob:{rel}")
                 continue
+            if low.endswith((".bat", ".cmd")):
+                if raw.startswith(b"\xef\xbb\xbf"):
+                    failures.append(f"bat_utf8_bom:{rel}")
+                if any(b > 0x7F for b in raw):
+                    failures.append(f"bat_non_ascii:{rel}")
+                i_b, n_b, bad_eol = 0, len(raw), False
+                while i_b < n_b:
+                    if raw[i_b] == 0x0D:
+                        if i_b + 1 < n_b and raw[i_b + 1] == 0x0A:
+                            i_b += 2
+                            continue
+                        bad_eol = True
+                        break
+                    if raw[i_b] == 0x0A:
+                        bad_eol = True
+                        break
+                    i_b += 1
+                if bad_eol:
+                    failures.append(f"bat_non_crlf:{rel}")
+                b_txt = raw.decode("ascii", errors="ignore")
+                if re.search(r'(?:^|[\s&|(@\\])"?chcp(?:\.com)?"?\s+65001\b', b_txt, re.I | re.M):
+                    failures.append(f"bat_chcp_65001:{rel}")
+                for b_ln in b_txt.splitlines():
+                    if re.search(r"(?:^|[\s&|(@])set\s*/p\b", b_ln, re.I):
+                        if any(re.search(r"\^[()&|<>%]", q) for q in re.findall(r'"([^"]*)"', b_ln)):
+                            failures.append(f"bat_set_p_caret:{rel}")
+                            break
             try:
                 txt = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -108,6 +162,41 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
             for label, rx in FORBIDDEN_PATTERNS:
                 if rx.search(txt):
                     failures.append(f"{label}:{rel}")
+
+    if smap:
+        adj: dict[str, set[str]] = {}
+        def _add_anc(nd: str) -> None:
+            cur = nd
+            while cur and cur != ".":
+                par = os.path.dirname(cur) or "."
+                adj.setdefault(par, set()).add(cur)
+                if par == ".":
+                    break
+                cur = par
+        for srel, stgt in smap.items():
+            ct = stgt.strip("\r\n")
+            if not ct or ct.startswith(("/", "~")):
+                continue
+            snorm = os.path.normpath(os.path.join(os.path.dirname(srel), ct)).replace("\\", "/")
+            if snorm == ".." or snorm.startswith("../"):
+                continue
+            _add_anc(srel)
+            adj.setdefault(srel, set()).add(snorm)
+            if snorm != ".":
+                _add_anc(snorm)
+        col: dict[str, int] = {}
+        def _dfs(u: str) -> None:
+            col[u] = 1
+            for v in sorted(adj.get(u, ())):
+                st = col.get(v, 0)
+                if st == 1:
+                    failures.append(f"symlink_dir_cycle:{u}->{v}")
+                elif st == 0:
+                    _dfs(v)
+            col[u] = 2
+        for nd in sorted(adj):
+            if col.get(nd, 0) == 0:
+                _dfs(nd)
 
     if check_dco and os.path.isdir(os.path.join(root, ".git")):
         revs = [r for r in _select_dco_revs(root, all_commits) if r.strip()]

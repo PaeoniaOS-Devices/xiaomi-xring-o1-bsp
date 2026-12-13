@@ -57,6 +57,14 @@
 #define VENDOR_DE_FPDATA_RW            "/data/vendor/vendor_de_0_fpdata"
 #define MFP_STDIO_LOG_IN_SIDECAR       "/data/vendor/fpdump/mfp_daemon_stdio.log"
 #define MFP_INIT_LOG_IN_SIDECAR        "/data/vendor/fpdump/fp_init_log.txt"
+#define MFP_PID_FILE_IN_SIDECAR        "/data/vendor/dijun/mfp_daemon.pid"
+#define FPB_PID_FILE_IN_SIDECAR        "/data/vendor/dijun/fp_sidecar_bridge.pid"
+#define SCP_PID_FILE_IN_SIDECAR        "/data/vendor/dijun/sidecar_init.pid"
+#define TEE_PID_FILE_IN_SIDECAR        "/data/vendor/dijun/tee_supplicant.pid"
+#define SEC_PID_FILE_IN_SIDECAR        "/data/vendor/dijun/sec_fp_bridge.pid"
+#define MFP_PID_FILE_SOCK_DIR          "/dev/unix/socket/dijun/mfp_daemon.pid"
+#define FPB_PID_FILE_SOCK_DIR          "/dev/unix/socket/dijun/fp_sidecar_bridge.pid"
+#define DIJUN_PID_MAX_LIMIT            4194304L
 #define FP_DIAG_LOG_IN_SIDECAR         "/data/vendor/sec_bridge/fp_sidecar_diag.log"
 #define FP_SOCK_IN_SIDECAR             "/dev/unix/socket/dijun/fp.v1"
 #define PROP_SOCK_STD_IN_SIDECAR       "/dev/socket/property_service"
@@ -532,6 +540,8 @@ int dijun_fp_seed_mode_conf(const char *conf_path)
         "blind_unlock=1\n"
         "low_bat_cutoff_pct=15\n"
         "haptic_ms=12\n"
+        "haptic_on_enroll_touch=0\n"
+        "fingerdown_delay_ms=20\n"
         "sensor_center_x_permil=500\n"
         "sensor_center_y_permil=782\n"
         "sensor_radius_px=92\n";
@@ -558,6 +568,300 @@ int dijun_fp_seed_mode_conf(const char *conf_path)
     best_effort_owner_mode_path(conf_path, 0u, 1000u, 0644, false);
     best_effort_label_path(conf_path, SECON_SIDECAR_DATA_FILE);
     return 0;
+}
+
+static uint32_t g_pidfile_tmp_seq = 0u;
+
+static int read_file_bounded_nofollow(const char *path, char *buf, size_t cap,
+                                      bool require_reg, size_t max_bytes, bool reject_overflow)
+{
+    if (!path || !path[0] || !buf || cap < 2u) return -EINVAL;
+    buf[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    if (require_reg && reject_overflow && max_bytes > 0u &&
+        (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes)) {
+        close(fd);
+        return -EFBIG;
+    }
+    size_t off = 0u;
+    size_t lim = cap - 1u;
+    if (max_bytes > 0u && max_bytes < lim) lim = max_bytes;
+    while (off < lim) {
+        ssize_t n = read(fd, buf + off, lim - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = -errno;
+            close(fd);
+            return e;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    if (reject_overflow && max_bytes > 0u && off == max_bytes) {
+        char extra = 0;
+        ssize_t xn = -1;
+        do {
+            xn = read(fd, &extra, 1u);
+        } while (xn < 0 && errno == EINTR);
+        if (xn > 0) {
+            close(fd);
+            buf[0] = '\0';
+            return -EFBIG;
+        }
+        if (xn < 0) {
+            int e = -errno;
+            close(fd);
+            buf[0] = '\0';
+            return e;
+        }
+    }
+    close(fd);
+    buf[off] = '\0';
+    return (int)off;
+}
+
+int dijun_fp_parse_pid_text(const char *text, pid_t *out_pid)
+{
+    if (!text || !out_pid) return -EINVAL;
+    *out_pid = -1;
+    const char *s = text;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s < '0' || *s > '9') {
+        return -EINVAL; /* Reject empty, negative '-', explicit '+', or non-digit */
+    }
+    errno = 0;
+    char *endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (errno == ERANGE || endp == s || v <= 1L || v > DIJUN_PID_MAX_LIMIT) {
+        return -EINVAL;
+    }
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') ++endp;
+    if (*endp != '\0') {
+        return -EINVAL;
+    }
+    *out_pid = (pid_t)v;
+    return 0;
+}
+
+static bool cmdline_matches_proc(const char *cmd, const char *expected_exact, const char *expected_base)
+{
+    if (!cmd || !cmd[0]) return false;
+    if (expected_exact && expected_exact[0] && strcmp(cmd, expected_exact) == 0) {
+        return true;
+    }
+    if (expected_base && expected_base[0]) {
+        const char *base = strrchr(cmd, '/');
+        base = base ? (base + 1) : cmd;
+        if (strcmp(base, expected_base) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int dijun_fp_verify_pid_identity(pid_t pid,
+                                 const char *expected_exact,
+                                 const char *expected_base,
+                                 const char *proc_root_override,
+                                 bool skip_kill_check)
+{
+    if (pid <= 1 || (long)pid > DIJUN_PID_MAX_LIMIT) {
+        return -EINVAL;
+    }
+    if (!skip_kill_check) {
+        if (kill(pid, 0) != 0 && errno == ESRCH) {
+            return -ESRCH;
+        }
+    }
+    if ((!expected_exact || !expected_exact[0]) && (!expected_base || !expected_base[0])) {
+        return 0;
+    }
+    const char *proot = (proc_root_override && proc_root_override[0]) ? proc_root_override : "/proc";
+    char cpath[256];
+    int pn = snprintf(cpath, sizeof(cpath), "%s/%d/cmdline", proot, (int)pid);
+    if (pn <= 0 || (size_t)pn >= sizeof(cpath)) {
+        return -ENAMETOOLONG;
+    }
+    char cmd[512];
+    /* Prefix read: argv[0] is NUL-terminated at start; long argv[1..N] (>511B) must NOT fail with -EFBIG */
+    int n = read_file_bounded_nofollow(cpath, cmd, sizeof(cmd), false, sizeof(cmd) - 1u, false);
+    if (n <= 0) {
+        return -ESRCH;
+    }
+    /* Reject if argv[0] itself fills the entire buffer without NUL (truncated executable path) */
+    if (n == (int)(sizeof(cmd) - 1u) && memchr(cmd, '\0', (size_t)n) == NULL) {
+        return -ESRCH;
+    }
+    return cmdline_matches_proc(cmd, expected_exact, expected_base) ? 0 : -ESRCH;
+}
+
+pid_t dijun_fp_read_verified_pidfile(const char *pid_path,
+                                     const char *expected_exact,
+                                     const char *expected_base,
+                                     const char *proc_root_override,
+                                     bool skip_kill_check)
+{
+    if (!pid_path || !pid_path[0]) {
+        return -1;
+    }
+    char buf[80];
+    int n = read_file_bounded_nofollow(pid_path, buf, sizeof(buf), true, 64u, true);
+    if (n <= 0 || memchr(buf, '\0', (size_t)n) != NULL) {
+        return -1;
+    }
+    pid_t pid = -1;
+    if (dijun_fp_parse_pid_text(buf, &pid) != 0) {
+        return -1;
+    }
+    if (dijun_fp_verify_pid_identity(pid, expected_exact, expected_base,
+                                     proc_root_override, skip_kill_check) != 0) {
+        return -1;
+    }
+    return pid;
+}
+
+int dijun_fp_write_pidfile_atomic(const char *pid_path,
+                                  pid_t pid,
+                                  uid_t uid,
+                                  gid_t gid,
+                                  mode_t mode,
+                                  const char *secon)
+{
+    if (!pid_path || !pid_path[0] || pid <= 1 || (long)pid > DIJUN_PID_MAX_LIMIT) {
+        return -EINVAL;
+    }
+    struct stat lst;
+    if (lstat(pid_path, &lst) == 0) {
+        if (S_ISLNK(lst.st_mode)) {
+            return -ELOOP;
+        }
+        if (!S_ISREG(lst.st_mode)) {
+            return -EINVAL;
+        }
+    }
+    uint32_t seq = __atomic_add_fetch(&g_pidfile_tmp_seq, 1u, __ATOMIC_RELAXED);
+    char tmp[512];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", pid_path, (long)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        return -ENAMETOOLONG;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0666);
+    if (fd < 0) {
+        return -errno;
+    }
+    char pbuf[32];
+    int pn = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)pid);
+    int rc = 0;
+    if (pn <= 0 || (size_t)pn >= sizeof(pbuf)) {
+        rc = -EINVAL;
+    } else {
+        size_t off = 0u;
+        while (off < (size_t)pn) {
+            ssize_t w = write(fd, pbuf + off, (size_t)pn - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                rc = -errno;
+                break;
+            }
+            off += (size_t)w;
+        }
+    }
+    if (rc == 0 && (uid != (uid_t)-1 || gid != (gid_t)-1)) {
+        (void)fchown(fd, uid, gid);
+    }
+    if (rc == 0 && fsync(fd) != 0 && errno != EINVAL) {
+        rc = -errno;
+    }
+    close(fd);
+    if (rc != 0) {
+        (void)unlink(tmp);
+        return rc;
+    }
+    /* Always apply exact requested mode (umask-independent, without fchmod) and optional SELinux label
+     * on private O_EXCL tmp BEFORE atomic rename so target never exposes transient owner/mode/label. */
+    (void)chmod(tmp, mode & 0666);
+    if (secon && secon[0]) {
+        best_effort_label_path(tmp, secon);
+    }
+    /* Re-check target is not a symlink or non-regular file right before rename */
+    if (lstat(pid_path, &lst) == 0) {
+        if (S_ISLNK(lst.st_mode)) {
+            (void)unlink(tmp);
+            return -ELOOP;
+        }
+        if (!S_ISREG(lst.st_mode)) {
+            (void)unlink(tmp);
+            return -EINVAL;
+        }
+    }
+    if (rename(tmp, pid_path) != 0) {
+        int e = -errno;
+        (void)unlink(tmp);
+        return e;
+    }
+    return 0;
+}
+
+int dijun_fp_read_cgroup_procs_list(const char *cg_procs_path,
+                                    pid_t *out_pids,
+                                    size_t cap,
+                                    size_t *out_cnt)
+{
+    if (out_cnt) *out_cnt = 0u;
+    if (!cg_procs_path || !cg_procs_path[0] || !out_pids || cap == 0u || !out_cnt) {
+        return -EINVAL;
+    }
+    char buf[16384];
+    int n = read_file_bounded_nofollow(cg_procs_path, buf, sizeof(buf), false, sizeof(buf) - 1u, true);
+    if (n < 0) {
+        return n;
+    }
+    if (n > 0 && memchr(buf, '\0', (size_t)n) != NULL) {
+        return -EINVAL;
+    }
+    size_t cnt = 0u;
+    const char *p = buf;
+    while (*p && cnt < cap) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        char line[32];
+        if (len > 0u && len < sizeof(line)) {
+            memcpy(line, p, len);
+            line[len] = '\0';
+            pid_t pid = -1;
+            if (dijun_fp_parse_pid_text(line, &pid) == 0) {
+                bool dup = false;
+                for (size_t k = 0u; k < cnt; ++k) {
+                    if (out_pids[k] == pid) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    out_pids[cnt++] = pid;
+                }
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    *out_cnt = cnt;
+    return 0;
+}
+
+static void unlink_pidfile_safe(const char *pid_path)
+{
+    if (!pid_path || !pid_path[0]) return;
+    struct stat lst;
+    if (lstat(pid_path, &lst) == 0 && S_ISREG(lst.st_mode)) {
+        (void)unlink(pid_path);
+    }
 }
 
 #ifndef DIJUN_FP_MFP_CTL_LIB_ONLY
@@ -644,35 +948,134 @@ struct sidecar_proc_map {
     pid_t sec_bridge_pid;
 };
 
-static void scan_sidecar_procs(struct sidecar_proc_map *out)
+static pid_t lookup_first_verified_pidfile(const char *const *paths, size_t count,
+                                           const char *expected_exact,
+                                           const char *expected_base)
 {
-    memset(out, 0, sizeof(*out));
-    DIR *d = opendir("/proc");
-    if (!d) return;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-        pid_t pid = (pid_t)atoi(ent->d_name);
-        if (pid <= 1) continue;
-        char cpath[96], cmd[512];
-        snprintf(cpath, sizeof(cpath), "/proc/%d/cmdline", (int)pid);
-        int n = read_file_bounded(cpath, cmd, sizeof(cmd));
-        if (n <= 0) continue;
-        const char *base = strrchr(cmd, '/');
-        base = base ? (base + 1) : cmd;
-        if (strcmp(base, "dijun_sidecar_init") == 0 && out->scp_pid <= 0) {
-            out->scp_pid = pid;
-        } else if (strcmp(base, "tee-supplicant") == 0 && out->tee_supplicant_pid <= 0) {
-            out->tee_supplicant_pid = pid;
-        } else if (strcmp(cmd, MFP_DAEMON_EXACT_PATH) == 0 || strcmp(base, "mfp-daemon") == 0) {
-            out->mfp_pid = pid;
-        } else if (strcmp(cmd, FP_BRIDGE_IN_SIDECAR) == 0 || strcmp(base, "dijun_fp_sidecar_bridge") == 0) {
-            out->fp_bridge_pid = pid;
-        } else if (strcmp(base, "dijun_sec_fp_bridge") == 0 && out->sec_bridge_pid <= 0) {
-            out->sec_bridge_pid = pid;
+    for (size_t i = 0u; i < count; ++i) {
+        pid_t p = dijun_fp_read_verified_pidfile(paths[i], expected_exact, expected_base, NULL, false);
+        if (p > 1) {
+            return p;
         }
     }
-    closedir(d);
+    return 0;
+}
+
+static int find_or_mount_cg2(char *cg2_root, size_t cap, bool *mounted_temp);
+static void cleanup_temp_cg2(bool mounted_temp);
+
+static void fill_sidecar_procs_from_cg(const char *cg_path, struct sidecar_proc_map *out)
+{
+    pid_t pids[512];
+    size_t n = 0u;
+    if (dijun_fp_read_cgroup_procs_list(cg_path, pids, 512u, &n) != 0 || n == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        pid_t pid = pids[i];
+        if (kill(pid, 0) != 0 && errno == ESRCH) {
+            continue;
+        }
+        char cpath[96], cmd[512];
+        int pn = snprintf(cpath, sizeof(cpath), "/proc/%d/cmdline", (int)pid);
+        if (pn <= 0 || (size_t)pn >= sizeof(cpath)) {
+            continue;
+        }
+        int cn = read_file_bounded_nofollow(cpath, cmd, sizeof(cmd), false, sizeof(cmd) - 1u, false);
+        if (cn <= 0 || (cn == (int)(sizeof(cmd) - 1u) && memchr(cmd, '\0', (size_t)cn) == NULL)) {
+            continue;
+        }
+        if (out->scp_pid <= 0 && cmdline_matches_proc(cmd, NULL, "dijun_sidecar_init")) {
+            out->scp_pid = pid;
+        } else if (out->tee_supplicant_pid <= 0 && cmdline_matches_proc(cmd, NULL, "tee-supplicant")) {
+            out->tee_supplicant_pid = pid;
+        } else if (out->mfp_pid <= 0 && cmdline_matches_proc(cmd, MFP_DAEMON_EXACT_PATH, "mfp-daemon")) {
+            out->mfp_pid = pid;
+        } else if (out->fp_bridge_pid <= 0 && cmdline_matches_proc(cmd, FP_BRIDGE_IN_SIDECAR, "dijun_fp_sidecar_bridge")) {
+            out->fp_bridge_pid = pid;
+        } else if (out->sec_bridge_pid <= 0 && cmdline_matches_proc(cmd, NULL, "dijun_sec_fp_bridge")) {
+            out->sec_bridge_pid = pid;
+        }
+        if (out->scp_pid > 1 && out->tee_supplicant_pid > 1 && out->mfp_pid > 1 &&
+            out->fp_bridge_pid > 1 && out->sec_bridge_pid > 1) {
+            break;
+        }
+    }
+}
+
+/* MOD08-08.5: Strictly ZERO procfs root directory enumeration!
+ * 1) Prefer deterministic O_NOFOLLOW PID files with liveness + cmdline identity checks.
+ * 2) For any missing Sidecar daemon (e.g. first run before PID files exist), inspect ONLY
+ *    the bounded Sidecar cgroup.procs membership list (single cmdline read per PID) so
+ *    unrelated OHOS domains are never touched. */
+static void resolve_sidecar_procs(struct sidecar_proc_map *out, bool allow_temp_cg2)
+{
+    memset(out, 0, sizeof(*out));
+
+    static const char *const k_scp_pids[] = {
+        SCP_PID_FILE_IN_SIDECAR,
+        "/dev/unix/socket/dijun/sidecar_init.pid",
+        "/data/dijun-sidecar/data_vendor/dijun/sidecar_init.pid",
+    };
+    static const char *const k_tee_pids[] = {
+        TEE_PID_FILE_IN_SIDECAR,
+        "/dev/unix/socket/dijun/tee_supplicant.pid",
+        "/data/dijun-sidecar/data_vendor/dijun/tee_supplicant.pid",
+    };
+    static const char *const k_mfp_pids[] = {
+        MFP_PID_FILE_IN_SIDECAR,
+        MFP_PID_FILE_SOCK_DIR,
+        "/data/dijun-sidecar/data_vendor/dijun/mfp_daemon.pid",
+    };
+    static const char *const k_fpb_pids[] = {
+        FPB_PID_FILE_IN_SIDECAR,
+        FPB_PID_FILE_SOCK_DIR,
+        "/data/dijun-sidecar/data_vendor/dijun/fp_sidecar_bridge.pid",
+    };
+    static const char *const k_sec_pids[] = {
+        SEC_PID_FILE_IN_SIDECAR,
+        "/dev/unix/socket/dijun/sec_fp_bridge.pid",
+        "/data/dijun-sidecar/data_vendor/dijun/sec_fp_bridge.pid",
+    };
+
+    out->scp_pid            = lookup_first_verified_pidfile(k_scp_pids, 3u, NULL, "dijun_sidecar_init");
+    out->tee_supplicant_pid = lookup_first_verified_pidfile(k_tee_pids, 3u, NULL, "tee-supplicant");
+    out->mfp_pid            = lookup_first_verified_pidfile(k_mfp_pids, 3u, MFP_DAEMON_EXACT_PATH, "mfp-daemon");
+    out->fp_bridge_pid      = lookup_first_verified_pidfile(k_fpb_pids, 3u, FP_BRIDGE_IN_SIDECAR, "dijun_fp_sidecar_bridge");
+    out->sec_bridge_pid     = lookup_first_verified_pidfile(k_sec_pids, 3u, NULL, "dijun_sec_fp_bridge");
+
+    if (out->scp_pid > 1 && out->tee_supplicant_pid > 1 && out->mfp_pid > 1 &&
+        out->fp_bridge_pid > 1 && out->sec_bridge_pid > 1) {
+        return;
+    }
+
+    static const char *const k_cg_procs[] = {
+        "/dev/pids/dijun_sidecar/cgroup.procs",
+        "/dev/frz/dijun_sidecar/cgroup.procs",
+        "/sys/fs/cgroup/dijun_sidecar/cgroup.procs",
+        "/dev/cg2_bpf/dijun_sidecar/cgroup.procs",
+    };
+    for (size_t c = 0u; c < sizeof(k_cg_procs) / sizeof(k_cg_procs[0]); ++c) {
+        fill_sidecar_procs_from_cg(k_cg_procs[c], out);
+        if (out->scp_pid > 1 && out->tee_supplicant_pid > 1 && out->mfp_pid > 1 &&
+            out->fp_bridge_pid > 1 && out->sec_bridge_pid > 1) {
+            return;
+        }
+    }
+    if (allow_temp_cg2 && geteuid() == 0 && (out->scp_pid <= 1 || out->tee_supplicant_pid <= 1)) {
+        char cg2_root[128];
+        bool mounted_temp = false;
+        if (find_or_mount_cg2(cg2_root, sizeof(cg2_root), &mounted_temp) == 0) {
+            if (mounted_temp) {
+                char probe[192];
+                int pn = snprintf(probe, sizeof(probe), "%s/dijun_sidecar/cgroup.procs", cg2_root);
+                if (pn > 0 && (size_t)pn < sizeof(probe)) {
+                    fill_sidecar_procs_from_cg(probe, out);
+                }
+            }
+            cleanup_temp_cg2(mounted_temp);
+        }
+    }
 }
 
 static int find_or_mount_cg2(char *cg2_root, size_t cap, bool *mounted_temp)
@@ -1025,13 +1428,15 @@ static int sidecar_setprop_mmap_fallback(const char *name, const char *val)
             pi->value[vlen] = '\0';
             uint32_t next_seq = ((orig + 2u) & 0x00ffffffu) & ~(1u << 16);
             __atomic_store_n(&pi->serial, ((uint32_t)vlen << 24) | next_seq, __ATOMIC_RELEASE);
-            (void)syscall(SYS_futex, &pi->serial, FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
+            (void)syscall((long)SYS_futex, &pi->serial, (long)FUTEX_WAKE, (long)INT32_MAX,
+                          (const void *)NULL, (const void *)NULL, 0L);
         }
     }
     struct sc_prop_area_hdr *ah = (struct sc_prop_area_hdr *)area;
     uint32_t as = __atomic_load_n(&ah->serial, __ATOMIC_RELAXED);
     __atomic_store_n(&ah->serial, as + 2u, __ATOMIC_RELEASE);
-    (void)syscall(SYS_futex, &ah->serial, FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
+    (void)syscall((long)SYS_futex, &ah->serial, (long)FUTEX_WAKE, (long)INT32_MAX,
+                  (const void *)NULL, (const void *)NULL, 0L);
     (void)munmap(area, SC_PROP_AREA_SIZE);
 
     int sfd = open(ser_path, O_RDWR | O_CLOEXEC);
@@ -1042,7 +1447,8 @@ static int sidecar_setprop_mmap_fallback(const char *name, const char *val)
             struct sc_prop_area_hdr *sh = (struct sc_prop_area_hdr *)smap;
             uint32_t gs = __atomic_load_n(&sh->serial, __ATOMIC_RELAXED);
             __atomic_store_n(&sh->serial, gs + 2u, __ATOMIC_RELEASE);
-            (void)syscall(SYS_futex, &sh->serial, FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);
+            (void)syscall((long)SYS_futex, &sh->serial, (long)FUTEX_WAKE, (long)INT32_MAX,
+                          (const void *)NULL, (const void *)NULL, 0L);
             (void)munmap(smap, SC_PROP_AREA_SIZE);
         }
     }
@@ -1099,18 +1505,33 @@ static void set_secon_exec(const char *secon, const char *fallback)
     }
 }
 
-static int stop_pid_graceful(pid_t pid)
+static int stop_pid_graceful(pid_t pid, const char *expected_exact, const char *expected_base)
 {
     if (pid <= 1) return 0;
-    if (kill(pid, 0) != 0 && errno == ESRCH) return 0;
+    if (dijun_fp_verify_pid_identity(pid, expected_exact, expected_base, NULL, false) != 0) {
+        return 0; /* Already exited or PID reused by another binary */
+    }
     (void)kill(pid, SIGTERM);
     for (int i = 0; i < 40; ++i) {
         if (kill(pid, 0) != 0 && errno == ESRCH) return 0;
+        if (expected_exact || expected_base) {
+            if (dijun_fp_verify_pid_identity(pid, expected_exact, expected_base, NULL, false) != 0) {
+                return 0;
+            }
+        }
         usleep(50000);
+    }
+    if (dijun_fp_verify_pid_identity(pid, expected_exact, expected_base, NULL, false) != 0) {
+        return 0;
     }
     (void)kill(pid, SIGKILL);
     for (int i = 0; i < 20; ++i) {
         if (kill(pid, 0) != 0 && errno == ESRCH) return 0;
+        if (expected_exact || expected_base) {
+            if (dijun_fp_verify_pid_identity(pid, expected_exact, expected_base, NULL, false) != 0) {
+                return 0;
+            }
+        }
         usleep(50000);
     }
     return -EBUSY;
@@ -1139,8 +1560,10 @@ static pid_t spawn_mfp_daemon(const struct sidecar_cg_fds *cg)
         if (rr != 1 || go != 'G') _exit(125);
 
         (void)setsid();
-        /* Exact group list from init.mfp-daemon.aidl.rc: system drmrpc diag input uhid (+log/wakelock) */
-        static const gid_t mfp_gids[] = { 1000u, 1026u, 2002u, 1004u, 3011u, 1007u, 3010u };
+        /* Exact group list from init.mfp-daemon.aidl.rc + OHOS input(6696) for /dev/input/event* O_RDWR */
+        static const gid_t mfp_gids[] = {
+            1000u, 1026u, 2002u, 1004u, 6696u, 1005u, 3009u, 3011u, 1007u, 3010u
+        };
         (void)setgroups(sizeof(mfp_gids) / sizeof(mfp_gids[0]), mfp_gids);
         set_secon_exec(SECON_SIDECAR_FP, NULL);
 
@@ -1168,7 +1591,7 @@ static pid_t spawn_mfp_daemon(const struct sidecar_cg_fds *cg)
         struct __user_cap_data_struct cd[2];
         memset(cd, 0, sizeof(cd));
         cd[0].effective = cd[0].permitted = cd[0].inheritable = (uint32_t)(cap_mask & 0xffffffffu);
-        (void)syscall(SYS_capset, &ch, cd);
+        (void)syscall((long)SYS_capset, &ch, cd);
         (void)prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_SYS_NICE, 0, 0);
 
         char *const argv[] = { (char *)MFP_DAEMON_EXACT_PATH, NULL };
@@ -1414,7 +1837,7 @@ static int run_status(const struct ctl_opts *opt)
     }
 
     struct sidecar_proc_map pm;
-    scan_sidecar_procs(&pm);
+    resolve_sidecar_procs(&pm, false);
     if (pm.scp_pid <= 1) {
         printf("MFP_CTL_STATUS scp_pid=-1 error=sidecar_not_running\n");
         return 2;
@@ -1473,7 +1896,7 @@ static int run_start(const struct ctl_opts *opt)
     }
 
     struct sidecar_proc_map pm;
-    scan_sidecar_procs(&pm);
+    resolve_sidecar_procs(&pm, true);
     if (pm.scp_pid <= 1) {
         fprintf(stderr, "ERROR: dijun_sidecar_init not running\n");
         return 2;
@@ -1505,10 +1928,15 @@ static int run_start(const struct ctl_opts *opt)
         return 4;
     }
 
-    /* Ensure /dev/tee0 & /dev/xiaomi-fp permissions on host before entering Sidecar mntns */
+    /* Ensure /dev/tee0, /dev/xiaomi-fp, /dev/xiaomi-touch & FOD sysfs permissions on host */
     best_effort_owner_mode_path("/dev/tee0", 0u, 1000u, 0660, false);
     best_effort_owner_mode_path("/dev/xiaomi-fp", 1000u, 1000u, 0660, false);
     best_effort_owner_mode_path("/dev/mifp_id", 1000u, 1000u, 0660, false);
+    best_effort_owner_mode_path("/dev/xiaomi-touch", 1000u, 1000u, 0660, false);
+    best_effort_owner_mode_path("/sys/class/touch/touch_dev/fod_press_status", 1000u, 1000u, 0664, false);
+    best_effort_owner_mode_path("/sys/class/touch/touch_dev/resolution_factor", 1000u, 1000u, 0664, false);
+    best_effort_owner_mode_path("/sys/class/xiaomi_fp/xiaomi-fp/device/fingerdown", 1000u, 1000u, 0664, false);
+    best_effort_owner_mode_path("/sys/bus/platform/devices/soc:xiaomi_fingerprint/fingerdown", 1000u, 1000u, 0664, false);
 
     if (enter_sidecar_mnt_ns(pm.scp_pid) != 0) {
         close_sidecar_cg_fds(&cg);
@@ -1519,7 +1947,9 @@ static int run_start(const struct ctl_opts *opt)
     /* Stop old dijun_fp_sidecar_bridge BEFORE launching mfp-daemon so no stale fd or netlink
      * socket contends with mfp-daemon, and bind staged W44 bridge if present. */
     if (opt->restart_fp_bridge && pm.fp_bridge_pid > 1) {
-        (void)stop_pid_graceful(pm.fp_bridge_pid);
+        (void)stop_pid_graceful(pm.fp_bridge_pid, FP_BRIDGE_IN_SIDECAR, "dijun_fp_sidecar_bridge");
+        unlink_pidfile_safe(FPB_PID_FILE_IN_SIDECAR);
+        unlink_pidfile_safe(FPB_PID_FILE_SOCK_DIR);
         pm.fp_bridge_pid = 0;
     }
     if (opt->restart_fp_bridge && access(STAGE_FP_W44_IN_SIDECAR, X_OK) == 0) {
@@ -1565,12 +1995,22 @@ static int run_start(const struct ctl_opts *opt)
         }
     }
 
-    /* Pre-create diagnostic log files with clean permissions & SELinux labels */
-    int dfd = open(FP_DIAG_LOG_IN_SIDECAR, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    /* Pre-create diagnostic log files with 0640 permissions & O_NOFOLLOW | O_NONBLOCK */
+    int dfd = open(FP_DIAG_LOG_IN_SIDECAR, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0640);
     if (dfd >= 0) {
+        struct stat dst;
+        bool is_reg = (fstat(dfd, &dst) == 0 && S_ISREG(dst.st_mode));
+        if (is_reg) {
+            (void)fchown(dfd, 0u, 1000u);
+        }
         close(dfd);
-        best_effort_owner_mode_path(FP_DIAG_LOG_IN_SIDECAR, 1000u, 1000u, 0666, false);
-        best_effort_label_path(FP_DIAG_LOG_IN_SIDECAR, SECON_SIDECAR_DATA_FILE);
+        if (is_reg) {
+            struct stat lst;
+            if (lstat(FP_DIAG_LOG_IN_SIDECAR, &lst) == 0 && S_ISREG(lst.st_mode)) {
+                (void)chmod(FP_DIAG_LOG_IN_SIDECAR, 0640);
+                best_effort_label_path(FP_DIAG_LOG_IN_SIDECAR, SECON_SIDECAR_DATA_FILE);
+            }
+        }
     }
 
     /* 2. 8/8 UFS-RO CoW isolation for /mnt/vendor/persist/goodix */
@@ -1598,8 +2038,11 @@ static int run_start(const struct ctl_opts *opt)
     best_effort_owner_mode_path("/dev/tee0", 0u, 1000u, 0660, false);
     best_effort_owner_mode_path("/dev/xiaomi-fp", 1000u, 1000u, 0660, false);
     best_effort_owner_mode_path("/dev/mifp_id", 1000u, 1000u, 0660, false);
-    best_effort_owner_mode_path("/sys/class/xiaomi_fp/xiaomi-fp/device/fingerdown", 1000u, 1003u, 0664, false);
-    best_effort_owner_mode_path("/sys/bus/platform/devices/soc:xiaomi_fingerprint/fingerdown", 1000u, 1003u, 0664, false);
+    best_effort_owner_mode_path("/dev/xiaomi-touch", 1000u, 1000u, 0660, false);
+    best_effort_owner_mode_path("/sys/class/touch/touch_dev/fod_press_status", 1000u, 1000u, 0664, false);
+    best_effort_owner_mode_path("/sys/class/touch/touch_dev/resolution_factor", 1000u, 1000u, 0664, false);
+    best_effort_owner_mode_path("/sys/class/xiaomi_fp/xiaomi-fp/device/fingerdown", 1000u, 1000u, 0664, false);
+    best_effort_owner_mode_path("/sys/bus/platform/devices/soc:xiaomi_fingerprint/fingerdown", 1000u, 1000u, 0664, false);
 
     /* Seed dual-mode fingerprint config idempotently (preserves user edits) */
     (void)dijun_fp_seed_mode_conf(DIJUN_FP_MODE_CONF_PATH);
@@ -1634,10 +2077,25 @@ static int run_start(const struct ctl_opts *opt)
     char mfp_cg[256];
     read_proc_attr(mfp_pid, "cgroup", mfp_cg, sizeof(mfp_cg));
     if (!dijun_fp_verify_non_tee_cgroup(mfp_cg)) {
-        (void)stop_pid_graceful(mfp_pid);
+        (void)stop_pid_graceful(mfp_pid, MFP_DAEMON_EXACT_PATH, "mfp-daemon");
+        unlink_pidfile_safe(MFP_PID_FILE_IN_SIDECAR);
+        unlink_pidfile_safe(MFP_PID_FILE_SOCK_DIR);
         close_sidecar_cg_fds(&cg);
         fprintf(stderr, "FATAL: mfp-daemon cgroup invariant violated (%s)\n", mfp_cg);
         return 11;
+    }
+
+    /* Atomically persist deterministic PID files (O_NOFOLLOW + tmp rename) */
+    (void)dijun_fp_write_pidfile_atomic(MFP_PID_FILE_IN_SIDECAR, mfp_pid, 1000u, 1000u, 0644, SECON_SIDECAR_DATA_FILE);
+    (void)dijun_fp_write_pidfile_atomic(MFP_PID_FILE_SOCK_DIR, mfp_pid, 1000u, 1000u, 0644, NULL);
+    if (pm.scp_pid > 1) {
+        (void)dijun_fp_write_pidfile_atomic(SCP_PID_FILE_IN_SIDECAR, pm.scp_pid, 0u, 1000u, 0644, SECON_SIDECAR_DATA_FILE);
+    }
+    if (pm.tee_supplicant_pid > 1) {
+        (void)dijun_fp_write_pidfile_atomic(TEE_PID_FILE_IN_SIDECAR, pm.tee_supplicant_pid, 0u, 1000u, 0644, SECON_SIDECAR_DATA_FILE);
+    }
+    if (pm.sec_bridge_pid > 1) {
+        (void)dijun_fp_write_pidfile_atomic(SEC_PID_FILE_IN_SIDECAR, pm.sec_bridge_pid, 0u, 1000u, 0644, SECON_SIDECAR_DATA_FILE);
     }
 
     /* 5. Poll for IFingerprint/default registration + valid V4 getSensorProps in Sidecar servicemanager */
@@ -1650,12 +2108,16 @@ static int run_start(const struct ctl_opts *opt)
             int st = 0;
             pid_t w = waitpid(mfp_pid, &st, WNOHANG);
             if (w == mfp_pid) {
+                unlink_pidfile_safe(MFP_PID_FILE_IN_SIDECAR);
+                unlink_pidfile_safe(MFP_PID_FILE_SOCK_DIR);
                 close_sidecar_cg_fds(&cg);
                 fprintf(stderr, "ERROR: mfp-daemon exited prematurely status=0x%x after %d ms (last_probe=%s)\n",
                         st, waited_ms, last_probe_line[0] ? last_probe_line : "-");
                 return 12;
             }
         } else if (kill(mfp_pid, 0) != 0) {
+            unlink_pidfile_safe(MFP_PID_FILE_IN_SIDECAR);
+            unlink_pidfile_safe(MFP_PID_FILE_SOCK_DIR);
             close_sidecar_cg_fds(&cg);
             fprintf(stderr, "ERROR: existing mfp-daemon pid=%d disappeared (last_probe=%s)\n",
                     (int)mfp_pid, last_probe_line[0] ? last_probe_line : "-");
@@ -1681,6 +2143,10 @@ static int run_start(const struct ctl_opts *opt)
             fprintf(stderr, "ERROR: spawn_fp_sidecar_bridge failed rc=%d\n", (int)new_fpb_pid);
             return 13;
         }
+    }
+    if (new_fpb_pid > 1) {
+        (void)dijun_fp_write_pidfile_atomic(FPB_PID_FILE_IN_SIDECAR, new_fpb_pid, 0u, 1000u, 0644, SECON_SIDECAR_DATA_FILE);
+        (void)dijun_fp_write_pidfile_atomic(FPB_PID_FILE_SOCK_DIR, new_fpb_pid, 0u, 1000u, 0644, NULL);
     }
     close_sidecar_cg_fds(&cg);
 
@@ -1709,9 +2175,14 @@ static int run_stop_or_rollback(const struct ctl_opts *opt, bool do_rollback)
     }
 
     struct sidecar_proc_map pm;
-    scan_sidecar_procs(&pm);
+    resolve_sidecar_procs(&pm, true);
+    int stop_mfp_rc = 0;
     if (pm.mfp_pid > 1) {
-        (void)stop_pid_graceful(pm.mfp_pid);
+        stop_mfp_rc = stop_pid_graceful(pm.mfp_pid, MFP_DAEMON_EXACT_PATH, "mfp-daemon");
+    }
+    if (stop_mfp_rc == 0) {
+        unlink_pidfile_safe(MFP_PID_FILE_IN_SIDECAR);
+        unlink_pidfile_safe(MFP_PID_FILE_SOCK_DIR);
     }
 
     if (!do_rollback || pm.scp_pid <= 1) {
@@ -1733,7 +2204,10 @@ static int run_stop_or_rollback(const struct ctl_opts *opt, bool do_rollback)
     }
 
     if (opt->restore_fp_bridge && pm.fp_bridge_pid > 1) {
-        (void)stop_pid_graceful(pm.fp_bridge_pid);
+        if (stop_pid_graceful(pm.fp_bridge_pid, FP_BRIDGE_IN_SIDECAR, "dijun_fp_sidecar_bridge") == 0) {
+            unlink_pidfile_safe(FPB_PID_FILE_IN_SIDECAR);
+            unlink_pidfile_safe(FPB_PID_FILE_SOCK_DIR);
+        }
     }
 
     int cow_umounted = 0;
@@ -1764,6 +2238,10 @@ static int run_stop_or_rollback(const struct ctl_opts *opt, bool do_rollback)
         }
         if (cg.cg2_fd >= 0 && access(FP_BRIDGE_IN_SIDECAR, X_OK) == 0) {
             restored_fpb = spawn_fp_sidecar_bridge(&cg);
+            if (restored_fpb > 1) {
+                (void)dijun_fp_write_pidfile_atomic(FPB_PID_FILE_IN_SIDECAR, restored_fpb, 0u, 1000u, 0644, SECON_SIDECAR_DATA_FILE);
+                (void)dijun_fp_write_pidfile_atomic(FPB_PID_FILE_SOCK_DIR, restored_fpb, 0u, 1000u, 0644, NULL);
+            }
         }
     }
     close_sidecar_cg_fds(&cg);

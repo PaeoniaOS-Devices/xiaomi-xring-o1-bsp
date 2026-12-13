@@ -1,9 +1,19 @@
 # Copyright (c) 2024 Huawei Device Co., Ltd.
 # Licensed under the Apache License, Version 2.0 (the "License");
-# Track 5: Zero-Container 4-Tier Native Location + 4096-entry FNV-1a LRU + Dual-Stack TLS:443 + 6h QEPO
+# Track 5: 100% OHOS Native GNSS + QEPO + :443 Dual-Stack NLP
+# Decouples Huawei closed-source com.huawei.hmos.location:core (eliminates UCS 631008 -> 3301204)
 
-persist.location.switch_mode=2
+persist.location.switch_enable=1
+persist.location.switch_mode={"100":1}
 persist.location.nlp_enable_state=1
 persist.location.locationhub_state=1
 persist.location.last_sim_opkey=""
 const.location.process_resident=true
+const.location.nlp_service_name=""
+const.location.nlp_ability_name=""
+const.location.geocode_service_name=""
+const.location.geocode_ability_name=""
+# OS4.0.5.0 CN carrier unified SUPL (CMCC/CU/CT/CBN); public fallback: supl.qxwz.com:7275
+const.location.agnss_server_addr="supl.bd-caict.com"
+const.location.agnss_server_port="7275"
+const.location.supl_mode="2"

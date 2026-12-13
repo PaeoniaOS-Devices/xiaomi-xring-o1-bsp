@@ -146,11 +146,27 @@ def run_cmd(cmd: list[str], env: dict | None = None, check: bool = True, cwd: Pa
 # ---------------------------------------------------------------------------
 # 1. UWB Firmware Verification & Deterministic 0B-Super out/uwb_fw.erofs
 # ---------------------------------------------------------------------------
+def _project_build_tmp() -> Path:
+    env_ws = os.environ.get("UNIOHOS_WORKSPACE")
+    if env_ws:
+        d = Path(env_ws).resolve() / ".build_tmp"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    for anc in (ROOT, *ROOT.parents):
+        if (anc / "AGENTS.md").is_file() and (anc / "outputs").is_dir():
+            d = anc / ".build_tmp"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+    d = ROOT / ".build_tmp"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def build_and_verify_uwb_fw_erofs() -> dict:
     log_lines: list[str] = ["=== W46-LIVE-FINDINGS-FIX UWB Firmware EROFS Gate ==="]
     assert OS4_ODM_IMG.is_file(), f"Missing read-only ODM image: {OS4_ODM_IMG}"
 
-    td = Path(tempfile.mkdtemp(prefix="w46_uwb_fw_"))
+    td = Path(tempfile.mkdtemp(prefix="w46_uwb_fw_", dir=str(_project_build_tmp())))
     try:
         staging = td / "staging"
         staging.mkdir(parents=True)
@@ -307,7 +323,7 @@ def build_and_gate_ril_bridge() -> dict:
     up_vendor_so_sha = sha256_file(UP_CONN / "out/libdijun_ril_vendor.z.so")
     assert up_vendor_so_sha == W46_RIL_VENDOR_SO_SHA
 
-    td = Path(tempfile.mkdtemp(prefix="w46_ril_livefix_det_"))
+    td = Path(tempfile.mkdtemp(prefix="w46_ril_livefix_det_", dir=str(_project_build_tmp())))
     try:
         r1 = td / "r1/dijun_ril_bridge"
         r2 = td / "r2/dijun_ril_bridge"
@@ -456,7 +472,7 @@ def run_host_3mode_tests() -> dict:
     ]
 
     results = {"modes": {}, "all_passed": True}
-    td = Path(tempfile.mkdtemp(prefix="w46_livefix_host_tests_"))
+    td = Path(tempfile.mkdtemp(prefix="w46_livefix_host_tests_", dir=str(_project_build_tmp())))
     try:
         for mode_name, c_flags, cxx_flags, extra_env in modes:
             mode_res = {}
@@ -602,7 +618,7 @@ def run_shell_and_behavior_gates() -> dict:
 
     # Behavioral offline tests with synthetic --sys-root
     behav_lines: list[str] = ["=== Behavioral Offline Unit Tests (Synthetic --sys-root) ==="]
-    td = Path(tempfile.mkdtemp(prefix="w46_livefix_sh_behav_"))
+    td = Path(tempfile.mkdtemp(prefix="w46_livefix_sh_behav_", dir=str(_project_build_tmp())))
     try:
         # 1. burner guard with cpuset.cpus (dijun layout) AND cpus (legacy fallback)
         for node_name in ("cpuset.cpus", "cpus"):
@@ -952,7 +968,7 @@ def write_merge_items_and_validate_compat(ril_rep: dict, uwb_rep: dict, sh_rep: 
     gen_script = UP_OUTER / "tools/gen_wave46_manifest.py"
     assert gen_script.is_file(), f"Missing {gen_script}"
 
-    td = Path(tempfile.mkdtemp(prefix="w46_manifest_compat_"))
+    td = Path(tempfile.mkdtemp(prefix="w46_manifest_compat_", dir=str(_project_build_tmp())))
     try:
         preview_manifest = td / "WAVE46-MANIFEST-DRYRUN.json"
         runner = (

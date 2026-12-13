@@ -7,7 +7,7 @@
 # Strict Compliance Redlines:
 #   - 100% POSIX /bin/sh + Toybox + mksh compliant
 #   - ZERO awk, ZERO tr, ZERO sed / sed -i, ZERO grep escaped-pipe alternation,
-#     ZERO [[, ZERO local, ZERO recursive-force-remove, ZERO hidumper, ZERO adb/fastboot/hdc/ttyACM*
+#     ZERO [[, ZERO local, ZERO recursive-remove, ZERO hidumper, ZERO adb/fastboot/hdc/ttyACM*
 #   - Default mode is --dry-run; FORCE_DRY_RUN=1 overrides all modes to dry-run
 #   - Unconditional EXIT/INT/TERM OLED safety trap forces BRI=0 + doze_brightness=0
 

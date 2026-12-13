@@ -110,7 +110,12 @@ struct MockState {
     std::mutex mu;
     std::unordered_map<int, uint64_t> fdSizes;
     std::unordered_map<int, long long> fdHeaderPages;
+    std::unordered_map<int, int> fdHeap;
     std::atomic<uint64_t> allocCount{0};
+    std::atomic<uint64_t> uncachedOpenCount{0};
+    std::atomic<uint64_t> systemOpenCount{0};
+    std::atomic<uint64_t> uncachedAllocCount{0};
+    std::atomic<uint64_t> systemAllocCount{0};
     std::atomic<uint64_t> syncCount{0};
     std::atomic<uint64_t> helperOpenCount{0};
     std::atomic<uint64_t> helperIoctlCount{0};
@@ -119,6 +124,8 @@ struct MockState {
     bool helperFailOpen = false;
     bool helperFailIoctl = false;
     int helperFailErrno = EPERM;
+    bool uncachedHeapFailOpen = false;
+    int uncachedHeapFailErrno = ENOENT;
 };
 
 MockState &GetMock()
@@ -184,10 +191,20 @@ int __wrap_open(const char *pathname, int flags, ...)
         va_end(ap);
     }
     if (pathname) {
-        if (strcmp(pathname, "/dev/dma_heap/system-uncached") == 0)
+        if (strcmp(pathname, "/dev/dma_heap/system-uncached") == 0) {
+            auto &m = GetMock();
+            m.uncachedOpenCount.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(m.mu);
+            if (m.uncachedHeapFailOpen) {
+                errno = m.uncachedHeapFailErrno;
+                return -1;
+            }
             return MOCK_UNCACHED_HEAP_FD;
-        if (strcmp(pathname, "/dev/dma_heap/system") == 0)
+        }
+        if (strcmp(pathname, "/dev/dma_heap/system") == 0) {
+            GetMock().systemOpenCount.fetch_add(1, std::memory_order_relaxed);
             return MOCK_SYSTEM_HEAP_FD;
+        }
         if (strcmp(pathname, "/dev/xr_dmabuf_helper") == 0) {
             auto &m = GetMock();
             m.helperOpenCount.fetch_add(1, std::memory_order_relaxed);
@@ -228,6 +245,7 @@ int __wrap_close(int fd)
         std::lock_guard<std::mutex> lk(m.mu);
         m.fdSizes.erase(fd);
         m.fdHeaderPages.erase(fd);
+        m.fdHeap.erase(fd);
     }
     return __real_close(fd);
 }
@@ -258,6 +276,12 @@ int __wrap_ioctl(int fd, unsigned long request, void *arg)
             auto &m = GetMock();
             std::lock_guard<std::mutex> lk(m.mu);
             m.fdSizes[memfd] = req->len;
+            m.fdHeap[memfd] = fd;
+        }
+        if (fd == MOCK_UNCACHED_HEAP_FD) {
+            GetMock().uncachedAllocCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (fd == MOCK_SYSTEM_HEAP_FD) {
+            GetMock().systemAllocCount.fetch_add(1, std::memory_order_relaxed);
         }
         GetMock().allocCount.fetch_add(1, std::memory_order_relaxed);
         return 0;
@@ -721,6 +745,500 @@ static int TestOverflowAndConcurrent10k(IDisplayBufferVdi *vdi)
     return 0;
 }
 
+static int CreateMockExternalLinearDmaFd(uint64_t totalBytes, bool initTailDmta)
+{
+    int fd = memfd_create("mock-ext-linear-yuv", MFD_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (ftruncate(fd, static_cast<off_t>(totalBytes)) != 0) {
+        __real_close(fd);
+        return -1;
+    }
+    if (initTailDmta && totalBytes >= 4096ULL) {
+        uint8_t page[4096]{};
+        const uint32_t magic = 0x444D5441U; // 'DMTA'
+        const uint32_t version = 4U;
+        const uint32_t reserved0 = 1U; // META_FLAG_CACHED_HEAP
+        memcpy(page + 0, &magic, sizeof(magic));
+        memcpy(page + 4, &version, sizeof(version));
+        memcpy(page + 24, &reserved0, sizeof(reserved0));
+        if (pwrite(fd, page, sizeof(page), static_cast<off_t>(totalBytes - 4096ULL)) !=
+            static_cast<ssize_t>(sizeof(page))) {
+            __real_close(fd);
+            return -1;
+        }
+    }
+    auto &m = GetMock();
+    std::lock_guard<std::mutex> lk(m.mu);
+    m.fdSizes[fd] = totalBytes;
+    return fd;
+}
+
+static int TestMod03R2LinearImportAndUsageGate(IDisplayBufferVdi *vdi)
+{
+    constexpr uint64_t kCpuRead = (1ULL << 0);
+    constexpr uint64_t kMemMmz = (1ULL << 2);
+    constexpr uint64_t kMemDma = (1ULL << 3);
+    constexpr uint64_t kMemMmzCache = (1ULL << 5);
+    constexpr uint64_t kHwRender = (1ULL << 8);
+    constexpr uint64_t kHwTexture = (1ULL << 9);
+    constexpr uint64_t kHwComposer = (1ULL << 10);
+    constexpr uint64_t kProtected = (1ULL << 11);
+    constexpr uint64_t kVideoDecoder = (1ULL << 15);
+    constexpr uint64_t kNoAfbcHint = (1ULL << 29);
+    const uint64_t gpuScanout = kMemDma | kHwRender | kHwTexture | kHwComposer;
+    const int fdBase = CountOpenFds();
+
+    /* Case 1: External OMX compact 1920x1080 NV12 stride=1920 size=3117056 usage=0x18409
+     * Full RegisterBuffer / Mmap / InvalidateCache / FlushCache / GetMetadata / SetMetadata / GetImageLayout.
+     */
+    {
+        constexpr uint64_t kOmxUsage = 0x18409ULL;
+        constexpr uint64_t kOmxSize = 3117056ULL; // AlignUp(1920*1080*3/2, 4096) + 4096
+        int extFd = CreateMockExternalLinearDmaFd(kOmxSize, true);
+        CHECK(extFd >= 0);
+
+        BufferHandle extH{};
+        extH.fd = extFd;
+        extH.width = 1920;
+        extH.height = 1080;
+        extH.stride = 1920;
+        extH.size = static_cast<int32_t>(kOmxSize);
+        extH.format = 24; // NV12
+        extH.usage = kOmxUsage;
+        extH.reserveFds = 0;
+        extH.reserveInts = 0;
+
+        CHECK(vdi->RegisterBuffer(extH) == 0);
+        void *va = vdi->Mmap(extH);
+        CHECK(va != nullptr);
+        CHECK(vdi->InvalidateCache(extH) == 0);
+        CHECK(vdi->FlushCache(extH) == 0);
+
+        std::vector<uint8_t> defCs;
+        CHECK(vdi->GetMetadata(extH, 1U, defCs) == 0 && defCs.size() == 16U);
+
+        const std::vector<uint8_t> dmtaIn{0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U};
+        std::vector<uint8_t> dmtaOut;
+        CHECK(vdi->SetMetadata(extH, 51U, dmtaIn) == 0);
+        CHECK(vdi->GetMetadata(extH, 51U, dmtaOut) == 0 && dmtaOut == dmtaIn);
+        uint32_t tailMagic = 0U;
+        memcpy(&tailMagic, static_cast<const uint8_t *>(va) + (kOmxSize - 4096ULL), sizeof(tailMagic));
+        CHECK(tailMagic == 0x444D5441U);
+
+        ImageLayout lay{};
+        CHECK(vdi->GetImageLayout(extH, lay) == 0 && lay.planes.size() == 3U);
+        CHECK(lay.planes[0].vStride == 1920U && lay.planes[1].offset == 1920U * 1080U);
+        CHECK(vdi->Unmap(extH) == 0);
+
+        /* Truncated negative parity: 1920*1080 + 4096 < 3,110,400 must still be rejected */
+        BufferHandle truncH = extH;
+        truncH.size = 1920 * 1080 + 4096;
+        CHECK(vdi->RegisterBuffer(truncH) == -3);
+        CHECK(vdi->Mmap(truncH) == nullptr);
+        CHECK(vdi->InvalidateCache(truncH) == -3);
+        std::vector<uint8_t> truncMeta;
+        CHECK(vdi->GetMetadata(truncH, 51U, truncMeta) == -5);
+        CHECK(vdi->SetMetadata(truncH, 51U, dmtaIn) == -5);
+
+        close(extFd);
+    }
+
+    /* Case 2: Portrait 720x1280 NV12 stride=720 external import succeeds while AllocMem still produces stride=768 */
+    {
+        BufferHandle *ownBh = nullptr;
+        CHECK(vdi->AllocMem({720, 1280, kMemDma | kCpuRead | kVideoDecoder, 24, 0}, ownBh) == 0 &&
+              ownBh != nullptr);
+        CHECK(ownBh->stride == 768);
+        vdi->FreeMem(*ownBh);
+
+        /* 2a. External portrait compact handle with DMTA v4 tail page */
+        constexpr uint64_t kPortraitCompact = 720ULL * 1280ULL * 3ULL / 2ULL; // 1,382,400
+        constexpr uint64_t kPortraitWithTail = ((kPortraitCompact + 4095ULL) & ~4095ULL) + 4096ULL; // 1,388,544
+        int pFd = CreateMockExternalLinearDmaFd(kPortraitWithTail, true);
+        CHECK(pFd >= 0);
+
+        BufferHandle extP{};
+        extP.fd = pFd;
+        extP.width = 720;
+        extP.height = 1280;
+        extP.stride = 720;
+        extP.size = static_cast<int32_t>(kPortraitWithTail);
+        extP.format = 24;
+        extP.usage = 0x18409ULL;
+        extP.reserveFds = 0;
+        extP.reserveInts = 0;
+
+        CHECK(vdi->RegisterBuffer(extP) == 0);
+        void *pVa = vdi->Mmap(extP);
+        CHECK(pVa != nullptr);
+        CHECK(vdi->InvalidateCache(extP) == 0);
+        const std::vector<uint8_t> pMetaIn{0xAAU, 0xBBU, 0xCCU, 0xDDU};
+        std::vector<uint8_t> pMetaOut;
+        CHECK(vdi->SetMetadata(extP, 52U, pMetaIn) == 0);
+        CHECK(vdi->GetMetadata(extP, 52U, pMetaOut) == 0 && pMetaOut == pMetaIn);
+        ImageLayout pLay{};
+        CHECK(vdi->GetImageLayout(extP, pLay) == 0 && pLay.planes.size() == 3U);
+        CHECK(pLay.planes[0].vStride == 720U && pLay.planes[1].offset == 720U * 1280U &&
+              pLay.planes[1].vStride == 720U);
+        CHECK(vdi->Unmap(extP) == 0);
+
+        /* 2b. External portrait compact handle without tail page: pixel ops ok, metadata fails closed (-5) */
+        BufferHandle extNoTail = extP;
+        extNoTail.size = static_cast<int32_t>(kPortraitCompact);
+        CHECK(vdi->RegisterBuffer(extNoTail) == 0);
+        CHECK(vdi->Mmap(extNoTail) != nullptr);
+        CHECK(vdi->InvalidateCache(extNoTail) == 0);
+        std::vector<uint8_t> noTailMeta;
+        CHECK(vdi->GetMetadata(extNoTail, 52U, noTailMeta) == -5);
+        CHECK(vdi->Unmap(extNoTail) == 0);
+
+        /* 2c. Negative stride bounds & 3-plane odd stride rejection */
+        BufferHandle badStride = extP;
+        badStride.stride = 718;
+        CHECK(vdi->RegisterBuffer(badStride) == -3);
+        BufferHandle oddPlanar = extP;
+        oddPlanar.format = 28; // I420 3-plane
+        oddPlanar.stride = 721;
+        CHECK(vdi->RegisterBuffer(oddPlanar) == -3);
+        oddPlanar.stride = 720;
+        CHECK(vdi->RegisterBuffer(oddPlanar) == 0);
+
+        close(pFd);
+    }
+
+    /* Case 3: #03.2 USE_MEM_MMZ | USE_MEM_MMZ_CACHE | USE_NO_AFBC_HINT(1<<29) allocates & forces LINEAR */
+    {
+        dijun_buffer_set_afbc_override_for_test(1);
+        {
+            auto &m = GetMock();
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.afbcConfPresent = true;
+            m.afbcConfText = "enable=1\nscramble=1\nvpu_afbc=1\n";
+        }
+
+        const uint64_t mmzNoAfbc = kMemMmz | kMemMmzCache | kNoAfbcHint;
+        const uint64_t gpuMmzNoAfbc = gpuScanout | mmzNoAfbc;
+        const uint64_t extMaskEdges = kMemDma | (1ULL << 28) | (1ULL << 43);
+
+        std::vector<VerifyAllocInfo> verifyList{
+            {1920, 1080, mmzNoAfbc, 12},
+            {1920, 1080, gpuMmzNoAfbc, 12},
+            {1920, 1080, gpuMmzNoAfbc, 24},
+            {1920, 1080, kMemMmzCache, 12},
+            {1920, 1080, extMaskEdges, 12},
+        };
+        std::vector<bool> verifyOut;
+        CHECK(vdi->IsSupportedAlloc(verifyList, verifyOut) == 0 && verifyOut.size() == verifyList.size());
+        for (bool ok : verifyOut) {
+            CHECK(ok);
+        }
+
+        for (uint64_t u : {mmzNoAfbc, gpuMmzNoAfbc, kMemMmzCache, extMaskEdges}) {
+            BufferHandle *bh = nullptr;
+            CHECK(vdi->AllocMem({1920, 1080, u, 12, 0}, bh) == 0 && bh != nullptr);
+            if ((u & kNoAfbcHint) != 0ULL) {
+                CHECK(ExtractBhModifier(*bh) == DRM_FORMAT_MOD_LINEAR);
+                auto &m = GetMock();
+                std::lock_guard<std::mutex> lk(m.mu);
+                CHECK(m.fdHeaderPages.count(bh->fd) == 0U);
+            }
+            vdi->FreeMem(*bh);
+        }
+
+        /* Also verify NV12 & P010 with USE_NO_AFBC_HINT stay LINEAR even under vpu_afbc=1 */
+        for (uint32_t fmt : {24U, 35U}) {
+            BufferHandle *bh = nullptr;
+            const uint64_t u = gpuScanout | kVideoDecoder | kMemMmz | kMemMmzCache | kNoAfbcHint;
+            CHECK(vdi->AllocMem({1920, 1080, u, fmt, 0}, bh) == 0 && bh != nullptr);
+            CHECK(ExtractBhModifier(*bh) == DRM_FORMAT_MOD_LINEAR);
+            vdi->FreeMem(*bh);
+        }
+
+        {
+            auto &m = GetMock();
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.afbcConfPresent = false;
+        }
+        dijun_buffer_set_afbc_override_for_test(-1);
+    }
+
+    /* Case 4: USE_PROTECTED (1<<11) strictly Fail-Closed (-5) across AllocMem / IsSupportedAlloc / Import */
+    {
+        const uint64_t protCases[] = {
+            kProtected,
+            gpuScanout | kProtected,
+            kMemDma | kCpuRead | kVideoDecoder | kProtected,
+            kMemDma | kMemMmz | kMemMmzCache | kNoAfbcHint | kProtected,
+        };
+        for (uint64_t u : protCases) {
+            std::vector<VerifyAllocInfo> ins{{1920, 1080, u, 24}};
+            std::vector<bool> outs;
+            CHECK(vdi->IsSupportedAlloc(ins, outs) == 0 && outs.size() == 1U && !outs[0]);
+            BufferHandle *bh = nullptr;
+            CHECK(vdi->AllocMem({1920, 1080, u, 24, 0}, bh) == -5 && bh == nullptr);
+        }
+
+        int protFd = CreateMockExternalLinearDmaFd(3117056ULL, true);
+        CHECK(protFd >= 0);
+        BufferHandle protH{};
+        protH.fd = protFd;
+        protH.width = 1920;
+        protH.height = 1080;
+        protH.stride = 1920;
+        protH.size = 3117056;
+        protH.format = 24;
+        protH.usage = 0x18409ULL | kProtected;
+        CHECK(vdi->RegisterBuffer(protH) == -3);
+        CHECK(vdi->Mmap(protH) == nullptr);
+        std::vector<uint8_t> meta;
+        CHECK(vdi->GetMetadata(protH, 1U, meta) == -5);
+        close(protFd);
+    }
+
+    CHECK(CountOpenFds() == fdBase);
+    std::printf("TEST_MOD03_R2_LINEAR_IMPORT_AND_USAGE_GATE=PASS fd=%d->%d\n", fdBase, CountOpenFds());
+    return 0;
+}
+
+static bool ReadTailMetaReserved0(const BufferHandle &bh, uint32_t &outReserved0)
+{
+    outReserved0 = 0U;
+    if (bh.fd < 0 || bh.size < 4096) {
+        return false;
+    }
+    const off_t off = static_cast<off_t>(static_cast<uint64_t>(bh.size) - 4096ULL + 24ULL);
+    return pread(bh.fd, &outReserved0, sizeof(outReserved0), off) == static_cast<ssize_t>(sizeof(outReserved0));
+}
+
+static int TestMod03R3p1VideoDecoderUncachedHeap(IDisplayBufferVdi *vdi)
+{
+    constexpr uint64_t kCpuRead = (1ULL << 0);
+    constexpr uint64_t kCpuWrite = (1ULL << 1);
+    constexpr uint64_t kMemMmz = (1ULL << 2);
+    constexpr uint64_t kMemDma = (1ULL << 3);
+    constexpr uint64_t kMemMmzCache = (1ULL << 5);
+    constexpr uint64_t kHwRender = (1ULL << 8);
+    constexpr uint64_t kHwTexture = (1ULL << 9);
+    constexpr uint64_t kHwComposer = (1ULL << 10);
+    constexpr uint64_t kCameraWrite = (1ULL << 13);
+    constexpr uint64_t kVideoEncoder = (1ULL << 14);
+    constexpr uint64_t kVideoDecoder = (1ULL << 15);
+    constexpr uint64_t kCpuReadOften = (1ULL << 16);
+    constexpr uint64_t kCpuHwBoth = (1ULL << 17);
+    constexpr uint64_t kNoAfbcHint = (1ULL << 29);
+    constexpr uint32_t kMetaFlagCachedHeap = 1U << 0;
+
+    const int fdBase = CountOpenFds();
+    auto &m = GetMock();
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.uncachedHeapFailOpen = false;
+        m.uncachedHeapFailErrno = ENOENT;
+        m.afbcConfPresent = false;
+    }
+    dijun_buffer_set_afbc_override_for_test(-1);
+
+    /* Case 1: USE_VIDEO_DECODER ALWAYS selects HEAP_UNCACHED when available, even with CPU_READ / CPU_WRITE */
+    {
+        struct DecCase {
+            uint32_t w;
+            uint32_t h;
+            uint64_t usage;
+            uint32_t fmt;
+            bool expectLinear;
+        };
+        const DecCase cases[] = {
+            {1920U, 1080U, kMemDma | kVideoDecoder, 24U, true},
+            {1920U, 1080U, kMemDma | kHwComposer | kVideoDecoder, 24U, true},
+            {3840U, 2160U, kMemDma | kHwComposer | kVideoDecoder, 35U, true},
+            {1920U, 1080U, kMemDma | kCpuRead | kVideoDecoder, 24U, true},
+            {1920U, 1080U, kMemDma | kCpuRead | kVideoDecoder, 35U, true},
+            {1920U, 1080U, kMemDma | kCpuRead | kCpuWrite | kVideoDecoder, 24U, true},
+            {1920U, 1080U, 0x18409ULL, 24U, true}, /* Real OHOS HCodec/OMX usage with CPU_READ|CPU_READ_OFTEN|VIDEO_DECODER */
+            {1920U, 1080U, kMemDma | kCpuRead | kCpuWrite | kCpuReadOften | kCpuHwBoth | kVideoDecoder |
+                           kMemMmz | kMemMmzCache | kNoAfbcHint, 24U, true},
+            {65536U, 1U,   kMemDma | kCpuWrite | kVideoDecoder, 38U, true}, /* 1D BLOB bitstream must remain valid */
+        };
+        for (const auto &c : cases) {
+            const uint64_t uncBefore = m.uncachedAllocCount.load(std::memory_order_relaxed);
+            const uint64_t sysBefore = m.systemAllocCount.load(std::memory_order_relaxed);
+            BufferHandle *bh = nullptr;
+            CHECK(vdi->AllocMem({c.w, c.h, c.usage, c.fmt, 0U}, bh) == 0 && bh != nullptr);
+            {
+                std::lock_guard<std::mutex> lk(m.mu);
+                CHECK(m.fdHeap.count(bh->fd) == 1U && m.fdHeap[bh->fd] == MOCK_UNCACHED_HEAP_FD);
+            }
+            CHECK(m.uncachedAllocCount.load(std::memory_order_relaxed) == uncBefore + 1ULL);
+            CHECK(m.systemAllocCount.load(std::memory_order_relaxed) == sysBefore);
+
+            uint32_t res0 = 0xFFFFFFFFU;
+            CHECK(ReadTailMetaReserved0(*bh, res0));
+            CHECK((res0 & kMetaFlagCachedHeap) == 0U);
+            if (c.expectLinear) {
+                CHECK(ExtractBhModifier(*bh) == DRM_FORMAT_MOD_LINEAR);
+            }
+
+            void *va = vdi->Mmap(*bh);
+            CHECK(va != nullptr);
+            static_cast<volatile uint8_t *>(va)[0] = 0x5AU;
+            CHECK(static_cast<const volatile uint8_t *>(va)[0] == 0x5AU);
+            CHECK(vdi->InvalidateCache(*bh) == 0);
+            CHECK(vdi->FlushCache(*bh) == 0);
+            CHECK(vdi->Unmap(*bh) == 0);
+            vdi->FreeMem(*bh);
+        }
+    }
+
+    /* Case 2: Non-decoder desktop/GPU/camera/encoder surfaces strictly preserve prior heap routing */
+    {
+        struct NonDecCase {
+            uint32_t w;
+            uint32_t h;
+            uint64_t usage;
+            uint32_t fmt;
+            int expectedHeapFd;
+        };
+        const NonDecCase cases[] = {
+            {1920U, 1080U, kMemDma | kHwRender | kHwTexture | kHwComposer, 12U, MOCK_UNCACHED_HEAP_FD},
+            {1920U, 1080U, kMemDma | kCpuRead | kHwRender | kHwTexture | kHwComposer, 12U, MOCK_SYSTEM_HEAP_FD},
+            {1920U, 1080U, kMemDma | kCpuWrite | kHwRender | kHwComposer, 12U, MOCK_SYSTEM_HEAP_FD},
+            {1920U, 1080U, kMemDma | kCpuRead | kCpuWrite, 24U, MOCK_SYSTEM_HEAP_FD},
+            {1920U, 1080U, kMemDma | kCpuRead | kVideoEncoder, 24U, MOCK_SYSTEM_HEAP_FD},
+            {1920U, 1080U, kMemDma | kCpuRead | kCameraWrite, 24U, MOCK_SYSTEM_HEAP_FD},
+        };
+        for (const auto &c : cases) {
+            BufferHandle *bh = nullptr;
+            CHECK(vdi->AllocMem({c.w, c.h, c.usage, c.fmt, 0U}, bh) == 0 && bh != nullptr);
+            {
+                std::lock_guard<std::mutex> lk(m.mu);
+                CHECK(m.fdHeap.count(bh->fd) == 1U && m.fdHeap[bh->fd] == c.expectedHeapFd);
+            }
+            uint32_t res0 = 0U;
+            CHECK(ReadTailMetaReserved0(*bh, res0));
+            const bool expectCached = (c.expectedHeapFd == MOCK_SYSTEM_HEAP_FD);
+            CHECK(((res0 & kMetaFlagCachedHeap) != 0U) == expectCached);
+            vdi->FreeMem(*bh);
+        }
+    }
+
+    /* Case 3: Graceful fallback to HEAP_SYSTEM when /dev/dma_heap/system-uncached returns ENOENT or EACCES */
+    for (int errCode : {ENOENT, EACCES}) {
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.uncachedHeapFailOpen = true;
+            m.uncachedHeapFailErrno = errCode;
+        }
+        const uint64_t fbUsages[] = {
+            kMemDma | kCpuRead | kCpuWrite | kVideoDecoder,
+            kMemDma | kHwComposer | kVideoDecoder,
+            kMemDma | kHwRender | kHwComposer,
+        };
+        for (uint64_t u : fbUsages) {
+            const uint64_t uncOpenBefore = m.uncachedOpenCount.load(std::memory_order_relaxed);
+            const uint64_t uncAllocBefore = m.uncachedAllocCount.load(std::memory_order_relaxed);
+            const uint64_t sysOpenBefore = m.systemOpenCount.load(std::memory_order_relaxed);
+            const uint64_t sysAllocBefore = m.systemAllocCount.load(std::memory_order_relaxed);
+
+            BufferHandle *bh = nullptr;
+            const uint32_t fmt = ((u & kVideoDecoder) != 0ULL) ? 24U : 12U;
+            CHECK(vdi->AllocMem({1920U, 1080U, u, fmt, 0U}, bh) == 0 && bh != nullptr);
+            CHECK(m.uncachedOpenCount.load(std::memory_order_relaxed) == uncOpenBefore + 1ULL);
+            CHECK(m.uncachedAllocCount.load(std::memory_order_relaxed) == uncAllocBefore);
+            CHECK(m.systemOpenCount.load(std::memory_order_relaxed) == sysOpenBefore + 1ULL);
+            CHECK(m.systemAllocCount.load(std::memory_order_relaxed) == sysAllocBefore + 1ULL);
+            {
+                std::lock_guard<std::mutex> lk(m.mu);
+                CHECK(m.fdHeap.count(bh->fd) == 1U && m.fdHeap[bh->fd] == MOCK_SYSTEM_HEAP_FD);
+            }
+            uint32_t res0 = 0U;
+            CHECK(ReadTailMetaReserved0(*bh, res0));
+            CHECK((res0 & kMetaFlagCachedHeap) != 0U);
+
+            const uint64_t syncBeforeMmap = m.syncCount.load(std::memory_order_relaxed);
+            void *va = vdi->Mmap(*bh);
+            CHECK(va != nullptr);
+            CHECK(m.syncCount.load(std::memory_order_relaxed) > syncBeforeMmap);
+            const uint64_t syncBeforeUnmap = m.syncCount.load(std::memory_order_relaxed);
+            CHECK(vdi->Unmap(*bh) == 0);
+            CHECK(m.syncCount.load(std::memory_order_relaxed) > syncBeforeUnmap);
+            vdi->FreeMem(*bh);
+        }
+    }
+
+    /* Case 4: Non-availability fatal errno (EMFILE) on system-uncached does NOT silently fall back */
+    {
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.uncachedHeapFailOpen = true;
+            m.uncachedHeapFailErrno = EMFILE;
+        }
+        const uint64_t sysOpenBefore = m.systemOpenCount.load(std::memory_order_relaxed);
+        BufferHandle *bh = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, kMemDma | kCpuRead | kVideoDecoder, 24U, 0U}, bh) == -1 &&
+              bh == nullptr);
+        CHECK(m.systemOpenCount.load(std::memory_order_relaxed) == sysOpenBefore);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.uncachedHeapFailOpen = false;
+            m.uncachedHeapFailErrno = ENOENT;
+        }
+    }
+
+    /* Case 5: 4-thread TSan concurrency on USE_VIDEO_DECODER|CPU_READ (uncached + EACCES fallback) */
+    for (int phase = 0; phase < 2; ++phase) {
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.uncachedHeapFailOpen = (phase == 1);
+            m.uncachedHeapFailErrno = EACCES;
+        }
+        const int expectedHeap = (phase == 0) ? MOCK_UNCACHED_HEAP_FD : MOCK_SYSTEM_HEAP_FD;
+        std::atomic<int> failures{0};
+        auto worker = [&]() {
+            for (int i = 0; i < 200 && failures.load(std::memory_order_relaxed) == 0; ++i) {
+                BufferHandle *bh = nullptr;
+                const uint64_t u = kMemDma | kCpuRead | ((i & 1) ? kCpuWrite : 0ULL) | kVideoDecoder;
+                if (vdi->AllocMem({640U, 360U, u, 24U, 0U}, bh) != 0 || !bh) {
+                    failures.fetch_add(1);
+                    break;
+                }
+                int gotHeap = -1;
+                {
+                    std::lock_guard<std::mutex> lk(m.mu);
+                    auto it = m.fdHeap.find(bh->fd);
+                    if (it != m.fdHeap.end()) {
+                        gotHeap = it->second;
+                    }
+                }
+                void *va = vdi->Mmap(*bh);
+                if (gotHeap != expectedHeap || !va || vdi->Unmap(*bh) != 0) {
+                    vdi->FreeMem(*bh);
+                    failures.fetch_add(1);
+                    break;
+                }
+                vdi->FreeMem(*bh);
+            }
+        };
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back(worker);
+        }
+        for (auto &th : threads) {
+            th.join();
+        }
+        CHECK(failures.load() == 0);
+    }
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.uncachedHeapFailOpen = false;
+        m.uncachedHeapFailErrno = ENOENT;
+    }
+
+    CHECK(CountOpenFds() == fdBase);
+    std::printf("TEST_MOD03_R3P1_VIDEO_DECODER_UNCACHED_HEAP=PASS fd=%d->%d\n", fdBase, CountOpenFds());
+    return 0;
+}
+
 static int TestSeccompZeroFchmod(const char *selfExe)
 {
     {
@@ -746,6 +1264,262 @@ static int TestSeccompZeroFchmod(const char *selfExe)
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     std::printf("TEST_SECCOMP_ZERO_FCHMOD=PASS\n");
+    return 0;
+}
+
+static int TestMod04VideoEncoderAfbcLinearGate(IDisplayBufferVdi *vdi)
+{
+    constexpr uint64_t kCpuRead = (1ULL << 0);
+    constexpr uint64_t kMemDma = (1ULL << 3);
+    constexpr uint64_t kMemFb = (1ULL << 6);
+    constexpr uint64_t kHwRender = (1ULL << 8);
+    constexpr uint64_t kHwTexture = (1ULL << 9);
+    constexpr uint64_t kHwComposer = (1ULL << 10);
+    constexpr uint64_t kProtected = (1ULL << 11);
+    constexpr uint64_t kVideoEncoder = (1ULL << 14);
+    constexpr uint64_t kVideoDecoder = (1ULL << 15);
+    constexpr uint64_t kNoAfbcHint = (1ULL << 29);
+    constexpr uint64_t kBit30Ext = (1ULL << 30);
+    constexpr uint64_t kModRgbYtr = 0x0800000000000071ULL;
+    constexpr uint64_t kModYuvSplit = 0x0800000000000021ULL;
+    constexpr uint32_t kMetaFlagCachedHeap = 1U << 0;
+
+    const int fdBase = CountOpenFds();
+    auto &m = GetMock();
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.uncachedHeapFailOpen = false;
+        m.uncachedHeapFailErrno = ENOENT;
+        m.afbcConfPresent = true;
+        m.afbcConfText = "enable=1\nscramble=1\nvpu_afbc=1\n";
+    }
+    dijun_buffer_set_afbc_override_for_test(-1);
+
+    /* 1. USE_VIDEO_ENCODER MUST force LINEAR (0x0) + zero scramble even with HW_RENDER|HW_COMPOSER & vpu_afbc=1 */
+    const uint64_t encUsages[] = {
+        kMemDma | kHwRender | kHwComposer | kVideoEncoder,
+        kMemDma | kHwRender | kHwTexture | kHwComposer | kVideoEncoder,
+        kMemDma | kMemFb | kVideoEncoder,
+        kMemDma | kHwComposer | kVideoDecoder | kVideoEncoder,
+        kMemDma | kHwRender | kHwComposer | kVideoEncoder | kBit30Ext,
+    };
+    const uint32_t fmts[] = {12U, 11U, 19U, 20U, 34U, 24U, 35U, 1U, 2U, 43U, 54U};
+    const uint32_t dims[3][2] = {{1440U, 3200U}, {1920U, 1080U}, {3840U, 2160U}};
+    for (uint64_t u : encUsages) {
+        for (uint32_t f : fmts) {
+            const uint32_t *d = dims[(f + static_cast<uint32_t>(u >> 8)) % 3U];
+            BufferHandle *bh = nullptr;
+            CHECK(vdi->AllocMem({d[0], d[1], u, f, 0U}, bh) == 0 && bh != nullptr);
+            CHECK(ExtractBhModifier(*bh) == DRM_FORMAT_MOD_LINEAR);
+            {
+                std::lock_guard<std::mutex> lk(m.mu);
+                CHECK(m.fdHeaderPages.count(bh->fd) == 0U);
+            }
+            vdi->FreeMem(*bh);
+        }
+    }
+
+    /* 2. Control: GPU/DPU & VDEC without USE_VIDEO_ENCODER still receive AFBC + bit30 alone does not disable AFBC */
+    {
+        BufferHandle *bhGpu = nullptr;
+        const uint64_t gpuU = kMemDma | kHwRender | kHwComposer;
+        CHECK(vdi->AllocMem({1440U, 3200U, gpuU, 12U, 0U}, bhGpu) == 0 && bhGpu != nullptr);
+        CHECK(ExtractBhModifier(*bhGpu) == kModRgbYtr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeaderPages.count(bhGpu->fd) == 1U && m.fdHeaderPages[bhGpu->fd] > 0LL);
+        }
+        vdi->FreeMem(*bhGpu);
+
+        BufferHandle *bhB30 = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU | kBit30Ext, 12U, 0U}, bhB30) == 0 && bhB30 != nullptr);
+        CHECK(ExtractBhModifier(*bhB30) == kModRgbYtr);
+        vdi->FreeMem(*bhB30);
+
+        BufferHandle *bhB29 = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU | kNoAfbcHint, 12U, 0U}, bhB29) == 0 && bhB29 != nullptr);
+        CHECK(ExtractBhModifier(*bhB29) == DRM_FORMAT_MOD_LINEAR);
+        vdi->FreeMem(*bhB29);
+
+        BufferHandle *bhB29B30 = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU | kNoAfbcHint | kBit30Ext, 12U, 0U}, bhB29B30) == 0 &&
+              bhB29B30 != nullptr);
+        CHECK(ExtractBhModifier(*bhB29B30) == DRM_FORMAT_MOD_LINEAR);
+        vdi->FreeMem(*bhB29B30);
+
+        BufferHandle *bhVdec = nullptr;
+        const uint64_t vdecU = kMemDma | kHwComposer | kVideoDecoder;
+        CHECK(vdi->AllocMem({1920U, 1080U, vdecU, 24U, 0U}, bhVdec) == 0 && bhVdec != nullptr);
+        CHECK(ExtractBhModifier(*bhVdec) == kModYuvSplit);
+        vdi->FreeMem(*bhVdec);
+    }
+
+    /* 3. Non-coherent DMA heap routing: pure-HW VIDEO_ENCODER stays HEAP_UNCACHED; CPU_READ gets HEAP_SYSTEM; VDEC stays HEAP_UNCACHED */
+    {
+        BufferHandle *bhHwEnc = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, kMemDma | kHwRender | kHwComposer | kVideoEncoder, 12U, 0U}, bhHwEnc) == 0 &&
+              bhHwEnc != nullptr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeap[bhHwEnc->fd] == MOCK_UNCACHED_HEAP_FD);
+        }
+        uint32_t res0 = 0U;
+        CHECK(ReadTailMetaReserved0(*bhHwEnc, res0) && (res0 & kMetaFlagCachedHeap) == 0U);
+        vdi->FreeMem(*bhHwEnc);
+
+        BufferHandle *bhCpuEnc = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, kMemDma | kCpuRead | kHwRender | kHwComposer | kVideoEncoder, 12U, 0U}, bhCpuEnc) == 0 &&
+              bhCpuEnc != nullptr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeap[bhCpuEnc->fd] == MOCK_SYSTEM_HEAP_FD);
+        }
+        CHECK(ReadTailMetaReserved0(*bhCpuEnc, res0) && (res0 & kMetaFlagCachedHeap) != 0U);
+        vdi->FreeMem(*bhCpuEnc);
+
+        BufferHandle *bhCpuDec = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, kMemDma | kCpuRead | kVideoDecoder, 24U, 0U}, bhCpuDec) == 0 &&
+              bhCpuDec != nullptr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeap[bhCpuDec->fd] == MOCK_UNCACHED_HEAP_FD);
+        }
+        vdi->FreeMem(*bhCpuDec);
+    }
+
+    /* 4. USE_PROTECTED remains strictly Fail-Closed (-5) including when combined with USE_VIDEO_ENCODER */
+    {
+        BufferHandle *bhProt = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, kMemDma | kHwRender | kHwComposer | kVideoEncoder | kProtected, 12U, 0U}, bhProt) == -5 &&
+              bhProt == nullptr);
+        CHECK(vdi->AllocMem({1920U, 1080U, kMemDma | kProtected, 24U, 0U}, bhProt) == -5 &&
+              bhProt == nullptr);
+    }
+
+    /* 5. Symmetric import/validation gate: LayoutWithModifier MUST reject AFBC handles tagged with USE_VIDEO_ENCODER */
+    {
+        const uint64_t gpuU = kMemDma | kHwRender | kHwComposer;
+        BufferHandle *bhAfbc = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU, 12U, 0U}, bhAfbc) == 0 && bhAfbc != nullptr);
+        CHECK(ExtractBhModifier(*bhAfbc) == kModRgbYtr);
+        CHECK(vdi->RegisterBuffer(*bhAfbc) == 0);
+        bhAfbc->usage = gpuU | kVideoEncoder;
+        CHECK(vdi->RegisterBuffer(*bhAfbc) == -3);
+        OHOS::HDI::Display::Buffer::V1_2::ImageLayout lay{};
+        CHECK(vdi->GetImageLayout(*bhAfbc, lay) == -3);
+        CHECK(vdi->Mmap(*bhAfbc) == nullptr);
+        CHECK(vdi->FlushCache(*bhAfbc) == -3);
+        CHECK(vdi->InvalidateCache(*bhAfbc) == -3);
+        const std::vector<uint8_t> metaVal = {1U, 0U, 0U, 0U};
+        CHECK(vdi->SetMetadata(*bhAfbc, 6U, metaVal) == -5);
+        std::vector<uint8_t> metaGot;
+        CHECK(vdi->GetMetadata(*bhAfbc, 6U, metaGot) == -5);
+        bhAfbc->usage = gpuU;
+        vdi->FreeMem(*bhAfbc);
+    }
+
+    /* 6. ReadDpuAfbcConfig >255B / >512B parity with mali_hybris (no scramble truncation desync) + .default fallback */
+    {
+        const uint64_t gpuU = kMemDma | kHwRender | kHwComposer;
+        const uint64_t vdecU = kMemDma | kHwComposer | kVideoDecoder;
+
+        /* 6a. 268B conf where scramble=0 straddles old 255B read cap */
+        std::string conf268(236U, '#');
+        conf268 += "\nenable=1\nscramble=0\nvpu_afbc=1\n";
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.afbcConfPresent = true;
+            m.afbcConfText = conf268;
+        }
+        BufferHandle *bh268 = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU, 12U, 0U}, bh268) == 0 && bh268 != nullptr);
+        CHECK(ExtractBhModifier(*bh268) == kModRgbYtr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeaderPages.count(bh268->fd) == 0U);
+        }
+        vdi->FreeMem(*bh268);
+
+        /* 6b. >700B conf with vpu_afbc=1 & scramble=0 past 512B */
+        std::string conf750(700U, '#');
+        conf750 += "\r\n  enable=1\r\n\tscramble=1\r\n  scramble=0\r\nvpu_afbc=1\r\n";
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.afbcConfPresent = true;
+            m.afbcConfText = conf750;
+        }
+        BufferHandle *bh750 = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU, 12U, 0U}, bh750) == 0 && bh750 != nullptr);
+        CHECK(ExtractBhModifier(*bh750) == kModRgbYtr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeaderPages.count(bh750->fd) == 0U);
+        }
+        vdi->FreeMem(*bh750);
+
+        BufferHandle *bhVdec750 = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, vdecU, 24U, 0U}, bhVdec750) == 0 && bhVdec750 != nullptr);
+        CHECK(ExtractBhModifier(*bhVdec750) == kModYuvSplit);
+        vdi->FreeMem(*bhVdec750);
+
+        /* 6c. .default fallback via DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH when primary absent */
+        const char *tdir = getenv("TMPDIR");
+        if (!tdir || !tdir[0])
+            tdir = "/tmp";
+        char defTpl[256]{};
+        std::snprintf(defTpl, sizeof(defTpl), "%s/dijun_bufvdi_def_XXXXXX", tdir);
+        const int dfd = mkstemp(defTpl);
+        CHECK(dfd >= 0);
+        const std::string defOff = std::string(300U, '#') + "\nenable=1\nscramble=0\nvpu_afbc=0\n";
+        CHECK(write(dfd, defOff.data(), defOff.size()) == static_cast<ssize_t>(defOff.size()));
+        close(dfd);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.afbcConfPresent = false;
+        }
+        unsetenv("DIJUN_DPU_AFBC_CONF_PATH");
+        setenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH", defTpl, 1);
+
+        BufferHandle *bhDef = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU, 12U, 0U}, bhDef) == 0 && bhDef != nullptr);
+        CHECK(ExtractBhModifier(*bhDef) == kModRgbYtr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeaderPages.count(bhDef->fd) == 0U);
+        }
+        vdi->FreeMem(*bhDef);
+
+        BufferHandle *bhDefVdec = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, vdecU, 24U, 0U}, bhDefVdec) == 0 && bhDefVdec != nullptr);
+        CHECK(ExtractBhModifier(*bhDefVdec) == DRM_FORMAT_MOD_LINEAR);
+        vdi->FreeMem(*bhDefVdec);
+
+        /* Primary present WITHOUT scramble= stops fallback and defaults scramble=1 */
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.afbcConfPresent = true;
+            m.afbcConfText = "enable=1\nvpu_afbc=0\n";
+        }
+        BufferHandle *bhPri = nullptr;
+        CHECK(vdi->AllocMem({1920U, 1080U, gpuU, 12U, 0U}, bhPri) == 0 && bhPri != nullptr);
+        CHECK(ExtractBhModifier(*bhPri) == kModRgbYtr);
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            CHECK(m.fdHeaderPages.count(bhPri->fd) == 1U && m.fdHeaderPages[bhPri->fd] > 0LL);
+        }
+        vdi->FreeMem(*bhPri);
+
+        unsetenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH");
+        unlink(defTpl);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.afbcConfPresent = false;
+    }
+    dijun_buffer_set_afbc_override_for_test(-1);
+    CHECK(CountOpenFds() == fdBase);
+    std::printf("TEST_MOD04_VIDEO_ENCODER_AFBC_LINEAR_GATE=PASS\n");
     return 0;
 }
 
@@ -843,6 +1617,12 @@ int main(int argc, char **argv)
         CHECK(CountOpenFds() == fdBaseW48);
         std::printf("TEST_W48_PANVK_CPU_READ_AND_YUV_BOUNDS=PASS\n");
     }
+    if (TestMod03R2LinearImportAndUsageGate(vdi) != 0)
+        return 1;
+    if (TestMod03R3p1VideoDecoderUncachedHeap(vdi) != 0)
+        return 1;
+    if (TestMod04VideoEncoderAfbcLinearGate(vdi) != 0)
+        return 1;
     DestroyDisplayBufferVdi(vdi);
     if (TestSeccompZeroFchmod(argv[0]) != 0)
         return 1;

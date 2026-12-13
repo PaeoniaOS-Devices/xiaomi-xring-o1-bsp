@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: Apache-2.0
 ;; ============================================================================
 ;; R2 SELinux Minimal Enforcing Delta
 ;; Base: merges postw48_sec_fp_delta.cil (W44 FP + Boot Guard + Sovereign)

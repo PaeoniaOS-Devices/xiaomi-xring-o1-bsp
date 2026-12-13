@@ -28,22 +28,40 @@ t5_seed_one_settings_db() {
         *"|KEY|"*)     _t5_kcol="KEY" ;;
     esac
 
-    _t5_wl='{"startScan":["com.huawei.hmos.location","com.ohos.locationdialog","com.ohos.sceneboard"]}'
+    _t5_wl='{"ble":["com.yongyou.youpuhos","com.ss.feishu","com.dingtalk.hmos","com.tencent.wework.hmos"],"startScan":["com.huawei.hmos.location","com.ohos.locationdialog","com.ohos.sceneboard"]}'
     "$_t5_sql_bin" "$_t5_db" "BEGIN IMMEDIATE;
 UPDATE USER_SETTINGSDATA_SECURE_100 SET VALUE='$_t5_wl' WHERE $_t5_kcol='location_kit_api_control_white_list';
 INSERT INTO USER_SETTINGSDATA_SECURE_100 ($_t5_kcol, VALUE)
   SELECT 'location_kit_api_control_white_list', '$_t5_wl'
   WHERE NOT EXISTS (SELECT 1 FROM USER_SETTINGSDATA_SECURE_100 WHERE $_t5_kcol='location_kit_api_control_white_list');
-UPDATE USER_SETTINGSDATA_SECURE_100 SET VALUE='1' WHERE $_t5_kcol='location_switch_enable';
 INSERT INTO USER_SETTINGSDATA_SECURE_100 ($_t5_kcol, VALUE)
   SELECT 'location_switch_enable', '1'
   WHERE NOT EXISTS (SELECT 1 FROM USER_SETTINGSDATA_SECURE_100 WHERE $_t5_kcol='location_switch_enable');
 COMMIT;" >/dev/null 2>&1 || true
 }
 
+t5_maybe_seed_whitelisted_db() {
+    _t5_f="$1"
+    _t5_sql_bin="$2"
+    [ -f "$_t5_f" ] && [ ! -L "$_t5_f" ] || return 0
+    _t5_bn="${_t5_f##*/}"
+    case "$_t5_bn" in
+        settingsdata*.db|global_settings*.db) ;;
+        *) return 0 ;;
+    esac
+    case "$_t5_bn" in
+        *_bak.db|*.bak.db|*-bak.db|*_backup.db|*_tmp.db|*.tmp.db|*-tmp.db|*_temp.db|*_old.db|*_corrupt.db)
+            return 0
+            ;;
+    esac
+    t5_seed_one_settings_db "$_t5_f" "$_t5_sql_bin"
+    "$_t5_sql_bin" -cmd ".timeout 3000" "$_t5_f" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
+}
+
 dijun_w49b_t5_coldboot_apply() {
     _t5_root="${DIJUN_T5_SYSROOT:-}"
-    _t5_sql="${DIJUN_SQLITE3_BIN:-${_t5_root}/system/bin/sqlite3}"
+    _t5_sql="${DIJUN_SQLITE3_BIN:-}"
+    _t5_seeder="${DIJUN_LOC_EL2_SEED_BIN:-${_t5_root}/vendor/bin/dijun_loc_el2_seed}"
     _t5_ctl="${DIJUN_MT6639_CTL_BIN:-${_t5_root}/vendor/bin/dijun_mt6639_ctl}"
     _t5_param="${DIJUN_PARAM_BIN:-param}"
 
@@ -86,20 +104,50 @@ dijun_w49b_t5_coldboot_apply() {
     done
 
     if command -v "$_t5_param" >/dev/null 2>&1; then
-        "$_t5_param" set persist.location.switch_mode 2 2>/dev/null || true
+        _t5_cur_sw=$("$_t5_param" get persist.location.switch_mode 2>/dev/null || true)
+        case "$_t5_cur_sw" in
+            *'{"100":0'*|*'{"100":1'*) ;;
+            *) "$_t5_param" set persist.location.switch_mode '{"100":1}' 2>/dev/null || true ;;
+        esac
         "$_t5_param" set persist.location.nlp_enable_state 1 2>/dev/null || true
         "$_t5_param" set persist.location.locationhub_state 1 2>/dev/null || true
     fi
 
-    _t5_db_base="${_t5_root}/data/service/el1/public/database/settingsdata"
-    if [ -d "$_t5_db_base" ] && [ -x "$_t5_sql" ]; then
-        for _t5_f in \
-            "$_t5_db_base"/*.db \
-            "$_t5_db_base"/*/*.db \
-            "$_t5_db_base"/*/*/*.db
+    if [ -x "$_t5_seeder" ]; then
+        if [ -n "$_t5_root" ]; then
+            "$_t5_seeder" --seed-once --sysroot "$_t5_root" >/dev/null 2>&1 || true
+        else
+            "$_t5_seeder" --seed-once >/dev/null 2>&1 || true
+        fi
+    elif [ -n "$_t5_sql" ] && [ -x "$_t5_sql" ]; then
+        # MOD07-W3: Strictly narrow fallback scan to exact whitelisted settingsdata dirs
+        # and settingsdata*.db / global_settings*.db names (never touch unrelated app DBs).
+        for _t5_db_base in \
+            "${_t5_root}/data/service/el1/public/database/settingsdata" \
+            "${_t5_root}/data/service/el1/public/database/com.ohos.settingsdata" \
+            "${_t5_root}/data/app/el1/0/database/com.ohos.settingsdata" \
+            "${_t5_root}/data/app/el1/public/database/com.ohos.settingsdata" \
+            "${_t5_root}/data/app/el1/100/database/com.ohos.settingsdata" \
+            "${_t5_root}/data/service/el2/100/database/settingsdata" \
+            "${_t5_root}/data/service/el2/100/database/com.ohos.settingsdata" \
+            "${_t5_root}/data/app/el2/100/database/com.ohos.settingsdata"
         do
-            [ -f "$_t5_f" ] || continue
-            t5_seed_one_settings_db "$_t5_f" "$_t5_sql"
+            [ -d "$_t5_db_base" ] && [ ! -L "$_t5_db_base" ] || continue
+            for _t5_f in "$_t5_db_base"/*.db; do
+                t5_maybe_seed_whitelisted_db "$_t5_f" "$_t5_sql"
+            done
+            for _t5_d1 in "$_t5_db_base"/*; do
+                [ -d "$_t5_d1" ] && [ ! -L "$_t5_d1" ] || continue
+                for _t5_f in "$_t5_d1"/*.db; do
+                    t5_maybe_seed_whitelisted_db "$_t5_f" "$_t5_sql"
+                done
+                for _t5_d2 in "$_t5_d1"/*; do
+                    [ -d "$_t5_d2" ] && [ ! -L "$_t5_d2" ] || continue
+                    for _t5_f in "$_t5_d2"/*.db; do
+                        t5_maybe_seed_whitelisted_db "$_t5_f" "$_t5_sql"
+                    done
+                done
+            done
         done
     fi
 

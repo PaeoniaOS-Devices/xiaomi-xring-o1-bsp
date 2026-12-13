@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,9 +21,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BRIDGE_BUILD_TAG "postw48-audio-bt-dac-20261128"
+#define BRIDGE_BUILD_TAG "mod08-fp0660-audio-bt-dac-20261206"
 #define TAG_LISTEN_BASE  0x10000u
 #define TAG_SESS_BASE    0x20000u
+
+static pthread_mutex_t g_bridge_umask_mu = PTHREAD_MUTEX_INITIALIZER;
 
 struct endpoint_def {
     const char *name;
@@ -34,11 +37,11 @@ struct endpoint_def {
     size_t      uid_count;
 };
 
-/* Exact endpoint table */
+/* Exact endpoint table (security endpoints strictly 0660; zero world access) */
 static const struct endpoint_def k_endpoints[DIJUN_BRIDGE_ENDPOINTS] = {
-    { "keymint.v1",    DIJUN_SUBSYS_KM,    0666, 0,    3510, { 0, 3510, 0, 0, 0 },       2 },
-    { "gatekeeper.v1", DIJUN_SUBSYS_GK,    0666, 0,    1113, { 0, 1088, 1112, 1113, 0 }, 4 },
-    { "fp.v1",         DIJUN_SUBSYS_FP,    0666, 0,    1115, { 0, 1088, 1115, 0, 0 },    3 },
+    { "keymint.v1",    DIJUN_SUBSYS_KM,    0660, 0,    3510, { 0, 3510, 0, 0, 0 },       2 },
+    { "gatekeeper.v1", DIJUN_SUBSYS_GK,    0660, 0,    1113, { 0, 1088, 1112, 1113, 0 }, 4 },
+    { "fp.v1",         DIJUN_SUBSYS_FP,    0660, 0,    1115, { 0, 1088, 1115, 0, 0 },    3 },
     { "audio.v1",      DIJUN_SUBSYS_AUDIO, 0666, 1041, 3127, { 0, 1002, 1041, 3127, 0 }, 4 },
     { "ril.v1",        DIJUN_SUBSYS_RIL,   0666, 1001, 1001, { 0, 1001, 0, 0, 0 },       2 },
     { "cam.v1",        DIJUN_SUBSYS_CAM,   0666, 1013, 1013, { 0, 1013, 0, 0, 0 },       2 },
@@ -785,6 +788,16 @@ static void accept_on_endpoint(struct dijun_bridge_server *srv, size_t ep_idx) {
     }
 }
 
+static int normalize_sock_dir_path(const char *src, char *out, size_t cap) {
+    if (!src || !src[0] || !out || cap < 2u) return -EINVAL;
+    size_t len = strlen(src);
+    while (len > 1u && src[len - 1u] == '/') len--;
+    if (len >= cap) return -ENAMETOOLONG;
+    memcpy(out, src, len);
+    out[len] = '\0';
+    return 0;
+}
+
 int dijun_bridge_init(struct dijun_bridge_server *srv, const struct dijun_bridge_cfg *cfg) {
     if (!srv || !cfg) return -EINVAL;
     memset(srv, 0, sizeof(*srv));
@@ -794,8 +807,17 @@ int dijun_bridge_init(struct dijun_bridge_server *srv, const struct dijun_bridge
     for (size_t i = 0; i < DIJUN_BRIDGE_ENDPOINTS; i++) srv->listen_fds[i] = -1;
     srv->start_mono_ms = mono_ms();
 
-    if (mkdir(srv->cfg.sock_dir, 0755) != 0 && errno != EEXIST) return -errno;
-    (void)chmod(srv->cfg.sock_dir, 0755);
+    char norm_dir[256];
+    int nrc = normalize_sock_dir_path(srv->cfg.sock_dir, norm_dir, sizeof(norm_dir));
+    if (nrc != 0) return nrc;
+    if (mkdir(norm_dir, 0775) != 0 && errno != EEXIST) return -errno;
+    {
+        struct stat dst;
+        if (lstat(norm_dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+            return -ENOTDIR;
+        }
+    }
+    (void)chmod(norm_dir, 0775);
 
     int rc = xr_audio_init(&srv->audio, srv->cfg.mock_audio);
     if (rc != 0) return rc;
@@ -814,7 +836,7 @@ int dijun_bridge_init(struct dijun_bridge_server *srv, const struct dijun_bridge
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
         int n = snprintf(srv->listen_paths[i], sizeof(srv->listen_paths[i]),
-                         "%s/%s", srv->cfg.sock_dir, k_endpoints[i].name);
+                         "%s/%s", norm_dir, k_endpoints[i].name);
         if (n <= 0 || (size_t)n >= sizeof(addr.sun_path)) {
             dijun_bridge_shutdown(srv);
             return -ENAMETOOLONG;
@@ -828,15 +850,63 @@ int dijun_bridge_init(struct dijun_bridge_server *srv, const struct dijun_bridge
             dijun_bridge_shutdown(srv);
             return e;
         }
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-            listen(fd, 16) != 0) {
-            int e = -errno;
+        int brc;
+        int berr = 0;
+        if ((k_endpoints[i].mode & 0007) == 0) {
+            /* Atomic owner-only bind via mutex-serialized umask(0077) before lchown+chmod+listen
+             * so security sockets never have a transient world-accessible window. */
+            pthread_mutex_lock(&g_bridge_umask_mu);
+            mode_t prev_um = umask(0077);
+            brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+            berr = errno;
+            (void)umask(prev_um);
+            pthread_mutex_unlock(&g_bridge_umask_mu);
+        } else {
+            brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+            berr = errno;
+        }
+        if (brc != 0) {
             close(fd);
+            dijun_bridge_shutdown(srv);
+            return -berr;
+        }
+        struct stat bst;
+        if (lstat(addr.sun_path, &bst) != 0 || !S_ISSOCK(bst.st_mode)) {
+            close(fd);
+            (void)unlink(addr.sun_path);
+            dijun_bridge_shutdown(srv);
+            return -EPERM;
+        }
+        ino_t bound_ino = bst.st_ino;
+        if (geteuid() == 0) {
+            if (lchown(addr.sun_path, k_endpoints[i].owner_uid, k_endpoints[i].owner_gid) != 0 &&
+                (k_endpoints[i].mode & 0007) == 0) {
+                int e = -errno;
+                close(fd);
+                (void)unlink(addr.sun_path);
+                dijun_bridge_shutdown(srv);
+                return e;
+            }
+        }
+        errno = 0;
+        if (chmod(addr.sun_path, k_endpoints[i].mode) != 0 ||
+            lstat(addr.sun_path, &bst) != 0 ||
+            !S_ISSOCK(bst.st_mode) ||
+            bst.st_ino != bound_ino ||
+            (bst.st_mode & 0777) != k_endpoints[i].mode) {
+            int e = errno ? -errno : -EPERM;
+            close(fd);
+            (void)unlink(addr.sun_path);
             dijun_bridge_shutdown(srv);
             return e;
         }
-        (void)chown(addr.sun_path, k_endpoints[i].owner_uid, k_endpoints[i].owner_gid);
-        (void)chmod(addr.sun_path, k_endpoints[i].mode);
+        if (listen(fd, 16) != 0) {
+            int e = -errno;
+            close(fd);
+            (void)unlink(addr.sun_path);
+            dijun_bridge_shutdown(srv);
+            return e;
+        }
 
         srv->listen_fds[i] = fd;
         srv->listen_subsys[i] = k_endpoints[i].subsys;

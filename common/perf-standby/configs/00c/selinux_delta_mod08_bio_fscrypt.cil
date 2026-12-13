@@ -1,0 +1,30 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Module #08 (Biometrics / Ultrasonic FP / Sidecar) Minimal SELinux CIL Delta
+;; #12.2 De-aliased: dijun_fod_touch_bridge runs in independent dijun_fod_bridge
+;; (zero dijun_oled_guard mixing, zero dev_file chr_file, zero dac_override).
+;; ============================================================================
+
+;; MOD08-CIL-01: dijun_fod_touch_bridge (dijun_fod_bridge) -> dijun_fp_sidecar_bridge (dijun_sidecar_fp)
+(allow dijun_fod_bridge dijun_sidecar_fp (unix_stream_socket (connectto getattr read write)))
+
+;; MOD08-CIL-02: dijun_fp_mfp_ctl & dijun_fp_sidecar_bridge inside Sidecar
+(allow dijun_sidecar_fp dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_fp init_40 (fd (use)))
+(allow dijun_sidecar_fp vendor_lib_file_40 (dir (getattr)))
+(allow dijun_sidecar_fp self (capability (chown)))
+
+;; MOD08-CIL-03: dijun_fod_touch_bridge (dijun_fod_bridge) -> /dev/unix/socket/dijun/fp.v1,
+;;               /dev/xiaomi-touch (labeled dev_thp), and /dev/uinput
+(allow dijun_fod_bridge dev_thp_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_uinput_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_unix_file_40 (dir (search)))
+(allow dijun_fod_bridge dev_unix_file_40 (sock_file (getattr open read write)))
+(allow dijun_fod_bridge dijun_sidecar_socket (dir (search)))
+(allow dijun_fod_bridge dijun_sidecar_socket (sock_file (getattr write)))
+
+;; MOD08-CIL-04: dijun_fp_sidecar_bridge (dijun_sidecar_fp) -> dijun_sidecar_init log pipe
+;;               and dev_unix_file fp.v1 0660 self-heal before restorecon
+(allow dijun_sidecar_fp dijun_sidecar_init (fifo_file (getattr write)))
+(allow dijun_sidecar_fp dev_unix_file_40 (dir (search)))
+(allow dijun_sidecar_fp dev_unix_file_40 (sock_file (getattr setattr)))

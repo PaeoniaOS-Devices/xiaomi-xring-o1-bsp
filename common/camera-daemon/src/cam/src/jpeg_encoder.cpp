@@ -3,7 +3,10 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -436,10 +439,10 @@ void WriteApp1ExifSegment(
         else if (info.sensor_id == 3u) info.focal_35mm = 120u;
         else info.focal_35mm = 24u;
     }
-    uint32_t fnum_x10 = 14u;
-    if (info.sensor_id == 1u) fnum_x10 = 20u;
-    else if (info.sensor_id == 2u) fnum_x10 = 22u;
-    else if (info.sensor_id == 3u) fnum_x10 = 25u;
+    uint32_t fnum_x100 = 144u; /* OVX9100 f/1.44 */
+    if (info.sensor_id == 1u) fnum_x100 = 200u;      /* OV32B f/2.00 */
+    else if (info.sensor_id == 2u) fnum_x100 = 220u; /* S5KJN1 f/2.20 */
+    else if (info.sensor_id == 3u) fnum_x100 = 250u; /* IMX858 f/2.50 */
 
     char dt[20];
     FormatExifDateTime(info.timestamp_sec, dt);
@@ -473,7 +476,7 @@ void WriteApp1ExifSegment(
     size_t dt_off = tw.AppendBytes(dt, 20u);
     size_t tz_off = tw.AppendBytes("+08:00", 7u);
     size_t exp_off = tw.AppendRational(info.exposure_us, 1000000u);
-    size_t fnum_off = tw.AppendRational(fnum_x10, 10u);
+    size_t fnum_off = tw.AppendRational(fnum_x100, 100u);
     size_t focal_off = tw.AppendRational(info.focal_length_x100, 100u);
 
     /* IFD0 */
@@ -809,60 +812,41 @@ int dijun_nv12_encode_baseline_jpeg(
         nv12_buf, width, height, stride, quality, nullptr, out_buf, out_cap, out_len);
 }
 
-int dijun_nv12_encode_bayer_dng(
-    const uint8_t *nv12_buf,
+namespace {
+
+int WriteDngIfd0Header(
     uint32_t width,
     uint32_t height,
-    uint32_t stride,
-    const struct dijun_dng_meta_info *dng_meta,
+    const char *sw_tag,
+    const struct dijun_dng_meta_info &meta,
     uint8_t *out_buf,
     size_t out_cap,
-    size_t *out_len)
+    size_t *out_strip_off,
+    size_t *out_strip_bytes)
 {
-    if (!nv12_buf || !out_buf || !out_len || width < 2u || height < 2u ||
-        (width & 1u) != 0u || (height & 1u) != 0u) {
+    if (width < 2u || height < 2u || (width & 1u) != 0u || (height & 1u) != 0u ||
+        width > 16384u || height > 16384u || !out_buf || !out_strip_off || !out_strip_bytes) {
         return -EINVAL;
     }
-    if (stride < width) {
-        stride = width;
+    if (meta.white_level == 0u || meta.white_level > 65535u) {
+        return -EINVAL;
     }
-    *out_len = 0u;
-
-    struct dijun_dng_meta_info meta{};
-    if (dng_meta) {
-        meta = *dng_meta;
-    } else {
-        meta.cfa_pattern = 3u; /* RGGB */
-    }
-    if (meta.exif.exposure_us == 0u) meta.exif.exposure_us = 10000u;
-    if (meta.exif.iso_speed == 0u) meta.exif.iso_speed = 100u;
-    if (meta.cfa_pattern > 3u) meta.cfa_pattern = 3u;
-    if (meta.white_level == 0u) meta.white_level = 1023u;
-    bool bl_nonzero = false;
     for (int i = 0; i < 4; ++i) {
-        if (meta.black_level[i] != 0u) bl_nonzero = true;
-    }
-    if (!bl_nonzero) {
-        for (int i = 0; i < 4; ++i) meta.black_level[i] = 64u;
-    }
-    bool neutral_ok = true;
-    for (int i = 0; i < 3; ++i) {
-        if (meta.as_shot_neutral_num[i] == 0u || meta.as_shot_neutral_den[i] == 0u) {
-            neutral_ok = false;
+        if (meta.black_level[i] >= meta.white_level) {
+            return -EINVAL;
         }
     }
-    if (!neutral_ok) {
-        meta.as_shot_neutral_num[0] = 540u;  meta.as_shot_neutral_den[0] = 1000u;
-        meta.as_shot_neutral_num[1] = 1000u; meta.as_shot_neutral_den[1] = 1000u;
-        meta.as_shot_neutral_num[2] = 606u;  meta.as_shot_neutral_den[2] = 1000u;
+    const uint64_t strip_bytes_u64 =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 2ULL;
+    if (strip_bytes_u64 == 0ULL || strip_bytes_u64 > 0x7FFFFFFFULL) {
+        return -EINVAL;
     }
-
-    const size_t strip_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 2u;
-    constexpr uint16_t kIfdCount = 28u;
+    const size_t strip_bytes = static_cast<size_t>(strip_bytes_u64);
+    constexpr uint16_t kIfdCount = 29u;
     constexpr size_t kIfdOff = 8u;
-    constexpr size_t kArenaStart = kIfdOff + 2u + static_cast<size_t>(kIfdCount) * 12u + 4u; /* 350 */
+    constexpr size_t kArenaStart = kIfdOff + 2u + static_cast<size_t>(kIfdCount) * 12u + 4u; /* 362 */
     constexpr size_t kHeaderCap = 1024u;
-    if (out_cap < kHeaderCap + strip_bytes) {
+    if (out_cap < kHeaderCap || strip_bytes > out_cap - kHeaderCap) {
         return -ENOSPC;
     }
 
@@ -876,10 +860,13 @@ int dijun_nv12_encode_bayer_dng(
     char dt[20];
     FormatExifDateTime(meta.exif.timestamp_sec, dt);
 
+    const char *sw = (sw_tag && sw_tag[0]) ? sw_tag : "dijun-hmos-m05";
+    const size_t sw_len = strlen(sw) + 1u;
+
     TiffWriter tw{out_buf, kHeaderCap, kArenaStart};
     const size_t make_off = tw.AppendBytes("Xiaomi", 7u);
     const size_t model_off = tw.AppendBytes("25042PN24C", 11u);
-    const size_t sw_off = tw.AppendBytes("dijun-hmos-w46", 15u);
+    const size_t sw_off = tw.AppendBytes(sw, sw_len);
     const size_t dt_off = tw.AppendBytes(dt, 20u);
     const size_t exp_off = tw.AppendRational(meta.exif.exposure_us, 1000000u);
     const size_t unique_model_off = tw.AppendBytes("Xiaomi 15S Pro", 15u);
@@ -922,7 +909,7 @@ int dijun_nv12_encode_bayer_dng(
 
     /* Align pixel strip offset to 16 bytes */
     const size_t strip_off = (tw.arena_pos + 15u) & ~static_cast<size_t>(15u);
-    if (strip_off + strip_bytes > out_cap) {
+    if (strip_off > kHeaderCap || strip_off > out_cap || strip_bytes > out_cap - strip_off) {
         return -ENOSPC;
     }
 
@@ -933,7 +920,7 @@ int dijun_nv12_encode_bayer_dng(
         {1u, 0u, 2u, 1u}, /* 2: GRBG */
         {0u, 1u, 1u, 2u}, /* 3: RGGB */
     };
-    const uint8_t *cfa = kCfaPatterns[meta.cfa_pattern];
+    const uint8_t *cfa = kCfaPatterns[(meta.cfa_pattern <= 3u) ? meta.cfa_pattern : 3u];
     const uint8_t cfa_dim[4] = {2u, 0u, 2u, 0u}; /* SHORT[2] = {2, 2} LE */
     const uint8_t dng_ver[4] = {1u, 4u, 0u, 0u};
     const uint8_t dng_bver[4] = {1u, 1u, 0u, 0u};
@@ -955,7 +942,7 @@ int dijun_nv12_encode_bayer_dng(
     tw.WriteEntryInline(e, 0x0115u, 3u, 1u,  1u);                                          e += 12u; /* SamplesPerPixel */
     tw.WriteEntryInline(e, 0x0116u, 4u, 1u,  height);                                      e += 12u; /* RowsPerStrip */
     tw.WriteEntryInline(e, 0x0117u, 4u, 1u,  static_cast<uint32_t>(strip_bytes));          e += 12u; /* StripByteCounts */
-    tw.WriteEntryInline(e, 0x0131u, 2u, 15u, static_cast<uint32_t>(sw_off));               e += 12u; /* Software */
+    tw.WriteEntryInline(e, 0x0131u, 2u, static_cast<uint32_t>(sw_len), static_cast<uint32_t>(sw_off)); e += 12u; /* Software */
     tw.WriteEntryInline(e, 0x0132u, 2u, 20u, static_cast<uint32_t>(dt_off));               e += 12u; /* DateTime */
     tw.WriteEntryRaw4  (e, 0x828Du, 3u, 2u,  cfa_dim);                                     e += 12u; /* CFARepeatPatternDim */
     tw.WriteEntryRaw4  (e, 0x828Eu, 1u, 4u,  cfa);                                         e += 12u; /* CFAPattern */
@@ -964,6 +951,7 @@ int dijun_nv12_encode_bayer_dng(
     tw.WriteEntryRaw4  (e, 0xC612u, 1u, 4u,  dng_ver);                                     e += 12u; /* DNGVersion 1.4.0.0 */
     tw.WriteEntryRaw4  (e, 0xC613u, 1u, 4u,  dng_bver);                                    e += 12u; /* DNGBackwardVersion 1.1.0.0 */
     tw.WriteEntryInline(e, 0xC614u, 2u, 15u, static_cast<uint32_t>(unique_model_off));     e += 12u; /* UniqueCameraModel */
+    tw.WriteEntryRaw4  (e, 0xC619u, 3u, 2u,  cfa_dim);                                     e += 12u; /* BlackLevelRepeatDim {2,2} */
     tw.WriteEntryInline(e, 0xC61Au, 4u, 4u,  static_cast<uint32_t>(bl_off));               e += 12u; /* BlackLevel */
     tw.WriteEntryInline(e, 0xC61Du, 4u, 1u,  meta.white_level);                            e += 12u; /* WhiteLevel */
     tw.WriteEntryInline(e, 0xC621u, 10u, 9u, static_cast<uint32_t>(cm1_off));              e += 12u; /* ColorMatrix1 */
@@ -972,7 +960,232 @@ int dijun_nv12_encode_bayer_dng(
     tw.WriteEntryInline(e, 0xC68Du, 4u, 4u,  static_cast<uint32_t>(aa_off));               e += 12u; /* ActiveArea */
     PutU32LE(out_buf + e, 0u);
 
-    /* Synthesize 10-bit-in-16-bit Bayer CFA raw samples from NV12 YCbCr */
+    *out_strip_off = strip_off;
+    *out_strip_bytes = strip_bytes;
+    return 0;
+}
+
+void NormalizeDngMeta(struct dijun_dng_meta_info &meta, uint32_t def_white_level, uint32_t def_black_level)
+{
+    if (meta.exif.exposure_us == 0u) meta.exif.exposure_us = 10000u;
+    if (meta.exif.iso_speed == 0u) meta.exif.iso_speed = 100u;
+    if (meta.cfa_pattern > 3u) meta.cfa_pattern = 3u;
+    if (meta.white_level == 0u) meta.white_level = def_white_level;
+    bool bl_nonzero = false;
+    for (int i = 0; i < 4; ++i) {
+        if (meta.black_level[i] != 0u) bl_nonzero = true;
+    }
+    if (!bl_nonzero) {
+        const uint32_t bl = (def_black_level < meta.white_level) ? def_black_level : 0u;
+        for (int i = 0; i < 4; ++i) meta.black_level[i] = bl;
+    }
+    bool neutral_ok = true;
+    for (int i = 0; i < 3; ++i) {
+        if (meta.as_shot_neutral_num[i] == 0u || meta.as_shot_neutral_den[i] == 0u) {
+            neutral_ok = false;
+        }
+    }
+    if (!neutral_ok) {
+        meta.as_shot_neutral_num[0] = 540u;  meta.as_shot_neutral_den[0] = 1000u;
+        meta.as_shot_neutral_num[1] = 1000u; meta.as_shot_neutral_den[1] = 1000u;
+        meta.as_shot_neutral_num[2] = 606u;  meta.as_shot_neutral_den[2] = 1000u;
+    }
+}
+
+/* Compact 5x7 uppercase bitmap font (7 rows, bits [4..0] left-to-right) for optional Hald8Color frame */
+void LookupGlyph5x7(char ch, uint8_t rows[7])
+{
+    memset(rows, 0, 7u);
+    if (ch >= 'a' && ch <= 'z') {
+        ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    struct Glyph { char c; uint8_t r[7]; };
+    static const Glyph kFont[] = {
+        {'0', {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}},
+        {'1', {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}},
+        {'2', {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}},
+        {'3', {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E}},
+        {'4', {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}},
+        {'5', {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}},
+        {'6', {0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E}},
+        {'7', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}},
+        {'8', {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}},
+        {'9', {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x1C}},
+        {'A', {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+        {'B', {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}},
+        {'C', {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}},
+        {'D', {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E}},
+        {'E', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}},
+        {'F', {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}},
+        {'G', {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}},
+        {'H', {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}},
+        {'I', {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}},
+        {'J', {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C}},
+        {'K', {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}},
+        {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}},
+        {'M', {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}},
+        {'N', {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}},
+        {'O', {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+        {'P', {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}},
+        {'Q', {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}},
+        {'R', {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}},
+        {'S', {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}},
+        {'T', {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
+        {'U', {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}},
+        {'V', {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}},
+        {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}},
+        {'X', {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}},
+        {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
+        {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}},
+        {'.', {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}},
+        {'/', {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10}},
+        {':', {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00}},
+        {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
+        {'|', {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}},
+        {'+', {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}},
+        {'_', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F}},
+    };
+    for (size_t i = 0u; i < sizeof(kFont) / sizeof(kFont[0]); ++i) {
+        if (kFont[i].c == ch) {
+            memcpy(rows, kFont[i].r, 7u);
+            return;
+        }
+    }
+}
+
+void DrawTextNv12Y(
+    uint8_t *y_plane,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint32_t start_x,
+    uint32_t start_y,
+    uint32_t scale,
+    uint8_t y_val,
+    const char *text)
+{
+    if (!text || scale == 0u) return;
+    uint32_t cx = start_x;
+    for (size_t i = 0u; text[i] != '\0'; ++i) {
+        if (cx >= width) break;
+        uint8_t g[7];
+        LookupGlyph5x7(text[i], g);
+        for (uint32_t ry = 0u; ry < 7u; ++ry) {
+            const uint8_t bits = g[ry];
+            if (bits == 0u) continue;
+            for (uint32_t sy = 0u; sy < scale; ++sy) {
+                const uint32_t py = start_y + ry * scale + sy;
+                if (py >= height) break;
+                uint8_t *row = y_plane + static_cast<size_t>(py) * stride;
+                for (uint32_t rx = 0u; rx < 5u; ++rx) {
+                    if ((bits & (0x10u >> rx)) == 0u) continue;
+                    for (uint32_t sx = 0u; sx < scale; ++sx) {
+                        const uint32_t px = cx + rx * scale + sx;
+                        if (px < width) {
+                            row[px] = y_val;
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6u * scale;
+    }
+}
+
+} // namespace
+
+int dijun_raw16_encode_bayer_dng(
+    const uint8_t *raw16_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride_bytes,
+    const struct dijun_dng_meta_info *dng_meta,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len)
+{
+    if (out_len) *out_len = 0u;
+    if (!raw16_bytes || !out_buf || !out_len || width < 2u || height < 2u ||
+        (width & 1u) != 0u || (height & 1u) != 0u || width > 16384u || height > 16384u) {
+        return -EINVAL;
+    }
+    const size_t active_row_bytes = static_cast<size_t>(width) * 2u;
+    const size_t src_stride = (row_stride_bytes == 0u) ? active_row_bytes : static_cast<size_t>(row_stride_bytes);
+    if (src_stride < active_row_bytes) {
+        return -EINVAL;
+    }
+
+    struct dijun_dng_meta_info meta{};
+    if (dng_meta) {
+        meta = *dng_meta;
+    } else {
+        meta.cfa_pattern = 3u; /* RGGB */
+    }
+    /* Authentic 14-bit UltraRAW defaults: WhiteLevel = 16383 (0x3FFF), OB BlackLevel = 1024 */
+    NormalizeDngMeta(meta, 16383u, 1024u);
+
+    size_t strip_off = 0u;
+    size_t strip_bytes = 0u;
+    int hrc = WriteDngIfd0Header(width, height, "dijun-hmos-m05", meta, out_buf, out_cap, &strip_off, &strip_bytes);
+    if (hrc != 0) {
+        return hrc;
+    }
+
+    /* Copy exact hardware HAL_PIXEL_FORMAT_RAW16 little-endian Bayer samples row-by-row */
+    uint8_t *raw_dst = out_buf + strip_off;
+    for (uint32_t y = 0u; y < height; ++y) {
+        const uint8_t *sr = raw16_bytes + static_cast<size_t>(y) * src_stride;
+        uint8_t *dr = raw_dst + static_cast<size_t>(y) * active_row_bytes;
+        memcpy(dr, sr, active_row_bytes);
+    }
+
+    *out_len = strip_off + strip_bytes;
+    return 0;
+}
+
+int dijun_nv12_encode_bayer_dng(
+    const uint8_t *nv12_buf,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    const struct dijun_dng_meta_info *dng_meta,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len)
+{
+    if (out_len) *out_len = 0u;
+    if (!nv12_buf || !out_buf || !out_len || width < 2u || height < 2u ||
+        (width & 1u) != 0u || (height & 1u) != 0u || width > 16384u || height > 16384u) {
+        return -EINVAL;
+    }
+    if (stride < width) {
+        stride = width;
+    }
+
+    struct dijun_dng_meta_info meta{};
+    if (dng_meta) {
+        meta = *dng_meta;
+    } else {
+        meta.cfa_pattern = 3u; /* RGGB */
+    }
+    NormalizeDngMeta(meta, 1023u, 64u);
+
+    size_t strip_off = 0u;
+    size_t strip_bytes = 0u;
+    int hrc = WriteDngIfd0Header(width, height, "dijun-hmos-w46", meta, out_buf, out_cap, &strip_off, &strip_bytes);
+    if (hrc != 0) {
+        return hrc;
+    }
+
+    static const uint8_t kCfaPatterns[4][4] = {
+        {2u, 1u, 1u, 0u}, /* 0: BGGR */
+        {1u, 2u, 0u, 1u}, /* 1: GBRG */
+        {1u, 0u, 2u, 1u}, /* 2: GRBG */
+        {0u, 1u, 1u, 2u}, /* 3: RGGB */
+    };
+    const uint8_t *cfa = kCfaPatterns[meta.cfa_pattern];
+
+    /* Legacy test-only synthetic NV12->Bayer conversion (unreachable from production capture) */
     const uint8_t *y_plane = nv12_buf;
     const uint8_t *uv_plane = nv12_buf + static_cast<size_t>(stride) * height;
     uint8_t *raw_dst = out_buf + strip_off;
@@ -1010,6 +1223,207 @@ int dijun_nv12_encode_bayer_dng(
     }
 
     *out_len = strip_off + strip_bytes;
+    return 0;
+}
+
+void dijun_load_hald8_color_watermark_config(struct dijun_watermark_cfg *out_cfg)
+{
+    if (!out_cfg) return;
+    memset(out_cfg, 0, sizeof(*out_cfg));
+    static const char kDefLabel[] = "XIAOMI 15S PRO | HALD8_COLOR";
+    memcpy(out_cfg->label, kDefLabel, sizeof(kDefLabel));
+
+    const char *path = getenv("DIJUN_HALD8_COLOR_WATERMARK_CONF");
+    if (!path || !path[0]) {
+        path = "/data/vendor/dijun/hald8_color_watermark.conf";
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4096) {
+        close(fd);
+        return;
+    }
+    const size_t flen = static_cast<size_t>(st.st_size);
+    char *buf = static_cast<char *>(malloc(flen + 1u));
+    if (!buf) {
+        close(fd);
+        return;
+    }
+    size_t rd = 0u;
+    while (rd < flen) {
+        ssize_t r = read(fd, buf + rd, flen - rd);
+        if (r > 0) rd += static_cast<size_t>(r);
+        else if (r < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    if (rd == 0u) {
+        free(buf);
+        return;
+    }
+    buf[rd] = '\0';
+
+    auto is_delim = [](char c) -> bool {
+        return c == '\0' || c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '#';
+    };
+    bool saw_non_comment = false;
+    const char *lp = buf;
+    while (*lp != '\0') {
+        while (*lp == ' ' || *lp == '\t') ++lp;
+        if (*lp == '\0' || *lp == '\n' || *lp == '\r' || *lp == '#') {
+            while (*lp != '\0' && *lp != '\n') ++lp;
+            if (*lp == '\n') ++lp;
+            continue;
+        }
+        if (strncmp(lp, "enabled=", 8u) == 0) {
+            const char *v = lp + 8u;
+            while (*v == ' ' || *v == '\t') ++v;
+            out_cfg->enabled = (v[0] == '1' && is_delim(v[1])) ? 1u : 0u;
+        } else if (strncmp(lp, "enable=", 7u) == 0) {
+            const char *v = lp + 7u;
+            while (*v == ' ' || *v == '\t') ++v;
+            out_cfg->enabled = (v[0] == '1' && is_delim(v[1])) ? 1u : 0u;
+        } else if (!saw_non_comment && lp[0] == '1' && is_delim(lp[1])) {
+            out_cfg->enabled = 1u;
+        } else if (strncmp(lp, "label=", 6u) == 0) {
+            const char *vs = lp + 6u;
+            size_t out_i = 0u;
+            for (size_t i = 0u; vs[i] != '\0' && vs[i] != '\n' && vs[i] != '\r' &&
+                 out_i + 1u < sizeof(out_cfg->label); ++i) {
+                const unsigned char c = static_cast<unsigned char>(vs[i]);
+                if (c >= 0x20u && c <= 0x7Eu) {
+                    out_cfg->label[out_i++] = static_cast<char>(c);
+                }
+            }
+            if (out_i > 0u) {
+                out_cfg->label[out_i] = '\0';
+            }
+        }
+        saw_non_comment = true;
+        while (*lp != '\0' && *lp != '\n') ++lp;
+        if (*lp == '\n') ++lp;
+    }
+    free(buf);
+}
+
+int dijun_nv12_apply_hald8_color_watermark(
+    uint8_t *nv12_buf,
+    size_t buf_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    const struct dijun_jpeg_exif_info *exif,
+    const struct dijun_watermark_cfg *cfg)
+{
+    if (!nv12_buf || width < 2u || height < 2u || (width & 1u) != 0u || (height & 1u) != 0u) {
+        return -EINVAL;
+    }
+    if (stride < width) {
+        return -EINVAL;
+    }
+    const uint64_t total_rows = static_cast<uint64_t>(height) + static_cast<uint64_t>(height >> 1u);
+    if (static_cast<uint64_t>(stride) > (static_cast<uint64_t>(buf_bytes) / total_rows)) {
+        return -EINVAL;
+    }
+    if (!cfg || cfg->enabled == 0u) {
+        return 0;
+    }
+    if (width < 128u || height < 64u) {
+        return 0; /* Too small to render legible bar safely */
+    }
+
+    uint32_t bar_h = (height / 14u) & ~1u;
+    if (bar_h < 16u) bar_h = 16u;
+    const uint32_t max_bar = (height / 4u) & ~1u;
+    if (bar_h > max_bar) bar_h = max_bar;
+    if (bar_h < 12u) return 0;
+
+    const uint32_t bar_y0 = height - bar_h;
+    uint8_t *y_plane = nv12_buf;
+    uint8_t *uv_plane = nv12_buf + static_cast<size_t>(stride) * static_cast<size_t>(height);
+
+    /* Fill ivory white bottom frame strictly inside [0, width) (preserve DMA padding) */
+    for (uint32_t y = bar_y0; y < height; ++y) {
+        uint8_t *yr = y_plane + static_cast<size_t>(y) * stride;
+        memset(yr, (y == bar_y0) ? 200u : 246u, width);
+    }
+    for (uint32_t cy = bar_y0 >> 1u; cy < (height >> 1u); ++cy) {
+        uint8_t *uvr = uv_plane + static_cast<size_t>(cy) * stride;
+        memset(uvr, 128u, width);
+    }
+
+    uint32_t scale = bar_h / 16u;
+    if (scale < 1u) scale = 1u;
+    if (scale > 12u) scale = 12u;
+    const uint32_t text_h = 7u * scale;
+    const uint32_t text_y = bar_y0 + ((bar_h > text_h) ? ((bar_h - text_h) >> 1u) : 0u);
+    const uint32_t pad_x = ((width / 32u) >= 4u) ? (width / 32u) : 4u;
+
+    /* Small Hald8Color red dot emblem left of the brand label */
+    const uint32_t dot_r = (bar_h / 5u >= 2u) ? (bar_h / 5u) : 2u;
+    const uint32_t dot_cx = pad_x + dot_r;
+    const uint32_t dot_cy = bar_y0 + (bar_h >> 1u);
+    for (uint32_t y = (dot_cy > dot_r ? dot_cy - dot_r : bar_y0); y <= dot_cy + dot_r && y < height; ++y) {
+        const int64_t dy = static_cast<int64_t>(y) - static_cast<int64_t>(dot_cy);
+        uint8_t *yr = y_plane + static_cast<size_t>(y) * stride;
+        uint8_t *uvr = uv_plane + static_cast<size_t>(y >> 1u) * stride;
+        for (uint32_t x = (dot_cx > dot_r ? dot_cx - dot_r : 0u); x <= dot_cx + dot_r && x < width; ++x) {
+            const int64_t dx = static_cast<int64_t>(x) - static_cast<int64_t>(dot_cx);
+            if (dx * dx + dy * dy <= static_cast<int64_t>(dot_r) * static_cast<int64_t>(dot_r)) {
+                yr[x] = 82u;
+                const uint32_t ux = x & ~1u;
+                if (ux + 1u < width) {
+                    uvr[ux + 0u] = 96u;
+                    uvr[ux + 1u] = 236u;
+                }
+            }
+        }
+    }
+
+    char safe_label[sizeof(cfg->label)]{};
+    const size_t raw_llen = strnlen(cfg->label, sizeof(cfg->label) - 1u);
+    if (raw_llen > 0u) {
+        memcpy(safe_label, cfg->label, raw_llen);
+        safe_label[raw_llen] = '\0';
+    }
+    const char *label = safe_label[0] ? safe_label : "XIAOMI 15S PRO | HALD8_COLOR";
+    const uint32_t label_x = dot_cx + dot_r + pad_x / 2u + 2u;
+    DrawTextNv12Y(y_plane, width, height, stride, label_x, text_y, scale, 24u, label);
+
+    if (exif) {
+        uint32_t fnum_x100 = 144u;
+        uint32_t def_f35 = 24u;
+        if (exif->sensor_id == 1u || exif->sensor_id == 5u) {
+            fnum_x100 = 200u;
+            def_f35 = 26u;
+        } else if (exif->sensor_id == 2u) {
+            fnum_x100 = 220u;
+            def_f35 = 14u;
+        } else if (exif->sensor_id == 3u) {
+            fnum_x100 = 250u;
+            def_f35 = 120u;
+        }
+        const uint32_t f35 = exif->focal_35mm ? exif->focal_35mm : def_f35;
+        const uint32_t iso = exif->iso_speed ? exif->iso_speed : 100u;
+        const uint32_t exp_us = exif->exposure_us ? exif->exposure_us : 10000u;
+        char opt_buf[64]{};
+        if (exp_us < 500000u) {
+            const uint32_t denom = (1000000u + exp_us / 2u) / exp_us;
+            snprintf(opt_buf, sizeof(opt_buf), "%uMM F/%u.%02u 1/%uS ISO%u",
+                     f35, fnum_x100 / 100u, fnum_x100 % 100u, denom ? denom : 1u, iso);
+        } else {
+            const uint32_t sec10 = (exp_us + 50000u) / 100000u;
+            snprintf(opt_buf, sizeof(opt_buf), "%uMM F/%u.%02u %u.%uS ISO%u",
+                     f35, fnum_x100 / 100u, fnum_x100 % 100u, sec10 / 10u, sec10 % 10u, iso);
+        }
+        const size_t olen = strlen(opt_buf);
+        const uint32_t opt_w = static_cast<uint32_t>(olen) * 6u * scale;
+        const uint32_t label_end_x = label_x + static_cast<uint32_t>(strlen(label)) * 6u * scale + 4u * scale;
+        if (opt_w + pad_x < width && (width - pad_x - opt_w) > label_end_x) {
+            DrawTextNv12Y(y_plane, width, height, stride, width - pad_x - opt_w, text_y, scale, 48u, opt_buf);
+        }
+    }
     return 0;
 }
 

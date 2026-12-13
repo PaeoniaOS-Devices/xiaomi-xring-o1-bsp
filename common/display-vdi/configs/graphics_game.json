@@ -1,0 +1,7 @@
+{
+  "enableAppMode": false,
+  "appMode": {
+    "enableDefaultAppMode": false,
+    "default": []
+  }
+}

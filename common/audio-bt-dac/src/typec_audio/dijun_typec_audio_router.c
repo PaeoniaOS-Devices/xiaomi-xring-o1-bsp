@@ -208,8 +208,25 @@ static uint64_t router_now_ms(void) {
 }
 #endif
 
+static bool path_has_dotdot(const char *path) {
+    if (!path) return true;
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') p++;
+        if ((size_t)(p - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int join_root(char *out, size_t out_sz, const char *sysroot, const char *rel) {
-    if (!out || out_sz == 0 || !rel) return -EINVAL;
+    if (!out || out_sz == 0 || !rel || rel[0] == '\0') return -EINVAL;
+    if (path_has_dotdot(rel)) return -EPERM;
+    if (sysroot && sysroot[0] && path_has_dotdot(sysroot)) return -EPERM;
     if (!sysroot || !sysroot[0] || strcmp(sysroot, "/") == 0) {
         int n = snprintf(out, out_sz, "%s", rel);
         return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
@@ -220,42 +237,191 @@ static int join_root(char *out, size_t out_sz, const char *sysroot, const char *
     return (n > 0 && (size_t)n < out_sz) ? 0 : -ENAMETOOLONG;
 }
 
-static int read_small_file(const char *path, char *buf, size_t buf_sz) {
-    if (!path || !buf || buf_sz < 2) return -EINVAL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -errno;
-    ssize_t n = read(fd, buf, buf_sz - 1);
-    int e = errno;
-    close(fd);
-    if (n < 0) return -e;
-    buf[n] = '\0';
+static bool parse_long_strict(const char *s, long *out) {
+    if (!s || !out) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '\0') return false;
+    char *endp = NULL;
+    errno = 0;
+    long v = strtol(s, &endp, 10);
+    if (errno == ERANGE || endp == s) return false;
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') endp++;
+    if (*endp != '\0') return false;
+    *out = v;
+    return true;
+}
+
+static int open_parent_opath(const char *path, char *leaf_out, size_t leaf_cap, bool create_parents) {
+    if (!path || path[0] == '\0' || !leaf_out || leaf_cap < 2u) return -EINVAL;
+    size_t plen = strlen(path);
+    if (path[plen - 1u] == '/') return -EISDIR;
+
+    const char *p = path;
+    bool is_abs = (*p == '/');
+    while (*p == '/') p++;
+    if (*p == '\0') return -EISDIR;
+
+    int cur_fd = open(is_abs ? "/" : ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (cur_fd < 0) return -errno;
+
+    for (;;) {
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        const char *next = p;
+        while (*next == '/') next++;
+        bool is_last = (*next == '\0');
+
+        if (slen == 0u) {
+            close(cur_fd);
+            return -EINVAL;
+        }
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            close(cur_fd);
+            return -EPERM;
+        }
+        if (slen == 1u && seg[0] == '.') {
+            if (is_last) {
+                close(cur_fd);
+                return -EISDIR;
+            }
+            p = next;
+            continue;
+        }
+        if (slen > NAME_MAX || slen >= 256u) {
+            close(cur_fd);
+            return -ENAMETOOLONG;
+        }
+        if (is_last) {
+            if (slen >= leaf_cap) {
+                close(cur_fd);
+                return -ENAMETOOLONG;
+            }
+            memcpy(leaf_out, seg, slen);
+            leaf_out[slen] = '\0';
+            return cur_fd;
+        }
+        char comp[256];
+        memcpy(comp, seg, slen);
+        comp[slen] = '\0';
+        int nfd = openat(cur_fd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nfd < 0 && errno == ENOENT && create_parents) {
+            if (mkdirat(cur_fd, comp, 0775) == 0 || errno == EEXIST) {
+                nfd = openat(cur_fd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+        }
+        int err = (nfd < 0) ? -errno : 0;
+        close(cur_fd);
+        if (nfd < 0) return err ? err : -ENOENT;
+        cur_fd = nfd;
+        p = next;
+    }
+}
+
+static int read_fd_small(int fd, char *buf, size_t buf_sz) {
+    size_t got = 0u;
+    while (got + 1u < buf_sz) {
+        ssize_t n = read(fd, buf + got, buf_sz - 1u - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        return (got > 0u) ? (buf[got] = '\0', 0) : -errno;
+    }
+    buf[got] = '\0';
     return 0;
+}
+
+static int write_fd_all(int fd, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        return (w < 0) ? -errno : -EIO;
+    }
+    return 0;
+}
+
+/* Sysfs/procfs reader: allows kernel intermediate symlinks (e.g. /sys/class/input/event9/device),
+ * enforces leaf O_NOFOLLOW | O_NONBLOCK + S_ISREG (blocks FIFOs) and rejects '..'. */
+static int read_small_file(const char *path, char *buf, size_t buf_sz) {
+    if (!path || !buf || buf_sz < 2u) return -EINVAL;
+    size_t plen = strlen(path);
+    if (plen == 0u || path[plen - 1u] == '/' || path_has_dotdot(path)) return -EPERM;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    int rc = read_fd_small(fd, buf, buf_sz);
+    close(fd);
+    return rc;
+}
+
+/* Strict reader for /data/vendor/dijun state/policy files: walks every ancestor directory
+ * with O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC (safe on 0711/0771 +x-only parents). */
+static int read_small_file_strict(const char *path, char *buf, size_t buf_sz) {
+    if (!path || !buf || buf_sz < 2u) return -EINVAL;
+    char leaf[256];
+    int dfd = open_parent_opath(path, leaf, sizeof(leaf), false);
+    if (dfd < 0) return dfd;
+    int fd = openat(dfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int oerr = (fd < 0) ? -errno : 0;
+    close(dfd);
+    if (fd < 0) return oerr ? oerr : -ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    int rc = read_fd_small(fd, buf, buf_sz);
+    close(fd);
+    return rc;
 }
 
 static int write_small_file(const char *path, const char *txt) {
     if (!path || !txt) return -EINVAL;
-    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    size_t plen = strlen(path);
+    if (plen == 0u || path[plen - 1u] == '/' || path_has_dotdot(path)) return -EPERM;
+    int fd = open(path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -errno;
-    size_t len = strlen(txt);
-    ssize_t w = write(fd, txt, len);
-    int e = (w < 0) ? -errno : 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    int rc = write_fd_all(fd, txt, strlen(txt));
     close(fd);
-    if (w < 0) return e;
-    return ((size_t)w == len) ? 0 : -EIO;
+    return rc;
 }
 
-static void ensure_dir_parents(const char *file_path) {
-    char tmp[PATH_MAX];
-    int n = snprintf(tmp, sizeof(tmp), "%s", file_path);
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
-    for (char *p = tmp + 1; *p; ++p) {
-        if (*p == '/') {
-            *p = '\0';
-            (void)mkdir(tmp, 0775);
-            *p = '/';
-        }
+#ifndef DIJUN_TYPEC_AUDIO_LIB
+static int open_reg_strict_rw(const char *path, int flags, mode_t mode, bool create_parents) {
+    char leaf[256];
+    int dfd = open_parent_opath(path, leaf, sizeof(leaf), create_parents);
+    if (dfd < 0) return dfd;
+    int fd = openat(dfd, leaf, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode);
+    int oerr = (fd < 0) ? -errno : 0;
+    close(dfd);
+    if (fd < 0) return oerr ? oerr : -ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
     }
+    return fd;
 }
+#endif
 
 static bool file_exists_under(const char *sysroot, const char *rel) {
     char p[PATH_MAX];
@@ -292,13 +458,28 @@ uint32_t typec_audio_map_remote_keycode(uint16_t linux_keycode) {
 }
 
 #ifdef __linux__
+static int open_evdev_node_safe(const char *path) {
+    char leaf[256];
+    int dfd = open_parent_opath(path, leaf, sizeof(leaf), false);
+    if (dfd < 0) return dfd;
+    int fd = openat(dfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int oerr = (fd < 0) ? -errno : 0;
+    close(dfd);
+    if (fd < 0) return oerr ? oerr : -ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (!S_ISCHR(st.st_mode) && !S_ISREG(st.st_mode))) {
+        close(fd);
+        return -EINVAL;
+    }
+    return fd;
+}
+
 /* BUG-USB-2D: Non-exclusive open of Madera/Headset input event node (ZERO EVIOCGRAB!) */
 int typec_headset_open_evdev(const char *sysroot) {
     const char *env_ev = getenv("DIJUN_HEADSET_EVDEV_PATH");
     if (env_ev && env_ev[0] != '\0') {
         if (strcmp(env_ev, "NONE") == 0) return -ENOENT;
-        int fd = open(env_ev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        return (fd >= 0) ? fd : -errno;
+        return open_evdev_node_safe(env_ev);
     }
 
     /* Check event9 first if its sysfs name matches Headset/madera/Jack */
@@ -308,7 +489,7 @@ int typec_headset_open_evdev(const char *sysroot) {
         if (strstr(nbuf, "Headset") != NULL || strstr(nbuf, "headset") != NULL ||
             strstr(nbuf, "madera") != NULL || strstr(nbuf, "Jack") != NULL) {
             if (join_root(dev_p, sizeof(dev_p), sysroot, "/dev/input/event9") == 0) {
-                int fd = open(dev_p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                int fd = open_evdev_node_safe(dev_p);
                 if (fd >= 0) return fd;
             }
         }
@@ -323,7 +504,7 @@ int typec_headset_open_evdev(const char *sysroot) {
             strstr(nbuf, "madera") != NULL || strstr(nbuf, "Jack") != NULL) {
             snprintf(rel_d, sizeof(rel_d), "/dev/input/event%d", idx);
             if (join_root(dev_p, sizeof(dev_p), sysroot, rel_d) == 0) {
-                int fd = open(dev_p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                int fd = open_evdev_node_safe(dev_p);
                 if (fd >= 0) return fd;
             }
         }
@@ -336,16 +517,26 @@ int typec_headset_open_uinput(const char *sysroot) {
     char ui_path[PATH_MAX];
     if (env_ui && env_ui[0] != '\0') {
         if (strcmp(env_ui, "NONE") == 0) return -ENOENT;
-        snprintf(ui_path, sizeof(ui_path), "%s", env_ui);
+        int n = snprintf(ui_path, sizeof(ui_path), "%s", env_ui);
+        if (n <= 0 || (size_t)n >= sizeof(ui_path)) return -ENAMETOOLONG;
     } else {
         if (join_root(ui_path, sizeof(ui_path), sysroot, "/dev/uinput") != 0) return -ENAMETOOLONG;
     }
 
-    int fd = open(ui_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -errno;
+    char leaf[256];
+    int dfd = open_parent_opath(ui_path, leaf, sizeof(leaf), false);
+    if (dfd < 0) return dfd;
+    int fd = openat(dfd, leaf, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int oerr = (fd < 0) ? -errno : 0;
+    close(dfd);
+    if (fd < 0) return oerr ? oerr : -ENOENT;
 
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || (!S_ISCHR(st.st_mode) && !S_ISREG(st.st_mode))) {
+        close(fd);
+        return -EINVAL;
+    }
+    if (S_ISCHR(st.st_mode)) {
         (void)ioctl(fd, UI_SET_EVBIT, EV_KEY);
         (void)ioctl(fd, UI_SET_EVBIT, EV_SYN);
         (void)ioctl(fd, UI_SET_KEYBIT, 164); /* KEY_PLAYPAUSE */
@@ -392,8 +583,12 @@ int typec_headset_process_input_event(int uinput_fd, uint16_t ev_type, uint16_t 
         out[1].type  = EV_SYN;
         out[1].code  = SYN_REPORT;
         out[1].value = 0;
-        ssize_t w = write(uinput_fd, out, sizeof(out));
-        return (w == (ssize_t)sizeof(out)) ? 1 : -EIO;
+        ssize_t w;
+        do {
+            w = write(uinput_fd, out, sizeof(out));
+        } while (w < 0 && errno == EINTR);
+        if (w == (ssize_t)sizeof(out)) return 1;
+        return (w < 0 && errno != 0) ? -errno : -EIO;
     }
     return 0;
 }
@@ -444,8 +639,9 @@ static void probe_usb_audio_cards(const char *sysroot, struct typec_audio_probe_
         while (*line == ' ' || *line == '\t') ++line;
         if (isdigit((unsigned char)*line)) {
             char *endp = NULL;
+            errno = 0;
             long card_num = strtol(line, &endp, 10);
-            if (endp != line && card_num >= 1 && card_num <= 31) {
+            if (errno != ERANGE && endp != line && card_num >= 1 && card_num <= 31) {
                 char usbid_rel[64];
                 snprintf(usbid_rel, sizeof(usbid_rel), "/proc/asound/card%ld/usbid", card_num);
                 bool has_usbid = file_exists_under(sysroot, usbid_rel);
@@ -511,8 +707,10 @@ static void probe_fsa4480_switch(const char *sysroot, struct typec_audio_probe_r
                 } else {
                     char ppath[PATH_MAX], pbuf[64];
                     int pn = snprintf(ppath, sizeof(ppath), "%s/%s/mic_gnd_swap", dir_path, ent->d_name);
+                    long swap_v = 0l;
                     if (pn > 0 && (size_t)pn < sizeof(ppath) &&
-                        read_small_file(ppath, pbuf, sizeof(pbuf)) == 0 && atoi(pbuf) != 0) {
+                        read_small_file(ppath, pbuf, sizeof(pbuf)) == 0 &&
+                        parse_long_strict(pbuf, &swap_v) && swap_v != 0l) {
                         res->pole_standard = POLE_STD_OMTP;
                     }
                 }
@@ -562,9 +760,11 @@ static void probe_extcon_and_h2w(const char *sysroot, struct typec_audio_probe_r
 
     char h2w_path[PATH_MAX];
     char hbuf[64];
+    long h2w_v = 0l;
     if (join_root(h2w_path, sizeof(h2w_path), sysroot, "/sys/class/switch/h2w/state") == 0 &&
-        read_small_file(h2w_path, hbuf, sizeof(hbuf)) == 0) {
-        res->h2w_state = atoi(hbuf);
+        read_small_file(h2w_path, hbuf, sizeof(hbuf)) == 0 &&
+        parse_long_strict(hbuf, &h2w_v) && h2w_v >= 0l && h2w_v <= 16l) {
+        res->h2w_state = (int)h2w_v;
     }
 }
 
@@ -619,10 +819,10 @@ static void probe_dp_audio_state(const char *sysroot, struct typec_audio_probe_r
 
     bool loaded = false;
     if (join_root(p, sizeof(p), sysroot, DIJUN_DP_AUDIO_STATE_REL) == 0 &&
-        read_small_file(p, buf, sizeof(buf)) == 0) {
+        read_small_file_strict(p, buf, sizeof(buf)) == 0) {
         loaded = true;
     } else if (join_root(p, sizeof(p), sysroot, DIJUN_DP_AUDIO_STATE_FB_REL) == 0 &&
-               read_small_file(p, buf, sizeof(buf)) == 0) {
+               read_small_file_strict(p, buf, sizeof(buf)) == 0) {
         loaded = true;
     }
     if (!loaded) return;
@@ -641,11 +841,23 @@ static void probe_dp_audio_state(const char *sysroot, struct typec_audio_probe_r
         while (*val == ' ' || *val == '\t') ++val;
         trim_kv_token(val);
 
-        if (strcmp(key, "connected") == 0) res->dp_connected = (atoi(val) != 0) ? 1 : 0;
-        else if (strcmp(key, "audio_sink") == 0) res->dp_audio_sink = (atoi(val) != 0) ? 1 : 0;
-        else if (strcmp(key, "sad_count") == 0) res->dp_sad_count = atoi(val);
-        else if (strcmp(key, "max_channels") == 0) res->dp_max_channels = atoi(val);
-        else if (strcmp(key, "sample_rates_mask") == 0) res->dp_sample_rates_mask = (uint32_t)strtoul(val, NULL, 0);
+        long lv = 0l;
+        if (strcmp(key, "connected") == 0) {
+            if (parse_long_strict(val, &lv)) res->dp_connected = (lv != 0l) ? 1 : 0;
+        } else if (strcmp(key, "audio_sink") == 0) {
+            if (parse_long_strict(val, &lv)) res->dp_audio_sink = (lv != 0l) ? 1 : 0;
+        } else if (strcmp(key, "sad_count") == 0) {
+            if (parse_long_strict(val, &lv) && lv >= 0l && lv <= 64l) res->dp_sad_count = (int)lv;
+        } else if (strcmp(key, "max_channels") == 0) {
+            if (parse_long_strict(val, &lv) && lv >= 0l && lv <= 32l) res->dp_max_channels = (int)lv;
+        } else if (strcmp(key, "sample_rates_mask") == 0) {
+            char *endp = NULL;
+            errno = 0;
+            unsigned long uv = strtoul(val, &endp, 0);
+            if (errno != ERANGE && endp != val && *endp == '\0' && uv <= UINT32_MAX) {
+                res->dp_sample_rates_mask = (uint32_t)uv;
+            }
+        }
     }
 }
 
@@ -657,7 +869,7 @@ static void probe_dp_audio_policy(const char *sysroot, struct typec_audio_probe_
     res->dp_hpd_debounce_ms = DIJUN_DP_HPD_DEBOUNCE_DEFAULT_MS;
 
     if (join_root(p, sizeof(p), sysroot, DIJUN_DP_AUDIO_POLICY_REL) != 0) return;
-    if (read_small_file(p, buf, sizeof(buf)) != 0) return;
+    if (read_small_file_strict(p, buf, sizeof(buf)) != 0) return;
 
     char *saveptr = NULL;
     for (char *line = strtok_r(buf, "\r\n", &saveptr); line != NULL;
@@ -673,19 +885,18 @@ static void probe_dp_audio_policy(const char *sysroot, struct typec_audio_probe_
         while (*val == ' ' || *val == '\t') ++val;
         trim_kv_token(val);
 
+        long lv = 0l;
         if (strcmp(key, "policy") == 0) {
             if (strcmp(val, "dp_sink") == 0) res->dp_policy = DP_POLICY_DP_SINK;
             else if (strcmp(val, "phone_speaker") == 0) res->dp_policy = DP_POLICY_PHONE_SPEAKER;
             else if (strcmp(val, "auto") == 0) res->dp_policy = DP_POLICY_AUTO;
         } else if (strcmp(key, "bit_exact_lpcm") == 0) {
-            res->dp_bit_exact_lpcm = (atoi(val) != 0) ? 1 : 0;
+            if (parse_long_strict(val, &lv)) res->dp_bit_exact_lpcm = (lv != 0l) ? 1 : 0;
         } else if (strcmp(key, "hpd_debounce_ms") == 0) {
-            char *endp = NULL;
-            long v = strtol(val, &endp, 10);
-            if (endp != val && *endp == '\0') {
-                if (v < 0) v = 0;
-                if (v > (long)DIJUN_DP_HPD_DEBOUNCE_MAX_MS) v = (long)DIJUN_DP_HPD_DEBOUNCE_MAX_MS;
-                res->dp_hpd_debounce_ms = (uint32_t)v;
+            if (parse_long_strict(val, &lv)) {
+                if (lv < 0l) lv = 0l;
+                if (lv > (long)DIJUN_DP_HPD_DEBOUNCE_MAX_MS) lv = (long)DIJUN_DP_HPD_DEBOUNCE_MAX_MS;
+                res->dp_hpd_debounce_ms = (uint32_t)lv;
             }
         }
     }
@@ -741,7 +952,7 @@ int typec_dp_debouncer_next_timeout_ms(const struct typec_dp_debouncer *db, uint
     uint64_t elapsed = (now_ms >= db->pending_since_ms) ? (now_ms - db->pending_since_ms) : 0ull;
     if (elapsed >= (uint64_t)db->debounce_ms) return 10;
     uint64_t rem = (uint64_t)db->debounce_ms - elapsed;
-    if (rem > (uint64_t)default_ms) return default_ms;
+    if (default_ms >= 0 && rem > (uint64_t)default_ms) return default_ms;
     return (rem < 10ull) ? 10 : (int)rem;
 }
 
@@ -837,36 +1048,59 @@ int typec_audio_publish_pnp_state(const char *sysroot,
         ev_type  = 2;
     }
 
-    char state_p[PATH_MAX], tmp_p[PATH_MAX];
-    if (join_root(state_p, sizeof(state_p), sysroot, DIJUN_AUDIO_PNP_STATE_REL) == 0 &&
-        snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", state_p) > 0) {
-        ensure_dir_parents(state_p);
-        int fd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            char body[384];
-            int n = snprintf(body, sizeof(body),
-                             "event_type=%d\n"
-                             "pnp_device_type=%d\n"
-                             "ohos_device_type=%d\n"
-                             "has_mic=%d\n"
-                             "card_idx=%d\n"
-                             "dev_idx=0\n"
-                             "route_id=%u\n"
-                             "in_route_id=%u\n"
-                             "seq=%llu\n"
-                             "name=%s\n",
-                             ev_type, pnp_dev, ohos_dev, has_mic, card_idx,
-                             res->selected_out_route, res->selected_in_route,
-                             (unsigned long long)seq, ev_name);
-            if (n > 0) {
-                ssize_t w = write(fd, body, (size_t)n);
-                (void)w;
-            }
-            close(fd);
-            (void)rename(tmp_p, state_p);
-        }
+    char state_p[PATH_MAX];
+    int jrc = join_root(state_p, sizeof(state_p), sysroot, DIJUN_AUDIO_PNP_STATE_REL);
+    if (jrc != 0) return jrc;
+
+    char leaf[256], tmp_leaf[256];
+    int dfd = open_parent_opath(state_p, leaf, sizeof(leaf), true);
+    if (dfd < 0) return dfd;
+    int tn = snprintf(tmp_leaf, sizeof(tmp_leaf), "%s.tmp", leaf);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_leaf)) {
+        close(dfd);
+        return -ENAMETOOLONG;
     }
-    return 0;
+
+    int fd = openat(dfd, tmp_leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        int e = -errno;
+        close(dfd);
+        return e ? e : -EIO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        close(dfd);
+        return -EINVAL;
+    }
+    char body[384];
+    int n = snprintf(body, sizeof(body),
+                     "event_type=%d\n"
+                     "pnp_device_type=%d\n"
+                     "ohos_device_type=%d\n"
+                     "has_mic=%d\n"
+                     "card_idx=%d\n"
+                     "dev_idx=0\n"
+                     "route_id=%u\n"
+                     "in_route_id=%u\n"
+                     "seq=%llu\n"
+                     "name=%s\n",
+                     ev_type, pnp_dev, ohos_dev, has_mic, card_idx,
+                     res->selected_out_route, res->selected_in_route,
+                     (unsigned long long)seq, ev_name);
+    int wrc = (n > 0 && (size_t)n < sizeof(body)) ? write_fd_all(fd, body, (size_t)n) : -ENOSPC;
+    close(fd);
+    if (wrc != 0) {
+        (void)unlinkat(dfd, tmp_leaf, 0);
+        close(dfd);
+        return wrc;
+    }
+    int rrc = (renameat(dfd, tmp_leaf, dfd, leaf) == 0) ? 0 : -errno;
+    if (rrc != 0) {
+        (void)unlinkat(dfd, tmp_leaf, 0);
+    }
+    close(dfd);
+    return rrc;
 }
 
 static int typec_audio_probe_ex(const char *sysroot, struct typec_audio_probe_result *res,
@@ -897,52 +1131,103 @@ int typec_audio_probe(const char *sysroot, struct typec_audio_probe_result *res)
     return typec_audio_probe_ex(sysroot, res, true, NULL);
 }
 
+static inline bool uevent_tok_eq(const char *tok, size_t tlen, const char *lit, size_t lit_len) {
+    return tlen == lit_len && memcmp(tok, lit, lit_len) == 0;
+}
+
+#ifndef DIJUN_TYPEC_AUDIO_LIB
 static bool typec_audio_uevent_needs_i2c(const char *buf, size_t len) {
-    if (!buf || len == 0) return false;
+    if (!buf || len == 0u) return false;
     bool i2c_subsys = false;
     bool action_hit = false;
-    size_t pos = 0;
+    size_t pos = 0u;
     while (pos < len) {
         const char *tok = buf + pos;
         size_t tlen = strnlen(tok, len - pos);
-        if (strncmp(tok, "SUBSYSTEM=sound", 15) == 0 ||
-            strncmp(tok, "SUBSYSTEM=extcon", 16) == 0 ||
-            strncmp(tok, "SUBSYSTEM=typec", 15) == 0 ||
-            strncmp(tok, "SUBSYSTEM=switch", 16) == 0) {
+        if (uevent_tok_eq(tok, tlen, "SUBSYSTEM=sound", 15u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=extcon", 16u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=typec", 15u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=switch", 16u)) {
             i2c_subsys = true;
         }
-        if (strncmp(tok, "ACTION=add", 10) == 0 ||
-            strncmp(tok, "ACTION=remove", 13) == 0 ||
-            strncmp(tok, "ACTION=change", 13) == 0) {
+        if (uevent_tok_eq(tok, tlen, "ACTION=add", 10u) ||
+            uevent_tok_eq(tok, tlen, "ACTION=remove", 13u) ||
+            uevent_tok_eq(tok, tlen, "ACTION=change", 13u)) {
             action_hit = true;
         }
-        pos += tlen + 1;
+        if (tlen >= len - pos) break;
+        pos += tlen + 1u;
     }
     return i2c_subsys && action_hit;
 }
 
-bool typec_audio_uevent_is_relevant(const char *buf, size_t len) {
-    if (!buf || len == 0) return false;
-    bool subsys_hit = false;
-    bool action_hit = false;
-    size_t pos = 0;
+static int open_router_inotify(const char *sysroot) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    char cdir[PATH_MAX];
+    char leaf_tmp[256];
+    int wd = -1;
+    if (join_root(cdir, sizeof(cdir), sysroot, DIJUN_DP_AUDIO_CONF_DIR_REL) == 0) {
+        int pfd = open_parent_opath(cdir, leaf_tmp, sizeof(leaf_tmp), true);
+        if (pfd >= 0) {
+            (void)mkdirat(pfd, leaf_tmp, 0775);
+            int cfd = openat(pfd, leaf_tmp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            close(pfd);
+            if (cfd >= 0) {
+                close(cfd);
+                wd = inotify_add_watch(fd, cdir,
+                                       IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
+                                       IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF |
+                                       IN_ONLYDIR | IN_DONT_FOLLOW);
+            }
+        }
+    }
+    if (wd < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
+bool typec_audio_uevent_is_input(const char *buf, size_t len) {
+    if (!buf || len == 0u) return false;
+    size_t pos = 0u;
     while (pos < len) {
         const char *tok = buf + pos;
         size_t tlen = strnlen(tok, len - pos);
-        if (strncmp(tok, "SUBSYSTEM=sound", 15) == 0 ||
-            strncmp(tok, "SUBSYSTEM=extcon", 16) == 0 ||
-            strncmp(tok, "SUBSYSTEM=typec", 15) == 0 ||
-            strncmp(tok, "SUBSYSTEM=usb", 13) == 0 ||
-            strncmp(tok, "SUBSYSTEM=switch", 16) == 0 ||
-            strncmp(tok, "SUBSYSTEM=drm", 13) == 0) {
+        if (uevent_tok_eq(tok, tlen, "SUBSYSTEM=input", 15u)) {
+            return true;
+        }
+        if (tlen >= len - pos) break;
+        pos += tlen + 1u;
+    }
+    return false;
+}
+
+bool typec_audio_uevent_is_relevant(const char *buf, size_t len) {
+    if (!buf || len == 0u) return false;
+    bool subsys_hit = false;
+    bool action_hit = false;
+    size_t pos = 0u;
+    while (pos < len) {
+        const char *tok = buf + pos;
+        size_t tlen = strnlen(tok, len - pos);
+        if (uevent_tok_eq(tok, tlen, "SUBSYSTEM=sound", 15u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=extcon", 16u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=typec", 15u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb", 13u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=switch", 16u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=drm", 13u)) {
             subsys_hit = true;
         }
-        if (strncmp(tok, "ACTION=add", 10) == 0 ||
-            strncmp(tok, "ACTION=remove", 13) == 0 ||
-            strncmp(tok, "ACTION=change", 13) == 0) {
+        if (uevent_tok_eq(tok, tlen, "ACTION=add", 10u) ||
+            uevent_tok_eq(tok, tlen, "ACTION=remove", 13u) ||
+            uevent_tok_eq(tok, tlen, "ACTION=change", 13u)) {
             action_hit = true;
         }
-        pos += tlen + 1;
+        if (tlen >= len - pos) break;
+        pos += tlen + 1u;
     }
     return subsys_hit && action_hit;
 }
@@ -991,7 +1276,10 @@ int typec_audio_send_pre_mute(const char *sock_path, uint32_t next_route_id, uin
     pkt.body.next_route_id = next_route_id;
     pkt.body.flags = 1u; /* mute down prior to physical relay/mux switch */
 
-    ssize_t wr = send(fd, &pkt, sizeof(pkt), MSG_NOSIGNAL);
+    ssize_t wr;
+    do {
+        wr = send(fd, &pkt, sizeof(pkt), MSG_NOSIGNAL);
+    } while (wr < 0 && errno == EINTR);
     if (wr != (ssize_t)sizeof(pkt)) {
         int e = (wr < 0) ? -errno : -EIO;
         close(fd);
@@ -999,7 +1287,10 @@ int typec_audio_send_pre_mute(const char *sock_path, uint32_t next_route_id, uin
     }
     struct dijun_sc_hdr resp;
     memset(&resp, 0, sizeof(resp));
-    ssize_t rd = recv(fd, &resp, sizeof(resp), 0);
+    ssize_t rd;
+    do {
+        rd = recv(fd, &resp, sizeof(resp), 0);
+    } while (rd < 0 && errno == EINTR);
     int e = (rd < (ssize_t)sizeof(resp)) ? ((rd < 0) ? -errno : -EPROTO) : 0;
     close(fd);
     if (e != 0) return e;
@@ -1026,7 +1317,10 @@ int typec_audio_send_route(const char *sock_path, uint32_t route_id, uint32_t ca
     pkt.body.route_id = route_id;
     pkt.body.call_mode = call_mode;
 
-    ssize_t wr = send(fd, &pkt, sizeof(pkt), MSG_NOSIGNAL);
+    ssize_t wr;
+    do {
+        wr = send(fd, &pkt, sizeof(pkt), MSG_NOSIGNAL);
+    } while (wr < 0 && errno == EINTR);
     if (wr != (ssize_t)sizeof(pkt)) {
         int e = (wr < 0) ? -errno : -EIO;
         close(fd);
@@ -1035,7 +1329,10 @@ int typec_audio_send_route(const char *sock_path, uint32_t route_id, uint32_t ca
 
     struct dijun_sc_hdr resp;
     memset(&resp, 0, sizeof(resp));
-    ssize_t rd = recv(fd, &resp, sizeof(resp), 0);
+    ssize_t rd;
+    do {
+        rd = recv(fd, &resp, sizeof(resp), 0);
+    } while (rd < 0 && errno == EINTR);
     int e = (rd < (ssize_t)sizeof(resp)) ? ((rd < 0) ? -errno : -EPROTO) : 0;
     close(fd);
     if (e != 0) return e;
@@ -1060,7 +1357,11 @@ static int typec_audio_query_status(const char *sock_path, struct dijun_audio_st
         .payload_len = 0,
         .status = 0,
     };
-    if (send(fd, &hdr, sizeof(hdr), MSG_NOSIGNAL) != (ssize_t)sizeof(hdr)) {
+    ssize_t wr;
+    do {
+        wr = send(fd, &hdr, sizeof(hdr), MSG_NOSIGNAL);
+    } while (wr < 0 && errno == EINTR);
+    if (wr != (ssize_t)sizeof(hdr)) {
         close(fd);
         return -EIO;
     }
@@ -1070,9 +1371,12 @@ static int typec_audio_query_status(const char *sock_path, struct dijun_audio_st
         struct dijun_audio_status_resp body;
     } __attribute__((packed)) rbuf;
     memset(&rbuf, 0, sizeof(rbuf));
-    ssize_t rd = recv(fd, &rbuf, sizeof(rbuf), 0);
+    ssize_t rd;
+    do {
+        rd = recv(fd, &rbuf, sizeof(rbuf), 0);
+    } while (rd < 0 && errno == EINTR);
     close(fd);
-    if (rd < (ssize_t)sizeof(rbuf.rhdr) || rbuf.rhdr.magic != DIJUN_SC_MAGIC ||
+    if (rd < (ssize_t)sizeof(rbuf) || rbuf.rhdr.magic != DIJUN_SC_MAGIC ||
         rbuf.rhdr.msg_type != DIJUN_MSG_RESP || rbuf.rhdr.status != 0 ||
         rbuf.rhdr.payload_len < sizeof(rbuf.body)) {
         return -EPROTO;
@@ -1223,15 +1527,35 @@ static const char *pole_name(int pole) {
     return "unknown";
 }
 
+static void sanitize_json_str(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    size_t o = 0u;
+    for (size_t i = 0u; src && src[i] != '\0' && o + 1u < cap; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch == '"' || ch == '\\') {
+            if (o + 2u >= cap) break;
+            dst[o++] = '\\';
+            dst[o++] = (char)ch;
+        } else if (ch < 0x20u || ch > 0x7Eu) {
+            dst[o++] = ' ';
+        } else {
+            dst[o++] = (char)ch;
+        }
+    }
+    dst[o] = '\0';
+}
+
 static void print_probe(const struct typec_audio_probe_result *r, bool as_json) {
     if (as_json) {
+        char safe_name[128];
+        sanitize_json_str(r->usb_card_name, safe_name, sizeof(safe_name));
         printf("{\"usb_card\":%d,\"usb_pb\":%d,\"usb_cap\":%d,\"usb_name\":\"%s\","
                "\"usb_dac_bp\":%d,\"usb_dac_max_hz\":%u,\"usb_dac_dsd\":%d,"
                "\"fsa_mode\":%d,\"pole\":\"%s\",\"extcon_hp\":%d,\"extcon_mic\":%d,\"h2w\":%d,"
                "\"dp_conn\":%d,\"dp_sink\":%d,\"dp_policy\":\"%s\",\"dp_debounce_ms\":%u,"
                "\"pre_mute\":%u,\"out_route\":%u,\"out_name\":\"%s\",\"in_route\":%u,\"in_name\":\"%s\","
                "\"reason\":\"%s\"}\n",
-               r->usb_card_idx, r->usb_has_playback, r->usb_has_capture, r->usb_card_name,
+               r->usb_card_idx, r->usb_has_playback, r->usb_has_capture, safe_name,
                r->usb_dac_bit_perfect_ready, r->usb_dac_max_rate_hz, r->usb_dac_supports_dsd,
                r->fsa_switch_mode, pole_name(r->pole_standard),
                r->extcon_headphone, r->extcon_microphone, r->h2w_state,
@@ -1261,15 +1585,14 @@ static double router_proc_cpu_ms(void) {
 
 static void router_write_metrics(const char *path, uint64_t loops, double cpu_ms) {
     if (!path || !path[0]) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open_reg_strict_rw(path, O_WRONLY | O_CREAT | O_TRUNC, 0644, false);
     if (fd < 0) return;
     char buf[160];
     int n = snprintf(buf, sizeof(buf),
                      "daemon=dijun_typec_audio_router\nloop_iterations=%llu\ncpu_time_ms=%.3f\n",
                      (unsigned long long)loops, cpu_ms);
-    if (n > 0) {
-        ssize_t w = write(fd, buf, (size_t)n);
-        (void)w;
+    if (n > 0 && (size_t)n < sizeof(buf)) {
+        (void)write_fd_all(fd, buf, (size_t)n);
     }
     close(fd);
 }
@@ -1301,10 +1624,18 @@ static bool drain_router_inotify(int inot_fd, bool *out_dead) {
         size_t off = 0U;
         while (off + sizeof(struct inotify_event) <= (size_t)n) {
             const struct inotify_event *ev = (const struct inotify_event *)(const void *)(ibuf + off);
-            if ((ev->mask & (IN_IGNORED | IN_UNMOUNT)) != 0U && out_dead) {
+            size_t rem = (size_t)n - off - sizeof(struct inotify_event);
+            if (ev->len > rem) {
+                break;
+            }
+            if ((ev->mask & IN_Q_OVERFLOW) != 0U) {
+                hit = true;
+            }
+            if ((ev->mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) != 0U && out_dead) {
                 *out_dead = true;
             }
-            if (ev->len > 0U && is_dp_audio_watched_file(ev->name)) {
+            if (ev->len > 0U && strnlen(ev->name, ev->len) < ev->len &&
+                is_dp_audio_watched_file(ev->name)) {
                 hit = true;
             }
             off += sizeof(struct inotify_event) + ev->len;
@@ -1327,7 +1658,14 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--sysroot") == 0 && i + 1 < argc) sysroot = argv[++i];
         else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
         else if (strcmp(argv[i], "--metrics-out") == 0 && i + 1 < argc) metrics_out = argv[++i];
-        else if (strcmp(argv[i], "--call-mode") == 0 && i + 1 < argc) call_mode = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--call-mode") == 0 && i + 1 < argc) {
+            long cmv = 0l;
+            if (!parse_long_strict(argv[++i], &cmv) || cmv < 0l || cmv > 16l) {
+                fprintf(stderr, "ERR: invalid --call-mode\n");
+                return 2;
+            }
+            call_mode = (uint32_t)cmv;
+        }
         else if (strcmp(argv[i], "--apply-auto") == 0) do_apply = true;
         else if (strcmp(argv[i], "--watch") == 0) { do_watch = true; do_apply = true; }
         else if (strcmp(argv[i], "--probe") == 0) do_apply = false;
@@ -1365,8 +1703,7 @@ int main(int argc, char **argv) {
     {
         char lock_p[PATH_MAX];
         if (join_root(lock_p, sizeof(lock_p), sysroot, DIJUN_TYPEC_ROUTER_LOCK_REL) == 0) {
-            ensure_dir_parents(lock_p);
-            router_lock_fd = open(lock_p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+            router_lock_fd = open_reg_strict_rw(lock_p, O_RDWR | O_CREAT, 0644, true);
             if (router_lock_fd >= 0 && flock(router_lock_fd, LOCK_EX | LOCK_NB) != 0) {
                 close(router_lock_fd);
                 return 0;
@@ -1393,20 +1730,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int inot_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (inot_fd >= 0) {
-        char cdir[PATH_MAX];
-        int wd = -1;
-        if (join_root(cdir, sizeof(cdir), sysroot, DIJUN_DP_AUDIO_CONF_DIR_REL) == 0) {
-            ensure_dir_parents(cdir);
-            (void)mkdir(cdir, 0775);
-            wd = inotify_add_watch(inot_fd, cdir, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE);
-        }
-        if (wd < 0) {
-            close(inot_fd);
-            inot_fd = -1;
-        }
-    }
+    int inot_fd = open_router_inotify(sysroot);
+    static const int k_inot_backoff_ms[7] = { 500, 1000, 2000, 4000, 8000, 16000, 30000 };
+    size_t inot_retry_idx = 0u;
 
     int hs_ev_fd = typec_headset_open_evdev(sysroot);
     int uinput_fd = -1;
@@ -1440,27 +1766,42 @@ int main(int argc, char **argv) {
         if (inot_fd >= 0) {
             inot_idx = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = inot_fd, .events = POLLIN, .revents = 0 };
+            inot_retry_idx = 0u;
         }
         if (hs_ev_fd >= 0) {
             ev_idx = (int)nfds;
             pfds[nfds++] = (struct pollfd){ .fd = hs_ev_fd, .events = POLLIN, .revents = 0 };
         }
 
-        if (nfds == 0) {
-            (void)poll(NULL, 0, db.pending_active ? 250 : 60000);
-            if (!db.pending_active) continue;
-        }
-
-        /* Pure event-driven block (-1) whenever DP debouncer is steady:
-         * ZERO periodic 2000ms I2C transfers during idle standby! */
+        /* Pure event-driven block (-1) whenever DP debouncer is steady and inotify is healthy
+         * (or bounded exponential backoff is exhausted): zero periodic idle wakeups (#10B)! */
         uint64_t start_ms = router_now_ms();
         int timeout_ms = db.pending_active
                              ? typec_dp_debouncer_next_timeout_ms(&db, start_ms, 2000)
                              : -1;
+        bool want_inot_retry = (inot_fd < 0 &&
+                                inot_retry_idx < (sizeof(k_inot_backoff_ms) / sizeof(k_inot_backoff_ms[0])));
+        if (want_inot_retry) {
+            int bms = k_inot_backoff_ms[inot_retry_idx];
+            if (timeout_ms < 0 || bms < timeout_ms) timeout_ms = bms;
+        }
         uint64_t deadline_ms = (timeout_ms > 0) ? (start_ms + (uint64_t)timeout_ms) : 0ull;
 
         bool triggered = false;
         bool need_hw_i2c = false;
+        if (nfds == 0) {
+            int pr0 = poll(NULL, 0, timeout_ms);
+            if (pr0 == 0 && want_inot_retry) {
+                inot_fd = open_router_inotify(sysroot);
+                if (inot_fd >= 0) {
+                    inot_retry_idx = 0u;
+                    triggered = true;
+                } else {
+                    inot_retry_idx++;
+                }
+            }
+            if (!triggered && !db.pending_active) continue;
+        }
         for (;;) {
             if (g_router_stop || nfds == 0) break;
             int wait_ms = timeout_ms;
@@ -1470,7 +1811,20 @@ int main(int argc, char **argv) {
             }
             for (nfds_t j = 0; j < nfds; ++j) pfds[j].revents = 0;
             int pr = poll(pfds, nfds, wait_ms);
-            if (pr <= 0) {
+            if (pr < 0) {
+                if (errno == EINTR && !g_router_stop) continue;
+                break;
+            }
+            if (pr == 0) {
+                if (want_inot_retry) {
+                    inot_fd = open_router_inotify(sysroot);
+                    if (inot_fd >= 0) {
+                        inot_retry_idx = 0u;
+                        triggered = true;
+                    } else {
+                        inot_retry_idx++;
+                    }
+                }
                 break;
             }
             if (ev_idx >= 0 && pfds[ev_idx].revents != 0) {
@@ -1493,7 +1847,11 @@ int main(int argc, char **argv) {
                                 uinput_fd = typec_headset_open_uinput(sysroot);
                             }
                             if (uinput_fd >= 0) {
-                                (void)typec_headset_process_input_event(uinput_fd, iev.type, iev.code, iev.value);
+                                int uirc = typec_headset_process_input_event(uinput_fd, iev.type, iev.code, iev.value);
+                                if (uirc == -EBADF || uirc == -ENODEV) {
+                                    close(uinput_fd);
+                                    uinput_fd = -1;
+                                }
                             }
                         }
                     }
@@ -1505,21 +1863,44 @@ int main(int argc, char **argv) {
                 }
             }
             if (nl_idx >= 0 && pfds[nl_idx].revents != 0) {
-                if ((pfds[nl_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
-                    (pfds[nl_idx].revents & POLLIN) == 0) {
+                if ((pfds[nl_idx].revents & (POLLHUP | POLLNVAL)) != 0) {
                     close(nl);
                     nl = -1;
                     break;
+                }
+                if ((pfds[nl_idx].revents & POLLERR) != 0) {
+                    int so_err = 0;
+                    socklen_t so_len = sizeof(so_err);
+                    if (getsockopt(nl, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 &&
+                        (so_err == ENOBUFS || so_err == 0 || so_err == EAGAIN)) {
+                        if (so_err == ENOBUFS) {
+                            triggered = true;
+                            need_hw_i2c = true;
+                        }
+                    } else if ((pfds[nl_idx].revents & POLLIN) == 0) {
+                        close(nl);
+                        nl = -1;
+                        break;
+                    }
                 }
                 for (;;) {
                     ssize_t n = recv(nl, ubuf, sizeof(ubuf) - 1, 0);
                     if (n < 0) {
                         if (errno == EINTR) continue;
+                        if (errno == ENOBUFS) {
+                            triggered = true;
+                            need_hw_i2c = true;
+                            continue;
+                        }
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                            close(nl);
+                            nl = -1;
+                        }
                         break;
                     }
                     if (n == 0) break;
                     ubuf[n] = '\0';
-                    if (hs_ev_fd < 0 && strstr(ubuf, "SUBSYSTEM=input") != NULL) {
+                    if (hs_ev_fd < 0 && typec_audio_uevent_is_input(ubuf, (size_t)n)) {
                         hs_ev_fd = typec_headset_open_evdev(sysroot);
                     }
                     if (typec_audio_uevent_is_relevant(ubuf, (size_t)n)) {
@@ -1540,10 +1921,14 @@ int main(int argc, char **argv) {
                 if (dead) {
                     close(inot_fd);
                     inot_fd = -1;
+                    inot_retry_idx = 0u;
                     break;
                 }
             }
-            if (triggered || (ev_idx >= 0 && hs_ev_fd < 0)) break;
+            if (triggered || (nl_idx >= 0 && nl < 0) ||
+                (ev_idx >= 0 && hs_ev_fd < 0) || (ev_idx < 0 && hs_ev_fd >= 0)) {
+                break;
+            }
         }
 
         uint64_t now_ms = router_now_ms();
@@ -1565,7 +1950,8 @@ int main(int argc, char **argv) {
                 bool dp_changed = typec_dp_debouncer_update(&db, raw_dp, now_ms, cur.dp_hpd_debounce_ms, &eff_dp);
                 select_hardware_route(&cur, eff_dp);
                 if (dp_changed || cur.selected_out_route != last_out ||
-                    cur.selected_in_route != last_in || cur.dp_policy != last_pol) {
+                    cur.selected_in_route != last_in || cur.usb_card_idx != last_usb_card ||
+                    cur.dp_policy != last_pol) {
                     if (apply_arbitrated_route(sock_path, call_mode, &cur) == 0) {
                         uint32_t prev_out = last_out;
                         uint32_t prev_in  = last_in;

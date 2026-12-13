@@ -40,6 +40,8 @@
 #include "mock_state.h"
 #include "uapi/dijun_drm_uapi.h"
 
+extern "C" void dijun_vdi_ltpo_phaseb_tick_for_test(void);
+
 using namespace OHOS::HDI::Display::Composer;
 
 extern "C" uint32_t dijun_vdi_get_vsync_einval_count_for_test(void);
@@ -354,9 +356,14 @@ int RunHwVsyncPhase(void)
                   g_mock.backlight_writes_while_panel_off == 0,
                   "HWTE offscreen SetDisplayBacklight(>0) suppressed without panel sysfs write");
     check_verbose(SetDisplayPowerStatus(0, V1_0::POWER_STATUS_ON) == 0 &&
-                  g_mock.backlight_hw > 0u && g_mock.backlight_writes == blWritesWhileOff + 1 &&
+                  g_mock.backlight_hw == 0u && g_mock.backlight_writes == blWritesWhileOff &&
                   g_mock.backlight_writes_while_panel_off == 0,
-                  "HWTE subsequent POWER_STATUS_ON restores pending backlight");
+                  "HWTE subsequent POWER_STATUS_ON defers pending backlight behind wake_bl_gate");
+    mock_set_now_ms(dijun_sys_now_ms() + 130);
+    dijun_vdi_ltpo_phaseb_tick_for_test();
+    check_verbose(g_mock.backlight_hw > 0u && g_mock.backlight_writes == blWritesWhileOff + 1 &&
+                  g_mock.backlight_writes_while_panel_off == 0,
+                  "HWTE wake_bl_gate timeout restores pending backlight");
     check_verbose(SetDisplayPowerStatus(0, V1_0::POWER_STATUS_OFF) == 0 &&
                   g_mock.backlight_hw == 0u && g_mock.backlight_writes_while_panel_off == 0,
                   "HWTE re-OFF enforces BRI=0 without post-commit panel-off write");

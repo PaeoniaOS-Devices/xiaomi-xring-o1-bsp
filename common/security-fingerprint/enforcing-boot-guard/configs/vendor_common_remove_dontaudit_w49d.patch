@@ -1,0 +1,64 @@
+--- a/etc/selinux/vendor_common.cil
++++ b/etc/selinux/vendor_common.cil
+@@ -7687,11 +7687,9 @@
+ (allow telephony_sa_40 hiviewdfx_profiler_param_40 (file (read)))
+ 
+ ;; --- [4] Verified Wave 3.4 & 3.5 Noise & Probing Suppress (dontaudit) ---
+-(dontaudit appspawn_40 unlabeled_40 (dir (mounton search)))
+ (dontaudit com_huawei_hmos_camera_hap_40 dev_at_file_40 (chr_file (ioctl)))
+ (dontaudit contacts_hap_40 dev_at_file_40 (chr_file (ioctl)))
+ (dontaudit dcm_service_40 dev_at_file_40 (chr_file (ioctl)))
+-(dontaudit distributeddata_40 unlabeled_40 (dir (search)))
+ (dontaudit hianalytics_40 trusted_ring_service_40 (binder (call)))
+ (dontaudit hidumper_service_40 dijun_bt_bridge (dir (getattr open read search)))
+ (dontaudit hidumper_service_40 dijun_gnss_bridge (dir (getattr search)))
+@@ -7705,7 +7703,6 @@
+ (dontaudit hiview_40 sysfs_sched_gov (file (getattr)))
+ (dontaudit isolated_render_40 hiview_40 (unix_dgram_socket (sendto)))
+ (dontaudit isolated_render_40 isolated_render_40 (unix_dgram_socket (setopt)))
+-(dontaudit isolated_render_40 unlabeled_40 (dir (search)))
+ (dontaudit kernel_40 dijun_sidecar_data_file (dir (search)))
+ (dontaudit kernel_40 dijun_sidecar_data_file (file (getattr open read)))
+ (dontaudit kernel_40 faultloggerd_40 (dir (getattr search)))
+@@ -7723,11 +7720,7 @@
+ (dontaudit normal_hap_40 dev_at_file_40 (chr_file (ioctl)))
+ (dontaudit normal_hap_40 normal_hap_40 (unix_dgram_socket (ioctl)))
+ (dontaudit normal_hap_40 proc_stat_file_40 (file (getattr open read)))
+-(dontaudit normal_hap_40 unlabeled_40 (dir (search)))
+-(dontaudit normal_hap_40 unlabeled_40 (file (getattr open read)))
+ (dontaudit photos_hap_40 dev_at_file_40 (chr_file (ioctl)))
+-(dontaudit photos_hap_40 unlabeled_40 (dir (search)))
+-(dontaudit photos_hap_40 unlabeled_40 (file (read)))
+ (dontaudit power_host_40 power_host_40 (capability (dac_read_search)))
+ (dontaudit sceneboard_hap_40 kernel_40 (fd (use)))
+ (dontaudit security_guard_40 data_service_el1_file_40 (file (ioctl)))
+@@ -7839,12 +7832,8 @@
+ (dontaudit hiview_40 dijun_sidecar_ril (dir (getattr)))
+ (dontaudit hiview_40 dijun_sidecar_thermal (dir (getattr)))
+ (dontaudit hiview_40 dijun_xring_thermd (dir (getattr)))
+-(dontaudit kernel_40 unlabeled_40 (chr_file (open read)))
+-(dontaudit kernel_40 unlabeled_40 (lnk_file (read)))
+-(dontaudit normal_hap_40 unlabeled_40 (file (execute map)))
+ (dontaudit powermgr_40 dev_at_file_40 (chr_file (ioctl)))
+ (dontaudit settings_hap_40 hdcd_40 (unix_stream_socket (connectto)))
+-(dontaudit system_basic_hap_40 unlabeled_40 (dir (search)))
+ 
+ ;; ============================================================================
+ ;; Wave 4.0 Vendor SELinux CIL Delta (R2/W39/W40/W41 Domain & AVC Closure)
+@@ -8189,7 +8178,6 @@
+ 
+ ;; --- [3] Verified Noise Suppression (dontaudit) ---
+ (dontaudit camera_service_40 dev_at_file_40 (chr_file (ioctl)))
+-(dontaudit hianalytics_40 unlabeled_40 (dir (search)))
+ (dontaudit hidumper_service_40 dijun_agentd (dir (getattr)))
+ (dontaudit hidumper_service_40 dijun_als_backtap_daemon (dir (getattr)))
+ (dontaudit hidumper_service_40 dijun_anco_freezer_daemon (dir (getattr)))
+@@ -8226,8 +8214,6 @@
+ (dontaudit hiview_40 dijun_xring_perf_daemon (dir (getattr)))
+ (dontaudit hiview_40 dijun_xring_thermd (dir (getattr)))
+ (dontaudit normal_hap_40 isolated_render_40 (file (open read)))
+-(dontaudit normal_hap_40 unlabeled_40 (dir (getattr open read)))
+-(dontaudit normal_hap_40 unlabeled_40 (file (execute map)))
+ (dontaudit powermgr_40 dev_at_file_40 (chr_file (ioctl)))
+ 
+ ;; ============================================================================

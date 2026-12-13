@@ -138,6 +138,10 @@ enum dijun_fp_screen_cmd_id {
 #define DIJUN_FP_TIP_OHOS_FINGER_DOWN         6
 #define DIJUN_FP_TIP_OHOS_FINGER_UP           7
 #define DIJUN_FP_TIP_OHOS_SINGLE_PRESS_RESULT 10001
+#define DIJUN_FP_TIP_OHOS_SAME_FINGER_AREA    10002
+#define DIJUN_FP_TIP_OHOS_ALREADY_ENROLLED    10003
+#define DIJUN_FP_TIP_OHOS_TOO_WET             10004
+#define DIJUN_FP_TIP_OHOS_ENROLL_PROGRESS     10005 /* 0x2715: a11y %, enroll vibrator, RefreshActivity */
 #define DIJUN_FP_ACQ_RES_SUCCESS              0u
 #define DIJUN_FP_ACQ_RES_FAIL                 1u
 #define DIJUN_FP_ACQ_RES_LOCKED               9u
@@ -180,6 +184,19 @@ enum dijun_fp_screen_cmd_id {
 #define OS4_FP_CB_TX_AUTH_ID_INVALIDATED   14u
 #define OS4_FP_CB_TX_SESSION_CLOSED        15u
 
+/* Verified OS4.0.5.0 vendor.xiaomi.hardware.fingerprintextension-V1-ndk.so (0x4bcc) &
+ * mfp-daemon FodEngineCore::checkFodTouchStatus (0x1cc78):
+ *   extCmd(cmd=1, param=1/0) -> active biometric FP session flag ([+0xd5])
+ *   extCmd(cmd=2, param=0)   -> gxzwAnim status ([+0xd4], 0 = ready for ultrasonic capture)
+ *   extCmd(cmd=4, param=3/1) -> powermode ([+0xd8], (1 << mode) & 0x2a != 0 -> 3=ON, 1=AOD)
+ */
+#define OS4_XMFX_AIDL_DESC                 "vendor.xiaomi.hardware.fingerprintextension.IXiaomiFingerprint"
+#define OS4_XMFX_AIDL_INSTANCE             "vendor.xiaomi.hardware.fingerprintextension.IXiaomiFingerprint/default"
+#define OS4_XMFX_TX_EXT_CMD                1u
+#define OS4_XMFX_CMD_FOD_ACTIVE_FP         1
+#define OS4_XMFX_CMD_GXZW_ANIM             2
+#define OS4_XMFX_CMD_POWER_MODE            4
+
 /* Verified mi_fp.ko ioctl magic and netlink protocol */
 #define DIJUN_MI_FP_NETLINK_PROTO      29
 #define DIJUN_MI_FP_IOC_MAGIC          'g'
@@ -206,8 +223,13 @@ enum dijun_fp_screen_cmd_id {
 /* Dual-mode screen-off blind unlock / power-save configuration */
 #define DIJUN_FP_MODE_CONF_DEFAULT       "/data/vendor/dijun/fp_mode.conf"
 #define DIJUN_FP_BAT_CAPACITY_DEFAULT    "/sys/class/power_supply/battery/capacity"
-#define DIJUN_FP_LOW_BAT_CUTOFF_PCT      15
-#define DIJUN_FP_HAPTIC_DEFAULT_MS       12
+#define DIJUN_FP_LOW_BAT_CUTOFF_PCT           15
+#define DIJUN_FP_HAPTIC_DEFAULT_MS            12
+#define DIJUN_FP_HAPTIC_ON_ENROLL_DEFAULT     0
+#define DIJUN_FP_FINGERDOWN_DELAY_DEFAULT_MS  20
+#define DIJUN_FP_FINGERDOWN_DELAY_MAX_MS      200
+#define DIJUN_FP_ENROLL_ACTIVE_FILE_NAME      "fp_enroll_active"
+#define DIJUN_FP_ENROLL_ACTIVE_TIMEOUT_MS     120000ULL
 
 #ifndef DIJUN_FP_SENSOR_INFO_JSON
 #define DIJUN_FP_SENSOR_INFO_JSON \
@@ -314,6 +336,9 @@ struct dijun_fp_touch_resp {
     uint32_t wheel_trigger_count;
     uint32_t active_op_completed;
 } __attribute__((packed));
+
+#define DIJUN_FP_FW_FLAG_ACTIVE_OP   (1U << 16)
+#define DIJUN_FP_FW_FLAG_ENROLL_OP   (1U << 17)
 
 struct dijun_fp_hw_status_resp {
     uint32_t mfp_aidl_ready;       /* Bitmask: bit0=mfp-daemon AIDL V4, bit1=goodix_us HMI */

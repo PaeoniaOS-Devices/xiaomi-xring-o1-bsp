@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
- * dijun_stage1_main.c - Entrypoint for `init_boot_b.img` `/init`
+ * dijun_stage1_main.c - Dual-slot (_a/_b) Entrypoint for `init_boot` `/init`
  *
  * Architectural Guarantee:
  *   1. Uses isolated `/stage1_dev` tmpfs (`0755`) so rootfs `/dev` & `/dev/kmsg`
- *      remain 100% clean for `hmos-probe` and `_a` `/system/bin/init`.
- *   2. Synthesizes `/stage1_dev/input/event*` & loads 15-module UFS + `dijun_wdt_pm_guard`
- *      closure, then calls `rec_populate_block_by_name("/sys/class/block", "/stage1_dev",
- *      "/stage1_dev/block/by-name")` BEFORE reading `misc` & `recovery_b`!
+ *      remain 100% clean for `hmos-probe` and stock `/system/bin/init`.
+ *   2. Synthesizes `/stage1_dev/input/event*` & loads 20-module UFS + Clock (xr-clk) +
+ *      `dijun_wdt_pm_guard` closure, then calls `rec_populate_block_by_name("/sys/class/block", "/stage1_dev",
+ *      "/stage1_dev/block/by-name")` BEFORE reading `misc` & `recovery_<slot>`!
  */
 #define _GNU_SOURCE
 #include "xring_platform.h"
@@ -39,15 +39,6 @@ static void kmsg_log(const char *dev_dir, const char *msg) {
         (void)wr;
     }
     close(fd);
-}
-
-static void read_proc_text(const char *path, char *out, size_t cap) {
-    out[0] = '\0';
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    ssize_t n = read(fd, out, cap - 1U);
-    close(fd);
-    if (n > 0) out[n] = '\0';
 }
 
 static int poll_volumeup_500ms(const char *input_dir) {
@@ -120,31 +111,45 @@ int main(int argc, char **argv, char **envp) {
     (void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     (void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
 
-    char cmdline[4096], bootconfig[8192];
-    read_proc_text("/proc/cmdline", cmdline, sizeof(cmdline));
-    read_proc_text("/proc/bootconfig", bootconfig, sizeof(bootconfig));
-
-    stage1_slot_t slot = stage1_detect_active_slot(cmdline, bootconfig);
-    if (slot == STAGE1_SLOT_A) {
-        /* Non-destructive _a stock passthrough: leave /dev untouched */
-        (void)umount2("/sys", MNT_DETACH);
-        (void)umount2("/proc", MNT_DETACH);
-        char *stock_argv[] = { "/system/bin/init", "first_stage", NULL };
-        execve("/system/bin/init", stock_argv, envp);
-        char *stock_alt[] = { "/init.stock", NULL };
-        execve("/init.stock", stock_alt, envp);
-        hold_watchdog_forever("/dev", "slot_a fallback init missing");
+    /* Full Linux XBC_DATA_MAX (32 KiB) + bootloader comment tail in .bss (zero stack pressure) */
+    static char cmdline[STAGE1_CMDLINE_BUF_CAP];
+    static char bootconfig[STAGE1_BOOTCONFIG_BUF_CAP];
+    int cl_truncated = 0;
+    int bc_truncated = 0;
+    (void)stage1_read_proc_text("/proc/cmdline", cmdline, sizeof(cmdline), NULL, &cl_truncated);
+    (void)stage1_read_proc_text("/proc/bootconfig", bootconfig, sizeof(bootconfig), NULL, &bc_truncated);
+    if (bc_truncated) {
+        /* Trim partial trailing line so slot parsing never inspects a half-cut token */
+        stage1_trim_truncated_bootconfig(bootconfig);
     }
+    const char *route_cmdline = cl_truncated ? "" : cmdline;
 
-    /* Bug-Hunt #10 & /lib/modules cnt==1 contract:
-     * When vendor_boot `/dijun-compat-v1/hmos-probe` is present on Slot B, ALWAYS
+    char slot_suffix[4] = "_b";
+    int slot_fallback_warn = 0;
+    stage1_slot_t slot = stage1_resolve_slot_suffix(route_cmdline, bootconfig,
+                                                    slot_suffix, &slot_fallback_warn);
+
+    /* Bug-Hunt & /lib/modules cnt==1 contract:
+     * When vendor_boot `/dijun-compat-v1/hmos-probe` is present on EITHER Slot A or Slot B,
      * hand off immediately with ZERO preloaded .ko modules (including on
      * `fastboot reboot recovery` / `bootmode=recovery` / `force_normal_boot=0`)!
      * `hmos-probe` carries the full 147-module UFS+clock+reset+regulator closure,
-     * brings `/dev/block/by-name/recovery_b` online in <0.9s, and pivots straight
-     * into `UniOHOS Recovery` without poisoning `g_acml_loaded == 23`. */
+     * resolves `<part><slot_suffix>` dynamically, and pivots straight into
+     * `UniOHOS Recovery` without poisoning `g_acml_loaded == 23`. */
     int has_hmos_probe = (access("/dijun-compat-v1/hmos-probe", X_OK) == 0);
-    if (slot == STAGE1_SLOT_B && has_hmos_probe) {
+    if ((slot == STAGE1_SLOT_A || slot == STAGE1_SLOT_B) && has_hmos_probe) {
+        if (slot_fallback_warn) {
+            if (access("/dev/kmsg", W_OK) == 0) {
+                kmsg_log("/dev", "WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
+            } else {
+                (void)mkdir(STAGE1_PRIV_DEV, 0755);
+                if (mount("tmpfs", STAGE1_PRIV_DEV, "tmpfs", MS_NOSUID, "size=4M,mode=0755") == 0) {
+                    (void)xring_populate_sysfs_dev_nodes("/sys", STAGE1_PRIV_DEV);
+                    kmsg_log(STAGE1_PRIV_DEV, "WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
+                    (void)umount2(STAGE1_PRIV_DEV, MNT_DETACH);
+                }
+            }
+        }
         (void)umount2("/sys", MNT_DETACH);
         (void)umount2("/proc", MNT_DETACH);
         char *hargv[] = { "/dijun-compat-v1/hmos-probe", NULL };
@@ -158,10 +163,13 @@ int main(int argc, char **argv, char **envp) {
     (void)xring_populate_sysfs_dev_nodes("/sys", STAGE1_PRIV_DEV);
 
     if (slot == STAGE1_SLOT_UNKNOWN) {
-        hold_watchdog_forever(STAGE1_PRIV_DEV, "FAIL_CLOSED: unknown slot_suffix");
+        hold_watchdog_forever(STAGE1_PRIV_DEV, "FAIL_CLOSED: conflicting cmdline/bootconfig slot_suffix");
+    }
+    if (slot_fallback_warn) {
+        kmsg_log(STAGE1_PRIV_DEV, "WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
     }
 
-    /* Load 15-module UFS + Watchdog PM Guard closure from isolated /stage1_modules */
+    /* Load 20-module UFS + Clock (xr-clk) + Watchdog PM Guard closure from isolated /stage1_modules */
     uint32_t kmods_loaded = 0;
     (void)xring_load_stage1_ufs_wdt_modules("/stage1_modules", "/proc/bootconfig", &kmods_loaded);
     (void)xring_populate_sysfs_dev_nodes("/sys", STAGE1_PRIV_DEV);
@@ -169,28 +177,51 @@ int main(int argc, char **argv, char **envp) {
     int wdt_fd = -1;
     xring_pet_watchdog(&wdt_fd, STAGE1_PRIV_DEV);
 
-    /* Populate `/stage1_dev/block/by-name/{misc,recovery_b,...}` from `/sys/class/block` */
+    /* Populate `/stage1_dev/block/by-name/{misc,recovery_<slot>,...}` from `/sys/class/block` */
     (void)wait_for_ufs_by_name(STAGE1_PRIV_DEV, STAGE1_PRIV_DEV "/block/by-name", &wdt_fd);
 
     int volup = poll_volumeup_500ms(STAGE1_PRIV_DEV "/input");
     xring_pet_watchdog(&wdt_fd, STAGE1_PRIV_DEV);
 
+    int has_rec_bin = (access("/sbin/dijun-recovery", X_OK) == 0) ? 1 : 0;
+    if (cl_truncated) {
+        kmsg_log(STAGE1_PRIV_DEV, "WARN: /proc/cmdline truncated, ignoring cmdline routing flags");
+    }
+    if (bc_truncated) {
+        /* Fail-closed: never infer missing force_normal_boot="1" or trust pre-cut
+         * bootconfig charger/recovery flags when trailing overrides may be truncated. */
+        kmsg_log(STAGE1_PRIV_DEV, "WARN: /proc/bootconfig truncated, disabling bootconfig routing and implicit recovery");
+    }
     stage1_route_plan_t plan;
-    (void)stage1_decide_route_v22(STAGE1_PRIV_DEV "/block/by-name/misc",
-                                  volup, cmdline, bootconfig, &plan);
+    int route_rc = stage1_decide_route_full(STAGE1_PRIV_DEV "/block/by-name/misc",
+                                            volup, route_cmdline, bootconfig,
+                                            has_rec_bin, bc_truncated, &plan);
     kmsg_log(STAGE1_PRIV_DEV, plan.reason);
+    if (route_rc != 0 || plan.route == STAGE1_ROUTE_FAIL_CLOSED_HOLD) {
+        hold_watchdog_forever(STAGE1_PRIV_DEV,
+                              plan.reason[0] ? plan.reason : "FAIL_CLOSED: stage1 route decision hold");
+    }
 
     if (plan.route == STAGE1_ROUTE_RECOVERY_UI ||
         plan.route == STAGE1_ROUTE_RECOVERY_AUTO_OTA ||
         plan.route == STAGE1_ROUTE_FASTBOOTD ||
-        plan.route == STAGE1_ROUTE_RECOVERY_WIPE_DATA) {
+        plan.route == STAGE1_ROUTE_RECOVERY_WIPE_DATA ||
+        plan.route == STAGE1_ROUTE_CHARGER_UI) {
         (void)mkdir("/newroot_rec", 0755);
         (void)chmod("/newroot_rec", 0755);
         (void)mount("tmpfs", "/newroot_rec", "tmpfs", 0, "size=256M,mode=0755");
 
+        char rec_part[32] = "recovery_b";
+        char rec_dev[160];
+        if (stage1_format_slot_partition("recovery", plan.slot_suffix,
+                                         rec_part, sizeof(rec_part)) != 0) {
+            snprintf(rec_part, sizeof(rec_part), "recovery_b");
+        }
+        snprintf(rec_dev, sizeof(rec_dev), STAGE1_PRIV_DEV "/block/by-name/%s", rec_part);
+
         char err[128] = "";
         (void)stage1_prepare_recovery_or_fallback(
-            STAGE1_PRIV_DEV "/block/by-name/recovery_b",
+            rec_dev,
             "/newroot_rec", &plan, err, sizeof(err));
 
         if (plan.route != STAGE1_ROUTE_HMOS_MAIN) {
@@ -203,8 +234,15 @@ int main(int argc, char **argv, char **envp) {
             if (chdir("/newroot_rec") == 0 &&
                 mount("/newroot_rec", "/", NULL, MS_MOVE, NULL) == 0 &&
                 chroot(".") == 0 && chdir("/") == 0) {
-                char *rec_argv[] = { "/init", NULL };
-                execve("/init", rec_argv, envp);
+                if (plan.route == STAGE1_ROUTE_CHARGER_UI) {
+                    char *chg_argv[] = { "/sbin/dijun-recovery", "--mode=charger", NULL };
+                    execve("/sbin/dijun-recovery", chg_argv, envp);
+                    char *alt_chg[] = { "/init", "--mode=charger", NULL };
+                    execve("/init", alt_chg, envp);
+                } else {
+                    char *rec_argv[] = { "/init", NULL };
+                    execve("/init", rec_argv, envp);
+                }
             }
             kmsg_log("/dev", "recovery execve failed, falling back to HarmonyOS main");
         } else {
@@ -228,6 +266,13 @@ int main(int argc, char **argv, char **envp) {
             char *hargv[] = { (char *)kHmosEntries[i], NULL };
             execve(kHmosEntries[i], hargv, envp);
         }
+    }
+    if (slot == STAGE1_SLOT_A) {
+        /* Optional fallback when running on stock Android _a without hmos-probe */
+        char *stock_argv[] = { "/system/bin/init", "first_stage", NULL };
+        execve("/system/bin/init", stock_argv, envp);
+        char *stock_alt[] = { "/init.stock", NULL };
+        execve("/init.stock", stock_alt, envp);
     }
 
     hold_watchdog_forever("/dev", "FATAL: no stage2 entry found, holding watchdog");

@@ -1,0 +1,3 @@
+# Track 5 NFC Vendor Default-On Parameter Fragment (target: /vendor/etc/param/nfc_dijun_w49d_t3.para)
+const.nfc.nfc_default_on="true"
+const.nfc.support_connected_tag="true"

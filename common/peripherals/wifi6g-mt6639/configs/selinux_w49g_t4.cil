@@ -1,0 +1,9 @@
+; SPDX-License-Identifier: Apache-2.0
+;; Track 4 (w49g-t4-wifi6g-ap) Incremental SELinux CIL Rules
+;; Closes hostapd_host / wpa_host -> wifi_manager_service ctrl_interface unix_dgram_socket
+;; event delivery (AP-ENABLED, AP-STA-CONNECTED, CTRL-EVENT-CONNECTED) under Enforcing=1.
+;; Strictly zero dac_override, zero permissive domains, zero neverallow violations.
+
+(allow wifi_host wifi_manager_service (unix_dgram_socket (sendto)))
+(allow wifi_host data_service_el1_file (lnk_file (read getattr)))
+(allow wifi_manager_service data_service_el1_file (lnk_file (read getattr create unlink)))

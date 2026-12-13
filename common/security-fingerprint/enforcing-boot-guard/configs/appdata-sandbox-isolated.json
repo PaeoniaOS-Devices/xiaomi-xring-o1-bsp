@@ -1,0 +1,259 @@
+{
+    "create-only-on-daemon": [
+        {
+            "path": []
+        }
+    ],
+    "common": [
+        {
+            "top-sandbox-switch": "ON",
+            "app-base": [
+                {
+                    "sandbox-root": "/mnt/sandbox/<PackageName>",
+                    "sandbox-ns-flags": [
+                        "net"
+                    ],
+                    "mount-paths": [
+                        {
+                            "src-path": "/data/service/el1/<currentUserId>/for-all-app/fonts",
+                            "sandbox-path": "/data/service/el1/public/for-all-app/fonts",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/dev",
+                            "sandbox-path": "/dev",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/proc",
+                            "sandbox-path": "/proc",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/sys",
+                            "sandbox-path": "/sys",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/fonts",
+                            "sandbox-path": "/system/fonts",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/etc",
+                            "sandbox-path": "/system/etc",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/etc/hosts",
+                            "sandbox-path": "/data/service/el1/public/hosts_user/hosts",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/bin",
+                            "sandbox-path": "/system/bin",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/lib",
+                            "sandbox-path": "/system/lib",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/lib64",
+                            "sandbox-path": "/system/lib64",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/data/app/el1/bundle/public/<PackageName>",
+                            "sandbox-path": "/data/storage/el1/bundle",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/sys_prod",
+                            "sandbox-path": "/sys_prod",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/vendor/etc",
+                            "sandbox-path": "/vendor/etc",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/vendor/lib64",
+                            "sandbox-path": "/vendor/lib64",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/chip_prod/lib64/passthrough",
+                            "sandbox-path": "/chip_prod/lib64/passthrough",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/app/ArkWebCore",
+                            "sandbox-path": "/system/app/ArkWebCore",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/app/ArkWebCoreLegacy",
+                            "sandbox-path": "/system/app/ArkWebCoreLegacy",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/system/app/NWeb",
+                            "sandbox-path": "/system/app/NWeb",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        },
+                        {
+                            "src-path": "/module_update/ArkWebCore",
+                            "sandbox-path": "/module_update/ArkWebCore",
+                            "sandbox-flags": [
+                                "bind",
+                                "rec"
+                            ],
+                            "check-action-status": "false"
+                        }
+                    ],
+                    "symbol-links": [
+                        {
+                            "target-name": "/system/etc",
+                            "link-name": "/etc",
+                            "check-action-status": "false"
+                        },
+                        {
+                            "target-name": "/system/bin",
+                            "link-name": "/bin",
+                            "check-action-status": "false"
+                        },
+                        {
+                            "target-name": "/system/lib",
+                            "link-name": "/lib",
+                            "check-action-status": "false"
+                        },
+                        {
+                            "target-name": "/system/lib64",
+                            "link-name": "/lib64",
+                            "check-action-status": "false"
+                        },
+                        {
+                            "target-name": "/system/app/ArkWebCoreLegacy/ArkWebCoreLegacy.hap",
+                            "link-name": "/system/app/com.ohos.nweb/NWeb.hap",
+                            "check-action-status": "false"
+                        },
+                        {
+                            "target-name": "/system/app/ArkWebCoreLegacy/ArkWebCoreLegacy.hap",
+                            "link-name": "/system/app/NWeb/NWeb.hap",
+                            "check-action-status": "false"
+                        }
+                    ],
+                    "flags-point": []
+                }
+            ],
+            "app-resources": [
+                {
+                    "sandbox-root": "/mnt/sandbox/<PackageName>",
+                    "mount-paths": [],
+                    "flags-point": [],
+                    "symbol-links": []
+                }
+            ],
+            "create-on-daemon": [
+                {
+                    "sandbox-root": "/mnt/sandbox/<currentUserId>/<PackageName>",
+                    "mount-paths": [],
+                    "flags-point": [],
+                    "symbol-links": []
+                }
+            ],
+            "app-nocheck": [
+                {
+                    "sandbox-root": "/mnt/sandbox/<currentUserId>/<PackageName>",
+                    "mount-paths": [],
+                    "flags-point": [],
+                    "symbol-links": []
+                }
+            ]
+        }
+    ],
+    "individual": [
+        {}
+    ],
+    "permission": [
+        {}
+    ],
+    "debug": [
+        {}
+    ]
+}

@@ -1,0 +1,7 @@
+{
+  global:
+    driverDesc;
+    __cfi_check;
+  local:
+    *;
+};

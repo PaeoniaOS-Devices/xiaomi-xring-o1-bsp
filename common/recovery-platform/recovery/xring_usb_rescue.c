@@ -15,11 +15,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__has_include)
+#if __has_include(<linux/usb/functionfs.h>)
+#include <linux/usb/functionfs.h>
+#endif
+#endif
 
 #ifndef F_SETPIPE_SZ
 #define F_SETPIPE_SZ 1031
@@ -27,6 +36,32 @@
 #ifndef F_GETPIPE_SZ
 #define F_GETPIPE_SZ 1032
 #endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+#define XRING_FB_RX_DEFAULT_TIMEOUT_MS 30000U
+#define XRING_FB_RX_MAX_CMD_BYTES      127U
+
+enum {
+    XRING_FB_RX_MSG_CMD        = 1U,
+    XRING_FB_RX_MSG_DATA       = 2U,
+    XRING_FB_RX_MSG_OVERFLOW   = 3U,
+    XRING_FB_RX_MSG_DISCONNECT = 4U
+};
+
+typedef struct {
+    uint64_t expect_bytes; /* 0 = arm 1 command packet; >0 = receive exact payload bytes */
+    uint32_t max_packet;   /* 1024 / 512 / 64 / 8, or 0 = auto-detect */
+    uint32_t flags;
+} xring_fb_rx_req_t;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t len;
+} xring_fb_rx_hdr_t;
+
+static int read_small_text_file(const char *path, char *buf, size_t cap);
 
 static uint64_t usb_monotonic_ms(void) {
     struct timespec ts = { 0, 0 };
@@ -110,11 +145,25 @@ static void stop_acm_supervisor(xring_usb_ctrl_t *usb) {
     }
 }
 
+static void reset_fb_rx_parser_state(xring_usb_ctrl_t *usb) {
+    if (!usb) return;
+    usb->fb_rx_hdr_got = 0U;
+    usb->fb_rx_msg_kind = 0U;
+    usb->fb_rx_msg_rem = 0U;
+    usb->fb_rx_cmd_got = 0U;
+    usb->fb_rx_cmd_overflow = 0;
+    usb->fb_rx_cmd_buf[0] = '\0';
+}
+
 static void stop_ffs_rx_pump(xring_usb_ctrl_t *usb) {
     if (!usb) return;
+    if (usb->ffs_rx_ctl_w >= 0) {
+        close(usb->ffs_rx_ctl_w);
+        usb->ffs_rx_ctl_w = -1;
+    }
     if (usb->ffs_rx_pid > 0) {
         (void)kill(usb->ffs_rx_pid, SIGKILL);
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < 40; ++r) {
             if (waitpid(usb->ffs_rx_pid, NULL, WNOHANG) == usb->ffs_rx_pid) break;
             struct timespec ts = { 0, 5 * 1000 * 1000L };
             nanosleep(&ts, NULL);
@@ -125,6 +174,459 @@ static void stop_ffs_rx_pump(xring_usb_ctrl_t *usb) {
         close(usb->ffs_rx_pipe_r);
         usb->ffs_rx_pipe_r = -1;
     }
+    usb->fb_rx_framed = 0;
+    reset_fb_rx_parser_state(usb);
+}
+
+void xring_usb_stop_ffs_rx_pump(xring_usb_ctrl_t *usb) {
+    stop_ffs_rx_pump(usb);
+}
+
+size_t xring_usb_calc_rx_read_len(size_t remaining, size_t chunk_cap, uint32_t max_packet) {
+    if (remaining == 0U || chunk_cap == 0U) return 0U;
+    size_t mp = (size_t)max_packet;
+    if (mp > 1U && chunk_cap >= mp) {
+        chunk_cap = (chunk_cap / mp) * mp;
+    }
+    if (remaining >= chunk_cap) {
+        return chunk_cap;
+    }
+    /* Round up only to active wMaxPacketSize so DWC3 OUT requests stay aligned without
+     * ever waiting for a missing ZLP when remaining is already a multiple of max_packet. */
+    if (mp > 1U) {
+        size_t mod = remaining % mp;
+        if (mod != 0U) {
+            size_t up = remaining + (mp - mod);
+            if (up <= chunk_cap) return up;
+        }
+    }
+    return remaining;
+}
+
+uint32_t xring_usb_detect_ep_maxpacket(int ep_fd, const char *sys_root) {
+#ifdef FUNCTIONFS_ENDPOINT_DESC
+    if (ep_fd >= 0) {
+        struct usb_endpoint_descriptor ep_desc;
+        memset(&ep_desc, 0, sizeof(ep_desc));
+        if (ioctl(ep_fd, FUNCTIONFS_ENDPOINT_DESC, &ep_desc) == 0) {
+            uint8_t b[2];
+            memcpy(b, &ep_desc.wMaxPacketSize, 2U);
+            uint16_t raw_mps = (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8));
+            uint32_t mps = (uint32_t)(raw_mps & 0x07FFU);
+            if (mps == 1024U || mps == 512U || mps == 64U || mps == 8U) {
+                return mps;
+            }
+        }
+    }
+#else
+    (void)ep_fd;
+#endif
+    if (sys_root && sys_root[0]) {
+        char sp_path[384], sp_val[64];
+        snprintf(sp_path, sizeof(sp_path), "%s/class/udc/%s/current_speed",
+                 sys_root, XRING_UDC_NAME);
+        if (read_small_text_file(sp_path, sp_val, sizeof(sp_val)) > 0) {
+            if (strncmp(sp_val, "super-speed", 11U) == 0) return 1024U;
+            if (strncmp(sp_val, "high-speed", 10U) == 0)  return 512U;
+            if (strncmp(sp_val, "full-speed", 10U) == 0)  return 64U;
+            if (strncmp(sp_val, "low-speed", 9U) == 0)    return 8U;
+        }
+    }
+    return 0U;
+}
+
+int xring_usb_fastboot_rx_download_stream(xring_usb_ep_read_fn_t read_fn,
+                                          void *read_ctx,
+                                          uint8_t *buf,
+                                          size_t chunk_cap,
+                                          uint64_t expect_bytes,
+                                          uint32_t max_packet,
+                                          xring_usb_rx_emit_fn_t emit_fn,
+                                          void *emit_ctx,
+                                          int is_eof_stream) {
+    if (!read_fn || !buf || chunk_cap == 0U || !emit_fn) return -1;
+    uint64_t remaining = expect_bytes;
+    size_t cur_chunk = chunk_cap;
+
+    while (remaining > 0ULL) {
+        size_t rem_sz = (remaining > (uint64_t)cur_chunk) ? cur_chunk : (size_t)remaining;
+        size_t ask = xring_usb_calc_rx_read_len(rem_sz, cur_chunk, max_packet);
+        if (ask == 0U || ask > chunk_cap) return -1;
+
+        errno = 0;
+        ssize_t r = read_fn(read_ctx, buf, ask);
+        if (r < 0) {
+            if (errno == ENOMEM && cur_chunk > 16384U) {
+                cur_chunk = (cur_chunk > 65536U) ? 65536U : 16384U;
+                continue;
+            }
+            if (errno == EINTR || errno == EAGAIN) {
+                struct timespec ts = { 0, 2 * 1000 * 1000L };
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            if (errno == EOVERFLOW) {
+                return -2;
+            }
+            return -3;
+        }
+        if (r == 0) {
+            if (is_eof_stream) {
+                return -3;
+            }
+            /* Real FunctionFS ep_out returns 0 on a zero-length USB packet (ZLP). */
+            struct timespec ts = { 0, 1 * 1000 * 1000L };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        if ((uint64_t)r > remaining) {
+            return -2;
+        }
+        if (emit_fn(emit_ctx, buf, (size_t)r) != 0) {
+            return -1;
+        }
+        remaining -= (uint64_t)r;
+    }
+    return 0;
+}
+
+static int fb_write_pipe_msg(int fd, uint32_t kind, const uint8_t *payload, uint32_t len) {
+    uint32_t eff_len = payload ? len : 0U;
+    xring_fb_rx_hdr_t hdr;
+    hdr.kind = kind;
+    hdr.len = eff_len;
+    const uint8_t *hptr = (const uint8_t *)&hdr;
+    size_t hrem = sizeof(hdr);
+    const uint8_t *pptr = payload;
+    size_t prem = (size_t)eff_len;
+
+    while (hrem > 0U || prem > 0U) {
+        struct iovec iov[2];
+        int iovcnt = 0;
+        if (hrem > 0U) {
+            iov[iovcnt].iov_base = (void *)hptr;
+            iov[iovcnt].iov_len = hrem;
+            iovcnt++;
+        }
+        if (prem > 0U) {
+            iov[iovcnt].iov_base = (void *)pptr;
+            iov[iovcnt].iov_len = prem;
+            iovcnt++;
+        }
+        ssize_t w = writev(fd, iov, iovcnt);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        size_t adv = (size_t)w;
+        if (hrem > 0U) {
+            size_t take = (adv < hrem) ? adv : hrem;
+            hptr += take;
+            hrem -= take;
+            adv -= take;
+        }
+        if (adv > 0U && prem > 0U) {
+            pptr += adv;
+            prem -= adv;
+        }
+    }
+    return 0;
+}
+
+static int fb_pipe_emit_data_cb(void *ctx, const uint8_t *data, size_t len) {
+    int pipe_w = *(const int *)ctx;
+    return fb_write_pipe_msg(pipe_w, XRING_FB_RX_MSG_DATA, data, (uint32_t)len);
+}
+
+typedef struct {
+    int ep_fd;
+    int is_sock;
+    int is_fifo;
+} ep_read_ctx_t;
+
+static ssize_t ep_fd_read_cb(void *ctx, uint8_t *buf, size_t ask) {
+    ep_read_ctx_t *rc = (ep_read_ctx_t *)ctx;
+    ssize_t r;
+    if (rc->is_sock) {
+        r = recv(rc->ep_fd, buf, ask, MSG_TRUNC);
+        if (r > (ssize_t)ask) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+    } else {
+        r = read(rc->ep_fd, buf, ask);
+    }
+    if (r == 0 && (rc->is_sock || rc->is_fifo)) {
+#ifdef POLLRDHUP
+        struct pollfd p = { rc->ep_fd, (short)(POLLIN | POLLRDHUP), 0 };
+        if (poll(&p, 1U, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLRDHUP))) {
+            errno = ECONNRESET;
+            return -1;
+        }
+#else
+        struct pollfd p = { rc->ep_fd, POLLIN, 0 };
+        if (poll(&p, 1U, 0) > 0 && (p.revents & (POLLHUP | POLLERR))) {
+            errno = ECONNRESET;
+            return -1;
+        }
+#endif
+    }
+    return r;
+}
+
+static int ep_out_is_dead_peer(int ep_fd) {
+    if (ep_fd < 0) return 1;
+    struct stat st;
+    if (fstat(ep_fd, &st) != 0) return 1;
+    if (!S_ISSOCK(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+        return 0; /* Real FunctionFS endpoints are S_IFREG and support cable replug */
+    }
+#ifdef POLLRDHUP
+    struct pollfd p = { ep_fd, (short)(POLLIN | POLLRDHUP), 0 };
+    if (poll(&p, 1U, 0) > 0 &&
+        (p.revents & (POLLHUP | POLLERR | POLLNVAL | POLLRDHUP)) &&
+        !(p.revents & POLLIN)) {
+        return 1;
+    }
+#else
+    struct pollfd p = { ep_fd, POLLIN, 0 };
+    if (poll(&p, 1U, 0) > 0 &&
+        (p.revents & (POLLHUP | POLLERR | POLLNVAL)) &&
+        !(p.revents & POLLIN)) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+static int fb_send_rx_ctl(xring_usb_ctrl_t *usb, uint64_t expect_bytes, uint32_t max_packet) {
+    if (!usb || usb->ffs_rx_ctl_w < 0) return -1;
+    xring_fb_rx_req_t req;
+    req.expect_bytes = expect_bytes;
+    req.max_packet = max_packet;
+    req.flags = 0U;
+    for (int tries = 0; tries < 6; ++tries) {
+        ssize_t w = send(usb->ffs_rx_ctl_w, &req, sizeof(req), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w == (ssize_t)sizeof(req)) return 0;
+        if (w < 0 && errno == EINTR) {
+            tries--;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && tries < 5) {
+            struct pollfd p = { usb->ffs_rx_ctl_w, POLLOUT, 0 };
+            if (poll(&p, 1U, 20) > 0 && (p.revents & POLLOUT)) continue;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+static void fb_rearm_cmd_pump(xring_usb_ctrl_t *usb) {
+    if (!usb) return;
+    if (fb_send_rx_ctl(usb, 0ULL, usb->fb_max_packet_override) == 0) {
+        return;
+    }
+    if (usb->ffs_ep_out >= 0 && !ep_out_is_dead_peer(usb->ffs_ep_out)) {
+        (void)xring_usb_start_fastboot_rx_pump(usb);
+    } else {
+        stop_ffs_rx_pump(usb);
+    }
+}
+
+static void fb_restart_or_stop_pump(xring_usb_ctrl_t *usb) {
+    if (!usb) return;
+    if (usb->ffs_ep_out >= 0 && !ep_out_is_dead_peer(usb->ffs_ep_out)) {
+        (void)xring_usb_start_fastboot_rx_pump(usb);
+    } else {
+        stop_ffs_rx_pump(usb);
+    }
+}
+
+static uint8_t *alloc_pump_buf_mmap(size_t *out_sz, size_t *out_mapped) {
+    static const size_t kSizes[] = { 256U * 1024U, 64U * 1024U, 16U * 1024U };
+    for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); ++i) {
+        void *p = mmap(NULL, kSizes[i], PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            *out_sz = kSizes[i];
+            *out_mapped = kSizes[i];
+            return (uint8_t *)p;
+        }
+    }
+    *out_sz = 0U;
+    *out_mapped = 0U;
+    return NULL;
+}
+
+int xring_usb_start_fastboot_rx_pump(xring_usb_ctrl_t *usb) {
+    /* Length-framed killable FunctionFS OUT pump for Fastbootd:
+     * Issues read(ep_out, buf, calc_len(remaining, 256 KiB, max_packet)) strictly
+     * per parent ctl request so `<512 MiB` RAW downloads with `%1024==0` / `%512==0`
+     * terminate immediately upon reaching declared length WITHOUT waiting for ZLP. */
+    if (!usb || usb->ffs_ep_out < 0) return -1;
+    stop_ffs_rx_pump(usb);
+
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) return -1;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    (void)xring_usb_tune_rx_pipe(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+    int ctl[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ctl) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+
+    char sys_root_copy[256];
+    snprintf(sys_root_copy, sizeof(sys_root_copy), "%s", usb->sys_root);
+    int ep_fd = usb->ffs_ep_out;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        close(ctl[0]);
+        close(ctl[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)signal(SIGPIPE, SIG_IGN);
+        close(pfd[0]);
+        close(ctl[1]);
+        if (usb->ffs_ep_in >= 0 && usb->ffs_ep_in != ep_fd) close(usb->ffs_ep_in);
+        if (usb->ffs_ep0 >= 0 && usb->ffs_ep0 != ep_fd) close(usb->ffs_ep0);
+
+        size_t chunk_sz = 0U;
+        size_t mapped_sz = 0U;
+        uint8_t fallback_buf[16384];
+        uint8_t *mmap_buf = alloc_pump_buf_mmap(&chunk_sz, &mapped_sz);
+        uint8_t *buf = mmap_buf ? mmap_buf : fallback_buf;
+        if (!mmap_buf) chunk_sz = sizeof(fallback_buf);
+
+        struct stat ep_st;
+        ep_read_ctx_t rctx = { ep_fd, 0, 0 };
+        if (fstat(ep_fd, &ep_st) == 0) {
+            rctx.is_sock = S_ISSOCK(ep_st.st_mode) ? 1 : 0;
+            rctx.is_fifo = S_ISFIFO(ep_st.st_mode) ? 1 : 0;
+        }
+
+        for (;;) {
+            xring_fb_rx_req_t req;
+            ssize_t cr = recv(ctl[0], &req, sizeof(req), 0);
+            if (cr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (cr != (ssize_t)sizeof(req)) {
+                break;
+            }
+
+            if (req.expect_bytes == 0ULL) {
+                /* Bound command read to 1 active USB max-packet (1024 SS / 512 HS / 128 FS)
+                 * so an exact-multiple oversized command completes immediately without ZLP. */
+                uint32_t cmps = req.max_packet;
+                if (cmps == 0U && !rctx.is_sock && !rctx.is_fifo) {
+                    cmps = xring_usb_detect_ep_maxpacket(ep_fd, sys_root_copy);
+                }
+                size_t cmd_ask = 1024U;
+                if (cmps >= 512U) {
+                    cmd_ask = (size_t)cmps;
+                } else if (cmps == 64U || cmps == 8U) {
+                    cmd_ask = 128U;
+                }
+                if (cmd_ask > chunk_sz) cmd_ask = chunk_sz;
+                for (;;) {
+                    errno = 0;
+                    ssize_t r = ep_fd_read_cb(&rctx, buf, cmd_ask);
+                    if (r < 0) {
+                        if (errno == EINTR || errno == EAGAIN) {
+                            struct timespec ts = { 0, 5 * 1000 * 1000L };
+                            nanosleep(&ts, NULL);
+                            continue;
+                        }
+                        if (errno == EOVERFLOW) {
+                            uint8_t over_cmd[XRING_FB_RX_MAX_CMD_BYTES + 1U];
+                            memset(over_cmd, 'X', sizeof(over_cmd));
+                            if (fb_write_pipe_msg(pfd[1], XRING_FB_RX_MSG_CMD,
+                                                  over_cmd, (uint32_t)sizeof(over_cmd)) != 0) {
+                                goto child_exit;
+                            }
+                            break;
+                        }
+                        if (errno == ECONNRESET && (rctx.is_sock || rctx.is_fifo)) {
+                            goto child_exit;
+                        }
+                        if (errno == ESHUTDOWN || errno == ENODEV ||
+                            errno == EPIPE || errno == ECONNRESET) {
+                            struct timespec ts = { 0, 20 * 1000 * 1000L };
+                            nanosleep(&ts, NULL);
+                            continue;
+                        }
+                        goto child_exit;
+                    }
+                    if (r == 0) {
+                        /* Ignore harmless trailing ZLP while idle in command phase */
+                        struct timespec ts = { 0, 2 * 1000 * 1000L };
+                        nanosleep(&ts, NULL);
+                        continue;
+                    }
+                    if (fb_write_pipe_msg(pfd[1], XRING_FB_RX_MSG_CMD, buf, (uint32_t)r) != 0) {
+                        goto child_exit;
+                    }
+                    break;
+                }
+            } else {
+                uint32_t mps = req.max_packet;
+                if (mps == 0U && !rctx.is_sock && !rctx.is_fifo) {
+                    mps = xring_usb_detect_ep_maxpacket(ep_fd, sys_root_copy);
+                }
+                int drc = xring_usb_fastboot_rx_download_stream(
+                    ep_fd_read_cb, &rctx, buf, chunk_sz,
+                    req.expect_bytes, mps,
+                    fb_pipe_emit_data_cb, &pfd[1], 0);
+                if (drc == -1) {
+                    goto child_exit;
+                }
+                if (drc == -2) {
+                    if (fb_write_pipe_msg(pfd[1], XRING_FB_RX_MSG_OVERFLOW, NULL, 0U) != 0) {
+                        goto child_exit;
+                    }
+                } else if (drc == -3) {
+                    if (fb_write_pipe_msg(pfd[1], XRING_FB_RX_MSG_DISCONNECT, NULL, 0U) != 0) {
+                        goto child_exit;
+                    }
+                    if (rctx.is_sock || rctx.is_fifo) {
+                        goto child_exit;
+                    }
+                }
+            }
+        }
+
+child_exit:
+        if (mmap_buf && mapped_sz > 0U) (void)munmap(mmap_buf, mapped_sz);
+        close(ctl[0]);
+        close(pfd[1]);
+        _exit(0);
+    }
+
+    close(pfd[1]);
+    close(ctl[0]);
+    usb->ffs_rx_pipe_r = pfd[0];
+    usb->ffs_rx_ctl_w = ctl[1];
+    usb->ffs_rx_pid = pid;
+    usb->fb_rx_framed = 1;
+    reset_fb_rx_parser_state(usb);
+
+    if (fb_send_rx_ctl(usb, 0ULL, usb->fb_max_packet_override) != 0) {
+        stop_ffs_rx_pump(usb);
+        return -1;
+    }
+    return 0;
 }
 
 static void start_ffs_rx_pump(xring_usb_ctrl_t *usb) {
@@ -148,21 +650,17 @@ static void start_ffs_rx_pump(xring_usb_ctrl_t *usb) {
         return;
     }
     if (pid == 0) {
+        (void)signal(SIGPIPE, SIG_IGN);
         close(pfd[0]);
         int ep_fd = usb->ffs_ep_out;
-        size_t chunk_sz = 256U * 1024U;
-        uint8_t *heap_buf = (uint8_t *)malloc(chunk_sz);
-        if (!heap_buf) {
-            chunk_sz = 64U * 1024U;
-            heap_buf = (uint8_t *)malloc(chunk_sz);
-        }
-        if (!heap_buf) {
-            chunk_sz = 16U * 1024U;
-            heap_buf = (uint8_t *)malloc(chunk_sz);
-        }
+        if (usb->ffs_ep_in >= 0 && usb->ffs_ep_in != ep_fd) close(usb->ffs_ep_in);
+        if (usb->ffs_ep0 >= 0 && usb->ffs_ep0 != ep_fd) close(usb->ffs_ep0);
+        size_t chunk_sz = 0U;
+        size_t mapped_sz = 0U;
         uint8_t fallback_buf[16384];
-        uint8_t *buf = heap_buf ? heap_buf : fallback_buf;
-        if (!heap_buf) chunk_sz = sizeof(fallback_buf);
+        uint8_t *mmap_buf = alloc_pump_buf_mmap(&chunk_sz, &mapped_sz);
+        uint8_t *buf = mmap_buf ? mmap_buf : fallback_buf;
+        if (!mmap_buf) chunk_sz = sizeof(fallback_buf);
 
         for (;;) {
             ssize_t r = read(ep_fd, buf, chunk_sz);
@@ -193,14 +691,14 @@ static void start_ffs_rx_pump(xring_usb_ctrl_t *usb) {
                 ssize_t w = write(pfd[1], buf + off, (size_t)r - off);
                 if (w <= 0) {
                     if (w < 0 && errno == EINTR) continue;
-                    free(heap_buf);
+                    if (mmap_buf && mapped_sz > 0U) (void)munmap(mmap_buf, mapped_sz);
                     close(pfd[1]);
                     _exit(0);
                 }
                 off += (size_t)w;
             }
         }
-        free(heap_buf);
+        if (mmap_buf && mapped_sz > 0U) (void)munmap(mmap_buf, mapped_sz);
         close(pfd[1]);
         _exit(0);
     }
@@ -621,6 +1119,51 @@ static void resolve_acm_tty_path(const xring_usb_ctrl_t *usb, char *out, size_t 
     snprintf(out, cap, "%s/ttyGS%d", usb->dev_dir, port_num);
 }
 
+/* Async-signal-safe post-fork write helper for ACM rescue shell execve errors. */
+static void usb_write_all_safe(int fd, const char *buf, size_t len) {
+    size_t sent = 0U;
+    while (sent < len) {
+        ssize_t w = write(fd, buf + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
+        sent += (size_t)w;
+    }
+}
+
+/* Exported for standalone host unit test of /bin/sh execve failure path. */
+_Noreturn void xring_usb_exec_shell_or_exit(const char *sh_path, char *const argv[], char *const envp[]);
+_Noreturn void xring_usb_exec_shell_or_exit(const char *sh_path, char *const argv[], char *const envp[]) {
+    if (sh_path && argv && envp) {
+        execve(sh_path, argv, envp);
+    } else {
+        errno = EINVAL;
+    }
+    int saved_errno = errno;
+    static const char kErrPrefix[] = "\r\n[ERROR] Failed to execute /bin/sh (errno=";
+    static const char kErrSuffix[] = ")\r\n";
+    char rev[16];
+    char msg[96];
+    size_t rlen = 0U;
+    size_t mlen = 0U;
+    unsigned int uerr = (saved_errno > 0) ? (unsigned int)saved_errno : 0U;
+    do {
+        rev[rlen++] = (char)('0' + (uerr % 10U));
+        uerr /= 10U;
+    } while (uerr > 0U && rlen < sizeof(rev));
+    memcpy(msg + mlen, kErrPrefix, sizeof(kErrPrefix) - 1U);
+    mlen += sizeof(kErrPrefix) - 1U;
+    while (rlen > 0U && mlen + sizeof(kErrSuffix) < sizeof(msg)) {
+        msg[mlen++] = rev[--rlen];
+    }
+    memcpy(msg + mlen, kErrSuffix, sizeof(kErrSuffix) - 1U);
+    mlen += sizeof(kErrSuffix) - 1U;
+    usb_write_all_safe(STDERR_FILENO, msg, mlen);
+    _exit(127);
+}
+
 static void acm_rescue_supervisor_loop(const xring_usb_ctrl_t *usb) {
     (void)setsid();
     char tty_path[512];
@@ -701,7 +1244,7 @@ static void acm_rescue_supervisor_loop(const xring_usb_ctrl_t *usb) {
                     "\r\n============================================================\r\n"
                     " UniOHOS Recovery Emergency Root Console\r\n"
                     " Device: Xiaomi 15S Pro (XRING O1) | Zero-GPT-Write Safe Mode\r\n"
-                    " Tools : /bin/sh, /bin/toybox, /bin/mkfs.f2fs, /bin/fsck.f2fs\r\n"
+                    " Tools : /bin/sh, /bin/toybox, /bin/mkfs.f2fs, /bin/fsck.f2fs, /bin/export-fault-bundle\r\n"
                     "============================================================\r\n";
                 (void)write(STDOUT_FILENO, kBanner, sizeof(kBanner) - 1U);
 
@@ -713,10 +1256,7 @@ static void acm_rescue_supervisor_loop(const xring_usb_ctrl_t *usb) {
                     NULL
                 };
                 char *argv_sh[] = { "/bin/sh", "-i", NULL };
-                execve("/bin/sh", argv_sh, envp);
-                char *argv_tb[] = { "/bin/toybox", "sh", "-i", NULL };
-                execve("/bin/toybox", argv_tb, envp);
-                _exit(127);
+                xring_usb_exec_shell_or_exit("/bin/sh", argv_sh, envp);
             } else if (sh_pid > 0) {
                 close(tfd);
                 tfd = -1;
@@ -745,7 +1285,13 @@ void xring_usb_ctrl_init(xring_usb_ctrl_t *usb,
     usb->ffs_ep_out = -1;
     usb->ffs_ep_in = -1;
     usb->ffs_rx_pipe_r = -1;
+    usb->ffs_rx_ctl_w = -1;
     usb->ffs_rx_pid = -1;
+    usb->fb_rx_framed = 0;
+    usb->fb_dl_timeout_ms = 0U;
+    usb->fb_max_packet_override = 0U;
+    usb->fb_dl_last_rx_ms = 0ULL;
+    reset_fb_rx_parser_state(usb);
     snprintf(usb->configfs_root, sizeof(usb->configfs_root), "%s",
              (configfs_root && configfs_root[0]) ? configfs_root : "/config");
     snprintf(usb->sys_root, sizeof(usb->sys_root), "%s",
@@ -894,33 +1440,307 @@ int xring_usb_enter_fastboot_ffs(xring_usb_ctrl_t *usb) {
 
     (void)symlink(fn_ffs, link_ffs);
     int fb_brc = bind_g1_udc_bounded(usb->configfs_root, usb->sys_root, 1U);
-    start_ffs_rx_pump(usb);
-    rec_usb_logf("fastbootd ffs ready ep_in=%s ep_out=%s bind_rc=%d rx_pid=%d",
-                 ep_in_p, ep_out_p, fb_brc, (int)usb->ffs_rx_pid);
+    (void)xring_usb_start_fastboot_rx_pump(usb);
+    rec_usb_logf("fastbootd ffs ready ep_in=%s ep_out=%s bind_rc=%d rx_pid=%d framed=%d",
+                 ep_in_p, ep_out_p, fb_brc, (int)usb->ffs_rx_pid, usb->fb_rx_framed);
 
     usb->mode = XRING_USB_MODE_FASTBOOT_FFS;
-    snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
-             "ffs.fastboot 已绑定 e1ac0000.dwc3，等待主机指令");
+    usb->last_fb_summary[0] = '\0';
     return 0;
 }
 
 static void send_fb_packet(int ep_in, const char *pkt) {
     if (ep_in < 0 || !pkt || !pkt[0]) return;
     size_t len = strlen(pkt);
-    ssize_t wr = write(ep_in, pkt, len);
-    (void)wr;
+    for (int tries = 0; tries < 4; ++tries) {
+        ssize_t wr = write(ep_in, pkt, len);
+        if (wr >= 0 || errno != EINTR) break;
+    }
+}
+
+static int step_fastboot_ffs_framed(xring_usb_ctrl_t *usb, rec_fastbootd_ctx_t *fb) {
+    static uint8_t s_fb_framed_buf[256U * 1024U];
+    int rx_fd = usb->ffs_rx_pipe_r;
+    if (rx_fd < 0) return 0;
+
+    uint32_t to_ms = usb->fb_dl_timeout_ms ? usb->fb_dl_timeout_ms : XRING_FB_RX_DEFAULT_TIMEOUT_MS;
+    if (fb->pending_dl_expect > 0U && usb->fb_dl_last_rx_ms == 0ULL) {
+        usb->fb_dl_last_rx_ms = usb_monotonic_ms();
+    }
+
+    struct pollfd pfd = { rx_fd, POLLIN, 0 };
+    int entry_timeout_ms = (fb->pending_dl_expect > 0U) ? 2 : 0;
+    int prc = poll(&pfd, 1U, entry_timeout_ms);
+    if (prc <= 0 || !(pfd.revents & POLLIN)) {
+        if (prc > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
+            if (fb->pending_dl_expect > 0U) {
+                fb->pending_dl_expect = 0U;
+                fb->dl_size = 0U;
+                usb->fb_dl_last_rx_ms = 0ULL;
+                snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                         "download aborted: usb disconnect");
+                fb_restart_or_stop_pump(usb);
+                return 1;
+            }
+            fb_restart_or_stop_pump(usb);
+            return 0;
+        }
+        if (fb->pending_dl_expect > 0U &&
+            (usb_monotonic_ms() - usb->fb_dl_last_rx_ms >= (uint64_t)to_ms)) {
+            fb->pending_dl_expect = 0U;
+            fb->dl_size = 0U;
+            usb->fb_dl_last_rx_ms = 0ULL;
+            /* Restart rx_pump BEFORE replying FAIL so the stale child cannot steal next cmd */
+            fb_restart_or_stop_pump(usb);
+            send_fb_packet(usb->ffs_ep_in, "FAILDownload timeout");
+            snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                     "download -> FAILDownload timeout");
+            return 1;
+        }
+        return 0;
+    }
+
+    const uint64_t slice_start_ms = usb_monotonic_ms();
+    int handled = 0;
+
+    for (;;) {
+        if (handled && (usb_monotonic_ms() - slice_start_ms >= 40ULL)) break;
+
+        /* Phase A: Assemble 8-byte internal pipe message header */
+        while (usb->fb_rx_msg_kind == 0U && usb->fb_rx_hdr_got < sizeof(usb->fb_rx_hdr)) {
+            ssize_t hr = read(rx_fd,
+                              usb->fb_rx_hdr + usb->fb_rx_hdr_got,
+                              sizeof(usb->fb_rx_hdr) - usb->fb_rx_hdr_got);
+            if (hr > 0) {
+                usb->fb_rx_hdr_got += (size_t)hr;
+                handled = 1;
+                continue;
+            }
+            if (hr < 0 && errno == EINTR) continue;
+            if (hr < 0 && errno == EAGAIN) {
+                if (usb_monotonic_ms() - slice_start_ms < 40ULL) {
+                    struct pollfd wp = { rx_fd, POLLIN, 0 };
+                    int wms = (fb->pending_dl_expect > 0U || usb->fb_rx_hdr_got > 0U) ? 2 : 0;
+                    if (poll(&wp, 1U, wms) > 0 && (wp.revents & POLLIN)) continue;
+                }
+            }
+            return handled;
+        }
+
+        if (usb->fb_rx_msg_kind == 0U) {
+            xring_fb_rx_hdr_t hdr;
+            memcpy(&hdr, usb->fb_rx_hdr, sizeof(hdr));
+            usb->fb_rx_hdr_got = 0U;
+
+            if (hdr.kind == XRING_FB_RX_MSG_OVERFLOW) {
+                fb->pending_dl_expect = 0U;
+                fb->dl_size = 0U;
+                usb->fb_dl_last_rx_ms = 0ULL;
+                fb_rearm_cmd_pump(usb);
+                send_fb_packet(usb->ffs_ep_in, "FAILDownload payload exceeds declared size");
+                snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                         "download -> FAILDownload payload exceeds declared size");
+                return 1;
+            }
+            if (hdr.kind == XRING_FB_RX_MSG_DISCONNECT) {
+                fb->pending_dl_expect = 0U;
+                fb->dl_size = 0U;
+                usb->fb_dl_last_rx_ms = 0ULL;
+                fb_rearm_cmd_pump(usb);
+                snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                         "download aborted: usb disconnect");
+                return 1;
+            }
+            if (hdr.kind != XRING_FB_RX_MSG_CMD && hdr.kind != XRING_FB_RX_MSG_DATA) {
+                fb->pending_dl_expect = 0U;
+                fb->dl_size = 0U;
+                usb->fb_dl_last_rx_ms = 0ULL;
+                if (usb->ffs_ep_out >= 0) (void)xring_usb_start_fastboot_rx_pump(usb);
+                return 1;
+            }
+            usb->fb_rx_msg_kind = hdr.kind;
+            usb->fb_rx_msg_rem = hdr.len;
+            if (hdr.kind == XRING_FB_RX_MSG_CMD) {
+                usb->fb_rx_cmd_got = 0U;
+                usb->fb_rx_cmd_overflow = (hdr.len > XRING_FB_RX_MAX_CMD_BYTES) ? 1 : 0;
+            }
+        }
+
+        /* Phase B: Download payload frame */
+        if (usb->fb_rx_msg_kind == XRING_FB_RX_MSG_DATA) {
+            if (usb->fb_rx_msg_rem == 0U) {
+                usb->fb_rx_msg_kind = 0U;
+                continue;
+            }
+            size_t ask = usb->fb_rx_msg_rem < sizeof(s_fb_framed_buf)
+                             ? (size_t)usb->fb_rx_msg_rem
+                             : sizeof(s_fb_framed_buf);
+            ssize_t r = read(rx_fd, s_fb_framed_buf, ask);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN && (usb_monotonic_ms() - slice_start_ms < 40ULL)) {
+                    struct pollfd wp = { rx_fd, POLLIN, 0 };
+                    if (poll(&wp, 1U, 2) > 0 && (wp.revents & POLLIN)) continue;
+                }
+                break;
+            }
+            if (r == 0) break;
+            handled = 1;
+            usb->fb_rx_msg_rem -= (uint32_t)r;
+            if (usb->fb_rx_msg_rem == 0U) {
+                usb->fb_rx_msg_kind = 0U;
+            }
+
+            if (fb->pending_dl_expect == 0U) {
+                continue; /* Discard stale bytes safely */
+            }
+            usb->fb_dl_last_rx_ms = usb_monotonic_ms();
+
+            char resp[FB_RESP_CAP] = {0};
+            int done = rec_fastbootd_feed_download(fb, s_fb_framed_buf, (size_t)r, resp);
+            if (done > 0) {
+                usb->fb_dl_last_rx_ms = 0ULL;
+                if (usb->fb_rx_msg_rem > 0U) {
+                    fb_restart_or_stop_pump(usb);
+                } else {
+                    fb_rearm_cmd_pump(usb);
+                }
+                if (resp[0]) {
+                    send_fb_packet(usb->ffs_ep_in, resp);
+                    snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                             "download %zu MiB -> %s",
+                             fb->dl_size / (1024U * 1024U), resp);
+                }
+                return 1;
+            }
+            if (done < 0) {
+                fb->pending_dl_expect = 0U;
+                fb->dl_size = 0U;
+                usb->fb_dl_last_rx_ms = 0ULL;
+                /* Child may still be blocked inside download loop; kill & restart BEFORE FAIL! */
+                fb_restart_or_stop_pump(usb);
+                if (resp[0]) {
+                    send_fb_packet(usb->ffs_ep_in, resp);
+                }
+                snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                         "download -> %s", resp[0] ? resp : "FAIL");
+                return 1;
+            }
+            continue;
+        }
+
+        /* Phase C: Single Fastboot command frame */
+        if (usb->fb_rx_msg_kind == XRING_FB_RX_MSG_CMD) {
+            while (usb->fb_rx_msg_rem > 0U) {
+                ssize_t r;
+                if (usb->fb_rx_cmd_overflow) {
+                    size_t ask = usb->fb_rx_msg_rem < sizeof(s_fb_framed_buf)
+                                     ? (size_t)usb->fb_rx_msg_rem
+                                     : sizeof(s_fb_framed_buf);
+                    r = read(rx_fd, s_fb_framed_buf, ask);
+                } else {
+                    size_t cap_rem = XRING_FB_RX_MAX_CMD_BYTES - usb->fb_rx_cmd_got;
+                    size_t ask = usb->fb_rx_msg_rem < cap_rem ? (size_t)usb->fb_rx_msg_rem : cap_rem;
+                    r = read(rx_fd, usb->fb_rx_cmd_buf + usb->fb_rx_cmd_got, ask);
+                }
+                if (r > 0) {
+                    handled = 1;
+                    if (!usb->fb_rx_cmd_overflow) {
+                        usb->fb_rx_cmd_got += (size_t)r;
+                    }
+                    usb->fb_rx_msg_rem -= (uint32_t)r;
+                    continue;
+                }
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0 && errno == EAGAIN && (usb_monotonic_ms() - slice_start_ms < 40ULL)) {
+                    struct pollfd wp = { rx_fd, POLLIN, 0 };
+                    if (poll(&wp, 1U, 2) > 0 && (wp.revents & POLLIN)) continue;
+                }
+                return handled;
+            }
+
+            usb->fb_rx_msg_kind = 0U;
+            if (usb->fb_rx_cmd_overflow) {
+                usb->fb_rx_cmd_overflow = 0;
+                usb->fb_rx_cmd_got = 0U;
+                fb_rearm_cmd_pump(usb);
+                send_fb_packet(usb->ffs_ep_in, "FAILCommand too long");
+                snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                         "<oversized> -> FAILCommand too long");
+                return 1;
+            }
+
+            size_t clen = usb->fb_rx_cmd_got;
+            usb->fb_rx_cmd_got = 0U;
+            usb->fb_rx_cmd_buf[clen] = '\0';
+            while (clen > 0U &&
+                   (usb->fb_rx_cmd_buf[clen - 1U] == '\r' ||
+                    usb->fb_rx_cmd_buf[clen - 1U] == '\n')) {
+                usb->fb_rx_cmd_buf[--clen] = '\0';
+            }
+
+            char resp[FB_RESP_CAP] = {0};
+            (void)rec_fastbootd_handle_cmd(fb, usb->fb_rx_cmd_buf, resp);
+
+            /* Arm child BEFORE writing DATA/OKAY so ep_out is immediately queued for host! */
+            if (fb->pending_dl_expect > 0U) {
+                usb->fb_dl_last_rx_ms = usb_monotonic_ms();
+                uint32_t mps = usb->fb_max_packet_override;
+                if (mps == 0U) {
+                    mps = xring_usb_detect_ep_maxpacket(usb->ffs_ep_out, usb->sys_root);
+                }
+                if (fb_send_rx_ctl(usb, (uint64_t)fb->pending_dl_expect, mps) != 0) {
+                    /* Never reply DATA<hex> when rx_pump cannot be armed for the payload! */
+                    fb->pending_dl_expect = 0U;
+                    fb->dl_size = 0U;
+                    usb->fb_dl_last_rx_ms = 0ULL;
+                    fb_restart_or_stop_pump(usb);
+                    snprintf(resp, sizeof(resp), "FAILUSB RX pump unavailable");
+                }
+            } else {
+                fb_rearm_cmd_pump(usb);
+            }
+
+            for (uint32_t i = 0; i < fb->info_count; ++i) {
+                send_fb_packet(usb->ffs_ep_in, fb->info_lines[i]);
+            }
+            if (resp[0]) {
+                send_fb_packet(usb->ffs_ep_in, resp);
+            }
+            snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                     "%s -> %s", usb->fb_rx_cmd_buf, resp);
+            return 1;
+        }
+    }
+
+    return handled;
 }
 
 int xring_usb_step_fastboot_ffs(xring_usb_ctrl_t *usb, rec_fastbootd_ctx_t *fb) {
     if (!usb || !fb || usb->mode != XRING_USB_MODE_FASTBOOT_FFS) {
         return 0;
     }
+    if (usb->fb_rx_framed) {
+        return step_fastboot_ffs_framed(usb, fb);
+    }
+
     int rx_fd = (usb->ffs_rx_pipe_r >= 0) ? usb->ffs_rx_pipe_r : usb->ffs_ep_out;
     if (rx_fd < 0) return 0;
 
     struct pollfd pfd = { rx_fd, POLLIN, 0 };
     int entry_timeout_ms = (fb->pending_dl_expect > 0U) ? 2 : 0;
     if (poll(&pfd, 1U, entry_timeout_ms) <= 0 || !(pfd.revents & POLLIN)) {
+        if (fb->pending_dl_expect > 0U && usb->fb_dl_timeout_ms > 0U &&
+            usb->fb_dl_last_rx_ms > 0ULL &&
+            (usb_monotonic_ms() - usb->fb_dl_last_rx_ms >= (uint64_t)usb->fb_dl_timeout_ms)) {
+            fb->pending_dl_expect = 0U;
+            fb->dl_size = 0U;
+            usb->fb_dl_last_rx_ms = 0ULL;
+            send_fb_packet(usb->ffs_ep_in, "FAILDownload timeout");
+            snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
+                     "download -> FAILDownload timeout");
+            return 1;
+        }
         return 0;
     }
 
@@ -950,10 +1770,16 @@ int xring_usb_step_fastboot_ffs(xring_usb_ctrl_t *usb, rec_fastbootd_ctx_t *fb) 
             }
             if (r == 0) break;
             handled = 1;
+            usb->fb_dl_last_rx_ms = usb_monotonic_ms();
 
             char resp[FB_RESP_CAP] = {0};
             int done = rec_fastbootd_feed_download(fb, s_fb_rx_chunk, (size_t)r, resp);
             if (done != 0) {
+                if (done < 0) {
+                    fb->pending_dl_expect = 0U;
+                    fb->dl_size = 0U;
+                }
+                usb->fb_dl_last_rx_ms = 0ULL;
                 if (resp[0]) {
                     send_fb_packet(usb->ffs_ep_in, resp);
                     snprintf(usb->last_fb_summary, sizeof(usb->last_fb_summary),
@@ -976,6 +1802,9 @@ int xring_usb_step_fastboot_ffs(xring_usb_ctrl_t *usb, rec_fastbootd_ctx_t *fb) 
 
     char resp[FB_RESP_CAP] = {0};
     (void)rec_fastbootd_handle_cmd(fb, cmd_buf, resp);
+    if (fb->pending_dl_expect > 0U) {
+        usb->fb_dl_last_rx_ms = usb_monotonic_ms();
+    }
     for (uint32_t i = 0; i < fb->info_count; ++i) {
         send_fb_packet(usb->ffs_ep_in, fb->info_lines[i]);
     }

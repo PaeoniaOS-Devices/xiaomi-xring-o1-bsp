@@ -20,13 +20,25 @@
 extern "C" {
 #endif
 
-#define DIJUN_MT6639_BUILD_TAG "w49b-t5-wifi320-mt6639-20261129"
+#define DIJUN_MT6639_BUILD_TAG "w49g-t4-wifi6g-ap-20261130"
+#define DIJUN_MT6639_DEFAULT_AP_IFACE "wlan1"
+#define DIJUN_MT6639_HOTSPOT_CONF_PATH "/data/service/el1/public/wifi/hotspot_config.conf"
 
 /* SIOCDEVPRIVATE + 1 handled by wlanDoIOCTL @ 0x141614 -> priv_support_driver_cmd */
-#define DIJUN_MT6639_IOCTL_PRIV_CMD 0x89F1UL
+#define DIJUN_MT6639_IOCTL_PRIV_CMD    0x89F1UL
 
-/* Exact 520-byte ABI verified in priv_support_driver_cmd @ 0x1baac4..0x1bacb4 */
+/* WEXT IOCTL_GET_DRIVER (SIOCIWFIRSTPRIV + 15) handled via wext_handler_def -> priv_set_driver()
+ * with kernel IW_PRIV_GET_BUF_SIZE = 2047 B (4x larger than 0x89F1 PRIV_CMD_SIZE = 512 B). */
+#define DIJUN_MT6639_IOCTL_WEXT_DRIVER 0x8BEFUL
+#define DIJUN_MT6639_WEXT_SET_MAX      2000U
+#define DIJUN_MT6639_WEXT_GET_MAX      2047U
+
+/* Exact 520-byte ABI verified in priv_support_driver_cmd @ 0x1baac4..0x1bacb4
+ * (stock & self-built wlan_drv_gen4m_eap_6639.ko both copy 0x208 bytes and reject total_len > 512). */
 #define DIJUN_MT6639_PRIV_BUF_LEN 512
+
+/* Enlarged heap receive buffer for show-mld multi-BSS dumps (avoids 512 B truncation & stack bloat). */
+#define DIJUN_MT6639_MLD_BUF_LEN  8192U
 
 struct mt6639_priv_driver_cmd {
     char buf[DIJUN_MT6639_PRIV_BUF_LEN];
@@ -72,7 +84,7 @@ struct mt6639_mld_summary {
     int width_code;
     int s1;
     int s2;
-    char raw[DIJUN_MT6639_PRIV_BUF_LEN];
+    char raw[DIJUN_MT6639_MLD_BUF_LEN];
 };
 
 struct mt6639_nl_caps {
@@ -114,6 +126,12 @@ struct mt6639_transport {
     void (*close_nl)(void *ctx, int fd);
     int (*send_nl)(void *ctx, int fd, const void *buf, size_t len);
     int (*recv_nl)(void *ctx, int fd, void *buf, size_t cap);
+    int (*wext_driver_ioctl)(void *ctx,
+                             const char *ifname,
+                             const char *cmd_str,
+                             char *resp_buf,
+                             size_t resp_cap,
+                             size_t *out_len);
 };
 
 /* Convert human BW token ("160", "320", "320-1", "320-2", "80", "40", "20", "0".."6") */
@@ -135,6 +153,14 @@ int mt6639_exec_priv_cmd(const struct mt6639_transport *tr,
                          char *resp_out,
                          size_t resp_cap,
                          int32_t *used_len_out);
+
+/* Execute driver command over WEXT IOCTL_GET_DRIVER (0x8BEF, 2047 B kernel reply buffer). */
+int mt6639_exec_wext_driver_cmd(const struct mt6639_transport *tr,
+                                const char *ifname,
+                                const char *cmd_str,
+                                char *resp_out,
+                                size_t resp_cap,
+                                size_t *out_len);
 
 int mt6639_get_cfg(const struct mt6639_transport *tr,
                    const char *ifname,
@@ -245,6 +271,15 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
                                  const char *ifname,
                                  int profile,
                                  struct mt6639_hotspot_result *out);
+
+/* Track 4: Idempotently validate or atomically heal
+ * /data/service/el1/public/wifi/hotspot_config.conf so wifi_manager_service
+ * never starts with fs.exists() failure or preSharedKey_len == 0, while
+ * strictly preserving any user-customized HUKS-encrypted configuration. */
+int mt6639_heal_hotspot_config(const char *conf_path,
+                               const char *default_ssid,
+                               const char *default_psk,
+                               int *healed_out);
 
 #ifdef __cplusplus
 }

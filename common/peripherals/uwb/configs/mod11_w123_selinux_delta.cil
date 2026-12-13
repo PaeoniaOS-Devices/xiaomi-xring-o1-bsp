@@ -1,0 +1,7 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; MOD11-W3 minimal SELinux delta for uwb_host_40 <-> dijun_uwb_bridge (/dev/unix/socket/dijun/uwb.v1).
+;; Invariants: new_domains = 0, new_types = 0, Normal NA delta = 0, Dev NA delta = 0.
+(allow uwb_host_40 dijun_sidecar_socket (dir (search getattr open)))
+(allow uwb_host_40 dijun_sidecar_socket (sock_file (write getattr)))
+(allow uwb_host_40 dijun_sidecar_bridge (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow dijun_sidecar_bridge uwb_host_40 (unix_stream_socket (read write getattr)))

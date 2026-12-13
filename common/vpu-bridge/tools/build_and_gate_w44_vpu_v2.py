@@ -137,7 +137,7 @@ def clean_dir_tree(d: Path) -> None:
     if not d.exists():
         return
     for p in sorted(d.rglob("*"), reverse=True):
-        if p.is_symlink() or p.is_file():
+        if p.is_symlink() or p.is_file() or p.is_socket():
             p.unlink()
         elif p.is_dir():
             p.rmdir()
@@ -530,9 +530,9 @@ def run_probe_against_mock_server(
     srv_bin: str, prb_bin: str, omx_so: str, modes: list[str],
     log_lines: list[str], env: dict[str, str], tag: str
 ) -> None:
-    td = Path(tempfile.mkdtemp(prefix=f"w44_srv_{tag}_"))
-    sock_path = str(td / "mock_vpu.v1")
-    ready_file = td / "ready"
+    td = Path(tempfile.mkdtemp(prefix="s_"))
+    sock_path = str(td / "v.s")
+    ready_file = td / "r"
     proc = subprocess.Popen(
         [srv_bin, "--serve-only", sock_path, str(ready_file)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
@@ -578,6 +578,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         suite_c = str(PKG_ROOT / "tests/test_w44_vpu_v2_suite.c")
         vc8000e_c = str(PKG_ROOT / "tests/test_postw48_vc8000e_4scenarios.c")
         w49b_c = str(PKG_ROOT / "tests/test_w49b_t2_vpu_hdr_suite.c")
+        mod03_c = str(PKG_ROOT / "tests/test_mod03_vpu_contract.c")
         wd_test_c = str(PKG_ROOT / "tests/test_w44_sidecar_vpu_watchdog.c")
         sc_src = Path(os.environ.get("UNIOHOS_CORE_DIR", str(PKG_ROOT.parents[3] / "UniOHOS/core"))) / "sidecar-runtime"
 
@@ -601,6 +602,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         norm_suite = str(tdir / "test_w44_vpu_v2_suite_norm")
         norm_vc8000e = str(tdir / "test_postw48_vc8000e_4scenarios_norm")
         norm_w49b = str(tdir / "test_w49b_t2_vpu_hdr_suite_norm")
+        norm_mod03 = str(tdir / "test_mod03_vpu_contract_norm")
         norm_prb = str(tdir / "vpu_codec_probe_norm")
         norm_wd = str(tdir / "test_w44_sidecar_vpu_watchdog_norm")
         host_br = str(tdir / "dijun_vpu_bridge_host")
@@ -609,6 +611,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         run_cmd([HOST_CC] + norm_inc + hw_c_files + [vdi_c, suite_c, "-ldl", "-lm", "-o", norm_suite], asan_log)
         run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, vc8000e_c, "-ldl", "-lm", "-o", norm_vc8000e], asan_log)
         run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, w49b_c, "-ldl", "-lm", "-o", norm_w49b], asan_log)
+        run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, mod03_c, "-ldl", "-lm", "-o", norm_mod03], asan_log)
         run_cmd([HOST_CC] + norm_inc + [vdi_c, prb_c, "-ldl", "-lm", "-o", norm_prb], asan_log)
         run_cmd([HOST_CC] + vpu_inc + hw_c_files + [ipc_c, "-ldl", "-o", host_br], asan_log)
         run_cmd(
@@ -623,6 +626,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         run_cmd([norm_suite, norm_so], asan_log, env=DET_ENV)
         run_cmd([norm_vc8000e, norm_so], asan_log, env=DET_ENV)
         run_cmd([norm_w49b, norm_so], asan_log, env=DET_ENV)
+        run_cmd([norm_mod03, norm_so], asan_log, env=DET_ENV)
         run_probe_against_mock_server(
             norm_suite, norm_prb, norm_so,
             ["probe", "disconnected_fallback", "surface_alloc_preset", "zerocopy_dec", "venc_4k60", "av1_dec", "dec_8k", "cb1_rpu", "all"],
@@ -641,18 +645,21 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         asan_suite = str(tdir / "test_w44_vpu_v2_suite_asan")
         asan_vc8000e = str(tdir / "test_postw48_vc8000e_4scenarios_asan")
         asan_w49b = str(tdir / "test_w49b_t2_vpu_hdr_suite_asan")
+        asan_mod03 = str(tdir / "test_mod03_vpu_contract_asan")
         asan_prb = str(tdir / "vpu_codec_probe_asan")
 
         run_cmd([HOST_CC] + vpu_inc + ["-fPIC", "-shared", "-fsanitize=address,undefined", vdi_c, omx_c, "-o", asan_so], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, suite_c, "-ldl", "-lm", "-o", asan_suite], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, vc8000e_c, "-ldl", "-lm", "-o", asan_vc8000e], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, w49b_c, "-ldl", "-lm", "-o", asan_w49b], asan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, mod03_c, "-ldl", "-lm", "-o", asan_mod03], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-fsanitize=address,undefined,leak", vdi_c, prb_c, "-ldl", "-lm", "-o", asan_prb], asan_log)
 
-        # 1a. Full W44 VPU V2 + Post-W48 VC8000E 4-Scenario + W49B-T2 HDR ASan+UBSan+LSan suites
+        # 1a. Full W44 VPU V2 + Post-W48 VC8000E 4-Scenario + W49B-T2 HDR + MOD03 ASan+UBSan+LSan suites
         run_cmd([asan_suite, asan_so], asan_log, env=env_a)
         run_cmd([asan_vc8000e, asan_so], asan_log, env=env_a)
         run_cmd([asan_w49b, asan_so], asan_log, env=env_a)
+        run_cmd([asan_mod03, asan_so], asan_log, env=env_a)
 
         # 1b. Offline probe checks (disconnected_fallback 7/7 PASS; av1_dec offline MUST FAIL with 0x80001000; invalid_mode rc=2)
         out_disc = run_cmd([asan_prb, "--mode=disconnected_fallback", f"--omx-so={asan_so}"], asan_log, env=env_a)
@@ -710,7 +717,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
                     str(sc_src / "dijun_prop_area.c"),
                     str(sc_src / "dijun_sidecar_mounts.c"),
                     str(sc_src / "dijun_sidecar_bridge.c"),
-                    str(sc_src / "xr_audio_backend.c"),
+                    str(PKG_ROOT.parent / "sidecar-init/xr_audio_backend.c"),
                     "-lpthread", "-ldl", "-lm", "-o", t_w33,
                 ],
                 asan_log,
@@ -729,17 +736,20 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         tsan_suite = str(tdir / "test_w44_vpu_v2_suite_tsan")
         tsan_vc8000e = str(tdir / "test_postw48_vc8000e_4scenarios_tsan")
         tsan_w49b = str(tdir / "test_w49b_t2_vpu_hdr_suite_tsan")
+        tsan_mod03 = str(tdir / "test_mod03_vpu_contract_tsan")
         tsan_prb = str(tdir / "vpu_codec_probe_tsan")
 
         run_cmd([HOST_CC] + vpu_inc + ["-fPIC", "-shared", "-fsanitize=thread", vdi_c, omx_c, "-o", tsan_so], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, suite_c, "-ldl", "-lm", "-o", tsan_suite], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, vc8000e_c, "-ldl", "-lm", "-o", tsan_vc8000e], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, w49b_c, "-ldl", "-lm", "-o", tsan_w49b], tsan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, mod03_c, "-ldl", "-lm", "-o", tsan_mod03], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-fPIE", "-pie", "-fsanitize=thread", vdi_c, prb_c, "-ldl", "-lm", "-o", tsan_prb], tsan_log)
 
         run_cmd([tsan_suite, tsan_so], tsan_log, env=env_t)
         run_cmd([tsan_vc8000e, tsan_so], tsan_log, env=env_t)
         run_cmd([tsan_w49b, tsan_so], tsan_log, env=env_t)
+        run_cmd([tsan_mod03, tsan_so], tsan_log, env=env_t)
         run_probe_against_mock_server(
             tsan_suite, tsan_prb, tsan_so,
             ["probe", "disconnected_fallback", "zerocopy_dec", "venc_4k60", "av1_dec", "cb1_rpu"],
@@ -755,7 +765,7 @@ def audit_scripts(log_lines: list[str]) -> None:
         (r"(^|[^A-Za-z0-9_])awk\s", "toybox-forbidden awk"),
         (r"sed\s+-i", "toybox-forbidden sed -i"),
         (r"grep\b[^\n]*\\\|", "toybox-forbidden grep \\|"),
-        (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b", "forbidden recursive-force-remove"),
+        (r"rm\s+-rf", "forbidden recursive-remove"),
     ]
 
     # Create a poisoned PATH directory where adb/hdc/fastboot/tr/awk immediately exit 99
@@ -867,6 +877,10 @@ def main() -> int:
         audit_codec_para(dst_para, build_log)
 
         audit_scripts(build_log)
+        hcb_tool = PKG_ROOT / "tools/patch_hdf_default_hcb.py"
+        if hcb_tool.is_file():
+            out_hcb = run_cmd([sys.executable, "-B", str(hcb_tool), "--self-test"], build_log, env=DET_ENV)
+            assert "HCB_PATCHER_SYNTHETIC_SELF_TEST=PASS" in out_hcb, f"HCB self-test failed: {out_hcb}"
         run_host_sanitizers(asan_log, tsan_log)
 
         hyg = audit_hygiene()

@@ -7,8 +7,8 @@
  *     template_id == 0, version != 0, hmac is all-zero, or hmac carries a failure tag.
  *   - Strips synthetic sample_id injection from extraInfo: Enroll/Authenticate/Identify
  *     always set finger_sample_id = 0ULL (real hardware session only).
- *   - Reports P1-5 uplifted sensorInfo JSON (udSensorCenterYInThousandth=890,
- *     udSensorInTouchLocation="underScreenSensorLow") lifting BouncerView keypad +127vp.
+ *   - Reports calibrated sensorInfo JSON (udSensorCenterXInThousandth=500,
+ *     udSensorCenterYInThousandth=782, udSensorRadiusInPx=92, underScreenSensorHigh).
  *   - Strictly ZERO OLED HBM illumination spot, ZERO fchmod, ZERO abort, ZERO emutls.
  */
 #include "useriam_fp_v2_0.h"
@@ -30,29 +30,143 @@ namespace V2_0 {
 
 namespace {
 
-static constexpr const char *kFpDiagRole = "w49b-t3-fp-vdi-20261129";
+static constexpr const char *kFpDiagRole = "mod08-wsa-fp-vdi-20261205";
+
+enum FpHdiPropertyType : int32_t {
+    kPropAuthSubType    = 1, /* Framework ATTR_PIN_SUB_TYPE (100021 / 0x186b5) */
+    kPropLockoutDur     = 2, /* Framework ATTR_LOCKOUT_DURATION (100010 / 0x186aa) */
+    kPropRemainAttempts = 3, /* Framework ATTR_REMAIN_ATTEMPTS (100009 / 0x186a9) */
+    kPropEnrollProgress = 4, /* Framework ATTR_ENROLL_PROGRESS (100035 / 0x186c3) */
+    kPropSensorInfo     = 5, /* Framework ATTR_SENSOR_INFO (100036 / 0x186c4) */
+};
+
+static constexpr uint32_t kPropMaskAuthSubType    = (1u << 0);
+static constexpr uint32_t kPropMaskLockoutDur     = (1u << 1);
+static constexpr uint32_t kPropMaskRemainAttempts = (1u << 2);
+static constexpr uint32_t kPropMaskEnrollProgress = (1u << 3);
+static constexpr uint32_t kPropMaskSensorInfo     = (1u << 4);
+static constexpr uint32_t kPropMaskAll            = 0x1Fu;
+
+static const char *classifyTipKind(int32_t tipCode, int *outVibEligible, int *outRefreshAct)
+{
+    int vib = 0;
+    int ref = 0;
+    const char *kind = "other";
+    switch (tipCode) {
+    case 0:
+        kind = "good_0";
+        break;
+    case DIJUN_FP_TIP_OHOS_FINGER_DOWN:
+        kind = "finger_down_6";
+        ref = 1;
+        break;
+    case DIJUN_FP_TIP_OHOS_FINGER_UP:
+        kind = "finger_up_7";
+        break;
+    case DIJUN_FP_TIP_OHOS_SINGLE_PRESS_RESULT:
+        kind = "single_press_10001";
+        break;
+    case DIJUN_FP_TIP_OHOS_SAME_FINGER_AREA:
+        kind = "same_area_10002";
+        vib = 1;
+        ref = 1;
+        break;
+    case DIJUN_FP_TIP_OHOS_ALREADY_ENROLLED:
+        kind = "already_enrolled_10003";
+        vib = 1;
+        break;
+    case DIJUN_FP_TIP_OHOS_TOO_WET:
+        kind = "too_wet_10004";
+        break;
+    case DIJUN_FP_TIP_OHOS_ENROLL_PROGRESS:
+        kind = "enroll_progress_10005";
+        vib = 1;
+        ref = 1;
+        break;
+    default:
+        break;
+    }
+    if (outVibEligible != nullptr) *outVibEligible = vib;
+    if (outRefreshAct != nullptr) *outRefreshAct = ref;
+    return kind;
+}
+
+static bool hasExactJsonIntField(const char *json, const char *keyColonNum)
+{
+    if (!json || !keyColonNum) {
+        return false;
+    }
+    const char *p = std::strstr(json, keyColonNum);
+    if (!p) {
+        return false;
+    }
+    char next = p[std::strlen(keyColonNum)];
+    return (next == ',' || next == '}' || next == ' ' || next == '\t');
+}
+
+static bool isCalibratedSensorInfoJson(const char *json)
+{
+    if (!json || json[0] != '{') {
+        return false;
+    }
+    size_t len = std::strlen(json);
+    while (len > 0u && (json[len - 1u] == ' ' || json[len - 1u] == '\t' ||
+                        json[len - 1u] == '\r' || json[len - 1u] == '\n')) {
+        --len;
+    }
+    if (len < 2u || json[len - 1u] != '}') {
+        return false;
+    }
+    return hasExactJsonIntField(json, "\"udSensorCenterXInThousandth\":500") &&
+           hasExactJsonIntField(json, "\"udSensorCenterYInThousandth\":782") &&
+           hasExactJsonIntField(json, "\"udSensorRadiusInPx\":92");
+}
+
+static bool isDeferrableColdbootStateCmd(int32_t commandId)
+{
+    /* Strictly whitelisted non-cryptographic OHOS UI/display state sync commands
+     * that FINGERPRINT_AUTH_SA fires during early boot before sidecar creates fp.v1.
+     * Security/auth/template/touch commands are NEVER deferred (strictly Fail-Closed). */
+    return commandId == DIJUN_FP_CMD_INIT_ALGORITHM ||
+           commandId == DIJUN_FP_CMD_SCREEN_ON || commandId == DIJUN_FP_CMD_SCREEN_OFF ||
+           commandId == DIJUN_FP_CMD_BLIND_MODE_ON || commandId == DIJUN_FP_CMD_BLIND_MODE_OFF ||
+           commandId == 20201 || commandId == 20206 || commandId == 20207 ||
+           commandId == 20310 || commandId == 20315;
+}
 
 struct FpEventDispatchCtx {
     sptr<IExecutorCallback> cb;
     sptr<ISaCommandCallback> sa_cb;
 };
 
-static bool isValidSuccessFpEvent(const struct dijun_fp_async_evt &ev)
+static bool isValidSuccessFpEvent(const struct dijun_fp_async_evt &ev, const char **outReason)
 {
-    if (ev.result_or_tip_code != 0 || ev.template_id == 0ULL) {
+    if (ev.result_or_tip_code != 0) {
+        if (outReason != nullptr) *outReason = "nonzero_rc";
+        return false;
+    }
+    if (ev.template_id == 0ULL) {
+        if (outReason != nullptr) *outReason = "tid_zero";
         return false;
     }
     if (ev.auth_token.version != 0u) {
+        if (outReason != nullptr) *outReason = "bad_hat_ver";
         return false;
     }
     if (std::memcmp(ev.auth_token.hmac, "DJFFW4", 6u) == 0) {
+        if (outReason != nullptr) *outReason = "fail_tag";
         return false;
     }
     uint8_t nonzero = 0u;
     for (size_t i = 0; i < sizeof(ev.auth_token.hmac); ++i) {
         nonzero |= ev.auth_token.hmac[i];
     }
-    return nonzero != 0u;
+    if (nonzero == 0u) {
+        if (outReason != nullptr) *outReason = "zero_hmac";
+        return false;
+    }
+    if (outReason != nullptr) *outReason = "ok";
+    return true;
 }
 
 static void appendFpAttrU32(std::vector<uint8_t> &out, uint32_t v)
@@ -177,16 +291,22 @@ static void dispatch_fp_evt(const struct dijun_sc_hdr *hdr,
             usleep(20000);
         } else if (ev.result_or_tip_code == DIJUN_FP_TIP_OHOS_FINGER_DOWN ||
                    ev.result_or_tip_code == DIJUN_FP_TIP_OHOS_FINGER_UP) {
-            dijun_fp_diag::Log(kFpDiagRole, "OnTip sched=%llu code=%d hbm=%u",
+            int vibElig = 0, refAct = 0;
+            const char *kind = classifyTipKind(ev.result_or_tip_code, &vibElig, &refAct);
+            dijun_fp_diag::Log(kFpDiagRole, "OnTip sched=%llu code=%d kind=%s vib=%d ref=%d cb=%d hbm=%u",
                                static_cast<unsigned long long>(ev.schedule_id),
-                               ev.result_or_tip_code, ev.oled_hbm_spot);
+                               ev.result_or_tip_code, kind, vibElig, refAct,
+                               ctx->cb != nullptr ? 1 : 0, ev.oled_hbm_spot);
             if (ctx->cb != nullptr) {
                 std::vector<uint8_t> emptyExtra;
                 ctx->cb->OnTip(ev.result_or_tip_code, emptyExtra);
             }
         } else {
-            uint32_t enrollPct = ev.remaining_pct <= 100u ? (100u - ev.remaining_pct) : 100u;
             uint32_t remSamples = ev.remaining_samples;
+            uint32_t enrollPct = ev.remaining_pct <= 100u ? (100u - ev.remaining_pct) : 0u;
+            if (remSamples > 0u && enrollPct >= 100u) {
+                enrollPct = 99u;
+            }
             char jbuf[96];
             int jlen = std::snprintf(jbuf, sizeof(jbuf),
                                      "{\"enrollPercentage\":%u,\"remainingSamples\":%u}",
@@ -196,9 +316,13 @@ static void dispatch_fp_evt(const struct dijun_sc_hdr *hdr,
             } else if (static_cast<size_t>(jlen) >= sizeof(jbuf)) {
                 jlen = static_cast<int>(sizeof(jbuf) - 1u);
             }
-            dijun_fp_diag::Log(kFpDiagRole, "OnTip sched=%llu code=%d enrollPct=%u remSamples=%u hbm=%u",
+            int vibElig = 0, refAct = 0;
+            const char *kind = classifyTipKind(ev.result_or_tip_code, &vibElig, &refAct);
+            dijun_fp_diag::Log(kFpDiagRole,
+                               "OnTip sched=%llu code=%d kind=%s enrollPct=%u remSamples=%u vib=%d ref=%d extraLen=%d cb=%d hbm=%u",
                                static_cast<unsigned long long>(ev.schedule_id),
-                               ev.result_or_tip_code, enrollPct, remSamples, ev.oled_hbm_spot);
+                               ev.result_or_tip_code, kind, enrollPct, remSamples,
+                               vibElig, refAct, jlen, ctx->cb != nullptr ? 1 : 0, ev.oled_hbm_spot);
             if (ctx->cb != nullptr) {
                 std::vector<uint8_t> tipExtra(reinterpret_cast<const uint8_t *>(jbuf),
                                               reinterpret_cast<const uint8_t *>(jbuf) + jlen);
@@ -207,11 +331,14 @@ static void dispatch_fp_evt(const struct dijun_sc_hdr *hdr,
         }
     } else if (ev.evt_kind == DIJUN_FP_EVT_RESULT) {
         int32_t effRc = ev.result_or_tip_code;
-        if (effRc == 0 && !isValidSuccessFpEvent(ev)) {
+        const char *denyReason = "ok";
+        if (effRc == 0 && !isValidSuccessFpEvent(ev, &denyReason)) {
             effRc = 1;
-            dijun_fp_diag::Log(kFpDiagRole, "SECURITY_BLOCK invalid OnResult(0) sched=%llu tid=%llu -> forced rc=1",
+            dijun_fp_diag::Log(kFpDiagRole,
+                               "SECURITY_BLOCK invalid OnResult(0) sched=%llu tid=%llu ver=%u reason=%s -> forced rc=1",
                                static_cast<unsigned long long>(ev.schedule_id),
-                               static_cast<unsigned long long>(ev.template_id));
+                               static_cast<unsigned long long>(ev.template_id),
+                               static_cast<unsigned>(ev.auth_token.version), denyReason);
         }
         dijun_fp_diag::Log(kFpDiagRole, "OnResult sched=%llu rc=%d remain=%d lockMs=%d hbm=%u",
                            static_cast<unsigned long long>(ev.schedule_id),
@@ -400,17 +527,19 @@ public:
         struct dijun_fp_info_resp resp;
         std::memset(&resp, 0, sizeof(resp));
         uint32_t rlen = 0;
-        int32_t rc = dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                       DIJUN_FP_OP_GET_EXECUTOR_INFO,
-                                       nullptr, 0,
-                                       reinterpret_cast<uint8_t *>(&resp), sizeof(resp), &rlen,
-                                       nullptr, nullptr);
+        const int waitMs = resolveColdbootRpcWaitMs(2500, 12000);
+        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                             DIJUN_FP_OP_GET_EXECUTOR_INFO,
+                                             nullptr, 0,
+                                             reinterpret_cast<uint8_t *>(&resp), sizeof(resp), &rlen,
+                                             nullptr, nullptr, waitMs);
         const uint32_t minInfoLen = static_cast<uint32_t>(offsetof(struct dijun_fp_info_resp, sensor_info));
         if (rc != 0 || rlen < minInfoLen) {
             int32_t err = rc != 0 ? rc : -EIO;
-            dijun_fp_diag::Log(kFpDiagRole, "GetExecutorInfo err rc=%d rlen=%u", err, rlen);
+            dijun_fp_diag::Log(kFpDiagRole, "GetExecutorInfo err rc=%d rlen=%u waitMs=%d", err, rlen, waitMs);
             return err;
         }
+        markSidecarReadyAndFlushDeferred();
         info.sensorId        = resp.sensor_id;
         info.executorMatcher = resp.executor_matcher;
         info.maxTemplateAcl  = resp.max_template_acl >= 4u ? resp.max_template_acl : 5u;
@@ -419,7 +548,7 @@ public:
         info.esl             = resp.esl >= 3 ? resp.esl : 3;
         info.publicKey.assign(resp.public_key, resp.public_key + 32);
         info.extraInfo.clear();
-        dijun_fp_diag::Log(kFpDiagRole, "GetExecutorInfo rev=postw48-fp-us-dualmode-20261128 sensor=%u authType=%d acl=%u esl=%d ultrasonic=%u rc=0",
+        dijun_fp_diag::Log(kFpDiagRole, "GetExecutorInfo rev=w49f-t5-fp-vdi-20261130 sensor=%u authType=%d acl=%u esl=%d ultrasonic=%u rc=0",
                            info.sensorId, info.authType, info.maxTemplateAcl, info.esl, resp.ultrasonic_flag);
         return 0;
     }
@@ -517,9 +646,9 @@ public:
     {
         struct dijun_fp_cancel_req req = { scheduleId };
         uint32_t rlen = 0;
-        int32_t rc = dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                       DIJUN_FP_OP_CANCEL,
-                                       &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr);
+        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                             DIJUN_FP_OP_CANCEL,
+                                             &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr, 1200);
         joinPendingWorker();
         dijun_fp_diag::Log(kFpDiagRole, "Cancel sched=%llu rc=%d",
                            static_cast<unsigned long long>(scheduleId), rc);
@@ -543,9 +672,9 @@ public:
             req.template_ids[i] = templateIdList[i];
         }
         uint32_t rlen = 0;
-        int32_t rc = dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                       DIJUN_FP_OP_DELETE,
-                                       &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr);
+        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                             DIJUN_FP_OP_DELETE,
+                                             &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr, 1500);
         dijun_fp_diag::Log(kFpDiagRole, "Delete cnt=%u rc=%d", req.template_count, rc);
         return rc;
     }
@@ -562,15 +691,16 @@ public:
                 std::memcpy(&treq, extraInfo.data(), sizeof(treq));
                 treq.is_down = (commandId == DIJUN_FP_CMD_TOUCH_DOWN) ? 1u : 0u;
             }
+            treq.finger_sample_id = DIJUN_FP_SAMPLE_TOUCH_ONLY; /* Strip synthetic sample_id injection */
             struct dijun_fp_touch_resp tresp;
             std::memset(&tresp, 0, sizeof(tresp));
             uint32_t rlen = 0;
             FpEventDispatchCtx dctx{callbackObj, getSaCb()};
-            int32_t rc = dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                           DIJUN_FP_OP_TOUCH_EVENT,
-                                           &treq, sizeof(treq),
-                                           reinterpret_cast<uint8_t *>(&tresp), sizeof(tresp), &rlen,
-                                           dispatch_fp_evt, &dctx);
+            int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                                 DIJUN_FP_OP_TOUCH_EVENT,
+                                                 &treq, sizeof(treq),
+                                                 reinterpret_cast<uint8_t *>(&tresp), sizeof(tresp), &rlen,
+                                                 dispatch_fp_evt, &dctx, 800);
             dijun_fp_diag::Log(kFpDiagRole, "TouchEvent down=%u durMs=%u longPress=%u wheelCnt=%u hbm=%u rc=%d",
                                treq.is_down, tresp.press_duration_ms, tresp.long_press_triggered,
                                tresp.wheel_trigger_count, tresp.oled_hbm_spot, rc);
@@ -591,11 +721,23 @@ public:
         struct dijun_fp_screen_cmd_resp resp;
         std::memset(&resp, 0, sizeof(resp));
         uint32_t rlen = 0;
-        int32_t rc = dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                       DIJUN_FP_OP_SCREEN_COMMAND,
-                                       &req, sizeof(req),
-                                       reinterpret_cast<uint8_t *>(&resp), sizeof(resp), &rlen,
-                                       nullptr, nullptr);
+        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                             DIJUN_FP_OP_SCREEN_COMMAND,
+                                             &req, sizeof(req),
+                                             reinterpret_cast<uint8_t *>(&resp), sizeof(resp), &rlen,
+                                             nullptr, nullptr, 350);
+        if (rc == 0) {
+            markSidecarReadyAndFlushDeferred();
+        } else if ((rc == -ENOENT || rc == -ECONNREFUSED) &&
+                   !sidecar_ready_.load(std::memory_order_acquire) &&
+                   isDeferrableColdbootStateCmd(commandId)) {
+            latchDeferredScreenCmd(req);
+            dijun_fp_diag::Log(kFpDiagRole, "SendCommand cmd=%d deferred_coldboot=1 rc=0", commandId);
+            if (callbackObj != nullptr) {
+                callbackObj->OnResult(0, packFpCommandAttributes(0, &resp, sizeof(resp)));
+            }
+            return 0;
+        }
         dijun_fp_diag::Log(kFpDiagRole, "SendCommand cmd=%d screen=%u hbm=%u locked=%u rc=%d",
                            commandId, resp.screen_state, resp.oled_hbm_spot_requested,
                            resp.templates_locked, rc);
@@ -610,7 +752,56 @@ public:
                         const std::vector<int32_t> &propertyTypes,
                         Property &property) override
     {
-        (void)propertyTypes;
+        property.authSubType = 0ULL;
+        property.lockoutDuration = 0;
+        property.remainAttempts = 0;
+        property.enrollmentProgress.clear();
+        property.sensorInfo.clear();
+
+        uint32_t mask = 0u;
+        uint32_t unknownCnt = 0u;
+        int32_t firstUnknown = 0;
+        if (propertyTypes.empty()) {
+            mask = kPropMaskAll;
+        } else {
+            for (int32_t pt : propertyTypes) {
+                switch (pt) {
+                case kPropAuthSubType:
+                case 100021:
+                    mask |= kPropMaskAuthSubType;
+                    break;
+                case kPropLockoutDur:
+                case 100010:
+                    mask |= kPropMaskLockoutDur;
+                    break;
+                case kPropRemainAttempts:
+                case 100009:
+                    mask |= kPropMaskRemainAttempts;
+                    break;
+                case kPropEnrollProgress:
+                case 100035:
+                    mask |= kPropMaskEnrollProgress;
+                    break;
+                case kPropSensorInfo:
+                case 100036:
+                    mask |= kPropMaskSensorInfo;
+                    break;
+                default:
+                    if (unknownCnt == 0u) {
+                        firstUnknown = pt;
+                    }
+                    ++unknownCnt;
+                    break;
+                }
+            }
+            if (mask == 0u) {
+                dijun_fp_diag::Log(kFpDiagRole,
+                                   "GetProperty reject unsupported propertyTypes cnt=%zu first=%d rc=%d",
+                                   propertyTypes.size(), firstUnknown, -EINVAL);
+                return -EINVAL;
+            }
+        }
+
         struct dijun_fp_prop_req req;
         std::memset(&req, 0, sizeof(req));
         req.template_count = static_cast<uint32_t>(templateIdList.size() > 8 ? 8 : templateIdList.size());
@@ -621,34 +812,62 @@ public:
         struct dijun_fp_prop_resp resp;
         std::memset(&resp, 0, sizeof(resp));
         uint32_t rlen = 0;
-        int32_t rc = dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                       DIJUN_FP_OP_GET_PROPERTY,
-                                       &req, sizeof(req),
-                                       reinterpret_cast<uint8_t *>(&resp), sizeof(resp), &rlen,
-                                       nullptr, nullptr);
+        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                             DIJUN_FP_OP_GET_PROPERTY,
+                                             &req, sizeof(req),
+                                             reinterpret_cast<uint8_t *>(&resp), sizeof(resp), &rlen,
+                                             nullptr, nullptr, resolveColdbootRpcWaitMs(1500, 4000));
         const uint32_t minPropLen = static_cast<uint32_t>(offsetof(struct dijun_fp_prop_resp, enrollment_progress));
         if (rc != 0 || rlen < minPropLen) {
-            return rc != 0 ? rc : -EIO;
+            int32_t err = rc != 0 ? rc : -EIO;
+            dijun_fp_diag::Log(kFpDiagRole, "GetProperty err rc=%d rlen=%u mask=0x%x", err, rlen, mask);
+            return err;
         }
-        property.authSubType     = resp.auth_sub_type ? resp.auth_sub_type : 20000ULL;
-        property.lockoutDuration = resp.lockout_duration_ms;
-        property.remainAttempts  = resp.remain_attempts;
+        markSidecarReadyAndFlushDeferred();
+
+        if ((mask & kPropMaskAuthSubType) != 0u) {
+            property.authSubType = resp.auth_sub_type ? resp.auth_sub_type : 20000ULL;
+        }
+        if ((mask & kPropMaskLockoutDur) != 0u) {
+            property.lockoutDuration = resp.lockout_duration_ms;
+        }
+        if ((mask & kPropMaskRemainAttempts) != 0u) {
+            property.remainAttempts = resp.remain_attempts;
+        }
+        bool sensorFallback = false;
         if (rlen >= sizeof(resp)) {
             resp.enrollment_progress[sizeof(resp.enrollment_progress) - 1u] = '\0';
             resp.sensor_info[sizeof(resp.sensor_info) - 1u] = '\0';
-            property.enrollmentProgress = (resp.enrollment_progress[0] == '{')
-                                          ? resp.enrollment_progress
-                                          : DIJUN_FP_ENROLL_PROGRESS_IDLE_JSON;
-            const bool calibrated = (resp.sensor_info[0] == '{' &&
-                                     std::strstr(resp.sensor_info, "\"udSensorCenterYInThousandth\":782") != nullptr &&
-                                     std::strstr(resp.sensor_info, "\"udSensorRadiusInPx\":92") != nullptr);
-            property.sensorInfo         = calibrated
-                                          ? resp.sensor_info
-                                          : DIJUN_FP_SENSOR_INFO_JSON;
+            if ((mask & kPropMaskEnrollProgress) != 0u) {
+                property.enrollmentProgress = (resp.enrollment_progress[0] == '{')
+                                              ? resp.enrollment_progress
+                                              : DIJUN_FP_ENROLL_PROGRESS_IDLE_JSON;
+            }
+            if ((mask & kPropMaskSensorInfo) != 0u) {
+                if (isCalibratedSensorInfoJson(resp.sensor_info)) {
+                    property.sensorInfo = resp.sensor_info;
+                } else {
+                    property.sensorInfo = DIJUN_FP_SENSOR_INFO_JSON;
+                    sensorFallback = true;
+                }
+            }
         } else {
-            property.enrollmentProgress = DIJUN_FP_ENROLL_PROGRESS_IDLE_JSON;
-            property.sensorInfo         = DIJUN_FP_SENSOR_INFO_JSON;
+            if ((mask & kPropMaskEnrollProgress) != 0u) {
+                property.enrollmentProgress = DIJUN_FP_ENROLL_PROGRESS_IDLE_JSON;
+            }
+            if ((mask & kPropMaskSensorInfo) != 0u) {
+                property.sensorInfo = DIJUN_FP_SENSOR_INFO_JSON;
+                sensorFallback = true;
+            }
         }
+        if ((mask & kPropMaskSensorInfo) != 0u && property.sensorInfo.empty()) {
+            dijun_fp_diag::Log(kFpDiagRole, "GetProperty failclosed empty sensorInfo mask=0x%x", mask);
+            return -EIO;
+        }
+        dijun_fp_diag::Log(kFpDiagRole,
+                           "GetProperty types=%zu mask=0x%x unk=%u sensorLen=%zu fb=%d rem=%d lockMs=%d rc=0",
+                           propertyTypes.size(), mask, unknownCnt, property.sensorInfo.size(),
+                           sensorFallback ? 1 : 0, property.remainAttempts, property.lockoutDuration);
         return 0;
     }
 
@@ -661,9 +880,23 @@ public:
             req.template_ids[i] = templateIdList[i];
         }
         uint32_t rlen = 0;
-        return dijun_fp_sock_rpc(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                 DIJUN_FP_OP_SET_CACHED_TMPLS,
-                                 &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr);
+        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                             DIJUN_FP_OP_SET_CACHED_TMPLS,
+                                             &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr,
+                                             resolveColdbootRpcWaitMs(1500, 4000));
+        if (rc == 0) {
+            markSidecarReadyAndFlushDeferred();
+            return 0;
+        }
+        if ((rc == -ENOENT || rc == -ECONNREFUSED) && !sidecar_ready_.load(std::memory_order_acquire)) {
+            pthread_mutex_lock(&mu_);
+            deferred_tmpls_ = req;
+            has_deferred_tmpls_ = true;
+            pthread_mutex_unlock(&mu_);
+            dijun_fp_diag::Log(kFpDiagRole, "SetCachedTemplates deferred_coldboot=1 cnt=%u rc=0", req.template_count);
+            return 0;
+        }
+        return rc;
     }
 
     int32_t RegisterSaCommandCallback(const sptr<ISaCommandCallback> &callbackObj) override
@@ -701,6 +934,63 @@ private:
         }
     }
 
+    void latchDeferredScreenCmd(const struct dijun_fp_screen_cmd_req &req)
+    {
+        pthread_mutex_lock(&mu_);
+        for (size_t i = 0; i < deferred_cmds_.size(); ++i) {
+            if (deferred_cmds_[i].command_id == req.command_id) {
+                deferred_cmds_[i] = req;
+                pthread_mutex_unlock(&mu_);
+                return;
+            }
+        }
+        if (deferred_cmds_.size() >= 8u) {
+            deferred_cmds_.erase(deferred_cmds_.begin());
+        }
+        deferred_cmds_.push_back(req);
+        pthread_mutex_unlock(&mu_);
+    }
+
+    int resolveColdbootRpcWaitMs(int steady_ms, int coldboot_ms) const
+    {
+        return sidecar_ready_.load(std::memory_order_acquire) ? steady_ms : coldboot_ms;
+    }
+
+    void markSidecarReadyAndFlushDeferred()
+    {
+        std::vector<struct dijun_fp_screen_cmd_req> pending;
+        struct dijun_fp_delete_req tmpls_to_flush {};
+        bool flush_tmpls = false;
+        pthread_mutex_lock(&mu_);
+        sidecar_ready_.store(true, std::memory_order_release);
+        if (has_deferred_tmpls_) {
+            tmpls_to_flush = deferred_tmpls_;
+            has_deferred_tmpls_ = false;
+            flush_tmpls = true;
+        }
+        if (!deferred_cmds_.empty()) {
+            pending.swap(deferred_cmds_);
+        }
+        pthread_mutex_unlock(&mu_);
+        if (flush_tmpls) {
+            uint32_t rlen = 0;
+            (void)dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                          DIJUN_FP_OP_SET_CACHED_TMPLS,
+                                          &tmpls_to_flush, sizeof(tmpls_to_flush),
+                                          nullptr, 0, &rlen, nullptr, nullptr, 500);
+        }
+        for (const auto &cmd : pending) {
+            struct dijun_fp_screen_cmd_resp r;
+            std::memset(&r, 0, sizeof(r));
+            uint32_t rlen = 0;
+            (void)dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                          DIJUN_FP_OP_SCREEN_COMMAND,
+                                          &cmd, sizeof(cmd),
+                                          reinterpret_cast<uint8_t *>(&r), sizeof(r), &rlen,
+                                          nullptr, nullptr, 100);
+        }
+    }
+
     int32_t startPendingAsyncOp(uint16_t opcode,
                                 const void *req,
                                 uint32_t req_len,
@@ -708,10 +998,11 @@ private:
                                 bool keep_open_after_result)
     {
         joinPendingWorker();
-        int fd = dijun_fp_sock_connect(DIJUN_FP_SOCK_NAME);
+        int fd = dijun_fp_sock_connect_retry(DIJUN_FP_SOCK_NAME, resolveColdbootRpcWaitMs(2500, 5000));
         if (fd < 0) {
             return fd;
         }
+        markSidecarReadyAndFlushDeferred();
         int rc = dijun_fp_sock_send(fd, DIJUN_SUBSYS_FP, DIJUN_MSG_REQ, opcode, 1u, req, req_len);
         if (rc != 0) {
             close(fd);
@@ -771,6 +1062,10 @@ private:
     bool has_worker_ = false;
     pthread_t worker_th_ = 0;
     std::atomic<bool> worker_stop_{false};
+    std::atomic<bool> sidecar_ready_{false};
+    bool has_deferred_tmpls_ = false;
+    struct dijun_fp_delete_req deferred_tmpls_ {};
+    std::vector<struct dijun_fp_screen_cmd_req> deferred_cmds_;
     sptr<ISaCommandCallback> sa_cb_ = nullptr;
 };
 
@@ -810,6 +1105,12 @@ __attribute__((visibility("default")))
 OHOS::HDI::FingerprintAuth::V2_0::IFingerprintAuthInterface *FingerprintAuthInterfaceImplGetInstance(void)
 {
     return new (std::nothrow) OHOS::HDI::FingerprintAuth::V2_0::FingerprintAuthInterfaceService();
+}
+
+__attribute__((visibility("default")))
+void FingerprintAuthInterfaceImplRelease(OHOS::HDI::FingerprintAuth::V2_0::IFingerprintAuthInterface *instance)
+{
+    delete instance;
 }
 
 } // extern "C"

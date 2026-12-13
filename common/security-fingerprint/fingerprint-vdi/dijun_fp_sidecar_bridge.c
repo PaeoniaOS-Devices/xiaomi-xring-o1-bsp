@@ -113,10 +113,14 @@ struct dijun_fp_bridge {
     int fp_dev_fd;
     int nl_fd;
     int client_fds[DIJUN_FP_MAX_CLIENTS];
+    uint32_t client_uids[DIJUN_FP_MAX_CLIENTS];
+    int32_t  client_pids[DIJUN_FP_MAX_CLIENTS];
 
     struct dijun_goodix_hal *hal;
+    uint32_t                 hal_users;
 
     pthread_mutex_t mu;
+    pthread_cond_t  hal_drain_cv;
     pthread_t       loop_th;
     bool            running;
     bool            stop_flag;
@@ -169,7 +173,20 @@ struct dijun_fp_bridge {
     uint8_t  seen_ta_hat_hashes[DIJUN_FP_HAT_REPLAY_RING][32];
     uint32_t seen_ta_hat_head;
     uint32_t seen_ta_hat_cnt;
+
+    /* MOD08 read-only enroll_active contract & SO_PEERCRED denial audit */
+    int      enroll_active_written; /* -1=uninit, 0=inactive, 1=active */
+    uint64_t enroll_active_since_ms;
+    uint64_t enroll_active_timeout_ms;
+    bool     enroll_active_timed_out;
+    uint32_t peer_deny_count;
+
+    /* R2 Track 3: bound socket inode guard against external world-writable mode drift */
+    ino_t    bound_sock_ino;
+    uint64_t last_sock_perm_check_ms;
 };
+
+extern int dijun_goodix_hal_copy_enroll_diag(struct dijun_goodix_hal *h, char *out, size_t cap);
 
 static uint64_t bswap64_u64(uint64_t x)
 {
@@ -225,13 +242,25 @@ int dijun_fp_eval_mode_conf(const char *conf_path,
     out_state->battery_soc_pct         = -1;
 
     if (conf_path && conf_path[0]) {
-        int fd = open(conf_path, O_RDONLY | O_CLOEXEC);
+        int fd = open(conf_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
-            char buf[2048];
-            ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+            struct stat sb;
+            char buf[4096];
+            size_t off = 0u;
+            bool ok = (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode));
+            while (ok && off < sizeof(buf) - 1u) {
+                ssize_t n = read(fd, buf + off, sizeof(buf) - 1u - off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+                if (n == 0) break;
+                off += (size_t)n;
+            }
             close(fd);
-            if (n > 0) {
-                buf[n] = '\0';
+            if (ok && off > 0u && memchr(buf, '\0', off) == NULL) {
+                buf[off] = '\0';
                 const char *p = buf;
                 while (*p) {
                     const char *eol = strchr(p, '\n');
@@ -244,13 +273,23 @@ int dijun_fp_eval_mode_conf(const char *conf_path,
                     while (*s == ' ' || *s == '\t') s++;
                     if (*s != '#' && *s != '\0') {
                         if (strncmp(s, "blind_unlock=", 13) == 0) {
-                            out_state->configured_blind_unlock = (atoi(s + 13) != 0) ? 1 : 0;
+                            char *ep = NULL; errno = 0;
+                            long v = strtol(s + 13, &ep, 10);
+                            if (errno != ERANGE && ep != s + 13) {
+                                out_state->configured_blind_unlock = (v != 0L) ? 1 : 0;
+                            }
                         } else if (strncmp(s, "low_bat_cutoff_pct=", 19) == 0) {
-                            int c = atoi(s + 19);
-                            if (c >= 1 && c <= 80) out_state->low_bat_cutoff_pct = c;
+                            char *ep = NULL; errno = 0;
+                            long c = strtol(s + 19, &ep, 10);
+                            if (errno != ERANGE && ep != s + 19 && c >= 1L && c <= 80L) {
+                                out_state->low_bat_cutoff_pct = (int32_t)c;
+                            }
                         } else if (strncmp(s, "haptic_ms=", 10) == 0) {
-                            int h = atoi(s + 10);
-                            if (h >= 0 && h <= 40) out_state->haptic_ms = h;
+                            char *ep = NULL; errno = 0;
+                            long h = strtol(s + 10, &ep, 10);
+                            if (errno != ERANGE && ep != s + 10 && h >= 0L && h <= 40L) {
+                                out_state->haptic_ms = (int32_t)h;
+                            }
                         }
                     }
                     if (!eol) break;
@@ -326,34 +365,166 @@ static void bridge_diag_log(const struct dijun_fp_bridge *b, const char *fmt, ..
         return;
     }
     char path[320];
-    snprintf(path, sizeof(path), "%s/fp_sidecar_diag.log", b->state_dir);
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    int pn = snprintf(path, sizeof(path), "%s/fp_sidecar_diag.log", b->state_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) {
+        return;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0640);
     if (fd < 0) {
         return;
     }
     struct stat st;
-    if (fstat(fd, &st) == 0 && st.st_size >= 256 * 1024) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size >= 256 * 1024) {
         close(fd);
         return;
     }
-    char line[320];
+    char line[384];
     int n = snprintf(line, sizeof(line), "[%llu] %s: ",
                      (unsigned long long)mono_ms_now(), DIJUN_FP_BRIDGE_BUILD_TAG);
-    if (n < 0) n = 0;
-    if ((size_t)n < sizeof(line) - 2u) {
+    size_t pos = (n > 0) ? (size_t)n : 0u;
+    if (pos >= sizeof(line) - 1u) {
+        pos = sizeof(line) - 2u;
+    } else if (pos < sizeof(line) - 2u) {
         va_list ap;
         va_start(ap, fmt);
-        int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 1u, fmt, ap);
+        int m = vsnprintf(line + pos, sizeof(line) - pos - 1u, fmt, ap);
         va_end(ap);
-        if (m > 0) n += m;
+        if (m > 0) {
+            size_t add = (size_t)m;
+            if (add >= sizeof(line) - pos - 1u) {
+                pos = sizeof(line) - 2u;
+            } else {
+                pos += add;
+            }
+        }
     }
-    if ((size_t)n >= sizeof(line) - 1u) {
-        n = (int)(sizeof(line) - 2u);
-    }
-    line[n++] = '\n';
-    ssize_t wr = write(fd, line, (size_t)n);
+    line[pos++] = '\n';
+    ssize_t wr = write(fd, line, pos);
     (void)wr;
     close(fd);
+}
+
+static uint32_t g_enroll_state_tmp_seq = 0u;
+
+static bool sync_enroll_active_locked(struct dijun_fp_bridge *b, bool active, bool refresh_timer)
+{
+    if (!b) return false;
+    int want = active ? 1 : 0;
+    if (b->enroll_active_written == want) {
+        if (active && refresh_timer) {
+            b->enroll_active_since_ms = mono_ms_now();
+            b->enroll_active_timed_out = false;
+        } else if (!active) {
+            b->enroll_active_since_ms = 0ULL;
+            b->enroll_active_timed_out = false;
+        }
+        return true;
+    }
+    if (!b->state_dir[0]) {
+        b->enroll_active_written = want;
+        b->enroll_active_since_ms = active ? mono_ms_now() : 0ULL;
+        b->enroll_active_timed_out = false;
+        return true;
+    }
+    char path[320], tmp[360];
+    int pn = snprintf(path, sizeof(path), "%s/%s", b->state_dir, DIJUN_FP_ENROLL_ACTIVE_FILE_NAME);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) {
+        return false;
+    }
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) {
+        return false;
+    }
+    uint32_t seq = __atomic_add_fetch(&g_enroll_state_tmp_seq, 1u, __ATOMIC_RELAXED);
+    int tn = snprintf(tmp, sizeof(tmp), "%s/.%s.tmp.%ld.%u",
+                      b->state_dir, DIJUN_FP_ENROLL_ACTIVE_FILE_NAME, (long)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        return false;
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0640);
+    if (fd < 0) {
+        return false;
+    }
+    const char *txt = active ? "1\n" : "0\n";
+    size_t woff = 0u;
+    while (woff < 2u) {
+        ssize_t w = write(fd, txt + woff, 2u - woff);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        woff += (size_t)w;
+    }
+    close(fd);
+    if (woff == 2u) {
+        if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) {
+            (void)unlink(tmp);
+            return false;
+        }
+        if (rename(tmp, path) == 0) {
+            b->enroll_active_written = want;
+            b->enroll_active_since_ms = active ? mono_ms_now() : 0ULL;
+            b->enroll_active_timed_out = false;
+            return true;
+        }
+    }
+    (void)unlink(tmp);
+    return false;
+}
+
+#ifdef DIJUN_HOST_TEST_BUILD
+void dijun_fp_bridge_test_set_enroll_timeout_ms(struct dijun_fp_bridge *b, uint64_t timeout_ms)
+{
+    if (!b) return;
+    pthread_mutex_lock(&b->mu);
+    b->enroll_active_timeout_ms = (timeout_ms > 0ULL) ? timeout_ms : DIJUN_FP_ENROLL_ACTIVE_TIMEOUT_MS;
+    pthread_mutex_unlock(&b->mu);
+}
+#endif
+
+static void clear_active_op_locked(struct dijun_fp_bridge *b)
+{
+    if (!b) return;
+    memset(&(b->op), 0, sizeof(struct fp_active_op));
+    (void)sync_enroll_active_locked(b, false, false);
+}
+
+const char *dijun_fp_opcode_tier(uint16_t opcode)
+{
+    switch (opcode) {
+    case DIJUN_FP_OP_TOUCH_EVENT:
+    case DIJUN_FP_OP_GET_HW_STATUS:
+        return "touch_telemetry";
+    case DIJUN_FP_OP_GET_EXECUTOR_INFO:
+    case DIJUN_FP_OP_GET_PROPERTY:
+    case DIJUN_FP_OP_SCREEN_COMMAND:
+    case DIJUN_FP_OP_SET_CACHED_TMPLS:
+        return "state_query";
+    case DIJUN_FP_OP_ENROLL_START:
+    case DIJUN_FP_OP_AUTHENTICATE:
+    case DIJUN_FP_OP_IDENTIFY:
+    case DIJUN_FP_OP_CANCEL:
+    case DIJUN_FP_OP_DELETE:
+        return "biometric_priv";
+    default:
+        return "unknown";
+    }
+}
+
+bool dijun_fp_uid_is_allowed(uint32_t uid, bool allow_self_uid, uint32_t self_uid)
+{
+    /* Strictly deny uid=1000 (system) and any non-allowlisted UID.
+     * dijun_fod_touch_bridge must run as uid=1115 (fingerprint_auth_host). */
+    if (uid == DIJUN_UID_ROOT ||
+        uid == DIJUN_UID_USERIAM ||
+        uid == DIJUN_UID_USER_AUTH_HOST ||
+        uid == DIJUN_UID_PIN_AUTH_HOST ||
+        uid == DIJUN_UID_FP_AUTH_HOST ||
+        uid == DIJUN_UID_HUKS_SERVICE ||
+        (allow_self_uid && uid == self_uid)) {
+        return true;
+    }
+    return false;
 }
 
 static void refresh_lockout_locked(struct dijun_fp_bridge *b)
@@ -629,6 +800,8 @@ static void emit_enroll_reject_locked(struct dijun_fp_bridge *b,
     fin.remain_attempts     = b->remain_attempts;
     fin.oled_hbm_spot       = 0u;
     fin.auth_token.version  = 0xFEu;
+    static const uint8_t kFailTag[8] = {'D', 'J', 'F', 'F', 'W', '4', '3', '!'};
+    memcpy(fin.auth_token.hmac, kFailTag, sizeof(kFailTag));
     (void)send_frame_fd(target_fd, DIJUN_MSG_ASYNC_EVT, DIJUN_FP_OP_ENROLL_START, 0u, 0, &fin, sizeof(fin));
     bridge_diag_log(b, "enroll_reject sched=%llu reason=%s",
                     (unsigned long long)schedule_id, reason ? reason : "reject");
@@ -775,15 +948,53 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         if (!b->op.active || b->op.op_kind != DIJUN_FP_OP_ENROLL_START) {
             break;
         }
+        /* Fail-Closed BEFORE emitting 100% tip when terminal event reports hw_fid == 0 or slots_full */
+        struct fp_template_rec *term_slot = NULL;
+        if (gev->remaining == 0u) {
+            if (gev->hw_fid == 0u) {
+                int owner_fd = b->op.owner_fd;
+                uint64_t rej_sched = b->op.schedule_id;
+                need_revoke_chal = true;
+                clear_active_op_locked(b);
+                emit_enroll_reject_locked(b, owner_fd, rej_sched, "hw_fid_zero");
+                break;
+            }
+            for (int i = 0; i < DIJUN_MAX_FP_TEMPLATES; ++i) {
+                if (b->tmpls[i].valid && b->tmpls[i].hw_fid == gev->hw_fid) {
+                    term_slot = &b->tmpls[i];
+                    break;
+                }
+            }
+            if (!term_slot) {
+                for (int i = 0; i < DIJUN_MAX_FP_TEMPLATES; ++i) {
+                    if (!b->tmpls[i].valid) {
+                        term_slot = &b->tmpls[i];
+                        break;
+                    }
+                }
+            }
+            if (!term_slot) {
+                int owner_fd = b->op.owner_fd;
+                uint64_t rej_sched = b->op.schedule_id;
+                need_revoke_chal = true;
+                clear_active_op_locked(b);
+                emit_enroll_reject_locked(b, owner_fd, rej_sched, "slots_full");
+                break;
+            }
+        }
         if (b->op.initial_hw_rem == 0u) {
-            b->op.initial_hw_rem = (gev->remaining + 1u) > b->op.total_steps
-                                   ? (gev->remaining + 1u)
+            uint32_t rem_plus_one = (gev->remaining < UINT32_MAX) ? (gev->remaining + 1u) : UINT32_MAX;
+            b->op.initial_hw_rem = (rem_plus_one > b->op.total_steps)
+                                   ? rem_plus_one
                                    : b->op.total_steps;
             if (b->op.initial_hw_rem == 0u) b->op.initial_hw_rem = 4u;
         }
         uint32_t denom = b->op.initial_hw_rem;
         uint32_t rem_s = gev->remaining < denom ? gev->remaining : (denom - 1u);
-        uint32_t rem_pct = (gev->remaining == 0u) ? 0u : ((rem_s * 100u) / denom);
+        uint32_t rem_pct = (gev->remaining == 0u) ? 0u : (uint32_t)(((uint64_t)rem_s * 100ULL) / (uint64_t)denom);
+        if (gev->remaining > 0u && rem_pct == 0u) {
+            rem_pct = 1u; /* Never report 100% progress while samples remain */
+        }
         snprintf(b->last_enroll_progress, sizeof(b->last_enroll_progress),
                  "{\"enrollPercentage\":%u,\"remainingSamples\":%u}",
                  100u - rem_pct, gev->remaining);
@@ -791,7 +1002,7 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         struct dijun_fp_async_evt tip;
         memset(&tip, 0, sizeof(tip));
         tip.evt_kind           = DIJUN_FP_EVT_TIP;
-        tip.result_or_tip_code = 0; /* FINGERPRINT_AUTH_TIP_GOOD */
+        tip.result_or_tip_code = DIJUN_FP_TIP_OHOS_ENROLL_PROGRESS; /* 10005: a11y %, enroll vibrator, RefreshActivity */
         tip.schedule_id        = b->op.schedule_id;
         tip.remaining_pct      = rem_pct;
         tip.remaining_samples  = gev->remaining;
@@ -801,30 +1012,9 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
 
         if (gev->remaining == 0u) {
             need_revoke_chal = true;
-            if (gev->hw_fid == 0u) {
-                emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "hw_fid_zero");
-                memset(&b->op, 0, sizeof(b->op));
-                break;
-            }
-            struct fp_template_rec *slot = NULL;
-            for (int i = 0; i < DIJUN_MAX_FP_TEMPLATES; ++i) {
-                if (b->tmpls[i].valid && b->tmpls[i].hw_fid == gev->hw_fid) {
-                    slot = &b->tmpls[i];
-                    break;
-                }
-            }
-            if (!slot) {
-                for (int i = 0; i < DIJUN_MAX_FP_TEMPLATES; ++i) {
-                    if (!b->tmpls[i].valid) {
-                        slot = &b->tmpls[i];
-                        break;
-                    }
-                }
-            }
-            if (!slot) {
-                emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "slots_full");
-                memset(&b->op, 0, sizeof(b->op));
-                break;
+            struct fp_template_rec *slot = term_slot;
+            if (b->next_fp_tid == 0ULL) {
+                b->next_fp_tid = 1ULL;
             }
             slot->valid         = true;
             slot->user_id       = b->op.user_id ? b->op.user_id : 100u;
@@ -853,11 +1043,13 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
             dijun_fp_sign_hw_auth_token(b->hmac_key, &fin.auth_token);
             save_state_locked(b);
 
-            (void)send_frame_fd(b->op.owner_fd, DIJUN_MSG_ASYNC_EVT, DIJUN_FP_OP_ENROLL_START, 0u, 0, &fin, sizeof(fin));
+            int owner_fd = b->op.owner_fd;
+            uint64_t done_sched = b->op.schedule_id;
+            clear_active_op_locked(b);
+            (void)send_frame_fd(owner_fd, DIJUN_MSG_ASYNC_EVT, DIJUN_FP_OP_ENROLL_START, 0u, 0, &fin, sizeof(fin));
             bridge_diag_log(b, "enroll_hw_ok sched=%llu uid=%u hw_fid=%u tid=%llu",
-                            (unsigned long long)b->op.schedule_id, slot->user_id,
+                            (unsigned long long)done_sched, slot->user_id,
                             slot->hw_fid, (unsigned long long)slot->template_id);
-            memset(&b->op, 0, sizeof(b->op));
         }
         break;
     }
@@ -869,10 +1061,13 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         }
         refresh_lockout_locked(b);
         if (b->templates_locked || b->remain_attempts <= 0 || b->lockout_ms > 0) {
-            emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                    resolve_op_uid_locked(b), false, "locked_before_match");
+            int owner_fd = b->op.owner_fd;
+            uint16_t op_kind = b->op.op_kind;
+            uint64_t sched_id = b->op.schedule_id;
+            uint32_t op_uid = resolve_op_uid_locked(b);
             need_cancel_hal = (b->mfp_aidl_ready != 0u);
-            memset(&b->op, 0, sizeof(b->op));
+            clear_active_op_locked(b);
+            emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, false, "locked_before_match");
             break;
         }
 
@@ -900,10 +1095,13 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         if (!matched || !gev->has_hat ||
             !seal_verified_hw_token(b, b->op.challenge, matched->user_id,
                                     matched->template_id, gev->raw_hat, &sealed_tok)) {
-            emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                    resolve_op_uid_locked(b), true, "unmapped_fid_or_bad_hat");
+            int owner_fd = b->op.owner_fd;
+            uint16_t op_kind = b->op.op_kind;
+            uint64_t sched_id = b->op.schedule_id;
+            uint32_t op_uid = resolve_op_uid_locked(b);
             need_cancel_hal = (b->mfp_aidl_ready != 0u);
-            memset(&b->op, 0, sizeof(b->op));
+            clear_active_op_locked(b);
+            emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "unmapped_fid_or_bad_hat");
             break;
         }
 
@@ -943,13 +1141,16 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         res.remain_attempts    = 5;
         res.oled_hbm_spot      = 0u;
         res.auth_token         = sealed_tok;
-        (void)send_frame_fd(b->op.owner_fd, DIJUN_MSG_ASYNC_EVT, b->op.op_kind, 0u, 0, &res, sizeof(res));
+        int auth_owner_fd = b->op.owner_fd;
+        uint16_t auth_op_kind = b->op.op_kind;
+        uint64_t auth_sched = b->op.schedule_id;
+        clear_active_op_locked(b);
+        (void)send_frame_fd(auth_owner_fd, DIJUN_MSG_ASYNC_EVT, auth_op_kind, 0u, 0, &res, sizeof(res));
 
         bridge_diag_log(b, "auth_hw_ok sched=%llu uid=%u hw_fid=%u tid=%llu",
-                        (unsigned long long)b->op.schedule_id, matched->user_id,
+                        (unsigned long long)auth_sched, matched->user_id,
                         matched->hw_fid, (unsigned long long)matched->template_id);
         wipe_bytes(&sealed_tok, sizeof(sealed_tok));
-        memset(&b->op, 0, sizeof(b->op));
         break;
     }
 
@@ -958,13 +1159,16 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
             (b->op.op_kind != DIJUN_FP_OP_AUTHENTICATE && b->op.op_kind != DIJUN_FP_OP_IDENTIFY)) {
             break;
         }
-        emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                resolve_op_uid_locked(b), true, "hw_sensor_mismatch");
+        int owner_fd = b->op.owner_fd;
+        uint16_t op_kind = b->op.op_kind;
+        uint64_t sched_id = b->op.schedule_id;
+        uint32_t op_uid = resolve_op_uid_locked(b);
         /* FP-BUG-01: OHOS UserAuth finishes scheduleId on OnResult(1) and schedules a fresh
          * Authenticate on retry, while Android ISession stays active after onAuthenticationFailed;
          * explicitly cancel the HAL session outside b->mu so retry never races ERROR_BUSY/CANCELED. */
         need_cancel_hal = (b->mfp_aidl_ready != 0u);
-        memset(&b->op, 0, sizeof(b->op));
+        clear_active_op_locked(b);
+        emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "hw_sensor_mismatch");
         break;
     }
 
@@ -976,10 +1180,16 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         b->hw_lockout_dirty = true;
         save_state_locked(b);
         if (b->op.active) {
-            emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                    resolve_op_uid_locked(b), false, "hw_lockout");
+            int owner_fd = b->op.owner_fd;
+            uint16_t op_kind = b->op.op_kind;
+            uint64_t sched_id = b->op.schedule_id;
+            uint32_t op_uid = resolve_op_uid_locked(b);
+            if (op_kind == DIJUN_FP_OP_ENROLL_START) {
+                need_revoke_chal = true;
+            }
             need_cancel_hal = (b->mfp_aidl_ready != 0u);
-            memset(&b->op, 0, sizeof(b->op));
+            clear_active_op_locked(b);
+            emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, false, "hw_lockout");
         }
         break;
     }
@@ -989,23 +1199,27 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
             need_revoke_chal = true;
         }
+        int err_owner_fd = b->op.owner_fd;
+        uint16_t err_op_kind = b->op.op_kind;
+        uint64_t err_sched = b->op.schedule_id;
+        uint32_t err_uid = resolve_op_uid_locked(b);
+        clear_active_op_locked(b);
         if (gev->code == 5) {
             /* FINGERPRINT_ERROR_CANCELED */
             struct dijun_fp_async_evt ev;
             memset(&ev, 0, sizeof(ev));
             ev.evt_kind           = DIJUN_FP_EVT_RESULT;
             ev.result_or_tip_code = 2;
-            ev.schedule_id        = b->op.schedule_id;
+            ev.schedule_id        = err_sched;
             ev.remain_attempts    = b->remain_attempts;
             ev.oled_hbm_spot      = 0u;
-            (void)send_frame_fd(b->op.owner_fd, DIJUN_MSG_ASYNC_EVT, b->op.op_kind, 0u, 0, &ev, sizeof(ev));
-        } else if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
-            emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "hw_error");
+            (void)send_frame_fd(err_owner_fd, DIJUN_MSG_ASYNC_EVT, err_op_kind, 0u, 0, &ev, sizeof(ev));
+        } else if (err_op_kind == DIJUN_FP_OP_ENROLL_START) {
+            emit_enroll_reject_locked(b, err_owner_fd, err_sched, "hw_error");
         } else {
-            emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                    resolve_op_uid_locked(b), false, "hw_error");
+            emit_auth_reject_locked(b, err_owner_fd, err_op_kind, err_sched,
+                                    err_uid, false, "hw_error");
         }
-        memset(&b->op, 0, sizeof(b->op));
         break;
     }
 
@@ -1015,6 +1229,10 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
 
     struct dijun_goodix_hal *hal_for_cancel = need_cancel_hal ? b->hal : NULL;
     struct dijun_goodix_hal *hal_for_rev    = need_revoke_chal ? b->hal : NULL;
+    bool pinned_hal = (hal_for_cancel != NULL || hal_for_rev != NULL);
+    if (pinned_hal) {
+        b->hal_users++;
+    }
     pthread_mutex_unlock(&b->mu);
 
     if (hal_for_cancel) {
@@ -1022,6 +1240,16 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
     }
     if (hal_for_rev) {
         (void)dijun_goodix_hal_revoke_challenge(hal_for_rev);
+    }
+    if (pinned_hal) {
+        pthread_mutex_lock(&b->mu);
+        if (b->hal_users > 0u) {
+            b->hal_users--;
+        }
+        if (b->hal_users == 0u) {
+            pthread_cond_broadcast(&b->hal_drain_cv);
+        }
+        pthread_mutex_unlock(&b->mu);
     }
 }
 
@@ -1058,6 +1286,23 @@ int dijun_fp_bridge_get_nl_fd_for_test(const struct dijun_fp_bridge *b)
 
 static void probe_hardware_backends_inner(struct dijun_fp_bridge *b, bool is_reprobe)
 {
+    /* R2 Track 3: On reprobe, close the stale HAL/ISession BEFORE opening a new one so
+     * single-session mfp-daemon AIDL V4 / shared Goodix HAL callbacks cannot be torn down
+     * by a trailing old_session->close() after createSession() succeeds. */
+    if (is_reprobe) {
+        pthread_mutex_lock(&b->mu);
+        struct dijun_goodix_hal *stale_hal = b->hal;
+        b->hal            = NULL;
+        b->mfp_aidl_ready = 0u;
+        while (b->hal_users > 0u) {
+            pthread_cond_wait(&b->hal_drain_cv, &b->mu);
+        }
+        pthread_mutex_unlock(&b->mu);
+        if (stale_hal) {
+            dijun_goodix_hal_close(stale_hal);
+        }
+    }
+
     struct dijun_goodix_hal_cfg hcfg;
     memset(&hcfg, 0, sizeof(hcfg));
     hcfg.goodix_so_path = b->cfg.goodix_so_path;
@@ -1072,6 +1317,17 @@ static void probe_hardware_backends_inner(struct dijun_fp_bridge *b, bool is_rep
     bool direct_hw = dijun_fp_should_open_direct_hw_nodes(new_mask,
                                                           mfp_pid,
                                                           b->cfg.test_hal_ops != NULL);
+#ifndef DIJUN_HOST_TEST_BUILD
+    /* R2 Track 3: On OS4.0.5.0 dijun where /vendor/bin/hw/mfp-daemon manages /dev/xiaomi-fp
+     * and netlink 29, NEVER open+close /dev/xiaomi-fp or bind netlink 29 before mfp-daemon
+     * starts (fp_release() unconditionally calls free_irq() without refcount!). */
+    if (direct_hw && !b->cfg.test_hal_ops && access("/vendor/bin/hw/mfp-daemon", X_OK) == 0) {
+        const char *allow_hmi = getenv("DIJUN_FP_ALLOW_DIRECT_HMI");
+        if (!allow_hmi || allow_hmi[0] != '1' || allow_hmi[1] != '\0') {
+            direct_hw = false;
+        }
+    }
+#endif
     const char *nl_mode = "disabled";
     uint32_t dev_ready = 0u;
     uint8_t fw_byte = b->fw_info_byte;
@@ -1143,6 +1399,11 @@ static void probe_hardware_backends_inner(struct dijun_fp_bridge *b, bool is_rep
     b->fw_info_byte           = fw_byte;
     b->netlink_ready          = nl_ready;
     b->fingerdown_sysfs_ready = sysfs_ready;
+    if (old_hal) {
+        while (b->hal_users > 0u) {
+            pthread_cond_wait(&b->hal_drain_cv, &b->mu);
+        }
+    }
     pthread_mutex_unlock(&b->mu);
 
     if (old_hal) {
@@ -1246,12 +1507,14 @@ enum deferred_hal_action {
     DEF_HAL_RESET_LOCKOUT,
     DEF_HAL_PTR_DOWN,
     DEF_HAL_PTR_UP,
+    DEF_HAL_SCREEN_STATE,
 };
 
 struct deferred_hal_call {
     enum deferred_hal_action act;
     bool     auto_reset_lockout;
     bool     replay_ptr_down;
+    bool     screen_on;
     uint32_t uid;
     uint64_t chal_or_op;
     uint64_t sched_id;
@@ -1266,17 +1529,38 @@ struct deferred_hal_call {
 
 static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferred_hal_call *d)
 {
-    if (!b || !b->hal || d->act == DEF_HAL_NONE) {
+    if (!b || d->act == DEF_HAL_NONE) {
+        return;
+    }
+    pthread_mutex_lock(&b->mu);
+    struct dijun_goodix_hal *hal = b->hal;
+    if (hal) {
+        b->hal_users++;
+    }
+    pthread_mutex_unlock(&b->mu);
+    if (!hal) {
         return;
     }
     switch (d->act) {
     case DEF_HAL_ENROLL: {
-        int hrc = dijun_goodix_hal_enroll(b->hal, d->uid, d->chal_or_op, d->key);
+        int hrc = dijun_goodix_hal_enroll(hal, d->uid, d->chal_or_op, d->key);
         if (hrc != 0) {
+            char ed[224];
+            ed[0] = '\0';
+            (void)dijun_goodix_hal_copy_enroll_diag(hal, ed, sizeof(ed));
             pthread_mutex_lock(&b->mu);
+            bridge_diag_log(b, "hal_enroll_failed sched=%llu uid=%u hrc=%d detail=%s",
+                            (unsigned long long)d->sched_id, d->uid, hrc,
+                            ed[0] ? ed : "none");
+            if (hrc == -EIO || hrc == -ETIMEDOUT || hrc == -ENODEV || hrc == -EPIPE) {
+                /* Force fresh ISession reprobe on next attempt when Binder/TA timed out or died. */
+                b->mfp_aidl_ready = 0u;
+            }
             if (b->op.active && b->op.schedule_id == d->sched_id) {
-                emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "hal_enroll_err");
-                memset(&b->op, 0, sizeof(b->op));
+                int owner_fd = b->op.owner_fd;
+                uint64_t rej_sched = b->op.schedule_id;
+                clear_active_op_locked(b);
+                emit_enroll_reject_locked(b, owner_fd, rej_sched, "hal_enroll_err");
             }
             pthread_mutex_unlock(&b->mu);
         }
@@ -1285,54 +1569,68 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
     case DEF_HAL_AUTH: {
         /* FP-BUG-02: When 30s timed lockout has expired locally, clear hardware TA lockout via resetLockout(hat) */
         if (d->auto_reset_lockout) {
-            if (dijun_goodix_hal_reset_lockout(b->hal, d->uid, d->key) == 0) {
+            if (dijun_goodix_hal_reset_lockout(hal, d->uid, d->key) == 0) {
                 pthread_mutex_lock(&b->mu);
                 b->hw_lockout_dirty = false;
                 pthread_mutex_unlock(&b->mu);
             }
         }
-        int hrc = dijun_goodix_hal_authenticate(b->hal, d->uid, d->chal_or_op);
+        int hrc = dijun_goodix_hal_authenticate(hal, d->uid, d->chal_or_op);
         if (hrc != 0) {
             pthread_mutex_lock(&b->mu);
             if (b->op.active && b->op.schedule_id == d->sched_id) {
-                emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                        d->uid, false, "hal_auth_err");
-                memset(&b->op, 0, sizeof(b->op));
+                int owner_fd = b->op.owner_fd;
+                uint16_t op_kind = b->op.op_kind;
+                uint64_t sched_id = b->op.schedule_id;
+                clear_active_op_locked(b);
+                emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, d->uid, false, "hal_auth_err");
             }
             pthread_mutex_unlock(&b->mu);
         } else if (d->replay_ptr_down) {
             /* FP-BUG-03: Screen-off blind press arrived shortly before SceneBoard scheduled Authenticate;
              * immediately replay onPointerDown so a single press wakes and unlocks seamlessly. */
-            (void)dijun_goodix_hal_pointer_down(b->hal, d->px, d->py, d->minor, d->major);
+            (void)dijun_goodix_hal_pointer_down(hal, d->px, d->py, d->minor, d->major);
         }
         break;
     }
     case DEF_HAL_CANCEL:
-        (void)dijun_goodix_hal_cancel(b->hal);
-        (void)dijun_goodix_hal_revoke_challenge(b->hal);
+        (void)dijun_goodix_hal_cancel(hal);
+        (void)dijun_goodix_hal_revoke_challenge(hal);
         break;
     case DEF_HAL_REMOVE:
-        (void)dijun_goodix_hal_remove(b->hal, d->fids, d->fid_cnt);
+        (void)dijun_goodix_hal_remove(hal, d->fids, d->fid_cnt);
         break;
     case DEF_HAL_RESET_LOCKOUT:
-        if (dijun_goodix_hal_reset_lockout(b->hal, d->uid, d->key) == 0) {
+        if (dijun_goodix_hal_reset_lockout(hal, d->uid, d->key) == 0) {
             pthread_mutex_lock(&b->mu);
             b->hw_lockout_dirty = false;
             pthread_mutex_unlock(&b->mu);
         }
         break;
     case DEF_HAL_PTR_DOWN:
-        (void)dijun_goodix_hal_pointer_down(b->hal, d->px, d->py, d->minor, d->major);
+        (void)dijun_goodix_hal_pointer_down(hal, d->px, d->py, d->minor, d->major);
         break;
     case DEF_HAL_PTR_UP:
-        (void)dijun_goodix_hal_pointer_up(b->hal);
+        (void)dijun_goodix_hal_pointer_up(hal);
+        break;
+    case DEF_HAL_SCREEN_STATE:
+        dijun_goodix_hal_notify_screen_state(hal, d->screen_on);
         break;
     default:
         break;
     }
+    pthread_mutex_lock(&b->mu);
+    if (b->hal_users > 0u) {
+        b->hal_users--;
+    }
+    if (b->hal_users == 0u) {
+        pthread_cond_broadcast(&b->hal_drain_cv);
+    }
+    pthread_mutex_unlock(&b->mu);
 }
 
 static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
+                              uint32_t peer_uid, int32_t peer_pid,
                               const struct dijun_sc_hdr *hdr,
                               const uint8_t *req, uint32_t req_len)
 {
@@ -1387,7 +1685,14 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
         st.long_press_threshold_ms  = b->long_press_threshold_ms;
         st.long_press_trigger_count = b->wheel_trigger_count;
         st.oled_hbm_spot_requested  = 0u;
-        st.fw_info_byte             = b->fw_info_byte;
+        uint32_t fw_flags = (b->fw_info_byte & 0xFFFFu);
+        if (b->op.active) {
+            fw_flags |= DIJUN_FP_FW_FLAG_ACTIVE_OP;
+            if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
+                fw_flags |= DIJUN_FP_FW_FLAG_ENROLL_OP;
+            }
+        }
+        st.fw_info_byte             = fw_flags;
         snprintf(st.build_tag, sizeof(st.build_tag), "%s", DIJUN_FP_BRIDGE_BUILD_TAG);
         memcpy(resp, &st, sizeof(st));
         rlen = (uint32_t)sizeof(st);
@@ -1430,6 +1735,7 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
         b->op.total_steps = er.total_steps ? er.total_steps : 4u;
 
         if (b->mfp_aidl_ready != 0u) {
+            (void)sync_enroll_active_locked(b, true, true);
             def.act        = DEF_HAL_ENROLL;
             def.uid        = b->op.user_id;
             def.chal_or_op = er.challenge;
@@ -1437,8 +1743,8 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
             memcpy(def.key, b->hmac_key, 32u);
         } else {
             /* Fail-Closed: no real Goodix HAL/TA -> immediately reject fake enrollment */
+            clear_active_op_locked(b);
             emit_enroll_reject_locked(b, cfd, er.schedule_id, "no_real_hal_failclosed");
-            memset(&b->op, 0, sizeof(b->op));
         }
         break;
     }
@@ -1463,7 +1769,7 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
             break;
         }
 
-        memset(&b->op, 0, sizeof(b->op));
+        clear_active_op_locked(b);
         b->op.active         = true;
         b->op.owner_fd       = cfd;
         b->op.op_kind        = hdr->opcode;
@@ -1509,11 +1815,13 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
             memset(&ev, 0, sizeof(ev));
             ev.evt_kind           = DIJUN_FP_EVT_RESULT;
             ev.result_or_tip_code = 2;
+            int cancel_fd = b->op.owner_fd;
+            uint16_t cancel_kind = b->op.op_kind;
             ev.schedule_id        = b->op.schedule_id;
             ev.remain_attempts    = b->remain_attempts;
             ev.oled_hbm_spot      = 0u;
-            (void)send_frame_fd(b->op.owner_fd, DIJUN_MSG_ASYNC_EVT, b->op.op_kind, 0u, 0, &ev, sizeof(ev));
-            memset(&b->op, 0, sizeof(b->op));
+            clear_active_op_locked(b);
+            (void)send_frame_fd(cancel_fd, DIJUN_MSG_ASYNC_EVT, cancel_kind, 0u, 0, &ev, sizeof(ev));
             if (b->mfp_aidl_ready != 0u) {
                 def.act = DEF_HAL_CANCEL;
             }
@@ -1557,8 +1865,16 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
         memcpy(&sc, req, sizeof(sc));
         if (sc.command_id == DIJUN_FP_CMD_SCREEN_ON) {
             b->screen_state = 1;
+            if (b->mfp_aidl_ready != 0u) {
+                def.act       = DEF_HAL_SCREEN_STATE;
+                def.screen_on = true;
+            }
         } else if (sc.command_id == DIJUN_FP_CMD_SCREEN_OFF) {
             b->screen_state = 0;
+            if (b->mfp_aidl_ready != 0u) {
+                def.act       = DEF_HAL_SCREEN_STATE;
+                def.screen_on = false;
+            }
         } else if (sc.command_id == DIJUN_FP_CMD_LOCK_TEMPLATE) {
             b->templates_locked = 1u;
             save_state_locked(b);
@@ -1582,13 +1898,16 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
         } else if (sc.command_id == DIJUN_FP_CMD_SIM_FINGER_SAMPLE) {
             /* W43 SECURITY HARDENING: SIM_FINGER_SAMPLE is permanently disabled & Fail-Closed! */
             if (b->op.active) {
-                if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
-                    emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "sim_sample_disabled");
+                int owner_fd = b->op.owner_fd;
+                uint16_t op_kind = b->op.op_kind;
+                uint64_t sched_id = b->op.schedule_id;
+                uint32_t op_uid = resolve_op_uid_locked(b);
+                clear_active_op_locked(b);
+                if (op_kind == DIJUN_FP_OP_ENROLL_START) {
+                    emit_enroll_reject_locked(b, owner_fd, sched_id, "sim_sample_disabled");
                 } else {
-                    emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                            resolve_op_uid_locked(b), true, "sim_sample_disabled");
+                    emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "sim_sample_disabled");
                 }
-                memset(&b->op, 0, sizeof(b->op));
             }
         }
 
@@ -1655,13 +1974,16 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
             if (tr.finger_sample_id != 0ULL) {
                 /* Attempt to smuggle non-zero sample_id inside touch event -> immediate reject! */
                 if (b->op.active) {
-                    if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
-                        emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "touch_nonzero_sample_forbidden");
+                    int owner_fd = b->op.owner_fd;
+                    uint16_t op_kind = b->op.op_kind;
+                    uint64_t sched_id = b->op.schedule_id;
+                    uint32_t op_uid = resolve_op_uid_locked(b);
+                    clear_active_op_locked(b);
+                    if (op_kind == DIJUN_FP_OP_ENROLL_START) {
+                        emit_enroll_reject_locked(b, owner_fd, sched_id, "touch_nonzero_sample_forbidden");
                     } else {
-                        emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                                resolve_op_uid_locked(b), true, "touch_nonzero_sample_forbidden");
+                        emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "touch_nonzero_sample_forbidden");
                     }
-                    memset(&b->op, 0, sizeof(b->op));
                     tresp.active_op_completed = 1u;
                 }
             } else if (!was_down) {
@@ -1676,13 +1998,16 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
                 } else if (b->op.active) {
                     /* W43 FAIL-CLOSED: Real Goodix HAL is offline -> NEVER fake match on 0ULL!
                      * Explicitly reject so user cannot bypass lockscreen with any finger! */
-                    if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
-                        emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "touch_no_real_hal_failclosed");
+                    int owner_fd = b->op.owner_fd;
+                    uint16_t op_kind = b->op.op_kind;
+                    uint64_t sched_id = b->op.schedule_id;
+                    uint32_t op_uid = resolve_op_uid_locked(b);
+                    clear_active_op_locked(b);
+                    if (op_kind == DIJUN_FP_OP_ENROLL_START) {
+                        emit_enroll_reject_locked(b, owner_fd, sched_id, "touch_no_real_hal_failclosed");
                     } else {
-                        emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                                resolve_op_uid_locked(b), true, "touch_no_real_hal_failclosed");
+                        emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "touch_no_real_hal_failclosed");
                     }
-                    memset(&b->op, 0, sizeof(b->op));
                     tresp.active_op_completed = 1u;
                 }
             }
@@ -1715,6 +2040,12 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
         break;
     }
 
+    const char *op_tier = dijun_fp_opcode_tier(hdr->opcode);
+    if (rc != 0 || strcmp(op_tier, "biometric_priv") == 0) {
+        bridge_diag_log(b, "rpc_audit peer_uid=%u peer_pid=%d op=0x%04x tier=%s req_len=%u rc=%d",
+                        peer_uid, peer_pid, (unsigned)hdr->opcode, op_tier, req_len, rc);
+    }
+
     pthread_mutex_unlock(&b->mu);
 
     /* Send synchronous RPC acknowledgement FIRST before triggering HAL actions that may
@@ -1728,23 +2059,43 @@ static void handle_client_req(struct dijun_fp_bridge *b, int cfd,
     }
 }
 
-static bool peer_uid_allowed(const struct dijun_fp_bridge *b, int cfd)
+static bool peer_uid_allowed(struct dijun_fp_bridge *b, int cfd,
+                             uint32_t *out_uid, int32_t *out_pid)
 {
     struct ucred cred;
     socklen_t clen = sizeof(cred);
     memset(&cred, 0, sizeof(cred));
-    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0) {
+    errno = 0;
+    int gsrc = getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen);
+    if (gsrc != 0 || clen != sizeof(cred)) {
+        int serr = (gsrc != 0) ? errno : EPROTO;
+        bridge_diag_log(b, "peer_cred_denied reason=getsockopt_err errno=%d clen=%u tier=connect",
+                        serr, (unsigned)clen);
         return false;
     }
-    if (cred.uid == DIJUN_UID_ROOT ||
-        cred.uid == DIJUN_UID_USERIAM ||
-        cred.uid == DIJUN_UID_USER_AUTH_HOST ||
-        cred.uid == DIJUN_UID_PIN_AUTH_HOST ||
-        cred.uid == DIJUN_UID_FP_AUTH_HOST ||
-        cred.uid == DIJUN_UID_HUKS_SERVICE ||
-        (b->cfg.allow_self_uid && cred.uid == geteuid())) {
+    if (out_uid) *out_uid = (uint32_t)cred.uid;
+    if (out_pid) *out_pid = (int32_t)cred.pid;
+    if (dijun_fp_uid_is_allowed((uint32_t)cred.uid, b->cfg.allow_self_uid, (uint32_t)geteuid())) {
         return true;
     }
+    /* Zero-block peek of pending frame opcode for tiered rejection audit (never executes handler) */
+    uint16_t peek_op = 0u;
+    bool has_op = false;
+    struct dijun_sc_hdr phdr;
+    memset(&phdr, 0, sizeof(phdr));
+    ssize_t pr = recv(cfd, &phdr, sizeof(phdr), MSG_PEEK | MSG_DONTWAIT);
+    if (pr >= (ssize_t)sizeof(phdr) && phdr.magic == DIJUN_SC_MAGIC && phdr.version == DIJUN_SC_VERSION) {
+        peek_op = phdr.opcode;
+        has_op = true;
+    }
+    const char *tier = has_op ? dijun_fp_opcode_tier(peek_op) : "connect";
+    uint32_t dcnt = __atomic_add_fetch(&b->peer_deny_count, 1u, __ATOMIC_RELAXED);
+    bridge_diag_log(b,
+                    "peer_cred_denied reason=uid_not_allowed peer_uid=%u peer_gid=%u peer_pid=%d "
+                    "op=0x%04x has_op=%d tier=%s deny_cnt=%u%s",
+                    (unsigned)cred.uid, (unsigned)cred.gid, (int)cred.pid,
+                    (unsigned)peek_op, has_op ? 1 : 0, tier, dcnt,
+                    (cred.uid == 1000u) ? " expected_uid=1115" : "");
     return false;
 }
 
@@ -1774,13 +2125,16 @@ static void poll_sysfs_fingerdown_locked(struct dijun_fp_bridge *b)
             /* W43: sysfs fingerdown NEVER performs software match; if no real HAL is online,
              * strictly Fail-Closed reject active auth! */
             if (b->mfp_aidl_ready == 0u && b->op.active) {
-                if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
-                    emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "sysfs_no_real_hal");
+                int owner_fd = b->op.owner_fd;
+                uint16_t op_kind = b->op.op_kind;
+                uint64_t sched_id = b->op.schedule_id;
+                uint32_t op_uid = resolve_op_uid_locked(b);
+                clear_active_op_locked(b);
+                if (op_kind == DIJUN_FP_OP_ENROLL_START) {
+                    emit_enroll_reject_locked(b, owner_fd, sched_id, "sysfs_no_real_hal");
                 } else {
-                    emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                            resolve_op_uid_locked(b), true, "sysfs_no_real_hal");
+                    emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "sysfs_no_real_hal");
                 }
-                memset(&b->op, 0, sizeof(b->op));
             }
         } else if (b->finger_down) {
             uint32_t dur = (now >= b->press_down_ms) ? (uint32_t)(now - b->press_down_ms) : 0u;
@@ -1789,6 +2143,38 @@ static void poll_sysfs_fingerdown_locked(struct dijun_fp_bridge *b)
             }
             b->finger_down        = false;
             b->long_press_emitted = false;
+        }
+    }
+}
+
+static void enforce_fp_sock_mode_0660(struct dijun_fp_bridge *b)
+{
+    if (!b || !b->sock_path[0] || b->bound_sock_ino == 0) {
+        return;
+    }
+    uint64_t now = mono_ms_now();
+    if (b->last_sock_perm_check_ms != 0ULL && now >= b->last_sock_perm_check_ms &&
+        (now - b->last_sock_perm_check_ms) < 250ULL) {
+        return;
+    }
+    b->last_sock_perm_check_ms = now;
+
+    struct stat st;
+    if (lstat(b->sock_path, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_ino != b->bound_sock_ino) {
+        return;
+    }
+    bool need_gid = (geteuid() == 0 && st.st_gid != (gid_t)DIJUN_UID_FP_AUTH_HOST);
+    bool need_mode = ((st.st_mode & 0777) != 0660);
+    if (!need_gid && !need_mode) {
+        return;
+    }
+    if (need_gid) {
+        (void)lchown(b->sock_path, 0, (gid_t)DIJUN_UID_FP_AUTH_HOST);
+    }
+    if (need_mode) {
+        if (chmod(b->sock_path, 0660) == 0) {
+            bridge_diag_log(b, "sock_mode_healed_0660 path=%s prev_mode=0%03o",
+                            b->sock_path, (unsigned)(st.st_mode & 0777));
         }
     }
 }
@@ -1805,16 +2191,33 @@ static void *bridge_event_loop(void *raw)
         if (!stop && b->mfp_aidl_ready != 0u && b->hal && !dijun_goodix_hal_is_alive(b->hal)) {
             b->mfp_aidl_ready = 0u;
             if (b->op.active) {
-                if (b->op.op_kind == DIJUN_FP_OP_ENROLL_START) {
-                    emit_enroll_reject_locked(b, b->op.owner_fd, b->op.schedule_id, "mfp_daemon_died_pin_fallback");
+                int owner_fd = b->op.owner_fd;
+                uint16_t op_kind = b->op.op_kind;
+                uint64_t sched_id = b->op.schedule_id;
+                uint32_t op_uid = resolve_op_uid_locked(b);
+                clear_active_op_locked(b);
+                if (op_kind == DIJUN_FP_OP_ENROLL_START) {
+                    emit_enroll_reject_locked(b, owner_fd, sched_id, "mfp_daemon_died_pin_fallback");
                 } else {
-                    emit_auth_reject_locked(b, b->op.owner_fd, b->op.op_kind, b->op.schedule_id,
-                                            resolve_op_uid_locked(b), false, "mfp_daemon_died_pin_fallback");
+                    emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, false, "mfp_daemon_died_pin_fallback");
                 }
-                memset(&b->op, 0, sizeof(b->op));
                 has_active_op = false;
             } else {
                 bridge_diag_log(b, "mfp_daemon_died_idle -> hal_ready_mask=0");
+            }
+        }
+        /* RAII 120s timeout guard for read-only enroll_active state file (retries on transient write err) */
+        uint64_t ea_limit = b->enroll_active_timeout_ms ? b->enroll_active_timeout_ms : DIJUN_FP_ENROLL_ACTIVE_TIMEOUT_MS;
+        if (!stop && b->enroll_active_written == 1 && !b->enroll_active_timed_out &&
+            b->enroll_active_since_ms > 0ULL) {
+            uint64_t now_ea = mono_ms_now();
+            if (now_ea >= b->enroll_active_since_ms &&
+                (now_ea - b->enroll_active_since_ms) >= ea_limit) {
+                if (sync_enroll_active_locked(b, false, false)) {
+                    b->enroll_active_timed_out = true;
+                    bridge_diag_log(b, "enroll_active_timeout_reset limit_ms=%llu",
+                                    (unsigned long long)ea_limit);
+                }
             }
         }
         check_long_press_timer_locked(b);
@@ -1823,6 +2226,7 @@ static void *bridge_event_loop(void *raw)
         if (stop) {
             break;
         }
+        enforce_fp_sock_mode_0660(b);
         reprobe_hardware_backends_if_needed(b, false);
 
         struct pollfd pfds[3 + DIJUN_FP_MAX_CLIENTS];
@@ -1875,18 +2279,24 @@ static void *bridge_event_loop(void *raw)
         if ((pfds[1].revents & POLLIN) != 0) {
             int cfd = accept4(b->listen_fd, NULL, NULL, SOCK_CLOEXEC);
             if (cfd >= 0) {
-                if (!peer_uid_allowed(b, cfd)) {
+                uint32_t puid = UINT32_MAX;
+                int32_t ppid = -1;
+                if (!peer_uid_allowed(b, cfd, &puid, &ppid)) {
                     close(cfd);
                 } else {
                     bool placed = false;
                     for (int i = 0; i < DIJUN_FP_MAX_CLIENTS; ++i) {
                         if (b->client_fds[i] < 0) {
-                            b->client_fds[i] = cfd;
+                            b->client_fds[i]  = cfd;
+                            b->client_uids[i] = puid;
+                            b->client_pids[i] = ppid;
                             placed = true;
                             break;
                         }
                     }
                     if (!placed) {
+                        bridge_diag_log(b, "peer_conn_dropped reason=max_clients peer_uid=%u peer_pid=%d",
+                                        puid, ppid);
                         close(cfd);
                     }
                 }
@@ -1918,7 +2328,7 @@ static void *bridge_event_loop(void *raw)
                 pthread_mutex_lock(&b->mu);
                 if (b->op.active && b->op.owner_fd == cfd) {
                     need_hal_revoke = (b->op.op_kind == DIJUN_FP_OP_ENROLL_START);
-                    memset(&b->op, 0, sizeof(b->op));
+                    clear_active_op_locked(b);
                     need_hal_cancel = (b->mfp_aidl_ready != 0u);
                 }
                 pthread_mutex_unlock(&b->mu);
@@ -1929,16 +2339,21 @@ static void *bridge_event_loop(void *raw)
                     }
                 }
                 close(cfd);
-                b->client_fds[slot] = -1;
+                b->client_fds[slot]  = -1;
+                b->client_uids[slot] = 0u;
+                b->client_pids[slot] = -1;
                 continue;
             }
             if ((size_t)r < sizeof(hdr) || hdr.magic != DIJUN_SC_MAGIC ||
                 hdr.version != DIJUN_SC_VERSION ||
                 hdr.payload_len > (uint32_t)((size_t)r - sizeof(hdr))) {
+                bridge_diag_log(b, "rpc_proto_reject peer_uid=%u peer_pid=%d bytes=%zd",
+                                b->client_uids[slot], b->client_pids[slot], r);
                 (void)send_frame_fd(cfd, DIJUN_MSG_RESP, 0u, 0u, -EPROTO, NULL, 0u);
                 continue;
             }
-            handle_client_req(b, cfd, &hdr, payload, hdr.payload_len);
+            handle_client_req(b, cfd, b->client_uids[slot], b->client_pids[slot],
+                              &hdr, payload, hdr.payload_len);
         }
     }
 
@@ -1967,9 +2382,14 @@ struct dijun_fp_bridge *dijun_fp_bridge_create(const struct dijun_fp_bridge_cfg 
     b->fp_dev_fd    = -1;
     b->nl_fd        = -1;
     for (int i = 0; i < DIJUN_FP_MAX_CLIENTS; ++i) {
-        b->client_fds[i] = -1;
+        b->client_fds[i]  = -1;
+        b->client_uids[i] = 0u;
+        b->client_pids[i] = -1;
     }
+    b->enroll_active_written = -1;
+    b->enroll_active_timeout_ms = DIJUN_FP_ENROLL_ACTIVE_TIMEOUT_MS;
     pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->hal_drain_cv, NULL);
 
     const char *sdir  = (cfg->sock_dir && cfg->sock_dir[0]) ? cfg->sock_dir : DIJUN_SC_SOCK_DIR;
     const char *sname = (cfg->sock_name && cfg->sock_name[0]) ? cfg->sock_name : DIJUN_FP_SOCK_NAME;
@@ -2022,6 +2442,7 @@ struct dijun_fp_bridge *dijun_fp_bridge_create(const struct dijun_fp_bridge_cfg 
     snprintf(b->last_enroll_progress, sizeof(b->last_enroll_progress), "%s", DIJUN_FP_ENROLL_PROGRESS_IDLE_JSON);
 
     pthread_mutex_lock(&b->mu);
+    (void)sync_enroll_active_locked(b, false, false);
     if (!load_state_locked(b)) {
         (void)dijun_fill_random(b->hmac_key, sizeof(b->hmac_key));
         (void)dijun_fill_random(b->pub_key, sizeof(b->pub_key));
@@ -2032,6 +2453,8 @@ struct dijun_fp_bridge *dijun_fp_bridge_create(const struct dijun_fp_bridge_cfg 
     probe_hardware_backends(b);
     return b;
 }
+
+static pthread_mutex_t g_fp_sock_umask_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int dijun_fp_bridge_start(struct dijun_fp_bridge *b)
 {
@@ -2060,15 +2483,60 @@ int dijun_fp_bridge_start(struct dijun_fp_bridge *b)
     }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", b->sock_path);
     unlink(b->sock_path);
-    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
-        int err = -errno;
+    /* Align with dijun_sec_fp_bridge: atomic 0700 bind via mutex-serialized umask(0077),
+     * lchown(0, fingerprint_auth_host=1115) when root, chmod(0660) (zero world access,
+     * zero fchmod), inode/mode verification, then listen(). Real auth stays SO_PEERCRED. */
+    pthread_mutex_lock(&g_fp_sock_umask_mu);
+    mode_t old_um = umask(0077);
+    int brc = bind(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    int berr = errno;
+    (void)umask(old_um);
+    pthread_mutex_unlock(&g_fp_sock_umask_mu);
+    if (brc != 0) {
         close(fd);
+        close(b->wake_pipe[0]); close(b->wake_pipe[1]);
+        b->wake_pipe[0] = b->wake_pipe[1] = -1;
+        return -berr;
+    }
+    struct stat bst;
+    if (lstat(b->sock_path, &bst) != 0 || !S_ISSOCK(bst.st_mode)) {
+        close(fd);
+        unlink(b->sock_path);
+        close(b->wake_pipe[0]); close(b->wake_pipe[1]);
+        b->wake_pipe[0] = b->wake_pipe[1] = -1;
+        return -EPERM;
+    }
+    const ino_t bound_ino = bst.st_ino;
+    if (geteuid() == 0) {
+        if (lchown(b->sock_path, 0, (gid_t)DIJUN_UID_FP_AUTH_HOST) != 0) {
+            bridge_diag_log(b, "sock_lchown_fail path=%s gid=%u errno=%d",
+                            b->sock_path, (unsigned)DIJUN_UID_FP_AUTH_HOST, errno);
+        }
+    }
+    errno = 0;
+    if (((bst.st_mode & 0777) != 0660 && chmod(b->sock_path, 0660) != 0) ||
+        lstat(b->sock_path, &bst) != 0 ||
+        !S_ISSOCK(bst.st_mode) ||
+        bst.st_ino != bound_ino ||
+        (bst.st_mode & 0777) != 0660) {
+        int err = errno ? -errno : -EPERM;
+        close(fd);
+        unlink(b->sock_path);
         close(b->wake_pipe[0]); close(b->wake_pipe[1]);
         b->wake_pipe[0] = b->wake_pipe[1] = -1;
         return err;
     }
-    (void)chmod(b->sock_path, 0666);
+    if (listen(fd, 8) != 0) {
+        int err = -errno;
+        close(fd);
+        unlink(b->sock_path);
+        close(b->wake_pipe[0]); close(b->wake_pipe[1]);
+        b->wake_pipe[0] = b->wake_pipe[1] = -1;
+        return err;
+    }
     b->listen_fd = fd;
+    b->bound_sock_ino = bound_ino;
+    b->last_sock_perm_check_ms = mono_ms_now();
 
     pthread_mutex_lock(&b->mu);
     b->stop_flag = false;
@@ -2105,6 +2573,11 @@ void dijun_fp_bridge_stop(struct dijun_fp_bridge *b)
         pthread_join(b->loop_th, NULL);
         pthread_mutex_lock(&b->mu);
         b->running = false;
+        clear_active_op_locked(b);
+        pthread_mutex_unlock(&b->mu);
+    } else {
+        pthread_mutex_lock(&b->mu);
+        clear_active_op_locked(b);
         pthread_mutex_unlock(&b->mu);
     }
     if (b->listen_fd >= 0) {
@@ -2120,13 +2593,20 @@ void dijun_fp_bridge_destroy(struct dijun_fp_bridge *b)
 {
     if (!b) return;
     dijun_fp_bridge_stop(b);
-    if (b->hal) {
-        dijun_goodix_hal_close(b->hal);
-        b->hal = NULL;
+    pthread_mutex_lock(&b->mu);
+    struct dijun_goodix_hal *stale_hal = b->hal;
+    b->hal = NULL;
+    while (b->hal_users > 0u) {
+        pthread_cond_wait(&b->hal_drain_cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+    if (stale_hal) {
+        dijun_goodix_hal_close(stale_hal);
     }
     if (b->fp_dev_fd >= 0) { close(b->fp_dev_fd); b->fp_dev_fd = -1; }
     if (b->nl_fd >= 0) { close(b->nl_fd); b->nl_fd = -1; }
     wipe_bytes(b->hmac_key, sizeof(b->hmac_key));
+    pthread_cond_destroy(&b->hal_drain_cv);
     pthread_mutex_destroy(&b->mu);
     free(b);
 }

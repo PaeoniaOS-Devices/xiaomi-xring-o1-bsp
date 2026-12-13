@@ -20,18 +20,59 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static pthread_mutex_t g_cfg_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char g_sysroot[PATH_MAX] = "";
 static char g_custom_batt_dir[256] = "";
+static int g_fg_ever_valid = 0;
+static int32_t g_fg_last_valid_cap = 50;
+static int32_t g_fg_last_valid_volt_uv = 0;
+static int g_wired_was_online = 0;
+static int32_t g_last_wired_power_w = 0;
+
+int dijun_battery_ro_is_unready_low_transient(int32_t raw_cap, int32_t voltage_uv,
+                                              int8_t present, int cap_ok, int volt_ok)
+{
+    if (present == 0)
+        return 0;
+    if (raw_cap > 1)
+        return 0;
+    /* Block false low-capacity frame (capacity <= 1 && present == 1) when:
+     *   1) capacity node is not readable yet, OR
+     *   2) voltage_now has not published a valid Li-poly voltage (>= 3300 mV), OR
+     *   3) voltage_now indicates a healthy cell (>= 3700 mV), physically inconsistent with <= 1% SOC.
+     * Real depleted cells (voltage_uv in [3300000, 3699999] with readable capacity <= 1) pass through! */
+    if (!cap_ok || !volt_ok || voltage_uv < DIJUN_BATT_VALID_VOLT_MIN_UV)
+        return 1;
+    if (voltage_uv >= DIJUN_BATT_LOW_SOC_VOLT_MAX_UV)
+        return 1;
+    return 0;
+}
 
 static int is_safe_subpath(const char *p)
 {
     if (!p || p[0] == '\0')
         return 0;
-    if (strstr(p, "..") != NULL)
+    if (strstr(p, "//") != NULL)
         return 0;
+    const char *s = p;
+    while (*s != '\0') {
+        if (*s == '/') {
+            s++;
+            if (*s == '\0')
+                break;
+        }
+        const char *seg = s;
+        while (*s != '\0' && *s != '/')
+            s++;
+        size_t len = (size_t)(s - seg);
+        if ((len == 1 && seg[0] == '.') ||
+            (len == 2 && seg[0] == '.' && seg[1] == '.')) {
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -46,6 +87,11 @@ void dijun_battery_ro_set_sysroot(const char *root_dir)
         while (n > 1 && g_sysroot[n - 1] == '/')
             g_sysroot[--n] = '\0';
     }
+    g_fg_ever_valid = 0;
+    g_fg_last_valid_cap = 50;
+    g_fg_last_valid_volt_uv = 0;
+    g_wired_was_online = 0;
+    g_last_wired_power_w = 0;
     pthread_mutex_unlock(&g_cfg_mtx);
 }
 
@@ -75,6 +121,11 @@ void dijun_battery_ro_set_battery_dir(const char *rel_or_abs_dir)
                 g_custom_batt_dir[--n] = '\0';
         }
     }
+    g_fg_ever_valid = 0;
+    g_fg_last_valid_cap = 50;
+    g_fg_last_valid_volt_uv = 0;
+    g_wired_was_online = 0;
+    g_last_wired_power_w = 0;
     pthread_mutex_unlock(&g_cfg_mtx);
 }
 
@@ -98,20 +149,41 @@ static int ro_read_rel_str(const char *rel_under_sys, char *buf, size_t cap)
     if (n < 0 || (size_t)n >= sizeof(path))
         return -ENAMETOOLONG;
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return -errno;
 
-    ssize_t r = read(fd, buf, cap - 1);
-    int saved = errno;
-    close(fd);
-    if (r < 0)
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved = errno;
+        close(fd);
         return -saved;
+    }
+    if (S_ISFIFO(st.st_mode) || S_ISDIR(st.st_mode) || S_ISSOCK(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
 
-    buf[r] = '\0';
-    while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r' ||
-                     buf[r - 1] == ' ' || buf[r - 1] == '\t')) {
-        buf[--r] = '\0';
+    size_t total = 0;
+    while (total + 1 < cap) {
+        ssize_t r = read(fd, buf + total, cap - 1 - total);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            int saved = errno;
+            close(fd);
+            return -saved;
+        }
+        if (r == 0)
+            break;
+        total += (size_t)r;
+    }
+    close(fd);
+
+    buf[total] = '\0';
+    while (total > 0 && (buf[total - 1] == '\n' || buf[total - 1] == '\r' ||
+                         buf[total - 1] == ' ' || buf[total - 1] == '\t')) {
+        buf[--total] = '\0';
     }
     char *start = buf;
     while (*start == ' ' || *start == '\t')
@@ -167,6 +239,8 @@ static int32_t clamp_i32(int64_t v)
 
 static int64_t llabs64(int64_t v)
 {
+    if (v == INT64_MIN)
+        return INT64_MAX;
     return (v < 0) ? -v : v;
 }
 
@@ -208,15 +282,24 @@ static int32_t scale_mv_to_uv(int64_t raw)
     return clamp_i32(raw);
 }
 
-static int ro_read_data_policy_state(int32_t *out_cap_pct,
-                                     int8_t *out_ui_norm,
-                                     int8_t *out_bypass_active,
-                                     int8_t *out_revchg_active)
+typedef struct DijunRoPolicyState {
+    int32_t cap_pct;
+    int8_t  ui_norm;
+    int8_t  bypass_active;
+    int8_t  revchg_active;
+    int32_t adapter_max_w;
+    int32_t adapter_vmax_mv;
+    int32_t adapter_imax_ma;
+    int32_t quick_charge_type;
+    int8_t  pd_verified;
+    int8_t  fg_authentic;
+    char    real_type[32];
+} DijunRoPolicyState;
+
+static int ro_read_data_policy_state(DijunRoPolicyState *out_pol)
 {
-    *out_cap_pct = 100;
-    *out_ui_norm = 0;
-    *out_bypass_active = 0;
-    *out_revchg_active = 0;
+    memset(out_pol, 0, sizeof(*out_pol));
+    out_pol->cap_pct = 100;
 
     char root_copy[PATH_MAX];
     pthread_mutex_lock(&g_cfg_mtx);
@@ -232,14 +315,32 @@ static int ro_read_data_policy_state(int32_t *out_cap_pct,
     if (n < 0 || (size_t)n >= sizeof(path))
         return -ENAMETOOLONG;
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
         return -errno;
 
-    char buf[512];
-    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    struct stat pst;
+    if (fstat(fd, &pst) != 0 || !S_ISREG(pst.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+
+    char buf[768];
+    size_t r = 0;
+    while (r + 1 < sizeof(buf)) {
+        ssize_t nrd = read(fd, buf + r, sizeof(buf) - 1 - r);
+        if (nrd < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -errno;
+        }
+        if (nrd == 0)
+            break;
+        r += (size_t)nrd;
+    }
     close(fd);
-    if (r <= 0)
+    if (r == 0)
         return -ENODATA;
     buf[r] = '\0';
 
@@ -254,13 +355,43 @@ static int ro_read_data_policy_state(int32_t *out_cap_pct,
         if (strncmp(p, "cap_pct=", 8) == 0) {
             long v = strtol(p + 8, NULL, 10);
             if (v >= 50 && v <= 100)
-                *out_cap_pct = (int32_t)v;
+                out_pol->cap_pct = (int32_t)v;
         } else if (strncmp(p, "ui_normalize=", 13) == 0) {
-            *out_ui_norm = (atoi(p + 13) != 0) ? 1 : 0;
+            out_pol->ui_norm = (strtol(p + 13, NULL, 10) != 0L) ? 1 : 0;
         } else if (strncmp(p, "bypass_active=", 14) == 0) {
-            *out_bypass_active = (atoi(p + 14) != 0) ? 1 : 0;
+            out_pol->bypass_active = (strtol(p + 14, NULL, 10) != 0L) ? 1 : 0;
         } else if (strncmp(p, "revchg_active=", 14) == 0) {
-            *out_revchg_active = (atoi(p + 14) != 0) ? 1 : 0;
+            out_pol->revchg_active = (strtol(p + 14, NULL, 10) != 0L) ? 1 : 0;
+        } else if (strncmp(p, "adapter_max_w=", 14) == 0) {
+            long v = strtol(p + 14, NULL, 10);
+            if (v > 0 && v <= 240)
+                out_pol->adapter_max_w = (int32_t)v;
+        } else if (strncmp(p, "adapter_vmax_mv=", 16) == 0) {
+            long v = strtol(p + 16, NULL, 10);
+            if (v > 0 && v <= 30000)
+                out_pol->adapter_vmax_mv = (int32_t)v;
+        } else if (strncmp(p, "adapter_imax_ma=", 16) == 0) {
+            long v = strtol(p + 16, NULL, 10);
+            if (v > 0 && v <= 20000)
+                out_pol->adapter_imax_ma = (int32_t)v;
+        } else if (strncmp(p, "quick_charge_type=", 18) == 0) {
+            long v = strtol(p + 18, NULL, 10);
+            if (v >= 0 && v <= 16)
+                out_pol->quick_charge_type = (int32_t)v;
+        } else if (strncmp(p, "pd_verified=", 12) == 0) {
+            out_pol->pd_verified = (strtol(p + 12, NULL, 10) > 0L) ? 1 : 0;
+        } else if (strncmp(p, "fg_authentic=", 13) == 0) {
+            out_pol->fg_authentic = (strtol(p + 13, NULL, 10) > 0L) ? 1 : 0;
+        } else if (strncmp(p, "real_type=", 10) == 0) {
+            size_t vlen = len > 10 ? (len - 10) : 0;
+            while (vlen > 0 && (p[10 + vlen - 1] == '\r' || p[10 + vlen - 1] == ' '))
+                vlen--;
+            if (vlen > 0 && vlen < sizeof(out_pol->real_type)) {
+                memcpy(out_pol->real_type, p + 10, vlen);
+                out_pol->real_type[vlen] = '\0';
+                if (eq_ci(out_pol->real_type, "none") || eq_ci(out_pol->real_type, "Unknown"))
+                    out_pol->real_type[0] = '\0';
+            }
         }
         p += len;
         if (line_end)
@@ -323,7 +454,8 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
 
     const char *cap_paths[] = { c_cap[0] ? c_cap : NULL, "class/power_supply/battery/capacity", "class/power_supply/bms/capacity" };
     int64_t val = 0;
-    if (ro_read_first_i64(cap_paths, 3, &val) == 0) {
+    int cap_ok = (ro_read_first_i64(cap_paths, 3, &val) == 0);
+    if (cap_ok) {
         if (val < 0) val = 0;
         if (val > 100) val = 100;
         out->capacity = (int32_t)val;
@@ -332,7 +464,8 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
     }
 
     const char *volt_paths[] = { c_volt[0] ? c_volt : NULL, "class/power_supply/battery/voltage_now", "class/power_supply/bms/voltage_now" };
-    if (ro_read_first_i64(volt_paths, 3, &val) == 0) {
+    int volt_ok = (ro_read_first_i64(volt_paths, 3, &val) == 0);
+    if (volt_ok) {
         out->voltage_uv = scale_mv_to_uv(val);
     }
 
@@ -359,6 +492,34 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
         out->present = 1;
     }
 
+    /* baseline-R7 (FINDING-W49D-LIVE-01 source guard):
+     * Never emit capacity <= 1 && present == 1 before mca_fuelgauge publishes a valid
+     * capacity > 0 or valid depleted voltage (>= 3300 mV && < 3700 mV). */
+    if (dijun_battery_ro_is_unready_low_transient(out->capacity, out->voltage_uv,
+                                                  out->present, cap_ok, volt_ok)) {
+        out->fg_unready = 1;
+        pthread_mutex_lock(&g_cfg_mtx);
+        if (g_fg_ever_valid) {
+            out->capacity = g_fg_last_valid_cap;
+            if (!volt_ok || out->voltage_uv < DIJUN_BATT_VALID_VOLT_MIN_UV)
+                out->voltage_uv = g_fg_last_valid_volt_uv;
+        } else {
+            out->present = 0;
+            out->capacity = 50;
+        }
+        pthread_mutex_unlock(&g_cfg_mtx);
+    } else {
+        out->fg_unready = 0;
+        if (cap_ok && out->capacity > 1) {
+            pthread_mutex_lock(&g_cfg_mtx);
+            g_fg_ever_valid = 1;
+            g_fg_last_valid_cap = out->capacity;
+            if (volt_ok && out->voltage_uv >= DIJUN_BATT_VALID_VOLT_MIN_UV)
+                g_fg_last_valid_volt_uv = out->voltage_uv;
+            pthread_mutex_unlock(&g_cfg_mtx);
+        }
+    }
+
     if ((c_tech[0] && ro_read_rel_str(c_tech, out->technology, sizeof(out->technology)) == 0) ||
         ro_read_rel_str("class/power_supply/battery/technology", out->technology, sizeof(out->technology)) == 0 ||
         ro_read_rel_str("class/power_supply/bms/technology", out->technology, sizeof(out->technology)) == 0) {
@@ -366,6 +527,10 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
     } else {
         snprintf(out->technology, sizeof(out->technology), "Li-poly");
     }
+
+    /* Read-only policy snapshot first so negotiated adapter power & bypass state inform telemetry */
+    DijunRoPolicyState pol;
+    (void)ro_read_data_policy_state(&pol);
 
     /* Plugged type: strictly gate wired protocols by usb/ac online and handle wireless */
     int64_t usb_online = 0, ac_online = 0, wls_online = 0;
@@ -375,23 +540,66 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
 
     int wired_online = (usb_online > 0 || ac_online > 0) ? 1 : 0;
     char usb_type[48] = {0};
+    int64_t apdo_power_w = 0;
+    int64_t common_power_w = 0;
     int64_t sub_power_w = 0;
     int64_t sub_quick_type = 0;
     int64_t sub_authentic = 0;
     int64_t sub_pd_verified = 0;
+    int64_t is_pd_adapter = 0;
 
     if (wired_online || wls_online > 0) {
-        (void)ro_read_rel_str("class/subpmic-battery/real_type", usb_type, sizeof(usb_type));
-        if (usb_type[0] == '\0')
-            (void)ro_read_rel_str("class/power_supply/usb/real_type", usb_type, sizeof(usb_type));
-        if (usb_type[0] == '\0')
-            (void)ro_read_rel_str("class/power_supply/usb/type", usb_type, sizeof(usb_type));
+        const char *const type_rels[] = {
+            "class/xm_power/charger/charger_common/real_type",
+            "class/subpmic-battery/real_type",
+            "class/power_supply/usb/real_type",
+            "class/power_supply/usb/type",
+        };
+        for (size_t ti = 0; ti < 4; ++ti) {
+            char cand[48] = {0};
+            if (ro_read_rel_str(type_rels[ti], cand, sizeof(cand)) == 0 &&
+                cand[0] != '\0' && !eq_ci(cand, "Unknown")) {
+                snprintf(usb_type, sizeof(usb_type), "%s", cand);
+                break;
+            }
+        }
+        if (usb_type[0] == '\0' && pol.real_type[0] != '\0') {
+            snprintf(usb_type, sizeof(usb_type), "%s", pol.real_type);
+        }
+
+        (void)ro_read_rel_i64("class/xm_power/typec/apdo_max", &apdo_power_w);
+        (void)ro_read_rel_i64("class/xm_power/charger/charger_common/power_max", &common_power_w);
         (void)ro_read_rel_i64("class/subpmic-battery/power_max", &sub_power_w);
-        (void)ro_read_rel_i64("class/subpmic-battery/quick_charge_type", &sub_quick_type);
-        (void)ro_read_rel_i64("class/subpmic-battery/authentic", &sub_authentic);
-        (void)ro_read_rel_i64("class/subpmic-battery/pd_verifed", &sub_pd_verified);
-        if (sub_power_w < 0 || sub_power_w > 300)
-            sub_power_w = 0;
+        if (apdo_power_w < 0 || apdo_power_w > 240) apdo_power_w = 0;
+        if (common_power_w < 0 || common_power_w > 240) common_power_w = 0;
+        if (sub_power_w < 0 || sub_power_w > 300) sub_power_w = 0;
+        if (apdo_power_w > sub_power_w) sub_power_w = apdo_power_w;
+        if (common_power_w > sub_power_w) sub_power_w = common_power_w;
+        if ((int64_t)pol.adapter_max_w > sub_power_w) sub_power_w = pol.adapter_max_w;
+
+        if (ro_read_rel_i64("class/xm_power/charger/charger_common/quick_charge_type", &sub_quick_type) != 0) {
+            if (ro_read_rel_i64("class/subpmic-battery/quick_charge_type", &sub_quick_type) != 0)
+                sub_quick_type = pol.quick_charge_type;
+        }
+        if (ro_read_rel_i64("class/xm_power/fuelgauge/strategy_fg/authentic", &sub_authentic) != 0) {
+            if (ro_read_rel_i64("class/subpmic-battery/authentic", &sub_authentic) != 0)
+                sub_authentic = pol.fg_authentic;
+        }
+        if (ro_read_rel_i64("class/xm_power/typec/strategy_pd_auth/verified", &sub_pd_verified) != 0) {
+            if (ro_read_rel_i64("class/subpmic-battery/pd_verifed", &sub_pd_verified) != 0)
+                sub_pd_verified = pol.pd_verified;
+        }
+        (void)ro_read_rel_i64("class/xm_power/typec/strategy_pd_auth/is_pd_adapter", &is_pd_adapter);
+    } else {
+        pthread_mutex_lock(&g_cfg_mtx);
+        g_wired_was_online = 0;
+        g_last_wired_power_w = 0;
+        pthread_mutex_unlock(&g_cfg_mtx);
+    }
+
+    if (out->health_state == 0 && out->voltage_uv >= DIJUN_BATT_VALID_VOLT_MIN_UV &&
+        out->temperature_tenth_c > 0 && out->temperature_tenth_c < 480) {
+        out->health_state = 1;
     }
 
     if (wls_online > 0) {
@@ -422,27 +630,59 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
                                     : (calc_mw > 0 ? clamp_i32(calc_mw) : 5000);
         }
     } else if (wired_online) {
-        int is_pps_type = eq_ci(usb_type, "PD_PPS") || eq_ci(usb_type, "USB_PD_PPS") || eq_ci(usb_type, "PPS");
-        int is_pps_super = (sub_authentic == 1 && sub_pd_verified == 1 &&
-                            (sub_quick_type >= 3 || is_pps_type) &&
-                            sub_power_w >= 25) ||
-                           (is_pps_type && sub_power_w >= 30);
-        int is_fast_proto = is_pps_type || eq_ci(usb_type, "PD") ||
+        if (sub_power_w <= 0) {
+            int64_t bus_v = 0, bus_i = 0;
+            const char *bv_paths[] = { "class/power_supply/usb/voltage_max", "class/power_supply/usb/voltage_now" };
+            const char *bi_paths[] = { "class/power_supply/usb/current_max" };
+            if (ro_read_first_positive_i64(bv_paths, 2, &bus_v) == 0 &&
+                ro_read_first_positive_i64(bi_paths, 1, &bus_i) == 0) {
+                int32_t bv_uv = scale_mv_to_uv(bus_v);
+                int32_t bi_ua = scale_ma_to_ua_positive(bus_i);
+                if (!pol.bypass_active && bi_ua > 600000 && bv_uv >= 4500000) {
+                    int64_t bus_w = ((int64_t)bv_uv * (int64_t)bi_ua + 500000000LL) / 1000000000LL;
+                    if (bus_w > 0 && bus_w <= 240)
+                        sub_power_w = bus_w;
+                }
+            }
+        }
+        pthread_mutex_lock(&g_cfg_mtx);
+        if (sub_power_w > 0) {
+            g_wired_was_online = 1;
+            g_last_wired_power_w = (int32_t)sub_power_w;
+        } else if (g_wired_was_online && g_last_wired_power_w > 0) {
+            sub_power_w = g_last_wired_power_w;
+        } else {
+            g_wired_was_online = 1;
+        }
+        pthread_mutex_unlock(&g_cfg_mtx);
+
+        int is_pps_type = eq_ci(usb_type, "PD_PPS") || eq_ci(usb_type, "USB_PD_PPS") ||
+                          eq_ci(usb_type, "PPS") || apdo_power_w >= 25;
+        int is_pd_type = is_pps_type || eq_ci(usb_type, "USB_PD") || eq_ci(usb_type, "PD") ||
+                         is_pd_adapter == 1 || sub_pd_verified == 1;
+        int is_pps_super = (sub_power_w >= 27 && (is_pd_type || sub_quick_type >= 3)) ||
+                           (sub_authentic == 1 && sub_pd_verified == 1 &&
+                            (sub_quick_type >= 3 || is_pps_type) && sub_power_w >= 25);
+        int is_fast_proto = is_pd_type ||
                             eq_ci(usb_type, "USB_DCP") || eq_ci(usb_type, "DCP") ||
-                            eq_ci(usb_type, "HVDCP") || eq_ci(usb_type, "QC2") ||
-                            eq_ci(usb_type, "QC3") || eq_ci(usb_type, "USB_HVDCP") ||
-                            eq_ci(usb_type, "USB_HVDCP_3") || sub_quick_type >= 1 ||
+                            eq_ci(usb_type, "HVDCP") || eq_ci(usb_type, "HVDCP_3") ||
+                            eq_ci(usb_type, "HVDCP_3_B") || eq_ci(usb_type, "HVDCP_3P5") ||
+                            eq_ci(usb_type, "QC2") ||
+                            eq_ci(usb_type, "QC3") || eq_ci(usb_type, "QC3P5") ||
+                            eq_ci(usb_type, "USB_HVDCP") || eq_ci(usb_type, "USB_HVDCP_3") ||
+                            eq_ci(usb_type, "USB_HVDCP_3P5") || sub_quick_type >= 1 ||
                             ac_online > 0;
         if (is_pps_super) {
             out->plugged_type = 1; /* PLUGGED_TYPE_AC */
             out->charge_type = 3;  /* CHARGE_TYPE_WIRED_SUPER_QUICK */
             out->display_power_mw = (int32_t)(sub_power_w * 1000);
             out->icon_type = 3;
-            out->is_turbo = 1;
+            out->is_turbo = (sub_power_w >= 50 || (sub_authentic == 1 && sub_pd_verified == 1)) ? 1 : 0;
         } else if (is_fast_proto) {
             out->plugged_type = 1; /* PLUGGED_TYPE_AC */
-            out->charge_type = (sub_power_w >= 18 || sub_quick_type >= 2) ? 2 : 1;
-            out->display_power_mw = (sub_power_w > 0) ? (int32_t)(sub_power_w * 1000) : 10000;
+            out->charge_type = (sub_power_w >= 15 || is_pd_type || sub_quick_type >= 2) ? 2 : 1;
+            out->display_power_mw = (sub_power_w > 0) ? (int32_t)(sub_power_w * 1000)
+                                    : (is_pd_type ? 18000 : 10000);
             out->icon_type = (out->charge_type == 2) ? 2 : 1;
             out->is_turbo = 0;
         } else {
@@ -510,14 +750,34 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
 
         const char *imax_paths[] = {
             (out->plugged_type == 3) ? "class/power_supply/wireless/current_max" : "class/power_supply/usb/current_max",
-            "class/power_supply/usb/input_current_limit",
             "class/power_supply/usb/current_now",
         };
-        if (ro_read_first_positive_i64(imax_paths, 3, &val) == 0) {
+        if (ro_read_first_positive_i64(imax_paths, 2, &val) == 0) {
             out->plugged_max_curr_ua = scale_ma_to_ua_positive(val);
         } else {
             out->plugged_max_curr_ua = (out->plugged_type == 1) ? 1500000 :
                                        (out->plugged_type == 3) ? 1000000 : 500000;
+        }
+
+        /* baseline-T5 (DEF-16): Decouple pluggedMaxVoltage * pluggedMaxCurrent from
+         * >=80% bypass / thermal 500mA (482.5mA) maintenance current clamp so OHOS UI
+         * dynamically displays real negotiated adapter wattage (18W/33W/65W/90W), NEVER Max 3W. */
+        if (out->display_power_mw >= 15000) {
+            int64_t raw_mw = ((int64_t)out->plugged_max_volt_uv * (int64_t)out->plugged_max_curr_ua) / 1000000000LL;
+            if (raw_mw < ((int64_t)out->display_power_mw * 8LL) / 10LL) {
+                int32_t nom_v_uv = 9000000;
+                if (pol.adapter_vmax_mv >= 9000) {
+                    nom_v_uv = scale_mv_to_uv(pol.adapter_vmax_mv);
+                } else if (out->display_power_mw >= 45000) {
+                    nom_v_uv = 20000000;
+                } else if (out->display_power_mw >= 27000) {
+                    nom_v_uv = 11000000;
+                }
+                if (nom_v_uv <= 0)
+                    nom_v_uv = 9000000;
+                out->plugged_max_volt_uv = nom_v_uv;
+                out->plugged_max_curr_ua = clamp_i32(((int64_t)out->display_power_mw * 1000000000LL) / (int64_t)nom_v_uv);
+            }
         }
     }
 
@@ -548,9 +808,21 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
     out->charge_design_mah = clamp_i32(design_uah / 1000LL);
     out->charge_full_mah = clamp_i32(full_uah / 1000LL);
     if (design_uah > 0 && full_uah > 0) {
-        int64_t hpct = (full_uah * 100LL + (design_uah / 2LL)) / design_uah;
-        if (hpct < 1) hpct = 1;
-        if (hpct > 100) hpct = 100;
+        uint64_t f = (uint64_t)full_uah;
+        uint64_t d = (uint64_t)design_uah;
+        uint64_t hpct;
+        if (f >= d) {
+            hpct = 100U;
+        } else if (f <= (UINT64_MAX - d / 2U) / 100U) {
+            hpct = (f * 100U + d / 2U) / d;
+        } else {
+            /* Scale right by 7 bits (div 128): pure 64-bit udiv, zero __udivti3 & zero overflow */
+            uint64_t fs = f >> 7;
+            uint64_t ds = d >> 7;
+            hpct = (ds > 0U) ? ((fs * 100U + ds / 2U) / ds) : 100U;
+        }
+        if (hpct < 1U) hpct = 1U;
+        if (hpct > 100U) hpct = 100U;
         out->battery_health_pct = (int32_t)hpct;
     } else {
         out->battery_health_pct = 100;
@@ -572,11 +844,10 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
 
     /* Read-only charge policy state (published by dijun_pd_jeita_guard) for UI 100% cap normalization */
     out->raw_capacity = out->capacity;
-    int32_t cap_pct = 100;
-    int8_t ui_norm = 0;
-    int8_t bypass_on = 0;
-    int8_t revchg_on = 0;
-    (void)ro_read_data_policy_state(&cap_pct, &ui_norm, &bypass_on, &revchg_on);
+    int32_t cap_pct = pol.cap_pct;
+    int8_t ui_norm = pol.ui_norm;
+    int8_t bypass_on = pol.bypass_active;
+    int8_t revchg_on = pol.revchg_active;
     out->charge_limit_pct = cap_pct;
     out->bypass_active = bypass_on;
     out->wireless_revchg_active = revchg_on;
@@ -603,7 +874,7 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
         }
     }
 
-    /* Charge state with unplug DISABLE enforcement and Full promotion at 100% / normalized cap */
+    /* Charge state with unplug DISABLE enforcement and Full promotion at 100% / active cap bypass */
     char stat_buf[64] = {0};
     int32_t raw_state = 0;
     if ((c_stat[0] && ro_read_rel_str(c_stat, stat_buf, sizeof(stat_buf)) == 0) ||
@@ -615,8 +886,11 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
     if (out->plugged_type == 0) {
         /* Unplugged: never leak stale Full/Charging status onto UI */
         raw_state = 2; /* CHARGE_STATE_DISABLE */
-    } else if (out->capacity >= 100) {
-        if (raw_state == 3 || out->bypass_active != 0 || llabs64(out->current_now_ua) <= 250000)
+    } else if (out->capacity >= 100 ||
+               (out->bypass_active != 0 && out->charge_limit_pct < 100 &&
+                out->raw_capacity >= out->charge_limit_pct)) {
+        if (raw_state == 3 || eq_ci(stat_buf, "Not charging") ||
+            out->bypass_active != 0 || llabs64(out->current_now_ua) <= 800000)
             raw_state = 3; /* CHARGE_STATE_FULL */
     } else if (raw_state == 0) {
         raw_state = 1; /* CHARGE_STATE_ENABLE */

@@ -1,31 +1,21 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * dijun_kernel_tuner.c (v2.1.0-w43-addon — Addon #4)
+ * dijun_kernel_tuner.c (v2.2.0-w49h-00b - #00-B3b Deduplicated Diagnostic & Tuner)
  *
- * Linux 6.18.32 Userspace Full-Stack System Tuner for Xiaomi 15S Pro (dijun / XRING O1):
- *  1. 8 GiB [lz4] ZRAM (honest algorithm selection for stock xr_zram.ko `[lzo-rle] lzo lz4`,
- *     with automatic fallback to zstd/lzo-rle/lzo, pure C SWAPSPACE2 header + swapon prio=100,
+ * Linux 6.18.32 Userspace System Tuner & Verifier for Xiaomi 15S Pro (dijun / XRING O1):
+ *  1. 8 GiB [lz4p/lz4] ZRAM (prefers built-in ARM64 ASM `lz4p` first, never resets active zram0,
  *     vm.swappiness=100, vm.page-cluster=0, zero .ko modifications).
- *  2. MGLRU (`CONFIG_LRU_GEN=y`): writes `7`, accepts `0x0003` mask on 6.18.32-4k + `min_ttl_ms=1000`.
- *  3. Wi-Fi 7 6GHz + BBR/FQ Network Stack: fixes W41R5 8 MiB regression by aligning
- *     `rmem_max`/`wmem_max` to `16777216` (16 MiB), plus `tcp_rmem`/`tcp_wmem`,
- *     `rmem_default`/`wmem_default=262144`, `optmem_max=131072`, `tcp_slow_start_after_idle=0`,
- *     `tcp_notsent_lowat=131072`, `tcp_window_scaling=1`, `tcp_sack=1`, `tcp_timestamps=1`,
- *     `default_qdisc=fq`, `tcp_congestion_control=bbr`.
- *  4. Multi-FS Block & Queue Tuning:
- *     - EROFS RO blocks (`ro==1` `dm-*`/`loop*`): `read_ahead_kb=512`, `nr_requests=64`,
- *       `add_random=0`, `iostats=0`.
- *     - RW UFS/EXT4/F2FS blocks (`ro==0` `sd*`/`dm-*`): `read_ahead_kb=256`, `add_random=0`, `iostats=0`.
- *     - F2FS (`/sys/fs/f2fs/<dev>/`): low-jitter async GC (`gc_urgent=0`, `gc_urgent_sleep_time=50`,
- *       `gc_min_sleep_time=30000`, `gc_max_sleep_time=60000`, `cp_interval=200`, `iostat_enable=0`,
- *       `discard_urgent_util=85`, `ra_nid_pages=8`).
- *     - HMFS (`/sys/fs/hmfs/<dev>/`): graceful optional probe (`gc_urgent=0`, `iostat_enable=0`).
- *  5. WALT/EAS boot baseline sysctls (`sched_sync_hint_enable=1`, `sched_rt_sync_hint_enable=1`,
- *     `sched_walt_rotate_big_tasks=1`, optional) + IRQ 0-3 offload.
- *  6. Strict Safety Invariants: NEVER touches `/sys/class/xm_power/` (5V/500mA charge guard),
- *     NEVER opens `/dev/dri/card0`, and performs read-only verification that 0/4 blacklisted
- *     Type-C modules (`tcpc_sc660x`, `ex_pd_protocol`, `protocol_pd_manager`, `mca_xring_usb`)
- *     are loaded.
+ *  2. MGLRU (`CONFIG_LRU_GEN=y`): writes `7`, accepts `0x0007`/`0x0003` mask + `min_ttl_ms=1000`,
+ *     plus 16KB/64KB mTHP `always` & 2048KB `madvise`.
+ *  3. VM Dirty Byte Limits (`dirty_background_bytes=64M`, `dirty_bytes=256M`): NEVER writes
+ *     `dirty_ratio` or `dirty_background_ratio` (which mutually zero out `dirty_bytes` in kernel!).
+ *  4. Wi-Fi 7 6GHz + BBR + CAKE/FQ Network Stack: 16 MiB buffers, `default_qdisc=cake` (fallback `fq`),
+ *     and passive `tcp_ecn=2` (throughput + legacy gateway compatibility).
+ *  5. Steady-State Block Queues (`zram0=0`, EROFS `dm-*` `ro==1 -> 128`, RW UFS `sd* -> 256`).
+ *  6. Cortex-X925 `policy8` Unlock Guard: NEVER locks `policy8/scaling_min_freq` to `1891200` (1.89 GHz);
+ *     automatically restores hardware/EAS `cpuinfo_min_freq` if a stale `1891200` clamp is detected.
+ *  7. Defaults to read-only `--verify-only` unless `--apply` / `--apply-all` is explicitly passed;
+ *     cold-boot runtime tuning is converged into `dijun_opt4_v331_tune_ae.sh`.
  */
 
 #ifndef _GNU_SOURCE
@@ -48,9 +38,12 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define TUNER_VERSION            "2.1.0-w43-addon"
+#define TUNER_VERSION            "2.2.0-w49h-00b"
 #define DEFAULT_ZRAM_BYTES       (8ULL * 1024ULL * 1024ULL * 1024ULL) /* 8 GiB */
 #define SWAP_PAGE_SIZE           4096U
+#define POLICY8_POISON_MIN_KHZ   1891200LL
+#define VM_DIRTY_BG_BYTES_TARGET 67108864LL  /* 64 MiB */
+#define VM_DIRTY_BYTES_TARGET    268435456LL /* 256 MiB */
 
 typedef enum {
     CHECK_EXACT_STR = 0,
@@ -58,6 +51,8 @@ typedef enum {
     CHECK_MGLRU_MASK = 2,
     CHECK_SUBSTR = 3,
     CHECK_WS_TOKENS = 4,
+    CHECK_QDISC_CAKE_OR_FQ = 5,
+    CHECK_THP_MODE = 6,
 } check_kind_t;
 
 typedef struct {
@@ -89,6 +84,12 @@ typedef struct {
     bool typec_blacklist_clean;
     uint32_t typec_blacklist_hits;
     int64_t charge_iin_ma;
+    int64_t policy8_min_freq;
+    bool policy8_unlocked_ok;
+    int64_t vm_dirty_bytes;
+    int64_t vm_dirty_bg_bytes;
+    int64_t vm_dirty_ratio;
+    bool dirty_ratio_untouched;
 } tuner_report_t;
 
 /* Standard Linux v1 swap_header_v1_2 layout on 4096-byte page */
@@ -104,48 +105,49 @@ struct linux_swap_hdr_page {
 };
 
 static const tunable_spec_t g_core_tunables[] = {
-    /* MGLRU (`CONFIG_LRU_GEN=y`): write 7, accept (got & 0x3) == 0x3 on 6.18.32-4k */
-    {"mglru_enabled",      "/sys/kernel/mm/lru_gen/enabled",                "7",    "0x0003", 3,    CHECK_MGLRU_MASK, false},
-    {"mglru_min_ttl_ms",   "/sys/kernel/mm/lru_gen/min_ttl_ms",             "1000", "1000",   1000, CHECK_EXACT_INT,  false},
-    /* VM & 8 GiB [lz4] ZRAM optimal reclaim */
-    {"vm_swappiness",      "/proc/sys/vm/swappiness",                       "100",  "100",    100,  CHECK_EXACT_INT,  false},
-    {"vm_page_cluster",    "/proc/sys/vm/page-cluster",                     "0",    "0",      0,    CHECK_EXACT_INT,  false},
-    {"vm_vfs_cache_press", "/proc/sys/vm/vfs_cache_pressure",               "80",   "80",     80,   CHECK_EXACT_INT,  true},
-    {"vm_dirty_bg_ratio",  "/proc/sys/vm/dirty_background_ratio",           "5",    "5",      5,    CHECK_EXACT_INT,  true},
-    {"vm_dirty_ratio",     "/proc/sys/vm/dirty_ratio",                      "20",   "20",     20,   CHECK_EXACT_INT,  true},
-    {"vm_compaction_pro",  "/proc/sys/vm/compaction_proactiveness",         "0",    "0",      0,    CHECK_EXACT_INT,  true},
-    {"vm_watermark_boost", "/proc/sys/vm/watermark_boost_factor",           "0",    "0",      0,    CHECK_EXACT_INT,  true},
-    {"vm_watermark_scale", "/proc/sys/vm/watermark_scale_factor",           "30",   "30",     30,   CHECK_EXACT_INT,  true},
-    {"vm_extra_free_kb",   "/proc/sys/vm/extra_free_kbytes",                "32768","32768",  32768,CHECK_EXACT_INT,  true},
-    /* Scheduler uclamp & WALT/EAS boot baseline */
-    {"sched_rt_uclamp_min","/proc/sys/kernel/sched_util_clamp_min_rt_default","0",  "0",      0,    CHECK_EXACT_INT,  true},
-    {"sched_uclamp_min",   "/proc/sys/kernel/sched_util_clamp_min",         "128",  "128",    128,  CHECK_EXACT_INT,  true},
-    {"timer_migration",    "/proc/sys/kernel/timer_migration",              "0",    "0",      0,    CHECK_EXACT_INT,  true},
-    {"walt_sync_hint",     "/proc/sys/walt/sched_sync_hint_enable",         "1",    "1",      1,    CHECK_EXACT_INT,  true},
-    {"walt_rt_sync_hint",  "/proc/sys/walt/sched_rt_sync_hint_enable",      "1",    "1",      1,    CHECK_EXACT_INT,  true},
-    {"walt_rotate_big",    "/proc/sys/walt/sched_walt_rotate_big_tasks",    "1",    "1",      1,    CHECK_EXACT_INT,  true},
-    /* Network TCP fq + bbr + 16 MiB Wi-Fi 7 6GHz buffer alignment (fixes W41R5 8 MiB regression) */
-    {"net_default_qdisc",  "/proc/sys/net/core/default_qdisc",              "fq",   "fq",     0,    CHECK_EXACT_STR,  false},
-    {"tcp_congestion",     "/proc/sys/net/ipv4/tcp_congestion_control",     "bbr",  "bbr",    0,    CHECK_EXACT_STR,  false},
-    {"tcp_fastopen",       "/proc/sys/net/ipv4/tcp_fastopen",               "3",    "3",      3,    CHECK_EXACT_INT,  true},
-    {"tcp_ecn",            "/proc/sys/net/ipv4/tcp_ecn",                    "0",    "0",      0,    CHECK_EXACT_INT,  true},
-    {"tcp_slow_start_idle","/proc/sys/net/ipv4/tcp_slow_start_after_idle",  "0",    "0",      0,    CHECK_EXACT_INT,  true},
-    {"tcp_notsent_lowat",  "/proc/sys/net/ipv4/tcp_notsent_lowat",          "131072","131072",131072,CHECK_EXACT_INT, true},
-    {"tcp_window_scaling", "/proc/sys/net/ipv4/tcp_window_scaling",         "1",    "1",      1,    CHECK_EXACT_INT,  true},
-    {"tcp_sack",           "/proc/sys/net/ipv4/tcp_sack",                   "1",    "1",      1,    CHECK_EXACT_INT,  true},
-    {"tcp_timestamps",     "/proc/sys/net/ipv4/tcp_timestamps",             "1",    "1",      1,    CHECK_EXACT_INT,  true},
-    {"net_rmem_max",       "/proc/sys/net/core/rmem_max",                   "16777216","16777216",16777216,CHECK_EXACT_INT,true},
-    {"net_wmem_max",       "/proc/sys/net/core/wmem_max",                   "16777216","16777216",16777216,CHECK_EXACT_INT,true},
-    {"net_rmem_default",   "/proc/sys/net/core/rmem_default",               "262144","262144",262144,CHECK_EXACT_INT, true},
-    {"net_wmem_default",   "/proc/sys/net/core/wmem_default",               "262144","262144",262144,CHECK_EXACT_INT, true},
-    {"net_optmem_max",     "/proc/sys/net/core/optmem_max",                 "131072","131072",131072,CHECK_EXACT_INT, true},
+    /* MGLRU (`CONFIG_LRU_GEN=y`): write 7, accept (got & 0x3) == 0x3 (0x0007 or 0x0003) + min_ttl_ms=1000 */
+    {"mglru_enabled",      "/sys/kernel/mm/lru_gen/enabled",                "7",         "0x0003",    3,                    CHECK_MGLRU_MASK, false},
+    {"mglru_min_ttl_ms",   "/sys/kernel/mm/lru_gen/min_ttl_ms",             "1000",      "1000",      1000,                 CHECK_EXACT_INT,  false},
+    /* mTHP 16kB/64kB PTE_CONT always + 2048kB madvise */
+    {"thp_enabled",        "/sys/kernel/mm/transparent_hugepage/enabled",                  "madvise", "madvise", 0,         CHECK_THP_MODE,   true},
+    {"thp_16k_enabled",    "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled",   "always",  "always",  0,         CHECK_THP_MODE,   true},
+    {"thp_64k_enabled",    "/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled",   "always",  "always",  0,         CHECK_THP_MODE,   true},
+    {"thp_2048k_enabled",  "/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/enabled", "madvise", "madvise", 0,         CHECK_THP_MODE,   true},
+    /* VM & 8 GiB [lz4p] ZRAM optimal reclaim + strict dirty_bytes (NEVER dirty_ratio!) */
+    {"vm_swappiness",      "/proc/sys/vm/swappiness",                       "100",       "100",       100,                  CHECK_EXACT_INT,  false},
+    {"vm_page_cluster",    "/proc/sys/vm/page-cluster",                     "0",         "0",         0,                    CHECK_EXACT_INT,  false},
+    {"vm_vfs_cache_press", "/proc/sys/vm/vfs_cache_pressure",               "80",        "80",        80,                   CHECK_EXACT_INT,  true},
+    {"vm_dirty_bg_bytes",  "/proc/sys/vm/dirty_background_bytes",           "67108864",  "67108864",  VM_DIRTY_BG_BYTES_TARGET, CHECK_EXACT_INT, true},
+    {"vm_dirty_bytes",     "/proc/sys/vm/dirty_bytes",                      "268435456", "268435456", VM_DIRTY_BYTES_TARGET,    CHECK_EXACT_INT, true},
+    {"vm_compaction_pro",  "/proc/sys/vm/compaction_proactiveness",         "0",         "0",         0,                    CHECK_EXACT_INT,  true},
+    {"vm_watermark_boost", "/proc/sys/vm/watermark_boost_factor",           "0",         "0",         0,                    CHECK_EXACT_INT,  true},
+    {"vm_watermark_scale", "/proc/sys/vm/watermark_scale_factor",           "30",        "30",        30,                   CHECK_EXACT_INT,  true},
+    {"vm_extra_free_kb",   "/proc/sys/vm/extra_free_kbytes",                "32768",     "32768",     32768,                CHECK_EXACT_INT,  true},
+    /* RCU & Scheduler uclamp / WALT/EAS boot baseline */
+    {"rcu_expedited",      "/sys/kernel/rcu_expedited",                     "0",         "0",         0,                    CHECK_EXACT_INT,  true},
+    {"sched_rt_uclamp_min","/proc/sys/kernel/sched_util_clamp_min_rt_default","0",       "0",         0,                    CHECK_EXACT_INT,  true},
+    {"sched_uclamp_min",   "/proc/sys/kernel/sched_util_clamp_min",         "128",       "128",       128,                  CHECK_EXACT_INT,  true},
+    {"timer_migration",    "/proc/sys/kernel/timer_migration",              "0",         "0",         0,                    CHECK_EXACT_INT,  true},
+    {"walt_sync_hint",     "/proc/sys/walt/sched_sync_hint_enable",         "1",         "1",         1,                    CHECK_EXACT_INT,  true},
+    {"walt_rt_sync_hint",  "/proc/sys/walt/sched_rt_sync_hint_enable",      "1",         "1",         1,                    CHECK_EXACT_INT,  true},
+    {"walt_rotate_big",    "/proc/sys/walt/sched_walt_rotate_big_tasks",    "1",         "1",         1,                    CHECK_EXACT_INT,  true},
+    /* Network TCP cake/fq + bbr + tcp_ecn=2 (passive ECN) + 16 MiB Wi-Fi 7 6GHz buffer alignment */
+    {"net_default_qdisc",  "/proc/sys/net/core/default_qdisc",              "cake",      "cake",      0,                    CHECK_QDISC_CAKE_OR_FQ, false},
+    {"tcp_congestion",     "/proc/sys/net/ipv4/tcp_congestion_control",     "bbr",       "bbr",       0,                    CHECK_EXACT_STR,  false},
+    {"tcp_fastopen",       "/proc/sys/net/ipv4/tcp_fastopen",               "3",         "3",         3,                    CHECK_EXACT_INT,  true},
+    {"tcp_ecn",            "/proc/sys/net/ipv4/tcp_ecn",                    "2",         "2",         2,                    CHECK_EXACT_INT,  true},
+    {"tcp_slow_start_idle","/proc/sys/net/ipv4/tcp_slow_start_after_idle",  "0",         "0",         0,                    CHECK_EXACT_INT,  true},
+    {"tcp_notsent_lowat",  "/proc/sys/net/ipv4/tcp_notsent_lowat",          "131072",    "131072",    131072,               CHECK_EXACT_INT,  true},
+    {"tcp_window_scaling", "/proc/sys/net/ipv4/tcp_window_scaling",         "1",         "1",         1,                    CHECK_EXACT_INT,  true},
+    {"tcp_sack",           "/proc/sys/net/ipv4/tcp_sack",                   "1",         "1",         1,                    CHECK_EXACT_INT,  true},
+    {"tcp_timestamps",     "/proc/sys/net/ipv4/tcp_timestamps",             "1",         "1",         1,                    CHECK_EXACT_INT,  true},
+    {"net_rmem_max",       "/proc/sys/net/core/rmem_max",                   "16777216",  "16777216",  16777216,             CHECK_EXACT_INT,  true},
+    {"net_wmem_max",       "/proc/sys/net/core/wmem_max",                   "16777216",  "16777216",  16777216,             CHECK_EXACT_INT,  true},
+    {"net_rmem_default",   "/proc/sys/net/core/rmem_default",               "262144",    "262144",    262144,               CHECK_EXACT_INT,  true},
+    {"net_wmem_default",   "/proc/sys/net/core/wmem_default",               "262144",    "262144",    262144,               CHECK_EXACT_INT,  true},
+    {"net_optmem_max",     "/proc/sys/net/core/optmem_max",                 "131072",    "131072",    131072,               CHECK_EXACT_INT,  true},
     {"tcp_rmem",           "/proc/sys/net/ipv4/tcp_rmem",                   "4096 262144 16777216","4096 262144 16777216",0,CHECK_WS_TOKENS,true},
     {"tcp_wmem",           "/proc/sys/net/ipv4/tcp_wmem",                   "4096 262144 16777216","4096 262144 16777216",0,CHECK_WS_TOKENS,true},
-    /* XRING O1 4-cluster governor defaults (`policy0/2/4/8`) */
-    {"cpu_p0_min",         "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", "334230",  "334230",  334230,  CHECK_EXACT_INT, true},
-    {"cpu_p2_min",         "/sys/devices/system/cpu/cpufreq/policy2/scaling_min_freq", "417790",  "417790",  417790,  CHECK_EXACT_INT, true},
-    {"cpu_p4_min",         "/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq", "691200",  "691200",  691200,  CHECK_EXACT_INT, true},
-    {"cpu_p8_min",         "/sys/devices/system/cpu/cpufreq/policy8/scaling_min_freq", "1891200", "1891200", 1891200, CHECK_EXACT_INT, true},
 };
 
 static void make_path(const char *root, const char *rel, char *out, size_t cap)
@@ -253,6 +255,13 @@ static bool check_value_match(const tunable_spec_t *spec, const char *got)
     case CHECK_MGLRU_MASK:
         /* Accept 0x0003 (anon+file enabled on 4K pages) or 0x0007 (anon+file+pmd) */
         return parse_any_int64(got, &v) && ((v & 0x3) == 0x3);
+    case CHECK_QDISC_CAKE_OR_FQ:
+        return strcmp(got, "cake") == 0 || strcmp(got, "fq") == 0;
+    case CHECK_THP_MODE: {
+        char brk[32];
+        snprintf(brk, sizeof(brk), "[%s]", spec->expect_str);
+        return strcmp(got, spec->expect_str) == 0 || strstr(got, brk) != NULL;
+    }
     default:
         return false;
     }
@@ -348,12 +357,13 @@ int dijun_setup_zram(const char *root, uint64_t disksize_bytes,
     char comp_buf[256] = {0};
     (void)read_trimmed(comp_p, comp_buf, sizeof(comp_buf));
     /*
-     * Addon #4: Stock xr_zram.ko on XRING O1 registers `[lzo-rle] lzo lz4`
-     * (no zstd backend). Prefer low-latency `lz4` first (matching 8 GiB [lz4] ZRAM contract),
-     * then `zstd` -> `lzo-rle` -> `lzo`, and report the exact active algorithm honestly.
+     * #00-B3b: Prefer built-in ARM64 ASM `lz4p` first (LZ4P-Ultra v3.3.1),
+     * then `lz4` -> `zstd` -> `lzo-rle` -> `lzo`, and NEVER reset an already-active zram0.
      */
-    const char *want_alg = "lz4";
-    if (strstr(comp_buf, "lz4") != NULL) {
+    const char *want_alg = "lz4p";
+    if (strstr(comp_buf, "lz4p") != NULL) {
+        want_alg = "lz4p";
+    } else if (strstr(comp_buf, "lz4") != NULL) {
         want_alg = "lz4";
     } else if (strstr(comp_buf, "zstd") != NULL) {
         want_alg = "zstd";
@@ -454,8 +464,13 @@ int dijun_setup_zram(const char *root, uint64_t disksize_bytes,
 
 static void tune_block_queues(const char *root, bool dry_run, tuner_report_t *rep)
 {
-    char blk_dir[PATH_MAX];
+    char blk_dir[PATH_MAX], zram_ra[PATH_MAX];
     make_path(root, "/sys/block", blk_dir, sizeof(blk_dir));
+    snprintf(zram_ra, sizeof(zram_ra), "%s/zram0/queue/read_ahead_kb", blk_dir);
+    if (access(zram_ra, W_OK) == 0) {
+        (void)write_all_str(zram_ra, "0", dry_run);
+    }
+
     DIR *d = opendir(blk_dir);
     if (!d) {
         return;
@@ -478,8 +493,8 @@ static void tune_block_queues(const char *root, bool dry_run, tuner_report_t *re
 
         bool is_ro = (read_trimmed(ro_p, ro_buf, sizeof(ro_buf)) == 0 && strcmp(ro_buf, "1") == 0);
         if (is_dm_or_loop && is_ro) {
-            /* EROFS read-only partitions: aggressive sequential pre-read + zero entropy/iostats overhead */
-            if (access(ra_p, W_OK) == 0 && write_all_str(ra_p, "512", dry_run) == 0) {
+            /* #00-B1 Steady-state EROFS RO partitions: 128 KB (2 x 64 KiB pcluster, zero 16x read amp) */
+            if (access(ra_p, W_OK) == 0 && write_all_str(ra_p, "128", dry_run) == 0) {
                 if (rep) rep->erofs_tuned++;
             }
             if (access(nr_p, W_OK) == 0) {
@@ -492,7 +507,7 @@ static void tune_block_queues(const char *root, bool dry_run, tuner_report_t *re
                 (void)write_all_str(ios_p, "0", dry_run);
             }
         } else if (!is_ro && (is_ufs_sd || strncmp(de->d_name, "dm-", 3) == 0)) {
-            /* RW UFS/F2FS/EXT4 data devices: balanced 256 KB read-ahead, zero mount-flag touch */
+            /* RW UFS/F2FS/EXT4 data devices: balanced 256 KB read-ahead */
             if (access(ra_p, W_OK) == 0 && write_all_str(ra_p, "256", dry_run) == 0) {
                 if (rep) rep->rw_blk_tuned++;
             }
@@ -693,6 +708,60 @@ static void audit_charge_and_typec_invariants(const char *root, tuner_report_t *
     }
 }
 
+static void audit_and_unlock_policy8_and_dirty_invariants(const char *root, bool apply,
+                                                          bool dry_run, tuner_report_t *rep)
+{
+    if (!rep) return;
+    rep->policy8_min_freq = -1;
+    rep->policy8_unlocked_ok = true;
+    rep->vm_dirty_bytes = -1;
+    rep->vm_dirty_bg_bytes = -1;
+    rep->vm_dirty_ratio = 0;
+    rep->dirty_ratio_untouched = true;
+
+    char p8_min_p[PATH_MAX], p8_hwmin_p[PATH_MAX], vbuf[64] = {0};
+    make_path(root, "/sys/devices/system/cpu/cpufreq/policy8/scaling_min_freq", p8_min_p, sizeof(p8_min_p));
+    make_path(root, "/sys/devices/system/cpu/cpufreq/policy8/cpuinfo_min_freq", p8_hwmin_p, sizeof(p8_hwmin_p));
+
+    if (read_trimmed(p8_min_p, vbuf, sizeof(vbuf)) == 0 && parse_any_int64(vbuf, &rep->policy8_min_freq)) {
+        if (apply && rep->policy8_min_freq >= POLICY8_POISON_MIN_KHZ) {
+            char hwbuf[64] = {0};
+            int64_t hw_min = 0;
+            if (read_trimmed(p8_hwmin_p, hwbuf, sizeof(hwbuf)) == 0 &&
+                parse_any_int64(hwbuf, &hw_min) && hw_min > 0 && hw_min < POLICY8_POISON_MIN_KHZ) {
+                if (write_all_str(p8_min_p, hwbuf, dry_run) == 0) {
+                    rep->policy8_min_freq = hw_min;
+                }
+            }
+        }
+        if (!dry_run && read_trimmed(p8_min_p, vbuf, sizeof(vbuf)) == 0) {
+            (void)parse_any_int64(vbuf, &rep->policy8_min_freq);
+        }
+        if (rep->policy8_min_freq == POLICY8_POISON_MIN_KHZ) {
+            rep->policy8_unlocked_ok = false;
+            rep->mismatches++;
+        }
+    }
+
+    char db_p[PATH_MAX], dbb_p[PATH_MAX], dr_p[PATH_MAX];
+    make_path(root, "/proc/sys/vm/dirty_bytes", db_p, sizeof(db_p));
+    make_path(root, "/proc/sys/vm/dirty_background_bytes", dbb_p, sizeof(dbb_p));
+    make_path(root, "/proc/sys/vm/dirty_ratio", dr_p, sizeof(dr_p));
+
+    if (read_trimmed(db_p, vbuf, sizeof(vbuf)) == 0) {
+        (void)parse_any_int64(vbuf, &rep->vm_dirty_bytes);
+    }
+    if (read_trimmed(dbb_p, vbuf, sizeof(vbuf)) == 0) {
+        (void)parse_any_int64(vbuf, &rep->vm_dirty_bg_bytes);
+    }
+    if (read_trimmed(dr_p, vbuf, sizeof(vbuf)) == 0 && parse_any_int64(vbuf, &rep->vm_dirty_ratio)) {
+        if (rep->vm_dirty_bytes == VM_DIRTY_BYTES_TARGET && rep->vm_dirty_ratio != 0) {
+            rep->dirty_ratio_untouched = false;
+            rep->mismatches++;
+        }
+    }
+}
+
 int dijun_kernel_tuner_run(const char *root, bool apply, bool setup_zram,
                            uint64_t zram_bytes, const char *mock_zram_dev,
                            bool dry_run, tuner_report_t *out_rep)
@@ -716,7 +785,29 @@ int dijun_kernel_tuner_run(const char *root, bool apply, bool setup_zram,
 
         rep.total_checked++;
         if (apply) {
-            int wrc = write_all_str(p, sp->write_val, dry_run);
+            int wrc = 0;
+            if (sp->kind == CHECK_QDISC_CAKE_OR_FQ) {
+                char cake_mod[PATH_MAX];
+                make_path(root, "/sys/module/sch_cake", cake_mod, sizeof(cake_mod));
+                bool prefer_cake = (access(cake_mod, F_OK) == 0);
+                if (prefer_cake) {
+                    wrc = write_all_str(p, "cake", dry_run);
+                    if (wrc != 0) {
+                        wrc = write_all_str(p, "fq", dry_run);
+                    }
+                } else {
+                    /* Try cake first on live /proc/net/psched; fall back to fq cleanly */
+                    char psched_p[PATH_MAX];
+                    make_path(root, "/proc/net/psched", psched_p, sizeof(psched_p));
+                    if (access(psched_p, R_OK) == 0 && write_all_str(p, "cake", dry_run) == 0) {
+                        wrc = 0;
+                    } else {
+                        wrc = write_all_str(p, "fq", dry_run);
+                    }
+                }
+            } else {
+                wrc = write_all_str(p, sp->write_val, dry_run);
+            }
             if (wrc != 0 && !sp->optional) {
                 rep.mismatches++;
                 continue;
@@ -754,6 +845,7 @@ int dijun_kernel_tuner_run(const char *root, bool apply, bool setup_zram,
     }
 
     audit_charge_and_typec_invariants(root, &rep);
+    audit_and_unlock_policy8_and_dirty_invariants(root, apply, dry_run, &rep);
 
     if (out_rep) {
         *out_rep = rep;
@@ -767,8 +859,8 @@ int main(int argc, char **argv)
     const char *root = "";
     const char *mock_zram_dev = NULL;
     const char *snapshot_path = NULL;
-    bool apply = true;
-    bool setup_zram = true;
+    bool apply = false;
+    bool setup_zram = false;
     bool dry_run = false;
     bool json_out = false;
     uint64_t zram_bytes = DEFAULT_ZRAM_BYTES;
@@ -841,6 +933,8 @@ int main(int argc, char **argv)
                "\"mismatch\":%u,\"erofs_tuned\":%u,\"rw_blk_tuned\":%u,"
                "\"f2fs_tuned\":%u,\"hmfs_tuned\":%u,\"irq_tuned\":%u,"
                "\"zram_ready\":%s,\"zram_zstd\":%s,\"zram_alg\":\"%s\",\"zram_bytes\":%" PRIu64 ","
+               "\"policy8_min_freq\":%" PRId64 ",\"policy8_unlocked_ok\":%s,"
+               "\"vm_dirty_bytes\":%" PRId64 ",\"vm_dirty_ratio\":%" PRId64 ","
                "\"charge_guard_untouched\":%s,\"typec_blacklist_clean\":%s,"
                "\"typec_blacklist_hits\":%u,\"charge_iin_ma\":%" PRId64 ",\"rc\":%d}\n",
                TUNER_VERSION, rep.total_checked, rep.applied_ok, rep.skipped_optional,
@@ -848,6 +942,8 @@ int main(int argc, char **argv)
                rep.f2fs_tuned, rep.hmfs_tuned, rep.irq_tuned,
                rep.zram_ready ? "true" : "false", rep.zram_zstd_ready ? "true" : "false",
                alg_str, rep.zram_disksize,
+               rep.policy8_min_freq, rep.policy8_unlocked_ok ? "true" : "false",
+               rep.vm_dirty_bytes, rep.vm_dirty_ratio,
                rep.charge_guard_untouched ? "true" : "false",
                rep.typec_blacklist_clean ? "true" : "false",
                rep.typec_blacklist_hits, rep.charge_iin_ma, rc);

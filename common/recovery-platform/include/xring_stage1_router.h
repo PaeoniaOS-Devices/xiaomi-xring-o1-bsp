@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
- * xring_stage1_router.h - Upgraded v22 `init_boot_b` Stage-1 Smart Router
+ * xring_stage1_router.h - Dual-slot (_a/_b) `init_boot` Stage-1 Smart Router
  * Fixes all legacy hardware entry gaps:
  *   1. Private `/stage1_dev` tmpfs + sysfs char/block populator (`# CONFIG_DEVTMPFS is not set`)
- *   2. Exact bootconfig `hwid.ko` numeric params + 15-module UFS & `dijun_wdt_pm_guard` closure
- *   3. `rec_populate_block_by_name` BEFORE reading `misc` & `recovery_b`
+ *   2. Exact bootconfig `hwid.ko` numeric params + 20-module UFS + Clock (xr-clk) &
+ *      `dijun_wdt_pm_guard` closure
+ *   3. `rec_populate_block_by_name` BEFORE reading `misc` & `recovery_<slot>`
  *   4. Dual `misc` BCB (`0x0000` `boot-updater`/`--user_wipe_data`) + `DJBC` (`0x1000`) +
- *      `500ms` `KEY_VOLUMEUP` + `bootconfig` 4-way routing!
+ *      `500ms` `KEY_VOLUMEUP` + `bootconfig` 4-way routing on both `_a` and `_b` slots!
  */
 #ifndef XRING_O1_STAGE1_ROUTER_H
 #define XRING_O1_STAGE1_ROUTER_H
@@ -26,8 +27,24 @@ typedef enum {
     STAGE1_ROUTE_RECOVERY_UI         = 3,
     STAGE1_ROUTE_RECOVERY_AUTO_OTA   = 4,
     STAGE1_ROUTE_FASTBOOTD           = 5,
-    STAGE1_ROUTE_RECOVERY_WIPE_DATA  = 6
+    STAGE1_ROUTE_RECOVERY_WIPE_DATA  = 6,
+    STAGE1_ROUTE_CHARGER_UI          = 7
 } stage1_route_t;
+
+#define STAGE1_CMDLINE_BUF_CAP    4096U
+#define STAGE1_BOOTCONFIG_BUF_CAP 36864U
+
+typedef struct {
+    int has_force_normal_boot_one;
+    int has_force_normal_boot_zero;
+    int bootconfig_valid;
+    int bootconfig_truncated;
+    int has_recovery_binary;
+    int explicit_charger;
+    int explicit_recovery;
+    int mtdoops_recovery;
+    int implicit_recovery;
+} stage1_boot_signals_t;
 
 typedef struct {
     stage1_slot_t active_slot;
@@ -35,12 +52,50 @@ typedef struct {
     int djbc_consumed;
     int bcb_matched;
     int fallback_from_corrupt_recovery;
+    int slot_fallback_warn;
+    stage1_boot_signals_t signals;
+    char slot_suffix[4];
+    char recovery_part[32];
     char ota_pkg_path[128];
     char reason[64];
 } stage1_route_plan_t;
 
 int stage1_prepare_early_devfs(const char *root_prefix);
 stage1_slot_t stage1_detect_active_slot(const char *cmdline, const char *bootconfig);
+stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline,
+                                         const char *bootconfig,
+                                         char out_suffix[4],
+                                         int *out_fallback_warn);
+int stage1_format_slot_partition(const char *base_name,
+                                 const char *slot_suffix,
+                                 char *out_buf,
+                                 size_t out_cap);
+
+int stage1_read_proc_text(const char *path,
+                          char *out,
+                          size_t cap,
+                          size_t *out_len,
+                          int *out_truncated);
+void stage1_trim_truncated_bootconfig(char *bootconfig);
+
+int stage1_boot_text_requests_charger(const char *txt);
+int stage1_boot_text_requests_explicit_recovery(const char *txt);
+int stage1_boot_text_has_force_normal_boot_one(const char *txt);
+
+int stage1_decide_route_full(const char *misc_path,
+                             int volup_pressed,
+                             const char *cmdline,
+                             const char *bootconfig,
+                             int has_recovery_binary,
+                             int bootconfig_truncated,
+                             stage1_route_plan_t *out_plan);
+
+int stage1_decide_route_ex(const char *misc_path,
+                           int volup_pressed,
+                           const char *cmdline,
+                           const char *bootconfig,
+                           int has_recovery_binary,
+                           stage1_route_plan_t *out_plan);
 
 int stage1_decide_route_v22(const char *misc_path,
                             int volup_pressed,

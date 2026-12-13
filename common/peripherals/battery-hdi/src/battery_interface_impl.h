@@ -60,11 +60,17 @@ private:
     int32_t StartMonitorLocked();
     void StopMonitor();
     void WakeMonitorLocked();
+    __attribute__((visibility("hidden"))) void GetCachedSnapshot(DijunBatteryRoSnapshot& out);
+    __attribute__((visibility("hidden"))) void PublishCachedSnapshot(const DijunBatteryRoSnapshot& snap,
+                                                                     uint64_t expectedEpoch);
+    __attribute__((visibility("hidden"))) void InvalidateCachedSnapshot();
     static void FillBatteryInfo(const DijunBatteryRoSnapshot& snap, BatteryInfo& outInfo);
     static void EmitFastChargeUiEvents(const sptr<IBatteryCallback>& cb, const DijunBatteryRoSnapshot& cur, bool sendTurbo);
     static bool SnapshotChanged(const DijunBatteryRoSnapshot& a, const DijunBatteryRoSnapshot& b);
 
     pthread_mutex_t mtx_;
+    pthread_mutex_t snap_mtx_;
+    pthread_mutex_t refresh_mtx_;
     sptr<IBatteryCallback> callback_;
     pthread_t worker_thread_;
     int wake_efd_;
@@ -73,7 +79,20 @@ private:
     bool stop_requested_;
     bool force_initial_push_;
     bool has_last_snap_;
+    int64_t last_push_mono_ms_;
     DijunBatteryRoSnapshot last_snap_;
+    DijunBatteryRoSnapshot cached_snap_;
+    bool cached_snap_valid_;
+    int64_t cached_snap_mono_ms_;
+    int64_t last_async_wake_mono_ms_;
+    uint64_t snap_epoch_;
+    bool monitor_active_;
+    bool monitor_sampling_;
+#ifdef DIJUN_HOST_TEST
+    uint64_t test_sample_count_;
+    uint64_t test_cache_hits_;
+    int32_t test_sample_delay_ms_;
+#endif
     std::vector<std::pair<std::string, std::string>> config_kv_;
     std::vector<ChargingLimit> advisory_limits_;
 };

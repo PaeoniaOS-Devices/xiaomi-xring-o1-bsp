@@ -28,6 +28,9 @@ extern "C" {
 #define IAUDIO_VDI_CAPTURE_MAJOR_VERSION 1
 #define IAUDIO_VDI_CAPTURE_MINOR_VERSION 0
 
+typedef int32_t (*CaptureCallbackVdi)(enum AudioCallbackTypeVdi type, int8_t *reserved,
+    int32_t reservedLen, void *cookie);
+
 struct IAudioCaptureVdi {
     int32_t (*CaptureFrame)(struct IAudioCaptureVdi *self, int8_t *frame, uint32_t *frameLen, uint64_t *replyBytes);
     int32_t (*CaptureFrameEc)(struct IAudioCaptureVdi *self, struct AudioCaptureFrameInfoVdi *info);
@@ -62,6 +65,8 @@ struct IAudioCaptureVdi {
     int32_t (*TurnStandbyMode)(struct IAudioCaptureVdi *self);
     int32_t (*AudioDevDump)(struct IAudioCaptureVdi *self, int32_t range, int32_t fd);
     int32_t (*IsSupportsPauseAndResume)(struct IAudioCaptureVdi *self, bool *supportPause, bool *supportResume);
+    /* HarmonyOS NEXT 7.0 (207.0.0.115 / HDI 6.1) AudioCaptureRegCallbackVdi slot +0x100 */
+    int32_t (*RegCallback)(struct IAudioCaptureVdi *self, CaptureCallbackVdi audioCallback, void *cookie);
 };
 
 #ifdef __cplusplus

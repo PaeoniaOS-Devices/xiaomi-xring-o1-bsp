@@ -11,6 +11,8 @@ PLAT_SRCS := \
 	--extra-src recovery/xring_haptics.c \
 	--extra-src recovery/xring_input_haptics.c \
 	--extra-src recovery/xring_usb_rescue.c \
+	--extra-src recovery/xring_log_export_glue.c \
+	--extra-src recovery/xring_charger_adapter.c \
 	--extra-src stage1-init/xring_stage1_router.c
 
 PLAT_INCS := --extra-inc include --extra-inc recovery --extra-inc stage1-init
@@ -18,13 +20,13 @@ PLAT_INCS := --extra-inc include --extra-inc recovery --extra-inc stage1-init
 .PHONY: test test-sanitizers verify clean
 
 test:
-	python3 "$(UNIOHOS_RECOVERY_DIR)/scripts/run_host_tests.py" --rec-root "$(UNIOHOS_RECOVERY_DIR)" --cc "$(CC)" --build-dir "$(BUILD_DIR)" --modes normal $(PLAT_INCS) $(PLAT_SRCS) --test-src tests/test_recovery_suite.c
+	python3 -B "$(UNIOHOS_RECOVERY_DIR)/scripts/run_host_tests.py" --rec-root "$(UNIOHOS_RECOVERY_DIR)" --cc "$(CC)" --build-dir "$(BUILD_DIR)" --modes normal $(PLAT_INCS) $(PLAT_SRCS) --test-src tests/test_recovery_suite.c
 
 test-sanitizers:
-	python3 "$(UNIOHOS_RECOVERY_DIR)/scripts/run_host_tests.py" --rec-root "$(UNIOHOS_RECOVERY_DIR)" --cc "$(CC)" --build-dir "$(BUILD_DIR)" --modes asan_ubsan tsan $(PLAT_INCS) $(PLAT_SRCS) --test-src tests/test_recovery_suite.c
+	python3 -B "$(UNIOHOS_RECOVERY_DIR)/scripts/run_host_tests.py" --rec-root "$(UNIOHOS_RECOVERY_DIR)" --cc "$(CC)" --build-dir "$(BUILD_DIR)" --modes asan_ubsan tsan $(PLAT_INCS) $(PLAT_SRCS) --test-src tests/test_recovery_suite.c
 
 verify:
-	python3 "$(UNIOHOS_RECOVERY_DIR)/scripts/run_host_tests.py" --rec-root "$(UNIOHOS_RECOVERY_DIR)" --cc "$(CC)" --build-dir "$(BUILD_DIR)" --modes normal asan_ubsan tsan $(PLAT_INCS) $(PLAT_SRCS) --test-src tests/test_recovery_suite.c
+	python3 -B "$(UNIOHOS_RECOVERY_DIR)/scripts/run_host_tests.py" --rec-root "$(UNIOHOS_RECOVERY_DIR)" --cc "$(CC)" --build-dir "$(BUILD_DIR)" --modes normal asan_ubsan tsan $(PLAT_INCS) $(PLAT_SRCS) --test-src tests/test_recovery_suite.c
 
 clean:
-	python3 -c 'import shutil, pathlib; p = pathlib.Path("$(BUILD_DIR)"); p.exists() and shutil.rmtree(p)'
+	python3 -B -c 'import shutil, pathlib; p = pathlib.Path("$(BUILD_DIR)"); p.exists() and shutil.rmtree(p)'

@@ -12,6 +12,7 @@
 #ifndef DIJUN_AOD_IPC_H
 #define DIJUN_AOD_IPC_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -24,6 +25,16 @@ extern "C" {
 #define DIJUN_AOD_IPC_SOCK_DISPLAY "/data/vendor/display/aod_ipc.sock"
 #define DIJUN_AOD_IPC_SOCK_VENDOR  "/data/vendor/dijun/aod_ipc.sock"
 #define DIJUN_AOD_IPC_ENV_KEY      "DIJUN_AOD_IPC_SOCK"
+/*
+ * #09 (WS-A) DAC contract: composer_host runs with primary gid=3036 (composer_host)
+ * and supplementary gid=1003 (graphics). BindAodIpcSocketOne sets group=1003 and
+ * mode=0660 via chown/chmod (no fchmod/fchmodat) so root/graphics guards can sendto
+ * without CAP_DAC_OVERRIDE. Option A tp_host relay (/data/vendor/tp_host/tp_feature.state)
+ * flows through dijun_touch_gesture_guard (single writer) using existing commands
+ * (e.g. DIJUN_AOD_CMD_FORCE_OFF with force_off=0/1) with 100% wire ABI compatibility.
+ */
+#define DIJUN_AOD_IPC_GRAPHICS_GID 1003u
+#define DIJUN_AOD_IPC_SOCK_MODE    0660u
 
 enum dijun_aod_ipc_cmd {
 	DIJUN_AOD_CMD_NOP          = 0u,
@@ -49,6 +60,39 @@ struct dijun_aod_ipc_msg {
 	uint32_t shift_step;   /* Monotonic burn-in step hint */
 	uint64_t timestamp_ns; /* Sender CLOCK_MONOTONIC timestamp */
 };
+
+#ifdef __cplusplus
+#define DIJUN_AOD_IPC_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#else
+#define DIJUN_AOD_IPC_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#endif
+
+DIJUN_AOD_IPC_STATIC_ASSERT(sizeof(struct dijun_aod_ipc_msg) == 32u,
+	"dijun_aod_ipc_msg wire size must remain 32 bytes");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, magic) == 0u,
+	"dijun_aod_ipc_msg.magic offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, version) == 4u,
+	"dijun_aod_ipc_msg.version offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, cmd) == 6u,
+	"dijun_aod_ipc_msg.cmd offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, ambient_lux) == 8u,
+	"dijun_aod_ipc_msg.ambient_lux offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, prox_near) == 12u,
+	"dijun_aod_ipc_msg.prox_near offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, force_off) == 13u,
+	"dijun_aod_ipc_msg.force_off offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, battery_pct) == 14u,
+	"dijun_aod_ipc_msg.battery_pct offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, charging) == 15u,
+	"dijun_aod_ipc_msg.charging offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, dwell_ms) == 16u,
+	"dijun_aod_ipc_msg.dwell_ms offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, shift_step) == 20u,
+	"dijun_aod_ipc_msg.shift_step offset mismatch");
+DIJUN_AOD_IPC_STATIC_ASSERT(offsetof(struct dijun_aod_ipc_msg, timestamp_ns) == 24u,
+	"dijun_aod_ipc_msg.timestamp_ns offset mismatch");
+
+#undef DIJUN_AOD_IPC_STATIC_ASSERT
 
 #ifdef __cplusplus
 }

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * dijun_bench_selftest.c - Offline --self-test harness covering all 5 modules
  * with both nominal PASS fixtures and negative fault-injection verification.
- * Zero real device node access; zero recursive-force-remove (recursive clean unlink/rmdir).
+ * Zero real device node access; zero recursive-remove (recursive clean unlink/rmdir).
  */
 #include "dijun_bench_common.h"
 

@@ -4,7 +4,7 @@
 # Single-Round Trial & Escape-Hatch Orchestrator (Pure POSIX sh).
 #
 # Strict compliance:
-#   - Zero awk / tr / expr / sed -i / grep \| / recursive-force-remove / hidumper / adb / fastboot / hdc;
+#   - Zero awk / tr / expr / sed -i / grep \| / recursive-remove / hidumper / adb / fastboot / hdc;
 #   - Zero open/close on /dev/dri/card0 (read-only /sys/class/drm/card0-DP-1/status);
 #   - Mandatory EXIT/INT/TERM trap ensuring BRI=0 OLED burn-in protection;
 #   - Explicit `--` on any nsenter invocation.

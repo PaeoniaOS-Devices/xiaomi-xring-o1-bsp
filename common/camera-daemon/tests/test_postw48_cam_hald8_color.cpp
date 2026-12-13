@@ -931,7 +931,7 @@ void test_pw48_t3_hald8_color_lut_and_256b_stride_front_4k60(const std::string &
     /* 1. Synthesize 4 calibrated 512x512 RGB8 Hald-8 PNG files using RFC 1950/2083 encoder */
     const char *lut_names[4] = {
         "130_Hald8ColorNatural.png",
-        "129_Hald8ColorVivid.png",
+        "reference_vivid_lut.png",
         "131_MonochromeTrue.png",
         "132_MonochromeHighContrast.png",
     };

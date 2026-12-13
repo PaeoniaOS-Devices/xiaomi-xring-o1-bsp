@@ -13,6 +13,7 @@
  */
 #define _GNU_SOURCE
 #include "rec_boot_ctrl.h"
+#include "rec_charger.h"
 #include "rec_crypto.h"
 #include "rec_fastbootd.h"
 #include "rec_file_mgr.h"
@@ -24,11 +25,14 @@
 #include "rec_screen_guard.h"
 #include "rec_storage_box.h"
 #include "rec_ui.h"
+#include "xring_charger_adapter.h"
 #include "xring_drm_fb.h"
 #include "xring_input_haptics.h"
 #include "xring_platform.h"
+#include "xring_log_export_glue.h"
 #include "xring_usb_rescue.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -611,30 +615,35 @@ static void run_intro_animation_120fps(rec_runtime_t *rt) {
 
 static int activate_fastbootd_mode(rec_runtime_t *rt) {
     unmount_logical_partitions_only(rt);
-    uint32_t lp_slot = (rt->running_slot[0] == 'A' || rt->running_slot[0] == 'a') ? 0U : 1U;
+    int is_slot_a = (rt->running_slot[0] == 'A' || rt->running_slot[0] == 'a') ? 1 : 0;
+    uint32_t lp_slot = is_slot_a ? 0U : 1U;
+    int freshly_inited = 0;
     if (!rt->fastbootd_inited) {
         if (rec_fastbootd_init(&rt->fastbootd, 0U,
                                "/dev/block/by-name",
                                "/dev/block/mapper",
                                "/dev/block/by-name/super") != 0) {
-            rec_ui_set_status(&rt->ui, "Fastbootd 内存池分配失败");
+            rec_ui_set_status(&rt->ui, rec_tr(rt->ui.lang, REC_STR_MSG_FB_POOL_FAIL));
             return -1;
         }
         rt->fastbootd_inited = 1;
-    } else {
+        freshly_inited = 1;
+    }
+    snprintf(rt->fastbootd.current_slot, sizeof(rt->fastbootd.current_slot),
+             "%s", is_slot_a ? "a" : "b");
+    if (rt->fastbootd.has_lp_meta && rt->fastbootd.lp_slot_idx != lp_slot) {
+        /* Running on slot _a: tear down slot 1 mappings auto-created by rec_fastbootd_init first */
+        (void)rec_lp_teardown_dm_devices(&rt->fastbootd.lp_meta,
+                                         "/dev/mapper/control",
+                                         "/dev/block/mapper",
+                                         NULL, NULL, NULL);
+    }
+    if (!freshly_inited || !rt->fastbootd.has_lp_meta || rt->fastbootd.lp_slot_idx != lp_slot) {
         (void)rec_fastbootd_attach_super(&rt->fastbootd, "/dev/block/by-name/super", lp_slot);
     }
 
-    uint32_t mapped = 0;
-    if (rt->fastbootd.has_lp_meta) {
-        (void)rec_lp_sync_dm_linear(&rt->fastbootd.lp_meta,
-                                    "/dev/block/by-name/super",
-                                    "/dev/mapper/control",
-                                    "/dev",
-                                    "/dev/block/mapper",
-                                    NULL, NULL, &mapped);
-    }
-
+    /* Populate battery_valid/battery_pct BEFORE bringing up ffs.fastboot so <15% gate is live at t=0 */
+    sync_telemetry_to_ui(rt);
     (void)xring_usb_enter_fastboot_ffs(&rt->usb);
     uint64_t mib = (uint64_t)(rt->fastbootd.dl_cap / (1024ULL * 1024ULL));
     rec_ui_update_fastbootd_info(&rt->ui, mib, rt->fastbootd.flash_ok_count,
@@ -648,7 +657,7 @@ static void execute_confirmed_task(rec_runtime_t *rt) {
     uint64_t now = monotonic_ms();
     rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 1, now);
     rt->ui.task_log_text[0] = '\0';
-    rec_ui_update_task_progress(&rt->ui, 1, 0, 5U, "正在准备执行任务...",
+    rec_ui_update_task_progress(&rt->ui, 1, 0, 5U, rec_tr(rt->ui.lang, REC_STR_MSG_TASK_PREPARING),
                                 "[task] idle screen blanking inhibited during critical I/O");
     rec_ui_show_view(&rt->ui, REC_VIEW_TASK_PROGRESS);
     rec_ui_tick(&rt->ui, 8U);
@@ -682,10 +691,11 @@ static void execute_confirmed_task(rec_runtime_t *rt) {
                 if (is_super) {
                     ensure_logical_mapper_ready(rt);
                 }
-                char ok[192];
-                snprintf(ok, sizeof(ok), "已完成镜像刷入 (%llu MiB, sha256=%.16s...)",
-                         (unsigned long long)(wr / (1024ULL * 1024ULL)), sha);
-                rec_ui_update_task_progress(&rt->ui, 0, 0, 100U, ok, ok);
+                char ok_stage[128], ok_log[192];
+                unsigned long long wr_mib = (unsigned long long)(wr / (1024ULL * 1024ULL));
+                snprintf(ok_stage, sizeof(ok_stage), rec_tr(rt->ui.lang, REC_STR_MSG_FLASH_IMG_DONE_FMT), wr_mib);
+                snprintf(ok_log, sizeof(ok_log), rec_tr(rt->ui.lang, REC_STR_MSG_FLASH_IMG_LOG_FMT), wr_mib, sha);
+                rec_ui_update_task_progress(&rt->ui, 0, 0, 100U, ok_stage, ok_log);
             }
             break;
         }
@@ -696,11 +706,11 @@ static void execute_confirmed_task(rec_runtime_t *rt) {
             char zstage[256] = REC_ZIP_STAGE_TMP_DIR;
             if (select_recovery_stage_paths(rt, 128ULL * 1024ULL * 1024ULL,
                                             NULL, 0U, zstage, sizeof(zstage)) != 0) {
-                snprintf(err, sizeof(err), "临时空间不足，无法解压安装包");
+                snprintf(err, sizeof(err), "%s", rec_tr(rt->ui.lang, REC_STR_MSG_ZIP_NO_SPACE));
                 rc = -3;
                 break;
             }
-            task_progress_bridge(30U, "正在解析与执行安装包...", rt);
+            task_progress_bridge(30U, rec_tr(rt->ui.lang, REC_STR_MSG_ZIP_INSTALLING), rt);
             rc = rec_storage_install_zip_package(
                 rt->ui.selected_flash_file, REC_DEFAULT_PUB_DER,
                 rt->ui.flash_verify_enabled, "/dev/block/by-name",
@@ -733,7 +743,7 @@ static void execute_confirmed_task(rec_runtime_t *rt) {
                 task_progress_bridge, rt, &cnt, err, sizeof(err));
             if (rc == 0) {
                 char ok[224];
-                snprintf(ok, sizeof(ok), "已备份 %u 个分区 -> %s", cnt, dst_dir);
+                snprintf(ok, sizeof(ok), rec_tr(rt->ui.lang, REC_STR_MSG_BACKUP_DONE_FMT), cnt, dst_dir);
                 rec_logf("backup_done count=%u dir=%s", cnt, dst_dir);
                 rec_ui_update_task_progress(&rt->ui, 0, 0, 100U, ok, ok);
             }
@@ -753,7 +763,7 @@ static void execute_confirmed_task(rec_runtime_t *rt) {
                     task_progress_bridge, rt, &cnt, err, sizeof(err));
                 if (rc == 0) {
                     char ok[224];
-                    snprintf(ok, sizeof(ok), "已成功还原 %u 个分区 (%s)", cnt, sdir);
+                    snprintf(ok, sizeof(ok), rec_tr(rt->ui.lang, REC_STR_MSG_RESTORE_DONE_FMT), cnt, sdir);
                     rec_ui_update_task_progress(&rt->ui, 0, 0, 100U, ok, ok);
                 }
             }
@@ -766,7 +776,7 @@ static void execute_confirmed_task(rec_runtime_t *rt) {
 
     if (rc != 0) {
         rec_ui_update_task_progress(&rt->ui, 0, 1, rt->ui.task_pct,
-                                    err[0] ? err : "任务执行失败", err);
+                                    err[0] ? err : rec_tr(rt->ui.lang, REC_STR_MSG_TASK_FAILED), err);
     }
     rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 0, monotonic_ms());
 }
@@ -836,7 +846,8 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
                 sync_telemetry_to_ui(rt);
                 rec_ui_show_view(&rt->ui, REC_VIEW_SLOT_SWITCH);
             } else {
-                rec_ui_set_status(&rt->ui, status);
+                rec_logf("slot_stage_next failed: %s", status);
+                rec_ui_set_status(&rt->ui, rec_tr(rt->ui.lang, REC_STR_MSG_SLOT_SWITCH_FAIL));
             }
             break;
         }
@@ -866,7 +877,8 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
                 (void)xring_drm_force_bri0(&rt->drm);
                 xring_reboot_system();
             } else {
-                rec_ui_set_status(&rt->ui, status);
+                rec_logf("slot_switch_reboot failed: %s", status);
+                rec_ui_set_status(&rt->ui, rec_tr(rt->ui.lang, REC_STR_MSG_SLOT_SWITCH_FAIL));
             }
             break;
         }
@@ -972,7 +984,7 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
                 rt->ui.status_banner[0] = '\0';
                 (void)rec_fm_refresh(&rt->ui.file_mgr);
             } else {
-                rec_ui_set_status(&rt->ui, "挂载失败: 请检查分区或 OTG 连接");
+                rec_ui_set_status(&rt->ui, rec_tr(rt->ui.lang, REC_STR_MSG_MOUNT_FAILED));
             }
             rec_ui_show_view(&rt->ui, REC_VIEW_FILE_MGR);
             break;
@@ -981,7 +993,7 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
             if (rec_fm_paste_clipboard(&rt->ui.file_mgr) == 0) {
                 rt->ui.status_banner[0] = '\0';
             } else {
-                rec_ui_set_status(&rt->ui, "粘贴失败: 目标只读或磁盘空间不足");
+                rec_ui_set_status(&rt->ui, rec_tr(rt->ui.lang, REC_STR_MSG_PASTE_FAILED));
             }
             rec_ui_show_view(&rt->ui, REC_VIEW_FILE_MGR);
             break;
@@ -1052,13 +1064,13 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
             break;
 
         /* === Wipe & Lossless Maintenance === */
-        case REC_ACT_EXECUTE_WIPE_F2FS_V2:
+        case REC_ACT_EXECUTE_WIPE_F2FS:
             rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 1, monotonic_ms());
             unmount_userdata_safe(rt);
-            if (rec_storage_format_userdata_f2fs_v2("/dev/block/by-name/userdata",
-                                                    REC_DATA_MNT_DIR, NULL,
-                                                    &rt->ui.wipe_sm, 0,
-                                                    status, sizeof(status)) == 0) {
+            if (rec_storage_format_userdata_f2fs("/dev/block/by-name/userdata",
+                                                 REC_DATA_MNT_DIR, NULL,
+                                                 &rt->ui.wipe_sm, 0,
+                                                 status, sizeof(status)) == 0) {
                 (void)rec_bcb_clear("/dev/block/by-name/misc");
                 rec_ui_set_status(&rt->ui, status);
                 rec_ui_show_view(&rt->ui, REC_VIEW_HOME);
@@ -1086,9 +1098,12 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
             }
             rec_logf("lossless_fsck rc=%d fsck_exit=%d removed=%u",
                      frc, mst.fsck_exit_code, mst.removed_files + mst.removed_dirs);
-            snprintf(status, sizeof(status),
-                     "已完成缓存清理与无损检查 (fsck=%d, 清理 %u 项)",
-                     mst.fsck_exit_code, mst.removed_files + mst.removed_dirs);
+            if (frc == 0) {
+                snprintf(status, sizeof(status), rec_tr(rt->ui.lang, REC_STR_MSG_WIPE_CACHE_DONE_FMT),
+                         mst.removed_files + mst.removed_dirs);
+            } else if (!status[0]) {
+                snprintf(status, sizeof(status), "%s", rec_tr(rt->ui.lang, REC_STR_MSG_TASK_FAILED));
+            }
             rec_ui_set_status(&rt->ui, status);
             rec_ui_show_view(&rt->ui, REC_VIEW_HOME);
             rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 0, monotonic_ms());
@@ -1135,49 +1150,48 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
             break;
         }
 
+        case REC_ACT_EXPORT_FAULT_BUNDLE:
         case REC_ACT_EXPORT_RESCUE_BUNDLE: {
-            (void)try_mount_userdata_rw(rt);
-            if (!rt->otg_mounted && !is_usb_pc_connected(rt)) {
-                (void)set_partition_mounted(rt, REC_MNT_ID_USB_OTG, 1, 1);
+            char exp_log[320] = {0};
+            rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 1, monotonic_ms());
+            int erc = xring_ui_run_fault_bundle_export(
+                &rt->ui,
+                &rt->wdt_fd,
+                rt->data_mounted,
+                rt->running_slot,
+                rt->next_boot_slot,
+                REC_VERSION_STR,
+                exp_log,
+                sizeof(exp_log));
+            rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 0, monotonic_ms());
+            if (exp_log[0]) {
+                rec_logf("%s", exp_log);
             }
-            const char *dst = rt->otg_mounted ? REC_BUNDLE_OTG : REC_BUNDLE_INTERNAL;
-            rec_export_stats_t est;
-            if (rec_storage_export_rescue_bundle("/sys/fs/pstore", "/data/log",
-                                                 REC_LOG_FILE_PATH, "/dev/block/by-name",
-                                                 dst, &est) == 0) {
-                rec_logf("export_rescue_bundle ok dst=%s entries=%u", dst, est.total_manifest_entries);
-                snprintf(status, sizeof(status), "诊断包已导出: %s (共 %u 项)",
-                         dst, est.total_manifest_entries);
-            } else {
-                rec_logf("export_rescue_bundle failed dst=%s", dst);
-                snprintf(status, sizeof(status), "诊断包导出失败: 存储不可写");
-            }
-            rec_ui_set_status(&rt->ui, status);
-            rec_ui_show_view(&rt->ui, REC_VIEW_HOME);
+            (void)erc;
             break;
         }
 
         case REC_ACT_OPEN_LOG_VIEWER:
         case REC_ACT_LOG_SOURCE_PSTORE: {
             char lbuf[3584] = {0};
-            (void)rec_storage_read_log_tail("/sys/fs/pstore", 1, lbuf, sizeof(lbuf));
-            rec_ui_set_log_content(&rt->ui, 0, lbuf);
+            int n = rec_storage_read_log_tail("/sys/fs/pstore", 1, lbuf, sizeof(lbuf));
+            rec_ui_set_log_content(&rt->ui, 0, n > 0 ? lbuf : "");
             rec_ui_show_view(&rt->ui, REC_VIEW_LOG_VIEWER);
             break;
         }
 
         case REC_ACT_LOG_SOURCE_DMESG: {
             char lbuf[3584] = {0};
-            (void)rec_storage_read_dmesg_tail(NULL, lbuf, sizeof(lbuf));
-            rec_ui_set_log_content(&rt->ui, 1, lbuf);
+            int n = rec_storage_read_dmesg_tail(NULL, lbuf, sizeof(lbuf));
+            rec_ui_set_log_content(&rt->ui, 1, n > 0 ? lbuf : "");
             rec_ui_show_view(&rt->ui, REC_VIEW_LOG_VIEWER);
             break;
         }
 
         case REC_ACT_LOG_SOURCE_RECOVERY: {
             char lbuf[3584] = {0};
-            (void)rec_storage_read_log_tail(REC_LOG_FILE_PATH, 0, lbuf, sizeof(lbuf));
-            rec_ui_set_log_content(&rt->ui, 2, lbuf);
+            int n = rec_storage_read_log_tail(REC_LOG_FILE_PATH, 0, lbuf, sizeof(lbuf));
+            rec_ui_set_log_content(&rt->ui, 2, n > 0 ? lbuf : "");
             rec_ui_show_view(&rt->ui, REC_VIEW_LOG_VIEWER);
             break;
         }
@@ -1192,9 +1206,9 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
                              : (rt->ui.log_tab == 1 ? "dmesg_kernel.log" : "recovery_session.log");
             if (rec_storage_export_log_text(to_otg ? REC_LOG_EXPORT_OTG : REC_LOG_EXPORT_INTERNAL,
                                             fn, rt->ui.log_text, saved, sizeof(saved)) == 0) {
-                snprintf(status, sizeof(status), "日志已保存: %s", saved);
+                snprintf(status, sizeof(status), rec_tr(rt->ui.lang, REC_STR_MSG_LOG_EXPORT_OK_FMT), saved);
             } else {
-                snprintf(status, sizeof(status), "日志导出失败: 目标存储未挂载或只读");
+                snprintf(status, sizeof(status), "%s", rec_tr(rt->ui.lang, REC_STR_MSG_LOG_EXPORT_FAIL));
             }
             rec_ui_set_status(&rt->ui, status);
             rec_ui_show_view(&rt->ui, REC_VIEW_HOME);
@@ -1276,6 +1290,27 @@ static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
     }
 }
 
+static void charger_log_bridge(const char *msg, void *user_ctx) {
+    (void)user_ctx;
+    if (msg && msg[0]) rec_logf("%s", msg);
+}
+
+static int has_any_drm_card_node(const char *dri_dir) {
+    DIR *d = opendir(dri_dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "card", 4U) == 0 &&
+            de->d_name[4] >= '0' && de->d_name[4] <= '9') {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 /* === Deterministic Offline `1440x3200` BMP Preview Renderer (`--headless-render-bmp`) === */
 static int run_headless_render_cli(int argc, char **argv) {
     const char *bmp_out = NULL;
@@ -1286,6 +1321,7 @@ static int run_headless_render_cli(int argc, char **argv) {
     rec_lang_t lang = REC_LANG_ZH;
     int lockscreen = 0;
     int intro_ms = -1;
+    int charger_view = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--headless-render-bmp") == 0 && i + 1 < argc) {
@@ -1294,11 +1330,17 @@ static int run_headless_render_cli(int argc, char **argv) {
             ttf_path = argv[++i];
         } else if (strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
             view_arg = argv[++i];
-            if (strcmp(view_arg, "intro_f1") == 0)      intro_ms = 275;
-            else if (strcmp(view_arg, "intro_f2") == 0) intro_ms = 900;
-            else if (strcmp(view_arg, "intro_f3") == 0) intro_ms = 2225;
-            else if (strcmp(view_arg, "intro_f4") == 0) intro_ms = 2625;
-            else if (rec_ui_parse_view_arg(view_arg, &view, &theme, &lang, &lockscreen) != 0) {
+            if (strcmp(view_arg, "intro_f1") == 0)      intro_ms = 390;
+            else if (strcmp(view_arg, "intro_f2") == 0) intro_ms = 1280;
+            else if (strcmp(view_arg, "intro_f3") == 0) intro_ms = 3000;
+            else if (strcmp(view_arg, "intro_f4") == 0) intro_ms = 3425;
+            else if (strcmp(view_arg, "charger") == 0 || strcmp(view_arg, "charger_zh") == 0) {
+                charger_view = 1;
+                lang = REC_LANG_ZH;
+            } else if (strcmp(view_arg, "charger_en") == 0) {
+                charger_view = 1;
+                lang = REC_LANG_EN;
+            } else if (rec_ui_parse_view_arg(view_arg, &view, &theme, &lang, &lockscreen) != 0) {
                 fprintf(stderr, "unknown --view argument: %s\n", view_arg);
                 return 2;
             }
@@ -1309,6 +1351,36 @@ static int run_headless_render_cli(int argc, char **argv) {
     xring_drm_ctx_t drm;
     if (xring_drm_init(&drm, 1, "/tmp/rec_headless_bl", 0ULL) != 0) {
         return 3;
+    }
+
+    if (charger_view) {
+        rec_charger_fsm_t cfsm;
+        rec_charger_fsm_init(&cfsm, NULL, 1000ULL);
+        rec_charger_telemetry_t ctel;
+        memset(&ctel, 0, sizeof(ctel));
+        ctel.online_valid = 1;
+        ctel.charger_online = 1;
+        ctel.usb_online = 1;
+        ctel.capacity_valid = 1;
+        ctel.capacity_pct = (lang == REC_LANG_EN) ? 68 : 84;
+        ctel.power_valid = 1;
+        ctel.power_mw = (lang == REC_LANG_EN) ? 45200 : 88400;
+        ctel.temp_valid = 1;
+        ctel.batt_temp_deci_c = 324;
+        ctel.speed = REC_CHG_SPEED_SUPER_FAST;
+        (void)rec_charger_fsm_update_telemetry(&cfsm, &ctel, 1000ULL);
+        rec_charger_render_stats_t cst;
+        memset(&cst, 0, sizeof(cst));
+        int rrc = rec_charger_render_frame(drm.shadow_fb, XRING_FB_WIDTH, XRING_FB_HEIGHT,
+                                           &cfsm, lang, 1000ULL, &cst);
+        int exp_rc = (rrc == 0) ? xring_drm_export_bmp(&drm, bmp_out) : -1;
+        printf("HEADLESS_RENDER view=%s lang=%d bmp=%s rc=%d black_permille=%u lit=%llu crc32=0x%08x\n",
+               view_arg, (int)lang, bmp_out, exp_rc,
+               cst.black_ratio_permille,
+               (unsigned long long)cst.lit_pixels,
+               cst.frame_crc32);
+        xring_drm_destroy(&drm);
+        return (rrc == 0 && exp_rc == 0 && cst.black_ratio_permille >= 900U && cst.lit_pixels > 5000ULL) ? 0 : 5;
     }
 
     rec_pin_state_t pin;
@@ -1374,13 +1446,13 @@ static int run_headless_render_cli(int argc, char **argv) {
         rec_slot_health_t hb = { 1, 1, 1, 1, 2688ULL * 1024ULL * 1024ULL, 1 };
         rec_ui_set_slot_health(&rt.ui, &ha, &hb);
     } else if (strcmp(view_arg, "hdc_active") == 0) {
-        rec_ui_update_hdc_state(&rt.ui, 1, 64U, "正在写入分区",
-            "[ffs.hdc] host connected: hdc sideload uniohos-next-7.0-dijun.zip\n"
+        rec_ui_update_hdc_state(&rt.ui, 1, 64U, rec_tr(rt.ui.lang, REC_STR_HDC_WRITE_TITLE),
+            "[HDC] host connected: hdc sideload uniohos-next-7.0-dijun.zip\n"
             "[stream] received 1842 / 2880 MiB (CRC32 OK)\n"
             "[ota] writing logical partition system_b ...");
     } else if (strcmp(view_arg, "hdc_done") == 0) {
-        rec_ui_update_hdc_state(&rt.ui, 2, 100U, "更新完成",
-            "[ffs.hdc] package verification PASSED (RSA-4096-PSS + SHA-256)\n"
+        rec_ui_update_hdc_state(&rt.ui, 2, 100U, rec_tr(rt.ui.lang, REC_STR_HDC_DONE_TITLE),
+            "[HDC] package verification PASSED (RSA-4096-PSS + SHA-256)\n"
             "[ota] flashed boot_b, init_boot_b, vendor_boot_b, system_b, vendor_b\n"
             "[done] 100% completed cleanly, zero GPT modifications.");
     } else if (view == REC_VIEW_MOUNT) {
@@ -1431,13 +1503,17 @@ static int run_headless_render_cli(int argc, char **argv) {
         demo.has_sha256sums = 1;
         rec_ui_set_backup_sets(&rt.ui, &demo, 1U);
     } else if (strcmp(view_arg, "task_confirm") == 0) {
-        snprintf(rt.ui.task_summary_lines, sizeof(rt.ui.task_summary_lines),
-                 "分区镜像 (.img): /data/media/0/Download/init_boot_b.img\n"
-                 "目标分区: Init_boot (引导) (槽位 B)\n"
-                 "刷写前校验: ON (SHA-256)");
+        rt.ui.pending_task_kind = REC_TASK_FLASH_IMG;
+        rt.ui.selected_flash_target_idx = 1U;
+        rt.ui.flash_slot_mode = REC_FLASH_SLOT_B;
+        rt.ui.flash_verify_enabled = 1;
+        rec_ui_select_flash_file(&rt.ui, "/data/media/0/Download/init_boot_b.img",
+                                 "init_boot_b.img", 8ULL * 1024ULL * 1024ULL, 0);
     } else if (strcmp(view_arg, "task_progress") == 0) {
+        char stg[128];
+        snprintf(stg, sizeof(stg), rec_tr(rt.ui.lang, REC_STR_MSG_FLASH_IMG_DONE_FMT), 8ULL);
         rec_ui_update_task_progress(&rt.ui, 0, 0, 100U,
-            "已完成镜像刷入 (8 MiB, sha256=89ab41e2f019c4d2...)",
+            stg,
             "=== UniOHOS Recovery Task Runner ===\n"
             "[verify] SHA-256 computed: 89ab41e2f019c4d2...\n"
             "[write] /dev/block/by-name/init_boot_b (8388608 bytes) OK\n"
@@ -1470,6 +1546,7 @@ static int run_headless_render_cli(int argc, char **argv) {
         ws.connected_rssi_dbm = -46;
         ws.connected_bw_mhz = 160;
         ws.connected_link_mbps = 2882;
+        ws.status_code = REC_WSTAT_CONNECTED;
         snprintf(ws.status_msg, sizeof(ws.status_msg), "已连接");
         static const char kShowcaseScan[] =
             "bssid / frequency / signal level / flags / ssid\n"
@@ -1522,6 +1599,13 @@ int main(int argc, char **argv) {
         return xring_execute_multicall_power(pwr_cmd, dry_run_root) == 0 ? 0 : 1;
     }
 
+    /* 0b. Built-in `/bin/export-fault-bundle` multi-call applet & `--export-fault-bundle` CLI */
+    int exp_handled = 0;
+    int exp_rc = xring_parse_and_run_fault_export_cli(argc, argv, &exp_handled);
+    if (exp_handled) {
+        return exp_rc;
+    }
+
     /* 1. Offline CLI inspection & headless verification modes */
     if (argc >= 2) {
         if (strcmp(argv[1], "--version") == 0) {
@@ -1559,7 +1643,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (getpid() != 1 && !(argc >= 2 && strcmp(argv[1], "--recovery-daemon") == 0)) {
+    int has_daemon_flag = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--recovery-daemon") == 0) {
+            has_daemon_flag = 1;
+            break;
+        }
+    }
+    if (getpid() != 1 && !has_daemon_flag) {
         printf("dijun-recovery %s: non-PID1 invocation, exiting cleanly.\n", REC_VERSION_STR);
         return 0;
     }
@@ -1575,7 +1666,7 @@ int main(int argc, char **argv) {
 
     /* Phase 1: Zero-violation topological USB + WDT + UFS + clocks/regulators/SMMU closure */
     uint32_t p1_loaded = 0, p2_loaded = 0;
-    (void)xring_load_recovery_module_list("/lib/modules", "modules.order.recovery.phase1",
+    (void)xring_load_recovery_module_list("/rec_modules", "modules.order.recovery.phase1",
                                           "/proc/bootconfig", &rt->wdt_fd, &p1_loaded);
     (void)xring_populate_sysfs_dev_nodes("/sys", "/dev");
     xring_pet_watchdog(&rt->wdt_fd, "/dev");
@@ -1594,6 +1685,63 @@ int main(int argc, char **argv) {
         nanosleep(&ts, NULL);
     }
     rec_logf("populated %d /dev/block/by-name partition links", linked_parts);
+
+    /* 10B.6 Off-mode OLED Charger UI (`--mode=charger` or safe `/run/dijun_recovery_mode`):
+     * Strictly isolated BEFORE USB rescue / HDC / Fastbootd / `/data` probe / wipe! */
+    if (rec_charger_detect_mode(argc, argv, REC_CHG_DEFAULT_MODE_FILE) == 1) {
+        (void)xring_load_recovery_module_list("/rec_modules", "modules.order.recovery.phase2",
+                                              "/proc/bootconfig", &rt->wdt_fd, &p2_loaded);
+        /* Bounded readiness settle (<= 500ms) for async DRM/input/power_supply registration */
+        for (int wait_i = 0; wait_i < 10; ++wait_i) {
+            (void)xring_populate_sysfs_dev_nodes("/sys", "/dev");
+            xring_pet_watchdog(&rt->wdt_fd, "/dev");
+            int have_drm = has_any_drm_card_node("/dev/dri");
+            int have_psy = (access("/sys/class/power_supply/battery/capacity", R_OK) == 0 ||
+                            access("/sys/class/power_supply/usb/online", R_OK) == 0);
+            if (have_drm && have_psy) break;
+            struct timespec ts = { 0, 50 * 1000 * 1000L };
+            nanosleep(&ts, NULL);
+        }
+        rec_logf("entering isolated --mode=charger (p1=%u p2=%u, zero fastbootd/hdc/wifi/data)",
+                 p1_loaded, p2_loaded);
+
+        xring_charger_ops_t cops;
+        memset(&cops, 0, sizeof(cops));
+        cops.sys_root = "/sys";
+        cops.backlight_dir = "/sys/class/backlight/panel0-backlight";
+        cops.misc_path = "/dev/block/by-name/misc";
+        cops.dev_dir = "/dev";
+        cops.smooth_fade_steps = 5;
+        cops.smooth_fade_step_ms = 25U;
+        cops.awake_brightness_pct = 25U;
+        cops.lang = REC_LANG_ZH;
+        cops.headless = 0;
+        cops.wdt_fd_ptr = &rt->wdt_fd;
+        cops.log_cb = charger_log_bridge;
+
+        xring_charger_run_result_t cres;
+        memset(&cres, 0, sizeof(cres));
+        int crc = xring_charger_run_session(NULL, &cops, &cres);
+        if (getpid() == 1) {
+            /* PID 1 MUST NEVER exit (would trigger Kernel Panic: Attempted to kill init!). */
+            rec_logf("charger session exited in PID1 (rc=%d act=%d), enforcing safe power transition",
+                     crc, (int)cres.exit_action);
+            sync();
+            if (cres.exit_action == REC_CHG_ACT_REBOOT_SYSTEM) {
+                xring_reboot_system();
+            } else {
+                xring_power_off();
+            }
+            for (;;) {
+                xring_pet_watchdog(&rt->wdt_fd, "/dev");
+                struct timespec ts = { 1, 0 };
+                nanosleep(&ts, NULL);
+            }
+        }
+        if (rt->wdt_fd >= 0) close(rt->wdt_fd);
+        free(rt);
+        return (crc == 0) ? 0 : 1;
+    }
 
     char stage1_mode[192] = {0};
     {
@@ -1639,7 +1787,7 @@ int main(int argc, char **argv) {
              u_rc, rt->usb.composite_hdc_active, (int)rt->usb.hdcd_pid, rt->pin.configured);
 
     /* Phase 2: Display DRM + Touch + CS40L26A Haptics + Safe Battery/Charging telemetry */
-    (void)xring_load_recovery_module_list("/lib/modules", "modules.order.recovery.phase2",
+    (void)xring_load_recovery_module_list("/rec_modules", "modules.order.recovery.phase2",
                                           "/proc/bootconfig", &rt->wdt_fd, &p2_loaded);
     (void)xring_populate_sysfs_dev_nodes("/sys", "/dev");
     xring_pet_watchdog(&rt->wdt_fd, "/dev");
@@ -1647,12 +1795,12 @@ int main(int argc, char **argv) {
              p2_loaded, p1_loaded + p2_loaded);
 
     if (auto_wipe) {
-        rec_logf("executing automatic BCB --user_wipe_data zero-compress F2FS v2 format");
+        rec_logf("executing automatic BCB --user_wipe_data UFS-aligned zero-compress F2FS format");
         char wstatus[224] = {0};
         unmount_userdata_safe(rt);
-        int wrc = rec_storage_format_userdata_f2fs_v2("/dev/block/by-name/userdata",
-                                                      REC_DATA_MNT_DIR, NULL, NULL,
-                                                      1, wstatus, sizeof(wstatus));
+        int wrc = rec_storage_format_userdata_f2fs("/dev/block/by-name/userdata",
+                                                   REC_DATA_MNT_DIR, NULL, NULL,
+                                                   1, wstatus, sizeof(wstatus));
         rec_logf("auto_wipe result rc=%d: %s", wrc, wstatus);
         if (wrc == 0) {
             (void)rec_bcb_clear("/dev/block/by-name/misc");
@@ -1883,11 +2031,11 @@ int main(int argc, char **argv) {
                     if (rt->hdc_sl.state != REC_HDC_STREAMING || after_hdc - last_hdc_ui_ms >= 100ULL) {
                         uint32_t spct = (rt->hdc_sl.progress_pct * 70U) / 100U;
                         if (spct == 0U) spct = 2U;
-                        rec_ui_update_hdc_state(&rt->ui, 1, spct, "正在接收升级包", rt->hdc_sl.log_buf);
+                        rec_ui_update_hdc_state(&rt->ui, 1, spct, rec_tr(rt->ui.lang, REC_STR_HDC_RECV_TITLE), rt->hdc_sl.log_buf);
                         last_hdc_ui_ms = after_hdc;
                     }
                 } else if (rt->hdc_sl.state == REC_HDC_COMPLETED) {
-                    rec_ui_update_hdc_state(&rt->ui, 1, 78U, "正在校验", rt->hdc_sl.log_buf);
+                    rec_ui_update_hdc_state(&rt->ui, 1, 78U, rec_tr(rt->ui.lang, REC_STR_HDC_VERIFY_TITLE), rt->hdc_sl.log_buf);
                     rec_ui_tick(&rt->ui, 8U);
                     ensure_logical_mapper_ready(rt);
                     char ist[224] = {0};
@@ -1901,7 +2049,7 @@ int main(int argc, char **argv) {
                     rec_screen_guard_set_task_inhibit(&rt->ui.screen_guard, 0, monotonic_ms());
                     if (irc == 0) {
                         (void)rec_bcb_clear("/dev/block/by-name/misc");
-                        rec_ui_update_hdc_state(&rt->ui, 2, 100U, "更新完成", rt->hdc_sl.log_buf);
+                        rec_ui_update_hdc_state(&rt->ui, 2, 100U, rec_tr(rt->ui.lang, REC_STR_HDC_DONE_TITLE), rt->hdc_sl.log_buf);
                     } else {
                         rec_ui_update_hdc_state(&rt->ui, 0, 0U, ist, rt->hdc_sl.log_buf);
                     }

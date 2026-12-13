@@ -113,7 +113,7 @@ public:
     uint64_t session_id() const { return __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE); }
     bool is_connected() const { return __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) >= 0; }
     bool was_preempted() const { return __atomic_load_n(&preempted_flag_, __ATOMIC_ACQUIRE) != 0; }
-    void SetAbortFrameWait(bool abort) { __atomic_store_n(&abort_frame_wait_, abort ? 1 : 0, __ATOMIC_RELEASE); }
+    void SetAbortFrameWait(bool abort, bool drop_socket = false);
 
 private:
     int ConnectLocked(const char *socket_path);
@@ -131,12 +131,14 @@ private:
     void HandlePreemptEventLocked(const struct dijun_cam_preempt_evt &evt);
 
     int sock_fd_;
+    int abort_efd_;
     uint64_t session_id_;
     uint64_t last_aborted_sid_;
     uint32_t route_;
     uint32_t seq_gen_;
     int preempted_flag_;
     int abort_frame_wait_;
+    int soft_aborted_inflight_;
     DijunCamPreemptCallback preempt_cb_;
     void *preempt_ctx_;
     DijunCamAvailableCallback avail_cb_;

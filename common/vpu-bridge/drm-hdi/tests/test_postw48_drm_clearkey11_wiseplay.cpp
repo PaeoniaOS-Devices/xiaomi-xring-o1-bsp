@@ -64,10 +64,8 @@ int CountOpenFds()
 
 int CreateTempShmFd(size_t bytes)
 {
-    char tpl[] = "/tmp/dijun_drm_shm_XXXXXX";
-    int fd = mkstemp(tpl);
+    int fd = memfd_create("dijun_drm_shm", MFD_CLOEXEC);
     if (fd < 0) return -1;
-    unlink(tpl);
     if (ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
         close(fd);
         return -1;
@@ -109,9 +107,19 @@ int TestFactoryLifecycle(void *dso_handle, const char *label, bool test_wiseplay
         std::printf("[%s] WisePlay=false avg_latency=%.6f ms (budget < 0.050000 ms)\n", label, avg_ms);
         CHECK(avg_ms < 0.05, "%s WisePlay query exceeded 0.05ms: %.6f ms", label, avg_ms);
 
-        OHOS::sptr<OHOS::HDI::Drm::V1_0::IMediaKeySystem> wp_sys;
-        CHECK(factory->CreateMediaKeySystemWithBundleName("com.video.app", wp_sys) != 0 &&
-              wp_sys.GetRefPtr() == nullptr, "%s WisePlay CreateMediaKeySystem must fail cleanly", label);
+        /* MOD11-W3 (#129 contract): Factory is stateless ClearKey 1.1.
+         * Cold-boot GetMediaKeySystemDescription() always reports org.w3.clearkey and a prior
+         * com.wiseplay.drm=false query never poisons CreateMediaKeySystemWithBundleName(). */
+        std::string desc_name, desc_uuid;
+        CHECK(factory->GetMediaKeySystemDescription(desc_name, desc_uuid) == 0 &&
+              desc_name == "org.w3.clearkey" &&
+              desc_uuid == "e2719d58-a985-b3c9-781a-b030af78d30e",
+              "%s GetMediaKeySystemDescription must always report ClearKey 1.1", label);
+        OHOS::sptr<OHOS::HDI::Drm::V1_0::IMediaKeySystem> ck_after_wp;
+        CHECK(factory->CreateMediaKeySystemWithBundleName("com.video.app", ck_after_wp) == 0 &&
+              ck_after_wp.GetRefPtr() != nullptr,
+              "%s Stateless ClearKey CreateMediaKeySystemWithBundleName must not be poisoned by WisePlay query", label);
+        ck_after_wp->Destroy();
     }
 
     /* 3. Verify ClearKey 1.1 & ClearPlay support matrix */

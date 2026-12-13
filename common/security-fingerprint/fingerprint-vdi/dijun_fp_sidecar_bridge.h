@@ -22,7 +22,7 @@
 extern "C" {
 #endif
 
-#define DIJUN_FP_BRIDGE_BUILD_TAG "w49b-t3-fp-us-lifecycle-20261129"
+#define DIJUN_FP_BRIDGE_BUILD_TAG "r2-track3-fp-mfp-pid-hmi-guard-20261205"
 
 struct dijun_fp_mode_state {
     int32_t configured_blind_unlock; /* 1 = screen-off blind unlock, 0 = power-save screen-on only */

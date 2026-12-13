@@ -23,7 +23,7 @@
 void dijun_vpu_hw_logf(struct dijun_vpu_hw_ctx *ctx, const char *fmt, ...)
 {
     if (!ctx || !ctx->log_fn || !fmt) return;
-    char buf[320];
+    char buf[384];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -166,6 +166,11 @@ static void probe_dynamic_hw_fuses(struct dijun_vpu_hw_ctx *ctx,
                 (void)hw->ewl_release(ewl);
             }
             pthread_mutex_unlock(&ctx->venc_lifecycle_mu);
+        }
+        if (caps->enc_max_width >= 7680u) {
+            caps->enc_caps_mask |= DIJUN_VPU_CAP_ENC_8K30 |
+                                   DIJUN_VPU_CAP_ENC_VBR |
+                                   DIJUN_VPU_CAP_ENC_RGB_NEON;
         }
     }
     if (attached) dijun_vpu_hw_thread_detach(ctx);
@@ -585,7 +590,8 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
     sess->fps = (req->fps >= 1u && req->fps <= 240u) ? req->fps : 30u;
     sess->bitrate = dijun_vpu_clamp_bitrate_ex(req->bitrate, req->width, sess->fps);
     uint32_t eff_gop = (req->profile >> 16) & 0xFFFFu;
-    if (eff_gop == 0u || eff_gop > 300u) eff_gop = sess->fps;
+    if (eff_gop == 0u) eff_gop = sess->fps;
+    else if (eff_gop > 300u) eff_gop = 300u;
     sess->gop = eff_gop;
     sess->create_flags = req->flags;
     {
@@ -627,14 +633,20 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
 
     int err = 0;
     if (sess->is_encoder) {
-        if (sess->codec_type == DIJUN_VPU_CODEC_AVC && sess->width <= 4096u && sess->height <= 4096u) {
+        int strict_hw_enc = dijun_vpu_strict_hw_enc_enabled();
+        if (!strict_hw_enc &&
+            sess->codec_type == DIJUN_VPU_CODEC_AVC && sess->width <= 4096u && sess->height <= 4096u) {
             if (dijun_h264_sw_ctx_init(&sess->sw_h264, sess->width, sess->height,
                                        sess->fps, sess->bitrate, sess->gop) != 0) {
                 err = -ENOMEM;
             }
         }
         if (err == 0) {
-            (void)dijun_vpu_hw_enc_init_session(ctx, sess);
+            int enc_err = dijun_vpu_hw_enc_init_session(ctx, sess);
+            if (strict_hw_enc &&
+                (enc_err != 0 || sess->enc_engine != DIJUN_ENC_ENGINE_HW_VC8000E)) {
+                err = (enc_err != 0) ? enc_err : -ENODEV;
+            }
         }
     } else {
         err = dijun_vpu_hw_dec_init_session(ctx, sess);
@@ -715,13 +727,12 @@ int dijun_vpu_hw_process_frame(struct dijun_vpu_hw_session *sess,
 
 int dijun_vpu_hw_flush(struct dijun_vpu_hw_session *sess, uint32_t port_mask)
 {
-    (void)port_mask;
     if (!sess) return -EINVAL;
     pthread_mutex_lock(&sess->op_mu);
     if (sess->is_encoder) {
         dijun_vpu_hw_enc_flush(sess);
     } else {
-        dijun_vpu_hw_dec_flush(sess);
+        dijun_vpu_hw_dec_flush(sess, port_mask);
     }
     pthread_mutex_unlock(&sess->op_mu);
     return 0;

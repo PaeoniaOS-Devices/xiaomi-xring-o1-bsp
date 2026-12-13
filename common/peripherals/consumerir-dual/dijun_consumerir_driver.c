@@ -170,12 +170,38 @@ static void *v1_server_thread_main(void *arg)
     return NULL;
 }
 
+static void try_start_v1_arbiter_locked(struct dijun_consumerir_host_ctx *ctx)
+{
+    if (ctx == NULL || ctx->v1_thread_started) {
+        return;
+    }
+    const char *embed = getenv("DIJUN_IR_V1_EMBED");
+    if (embed != NULL && embed[0] == '0') {
+        return;
+    }
+    const char *sp = getenv("DIJUN_IR_V1_SOCK");
+    int lfd = dijun_ir_v1_listen_open(sp);
+    if (lfd >= 0) {
+        ctx->v1_listen_fd = lfd;
+        ctx->v1_stop_flag = 0;
+        if (pthread_create(&ctx->v1_thread, NULL, v1_server_thread_main, ctx) == 0) {
+            ctx->v1_thread_started = 1;
+        } else {
+            close(lfd);
+            ctx->v1_listen_fd = -1;
+        }
+    }
+}
+
 static int32_t ConsumerIrDriverDispatch(struct HdfDeviceIoClient *client, int cmdId,
                                         struct HdfSBuf *data, struct HdfSBuf *reply)
 {
     (void)client;
     pthread_mutex_lock(&g_host_ctx_mu);
     struct dijun_consumerir_host_ctx *ctx = g_host_ctx;
+    if (ctx != NULL && !ctx->v1_thread_started) {
+        try_start_v1_arbiter_locked(ctx);
+    }
     pthread_mutex_unlock(&g_host_ctx_mu);
 
     if (ctx == NULL || data == NULL || reply == NULL) {
@@ -295,33 +321,20 @@ static int32_t HdfConsumerIrDriverBind(struct HdfDeviceObject *deviceObject)
 static int32_t HdfConsumerIrDriverInit(struct HdfDeviceObject *deviceObject)
 {
     (void)deviceObject;
+    dijun_ir_set_inproc_sole_arbiter(1);
     /* BUG-IR-3G: Start ir.v1 single-channel hardware arbiter by default inside
      * resident consumerir_host unless explicitly disabled via DIJUN_IR_V1_EMBED=0. */
-    const char *embed = getenv("DIJUN_IR_V1_EMBED");
-    if (embed == NULL || embed[0] != '0') {
-        pthread_mutex_lock(&g_host_ctx_mu);
-        struct dijun_consumerir_host_ctx *ctx = g_host_ctx;
-        if (ctx != NULL && !ctx->v1_thread_started) {
-            const char *sp = getenv("DIJUN_IR_V1_SOCK");
-            int lfd = dijun_ir_v1_listen_open(sp);
-            if (lfd >= 0) {
-                ctx->v1_listen_fd = lfd;
-                ctx->v1_stop_flag = 0;
-                if (pthread_create(&ctx->v1_thread, NULL, v1_server_thread_main, ctx) == 0) {
-                    ctx->v1_thread_started = 1;
-                } else {
-                    close(lfd);
-                    ctx->v1_listen_fd = -1;
-                }
-            }
-        }
-        pthread_mutex_unlock(&g_host_ctx_mu);
+    pthread_mutex_lock(&g_host_ctx_mu);
+    if (g_host_ctx != NULL) {
+        try_start_v1_arbiter_locked(g_host_ctx);
     }
+    pthread_mutex_unlock(&g_host_ctx_mu);
     return HDF_SUCCESS;
 }
 
 static void HdfConsumerIrDriverRelease(struct HdfDeviceObject *deviceObject)
 {
+    dijun_ir_set_inproc_sole_arbiter(0);
     struct dijun_consumerir_host_ctx *ctx = NULL;
     pthread_mutex_lock(&g_host_ctx_mu);
     ctx = g_host_ctx;

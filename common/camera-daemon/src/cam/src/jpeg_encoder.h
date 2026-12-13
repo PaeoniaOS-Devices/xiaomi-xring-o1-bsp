@@ -86,15 +86,28 @@ struct dijun_dng_meta_info {
     struct dijun_jpeg_exif_info exif;
     uint8_t  cfa_pattern;           /* 0=BGGR, 1=GBRG, 2=GRBG, 3=RGGB (default 3) */
     uint8_t  reserved[3];
-    uint32_t black_level[4];        /* 10-bit black level per channel (default {64,64,64,64}) */
-    uint32_t white_level;           /* 10-bit white level (default 1023) */
+    uint32_t black_level[4];        /* Per-channel black level (RAW16 14-bit default {1024,...}) */
+    uint32_t white_level;           /* White level (RAW16 14-bit default 16383) */
     uint32_t as_shot_neutral_num[3];/* Default D65 neutral {540, 1000, 606} */
     uint32_t as_shot_neutral_den[3];/* Default {1000, 1000, 1000} */
 };
 
-/* Encode NV12 into a spec-compliant uncompressed 16-bit Bayer CFA TIFF/EP DNG (`II* 0x002A`)
-   with full DNG 1.4 tags (CFAPattern, BlackLevel, WhiteLevel, ColorMatrix1, AsShotNeutral, ActiveArea).
-   Returns 0 on success, -ENOSPC if `out_cap` is too small, or -EINVAL on invalid args. */
+/* Encode authentic HAL_PIXEL_FORMAT_RAW16 (32) 14-bit-in-16-bit LE Bayer CFA samples
+ * into an uncompressed TIFF/EP DNG 1.4 file (`II* 0x002A`, default WhiteLevel=16383).
+ * Zero synthetic YCbCr fabrication; copies exact hardware uint16 LE samples row-by-row.
+ * Returns 0 on success, -ENOSPC if `out_cap` is too small, or -EINVAL on invalid args. */
+int dijun_raw16_encode_bayer_dng(
+    const uint8_t *raw16_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride_bytes,
+    const struct dijun_dng_meta_info *dng_meta,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len);
+
+/* DEPRECATED legacy helper kept solely for link compatibility with archived W46 unit tests.
+ * MUST NOT be called by production still capture paths (use dijun_raw16_encode_bayer_dng). */
 int dijun_nv12_encode_bayer_dng(
     const uint8_t *nv12_buf,
     uint32_t width,
@@ -104,6 +117,27 @@ int dijun_nv12_encode_bayer_dng(
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len);
+
+struct dijun_watermark_cfg {
+    uint8_t enabled;       /* Default 0 (disabled; avoids doubling Camera.hap native watermark) */
+    char    label[49];     /* Sanitized printable ASCII brand label */
+};
+
+/* Load optional watermark switch from DIJUN_HALD8_COLOR_WATERMARK_CONF or
+ * /data/vendor/dijun/hald8_color_watermark.conf (O_NOFOLLOW, regular file only). */
+void dijun_load_hald8_color_watermark_config(struct dijun_watermark_cfg *out_cfg);
+
+/* Render lightweight optional Hald8Color optical frame bar onto the bottom strip of an
+ * 8-bit NV12 buffer (NEVER call on 10-bit P010 or RAW16!). Never touches [width..stride).
+ * Returns 0 on success (including no-op when cfg->enabled==0), -EINVAL on invalid bounds. */
+int dijun_nv12_apply_hald8_color_watermark(
+    uint8_t *nv12_buf,
+    size_t buf_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    const struct dijun_jpeg_exif_info *exif,
+    const struct dijun_watermark_cfg *cfg);
 
 /* Persist buffer cleanly to `path` via POSIX write+fsync (`0` or `-errno`). */
 int dijun_write_file_exact(const char *path, const uint8_t *data, size_t len);

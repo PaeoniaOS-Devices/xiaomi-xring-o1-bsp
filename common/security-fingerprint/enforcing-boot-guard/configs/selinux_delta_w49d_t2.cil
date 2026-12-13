@@ -1,0 +1,12 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Track B (w49d-t2-disp-touch-aod) Minimal SELinux Policy Delta
+;; Zero new domains, zero new types, zero overlap with Track A (#27).
+;; Targets:
+;;   1. dijun_oled_guard (dijun_smart_aod_daemon & dijun_touch_gesture_guard)
+;;      read-only access to /vendor/etc/dijun/smart_aod.conf.default (vendor_etc_file_40)
+;;   2. render_service_40 -> sa_accountmgr_40 (SA 200) samgr_class get
+;; ============================================================================
+(allow dijun_oled_guard vendor_etc_file_40 (dir (getattr open read search)))
+(allow dijun_oled_guard vendor_etc_file_40 (file (getattr open read)))
+(allow render_service_40 sa_accountmgr_40 (samgr_class (get)))

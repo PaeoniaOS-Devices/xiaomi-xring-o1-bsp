@@ -160,6 +160,10 @@ static void parse_hevc_sps_rbsp(const uint8_t *nal, size_t nal_len,
         if (mw >= 16u && mw <= 8192u && mh >= 16u && mh <= 8192u) {
             out->parsed_w = mw;
             out->parsed_h = mh;
+            out->sps_valid = 1u;
+            out->profile_idc = (nal[10] == 10u) ? 2u : 1u;
+            out->chroma_format_idc = 1u;
+            out->frame_mbs_only = 1u;
         }
         if (nal[10] == 10u) out->bit_depth = 10u;
         return;
@@ -220,8 +224,15 @@ static void parse_hevc_sps_rbsp(const uint8_t *nal, size_t nal_len,
     if (vis_w >= 16u && vis_w <= 8192u && vis_h >= 16u && vis_h <= 8192u) {
         out->parsed_w = vis_w;
         out->parsed_h = vis_h;
+        out->sps_valid = 1u;
+        out->profile_idc = (uint8_t)general_profile_idc;
+        out->chroma_format_idc = (uint8_t)chroma_idc;
+        out->frame_mbs_only = 1u;
     }
-    if (bd_luma == 10u || bd_chroma == 10u || general_profile_idc == 2u || ((compat_hi & 0x20u) != 0u && bd_luma >= 10u)) {
+    if (bd_luma > 10u || bd_chroma > 10u) {
+        out->bit_depth = (bd_luma > bd_chroma) ? bd_luma : bd_chroma;
+    } else if (bd_luma == 10u || bd_chroma == 10u || general_profile_idc == 2u ||
+               ((compat_hi & 0x20u) != 0u && bd_luma >= 10u)) {
         out->bit_depth = 10u;
     }
 
@@ -337,7 +348,8 @@ static void parse_avc_sps_rbsp(const uint8_t *nal, size_t nal_len,
         }
     }
     if (br.overflow) return;
-    if (bd_luma == 10u || profile_idc == 110u) out->bit_depth = 10u;
+    if (bd_luma > 10u) out->bit_depth = bd_luma;
+    else if (bd_luma == 10u || profile_idc == 110u) out->bit_depth = 10u;
 
     (void)rpu_br_ue(&br); /* log2_max_frame_num_minus4 */
     uint32_t poc_type = rpu_br_ue(&br);
@@ -382,6 +394,10 @@ static void parse_avc_sps_rbsp(const uint8_t *nal, size_t nal_len,
     if (!br.overflow && vis_w >= 16u && vis_w <= 8192u && vis_h >= 16u && vis_h <= 8192u) {
         out->parsed_w = vis_w;
         out->parsed_h = vis_h;
+        out->sps_valid = 1u;
+        out->profile_idc = (uint8_t)profile_idc;
+        out->chroma_format_idc = (uint8_t)chroma_idc;
+        out->frame_mbs_only = (uint8_t)frame_mbs_only;
     }
     if (!br.overflow && rpu_br_bit(&br)) { /* vui_parameters_present_flag */
         parse_h26x_vui_color(&br, out);
@@ -571,6 +587,7 @@ static void parse_vp9_uncompressed_frame(const uint8_t *p, size_t len,
     (void)rpu_br_bit(&br); /* error_resilient_mode */
     if (frame_type != 0u) return;
     if (rpu_br_bits(&br, 24u) != 0x498342u) return; /* VP9 sync code */
+    out->has_idr = 1;
 
     uint32_t bd = 8u;
     if (profile >= 2u) {
@@ -610,9 +627,32 @@ static void parse_vp9_uncompressed_frame(const uint8_t *p, size_t len,
     }
 }
 
+/* Fast memchr-accelerated Annex-B start code finder (00 00 01 or 00 00 00 01) */
+static size_t find_annexb_start_code(const uint8_t *bs, size_t n, size_t pos, size_t *out_sc_len)
+{
+    while (pos + 2u < n) {
+        const uint8_t *z = (const uint8_t *)memchr(bs + pos, 0x00, n - 2u - pos);
+        if (!z) return n;
+        size_t p = (size_t)(z - bs);
+        if (bs[p + 1u] == 0x00u) {
+            if (bs[p + 2u] == 0x01u) {
+                if (out_sc_len) *out_sc_len = 3u;
+                return p;
+            }
+            if (p + 3u < n && bs[p + 2u] == 0x00u && bs[p + 3u] == 0x01u) {
+                if (out_sc_len) *out_sc_len = 4u;
+                return p;
+            }
+        }
+        pos = p + 1u;
+    }
+    return n;
+}
+
 /* Lock-free scanner for H.264, HEVC (SPS VUI, HDR10/HDR Vivid SEI, NAL_UNSPEC62 RPU), VP9, and AV1 */
-void dijun_vpu_scan_bitstream(uint32_t codec_type, const uint8_t *bs, size_t n,
-                              struct dijun_vpu_bs_scan_info *out)
+void dijun_vpu_scan_bitstream_ex(uint32_t codec_type, const uint8_t *bs, size_t n,
+                                 uint32_t scan_flags,
+                                 struct dijun_vpu_bs_scan_info *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -672,7 +712,7 @@ void dijun_vpu_scan_bitstream(uint32_t codec_type, const uint8_t *bs, size_t n,
 
     if (codec_type == DIJUN_VPU_CODEC_VP9) {
         out->has_vcl = (n >= 4u) ? 1 : 0;
-        out->has_idr = out->has_vcl;
+        out->has_idr = 0; /* BUG-GFX-06: set to 1 in parse_vp9_uncompressed_frame ONLY on frame_type==0 */
         out->vcl_count = out->has_vcl ? 1u : 0u;
         const uint8_t *f_ptr = bs;
         size_t f_len = n;
@@ -709,25 +749,38 @@ void dijun_vpu_scan_bitstream(uint32_t codec_type, const uint8_t *bs, size_t n,
     }
 
     if (n < 4u) return;
+    int fast_vcl_exit = ((scan_flags & DIJUN_VPU_SCAN_FAST_VCL_EXIT) != 0u) ? 1 : 0;
     size_t i = 0u;
     while (i + 3u < n) {
-        if (!(bs[i] == 0x00u && bs[i + 1u] == 0x00u &&
-              (bs[i + 2u] == 0x01u || (i + 4u < n && bs[i + 2u] == 0x00u && bs[i + 3u] == 0x01u)))) {
-            i++;
-            continue;
-        }
-        size_t sc = (bs[i + 2u] == 0x01u) ? 3u : 4u;
+        size_t sc = 0u;
+        i = find_annexb_start_code(bs, n, i, &sc);
+        if (i >= n) break;
         size_t ns = i + sc;
-        size_t nend = ns;
-        while (nend + 3u < n) {
-            if (bs[nend] == 0x00u && bs[nend + 1u] == 0x00u &&
-                (bs[nend + 2u] == 0x01u ||
-                 (nend + 4u < n && bs[nend + 2u] == 0x00u && bs[nend + 3u] == 0x01u))) {
-                break;
+        if (ns >= n) break;
+
+        /* R3-4A: For confirmed 8-bit non-SpatialDap-Vision sessions, exit immediately on the
+         * first VCL Slice NAL without scanning 500KB+ of compressed 8K CABAC slice payload! */
+        if (fast_vcl_exit && out->bit_depth == 8u) {
+            if (codec_type == DIJUN_VPU_CODEC_AVC) {
+                uint8_t nt = bs[ns] & 0x1fu;
+                if (nt >= 1u && nt <= 5u) {
+                    out->has_vcl = 1;
+                    if (nt == 5u) out->has_idr = 1;
+                    out->vcl_count++;
+                    break;
+                }
+            } else if (codec_type == DIJUN_VPU_CODEC_HEVC) {
+                uint8_t nt = (bs[ns] >> 1) & 0x3fu;
+                if (nt <= 21u) {
+                    out->has_vcl = 1;
+                    if (nt >= 16u) out->has_idr = 1;
+                    out->vcl_count++;
+                    break;
+                }
             }
-            nend++;
         }
-        if (nend + 3u >= n) nend = n;
+
+        size_t nend = find_annexb_start_code(bs, n, ns, NULL);
 
         if (ns < nend) {
             size_t nal_len = nend - ns;
@@ -778,40 +831,115 @@ void dijun_vpu_scan_bitstream(uint32_t codec_type, const uint8_t *bs, size_t n,
     }
 }
 
+void dijun_vpu_scan_bitstream(uint32_t codec_type, const uint8_t *bs, size_t n,
+                              struct dijun_vpu_bs_scan_info *out)
+{
+    dijun_vpu_scan_bitstream_ex(codec_type, bs, n, 0u, out);
+}
+
 void dijun_vpu_pts_rpu_clear(struct dijun_vpu_hw_session *sess)
 {
     if (!sess) return;
     for (uint32_t i = 0u; i < DIJUN_VPU_HW_RING_CAP; i++) {
         sess->pts_ring[i].valid = 0;
+        sess->pts_ring[i].seq = 0u;
         sess->rpu_ring[i].valid = 0;
         sess->rpu_ring[i].len = 0u;
     }
     sess->pts_ring_next = 0u;
+    sess->pts_ring_seq = 0u;
+    sess->has_emitted_pts = 0;
+    sess->last_emitted_pts = 0;
+    sess->last_pts_delta = 0;
     sess->rpu_ring_next = 0u;
     sess->last_out_rpu_len = 0u;
+    sess->last_out_is_dyn_hdr_rpu = 0u;
 }
 
-void dijun_vpu_pts_ring_put(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts)
+static void record_emitted_pts_locked(struct dijun_vpu_hw_session *sess, int64_t pts)
+{
+    if (!sess) return;
+    if (sess->has_emitted_pts) {
+        int64_t delta = pts - sess->last_emitted_pts;
+        if (delta > 0 && delta <= 1000000LL) {
+            sess->last_pts_delta = delta;
+        }
+    }
+    sess->last_emitted_pts = pts;
+    sess->has_emitted_pts = 1;
+}
+
+void dijun_vpu_pts_ring_put_ex(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts, int is_idr)
 {
     if (!sess) return;
     uint32_t idx = sess->pts_ring_next % DIJUN_VPU_HW_RING_CAP;
     sess->pts_ring_next++;
     sess->pts_ring[idx].pic_id = pic_id;
     sess->pts_ring[idx].pts = pts;
+    sess->pts_ring[idx].is_idr = is_idr ? 1 : 0;
+    sess->pts_ring[idx].seq = ++sess->pts_ring_seq;
     sess->pts_ring[idx].valid = 1;
 }
 
-int64_t dijun_vpu_pts_ring_take(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t fallback_pts)
+void dijun_vpu_pts_ring_put(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts)
 {
+    dijun_vpu_pts_ring_put_ex(sess, pic_id, pts, 0);
+}
+
+int64_t dijun_vpu_pts_ring_take_ex(struct dijun_vpu_hw_session *sess, uint32_t pic_id,
+                                   int64_t fallback_pts, int *out_is_idr)
+{
+    if (out_is_idr) *out_is_idr = 0;
     if (!sess) return fallback_pts;
     for (uint32_t i = 0u; i < DIJUN_VPU_HW_RING_CAP; i++) {
         if (sess->pts_ring[i].valid && sess->pts_ring[i].pic_id == pic_id) {
             int64_t out = sess->pts_ring[i].pts;
+            if (out_is_idr) *out_is_idr = sess->pts_ring[i].is_idr;
             sess->pts_ring[i].valid = 0;
+            sess->pts_ring[i].is_idr = 0;
+            record_emitted_pts_locked(sess, out);
             return out;
         }
     }
+    /* R3.3-G2: On pic_id miss, prefer the oldest unconsumed entry in pts_ring
+     * (display-order minimum PTS, tie-broken by earliest insertion seq), or extrapolate
+     * last_emitted_pts + last_pts_delta. NEVER jump forward to a future AU fallback_pts
+     * once PTS history exists (fallback_pts is used only on the very first frame). */
+    int best_idx = -1;
+    for (uint32_t i = 0u; i < DIJUN_VPU_HW_RING_CAP; i++) {
+        if (!sess->pts_ring[i].valid) continue;
+        if (best_idx < 0 ||
+            sess->pts_ring[i].pts < sess->pts_ring[best_idx].pts ||
+            (sess->pts_ring[i].pts == sess->pts_ring[best_idx].pts &&
+             sess->pts_ring[i].seq < sess->pts_ring[best_idx].seq)) {
+            best_idx = (int)i;
+        }
+    }
+    if (best_idx >= 0) {
+        int64_t out = sess->pts_ring[best_idx].pts;
+        if (out_is_idr) *out_is_idr = sess->pts_ring[best_idx].is_idr;
+        sess->pts_ring[best_idx].valid = 0;
+        sess->pts_ring[best_idx].is_idr = 0;
+        record_emitted_pts_locked(sess, out);
+        return out;
+    }
+    if (sess->has_emitted_pts) {
+        int64_t step = (sess->last_pts_delta > 0)
+                           ? sess->last_pts_delta
+                           : ((sess->fps > 0u && sess->fps <= 240u)
+                                  ? (1000000LL / (int64_t)sess->fps)
+                                  : 33333LL);
+        int64_t out = sess->last_emitted_pts + step;
+        record_emitted_pts_locked(sess, out);
+        return out;
+    }
+    record_emitted_pts_locked(sess, fallback_pts);
     return fallback_pts;
+}
+
+int64_t dijun_vpu_pts_ring_take(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t fallback_pts)
+{
+    return dijun_vpu_pts_ring_take_ex(sess, pic_id, fallback_pts, NULL);
 }
 
 void dijun_vpu_rpu_ring_put(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts,

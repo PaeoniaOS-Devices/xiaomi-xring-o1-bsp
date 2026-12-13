@@ -156,6 +156,22 @@ struct dijun_os4_hw_diag {
     uint32_t route_b_yield_count;
     uint32_t route_b_reacquire_count;
     uint64_t last_route_b_yield_us;
+    /* Closed-Loop Gyro OIS (/dev/ois + SensorHub + persist calibration) telemetry */
+    uint8_t  ois_node_present;
+    uint8_t  ois_closed_loop_active;
+    uint8_t  ois_persist_cal_present;
+    uint8_t  ois_shub_router_present;
+    uint32_t ois_open_count;
+    uint32_t ois_gyro_samples_read;
+    /* MOD05 authentic RAW16 DNG, passive evdev ToF, flicker CCT & front opMode fallback telemetry */
+    uint32_t raw16_capture_attempts;
+    uint32_t raw16_capture_ok;
+    uint32_t raw16_fail_closed_count;
+    int32_t  last_raw16_rc;
+    uint32_t flicker_cct_kelvin;
+    uint8_t  front_video_op_fallback;
+    uint8_t  tof_evdev_active;
+    uint8_t  reserved_mod05[2];
 };
 
 void dijun_xring_init_private_handle(
@@ -186,9 +202,19 @@ public:
     Os4HalBridge(const Os4HalBridge &) = delete;
     Os4HalBridge &operator=(const Os4HalBridge &) = delete;
 
+    using PreflightStageCb = void (*)(
+        void *ctx,
+        uint32_t stage, /* 1=preflight_start, 2=preflight_pass, 3=preflight_fail, 4=main_init_start */
+        int32_t rc,
+        uint32_t hw_cams,
+        uint64_t elapsed_ms,
+        const char *reason);
+
     void Init(const struct dijun_os4_probe_cfg *cfg);
     void Shutdown();
     void SetFallbackTag(const char *tag);
+    void SetActiveClientFd(int cfd) { __atomic_store_n(&active_client_fd_, cfd, __ATOMIC_RELEASE); }
+    void SetPreflightStageCallback(PreflightStageCb cb, void *ctx) noexcept;
 
     /* 统一写入 /data/vendor/sidecar_diag.log（或 DIJUN_CAM_DIAG_LOG）及
        /data/vendor/xring_cam_host.log（或 DIJUN_CAM_HOST_LOG）的带单调毫秒时间戳遥测接口 */
@@ -203,6 +229,12 @@ public:
     static int ProbeHardwareNodesStatic(const struct dijun_os4_probe_cfg *cfg, struct dijun_os4_hal_status *out_status);
     /* 辅助：无损统计指定进程当前持有的 /dev/xrisp-manager / /dev/video0 句柄数 */
     static uint32_t CountOpenXrispFdsForPid(int32_t target_pid, const char *cfg_xrisp_override = nullptr);
+    /* Async-signal-safe 0644 原子写（逐级目录 O_NOFOLLOW 防中间符号链接穿越 + fstatat 拒软链/FIFO/目录 + chmod 抗 umask，零 fchmod/fchmodat） */
+    static bool AtomicWriteReadOnlyFile0644(
+        const char *path,
+        const char *data,
+        size_t len,
+        int *out_errno = nullptr) noexcept;
     /* 预检子进程入口：独立探测 getRciCameraProviderInstance + getCameraIdList + getDeviceInterface，
        通过 result_pipe_fd 回传结果并以 raw SYS_exit_group 退出（零 exit/_exit/abort 符号导入） */
     [[noreturn]] static void RunPreflightChildAndExit(const struct dijun_os4_probe_cfg *cfg, int result_pipe_fd);
@@ -323,9 +355,35 @@ public:
         uint8_t *nv12_buf,
         size_t buf_bytes,
         struct dijun_flash_converge_stats *out_stats);
+    /* Authentic HAL_PIXEL_FORMAT_RAW16 (32) still capture (14-bit-in-16-bit LE Bayer).
+     * Strictly Fail-Closed: returns negative errno (-ENODEV/-ENOTSUP/-ETIMEDOUT/-ERANGE)
+     * if OS4 HAL is unavailable, rejects RAW16, or returns overrideFormat != 32.
+     * NEVER synthesizes Bayer from NV12 YCbCr. Restores prior preview stream on exit. */
+    int CaptureStillRaw16(
+        const struct dijun_isp_render_params *params,
+        uint8_t *raw16_buf,
+        size_t buf_bytes,
+        uint32_t dst_stride_bytes,
+        uint32_t *out_width,
+        uint32_t *out_height,
+        uint8_t *out_cfa_pattern,
+        struct dijun_flash_converge_stats *out_stats);
+    /* Parse /data/vendor/dijun/flicker_hz text ("50\n" or "50 4200 <ts_ms>\n").
+     * Uses pure leading integer strtol semantics; maps 45..55 & 95..105 -> 50Hz,
+     * 56..65 & 114..126 -> 60Hz, other valid non-negative integers -> 0Hz (AUTO).
+     * Rejects non-integer prefixes (e.g. "hz=50") and trailing garbage ("50abc"). */
+    static bool ParseFlickerHzText(
+        const char *buf,
+        uint8_t *out_hz,
+        uint32_t *out_cct_k = nullptr,
+        uint64_t *out_ts_ms = nullptr);
+    /* Defensive chdir("/") so librcam_hwcaps.so::RecordSgm37864ProbeState() relative
+     * path "sys/bus/i2c/devices/i2c-10/10-0063/uevent" always resolves from root. */
+    static int EnsureRootCwdForFlashProbe(const char *provider_so_path = nullptr);
     void GetLatestHwMeta(struct dijun_hw_result_meta *out) const;
     void GetLatestAwbDiag(float out_gains[4], uint8_t *out_gains_valid, uint64_t *out_guard_frames) const;
     void RefreshPeripheralTelemetry();
+    void RefreshTofTelemetry();
     int  EvaluateAiAwbGuard(uint32_t *out_gate = nullptr);
     bool IsSensorFailed(uint32_t sensor_id) const;
     void SetFpsUpdateHook(void (*fn)(void *ctx, uint32_t tag, int32_t fps_min, int32_t fps_max), void *ctx);
@@ -387,7 +445,7 @@ private:
 
     void DiagLog(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     int ProbeHardwareNodes(const struct dijun_os4_probe_cfg *cfg, struct dijun_os4_hal_status *out_status);
-    int TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t cfg_w, uint32_t cfg_h);
+    int TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t cfg_w, uint32_t cfg_h, bool require_raw16 = false);
     int ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint32_t height);
     int SubmitPipelineRequestsLocked(uint32_t target_depth);
     void StopStreamLocked();
@@ -430,6 +488,15 @@ private:
         uint32_t dst_stride_bytes = 0u,
         int32_t parallax_dx = 0,
         int32_t parallax_dy = 0) const;
+    int CopySlotToRaw16(
+        const HwBufferSlot &slot,
+        uint8_t *raw16_buf,
+        size_t buf_bytes,
+        uint32_t req_w,
+        uint32_t req_h,
+        uint32_t dst_stride_bytes,
+        uint32_t *out_w,
+        uint32_t *out_h) const;
     uint32_t SweepAndCloseXrispFdsLocked() const;
     void ComputeParallaxAndIszLocked(uint32_t rel_z100);
     void SetDiagStageLocked(const char *stage, int32_t err);
@@ -437,6 +504,10 @@ private:
     void ApplyFpsToMetadataLocked();
     void Apply3AToMetadataLocked(void *meta_ptr);
     void ProbeAndUpdateOisTelemetryLocked();
+    void AcquireOisChannelLocked();
+    void SyncOisGyroSampleLocked();
+    void ReleaseOisChannelLocked();
+    void SignalStoppingPreLock();
     void ProbeVi530xTofLocked();
     void ProbeSip2326FlickerLocked();
     int  EvaluateAndApplyAiAwbGuardLocked(uint32_t *out_gate = nullptr);
@@ -506,6 +577,8 @@ private:
     uint32_t hw_width_;
     uint32_t hw_height_;
     int32_t  hw_override_fmt_;
+    int32_t  hw_configured_req_fmt_;
+    int32_t  hw_open_cam_id_;
     uint64_t hw_producer_usage_;
     uint32_t hw_max_buffers_;
     uint32_t hw_frame_seq_;
@@ -564,6 +637,7 @@ private:
     uint64_t hw_hold_frames_;
     uint64_t colorbar_debug_frames_;
     uint64_t hw_teardown_timeouts_;
+    uint64_t hw_teardown_barrier_blocks_;
     uint64_t last_recover_ms_;
     uint8_t *last_valid_nv12_;
     size_t   last_valid_cap_;
@@ -621,6 +695,25 @@ private:
     uint32_t route_b_yield_count_;
     uint32_t route_b_reacquire_count_;
     uint64_t last_route_b_yield_us_;
+    int      ois_dev_fd_;
+    uint8_t  ois_node_present_;
+    uint8_t  ois_closed_loop_active_;
+    uint8_t  ois_persist_cal_present_;
+    uint8_t  ois_shub_router_present_;
+    uint32_t ois_open_count_;
+    uint32_t ois_gyro_samples_read_;
+    int      active_client_fd_;
+    uint32_t raw16_capture_attempts_;
+    uint32_t raw16_capture_ok_;
+    uint32_t raw16_fail_closed_count_;
+    int32_t  last_raw16_rc_;
+    uint32_t flicker_cct_kelvin_;
+    uint8_t  front_video_op_fallback_;
+    uint8_t  rear_slowmo_op_fallback_;
+    uint8_t  tof_evdev_active_;
+    int32_t  configured_fps_max_;
+    PreflightStageCb preflight_stage_cb_;
+    void    *preflight_stage_ctx_;
 };
 #endif
 

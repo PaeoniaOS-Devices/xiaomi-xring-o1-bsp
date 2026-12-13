@@ -1,0 +1,113 @@
+{
+  "isSupportBackSensor": true,
+  "isDualAlsFusionEnable": true,
+  "isSupportBackSensorPriorityModel": false,
+  "isSupportBackPrimaryConvergence": false,
+  "backSensorId": 14,
+  "backSensorName": "sip2326lr1n",
+  "frontSensorName": "TCS3720ALSPRX",
+  "backSensorBrightThresholdLux": 8.0,
+  "backSensorBacklightRatioThreshold": 2.5,
+  "backLuxAdjGain": 0.22,
+  "disableBackSensorStartLevel": 0,
+  "disableBackSensorEndLevel": 0,
+  "isLightLuxNeedCorrect": false,
+  "lightSensorNoiseLux": 1.5,
+  "colorSensorNoiseLux": 1.5,
+  "fusedRatioPoints": [
+    [
+      0,
+      0.04
+    ],
+    [
+      8,
+      0.08
+    ],
+    [
+      20,
+      0.12
+    ],
+    [
+      50,
+      0.16
+    ],
+    [
+      150,
+      0.18
+    ],
+    [
+      300,
+      0.2
+    ],
+    [
+      600,
+      0.22
+    ],
+    [
+      2000,
+      0.22
+    ],
+    [
+      10000,
+      0.2
+    ],
+    [
+      40000,
+      0.18
+    ]
+  ],
+  "threshDeltaPoints": [
+    [
+      0,
+      350
+    ],
+    [
+      3,
+      350
+    ],
+    [
+      5,
+      350
+    ],
+    [
+      10,
+      350
+    ],
+    [
+      20,
+      350
+    ],
+    [
+      50,
+      350
+    ],
+    [
+      100,
+      400
+    ],
+    [
+      300,
+      900
+    ],
+    [
+      1000,
+      3000
+    ],
+    [
+      5000,
+      12000
+    ],
+    [
+      10000,
+      20000
+    ],
+    [
+      20000,
+      25000
+    ],
+    [
+      40000,
+      30000
+    ]
+  ]
+}

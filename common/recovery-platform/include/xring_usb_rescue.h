@@ -48,7 +48,19 @@ typedef struct {
     int ffs_ep_out; /* Host -> Device */
     int ffs_ep_in;  /* Device -> Host */
     int ffs_rx_pipe_r;
+    int ffs_rx_ctl_w;
     pid_t ffs_rx_pid;
+    int fb_rx_framed;
+    uint32_t fb_dl_timeout_ms;       /* 0 -> default 30000 ms */
+    uint32_t fb_max_packet_override; /* 0 -> auto (ioctl / sysfs current_speed) */
+    uint64_t fb_dl_last_rx_ms;
+    uint8_t fb_rx_hdr[8];
+    size_t fb_rx_hdr_got;
+    uint32_t fb_rx_msg_kind;
+    uint32_t fb_rx_msg_rem;
+    char fb_rx_cmd_buf[128];
+    size_t fb_rx_cmd_got;
+    int fb_rx_cmd_overflow;
     char last_fb_summary[160];
 
     /* Persistent HDC Sideload RX frame parser & reusable payload buffer (zero partial-frame drop) */
@@ -68,6 +80,24 @@ void xring_usb_ctrl_init(xring_usb_ctrl_t *usb,
 
 int xring_usb_start_rescue_acm(xring_usb_ctrl_t *usb, int spawn_daemon);
 void xring_usb_mark_pin_unlocked(void);
+
+typedef ssize_t (*xring_usb_ep_read_fn_t)(void *ctx, uint8_t *buf, size_t ask);
+typedef int (*xring_usb_rx_emit_fn_t)(void *ctx, const uint8_t *data, size_t len);
+
+/* Compute exact USB OUT read size for remaining bytes without relying on host ZLP. */
+size_t xring_usb_calc_rx_read_len(size_t remaining, size_t chunk_cap, uint32_t max_packet);
+uint32_t xring_usb_detect_ep_maxpacket(int ep_fd, const char *sys_root);
+int xring_usb_fastboot_rx_download_stream(xring_usb_ep_read_fn_t read_fn,
+                                          void *read_ctx,
+                                          uint8_t *buf,
+                                          size_t chunk_cap,
+                                          uint64_t expect_bytes,
+                                          uint32_t max_packet,
+                                          xring_usb_rx_emit_fn_t emit_fn,
+                                          void *emit_ctx,
+                                          int is_eof_stream);
+int xring_usb_start_fastboot_rx_pump(xring_usb_ctrl_t *usb);
+void xring_usb_stop_ffs_rx_pump(xring_usb_ctrl_t *usb);
 
 int xring_usb_enter_fastboot_ffs(xring_usb_ctrl_t *usb);
 int xring_usb_tune_rx_pipe(int pipe_wr_fd);

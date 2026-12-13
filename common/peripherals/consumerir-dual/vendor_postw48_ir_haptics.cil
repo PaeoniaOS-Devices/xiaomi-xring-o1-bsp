@@ -1,23 +1,20 @@
-;; Track 7 (Dual Native ConsumerIR + CS40L26A 6-Preset Haptics Lab)
+; SPDX-License-Identifier: Apache-2.0
+;; / Track 1 (Dual Native ConsumerIR + CS40L26A Haptics)
 ;; Strict policy invariants:
 ;;   - ZERO new domains (new_domains = 0)
 ;;   - ZERO new neverallow violations on both normal (379) & developer (653) policies
-;;   - ZERO dijun_perks_daemon additions (Suspended Pool 5 decommissioned)
 ;;
 ;; 1. ConsumerIR dual-channel arbitration (/dev/ir_spi + /dev/unix/socket/dijun/ir.v1[.lock]):
-;;    - consumerir_host_40 already owns dev_dijun_ir_spi open/read/write/getattr/ioctl(0x6911)
-;;      and is a member of dijun_sidecar_client_domain in W48 baseline.
-;;    - Add lock permission on dev_dijun_ir_spi and flock/socket bind/accept on
-;;      dijun_sidecar_socket so native OHOS Smart Remote and Android 17 Container Mi Remote
-;;      serialize cleanly with nusers <= 1 and zero extra daemon domain.
-(allow consumerir_host_40 dev_dijun_ir_spi (chr_file (lock)))
-(allow consumerir_host_40 dijun_sidecar_socket (dir (add_name remove_name write)))
-(allow consumerir_host_40 dijun_sidecar_socket (file (create open read write getattr setattr lock unlink)))
-(allow consumerir_host_40 dijun_sidecar_socket (sock_file (create open read write getattr setattr unlink)))
-(allow consumerir_host_40 consumerir_host_40 (unix_stream_socket (create bind listen accept read write getattr setattr getopt setopt shutdown)))
-(allow dijun_sidecar_client_domain consumerir_host_40 (unix_stream_socket (connectto read write getattr getopt setopt)))
-
-;; 2. CS40L26A Haptics Lab (/data/vendor/dijun/haptics_profile.conf & haptics_cs40l26.conf):
-;;    - vibrator_host_40 already has (allow vibrator_host_40 data_vendor_40 (file (getattr open read)))
-;;      and (allow vibrator_host_40 dev_input_file_40 (chr_file ...)) in W48 baseline.
-;;    - Allow optional panel backlight BRI==0 check via sys_file_40 (already granted in baseline).
+(allow init_40 dev_dijun_ir_spi (chr_file (getattr relabelfrom relabelto setattr)))
+(allow consumerir_host_40 dev_file_40 (dir (getattr search)))
+(allow consumerir_host_40 dev_unix_file_40 (dir (getattr search)))
+(allow consumerir_host_40 dev_unix_socket_40 (dir (getattr search)))
+(allow consumerir_host_40 dev_dijun_ir_spi (chr_file (getattr ioctl lock open read write)))
+(allow consumerir_host_40 dijun_sidecar_socket (dir (add_name getattr open read remove_name search write)))
+(allow consumerir_host_40 dijun_sidecar_socket (file (create getattr lock open read setattr unlink write)))
+(allow consumerir_host_40 dijun_sidecar_socket (sock_file (create getattr open read setattr unlink write)))
+(allow consumerir_host_40 data_vendor_40 (dir (getattr search)))
+(allow consumerir_host_40 dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search write)))
+(allow consumerir_host_40 dijun_sidecar_data_file (file (create getattr lock open read setattr unlink write)))
+(allow consumerir_host_40 consumerir_host_40 (unix_stream_socket (accept bind create getattr getopt listen read setattr setopt shutdown write)))
+(allow dijun_sidecar_client_domain consumerir_host_40 (unix_stream_socket (connectto getattr getopt read setopt write)))

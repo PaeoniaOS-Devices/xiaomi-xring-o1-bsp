@@ -33,9 +33,11 @@ int dijun_sys_file_age_ms(int fd, uint64_t *out_age_ms);
 int dijun_sys_dup_cloexec(int fd);
 int dijun_sys_now_ms(void);
 uint64_t dijun_sys_now_ns(void);
-/* 身份：只用于诊断行（"dijun vdi: loaded pid=… uid=…"）。 */
+/* Identity helpers used for diagnostics and service-UID path selection. */
 int dijun_sys_getpid(void);
 int dijun_sys_getuid(void);
+int dijun_sys_bootanim_window_state(int *out_started, int *out_finished);
+int dijun_sys_aod_service_active(int *out_active);
 
 void dijun_sys_log(const char *line);
 

@@ -20,7 +20,7 @@
  *   5. 4 VDEC + 2 VENC concurrent 500+ frame stress (`0` TSan data races,
  *      `100%` `pthread_self()` session affinity, `>80%` VDEC/VENC wall-clock
  *      concurrency overlap proving global `st->hw_mu` is completely eliminated!).
- *   6. Full OMX Anti-Gray regressions (`0x80001000` disconnected, `0x80001019`
+ *   6. Full OMX Anti-Gray regressions (`0x80001000` disconnected, `0x80001009`
  *      when `hw_vdec=0`, mid-stream disconnect `OMX_EventError` with 0 gray).
  *   7. `--serve-only <sock_path> <ready_file>` live Mock Silicon server mode
  *      for `vpu_codec_probe` E2E verification under ASan & TSan.
@@ -393,6 +393,7 @@ struct mock_vcenc_inst {
     void     *ewl; /* MUST be @ +0x00 per *(void**)vc_inst */
     pthread_t owner_tid;
     uint32_t  codec_fmt;
+    uint32_t  bit_depth;
     uint32_t  width;
     uint32_t  height;
     uint32_t  fps;
@@ -680,7 +681,13 @@ static int32_t mock_vcenc_init(const void *cfg_ptr, void **out_inst, const void 
         vpu_dev != NULL || mem_dev != NULL ||
         slice_idx != 1u || fixed_freq != 0u ||
         vc_codec > 1u || w < 16u || h < 16u ||
-        ((w > 4096u || h > 2304u) && vc_codec == DIJUN_VCENC_CODEC_HEVC && level < 180u)) {
+        /* Mirror ITU-T H.265 Table A.8 & libvpuenc.so::SetParameter (@0x69408..0x69690)
+         * VCEncMaxPicSizeHevc[9]=8,912,896 (Level 5.2 ceiling): 7680x4320 / 4096x2304 require >=L6.0(180),
+         * while portrait 1440x3200 (4.61MP, 3200^2 <= 8*8,912,896) is true ITU-T Level 5.1(153)! */
+        (((uint64_t)w * (uint64_t)h > 8912896ULL ||
+          (uint64_t)w * (uint64_t)w > 8912896ULL * 8ULL ||
+          (uint64_t)h * (uint64_t)h > 8912896ULL * 8ULL) &&
+         vc_codec == DIJUN_VCENC_CODEC_HEVC && level < 180u)) {
         __atomic_fetch_add(&g_venc_bug_violations, 1u, __ATOMIC_RELAXED);
         return -1;
     }
@@ -715,9 +722,12 @@ static int32_t mock_vcenc_init(const void *cfg_ptr, void **out_inst, const void 
 
     struct mock_vcenc_inst *vi = (struct mock_vcenc_inst *)calloc(1u, sizeof(*vi));
     if (!vi) return -4;
+    uint32_t bd_luma = 8u;
+    memcpy(&bd_luma, cfg + 0x34u, 4u);
     vi->ewl = ewl;
     vi->owner_tid = pthread_self();
     vi->codec_fmt = vc_codec;
+    vi->bit_depth = (bd_luma == 10u) ? 10u : 8u;
     vi->width = w;
     vi->height = h;
     vi->fps = fps;
@@ -811,11 +821,15 @@ static int32_t mock_vcenc_set_preproc(void *inst, const void *cfg)
     memcpy(&in_type, p + 0x18u, 4u);
     memcpy(&tile_extra, p + 0xf90u, sizeof(void *));
 
-    /* BUG-VENC-4 + R5 full-chain audit CHECK:
+    /* BUG-VENC-4 + R5 full-chain audit + W49F BUG-CAM-04 silicon format check:
      * origWidth/origHeight @ +0x00/+0x04 AND +0x10/+0x14 (vce_set_prp @ 0x2e6a0..0x2e6b4);
-     * tileExtra @ +0xf90 MUST BE NULL! */
+     * tileExtra @ +0xf90 MUST BE NULL;
+     * when bitDepthLuma == 10, in_type MUST be 16 (P010 UV) or 54 (P010 VU), NEVER 37 (YV12 8-bit)! */
     if (orig_w < vi->width || orig_h < vi->height ||
-        orig_w2 != orig_w || orig_h2 != orig_h || tile_extra != NULL) {
+        orig_w2 != orig_w || orig_h2 != orig_h || tile_extra != NULL ||
+        (vi->bit_depth == 10u &&
+         in_type != DIJUN_VCENC_YUV420_PLANAR_10BIT_P010 &&
+         in_type != DIJUN_VCENC_YUV420_PLANAR_10BIT_P010_VU)) {
         __atomic_fetch_add(&g_venc_bug_violations, 1u, __ATOMIC_RELAXED);
         return -2;
     }
@@ -922,21 +936,28 @@ static int32_t mock_vcenc_strm_encode(void *inst, const void *in_ptr, void *out_
         __atomic_fetch_sub(&g_active_venc_hw, 1u, __ATOMIC_ACQ_REL);
     }
 
-    uint32_t ct = 0u;
+    uint32_t ct = 0u, b_is_idr = 0u;
     memcpy(&ct, (const uint8_t *)in_ptr + 0x78u, 4u);
+    memcpy(&b_is_idr, (const uint8_t *)in_ptr + 0x1d0u, 4u);
+    if (ct > DIJUN_VCENC_NOTCODED_FRAME) {
+        __atomic_fetch_add(&g_venc_bug_violations, 1u, __ATOMIC_RELAXED);
+        return -3;
+    }
+    /* MOD04-R3B: Mirror OS4 libvpuenc.so::SetPictureCfgToJob @ 0x96468: bIsIDR(+0x1d0)==1 forces INTRA(0)! */
+    uint32_t eff_ct = (b_is_idr != 0u) ? DIJUN_VCENC_INTRA_FRAME : ct;
     uint8_t slice_nal[64];
     memset(slice_nal, 0x5Au, sizeof(slice_nal));
     slice_nal[0] = 0x00u; slice_nal[1] = 0x00u; slice_nal[2] = 0x00u; slice_nal[3] = 0x01u;
     if (vi->codec_fmt == DIJUN_VCENC_CODEC_HEVC) {
-        slice_nal[4] = (ct == DIJUN_VCENC_INTRA_FRAME) ? 0x26u : 0x02u;
+        slice_nal[4] = (eff_ct == DIJUN_VCENC_INTRA_FRAME) ? 0x26u : 0x02u;
         slice_nal[5] = 0x01u;
     } else {
-        slice_nal[4] = (ct == DIJUN_VCENC_INTRA_FRAME) ? 0x65u : 0x41u;
+        slice_nal[4] = (eff_ct == DIJUN_VCENC_INTRA_FRAME) ? 0x65u : 0x41u;
     }
     uint32_t ssz = (uint32_t)sizeof(slice_nal);
     memcpy(va, slice_nal, ssz);
     memset(out_ptr, 0, 64u);
-    memcpy((uint8_t *)out_ptr + 0x00u, &ct, 4u);
+    memcpy((uint8_t *)out_ptr + 0x00u, &eff_ct, 4u);
     memcpy((uint8_t *)out_ptr + 0x04u, &ssz, 4u);
     return 1;
 }
@@ -984,6 +1005,7 @@ struct mock_dec_ready_pic {
     int      valid;
     uint32_t pic_id;
     uint32_t disp_order;
+    uint32_t is_idr;
     uint32_t w;
     uint32_t h;
     uint32_t stride_y;
@@ -1002,6 +1024,7 @@ struct mock_vcdec_inst {
     int       hdrs_reported;
     int       info_set;
     uint32_t  pp_tiled;
+    uint32_t  pp_tiled_mode;
     uint32_t  pp_cr_first;
     uint32_t  pp_ystride;
     uint32_t  pp_cstride;
@@ -1089,7 +1112,7 @@ static int32_t mock_dwl_release(const void *inst)
 static uint32_t mock_dwl_read_hw_build_id(const void *inst, uint32_t core_id)
 {
     (void)inst; (void)core_id;
-    return 0x80006200u;
+    return 0x1fdeu; /* Matches XRING O1 VC8000D DWLReadCoreHwBuildID */
 }
 
 static int32_t mock_dwl_get_hw_features(const void *inst, uint32_t client_type, const void **out_feat)
@@ -1188,9 +1211,11 @@ static int32_t mock_vcdec_set_info(void *inst, const void *cfg_ptr)
         abort();
     }
     const uint8_t *sc = (const uint8_t *)cfg_ptr;
-    uint32_t pp_en = 0u, sep_pp = 0u;
+    uint32_t pp_en = 0u, sep_pp = 0u, crop_en = 0u;
     memcpy(&pp_en, sc + DIJUN_VCDEC_SET_OFF_PPU0_EN, 4u);
-    memcpy(&di->pp_tiled, sc + DIJUN_VCDEC_SET_OFF_PPU0_TILED, 4u);
+    memcpy(&crop_en, sc + DIJUN_VCDEC_SET_OFF_PPU0_CROP_EN, 4u);
+    memcpy(&di->pp_tiled, sc + DIJUN_VCDEC_SET_OFF_PPU0_TILED_E, 4u);
+    memcpy(&di->pp_tiled_mode, sc + DIJUN_VCDEC_SET_OFF_PPU0_TILED_MODE, 4u);
     memcpy(&di->pp_cr_first, sc + DIJUN_VCDEC_SET_OFF_PPU0_CR1ST, 4u);
     memcpy(&di->pp_ystride, sc + DIJUN_VCDEC_SET_OFF_PPU0_YSTRIDE, 4u);
     memcpy(&di->pp_cstride, sc + DIJUN_VCDEC_SET_OFF_PPU0_CSTRIDE, 4u);
@@ -1198,6 +1223,19 @@ static int32_t mock_vcdec_set_info(void *inst, const void *cfg_ptr)
     memcpy(&di->pp_comp, sc + DIJUN_VCDEC_SET_OFF_PPU0_COMP, 4u);
     memcpy(&sep_pp, sc + DIJUN_VCDEC_SET_OFF_SEP_PP, 4u);
     if (pp_en != 1u || sep_pp != 1u) return -2;
+    /* Mirror OS4 libvpudec.so::CheckPpUnitConfig @ 0x666ec..0x667c8 */
+    if (di->pp_comp != 0u) {
+        if (di->pp_tiled != 1u || crop_en != 0u ||
+            (di->pp_tiled_mode != DIJUN_PP_TILED_16X16 && di->pp_tiled_mode != DIJUN_PP_TILED_32X8) ||
+            di->pp_ystride != 0u || di->pp_cstride != 0u) {
+            return -1;
+        }
+        if ((di->seq_w & 7u) != 0u || (di->seq_h & 7u) != 0u) {
+            return -1;
+        }
+    } else if (di->pp_tiled != 0u && di->pp_tiled != 1u) {
+        return -1;
+    }
     di->info_set = 1;
     return 0;
 }
@@ -1706,11 +1744,19 @@ static int32_t mock_vcdec_decode(void *inst, void *out_ptr, const void *in_ptr)
     free_sl->in_use_by_pic = 1;
 
     if (di->ready_cnt < 16u) {
+        struct dijun_vpu_bs_scan_info idr_sc;
+        uint32_t dij_c_idr = DIJUN_VPU_CODEC_AVC;
+        if (di->vc_codec == DIJUN_VCDEC_CODEC_HEVC) dij_c_idr = DIJUN_VPU_CODEC_HEVC;
+        else if (di->vc_codec == DIJUN_VCDEC_CODEC_VP9) dij_c_idr = DIJUN_VPU_CODEC_VP9;
+        else if (di->vc_codec == DIJUN_VCDEC_CODEC_AV1) dij_c_idr = DIJUN_VPU_CODEC_AV1;
+        dijun_vpu_scan_bitstream(dij_c_idr, cur_va, dlen, &idr_sc);
+
         struct mock_dec_ready_pic rp;
         memset(&rp, 0, sizeof(rp));
         rp.valid = 1;
         rp.pic_id = pic_id;
         rp.disp_order = has_reorder ? disp_ord : pic_id;
+        rp.is_idr = idr_sc.has_idr ? 1u : 0u;
         rp.w = di->seq_w;
         rp.h = out_pic_h;
         rp.stride_y = sy;
@@ -1757,6 +1803,7 @@ static int32_t mock_vcdec_next_picture(void *inst, void *pic_ptr, uint32_t end_o
     uint8_t *p = (uint8_t *)pic_ptr;
     memset(p, 0, DIJUN_VCDEC_PIC_PPU_SIZE);
     uint32_t zero = 0u;
+    uint32_t coding_type = rp.is_idr ? 0u : 1u;
     uint64_t chroma_ba = rp.luma_ba + (uint64_t)rp.stride_y * (uint64_t)rp.h;
     memcpy(p + DIJUN_VCDEC_PIC_OFF_SEQ_W, &rp.w, 4u);
     memcpy(p + DIJUN_VCDEC_PIC_OFF_SEQ_H, &rp.h, 4u);
@@ -1769,6 +1816,8 @@ static int32_t mock_vcdec_next_picture(void *inst, void *pic_ptr, uint32_t end_o
     memcpy(p + DIJUN_VCDEC_PIC_OFF_CHROMA_VA, &rp.chroma_va, sizeof(void *));
     memcpy(p + DIJUN_VCDEC_PIC_OFF_CHROMA_BA, &chroma_ba, 8u);
     memcpy(p + DIJUN_VCDEC_PIC_OFF_PIC_ID, &rp.pic_id, 4u);
+    memcpy(p + DIJUN_VCDEC_PIC_OFF_PIC_CODING_TYPE, &coding_type, 4u);
+    memcpy(p + DIJUN_VCDEC_PIC_OFF_IS_IDR, &rp.is_idr, 4u);
     memcpy(p + DIJUN_VCDEC_PIC_OFF_WIDTH, &rp.w, 4u);
     memcpy(p + DIJUN_VCDEC_PIC_OFF_HEIGHT, &rp.h, 4u);
     memcpy(p + DIJUN_VCDEC_PIC_OFF_STRIDE, &rp.stride_y, 4u);
@@ -3114,7 +3163,7 @@ static void test_omx_antigray_regressions(const char *omx_so)
     pthread_cond_init(&cb.cv, NULL);
     OMX_CALLBACKTYPE cbs = { t6_event, t6_ebd, t6_fbd };
 
-    /* 6a. Bridge online with hw_vdec=0 -> MUST return OMX_ErrorHardware (0x80001019)! */
+    /* 6a. Bridge online with hw_vdec=0 -> MUST return OMX_ErrorHardware (0x80001009)! */
     char sock_hw0[128];
     snprintf(sock_hw0, sizeof(sock_hw0), "/tmp/w44_hw0_%d.v1", (int)getpid());
     __atomic_store_n(&g_force_hw_vdec_fail, 1, __ATOMIC_RELEASE);
@@ -3179,7 +3228,7 @@ static void test_omx_antigray_regressions(const char *omx_so)
     pthread_cond_destroy(&cb.cv);
     pthread_mutex_destroy(&cb.mu);
     dlclose(dl);
-    printf("PASS [6/6] OMX Anti-Gray regressions (hw_vdec=0 -> 0x80001019, mid-stream drop -> 0 gray frames)\n");
+    printf("PASS [6/6] OMX Anti-Gray regressions (hw_vdec=0 -> 0x80001009, mid-stream drop -> 0 gray frames)\n");
 }
 
 static char g_r3_diag_buf[8192];
@@ -3433,9 +3482,11 @@ static void r6_check_surface_codec_dmta(void *dl, const char *comp_name,
     pthread_mutex_unlock(&cb.mu);
 
     const uint32_t BS_CAP = 512u * 1024u;
-    uint32_t exp_stride = (W + 15u) & ~15u;
-    uint32_t exp_pixels = exp_stride * H * 3u / 2u;
-    uint32_t exp_aligned = (exp_pixels + 4095u) & ~4095u;
+    uint32_t exp_stride = (W + 127u) & ~127u;
+    uint32_t exp_reserve_h = (H + 63u) & ~63u;
+    uint32_t exp_compact_pixels = exp_stride * H * 3u / 2u;
+    uint32_t exp_alloc_pixels = exp_stride * exp_reserve_h * 3u / 2u;
+    uint32_t exp_aligned = (exp_alloc_pixels + 4095u) & ~4095u;
     uint32_t exp_total = exp_aligned + 4096u;
 
     OMX_BUFFERHEADERTYPE *in_hdrs[4] = { NULL, NULL, NULL, NULL };
@@ -3501,7 +3552,7 @@ static void r6_check_surface_codec_dmta(void *dl, const char *comp_name,
     while ((!cb.ebd_done || !cb.fbd_done) && !cb.err_seen) pthread_cond_wait(&cb.cv, &cb.mu);
     assert(!cb.err_seen && cb.filled_len > 0u);
     if (!expect_ext_pool) {
-        assert(cb.filled_len == exp_pixels);
+        assert(cb.filled_len == exp_compact_pixels);
     }
     OMX_BUFFERHEADERTYPE *fbd_h = cb.last_fbd_hdr;
     pthread_mutex_unlock(&cb.mu);
@@ -3800,11 +3851,35 @@ static void test_r6_three_bug_regressions(const char *sock_path, const char *omx
         preq.height = 144u;
         struct dijun_vpu_process_resp_v2 presp;
         assert(dijun_vpu_client_process_frame_v2(&cli, &preq, in_fd, -1, &presp, NULL, 0u) == 0);
+        assert((presp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u);
+        assert(dijun_vpu_unpack_res_chg_min_bufs(&presp) == 4u);
+
+        uint32_t cur_gen = 0u;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            struct dijun_vpu_unreg_pool_resp ur_tmp;
+            assert(dijun_vpu_client_unreg_out_pool(&cli, cresp.session_id, cur_gen, &ur_tmp) == 0);
+            cur_gen = ur_tmp.active_pool_gen;
+            struct dijun_vpu_reg_buf_req rr_retry = {
+                .session_id = cresp.session_id, .pool_gen = cur_gen, .buf_id = 1u,
+                .size = YUV_SZ, .stride_bytes = 256u, .chroma_stride = 256u,
+                .slice_height = 144u, .color_format = DIJUN_VPU_FMT_NV12, .flags = 0u,
+            };
+            assert(dijun_vpu_client_reg_out_buf(&cli, &rr_retry, out_fd, NULL) == 0);
+            struct dijun_vpu_process_req_v2 dreq;
+            memset(&dreq, 0, sizeof(dreq));
+            dreq.session_id = cresp.session_id;
+            dreq.width = 256u; dreq.height = 144u;
+            assert(dijun_vpu_client_drain_eos_v2(&cli, &dreq, -1, &presp, NULL, 0u) == 0);
+            if (attempt < 2) {
+                assert((presp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u);
+                assert(presp.out_bytes_written == 0u);
+            }
+        }
         assert(presp.out_bytes_written == YUV_SZ && presp.out_buf_id == 1u);
         assert((presp.out_flags & DIJUN_VPU_FLAG_STRIDE_REPACKED) != 0u);
         assert((presp.out_flags & DIJUN_VPU_FLAG_ZEROCOPY_IOVA) == 0u);
         assert(mock_active_iova_count() == 0u);
-        assert(dijun_vpu_client_return_out_buf(&cli, cresp.session_id, 0u, presp.out_buf_id) == 0);
+        assert(dijun_vpu_client_return_out_buf(&cli, cresp.session_id, cur_gen, presp.out_buf_id) == 0);
 
         close(in_fd);
         close(out_fd);
@@ -3969,9 +4044,10 @@ static void test_r6_three_bug_regressions(const char *sock_path, const char *omx
         assert(pInit && pDeinit && pInit() == OMX_ErrorNone);
         setenv("DIJUN_VPU_SOCKET", sock_path, 1);
 
-        /* W48-P2 + B1 Contract: HEVC requires h%64==0 for ext_pool so 1920x1080 and 1280x720
-         * (even 12-buf) safely use internal DWL DPB with DMTA v4 intact; AVC preserves 16-row
-         * alignment so AVC 1280x720 12-buf keeps 100% zero-copy EXT_POOL_MODE! */
+        /* MOD03-R2 F2-B Contract: calc_surface_handle_layout now reserves align(h,64) rows
+         * with 128B NV12 stride (matching dijun_buffer_vdi), so 4-buf HEVC (< min 12 bufs)
+         * safely uses internal DWL DPB while 12-buf HEVC 720p and 12-buf AVC 720p BOTH run
+         * 100% zero-copy EXT_POOL_MODE with DMTA v4 intact! */
         r6_check_surface_hevc_dmta(dl, DIJUN_VEC_HEVC_1080P_WIDTH, DIJUN_VEC_HEVC_1080P_HEIGHT,
                                    k_dijun_vec_hevc_1080p, sizeof(k_dijun_vec_hevc_1080p),
                                    DIJUN_VEC_HEVC_1080P_VCL_OFF, 4u, 0);
@@ -3980,7 +4056,7 @@ static void test_r6_three_bug_regressions(const char *sock_path, const char *omx
                                    DIJUN_VEC_HEVC_720P_VCL_OFF, 4u, 0);
         r6_check_surface_hevc_dmta(dl, DIJUN_VEC_HEVC_720P_WIDTH, DIJUN_VEC_HEVC_720P_HEIGHT,
                                    k_dijun_vec_hevc_720p, sizeof(k_dijun_vec_hevc_720p),
-                                   DIJUN_VEC_HEVC_720P_VCL_OFF, 12u, 0);
+                                   DIJUN_VEC_HEVC_720P_VCL_OFF, 12u, 1);
         r6_check_surface_codec_dmta(dl, "OMX.hisi.video.decoder.avc",
                                     DIJUN_VEC_AVC_720P_WIDTH, DIJUN_VEC_AVC_720P_HEIGHT,
                                     k_dijun_vec_avc_720p, sizeof(k_dijun_vec_avc_720p),
@@ -4434,13 +4510,13 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
 
         __atomic_store_n(&g_mock_hdrs_coded_h_pad64, 1, __ATOMIC_RELEASE);
 
-        /* a1. 4096x1712 HEVC (1712%64==48!=0): MUST reject ext_pool & crop 4096x1728->4096x1712 cleanly! */
+        /* a1. 4096x1712 HEVC (F2-B reserves align(1712,64)=1728 rows -> safe zero-copy EXT_POOL + DMTA v4 intact!) */
         uint8_t au_buf[128];
         size_t n_hevc_uw = build_djv2_hevc_au(au_buf, 4096u, 1712u, 0, 0u, 0u, NULL, 0u);
         r6_check_surface_codec_dmta(dl, "OMX.hisi.video.decoder.hevc", 4096u, 1712u,
-                                    au_buf, n_hevc_uw, 0u, 12u, 0);
+                                    au_buf, n_hevc_uw, 0u, 12u, 1);
 
-        /* a2. 4096x1712 VP9 (1712%64!=0): MUST reject ext_pool & crop cleanly! */
+        /* a2. 4096x1712 VP9 (F2-B reserves 1728 rows -> safe zero-copy EXT_POOL + DMTA v4 intact!) */
         uint8_t vp9_uw[64];
         memset(vp9_uw, 0, sizeof(vp9_uw));
         vp9_uw[0] = 0x82u; vp9_uw[1] = 0x49u; vp9_uw[2] = 0x83u; vp9_uw[3] = 0x42u;
@@ -4448,9 +4524,9 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
         vp9_uw[8] = (uint8_t)(4096u >> 8); vp9_uw[9] = (uint8_t)(4096u & 0xFFu);
         vp9_uw[10] = (uint8_t)(1712u >> 8); vp9_uw[11] = (uint8_t)(1712u & 0xFFu);
         r6_check_surface_codec_dmta(dl, "OMX.xring.video.decoder.vp9", 4096u, 1712u,
-                                    vp9_uw, 32u, 0u, 12u, 0);
+                                    vp9_uw, 32u, 0u, 12u, 1);
 
-        /* a3. 4096x1712 AV1 (1712%64!=0): MUST reject ext_pool even with 12 HANDLE buffers! */
+        /* a3. 4096x1712 AV1 (12 F2-B HANDLE buffers reserve align(1712,64)=1728 rows -> safe zero-copy EXT_POOL!) */
         {
             struct r6_omx_cb cb;
             memset(&cb, 0, sizeof(cb));
@@ -4499,8 +4575,8 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
 
             OMX_PARAM_U32TYPE fflg = { sizeof(fflg), 0x01010002u, 1u, 0u };
             assert(comp->GetParameter(h, OMX_IndexExtDijunLastFrameFlags, &fflg) == OMX_ErrorNone);
-            assert((fflg.nU32 & DIJUN_VPU_FLAG_EXT_POOL_MODE) == 0u);
-            assert((fflg.nU32 & DIJUN_VPU_FLAG_STRIDE_REPACKED) != 0u);
+            assert((fflg.nU32 & DIJUN_VPU_FLAG_EXT_POOL_MODE) != 0u);
+            assert((fflg.nU32 & DIJUN_VPU_FLAG_ZEROCOPY_IOVA) != 0u);
 
             comp->SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL);
             pthread_mutex_lock(&cb.mu); while (!cb.cmd_done) pthread_cond_wait(&cb.cv, &cb.mu); cb.cmd_done = 0; pthread_mutex_unlock(&cb.mu);
@@ -4546,12 +4622,12 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
             pd.video.nFrameWidth = W; pd.video.nFrameHeight = H; pd.nBufferSize = 65536u;
             assert(comp->SetParameter(h, OMX_IndexParamPortDefinition, &pd) == OMX_ErrorNone);
             pd.nPortIndex = 1u; comp->GetParameter(h, OMX_IndexParamPortDefinition, &pd);
-            pd.video.nFrameWidth = W; pd.video.nFrameHeight = H; pd.nBufferCountActual = 10u; pd.nBufferSize = YUV_SZ;
+            pd.video.nFrameWidth = W; pd.video.nFrameHeight = H; pd.nBufferCountActual = 12u; pd.nBufferSize = YUV_SZ;
             assert(comp->SetParameter(h, OMX_IndexParamPortDefinition, &pd) == OMX_ErrorNone);
-            int32_t in_fd = -1, out_fds[10];
-            OMX_BUFFERHEADERTYPE *in_h = NULL, *out_h[10];
+            int32_t in_fd = -1, out_fds[12];
+            OMX_BUFFERHEADERTYPE *in_h = NULL, *out_h[12];
             assert(comp->AllocateBuffer(h, &in_h, 0u, &in_fd, 65536u) == OMX_ErrorNone);
-            for (int i = 0; i < 10; i++) assert(comp->AllocateBuffer(h, &out_h[i], 1u, &out_fds[i], YUV_SZ) == OMX_ErrorNone);
+            for (int i = 0; i < 12; i++) assert(comp->AllocateBuffer(h, &out_h[i], 1u, &out_fds[i], YUV_SZ) == OMX_ErrorNone);
             comp->SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL);
             pthread_mutex_lock(&cb.mu); while (!cb.cmd_done) pthread_cond_wait(&cb.cv, &cb.mu); cb.cmd_done = 0; pthread_mutex_unlock(&cb.mu);
             comp->SendCommand(h, OMX_CommandStateSet, OMX_StateExecuting, NULL);
@@ -4559,7 +4635,7 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
             uint8_t *im = (uint8_t *)mmap(NULL, 65536u, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
             assert(im != MAP_FAILED); memcpy(im, vp9_192, 32u); munmap(im, 65536u);
             in_h->nOffset = 0u; in_h->nFilledLen = 32u; in_h->nFlags = OMX_BUFFERFLAG_SYNCFRAME | OMX_BUFFERFLAG_EOS;
-            for (int i = 0; i < 10; i++) { out_h[i]->nOffset = 0u; out_h[i]->nFilledLen = 0u; comp->FillThisBuffer(h, out_h[i]); }
+            for (int i = 0; i < 12; i++) { out_h[i]->nOffset = 0u; out_h[i]->nFilledLen = 0u; comp->FillThisBuffer(h, out_h[i]); }
             comp->EmptyThisBuffer(h, in_h);
             pthread_mutex_lock(&cb.mu); while ((!cb.ebd_done || !cb.fbd_done) && !cb.err_seen) pthread_cond_wait(&cb.cv, &cb.mu); assert(!cb.err_seen && cb.filled_len == YUV_SZ); pthread_mutex_unlock(&cb.mu);
             OMX_PARAM_U32TYPE fflg = { sizeof(fflg), 0x01010002u, 1u, 0u };
@@ -4571,7 +4647,7 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
             comp->SendCommand(h, OMX_CommandStateSet, OMX_StateLoaded, NULL);
             pthread_mutex_lock(&cb.mu); while (!cb.cmd_done) pthread_cond_wait(&cb.cv, &cb.mu); pthread_mutex_unlock(&cb.mu);
             comp->FreeBuffer(h, 0u, in_h);
-            for (int i = 0; i < 10; i++) comp->FreeBuffer(h, 1u, out_h[i]);
+            for (int i = 0; i < 12; i++) comp->FreeBuffer(h, 1u, out_h[i]);
             pFreeHandle(h);
             pthread_cond_destroy(&cb.cv); pthread_mutex_destroy(&cb.mu);
         }
@@ -4627,7 +4703,9 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
         struct dijun_vpu_process_resp_v2 presp;
         assert(dijun_vpu_client_process_frame_v2(&cli, &preq, in_fd, -1, &presp, NULL, 0u) == 0);
 
-        /* Inject HDRS_RDY next_buf_size > sl->size + require param set on fresh instance! */
+        /* Inject HDRS_RDY next_buf_size > sl->size + require param set on fresh instance!
+         * R3.2-F6 prioritizes ext_pool expansion reconfig (up to 3 attempts), then falls back
+         * cleanly to W48-P2 internal DWL DPB when client refuses to enlarge the pool! */
         __atomic_store_n(&g_mock_hdrs_override_min_sz, NEED_64, __ATOMIC_RELEASE);
         __atomic_store_n(&g_mock_require_param_on_fresh_inst, 1, __ATOMIC_RELEASE);
 
@@ -4638,12 +4716,38 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
         preq.in_bytes_used = (uint32_t)vcl_len;
         preq.width = 1280u; preq.height = 720u; preq.timestamp_us = 16666;
         assert(dijun_vpu_client_process_frame_v2(&cli, &preq, in_fd, -1, &presp, NULL, 0u) == 0);
+        assert((presp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u);
+        assert(presp.out_bytes_written == 0u && presp.out_slice_height == 768u);
+
+        uint32_t cur_gen = 0u;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            struct dijun_vpu_unreg_pool_resp ur_tmp;
+            assert(dijun_vpu_client_unreg_out_pool(&cli, cresp.session_id, cur_gen, &ur_tmp) == 0);
+            cur_gen = ur_tmp.active_pool_gen;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                struct dijun_vpu_reg_buf_req rr = {
+                    .session_id = cresp.session_id, .pool_gen = cur_gen, .buf_id = i + 1u,
+                    .size = YUV_SZ, .stride_bytes = 1280u, .chroma_stride = 1280u,
+                    .slice_height = 720u, .color_format = DIJUN_VPU_FMT_NV12, .flags = 0u,
+                };
+                assert(dijun_vpu_client_reg_out_buf(&cli, &rr, out_fds[i], NULL) == 0);
+            }
+            struct dijun_vpu_process_req_v2 dreq;
+            memset(&dreq, 0, sizeof(dreq));
+            dreq.session_id = cresp.session_id;
+            dreq.width = 1280u; dreq.height = 720u; dreq.timestamp_us = 16666;
+            assert(dijun_vpu_client_drain_eos_v2(&cli, &dreq, -1, &presp, NULL, 0u) == 0);
+            if (attempt < 2) {
+                assert((presp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u);
+                assert(presp.out_bytes_written == 0u);
+            }
+        }
 
         __atomic_store_n(&g_mock_hdrs_override_min_sz, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_mock_require_param_on_fresh_inst, 0, __ATOMIC_RELEASE);
 
         assert(presp.out_bytes_written == YUV_SZ);
-        assert(presp.out_pool_gen == 0u && presp.out_buf_id >= 1u && presp.out_buf_id <= 4u);
+        assert(presp.out_pool_gen == cur_gen && presp.out_buf_id >= 1u && presp.out_buf_id <= 4u);
         assert((presp.out_flags & DIJUN_VPU_FLAG_STRIDE_REPACKED) != 0u);
         assert((presp.out_flags & DIJUN_VPU_FLAG_EXT_POOL_MODE) == 0u);
         assert((presp.out_flags & DIJUN_VPU_FLAG_ZEROCOPY_IOVA) == 0u);
@@ -4657,15 +4761,15 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
         munmap((void *)(uintptr_t)om, YUV_SZ);
 
         /* Return slot & decode a 2nd VCL-only frame seamlessly on the healed internal DPB session */
-        assert(dijun_vpu_client_return_out_buf(&cli, cresp.session_id, 0u, presp.out_buf_id) == 0);
+        assert(dijun_vpu_client_return_out_buf(&cli, cresp.session_id, cur_gen, presp.out_buf_id) == 0);
         preq.timestamp_us = 33333;
         preq.flags = DIJUN_VPU_FLAG_EOS;
         assert(dijun_vpu_client_process_frame_v2(&cli, &preq, in_fd, -1, &presp, NULL, 0u) == 0);
         assert(presp.out_bytes_written == YUV_SZ && presp.timestamp_us == 33333);
-        assert(dijun_vpu_client_return_out_buf(&cli, cresp.session_id, 0u, presp.out_buf_id) == 0);
+        assert(dijun_vpu_client_return_out_buf(&cli, cresp.session_id, cur_gen, presp.out_buf_id) == 0);
 
         struct dijun_vpu_unreg_pool_resp uresp;
-        assert(dijun_vpu_client_unreg_out_pool(&cli, cresp.session_id, 0u, &uresp) == 0);
+        assert(dijun_vpu_client_unreg_out_pool(&cli, cresp.session_id, cur_gen, &uresp) == 0);
         assert(uresp.unmapped_count == 4u);
         munmap(im, 131072u);
         close(in_fd);
@@ -4714,6 +4818,32 @@ static void test_w48_p2_hevc_ext_pool_and_fallback(const char *sock_path, const 
         preq.width = 1280u; preq.height = 720u; preq.timestamp_us = 22222;
         struct dijun_vpu_process_resp_v2 presp;
         assert(dijun_vpu_client_process_frame_v2(&cli, &preq, in_fd, -1, &presp, NULL, 0u) == 0);
+        assert((presp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u);
+        assert(dijun_vpu_unpack_res_chg_min_bufs(&presp) == 6u);
+
+        uint32_t cur_gen = 0u;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            struct dijun_vpu_unreg_pool_resp ur_tmp;
+            assert(dijun_vpu_client_unreg_out_pool(&cli, cresp.session_id, cur_gen, &ur_tmp) == 0);
+            cur_gen = ur_tmp.active_pool_gen;
+            for (uint32_t i = 0u; i < 2u; i++) {
+                struct dijun_vpu_reg_buf_req rr = {
+                    .session_id = cresp.session_id, .pool_gen = cur_gen, .buf_id = i + 1u,
+                    .size = YUV_SZ, .stride_bytes = 1280u, .chroma_stride = 1280u,
+                    .slice_height = 720u, .color_format = DIJUN_VPU_FMT_NV12, .flags = 0u,
+                };
+                assert(dijun_vpu_client_reg_out_buf(&cli, &rr, out_fds[i], NULL) == 0);
+            }
+            struct dijun_vpu_process_req_v2 dreq;
+            memset(&dreq, 0, sizeof(dreq));
+            dreq.session_id = cresp.session_id;
+            dreq.width = 1280u; dreq.height = 720u; dreq.timestamp_us = 22222;
+            assert(dijun_vpu_client_drain_eos_v2(&cli, &dreq, -1, &presp, NULL, 0u) == 0);
+            if (attempt < 2) {
+                assert((presp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u);
+                assert(presp.out_bytes_written == 0u);
+            }
+        }
         __atomic_store_n(&g_mock_hdrs_override_buf_num, 0u, __ATOMIC_RELEASE);
 
         assert(presp.out_bytes_written == YUV_SZ);

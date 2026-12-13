@@ -33,8 +33,9 @@
 #include <unistd.h>
 
 #include "dijun_nfc_hce_proto.h"
+#include "dijun_sn220u_rf_cfg.h"
 
-#define NFC_HDI_TAG         "w49b-nfc-sn220u-lpm-ce-20261129"
+#define NFC_HDI_TAG         "w49g-t5-nfc-sn220u-pll38m4-20261130"
 #define NFC_HDI_LOG_CAP     (64 * 1024)
 #define NFC_HDI_LOG_DEFAULT "/data/vendor/nfc_hdi_diag.log"
 
@@ -320,9 +321,11 @@ static int send_sidecar_req(int fd, uint16_t type, int32_t arg0,
     }
 
     if (rx_active) {
+        long wait_ms = (type == DIJUN_NFC_MSG_CORE_INITIALIZED) ? 2500L : 500L;
         struct timespec ts;
         (void)clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 500000000L;
+        ts.tv_sec += wait_ms / 1000L;
+        ts.tv_nsec += (wait_ms % 1000L) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) {
             ts.tv_sec += 1;
             ts.tv_nsec -= 1000000000L;
@@ -426,10 +429,18 @@ static void dispatch_nci_payload(nfc_stack_data_callback_t dcb, const uint8_t *d
         while (off + 3U <= len) {
             uint32_t flen = 3U + (uint32_t)data[off + 2U];
             if (off + flen > len) break;
-            dcb((uint16_t)flen, (uint8_t *)(data + off));
+            if (!(flen >= 3U && data[off] == 0x61U && data[off + 1U] == 0x21U)) {
+                dcb((uint16_t)flen, (uint8_t *)(data + off));
+            } else {
+                hdi_diag_log("absorbed nxp ntf 6121 len=%u", flen);
+            }
             off += flen;
         }
         if (off == len) return;
+    }
+    if (len >= 3U && data[0] == 0x61U && data[1] == 0x21U) {
+        hdi_diag_log("absorbed nxp ntf 6121 len=%u", len);
+        return;
     }
     dcb((uint16_t)len, (uint8_t *)data);
 }
@@ -585,6 +596,35 @@ static uint16_t filter_rf_discover_for_screen_off(const uint8_t *in_cmd, uint16_
     return (uint16_t)(4U + kept * 2U);
 }
 
+static int64_t hdi_mono_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int get_nfc_open_retry_budget_ms(void)
+{
+    const char *env = getenv("DIJUN_NFC_OPEN_RETRY_MS");
+    if (env && env[0]) {
+        int v = atoi(env);
+        if (v < 0) v = 0;
+        if (v > 15000) v = 15000;
+        return v;
+    }
+#ifdef DIJUN_HOST_TEST_BUILD
+    return 0;
+#else
+    struct timespec bts;
+    memset(&bts, 0, sizeof(bts));
+    if (clock_gettime(CLOCK_BOOTTIME, &bts) == 0 && bts.tv_sec < 180) {
+        return 10000;
+    }
+    return 1000;
+#endif
+}
+
 __attribute__((visibility("default")))
 int phNxpNciHal_open(nfc_stack_callback_t *p_cback, nfc_stack_data_callback_t *p_data_cback)
 {
@@ -598,45 +638,59 @@ int phNxpNciHal_open(nfc_stack_callback_t *p_cback, nfc_stack_data_callback_t *p
     g_cback = cb;
     g_data_cback = dcb;
     __atomic_store_n(&g_screen_off_substate, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_lock);
 
-    int sfd = connect_timeout_unix(get_sidecar_sock_path(), 250);
-    if (sfd >= 0) {
-        int32_t st = -1;
-        if (send_sidecar_req(sfd, DIJUN_NFC_MSG_OPEN, 0, NULL, 0, &st) == 0 && st == 0) {
-            g_sock_fd = sfd;
-            g_using_sidecar = 1;
+    const int budget_ms = get_nfc_open_retry_budget_ms();
+    const int64_t start_ms = hdi_mono_ms();
+    int open_err = ENOENT;
+    int tries = 0;
+
+    for (;;) {
+        tries++;
+        int sfd = connect_timeout_unix(get_sidecar_sock_path(), 250);
+        if (sfd >= 0) {
+            int32_t st = -1;
+            if (send_sidecar_req(sfd, DIJUN_NFC_MSG_OPEN, 0, NULL, 0, &st) == 0 && st == 0) {
+                pthread_mutex_lock(&g_lock);
+                g_sock_fd = sfd;
+                g_using_sidecar = 1;
+                start_rx_thread_locked();
+                pthread_mutex_unlock(&g_lock);
+                hdi_diag_log("hdi-build=%s open route=sidecar chip=%s sock=%s tries=%d status=0",
+                             NFC_HDI_TAG, get_cached_hdi_chip_type(), get_sidecar_sock_path(), tries);
+                if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_OK);
+                return 0;
+            }
+            close(sfd);
+        }
+
+        int dfd = open(get_dev_node_path(), O_RDWR | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_OFF);
+            usleep(10000);
+            (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_ON);
+            usleep(10000);
+            (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_IOCTL_SET_PWR ? DIJUN_NFC_PWR_VEN_RESET : 5UL);
+            usleep(10000);
+            pthread_mutex_lock(&g_lock);
+            g_dev_fd = dfd;
+            g_using_sidecar = 0;
             start_rx_thread_locked();
             pthread_mutex_unlock(&g_lock);
-            hdi_diag_log("hdi-build=%s open route=sidecar chip=%s sock=%s status=0",
-                         NFC_HDI_TAG, get_cached_hdi_chip_type(), get_sidecar_sock_path());
+            hdi_diag_log("hdi-build=%s open route=direct chip=%s dev=%s tries=%d status=0",
+                         NFC_HDI_TAG, get_cached_hdi_chip_type(), get_dev_node_path(), tries);
             if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_OK);
             return 0;
         }
-        close(sfd);
+        open_err = errno;
+        if (budget_ms <= 0 || (hdi_mono_ms() - start_ms) >= (int64_t)budget_ms) {
+            break;
+        }
+        usleep(100000);
     }
 
-    int dfd = open(get_dev_node_path(), O_RDWR | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_OFF);
-        usleep(10000);
-        (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_ON);
-        usleep(10000);
-        (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_IOCTL_SET_PWR ? DIJUN_NFC_PWR_VEN_RESET : 5UL);
-        usleep(10000);
-        g_dev_fd = dfd;
-        g_using_sidecar = 0;
-        start_rx_thread_locked();
-        pthread_mutex_unlock(&g_lock);
-        hdi_diag_log("hdi-build=%s open route=direct chip=%s dev=%s status=0",
-                     NFC_HDI_TAG, get_cached_hdi_chip_type(), get_dev_node_path());
-        if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_OK);
-        return 0;
-    }
-
-    int open_err = errno;
-    pthread_mutex_unlock(&g_lock);
-    hdi_diag_log("hdi-build=%s open route=failed dev=%s errno=%d",
-                 NFC_HDI_TAG, get_dev_node_path(), open_err);
+    hdi_diag_log("hdi-build=%s open route=failed dev=%s errno=%d tries=%d",
+                 NFC_HDI_TAG, get_dev_node_path(), open_err, tries);
     if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_FAILED);
     return -1;
 }
@@ -650,26 +704,48 @@ int phNxpNciHal_MinOpen(void)
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
-    int sfd = connect_timeout_unix(get_sidecar_sock_path(), 200);
-    if (sfd >= 0) {
-        int32_t st = -1;
-        if (send_sidecar_req(sfd, DIJUN_NFC_MSG_MIN_OPEN, 0, NULL, 0, &st) == 0 && st == 0) {
-            g_sock_fd = sfd;
-            g_using_sidecar = 1;
+    pthread_mutex_unlock(&g_lock);
+
+    const int budget_ms = get_nfc_open_retry_budget_ms();
+    const int64_t start_ms = hdi_mono_ms();
+
+    for (;;) {
+        int sfd = connect_timeout_unix(get_sidecar_sock_path(), 200);
+        if (sfd >= 0) {
+            int32_t st = -1;
+            if (send_sidecar_req(sfd, DIJUN_NFC_MSG_MIN_OPEN, 0, NULL, 0, &st) == 0 && st == 0) {
+                pthread_mutex_lock(&g_lock);
+                if (g_sock_fd >= 0 || g_dev_fd >= 0) {
+                    pthread_mutex_unlock(&g_lock);
+                    close(sfd);
+                    return 0;
+                }
+                g_sock_fd = sfd;
+                g_using_sidecar = 1;
+                pthread_mutex_unlock(&g_lock);
+                return 0;
+            }
+            close(sfd);
+        }
+        int dfd = open(get_dev_node_path(), O_RDWR | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_ON);
+            pthread_mutex_lock(&g_lock);
+            if (g_sock_fd >= 0 || g_dev_fd >= 0) {
+                pthread_mutex_unlock(&g_lock);
+                close(dfd);
+                return 0;
+            }
+            g_dev_fd = dfd;
+            g_using_sidecar = 0;
             pthread_mutex_unlock(&g_lock);
             return 0;
         }
-        close(sfd);
+        if (budget_ms <= 0 || (hdi_mono_ms() - start_ms) >= (int64_t)budget_ms) {
+            break;
+        }
+        usleep(100000);
     }
-    int dfd = open(get_dev_node_path(), O_RDWR | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_ON);
-        g_dev_fd = dfd;
-        g_using_sidecar = 0;
-        pthread_mutex_unlock(&g_lock);
-        return 0;
-    }
-    pthread_mutex_unlock(&g_lock);
     return -1;
 }
 
@@ -710,6 +786,15 @@ int phNxpNciHal_write(uint16_t data_len, const uint8_t *p_data)
         return -1;
     }
     if (dfd >= 0) {
+        if (dijun_nci_is_kirin_sn110_rf_cfg(send_ptr, send_len)) {
+            static uint8_t kSetCfgOkRsp[5] = { 0x40U, 0x02U, 0x02U, 0x00U, 0x00U };
+            hdi_diag_log("blocked kirin sn110 rf cfg on direct fd len=%u", (unsigned)send_len);
+            pthread_mutex_lock(&g_lock);
+            nfc_stack_data_callback_t dcb = g_data_cback;
+            pthread_mutex_unlock(&g_lock);
+            if (dcb) dcb((uint16_t)sizeof(kSetCfgOkRsp), kSetCfgOkRsp);
+            return 0;
+        }
         ssize_t w = write_nci_dev_with_lpm_wakeup(dfd, send_ptr, send_len);
         return (w == (ssize_t)send_len) ? 0 : -1;
     }

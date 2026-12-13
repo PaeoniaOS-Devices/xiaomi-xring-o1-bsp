@@ -713,7 +713,7 @@ int main(int argc, char **argv)
                 const auto *e_typ = OHOS::Camera::OhosMetadataCodec::FindEntry(
                     entries, OHOS::Camera::OHOS_ABILITY_CAMERA_TYPE);
                 const auto *e_pub = OHOS::Camera::OhosMetadataCodec::FindEntry(
-                    entries, 0x20000074u /* .115 OHOS_ABILITY_IS_CAMERA_PUBLIC */);
+                    entries, OHOS::Camera::OHOS_ABILITY_IS_CAMERA_PUBLIC /* 0x20000073u in .115 */);
                 assert(e_pos && e_typ && e_pub && e_pub->data_type == 0u && e_pub->raw[0] == 1u);
                 if (strcmp(cid, "device/1") == 0) {
                     assert(e_pos->raw[0] == 0u); /* FRONT */
@@ -1072,12 +1072,14 @@ int main(int argc, char **argv)
                 assert(cfg_after == cfg_before); /* 0 stream teardown on still capture! */
                 assert(fl_after == fl_before);
 
-                /* Verify manual Pro Kelvin WB bypasses AWB cast guard */
+                /* Verify manual Pro Kelvin WB bypasses AWB cast guard (bit-exact V=148 when live LUT off)
+                 * AND verify MOD05 Style 0 live preview LUT parity when live LUT is enabled (default). */
                 st.awb_mode = 0u;
                 st.manual_wb_kelvin = 4500;
                 st.pro_manual_flags = DIJUN_PRO_FLAG_MANUAL_WB;
                 assert(cli.UpdateSettings(st) == 0);
                 {
+                    setenv("DIJUN_HALD8_COLOR_LIVE_PREVIEW", "0", 1);
                     uint64_t one = 1ULL;
                     (void)write(efd, &one, sizeof(one));
                     int out_fd = -1, out_fence = -1;
@@ -1085,7 +1087,39 @@ int main(int argc, char **argv)
                     assert(cli.QueueFrameZeroCopy(6u, w, h, sz, mfd, efd, &out_fd, &out_fence, &meta) == 0);
                     if (out_fence >= 0) close(out_fence);
                     if (out_fd >= 0) close(out_fd);
-                    assert(uv[1] == 148u); /* Untouched under manual Kelvin! */
+                    assert(meta.applied_hald8_color_style == DIJUN_HALD8_COLOR_STYLE_BYPASS);
+                    assert(uv[0] == 128u && uv[1] == 148u); /* Untouched under manual Kelvin! */
+                    unsetenv("DIJUN_HALD8_COLOR_LIVE_PREVIEW");
+                }
+                {
+                    uint64_t one = 1ULL;
+                    (void)write(efd, &one, sizeof(one));
+                    int out_fd = -1, out_fence = -1;
+                    struct dijun_cam_frame_meta meta{};
+                    assert(cli.QueueFrameZeroCopy(7u, w, h, sz, mfd, efd, &out_fd, &out_fence, &meta) == 0);
+                    if (out_fence >= 0) close(out_fence);
+                    if (out_fd >= 0) close(out_fd);
+                    assert(meta.applied_hald8_color_style == 0u); /* MOD05 Bug-LUT-2: Style 0 active on preview */
+                    bool matched_magenta_lut = false;
+                    for (uint32_t k = 0u; k < 60u; ++k) {
+                        uint8_t tile[6] = {
+                            static_cast<uint8_t>(100u + k),
+                            static_cast<uint8_t>(100u + k),
+                            static_cast<uint8_t>(100u + ((k + 1u) % 60u)),
+                            static_cast<uint8_t>(100u + ((k + 1u) % 60u)),
+                            128u,
+                            148u,
+                        };
+                        uint8_t ref_style = DIJUN_HALD8_COLOR_STYLE_BYPASS;
+                        (void)srv->core.hald8_color_lut().ApplyToNv12(tile, 2u, 2u, 2u, 0u, false, &ref_style);
+                        if (ref_style == 0u &&
+                            tile[0] == px[0] && tile[2] == px[w] &&
+                            tile[4] == uv[0] && tile[5] == uv[1]) {
+                            matched_magenta_lut = true;
+                            break;
+                        }
+                    }
+                    assert(matched_magenta_lut);
                 }
 
                 munmap(px, sz);

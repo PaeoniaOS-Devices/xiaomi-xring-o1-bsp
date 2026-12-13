@@ -121,6 +121,22 @@ static void *aod_stress_worker(void *raw)
     return NULL;
 }
 
+struct mock_xm_ioctl_state {
+    uint32_t calls;
+    uint16_t last_mode;
+    int32_t last_val;
+};
+
+static int mock_xm_ioctl_cb(unsigned long req, const xm_touch_common_data_t *pkt, void *user)
+{
+    (void)req;
+    struct mock_xm_ioctl_state *st = (struct mock_xm_ioctl_state *)user;
+    st->calls++;
+    st->last_mode = pkt->mode;
+    st->last_val = pkt->data_buf[0];
+    return 0;
+}
+
 int main(void)
 {
     int fd_before = count_open_fds();
@@ -306,6 +322,53 @@ int main(void)
     assert(recv(ipc_rx, &rxm, sizeof(rxm), MSG_DONTWAIT) == (ssize_t)sizeof(rxm));
     assert(rxm.magic == DIJUN_AOD_IPC_MAGIC && rxm.cmd == DIJUN_AOD_CMD_TOUCH_BOOST);
     printf("[PASS] T7 touch_aod_core + smart_aod_core zero-sysfs IPC convergence + <2ms TOUCH_BOOST\n");
+
+    /* T8: DEF-02 coldboot touch health sync (unconditional enable_touch_raw=0 + DATA_MODE_62=240) */
+    char raw_path[PATH_MAX], tstate_path[PATH_MAX], aod_legacy_path[PATH_MAX];
+    snprintf(raw_path, sizeof(raw_path), "%s/sys/class/touch/touch_dev/enable_touch_raw", sroot);
+    snprintf(tstate_path, sizeof(tstate_path), "%s/touch_aod.state", vdir);
+    snprintf(aod_legacy_path, sizeof(aod_legacy_path), "%s/aod.conf", vdir);
+    write_file_str(raw_path, "1\n");
+    struct mock_xm_ioctl_state mock_io = {0u, 0u, 0};
+    tctx.ioctl_hook = mock_xm_ioctl_cb;
+    tctx.ioctl_user = &mock_io;
+    assert(touch_aod_coldboot_health_sync(&tctx, 50000ULL) == 0);
+    read_file_str(raw_path, sbuf, sizeof(sbuf));
+    assert(strcmp(sbuf, "0\n") == 0);
+    assert(mock_io.calls == 1u && mock_io.last_mode == XM_TOUCH_MODE_REPORT_RATE_62 &&
+           mock_io.last_val == XM_TOUCH_DEFAULT_REPORT_RATE);
+    assert(tctx.coldboot_sync_done == 1u && tctx.coldboot_sync_attempts == 1u);
+    assert(tctx.touch_raw_resets == 1u && tctx.touch_irq_syncs == 1u);
+    /* Second idempotent retry writes enable_touch_raw="0\n" again even when file already reads 0 */
+    assert(touch_aod_coldboot_health_sync(&tctx, 52500ULL) == 0);
+    assert(tctx.touch_raw_resets == 2u && tctx.touch_irq_syncs == 2u && tctx.coldboot_sync_attempts == 2u);
+    touch_aod_note_touch_activity(&tctx);
+    assert(tctx.first_touch_seen == 1u);
+    tctx.evdev_touch_fds = 1u;
+    assert(touch_aod_write_state_snapshot(&tctx) == 0);
+    read_file_str(tstate_path, sbuf, sizeof(sbuf));
+    assert(strstr(sbuf, "coldboot_sync_done=1") != NULL);
+    assert(strstr(sbuf, "first_touch_seen=1") != NULL);
+    assert(strstr(sbuf, "touch_raw_resets=2") != NULL);
+    assert(strstr(sbuf, "touch_irq_syncs=2") != NULL);
+    printf("[PASS] T8 DEF-02 coldboot touch sync (enable_touch_raw=0 + DATA_MODE_62=240)\n");
+
+    /* T9: DEF-17 unified aod.conf enable=1 allows real AOD; force_off=1 immediately seals BRI=0 */
+    write_file_str(aod_legacy_path, "enable=1\nforce_off=0\nmax_hw_bl=327\ndoze_mode=lbm\n");
+    assert(smart_aod_reload_policy(&ctx) == 0);
+    assert(ctx.policy.force_aod_off == 0u && ctx.policy.aod_enabled == 1u);
+    assert(touch_aod_reload_policy(&tctx) == 0);
+    assert(tctx.policy.force_aod_off == 0u && tctx.policy.aod_enabled == 1u);
+    smart_aod_update_env(&ctx, 0u, 80.0f, 0u);
+    assert(smart_aod_trigger(&ctx, SMART_AOD_TRIG_SINGLE_TAP, 60000ULL) == 1);
+    assert(ctx.state == SMART_AOD_STATE_ACTIVE_1HZ);
+    /* Now set force_off=1 in aod.conf -> immediate seal-off to OFF / BRI=0 */
+    write_file_str(aod_legacy_path, "enable=1\nforce_off=1\nmax_hw_bl=327\ndoze_mode=lbm\n");
+    assert(smart_aod_reload_policy(&ctx) == 0);
+    assert(ctx.policy.force_aod_off == 1u && ctx.state == SMART_AOD_STATE_OFF && ctx.last_written_bri == 0u);
+    assert(touch_aod_reload_policy(&tctx) == 0);
+    assert(tctx.policy.force_aod_off == 1u);
+    printf("[PASS] T9 DEF-17 unified aod.conf enable=1 vs force_off=1 seal-off\n");
 
     close(ipc_rx);
     unsetenv(DIJUN_AOD_IPC_ENV_KEY);

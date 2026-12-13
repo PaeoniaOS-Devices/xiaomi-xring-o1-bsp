@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: Apache-2.0
 ;; [Track 4 + Track E] Minimal SELinux CIL delta for EXISTING domains only.
 ;; Covers:
 ;;   1. dijun_sidecar_bridge direct USB DAC/ADC /dev/snd/pcmC* open+ioctl, /proc/asound read & runtime_state write

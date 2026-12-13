@@ -118,7 +118,7 @@ void extract_zoom_x100_entry(const MetaEntry &e, uint32_t &io_zoom_x100)
         e.data_type == OHOS_META_TYPE_FLOAT) {
         float z = 1.0f;
         memcpy(&z, e.raw.data(), 4u);
-        if (z >= 0.5f && z <= 100.0f) {
+        if (z >= OhosMetadataCodec::kMinZoomRatio && z <= OhosMetadataCodec::kMaxZoomRatio) {
             io_zoom_x100 = static_cast<uint32_t>(z * 100.0f + 0.5f);
         }
     } else if (e.tag_id == OHOS_CONTROL_SMOOTH_ZOOM_RATIOS ||
@@ -129,14 +129,14 @@ void extract_zoom_x100_entry(const MetaEntry &e, uint32_t &io_zoom_x100)
             const size_t target_idx = (cnt >= 2u) ? (cnt - 2u) : 0u;
             uint32_t z100 = 100u;
             memcpy(&z100, e.raw.data() + target_idx * 4u, 4u);
-            if (z100 >= 50u && z100 <= 10000u) {
+            if (z100 >= OhosMetadataCodec::kMinZoomRatioX100 && z100 <= OhosMetadataCodec::kMaxZoomRatioX100) {
                 io_zoom_x100 = z100;
             }
         } else if (e.data_type == OHOS_META_TYPE_FLOAT) {
             const size_t target_idx = (cnt >= 1u) ? (cnt - 1u) : 0u;
             float z = 1.0f;
             memcpy(&z, e.raw.data() + target_idx * 4u, 4u);
-            if (z >= 0.5f && z <= 100.0f) {
+            if (z >= OhosMetadataCodec::kMinZoomRatio && z <= OhosMetadataCodec::kMaxZoomRatio) {
                 io_zoom_x100 = static_cast<uint32_t>(z * 100.0f + 0.5f);
             }
         }
@@ -144,7 +144,7 @@ void extract_zoom_x100_entry(const MetaEntry &e, uint32_t &io_zoom_x100)
                (e.data_type == OHOS_META_TYPE_UINT32 || e.data_type == OHOS_META_TYPE_INT32)) {
         uint32_t z100 = 100u;
         memcpy(&z100, e.raw.data(), 4u);
-        if (z100 >= 50u && z100 <= 10000u) {
+        if (z100 >= OhosMetadataCodec::kMinZoomRatioX100 && z100 <= OhosMetadataCodec::kMaxZoomRatioX100) {
             io_zoom_x100 = z100;
         }
     }
@@ -193,7 +193,6 @@ void build_zoom_result_blob(
     const int32_t live_iso = (meta.analog_gain_iso > 0u) ? static_cast<int32_t>(meta.analog_gain_iso) : 100;
     const int32_t live_exp_us = (meta.exposure_us > 0u) ? static_cast<int32_t>(meta.exposure_us) : 16666;
     const int32_t live_exp_rat[2] = {live_exp_us, 1000000};
-    const float live_fdist = (meta.focus_distance_diopters >= 0.0f) ? meta.focus_distance_diopters : 1.0f;
 
     add_u32(entries, OHOS_STATUS_CUSTOM_SNAPSHOT_DURATION, &snap_dur_ms, 1);
     add_u32(entries, OHOS_STATUS_FLASH_SUGGESTION, &flash_suggestion, 1);
@@ -205,7 +204,6 @@ void build_zoom_result_blob(
     add_u8(entries, OHOS_CONTROL_AWB_MODE, &meta.awb_mode, 1);
     add_i32(entries, OHOS_STATUS_ISO_VALUE, &live_iso, 1);
     add_rational(entries, OHOS_STATUS_SENSOR_EXPOSURE_TIME, live_exp_rat, 1);
-    add_f32(entries, OHOS_STATUS_FOCUS_DISTANCE, &live_fdist, 1);
     add_u8(entries, OHOS_CONTROL_FLASH_MODE, &flash_mode, 1);
     add_u8(entries, OHOS_CONTROL_FLASH_RECOVERY_MODE, &flash_mode, 1);
     add_u8(entries, OHOS_CONTROL_FLASH_STATE, &flash_state, 1);
@@ -217,7 +215,14 @@ void build_zoom_result_blob(
         static_cast<int32_t>(meta.crop_h),
     };
     add_i32(entries, OHOS_CONTROL_ZOOM_CROP_REGION, crop, 4);
-    const uint32_t z100 = (current_zoom_x100 >= 50u && current_zoom_x100 <= 10000u) ? current_zoom_x100 : 100u;
+    uint32_t z100 = current_zoom_x100;
+    if (z100 == 0u) {
+        z100 = 100u;
+    } else if (z100 < OhosMetadataCodec::kMinZoomRatioX100) {
+        z100 = OhosMetadataCodec::kMinZoomRatioX100;
+    } else if (z100 > OhosMetadataCodec::kMaxZoomRatioX100) {
+        z100 = OhosMetadataCodec::kMaxZoomRatioX100;
+    }
     const float zf = static_cast<float>(z100) / 100.0f;
     const uint8_t antibanding = (meta.antibanding_mode <= 3u) ? meta.antibanding_mode : 3u;
     const int32_t tof_abnormal = (meta.tof_available != 0u) ? 0 : 1;
@@ -237,10 +242,8 @@ void build_zoom_result_blob(
     add_u8(entries, OHOS_CONTROL_CAPTURE_MIRROR, &capture_mirror_off, 1);
     add_u8(entries, OHOS_CONTROL_AUTO_VIDEO_FRAME_RATE, &auto_fps_off, 1);
     add_u8(entries, OHOS_CONTROL_VIDEO_STABILIZATION_MODE, &stab_mode, 1);
-    const uint8_t applied_style = meta.applied_hald8_color_style;
-    add_u8(entries, OHOS_STATUS_COLOR_STYLE_APPLIED, &applied_style, 1);
-    const uint8_t hdr_vivid_on = meta.hdr_vivid_p010 ? 1u : 0u;
-    add_u8(entries, OHOS_CONTROL_HDR_VIVID_MODE, &hdr_vivid_on, 1);
+    /* Verified .115 libmetadata.z.so schema: do NOT emit 0x1002000d as FLOAT (official BYTE focusRangeTypes),
+     * 0x50000005 as BYTE (official FLOAT colorStyleSetting), or 0x30010004 (out of 0x30010000..0x30010003 bounds). */
     (void)OhosMetadataCodec::EncodeEntries(entries, out);
 }
 
@@ -263,25 +266,45 @@ size_t OhosMetadataCodec::ElementSize(uint32_t data_type)
 bool OhosMetadataCodec::EncodeEntries(const std::vector<MetaEntry> &entries, std::vector<uint8_t> &out)
 {
     out.clear();
-    if (entries.size() > 1000u) {
+    if (entries.size() > kMaxMetadataItemCount) {
         return false;
     }
     uint32_t data_bytes = 0u;
+    size_t wire_bytes = 12u;
     for (size_t i = 0; i < entries.size(); ++i) {
         size_t esz = ElementSize(entries[i].data_type);
-        if (esz == 0u || entries[i].count >= 65536u || entries[i].raw.size() != entries[i].count * esz) {
+        /* Enforce `.115` `libmetadata.z.so` `ConvertVecToMetadata` @ 0x14d88 per-tag `count <= 48000` (0xbb80) */
+        if (esz == 0u || entries[i].count > kMaxMetadataPerTagCount ||
+            entries[i].raw.size() != entries[i].count * esz) {
             return false;
         }
-        uint32_t aligned = static_cast<uint32_t>((entries[i].raw.size() + 7u) & ~7u);
+        uint32_t aligned = (entries[i].raw.size() > 4u)
+            ? static_cast<uint32_t>((entries[i].raw.size() + 7u) & ~7u)
+            : 0u;
+        if (aligned > kMaxMetadataDataCapacity - data_bytes) {
+            return false;
+        }
         data_bytes += aligned;
+        wire_bytes += 16u + entries[i].raw.size();
     }
     uint32_t item_count = static_cast<uint32_t>(entries.size());
-    uint32_t item_cap = item_count + 256u;
-    uint32_t data_cap = data_bytes + 65536u;
-    if (item_cap > 10000u || data_cap > 2000000u) {
-        return false;
+    /* Reserve generous in-memory headroom (512 items + 128 KB data, strictly <= 1,000,000 B `.115` cap)
+     * so `camera_service::SetSwitchCameraInfo` / `UpdateCameraAbility` `AddCameraMetadataItem` never
+     * overflows or truncates tail tags such as `OHOS_ABILITY_ZOOM_BEZIER_CURVE_POINT` (0x1005000C). */
+    uint32_t item_cap = item_count + 512u;
+    if (item_cap > kMaxMetadataItemCapacity) {
+        item_cap = kMaxMetadataItemCapacity;
+    }
+    uint32_t data_cap = (data_bytes + 131072u + 7u) & ~7u;
+    if (data_cap > kMaxMetadataDataCapacity) {
+        if (data_bytes + 4096u <= kMaxMetadataDataCapacity) {
+            data_cap = kMaxMetadataDataCapacity;
+        } else {
+            return false;
+        }
     }
 
+    out.reserve(wire_bytes);
     push_u32(out, item_count);
     push_u32(out, item_cap);
     push_u32(out, data_cap);
@@ -312,7 +335,9 @@ bool OhosMetadataCodec::DecodeEntries(const std::vector<uint8_t> &blob, std::vec
         !read_u32(blob.data(), blob.size(), off, data_cap)) {
         return false;
     }
-    if (item_count > 1000u || item_cap > 10000u || data_cap > 2000000u) {
+    if (item_count > kMaxMetadataItemCount ||
+        item_cap > kMaxMetadataItemCapacity ||
+        data_cap > kMaxMetadataDataCapacity) {
         return false;
     }
 
@@ -326,12 +351,12 @@ bool OhosMetadataCodec::DecodeEntries(const std::vector<uint8_t> &blob, std::vec
             return false;
         }
         size_t esz = ElementSize(dtype);
-        if (esz == 0u || cnt >= 65536u) {
+        if (esz == 0u || cnt > kMaxMetadataPerTagCount) {
             out.clear();
             return false;
         }
         size_t bytes = static_cast<size_t>(cnt) * esz;
-        if (off + bytes > blob.size()) {
+        if (bytes > blob.size() - off) {
             out.clear();
             return false;
         }
@@ -359,6 +384,7 @@ const MetaEntry *OhosMetadataCodec::FindEntry(const std::vector<MetaEntry> &entr
 void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &desc, std::vector<uint8_t> &out)
 {
     std::vector<MetaEntry> entries;
+    entries.reserve(128u);
 
     /* OHOS meta position (metaToFwCameraPosition_ @ 0xdbcb4):
      *   0 = FRONT (-> FW CAMERA_POSITION_FRONT = 2)
@@ -376,15 +402,13 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     int32_t eq_focal_mm = 24;
     float phys_size[2] = {7.3f, 5.5f};
     float zoom_range[2] = {1.0f, 10.0f};
-    float phys_aperture = 1.44f;
     if (desc.sensor_id == 0u) {
         cam_type = OHOS_META_CAMERA_TYPE_UNSPECIFIED; /* -> FW 0 (DEFAULT, logical triple-cam) */
         eq_focal_mm = 24;
         phys_size[0] = 7.3f;
         phys_size[1] = 5.5f;
         zoom_range[0] = 0.5f;
-        zoom_range[1] = 30.0f;
-        phys_aperture = 1.44f;
+        zoom_range[1] = OhosMetadataCodec::kMaxZoomRatio; /* 120.0x logical SAT zoom */
     } else if (desc.sensor_id == 4u) {
         cam_type = OHOS_META_CAMERA_TYPE_WIDE_ANGLE; /* -> FW 1 (WIDE_ANGLE physical) */
         eq_focal_mm = 24;
@@ -392,7 +416,6 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         phys_size[1] = 5.5f;
         zoom_range[0] = 1.0f;
         zoom_range[1] = 10.0f;
-        phys_aperture = 1.44f;
     } else if (desc.sensor_id == 5u) {
         /* W42-CAM: Front physical WIDE_ANGLE alias (device/5 -> ov32b) required by `.115`
          * `CameraManagerNapi::GetCameraDevices(FRONT, [WIDE_ANGLE, ...], BUILT_IN)` (@ 0xe3678) */
@@ -402,7 +425,6 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         phys_size[1] = 3.5f;
         zoom_range[0] = 1.0f;
         zoom_range[1] = 2.0f;
-        phys_aperture = 2.00f;
     } else if (desc.sensor_id == 1u || desc.facing == DIJUN_CAM_FACING_FRONT) {
         cam_type = OHOS_META_CAMERA_TYPE_UNSPECIFIED; /* -> FW 0 (DEFAULT) */
         eq_focal_mm = 26;
@@ -410,7 +432,6 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         phys_size[1] = 3.5f;
         zoom_range[0] = 1.0f;
         zoom_range[1] = 2.0f;
-        phys_aperture = 2.00f;
     } else if (desc.sensor_id == 2u) {
         cam_type = OHOS_META_CAMERA_TYPE_ULTRA_WIDE; /* -> FW 2 (ULTRA_WIDE) */
         eq_focal_mm = 14;
@@ -418,15 +439,13 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         phys_size[1] = 4.2f;
         zoom_range[0] = 0.5f;
         zoom_range[1] = 2.0f;
-        phys_aperture = 2.20f;
     } else if (desc.sensor_id == 3u) {
         cam_type = OHOS_META_CAMERA_TYPE_TELEPHOTO; /* -> FW 3 (TELEPHOTO 5x periscope) */
         eq_focal_mm = 120;
         phys_size[0] = 5.8f;
         phys_size[1] = 4.3f;
         zoom_range[0] = 1.0f;
-        zoom_range[1] = 30.0f;
-        phys_aperture = 2.50f;
+        zoom_range[1] = 24.0f; /* 5x optical * 24x = 120.0x global zoom */
     }
 
     const uint8_t conn_type = 0u; /* built-in */
@@ -434,7 +453,7 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     const uint8_t flash_adjust = (flash != 0u) ? 1u : 0u;
     const uint8_t is_retractable = 1u; /* Tag 0x00000007 = OHOS_ABILITY_PRELAUNCH_AVAILABLE (1=supported) */
     const uint8_t foldscreen_type = 0u;
-    const uint8_t variable_orientation = 0u;
+    const int32_t variable_orientation = 0;
     /* W38-R4: All 20 `.115` `g_metaToFwSupportedMode_` (@ 0xdbb6c) OperationModes -> SceneModes 0..19 */
     const uint8_t modes[] = {
         0u, 1u, 2u, 3u, 4u, 6u, 8u, 9u, 11u, 12u,
@@ -454,7 +473,7 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
      * Rear sensors (cam=0/2/3/4) expose 8K@[24,30], 4K60 stabilized video, 10-bit P010 HDR Vivid, and Bayer DNG. */
     const bool is_front = (desc.sensor_id == 1u || desc.sensor_id == 5u || desc.facing == DIJUN_CAM_FACING_FRONT);
     const int32_t fps_ranges_rear[] = {15, 30, 24, 24, 30, 30, 15, 60, 60, 60, 120, 120, 240, 240};
-    const int32_t fps_ranges_front[] = {15, 30, 30, 30, 15, 60, 30, 60, 60, 60};
+    const int32_t fps_ranges_front[] = {15, 30, 30, 30, 15, 60, 30, 60, 60, 60, 120, 120};
     const int32_t *fps_ranges_ptr = is_front ? fps_ranges_front : fps_ranges_rear;
     const size_t fps_ranges_cnt = is_front
         ? (sizeof(fps_ranges_front) / sizeof(fps_ranges_front[0]))
@@ -496,8 +515,9 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         : (sizeof(kVideoResRear) / sizeof(kVideoResRear[0]));
     const ResPair kPhotoResRear[] = {
         {8192, 6144}, {8192, 3072}, {4160, 3120}, {4096, 3072}, {aw, ah},
-        {4160, 1928}, {4096, 2304}, {4096, 1888}, {4080, 3072}, {3264, 2448},
-        {3072, 3072}, {1920, 1080}, {1440, 1080}, {640, 480},
+        {4160, 1928}, {4096, 2304}, {4096, 1888}, {4080, 3072}, {3840, 2160},
+        {3264, 2448}, {3072, 3072}, {2336, 1080}, {1920, 1080}, {1440, 1080},
+        {1280, 720},  {640, 480},
     };
     const ResPair kRawResRear[] = {
         {8192, 6144}, {4096, 3072}, {aw, ah}, {4160, 1928}, {3072, 3072},
@@ -531,14 +551,35 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     for (size_t pi = 0u; pi < photo_res_cnt; ++pi) {
         append_stream_cfg_unique(stream_cfgs, OHOS_META_CAMERA_FORMAT_JPEG, photo_res_ptr[pi].w, photo_res_ptr[pi].h);
     }
+    if (!is_front && (desc.sensor_id == 0u || desc.sensor_id == 2u)) {
+        append_stream_cfg_unique(stream_cfgs, OHOS_META_CAMERA_FORMAT_JPEG, 8160, 6144);
+    }
     if (!is_front) {
         for (const auto &rr : kRawResRear) {
             append_stream_cfg_unique(stream_cfgs, OHOS_META_CAMERA_FORMAT_DNG, rr.w, rr.h);
         }
+        if (desc.sensor_id == 0u || desc.sensor_id == 2u) {
+            append_stream_cfg_unique(stream_cfgs, OHOS_META_CAMERA_FORMAT_DNG, 8160, 6144);
+        }
     }
 
+    /* MOD05 Closure Zero-Downgrade Mirror Builder (`< 58,000 B` & `count <= 48,000`):
+     *   Emits BOTH `0x30000002` (`streamExtendConfigurations`, 3-level `-1` sentinels) AND
+     *   `0x2000003e` (`availableProfileLevel`, 4-level `-1` sentinels with `specId=0`) from the exact
+     *   same per-mode profile table so `.115` `isSupportSpecSearch_` (`CaptureSession+0x7c8`) becomes 1
+     *   (fixing `NightSession::GetSupportedNightSubModeTypes` `{143} spec search not support` ->
+     *   `Operation not allowed`) while preserving 100% legacy compatibility and zero mode regressions.
+     *   Sentinel contract verified from `.115` `libcamera_framework.z.so`:
+     *     - `GetModeInfo`   (0x15d914): 4x `-1` ends mode; calls `GetSpecInfo(modeStart+1, i+2)`
+     *     - `GetSpecInfo`   (0x15da14): 3x `-1` ends spec; calls `GetStreamInfo(specStart+1, j-1)`
+     *     - `GetStreamInfo` (0x15de40): 2x `-1` ends stream; calls `GetDetailInfo(streamStart+1, k-1)`
+     *     - `GetDetailInfo` (0x15e294): 1x `-1` ends detail; ALWAYS >=6 payload ints (prevents `abort()`)
+     *   Also fixes rear `SLOW_MOTION(6)` missing `3840x2160@[30,60]` / `2336x1080@[30,60]` / `2400x1080@[30,60]`
+     *   and `TIME-LAPSE(19)` JPEG snapshot sizes (`3840x2160`, `2336x1080`, `1280x720`). */
     std::vector<int32_t> extend_cfgs;
-    extend_cfgs.reserve(42000u);
+    extend_cfgs.reserve(6400u);
+    std::vector<int32_t> profile_levels;
+    profile_levels.reserve(6464u);
     auto append_ext_unique = [](std::vector<int32_t> &vec, size_t block_start,
                                 int32_t fmt, int32_t w, int32_t h,
                                 int32_t min_fps, int32_t max_fps) {
@@ -560,102 +601,333 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         int32_t min_fps;
         int32_t max_fps;
     };
-    const FpsPair kVideoFpsRear[] = {
+    const FpsPair kVideoFpsRearCore[] = {
         {15, 30}, {24, 24}, {30, 30}, {15, 60}, {60, 60},
+    };
+    const FpsPair kVideoFpsRearStd[] = {
+        {15, 60}, {30, 30}, {60, 60},
+    };
+    const FpsPair kVideoFps30Only[] = {
+        {15, 30}, {30, 30},
+    };
+    const FpsPair kVideoFpsCinema[] = {
+        {24, 24}, {30, 30},
+    };
+    const FpsPair kVideoFpsNv12Compat[] = {
+        {30, 30}, {60, 60},
     };
     const FpsPair kVideoFps8kRear[] = {
         {24, 24}, {30, 30},
     };
-    const FpsPair kVideoFpsSlowMo[] = {
-        {30, 30}, {60, 60}, {120, 120}, {240, 240},
+    const FpsPair kVideoFpsSlowMoStd[] = {
+        {15, 30}, {30, 30}, {30, 60}, {60, 60},
     };
-    const FpsPair kVideoFpsFront[] = {
-        {15, 30}, {30, 30}, {15, 60}, {30, 60}, {60, 60},
+    const FpsPair kVideoFpsSlowMoRearHfr[] = {
+        {30, 30}, {60, 60}, {120, 120}, {120, 240}, {240, 240},
     };
-    const FpsPair *vid_fps_ptr = is_front ? kVideoFpsFront : kVideoFpsRear;
-    const size_t vid_fps_cnt = is_front
-        ? (sizeof(kVideoFpsFront) / sizeof(kVideoFpsFront[0]))
-        : (sizeof(kVideoFpsRear) / sizeof(kVideoFpsRear[0]));
-    const int32_t kStreamFmts[] = {
-        OHOS_META_CAMERA_FORMAT_YCRCB_420_SP,
-        OHOS_META_CAMERA_FORMAT_YCBCR_420_SP,
+    const FpsPair kVideoFpsSlowMoFrontHfr[] = {
+        {15, 30}, {30, 30}, {30, 60}, {60, 60}, {120, 120},
+    };
+    const FpsPair kVideoFpsFrontStd[] = {
+        {15, 30}, {30, 30}, {30, 60}, {60, 60},
+    };
+    const ResPair kPreviewNv12CompatRes[] = {
+        {2400, 1080}, {2336, 1080}, {1920, 1080}, {1440, 1080}, {1280, 720},
+    };
+    const ResPair kVideoPreviewP010Res[] = {
+        {2336, 1080}, {1920, 1080}, {1280, 720},
+    };
+    const ResPair kVideoResCore[] = {
+        {7680, 4320}, {3840, 2160}, {2336, 1080}, {1920, 1080}, {1280, 720},
+    };
+    const ResPair kVideoResSlowMoRear[] = {
+        {3840, 2160}, {2400, 1080}, {2336, 1080}, {1920, 1080}, {1280, 720}, {640, 480},
+    };
+    const ResPair kVideoResSlowMoFront[] = {
+        {3840, 2160}, {2336, 1080}, {1920, 1080}, {1280, 720},
+    };
+    const ResPair kPhotoResRearStd[] = {
+        {4096, 3072}, {aw, ah}, {4160, 1928}, {3072, 3072}, {1920, 1080},
+    };
+    const ResPair kPhotoResRearVidSnap[] = {
+        {4096, 2304}, {4160, 1928}, {4096, 1888}, {3840, 2160}, {3072, 3072},
+        {2336, 1080}, {1920, 1080}, {1280, 720},
+    };
+    const ResPair kPhotoResFrontStd[] = {
+        {3264, 2448}, {2448, 2448}, {4160, 1928}, {aw, ah}, {1920, 1080}, {1440, 1080}, {640, 480},
+    };
+    const ResPair kPhotoResFrontVidSnap[] = {
+        {4576, 2576}, {4592, 2128}, {3440, 3440}, {3840, 2160}, {2336, 1080},
+        {1920, 1080}, {1280, 720},
     };
     const int32_t kP010Fmts[] = {
         OHOS_META_CAMERA_FORMAT_YCBCR_P010,
         OHOS_META_CAMERA_FORMAT_YCRCB_P010,
     };
 
-    for (int32_t mode_val = 0; mode_val <= kMaxModeId; ++mode_val) {
-        extend_cfgs.push_back(mode_val);
+    for (size_t mi = 0u; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
+        const int32_t mode_val = static_cast<int32_t>(modes[mi]);
+        const bool is_core_mode =
+            (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NORMAL) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CAPTURE) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO));
+        const bool mode_has_video =
+            (is_core_mode ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PORTRAIT) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO_MACRO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_TIMELAPSE_PHOTO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_APERTURE_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CINEMA_VIDEO));
+        const bool mode_has_hdr_p010 =
+            (!is_front) &&
+            (is_core_mode ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO_MACRO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_TIMELAPSE_PHOTO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_APERTURE_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CINEMA_VIDEO));
+        const bool mode_has_8k =
+            (!is_front) && (desc.sensor_id != 2u) &&
+            (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NORMAL) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_VIDEO));
+        const bool mode_has_dng =
+            (!is_front) &&
+            (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NORMAL) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CAPTURE) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_PHOTO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_HIGH_RES_PHOTO));
+        const bool mode_has_high_res_photo =
+            (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NORMAL) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CAPTURE) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_PHOTO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_HIGH_RES_PHOTO));
+        const bool mode_has_stitch_photo =
+            (!is_front) &&
+            (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NORMAL) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CAPTURE) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PANORAMA_PHOTO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_STITCHING_PHOTO));
+        const bool mode_has_vidsnap_photo =
+            (is_core_mode ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_TIMELAPSE_PHOTO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO_MACRO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_APERTURE_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_CINEMA_VIDEO) ||
+             mode_val == static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION));
 
-        extend_cfgs.push_back(0); /* OutputCapStreamType::PREVIEW */
-        size_t blk = extend_cfgs.size();
+        std::vector<int32_t> mode_streams;
+        mode_streams.reserve(384u);
+
+        mode_streams.push_back(0); /* OutputCapStreamType::PREVIEW */
+        size_t blk = mode_streams.size();
         for (const auto &r : kPreviewRes) {
-            for (int32_t fmt : kStreamFmts) {
-                for (size_t fpi = 0u; fpi < vid_fps_cnt; ++fpi) {
-                    append_ext_unique(extend_cfgs, blk, fmt, r.w, r.h,
-                                      vid_fps_ptr[fpi].min_fps, vid_fps_ptr[fpi].max_fps);
-                }
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, r.w, r.h, 15, 30);
+        }
+        if (mode_val == static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION)) {
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080, 60, 60);
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080, 120, 120);
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720, 60, 60);
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720, 120, 120);
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 2336, 1080, 60, 60);
+            if (!is_front) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080, 240, 240);
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720, 240, 240);
             }
-            if (!is_front && r.w <= 3840 &&
-                mode_val != 6 /* OpMode SLOW_MO */ && mode_val != 7 /* SceneMode SLOW_MO */) {
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCBCR_420_SP, 1920, 1080, 15, 30);
+            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCBCR_420_SP, 1280, 720, 15, 30);
+        } else if (is_core_mode) {
+            for (const auto &r : kPreviewNv12CompatRes) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCBCR_420_SP, r.w, r.h, 15, 30);
+            }
+        }
+        if (mode_has_hdr_p010) {
+            for (const auto &r : kVideoPreviewP010Res) {
                 for (int32_t pfmt : kP010Fmts) {
-                    for (size_t fpi = 0u; fpi < vid_fps_cnt; ++fpi) {
-                        append_ext_unique(extend_cfgs, blk, pfmt, r.w, r.h,
-                                          vid_fps_ptr[fpi].min_fps, vid_fps_ptr[fpi].max_fps);
-                    }
+                    append_ext_unique(mode_streams, blk, pfmt, r.w, r.h, 15, 30);
                 }
             }
         }
-        extend_cfgs.push_back(-1);
+        mode_streams.push_back(-1); /* end of PREVIEW (2x -1 with last detail) */
 
-        extend_cfgs.push_back(1); /* OutputCapStreamType::VIDEO_STREAM */
-        blk = extend_cfgs.size();
-        for (size_t vi = 0u; vi < vid_res_cnt; ++vi) {
-            const bool is_8k_res = (!is_front && vid_res_ptr[vi].w >= 7680);
-            const FpsPair *cur_fps_ptr = is_8k_res ? kVideoFps8kRear : vid_fps_ptr;
-            const size_t cur_fps_cnt = is_8k_res
-                ? (sizeof(kVideoFps8kRear) / sizeof(kVideoFps8kRear[0]))
-                : vid_fps_cnt;
-            for (int32_t fmt : kStreamFmts) {
-                for (size_t fpi = 0u; fpi < cur_fps_cnt; ++fpi) {
-                    append_ext_unique(extend_cfgs, blk, fmt, vid_res_ptr[vi].w, vid_res_ptr[vi].h,
-                                      cur_fps_ptr[fpi].min_fps, cur_fps_ptr[fpi].max_fps);
+        if (mode_has_video) {
+            mode_streams.push_back(1); /* OutputCapStreamType::VIDEO_STREAM */
+            blk = mode_streams.size();
+            if (mode_val == static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION)) {
+                if (!is_front) {
+                    for (const auto &r : kVideoResSlowMoRear) {
+                        for (const auto &sfp : kVideoFpsSlowMoStd) {
+                            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP,
+                                              r.w, r.h, sfp.min_fps, sfp.max_fps);
+                        }
+                        if (r.w <= 1920 && r.h <= 1080 && r.w >= 1280) {
+                            for (const auto &hfp : kVideoFpsSlowMoRearHfr) {
+                                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP,
+                                                  r.w, r.h, hfp.min_fps, hfp.max_fps);
+                                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCBCR_420_SP,
+                                                  r.w, r.h, hfp.min_fps, hfp.max_fps);
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto &r : kVideoResSlowMoFront) {
+                        if (r.w <= 1920 && r.h <= 1080) {
+                            for (const auto &hfp : kVideoFpsSlowMoFrontHfr) {
+                                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP,
+                                                  r.w, r.h, hfp.min_fps, hfp.max_fps);
+                            }
+                            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCBCR_420_SP,
+                                              r.w, r.h, 120, 120);
+                        } else {
+                            for (const auto &sfp : kVideoFpsSlowMoStd) {
+                                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP,
+                                                  r.w, r.h, sfp.min_fps, sfp.max_fps);
+                            }
+                        }
+                    }
                 }
-                if (!is_front && !is_8k_res &&
-                    (mode_val == 6 /* OpMode SLOW_MO */ || mode_val == 7 /* SceneMode SLOW_MO */) &&
-                    vid_res_ptr[vi].w <= 1920) {
-                    for (const auto &sfp : kVideoFpsSlowMo) {
-                        append_ext_unique(extend_cfgs, blk, fmt, vid_res_ptr[vi].w, vid_res_ptr[vi].h,
-                                          sfp.min_fps, sfp.max_fps);
+            } else {
+                const bool is_30_only =
+                    (mode_val == static_cast<int32_t>(OHOS_OP_MODE_TIMELAPSE_PHOTO) ||
+                     mode_val == static_cast<int32_t>(OHOS_OP_MODE_APERTURE_VIDEO) ||
+                     mode_val == static_cast<int32_t>(OHOS_OP_MODE_PORTRAIT));
+                const bool is_cinema = (mode_val == static_cast<int32_t>(OHOS_OP_MODE_CINEMA_VIDEO));
+                const bool is_primary_vid =
+                    (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NORMAL) ||
+                     mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO));
+                const FpsPair *cur_fps_ptr = nullptr;
+                size_t cur_fps_cnt = 0u;
+                if (is_30_only) {
+                    cur_fps_ptr = kVideoFps30Only;
+                    cur_fps_cnt = sizeof(kVideoFps30Only) / sizeof(kVideoFps30Only[0]);
+                } else if (is_cinema) {
+                    cur_fps_ptr = kVideoFpsCinema;
+                    cur_fps_cnt = sizeof(kVideoFpsCinema) / sizeof(kVideoFpsCinema[0]);
+                } else if (is_front) {
+                    cur_fps_ptr = kVideoFpsFrontStd;
+                    cur_fps_cnt = sizeof(kVideoFpsFrontStd) / sizeof(kVideoFpsFrontStd[0]);
+                } else if (is_primary_vid) {
+                    cur_fps_ptr = kVideoFpsRearCore;
+                    cur_fps_cnt = sizeof(kVideoFpsRearCore) / sizeof(kVideoFpsRearCore[0]);
+                } else {
+                    cur_fps_ptr = kVideoFpsRearStd;
+                    cur_fps_cnt = sizeof(kVideoFpsRearStd) / sizeof(kVideoFpsRearStd[0]);
+                }
+                for (const auto &vr : kVideoResCore) {
+                    const bool is_8k_res = (vr.w >= 7680);
+                    if (is_8k_res && !mode_has_8k) {
+                        continue;
+                    }
+                    const FpsPair *rfps = is_8k_res ? kVideoFps8kRear : cur_fps_ptr;
+                    const size_t rcnt = is_8k_res
+                        ? (sizeof(kVideoFps8kRear) / sizeof(kVideoFps8kRear[0]))
+                        : cur_fps_cnt;
+                    for (size_t fpi = 0u; fpi < rcnt; ++fpi) {
+                        append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP,
+                                          vr.w, vr.h, rfps[fpi].min_fps, rfps[fpi].max_fps);
+                    }
+                    if (is_primary_vid) {
+                        const FpsPair *nv12_fps = is_8k_res ? kVideoFps8kRear : kVideoFpsNv12Compat;
+                        const size_t nv12_cnt = is_8k_res
+                            ? (sizeof(kVideoFps8kRear) / sizeof(kVideoFps8kRear[0]))
+                            : (sizeof(kVideoFpsNv12Compat) / sizeof(kVideoFpsNv12Compat[0]));
+                        for (size_t fpi = 0u; fpi < nv12_cnt; ++fpi) {
+                            append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCBCR_420_SP,
+                                              vr.w, vr.h, nv12_fps[fpi].min_fps, nv12_fps[fpi].max_fps);
+                        }
+                    }
+                    if (mode_has_hdr_p010 && !is_8k_res) {
+                        const FpsPair *pfps = (is_30_only || is_cinema) ? cur_fps_ptr : kVideoFpsRearStd;
+                        const size_t pcnt = (is_30_only || is_cinema)
+                            ? cur_fps_cnt
+                            : (sizeof(kVideoFpsRearStd) / sizeof(kVideoFpsRearStd[0]));
+                        for (int32_t pfmt : kP010Fmts) {
+                            for (size_t fpi = 0u; fpi < pcnt; ++fpi) {
+                                append_ext_unique(mode_streams, blk, pfmt,
+                                                  vr.w, vr.h, pfps[fpi].min_fps, pfps[fpi].max_fps);
+                            }
+                            if (is_primary_vid) {
+                                append_ext_unique(mode_streams, blk, pfmt, vr.w, vr.h, 24, 24);
+                                if (mode_val == static_cast<int32_t>(OHOS_OP_MODE_VIDEO)) {
+                                    append_ext_unique(mode_streams, blk, pfmt, vr.w, vr.h, 15, 30);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (is_primary_vid) {
+                    const ResPair kExtraVidRes[] = {{2400, 1080}, {640, 480}};
+                    for (const auto &er : kExtraVidRes) {
+                        append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, er.w, er.h, 15, 30);
+                        append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, er.w, er.h, 30, 30);
+                        append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, er.w, er.h, 60, 60);
                     }
                 }
             }
-            if (!is_front && !is_8k_res && vid_res_ptr[vi].w <= 3840) {
-                for (int32_t pfmt : kP010Fmts) {
-                    for (size_t fpi = 0u; fpi < cur_fps_cnt; ++fpi) {
-                        append_ext_unique(extend_cfgs, blk, pfmt, vid_res_ptr[vi].w, vid_res_ptr[vi].h,
-                                          cur_fps_ptr[fpi].min_fps, cur_fps_ptr[fpi].max_fps);
-                    }
-                }
-            }
+            mode_streams.push_back(-1); /* end of VIDEO_STREAM (2x -1 with last detail) */
         }
-        extend_cfgs.push_back(-1);
 
-        extend_cfgs.push_back(2); /* OutputCapStreamType::STILL_CAPTURE */
-        blk = extend_cfgs.size();
-        for (size_t pi = 0u; pi < photo_res_cnt; ++pi) {
-            append_ext_unique(extend_cfgs, blk, OHOS_META_CAMERA_FORMAT_JPEG,
-                              photo_res_ptr[pi].w, photo_res_ptr[pi].h, 0, 0);
-        }
+        mode_streams.push_back(2); /* OutputCapStreamType::STILL_CAPTURE */
+        blk = mode_streams.size();
         if (!is_front) {
-            for (const auto &rr : kRawResRear) {
-                append_ext_unique(extend_cfgs, blk, OHOS_META_CAMERA_FORMAT_DNG, rr.w, rr.h, 0, 0);
+            for (const auto &pr : kPhotoResRearStd) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, pr.w, pr.h, 0, 0);
+            }
+            if (is_core_mode) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, 1440, 1080, 0, 0);
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, 640, 480, 0, 0);
+            }
+            if (mode_has_vidsnap_photo) {
+                for (const auto &pr : kPhotoResRearVidSnap) {
+                    append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, pr.w, pr.h, 0, 0);
+                }
+            }
+            if (mode_has_high_res_photo) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, 8192, 6144, 0, 0);
+                if (desc.sensor_id == 0u || desc.sensor_id == 2u) {
+                    append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, 8160, 6144, 0, 0);
+                }
+            }
+            if (mode_has_stitch_photo) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, 8192, 3072, 0, 0);
+            }
+            if (mode_has_dng) {
+                for (const auto &rr : kRawResRear) {
+                    append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_DNG, rr.w, rr.h, 0, 0);
+                }
+                if (desc.sensor_id == 0u || desc.sensor_id == 2u) {
+                    append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_DNG, 8160, 6144, 0, 0);
+                }
+            }
+        } else {
+            for (const auto &pr : kPhotoResFrontStd) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, pr.w, pr.h, 0, 0);
+            }
+            if (mode_has_vidsnap_photo) {
+                for (const auto &pr : kPhotoResFrontVidSnap) {
+                    append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, pr.w, pr.h, 0, 0);
+                }
+            }
+            if (mode_has_high_res_photo) {
+                append_ext_unique(mode_streams, blk, OHOS_META_CAMERA_FORMAT_JPEG, 6528, 4896, 0, 0);
             }
         }
+        mode_streams.push_back(-1); /* end of STILL_CAPTURE (2x -1 with last detail) */
+
+        /* Mirror into 0x30000002 (3-level: mode, streams..., -1) -> ends with 3x -1 */
+        extend_cfgs.push_back(mode_val);
+        extend_cfgs.insert(extend_cfgs.end(), mode_streams.begin(), mode_streams.end());
         extend_cfgs.push_back(-1);
 
-        extend_cfgs.push_back(-1); /* end of mode */
+        /* Mirror into 0x2000003e (4-level: mode, specId=0, streams..., -1, -1) -> ends with 4x -1 */
+        profile_levels.push_back(mode_val);
+        profile_levels.push_back(0); /* specId = 0 */
+        profile_levels.insert(profile_levels.end(), mode_streams.begin(), mode_streams.end());
+        profile_levels.push_back(-1); /* end of spec (3x -1) */
+        profile_levels.push_back(-1); /* end of mode (4x -1) */
     }
 
     std::vector<int32_t> photo_formats;
@@ -682,28 +954,36 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     const int32_t min_z100 = static_cast<int32_t>(zoom_range[0] * 100.0f + 0.5f);
     const int32_t max_z100 = static_cast<int32_t>(zoom_range[1] * 100.0f + 0.5f);
     std::vector<int32_t> scene_zoom_cap;
-    scene_zoom_cap.reserve((kMaxModeId + 1) * 3u);
+    scene_zoom_cap.reserve((kMaxModeId + 1) * 6u);
     std::vector<int32_t> equiv_focus_pairs;
     equiv_focus_pairs.reserve((kMaxModeId + 1) * 2u);
     std::vector<int32_t> typical_zoom_pts;
     typical_zoom_pts.reserve((kMaxModeId + 1) * 14u);
     std::vector<int32_t> color_spaces;
-    color_spaces.reserve((kMaxModeId + 1) * 9u);
+    color_spaces.reserve((kMaxModeId + 1) * 11u);
 
     const uint8_t flash_modes_full[] = {0u, 1u, 2u, 3u};
     const uint8_t flash_modes_close[] = {0u};
     const uint8_t *flash_modes_ptr = (flash != 0u) ? flash_modes_full : flash_modes_close;
     const size_t flash_modes_cnt = (flash != 0u) ? sizeof(flash_modes_full) : sizeof(flash_modes_close);
     std::vector<int32_t> scene_flash_modes;
-    scene_flash_modes.reserve((kMaxModeId + 1) * 6u);
+    scene_flash_modes.reserve((kMaxModeId + 1) * 8u);
     std::vector<int32_t> scene_macro_cap;
-    scene_macro_cap.reserve((kMaxModeId + 1) * 3u);
+    scene_macro_cap.reserve((kMaxModeId + 1) * 5u);
+    std::vector<int32_t> scene_color_styles;
+    scene_color_styles.reserve((kMaxModeId + 1) * 8u);
     const int32_t rear_macro_sup = (!is_front && (desc.sensor_id == 0u || desc.sensor_id == 2u)) ? 1 : 0;
 
+    /* With 0x2000003e (availableProfileLevel) enabled, `.115` `CameraAbilityParseUtil::GetAbilityInfo`
+     * (0x15f800..0x15fc98) requires EVERY spec-search ability tag to follow:
+     *   `[modeId, specId=0, val0, val1, ..., -1, -1]` (NEVER an empty spec, which triggers `abort()`). */
     for (int32_t mode_val = 0; mode_val <= kMaxModeId; ++mode_val) {
         scene_zoom_cap.push_back(mode_val);
+        scene_zoom_cap.push_back(0); /* specId = 0 */
         scene_zoom_cap.push_back(min_z100);
         scene_zoom_cap.push_back(max_z100);
+        scene_zoom_cap.push_back(-1);
+        scene_zoom_cap.push_back(-1);
 
         equiv_focus_pairs.push_back(mode_val);
         equiv_focus_pairs.push_back(eq_focal_mm);
@@ -746,6 +1026,7 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
 
         /* Complete SDR/Video/HDR Vivid ColorSpaces incl. BT709_LIMIT (4260097 -> FW 15) & BT2020_HLG_LIMIT (4457732 -> FW 16) */
         color_spaces.push_back(mode_val);
+        color_spaces.push_back(0); /* specId = 0 */
         color_spaces.push_back(OHOS_META_COLOR_SPACE_SRGB);
         color_spaces.push_back(OHOS_META_COLOR_SPACE_DISPLAY_P3);
         color_spaces.push_back(OHOS_META_COLOR_SPACE_BT709);
@@ -759,14 +1040,28 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
         color_spaces.push_back(-1);
 
         scene_flash_modes.push_back(mode_val);
+        scene_flash_modes.push_back(0); /* specId = 0 */
         for (size_t fi = 0; fi < flash_modes_cnt; ++fi) {
             scene_flash_modes.push_back(static_cast<int32_t>(flash_modes_ptr[fi]));
         }
         scene_flash_modes.push_back(-1);
+        scene_flash_modes.push_back(-1);
 
         scene_macro_cap.push_back(mode_val);
+        scene_macro_cap.push_back(0); /* specId = 0 */
         scene_macro_cap.push_back(rear_macro_sup);
         scene_macro_cap.push_back(-1);
+        scene_macro_cap.push_back(-1);
+
+        /* 0x50000001 sceneXmageSupportMode: preserves Hald8Color/XMAGE 4-style colorEffects when isSupportSpecSearch_==1 */
+        scene_color_styles.push_back(mode_val);
+        scene_color_styles.push_back(0); /* specId = 0 */
+        scene_color_styles.push_back(0);
+        scene_color_styles.push_back(1);
+        scene_color_styles.push_back(2);
+        scene_color_styles.push_back(3);
+        scene_color_styles.push_back(-1);
+        scene_color_styles.push_back(-1);
     }
 
     const uint8_t light_status_supported = 1u;
@@ -777,7 +1072,7 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     };
     const int32_t lcd_flash_unsupported = 0;
     const uint8_t color_style_supported = 1u;
-    const uint8_t hald8_color_color_styles[4] = {0u, 1u, 2u, 3u};
+    const int32_t hald8_color_color_styles[4] = {0, 1, 2, 3};
     const uint8_t quick_thumbnail_available = 1u;
     const uint8_t is_camera_public = 1u;
     const uint8_t focus_modes[] = {0u, 1u, 2u, 3u};
@@ -791,7 +1086,6 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     /* Pro / Aperture / Night static capability ladders */
     const int32_t sens_range[2] = {50, 12800};
     const int32_t iso_ladder[] = {0, 50, 100, 200, 400, 800, 1600, 3200, 6400, 12800};
-    const int64_t exp_ns_range[2] = {100000LL, 30000000000LL};
     const int32_t exp_rat_range[4] = {1, 8000, 30, 1};
     const int32_t exp_rat_ladder[] = {
         1, 8000, 1, 4000, 1, 2000, 1, 1000, 1, 500, 1, 250, 1, 125,
@@ -801,7 +1095,43 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     const int32_t wb_kelvin_range[2] = {2800, 10000};
     const float min_focus_diopters = is_front ? 0.0f : 10.0f;
     const float virtual_apertures[] = {0.95f, 1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f};
-    const int32_t night_sub_modes[] = {0, 1, 2};
+    /* .115 libmetadata.z.so + CameraAbilityBuilder spec-search contract (isSupportSpecSearch_ == 1):
+     *   - 0x0000000f nightModeSupportedExposureTime = [mode=4, spec=0, ms_vals..., -1, -1] (FillNightModeExposureTime @ 0x15c278)
+     *   - 0x20000033 supportedNightSubModes         = [mode=4, spec=0, subModes..., -1, -1] (FillNightSubModes @ 0x15bc0c)
+     *   - 0x20000043 availableConfigurations        = [mode, spec=0, tagIds..., -1, -1] for ALL 20 supported modes. */
+    const int32_t night_exp_times_ms[] = {
+        static_cast<int32_t>(OHOS_OP_MODE_NIGHT), 0,
+        0, 1000, 2000, 4000, 8000, 15000, 30000,
+        -1, -1,
+    };
+    const int32_t night_sub_modes_rear[] = {
+        static_cast<int32_t>(OHOS_OP_MODE_NIGHT), 0, 0, 1, 2, -1, -1,
+    };
+    const int32_t night_sub_modes_front[] = {
+        static_cast<int32_t>(OHOS_OP_MODE_NIGHT), 0, 0, -1, -1,
+    };
+    std::vector<int32_t> avail_configs;
+    avail_configs.reserve(sizeof(modes) * 11u);
+    for (size_t mi = 0u; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
+        const int32_t mode_val = static_cast<int32_t>(modes[mi]);
+        avail_configs.push_back(mode_val);
+        avail_configs.push_back(0); /* specId = 0 */
+        avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_SCENE_ZOOM_CAP));
+        avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_SCENE_MACRO_CAP));
+        avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_AVAILABLE_COLOR_SPACES));
+        avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_SCENE_FLASH_SUPPORTIVE_MODES));
+        avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_SCENE_COLOR_STYLES));
+        if (mode_val == static_cast<int32_t>(OHOS_OP_MODE_NIGHT)) {
+            avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_NIGHT_SUB_MODES));
+            avail_configs.push_back(static_cast<int32_t>(OHOS_ABILITY_NIGHT_MODE_SUPPORTED_EXPOSURE_TIME));
+        }
+        avail_configs.push_back(-1);
+        avail_configs.push_back(-1);
+    }
+    /* .115 PhotoOutput::IsAutoExtendedGainmapDeliverySupported (0x1f2a80) compares each u8 entry
+     * against current SceneMode (0=NORMAL..19=CINEMA_VIDEO). Writing {0} falsely enables gainmap in
+     * NORMAL mode; sentinel {0xFF} keeps FindCameraMetadataItem(0x43)==0 while returning false for all modes. */
+    const uint8_t auto_ext_gainmap_unsupported = 0xFFu;
 
     float focal_len_mm = 6.80f;
     if (desc.sensor_id == 1u || desc.sensor_id == 5u) {
@@ -813,8 +1143,9 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     }
     const uint8_t auto_video_fps_caps[2] = {0u, 1u};
     const bool has_hw_ois = (desc.sensor_id == 0u || desc.sensor_id == 3u || desc.sensor_id == 4u);
-    const uint8_t video_stab_modes_ois[3] = {0u, 1u, 4u};
-    const uint8_t video_stab_modes_eis[2] = {0u, 1u};
+    /* Expose full 3-level stabilization ladder (OFF=0, LOW=1, MIDDLE=2, HIGH=3, AUTO=4) matching CameraProfiles */
+    const uint8_t video_stab_modes_ois[5] = {0u, 1u, 2u, 3u, 4u};
+    const uint8_t video_stab_modes_eis[4] = {0u, 1u, 2u, 3u};
     const uint8_t *video_stab_ptr = has_hw_ois ? video_stab_modes_ois : video_stab_modes_eis;
     const size_t video_stab_cnt = has_hw_ois ? sizeof(video_stab_modes_ois) : sizeof(video_stab_modes_eis);
 
@@ -824,6 +1155,9 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     const int64_t max_frame_dur_ns = is_front ? 66666666LL : 30000000000LL;
     const int32_t ext_stream_types_rear[2] = {0, 2};  /* QUICK_THUMBNAIL=0, RAW=2 */
     const int32_t ext_stream_types_front[1] = {0};    /* QUICK_THUMBNAIL=0 only */
+    const uint8_t orig_img_modes_rear[6] = {0u, 1u, 3u, 4u, 11u, 14u}; /* NORMAL/CAPTURE/PORTRAIT/NIGHT/PRO_PHOTO/HIGH_RES_PHOTO */
+    const uint8_t orig_img_modes_front[4] = {0u, 1u, 3u, 4u};
+    const int32_t empty_double_term[2] = {-1, -1}; /* Valid double -1 terminator for 0x20000043 / 0x20000044 */
 
     add_u8(entries, OHOS_ABILITY_CAMERA_POSITION, &pos, 1);
     add_u8(entries, OHOS_ABILITY_CAMERA_TYPE, &cam_type, 1);
@@ -831,6 +1165,7 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     add_i32(entries, OHOS_ABILITY_FPS_RANGES, fps_ranges_ptr, fps_ranges_cnt);
     add_u8(entries, OHOS_ABILITY_FLASH_AVAILABLE, &flash, 1);
     add_u8(entries, OHOS_ABILITY_FLASH_ADJUST_AVAILABLE, &flash_adjust, 1);
+    add_u8(entries, OHOS_ABILITY_AUTO_EXTENDED_GAINMAP_DELIVERY, &auto_ext_gainmap_unsupported, 1);
     add_u8(entries, OHOS_ABILITY_CAMERA_SPECTRUM_AVAILABLE, &spectrum_avail, 1);
     add_i32(entries, OHOS_ABILITY_AVAILABLE_EXTENDED_STREAM_INFO_TYPES,
             is_front ? ext_stream_types_front : ext_stream_types_rear,
@@ -839,11 +1174,11 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     add_u8(entries, OHOS_ABILITY_CAMERA_MODES, modes, sizeof(modes));
     add_u8(entries, OHOS_ABILITY_CAMERA_FOLDSCREEN_TYPE, &foldscreen_type, 1);
     add_i32(entries, OHOS_ABILITY_AVAILABLE_COLOR_SPACES, color_spaces.data(), color_spaces.size());
-    add_i32(entries, OHOS_ABILITY_NIGHT_SUB_MODES, night_sub_modes, sizeof(night_sub_modes) / sizeof(night_sub_modes[0]));
+    add_i32(entries, OHOS_ABILITY_NIGHT_MODE_SUPPORTED_EXPOSURE_TIME, night_exp_times_ms,
+            sizeof(night_exp_times_ms) / sizeof(night_exp_times_ms[0]));
     add_u8(entries, OHOS_ABILITY_CAPTURE_DURATION_SUPPORTED, &capture_dur_supported, 1);
-    add_i64(entries, OHOS_SENSOR_INFO_EXPOSURE_TIME_RANGE, exp_ns_range, 2);
     add_i32(entries, OHOS_SENSOR_ORIENTATION, &orient, 1);
-    add_u8(entries, OHOS_CONTROL_VARIABLE_ORIENTATION, &variable_orientation, 1);
+    add_i32(entries, OHOS_CONTROL_VARIABLE_ORIENTATION, &variable_orientation, 1);
     add_i32(entries, OHOS_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active_arr, 4);
     add_i32(entries, OHOS_SENSOR_INFO_SENSITIVITY_RANGE, sens_range, 2);
     add_i64(entries, OHOS_SENSOR_INFO_MAX_FRAME_DURATION, &max_frame_dur_ns, 1);
@@ -859,12 +1194,14 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     add_rational(entries, OHOS_ABILITY_SENSOR_EXPOSURE_TIME_VALUES,
                  exp_rat_ladder, sizeof(exp_rat_ladder) / (2u * sizeof(exp_rat_ladder[0])));
     add_i32(entries, OHOS_ABILITY_SENSOR_WB_VALUES, wb_kelvin_range, 2);
+    add_u8(entries, OHOS_ABILITY_ORIGINAL_IMAGE_SUPPORTED,
+           is_front ? orig_img_modes_front : orig_img_modes_rear,
+           is_front ? sizeof(orig_img_modes_front) : sizeof(orig_img_modes_rear));
     add_u8(entries, OHOS_ABILITY_EXPOSURE_MODES, exposure_modes, sizeof(exposure_modes));
     add_u8(entries, OHOS_ABILITY_METERING_MODES, metering_modes, sizeof(metering_modes));
     add_u8(entries, OHOS_ABILITY_FOCUS_MODES, focus_modes, sizeof(focus_modes));
     add_u8(entries, OHOS_CONTROL_FOCUS_MODE, &default_focus_mode, 1);
     add_f32(entries, OHOS_ABILITY_FOCAL_LENGTH, &focal_len_mm, 1);
-    add_f32(entries, OHOS_ABILITY_LENS_APERTURES, &phys_aperture, 1);
     add_f32(entries, OHOS_ABILITY_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &min_focus_diopters, 1);
     add_i32(entries, OHOS_ABILITY_EQUIVALENT_FOCUS, equiv_focus_pairs.data(), equiv_focus_pairs.size());
     add_i32(entries, OHOS_ABILITY_LENS_EQUIVALENT_FOCAL_LENGTH, &eq_focal_mm, 1);
@@ -884,6 +1221,13 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     add_u8(entries, OHOS_ABILITY_MACRO_SUPPORTED_VALUE, macro_supported_bytes, sizeof(macro_supported_bytes));
     add_i32(entries, OHOS_ABILITY_SCENE_MACRO_CAP, scene_macro_cap.data(), scene_macro_cap.size());
     add_f32(entries, OHOS_ABILITY_VIRTUAL_APERTURES, virtual_apertures, sizeof(virtual_apertures) / sizeof(virtual_apertures[0]));
+    add_i32(entries, OHOS_ABILITY_NIGHT_SUB_MODES,
+            is_front ? night_sub_modes_front : night_sub_modes_rear,
+            is_front ? (sizeof(night_sub_modes_front) / sizeof(night_sub_modes_front[0]))
+                     : (sizeof(night_sub_modes_rear) / sizeof(night_sub_modes_rear[0])));
+    add_i32(entries, OHOS_ABILITY_AVAILABLE_PROFILE_LEVEL, profile_levels.data(), profile_levels.size());
+    add_i32(entries, OHOS_ABILITY_AVAILABLE_CONFIGURATIONS, avail_configs.data(), avail_configs.size());
+    add_i32(entries, OHOS_ABILITY_CONFLICT_CONFIGURATIONS, empty_double_term, 2);
     add_i32(entries, OHOS_ABILITY_LCD_FLASH, &lcd_flash_unsupported, 1);
     add_f32(entries, OHOS_ABILITY_LENS_DISTORTION, lens_distortion, 5);
     add_f32(entries, OHOS_ABILITY_LENS_INTRINSIC_CALIBRATION, lens_intrinsic, 5);
@@ -899,7 +1243,9 @@ void OhosMetadataCodec::BuildCameraAbility(const struct dijun_cam_sensor_desc &d
     add_u8(entries, OHOS_ABILITY_STREAM_QUICK_THUMBNAIL_AVAILABLE, &quick_thumbnail_available, 1);
     add_u8(entries, OHOS_ABILITY_AUTO_VIDEO_FRAME_RATE, auto_video_fps_caps, sizeof(auto_video_fps_caps));
     add_u8(entries, OHOS_ABILITY_VIDEO_STABILIZATION_MODES, video_stab_ptr, video_stab_cnt);
-    add_u8(entries, OHOS_ABILITY_CUSTOM_COLOR_STYLES, hald8_color_color_styles, sizeof(hald8_color_color_styles));
+    add_i32(entries, OHOS_ABILITY_CUSTOM_COLOR_STYLES, hald8_color_color_styles,
+            sizeof(hald8_color_color_styles) / sizeof(hald8_color_color_styles[0]));
+    add_i32(entries, OHOS_ABILITY_SCENE_COLOR_STYLES, scene_color_styles.data(), scene_color_styles.size());
     add_u8(entries, OHOS_ABILITY_COLOR_STYLE_AVAILABLE, &color_style_supported, 1);
 
     (void)EncodeEntries(entries, out);
@@ -1013,10 +1359,14 @@ bool OhosMetadataCodec::DecodeControlSettings(const std::vector<uint8_t> &blob, 
         } else if (e.tag_id == OHOS_CONTROL_EXPOSURE_TIME &&
                    (e.data_type == OHOS_META_TYPE_UINT32 || e.data_type == OHOS_META_TYPE_INT32) &&
                    e.raw.size() >= 4u) {
-            uint32_t exp_us = 0u;
-            memcpy(&exp_us, e.raw.data(), 4u);
-            if (exp_us > 0u && exp_us != 0xFFFFFFFFu) {
-                uint64_t ns = static_cast<uint64_t>(exp_us) * 1000ULL;
+            uint32_t exp_val = 0u;
+            memcpy(&exp_val, e.raw.data(), 4u);
+            if (exp_val > 0u && exp_val != 0xFFFFFFFFu) {
+                /* NightSession::SetExposure writes 0x10000020 in milliseconds (1..30000 ms);
+                 * values > 30000 are interpreted as microseconds for legacy callers. */
+                uint64_t ns = (exp_val <= 30000u)
+                                  ? (static_cast<uint64_t>(exp_val) * 1000000ULL)
+                                  : (static_cast<uint64_t>(exp_val) * 1000ULL);
                 if (ns < 50000ULL) ns = 50000ULL;
                 if (ns > 30000000000ULL) ns = 30000000000ULL;
                 io_settings.manual_exposure_ns = ns;
@@ -1094,7 +1444,9 @@ bool OhosMetadataCodec::DecodeControlSettings(const std::vector<uint8_t> &blob, 
         } else if (e.tag_id == OHOS_CONTROL_METERING_MODE &&
                    e.data_type == OHOS_META_TYPE_BYTE && e.raw.size() >= 1u) {
             io_settings.metering_mode = e.raw[0];
-        } else if (e.tag_id == OHOS_CONTROL_NIGHT_SUB_MODE && e.raw.size() >= 1u) {
+        } else if ((e.tag_id == OHOS_CONTROL_NIGHT_SUB_MODE ||
+                    e.tag_id == OHOS_CONTROL_NIGHT_SUB_MODE_LEGACY) &&
+                   e.raw.size() >= 1u) {
             io_settings.night_sub_mode = e.raw[0];
         } else if (e.tag_id == OHOS_CONTROL_LIGHT_STATUS && e.data_type == OHOS_META_TYPE_BYTE && e.raw.size() >= 1u) {
             io_settings.light_status_ctrl = e.raw[0];
@@ -1185,16 +1537,32 @@ bool OhosMetadataCodec::DecodeControlSettings(const std::vector<uint8_t> &blob, 
             } else if (e.data_type == OHOS_META_TYPE_FLOAT && e.raw.size() >= 4u) {
                 float fv = 0.0f;
                 memcpy(&fv, e.raw.data(), 4u);
-                s = (fv < 0.0f) ? 0xFFu : static_cast<uint8_t>(static_cast<int>(fv + 0.5f) & 0xFF);
+                s = (fv >= 0.0f && fv <= 255.0f)
+                        ? static_cast<uint8_t>(static_cast<int>(fv + 0.5f) & 0xFF)
+                        : 0xFFu;
             }
             if (s <= 4u || s == 0xFFu) {
                 io_settings.hald8_color_color_style = s;
                 io_settings.hald8_color_style_set = 1u;
             }
-        } else if (e.tag_id == OHOS_CONTROL_VIDEO_STABILIZATION_MODE && e.data_type == OHOS_META_TYPE_BYTE && e.raw.size() >= 1u) {
-            io_settings.video_stab_mode = (e.raw[0] <= 4u) ? e.raw[0] : 0u;
-            io_settings.stab_mode_set = 1u;
-            io_settings.ois_mode = (io_settings.video_stab_mode != 0u) ? 1u : 0u;
+        } else if (e.tag_id == OHOS_CONTROL_VIDEO_STABILIZATION_MODE && e.raw.size() >= 1u) {
+            uint8_t raw_stab = 0xFFu;
+            bool valid_stab_type = false;
+            if (e.data_type == OHOS_META_TYPE_BYTE) {
+                raw_stab = e.raw[0];
+                valid_stab_type = true;
+            } else if ((e.data_type == OHOS_META_TYPE_INT32 || e.data_type == OHOS_META_TYPE_UINT32) &&
+                       e.raw.size() >= 4u) {
+                uint32_t sv = 0u;
+                memcpy(&sv, e.raw.data(), 4u);
+                raw_stab = (sv <= 4u) ? static_cast<uint8_t>(sv) : 0xFFu;
+                valid_stab_type = true;
+            }
+            if (valid_stab_type) {
+                io_settings.video_stab_mode = (raw_stab <= 4u) ? raw_stab : 0u;
+                io_settings.stab_mode_set = 1u;
+                io_settings.ois_mode = (io_settings.video_stab_mode != 0u) ? 1u : 0u;
+            }
         } else {
             extract_zoom_x100_entry(e, io_settings.zoom_ratio_x100);
         }

@@ -37,22 +37,34 @@ extern "C" {
 #define W39_SAFE_FALLBACK_UA             500000
 #define W39_MAX_FASTCHG_MA               16200
 #define W39_MAX_FASTCHG_UA               16200000
+#define W39_WIRED_CURR_UNLIMITED_UA      22000000 /* Aligned with stock vendor thermald-devices.conf (never write 0) */
 #define W39_CTRL_LIMIT_FLOOR_500MA       15
 #define W39_CTRL_LIMIT_UNTHROTTLED       0
 
-#define W39_TEMP_JEITA_COLD_DC           0     /*  0.0 C */
-#define W39_TEMP_JEITA_COLD_RESUME_DC    100   /* 10.0 C */
-#define W39_TEMP_THROTTLE_500MA_DC       430   /* 43.0 C */
-#define W39_TEMP_THROTTLE_RESUME_DC      405   /* 40.5 C */
-#define W39_TEMP_SPIKE_45C_DC            450   /* 45.0 C */
-#define W39_TEMP_JEITA_HOT_CUTOFF_DC     480   /* 48.0 C */
-#define W39_TEMP_JEITA_HOT_RESUME_DC     400   /* 40.0 C */
-#define W39_TEMP_CONN_ANTIBURN_DC        600   /* 60.0 C */
-#define W39_TEMP_CONN_RESUME_DC          500   /* 50.0 C */
+/* Extreme disaster-level userspace fail-safe bounds aligned with Xiaomi OS4.0.5.0 kernel MCA */
+#define W39_TEMP_JEITA_COLD_DC           (-100) /* -10.0 C (leave -9..10 C buck charge to stock kernel) */
+#define W39_TEMP_JEITA_COLD_RESUME_DC    (-70)  /*  -7.0 C */
+#define W39_TEMP_THROTTLE_500MA_DC       450    /*  45.0 C (wired skin 500mA tier & revchg overtemp cap) */
+#define W39_TEMP_THROTTLE_RESUME_DC      440    /*  44.0 C */
+#define W39_TEMP_SPIKE_45C_DC            450    /*  45.0 C */
+#define W39_TEMP_REVCHG_HOT_DC           450    /*  45.0 C reverse charge skin/cell ceiling */
+#define W39_TEMP_JEITA_HOT_CUTOFF_DC     550    /*  55.0 C (cell btemp_dc only) */
+#define W39_TEMP_JEITA_HOT_RESUME_DC     520    /*  52.0 C */
+#define W39_TEMP_CONN_ANTIBURN_DC        650    /*  65.0 C USB connector anti-burn */
+#define W39_TEMP_CONN_RESUME_DC          550    /*  55.0 C */
+#define W39_TEMP_CHARGER_THERM_HOT_DC    600    /*  60.0 C extreme CP hotspot fallback */
+#define W39_TEMP_CHARGER_THERM_RESUME_DC 550    /*  55.0 C */
+#define W39_TEMP_BACKOFF_GUARD_DC        420    /*  42.0 C: snap back to fast polling above this */
+#define W39_TEMP_COLD_BACKOFF_GUARD_DC   50     /*   5.0 C: snap back to fast polling near cold JEITA */
+#define W39_POLL_STANDBY_UNPLUGGED_MS    30000  /*  30s screen-off unplugged cool steady backoff */
+#define W39_POLL_STANDBY_STEADY_MS       15000  /*  15s screen-off full/bypassed cool steady backoff */
 
-#define W39_VBAT_OVP_ALARM_MV            4650  /* sc8585 bat-ovp-alarm-threshold */
+#define W39_VBAT_OVP_ALARM_MV            4650   /* sc8585 bat-ovp-alarm-threshold (headroom above 4580mV FFC) */
 #define W39_VBAT_OVP_RESUME_MV           4550
 
+#define W39_DAILY_DEFAULT_CAP_PCT        100    /* Daily interactive mode: stock 100% full charge */
+#define W39_UNATTENDED_CAP_PCT           80     /* Unattended / DP desktop mode: 80% bypass */
+#define W39_DEFAULT_CAP_PCT              W39_DAILY_DEFAULT_CAP_PCT
 #define W39_BYPASS_STOP_SOC              80
 #define W39_BYPASS_RESUME_SOC            75
 #define W39_REVCHG_MIN_SOC               25
@@ -69,8 +81,15 @@ extern "C" {
 #define W39_BYPASS_SCENE_GAMING_LOAD     (1U << 3)
 #define W39_BYPASS_SCENE_DEFAULT_ALL     (W39_BYPASS_SCENE_CAP_REACHED | W39_BYPASS_SCENE_DP_CONNECTED | W39_BYPASS_SCENE_USB_DATA_NCM | W39_BYPASS_SCENE_GAMING_LOAD)
 
+/* mca_smart_charge.h SMART_CHG_HEADER bit layout:
+ *   bit 0     : enable (1 = active, 0 = disable)
+ *   bit 4     : endurance_pro (0x0010)
+ *   bits 23:16: soc_limit (0x50 = 80%) */
+#define W39_SMART_CHG_MAKE_ENDURANCE_ON(soc)  ((((uint32_t)(soc) & 0xFFU) << 16) | 0x0011U)
+#define W39_SMART_CHG_MAKE_ENDURANCE_OFF(soc) ((((uint32_t)(soc) & 0xFFU) << 16) | 0x0010U)
 #define W39_SMART_CHG_BYPASS80_ON        0x00500011U
 #define W39_SMART_CHG_BYPASS80_OFF       0x00500010U
+#define W39_SMART_CHG_REFRESH_MS         60000ULL
 
 #define W39_VOTER_GUARD                  "dijun_pd_guard"
 #define W39_VOTER_ESCAPE                 "dijun_escape"
@@ -78,6 +97,16 @@ extern "C" {
 #define W39_XR_USB_FORCE_ROLE_PRIMARY    "/sys/devices/platform/soc/e1ac0000.xr_usb/force_role"
 #define W39_XR_USB_FORCE_ROLE_FALLBACK   "/sys/devices/platform/soc/e1890000.xr_usb/force_role"
 #define W39_GADGET_BASE_REL              "/config/usb_gadget/dijun"
+
+/* Single-writer AF_UNIX SOCK_STREAM control plane (/dev/unix/socket/dijun/pd_jeita.v1)
+ * UIDs verified against system_b_mod02_fit.img:/system/etc/passwd */
+#define W39_PD_JEITA_SOCK_REL            "/dev/unix/socket/dijun/pd_jeita.v1"
+#define W39_UID_ROOT                     0U
+#define W39_UID_SYSTEM                   1000U
+#define W39_UID_POWER_HOST               3025U
+#define W39_UID_BATTERY_EXTRA_HOST       5001U
+#define W39_PD_JEITA_IPC_MAX_LINE        256U
+#define W39_PD_JEITA_IPC_IO_TIMEOUT_MS   200
 
 enum {
     W39_OK                     = 0,
@@ -172,6 +201,7 @@ typedef struct {
     uint64_t hb_max_age_ms;
     uint64_t escape_watchdog_timeout_ms;
     bool magic_close_on_shutdown;
+    bool enable_escape_watchdog; /* false by default in drp-daily; opt-in via --enable-escape-watchdog */
     w39_drp_wloss_action_t drp_wireless_loss_action;
     /* Post-PPS unlock (smart_fv=0), custom cap 50..100, UI 100% normalize, auto-bypass scenes */
     int custom_cap_pct;        /* 0 -> default 100%, or 50..100 */
@@ -200,6 +230,7 @@ typedef struct {
     int eff_smart_fv_mv;
     int eff_power_tier_w;
     bool eff_ui_normalize;
+    bool eff_bypass_armed;
     bool eff_auto_bypass_active;
     uint32_t active_bypass_scenes;
 
@@ -222,6 +253,17 @@ typedef struct {
     uint64_t overtemp_43c_trip_count;
     uint64_t watchdog_pet_count;
     uint32_t card0_fd_violations;
+    int adapter_max_w;
+    int adapter_vmax_mv;
+    int adapter_imax_ma;
+    int quick_charge_type;
+    int pd_verified;
+    int fg_authentic;
+    char real_type[32];
+    int skin_temp_dc;
+    int charger_therm_dc;
+    int screen_on;
+    int unattended_mode;
 } w39_guard_snapshot_t;
 
 typedef struct {
@@ -230,11 +272,57 @@ typedef struct {
     bool initialized;
     bool thermal_43c_latched;
     bool jeita_cutoff_latched;
+    bool jeita_cold_latched;
+    bool jeita_hot_latched;
+    bool conn_antiburn_latched;
+    bool vbat_ovp_latched;
+    bool charger_therm_hot_latched;
     bool fod_fault_latched;
     bool bypass80_paused;
     bool escape_loss_tracking;
     bool escape_wdt_tripped;
     uint64_t escape_lost_since_ms;
+    int wired_skin_tier;
+    int wired_screen_tier;
+    int wls_off_tier;
+    int wls_on_tier;
+    bool iin_written_once;
+    int last_iin_vote_ma;
+    bool ichg_written_once;
+    int last_ichg_vote_ma;
+    bool chg_en_written_once;
+    int last_chg_en;
+    bool inp_susp_written_once;
+    int last_inp_susp;
+    bool wired_ua_written_once;
+    int last_wired_ua;
+    bool wired_lvl_written_once;
+    int last_wired_lvl;
+    bool wls_lvl_written_once;
+    int last_wls_lvl;
+    bool revchg_written_once;
+    int last_revchg;
+    bool wls_rx_sleep_written_once;
+    int last_wls_rx_sleep;
+    bool smart_chg_written_once;
+    uint32_t last_smart_chg_hex;
+    uint64_t last_smart_chg_write_ms;
+    bool smart_fv_written_once;
+    int last_smart_fv_val;
+    uint64_t smart_fv_write_count;
+    int cached_adapter_max_w;
+    int cached_adapter_vmax_mv;
+    int cached_adapter_imax_ma;
+    /* Single-writer pd_jeita.v1 IPC state (guarded by lock) */
+    bool has_ipc_revchg_req;
+    int ipc_revchg_req;
+    bool ipc_allow_extra_uid;
+    uint32_t ipc_extra_uid;
+    uint64_t ipc_req_count;
+    uint64_t ipc_denied_count;
+    uint64_t ipc_revchg_busy_count;
+    uint64_t policy_write_seq;
+    char last_cccv_ratio[128];
     w39_guard_snapshot_t snap;
 } w39_guard_ctx_t;
 
@@ -285,6 +373,30 @@ int w39_guard_step(w39_guard_ctx_t *ctx, int64_t override_uptime_ms, uint64_t no
                    w39_guard_snapshot_t *out_snap);
 int w39_guard_get_snapshot(w39_guard_ctx_t *ctx, w39_guard_snapshot_t *out_snap);
 int w39_guard_shutdown(w39_guard_ctx_t *ctx, w39_guard_snapshot_t *out_snap);
+/* #10B adaptive screen-off poll interval (30s unplugged / 15s steady full-bypass / base_ms active or >=42C) */
+int w39_guard_compute_poll_interval_ms(const w39_guard_ctx_t *ctx,
+                                       const w39_guard_snapshot_t *snap,
+                                       int base_interval_ms);
+
+/* Component 2b: pd_jeita.v1 single-writer AF_UNIX control plane (SO_PEERCRED gated) */
+bool w39_pd_jeita_path_is_safe(const char *path);
+bool w39_pd_jeita_peer_uid_allowed(uint32_t uid, bool allow_extra, uint32_t extra_uid);
+bool w39_pd_jeita_check_peer_cred_raw(int gs_rc, size_t clen, size_t expected_len,
+                                      int64_t pid, uint32_t uid,
+                                      bool allow_extra, uint32_t extra_uid);
+bool w39_pd_jeita_validate_cccv_ratio(const char *val, bool *out_all_100);
+int w39_pd_jeita_ipc_listen_open(const char *sock_path);
+int w39_pd_jeita_ipc_handle_line(w39_guard_ctx_t *ctx, int64_t override_uptime_ms,
+                                 uint64_t now_mono_ms, const char *req_line,
+                                 char *resp_buf, size_t resp_cap);
+int w39_pd_jeita_ipc_handle_client_fd(w39_guard_ctx_t *ctx, int client_fd,
+                                      int64_t override_uptime_ms, uint64_t now_mono_ms);
+int w39_pd_jeita_ipc_accept_pending(w39_guard_ctx_t *ctx, int listen_fd,
+                                    int64_t override_uptime_ms, uint64_t now_mono_ms,
+                                    int max_clients);
+#ifdef DIJUN_HOST_TEST
+void w39_guard_set_test_peer_uid(w39_guard_ctx_t *ctx, bool enable, uint32_t uid);
+#endif
 
 #ifdef __cplusplus
 }

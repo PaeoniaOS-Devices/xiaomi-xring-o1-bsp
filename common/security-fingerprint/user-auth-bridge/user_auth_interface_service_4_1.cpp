@@ -10,7 +10,7 @@
  *      * ExtraInfo outbound: >= 32B carrying 8B LE challenge at [0..8).
  *      * ScheduleResult inbound success: 77B = template_id (8B LE) || dijun_hw_auth_token (69B).
  *      * ScheduleResult inbound failure: supports BOTH empty {} from unmodified VDI and 28B "DJUR" envelope;
- *        returns IPC kResultSuccess(0) with AuthResultInfo.result in {0=SUCCESS, 1=FAIL, 9=LOCKED}.
+ *        returns IPC kResultSuccess(0) with AuthResultInfo.result in {0=SUCCESS, 1=FAIL, 3=CANCELED, 9=LOCKED}.
  *  - Critical HDF service rule: never call abort() on runtime/storage errors.
  */
 
@@ -45,6 +45,7 @@ constexpr const char *kUaDiagRole = "s6-user-auth-vdi";
 constexpr int32_t kResultSuccess = 0;
 constexpr int32_t kResultFail = 1;
 constexpr int32_t kResultGeneralError = 2;
+constexpr int32_t kResultCanceled = 3;
 constexpr int32_t kResultTypeNotSupport = 5;
 constexpr int32_t kResultTrustLevelNotSupport = 6;
 constexpr int32_t kResultBadParam = 8;
@@ -56,6 +57,15 @@ constexpr int32_t kResultTokenTimeout = 17;
 constexpr uint64_t kMaxTokenAllowableMs = 24ULL * 60ULL * 60ULL * 1000ULL;
 constexpr int32_t kMaxPinAttempts = 5;
 constexpr int32_t kLockoutDurationMs = 30000;
+constexpr uint64_t kEnrollSessionTtlMs = 180000ULL;
+constexpr uint64_t kEnrollCloseGraceMs = 30000ULL;
+constexpr uint64_t kEnrollCancelGraceMs = 10000ULL;
+constexpr uint64_t kAuthContextTtlMs = 300000ULL;
+constexpr uint64_t kAuthCancelGraceMs = 8000ULL;
+constexpr size_t kMaxEnrollSessions = 16U;
+constexpr size_t kMaxCancelledEnrolls = 16U;
+constexpr size_t kMaxAuthContexts = 64U;
+constexpr size_t kMaxCancelledAuths = 32U;
 
 constexpr uint32_t kDbMagic = 0x41554A44U;    // "DJUA"
 constexpr uint32_t kDbVersion = 1U;
@@ -79,7 +89,7 @@ void EmitKmsgBannerImpl(void)
 #ifndef DIJUN_STAGEB_HOST_TEST
     int fd = ::open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
-        static constexpr char kBanner[] = "userauth-stage-b: vdi-build=postw48-sec-fp-20261128\n";
+        static constexpr char kBanner[] = "userauth-stage-b: vdi-build=w49f-t5-auth-20261130\n";
         ssize_t wr = ::write(fd, kBanner, sizeof(kBanner) - 1U);
         (void)wr;
         ::close(fd);
@@ -557,6 +567,9 @@ struct EditSession {
 
 struct EnrollSession {
     bool active = false;
+    bool closedByEditSession = false;
+    uint64_t createdAtMs = 0;
+    uint64_t closedAtMs = 0;
     uint64_t scheduleId = 0;
     int32_t userId = 0;
     int32_t authType = 0;
@@ -570,6 +583,8 @@ struct EnrollSession {
 
 struct AuthContext {
     uint64_t contextId = 0;
+    uint64_t createdAtMs = 0;
+    uint64_t cancelledAtMs = 0;
     int32_t userId = 0;
     int32_t authType = 0;
     uint32_t authTrustLevel = 0;
@@ -578,6 +593,25 @@ struct AuthContext {
     std::vector<uint64_t> templateIds;
     std::vector<uint8_t> challenge;
     std::string collectorUdid;
+};
+
+struct UnwrappedScheduleAttrs {
+    bool isTlv = false;
+    bool hasResultCode = false;
+    int32_t resultCode = 0;
+    bool hasRemain = false;
+    int32_t remainAttempts = 0;
+    bool hasLockout = false;
+    int32_t lockoutMs = 0;
+    bool hasScheduleId = false;
+    uint64_t scheduleId = 0;
+    bool hasTemplateId = false;
+    uint64_t templateId = 0;
+    bool hasUserId = false;
+    int32_t userId = 0;
+    bool hasAuthType = false;
+    int32_t authType = 0;
+    std::vector<uint8_t> payload;
 };
 
 struct CachedUnlock {
@@ -617,16 +651,25 @@ public:
     {
         EmitKmsgBannerOnce();
         MutexGuard lock(&mu_);
+        const bool sameUdidReinit = (initCount_ > 0U && !localUdid_.empty() && localUdid_ == deviceUdid);
         localUdid_ = deviceUdid;
-        editSession_ = EditSession{};
-        enrollSession_ = EnrollSession{};
-        authContexts_.clear();
-        failureStates_.clear();
-        cachedUnlocks_.clear();
+        ++initCount_;
+        if (!sameUdidReinit) {
+            editSession_ = EditSession{};
+            enrollSessions_.clear();
+            authContexts_.clear();
+            cancelledAuths_.clear();
+            failureStates_.clear();
+            cachedUnlocks_.clear();
+        } else {
+            PruneTransientStatesLocked(GetMonotonicMs());
+        }
         InitializeStorageLocked();
         int udidHex64 = dijun_udid_is_valid_64hex(deviceUdid.c_str(), deviceUdid.size() + 1U);
-        dijun_ua_diag::Log(kUaDiagRole, "Init users=%zu udidLen=%zu udidHex64=%d rc=0",
-                           users_.size(), deviceUdid.size(), udidHex64);
+        dijun_ua_diag::Log(kUaDiagRole,
+                           "Init users=%zu udidLen=%zu udidHex64=%d sameReinit=%d activeEnrolls=%zu activeAuths=%zu rc=0",
+                           users_.size(), deviceUdid.size(), udidHex64, sameUdidReinit ? 1 : 0,
+                           enrollSessions_.size(), authContexts_.size());
         return kResultSuccess;
     }
 
@@ -723,12 +766,19 @@ public:
     int32_t CloseSession(int32_t userId) override
     {
         MutexGuard lock(&mu_);
+        uint64_t nowMs = GetMonotonicMs();
         if (editSession_.active && editSession_.userId == userId) {
             editSession_ = EditSession{};
         }
-        if (enrollSession_.active && enrollSession_.userId == userId) {
-            enrollSession_ = EnrollSession{};
+        size_t graced = 0;
+        for (auto &s : enrollSessions_) {
+            if (s.active && s.userId == userId && !s.closedByEditSession) {
+                s.closedByEditSession = true;
+                s.closedAtMs = nowMs;
+                ++graced;
+            }
         }
+        dijun_ua_diag::Log(kUaDiagRole, "CloseSession uid=%d gracedEnrolls=%zu rc=0", userId, graced);
         return kResultSuccess;
     }
 
@@ -820,73 +870,147 @@ public:
             challenge, schedId, param.userId, param.authType, effSubType, V4_0::ScheduleMode::ENROLL);
         info.executorMessages.push_back(msg);
 
-        enrollSession_ = EnrollSession{};
-        enrollSession_.active = true;
-        enrollSession_.scheduleId = schedId;
-        enrollSession_.userId = param.userId;
-        enrollSession_.authType = param.authType;
-        enrollSession_.authSubType = effSubType;
-        enrollSession_.executorIndex = exec->index;
-        enrollSession_.executorMatcher = exec->executorMatcher;
-        enrollSession_.executorSensorHint = exec->executorSensorHint;
-        enrollSession_.isUpdate = (param.authType == V4_0::AuthType::PIN && existingPin != nullptr);
-        enrollSession_.challenge8.assign(challenge.begin(), challenge.begin() + 8);
+        uint64_t nowMs = GetMonotonicMs();
+        PruneTransientStatesLocked(nowMs);
+        for (size_t i = enrollSessions_.size(); i > 0; --i) {
+            const auto &s = enrollSessions_[i - 1U];
+            if (s.userId == param.userId && s.authType == param.authType) {
+                enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+        if (enrollSessions_.size() >= kMaxEnrollSessions) {
+            enrollSessions_.erase(enrollSessions_.begin());
+        }
+        EnrollSession sess {};
+        sess.active = true;
+        sess.closedByEditSession = false;
+        sess.createdAtMs = nowMs;
+        sess.closedAtMs = 0;
+        sess.scheduleId = schedId;
+        sess.userId = param.userId;
+        sess.authType = param.authType;
+        sess.authSubType = effSubType;
+        sess.executorIndex = exec->index;
+        sess.executorMatcher = exec->executorMatcher;
+        sess.executorSensorHint = exec->executorSensorHint;
+        sess.isUpdate = (param.authType == V4_0::AuthType::PIN && existingPin != nullptr);
+        sess.challenge8.assign(challenge.begin(), challenge.begin() + 8);
+        enrollSessions_.push_back(sess);
         dijun_ua_diag::Log(kUaDiagRole,
-                           "BeginEnrollmentExt uid=%d authType=%d subType=%d sched=%llu extraLen=%zu isUpdate=%d rc=0",
+                           "BeginEnrollmentExt uid=%d authType=%d subType=%d sched=%llu extraLen=%zu isUpdate=%d sessCnt=%zu rc=0",
                            param.userId, param.authType, effSubType,
                            static_cast<unsigned long long>(schedId), msg.size(),
-                           enrollSession_.isUpdate ? 1 : 0);
+                           sess.isUpdate ? 1 : 0, enrollSessions_.size());
         return kResultSuccess;
     }
 
-    static bool UnwrapAttributesScheduleResult(const std::vector<uint8_t> &raw,
-        bool &hasResultCode, int32_t &resultCode,
-        bool &hasRemain, int32_t &remainAttempts,
-        bool &hasLockout, int32_t &lockoutMs,
-        std::vector<uint8_t> &outPayload)
+    static bool UnwrapAttributesScheduleResultDepth(const uint8_t *data, size_t size,
+        unsigned depth, UnwrappedScheduleAttrs &out)
     {
-        hasResultCode = false;
-        hasRemain = false;
-        hasLockout = false;
-        outPayload.clear();
-        if (raw.size() < 8U) {
+        if (data == nullptr || size < 8U || size > 65536U || depth > 4U) {
             return false;
         }
         size_t off = 0;
-        uint32_t prevKey = 0;
-        bool first = true;
-        while (off + 8U <= raw.size()) {
-            uint32_t key = ReadLe32(raw.data() + off);
-            uint32_t len = ReadLe32(raw.data() + off + 4U);
-            if (key < 100000U || key > 100300U || (!first && key <= prevKey) || len > raw.size() - off - 8U) {
-                hasResultCode = hasRemain = hasLockout = false;
-                outPayload.clear();
+        size_t entries = 0;
+        while (off + 8U <= size) {
+            uint32_t key = ReadLe32(data + off);
+            uint32_t len = ReadLe32(data + off + 4U);
+            if (key < 100000U || key > 100999U || len > size - off - 8U) {
                 return false;
             }
-            first = false;
-            prevKey = key;
-            const uint8_t *val = raw.data() + off + 8U;
-            if (key == 100001U && len == 4U) {
-                hasResultCode = true;
-                resultCode = static_cast<int32_t>(ReadLe32(val));
+            const uint8_t *val = data + off + 8U;
+            ++entries;
+            if (key == 100000U && len >= 8U) {
+                UnwrappedScheduleAttrs nested {};
+                if (UnwrapAttributesScheduleResultDepth(val, len, depth + 1U, nested)) {
+                    if (nested.hasResultCode && !out.hasResultCode) {
+                        out.hasResultCode = true;
+                        out.resultCode = nested.resultCode;
+                    }
+                    if (nested.hasRemain && !out.hasRemain) {
+                        out.hasRemain = true;
+                        out.remainAttempts = nested.remainAttempts;
+                    }
+                    if (nested.hasLockout && !out.hasLockout) {
+                        out.hasLockout = true;
+                        out.lockoutMs = nested.lockoutMs;
+                    }
+                    if (nested.hasScheduleId && !out.hasScheduleId) {
+                        out.hasScheduleId = true;
+                        out.scheduleId = nested.scheduleId;
+                    }
+                    if (nested.hasTemplateId && !out.hasTemplateId) {
+                        out.hasTemplateId = true;
+                        out.templateId = nested.templateId;
+                    }
+                    if (nested.hasUserId && !out.hasUserId) {
+                        out.hasUserId = true;
+                        out.userId = nested.userId;
+                    }
+                    if (nested.hasAuthType && !out.hasAuthType) {
+                        out.hasAuthType = true;
+                        out.authType = nested.authType;
+                    }
+                    if (!nested.payload.empty() && nested.payload.size() > out.payload.size()) {
+                        out.payload = nested.payload;
+                    }
+                }
+            } else if (key == 100001U && len == 4U) {
+                out.hasResultCode = true;
+                out.resultCode = static_cast<int32_t>(ReadLe32(val));
+            } else if ((key == 100002U || key == 100014U) && len == 4U) {
+                out.hasUserId = true;
+                out.userId = static_cast<int32_t>(ReadLe32(val));
+            } else if ((key == 100003U || key == 100024U) && len == 4U) {
+                out.hasAuthType = true;
+                out.authType = static_cast<int32_t>(ReadLe32(val));
             } else if (key == 100004U && len > 0U) {
-                outPayload.assign(val, val + len);
+                if (len >= out.payload.size()) {
+                    out.payload.assign(val, val + len);
+                }
+            } else if (key == 100008U && len == 8U) {
+                out.hasTemplateId = true;
+                out.templateId = ReadLe64(val);
             } else if (key == 100009U && len == 4U) {
-                hasRemain = true;
-                remainAttempts = static_cast<int32_t>(ReadLe32(val));
+                out.hasRemain = true;
+                out.remainAttempts = static_cast<int32_t>(ReadLe32(val));
             } else if (key == 100010U && len == 4U) {
-                hasLockout = true;
+                out.hasLockout = true;
                 int32_t secs = static_cast<int32_t>(ReadLe32(val));
-                lockoutMs = (secs > 0 && secs < 1000) ? (secs * 1000) : secs;
+                out.lockoutMs = (secs > 0 && secs < 1000) ? (secs * 1000) : secs;
+            } else if (key == 100020U && len == 8U) {
+                out.hasScheduleId = true;
+                out.scheduleId = ReadLe64(val);
             }
             off += 8U + len;
         }
-        if (off != raw.size()) {
-            hasResultCode = hasRemain = hasLockout = false;
-            outPayload.clear();
+        return (entries > 0U && off == size);
+    }
+
+    static bool UnwrapAttributesScheduleResult(const std::vector<uint8_t> &raw,
+        UnwrappedScheduleAttrs &out)
+    {
+        out = UnwrappedScheduleAttrs{};
+        if (!UnwrapAttributesScheduleResultDepth(raw.data(), raw.size(), 0U, out)) {
+            out = UnwrappedScheduleAttrs{};
             return false;
         }
+        out.isTlv = true;
         return true;
+    }
+
+    static bool TokenTypeMatchesAuthType(int32_t authType, uint32_t tokType)
+    {
+        if (tokType == static_cast<uint32_t>(authType)) {
+            return true;
+        }
+        if (authType == V4_0::AuthType::FINGERPRINT) {
+            return (tokType == 2U || tokType == 0x02000000U);
+        }
+        if (authType == V4_0::AuthType::PIN) {
+            return (tokType == 0U || tokType == 1U || tokType == 0x01000000U);
+        }
+        return false;
     }
 
     int32_t UpdateEnrollmentResult(int32_t userId, const std::vector<uint8_t> &scheduleResult,
@@ -894,26 +1018,58 @@ public:
     {
         MutexGuard lock(&mu_);
         info = V4_0::EnrollResultInfo{};
-        if (!enrollSession_.active || enrollSession_.userId != userId) {
-            dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d rawLen=%zu rc=%d(no_session)",
-                               userId, scheduleResult.size(), kResultBadParam);
+        uint64_t nowMs = GetMonotonicMs();
+        PruneTransientStatesLocked(nowMs);
+
+        UnwrappedScheduleAttrs attrs {};
+        bool isTlv = UnwrapAttributesScheduleResult(scheduleResult, attrs);
+        const std::vector<uint8_t> &effResult = (isTlv && !attrs.payload.empty()) ? attrs.payload : scheduleResult;
+
+        size_t matchedIdx = 0;
+        bool fromGrace = false;
+        if (!FindEnrollSessionLocked(userId, attrs, effResult, nowMs, matchedIdx, fromGrace)) {
+            EnrollSession tombSess {};
+            if (ConsumeCancelledEnrollTombstoneLocked(userId, attrs, nowMs, tombSess)) {
+                /* W49F-T5 DEF-06: CancelEnrollment won the IPC race ahead of VDI OnResult(CANCELED).
+                 * Absorb the post-cancel callback cleanly (rc=0) with ZERO credential/token minted (Fail-Closed). */
+                dijun_ua_diag::Log(kUaDiagRole,
+                                   "UpdateEnrollmentResult uid=%d sched=%llu rawLen=%zu post_cancel_tombstone=1 rc=0",
+                                   userId, static_cast<unsigned long long>(tombSess.scheduleId),
+                                   scheduleResult.size());
+                return kResultSuccess;
+            }
+            dijun_ua_diag::Log(kUaDiagRole,
+                               "UpdateEnrollmentResult uid=%d rawLen=%zu effLen=%zu isTlv=%d sessCnt=%zu rc=%d(no_session)",
+                               userId, scheduleResult.size(), effResult.size(), isTlv ? 1 : 0,
+                               enrollSessions_.size(), kResultBadParam);
             return kResultBadParam;
         }
+        const EnrollSession sess = enrollSessions_[matchedIdx];
 
-        bool hasRc = false, hasRem = false, hasLock = false;
-        int32_t attrRc = 0, attrRem = 0, attrLockMs = 0;
-        std::vector<uint8_t> unwrapped;
-        bool isTlv = UnwrapAttributesScheduleResult(
-            scheduleResult, hasRc, attrRc, hasRem, attrRem, hasLock, attrLockMs, unwrapped);
-        const std::vector<uint8_t> &effResult = (isTlv && !unwrapped.empty()) ? unwrapped : scheduleResult;
-        if (isTlv && hasRc && attrRc != 0) {
-            dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d rawLen=%zu isTlv=1 attrRc=%d rc=%d",
-                               userId, scheduleResult.size(), attrRc, kResultGeneralError);
+        if (isTlv && attrs.hasResultCode && attrs.resultCode == 2) {
+            /* W49F-T5 DEF-06: VDI OnResult(CANCELED=2) arrived before or without CancelEnrollment;
+             * close the enrollment session cleanly with ZERO credential/token minted (Fail-Closed). */
+            enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(matchedIdx));
+            dijun_ua_diag::Log(kUaDiagRole,
+                               "UpdateEnrollmentResult uid=%d sched=%llu rawLen=%zu attrRc=2(canceled) rc=0",
+                               userId, static_cast<unsigned long long>(sess.scheduleId),
+                               scheduleResult.size());
+            return kResultSuccess;
+        }
+
+        if (isTlv && attrs.hasResultCode && attrs.resultCode != 0) {
+            enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(matchedIdx));
+            dijun_ua_diag::Log(kUaDiagRole,
+                               "UpdateEnrollmentResult uid=%d sched=%llu rawLen=%zu isTlv=1 attrRc=%d rc=%d",
+                               userId, static_cast<unsigned long long>(sess.scheduleId),
+                               scheduleResult.size(), attrs.resultCode, kResultGeneralError);
             return kResultGeneralError;
         }
         if (effResult.size() < 8U) {
-            dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d rawLen=%zu effLen=%zu rc=%d(short)",
-                               userId, scheduleResult.size(), effResult.size(), kResultBadParam);
+            dijun_ua_diag::Log(kUaDiagRole,
+                               "UpdateEnrollmentResult uid=%d sched=%llu rawLen=%zu effLen=%zu isTlv=%d rc=%d(short)",
+                               userId, static_cast<unsigned long long>(sess.scheduleId),
+                               scheduleResult.size(), effResult.size(), isTlv ? 1 : 0, kResultBadParam);
             return kResultBadParam;
         }
 
@@ -924,9 +1080,8 @@ public:
             return kResultGeneralError;
         }
 
-        uint32_t hwChallengeAuthType = static_cast<uint32_t>(enrollSession_.authType);
-        std::vector<uint8_t> tokChallenge = enrollSession_.challenge8;
-        if (enrollSession_.authType == V4_0::AuthType::FINGERPRINT && effResult.size() < kVdiSuccessMinSize) {
+        std::vector<uint8_t> tokChallenge = sess.challenge8;
+        if (sess.authType == V4_0::AuthType::FINGERPRINT && effResult.size() < kVdiSuccessMinSize) {
             dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d fp_short_hat effLen=%zu rc=%d",
                                userId, effResult.size(), kResultGeneralError);
             return kResultGeneralError;
@@ -937,22 +1092,23 @@ public:
             // authenticator_id@17..25, authenticator_type@25..29, timestamp_ms@29..37, hmac@37..69)
             const uint8_t *hwTok = effResult.data() + 8U;
             if (hwTok[0] != 0U || std::memcmp(hwTok + 37U, "DJFFW4", 6U) == 0) {
+                dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d err=bad_hw_ver_or_tag ver=%u rc=%d",
+                                   userId, static_cast<unsigned>(hwTok[0]), kResultGeneralError);
                 return kResultGeneralError;
             }
             uint8_t hmacNonZero = 0U;
             for (size_t i = 0; i < 32U; ++i) {
                 hmacNonZero |= hwTok[37U + i];
             }
-            if (enrollSession_.authType == V4_0::AuthType::FINGERPRINT && hmacNonZero == 0U) {
+            if (sess.authType == V4_0::AuthType::FINGERPRINT && hmacNonZero == 0U) {
+                dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d err=zero_fp_hmac rc=%d",
+                                   userId, kResultGeneralError);
                 return kResultGeneralError;
             }
             uint32_t tokType = ReadLe32(hwTok + 25U);
-            bool typeOk = (tokType == hwChallengeAuthType) ||
-                          (enrollSession_.authType == V4_0::AuthType::FINGERPRINT &&
-                           (tokType == 2U || tokType == 0x02000000U)) ||
-                          (enrollSession_.authType == V4_0::AuthType::PIN &&
-                           (tokType == 0U || tokType == 1U || tokType == 0x01000000U));
-            if (!typeOk) {
+            if (!TokenTypeMatchesAuthType(sess.authType, tokType)) {
+                dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d err=tok_type_mismatch want=%d got=%u rc=%d",
+                                   userId, sess.authType, tokType, kResultGeneralError);
                 return kResultGeneralError;
             }
             if (ReadLe64(hwTok + 1U) != 0) {
@@ -964,11 +1120,11 @@ public:
         if (user.secureUid == 0) {
             user.secureUid = RandomNonZero64();
         }
-        if (enrollSession_.authType == V4_0::AuthType::PIN) {
-            user.pinSubType = enrollSession_.authSubType;
+        if (sess.authType == V4_0::AuthType::PIN) {
+            user.pinSubType = sess.authSubType;
         }
 
-        if (enrollSession_.isUpdate && enrollSession_.authType == V4_0::AuthType::PIN) {
+        if (sess.isUpdate && sess.authType == V4_0::AuthType::PIN) {
             for (size_t i = 0; i < user.creds.size(); ++i) {
                 if (user.creds[i].authType == V4_0::AuthType::PIN && user.creds[i].isAbandoned == 0) {
                     info.oldInfo = ToHdiCredentialInfo(user.creds[i]);
@@ -984,12 +1140,12 @@ public:
         if (nextCredentialId_ == 0) {
             nextCredentialId_ = 1ULL;
         }
-        cred.executorIndex = enrollSession_.executorIndex;
+        cred.executorIndex = sess.executorIndex;
         cred.templateId = templateId;
-        cred.authType = enrollSession_.authType;
-        cred.executorMatcher = enrollSession_.executorMatcher;
-        cred.executorSensorHint = enrollSession_.executorSensorHint;
-        cred.authSubType = enrollSession_.authSubType;
+        cred.authType = sess.authType;
+        cred.executorMatcher = sess.executorMatcher;
+        cred.executorSensorHint = sess.executorSensorHint;
+        cred.authSubType = sess.authSubType;
         cred.isAbandoned = 0;
         cred.validityPeriod = -1;
         if (cred.authType == V4_0::AuthType::PIN) {
@@ -1001,7 +1157,7 @@ public:
             // Keep service consistent even if disk fails; revert in-memory add on persistence failure
             user.creds.pop_back();
             PruneEmptyUserLocked(userId);
-            enrollSession_ = EnrollSession{};
+            enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(matchedIdx));
             dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d err=save_db_fail rc=%d",
                                userId, kResultGeneralError);
             return kResultGeneralError;
@@ -1013,10 +1169,12 @@ public:
         }
         info.authToken = MintAuthTokenLocked(user, cred, tokChallenge, 40000U, 0, 0);
         ResetFailureStateLocked(userId, cred.authType);
-        enrollSession_ = EnrollSession{};
+        enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(matchedIdx));
         dijun_ua_diag::Log(kUaDiagRole,
-                           "UpdateEnrollmentResult uid=%d authType=%d subType=%d credId=%llu rootSecLen=%zu tokLen=%zu rc=0",
+                           "UpdateEnrollmentResult uid=%d authType=%d subType=%d sched=%llu grace=%d credId=%llu rootSecLen=%zu tokLen=%zu rc=0",
                            userId, cred.authType, cred.authSubType,
+                           static_cast<unsigned long long>(sess.scheduleId),
+                           fromGrace ? 1 : 0,
                            static_cast<unsigned long long>(info.credentialId),
                            info.rootSecret.size(), info.authToken.size());
         return kResultSuccess;
@@ -1025,9 +1183,24 @@ public:
     int32_t CancelEnrollment(int32_t userId) override
     {
         MutexGuard lock(&mu_);
-        if (enrollSession_.active && enrollSession_.userId == userId) {
-            enrollSession_ = EnrollSession{};
+        const uint64_t nowMs = GetMonotonicMs();
+        PruneTransientStatesLocked(nowMs);
+        size_t erased = 0;
+        for (size_t i = enrollSessions_.size(); i > 0; --i) {
+            if (enrollSessions_[i - 1U].userId == userId) {
+                EnrollSession tomb = enrollSessions_[i - 1U];
+                tomb.active = false;
+                tomb.closedAtMs = nowMs;
+                enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(i - 1U));
+                if (cancelledEnrolls_.size() >= kMaxCancelledEnrolls) {
+                    cancelledEnrolls_.erase(cancelledEnrolls_.begin());
+                }
+                cancelledEnrolls_.push_back(tomb);
+                ++erased;
+            }
         }
+        dijun_ua_diag::Log(kUaDiagRole, "CancelEnrollment uid=%d erased=%zu tombCnt=%zu rc=0",
+                           userId, erased, cancelledEnrolls_.size());
         return kResultSuccess;
     }
 
@@ -1084,6 +1257,7 @@ public:
                     return kResultGeneralError;
                 }
                 InvalidateUserCacheLocked(userId);
+                PurgeUserTransientStatesLocked(userId);
                 dijun_ua_diag::Log(kUaDiagRole, "DeleteCredential uid=%d authType=%d pruned=%d rc=0",
                                    userId, removed.authType, pruned ? 1 : 0);
                 return kResultSuccess;
@@ -1259,9 +1433,15 @@ public:
         sched.executorMessages.push_back(msg);
         scheduleInfos.push_back(sched);
 
-        EraseAuthContextLocked(contextId);
+        PruneTransientStatesLocked(nowMs);
+        EraseAuthContextByTypeLocked(contextId, param.authType);
+        if (authContexts_.size() >= kMaxAuthContexts) {
+            authContexts_.erase(authContexts_.begin());
+        }
         AuthContext ctx {};
         ctx.contextId = contextId;
+        ctx.createdAtMs = nowMs;
+        ctx.cancelledAtMs = 0;
         ctx.userId = param.baseParam.userId;
         ctx.authType = param.authType;
         ctx.authTrustLevel = param.baseParam.authTrustLevel;
@@ -1272,10 +1452,11 @@ public:
         ctx.collectorUdid = param.collectorUdid;
         authContexts_.push_back(ctx);
         dijun_ua_diag::Log(kUaDiagRole,
-                           "BeginAuthenticationExt ctx=%llu uid=%d authType=%d subType=%d sched=%llu tids=%zu rc=0",
+                           "BeginAuthenticationExt ctx=%llu uid=%d authType=%d subType=%d sched=%llu tids=%zu liveCnt=%zu rc=0",
                            static_cast<unsigned long long>(contextId), param.baseParam.userId,
                            param.authType, u->pinSubType,
-                           static_cast<unsigned long long>(schedId), sched.templateIds.size());
+                           static_cast<unsigned long long>(schedId), sched.templateIds.size(),
+                           authContexts_.size());
         return kResultSuccess;
     }
 
@@ -1286,13 +1467,63 @@ public:
         info = V4_0::AuthResultInfo{};
         enrolledState = V4_0::EnrolledState{};
 
+        uint64_t nowMs = GetMonotonicMs();
+        PruneTransientStatesLocked(nowMs);
+
+        UnwrappedScheduleAttrs attrs {};
+        bool isTlv = UnwrapAttributesScheduleResult(scheduleResult, attrs);
+        const std::vector<uint8_t> &effSchedule = (isTlv && !attrs.payload.empty()) ? attrs.payload : scheduleResult;
+
+        uint64_t hintSchedId = attrs.hasScheduleId ? attrs.scheduleId : 0ULL;
+        uint64_t hintTemplateId = attrs.hasTemplateId ? attrs.templateId : 0ULL;
+        uint32_t hintTokType = attrs.hasAuthType ? static_cast<uint32_t>(attrs.authType) : 0xFFFFFFFFU;
+        if (effSchedule.size() == kFailEnvWireSize &&
+            ReadLe32(effSchedule.data()) == kFailEnvMagic &&
+            ReadLe32(effSchedule.data() + 4U) == 1U) {
+            uint64_t envSched = ReadLe64(effSchedule.data() + 16U);
+            if (envSched != 0ULL) {
+                hintSchedId = envSched;
+            }
+        } else if (effSchedule.size() >= kVdiSuccessMinSize) {
+            uint64_t tid = ReadLe64(effSchedule.data());
+            if (tid != 0ULL) {
+                hintTemplateId = tid;
+            }
+            hintTokType = ReadLe32(effSchedule.data() + 8U + 25U);
+        }
+
         AuthContext ctx {};
-        if (!TakeAuthContextLocked(contextId, ctx)) {
+        bool fromTombstone = false;
+        size_t matchedIdx = 0;
+        if (!FindBestAuthContextLocked(contextId, hintSchedId, hintTemplateId, hintTokType,
+                                       nowMs, ctx, fromTombstone, matchedIdx)) {
+            dijun_ua_diag::Log(kUaDiagRole,
+                               "UpdateAuthenticationResult ctx=%llu rawLen=%zu effLen=%zu isTlv=%d liveCnt=%zu tombCnt=%zu rc=%d(no_ctx)",
+                               static_cast<unsigned long long>(contextId),
+                               scheduleResult.size(), effSchedule.size(), isTlv ? 1 : 0,
+                               authContexts_.size(), cancelledAuths_.size(), kResultBadParam);
             return kResultBadParam;
         }
 
+        auto consumeMatchedContext = [&](bool forceConsume) {
+            if (fromTombstone) {
+                if (matchedIdx < cancelledAuths_.size() &&
+                    cancelledAuths_[matchedIdx].contextId == ctx.contextId &&
+                    cancelledAuths_[matchedIdx].scheduleId == ctx.scheduleId) {
+                    cancelledAuths_.erase(cancelledAuths_.begin() + static_cast<ptrdiff_t>(matchedIdx));
+                }
+            } else if (forceConsume) {
+                if (matchedIdx < authContexts_.size() &&
+                    authContexts_[matchedIdx].contextId == ctx.contextId &&
+                    authContexts_[matchedIdx].scheduleId == ctx.scheduleId) {
+                    authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(matchedIdx));
+                }
+            }
+        };
+
         const UserRecord *u = FindUserConstLocked(ctx.userId);
         if (u == nullptr) {
+            consumeMatchedContext(true);
             return kResultNotEnrolled;
         }
         ComputeEnrolledStateLocked(*u, ctx.authType, enrolledState);
@@ -1308,18 +1539,39 @@ public:
             }
         }
 
-        bool hasAttrRc = false, hasAttrRem = false, hasAttrLock = false;
-        int32_t attrRc = 0, attrRem = 0, attrLockMs = 0;
-        std::vector<uint8_t> attrPayload;
-        bool isTlv = UnwrapAttributesScheduleResult(
-            scheduleResult, hasAttrRc, attrRc, hasAttrRem, attrRem, hasAttrLock, attrLockMs, attrPayload);
-        if (isTlv && hasAttrRc && attrRc != 0) {
+        if (fromTombstone || (isTlv && attrs.hasResultCode && attrs.resultCode == 2)) {
+            /* Cancel path (post-CancelAuthentication tombstone or VDI OnResult(CANCELED=2)):
+             * Consume the cancelled context cleanly without touching fs.remainAttempts or
+             * misreporting kResultFail(1) / false kResultLocked(9); strictly Fail-Closed
+             * (zero unlock token, zero rootSecret). */
+            const AuthFailureState *fs = FindFailureStateConstLocked(ctx.userId, ctx.authType);
+            int32_t curRemain = (fs != nullptr) ? fs->remainAttempts : kMaxPinAttempts;
+            int32_t curLockMs = 0;
+            if (fs != nullptr && fs->lockoutUntilMs > nowMs) {
+                uint64_t remLock = fs->lockoutUntilMs - nowMs;
+                curLockMs = (remLock > 0x7FFFFFFFULL) ? 0x7FFFFFFF : static_cast<int32_t>(remLock);
+            }
+            info.result = kResultCanceled;
+            info.remainAttempts = curRemain;
+            info.lockoutDuration = curLockMs;
+            info.token.clear();
+            info.rootSecret.clear();
+            consumeMatchedContext(true);
+            dijun_ua_diag::Log(kUaDiagRole,
+                               "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d tomb=%d tlvAttrRc=%d canceled=1 res=%d rem=%d rc=0",
+                               static_cast<unsigned long long>(contextId), ctx.userId, ctx.authType,
+                               fromTombstone ? 1 : 0, attrs.hasResultCode ? attrs.resultCode : -1,
+                               info.result, info.remainAttempts);
+            return kResultSuccess;
+        }
+
+        if (isTlv && attrs.hasResultCode && attrs.resultCode != 0) {
             AuthFailureState &fs = GetOrCreateFailureStateLocked(ctx.userId, ctx.authType);
-            fs.remainAttempts = hasAttrRem ? attrRem : (fs.remainAttempts > 0 ? fs.remainAttempts - 1 : 0);
-            if (attrRc == 3 || attrRc == kResultLocked || fs.remainAttempts <= 0) {
+            fs.remainAttempts = attrs.hasRemain ? attrs.remainAttempts : (fs.remainAttempts > 0 ? fs.remainAttempts - 1 : 0);
+            if (attrs.resultCode == 3 || attrs.resultCode == kResultLocked || fs.remainAttempts <= 0) {
                 fs.remainAttempts = 0;
-                int32_t dur = (hasAttrLock && attrLockMs > 0) ? attrLockMs : kLockoutDurationMs;
-                fs.lockoutUntilMs = GetMonotonicMs() + static_cast<uint64_t>(dur);
+                int32_t dur = (attrs.hasLockout && attrs.lockoutMs > 0) ? attrs.lockoutMs : kLockoutDurationMs;
+                fs.lockoutUntilMs = nowMs + static_cast<uint64_t>(dur);
                 info.result = kResultLocked;
                 info.lockoutDuration = dur;
                 info.remainAttempts = 0;
@@ -1330,13 +1582,14 @@ public:
             }
             info.token = MintFailureResultTlvLocked(*u, ctx, info.credentialId,
                                                     info.result, info.remainAttempts, info.lockoutDuration);
+            consumeMatchedContext(info.result == kResultLocked);
             dijun_ua_diag::Log(kUaDiagRole,
-                               "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d tlvAttrRc=%d res=%d rem=%d failTokLen=%zu",
+                               "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d tomb=%d tlvAttrRc=%d res=%d rem=%d failTokLen=%zu",
                                static_cast<unsigned long long>(contextId), ctx.userId, ctx.authType,
-                               attrRc, info.result, info.remainAttempts, info.token.size());
+                               fromTombstone ? 1 : 0, attrs.resultCode,
+                               info.result, info.remainAttempts, info.token.size());
             return kResultSuccess;
         }
-        const std::vector<uint8_t> &effSchedule = (isTlv && !attrPayload.empty()) ? attrPayload : scheduleResult;
 
         // Check structured 36B failure envelope ("DJUR") first if present:
         // [0..4) magic, [4..8) ver=1, [8..12) op, [12..16) reserved,
@@ -1358,12 +1611,13 @@ public:
                 info.lockoutDuration = (fs.remainAttempts == 0) ? kLockoutDurationMs : 0;
                 info.token = MintFailureResultTlvLocked(*u, ctx, info.credentialId,
                                                         info.result, info.remainAttempts, info.lockoutDuration);
+                consumeMatchedContext(info.result == kResultLocked);
                 return kResultSuccess;
             }
             fs.remainAttempts = envRemain >= 0 ? envRemain : 0;
             if (envResult == kResultLocked || fs.remainAttempts == 0 || envLockout > 0) {
                 int32_t lockMs = envLockout > 0 ? envLockout : kLockoutDurationMs;
-                fs.lockoutUntilMs = GetMonotonicMs() + static_cast<uint64_t>(lockMs);
+                fs.lockoutUntilMs = nowMs + static_cast<uint64_t>(lockMs);
                 info.result = kResultLocked;
                 info.lockoutDuration = lockMs;
                 info.remainAttempts = 0;
@@ -1374,6 +1628,7 @@ public:
             }
             info.token = MintFailureResultTlvLocked(*u, ctx, info.credentialId,
                                                     info.result, info.remainAttempts, info.lockoutDuration);
+            consumeMatchedContext(info.result == kResultLocked);
             // IMPORTANT: Always return kResultSuccess(0) from UpdateAuthenticationResult so
             // libuserauthservice.z.so parses AuthResultInfo.result instead of treating it as IPC error.
             return kResultSuccess;
@@ -1415,11 +1670,7 @@ public:
                 h.Final(fpHatDigest);
                 replayOk = !IsFpHatReplayedLocked(fpHatDigest);
             }
-            bool typeOk = (tokType == static_cast<uint32_t>(ctx.authType)) ||
-                          (ctx.authType == V4_0::AuthType::FINGERPRINT &&
-                           (tokType == 2U || tokType == 0x02000000U)) ||
-                          (ctx.authType == V4_0::AuthType::PIN &&
-                           (tokType == 0U || tokType == 1U || tokType == 0x01000000U));
+            bool typeOk = TokenTypeMatchesAuthType(ctx.authType, tokType);
             bool templateInSchedule = false;
             for (uint64_t tid : ctx.templateIds) {
                 if (tid == templateId && templateId != 0) {
@@ -1449,7 +1700,7 @@ public:
             }
             if (fs.remainAttempts <= 0) {
                 fs.remainAttempts = 0;
-                fs.lockoutUntilMs = GetMonotonicMs() + static_cast<uint64_t>(kLockoutDurationMs);
+                fs.lockoutUntilMs = nowMs + static_cast<uint64_t>(kLockoutDurationMs);
                 info.result = kResultLocked;
                 info.lockoutDuration = kLockoutDurationMs;
                 info.remainAttempts = 0;
@@ -1460,13 +1711,16 @@ public:
             }
             info.token = MintFailureResultTlvLocked(*u, ctx, info.credentialId,
                                                     info.result, info.remainAttempts, info.lockoutDuration);
+            consumeMatchedContext(info.result == kResultLocked);
             dijun_ua_diag::Log(kUaDiagRole,
-                               "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d unmatched effLen=%zu res=%d rem=%d failTokLen=%zu",
+                               "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d tomb=%d unmatched effLen=%zu res=%d rem=%d failTokLen=%zu",
                                static_cast<unsigned long long>(contextId), ctx.userId, ctx.authType,
-                               effSchedule.size(), info.result, info.remainAttempts, info.token.size());
+                               fromTombstone ? 1 : 0, effSchedule.size(), info.result, info.remainAttempts,
+                               info.token.size());
             return kResultSuccess;
         }
 
+        consumeMatchedContext(true);
         ResetFailureStateLocked(ctx.userId, ctx.authType);
         info.result = kResultSuccess;
         info.lockoutDuration = 0;
@@ -1491,8 +1745,9 @@ public:
 
         CacheUnlockLocked(ctx.userId, ctx.authType, ctx.authTrustLevel, info.token, enrolledState);
         dijun_ua_diag::Log(kUaDiagRole,
-                           "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d res=0 credId=%llu rootSecLen=%zu tokLen=%zu",
+                           "UpdateAuthenticationResult ctx=%llu uid=%d authType=%d tomb=%d res=0 credId=%llu rootSecLen=%zu tokLen=%zu",
                            static_cast<unsigned long long>(contextId), ctx.userId, ctx.authType,
+                           fromTombstone ? 1 : 0,
                            static_cast<unsigned long long>(info.credentialId),
                            info.rootSecret.size(), info.token.size());
         return kResultSuccess;
@@ -1501,7 +1756,12 @@ public:
     int32_t CancelAuthentication(uint64_t contextId) override
     {
         MutexGuard lock(&mu_);
-        EraseAuthContextLocked(contextId);
+        uint64_t nowMs = GetMonotonicMs();
+        PruneTransientStatesLocked(nowMs);
+        size_t moved = MoveAuthContextsToTombstoneLocked(contextId, nowMs);
+        dijun_ua_diag::Log(kUaDiagRole, "CancelAuthentication ctx=%llu moved=%zu liveCnt=%zu tombCnt=%zu rc=0",
+                           static_cast<unsigned long long>(contextId), moved,
+                           authContexts_.size(), cancelledAuths_.size());
         return kResultSuccess;
     }
 
@@ -2127,6 +2387,7 @@ private:
                     return kResultGeneralError;
                 }
                 InvalidateUserCacheLocked(userId);
+                PurgeUserTransientStatesLocked(userId);
                 return kResultSuccess;
             }
         }
@@ -2266,24 +2527,230 @@ private:
         }
     }
 
-    void EraseAuthContextLocked(uint64_t contextId)
+    void PruneTransientStatesLocked(uint64_t nowMs)
     {
-        for (size_t i = 0; i < authContexts_.size(); ++i) {
-            if (authContexts_[i].contextId == contextId) {
-                authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(i));
-                return;
+        for (size_t i = enrollSessions_.size(); i > 0; --i) {
+            const auto &s = enrollSessions_[i - 1U];
+            bool expiredAge = (nowMs >= s.createdAtMs && (nowMs - s.createdAtMs) > kEnrollSessionTtlMs);
+            bool expiredGrace = (s.closedByEditSession && nowMs >= s.closedAtMs &&
+                                 (nowMs - s.closedAtMs) > kEnrollCloseGraceMs);
+            if (!s.active || expiredAge || expiredGrace) {
+                enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+        for (size_t i = authContexts_.size(); i > 0; --i) {
+            const auto &c = authContexts_[i - 1U];
+            if (nowMs >= c.createdAtMs && (nowMs - c.createdAtMs) > kAuthContextTtlMs) {
+                authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+        for (size_t i = cancelledAuths_.size(); i > 0; --i) {
+            const auto &c = cancelledAuths_[i - 1U];
+            if (nowMs >= c.cancelledAtMs && (nowMs - c.cancelledAtMs) > kAuthCancelGraceMs) {
+                cancelledAuths_.erase(cancelledAuths_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+        for (size_t i = cancelledEnrolls_.size(); i > 0; --i) {
+            const auto &e = cancelledEnrolls_[i - 1U];
+            if (nowMs >= e.closedAtMs && (nowMs - e.closedAtMs) > kEnrollCancelGraceMs) {
+                cancelledEnrolls_.erase(cancelledEnrolls_.begin() + static_cast<ptrdiff_t>(i - 1U));
             }
         }
     }
 
-    bool TakeAuthContextLocked(uint64_t contextId, AuthContext &out)
+    void PurgeUserTransientStatesLocked(int32_t userId)
     {
-        for (size_t i = 0; i < authContexts_.size(); ++i) {
-            if (authContexts_[i].contextId == contextId) {
-                out = authContexts_[i];
-                authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(i));
-                return true;
+        for (size_t i = enrollSessions_.size(); i > 0; --i) {
+            if (enrollSessions_[i - 1U].userId == userId) {
+                enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(i - 1U));
             }
+        }
+        for (size_t i = authContexts_.size(); i > 0; --i) {
+            if (authContexts_[i - 1U].userId == userId) {
+                authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+        for (size_t i = cancelledAuths_.size(); i > 0; --i) {
+            if (cancelledAuths_[i - 1U].userId == userId) {
+                cancelledAuths_.erase(cancelledAuths_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+        for (size_t i = cancelledEnrolls_.size(); i > 0; --i) {
+            if (cancelledEnrolls_[i - 1U].userId == userId) {
+                cancelledEnrolls_.erase(cancelledEnrolls_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+    }
+
+    bool ConsumeCancelledEnrollTombstoneLocked(int32_t userId, const UnwrappedScheduleAttrs &attrs,
+        uint64_t nowMs, EnrollSession &outSess)
+    {
+        int bestScore = -1;
+        size_t bestIdx = 0;
+        for (size_t i = 0; i < cancelledEnrolls_.size(); ++i) {
+            const auto &e = cancelledEnrolls_[i];
+            if (e.userId != userId) {
+                continue;
+            }
+            if (nowMs >= e.closedAtMs && (nowMs - e.closedAtMs) > kEnrollCancelGraceMs) {
+                continue;
+            }
+            int score = 1;
+            if (attrs.hasScheduleId && attrs.scheduleId != 0ULL && e.scheduleId == attrs.scheduleId) {
+                score += 20;
+            }
+            if (attrs.hasAuthType && e.authType == attrs.authType) {
+                score += 8;
+            }
+            if (score >= bestScore) {
+                bestScore = score;
+                bestIdx = i;
+            }
+        }
+        if (bestScore < 0) {
+            return false;
+        }
+        outSess = cancelledEnrolls_[bestIdx];
+        cancelledEnrolls_.erase(cancelledEnrolls_.begin() + static_cast<ptrdiff_t>(bestIdx));
+        return true;
+    }
+
+    bool FindEnrollSessionLocked(int32_t userId, const UnwrappedScheduleAttrs &attrs,
+        const std::vector<uint8_t> &effResult, uint64_t nowMs,
+        size_t &outIdx, bool &outFromGrace) const
+    {
+        uint32_t hintTokType = 0xFFFFFFFFU;
+        if (effResult.size() >= kVdiSuccessMinSize) {
+            hintTokType = ReadLe32(effResult.data() + 8U + 25U);
+        }
+        int bestScore = -1;
+        size_t bestIdx = 0;
+        bool bestGrace = false;
+        for (size_t i = 0; i < enrollSessions_.size(); ++i) {
+            const auto &s = enrollSessions_[i];
+            if (!s.active || s.userId != userId) {
+                continue;
+            }
+            if (s.closedByEditSession && nowMs >= s.closedAtMs &&
+                (nowMs - s.closedAtMs) > kEnrollCloseGraceMs) {
+                continue;
+            }
+            int score = s.closedByEditSession ? 1 : 10;
+            if (attrs.hasScheduleId && attrs.scheduleId != 0ULL && s.scheduleId == attrs.scheduleId) {
+                score += 20;
+            }
+            if (attrs.hasAuthType && s.authType == attrs.authType) {
+                score += 8;
+            }
+            if (hintTokType != 0xFFFFFFFFU && TokenTypeMatchesAuthType(s.authType, hintTokType)) {
+                score += 6;
+            }
+            if (score >= bestScore) {
+                bestScore = score;
+                bestIdx = i;
+                bestGrace = s.closedByEditSession;
+            }
+        }
+        if (bestScore < 0) {
+            return false;
+        }
+        outIdx = bestIdx;
+        outFromGrace = bestGrace;
+        return true;
+    }
+
+    void EraseAuthContextByTypeLocked(uint64_t contextId, int32_t authType)
+    {
+        for (size_t i = authContexts_.size(); i > 0; --i) {
+            if (authContexts_[i - 1U].contextId == contextId &&
+                authContexts_[i - 1U].authType == authType) {
+                authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(i - 1U));
+            }
+        }
+    }
+
+    size_t MoveAuthContextsToTombstoneLocked(uint64_t contextId, uint64_t nowMs)
+    {
+        size_t moved = 0;
+        for (size_t i = authContexts_.size(); i > 0; --i) {
+            if (authContexts_[i - 1U].contextId == contextId) {
+                AuthContext tomb = authContexts_[i - 1U];
+                tomb.cancelledAtMs = nowMs;
+                authContexts_.erase(authContexts_.begin() + static_cast<ptrdiff_t>(i - 1U));
+                if (cancelledAuths_.size() >= kMaxCancelledAuths) {
+                    cancelledAuths_.erase(cancelledAuths_.begin());
+                }
+                cancelledAuths_.push_back(tomb);
+                ++moved;
+            }
+        }
+        return moved;
+    }
+
+    static int ScoreAuthContextCandidate(const AuthContext &c, uint64_t hintSchedId,
+        uint64_t hintTemplateId, uint32_t hintTokType)
+    {
+        int score = 1;
+        if (hintSchedId != 0ULL && c.scheduleId == hintSchedId) {
+            score += 16;
+        }
+        if (hintTemplateId != 0ULL) {
+            for (uint64_t tid : c.templateIds) {
+                if (tid == hintTemplateId) {
+                    score += 8;
+                    break;
+                }
+            }
+        }
+        if (hintTokType != 0xFFFFFFFFU && TokenTypeMatchesAuthType(c.authType, hintTokType)) {
+            score += 4;
+        }
+        return score;
+    }
+
+    bool FindBestAuthContextLocked(uint64_t contextId, uint64_t hintSchedId,
+        uint64_t hintTemplateId, uint32_t hintTokType, uint64_t nowMs,
+        AuthContext &out, bool &outFromTombstone, size_t &outIdx) const
+    {
+        int bestLiveScore = -1;
+        size_t bestLiveIdx = 0;
+        for (size_t i = 0; i < authContexts_.size(); ++i) {
+            if (authContexts_[i].contextId != contextId) {
+                continue;
+            }
+            int sc = ScoreAuthContextCandidate(authContexts_[i], hintSchedId, hintTemplateId, hintTokType);
+            if (sc >= bestLiveScore) {
+                bestLiveScore = sc;
+                bestLiveIdx = i;
+            }
+        }
+        if (bestLiveScore >= 0) {
+            out = authContexts_[bestLiveIdx];
+            outFromTombstone = false;
+            outIdx = bestLiveIdx;
+            return true;
+        }
+        int bestTombScore = -1;
+        size_t bestTombIdx = 0;
+        for (size_t i = 0; i < cancelledAuths_.size(); ++i) {
+            const auto &c = cancelledAuths_[i];
+            if (c.contextId != contextId) {
+                continue;
+            }
+            if (nowMs >= c.cancelledAtMs && (nowMs - c.cancelledAtMs) > kAuthCancelGraceMs) {
+                continue;
+            }
+            int sc = ScoreAuthContextCandidate(c, hintSchedId, hintTemplateId, hintTokType);
+            if (sc >= bestTombScore) {
+                bestTombScore = sc;
+                bestTombIdx = i;
+            }
+        }
+        if (bestTombScore >= 0) {
+            out = cancelledAuths_[bestTombIdx];
+            outFromTombstone = true;
+            outIdx = bestTombIdx;
+            return true;
         }
         return false;
     }
@@ -2518,15 +2985,136 @@ private:
     uint64_t nextExecutorIndex_ = 1ULL;
     uint64_t nextCredentialId_ = 1ULL;
     uint64_t nextScheduleId_ = 1ULL;
+    uint64_t initCount_ = 0ULL;
     std::vector<RegisteredExecutor> executors_;
     std::vector<UserRecord> users_;
     std::vector<AuthFailureState> failureStates_;
     std::vector<AuthContext> authContexts_;
+    std::vector<AuthContext> cancelledAuths_;
     std::vector<CachedUnlock> cachedUnlocks_;
     EditSession editSession_;
-    EnrollSession enrollSession_;
+    std::vector<EnrollSession> enrollSessions_;
+    std::vector<EnrollSession> cancelledEnrolls_;
     sptr<V4_0::IMessageCallback> msgCallback_;
 };
+
+// Lightweight RefBase facade delegating to a single process-wide UserAuthInterfaceStageB
+// instance so multiple HDF bindings share one coherent mutex-guarded state (matching upstream OHOS).
+class UserAuthSingletonFacade final : public OHOS::HDI::UserAuth::V4_1::IUserAuthInterface {
+public:
+    explicit UserAuthSingletonFacade(UserAuthInterfaceStageB *target) : target_(target) {}
+    ~UserAuthSingletonFacade() override = default;
+
+    int32_t Init(const std::string &deviceUdid) override { return target_->Init(deviceUdid); }
+    int32_t AddExecutor(const V4_0::ExecutorRegisterInfo &info, uint64_t &index,
+        std::vector<uint8_t> &publicKey, std::vector<uint64_t> &templateIds) override
+    { return target_->AddExecutor(info, index, publicKey, templateIds); }
+    int32_t DeleteExecutor(uint64_t index) override { return target_->DeleteExecutor(index); }
+    int32_t OpenSession(int32_t userId, std::vector<uint8_t> &challenge) override
+    { return target_->OpenSession(userId, challenge); }
+    int32_t CloseSession(int32_t userId) override { return target_->CloseSession(userId); }
+    int32_t BeginEnrollment(const std::vector<uint8_t> &authToken, const V4_0::EnrollParam &param,
+        V4_0::ScheduleInfo &info) override
+    { return target_->BeginEnrollment(authToken, param, info); }
+    int32_t BeginEnrollmentExt(const std::vector<uint8_t> &authToken, const V4_1::EnrollParamExt &param,
+        V4_0::ScheduleInfo &info) override
+    { return target_->BeginEnrollmentExt(authToken, param, info); }
+    int32_t UpdateEnrollmentResult(int32_t userId, const std::vector<uint8_t> &scheduleResult,
+        V4_0::EnrollResultInfo &info) override
+    { return target_->UpdateEnrollmentResult(userId, scheduleResult, info); }
+    int32_t CancelEnrollment(int32_t userId) override { return target_->CancelEnrollment(userId); }
+    int32_t DeleteCredential(int32_t userId, uint64_t credentialId, const std::vector<uint8_t> &authToken,
+        V4_0::CredentialOperateResult &operateResult) override
+    { return target_->DeleteCredential(userId, credentialId, authToken, operateResult); }
+    int32_t GetCredential(int32_t userId, int32_t authType, std::vector<V4_0::CredentialInfo> &infos) override
+    { return target_->GetCredential(userId, authType, infos); }
+    int32_t GetUserInfo(int32_t userId, uint64_t &secureUid, int32_t &pinSubType,
+        std::vector<V4_0::EnrolledInfo> &infos) override
+    { return target_->GetUserInfo(userId, secureUid, pinSubType, infos); }
+    int32_t DeleteUser(int32_t userId, const std::vector<uint8_t> &authToken,
+        std::vector<V4_0::CredentialInfo> &deletedInfos, std::vector<uint8_t> &rootSecret) override
+    { return target_->DeleteUser(userId, authToken, deletedInfos, rootSecret); }
+    int32_t EnforceDeleteUser(int32_t userId, std::vector<V4_0::CredentialInfo> &deletedInfos) override
+    { return target_->EnforceDeleteUser(userId, deletedInfos); }
+    int32_t BeginAuthentication(uint64_t contextId, const V4_0::AuthParam &param,
+        std::vector<V4_0::ScheduleInfo> &scheduleInfos) override
+    { return target_->BeginAuthentication(contextId, param, scheduleInfos); }
+    int32_t BeginAuthenticationExt(uint64_t contextId, const V4_1::AuthParamExt &param,
+        std::vector<V4_0::ScheduleInfo> &scheduleInfos) override
+    { return target_->BeginAuthenticationExt(contextId, param, scheduleInfos); }
+    int32_t UpdateAuthenticationResult(uint64_t contextId, const std::vector<uint8_t> &scheduleResult,
+        V4_0::AuthResultInfo &info, V4_0::EnrolledState &enrolledState) override
+    { return target_->UpdateAuthenticationResult(contextId, scheduleResult, info, enrolledState); }
+    int32_t CancelAuthentication(uint64_t contextId) override { return target_->CancelAuthentication(contextId); }
+    int32_t UpdateIdentificationResult(uint64_t contextId, const std::vector<uint8_t> &scheduleResult,
+        V4_0::IdentifyResultInfo &info) override
+    { return target_->UpdateIdentificationResult(contextId, scheduleResult, info); }
+    int32_t CancelIdentification(uint64_t contextId) override { return target_->CancelIdentification(contextId); }
+    int32_t GetAvailableStatus(int32_t userId, int32_t authType, uint32_t authTrustLevel,
+        int32_t &checkResult) override
+    { return target_->GetAvailableStatus(userId, authType, authTrustLevel, checkResult); }
+    int32_t GetValidSolution(int32_t userId, const std::vector<int32_t> &authTypes,
+        uint32_t authTrustLevel, std::vector<int32_t> &validTypes) override
+    { return target_->GetValidSolution(userId, authTypes, authTrustLevel, validTypes); }
+    int32_t BeginIdentification(uint64_t contextId, int32_t authType, const std::vector<uint8_t> &challenge,
+        uint32_t executorSensorHint, V4_0::ScheduleInfo &scheduleInfo) override
+    { return target_->BeginIdentification(contextId, authType, challenge, executorSensorHint, scheduleInfo); }
+    int32_t GetAllUserInfo(std::vector<V4_0::UserInfo> &userInfos) override
+    { return target_->GetAllUserInfo(userInfos); }
+    int32_t GetAllExtUserInfo(std::vector<V4_0::ExtUserInfo> &userInfos) override
+    { return target_->GetAllExtUserInfo(userInfos); }
+    int32_t GetEnrolledState(int32_t userId, int32_t authType, V4_0::EnrolledState &enrolledState) override
+    { return target_->GetEnrolledState(userId, authType, enrolledState); }
+    int32_t CheckReuseUnlockResult(const V4_0::ReuseUnlockParam &param, V4_0::ReuseUnlockInfo &reuseInfo) override
+    { return target_->CheckReuseUnlockResult(param, reuseInfo); }
+    int32_t SendMessage(uint64_t scheduleId, int32_t srcRole, const std::vector<uint8_t> &msg) override
+    { return target_->SendMessage(scheduleId, srcRole, msg); }
+    int32_t RegisterMessageCallback(const sptr<V4_0::IMessageCallback> &messageCallback) override
+    { return target_->RegisterMessageCallback(messageCallback); }
+    int32_t PrepareRemoteAuth(const std::string &remoteUdid) override
+    { return target_->PrepareRemoteAuth(remoteUdid); }
+    int32_t GetLocalScheduleFromMessage(const std::string &remoteUdid, const std::vector<uint8_t> &message,
+        V4_0::ScheduleInfo &scheduleInfo) override
+    { return target_->GetLocalScheduleFromMessage(remoteUdid, message, scheduleInfo); }
+    int32_t GetSignedExecutorInfo(const std::vector<int32_t> &authTypes, int32_t executorRole,
+        const std::string &remoteUdid, std::vector<uint8_t> &signedExecutorInfo) override
+    { return target_->GetSignedExecutorInfo(authTypes, executorRole, remoteUdid, signedExecutorInfo); }
+    int32_t GetAuthResultFromMessage(const std::string &remoteUdid, const std::vector<uint8_t> &message,
+        V4_0::AuthResultInfo &authResultInfo) override
+    { return target_->GetAuthResultFromMessage(remoteUdid, message, authResultInfo); }
+    int32_t SetGlobalConfigParam(const V4_0::GlobalConfigParam &param) override
+    { return target_->SetGlobalConfigParam(param); }
+    int32_t GetCredentialById(uint64_t credentialId, V4_0::CredentialInfo &info) override
+    { return target_->GetCredentialById(credentialId, info); }
+    int32_t VerifyAuthToken(const std::vector<uint8_t> &tokenIn, uint64_t allowableDuration,
+        V4_0::UserAuthTokenPlain &tokenPlain, std::vector<uint8_t> &rootSecret) override
+    { return target_->VerifyAuthToken(tokenIn, allowableDuration, tokenPlain, rootSecret); }
+    int32_t UpdateAbandonResult(int32_t userId, const std::vector<uint8_t> &scheduleResult,
+        std::vector<V4_0::CredentialInfo> &infos) override
+    { return target_->UpdateAbandonResult(userId, scheduleResult, infos); }
+    int32_t ClearUnavailableCredential(const std::vector<int32_t> &userIds,
+        std::vector<V4_0::CredentialInfo> &infos) override
+    { return target_->ClearUnavailableCredential(userIds, infos); }
+    int32_t GetVersion(uint32_t &majorVer, uint32_t &minorVer) override
+    { return target_->GetVersion(majorVer, minorVer); }
+
+private:
+    UserAuthInterfaceStageB *target_;
+};
+
+pthread_once_t g_singleton_once = PTHREAD_ONCE_INIT;
+UserAuthInterfaceStageB *g_process_stageb = nullptr;
+
+void InitProcessStageBOnce(void)
+{
+    g_process_stageb = new (std::nothrow) UserAuthInterfaceStageB();
+}
+
+UserAuthInterfaceStageB *GetProcessStageB()
+{
+    (void)::pthread_once(&g_singleton_once, InitProcessStageBOnce);
+    return g_process_stageb;
+}
 
 } // namespace dijun_stageb
 
@@ -2540,10 +3128,20 @@ extern "C" __attribute__((visibility("default"), aligned(4096))) void __cfi_chec
     (void)targetAddr;
     (void)diagData;
 }
+#endif
 
 extern "C" __attribute__((visibility("default")))
 OHOS::HDI::UserAuth::V4_1::IUserAuthInterface *UserAuthInterfaceImplGetInstance(void)
 {
-    return new (std::nothrow) UserAuthInterfaceStageB();
+    UserAuthInterfaceStageB *core = dijun_stageb::GetProcessStageB();
+    if (core == nullptr) {
+        return nullptr;
+    }
+    return new (std::nothrow) dijun_stageb::UserAuthSingletonFacade(core);
 }
-#endif
+
+extern "C" __attribute__((visibility("default")))
+void UserAuthInterfaceImplRelease(OHOS::HDI::UserAuth::V4_1::IUserAuthInterface *instance)
+{
+    delete instance;
+}

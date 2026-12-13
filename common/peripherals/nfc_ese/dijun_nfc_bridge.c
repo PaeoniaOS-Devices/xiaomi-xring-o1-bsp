@@ -38,13 +38,31 @@
 #include <unistd.h>
 
 #include "dijun_nfc_hce_proto.h"
+#include "dijun_sn220u_rf_cfg.h"
 #include "nfc_hce_engine.h"
 
-#define UID_ROOT            0U
-#define NFC_BRIDGE_TAG      "w49b-nfc-sn220u-single-owner-20261129"
-#define NFC_DIAG_CAP_BYTES  (128 * 1024)
-#define NFC_ACCESS_CONF_DEF "/data/vendor/dijun/nfc_access_cards.conf"
-#define NFC_MAX_CLIENTS     8U
+#define UID_ROOT                0U
+#define NFC_BRIDGE_TAG          "mod10-b1-nfc-sn220u-pll38m4-20261205"
+#define NFC_DIAG_CAP_BYTES      (128 * 1024)
+#define NFC_DIAG_ROTATE_BYTES   (96 * 1024)
+#define NFC_DIAG_INIT_BURST     16U
+#define NFC_DIAG_SUMMARY_FRAMES 500ULL
+#define NFC_DIAG_SUMMARY_SEC    60LL
+#define NFC_ACCESS_CONF_DEF     "/data/vendor/dijun/nfc_access_cards.conf"
+#define NFC_MAX_CLIENTS         8U
+#define NFC_SOCK_READ_TIMEOUT_MS   1000
+#define NFC_SOCK_WRITE_TIMEOUT_MS  500
+#define NFC_EOF_BACKOFF_MIN_MS     2U
+#define NFC_EOF_BACKOFF_MAX_MS     250U
+#define NFC_ERR_BACKOFF_MIN_MS     5U
+#define NFC_ERR_BACKOFF_MAX_MS     250U
+#define NFC_PLL_REARM_MIN_MS       2000LL
+#define NFC_PLL_REARM_MAX_MS       60000LL
+#define NFC_PLL_REARM_WINDOW_MS    60000LL
+#define NFC_PLL_REARM_WINDOW_MAX   5U
+#define NFC_PLL_STABLE_RESET_MS    5000LL
+#define NFC_PLL_PENDING_RSP_MAX    4U
+#define NFC_PLL_PENDING_RSP_TTL_MS 1500LL
 
 struct bridge_cfg {
     const char *sock_path;
@@ -64,14 +82,86 @@ static int g_stop_wfd = -1;
 static pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_diag_capped = 0;
 
+struct nfc_diag_rate_state {
+    uint64_t total_frames;
+    uint64_t burst_logged;
+    uint64_t suppressed;
+    int64_t  last_summary_sec;
+    int64_t  last_emit_sec;
+    uint8_t  last_h0;
+    uint8_t  last_h1;
+    uint8_t  last_h2;
+    uint8_t  last_b3;
+    uint8_t  last_rf_mode;
+    int      has_last;
+};
+
+static struct nfc_diag_rate_state g_rx_diag_rate;
+static struct nfc_diag_rate_state g_tx_diag_rate;
+
 static pthread_once_t g_chip_once = PTHREAD_ONCE_INIT;
 static char g_cached_chip_type[16] = "sn220u";
+
+static int64_t nfc_boot_now_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) {
+        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool nfc_path_is_canonical_safe(const char *path)
+{
+    if (!path || path[0] != '/') return false;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (p[0] == '/' && p[1] == '/') return false;
+        if (p[0] == '/') {
+            const char *seg = p + 1;
+            if (seg[0] == '\0') return false;
+            if (seg[0] == '.' && (seg[1] == '\0' || seg[1] == '/')) return false;
+            if (seg[0] == '.' && seg[1] == '.' && (seg[2] == '\0' || seg[2] == '/')) return false;
+        }
+    }
+    return true;
+}
+
+static int nfc_open_reg_nofollow(const char *path, int flags, mode_t mode)
+{
+    if (!nfc_path_is_canonical_safe(path)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    return fd;
+}
 
 static void detect_nfc_chip_once(void)
 {
     const char *p = getenv("DIJUN_NFC_CHIP_SYSFS");
     if (!p || !p[0]) p = "/sys/nfc/nfc_chip_type";
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int fd = nfc_path_is_canonical_safe(p) ? open(p, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) : -1;
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || S_ISFIFO(st.st_mode) || S_ISDIR(st.st_mode) || S_ISSOCK(st.st_mode)) {
+            close(fd);
+            fd = -1;
+        }
+    }
     if (fd >= 0) {
         char buf[32];
         ssize_t n = read(fd, buf, sizeof(buf) - 1U);
@@ -104,42 +194,232 @@ static inline int is_stopped(void)
     return __atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) != 0;
 }
 
-static void nfc_diag_log(const struct bridge_cfg *cfg, const char *fmt, ...)
+static void nfc_diag_reset_rates(void)
+{
+    pthread_mutex_lock(&g_diag_mu);
+    memset(&g_rx_diag_rate, 0, sizeof(g_rx_diag_rate));
+    memset(&g_tx_diag_rate, 0, sizeof(g_tx_diag_rate));
+    g_diag_capped = 0;
+    pthread_mutex_unlock(&g_diag_mu);
+}
+
+static void nfc_diag_prepare_startup(const struct bridge_cfg *cfg)
 {
     const char *path = (cfg && cfg->diag_log && cfg->diag_log[0]) ? cfg->diag_log : "/data/vendor/nfc_bridge_diag.log";
     pthread_mutex_lock(&g_diag_mu);
-    if (g_diag_capped) {
-        pthread_mutex_unlock(&g_diag_mu);
-        return;
-    }
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    g_diag_capped = 0;
+    memset(&g_rx_diag_rate, 0, sizeof(g_rx_diag_rate));
+    memset(&g_tx_diag_rate, 0, sizeof(g_tx_diag_rate));
+    int fd = nfc_open_reg_nofollow(path, O_WRONLY, 0644);
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size >= NFC_DIAG_CAP_BYTES) {
-            static const char cap[] = "[nfc-bridge] capped=1 (128KiB limit reached)\n";
-            (void)write(fd, cap, sizeof(cap) - 1U);
-            g_diag_capped = 1;
-            close(fd);
-            pthread_mutex_unlock(&g_diag_mu);
-            return;
+        if (fstat(fd, &st) == 0 && st.st_size >= NFC_DIAG_ROTATE_BYTES) {
+            if (ftruncate(fd, 0) == 0) {
+                struct timespec ts;
+                memset(&ts, 0, sizeof(ts));
+                (void)clock_gettime(CLOCK_BOOTTIME, &ts);
+                char hdr[160];
+                int n = snprintf(hdr, sizeof(hdr),
+                                 "[%lld.%06ld] [nfc-bridge] rotated_diag prev_bytes=%lld cap=%d\n",
+                                 (long long)ts.tv_sec, (long)(ts.tv_nsec / 1000L),
+                                 (long long)st.st_size, NFC_DIAG_CAP_BYTES);
+                if (n > 0) {
+                    (void)write(fd, hdr, (size_t)n);
+                }
+            }
         }
-        struct timespec ts;
-        memset(&ts, 0, sizeof(ts));
-        (void)clock_gettime(CLOCK_BOOTTIME, &ts);
-        char buf[384];
-        int pfx = snprintf(buf, sizeof(buf), "[%lld.%06ld] ", (long long)ts.tv_sec, (long)(ts.tv_nsec / 1000L));
-        if (pfx < 0) pfx = 0;
-        if ((size_t)pfx >= sizeof(buf)) pfx = (int)(sizeof(buf) - 1U);
-        va_list ap;
-        va_start(ap, fmt);
-        int body = vsnprintf(buf + pfx, sizeof(buf) - (size_t)pfx, fmt, ap);
-        va_end(ap);
-        size_t total = (size_t)pfx + (body > 0 ? (size_t)body : 0U);
-        if (total >= sizeof(buf) - 1U) total = sizeof(buf) - 2U;
-        buf[total++] = '\n';
-        (void)write(fd, buf, total);
         close(fd);
     }
+    pthread_mutex_unlock(&g_diag_mu);
+}
+
+static int nfc_nci_is_key_lifecycle_frame(uint8_t h0, uint8_t h1)
+{
+    /* Always treat CORE_RESET/INIT/POWER_SUB_STATE/ERROR and RF_DISCOVER/ACTIVATED/DEACTIVATE
+     * as key lifecycle frames; suppress noisy NCI Data (MT==0), CONN_CREDITS (60 06),
+     * and repetitive RF_FIELD_INFO (61 07) under normal polling. */
+    if ((h0 == 0x20U || h0 == 0x40U || h0 == 0x60U) &&
+        (h1 == 0x00U || h1 == 0x01U || h1 == 0x09U || h1 == 0x07U || h1 == 0x08U)) {
+        return 1;
+    }
+    if ((h0 == 0x21U || h0 == 0x41U || h0 == 0x61U) &&
+        (h1 == 0x03U || h1 == 0x05U || h1 == 0x06U)) {
+        return 1;
+    }
+    return 0;
+}
+
+static void nfc_diag_write_locked(const struct bridge_cfg *cfg, const char *line_body)
+{
+    const char *path = (cfg && cfg->diag_log && cfg->diag_log[0]) ? cfg->diag_log : "/data/vendor/nfc_bridge_diag.log";
+    if (g_diag_capped) {
+        return;
+    }
+    int fd = nfc_open_reg_nofollow(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size >= NFC_DIAG_CAP_BYTES) {
+        static const char cap[] = "[nfc-bridge] capped=1 (128KiB limit reached)\n";
+        (void)write(fd, cap, sizeof(cap) - 1U);
+        g_diag_capped = 1;
+        close(fd);
+        return;
+    }
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_BOOTTIME, &ts);
+    char buf[384];
+    int n = snprintf(buf, sizeof(buf), "[%lld.%06ld] %s\n",
+                     (long long)ts.tv_sec, (long)(ts.tv_nsec / 1000L), line_body);
+    if (n > 0) {
+        size_t wr = (size_t)n < sizeof(buf) ? (size_t)n : (sizeof(buf) - 1U);
+        (void)write(fd, buf, wr);
+    }
+    close(fd);
+}
+
+static void nfc_diag_log(const struct bridge_cfg *cfg, const char *fmt, ...)
+{
+    char body[320];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+    pthread_mutex_lock(&g_diag_mu);
+    nfc_diag_write_locked(cfg, body);
+    pthread_mutex_unlock(&g_diag_mu);
+}
+
+static void nfc_diag_log_rx_frame(const struct bridge_cfg *cfg, size_t frame_len,
+                                  uint8_t h0, uint8_t h1, uint8_t h2, uint8_t b3, uint8_t rf_mode)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_BOOTTIME, &ts);
+    int64_t now_s = (int64_t)ts.tv_sec;
+
+    pthread_mutex_lock(&g_diag_mu);
+    struct nfc_diag_rate_state *rs = &g_rx_diag_rate;
+    rs->total_frames++;
+    int rf_changed = (!rs->has_last || rs->last_rf_mode != rf_mode);
+    int same_sig = (rs->has_last && rs->last_h0 == h0 && rs->last_h1 == h1 &&
+                    rs->last_h2 == h2 && rs->last_b3 == b3 && rs->last_rf_mode == rf_mode);
+    int key_frame = nfc_nci_is_key_lifecycle_frame(h0, h1);
+    int emit = 0;
+
+    if (rs->burst_logged < NFC_DIAG_INIT_BURST) {
+        rs->burst_logged++;
+        emit = 1;
+    } else if (rf_changed) {
+        emit = 1;
+    } else if (key_frame && (!same_sig || (now_s - rs->last_emit_sec) >= 5LL)) {
+        emit = 1;
+    }
+
+    if (emit) {
+        char body[320];
+        if (rs->suppressed > 0ULL) {
+            snprintf(body, sizeof(body),
+                     "rx len=%zu hdr=%02x%02x%02x b3=%02x rf_mode=%u (suppressed=%llu total=%llu)",
+                     frame_len, h0, h1, h2, b3, (unsigned)rf_mode,
+                     (unsigned long long)rs->suppressed, (unsigned long long)rs->total_frames);
+            rs->suppressed = 0ULL;
+            rs->last_summary_sec = now_s;
+        } else {
+            snprintf(body, sizeof(body), "rx len=%zu hdr=%02x%02x%02x b3=%02x rf_mode=%u",
+                     frame_len, h0, h1, h2, b3, (unsigned)rf_mode);
+        }
+        rs->last_emit_sec = now_s;
+        nfc_diag_write_locked(cfg, body);
+    } else {
+        rs->suppressed++;
+        if (rs->suppressed >= NFC_DIAG_SUMMARY_FRAMES ||
+            (rs->last_summary_sec == 0LL ? 0 : (now_s - rs->last_summary_sec) >= NFC_DIAG_SUMMARY_SEC)) {
+            char body[320];
+            snprintf(body, sizeof(body),
+                     "rx_summary suppressed=%llu total=%llu last_hdr=%02x%02x%02x b3=%02x rf_mode=%u",
+                     (unsigned long long)rs->suppressed, (unsigned long long)rs->total_frames,
+                     h0, h1, h2, b3, (unsigned)rf_mode);
+            rs->suppressed = 0ULL;
+            rs->last_summary_sec = now_s;
+            rs->last_emit_sec = now_s;
+            nfc_diag_write_locked(cfg, body);
+        } else if (rs->last_summary_sec == 0LL) {
+            rs->last_summary_sec = now_s;
+        }
+    }
+    rs->last_h0 = h0;
+    rs->last_h1 = h1;
+    rs->last_h2 = h2;
+    rs->last_b3 = b3;
+    rs->last_rf_mode = rf_mode;
+    rs->has_last = 1;
+    pthread_mutex_unlock(&g_diag_mu);
+}
+
+static void nfc_diag_log_tx_frame(const struct bridge_cfg *cfg, uint32_t len,
+                                  ssize_t w, int werr, uint8_t h0, uint8_t h1, uint8_t h2, int rc)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_BOOTTIME, &ts);
+    int64_t now_s = (int64_t)ts.tv_sec;
+
+    pthread_mutex_lock(&g_diag_mu);
+    struct nfc_diag_rate_state *ts_st = &g_tx_diag_rate;
+    ts_st->total_frames++;
+    int is_err = (rc != 0 || werr != 0 || w != (ssize_t)len);
+    int same_sig = (ts_st->has_last && ts_st->last_h0 == h0 && ts_st->last_h1 == h1 && ts_st->last_h2 == h2);
+    int key_frame = nfc_nci_is_key_lifecycle_frame(h0, h1);
+    int emit = 0;
+
+    if (is_err) {
+        emit = 1;
+    } else if (ts_st->burst_logged < NFC_DIAG_INIT_BURST) {
+        ts_st->burst_logged++;
+        emit = 1;
+    } else if (key_frame && (!same_sig || (now_s - ts_st->last_emit_sec) >= 5LL)) {
+        emit = 1;
+    }
+
+    if (emit) {
+        char body[320];
+        if (ts_st->suppressed > 0ULL) {
+            snprintf(body, sizeof(body),
+                     "tx dev len=%u w=%zd errno=%d hdr=%02x%02x%02x rc=%d (suppressed=%llu total=%llu)",
+                     len, w, werr, h0, h1, h2, rc,
+                     (unsigned long long)ts_st->suppressed, (unsigned long long)ts_st->total_frames);
+            ts_st->suppressed = 0ULL;
+            ts_st->last_summary_sec = now_s;
+        } else {
+            snprintf(body, sizeof(body), "tx dev len=%u w=%zd errno=%d hdr=%02x%02x%02x rc=%d",
+                     len, w, werr, h0, h1, h2, rc);
+        }
+        ts_st->last_emit_sec = now_s;
+        nfc_diag_write_locked(cfg, body);
+    } else {
+        ts_st->suppressed++;
+        if (ts_st->suppressed >= NFC_DIAG_SUMMARY_FRAMES ||
+            (ts_st->last_summary_sec == 0LL ? 0 : (now_s - ts_st->last_summary_sec) >= NFC_DIAG_SUMMARY_SEC)) {
+            char body[320];
+            snprintf(body, sizeof(body),
+                     "tx_summary suppressed=%llu total=%llu last_hdr=%02x%02x%02x rc=%d",
+                     (unsigned long long)ts_st->suppressed, (unsigned long long)ts_st->total_frames,
+                     h0, h1, h2, rc);
+            ts_st->suppressed = 0ULL;
+            ts_st->last_summary_sec = now_s;
+            ts_st->last_emit_sec = now_s;
+            nfc_diag_write_locked(cfg, body);
+        } else if (ts_st->last_summary_sec == 0LL) {
+            ts_st->last_summary_sec = now_s;
+        }
+    }
+    ts_st->last_h0 = h0;
+    ts_st->last_h1 = h1;
+    ts_st->last_h2 = h2;
+    ts_st->has_last = 1;
     pthread_mutex_unlock(&g_diag_mu);
 }
 
@@ -177,35 +457,71 @@ static int ensure_parent_dir(const char *path)
     return 0;
 }
 
-static int write_full(int fd, const void *buf, size_t len)
+static int write_full_timeout(int fd, const void *buf, size_t len, int timeout_ms)
 {
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
+    int64_t deadline = nfc_boot_now_ms() + (int64_t)timeout_ms;
     while (off < len) {
-        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n == 0) return -1;
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err != EAGAIN && err != EWOULDBLOCK) return -1;
+        int64_t rem = deadline - nfc_boot_now_ms();
+        if (rem <= 0 || is_stopped()) return -1;
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
             return -1;
         }
-        off += (size_t)n;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
     }
     return 0;
 }
 
-static int read_full(int fd, void *buf, size_t len)
+static int read_full_timeout(int fd, void *buf, size_t len, int timeout_ms)
 {
     uint8_t *p = (uint8_t *)buf;
     size_t off = 0;
+    int64_t deadline = nfc_boot_now_ms() + (int64_t)timeout_ms;
     while (off < len) {
-        ssize_t n = recv(fd, p + off, len - off, 0);
+        ssize_t n = recv(fd, p + off, len - off, MSG_DONTWAIT);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
         if (n == 0) return -1;
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        int err = errno;
+        if (err == EINTR) continue;
+        if (err != EAGAIN && err != EWOULDBLOCK) return -1;
+        int64_t rem = deadline - nfc_boot_now_ms();
+        if (rem <= 0 || is_stopped()) return -1;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
             return -1;
         }
-        off += (size_t)n;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return -1;
+        if ((pfd.revents & POLLHUP) != 0 && (pfd.revents & POLLIN) == 0) return -1;
     }
     return 0;
+}
+
+static int write_full(int fd, const void *buf, size_t len)
+{
+    return write_full_timeout(fd, buf, len, NFC_SOCK_WRITE_TIMEOUT_MS);
+}
+
+static int read_full(int fd, void *buf, size_t len)
+{
+    return read_full_timeout(fd, buf, len, NFC_SOCK_READ_TIMEOUT_MS);
 }
 
 /* NXP SN220U I2C autonomous LPM standby wakeup retry (matches OS4 phTmlNfc) */
@@ -234,6 +550,99 @@ static ssize_t write_nci_with_lpm_wakeup(int dfd, const uint8_t *buf, size_t len
     return -1;
 }
 
+struct nfc_pll_guard_state {
+    int64_t  last_rearm_ms;
+    int64_t  last_6121_ms;
+    int64_t  backoff_ms;
+    int64_t  window_start_ms;
+    uint32_t window_rearms;
+    uint32_t total_rearms;
+    uint32_t suppressed_rearms;
+    int      circuit_open_logged;
+};
+
+static void nfc_pll_guard_reset(struct nfc_pll_guard_state *pg)
+{
+    if (!pg) return;
+    pg->last_rearm_ms = 0LL;
+    pg->last_6121_ms = 0LL;
+    pg->backoff_ms = NFC_PLL_REARM_MIN_MS;
+    pg->window_start_ms = 0LL;
+    pg->window_rearms = 0U;
+    pg->circuit_open_logged = 0;
+}
+
+static bool nfc_pll_guard_can_reset_on_healthy(const struct nfc_pll_guard_state *pg,
+                                               int64_t now_ms)
+{
+    if (!pg) return false;
+    if (pg->last_rearm_ms == 0LL && pg->last_6121_ms == 0LL) return false;
+    if (pg->last_rearm_ms != 0LL &&
+        (now_ms < pg->last_rearm_ms || (now_ms - pg->last_rearm_ms) < NFC_PLL_STABLE_RESET_MS)) {
+        return false;
+    }
+    if (pg->last_6121_ms != 0LL &&
+        (now_ms < pg->last_6121_ms || (now_ms - pg->last_6121_ms) < NFC_PLL_STABLE_RESET_MS)) {
+        return false;
+    }
+    return true;
+}
+
+/* Exponential backoff (2s -> 4s -> 8s -> 16s -> 32s -> 60s) + 60s sliding-window
+ * cap (max 5 rearms/60s: 0s, 2s, 6s, 14s, 30s -> #6 inside 60s trips breaker) so
+ * persistent 0x61 0x21 RF PLL unlock storms cannot spin I2C/CPU or block #10B sleep. */
+static bool nfc_pll_guard_should_rearm(struct nfc_pll_guard_state *pg, int64_t now_ms,
+                                       bool *out_just_opened_circuit)
+{
+    if (out_just_opened_circuit) *out_just_opened_circuit = false;
+    if (!pg) return false;
+    int64_t stamp = (now_ms > 0LL) ? now_ms : 1LL;
+    /* Record EVERY 0x61 0x21 (including suppressed) so delayed unrelated NTFs during
+     * an ongoing storm cannot prematurely reset backoff or the 60s circuit breaker. */
+    pg->last_6121_ms = stamp;
+    if (pg->backoff_ms < NFC_PLL_REARM_MIN_MS) {
+        pg->backoff_ms = NFC_PLL_REARM_MIN_MS;
+    }
+    if (pg->window_start_ms == 0LL || now_ms < pg->window_start_ms ||
+        (now_ms - pg->window_start_ms) >= NFC_PLL_REARM_WINDOW_MS) {
+        pg->window_start_ms = stamp;
+        pg->window_rearms = 0U;
+        pg->circuit_open_logged = 0;
+    }
+    if (pg->window_rearms >= NFC_PLL_REARM_WINDOW_MAX) {
+        pg->suppressed_rearms++;
+        if (!pg->circuit_open_logged) {
+            pg->circuit_open_logged = 1;
+            if (out_just_opened_circuit) *out_just_opened_circuit = true;
+        }
+        return false;
+    }
+    bool first_rearm = (pg->last_rearm_ms == 0LL);
+    if (!first_rearm && now_ms >= pg->last_rearm_ms &&
+        (now_ms - pg->last_rearm_ms) < pg->backoff_ms) {
+        pg->suppressed_rearms++;
+        return false;
+    }
+    pg->last_rearm_ms = stamp;
+    pg->window_rearms++;
+    pg->total_rearms++;
+    if (first_rearm) {
+        pg->backoff_ms = NFC_PLL_REARM_MIN_MS;
+    } else if (pg->backoff_ms < NFC_PLL_REARM_MAX_MS) {
+        int64_t doubled = pg->backoff_ms * 2LL;
+        pg->backoff_ms = (doubled > NFC_PLL_REARM_MAX_MS) ? NFC_PLL_REARM_MAX_MS : doubled;
+    }
+    return true;
+}
+
+static unsigned int nfc_next_backoff_ms(unsigned int cur_ms, unsigned int min_ms, unsigned int max_ms)
+{
+    if (cur_ms < min_ms) return min_ms;
+    if (cur_ms >= max_ms) return max_ms;
+    unsigned int nxt = cur_ms * 2U;
+    return (nxt > max_ms) ? max_ms : nxt;
+}
+
 struct nfc_hw_owner {
     const struct bridge_cfg *cfg;
     int dev_fd;
@@ -247,10 +656,48 @@ struct nfc_hw_owner {
     pthread_t rx_tid;
     int nci_cli_fd;
     pthread_mutex_t cli_tx_lock;
+    pthread_mutex_t dev_tx_lock;
     pthread_mutex_t state_lock;
+    pthread_mutex_t post_init_mu;
+    pthread_cond_t  post_init_cv;
+    int             post_init_cv_mono;
+    int             in_post_init;
+    int             post_init_rsp_ready;
+    uint8_t         post_init_rsp_gid_oid[2];
+    uint8_t         post_init_rsp_status;
+    uint32_t        post_init_applied_count;
+    uint32_t        sn110_blocked_count;
+    uint32_t        rf_ntf_6121_count;
+    uint32_t        pending_internal_set_cfg_rsp;
+    int64_t         pending_rsp_set_ms;
+    struct nfc_pll_guard_state pll_guard;
     uint32_t spurious_eof_count;
     struct dijun_nfc_hce_state hce;
 };
+
+static ssize_t write_hw_nci_serialized(struct nfc_hw_owner *hw, int dfd,
+                                       const uint8_t *buf, size_t len, int *out_errno)
+{
+    if (!hw || dfd < 0 || !buf || len == 0U) {
+        if (out_errno) *out_errno = EINVAL;
+        return -1;
+    }
+    pthread_mutex_lock(&hw->dev_tx_lock);
+    ssize_t w = write_nci_with_lpm_wakeup(dfd, buf, len, out_errno);
+    pthread_mutex_unlock(&hw->dev_tx_lock);
+    return w;
+}
+
+static void nfc_sleep_interruptible_ms(struct nfc_hw_owner *hw, unsigned int ms)
+{
+    unsigned int left = ms;
+    while (left > 0U && !is_stopped() &&
+           (!hw || __atomic_load_n(&hw->running, __ATOMIC_ACQUIRE))) {
+        unsigned int slice = (left > 20U) ? 20U : left;
+        usleep((useconds_t)slice * 1000U);
+        left -= slice;
+    }
+}
 
 static int send_pkt_fd(pthread_mutex_t *tx_mu, int cli_fd, uint16_t type,
                        int32_t arg0, uint32_t seq, const void *payload, uint32_t plen)
@@ -295,25 +742,34 @@ static int send_async_to_nci_client(struct nfc_hw_owner *hw, uint16_t type,
 }
 
 /* BUG-NFC-3A: If kernel nfc_dev_flush() sets release_read=true and read() returns 0
- * while hw->running == 1, sleep 2ms and retry read() without ever killing hw_rx_thread! */
+ * while hw->running == 1, retry with bounded exponential backoff (2ms..250ms) so
+ * transient flushes recover immediately without 500 Hz spin drain blocking deep sleep. */
 static int read_exact_hw(int fd, uint8_t *dst, size_t len, struct nfc_hw_owner *hw)
 {
     size_t off = 0U;
+    unsigned int backoff_ms = 0U;
     while (off < len) {
         if (!__atomic_load_n(&hw->running, __ATOMIC_ACQUIRE) || is_stopped()) return -1;
         ssize_t n = read(fd, dst + off, len - off);
         if (n > 0) {
             off += (size_t)n;
+            backoff_ms = 0U;
         } else if (n == 0) {
             if (!__atomic_load_n(&hw->running, __ATOMIC_ACQUIRE) || is_stopped()) return -1;
             __atomic_fetch_add(&hw->spurious_eof_count, 1U, __ATOMIC_RELAXED);
-            usleep(2000);
+            backoff_ms = nfc_next_backoff_ms(backoff_ms, NFC_EOF_BACKOFF_MIN_MS, NFC_EOF_BACKOFF_MAX_MS);
+            nfc_sleep_interruptible_ms(hw, backoff_ms);
             continue;
         } else {
             int err = errno;
-            if (err == EINTR || err == EAGAIN) {
+            if (err == EINTR) {
                 if (!__atomic_load_n(&hw->running, __ATOMIC_ACQUIRE) || is_stopped()) return -1;
-                if (err == EAGAIN) usleep(2000);
+                continue;
+            }
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                if (!__atomic_load_n(&hw->running, __ATOMIC_ACQUIRE) || is_stopped()) return -1;
+                backoff_ms = nfc_next_backoff_ms(backoff_ms, NFC_EOF_BACKOFF_MIN_MS, NFC_EOF_BACKOFF_MAX_MS);
+                nfc_sleep_interruptible_ms(hw, backoff_ms);
                 continue;
             }
             return -1;
@@ -364,23 +820,114 @@ static void *hw_rx_thread(void *arg)
 {
     struct nfc_hw_owner *hw = (struct nfc_hw_owner *)arg;
     uint8_t buf[DIJUN_NFC_MAX_PAYLOAD];
+    unsigned int err_backoff_ms = 0U;
     while (__atomic_load_n(&hw->running, __ATOMIC_ACQUIRE) && !is_stopped()) {
         int dfd = __atomic_load_n(&hw->dev_fd, __ATOMIC_ACQUIRE);
         if (dfd < 0) break;
         size_t frame_len = 0U;
         if (read_nci_frame_exact(dfd, buf, sizeof(buf), &frame_len, hw) == 0 && frame_len >= 3U) {
+            err_backoff_ms = 0U;
+            int64_t now_ms = nfc_boot_now_ms();
+            if ((buf[0] & NCI_MT_MASK) == NCI_MT_RSP) {
+                pthread_mutex_lock(&hw->post_init_mu);
+                if (hw->in_post_init) {
+                    hw->post_init_rsp_gid_oid[0] = (uint8_t)(buf[0] & 0x0FU);
+                    hw->post_init_rsp_gid_oid[1] = buf[1];
+                    hw->post_init_rsp_status = (frame_len >= 4U) ? buf[3] : 0U;
+                    hw->post_init_rsp_ready = 1;
+                    pthread_cond_broadcast(&hw->post_init_cv);
+                    pthread_mutex_unlock(&hw->post_init_mu);
+                    continue;
+                }
+                pthread_mutex_unlock(&hw->post_init_mu);
+                if (buf[0] == 0x40U && buf[1] == 0x02U) {
+                    int64_t set_ms = __atomic_load_n(&hw->pending_rsp_set_ms, __ATOMIC_ACQUIRE);
+                    if (set_ms > 0LL && now_ms >= set_ms &&
+                        (now_ms - set_ms) > NFC_PLL_PENDING_RSP_TTL_MS) {
+                        __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
+                        __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
+                    }
+                    uint32_t pend = __atomic_load_n(&hw->pending_internal_set_cfg_rsp, __ATOMIC_ACQUIRE);
+                    while (pend > 0U) {
+                        if (__atomic_compare_exchange_n(&hw->pending_internal_set_cfg_rsp, &pend, pend - 1U,
+                                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            break;
+                        }
+                    }
+                    if (pend > 0U) {
+                        continue;
+                    }
+                }
+            }
+
+            if (buf[0] == 0x61U && buf[1] == 0x21U) {
+                uint32_t cnt = __atomic_fetch_add(&hw->rf_ntf_6121_count, 1U, __ATOMIC_RELAXED) + 1U;
+                if (cnt <= 4U || (cnt % 64U) == 0U) {
+                    nfc_diag_log(hw->cfg, "rx_absorbed_6121 len=%zu b2=%02x count=%u",
+                                 frame_len, buf[2], cnt);
+                }
+                bool just_opened = false;
+                bool do_rearm = false;
+                uint32_t win_rearms = 0U;
+                int64_t next_bo = 0LL;
+                if (!hw->mock_mode && dfd >= 0) {
+                    pthread_mutex_lock(&hw->state_lock);
+                    do_rearm = nfc_pll_guard_should_rearm(&hw->pll_guard, now_ms, &just_opened);
+                    win_rearms = hw->pll_guard.window_rearms;
+                    next_bo = hw->pll_guard.backoff_ms;
+                    pthread_mutex_unlock(&hw->state_lock);
+                }
+                if (do_rearm) {
+                    uint32_t prev_p = __atomic_load_n(&hw->pending_internal_set_cfg_rsp, __ATOMIC_ACQUIRE);
+                    bool tracked = false;
+                    while (prev_p < NFC_PLL_PENDING_RSP_MAX) {
+                        if (__atomic_compare_exchange_n(&hw->pending_internal_set_cfg_rsp, &prev_p, prev_p + 1U,
+                                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            tracked = true;
+                            __atomic_store_n(&hw->pending_rsp_set_ms, now_ms, __ATOMIC_RELEASE);
+                            break;
+                        }
+                    }
+                    ssize_t rw = write_hw_nci_serialized(hw, dfd, kSn220u_NXP_SYS_CLK_PLL_38P4MHZ,
+                                                         sizeof(kSn220u_NXP_SYS_CLK_PLL_38P4MHZ), NULL);
+                    if (tracked && rw != (ssize_t)sizeof(kSn220u_NXP_SYS_CLK_PLL_38P4MHZ)) {
+                        uint32_t cur_p = __atomic_load_n(&hw->pending_internal_set_cfg_rsp, __ATOMIC_ACQUIRE);
+                        while (cur_p > 0U &&
+                               !__atomic_compare_exchange_n(&hw->pending_internal_set_cfg_rsp, &cur_p, cur_p - 1U,
+                                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        }
+                    }
+                    nfc_diag_log(hw->cfg, "rearmed_sn220u_38m4_pll after 6121 len=%zu win=%u next_bo_ms=%lld ok=%d",
+                                 frame_len, win_rearms, (long long)next_bo,
+                                 (rw == (ssize_t)sizeof(kSn220u_NXP_SYS_CLK_PLL_38P4MHZ)) ? 1 : 0);
+                } else if (just_opened) {
+                    nfc_diag_log(hw->cfg, "pll_rearm_circuit_open count=%u max_per_60s=%u (sleep_safe)",
+                                 cnt, NFC_PLL_REARM_WINDOW_MAX);
+                }
+                continue;
+            }
+
+            bool is_healthy_non_err_frame =
+                !(buf[0] == 0x60U && buf[1] == 0x07U) && /* CORE_GENERIC_ERROR_NTF */
+                !(buf[0] == 0x40U && buf[1] == 0x02U);   /* late CORE_SET_CONFIG_RSP */
             pthread_mutex_lock(&hw->state_lock);
+            /* Require >=5s stability after BOTH last rearm AND last 0x61 0x21 frame so
+             * interleaved unrelated NTFs during an ongoing storm cannot reset the breaker. */
+            if (is_healthy_non_err_frame &&
+                nfc_pll_guard_can_reset_on_healthy(&hw->pll_guard, now_ms)) {
+                nfc_pll_guard_reset(&hw->pll_guard);
+            }
             dijun_hce_observe_rx(&hw->hce, buf, (uint32_t)frame_len);
             uint8_t rf_mode = hw->hce.active_rf_mode;
             pthread_mutex_unlock(&hw->state_lock);
 
             uint8_t b3 = (frame_len >= 4U) ? buf[3] : 0U;
-            nfc_diag_log(hw->cfg, "rx len=%zu hdr=%02x%02x%02x b3=%02x rf_mode=%u",
-                         frame_len, buf[0], buf[1], buf[2], b3, (unsigned)rf_mode);
+            nfc_diag_log_rx_frame(hw->cfg, frame_len, buf[0], buf[1], buf[2], b3, rf_mode);
             (void)send_async_to_nci_client(hw, DIJUN_NFC_MSG_ASYNC_DATA, buf, (uint32_t)frame_len);
         } else {
             if (!__atomic_load_n(&hw->running, __ATOMIC_ACQUIRE) || is_stopped()) break;
-            usleep(5000);
+            err_backoff_ms = nfc_next_backoff_ms(err_backoff_ms, NFC_ERR_BACKOFF_MIN_MS, NFC_ERR_BACKOFF_MAX_MS);
+            nfc_sleep_interruptible_ms(hw, err_backoff_ms);
         }
     }
     __atomic_store_n(&hw->rx_exited, 1, __ATOMIC_RELEASE);
@@ -421,9 +968,9 @@ static void enter_screen_off_passive_listen(struct nfc_hw_owner *hw)
         dijun_hce_observe_tx(&hw->hce, kSubStateOff, sizeof(kSubStateOff));
         dijun_hce_observe_tx(&hw->hce, kListenOnlyDisc, sizeof(kListenOnlyDisc));
     } else if (hw->dev_fd >= 0 && hw->ven_powered) {
-        (void)write_nci_with_lpm_wakeup(hw->dev_fd, kDeactIdle, sizeof(kDeactIdle), NULL);
-        (void)write_nci_with_lpm_wakeup(hw->dev_fd, kSubStateOff, sizeof(kSubStateOff), NULL);
-        (void)write_nci_with_lpm_wakeup(hw->dev_fd, kListenOnlyDisc, sizeof(kListenOnlyDisc), NULL);
+        (void)write_hw_nci_serialized(hw, hw->dev_fd, kDeactIdle, sizeof(kDeactIdle), NULL);
+        (void)write_hw_nci_serialized(hw, hw->dev_fd, kSubStateOff, sizeof(kSubStateOff), NULL);
+        (void)write_hw_nci_serialized(hw, hw->dev_fd, kListenOnlyDisc, sizeof(kListenOnlyDisc), NULL);
         dijun_hce_observe_tx(&hw->hce, kListenOnlyDisc, sizeof(kListenOnlyDisc));
     }
     pthread_mutex_unlock(&hw->state_lock);
@@ -451,6 +998,31 @@ static void shutdown_hw_explicit_off(struct nfc_hw_owner *hw)
     hw->hw_present = 0;
 }
 
+static int get_bridge_dev_wait_budget_ms(const char *dev_path)
+{
+    const char *env = getenv("DIJUN_NFC_DEV_WAIT_MS");
+    if (env && env[0]) {
+        int v = atoi(env);
+        if (v < 0) v = 0;
+        if (v > 15000) v = 15000;
+        return v;
+    }
+#ifdef DIJUN_HOST_TEST_BUILD
+    (void)dev_path;
+    return 0;
+#else
+    if (!dev_path || strcmp(dev_path, "/dev/nxp-nci") != 0) {
+        return 0;
+    }
+    struct timespec bts;
+    memset(&bts, 0, sizeof(bts));
+    if (clock_gettime(CLOCK_BOOTTIME, &bts) == 0 && bts.tv_sec < 180) {
+        return 8000;
+    }
+    return 600;
+#endif
+}
+
 static int ensure_hw_opened(struct nfc_hw_owner *hw, bool full_open)
 {
     if (hw->mock_mode) {
@@ -461,11 +1033,48 @@ static int ensure_hw_opened(struct nfc_hw_owner *hw, bool full_open)
     }
     bool first_open = false;
     if (hw->dev_fd < 0) {
-        int fd = open(hw->cfg->dev_path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) {
-            int open_err = errno;
+        if (!nfc_path_is_canonical_safe(hw->cfg->dev_path)) {
             hw->hw_present = 0;
-            nfc_diag_log(hw->cfg, "open dev=%s failed errno=%d", hw->cfg->dev_path, open_err);
+            nfc_diag_log(hw->cfg, "open dev rejected unsafe path");
+            return -1;
+        }
+        int budget_ms = get_bridge_dev_wait_budget_ms(hw->cfg->dev_path);
+        int waited_ms = 0;
+        int fd = -1;
+        int open_err = ENOENT;
+        while (!is_stopped()) {
+            /* Open with O_NONBLOCK | O_NOFOLLOW to prevent FIFO open-block and symlink escape,
+             * then clear O_NONBLOCK on S_ISCHR so nfc-mi i2c_drv.c uses IRQ blocking read(). */
+            fd = open(hw->cfg->dev_path, O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat dst;
+                if (fstat(fd, &dst) != 0 ||
+                    S_ISFIFO(dst.st_mode) || S_ISDIR(dst.st_mode) || S_ISSOCK(dst.st_mode)) {
+                    open_err = ENOTTY;
+                    close(fd);
+                    fd = -1;
+                    break;
+                }
+                if (S_ISCHR(dst.st_mode)) {
+                    int fl = fcntl(fd, F_GETFL, 0);
+                    if (fl >= 0 && (fl & O_NONBLOCK) != 0) {
+                        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+                    }
+                }
+                break;
+            }
+            open_err = errno;
+            if ((open_err != ENOENT && open_err != EACCES && open_err != ENXIO) ||
+                waited_ms >= budget_ms) {
+                break;
+            }
+            usleep(100000);
+            waited_ms += 100;
+        }
+        if (fd < 0) {
+            hw->hw_present = 0;
+            nfc_diag_log(hw->cfg, "open dev=%s failed errno=%d waited_ms=%d",
+                         hw->cfg->dev_path, open_err, waited_ms);
             return -1;
         }
         __atomic_store_n(&hw->dev_fd, fd, __ATOMIC_RELEASE);
@@ -476,7 +1085,12 @@ static int ensure_hw_opened(struct nfc_hw_owner *hw, bool full_open)
         sn220u_power_reset(hw->dev_fd);
         hw->ven_powered = 1;
     }
+    pthread_mutex_lock(&hw->state_lock);
     hw->screen_off_lpm = 0;
+    nfc_pll_guard_reset(&hw->pll_guard);
+    pthread_mutex_unlock(&hw->state_lock);
+    __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
     if (full_open && !hw->rx_started) {
         __atomic_store_n(&hw->running, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&hw->rx_exited, 0, __ATOMIC_RELEASE);
@@ -487,22 +1101,32 @@ static int ensure_hw_opened(struct nfc_hw_owner *hw, bool full_open)
     return 0;
 }
 
-static int check_peer_cred(int cli_fd, const struct bridge_cfg *cfg)
+static int check_peer_cred_values(int gs_rc, socklen_t clen, const struct ucred *cred,
+                                  const struct bridge_cfg *cfg)
 {
-    struct ucred cred;
-    socklen_t clen = sizeof(cred);
-    if (getsockopt(cli_fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0) {
+    if (gs_rc != 0 || clen != sizeof(*cred) || !cred ||
+        cred->pid <= 0 || cred->uid == (uid_t)-1) {
         return -1;
     }
-    if (cred.uid == UID_ROOT || cred.uid == DIJUN_UID_SYSTEM ||
-        cred.uid == DIJUN_UID_NFC_HOST || cred.uid == DIJUN_UID_NFC ||
-        cred.uid == DIJUN_UID_SE_HOST || cred.uid == DIJUN_UID_SE_SERVICE) {
+    if (cred->uid == UID_ROOT || cred->uid == DIJUN_UID_SYSTEM ||
+        cred->uid == DIJUN_UID_NFC_HOST || cred->uid == DIJUN_UID_NFC ||
+        cred->uid == DIJUN_UID_SE_HOST || cred->uid == DIJUN_UID_SE_SERVICE) {
         return 0;
     }
-    if (cfg->has_extra_uid && cred.uid == cfg->extra_uid) {
+    if (cfg && cfg->has_extra_uid && cred->uid == cfg->extra_uid) {
         return 0;
     }
     return -1;
+}
+
+static int check_peer_cred(int cli_fd, const struct bridge_cfg *cfg)
+{
+    struct ucred cred;
+    memset(&cred, 0, sizeof(cred));
+    cred.uid = (uid_t)-1;
+    socklen_t clen = sizeof(cred);
+    int gs_rc = getsockopt(cli_fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen);
+    return check_peer_cred_values(gs_rc, clen, &cred, cfg);
 }
 
 static void apply_hce_prediscover_hw(struct nfc_hw_owner *hw)
@@ -513,15 +1137,15 @@ static void apply_hce_prediscover_hw(struct nfc_hw_owner *hw)
 
     pthread_mutex_lock(&hw->state_lock);
     if (dijun_hce_build_listen_a_config_cmd(&hw->hce, cmd, sizeof(cmd), &clen) == 0 && clen > 0U) {
-        (void)write_nci_with_lpm_wakeup(hw->dev_fd, cmd, clen, NULL);
+        (void)write_hw_nci_serialized(hw, hw->dev_fd, cmd, clen, NULL);
         dijun_hce_observe_tx(&hw->hce, cmd, (uint32_t)clen);
     }
     if (dijun_hce_build_discover_map_cmd(cmd, sizeof(cmd), &clen) == 0 && clen > 0U) {
-        (void)write_nci_with_lpm_wakeup(hw->dev_fd, cmd, clen, NULL);
+        (void)write_hw_nci_serialized(hw, hw->dev_fd, cmd, clen, NULL);
         dijun_hce_observe_tx(&hw->hce, cmd, (uint32_t)clen);
     }
     if (dijun_hce_build_routing_cmd(&hw->hce, cmd, sizeof(cmd), &clen) == 0 && clen > 0U) {
-        (void)write_nci_with_lpm_wakeup(hw->dev_fd, cmd, clen, NULL);
+        (void)write_hw_nci_serialized(hw, hw->dev_fd, cmd, clen, NULL);
         dijun_hce_observe_tx(&hw->hce, cmd, (uint32_t)clen);
     }
     pthread_mutex_unlock(&hw->state_lock);
@@ -550,6 +1174,7 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         pthread_mutex_unlock(&hw->cli_tx_lock);
         rc = ensure_hw_opened(hw, hdr.type == DIJUN_NFC_MSG_OPEN);
         if (rc == 0) {
+            nfc_diag_reset_rates();
             nfc_diag_log(hw->cfg, "open ok chip=%s mock=%d dev=%s ven=1",
                          get_cached_nfc_chip_type(), hw->mock_mode, hw->cfg->dev_path);
         }
@@ -560,6 +1185,16 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         uint8_t h0 = (hdr.payload_len >= 1U) ? payload[0] : 0U;
         uint8_t h1 = (hdr.payload_len >= 2U) ? payload[1] : 0U;
         uint8_t h2 = (hdr.payload_len >= 3U) ? payload[2] : 0U;
+        /* Block residual Kirin SN110 RF register writes (A0 0D 06 8E 23 35 / A2 8D / A2 6A)
+         * so customized_rf_config.json can NEVER unlock SN220U's 38.4MHz RF PLL! */
+        if (dijun_nci_is_kirin_sn110_rf_cfg(payload, hdr.payload_len)) {
+            static const uint8_t kSetCfgOkRsp[5] = { 0x40U, 0x02U, 0x02U, 0x00U, 0x00U };
+            uint32_t bcnt = __atomic_fetch_add(&hw->sn110_blocked_count, 1U, __ATOMIC_RELAXED) + 1U;
+            nfc_diag_log(hw->cfg, "blocked_kirin_sn110_rf_cfg len=%u count=%u", hdr.payload_len, bcnt);
+            (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
+            (void)send_async_to_nci_client(hw, DIJUN_NFC_MSG_ASYNC_DATA, kSetCfgOkRsp, sizeof(kSetCfgOkRsp));
+            break;
+        }
         /* Track NCI CORE_SET_POWER_SUB_STATE_CMD (20 09 01 <substate>) */
         if (hdr.payload_len >= 4U && h0 == 0x20U && h1 == 0x09U && h2 == 0x01U) {
             uint8_t sub = payload[3];
@@ -578,10 +1213,9 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
             dijun_hce_observe_tx(&hw->hce, payload, hdr.payload_len);
             pthread_mutex_unlock(&hw->state_lock);
             int werr = 0;
-            ssize_t w = write_nci_with_lpm_wakeup(hw->dev_fd, payload, hdr.payload_len, &werr);
+            ssize_t w = write_hw_nci_serialized(hw, hw->dev_fd, payload, hdr.payload_len, &werr);
             rc = (w == (ssize_t)hdr.payload_len) ? 0 : -1;
-            nfc_diag_log(hw->cfg, "tx dev len=%u w=%zd errno=%d hdr=%02x%02x%02x rc=%d",
-                         hdr.payload_len, w, werr, h0, h1, h2, rc);
+            nfc_diag_log_tx_frame(hw->cfg, hdr.payload_len, w, werr, h0, h1, h2, rc);
             (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, rc, hdr.seq, NULL, 0);
         } else {
             rc = -1;
@@ -632,7 +1266,7 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
                 (void)ensure_hw_opened(hw, false);
             }
             if (hw->dev_fd >= 0) {
-                int ir = ioctl(hw->dev_fd, DIJUN_NFC_IOCTL_ESE_PWR, (unsigned long)hdr.arg0);
+                int ir = ioctl(hw->dev_fd, DIJUN_NFC_IOCTL_ESE_PWR, (unsigned long)(uint32_t)hdr.arg0);
                 rc = (ir >= 0) ? ir : -1;
             } else {
                 rc = -1;
@@ -664,7 +1298,7 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         size_t clen = 0U;
         if (rc == 0 && !hw->mock_mode && hw->dev_fd >= 0) {
             if (dijun_hce_build_listen_a_config_cmd(&hw->hce, cmd, sizeof(cmd), &clen) == 0 && clen > 0U) {
-                (void)write_nci_with_lpm_wakeup(hw->dev_fd, cmd, clen, NULL);
+                (void)write_hw_nci_serialized(hw, hw->dev_fd, cmd, clen, NULL);
                 dijun_hce_observe_tx(&hw->hce, cmd, (uint32_t)clen);
             }
         }
@@ -683,7 +1317,7 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
                 dijun_hce_mock_handle_tx(&hw->hce, cmd, (uint32_t)clen, emit_async_nci_cb, hw);
                 rc = 0;
             } else if (hw->dev_fd >= 0) {
-                ssize_t w = write_nci_with_lpm_wakeup(hw->dev_fd, cmd, clen, NULL);
+                ssize_t w = write_hw_nci_serialized(hw, hw->dev_fd, cmd, clen, NULL);
                 dijun_hce_observe_tx(&hw->hce, cmd, (uint32_t)clen);
                 rc = (w == (ssize_t)clen) ? 0 : -1;
             } else {
@@ -713,13 +1347,18 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         if (!hw->mock_mode && hw->dev_fd >= 0) {
             sn220u_power_reset(hw->dev_fd);
             hw->ven_powered = 1;
+            pthread_mutex_lock(&hw->state_lock);
+            nfc_pll_guard_reset(&hw->pll_guard);
+            pthread_mutex_unlock(&hw->state_lock);
+            __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
         }
         (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
         break;
 
     case DIJUN_NFC_MSG_IOCTL:
         if (!hw->mock_mode && hw->dev_fd >= 0 && hdr.arg0 >= 1 && hdr.arg0 <= 8) {
-            int ir = ioctl(hw->dev_fd, DIJUN_NFC_IOCTL_SET_PWR, (unsigned long)hdr.arg0);
+            int ir = ioctl(hw->dev_fd, DIJUN_NFC_IOCTL_SET_PWR, (unsigned long)(uint32_t)hdr.arg0);
             rc = (ir == 0) ? 0 : -1;
         } else {
             rc = 0;
@@ -737,7 +1376,64 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
         break;
 
-    case DIJUN_NFC_MSG_CORE_INITIALIZED:
+    case DIJUN_NFC_MSG_CORE_INITIALIZED: {
+        uint32_t rsp_ok = 0U;
+        if (hw->mock_mode) {
+            hw->post_init_applied_count = (uint32_t)DIJUN_SN220U_POST_INIT_CMD_COUNT;
+            rsp_ok = hw->post_init_applied_count;
+        } else if (hw->dev_fd >= 0) {
+            int wait_ms = 80;
+            const char *env_ms = getenv("DIJUN_NFC_POSTINIT_TIMEOUT_MS");
+            if (env_ms && *env_ms) {
+                int v = atoi(env_ms);
+                if (v >= 0 && v <= 1000) wait_ms = v;
+            }
+            pthread_mutex_lock(&hw->post_init_mu);
+            hw->in_post_init = 1;
+            for (size_t ci = 0U; ci < DIJUN_SN220U_POST_INIT_CMD_COUNT; ++ci) {
+                const struct dijun_sn220u_nci_blob *b = &kDijunSn220uPostInitCmds[ci];
+                hw->post_init_rsp_ready = 0;
+                hw->post_init_rsp_status = 0xFFU;
+                pthread_mutex_unlock(&hw->post_init_mu);
+
+                ssize_t w = write_hw_nci_serialized(hw, hw->dev_fd, b->bytes, b->len, NULL);
+                pthread_mutex_lock(&hw->post_init_mu);
+                if (w != (ssize_t)b->len) {
+                    continue;
+                }
+                hw->post_init_applied_count++;
+                if (wait_ms > 0 && hw->rx_started) {
+                    struct timespec ts_dl;
+                    clockid_t clk = hw->post_init_cv_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+                    (void)clock_gettime(clk, &ts_dl);
+                    ts_dl.tv_sec += wait_ms / 1000;
+                    ts_dl.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+                    if (ts_dl.tv_nsec >= 1000000000L) {
+                        ts_dl.tv_sec += 1;
+                        ts_dl.tv_nsec -= 1000000000L;
+                    }
+                    while (!hw->post_init_rsp_ready && !is_stopped()) {
+                        if (pthread_cond_timedwait(&hw->post_init_cv, &hw->post_init_mu, &ts_dl) == ETIMEDOUT) {
+                            break;
+                        }
+                    }
+                    if (hw->post_init_rsp_ready && hw->post_init_rsp_status == 0x00U) {
+                        rsp_ok++;
+                    }
+                }
+            }
+            hw->in_post_init = 0;
+            pthread_mutex_unlock(&hw->post_init_mu);
+            pthread_mutex_lock(&hw->state_lock);
+            nfc_pll_guard_reset(&hw->pll_guard);
+            pthread_mutex_unlock(&hw->state_lock);
+            nfc_diag_log(hw->cfg, "sn220u_post_init cmds=%zu sent=%u rsp_ok=%u clk=38.4MHz_PLL",
+                         DIJUN_SN220U_POST_INIT_CMD_COUNT, hw->post_init_applied_count, rsp_ok);
+        }
+        (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
+        break;
+    }
+
     case DIJUN_NFC_MSG_CONTROL_GRANTED:
     case DIJUN_NFC_MSG_FACTORY_RESET:
         (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
@@ -767,6 +1463,7 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
     return true;
 }
 
+#ifndef DIJUN_NFC_BRIDGE_NO_MAIN
 int main(int argc, char **argv)
 {
     struct bridge_cfg cfg;
@@ -795,13 +1492,22 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--once") == 0) {
             cfg.once_mode = 1;
         } else if (strcmp(argv[i], "--allow-uid") == 0 && i + 1 < argc) {
-            cfg.extra_uid = (uid_t)strtoul(argv[++i], NULL, 10);
+            const char *us = argv[++i];
+            char *endp = NULL;
+            errno = 0;
+            unsigned long uv = (us[0] >= '0' && us[0] <= '9') ? strtoul(us, &endp, 10) : 0UL;
+            if (errno != 0 || endp == NULL || endp == us || *endp != '\0' ||
+                uv > (unsigned long)UINT32_MAX || (uid_t)uv == (uid_t)-1) {
+                return 2;
+            }
+            cfg.extra_uid = (uid_t)uv;
             cfg.has_extra_uid = 1;
         }
     }
 
     int fw_ok = (access("/vendor/lib64/libsn220u_fw.so", R_OK) == 0) ? 1 : 0;
-    int dev_ok = (access(cfg.dev_path, F_OK) == 0) ? 1 : 0;
+    int dev_ok = (nfc_path_is_canonical_safe(cfg.dev_path) && access(cfg.dev_path, F_OK) == 0) ? 1 : 0;
+    nfc_diag_prepare_startup(&cfg);
     nfc_diag_log(&cfg, "bridge-build=%s pid=%d uid=%u sock=%s dev=%s chip=%s mock=%d fw_ok=%d dev_ok=%d",
                  NFC_BRIDGE_TAG, (int)getpid(), (unsigned)getuid(),
                  cfg.sock_path, cfg.dev_path, get_cached_nfc_chip_type(),
@@ -826,10 +1532,32 @@ int main(int argc, char **argv)
     sa_usr1.sa_flags = 0;
     (void)sigaction(SIGUSR1, &sa_usr1, NULL);
 
+    if (!nfc_path_is_canonical_safe(cfg.sock_path)) {
+        g_stop_wfd = -1;
+        if (stop_pipe[0] >= 0) close(stop_pipe[0]);
+        if (stop_pipe[1] >= 0) close(stop_pipe[1]);
+        return 1;
+    }
     ensure_parent_dir(cfg.sock_path);
-    (void)unlink(cfg.sock_path);
+    {
+        struct stat sst;
+        if (lstat(cfg.sock_path, &sst) == 0) {
+            if (!S_ISSOCK(sst.st_mode)) {
+                g_stop_wfd = -1;
+                if (stop_pipe[0] >= 0) close(stop_pipe[0]);
+                if (stop_pipe[1] >= 0) close(stop_pipe[1]);
+                return 1;
+            }
+            (void)unlink(cfg.sock_path);
+        } else if (errno != ENOENT) {
+            g_stop_wfd = -1;
+            if (stop_pipe[0] >= 0) close(stop_pipe[0]);
+            if (stop_pipe[1] >= 0) close(stop_pipe[1]);
+            return 1;
+        }
+    }
 
-    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (lfd < 0) {
         g_stop_wfd = -1;
         if (stop_pipe[0] >= 0) close(stop_pipe[0]);
@@ -879,7 +1607,24 @@ int main(int argc, char **argv)
     hw.nci_cli_fd = -1;
     hw.mock_mode = cfg.mock_mode;
     pthread_mutex_init(&hw.cli_tx_lock, NULL);
+    pthread_mutex_init(&hw.dev_tx_lock, NULL);
     pthread_mutex_init(&hw.state_lock, NULL);
+    pthread_mutex_init(&hw.post_init_mu, NULL);
+    {
+        pthread_condattr_t cattr;
+        if (pthread_condattr_init(&cattr) == 0) {
+            if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&hw.post_init_cv, &cattr) == 0) {
+                hw.post_init_cv_mono = 1;
+            } else {
+                pthread_cond_init(&hw.post_init_cv, NULL);
+            }
+            pthread_condattr_destroy(&cattr);
+        } else {
+            pthread_cond_init(&hw.post_init_cv, NULL);
+        }
+    }
+    nfc_pll_guard_reset(&hw.pll_guard);
     dijun_hce_state_init(&hw.hce);
     {
         const char *vault_conf = getenv("DIJUN_NFC_ACCESS_CONF");
@@ -888,7 +1633,7 @@ int main(int argc, char **argv)
     }
 
     if (cfg.ready_file && cfg.ready_file[0]) {
-        int rfd = open(cfg.ready_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int rfd = nfc_open_reg_nofollow(cfg.ready_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (rfd >= 0) {
             static const char ok[] = "READY\n";
             (void)write(rfd, ok, sizeof(ok) - 1U);
@@ -935,7 +1680,7 @@ int main(int argc, char **argv)
                 continue;
             }
             if (slot_map[k] == -1) {
-                int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+                int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
                 if (cfd < 0) continue;
                 if (check_peer_cred(cfd, &cfg) != 0) {
                     close(cfd);
@@ -990,20 +1735,28 @@ int main(int argc, char **argv)
         if (cfds[i] >= 0) close(cfds[i]);
     }
     shutdown_hw_explicit_off(&hw);
+    pthread_cond_destroy(&hw.post_init_cv);
+    pthread_mutex_destroy(&hw.post_init_mu);
     pthread_mutex_destroy(&hw.state_lock);
+    pthread_mutex_destroy(&hw.dev_tx_lock);
     pthread_mutex_destroy(&hw.cli_tx_lock);
 
     g_stop_wfd = -1;
     if (stop_pipe[0] >= 0) close(stop_pipe[0]);
     if (stop_pipe[1] >= 0) close(stop_pipe[1]);
     close(lfd);
-    (void)unlink(cfg.sock_path);
+    {
+        struct stat est;
+        if (lstat(cfg.sock_path, &est) == 0 && S_ISSOCK(est.st_mode)) {
+            (void)unlink(cfg.sock_path);
+        }
+    }
 
     if (cfg.metrics_out && cfg.metrics_out[0]) {
         struct timespec cput = {0, 0};
         (void)clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cput);
         double cpu_ms = (double)cput.tv_sec * 1000.0 + (double)cput.tv_nsec / 1000000.0;
-        int mfd = open(cfg.metrics_out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        int mfd = nfc_open_reg_nofollow(cfg.metrics_out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (mfd >= 0) {
             char mbuf[160];
             int mn = snprintf(mbuf, sizeof(mbuf),
@@ -1015,3 +1768,4 @@ int main(int argc, char **argv)
     }
     return 0;
 }
+#endif /* DIJUN_NFC_BRIDGE_NO_MAIN */

@@ -311,8 +311,14 @@ const OHOS::Camera::DijunParcelOps g_w46_parcel_ops = {
     w46_read_u32_vec,
 };
 
-/* Helper to validate TIFF/EP DNG binary format & required Bayer/DNG tags */
-void verify_dng_buffer(const uint8_t *buf, size_t len, uint32_t exp_w, uint32_t exp_h)
+/* Helper to validate TIFF/EP DNG 1.4 binary format & required Bayer/DNG tags (incl. 0xC619) */
+void verify_dng_buffer(
+    const uint8_t *buf,
+    size_t len,
+    uint32_t exp_w,
+    uint32_t exp_h,
+    uint32_t exp_bl = 64u,
+    uint32_t exp_wl = 1023u)
 {
     assert(buf != nullptr);
     assert(len >= 512u + static_cast<size_t>(exp_w) * exp_h * 2u);
@@ -321,11 +327,11 @@ void verify_dng_buffer(const uint8_t *buf, size_t len, uint32_t exp_w, uint32_t 
     uint32_t ifd_off = rd_u32_le(buf + 4u);
     assert(ifd_off == 8u);
     uint16_t cnt = rd_u16_le(buf + ifd_off);
-    assert(cnt == 28u);
+    assert(cnt == 29u);
 
     uint16_t prev_tag = 0u;
     bool got_w = false, got_h = false, got_cfa_photo = false, got_cfa_dim = false;
-    bool got_cfa_pat = false, got_dng_ver = false, got_bl = false, got_wl = false;
+    bool got_cfa_pat = false, got_dng_ver = false, got_bl_dim = false, got_bl = false, got_wl = false;
     bool got_cm1 = false, got_asn = false, got_illum = false, got_active = false;
     uint32_t strip_off = 0u, strip_bytes = 0u;
 
@@ -353,26 +359,42 @@ void verify_dng_buffer(const uint8_t *buf, size_t len, uint32_t exp_w, uint32_t 
             assert(buf[e + 8u] == 1u && buf[e + 9u] == 4u && buf[e + 10u] == 0u && buf[e + 11u] == 0u);
             got_dng_ver = true;
         }
-        if (tag == 0xC61Au) { assert(n == 4u && rd_u32_le(buf + val) == 64u); got_bl = true; }
-        if (tag == 0xC61Du) { assert(val == 1023u); got_wl = true; }
+        if (tag == 0xC619u) {
+            assert(typ == 3u && n == 2u);
+            assert(rd_u16_le(buf + e + 8u) == 2u && rd_u16_le(buf + e + 10u) == 2u);
+            got_bl_dim = true;
+        }
+        if (tag == 0xC61Au) {
+            assert(typ == 4u && n == 4u && static_cast<size_t>(val) + 16u <= len);
+            for (size_t k = 0u; k < 4u; ++k) {
+                assert(rd_u32_le(buf + val + k * 4u) == exp_bl);
+            }
+            got_bl = true;
+        }
+        if (tag == 0xC61Du) { assert(val == exp_wl); got_wl = true; }
         if (tag == 0xC621u) { assert(typ == 10u && n == 9u); got_cm1 = true; }
         if (tag == 0xC628u) { assert(typ == 5u && n == 3u); got_asn = true; }
         if (tag == 0xC65Au) { assert(val == 21u); got_illum = true; }
         if (tag == 0xC68Du) { assert(n == 4u && rd_u32_le(buf + val + 8u) == exp_h && rd_u32_le(buf + val + 12u) == exp_w); got_active = true; }
     }
     assert(got_w && got_h && got_cfa_photo && got_cfa_dim && got_cfa_pat && got_dng_ver &&
-           got_bl && got_wl && got_cm1 && got_asn && got_illum && got_active);
+           got_bl_dim && got_bl && got_wl && got_cm1 && got_asn && got_illum && got_active);
     assert(strip_bytes == exp_w * exp_h * 2u);
-    assert(strip_off >= 350u && strip_off + strip_bytes == len);
+    assert(strip_off >= 362u && strip_off + strip_bytes == len);
 
-    /* Verify non-zero Bayer 10-bit pixel values within [64, 1023] */
+    /* Verify non-zero Bayer pixel values within [exp_bl, exp_wl] */
     uint32_t non_bl = 0u;
+    uint32_t gt_10bit = 0u;
     for (uint32_t i = 0u; i < exp_w * exp_h; ++i) {
         uint16_t px = rd_u16_le(buf + strip_off + static_cast<size_t>(i) * 2u);
-        assert(px >= 64u && px <= 1023u);
-        if (px > 64u) ++non_bl;
+        assert(px >= exp_bl && px <= exp_wl);
+        if (px > exp_bl) ++non_bl;
+        if (px > 1023u) ++gt_10bit;
     }
     assert(non_bl > (exp_w * exp_h) / 4u);
+    if (exp_wl > 1023u) {
+        assert(gt_10bit > (exp_w * exp_h) / 4u);
+    }
 }
 
 /* Mock W45 NPU v2 SOCK_SEQPACKET Server for Fail-Safe AI AWB testing */
@@ -539,7 +561,7 @@ void test_t1_metadata_dng_8k_4k60_and_front_guard()
     const MetaEntry *cfa_e = OhosMetadataCodec::FindEntry(rent, OHOS_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
     assert(cfa_e && cfa_e->raw.size() == 1u && cfa_e->raw[0] == OHOS_BAYER_CFA_RGGB);
 
-    /* Check rawZoomCap (0x20000075) */
+    /* Check rawZoomCap (0x20000074) */
     const MetaEntry *rz_e = OhosMetadataCodec::FindEntry(rent, OHOS_ABILITY_RAW_CAPTURE_SCENE_ZOOM_CAP);
     assert(rz_e && rz_e->data_type == OHOS_META_TYPE_FLOAT && rz_e->count >= 3u);
 
@@ -626,13 +648,15 @@ void test_t1_metadata_dng_8k_4k60_and_front_guard()
         const MetaEntry *f_fps = OhosMetadataCodec::FindEntry(fent, OHOS_ABILITY_FPS_RANGES);
         assert(f_fps);
         bool saw_front_60 = false;
+        bool saw_front_120 = false;
         for (size_t i = 0; i < f_fps->count; ++i) {
             int32_t v = 0;
             memcpy(&v, f_fps->raw.data() + i * 4u, 4u);
-            assert(v <= 60);
+            assert(v <= 120); /* MOD05: front SLOW_MOTION <=1080p allows 120fps */
             if (v == 60) saw_front_60 = true;
+            if (v == 120) saw_front_120 = true;
         }
-        assert(saw_front_60);
+        assert(saw_front_60 && saw_front_120);
         const MetaEntry *f_basic = OhosMetadataCodec::FindEntry(fent, OHOS_ABILITY_STREAM_AVAILABLE_BASIC_CONFIGS);
         assert(f_basic);
         bool saw_front_4k = false;
@@ -653,8 +677,9 @@ void test_t1_metadata_dng_8k_4k60_and_front_guard()
         assert(f_ext);
         const int32_t *fev = reinterpret_cast<const int32_t *>(f_ext->raw.data());
         size_t idx = 0u;
+        bool saw_front_slomo_120 = false;
         while (idx < f_ext->count) {
-            ++idx; /* mode_val */
+            int32_t mode_val = fev[idx++];
             while (idx < f_ext->count && fev[idx] != -1) {
                 int32_t stype = fev[idx++];
                 while (idx < f_ext->count && fev[idx] != -1) {
@@ -663,7 +688,15 @@ void test_t1_metadata_dng_8k_4k60_and_front_guard()
                     int32_t h = fev[idx + 2u];
                     int32_t max_fps = fev[idx + 5u];
                     assert(fmt != OHOS_META_CAMERA_FORMAT_DNG);
-                    assert(max_fps <= 60);
+                    const bool is_slomo_1080 =
+                        (mode_val == static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION) &&
+                         w <= 1920 && h <= 1080);
+                    if (is_slomo_1080) {
+                        assert(max_fps <= 120);
+                        if (max_fps == 120) saw_front_slomo_120 = true;
+                    } else {
+                        assert(max_fps <= 60); /* Non-slomo & >1080p (incl. 4K) strictly <=60fps */
+                    }
                     if (stype == 1 /* VIDEO_STREAM */) {
                         assert(w <= 3840 && h <= 2160);
                     }
@@ -673,6 +706,7 @@ void test_t1_metadata_dng_8k_4k60_and_front_guard()
             }
             if (idx < f_ext->count) ++idx; /* -1 end of mode */
         }
+        assert(saw_front_slomo_120);
     }
 
     /* DecodeControlSettings antibanding + BuildCaptureResult W46 tags */
@@ -737,16 +771,34 @@ void test_t2_bayer_dng_encoder()
     std::vector<uint8_t> dng(w * h * 2u + 4096u, 0u);
     size_t dng_len = 0u;
     assert(dijun_nv12_encode_bayer_dng(nv12.data(), w, h, w, &dmeta, dng.data(), dng.size(), &dng_len) == 0);
-    verify_dng_buffer(dng.data(), dng_len, w, h);
+    verify_dng_buffer(dng.data(), dng_len, w, h, 64u, 1023u);
 
     /* Bounds check: too small buffer returns -ENOSPC */
     size_t tiny_len = 0u;
     assert(dijun_nv12_encode_bayer_dng(nv12.data(), w, h, w, &dmeta, dng.data(), 512u, &tiny_len) == -ENOSPC);
 
-    printf("[W46-T2] PASS: Bayer 16-bit DNG TIFF/EP encoder (28 IFD tags, bytes=%zu) verified\n", dng_len);
+    /* Authentic 14-bit RAW16 encoder (29 IFD tags incl. 0xC619={2,2}, BL=1024, WL=16383) */
+    std::vector<uint8_t> raw16(w * h * 2u, 0u);
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            uint16_t v = static_cast<uint16_t>(1024u + ((y * 131u + x * 73u) % 15360u));
+            if (x == 0u && y == 0u) v = 16383u;
+            const size_t off = (static_cast<size_t>(y) * w + x) * 2u;
+            raw16[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+            raw16[off + 1u] = static_cast<uint8_t>(v >> 8u);
+        }
+    }
+    struct dijun_dng_meta_info rmeta = dmeta;
+    for (int i = 0; i < 4; ++i) rmeta.black_level[i] = 1024u;
+    rmeta.white_level = 16383u;
+    size_t raw_dng_len = 0u;
+    assert(dijun_raw16_encode_bayer_dng(raw16.data(), w, h, w * 2u, &rmeta, dng.data(), dng.size(), &raw_dng_len) == 0);
+    verify_dng_buffer(dng.data(), raw_dng_len, w, h, 1024u, 16383u);
+
+    printf("[W46-T2] PASS: Bayer 16-bit DNG 1.4 TIFF/EP encoder (29 IFD tags incl. 0xC619, 10b+14b, bytes=%zu) verified\n", raw_dng_len);
 }
 
-void test_t3_daemon_opmode_front_guard_and_dng_capture(const std::string &work_dir)
+void test_t3_daemon_opmode_front_guard_and_dng_capture(const std::string &mock_so, const std::string &work_dir)
 {
     using namespace OHOS::Camera;
     using namespace OHOS::HDI::Camera;
@@ -755,9 +807,44 @@ void test_t3_daemon_opmode_front_guard_and_dng_capture(const std::string &work_d
     const std::string dump_dir = work_dir + "/captures";
     mkdir(dump_dir.c_str(), 0755);
 
+    /* 0. MOD05 Fail-Closed check: DEGRADED_SW (no HW HAL) MUST reject DNG (-ENODEV, zero fake RAW) */
+    {
+        const std::string sw_sock = work_dir + "/w46_cam_t3_sw.sock";
+        DijunCamServerCore sw_srv;
+        struct dijun_os4_probe_cfg sw_cfg{};
+        sw_cfg.enable_hw_probe = 0u;
+        sw_cfg.quiet_internal_init = 1u;
+        sw_srv.Init(&sw_cfg, dump_dir.c_str());
+        volatile sig_atomic_t sw_stop = 0;
+        ServerRunnerCtx sw_ctx{&sw_srv, sw_sock.c_str(), &sw_stop};
+        pthread_t sw_tid = 0;
+        assert(pthread_create(&sw_tid, nullptr, server_thread_fn, &sw_ctx) == 0);
+        DijunCamClientSession sw_cli;
+        int sw_rc = -1;
+        for (int i = 0; i < 40 && sw_rc != 0; ++i) {
+            usleep(5000);
+            sw_rc = sw_cli.Connect(sw_sock.c_str());
+        }
+        assert(sw_rc == 0);
+        struct dijun_cam_acquire_resp sw_acq{};
+        assert(sw_cli.AcquireSession(DIJUN_CAM_ROUTE_HMOS_A, "device/0", 0u, &sw_acq) == 0);
+        int sw_dfd = -1;
+        struct dijun_cam_still_resp sw_sresp{};
+        assert(sw_cli.CaptureStill(1u, 128u, 96u, 95u, false, nullptr, &sw_dfd, &sw_sresp, DIJUN_STILL_FLAG_FORMAT_DNG) == -ENODEV);
+        assert(sw_dfd < 0);
+        sw_cli.Disconnect();
+        __atomic_store_n(&sw_stop, 1, __ATOMIC_RELEASE);
+        pthread_join(sw_tid, nullptr);
+        unlink(sw_sock.c_str());
+    }
+
     DijunCamServerCore srv;
     struct dijun_os4_probe_cfg pcfg{};
-    pcfg.enable_hw_probe = 0u;
+    pcfg.provider_so_path = mock_so.c_str();
+    pcfg.mapper_so_path = mock_so.c_str();
+    pcfg.enable_hw_probe = 1u;
+    pcfg.require_xrisp_dev = 0u;
+    pcfg.skip_fork_preflight = 1u;
     pcfg.quiet_internal_init = 1u;
     srv.Init(&pcfg, dump_dir.c_str());
 
@@ -845,7 +932,7 @@ void test_t3_daemon_opmode_front_guard_and_dng_capture(const std::string &work_d
     assert(dng_sink.flush_count == 1);
     assert(dng_sink.last_deferred_fmt == 4); /* DNG */
     assert(dng_sink.last_data_size >= static_cast<int32_t>(512u + 128u * 96u * 2u));
-    verify_dng_buffer(dng_sink.last_bytes.data(), static_cast<size_t>(dng_sink.last_data_size), 128u, 96u);
+    verify_dng_buffer(dng_sink.last_bytes.data(), static_cast<size_t>(dng_sink.last_data_size), 128u, 96u, 1024u, 16383u);
     pthread_mutex_unlock(&dng_sink.mu);
 
     /* Paired JPEG + ExtendedStreamInfo.type_=2 RAW dual delivery */
@@ -883,7 +970,7 @@ void test_t3_daemon_opmode_front_guard_and_dng_capture(const std::string &work_d
     pthread_mutex_unlock(&jpg_sink.mu);
     pthread_mutex_lock(&raw_ext_sink.mu);
     assert(raw_ext_sink.flush_count == 1 && raw_ext_sink.last_deferred_fmt == 4);
-    verify_dng_buffer(raw_ext_sink.last_bytes.data(), static_cast<size_t>(raw_ext_sink.last_data_size), 128u, 96u);
+    verify_dng_buffer(raw_ext_sink.last_bytes.data(), static_cast<size_t>(raw_ext_sink.last_data_size), 128u, 96u, 1024u, 16383u);
     pthread_mutex_unlock(&raw_ext_sink.mu);
 
     assert(dev_rear->Close() == 0);
@@ -905,6 +992,8 @@ void test_t3_daemon_opmode_front_guard_and_dng_capture(const std::string &work_d
     assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_VIDEO), make_fps_blob(60, 60), {f_1080}, stype) == 0 && stype == 0);
     assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_VIDEO), make_fps_blob(60, 60), {s_4k}, stype) == 0 && stype == 0);
     assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_VIDEO), make_fps_blob(120, 120), {f_1080}, stype) == 0 && stype == 2);
+    assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION), make_fps_blob(120, 120), {f_1080}, stype) == 0 && stype == 0);
+    assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION), make_fps_blob(120, 120), {s_4k}, stype) == 0 && stype == 2);
     assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_VIDEO), make_fps_blob(30, 30), {s_8k}, stype) == 0 && stype == 2);
     assert(op_front->IsStreamsSupported(static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_PHOTO), {}, {s_dng}, stype) == 0 && stype == 2);
     assert(op_front->IsStreamsSupported_V1_1(static_cast<int32_t>(OHOS_OP_MODE_PROFESSIONAL_PHOTO), {}, {s_dual}, stype) == 0 && stype == 2);
@@ -1201,7 +1290,7 @@ int main(int argc, char **argv)
     const int fd0 = count_open_fds();
     test_t1_metadata_dng_8k_4k60_and_front_guard();
     test_t2_bayer_dng_encoder();
-    test_t3_daemon_opmode_front_guard_and_dng_capture(work_dir);
+    test_t3_daemon_opmode_front_guard_and_dng_capture(mock_so, work_dir);
     test_t4_hal_ois_tof_flicker_and_opmode(mock_so, work_dir);
     test_t5_failsafe_aiawb_guard(mock_so, work_dir);
     test_t6_tsan_concurrency_and_fd_delta(mock_so, work_dir);

@@ -1,0 +1,13 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Track 3 (w49g-t3-camera-live): Camera & VideoProcessingService SELinux CIL Rules
+;; Grounded on live device audit logs:
+;;   live-flash-v21r8-f2fs-20261130/logs/user_11items/12_selinux_avc_and_errors.log:L251,266,350,844-849
+;; Constraints: 0 new types/domains, 0 permissive domains, 0 dontaudit unlabeled, 0 neverallow violations.
+
+(allow camera_service sa_aps_manager (samgr_class (get)))
+(allow video_processing_service sa_param_watcher (samgr_class (get)))
+(allow video_processing_service sa_foundation_bms (samgr_class (get)))
+(allow video_processing_service sa_aps_manager (samgr_class (get)))
+(allow video_processing_service sa_gameservice_server (samgr_class (get)))
+(allow hwstartupguide_hap sa_video_processing_service (samgr_class (get)))
+(allow ouc_hap sa_video_processing_service (samgr_class (get)))

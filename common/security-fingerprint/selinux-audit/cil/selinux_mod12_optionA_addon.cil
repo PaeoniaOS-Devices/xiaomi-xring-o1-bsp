@@ -1,0 +1,71 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; selinux_mod12_optionA_addon.cil - Option A Vendor Addon (Independent vendor_modprobe)
+;; Pairs with patches/optionA-system-cil-modprobe-samgr.patch (minimal 2-line
+;; unlock in system.cil + system_developer.cil + recalculated .sha256).
+;;
+;; Source audited: bsp/perf-standby/src/dijun_kmod_loader.c
+;;   - Loads .ko from /vendor/lib/modules[/dijun] and /vendor_dlkm/lib/modules
+;;   - Reads /vendor/etc/wifi/wlan_kmod_params.conf & /data/vendor/dijun/wlan_kmod_params.conf
+;;   - Writes /sys/module/firmware_class/parameters/path & /dev/.dijun_kmod.ready
+;;   - Multi-threaded --jobs 4 finit_module + samgr CAP_WAKE_ALARM grant
+;; ============================================================================
+
+;; 1. Independent vendor_modprobe domain (split from modem_driver)
+(type vendor_modprobe)
+(type vendor_modprobe_exec)
+(roletype r vendor_modprobe)
+(roletype object_r vendor_modprobe_exec)
+(typeattributeset domain (vendor_modprobe))
+(typeattributeset native_chipset_domain (vendor_modprobe))
+(typeattributeset cap_violator_sysmodule (vendor_modprobe))
+(allow vendor_modprobe_exec labeledfs_40 (filesystem (associate)))
+(allow init_40 vendor_modprobe_exec (file (execute getattr map open read)))
+(allow init_40 vendor_modprobe (process (rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition init_40 vendor_modprobe_exec process vendor_modprobe)
+(allow vendor_modprobe vendor_modprobe_exec (file (entrypoint execute getattr map open read)))
+(allow vendor_modprobe toybox_exec_40 (file (entrypoint execute getattr map open read)))
+(allow vendor_modprobe vendor_bin_file_40 (file (entrypoint execute getattr map open read)))
+(allow vendor_modprobe init_40 (fd (use)))
+(allow vendor_modprobe init_40 (process (sigchld)))
+(allow vendor_modprobe kernel_40 (fd (use)))
+(allow vendor_modprobe self (fd (use)))
+(allow vendor_modprobe self (process (fork sigchld)))
+(allow vendor_modprobe self (unix_dgram_socket (connect create getattr getopt setopt write)))
+(allow vendor_modprobe self (capability (sys_module)))
+(allow vendor_modprobe self (system (module_load)))
+(allow vendor_modprobe vendor_file_40 (dir (getattr open read search)))
+(allow vendor_modprobe vendor_file_40 (file (getattr open read)))
+(allow vendor_modprobe vendor_file_40 (system (module_load)))
+(allow vendor_modprobe vendor_lib_file_40 (dir (getattr open read search)))
+(allow vendor_modprobe vendor_lib_file_40 (file (getattr open read)))
+(allow vendor_modprobe vendor_lib_file_40 (system (module_load)))
+(allow vendor_modprobe vendor_etc_file_40 (dir (getattr open read search)))
+(allow vendor_modprobe vendor_etc_file_40 (file (getattr open read)))
+(allow vendor_modprobe sys_file_40 (dir (getattr open read search)))
+(allow vendor_modprobe sys_file_40 (file (getattr open read write)))
+(allow vendor_modprobe sys_file_40 (lnk_file (getattr read)))
+(allow vendor_modprobe proc_file_40 (dir (getattr open read search)))
+(allow vendor_modprobe proc_file_40 (file (getattr open read)))
+;; /dev/.dijun_kmod.ready transitions to dijun_sidecar_data_file (zero domain.te:220 dev_file neverallow)
+(allow vendor_modprobe dev_file_40 (dir (add_name getattr open read search write)))
+(typetransition vendor_modprobe dev_file_40 file ".dijun_kmod.ready" dijun_sidecar_data_file)
+(allow dijun_sidecar_data_file tmpfs_40 (filesystem (associate)))
+(allow vendor_modprobe dev_parameters_file_40 (dir (getattr search)))
+(allow vendor_modprobe dev_parameters_file_40 (file (getattr map open read)))
+;; /data/vendor/dijun/wlan_kmod_params.conf read + optional status writes
+(allow vendor_modprobe data_file_40 (dir (getattr search)))
+(allow vendor_modprobe data_vendor_40 (dir (getattr search)))
+(allow vendor_modprobe dijun_sidecar_data_file (dir (add_name create getattr open read search write)))
+(allow vendor_modprobe dijun_sidecar_data_file (file (create getattr open read setattr write)))
+(allow vendor_modprobe dev_null_file_40 (chr_file (getattr open read write)))
+(allow vendor_modprobe dev_kmsg_file_40 (chr_file (getattr open write)))
+(allow vendor_modprobe etc_file_40 (lnk_file (read)))
+(allow vendor_modprobe system_etc_musl_file_40 (file (getattr map open read)))
+(allow vendor_modprobe dev_unix_socket_40 (dir (getattr search)))
+(allow vendor_modprobe hilog_input_socket_40 (sock_file (getattr open write)))
+(allow vendor_modprobe hilogd_40 (unix_dgram_socket (sendto)))
+
+;; 2. samgr_40 CAP_WAKE_ALARM grant (paired with system.cil / system_developer.cil)
+(typeattributeset cap_violator_wakealarm (samgr_40))
+(allow samgr_40 self (capability2 (wake_alarm)))

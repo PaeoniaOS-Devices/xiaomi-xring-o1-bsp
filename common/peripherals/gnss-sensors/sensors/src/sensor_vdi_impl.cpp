@@ -13,7 +13,14 @@
  *   - Redlines enforced: zero abort/assert/exit, DT_NEEDED=[libc++.so, libc.so],
  *     exports ONLY hdfVdiDesc, strict 80B HdfSensorEventsVdi & 160B HdfSensorInformationVdi ABI.
  */
-#define _LIBCPP_VERBOSE_ABORT(...) ((void)0)
+#include "no_abort_libcpp.h"
+
+#if defined(__OHOS__) && !defined(DIJUN_HOST_TEST) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+extern "C" __attribute__((visibility("hidden"), used, noreturn)) void abort(void) noexcept
+{
+    ::dijun_safe_noreturn::park_thread_never_abort();
+}
+#endif
 
 #include "sensor_vdi_abi.h"
 #include "dijun_sensor_wire.h"
@@ -49,7 +56,7 @@ using OHOS::HDI::Sensor::V1_1::ISensorInterfaceVdi;
 using OHOS::HDI::Sensor::V1_1::ISensorPlugCallbackVdi;
 using OHOS::HDI::Sensor::V1_1::SdcSensorInfoVdi;
 
-constexpr const char *kVdiBuildTag = "w49b-t3-sensor-vdi-20261129";
+constexpr const char *kVdiBuildTag = "w49g-t1-sensor-vdi-20261130";
 constexpr const char *kDefaultLogPath = "/data/vendor/sensor_vdi_diag.log";
 constexpr const char *kFallbackLogPath = "/data/local/tmp/sensor_vdi_diag.log";
 constexpr off_t kMaxLogBytes = 128 * 1024;

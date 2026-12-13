@@ -1,0 +1,9 @@
+[P2pVendorConfig_1] {
+    <P2pVendorConfig>
+    randomMacSupport=1
+    autoListen=0
+    deviceName=
+    primaryDeviceType=10-0050F204-5
+    secondaryDeviceType=
+    </P2pVendorConfig>
+}

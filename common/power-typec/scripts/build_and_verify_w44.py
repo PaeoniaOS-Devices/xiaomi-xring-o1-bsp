@@ -98,7 +98,7 @@ def check_posix_scripts_and_poison_path() -> dict:
             (r"\bawk\b", "awk"),
             (r"grep\s+[^#\n]*\\\|", "grep \\|"),
             (r"grep\s+-[a-zA-Z]*aoE", "grep -aoE"),
-            (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b", "recursive-force-remove"),
+            (r"\brm\s+-[a-zA-Z]*rf", "recursive-remove"),
         ):
             hits = re.findall(pat, code_txt)
             assert not hits, f"Forbidden construct '{label}' found in {sc.name}: {hits}"

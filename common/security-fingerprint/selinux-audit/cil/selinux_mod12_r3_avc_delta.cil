@@ -1,0 +1,99 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; #12.2/#12.3 R3 Real-Silicon 73-AVC Minimal Delta & Native C11 dijun_init_sh Rules
+;;
+;; Layered strictly on top of selinux_mod12_dealias.cil (+ optionA or optionB addon).
+;; Verified against R3 11-CIL + secilc35 strict neverallow checks:
+;;   - Normal NA == 379 (+0)
+;;   - Dev NA    == 653 (+0)
+;;   - Zero sh_exec_40 / sqlite3_exec / unlabeled_40 granted to dijun_init_sh
+;;   - Zero forbidden capability { dac_override dac_read_search chown fowner kill }
+
+;; ============================================================================
+;; Section A: 35 GRANTED_MINIMAL_CIL Tuples Adjudicated from #114 R3 Ledger
+;; ============================================================================
+
+;; A1. dijun BSP Daemons & Sidecar Runtime
+(allow dijun_sidecar_cam dev_unix_file_40 (sock_file (getattr)))
+(allow dijun_usb_udc_guard dev_usb_ffs_40 (dir (search)))
+(allow dijun_bt_bridge rootfs_40 (dir (search)))
+(allow dijun_wlan_init rootfs_40 (dir (search)))
+(allow dijun_sidecar_init dev_media_file_40 (chr_file (getattr)))
+
+;; A2. System Telemetry / Crash / Dump Inspection of dijun Daemons
+(allow hiview_40 dijun_sidecar_init (file (getattr open)))
+(allow hiview_40 dijun_xring_thermd (dir (search)))
+(allow hidumper_service_40 dijun_pd_jeita_guard (dir (getattr)))
+(allow hidumper_service_40 dijun_xring_perf_daemon (dir (getattr)))
+(allow hidumper_service_40 dijun_xring_thermd (dir (getattr)))
+
+;; A3. Audio / DeviceAuth / SAMGR / UI / Wireless HID / DCM / Processdump / Normal HAP
+(allow audio_server_40 sysfs_devices_system_cpu_40 (dir (open read)))
+(allow deviceauth_service_40 dev_kmsg_file_40 (chr_file (write)))
+(allow samgr_40 gameservice_server (file (getattr)))
+(allow samgr_40 wifi_manager_service_40 (file (getattr)))
+(allow ui_service_40 sa_foundation_abilityms_40 (samgr_class (get)))
+(allow wireless_hid_accessory_manager_service self (unix_dgram_socket (getopt setopt)))
+(allow dcm_service_40 data_file_40 (dir (search)))
+(allow processdump_40 selinuxfs_40 (file (open read)))
+(allow normal_hap_40 app_el1_bundle_public (dir (search)))
+
+;; A4. Init Early Device / Parameter Relabel & Tmpfs Associate
+(allow atcmdserver_writable_param_40 tmpfs_40 (filesystem (associate)))
+(allow thp_extra_param tmpfs_40 (filesystem (associate)))
+(allow init_40 atcmdserver_writable_param_40 (file (relabelfrom relabelto)))
+(allow init_40 thp_extra_param (file (relabelto)))
+(allow init_40 dev_dri_file_40 (dir (open)))
+(allow init_40 dev_ptmx_40 (lnk_file (relabelto)))
+;; #125 v337: allow init restorecon /data/vendor/dijun/dpu_overlay.conf (data_vendor -> dijun_sidecar_data_file)
+(allow init_40 data_vendor_40 (file (relabelfrom)))
+
+;; A5. Hilogd Symbol Lookup & Kernel Stage-1 Lock File Inspection
+(allow hilogd_40 binary_file_between_clusters_tested_by_cpu_40 (file (getattr map open read)))
+(allow kernel_40 data_vendor_40 (file (lock)))
+(allow kernel_40 dijun_sidecar_data_file (dir (search)))
+
+;; ============================================================================
+;; Section B: Native C11 dijun_init_sh Minimal Runtime Permissions
+;;   (dijun_onemirror_aod_seed / dijun_oobe_prefs_sync / dijun_oobe_datashare_guard)
+;; ============================================================================
+
+;; B1. Traverse /data, /data/vendor, /data/service, /data/app, /data/app/el1
+(allow dijun_init_sh data_file_40 (dir (getattr open read search)))
+(allow dijun_init_sh data_vendor_40 (dir (getattr open read search)))
+(allow dijun_init_sh data_service_file_40 (dir (getattr open read search)))
+(allow dijun_init_sh data_app_file_40 (dir (getattr open read search)))
+(allow dijun_init_sh data_app_el1_file_40 (dir (getattr open read search)))
+(allow dijun_init_sh data_app_el1_file_40 (file (getattr ioctl lock map open read)))
+
+;; B2. Read/Write SQLite DBs & WAL/SHM sidecars
+(allow dijun_init_sh data_app_el2_file_40 (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_init_sh data_app_el2_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_init_sh data_app_el1_database_file (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_init_sh data_app_el1_database_file (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_init_sh data_app_el2_database_file (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_init_sh data_app_el2_database_file (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_init_sh data_service_el1_file_40 (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_init_sh data_service_el1_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_init_sh data_service_el2_file_40 (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_init_sh data_service_el2_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_init_sh dijun_sidecar_data_file (dir (rmdir)))
+(allow dijun_init_sh dijun_sidecar_data_file (file (ioctl map)))
+
+;; B3. Pure C /proc/<pid>/cmdline scan + SIGTERM restart of com.ohos.settingsdata
+(allow dijun_init_sh normal_hap_40 (dir (getattr open read search)))
+(allow dijun_init_sh normal_hap_40 (file (getattr open read)))
+(allow dijun_init_sh normal_hap_40 (process (signal)))
+
+;; B4. Self FD/FIFO/process primitives
+(allow dijun_init_sh self (fd (use)))
+(allow dijun_init_sh self (fifo_file (getattr ioctl open read write)))
+(allow dijun_init_sh self (process (fork sigchld sigkill signal signull sigstop)))
+
+;; Section C: Cross-Module eUICC (euicc.v1 on dijun_sidecar_ril) Enforcing Parity
+(allow se_service_40 dijun_sidecar_socket (dir (getattr search)))
+(allow se_service_40 dijun_sidecar_socket (sock_file (getattr write)))
+(allow se_service_40 dijun_sidecar_ril (unix_stream_socket (connectto getattr getopt read setopt write)))
+(allow secure_element_host_40 dijun_sidecar_ril (unix_stream_socket (connectto getattr getopt read setopt write)))
+(allow system_basic_hap_40 dijun_sidecar_socket (dir (getattr search)))
+(allow system_basic_hap_40 dijun_sidecar_socket (sock_file (getattr write)))
+(allow system_basic_hap_40 dijun_sidecar_ril (unix_stream_socket (connectto getattr getopt read setopt write)))

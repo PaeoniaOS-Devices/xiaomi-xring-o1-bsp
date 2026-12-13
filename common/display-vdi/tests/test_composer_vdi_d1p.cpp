@@ -44,10 +44,17 @@
 using namespace OHOS::HDI::Display::Composer;
 
 extern "C" void dijun_vdi_notify_hpd_event_for_test(void);
+extern "C" void dijun_vdi_ltpo_phaseb_tick_for_test(void);
 extern "C" void dijun_vdi_set_max_hw_planes_override_for_test(int val);
 extern "C" int32_t dijun_vdi_entry_set_color_transform(uint32_t devId, const float *matrix, uint32_t count);
 extern "C" int32_t dijun_vdi_entry_arm_wb0_clone(const BufferHandle &buffer, int32_t *outWbFence);
 extern "C" int dijun_vdi_uevent_is_hotplug_for_test(const char *buf, long len);
+extern "C" int dijun_vdi_get_virt_wb_cmdlist_pool_for_test(void);
+extern "C" uint32_t dijun_vdi_get_wb_plane_count_for_test(void);
+extern "C" void dijun_vdi_get_wb_plane_cmdlist_for_test(uint32_t idx, int *outHas, uint32_t *outProp);
+extern "C" void dijun_vdi_set_wb_plane_cmdlist_for_test(uint32_t idx, int hasNodeId, uint32_t propId);
+extern "C" void dijun_vdi_get_wb_plane_yuv_for_test(uint32_t idx, int *outSupportsYuv, int *outIsVideo);
+extern "C" void dijun_vdi_set_wb_plane_yuv_for_test(uint32_t idx, int supportsYuv);
 
 namespace {
 
@@ -440,6 +447,10 @@ int main()
 		      g_mock.last_dsi_commit.mul_matrix_enable == 0u,
 		      "Identity 3x3 ColorTransform cleanly disables PostPQ matrix");
 
+		/* Advance past #02.5 120ms wake_bl_gate after OFF->ON (only 1 commit ran above) */
+		mock_set_now_ms(dijun_sys_now_ms() + 130);
+		dijun_vdi_ltpo_phaseb_tick_for_test();
+
 		/* Peak HDR feat 27 + BRI=0 guard */
 		std::vector<HDRMetaData> hdrMeta = {
 			{V1_0::MATAKEY_MAX_LUMINANCE, 1600.0f},
@@ -459,8 +470,12 @@ int main()
 		      g_mock.peak_hdr_cur_val == 0,
 		      "Entering POWER_STATUS_DOZE forces Peak HDR feat 27 -> 0");
 		check(SetDisplayPowerStatus(0, V1_0::POWER_STATUS_ON) == 0 &&
-		      SetDisplayBacklight(0, 180) == 0 && g_mock.peak_hdr_cur_val == 1,
-		      "Returning to POWER_STATUS_ON + BRI=180 restores Peak HDR");
+		      SetDisplayBacklight(0, 180) == 0 && g_mock.peak_hdr_cur_val == 0,
+		      "Returning to POWER_STATUS_ON defers BRI=180 & Peak HDR while wake_bl_gate is armed");
+		mock_set_now_ms(dijun_sys_now_ms() + 130);
+		dijun_vdi_ltpo_phaseb_tick_for_test();
+		check(g_mock.peak_hdr_cur_val == 1,
+		      "Returning to POWER_STATUS_ON + BRI=180 restores Peak HDR once wake_bl_gate releases");
 		check(SetHdrMetaData(0, {}) == 0 && g_mock.peak_hdr_cur_val == 0,
 		      "Empty SetHdrMetaData({}) resets Peak HDR feat 27 -> 0");
 	}
@@ -774,6 +789,143 @@ int main()
 			std::this_thread::sleep_for(std::chrono::milliseconds(30));
 			check(g_mock.res_calls == resBeforeStorm,
 			      "40 bare SUBSYSTEM=drm / NEED_EXCEPTION_DUMP uevents trigger zero dp-probe GETRESOURCES calls");
+
+			/* 8. C10 / #04.5: WB1 has_cmdlist_rch_pool reflects real wbEngine cmdlist_node_id capability */
+			{
+				const uint32_t wbCnt = dijun_vdi_get_wb_plane_count_for_test();
+				check(wbCnt > 0u && wbCnt <= DIJUN_VDI_MAX_PLANES,
+				      "WB1 plane count valid for cmdlist_node_id capability test");
+				int savedHas[DIJUN_VDI_MAX_PLANES] = {};
+				uint32_t savedProp[DIJUN_VDI_MAX_PLANES] = {};
+				int savedYuv[DIJUN_VDI_MAX_PLANES] = {};
+				for (uint32_t i = 0u; i < wbCnt && i < DIJUN_VDI_MAX_PLANES; i++) {
+					dijun_vdi_get_wb_plane_cmdlist_for_test(i, &savedHas[i], &savedProp[i]);
+					dijun_vdi_get_wb_plane_yuv_for_test(i, &savedYuv[i], nullptr);
+				}
+
+				/* 8a. Default OS4 6.18 mock exposes cmdlist_node_id -> has_cmdlist_rch_pool == 1; 2nd virtual display fails */
+				int32_t vf = 12;
+				uint32_t vid = 0u;
+				uint32_t vid2 = 0u;
+				check(CreateVirtualDisplay(1280u, 720u, vf, vid) == 0 && vid == 100u &&
+				      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 1,
+				      "WB1 with cmdlist_node_id sets has_cmdlist_rch_pool == 1");
+				check(CreateVirtualDisplay(1280u, 720u, vf, vid2) == -1,
+				      "Concurrent 2nd CreateVirtualDisplay fails with HDF_FAIL (-1)");
+				check(DestroyVirtualDisplay(vid) == 0 &&
+				      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+				      "DestroyVirtualDisplay resets has_cmdlist_rch_pool == 0");
+
+				/* 8b. All WB planes lacking cmdlist_node_id -> has_cmdlist_rch_pool == 0 + prepare/commit ok */
+				for (uint32_t i = 0u; i < wbCnt && i < DIJUN_VDI_MAX_PLANES; i++) {
+					dijun_vdi_set_wb_plane_cmdlist_for_test(i, 0, 0u);
+				}
+				vid = 0u;
+				check(CreateVirtualDisplay(1280u, 720u, vf, vid) == 0 && vid == 100u &&
+				      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+				      "WB1 without cmdlist_node_id sets has_cmdlist_rch_pool == 0");
+				uint32_t noClLayer = SetupLayer(vid, 1280, 720, 0, 0, 1280, 720, 12, 0ull, 0);
+				bool noClNf = false;
+				check(PrepareDisplayLayers(vid, noClNf) == 0,
+				      "WB1 without cmdlist_node_id prepares cleanly");
+				int noClOutFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+				ScopedBh noClOutBh(noClOutFd, 1280, 720, 1280 * 4, 12, 0ull);
+				check(SetVirtualDisplayBuffer(vid, *noClOutBh.p, -1) == 0,
+				      "WB1 without cmdlist_node_id SetVirtualDisplayBuffer ok");
+				(void)close(noClOutFd);
+				if (noClNf) {
+					int noClCliFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+					ScopedBh noClCliBh(noClCliFd, 1280, 720, 1280 * 4, 12, 0ull);
+					check(SetDisplayClientBuffer(vid, *noClCliBh.p, -1) == 0,
+					      "WB1 client fallback buffer ok");
+					(void)close(noClCliFd);
+				}
+				int32_t noClFence = -1;
+				check(Commit(vid, noClFence) == 0 && noClFence >= 0,
+				      "WB1 without cmdlist_node_id commits cleanly");
+				if (noClFence >= 0)
+					(void)dijun_sys_close(noClFence);
+				DrainReleaseFences(vid);
+				(void)DestroyLayer(vid, noClLayer);
+				check(DestroyVirtualDisplay(vid) == 0, "DestroyVirtualDisplay(no-cmdlist) ok");
+
+				/* 8c. Inconsistent flag (has_cmdlist_node_id=1, prop=0) -> has_cmdlist_rch_pool == 0 */
+				dijun_vdi_set_wb_plane_cmdlist_for_test(0u, 1, 0u);
+				vid = 0u;
+				check(CreateVirtualDisplay(1280u, 720u, vf, vid) == 0 &&
+				      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+				      "WB1 with has_cmdlist_node_id=1 but prop=0 stays has_cmdlist_rch_pool == 0");
+				check(DestroyVirtualDisplay(vid) == 0, "DestroyVirtualDisplay(prop=0) ok");
+
+				/* 8d. Overlay plane only (idx > 0) exposing cmdlist_node_id -> has_cmdlist_rch_pool == 1,
+				 * yet non-video plane 0 lacking cmdlist_node_id MUST reject scaling & ROTATE_90 AFBC to CLIENT */
+				if (wbCnt >= 2u) {
+					dijun_vdi_set_wb_plane_yuv_for_test(0u, 0);
+					dijun_vdi_set_wb_plane_cmdlist_for_test(0u, 0, 0u);
+					dijun_vdi_set_wb_plane_cmdlist_for_test(1u, 1, 140u);
+					vid = 0u;
+					check(CreateVirtualDisplay(1920u, 1080u, vf, vid) == 0 &&
+					      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 1,
+					      "WB1 overlay-only cmdlist_node_id sets has_cmdlist_rch_pool == 1");
+					uint32_t mixScaleL = SetupLayer(vid, 1280, 720, 0, 0, 1920, 1080, 12, 0ull, 0);
+					bool mixScaleNf = false;
+					check(PrepareDisplayLayers(vid, mixScaleNf) == 0 && mixScaleNf,
+					      "WB1 mixed pool: non-video plane0 without cmdlist rejects scaling to CLIENT");
+					(void)DestroyLayer(vid, mixScaleL);
+					uint32_t mixRotL = SetupLayer(vid, 1280, 720, 0, 0, 720, 1080, 12,
+								      DIJUN_AFBC_MOD_RGB_YTR_SPLIT, 0);
+					check(SetLayerTransformMode(vid, mixRotL, V1_0::ROTATE_90) == 0,
+					      "WB1 mixed pool: SetLayerTransformMode ROTATE_90 ok");
+					bool mixRotNf = false;
+					check(PrepareDisplayLayers(vid, mixRotNf) == 0 && mixRotNf,
+					      "WB1 mixed pool: non-video plane0 without cmdlist rejects ROTATE_90 AFBC to CLIENT");
+					(void)DestroyLayer(vid, mixRotL);
+					check(DestroyVirtualDisplay(vid) == 0, "DestroyVirtualDisplay(overlay) ok");
+				}
+
+				/* 8e. All WB planes lacking cmdlist_node_id & supports_yuv -> scaling/YUV/ROTATE_90 fall back to CLIENT,
+				 * and SetDisplayPowerStatus(100, OFF/ON) fails cleanly (-5) with zero vsyncPoweringDown[100] OOB write */
+				for (uint32_t i = 0u; i < wbCnt && i < DIJUN_VDI_MAX_PLANES; i++) {
+					dijun_vdi_set_wb_plane_yuv_for_test(i, 0);
+					dijun_vdi_set_wb_plane_cmdlist_for_test(i, 0, 0u);
+				}
+				vid = 0u;
+				check(CreateVirtualDisplay(1920u, 1080u, vf, vid) == 0 && vid == 100u &&
+				      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+				      "WB1 non-video no-cmdlist pool == 0");
+				{
+					uint32_t l11 = SetupLayer(vid, 1920, 1080, 0, 0, 1920, 1080, 12, 0ull, 0);
+					bool nf11 = true;
+					check(PrepareDisplayLayers(vid, nf11) == 0 && !nf11,
+					      "WB1 non-video no-cmdlist accepts 1:1 unrotated RGB as DEVICE");
+					(void)DestroyLayer(vid, l11);
+
+					uint32_t lSc = SetupLayer(vid, 1280, 720, 0, 0, 1920, 1080, 12, 0ull, 0);
+					bool nfSc = false;
+					check(PrepareDisplayLayers(vid, nfSc) == 0 && nfSc,
+					      "WB1 non-video no-cmdlist rejects scaled RGB to CLIENT");
+					(void)DestroyLayer(vid, lSc);
+
+					uint32_t lYuv = SetupLayer(vid, 1920, 1080, 0, 0, 1920, 1080, 24, 0ull, 0);
+					bool nfYuv = false;
+					check(PrepareDisplayLayers(vid, nfYuv) == 0 && nfYuv,
+					      "WB1 non-video no-cmdlist rejects YUV NV12 to CLIENT");
+					(void)DestroyLayer(vid, lYuv);
+
+					check(SetDisplayPowerStatus(vid, V1_0::POWER_STATUS_OFF) == -5 &&
+					      SetDisplayPowerStatus(vid, V1_0::POWER_STATUS_ON) == -5,
+					      "SetDisplayPowerStatus(virtual dev=100) returns NOT_SUPPORT (-5) without OOB write");
+				}
+				check(DestroyVirtualDisplay(vid) == 0 &&
+				      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+				      "DestroyVirtualDisplay(non-video no-cmdlist) ok");
+
+				/* Restore saved WB plane capabilities */
+				for (uint32_t i = 0u; i < wbCnt && i < DIJUN_VDI_MAX_PLANES; i++) {
+					dijun_vdi_set_wb_plane_yuv_for_test(i, savedYuv[i]);
+					dijun_vdi_set_wb_plane_cmdlist_for_test(i, savedHas[i], savedProp[i]);
+				}
+			}
 		}
 
 		check(SetDisplayPowerStatus(0, V1_0::POWER_STATUS_OFF) == 0, "DSI-1 power OFF ok");

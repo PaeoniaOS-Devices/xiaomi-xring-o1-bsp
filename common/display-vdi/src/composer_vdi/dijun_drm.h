@@ -9,9 +9,9 @@
  *   3. BufferHandle reserve[] (0x444A4D44u) + RGB 16 / YUV 8 无 YTR AFBC 6.18 白名单与
  *      ADDFB2 DRM_MODE_FB_MODIFIERS（区分 AFBC 单平面与线性多平面 YUV）；
  *   4. DRM_CLIENT_CAP_WRITEBACK_CONNECTORS=5 + WB0（CRTC-1 在线克隆）/ WB1（CRTC-2 离线回写）；
- *   5. 10-bit P010/AB30、PrePQ (Y2R/SCALER/TM)、PostPQ 3x4 色彩变换、DSI-1 Peak HDR
- *      (mi_disp feat 27, BRI=0 强制清零)、DP-1 hdr_metadata、dp_extended.conf 镜像/扩展热切
- *      与 DP-1 EDID 音频状态文件通知（供 MI2S0 路由切换）。
+ *   5. 10-bit P010/AB30、PrePQ (Y2R/SCALER/TM)、PostPQ 3x4 单级组合色彩矩阵 (M_transform * M_gamut,
+ *      Q12 有符号二补码)、DP-1 hdr_metadata、dp_extended.conf 镜像/扩展热切
+ *      与 DP-1 EDID 音频状态文件通知（供 MI2S0 路由切换）；OS4 无效 mi_disp feat 27/34 已无条件停发。
  */
 #ifndef DIJUN_DRM_H
 #define DIJUN_DRM_H
@@ -52,6 +52,10 @@ extern "C" {
 #define DIJUN_LTPO_PHASEB_STATE_PATH "/data/vendor/dijun/ltpo_phaseb.state"
 #define DIJUN_PERF_STATUS_PATH "/data/vendor/dijun/perf_daemon.status"
 
+#define DIJUN_BOOT_SPLASH_DATA_PATH "/data/vendor/dijun/boot_splash.uobp"
+#define DIJUN_BOOT_SPLASH_RO_PATH "/vendor/etc/dijun/boot_splash.uobp"
+#define DIJUN_BOOT_SPLASH_MAX_BYTES 262144u
+
 /* LTPO Phase B DDIC self-refresh & 32ms hardware fuse constants */
 #define DIJUN_VDI_MAX_DDIC_MODES 8
 #define DIJUN_LTPO_HSKEW_IDLE_60_TO_10HZ 0x5e0au
@@ -86,18 +90,40 @@ enum dijun_phaseb_fuse_reason {
 #define DIJUN_VDI_WAIT_BUDGET_MS 5000u
 #define DIJUN_VDI_WAIT_BUDGET_DEGRADED_MS 1500u
 #define DIJUN_VDI_WAIT_STATE_PATH "/data/local/tmp/dijun-vdi-wait.state"
+#define DIJUN_VDI_WAIT_STATE_VENDOR_PATH "/data/vendor/display/dijun-vdi-wait.state"
 
 #define DIJUN_VDI_FRAME_LOG_BURST 5u
 #define DIJUN_VDI_FRAME_LOG_PERIOD 600u
 #define DIJUN_VDI_MODE_DOWN_COALESCE_MS 1500u
 
 /* OLED 分段背光常量：Normal 1..57800 -> 15..5460 (0x1554), HBM 57801..65535 -> 5461..16383 */
+/* OS4 odm xiaomi_o2s_42_02_0a_cmd_mode_dsc_dsi_panel_bl.json 实证锚点：
+ *   15=2.0nit, 411=IC dimming, 5460=normal max, 5461=740.96nit,
+ *   8191=ManualMaxBl(1059.52nit), 12285=RemapThreshold(1664.66~1800nit), 16383=autoMaxBl */
 #define DIJUN_BL_NORMAL_INPUT_MAX 57800u
 #define DIJUN_BL_INPUT_MAX 65535u
 #define DIJUN_BL_NORMAL_MIN 15u
 #define DIJUN_BL_NORMAL_MAX 5460u
 #define DIJUN_BL_HBM_MIN 5461u
+#define DIJUN_BL_MANUAL_MAX 8191u
+#define DIJUN_BL_REMAP_THRESHOLD 12285u
+#define DIJUN_BL_AUTO_MAX 16383u
 #define DIJUN_BL_HW_MAX_DEFAULT 16383u
+
+/* OS4.0.5.0 xring-drm.ko::disp_param_store 严格十进制 (base 10) 有效 feature ID */
+#define DIJUN_MI_DISP_PARAM_HBM 1u
+#define DIJUN_MI_DISP_PARAM_DOZE_BRIGHTNESS 3u
+#define DIJUN_MI_DISP_PARAM_FLAT_MODE 6u
+#define DIJUN_MI_DISP_PARAM_SENSOR_LUX 10u
+#define DIJUN_MI_DISP_PARAM_FULLSCREEN_AOD_STATUS 35u
+#define DIJUN_MI_DISP_PARAM_MAX_LUX 100000u
+
+/* XRING O1 DPU PostPQ 3x4 矩阵硬件位宽 (dpu_hw_postpre_proc_reg.h: TABLE=16b, OFFSET=13b, Q12 二补码) */
+#define DIJUN_POSTPQ_Q12_ONE 4096
+#define DIJUN_POSTPQ_MAT_MIN (-32768)
+#define DIJUN_POSTPQ_MAT_MAX 32767
+#define DIJUN_POSTPQ_OFF_MIN (-4096)
+#define DIJUN_POSTPQ_OFF_MAX 4095
 
 enum dijun_vdi_stage {
 	DIJUN_STAGE_NONE = 0,
@@ -150,9 +176,10 @@ struct dijun_vdi_ddic_mode {
 
 struct dijun_vdi_ltpo_conf {
 	int conf_present;
-	uint32_t extra_modes_mask; /* bit0=24Hz, bit1=40Hz */
+	uint32_t extra_modes_mask; /* bit0=24Hz, bit1=40Hz, bit2=10Hz/1Hz HGM full LTPO */
 	int phase_b_vrr;
 	int idle_stepdown;
+	int idle_stepdown_with_vsync;
 	uint32_t idle_ms;
 	uint32_t min_bl_threshold;
 	uint32_t fuse_timeout_ms;
@@ -163,6 +190,7 @@ struct dijun_vdi_ltpo_conf {
 	uint32_t perf_status_max_age_ms;
 	int has_mode_down_debounce_ms;
 	uint32_t mode_down_debounce_ms;
+	uint32_t real_vblank_ns;
 };
 
 struct dijun_vdi_phaseb_env {
@@ -208,6 +236,9 @@ struct dijun_vdi_layer_commit {
 	int32_t is_hdr_layer;    /* 1 = enable PrePQ PLANE_COLOR_TM */
 	float hdr_headroom;      /* >1.0f for UltraHDR GainMap / HDR layer local peak */
 	uint32_t prebuilt_fb_id; /* Non-zero = persistent internal FB (e.g. SOLID_COLOR dumb FB) */
+	uint32_t slice_h;        /* Optional coded luma slice height for linear NV12/NV21/P010/P016 (0 = compact height) */
+	uint32_t buffer_size;    /* Optional BufferHandle::size ceiling in bytes (0 = derive from fstat) */
+	uint32_t has_dmta_tail;  /* 1 = trailing 4KB DMTA v4 metadata page confirmed at ceiling */
 };
 
 struct dijun_vdi_plane {
@@ -451,6 +482,18 @@ struct dijun_vdi {
 	int color_transform_en;
 	int color_transform_dirty;
 	struct dijun_dpu_post_matrix_3x4_cfg color_transform_cfg;
+	int gamut_matrix_active;
+	struct dijun_dpu_post_matrix_3x4_cfg gamut_matrix_cfg;
+	int transform_matrix_active;
+	struct dijun_dpu_post_matrix_3x4_cfg transform_matrix_cfg;
+	int mi_disp_hbm_enabled;
+	int mi_disp_flat_mode;
+	int mi_disp_flat_mode_known;
+	uint32_t mi_disp_last_lux;
+	int mi_disp_lux_known;
+	uint32_t mi_disp_param_err_count;
+	uint32_t post_off_bl_retry_count;
+	uint32_t post_off_bl_residual_warn_count;
 	uint32_t hdr_output_blob;
 	int hdr_meta_active;
 	uint32_t peak_hdr_mode;
@@ -562,6 +605,18 @@ struct dijun_vdi {
 	uint64_t phase_b_fuse_latency_us;
 	int hw_vsync_event_enabled;
 	int pending_backlight_restore;
+	uint8_t wake_bl_gate_armed;
+	uint8_t wake_bl_gate_commits_left;
+	uint8_t wake_bl_gate_pad[2];
+	uint64_t wake_bl_gate_deadline_ms;
+	int coldboot_bl_applied;
+	int bootanim_pre_started;
+	int bootanim_window_closed;
+	int bootanim_window_started;
+	int bootanim_clamped_user_bl;
+	uint64_t bootanim_pre_start_ms;
+	uint64_t bootanim_window_start_ms;
+	uint64_t bootanim_last_check_ms;
 
 	/* LTPO 1-120Hz content cadence lock & <2ms touch boost */
 	uint64_t ltpo_last_touch_ns;
@@ -574,8 +629,11 @@ struct dijun_vdi {
 	uint32_t ltpo_cadence_frames;
 	uint32_t ltpo_touch_boost_count;
 	int ltpo_idle_stepdown_enabled;
+	int ltpo_idle_stepdown_with_vsync;
+	uint32_t real_base_vblank_ns;
 
-	/* Xiaomi o2s 1Hz GRAM Hardware AOD & 512x512 SOLID_COLOR dumb pool */
+	/* baseline/4.9F Xiaomi o2s 1Hz GRAM Hardware AOD & 512x512 SOLID_COLOR dumb pool */
+	int aod_last_doze_bl_rc;
 	uint32_t aod_fb_id[2];
 	uint32_t aod_gem_handle[2];
 	uint32_t aod_pitch[2];
@@ -588,7 +646,8 @@ struct dijun_vdi {
 	uint8_t aod_battery_pct;
 	uint8_t aod_charging;
 	uint8_t aod_tap_session;
-	uint16_t aod_pad0;
+	uint8_t aod_hw_bl_latched;
+	uint8_t seamless_nonblock_unsupported;
 	uint32_t aod_last_opr_ppm;
 	uint32_t aod_gram_flushes;
 	uint32_t aod_settle_us;
@@ -600,6 +659,23 @@ struct dijun_vdi {
 	uint64_t solid_dumb_size[DIJUN_VDI_MAX_SOLID_FBS];
 	uint32_t solid_color_argb[DIJUN_VDI_MAX_SOLID_FBS];
 	uint8_t solid_color_valid[DIJUN_VDI_MAX_SOLID_FBS];
+
+	/* cold-boot one-shot Frame-90 splash dumb FB (0 daily wake-up pollution, 0 steady-state RAM) */
+	uint32_t splash_fb_id[2];
+	uint32_t splash_gem_handle;
+	uint32_t splash_pitch;
+	uint64_t splash_dumb_size;
+	uint8_t splash_done;
+	uint8_t splash_pad[3];
+	uint32_t splash_loaded_count;
+	uint32_t splash_reclaimed_count;
+	uint32_t splash_nonzero_pixels;
+
+	/* MOD11-W2 video direct scanout & SpatialDap Vision Profile 5/7 FEL routing telemetry */
+	uint32_t video_direct_scanout_hits;
+	uint32_t video_dyn_hdr_p5_gpu_routed;
+	uint32_t video_dyn_hdr_p7fel_gpu_routed;
+	uint32_t video_fallback_count;
 };
 
 struct dijun_vdi_probe {
@@ -699,6 +775,8 @@ int dijun_dpu_rch_allows_layer(int32_t rch_id, int is_yuv, int rot90,
 int32_t dijun_dpu_pick_rch_from_pool(int need_video, int is_yuv, int rot90,
 	int32_t scale_in_w, int32_t scale_in_h, int32_t dst_w, int32_t dst_h,
 	uint16_t *io_free_video_mask, uint16_t *io_free_gfx_mask);
+int dijun_dpu_build_2d_scaler_cfg(int32_t scale_in_w, int32_t scale_in_h,
+	int32_t dst_w, int32_t dst_h, struct dijun_dpu_2d_scaler_cfg *out);
 int dijun_vdi_scale_supported(const struct dijun_vdi *v, int plane_index,
 	int is_yuv, int32_t src_w, int32_t src_h, int32_t dst_w, int32_t dst_h);
 int dijun_vdi_sanitize_layer_rects(const struct dijun_vdi *v,
@@ -737,13 +815,18 @@ int dijun_vdi_register_hw_vsync_fd(int fd, uint32_t crtc_id, uint32_t *out_event
 int dijun_vdi_unregister_hw_vsync_fd(int fd, uint32_t crtc_id, uint32_t event_type);
 
 #define DIJUN_AOD_CONF_PATH "/data/vendor/dijun/aod.conf"
+#define DIJUN_AOD_RO_CONF_PATH "/vendor/etc/dijun/aod_default.conf"
 #define DIJUN_SMART_AOD_CONF_PATH "/data/vendor/dijun/smart_aod.conf"
+#define DIJUN_SMART_AOD_RO_CONF_PATH "/vendor/etc/dijun/smart_aod.conf.default"
 #define DIJUN_AOD_GESTURE_CONF_PATH "/data/vendor/dijun/aod_gesture.conf"
 #define DIJUN_AOD_CONTROL_PATH "/data/local/tmp/dijun_aod.enable"
 #define DIJUN_MI_DISP_DOZE_BL_PATH "/sys/class/mi_display/disp-DSI-0/doze_brightness"
+#define DIJUN_MI_DISP_PARAM_PATH "/sys/class/mi_display/disp-DSI-0/disp_param"
 #define DIJUN_DOZE_BL_NORMAL 0u
 #define DIJUN_DOZE_BL_HBM 1u
 #define DIJUN_DOZE_BL_LBM 2u
+#define DIJUN_AOD_DOZE_LBM_DBV 35u
+#define DIJUN_AOD_DOZE_HBM_DBV 300u
 #define DIJUN_AOD_MAX_PERCENT 2u
 #define DIJUN_AOD_MAX_HW_BL 327u
 #define DIJUN_AOD_MAX_HDI_BL 1310u
@@ -753,11 +836,19 @@ int dijun_vdi_unregister_hw_vsync_fd(int fd, uint32_t crtc_id, uint32_t event_ty
 #define DIJUN_AOD_ALS_HBM_ENTER_LUX 1000u
 #define DIJUN_AOD_ALS_LBM_RETURN_LUX 500u
 #define DIJUN_AOD_DEFAULT_SETTLE_US 34000u
-#define DIJUN_AOD_SMART_DEFAULT_DWELL_MS 5000u
+#define DIJUN_AOD_SMART_DEFAULT_DWELL_MS 180000u
 #define DIJUN_AOD_MIN_DWELL_MS 2000u
 #define DIJUN_AOD_MAX_DWELL_MS 180000u
 
+#define DIJUN_OLED_BLANK_LOCK_PATH "/data/vendor/dijun/oled_blank.lock"
+#define DIJUN_COLDBOOT_STARTUP_HW_BL 2400u
+#define DIJUN_BOOTANIM_MIN_HW_BL 1800u
+#define DIJUN_BOOTANIM_MAX_WINDOW_MS 60000u
+#define DIJUN_BOOTANIM_RETRY_THROTTLE_MS 250u
+
+#define DIJUN_DISP_PROP_SKIP_VALIDATE 1u
 #define DIJUN_DISP_PROP_HARD_CURSOR 2u
+#define DIJUN_DISP_PROP_ADAPTIVE_SYNC 3u
 #define DIJUN_DISP_PROP_RS_GENERIC 5u
 #define DIJUN_DISP_PROP_AOD_CAP 0x1001u
 #define DIJUN_DISP_PROP_AOD_STATE 0x1002u
@@ -805,12 +896,19 @@ int dijun_vdi_aod_is_enabled(struct dijun_vdi *v);
 uint32_t dijun_vdi_aod_clamp_backlight_level(const struct dijun_vdi *v, uint32_t level);
 uint32_t dijun_vdi_aod_clamp_hw_backlight(const struct dijun_vdi *v, uint32_t hw, uint32_t hw_max);
 int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level);
+int dijun_vdi_flush_wake_backlight_if_ready(struct dijun_vdi *v, int on_commit);
+void dijun_vdi_bootanim_backlight_tick(struct dijun_vdi *v, int from_commit);
 int dijun_vdi_aod_tick_and_guard(struct dijun_vdi *v);
 int dijun_vdi_enter_hw_aod_gram(struct dijun_vdi *v);
 int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg *msg);
 
-/* 色域、PostPQ 3x4 色彩矩阵与 Peak HDR 元数据 */
+/* 色域、PostPQ 3x4 色彩矩阵、mi_display 十进制 lux 与 HDR 元数据 */
 int dijun_vdi_get_hdr_caps(struct dijun_vdi *v, struct dijun_vdi_hdr_caps *out);
+int dijun_vdi_compose_postpq_matrix(
+	const struct dijun_dpu_post_matrix_3x4_cfg *transform,
+	const struct dijun_dpu_post_matrix_3x4_cfg *gamut,
+	struct dijun_dpu_post_matrix_3x4_cfg *out);
+int dijun_vdi_sync_sensor_lux(struct dijun_vdi *v, uint32_t lux);
 int dijun_vdi_set_color_gamut(struct dijun_vdi *v, int32_t gamut);
 int dijun_vdi_set_color_transform(struct dijun_vdi *v, const float *matrix, uint32_t count);
 int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,

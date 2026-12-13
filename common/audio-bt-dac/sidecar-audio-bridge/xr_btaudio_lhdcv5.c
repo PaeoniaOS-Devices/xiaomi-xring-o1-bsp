@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
  * xr_btaudio_lhdcv5.c - Pure C11 Sidecar Bionic LHDC V5 software encoder bridge.
- * Wraps OS4.0.5.0 liblhdcv5.so (external /data/dijun-ext/bt-codecs/liblhdcv5.so
- * or Sidecar /system/lib64/liblhdcv5.so) via dlopen/dlsym with zero super bloat,
- * strict IN_CALL guard, TSan-clean mutex locking, and deterministic SW fallback.
+ * Wraps OS4.0.5.0 liblhdcv5.so (built-in /vendor/etc/sidecar/bt-codecs/liblhdcv5.so,
+ * Sidecar /system/lib64/liblhdcv5.so, or legacy /data/dijun-ext/bt-codecs/liblhdcv5.so)
+ * via dlopen/dlsym with strict IN_CALL guard, TSan-clean mutex locking, and SW fallback.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -140,8 +140,9 @@ static bool lhdcv5_ensure_lib_locked(struct xr_btaudio_lhdcv5_ctx *ctx) {
         return lhdcv5_try_load_path_locked(ctx, env_path);
     }
     if (ctx->lib_loaded) return true;
-    if (lhdcv5_try_load_path_locked(ctx, DIJUN_BT_LHDCV5_LIB_DEFAULT_EXT)) return true;
+    if (lhdcv5_try_load_path_locked(ctx, DIJUN_BT_LHDCV5_LIB_DEFAULT_VENDOR)) return true;
     if (lhdcv5_try_load_path_locked(ctx, DIJUN_BT_LHDCV5_LIB_DEFAULT_SYS)) return true;
+    if (lhdcv5_try_load_path_locked(ctx, DIJUN_BT_LHDCV5_LIB_DEFAULT_EXT)) return true;
     return false;
 }
 

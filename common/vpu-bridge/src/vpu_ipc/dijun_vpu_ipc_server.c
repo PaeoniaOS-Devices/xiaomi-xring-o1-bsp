@@ -48,8 +48,11 @@
 #define DIJUN_VPU_TOTAL_WORKERS (DIJUN_VPU_DEC_WORKERS + DIJUN_VPU_ENC_WORKERS)
 #define DIJUN_VPU_WORKER_STACK  (1024u * 1024u) /* 1 MiB stack per worker & client thread */
 
-#define DIJUN_VPU_DIAG_LOG_PATH "/data/vendor/vpu_bridge_diag.log"
-#define DIJUN_VPU_DIAG_MAX_SZ   (64u * 1024u)
+#define DIJUN_VPU_DIAG_LOG_PATH       "/data/vendor/vpu_bridge_diag.log"
+#define DIJUN_VPU_DIAG_MIRROR_DIR     "/data/vendor/dijun"
+#define DIJUN_VPU_DIAG_MIRROR_DEFAULT "/data/vendor/dijun/vpu_bridge_diag.log"
+#define DIJUN_VPU_DIAG_PATH_CAP       192u
+#define DIJUN_VPU_DIAG_MAX_SZ         (256u * 1024u)
 #define DIJUN_VPU_WD_MAX_RETRY  16
 #define DIJUN_VPU_WD_STABLE_MS  60000ULL
 
@@ -127,6 +130,156 @@ struct dijun_vpu_server_state {
     struct vpu_affinity_worker  workers[DIJUN_VPU_TOTAL_WORKERS];
 };
 
+static pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* R3.3-G4 + MOD04-DOUYIN: Thread-safe 256KB atomic .prev rotating diag writer with zero
+ * umask(0) race, O_NOFOLLOW symlink guard, O_NONBLOCK + S_ISREG FIFO/device guard,
+ * zero-TOCTOU same-inode dedup via fstat(skip_st), and zero ELF chmod/fchmod symbol
+ * dependency (uses SYS_fchmod directly on open fd). Caller must hold g_diag_mu. */
+static int vpu_diag_rotate_write_locked(const char *path, const char *msg, size_t len,
+                                        const struct stat *skip_st, struct stat *out_st)
+{
+    if (!path || !path[0] || !msg || len == 0u) return -EINVAL;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0666);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    if (skip_st && st.st_dev == skip_st->st_dev && st.st_ino == skip_st->st_ino) {
+        if (out_st) *out_st = st;
+        close(fd);
+        return 0;
+    }
+    if (st.st_size >= 0 && (uint64_t)st.st_size >= (uint64_t)DIJUN_VPU_DIAG_MAX_SZ) {
+        close(fd);
+        fd = -1;
+        char prev_path[DIJUN_VPU_DIAG_PATH_CAP + 64u];
+        int pn = snprintf(prev_path, sizeof(prev_path), "%s.prev", path);
+        if (pn > 0 && (size_t)pn < sizeof(prev_path)) {
+            (void)rename(path, prev_path);
+        }
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0666);
+        if (fd < 0) return -errno;
+        if (fstat(fd, &st) != 0) {
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            return -EINVAL;
+        }
+        (void)syscall(SYS_fchmod, (long)fd, (long)0666);
+    } else if ((st.st_mode & 0777) != 0666) {
+        (void)syscall(SYS_fchmod, (long)fd, (long)0666);
+    }
+    size_t off = 0u;
+    int wr_err = 0;
+    while (off < len) {
+        ssize_t wr = write(fd, msg + off, len - off);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            wr_err = -errno;
+            break;
+        }
+        if (wr == 0) {
+            wr_err = -EIO;
+            break;
+        }
+        off += (size_t)wr;
+    }
+    if (wr_err == 0 && out_st) *out_st = st;
+    close(fd);
+    return wr_err;
+}
+
+__attribute__((unused))
+static void vpu_diag_rotate_write_file(const char *path, const char *msg, size_t len)
+{
+    if (!path || !path[0] || !msg || len == 0u) return;
+    pthread_mutex_lock(&g_diag_mu);
+    (void)vpu_diag_rotate_write_locked(path, msg, len, NULL, NULL);
+    pthread_mutex_unlock(&g_diag_mu);
+}
+
+/* MOD04-DOUYIN: Sidecar bind-mounts host /data/dijun-sidecar/data_vendor -> /data/vendor,
+ * while /data/vendor/dijun is bind-mounted 1:1 across both namespaces. Tee diag lines to
+ * primary (backward-compatible) and optional shared mirror so host tooling can always read
+ * /data/vendor/dijun/vpu_bridge_diag.log without crossing mount-ns confusion. */
+__attribute__((unused))
+static int vpu_diag_tee_write_files(const char *primary, const char *mirror,
+                                    const char *msg, size_t len)
+{
+    if (!msg || len == 0u) return -EINVAL;
+    int rc_p = -ENOENT;
+    int rc_m = -ENOENT;
+    int has_p = (primary && primary[0]) ? 1 : 0;
+    int has_m = (mirror && mirror[0] && (!has_p || strcmp(primary, mirror) != 0)) ? 1 : 0;
+    if (!has_p && !has_m) return -ENOENT;
+    struct stat pst;
+    memset(&pst, 0, sizeof(pst));
+    pthread_mutex_lock(&g_diag_mu);
+    if (has_p) rc_p = vpu_diag_rotate_write_locked(primary, msg, len, NULL, &pst);
+    if (has_m) rc_m = vpu_diag_rotate_write_locked(mirror, msg, len, (rc_p == 0) ? &pst : NULL, NULL);
+    pthread_mutex_unlock(&g_diag_mu);
+    if (rc_p == 0 || rc_m == 0) return 0;
+    return has_p ? rc_p : rc_m;
+}
+
+__attribute__((unused))
+static void vpu_diag_resolve_mirror_path(const char *primary,
+                                         const char *explicit_mirror,
+                                         int mirror_explicit,
+                                         const char *probe_dir,
+                                         const char *default_mirror,
+                                         char *out_mirror,
+                                         size_t out_cap)
+{
+    if (!out_mirror || out_cap == 0u) return;
+    out_mirror[0] = '\0';
+    if (mirror_explicit) {
+        if (!explicit_mirror || !explicit_mirror[0] ||
+            strcmp(explicit_mirror, "off") == 0 ||
+            strcmp(explicit_mirror, "none") == 0) {
+            return;
+        }
+        int n = snprintf(out_mirror, out_cap, "%s", explicit_mirror);
+        if (n <= 0 || (size_t)n >= out_cap) {
+            out_mirror[0] = '\0';
+            return;
+        }
+    } else if (primary && strcmp(primary, DIJUN_VPU_DIAG_LOG_PATH) == 0 &&
+               probe_dir && probe_dir[0] && default_mirror && default_mirror[0]) {
+        struct stat st;
+        if (stat(probe_dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+            access(probe_dir, W_OK | X_OK) == 0) {
+            int n = snprintf(out_mirror, out_cap, "%s", default_mirror);
+            if (n <= 0 || (size_t)n >= out_cap) {
+                out_mirror[0] = '\0';
+                return;
+            }
+        }
+    }
+    if (primary && out_mirror[0]) {
+        if (strcmp(primary, out_mirror) == 0) {
+            out_mirror[0] = '\0';
+        } else {
+            struct stat st_p, st_m;
+            if (lstat(primary, &st_p) == 0 && lstat(out_mirror, &st_m) == 0 &&
+                st_p.st_dev == st_m.st_dev && st_p.st_ino == st_m.st_ino) {
+                out_mirror[0] = '\0';
+            }
+        }
+    }
+}
+
 #ifdef DIJUN_VPU_BRIDGE_EMBED
 static void vpu_diag_logf(const char *fmt, ...)
 {
@@ -151,7 +304,8 @@ static volatile pid_t g_sock_owner_pid = 0;
 static int g_instance_lock_fd = -1;
 static char g_instance_lock_path[192];
 static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
-static char g_diag_log_path[160] = DIJUN_VPU_DIAG_LOG_PATH;
+static char g_diag_log_path[DIJUN_VPU_DIAG_PATH_CAP] = DIJUN_VPU_DIAG_LOG_PATH;
+static char g_diag_mirror_path[DIJUN_VPU_DIAG_PATH_CAP] = "";
 static char g_active_sock_path[160] = DIJUN_VPU_SOCKET_PATH;
 
 static void on_sig(int sig)
@@ -167,24 +321,48 @@ static uint64_t vpu_monotonic_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-static void vpu_diag_write_raw(const char *msg, size_t len)
+static int vpu_diag_write_one_signal_safe(const char *path, const char *msg, size_t len,
+                                          const struct stat *skip_st, struct stat *out_st)
 {
-    if (!msg || len == 0u || !g_diag_log_path[0]) return;
-    mode_t prev_mask = umask(0);
-    int fd = open(g_diag_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
-    umask(prev_mask);
-    if (fd < 0) return;
+    if (!path || !path[0] || !msg || len == 0u) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0666);
+    if (fd < 0) return -1;
+    int ok = -1;
     struct stat st;
-    if (fstat(fd, &st) == 0 && (size_t)st.st_size < DIJUN_VPU_DIAG_MAX_SZ) {
-        ssize_t wr = write(fd, msg, len);
-        (void)wr;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (skip_st && st.st_dev == skip_st->st_dev && st.st_ino == skip_st->st_ino) {
+            ok = 0;
+        } else if (st.st_size >= 0 && (uint64_t)st.st_size < (uint64_t)DIJUN_VPU_DIAG_MAX_SZ + 4096ULL) {
+            ssize_t wr = write(fd, msg, len);
+            if (wr >= 0) {
+                if (out_st) *out_st = st;
+                ok = 0;
+            }
+        }
     }
     close(fd);
+    return ok;
+}
+
+static void vpu_diag_write_signal_safe(const char *msg, size_t len)
+{
+    if (!msg || len == 0u) return;
+    struct stat pst;
+    int p_ok = vpu_diag_write_one_signal_safe(g_diag_log_path, msg, len, NULL, &pst);
+    if (g_diag_mirror_path[0]) {
+        (void)vpu_diag_write_one_signal_safe(g_diag_mirror_path, msg, len,
+                                             (p_ok == 0) ? &pst : NULL, NULL);
+    }
+}
+
+static void vpu_diag_write_raw(const char *msg, size_t len)
+{
+    (void)vpu_diag_tee_write_files(g_diag_log_path, g_diag_mirror_path, msg, len);
 }
 
 static void vpu_diag_logf(const char *fmt, ...)
 {
-    char buf[384];
+    char buf[1024];
     int pfx = snprintf(buf, sizeof(buf), "[%llu pid=%d] ",
                        (unsigned long long)vpu_monotonic_ms(), (int)getpid());
     if (pfx < 0 || (size_t)pfx >= sizeof(buf) - 2u) return;
@@ -256,7 +434,7 @@ static void on_fatal_sig(int sig, siginfo_t *si, void *uc)
 #endif
     const char *p4 = " build=dijun-vpu-bridge-w44-v2-20261127\n";
     while (*p4 && n < sizeof(buf) - 1u) buf[n++] = *p4++;
-    vpu_diag_write_raw(buf, n);
+    vpu_diag_write_signal_safe(buf, n);
     /* W44-HOTFIX #2: ONLY unlink socket if this exact process owns the bound listener! */
     pid_t self_pid = getpid();
     if (g_sock_owner_pid > 0 && self_pid == g_sock_owner_pid && g_active_sock_path[0]) {
@@ -267,6 +445,7 @@ static void on_fatal_sig(int sig, siginfo_t *si, void *uc)
 
 static void vpu_atfork_child_reset(void)
 {
+    pthread_mutex_init(&g_diag_mu, NULL);
     g_sock_owner_pid = 0;
     g_active_sock_path[0] = '\0';
     struct sigaction dsa;
@@ -999,6 +1178,10 @@ static int handle_reg_out_buf(struct dijun_vpu_server_state *srv,
             }
         }
         pthread_mutex_unlock(&hw_sess->buf_mu);
+    } else if (rc != -EEXIST) {
+        vpu_diag_logf("ipc reg_out_buf failed: sid=%u gen=%u bid=%u sz=%u sb=%u fmt=%u rc=%d",
+                      rr.session_id, rr.pool_gen, rr.buf_id, rr.size,
+                      rr.stride_bytes, rr.color_format, rc);
     }
     release_session_slot(srv, slot);
 
@@ -1315,11 +1498,13 @@ static int vpu_bridge_worker_main(const char *sock_path)
     }
     g_sock_owner_pid = getpid();
 
-    vpu_diag_logf("worker_ready: build=%s rev=w48-p2 sock=%s hw_vdec=%d hw_venc=%d workers=%u tag=%s w48=%s",
+    vpu_diag_logf("worker_ready: build=%s rev=w48-p2 sock=%s hw_vdec=%d hw_venc=%d workers=%u tag=%s w48=%s diag=%s mirror=%s",
                   g_dijun_vpu_bridge_build_tag, sock_path,
                   srv.hw.hw_vdec_usable, srv.hw.hw_venc_usable,
                   DIJUN_VPU_TOTAL_WORKERS, g_dijun_vpu_bridge_r7_tag,
-                  g_dijun_vpu_bridge_w48_tag);
+                  g_dijun_vpu_bridge_w48_tag,
+                  g_diag_log_path[0] ? g_diag_log_path : "none",
+                  g_diag_mirror_path[0] ? g_diag_mirror_path : "none");
 
     while (!g_stop) {
         struct pollfd pfd = { .fd = lfd, .events = POLLIN, .revents = 0 };
@@ -1385,7 +1570,10 @@ static int vpu_bridge_watchdog_main(const char *sock_path)
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    vpu_diag_logf("watchdog_start: build=%s sock=%s", g_dijun_vpu_bridge_build_tag, sock_path);
+    vpu_diag_logf("watchdog_start: build=%s sock=%s diag=%s mirror=%s",
+                  g_dijun_vpu_bridge_build_tag, sock_path,
+                  g_diag_log_path[0] ? g_diag_log_path : "none",
+                  g_diag_mirror_path[0] ? g_diag_mirror_path : "none");
     int restarts = 0;
 
     while (!g_stop && restarts <= DIJUN_VPU_WD_MAX_RETRY) {
@@ -1472,6 +1660,8 @@ static void vpu_probe_diag_log_cb(const char *msg)
 int main(int argc, char **argv)
 {
     const char *sock_path = DIJUN_VPU_SOCKET_PATH;
+    const char *explicit_mirror = NULL;
+    int mirror_explicit = 0;
     int probe_only = 0;
     int watchdog_mode = 0;
     for (int i = 1; i < argc; i++) {
@@ -1484,11 +1674,22 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strncmp(argv[i], "--diag-log=", 11) == 0) {
-            snprintf(g_diag_log_path, sizeof(g_diag_log_path), "%s", argv[i] + 11);
+            int dn = snprintf(g_diag_log_path, sizeof(g_diag_log_path), "%s", argv[i] + 11);
+            if (dn < 0 || (size_t)dn >= sizeof(g_diag_log_path)) g_diag_log_path[0] = '\0';
         } else if (strcmp(argv[i], "--diag-log") == 0 && i + 1 < argc) {
-            snprintf(g_diag_log_path, sizeof(g_diag_log_path), "%s", argv[++i]);
+            int dn = snprintf(g_diag_log_path, sizeof(g_diag_log_path), "%s", argv[++i]);
+            if (dn < 0 || (size_t)dn >= sizeof(g_diag_log_path)) g_diag_log_path[0] = '\0';
+        } else if (strncmp(argv[i], "--diag-mirror=", 14) == 0) {
+            explicit_mirror = argv[i] + 14;
+            mirror_explicit = 1;
+        } else if (strcmp(argv[i], "--diag-mirror") == 0 && i + 1 < argc) {
+            explicit_mirror = argv[++i];
+            mirror_explicit = 1;
         }
     }
+    vpu_diag_resolve_mirror_path(g_diag_log_path, explicit_mirror, mirror_explicit,
+                                 DIJUN_VPU_DIAG_MIRROR_DIR, DIJUN_VPU_DIAG_MIRROR_DEFAULT,
+                                 g_diag_mirror_path, sizeof(g_diag_mirror_path));
 
     if (probe_only) {
         struct dijun_vpu_hw_ctx hw;

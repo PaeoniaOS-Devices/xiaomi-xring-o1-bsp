@@ -60,7 +60,20 @@
 #include <unistd.h>
 
 static const char g_dijun_npu_bridge_build_tag[] __attribute__((used)) =
-    "dijun-npu-bridge-w45-v2-r3-20261127 rev=r3";
+    "dijun-npu-bridge-mod10s-v2-r4-20261205 rev=r4";
+
+/* Read-only UAPI alignment locks against open-source Station U-3b (libxring_npu_nnrt)
+ * and Station F-2 (libxring_vdsp_xrp) without cross-repo header coupling. */
+_Static_assert(DIJUN_NPU_DEV_ALL_OS4_REAL == 0x000000F7u, "U-3b OS4 real devmask mismatch");
+_Static_assert(DIJUN_NBG_MAGIC_LE == 0x4E4D5056u, "U-3b VPMN magic mismatch");
+_Static_assert(DIJUN_NBG_HW_TARGET == 0x1000002Bu, "U-3b VIP9000 MP6 customerID mismatch");
+_Static_assert(DIJUN_HPC_IOCTL_BOOT == 0x00005800u, "U-3b HDEV_BOOT ioctl mismatch");
+_Static_assert(DIJUN_HPC_IOCTL_QUERY_BOOT_STATUS == 0x00005801u, "U-3b QUERY_BOOT_STATUS mismatch");
+_Static_assert(DIJUN_HPC_IOCTL_QUERY_TEMP == 0xc0085802u, "U-3b QUERY_TEMP ioctl mismatch");
+_Static_assert(DIJUN_DMA_HEAP_IOCTL_ALLOC == 0xc0184800u, "U-3b DMA_HEAP_IOCTL_ALLOC mismatch");
+_Static_assert(DIJUN_NPU_MEM_MAP_ALL == 0x7u, "U-3b mem map flag mask mismatch");
+_Static_assert(DIJUN_NPU_OPP_MAX_MHZ == 1200u, "U-3b max OPP MHz mismatch");
+_Static_assert(sizeof(struct dijun_hpc_tsens_info) == 8u, "U-3b tsens_info size mismatch");
 
 /* ---- Verified OS4 libNPURuntime_wrapper.so (C) & libNPURuntime.so (C++) signatures ---- */
 typedef int (*fn_umd_dev_get_t)(void **out_dev, uint32_t id, void *dev_cfg);
@@ -209,9 +222,159 @@ static struct dijun_npu_state g_npu = {
     .rpmsg_verified_live = 0,
 };
 
+#define DIJUN_NPU_MAX_ACTIVE_CLIENTS 64
+
 static atomic_int g_npu_stop_flag = 0;
 static atomic_int g_npu_active_clients = 0;
+static atomic_int g_npu_wake_wfd = -1;
+static atomic_uint g_npu_gate_tmp_seq = 0u;
 static int g_npu_wake_pipe[2] = { -1, -1 };
+static pthread_mutex_t g_npu_cfd_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_npu_active_cfds[DIJUN_NPU_MAX_ACTIVE_CLIENTS];
+static int g_npu_cfds_inited = 0;
+
+static void npu_cfds_init_locked(void)
+{
+    if (!g_npu_cfds_inited) {
+        for (int i = 0; i < DIJUN_NPU_MAX_ACTIVE_CLIENTS; i++) {
+            g_npu_active_cfds[i] = -1;
+        }
+        g_npu_cfds_inited = 1;
+    }
+}
+
+static void npu_shutdown_all_clients(void)
+{
+    pthread_mutex_lock(&g_npu_cfd_lock);
+    npu_cfds_init_locked();
+    for (int i = 0; i < DIJUN_NPU_MAX_ACTIVE_CLIENTS; i++) {
+        if (g_npu_active_cfds[i] >= 0) {
+            (void)shutdown(g_npu_active_cfds[i], SHUT_RDWR);
+        }
+    }
+    pthread_mutex_unlock(&g_npu_cfd_lock);
+}
+
+static int npu_validate_path_strict(const char *path, int require_abs)
+{
+    if (!path || path[0] == '\0') return -EINVAL;
+    if (require_abs && path[0] != '/') return -EINVAL;
+    size_t len = strlen(path);
+    if (len == 0u || len >= 512u) return -EINVAL;
+    if (path[len - 1u] == '/') return -EINVAL;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20u || c == 0x7fu) return -EINVAL;
+    }
+    const char *p = (path[0] == '/') ? (path + 1) : path;
+    while (*p != '\0') {
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 0u || clen > 255u) return -EINVAL;
+        if ((clen == 1u && p[0] == '.') ||
+            (clen == 2u && p[0] == '.' && p[1] == '.')) {
+            return -EPERM;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+/* Walk ancestor dirs with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC (0771/0711 safe). */
+static int npu_open_parent_dir_opath(const char *path, int require_abs,
+                                     char *out_leaf, size_t leaf_cap)
+{
+    if (!out_leaf || leaf_cap < 2u) return -EINVAL;
+    int vrc = npu_validate_path_strict(path, require_abs);
+    if (vrc != 0) return vrc;
+
+    int dirfd = (path[0] == '/')
+                    ? open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    : openat(AT_FDCWD, ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) return -errno;
+
+    const char *p = (path[0] == '/') ? (path + 1) : path;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            size_t llen = strlen(p);
+            if (llen == 0u || llen >= leaf_cap || llen > 255u) {
+                close(dirfd);
+                return -ENAMETOOLONG;
+            }
+            memcpy(out_leaf, p, llen + 1u);
+            return dirfd;
+        }
+        size_t clen = (size_t)(slash - p);
+        char comp[256];
+        if (clen == 0u || clen >= sizeof(comp)) {
+            close(dirfd);
+            return -EINVAL;
+        }
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        int next = openat(dirfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved_err = errno;
+        close(dirfd);
+        if (next < 0) return -saved_err;
+        dirfd = next;
+        p = slash + 1;
+    }
+}
+
+static int npu_join_root_rel(const char *root, const char *rel, char *out, size_t cap)
+{
+    if (!root || !root[0] || !rel || !rel[0] || !out || cap < 2u) return -EINVAL;
+    size_t rlen = strlen(root);
+    while (rlen > 1u && root[rlen - 1u] == '/') {
+        rlen--;
+    }
+    int n = (rlen == 1u && root[0] == '/')
+                ? snprintf(out, cap, "/%s", rel)
+                : snprintf(out, cap, "%.*s/%s", (int)rlen, root, rel);
+    if (n <= 0 || (size_t)n >= cap) return -ENAMETOOLONG;
+    return 0;
+}
+
+static int npu_open_reg_nofollow_ro(const char *path, int require_abs)
+{
+    char leaf[256];
+    int dirfd = npu_open_parent_dir_opath(path, require_abs, leaf, sizeof(leaf));
+    if (dirfd < 0) return dirfd;
+
+    struct stat pre_st;
+    if (fstatat(dirfd, leaf, &pre_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved_err = errno;
+        close(dirfd);
+        return -saved_err;
+    }
+    if (S_ISLNK(pre_st.st_mode)) {
+        close(dirfd);
+        return -ELOOP;
+    }
+    if (!S_ISREG(pre_st.st_mode)) {
+        close(dirfd);
+        return S_ISDIR(pre_st.st_mode) ? -EISDIR : -EINVAL;
+    }
+
+    int fd = openat(dirfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int saved_err = errno;
+    close(dirfd);
+    if (fd < 0) return -saved_err;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        saved_err = errno;
+        close(fd);
+        return -saved_err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
+    }
+    return fd;
+}
 
 static uint64_t npu_now_us(void)
 {
@@ -232,7 +395,7 @@ static void npu_sleep_us(uint32_t us)
 
 static void npu_wake_loop_signal(void)
 {
-    int wfd = g_npu_wake_pipe[1];
+    int wfd = atomic_load_explicit(&g_npu_wake_wfd, memory_order_acquire);
     if (wfd >= 0) {
         uint8_t b = 1u;
         ssize_t wr = write(wfd, &b, 1u);
@@ -531,25 +694,46 @@ static int npu_check_ko_modules(const struct dijun_npu_hw_ops *ops, uint32_t dev
 {
     if (dev_mask & DIJUN_NPU_DEV_HPC_CDEV) return 1;
     const char *mpath = (ops && ops->proc_modules_path) ? ops->proc_modules_path : "/proc/modules";
-    int fd = open(mpath, O_RDONLY | O_CLOEXEC);
+    int fd = npu_open_reg_nofollow_ro(mpath, 0);
     if (fd < 0) return 0;
-    char buf[8192];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+
+    /* Live dijun kernel carries ~197 modules (~11 KiB > 8 KiB); read bounded up to 128 KiB */
+    const size_t max_bytes = 128u * 1024u;
+    char *buf = (char *)malloc(max_bytes + 1u);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+    size_t pos = 0u;
+    while (pos < max_bytes) {
+        ssize_t n = read(fd, buf + pos, max_bytes - pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        pos += (size_t)n;
+    }
     close(fd);
-    if (n <= 0) return 0;
-    buf[n] = '\0';
+    if (pos == 0u) {
+        free(buf);
+        return 0;
+    }
+    buf[pos] = '\0';
     int has_ocm = (strstr(buf, "ocm ") != NULL || strstr(buf, "xring_ocm") != NULL);
     int has_hpc = (strstr(buf, "xring_hpc") != NULL || strstr(buf, "hpc_cdev") != NULL);
+    free(buf);
     return (has_ocm && has_hpc) ? 1 : 0;
 }
 
 static int npu_read_file_bytes(const char *path, uint8_t **out_buf, uint32_t *out_len)
 {
     if (!path || !out_buf || !out_len) return -EINVAL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -errno;
+    int fd = npu_open_reg_nofollow_ro(path, 0);
+    if (fd < 0) return fd;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (64 * 1024 * 1024)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > (64 * 1024 * 1024)) {
         close(fd);
         return -EINVAL;
     }
@@ -586,7 +770,8 @@ static int npu_read_fd_bytes(int fd, uint8_t **out_buf, uint32_t *out_len)
 {
     if (fd < 0 || !out_buf || !out_len) return -EINVAL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > (64 * 1024 * 1024)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > (64 * 1024 * 1024)) {
         return -EINVAL;
     }
     size_t sz = (size_t)st.st_size;
@@ -647,7 +832,8 @@ static int npu_canary_create_test_fd(const struct dijun_npu_hw_ops *ops, size_t 
     if (geteuid() != 0 && (open_err == ENOENT || open_err == EACCES || open_err == EPERM)) {
         int fd = -1;
 #ifdef SYS_memfd_create
-        fd = (int)syscall(SYS_memfd_create, "dijun_npu_canary", 1u /* MFD_CLOEXEC */);
+        fd = (int)syscall((long)SYS_memfd_create, (long)(uintptr_t)"dijun_npu_canary",
+                          (long)1L /* MFD_CLOEXEC */);
 #endif
         if (fd < 0) return -1;
         if (ftruncate(fd, (off_t)alloc_len) != 0) {
@@ -684,7 +870,7 @@ static int npu_canary_probe_one_flag(const struct dijun_npu_hw_ops *ops, void *d
             if (ops->mem_unmap) (void)ops->mem_unmap(mem);
             ok = 1;
         }
-        syscall(SYS_exit_group, ok ? 0 : 1);
+        (void)syscall((long)SYS_exit_group, (long)(ok ? 0 : 1));
         _exit(ok ? 0 : 1);
     }
 
@@ -719,9 +905,13 @@ static int npu_run_fork_canary(const struct dijun_npu_hw_ops *ops, const char *n
     memset(out_res, 0, sizeof(*out_res));
 
     char lum_path[384];
-    snprintf(lum_path, sizeof(lum_path), "%s/%s/aiawb_lum.nb",
-             (npu_root && npu_root[0]) ? npu_root : DIJUN_NPU_ETC_ROOT,
-             DIJUN_NPU_AIAWB_MODEL_DIR);
+    char lum_rel[128];
+    snprintf(lum_rel, sizeof(lum_rel), "%s/aiawb_lum.nb", DIJUN_NPU_AIAWB_MODEL_DIR);
+    if (npu_join_root_rel((npu_root && npu_root[0]) ? npu_root : DIJUN_NPU_ETC_ROOT,
+                          lum_rel, lum_path, sizeof(lum_path)) != 0) {
+        snprintf(fail_reason, reason_cap, "canary_lum_path_too_long");
+        return 0;
+    }
 
     uint8_t *nbg = NULL;
     uint32_t nbg_sz = 0u;
@@ -812,7 +1002,7 @@ static int npu_run_fork_canary(const struct dijun_npu_hw_ops *ops, const char *n
         close(res_pipe[1]);
 
         int child_ok = (cres.net_ok == 1u && cres.mem_map_selected_flags != 0u) ? 1 : 0;
-        syscall(SYS_exit_group, child_ok ? 0 : 2);
+        (void)syscall((long)SYS_exit_group, (long)(child_ok ? 0 : 2));
         _exit(child_ok ? 0 : 2);
     }
 
@@ -900,6 +1090,11 @@ static int npu_vote_freq_Locked(struct dijun_npu_state *st, uint32_t req_mhz)
     uint32_t hz = snap * 1000000u;
     ssize_t wr = npu_sys_write(&st->ops, st->freq_qos_fd, &hz, sizeof(hz));
     if (wr != (ssize_t)sizeof(hz)) {
+        if (errno == EBADF || errno == ENODEV || errno == EPIPE) {
+            npu_sys_close(&st->ops, st->freq_qos_fd);
+            st->freq_qos_fd = -1;
+            st->current_freq_mhz = 0u;
+        }
         return -EIO;
     }
     st->current_freq_mhz = snap;
@@ -967,6 +1162,7 @@ static int npu_check_idle_grace_Locked(struct dijun_npu_state *st, uint64_t now_
         } else {
             uint64_t rem_ms = (grace_us - elapsed + 999ull) / 1000ull;
             if (rem_ms == 0u) rem_ms = 1u;
+            if (rem_ms > (uint64_t)INT_MAX) rem_ms = (uint64_t)INT_MAX;
             next_ms = (int)rem_ms;
         }
     }
@@ -979,6 +1175,7 @@ static int npu_check_idle_grace_Locked(struct dijun_npu_state *st, uint64_t now_
         } else {
             uint64_t rem_ms = (grace_us - elapsed + 999ull) / 1000ull;
             if (rem_ms == 0u) rem_ms = 1u;
+            if (rem_ms > (uint64_t)INT_MAX) rem_ms = (uint64_t)INT_MAX;
             if (next_ms < 0 || (int)rem_ms < next_ms) next_ms = (int)rem_ms;
         }
     }
@@ -989,27 +1186,211 @@ static void npu_persist_aiawb_gate_marker(uint32_t allow_val)
 {
     const char *env_p = getenv("DIJUN_NPU_GATE_STATE_PATH");
     const char *path = (env_p && env_p[0]) ? env_p : "/data/vendor/dijun/npu_aiawb_gate.state";
-    if (!env_p || !env_p[0]) {
-        struct stat dst;
-        if (stat("/data/vendor/dijun", &dst) != 0 || !S_ISDIR(dst.st_mode)) {
-            return;
-        }
+    char leaf[256];
+    int dirfd = npu_open_parent_dir_opath(path, 1, leaf, sizeof(leaf));
+    if (dirfd < 0) return;
+
+    unsigned int seq = atomic_fetch_add_explicit(&g_npu_gate_tmp_seq, 1u, memory_order_relaxed);
+    char tmp_leaf[256];
+    int tn = snprintf(tmp_leaf, sizeof(tmp_leaf), ".%s.tmp.%d.%u", leaf, (int)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_leaf)) {
+        close(dirfd);
+        return;
     }
-    char tmp[320];
-    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
-    mode_t prev = umask(0022);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    umask(prev);
-    if (fd < 0) return;
+    (void)unlinkat(dirfd, tmp_leaf, 0);
+    int fd = openat(dirfd, tmp_leaf,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                    0644);
+    if (fd < 0) {
+        close(dirfd);
+        return;
+    }
     const char *line = allow_val ? "1\n" : "0\n";
-    ssize_t wr = write(fd, line, 2u);
+    ssize_t wr = default_sys_write(fd, line, 2u);
     close(fd);
     if (wr == 2) {
-        if (rename(tmp, path) != 0) (void)unlink(tmp);
+        if (renameat(dirfd, tmp_leaf, dirfd, leaf) != 0) {
+            (void)unlinkat(dirfd, tmp_leaf, 0);
+        }
     } else {
-        (void)unlink(tmp);
+        (void)unlinkat(dirfd, tmp_leaf, 0);
     }
+    close(dirfd);
+}
+
+/* Hardened RCamControlSettings.txt rewriter (replaces unhardened header inline inside bridge):
+ *   - O_PATH ancestor traversal (0771/0711 safe) + fstatat pre-check + O_NOFOLLOW|O_NONBLOCK + S_ISREG
+ *   - Rejects FIFOs (no g_npu.lock hang), symlinks (no arbitrary overwrite), and embedded NUL
+ *   - Dynamic output buffer growth (no overflow on repeated enabaleAIAwb= lines)
+ *   - Atomic O_CREAT|O_EXCL temp file + renameat without mutating global umask() */
+static int npu_write_gated_rcam_settings_safe(const char *src_path,
+                                              const char *dst_path,
+                                              int allow_aiawb)
+{
+    if (!src_path || !dst_path) return -EINVAL;
+    int sfd = npu_open_reg_nofollow_ro(src_path, 0);
+    if (sfd < 0) return sfd;
+
+    struct stat st;
+    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > (2 * 1024 * 1024)) {
+        close(sfd);
+        return -EINVAL;
+    }
+    size_t slen = (size_t)st.st_size;
+    char *in_buf = (char *)malloc(slen + 1u);
+    if (!in_buf) {
+        close(sfd);
+        return -ENOMEM;
+    }
+    size_t got = 0u;
+    while (got < slen) {
+        ssize_t n = read(sfd, in_buf + got, slen - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = -errno;
+            free(in_buf);
+            close(sfd);
+            return e;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(sfd);
+    if (got == 0u || memchr(in_buf, '\0', got) != NULL) {
+        free(in_buf);
+        return -EINVAL;
+    }
+    in_buf[got] = '\0';
+
+    size_t out_cap = got + 256u;
+    char *out_buf = (char *)malloc(out_cap);
+    if (!out_buf) {
+        free(in_buf);
+        return -ENOMEM;
+    }
+    size_t opos = 0u;
+    int replaced = 0;
+    const char *p = in_buf;
+    const char *end = in_buf + got;
+    const char *repl_str = allow_aiawb ? "enabaleAIAwb=1\n" : "enabaleAIAwb=0\n";
+    const size_t repl_len = 15u;
+    while (p < end) {
+        const char *eol = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t l_len = eol ? (size_t)(eol - p + 1) : (size_t)(end - p);
+        const char *trim = p;
+        while (trim < p + l_len && (*trim == ' ' || *trim == '\t')) trim++;
+        int is_key = ((size_t)(p + l_len - trim) >= 13u &&
+                      strncmp(trim, "enabaleAIAwb=", 13) == 0);
+        size_t add_len = is_key ? repl_len : l_len;
+        if (add_len > out_cap - opos) {
+            size_t new_cap = out_cap * 2u;
+            if (new_cap < opos + add_len + 64u) new_cap = opos + add_len + 64u;
+            if (new_cap > (8u * 1024u * 1024u)) {
+                free(out_buf);
+                free(in_buf);
+                return -EFBIG;
+            }
+            char *nb = (char *)realloc(out_buf, new_cap);
+            if (!nb) {
+                free(out_buf);
+                free(in_buf);
+                return -ENOMEM;
+            }
+            out_buf = nb;
+            out_cap = new_cap;
+        }
+        if (is_key) {
+            memcpy(out_buf + opos, repl_str, repl_len);
+            opos += repl_len;
+            replaced = 1;
+        } else {
+            memcpy(out_buf + opos, p, l_len);
+            opos += l_len;
+        }
+        p += l_len;
+    }
+    if (!replaced) {
+        const char *app_str = allow_aiawb ? "\nenabaleAIAwb=1\n" : "\nenabaleAIAwb=0\n";
+        const size_t app_len = 16u;
+        if (app_len > out_cap - opos) {
+            char *nb = (char *)realloc(out_buf, opos + app_len);
+            if (!nb) {
+                free(out_buf);
+                free(in_buf);
+                return -ENOMEM;
+            }
+            out_buf = nb;
+            out_cap = opos + app_len;
+        }
+        memcpy(out_buf + opos, app_str, app_len);
+        opos += app_len;
+    }
+    free(in_buf);
+
+    char leaf[256];
+    int dirfd = npu_open_parent_dir_opath(dst_path, 0, leaf, sizeof(leaf));
+    if (dirfd < 0) {
+        free(out_buf);
+        return dirfd;
+    }
+    struct stat dst_st;
+    if (fstatat(dirfd, leaf, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(dst_st.st_mode)) {
+            close(dirfd);
+            free(out_buf);
+            return -ELOOP;
+        }
+        if (!S_ISREG(dst_st.st_mode)) {
+            close(dirfd);
+            free(out_buf);
+            return S_ISDIR(dst_st.st_mode) ? -EISDIR : -EINVAL;
+        }
+    } else if (errno != ENOENT) {
+        int e = -errno;
+        close(dirfd);
+        free(out_buf);
+        return e;
+    }
+
+    unsigned int seq = atomic_fetch_add_explicit(&g_npu_gate_tmp_seq, 1u, memory_order_relaxed);
+    char tmp_leaf[256];
+    int tn = snprintf(tmp_leaf, sizeof(tmp_leaf), ".%s.tmp.%d.%u", leaf, (int)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_leaf)) {
+        close(dirfd);
+        free(out_buf);
+        return -ENAMETOOLONG;
+    }
+    (void)unlinkat(dirfd, tmp_leaf, 0);
+    int dfd = openat(dirfd, tmp_leaf,
+                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                     0644);
+    if (dfd < 0) {
+        int e = -errno;
+        close(dirfd);
+        free(out_buf);
+        return e;
+    }
+    size_t wpos = 0u;
+    int werr = 0;
+    while (wpos < opos) {
+        ssize_t w = default_sys_write(dfd, out_buf + wpos, opos - wpos);
+        if (w <= 0) {
+            werr = (w < 0) ? -errno : -EIO;
+            break;
+        }
+        wpos += (size_t)w;
+    }
+    close(dfd);
+    free(out_buf);
+    if (werr == 0 && renameat(dirfd, tmp_leaf, dirfd, leaf) != 0) {
+        werr = -errno;
+    }
+    if (werr != 0) {
+        (void)unlinkat(dirfd, tmp_leaf, 0);
+    }
+    close(dirfd);
+    return werr;
 }
 
 static int npu_ensure_umd_session_Locked(struct dijun_npu_state *st)
@@ -1254,15 +1635,17 @@ static int npu_handle_load_model_Locked(struct dijun_npu_state *st,
     if (nfds >= 1u && fds[0] >= 0) {
         rc = npu_read_fd_bytes(fds[0], &nbg, &nbg_len);
     } else if (req->model_rel_path[0] != '\0') {
-        if (strstr(req->model_rel_path, "..") != NULL) return -EPERM;
+        if (npu_validate_path_strict(req->model_rel_path, 0) != 0) return -EPERM;
         const char *root = (st->ops.npu_etc_root && st->ops.npu_etc_root[0])
                                ? st->ops.npu_etc_root
                                : DIJUN_NPU_ETC_ROOT;
         char full[512];
         if (req->model_rel_path[0] == '/') {
-            snprintf(full, sizeof(full), "%s", req->model_rel_path);
+            int fn = snprintf(full, sizeof(full), "%s", req->model_rel_path);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) return -ENAMETOOLONG;
         } else {
-            snprintf(full, sizeof(full), "%s/%s", root, req->model_rel_path);
+            int jrc = npu_join_root_rel(root, req->model_rel_path, full, sizeof(full));
+            if (jrc != 0) return jrc;
         }
         rc = npu_read_file_bytes(full, &nbg, &nbg_len);
     } else {
@@ -1472,6 +1855,17 @@ static int npu_handle_infer_multi_Locked(struct dijun_npu_state *st,
 
     for (uint32_t i = 0; i < req->num_inputs; i++) {
         in_totals[i] = (size_t)req->inputs[i].offset + (size_t)req->inputs[i].bytes;
+        struct stat fst;
+        if (fstat(fds[i], &fst) != 0) {
+            mmap_err = -errno;
+            break;
+        }
+        if (S_ISDIR(fst.st_mode) || S_ISFIFO(fst.st_mode) || S_ISSOCK(fst.st_mode) ||
+            (S_ISREG(fst.st_mode) && (fst.st_size < 0 || (uint64_t)fst.st_size < (uint64_t)in_totals[i])) ||
+            (!S_ISREG(fst.st_mode) && fst.st_size > 0 && (uint64_t)fst.st_size < (uint64_t)in_totals[i])) {
+            mmap_err = -EINVAL;
+            break;
+        }
         void *p = mmap(NULL, in_totals[i], PROT_READ, MAP_SHARED, fds[i], 0);
         if (p == MAP_FAILED) {
             mmap_err = -errno;
@@ -1482,6 +1876,17 @@ static int npu_handle_infer_multi_Locked(struct dijun_npu_state *st,
     if (mmap_err == 0) {
         for (uint32_t j = 0; j < req->num_outputs; j++) {
             out_totals[j] = (size_t)req->outputs[j].offset + (size_t)req->outputs[j].bytes;
+            struct stat fst;
+            if (fstat(fds[req->num_inputs + j], &fst) != 0) {
+                mmap_err = -errno;
+                break;
+            }
+            if (S_ISDIR(fst.st_mode) || S_ISFIFO(fst.st_mode) || S_ISSOCK(fst.st_mode) ||
+                (S_ISREG(fst.st_mode) && (fst.st_size < 0 || (uint64_t)fst.st_size < (uint64_t)out_totals[j])) ||
+                (!S_ISREG(fst.st_mode) && fst.st_size > 0 && (uint64_t)fst.st_size < (uint64_t)out_totals[j])) {
+                mmap_err = -EINVAL;
+                break;
+            }
             void *p = mmap(NULL, out_totals[j], PROT_READ | PROT_WRITE, MAP_SHARED,
                            fds[req->num_inputs + j], 0);
             if (p == MAP_FAILED) {
@@ -1649,7 +2054,7 @@ static void npu_serve_client(int cfd)
             gresp.enable_aiawb_value = gresp.probe.aiawb_gate_allow ? 1u : 0u;
 
             if (!greq.dry_run_only && greq.rcam_in_path[0] && greq.rcam_out_path[0]) {
-                int wrc = dijun_npu_write_gated_rcam_settings(
+                int wrc = npu_write_gated_rcam_settings_safe(
                     greq.rcam_in_path, greq.rcam_out_path,
                     (int)gresp.enable_aiawb_value);
                 if (wrc == 0) {
@@ -1759,19 +2164,36 @@ static void npu_serve_client(int cfd)
             break;
         }
     }
-    close(cfd);
 }
 
 struct npu_client_arg {
     int cfd;
+    int slot;
 };
+
+static void npu_release_client_fd(int cfd, int slot)
+{
+    /* Clear active table slot under lock BEFORE close(cfd) to prevent fd close-reuse shutdown race */
+    if (slot >= 0 && slot < DIJUN_NPU_MAX_ACTIVE_CLIENTS) {
+        pthread_mutex_lock(&g_npu_cfd_lock);
+        if (g_npu_active_cfds[slot] == cfd) {
+            g_npu_active_cfds[slot] = -1;
+        }
+        pthread_mutex_unlock(&g_npu_cfd_lock);
+    }
+    if (cfd >= 0) {
+        close(cfd);
+    }
+}
 
 static void *npu_client_thread(void *arg)
 {
     struct npu_client_arg *ca = (struct npu_client_arg *)arg;
     int cfd = ca->cfd;
+    int slot = ca->slot;
     free(ca);
     npu_serve_client(cfd);
+    npu_release_client_fd(cfd, slot);
     atomic_fetch_sub(&g_npu_active_clients, 1);
     return NULL;
 }
@@ -1780,11 +2202,11 @@ static void npu_mkdir_parents(const char *sock_path)
 {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s", sock_path);
-    mode_t prev = umask(0);
+    mode_t prev = umask(0022);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            (void)mkdir(tmp, 0777);
+            (void)mkdir(tmp, 0755);
             *p = '/';
         }
     }
@@ -1825,18 +2247,23 @@ void dijun_npu_bridge_set_hw_ops(const struct dijun_npu_hw_ops *custom_ops)
 
 void dijun_npu_bridge_shutdown(void)
 {
+    npu_shutdown_all_clients();
     /* Wait briefly for detached client threads to exit cleanly before tearing down */
     for (int i = 0; i < 200 && atomic_load(&g_npu_active_clients) > 0; i++) {
         npu_sleep_us(5000u);
     }
+    int still_busy = atomic_load(&g_npu_active_clients);
     dijun_npu_bridge_set_hw_ops(NULL);
     pthread_mutex_lock(&g_npu.lock);
-    if (g_npu_wake_pipe[0] >= 0) { close(g_npu_wake_pipe[0]); g_npu_wake_pipe[0] = -1; }
-    if (g_npu_wake_pipe[1] >= 0) { close(g_npu_wake_pipe[1]); g_npu_wake_pipe[1] = -1; }
-    if (g_npu.dl_mz) { dlclose(g_npu.dl_mz); g_npu.dl_mz = NULL; }
-    if (g_npu.dl_wrapper) { dlclose(g_npu.dl_wrapper); g_npu.dl_wrapper = NULL; }
-    if (g_npu.dl_runtime) { dlclose(g_npu.dl_runtime); g_npu.dl_runtime = NULL; }
-    if (g_npu.dl_nbg) { dlclose(g_npu.dl_nbg); g_npu.dl_nbg = NULL; }
+    atomic_store_explicit(&g_npu_wake_wfd, -1, memory_order_release);
+    if (still_busy == 0) {
+        if (g_npu_wake_pipe[0] >= 0) { close(g_npu_wake_pipe[0]); g_npu_wake_pipe[0] = -1; }
+        if (g_npu_wake_pipe[1] >= 0) { close(g_npu_wake_pipe[1]); g_npu_wake_pipe[1] = -1; }
+        if (g_npu.dl_mz) { dlclose(g_npu.dl_mz); g_npu.dl_mz = NULL; }
+        if (g_npu.dl_wrapper) { dlclose(g_npu.dl_wrapper); g_npu.dl_wrapper = NULL; }
+        if (g_npu.dl_runtime) { dlclose(g_npu.dl_runtime); g_npu.dl_runtime = NULL; }
+        if (g_npu.dl_nbg) { dlclose(g_npu.dl_nbg); g_npu.dl_nbg = NULL; }
+    }
     pthread_mutex_unlock(&g_npu.lock);
 }
 
@@ -1844,9 +2271,16 @@ int dijun_npu_bridge_create_listener(const char *sock_path)
 {
     const char *sp = (sock_path && sock_path[0]) ? sock_path : DIJUN_NPU_SOCKET_PATH;
     if (strlen(sp) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -ENAMETOOLONG;
+    if (npu_validate_path_strict(sp, 0) != 0) return -EINVAL;
 
     npu_mkdir_parents(sp);
-    (void)unlink(sp);
+    {
+        struct stat existing_st;
+        if (lstat(sp, &existing_st) == 0) {
+            if (!S_ISSOCK(existing_st.st_mode)) return -EEXIST;
+            (void)unlink(sp);
+        }
+    }
 
     int lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (lfd < 0) return -errno;
@@ -1856,7 +2290,7 @@ int dijun_npu_bridge_create_listener(const char *sock_path)
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sp);
 
-    mode_t prev = umask(0);
+    mode_t prev = umask(0111);
     int brc = bind(lfd, (struct sockaddr *)&addr, sizeof(addr));
     umask(prev);
     if (brc != 0) {
@@ -1882,14 +2316,21 @@ void dijun_npu_bridge_request_stop(void)
 int dijun_npu_bridge_run_loop(int lfd)
 {
     atomic_store(&g_npu_stop_flag, 0);
+    pthread_mutex_lock(&g_npu_cfd_lock);
+    npu_cfds_init_locked();
+    pthread_mutex_unlock(&g_npu_cfd_lock);
+
     pthread_mutex_lock(&g_npu.lock);
     if (g_npu_wake_pipe[0] < 0) {
-        (void)pipe2(g_npu_wake_pipe, O_CLOEXEC | O_NONBLOCK);
+        if (pipe2(g_npu_wake_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+            atomic_store_explicit(&g_npu_wake_wfd, g_npu_wake_pipe[1], memory_order_release);
+        }
     }
     struct dijun_npu_probe_resp init_probe;
     npu_probe_Locked(&g_npu, 0, &init_probe);
     pthread_mutex_unlock(&g_npu.lock);
 
+    int accept_backoff_ms = 50;
     while (!atomic_load(&g_npu_stop_flag)) {
         pthread_mutex_lock(&g_npu.lock);
         int grace_timeout_ms = npu_check_idle_grace_Locked(&g_npu, npu_now_us());
@@ -1914,23 +2355,66 @@ int dijun_npu_bridge_run_loop(int lfd)
             uint8_t drain[32];
             while (read(wake_rfd, drain, sizeof(drain)) > 0) {}
         }
+        if (atomic_load(&g_npu_stop_flag)) break;
         if (prc == 0) {
             /* Idle grace deadline fired: top of loop will release freq + /dev/hpc-cdev */
             continue;
+        }
+        if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
+            (pfds[0].revents & POLLIN) == 0) {
+            break;
         }
         if (!(pfds[0].revents & POLLIN)) continue;
 
         int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
         if (cfd < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
+            int ae = errno;
+            if (ae == EINTR || ae == EAGAIN || ae == EWOULDBLOCK || ae == ECONNABORTED) continue;
+            if (ae == EMFILE || ae == ENFILE || ae == ENOBUFS || ae == ENOMEM) {
+                if (wake_rfd >= 0) {
+                    struct pollfd wp = { .fd = wake_rfd, .events = POLLIN, .revents = 0 };
+                    (void)poll(&wp, 1, accept_backoff_ms);
+                } else {
+                    npu_sleep_us((uint32_t)accept_backoff_ms * 1000u);
+                }
+                if (accept_backoff_ms < 500) {
+                    accept_backoff_ms *= 2;
+                    if (accept_backoff_ms > 500) accept_backoff_ms = 500;
+                }
+                continue;
+            }
             break;
         }
+        accept_backoff_ms = 50;
+
+        int slot = -1;
+        pthread_mutex_lock(&g_npu_cfd_lock);
+        for (int i = 0; i < DIJUN_NPU_MAX_ACTIVE_CLIENTS; i++) {
+            if (g_npu_active_cfds[i] < 0) {
+                g_npu_active_cfds[i] = cfd;
+                slot = i;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_npu_cfd_lock);
+        if (slot < 0) {
+            close(cfd);
+            if (wake_rfd >= 0) {
+                struct pollfd wp = { .fd = wake_rfd, .events = POLLIN, .revents = 0 };
+                (void)poll(&wp, 1, 20);
+            } else {
+                npu_sleep_us(20000u);
+            }
+            continue;
+        }
+
         struct npu_client_arg *ca = (struct npu_client_arg *)malloc(sizeof(*ca));
         if (!ca) {
-            close(cfd);
+            npu_release_client_fd(cfd, slot);
             continue;
         }
         ca->cfd = cfd;
+        ca->slot = slot;
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -1940,10 +2424,12 @@ int dijun_npu_bridge_run_loop(int lfd)
             atomic_fetch_sub(&g_npu_active_clients, 1);
             free(ca);
             npu_serve_client(cfd);
+            npu_release_client_fd(cfd, slot);
         }
         pthread_attr_destroy(&attr);
     }
 
+    npu_shutdown_all_clients();
     pthread_mutex_lock(&g_npu.lock);
     npu_release_idle_hpc_Locked(&g_npu);
     pthread_mutex_unlock(&g_npu.lock);
@@ -1985,9 +2471,13 @@ int main(int argc, char **argv)
         }
     }
 
+    umask(0022);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, npu_sig_handler);
-    signal(SIGINT, npu_sig_handler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = npu_sig_handler;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
 
     pthread_mutex_lock(&g_npu.lock);
     g_npu.ops.npu_etc_root = npu_root;
@@ -1996,7 +2486,7 @@ int main(int argc, char **argv)
     pthread_mutex_unlock(&g_npu.lock);
 
     fprintf(stdout,
-            "dijun_npu_bridge: rev=r3 ko=%u dev_mask=0x%x boot=%d temp_mc=%d yaml=%u models=%u/%u "
+            "dijun_npu_bridge: rev=r4 ko=%u dev_mask=0x%x boot=%d temp_mc=%d yaml=%u models=%u/%u "
             "bytes=%u dl=%u canary=%u aiawb_allow=%u abi=%u rpmsg_retries=%u rpmsg_err=%u "
             "mmap_flags=0x%x mmap_mask=0x%x freq_mhz=%u wksrc_held=%u stage=0x%x reason=%s\n",
             pr.ko_modules_ready, pr.dev_open_mask, pr.hpc_boot_status, pr.npu_temp_mc,
@@ -2008,27 +2498,64 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     if (rcam_in && rcam_out) {
-        int wrc = dijun_npu_write_gated_rcam_settings(rcam_in, rcam_out, (int)pr.aiawb_gate_allow);
+        int wrc = npu_write_gated_rcam_settings_safe(rcam_in, rcam_out, (int)pr.aiawb_gate_allow);
         fprintf(stdout, "dijun_npu_bridge: gate_rcam enable=%u rc=%d out=%s\n",
                 pr.aiawb_gate_allow, wrc, rcam_out);
         fflush(stdout);
     }
 
     if (probe_once) {
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        (void)sigaction(SIGTERM, &sa_dfl, NULL);
+        (void)sigaction(SIGINT, &sa_dfl, NULL);
         dijun_npu_bridge_shutdown();
         return pr.aiawb_gate_allow ? 0 : 2;
+    }
+
+    if (atomic_load(&g_npu_stop_flag)) {
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        (void)sigaction(SIGTERM, &sa_dfl, NULL);
+        (void)sigaction(SIGINT, &sa_dfl, NULL);
+        dijun_npu_bridge_shutdown();
+        return 0;
     }
 
     int lfd = dijun_npu_bridge_create_listener(sock_path);
     if (lfd < 0) {
         fprintf(stderr, "dijun_npu_bridge: bind %s failed (%d)\n", sock_path, lfd);
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        (void)sigaction(SIGTERM, &sa_dfl, NULL);
+        (void)sigaction(SIGINT, &sa_dfl, NULL);
         dijun_npu_bridge_shutdown();
         return 1;
     }
+    struct stat bound_st;
+    int has_bound_st = (lstat(sock_path, &bound_st) == 0 && S_ISSOCK(bound_st.st_mode)) ? 1 : 0;
 
-    (void)dijun_npu_bridge_run_loop(lfd);
+    if (!atomic_load(&g_npu_stop_flag)) {
+        (void)dijun_npu_bridge_run_loop(lfd);
+    }
     close(lfd);
-    (void)unlink(sock_path);
+    if (has_bound_st) {
+        struct stat cur_st;
+        if (lstat(sock_path, &cur_st) == 0 && S_ISSOCK(cur_st.st_mode) &&
+            cur_st.st_dev == bound_st.st_dev && cur_st.st_ino == bound_st.st_ino) {
+            (void)unlink(sock_path);
+        }
+    }
+    {
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        (void)sigaction(SIGTERM, &sa_dfl, NULL);
+        (void)sigaction(SIGINT, &sa_dfl, NULL);
+    }
     dijun_npu_bridge_shutdown();
     return 0;
 }

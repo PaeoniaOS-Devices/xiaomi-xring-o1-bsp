@@ -76,6 +76,9 @@ public:
     DECLARE_HDI_DESCRIPTOR(u"ohos.hdi.uwb.v1_0.IUwbInterface");
     ~IUwbInterface() override = default;
 
+    static sptr<IUwbInterface> Get(bool isStub = false);
+    static sptr<IUwbInterface> Get(const std::string &serviceName, bool isStub = false);
+
     virtual int32_t Open(const sptr<IUwbCallback> &callbackObj) = 0;
     virtual int32_t Close() = 0;
     virtual int32_t SessionInit(int32_t sessionId) = 0;

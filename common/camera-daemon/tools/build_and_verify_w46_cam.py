@@ -20,16 +20,17 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
-# Support both layouts:
-#   - open-bsp: src/uniohos-bsp/camera-daemon
-#   - workspace delivery: local-build/postw48-cam-hald8_color-20261128/src/camera-daemon
-REPO_CAND = ROOT.parent.parent
-if (REPO_CAND / "local-build").is_dir():
-    HMOS_RESUME = REPO_CAND / "local-build"
-elif (ROOT.parent.parent.parent / "phase2-ril-codec-camera-20261118").is_dir():
-    HMOS_RESUME = ROOT.parent.parent.parent
-else:
-    HMOS_RESUME = ROOT.parent
+def _resolve_hmos_resume(root: Path) -> Path:
+    for anc in root.parents:
+        if anc.name == "local-build" and (anc / "phase2-ril-codec-camera-20261118").is_dir():
+            return anc
+        cand = anc / "local-build"
+        if (cand / "phase2-ril-codec-camera-20261118").is_dir():
+            return cand
+    return root.parent
+
+
+HMOS_RESUME = _resolve_hmos_resume(ROOT)
 HOME = Path.home()
 
 SRC_CAM = ROOT / "src/cam/src"
@@ -60,8 +61,8 @@ OH_IPC_INC = HOME / "uniohos-deps/ohos-ipc/ipc/interfaces/innerkits/ipc_core/inc
 OHOS_SYSROOT = HMOS_RESUME / "phase2-ril-codec-camera-20261118/local-byof/system/sysroot"
 OHOS_VND = HMOS_RESUME / "phase2-ril-codec-camera-20261118/local-byof/system/vendor/lib64"
 OHOS_LIBSURFACE_CANDS = [
-    HMOS_RESUME / "w38-cam-flash-ae-20261124/cam-ae-ref/work/ref115/libsurface.z.so",
-    HMOS_RESUME / "cam-profile-ref/cam-ref/work/ref115/libsurface.z.so",
+    HMOS_RESUME / "w38-cam-flash-ae-20261124/cam_ae_ref/work/ref115/libsurface.z.so",
+    HMOS_RESUME / "cam-profile-ref/cam_ref/work/ref115/libsurface.z.so",
     HMOS_RESUME / "gpu-bridge-followup/scratch/m90-bins/libsurface.z.so",
 ]
 OHOS_LIBSURFACE = next((p for p in OHOS_LIBSURFACE_CANDS if p.is_file()), OHOS_LIBSURFACE_CANDS[0])
@@ -74,6 +75,22 @@ READONLY_UPSTREAMS = [
     HMOS_RESUME / "w45-npu-full-impl-20261127",
     HMOS_RESUME / "w45-full-hw-sys-audit-20261127",
 ]
+
+
+def _project_build_tmp() -> Path:
+    env_ws = os.environ.get("UNIOHOS_WORKSPACE")
+    if env_ws:
+        d = Path(env_ws).resolve() / ".build_tmp"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    for anc in (ROOT, *ROOT.parents):
+        if (anc / "AGENTS.md").is_file() and (anc / "outputs").is_dir():
+            d = anc / ".build_tmp"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+    d = ROOT / ".build_tmp"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def clean_dir_safe(p: Path) -> None:
@@ -440,6 +457,8 @@ def run_host_tests(work: Path, log_fp) -> list[dict]:
         ], log_fp)
 
         suite_specs = [
+            ("test_w49g_t3_camera_live", TESTS_DIR / "test_w49g_t3_camera_live.cpp", "W49G_T3_CAMERA_LIVE_ALL_PASS", True),
+            ("test_w49f_t3_camera_full", TESTS_DIR / "test_w49f_t3_camera_full.cpp", "W49F_T3_CAMERA_FULL_ALL_PASS", True),
             ("test_w49b_t2_cam_hdr_modes", TESTS_DIR / "test_w49b_t2_cam_hdr_modes.cpp", "W49B_T2_CAM_HDR_MODES_ALL_PASS", True),
             ("test_postw48_cam_hald8_color", TESTS_DIR / "test_postw48_cam_hald8_color.cpp", "POSTW48_CAM_HALD8_COLOR_ALL_PASS", True),
             ("test_w46_cam_pro_aiawb", TESTS_DIR / "test_w46_cam_pro_aiawb.cpp", "W46_CAM_PRO_AIAWB_ALL_PASS", True),
@@ -459,7 +478,7 @@ def run_host_tests(work: Path, log_fp) -> list[dict]:
                 "-o", sbin,
             ], log_fp)
             if needs_args:
-                rtmp = Path(tempfile.mkdtemp(prefix="pw48cam_"))
+                rtmp = Path(tempfile.mkdtemp(prefix="pw48cam_", dir=str(_project_build_tmp())))
                 try:
                     out_s = run_cmd([sbin, mock_so, rtmp], log_fp, env=senv)
                 finally:
@@ -509,7 +528,7 @@ def run_poisoned_path_gate(work: Path, log_fp) -> dict:
         assert ("hi" + "dumper") not in text, f"Forbidden hi-dumper in {script.name}"
         assert ("\\" + "|") not in text, f"Forbidden BRE alt-pipe in {script.name}"
         assert ("sed " + "-i") not in text, f"Forbidden sed -i in {script.name}"
-        assert "/container-vendor/vendor/bin/CameraDaemon" in text
+        assert "/container_vendor/vendor/bin/CameraDaemon" in text
         assert "FORCE_DRY_RUN" in text
         assert "trap ensure_screen_off EXIT INT TERM" in text
 
