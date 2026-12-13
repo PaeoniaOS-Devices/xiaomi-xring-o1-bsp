@@ -20,11 +20,11 @@
 | [`common/display-vdi/`](common/display-vdi/) | 55 符号自研 DPU 送显与图形缓冲 VDI（`RCH_V_0..3`、AFBC `0x31`、`3200 nits` HDR、LTPO `1-120Hz`、Smart AOD `1Hz`、`DP-1 4K60` 与可选息屏 `BRI=0` 护屏）。 |
 | [`common/gpu-hdr-opencl/`](common/gpu-hdr-opencl/) | `Arm Immortalis-G925` 纯 `Apache-2.0` OpenCL 3.0 探测与运行态桥接（`opencl-runtime/`；通用 `TPIDR_EL0` `Hybris` 跳板位于 [`UniOHOS/core/hybris-bridge`](https://github.com/UniOHOS/core/tree/main/hybris-bridge)；可选 `GPL-2.0-or-later` 动态 HDR 插件位于 [`UniOHOS/plugin`](https://github.com/UniOHOS/plugin/tree/main/plugins/cb1-hdr)）。 |
 | [`common/vpu-bridge/`](common/vpu-bridge/) | `VC9000D/E` 零拷贝 `DMA-BUF` 8K 硬解 / 4K60 硬编桥接、Media DRM HDI v1.1 与小米 MITEE DRM 后端（通用 Sidecar 运行态位于 [`UniOHOS/core/sidecar-runtime`](https://github.com/UniOHOS/core/tree/main/sidecar-runtime)）。 |
-| [`common/npu-bridge/`](common/npu-bridge/) | 玄戒 6 核 NPU 跨命名空间推理桥接、双后端开源适配层 `npu-oss-adapter/`、客户端库与空闲唤醒锁自动释放守卫。 |
-| [`common/ril-bridge/`](common/ril-bridge/) | 开源鸿蒙 `HRil` 适配层、MTK T800 基带 5G NR / VoLTE / 短信 / 双卡快速回网桥接与 `euicc-lpa/` 双槽 eUICC 桥接。 |
+| [`common/npu-bridge/`](common/npu-bridge/) | 玄戒 6 核 NPU 跨命名空间推理桥接、客户端库与空闲唤醒锁自动释放守卫（跨 OS 中立开源 NPU 后端位于 [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers) 的 `npu-nnrt/` 与 `npu-timvx-aot/`）。 |
+| [`common/ril-bridge/`](common/ril-bridge/) | 开源鸿蒙 `HRil` 适配层、MTK T800 基带 5G NR / VoLTE / 短信 / 双卡快速回网桥接与 `euicc-lpa/` `SGP.22` 双槽 eUICC 桥接。 |
 | [`common/camera-daemon/`](common/camera-daemon/) | 多摄 ISP 守护进程（`SAT/ISZ/DPS`）、中性的 **`hald8_color` 经典胶片 3D LUT** 色彩管线与 `<60 ms` 相机流切换仲裁。 |
 | [`common/power-typec/`](common/power-typec/) | 玄戒 O1 专属 `pd_jeita_guard`、90W `PD_PPS` / 50W 无线 / 80% 旁路直供停充（`usb-udc-guard` 位于 [`UniOHOS/core/early-bringup`](https://github.com/UniOHOS/core/tree/main/early-bringup)）。 |
-| [`common/peripherals/`](common/peripherals/) | 双光感、原生 `QEPO`/HTTPS 定位、MT6639 Wi-Fi 6GHz `320MHz`（含 `wifi-hal-mt6639/`）、CS40L26A 触觉、双红外、SN110U NFC/eSE、SR200 UWB。 |
+| [`common/peripherals/`](common/peripherals/) | 双光感、原生 `QEPO`/HTTPS 定位、MT6639 Wi-Fi 6GHz `320MHz`（含 `wifi-hal-mt6639/`）、CS40L26A 触觉、双红外、SN110U NFC/eSE、SR200 UWB（协议探测超时 `<=50 ms`）。 |
 | [`common/audio-bt-dac/`](common/audio-bt-dac/) | 双 CS35L43 扬声器 DSP、LHDC V5/LDAC/LC3 蓝牙卸载、USB DAC 以及玄戒 Sidecar 音频服务端（`sidecar-audio-bridge/`）。 |
 | [`common/security-fingerprint/`](common/security-fingerprint/) | 超声波指纹硬件 `Fail-Closed` VDI 与 `SELinux` `enforcing-boot-guard`（`neverallow == 0`、`el1/bundle` 扩展属性自愈；通用 `hap-signer` 位于 [`UniOHOS/core`](https://github.com/UniOHOS/core)）。 |
 | [`common/perf-standby/`](common/perf-standby/) | 事件驱动 `perf_daemon`（低功耗深睡与 `l3_devfreq` 探测）与硅片测试套件（`fs-tools` 位于 [`UniOHOS/builder`](https://github.com/UniOHOS/builder)；GPL 自定义 `.ko` 与内核模块调优脚本位于 [`xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)）。 |
