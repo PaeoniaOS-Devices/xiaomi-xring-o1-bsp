@@ -1,0 +1,13 @@
+# HarmonyOS NEXT 7.0 NFC System Parameter Configuration for Xiaomi 15S Pro (SN220U)
+const.nfc.hw_front_camera_nfc_switch="false"
+const.nfc.hw_back_camera_nfc_switch="false"
+const.nfc.nfc_default_on="true"
+const.nfc.support_connected_tag="true"
+persist.nfc.switch.state="3"
+persist.nfc.first_time_enable="true"
+persist.anco.nfc.dynamic="false"
+persist.nfc.factoryreset.state="true"
+persist.nfc.watch_str_enable=0
+persist.nfc.watch_reboot_flag=0
+persist.nfc.watch_reboot_first_lock_flag=0
+persist.nfc.sn_matching=""

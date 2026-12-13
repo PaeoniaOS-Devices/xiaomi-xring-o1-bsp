@@ -821,6 +821,349 @@ static void test_w49b_dec_all_bugs_closure(const char *sock_path,
     }
 }
 
+static uint64_t w49f_mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+/* 4. W49F-T2 Full Closure:
+ *    - BUG-CAM-04: OMX.hisi.video.decoder.vp9 + ProfileLevelQuery (Main10/Main10HDR10) +
+ *                  SetParameter(Main10) auto-upgrading Port 0 to P010 (24.9MB @ 4K60) + in_type==16u!
+ *    - BUG-GFX-04: Async p->mu vs p->cli_mu split: EmptyThisBuffer/FillThisBuffer complete in <15ms
+ *                  while worker RPC blocks 30ms inside Mock Silicon!
+ *    - BUG-GFX-06 & BUG-GFX-09: Accurate SYNCFRAME (1 on IDR, 0 on P-frame) + DMTA_KEY_DYN_HDR_RPU(6)!
+ *    - BUG-GFX-07: Portrait UseBuffer 720x1280(768), 540x960(640), 480x852(512, coded_h=896) zero-copy! */
+static void test_w49f_t2_async_lock_split_main10_portrait_zc_and_syncframe(const char *sock_path,
+                                                                           const char *omx_so)
+{
+    setenv("DIJUN_VPU_SOCKET", sock_path, 1);
+    void *dl = dlopen(omx_so, RTLD_NOW | RTLD_LOCAL);
+    assert(dl != NULL);
+    typedef OMX_U32 (*fn_init_t)(void);
+    typedef OMX_U32 (*fn_deinit_t)(void);
+    typedef OMX_U32 (*fn_get_t)(OMX_HANDLETYPE *, OMX_STRING, OMX_PTR, OMX_CALLBACKTYPE *);
+    typedef OMX_U32 (*fn_free_t)(OMX_HANDLETYPE);
+    fn_init_t fn_init = (fn_init_t)dlsym(dl, "OMX_Init");
+    fn_deinit_t fn_deinit = (fn_deinit_t)dlsym(dl, "OMX_Deinit");
+    fn_get_t fn_get = (fn_get_t)dlsym(dl, "OMX_GetHandle");
+    fn_free_t fn_free = (fn_free_t)dlsym(dl, "OMX_FreeHandle");
+    assert(fn_init && fn_deinit && fn_get && fn_free);
+    assert(fn_init() == OMX_ErrorNone);
+
+    /* 4a. Verify OMX.hisi.video.decoder.vp9 is registered and instantiable */
+    {
+        struct w49b_omx_ctx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        pthread_mutex_init(&vctx.mu, NULL);
+        pthread_cond_init(&vctx.cv, NULL);
+        OMX_CALLBACKTYPE vcbs = { w49b_on_event, w49b_on_ebd, w49b_on_fbd };
+        OMX_HANDLETYPE hv = NULL;
+        assert(fn_get(&hv, (OMX_STRING)"OMX.hisi.video.decoder.vp9", &vctx, &vcbs) == OMX_ErrorNone);
+        assert(fn_free(hv) == OMX_ErrorNone);
+        pthread_cond_destroy(&vctx.cv);
+        pthread_mutex_destroy(&vctx.mu);
+    }
+
+    /* 4b. BUG-CAM-04 + BUG-GFX-04: Main10 ProfileLevelQuery + auto-P010 Port 0 + non-blocking ETB/FTB */
+    {
+        struct w49b_omx_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        pthread_mutex_init(&ctx.mu, NULL);
+        pthread_cond_init(&ctx.cv, NULL);
+        ctx.cur_state = OMX_StateLoaded;
+        OMX_CALLBACKTYPE cbs = { w49b_on_event, w49b_on_ebd, w49b_on_fbd };
+        OMX_HANDLETYPE hEnc = NULL;
+        assert(fn_get(&hEnc, (OMX_STRING)"OMX.hisi.video.encoder.hevc", &ctx, &cbs) == OMX_ErrorNone);
+        OMX_COMPONENTTYPE *enc = (OMX_COMPONENTTYPE *)hEnc;
+
+        OMX_VIDEO_PARAM_PROFILELEVELTYPE pl;
+        int saw_main10 = 0, saw_hdr10 = 0;
+        for (OMX_U32 idx = 0u; idx < 8u; idx++) {
+            memset(&pl, 0, sizeof(pl));
+            pl.nSize = sizeof(pl);
+            pl.nVersion = 0x01010002u;
+            pl.nPortIndex = 1u;
+            pl.nProfileIndex = idx;
+            OMX_U32 prc = enc->GetParameter(hEnc, OMX_IndexParamVideoProfileLevelQuery, &pl);
+            if (prc == OMX_ErrorNoMore) {
+                assert(idx == 4u);
+                break;
+            }
+            assert(prc == OMX_ErrorNone);
+            if (pl.eProfile == 0x2u) saw_main10 = 1;
+            if (pl.eProfile == 0x1000u) saw_hdr10 = 1;
+        }
+        assert(saw_main10 == 1 && saw_hdr10 == 1);
+
+        /* Configure 4K60 WITHOUT setting Port 0 P010 first, then set HEVC Main10 profile -> MUST auto-sync P010! */
+        OMX_PARAM_PORTDEFINITIONTYPE pd0;
+        memset(&pd0, 0, sizeof(pd0));
+        pd0.nSize = sizeof(pd0); pd0.nVersion = 0x01010002u; pd0.nPortIndex = 0u;
+        assert(enc->GetParameter(hEnc, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+        pd0.video.nFrameWidth = 3840u;
+        pd0.video.nFrameHeight = 2160u;
+        pd0.video.xFramerate = (60u << 16);
+        assert(enc->SetParameter(hEnc, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+
+        OMX_EXT_CODEC_PARAM_HEVC hv_cfg;
+        memset(&hv_cfg, 0, sizeof(hv_cfg));
+        hv_cfg.nSize = sizeof(hv_cfg);
+        hv_cfg.nVersion = 0x01010002u;
+        hv_cfg.nPortIndex = 1u;
+        hv_cfg.profile = 2u; /* HEVC Main10 */
+        hv_cfg.level = 0x4000000u;
+        hv_cfg.keyFrameInterval = 60u;
+        assert(enc->SetParameter(hEnc, OMX_IndexParamVideoHevc, &hv_cfg) == OMX_ErrorNone);
+
+        assert(enc->GetParameter(hEnc, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+        assert(pd0.video.eColorFormat == (OMX_U32)OHOS_PIXEL_FMT_YCBCR_P010);
+        assert(pd0.video.nStride == 7680);
+        assert(pd0.nBufferSize >= 3840u * 2160u * 3u); /* >= 24,883,200 B! */
+
+        /* Switch to 320x192 P010 to benchmark non-blocking ETB/FTB while RPC sleeps 30ms */
+        pd0.video.nFrameWidth = 320u;
+        pd0.video.nFrameHeight = 192u;
+        assert(enc->SetParameter(hEnc, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+        assert(enc->GetParameter(hEnc, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+        OMX_PARAM_PORTDEFINITIONTYPE pd1;
+        memset(&pd1, 0, sizeof(pd1));
+        pd1.nSize = sizeof(pd1); pd1.nVersion = 0x01010002u; pd1.nPortIndex = 1u;
+        assert(enc->GetParameter(hEnc, OMX_IndexParamPortDefinition, &pd1) == OMX_ErrorNone);
+
+        OMX_BUFFERHEADERTYPE *in_h[4] = {0}, *out_h[4] = {0};
+        int32_t in_fds[4] = {-1,-1,-1,-1}, out_fds[4] = {-1,-1,-1,-1};
+        assert(enc->SendCommand(hEnc, OMX_CommandStateSet, OMX_StateIdle, NULL) == OMX_ErrorNone);
+        for (int i = 0; i < 4; i++) {
+            assert(enc->AllocateBuffer(hEnc, &in_h[i], 0u, &in_fds[i], pd0.nBufferSize) == OMX_ErrorNone);
+            assert(enc->AllocateBuffer(hEnc, &out_h[i], 1u, &out_fds[i], pd1.nBufferSize) == OMX_ErrorNone);
+        }
+        w49b_wait_state(&ctx, OMX_StateIdle);
+        assert(enc->SendCommand(hEnc, OMX_CommandStateSet, OMX_StateExecuting, NULL) == OMX_ErrorNone);
+        w49b_wait_state(&ctx, OMX_StateExecuting);
+
+        __atomic_store_n(&g_sim_hw_delay_us, 30000u, __ATOMIC_RELEASE);
+        assert(enc->FillThisBuffer(hEnc, out_h[0]) == OMX_ErrorNone);
+        in_h[0]->nOffset = 0u;
+        in_h[0]->nFilledLen = 640u * 192u * 3u / 2u;
+        in_h[0]->nTimeStamp = 0;
+        in_h[0]->nFlags = 0u;
+        assert(enc->EmptyThisBuffer(hEnc, in_h[0]) == OMX_ErrorNone);
+
+        /* Give worker 5ms to enter 30ms Mock Silicon vcenc_strm_encode RPC, then time ETB + FTB! */
+        struct timespec slp5 = { .tv_sec = 0, .tv_nsec = 5000000L };
+        nanosleep(&slp5, NULL);
+        uint64_t t0 = w49f_mono_us();
+        assert(enc->FillThisBuffer(hEnc, out_h[1]) == OMX_ErrorNone);
+        in_h[1]->nOffset = 0u;
+        in_h[1]->nFilledLen = 640u * 192u * 3u / 2u;
+        in_h[1]->nTimeStamp = 16666;
+        in_h[1]->nFlags = OMX_BUFFERFLAG_EOS;
+        assert(enc->EmptyThisBuffer(hEnc, in_h[1]) == OMX_ErrorNone);
+        uint64_t dt_us = w49f_mono_us() - t0;
+        /* With old serialized p->mu, this blocked >= 25,000 us; with p->cli_mu split it takes < 15,000 us! */
+        assert(dt_us < 15000ULL);
+
+        pthread_mutex_lock(&ctx.mu);
+        while (ctx.fbd_count < 2u) pthread_cond_wait(&ctx.cv, &ctx.mu);
+        pthread_mutex_unlock(&ctx.mu);
+        __atomic_store_n(&g_sim_hw_delay_us, 0u, __ATOMIC_RELEASE);
+
+        assert(__atomic_load_n(&g_spy_in_type, __ATOMIC_ACQUIRE) == DIJUN_VCENC_YUV420_PLANAR_10BIT_P010);
+        assert((out_h[0]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
+        assert((out_h[1]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u);
+
+        assert(enc->SendCommand(hEnc, OMX_CommandStateSet, OMX_StateIdle, NULL) == OMX_ErrorNone);
+        w49b_wait_state(&ctx, OMX_StateIdle);
+        assert(enc->SendCommand(hEnc, OMX_CommandStateSet, OMX_StateLoaded, NULL) == OMX_ErrorNone);
+        for (int i = 0; i < 4; i++) {
+            assert(enc->FreeBuffer(hEnc, 0u, in_h[i]) == OMX_ErrorNone);
+            assert(enc->FreeBuffer(hEnc, 1u, out_h[i]) == OMX_ErrorNone);
+        }
+        w49b_wait_state(&ctx, OMX_StateLoaded);
+        assert(fn_free(hEnc) == OMX_ErrorNone);
+        pthread_cond_destroy(&ctx.cv);
+        pthread_mutex_destroy(&ctx.mu);
+    }
+
+    /* 4c. BUG-GFX-07 + BUG-GFX-06 + BUG-GFX-09:
+     *     Portrait UseBuffer zero-copy on 720x1280(768), 540x960(640), 480x852(512, coded_h=896),
+     *     plus IDR vs P-frame SYNCFRAME accuracy & DMTA_KEY_DYN_HDR_RPU(6) writeback! */
+    static const struct { uint32_t w, h, sb, c64_h; } k_portraits[3] = {
+        { 720u, 1280u, 768u, 1280u },
+        { 540u,  960u, 640u,  960u },
+        { 480u,  852u, 512u,  896u },
+    };
+    for (int pi = 0; pi < 3; pi++) {
+        uint32_t pw = k_portraits[pi].w;
+        uint32_t ph = k_portraits[pi].h;
+        uint32_t psb = k_portraits[pi].sb;
+        uint32_t pch = k_portraits[pi].c64_h;
+        uint32_t pay_sz = (psb * pch * 3u / 2u + 4095u) & ~4095u;
+        uint32_t tot_sz = pay_sz + 4096u;
+
+        struct w49b_omx_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        pthread_mutex_init(&ctx.mu, NULL);
+        pthread_cond_init(&ctx.cv, NULL);
+        ctx.cur_state = OMX_StateLoaded;
+        OMX_CALLBACKTYPE cbs = { w49b_on_event, w49b_on_ebd, w49b_on_fbd };
+        OMX_HANDLETYPE hDec = NULL;
+        assert(fn_get(&hDec, (OMX_STRING)"OMX.hisi.video.decoder.hevc", &ctx, &cbs) == OMX_ErrorNone);
+        OMX_COMPONENTTYPE *dec = (OMX_COMPONENTTYPE *)hDec;
+
+        OMX_EXT_USE_BUFFER_TYPE ubt = { sizeof(ubt), 0x01010002u, 1u, OHOS_CODEC_BUF_TYPE_HANDLE };
+        assert(dec->SetParameter(hDec, OMX_IndexExtUseBufferType, &ubt) == OMX_ErrorNone);
+
+        OMX_PARAM_PORTDEFINITIONTYPE pd0, pd1;
+        memset(&pd0, 0, sizeof(pd0));
+        pd0.nSize = sizeof(pd0); pd0.nVersion = 0x01010002u; pd0.nPortIndex = 0u;
+        assert(dec->GetParameter(hDec, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+        pd0.video.nFrameWidth = pw; pd0.video.nFrameHeight = ph;
+        assert(dec->SetParameter(hDec, OMX_IndexParamPortDefinition, &pd0) == OMX_ErrorNone);
+
+        memset(&pd1, 0, sizeof(pd1));
+        pd1.nSize = sizeof(pd1); pd1.nVersion = 0x01010002u; pd1.nPortIndex = 1u;
+        assert(dec->GetParameter(hDec, OMX_IndexParamPortDefinition, &pd1) == OMX_ErrorNone);
+        pd1.video.nFrameWidth = pw; pd1.video.nFrameHeight = ph;
+        pd1.nBufferCountActual = 12u;
+        assert(dec->SetParameter(hDec, OMX_IndexParamPortDefinition, &pd1) == OMX_ErrorNone);
+
+        OMX_BUFFERHEADERTYPE *in_h[2] = {0}, *out_h[12] = {0};
+        int32_t in_fds[2] = {-1, -1}, out_fds[12];
+        ohos_buffer_handle_full bhs[12];
+        memset(bhs, 0, sizeof(bhs));
+
+        struct dijun_vpu_client acli;
+        assert(dijun_vpu_client_connect(&acli, sock_path) == 0);
+        for (int i = 0; i < 12; i++) {
+            assert(dijun_vpu_client_alloc_dmabuf(&acli, tot_sz, &out_fds[i]) == 0);
+            uint8_t *mp = (uint8_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                          out_fds[i], (off_t)(tot_sz - 4096u));
+            assert(mp != MAP_FAILED);
+            memset(mp, 0, 4096u);
+            uint32_t magic = 0x444D5441u, ver = 4u, r0 = 1u;
+            memcpy(mp + 0u, &magic, 4u);
+            memcpy(mp + 4u, &ver, 4u);
+            memcpy(mp + 24u, &r0, 4u);
+            munmap(mp, 4096u);
+
+            bhs[i].fd = out_fds[i];
+            bhs[i].width = (int32_t)pw;
+            bhs[i].stride = (int32_t)psb;
+            bhs[i].height = (int32_t)ph;
+            bhs[i].size = (int32_t)pay_sz; /* Matches display_buffer_vdi pure pixel bh.size! */
+            bhs[i].format = OHOS_PIXEL_FMT_YCBCR_420_SP;
+            bhs[i].usage = 0x8408ULL;
+        }
+        dijun_vpu_client_close(&acli);
+
+        assert(dec->SendCommand(hDec, OMX_CommandStateSet, OMX_StateIdle, NULL) == OMX_ErrorNone);
+        for (int i = 0; i < 2; i++) {
+            assert(dec->AllocateBuffer(hDec, &in_h[i], 0u, &in_fds[i], 65536u) == OMX_ErrorNone);
+        }
+        for (int i = 0; i < 12; i++) {
+            assert(dec->UseBuffer(hDec, &out_h[i], 1u, NULL, sizeof(bhs[i]), (OMX_U8 *)&bhs[i]) == OMX_ErrorNone);
+            assert(out_h[i]->nAllocLen == pay_sz);
+        }
+        w49b_wait_state(&ctx, OMX_StateIdle);
+        assert(dec->SendCommand(hDec, OMX_CommandStateSet, OMX_StateExecuting, NULL) == OMX_ErrorNone);
+        w49b_wait_state(&ctx, OMX_StateExecuting);
+
+        __atomic_store_n(&g_mock_hdrs_coded_h_pad64, 1, __ATOMIC_RELEASE);
+
+        /* Frame 0: IDR + SpatialDap Vision NAL_UNSPEC62 RPU */
+        static const uint8_t dyn_hdr_rpu_nal[] = {
+            0x00u, 0x00u, 0x00u, 0x01u, 0x7Cu, 0x01u, 0x19u, 0x08u, 0x09u, 0x0Au, 0x80u
+        };
+        uint8_t au0[256], au1[256];
+        size_t n0 = build_djv2_hevc_au(au0, pw, ph, 0, 0u, 0u, dyn_hdr_rpu_nal, sizeof(dyn_hdr_rpu_nal));
+        /* Frame 1: P-frame (TRAIL_R = NAL 1 -> byte 0x02) */
+        size_t n1 = 0u;
+        {
+            static const uint8_t p_nal[] = { 0x00u, 0x00u, 0x00u, 0x01u, 0x02u, 0x01u, 0xD0u, 0x00u,
+                                             'D', 'J', 'V', '2', 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+            memcpy(au1, p_nal, sizeof(p_nal));
+            au1[12] = (uint8_t)(pw >> 8); au1[13] = (uint8_t)(pw & 0xFFu);
+            au1[14] = (uint8_t)(ph >> 8); au1[15] = (uint8_t)(ph & 0xFFu);
+            n1 = sizeof(p_nal);
+        }
+        memcpy(in_h[0]->pBuffer, au0, n0);
+        memcpy(in_h[1]->pBuffer, au1, n1);
+
+        for (int i = 0; i < 12; i++) {
+            out_h[i]->nFilledLen = 0u;
+            assert(dec->FillThisBuffer(hDec, out_h[i]) == OMX_ErrorNone);
+        }
+
+        /* Submit IDR first and inspect SYNCFRAME + ZEROCOPY_IOVA + DMTA_KEY_DYN_HDR_RPU(6) */
+        in_h[0]->nOffset = 0u; in_h[0]->nFilledLen = (OMX_U32)n0; in_h[0]->nTimeStamp = 0;
+        in_h[0]->nFlags = OMX_BUFFERFLAG_SYNCFRAME;
+        assert(dec->EmptyThisBuffer(hDec, in_h[0]) == OMX_ErrorNone);
+        pthread_mutex_lock(&ctx.mu);
+        while (ctx.fbd_count < 1u) pthread_cond_wait(&ctx.cv, &ctx.mu);
+        uint32_t idr_out_flags = ctx.last_fbd_flags;
+        pthread_mutex_unlock(&ctx.mu);
+        assert((idr_out_flags & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
+
+        OMX_PARAM_U32TYPE fflg = { sizeof(fflg), 0x01010002u, 1u, 0u };
+        assert(dec->GetParameter(hDec, OMX_IndexExtDijunLastFrameFlags, &fflg) == OMX_ErrorNone);
+        assert((fflg.nU32 & DIJUN_VPU_FLAG_EXT_POOL_MODE) != 0u);
+        assert((fflg.nU32 & DIJUN_VPU_FLAG_ZEROCOPY_IOVA) != 0u);
+        assert((fflg.nU32 & DIJUN_VPU_FLAG_STRIDE_REPACKED) == 0u);
+        assert((fflg.nU32 & DIJUN_VPU_FLAG_RPU_ATTACHED) != 0u);
+
+        /* Verify DMTA_KEY_DYN_HDR_RPU (key=6) was written into the emitted SurfaceBuffer's tail page */
+        int saw_dyn_hdr_key6 = 0;
+        for (int i = 0; i < 12; i++) {
+            const uint8_t *mp = (const uint8_t *)mmap(NULL, 4096u, PROT_READ, MAP_SHARED,
+                                                      out_fds[i], (off_t)(tot_sz - 4096u));
+            assert(mp != MAP_FAILED);
+            uint32_t cnt = 0u;
+            memcpy(&cnt, mp + 16u, 4u);
+            struct dmta_ent { uint32_t key; uint16_t off; uint16_t len; uint32_t flags; };
+            const struct dmta_ent *ents = (const struct dmta_ent *)(const void *)(mp + 32u);
+            for (uint32_t e = 0u; e < cnt && e < 32u; e++) {
+                if (ents[e].key == 6u && ents[e].flags == 1u && ents[e].len == sizeof(dyn_hdr_rpu_nal)) {
+                    saw_dyn_hdr_key6 = 1;
+                }
+            }
+            munmap((void *)(uintptr_t)mp, 4096u);
+        }
+        assert(saw_dyn_hdr_key6 == 1);
+
+        /* Submit P-frame -> MUST NOT have OMX_BUFFERFLAG_SYNCFRAME! */
+        in_h[1]->nOffset = 0u; in_h[1]->nFilledLen = (OMX_U32)n1; in_h[1]->nTimeStamp = 33333;
+        in_h[1]->nFlags = OMX_BUFFERFLAG_EOS;
+        assert(dec->EmptyThisBuffer(hDec, in_h[1]) == OMX_ErrorNone);
+        pthread_mutex_lock(&ctx.mu);
+        while (ctx.fbd_count < 2u) pthread_cond_wait(&ctx.cv, &ctx.mu);
+        uint32_t p_out_flags = ctx.last_fbd_flags;
+        pthread_mutex_unlock(&ctx.mu);
+        assert((p_out_flags & OMX_BUFFERFLAG_SYNCFRAME) == 0u);
+
+        __atomic_store_n(&g_mock_hdrs_coded_h_pad64, 0, __ATOMIC_RELEASE);
+
+        assert(dec->SendCommand(hDec, OMX_CommandStateSet, OMX_StateIdle, NULL) == OMX_ErrorNone);
+        w49b_wait_state(&ctx, OMX_StateIdle);
+        assert(dec->SendCommand(hDec, OMX_CommandStateSet, OMX_StateLoaded, NULL) == OMX_ErrorNone);
+        for (int i = 0; i < 2; i++) assert(dec->FreeBuffer(hDec, 0u, in_h[i]) == OMX_ErrorNone);
+        for (int i = 0; i < 12; i++) {
+            assert(dec->FreeBuffer(hDec, 1u, out_h[i]) == OMX_ErrorNone);
+            close(out_fds[i]);
+        }
+        w49b_wait_state(&ctx, OMX_StateLoaded);
+        assert(fn_free(hDec) == OMX_ErrorNone);
+        pthread_cond_destroy(&ctx.cv);
+        pthread_mutex_destroy(&ctx.mu);
+    }
+
+    assert(fn_deinit() == OMX_ErrorNone);
+    dlclose(dl);
+    unsetenv("DIJUN_VPU_SOCKET");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -859,6 +1202,9 @@ int main(int argc, char **argv)
 
     test_w49b_dec_all_bugs_closure(sock_path, omx_so, main10_au, main10_len);
     printf("PASS [W49B-VPU-DEC] VP9 Superframe loop + 1080p align64 ZC ext_pool + 10-bit P010 DMTA v4 + crop_x/y + 30f EOS drain + min=12\n");
+
+    test_w49f_t2_async_lock_split_main10_portrait_zc_and_syncframe(sock_path, omx_so);
+    printf("PASS [W49F-T2-VPU] Async cli_mu split + Main10->P010(in_type=16) + Portrait(720x1280/540x960/480x852) ZC + IDR/P SYNCFRAME + DMTA_KEY_DYN_HDR_RPU(6)\n");
 
     free(hdr_au);
     free(main10_au);

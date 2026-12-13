@@ -1,0 +1,10 @@
+[HotspotConfig]{
+ssid=HotspotAP
+preSharedKey=12345678
+securityType=3
+band=1
+channel=6
+maxConn=10
+leaseTime=21600
+randomMac=1
+}

@@ -1,0 +1,40 @@
+{
+  "common": [
+    {
+      "top-sandbox-switch": "ON",
+      "app-base": [
+        {
+          "sandbox-root": "/mnt/sandbox/<PackageName>",
+          "mount-paths": [],
+          "symbol-links": [
+            {
+              "target-name": "/system/app/ArkWebCoreLegacy/ArkWebCoreLegacy.hap",
+              "link-name": "/system/app/com.ohos.nweb/NWeb.hap",
+              "check-action-status": "false"
+            },
+            {
+              "target-name": "/system/app/ArkWebCoreLegacy/ArkWebCoreLegacy.hap",
+              "link-name": "/system/app/NWeb/NWeb.hap",
+              "check-action-status": "false"
+            }
+          ],
+          "flags-point": []
+        }
+      ],
+      "app-resources": [
+        {
+          "sandbox-root": "/mnt/sandbox/<PackageName>",
+          "mount-paths": [],
+          "flags-point": [],
+          "symbol-links": []
+        }
+      ]
+    }
+  ],
+  "individual": [
+    {}
+  ],
+  "permission": [
+    {}
+  ]
+}

@@ -1,0 +1,32 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Track C Surgical SELinux CIL Delta (selinux_delta_w49d_t3.cil)
+;; Baseline: w49c-fix-3findings-pack-20261129 vendor_common.cil
+;;
+;; Scope (Track C Exclusive: SensorHub / Auth-FP / NFC):
+;;   1. DEF-09 (NFC SA 1140 nfc_service <-> nfc_host Enforcing=1 closure):
+;;      - Bidirectional binder call/transfer + fd use between nfc_service_40
+;;        and nfc_host_40 so SA 1140 Open/Write/Callback succeeds cleanly.
+;;      - dijun_selinux_probe coldboot setup on data_nfc_40 (/data/nfc and
+;;        /data/nfc/param) for coldboot_fragment_w49d_t3.sh.
+;;   2. DEF-04 (dijun_sidecar_fp):
+;;      - STRICTLY ZERO /proc traversal or broad procfs search rules granted!
+;;        All 100 live dijun_sidecar_fp /proc AVCs are eliminated at source in
+;;        goodix_us_hal_client.c (Binder liveness + single-file mfp_daemon.pid
+;;        under already-allowed dijun_sidecar_data_file).
+;;   3. DEF-03 (SensorHub):
+;;      - Zero new domains, zero broad device permissions; early module load
+;;        runs in vendor_boot stage 0 before switch_root.
+;;
+;; Security invariants: new_domains = 0, neverallow +0 (379 normal / 653 dev).
+;; ============================================================================
+
+;; 1. NFC SA 1140 <-> nfc_host_40 Enforcing=1 IPC closure
+(allow nfc_service_40 nfc_host_40 (binder (call transfer)))
+(allow nfc_service_40 nfc_host_40 (fd (use)))
+(allow nfc_host_40 nfc_service_40 (binder (call transfer)))
+(allow nfc_host_40 nfc_service_40 (fd (use)))
+
+;; 2. Coldboot supervisor prep for /data/nfc (owned by nfc:nfc)
+(allow dijun_selinux_probe data_nfc_40 (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_selinux_probe data_nfc_40 (file (create getattr open read setattr write)))

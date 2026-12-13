@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define DIJUN_IR_BUILD_TAG           "postw48-ir-dual-20261128"
+#define DIJUN_IR_BUILD_TAG           "w49g-t1-ir-dual-20261130"
 #define DIJUN_IR_SPI_DEV_DEFAULT     "/dev/ir_spi"
 #define DIJUN_IR_LOCK_DEFAULT        "/dev/unix/socket/dijun/ir.v1.lock"
 #define DIJUN_IR_LOCK_FALLBACK       "/data/vendor/dijun/ir_spi.lock"
@@ -111,6 +111,11 @@ int dijun_ir_transmit_serialized(int carrier_hz, const int32_t *pattern, int pat
 
 void dijun_ir_get_stats(struct dijun_ir_stats *out_stats);
 void dijun_ir_reset_stats(void);
+
+/* Mark current process as the resident consumerir_host sole hardware arbiter
+ * (all local HDI + remote ir.v1 clients serialize through in-process g_ir_tx_mu). */
+void dijun_ir_set_inproc_sole_arbiter(int active);
+int  dijun_ir_is_inproc_sole_arbiter(void);
 
 const char *dijun_ir_resolve_dev_path(void);
 const char *dijun_ir_resolve_lock_path(void);

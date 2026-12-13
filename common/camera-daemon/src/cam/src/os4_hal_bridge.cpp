@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "os4_hal_bridge.h"
+#include "cam_wire_protocol.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -62,9 +64,24 @@ struct dijun_dma_buf_sync {
 namespace {
 
 constexpr int32_t HAL_FMT_NV21           = 17;  /* 0x11 HAL_PIXEL_FORMAT_YCrCb_420_SP */
+constexpr int32_t HAL_FMT_RAW16          = 32;  /* 0x20 HAL_PIXEL_FORMAT_RAW16 (14-bit-in-16-bit LE Bayer) */
 constexpr int32_t HAL_FMT_IMPL_DEF       = 34;  /* 0x22 HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED */
 constexpr int32_t HAL_FMT_YCBCR_420_888  = 35;  /* 0x23 HAL_PIXEL_FORMAT_YCbCr_420_888 */
 constexpr int32_t HAL_FMT_YCBCR_P010     = 54;  /* 0x36 HAL_PIXEL_FORMAT_YCBCR_P010 (10-bit [15:6] LE) */
+
+/* Self-contained Linux evdev EVIOCGABS UAPI (musl -nostdinc & Bionic compatible) */
+struct dijun_input_absinfo {
+    int32_t value;
+    int32_t minimum;
+    int32_t maximum;
+    int32_t fuzz;
+    int32_t flat;
+    int32_t resolution;
+};
+static_assert(sizeof(struct dijun_input_absinfo) == 24u, "input_absinfo ABI mismatch");
+constexpr unsigned int DIJUN_ABS_HAT0X = 0x10u;
+constexpr unsigned long DIJUN_EVIOCGABS_HAT0X =
+    static_cast<unsigned long>(_IOR('E', 0x40 + DIJUN_ABS_HAT0X, struct dijun_input_absinfo));
 constexpr int32_t HAL_DATASPACE_BT2020_HLG = 0x08c60000; /* STANDARD_BT2020 | TRANSFER_HLG | RANGE_LIMITED */
 constexpr int32_t HAL_HDR_PROFILE_HLG10  = 2;   /* ANDROID_REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES_MAP_HLG10 */
 
@@ -1531,6 +1548,8 @@ Os4HalBridge::Os4HalBridge()
       hw_width_(0),
       hw_height_(0),
       hw_override_fmt_(0),
+      hw_configured_req_fmt_(0),
+      hw_open_cam_id_(-1),
       hw_producer_usage_(0),
       hw_max_buffers_(0),
       hw_frame_seq_(1u),
@@ -1586,6 +1605,7 @@ Os4HalBridge::Os4HalBridge()
       hw_hold_frames_(0),
       colorbar_debug_frames_(0),
       hw_teardown_timeouts_(0),
+      hw_teardown_barrier_blocks_(0),
       last_recover_ms_(0),
       last_valid_nv12_(nullptr),
       last_valid_cap_(0),
@@ -1638,7 +1658,26 @@ Os4HalBridge::Os4HalBridge()
       saved_isp_fw_{},
       route_b_yield_count_(0u),
       route_b_reacquire_count_(0u),
-      last_route_b_yield_us_(0ULL)
+      last_route_b_yield_us_(0ULL),
+      ois_dev_fd_(-1),
+      ois_node_present_(0u),
+      ois_closed_loop_active_(0u),
+      ois_persist_cal_present_(0u),
+      ois_shub_router_present_(0u),
+      ois_open_count_(0u),
+      ois_gyro_samples_read_(0u),
+      active_client_fd_(-1),
+      raw16_capture_attempts_(0u),
+      raw16_capture_ok_(0u),
+      raw16_fail_closed_count_(0u),
+      last_raw16_rc_(0),
+      flicker_cct_kelvin_(0u),
+      front_video_op_fallback_(0u),
+      rear_slowmo_op_fallback_(0u),
+      tof_evdev_active_(0u),
+      configured_fps_max_(0),
+      preflight_stage_cb_(nullptr),
+      preflight_stage_ctx_(nullptr)
 {
     pthread_mutex_init(&hw_lock_, nullptr);
     pthread_mutex_init(&cb_lock_, nullptr);
@@ -1836,7 +1875,140 @@ void Os4HalBridge::FreeBufferSlotsLocked()
 
 namespace {
 
+struct ActiveSensorTeardownSlot {
+    bool in_use;
+    void *provider_inst;
+    int32_t cam_id;
+    uint32_t active_count;
+};
+
+constexpr size_t kMaxActiveTeardownSlots = 32u;
+pthread_mutex_t g_td_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t  g_td_reg_cv = PTHREAD_COND_INITIALIZER;
+pthread_once_t  g_td_reg_once = PTHREAD_ONCE_INIT;
+ActiveSensorTeardownSlot g_td_reg_slots[kMaxActiveTeardownSlots]{};
+
+void init_td_reg_cond_once()
+{
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_td_reg_cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+}
+
+bool has_active_teardown_locked(void *provider_inst, int32_t cam_id)
+{
+    if (!provider_inst) return false;
+    for (size_t i = 0u; i < kMaxActiveTeardownSlots; ++i) {
+        if (!g_td_reg_slots[i].in_use || g_td_reg_slots[i].active_count == 0u) continue;
+        if (g_td_reg_slots[i].provider_inst != provider_inst) continue;
+        if (cam_id < 0 || g_td_reg_slots[i].cam_id == cam_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool register_active_sensor_teardown(void *provider_inst, int32_t cam_id)
+{
+    if (!provider_inst || cam_id < 0) return false;
+    pthread_once(&g_td_reg_once, init_td_reg_cond_once);
+    pthread_mutex_lock(&g_td_reg_mu);
+    size_t free_idx = kMaxActiveTeardownSlots;
+    for (size_t i = 0u; i < kMaxActiveTeardownSlots; ++i) {
+        if (g_td_reg_slots[i].in_use) {
+            if (g_td_reg_slots[i].provider_inst == provider_inst &&
+                g_td_reg_slots[i].cam_id == cam_id) {
+                ++g_td_reg_slots[i].active_count;
+                pthread_mutex_unlock(&g_td_reg_mu);
+                return true;
+            }
+        } else if (free_idx == kMaxActiveTeardownSlots) {
+            free_idx = i;
+        }
+    }
+    bool ok = false;
+    if (free_idx < kMaxActiveTeardownSlots) {
+        g_td_reg_slots[free_idx].in_use = true;
+        g_td_reg_slots[free_idx].provider_inst = provider_inst;
+        g_td_reg_slots[free_idx].cam_id = cam_id;
+        g_td_reg_slots[free_idx].active_count = 1u;
+        ok = true;
+    }
+    pthread_mutex_unlock(&g_td_reg_mu);
+    return ok;
+}
+
+void unregister_active_sensor_teardown(void *provider_inst, int32_t cam_id)
+{
+    if (!provider_inst || cam_id < 0) return;
+    pthread_once(&g_td_reg_once, init_td_reg_cond_once);
+    pthread_mutex_lock(&g_td_reg_mu);
+    for (size_t i = 0u; i < kMaxActiveTeardownSlots; ++i) {
+        if (g_td_reg_slots[i].in_use &&
+            g_td_reg_slots[i].provider_inst == provider_inst &&
+            g_td_reg_slots[i].cam_id == cam_id) {
+            if (g_td_reg_slots[i].active_count > 1u) {
+                --g_td_reg_slots[i].active_count;
+            } else {
+                g_td_reg_slots[i].active_count = 0u;
+                g_td_reg_slots[i].in_use = false;
+                g_td_reg_slots[i].provider_inst = nullptr;
+                g_td_reg_slots[i].cam_id = -1;
+            }
+            break;
+        }
+    }
+    pthread_cond_broadcast(&g_td_reg_cv);
+    pthread_mutex_unlock(&g_td_reg_mu);
+}
+
+int wait_active_sensor_teardown(void *provider_inst, int32_t cam_id, long wait_ms)
+{
+    if (!provider_inst) return 0;
+    pthread_once(&g_td_reg_once, init_td_reg_cond_once);
+    pthread_mutex_lock(&g_td_reg_mu);
+    if (!has_active_teardown_locked(provider_inst, cam_id)) {
+        pthread_mutex_unlock(&g_td_reg_mu);
+        return 0;
+    }
+    if (wait_ms <= 0L) {
+        pthread_mutex_unlock(&g_td_reg_mu);
+        return -EBUSY;
+    }
+    struct timespec dl{};
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_nsec += (wait_ms % 1000L) * 1000000L;
+    dl.tv_sec += wait_ms / 1000L;
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec += 1;
+        dl.tv_nsec -= 1000000000L;
+    }
+    while (has_active_teardown_locked(provider_inst, cam_id)) {
+        int tw = pthread_cond_timedwait(&g_td_reg_cv, &g_td_reg_mu, &dl);
+        if (tw == ETIMEDOUT) {
+            break;
+        }
+    }
+    const bool still_active = has_active_teardown_locked(provider_inst, cam_id);
+    pthread_mutex_unlock(&g_td_reg_mu);
+    return still_active ? -EBUSY : 0;
+}
+
+struct Os4DeferredSlot {
+    void *native_handle;
+    int   dmabuf_fd;
+    bool  owns_memfd;
+    bool  imported_by_mapper;
+};
+
+constexpr size_t kTeardownMaxSlots = 12u;
+
 struct Os4TeardownCtx {
+    void *provider_inst;
+    int32_t cam_id;
+    bool registered_barrier;
     void *session_ptr;
     void *session_cntrl;
     void *dev_ptr;
@@ -1846,12 +2018,52 @@ struct Os4TeardownCtx {
     Os4HalBridge::CallbackObject *cb_obj;
     Os4HalBridge::CallbackControlBlock *cb_ctrl;
     SharedReleaseFn rel_fn;
+    void *aimapper_inst;
+    void *native_handle_close_fn;
+    void *native_handle_delete_fn;
+    Os4DeferredSlot slots[kTeardownMaxSlots];
+    size_t slot_count;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool done;
     bool detached_by_caller;
     int stage; /* 0=init, 1=flush, 2=close, 3=release, 4=done */
 };
+
+void free_deferred_hw_slots(Os4TeardownCtx *ctx)
+{
+    if (!ctx) return;
+    typedef void (*NhCloseFn)(void *);
+    typedef void (*NhDelFn)(void *);
+    const auto *am = reinterpret_cast<const Os4AIMapperV5Header *>(ctx->aimapper_inst);
+    for (size_t i = 0u; i < ctx->slot_count && i < kTeardownMaxSlots; ++i) {
+        Os4DeferredSlot &s = ctx->slots[i];
+        if (s.native_handle) {
+            if (s.owns_memfd) {
+                if (s.dmabuf_fd >= 0) {
+                    close(s.dmabuf_fd);
+                }
+                free(s.native_handle);
+            } else if (s.imported_by_mapper && am && am->version == 5u && am->freeBuffer) {
+                (void)am->freeBuffer(s.native_handle);
+            } else {
+                if (ctx->native_handle_close_fn) {
+                    reinterpret_cast<NhCloseFn>(ctx->native_handle_close_fn)(s.native_handle);
+                } else if (s.dmabuf_fd >= 0) {
+                    close(s.dmabuf_fd);
+                }
+                if (ctx->native_handle_delete_fn) {
+                    reinterpret_cast<NhDelFn>(ctx->native_handle_delete_fn)(s.native_handle);
+                }
+            }
+        } else if (s.dmabuf_fd >= 0) {
+            close(s.dmabuf_fd);
+        }
+        s.native_handle = nullptr;
+        s.dmabuf_fd = -1;
+    }
+    ctx->slot_count = 0u;
+}
 
 void *os4_teardown_worker_fn(void *arg)
 {
@@ -1875,6 +2087,14 @@ void *os4_teardown_worker_fn(void *arg)
         if (ctx->def_meta_cntrl) ctx->rel_fn(ctx->def_meta_cntrl);
         if (ctx->session_cntrl) ctx->rel_fn(ctx->session_cntrl);
         if (ctx->dev_cntrl) ctx->rel_fn(ctx->dev_cntrl);
+    }
+
+    /* Release queued DMA-BUF handles ONLY AFTER Flush()/Close()/session destruction completes
+     * and BEFORE unregistering the teardown barrier (keeping mapper_dl_ alive until done). */
+    free_deferred_hw_slots(ctx);
+
+    if (ctx->registered_barrier) {
+        unregister_active_sensor_teardown(ctx->provider_inst, ctx->cam_id);
     }
 
     pthread_mutex_lock(&ctx->mu);
@@ -1948,6 +2168,75 @@ void Os4HalBridge::ReleaseStreamDdrFloorLocked()
     }
 }
 
+void Os4HalBridge::SignalStoppingPreLock()
+{
+    pthread_mutex_lock(&cb_lock_);
+    hw_stopping_ = true;
+    pthread_cond_broadcast(&cb_cond_);
+    pthread_mutex_unlock(&cb_lock_);
+}
+
+void Os4HalBridge::AcquireOisChannelLocked()
+{
+    const bool sensor_has_ois = (hw_sensor_id_ == 0u || hw_sensor_id_ == 3u || hw_sensor_id_ == 4u);
+    if (!sensor_has_ois) {
+        ReleaseOisChannelLocked();
+        return;
+    }
+    const char *env_ois_dev = getenv("DIJUN_OIS_DEV_PATH");
+    const char *ois_dev_path = (env_ois_dev && env_ois_dev[0]) ? env_ois_dev : "/dev/ois";
+    if (ois_dev_fd_ < 0) {
+        int fd = open(ois_dev_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            fd = open(ois_dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        }
+        if (fd >= 0) {
+            ois_dev_fd_ = fd;
+            ois_node_present_ = 1u;
+            ++ois_open_count_;
+            DiagLog("os4_ois_channel: opened path=%s fd=%d sid=%u opens=%u",
+                    ois_dev_path, fd, hw_sensor_id_, ois_open_count_);
+        } else {
+            ois_node_present_ = (access(ois_dev_path, F_OK) == 0) ? 1u : 0u;
+        }
+    } else {
+        ois_node_present_ = 1u;
+    }
+    ois_closed_loop_active_ = (ois_dev_fd_ >= 0 && ois_active_mode_ != 0u) ? 1u : 0u;
+}
+
+void Os4HalBridge::SyncOisGyroSampleLocked()
+{
+    if (ois_dev_fd_ < 0 || ois_active_mode_ == 0u) {
+        ois_closed_loop_active_ = 0u;
+        return;
+    }
+    ois_closed_loop_active_ = 1u;
+    uint8_t gyro_pkt[32]{};
+    ssize_t nr = read(ois_dev_fd_, gyro_pkt, sizeof(gyro_pkt));
+    if (nr > 0) {
+        ++ois_gyro_samples_read_;
+        if (nr >= static_cast<ssize_t>(sizeof(uint64_t))) {
+            uint64_t sample_ts = 0ULL;
+            memcpy(&sample_ts, gyro_pkt, sizeof(uint64_t));
+            if (sample_ts > 0ULL) {
+                ois_gyro_sync_ts_ns_ = sample_ts;
+                return;
+            }
+        }
+    }
+    ois_gyro_sync_ts_ns_ = bridge_monotonic_ns();
+}
+
+void Os4HalBridge::ReleaseOisChannelLocked()
+{
+    if (ois_dev_fd_ >= 0) {
+        close(ois_dev_fd_);
+        ois_dev_fd_ = -1;
+    }
+    ois_closed_loop_active_ = 0u;
+}
+
 void Os4HalBridge::StopStreamLocked()
 {
     pthread_mutex_lock(&cb_lock_);
@@ -1957,12 +2246,16 @@ void Os4HalBridge::StopStreamLocked()
     pthread_mutex_unlock(&cb_lock_);
 
     bool teardown_timed_out = false;
+    bool slots_owned_by_worker = false;
     if (session_ptr_ || dev_ptr_ || default_req_meta_ptr_) {
-        long td_timeout_ms = 80L;
+        /* Xiaomi OS4 RCam::RciDevice::Flush() + Close() normally completes in 50-350ms
+         * (internal HMSJobClient drain cap = 1400ms). 45ms caused premature detach even on
+         * healthy switches, colliding on immediate cam reopen and crashing RCam::EdrImpl! */
+        long td_timeout_ms = 1200L;
         const char *env_td = getenv("DIJUN_CAM_TEARDOWN_TIMEOUT_MS");
         if (env_td && env_td[0]) {
             long v = strtol(env_td, nullptr, 10);
-            if (v >= 20L && v <= 5000L) {
+            if (v >= 10L && v <= 5000L) {
                 td_timeout_ms = v;
             }
         }
@@ -1983,8 +2276,15 @@ void Os4HalBridge::StopStreamLocked()
             __atomic_store_n(&cb_obj_->owner, nullptr, __ATOMIC_RELEASE);
         }
 
+        void *const closing_provider = provider_inst_;
+        const int32_t closing_cam_id = hw_open_cam_id_;
+
+        static_assert(kMaxHwBuffers <= kTeardownMaxSlots, "kTeardownMaxSlots too small");
         auto *ctx = static_cast<Os4TeardownCtx *>(calloc(1, sizeof(Os4TeardownCtx)));
         if (ctx) {
+            ctx->provider_inst = closing_provider;
+            ctx->cam_id = closing_cam_id;
+            ctx->registered_barrier = register_active_sensor_teardown(closing_provider, closing_cam_id);
             ctx->session_ptr = session_ptr_;
             ctx->session_cntrl = session_cntrl_;
             ctx->dev_ptr = dev_ptr_;
@@ -1994,6 +2294,22 @@ void Os4HalBridge::StopStreamLocked()
             ctx->cb_obj = cb_obj_;
             ctx->cb_ctrl = cb_ctrl_;
             ctx->rel_fn = rel;
+            ctx->aimapper_inst = aimapper_inst_;
+            ctx->native_handle_close_fn = native_handle_close_fn_;
+            ctx->native_handle_delete_fn = native_handle_delete_fn_;
+            pthread_mutex_lock(&cb_lock_);
+            size_t n_defer = 0u;
+            for (size_t i = 0u; i < kMaxHwBuffers; ++i) {
+                if (hw_slots_[i].native_handle || hw_slots_[i].dmabuf_fd >= 0) {
+                    ctx->slots[n_defer].native_handle = hw_slots_[i].native_handle;
+                    ctx->slots[n_defer].dmabuf_fd = hw_slots_[i].dmabuf_fd;
+                    ctx->slots[n_defer].owns_memfd = hw_slots_[i].owns_memfd;
+                    ctx->slots[n_defer].imported_by_mapper = hw_slots_[i].imported_by_mapper;
+                    ++n_defer;
+                }
+            }
+            ctx->slot_count = n_defer;
+            pthread_mutex_unlock(&cb_lock_);
             pthread_mutex_init(&ctx->mu, nullptr);
             pthread_condattr_t cattr;
             pthread_condattr_init(&cattr);
@@ -2003,6 +2319,39 @@ void Os4HalBridge::StopStreamLocked()
 
             pthread_t td_tid = 0;
             if (pthread_create(&td_tid, nullptr, os4_teardown_worker_fn, ctx) == 0) {
+                /* Worker now owns releasing ctx->slots[] strictly AFTER Flush()/Close() finishes;
+                 * clear local hw_slots_ metadata under cb_lock_ without freeing handles/fds. */
+                slots_owned_by_worker = true;
+                pthread_mutex_lock(&cb_lock_);
+                for (size_t i = 0u; i < kMaxHwBuffers; ++i) {
+                    HwBufferSlot &s = hw_slots_[i];
+                    s.allocated = false;
+                    s.in_flight = false;
+                    s.req_attached = false;
+                    s.hbm_assigned = false;
+                    s.queued_ready = false;
+                    s.reading = false;
+                    s.imported_by_mapper = false;
+                    s.req_frame_num = 0u;
+                    s.done_frame_num = 0u;
+                    s.native_handle = nullptr;
+                    s.dmabuf_fd = -1;
+                    s.owns_memfd = false;
+                    s.uv_offset = 0u;
+                    s.uv_stride = 0u;
+                    s.buffer_id = 0;
+                }
+                ready_head_ = 0u;
+                ready_count_ = 0u;
+                in_flight_reqs_ = 0u;
+                hbm_active_ = false;
+                memset(completed_frames_, 0, sizeof(completed_frames_));
+                completed_frames_pos_ = 0u;
+                inflight_hbm_head_ = 0u;
+                inflight_hbm_count_ = 0u;
+                transient_err_streak_ = 0u;
+                pthread_mutex_unlock(&cb_lock_);
+
                 struct timespec dl{};
                 clock_gettime(CLOCK_MONOTONIC, &dl);
                 dl.tv_nsec += (td_timeout_ms % 1000L) * 1000000L;
@@ -2020,6 +2369,9 @@ void Os4HalBridge::StopStreamLocked()
                     }
                 }
                 const bool finished = ctx->done;
+                /* Snapshot stage BEFORE unlocking ctx->mu with detached_by_caller=true;
+                 * after unlock the worker is free to destroy & free(ctx) immediately! */
+                const int stuck_stage = __atomic_load_n(&ctx->stage, __ATOMIC_ACQUIRE);
                 if (!finished) {
                     ctx->detached_by_caller = true;
                 }
@@ -2031,15 +2383,14 @@ void Os4HalBridge::StopStreamLocked()
                     pthread_mutex_destroy(&ctx->mu);
                     free(ctx);
                 } else {
+                    (void)pthread_detach(td_tid);
                     teardown_timed_out = true;
                     ++hw_teardown_timeouts_;
-                    const int stuck_stage = __atomic_load_n(&ctx->stage, __ATOMIC_ACQUIRE);
                     DiagLog("os4_teardown_timeout: sensor=%u stage=%d timeout_ms=%ld total_timeouts=%llu -> detaching wedged session & self-healing",
                             hw_sensor_id_, stuck_stage, td_timeout_ms,
                             static_cast<unsigned long long>(hw_teardown_timeouts_));
                     SetDiagStageLocked("teardown_timeout_self_heal", -ETIMEDOUT);
-                    (void)pthread_detach(td_tid);
-                    /* Ownership of cb_obj_/cb_ctrl_ transferred to detached worker */
+                    /* Ownership of cb_obj_/cb_ctrl_ & deferred DMA-BUF slots transferred to detached worker */
                     cb_obj_ = nullptr;
                     cb_ctrl_ = nullptr;
                 }
@@ -2050,6 +2401,9 @@ void Os4HalBridge::StopStreamLocked()
                 dev_ptr_ = nullptr;
                 dev_cntrl_ = nullptr;
             } else {
+                if (ctx->registered_barrier) {
+                    unregister_active_sensor_teardown(ctx->provider_inst, ctx->cam_id);
+                }
                 pthread_cond_destroy(&ctx->cv);
                 pthread_mutex_destroy(&ctx->mu);
                 free(ctx);
@@ -2074,8 +2428,11 @@ void Os4HalBridge::StopStreamLocked()
         }
     }
 
-    FreeBufferSlotsLocked();
+    if (!slots_owned_by_worker) {
+        FreeBufferSlotsLocked();
+    }
     ReleaseStreamDdrFloorLocked();
+    ReleaseOisChannelLocked();
 
     if (!teardown_timed_out) {
         if (cb_ctrl_) {
@@ -2099,6 +2456,9 @@ void Os4HalBridge::StopStreamLocked()
 
     hw_configured_ = false;
     hw_stream_got_frame_ = false;
+    hw_open_cam_id_ = -1;
+    hw_configured_req_fmt_ = 0;
+    hw_override_fmt_ = 0;
     stream_frames_delivered_ = 0u;
     awb_guard_state_.ema_du = 0.0f;
     awb_guard_state_.ema_dv = 0.0f;
@@ -2133,6 +2493,7 @@ void Os4HalBridge::StopStream()
     if (__atomic_load_n(&init_in_progress_, __ATOMIC_ACQUIRE) != 0) {
         return;
     }
+    SignalStoppingPreLock();
     pthread_mutex_lock(&hw_lock_);
     StopStreamLocked();
     pthread_mutex_unlock(&hw_lock_);
@@ -2156,10 +2517,14 @@ void Os4HalBridge::Shutdown()
     if (__atomic_load_n(&init_in_progress_, __ATOMIC_ACQUIRE) != 0) {
         return;
     }
+    SignalStoppingPreLock();
     pthread_mutex_lock(&hw_lock_);
     StopStreamLocked();
 
-    if (provider_inst_ && provider_dl_) {
+    const bool teardown_still_running =
+        (provider_inst_ != nullptr) && (wait_active_sensor_teardown(provider_inst_, -1, 600L) != 0);
+
+    if (!teardown_still_running && provider_inst_ && provider_dl_) {
         void **vtbl = *reinterpret_cast<void ***>(provider_inst_);
         if (vtbl && vtbl[1]) {
             typedef void (*DtorFn)(void *);
@@ -2181,22 +2546,26 @@ void Os4HalBridge::Shutdown()
     mi_meta_find_fn_ = nullptr;
     hw_cam_id_count_ = 0;
 
-    if (meta_dl_) {
-        dlclose(meta_dl_);
-        meta_dl_ = nullptr;
-    }
+    if (!teardown_still_running) {
+        if (meta_dl_) {
+            dlclose(meta_dl_);
+            meta_dl_ = nullptr;
+        }
 
-    if (provider_dl_) {
-        dlclose(provider_dl_);
-        provider_dl_ = nullptr;
-    }
-    if (mapper_dl_) {
-        dlclose(mapper_dl_);
-        mapper_dl_ = nullptr;
-    }
-    if (libcpp_dl_) {
-        dlclose(libcpp_dl_);
-        libcpp_dl_ = nullptr;
+        if (provider_dl_) {
+            dlclose(provider_dl_);
+            provider_dl_ = nullptr;
+        }
+        if (mapper_dl_) {
+            dlclose(mapper_dl_);
+            mapper_dl_ = nullptr;
+        }
+        if (libcpp_dl_) {
+            dlclose(libcpp_dl_);
+            libcpp_dl_ = nullptr;
+        }
+    } else {
+        DiagLog("os4_shutdown: detached teardown still active; skipping provider dtor/dlclose to prevent UAF");
     }
     pthread_mutex_unlock(&hw_lock_);
 }
@@ -2347,6 +2716,7 @@ int Os4HalBridge::ReleaseIspForRouteB(
     snprintf(fast_td, sizeof(fast_td), "%u", bounded_ms);
     setenv("DIJUN_CAM_TEARDOWN_TIMEOUT_MS", fast_td, 1);
 
+    SignalStoppingPreLock();
     pthread_mutex_lock(&hw_lock_);
     StopStreamLocked();
 
@@ -2459,11 +2829,11 @@ void Os4HalBridge::SetSatTransitionHint(uint32_t prev_sensor_id, uint32_t new_se
         int32_t dir_x = 1;
         int32_t dir_y = 1;
         if ((prev_sensor_id == 2u && new_sensor_id == 0u) || (prev_sensor_id == 0u && new_sensor_id == 2u)) {
-            base_mm = 15;
+            base_mm = 21; /* miSAT_params_3sat.json StructG1 |F2|=21.2mm */
             dir_x = (new_sensor_id == 0u) ? 1 : -1;
             dir_y = (new_sensor_id == 0u) ? -1 : 1;
         } else if ((prev_sensor_id == 0u && new_sensor_id == 3u) || (prev_sensor_id == 3u && new_sensor_id == 0u)) {
-            base_mm = 21;
+            base_mm = 20; /* miSAT_params_3sat.json StructG2 |F1|=20.21mm */
             dir_x = (new_sensor_id == 3u) ? -1 : 1;
             dir_y = (new_sensor_id == 3u) ? 1 : -1;
         }
@@ -2536,9 +2906,12 @@ int Os4HalBridge::ProbeHardwareNodesStatic(const struct dijun_os4_probe_cfg *cfg
     const int rpc_so = file_exists("/vendor/lib64/librcam_rpc.so") ? 1 : 0;
     const int msgctr_so = file_exists("/vendor/lib64/com.xiaomi.messagecenter.so") ? 1 : 0;
     const int ois_fw = file_exists("/vendor/firmware/dijun_semco_imx858_sem1217s_tele_ois.prog") ? 1 : 0;
+    const int ois_dev = dev_accessible("/dev/ois") ? 1 : 0;
+    const int shub_router = (dev_accessible("/dev/app_router_hal") || dev_accessible("/dev/direct_channel")) ? 1 : 0;
+    const int persist_cam = (access("/mnt/vendor/persist/camera", R_OK) == 0 || access("/persist/camera", R_OK) == 0) ? 1 : 0;
     const int cgrp_json = file_exists("/vendor/etc/cgroups.json") ? 1 : 0;
 
-    WriteDiagLine("init_step=node_probe xrisp=%s real=%s rw=%d chr=%d rdev=0x%lx media0=%d dma_sys=%d fw=%d fw_vendor=%d fw_odm=%d fw_class_path=%s bpf.progs_loaded=%s mi.module.info=%s databin.existmask=%s rpc_so=%d msgctr_so=%d ois_fw=%d cgrp_json=%d",
+    WriteDiagLine("init_step=node_probe xrisp=%s real=%s rw=%d chr=%d rdev=0x%lx media0=%d dma_sys=%d fw=%d fw_vendor=%d fw_odm=%d fw_class_path=%s bpf.progs_loaded=%s mi.module.info=%s databin.existmask=%s rpc_so=%d msgctr_so=%d ois_fw=%d ois_dev=%d shub_router=%d persist_cam=%d cgrp_json=%d",
             xrisp_path,
             resolved ? resolved : "<none>",
             xrisp_rw ? 1 : 0,
@@ -2556,6 +2929,9 @@ int Os4HalBridge::ProbeHardwareNodesStatic(const struct dijun_os4_probe_cfg *cfg
             rpc_so,
             msgctr_so,
             ois_fw,
+            ois_dev,
+            shub_router,
+            persist_cam,
             cgrp_json);
     return 0;
 }
@@ -2567,6 +2943,7 @@ int Os4HalBridge::ProbeHardwareNodes(const struct dijun_os4_probe_cfg *cfg, stru
 
 [[noreturn]] void Os4HalBridge::RunPreflightChildAndExit(const struct dijun_os4_probe_cfg *cfg, int result_pipe_fd)
 {
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL);
     const uint64_t t0 = bridge_monotonic_ms();
     const pid_t my_pid = getpid();
     struct dijun_os4_preflight_result res{};
@@ -2770,6 +3147,7 @@ int Os4HalBridge::RunIsolatedPreflightSync(
     }
 
     const uint64_t t0 = bridge_monotonic_ms();
+    const pid_t parent_pid = getpid();
     fflush(nullptr); /* Flush parent stdio buffers before fork() to avoid duplicated output on child abort() */
     pid_t pid = fork();
     if (pid < 0) {
@@ -2780,6 +3158,10 @@ int Os4HalBridge::RunIsolatedPreflightSync(
         return -err;
     }
     if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL);
+        if (getppid() != parent_pid) {
+            child_raw_exit(0);
+        }
         close(pfd[0]);
         RunPreflightChildAndExit(cfg, pfd[1]);
     }
@@ -2911,6 +3293,325 @@ int Os4HalBridge::RunIsolatedPreflightSync(
     return (has_valid_res && parsed.rc < 0) ? parsed.rc : -ENODEV;
 }
 
+int Os4HalBridge::EnsureRootCwdForFlashProbe(const char *provider_so_path)
+{
+    if (provider_so_path && provider_so_path[0] != '\0' && provider_so_path[0] != '/') {
+        return 0;
+    }
+    int rc = (chdir("/") == 0) ? 0 : -errno;
+    const int i2c10_ok = (access("sys/bus/i2c/devices/i2c-10/10-0063/uevent", F_OK) == 0) ? 1 : 0;
+    const int i2c5_ok  = (access("sys/bus/i2c/devices/i2c-5/5-0063/uevent", F_OK) == 0) ? 1 : 0;
+    WriteDiagLine("sgm37864_cwd_guard: chdir_root_rc=%d rel_i2c10_0063=%d rel_i2c5_0063=%d%s",
+                  rc, i2c10_ok, i2c5_ok,
+                  (i2c10_ok == 0 && i2c5_ok == 1)
+                      ? " hint=flashic_bus_shifted_to_i2c5_need_dts_i2c10_alias"
+                      : "");
+    return rc;
+}
+
+void Os4HalBridge::SetPreflightStageCallback(PreflightStageCb cb, void *ctx) noexcept
+{
+    preflight_stage_cb_ = cb;
+    preflight_stage_ctx_ = ctx;
+}
+
+namespace {
+uint32_t g_atomic_file_tmp_seq = 1u;
+
+size_t bridge_fmt_u64_dec_async_safe(uint64_t v, char *dst, size_t cap) noexcept
+{
+    if (!dst || cap == 0u) {
+        return 0u;
+    }
+    char rev[24];
+    size_t n = 0u;
+    do {
+        rev[n++] = static_cast<char>('0' + (v % 10ULL));
+        v /= 10ULL;
+    } while (v != 0ULL && n < sizeof(rev));
+    if (n > cap) {
+        return 0u;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        dst[i] = rev[n - 1u - i];
+    }
+    return n;
+}
+
+bool bridge_append_async_safe(char *dst, size_t cap, size_t *pos, const char *src, size_t len) noexcept
+{
+    if (!dst || !pos || !src || len > cap || *pos > cap - len) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        dst[*pos + i] = src[i];
+    }
+    *pos += len;
+    return true;
+}
+
+bool bridge_has_dot_component_async_safe(const char *dir, size_t dlen) noexcept
+{
+    size_t i = 0u;
+    while (i < dlen) {
+        while (i < dlen && dir[i] == '/') {
+            ++i;
+        }
+        size_t start = i;
+        while (i < dlen && dir[i] != '/') {
+            ++i;
+        }
+        const size_t clen = i - start;
+        if ((clen == 1u && dir[start] == '.') ||
+            (clen == 2u && dir[start] == '.' && dir[start + 1u] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+bool Os4HalBridge::AtomicWriteReadOnlyFile0644(
+    const char *path,
+    const char *data,
+    size_t len,
+    int *out_errno) noexcept
+{
+    auto fail = [&](int err) noexcept -> bool {
+        if (out_errno) {
+            *out_errno = err;
+        }
+        return false;
+    };
+    if (!path || (len > 0u && !data)) {
+        return fail(EINVAL);
+    }
+    size_t plen = 0u;
+    while (plen < 256u && path[plen] != '\0') {
+        ++plen;
+    }
+    if (plen < 2u || plen >= 256u || path[0] != '/' || path[plen - 1u] == '/') {
+        return fail(EINVAL);
+    }
+    size_t slash_idx = 0u;
+    for (size_t i = plen; i > 0u; --i) {
+        if (path[i - 1u] == '/') {
+            slash_idx = i - 1u;
+            break;
+        }
+    }
+    /* Strip trailing slashes from directory part so "sym_dir//file" cannot bypass O_NOFOLLOW. */
+    size_t dir_len = slash_idx;
+    while (dir_len > 0u && path[dir_len - 1u] == '/') {
+        --dir_len;
+    }
+    if (dir_len == 0u) {
+        return fail(EINVAL);
+    }
+    const char *base = path + slash_idx + 1u;
+    const size_t blen = plen - slash_idx - 1u;
+    if (blen == 0u || blen > 64u ||
+        (blen == 1u && base[0] == '.') ||
+        (blen == 2u && base[0] == '.' && base[1] == '.')) {
+        return fail(EINVAL);
+    }
+    if (bridge_has_dot_component_async_safe(path, dir_len)) {
+        return fail(EINVAL);
+    }
+
+    /* Walk EVERY directory component from '/' with O_DIRECTORY|O_NOFOLLOW to reject
+     * both final and intermediate symlink ancestor directories deterministically with ELOOP. */
+    int dirfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        return fail(errno);
+    }
+    char norm_dir[256];
+    size_t norm_len = 0u;
+    size_t seg_pos = 0u;
+    while (seg_pos < dir_len) {
+        while (seg_pos < dir_len && path[seg_pos] == '/') {
+            ++seg_pos;
+        }
+        if (seg_pos >= dir_len) {
+            break;
+        }
+        const size_t seg_start = seg_pos;
+        while (seg_pos < dir_len && path[seg_pos] != '/') {
+            ++seg_pos;
+        }
+        const size_t seg_len = seg_pos - seg_start;
+        if (seg_len == 0u || seg_len >= 256u) {
+            close(dirfd);
+            return fail(EINVAL);
+        }
+        char seg[256];
+        for (size_t k = 0u; k < seg_len; ++k) {
+            seg[k] = path[seg_start + k];
+        }
+        seg[seg_len] = '\0';
+        int next_fd = openat(dirfd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            int oerr = errno;
+            if (oerr == ENOTDIR) {
+                struct stat pst{};
+                if (fstatat(dirfd, seg, &pst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(pst.st_mode)) {
+                    oerr = ELOOP;
+                }
+            }
+            close(dirfd);
+            return fail(oerr);
+        }
+        close(dirfd);
+        dirfd = next_fd;
+        if (!bridge_append_async_safe(norm_dir, sizeof(norm_dir) - 1u, &norm_len, "/", 1u) ||
+            !bridge_append_async_safe(norm_dir, sizeof(norm_dir) - 1u, &norm_len, seg, seg_len)) {
+            close(dirfd);
+            return fail(ENAMETOOLONG);
+        }
+    }
+    if (norm_len == 0u) {
+        close(dirfd);
+        return fail(EINVAL);
+    }
+    norm_dir[norm_len] = '\0';
+
+    struct stat dst_st{};
+    if (fstatat(dirfd, base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            const int rej_err = S_ISLNK(dst_st.st_mode) ? ELOOP : EINVAL;
+            close(dirfd);
+            return fail(rej_err);
+        }
+    } else if (errno != ENOENT) {
+        const int st_err = errno;
+        close(dirfd);
+        return fail(st_err);
+    }
+
+    const uint64_t pid_u = static_cast<uint64_t>(getpid());
+    char tmp_name[128];
+    size_t tlen = 0u;
+    int tfd = -1;
+    int last_open_err = EEXIST;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const uint64_t seq_u = static_cast<uint64_t>(
+            __atomic_fetch_add(&g_atomic_file_tmp_seq, 1u, __ATOMIC_RELAXED));
+        tlen = 0u;
+        char pid_buf[24];
+        char seq_buf[24];
+        const size_t pid_len = bridge_fmt_u64_dec_async_safe(pid_u, pid_buf, sizeof(pid_buf));
+        const size_t seq_len = bridge_fmt_u64_dec_async_safe(seq_u, seq_buf, sizeof(seq_buf));
+        if (pid_len == 0u || seq_len == 0u ||
+            !bridge_append_async_safe(tmp_name, sizeof(tmp_name) - 1u, &tlen, ".", 1u) ||
+            !bridge_append_async_safe(tmp_name, sizeof(tmp_name) - 1u, &tlen, base, blen) ||
+            !bridge_append_async_safe(tmp_name, sizeof(tmp_name) - 1u, &tlen, ".tmp.", 5u) ||
+            !bridge_append_async_safe(tmp_name, sizeof(tmp_name) - 1u, &tlen, pid_buf, pid_len) ||
+            !bridge_append_async_safe(tmp_name, sizeof(tmp_name) - 1u, &tlen, ".", 1u) ||
+            !bridge_append_async_safe(tmp_name, sizeof(tmp_name) - 1u, &tlen, seq_buf, seq_len)) {
+            close(dirfd);
+            return fail(ENAMETOOLONG);
+        }
+        tmp_name[tlen] = '\0';
+        tfd = openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (tfd >= 0) {
+            break;
+        }
+        last_open_err = errno;
+        if (last_open_err != EEXIST) {
+            break;
+        }
+    }
+    if (tfd < 0) {
+        close(dirfd);
+        return fail(last_open_err);
+    }
+
+    size_t off = 0u;
+    int io_err = 0;
+    while (off < len) {
+        ssize_t wr = write(tfd, data + off, len - off);
+        if (wr > 0) {
+            off += static_cast<size_t>(wr);
+        } else if (wr < 0 && errno == EINTR) {
+            continue;
+        } else {
+            io_err = (wr < 0) ? errno : EIO;
+            break;
+        }
+    }
+
+    struct stat tst{};
+    const bool have_tst = (io_err == 0 && off == len && fstat(tfd, &tst) == 0);
+    if (io_err == 0 && off == len && !have_tst) {
+        io_err = errno;
+    }
+    if (close(tfd) != 0 && io_err == 0) {
+        io_err = errno;
+    }
+    if (io_err != 0 || off != len || !have_tst || !S_ISREG(tst.st_mode)) {
+        (void)unlinkat(dirfd, tmp_name, 0);
+        close(dirfd);
+        return fail(io_err != 0 ? io_err : EINVAL);
+    }
+
+    /* Ensure 0644 readability even under restrictive umask (e.g. 0077) without fchmod/fchmodat. */
+    if ((tst.st_mode & 0777) != 0644) {
+        char full_tmp[400];
+        size_t flen = 0u;
+        if (!bridge_append_async_safe(full_tmp, sizeof(full_tmp) - 1u, &flen, norm_dir, norm_len) ||
+            !bridge_append_async_safe(full_tmp, sizeof(full_tmp) - 1u, &flen, "/", 1u) ||
+            !bridge_append_async_safe(full_tmp, sizeof(full_tmp) - 1u, &flen, tmp_name, tlen)) {
+            (void)unlinkat(dirfd, tmp_name, 0);
+            close(dirfd);
+            return fail(ENAMETOOLONG);
+        }
+        full_tmp[flen] = '\0';
+        struct stat lst{};
+        struct stat lst2{};
+        errno = 0;
+        if (lstat(full_tmp, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+            lst.st_dev != tst.st_dev || lst.st_ino != tst.st_ino ||
+            chmod(full_tmp, 0644) != 0 ||
+            fstatat(dirfd, tmp_name, &lst2, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(lst2.st_mode) ||
+            lst2.st_dev != tst.st_dev || lst2.st_ino != tst.st_ino ||
+            (lst2.st_mode & 0777) != 0644) {
+            const int ch_err = (errno != 0) ? errno : EACCES;
+            (void)unlinkat(dirfd, tmp_name, 0);
+            close(dirfd);
+            return fail(ch_err);
+        }
+    }
+
+    /* Re-verify destination immediately prior to renameat to refuse symlink replacement. */
+    if (fstatat(dirfd, base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            const int rej_err = S_ISLNK(dst_st.st_mode) ? ELOOP : EINVAL;
+            (void)unlinkat(dirfd, tmp_name, 0);
+            close(dirfd);
+            return fail(rej_err);
+        }
+    } else if (errno != ENOENT) {
+        const int st_err = errno;
+        (void)unlinkat(dirfd, tmp_name, 0);
+        close(dirfd);
+        return fail(st_err);
+    }
+
+    if (renameat(dirfd, tmp_name, dirfd, base) != 0) {
+        const int ren_err = errno;
+        (void)unlinkat(dirfd, tmp_name, 0);
+        close(dirfd);
+        return fail(ren_err);
+    }
+
+    close(dirfd);
+    if (out_errno) {
+        *out_errno = 0;
+    }
+    return true;
+}
+
 void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
 {
     Shutdown();
@@ -3007,31 +3708,42 @@ void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
             if (!st_path || !st_path[0]) {
                 st_path = "/dev/unix/socket/dijun/cam.host.status";
             }
-            int sfd = open(st_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (sfd >= 0) {
-                const char *mpid_env = getenv("DIJUN_CAM_HOST_MAIN_PID");
-                const int status_pid =
-                    (mpid_env && atoi(mpid_env) > 0) ? atoi(mpid_env) : static_cast<int>(getpid());
-                char sbuf[256]{};
-                int sn = snprintf(
-                    sbuf, sizeof(sbuf),
-                    "ns=%s pid=%d backend=%s(%u) reason=%s xrisp=%u fw=%u cams=%u\n",
-#if defined(__ANDROID__)
-                    "bionic_sidecar",
-#else
-                    "ohos_host",
-#endif
-                    status_pid,
-                    (local_status.backend == DIJUN_CAM_BACKEND_OS4_HW) ? "OS4_HW" : "DEGRADED_SW",
-                    local_status.backend,
-                    local_status.reason,
-                    local_status.xrisp_present,
-                    local_status.isp_fw_present,
-                    local_status.hw_camera_count);
-                if (sn > 0) {
-                    write_all_best_effort(sfd, sbuf, static_cast<size_t>(sn));
+#if defined(DIJUN_HOST_UNITTEST)
+            char abs_st_path[256]{};
+            if (st_path[0] != '/') {
+                char cwd_buf[192]{};
+                if (getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
+                    int pn = snprintf(abs_st_path, sizeof(abs_st_path), "%s/%s", cwd_buf, st_path);
+                    if (pn > 0 && static_cast<size_t>(pn) < sizeof(abs_st_path)) {
+                        st_path = abs_st_path;
+                    }
                 }
-                close(sfd);
+            }
+#endif
+            const char *mpid_env = getenv("DIJUN_CAM_HOST_MAIN_PID");
+            const int status_pid =
+                (mpid_env && atoi(mpid_env) > 0) ? atoi(mpid_env) : static_cast<int>(getpid());
+            char sbuf[256]{};
+            int sn = snprintf(
+                sbuf, sizeof(sbuf),
+                "ns=%s pid=%d backend=%s(%u) reason=%s xrisp=%u fw=%u cams=%u\n",
+#if defined(__ANDROID__)
+                "bionic_sidecar",
+#else
+                "ohos_host",
+#endif
+                status_pid,
+                (local_status.backend == DIJUN_CAM_BACKEND_OS4_HW) ? "OS4_HW" : "DEGRADED_SW",
+                local_status.backend,
+                local_status.reason,
+                local_status.xrisp_present,
+                local_status.isp_fw_present,
+                local_status.hw_camera_count);
+            if (sn > 0) {
+                const size_t wlen = (static_cast<size_t>(sn) < sizeof(sbuf))
+                                        ? static_cast<size_t>(sn)
+                                        : (sizeof(sbuf) - 1u);
+                (void)AtomicWriteReadOnlyFile0644(st_path, sbuf, wlen, nullptr);
             }
         }
     };
@@ -3049,6 +3761,14 @@ void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
         commit_and_finish();
         return;
     }
+
+#if !defined(DIJUN_HOST_UNITTEST)
+    (void)EnsureRootCwdForFlashProbe(cfg->provider_so_path);
+#else
+    if (const char *fcr = getenv("DIJUN_FORCE_CHDIR_ROOT"); fcr && fcr[0] == '1') {
+        (void)EnsureRootCwdForFlashProbe(cfg->provider_so_path);
+    }
+#endif
 
     DiagLog("init_step=begin enable_hw_probe=1 require_xrisp=%u provider=%s mapper=%s",
             cfg->require_xrisp_dev,
@@ -3076,7 +3796,13 @@ void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
         int pf_exit = -1;
         bool pf_to = false;
         const uint64_t pf_timeout = resolve_preflight_timeout_ms(cfg);
+        const uint64_t pf_t0 = bridge_monotonic_ms();
+        if (preflight_stage_cb_) {
+            preflight_stage_cb_(preflight_stage_ctx_, 1u, 0, 0u, 0ULL, "preflight_start");
+        }
         int pf_rc = RunIsolatedPreflightSync(cfg, pf_timeout, &pf_res, &pf_sig, &pf_exit, &pf_to);
+        const uint64_t pf_now = bridge_monotonic_ms();
+        const uint64_t pf_elapsed = (pf_now >= pf_t0) ? (pf_now - pf_t0) : 0ULL;
         if (pf_rc != 0) {
             char fail_reason[64]{};
             if (pf_to) {
@@ -3090,6 +3816,15 @@ void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
             } else {
                 copy_str(fail_reason, sizeof(fail_reason), "preflight_child_failed");
             }
+            if (preflight_stage_cb_) {
+                preflight_stage_cb_(
+                    preflight_stage_ctx_,
+                    3u,
+                    pf_to ? -ETIMEDOUT : pf_rc,
+                    (pf_res.magic == DIJUN_OS4_PREFLIGHT_MAGIC) ? pf_res.hw_camera_count : 0u,
+                    pf_elapsed,
+                    fail_reason);
+            }
             copy_str(local_status.reason, sizeof(local_status.reason), fail_reason);
             final_stage = "fork_preflight_blocked";
             final_err = pf_rc;
@@ -3100,6 +3835,17 @@ void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
             commit_and_finish();
             return;
         }
+        if (preflight_stage_cb_) {
+            preflight_stage_cb_(
+                preflight_stage_ctx_,
+                2u,
+                0,
+                (pf_res.magic == DIJUN_OS4_PREFLIGHT_MAGIC) ? pf_res.hw_camera_count : 0u,
+                pf_elapsed,
+                "preflight_pass");
+        }
+    } else if (preflight_stage_cb_) {
+        preflight_stage_cb_(preflight_stage_ctx_, 4u, 0, 0u, 0ULL, "skip_preflight");
     }
 
     PreloadSidecarRpcDepsBestEffort(0, cfg);
@@ -3416,9 +4162,13 @@ int Os4HalBridge::AllocateSlotBufferLocked(
                     static_cast<uint64_t>(st.st_size) > d_size) {
                     d_size = static_cast<uint64_t>(st.st_size);
                 }
-                const uint32_t min_row_bytes = (fmt == HAL_FMT_YCBCR_P010) ? (width * 2u) : width;
-                if (d_size < static_cast<uint64_t>(min_row_bytes) * height * 3u / 2u) {
-                    d_size = static_cast<uint64_t>(min_row_bytes) * height * 3u / 2u;
+                const bool is_16b_row = (fmt == HAL_FMT_YCBCR_P010 || fmt == HAL_FMT_RAW16);
+                const uint32_t min_row_bytes = is_16b_row ? (width * 2u) : width;
+                const uint64_t min_total_bytes = (fmt == HAL_FMT_RAW16)
+                                                     ? (static_cast<uint64_t>(min_row_bytes) * height)
+                                                     : (static_cast<uint64_t>(min_row_bytes) * height * 3u / 2u);
+                if (d_size < min_total_bytes) {
+                    d_size = min_total_bytes;
                 }
 
                 uint32_t p0_stride = 0u;
@@ -3428,7 +4178,17 @@ int Os4HalBridge::AllocateSlotBufferLocked(
                 memcpy(&p1_off, final_bytes + 0x68, sizeof(p1_off));
                 memcpy(&p1_stride, final_bytes + 0x6c, sizeof(p1_stride));
 
-                const uint32_t h_stride = (fmt == HAL_FMT_YCBCR_P010) ? (final_ph->stride * 2u) : final_ph->stride;
+                uint32_t h_stride = final_ph->stride;
+                if (is_16b_row) {
+                    if (final_ph->stride < min_row_bytes) {
+                        /* Stored in pixels -> convert to bytes (all hardware widths >= 320, so
+                         * pixel stride is strictly < width*2 = min_row_bytes) */
+                        h_stride = final_ph->stride * 2u;
+                    } else {
+                        /* Already stored in bytes (>= width*2); never double even on over-padded DMA-BUFs */
+                        h_stride = final_ph->stride;
+                    }
+                }
                 const uint32_t eff_stride =
                     (p0_stride >= min_row_bytes && p0_stride <= min_row_bytes * 4u)
                         ? p0_stride
@@ -3436,11 +4196,15 @@ int Os4HalBridge::AllocateSlotBufferLocked(
                                ? d_stride
                                : ((h_stride >= min_row_bytes && h_stride <= min_row_bytes * 4u) ? h_stride : min_row_bytes));
                 const uint32_t eff_uv_off =
-                    (p1_off >= static_cast<uint64_t>(eff_stride) * height && p1_off < d_size)
-                        ? p1_off
-                        : (eff_stride * height);
+                    (fmt == HAL_FMT_RAW16)
+                        ? 0u
+                        : ((p1_off >= static_cast<uint64_t>(eff_stride) * height && p1_off < d_size)
+                               ? p1_off
+                               : (eff_stride * height));
                 const uint32_t eff_uv_stride =
-                    (p1_stride >= min_row_bytes && p1_stride <= min_row_bytes * 4u) ? p1_stride : eff_stride;
+                    (fmt == HAL_FMT_RAW16)
+                        ? 0u
+                        : ((p1_stride >= min_row_bytes && p1_stride <= min_row_bytes * 4u) ? p1_stride : eff_stride);
 
                 s.allocated = true;
                 s.in_flight = false;
@@ -3469,9 +4233,16 @@ int Os4HalBridge::AllocateSlotBufferLocked(
     }
 
     /* 若运行在宿主模拟环境 / 无 DMA-BUF mapper 时，构造 256B 对齐兼容 private_handle_t + memfd */
-    const uint32_t min_row_bytes = (fmt == HAL_FMT_YCBCR_P010) ? (width * 2u) : width;
+    const bool is_16b_row = (fmt == HAL_FMT_YCBCR_P010 || fmt == HAL_FMT_RAW16);
+    const uint32_t min_row_bytes = is_16b_row ? (width * 2u) : width;
     const uint32_t slot_stride = dijun_cam_align256(min_row_bytes);
-    const uint32_t sz = (slot_stride * height * 3u) / 2u;
+    const uint64_t sz_u64 = (fmt == HAL_FMT_RAW16)
+                                ? (static_cast<uint64_t>(slot_stride) * static_cast<uint64_t>(height))
+                                : ((static_cast<uint64_t>(slot_stride) * static_cast<uint64_t>(height) * 3ULL) / 2ULL);
+    if (sz_u64 == 0ULL || sz_u64 > 0x7FFFFFFFULL) {
+        return -EINVAL;
+    }
+    const uint32_t sz = static_cast<uint32_t>(sz_u64);
     int mfd = static_cast<int>(syscall(SYS_memfd_create, "dijun_hw_slot", MFD_CLOEXEC));
     if (mfd < 0) return -errno;
     if (ftruncate(mfd, static_cast<off_t>(sz)) != 0) {
@@ -3500,15 +4271,34 @@ int Os4HalBridge::AllocateSlotBufferLocked(
     s.width = width;
     s.height = height;
     s.stride = slot_stride;
-    s.uv_offset = slot_stride * height;
-    s.uv_stride = slot_stride;
+    s.uv_offset = (fmt == HAL_FMT_RAW16) ? 0u : (slot_stride * height);
+    s.uv_stride = (fmt == HAL_FMT_RAW16) ? 0u : slot_stride;
     s.alloc_bytes = sz;
     s.format = fmt;
     return 0;
 }
 
-int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t cfg_w, uint32_t cfg_h)
+int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t cfg_w, uint32_t cfg_h, bool require_raw16)
 {
+    /* Protect RCam::EdrImpl from concurrent open() while a detached teardown on the same sensor
+     * is still executing Flush()/Close(). Wait up to DIJUN_CAM_TEARDOWN_BARRIER_MS (default 600ms)
+     * and fail closed with -EBUSY if the prior session is still wedged. */
+    long barrier_wait_ms = 600L;
+    if (const char *env_bw = getenv("DIJUN_CAM_TEARDOWN_BARRIER_MS")) {
+        long v = strtol(env_bw, nullptr, 10);
+        if (v >= 0L && v <= 5000L) {
+            barrier_wait_ms = v;
+        }
+    }
+    if (wait_active_sensor_teardown(provider_inst_, target_cam_id, barrier_wait_ms) != 0) {
+        ++hw_teardown_barrier_blocks_;
+        SetDiagStageLocked("teardown_barrier_busy", -EBUSY);
+        DiagLog("os4_teardown_barrier_busy: cam=%d wait_ms=%ld blocks=%llu -> refusing concurrent open to protect RCam::EdrImpl",
+                target_cam_id, barrier_wait_ms,
+                static_cast<unsigned long long>(hw_teardown_barrier_blocks_));
+        return -EBUSY;
+    }
+
     void **pvt = *reinterpret_cast<void ***>(provider_inst_);
     Os4SharedPtr dev_sp{};
     int32_t rc = reinterpret_cast<ProviderGetDeviceFn>(pvt[5])(provider_inst_, target_cam_id, &dev_sp);
@@ -3519,6 +4309,7 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
     }
     dev_ptr_ = dev_sp.ptr;
     dev_cntrl_ = dev_sp.cntrl;
+    hw_open_cam_id_ = target_cam_id;
 
     /* 读取 camera characteristics 确认可读 */
     void **dvt = *reinterpret_cast<void ***>(dev_ptr_);
@@ -3578,8 +4369,9 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
      * TEMPLATE_ZERO_SHUTTER_LAG(5) for QUICK_SHOT(16) triggers ERROR_REQUEST(2) bursts.
      * Keep TEMPLATE_VIDEO_RECORD(3) for video and TEMPLATE_PREVIEW(1) for all photo modes. */
     const int32_t req_tmpl =
-        (capture_intent_ == 3u) ? 3 /* CAMERA3_TEMPLATE_VIDEO_RECORD */
-                                : 1 /* CAMERA3_TEMPLATE_PREVIEW */;
+        require_raw16 ? 2 /* CAMERA3_TEMPLATE_STILL_CAPTURE */
+                      : ((capture_intent_ == 3u) ? 3 /* CAMERA3_TEMPLATE_VIDEO_RECORD */
+                                                 : 1 /* CAMERA3_TEMPLATE_PREVIEW */);
     active_req_template_ = static_cast<uint32_t>(req_tmpl);
 
     Os4SharedPtr session_params_sp{};
@@ -3617,36 +4409,87 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
      * at 0 FPS forever waiting for the missing depth/aux stream!
      * Always configure single-stream CamX sessions with 0 (STREAM_CONFIG_MODE_NORMAL) while
      * preserving all 20 OHOS modes via request template + MiMetadata 3A/NR/Edge/Tonemap/Zoom! */
-    int32_t preferred_hal_op = 0;
-    const char *allow_vendor_op = getenv("DIJUN_ENABLE_VENDOR_HAL_OPMODE");
-    const char *allow_sat_op = getenv("DIJUN_ENABLE_SAT_OPMODE");
-    const bool sat_forced_off =
-        (sat_enable_hint_ == 2u) || (allow_sat_op && allow_sat_op[0] == '0');
-    const bool rear_sat_capable =
-        (target_cam_id == 0 || target_cam_id == 2 || target_cam_id == 3) &&
-        (sat_node_present_ != 0u || sat_enable_hint_ == 1u) && !sat_forced_off;
-    if (rear_sat_capable && operation_mode_ != 11u && operation_mode_ != 12u && !raw_dng_requested_) {
-        preferred_hal_op = 0x9002; /* STREAM_CONFIG_MODE_SAT (librcam.node.sat.so, auto-fallback to 0) */
-    } else if (allow_vendor_op && allow_vendor_op[0] == '1') {
-        if (operation_mode_ == 4u || operation_mode_ == 17u) {
-            preferred_hal_op = 0x800A; /* SuperNight / LowLight */
-        } else if (operation_mode_ == 3u || operation_mode_ == 20u || operation_mode_ == 24u) {
-            preferred_hal_op = 0x8002; /* Portrait / Bokeh / Cinema */
-        } else if (operation_mode_ == 11u || operation_mode_ == 12u) {
-            preferred_hal_op = 0x8003; /* Manual / Pro */
-        } else if (operation_mode_ == 14u) {
-            preferred_hal_op = 0x8005; /* UltraHD HighRes */
-        } else if (operation_mode_ == 6u) {
-            preferred_hal_op = 0x800D; /* SlowMotion HFR */
+    const bool is_front_target = (target_cam_id == 1 || target_cam_id == 5);
+    int32_t op_candidates[3] = {0, 0, 0};
+    size_t n_op_cands = 1u;
+    if (!require_raw16) {
+        int32_t preferred_hal_op = 0;
+        const char *allow_vendor_op = getenv("DIJUN_ENABLE_VENDOR_HAL_OPMODE");
+        const char *allow_sat_op = getenv("DIJUN_ENABLE_SAT_OPMODE");
+        const char *front_force_norm = getenv("DIJUN_FRONT_VIDEO_OPMODE_NORMAL");
+        const bool sat_forced_off =
+            (sat_enable_hint_ == 2u) || (allow_sat_op && allow_sat_op[0] == '0');
+        const bool rear_sat_capable =
+            (target_cam_id == 0 || target_cam_id == 2 || target_cam_id == 3) &&
+            (sat_node_present_ != 0u || sat_enable_hint_ == 1u) && !sat_forced_off;
+        const bool front_vid_or_slomo =
+            (capture_intent_ == 3u || operation_mode_ == 2u || operation_mode_ == 6u);
+        if (is_front_target && front_vid_or_slomo &&
+            front_video_op_fallback_ == 0u &&
+            !(front_force_norm && front_force_norm[0] == '1')) {
+            /* MOD05 Front OV32B high-fps video opMode:
+             *   - SLOW-MO 120fps (<=1080p): try 0x800D HFR -> 0x8004 VIDEO_60FPS -> 0
+             *   - 1080p60 / 4K60 (>=50fps):  try 0x8004 VIDEO_60FPS -> 0 (auto-fallback on reject or -110 stall) */
+            if (operation_mode_ == 6u && target_fps_max_ >= 100 && cfg_w <= 1920u && cfg_h <= 1080u) {
+                op_candidates[0] = 0x800D;
+                op_candidates[1] = 0x8004;
+                op_candidates[2] = 0;
+                n_op_cands = 3u;
+            } else if (target_fps_max_ >= 50) {
+                op_candidates[0] = 0x8004;
+                op_candidates[1] = 0;
+                n_op_cands = 2u;
+            }
+        } else if (!is_front_target && operation_mode_ == 6u &&
+                   target_fps_max_ >= 100 && cfg_w <= 1920u && cfg_h <= 1080u &&
+                   !(allow_vendor_op && allow_vendor_op[0] == '0')) {
+            const char *rear_slomo_norm = getenv("DIJUN_REAR_SLOWMO_OPMODE_NORMAL");
+            if (!(rear_slomo_norm && rear_slomo_norm[0] == '1')) {
+                /* MOD05-CLOSURE Rear SLOW-MO HFR (120/240fps <=1080p):
+                 * Try 0x800D -> 0x8004 -> 0 before SAT 0x9002 (SAT does not run 240fps HFR).
+                 * Respect rear_slowmo_op_fallback_ after first-frame 0-FPS stall without falling through to SAT. */
+                if (rear_slowmo_op_fallback_ == 0u) {
+                    op_candidates[0] = 0x800D;
+                    op_candidates[1] = 0x8004;
+                    op_candidates[2] = 0;
+                    n_op_cands = 3u;
+                } else if (rear_slowmo_op_fallback_ == 1u) {
+                    op_candidates[0] = 0x8004;
+                    op_candidates[1] = 0;
+                    n_op_cands = 2u;
+                }
+            }
+        } else if (rear_sat_capable && operation_mode_ != 11u && operation_mode_ != 12u && !raw_dng_requested_) {
+            preferred_hal_op = 0x9002; /* STREAM_CONFIG_MODE_SAT (librcam.node.sat.so, auto-fallback to 0) */
+        } else if (allow_vendor_op && allow_vendor_op[0] == '1') {
+            if (operation_mode_ == 4u || operation_mode_ == 17u) {
+                preferred_hal_op = 0x800A; /* SuperNight / LowLight */
+            } else if (operation_mode_ == 3u || operation_mode_ == 20u || operation_mode_ == 24u) {
+                preferred_hal_op = 0x8002; /* Portrait / Bokeh / Cinema */
+            } else if (operation_mode_ == 11u || operation_mode_ == 12u) {
+                preferred_hal_op = 0x8003; /* Manual / Pro */
+            } else if (operation_mode_ == 14u) {
+                preferred_hal_op = 0x8005; /* UltraHD HighRes */
+            } else if (operation_mode_ == 6u) {
+                preferred_hal_op = (target_fps_max_ >= 100 && cfg_w <= 1920u && cfg_h <= 1080u)
+                                       ? 0x800D /* SlowMotion HFR */
+                                       : ((target_fps_max_ >= 50) ? 0x8004 : 0);
+            }
+        }
+        if (preferred_hal_op != 0 && n_op_cands == 1u) {
+            op_candidates[0] = preferred_hal_op;
+            op_candidates[1] = 0;
+            n_op_cands = 2u;
         }
     }
-    int32_t op_candidates[2] = {preferred_hal_op, 0};
-    const size_t n_op_cands = (preferred_hal_op != 0) ? 2u : 1u;
 
-    const bool want_hw_p010 = (hdr_vivid_enable_ != 0u && target_cam_id != 1);
+    const bool want_hw_p010 = (!require_raw16 && hdr_vivid_enable_ != 0u && !is_front_target);
     int32_t candidate_fmts[4] = {HAL_FMT_YCBCR_420_888, HAL_FMT_NV21, HAL_FMT_IMPL_DEF, 0};
     size_t n_fmt_cands = 3u;
-    if (want_hw_p010) {
+    if (require_raw16) {
+        candidate_fmts[0] = HAL_FMT_RAW16;
+        n_fmt_cands = 1u;
+    } else if (want_hw_p010) {
         candidate_fmts[0] = HAL_FMT_YCBCR_P010;
         candidate_fmts[1] = HAL_FMT_YCBCR_420_888;
         candidate_fmts[2] = HAL_FMT_NV21;
@@ -3673,9 +4516,14 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
             sarr[0].width = static_cast<int32_t>(cfg_w);
             sarr[0].height = static_cast<int32_t>(cfg_h);
             sarr[0].format = candidate_fmts[fi];
-            sarr[0].usage = HAL_USAGE_HW_CAMERA_WRITE | HAL_USAGE_CPU_READ_OFTEN | HAL_USAGE_HW_TEXTURE;
-            if (capture_intent_ == 3u) {
-                sarr[0].usage |= 0x00010000ULL; /* GRALLOC_USAGE_HW_VIDEO_ENCODER */
+            if (require_raw16) {
+                sarr[0].usage = HAL_USAGE_HW_CAMERA_WRITE | HAL_USAGE_CPU_READ_OFTEN;
+                sarr[0].dataSpace = 0; /* HAL_DATASPACE_ARBITRARY for RAW16 Bayer */
+            } else {
+                sarr[0].usage = HAL_USAGE_HW_CAMERA_WRITE | HAL_USAGE_CPU_READ_OFTEN | HAL_USAGE_HW_TEXTURE;
+                if (capture_intent_ == 3u) {
+                    sarr[0].usage |= 0x00010000ULL; /* GRALLOC_USAGE_HW_VIDEO_ENCODER */
+                }
             }
             if (candidate_fmts[fi] == HAL_FMT_YCBCR_P010) {
                 sarr[0].dataSpace = HAL_DATASPACE_BT2020_HLG;
@@ -3693,9 +4541,9 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
             scfg.sessionParams = session_params_sp;
 
             MicamHalStreamConfiguration hal_out{};
-            DiagLog("os4_config_streams_enter: op=0x%x(ohos=%u) fmt=%d w=%u h=%u sarr=%p",
+            DiagLog("os4_config_streams_enter: op=0x%x(ohos=%u) fmt=%d w=%u h=%u raw16=%u sarr=%p",
                     static_cast<unsigned>(cand_op_mode), operation_mode_,
-                    candidate_fmts[fi], cfg_w, cfg_h, static_cast<void *>(sarr));
+                    candidate_fmts[fi], cfg_w, cfg_h, require_raw16 ? 1u : 0u, static_cast<void *>(sarr));
             last_cfg_rc = reinterpret_cast<SessionConfigureStreamsFn>(svt[3])(session_ptr_, &scfg, &hal_out);
             DiagLog("os4_config_streams_raw_ret: op=0x%x fmt=%d rc=%d hal_begin=%p hal_end=%p",
                     static_cast<unsigned>(cand_op_mode), candidate_fmts[fi], last_cfg_rc,
@@ -3707,19 +4555,38 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
 
             size_t n_hal = 0;
             if (last_cfg_rc == 0 && hal_out.streams.begin && hal_out.streams.end > hal_out.streams.begin) {
-                n_hal = static_cast<size_t>(hal_out.streams.end - hal_out.streams.begin);
-                hw_override_fmt_ = hal_out.streams.begin[0].overrideFormat;
-                hw_producer_usage_ = hal_out.streams.begin[0].producerUsage;
-                hw_max_buffers_ = (hal_out.streams.begin[0].maxBuffers > 0)
-                                      ? static_cast<uint32_t>(hal_out.streams.begin[0].maxBuffers)
-                                      : 8u;
-                if (hw_max_buffers_ < 8u) hw_max_buffers_ = 8u;
-                if (hw_max_buffers_ > kMaxHwBuffers) hw_max_buffers_ = kMaxHwBuffers;
-                active_hal_op_mode_ = cand_op_mode;
-                cfg_ok = true;
-                DiagLog("os4_config_streams: cam=%d OK op=0x%x fmt=%d -> hal_fmt=%d usage=0x%llx maxBuf=%u count=%zu",
-                        target_cam_id, static_cast<unsigned>(cand_op_mode), candidate_fmts[fi], hw_override_fmt_,
-                        static_cast<unsigned long long>(hw_producer_usage_), hw_max_buffers_, n_hal);
+                const int32_t req_fmt = candidate_fmts[fi];
+                const int32_t got_override_fmt = hal_out.streams.begin[0].overrideFormat;
+                const bool raw16_fmt_ok = (got_override_fmt == HAL_FMT_RAW16 || got_override_fmt == 0);
+                if (require_raw16 && !raw16_fmt_ok) {
+                    last_cfg_rc = -ENOTSUP;
+                    DiagLog("os4_raw16_fail_closed: cam=%d req_fmt=32 hal_override_fmt=%d %ux%u (refusing fake RAW)",
+                            target_cam_id, got_override_fmt, cfg_w, cfg_h);
+                } else {
+                    n_hal = static_cast<size_t>(hal_out.streams.end - hal_out.streams.begin);
+                    hw_configured_req_fmt_ = req_fmt;
+                    /* OS4 librcam_buffermanager::OverrideUsageAndFormat leaves overrideFormat==0
+                     * when accepting concrete requested formats (P010=54, RAW16=32, YUV420_888=35).
+                     * Preserve req_fmt for P010/RAW16 so mapper allocates exact 10-bit/16-bit buffers. */
+                    const int32_t resolved_fmt =
+                        (got_override_fmt > 0)
+                            ? got_override_fmt
+                            : ((req_fmt == HAL_FMT_YCBCR_P010 || req_fmt == HAL_FMT_RAW16) ? req_fmt : 0);
+                    hw_override_fmt_ = resolved_fmt;
+                    hw_producer_usage_ = hal_out.streams.begin[0].producerUsage;
+                    hw_max_buffers_ = (hal_out.streams.begin[0].maxBuffers > 0)
+                                          ? static_cast<uint32_t>(hal_out.streams.begin[0].maxBuffers)
+                                          : (require_raw16 ? 4u : 8u);
+                    if (!require_raw16 && hw_max_buffers_ < 8u) hw_max_buffers_ = 8u;
+                    if (require_raw16 && hw_max_buffers_ < 2u) hw_max_buffers_ = 2u;
+                    if (require_raw16 && hw_max_buffers_ > 4u) hw_max_buffers_ = 4u;
+                    if (hw_max_buffers_ > kMaxHwBuffers) hw_max_buffers_ = kMaxHwBuffers;
+                    active_hal_op_mode_ = cand_op_mode;
+                    cfg_ok = true;
+                    DiagLog("os4_config_streams: cam=%d OK op=0x%x fmt=%d -> hal_fmt=%d eff_fmt=%d usage=0x%llx maxBuf=%u count=%zu",
+                            target_cam_id, static_cast<unsigned>(cand_op_mode), req_fmt, got_override_fmt, resolved_fmt,
+                            static_cast<unsigned long long>(hw_producer_usage_), hw_max_buffers_, n_hal);
+                }
             } else {
                 DiagLog("os4_config_streams: cam=%d try op=0x%x fmt=%d %ux%u failed rc=%d",
                         target_cam_id, static_cast<unsigned>(cand_op_mode), candidate_fmts[fi], cfg_w, cfg_h, last_cfg_rc);
@@ -3739,7 +4606,12 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
         return last_cfg_rc;
     }
 
-    const int32_t alloc_fmt = (hw_override_fmt_ > 0) ? hw_override_fmt_ : HAL_FMT_NV21;
+    const int32_t alloc_fmt =
+        (hw_override_fmt_ > 0)
+            ? hw_override_fmt_
+            : ((hw_configured_req_fmt_ == HAL_FMT_YCBCR_P010 || hw_configured_req_fmt_ == HAL_FMT_RAW16)
+                   ? hw_configured_req_fmt_
+                   : HAL_FMT_NV21);
     const uint64_t alloc_usage = hw_producer_usage_ | HAL_USAGE_CPU_READ_OFTEN;
     for (uint32_t bi = 0; bi < hw_max_buffers_; ++bi) {
         int arc = AllocateSlotBufferLocked(bi, cfg_w, cfg_h, alloc_fmt, alloc_usage);
@@ -3765,7 +4637,7 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     }
     uint32_t cfg_w = (width < 320u || height < 240u) ? 640u : width;
     uint32_t cfg_h = (width < 320u || height < 240u) ? 480u : height;
-    const uint32_t route_sid = (sensor_id == 4u) ? 0u : sensor_id;
+    const uint32_t route_sid = (sensor_id == 4u) ? 0u : ((sensor_id == 5u) ? 1u : sensor_id);
     /* S5KJN1 (cam=2) 4-in-1 物理尺寸上限 4080x3072 */
     if (route_sid == 2u && cfg_w > 4080u) {
         cfg_w = 4080u;
@@ -3776,8 +4648,9 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
      * supports 1920x1080@[30,60], 3840x2160@[30,60] (16:9 4K), and 3264x2448 (4:3 8MP/32MP binned);
      * non-standard 20:9 preview widths (e.g. 2336x1080 / 2400x1080) map cleanly onto 1920x1080,
      * while >4K requests (e.g. 8K) clamp safely to 3840x2160 (video) or 3264x2448 (still). */
-    if (route_sid == 1u) {
-        if (capture_intent_ == 3u) {
+    if (route_sid == 1u || route_sid == 5u) {
+        const bool front_is_video = (capture_intent_ == 3u || operation_mode_ == 2u);
+        if (front_is_video) {
             if (cfg_w > 3840u || cfg_h > 2160u) {
                 const uint32_t orig_w = cfg_w, orig_h = cfg_h;
                 cfg_w = 3840u;
@@ -3789,10 +4662,19 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
                 cfg_h = 1080u;
                 DiagLog("os4_front_video_aspect_guard: cam=1 req=%ux%u -> hw=%ux%u", orig_w, orig_h, cfg_w, cfg_h);
             }
+            if (cfg_w == 3840u && cfg_h == 2160u) {
+                const char *nat3264 = getenv("DIJUN_FRONT_4K60_NATIVE_3264");
+                if (nat3264 && nat3264[0] == '1') {
+                    cfg_w = 3264u;
+                    cfg_h = 1836u;
+                    DiagLog("os4_front_4k_native_3264: cam=1 3840x2160 -> ov32b native 3264x1836");
+                }
+            }
         } else {
             const bool is_4_by_3 = (static_cast<uint64_t>(cfg_w) * 3ULL == static_cast<uint64_t>(cfg_h) * 4ULL);
             const bool is_4k_16_9 = (cfg_w == 3840u && cfg_h == 2160u);
-            if (cfg_w > 1920u && !is_4_by_3 && !is_4k_16_9) {
+            const bool is_native_16_9 = (cfg_w == 3264u && cfg_h == 1836u);
+            if (cfg_w > 1920u && !is_4_by_3 && !is_4k_16_9 && !is_native_16_9) {
                 const bool is_wide = (static_cast<uint64_t>(cfg_w) * 3ULL > static_cast<uint64_t>(cfg_h) * 4ULL);
                 const uint32_t orig_w = cfg_w, orig_h = cfg_h;
                 cfg_w = 1920u;
@@ -3804,38 +4686,107 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
             }
         }
     }
-    const uint32_t cur_route_sid = (hw_sensor_id_ == 4u) ? 0u : hw_sensor_id_;
+    const auto compute_eff_fps = [](bool is_front_s, uint32_t op_m, uint8_t intent_m,
+                                    uint32_t w, uint32_t h, int32_t raw_fps) -> int32_t {
+        int32_t fmax = (raw_fps > 0) ? raw_fps : 30;
+        if (intent_m != 3u) {
+            if (op_m == 4u || op_m == 17u || op_m == 16u) {
+                return (fmax > 30) ? 30 : fmax;
+            }
+            if (!is_front_s && fmax > 60) {
+                return 30;
+            }
+            return (fmax > 60) ? 60 : fmax;
+        }
+        if (is_front_s) {
+            const bool front_hfr = (op_m == 6u && w <= 1920u && h <= 1080u);
+            if (front_hfr && fmax >= 100) return 120;
+            if (fmax >= 50) return 60;
+            return 30;
+        }
+        if (w >= 7680u || h >= 4320u) {
+            return (fmax <= 25) ? 24 : 30;
+        }
+        if (op_m == 6u && w <= 1920u && h <= 1080u && fmax >= 100) {
+            return (fmax > 240) ? 240 : fmax;
+        }
+        if (fmax >= 50) return 60;
+        if (fmax == 24 || (op_m == 24u && fmax <= 25)) return 24;
+        return 30;
+    };
+    const uint32_t cur_route_sid = (hw_sensor_id_ == 4u) ? 0u : ((hw_sensor_id_ == 5u) ? 1u : hw_sensor_id_);
+    const bool is_front_route = (route_sid == 1u || route_sid == 5u);
     const bool cur_is_video = (configured_intent_ == 3u);
     const bool req_is_video = (capture_intent_ == 3u);
     const char *allow_vop_env = getenv("DIJUN_ENABLE_VENDOR_HAL_OPMODE");
     const bool vendor_op_enabled = (allow_vop_env && allow_vop_env[0] == '1');
+    const bool front_vid_or_slomo =
+        (capture_intent_ == 3u || operation_mode_ == 2u || operation_mode_ == 6u);
+    const uint8_t tier_intent = (is_front_route && front_vid_or_slomo) ? 3u : capture_intent_;
+    const int32_t req_eff_fps =
+        compute_eff_fps(is_front_route, operation_mode_, tier_intent, cfg_w, cfg_h, target_fps_max_);
+    const bool front_fps_tier_changed =
+        (is_front_route && front_vid_or_slomo &&
+         ((req_eff_fps >= 100) != (configured_fps_max_ >= 100) ||
+          (req_eff_fps >= 50) != (configured_fps_max_ >= 50)));
+    const bool rear_hfr_tier_changed =
+        (!is_front_route && (operation_mode_ == 6u || configured_op_mode_ == 6u) &&
+         ((req_eff_fps >= 100) != (configured_fps_max_ >= 100) ||
+          (req_eff_fps >= 180) != (configured_fps_max_ >= 180) ||
+          (vendor_op_enabled && (req_eff_fps >= 50) != (configured_fps_max_ >= 50))));
+    const bool fps_tier_changed = (front_fps_tier_changed || rear_hfr_tier_changed);
     const bool same_hal_session_compat =
-        (!vendor_op_enabled && active_hal_op_mode_ == 0 && cur_is_video == req_is_video);
+        (!vendor_op_enabled && active_hal_op_mode_ == 0 && cur_is_video == req_is_video && !fps_tier_changed);
     if (hw_configured_ && !hw_stream_broken_ && session_ptr_ &&
+        hw_override_fmt_ != HAL_FMT_RAW16 &&
         cur_route_sid == route_sid && cfg_w <= hw_width_ && cfg_h <= hw_height_ &&
         configured_hdr_vivid_ == hdr_vivid_enable_ &&
+        !fps_tier_changed &&
         ((configured_intent_ == capture_intent_ && configured_op_mode_ == operation_mode_) ||
          same_hal_session_compat)) {
+        const uint32_t prev_op = configured_op_mode_;
         const bool mode_changed =
             (hw_sensor_id_ != sensor_id || configured_intent_ != capture_intent_ ||
              configured_op_mode_ != operation_mode_);
+        const int32_t reuse_eff_fps =
+            compute_eff_fps(is_front_route, operation_mode_, tier_intent, hw_width_, hw_height_, target_fps_max_);
+        const bool fps_changed = (reuse_eff_fps != configured_fps_max_);
         hw_sensor_id_ = sensor_id;
         configured_intent_ = capture_intent_;
         configured_op_mode_ = operation_mode_;
-        if (mode_changed) {
+        if (operation_mode_ != prev_op) {
+            if (is_front_route) {
+                front_video_op_fallback_ = 0u;
+            } else {
+                rear_slowmo_op_fallback_ = 0u;
+            }
+        }
+        if (mode_changed || fps_changed) {
             ApplyFpsToMetadataLocked();
-            DiagLog("os4_stream_reuse_mode: cam=%u(route=%u) op=%u intent=%u hw=%ux%u req=%ux%u",
-                    sensor_id, route_sid, operation_mode_, capture_intent_, hw_width_, hw_height_, cfg_w, cfg_h);
+            configured_fps_max_ = reuse_eff_fps;
+            DiagLog("os4_stream_reuse_mode: cam=%u(route=%u) op=%u intent=%u hw=%ux%u req=%ux%u eff_fps=%d",
+                    sensor_id, route_sid, operation_mode_, capture_intent_, hw_width_, hw_height_, cfg_w, cfg_h,
+                    reuse_eff_fps);
         }
         return 0;
     }
 
     const bool physical_sensor_changed = (cur_route_sid != route_sid);
+    const bool front_mode_switched = (is_front_route && operation_mode_ != configured_op_mode_);
+    const bool rear_mode_switched = (!is_front_route && operation_mode_ != configured_op_mode_);
     StopStreamLocked();
+    if (front_mode_switched) {
+        front_video_op_fallback_ = 0u;
+    }
+    if (rear_mode_switched) {
+        rear_slowmo_op_fallback_ = 0u;
+    }
     if (physical_sensor_changed) {
+        front_video_op_fallback_ = 0u;
+        rear_slowmo_op_fallback_ = 0u;
         /* CAM-MODE-06: Preserve last_valid_nv12_ across rear physical lenses (0.6x <-> 1x <-> 5x)
          * to prevent Y=16 black flash during transient hold, while strictly clearing across front <-> rear! */
-        const bool both_rear = (cur_route_sid != 1u && route_sid != 1u);
+        const bool both_rear = (cur_route_sid != 1u && cur_route_sid != 5u && !is_front_route);
         if (!both_rear) {
             last_valid_w_ = 0u;
             last_valid_h_ = 0u;
@@ -3864,10 +4815,11 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     const int32_t primary_cam_id = (hw_cam_id_count_ > 0u) ? hw_cam_ids_[0] : 0;
     if (!matched || (target_cam_id != primary_cam_id && IsSensorFailed(static_cast<uint32_t>(target_cam_id)))) {
         target_cam_id = primary_cam_id;
+        hw_sensor_id_ = static_cast<uint32_t>(primary_cam_id);
     }
 
     int rc = TryOpenAndConfigureCamLocked(target_cam_id, cfg_w, cfg_h);
-    if (rc != 0 && physical_sensor_changed) {
+    if (rc != 0 && rc != -EBUSY && physical_sensor_changed) {
         /* W43-CAM: On front<->rear switch (ov32b <-> ovx9100), XRing CSI/sensor power-down
          * may still be settling; wait briefly and retry target_cam_id ONCE before fallback. */
         long settle_ms = 35L;
@@ -3881,13 +4833,14 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
         DiagLog("os4_switch_retry: cam=%d retry after rc=%d settle_ms=%ld", target_cam_id, rc, settle_ms);
         rc = TryOpenAndConfigureCamLocked(target_cam_id, cfg_w, cfg_h);
     }
-    if (rc != 0 && target_cam_id != primary_cam_id) {
+    if (rc != 0 && rc != -EBUSY && target_cam_id != primary_cam_id) {
         if (target_cam_id >= 0 && target_cam_id < 32) {
             __atomic_fetch_or(&failed_cam_mask_, 1u << static_cast<uint32_t>(target_cam_id), __ATOMIC_ACQ_REL);
         }
         /* 副摄打开或配流异常时优雅降级回退主摄，绝不断流崩溃 */
         DiagLog("os4_device_fallback: cam=%d failed rc=%d -> fallback primary cam=%d",
                 target_cam_id, rc, primary_cam_id);
+        hw_sensor_id_ = static_cast<uint32_t>(primary_cam_id);
         rc = TryOpenAndConfigureCamLocked(primary_cam_id, cfg_w, cfg_h);
     }
     if (rc != 0) {
@@ -3899,6 +4852,15 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     configured_intent_ = capture_intent_;
     configured_op_mode_ = operation_mode_;
     configured_hdr_vivid_ = hdr_vivid_enable_;
+    {
+        const bool is_front_cfg = (hw_sensor_id_ == 1u || hw_sensor_id_ == 5u);
+        const uint8_t cfg_tier_intent =
+            (is_front_cfg && (capture_intent_ == 3u || operation_mode_ == 2u || operation_mode_ == 6u))
+                ? 3u
+                : capture_intent_;
+        configured_fps_max_ =
+            compute_eff_fps(is_front_cfg, operation_mode_, cfg_tier_intent, hw_width_, hw_height_, target_fps_max_);
+    }
     hw_stream_got_frame_ = false;
     hw_stream_broken_ = false;
     SetDiagStageLocked("hw_stream_configured", 0);
@@ -3939,102 +4901,345 @@ void Os4HalBridge::ProbeAndUpdateOisTelemetryLocked()
         (env_ois_fw && env_ois_fw[0]) ? env_ois_fw : "/vendor/firmware/dijun_semco_imx858_sem1217s_tele_ois.prog";
     ois_fw_present_ = file_exists(ois_fw_path) ? 1u : 0u;
 
+    const char *env_persist = getenv("DIJUN_PERSIST_CAM_DIR");
+    if (env_persist && env_persist[0]) {
+        ois_persist_cal_present_ = (access(env_persist, R_OK) == 0) ? 1u : 0u;
+    } else {
+        ois_persist_cal_present_ =
+            (access("/mnt/vendor/persist/camera", R_OK) == 0 || access("/persist/camera", R_OK) == 0) ? 1u : 0u;
+    }
+    const char *env_router = getenv("DIJUN_SHUB_ROUTER_PATH");
+    if (env_router && env_router[0]) {
+        ois_shub_router_present_ = (access(env_router, F_OK) == 0) ? 1u : 0u;
+    } else {
+        ois_shub_router_present_ =
+            (access("/dev/app_router_hal", F_OK) == 0 || access("/dev/direct_channel", F_OK) == 0) ? 1u : 0u;
+    }
+
     const bool force_mode_ois =
         (operation_mode_ == 4u || operation_mode_ == 17u || operation_mode_ == 24u ||
          operation_mode_ == 20u || operation_mode_ == 2u || operation_mode_ == 12u);
     ois_active_mode_ = (sensor_has_ois && (hw_ois_enable_ != 0u || force_mode_ois)) ? 1u : 0u;
-    ois_gyro_sync_ts_ns_ = ois_active_mode_ ? bridge_monotonic_ns() : 0ULL;
+    if (sensor_has_ois && ois_active_mode_ != 0u) {
+        AcquireOisChannelLocked();
+        SyncOisGyroSampleLocked();
+        if (ois_gyro_sync_ts_ns_ == 0ULL) {
+            ois_gyro_sync_ts_ns_ = bridge_monotonic_ns();
+        }
+    } else {
+        ReleaseOisChannelLocked();
+        const char *env_ois_dev = getenv("DIJUN_OIS_DEV_PATH");
+        const char *ois_dev_path = (env_ois_dev && env_ois_dev[0]) ? env_ois_dev : "/dev/ois";
+        ois_node_present_ = (access(ois_dev_path, F_OK) == 0) ? 1u : 0u;
+        ois_gyro_sync_ts_ns_ = 0ULL;
+    }
     ++ois_telemetry_updates_;
-    DiagLog("os4_ois_telemetry: sid=%u ois_sup=%u ois_fw=%u ois_active=%u vstab=%u gyro_ts=%llu updates=%u",
-            hw_sensor_id_, sensor_has_ois ? 1u : 0u, ois_fw_present_, ois_active_mode_,
-            (sensor_has_ois && hw_video_stab_mode_ != 0u) ? 1u : 0u,
-            static_cast<unsigned long long>(ois_gyro_sync_ts_ns_), ois_telemetry_updates_);
+    DiagLog("os4_ois_telemetry: sid=%u ois_sup=%u ois_fw=%u ois_dev=%u closed_loop=%u shub=%u persist_cal=%u ois_active=%u vstab=%u gyro_ts=%llu samples=%u updates=%u",
+            hw_sensor_id_, sensor_has_ois ? 1u : 0u, ois_fw_present_,
+            ois_node_present_, ois_closed_loop_active_, ois_shub_router_present_, ois_persist_cal_present_,
+            ois_active_mode_, (sensor_has_ois && hw_video_stab_mode_ != 0u) ? 1u : 0u,
+            static_cast<unsigned long long>(ois_gyro_sync_ts_ns_),
+            ois_gyro_samples_read_, ois_telemetry_updates_);
 }
 
 void Os4HalBridge::ProbeVi530xTofLocked()
 {
     ++tof_probe_count_;
+    /* CRITICAL KERNEL SAFETY (cam_tof/vi5301/xrisp_tof.c:944-959):
+     * tof_release() unconditionally invokes __power_off(data) and clears fw_loaded on ANY
+     * close(/dev/vi530x)! NEVER call open()+close() or ioctl() on /dev/vi530x here!
+     * Presence check MUST stay access(F_OK) only; distance telemetry is read passively from
+     * evdev EVIOCGABS(ABS_HAT0X) (/dev/input/eventN where name=="vi530x") or S_ISREG sysfs. */
     const char *env_dev = getenv("DIJUN_TOF_DEV_PATH");
     const char *env_sys = getenv("DIJUN_TOF_SYSFS_PATH");
-    const char *dev_cands[3] = {
-        (env_dev && env_dev[0]) ? env_dev : nullptr,
-        "/dev/vi530x",
-        "/dev/stmvl53l8",
-    };
-    const char *sys_cands[3] = {
-        (env_sys && env_sys[0]) ? env_sys : nullptr,
-        "/sys/devices/platform/soc/soc:xrisp_vi530x/distance_mm",
-        "/sys/class/xrisp_tof/distance_mm",
-    };
+    const char *env_inp = getenv("DIJUN_TOF_INPUT_SYSFS_DIR");
+    const char *env_ev  = getenv("DIJUN_TOF_EVDEV_PATH");
 
     bool dev_ok = false;
-    for (int i = 0; i < 3; ++i) {
-        if (dev_cands[i] && access(dev_cands[i], F_OK) == 0) {
-            dev_ok = true;
-            break;
-        }
+    if (env_dev && env_dev[0]) {
+        dev_ok = (access(env_dev, F_OK) == 0);
+    } else {
+        dev_ok = (access("/dev/vi530x", F_OK) == 0) || (access("/dev/stmvl53l8", F_OK) == 0);
     }
 
     bool sys_ok = false;
+    bool evdev_ok = false;
     uint16_t dist_mm = 0u;
-    for (int i = 0; i < 3; ++i) {
-        if (!sys_cands[i]) continue;
-        int fd = open(sys_cands[i], O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        char buf[32]{};
-        ssize_t n = read(fd, buf, sizeof(buf) - 1u);
-        close(fd);
-        if (n > 0) {
-            buf[n] = '\0';
-            char *endp = nullptr;
-            long val = strtol(buf, &endp, 10);
-            if (endp != buf && val >= 20L && val <= 4000L) {
-                dist_mm = static_cast<uint16_t>(val);
-                sys_ok = true;
-                break;
+    if (env_sys && env_sys[0]) {
+        /* Strict guard: only open regular files (never char devices like /dev/vi530x or FIFOs) */
+        struct stat sst{};
+        if (lstat(env_sys, &sst) == 0 && S_ISREG(sst.st_mode)) {
+            int fd = open(env_sys, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (fd >= 0) {
+                struct stat fst{};
+                char buf[32]{};
+                ssize_t n = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode))
+                                ? read(fd, buf, sizeof(buf) - 1u)
+                                : -1;
+                close(fd);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    char *endp = nullptr;
+                    errno = 0;
+                    long val = strtol(buf, &endp, 10);
+                    if (errno == 0 && endp != buf && val >= 20L && val <= 4000L) {
+                        dist_mm = static_cast<uint16_t>(val);
+                        sys_ok = true;
+                    }
+                }
             }
         }
     }
 
-    tof_node_present_ = (dev_ok || sys_ok) ? 1u : 0u;
+    /* Passive /sys/class/input/inputN scan for name == "vi530x" (live silicon: input4 -> event4) */
+    const char *inp_dir = (env_inp && env_inp[0]) ? env_inp : "/sys/class/input";
+    const bool allow_inp_scan = (env_inp && env_inp[0]) || !(env_sys && env_sys[0] && env_dev && env_dev[0]);
+    char matched_evdev[128]{};
+    if (allow_inp_scan) {
+        DIR *dp = opendir(inp_dir);
+        if (dp) {
+            struct dirent *de = nullptr;
+            while ((de = readdir(dp)) != nullptr) {
+                if (strncmp(de->d_name, "input", 5u) != 0 || de->d_name[5] < '0' || de->d_name[5] > '9') {
+                    continue;
+                }
+                char name_path[256]{};
+                int nn = snprintf(name_path, sizeof(name_path), "%s/%s/name", inp_dir, de->d_name);
+                if (nn <= 0 || static_cast<size_t>(nn) >= sizeof(name_path)) continue;
+                int nfd = open(name_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                if (nfd < 0) continue;
+                char nbuf[32]{};
+                ssize_t nr = read(nfd, nbuf, sizeof(nbuf) - 1u);
+                close(nfd);
+                if (nr <= 0) continue;
+                nbuf[nr] = '\0';
+                while (nr > 0 && (nbuf[nr - 1] == '\n' || nbuf[nr - 1] == '\r' || nbuf[nr - 1] == ' ')) {
+                    nbuf[--nr] = '\0';
+                }
+                if (strcmp(nbuf, "vi530x") != 0) continue;
+                dev_ok = true;
+
+                char ce_path[256]{};
+                const char *ce_sub[2] = {"device/chip_enable", "chip_enable"};
+                for (int ci = 0; ci < 2; ++ci) {
+                    int cn = snprintf(ce_path, sizeof(ce_path), "%s/%s/%s", inp_dir, de->d_name, ce_sub[ci]);
+                    if (cn > 0 && static_cast<size_t>(cn) < sizeof(ce_path)) {
+                        struct stat cst{};
+                        if (stat(ce_path, &cst) == 0 && S_ISREG(cst.st_mode)) {
+                            int cfd = open(ce_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                            if (cfd >= 0) {
+                                char cbuf[16]{};
+                                (void)read(cfd, cbuf, sizeof(cbuf) - 1u);
+                                close(cfd);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                char idir_path[256]{};
+                int idn = snprintf(idir_path, sizeof(idir_path), "%s/%s", inp_dir, de->d_name);
+                if (idn > 0 && static_cast<size_t>(idn) < sizeof(idir_path)) {
+                    DIR *sub = opendir(idir_path);
+                    if (sub) {
+                        struct dirent *sde = nullptr;
+                        while ((sde = readdir(sub)) != nullptr) {
+                            if (strncmp(sde->d_name, "event", 5u) == 0 &&
+                                sde->d_name[5] >= '0' && sde->d_name[5] <= '9') {
+                                snprintf(matched_evdev, sizeof(matched_evdev), "/dev/input/%s", sde->d_name);
+                                break;
+                            }
+                        }
+                        closedir(sub);
+                    }
+                }
+                if (!matched_evdev[0]) {
+                    snprintf(matched_evdev, sizeof(matched_evdev), "/dev/input/event%s", de->d_name + 5);
+                }
+                break;
+            }
+            closedir(dp);
+        }
+    }
+
+    const char *ev_target = (env_ev && env_ev[0]) ? env_ev : (matched_evdev[0] ? matched_evdev : nullptr);
+    if (!sys_ok && ev_target) {
+        const char *slash = strrchr(ev_target, '/');
+        const char *ev_base = slash ? (slash + 1) : ev_target;
+        struct stat est{};
+        if (strstr(ev_base, "vi530") == nullptr &&
+            lstat(ev_target, &est) == 0 && S_ISCHR(est.st_mode)) {
+            /* Guard against miscdev major=10 or any hardlinked/renamed alias to /dev/vi530x */
+            const uint64_t rdev_u = static_cast<uint64_t>(est.st_rdev);
+            const uint32_t dev_major =
+                static_cast<uint32_t>(((rdev_u >> 8u) & 0xFFFu) | ((rdev_u >> 32u) & ~0xFFFu));
+            struct stat vst{};
+            const bool matches_vi530x = (lstat("/dev/vi530x", &vst) == 0 && S_ISCHR(vst.st_mode) &&
+                                         vst.st_rdev == est.st_rdev);
+            if (dev_major != 10u && !matches_vi530x) {
+                int efd = open(ev_target, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+                if (efd >= 0) {
+                    struct dijun_input_absinfo absinfo{};
+                    if (ioctl(efd, DIJUN_EVIOCGABS_HAT0X, &absinfo) == 0) {
+                        evdev_ok = true;
+                        if (absinfo.value >= 20 && absinfo.value <= 4000) {
+                            dist_mm = static_cast<uint16_t>(absinfo.value);
+                            sys_ok = true;
+                        }
+                    }
+                    close(efd);
+                }
+            }
+        }
+    }
+
+    tof_node_present_ = (dev_ok || sys_ok || evdev_ok) ? 1u : 0u;
     tof_distance_mm_ = sys_ok ? dist_mm : 0u;
-    DiagLog("os4_tof_probe: vi530x present=%u dist_mm=%u probes=%u",
-            tof_node_present_, static_cast<unsigned>(tof_distance_mm_), tof_probe_count_);
+    tof_evdev_active_ = evdev_ok ? 1u : 0u;
+    DiagLog("os4_tof_probe: vi530x present=%u dist_mm=%u evdev=%u probes=%u (zero_miscdev_open=1)",
+            tof_node_present_, static_cast<unsigned>(tof_distance_mm_),
+            static_cast<unsigned>(tof_evdev_active_), tof_probe_count_);
+}
+
+bool Os4HalBridge::ParseFlickerHzText(
+    const char *buf,
+    uint8_t *out_hz,
+    uint32_t *out_cct_k,
+    uint64_t *out_ts_ms)
+{
+    if (out_hz) *out_hz = 0u;
+    if (out_cct_k) *out_cct_k = 0u;
+    if (out_ts_ms) *out_ts_ms = 0ULL;
+    if (!buf || !buf[0]) {
+        return false;
+    }
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p < '0' || *p > '9') {
+        return false;
+    }
+    char *endp = nullptr;
+    errno = 0;
+    long val = strtol(p, &endp, 10);
+    if (errno == ERANGE || endp == p || val < 0L || val > 10000L) {
+        return false;
+    }
+    if (*endp != '\0' && *endp != ' ' && *endp != '\t' && *endp != '\n' && *endp != '\r') {
+        return false;
+    }
+
+    uint8_t hz = 0u;
+    if ((val >= 45L && val <= 55L) || (val >= 95L && val <= 105L)) {
+        hz = 50u; /* 50Hz mains or 100Hz AC light ripple */
+    } else if ((val >= 56L && val <= 65L) || (val >= 114L && val <= 126L)) {
+        hz = 60u; /* 60Hz mains or 120Hz AC light ripple */
+    } else {
+        hz = 0u;
+    }
+
+    const char *q = endp;
+    while (*q == ' ' || *q == '\t') ++q;
+    if (*q >= '0' && *q <= '9') {
+        char *end_cct = nullptr;
+        errno = 0;
+        unsigned long cct = strtoul(q, &end_cct, 10);
+        if (errno == 0 && end_cct != q &&
+            (*end_cct == '\0' || *end_cct == ' ' || *end_cct == '\t' || *end_cct == '\n' || *end_cct == '\r')) {
+            if (cct >= 1000UL && cct <= 25000UL && out_cct_k) {
+                *out_cct_k = static_cast<uint32_t>(cct);
+            }
+            const char *r = end_cct;
+            while (*r == ' ' || *r == '\t') ++r;
+            if (*r >= '0' && *r <= '9') {
+                char *end_ts = nullptr;
+                errno = 0;
+                unsigned long long ts = strtoull(r, &end_ts, 10);
+                if (errno == 0 && end_ts != r &&
+                    (*end_ts == '\0' || *end_ts == ' ' || *end_ts == '\t' || *end_ts == '\n' || *end_ts == '\r')) {
+                    if (out_ts_ms) {
+                        *out_ts_ms = static_cast<uint64_t>(ts);
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_hz) *out_hz = hz;
+    return true;
 }
 
 void Os4HalBridge::ProbeSip2326FlickerLocked()
 {
     ++flicker_probe_count_;
     const char *env_sys = getenv("DIJUN_FLICKER_SYSFS_PATH");
-    const char *sys_cands[4] = {
-        (env_sys && env_sys[0]) ? env_sys : nullptr,
+    const char *sys_cands[3] = {
         "/data/vendor/dijun/flicker_hz",
         "/sys/class/sensors/sip2326_flicker/flicker_hz",
         "/sys/bus/i2c/devices/17-0059/flicker_hz",
     };
+    const char *active_cands[3]{};
+    size_t n_cands = 0u;
+    if (env_sys && env_sys[0]) {
+        active_cands[n_cands++] = env_sys;
+    } else {
+        for (size_t i = 0u; i < 3u; ++i) {
+            active_cands[n_cands++] = sys_cands[i];
+        }
+    }
+
+    uint64_t max_age_ms = 0ULL;
+    if (const char *env_age = getenv("DIJUN_FLICKER_MAX_AGE_MS"); env_age && env_age[0]) {
+        char *ae = nullptr;
+        errno = 0;
+        unsigned long long v = strtoull(env_age, &ae, 10);
+        if (errno == 0 && ae != env_age && v > 0ULL && v <= 3600000ULL) {
+            max_age_ms = static_cast<uint64_t>(v);
+        }
+    }
 
     bool found = false;
     uint8_t hz = 0u;
-    for (int i = 0; i < 4; ++i) {
-        if (!sys_cands[i]) continue;
-        int fd = open(sys_cands[i], O_RDONLY | O_CLOEXEC);
+    uint32_t cct_k = 0u;
+    uint64_t ts_ms = 0ULL;
+    for (size_t i = 0u; i < n_cands; ++i) {
+        struct stat fst{};
+        if (lstat(active_cands[i], &fst) != 0 || !S_ISREG(fst.st_mode)) continue;
+        int fd = open(active_cands[i], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
-        char buf[32]{};
-        ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+        struct stat ost{};
+        char buf[64]{};
+        ssize_t n = (fstat(fd, &ost) == 0 && S_ISREG(ost.st_mode))
+                        ? read(fd, buf, sizeof(buf) - 1u)
+                        : -1;
         close(fd);
         if (n > 0) {
             buf[n] = '\0';
-            char *endp = nullptr;
-            long val = strtol(buf, &endp, 10);
-            if (endp != buf) {
-                found = true;
-                if (val >= 45L && val <= 55L) {
-                    hz = 50u;
-                } else if (val >= 56L && val <= 65L) {
-                    hz = 60u;
-                } else {
-                    hz = 0u;
+            uint8_t parsed_hz = 0u;
+            uint32_t parsed_cct = 0u;
+            uint64_t parsed_ts = 0ULL;
+            if (ParseFlickerHzText(buf, &parsed_hz, &parsed_cct, &parsed_ts)) {
+                bool stale = false;
+                if (max_age_ms > 0ULL && parsed_ts > 0ULL) {
+                    uint64_t now_ms = 0ULL;
+                    if (parsed_ts >= 1000000000000ULL) {
+                        struct timespec rt{};
+                        if (clock_gettime(CLOCK_REALTIME, &rt) == 0 && rt.tv_sec > 0) {
+                            now_ms = static_cast<uint64_t>(rt.tv_sec) * 1000ULL +
+                                     static_cast<uint64_t>(rt.tv_nsec / 1000000L);
+                        }
+                    } else {
+                        now_ms = bridge_monotonic_ms();
+                    }
+                    if (now_ms > parsed_ts && (now_ms - parsed_ts) > max_age_ms) {
+                        stale = true;
+                    }
                 }
+                found = true;
+                hz = stale ? 0u : parsed_hz;
+                cct_k = stale ? 0u : parsed_cct;
+                ts_ms = parsed_ts;
                 break;
             }
         }
@@ -4042,13 +5247,15 @@ void Os4HalBridge::ProbeSip2326FlickerLocked()
 
     flicker_node_present_ = found ? 1u : 0u;
     flicker_detected_hz_ = hz;
+    flicker_cct_kelvin_ = cct_k;
     if (!antibanding_mode_set_) {
         last_antibanding_mode_ = (hz == 50u) ? 1u : ((hz == 60u) ? 2u : 3u);
     } else {
         last_antibanding_mode_ = (antibanding_mode_ <= 3u) ? antibanding_mode_ : 3u;
     }
-    DiagLog("os4_flicker_probe: sip2326 present=%u hz=%u antibanding=%u manual=%u probes=%u",
+    DiagLog("os4_flicker_probe: sip2326 present=%u hz=%u cct=%u ts_ms=%llu antibanding=%u manual=%u probes=%u",
             flicker_node_present_, static_cast<unsigned>(flicker_detected_hz_),
+            cct_k, static_cast<unsigned long long>(ts_ms),
             static_cast<unsigned>(last_antibanding_mode_), static_cast<unsigned>(antibanding_mode_set_),
             flicker_probe_count_);
 }
@@ -4153,6 +5360,13 @@ void Os4HalBridge::RefreshPeripheralTelemetry()
     pthread_mutex_unlock(&hw_lock_);
 }
 
+void Os4HalBridge::RefreshTofTelemetry()
+{
+    pthread_mutex_lock(&hw_lock_);
+    ProbeVi530xTofLocked();
+    pthread_mutex_unlock(&hw_lock_);
+}
+
 int Os4HalBridge::EvaluateAiAwbGuard(uint32_t *out_gate)
 {
     pthread_mutex_lock(&hw_lock_);
@@ -4167,15 +5381,16 @@ void Os4HalBridge::ComputeParallaxAndIszLocked(uint32_t rel_z100)
     isz_active_mode_ = DIJUN_CAM_ISZ_NONE;
     memset(isz_crop_rect_50mp_, 0, sizeof(isz_crop_rect_50mp_));
 
-    /* True In-Sensor Zoom (ISZ 1:1 50MP 8192x6144 Center Readout):
-     *   - ovx9100 (sensor 0, 50MP): rel_z100 >= 200 (2.0x..4.99x) -> 4096x3072 1:1 crop
-     *   - imx858  (sensor 3, 50MP 5x): rel_z100 >= 200 (10.0x..30.0x) -> 4096x3072 1:1 crop
+    /* / MOD05 True In-Sensor Zoom (ISZ 1:1 50MP 8192x6144 Center Readout):
+     *   - ovx9100 (sensor 0, 50MP): rel_z100 >= 200 (2.0x..120.0x incl. tele fallback) -> 4096x3072 1:1 crop
+     *   - imx858  (sensor 3, 50MP 5x): rel_z100 >= 200 (10.0x..120.0x, rel 2.0x..24.0x) -> 4096x3072 1:1 crop
      * Matches OS4 RCamControlSettings: iszThresholdZoomRange=2.0:19.9999:10.0:120, iszCameraRole=0x6 */
     if ((route_sid == 0u || route_sid == 3u) && rel_z100 >= 200u) {
         isz_active_mode_ = (route_sid == 0u) ? DIJUN_CAM_ISZ_2X_OVX9100 : DIJUN_CAM_ISZ_10X_IMX858;
-        const uint32_t sub_z100 = (rel_z100 * 100u) / 200u; /* 100 at exact 2x / 10x -> full 4096x3072 */
-        uint32_t cw = ((4096u * 100u) / (sub_z100 >= 100u ? sub_z100 : 100u)) & ~1u;
-        uint32_t ch = ((3072u * 100u) / (sub_z100 >= 100u ? sub_z100 : 100u)) & ~1u;
+        const uint64_t sub_z100 = (static_cast<uint64_t>(rel_z100) * 100ULL) / 200ULL;
+        const uint64_t div_z = (sub_z100 >= 100ULL) ? sub_z100 : 100ULL;
+        uint32_t cw = static_cast<uint32_t>((4096ULL * 100ULL) / div_z) & ~1u;
+        uint32_t ch = static_cast<uint32_t>((3072ULL * 100ULL) / div_z) & ~1u;
         if (cw < 256u) cw = 256u;
         if (ch < 192u) ch = 192u;
         isz_crop_rect_50mp_[0] = ((8192u - cw) >> 1u) & ~1u;
@@ -4208,9 +5423,13 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
     int32_t fmin = (target_fps_min_ > 0) ? target_fps_min_ : 15;
     int32_t fmax = (target_fps_max_ >= fmin) ? target_fps_max_ : 30;
     const bool is_front_sensor = (hw_sensor_id_ == 1u || hw_sensor_id_ == 5u);
-    if (is_front_sensor && fmax > 60) {
-        fmax = 60;
-        fmin = (fmin > 60) ? 30 : fmin;
+    const bool front_slowmo_120_ok =
+        is_front_sensor && (operation_mode_ == 6u /* SLOW_MOTION */) &&
+        (hw_width_ <= 1920u && hw_height_ <= 1080u);
+    const int32_t front_fps_cap = front_slowmo_120_ok ? 120 : 60;
+    if (is_front_sensor && fmax > front_fps_cap) {
+        fmax = front_fps_cap;
+        fmin = (fmin > front_fps_cap) ? (front_slowmo_120_ok ? 120 : 30) : fmin;
     }
 
     uint8_t intent = (capture_intent_ >= 1u && capture_intent_ <= 6u) ? capture_intent_ : 1u;
@@ -4222,11 +5441,16 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
     int64_t frame_dur_ns = 33333333LL;
     int64_t max_exp_ns = 33333333LL;
 
-    /* Post-Rear 8K locked to [24,24]/[30,30]; Rear & Front OV32B 4K60/1080p60
-     * locked to [60,60] (16.66ms) with 256B DMA stride fix! */
+    /* MOD05: Rear 8K locked to [24,24]/[30,30]; Rear & Front OV32B 4K60/1080p60 locked to
+     * [60,60] (16.66ms); Front OV32B SLOW-MO <=1080p unlocked to [120,120] (8.33ms)! */
     if (intent == 3u) {
         if (is_front_sensor) {
-            if (fmax >= 50) {
+            if (front_slowmo_120_ok && fmax >= 100) {
+                fmin = 120;
+                fmax = 120;
+                frame_dur_ns = 8333333LL;
+                max_exp_ns = 8333333LL;
+            } else if (fmax >= 50) {
                 fmin = 60;
                 fmax = 60;
                 frame_dur_ns = 16666666LL;
@@ -4249,7 +5473,7 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
                 frame_dur_ns = 33333333LL;
                 max_exp_ns = 33333333LL;
             }
-        } else if (fmax >= 100) {
+        } else if (operation_mode_ == 6u && hw_width_ <= 1920u && hw_height_ <= 1080u && fmax >= 100) {
             if (fmax > 240) {
                 fmax = 240;
             }
@@ -4285,6 +5509,13 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
         frame_dur_ns = 33333333LL;
         max_exp_ns = 16666666LL;
     } else {
+        /* Non-video modes (PHOTO/PORTRAIT/PRO_PHOTO/HIGH_RES/MACRO) must never inherit stale HFR >60fps */
+        if (fmax > 60) {
+            fmax = 30;
+            if (fmin > 15) fmin = 15;
+        } else if (fmin > fmax) {
+            fmin = (fmax >= 15) ? 15 : fmax;
+        }
         frame_dur_ns = (fmax >= 50) ? 16666666LL : 33333333LL;
         max_exp_ns = (fmin > 0) ? (1000000000LL / static_cast<int64_t>(fmin)) : 66666666LL;
     }
@@ -4364,14 +5595,22 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
         ((sensor_has_ois || is_front_sensor) && (hw_video_stab_mode_ != 0u || (intent == 3u && force_mode_ois))) ? 1u : 0u;
     ois_active_mode_ = eff_ois;
     if (eff_ois != 0u) {
-        ois_gyro_sync_ts_ns_ = bridge_monotonic_ns();
+        AcquireOisChannelLocked();
+        SyncOisGyroSampleLocked();
+        if (ois_gyro_sync_ts_ns_ == 0ULL) {
+            ois_gyro_sync_ts_ns_ = bridge_monotonic_ns();
+        }
         ++ois_telemetry_updates_;
+    } else {
+        ReleaseOisChannelLocked();
     }
     const uint8_t resolved_antibanding = antibanding_mode_set_
         ? ((antibanding_mode_ <= 3u) ? antibanding_mode_ : 3u)
         : ((flicker_detected_hz_ == 50u) ? 1u : ((flicker_detected_hz_ == 60u) ? 2u : 3u));
     last_antibanding_mode_ = resolved_antibanding;
-    uint32_t rel_z100 = (hw_zoom_ratio_x100_ >= 100u && hw_zoom_ratio_x100_ <= 3000u) ? hw_zoom_ratio_x100_ : 100u;
+    uint32_t rel_z100 = hw_zoom_ratio_x100_;
+    if (rel_z100 < 100u) rel_z100 = 100u;
+    if (rel_z100 > 12000u) rel_z100 = 12000u; /* Smooth clamp (never snap back to 1.0x on tele->wide fallback!) */
     ComputeParallaxAndIszLocked(rel_z100);
     const float hal_zoom = static_cast<float>(rel_z100) / 100.0f;
 
@@ -4444,10 +5683,12 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
         (void)u8_fn(meta_ptr, 0x00100000u, &shading_hq, 1u); /* ANDROID_SHADING_MODE_HIGH_QUALITY */
         (void)u8_fn(meta_ptr, 0x00110000u, &off_0, 1u);
         (void)u8_fn(meta_ptr, 0x00120003u, &tonemap_mode, 1u); /* ANDROID_TONEMAP_MODE */
-        if (isz_active_mode_ != DIJUN_CAM_ISZ_NONE) {
-            const uint8_t px_mode_max_res = 1u; /* ANDROID_SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION (50MP ISZ) */
-            (void)u8_fn(meta_ptr, 0x000E001Fu, &px_mode_max_res, 1u);
-        }
+        const bool need_max_res_mode =
+            (isz_active_mode_ != DIJUN_CAM_ISZ_NONE) ||
+            (!is_front_sensor && (hw_width_ > 4096u || hw_height_ > 3072u));
+        const uint8_t px_mode = need_max_res_mode ? 1u : 0u;
+        /* ANDROID_SENSOR_PIXEL_MODE (1=MAXIMUM_RESOLUTION 50MP ISZ/PRO-MAXRAW, 0=DEFAULT) */
+        (void)u8_fn(meta_ptr, 0x000E001Fu, &px_mode, 1u);
     }
     const uint32_t hal_crop_z100 = is_front_sensor ? 100u : rel_z100;
     if (f32_fn) {
@@ -4481,7 +5722,7 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
         if (ev_comp < -12) ev_comp = -12;
         if (ev_comp > 12) ev_comp = 12;
         const int32_t fps_range[2] = {fmin, fmax};
-        const int32_t active_w = is_front_sensor ? 3264 : 4096;
+        const int32_t active_w = is_front_sensor ? 3264 : ((hw_sensor_id_ == 2u) ? 4080 : 4096);
         const int32_t active_h = is_front_sensor ? 2448 : 3072;
         int32_t cw = static_cast<int32_t>((static_cast<uint32_t>(active_w) * 100u) / hal_crop_z100) & ~1;
         int32_t ch = static_cast<int32_t>((static_cast<uint32_t>(active_h) * 100u) / hal_crop_z100) & ~1;
@@ -4528,13 +5769,20 @@ void Os4HalBridge::ApplyFpsToMetadataLocked()
     int32_t fmin = (target_fps_min_ > 0) ? target_fps_min_ : 15;
     int32_t fmax = (target_fps_max_ >= fmin) ? target_fps_max_ : 30;
     const bool is_front_sensor = (hw_sensor_id_ == 1u || hw_sensor_id_ == 5u);
-    if (is_front_sensor && fmax > 60) {
-        fmax = 60;
-        fmin = (fmin > 60) ? 30 : fmin;
+    const bool front_slowmo_120_ok =
+        is_front_sensor && (operation_mode_ == 6u /* SLOW_MOTION */) &&
+        (hw_width_ <= 1920u && hw_height_ <= 1080u);
+    const int32_t front_fps_cap = front_slowmo_120_ok ? 120 : 60;
+    if (is_front_sensor && fmax > front_fps_cap) {
+        fmax = front_fps_cap;
+        fmin = (fmin > front_fps_cap) ? (front_slowmo_120_ok ? 120 : 30) : fmin;
     }
     if (capture_intent_ == 3u) {
         if (is_front_sensor) {
-            if (fmax >= 50) {
+            if (front_slowmo_120_ok && fmax >= 100) {
+                fmin = 120;
+                fmax = 120;
+            } else if (fmax >= 50) {
                 fmin = 60;
                 fmax = 60;
             } else {
@@ -4549,15 +5797,31 @@ void Os4HalBridge::ApplyFpsToMetadataLocked()
                 fmin = 30;
                 fmax = 30;
             }
+        } else if (operation_mode_ == 6u && hw_width_ <= 1920u && hw_height_ <= 1080u && fmax >= 100) {
+            if (fmax > 240) {
+                fmax = 240;
+            }
+            fmin = fmax;
         } else if (fmax >= 50) {
-            fmin = (fmax >= 100) ? fmax : 60;
-            fmax = fmin;
+            fmin = 60;
+            fmax = 60;
         } else if (fmax == 24 || (operation_mode_ == 24u && fmax <= 25)) {
             fmin = 24;
             fmax = 24;
         } else {
             fmin = 30;
             fmax = 30;
+        }
+    } else if (operation_mode_ == 4u /* NIGHT */ || operation_mode_ == 17u /* LIGHT_PAINTING */ ||
+               operation_mode_ == 16u /* QUICK_SHOT_PHOTO */) {
+        if (fmin > 15) fmin = 15;
+        if (fmax > 30) fmax = 30;
+    } else {
+        if (fmax > 60) {
+            fmax = 30;
+            if (fmin > 15) fmin = 15;
+        } else if (fmin > fmax) {
+            fmin = (fmax >= 15) ? 15 : fmax;
         }
     }
     /* Never mutate target_fps_min_/target_fps_max_ with stale hw_sensor_id_ clamps before ConfigureStream */
@@ -4570,7 +5834,9 @@ void Os4HalBridge::ApplyFpsToMetadataLocked()
 void Os4HalBridge::UpdateZoomAndOis(uint32_t rel_zoom_x100, uint8_t video_stab_mode, bool ois_enable)
 {
     pthread_mutex_lock(&hw_lock_);
-    uint32_t z = (rel_zoom_x100 >= 100u && rel_zoom_x100 <= 3000u) ? rel_zoom_x100 : 100u;
+    uint32_t z = rel_zoom_x100;
+    if (z < 100u) z = 100u;
+    if (z > 12000u) z = 12000u; /* Smooth clamp to 120.0x (never snap back to 1.0x) */
     hw_zoom_ratio_x100_ = z;
     hw_video_stab_mode_ = (video_stab_mode <= 4u) ? video_stab_mode : 0u;
     hw_ois_enable_ = ois_enable ? 1u : 0u;
@@ -4626,6 +5892,7 @@ void Os4HalBridge::Update3ASettings(const struct dijun_cam_settings &s)
     aiawb_policy_ = s.aiawb_policy;
     sat_enable_hint_ = s.sat_enable_hint;
     hdr_vivid_enable_ = s.hdr_vivid_enable ? 1u : 0u;
+    ProbeVi530xTofLocked();
     ProbeSip2326FlickerLocked();
     ProbeAndUpdateOisTelemetryLocked();
 
@@ -5284,10 +6551,12 @@ int Os4HalBridge::CopySlotToNv12(
     uint32_t roi_h = base_h;
     const bool apply_zoom = (zoom_ratio_x100 > 100u && base_w >= 16u && base_h >= 16u);
     if (apply_zoom) {
-        roi_w = ((base_w * 100u) / zoom_ratio_x100) & ~1u;
-        roi_h = ((base_h * 100u) / zoom_ratio_x100) & ~1u;
+        roi_w = static_cast<uint32_t>((static_cast<uint64_t>(base_w) * 100ULL) / zoom_ratio_x100) & ~1u;
+        roi_h = static_cast<uint32_t>((static_cast<uint64_t>(base_h) * 100ULL) / zoom_ratio_x100) & ~1u;
         if (roi_w < 8u) roi_w = 8u;
         if (roi_h < 8u) roi_h = 8u;
+        if (roi_w > s_w) roi_w = s_w & ~1u;
+        if (roi_h > s_h) roi_h = s_h & ~1u;
     }
     int32_t base_rx = static_cast<int32_t>((s_w - roi_w) >> 1) + (parallax_dx & ~1);
     int32_t base_ry = static_cast<int32_t>((s_h - roi_h) >> 1) + (parallax_dy & ~1);
@@ -5350,25 +6619,27 @@ int Os4HalBridge::CopySlotToNv12(
         uint32_t *x_idx1 = x_idx0 + req_w;
         const uint32_t max_sx = (roi_x + roi_w > 0u) ? (roi_x + roi_w - 1u) : 0u;
         const uint32_t max_sy = (roi_y + roi_h > 0u) ? (roi_y + roi_h - 1u) : 0u;
+        /* Q16 fixed-point coordinates prevent step truncation to 0 at 120.0x digital zoom
+         * (e.g. 16x12 ROI upscaled to 4096x3072 warm-preview still or 8x8 -> 1920x1080). */
         const uint64_t x_scale = (req_w > 1u && roi_w > 1u)
-            ? ((static_cast<uint64_t>(roi_w - 1u) << 8) / static_cast<uint64_t>(req_w - 1u))
+            ? ((static_cast<uint64_t>(roi_w - 1u) << 16) / static_cast<uint64_t>(req_w - 1u))
             : 0ULL;
         const uint64_t y_scale = (dst_h > 1u && roi_h > 1u)
-            ? ((static_cast<uint64_t>(roi_h - 1u) << 8) / static_cast<uint64_t>(dst_h - 1u))
+            ? ((static_cast<uint64_t>(roi_h - 1u) << 16) / static_cast<uint64_t>(dst_h - 1u))
             : 0ULL;
         for (uint32_t x = 0; x < req_w; ++x) {
             const uint64_t fp = static_cast<uint64_t>(x) * x_scale;
-            const uint32_t i0 = roi_x + static_cast<uint32_t>(fp >> 8);
+            const uint32_t i0 = roi_x + static_cast<uint32_t>(fp >> 16);
             const uint32_t i1 = (i0 < max_sx) ? (i0 + 1u) : max_sx;
             x_idx0[x] = (i0 <= max_sx) ? i0 : max_sx;
             x_idx1[x] = i1;
-            x_frac[x] = static_cast<uint8_t>(fp & 0xFFu);
+            x_frac[x] = static_cast<uint8_t>((fp >> 8) & 0xFFu);
         }
         for (uint32_t y = 0; y < dst_h; ++y) {
             const uint64_t fpy = static_cast<uint64_t>(y) * y_scale;
-            const uint32_t sy0 = roi_y + static_cast<uint32_t>(fpy >> 8);
+            const uint32_t sy0 = roi_y + static_cast<uint32_t>(fpy >> 16);
             const uint32_t sy1 = (sy0 < max_sy) ? (sy0 + 1u) : max_sy;
-            const uint32_t wy1 = static_cast<uint32_t>(fpy & 0xFFu);
+            const uint32_t wy1 = static_cast<uint32_t>((fpy >> 8) & 0xFFu);
             const uint32_t wy0 = 256u - wy1;
             const size_t off0 = static_cast<size_t>((sy0 <= max_sy) ? sy0 : max_sy) * s_stride;
             const size_t off1 = static_cast<size_t>(sy1) * s_stride;
@@ -5396,26 +6667,26 @@ int Os4HalBridge::CopySlotToNv12(
             const uint32_t max_upx = roi_uv_pairs - 1u;
             const uint32_t max_uvy = roi_uv_y + roi_uv_h - 1u;
             const uint64_t ux_scale = (d_uv_pairs > 1u && roi_uv_pairs > 1u)
-                ? ((static_cast<uint64_t>(roi_uv_pairs - 1u) << 8) / static_cast<uint64_t>(d_uv_pairs - 1u))
+                ? ((static_cast<uint64_t>(roi_uv_pairs - 1u) << 16) / static_cast<uint64_t>(d_uv_pairs - 1u))
                 : 0ULL;
             const uint64_t uy_scale = (dst_uv_h > 1u && roi_uv_h > 1u)
-                ? ((static_cast<uint64_t>(roi_uv_h - 1u) << 8) / static_cast<uint64_t>(dst_uv_h - 1u))
+                ? ((static_cast<uint64_t>(roi_uv_h - 1u) << 16) / static_cast<uint64_t>(dst_uv_h - 1u))
                 : 0ULL;
             for (uint32_t px = 0; px < d_uv_pairs; ++px) {
                 const uint64_t fp = static_cast<uint64_t>(px) * ux_scale;
-                const uint32_t p0 = static_cast<uint32_t>(fp >> 8);
+                const uint32_t p0 = static_cast<uint32_t>(fp >> 16);
                 const uint32_t c0 = (p0 <= max_upx) ? p0 : max_upx;
                 const uint32_t c1 = (c0 < max_upx) ? (c0 + 1u) : max_upx;
                 x_idx0[px] = roi_uv_x + c0 * 2u;
                 x_idx1[px] = roi_uv_x + c1 * 2u;
-                x_frac[px] = static_cast<uint8_t>(fp & 0xFFu);
+                x_frac[px] = static_cast<uint8_t>((fp >> 8) & 0xFFu);
             }
             for (uint32_t y = 0; y < dst_uv_h; ++y) {
                 const uint64_t fpy = static_cast<uint64_t>(y) * uy_scale;
-                const uint32_t sy0 = roi_uv_y + static_cast<uint32_t>(fpy >> 8);
+                const uint32_t sy0 = roi_uv_y + static_cast<uint32_t>(fpy >> 16);
                 const uint32_t cy0 = (sy0 <= max_uvy) ? sy0 : max_uvy;
                 const uint32_t cy1 = (cy0 < max_uvy) ? (cy0 + 1u) : max_uvy;
-                const uint32_t wy1 = static_cast<uint32_t>(fpy & 0xFFu);
+                const uint32_t wy1 = static_cast<uint32_t>((fpy >> 8) & 0xFFu);
                 const uint32_t wy0 = 256u - wy1;
                 const size_t off0 = src_uv_base + static_cast<size_t>(cy0) * s_uv_stride;
                 const size_t off1 = src_uv_base + static_cast<size_t>(cy1) * s_uv_stride;
@@ -5629,10 +6900,12 @@ int Os4HalBridge::CopySlotToP010(
     uint32_t roi_w = base_w;
     uint32_t roi_h = base_h;
     if (zoom_ratio_x100 > 100u && base_w >= 16u && base_h >= 16u) {
-        roi_w = ((base_w * 100u) / zoom_ratio_x100) & ~1u;
-        roi_h = ((base_h * 100u) / zoom_ratio_x100) & ~1u;
+        roi_w = static_cast<uint32_t>((static_cast<uint64_t>(base_w) * 100ULL) / zoom_ratio_x100) & ~1u;
+        roi_h = static_cast<uint32_t>((static_cast<uint64_t>(base_h) * 100ULL) / zoom_ratio_x100) & ~1u;
         if (roi_w < 8u) roi_w = 8u;
         if (roi_h < 8u) roi_h = 8u;
+        if (roi_w > s_w) roi_w = s_w & ~1u;
+        if (roi_h > s_h) roi_h = s_h & ~1u;
     }
     int32_t base_rx = static_cast<int32_t>((s_w - roi_w) >> 1) + (parallax_dx & ~1);
     int32_t base_ry = static_cast<int32_t>((s_h - roi_h) >> 1) + (parallax_dy & ~1);
@@ -5715,7 +6988,8 @@ int Os4HalBridge::SubmitPipelineRequestsLocked(uint32_t target_depth)
     void **svt = *reinterpret_cast<void ***>(session_ptr_);
     if (!svt || !svt[4]) return -ENOSYS;
 
-    if (target_depth < 3u) target_depth = 3u;
+    const uint32_t min_depth = (hw_override_fmt_ == HAL_FMT_RAW16) ? 1u : 3u;
+    if (target_depth < min_depth) target_depth = min_depth;
     if (target_depth > kMaxHwBuffers) target_depth = kMaxHwBuffers;
 
     size_t chosen_slots[kMaxHwBuffers]{};
@@ -6073,7 +7347,7 @@ int Os4HalBridge::AttemptStreamRecoveryLocked(
         }
     }
 
-    long rec_wait_ms = 750L;
+    long rec_wait_ms = 320L;
     const char *env_rw = getenv("DIJUN_CAM_RECOVER_WAIT_MS");
     if (env_rw && env_rw[0]) {
         long v = strtol(env_rw, nullptr, 10);
@@ -6170,6 +7444,9 @@ int Os4HalBridge::AttemptStreamRecoveryLocked(
     ++hw_frames_delivered_;
     ++stream_frames_delivered_;
     hw_stream_got_frame_ = true;
+    if (ois_active_mode_ != 0u && ois_dev_fd_ >= 0) {
+        SyncOisGyroSampleLocked();
+    }
     hw_stream_broken_ = false;
     last_frame_source_ = 1u;
     SetDiagStageLocked("hw_frame_recovered", 0);
@@ -6207,7 +7484,7 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
         }
     }
 
-    long first_wait_ms = 800L;
+    long first_wait_ms = 380L;
     const char *env_fto = getenv("DIJUN_CAM_FIRST_FRAME_TIMEOUT_MS");
     if (env_fto && env_fto[0]) {
         long v = strtol(env_fto, nullptr, 10);
@@ -6215,7 +7492,7 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
             first_wait_ms = v;
         }
     }
-    long steady_wait_ms = 450L;
+    long steady_wait_ms = 250L;
     const char *env_sto = getenv("DIJUN_CAM_STEADY_FRAME_TIMEOUT_MS");
     if (env_sto && env_sto[0]) {
         long v = strtol(env_sto, nullptr, 10);
@@ -6233,6 +7510,7 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
         deadline.tv_nsec -= 1000000000L;
     }
 
+    bool aborted_by_client_cmd = false;
     pthread_mutex_lock(&cb_lock_);
     while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_) {
         /* If an ERROR_REQUEST(2) freed in-flight capacity while waiting, top up outside cb_lock_ */
@@ -6244,15 +7522,54 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
                 break;
             }
         }
-        int tw = pthread_cond_timedwait(&cb_cond_, &cb_lock_, &deadline);
-        if (tw == ETIMEDOUT) {
+        struct timespec now_ts{};
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        if (now_ts.tv_sec > deadline.tv_sec ||
+            (now_ts.tv_sec == deadline.tv_sec && now_ts.tv_nsec >= deadline.tv_nsec)) {
             break;
+        }
+        struct timespec step_dl = now_ts;
+        step_dl.tv_nsec += 8000000L; /* 8 ms slice */
+        if (step_dl.tv_nsec >= 1000000000L) {
+            step_dl.tv_sec += 1;
+            step_dl.tv_nsec -= 1000000000L;
+        }
+        if (step_dl.tv_sec > deadline.tv_sec ||
+            (step_dl.tv_sec == deadline.tv_sec && step_dl.tv_nsec > deadline.tv_nsec)) {
+            step_dl = deadline;
+        }
+        int tw = pthread_cond_timedwait(&cb_cond_, &cb_lock_, &step_dl);
+        if (tw == ETIMEDOUT) {
+            const int cfd = __atomic_load_n(&active_client_fd_, __ATOMIC_ACQUIRE);
+            if (cfd >= 0) {
+                struct pollfd pfd{};
+                pfd.fd = cfd;
+                pfd.events = POLLIN | POLLHUP | POLLERR;
+                if (poll(&pfd, 1, 0) > 0) {
+                    if ((pfd.revents & (POLLHUP | POLLERR)) != 0) {
+                        aborted_by_client_cmd = true;
+                        break;
+                    }
+                    if ((pfd.revents & POLLIN) != 0) {
+                        struct dijun_sc_hdr40 peek_hdr{};
+                        ssize_t pk = recv(cfd, &peek_hdr, sizeof(peek_hdr), MSG_PEEK | MSG_DONTWAIT);
+                        if (pk >= static_cast<ssize_t>(sizeof(peek_hdr)) &&
+                            (peek_hdr.opcode == DIJUN_CAM_OP_RELEASE_SESSION ||
+                             peek_hdr.opcode == DIJUN_CAM_OP_STOP_STREAM ||
+                             peek_hdr.opcode == DIJUN_CAM_OP_ACQUIRE_SESSION)) {
+                            aborted_by_client_cmd = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     size_t ready_idx = kMaxHwBuffers;
     uint32_t fnum = 0u;
     int32_t n_err = last_notify_err_;
-    if (ready_count_ > 0u) {
+    const bool stopped_early = hw_stopping_ || aborted_by_client_cmd;
+    if (ready_count_ > 0u && !stopped_early) {
         ready_idx = ready_ring_[ready_head_];
         ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
         --ready_count_;
@@ -6264,55 +7581,148 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
     }
     pthread_mutex_unlock(&cb_lock_);
 
+    if (stopped_early) {
+        return -ECANCELED;
+    }
+
     if (ready_idx >= kMaxHwBuffers) {
         const int32_t err = n_err ? n_err : -ETIMEDOUT;
         const bool was_first = !hw_stream_got_frame_;
         const uint32_t cur_sid = hw_sensor_id_;
         const uint32_t prev_hw_w = hw_width_;
         const uint32_t prev_hw_h = hw_height_;
+        const int32_t prev_hal_op = active_hal_op_mode_;
         SetDiagStageLocked("wait_capture_result", err);
-        DiagLog("os4_callback: timeout/error=%d sensor=%u got_frame=%d hw=%ux%u",
-                err, cur_sid, was_first ? 0 : 1, prev_hw_w, prev_hw_h);
+        DiagLog("os4_callback: timeout/error=%d sensor=%u got_frame=%d hw=%ux%u op=0x%x",
+                err, cur_sid, was_first ? 0 : 1, prev_hw_w, prev_hw_h, static_cast<unsigned>(prev_hal_op));
         if (was_first) {
             /* W37-P1-1a: 首帧超时立即调用 StopStreamLocked() 释放僵死 OS4 会话，
              * 彻底阻断僵死会话悬挂 ~28.8s 触发 libedr.so EdrEventMpctlThread SIGABRT。 */
             StopStreamLocked();
-            if (cur_sid == 1u && (prev_hw_w != 1920u || prev_hw_h != 1080u || target_fps_max_ > 30)) {
-                target_fps_min_ = 15;
-                target_fps_max_ = 30;
-                DiagLog("os4_front_safe_retry: cam=1 retry safe 1920x1080@[15,30] after %ux%u err=%d",
-                        prev_hw_w, prev_hw_h, err);
-                if (ConfigureStreamLocked(1u, 1920u, 1080u) == 0 && session_ptr_ &&
-                    SubmitPipelineRequestsLocked(kTargetPipelineDepth) == 0) {
-                    struct timespec r_dl{};
-                    clock_gettime(CLOCK_MONOTONIC, &r_dl);
-                    r_dl.tv_nsec += (first_wait_ms % 1000L) * 1000000L;
-                    r_dl.tv_sec += first_wait_ms / 1000L;
-                    if (r_dl.tv_nsec >= 1000000000L) {
-                        r_dl.tv_sec += 1;
-                        r_dl.tv_nsec -= 1000000000L;
+            if (cur_sid == 1u || cur_sid == 5u) {
+                /* MOD05 3-step self-healing ladder for Front OV32B (-110 / vendor opMode 0-FPS stall):
+                 *   Step 1: If configured with 0x8004/0x800D, retry SAME res & fps with opMode=0
+                 *   Step 2: If 3840x2160 video timed out, retry OV32B native 3264x1836 keeping target fps (60fps!)
+                 *   Step 3: Last-resort safe 1920x1080@[15,30] hang protection */
+                struct RetryStep {
+                    uint32_t rw;
+                    uint32_t rh;
+                    bool force_normal_op;
+                    bool drop_to_30;
+                    const char *tag;
+                } steps[3]{};
+                size_t n_steps = 0u;
+                if (prev_hal_op != 0) {
+                    steps[n_steps++] = {prev_hw_w, prev_hw_h, true, false, "op0_same_res"};
+                }
+                if ((capture_intent_ == 3u || operation_mode_ == 2u) &&
+                    prev_hw_w == 3840u && prev_hw_h == 2160u) {
+                    steps[n_steps++] = {3264u, 1836u, true, false, "ov32b_native_3264x1836"};
+                }
+                if (prev_hw_w != 1920u || prev_hw_h != 1080u || target_fps_max_ > 30) {
+                    steps[n_steps++] = {1920u, 1080u, true, true, "safe_1080p30"};
+                }
+                for (size_t si = 0u; si < n_steps; ++si) {
+                    if (steps[si].force_normal_op) {
+                        front_video_op_fallback_ = 1u;
                     }
-                    pthread_mutex_lock(&cb_lock_);
-                    while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_) {
-                        if (pthread_cond_timedwait(&cb_cond_, &cb_lock_, &r_dl) == ETIMEDOUT) {
+                    if (steps[si].drop_to_30) {
+                        target_fps_min_ = 15;
+                        target_fps_max_ = 30;
+                    }
+                    DiagLog("os4_front_safe_retry: cam=1 step=%s retry %ux%u@[%d,%d] after %ux%u op=0x%x err=%d",
+                            steps[si].tag, steps[si].rw, steps[si].rh, target_fps_min_, target_fps_max_,
+                            prev_hw_w, prev_hw_h, static_cast<unsigned>(prev_hal_op), err);
+                    if (ConfigureStreamLocked(1u, steps[si].rw, steps[si].rh) == 0 && session_ptr_ &&
+                        SubmitPipelineRequestsLocked(kTargetPipelineDepth) == 0) {
+                        struct timespec r_dl{};
+                        clock_gettime(CLOCK_MONOTONIC, &r_dl);
+                        r_dl.tv_nsec += (first_wait_ms % 1000L) * 1000000L;
+                        r_dl.tv_sec += first_wait_ms / 1000L;
+                        if (r_dl.tv_nsec >= 1000000000L) {
+                            r_dl.tv_sec += 1;
+                            r_dl.tv_nsec -= 1000000000L;
+                        }
+                        pthread_mutex_lock(&cb_lock_);
+                        while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_) {
+                            if (pthread_cond_timedwait(&cb_cond_, &cb_lock_, &r_dl) == ETIMEDOUT) {
+                                break;
+                            }
+                        }
+                        if (ready_count_ > 0u) {
+                            ready_idx = ready_ring_[ready_head_];
+                            ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
+                            --ready_count_;
+                            if (ready_idx < kMaxHwBuffers) {
+                                hw_slots_[ready_idx].queued_ready = false;
+                                hw_slots_[ready_idx].reading = true;
+                                fnum = hw_slots_[ready_idx].done_frame_num;
+                            }
+                        }
+                        pthread_mutex_unlock(&cb_lock_);
+                        if (ready_idx < kMaxHwBuffers) {
+                            goto have_ready_hw_slot;
+                        }
+                        StopStreamLocked();
+                    }
+                }
+            } else if (operation_mode_ == 6u &&
+                       (prev_hal_op == 0x800D || prev_hal_op == 0x8004) &&
+                       rear_slowmo_op_fallback_ < 2u) {
+                /* MOD05-CLOSURE 2-step self-healing ladder for Rear SLOW-MO vendor opMode 0-FPS stall:
+                 *   0x800D stalled -> retry SAME res & fps with 0x8004 (fallback=1)
+                 *   0x8004 stalled -> retry SAME res & fps with opMode=0 (fallback=2)
+                 * Prevents infinite 0x800D hang on cam=0 and avoids prematurely blacklisting cam=2/3. */
+                const uint8_t start_fb = (prev_hal_op == 0x800D) ? 1u : 2u;
+                for (uint8_t fb = start_fb; fb <= 2u && !hw_stopping_; ++fb) {
+                    rear_slowmo_op_fallback_ = fb;
+                    DiagLog("os4_rear_slowmo_safe_retry: cam=%u fb=%u retry %ux%u@[%d,%d] after op=0x%x err=%d",
+                            cur_sid, static_cast<unsigned>(fb), prev_hw_w, prev_hw_h,
+                            target_fps_min_, target_fps_max_, static_cast<unsigned>(prev_hal_op), err);
+                    if (ConfigureStreamLocked(cur_sid, prev_hw_w, prev_hw_h) == 0 && session_ptr_) {
+                        const int32_t tried_op = active_hal_op_mode_;
+                        if (SubmitPipelineRequestsLocked(kTargetPipelineDepth) == 0) {
+                            struct timespec r_dl{};
+                            clock_gettime(CLOCK_MONOTONIC, &r_dl);
+                            r_dl.tv_nsec += (first_wait_ms % 1000L) * 1000000L;
+                            r_dl.tv_sec += first_wait_ms / 1000L;
+                            if (r_dl.tv_nsec >= 1000000000L) {
+                                r_dl.tv_sec += 1;
+                                r_dl.tv_nsec -= 1000000000L;
+                            }
+                            pthread_mutex_lock(&cb_lock_);
+                            while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_) {
+                                if (pthread_cond_timedwait(&cb_cond_, &cb_lock_, &r_dl) == ETIMEDOUT) {
+                                    break;
+                                }
+                            }
+                            if (ready_count_ > 0u && !hw_stopping_) {
+                                ready_idx = ready_ring_[ready_head_];
+                                ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
+                                --ready_count_;
+                                if (ready_idx < kMaxHwBuffers) {
+                                    hw_slots_[ready_idx].queued_ready = false;
+                                    hw_slots_[ready_idx].reading = true;
+                                    fnum = hw_slots_[ready_idx].done_frame_num;
+                                }
+                            }
+                            pthread_mutex_unlock(&cb_lock_);
+                            if (ready_idx < kMaxHwBuffers) {
+                                goto have_ready_hw_slot;
+                            }
+                        }
+                        StopStreamLocked();
+                        if (tried_op == 0) {
                             break;
                         }
                     }
-                    if (ready_count_ > 0u) {
-                        ready_idx = ready_ring_[ready_head_];
-                        ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
-                        --ready_count_;
-                        if (ready_idx < kMaxHwBuffers) {
-                            hw_slots_[ready_idx].queued_ready = false;
-                            hw_slots_[ready_idx].reading = true;
-                            fnum = hw_slots_[ready_idx].done_frame_num;
-                        }
-                    }
-                    pthread_mutex_unlock(&cb_lock_);
-                    if (ready_idx < kMaxHwBuffers) {
-                        goto have_ready_hw_slot;
-                    }
-                    StopStreamLocked();
+                }
+                if (cur_sid >= 2u && cur_sid != 4u && cur_sid < 32u) {
+                    __atomic_fetch_or(&failed_cam_mask_, 1u << cur_sid, __ATOMIC_ACQ_REL);
+                    hw_stream_broken_ = true;
+                    DiagLog("os4_device_fallback: runtime_timeout cam=%u marked failed after slowmo ladder -> next frame uses cam=0",
+                            cur_sid);
+                    return err;
                 }
             } else if (cur_sid >= 2u && cur_sid != 4u && cur_sid < 32u) {
                 __atomic_fetch_or(&failed_cam_mask_, 1u << cur_sid, __ATOMIC_ACQ_REL);
@@ -6485,6 +7895,9 @@ have_ready_hw_slot:
     ++hw_frames_delivered_;
     ++stream_frames_delivered_;
     hw_stream_got_frame_ = true;
+    if (ois_active_mode_ != 0u && ois_dev_fd_ >= 0) {
+        SyncOisGyroSampleLocked();
+    }
     const bool log_hw = (last_frame_source_ != 1u) || (hw_frames_delivered_ == 1ULL) ||
                         ((hw_frames_delivered_ % 60ULL) == 0ULL);
     last_frame_source_ = 1u;
@@ -6574,6 +7987,19 @@ struct dijun_os4_hw_diag Os4HalBridge::hw_diag() const
     d.route_b_yield_count = route_b_yield_count_;
     d.route_b_reacquire_count = route_b_reacquire_count_;
     d.last_route_b_yield_us = last_route_b_yield_us_;
+    d.ois_node_present = ois_node_present_;
+    d.ois_closed_loop_active = sensor_has_ois ? ois_closed_loop_active_ : 0u;
+    d.ois_persist_cal_present = ois_persist_cal_present_;
+    d.ois_shub_router_present = ois_shub_router_present_;
+    d.ois_open_count = ois_open_count_;
+    d.ois_gyro_samples_read = ois_gyro_samples_read_;
+    d.raw16_capture_attempts = raw16_capture_attempts_;
+    d.raw16_capture_ok = raw16_capture_ok_;
+    d.raw16_fail_closed_count = raw16_fail_closed_count_;
+    d.last_raw16_rc = last_raw16_rc_;
+    d.flicker_cct_kelvin = flicker_cct_kelvin_;
+    d.front_video_op_fallback = front_video_op_fallback_;
+    d.tof_evdev_active = tof_evdev_active_;
     pthread_mutex_lock(&cb_lock_);
     d.buffer_error_recovered = buffer_error_recovered_;
     d.request_error_recovered = request_error_recovered_;
@@ -6629,6 +8055,8 @@ int Os4HalBridge::RenderOrCaptureFrame(
         pthread_mutex_lock(&hw_lock_);
         cur_backend = status_.backend;
         if (status_.backend == DIJUN_CAM_BACKEND_OS4_HW) {
+            bool was_broken_before = hw_stream_broken_;
+            bool had_frame_before = hw_stream_got_frame_;
             if (!hw_stream_broken_) {
                 hw_rc = CaptureHardwareFrameLocked(params, nv12_buf, buf_bytes);
                 if (hw_rc == 0) {
@@ -6636,9 +8064,17 @@ int Os4HalBridge::RenderOrCaptureFrame(
                     return 0;
                 }
             }
-            /* W42-CAM Auto-Recovery: when stream broke (ERROR_DEVICE=1 or timeout), immediately
-             * run controlled clean session recovery instead of permanently dropping to SW colorbar! */
-            if (hw_stream_broken_ || hw_rc != 0) {
+            bool stopping_now = false;
+            pthread_mutex_lock(&cb_lock_);
+            stopping_now = hw_stopping_;
+            pthread_mutex_unlock(&cb_lock_);
+            /* W42-CAM + W49F: Auto-recover immediately on mid-stream ERROR_DEVICE or already-broken stream,
+             * while skipping redundant back-to-back recovery when first-frame wait ALREADY timed out (-ETIMEDOUT)
+             * or when StopStream() is actively tearing down (`stopping_now`), eliminating 800+750ms=1.55s stall! */
+            const bool skip_same_call_rec =
+                stopping_now || (hw_rc == -ECANCELED) || (hw_rc == -EBUSY) ||
+                (!was_broken_before && !had_frame_before && hw_rc == -ETIMEDOUT);
+            if (!skip_same_call_rec && (hw_stream_broken_ || hw_rc != 0)) {
                 int rec_rc = AttemptStreamRecoveryLocked(params, nv12_buf, buf_bytes, hw_rc);
                 if (rec_rc == 0) {
                     pthread_mutex_unlock(&hw_lock_);
@@ -7692,4 +9128,311 @@ int Os4HalBridge::CaptureStillConverged(
         out_stats->ae_converged = 1u;
     }
     return frc;
+}
+
+int Os4HalBridge::CopySlotToRaw16(
+    const HwBufferSlot &slot,
+    uint8_t *raw16_buf,
+    size_t buf_bytes,
+    uint32_t req_w,
+    uint32_t req_h,
+    uint32_t dst_stride_bytes,
+    uint32_t *out_w,
+    uint32_t *out_h) const
+{
+    if (!slot.allocated || slot.dmabuf_fd < 0 || slot.format != HAL_FMT_RAW16 ||
+        !raw16_buf || req_w < 2u || req_h < 2u || (req_w & 1u) != 0u || (req_h & 1u) != 0u ||
+        slot.width < 2u || slot.height < 2u || (slot.width & 1u) != 0u || (slot.height & 1u) != 0u) {
+        return -EINVAL;
+    }
+    const uint32_t s_w = slot.width;
+    const uint32_t s_h = slot.height;
+    const size_t min_src_row = static_cast<size_t>(s_w) * 2u;
+    const size_t s_stride = (slot.stride >= min_src_row) ? static_cast<size_t>(slot.stride) : min_src_row;
+    if (s_stride > static_cast<size_t>(slot.alloc_bytes) / static_cast<size_t>(s_h)) {
+        return -ERANGE;
+    }
+    /* Never upscale/interpolate Bayer CFA! Allow exact copy or even-aligned phase-preserving center crop */
+    const uint32_t copy_w = (s_w >= req_w) ? req_w : s_w;
+    const uint32_t copy_h = (s_h >= req_h) ? req_h : s_h;
+    const size_t copy_row_bytes = static_cast<size_t>(copy_w) * 2u;
+    if (dst_stride_bytes != 0u && static_cast<size_t>(dst_stride_bytes) < copy_row_bytes) {
+        return -EINVAL;
+    }
+    const size_t d_stride = (dst_stride_bytes >= copy_row_bytes) ? static_cast<size_t>(dst_stride_bytes) : copy_row_bytes;
+    if (static_cast<uint64_t>(d_stride) > (static_cast<uint64_t>(buf_bytes) / static_cast<uint64_t>(copy_h))) {
+        return -ENOSPC;
+    }
+
+    void *mapped = mmap(nullptr, slot.alloc_bytes, PROT_READ, MAP_SHARED, slot.dmabuf_fd, 0);
+    if (mapped == MAP_FAILED) {
+        return -errno;
+    }
+    bridge_dma_sync(slot.dmabuf_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
+
+    const auto *src = static_cast<const uint8_t *>(mapped);
+    /* Even-aligned crop origin preserves exact 2x2 Bayer CFA phase (RGGB/BGGR/GRBG/GBRG) */
+    const uint32_t rx = ((s_w - copy_w) >> 1u) & ~1u;
+    const uint32_t ry = ((s_h - copy_h) >> 1u) & ~1u;
+    const size_t x_off_bytes = static_cast<size_t>(rx) * 2u;
+
+    for (uint32_t y = 0u; y < copy_h; ++y) {
+        const size_t soff = static_cast<size_t>(ry + y) * s_stride + x_off_bytes;
+        uint8_t *drow = raw16_buf + static_cast<size_t>(y) * d_stride;
+        memcpy(drow, src + soff, copy_row_bytes);
+        if (d_stride > copy_row_bytes) {
+            memset(drow + copy_row_bytes, 0, d_stride - copy_row_bytes);
+        }
+    }
+
+    bridge_dma_sync(slot.dmabuf_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+    munmap(mapped, slot.alloc_bytes);
+    if (out_w) *out_w = copy_w;
+    if (out_h) *out_h = copy_h;
+    return 0;
+}
+
+int Os4HalBridge::CaptureStillRaw16(
+    const struct dijun_isp_render_params *params,
+    uint8_t *raw16_buf,
+    size_t buf_bytes,
+    uint32_t dst_stride_bytes,
+    uint32_t *out_width,
+    uint32_t *out_height,
+    uint8_t *out_cfa_pattern,
+    struct dijun_flash_converge_stats *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_width) *out_width = 0u;
+    if (out_height) *out_height = 0u;
+    if (out_cfa_pattern) *out_cfa_pattern = 3u;
+    if (!params || !raw16_buf || params->width < 2u || params->height < 2u ||
+        (params->width & 1u) != 0u || (params->height & 1u) != 0u ||
+        params->width > 16384u || params->height > 16384u) {
+        return -EINVAL;
+    }
+    const uint32_t route_sid = (params->sensor_id == 4u) ? 0u : params->sensor_id;
+    if (route_sid == 1u || route_sid == 5u) {
+        DiagLog("os4_raw16_fail_closed: front cam=%u does not support RAW16 DNG", route_sid);
+        return -ENOTSUP;
+    }
+    if (__atomic_load_n(&init_in_progress_, __ATOMIC_ACQUIRE) != 0) {
+        DiagLog("os4_raw16_fail_closed: hal init_in_progress sensor=%u", params->sensor_id);
+        return -EAGAIN;
+    }
+
+    pthread_mutex_lock(&hw_lock_);
+    ++raw16_capture_attempts_;
+    if (status_.backend != DIJUN_CAM_BACKEND_OS4_HW || !provider_inst_) {
+        ++raw16_fail_closed_count_;
+        last_raw16_rc_ = -ENODEV;
+        DiagLog("os4_raw16_fail_closed: reason=no_hw_hal backend=%u sensor=%u req=%ux%u",
+                status_.backend, params->sensor_id, params->width, params->height);
+        pthread_mutex_unlock(&hw_lock_);
+        return -ENODEV;
+    }
+
+    /* Snapshot previous preview stream so we can restore it cleanly after RAW16 capture */
+    const bool had_prev = (hw_configured_ && session_ptr_ != nullptr && hw_override_fmt_ != HAL_FMT_RAW16);
+    const uint32_t prev_sid = hw_sensor_id_;
+    const uint32_t prev_w = hw_width_;
+    const uint32_t prev_h = hw_height_;
+    const uint8_t prev_intent = capture_intent_;
+    const uint32_t prev_op = operation_mode_;
+    const uint8_t prev_hdr = hdr_vivid_enable_;
+    const int32_t prev_fmin = target_fps_min_;
+    const int32_t prev_fmax = target_fps_max_;
+
+    int32_t target_cam_id = static_cast<int32_t>(route_sid);
+    bool matched = false;
+    for (size_t i = 0u; i < hw_cam_id_count_; ++i) {
+        if (hw_cam_ids_[i] == target_cam_id) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) {
+        ++raw16_fail_closed_count_;
+        last_raw16_rc_ = -ENODEV;
+        DiagLog("os4_raw16_fail_closed: reason=sensor_not_present cam=%d req=%ux%u",
+                target_cam_id, params->width, params->height);
+        pthread_mutex_unlock(&hw_lock_);
+        return -ENODEV;
+    }
+
+    uint32_t cfg_w = params->width;
+    uint32_t cfg_h = params->height;
+    if (route_sid == 2u && cfg_w > 8160u) {
+        cfg_w = 8160u;
+        if (cfg_h > 6144u) cfg_h = 6144u;
+    }
+
+    /* Snapshot converged preview AWB gains before StopStreamLocked() clears them,
+     * in case the single-shot RAW16 result omits COLOR_CORRECTION_GAINS on the same sensor. */
+    float prev_cc_gains[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    bool prev_cc_valid = false;
+    const uint32_t prev_route_sid = (prev_sid == 4u) ? 0u : prev_sid;
+    if (had_prev && prev_route_sid == route_sid) {
+        pthread_mutex_lock(&cb_lock_);
+        if (hw_cc_gains_valid_) {
+            memcpy(prev_cc_gains, hw_last_cc_gains_, sizeof(prev_cc_gains));
+            prev_cc_valid = true;
+        }
+        pthread_mutex_unlock(&cb_lock_);
+    }
+
+    StopStreamLocked();
+    hw_stream_broken_ = false;
+    hw_stream_got_frame_ = false;
+    hw_sensor_id_ = params->sensor_id;
+    hw_width_ = cfg_w;
+    hw_height_ = cfg_h;
+    capture_intent_ = 2u; /* CAMERA3_STILL_CAPTURE */
+
+    int rc = TryOpenAndConfigureCamLocked(target_cam_id, cfg_w, cfg_h, /*require_raw16=*/true);
+    if (rc == 0 && (hw_override_fmt_ != HAL_FMT_RAW16 || !session_ptr_)) {
+        rc = -ENOTSUP;
+    }
+
+    uint32_t got_w = 0u;
+    uint32_t got_h = 0u;
+    uint32_t final_exp = 0u;
+    uint32_t final_iso = 0u;
+    uint8_t final_ae = 2u;
+    float final_cc_gains[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    bool final_cc_valid = false;
+    bool stopped_during_raw = false;
+    const uint8_t cfa = bayer_cfa_pattern_;
+
+    if (rc == 0) {
+        hw_configured_ = true;
+        pthread_mutex_lock(&cb_lock_);
+        const uint32_t prev_buf_err = buffer_error_recovered_;
+        const uint32_t prev_req_err = request_error_recovered_;
+        pthread_mutex_unlock(&cb_lock_);
+        rc = SubmitPipelineRequestsLocked(1u);
+        if (rc == 0) {
+            long wait_ms = 1200L;
+            if (const char *env_w = getenv("DIJUN_CAM_RAW16_TIMEOUT_MS"); env_w && env_w[0]) {
+                long v = strtol(env_w, nullptr, 10);
+                if (v >= 50L && v <= 5000L) wait_ms = v;
+            }
+            struct timespec dl{};
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_nsec += (wait_ms % 1000L) * 1000000L;
+            dl.tv_sec += wait_ms / 1000L;
+            if (dl.tv_nsec >= 1000000000L) {
+                dl.tv_sec += 1;
+                dl.tv_nsec -= 1000000000L;
+            }
+            size_t ridx = kMaxHwBuffers;
+            int32_t nerr = 0;
+            bool fast_err_abort = false;
+            pthread_mutex_lock(&cb_lock_);
+            while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_) {
+                if (in_flight_reqs_ == 0u &&
+                    (buffer_error_recovered_ > prev_buf_err || request_error_recovered_ > prev_req_err)) {
+                    fast_err_abort = true;
+                    break;
+                }
+                if (pthread_cond_timedwait(&cb_cond_, &cb_lock_, &dl) == ETIMEDOUT) {
+                    break;
+                }
+            }
+            nerr = last_notify_err_;
+            stopped_during_raw = hw_stopping_;
+            if (ready_count_ > 0u && !stopped_during_raw) {
+                ridx = ready_ring_[ready_head_];
+                ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
+                --ready_count_;
+                if (ridx < kMaxHwBuffers) {
+                    hw_slots_[ridx].queued_ready = false;
+                    hw_slots_[ridx].reading = true;
+                    final_exp = hw_slots_[ridx].done_exp_us ? hw_slots_[ridx].done_exp_us : hw_last_exposure_us_;
+                    final_iso = hw_slots_[ridx].done_iso_gain ? hw_slots_[ridx].done_iso_gain : hw_last_iso_gain_;
+                    final_ae = hw_slots_[ridx].done_ae_state;
+                    if (hw_cc_gains_valid_) {
+                        memcpy(final_cc_gains, hw_last_cc_gains_, sizeof(final_cc_gains));
+                        final_cc_valid = true;
+                    } else if (prev_cc_valid) {
+                        memcpy(final_cc_gains, prev_cc_gains, sizeof(final_cc_gains));
+                        final_cc_valid = true;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&cb_lock_);
+
+            if (ridx < kMaxHwBuffers) {
+                rc = CopySlotToRaw16(
+                    hw_slots_[ridx], raw16_buf, buf_bytes,
+                    params->width, params->height, dst_stride_bytes, &got_w, &got_h);
+                pthread_mutex_lock(&cb_lock_);
+                hw_slots_[ridx].reading = false;
+                if (hw_stopping_) stopped_during_raw = true;
+                pthread_mutex_unlock(&cb_lock_);
+            } else {
+                rc = stopped_during_raw
+                    ? -ECANCELED
+                    : (nerr != 0 ? (nerr < 0 ? nerr : -EIO) : (fast_err_abort ? -EIO : -ETIMEDOUT));
+            }
+        }
+        StopStreamLocked();
+    } else {
+        pthread_mutex_lock(&cb_lock_);
+        stopped_during_raw = hw_stopping_;
+        pthread_mutex_unlock(&cb_lock_);
+        StopStreamLocked();
+    }
+
+    /* Restore caller session state and previous YUV/P010 preview stream (skip if StopStream cancelled us) */
+    capture_intent_ = prev_intent;
+    operation_mode_ = prev_op;
+    hdr_vivid_enable_ = prev_hdr;
+    target_fps_min_ = prev_fmin;
+    target_fps_max_ = prev_fmax;
+    bool stopping_now = stopped_during_raw;
+    if (!stopping_now) {
+        pthread_mutex_lock(&cb_lock_);
+        stopping_now = hw_stopping_;
+        pthread_mutex_unlock(&cb_lock_);
+    }
+    if (had_prev && !stopping_now) {
+        (void)ConfigureStreamLocked(prev_sid, prev_w, prev_h);
+    } else {
+        hw_sensor_id_ = prev_sid;
+        hw_width_ = prev_w;
+        hw_height_ = prev_h;
+    }
+
+    if (rc == 0) {
+        if (final_cc_valid) {
+            pthread_mutex_lock(&cb_lock_);
+            memcpy(hw_last_cc_gains_, final_cc_gains, sizeof(hw_last_cc_gains_));
+            hw_cc_gains_valid_ = true;
+            pthread_mutex_unlock(&cb_lock_);
+        }
+        ++raw16_capture_ok_;
+        last_raw16_rc_ = 0;
+        ++hw_frames_delivered_;
+        if (out_width) *out_width = got_w;
+        if (out_height) *out_height = got_h;
+        if (out_cfa_pattern) *out_cfa_pattern = cfa;
+        if (out_stats) {
+            out_stats->converged_exposure_us = final_exp;
+            out_stats->converged_iso_gain = final_iso;
+            out_stats->post_flash_frames = 1u;
+            out_stats->ae_converged = (final_ae == 2u) ? 1u : 0u;
+        }
+        SetDiagStageLocked("hw_raw16_ok", 0);
+        DiagLog("os4_raw16_ok: cam=%d out=%ux%u cfa=%u exp=%uus iso=%u",
+                target_cam_id, got_w, got_h, static_cast<unsigned>(cfa), final_exp, final_iso);
+    } else {
+        ++raw16_fail_closed_count_;
+        last_raw16_rc_ = rc;
+        SetDiagStageLocked("raw16_fail_closed", rc);
+        DiagLog("os4_raw16_fail_closed: cam=%d req=%ux%u rc=%d (no synthetic NV12->Bayer fallback)",
+                target_cam_id, params->width, params->height, rc);
+    }
+    pthread_mutex_unlock(&hw_lock_);
+    return rc;
 }

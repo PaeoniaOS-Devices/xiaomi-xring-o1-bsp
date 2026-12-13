@@ -1,0 +1,25 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Module #06 Wi-Fi 7 & Daily Bluetooth Minimal SELinux CIL Delta (WS-C)
+;; Baseline: mod04-r4 vendor_b:/etc/selinux/vendor_common.cil
+;;
+;; Hard Invariants:
+;;   - new_domains == 0, new_types == 0, typepermissive == 0, dontaudit == 0
+;;   - Normal policy.31 neverallow == 379 (+0 exact, standalone & stacked w/ mod05)
+;;   - Developer policy neverallow == 653 (+0 exact, standalone & stacked w/ mod05)
+;;   - Zero NO-OP rules (verified via libsepol AV baseline DENY -> patched ALLOW)
+;;   - Zero duplicate rules vs vendor_common.cil / system_common.cil
+;;   - Explicitly excludes the 4 netsysnative_40 -> {netmanager_40, locationhub_40,
+;;     time_service_40} socket rules already merged in selinux_delta_w49f_t1.cil:18-21
+;;     and compiled into vendor_common.cil:10613-10616.
+;;   - Any future live-captured Phase-1 (-D) AVCs from dijun_selinux_auditd
+;;     (e.g., bluetooth_service -> dev_tun, /data/vendor/bluetooth data_vendor_40)
+;;     are appended here only after on-device verification.
+;; ============================================================================
+
+;; MOD06-WS-B handoff: selinux_delta_00c_services.cil:44 (vendor_common.cil:12350)
+;; grants dijun_bt_bridge create/write/unlink/setattr on dijun_sidecar_data_file
+;; (/data/vendor/dijun/*) plus dir add_name/remove_name, but omits file { rename },
+;; which breaks atomic tmp+fsync+rename persistence of neg_cache
+;; (dijun_vsc_neg_cache_save_file() when using /data/vendor/dijun/...).
+(allow dijun_bt_bridge dijun_sidecar_data_file (file (rename)))

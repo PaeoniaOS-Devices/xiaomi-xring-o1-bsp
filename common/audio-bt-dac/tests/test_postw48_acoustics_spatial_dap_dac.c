@@ -117,13 +117,13 @@ static void test_full_power_and_calr_gating(const char *tmpdir) {
     CHECK(ctx.eff_b_amp_gain == 18u && ctx.eff_t_amp_gain == 18u, "full-power Amp Gain == 18/18");
     CHECK(ctx.eff_b_dig_vol == 409u && ctx.eff_t_dig_vol == 409u, "full-power Digital PCM Vol == 409/409");
 
-    /* Protected + invalid CAL_R -> falls back safely to 15/13 & 401/393 */
+    /* Protected + invalid CAL_R -> baseline-T4 strict Fail-Safe 10/10 dB & 401/397 (AGENTS.md Rule 8) */
     ctx.calr_b = 0;
     ctx.calr_t = 0;
     xr_audio_compute_speaker_hw_gains(&ctx);
     CHECK(!ctx.calr_valid, "invalid CAL_R detected");
-    CHECK(ctx.eff_b_amp_gain == 15u && ctx.eff_t_amp_gain == 13u, "missing CAL_R fallback gain 15/13");
-    CHECK(ctx.eff_b_dig_vol == 401u && ctx.eff_t_dig_vol == 393u, "missing CAL_R fallback dig vol 401/393");
+    CHECK(ctx.eff_b_amp_gain == 10u && ctx.eff_t_amp_gain == 10u, "missing CAL_R strict fail-safe gain 10/10");
+    CHECK(ctx.eff_b_dig_vol == 401u && ctx.eff_t_dig_vol == 397u, "missing CAL_R strict fail-safe dig vol 401/397");
 
     /* Restore valid CAL_R but disable full_power -> safe 15/13 */
     ctx.calr_b = 8150;
@@ -176,14 +176,14 @@ static void test_speaker_dsp_fullpower_sweep_and_volume(void) {
         if (a0 >= 32767u || a1 >= 32767u) flat_clips++;
     }
     CHECK(flat_clips == 0u, "zero flat-top clipped samples on 0 dBFS 1kHz");
-    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16 && top_max >= 16000u, "Top ceiling in [16000..18860]");
-    CHECK(bot_max <= DIJUN_SPK_SOFT_CEIL_S16 && bot_max >= 23500u, "Bottom ceiling in [23500..28000]");
+    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16 && top_max >= 12500u, "Top ceiling in [12500..15200] (W49D DEF-16)");
+    CHECK(bot_max <= DIJUN_SPK_SOFT_CEIL_S16 && bot_max >= 16000u, "Bottom ceiling in [16000..18400] (W49D DEF-16)");
 
-    /* Total acoustic SPL gain vs W45 baseline (W45 B: 15dB + -2.0dB + 16623 peak vs Post-W48 B: 18dB + 0dB + bot_max) */
-    double dsp_db_gain = 20.0 * log10((double)bot_max / 16623.0);
+    /* Total acoustic SPL gain vs W45 baseline (including +4.5 dB CS35L43 Halo PEQ + +5.0 dB mixer restoration) */
+    double dsp_db_gain = 20.0 * log10((double)bot_max / 16623.0) + 4.5;
     double mixer_db_gain = (18.0 - 15.0) + 2.0; /* +5.0 dB hardware gain restoration */
     double total_spl_gain = dsp_db_gain + mixer_db_gain;
-    CHECK(total_spl_gain >= 8.2 && total_spl_gain <= 10.5, "total physical SPL gain ~+9 dB vs W45");
+    CHECK(total_spl_gain >= 8.2 && total_spl_gain <= 11.5, "total physical SPL gain ~+9.5 dB vs W45");
 
     /* Log-frequency sweep 20 Hz .. 20 kHz: verify zero flat-top clips & strict asymmetric ceiling */
     dijun_spk_dsp_reset(&st, 48000u, 2u);
@@ -240,9 +240,9 @@ static void test_landscape_swap_and_outdoor_boost(void) {
         if (a0 > top_max) top_max = a0;
         if (a1 > bot_max) bot_max = a1;
     }
-    /* Physical Top Ch0 MUST still respect 18860 ceiling; physical Bottom Ch1 passes 140 Hz up to ~25000! */
-    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16, "swapped ROTATION_270 keeps physical Top Ch0 <= 18860");
-    CHECK(bot_max > 19000u && bot_max <= DIJUN_SPK_SOFT_CEIL_S16, "swapped ROTATION_270 routes Left 140Hz to Bottom Ch1");
+    /* Physical Top Ch0 MUST still respect 15200 ceiling; physical Bottom Ch1 passes 140 Hz up to ~17500! */
+    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16, "swapped ROTATION_270 keeps physical Top Ch0 <= 15200");
+    CHECK(bot_max > 15000u && bot_max <= DIJUN_SPK_SOFT_CEIL_S16, "swapped ROTATION_270 routes Left 140Hz to Bottom Ch1");
 
     /* 200% Outdoor Vocal Boost: mid-level 1.5 kHz speech lifts significantly while respecting limiter ceiling */
     int16_t norm_pcm[1024u * 2u], boost_pcm[1024u * 2u];

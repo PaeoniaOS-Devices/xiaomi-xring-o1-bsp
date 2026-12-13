@@ -1,0 +1,47 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Module #07 (GNSS / SensorHub / EL2 Seed) Minimal SELinux CIL Delta
+;; NOTE: Phase 1 keeps Permissive=0 + secilc35 -D lossless audit collection.
+;; ============================================================================
+
+;; MOD07-CIL-01: allow netsysnative FwmarkListen to accept SCM_RIGHTS TCP/UDP sockets
+;;               from dijun_gnss_bridge (:443 TLS NLP & QEPO)
+(allow netsysnative_40 dijun_gnss_bridge (tcp_socket (getattr read write getopt setopt)))
+(allow netsysnative_40 dijun_gnss_bridge (udp_socket (getattr read write getopt setopt)))
+
+;; MOD07-CIL-02: allow sensor_host_40 to write /data/vendor/sensor_vdi_diag.log cleanly
+(allow sensor_host_40 data_vendor_40 (dir (add_name write)))
+(allow sensor_host_40 data_vendor_40 (file (append create setattr write)))
+
+;; MOD07-CIL-03: allow dijun_loc_el2_seed (running in dijun_gnss_bridge domain)
+;;               to fork child and drop setresgid/setresuid before SQLite open
+(allow dijun_gnss_bridge self (capability (setgid setuid)))
+
+;; MOD07-CIL-04: allow dijun_gnss_bridge to read/open /dev/wwanD0GCCI0 (dev_file)
+;;               and read /sys/devices/platform/wifi/net/wlan0/ifindex (sys_file)
+(allow dijun_gnss_bridge dev_file_40 (chr_file (getattr open read)))
+(allow dijun_gnss_bridge sys_file_40 (lnk_file (getattr read)))
+(allow dijun_gnss_bridge sys_file_40 (file (getattr open read)))
+
+;; MOD07-CIL-05: allow dijun_sensor_vib_sync / dijun_sensors_rebind (running in dijun_sidecar_init)
+;;               to invoke apply_cs40l26_calibration.sh (cs40l26 eventN 0:3080 0660 + sysfs)
+;;               and probe sensor.v1 (served by dijun_sidecar_bridge on dev_unix_file/dijun_sidecar_socket)
+(allow dijun_sidecar_init dijun_sidecar_bridge (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init sh_exec_40 (file (execute execute_no_trans getattr map open read)))
+(allow dijun_sidecar_init system_bin_file_40 (file (execute execute_no_trans getattr map open read)))
+(allow dijun_sidecar_init vendor_bin_file_40 (file (execute execute_no_trans getattr map open read)))
+(allow dijun_sidecar_init vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_init vendor_file_40 (file (getattr open read)))
+(allow dijun_sidecar_init dev_input_file_40 (dir (add_name getattr open read search write)))
+(allow dijun_sidecar_init dev_input_file_40 (chr_file (create getattr setattr)))
+(allow dijun_sidecar_init dev_file_40 (chr_file (getattr setattr)))
+(allow dijun_sidecar_init dev_unix_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_init dev_unix_file_40 (sock_file (getattr setattr write)))
+(allow dijun_sidecar_init sysfs_vibrator_40 (file (getattr open read write)))
+
+;; MOD07-CIL-06: allow dijun_gnss_bridge async NLP/EPO worker (pthread_create + wake_pipe)
+;;               and dijun_loc_el2_seed (fork + pipe2 + kill) explicit self process/fifo_file/fd
+;;               (backported from R2_ASSEMBLER_SELINUX_FIX_CIL)
+(allow dijun_gnss_bridge self (process (fork sigchld signal sigkill sigstop signull getsched setsched)))
+(allow dijun_gnss_bridge self (fifo_file (getattr ioctl open read write)))
+(allow dijun_gnss_bridge self (fd (use)))

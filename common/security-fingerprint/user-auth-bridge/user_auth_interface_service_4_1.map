@@ -1,6 +1,7 @@
 {
 global:
     UserAuthInterfaceImplGetInstance;
+    UserAuthInterfaceImplRelease;
     __cfi_check;
 local:
     *;

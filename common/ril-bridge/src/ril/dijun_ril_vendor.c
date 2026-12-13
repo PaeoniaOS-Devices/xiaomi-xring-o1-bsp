@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -80,6 +81,8 @@ static uint32_t g_seq_gen = 1;
 static int g_at_mode = 0;
 static char g_at_dev_slot[HRIL_MAX_SLOTS][128];
 static int g_at_radio_state[HRIL_MAX_SLOTS] = {1, 1};
+static int g_last_noti_radio_state[HRIL_MAX_SLOTS] = {-1, -1};
+static int g_last_noti_radio_valid[HRIL_MAX_SLOTS] = {0, 0};
 static struct at_call_entry g_at_call[HRIL_MAX_SLOTS];
 
 static struct pending_req_slot g_pending[PENDING_CAP];
@@ -88,6 +91,10 @@ static DijunAudioCallStateHookFn g_audio_hook = NULL;
 static int g_last_in_call[HRIL_MAX_SLOTS] = {0, 0};
 static int g_rrc_connected[HRIL_MAX_SLOTS] = {0, 0};
 static char g_cached_imei[HRIL_MAX_SLOTS][32];
+static char g_cached_baseband[HRIL_MAX_SLOTS][128];
+/* Valid non-NULL sentinel for empty PDP lists:
+ * .115 libhril.z.so:0x5350c checks response != NULL before checking responseLen == 0. */
+static const HRilDataCallResponse g_empty_pdp_sentinel = {0};
 
 struct s6_ims_call_entry {
     int active;
@@ -113,15 +120,36 @@ static char g_ims_vendor_cause[HRIL_MAX_SLOTS][96];
 static int g_sim_radio_proto_sent[HRIL_MAX_SLOTS] = {0, 0};
 typedef struct {
     int valid;
+    int64_t cell_time_ns;
     HRilCurrentCellInfoVendor cell;
 } dijun_cell_cache_entry_t;
 static dijun_cell_cache_entry_t g_cell_cache[HRIL_MAX_SLOTS];
+static struct dijun_ril_phy_chnl_list_msg g_phy_chnl_cache[HRIL_MAX_SLOTS];
 /* Valid non-NULL zeroed sentinel for empty cell lists:
  * libhril.z.so:0x76504 checks cellPtr != NULL before checking itemNum < 1. */
 static const uint8_t g_empty_cell_sentinel[64] = {0};
 static int g_ims_mute[HRIL_MAX_SLOTS] = {0, 0};
 static int g_ims_clir[HRIL_MAX_SLOTS] = {0, 0};
-static _Atomic int g_ims_sms_cfg[HRIL_MAX_SLOTS] = {1, 1};
+/* Default 0 (NAS/SGs-first SMS) until IMS truly registers and OHOS enables SMS-over-IP */
+static _Atomic int g_ims_sms_cfg[HRIL_MAX_SLOTS] = {0, 0};
+
+/* True 5G-A (NR-CA) status publisher state -> system param "telephony.dijun.nr_ca" ("0,0".."1,1").
+ * CoreService RAT strictly remains standard 12 (NR); 5G-A badge is decoupled via parameter.
+ * Lock ordering invariant: g_nr_ca_pub_lock -> g_lock (NEVER acquire g_nr_ca_pub_lock while holding g_lock). */
+#define DIJUN_NR_CA_PARAM_KEY     "telephony.dijun.nr_ca"
+#define DIJUN_NR_CA_HYSTERESIS_MS 12000LL
+typedef int (*DijunSetParamFn)(const char *key, const char *value);
+static pthread_mutex_t g_nr_ca_pub_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_nr_ca_active[HRIL_MAX_SLOTS] = {0, 0};
+static int32_t g_nr_ca_ps_rat[HRIL_MAX_SLOTS] = {0, 0};
+static int g_nr_ca_ps_attached[HRIL_MAX_SLOTS] = {0, 0};
+static int g_nr_ca_radio_on[HRIL_MAX_SLOTS] = {1, 1};
+static int64_t g_nr_ca_drop_deadline_ms[HRIL_MAX_SLOTS] = {0, 0};
+static char g_nr_ca_last_published[16] = "";
+#ifdef DIJUN_RIL_UNIT_TEST
+static DijunSetParamFn g_test_set_param_fn = NULL;
+static int64_t (*g_test_clock_ms_fn)(void) = NULL;
+#endif
 static int g_ims_service_for_sms[HRIL_MAX_SLOTS] = {1, 1};
 static char g_ims_dm_sms[HRIL_MAX_SLOTS][128];
 static int g_ims_vrbt_switch[HRIL_MAX_SLOTS] = {0, 0};
@@ -247,21 +275,204 @@ static int64_t monotonic_ms_vendor(void)
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
+static int64_t monotonic_ns_vendor(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
+#endif
+    {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+    int64_t ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    return (ns > 0) ? ns : 1LL;
+}
+
 #ifdef __OHOS__
 extern void *dlopen(const char *filename, int flags);
 extern void *dlsym(void *handle, const char *symbol);
 typedef int (*DijunGetParamFn)(const char *key, const char *def, char *value, uint32_t len);
 static pthread_once_t g_param_fn_once = PTHREAD_ONCE_INIT;
 static DijunGetParamFn g_param_fn = NULL;
+static DijunSetParamFn g_set_param_fn = NULL;
 
 static void init_ohos_param_fn(void)
 {
     void *hdl = dlopen("libbegetutil.z.so", 1 /* RTLD_LAZY */);
     if (hdl) {
         g_param_fn = (DijunGetParamFn)dlsym(hdl, "GetParameter");
+        g_set_param_fn = (DijunSetParamFn)dlsym(hdl, "SetParameter");
     }
 }
 #endif
+
+static int64_t nr_ca_now_ms(void)
+{
+#ifdef DIJUN_RIL_UNIT_TEST
+    int64_t (*fn)(void) = __atomic_load_n(&g_test_clock_ms_fn, __ATOMIC_ACQUIRE);
+    if (fn) {
+        return fn();
+    }
+#endif
+    return monotonic_ms_vendor();
+}
+
+static int nr_ca_eval_phy_is_5ga(const struct dijun_ril_phy_chnl_list_msg *m)
+{
+    if (!m) {
+        return 0;
+    }
+    int32_t nr_cc = m->nr_cc_count;
+    int32_t nr_bw = m->total_nr_dl_bw_khz;
+    if (nr_cc == 0 && nr_bw == 0 && m->count > 0) {
+        int32_t n = m->count;
+        if (n > DIJUN_RIL_MAX_PHY_CHNL_ITEMS) {
+            n = DIJUN_RIL_MAX_PHY_CHNL_ITEMS;
+        }
+        for (int32_t i = 0; i < n; ++i) {
+            if (m->items[i].rat_type == HRIL_TECH_NR) {
+                nr_cc++;
+                if (m->items[i].dl_bw_khz > 0) {
+                    nr_bw += m->items[i].dl_bw_khz;
+                }
+            }
+        }
+    }
+    /* Hard physical 5G-A criteria (zero fake data):
+     *   - Multi-carrier NR-CA: nr_cc >= 2 && total_nr_dl_bw_khz > 100000
+     *   - Single-carrier ultra-wideband: nr_cc >= 1 && total_nr_dl_bw_khz >= 200000
+     * Single-carrier 100MHz 5G (nr_cc == 1 && total_nr_dl_bw_khz == 100000) strictly returns 0. */
+    if ((nr_cc >= 2 && nr_bw > 100000) || (nr_cc >= 1 && nr_bw >= 200000)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* MUST be called WITHOUT holding g_lock (lock order: g_nr_ca_pub_lock -> g_lock). */
+static void nr_ca_publish_current(void)
+{
+    pthread_mutex_lock(&g_nr_ca_pub_lock);
+    pthread_mutex_lock(&g_lock);
+    int a0 = g_nr_ca_active[0] ? 1 : 0;
+    int a1 = (HRIL_MAX_SLOTS > 1 && g_nr_ca_active[1]) ? 1 : 0;
+    pthread_mutex_unlock(&g_lock);
+
+    char val[16];
+    snprintf(val, sizeof(val), "%d,%d", a0, a1);
+    if (strcmp(val, g_nr_ca_last_published) != 0) {
+        DijunSetParamFn set_fn = NULL;
+#ifdef DIJUN_RIL_UNIT_TEST
+        set_fn = __atomic_load_n(&g_test_set_param_fn, __ATOMIC_ACQUIRE);
+#endif
+#ifdef __OHOS__
+        if (!set_fn) {
+            (void)pthread_once(&g_param_fn_once, init_ohos_param_fn);
+            set_fn = g_set_param_fn;
+        }
+#endif
+        int rc = 0;
+        if (set_fn) {
+            rc = set_fn(DIJUN_NR_CA_PARAM_KEY, val);
+        }
+        if (rc == 0) {
+            copy_cstr(g_nr_ca_last_published, sizeof(g_nr_ca_last_published), val);
+            RIL_LOGI("[5G-A] set %s=%s", DIJUN_NR_CA_PARAM_KEY, val);
+        } else {
+            RIL_LOGE("[5G-A] set %s=%s failed rc=%d", DIJUN_NR_CA_PARAM_KEY, val, rc);
+        }
+    }
+    pthread_mutex_unlock(&g_nr_ca_pub_lock);
+}
+
+static void nr_ca_on_phy_chnl_update(int slot, const struct dijun_ril_phy_chnl_list_msg *m, int32_t err, int is_evt)
+{
+    if (slot < 0 || slot >= HRIL_MAX_SLOTS) {
+        return;
+    }
+    if (err != 0 && !is_evt) {
+        return;
+    }
+    int64_t now = nr_ca_now_ms();
+    int is_5ga = (err == 0) ? nr_ca_eval_phy_is_5ga(m) : 0;
+    pthread_mutex_lock(&g_lock);
+    if (!g_nr_ca_radio_on[slot]) {
+        g_nr_ca_active[slot] = 0;
+        g_nr_ca_drop_deadline_ms[slot] = 0;
+    } else if (is_5ga) {
+        /* Immediate 0ms promotion to 5G-A; cancel any pending downgrade timer. */
+        g_nr_ca_active[slot] = 1;
+        g_nr_ca_drop_deadline_ms[slot] = 0;
+        g_nr_ca_ps_rat[slot] = HRIL_TECH_NR;
+        g_nr_ca_ps_attached[slot] = 1;
+    } else if (g_nr_ca_active[slot]) {
+        if (g_nr_ca_ps_attached[slot] && g_nr_ca_ps_rat[slot] == HRIL_TECH_NR) {
+            /* Still on NR (e.g. RRC idle SCell deactivation): start 12s debounce timer if idle. */
+            if (g_nr_ca_drop_deadline_ms[slot] == 0) {
+                g_nr_ca_drop_deadline_ms[slot] = now + DIJUN_NR_CA_HYSTERESIS_MS;
+            }
+        } else {
+            g_nr_ca_active[slot] = 0;
+            g_nr_ca_drop_deadline_ms[slot] = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    nr_ca_publish_current();
+}
+
+static void nr_ca_on_ps_reg_update(int slot, int32_t reg_status, int32_t radio_tech)
+{
+    if (slot < 0 || slot >= HRIL_MAX_SLOTS) {
+        return;
+    }
+    int attached = (reg_status == 1 || reg_status == 5) ? 1 : 0;
+    pthread_mutex_lock(&g_lock);
+    g_nr_ca_ps_attached[slot] = attached;
+    g_nr_ca_ps_rat[slot] = radio_tech;
+    if (!attached || radio_tech != HRIL_TECH_NR) {
+        /* Left NR or lost PS service: immediate 0ms clear (no 12s wait). */
+        g_nr_ca_active[slot] = 0;
+        g_nr_ca_drop_deadline_ms[slot] = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    nr_ca_publish_current();
+}
+
+static void nr_ca_on_radio_state(int slot, int is_on)
+{
+    if (slot < 0 || slot >= HRIL_MAX_SLOTS) {
+        return;
+    }
+    pthread_mutex_lock(&g_lock);
+    g_nr_ca_radio_on[slot] = is_on ? 1 : 0;
+    if (!is_on) {
+        g_nr_ca_ps_attached[slot] = 0;
+        g_nr_ca_ps_rat[slot] = 0;
+        g_nr_ca_active[slot] = 0;
+        g_nr_ca_drop_deadline_ms[slot] = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    nr_ca_publish_current();
+}
+
+static void nr_ca_tick_hysteresis(void)
+{
+    int64_t now = nr_ca_now_ms();
+    int expired = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int s = 0; s < HRIL_MAX_SLOTS; ++s) {
+        if (g_nr_ca_active[s] && g_nr_ca_drop_deadline_ms[s] > 0 &&
+            now >= g_nr_ca_drop_deadline_ms[s]) {
+            g_nr_ca_active[s] = 0;
+            g_nr_ca_drop_deadline_ms[s] = 0;
+            expired = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (expired) {
+        nr_ca_publish_current();
+    }
+}
 
 static int ims_is_enabled(void)
 {
@@ -372,6 +583,63 @@ static void emit_cell_list_report(int slot, ReqDataInfo *req_ptr, int is_evt, in
     ReportInfo ri = is_evt ? make_noti_info(HNOTI_NETWORK_CURRENT_CELL_UPDATED, err)
                            : make_resp_info(req_ptr, err);
     g_report.OnNetworkReport(s, ri, (const uint8_t *)&cl, sizeof(cl));
+}
+
+static void emit_phy_chnl_list_report(int slot, ReqDataInfo *req_ptr, int is_evt, int32_t err)
+{
+    int s = clamp_slot(slot);
+    if (!g_has_report || !g_report.OnNetworkReport) return;
+
+    struct dijun_ril_phy_chnl_list_msg snap;
+    memset(&snap, 0, sizeof(snap));
+    pthread_mutex_lock(&g_lock);
+    snap = g_phy_chnl_cache[s];
+    pthread_mutex_unlock(&g_lock);
+
+    HRilPhysicalChannelConfig cfgs[DIJUN_RIL_MAX_PHY_CHNL_ITEMS];
+    int32_t ctx_buf[DIJUN_RIL_MAX_PHY_CHNL_ITEMS][DIJUN_RIL_MAX_PHY_CTX_IDS];
+    memset(cfgs, 0, sizeof(cfgs));
+    memset(ctx_buf, 0, sizeof(ctx_buf));
+
+    int32_t cnt = snap.count;
+    if (cnt < 0 || err != HRIL_ERR_SUCCESS) {
+        cnt = 0;
+    } else if (cnt > DIJUN_RIL_MAX_PHY_CHNL_ITEMS) {
+        cnt = DIJUN_RIL_MAX_PHY_CHNL_ITEMS;
+    }
+
+    for (int32_t i = 0; i < cnt; ++i) {
+        const struct dijun_ril_phy_chnl_item_wire *src = &snap.items[i];
+        cfgs[i].cellConnStatus           = src->cell_conn_status;
+        cfgs[i].ratType                  = src->rat_type;
+        cfgs[i].cellBandwidthDownlinkKhz = src->dl_bw_khz;
+        cfgs[i].cellBandwidthUplinkKhz   = src->ul_bw_khz;
+        cfgs[i].freqRange                = src->freq_range;
+        cfgs[i].downlinkChannelNum       = src->dl_arfcn;
+        cfgs[i].uplinkChannelNum         = src->ul_arfcn;
+        cfgs[i].physicalCellId           = src->pci;
+        int32_t nctx = src->context_id_num;
+        if (nctx < 0) nctx = 0;
+        if (nctx > DIJUN_RIL_MAX_PHY_CTX_IDS) nctx = DIJUN_RIL_MAX_PHY_CTX_IDS;
+        cfgs[i].contextIdNum = nctx;
+        if (nctx > 0) {
+            for (int32_t k = 0; k < nctx; ++k) {
+                ctx_buf[i][k] = src->context_ids[k];
+            }
+            cfgs[i].contextIds = ctx_buf[i];
+        } else {
+            cfgs[i].contextIds = (const int32_t *)g_empty_cell_sentinel;
+        }
+    }
+
+    HRilChannelConfigInfoList list;
+    memset(&list, 0, sizeof(list));
+    list.itemNum = cnt;
+    list.channelConfigs = (cnt > 0) ? (const void *)cfgs : (const void *)g_empty_cell_sentinel;
+
+    ReportInfo ri = is_evt ? make_noti_info(HNOTI_NETWORK_PHY_CHNL_CFG_UPDATED, err)
+                           : make_resp_info(req_ptr, err);
+    g_report.OnNetworkReport(s, ri, (const uint8_t *)&list, sizeof(list));
 }
 
 typedef void (*HRilReportExtCbFn)(int32_t slotId, const struct ReportInfo *reportInfo, const uint8_t *response, size_t responseLen);
@@ -487,14 +755,9 @@ static void emit_ims_reg_reports(int32_t slot, int32_t is_reg, int32_t tech, int
         ReportInfo ri_srv = make_noti_info(HNOTI_IMS_SRV_STATUS_UPDATE, HRIL_ERR_SUCCESS);
         g_report_ext.OnImsReport(s, &ri_srv, (const uint8_t *)&srv, sizeof(srv));
     }
-
-    if (g_has_report && g_report.OnNetworkReport) {
-        g_report.OnNetworkReport(
-            s,
-            make_noti_info(HNOTI_NETWORK_IMS_REG_STATUS_UPDATED, HRIL_ERR_SUCCESS),
-            (const uint8_t *)pair,
-            sizeof(pair));
-    }
+    /* NOTE: .115 libhril.z.so HRilNetwork::AddNotificationToMap does NOT register 1405
+     * (HNOTI_NETWORK_IMS_REG_STATUS_UPDATED); emitting 1405 triggers "can not find notification 1405".
+     * IMS state is delivered cleanly via g_report_ext.OnImsReport (4001/4002) above. */
 }
 
 /* Re-broadcast cached IMS registration or pull Sidecar state after late OperatorConfig / RTT / Switch readiness */
@@ -935,10 +1198,19 @@ static int at_transact(int slot_id, const char *cmd, char *resp_out, size_t resp
                     status = 0;
                     break;
                 }
-                if (resp_out && (strstr(resp_out, "ERROR") || strstr(resp_out, "+CME ERROR") ||
-                                 strstr(resp_out, "+CMS ERROR"))) {
-                    status = -EPROTO;
-                    break;
+                if (resp_out) {
+                    const char *cme_p = strstr(resp_out, "+CME ERROR");
+                    if (!cme_p) cme_p = strstr(resp_out, "+CMS ERROR");
+                    if (cme_p) {
+                        status = -EPROTO;
+                        if (strchr(cme_p, '\r') || strchr(cme_p, '\n')) {
+                            break;
+                        }
+                    } else if (strstr(resp_out, "\nERROR") || strstr(resp_out, "\rERROR") ||
+                               strncmp(resp_out, "ERROR", 5) == 0) {
+                        status = -EPROTO;
+                        break;
+                    }
                 }
             }
         }
@@ -1087,17 +1359,16 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         if (len >= sizeof(struct dijun_ril_scalar_msg) && g_report.OnModemReport) {
             struct dijun_ril_scalar_msg m;
             memcpy(&m, buf, sizeof(m));
-            if (base.hril_error == 0) {
-                HRilVoiceRadioInfo vri;
-                fill_voice_radio_info(&vri, m.value0);
-                g_report.OnModemReport(slot, make_resp_info(req_ptr, HRIL_ERR_SUCCESS),
-                    (const uint8_t *)&vri, sizeof(vri));
-            } else {
-                g_report.OnModemReport(slot, make_resp_info(req_ptr, base.hril_error), NULL, 0);
-            }
+            HRilVoiceRadioInfo vri;
+            fill_voice_radio_info(&vri, base.hril_error == 0 ? m.value0 : HRIL_TECH_UNKNOWN);
+            g_report.OnModemReport(slot, make_resp_info(req_ptr, base.hril_error),
+                (const uint8_t *)&vri, sizeof(vri));
         } else if (!is_evt && g_report.OnModemReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnModemReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            HRilVoiceRadioInfo vri;
+            fill_voice_radio_info(&vri, HRIL_TECH_UNKNOWN);
+            g_report.OnModemReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&vri, sizeof(vri));
         }
         break;
 
@@ -1106,15 +1377,34 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         if (len >= sizeof(struct dijun_ril_scalar_msg) && g_report.OnModemReport) {
             struct dijun_ril_scalar_msg m;
             memcpy(&m, buf, sizeof(m));
-            int32_t val = m.value0;
+            int32_t val = (base.hril_error == 0) ? m.value0 : 0;
+            if (is_evt && base.hril_error == 0) {
+                /* #10B: Suppress unchanged consecutive unsolicited radioStateChanged
+                 * notifications to prevent riladapter_host RunningLock + UnholdRunningLock -2 storms. */
+                int dup_noti = 0;
+                pthread_mutex_lock(&g_lock);
+                if (g_last_noti_radio_valid[slot] && g_last_noti_radio_state[slot] == val) {
+                    dup_noti = 1;
+                } else {
+                    g_last_noti_radio_valid[slot] = 1;
+                    g_last_noti_radio_state[slot] = val;
+                }
+                pthread_mutex_unlock(&g_lock);
+                if (dup_noti) {
+                    break;
+                }
+            }
+            if (base.hril_error == 0) {
+                nr_ca_on_radio_state(slot, val == 1);
+            }
             ReportInfo ri = is_evt ? make_noti_info(HNOTI_MODEM_RADIO_STATE_UPDATED, base.hril_error)
                                    : make_resp_info(req_ptr, base.hril_error);
-            g_report.OnModemReport(slot, ri,
-                base.hril_error == 0 ? (const uint8_t *)&val : NULL,
-                base.hril_error == 0 ? sizeof(val) : 0);
+            g_report.OnModemReport(slot, ri, (const uint8_t *)&val, sizeof(val));
         } else if (!is_evt && g_report.OnModemReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnModemReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            int32_t off_val = 0;
+            g_report.OnModemReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&off_val, sizeof(off_val));
         }
         break;
 
@@ -1122,27 +1412,55 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
     case DIJUN_RIL_OP_GET_IMEISV:
     case DIJUN_RIL_OP_GET_BASEBAND_VERSION:
     case DIJUN_RIL_OP_GET_MEID:
-        if (len >= sizeof(struct dijun_ril_string_msg) && g_report.OnModemReport) {
-            struct dijun_ril_string_msg m;
-            memcpy(&m, buf, sizeof(m));
-            m.text[sizeof(m.text) - 1] = '\0';
-            if (hdr->opcode == DIJUN_RIL_OP_GET_IMEI && base.hril_error == 0 && m.text[0]) {
+        if (g_report.OnModemReport) {
+            char out_text[128];
+            out_text[0] = '\0';
+            int32_t err = base.hril_error;
+            if (len >= sizeof(struct dijun_ril_string_msg)) {
+                struct dijun_ril_string_msg m;
+                memcpy(&m, buf, sizeof(m));
+                m.text[sizeof(m.text) - 1] = '\0';
+                copy_cstr(out_text, sizeof(out_text), m.text);
+                if (hdr->opcode == DIJUN_RIL_OP_GET_IMEI && err == 0 && out_text[0]) {
+                    pthread_mutex_lock(&g_lock);
+                    copy_cstr(g_cached_imei[slot], sizeof(g_cached_imei[slot]), out_text);
+                    pthread_mutex_unlock(&g_lock);
+                } else if (hdr->opcode == DIJUN_RIL_OP_GET_BASEBAND_VERSION && err == 0 && out_text[0]) {
+                    pthread_mutex_lock(&g_lock);
+                    copy_cstr(g_cached_baseband[slot], sizeof(g_cached_baseband[slot]), out_text);
+                    pthread_mutex_unlock(&g_lock);
+                }
+                if (hdr->opcode == DIJUN_RIL_OP_GET_MEID && err == 0 && !out_text[0]) {
+                    /* libhril.z.so:0x71318 rewrites empty MEID (len==0) into error 301 */
+                    copy_cstr(out_text, sizeof(out_text), "00000000000000");
+                }
+            } else if (!is_evt) {
+                err = err ? err : HRIL_ERR_INVALID_RESPONSE;
+            }
+            if (!out_text[0]) {
                 pthread_mutex_lock(&g_lock);
-                copy_cstr(g_cached_imei[slot], sizeof(g_cached_imei[slot]), m.text);
+                if (hdr->opcode == DIJUN_RIL_OP_GET_IMEI && g_cached_imei[slot][0]) {
+                    copy_cstr(out_text, sizeof(out_text), g_cached_imei[slot]);
+                } else if (hdr->opcode == DIJUN_RIL_OP_GET_BASEBAND_VERSION && g_cached_baseband[slot][0]) {
+                    copy_cstr(out_text, sizeof(out_text), g_cached_baseband[slot]);
+                }
                 pthread_mutex_unlock(&g_lock);
             }
-            if (hdr->opcode == DIJUN_RIL_OP_GET_MEID && base.hril_error == 0 && !m.text[0]) {
-                /* libhril.z.so:0x71318 rewrites empty MEID (len==0) into error 301 */
-                copy_cstr(m.text, sizeof(m.text), "00000000000000");
+            if (!out_text[0]) {
+                /* .115 libhril.z.so GetImeiResponse (0x719f8) & GetBasebandVersionResponse (0x70b94)
+                 * reject NULL/len==0 BEFORE inspecting reportInfo.error. Never fake success: keep err != 0. */
+                if (err == 0) {
+                    err = HRIL_ERR_INVALID_RESPONSE;
+                }
+                copy_cstr(out_text, sizeof(out_text), "-");
             }
-            g_report.OnModemReport(
-                slot,
-                make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)m.text : NULL,
-                base.hril_error == 0 ? strlen(m.text) : 0);
-        } else if (!is_evt && g_report.OnModemReport) {
-            int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnModemReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            if (!is_evt) {
+                g_report.OnModemReport(
+                    slot,
+                    make_resp_info(req_ptr, err),
+                    (const uint8_t *)out_text,
+                    strlen(out_text));
+            }
         }
         break;
 
@@ -1162,6 +1480,9 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 g_sim_radio_proto_sent[slot] = 0;
                 pthread_mutex_unlock(&g_lock);
             }
+            if (base.hril_error == 0 && m.sim_state == HRIL_SIM_NOT_INSERTED) {
+                nr_ca_on_ps_reg_update(slot, 0, 0);
+            }
             HRilCardState cs;
             memset(&cs, 0, sizeof(cs));
             cs.index = slot;
@@ -1170,15 +1491,21 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             cs.iccid = m.iccid;
             ReportInfo ri = is_evt ? make_noti_info(HNOTI_SIM_STATUS_CHANGED, base.hril_error)
                                    : make_resp_info(req_ptr, base.hril_error);
-            g_report.OnSimReport(slot, ri,
-                (base.hril_error == 0 || m.sim_state == HRIL_SIM_NOT_INSERTED) ? (const uint8_t *)&cs : NULL,
-                (base.hril_error == 0 || m.sim_state == HRIL_SIM_NOT_INSERTED) ? sizeof(cs) : 0);
+            /* .115 libhril.z.so:0x82bb0 checks response != NULL && len != 0 before reportInfo.error */
+            g_report.OnSimReport(slot, ri, (const uint8_t *)&cs, sizeof(cs));
             if (m.sim_state == HRIL_SIM_READY && base.hril_error == 0) {
                 emit_sim_radio_protocol_noti(slot, 1);
             }
         } else if (!is_evt && g_report.OnSimReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSimReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            char empty_iccid[1] = "";
+            HRilCardState cs;
+            memset(&cs, 0, sizeof(cs));
+            cs.index = slot;
+            cs.simType = 0;
+            cs.simState = HRIL_SIM_NOT_INSERTED;
+            cs.iccid = empty_iccid;
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)&cs, sizeof(cs));
         }
         break;
 
@@ -1190,39 +1517,91 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             g_report.OnSimReport(
                 slot,
                 make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)m.text : NULL,
+                base.hril_error == 0 ? (const uint8_t *)m.text : (const uint8_t *)"",
                 base.hril_error == 0 ? strlen(m.text) : 0);
         } else if (!is_evt && g_report.OnSimReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSimReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)"", 0);
         }
         break;
 
     case DIJUN_RIL_OP_SET_ACTIVE_SIM:
-    case DIJUN_RIL_OP_UNLOCK_PIN:
         if (g_report.OnSimReport) {
             g_report.OnSimReport(slot, make_resp_info(req_ptr, base.hril_error), NULL, 0);
         }
         break;
 
+    case DIJUN_RIL_OP_UNLOCK_PIN:
+        if (g_report.OnSimReport) {
+            struct {
+                int32_t result;
+                int32_t remain;
+            } lock_resp;
+            lock_resp.result = (base.hril_error == 0) ? 0 : -1;
+            lock_resp.remain = -1;
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, base.hril_error),
+                                 (const uint8_t *)&lock_resp, sizeof(lock_resp));
+        }
+        break;
+
     case DIJUN_RIL_OP_GET_SIM_IO:
+    case DIJUN_RIL_OP_ICC_TRANSMIT_APDU_LOGICAL:
         if (len >= sizeof(struct dijun_ril_sim_io_resp) && g_report.OnSimReport) {
             struct dijun_ril_sim_io_resp m;
             memcpy(&m, buf, sizeof(m));
             m.response[sizeof(m.response) - 1] = '\0';
             HRilSimIOResponse io_resp;
             memset(&io_resp, 0, sizeof(io_resp));
-            io_resp.sw1 = m.sw1;
-            io_resp.sw2 = m.sw2;
-            io_resp.response = m.response;
+            io_resp.sw1 = (base.hril_error == 0 || m.sw1 != 0 || m.sw2 != 0) ? m.sw1 : 0;
+            io_resp.sw2 = (base.hril_error == 0 || m.sw1 != 0 || m.sw2 != 0) ? m.sw2 : 0;
+            io_resp.response = (base.hril_error == 0) ? m.response : (char *)"";
             g_report.OnSimReport(
                 slot,
                 make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)&io_resp : NULL,
-                base.hril_error == 0 ? sizeof(io_resp) : 0);
+                (const uint8_t *)&io_resp,
+                sizeof(io_resp));
         } else if (!is_evt && g_report.OnSimReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSimReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            char empty_io[1] = "";
+            HRilSimIOResponse io_resp;
+            memset(&io_resp, 0, sizeof(io_resp));
+            io_resp.response = empty_io;
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&io_resp, sizeof(io_resp));
+        }
+        break;
+
+    case DIJUN_RIL_OP_ICC_OPEN_LOGICAL_CHANNEL:
+        if (len >= sizeof(struct dijun_ril_sim_open_ch_resp) && g_report.OnSimReport) {
+            struct dijun_ril_sim_open_ch_resp m;
+            memcpy(&m, buf, sizeof(m));
+            m.select_resp_hex[sizeof(m.select_resp_hex) - 1] = '\0';
+            HRilOpenLogicalChannelResponse och;
+            memset(&och, 0, sizeof(och));
+            /* Preserve card status word SW1/SW2 (e.g. 6A 82) even when hril_error != 0 */
+            och.sw1 = (base.hril_error == 0 || m.sw1 != 0 || m.sw2 != 0) ? m.sw1 : 0;
+            och.sw2 = (base.hril_error == 0 || m.sw1 != 0 || m.sw2 != 0) ? m.sw2 : 0;
+            och.channelId = (base.hril_error == 0) ? m.channel_id : 0;
+            och.response = (base.hril_error == 0) ? m.select_resp_hex : (char *)"";
+            g_report.OnSimReport(
+                slot,
+                make_resp_info(req_ptr, base.hril_error),
+                (const uint8_t *)&och,
+                sizeof(och));
+        } else if (!is_evt && g_report.OnSimReport) {
+            int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
+            char empty_och[1] = "";
+            HRilOpenLogicalChannelResponse och;
+            memset(&och, 0, sizeof(och));
+            och.response = empty_och;
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&och, sizeof(och));
+        }
+        break;
+
+    case DIJUN_RIL_OP_ICC_CLOSE_LOGICAL_CHANNEL:
+        if (!is_evt && g_report.OnSimReport) {
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, base.hril_error), NULL, 0);
         }
         break;
 
@@ -1230,15 +1609,17 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         if (len >= sizeof(struct dijun_ril_scalar_msg) && g_report.OnSimReport) {
             struct dijun_ril_scalar_msg m;
             memcpy(&m, buf, sizeof(m));
-            int32_t lock_status = m.value0 ? 1 : 0;
+            int32_t lock_status = (base.hril_error == 0 && m.value0) ? 1 : 0;
             g_report.OnSimReport(
                 slot,
                 make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)&lock_status : NULL,
-                base.hril_error == 0 ? sizeof(lock_status) : 0);
+                (const uint8_t *)&lock_status,
+                sizeof(lock_status));
         } else if (!is_evt && g_report.OnSimReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSimReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            int32_t unlocked = 0;
+            g_report.OnSimReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&unlocked, sizeof(unlocked));
         }
         break;
 
@@ -1249,30 +1630,33 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             memcpy(&m, buf, sizeof(m));
             HRilRssi rssi;
             memset(&rssi, 0, sizeof(rssi));
-            rssi.gw.rxlev = m.gw_rxlev;
-            rssi.gw.ber = m.gw_ber;
-            rssi.cdma.absoluteRssi = m.cdma_rssi;
-            rssi.cdma.ecno = m.cdma_ecno;
-            rssi.wcdma.rxlev = m.wcdma_rxlev;
-            rssi.wcdma.ecio = m.wcdma_ecio;
-            rssi.wcdma.rscp = m.wcdma_rscp;
-            rssi.wcdma.ber = m.wcdma_ber;
-            rssi.lte.rxlev = m.lte_rxlev;
-            rssi.lte.rsrp = m.lte_rsrp;
-            rssi.lte.rsrq = m.lte_rsrq;
-            rssi.lte.snr = m.lte_snr;
-            rssi.tdScdma.rscp = m.tdscdma_rscp;
-            rssi.nr.rsrp = m.nr_rsrp;
-            rssi.nr.rsrq = m.nr_rsrq;
-            rssi.nr.sinr = m.nr_sinr;
+            if (base.hril_error == 0) {
+                rssi.gw.rxlev = m.gw_rxlev;
+                rssi.gw.ber = m.gw_ber;
+                rssi.cdma.absoluteRssi = m.cdma_rssi;
+                rssi.cdma.ecno = m.cdma_ecno;
+                rssi.wcdma.rxlev = m.wcdma_rxlev;
+                rssi.wcdma.ecio = m.wcdma_ecio;
+                rssi.wcdma.rscp = m.wcdma_rscp;
+                rssi.wcdma.ber = m.wcdma_ber;
+                rssi.lte.rxlev = m.lte_rxlev;
+                rssi.lte.rsrp = m.lte_rsrp;
+                rssi.lte.rsrq = m.lte_rsrq;
+                rssi.lte.snr = m.lte_snr;
+                rssi.tdScdma.rscp = m.tdscdma_rscp;
+                rssi.nr.rsrp = m.nr_rsrp;
+                rssi.nr.rsrq = m.nr_rsrq;
+                rssi.nr.sinr = m.nr_sinr;
+            }
             ReportInfo ri = is_evt ? make_noti_info(HNOTI_NETWORK_SIGNAL_STRENGTH_UPDATED, base.hril_error)
                                    : make_resp_info(req_ptr, base.hril_error);
-            g_report.OnNetworkReport(slot, ri,
-                base.hril_error == 0 ? (const uint8_t *)&rssi : NULL,
-                base.hril_error == 0 ? sizeof(rssi) : 0);
+            /* .115 libhril.z.so:0x78fd8 checks response != NULL && len == 64 before reportInfo.error */
+            g_report.OnNetworkReport(slot, ri, (const uint8_t *)&rssi, sizeof(rssi));
         } else if (!is_evt && g_report.OnNetworkReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            HRilRssi rssi;
+            memset(&rssi, 0, sizeof(rssi));
+            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)&rssi, sizeof(rssi));
         }
         break;
 
@@ -1288,51 +1672,60 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                         (is_evt && base.ril_request == 2);
             reg.regType = is_ps ? 2 : 1;
             reg.flag = 0;
-            reg.notifyType = m.notify_mode ? m.notify_mode : 2;
-            reg.regStatus = m.reg_status;
-            reg.lacCode = (uint32_t)m.lac_code;
-            reg.cellId = (uint32_t)((uint64_t)m.cell_id & 0xFFFFFFFFULL);
-            reg.radioTechnology = m.radio_technology;
-            reg.isDcNrRestricted = m.is_dc_nr_restricted;
-            reg.isNrAvailable = m.is_nr_available;
-            reg.isEnDcAvailable = m.is_endc_available;
+            if (base.hril_error == 0) {
+                reg.notifyType = m.notify_mode ? m.notify_mode : 2;
+                reg.regStatus = m.reg_status;
+                reg.lacCode = (uint32_t)m.lac_code;
+                reg.cellId = (uint32_t)((uint64_t)m.cell_id & 0xFFFFFFFFULL);
+                reg.radioTechnology = m.radio_technology;
+                reg.isDcNrRestricted = m.is_dc_nr_restricted;
+                reg.isNrAvailable = m.is_nr_available;
+                reg.isEnDcAvailable = m.is_endc_available;
+                if (is_ps || (is_evt && base.ril_request == 0)) {
+                    nr_ca_on_ps_reg_update(slot, m.reg_status, m.radio_technology);
+                }
+            }
+            /* .115 libhril.z.so:0x78a34 (PS) & 0x78d20 (CS) check response != NULL && len == 40 before error */
             if (is_evt) {
                 if (base.ril_request == 2) {
                     g_report.OnNetworkReport(
                         slot,
                         make_noti_info(HNOTI_NETWORK_PS_REG_STATUS_UPDATED, base.hril_error),
-                        base.hril_error == 0 ? (const uint8_t *)&reg : NULL,
-                        base.hril_error == 0 ? sizeof(reg) : 0);
+                        (const uint8_t *)&reg,
+                        sizeof(reg));
                 } else if (base.ril_request == 1) {
                     g_report.OnNetworkReport(
                         slot,
                         make_noti_info(HNOTI_NETWORK_CS_REG_STATUS_UPDATED, base.hril_error),
-                        base.hril_error == 0 ? (const uint8_t *)&reg : NULL,
-                        base.hril_error == 0 ? sizeof(reg) : 0);
+                        (const uint8_t *)&reg,
+                        sizeof(reg));
                 } else {
                     reg.regType = 1;
                     g_report.OnNetworkReport(
                         slot,
                         make_noti_info(HNOTI_NETWORK_CS_REG_STATUS_UPDATED, base.hril_error),
-                        base.hril_error == 0 ? (const uint8_t *)&reg : NULL,
-                        base.hril_error == 0 ? sizeof(reg) : 0);
+                        (const uint8_t *)&reg,
+                        sizeof(reg));
                     reg.regType = 2;
                     g_report.OnNetworkReport(
                         slot,
                         make_noti_info(HNOTI_NETWORK_PS_REG_STATUS_UPDATED, base.hril_error),
-                        base.hril_error == 0 ? (const uint8_t *)&reg : NULL,
-                        base.hril_error == 0 ? sizeof(reg) : 0);
+                        (const uint8_t *)&reg,
+                        sizeof(reg));
                 }
             } else {
                 g_report.OnNetworkReport(
                     slot,
                     make_resp_info(req_ptr, base.hril_error),
-                    base.hril_error == 0 ? (const uint8_t *)&reg : NULL,
-                    base.hril_error == 0 ? sizeof(reg) : 0);
+                    (const uint8_t *)&reg,
+                    sizeof(reg));
             }
         } else if (!is_evt && g_report.OnNetworkReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            HRilRegStatusInfo reg;
+            memset(&reg, 0, sizeof(reg));
+            reg.regType = (hdr->opcode == DIJUN_RIL_OP_GET_PS_REG_STATUS) ? 2 : 1;
+            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)&reg, sizeof(reg));
         }
         break;
 
@@ -1343,36 +1736,61 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             m.long_name[sizeof(m.long_name) - 1] = '\0';
             m.short_name[sizeof(m.short_name) - 1] = '\0';
             m.numeric[sizeof(m.numeric) - 1] = '\0';
-            char *ptrs[3] = {m.long_name, m.short_name, m.numeric};
+            char empty_str[1] = "";
+            char *ptrs[3] = {
+                base.hril_error == 0 ? m.long_name : empty_str,
+                base.hril_error == 0 ? m.short_name : empty_str,
+                base.hril_error == 0 ? m.numeric : empty_str,
+            };
+            /* .115 libhril.z.so:0x786ac checks response != NULL && len == 24 before reportInfo.error */
             g_report.OnNetworkReport(
                 slot,
                 make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)ptrs : NULL,
-                base.hril_error == 0 ? sizeof(ptrs) : 0);
+                (const uint8_t *)ptrs,
+                sizeof(ptrs));
         } else if (!is_evt && g_report.OnNetworkReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            char empty_str[1] = "";
+            char *ptrs[3] = {empty_str, empty_str, empty_str};
+            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)ptrs, sizeof(ptrs));
         }
         break;
 
     case DIJUN_RIL_OP_GET_PREFERRED_NETWORK:
-        if (len >= sizeof(struct dijun_ril_scalar_msg) && g_report.OnNetworkReport) {
+        if (!is_evt && len >= sizeof(struct dijun_ril_scalar_msg) && g_report.OnNetworkReport) {
             struct dijun_ril_scalar_msg m;
             memcpy(&m, buf, sizeof(m));
             int32_t net_mode = m.value0;
-            g_report.OnNetworkReport(
-                slot,
-                make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)&net_mode : NULL,
-                base.hril_error == 0 ? sizeof(net_mode) : 0);
+            /* .115 libhril.z.so:0x767a8 checks response != NULL && len == 4 before reportInfo.error */
+            if (base.hril_error == 0) {
+                int valid_mode = (net_mode >= 0 && net_mode <= 22) || (net_mode >= 31 && net_mode <= 41);
+                if (valid_mode) {
+                    g_report.OnNetworkReport(
+                        slot, make_resp_info(req_ptr, HRIL_ERR_SUCCESS),
+                        (const uint8_t *)&net_mode, sizeof(net_mode));
+                } else {
+                    int32_t fallback_mode = 0;
+                    g_report.OnNetworkReport(
+                        slot, make_resp_info(req_ptr, HRIL_ERR_INVALID_RESPONSE),
+                        (const uint8_t *)&fallback_mode, sizeof(fallback_mode));
+                }
+            } else {
+                int32_t fallback_mode = 0;
+                g_report.OnNetworkReport(
+                    slot, make_resp_info(req_ptr, base.hril_error),
+                    (const uint8_t *)&fallback_mode, sizeof(fallback_mode));
+            }
         } else if (!is_evt && g_report.OnNetworkReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            int32_t fallback_mode = 0;
+            g_report.OnNetworkReport(
+                slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&fallback_mode, sizeof(fallback_mode));
         }
         break;
 
     case DIJUN_RIL_OP_SET_PREFERRED_NETWORK:
-        if (g_report.OnNetworkReport) {
+        if (!is_evt && g_report.OnNetworkReport) {
             g_report.OnNetworkReport(slot, make_resp_info(req_ptr, base.hril_error), NULL, 0);
         }
         break;
@@ -1396,8 +1814,12 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 (const uint8_t *)&sel_mode,
                 sizeof(sel_mode));
         } else if (!is_evt && g_report.OnNetworkReport) {
+            /* .115 libhril.z.so:0x76bc8 checks response != NULL && len == 4 before reportInfo.error */
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            int32_t sel_mode = 0;
+            g_report.OnNetworkReport(
+                slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&sel_mode, sizeof(sel_mode));
         }
         break;
 
@@ -1446,7 +1868,8 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 sizeof(g_empty_oper_sentinel));
         } else if (!is_evt && g_report.OnNetworkReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err),
+                                     g_empty_oper_sentinel, sizeof(g_empty_oper_sentinel));
         }
         break;
 
@@ -1497,21 +1920,65 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             g_rrc_connected[slot] = any_active_pdp;
             pthread_mutex_unlock(&g_lock);
             if (hdr->opcode == DIJUN_RIL_OP_ACTIVATE_PDP) {
-                g_report.OnDataReport(
-                    slot,
-                    make_resp_info(req_ptr, base.hril_error),
-                    (base.hril_error == 0 && cnt > 0) ? (const uint8_t *)&items[0] : NULL,
-                    (base.hril_error == 0 && cnt > 0) ? sizeof(HRilDataCallResponse) : 0);
+                if (base.hril_error == 0 && cnt > 0) {
+                    g_report.OnDataReport(
+                        slot,
+                        make_resp_info(req_ptr, HRIL_ERR_SUCCESS),
+                        (const uint8_t *)&items[0],
+                        sizeof(HRilDataCallResponse));
+                } else {
+                    int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_GENERIC_FAILURE;
+                    char empty_s[1] = "";
+                    HRilDataCallResponse fail_dcr;
+                    memset(&fail_dcr, 0, sizeof(fail_dcr));
+                    fail_dcr.reason = err;
+                    fail_dcr.retryTime = -1;
+                    fail_dcr.cid = -1;
+                    fail_dcr.active = 0;
+                    fail_dcr.type = empty_s;
+                    fail_dcr.netPortName = empty_s;
+                    fail_dcr.address = empty_s;
+                    fail_dcr.dns = empty_s;
+                    fail_dcr.dnsSec = empty_s;
+                    fail_dcr.gateway = empty_s;
+                    fail_dcr.pCscfPrimAddr = empty_s;
+                    fail_dcr.pCscfSecAddr = empty_s;
+                    g_report.OnDataReport(
+                        slot,
+                        make_resp_info(req_ptr, err),
+                        (const uint8_t *)&fail_dcr,
+                        sizeof(fail_dcr));
+                }
             } else {
                 ReportInfo ri = is_evt ? make_noti_info(HNOTI_DATA_PDP_CONTEXT_LIST_UPDATED, base.hril_error)
                                        : make_resp_info(req_ptr, base.hril_error);
+                /* .115 libhril.z.so:0x5350c checks response != NULL BEFORE responseLen == 0;
+                 * pass non-NULL &g_empty_pdp_sentinel with len=0 when cnt==0. */
                 g_report.OnDataReport(slot, ri,
-                    (base.hril_error == 0 && cnt > 0) ? (const uint8_t *)items : NULL,
+                    (base.hril_error == 0 && cnt > 0) ? (const uint8_t *)items : (const uint8_t *)&g_empty_pdp_sentinel,
                     (base.hril_error == 0 && cnt > 0) ? cnt * sizeof(HRilDataCallResponse) : 0);
             }
         } else if (!is_evt && g_report.OnDataReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnDataReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            if (hdr->opcode == DIJUN_RIL_OP_ACTIVATE_PDP) {
+                char empty_s[1] = "";
+                HRilDataCallResponse fail_dcr;
+                memset(&fail_dcr, 0, sizeof(fail_dcr));
+                fail_dcr.reason = err;
+                fail_dcr.retryTime = -1;
+                fail_dcr.cid = -1;
+                fail_dcr.type = empty_s;
+                fail_dcr.netPortName = empty_s;
+                fail_dcr.address = empty_s;
+                fail_dcr.dns = empty_s;
+                fail_dcr.dnsSec = empty_s;
+                fail_dcr.gateway = empty_s;
+                fail_dcr.pCscfPrimAddr = empty_s;
+                fail_dcr.pCscfSecAddr = empty_s;
+                g_report.OnDataReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)&fail_dcr, sizeof(fail_dcr));
+            } else {
+                g_report.OnDataReport(slot, make_resp_info(req_ptr, err), (const uint8_t *)&g_empty_pdp_sentinel, 0);
+            }
         }
         break;
 
@@ -1703,13 +2170,14 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         if (len >= sizeof(struct dijun_ril_scalar_msg) && g_report.OnCallReport) {
             struct dijun_ril_scalar_msg m;
             memcpy(&m, buf, sizeof(m));
-            int32_t mute = m.value0;
+            int32_t mute = (base.hril_error == 0) ? m.value0 : 0;
             g_report.OnCallReport(slot, make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)&mute : NULL,
-                base.hril_error == 0 ? sizeof(mute) : 0);
+                (const uint8_t *)&mute, sizeof(mute));
         } else if (!is_evt && g_report.OnCallReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnCallReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            int32_t unmuted = 0;
+            g_report.OnCallReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&unmuted, sizeof(unmuted));
         }
         break;
 
@@ -1733,15 +2201,20 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             m.pdu[sizeof(m.pdu) - 1] = '\0';
             HRilSmsResponse sr;
             memset(&sr, 0, sizeof(sr));
-            sr.msgRef = m.msg_ref;
+            sr.msgRef = (base.hril_error == 0) ? m.msg_ref : 0;
             sr.pdu = m.pdu;
-            sr.errCode = m.err_code;
+            sr.errCode = (base.hril_error == 0) ? m.err_code : (m.err_code ? m.err_code : base.hril_error);
             g_report.OnSmsReport(slot, make_resp_info(req_ptr, base.hril_error),
-                base.hril_error == 0 ? (const uint8_t *)&sr : NULL,
-                base.hril_error == 0 ? sizeof(sr) : 0);
+                (const uint8_t *)&sr, sizeof(sr));
         } else if (!is_evt && g_report.OnSmsReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            char empty_pdu[1] = "";
+            HRilSmsResponse sr;
+            memset(&sr, 0, sizeof(sr));
+            sr.pdu = empty_pdu;
+            sr.errCode = err;
+            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&sr, sizeof(sr));
         }
         break;
 
@@ -1814,7 +2287,13 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 sizeof(sc));
         } else if (!is_evt && g_report.OnSmsReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            char empty_addr[] = "";
+            HRilServiceCenterAddress sc;
+            memset(&sc, 0, sizeof(sc));
+            sc.tosca = 145;
+            sc.address = empty_addr;
+            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&sc, sizeof(sc));
         }
         break;
 
@@ -1927,7 +2406,10 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 (size_t)out_cnt * sizeof(HRilCBConfigInfo));
         } else if (!is_evt && g_report.OnSmsReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            HRilCBConfigInfo empty_cb;
+            memset(&empty_cb, 0, sizeof(empty_cb));
+            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&empty_cb, sizeof(empty_cb));
         }
         break;
 
@@ -1960,7 +2442,10 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 sizeof(HRilCdmaCBConfigInfo));
         } else if (!is_evt && g_report.OnSmsReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            HRilCdmaCBConfigInfo empty_cdma;
+            memset(&empty_cdma, 0, sizeof(empty_cdma));
+            g_report.OnSmsReport(slot, make_resp_info(req_ptr, err),
+                (const uint8_t *)&empty_cdma, sizeof(empty_cdma));
         }
         break;
 
@@ -1993,6 +2478,16 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         break;
 
     case DIJUN_RIL_OP_SET_NR_OPTION_MODE:
+        if (!is_evt) {
+            if (base.hril_error == HRIL_ERR_SUCCESS && req_aux0 >= 1 && req_aux0 <= 4) {
+                g_nr_option_mode[slot] = req_aux0 - 1;
+            }
+            if (g_report.OnNetworkReport) {
+                g_report.OnNetworkReport(slot, make_resp_info(req_ptr, base.hril_error), NULL, 0);
+            }
+        }
+        break;
+
     case DIJUN_RIL_OP_SET_DEVICE_STATE:
         if (g_report.OnNetworkReport) {
             int32_t err = (base.hril_error == HRIL_ERR_INVALID_PARAMETER) ? HRIL_ERR_SUCCESS : base.hril_error;
@@ -2001,19 +2496,24 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         break;
 
     case DIJUN_RIL_OP_GET_NR_OPTION_MODE:
-        if (len >= sizeof(struct dijun_ril_scalar_msg) && base.hril_error == 0 && g_report.OnNetworkReport) {
+        if (!is_evt && len >= sizeof(struct dijun_ril_scalar_msg) && base.hril_error == 0 && g_report.OnNetworkReport) {
             struct dijun_ril_scalar_msg m;
             memcpy(&m, buf, sizeof(m));
-            int32_t nr_mode = m.value0 ? m.value0 : g_nr_option_mode[slot];
-            g_report.OnNetworkReport(
-                slot, make_resp_info(req_ptr, HRIL_ERR_SUCCESS), (const uint8_t *)&nr_mode, sizeof(nr_mode));
-        } else if (base.hril_error == HRIL_ERR_INVALID_PARAMETER && g_report.OnNetworkReport) {
-            int32_t nr_mode = 3;
-            g_report.OnNetworkReport(
-                slot, make_resp_info(req_ptr, HRIL_ERR_SUCCESS), (const uint8_t *)&nr_mode, sizeof(nr_mode));
+            if (m.value0 >= 0 && m.value0 <= 3) {
+                int32_t nr_mode = m.value0;
+                g_nr_option_mode[slot] = nr_mode;
+                g_report.OnNetworkReport(
+                    slot, make_resp_info(req_ptr, HRIL_ERR_SUCCESS), (const uint8_t *)&nr_mode, sizeof(nr_mode));
+            } else {
+                int32_t zero_mode = 0;
+                g_report.OnNetworkReport(
+                    slot, make_resp_info(req_ptr, HRIL_ERR_INVALID_RESPONSE), (const uint8_t *)&zero_mode, sizeof(zero_mode));
+            }
         } else if (!is_evt && g_report.OnNetworkReport) {
             int32_t err = base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE;
-            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, err), NULL, 0);
+            int32_t zero_mode = 0;
+            g_report.OnNetworkReport(
+                slot, make_resp_info(req_ptr, err), (const uint8_t *)&zero_mode, sizeof(zero_mode));
         }
         break;
 
@@ -2023,8 +2523,8 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             g_report.OnNetworkReport(
                 slot,
                 make_resp_info(req_ptr, err),
-                (err == 0) ? (const uint8_t *)&g_empty_ssb_sentinel : NULL,
-                (err == 0) ? sizeof(g_empty_ssb_sentinel) : 0);
+                (const uint8_t *)&g_empty_ssb_sentinel,
+                sizeof(g_empty_ssb_sentinel));
         }
         break;
 
@@ -2215,23 +2715,23 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         break;
 
     case DIJUN_RIL_OP_IMS_GET_SMS_CONFIG:
-        if (ims_is_enabled() && g_has_report_ext && g_report_ext.OnImsReport) {
-            int32_t cfg = g_ims_sms_cfg[slot];
-            int32_t err = base.hril_error;
-            if (len >= sizeof(struct dijun_ril_scalar_msg) && err == 0) {
+        if (g_has_report_ext && g_report_ext.OnImsReport) {
+            int32_t cfg = ims_is_enabled() ? g_ims_sms_cfg[slot] : 0;
+            int32_t err = ims_is_enabled() ? base.hril_error : HRIL_ERR_RADIO_NOT_AVAILABLE;
+            if (ims_is_enabled() && len >= sizeof(struct dijun_ril_scalar_msg) && err == 0) {
                 struct dijun_ril_scalar_msg m;
                 memcpy(&m, buf, sizeof(m));
                 cfg = m.value0 ? 1 : 0;
                 g_ims_sms_cfg[slot] = cfg;
-            } else if (err == HRIL_ERR_INVALID_PARAMETER) {
+            } else if (ims_is_enabled() && err == HRIL_ERR_INVALID_PARAMETER) {
                 err = HRIL_ERR_SUCCESS;
                 cfg = g_ims_sms_cfg[slot];
             }
+            /* .115 libhril_ext.z.so:0x3c8f0 rejects NULL/len!=4 BEFORE reportInfo.error,
+             * which leaves ImsSmsHandler::ImsGetSmsConfigResponse with nullptr RadioResponseInfo.
+             * Always deliver valid 4-byte int32_t payload alongside real err. */
             ReportInfo ri = make_resp_info(req_ptr, err);
-            g_report_ext.OnImsReport(
-                slot, &ri, err == 0 ? (const uint8_t *)&cfg : NULL, err == 0 ? sizeof(cfg) : 0);
-        } else if (!is_evt) {
-            fail_report_ims(req_ptr, HRIL_ERR_RADIO_NOT_AVAILABLE);
+            g_report_ext.OnImsReport(slot, &ri, (const uint8_t *)&cfg, sizeof(cfg));
         }
         break;
 
@@ -2268,9 +2768,10 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
 
     case DIJUN_RIL_OP_GET_CELL_INFO:
     case DIJUN_RIL_EVT_CELL_INFO_CHANGED:
-        if (len >= sizeof(struct dijun_ril_cell_info_msg)) {
+        if (len >= offsetof(struct dijun_ril_cell_info_msg, cell_time_ns)) {
             struct dijun_ril_cell_info_msg m;
-            memcpy(&m, buf, sizeof(m));
+            memset(&m, 0, sizeof(m));
+            memcpy(&m, buf, len < sizeof(m) ? len : sizeof(m));
             pthread_mutex_lock(&g_lock);
             memset(&g_cell_cache[slot], 0, sizeof(g_cell_cache[slot]));
             if (m.valid && base.hril_error == 0) {
@@ -2285,6 +2786,7 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 if (pos_rsrp > 140) pos_rsrp = 140;
 
                 g_cell_cache[slot].valid = 1;
+                g_cell_cache[slot].cell_time_ns = (m.cell_time_ns > 0) ? m.cell_time_ns : monotonic_ns_vendor();
                 g_cell_cache[slot].cell.ratType = m.rat_type;
                 g_cell_cache[slot].cell.mcc = m.mcc;
                 g_cell_cache[slot].cell.mnc = m.mnc;
@@ -2314,6 +2816,33 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             emit_cell_list_report(slot, req_ptr, is_evt, base.hril_error);
         } else if (!is_evt) {
             emit_cell_list_report(slot, req_ptr, 0, base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE);
+        }
+        break;
+
+    case DIJUN_RIL_OP_GET_PHY_CHNL_CFG:
+    case DIJUN_RIL_EVT_PHY_CHNL_CFG_CHANGED:
+        if (len >= sizeof(struct dijun_ril_phy_chnl_list_msg)) {
+            struct dijun_ril_phy_chnl_list_msg m;
+            memcpy(&m, buf, sizeof(m));
+            if (m.count < 0) m.count = 0;
+            if (m.count > DIJUN_RIL_MAX_PHY_CHNL_ITEMS) m.count = DIJUN_RIL_MAX_PHY_CHNL_ITEMS;
+            pthread_mutex_lock(&g_lock);
+            if (base.hril_error == 0) {
+                g_phy_chnl_cache[slot] = m;
+            } else if (is_evt) {
+                memset(&g_phy_chnl_cache[slot], 0, sizeof(g_phy_chnl_cache[slot]));
+            }
+            pthread_mutex_unlock(&g_lock);
+            nr_ca_on_phy_chnl_update(slot, &m, base.hril_error, is_evt);
+            emit_phy_chnl_list_report(slot, req_ptr, is_evt, base.hril_error);
+        } else if (!is_evt) {
+            emit_phy_chnl_list_report(slot, req_ptr, 0, base.hril_error ? base.hril_error : HRIL_ERR_INVALID_RESPONSE);
+        }
+        break;
+
+    case DIJUN_RIL_OP_SET_NOTIFICATION_FILTER:
+        if (!is_evt && g_has_report && g_report.OnNetworkReport) {
+            g_report.OnNetworkReport(slot, make_resp_info(req_ptr, base.hril_error), NULL, 0);
         }
         break;
 
@@ -2442,6 +2971,10 @@ static int ensure_connected_locked(void)
         return err;
     }
     g_sock_fd = fd;
+    g_last_noti_radio_valid[0] = 0;
+    g_last_noti_radio_valid[1] = 0;
+    g_last_noti_radio_state[0] = -1;
+    g_last_noti_radio_state[1] = -1;
     return g_sock_fd;
 }
 
@@ -2460,6 +2993,7 @@ static void *ril_rx_loop(void *arg)
         pthread_mutex_unlock(&g_lock);
 
         if (fd < 0) {
+            nr_ca_tick_hysteresis();
             usleep(20000);
             continue;
         }
@@ -2470,6 +3004,7 @@ static void *ril_rx_loop(void *arg)
         pfd.revents = 0;
         int pr = poll(&pfd, 1, 50);
         if (pr <= 0) {
+            nr_ca_tick_hysteresis();
             continue;
         }
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -2601,6 +3136,375 @@ static void fail_report_sms(const ReqDataInfo *req, int32_t err)
     fail_report_common(g_report.OnSmsReport, req, err);
 }
 
+/* Typed error reporters for .115 libhril.z.so / libhril_ext.z.so callbacks that validate
+ * response != NULL && responseLen == expected BEFORE checking reportInfo.error.
+ * Every helper faithfully preserves `err` in ReportInfo (never faking success). */
+static void fail_report_modem_str(const ReqDataInfo *req, int32_t err, const char *cached)
+{
+    if (!req || !g_report.OnModemReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    const char *s = (cached && cached[0]) ? cached : "-";
+    g_report.OnModemReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)s, strlen(s));
+}
+
+static void fail_report_sim_status(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_iccid[1] = "";
+    HRilCardState cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.index = raw_slot;
+    cs.simType = 0;
+    cs.simState = HRIL_SIM_NOT_INSERTED;
+    cs.iccid = empty_iccid;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&cs, sizeof(cs));
+}
+
+static void fail_report_signal(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilRssi rssi;
+    memset(&rssi, 0, sizeof(rssi));
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&rssi, sizeof(rssi));
+}
+
+static void fail_report_reg_status(const ReqDataInfo *req, int32_t err, int is_ps)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilRegStatusInfo reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.regType = is_ps ? 2 : 1;
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&reg, sizeof(reg));
+}
+
+static void fail_report_operator_info(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_s[1] = "";
+    char *ptrs[3] = {empty_s, empty_s, empty_s};
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)ptrs, sizeof(ptrs));
+}
+
+static void fail_report_network_int32(const ReqDataInfo *req, int32_t err, int32_t val)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&val, sizeof(val));
+}
+
+static void fail_report_nr_ssb_id(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err),
+                             (const uint8_t *)&g_empty_ssb_sentinel, sizeof(g_empty_ssb_sentinel));
+}
+
+static void fail_report_modem_int32(const ReqDataInfo *req, int32_t err, int32_t val)
+{
+    if (!req || !g_report.OnModemReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnModemReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&val, sizeof(val));
+}
+
+static void fail_report_voice_radio_tech(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnModemReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilVoiceRadioInfo vri;
+    fill_voice_radio_info(&vri, HRIL_TECH_UNKNOWN);
+    g_report.OnModemReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&vri, sizeof(vri));
+}
+
+static void fail_report_sim_int32(const ReqDataInfo *req, int32_t err, int32_t val)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&val, sizeof(val));
+}
+
+static void fail_report_sim_empty_str(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)"", 0);
+}
+
+static void fail_report_sim_io(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_io[1] = "";
+    HRilSimIOResponse io_resp;
+    memset(&io_resp, 0, sizeof(io_resp));
+    io_resp.response = empty_io;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err),
+                         (const uint8_t *)&io_resp, sizeof(io_resp));
+}
+
+static void fail_report_sim_open_ch(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_resp[1] = "";
+    HRilOpenLogicalChannelResponse och;
+    memset(&och, 0, sizeof(och));
+    och.response = empty_resp;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err),
+                         (const uint8_t *)&och, sizeof(och));
+}
+
+static void fail_report_sim_void(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err), NULL, 0);
+}
+
+static void fail_report_sim_lock_status(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    struct {
+        int32_t result;
+        int32_t remain;
+    } lock_resp;
+    lock_resp.result = (err == HRIL_ERR_SUCCESS) ? 0 : -1;
+    lock_resp.remain = -1;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err),
+                         (const uint8_t *)&lock_resp, sizeof(lock_resp));
+}
+
+static void fail_report_cell_list(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilCellListVendor empty_list;
+    memset(&empty_list, 0, sizeof(empty_list));
+    empty_list.itemNum = 0;
+    empty_list.pad0 = 0;
+    empty_list.cellPtr = g_empty_cell_sentinel;
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err),
+                             (const uint8_t *)&empty_list, sizeof(empty_list));
+}
+
+static void fail_report_radio_protocol(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSimReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilRadioProtocol rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.modemId = raw_slot;
+    g_report.OnSimReport(raw_slot, make_resp_info(orig, err),
+                         (const uint8_t *)&rp, sizeof(rp));
+}
+
+static void fail_report_phy_chnl_cfg(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnNetworkReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilChannelConfigInfoList empty_lst;
+    memset(&empty_lst, 0, sizeof(empty_lst));
+    g_report.OnNetworkReport(raw_slot, make_resp_info(orig, err),
+                             (const uint8_t *)&empty_lst, sizeof(empty_lst));
+}
+
+static void fail_report_call_int32(const ReqDataInfo *req, int32_t err, int32_t val)
+{
+    if (!req || !g_report.OnCallReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnCallReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&val, sizeof(val));
+}
+
+static void fail_report_sms_send_resp(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSmsReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_pdu[1] = "";
+    HRilSmsResponse sr;
+    memset(&sr, 0, sizeof(sr));
+    sr.pdu = empty_pdu;
+    sr.errCode = err;
+    g_report.OnSmsReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&sr, sizeof(sr));
+}
+
+static void fail_report_smsc_addr(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSmsReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_addr[1] = "";
+    HRilServiceCenterAddress sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.tosca = 145;
+    sc.address = empty_addr;
+    g_report.OnSmsReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&sc, sizeof(sc));
+}
+
+static void fail_report_cb_config(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSmsReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilCBConfigInfo empty_cb;
+    memset(&empty_cb, 0, sizeof(empty_cb));
+    g_report.OnSmsReport(raw_slot, make_resp_info(orig, err),
+                         (const uint8_t *)&empty_cb, sizeof(empty_cb));
+}
+
+static void fail_report_cdma_cb_config(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnSmsReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    HRilCdmaCBConfigInfo empty_cdma;
+    memset(&empty_cdma, 0, sizeof(empty_cdma));
+    g_report.OnSmsReport(raw_slot, make_resp_info(orig, err),
+                         (const uint8_t *)&empty_cdma, sizeof(empty_cdma));
+}
+
+static void fail_report_pdp_activate(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnDataReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    char empty_s[1] = "";
+    HRilDataCallResponse dcr;
+    memset(&dcr, 0, sizeof(dcr));
+    dcr.reason = err;
+    dcr.retryTime = -1;
+    dcr.cid = -1;
+    dcr.active = 0;
+    dcr.type = empty_s;
+    dcr.netPortName = empty_s;
+    dcr.address = empty_s;
+    dcr.dns = empty_s;
+    dcr.dnsSec = empty_s;
+    dcr.gateway = empty_s;
+    dcr.pCscfPrimAddr = empty_s;
+    dcr.pCscfSecAddr = empty_s;
+    g_report.OnDataReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&dcr, sizeof(dcr));
+}
+
+static void fail_report_pdp_list(const ReqDataInfo *req, int32_t err)
+{
+    if (!req || !g_report.OnDataReport || !g_has_report) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    g_report.OnDataReport(raw_slot, make_resp_info(orig, err), (const uint8_t *)&g_empty_pdp_sentinel, 0);
+}
+
+static void fail_report_ims_int32(const ReqDataInfo *req, int32_t err, int32_t val)
+{
+    if (!req || !g_report_ext.OnImsReport || !g_has_report_ext) return;
+    int32_t raw_slot = req->slotId;
+    if (raw_slot < 0 || raw_slot >= 8) return;
+    ReqDataInfo *orig = valid_slot(raw_slot)
+                        ? take_pending_req(raw_slot, req->serial, (ReqDataInfo *)req)
+                        : (ReqDataInfo *)req;
+    ReportInfo ri = make_resp_info(orig, err);
+    g_report_ext.OnImsReport(raw_slot, &ri, (const uint8_t *)&val, sizeof(val));
+}
+
 static struct dijun_ril_req_base fill_req_base(const ReqDataInfo *req, int32_t arg0)
 {
     struct dijun_ril_req_base b;
@@ -2629,7 +3533,9 @@ static void VendorSetRadioState(const ReqDataInfo *req, int32_t fun, int32_t rst
     if (fun == 0) {
         pthread_mutex_lock(&g_lock);
         memset(&g_cell_cache[s], 0, sizeof(g_cell_cache[s]));
+        memset(&g_phy_chnl_cache[s], 0, sizeof(g_phy_chnl_cache[s]));
         pthread_mutex_unlock(&g_lock);
+        nr_ca_on_radio_state(s, 0);
     }
     if (g_at_mode) {
         char cmd[32], resp[256];
@@ -2661,14 +3567,14 @@ static void VendorGetRadioState(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_modem(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_modem_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
     if (g_at_mode) {
         char resp[256], line[64];
         int rc = at_transact(s, "AT+CFUN?", resp, sizeof(resp));
-        int32_t state = g_at_radio_state[s];
+        int32_t state = (rc == 0) ? g_at_radio_state[s] : 0;
         if (rc == 0) {
             extract_first_token_line(resp, "+CFUN", line, sizeof(line));
             if (isdigit((unsigned char)line[0])) {
@@ -2680,14 +3586,14 @@ static void VendorGetRadioState(const ReqDataInfo *req)
             g_report.OnModemReport(
                 s,
                 make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE),
-                rc == 0 ? (const uint8_t *)&state : NULL,
-                rc == 0 ? sizeof(state) : 0);
+                (const uint8_t *)&state,
+                sizeof(state));
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_RADIO_STATE, &m, sizeof(m)) < 0) {
-        fail_report_modem(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_modem_int32(req, HRIL_ERR_RADIO_NOT_AVAILABLE, 0);
     }
 }
 
@@ -2695,29 +3601,38 @@ static void VendorGetImei(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_modem(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_modem_str(req, HRIL_ERR_INVALID_PARAMETER, NULL);
         return;
     }
     int s = clamp_slot(req->slotId);
     if (g_at_mode) {
         char resp[256], imei[64];
+        imei[0] = '\0';
         int rc = at_transact(s, "AT+CGSN", resp, sizeof(resp));
         extract_first_token_line(resp, "+CGSN", imei, sizeof(imei));
         if (!imei[0]) {
             extract_first_token_line(resp, NULL, imei, sizeof(imei));
         }
-        if (g_report.OnModemReport) {
-            g_report.OnModemReport(
-                s,
-                make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE),
-                rc == 0 ? (const uint8_t *)imei : NULL,
-                rc == 0 ? strlen(imei) : 0);
+        if (rc == 0 && imei[0]) {
+            if (g_report.OnModemReport) {
+                g_report.OnModemReport(
+                    s,
+                    make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS),
+                    (const uint8_t *)imei,
+                    strlen(imei));
+            }
+        } else {
+            fail_report_modem_str(req, HRIL_ERR_RADIO_NOT_AVAILABLE, NULL);
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_IMEI, &m, sizeof(m)) < 0) {
-        fail_report_modem(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        char cached[32];
+        pthread_mutex_lock(&g_lock);
+        copy_cstr(cached, sizeof(cached), g_cached_imei[s]);
+        pthread_mutex_unlock(&g_lock);
+        fail_report_modem_str(req, HRIL_ERR_RADIO_NOT_AVAILABLE, cached);
     }
 }
 
@@ -2725,7 +3640,7 @@ static void VendorGetImeiSv(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_modem(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_modem_str(req, HRIL_ERR_INVALID_PARAMETER, NULL);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -2738,7 +3653,7 @@ static void VendorGetImeiSv(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_IMEISV, &m, sizeof(m)) < 0) {
-        fail_report_modem(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_modem_str(req, HRIL_ERR_RADIO_NOT_AVAILABLE, NULL);
     }
 }
 
@@ -2803,12 +3718,13 @@ static void VendorGetBasebandVersion(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_modem(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_modem_str(req, HRIL_ERR_INVALID_PARAMETER, NULL);
         return;
     }
     int s = clamp_slot(req->slotId);
     if (g_at_mode) {
         char resp[256], ver[128];
+        ver[0] = '\0';
         int rc = at_transact(s, "AT+CGMR", resp, sizeof(resp));
         extract_first_token_line(resp, "+CGMR", ver, sizeof(ver));
         if (!ver[0]) {
@@ -2818,18 +3734,26 @@ static void VendorGetBasebandVersion(const ReqDataInfo *req)
             rc = at_transact(s, "ATI", resp, sizeof(resp));
             extract_first_token_line(resp, NULL, ver, sizeof(ver));
         }
-        if (g_report.OnModemReport) {
-            g_report.OnModemReport(
-                s,
-                make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE),
-                rc == 0 ? (const uint8_t *)ver : NULL,
-                rc == 0 ? strlen(ver) : 0);
+        if (rc == 0 && ver[0]) {
+            if (g_report.OnModemReport) {
+                g_report.OnModemReport(
+                    s,
+                    make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS),
+                    (const uint8_t *)ver,
+                    strlen(ver));
+            }
+        } else {
+            fail_report_modem_str(req, HRIL_ERR_RADIO_NOT_AVAILABLE, NULL);
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_BASEBAND_VERSION, &m, sizeof(m)) < 0) {
-        fail_report_modem(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        char cached[128];
+        pthread_mutex_lock(&g_lock);
+        copy_cstr(cached, sizeof(cached), g_cached_baseband[s]);
+        pthread_mutex_unlock(&g_lock);
+        fail_report_modem_str(req, HRIL_ERR_RADIO_NOT_AVAILABLE, cached);
     }
 }
 
@@ -2837,7 +3761,7 @@ static void VendorGetVoiceRadioTech(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_modem(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_voice_radio_tech(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -2852,7 +3776,7 @@ static void VendorGetVoiceRadioTech(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_VOICE_RADIO_TECH, &m, sizeof(m)) < 0) {
-        fail_report_modem(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_voice_radio_tech(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -2886,7 +3810,7 @@ static void VendorGetSimStatus(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sim_status(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -2931,7 +3855,7 @@ static void VendorGetSimStatus(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_SIM_STATUS, &m, sizeof(m)) < 0) {
-        fail_report_sim(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_sim_status(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -2973,7 +3897,7 @@ static void VendorGetSimIO(const ReqDataInfo *req, const HRilSimIO *data, size_t
     (void)len;
     if (!req) return;
     if (!valid_slot(req->slotId) || !data) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sim_io(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3006,8 +3930,8 @@ static void VendorGetSimIO(const ReqDataInfo *req, const HRilSimIO *data, size_t
             g_report.OnSimReport(
                 s,
                 make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_GENERIC_FAILURE),
-                rc == 0 ? (const uint8_t *)&io_resp : NULL,
-                rc == 0 ? sizeof(io_resp) : 0);
+                (const uint8_t *)&io_resp,
+                sizeof(io_resp));
         }
         return;
     }
@@ -3024,7 +3948,157 @@ static void VendorGetSimIO(const ReqDataInfo *req, const HRilSimIO *data, size_t
     copy_cstr(m.data, sizeof(m.data), data->data);
     copy_cstr(m.pin2, sizeof(m.pin2), data->pin2);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_SIM_IO, &m, sizeof(m)) < 0) {
-        fail_report_sim(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_sim_io(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+    }
+}
+
+static void VendorSimOpenLogicalChannel(const ReqDataInfo *req, const char *appID, int32_t p2)
+{
+    if (!req) return;
+    if (!valid_slot(req->slotId)) {
+        fail_report_sim_open_ch(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
+    int bad_ptr = 0;
+    struct dijun_ril_sim_open_ch_req m;
+    memset(&m, 0, sizeof(m));
+    m.base = fill_req_base(req, p2);
+    m.p2 = p2;
+    copy_cstr_checked(m.aid, sizeof(m.aid), appID, &bad_ptr);
+    if (bad_ptr || m.aid[0] == '\0') {
+        fail_report_sim_open_ch(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (g_at_mode) {
+        int s = clamp_slot(req->slotId);
+        char cmd[128], resp[256], line[64];
+        snprintf(cmd, sizeof(cmd), "AT+CCHO=\"%s\"", m.aid);
+        HRilOpenLogicalChannelResponse och;
+        memset(&och, 0, sizeof(och));
+        char empty_str[1] = "";
+        och.response = empty_str;
+        int32_t err = HRIL_ERR_GENERIC_FAILURE;
+        if (at_transact(s, cmd, resp, sizeof(resp)) == 0) {
+            extract_first_token_line(resp, "+CCHO", line, sizeof(line));
+            int ch = atoi(line);
+            if (ch > 0 && ch <= 19) {
+                och.channelId = ch;
+                och.sw1 = 0x90;
+                och.sw2 = 0x00;
+                err = HRIL_ERR_SUCCESS;
+            }
+        }
+        if (g_report.OnSimReport) {
+            g_report.OnSimReport(s, make_resp_info((ReqDataInfo *)req, err),
+                                 (const uint8_t *)&och, sizeof(och));
+        }
+        return;
+    }
+    if (send_ril_req(req, DIJUN_RIL_OP_ICC_OPEN_LOGICAL_CHANNEL, &m, sizeof(m)) < 0) {
+        fail_report_sim_open_ch(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+    }
+}
+
+static void VendorSimCloseLogicalChannel(const ReqDataInfo *req, int32_t channelId)
+{
+    if (!req) return;
+    if (!valid_slot(req->slotId) || channelId <= 0) {
+        fail_report_sim_void(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (g_at_mode) {
+        int s = clamp_slot(req->slotId);
+        char cmd[64], resp[128];
+        snprintf(cmd, sizeof(cmd), "AT+CCHC=%d", channelId);
+        int rc = at_transact(s, cmd, resp, sizeof(resp));
+        if (g_report.OnSimReport) {
+            g_report.OnSimReport(
+                s,
+                make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_GENERIC_FAILURE),
+                NULL, 0);
+        }
+        return;
+    }
+    struct dijun_ril_sim_close_ch_req m;
+    memset(&m, 0, sizeof(m));
+    m.base = fill_req_base(req, channelId);
+    m.channel_id = channelId;
+    if (send_ril_req(req, DIJUN_RIL_OP_ICC_CLOSE_LOGICAL_CHANNEL, &m, sizeof(m)) < 0) {
+        fail_report_sim_void(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+    }
+}
+
+static void VendorSimTransmitApduLogicalChannel(const ReqDataInfo *req, const HRilApduSimIO *data, size_t len)
+{
+    if (!req) return;
+    if (!valid_slot(req->slotId) || !data || !is_plausible_user_ptr(data, 4u) ||
+        (len != 0u && len < sizeof(HRilApduSimIO)) || data->channelId <= 0) {
+        fail_report_sim_io(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
+    int bad_ptr = 0;
+    struct dijun_ril_sim_apdu_logical_req m;
+    memset(&m, 0, sizeof(m));
+    m.base = fill_req_base(req, data->channelId);
+    m.channel_id = data->channelId;
+    m.cla = data->type;
+    m.ins = data->instruction;
+    m.p1 = data->p1;
+    m.p2 = data->p2;
+    m.p3 = data->p3;
+    m.is_es10 = ((data->instruction & 0xFF) == 0xE2) ? 1 : 0;
+    copy_cstr_checked(m.data, sizeof(m.data), data->data, &bad_ptr);
+    if (bad_ptr) {
+        fail_report_sim_io(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
+    if (g_at_mode) {
+        int s = clamp_slot(req->slotId);
+        char apdu_hex[600];
+        size_t dlen = strlen(m.data);
+        if (m.p3 >= 0) {
+            snprintf(apdu_hex, sizeof(apdu_hex), "%02X%02X%02X%02X%02X%s",
+                     m.cla & 0xFF, m.ins & 0xFF, m.p1 & 0xFF, m.p2 & 0xFF, m.p3 & 0xFF, m.data);
+        } else {
+            snprintf(apdu_hex, sizeof(apdu_hex), "%02X%02X%02X%02X%s",
+                     m.cla & 0xFF, m.ins & 0xFF, m.p1 & 0xFF, m.p2 & 0xFF, m.data);
+        }
+        (void)dlen;
+        char cmd[700], resp[1200], line[600];
+        snprintf(cmd, sizeof(cmd), "AT+CGLA=%d,%zu,\"%s\"", m.channel_id, strlen(apdu_hex), apdu_hex);
+        HRilSimIOResponse io_resp;
+        memset(&io_resp, 0, sizeof(io_resp));
+        char hex_out[544];
+        hex_out[0] = '\0';
+        int32_t err = HRIL_ERR_GENERIC_FAILURE;
+        if (at_transact(s, cmd, resp, sizeof(resp)) == 0) {
+            extract_first_token_line(resp, "+CGLA", line, sizeof(line));
+            const char *q1 = strchr(line, '"');
+            const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+            if (q1 && q2 && (size_t)(q2 - q1 - 1) >= 4u) {
+                size_t total = (size_t)(q2 - q1 - 1);
+                size_t body = total - 4u;
+                if (body >= sizeof(hex_out)) body = sizeof(hex_out) - 1u;
+                memcpy(hex_out, q1 + 1, body);
+                hex_out[body] = '\0';
+                char sws[5];
+                memcpy(sws, q2 - 4, 4);
+                sws[4] = '\0';
+                unsigned sw = (unsigned)strtoul(sws, NULL, 16);
+                io_resp.sw1 = (int32_t)((sw >> 8) & 0xFFu);
+                io_resp.sw2 = (int32_t)(sw & 0xFFu);
+                err = HRIL_ERR_SUCCESS;
+            }
+        }
+        io_resp.response = hex_out;
+        if (g_report.OnSimReport) {
+            g_report.OnSimReport(s, make_resp_info((ReqDataInfo *)req, err),
+                                 (const uint8_t *)&io_resp, sizeof(io_resp));
+        }
+        return;
+    }
+    if (send_ril_req(req, DIJUN_RIL_OP_ICC_TRANSMIT_APDU_LOGICAL, &m, sizeof(m)) < 0) {
+        fail_report_sim_io(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -3033,7 +4107,7 @@ static void VendorGetSimLockStatus(const ReqDataInfo *req, const HRilSimLockInfo
     (void)len;
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sim_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3085,7 +4159,7 @@ static void VendorGetRadioProtocol(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_radio_protocol(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3112,7 +4186,7 @@ static void VendorGetSimImsi(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sim_empty_str(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3124,14 +4198,14 @@ static void VendorGetSimImsi(const ReqDataInfo *req)
             g_report.OnSimReport(
                 s,
                 make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_GENERIC_FAILURE),
-                rc == 0 ? (const uint8_t *)imsi : NULL,
+                rc == 0 ? (const uint8_t *)imsi : (const uint8_t *)"",
                 rc == 0 ? strlen(imsi) : 0);
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_IMSI, &m, sizeof(m)) < 0) {
-        fail_report_sim(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_sim_empty_str(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -3163,12 +4237,12 @@ static void VendorUnlockPin(const ReqDataInfo *req, const char *pin)
     (void)pin;
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sim_lock_status(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_UNLOCK_PIN, &m, sizeof(m)) < 0) {
-        fail_report_sim(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_sim_lock_status(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -3176,7 +4250,7 @@ static void VendorGetSignalStrength(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_signal(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3216,22 +4290,23 @@ static void VendorGetSignalStrength(const ReqDataInfo *req)
             g_report.OnNetworkReport(
                 s,
                 make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE),
-                rc == 0 ? (const uint8_t *)&rssi : NULL,
-                rc == 0 ? sizeof(rssi) : 0);
+                (const uint8_t *)&rssi,
+                sizeof(rssi));
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_SIGNAL_STRENGTH, &m, sizeof(m)) < 0) {
-        fail_report_network(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_signal(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
 static void VendorGetRegStatusCommon(const ReqDataInfo *req, uint16_t opcode)
 {
     if (!req) return;
+    int is_ps = (opcode == DIJUN_RIL_OP_GET_PS_REG_STATUS) ? 1 : 0;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_reg_status(req, HRIL_ERR_INVALID_PARAMETER, is_ps);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3240,7 +4315,7 @@ static void VendorGetRegStatusCommon(const ReqDataInfo *req, uint16_t opcode)
         int rc = at_transact(s, "AT+C5GREG?", resp, sizeof(resp));
         HRilRegStatusInfo reg;
         memset(&reg, 0, sizeof(reg));
-        reg.regType = (opcode == DIJUN_RIL_OP_GET_PS_REG_STATUS) ? 2 : 1;
+        reg.regType = is_ps ? 2 : 1;
         if (rc == 0) {
             extract_first_token_line(resp, "+C5GREG", line, sizeof(line));
             int n = 0, stat = 0;
@@ -3266,14 +4341,14 @@ static void VendorGetRegStatusCommon(const ReqDataInfo *req, uint16_t opcode)
             g_report.OnNetworkReport(
                 s,
                 make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE),
-                rc == 0 ? (const uint8_t *)&reg : NULL,
-                rc == 0 ? sizeof(reg) : 0);
+                (const uint8_t *)&reg,
+                sizeof(reg));
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, opcode, &m, sizeof(m)) < 0) {
-        fail_report_network(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_reg_status(req, HRIL_ERR_RADIO_NOT_AVAILABLE, is_ps);
     }
 }
 
@@ -3291,7 +4366,7 @@ static void VendorGetOperatorInfo(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_operator_info(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3319,14 +4394,14 @@ static void VendorGetOperatorInfo(const ReqDataInfo *req)
             g_report.OnNetworkReport(
                 s,
                 make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE),
-                rc == 0 ? (const uint8_t *)ptrs : NULL,
-                rc == 0 ? sizeof(ptrs) : 0);
+                (const uint8_t *)ptrs,
+                sizeof(ptrs));
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_OPERATOR_INFO, &m, sizeof(m)) < 0) {
-        fail_report_network(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_operator_info(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -3334,23 +4409,28 @@ static void VendorGetPreferredNetwork(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_network_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_PREFERRED_NETWORK, &m, sizeof(m)) < 0) {
-        fail_report_network(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_network_int32(req, HRIL_ERR_RADIO_NOT_AVAILABLE, 0);
     }
 }
 
 static void VendorSetPreferredNetwork(const ReqDataInfo *req, const int32_t *preferredNetworkType)
 {
     if (!req) return;
-    if (!valid_slot(req->slotId)) {
+    if (!valid_slot(req->slotId) || !preferredNetworkType) {
         fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
-    struct dijun_ril_req_base m = fill_req_base(req, preferredNetworkType ? *preferredNetworkType : 0);
+    int32_t pmode = *preferredNetworkType;
+    if (!((pmode >= 0 && pmode <= 22) || (pmode >= 31 && pmode <= 41))) {
+        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
+    struct dijun_ril_req_base m = fill_req_base(req, pmode);
     if (send_ril_req(req, DIJUN_RIL_OP_SET_PREFERRED_NETWORK, &m, sizeof(m)) < 0) {
         fail_report_network(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
@@ -3362,7 +4442,7 @@ static void VendorGetNeighboringCellInfoList(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_cell_list(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3383,7 +4463,7 @@ static void VendorGetCurrentCellInfo(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_cell_list(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3403,7 +4483,13 @@ static void VendorGetNetworkSearchInformation(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        if (g_has_report && g_report.OnNetworkReport && req->slotId >= 0 && req->slotId < 8) {
+            g_report.OnNetworkReport(
+                req->slotId,
+                make_resp_info((ReqDataInfo *)req, HRIL_ERR_INVALID_PARAMETER),
+                g_empty_oper_sentinel,
+                sizeof(g_empty_oper_sentinel));
+        }
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3434,7 +4520,7 @@ static void VendorGetNetworkSelectionMode(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_network_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3507,11 +4593,17 @@ static void VendorSetLocateUpdates(const ReqDataInfo *req, int32_t regNotifyMode
 
 static void VendorSetNotificationFilter(const ReqDataInfo *req, const int32_t *newFilter)
 {
-    (void)newFilter;
     if (!req) return;
     if (!valid_slot(req->slotId) && !is_vsim_slot(req->slotId)) {
         fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
         return;
+    }
+    int32_t flt = newFilter ? *newFilter : 0x1f;
+    if (valid_slot(req->slotId) && !g_at_mode) {
+        struct dijun_ril_req_base m = fill_req_base(req, flt);
+        if (send_ril_req(req, DIJUN_RIL_OP_SET_NOTIFICATION_FILTER, &m, sizeof(m)) == 0) {
+            return;
+        }
     }
     if (g_has_report && g_report.OnNetworkReport) {
         g_report.OnNetworkReport(
@@ -3573,7 +4665,7 @@ static void VendorGetRrcConnectionState(const ReqDataInfo *req)
         return;
     }
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_network_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3624,7 +4716,7 @@ static void activate_pdp_impl(const ReqDataInfo *req, const HRilDataInfo *data, 
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_data(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_pdp_activate(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -3672,7 +4764,7 @@ static void activate_pdp_impl(const ReqDataInfo *req, const HRilDataInfo *data, 
     struct dijun_ril_activate_pdp_req m;
     fill_pdp_req_from_data(req, data, apn_types_bitmap, &m);
     if (send_ril_req(req, DIJUN_RIL_OP_ACTIVATE_PDP, &m, sizeof(m)) < 0) {
-        fail_report_data(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_pdp_activate(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -3705,12 +4797,12 @@ static void VendorGetPdpContextList(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_data(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_pdp_list(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_PDP_LIST, &m, sizeof(m)) < 0) {
-        fail_report_data(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_pdp_list(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -3978,12 +5070,12 @@ static void VendorGetMute(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_call(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_call_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_MUTE, &m, sizeof(m)) < 0) {
-        fail_report_call(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_call_int32(req, HRIL_ERR_RADIO_NOT_AVAILABLE, 0);
     }
 }
 
@@ -4060,7 +5152,7 @@ static void VendorGetCallFailReason(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_call(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_call_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -4075,6 +5167,93 @@ static void VendorGetCallFailReason(const ReqDataInfo *req)
     }
 }
 
+static int vendor_ohos_nr_mode_to_e5gopt_mask(int32_t mode)
+{
+    switch (mode) {
+    case 0: return 1; /* 0b001: disable SA & NSA */
+    case 1: return 5; /* 0b101: NSA_ONLY */
+    case 2: return 3; /* 0b011: SA_ONLY */
+    case 3: return 7; /* 0b111: NSA_AND_SA */
+    default: return -1;
+    }
+}
+
+static int vendor_parse_strict_nonneg_i32(const char *p, const char *limit, const char **end_out, int32_t *val_out)
+{
+    if (!p || !limit || p > limit) return 0;
+    while (p < limit && (*p == ' ' || *p == '\t')) ++p;
+    if (p >= limit || *p < '0' || *p > '9') return 0;
+    uint64_t acc = 0u;
+    while (p < limit && *p >= '0' && *p <= '9') {
+        acc = acc * 10u + (uint64_t)(*p - '0');
+        if (acc > (uint64_t)INT32_MAX) return 0;
+        ++p;
+    }
+    while (p < limit && (*p == ' ' || *p == '\t')) ++p;
+    if (end_out) *end_out = p;
+    if (val_out) *val_out = (int32_t)acc;
+    return 1;
+}
+
+static int vendor_parse_e5gopt_mode(const char *resp, int32_t *out_mode)
+{
+    if (!resp || !out_mode) return 0;
+    const char *p = resp;
+    while (*p != '\0') {
+        while (*p == '\r' || *p == '\n') ++p;
+        if (*p == '\0') break;
+        const char *line = p;
+        while (*p != '\0' && *p != '\r' && *p != '\n') ++p;
+        const char *line_end = p;
+        while (line < line_end && (*line == ' ' || *line == '\t')) ++line;
+        if ((size_t)(line_end - line) >= 8u && strncmp(line, "+E5GOPT:", 8u) == 0) {
+            int32_t mask = -1;
+            const char *nxt = NULL;
+            if (!vendor_parse_strict_nonneg_i32(line + 8u, line_end, &nxt, &mask) || nxt != line_end) {
+                return 0;
+            }
+            if (mask < 0 || mask > 7) return 0;
+            int sa = (mask & 0x2) != 0;
+            int nsa = (mask & 0x4) != 0;
+            *out_mode = (nsa && sa) ? 3 : (sa ? 2 : (nsa ? 1 : 0));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int vendor_resp_has_cme4(const char *resp)
+{
+    if (!resp) return 0;
+    const char *p = resp;
+    while (*p != '\0') {
+        while (*p == '\r' || *p == '\n') ++p;
+        if (*p == '\0') break;
+        const char *line = p;
+        while (*p != '\0' && *p != '\r' && *p != '\n') ++p;
+        const char *line_end = p;
+        while (line < line_end && (*line == ' ' || *line == '\t')) ++line;
+        if ((size_t)(line_end - line) >= 11u && strncmp(line, "+CME ERROR:", 11u) == 0) {
+            int32_t cme = -1;
+            const char *nxt = NULL;
+            if (vendor_parse_strict_nonneg_i32(line + 11u, line_end, &nxt, &cme) && nxt == line_end) {
+                return (cme == 4);
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int32_t vendor_at_err_to_hril(int rc, const char *resp)
+{
+    if (rc == 0) return HRIL_ERR_SUCCESS;
+    if (rc == -ENOENT || rc == -ENODEV) return HRIL_ERR_RADIO_NOT_AVAILABLE;
+    if (rc == -EPROTO && vendor_resp_has_cme4(resp)) return 13; /* RIL_E_MODE_NOT_SUPPORTED */
+    if (rc == -EIO || rc == -ETIMEDOUT) return HRIL_ERR_CMD_SEND_FAILURE;
+    return HRIL_ERR_GENERIC_FAILURE;
+}
+
 static void VendorSetNrOptionMode(const ReqDataInfo *req, const int32_t *mode)
 {
     if (!req) return;
@@ -4084,27 +5263,27 @@ static void VendorSetNrOptionMode(const ReqDataInfo *req, const int32_t *mode)
     }
     int s = clamp_slot(req->slotId);
     int32_t mval = *mode;
-    if (mval < 1 || mval > 3) mval = 3;
-    g_nr_option_mode[s] = mval;
+    int mask = vendor_ohos_nr_mode_to_e5gopt_mask(mval);
+    if (mask < 0) {
+        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        return;
+    }
     if (g_at_mode) {
         char cmd[48], resp[256];
-        snprintf(cmd, sizeof(cmd), "AT+E5GOPT=%d", mval);
+        snprintf(cmd, sizeof(cmd), "AT+E5GOPT=%d", mask);
         int rc = at_transact(s, cmd, resp, sizeof(resp));
+        int32_t err = vendor_at_err_to_hril(rc, resp);
+        if (err == HRIL_ERR_SUCCESS) {
+            g_nr_option_mode[s] = mval;
+        }
         if (g_has_report && g_report.OnNetworkReport) {
-            g_report.OnNetworkReport(
-                s,
-                make_resp_info((ReqDataInfo *)req, rc == 0 ? HRIL_ERR_SUCCESS : HRIL_ERR_GENERIC_FAILURE),
-                NULL,
-                0);
+            g_report.OnNetworkReport(s, make_resp_info((ReqDataInfo *)req, err), NULL, 0);
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, mval);
-    if (send_ril_req(req, DIJUN_RIL_OP_SET_NR_OPTION_MODE, &m, sizeof(m)) < 0) {
-        ReqDataInfo *orig = take_pending_req(s, req->serial, (ReqDataInfo *)req);
-        if (g_has_report && g_report.OnNetworkReport) {
-            g_report.OnNetworkReport(s, make_resp_info(orig, HRIL_ERR_SUCCESS), NULL, 0);
-        }
+    if (send_ril_req_aux(req, DIJUN_RIL_OP_SET_NR_OPTION_MODE, &m, sizeof(m), mval + 1) < 0) {
+        fail_report_network(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -4112,25 +5291,33 @@ static void VendorGetNrOptionMode(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_network_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
     if (g_at_mode) {
-        int32_t mode = g_nr_option_mode[s];
-        if (g_has_report && g_report.OnNetworkReport) {
-            g_report.OnNetworkReport(
-                s, make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS), (const uint8_t *)&mode, sizeof(mode));
+        char resp[256];
+        int rc = at_transact(s, "AT+E5GOPT?", resp, sizeof(resp));
+        int32_t mode = 0;
+        if (rc == 0 && vendor_parse_e5gopt_mode(resp, &mode)) {
+            g_nr_option_mode[s] = mode;
+            if (g_has_report && g_report.OnNetworkReport) {
+                g_report.OnNetworkReport(
+                    s, make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS), (const uint8_t *)&mode, sizeof(mode));
+            }
+        } else {
+            int32_t err = (rc == 0) ? HRIL_ERR_INVALID_RESPONSE : vendor_at_err_to_hril(rc, resp);
+            int32_t zero_mode = 0;
+            if (g_has_report && g_report.OnNetworkReport) {
+                g_report.OnNetworkReport(
+                    s, make_resp_info((ReqDataInfo *)req, err), (const uint8_t *)&zero_mode, sizeof(zero_mode));
+            }
         }
         return;
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_NR_OPTION_MODE, &m, sizeof(m)) < 0) {
-        int32_t mode = g_nr_option_mode[s];
-        ReqDataInfo *orig = take_pending_req(s, req->serial, (ReqDataInfo *)req);
-        if (g_has_report && g_report.OnNetworkReport) {
-            g_report.OnNetworkReport(s, make_resp_info(orig, HRIL_ERR_SUCCESS), (const uint8_t *)&mode, sizeof(mode));
-        }
+        fail_report_network_int32(req, HRIL_ERR_RADIO_NOT_AVAILABLE, 0);
     }
 }
 
@@ -4138,7 +5325,7 @@ static void VendorGetNrSsbId(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_nr_ssb_id(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -4732,7 +5919,7 @@ static void VendorImsGetVonrSwitch(const ReqDataInfo *req)
 static void VendorImsGetSmsConfig(const ReqDataInfo *req)
 {
     if (!req) return;
-    if (!valid_slot(req->slotId)) { fail_report_ims(req, HRIL_ERR_INVALID_PARAMETER); return; }
+    if (!valid_slot(req->slotId)) { fail_report_ims_int32(req, HRIL_ERR_INVALID_PARAMETER, 0); return; }
     int s = clamp_slot(req->slotId);
     if (!ims_is_enabled()) {
         int32_t v = 0;
@@ -5110,11 +6297,11 @@ static void VendorSendGsmSms(const ReqDataInfo *req, const char * const *data, s
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     if (!is_plausible_user_ptr(data, sizeof(void *)) || len == 0) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int expect_more = (req->request == HREQ_SMS_SEND_SMS_MORE_MODE) ? 1 : 0;
@@ -5140,12 +6327,12 @@ static void VendorSendGsmSms(const ReqDataInfo *req, const char * const *data, s
         }
     }
     if (bad_smsc || bad_pdu || !m.pdu[0]) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     uint16_t op = expect_more ? DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE : DIJUN_RIL_OP_SEND_GSM_SMS;
     if (send_ril_req(req, op, &m, sizeof(m)) < 0) {
-        fail_report_sms(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_sms_send_resp(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -5153,11 +6340,11 @@ static void VendorSendCdmaSms(const ReqDataInfo *req, const char *data, size_t l
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     if (!is_plausible_user_ptr(data, 1u)) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     struct dijun_ril_sms_req m;
@@ -5166,25 +6353,25 @@ static void VendorSendCdmaSms(const ReqDataInfo *req, const char *data, size_t l
     m.tech = 2;
     if (len > 0) {
         if (len >= sizeof(m.pdu)) {
-            fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+            fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
             return;
         }
         memcpy(m.pdu, data, len);
         m.pdu[len] = '\0';
         if (strnlen(m.pdu, sizeof(m.pdu)) == 0) {
-            fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+            fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
             return;
         }
     } else {
         int bad_cdma = 0;
         copy_cstr_checked(m.pdu, sizeof(m.pdu), data, &bad_cdma);
         if (bad_cdma || !m.pdu[0]) {
-            fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+            fail_report_sms_send_resp(req, HRIL_ERR_INVALID_PARAMETER);
             return;
         }
     }
     if (send_ril_req(req, DIJUN_RIL_OP_SEND_CDMA_SMS, &m, sizeof(m)) < 0) {
-        fail_report_sms(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_sms_send_resp(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -5259,7 +6446,7 @@ static void VendorGetSmscAddr(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_smsc_addr(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -5372,7 +6559,7 @@ static void VendorSetRadioProtocol(const ReqDataInfo *req, const void *data)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_radio_protocol(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -5397,7 +6584,7 @@ static void VendorSimGetPrimarySlot(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sim(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_sim_int32(req, HRIL_ERR_INVALID_PARAMETER, 0);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -5425,7 +6612,7 @@ static void VendorSmsGetCBConfig(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_cb_config(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -5447,7 +6634,7 @@ static void VendorSmsGetCBConfig(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_CB_CONFIG, &m, sizeof(m)) < 0) {
-        fail_report_sms(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_cb_config(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -5455,7 +6642,7 @@ static void VendorSmsGetCdmaCBConfig(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_sms(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_cdma_cb_config(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
@@ -5475,7 +6662,7 @@ static void VendorSmsGetCdmaCBConfig(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_GET_CDMA_CB_CONFIG, &m, sizeof(m)) < 0) {
-        fail_report_sms(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+        fail_report_cdma_cb_config(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
 
@@ -5534,18 +6721,15 @@ static void VendorGetPhysicalChannelConfig(const ReqDataInfo *req)
 {
     if (!req) return;
     if (!valid_slot(req->slotId)) {
-        fail_report_network(req, HRIL_ERR_INVALID_PARAMETER);
+        fail_report_phy_chnl_cfg(req, HRIL_ERR_INVALID_PARAMETER);
         return;
     }
     int s = clamp_slot(req->slotId);
-    HRilChannelConfigInfoList list;
-    memset(&list, 0, sizeof(list));
-    list.itemNum = 0;
-    list.channelConfigs = g_empty_cell_sentinel;
-    if (g_has_report && g_report.OnNetworkReport) {
-        g_report.OnNetworkReport(s, make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS),
-                                 (const uint8_t *)&list, sizeof(list));
+    struct dijun_ril_req_base m = fill_req_base(req, 0);
+    if (!g_at_mode && send_ril_req(req, DIJUN_RIL_OP_GET_PHY_CHNL_CFG, &m, sizeof(m)) == 0) {
+        return;
     }
+    emit_phy_chnl_list_report(s, (ReqDataInfo *)req, 0, HRIL_ERR_SUCCESS);
 }
 
 static void VendorDataSetDataProfileInfo(const ReqDataInfo *req, const HRilDataInfo *data, int32_t count)
@@ -5712,7 +6896,7 @@ static void VendorSmsSetCdmaCBConfig(const ReqDataInfo *req, const void *data, s
 static void VendorCallGetCallPreferenceMode(const ReqDataInfo *req)
 {
     if (!req) return;
-    if (!valid_slot(req->slotId)) { fail_report_call(req, HRIL_ERR_INVALID_PARAMETER); return; }
+    if (!valid_slot(req->slotId)) { fail_report_call_int32(req, HRIL_ERR_INVALID_PARAMETER, 0); return; }
     int s = clamp_slot(req->slotId);
     int32_t mode = __atomic_load_n(&g_call_pref_mode[s], __ATOMIC_RELAXED);
     if (g_has_report && g_report.OnCallReport) {
@@ -5855,6 +7039,9 @@ static const HRilSimOps g_dijun_sim_ops = {
     .SimStkIsReady              = VendorSimStkIsReady,
     .GetRadioProtocol           = VendorGetRadioProtocol,
     .SetRadioProtocol           = VendorSetRadioProtocol,
+    .SimOpenLogicalChannel      = VendorSimOpenLogicalChannel,
+    .SimCloseLogicalChannel     = VendorSimCloseLogicalChannel,
+    .SimTransmitApduLogicalChannel = VendorSimTransmitApduLogicalChannel,
     .SendSimMatchedOperatorInfo = VendorSimSendSimMatchedOperatorInfo,
     .GetPrimarySlot             = VendorSimGetPrimarySlot,
     .SetPrimarySlot             = VendorSimSetPrimarySlot,
@@ -6033,6 +7220,7 @@ const HRilOps *RilInitOps(const struct HRilReport *reportOps)
         }
     }
     pthread_mutex_unlock(&g_lock);
+    nr_ca_publish_current();
     RIL_LOGI("RilInitOps initialized (w37-t800-ims-20261124-r3 at_mode=%d)", g_at_mode);
     return &g_dijun_hril_ops;
 }
@@ -6153,6 +7341,7 @@ void DijunRilVendorShutdown(void)
         (void)pthread_join(th, NULL);
     }
 
+    pthread_mutex_lock(&g_nr_ca_pub_lock);
     pthread_mutex_lock(&g_lock);
     if (g_sock_fd >= 0) {
         close(g_sock_fd);
@@ -6161,7 +7350,16 @@ void DijunRilVendorShutdown(void)
     memset(g_pending, 0, sizeof(g_pending));
     memset(g_rrc_connected, 0, sizeof(g_rrc_connected));
     memset(g_cached_imei, 0, sizeof(g_cached_imei));
+    memset(g_cached_baseband, 0, sizeof(g_cached_baseband));
     memset(g_cached_iccid, 0, sizeof(g_cached_iccid));
+    memset(g_nr_ca_active, 0, sizeof(g_nr_ca_active));
+    memset(g_nr_ca_ps_rat, 0, sizeof(g_nr_ca_ps_rat));
+    memset(g_nr_ca_ps_attached, 0, sizeof(g_nr_ca_ps_attached));
+    for (int s = 0; s < HRIL_MAX_SLOTS; ++s) {
+        g_nr_ca_radio_on[s] = 1;
+    }
+    memset(g_nr_ca_drop_deadline_ms, 0, sizeof(g_nr_ca_drop_deadline_ms));
+    g_nr_ca_last_published[0] = '\0';
     g_has_report = 0;
     memset(&g_report, 0, sizeof(g_report));
     g_has_report_ext = 0;
@@ -6176,8 +7374,8 @@ void DijunRilVendorShutdown(void)
     g_primary_slot = 0;
     memset(g_ims_vrbt_switch, 0, sizeof(g_ims_vrbt_switch));
     memset(g_ims_vt_cap, 0, sizeof(g_ims_vt_cap));
-    g_ims_sms_cfg[0] = 1;
-    g_ims_sms_cfg[1] = 1;
+    g_ims_sms_cfg[0] = 0;
+    g_ims_sms_cfg[1] = 0;
     g_ims_service_for_sms[0] = 1;
     g_ims_service_for_sms[1] = 1;
     memset(g_ims_dm_sms, 0, sizeof(g_ims_dm_sms));
@@ -6186,10 +7384,59 @@ void DijunRilVendorShutdown(void)
     g_cs_call_fail_cause[1] = 16;
     memset(g_sim_radio_proto_sent, 0, sizeof(g_sim_radio_proto_sent));
     memset(g_cell_cache, 0, sizeof(g_cell_cache));
+    memset(g_phy_chnl_cache, 0, sizeof(g_phy_chnl_cache));
     memset(g_at_ims_call, 0, sizeof(g_at_ims_call));
     memset(g_cb_cfg_cache, 0, sizeof(g_cb_cfg_cache));
     memset(g_cb_cfg_count, 0, sizeof(g_cb_cfg_count));
     memset(g_cdma_cb_cfg_cache, 0, sizeof(g_cdma_cb_cfg_cache));
     memset(g_cdma_cb_cfg_count, 0, sizeof(g_cdma_cb_cfg_count));
+    g_last_noti_radio_valid[0] = 0;
+    g_last_noti_radio_valid[1] = 0;
+    g_last_noti_radio_state[0] = -1;
+    g_last_noti_radio_state[1] = -1;
     pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_nr_ca_pub_lock);
 }
+
+#ifdef DIJUN_RIL_UNIT_TEST
+void dijun_ril_vendor_test_dispatch_wire(const struct dijun_sc_hdr40 *hdr, const uint8_t *buf, uint32_t len)
+{
+    dispatch_wire_message(hdr, buf, len);
+}
+
+void dijun_ril_vendor_test_emit_ims_reg(int32_t slot, int is_reg, int32_t tech, int32_t srv_status)
+{
+    emit_ims_reg_reports(slot, is_reg, tech, srv_status);
+}
+
+void dijun_ril_vendor_test_set_nr_ca_hooks(DijunSetParamFn set_fn, int64_t (*clock_ms_fn)(void))
+{
+    __atomic_store_n(&g_test_set_param_fn, set_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_clock_ms_fn, clock_ms_fn, __ATOMIC_RELEASE);
+}
+
+void dijun_ril_vendor_test_nr_ca_tick(void)
+{
+    nr_ca_tick_hysteresis();
+}
+
+void dijun_ril_vendor_test_nr_ca_reset(void)
+{
+    pthread_mutex_lock(&g_nr_ca_pub_lock);
+    pthread_mutex_lock(&g_lock);
+    memset(g_nr_ca_active, 0, sizeof(g_nr_ca_active));
+    memset(g_nr_ca_ps_rat, 0, sizeof(g_nr_ca_ps_rat));
+    memset(g_nr_ca_ps_attached, 0, sizeof(g_nr_ca_ps_attached));
+    for (int s = 0; s < HRIL_MAX_SLOTS; ++s) {
+        g_nr_ca_radio_on[s] = 1;
+    }
+    memset(g_nr_ca_drop_deadline_ms, 0, sizeof(g_nr_ca_drop_deadline_ms));
+    g_nr_ca_last_published[0] = '\0';
+    g_last_noti_radio_valid[0] = 0;
+    g_last_noti_radio_valid[1] = 0;
+    g_last_noti_radio_state[0] = -1;
+    g_last_noti_radio_state[1] = -1;
+    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&g_nr_ca_pub_lock);
+}
+#endif

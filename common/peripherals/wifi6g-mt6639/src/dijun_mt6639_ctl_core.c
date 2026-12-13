@@ -15,12 +15,15 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -182,27 +185,146 @@ int mt6639_parse_cfg_reply_int(const char *reply, long *val_out)
     return 0;
 }
 
-static int find_labeled_int(const char *text, const char *label, int *out_val)
+static int is_mld_ident_char(unsigned char c)
 {
-    const char *pos = strstr(text, label);
-    if (!pos) {
+    return isalnum(c) || c == '_';
+}
+
+static int parse_mld_int_token(const char *p, const char **end_out, int *val_out)
+{
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (!*p) {
         return -ENOENT;
     }
-    pos += strlen(label);
-    while (*pos && (*pos == ' ' || *pos == '\t' || *pos == '=' || *pos == ':' || *pos == '[')) {
-        ++pos;
+    const char *num = p;
+    if (*num == '+' || *num == '-') {
+        ++num;
     }
-    if (!*pos) {
-        return -ENOENT;
-    }
+    int base = (num[0] == '0' && (num[1] == 'x' || num[1] == 'X')) ? 16 : 10;
     char *end = NULL;
     errno = 0;
-    long v = strtol(pos, &end, 0);
-    if (errno != 0 || end == pos) {
+    long v = strtol(p, &end, base);
+    if (errno != 0 || end == p || v < (long)INT_MIN || v > (long)INT_MAX) {
         return -EINVAL;
     }
-    *out_val = (int)v;
+    if (*end && is_mld_ident_char((unsigned char)*end)) {
+        return -EINVAL;
+    }
+    *val_out = (int)v;
+    *end_out = end;
     return 0;
+}
+
+static int parse_slash_mld_tuple(const char *raw, int *ch_out, int *w_out, int *s1_out, int *s2_out)
+{
+    static const char k_hdr[] = "CHANNEL/WIDTH/S1/S2";
+    const size_t hlen = sizeof(k_hdr) - 1U;
+    int have_fallback = 0;
+    int fb[4] = { -1, MT6639_CW_UNKNOWN, -1, -1 };
+
+    const char *scan = raw;
+    const char *pos = NULL;
+    while ((pos = strstr(scan, k_hdr)) != NULL) {
+        scan = pos + 1;
+        if (pos > raw && (is_mld_ident_char((unsigned char)pos[-1]) || pos[-1] == '/')) {
+            continue;
+        }
+        const char *p = pos + hlen;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (*p != ':' && *p != '=') {
+            continue;
+        }
+        ++p;
+
+        int vals[4] = { 0, 0, 0, 0 };
+        int ok = 1;
+        for (int i = 0; i < 4; ++i) {
+            const char *end = NULL;
+            if (parse_mld_int_token(p, &end, &vals[i]) != 0 || vals[i] < 0) {
+                ok = 0;
+                break;
+            }
+            p = end;
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            if (i < 3) {
+                if (*p != '/') {
+                    ok = 0;
+                    break;
+                }
+                ++p;
+            } else {
+                if (*p == '/') {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        if (vals[0] > 0) {
+            *ch_out = vals[0];
+            *w_out = vals[1];
+            *s1_out = vals[2];
+            *s2_out = vals[3];
+            return 0;
+        }
+        if (!have_fallback) {
+            for (int i = 0; i < 4; ++i) {
+                fb[i] = vals[i];
+            }
+            have_fallback = 1;
+        }
+    }
+
+    if (have_fallback) {
+        *ch_out = fb[0];
+        *w_out = fb[1];
+        *s1_out = fb[2];
+        *s2_out = fb[3];
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int find_labeled_int(const char *text, const char *label, int *out_val)
+{
+    const size_t llen = strlen(label);
+    const char *scan = text;
+    const char *pos = NULL;
+    while ((pos = strstr(scan, label)) != NULL) {
+        scan = pos + 1;
+        if (pos > text && (is_mld_ident_char((unsigned char)pos[-1]) || pos[-1] == '/')) {
+            continue;
+        }
+        const char *p = pos + llen;
+        if (!(*p == ' ' || *p == '\t' || *p == '=' || *p == ':' || *p == '[')) {
+            continue;
+        }
+        while (*p && (*p == ' ' || *p == '\t' || *p == '=' || *p == ':' || *p == '[')) {
+            ++p;
+        }
+        const char *end = NULL;
+        int val = 0;
+        if (parse_mld_int_token(p, &end, &val) != 0) {
+            continue;
+        }
+        while (*end == ' ' || *end == '\t') {
+            ++end;
+        }
+        if (*end == '/') {
+            continue;
+        }
+        *out_val = val;
+        return 0;
+    }
+    return -ENOENT;
 }
 
 int mt6639_parse_mld_summary(const char *raw, struct mt6639_mld_summary *out)
@@ -219,14 +341,28 @@ int mt6639_parse_mld_summary(const char *raw, struct mt6639_mld_summary *out)
     memcpy(out->raw, raw, copy_len);
     out->raw[copy_len] = '\0';
 
+    /* MT6639 gen4m native format (cnm_mem.c): "\tCHANNEL/WIDTH/S1/S2: %u/%u/%u/%u\n" */
+    int ch = -1;
+    int width = MT6639_CW_UNKNOWN;
+    int s1 = -1;
+    int s2 = -1;
+    if (parse_slash_mld_tuple(raw, &ch, &width, &s1, &s2) == 0) {
+        out->primary_channel = ch;
+        out->width_code = width;
+        out->s1 = s1;
+        out->s2 = s2;
+        out->valid = 1;
+        return 0;
+    }
+
     int got_ch = (find_labeled_int(raw, "CHANNEL", &out->primary_channel) == 0 ||
                   find_labeled_int(raw, "CH", &out->primary_channel) == 0);
     int got_w  = (find_labeled_int(raw, "WIDTH", &out->width_code) == 0 ||
                   find_labeled_int(raw, "BW", &out->width_code) == 0);
-    (void)find_labeled_int(raw, "S1", &out->s1);
-    (void)find_labeled_int(raw, "S2", &out->s2);
 
     if (got_ch || got_w) {
+        (void)find_labeled_int(raw, "S1", &out->s1);
+        (void)find_labeled_int(raw, "S2", &out->s2);
         out->valid = 1;
         return 0;
     }
@@ -280,17 +416,145 @@ int mt6639_exec_priv_cmd(const struct mt6639_transport *tr,
     }
 
     pcmd.buf[DIJUN_MT6639_PRIV_BUF_LEN - 1] = '\0';
+    const int neg_used = (pcmd.used_len < 0);
+    int32_t safe_used = pcmd.used_len;
+    if (safe_used < 0) {
+        safe_used = 0;
+    } else if (safe_used > DIJUN_MT6639_PRIV_BUF_LEN) {
+        safe_used = DIJUN_MT6639_PRIV_BUF_LEN;
+    }
     if (used_len_out) {
-        *used_len_out = pcmd.used_len;
+        *used_len_out = safe_used;
     }
     if (resp_out && resp_cap > 0) {
-        size_t out_len = strnlen(pcmd.buf, DIJUN_MT6639_PRIV_BUF_LEN - 1U);
-        if (out_len >= resp_cap) {
-            out_len = resp_cap - 1U;
+        if (neg_used) {
+            resp_out[0] = '\0';
+        } else {
+            size_t max_scan = DIJUN_MT6639_PRIV_BUF_LEN - 1U;
+            size_t out_len = strnlen(pcmd.buf, max_scan);
+            if (out_len >= resp_cap) {
+                out_len = resp_cap - 1U;
+            }
+            memcpy(resp_out, pcmd.buf, out_len);
+            resp_out[out_len] = '\0';
         }
-        memcpy(resp_out, pcmd.buf, out_len);
-        resp_out[out_len] = '\0';
     }
+    return 0;
+}
+
+/* Exact Linux 64-bit struct iwreq layout for iw_point (matches <linux/wireless.h>). */
+struct mt6639_iw_point {
+    void *pointer;
+    uint16_t length;
+    uint16_t flags;
+    uint32_t pad;
+};
+
+struct mt6639_iwreq_point {
+    char ifname_buf[IFNAMSIZ];
+    struct mt6639_iw_point data;
+};
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(IFNAMSIZ == 16, "IFNAMSIZ must be 16");
+_Static_assert(offsetof(struct mt6639_iwreq_point, data) == 16,
+               "iwreq.u.data must be at offset 16");
+_Static_assert(offsetof(struct mt6639_iwreq_point, data.length) == 16 + sizeof(void *),
+               "iw_point.length offset mismatch");
+_Static_assert(offsetof(struct mt6639_iwreq_point, data.flags) == 16 + sizeof(void *) + 2,
+               "iw_point.flags offset mismatch");
+_Static_assert(sizeof(struct mt6639_iwreq_point) == (sizeof(void *) == 8U ? 32U : 28U),
+               "iwreq_point exact size mismatch against Linux struct iwreq");
+#endif
+
+int mt6639_exec_wext_driver_cmd(const struct mt6639_transport *tr,
+                                const char *ifname,
+                                const char *cmd_str,
+                                char *resp_out,
+                                size_t resp_cap,
+                                size_t *out_len)
+{
+    if (!is_valid_ifname(ifname) || !cmd_str || !*cmd_str) {
+        return -EINVAL;
+    }
+    if (!resp_out && resp_cap > 0U) {
+        return -EINVAL;
+    }
+    size_t cmd_len = strnlen(cmd_str, DIJUN_MT6639_WEXT_SET_MAX);
+    if (cmd_len == 0U || (cmd_len + 1U) >= DIJUN_MT6639_WEXT_SET_MAX) {
+        return -E2BIG;
+    }
+
+    /* Always supply at least IW_PRIV_GET_BUF_SIZE + 1 bytes so kernel copy_to_user
+     * (up to 2047 B) never overruns a smaller caller buffer. */
+    size_t kbuf_cap = DIJUN_MT6639_WEXT_GET_MAX + 1U;
+    if (resp_cap > kbuf_cap) {
+        kbuf_cap = resp_cap;
+    }
+    if (kbuf_cap > DIJUN_MT6639_MLD_BUF_LEN) {
+        kbuf_cap = DIJUN_MT6639_MLD_BUF_LEN;
+    }
+    char *kbuf = (char *)calloc(1U, kbuf_cap);
+    if (!kbuf) {
+        return -ENOMEM;
+    }
+
+    int rc = 0;
+    size_t got_len = 0U;
+    if (tr && tr->wext_driver_ioctl) {
+        rc = tr->wext_driver_ioctl(tr->ctx, ifname, cmd_str, kbuf, kbuf_cap, &got_len);
+    } else if (tr) {
+        free(kbuf);
+        return -EOPNOTSUPP;
+    } else {
+        memcpy(kbuf, cmd_str, cmd_len);
+        kbuf[cmd_len] = '\0';
+
+        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            rc = -errno;
+            free(kbuf);
+            return rc;
+        }
+        struct mt6639_iwreq_point wrq;
+        memset(&wrq, 0, sizeof(wrq));
+        size_t iflen = strlen(ifname);
+        memcpy(wrq.ifname_buf, ifname, iflen);
+        wrq.ifname_buf[iflen] = '\0';
+        wrq.data.pointer = kbuf;
+        wrq.data.length = (uint16_t)(cmd_len + 1U);
+        wrq.data.flags = 0U;
+        if (ioctl(fd, (unsigned long)(unsigned int)DIJUN_MT6639_IOCTL_WEXT_DRIVER, &wrq) != 0) {
+            rc = -errno;
+        } else {
+            got_len = (size_t)wrq.data.length;
+        }
+        close(fd);
+    }
+
+    if (rc != 0) {
+        free(kbuf);
+        return rc;
+    }
+
+    if (got_len >= kbuf_cap) {
+        got_len = kbuf_cap - 1U;
+    }
+    kbuf[got_len] = '\0';
+    size_t actual_len = strnlen(kbuf, got_len);
+
+    if (out_len) {
+        *out_len = actual_len;
+    }
+    if (resp_out && resp_cap > 0U) {
+        size_t copy_len = actual_len;
+        if (copy_len >= resp_cap) {
+            copy_len = resp_cap - 1U;
+        }
+        memcpy(resp_out, kbuf, copy_len);
+        resp_out[copy_len] = '\0';
+    }
+    free(kbuf);
     return 0;
 }
 
@@ -394,7 +658,7 @@ int mt6639_show_mld(const struct mt6639_transport *tr,
                     unsigned int idx,
                     struct mt6639_mld_summary *out)
 {
-    if (!out || idx > 255U) {
+    if (!out || idx > 255U || !is_valid_ifname(ifname)) {
         return -EINVAL;
     }
     char cmd[64];
@@ -402,12 +666,39 @@ int mt6639_show_mld(const struct mt6639_transport *tr,
     if (n <= 0 || (size_t)n >= sizeof(cmd)) {
         return -E2BIG;
     }
-    char raw[DIJUN_MT6639_PRIV_BUF_LEN];
-    int rc = mt6639_exec_priv_cmd(tr, ifname, cmd, raw, sizeof(raw), NULL);
+    /* Heap-allocate 8192 B buffer to prevent 512 B truncation and avoid stack bloat.
+     * Prefer WEXT IOCTL_GET_DRIVER (0x8BEF -> priv_set_driver, i4TotalLen=2047 B) so
+     * stock/unpatched gen4m mldDump() does not underflow (512 - 524 = -12) into vsnprintf WARN;
+     * fall back to strict 520 B SIOCDEVPRIVATE+1 (0x89F1) only if WEXT is unsupported. */
+    char *raw = (char *)calloc(1U, DIJUN_MT6639_MLD_BUF_LEN);
+    if (!raw) {
+        return -ENOMEM;
+    }
+    int rc = -EOPNOTSUPP;
+    if (!tr || tr->wext_driver_ioctl != NULL) {
+        rc = mt6639_exec_wext_driver_cmd(tr, ifname, cmd, raw, DIJUN_MT6639_MLD_BUF_LEN, NULL);
+        /* Kernel priv_set_driver() (gl_wext_priv.c:3126-3137) returns 0 and leaves data.length
+         * untouched when priv_driver_cmds() returns < 0, echoing the raw command string back.
+         * Real mldDump() output never equals the exact input command "show-mld <idx>". */
+        if (rc == 0 && strcmp(raw, cmd) == 0) {
+            rc = -EOPNOTSUPP;
+        }
+        if (rc == -EOPNOTSUPP || rc == -ENOTTY || rc == -E2BIG) {
+            if (!tr || tr->priv_ioctl != NULL) {
+                memset(raw, 0, DIJUN_MT6639_MLD_BUF_LEN);
+                rc = mt6639_exec_priv_cmd(tr, ifname, cmd, raw, DIJUN_MT6639_MLD_BUF_LEN, NULL);
+            }
+        }
+    } else {
+        rc = mt6639_exec_priv_cmd(tr, ifname, cmd, raw, DIJUN_MT6639_MLD_BUF_LEN, NULL);
+    }
     if (rc != 0) {
+        free(raw);
         return rc;
     }
+    raw[DIJUN_MT6639_MLD_BUF_LEN - 1U] = '\0';
     (void)mt6639_parse_mld_summary(raw, out);
+    free(raw);
     return 0;
 }
 
@@ -477,17 +768,14 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
     out->disallow_band_6g = -1;
     out->dbdc_mode = -1;
 
-    /* Ensure persistent ap0 (IFTYPE_AP) exists via nl80211 when nl transport is available */
-    (void)mt6639_nl_ensure_ap_iface(tr, ifname, "ap0", NULL);
+    /* Ensure concurrent wlan1 (IFTYPE_AP) exists via nl80211 when nl transport is available */
+    (void)mt6639_nl_ensure_ap_iface(tr, ifname, DIJUN_MT6639_DEFAULT_AP_IFACE, NULL);
 
     char resp[DIJUN_MT6639_PRIV_BUF_LEN];
     int rc = 0;
 
     if (profile == MT6639_HOTSPOT_5G_DEFAULT) {
-        /* Standalone 5GHz Ch149 80MHz HE SoftAP + preserve full-blood Sta6gBw=6 & Sta5gBw=3 */
-        rc = mt6639_set_cfg(tr, ifname, "DbdcMode", "1", resp, sizeof(resp));
-        if (rc != 0) return rc;
-        out->applied_steps++;
+        /* Standalone 5GHz Ch149 80MHz HE SoftAP + preserve full-blood Sta6gBw=6 & Sta5gBw=3 (on-demand DBDC) */
         rc = mt6639_set_cfg(tr, ifname, "ApEHT", "0", resp, sizeof(resp));
         if (rc != 0) return rc;
         out->applied_steps++;
@@ -497,15 +785,12 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
         rc = mt6639_set_cfg(tr, ifname, "Sta5gBw", "3", resp, sizeof(resp));
         if (rc != 0) return rc;
         out->applied_steps++;
-        out->dual_rf_concurrent = 1;
+        out->dual_rf_concurrent = 0;
         out->eht_enabled = 0;
         out->ap_bw_enum = MT6639_MAX_BW_80MHZ;
         out->ap_band_2g_coex = 0;
     } else if (profile == MT6639_HOTSPOT_6G_EHT) {
         rc = mt6639_set_cfg(tr, ifname, "DisallowBand6G", "0", resp, sizeof(resp));
-        if (rc != 0) return rc;
-        out->applied_steps++;
-        rc = mt6639_set_cfg(tr, ifname, "DbdcMode", "1", resp, sizeof(resp));
         if (rc != 0) return rc;
         out->applied_steps++;
         rc = mt6639_set_cfg(tr, ifname, "ApEHT", "1", resp, sizeof(resp));
@@ -514,13 +799,13 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
         rc = mt6639_set_cfg(tr, ifname, "Sta6gBw", "6", resp, sizeof(resp));
         if (rc != 0) return rc;
         out->applied_steps++;
-        out->dual_rf_concurrent = 1;
+        out->dual_rf_concurrent = 0;
         out->eht_enabled = 1;
         out->ap_bw_enum = MT6639_MAX_BW_320_2MHZ;
         out->ap_band_2g_coex = 0;
     } else {
-        /* Dual-RF DBDC Concurrent STA+AP: 5G/6G wlan0 STA + 2.4GHz Ch6 ap0 HE
-         * (Matches MT6639 2.4G + [5G/6G] DBDC hardware matrix; zero dead ConcurrentApSta!) */
+        /* Dual-RF DBDC Concurrent STA+AP relay: 5G/6G wlan0 STA + 2.4GHz Ch6 wlan1 HE
+         * (Enable DbdcMode=1 only on explicit concurrent relay profile.) */
         rc = mt6639_set_cfg(tr, ifname, "DbdcMode", "1", resp, sizeof(resp));
         if (rc != 0) return rc;
         out->applied_steps++;
@@ -546,7 +831,7 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
     if (rc != 0) return rc;
     out->applied_steps++;
 
-    (void)mt6639_nl_set_regdom(tr, "US");
+    (void)mt6639_nl_set_regdom(tr, "CN");
 
     long rb = -1;
     if (mt6639_get_cfg(tr, ifname, "DisallowBand6G", resp, sizeof(resp), &rb) == 0) {
@@ -584,9 +869,6 @@ int mt6639_apply_6g_320_profile(const struct mt6639_transport *tr,
         { "ApEHT",            "0"  },
         { "Sta6gBw",          "6"  },
         { "Sta5gBw",          "3"  },
-        { "DbdcMode",         "1"  },
-        { "PowerSave",        "0"  },
-        { "TWTRequester",     "0"  },
     };
 
     char resp[DIJUN_MT6639_PRIV_BUF_LEN];
@@ -613,12 +895,12 @@ int mt6639_apply_6g_320_profile(const struct mt6639_transport *tr,
     }
     (void)mt6639_get_cfg(tr, ifname, "Sta5gBw", resp, sizeof(resp), &local_res.sta5g_bw_readback);
 
-    (void)mt6639_nl_set_regdom(tr, "US");
-    (void)mt6639_nl_set_power_save(tr, ifname, 0);
+    (void)mt6639_nl_set_regdom(tr, "CN");
 
-    const char *ap_name = (ap_ifname && *ap_ifname) ? ap_ifname : "ap0";
-    if (mt6639_nl_ensure_ap_iface(tr, ifname, ap_name, NULL) == 0) {
-        local_res.ap0_ready = 1;
+    if (ap_ifname && *ap_ifname && strcmp(ap_ifname, "none") != 0) {
+        if (mt6639_nl_ensure_ap_iface(tr, ifname, ap_ifname, NULL) == 0) {
+            local_res.ap0_ready = 1;
+        }
     }
 
     if (out) {
@@ -1582,4 +1864,154 @@ out:
     free(buf);
     nl_close(&q);
     return rc;
+}
+
+static void trim_span(const char *s, size_t len, const char **out_p, size_t *out_n)
+{
+    size_t b = 0;
+    while (b < len && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+        ++b;
+    }
+    size_t e = len;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
+        --e;
+    }
+    *out_p = s + b;
+    *out_n = e - b;
+}
+
+static int inspect_existing_hotspot_conf(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+
+    int has_header = 0;
+    int has_enc = 0;
+    int has_psk = 0;
+    int bad_channel = 0;
+
+    const char *cur = buf;
+    while (*cur) {
+        const char *nl = strchr(cur, '\n');
+        size_t lsz = nl ? (size_t)(nl - cur) : strlen(cur);
+        const char *tp = NULL;
+        size_t tn = 0;
+        trim_span(cur, lsz, &tp, &tn);
+        if (tn >= 2U && tp[0] == '[' && tp[tn - 1] == '{') {
+            has_header = 1;
+        } else if (tn > 0U) {
+            const char *eq = (const char *)memchr(tp, '=', tn);
+            if (eq) {
+                const char *kp = NULL, *vp = NULL;
+                size_t kn = 0, vn = 0;
+                trim_span(tp, (size_t)(eq - tp), &kp, &kn);
+                trim_span(eq + 1, tn - (size_t)(eq - tp) - 1U, &vp, &vn);
+                if (kn == 13U && memcmp(kp, "encryptedData", 13U) == 0 && vn > 0U) {
+                    has_enc = 1;
+                } else if (kn == 12U && memcmp(kp, "preSharedKey", 12U) == 0 &&
+                           vn >= 8U && vn <= 63U) {
+                    has_psk = 1;
+                } else if (kn == 7U && memcmp(kp, "channel", 7U) == 0 &&
+                           vn == 2U && memcmp(vp, "36", 2U) == 0) {
+                    bad_channel = 1;
+                }
+            }
+        }
+        if (!nl) {
+            break;
+        }
+        cur = nl + 1;
+    }
+
+    return (has_header && (has_enc || has_psk) && !bad_channel) ? 1 : 0;
+}
+
+int mt6639_heal_hotspot_config(const char *conf_path,
+                               const char *default_ssid,
+                               const char *default_psk,
+                               int *healed_out)
+{
+    if (healed_out) {
+        *healed_out = 0;
+    }
+    const char *path = (conf_path && *conf_path) ? conf_path : DIJUN_MT6639_HOTSPOT_CONF_PATH;
+    const char *ssid = (default_ssid && *default_ssid) ? default_ssid : "HotspotAP";
+    const char *psk  = (default_psk && *default_psk) ? default_psk : "12345678";
+
+    size_t ssid_len = strlen(ssid);
+    size_t psk_len  = strlen(psk);
+    if (ssid_len == 0U || ssid_len > 32U || psk_len < 8U || psk_len > 63U) {
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < ssid_len; ++i) {
+        if ((unsigned char)ssid[i] < 0x20U || ssid[i] == '\n' || ssid[i] == '\r') {
+            return -EINVAL;
+        }
+    }
+    for (size_t i = 0; i < psk_len; ++i) {
+        if ((unsigned char)psk[i] < 0x20U || (unsigned char)psk[i] > 0x7EU) {
+            return -EINVAL;
+        }
+    }
+
+    if (inspect_existing_hotspot_conf(path) == 1) {
+        return 0;
+    }
+
+    char tmp_path[512];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.w49g.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        return -ENAMETOOLONG;
+    }
+
+    char content[1024];
+    int cn = snprintf(content, sizeof(content),
+                      "[HotspotConfig]{\n"
+                      "ssid=%s\n"
+                      "preSharedKey=%s\n"
+                      "securityType=3\n"
+                      "band=1\n"
+                      "channel=6\n"
+                      "maxConn=10\n"
+                      "leaseTime=21600\n"
+                      "randomMac=1\n"
+                      "}\n",
+                      ssid, psk);
+    if (cn <= 0 || (size_t)cn >= sizeof(content)) {
+        return -E2BIG;
+    }
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+    if (fd < 0) {
+        return -errno;
+    }
+    ssize_t wr = write(fd, content, (size_t)cn);
+    if (wr != (ssize_t)cn) {
+        int err = (wr < 0) ? -errno : -EIO;
+        close(fd);
+        (void)unlink(tmp_path);
+        return err;
+    }
+    (void)fsync(fd);
+    close(fd);
+    (void)chmod(tmp_path, 0660);
+
+    if (rename(tmp_path, path) != 0) {
+        int err = -errno;
+        (void)unlink(tmp_path);
+        return err;
+    }
+    if (healed_out) {
+        *healed_out = 1;
+    }
+    return 0;
 }

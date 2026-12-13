@@ -1,0 +1,23 @@
+# 轨 1 (w49g-t1-loc-sens-ir) 内核模块预载与节点权限合流说明
+# 供 w49g-t5-fp-selinux / w49g-t6 合流进 dijun_m4_coldboot.sh 或 vendor_boot init 配置
+
+## 1. 红外遥控 (ConsumerIR - 小米 15S Pro / XRING O1 &dw_spi4 ir-spi@0)
+- **根因**：`super_v21_r8` 真机已加载 `xr_spi_mmio.ko`，但 `vendor_boot` 与 `dijun_m4_coldboot.sh` 均漏载 `/vendor_dlkm/lib/modules/ir_spi.ko`，导致真机 `/dev/ir_spi` 字符设备未创建（`-ENOENT`）。
+- **必须加载的内核模块及严格拓扑顺序**：
+  1) `/vendor_dlkm/lib/modules/xr_spi_mmio.ko`（主控总线驱动，若已加载返回 EEXIST 忽略即可）
+  2) `/vendor_dlkm/lib/modules/ir_spi.ko`（注册字符设备 `/dev/ir_spi`，依赖 `xr_spi_mmio.ko`；兼容备用路径 `/vendor/lib/modules/ir_spi.ko`）
+- **节点 DAC 与 SELinux 标签要求**：
+  - `mkdir -p /dev/unix/socket/dijun` -> `chown root:system /dev/unix/socket/dijun` + `chmod 0775 /dev/unix/socket/dijun` + `restorecon -F /dev/unix/socket/dijun`（`u:object_r:dijun_sidecar_socket:s0`）
+  - `/dev/ir_spi` 生成后 -> `chown consumerir_host:system /dev/ir_spi`（UID `5201`, GID `1000`）+ `chmod 0660 /dev/ir_spi` + `restorecon -F /dev/ir_spi`（`u:object_r:dev_dijun_ir_spi:s0`）
+- **双保险说明**：本轨已在 `vendor_b/etc/init/consumerir_host.cfg` 与 `chip_prod_b/etc/init/hdf_devhost/consumerir_host.cfg` 的 `post-fs-data` 与 `boot` 阶段补齐 `insmod /vendor_dlkm/lib/modules/ir_spi.ko` 及 `chown`/`chmod`；建议 `t5`/`t6` 在 `dijun_m4_coldboot.sh` Stage-2 外设组同步加入 `ir_spi.ko` 加载。
+
+## 2. 陀螺仪 / 指南针 / 环境光传感器 (XRING SensorHub)
+- **依赖模块核验（已在 R8 正常加载，保持顺序不变）**：
+  - `shub_boot.ko` -> `shub_ipc_drv.ko` -> `shub_app_router_hal.ko` -> `shub_direct_channel.ko` -> `shub_sensor_Transfer.ko`
+- **关键节点核验**：
+  - `/dev/app_router_hal`、` /dev/direct_channel`：确保 Sidecar `dijun_sensor_bridge` 可读写（`0660 system:system`）。
+  - 注意：`xr_sensor_hal.so` 初始化枚举约 30 个传感器工厂，其中折叠屏未挂载通道单次超时 1s，完整枚举正常耗时 8..14s；本轨已将 `dijun_sensor_bridge` 探测超时从 `4s` 提升至 `25s` 并改为监听就绪后异步加载，无需冷启脚本额外 sleep。
+
+## 3. 室外 MT6639 L1+L5 卫星定位与室内安全套接字网络定位
+- **依赖模块核验（保持现有 MT6639 + T800 PCIe/WWAN 加载链不变）**：
+  - `/dev/wwanD0GCCI0` 与 `/dev/wwanD0GNSS` 由 Sidecar `gnss_daemon` 独占持有（`dijun_gnss_bridge` 不再传入 `--nmea-dev /dev/wwanD0GCCI0`）；确保 `/data/vendor/gnss` (`0770 location_host:gps`) 与 `/data/dijun-sidecar/data_vendor/gnss` (`0770 location_host:gps`) 目录存在以便持久化 6h `EPO.DAT` 星历与匿名 Wi-Fi/基站缓存。

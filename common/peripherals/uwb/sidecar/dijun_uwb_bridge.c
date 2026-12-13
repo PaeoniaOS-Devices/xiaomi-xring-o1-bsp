@@ -889,9 +889,13 @@ struct dijun_uwb_server *dijun_uwb_server_create(const struct dijun_uwb_server_c
     }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", srv->sock_path);
     unlink(srv->sock_path);
-    mode_t prev_mask = umask(0000);
+    /* MOD11-W3: Strictly bind uwb.v1 with mode 0660 (zero fchmod) and system group when root. */
+    mode_t prev_mask = umask(0117);
     int brc = bind(lfd, (const struct sockaddr *)&addr, sizeof(addr));
     umask(prev_mask);
+    if (brc == 0 && geteuid() == 0u) {
+        (void)chown(srv->sock_path, (uid_t)-1, (gid_t)DIJUN_UWB_UID_SYSTEM);
+    }
     if (brc != 0 || listen(lfd, (int)DIJUN_UWB_MAX_CLIENTS) != 0) {
         close(lfd);
         dijun_uwb_server_destroy(srv);

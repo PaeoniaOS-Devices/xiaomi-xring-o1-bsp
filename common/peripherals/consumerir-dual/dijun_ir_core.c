@@ -25,6 +25,17 @@ static const struct dijun_ir_freq_range kDijunIrFreqRanges[] = {
 
 static pthread_mutex_t g_ir_tx_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct dijun_ir_stats g_ir_stats = {0};
+static volatile int g_inproc_sole_arbiter = 0;
+
+void dijun_ir_set_inproc_sole_arbiter(int active)
+{
+    __atomic_store_n(&g_inproc_sole_arbiter, active ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int dijun_ir_is_inproc_sole_arbiter(void)
+{
+    return __atomic_load_n(&g_inproc_sole_arbiter, __ATOMIC_ACQUIRE);
+}
 
 #ifdef DIJUN_HOST_TEST
 static pthread_mutex_t g_ir_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -325,6 +336,20 @@ int dijun_ir_get_carrier_freqs(size_t count, struct dijun_ir_freq_range *out_ran
     return (int)n;
 }
 
+static int is_custom_test_lock_configured(void)
+{
+#ifdef DIJUN_HOST_TEST
+    pthread_mutex_lock(&g_ir_cfg_mu);
+    int custom = (g_ir_test_lock[0] != '\0') ? 1 : 0;
+    pthread_mutex_unlock(&g_ir_cfg_mu);
+    if (custom) {
+        return 1;
+    }
+#endif
+    const char *env = getenv("DIJUN_IR_LOCK_FILE");
+    return (env != NULL && env[0] != '\0') ? 1 : 0;
+}
+
 static int acquire_external_flock(const struct dijun_ir_sys_ops *ops, int *out_lock_fd,
                                   int *out_contended)
 {
@@ -337,7 +362,15 @@ static int acquire_external_flock(const struct dijun_ir_sys_ops *ops, int *out_l
         lfd = ops->open_fn(DIJUN_IR_LOCK_FALLBACK, O_RDWR | O_CREAT, 0660U);
     }
     if (lfd < 0) {
-        return -errno;
+        int open_err = errno ? -errno : -ENOENT;
+        /* When running inside resident consumerir_host (sole DAC/SELinux owner of /dev/ir_spi,
+         * where both native HDI Dispatch and ir.v1 container/CLI requests funnel into g_ir_tx_mu),
+         * do NOT self-deadlock if chipset mount-namespace hides external lock directories! */
+        if (dijun_ir_is_inproc_sole_arbiter() && !is_custom_test_lock_configured() &&
+            (open_err == -ENOENT || open_err == -EACCES || open_err == -EROFS)) {
+            return 0;
+        }
+        return open_err;
     }
 
     /* Non-blocking fast path to observe real contention without polling */

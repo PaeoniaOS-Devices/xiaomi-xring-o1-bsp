@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<thermal version="HOS7.x" product="dijun">
+
+    <base>
+        <item tag="sim_tz" value="0"/>
+    </base>
+
+    <polling>
+        <group name="actual" interval="10000">
+            <thermal_zone type="battery"/>
+            <thermal_zone type="charger_therm" replace="charger"/>
+            <thermal_zone type="quiet_therm" replace="shell"/>
+            <thermal_zone type="soc-thermal" replace="soc"/>
+            <thermal_zone type="cpu_therm" replace="cpu"/>
+            <thermal_zone type="conn_therm" replace="ap"/>
+            <thermal_zone type="pa_therm0" replace="pa"/>
+            <thermal_zone type="gpu-crg" replace="gpu"/>
+            <thermal_zone type="npu-ss-max" replace="npu"/>
+            <thermal_zone type="wifi_therm" replace="ambient"/>
+            <thermal_zone type="wireless_therm"/>
+        </group>
+    </polling>
+
+    <tracing outpath="/data/log/thermal/thermal-log">
+        <node>
+            <title name="cpu_p0_cur_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p0_max_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p2_cur_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy2/scaling_cur_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p2_max_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p4_cur_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p4_max_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p8_cur_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy8/scaling_cur_freq"/>
+        </node>
+        <node>
+            <title name="cpu_p8_max_freq"/>
+            <value path="sys/devices/system/cpu/cpufreq/policy8/scaling_max_freq"/>
+        </node>
+        <node>
+            <title name="gpu_cur_freq"/>
+            <value path="sys/class/devfreq/gpufreq/cur_freq"/>
+        </node>
+        <node>
+            <title name="gpu_max_freq"/>
+            <value path="sys/class/devfreq/gpufreq/max_freq"/>
+        </node>
+        <node>
+            <title name="npu_cur_freq"/>
+            <value path="sys/class/devfreq/npu_freq/cur_freq"/>
+        </node>
+        <node>
+            <title name="npu_max_freq"/>
+            <value path="sys/class/devfreq/npu_freq/max_freq"/>
+        </node>
+        <node>
+            <title name="ddr_cur_freq"/>
+            <value path="sys/class/devfreq/ddr_devfreq/cur_freq"/>
+        </node>
+        <node>
+            <title name="ddr_max_freq"/>
+            <value path="sys/class/devfreq/ddr_devfreq/max_freq"/>
+        </node>
+    </tracing>
+
+</thermal>

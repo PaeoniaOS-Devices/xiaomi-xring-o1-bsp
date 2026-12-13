@@ -1,0 +1,22 @@
+; SPDX-License-Identifier: Apache-2.0
+;; Track 2 (w49g-t2-aod-ltpo-gpu) Incremental SELinux Policy Delta
+;; 1. Allow composer_host_40 to read on-demand aod_service PID & AOD opt-in parameters
+;;    (startup.service.ctl.aod_service.pid, persist.dijun.aod.enable) with zero AVC denials.
+(allow composer_host_40 startup_param_40 (file (getattr map open read)))
+(allow composer_host_40 servicectrl_param_40 (file (getattr map open read)))
+(allow composer_host_40 persist_param_40 (file (getattr map open read)))
+(allow composer_host_40 persist_sys_param_40 (file (getattr map open read)))
+(allow composer_host_40 default_param_40 (file (getattr map open read)))
+
+;; 2. Allow render_service_40 & client HAP/native domains to read /sys_prod/etc/graphic/hgm_policy_config.xml
+;;    and /sys_prod/etc/graphics_game/config/graphics_game.json cleanly under Enforcing=1.
+(allow render_service_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow render_service_40 sys_prod_file_40 (file (getattr map open read)))
+(allow sceneboard_hap_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow sceneboard_hap_40 sys_prod_file_40 (file (getattr map open read)))
+(allow system_core_hap_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow system_core_hap_40 sys_prod_file_40 (file (getattr map open read)))
+(allow system_basic_hap_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow system_basic_hap_40 sys_prod_file_40 (file (getattr map open read)))
+(allow normal_hap_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow normal_hap_40 sys_prod_file_40 (file (getattr map open read)))

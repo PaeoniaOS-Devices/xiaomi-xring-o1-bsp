@@ -1,6 +1,7 @@
 {
     global:
         FingerprintAuthInterfaceImplGetInstance;
+        FingerprintAuthInterfaceImplRelease;
         _ZTVN4OHOS3HDI15FingerprintAuth4V2_031FingerprintAuthInterfaceServiceE;
         __cfi_check;
     local:

@@ -298,6 +298,41 @@ DIJUN_STATIC_ASSERT(offsetof(HRilSimIOResponse, sw1) == 0x00, "HRilSimIOResponse
 DIJUN_STATIC_ASSERT(offsetof(HRilSimIOResponse, sw2) == 0x04, "HRilSimIOResponse.sw2 must be +0x04");
 DIJUN_STATIC_ASSERT(offsetof(HRilSimIOResponse, response) == 0x08, "HRilSimIOResponse.response must be +0x08");
 
+/* SimOpenLogicalChannel response: 24 bytes
+ * Verified at .115 libhril.z.so::HRilSim::SimOpenLogicalChannelResponse (0x815f8..0x81680) */
+typedef struct {
+    int32_t sw1;         /* +0x00 */
+    int32_t sw2;         /* +0x04 */
+    int32_t channelId;   /* +0x08 */
+    int32_t pad0;        /* +0x0c */
+    char *response;      /* +0x10 (hex selectResponse C-string) */
+} HRilOpenLogicalChannelResponse;
+DIJUN_STATIC_ASSERT(sizeof(HRilOpenLogicalChannelResponse) == 24, "HRilOpenLogicalChannelResponse must be 24 bytes");
+DIJUN_STATIC_ASSERT(offsetof(HRilOpenLogicalChannelResponse, sw1) == 0x00, "HRilOpenLogicalChannelResponse.sw1 must be +0x00");
+DIJUN_STATIC_ASSERT(offsetof(HRilOpenLogicalChannelResponse, sw2) == 0x04, "HRilOpenLogicalChannelResponse.sw2 must be +0x04");
+DIJUN_STATIC_ASSERT(offsetof(HRilOpenLogicalChannelResponse, channelId) == 0x08, "HRilOpenLogicalChannelResponse.channelId must be +0x08");
+DIJUN_STATIC_ASSERT(offsetof(HRilOpenLogicalChannelResponse, response) == 0x10, "HRilOpenLogicalChannelResponse.response must be +0x10");
+
+/* SimTransmitApduLogicalChannel request: 32 bytes
+ * Verified at .115 libhril.z.so::HRilSim::SimTransmitApduLogicalChannel (0x868c4..0x86920, len=0x20) */
+typedef struct {
+    int32_t channelId;   /* +0x00 */
+    int32_t type;        /* +0x04 (CLA) */
+    int32_t instruction; /* +0x08 (INS) */
+    int32_t p1;          /* +0x0c */
+    int32_t p2;          /* +0x10 */
+    int32_t p3;          /* +0x14 */
+    char *data;          /* +0x18 (hex C-string, may be NULL) */
+} HRilApduSimIO;
+DIJUN_STATIC_ASSERT(sizeof(HRilApduSimIO) == 32, "HRilApduSimIO must be 32 bytes");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, channelId) == 0x00, "HRilApduSimIO.channelId must be +0x00");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, type) == 0x04, "HRilApduSimIO.type must be +0x04");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, instruction) == 0x08, "HRilApduSimIO.instruction must be +0x08");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, p1) == 0x0c, "HRilApduSimIO.p1 must be +0x0c");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, p2) == 0x10, "HRilApduSimIO.p2 must be +0x10");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, p3) == 0x14, "HRilApduSimIO.p3 must be +0x14");
+DIJUN_STATIC_ASSERT(offsetof(HRilApduSimIO, data) == 0x18, "HRilApduSimIO.data must be +0x18");
+
 /* GetSimLockStatus request: 32 bytes
  * Verified at .115 libhril.z.so HRilSim::GetSimLockStatus (0x84608..0x84678) and
  * donor libril_vendor.z.so ReqGetSimLockStatus (0x33ad0..0x33ae8) */
@@ -846,7 +881,38 @@ DIJUN_STATIC_ASSERT(offsetof(HRilCBConfigReportInfo, data) == 0x18, "HRilCBConfi
 DIJUN_STATIC_ASSERT(offsetof(HRilCBConfigReportInfo, length) == 0x20, "HRilCBConfigReportInfo.length must be +0x20");
 DIJUN_STATIC_ASSERT(offsetof(HRilCBConfigReportInfo, pdu) == 0x28, "HRilCBConfigReportInfo.pdu must be +0x28");
 
-/* GetPhysicalChannelConfig response: 16 bytes
+/* PhysicalChannelConfig element: 48 bytes (0x30)
+ * Verified instruction-by-instruction at .115 libhril.z.so:
+ *   GetPhysicalChannelConfigResponse (0x753f4: mov w28,#0x30) &
+ *   NetworkPhyChnlCfgUpdated (0x79ab8: mov w23,#0x30; 0x79b08..0x79b68:
+ *     +0x00..0x1f 8x int32 copied via 2x ldr q0, +0x20 contextIdNum, +0x28 contextIds*)
+ * and OHOS RIL V1_1 Types.idl:3194-3244. */
+typedef struct {
+    int32_t cellConnStatus;           /* +0x00 (0=UNKNOWN, 1=PRIMARY_SERVING, 2=SECONDARY_SERVING) */
+    int32_t ratType;                  /* +0x04 (HRilRadioTech: 9=LTE, 10=LTE_CA, 12=NR) */
+    int32_t cellBandwidthDownlinkKhz; /* +0x08 (e.g. 100000 = 100MHz) */
+    int32_t cellBandwidthUplinkKhz;   /* +0x0c */
+    int32_t freqRange;                /* +0x10 (0=UNKNOWN, 1=LOW, 2=MID, 3=HIGH, 4=MMWAVE) */
+    int32_t downlinkChannelNum;       /* +0x14 (DL ARFCN) */
+    int32_t uplinkChannelNum;         /* +0x18 (UL ARFCN) */
+    int32_t physicalCellId;           /* +0x1c (PCI) */
+    int32_t contextIdNum;             /* +0x20 (0..100) */
+    int32_t pad0;                     /* +0x24 */
+    const int32_t *contextIds;        /* +0x28 (valid pointer when contextIdNum >= 1) */
+} HRilPhysicalChannelConfig;
+DIJUN_STATIC_ASSERT(sizeof(HRilPhysicalChannelConfig) == 48, "HRilPhysicalChannelConfig must be 48 bytes (0x30)");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, cellConnStatus) == 0x00, "cellConnStatus must be +0x00");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, ratType) == 0x04, "ratType must be +0x04");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, cellBandwidthDownlinkKhz) == 0x08, "cellBandwidthDownlinkKhz must be +0x08");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, cellBandwidthUplinkKhz) == 0x0c, "cellBandwidthUplinkKhz must be +0x0c");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, freqRange) == 0x10, "freqRange must be +0x10");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, downlinkChannelNum) == 0x14, "downlinkChannelNum must be +0x14");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, uplinkChannelNum) == 0x18, "uplinkChannelNum must be +0x18");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, physicalCellId) == 0x1c, "physicalCellId must be +0x1c");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, contextIdNum) == 0x20, "contextIdNum must be +0x20");
+DIJUN_STATIC_ASSERT(offsetof(HRilPhysicalChannelConfig, contextIds) == 0x28, "contextIds must be +0x28");
+
+/* GetPhysicalChannelConfig response / 1407 notification list header: 16 bytes
  * Verified .115 libhril.z.so::GetPhysicalChannelConfigResponse (0x753a8..0x753e4 cbz x3; cmp x4,#0x10; ldr w8,[x3]) */
 typedef struct {
     int32_t itemNum;            /* +0x00 (0..100) */
@@ -944,7 +1010,7 @@ typedef struct {
     void (*SetRadioProtocol)(const ReqDataInfo *requestInfo, const void *data);                       /* [19] +0x98 */
     void (*SimOpenLogicalChannel)(const ReqDataInfo *requestInfo, const char *appID, int32_t p2);     /* [20] +0xa0 */
     void (*SimCloseLogicalChannel)(const ReqDataInfo *requestInfo, int32_t channelId);                /* [21] +0xa8 */
-    void (*SimTransmitApduLogicalChannel)(const ReqDataInfo *requestInfo, const void *data);          /* [22] +0xb0 */
+    void (*SimTransmitApduLogicalChannel)(const ReqDataInfo *requestInfo, const HRilApduSimIO *data, size_t len); /* [22] +0xb0 */
     void *reserved23;                                                                                 /* [23] +0xb8 */
     void (*SimAuthentication)(const ReqDataInfo *requestInfo, const void *data);                      /* [24] +0xc0 */
     void (*UnlockSimLock)(const ReqDataInfo *requestInfo, int32_t lockType, const char *key);         /* [25] +0xc8 */
@@ -962,6 +1028,9 @@ DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, GetSimLockStatus) == 0x18, "HRilSimOps.
 DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, SimStkIsReady) == 0x88, "HRilSimOps.SimStkIsReady must be +0x88");
 DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, GetRadioProtocol) == 0x90, "HRilSimOps.GetRadioProtocol must be +0x90");
 DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, SetRadioProtocol) == 0x98, "HRilSimOps.SetRadioProtocol must be +0x98");
+DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, SimOpenLogicalChannel) == 0xa0, "HRilSimOps.SimOpenLogicalChannel must be +0xa0");
+DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, SimCloseLogicalChannel) == 0xa8, "HRilSimOps.SimCloseLogicalChannel must be +0xa8");
+DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, SimTransmitApduLogicalChannel) == 0xb0, "HRilSimOps.SimTransmitApduLogicalChannel must be +0xb0");
 DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, GetPrimarySlot) == 0xe0, "HRilSimOps.GetPrimarySlot must be +0xe0");
 DIJUN_STATIC_ASSERT(offsetof(HRilSimOps, SetPrimarySlot) == 0xe8, "HRilSimOps.SetPrimarySlot must be +0xe8");
 

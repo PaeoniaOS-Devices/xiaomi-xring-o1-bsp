@@ -50,7 +50,18 @@ int xring_kmod_format_kmsg_progress(const char *phase_tag, uint32_t idx,
                                     uint32_t total, const char *ko_base,
                                     char *out_buf, size_t out_cap);
 
-/* Load 15-module UFS + Watchdog PM Guard closure for `stage1-init` v22 */
+/* Return the exact Stage-1 topological module closure (20 modules incl. xr-clk) */
+const char *const *xring_get_stage1_closure(size_t *out_count);
+
+/* Resolve isolated `/rec_modules` root (or read-only `/lib/modules` fallback when absent) */
+int xring_resolve_recovery_mod_root(const char *root_prefix,
+                                    char *out_dir, size_t out_cap);
+
+/* Resolve isolated `/rec_modules/deferred/xring-xhci-hcd.ko` (lstat S_ISREG, read-only fallback) */
+int xring_resolve_deferred_xhci_path(const char *root_prefix,
+                                     char *out_path, size_t out_cap);
+
+/* Load 20-module UFS + Clock (xr-clk) + Watchdog PM Guard closure for `stage1-init` */
 int xring_load_stage1_ufs_wdt_modules(const char *mod_root,
                                       const char *bootconfig_path,
                                       uint32_t *out_loaded);
@@ -107,7 +118,24 @@ int xring_parse_multicall_power_args(int argc, char **argv,
                                      xring_pwr_cmd_t *out_cmd,
                                      const char **out_dry_run_root);
 
+/* Ignore terminal/session/job-control signals (SIGHUP, SIGINT, SIGQUIT, SIGPIPE,
+ * SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU) via POSIX sigaction() once committed to an
+ * irreversible reboot/poweroff transition, BEFORE Wi-Fi teardown and UDC unbind. */
+int xring_ignore_power_transition_signals(void);
+
+typedef struct {
+    const char *root_prefix; /* NULL or "" for live root; non-empty non-root dir for isolated dry-run */
+    int dry_run;             /* 1 = skip live umount/wifi-kill/__NR_reboot and write dry_run_power.state */
+    int ignore_signals;      /* Live (!dry_run) ALWAYS ignores signals; set 1 to exercise shielding in dry_run */
+    void (*before_wifi_teardown_cb)(const char *root_prefix, void *user_ctx);
+    void (*after_udc_unbind_cb)(const char *udc_path, int udc_rc, void *user_ctx);
+    void (*before_kcall_cb)(xring_pwr_cmd_t cmd, const char *kcall_name, void *user_ctx);
+    void *user_ctx;
+} xring_multicall_power_opts_t;
+
 /* Execute safe unmount + sync + BCB update (preserving 0x0800 BCAB) + BRI=0 + UDC unbind + reboot */
+int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
+                                     const xring_multicall_power_opts_t *opts);
 int xring_execute_multicall_power(xring_pwr_cmd_t cmd,
                                   const char *dry_run_root);
 

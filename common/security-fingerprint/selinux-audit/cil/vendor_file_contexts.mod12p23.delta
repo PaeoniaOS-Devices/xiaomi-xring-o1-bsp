@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# #12.2 / #12.3 vendor_file_contexts Retail Seal Delta
+#
+# 1. RETIRED & STRIPPED entries (MUST NOT exist in retail vendor_b):
+#    - /vendor/bin/dijun_selinux_5s_check               (dijun_selinux_probe_exec)
+#    - /vendor/bin/dijun_enforcing_boot_guard           (dijun_selinux_probe_exec)
+#    - /vendor/bin/dijun_phase1_accept_runner           (Phase 1 root test runner)
+#    - /vendor/bin/dijun_00b_storage_tuner_ondevice_test
+#    - /vendor/bin/dijun_00c_bootchain_ondevice_test
+#    - /vendor/bin/dijun_01_selinux_audit_ondevice_test
+#    - /vendor/bin/dijun_a1_foundation_ondevice_test
+#    - /vendor/bin/dijun_hmos_fs_ondevice_test
+#    - /vendor/bin/dijun_oobe_ondevice_test
+#    - /vendor/bin/dijun_qos_net_mem_ondevice_test
+#    - /vendor/bin/dijun_secdlp_exagear_ondevice_test
+#    - /vendor/bin/dijun_syscompat_ondevice_test
+#    - /vendor/bin/dijun_xpm_codesign_ondevice_test
+#    - /vendor/bin/dijun_onemirror_aod_seed\.sh         (replaced by native C11 binary)
+#    - /vendor/bin/dijun_oobe_datashare_guard\.sh       (replaced by native C11 binary)
+#
+# 2. INDEPENDENT SPLIT DOMAIN ENTRYPOINTS (de-aliased domains; dijun_anco_mounter retired):
+/vendor/bin/dijun_wmt_init                              u:object_r:dijun_wlan_init_exec:s0
+/vendor/bin/dijun_fod_touch_bridge                      u:object_r:dijun_fod_bridge_exec:s0
+/vendor/bin/dijun_vfs_share_mounter                     u:object_r:dijun_vfs_mounter_exec:s0
+/vendor/bin/dijun_oobe_seed                             u:object_r:dijun_oobe_seeder_exec:s0
+/vendor/bin/dijun_onemirror_aod_seed                    u:object_r:dijun_init_sh_exec:s0
+/vendor/bin/dijun_oobe_prefs_sync                       u:object_r:dijun_init_sh_exec:s0
+/vendor/bin/dijun_oobe_datashare_guard                  u:object_r:dijun_init_sh_exec:s0
+#
+# 2b. DEVICE NODE LABEL ALIGNMENT (zero generic dev_file neverallow):
+/dev/xiaomi-touch                                       u:object_r:dev_thp:s0
+/dev/\.dijun_kmod\.ready                                u:object_r:dijun_sidecar_data_file:s0
+#
+# 3. NESTED sidecar_m4_unified.erofs ALIGNMENT (#12.2 / R3.7 Finding #3):
+/vendor/bin/dijun_vpu_bridge                            u:object_r:dijun_sidecar_exec:s0
+/data/dijun-sidecar/bin/dijun_vpu_bridge                u:object_r:dijun_sidecar_exec:s0
+#
+# 4. Option A ONLY (system_file_contexts):
+#    /system/bin/dijun_kmod_loader                      u:object_r:vendor_modprobe_exec:s0

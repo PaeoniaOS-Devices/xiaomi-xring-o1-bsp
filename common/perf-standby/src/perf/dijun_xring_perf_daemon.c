@@ -62,7 +62,7 @@
 #include <linux/input.h>
 #include <linux/netlink.h>
 
-#define PERF_DAEMON_VERSION      "2.7.0-w49b-t5"
+#define PERF_DAEMON_VERSION      "2.8.0-w49f-t1"
 #define DEFAULT_LOG_PATH         "/data/vendor/dijun/perf_daemon.log"
 #define FALLBACK_LOG_PATH        "/data/local/tmp/dijun_xring_perf.log"
 #define DEFAULT_STATUS_PATH      "/data/vendor/dijun/perf_daemon.status"
@@ -230,7 +230,7 @@ typedef struct {
     uint64_t last_written_min_hz;
     uint64_t last_written_max_hz;
     bool present;
-    bool has_simple_ondemand;
+    bool has_powersave;
     cached_sysfs_knob_t gov_knob;
 } devfreq_node_t;
 
@@ -295,6 +295,7 @@ typedef struct {
     cached_sysfs_knob_t xres_knobs[MAX_CLUSTERS][MAX_XRES_KNOBS];
     bool xres_ready;
     cached_sysfs_knob_t gpu_dyn_policy;
+    cached_sysfs_knob_t gpu_dyn_policy_index;
     cached_sysfs_knob_t gpu_polling_knob;
 
     /* Opt4 DTPC-v1 thermd decoupling + 64KB heaps prewarm + boot 500mA cleanup */
@@ -975,11 +976,16 @@ static bool probe_missing_devfreq_nodes(perf_ctx_t *ctx)
                 df->name, devfreq_kind_name(df->kind),
                 df->hw_min_hz, df->hw_max_hz, df->opp_count);
         if (kind == DEVFREQ_KIND_GPU) {
-            char pol_p[PATH_MAX], poll_p[PATH_MAX];
+            char pol_p[PATH_MAX], pidx_p[PATH_MAX], poll_p[PATH_MAX];
             snprintf(pol_p, sizeof(pol_p), "%s/dynamic/policy", full);
             if (access(pol_p, F_OK) == 0) {
                 snprintf(ctx->gpu_dyn_policy.path, sizeof(ctx->gpu_dyn_policy.path), "%s", pol_p);
                 ctx->gpu_dyn_policy.present = true;
+            }
+            snprintf(pidx_p, sizeof(pidx_p), "%s/dynamic/policy_index", full);
+            if (access(pidx_p, F_OK) == 0) {
+                snprintf(ctx->gpu_dyn_policy_index.path, sizeof(ctx->gpu_dyn_policy_index.path), "%s", pidx_p);
+                ctx->gpu_dyn_policy_index.present = true;
             }
             snprintf(poll_p, sizeof(poll_p), "%s/polling_interval", full);
             if (access(poll_p, F_OK) == 0) {
@@ -987,7 +993,7 @@ static bool probe_missing_devfreq_nodes(perf_ctx_t *ctx)
                 ctx->gpu_polling_knob.present = true;
             }
         }
-        if (kind == DEVFREQ_KIND_DDR) {
+        if (kind == DEVFREQ_KIND_DDR || kind == DEVFREQ_KIND_L3) {
             char ag_p[PATH_MAX], gov_p[PATH_MAX], abuf[256];
             snprintf(ag_p, sizeof(ag_p), "%s/available_governors", full);
             snprintf(gov_p, sizeof(gov_p), "%s/governor", full);
@@ -997,8 +1003,11 @@ static bool probe_missing_devfreq_nodes(perf_ctx_t *ctx)
                 close(ag_fd);
                 if (n > 0) {
                     abuf[n] = '\0';
-                    if (strstr(abuf, "simple_ondemand") != NULL && access(gov_p, F_OK) == 0) {
-                        df->has_simple_ondemand = true;
+                    /* #10S errata: ddr_devfreq_get_dev_status() and l3_devfreq_get_dev_status()
+                     * are 3-instruction zero stubs (bti c; mov w0, wzr; ret); simple_ondemand
+                     * locks frequency at max. Always keep powersave + PM-QoS min_freq floor votes. */
+                    if (strstr(abuf, "powersave") != NULL && access(gov_p, F_OK) == 0) {
+                        df->has_powersave = true;
                         snprintf(df->gov_knob.path, sizeof(df->gov_knob.path), "%s", gov_p);
                         df->gov_knob.present = true;
                     }
@@ -3270,6 +3279,12 @@ static void apply_walt_xres_gpu_policy(perf_ctx_t *ctx, perf_state_t target)
     if (ctx->gpu_dyn_policy.present && gpu_pol) {
         if (write_cached_knob(ctx, &ctx->gpu_dyn_policy, gpu_pol)) {
             ctx->gpu_policy_writes++;
+            /* xr_dynamic_governor.ko policy_parse moves updated policy 0 to list tail
+             * without switching active_policy; force policy_index=0 active after update. */
+            ctx->gpu_dyn_policy_index.last_val[0] = '\0';
+        }
+        if (ctx->gpu_dyn_policy_index.present) {
+            (void)write_cached_knob(ctx, &ctx->gpu_dyn_policy_index, "0");
         }
     }
     /* Opt4: 8ms single-frame (120Hz) screen-on GPU devfreq polling, 20ms in standby/AOD */
@@ -3285,12 +3300,14 @@ static void apply_walt_xres_gpu_policy(perf_ctx_t *ctx, perf_state_t target)
 
 static void apply_ddr_governor(perf_ctx_t *ctx, perf_state_t target)
 {
-    const char *gov = (target == PERF_STATE_STANDBY || target == PERF_STATE_AOD_DOZE)
-                      ? "powersave"
-                      : "simple_ondemand";
+    (void)target;
+    /* #10S errata: both ddr_devfreq and l3_devfreq have empty get_dev_status() stubs;
+     * NEVER write simple_ondemand (pins frequency at max). Enforce powersave in all states. */
+    const char *gov = "powersave";
     for (size_t i = 0; i < ctx->devfreq_count; i++) {
         devfreq_node_t *df = &ctx->devfreqs[i];
-        if (df->kind == DEVFREQ_KIND_DDR && df->has_simple_ondemand && df->gov_knob.present) {
+        if ((df->kind == DEVFREQ_KIND_DDR || df->kind == DEVFREQ_KIND_L3) &&
+            df->has_powersave && df->gov_knob.present) {
             if (write_cached_knob(ctx, &df->gov_knob, gov)) {
                 ctx->ddr_gov_writes++;
             }

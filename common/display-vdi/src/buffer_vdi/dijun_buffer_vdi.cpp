@@ -22,6 +22,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
+#include <time.h>
+#include <type_traits>
 #include <unistd.h>
 
 namespace OHOS::HDI::Display::Buffer::V1_0 {
@@ -78,6 +80,9 @@ constexpr uint64_t DIJUN_MOD_AFBC_FLAG_TILED = (1ULL << 8);
 
 constexpr const char *DPU_AFBC_CONF_PRIMARY = "/data/vendor/dijun/dpu_afbc.conf";
 constexpr const char *DPU_AFBC_CONF_FALLBACK = "/data/local/tmp/dpu_afbc.conf";
+#ifndef DIJUN_HOST_TEST
+constexpr const char *DPU_AFBC_CONF_VENDOR_RO = "/vendor/etc/dijun/dpu_afbc.conf.default";
+#endif
 constexpr const char *XR_DMABUF_HELPER_DEV = "/dev/xr_dmabuf_helper";
 
 struct xr_heap_buffer_header {
@@ -211,6 +216,7 @@ uint32_t NormalizeLegacyPixelFormat(uint32_t format)
 
 constexpr uint64_t USE_CPU_READ = 1ULL << 0;
 constexpr uint64_t USE_CPU_WRITE = 1ULL << 1;
+constexpr uint64_t USE_MEM_MMZ = 1ULL << 2;
 constexpr uint64_t USE_MEM_DMA = 1ULL << 3;
 constexpr uint64_t USE_MEM_SHARE = 1ULL << 4;
 constexpr uint64_t USE_MEM_MMZ_CACHE = 1ULL << 5;
@@ -219,6 +225,7 @@ constexpr uint64_t USE_ASSIGN_SIZE = 1ULL << 7;
 constexpr uint64_t USE_HW_RENDER = 1ULL << 8;
 constexpr uint64_t USE_HW_TEXTURE = 1ULL << 9;
 constexpr uint64_t USE_HW_COMPOSER = 1ULL << 10;
+constexpr uint64_t USE_PROTECTED = 1ULL << 11; // Fail-Closed (-5): strictly excluded from SUPPORTED_USAGE
 constexpr uint64_t USE_CAMERA_READ = 1ULL << 12;
 constexpr uint64_t USE_CAMERA_WRITE = 1ULL << 13;
 constexpr uint64_t USE_VIDEO_ENCODER = 1ULL << 14;
@@ -232,17 +239,21 @@ constexpr uint64_t USE_DRM_REDRAW = 1ULL << 24;
 constexpr uint64_t USE_RS_INTERNAL_25 = 1ULL << 25;
 constexpr uint64_t USE_PREFER_NO_PADDING = 1ULL << 26;
 constexpr uint64_t USE_ALLOC_NO_IPC = 1ULL << 27;
+constexpr uint64_t USE_NO_AFBC_HINT = 1ULL << 29;
+constexpr uint64_t USE_FRAMEWORK_EXT_MASK = 0x00000FFFF0000000ULL; // bits 28..43
 // Allow benign OpenHarmony BUFFER_USAGE_VENDOR_PRI0..PRI19 hints (bits 44..63).
 constexpr uint64_t USE_VENDOR_PRI_MASK = 0xFFFFF00000000000ULL;
 
 constexpr uint64_t SUPPORTED_USAGE =
-    USE_CPU_READ | USE_CPU_WRITE | USE_MEM_DMA | USE_MEM_SHARE |
-    USE_MEM_FB | USE_ASSIGN_SIZE | USE_HW_RENDER | USE_HW_TEXTURE |
+    USE_CPU_READ | USE_CPU_WRITE | USE_MEM_MMZ | USE_MEM_DMA | USE_MEM_SHARE |
+    USE_MEM_MMZ_CACHE | USE_MEM_FB | USE_ASSIGN_SIZE | USE_HW_RENDER | USE_HW_TEXTURE |
     USE_HW_COMPOSER | USE_CAMERA_READ | USE_CAMERA_WRITE |
     USE_VIDEO_ENCODER | USE_VIDEO_DECODER | USE_CPU_READ_OFTEN |
     USE_CPU_HW_BOTH | USE_GPU_PERFORMANCE | USE_RGB_TO_YUV | USE_AUX_MASK |
     USE_DRM_REDRAW | USE_RS_INTERNAL_25 | USE_PREFER_NO_PADDING | USE_ALLOC_NO_IPC |
-    USE_VENDOR_PRI_MASK;
+    USE_FRAMEWORK_EXT_MASK | USE_VENDOR_PRI_MASK;
+static_assert((SUPPORTED_USAGE & USE_PROTECTED) == 0ULL,
+              "USE_PROTECTED must remain excluded from SUPPORTED_USAGE");
 
 constexpr uint64_t CPU_READ_MASK = USE_CPU_READ | USE_CPU_READ_OFTEN | USE_CPU_HW_BOTH;
 constexpr uint64_t CPU_WRITE_MASK = USE_CPU_WRITE | USE_CPU_HW_BOTH;
@@ -281,9 +292,32 @@ constexpr uint64_t AlignUp(uint64_t value, uint64_t align)
     return (value + align - 1ULL) & ~(align - 1ULL);
 }
 
-bool IsHwOnlyUncached(uint64_t usage)
+bool IsYuvPlanarOrSemi(uint32_t format);
+
+bool ShouldUseUncachedHeap(uint64_t usage, uint32_t normFormat)
 {
-    return (usage & HW_ONLY_MASK) != 0 && (usage & CPU_ACCESS_MASK) == 0;
+    // XRING O1 vdec0@E7400000 is non-coherent DMA (dma_coherent == 0); xr_mem_s1.ko
+    // only clears cache at alloc and maps write-combining (WC) on system-uncached.
+    // Route USE_VIDEO_DECODER surfaces to HEAP_UNCACHED even with CPU_READ/CPU_WRITE
+    // so CPU pixel readback never hits stale L2/L3 cache lines.
+    if ((usage & USE_VIDEO_DECODER) != 0ULL) {
+        return true;
+    }
+    // MOD04-DOUYIN: OH_NativeWindow_NativeWindowFlushBuffer -> ProducerSurface::FlushBuffer
+    // never invokes SurfaceBufferImpl::FlushCache() in .115 libsurface.z.so. XComponent
+    // NativeWindow YUV surfaces receive default usage 0x409 (CPU_READ | MEM_DMA | HW_COMPOSER)
+    // when producers omit SET_USAGE, and software renderers (e.g. Douyin libttplayer.so
+    // oh_render.cpp) raw-mmap(PROT_WRITE)+memcpy()+munmap() without DMA_BUF_IOCTL_SYNC.
+    // On non-coherent XRING O1 DPU/GPU, cached HEAP_SYSTEM leaves dirty CPU L2/L3 cache lines
+    // unseen by HW scanout/sampling, causing horizontal-band corruption (dx=0).
+    // Route HW-composited/sampled YUV (planar/semi-planar) to HEAP_UNCACHED (WC) unless the
+    // caller explicitly requests USE_MEM_MMZ_CACHE or belongs to camera/video-encoder CPU paths.
+    if (IsYuvPlanarOrSemi(normFormat) &&
+        (usage & HW_ONLY_MASK) != 0ULL &&
+        (usage & (USE_MEM_MMZ_CACHE | USE_CAMERA_WRITE | USE_CAMERA_READ | USE_VIDEO_ENCODER)) == 0ULL) {
+        return true;
+    }
+    return (usage & HW_ONLY_MASK) != 0ULL && (usage & CPU_ACCESS_MASK) == 0ULL;
 }
 
 bool HasCpuRead(uint64_t usage)
@@ -420,8 +454,33 @@ DpuAfbcConfig ParseDpuAfbcConfBuf(const char *buf, ssize_t len)
     return cfg;
 }
 
+ssize_t ReadConfFdBounded(int fd, char *buf, size_t cap)
+{
+    if (fd < 0 || buf == nullptr || cap < 2U) {
+        return -1;
+    }
+    size_t total = 0U;
+    while (total < cap - 1U) {
+        const ssize_t r = read(fd, buf + total, (cap - 1U) - total);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            buf[0] = '\0';
+            return -1;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += static_cast<size_t>(r);
+    }
+    buf[total] = '\0';
+    return static_cast<ssize_t>(total);
+}
+
 DpuAfbcConfig ReadDpuAfbcConfig()
 {
+    constexpr size_t kConfBufCap = 1024U; // Matches mali_hybris read_dpu_afbc_scramble_conf()
     DpuAfbcConfig cfg{false, true, false};
     bool loaded = false;
 #ifdef DIJUN_HOST_TEST
@@ -429,8 +488,8 @@ DpuAfbcConfig ReadDpuAfbcConfig()
     if (envPath != nullptr && envPath[0] != '\0') {
         const int efd = open(envPath, O_RDONLY | O_CLOEXEC);
         if (efd >= 0) {
-            char ebuf[256]{};
-            const ssize_t en = read(efd, ebuf, sizeof(ebuf) - 1U);
+            char ebuf[kConfBufCap]{};
+            const ssize_t en = ReadConfFdBounded(efd, ebuf, sizeof(ebuf));
             close(efd);
             if (en > 0) {
                 cfg = ParseDpuAfbcConfBuf(ebuf, en);
@@ -444,9 +503,21 @@ DpuAfbcConfig ReadDpuAfbcConfig()
         if (fd < 0) {
             fd = open(DPU_AFBC_CONF_FALLBACK, O_RDONLY | O_CLOEXEC);
         }
+#ifdef DIJUN_HOST_TEST
+        if (fd < 0) {
+            const char *envVendorRo = getenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH");
+            if (envVendorRo != nullptr && envVendorRo[0] != '\0') {
+                fd = open(envVendorRo, O_RDONLY | O_CLOEXEC);
+            }
+        }
+#else
+        if (fd < 0) {
+            fd = open(DPU_AFBC_CONF_VENDOR_RO, O_RDONLY | O_CLOEXEC);
+        }
+#endif
         if (fd >= 0) {
-            char buf[256]{};
-            const ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+            char buf[kConfBufCap]{};
+            const ssize_t n = ReadConfFdBounded(fd, buf, sizeof(buf));
             close(fd);
             if (n > 0) {
                 cfg = ParseDpuAfbcConfBuf(buf, n);
@@ -466,8 +537,9 @@ uint64_t SelectDpuAfbcModifier(uint32_t width, uint32_t height, uint64_t usage,
                                uint32_t format, const DpuAfbcConfig &cfg)
 {
     format = NormalizeLegacyPixelFormat(format);
-    // Hard safety rule: ANY CPU read/write or assign-size or 1D/BLOB buffer MUST remain LINEAR (0).
-    if ((usage & CPU_ACCESS_MASK) != 0ULL || (usage & USE_ASSIGN_SIZE) != 0ULL) {
+    // Hard safety rule: ANY CPU read/write or assign-size or explicit no-AFBC hint or 1D/BLOB buffer MUST remain LINEAR (0).
+    if ((usage & CPU_ACCESS_MASK) != 0ULL || (usage & USE_ASSIGN_SIZE) != 0ULL ||
+        (usage & USE_NO_AFBC_HINT) != 0ULL) {
         return DIJUN_MOD_LINEAR;
     }
     if (format == FMT_BLOB || Is1dYuvStorage(format, height, usage)) {
@@ -476,9 +548,18 @@ uint64_t SelectDpuAfbcModifier(uint32_t width, uint32_t height, uint64_t usage,
     if (width < 16U || height < 16U || width > 16384U || height > 16384U) {
         return DIJUN_MOD_LINEAR;
     }
-    // Non-AFBC VPU safety gate: VC8000D/libvpudec writes LINEAR NV12/P010 unless vpu_afbc=1 is explicitly enabled.
-    if ((usage & USE_VIDEO_DECODER) != 0ULL && !cfg.vpuAfbcEnabled) {
+    // Symmetric VENC AFBC gate (#04.2 / #04.5): VC8000E and CPU RGB->NV12 only consume LINEAR inputs;
+    // never emit AFBC (+scramble) when USE_VIDEO_ENCODER is set (even with HW_RENDER|HW_COMPOSER).
+    if ((usage & USE_VIDEO_ENCODER) != 0ULL) {
         return DIJUN_MOD_LINEAR;
+    }
+    // Non-AFBC VPU safety gate: VC8000D/libvpudec writes LINEAR NV12/P010 unless vpu_afbc=1 is explicitly enabled,
+    // and VC8000D PPU0 16x16 tiled/AFBC requires 8-pixel aligned dimensions within 8K (non-8-aligned portrait stays LINEAR).
+    if ((usage & USE_VIDEO_DECODER) != 0ULL) {
+        if (!cfg.vpuAfbcEnabled || (width & 7U) != 0U || (height & 7U) != 0U ||
+            width > 8192U || height > 8192U) {
+            return DIJUN_MOD_LINEAR;
+        }
     }
     const bool isGpuOrVpu = (usage & (USE_MEM_FB | USE_HW_RENDER | USE_VIDEO_DECODER)) != 0ULL;
     const bool isScanout = (usage & (USE_HW_COMPOSER | USE_MEM_FB)) != 0ULL;
@@ -627,11 +708,7 @@ bool ComputeBufferGeometry(uint32_t width, uint32_t height, uint64_t usage, uint
             uint32_t &stride, uint64_t &size)
 {
     format = NormalizeLegacyPixelFormat(format);
-    uint64_t allowed = SUPPORTED_USAGE;
-    if (usage & USE_MEM_DMA) {
-        allowed |= USE_MEM_MMZ_CACHE;
-    }
-    if (usage & ~allowed) {
+    if ((usage & USE_PROTECTED) != 0ULL || (usage & ~SUPPORTED_USAGE) != 0ULL) {
         return false;
     }
 
@@ -670,40 +747,43 @@ bool ComputeBufferGeometry(uint32_t width, uint32_t height, uint64_t usage, uint
     }
 
     if (IsYuvPlanarOrSemi(format)) {
-        if (IsYuv420(format) && ((width | height) & 1U)) {
-            return false;
-        }
-        if (IsYuv422(format) && (width & 1U)) {
-            return false;
-        }
+        // R2-Track5: Permit odd logical YUV420/YUV422 sizes (e.g. Douyin XComponent
+        // 1627x2892, 1797x3194, 1624x2887): keep BufferHandle.width/height as the exact
+        // logical viewport dimensions while rounding backing dimensions up to even
+        // before 128B (semi-planar) / 256B (3-plane) stride alignment. Odd YUV420 stays
+        // LINEAR in SelectDpuAfbcModifier() and Fail-Closed in composer_vdi DPU scanout.
+        const uint64_t allocW = (uint64_t(width) + 1ULL) & ~1ULL;
+        const uint64_t allocH = IsYuv420(format)
+            ? ((uint64_t(height) + 1ULL) & ~1ULL)
+            : uint64_t(height);
         const uint64_t sampleBytes = IsP010(format) ? 2ULL : 1ULL;
         const uint32_t align = StrideAlignForYuv(format);
         uint64_t alignedStride = 0;
-        if (!CheckedAlignUp(uint64_t(width) * sampleBytes, align, alignedStride) ||
+        if (!CheckedAlignUp(allocW * sampleBytes, align, alignedStride) ||
             alignedStride > static_cast<uint64_t>(INT32_MAX)) {
             return false;
         }
         stride = static_cast<uint32_t>(alignedStride);
-        const uint64_t luma = uint64_t(stride) * uint64_t(height);
+        const uint64_t luma = uint64_t(stride) * allocH;
         const uint64_t chroma = IsYuv420(format)
-            ? uint64_t(stride) * uint64_t(height / 2U)
+            ? uint64_t(stride) * (allocH / 2ULL)
             : luma;
         if (luma > MAX_PIXEL_SIZE || chroma > MAX_PIXEL_SIZE - luma) {
             return false;
         }
         uint64_t backingSize = luma + chroma;
         // Cross-track contract with w49b-t2 VC8000D ext_pool & Mali OES non-8/16 height guard:
-        // Keep compact plane offset (uv_off = stride * height), while reserving align(height, 64)
+        // Keep compact plane offset (uv_off = stride * height), while reserving align(allocH, 64)
         // pixel capacity for USE_VIDEO_DECODER so 1080p/4K HEVC/VP9/AV1 zero-copy CTU writes never
-        // cross into the trailing 4KB 'DMTA' metadata page, and align(height, 16) for odd-pair
-        // non-8-aligned heights (e.g. 1280x534) to prevent Mali OES GL_OUT_OF_MEMORY (1285).
-        uint64_t reserveH = uint64_t(height);
+        // cross into the trailing 4KB 'DMTA' metadata page, and align(allocH, 16) for odd/non-8-aligned
+        // heights (e.g. 1280x534, 1624x2887) to prevent Mali OES GL_OUT_OF_MEMORY (1285).
+        uint64_t reserveH = allocH;
         if ((usage & USE_VIDEO_DECODER) != 0ULL) {
-            reserveH = AlignUp(uint64_t(height), 64ULL);
-        } else if ((height & 7U) != 0U) {
-            reserveH = AlignUp(uint64_t(height), 16ULL);
+            reserveH = AlignUp(allocH, 64ULL);
+        } else if ((height & 7U) != 0U || (allocH & 7ULL) != 0ULL) {
+            reserveH = AlignUp(allocH, 16ULL);
         }
-        if (reserveH > uint64_t(height)) {
+        if (reserveH > allocH) {
             if (uint64_t(stride) > MAX_PIXEL_SIZE / reserveH) {
                 return false;
             }
@@ -757,7 +837,8 @@ bool LayoutWithModifier(uint32_t width, uint32_t height, uint64_t usage, uint32_
     if (modifier == DIJUN_MOD_LINEAR) {
         return Layout(width, height, usage, format, stride, size);
     }
-    if ((usage & CPU_ACCESS_MASK) != 0ULL || (usage & USE_ASSIGN_SIZE) != 0ULL) {
+    if ((usage & CPU_ACCESS_MASK) != 0ULL || (usage & USE_ASSIGN_SIZE) != 0ULL ||
+        (usage & USE_NO_AFBC_HINT) != 0ULL || (usage & USE_VIDEO_ENCODER) != 0ULL) {
         return false;
     }
     if (modifier != DIJUN_MOD_AFBC_16x16_SPLIT_YTR &&
@@ -773,12 +854,69 @@ bool LayoutWithModifier(uint32_t width, uint32_t height, uint64_t usage, uint32_
         modifier != DIJUN_MOD_AFBC_16x16_TILED) {
         return false; // YUV strictly forbids YTR / SPARSE / SC
     }
+    if (IsYuv420(format) && ((width | height) & 1U) != 0U) {
+        return false; // Odd YUV420 dimensions must stay LINEAR (never AFBC)
+    }
     uint32_t linStride = 0;
     uint64_t linSize = 0;
     if (!ComputeBufferGeometry(width, height, usage, format, linStride, linSize)) {
         return false;
     }
     return ComputeAfbc16x16Layout(width, height, format, modifier, stride, size, headerBytes);
+}
+
+bool ValidateLinearImportLayout(const BufferHandle &h, uint64_t &compactPixelsOut)
+{
+    if (h.width <= 0 || h.height <= 0 || h.stride <= 0 || h.size <= 0) {
+        return false;
+    }
+    const uint32_t width = static_cast<uint32_t>(h.width);
+    const uint32_t height = static_cast<uint32_t>(h.height);
+    const uint32_t fmt = NormalizeLegacyPixelFormat(static_cast<uint32_t>(h.format));
+    uint32_t allocStride = 0;
+    uint64_t allocSize = 0;
+    if (!ComputeBufferGeometry(width, height, h.usage, fmt, allocStride, allocSize)) {
+        return false;
+    }
+    if (fmt != FMT_BLOB && !Is1dYuvStorage(fmt, height, h.usage) && IsYuvPlanarOrSemi(fmt)) {
+        const uint64_t evenW = (static_cast<uint64_t>(width) + 1ULL) & ~1ULL;
+        const uint64_t minStride = evenW * (IsP010(fmt) ? 2ULL : 1ULL);
+        const uint64_t rawStride = static_cast<uint64_t>(h.stride);
+        if (rawStride < minStride || rawStride > static_cast<uint64_t>(INT32_MAX)) {
+            return false;
+        }
+        if ((IsPlanar420(fmt) || IsPlanar422(fmt)) && (rawStride & 1ULL) != 0ULL) {
+            return false;
+        }
+        if (rawStride > MAX_PIXEL_SIZE / static_cast<uint64_t>(height)) {
+            return false;
+        }
+        const uint64_t luma = rawStride * static_cast<uint64_t>(height);
+        const uint64_t chromaRows = IsYuv420(fmt)
+            ? static_cast<uint64_t>((height + 1U) / 2U)
+            : static_cast<uint64_t>(height);
+        if (chromaRows > 0ULL && rawStride > MAX_PIXEL_SIZE / chromaRows) {
+            return false;
+        }
+        const uint64_t chroma = rawStride * chromaRows;
+        if (luma > MAX_PIXEL_SIZE || chroma > MAX_PIXEL_SIZE - luma) {
+            return false;
+        }
+        const uint64_t compactPixels = luma + chroma;
+        const uint64_t rawSize = static_cast<uint64_t>(h.size);
+        if (rawSize < compactPixels || rawSize > MAX_SIZE) {
+            return false;
+        }
+        compactPixelsOut = compactPixels;
+        return true;
+    }
+    if (static_cast<uint32_t>(h.stride) != allocStride ||
+        static_cast<uint64_t>(h.size) < allocSize ||
+        static_cast<uint64_t>(h.size) > MAX_SIZE) {
+        return false;
+    }
+    compactPixelsOut = allocSize;
+    return true;
 }
 
 bool Valid(const BufferHandle &h)
@@ -789,6 +927,10 @@ bool Valid(const BufferHandle &h)
         return false;
     }
     const uint64_t mod = ExtractHandleModifier(h);
+    if (mod == DIJUN_MOD_LINEAR) {
+        uint64_t compactPixels = 0;
+        return ValidateLinearImportLayout(h, compactPixels);
+    }
     uint32_t stride = 0;
     uint64_t size = 0;
     uint32_t headerBytes = 0;
@@ -954,12 +1096,13 @@ bool ValidMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_
             return size == 16;
         case 2:  // ATTRKEY_COLORSPACE_TYPE
         case 3:  // ATTRKEY_HDR_METADATA_TYPE
-        case 6:  // ATTRKEY_HDR_PROCESSED
         case 8:  // ATTRKEY_EXPECT_FPS
         case 9:  // ATTRKEY_DATA_ACCESS
         case 10: // ATTRKEY_REQUEST_ACCESS_TYPE
         case 11: // ATTRKEY_ACCESS_TYPE
             return size == 4;
+        case 6:  // ATTRKEY_HDR_PROCESSED (4B) or DMTA_KEY_DYN_HDR_RPU (NAL_UNSPEC62 >= 8B)
+            return size == 4 || (size >= 8 && size <= MAX_META_VALUE_SIZE);
         case META_ALPHA_KEY: { // ATTRKEY_FORCE_GLOBAL_ALPHA
             if (size != 4) {
                 return false;
@@ -985,19 +1128,30 @@ bool ValidMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_
 
 bool HasTailMetadataPage(const BufferHandle &h)
 {
-    uint32_t stride = 0;
-    uint64_t pixels = 0;
-    uint32_t headerBytes = 0;
     if (!Valid(h)) {
         return false;
     }
     const uint64_t mod = ExtractHandleModifier(h);
-    if (!LayoutWithModifier(static_cast<uint32_t>(h.width), static_cast<uint32_t>(h.height),
-                            h.usage, static_cast<uint32_t>(h.format), mod,
-                            stride, pixels, headerBytes)) {
+    uint64_t pixels = 0;
+    if (mod == DIJUN_MOD_LINEAR) {
+        if (!ValidateLinearImportLayout(h, pixels)) {
+            return false;
+        }
+    } else {
+        uint32_t stride = 0;
+        uint32_t headerBytes = 0;
+        if (!LayoutWithModifier(static_cast<uint32_t>(h.width), static_cast<uint32_t>(h.height),
+                                h.usage, static_cast<uint32_t>(h.format), mod,
+                                stride, pixels, headerBytes)) {
+            return false;
+        }
+    }
+    uint64_t alignedPixels = 0;
+    if (!CheckedAlignUp(pixels, PAGE_SIZE_BYTES, alignedPixels) ||
+        alignedPixels > MAX_SIZE - PAGE_SIZE_BYTES) {
         return false;
     }
-    const uint64_t minWithTail = AlignUp(pixels, PAGE_SIZE_BYTES) + PAGE_SIZE_BYTES;
+    const uint64_t minWithTail = alignedPixels + PAGE_SIZE_BYTES;
     return static_cast<uint64_t>(h.size) >= minWithTail &&
            (static_cast<uint64_t>(h.size) % PAGE_SIZE_BYTES) == 0;
 }
@@ -1007,6 +1161,11 @@ public:
     MetadataPage *page = nullptr;
     bool writable = false;
     bool locked = false;
+
+    TailPageMapping(const TailPageMapping &) = delete;
+    TailPageMapping &operator=(const TailPageMapping &) = delete;
+    TailPageMapping(TailPageMapping &&) = delete;
+    TailPageMapping &operator=(TailPageMapping &&) = delete;
 
     TailPageMapping(const BufferHandle &h, bool writeAccess)
     {
@@ -1026,21 +1185,26 @@ public:
             return;
         }
         if (writeAccess) {
-            for (int i = 0; i < 4096; ++i) {
+            for (int i = 0; i < 768; ++i) {
                 uint32_t expected = 0;
                 if (__atomic_compare_exchange_n(&page->writeLock, &expected, 1U, false,
                                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                     locked = true;
                     break;
                 }
-                sched_yield();
+                if (i < 512) {
+                    sched_yield();
+                } else {
+                    const struct timespec ts{0, 100000L};
+                    nanosleep(&ts, nullptr);
+                }
             }
         }
     }
 
     ~TailPageMapping()
     {
-        if (locked) {
+        if (locked && page != nullptr) {
             __atomic_store_n(&page->writeLock, 0U, __ATOMIC_RELEASE);
         }
         if (page) {
@@ -1055,6 +1219,25 @@ public:
                __atomic_load_n(&page->version, __ATOMIC_ACQUIRE) == META_VERSION;
     }
 };
+
+static_assert(!std::is_copy_constructible<TailPageMapping>::value,
+              "TailPageMapping must not be copy constructible");
+static_assert(!std::is_copy_assignable<TailPageMapping>::value,
+              "TailPageMapping must not be copy assignable");
+static_assert(!std::is_move_constructible<TailPageMapping>::value,
+              "TailPageMapping must not be move constructible");
+static_assert(!std::is_move_assignable<TailPageMapping>::value,
+              "TailPageMapping must not be move assignable");
+
+inline void MetadataReadBackoff(int retry)
+{
+    if (retry < 512) {
+        sched_yield();
+    } else {
+        const struct timespec ts{0, 50000L};
+        nanosleep(&ts, nullptr);
+    }
+}
 
 bool IsBackedByCachedHeap(const BufferHandle &h)
 {
@@ -1118,6 +1301,8 @@ void LogHeapOpenError(const char *path, int openError)
 
 class LinearBuffer final : public IDisplayBufferVdi {
 public:
+    LinearBuffer *regNext = nullptr;
+
     static int32_t AllocFromHeap(bool wantUncached, uint64_t allocSize, const AllocInfo &info,
                                  const char *&actualHeap, bool &fallbackUsed, int &outFd)
     {
@@ -1126,16 +1311,19 @@ public:
         outFd = -1;
 
         int heap = open(actualHeap, O_RDONLY | O_CLOEXEC);
-        if (heap < 0 && wantUncached && errno == ENOENT) {
+        int openErr = (heap < 0) ? errno : 0;
+        if (heap < 0 && wantUncached && (openErr == ENOENT || openErr == EACCES)) {
             fallbackUsed = true;
             const uint64_t fbCount = dijun_buf_log::FallbackCount().fetch_add(1, std::memory_order_relaxed) + 1ULL;
-            DijunLog("AllocMem heap_fallback=1 reason=ENOENT requested=%s actual=%s fallback_count=%llu",
+            DijunLog("AllocMem heap_fallback=1 reason=%s errno=%d requested=%s actual=%s fallback_count=%llu",
+                     (openErr == ENOENT) ? "ENOENT" : "EACCES", openErr,
                      HEAP_UNCACHED, HEAP_SYSTEM, static_cast<unsigned long long>(fbCount));
             actualHeap = HEAP_SYSTEM;
             heap = open(actualHeap, O_RDONLY | O_CLOEXEC);
+            openErr = (heap < 0) ? errno : 0;
         }
         if (heap < 0) {
-            LogHeapOpenError(actualHeap, errno);
+            LogHeapOpenError(actualHeap, openErr);
             return FAIL;
         }
 
@@ -1280,7 +1468,7 @@ public:
             return INVALID;
         }
 
-        const bool wantUncached = IsHwOnlyUncached(info.usage);
+        const bool wantUncached = ShouldUseUncachedHeap(info.usage, normFormat);
         const char *actualHeap = wantUncached ? HEAP_UNCACHED : HEAP_SYSTEM;
         bool fallbackUsed = false;
         int dmaFd = -1;
@@ -1305,7 +1493,8 @@ public:
         }
 
         int helperErr = 0;
-        const bool allowScramble = afbcCfg.scramble && ((info.usage & USE_VIDEO_DECODER) == 0ULL);
+        const bool allowScramble =
+            afbcCfg.scramble && ((info.usage & (USE_VIDEO_DECODER | USE_VIDEO_ENCODER)) == 0ULL);
         uint64_t headerPages = (chosenMod != DIJUN_MOD_LINEAR && allowScramble && afbcHeaderBytes > 0U)
             ? (static_cast<uint64_t>(afbcHeaderBytes) / PAGE_SIZE_BYTES)
             : 0ULL;
@@ -1702,12 +1891,12 @@ public:
         for (int retry = 0; retry < 1024; ++retry) {
             const uint32_t s1 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
             if (s1 & 1U) {
-                sched_yield();
+                MetadataReadBackoff(retry);
                 continue;
             }
             const uint32_t c = __atomic_load_n(&page->count, __ATOMIC_RELAXED);
             if (c > MAX_META_KEYS) {
-                sched_yield();
+                MetadataReadBackoff(retry);
                 continue;
             }
             bool found = false;
@@ -1738,7 +1927,7 @@ public:
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             const uint32_t s2 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
             if (s1 != s2) {
-                sched_yield();
+                MetadataReadBackoff(retry);
                 continue;
             }
             if (corrupt) {
@@ -1776,12 +1965,12 @@ public:
         for (int retry = 0; retry < 1024; ++retry) {
             const uint32_t s1 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
             if (s1 & 1U) {
-                sched_yield();
+                MetadataReadBackoff(retry);
                 continue;
             }
             const uint32_t c = __atomic_load_n(&page->count, __ATOMIC_RELAXED);
             if (c > MAX_META_KEYS) {
-                sched_yield();
+                MetadataReadBackoff(retry);
                 continue;
             }
             uint32_t n = 0;
@@ -1795,7 +1984,7 @@ public:
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             const uint32_t s2 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
             if (s1 != s2) {
-                sched_yield();
+                MetadataReadBackoff(retry);
                 continue;
             }
             try {
@@ -2012,6 +2201,9 @@ static_assert(sizeof(BufferHandle) == 56, "BufferHandle ABI size mismatch");
 static_assert(sizeof(AllocInfo) == 24, "AllocInfo ABI size mismatch");
 static_assert(sizeof(V1_2::ImagePlane) == 16, "ImagePlane ABI size mismatch");
 
+pthread_mutex_t g_vdiRegistryMu = PTHREAD_MUTEX_INITIALIZER;
+LinearBuffer *g_vdiRegistryHead = nullptr;
+
 __attribute__((constructor)) static void DijunBufferVdiOnLoad()
 {
     dijun_buf_log::EmitIdentityOnce("constructor");
@@ -2022,12 +2214,37 @@ __attribute__((constructor)) static void DijunBufferVdiOnLoad()
 extern "C" IDisplayBufferVdi *CreateDisplayBufferVdi()
 {
     dijun_buf_log::EmitIdentityOnce("CreateDisplayBufferVdi");
-    return new (std::nothrow) LinearBuffer;
+    LinearBuffer *obj = new (std::nothrow) LinearBuffer;
+    if (obj != nullptr) {
+        pthread_mutex_lock(&g_vdiRegistryMu);
+        obj->regNext = g_vdiRegistryHead;
+        g_vdiRegistryHead = obj;
+        pthread_mutex_unlock(&g_vdiRegistryMu);
+    }
+    return obj;
 }
 
 extern "C" void DestroyDisplayBufferVdi(IDisplayBufferVdi *vdi)
 {
-    delete vdi;
+    if (vdi == nullptr) {
+        return;
+    }
+    LinearBuffer *found = nullptr;
+    pthread_mutex_lock(&g_vdiRegistryMu);
+    LinearBuffer **pp = &g_vdiRegistryHead;
+    while (*pp != nullptr) {
+        if (static_cast<const IDisplayBufferVdi *>(*pp) == vdi) {
+            found = *pp;
+            *pp = found->regNext;
+            found->regNext = nullptr;
+            break;
+        }
+        pp = &(*pp)->regNext;
+    }
+    pthread_mutex_unlock(&g_vdiRegistryMu);
+    if (found != nullptr) {
+        delete found;
+    }
 }
 
 #ifdef DIJUN_HOST_TEST

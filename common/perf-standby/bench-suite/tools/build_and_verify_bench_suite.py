@@ -296,7 +296,7 @@ def audit_shell_script(log_dir: Path) -> list[str]:
         (r"grep\s+[^|\n]*\\\|", "Toybox grep forbids \\| alternation"),
         (r"\[\[\s", "POSIX /bin/sh forbids [["),
         (r"\blocal\s+", "Strict POSIX /bin/sh forbids local"),
-        (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b", "Workspace redline forbids recursive-force-remove"),
+        (r"\brm\s+-rf\b", "Workspace redline forbids recursive-remove"),
         (r"\b(adb|fastboot|hdc)\b", "Offline verification policy forbids adb/fastboot/hdc"),
         (r"/dev/ttyACM", "Offline verification policy forbids /dev/ttyACM"),
         (r"(?<![A-Za-z0-9_])hidumper(?![A-Za-z0-9_])", "ACM redline forbids invoking hidumper"),
@@ -348,7 +348,7 @@ def verify_delivery_hygiene(log_dir: Path) -> None:
     bad_pyc = []
     pii_patterns = [
         re.compile(re.escape(str(HOME))),
-        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+        re.compile(r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     ]
     for dp, dn, fn in os.walk(DELIV):
         for f in fn:

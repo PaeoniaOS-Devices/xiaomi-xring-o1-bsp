@@ -434,6 +434,7 @@ DijunBufferProducerClient::DijunBufferProducerClient()
       owns_ohos_ref_(false),
       connected_(false),
       has_custom_ops_(false),
+      closing_(0u),
       ops_{}
 {
     pthread_mutex_init(&lock_, nullptr);
@@ -473,17 +474,20 @@ void DijunBufferProducerClient::ClearAllSlotsLocked()
     slots_.clear();
 }
 
-void DijunBufferProducerClient::Reset()
+void DijunBufferProducerClient::Reset(bool async_disconnect)
 {
+    MarkClosing();
+    void *drop_remote = nullptr;
+    bool drop_owns = false;
+    bool was_connected = false;
+    DijunParcelOps saved_ops{};
     pthread_mutex_lock(&lock_);
-    if (connected_) {
-        (void)DisconnectLocked();
-    }
+    was_connected = connected_;
+    saved_ops = ops_;
     ClearAllSlotsLocked();
+    drop_remote = remote_obj_;
+    drop_owns = owns_ohos_ref_;
 #if !defined(DIJUN_HOST_UNITTEST)
-    if (remote_obj_ && owns_ohos_ref_) {
-        dec_remote_object_ref(remote_obj_, &remote_obj_);
-    }
     ops_ = kDefaultOhosParcelOps;
 #else
     memset(&ops_, 0, sizeof(ops_));
@@ -493,6 +497,38 @@ void DijunBufferProducerClient::Reset()
     connected_ = false;
     has_custom_ops_ = false;
     pthread_mutex_unlock(&lock_);
+
+    /* Execute DIJUN_BP_DISCONNECT IPC completely outside `lock_` so re-entrant
+     * callbacks from camera_service never invert lock order! */
+    if (was_connected && drop_remote && saved_ops.send_request &&
+        saved_ops.parcel_new && saved_ops.parcel_del && saved_ops.write_token) {
+        void *data = saved_ops.parcel_new(saved_ops.ctx);
+        void *reply = saved_ops.parcel_new(saved_ops.ctx);
+        if (data && reply) {
+            if (saved_ops.write_token(data, kBufProducerToken, kBufProducerTokenLen)) {
+                int32_t rc = saved_ops.send_request(
+                    saved_ops.ctx, drop_remote, DIJUN_BP_DISCONNECT, data, reply,
+                    async_disconnect, async_disconnect ? 1 : 2);
+                if (rc == 0 && !async_disconnect && saved_ops.read_i32) {
+                    int32_t ret = 0;
+                    uint32_t seq = 0;
+                    (void)saved_ops.read_i32(reply, &ret);
+                    if (saved_ops.read_u32) {
+                        (void)saved_ops.read_u32(reply, &seq);
+                    }
+                }
+            }
+        }
+        if (data) saved_ops.parcel_del(saved_ops.ctx, data);
+        if (reply) saved_ops.parcel_del(saved_ops.ctx, reply);
+    }
+#if !defined(DIJUN_HOST_UNITTEST)
+    if (drop_remote && drop_owns) {
+        dec_remote_object_ref(drop_remote, &drop_remote);
+    }
+#else
+    (void)drop_owns;
+#endif
 }
 
 bool DijunBufferProducerClient::AttachFromSequenceable(OHOS::HDI::HdiBase *seq_obj)
@@ -545,6 +581,7 @@ bool DijunBufferProducerClient::AttachFromSequenceable(OHOS::HDI::HdiBase *seq_o
     owns_ohos_ref_ = true;
     connected_ = false;
     has_custom_ops_ = false;
+    __atomic_store_n(&closing_, 0u, __ATOMIC_RELEASE);
     ops_ = kDefaultOhosParcelOps;
     pthread_mutex_unlock(&lock_);
     return true;
@@ -563,6 +600,7 @@ void DijunBufferProducerClient::AttachCustomTransport(void *remote_token, const 
     remote_obj_ = remote_token;
     owns_ohos_ref_ = false;
     connected_ = false;
+    __atomic_store_n(&closing_, 0u, __ATOMIC_RELEASE);
     if (ops) {
         ops_ = *ops;
         has_custom_ops_ = true;
@@ -732,7 +770,15 @@ int32_t DijunBufferProducerClient::RequestBuffer(
     slot_out->extra_fds.clear();
     slot_out->extra_ints.clear();
 
+    if (__atomic_load_n(&closing_, __ATOMIC_ACQUIRE) != 0u) {
+        return -ECANCELED;
+    }
+
     pthread_mutex_lock(&lock_);
+    if (__atomic_load_n(&closing_, __ATOMIC_ACQUIRE) != 0u) {
+        pthread_mutex_unlock(&lock_);
+        return -ECANCELED;
+    }
     if (!remote_obj_ || !ops_.send_request || !ops_.parcel_new || !ops_.parcel_del) {
         pthread_mutex_unlock(&lock_);
         return -ENODEV;
@@ -1097,7 +1143,7 @@ int32_t DijunBufferProducerClient::CleanCache(bool release_buffer)
     return rc;
 }
 
-int32_t DijunBufferProducerClient::DisconnectLocked()
+int32_t DijunBufferProducerClient::DisconnectLocked(bool async_disconnect)
 {
     if (!remote_obj_ || !ops_.send_request || !ops_.parcel_new || !ops_.parcel_del) {
         connected_ = false;
@@ -1116,8 +1162,12 @@ int32_t DijunBufferProducerClient::DisconnectLocked()
     }
 
     bool ok = ops_.write_token(data, kBufProducerToken, kBufProducerTokenLen);
-    int32_t rc = ok ? ops_.send_request(ops_.ctx, remote_obj_, DIJUN_BP_DISCONNECT, data, reply, false, 8) : -EPROTO;
-    if (rc == 0) {
+    int32_t rc = ok
+        ? ops_.send_request(
+              ops_.ctx, remote_obj_, DIJUN_BP_DISCONNECT, data, reply,
+              async_disconnect, async_disconnect ? 1 : 2)
+        : -EPROTO;
+    if (rc == 0 && !async_disconnect) {
         int32_t ret = 0;
         uint32_t seq = 0;
         rc = ops_.read_i32(reply, &ret) ? ret : -EBADMSG;
@@ -1181,7 +1231,7 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
     const uint32_t dst_h = (slot.height > 0) ? static_cast<uint32_t>(slot.height) : src_h;
     const uint32_t copy_w = (dst_w < src_w) ? dst_w : src_w;
     const uint32_t copy_h = ((dst_h < src_h) ? dst_h : src_h) & ~1u;
-    const uint32_t s_stride = src_stride ? src_stride : src_w;
+    const uint32_t s_stride = (src_stride >= src_w) ? src_stride : src_w;
     const uint8_t *src_uv = nv12_src + static_cast<size_t>(s_stride) * src_h;
 
     if (fmt == DIJUN_PIXEL_FMT_RGBA_8888 || fmt == DIJUN_PIXEL_FMT_BGRA_8888) {
@@ -1190,6 +1240,7 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
             d_stride = dst_w * 4u;
         }
         const bool is_bgra = (fmt == DIJUN_PIXEL_FMT_BGRA_8888);
+        const uint32_t max_uv_x = (src_w >= 2u) ? ((src_w - 2u) & ~1u) : 0u;
         for (uint32_t y = 0; y < copy_h; ++y) {
             size_t row_off = static_cast<size_t>(y) * d_stride;
             if (row_off + static_cast<size_t>(copy_w) * 4u > payload_limit) {
@@ -1199,7 +1250,7 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
             const uint8_t *uv_row = src_uv + static_cast<size_t>(y >> 1) * s_stride;
             uint8_t *d_row = dst + row_off;
             for (uint32_t x = 0; x < copy_w; ++x) {
-                const uint32_t uv_x = (x & ~1u);
+                const uint32_t uv_x = ((x & ~1u) > max_uv_x) ? max_uv_x : (x & ~1u);
                 const int32_t Y = static_cast<int32_t>(y_row[x]) - 16;
                 const int32_t U = static_cast<int32_t>(uv_row[uv_x]) - 128;
                 const int32_t V = static_cast<int32_t>(uv_row[uv_x + 1u]) - 128;
@@ -1226,9 +1277,10 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
                 break;
             }
             const uint8_t *s_row = nv12_src + static_cast<size_t>(y) * s_stride;
-            uint16_t *d_row = reinterpret_cast<uint16_t *>(dst + row_off);
+            uint8_t *d_row = dst + row_off;
             for (uint32_t x = 0; x < copy_w; ++x) {
-                d_row[x] = static_cast<uint16_t>(s_row[x]) << 8;
+                d_row[static_cast<size_t>(x) * 2u] = 0u;
+                d_row[static_cast<size_t>(x) * 2u + 1u] = s_row[x];
             }
         }
         const uint32_t plane_h = (slot.height > 0) ? static_cast<uint32_t>(slot.height) : dst_h;
@@ -1241,15 +1293,19 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
                 break;
             }
             const uint8_t *s_uv = src_uv + static_cast<size_t>(y) * s_stride;
-            uint16_t *d_uv = reinterpret_cast<uint16_t *>(dst + row_off);
+            uint8_t *d_uv = dst + row_off;
             if (!swap_uv) {
                 for (uint32_t x = 0; x < uv_w; ++x) {
-                    d_uv[x] = static_cast<uint16_t>(s_uv[x]) << 8;
+                    d_uv[static_cast<size_t>(x) * 2u] = 0u;
+                    d_uv[static_cast<size_t>(x) * 2u + 1u] = s_uv[x];
                 }
             } else {
                 for (uint32_t x = 0; x < uv_w; x += 2u) {
-                    d_uv[x] = static_cast<uint16_t>(s_uv[x + 1u]) << 8;
-                    d_uv[x + 1u] = static_cast<uint16_t>(s_uv[x]) << 8;
+                    const size_t off = static_cast<size_t>(x) * 2u;
+                    d_uv[off] = 0u;
+                    d_uv[off + 1u] = s_uv[x + 1u];
+                    d_uv[off + 2u] = 0u;
+                    d_uv[off + 3u] = s_uv[x];
                 }
             }
         }
@@ -1312,6 +1368,217 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
     return 0;
 }
 
+static inline uint8_t p010_le16_hi8(const uint8_t *p)
+{
+    const uint16_t v = static_cast<uint16_t>(p[0]) |
+                       static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+    return static_cast<uint8_t>(v >> 8);
+}
+
+static inline void pad_nv12_y_tail(uint8_t *d_row, uint32_t valid_w, size_t d_stride, size_t avail_row)
+{
+    if (d_stride <= valid_w || valid_w == 0u) {
+        return;
+    }
+    const size_t fill_end = (d_stride < avail_row) ? d_stride : avail_row;
+    if (fill_end > valid_w) {
+        memset(d_row + valid_w, d_row[valid_w - 1u], fill_end - valid_w);
+    }
+}
+
+static inline void pad_nv12_uv_tail(uint8_t *d_uv, uint32_t valid_uv_bytes, size_t d_stride, size_t avail_row)
+{
+    if (d_stride <= valid_uv_bytes || valid_uv_bytes < 2u) {
+        return;
+    }
+    const size_t fill_end = (d_stride < avail_row) ? d_stride : avail_row;
+    const uint8_t last_c0 = d_uv[valid_uv_bytes - 2u];
+    const uint8_t last_c1 = d_uv[valid_uv_bytes - 1u];
+    size_t x = valid_uv_bytes;
+    for (; x + 1u < fill_end; x += 2u) {
+        d_uv[x] = last_c0;
+        d_uv[x + 1u] = last_c1;
+    }
+    if (x < fill_end) {
+        d_uv[x] = last_c0;
+    }
+}
+
+bool DijunBufferProducerClient::ConvertP010ToNv12(
+    const uint8_t *p010_src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride_bytes,
+    uint8_t *nv12_dst,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    uint32_t dst_stride_bytes,
+    bool src_is_vu,
+    size_t src_buf_bytes,
+    size_t dst_buf_bytes)
+{
+    if (!p010_src || !nv12_dst || src_w < 2u || src_h < 2u || dst_w < 2u || dst_h < 2u ||
+        src_h > 0x3FFFFFFFu || dst_w > 0x3FFFFFFFu || dst_h > 0x3FFFFFFFu) {
+        return false;
+    }
+    const uint64_t min_src_stride = static_cast<uint64_t>(src_w) * 2ULL;
+    if (min_src_stride > 0x7FFFFFFFULL) {
+        return false;
+    }
+    const uint32_t s_st = (src_stride_bytes == 0u) ? static_cast<uint32_t>(min_src_stride) : src_stride_bytes;
+    if (static_cast<uint64_t>(s_st) < min_src_stride) {
+        return false;
+    }
+    const uint32_t d_st = (dst_stride_bytes == 0u) ? dst_w : dst_stride_bytes;
+    if (d_st < dst_w) {
+        return false;
+    }
+
+    const uint32_t suv_h = src_h >> 1;
+    const uint32_t duv_h = dst_h >> 1;
+    const uint32_t suv_pairs = src_w >> 1;
+    const uint32_t duv_pairs = dst_w >> 1;
+    const uint32_t duv_bytes = duv_pairs * 2u;
+
+    const uint64_t src_y_bytes = static_cast<uint64_t>(s_st) * static_cast<uint64_t>(src_h);
+    const uint64_t src_uv_min_bytes = (suv_h > 0u)
+        ? (static_cast<uint64_t>(s_st) * static_cast<uint64_t>(suv_h - 1u) + static_cast<uint64_t>(suv_pairs) * 4ULL)
+        : 0ULL;
+    const uint64_t dst_y_bytes = static_cast<uint64_t>(d_st) * static_cast<uint64_t>(dst_h);
+    const uint64_t dst_uv_bytes = static_cast<uint64_t>(d_st) * static_cast<uint64_t>(duv_h);
+    if (src_y_bytes > static_cast<uint64_t>(SIZE_MAX) - src_uv_min_bytes ||
+        dst_y_bytes > static_cast<uint64_t>(SIZE_MAX) - dst_uv_bytes) {
+        return false;
+    }
+    if (src_buf_bytes > 0u && static_cast<uint64_t>(src_buf_bytes) < src_y_bytes + src_uv_min_bytes) {
+        return false;
+    }
+    if (dst_buf_bytes > 0u && static_cast<uint64_t>(dst_buf_bytes) < dst_y_bytes + dst_uv_bytes) {
+        return false;
+    }
+
+    const uint8_t *src_uv = p010_src + static_cast<size_t>(src_y_bytes);
+    uint8_t *dst_uv = nv12_dst + static_cast<size_t>(dst_y_bytes);
+
+    if (src_w == dst_w && src_h == dst_h) {
+        for (uint32_t y = 0u; y < dst_h; ++y) {
+            const uint8_t *s_row = p010_src + static_cast<size_t>(y) * s_st;
+            uint8_t *d_row = nv12_dst + static_cast<size_t>(y) * d_st;
+            for (uint32_t x = 0u; x < dst_w; ++x) {
+                d_row[x] = p010_le16_hi8(s_row + static_cast<size_t>(x) * 2u);
+            }
+            pad_nv12_y_tail(d_row, dst_w, d_st, d_st);
+        }
+        for (uint32_t y = 0u; y < duv_h; ++y) {
+            const uint8_t *s_row = src_uv + static_cast<size_t>(y) * s_st;
+            uint8_t *d_row = dst_uv + static_cast<size_t>(y) * d_st;
+            if (!src_is_vu) {
+                for (uint32_t px = 0u; px < duv_pairs; ++px) {
+                    const size_t sb = static_cast<size_t>(px) * 4u;
+                    d_row[px * 2u] = p010_le16_hi8(s_row + sb);
+                    d_row[px * 2u + 1u] = p010_le16_hi8(s_row + sb + 2u);
+                }
+            } else {
+                for (uint32_t px = 0u; px < duv_pairs; ++px) {
+                    const size_t sb = static_cast<size_t>(px) * 4u;
+                    d_row[px * 2u] = p010_le16_hi8(s_row + sb + 2u);
+                    d_row[px * 2u + 1u] = p010_le16_hi8(s_row + sb);
+                }
+            }
+            pad_nv12_uv_tail(d_row, duv_bytes, d_st, d_st);
+        }
+        return true;
+    }
+
+    const uint32_t sw_even = src_w & ~1u;
+    const uint32_t sh_even = src_h & ~1u;
+    const uint32_t dw_even = dst_w & ~1u;
+    const uint32_t dh_even = dst_h & ~1u;
+    uint32_t roi_x = 0u, roi_y = 0u, roi_w = sw_even, roi_h = sh_even;
+    const uint64_t lhs = static_cast<uint64_t>(sw_even) * static_cast<uint64_t>(dh_even);
+    const uint64_t rhs = static_cast<uint64_t>(dw_even) * static_cast<uint64_t>(sh_even);
+    if (lhs > rhs + static_cast<uint64_t>(dh_even) * 2ULL) {
+        roi_w = static_cast<uint32_t>(rhs / dh_even) & ~1u;
+        if (roi_w < 2u) roi_w = 2u;
+        if (roi_w > sw_even) roi_w = sw_even;
+        roi_x = ((sw_even - roi_w) >> 1) & ~1u;
+    } else if (rhs > lhs + static_cast<uint64_t>(dw_even) * 2ULL) {
+        roi_h = static_cast<uint32_t>(lhs / dw_even) & ~1u;
+        if (roi_h < 2u) roi_h = 2u;
+        if (roi_h > sh_even) roi_h = sh_even;
+        roi_y = ((sh_even - roi_h) >> 1) & ~1u;
+    }
+
+    /* Fast path: exact 2x fused downsample + P010 -> NV12 (e.g. 3840x2160 -> 1920x1080) */
+    if (roi_x == 0u && roi_y == 0u &&
+        static_cast<uint64_t>(src_w) == static_cast<uint64_t>(dst_w) * 2ULL &&
+        static_cast<uint64_t>(src_h) == static_cast<uint64_t>(dst_h) * 2ULL) {
+        for (uint32_t y = 0u; y < dst_h; ++y) {
+            const uint8_t *s_row = p010_src + (static_cast<size_t>(y) * 2u) * s_st;
+            uint8_t *d_row = nv12_dst + static_cast<size_t>(y) * d_st;
+            for (uint32_t x = 0u; x < dst_w; ++x) {
+                d_row[x] = p010_le16_hi8(s_row + static_cast<size_t>(x) * 4u);
+            }
+            pad_nv12_y_tail(d_row, dst_w, d_st, d_st);
+        }
+        for (uint32_t y = 0u; y < duv_h; ++y) {
+            const uint8_t *s_row = src_uv + (static_cast<size_t>(y) * 2u) * s_st;
+            uint8_t *d_row = dst_uv + static_cast<size_t>(y) * d_st;
+            for (uint32_t px = 0u; px < duv_pairs; ++px) {
+                const size_t sb = static_cast<size_t>(px) * 8u;
+                const uint8_t c0 = p010_le16_hi8(s_row + sb);
+                const uint8_t c1 = p010_le16_hi8(s_row + sb + 2u);
+                d_row[px * 2u] = src_is_vu ? c1 : c0;
+                d_row[px * 2u + 1u] = src_is_vu ? c0 : c1;
+            }
+            pad_nv12_uv_tail(d_row, duv_bytes, d_st, d_st);
+        }
+        return true;
+    }
+
+    std::vector<uint32_t> x_map(dst_w);
+    for (uint32_t x = 0u; x < dst_w; ++x) {
+        uint32_t sx = roi_x + static_cast<uint32_t>((static_cast<uint64_t>(x) * roi_w) / dst_w);
+        if (sx >= src_w) sx = src_w - 1u;
+        x_map[x] = sx;
+    }
+    for (uint32_t y = 0u; y < dst_h; ++y) {
+        uint32_t sy = roi_y + static_cast<uint32_t>((static_cast<uint64_t>(y) * roi_h) / dst_h);
+        if (sy >= src_h) sy = src_h - 1u;
+        const uint8_t *s_row = p010_src + static_cast<size_t>(sy) * s_st;
+        uint8_t *d_row = nv12_dst + static_cast<size_t>(y) * d_st;
+        for (uint32_t x = 0u; x < dst_w; ++x) {
+            d_row[x] = p010_le16_hi8(s_row + static_cast<size_t>(x_map[x]) * 2u);
+        }
+        pad_nv12_y_tail(d_row, dst_w, d_st, d_st);
+    }
+
+    const uint32_t roi_uv_y = roi_y >> 1;
+    const uint32_t roi_uv_h = roi_h >> 1;
+    const uint32_t roi_uv_xp = roi_x >> 1;
+    const uint32_t roi_uv_pairs = roi_w >> 1;
+    for (uint32_t px = 0u; px < duv_pairs; ++px) {
+        uint32_t sxp = roi_uv_xp + static_cast<uint32_t>((static_cast<uint64_t>(px) * roi_uv_pairs) / duv_pairs);
+        if (sxp >= suv_pairs) sxp = suv_pairs - 1u;
+        x_map[px] = sxp;
+    }
+    for (uint32_t y = 0u; y < duv_h; ++y) {
+        uint32_t sy = roi_uv_y + static_cast<uint32_t>((static_cast<uint64_t>(y) * roi_uv_h) / duv_h);
+        if (sy >= suv_h) sy = suv_h - 1u;
+        const uint8_t *s_row = src_uv + static_cast<size_t>(sy) * s_st;
+        uint8_t *d_row = dst_uv + static_cast<size_t>(y) * d_st;
+        for (uint32_t px = 0u; px < duv_pairs; ++px) {
+            const size_t sb = static_cast<size_t>(x_map[px]) * 4u;
+            const uint8_t c0 = p010_le16_hi8(s_row + sb);
+            const uint8_t c1 = p010_le16_hi8(s_row + sb + 2u);
+            d_row[px * 2u] = src_is_vu ? c1 : c0;
+            d_row[px * 2u + 1u] = src_is_vu ? c0 : c1;
+        }
+        pad_nv12_uv_tail(d_row, duv_bytes, d_st, d_st);
+    }
+    return true;
+}
+
 int DijunBufferProducerClient::WriteP010FrameToSlot(
     const struct DijunSurfaceBufferSlot &slot,
     const uint8_t *p010_src,
@@ -1321,7 +1588,8 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
     int32_t override_format,
     bool src_is_vu)
 {
-    if (slot.fd < 0 || !p010_src || src_w < 2u || src_h < 2u) {
+    if (slot.fd < 0 || !p010_src || src_w < 2u || src_h < 2u ||
+        src_w > 0x1FFFFFFFu || src_h > 0x1FFFFFFFu) {
         return -EINVAL;
     }
 
@@ -1395,11 +1663,13 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
             if (!swap_uv) {
                 memcpy(d_uv, s_uv, uv_row_b);
             } else {
-                const auto *su16 = reinterpret_cast<const uint16_t *>(s_uv);
-                auto *du16 = reinterpret_cast<uint16_t *>(d_uv);
                 for (uint32_t px = 0; px < uv_pairs; ++px) {
-                    du16[px * 2u] = su16[px * 2u + 1u];
-                    du16[px * 2u + 1u] = su16[px * 2u];
+                    const size_t off = static_cast<size_t>(px) * 4u;
+                    uint16_t u16 = 0u, v16 = 0u;
+                    memcpy(&u16, s_uv + off, 2u);
+                    memcpy(&v16, s_uv + off + 2u, 2u);
+                    memcpy(d_uv + off, &v16, 2u);
+                    memcpy(d_uv + off + 2u, &u16, 2u);
                 }
             }
             if (d_stride > uv_row_b && uv_pairs > 0u) {
@@ -1423,14 +1693,16 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
             if (row_off + static_cast<size_t>(copy_w) * 4u > payload_limit) {
                 break;
             }
-            const auto *y_row = reinterpret_cast<const uint16_t *>(p010_src + static_cast<size_t>(y) * s_stride_b);
-            const auto *uv_row = reinterpret_cast<const uint16_t *>(src_uv + static_cast<size_t>(y >> 1) * s_stride_b);
+            const uint8_t *y_row = p010_src + static_cast<size_t>(y) * s_stride_b;
+            const uint8_t *uv_row = src_uv + static_cast<size_t>(y >> 1) * s_stride_b;
             uint8_t *d_row = dst + row_off;
+            const uint32_t max_uv_x = (src_w >= 2u) ? ((src_w - 2u) & ~1u) : 0u;
             for (uint32_t x = 0; x < copy_w; ++x) {
-                const uint32_t uv_x = (x & ~1u);
-                const int32_t Y = static_cast<int32_t>(y_row[x] >> 8) - 16;
-                const int32_t c0 = static_cast<int32_t>(uv_row[uv_x] >> 8) - 128;
-                const int32_t c1 = static_cast<int32_t>(uv_row[uv_x + 1u] >> 8) - 128;
+                const uint32_t ux = ((x & ~1u) > max_uv_x) ? max_uv_x : (x & ~1u);
+                const size_t uv_b = static_cast<size_t>(ux) * 2u;
+                const int32_t Y = static_cast<int32_t>(p010_le16_hi8(y_row + static_cast<size_t>(x) * 2u)) - 16;
+                const int32_t c0 = static_cast<int32_t>(p010_le16_hi8(uv_row + uv_b)) - 128;
+                const int32_t c1 = static_cast<int32_t>(p010_le16_hi8(uv_row + uv_b + 2u)) - 128;
                 const int32_t U = src_is_vu ? c1 : c0;
                 const int32_t V = src_is_vu ? c0 : c1;
                 const int32_t C = (Y < 0) ? 0 : (298 * Y);
@@ -1455,18 +1727,12 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
             if (row_off + copy_w > payload_limit) {
                 break;
             }
-            const auto *s_row = reinterpret_cast<const uint16_t *>(p010_src + static_cast<size_t>(y) * s_stride_b);
+            const uint8_t *s_row = p010_src + static_cast<size_t>(y) * s_stride_b;
             uint8_t *d_row = dst + row_off;
             for (uint32_t x = 0; x < copy_w; ++x) {
-                d_row[x] = static_cast<uint8_t>(s_row[x] >> 8);
+                d_row[x] = p010_le16_hi8(s_row + static_cast<size_t>(x) * 2u);
             }
-            if (d_stride > copy_w && copy_w > 0u) {
-                const size_t avail_row = payload_limit - row_off;
-                const size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
-                if (fill_end > copy_w) {
-                    memset(d_row + copy_w, d_row[copy_w - 1u], fill_end - copy_w);
-                }
-            }
+            pad_nv12_y_tail(d_row, copy_w, d_stride, payload_limit - row_off);
         }
         const uint32_t plane_h = (slot.height > 0) ? static_cast<uint32_t>(slot.height) : dst_h;
         const size_t dst_uv_base = static_cast<size_t>(d_stride) * static_cast<size_t>(plane_h);
@@ -1477,18 +1743,20 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
             if (row_off + uv_w > payload_limit) {
                 break;
             }
-            const auto *s_uv = reinterpret_cast<const uint16_t *>(src_uv + static_cast<size_t>(y) * s_stride_b);
+            const uint8_t *s_uv = src_uv + static_cast<size_t>(y) * s_stride_b;
             uint8_t *d_uv = dst + row_off;
             if (!swap_uv) {
                 for (uint32_t x = 0; x < uv_w; ++x) {
-                    d_uv[x] = static_cast<uint8_t>(s_uv[x] >> 8);
+                    d_uv[x] = p010_le16_hi8(s_uv + static_cast<size_t>(x) * 2u);
                 }
             } else {
                 for (uint32_t x = 0; x + 1u < uv_w; x += 2u) {
-                    d_uv[x] = static_cast<uint8_t>(s_uv[x + 1u] >> 8);
-                    d_uv[x + 1u] = static_cast<uint8_t>(s_uv[x] >> 8);
+                    const size_t sb = static_cast<size_t>(x) * 2u;
+                    d_uv[x] = p010_le16_hi8(s_uv + sb + 2u);
+                    d_uv[x + 1u] = p010_le16_hi8(s_uv + sb);
                 }
             }
+            pad_nv12_uv_tail(d_uv, uv_w, d_stride, payload_limit - row_off);
         }
     }
 
@@ -1583,17 +1851,32 @@ int DijunBufferProducerClient::WriteColorSpaceMetaToSlot(
     const bool is_p010_slot =
         (norm_slot_fmt == DIJUN_PIXEL_FMT_YCBCR_P010 || norm_slot_fmt == DIJUN_PIXEL_FMT_YCRCB_P010);
 
-    if (is_p010_slot || dataspace_hint == 0x00440504 || dataspace_hint == 0x00440304 || color_gamut == 10) {
+    if (dataspace_hint == 0x00440404) {
+        /* .115 CM_ColorSpaceInfo: COLORPRIMARIES_BT2020(4), TRANSFUNC_PQ(4), MATRIX_BT2020(4), RANGE_LIMITED(2) */
+        cs_info = {4, 4, 4, 2};
+        cs_type = 0x00440404u;  /* 4457476 = CM_BT2020_PQ_LIMIT */
+        hdr_meta_type = 2u;     /* CM_VIDEO_HDR_VIVID */
+    } else if (dataspace_hint == 0x00240404) {
+        cs_info = {4, 4, 4, 1};
+        cs_type = 0x00240404u;  /* 2360324 = CM_BT2020_PQ_FULL */
+        hdr_meta_type = 2u;     /* CM_VIDEO_HDR_VIVID */
+    } else if (is_p010_slot || dataspace_hint == 0x00440504 || dataspace_hint == 0x00440304 || color_gamut == 10) {
         /* .115 CM_ColorSpaceInfo: COLORPRIMARIES_BT2020(4), TRANSFUNC_HLG(5), MATRIX_BT2020(4), RANGE_LIMITED(2) */
         cs_info = {4, 5, 4, 2};
         cs_type = 0x00440504u;  /* 4457732 = CM_BT2020_HLG_LIMIT */
         hdr_meta_type = 2u;     /* CM_VIDEO_HDR_VIVID */
     } else if (dataspace_hint == 0x00430206) {
-        cs_info = {3, 2, 3, 2}; /* CM_P3_LIMIT */
+        /* .115 libcamera_framework.z.so@0xdbeb4 [17]: COLORPRIMARIES_P3_D65 == 6 -> 0x00430206 (4391430) */
+        cs_info = {6, 2, 3, 2}; /* CM_P3_LIMIT */
         cs_type = 0x00430206u;  /* 4391430 */
     } else if (dataspace_hint == 0x00230206 || color_gamut == 7 || color_gamut == 8) {
-        cs_info = {3, 2, 3, 1}; /* CM_P3_FULL */
+        /* .115 libcamera_framework.z.so@0xdbeb4 [12]: COLORPRIMARIES_P3_D65 == 6 -> 0x00230206 (2294278)
+         * Fixes W49G-T3 P0 QuickThumbnail reject (primaries=3 produced invalid 0x00230203 = 2294275) */
+        cs_info = {6, 2, 3, 1}; /* CM_P3_FULL */
         cs_type = 0x00230206u;  /* 2294278 */
+    } else if (dataspace_hint == 0x00430201) {
+        cs_info = {1, 2, 3, 2}; /* CM_SRGB_LIMIT */
+        cs_type = 0x00430201u;  /* 4391425 */
     } else if (dataspace_hint == 0x00410101 ||
                (color_gamut == 6 && dataspace_hint != 0x00210101 &&
                 (norm_slot_fmt == DIJUN_PIXEL_FMT_YCBCR_420_SP || norm_slot_fmt == DIJUN_PIXEL_FMT_YCRCB_420_SP))) {
@@ -1671,7 +1954,7 @@ int32_t DijunBufferProducerClient::SubmitNv12Frame(
         (void)CancelBuffer(slot.sequence);
         return wrc;
     }
-    const int32_t cs_hint = (photo_meta && photo_meta->valid) ? photo_meta->color_space_dataspace : 0;
+    const int32_t cs_hint = (photo_meta && photo_meta->color_space_dataspace != 0) ? photo_meta->color_space_dataspace : 0;
     (void)WriteColorSpaceMetaToSlot(slot, cfg.color_gamut, cs_hint);
 
     const int32_t dw = (slot.width > 0) ? slot.width : static_cast<int32_t>(src_w);
@@ -1758,7 +2041,7 @@ int32_t DijunBufferProducerClient::SubmitP010Frame(
     }
     const bool eff_is_p010 = (eff_fmt == DIJUN_PIXEL_FMT_YCBCR_P010 || eff_fmt == DIJUN_PIXEL_FMT_YCRCB_P010);
     const int32_t cs_hint =
-        (photo_meta && photo_meta->valid && photo_meta->color_space_dataspace != 0)
+        (photo_meta && photo_meta->color_space_dataspace != 0)
             ? photo_meta->color_space_dataspace
             : ((eff_is_p010 || req_cfg.color_gamut == 10) ? 0x00440504 : 0); /* CM_BT2020_HLG_LIMIT */
     const int32_t eff_gamut = req_cfg.color_gamut ? req_cfg.color_gamut : (eff_is_p010 ? 10 : 4);

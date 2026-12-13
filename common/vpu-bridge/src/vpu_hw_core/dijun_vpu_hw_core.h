@@ -26,6 +26,7 @@ extern "C" {
 #define DIJUN_VPU_HW_MAX_DPB_BUFS     24u
 #define DIJUN_VPU_HW_RING_CAP         64u
 #define DIJUN_VPU_ENC_IOVA_CACHE_CAP  16u
+#define DIJUN_VPU_FD_MMAP_CACHE_CAP   8u
 #define DIJUN_VPU_MAX_CUVA_BYTES      128u
 
 enum dijun_vpu_enc_engine {
@@ -53,6 +54,7 @@ struct dijun_ext_out_slot {
     uint32_t refcnt;
     int      local_fd;
     int      consumed_called;
+    uint8_t  in_hw_queue; /* MOD04-R3: 1 iff VCDecAddBuffer succeeded on live hw_dec_inst & not yet popped */
     uint64_t iova;
     uint32_t size;
     uint32_t stride_bytes;
@@ -60,14 +62,43 @@ struct dijun_ext_out_slot {
     uint32_t slice_height;
     uint32_t color_format;
     uint32_t flags;
+    uint8_t *dmta_map; /* W49F BUG-GFX-05: Persistent 4KB DMTA v4 tail mapping */
+    /* F5 P0-2: Per-slot DMTA v4 fingerprint to skip redundant 50MB DMA_BUF_IOCTL_SYNC */
+    uint8_t  dmta_valid;
+    uint8_t  dmta_vui_present;
+    uint8_t  dmta_vui_primaries;
+    uint8_t  dmta_vui_transfer;
+    uint8_t  dmta_vui_matrix;
+    uint8_t  dmta_vui_full_range;
+    uint8_t  dmta_hdr_type;
+    uint8_t  dmta_is_dyn_hdr_rpu;
+    uint32_t dmta_out_fmt;
+    uint32_t dmta_crop_x;
+    uint32_t dmta_crop_y;
+    uint32_t dmta_crop_w;
+    uint32_t dmta_crop_h;
+    uint32_t dmta_slice_h;
+    uint32_t dmta_rpu_len;
+    uint64_t dmta_rpu_hash;
     struct dijun_dwl_linear_mem dwl_desc; /* virtual_address=NULL, bus_address=iova */
     uint8_t  saved_dec_pic[DIJUN_VCDEC_PIC_PPU_SIZE];
 };
 
+static inline void dijun_fill_pp0_buf_array(uint8_t out[DIJUN_VCDEC_PP_BUF_ARRAY_BYTES],
+                                            const struct dijun_dwl_linear_mem *m)
+{
+    memset(out, 0, DIJUN_VCDEC_PP_BUF_ARRAY_BYTES);
+    if (m) {
+        memcpy(out, m, DIJUN_VCDEC_PP_BUF_STRIDE_BYTES);
+    }
+}
+
 struct dijun_vpu_pts_entry {
     uint32_t pic_id;
     int      valid;
+    int      is_idr;
     int64_t  pts;
+    uint64_t seq;
 };
 
 struct dijun_vpu_rpu_entry {
@@ -86,6 +117,10 @@ struct dijun_vpu_bs_scan_info {
     uint32_t parsed_w;
     uint32_t parsed_h;
     uint32_t bit_depth;
+    uint8_t  sps_valid;
+    uint8_t  profile_idc;
+    uint8_t  chroma_format_idc;
+    uint8_t  frame_mbs_only;
     uint8_t  vui_present;
     uint8_t  color_primaries;
     uint8_t  transfer_char;
@@ -106,6 +141,16 @@ struct dijun_enc_iova_cache_slot {
     int      flag;
     int      dup_fd;
     uint64_t iova;
+    uint64_t last_seq;
+};
+
+struct dijun_fd_mmap_cache_slot {
+    int      valid;
+    uint64_t dev_id;
+    uint64_t ino_id;
+    int      prot;
+    void    *map_ptr;
+    size_t   map_sz;
     uint64_t last_seq;
 };
 
@@ -230,12 +275,20 @@ struct dijun_vpu_hw_session {
     uint8_t  hdr_cache[8192];
     size_t   hdr_cache_len;
     int      hdr_sent_to_hw;
+    uint8_t  nal_len_size;         /* R3.3-0B: 0=Annex-B, 1/2/4=AVCC/HVCC length prefix bytes */
+    uint8_t  unexpected_dret_logs; /* R3.3-0D: cap first 2 unexpected dret hex16 snapshots */
+    uint32_t ext_buf_miss_count;   /* R3.3-G4: EXT_BUF_MISS counter for 1/4/16/64n diag */
+    uint64_t dec_pics_emitted;     /* R3.4-P0-3: Monotonic PIC_RDY frames emitted */
+    uint64_t ext_bufs_returned;    /* R3.4-P0-3: Monotonic RETURN_OUT_BUF returned to decoder */
 
     /* VC8000E hardware encoder state */
     void    *hw_ewl_inst;
     int      hw_ewl_owned;
     void    *hw_vc_inst;
     int      hw_strm_started;
+    uint32_t hw_pic_cnt; /* Monotonic VC8000E picture_cnt across enc_flush() */
+    uint32_t hw_frames_since_idr;
+    int      hw_force_next_idr;
     uint32_t hw_preproc_fmt;
     uint32_t hw_preproc_orig_w;
     uint32_t hw_preproc_orig_h;
@@ -252,22 +305,56 @@ struct dijun_vpu_hw_session {
     uint8_t *hw_gop_pic_cfg;                  /* 4608 B (0x1200) */
     uint8_t *hw_gop_special_cfg;              /* 1792 B (0x0700) */
     uint8_t *hw_gop_cfg_offset;               /* 64 B */
+    uint8_t *hw_enc_in_buf;                   /* DIJUN_VCENC_IN_ALLOC_BYTES (reused per frame) */
+    uint8_t *hw_enc_out_buf;                  /* DIJUN_VCENC_OUT_ALLOC_BYTES (reused per frame) */
     uint8_t  hw_gop_cfg_blob[DIJUN_VCENC_GOP_BLOB_BYTES]; /* Embedded into VCEncIn + 0x98 */
     struct dijun_ewl_linear_mem hw_bs_mem;
     struct dijun_ewl_linear_mem hw_yuv_mem;
     uint64_t enc_iova_seq;
     struct dijun_enc_iova_cache_slot enc_iova_cache[DIJUN_VPU_ENC_IOVA_CACHE_CAP];
+    uint64_t fd_mmap_seq;
+    struct dijun_fd_mmap_cache_slot fd_mmap_cache[DIJUN_VPU_FD_MMAP_CACHE_CAP];
+    struct dijun_rgb_csc_pool *rgb_csc_pool;  /* Lazy per-session RGB32->NV12 work-stealing pool */
+    uint32_t rgb_csc_frames;
+    uint32_t rgb_csc_threads_last;
+    uint64_t rgb_csc_sync_ns;
+    uint64_t rgb_csc_conv_ns;
+    uint64_t rgb_csc_enc_ns;
 
     /* VC8000D hardware decoder state */
     void    *hw_dwl_inst;
     void    *hw_dec_inst;
     uint8_t *hw_dec_cfg;
+    uint8_t *hw_dec_in_buf;   /* 1024 B (reused per frame) */
+    uint8_t *hw_dec_out_buf;  /* 256 B (reused per frame) */
+    uint8_t *hw_dec_pic_buf;  /* 0x3b00 B (reused per frame) */
+    uint8_t *hw_dec_seq_buf;  /* 0x500 B (reused per frame) */
+    uint8_t *hw_dec_buf_info; /* DIJUN_VCDEC_BUF_INFO_BYTES (reused per frame) */
     uint32_t hw_dec_client_type;
     uint32_t hw_dec_vc_codec;
     uint32_t hw_dec_pic_id;
     uint32_t hw_dec_seq_w;
     uint32_t hw_dec_seq_h;
+    uint32_t hw_dec_vis_w;
+    uint32_t hw_dec_vis_h;
+    uint32_t hw_dec_crop_x;
+    uint32_t hw_dec_crop_y;
+    uint32_t hw_dec_crop_w;
+    uint32_t hw_dec_crop_h;
+    uint8_t  hw_dec_interlaced;
+    uint8_t  hw_dec_ppu_crop_active;
+    uint8_t  hw_dec_res_chg_crop_stale;
+    uint32_t hw_dec_ppu_crop_x;
+    uint32_t hw_dec_ppu_crop_y;
+    uint32_t hw_dec_ppu_crop_w;
+    uint32_t hw_dec_ppu_crop_h;
     uint32_t hw_dec_min_bufs;
+    uint64_t hw_dec_min_buf_sz;
+    uint32_t dec_consec_strm_err;
+    uint32_t hdr_reconfig_attempts;
+    uint8_t  headroom_reconfig_done;
+    uint8_t  client_bp_seen;
+    uint8_t  ext_defer_feed; /* MOD04-R3: defer eager VCDecAddBuffer until stride recal + validation */
     int      hw_dec_info_set;
     int      hw_dec_hdrs_ready;
     int      hw_dec_eos_sent;
@@ -280,9 +367,11 @@ struct dijun_vpu_hw_session {
     uint8_t  dec_vui_matrix;
     uint8_t  dec_vui_full_range;
     uint8_t  dec_hdr_type;
+    uint8_t  dec_seen_dyn_hdr_rpu;
     uint32_t last_cuva_len;
     uint8_t  last_cuva_data[DIJUN_VPU_MAX_CUVA_BYTES];
-    struct dijun_dwl_linear_mem hw_dec_strm_mem;
+    struct dijun_dwl_linear_mem hw_dec_strm_mem[2];
+    uint32_t hw_dec_strm_slot;
 
     /* Internal DWL DPB fallback pool (when client does not use external zero-copy pool) */
     struct dijun_dwl_linear_mem hw_dec_dpb[DIJUN_VPU_HW_MAX_DPB_BUFS];
@@ -310,15 +399,36 @@ struct dijun_vpu_hw_session {
     size_t   res_chg_pkt_len;
     int64_t  res_chg_pkt_pts;
     int      res_chg_pkt_eos;
+    uint32_t res_chg_pkt_flags;
 
     /* Lock-free display-order PTS & SpatialDap Vision NAL_UNSPEC62 RPU rings */
     struct dijun_vpu_pts_entry pts_ring[DIJUN_VPU_HW_RING_CAP];
     uint32_t pts_ring_next;
+    uint64_t pts_ring_seq;
+    int      has_emitted_pts;
+    int64_t  last_emitted_pts;
+    int64_t  last_pts_delta;
     struct dijun_vpu_rpu_entry rpu_ring[DIJUN_VPU_HW_RING_CAP];
     uint32_t rpu_ring_next;
 
     uint8_t  last_out_rpu[DIJUN_VPU_MAX_RPU_BYTES];
     uint32_t last_out_rpu_len;
+    uint8_t  last_out_is_dyn_hdr_rpu;
+
+    /* MOD04-DOUYIN: Low-overhead once-per-layout-change diagnostic fingerprint */
+    uint8_t  dec_layout_logged;
+    uint8_t  dec_stride_mismatch_logs;
+    uint8_t  recal_deferred_logs;
+    uint32_t dec_log_gen;
+    uint32_t dec_log_pw;
+    uint32_t dec_log_ph;
+    uint32_t dec_log_ppu_sb;
+    uint32_t dec_log_ppu_csb;
+    uint32_t dec_log_slot_sb;
+    uint32_t dec_log_out_sh;
+    uint32_t dec_log_vis_w;
+    uint32_t dec_log_vis_h;
+    uint32_t dec_log_afbc;
 };
 
 /* ---- Public Layer A Exports (SPEC §1.2) ---- */
@@ -380,7 +490,14 @@ void dijun_vpu_hw_mem_unmap_iova(struct dijun_vpu_hw_session *sess, int dmabuf_f
 int  dijun_vpu_hw_mem_map_enc_cached(struct dijun_vpu_hw_session *sess, int dmabuf_fd,
                                      int flag, size_t size, uint64_t *out_iova);
 void dijun_vpu_hw_mem_flush_enc_cache(struct dijun_vpu_hw_session *sess);
+int  dijun_vpu_hw_mem_map_fd_cached(struct dijun_vpu_hw_session *sess, int fd,
+                                    size_t min_len, int prot,
+                                    void **out_ptr, size_t *out_map_len);
+void dijun_vpu_hw_mem_flush_fd_mmap_cache(struct dijun_vpu_hw_session *sess);
 int  dijun_vpu_hw_mem_feed_registered_to_dec(struct dijun_vpu_hw_session *sess);
+uint32_t dijun_vpu_hw_mem_count_in_hw_queue(struct dijun_vpu_hw_session *sess);
+void dijun_vpu_hw_mem_clear_all_hw_queue(struct dijun_vpu_hw_session *sess);
+int  dijun_vpu_hw_mem_mark_iova_popped(struct dijun_vpu_hw_session *sess, uint64_t bus_addr);
 struct dijun_ext_out_slot *dijun_vpu_hw_mem_claim_decoded_slot(struct dijun_vpu_hw_session *sess,
                                                                uint64_t luma_ba);
 void dijun_vpu_hw_mem_mark_gen_retiring(struct dijun_vpu_hw_session *sess, uint32_t old_gen);
@@ -403,12 +520,18 @@ void dijun_vpu_hw_mem_release_fallback_slot_on_err(struct dijun_vpu_hw_session *
                                                    uint32_t buf_id);
 
 /* dijun_vpu_hw_rpu.c */
+#define DIJUN_VPU_SCAN_FAST_VCL_EXIT 0x01u
 int  dijun_vpu_has_annexb_start(const uint8_t *bs, size_t n);
+void dijun_vpu_scan_bitstream_ex(uint32_t codec_type, const uint8_t *bs, size_t n,
+                                 uint32_t scan_flags,
+                                 struct dijun_vpu_bs_scan_info *out);
 void dijun_vpu_scan_bitstream(uint32_t codec_type, const uint8_t *bs, size_t n,
                               struct dijun_vpu_bs_scan_info *out);
 void dijun_vpu_pts_rpu_clear(struct dijun_vpu_hw_session *sess);
 void dijun_vpu_pts_ring_put(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts);
+void dijun_vpu_pts_ring_put_ex(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts, int is_idr);
 int64_t dijun_vpu_pts_ring_take(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t fallback_pts);
+int64_t dijun_vpu_pts_ring_take_ex(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t fallback_pts, int *out_is_idr);
 void dijun_vpu_rpu_ring_put(struct dijun_vpu_hw_session *sess, uint32_t pic_id, int64_t pts,
                             const uint8_t *rpu, uint32_t rpu_len);
 uint32_t dijun_vpu_rpu_ring_take(struct dijun_vpu_hw_session *sess, uint32_t pic_id,
@@ -439,7 +562,7 @@ int  dijun_vpu_hw_dec_process_frame(struct dijun_vpu_hw_session *sess,
                                     const struct dijun_vpu_process_req_v2 *req,
                                     int in_fd, int out_fd,
                                     struct dijun_vpu_process_resp_v2 *resp);
-void dijun_vpu_hw_dec_flush(struct dijun_vpu_hw_session *sess);
+void dijun_vpu_hw_dec_flush(struct dijun_vpu_hw_session *sess, uint32_t port_mask);
 int  dijun_vpu_hw_dec_drain_eos(struct dijun_vpu_hw_session *sess,
                                 const struct dijun_vpu_process_req_v2 *req,
                                 int out_fd,

@@ -1,0 +1,12 @@
+{
+    global:
+        RilInitOps;
+        RilInitOpsExt;
+        DijunRilRegisterAudioCallHook;
+        DijunRilVendorShutdown;
+        DijunRilDebugTriggerUnsol;
+        DijunRilDebugSetSimState;
+        DijunRilQueryBackendStatus;
+    local:
+        *;
+};

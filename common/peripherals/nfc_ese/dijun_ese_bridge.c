@@ -38,7 +38,7 @@
 
 #include "dijun_nfc_hce_proto.h"
 
-#define ESE_BRIDGE_TAG          "w49b-ese-failclosed-20261129"
+#define ESE_BRIDGE_TAG          "w49f-t5-ese-failclosed-20261130"
 #define ESE_DIAG_CAP_BYTES      (128 * 1024)
 #define ESE_MAX_LOGICAL_CHANS   4U
 #define AIDL_FLAG_CLEAR_BUF     0x10000000U

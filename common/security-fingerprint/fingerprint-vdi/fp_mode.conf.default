@@ -10,6 +10,12 @@ low_bat_cutoff_pct=15
 # Safe CS40L26A Bank-0 RAM micro-vibration duration in ms (FF_PERIODIC/FF_CUSTOM only, never FF_RUMBLE)
 haptic_ms=12
 
+# Prevent double-vibration on screen-on enrollment (0=framework vibrator_agent handles OnTip 10002/10003/10005; 1=bridge also vibrates)
+haptic_on_enroll_touch=0
+
+# Finger-down touch debounce delay in ms (aligned with OS4 persist.vendor.sys.fp.fod.delay.fingerdown.ms=20)
+fingerdown_delay_ms=20
+
 # Calibrated Goodix 3D ultrasonic physical bullseye on 1440x3200 panel: center (720, 2502), r=92px
 # Stock DTS synaptics,fod=[607..833, 2389..2615], ODM us.target=[616..824, 2388..2616]
 # Ultrasonic acoustic transducer requires ZERO OLED local HBM illumination spot (oled_hbm_spot=0)

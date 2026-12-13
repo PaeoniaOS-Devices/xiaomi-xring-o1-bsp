@@ -177,8 +177,13 @@ int main(int argc, char** argv)
     int fd_before = count_dir_entries("/proc/self/fd");
     int tasks_before = count_dir_entries("/proc/self/task");
 
-    char tmpl[] = "/tmp/dijun_batt_ro_XXXXXX";
-    char* mroot_c = mkdtemp(tmpl);
+    const char* tmp_base = getenv("DIJUN_TEST_TMPDIR");
+    std::string tmpl_str = (tmp_base && tmp_base[0] != '\0')
+        ? (std::string(tmp_base) + "/dijun_batt_ro_XXXXXX")
+        : std::string("/tmp/dijun_batt_ro_XXXXXX");
+    std::vector<char> tmpl_buf(tmpl_str.begin(), tmpl_str.end());
+    tmpl_buf.push_back('\0');
+    char* mroot_c = mkdtemp(tmpl_buf.data());
     assert(mroot_c != nullptr);
     std::string mock_root(mroot_c);
 
@@ -213,7 +218,7 @@ int main(int argc, char** argv)
 
         std::string cfg_val;
         check_eq_i64(batt->GetBatteryConfig("build_tag", cfg_val), HDF_SUCCESS, "GetBatteryConfig(build_tag)");
-        check_true(cfg_val == "vdi-build: dijun-battery-hdi-2.0-w44-ro", "Identity tag matches");
+        check_true(cfg_val == "vdi-build: dijun-battery-hdi-2.0-w49f-t5-ro", "Identity tag matches");
         check_eq_i64(batt->GetBatteryConfig("mode", cfg_val), HDF_SUCCESS, "GetBatteryConfig(mode)");
         check_true(cfg_val == "read_only", "Mode is read_only");
         bool sup = false;
@@ -252,6 +257,7 @@ int main(int argc, char** argv)
         write_node(mock_root, "sys/class/power_supply/battery/capacity", "68", 0444);
         write_node(mock_root, "sys/class/power_supply/battery/current_now", "485000", 0444);
         write_node(mock_root, "sys/class/power_supply/battery/current_avg", "0", 0444); /* triggers curNow fallback */
+        check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Invalidate cache for Case 2");
         int32_t cap = 0, cavg = 0, cnow = 0, tot = 0, rem = 0, volt = 0, temp = 0;
         BatteryChargeState cstate = CHARGE_STATE_NONE;
         ChargeType ctype = CHARGE_TYPE_NONE;
@@ -282,6 +288,7 @@ int main(int argc, char** argv)
         write_node(mock_root, "sys/class/power_supply/bms/current_now", "-310000", 0444);
         write_node(mock_root, "sys/class/power_supply/usb/online", "0", 0444);
         write_node(mock_root, "sys/class/power_supply/battery/status", "Discharging", 0444);
+        check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Invalidate cache for Case 3");
         check_eq_i64(batt->GetBatteryInfo(info), HDF_SUCCESS, "GetBatteryInfo(BMS fallback)");
         check_eq_i64(info.capacity, 42, "BMS capacity fallback == 42");
         check_eq_i64(info.pluggedType, PLUGGED_TYPE_NONE, "unplugged when usb/online=0");
@@ -298,6 +305,7 @@ int main(int argc, char** argv)
         write_node(mock_root, "sys/class/subpmic-battery/quick_charge_type", "4", 0444);
         write_node(mock_root, "sys/class/subpmic-battery/authentic", "1", 0444);
         write_node(mock_root, "sys/class/subpmic-battery/pd_verifed", "1", 0444);
+        check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Invalidate cache for Case 3b");
         check_eq_i64(batt->GetBatteryInfo(info), HDF_SUCCESS, "GetBatteryInfo(sticky unplug)");
         check_eq_i64(info.pluggedType, PLUGGED_TYPE_NONE, "sticky real_type ignored when usb/online=0");
         check_eq_i64(info.chargeState, CHARGE_STATE_DISABLE, "sticky Full forced to CHARGE_STATE_DISABLE on unplug");
@@ -354,6 +362,313 @@ int main(int argc, char** argv)
         write_node(mock_root, "sys/class/power_supply/bms/capacity", "44", 0444);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         check_eq_i64(cb->Count(), static_cast<int64_t>(frozen_cnt), "Zero callbacks after UnRegister");
+
+        /* Case 7: Cache hit + single-flight anti-thundering-herd concurrency stress (8 threads x 500 iters) */
+        {
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "83", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "83", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "4280000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Charging", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "1", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/real_type", "PD_PPS", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/power_max", "90", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/quick_charge_type", "4", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 7 sysroot reset");
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_reset_stats", "1"), HDF_SUCCESS, "Case 7 stats reset");
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sample_delay_ms", "25"), HDF_SUCCESS, "Case 7 set 25ms I2C delay");
+
+            constexpr int kThreads = 8;
+            constexpr int kIters = 500;
+            std::mutex start_mtx;
+            std::condition_variable start_cv;
+            int ready_cnt = 0;
+            bool go = false;
+            std::atomic<int> err_cnt{0};
+
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&]() {
+                    {
+                        std::unique_lock<std::mutex> lk(start_mtx);
+                        ready_cnt++;
+                        start_cv.notify_all();
+                        start_cv.wait(lk, [&]() { return go; });
+                    }
+                    for (int i = 0; i < kIters; ++i) {
+                        int32_t c = -1;
+                        BatteryPluggedType pt = PLUGGED_TYPE_NONE;
+                        BatteryChargeState cs = CHARGE_STATE_NONE;
+                        BatteryInfo bi{};
+                        if (batt->GetCapacity(c) != HDF_SUCCESS || c != 83) {
+                            err_cnt.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (batt->GetPluggedType(pt) != HDF_SUCCESS || pt != PLUGGED_TYPE_AC) {
+                            err_cnt.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (batt->GetChargeState(cs) != HDF_SUCCESS || cs != CHARGE_STATE_ENABLE) {
+                            err_cnt.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (batt->GetBatteryInfo(bi) != HDF_SUCCESS ||
+                            bi.capacity != 83 ||
+                            bi.pluggedType != PLUGGED_TYPE_AC ||
+                            bi.chargeState != CHARGE_STATE_ENABLE ||
+                            !bi.uevent.empty()) {
+                            err_cnt.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(start_mtx);
+                start_cv.wait(lk, [&]() { return ready_cnt == kThreads; });
+                go = true;
+                start_cv.notify_all();
+            }
+            for (auto& th : workers) {
+                th.join();
+            }
+
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sample_delay_ms", "0"), HDF_SUCCESS, "Case 7 clear delay");
+            check_eq_i64(err_cnt.load(), 0, "Case 7 8-thread x 500 concurrent queries zero errors/inconsistency");
+
+            std::string sc_str, ch_str;
+            check_eq_i64(batt->GetBatteryConfig("__dijun_test_sample_count", sc_str), HDF_SUCCESS, "Case 7 read sample_count");
+            check_eq_i64(batt->GetBatteryConfig("__dijun_test_cache_hits", ch_str), HDF_SUCCESS, "Case 7 read cache_hits");
+            long long sample_cnt = strtoll(sc_str.c_str(), nullptr, 10);
+            long long cache_hits = strtoll(ch_str.c_str(), nullptr, 10);
+            printf("CASE7_SINGLEFLIGHT_STATS threads=%d iters=%d total_calls=%d samples=%lld cache_hits=%lld\n",
+                   kThreads, kIters, kThreads * kIters * 4, sample_cnt, cache_hits);
+            check_true(sample_cnt >= 1 && sample_cnt <= 2, "Case 7 single-flight collapses 8-thread thundering herd to <=2 samples");
+            check_true(cache_hits >= (kThreads * kIters * 4 - 2), "Case 7 cache hit ratio >= 99.98%");
+
+            /* Case 7b: Background MonitorLoop slow I2C must NOT block foreground GetCapacity/GetBatteryInfo */
+            sptr<MockBatteryCallback> cb_nb(new MockBatteryCallback());
+            check_eq_i64(batt->Register(cb_nb), HDF_SUCCESS, "Case 7b Register monitor");
+            check_true(cb_nb->WaitForCount(1, 500), "Case 7b initial monitor sample cached");
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sample_delay_ms", "120"), HDF_SUCCESS, "Case 7b set 120ms bg I2C delay");
+            std::this_thread::sleep_for(std::chrono::milliseconds(55));
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 10; ++i) {
+                int32_t c = -1;
+                BatteryInfo bi{};
+                check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 7b non-blocking GetCapacity");
+                check_eq_i64(c, 83, "Case 7b cached cap == 83");
+                check_eq_i64(batt->GetBatteryInfo(bi), HDF_SUCCESS, "Case 7b non-blocking GetBatteryInfo");
+                check_eq_i64(bi.capacity, 83, "Case 7b cached info.capacity == 83");
+            }
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            printf("CASE7B_NONBLOCKING_LATENCY calls=20 elapsed_ms=%lld (bg_delay_ms=120)\n",
+                   (long long)elapsed_ms);
+            check_true(elapsed_ms < 50, "Case 7b foreground queries stay non-blocking (<50ms) during 120ms bg sample");
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sample_delay_ms", "0"), HDF_SUCCESS, "Case 7b clear bg delay");
+            check_eq_i64(batt->UnRegister(), HDF_SUCCESS, "Case 7b UnRegister");
+        }
+
+        /* Case 8: Cache TTL expiry, sysroot invalidation, and MonitorLoop refresh visibility */
+        {
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "76", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "76", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Discharging", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "0", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 8 sysroot invalidate");
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_reset_stats", "1"), HDF_SUCCESS, "Case 8 stats reset");
+
+            int32_t c = -1;
+            BatteryChargeState cs = CHARGE_STATE_NONE;
+            check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 8 initial GetCapacity");
+            check_eq_i64(c, 76, "Case 8 initial cap == 76");
+
+            /* Modify sysfs within 500ms TTL while MonitorLoop stopped -> served from cache without re-sampling */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "61", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "61", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Charging", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "1", 0444);
+            check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 8 cached GetCapacity within TTL");
+            check_eq_i64(c, 76, "Case 8 still sees cached cap == 76 before 500ms expiry");
+            check_eq_i64(batt->GetChargeState(cs), HDF_SUCCESS, "Case 8 cached GetChargeState within TTL");
+            check_eq_i64(cs, CHARGE_STATE_DISABLE, "Case 8 still sees cached DISABLE before 500ms expiry");
+            std::string sc_str;
+            check_eq_i64(batt->GetBatteryConfig("__dijun_test_sample_count", sc_str), HDF_SUCCESS, "Case 8 sample_count before TTL");
+            check_eq_i64(strtoll(sc_str.c_str(), nullptr, 10), 1, "Case 8 exact 1 sample before TTL expiry");
+
+            /* After 500ms TTL expiry -> automatic single-flight refresh exposes new capacity & charge state */
+            std::this_thread::sleep_for(std::chrono::milliseconds(540));
+            check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 8 post-TTL GetCapacity");
+            check_eq_i64(c, 61, "Case 8 sees updated cap == 61 after 500ms TTL");
+            check_eq_i64(batt->GetChargeState(cs), HDF_SUCCESS, "Case 8 post-TTL GetChargeState");
+            check_eq_i64(cs, CHARGE_STATE_ENABLE, "Case 8 sees updated CHARGE_STATE_ENABLE after 500ms TTL");
+            check_eq_i64(batt->GetBatteryConfig("__dijun_test_sample_count", sc_str), HDF_SUCCESS, "Case 8 sample_count after TTL");
+            check_eq_i64(strtoll(sc_str.c_str(), nullptr, 10), 2, "Case 8 exact 2 samples after TTL expiry");
+
+            /* Immediate invalidation via __dijun_test_sysroot exposes new mock state without waiting 500ms */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "53", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "53", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Discharging", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "0", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 8 immediate sysroot invalidate");
+            check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 8 immediate GetCapacity after sysroot");
+            check_eq_i64(c, 53, "Case 8 immediately sees cap == 53");
+            check_eq_i64(batt->GetChargeState(cs), HDF_SUCCESS, "Case 8 immediate GetChargeState after sysroot");
+            check_eq_i64(cs, CHARGE_STATE_DISABLE, "Case 8 immediately sees CHARGE_STATE_DISABLE");
+
+            /* MonitorLoop refresh visibility: once MonitorLoop pushes edge update, cached getters match immediately */
+            sptr<MockBatteryCallback> cb_vis(new MockBatteryCallback());
+            check_eq_i64(batt->Register(cb_vis), HDF_SUCCESS, "Case 8 Register visibility monitor");
+            check_true(cb_vis->WaitForCount(1, 500), "Case 8 initial visibility push");
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "88", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "88", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Charging", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "1", 0444);
+            check_true(cb_vis->WaitForUeventPrefix("UI_MAX_POWER=90000$sendcommonevent", 800), "Case 8 MonitorLoop pushed 90W edge");
+            check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 8 post-edge GetCapacity");
+            check_eq_i64(c, 88, "Case 8 post-edge cached cap == 88 immediately visible");
+            check_eq_i64(batt->GetChargeState(cs), HDF_SUCCESS, "Case 8 post-edge GetChargeState");
+            check_eq_i64(cs, CHARGE_STATE_ENABLE, "Case 8 post-edge cached chargeState == ENABLE");
+            BatteryInfo bi{};
+            check_eq_i64(batt->GetBatteryInfo(bi), HDF_SUCCESS, "Case 8 post-edge GetBatteryInfo");
+            check_eq_i64(bi.capacity, 88, "Case 8 post-edge BatteryInfo capacity == 88");
+            check_eq_i64(bi.chargeState, CHARGE_STATE_ENABLE, "Case 8 post-edge BatteryInfo chargeState == ENABLE");
+            check_true(bi.uevent.empty(), "Case 8 post-edge BatteryInfo uevent empty");
+            std::string pwr;
+            check_eq_i64(batt->GetBatteryConfig("display_max_power", pwr), HDF_SUCCESS, "Case 8 post-edge display_max_power");
+            check_true(pwr == "90000", "Case 8 post-edge display_max_power == 90000");
+
+            /* ChangePath invalidates cached snapshot safely */
+            check_eq_i64(batt->ChangePath("/sys/class/power_supply/battery"), HDF_SUCCESS, "Case 8 ChangePath succeeds");
+            check_eq_i64(batt->GetCapacity(c), HDF_SUCCESS, "Case 8 GetCapacity after ChangePath");
+            check_eq_i64(c, 88, "Case 8 cap == 88 after ChangePath");
+
+            check_eq_i64(batt->UnRegister(), HDF_SUCCESS, "Case 8 UnRegister");
+        }
+
+        /* Case 9: #02.7 Broadcast storm suppression at steady 100% charge + fast <200ms real edge delivery */
+        {
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "100", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "100", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Full", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "4450000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/current_now", "-100000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/current_avg", "-100000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/temp", "285", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "1", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/type", "USB", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/voltage_max", "9000", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/current_max", "3000", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/real_type", "PD_PPS", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/power_max", "90", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/quick_charge_type", "4", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/authentic", "1", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/pd_verifed", "1", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 9 sysroot reset");
+
+            sptr<MockBatteryCallback> cb9(new MockBatteryCallback());
+            check_eq_i64(batt->Register(cb9), HDF_SUCCESS, "Case 9 Register");
+            check_true(cb9->WaitForUeventPrefix("UI_MAX_POWER=90000$sendcommonevent", 500), "Case 9 initial 90W push");
+            /* Wait one poll cycle for initial burst to settle */
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const size_t steady_base_cnt = cb9->Count();
+
+            /* Repeatedly jitter voltage (+/-40mV), current (+/-300mA), temp (+/-0.2C), and non-zero max V/I */
+            struct JitterStep {
+                const char* volt;
+                const char* curr;
+                const char* temp;
+                const char* vmax;
+                const char* imax;
+            };
+            const JitterStep steps[] = {
+                { "4490000", "-400000", "287", "11000", "2000" },
+                { "4410000",  "200000", "283",  "9000", "3000" },
+                { "4485000", "-350000", "286", "10500", "2500" },
+                { "4415000",  "180000", "284",  "9500", "2800" },
+                { "4475000", "-320000", "287", "11000", "2200" },
+                { "4420000",  "150000", "285",  "9000", "3000" },
+            };
+            for (const auto& st : steps) {
+                write_node(mock_root, "sys/class/power_supply/battery/voltage_now", st.volt, 0444);
+                write_node(mock_root, "sys/class/power_supply/battery/current_now", st.curr, 0444);
+                write_node(mock_root, "sys/class/power_supply/battery/current_avg", st.curr, 0444);
+                write_node(mock_root, "sys/class/power_supply/battery/temp", st.temp, 0444);
+                write_node(mock_root, "sys/class/power_supply/usb/voltage_max", st.vmax, 0444);
+                write_node(mock_root, "sys/class/power_supply/usb/current_max", st.imax, 0444);
+                std::this_thread::sleep_for(std::chrono::milliseconds(55));
+            }
+            const size_t after_jitter_cnt = cb9->Count();
+            printf("CASE9_JITTER_SUPPRESSION base_cnt=%zu after_jitter_cnt=%zu delta=%zu\n",
+                   steady_base_cnt, after_jitter_cnt, after_jitter_cnt - steady_base_cnt);
+            check_eq_i64(static_cast<int64_t>(after_jitter_cnt), static_cast<int64_t>(steady_base_cnt),
+                         "Case 9 zero redundant callbacks under +/-40mV, +/-300mA, +/-0.2C steady jitter");
+
+            /* Pull getters must still reflect latest sampled voltage/current from cached_snap_ (zero degradation) */
+            int32_t latest_v = 0, latest_i = 0;
+            check_eq_i64(batt->GetVoltage(latest_v), HDF_SUCCESS, "Case 9 pull GetVoltage");
+            check_eq_i64(latest_v, 4420000, "Case 9 pull GetVoltage reflects latest jittered 4420000 uV");
+            check_eq_i64(batt->GetCurrentNow(latest_i), HDF_SUCCESS, "Case 9 pull GetCurrentNow");
+            check_eq_i64(latest_i, 150000, "Case 9 pull GetCurrentNow reflects latest jittered 150000 uA");
+
+            /* Temp hysteresis >= 1.0C (285 -> 296, diff=11 >= 10) triggers promptly (<200ms) */
+            size_t before_temp_edge = cb9->Count();
+            auto t_temp0 = std::chrono::steady_clock::now();
+            write_node(mock_root, "sys/class/power_supply/battery/temp", "296", 0444);
+            check_true(cb9->WaitForCount(before_temp_edge + 1, 200), "Case 9 >=1.0C temp jump triggers <200ms");
+            auto temp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_temp0).count();
+            check_eq_i64(cb9->SnapshotLast().temperature, 296, "Case 9 temp callback payload == 296");
+            check_true(temp_ms < 200, "Case 9 temp edge latency < 200ms");
+
+            /* Capacity % edge triggers immediately (<200ms) */
+            size_t before_cap_edge = cb9->Count();
+            auto t_cap0 = std::chrono::steady_clock::now();
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "99", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "99", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Charging", 0444);
+            check_true(cb9->WaitForCount(before_cap_edge + 1, 200), "Case 9 capacity edge triggers <200ms");
+            auto cap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_cap0).count();
+            check_eq_i64(cb9->SnapshotLast().capacity, 99, "Case 9 capacity callback payload == 99");
+            check_true(cap_ms < 200, "Case 9 capacity edge latency < 200ms");
+
+            /* Unplug edge triggers immediately (<200ms) */
+            size_t before_unplug9 = cb9->Count();
+            auto t_unplug0 = std::chrono::steady_clock::now();
+            write_node(mock_root, "sys/class/power_supply/usb/online", "0", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Discharging", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/real_type", "USB", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/power_max", "0", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/quick_charge_type", "0", 0444);
+            check_true(cb9->WaitForCount(before_unplug9 + 3, 200), "Case 9 unplug edge triggers <200ms");
+            auto unplug_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_unplug0).count();
+            check_true(unplug_ms < 200, "Case 9 unplug edge latency < 200ms");
+
+            /* Plug-in + 90W PD_PPS handshake (display_power_mw change) triggers immediately (<200ms) */
+            size_t before_plug9 = cb9->Count();
+            write_node(mock_root, "sys/class/power_supply/usb/online", "1", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/status", "Charging", 0444);
+            check_true(cb9->WaitForCount(before_plug9 + 3, 200), "Case 9 SDP plug-in triggers <200ms");
+
+            size_t before_pps9 = cb9->Count();
+            auto t_pps0 = std::chrono::steady_clock::now();
+            write_node(mock_root, "sys/class/subpmic-battery/real_type", "PD_PPS", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/power_max", "90", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/quick_charge_type", "4", 0444);
+            check_true(cb9->WaitForCount(before_pps9 + 4, 200), "Case 9 90W PD_PPS handshake triggers <200ms");
+            auto pps_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t_pps0).count();
+            auto uevs9 = cb9->TakeUevents();
+            bool saw_90w = false;
+            for (size_t i = before_pps9; i < uevs9.size(); ++i) {
+                if (uevs9[i] == "UI_MAX_POWER=90000$sendcommonevent") saw_90w = true;
+            }
+            printf("CASE9_EDGE_LATENCY temp_ms=%lld cap_ms=%lld unplug_ms=%lld pps90w_ms=%lld\n",
+                   (long long)temp_ms, (long long)cap_ms, (long long)unplug_ms, (long long)pps_ms);
+            check_true(saw_90w && pps_ms < 200, "Case 9 90W display_power_mw handshake delivered <200ms");
+
+            check_eq_i64(batt->UnRegister(), HDF_SUCCESS, "Case 9 UnRegister");
+        }
     }
 
 #if defined(__has_feature)

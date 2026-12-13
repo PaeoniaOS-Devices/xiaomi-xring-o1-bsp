@@ -1,0 +1,41 @@
+<audio_source_strategy version = "1.0">
+    <audio_source_config>
+        <config source="SOURCE_TYPE_VOICE_TRANSCRIPTION" hdiSource="AUDIO_INPUT_VOICE_TRANSCRIPTION">
+            <item adapter="primary" pipe="primary_input_AI" audioFlag="AUDIO_INPUT_FLAG_AI" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_UNPROCESSED" hdiSource="AUDIO_INPUT_RAW_TYPE">
+            <item adapter="primary" pipe="primary_input_unprocess" audioFlag="AUDIO_INPUT_FLAG_UNPROCESS" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_ULTRASONIC" hdiSource="AUDIO_INPUT_ULTRASONIC_TYPE">
+            <item adapter="primary" pipe="primary_input_ultrasonic" audioFlag="AUDIO_INPUT_FLAG_ULTRASONIC" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_VOICE_RECOGNITION" hdiSource="AUDIO_INPUT_VOICE_RECOGNITION_TYPE">
+            <item adapter="primary" pipe="primary_input_voice_recognition" audioFlag="AUDIO_INPUT_FLAG_VOICE_RECOGNITION" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_UNPROCESSED_VOICE_ASSISTANT" hdiSource="AUDIO_INPUT_RAW_AI_TYPE">
+            <item adapter="primary" pipe="primary_input_raw_AI" audioFlag="AUDIO_INPUT_FLAG_RAW_AI" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_INTERPHONE" hdiSource="AUDIO_INPUT_INTERPHONE_TYPE">
+            <item adapter="primary" pipe="primary_input_interphone" audioFlag="AUDIO_INPUT_FLAG_INTERPHONE" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_CAMCORDER" hdiSource="AUDIO_INPUT_CAMCORDER_TYPE">
+            <item adapter="primary" pipe="primary_input_camcorder" audioFlag="AUDIO_INPUT_FLAG_CAMCORDER" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_LIVE" hdiSource="AUDIO_INPUT_LIVE_TYPE">
+            <item adapter="primary" pipe="primary_input_live" audioFlag="AUDIO_INPUT_FLAG_LIVE" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_ONBOARD_MIC" hdiSource="AUDIO_INPUT_ONBOARD_MIC_TYPE">
+            <item adapter="primary" pipe="primary_input_onboard_mic" audioFlag="AUDIO_INPUT_FLAG_ONBOARD_MIC" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_VOICE_COMMUNICATION" hdiSource="AUDIO_INPUT_VOICE_COMMUNICATION_TYPE">
+            <item adapter="primary" pipe="primary_input_voip" audioFlag="AUDIO_INPUT_FLAG_VOIP" priority="1"/>
+            <item adapter="primary" pipe="primary_input" audioFlag="AUDIO_INPUT_FLAG_NORMAL" priority="2"/>
+        </config>
+        <config source="SOURCE_TYPE_VOICE_CALL" hdiSource="AUDIO_INPUT_VOICE_CALL_TYPE">
+            <item adapter="primary" pipe="primary_input" audioFlag="AUDIO_INPUT_FLAG_NORMAL" priority="1"/>
+        </config>
+        <config source="SOURCE_TYPE_VIRTUAL_CAPTURE" hdiSource="AUDIO_INPUT_VOICE_CALL_TYPE">
+            <item adapter="primary" pipe="primary_input" audioFlag="AUDIO_INPUT_FLAG_NORMAL" priority="1"/>
+        </config>
+    </audio_source_config>
+</audio_source_strategy>

@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -16,6 +18,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
 
 namespace dijun_vib {
 namespace {
@@ -289,6 +295,9 @@ uint8_t NormalizeIntensityPct(uint32_t raw_intensity) noexcept
     if (raw_intensity <= 255U) {
         uint32_t scaled = (raw_intensity * 100U + 127U) / 255U;
         return static_cast<uint8_t>(scaled < 1U ? 1U : (scaled > 100U ? 100U : scaled));
+    }
+    if (raw_intensity >= 65535U) {
+        return 100U;
     }
     uint32_t scaled16 = (raw_intensity * 100U + 32767U) / 65535U;
     return static_cast<uint8_t>(scaled16 < 1U ? 1U : (scaled16 > 100U ? 100U : scaled16));
@@ -779,12 +788,198 @@ uint8_t MapTransientIntensityPct(int32_t raw_intensity) noexcept
     return Cs40l26EvdevEngine::MapWeberFechnerGainPct(pct);
 }
 
-bool ReadSmallTextLine(const char *path, char *buf, size_t buf_len) noexcept
+inline int16_t ClampI16(int32_t v) noexcept
 {
-    if (path == nullptr || buf == nullptr || buf_len < 2U) return false;
-    int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (v < INT16_MIN) return INT16_MIN;
+    if (v > INT16_MAX) return INT16_MAX;
+    return static_cast<int16_t>(v);
+}
+
+bool PathHasDotDot(const char *path) noexcept
+{
+    if (path == nullptr || path[0] == '\0') return true;
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') ++p;
+        if (*p == '\0') break;
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') ++p;
+        size_t len = static_cast<size_t>(p - seg);
+        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsSysfsPath(const char *path) noexcept
+{
+    return path != nullptr && ::strncmp(path, "/sys/", 5U) == 0;
+}
+
+// Traverse absolute path ancestor directories using O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC
+// so 0711/0771/0111 +x-only parents work without EACCES while blocking symlinks, '..',
+// trailing slashes, and terminal '.' segments (also collapses '//' and skips interior '/./').
+int OpenParentOpath(const char *path, char *out_leaf, size_t out_leaf_len) noexcept
+{
+    if (path == nullptr || out_leaf == nullptr || out_leaf_len < 2U) {
+        return -1;
+    }
+    size_t plen = ::strlen(path);
+    if (plen < 2U || path[0] != '/' || path[plen - 1U] == '/') {
+        return -1;
+    }
+    int dfd = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) {
+        return -1;
+    }
+    const char *p = path;
+    const char *end = path + plen;
+    while (p < end) {
+        while (p < end && *p == '/') ++p;
+        if (p >= end) {
+            ::close(dfd);
+            return -1;
+        }
+        const char *seg = p;
+        while (p < end && *p != '/') ++p;
+        size_t slen = static_cast<size_t>(p - seg);
+
+        const char *peek = p;
+        while (peek < end && *peek == '/') ++peek;
+        bool is_last = (peek >= end);
+
+        if (slen == 2U && seg[0] == '.' && seg[1] == '.') {
+            ::close(dfd);
+            return -1;
+        }
+        if (slen == 1U && seg[0] == '.') {
+            if (is_last) {
+                ::close(dfd);
+                return -1;
+            }
+            continue;
+        }
+        if (slen == 0U || slen >= 256U) {
+            ::close(dfd);
+            return -1;
+        }
+        if (is_last) {
+            if (slen + 1U > out_leaf_len) {
+                ::close(dfd);
+                return -1;
+            }
+            ::memcpy(out_leaf, seg, slen);
+            out_leaf[slen] = '\0';
+            return dfd;
+        }
+        char comp[256];
+        ::memcpy(comp, seg, slen);
+        comp[slen] = '\0';
+        int next_fd = ::openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        ::close(dfd);
+        if (next_fd < 0) {
+            return -1;
+        }
+        dfd = next_fd;
+    }
+    ::close(dfd);
+    return -1;
+}
+
+bool StatRegStrictNoFollow(const char *path, struct stat *out_st) noexcept
+{
+    if (out_st == nullptr) return false;
+    char leaf[256];
+    int dfd = OpenParentOpath(path, leaf, sizeof(leaf));
+    if (dfd < 0) return false;
+    int rc = ::fstatat(dfd, leaf, out_st, AT_SYMLINK_NOFOLLOW);
+    ::close(dfd);
+    return rc == 0 && S_ISREG(out_st->st_mode);
+}
+
+int OpenRegStrictNoFollow(const char *path, int acc_mode) noexcept
+{
+    char leaf[256];
+    int dfd = OpenParentOpath(path, leaf, sizeof(leaf));
+    if (dfd < 0) return -1;
+    int fd = ::openat(dfd, leaf, acc_mode | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    ::close(dfd);
+    if (fd < 0) return -1;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Sysfs-aware open: kernel exposes legitimate intermediate directory symlinks under /sys/,
+// so block '..' and trailing '/' while enforcing O_NOFOLLOW|O_NONBLOCK|S_ISREG on the leaf.
+int OpenRegLeafNoFollow(const char *path, int acc_mode) noexcept
+{
+    if (path == nullptr || path[0] == '\0') return -1;
+    size_t plen = ::strlen(path);
+    if (path[plen - 1U] == '/' || PathHasDotDot(path)) return -1;
+    int fd = ::open(path, acc_mode | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+ssize_t ReadSmallFd(int fd, char *buf, size_t max_len) noexcept
+{
+    if (fd < 0 || buf == nullptr || max_len == 0U) return -1;
+    size_t total = 0U;
+    while (total < max_len) {
+        ssize_t nr = ::read(fd, buf + total, max_len - total);
+        if (nr > 0) {
+            total += static_cast<size_t>(nr);
+            continue;
+        }
+        if (nr == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        }
+        return -1;
+    }
+    return static_cast<ssize_t>(total);
+}
+
+bool WriteAllFd(int fd, const char *buf, size_t len) noexcept
+{
+    size_t off = 0U;
+    while (off < len) {
+        ssize_t wr = ::write(fd, buf + off, len - off);
+        if (wr > 0) {
+            off += static_cast<size_t>(wr);
+            continue;
+        }
+        if (wr < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool ReadSmallTextLineFromFd(int fd, char *buf, size_t buf_len) noexcept
+{
     if (fd < 0) return false;
-    ssize_t nr = ::read(fd, buf, buf_len - 1U);
+    if (buf == nullptr || buf_len < 2U) {
+        ::close(fd);
+        return false;
+    }
+    ssize_t nr = ReadSmallFd(fd, buf, buf_len - 1U);
     ::close(fd);
     if (nr <= 0) return false;
     buf[nr] = '\0';
@@ -797,28 +992,52 @@ bool ReadSmallTextLine(const char *path, char *buf, size_t buf_len) noexcept
     return buf[0] != '\0';
 }
 
+bool ReadSmallTextLine(const char *path, char *buf, size_t buf_len) noexcept
+{
+    if (path == nullptr || buf == nullptr || buf_len < 2U) return false;
+    int fd = IsSysfsPath(path) ? OpenRegLeafNoFollow(path, O_RDONLY)
+                               : OpenRegStrictNoFollow(path, O_RDONLY);
+    return ReadSmallTextLineFromFd(fd, buf, buf_len);
+}
+
+bool ReadSmallTextLineStrict(const char *path, char *buf, size_t buf_len) noexcept
+{
+    if (path == nullptr || buf == nullptr || buf_len < 2U) return false;
+    int fd = OpenRegStrictNoFollow(path, O_RDONLY);
+    return ReadSmallTextLineFromFd(fd, buf, buf_len);
+}
+
 bool ReadPersistHexWord(const char *dir, const char *leaf, uint32_t min_v, uint32_t max_v,
                         uint32_t &out_val) noexcept
 {
-    if (dir == nullptr || leaf == nullptr) return false;
+    if (dir == nullptr || leaf == nullptr || leaf[0] == '\0' || ::strchr(leaf, '/') != nullptr) {
+        return false;
+    }
     char p[256];
     int n = ::snprintf(p, sizeof(p), "%s/%s", dir, leaf);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(p)) return false;
     char buf[64] = {0};
-    if (!ReadSmallTextLine(p, buf, sizeof(buf))) return false;
+    if (!ReadSmallTextLineStrict(p, buf, sizeof(buf))) return false;
 
     const char *s = buf;
     while (*s == ' ' || *s == '\t') {
         ++s;
     }
+    if (s[0] == '-' || s[0] == '+') return false;
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         s += 2;
     }
-    if (*s == '\0') return false;
+    if (*s == '\0' || *s == '-' || *s == '+') return false;
     char *endp = nullptr;
     errno = 0;
     unsigned long v = ::strtoul(s, &endp, 16);
-    if (errno != 0 || endp == s || v < min_v || v > max_v) {
+    if (errno != 0 || endp == s) {
+        return false;
+    }
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') {
+        ++endp;
+    }
+    if (*endp != '\0' || v < min_v || v > max_v) {
         return false;
     }
     out_val = static_cast<uint32_t>(v);
@@ -827,15 +1046,34 @@ bool ReadPersistHexWord(const char *dir, const char *leaf, uint32_t min_v, uint3
 
 bool WriteSysfsSmall(const char *dir, const char *leaf, const char *val) noexcept
 {
+    if (dir == nullptr || leaf == nullptr || val == nullptr ||
+        leaf[0] == '\0' || ::strchr(leaf, '/') != nullptr) {
+        return false;
+    }
     char p[256];
     int n = ::snprintf(p, sizeof(p), "%s/%s", dir, leaf);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(p)) return false;
-    int fd = ::open(p, O_WRONLY | O_CLOEXEC);
+    int fd = IsSysfsPath(p) ? OpenRegLeafNoFollow(p, O_WRONLY)
+                            : OpenRegStrictNoFollow(p, O_WRONLY);
     if (fd < 0) return false;
-    size_t len = ::strlen(val);
-    ssize_t wr = ::write(fd, val, len);
+    bool ok = WriteAllFd(fd, val, ::strlen(val));
     ::close(fd);
-    return wr == static_cast<ssize_t>(len);
+    return ok;
+}
+
+ssize_t WriteEvdevRetryEintr(const DijunVibSysOps &ops, int fd, const void *buf,
+                             size_t len, int &out_errno) noexcept
+{
+    out_errno = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        errno = 0;
+        ssize_t nw = ops.write_fn(fd, buf, len);
+        out_errno = errno;
+        if (nw >= 0 || out_errno != EINTR) {
+            return nw;
+        }
+    }
+    return -1;
 }
 
 bool HasCalibrationMarker(const char *cal_dir) noexcept
@@ -1060,7 +1298,7 @@ bool Cs40l26EvdevEngine::ValidateDispatchSafetyGuard(const struct ff_effect &eff
         if (w0 != kCs40l26PwleHeaderDvlWord || w1 != 3U) {
             return false;
         }
-        if (nbytes != static_cast<size_t>(3U + w2) * 4U) {
+        if (w2 > 1024U || nbytes != static_cast<size_t>(3U + w2) * 4U) {
             return false;
         }
         uint32_t nsegs = ((pw1 & 0x0FU) << 4) | ((first_hi >> 20) & 0x0FU);
@@ -1456,12 +1694,13 @@ bool Cs40l26EvdevEngine::ReadBacklightZero() noexcept
     char bri_path[256] = {0};
     uint64_t unused_iv = 0ULL;
     GetActiveProfilePaths(nullptr, 0U, nullptr, 0U, bri_path, sizeof(bri_path), unused_iv);
-    int fd = ::open(bri_path, O_RDONLY | O_CLOEXEC);
+    int fd = IsSysfsPath(bri_path) ? OpenRegLeafNoFollow(bri_path, O_RDONLY)
+                                   : OpenRegStrictNoFollow(bri_path, O_RDONLY);
     if (fd < 0) {
         return false;
     }
     char buf[32] = {0};
-    ssize_t nr = ::read(fd, buf, sizeof(buf) - 1U);
+    ssize_t nr = ReadSmallFd(fd, buf, sizeof(buf) - 1U);
     ::close(fd);
     if (nr <= 0) {
         return false;
@@ -1478,6 +1717,12 @@ bool Cs40l26EvdevEngine::ReadBacklightZero() noexcept
     errno = 0;
     long v = ::strtol(s, &endp, 10);
     if (errno != 0 || endp == s) {
+        return false;
+    }
+    while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') {
+        ++endp;
+    }
+    if (*endp != '\0') {
         return false;
     }
     return v == 0L;
@@ -1500,8 +1745,8 @@ void Cs40l26EvdevEngine::ReloadProfileIfChangedLocked(bool force) noexcept
 
     struct stat st_p {};
     struct stat st_o {};
-    bool p_ok = (::stat(prof_path, &st_p) == 0);
-    bool o_ok = (::stat(overlay_path, &st_o) == 0);
+    bool p_ok = StatRegStrictNoFollow(prof_path, &st_p);
+    bool o_ok = StatRegStrictNoFollow(overlay_path, &st_o);
 
     if (!p_ok && !o_ok) {
         if (profile_file_present_ || overlay_file_present_) {
@@ -1521,17 +1766,17 @@ void Cs40l26EvdevEngine::ReloadProfileIfChangedLocked(bool force) noexcept
     int64_t o_sec = o_ok ? static_cast<int64_t>(st_o.st_mtim.tv_sec) : 0;
     int64_t o_nsec = o_ok ? static_cast<int64_t>(st_o.st_mtim.tv_nsec) : 0;
 
-    if (p_ok == profile_file_present_ && o_ok == overlay_file_present_ &&
+    if (!force && p_ok == profile_file_present_ && o_ok == overlay_file_present_ &&
         p_sec == profile_mtime_sec_ && p_nsec == profile_mtime_nsec_ &&
         o_sec == overlay_mtime_sec_ && o_nsec == overlay_mtime_nsec_) {
         return;
     }
 
     auto load_merge = [](const char *path, HapticsRuntimeProfile &dst) -> bool {
-        int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        int fd = OpenRegStrictNoFollow(path, O_RDONLY);
         if (fd < 0) return false;
         char buf[2048] = {0};
-        ssize_t nr = ::read(fd, buf, sizeof(buf) - 1U);
+        ssize_t nr = ReadSmallFd(fd, buf, sizeof(buf) - 1U);
         ::close(fd);
         if (nr <= 0) return false;
         buf[nr] = '\0';
@@ -1788,6 +2033,8 @@ bool Cs40l26EvdevEngine::EncodeCrispResonantPwle(uint8_t pulse_ms, uint8_t brake
     uint8_t pk = lvl_pct > kSafePwlePeakMaxPct ? kSafePwlePeakMaxPct : lvl_pct;
     uint8_t tp = static_cast<uint8_t>((static_cast<uint32_t>(pk) * 40U + 50U) / 100U);
     int32_t settle_hz = freq_hz > 0 ? freq_hz : kDijunLraF0Hz;
+    if (settle_hz < 120) settle_hz = 120;
+    if (settle_hz > 240) settle_hz = 240;
     int32_t atk_hz = settle_hz + 55;
     if (atk_hz > static_cast<int32_t>(kLabMaxCrispHz)) atk_hz = static_cast<int32_t>(kLabMaxCrispHz);
     return EncodeOverdriveBrakePwle(atk_qms, taper_qms, brk_qms, pk, tp, atk_hz, settle_hz,
@@ -2048,7 +2295,7 @@ void Cs40l26EvdevEngine::MaybeSyncCalibrationLocked() noexcept
     if (DiscoverCalibrationDir("/sys/class/input", "/sys/bus/i2c/devices",
                                cal_dir, sizeof(cal_dir))) {
         for (const char *pd : kPersistDirs) {
-            if (::access(pd, R_OK) == 0) {
+            if (::access(pd, X_OK) == 0) {
                 int32_t sync_rc = SyncCalibrationFromPersistEx(pd, cal_dir, &parsed_f0_q);
                 if (parsed_f0_q >= 460U && parsed_f0_q <= 580U) {
                     calibrated_f0_q10_2_ = parsed_f0_q;
@@ -2076,6 +2323,9 @@ uint16_t Cs40l26EvdevEngine::EffectiveCalibratedF0Q10_2Locked() const noexcept
 
 int32_t Cs40l26EvdevEngine::EnsureDeviceOpenLocked() noexcept
 {
+    if (shutting_down_) {
+        return HDF_FAILURE;
+    }
     if (dev_fd_ >= 0) {
         if (!cal_synced_) {
             MaybeSyncCalibrationLocked();
@@ -2090,7 +2340,7 @@ int32_t Cs40l26EvdevEngine::EnsureDeviceOpenLocked() noexcept
         if (candidates[i][0] == '\0') {
             continue;
         }
-        int fd = ops.open_fn(candidates[i], O_RDWR);
+        int fd = ops.open_fn(candidates[i], O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             continue;
         }
@@ -2123,8 +2373,11 @@ bool Cs40l26EvdevEngine::TryResolveLedsFallbackLocked() noexcept
     const char *cand = (env_dir != nullptr && env_dir[0] != '\0') ? env_dir : "/sys/class/leds/vibrator";
     char act_path[192];
     int n = ::snprintf(act_path, sizeof(act_path), "%s/activate", cand);
-    if (n <= 0 || static_cast<size_t>(n) >= sizeof(act_path)) return false;
-    if (::access(act_path, W_OK) == 0) {
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(act_path) || PathHasDotDot(act_path)) return false;
+    int test_fd = IsSysfsPath(act_path) ? OpenRegLeafNoFollow(act_path, O_WRONLY)
+                                        : OpenRegStrictNoFollow(act_path, O_WRONLY);
+    if (test_fd >= 0) {
+        ::close(test_fd);
         use_leds_fallback_ = true;
         ::snprintf(leds_dir_, sizeof(leds_dir_), "%s", cand);
         VibLog(VibLogLevel::INFO, "matched aw86927/leds fallback dir=%s", leds_dir_);
@@ -2181,6 +2434,7 @@ void Cs40l26EvdevEngine::CloseDeviceLocked() noexcept
     use_leds_fallback_ = false;
     leds_dir_[0] = '\0';
     active_effect_id_ = -1;
+    active_mode_ = HDF_VIBRATOR_MODE_BUTT;
     active_until_ns_ = 0ULL;
     has_active_session_ = false;
     active_session_id_ = 0U;
@@ -2203,13 +2457,22 @@ void Cs40l26EvdevEngine::StopAndUnloadLocked(bool force_stop) noexcept
             stop_ev.type = EV_FF;
             stop_ev.code = static_cast<uint16_t>(active_effect_id_);
             stop_ev.value = 0;
-            (void)ops.write_fn(dev_fd_, &stop_ev, sizeof(stop_ev));
+            int sw_err = 0;
+            ssize_t sw = WriteEvdevRetryEintr(ops, dev_fd_, &stop_ev, sizeof(stop_ev), sw_err);
+            if (sw < 0 && (sw_err == EBADF || sw_err == ENODEV)) {
+                VibLog(VibLogLevel::WARN, "EV_FF stop lost device errno=%d, closing fd=%d without EVIOCRMFF",
+                       sw_err, dev_fd_);
+                CloseDeviceLocked();
+                return;
+            }
         }
 
+        errno = 0;
         int rm_rc = ops.ioctl_int_fn(dev_fd_, static_cast<unsigned long>(EVIOCRMFF),
                                      static_cast<int>(active_effect_id_));
-        if (rm_rc < 0 && (errno == ENODEV || errno == EBADF)) {
-            VibLog(VibLogLevel::WARN, "EVIOCRMFF lost device errno=%d, closing fd=%d", errno, dev_fd_);
+        int rm_err = errno;
+        if (rm_rc < 0 && (rm_err == ENODEV || rm_err == EBADF)) {
+            VibLog(VibLogLevel::WARN, "EVIOCRMFF lost device errno=%d, closing fd=%d", rm_err, dev_fd_);
             CloseDeviceLocked();
             return;
         }
@@ -2231,9 +2494,13 @@ int32_t Cs40l26EvdevEngine::SetGainLocked(uint8_t gain_pct) noexcept
     gain_ev.type = EV_FF;
     gain_ev.code = FF_GAIN;
     gain_ev.value = static_cast<int32_t>(clamped);
-    ssize_t nw = GetVibSysOps().write_fn(dev_fd_, &gain_ev, sizeof(gain_ev));
+    int wr_err = 0;
+    ssize_t nw = WriteEvdevRetryEintr(GetVibSysOps(), dev_fd_, &gain_ev, sizeof(gain_ev), wr_err);
     if (nw != static_cast<ssize_t>(sizeof(gain_ev))) {
-        VibLog(VibLogLevel::WARN, "FF_GAIN write failed nw=%zd errno=%d", nw, errno);
+        VibLog(VibLogLevel::WARN, "FF_GAIN write failed nw=%zd errno=%d", nw, wr_err);
+        if (nw < 0 && (wr_err == EBADF || wr_err == ENODEV)) {
+            CloseDeviceLocked();
+        }
         return HDF_FAILURE;
     }
     return HDF_SUCCESS;
@@ -2243,6 +2510,9 @@ int32_t Cs40l26EvdevEngine::UploadAndTriggerLocked(struct ff_effect &eff, uint8_
                                                    uint32_t active_duration_ms,
                                                    HdfVibratorModeVdi mode) noexcept
 {
+    if (shutting_down_) {
+        return HDF_FAILURE;
+    }
     // Layer 2 Driver Dispatch Firewall: unconditional hardware safety check before EVIOCSFF
     uint8_t safe_gain = gain_pct;
     if (!ValidateDispatchSafetyGuard(eff, safe_gain)) {
@@ -2257,52 +2527,105 @@ int32_t Cs40l26EvdevEngine::UploadAndTriggerLocked(struct ff_effect &eff, uint8_
         return HDF_FAILURE;
     }
 
+    // Preserve pending caller session ownership across transient ENODEV/EBADF reconnects
+    // inside this call; only restored if playback succeeds on the reopened device.
+    const bool saved_has_session = has_active_session_;
+    const uint32_t saved_session_id = active_session_id_;
+
     StopAndUnloadLocked(false);
-    if (use_leds_fallback_) {
+    auto dispatch_leds_fallback = [&]() noexcept -> int32_t {
         int8_t widx = -1;
-        if (eff.u.periodic.waveform == FF_CUSTOM && eff.u.periodic.custom_len == 2U && eff.u.periodic.custom_data != nullptr) {
+        if (eff.u.periodic.waveform == FF_CUSTOM && eff.u.periodic.custom_len == 2U &&
+            eff.u.periodic.custom_data != nullptr) {
             widx = static_cast<int8_t>(eff.u.periodic.custom_data[1] & 0x7F);
         }
-        return TriggerLedsSysfsLocked(widx, active_duration_ms, safe_gain, mode);
+        int32_t lrc = TriggerLedsSysfsLocked(widx, active_duration_ms, safe_gain, mode);
+        if (lrc == HDF_SUCCESS) {
+            has_active_session_ = saved_has_session;
+            active_session_id_ = saved_session_id;
+        }
+        return lrc;
+    };
+    if (use_leds_fallback_) {
+        return dispatch_leds_fallback();
     }
-    if (dev_fd_ < 0 && EnsureDeviceOpenLocked() != HDF_SUCCESS) {
-        return HDF_FAILURE;
+    if (dev_fd_ < 0) {
+        if (EnsureDeviceOpenLocked() != HDF_SUCCESS) {
+            return HDF_FAILURE;
+        }
+        if (use_leds_fallback_) {
+            return dispatch_leds_fallback();
+        }
+        if (dev_fd_ < 0) {
+            return HDF_FAILURE;
+        }
     }
 
     const DijunVibSysOps &ops = GetVibSysOps();
     eff.id = -1;
+    errno = 0;
     int up_rc = ops.ioctl_ptr_fn(dev_fd_, static_cast<unsigned long>(EVIOCSFF), &eff);
-    if (up_rc < 0 && (errno == ENODEV || errno == EBADF)) {
+    int up_err = errno;
+    if (up_rc < 0 && (up_err == ENODEV || up_err == EBADF)) {
         CloseDeviceLocked();
         if (EnsureDeviceOpenLocked() == HDF_SUCCESS) {
-            eff.id = -1;
-            up_rc = ops.ioctl_ptr_fn(dev_fd_, static_cast<unsigned long>(EVIOCSFF), &eff);
+            if (use_leds_fallback_) {
+                return dispatch_leds_fallback();
+            }
+            if (dev_fd_ >= 0) {
+                eff.id = -1;
+                errno = 0;
+                up_rc = ops.ioctl_ptr_fn(dev_fd_, static_cast<unsigned long>(EVIOCSFF), &eff);
+                up_err = errno;
+            }
         }
     }
     if (up_rc < 0 || eff.id < 0) {
         VibLog(VibLogLevel::WARN, "EVIOCSFF failed rc=%d id=%d errno=%d wf=0x%x clen=%u",
-               up_rc, static_cast<int>(eff.id), errno, eff.u.periodic.waveform, eff.u.periodic.custom_len);
+               up_rc, static_cast<int>(eff.id), up_err, eff.u.periodic.waveform, eff.u.periodic.custom_len);
+        if (up_rc < 0 && (up_err == ENODEV || up_err == EBADF)) {
+            CloseDeviceLocked();
+        }
         return HDF_FAILURE;
     }
 
     (void)SetGainLocked(safe_gain);
+    if (dev_fd_ < 0) {
+        return HDF_FAILURE;
+    }
 
     struct input_event play_ev {};
     play_ev.type = EV_FF;
     play_ev.code = static_cast<uint16_t>(eff.id);
     play_ev.value = 1;
-    ssize_t nw = ops.write_fn(dev_fd_, &play_ev, sizeof(play_ev));
+    int wr_err = 0;
+    ssize_t nw = WriteEvdevRetryEintr(ops, dev_fd_, &play_ev, sizeof(play_ev), wr_err);
     if (nw != static_cast<ssize_t>(sizeof(play_ev))) {
         VibLog(VibLogLevel::ERROR, "EV_FF trigger write failed nw=%zd errno=%d id=%d",
-               nw, errno, static_cast<int>(eff.id));
-        (void)ops.ioctl_int_fn(dev_fd_, static_cast<unsigned long>(EVIOCRMFF), static_cast<int>(eff.id));
+               nw, wr_err, static_cast<int>(eff.id));
+        if (nw < 0 && (wr_err == EBADF || wr_err == ENODEV)) {
+            CloseDeviceLocked();
+        } else if (dev_fd_ >= 0 && eff.id >= 0) {
+            errno = 0;
+            int rm_rc = ops.ioctl_int_fn(dev_fd_, static_cast<unsigned long>(EVIOCRMFF),
+                                         static_cast<int>(eff.id));
+            int rm_err = errno;
+            if (rm_rc < 0 && (rm_err == EBADF || rm_err == ENODEV)) {
+                CloseDeviceLocked();
+            }
+        }
         return HDF_FAILURE;
     }
 
     active_effect_id_ = eff.id;
     active_mode_ = mode;
-    uint32_t total_ms = active_duration_ms + static_cast<uint32_t>(eff.replay.delay);
-    active_until_ns_ = NowMonotonicNs() + static_cast<uint64_t>(total_ms) * 1000000ULL;
+    has_active_session_ = saved_has_session;
+    active_session_id_ = saved_session_id;
+    uint64_t total_ms = static_cast<uint64_t>(active_duration_ms) + static_cast<uint64_t>(eff.replay.delay);
+    if (total_ms > 120000ULL) {
+        total_ms = 120000ULL;
+    }
+    active_until_ns_ = NowMonotonicNs() + total_ms * 1000000ULL;
     return HDF_SUCCESS;
 }
 
@@ -2768,6 +3091,9 @@ int32_t Cs40l26EvdevEngine::DispatchStepListLocked(const ScheduledStep *steps, s
                                                    HdfVibratorModeVdi mode,
                                                    uint32_t session_id, bool has_session) noexcept
 {
+    if (shutting_down_) {
+        return HDF_FAILURE;
+    }
     if (steps == nullptr || count == 0U) {
         return HDF_ERR_INVALID_PARAM;
     }
@@ -2984,6 +3310,10 @@ int32_t Cs40l26EvdevEngine::StartEffect(const std::string &effect_type, uint16_t
         }
     }
 
+    if (step_cnt == 0U) {
+        ::pthread_mutex_unlock(&mu_);
+        return HDF_ERR_INVALID_PARAM;
+    }
     int32_t rc = DispatchStepListLocked(steps, step_cnt, HDF_VIBRATOR_MODE_PRESET, 0U, false);
     int16_t eid = active_effect_id_;
     ::pthread_mutex_unlock(&mu_);
@@ -3205,19 +3535,32 @@ int32_t Cs40l26EvdevEngine::UploadOwtPwleLocked(const HapticEventVdi &ev,
     }
     const uint16_t cal_f0_q = EffectiveCalibratedF0Q10_2Locked();
 
+    auto scale_pwle_inten = [](int64_t pt_i, int64_t base_i) noexcept -> int32_t {
+        if (pt_i <= 0 || base_i <= 0) return 0;
+        if (pt_i > 100000) pt_i = 100000;
+        if (base_i > 100000) base_i = 100000;
+        int64_t prod = (pt_i * base_i) / 100;
+        if (prod > 100000) prod = 100000;
+        int64_t scaled = (prod * static_cast<int64_t>(kSafePwlePeakMaxPct) + 50) / 100;
+        if (scaled < 0) return 0;
+        if (scaled > static_cast<int64_t>(kSafePwlePeakMaxPct)) {
+            return static_cast<int32_t>(kSafePwlePeakMaxPct);
+        }
+        return static_cast<int32_t>(scaled);
+    };
+
     if (ev.points.size() >= 2U) {
         size_t pmax = ev.points.size() > kMaxUserSegs ? kMaxUserSegs : ev.points.size();
-        int32_t base_i = ev.intensity > 0 ? ev.intensity : 100;
+        int64_t base_i = ev.intensity > 0 ? static_cast<int64_t>(ev.intensity) : 100;
         uint16_t prev_fq = MapOhosNormFreqToQ10_2(
             ev.points[0].frequency != 0 ? ev.points[0].frequency : ev.frequency, cal_f0_q);
-        int32_t i0 = (ev.points[0].intensity * base_i) / 100;
-        int32_t scaled_i0 = (i0 * static_cast<int32_t>(kSafePwlePeakMaxPct) + 50) / 100;
+        int32_t scaled_i0 = scale_pwle_inten(static_cast<int64_t>(ev.points[0].intensity), base_i);
         append_seg_qms(0U, scaled_i0, prev_fq, kCs40l26PwleFlagValid);
         for (size_t i = 1U; i < pmax; ++i) {
-            int32_t dt = ev.points[i].time - ev.points[i - 1U].time;
-            uint32_t seg_dur_ms = dt > 0 ? static_cast<uint32_t>(dt) : 10U;
-            int32_t raw_i = (ev.points[i].intensity * base_i) / 100;
-            int32_t scaled_i = (raw_i * static_cast<int32_t>(kSafePwlePeakMaxPct) + 50) / 100;
+            int64_t dt = static_cast<int64_t>(ev.points[i].time) -
+                         static_cast<int64_t>(ev.points[i - 1U].time);
+            uint32_t seg_dur_ms = (dt > 0) ? (dt > 4000 ? 4000U : static_cast<uint32_t>(dt)) : 10U;
+            int32_t scaled_i = scale_pwle_inten(static_cast<int64_t>(ev.points[i].intensity), base_i);
             uint16_t cur_fq = MapOhosNormFreqToQ10_2(
                 ev.points[i].frequency != 0 ? ev.points[i].frequency : ev.frequency, cal_f0_q);
             uint32_t flg = (cur_fq != prev_fq) ? kCs40l26PwleFlagChirp : kCs40l26PwleFlagValid;
@@ -3225,9 +3568,11 @@ int32_t Cs40l26EvdevEngine::UploadOwtPwleLocked(const HapticEventVdi &ev,
             prev_fq = cur_fq;
         }
     } else {
-        uint32_t dur = ev.duration > 0 ? static_cast<uint32_t>(ev.duration) : 40U;
-        int32_t inten = ev.intensity > 0 ? ev.intensity : 100;
-        int32_t scaled_i = (inten * static_cast<int32_t>(kSafePwlePeakMaxPct) + 50) / 100;
+        uint32_t dur = (ev.duration > 0)
+                           ? (ev.duration > 4000 ? 4000U : static_cast<uint32_t>(ev.duration))
+                           : 40U;
+        int64_t inten = ev.intensity > 0 ? static_cast<int64_t>(ev.intensity) : 100;
+        int32_t scaled_i = scale_pwle_inten(inten, 100);
         uint16_t fq = MapOhosNormFreqToQ10_2(ev.frequency, cal_f0_q);
         append_seg_qms(0U, scaled_i, fq, kCs40l26PwleFlagValid);
         append_seg_qms(dur * 4U, scaled_i, fq, kCs40l26PwleFlagValid);
@@ -3276,7 +3621,7 @@ int32_t Cs40l26EvdevEngine::UploadOwtPwleLocked(const HapticEventVdi &ev,
     eff.id = -1;
     eff.direction = 0x0000U;
     eff.replay.length = static_cast<uint16_t>(total_ms < 8U ? 8U : (total_ms > kMaxDurationMs ? kMaxDurationMs : total_ms));
-    eff.replay.delay = static_cast<uint16_t>(ev.time > 0 && ev.time <= 10000 ? ev.time : 0);
+    eff.replay.delay = static_cast<uint16_t>(ev.time <= 0 ? 0 : (ev.time > 10000 ? 10000 : ev.time));
     eff.u.periodic.waveform = FF_CUSTOM;
     eff.u.periodic.custom_len = static_cast<uint32_t>(total_bytes / 2U);
     eff.u.periodic.custom_data = s16_buf;
@@ -3378,15 +3723,22 @@ int32_t Cs40l26EvdevEngine::PlayHapticPattern(const HapticPaketVdi &pkg,
                               : HDF_FAILURE;
         if (pwle_rc != HDF_SUCCESS) {
             ScheduledStep fb {};
-            fb.wait_before_ms = static_cast<uint16_t>(pkg.events[0].time > 0 ? pkg.events[0].time : 0);
+            int32_t fb_t = pkg.events[0].time <= 0 ? 0
+                                                   : (pkg.events[0].time > 10000 ? 10000 : pkg.events[0].time);
+            int32_t fb_d = pkg.events[0].duration <= 0
+                               ? 40
+                               : (pkg.events[0].duration > static_cast<int32_t>(kMaxDurationMs)
+                                      ? static_cast<int32_t>(kMaxDurationMs)
+                                      : pkg.events[0].duration);
+            fb.wait_before_ms = static_cast<uint16_t>(fb_t);
             fb.bank = 0;
             fb.index = -1;
             fb.gain_pct = ScaleGainPct(
                 MapWeberFechnerGainPct(NormalizeIntensityPct(
                     pkg.events[0].intensity > 0 ? static_cast<uint32_t>(pkg.events[0].intensity) : 100U)),
                 profile_.master_gain_pct);
-            fb.sine_ms = static_cast<uint16_t>(pkg.events[0].duration > 0 ? pkg.events[0].duration : 40);
-            fb.freq_arg = static_cast<int16_t>(pkg.events[0].frequency);
+            fb.sine_ms = static_cast<uint16_t>(fb_d);
+            fb.freq_arg = ClampI16(pkg.events[0].frequency);
             pwle_rc = DispatchStepListLocked(&fb, 1U, HDF_VIBRATOR_MODE_HDHAPTIC, session_id, has_session);
         }
         ::pthread_mutex_unlock(&mu_);
@@ -3430,7 +3782,7 @@ int32_t Cs40l26EvdevEngine::PlayHapticPattern(const HapticPaketVdi &pkg,
             int32_t dur = ev.duration > 0 ? ev.duration : 40;
             steps[cnt].index = -1;
             steps[cnt].sine_ms = static_cast<uint16_t>(dur > static_cast<int32_t>(kMaxDurationMs) ? kMaxDurationMs : dur);
-            steps[cnt].freq_arg = static_cast<int16_t>(ev.frequency);
+            steps[cnt].freq_arg = ClampI16(ev.frequency);
         }
         ++cnt;
     }
@@ -3462,16 +3814,16 @@ int32_t Cs40l26EvdevEngine::PlayPackageBySession(uint32_t session_id,
 
     ScheduledStep steps[kMaxPendingSteps] = {};
     size_t cnt = 0U;
-    int32_t global_prev_ms = 0;
+    int64_t global_prev_ms = 0;
 
     for (const HapticPaketVdi &pat : package.patterns) {
-        int32_t pat_base = pat.time < 0 ? 0 : pat.time;
+        int64_t pat_base = pat.time < 0 ? 0 : static_cast<int64_t>(pat.time);
         for (const HapticEventVdi &ev : pat.events) {
             if (cnt >= kMaxPendingSteps) {
                 break;
             }
-            int32_t abs_t = pat_base + (ev.time < 0 ? 0 : ev.time);
-            int32_t delta = (cnt == 0U) ? abs_t : (abs_t - global_prev_ms);
+            int64_t abs_t = pat_base + (ev.time < 0 ? 0 : static_cast<int64_t>(ev.time));
+            int64_t delta = (cnt == 0U) ? abs_t : (abs_t - global_prev_ms);
             if (delta < 0) {
                 delta = 0;
             }
@@ -3498,7 +3850,7 @@ int32_t Cs40l26EvdevEngine::PlayPackageBySession(uint32_t session_id,
                 int32_t dur = ev.duration > 0 ? ev.duration : 40;
                 steps[cnt].index = -1;
                 steps[cnt].sine_ms = static_cast<uint16_t>(dur > static_cast<int32_t>(kMaxDurationMs) ? kMaxDurationMs : dur);
-                steps[cnt].freq_arg = static_cast<int16_t>(ev.frequency);
+                steps[cnt].freq_arg = ClampI16(ev.frequency);
             }
             ++cnt;
         }

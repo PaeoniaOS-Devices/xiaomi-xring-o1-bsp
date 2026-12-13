@@ -44,10 +44,14 @@
 		SetLayerBlendType;
 		SetLayerMaskInfo;
 		SetLayerColor;
-		/* 16 implemented optional in donor 73-symbol table + SetHdrMetaData */
+		/* 20 implemented optional in donor 73-symbol table + SetHdrMetaData (total 59) */
 		GetDisplayVBlankPeriod;
 		GetDisplaySupportedModesExt;
 		SetDisplayModeAsync;
+		RegSeamlessChangeCallback;
+		RegRefreshCallback;
+		RegDisplayVBlankIdleCallback;
+		RegHwcEventCallback;
 		GetDisplaySupportedColorGamuts;
 		SetDisplayColorGamut;
 		GetHDRCapabilityInfos;

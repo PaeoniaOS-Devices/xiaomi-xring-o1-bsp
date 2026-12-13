@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0
  * xr_btaudio_lhdcv5.h - Pure C11 Sidecar Bionic LHDC V5 software encoder bridge
- * wrapping OS4.0.5.0 liblhdcv5.so (external /data/dijun-ext/bt-codecs/liblhdcv5.so
- * or Sidecar /system/lib64/liblhdcv5.so) with strict IN_CALL guard & seamless
- * fallback to LDAC/AAC/SBC on any error.
+ * wrapping OS4.0.5.0 liblhdcv5.so (built-in /vendor/etc/sidecar/bt-codecs/liblhdcv5.so,
+ * Sidecar /system/lib64/liblhdcv5.so, or legacy /data/dijun-ext/bt-codecs/liblhdcv5.so)
+ * with strict IN_CALL guard & seamless fallback to LDAC/AAC/SBC on any error.
  */
 #ifndef XR_BTAUDIO_LHDCV5_H
 #define XR_BTAUDIO_LHDCV5_H

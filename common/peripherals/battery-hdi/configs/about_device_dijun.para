@@ -1,0 +1,23 @@
+# Xiaomi 15S Pro (dijun / XRING O1) Purified Device Identity Parameters
+# Privacy Invariant: ZERO hardcoded serial numbers (ohos.boot.sn is populated dynamically at boot)
+const.product.manufacturer=Xiaomi
+const.product.brand=Xiaomi
+const.product.name=Xiaomi 15S Pro
+const.product.model=25042PN24C
+const.software.model=25042PN24C
+const.build.product=dijun
+const.product.color=black
+const.product.devicetype=phone
+const.product.hardwareversion=XRING O1
+const.product.hardwareprofile=default
+const.product.cpu.abilist=arm64-v8a
+const.chip.name=XRING O1
+const.settings.processor_info_display=XRING O1
+const.product.software.version=HarmonyOS 7.0.0.115(XRING-O1)
+const.comp.version_version=Version-25042PN24C-C00 207.0.0.115(0043)
+const.comp.cust_version=Cust-25042PN24C-CHN 207.0.0.115(C00)
+const.comp.hl.product_cust_version=25042PN24C-CUST 7.0.0.115(C00)
+const.comp.hl.product_cust_version.real=25042PN24C-CUST 207.0.0.115(C00)
+const.comp.preload_version=Preload-25042PN24C-C00 207.0.0.115(C00R1)
+const.comp.hl.product_preload_version=25042PN24C-PRELOAD 7.0.0.115(C00R1)
+const.comp.hl.product_preload_version.real=25042PN24C-PRELOAD 207.0.0.115(C00R1)

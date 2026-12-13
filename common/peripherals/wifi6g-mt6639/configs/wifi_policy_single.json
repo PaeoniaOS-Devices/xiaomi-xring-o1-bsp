@@ -1,0 +1,93 @@
+{
+    "fileVersion" : "20250613103000",
+    "black_all": [
+        "com.huawei.hmos.dataclone",
+        "com.huawei.hmos.databackup",
+        "com.huawei.hmos.betaclub",
+        "com.miHoYo.Yuanshen",
+        "com.huawei.hmos.photos",
+        "com.huawei.hmsapp.appgallery",
+        "cn.jj.TKLobby"
+    ],
+    "black_qoe": [],
+    "black_full_screen": [],
+    "quickReback" : [
+        "com.huawei.hmos.settings",
+        "com.huawei.hmsapp.appgallery",
+        "com.huawei.hmos.betaclub"
+    ],
+    "slowWifiSSid" : [
+        "Huawei-Guest"
+    ],
+    "notifyLostDelay" : [
+        "com.huawei.it.welink",
+        "com.tencent.wechat"
+    ],
+    "white_smart_policy": [],
+    "smart_policy_granularity": 60,
+    "smart_policy_counts_per_week": 1,
+    "smart_policy_week_nums": 2,
+    "background_reset_uid": [
+        7023
+    ],
+    "enableLeaveHome":true,
+    "httpPoorTime":800,
+    "leaveHomeMaxTimes":10,
+    "httpDetectInterval":1000,
+    "checkLeaveHomeMaxTime":300000,
+    "enableStandbyCell":true,
+    "standbyCellWeakSignalPeriod":4000,
+    "standbyCellTurnAroundPeriod":10000,
+    "standbyCellMagPeriod":20000,
+    "standbyCellPermitPeriod":1800000,
+    "enableSuppression2WeakSignalWifi":true,
+    "firstBackConnectWeakSignalPeriod":10000,
+    "weakSignalPeriodInterval":60000,
+    "enableRebackScreenoff":false,
+    "rebackWifiPeriod":120000,
+    "disconnnectLevelOneWifi":1,
+    "disconnnectWifiDelayPeriod":2000,
+    "wifiSignalPollPeriod": 1000,
+    "enableFastDecay":true,
+    "magDetectVer":3,
+    "fastDecayRssiThr":-78,
+    "fastDecayWhitelistCheck":0,
+    "fastDecayWpaApRssiThr":-78,
+    "fastDecayDisconnetWifi":false,
+    "enableSepcailScenarioStartQoe":true,
+    "enableIod":true,
+    "IodTimes":10,
+    "IodScanTimeLen":120000,
+    "commHttpPoorTime":800,
+    "enableBackAudio":true,
+    "enableBackAudioQoe":false,
+    "waitWeakSignalTime":1200,
+    "fastDecayInvalidSignalThr":2,
+    "enableQoeSmartDual":true,
+    "qoeBadTimes":10,
+    "fastDecayWifiDisToConn":5000,
+    "iodOutDoorPeriod":120000,
+    "elevatorPreventDefaultRouteSwitchToWifi":false,
+    "elevatorPreventDefaultRouteSwitchToWifiThres":120000,
+    "elevatorPreventDefaultRouteSwitchToWifiDuration" : "60000 90000 120000",
+    "enableCongestion":true,
+    "enableCellularWeakSignalShowInTime":true,
+    "enableNoRx":true,
+    "enableGame":false,
+    "gameList":[
+        {
+            "gameBundleName":"com.tencent.tmgp.sgame.hw",
+            "gameBadTimeNum":3,
+            "gameMinBadTime":150,
+            "gameMaxBadTime":460,
+            "gameBackHttpPoorTime":100
+        },
+        {
+            "gameBundleName":"com.tencent.lolm.hw",
+            "gameBadTimeNum":3,
+            "gameMinBadTime":150,
+            "gameMaxBadTime":900,
+            "gameBackHttpPoorTime":100
+        }
+    ]
+}

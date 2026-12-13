@@ -41,9 +41,23 @@ typedef int64_t  OMX_TICKS;
 #define OMX_ErrorInvalidComponent       0x80001004u
 #define OMX_ErrorBadParameter           0x80001005u
 #define OMX_ErrorNotImplemented         0x80001006u
-#define OMX_ErrorHardware               0x80001019u
+#define OMX_ErrorHardware               0x80001009u
+#define OMX_ErrorInvalidState           0x8000100Au
+#define OMX_ErrorNoMore                 0x8000100Fu
+#define OMX_ErrorUnsupportedSetting     0x80001019u
 #define OMX_ErrorUnsupportedIndex       0x8000101Au
-#define OMX_ErrorNoMore                 0x8000101Au
+#define OMX_ErrorBadPortIndex           0x8000101Bu
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(OMX_ErrorHardware == 0x80001009u,
+               "OMX_ErrorHardware must match OpenMAX IL 1.1.2 (0x80001009)");
+_Static_assert(OMX_ErrorInvalidState == 0x8000100Au,
+               "OMX_ErrorInvalidState must match OpenMAX IL 1.1.2 (0x8000100A)");
+_Static_assert(OMX_ErrorNoMore == 0x8000100Fu,
+               "OMX_ErrorNoMore must match OpenMAX IL 1.1.2 (0x8000100F)");
+_Static_assert(OMX_ErrorUnsupportedSetting == 0x80001019u,
+               "OMX_ErrorUnsupportedSetting must match OpenMAX IL 1.1.2 (0x80001019)");
+#endif
 
 #define OMX_CommandStateSet    0u
 #define OMX_CommandFlush       1u
@@ -60,7 +74,14 @@ typedef int64_t  OMX_TICKS;
 
 #define OMX_EventCmdComplete         0u
 #define OMX_EventError               1u
-#define OMX_EventPortSettingsChanged 4u
+#define OMX_EventMark                2u
+#define OMX_EventPortSettingsChanged 3u
+#define OMX_EventBufferFlag          4u
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(OMX_EventPortSettingsChanged == 3u,
+               "OMX_EventPortSettingsChanged must match OpenMAX IL 1.1.2 (3)");
+#endif
 
 #define OMX_BUFFERFLAG_EOS         0x00000001u
 #define OMX_BUFFERFLAG_SYNCFRAME   0x00000020u
@@ -90,7 +111,11 @@ typedef int64_t  OMX_TICKS;
 #define OMX_IndexExtVideoColorspace             0x6FA00008u
 #define OMX_IndexExtOperatingRate               0x6FA00010u
 #define OMX_IndexExtGetChannelId                0x6FA0002Au
-#define OMX_IndexExtCodecVideoPortFormatAlt     0x6FA00031u
+/* .130 libhcodec.z.so HDecoder HDR static metadata indices (verified via llvm-objdump):
+ * 0x6FA00031 MUST NOT alias OMX_IndexExtCodecVideoPortFormat, otherwise HDR10/HDR Vivid
+ * MasteringDisplayColourVolume (52B) overwrites port 1 pixelFormat & xFramerate! */
+#define OMX_IndexExtHdrMasteringDisplayColourVolume 0x6FA00031u
+#define OMX_IndexExtHdrContentLightLevel            0x6FA00032u
 #define OMX_IndexExtSupportBufferType           0x6FA00033u
 #define OMX_IndexExtGetVendorBufferConfig       0x6FA00033u
 #define OMX_IndexExtAllocateBufferType          0x6FA00034u
@@ -100,6 +125,8 @@ typedef int64_t  OMX_TICKS;
 #define OMX_IndexExtDijunPopSpatialDapRpu            0x7F000200u
 #define OMX_IndexExtDijunEnableAfbc             0x7F000201u
 #define OMX_IndexExtDijunLastFrameFlags         0x7F000202u
+#define OMX_IndexExtDijunSwFallbackFrames       0x7F000203u
+#define OMX_IndexExtDijunLastBackendUsed        0x7F000204u
 
 /* OHOS CodecBufferType bitflags */
 #define OHOS_CODEC_BUF_TYPE_AVSHARE             0x01u
@@ -334,6 +361,15 @@ typedef struct OMX_EXT_CODEC_PARAM_HEVC {
     OMX_U32 keyFrameInterval;
 } OMX_EXT_CODEC_PARAM_HEVC;
 
+typedef struct OMX_VIDEO_PARAM_PROFILELEVELTYPE {
+    OMX_U32 nSize;
+    OMX_U32 nVersion;
+    OMX_U32 nPortIndex;
+    OMX_U32 eProfile;
+    OMX_U32 eLevel;
+    OMX_U32 nProfileIndex;
+} OMX_VIDEO_PARAM_PROFILELEVELTYPE;
+
 typedef struct OMX_EXT_VIDEO_COLORSPACE {
     OMX_U32 nSize;
     OMX_U32 nVersion;
@@ -344,6 +380,35 @@ typedef struct OMX_EXT_VIDEO_COLORSPACE {
     OMX_U32 matrix;
     OMX_U32 reserved;
 } OMX_EXT_VIDEO_COLORSPACE;
+
+typedef struct OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME {
+    OMX_U32 nSize;
+    OMX_U32 nVersion;
+    OMX_U32 nPortIndex;
+    uint8_t payload[40];
+} OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME;
+
+typedef struct OMX_EXT_HDR_CONTENT_LIGHT_LEVEL {
+    OMX_U32 nSize;
+    OMX_U32 nVersion;
+    OMX_U32 nPortIndex;
+    uint8_t payload[8];
+} OMX_EXT_HDR_CONTENT_LIGHT_LEVEL;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME) == 52u,
+               "OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME must be 52 bytes");
+_Static_assert(offsetof(OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME, nPortIndex) == 8u,
+               "OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME nPortIndex @ +8");
+_Static_assert(offsetof(OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME, payload) == 12u,
+               "OMX_EXT_HDR_MASTERING_DISPLAY_COLOUR_VOLUME payload @ +12");
+_Static_assert(sizeof(OMX_EXT_HDR_CONTENT_LIGHT_LEVEL) == 20u,
+               "OMX_EXT_HDR_CONTENT_LIGHT_LEVEL must be 20 bytes");
+_Static_assert(offsetof(OMX_EXT_HDR_CONTENT_LIGHT_LEVEL, nPortIndex) == 8u,
+               "OMX_EXT_HDR_CONTENT_LIGHT_LEVEL nPortIndex @ +8");
+_Static_assert(offsetof(OMX_EXT_HDR_CONTENT_LIGHT_LEVEL, payload) == 12u,
+               "OMX_EXT_HDR_CONTENT_LIGHT_LEVEL payload @ +12");
+#endif
 
 typedef struct OMX_EXT_CHANNEL_ID {
     OMX_U32 nSize;

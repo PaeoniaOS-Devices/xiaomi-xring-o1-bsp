@@ -33,10 +33,12 @@ extern "C" {
 #define DIJUN_SPK_TOP_HPF_HZ          220.0
 #define DIJUN_SPK_BOT_HPF_HZ          115.0
 #define DIJUN_SPK_MONO_HPF_HZ         150.0
-#define DIJUN_SPK_TOP_PRETRIM_GAIN    1.0f        /* 0.00 dB: -1.50 dB extra pre-attenuation removed */
+/* (DEF-16): Restore Top -1.50 dB pre-trim because OS4 T-cs35l43 .bin
+ * adds +4.5..+5.0 dB internal PEQ/Actisonic gain with Limiter/DRC/NLC bypassed. */
+#define DIJUN_SPK_TOP_PRETRIM_GAIN    0.841395f   /* -1.50 dB calibrated micro-speaker trim */
 
-/* High-level Dynamic Peaking EQ parameters (active ONLY above -3.5 dBFS == 21900 S16) */
-#define DIJUN_SPK_DYN_EQ_THRESH_S16   21900.0f    /* -3.5 dBFS: 100% bit-transparent below threshold */
+/* High-level Dynamic Peaking EQ parameters (active above -7.5 dBFS == 13800 S16) */
+#define DIJUN_SPK_DYN_EQ_THRESH_S16   13800.0f    /* -7.51 dBFS: engages smoothly before 85%-100% overload */
 #define DIJUN_SPK_DYN_EQ_FULL_S16     32767.0f    /*  0.0 dBFS: reaches full narrowband suppression */
 
 #define DIJUN_SPK_TOP_PEQ1_HZ         870.0       /* 866~882 Hz cavity overload resonance */
@@ -63,20 +65,23 @@ extern "C" {
 #define DIJUN_SPK_VOCAL_BOOST_GAIN    0.85        /* +5.3 dB band lift + upward comp -> ~200% perceived */
 
 /* Single-layer 1.0 ms lookahead envelope + asymmetric C1 hyperbolic soft-knee ceiling.
- * Spec targets:
- *   Bottom B CEIL = 28000 (-1.36 dBFS), Top T CEIL = 18860 (-4.80 dBFS).
- * Zero flat-top clipped samples across 20 Hz..20 kHz, ~+9.0 dB total SPL gain vs W45. */
+ * (DEF-16) OS4 benchmark-calibrated ceilings:
+ *   OS4 stock {B,T}-cs35l43 .bin embeds +4.5..+5.0 dB internal PEQ/Actisonic gain while
+ *   hardware Limiter is bypassed; Bottom CEIL = 18400 (-5.01 dBFS -> 32720 < 32767 after +5 dB)
+ *   and Top CEIL = 15200 (-6.67 dBFS, compensating bypassed DRC/NLC on micro-speaker)
+ *   guarantee zero digital overflow and zero electro-acoustic clipping at 85%-100% volume.
+ *   Bluetooth / USB-C / wired headset paths completely bypass this conditioner (0.0 dB linear). */
 #define DIJUN_SPK_LOOKAHEAD_MAX       48u         /* 1.00 ms @ 48 kHz stereo-aligned delay line */
 #define DIJUN_SPK_RESET_FADE_SAMPLES  32u         /* 0.67 ms smooth fade-in on SR/route switch */
 #define DIJUN_SPK_SWAP_XFADE_SAMPLES  32u         /* 0.67 ms click-free L/R rotation crossfade */
-#define DIJUN_SPK_COMP_THRESH_S16     24500.0f    /* -2.52 dBFS: transparent at normal/mid volumes */
-#define DIJUN_SPK_COMP_SLOPE          0.300f
-#define DIJUN_SPK_SOFT_KNEE_S16       25600
-#define DIJUN_SPK_SOFT_CEIL_S16       28000       /* -1.36 dBFS Bottom main speaker full-power ceiling */
-#define DIJUN_SPK_TOP_SOFT_KNEE_S16   17200
-#define DIJUN_SPK_TOP_SOFT_CEIL_S16   18860       /* -4.80 dBFS Top micro-speaker full-power ceiling */
-#define DIJUN_SPK_LA_BOT_TARGET_S16   27200.0f    /* Lookahead brickwall pre-knee target (Bottom) */
-#define DIJUN_SPK_LA_TOP_TARGET_S16   18400.0f    /* Lookahead brickwall pre-knee target (Top) */
+#define DIJUN_SPK_COMP_THRESH_S16     14800.0f    /* -6.90 dBFS: linear below ~75% vol, smooth above */
+#define DIJUN_SPK_COMP_SLOPE          0.320f
+#define DIJUN_SPK_SOFT_KNEE_S16       16400
+#define DIJUN_SPK_SOFT_CEIL_S16       18400       /* -5.01 dBFS Bottom main speaker zero-clip ceiling */
+#define DIJUN_SPK_TOP_SOFT_KNEE_S16   13600
+#define DIJUN_SPK_TOP_SOFT_CEIL_S16   15200       /* -6.67 dBFS Top micro-speaker zero-clip ceiling */
+#define DIJUN_SPK_LA_BOT_TARGET_S16   17800.0f    /* Lookahead brickwall pre-knee target (Bottom) */
+#define DIJUN_SPK_LA_TOP_TARGET_S16   14600.0f    /* Lookahead brickwall pre-knee target (Top) */
 
 /* HarmonyOS 15-Step Calibrated Logarithmic Volume Curve (Q20: 0..1000000).
  * Monotonic perceptual dB ramp: Step 0 = mute, Step 1 = -42 dB, ..., Step 15 = 0.00 dB (unity). */

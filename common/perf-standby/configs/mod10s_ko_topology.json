@@ -1,0 +1,586 @@
+{
+  "schema_version": "2.0",
+  "station_id": "MOD10S-16KO-DAG-TOPOLOGY",
+  "kernel_target": "6.18.32-4k",
+  "authoritative_sources": [
+    "src/xiaomi-dijun-kernel/docs/hardware-contracts/os4_19mods_topology.json",
+    "local-build/mod08p4-mod10s-errata-r2-20261206.md",
+    "local-build/mod10b-10c-11-12-errata-r2-20261206.md",
+    "local-build/alpha-preview/release-bundle-r2/images/vendor_boot_b.img",
+    "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img"
+  ],
+  "r2_vendor_boot_ko_count": 147,
+  "total_os4_target_modules": 19,
+  "already_live_count": 3,
+  "missing_mod10s_count": 16,
+  "already_live_modules": [
+    {
+      "module_name": "dw_wdt",
+      "ko_file": "dw_wdt.ko",
+      "loaded_by": "vendor_boot_b (Stage-1, 147 .ko)",
+      "wave": -1,
+      "size_bytes": 36992,
+      "sha256": "dbb8fa97cdbe01791092c9537657fbbf441eb7e9a517f5823ca5890f54aec19a",
+      "depends": [
+        "xr_dfx",
+        "xr_bootup_stage1"
+      ],
+      "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+    },
+    {
+      "module_name": "atf_shmem",
+      "ko_file": "atf_shmem.ko",
+      "loaded_by": "dijun_kmod_loader.c baseline",
+      "wave": 0,
+      "size_bytes": 16712,
+      "sha256": "80f7b6beb7a873d548c69ac920961e28f4975d59939189120e0a6a777f955f46",
+      "depends": [],
+      "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+    },
+    {
+      "module_name": "wlan_page_pool",
+      "ko_file": "wlan_page_pool.ko",
+      "loaded_by": "dijun_kmod_loader.c baseline",
+      "wave": 0,
+      "size_bytes": 33760,
+      "sha256": "288b35aaeb3c85d92ca1c4ab0e7f83006fdac5d94db11754be8a00ab54b4d54a",
+      "depends": [],
+      "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+    }
+  ],
+  "missing_mod10s_modules": [
+    {
+      "module_name": "xring_amu",
+      "ko_file": "xring_amu.ko",
+      "wave": 0,
+      "group": "G2_SCHED_TELEMETRY",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/xring_amu.ko",
+      "preferred_track": "k3_cleanroom",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/xring_amu.ko",
+        "size_bytes": 29384,
+        "sha256": "83d98f50a51f38c6358dd5bbaefbde1ca1837c02a5a0acbfde4b382fa2ea856d",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "ARMv8.4 AMU hardware cycle/instruction counters",
+      "k3_cleanroom": {
+        "source_path": "outputs/xring-o1-kmod-k65a-20261204/k3/k3_kos/xring_amu.ko",
+        "size_bytes": 28840,
+        "sha256": "d60db6cb6cb05a1d689e98e109944572ab019e027dc2f984137ab941c0398802",
+        "depends": [],
+        "softdep_pre": [],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64"
+      }
+    },
+    {
+      "module_name": "dsu_pmu",
+      "ko_file": "dsu_pmu.ko",
+      "wave": 0,
+      "group": "G2_SCHED_TELEMETRY",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/dsu_pmu.ko",
+      "preferred_track": "k3_cleanroom",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/dsu_pmu.ko",
+        "size_bytes": 29312,
+        "sha256": "380b9383b97ef191cba98eb7e0ecdbf7f747d99baebedbc489738f287ee96963",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "DynamIQ Shared Unit PMU telemetry",
+      "k3_cleanroom": {
+        "source_path": "outputs/xring-o1-kmod-k65a-20261204/k3/k3_kos/dsu_pmu.ko",
+        "size_bytes": 28904,
+        "sha256": "c629170c22581d35d6ed4bd1548f71bdee1f87d2e4f25a91e72557703250b11a",
+        "depends": [],
+        "softdep_pre": [],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64"
+      }
+    },
+    {
+      "module_name": "xr_nv",
+      "ko_file": "xr_nv.ko",
+      "wave": 0,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/xr_nv.ko",
+      "preferred_track": "os4_stock",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/xr_nv.ko",
+        "size_bytes": 50656,
+        "sha256": "734c087fb1adf08154e185325b88cc43dd4ef7ffb22e61535dc43abf719be796",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Stock OS4 NV storage driver; requires ro /dev/block/by-name/nvmem symlink (shared with #10B, zero conflict)",
+      "prereq_action": {
+        "type": "symlink_ro",
+        "link": "/dev/block/by-name/nvmem",
+        "target": "/dev/block/platform/soc/e1a40000.dwc_ufs/by-name/nvmem",
+        "mod10b_shared": true
+      }
+    },
+    {
+      "module_name": "gic_routing",
+      "ko_file": "gic_routing.ko",
+      "wave": 0,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/gic_routing.ko",
+      "preferred_track": "os4_stock",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/gic_routing.ko",
+        "size_bytes": 38320,
+        "sha256": "0aab13656341b6733d0d3538355801ded7fce6742134d006c492e3c7f64fee59",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "IRQ affinity & GIC distributor routing"
+    },
+    {
+      "module_name": "dynamic_readahead",
+      "ko_file": "dynamic_readahead.ko",
+      "wave": 0,
+      "group": "G4_IO_NET_COMPAT",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/dynamic_readahead.ko",
+      "preferred_track": "os4_stock",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/dynamic_readahead.ko",
+        "size_bytes": 19584,
+        "sha256": "54c539b8202ab389e5788973572e2daac389102a014b11c9067c2bf57fc2707e",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Dynamic sequential readahead governor"
+    },
+    {
+      "module_name": "flowctrl_vote",
+      "ko_file": "flowctrl_vote.ko",
+      "wave": 0,
+      "group": "G4_IO_NET_COMPAT",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/flowctrl_vote.ko",
+      "preferred_track": "os4_stock",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/flowctrl_vote.ko",
+        "size_bytes": 18640,
+        "sha256": "cf084d093e8d1e06119bc2b675d749c6138555bdc1ebee8c691fcccf8adbf2ff",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Bus QoS flow-control voter"
+    },
+    {
+      "module_name": "tango32",
+      "ko_file": "tango32.ko",
+      "wave": 0,
+      "group": "G4_IO_NET_COMPAT",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/tango32.ko",
+      "preferred_track": "os4_stock",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/tango32.ko",
+        "size_bytes": 26192,
+        "sha256": "ccb0e87e40282779be15469e24df9f2aa2c12f96be937925fe8ba4d0def772cd",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "32-bit ARM translation helper"
+    },
+    {
+      "module_name": "os_cpu_qi",
+      "ko_file": "os_cpu_qi.ko",
+      "wave": 2,
+      "group": "G2_SCHED_TELEMETRY",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/os_cpu_qi.ko",
+      "preferred_track": "os4_stock",
+      "depends": [
+        "perf_actuator",
+        "os_cpu_vip_sched"
+      ],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/os_cpu_qi.ko",
+        "size_bytes": 334872,
+        "sha256": "96be773f2763beb9950a0a6c7f05e185a1df7e214d0597b37dfeb06f14766abd",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Mandatory before xring_mpam.ko (stock dep+softdep pre:qi) and os_cpu_qs.ko"
+    },
+    {
+      "module_name": "l3_devfreq",
+      "ko_file": "l3_devfreq.ko",
+      "wave": 2,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/l3_devfreq.ko",
+      "preferred_track": "os4_stock",
+      "depends": [
+        "xr_vote_mng",
+        "atf_shmem"
+      ],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/l3_devfreq.ko",
+        "size_bytes": 29408,
+        "sha256": "1821c11245c47c828c7bf3f1b03d3479fd9ba7e2e8fdbeebba06d80641659b8b",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "L3 cache devfreq; post-load governor MUST be powersave (get_dev_status is 3-insn zero stub)",
+      "post_load_action": {
+        "sysfs_node": "/sys/class/devfreq/l3_devfreq/governor",
+        "value": "powersave",
+        "forbidden_values": [
+          "simple_ondemand",
+          "performance"
+        ]
+      }
+    },
+    {
+      "module_name": "os_cpu_qs",
+      "ko_file": "os_cpu_qs.ko",
+      "wave": 3,
+      "group": "G2_SCHED_TELEMETRY",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/os_cpu_qs.ko",
+      "preferred_track": "os4_stock",
+      "depends": [
+        "os_cpu_qi",
+        "os_cpu_vip_sched",
+        "os_cpu_plat_common"
+      ],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/os_cpu_qs.ko",
+        "size_bytes": 118280,
+        "sha256": "8faf5f05b0cf0175015b27a905ea685c3537945d240e8e245eca6953ab152645",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Xiaomi CPU QoS scheduler telemetry (depends on os_cpu_qi)"
+    },
+    {
+      "module_name": "xring_mpam",
+      "ko_file": "xring_mpam.ko",
+      "wave": 3,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/xring_mpam.ko",
+      "preferred_track": "k3_cleanroom",
+      "depends": [
+        "securelib",
+        "os_cpu_qi"
+      ],
+      "softdep_pre": [
+        "qi"
+      ],
+      "logical_pre": [
+        "os_cpu_qi"
+      ],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/xring_mpam.ko",
+        "size_bytes": 116368,
+        "sha256": "89cf9d707d52983aaa988a79fc981a123e7c0cbe87a64a3020d5d5837ee67c88",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "L3 MPAM cache partitioning; strictly wave 3 after os_cpu_qi wave 2 (3-register whitelist + cpuidle_pause_and_lock)",
+      "k3_cleanroom": {
+        "source_path": "outputs/xring-o1-kmod-k65a-20261204/k3/k3_kos/xring_mpam.ko",
+        "size_bytes": 74352,
+        "sha256": "eb9732a77a110dcfb75e59a3dab864cf402ccb19a9f29bcfe0e6ef9c22b6b320",
+        "depends": [
+          "securelib"
+        ],
+        "softdep_pre": [],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64"
+      }
+    },
+    {
+      "module_name": "l3_lp_ctrl",
+      "ko_file": "l3_lp_ctrl.ko",
+      "wave": 3,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/l3_lp_ctrl.ko",
+      "preferred_track": "k3_cleanroom",
+      "depends": [],
+      "softdep_pre": [],
+      "logical_pre": [
+        "l3_devfreq"
+      ],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/l3_lp_ctrl.ko",
+        "size_bytes": 53920,
+        "sha256": "92b47dba2509fd5782cc7d8b16919de06fc81e5a9505c1b7c47689c25ad1280c",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "L3 low-power residency controller (ordered after l3_devfreq)",
+      "k3_cleanroom": {
+        "source_path": "outputs/xring-o1-kmod-k65a-20261204/k3/k3_kos/l3_lp_ctrl.ko",
+        "size_bytes": 53776,
+        "sha256": "af9d42096c8e3e1554e5e9abbb4d7c695fe4ba27089a764b64b7a36cb4c87011",
+        "depends": [],
+        "softdep_pre": [],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64"
+      }
+    },
+    {
+      "module_name": "xring_sys_pm",
+      "ko_file": "xring_sys_pm.ko",
+      "wave": 4,
+      "group": "G1_DEEP_IDLE_PM",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/xring_sys_pm.ko",
+      "preferred_track": "k3_cleanroom",
+      "depends": [
+        "xr_timestamp",
+        "xr_pm_comm"
+      ],
+      "softdep_pre": [
+        "xr_doze"
+      ],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/xring_sys_pm.ko",
+        "size_bytes": 68072,
+        "sha256": "2e61c5f176fd1414beafbd29ee89f28bd4bda70ae3024ab64b751b358aa9dbb4",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "XRING SoC system PM coordinator (softdep pre: xr_doze W3)",
+      "k3_cleanroom": {
+        "source_path": "outputs/xring-o1-kmod-k65a-20261204/k3/k3_kos/xring_sys_pm.ko",
+        "size_bytes": 66720,
+        "sha256": "329384bef889c60d4ce8cad397b88c07e2f5c3b0e54ef84d4f820f494e233c85",
+        "depends": [
+          "xr_pm_comm",
+          "xr_timestamp"
+        ],
+        "softdep_pre": [
+          "xr_doze"
+        ],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64"
+      }
+    },
+    {
+      "module_name": "xring_avs",
+      "ko_file": "xring_avs.ko",
+      "wave": 5,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/xring_avs.ko",
+      "preferred_track": "os4_stock",
+      "depends": [
+        "dmd",
+        "xr_nv"
+      ],
+      "softdep_pre": [
+        "dmd",
+        "xr_nv"
+      ],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/xring_avs.ko",
+        "size_bytes": 18504,
+        "sha256": "4d5cab3a58129cbcb7ffb61a68b69ffc18365fd89467fa0d4fe6e92ba906a7f6",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Adaptive Voltage Scaling; MUST use stock OS4 paired with stock xr_nv.ko (never mix k65b xring_avs)"
+    },
+    {
+      "module_name": "xr_cpuidle",
+      "ko_file": "xr_cpuidle.ko",
+      "wave": 6,
+      "group": "G1_DEEP_IDLE_PM",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/xr_cpuidle.ko",
+      "preferred_track": "k3_cleanroom",
+      "depends": [
+        "sched_walt"
+      ],
+      "softdep_pre": [
+        "sched_walt"
+      ],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/xr_cpuidle.ko",
+        "size_bytes": 245568,
+        "sha256": "46d600323689f390c227440d4eb02364e9bec7e5270b173ee563727e7e4b9604",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "PSCI/WALT CPUidle deeper C-states (dep+softdep pre: sched_walt W5)",
+      "k3_cleanroom": {
+        "source_path": "outputs/xring-o1-kmod-k65a-20261204/k3/k3_kos/xr_cpuidle.ko",
+        "size_bytes": 98720,
+        "sha256": "e8ed712cd93b2d4a2099e7b5b31898949bf86429eecada4b2db90fd92342a63e",
+        "depends": [
+          "sched_walt"
+        ],
+        "softdep_pre": [
+          "sched_walt"
+        ],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64"
+      }
+    },
+    {
+      "module_name": "touch_boost",
+      "ko_file": "touch_boost.ko",
+      "wave": 7,
+      "group": "G3_L3_AVS_MPAM_TB",
+      "target_partition": "vendor_dlkm_b",
+      "target_path": "/vendor_dlkm/lib/modules/touch_boost.ko",
+      "preferred_track": "os4_stock",
+      "depends": [
+        "xr_cpuidle",
+        "sched_walt"
+      ],
+      "softdep_pre": [],
+      "logical_pre": [],
+      "os4_stock": {
+        "ota_origin": "local-byof/vendor-ota/partitions-4.0.5.0/vendor_dlkm.img",
+        "ota_member_path": "/lib/modules/touch_boost.ko",
+        "size_bytes": 48472,
+        "sha256": "50e8d4e2dadbaadeb29a1fd33e663a32a5519adbc54d1be2cf79e7fea7a716ff",
+        "vermagic": "6.18.21-android17-5-maybe-dirty-4k SMP preempt mod_unload modversions aarch64"
+      },
+      "notes": "Touch-to-CPU microsecond boost (depends on xr_cpuidle W6 + sched_walt W5; post-load dynamic touch virq)",
+      "post_load_action": {
+        "sysfs_node": "/sys/devices/platform/touch_boost/config",
+        "dynamic_irq_source": "/proc/interrupts",
+        "profiles": {
+          "mild": "1 <virq> 12000000 0x3f0",
+          "esports": "1 <virq> 40000000 0x3f0"
+        }
+      }
+    }
+  ],
+  "external_prerequisite_waves": {
+    "perf_actuator": 0,
+    "os_cpu_plat_common": 0,
+    "securelib": 0,
+    "atf_shmem": 0,
+    "os_cpu_vip_sched": 1,
+    "xr_timestamp": 1,
+    "xr_vote_mng": 1,
+    "xr_pm_comm": 2,
+    "xr_doze": 3,
+    "dmd": 4,
+    "sched_walt": 5,
+    "fbe": 5
+  },
+  "hard_blacklist_modules": [
+    "tcpc_sc660x",
+    "ex_pd_protocol",
+    "protocol_pd_manager",
+    "mca_xring_usb"
+  ],
+  "forbidden_mixed_pairs": [
+    {
+      "rule": "NEVER pair K65b xring_avs.ko with stock OS4 xr_nv.ko (ABI/symbol drift)",
+      "enforced": true
+    },
+    {
+      "rule": "NEVER replace stock mitee.ko with K-4 mitee.ko (7 live TEE consumers)",
+      "enforced": true
+    }
+  ],
+  "optional_grayscale_modules": [
+    {
+      "module_name": "xr_ufs",
+      "ko_file": "xr_ufs.ko",
+      "target_partition": "vendor_boot_b",
+      "xring_ufs_fbo_note": "OS4.0.5.0 has no standalone xring_ufs_fbo.ko; UFS FBO 2.0 is compiled directly into xr_ufs.ko (verified live on MICRON UFS 4.1).",
+      "stock_live_in_r2_vendor_boot": {
+        "size_bytes": 937440,
+        "sha256": "7e43821d8f385ece973f651856b4f420ee0211cfe670baeaa86110fa55f9be1c",
+        "fbo_status": "Live silicon verified MICRON FBO 2.0 (fbo_support=1, fbo_version=0200)"
+      },
+      "k4_cleanroom_optional": {
+        "source_path": "outputs/xring-o1-kmod-k4-20261204/k4_kos/xr_ufs.ko",
+        "size_bytes": 704952,
+        "sha256": "7092b9b8257b654b3b9735d19b620d0122d9c1581fe52cc9ecc726dc7aefb099",
+        "depends": [
+          "fbe"
+        ],
+        "vermagic": "6.18.32-4k SMP preempt mod_unload modversions aarch64",
+        "extra_features": "fastdiscard 7 sysfs + xr_ufs_fiemap CLI; independent vendor_boot_b grayscale only"
+      }
+    }
+  ],
+  "mod10b_coexistence_contract": {
+    "xr_nv_shared_wave": 0,
+    "nvmem_symlink": "/dev/block/by-name/nvmem -> /dev/block/platform/soc/e1a40000.dwc_ufs/by-name/nvmem",
+    "l3_ddr_governor": "powersave",
+    "zero_conflict_verified": true
+  },
+  "strict_load_order_16": [
+    "xring_amu",
+    "dsu_pmu",
+    "xr_nv",
+    "gic_routing",
+    "dynamic_readahead",
+    "flowctrl_vote",
+    "tango32",
+    "os_cpu_qi",
+    "l3_devfreq",
+    "os_cpu_qs",
+    "xring_mpam",
+    "l3_lp_ctrl",
+    "xring_sys_pm",
+    "xring_avs",
+    "xr_cpuidle",
+    "touch_boost"
+  ],
+  "strict_rollback_order_16": [
+    "touch_boost",
+    "xr_cpuidle",
+    "xring_avs",
+    "xring_sys_pm",
+    "l3_lp_ctrl",
+    "xring_mpam",
+    "os_cpu_qs",
+    "l3_devfreq",
+    "os_cpu_qi",
+    "tango32",
+    "flowctrl_vote",
+    "dynamic_readahead",
+    "gic_routing",
+    "xr_nv",
+    "dsu_pmu",
+    "xring_amu"
+  ]
+}

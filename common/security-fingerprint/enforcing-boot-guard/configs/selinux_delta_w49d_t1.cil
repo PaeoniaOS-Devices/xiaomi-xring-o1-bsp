@@ -1,0 +1,89 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Track A SELinux CIL Delta (selinux_delta_w49d_t1.cil)
+;; Baseline: v2.1 R5 vendor_common.cil (with all 14 unlabeled_40
+;;           dontaudit rules removed by vendor_common_remove_dontaudit_w49d.patch)
+;;
+;; Hard constraints:
+;;   - ZERO new domains/types (new_domains == 0)
+;;   - ZERO allow rules targeting unlabeled_40
+;;   - ZERO new dontaudit rules
+;;   - ZERO sqlite3_exec allow rules (strict system.cil:462 compliance)
+;;   - ZERO overlap with selinux_delta_w49c.cil
+;;   - Strict neverallow +0 (normal=379, developer=653)
+;; ============================================================================
+
+;; 1. DEF-07: AnCo Viewport Bridge (dijun_anco_container <-> samgr & render_service)
+(allow dijun_anco_container sa_render_service_40 (samgr_class (get)))
+(allow dijun_anco_container samgr_40 (binder (call transfer)))
+(allow samgr_40 dijun_anco_container (binder (call transfer)))
+(allow samgr_40 dijun_anco_container (dir (search)))
+(allow samgr_40 dijun_anco_container (file (open read)))
+(allow samgr_40 dijun_anco_container (process (getattr)))
+(allow dijun_anco_container render_service_40 (binder (call transfer)))
+(allow dijun_anco_container render_service_40 (fd (use)))
+(allow dijun_anco_container render_service_40 (unix_stream_socket (getattr getopt read setopt shutdown write)))
+(allow render_service_40 dijun_anco_container (binder (call transfer)))
+(allow render_service_40 dijun_anco_container (fd (use)))
+(allow render_service_40 dijun_anco_container (unix_stream_socket (getattr getopt read setopt shutdown write)))
+
+;; 2. DEF-06 / DEF-07 / DEF-08: AppSandbox private mount /data/vendor/dijun & .Recent mount
+(allow appspawn_40 dijun_sidecar_data_file (dir (getattr mounton search)))
+(allow nwebspawn_40 dijun_sidecar_data_file (dir (getattr mounton search)))
+(allow appspawn_40 data_user_file_40 (dir (mounton)))
+
+;; 3. DEF-08: SoundRecorder FileWatcher (inotify watch on user media dir/files)
+(allow normal_hap_40 data_user_file_40 (dir (watch)))
+(allow normal_hap_40 data_user_file_40 (file (watch)))
+(allow system_basic_hap_40 data_user_file_40 (dir (watch)))
+(allow system_basic_hap_40 data_user_file_40 (file (watch)))
+
+;; 4. VPU Hardware Decode & Media Service (Enforcing=1 real denials)
+(allow media_service_40 hdf_codec_component_manager_service_40 (hdf_devmgr_class (get)))
+(allow media_service_40 sa_aps_manager_40 (samgr_class (get)))
+(allow media_service_40 aps_manager (binder (call transfer)))
+(allow media_service_40 sa_netmanager_enhanced_service (samgr_class (get)))
+(allow media_service_40 netmanager_40 (binder (transfer)))
+
+;; 5. Userspace SAMGR Enforcing=1 Denials (418 live denials + bootanimation 3 SAs)
+(allow system_basic_hap_40 sa_memory_manager_service_40 (samgr_class (get)))
+(allow system_basic_hap_40 sa_aod_service (samgr_class (get)))
+(allow system_basic_hap_40 aod_service (binder (call transfer)))
+(allow system_basic_hap_40 sa_penglai_service (samgr_class (get)))
+
+(allow isolated_gpu_40 sa_aps_manager_40 (samgr_class (get)))
+(allow isolated_gpu_40 aps_manager (binder (call transfer)))
+(allow isolated_gpu_40 sa_gameservice_server (samgr_class (get)))
+(allow isolated_gpu_40 gameservice_server (binder (call transfer)))
+
+(allow asset_service_40 sa_time_service_40 (samgr_class (get)))
+(allow asset_service_40 time_service_40 (binder (call transfer)))
+
+(allow hidumper_service_40 sa_dfx_sys_hidumper_cpu_ability_40 (samgr_class (get)))
+
+(allow bootanimation_40 sa_aps_manager_40 (samgr_class (get)))
+(allow bootanimation_40 aps_manager (binder (call transfer)))
+(allow bootanimation_40 sa_concurrent_task_service_40 (samgr_class (get)))
+(allow bootanimation_40 concurrent_task_service_40 (binder (call transfer)))
+(allow bootanimation_40 sa_gameservice_server (samgr_class (get)))
+(allow bootanimation_40 gameservice_server (binder (call transfer)))
+
+;; 6. FINDING-W49C-LIVE-02: dijun_gnss_bridge minimal read/search path for el1/el2 RDB seeder
+;;    (Complements selinux_delta_w49c.cil data_service_el1/el2_file_40 rules with zero overlap)
+(allow dijun_gnss_bridge rootfs_40 (dir (getattr search)))
+(allow dijun_gnss_bridge rootfs_40 (lnk_file (getattr read)))
+(allow dijun_gnss_bridge proc_file_40 (dir (getattr search)))
+(allow dijun_gnss_bridge proc_file_40 (lnk_file (getattr read)))
+(allow dijun_gnss_bridge proc_file_40 (file (getattr open read)))
+(allow dijun_gnss_bridge self (dir (getattr open read search)))
+(allow dijun_gnss_bridge self (file (getattr open read)))
+(allow dijun_gnss_bridge self (lnk_file (getattr read)))
+(allow dijun_gnss_bridge tmpfs_40 (dir (getattr search)))
+(allow dijun_gnss_bridge tmpfs_40 (lnk_file (getattr read)))
+(allow dijun_gnss_bridge system_file_40 (dir (getattr search)))
+(allow dijun_gnss_bridge system_file_40 (lnk_file (getattr read)))
+(allow dijun_gnss_bridge vendor_file_40 (dir (getattr search)))
+(allow dijun_gnss_bridge vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_gnss_bridge vendor_lib_file_40 (dir (getattr open read search)))
+(allow dijun_gnss_bridge vendor_lib_file_40 (file (execute getattr map open read)))
+(allow dijun_gnss_bridge vendor_lib_file_40 (lnk_file (getattr read)))

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * xring_stage1_router.c - Upgraded v22 `init_boot_b` Stage-1 Router Core
+ * xring_stage1_router.c - Dual-slot (_a/_b) `init_boot` Stage-1 Router Core
  */
 #define _GNU_SOURCE
 #include "xring_stage1_router.h"
@@ -61,70 +61,594 @@ int stage1_prepare_early_devfs(const char *root_prefix) {
     return 0;
 }
 
-static stage1_slot_t parse_slot_in_text(const char *txt) {
-    if (!txt || !txt[0]) return STAGE1_SLOT_UNKNOWN;
-    const char *p = strstr(txt, "androidboot.slot_suffix");
-    while (p != NULL) {
-        p += strlen("androidboot.slot_suffix");
-        while (*p == ' ' || *p == '\t' || *p == '=' || *p == '"') p++;
-        if (strncmp(p, "_b", 2) == 0 &&
-            (p[2] == '\0' || p[2] == '"' || isspace((unsigned char)p[2]) || p[2] == ';')) {
-            return STAGE1_SLOT_B;
+static int is_bootconfig_val_delim(char c) {
+    return (c == '\0' || c == '\n' || c == '\r' || c == ';' ||
+            c == ',' || c == '#' || c == '}') ? 1 : 0;
+}
+
+/* Skip `#` comment to newline (exclusive of `\n`/`\r` so caller sees line break). */
+static const char *skip_hash_comment_span(const char *p, const char *end) {
+    while (p < end && *p != '\n' && *p != '\r') p++;
+    return p;
+}
+
+/* Advance past a bootconfig statement (`;`, `\n`, `\r`, `#`, end) respecting quotes.
+ * Per Linux `lib/bootconfig.c:559` & `lib/cmdline.c`, quotes have NO `\` escaping. */
+static const char *skip_bc_statement_span(const char *p, const char *end) {
+    char qch = 0;
+    while (p < end) {
+        if (qch != 0) {
+            if (*p == '\n' || *p == '\r') {
+                return p;
+            }
+            if (*p == qch) {
+                qch = 0;
+            }
+            p++;
+            continue;
         }
-        if (strncmp(p, "_a", 2) == 0 &&
-            (p[2] == '\0' || p[2] == '"' || isspace((unsigned char)p[2]) || p[2] == ';')) {
-            return STAGE1_SLOT_A;
+        if (*p == '"' || *p == '\'') {
+            qch = *p++;
+            continue;
         }
-        p = strstr(p, "androidboot.slot_suffix");
+        if (*p == ';' || *p == '\n' || *p == '\r') {
+            return p + 1;
+        }
+        if (*p == '#') {
+            return skip_hash_comment_span(p, end);
+        }
+        p++;
     }
-    return STAGE1_SLOT_UNKNOWN;
+    return p;
+}
+
+/* Advance past one whitespace/semicolon-delimited cmdline token or value,
+ * respecting quotes without `\` escaping (matches Linux `lib/cmdline.c` `next_arg()`). */
+static const char *skip_cmdline_value_span(const char *p, const char *end) {
+    char qch = 0;
+    while (p < end) {
+        if (qch != 0) {
+            if (*p == '\n' || *p == '\r') {
+                return p;
+            }
+            if (*p == qch) {
+                qch = 0;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            qch = *p++;
+            continue;
+        }
+        if (isspace((unsigned char)*p) || *p == ';') {
+            break;
+        }
+        p++;
+    }
+    return p;
+}
+
+static size_t truncated_bootconfig_safe_len(const char *bc) {
+    if (!bc || !bc[0]) return 0U;
+    const char *last_nl = strrchr(bc, '\n');
+    const char *last_cr = strrchr(bc, '\r');
+    const char *last_eol = last_nl;
+    if (last_cr != NULL && (last_eol == NULL || last_cr > last_eol)) {
+        last_eol = last_cr;
+    }
+    return (last_eol != NULL) ? (size_t)(last_eol - bc + 1) : 0U;
+}
+
+static void parse_slot_in_text_span(const char *txt,
+                                    size_t len,
+                                    int is_bootconfig,
+                                    int *out_seen_a,
+                                    int *out_seen_b,
+                                    int *out_invalid) {
+    if (out_seen_a) *out_seen_a = 0;
+    if (out_seen_b) *out_seen_b = 0;
+    if (out_invalid) *out_invalid = 0;
+    if (!txt || len == 0U) return;
+    const char *key = "androidboot.slot_suffix";
+    const size_t klen = strlen(key);
+    int seen_a = 0, seen_b = 0, seen_inv = 0;
+
+    const char *p = txt;
+    const char *end = txt + len;
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (p >= end) break;
+        if (is_bootconfig && *p == '#') {
+            p = skip_hash_comment_span(p, end);
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            p = is_bootconfig ? skip_bc_statement_span(p, end)
+                              : skip_cmdline_value_span(p, end);
+            continue;
+        }
+
+        const char *tok_start = p;
+        while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != ';' &&
+               *p != '"' && *p != '\'' && !(is_bootconfig && *p == '#')) {
+            p++;
+        }
+        size_t tok_len = (size_t)(p - tok_start);
+        const char *q = p;
+        if (is_bootconfig) {
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+        }
+        if (q >= end || *q != '=') {
+            p = is_bootconfig ? skip_bc_statement_span(p, end)
+                              : skip_cmdline_value_span(p, end);
+            continue;
+        }
+        q++;
+        if (is_bootconfig) {
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+        }
+
+        if (tok_len == klen && memcmp(tok_start, key, klen) == 0) {
+            const char *v = q;
+            char quote_ch = 0;
+            if (v < end && (*v == '"' || *v == '\'')) {
+                quote_ch = *v++;
+            }
+            stage1_slot_t cur = STAGE1_SLOT_UNKNOWN;
+            int valid_end = 0;
+            if ((size_t)(end - v) >= 2U && v[0] == '_' && (v[1] == 'a' || v[1] == 'b')) {
+                const char *after = v + 2;
+                if (quote_ch != 0) {
+                    if (after < end && *after == quote_ch) {
+                        after++;
+                        if (is_bootconfig) {
+                            while (after < end && (*after == ' ' || *after == '\t')) after++;
+                            valid_end = (after == end || *after == '\n' || *after == '\r' ||
+                                         *after == ';' || *after == '#' || *after == '}');
+                        } else {
+                            valid_end = (after == end || isspace((unsigned char)*after) ||
+                                         *after == ';');
+                        }
+                    }
+                } else {
+                    if (is_bootconfig) {
+                        while (after < end && (*after == ' ' || *after == '\t')) after++;
+                        valid_end = (after == end || *after == '\n' || *after == '\r' ||
+                                     *after == ';' || *after == '#' || *after == '}');
+                    } else {
+                        valid_end = (after == end || isspace((unsigned char)*after) ||
+                                     *after == ';');
+                    }
+                }
+                if (valid_end) {
+                    cur = (v[1] == 'a') ? STAGE1_SLOT_A : STAGE1_SLOT_B;
+                }
+            }
+            if (cur == STAGE1_SLOT_A) {
+                seen_a = 1;
+            } else if (cur == STAGE1_SLOT_B) {
+                seen_b = 1;
+            } else {
+                seen_inv = 1;
+            }
+        }
+        p = is_bootconfig ? skip_bc_statement_span(q, end) : skip_cmdline_value_span(q, end);
+    }
+    if (out_seen_a) *out_seen_a = seen_a;
+    if (out_seen_b) *out_seen_b = seen_b;
+    if (out_invalid) *out_invalid = seen_inv;
+}
+
+static stage1_slot_t resolve_slot_suffix_span(const char *cmdline,
+                                              size_t cmdline_len,
+                                              const char *bootconfig,
+                                              size_t bootconfig_len,
+                                              char out_suffix[4],
+                                              int *out_fallback_warn) {
+    if (out_fallback_warn) *out_fallback_warn = 0;
+    if (out_suffix) {
+        out_suffix[0] = '_';
+        out_suffix[1] = 'b';
+        out_suffix[2] = '\0';
+        out_suffix[3] = '\0';
+    }
+
+    int cmd_a = 0, cmd_b = 0, cmd_inv = 0;
+    int bc_a = 0, bc_b = 0, bc_inv = 0;
+    parse_slot_in_text_span(cmdline, cmdline_len, 0, &cmd_a, &cmd_b, &cmd_inv);
+    parse_slot_in_text_span(bootconfig, bootconfig_len, 1, &bc_a, &bc_b, &bc_inv);
+
+    int any_a = (cmd_a || bc_a) ? 1 : 0;
+    int any_b = (cmd_b || bc_b) ? 1 : 0;
+    int any_inv = (cmd_inv || bc_inv) ? 1 : 0;
+
+    /* Explicit split-brain between two valid opposite slots (intra-source or cross-source,
+     * even if an additional malformed slot token is also present) always fails closed. */
+    if (any_a && any_b) {
+        if (out_fallback_warn) *out_fallback_warn = 1;
+        return STAGE1_SLOT_UNKNOWN;
+    }
+    if (!any_inv && (any_a || any_b)) {
+        stage1_slot_t valid = any_a ? STAGE1_SLOT_A : STAGE1_SLOT_B;
+        if (out_suffix) {
+            out_suffix[0] = '_';
+            out_suffix[1] = any_a ? 'a' : 'b';
+            out_suffix[2] = '\0';
+            out_suffix[3] = '\0';
+        }
+        return valid;
+    }
+    /* Missing or illegal slot_suffix: safe fallback to "_b" with warning */
+    if (out_fallback_warn) *out_fallback_warn = 1;
+    return STAGE1_SLOT_B;
 }
 
 stage1_slot_t stage1_detect_active_slot(const char *cmdline, const char *bootconfig) {
-    stage1_slot_t s_cmd = parse_slot_in_text(cmdline);
-    stage1_slot_t s_bc  = parse_slot_in_text(bootconfig);
-    if (s_cmd != STAGE1_SLOT_UNKNOWN && s_bc != STAGE1_SLOT_UNKNOWN && s_cmd != s_bc) {
+    int cmd_a = 0, cmd_b = 0, cmd_inv = 0;
+    int bc_a = 0, bc_b = 0, bc_inv = 0;
+    parse_slot_in_text_span(cmdline, cmdline ? strlen(cmdline) : 0U, 0, &cmd_a, &cmd_b, &cmd_inv);
+    parse_slot_in_text_span(bootconfig, bootconfig ? strlen(bootconfig) : 0U, 1, &bc_a, &bc_b, &bc_inv);
+    int any_a = (cmd_a || bc_a) ? 1 : 0;
+    int any_b = (cmd_b || bc_b) ? 1 : 0;
+    if (cmd_inv || bc_inv || (any_a && any_b)) {
         return STAGE1_SLOT_UNKNOWN;
     }
-    if (s_cmd != STAGE1_SLOT_UNKNOWN) return s_cmd;
-    if (s_bc  != STAGE1_SLOT_UNKNOWN) return s_bc;
+    if (any_a) return STAGE1_SLOT_A;
+    if (any_b) return STAGE1_SLOT_B;
     return STAGE1_SLOT_UNKNOWN;
 }
 
-static int boot_text_requests_recovery(const char *txt) {
-    if (!txt || !txt[0]) return 0;
-    if (strstr(txt, "bootmode=recovery") != NULL ||
-        strstr(txt, "androidboot.mode=recovery") != NULL) {
-        return 1;
+stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline,
+                                         const char *bootconfig,
+                                         char out_suffix[4],
+                                         int *out_fallback_warn) {
+    return resolve_slot_suffix_span(cmdline, cmdline ? strlen(cmdline) : 0U,
+                                    bootconfig, bootconfig ? strlen(bootconfig) : 0U,
+                                    out_suffix, out_fallback_warn);
+}
+
+int stage1_format_slot_partition(const char *base_name,
+                                 const char *slot_suffix,
+                                 char *out_buf,
+                                 size_t out_cap) {
+    if (!base_name || !base_name[0] || !slot_suffix || !out_buf || out_cap == 0U) {
+        return -1;
     }
-    const char *fnb = strstr(txt, "androidboot.force_normal_boot");
-    if (fnb != NULL) {
-        fnb += strlen("androidboot.force_normal_boot");
-        while (*fnb == ' ' || *fnb == '\t' || *fnb == '=' || *fnb == '"') fnb++;
-        if (*fnb == '0') return 1;
+    if (strcmp(slot_suffix, "_a") != 0 && strcmp(slot_suffix, "_b") != 0) {
+        return -2;
+    }
+    size_t blen = strlen(base_name);
+    if (blen > 48U) return -3;
+    for (size_t i = 0; i < blen; ++i) {
+        unsigned char c = (unsigned char)base_name[i];
+        if (!(isalnum(c) || c == '_' || c == '-')) {
+            return -4;
+        }
+    }
+    int n = snprintf(out_buf, out_cap, "%s%s", base_name, slot_suffix);
+    if (n <= 0 || (size_t)n >= out_cap) {
+        out_buf[0] = '\0';
+        return -5;
     }
     return 0;
 }
 
-int stage1_decide_route_v22(const char *misc_path,
-                            int volup_pressed,
-                            const char *cmdline,
-                            const char *bootconfig,
-                            stage1_route_plan_t *out_plan) {
+/* Match exact key=value token in cmdline (`is_bootconfig=0`) or `/proc/bootconfig`
+ * (`is_bootconfig=1`).
+ *   - Aligns strictly with Linux `lib/bootconfig.c:559,586`, `fs/proc/bootconfig.c:67`,
+ *     and `lib/cmdline.c`: skips `#` comments and horizontal whitespace around `=`
+ *     ONLY in bootconfig mode, uses NO `\` escaping inside quotes, requires valid
+ *     delimiter after closing quote (rejecting `"recovery" "NA"` & `"recovery" garbage`
+ *     in bootconfig), strictly matches ONLY the 1st element of a comma-separated list,
+ *     and applies last-wins semantics when the same key is assigned multiple times. */
+static int match_boot_kv_token_span(const char *txt, size_t len, const char *key,
+                                    const char *val, int is_bootconfig) {
+    if (!txt || len == 0U || !key || !key[0] || !val || !val[0]) return 0;
+    size_t klen = strlen(key);
+    size_t vlen = strlen(val);
+    int matched = 0;
+
+    const char *p = txt;
+    const char *end = txt + len;
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (p >= end) break;
+        if (is_bootconfig && *p == '#') {
+            p = skip_hash_comment_span(p, end);
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            p = is_bootconfig ? skip_bc_statement_span(p, end)
+                              : skip_cmdline_value_span(p, end);
+            continue;
+        }
+
+        const char *tok_start = p;
+        while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != ';' &&
+               *p != '"' && *p != '\'' && !(is_bootconfig && *p == '#')) {
+            p++;
+        }
+        size_t tok_len = (size_t)(p - tok_start);
+        const char *q = p;
+        if (is_bootconfig) {
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+        }
+        if (q >= end || *q != '=') {
+            p = is_bootconfig ? skip_bc_statement_span(p, end)
+                              : skip_cmdline_value_span(p, end);
+            continue;
+        }
+        q++;
+        if (is_bootconfig) {
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+        }
+
+        if (tok_len == klen && memcmp(tok_start, key, klen) == 0) {
+            int hit = 0;
+            const char *v = q;
+            char qch = 0;
+            if (v < end && (*v == '"' || *v == '\'')) {
+                qch = *v++;
+            }
+            if ((size_t)(end - v) >= vlen && memcmp(v, val, vlen) == 0) {
+                const char *after = v + vlen;
+                if (qch != 0) {
+                    if (after < end && *after == qch) {
+                        after++;
+                        if (is_bootconfig) {
+                            while (after < end && (*after == ' ' || *after == '\t')) after++;
+                            if (after == end || is_bootconfig_val_delim(*after)) {
+                                hit = 1;
+                            }
+                        } else {
+                            if (after == end || *after == '\n' || *after == '\r' ||
+                                *after == ';' || *after == ',') {
+                                hit = 1;
+                            } else if (*after == ' ' || *after == '\t') {
+                                while (after < end && (*after == ' ' || *after == '\t')) after++;
+                                if (after == end || (*after != '"' && *after != '\'')) {
+                                    hit = 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (is_bootconfig) {
+                        while (after < end && (*after == ' ' || *after == '\t')) after++;
+                        if (after == end || is_bootconfig_val_delim(*after)) {
+                            hit = 1;
+                        }
+                    } else if (after == end || isspace((unsigned char)*after) ||
+                               *after == ';' || *after == ',') {
+                        hit = 1;
+                    }
+                }
+            }
+            matched = hit;
+        }
+        p = is_bootconfig ? skip_bc_statement_span(q, end) : skip_cmdline_value_span(q, end);
+    }
+    return matched;
+}
+
+static int match_boot_kv_token_ex(const char *txt, const char *key, const char *val,
+                                  int is_bootconfig) {
+    return match_boot_kv_token_span(txt, txt ? strlen(txt) : 0U, key, val, is_bootconfig);
+}
+
+static int bootconfig_is_valid(const char *bc) {
+    if (!bc || !bc[0]) return 0;
+    const char *p = bc;
+    const char *end = bc + strlen(bc);
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (p >= end) break;
+        if (*p == '#') {
+            p = skip_hash_comment_span(p, end);
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            p = skip_bc_statement_span(p, end);
+            continue;
+        }
+        const char *tok_start = p;
+        while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != ';' &&
+               *p != '#' && *p != '"' && *p != '\'') {
+            p++;
+        }
+        size_t tok_len = (size_t)(p - tok_start);
+        const char *q = p;
+        while (q < end && (*q == ' ' || *q == '\t')) q++;
+        if (q < end && *q == '=' && tok_len > 12U && memcmp(tok_start, "androidboot.", 12U) == 0 &&
+            (isalnum((unsigned char)tok_start[12]) || tok_start[12] == '_')) {
+            int ok = 1;
+            for (size_t i = 12U; i < tok_len; ++i) {
+                unsigned char c = (unsigned char)tok_start[i];
+                if (!(isalnum(c) || c == '_' || c == '.' || c == '-')) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) return 1;
+        }
+        p = skip_bc_statement_span(p, end);
+    }
+    return 0;
+}
+
+static int boot_text_requests_explicit_recovery_ex(const char *txt, int is_bootconfig) {
+    if (!txt || !txt[0]) return 0;
+    if (match_boot_kv_token_ex(txt, "androidboot.bootreason", "recovery", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "bootreason", "recovery", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "androidboot.mode", "recovery", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "bootmode", "recovery", is_bootconfig)) {
+        return 1;
+    }
+    return 0;
+}
+
+int stage1_boot_text_requests_explicit_recovery(const char *txt) {
+    return boot_text_requests_explicit_recovery_ex(txt, 0);
+}
+
+static int boot_text_mtdoops_recovery_ex(const char *txt, int is_bootconfig) {
+    if (!txt || !txt[0]) return 0;
+    return match_boot_kv_token_ex(txt, "mtdoops.bootmode", "recovery", is_bootconfig);
+}
+
+static int boot_text_force_normal_boot_one_ex(const char *txt, int is_bootconfig) {
+    if (!txt || !txt[0]) return 0;
+    return match_boot_kv_token_ex(txt, "androidboot.force_normal_boot", "1", is_bootconfig);
+}
+
+int stage1_boot_text_has_force_normal_boot_one(const char *txt) {
+    return boot_text_force_normal_boot_one_ex(txt, 0);
+}
+
+static int boot_text_force_normal_boot_zero_ex(const char *txt, int is_bootconfig) {
+    if (!txt || !txt[0]) return 0;
+    return match_boot_kv_token_ex(txt, "androidboot.force_normal_boot", "0", is_bootconfig);
+}
+
+static int boot_text_requests_charger_ex(const char *txt, int is_bootconfig) {
+    if (!txt || !txt[0]) return 0;
+    if (match_boot_kv_token_ex(txt, "androidboot.mode", "charger", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "bootmode", "charger", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "androidboot.mode", "offmode_charging", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "bootmode", "offmode_charging", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "androidboot.bootreason", "usb_chg", is_bootconfig) ||
+        match_boot_kv_token_ex(txt, "bootreason", "usb_chg", is_bootconfig)) {
+        return 1;
+    }
+    return 0;
+}
+
+int stage1_boot_text_requests_charger(const char *txt) {
+    return boot_text_requests_charger_ex(txt, 0);
+}
+
+int stage1_read_proc_text(const char *path,
+                          char *out,
+                          size_t cap,
+                          size_t *out_len,
+                          int *out_truncated) {
+    if (out_len) *out_len = 0U;
+    if (out_truncated) *out_truncated = 0;
+    if (!path || !out || cap == 0U) {
+        errno = EINVAL;
+        return -1;
+    }
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    size_t got = 0U;
+    int truncated = 0;
+    while (got < cap - 1U) {
+        ssize_t n = read(fd, out + got, cap - 1U - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            out[0] = '\0';
+            errno = e;
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    if (got == cap - 1U) {
+        char extra = 0;
+        for (;;) {
+            ssize_t r = read(fd, &extra, 1U);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) {
+                int e = errno;
+                close(fd);
+                out[0] = '\0';
+                errno = e;
+                return -1;
+            }
+            if (r > 0) truncated = 1;
+            break;
+        }
+    }
+    close(fd);
+    out[got] = '\0';
+    if (out_len) *out_len = got;
+    if (out_truncated) *out_truncated = truncated;
+    return 0;
+}
+
+void stage1_trim_truncated_bootconfig(char *bootconfig) {
+    if (!bootconfig || !bootconfig[0]) return;
+    size_t keep = truncated_bootconfig_safe_len(bootconfig);
+    bootconfig[keep] = '\0';
+}
+
+int stage1_decide_route_full(const char *misc_path,
+                             int volup_pressed,
+                             const char *cmdline,
+                             const char *bootconfig,
+                             int has_recovery_binary,
+                             int bootconfig_truncated,
+                             stage1_route_plan_t *out_plan) {
     if (!out_plan) return -1;
     memset(out_plan, 0, sizeof(*out_plan));
-    out_plan->active_slot = stage1_detect_active_slot(cmdline, bootconfig);
+
+    /* Collect full cmdline + bootconfig signal state before unified arbitration.
+     * When /proc/bootconfig is truncated (>36 KiB), fail closed:
+     *   - defensively bound bootconfig scanning to the last complete line (`\n`/`\r`)
+     *     even if the caller did not pre-trim, so half-cut trailing tokens can never
+     *     poison slot resolution or `force_normal_boot`;
+     *   - never infer missing force_normal_boot="1" or trust pre-cut bootconfig
+     *     charger/recovery flags where trailing last-wins overrides may have been cut off. */
+    int bc_trunc = bootconfig_truncated ? 1 : 0;
+    size_t cl_len = cmdline ? strlen(cmdline) : 0U;
+    size_t bc_len = 0U;
+    if (bootconfig && bootconfig[0]) {
+        bc_len = bc_trunc ? truncated_bootconfig_safe_len(bootconfig) : strlen(bootconfig);
+    }
+
+    out_plan->active_slot = resolve_slot_suffix_span(cmdline, cl_len,
+                                                     bootconfig, bc_len,
+                                                     out_plan->slot_suffix,
+                                                     &out_plan->slot_fallback_warn);
+
+    stage1_boot_signals_t sig;
+    memset(&sig, 0, sizeof(sig));
+    sig.bootconfig_truncated = bc_trunc;
+    sig.bootconfig_valid = bc_trunc ? 0 : bootconfig_is_valid(bootconfig);
+    sig.has_recovery_binary = has_recovery_binary ? 1 : 0;
+    sig.has_force_normal_boot_one =
+        (match_boot_kv_token_span(cmdline, cl_len, "androidboot.force_normal_boot", "1", 0) ||
+         match_boot_kv_token_span(bootconfig, bc_len, "androidboot.force_normal_boot", "1", 1)) ? 1 : 0;
+    sig.has_force_normal_boot_zero =
+        (boot_text_force_normal_boot_zero_ex(cmdline, 0) ||
+         (!bc_trunc && boot_text_force_normal_boot_zero_ex(bootconfig, 1))) ? 1 : 0;
+    sig.explicit_charger =
+        (boot_text_requests_charger_ex(cmdline, 0) ||
+         (!bc_trunc && boot_text_requests_charger_ex(bootconfig, 1))) ? 1 : 0;
+    sig.explicit_recovery =
+        (boot_text_requests_explicit_recovery_ex(cmdline, 0) ||
+         (!bc_trunc && boot_text_requests_explicit_recovery_ex(bootconfig, 1))) ? 1 : 0;
+    sig.mtdoops_recovery =
+        (boot_text_mtdoops_recovery_ex(cmdline, 0) ||
+         (!bc_trunc && boot_text_mtdoops_recovery_ex(bootconfig, 1))) ? 1 : 0;
+    sig.implicit_recovery =
+        (!bc_trunc && !sig.has_force_normal_boot_one && !sig.explicit_charger &&
+         (sig.has_force_normal_boot_zero ||
+          (sig.bootconfig_valid && sig.has_recovery_binary))) ? 1 : 0;
+    out_plan->signals = sig;
 
     if (out_plan->active_slot == STAGE1_SLOT_UNKNOWN) {
         out_plan->route = STAGE1_ROUTE_FAIL_CLOSED_HOLD;
-        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_unknown_fail_closed");
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_conflict_fail_closed");
         return 0;
     }
-    if (out_plan->active_slot == STAGE1_SLOT_A) {
-        out_plan->route = STAGE1_ROUTE_STOCK_A_PASSTHROUGH;
-        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_a_non_destructive");
-        return 0;
-    }
+    (void)stage1_format_slot_partition("recovery", out_plan->slot_suffix,
+                                       out_plan->recovery_part, sizeof(out_plan->recovery_part));
 
     /* Priority 1: misc + 0x1000 `DJBC` one-shot command block */
     if (misc_path && misc_path[0]) {
@@ -194,16 +718,65 @@ int stage1_decide_route_v22(const char *misc_path,
         return 0;
     }
 
-    /* Priority 4: Bootloader `bootmode=recovery` / `force_normal_boot=0` */
-    if (boot_text_requests_recovery(cmdline) || boot_text_requests_recovery(bootconfig)) {
+    /* Priority 4: Explicit offline charger mode (`androidboot.mode=charger|offmode_charging`,
+     * `androidboot.bootreason="usb_chg"`). Strictly precedes recovery so off-mode charging
+     * omitting `force_normal_boot="1"` or carrying `mtdoops.bootmode=recovery` is NEVER
+     * hijacked into interactive Recovery UI. */
+    if (sig.explicit_charger) {
+        out_plan->route = STAGE1_ROUTE_CHARGER_UI;
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "bootconfig_charger_mode");
+        return 0;
+    }
+
+    /* Priority 5: Explicit bootloader recovery flag (`androidboot.bootreason="recovery"`,
+     * `androidboot.mode="recovery"`, `bootmode=recovery`) */
+    if (sig.explicit_recovery) {
         out_plan->route = STAGE1_ROUTE_RECOVERY_UI;
         snprintf(out_plan->reason, sizeof(out_plan->reason), "bootconfig_recovery_mode");
+        return 0;
+    }
+
+    /* Priority 6: `mtdoops.bootmode=recovery` (strictly suppressed whenever
+     * `androidboot.force_normal_boot = "1"` is present or bootconfig is truncated) */
+    if (sig.mtdoops_recovery && !sig.has_force_normal_boot_one && !sig.bootconfig_truncated) {
+        out_plan->route = STAGE1_ROUTE_RECOVERY_UI;
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "cmdline_mtdoops_recovery_mode");
+        return 0;
+    }
+
+    /* Priority 7: Implicit recovery (`force_normal_boot="0"` or XRING O1 77-node
+     * bootconfig omitting `force_normal_boot="1"` with `/sbin/dijun-recovery` present;
+     * strictly suppressed whenever `androidboot.force_normal_boot = "1"` is present
+     * or bootconfig is truncated) */
+    if (sig.implicit_recovery) {
+        out_plan->route = STAGE1_ROUTE_RECOVERY_UI;
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "bootconfig_implicit_recovery");
         return 0;
     }
 
     out_plan->route = STAGE1_ROUTE_HMOS_MAIN;
     snprintf(out_plan->reason, sizeof(out_plan->reason), "normal_hmos_main");
     return 0;
+}
+
+int stage1_decide_route_ex(const char *misc_path,
+                           int volup_pressed,
+                           const char *cmdline,
+                           const char *bootconfig,
+                           int has_recovery_binary,
+                           stage1_route_plan_t *out_plan) {
+    return stage1_decide_route_full(misc_path, volup_pressed, cmdline, bootconfig,
+                                    has_recovery_binary, 0, out_plan);
+}
+
+int stage1_decide_route_v22(const char *misc_path,
+                            int volup_pressed,
+                            const char *cmdline,
+                            const char *bootconfig,
+                            stage1_route_plan_t *out_plan) {
+    int has_rec_bin = (access("/sbin/dijun-recovery", X_OK) == 0) ? 1 : 0;
+    return stage1_decide_route_ex(misc_path, volup_pressed, cmdline, bootconfig,
+                                  has_rec_bin, out_plan);
 }
 
 static uint32_t parse_hex8(const char s[8], int *ok) {
@@ -344,7 +917,7 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
     if (!recovery_img_path || !dest_root_dir) return -1;
     int fd = open(recovery_img_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        s1_set_err(err_buf, err_cap, "cannot open recovery_b image");
+        s1_set_err(err_buf, err_cap, "cannot open recovery image");
         return -2;
     }
 
@@ -384,7 +957,7 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
     close(fd);
     if (got != ramdisk_sz) {
         free(comp);
-        s1_set_err(err_buf, err_cap, "short read on recovery_b ramdisk");
+        s1_set_err(err_buf, err_cap, "short read on recovery ramdisk");
         return -6;
     }
 
@@ -432,7 +1005,8 @@ int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
     if (io_plan->route != STAGE1_ROUTE_RECOVERY_UI &&
         io_plan->route != STAGE1_ROUTE_RECOVERY_AUTO_OTA &&
         io_plan->route != STAGE1_ROUTE_FASTBOOTD &&
-        io_plan->route != STAGE1_ROUTE_RECOVERY_WIPE_DATA) {
+        io_plan->route != STAGE1_ROUTE_RECOVERY_WIPE_DATA &&
+        io_plan->route != STAGE1_ROUTE_CHARGER_UI) {
         return 0;
     }
 
@@ -460,6 +1034,8 @@ int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
             snprintf(mline, sizeof(mline), "wipe_data\n");
         } else if (io_plan->route == STAGE1_ROUTE_RECOVERY_AUTO_OTA) {
             snprintf(mline, sizeof(mline), "auto_ota:%s\n", io_plan->ota_pkg_path);
+        } else if (io_plan->route == STAGE1_ROUTE_CHARGER_UI) {
+            snprintf(mline, sizeof(mline), "charger\n");
         } else {
             snprintf(mline, sizeof(mline), "ui\n");
         }

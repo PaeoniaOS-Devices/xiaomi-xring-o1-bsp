@@ -468,6 +468,40 @@ int main()
 		}
 	}
 
+	/* 5b. #04.2 / #04.5: VIDEO_ENCODER|HW_RENDER|HW_COMPOSER under AFBC override forces LINEAR + single 4K DMTA tail */
+	{
+		constexpr uint64_t kUsageHwRender = (1ULL << 8);
+		constexpr uint64_t kUsageHwComp   = (1ULL << 10);
+		constexpr uint64_t kUsageProt     = (1ULL << 11);
+		constexpr uint64_t kUsageVideoEnc = (1ULL << 14);
+		dijun_buffer_set_afbc_override_for_test(1);
+		AllocInfo info{1920u, 1080u, kUsageMemDma | kUsageHwRender | kUsageHwComp | kUsageVideoEnc, 12u, 0u};
+		BufferHandle *bh = nullptr;
+		check(vdi->AllocMem(info, bh) == 0 && bh != nullptr,
+		      "DMTA suite: VIDEO_ENCODER|HW_RENDER|HW_COMPOSER AllocMem ok");
+		if (bh != nullptr) {
+			uint64_t mod = 0ULL;
+			if (bh->reserveInts >= 3u && static_cast<uint32_t>(bh->reserve[bh->reserveFds]) == 0x444A4D44u) {
+				mod = static_cast<uint64_t>(static_cast<uint32_t>(bh->reserve[bh->reserveFds + 1u])) |
+				      (static_cast<uint64_t>(static_cast<uint32_t>(bh->reserve[bh->reserveFds + 2u])) << 32u);
+			}
+			check(mod == 0ULL, "DMTA suite: VIDEO_ENCODER|HW_RENDER|HW_COMPOSER modifier == 0x0");
+			const uint64_t expectLinSz = static_cast<uint64_t>(bh->stride) * 1080ULL + 4096ULL;
+			check(static_cast<uint64_t>(bh->size) == ((expectLinSz + 4095ULL) & ~4095ULL),
+			      "DMTA suite: linear VIDEO_ENCODER has single 4K DMTA tail page (no dummy AFBC page)");
+			const std::vector<uint8_t> tag = {0x01u, 0x00u, 0x00u, 0x00u};
+			std::vector<uint8_t> got;
+			check(vdi->SetMetadata(*bh, 6u, tag) == 0 && vdi->GetMetadata(*bh, 6u, got) == 0 && got == tag,
+			      "DMTA suite: VIDEO_ENCODER metadata round-trip intact");
+			vdi->FreeMem(*bh);
+		}
+		BufferHandle *bhProt = nullptr;
+		check(vdi->AllocMem({1920u, 1080u, kUsageMemDma | kUsageVideoEnc | kUsageProt, 12u, 0u}, bhProt) == -5 &&
+		      bhProt == nullptr,
+		      "DMTA suite: USE_PROTECTED | USE_VIDEO_ENCODER Fail-Closed (-5)");
+		dijun_buffer_set_afbc_override_for_test(-1);
+	}
+
 	/* 6. 8-thread TSan concurrency & strict zero FD leak */
 	{
 		pthread_t th[8];

@@ -11,6 +11,7 @@ Invoke with: PYTHONDONTWRITEBYTECODE=1 python3 -B tools/build_and_verify_w44_dpu
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -23,9 +24,19 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+def _find_uniohos_ws_root(start: Path) -> Path:
+    env_ws = os.environ.get("UNIOHOS_WORKSPACE")
+    if env_ws:
+        return Path(env_ws).resolve()
+    for p in (start, *start.parents):
+        if (p / "AGENTS.md").is_file() and (p / "outputs").is_dir():
+            return p
+    return start.parents[1].parent
+
+
 HOME_DIR = Path.home()
 PKG_ROOT = Path(__file__).resolve().parent.parent
-UNIOHOS_WS = Path(os.environ.get("UNIOHOS_WORKSPACE", str(PKG_ROOT.parents[1].parent)))
+UNIOHOS_WS = _find_uniohos_ws_root(PKG_ROOT)
 HBASE = UNIOHOS_WS / "local-build"
 SRC_ROOT = PKG_ROOT / "src"
 COMP_SRC = SRC_ROOT / "composer_vdi"
@@ -55,7 +66,7 @@ DONOR_LIB64 = HOME_DIR / "local-byof/sysroot/lib64"
 COMPOSER_UPSTREAM_TOOLS = HBASE / "display-vdi-ref/composer_vdi/tools"
 COMPOSER_LOADER = DONOR_SYSROOT / "libdisplay_composer_service_1.5.z.so"
 
-D1P_BUILD_TAG = "w49b-t1-aod-gfx-comp-20261129"
+D1P_BUILD_TAG = "w49h-bootanim-splash-wake-20261130"
 
 FORBIDDEN_NEEDED = {
     "liblog.so", "libcutils.so", "libc.so.6", "libdl.so.2", "libpthread.so.0",
@@ -290,10 +301,15 @@ def build_composer_round(work_root: Path, rname: str, src_id: str) -> tuple[Path
     o_aod = objs_dir / "dijun_aod_renderer.o"
     o_sys = objs_dir / "dijun_sys.o"
     o_ent = objs_dir / "dijun_vdi_entry.o"
-    subprocess.run([str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)], env=env, check=True)
-    subprocess.run([str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)], env=env, check=True)
-    subprocess.run([str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_sys.c"), "-o", str(o_sys)], env=env, check=True)
-    subprocess.run([str(LLVM_CLANGXX), *cxxflags, "-c", str(COMP_SRC / "dijun_vdi_entry.cpp"), "-o", str(o_ent)], env=env, check=True)
+    compile_cmds = [
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_sys.c"), "-o", str(o_sys)],
+        [str(LLVM_CLANGXX), *cxxflags, "-c", str(COMP_SRC / "dijun_vdi_entry.cpp"), "-o", str(o_ent)],
+    ]
+    with ThreadPoolExecutor(max_workers=min(len(compile_cmds), os.cpu_count() or 4)) as ex:
+        for fut in [ex.submit(subprocess.run, cmd, env=env, check=True) for cmd in compile_cmds]:
+            fut.result()
 
     out_so = out_dir / "libdisplay_composer_vdi_impl.z.so"
     subprocess.run([
@@ -369,10 +385,15 @@ def run_composer_host_suite(work_root: Path, mode: str, san_flags: list[str], te
         "-I", str(COMP_SRC), "-I", str(TEST_DIR),
     ]
     o_drm, o_aod, o_mock, o_ent = hdir / "drm.o", hdir / "aod.o", hdir / "mock.o", hdir / "ent.o"
-    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)], check=True)
-    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)], check=True)
-    subprocess.run([c_host, *cflags, "-c", str(TEST_DIR / "mock_drm.c"), "-o", str(o_mock)], check=True)
-    subprocess.run([cxx_host, *cxxflags, "-c", str(COMP_SRC / "dijun_vdi_entry.cpp"), "-o", str(o_ent)], check=True)
+    base_cmds = [
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)],
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)],
+        [c_host, *cflags, "-c", str(TEST_DIR / "mock_drm.c"), "-o", str(o_mock)],
+        [cxx_host, *cxxflags, "-c", str(COMP_SRC / "dijun_vdi_entry.cpp"), "-o", str(o_ent)],
+    ]
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as ex:
+        for fut in [ex.submit(subprocess.run, cmd, check=True) for cmd in base_cmds]:
+            fut.result()
 
     results: dict[str, str] = {}
     env = os.environ.copy()
@@ -382,7 +403,7 @@ def run_composer_host_suite(work_root: Path, mode: str, san_flags: list[str], te
     if "thread" in " ".join(san_flags):
         env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
 
-    for tname in tests:
+    def _build_and_run_comp(tname: str) -> tuple[str, str]:
         tobj = hdir / f"{tname}.o"
         tbin = hdir / tname
         subprocess.run([cxx_host, *cxxflags, "-c", str(TEST_DIR / tname), "-o", str(tobj)], check=True)
@@ -394,7 +415,11 @@ def run_composer_host_suite(work_root: Path, mode: str, san_flags: list[str], te
         (LOG_DIR / f"{mode}_{tname}.log").write_text(p.stdout, encoding="utf-8")
         if p.returncode != 0:
             raise RuntimeError(f"{mode} {tname} failed ({p.returncode}):\n{p.stdout[-2500:]}")
-        results[tname] = "PASS"
+        return tname, "PASS"
+
+    with ThreadPoolExecutor(max_workers=min(len(tests), os.cpu_count() or 8)) as ex:
+        for tname, st in ex.map(_build_and_run_comp, tests):
+            results[tname] = st
     return results
 
 
@@ -478,16 +503,21 @@ def main() -> int:
         comp_src_id = compute_src_id(COMP_SRC)
         buf_src_id = compute_src_id(BUF_SRC)
 
-        c_r1, c_objs1 = build_composer_round(work, "r1", comp_src_id)
-        c_r2, _ = build_composer_round(work, "r2", comp_src_id)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            fc1 = ex.submit(build_composer_round, work, "r1", comp_src_id)
+            fc2 = ex.submit(build_composer_round, work, "r2", comp_src_id)
+            fb1 = ex.submit(build_buffer_round, work, "r1", buf_src_id)
+            fb2 = ex.submit(build_buffer_round, work, "r2", buf_src_id)
+            c_r1, c_objs1 = fc1.result()
+            c_r2, _ = fc2.result()
+            b_r1, b_objs1 = fb1.result()
+            b_r2, _ = fb2.result()
         cs1, cs2 = sha256_file(c_r1), sha256_file(c_r2)
         assert cs1 == cs2, f"composer_vdi R1 != R2: {cs1} != {cs2}"
         out_comp = OUT_DIR / "libdisplay_composer_vdi_impl.z.so"
         shutil.copy2(c_r1, out_comp)
         out_comp.chmod(0o644)
 
-        b_r1, b_objs1 = build_buffer_round(work, "r1", buf_src_id)
-        b_r2, _ = build_buffer_round(work, "r2", buf_src_id)
         bs1, bs2 = sha256_file(b_r1), sha256_file(b_r2)
         assert bs1 == bs2, f"buffer_vdi R1 != R2: {bs1} != {bs2}"
         out_buf = OUT_DIR / "libdisplay_buffer_vdi_impl.z.so"
@@ -511,9 +541,11 @@ def main() -> int:
         (LOG_DIR / "composer_vdi_contract.log").write_text(vc.stdout, encoding="utf-8")
 
         comp_elf = audit_ohos_elf(
-            out_comp, c_objs1, "libdisplay_composer_vdi_impl.z.so", 55,
+            out_comp, c_objs1, "libdisplay_composer_vdi_impl.z.so", 59,
             ["RegHotPlugCallback", "PrepareDisplayLayers", "Commit", "SetHdrMetaData",
-             "CreateVirtualDisplay", "DestroyVirtualDisplay", "SetVirtualDisplayBuffer"],
+             "CreateVirtualDisplay", "DestroyVirtualDisplay", "SetVirtualDisplayBuffer",
+             "RegRefreshCallback", "RegHwcEventCallback",
+             "RegSeamlessChangeCallback", "RegDisplayVBlankIdleCallback"],
         )
         buf_elf = audit_ohos_elf(
             out_buf, b_objs1, "libdisplay_buffer_vdi_impl.z.so", 2,
@@ -541,10 +573,17 @@ def main() -> int:
                 "test_composer_vdi_d1p.cpp",
                 "test_postw48_dpu_rch_ltpo_hdr.cpp",
                 "test_w49b_t1_aod_ltpo_comp.cpp",
+                "test_w49d_t2_disp_ltpo_aod.cpp",
+                "test_w49d_r7b_bootanim_bl_and_log.cpp",
+                "test_w49f_t2_ltpo_7tier_aod_rpu.cpp",
+                "test_w49g_t2_aod_ltpo_callbacks.cpp",
+                "test_w49h_boot_splash90_handoff.cpp",
+                "test_mod03_r3p3_dmta_crop_slice.cpp",
             ]
             buf_tests = [
                 "test_buffer_vdi_d1p.cpp",
                 "test_w49b_t1_buffer_dmta.cpp",
+                "test_w49f_t2_buffer_vpu_afbc.cpp",
             ]
             report["host_tests"] = {
                 "composer_normal": run_composer_host_suite(work, "normal", [], comp_tests),

@@ -1,0 +1,11 @@
+{
+  global:
+    ioctl;
+    ShengReadWifiCaps;
+    ShengSetPowerSave;
+    ShengGetPowerSave;
+    ShengSetRegDom;
+    ShengSetNlTransportForTest;
+  local:
+    *;
+};

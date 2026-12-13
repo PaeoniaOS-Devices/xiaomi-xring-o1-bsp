@@ -1,0 +1,292 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; selinux_mod12_dealias.cil - #12.2 Full 6-Pair typealiasactual De-aliasing
+;; Target: Xiaomi 15S Pro (dijun / XRING O1) HarmonyOS NEXT 7.0
+;;
+;; Scope:
+;;   1. Pairs with complete retirement of dijun_selinux_probe /
+;;      dijun_selinux_probe_exec (0 residual non-comment lines), complete
+;;      retirement of redundant alias dijun_anco_mounter (its sole binary
+;;      /vendor/bin/dijun_vfs_share_mounter already owns dedicated domain
+;;      dijun_vfs_share_mounter), AND stripping of all 6 typealias/typealiasactual
+;;      pairs + cross-polluted host rules from vendor_common.cil.
+;;   2. Defines 4 independent least-privilege domains (the 5th alias,
+;;      dijun_anco_mounter, is retired in favor of dedicated dijun_vfs_share_mounter;
+;;      the 6th alias, vendor_modprobe, is isolated in selinux_mod12_optionA_addon.cil
+;;      for Option A and completely retired in Option B via init built-in insmod):
+;;        - dijun_wlan_init    (split from dijun_bt_bridge)
+;;        - dijun_fod_bridge   (split from dijun_oled_guard)
+;;        - dijun_init_sh      (split from chipset_init)
+;;        - dijun_oobe_seeder  (split from retired dijun_selinux_probe)
+;;      plus least-privilege EROFS loop-mount rules on dedicated dijun_vfs_share_mounter.
+;;   3. Every split domain explicitly declares:
+;;        (type X) / (roletype r X)
+;;        (typeattributeset domain (X))
+;;        (typeattributeset native_chipset_domain (X))
+;;      Zero mlstrustedsubject, zero forbidden capabilities, zero unlabeled_40,
+;;      zero cross-domain entrypoint leakage, and source-audited syscall/path
+;;      completeness against 238e3d7 C code.
+;;   4. Minimal 6-directory non-recursive relabel exclusively on init_40.
+;; ============================================================================
+
+;; ----------------------------------------------------------------------------
+;; Section 1: Independent Domain 1 - dijun_wlan_init (split from dijun_bt_bridge)
+;; Services: dijun_wmt_init, dijun_wifi_post_start
+;; Source audited: bsp/perf-standby/src/dijun_wmt_init.c
+;; ----------------------------------------------------------------------------
+(type dijun_wlan_init)
+(type dijun_wlan_init_exec)
+(roletype r dijun_wlan_init)
+(roletype object_r dijun_wlan_init_exec)
+(typeattributeset domain (dijun_wlan_init))
+(typeattributeset native_chipset_domain (dijun_wlan_init))
+(allow dijun_wlan_init_exec labeledfs_40 (filesystem (associate)))
+(allow init_40 dijun_wlan_init_exec (file (execute getattr map open read)))
+(allow init_40 dijun_wlan_init (process (rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition init_40 dijun_wlan_init_exec process dijun_wlan_init)
+(allow dijun_wlan_init dijun_wlan_init_exec (file (entrypoint execute execute_no_trans getattr map open read)))
+(allow dijun_wlan_init vendor_bin_file_40 (file (execute execute_no_trans getattr map open read)))
+(allow dijun_wlan_init dijun_hw_diag_exec (file (execute execute_no_trans getattr map open read)))
+(allow dijun_wlan_init init_40 (fd (use)))
+(allow dijun_wlan_init init_40 (process (sigchld)))
+(allow dijun_wlan_init kernel_40 (fd (use)))
+(allow dijun_wlan_init self (fd (use)))
+(allow dijun_wlan_init self (process (fork sigchld)))
+(allow dijun_wlan_init self (unix_dgram_socket (connect create getattr getopt setopt write)))
+(allow dijun_wlan_init self (netlink_generic_socket (bind create getattr getopt read setopt write)))
+(allow dijun_wlan_init self (netlink_route_socket (bind create getattr getopt nlmsg_read nlmsg_write read setopt write)))
+(allow dijun_wlan_init self (udp_socket (create getattr ioctl)))
+(allow dijun_wlan_init dev_null_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_wlan_init dev_kmsg_file_40 (chr_file (getattr open write)))
+(allow dijun_wlan_init dev_file_40 (dir (getattr open read search)))
+(allow dijun_wlan_init dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_wlan_init dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_wlan_init dev_mt6639_wmt (chr_file (getattr ioctl open read write)))
+(allow dijun_wlan_init dev_mt6639_connfem (chr_file (getattr ioctl open read write)))
+;; stat("/dev/stpbt") readiness poll only (strictly NO write/open/ioctl on BT char dev)
+(allow dijun_wlan_init dev_mt6639_stpbt (chr_file (getattr)))
+;; stat("/dev/unix/socket/dijun.bt.h4") readiness poll only (strictly NO connectto)
+(allow dijun_wlan_init dev_unix_file_40 (dir (getattr search)))
+(allow dijun_wlan_init dijun_bt_socket (sock_file (getattr)))
+(allow dijun_wlan_init dijun_sidecar_socket (sock_file (getattr)))
+(allow dijun_wlan_init dijun_nvdata_file (dir (getattr open read search)))
+(allow dijun_wlan_init dijun_nvdata_file (file (getattr open read)))
+(allow dijun_wlan_init data_file_40 (dir (getattr search)))
+(allow dijun_wlan_init data_vendor_40 (dir (getattr search)))
+(allow dijun_wlan_init data_service_file_40 (dir (getattr search)))
+(allow dijun_wlan_init data_service_el1_file_40 (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_wlan_init data_service_el1_file_40 (file (append create getattr open read rename setattr unlink write)))
+(allow dijun_wlan_init dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_wlan_init dijun_sidecar_data_file (file (append create getattr open read rename setattr unlink write)))
+(allow dijun_wlan_init vendor_file_40 (dir (getattr open read search)))
+(allow dijun_wlan_init vendor_file_40 (file (getattr map open read)))
+(allow dijun_wlan_init vendor_etc_file_40 (dir (getattr open read search)))
+(allow dijun_wlan_init vendor_etc_file_40 (file (getattr map open read)))
+(allow dijun_wlan_init etc_file_40 (lnk_file (read)))
+(allow dijun_wlan_init sys_file_40 (dir (getattr open read search)))
+(allow dijun_wlan_init sys_file_40 (file (getattr open read write)))
+(allow dijun_wlan_init sys_file_40 (lnk_file (getattr read)))
+(allow dijun_wlan_init sysfs_net_40 (dir (getattr open read search)))
+(allow dijun_wlan_init sysfs_net_40 (file (getattr open read)))
+(allow dijun_wlan_init sysfs_net_40 (lnk_file (getattr read)))
+(allow dijun_wlan_init proc_file_40 (dir (getattr open read search)))
+(allow dijun_wlan_init proc_file_40 (file (getattr open read)))
+(allow dijun_wlan_init wifi_host_40 (dir (getattr open read search)))
+(allow dijun_wlan_init wifi_host_40 (file (getattr open read)))
+;; dijun_wifi_post_start (--wait-wifi-hdi) polls /proc/<pid>/comm for wifi_manager_se
+(allow dijun_wlan_init wifi_manager_service_40 (dir (getattr open read search)))
+(allow dijun_wlan_init wifi_manager_service_40 (file (getattr open read)))
+;; copy_hostapd_coex() reads /system/etc/wifi/hostapd_coex.conf
+(allow dijun_wlan_init system_file_40 (dir (search)))
+(allow dijun_wlan_init system_etc_file_40 (dir (getattr open read search)))
+(allow dijun_wlan_init system_etc_file_40 (file (getattr open read)))
+(allow dijun_wlan_init system_etc_musl_file_40 (file (getattr map open read)))
+(allow dijun_wlan_init dev_unix_socket_40 (dir (getattr search)))
+(allow dijun_wlan_init hilog_input_socket_40 (sock_file (getattr open write)))
+(allow dijun_wlan_init hilogd_40 (unix_dgram_socket (sendto)))
+
+;; ----------------------------------------------------------------------------
+;; Section 2: Independent Domain 2 - dijun_fod_bridge (split from dijun_oled_guard)
+;; Service: dijun_fod_touch_bridge (FOD touch <-> fp.v1 UDS, uhid/uinput, CS40L26 FF)
+;; Source audited: bsp/security-codesign/fingerprint-vdi/dijun_fod_touch_bridge.c
+;; ----------------------------------------------------------------------------
+(type dijun_fod_bridge)
+(type dijun_fod_bridge_exec)
+(roletype r dijun_fod_bridge)
+(roletype object_r dijun_fod_bridge_exec)
+(typeattributeset domain (dijun_fod_bridge))
+(typeattributeset native_chipset_domain (dijun_fod_bridge))
+(allow dijun_fod_bridge_exec labeledfs_40 (filesystem (associate)))
+(allow init_40 dijun_fod_bridge_exec (file (execute getattr map open read)))
+(allow init_40 dijun_fod_bridge (process (rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition init_40 dijun_fod_bridge_exec process dijun_fod_bridge)
+(allow dijun_fod_bridge dijun_fod_bridge_exec (file (entrypoint execute getattr map open read)))
+(allow dijun_fod_bridge init_40 (fd (use)))
+(allow dijun_fod_bridge init_40 (process (sigchld)))
+(allow dijun_fod_bridge kernel_40 (fd (use)))
+(allow dijun_fod_bridge self (fd (use)))
+(allow dijun_fod_bridge self (unix_stream_socket (connect create getattr getopt read setopt shutdown write)))
+(allow dijun_fod_bridge self (unix_dgram_socket (connect create getattr getopt setopt write)))
+(allow dijun_fod_bridge dev_null_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_file_40 (dir (getattr open read search)))
+;; /dev/xiaomi-touch labeled u:object_r:dev_thp:s0 in vendor_file_contexts (zero dev_file neverallow)
+(allow dijun_fod_bridge dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_fod_bridge dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_fod_bridge dev_input_file_40 (dir (getattr open read search)))
+;; O_RDWR + EVIOCSFF + write for CS40L26 haptic feedback in dijun_fod_touch_bridge.c:747
+(allow dijun_fod_bridge dev_input_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_thp_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_uhid_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_uinput_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_fod_bridge dev_unix_file_40 (dir (getattr search)))
+(allow dijun_fod_bridge dev_unix_file_40 (sock_file (getattr open read write)))
+(allow dijun_fod_bridge dev_unix_socket_40 (dir (getattr search)))
+(allow dijun_fod_bridge dijun_sidecar_socket (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_fod_bridge dijun_sidecar_socket (sock_file (create getattr open read setattr unlink write)))
+(allow dijun_fod_bridge dijun_sidecar_init (unix_stream_socket (connectto getattr read write)))
+(allow dijun_fod_bridge dijun_sidecar_bridge (unix_stream_socket (connectto getattr read write)))
+(allow dijun_fod_bridge dijun_sidecar_fp (unix_stream_socket (connectto getattr read write)))
+(allow dijun_fod_bridge data_file_40 (dir (getattr search)))
+(allow dijun_fod_bridge data_vendor_40 (dir (add_name create getattr open read search write)))
+(allow dijun_fod_bridge data_vendor_40 (file (append create getattr open read write)))
+(allow dijun_fod_bridge dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_fod_bridge dijun_sidecar_data_file (file (append create getattr lock open read rename setattr unlink write)))
+(allow dijun_fod_bridge sys_file_40 (dir (getattr open read search)))
+(allow dijun_fod_bridge sys_file_40 (file (getattr open read)))
+(allow dijun_fod_bridge sys_file_40 (lnk_file (getattr read)))
+;; Read-only backlight & battery SOC inspection for screen-off blind unlock (NO write!)
+(allow dijun_fod_bridge sysfs_backlight_40 (dir (getattr open read search)))
+(allow dijun_fod_bridge sysfs_backlight_40 (file (getattr open read)))
+(allow dijun_fod_bridge sysfs_power_40 (dir (getattr open read search)))
+(allow dijun_fod_bridge sysfs_power_40 (file (getattr open read)))
+(allow dijun_fod_bridge sysfs_touchscreen_40 (dir (getattr open read search)))
+(allow dijun_fod_bridge sysfs_touchscreen_40 (file (getattr open read write)))
+(allow dijun_fod_bridge etc_file_40 (lnk_file (read)))
+(allow dijun_fod_bridge system_etc_musl_file_40 (file (getattr map open read)))
+(allow dijun_fod_bridge hilog_input_socket_40 (sock_file (getattr open write)))
+(allow dijun_fod_bridge hilogd_40 (unix_dgram_socket (sendto)))
+
+;; ----------------------------------------------------------------------------
+;; Section 3: Dedicated dijun_vfs_share_mounter EROFS Loop-Mount Parity
+;; Redundant alias dijun_anco_mounter is COMPLETELY RETIRED (zero other services
+;; share dijun_vfs_share_mounter; /vendor/bin/dijun_vfs_share_mounter --mount-erofs
+;; requires CAP_SYS_ADMIN + loop-control + labeledfs:mount + dir:mounton).
+;; ----------------------------------------------------------------------------
+(allow dijun_vfs_share_mounter dev_file_40 (dir (getattr open read search)))
+(allow dijun_vfs_share_mounter dev_loop_control_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_vfs_share_mounter dev_block_file_40 (dir (getattr open read search)))
+(allow dijun_vfs_share_mounter dev_block_file_40 (blk_file (getattr ioctl open read write)))
+(allow dijun_vfs_share_mounter data_file_40 (dir (getattr mounton open read search)))
+(allow dijun_vfs_share_mounter dijun_sidecar_data_file (dir (getattr open read search)))
+(allow dijun_vfs_share_mounter dijun_sidecar_data_file (file (getattr ioctl open read)))
+(allow dijun_vfs_share_mounter dijun_anco_rootfs_file (dir (add_name create getattr mounton open read search write)))
+(allow dijun_vfs_share_mounter labeledfs_40 (filesystem (getattr mount unmount)))
+(allow dijun_vfs_share_mounter tmpfs_40 (dir (getattr mounton open read search)))
+(allow dijun_vfs_share_mounter dev_null_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_vfs_share_mounter dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_vfs_share_mounter dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_vfs_share_mounter etc_file_40 (lnk_file (read)))
+(allow dijun_vfs_share_mounter system_etc_musl_file_40 (file (getattr map open read)))
+(allow dijun_vfs_share_mounter dev_unix_socket_40 (dir (getattr search)))
+(allow dijun_vfs_share_mounter hilog_input_socket_40 (sock_file (getattr open write)))
+(allow dijun_vfs_share_mounter hilogd_40 (unix_dgram_socket (sendto)))
+
+;; ----------------------------------------------------------------------------
+;; Section 4: Independent Domain 4 - dijun_init_sh (split from chipset_init)
+;; Services: native C11 dijun_onemirror_aod_seed / dijun_oobe_prefs_sync /
+;;           dijun_oobe_datashare_guard (STRICTLY NO sh_exec_40, NO unlabeled_40)
+;; ----------------------------------------------------------------------------
+(type dijun_init_sh)
+(type dijun_init_sh_exec)
+(roletype r dijun_init_sh)
+(roletype object_r dijun_init_sh_exec)
+(typeattributeset domain (dijun_init_sh))
+(typeattributeset native_chipset_domain (dijun_init_sh))
+(allow dijun_init_sh_exec labeledfs_40 (filesystem (associate)))
+(allow init_40 dijun_init_sh_exec (file (execute getattr map open read)))
+(allow init_40 dijun_init_sh (process (rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition init_40 dijun_init_sh_exec process dijun_init_sh)
+(allow dijun_init_sh dijun_init_sh_exec (file (entrypoint execute execute_no_trans getattr ioctl map open read)))
+(allow dijun_init_sh vendor_bin_file_40 (file (execute execute_no_trans getattr ioctl map open read)))
+(allow dijun_init_sh dijun_hw_diag_exec (file (execute execute_no_trans getattr ioctl map open read)))
+(allow dijun_init_sh dijun_kernel_tuner_exec (file (execute execute_no_trans getattr ioctl map open read)))
+(allow dijun_init_sh init_40 (fd (use)))
+(allow dijun_init_sh init_40 (process (sigchld)))
+(allow dijun_init_sh kernel_40 (fd (use)))
+(allow dijun_init_sh self (unix_dgram_socket (connect create getattr getopt setopt write)))
+(allow dijun_init_sh dev_null_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_init_sh dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_init_sh dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_init_sh dijun_sidecar_file (dir (getattr open read search)))
+(allow dijun_init_sh dijun_sidecar_file (file (getattr ioctl map open read)))
+(allow dijun_init_sh dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_init_sh dijun_sidecar_data_file (file (append create getattr lock open read rename setattr unlink write)))
+(allow dijun_init_sh sys_file_40 (dir (getattr open read search)))
+(allow dijun_init_sh sys_file_40 (file (getattr open read setattr write)))
+(allow dijun_init_sh sys_file_40 (lnk_file (getattr read)))
+(allow dijun_init_sh sysfs_devices_system_cpu_40 (dir (getattr open read search)))
+(allow dijun_init_sh sysfs_devices_system_cpu_40 (file (getattr open read setattr write)))
+(allow dijun_init_sh sysfs_backlight_40 (dir (getattr open read search)))
+(allow dijun_init_sh sysfs_backlight_40 (file (getattr open read setattr write)))
+(allow dijun_init_sh proc_file_40 (dir (getattr open read search)))
+(allow dijun_init_sh proc_file_40 (file (getattr open read write)))
+(allow dijun_init_sh proc_net_40 (dir (getattr open read search)))
+(allow dijun_init_sh proc_net_40 (file (getattr open read write)))
+(allow dijun_init_sh etc_file_40 (lnk_file (read)))
+(allow dijun_init_sh system_etc_musl_file_40 (file (getattr map open read)))
+(allow dijun_init_sh dev_unix_socket_40 (dir (getattr search)))
+(allow dijun_init_sh hilog_input_socket_40 (sock_file (getattr open write)))
+(allow dijun_init_sh hilogd_40 (unix_dgram_socket (sendto)))
+
+;; ----------------------------------------------------------------------------
+;; Section 5: Independent Domain 5 - dijun_oobe_seeder (replaces retired dijun_selinux_probe)
+;; Service: dijun_oobe_seed
+;; Source audited: bsp/hmos-init-cfg/src/dijun_oobe_seed_core.c
+;; ----------------------------------------------------------------------------
+(type dijun_oobe_seeder)
+(type dijun_oobe_seeder_exec)
+(roletype r dijun_oobe_seeder)
+(roletype object_r dijun_oobe_seeder_exec)
+(typeattributeset domain (dijun_oobe_seeder))
+(typeattributeset native_chipset_domain (dijun_oobe_seeder))
+(allow dijun_oobe_seeder_exec labeledfs_40 (filesystem (associate)))
+(allow init_40 dijun_oobe_seeder_exec (file (execute getattr map open read)))
+(allow init_40 dijun_oobe_seeder (process (rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition init_40 dijun_oobe_seeder_exec process dijun_oobe_seeder)
+(allow dijun_oobe_seeder dijun_oobe_seeder_exec (file (entrypoint execute getattr map open read)))
+(allow dijun_oobe_seeder init_40 (fd (use)))
+(allow dijun_oobe_seeder init_40 (process (sigchld)))
+(allow dijun_oobe_seeder kernel_40 (fd (use)))
+(allow dijun_oobe_seeder self (fd (use)))
+(allow dijun_oobe_seeder self (unix_dgram_socket (connect create getattr getopt setopt write)))
+(allow dijun_oobe_seeder dev_null_file_40 (chr_file (getattr ioctl open read write)))
+(allow dijun_oobe_seeder dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_oobe_seeder dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_oobe_seeder data_file_40 (dir (getattr search)))
+(allow dijun_oobe_seeder data_hmos4_file (dir (add_name create getattr open read relabelfrom relabelto remove_name search setattr write)))
+(allow dijun_oobe_seeder file_data_update_migrate (dir (add_name create getattr open read relabelfrom relabelto remove_name search setattr write)))
+(allow dijun_oobe_seeder file_data_update_migrate (file (append create getattr ioctl lock open read relabelfrom relabelto rename setattr unlink write)))
+(allow dijun_oobe_seeder system_file_40 (dir (search)))
+;; /system/variant/phone/base/etc/oobe_blocking_migrate_tasks.json is labeled system_etc_file in file_contexts.w49h_oobe
+(allow dijun_oobe_seeder process_etc_file_40 (file (getattr open read)))
+(allow dijun_oobe_seeder system_etc_file_40 (dir (getattr open read search)))
+(allow dijun_oobe_seeder system_etc_file_40 (file (getattr open read)))
+(allow dijun_oobe_seeder system_etc_hilog_file_40 (dir (getattr open read search)))
+(allow dijun_oobe_seeder system_etc_hilog_file_40 (file (getattr open read)))
+(allow dijun_oobe_seeder etc_file_40 (lnk_file (read)))
+(allow dijun_oobe_seeder system_etc_musl_file_40 (file (getattr map open read)))
+(allow dijun_oobe_seeder dev_unix_socket_40 (dir (getattr search)))
+(allow dijun_oobe_seeder hilog_input_socket_40 (sock_file (getattr open write)))
+(allow dijun_oobe_seeder hilogd_40 (unix_dgram_socket (sendto)))
+
+;; ----------------------------------------------------------------------------
+;; Section 6: init_40 Minimal Non-Recursive Relabel for 6 OOBE/SettingsData Dirs
+;; Strictly restricted to init_40 (exempted in base_typeattr_52); NEVER granted
+;; to dijun_init_sh, normal_hap_40, appspawn_40, or distributeddata_40.
+;; ----------------------------------------------------------------------------
+(allow init_40 unlabeled_40 (dir (getattr relabelfrom)))
+(allow init_40 data_app_el1_file (dir (getattr relabelto)))
+(allow init_40 data_app_el1_database_file (dir (getattr relabelto)))
+(allow init_40 app_el1_bundle_public (dir (getattr relabelto)))
+(allow init_40 data_app_el2_file (dir (getattr relabelto)))
+(allow init_40 data_app_el2_database_file (dir (getattr relabelto)))

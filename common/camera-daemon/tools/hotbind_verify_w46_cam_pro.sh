@@ -8,7 +8,7 @@
 #   3. super_bytes_impact = 0: NPU AI AWB models stay in external /data/dijun-ext/npu_runtime.erofs.
 #   4. KEEP_STOCK_SCENEBOARD: never touch SceneBoard, render_service, composer_host, foundation, or bms.
 #   5. Dual-path sync for /vendor/bin/dijun_camera_daemon and /vendor/bin/CameraDaemon ONLY;
-#      NEVER touch /container-vendor/vendor/bin/CameraDaemon. Front ov32b capped <= 1080p@30.
+#      NEVER touch /container_vendor/vendor/bin/CameraDaemon. Front ov32b capped <= 1080p@30.
 #   6. Mandatory OLED screen-off shield (BRI=0 + doze_brightness=0) registered via EXIT/INT/TERM trap.
 
 set -u
@@ -80,7 +80,7 @@ if [ "$EFF_MODE" = "dry_run" ]; then
     "=== W46-CAM-PRO-AIAWB HOTBIND DRY-RUN (100% OFFLINE, FORCE_DRY_RUN=${DRY_RUN}, REQ=${REQ_MODE}) ===" \
     "[GUARD] super_bytes_impact=0 (NPU AI AWB stays on ${NPU_EROFS_PATH}); KEEP_STOCK_SCENEBOARD=1; ov32b<=1080p@30" \
     "[PLAN-1] Sidecar MS_BIND ${SIDECAR_HOST_STAGE} -> ${SIDECAR_NS_STAGE} -> /vendor/bin/xring_cam_host (secon=${SIDECAR_CAM_SECON})" \
-    "[PLAN-2] OHOS unique mnt ns MS_BIND ${STAGE_DIR}/dijun_camera_daemon -> /vendor/bin/dijun_camera_daemon & /vendor/bin/CameraDaemon (never /container-vendor/vendor/bin/CameraDaemon)" \
+    "[PLAN-2] OHOS unique mnt ns MS_BIND ${STAGE_DIR}/dijun_camera_daemon -> /vendor/bin/dijun_camera_daemon & /vendor/bin/CameraDaemon (never /container_vendor/vendor/bin/CameraDaemon)" \
     "[PLAN-3] OHOS unique mnt ns MS_BIND ${STAGE_DIR}/CameraProfiles.json -> ${CAM_PROFILES_DST}" \
     "[PLAN-4] Read-only check NPU AI AWB gate (${NPU_AIAWB_GATE_FILE}); Fail-Safe npu_aiawb_gate=0 when external NPU absent" \
     "[PLAN-5] Restart ONLY xring_cam_host + CameraDaemon + camera_service; enforce BRI=0 trap" \

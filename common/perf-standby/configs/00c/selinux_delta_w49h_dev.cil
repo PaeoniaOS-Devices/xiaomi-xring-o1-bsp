@@ -1,0 +1,17 @@
+; SPDX-License-Identifier: Apache-2.0
+;; --- W49H Developer Policy Full-Time Reboot-Free hdc shell + bm install /data/local/tmp + 9 On-Device Verifiers (NA == 653/+0) ---
+(allow hdcd_40 sh_exec_40 (file (execute getattr map open read)))
+(typetransition hdcd sh_exec process sh)
+(allow bm_40 samgr_40 (binder (call transfer)))
+(allow bm_40 data_local_tmp_40 (dir (getattr open read search)))
+(allow bm_40 data_local_tmp_40 (file (getattr ioctl lock map open read)))
+(allow sh_40 proc_developer_file_40 (file (getattr open read)))
+(allow sh_40 dev_encaps_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 dev_xpm_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 dev_code_sign (chr_file (getattr ioctl open read write)))
+(allow sh_40 dev_qos_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 dev_sched_rtg_ctrl_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 dev_auth_ctrl_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 aoco_workingset_device_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 dev_dec_40 (chr_file (getattr ioctl open read write)))
+(allow sh_40 dijun_npu_device (chr_file (getattr ioctl open read write)))

@@ -6,7 +6,7 @@
 #
 # Strict Compliance Redlines:
 #   - ZERO awk, ZERO tr, ZERO sed, ZERO grep escaped-pipe alternation,
-#     ZERO bashisms ([[, local), ZERO recursive-force-remove, ZERO device host CLIs.
+#     ZERO bashisms ([[, local), ZERO recursive-remove, ZERO device host CLIs.
 #   - STRICTLY FORBIDS invoking hidumper under ACM/serial consoles.
 #   - Mandatory EXIT/INT/TERM trap unconditionally enforces BRI=0 / ACTUAL=0 / AOD=OFF.
 #   - Supports DRY_RUN=1 / FORCE_DRY_RUN=1 / --dry-run for 100% offline poisoned-PATH rehearsal.
@@ -555,9 +555,14 @@ audit_topic05_audio_bt_dac() {
     if find_proc_pid "audio_server" || find_proc_pid "dijun_sidecar_bridge"; then
         _aud=1
     fi
-    rpath "/data/dijun-ext/bt-codecs/liblhdcv5.so"
+    rpath "/vendor/etc/sidecar/bt-codecs/liblhdcv5.so"
     _lhdc=0
-    [ -e "$RP_OUT" ] && _lhdc=1
+    if [ -e "$RP_OUT" ]; then
+        _lhdc=1
+    else
+        rpath "/data/dijun-ext/bt-codecs/liblhdcv5.so"
+        [ -e "$RP_OUT" ] && _lhdc=1
+    fi
     rpath "/vendor/bin/dijun_typec_audio_router"
     _dac=0
     [ -e "$RP_OUT" ] && _dac=1
@@ -897,6 +902,7 @@ run_selftest_mock() {
              "$_md/dev" \
              "$_md/vendor/bin" \
              "$_md/vendor/lib64" \
+             "$_md/vendor/etc/sidecar/bt-codecs" \
              "$_md/data/vendor/dijun/hald8_color_lut" \
              "$_md/data/dijun-ext/bt-codecs" \
              "$_md/data/virt_service/ipc_run" \
@@ -960,7 +966,7 @@ EOF
         "$_md/vendor/bin/dijun_fp_bridge" \
         "$_md/vendor/lib64/libdijun_cb1_dyn_hdr.so" "$_md/vendor/lib64/libconsumerir_driver.z.so" \
         "$_md/vendor/lib64/libvibrator_driver.z.so" \
-        "$_md/data/dijun-ext/bt-codecs/liblhdcv5.so" \
+        "$_md/vendor/etc/sidecar/bt-codecs/liblhdcv5.so" \
         "$_md/data/virt_service/ipc_run/fuse_passthrough.conf"; do
         printf '' > "$_f"
     done

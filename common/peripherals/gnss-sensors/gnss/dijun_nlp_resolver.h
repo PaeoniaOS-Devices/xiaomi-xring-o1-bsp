@@ -40,8 +40,11 @@ extern "C" {
 #define DIJUN_NLP_PRIVACY_DEFAULT_CONF "/data/vendor/dijun/nlp_privacy.conf"
 #define DIJUN_NLP_EPO_DEFAULT_PATH     "/data/vendor/gnss/EPO.DAT"
 #define DIJUN_NLP_EPO_MIRROR_PATH      "/data/dijun-sidecar/data_vendor/gnss/EPO.DAT"
-#define DIJUN_NLP_QEPO_PRIMARY_URL     "https://tepodownload.mediatek.com/QEPO_72_1.DAT"
-#define DIJUN_NLP_QEPO_FALLBACK_URL    "https://tgepodownload.mediatek.com/EPO.DAT"
+#define DIJUN_NLP_QEPO_PRIMARY_URL     "https://epodownload.mediatek.com/EPO.DAT"
+#define DIJUN_NLP_QEPO_FALLBACK_URL    "https://epodownload.mediatek.com/EPO.DAT"
+#define DIJUN_NLP_COARSE_ACC_M         500.0f
+#define DIJUN_NLP_IP_CLAMP_ACC_M       1500.0f
+#define DIJUN_NLP_COARSE_TTL_MS        3600000LL /* 1h TTL for coarse IP-level cache entries */
 #define DIJUN_NLP_ASSIST_MAGIC         0x444E4C50U /* "DNLP" */
 #define DIJUN_NLP_ASSIST_VERSION       1U
 
@@ -113,6 +116,9 @@ typedef int (*DijunNlpHttpTransportFn)(const char *url,
                                        size_t *out_resp_len,
                                        int *out_http_status,
                                        void *user);
+
+/* Optional cooperative cancellation callback (returns non-zero to abort in-flight HTTP/EPO) */
+typedef int (*DijunNlpCancelFn)(void *user);
 
 typedef struct {
     int      enabled;
@@ -198,6 +204,17 @@ typedef struct {
     int                     has_last_fix;
     DijunNlpHttpTransportFn http_transport_hook;
     void                   *http_transport_user;
+    DijunNlpCancelFn        cancel_fn;
+    void                   *cancel_user;
+    /* Privacy-safe diagnostic telemetry (zero coordinates/MACs/IPs) */
+    int                     last_curl_rc;
+    int                     last_http_code;
+    uint32_t                last_n_aps;
+    uint32_t                last_n_cells;
+    int                     last_epo_rc;
+    size_t                  last_epo_bytes;
+    char                    last_curl_lib[48];
+    char                    last_err_stage[32];
 } DijunNlpResolver;
 
 void dijun_nlp_config_defaults(DijunNlpConfig *cfg);
@@ -206,8 +223,11 @@ void dijun_nlp_set_offline_privacy(DijunNlpResolver *res, int offline_only);
 int  dijun_nlp_reload_privacy_conf(DijunNlpResolver *res, int force);
 void dijun_nlp_learn_from_hw_fix(DijunNlpResolver *res, double lat, double lon,
                                  double alt, float accuracy_m, int64_t now_utc_ms);
+int  dijun_nlp_resolve_local(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms,
+                             DijunNlpFix *out_fix);
 int  dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms,
                        DijunNlpFix *out_fix);
+const char *dijun_nlp_curl_lib_name(void);
 
 /* Closed-form Krasovsky-1940 GCJ-02 <-> WGS-84 transforms (<0.01m precision) */
 int  dijun_nlp_is_out_of_china(double lat, double lon);

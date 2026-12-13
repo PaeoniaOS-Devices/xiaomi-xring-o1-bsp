@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# /vendor/etc/fstab.O1_asic.cal - #08.4 XRING O1 Read-Only Calibration & Baseband Mounts
+#
+# NOTE:
+#   Stock factory calibration & baseband ext4 partitions mounted strictly ro + noload
+#   in Stage-2 fs via `mount_fstab /vendor/etc/fstab.O1_asic.cal` (split from
+#   /vendor/etc/fstab.O1_asic to prevent DoResizeF2fs umount interference on /data).
+
+# <src>                         <mnt_point>           <type> <mnt_flags>                     <fs_mgr_flags>
+/dev/block/by-name/persist      /mnt/vendor/persist   ext4   ro,nosuid,nodev,noatime,noload  wait
+/dev/block/by-name/nvdata       /mnt/vendor/nvdata    ext4   ro,nosuid,nodev,noatime,noload  wait
+/dev/block/by-name/nvcfg        /mnt/vendor/nvcfg     ext4   ro,nosuid,nodev,noatime,noload  wait
+/dev/block/by-name/protect_f    /mnt/vendor/protect_f ext4   ro,nosuid,nodev,noatime,noload  wait
+/dev/block/by-name/protect_s    /mnt/vendor/protect_s ext4   ro,nosuid,nodev,noatime,noload  wait

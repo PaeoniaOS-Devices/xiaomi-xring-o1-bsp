@@ -1,0 +1,556 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Copyright (c) 2021-2024 Huawei Device Co., Ltd.
+     Licensed under the Apache License, Version 2.0 (the "License");
+     you may not use this file except in compliance with the License.
+     You may obtain a copy of the License at
+
+          http://www.apache.org/licenses/LICENSE-2.0
+
+     Unless required by applicable law or agreed to in writing, software
+     distributed under the License is distributed on an "AS IS" BASIS,
+     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+     See the License for the specific language governing permissions and
+     limitations under the License.
+-->
+<audioPolicyConfiguration version="2.0">
+    <adapters>
+        <adapter name="primary" supportSelectScene="1">
+            <pipes>
+                <pipe name="primary_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="Speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Speaker_Out, Earpiece_Out, Hifi_Headset_Out, Wired_Headset_Out, Wired_Headphones_Out, Bt_SCO_Out, Bt_A2DP_Offload_Out, Nearlink_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="preload" value="true"/>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_output_interphone" role="output">
+					<paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="Interphone_Speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Speaker_Out, Earpiece_Out, Hifi_Headset_Out, Wired_Headset_Out, Wired_Headphones_Out, Bt_SCO_Out, Nearlink_Out"/>
+						<streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="1920" supportDevices="Speaker_Out, Earpiece_Out, Hifi_Headset_Out, Wired_Headset_Out, Wired_Headphones_Out, Bt_SCO_Out, Nearlink_Out"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Speaker_Out, Earpiece_Out, Hifi_Headset_Out, Wired_Headset_Out, Wired_Headphones_Out, Bt_SCO_Out, Nearlink_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_INTERPHONE"/>
+                    </attributes>
+                </pipe>
+                <pipe name="multichannel_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="MCH_Speaker"/>
+                    <streamProps>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_2POINT1" bufferSize="11520" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_2POINT1POINT2" bufferSize="19200" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_3POINT0" bufferSize="11520" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_3POINT1" bufferSize="15360" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_3POINT1POINT2" bufferSize="23040" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="15360" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT0" bufferSize="19200" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="23040" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT1POINT2" bufferSize="30720" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT1POINT4" bufferSize="38400" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT0" bufferSize="26880" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="30720" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT1POINT2" bufferSize="38400" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT1POINT4" bufferSize="46080" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_9POINT1POINT4" bufferSize="53760" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_9POINT1POINT6" bufferSize="61440" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_10POINT2" bufferSize="46080" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER1_ACN_N3D" bufferSize="15360" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER1_ACN_SN3D" bufferSize="15360" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER1_FUMA" bufferSize="15360" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER2_ACN_N3D" bufferSize="34560" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER2_ACN_SN3D" bufferSize="34560" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER2_FUMA" bufferSize="34560" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER3_ACN_N3D" bufferSize="61440" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER3_ACN_SN3D" bufferSize="61440" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER3_FUMA" bufferSize="61440" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_MULTICHANNEL|AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD"/>
+                    </attributes>
+                </pipe>
+                <pipe name="direct_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink"/>
+                    <streamProps>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="3840" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_MONO" bufferSize="7680" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="30720" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_MONO" bufferSize="15360" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_HD|AUDIO_OUTPUT_FLAG_DIRECT"/>
+                    </attributes>
+                </pipe>
+                <pipe name="tts_out" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="primary_voice_call_assistant"/>
+                    <streamProps>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Speaker_Out, Earpiece_Out, Hifi_Headset_Out, Wired_Headset_Out, Wired_Headphones_Out, Bt_SCO_Out, Bt_A2DP_Offload_Out, Nearlink_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_VOICE_CALL_ASSISTANT"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_mic"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="1920" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="8000" channelLayout="CH_LAYOUT_STEREO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="8000" channelLayout="CH_LAYOUT_MONO" bufferSize="320" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="7680" supportDevices="Builtin_Mic_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="preload" value="true"/>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_voip" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_voip"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="1920" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="8000" channelLayout="CH_LAYOUT_STEREO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="8000" channelLayout="CH_LAYOUT_MONO" bufferSize="320" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_VOIP"/>
+                    </attributes>
+                </pipe>
+                <pipe name="fast_input" role="input">
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_FAST"/>
+                    </attributes>
+                </pipe>
+                <pipe name="voip_fast_input" role="input">
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="1920" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_FAST|AUDIO_INPUT_FLAG_VOIP"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_interphone" role="input">
+					<paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_interphone"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+						<streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="1920" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="7680" supportDevices="Builtin_Mic_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_INTERPHONE"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_live" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_live"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_LIVE"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_onboard_mic" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_onboard_mic"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_ONBOARD_MIC"/>
+                    </attributes>
+                </pipe>
+                <pipe name="wakeup_input" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_wakeup"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Built_in_wakeup"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_QUAD" bufferSize="2560" supportDevices="Built_in_wakeup"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_WAKEUP"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_camcorder" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_camcorder"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="1920" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="7680" supportDevices="Builtin_Mic_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_CAMCORDER"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_AI" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_ai"/>
+                    <streamProps>
+                    <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="7680" supportDevices="Builtin_Mic_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_AI"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_unprocess" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_unprocess"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="7680" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_UNPROCESS"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_ultrasonic" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_ultrasonic"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_ULTRASONIC"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_voice_recognition" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_voice_recognition"/>
+                    <streamProps>
+                    <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_VOICE_RECOGNITION"/>
+                    </attributes>
+                </pipe>
+                <pipe name="primary_input_raw_AI" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Built_in_raw_ai"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_4POINT0" bufferSize="2560" supportDevices="Builtin_Mic_In, Hifi_Headset_In, Wired_Headset_In, Bt_SCO_In, Nearlink_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_RAW_AI"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="Speaker_Out" type="DEVICE_TYPE_SPEAKER" pin="PIN_OUT_SPEAKER" role="output" supportPipes="primary_output,multichannel_output,primary_output_interphone,tts_out"/>
+                <device name="Earpiece_Out" type="DEVICE_TYPE_EARPIECE" pin="PIN_OUT_EARPIECE" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
+                <device name="Hifi_Headset_Out" type="DEVICE_TYPE_USB_HEADSET" pin="PIN_OUT_USB_EXT" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
+                <device name="Wired_Headset_Out" type="DEVICE_TYPE_WIRED_HEADSET" pin="PIN_OUT_HEADSET" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
+                <device name="Wired_Headphones_Out" type="DEVICE_TYPE_WIRED_HEADPHONES" pin="PIN_OUT_HEADPHONE" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
+                <device name="Bt_SCO_Out" type="DEVICE_TYPE_BLUETOOTH_SCO" pin="PIN_OUT_BLUETOOTH_SCO" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
+                <device name="Bt_A2DP_Offload_Out" type="DEVICE_TYPE_BLUETOOTH_A2DP" pin="PIN_OUT_BLUETOOTH_A2DP" role="output" supportPipes="primary_output,multichannel_output,primary_output_interphone,tts_out"/>
+                <device name="Nearlink_Out" type="DEVICE_TYPE_NEARLINK" pin="PIN_OUT_NEARLINK" role="output" supportPipes="primary_output,direct_output,multichannel_output,primary_output_interphone,tts_out"/>
+                <device name="Builtin_Mic_In" type="DEVICE_TYPE_MIC" pin="PIN_IN_MIC" role="input" supportPipes="primary_input,primary_input_voip,fast_input,voip_fast_input,primary_input_interphone,primary_input_live,primary_input_AI,primary_input_unprocess,primary_input_ultrasonic,primary_input_voice_recognition,primary_input_raw_AI,primary_input_camcorder,primary_input_onboard_mic"/>
+                <device name="Hifi_Headset_In" type="DEVICE_TYPE_USB_HEADSET" pin="PIN_IN_USB_EXT" role="input" supportPipes="primary_input,primary_input_voip,fast_input,voip_fast_input,primary_input_interphone,primary_input_live,primary_input_AI,primary_input_unprocess,primary_input_ultrasonic,primary_input_voice_recognition,primary_input_raw_AI,primary_input_camcorder,primary_input_onboard_mic"/>
+                <device name="Wired_Headset_In" type="DEVICE_TYPE_WIRED_HEADSET" pin="PIN_IN_HS_MIC" role="input" supportPipes="primary_input,primary_input_voip,fast_input,voip_fast_input,primary_input_interphone,primary_input_live,primary_input_AI,primary_input_unprocess,primary_input_ultrasonic,primary_input_voice_recognition,primary_input_raw_AI,primary_input_camcorder,primary_input_onboard_mic"/>
+                <device name="Bt_SCO_In" type="DEVICE_TYPE_BLUETOOTH_SCO" pin="PIN_IN_BLUETOOTH_SCO_HEADSET" role="input" supportPipes="primary_input,primary_input_voip,fast_input,voip_fast_input,primary_input_interphone,primary_input_live,primary_input_AI,primary_input_unprocess,primary_input_ultrasonic,primary_input_voice_recognition,primary_input_raw_AI,primary_input_camcorder,primary_input_onboard_mic"/>
+                <device name="Built_in_wakeup" type="DEVICE_TYPE_WAKEUP" pin="PIN_IN_MIC" role="input" supportPipes="wakeup_input"/>
+                <device name="Nearlink_In" type="DEVICE_TYPE_NEARLINK_IN" pin="PIN_IN_NEARLINK" role="input" supportPipes="primary_input,primary_input_voip,voip_fast_input,primary_input_interphone,primary_input_camcorder,primary_input_AI,primary_input_unprocess,primary_input_ultrasonic,primary_input_voice_recognition,primary_input_raw_AI,primary_input_live,primary_input_onboard_mic"/>
+            </devices>
+        </adapter>
+        <adapter name="a2dp">
+            <pipes>
+                <pipe name="a2dp_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" moduleName="Bt_Speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s16le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="3528" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s24le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="5292" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="5760" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s24le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="10584" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="11520" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Bt_A2dp_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="Bt_A2dp_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="fast_a2dp_output" role="output">
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" supportDevices="Bt_A2dp_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_FAST"/>
+                    </attributes>
+                </pipe>
+                <pipe name="a2dp_input" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Bt_Mic"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Bt_A2dp_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="Bt_A2dp_Out" type="DEVICE_TYPE_BLUETOOTH_A2DP" pin="PIN_OUT_BLUETOOTH_A2DP" role="output" supportPipes="a2dp_output,fast_a2dp_output"/>
+                <device name="Bt_A2dp_In" type="DEVICE_TYPE_BLUETOOTH_A2DP_IN" pin="PIN_IN_BLUETOOTH_A2DP" role="input" supportPipes="a2dp_input"/>
+            </devices>
+        </adapter>
+        <adapter name="usb">
+            <pipes>
+                <pipe name="usb_arm_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="Usb_arm_speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="3528" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="7056" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="14112" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="30720" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="5292" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="5760" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="10584" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="11520" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="21168" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="23040" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="46080" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="7056" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="14112" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="28224" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="30720" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="61440" supportDevices="Usb_Arm_Speaker_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="usb_direct_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="Usb_arm_speaker"/>
+                    <streamProps>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="5760" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="2880" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="10584" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="88200" channelLayout="CH_LAYOUT_MONO" bufferSize="5292" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="11520" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_MONO" bufferSize="5760" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="21168" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="176400" channelLayout="CH_LAYOUT_MONO" bufferSize="10584" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="23040" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="192000" channelLayout="CH_LAYOUT_MONO" bufferSize="11520" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="46080" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="384000" channelLayout="CH_LAYOUT_MONO" bufferSize="23040" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="3840" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="14112" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="88200" channelLayout="CH_LAYOUT_MONO" bufferSize="7056" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_MONO" bufferSize="7680" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="28224" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="176400" channelLayout="CH_LAYOUT_MONO" bufferSize="14112" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="30720" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_MONO" bufferSize="15360" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="61440" supportDevices="Usb_Arm_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="384000" channelLayout="CH_LAYOUT_MONO" bufferSize="30720" supportDevices="Usb_Arm_Speaker_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_HD|AUDIO_OUTPUT_FLAG_DIRECT"/>
+                    </attributes>
+                </pipe>
+                <pipe name="fast_usb_arm_output" role="output">
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Usb_Arm_Speaker_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_FAST"/>
+                    </attributes>
+                </pipe>
+                <pipe name="usb_arm_input" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="Usb_arm_mic"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Usb_Arm_Speaker_In"/>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Usb_Arm_Speaker_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="fast_usb_arm_input" role="input">
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Usb_Arm_Speaker_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_FAST"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="Usb_Arm_Speaker_Out" type="DEVICE_TYPE_USB_ARM_HEADSET" pin="PIN_OUT_USB_HEADSET" role="output" supportPipes="usb_arm_output,fast_usb_arm_output,usb_direct_output"/>
+                <device name="Usb_Arm_Speaker_In" type="DEVICE_TYPE_USB_ARM_HEADSET" pin="PIN_IN_USB_HEADSET" role="input" supportPipes="usb_arm_input,fast_usb_arm_input"/>
+            </devices>
+        </adapter>
+        <adapter name="accessory">
+            <pipes>
+                <pipe name="accessory_input" role="input">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source" moduleName="accessory_mic"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_MONO" bufferSize="640" supportDevices="Pencil_Mic_In"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="Pencil_Mic_In" type="DEVICE_TYPE_ACCESSORY" pin="PIN_IN_PENCIL" role="input" supportPipes="accessory_input"/>
+            </devices>
+        </adapter>
+        <adapter name="remote" supportselectScene="1">
+            <pipes>
+                <pipe name="distributed_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" moduleName="Speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Distributed_Output"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="fast_distributed_output" role="output">
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Distributed_Output"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_FAST"/>
+                    </attributes>
+                </pipe>
+                <pipe name="distributed_input" role="input" moduleName="Built_in_mic">
+                    <paProp lib="libmodule-hdi-source.z.so" role="source"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Distributed_Input"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+                <pipe name="fast_distributed_input" role="input">
+                    <streamProps>
+                    <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="Distributed_Input"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_INPUT_FLAG_FAST"/>
+                    </attributes>
+                </pipe>
+                <pipe name="offload_distributed_output" role="output" supportDevices="Distributed_Output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="Offload_Speaker"/>
+                    <streamProps>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="max_concurrent_instances" value="1"/>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_LOWPOWER|AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="Distributed_Output" type="DEVICE_TYPE_SPEAKER" pin="PIN_OUT_DAUDIO_DEFAULT" role="output" supportPipes="distributed_output,fast_distributed_output"/>
+                <device name="Distributed_Input" type="DEVICE_TYPE_MIC" pin="PIN_IN_DAUDIO_DEFAULT" role="input" supportPipes="distributed_input,fast_distributed_input"/>
+            </devices>
+        </adapter>
+        <adapter name="dp">
+            <pipes>
+                <pipe name="dp_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" fixed_latency="0" render_in_idle_state="1" moduleName="DP_speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="3528" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="3840" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="5292" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="5760" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="11520" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="23040" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="7056" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="30720" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="11520" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="96000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="23040" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="17280" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="34560" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="23040" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_5POINT1" bufferSize="46080" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="15360" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s16le" sampleRates="96000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="30720" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="23040" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="46080" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="30720" supportDevices="DP_Speaker_Out"/>
+                        <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_7POINT1" bufferSize="61440" supportDevices="DP_Speaker_Out"/>
+                    </streamProps>
+                    <attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="DP_Speaker_Out" type="DEVICE_TYPE_DP" pin="PIN_OUT_DP" role="output" supportPipes="dp_output"/>
+            </devices>
+        </adapter>
+        <adapter name="hearing_aid">
+            <pipes>
+                <pipe name="hearing_aid_output" role="output">
+                    <paProp lib="libmodule-hdi-sink.z.so" role="sink" moduleName="Hearing_Aid_Speaker"/>
+                    <streamProps>
+                        <streamProp format="s16le" sampleRates="16000" channelLayout="CH_LAYOUT_STEREO" bufferSize="1280" supportDevices="Hearing_Aid_Out"/>
+                    </streamProps>
+					<attributes>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_NORMAL"/>
+                    </attributes>
+                </pipe>
+            </pipes>
+            <devices>
+                <device name="Hearing_Aid_Out" type="DEVICE_TYPE_HEARING_AID" pin="PIN_OUT_HEARING_AID" role="output" supportPipes="hearing_aid_output"/>
+            </devices>
+        </adapter>
+    </adapters>
+    <volumeGroups>
+        <groups>
+            <group name ="volume_group">
+                <sink name ="primary_out"/>
+            </group>
+        </groups>
+    </volumeGroups>
+    <interruptGroups>
+        <groups>
+            <group name ="interrupt_group">
+                <sink name ="primary_out"/>
+            </group>
+        </groups>
+    </interruptGroups>
+    <globalConfigs>
+        <defaultOutput adapter="primary" pipe="primary_output" device="Speaker"/>
+        <commonConfigs>
+            <attribute name="updateRouteSupport" value="true"/>
+            <attribute name="maxRenderers" value="256"/>
+            <attribute name="maxCapturers" value="16"/>
+            <attribute name="maxFastRenderers" value="6"/>
+            <attribute name="collaborativeRecordingSupport" value="true"/>
+        </commonConfigs>
+        <paConfigs>
+            <!-- fast pipe format, only support s16le and s32le.-->
+            <attribute name="fastFormat" value="s32le"/>
+            <!-- audioLatency is no need any more after ipc, keeping it here just in case.-->
+            <attribute name="audioLatency" value="20"/>
+            <!-- sinkLatency is no need any more after ipc, keeping it here just in case.-->
+            <attribute name="sinkLatency" value="40"/>
+        </paConfigs>
+    </globalConfigs>
+</audioPolicyConfiguration>

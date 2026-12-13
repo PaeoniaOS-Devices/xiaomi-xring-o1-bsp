@@ -160,6 +160,7 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
 int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t y,
                                   uint32_t minor, uint32_t major);
 int dijun_goodix_hal_pointer_up(struct dijun_goodix_hal *h);
+void dijun_goodix_hal_notify_screen_state(struct dijun_goodix_hal *h, bool screen_on);
 
 #ifdef __cplusplus
 }

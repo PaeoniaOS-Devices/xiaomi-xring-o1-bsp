@@ -1,0 +1,129 @@
+{
+    "process": "nfc_service",
+    "systemability": [
+        {
+            "name": 1140,
+            "libpath": "libnfc_service.z.so",
+            "run-on-create": true,
+            "auto-restart": true,
+            "distributed": false,
+            "dump_level": 1,
+            "min_hdi_proxy_version": [],
+            "start-on-demand": {
+                "commonevent": [
+                    {
+                        "name": "usual.event.USER_UNLOCKED",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "persist.nfc.switch.state",
+                                "value": "3"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "usual.event.BOOT_COMPLETED",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "persist.nfc.switch.state",
+                                "value": "3"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "usual.event.BOOT_COMPLETED",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "const.nfc.nfc_default_on",
+                                "value": "true"
+                            },
+                            {
+                                "eventId": "param",
+                                "name": "persist.nfc.first_time_enable",
+                                "value": "true"
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+        {
+            "name": 1142,
+            "libpath": "libnfc_service_ext.z.so",
+            "run-on-create": false,
+            "auto-restart": true,
+            "distributed": false,
+            "dump_level": 1,
+            "extension": [
+                "backup",
+                "restore"
+            ],
+            "min_hdi_proxy_version": [
+                "libnfc_proxy_1.1.z.so",
+                "libext_shb_proxy_1.0.z.so",
+                "libfactory_proxy_1.0.z.so"
+            ],
+            "start-on-demand": {
+                "commonevent": [
+                    {
+                        "name": "usual.event.nfc.action.ADAPTER_STATE_CHANGED",
+                        "value": "3"
+                    },
+                    {
+                        "name": "usual.event.POWER_CONNECTED",
+                        "value": "3",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "const.nfc.nfc_q_polling",
+                                "value": "true"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "usual.event.BOOT_COMPLETED",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "const.runmode",
+                                "value": "factory"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "usual.event.BOOT_COMPLETED",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "const.product.devicetype",
+                                "value": "wearable"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "usual.event.EXIT_SYSTEM_STR_MODE",
+                        "value": "1",
+                        "conditions": [
+                            {
+                                "eventId": "param",
+                                "name": "persist.nfc.watch_str_enable",
+                                "value": "1"
+                            }
+                        ]
+                    }
+                ]
+            },
+            "stop-on-demand": {
+                "recycle-delaytime": 300000,
+                "commonevent": [
+                    {
+                        "name": "usual.event.nfc.action.ADAPTER_STATE_CHANGED",
+                        "value": "1"
+                    }
+                ]
+            }
+        }
+    ]
+}

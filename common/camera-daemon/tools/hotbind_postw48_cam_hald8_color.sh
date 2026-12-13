@@ -8,7 +8,7 @@
 #   2. Pure Toybox POSIX sh: zero recursive force-remove, zero awk/sed/tr/perl, zero BRE alt-pipe, zero hi-dumper.
 #   3. KEEP_STOCK_SCENEBOARD: never touch SceneBoard, render_service, composer_host, foundation, or bms.
 #   4. Dual-path sync for /vendor/bin/dijun_camera_daemon and /vendor/bin/CameraDaemon ONLY;
-#      NEVER touch /container-vendor/vendor/bin/CameraDaemon.
+#      NEVER touch /container_vendor/vendor/bin/CameraDaemon.
 #   5. Collects power_host (chipset mnt ns) + CameraDaemon + camera_service + foundation mnt namespaces
 #      BEFORE stopping services on --rollback so chipset ns bind mounts never linger.
 #   6. Mandatory OLED screen-off shield (BRI=0 + doze_brightness=0) registered via EXIT/INT/TERM trap.
@@ -87,7 +87,7 @@ log_step() {
 if [ "$EFF_MODE" = "dry_run" ]; then
   printf '%s\n' \
     "=== POSTW48-CAM-HALD8_COLOR-R2 HOTBIND DRY-RUN (100% OFFLINE, FORCE_DRY_RUN=${DRY_RUN}, REQ=${REQ_MODE}) ===" \
-    "[GUARD] KEEP_STOCK_SCENEBOARD=1; front ov32b 256B-stride 1080p60+4K60 unlocked (8K=0, DNG=0); never touch /container-vendor/vendor/bin/CameraDaemon" \
+    "[GUARD] KEEP_STOCK_SCENEBOARD=1; front ov32b 256B-stride 1080p60+4K60 unlocked (8K=0, DNG=0); never touch /container_vendor/vendor/bin/CameraDaemon" \
     "[PLAN-1] Sidecar MS_BIND /data/vendor/dijun -> /data/vendor/dijun & ${SIDECAR_HOST_STAGE} -> /vendor/bin/xring_cam_host (isolated xring_isp_worker, lock=${CAM_LOCK}, default_borrow=${BORROW_SOCK})" \
     "[PLAN-2] OHOS unique mnt ns (init+power_host+CameraDaemon+camera_service+foundation) MS_BIND ${STAGE_DIR}/dijun_camera_daemon -> /vendor/bin/dijun_camera_daemon & /vendor/bin/CameraDaemon" \
     "[PLAN-3] OHOS unique mnt ns MS_BIND ${STAGE_DIR}/xring_cam_arbiter_stub -> /vendor/bin/xring_cam_arbiter_stub & ${STAGE_DIR}/CameraProfiles.json -> ${CAM_PROFILES_DST}" \

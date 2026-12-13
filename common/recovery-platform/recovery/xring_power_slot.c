@@ -449,23 +449,84 @@ static int teardown_wifi_for_power_cmd(const char *pfx, int is_dry) {
     return 1;
 }
 
-int xring_execute_multicall_power(xring_pwr_cmd_t cmd,
-                                  const char *dry_run_root) {
-    if (cmd <= XRING_PWR_CMD_NONE || cmd > XRING_PWR_CMD_POWEROFF) return -1;
+static int is_live_root_prefix(const char *p) {
+    if (!p || p[0] != '/') return 0;
+    const char *s = p;
+    while (*s) {
+        while (*s == '/') ++s;
+        if (!*s) return 1;
+        if (s[0] == '.' && (s[1] == '\0' || s[1] == '/')) {
+            ++s;
+            continue;
+        }
+        if (s[0] == '.' && s[1] == '.' && (s[2] == '\0' || s[2] == '/')) {
+            s += 2;
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
 
-    const int is_dry = (dry_run_root && dry_run_root[0]) ? 1 : 0;
-    const char *pfx = is_dry ? dry_run_root : "";
+int xring_ignore_power_transition_signals(void) {
+    static const int kPowerSigs[] = {
+        SIGHUP, SIGINT, SIGQUIT, SIGPIPE,
+        SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU
+    };
+    int rc = 0;
+    for (size_t i = 0U; i < sizeof(kPowerSigs) / sizeof(kPowerSigs[0]); ++i) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(kPowerSigs[i], &sa, NULL) != 0) {
+            rc = -1;
+        }
+    }
+    return rc;
+}
+
+int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
+                                     const xring_multicall_power_opts_t *opts) {
+    if (cmd <= XRING_PWR_CMD_NONE || cmd > XRING_PWR_CMD_POWEROFF || !opts) return -1;
+
+    const int is_dry = opts->dry_run ? 1 : 0;
+    const char *pfx = (opts->root_prefix && opts->root_prefix[0]) ? opts->root_prefix : "";
+    if (is_dry ? (!pfx[0] || is_live_root_prefix(pfx)) : (pfx[0] != '\0')) return -1;
+
+    char misc_p[512], bri_p[512], udc_p[512], state_p[512];
+    int n_misc = snprintf(misc_p, sizeof(misc_p), "%s/dev/block/by-name/misc", pfx);
+    int n_bri  = snprintf(bri_p,  sizeof(bri_p),  "%s/sys/class/backlight/panel0-backlight/brightness", pfx);
+    int n_udc  = snprintf(udc_p,  sizeof(udc_p),  "%s/config/usb_gadget/g1/UDC", pfx);
+    int n_st   = snprintf(state_p, sizeof(state_p), "%s/dry_run_power.state", pfx);
+    if (n_misc < 0 || (size_t)n_misc >= sizeof(misc_p) ||
+        n_bri  < 0 || (size_t)n_bri  >= sizeof(bri_p)  ||
+        n_udc  < 0 || (size_t)n_udc  >= sizeof(udc_p)  ||
+        n_st   < 0 || (size_t)n_st   >= sizeof(state_p)) {
+        return -1;
+    }
 
     static const char *const kMountPoints[] = {
         "/data", "/mnt/otg", "/mnt/persist", "/metadata",
         "/mnt/sys_prod", "/mnt/vendor", "/mnt/system"
     };
 
+    const int shield_sigs = (!is_dry || opts->ignore_signals) ? 1 : 0;
+    if (shield_sigs) {
+        /* Ignore SIGHUP/SIGINT/SIGQUIT/SIGPIPE/SIGTERM/SIGTSTP/SIGTTIN/SIGTTOU
+         * BEFORE wireless hdcd -t teardown or UDC unbind so `hdc shell '/bin/reboot'`
+         * session teardown or TTY hangup NEVER kills or stops this process before
+         * `__NR_reboot` reaches the kernel! */
+        (void)xring_ignore_power_transition_signals();
+    }
     if (!is_dry) {
-        /* Ignore SIGHUP/SIGPIPE so tearing down USB gadget during `hdc shell reboot bootloader`
-         * never kills this process before `__NR_reboot` reaches the kernel! */
-        (void)signal(SIGHUP, SIG_IGN);
-        (void)signal(SIGPIPE, SIG_IGN);
+        /* Detach from caller's session/process group when not already a group leader
+         * so parent shell/PTY teardown cannot disrupt the final kernel reboot. */
+        (void)setsid();
+    }
+
+    if (opts->before_wifi_teardown_cb) {
+        opts->before_wifi_teardown_cb(pfx, opts->user_ctx);
     }
 
     int wifi_td = teardown_wifi_for_power_cmd(pfx, is_dry);
@@ -479,11 +540,6 @@ int xring_execute_multicall_power(xring_pwr_cmd_t cmd,
         }
         sync();
     }
-
-    char misc_p[512], bri_p[512], udc_p[512];
-    snprintf(misc_p, sizeof(misc_p), "%s/dev/block/by-name/misc", pfx);
-    snprintf(bri_p,  sizeof(bri_p),  "%s/sys/class/backlight/panel0-backlight/brightness", pfx);
-    snprintf(udc_p,  sizeof(udc_p),  "%s/config/usb_gadget/g1/UDC", pfx);
 
     int bcb_rc = 0;
     const char *mode_name = "system";
@@ -527,28 +583,42 @@ int xring_execute_multicall_power(xring_pwr_cmd_t cmd,
             return -1;
     }
 
+    if (!is_dry) {
+        /* Flush misc BCB/DJBC before dropping UDC so post-unbind reboot has minimal race window. */
+        sync();
+    }
+
     int bri_rc = write_str_file_trunc(bri_p, "0\n");
     int udc_rc = write_str_file_trunc(udc_p, "\n");
+    if (opts->after_udc_unbind_cb) {
+        opts->after_udc_unbind_cb(udc_p, udc_rc, opts->user_ctx);
+    }
 
     if (is_dry) {
-        char state_p[512];
-        snprintf(state_p, sizeof(state_p), "%s/dry_run_power.state", pfx);
         int sfd = open(state_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (sfd >= 0) {
             char line[256];
             int n = snprintf(line, sizeof(line),
-                             "target=%s\nkernel_call=%s\nbcb_rc=%d\nbri_rc=%d\nudc_rc=%d\nwifi_teardown=%d\nunmount_data=1\n",
-                             mode_name, kcall_name, bcb_rc, bri_rc, udc_rc, wifi_td);
+                             "target=%s\nkernel_call=%s\nbcb_rc=%d\nbri_rc=%d\nudc_rc=%d\nwifi_teardown=%d\nunmount_data=1\nsig_shield=%d\n",
+                             mode_name, kcall_name, bcb_rc, bri_rc, udc_rc, wifi_td, shield_sigs);
             if (n > 0) {
-                ssize_t wr = write(sfd, line, (size_t)n);
+                size_t wn = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1U);
+                ssize_t wr = write(sfd, line, wn);
                 (void)wr;
             }
             close(sfd);
         }
+        if (opts->before_kcall_cb) {
+            opts->before_kcall_cb(cmd, kcall_name, opts->user_ctx);
+        }
         return (bcb_rc == 0 && bri_rc == 0 && udc_rc == 0) ? 0 : -3;
     }
 
-    sync();
+    /* No duplicate post-UDC sync(): misc BCB/DJBC was already synced before UDC unbind,
+     * and xring_reboot_*()/xring_power_off() invoke the final sync() right before __NR_reboot. */
+    if (opts->before_kcall_cb) {
+        opts->before_kcall_cb(cmd, kcall_name, opts->user_ctx);
+    }
     switch (cmd) {
         case XRING_PWR_CMD_REBOOT_SYSTEM:     xring_reboot_system();     break;
         case XRING_PWR_CMD_REBOOT_BOOTLOADER: xring_reboot_bootloader(); break;
@@ -558,6 +628,17 @@ int xring_execute_multicall_power(xring_pwr_cmd_t cmd,
         default: break;
     }
     return 0;
+}
+
+int xring_execute_multicall_power(xring_pwr_cmd_t cmd,
+                                  const char *dry_run_root) {
+    const int is_dry = (dry_run_root && dry_run_root[0]) ? 1 : 0;
+    xring_multicall_power_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.root_prefix = is_dry ? dry_run_root : "";
+    opts.dry_run = is_dry;
+    opts.ignore_signals = is_dry ? 0 : 1;
+    return xring_execute_multicall_power_ex(cmd, &opts);
 }
 
 int xring_probe_userdata_configs_ro(const char *userdata_blk,

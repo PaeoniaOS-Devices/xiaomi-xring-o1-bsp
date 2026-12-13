@@ -28,6 +28,8 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -123,6 +125,194 @@ static uint32_t enc_rb_ue(const uint8_t *buf, size_t len, size_t *bp, int *ovf)
     return (lz == 0u) ? 0u : (((1u << lz) - 1u) + enc_rb_bits(buf, len, bp, lz, ovf));
 }
 
+static int32_t enc_rb_se(const uint8_t *buf, size_t len, size_t *bp, int *ovf)
+{
+    uint32_t c = enc_rb_ue(buf, len, bp, ovf);
+    if (*ovf) return 0;
+    return (c & 1u) ? (int32_t)((c + 1u) >> 1) : -(int32_t)(c >> 1);
+}
+
+/* ITU-T H.264 Table A-1 & libvpuenc.so::EncGetLevelIdx accepted level_idc selector.
+ * Never over-declares 5.2 on 864x1920@60 (uses 4.2) and never under-declares 4K60/8K. */
+static uint32_t select_h264_level_idc(uint32_t width, uint32_t height,
+                                      uint32_t fps, uint32_t bitrate_bps)
+{
+    uint32_t w = (width >= 16u) ? width : 320u;
+    uint32_t h = (height >= 16u) ? height : 240u;
+    uint32_t u_fps = (fps >= 1u && fps <= 240u) ? fps : 30u;
+    uint64_t mb_w = ((uint64_t)w + 15ULL) / 16ULL;
+    uint64_t mb_h = ((uint64_t)h + 15ULL) / 16ULL;
+    uint64_t fs = mb_w * mb_h;
+    uint64_t mbps = fs * (uint64_t)u_fps;
+    uint64_t max_dim = (mb_w > mb_h) ? mb_w : mb_h;
+    uint64_t max_dim_sq = max_dim * max_dim;
+
+    static const struct {
+        uint32_t level_idc;
+        uint64_t max_fs;
+        uint64_t max_mbps;
+        uint32_t max_br_main;
+    } k_h264_tbl[] = {
+        { 30u,   1620ULL,    40500ULL,  10000000u },
+        { 31u,   3600ULL,   108000ULL,  14000000u },
+        { 32u,   5120ULL,   216000ULL,  20000000u },
+        { 41u,   8192ULL,   245760ULL,  50000000u },
+        { 42u,   8704ULL,   522240ULL,  50000000u },
+        { 50u,  22080ULL,   589824ULL, 135000000u },
+        { 51u,  36864ULL,   983040ULL, 240000000u },
+        { 52u,  36864ULL,  2073600ULL, 240000000u },
+        { 60u, 139264ULL,  4177920ULL, 240000000u },
+        { 61u, 139264ULL,  8355840ULL, 480000000u },
+        { 62u, 139264ULL, 16711680ULL, 800000000u },
+    };
+    for (size_t i = 0u; i < sizeof(k_h264_tbl) / sizeof(k_h264_tbl[0]); i++) {
+        if (fs <= k_h264_tbl[i].max_fs &&
+            mbps <= k_h264_tbl[i].max_mbps &&
+            max_dim_sq <= k_h264_tbl[i].max_fs * 8ULL &&
+            (bitrate_bps == 0u || bitrate_bps <= k_h264_tbl[i].max_br_main)) {
+            return k_h264_tbl[i].level_idc;
+        }
+    }
+    return 62u;
+}
+
+/* ITU-T H.265 Table A.8/A.9 Main Tier & libvpuenc.so::EncGetLevelIdx accepted level_idc selector. */
+static uint32_t select_hevc_level_idc(uint32_t width, uint32_t height,
+                                      uint32_t fps, uint32_t bitrate_bps)
+{
+    uint32_t w = (width >= 16u) ? width : 320u;
+    uint32_t h = (height >= 16u) ? height : 240u;
+    uint32_t u_fps = (fps >= 1u && fps <= 240u) ? fps : 30u;
+    uint64_t aw = ((uint64_t)w + 7ULL) & ~7ULL;
+    uint64_t ah = ((uint64_t)h + 7ULL) & ~7ULL;
+    uint64_t luma_ps = aw * ah;
+    uint64_t luma_sr = luma_ps * (uint64_t)u_fps;
+    uint64_t max_dim = (aw > ah) ? aw : ah;
+    uint64_t max_dim_sq = max_dim * max_dim;
+
+    static const struct {
+        uint32_t level_idc;
+        uint64_t max_luma_ps;
+        uint64_t max_luma_sr;
+        uint32_t max_br_main;
+    } k_hevc_tbl[] = {
+        {  93u,   983040ULL,   33177600ULL,  10000000u },
+        { 120u,  2228224ULL,   66846720ULL,  12000000u },
+        { 123u,  2228224ULL,  133693440ULL,  20000000u },
+        { 150u,  8912896ULL,  267386880ULL,  25000000u },
+        { 153u,  8912896ULL,  534773760ULL,  40000000u },
+        { 156u,  8912896ULL, 1069547520ULL,  60000000u },
+        { 180u, 35651584ULL, 1069547520ULL,  60000000u },
+        { 183u, 35651584ULL, 2139095040ULL, 120000000u },
+        { 186u, 35651584ULL, 4278190080ULL, 240000000u },
+    };
+    for (size_t i = 0u; i < sizeof(k_hevc_tbl) / sizeof(k_hevc_tbl[0]); i++) {
+        if (luma_ps <= k_hevc_tbl[i].max_luma_ps &&
+            luma_sr <= k_hevc_tbl[i].max_luma_sr &&
+            max_dim_sq <= k_hevc_tbl[i].max_luma_ps * 8ULL &&
+            (bitrate_bps == 0u || bitrate_bps <= k_hevc_tbl[i].max_br_main)) {
+            return k_hevc_tbl[i].level_idc;
+        }
+    }
+    return 186u;
+}
+
+static int find_avc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen,
+                                     size_t *out_vui_bit, uint32_t *out_max_ref)
+{
+    size_t bp = 0u;
+    int ovf = 0;
+    uint32_t profile_idc = enc_rb_bits(rbsp, rlen, &bp, 8u, &ovf);
+    (void)enc_rb_bits(rbsp, rlen, &bp, 8u, &ovf); /* constraint_set + reserved */
+    (void)enc_rb_bits(rbsp, rlen, &bp, 8u, &ovf); /* level_idc */
+    uint32_t sps_id = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+    if (ovf || sps_id > 31u) return -1;
+    if (profile_idc == 100u || profile_idc == 110u || profile_idc == 122u ||
+        profile_idc == 244u || profile_idc == 44u  || profile_idc == 83u  ||
+        profile_idc == 86u  || profile_idc == 118u || profile_idc == 128u ||
+        profile_idc == 138u || profile_idc == 139u || profile_idc == 134u ||
+        profile_idc == 135u) {
+        uint32_t cidc = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+        if (ovf || cidc > 3u) return -1;
+        if (cidc == 3u) (void)enc_rb_bit(rbsp, rlen, &bp, &ovf);
+        uint32_t bdl = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+        uint32_t bdc = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+        if (ovf || bdl > 6u || bdc > 6u) return -1;
+        (void)enc_rb_bit(rbsp, rlen, &bp, &ovf); /* qpprime_y_zero_transform_bypass_flag */
+        if (enc_rb_bit(rbsp, rlen, &bp, &ovf)) { /* seq_scaling_matrix_present_flag */
+            uint32_t cnt = (cidc != 3u) ? 8u : 12u;
+            for (uint32_t i = 0u; i < cnt && !ovf; i++) {
+                if (enc_rb_bit(rbsp, rlen, &bp, &ovf)) {
+                    uint32_t sz = (i < 6u) ? 16u : 64u;
+                    int32_t last_scale = 8, next_scale = 8;
+                    for (uint32_t j = 0u; j < sz && !ovf; j++) {
+                        if (next_scale != 0) {
+                            int32_t delta = enc_rb_se(rbsp, rlen, &bp, &ovf);
+                            if (ovf || delta < -128 || delta > 127) return -1;
+                            next_scale = (int32_t)(((uint32_t)last_scale + (uint32_t)delta) & 0xFFu);
+                        }
+                        last_scale = (next_scale == 0) ? last_scale : next_scale;
+                    }
+                }
+            }
+        }
+    }
+    uint32_t log2_fn = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+    uint32_t poc_type = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+    if (ovf || log2_fn > 12u || poc_type > 2u) return -1;
+    if (poc_type == 0u) {
+        uint32_t log2_poc = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+        if (ovf || log2_poc > 12u) return -1;
+    } else if (poc_type == 1u) {
+        (void)enc_rb_bit(rbsp, rlen, &bp, &ovf);
+        (void)enc_rb_se(rbsp, rlen, &bp, &ovf);
+        (void)enc_rb_se(rbsp, rlen, &bp, &ovf);
+        uint32_t nref = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+        if (ovf || nref > 255u) return -1;
+        for (uint32_t i = 0u; i < nref && !ovf; i++) {
+            (void)enc_rb_se(rbsp, rlen, &bp, &ovf);
+        }
+    }
+    uint32_t max_ref = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+    if (ovf || max_ref > 16u) return -1;
+    (void)enc_rb_bit(rbsp, rlen, &bp, &ovf); /* gaps_in_frame_num_value_allowed_flag */
+    (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);  /* pic_width_in_mbs_minus1 */
+    (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);  /* pic_height_in_map_units_minus1 */
+    uint32_t fmbs = enc_rb_bit(rbsp, rlen, &bp, &ovf);
+    if (!fmbs) (void)enc_rb_bit(rbsp, rlen, &bp, &ovf); /* mb_adaptive_frame_field_flag */
+    (void)enc_rb_bit(rbsp, rlen, &bp, &ovf); /* direct_8x8_inference_flag */
+    if (enc_rb_bit(rbsp, rlen, &bp, &ovf)) { /* frame_cropping_flag */
+        for (int k = 0; k < 4; k++) (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
+    }
+    if (ovf || bp >= rlen * 8u) return -1;
+    *out_vui_bit = bp;
+    if (out_max_ref) *out_max_ref = max_ref;
+    return 0;
+}
+
+static int skip_hevc_scaling_list_data(const uint8_t *rbsp, size_t rlen, size_t *bp, int *ovf)
+{
+    for (uint32_t sid = 0u; sid < 4u && !*ovf; sid++) {
+        uint32_t step = (sid == 3u) ? 3u : 1u;
+        uint32_t coef_num = (sid == 0u) ? 16u : 64u;
+        for (uint32_t mid = 0u; mid < 6u && !*ovf; mid += step) {
+            if (!enc_rb_bit(rbsp, rlen, bp, ovf)) {
+                (void)enc_rb_ue(rbsp, rlen, bp, ovf); /* scaling_list_pred_matrix_id_delta */
+            } else {
+                if (sid > 1u) {
+                    int32_t dc = enc_rb_se(rbsp, rlen, bp, ovf);
+                    if (*ovf || dc < -7 || dc > 247) return -1;
+                }
+                for (uint32_t k = 0u; k < coef_num && !*ovf; k++) {
+                    int32_t d = enc_rb_se(rbsp, rlen, bp, ovf);
+                    if (*ovf || d < -128 || d > 127) return -1;
+                }
+            }
+        }
+    }
+    return *ovf ? -1 : 0;
+}
+
 static int find_hevc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen, size_t *out_vui_bit)
 {
     size_t bp = 0u;
@@ -136,8 +326,15 @@ static int find_hevc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen, size_t *
     (void)enc_rb_bits(rbsp, rlen, &bp, 32u, &ovf);
     if (max_sub > 0u) {
         uint32_t sp[8], sl[8];
-        for (uint32_t i = 0u; i < 8u; i++) sp[i] = enc_rb_bit(rbsp, rlen, &bp, &ovf);
-        for (uint32_t i = 0u; i < 8u; i++) sl[i] = enc_rb_bit(rbsp, rlen, &bp, &ovf);
+        memset(sp, 0, sizeof(sp));
+        memset(sl, 0, sizeof(sl));
+        for (uint32_t i = 0u; i < max_sub; i++) {
+            sp[i] = enc_rb_bit(rbsp, rlen, &bp, &ovf);
+            sl[i] = enc_rb_bit(rbsp, rlen, &bp, &ovf);
+        }
+        for (uint32_t i = max_sub; i < 8u; i++) {
+            (void)enc_rb_bits(rbsp, rlen, &bp, 2u, &ovf);
+        }
         for (uint32_t i = 0u; i < max_sub; i++) {
             if (sp[i]) { (void)enc_rb_bits(rbsp, rlen, &bp, 32u, &ovf); (void)enc_rb_bits(rbsp, rlen, &bp, 32u, &ovf); (void)enc_rb_bits(rbsp, rlen, &bp, 24u, &ovf); }
             if (sl[i]) (void)enc_rb_bits(rbsp, rlen, &bp, 8u, &ovf);
@@ -154,8 +351,9 @@ static int find_hevc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen, size_t *
     }
     (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
     (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
-    uint32_t log2_poc = enc_rb_ue(rbsp, rlen, &bp, &ovf) + 4u;
-    if (log2_poc > 16u) return -1;
+    uint32_t raw_poc = enc_rb_ue(rbsp, rlen, &bp, &ovf);
+    if (ovf || raw_poc > 12u) return -1;
+    uint32_t log2_poc = raw_poc + 4u;
     uint32_t ord = enc_rb_bit(rbsp, rlen, &bp, &ovf);
     for (uint32_t i = ord ? 0u : max_sub; i <= max_sub; i++) {
         (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
@@ -164,7 +362,9 @@ static int find_hevc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen, size_t *
     }
     for (int k = 0; k < 6; k++) (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
     if (enc_rb_bit(rbsp, rlen, &bp, &ovf)) {
-        if (enc_rb_bit(rbsp, rlen, &bp, &ovf)) return -1;
+        if (enc_rb_bit(rbsp, rlen, &bp, &ovf)) {
+            if (skip_hevc_scaling_list_data(rbsp, rlen, &bp, &ovf) != 0) return -1;
+        }
     }
     (void)enc_rb_bit(rbsp, rlen, &bp, &ovf);
     (void)enc_rb_bit(rbsp, rlen, &bp, &ovf);
@@ -185,16 +385,17 @@ static int find_hevc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen, size_t *
             (void)enc_rb_bit(rbsp, rlen, &bp, &ovf);
             (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
             uint32_t used = 0u;
-            for (uint32_t j = 0u; j <= rps_pocs[idx - 1u] && j < 32u; j++) {
+            for (uint32_t j = 0u; j <= rps_pocs[idx - 1u] && j <= 32u; j++) {
                 uint32_t u = enc_rb_bit(rbsp, rlen, &bp, &ovf);
                 uint32_t d = (!u) ? enc_rb_bit(rbsp, rlen, &bp, &ovf) : 1u;
                 if (u || d) used++;
             }
+            if (used > 32u) return -1;
             rps_pocs[idx] = used;
         } else {
             uint32_t neg = enc_rb_ue(rbsp, rlen, &bp, &ovf);
             uint32_t pos = enc_rb_ue(rbsp, rlen, &bp, &ovf);
-            if (neg + pos > 32u) return -1;
+            if (ovf || neg > 32u || pos > 32u || (neg + pos) > 32u) return -1;
             for (uint32_t j = 0u; j < neg + pos; j++) {
                 (void)enc_rb_ue(rbsp, rlen, &bp, &ovf);
                 (void)enc_rb_bit(rbsp, rlen, &bp, &ovf);
@@ -214,20 +415,25 @@ static int find_hevc_sps_vui_flag_bit(const uint8_t *rbsp, size_t rlen, size_t *
     return 0;
 }
 
-static void write_vui_color_bits(struct dijun_bw *bw, int is_hevc,
-                                 uint8_t primaries, uint8_t transfer,
-                                 uint8_t matrix, uint8_t full_range)
+static void write_vui_bits_ex(struct dijun_bw *bw, int is_hevc, int emit_color,
+                              uint8_t primaries, uint8_t transfer,
+                              uint8_t matrix, uint8_t full_range,
+                              uint32_t max_dec_frame_buffering)
 {
     bw_put_bit(bw, 1u); /* vui_parameters_present_flag = 1 */
     bw_put_bit(bw, 0u); /* aspect_ratio_info_present_flag */
     bw_put_bit(bw, 0u); /* overscan_info_present_flag */
-    bw_put_bit(bw, 1u); /* video_signal_type_present_flag = 1 */
-    bw_put_bits(bw, 5u, 3); /* video_format = 5 (Unspecified) */
-    bw_put_bit(bw, full_range ? 1u : 0u);
-    bw_put_bit(bw, 1u); /* colour_description_present_flag = 1 */
-    bw_put_bits(bw, primaries, 8);
-    bw_put_bits(bw, transfer, 8);
-    bw_put_bits(bw, matrix, 8);
+    if (emit_color) {
+        bw_put_bit(bw, 1u); /* video_signal_type_present_flag = 1 */
+        bw_put_bits(bw, 5u, 3); /* video_format = 5 (Unspecified) */
+        bw_put_bit(bw, full_range ? 1u : 0u);
+        bw_put_bit(bw, 1u); /* colour_description_present_flag = 1 */
+        bw_put_bits(bw, primaries, 8);
+        bw_put_bits(bw, transfer, 8);
+        bw_put_bits(bw, matrix, 8);
+    } else {
+        bw_put_bit(bw, 0u); /* video_signal_type_present_flag = 0 */
+    }
     bw_put_bit(bw, 0u); /* chroma_loc_info_present_flag */
     if (is_hevc) {
         bw_put_bit(bw, 0u); /* neutral_chroma_indication_flag */
@@ -238,17 +444,30 @@ static void write_vui_color_bits(struct dijun_bw *bw, int is_hevc,
         bw_put_bit(bw, 0u); /* bitstream_restriction_flag */
         bw_put_bit(bw, 0u); /* sps_extension_present_flag */
     } else {
+        uint32_t dpb_lim = (max_dec_frame_buffering >= 1u && max_dec_frame_buffering <= 16u)
+                               ? max_dec_frame_buffering
+                               : 1u;
         bw_put_bit(bw, 0u); /* timing_info_present_flag */
         bw_put_bit(bw, 0u); /* nal_hrd_parameters_present_flag */
         bw_put_bit(bw, 0u); /* vcl_hrd_parameters_present_flag */
         bw_put_bit(bw, 0u); /* pic_struct_present_flag */
-        bw_put_bit(bw, 0u); /* bitstream_restriction_flag */
+        /* MOD04-R3B: Always emit H.264 bitstream_restriction_flag=1 so decoders never inflate
+         * DPB to MaxDpbFrames=16 (fixes rc=-34 need_bufs=17 expansion on gallery playback). */
+        bw_put_bit(bw, 1u); /* bitstream_restriction_flag = 1 */
+        bw_put_bit(bw, 1u); /* motion_vectors_over_pic_boundaries_flag = 1 */
+        bw_put_ue(bw, 0u);  /* max_bytes_per_pic_denom = 0 */
+        bw_put_ue(bw, 0u);  /* max_bits_per_mb_denom = 0 */
+        bw_put_ue(bw, 15u); /* log2_max_mv_length_horizontal = 15 (covers 8K) */
+        bw_put_ue(bw, 15u); /* log2_max_mv_length_vertical = 15 (covers 8K) */
+        bw_put_ue(bw, 0u);  /* max_num_reorder_frames = 0 (IPPP zero-reorder) */
+        bw_put_ue(bw, dpb_lim); /* max_dec_frame_buffering (>= max_num_ref_frames) */
     }
     bw_put_rbsp_trailing(bw);
 }
 
 static size_t build_full_hevc_sps_nal(uint8_t *nal, size_t cap,
                                       uint32_t width, uint32_t height, uint32_t bit_depth,
+                                      uint32_t fps, uint32_t bitrate_bps,
                                       uint8_t primaries, uint8_t transfer,
                                       uint8_t matrix, uint8_t full_range)
 {
@@ -260,6 +479,8 @@ static size_t build_full_hevc_sps_nal(uint8_t *nal, size_t cap,
     uint32_t prof = (bit_depth == 10u) ? 2u : 1u; /* Main10=2, Main=1 */
     uint32_t aligned_w = (width + 7u) & ~7u;
     uint32_t aligned_h = (height + 7u) & ~7u;
+    uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, fps);
+    uint32_t hevc_lvl = select_hevc_level_idc(width, height, fps, eff_br);
     bw_put_bits(&bw, 0u, 4); /* vps_id */
     bw_put_bits(&bw, 0u, 3); /* max_sub_layers_minus1 */
     bw_put_bit(&bw, 1u);     /* temporal_id_nesting_flag */
@@ -269,7 +490,7 @@ static size_t build_full_hevc_sps_nal(uint8_t *nal, size_t cap,
     bw_put_bits(&bw, (prof == 2u) ? 0x20000000u : 0x40000000u, 32);
     bw_put_bits(&bw, 0xB0000000u, 32);
     bw_put_bits(&bw, 0u, 16);
-    bw_put_bits(&bw, (width > 1920u) ? 153u : 123u, 8); /* level 5.1 / 4.1 */
+    bw_put_bits(&bw, hevc_lvl, 8);
     bw_put_ue(&bw, 0u); /* sps_id */
     bw_put_ue(&bw, 1u); /* chroma_format_idc = 4:2:0 */
     bw_put_ue(&bw, aligned_w);
@@ -304,12 +525,13 @@ static size_t build_full_hevc_sps_nal(uint8_t *nal, size_t cap,
     bw_put_bit(&bw, 0u); /* long_term_ref_pics */
     bw_put_bit(&bw, 1u); /* sps_temporal_mvp */
     bw_put_bit(&bw, 1u); /* strong_intra_smoothing */
-    write_vui_color_bits(&bw, 1, primaries, transfer, matrix, full_range);
+    write_vui_bits_ex(&bw, 1, 1, primaries, transfer, matrix, full_range, 1u);
     return bw.overflow ? 0u : (2u + bw.byte_pos);
 }
 
 static size_t build_full_avc_sps_nal(uint8_t *nal, size_t cap,
                                      uint32_t width, uint32_t height, uint32_t bit_depth,
+                                     uint32_t fps, uint32_t bitrate_bps, int emit_color,
                                      uint8_t primaries, uint8_t transfer,
                                      uint8_t matrix, uint8_t full_range)
 {
@@ -320,9 +542,11 @@ static size_t build_full_avc_sps_nal(uint8_t *nal, size_t cap,
     uint32_t prof = (bit_depth == 10u) ? 110u : 100u; /* High10=110, High=100 */
     uint32_t mb_w = (width + 15u) / 16u;
     uint32_t mb_h = (height + 15u) / 16u;
+    uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, fps);
+    uint32_t avc_lvl = select_h264_level_idc(width, height, fps, eff_br);
     bw_put_bits(&bw, prof, 8);
     bw_put_bits(&bw, 0u, 8);
-    bw_put_bits(&bw, (width > 1920u) ? 51u : 41u, 8);
+    bw_put_bits(&bw, avc_lvl, 8);
     bw_put_ue(&bw, 0u); /* sps_id */
     bw_put_ue(&bw, 1u); /* chroma_format_idc = 1 (4:2:0) */
     bw_put_ue(&bw, (bit_depth == 10u) ? 2u : 0u);
@@ -346,32 +570,48 @@ static size_t build_full_avc_sps_nal(uint8_t *nal, size_t cap,
     } else {
         bw_put_bit(&bw, 0u);
     }
-    write_vui_color_bits(&bw, 0, primaries, transfer, matrix, full_range);
+    write_vui_bits_ex(&bw, 0, emit_color, primaries, transfer, matrix, full_range, 1u);
     return bw.overflow ? 0u : (1u + bw.byte_pos);
 }
 
-/* Rewrite SPS VUI in Annex-B parameter set header buffer (in-place / bounded) */
+/* Rewrite SPS VUI in Annex-B parameter set header buffer (in-place / bounded).
+ * - For H.264: ALWAYS emits bitstream_restriction_flag=1 (max_num_reorder_frames=0,
+ *   max_dec_frame_buffering=clamp(max_num_ref_frames,1,16)) to avoid MaxDpbFrames=16
+ *   decoder pool expansion; also emits BT.709/HDR colour_description when applicable.
+ * - For HEVC: emits colour_description when explicit VUI / HDR / RGB32 BT.709 applies. */
 static uint32_t inject_vui_into_stream_hdr(const struct dijun_vpu_hw_session *sess,
+                                           int rgb32_bt709_src,
                                            uint8_t *hdr_buf, uint32_t hdr_len, uint32_t max_cap)
 {
     if (!sess || !hdr_buf || hdr_len < 6u) return hdr_len;
+    int is_hevc = (sess->codec_type == DIJUN_VPU_CODEC_HEVC) ? 1 : 0;
+    int emit_color = 1;
     uint8_t vp = sess->hw_vui_primaries;
     uint8_t vt = sess->hw_vui_transfer;
     uint8_t vm = sess->hw_vui_matrix;
     uint8_t vfr = sess->hw_vui_full_range;
     if (!sess->hw_vui_present && sess->hw_hdr_mode == 0u && !sess->hw_hdr_vivid) {
-        return hdr_len;
-    }
-    if (!sess->hw_vui_present) {
+        if (!rgb32_bt709_src && !dijun_vpu_fmt_is_rgb32(sess->color_format)) {
+            if (is_hevc) {
+                return hdr_len;
+            }
+            emit_color = 0;
+            vp = 2u; vt = 2u; vm = 2u; vfr = 0u;
+        } else {
+            vp = 1u;  /* BT.709 colour_primaries */
+            vt = 1u;  /* BT.709 transfer_characteristics */
+            vm = 1u;  /* BT.709 matrix_coeffs */
+            vfr = 0u; /* video_full_range_flag = 0 (limited range) */
+        }
+    } else if (!sess->hw_vui_present) {
         vp = 9u;
         vt = (sess->hw_hdr_mode == 1u) ? 16u : 18u;
         vm = 9u;
         vfr = 0u;
     }
 
-    uint8_t out_buf[512];
+    uint8_t out_buf[1024];
     size_t out_pos = 0u;
-    int is_hevc = (sess->codec_type == DIJUN_VPU_CODEC_HEVC) ? 1 : 0;
     uint32_t bd = (sess->bit_depth == 10u || dijun_vpu_fmt_is_p010(sess->color_format)) ? 10u : 8u;
 
     size_t i = 0u;
@@ -399,10 +639,10 @@ static uint32_t inject_vui_into_stream_hdr(const struct dijun_vpu_hw_session *se
         int is_sps = is_hevc ? (nal_len >= 2u && ((hdr_buf[ns] >> 1) & 0x3Fu) == 33u)
                              : (nal_len >= 1u && (hdr_buf[ns] & 0x1Fu) == 7u);
         if (is_sps) {
-            uint8_t new_sps[256];
+            uint8_t new_sps[512];
             size_t new_sps_len = 0u;
-            if (is_hevc && nal_len > 8u) {
-                uint8_t rbsp[256];
+            if (is_hevc && nal_len > 8u && nal_len - 2u <= sizeof(new_sps)) {
+                uint8_t rbsp[512];
                 size_t rlen = enc_unescape_rbsp(hdr_buf + ns + 2u, nal_len - 2u, rbsp, sizeof(rbsp));
                 size_t vui_bit = 0u;
                 if (find_hevc_sps_vui_flag_bit(rbsp, rlen, &vui_bit) == 0) {
@@ -414,17 +654,36 @@ static uint32_t inject_vui_into_stream_hdr(const struct dijun_vpu_hw_session *se
                         uint32_t bit = (rbsp[b >> 3] >> (7u - (b & 7u))) & 1u;
                         bw_put_bit(&bw, bit);
                     }
-                    write_vui_color_bits(&bw, 1, vp, vt, vm, vfr);
+                    write_vui_bits_ex(&bw, 1, emit_color, vp, vt, vm, vfr, 1u);
                     if (!bw.overflow) new_sps_len = 2u + bw.byte_pos;
                 }
+            } else if (!is_hevc && nal_len > 8u && nal_len - 1u <= sizeof(new_sps)) {
+                uint8_t rbsp[512];
+                size_t rlen = enc_unescape_rbsp(hdr_buf + ns + 1u, nal_len - 1u, rbsp, sizeof(rbsp));
+                size_t vui_bit = 0u;
+                uint32_t max_ref = 1u;
+                if (find_avc_sps_vui_flag_bit(rbsp, rlen, &vui_bit, &max_ref) == 0) {
+                    new_sps[0] = hdr_buf[ns];
+                    struct dijun_bw bw;
+                    bw_init(&bw, new_sps + 1u, sizeof(new_sps) - 1u);
+                    for (size_t b = 0u; b < vui_bit; b++) {
+                        uint32_t bit = (rbsp[b >> 3] >> (7u - (b & 7u))) & 1u;
+                        bw_put_bit(&bw, bit);
+                    }
+                    uint32_t dpb_lim = (max_ref >= 1u && max_ref <= 16u) ? max_ref : 1u;
+                    write_vui_bits_ex(&bw, 0, emit_color, vp, vt, vm, vfr, dpb_lim);
+                    if (!bw.overflow) new_sps_len = 1u + bw.byte_pos;
+                }
             } else if (nal_len <= 8u) {
-                /* Mock stub SPS -> upgrade to full valid ITU-T SPS + VUI */
+                /* Mock stub SPS -> upgrade to full valid ITU-T SPS + VUI/DPB restriction */
                 new_sps_len = is_hevc
                                   ? build_full_hevc_sps_nal(new_sps, sizeof(new_sps),
                                                             sess->width, sess->height, bd,
+                                                            sess->fps, sess->bitrate,
                                                             vp, vt, vm, vfr)
                                   : build_full_avc_sps_nal(new_sps, sizeof(new_sps),
                                                            sess->width, sess->height, bd,
+                                                           sess->fps, sess->bitrate, emit_color,
                                                            vp, vt, vm, vfr);
             }
             if (new_sps_len > 0u &&
@@ -538,65 +797,647 @@ static size_t find_first_vcl_start_offset(const uint8_t *bs, size_t len, uint32_
     return len;
 }
 
-/* Screen Recording Fast-Path:
- * AArch64 NEON + exact scalar ITU-R BT.709 Limited-Range RGBA_8888 / BGRA_8888 -> NV12
- * directly into EWL linear DMA memory so VC8000E encodes Graphic Surface frames at 60fps
- * even on cores with rgbEnabled==0 ("RGB input core not supported"). */
-static void convert_rgb32_to_nv12_bt709(const uint8_t *src_rgb, uint32_t src_stride_b,
-                                        int is_bgra, uint32_t width, uint32_t height,
-                                        uint8_t *dst_y, uint8_t *dst_uv, uint32_t dst_stride_b)
+/* + Mod04 C6 Screen Recording Fast-Path:
+ * Single-pass fused 2-row AArch64 NEON + bit-exact scalar (max_diff == 0) ITU-R BT.709
+ * Limited-Range RGBA_8888 / RGBX_8888 / BGRA_8888 / BGRX_8888 -> NV12 (Alpha/X ignored).
+ * Cuts RGB source memory read bandwidth in half vs separate Y and UV passes. */
+static inline uint8_t bt709_y_u8(uint32_t r, uint32_t g, uint32_t b)
 {
-    for (uint32_t y = 0u; y < height; y++) {
-        const uint8_t *srow = src_rgb + (size_t)y * src_stride_b;
-        uint8_t *dy = dst_y + (size_t)y * dst_stride_b;
-        uint32_t x = 0u;
+    uint32_t yv = ((47u * r + 157u * g + 16u * b + 128u) >> 8) + 16u;
+    return (uint8_t)(yv > 235u ? 235u : yv);
+}
+
+static inline void bt709_uv_2x2_scalar(const uint8_t *p00, const uint8_t *p01,
+                                       const uint8_t *p10, const uint8_t *p11,
+                                       uint32_t r_off, uint32_t b_off,
+                                       uint8_t *out_u, uint8_t *out_v)
+{
+    uint32_t r = ((uint32_t)p00[r_off] + p01[r_off] + p10[r_off] + p11[r_off] + 2u) >> 2;
+    uint32_t g = ((uint32_t)p00[1] + p01[1] + p10[1] + p11[1] + 2u) >> 2;
+    uint32_t b = ((uint32_t)p00[b_off] + p01[b_off] + p10[b_off] + p11[b_off] + 2u) >> 2;
+    /* Exact algebraic identity with ((-26*r - 86*g + 112*b + 128) >> 8) + 128 in unsigned 16/32-bit:
+     * range [4336, 61456] -> [16, 240] with zero negative shift and zero wraparound. */
+    uint32_t u = (32896u + 112u * b - 26u * r - 86u * g) >> 8;
+    uint32_t v = (32896u + 112u * r - 102u * g - 10u * b) >> 8;
+    if (u < 16u) u = 16u; else if (u > 240u) u = 240u;
+    if (v < 16u) v = 16u; else if (v > 240u) v = 240u;
+    *out_u = (uint8_t)u;
+    *out_v = (uint8_t)v;
+}
+
 #if defined(__aarch64__)
-        const uint8x8_t w_r = vdup_n_u8(47u);
-        const uint8x8_t w_g = vdup_n_u8(157u);
-        const uint8x8_t w_b = vdup_n_u8(16u);
-        const uint8x8_t y_off = vdup_n_u8(16u);
-        for (; x + 8u <= width; x += 8u) {
-            uint8x8x4_t px = vld4_u8(srow + (size_t)x * 4u);
-            uint8x8_t r = is_bgra ? px.val[2] : px.val[0];
-            uint8x8_t g = px.val[1];
-            uint8x8_t b = is_bgra ? px.val[0] : px.val[2];
-            uint16x8_t acc = vmull_u8(r, w_r);
-            acc = vmlal_u8(acc, g, w_g);
-            acc = vmlal_u8(acc, b, w_b);
-            uint8x8_t yv = vqadd_u8(vrshrn_n_u16(acc, 8), y_off);
-            vst1_u8(dy + x, yv);
-        }
+static inline void enc_copy_64b_burst(uint8_t *restrict dst, const uint8_t *restrict src)
+{
+    uint8x16_t v0 = vld1q_u8(src + 0u);
+    uint8x16_t v1 = vld1q_u8(src + 16u);
+    uint8x16_t v2 = vld1q_u8(src + 32u);
+    uint8x16_t v3 = vld1q_u8(src + 48u);
+    vst1q_u8(dst + 0u, v0);
+    vst1q_u8(dst + 16u, v1);
+    vst1q_u8(dst + 32u, v2);
+    vst1q_u8(dst + 48u, v3);
+}
+
+static inline void enc_copy_256b_burst(uint8_t *restrict dst, const uint8_t *restrict src)
+{
+    enc_copy_64b_burst(dst + 0u,   src + 0u);
+    enc_copy_64b_burst(dst + 64u,  src + 64u);
+    enc_copy_64b_burst(dst + 128u, src + 128u);
+    enc_copy_64b_burst(dst + 192u, src + 192u);
+}
+
+static inline void enc_rgb32_16px_bt709_neon(const uint8_t *restrict s0,
+                                             const uint8_t *restrict s1,
+                                             int is_bgra,
+                                             uint8_t *restrict out_y0,
+                                             uint8_t *restrict out_y1,
+                                             uint8_t *restrict out_uv,
+                                             uint8x8_t w_r8, uint8x8_t w_g8, uint8x8_t w_b8,
+                                             uint8x16_t w_r16, uint8x16_t w_g16, uint8x16_t w_b16,
+                                             uint8x8_t y_off8, uint16x8_t uv_bias)
+{
+    uint8x16x4_t top = vld4q_u8(s0);
+    uint8x16x4_t bot = vld4q_u8(s1);
+    uint8x16_t rt = is_bgra ? top.val[2] : top.val[0];
+    uint8x16_t gt = top.val[1];
+    uint8x16_t bt = is_bgra ? top.val[0] : top.val[2];
+    uint8x16_t rb = is_bgra ? bot.val[2] : bot.val[0];
+    uint8x16_t gb = bot.val[1];
+    uint8x16_t bb = is_bgra ? bot.val[0] : bot.val[2];
+
+    uint16x8_t y0_lo = vmlal_u8(vmlal_u8(vmull_u8(vget_low_u8(rt), w_r8),
+                                         vget_low_u8(gt), w_g8),
+                                vget_low_u8(bt), w_b8);
+    uint16x8_t y0_hi = vmlal_high_u8(vmlal_high_u8(vmull_high_u8(rt, w_r16),
+                                                   gt, w_g16),
+                                     bt, w_b16);
+    uint8x16_t y0 = vcombine_u8(vadd_u8(vrshrn_n_u16(y0_lo, 8), y_off8),
+                                vadd_u8(vrshrn_n_u16(y0_hi, 8), y_off8));
+    vst1q_u8(out_y0, y0);
+
+    uint16x8_t y1_lo = vmlal_u8(vmlal_u8(vmull_u8(vget_low_u8(rb), w_r8),
+                                         vget_low_u8(gb), w_g8),
+                                vget_low_u8(bb), w_b8);
+    uint16x8_t y1_hi = vmlal_high_u8(vmlal_high_u8(vmull_high_u8(rb, w_r16),
+                                                   gb, w_g16),
+                                     bb, w_b16);
+    uint8x16_t y1 = vcombine_u8(vadd_u8(vrshrn_n_u16(y1_lo, 8), y_off8),
+                                vadd_u8(vrshrn_n_u16(y1_hi, 8), y_off8));
+    vst1q_u8(out_y1, y1);
+
+    /* Exact 2x2 rounded box filter: (p00 + p01 + p10 + p11 + 2) >> 2 */
+    uint16x8_t r_avg = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(rt), rb), 2);
+    uint16x8_t g_avg = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(gt), gb), 2);
+    uint16x8_t b_avg = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(bt), bb), 2);
+
+    uint16x8_t u_acc = vmlsq_n_u16(vmlsq_n_u16(vmlaq_n_u16(uv_bias, b_avg, 112u),
+                                               r_avg, 26u),
+                                   g_avg, 86u);
+    uint16x8_t v_acc = vmlsq_n_u16(vmlsq_n_u16(vmlaq_n_u16(uv_bias, r_avg, 112u),
+                                               g_avg, 102u),
+                                   b_avg, 10u);
+    uint8x8x2_t uv_pair;
+    uv_pair.val[0] = vshrn_n_u16(u_acc, 8);
+    uv_pair.val[1] = vshrn_n_u16(v_acc, 8);
+    vst2_u8(out_uv, uv_pair);
+}
 #endif
-        for (; x < width; x++) {
-            const uint8_t *p = srow + (size_t)x * 4u;
-            uint32_t r = is_bgra ? p[2] : p[0];
-            uint32_t g = p[1];
-            uint32_t b = is_bgra ? p[0] : p[2];
-            uint32_t yv = ((47u * r + 157u * g + 16u * b + 128u) >> 8) + 16u;
-            dy[x] = (uint8_t)(yv > 235u ? 235u : yv);
+
+static inline void enc_fill_row_pad(uint8_t *restrict dst, uint8_t val, size_t n)
+{
+    size_t i = 0u;
+#if defined(__aarch64__)
+    if (n >= 16u) {
+        uint8x16_t v = vdupq_n_u8(val);
+        for (; i + 64u <= n; i += 64u) {
+            vst1q_u8(dst + i + 0u,  v);
+            vst1q_u8(dst + i + 16u, v);
+            vst1q_u8(dst + i + 32u, v);
+            vst1q_u8(dst + i + 48u, v);
+            /* Block LLVM LoopIdiomRecognize from folding into bl memset@plt,
+             * which would spill/reload all NEON constant vectors every row-pair. */
+            __asm__ volatile("" : "+m"(*(uint8_t (*)[64])(dst + i)));
+        }
+        for (; i + 16u <= n; i += 16u) {
+            vst1q_u8(dst + i, v);
+            __asm__ volatile("" : "+m"(*(uint8_t (*)[16])(dst + i)));
         }
     }
+    size_t rem = n - i;
+    if (rem > 0u) {
+        uint64_t pat = (uint64_t)val * 0x0101010101010101ULL;
+        if (rem & 8u) { memcpy(dst + i, &pat, 8u); i += 8u; }
+        if (rem & 4u) { memcpy(dst + i, &pat, 4u); i += 4u; }
+        if (rem & 2u) { memcpy(dst + i, &pat, 2u); i += 2u; }
+        if (rem & 1u) { dst[i] = val; }
+    }
+#else
+    if (n > 0u) {
+        memset(dst, (int)val, n);
+    }
+    (void)i;
+#endif
+}
 
-    for (uint32_t cy = 0u; cy < height / 2u; cy++) {
-        const uint8_t *r0 = src_rgb + (size_t)(cy * 2u) * src_stride_b;
-        const uint8_t *r1 = r0 + src_stride_b;
-        uint8_t *duv = dst_uv + (size_t)cy * dst_stride_b;
-        for (uint32_t cx = 0u; cx < width / 2u; cx++) {
+#if defined(__GNUC__) || defined(__clang__)
+#define DIJUN_ENC_ALWAYS_INLINE static inline __attribute__((always_inline))
+#define DIJUN_ENC_NOINLINE      static __attribute__((noinline))
+#else
+#define DIJUN_ENC_ALWAYS_INLINE static inline
+#define DIJUN_ENC_NOINLINE      static
+#endif
+
+DIJUN_ENC_ALWAYS_INLINE void convert_rgb32_to_nv12_bt709_rows_impl(const uint8_t *restrict src_rgb,
+                                                         uint32_t src_stride_b,
+                                                         int is_bgra,
+                                                         uint32_t width,
+                                                         uint32_t cy_begin,
+                                                         uint32_t cy_end,
+                                                         uint8_t *restrict dst_y,
+                                                         uint8_t *restrict dst_uv,
+                                                         uint32_t dst_stride_b,
+                                                         int inline_row_pad)
+{
+    const uint32_t r_off = is_bgra ? 2u : 0u;
+    const uint32_t b_off = is_bgra ? 0u : 2u;
+    const uint32_t cw = width / 2u;
+    const uint32_t uv_valid_b = cw * 2u;
+    const size_t y_pad_b = (inline_row_pad && dst_stride_b > width)
+                               ? (size_t)(dst_stride_b - width) : 0u;
+    const size_t uv_pad_b = (inline_row_pad && dst_stride_b > uv_valid_b)
+                                ? (size_t)(dst_stride_b - uv_valid_b) : 0u;
+#if defined(__aarch64__)
+    const uint8x8_t  w_r8   = vdup_n_u8(47u);
+    const uint8x8_t  w_g8   = vdup_n_u8(157u);
+    const uint8x8_t  w_b8   = vdup_n_u8(16u);
+    const uint8x16_t w_r16  = vdupq_n_u8(47u);
+    const uint8x16_t w_g16  = vdupq_n_u8(157u);
+    const uint8x16_t w_b16  = vdupq_n_u8(16u);
+    const uint8x8_t  y_off8 = vdup_n_u8(16u);
+    const uint16x8_t uv_bias = vdupq_n_u16(32896u);
+    /* Stage 256B (4x64B cache lines) per row in L1 so Normal-NC/WC DMA-BUF reads emit
+     * contiguous 64B ldp bursts instead of alternating cross-row ld4 transactions, and
+     * flush complete 64B WC cache lines for dy0 / dy1 / duv without st2 interleaving. */
+    __attribute__((aligned(64))) uint8_t tmp0[256];
+    __attribute__((aligned(64))) uint8_t tmp1[256];
+    __attribute__((aligned(64))) uint8_t oy0[64];
+    __attribute__((aligned(64))) uint8_t oy1[64];
+    __attribute__((aligned(64))) uint8_t ouv[64];
+#endif
+
+    for (uint32_t cy = cy_begin; cy < cy_end; cy++) {
+        const uint8_t *restrict r0 = src_rgb + (size_t)(cy * 2u) * src_stride_b;
+        const uint8_t *restrict r1 = r0 + src_stride_b;
+        uint8_t *restrict dy0 = dst_y + (size_t)(cy * 2u) * dst_stride_b;
+        uint8_t *restrict dy1 = dy0 + dst_stride_b;
+        uint8_t *restrict duv = dst_uv + (size_t)cy * dst_stride_b;
+        uint32_t x = 0u;
+#if defined(__aarch64__)
+        for (; x + 64u <= width; x += 64u) {
+            enc_copy_256b_burst(tmp0, r0 + (size_t)x * 4u);
+            enc_copy_256b_burst(tmp1, r1 + (size_t)x * 4u);
+            __asm__ volatile("" : "+m"(tmp0), "+m"(tmp1) : : "memory");
+            for (uint32_t k = 0u; k < 64u; k += 16u) {
+                enc_rgb32_16px_bt709_neon(tmp0 + k * 4u, tmp1 + k * 4u, is_bgra,
+                                          oy0 + k, oy1 + k, ouv + k,
+                                          w_r8, w_g8, w_b8, w_r16, w_g16, w_b16,
+                                          y_off8, uv_bias);
+            }
+            __asm__ volatile("" : "+m"(oy0), "+m"(oy1), "+m"(ouv) : : "memory");
+            enc_copy_64b_burst(dy0 + x, oy0);
+            enc_copy_64b_burst(dy1 + x, oy1);
+            enc_copy_64b_burst(duv + x, ouv);
+        }
+        for (; x + 16u <= width; x += 16u) {
+            enc_copy_64b_burst(tmp0, r0 + (size_t)x * 4u);
+            enc_copy_64b_burst(tmp1, r1 + (size_t)x * 4u);
+            __asm__ volatile("" : "+m"(tmp0), "+m"(tmp1) : : "memory");
+            enc_rgb32_16px_bt709_neon(tmp0, tmp1, is_bgra,
+                                      oy0, oy1, ouv,
+                                      w_r8, w_g8, w_b8, w_r16, w_g16, w_b16,
+                                      y_off8, uv_bias);
+            __asm__ volatile("" : "+m"(oy0), "+m"(oy1), "+m"(ouv) : : "memory");
+            vst1q_u8(dy0 + x, vld1q_u8(oy0));
+            vst1q_u8(dy1 + x, vld1q_u8(oy1));
+            vst1q_u8(duv + x, vld1q_u8(ouv));
+        }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+#endif
+        for (uint32_t cx = x / 2u; cx < cw; cx++) {
             const uint8_t *p00 = r0 + (size_t)(cx * 2u) * 4u;
             const uint8_t *p01 = p00 + 4u;
             const uint8_t *p10 = r1 + (size_t)(cx * 2u) * 4u;
             const uint8_t *p11 = p10 + 4u;
-            int32_t r = ((int32_t)(is_bgra ? p00[2] : p00[0]) + (is_bgra ? p01[2] : p01[0]) +
-                         (is_bgra ? p10[2] : p10[0]) + (is_bgra ? p11[2] : p11[0]) + 2) >> 2;
-            int32_t g = ((int32_t)p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
-            int32_t b = ((int32_t)(is_bgra ? p00[0] : p00[2]) + (is_bgra ? p01[0] : p01[2]) +
-                         (is_bgra ? p10[0] : p10[2]) + (is_bgra ? p11[0] : p11[2]) + 2) >> 2;
-            int32_t u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
-            int32_t v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-            if (u < 16) u = 16; else if (u > 240) u = 240;
-            if (v < 16) v = 16; else if (v > 240) v = 240;
-            duv[cx * 2u]      = (uint8_t)u;
-            duv[cx * 2u + 1u] = (uint8_t)v;
+            dy0[cx * 2u]      = bt709_y_u8(p00[r_off], p00[1], p00[b_off]);
+            dy0[cx * 2u + 1u] = bt709_y_u8(p01[r_off], p01[1], p01[b_off]);
+            dy1[cx * 2u]      = bt709_y_u8(p10[r_off], p10[1], p10[b_off]);
+            dy1[cx * 2u + 1u] = bt709_y_u8(p11[r_off], p11[1], p11[b_off]);
+            bt709_uv_2x2_scalar(p00, p01, p10, p11, r_off, b_off,
+                                &duv[cx * 2u], &duv[cx * 2u + 1u]);
+        }
+        if ((width & 1u) != 0u) {
+            uint32_t lx = width - 1u;
+            const uint8_t *p0 = r0 + (size_t)lx * 4u;
+            const uint8_t *p1 = r1 + (size_t)lx * 4u;
+            dy0[lx] = bt709_y_u8(p0[r_off], p0[1], p0[b_off]);
+            dy1[lx] = bt709_y_u8(p1[r_off], p1[1], p1[b_off]);
+        }
+        if (y_pad_b > 0u) {
+            enc_fill_row_pad(dy0 + width, 0x00u, y_pad_b);
+            enc_fill_row_pad(dy1 + width, 0x00u, y_pad_b);
+        }
+        if (uv_pad_b > 0u) {
+            enc_fill_row_pad(duv + uv_valid_b, 0x80u, uv_pad_b);
+        }
+    }
+}
+
+static void convert_rgb32_to_nv12_bt709_odd_last_row(const uint8_t *restrict src_rgb,
+                                                     uint32_t src_stride_b,
+                                                     int is_bgra,
+                                                     uint32_t width, uint32_t height,
+                                                     uint8_t *restrict dst_y,
+                                                     uint32_t dst_stride_b,
+                                                     int inline_row_pad)
+{
+    if ((height & 1u) == 0u) return;
+    const uint32_t r_off = is_bgra ? 2u : 0u;
+    const uint32_t b_off = is_bgra ? 0u : 2u;
+    uint32_t ly = height - 1u;
+    const uint8_t *restrict srow = src_rgb + (size_t)ly * src_stride_b;
+    uint8_t *restrict dy = dst_y + (size_t)ly * dst_stride_b;
+    uint32_t x = 0u;
+#if defined(__aarch64__)
+    const uint8x8_t  w_r8   = vdup_n_u8(47u);
+    const uint8x8_t  w_g8   = vdup_n_u8(157u);
+    const uint8x8_t  w_b8   = vdup_n_u8(16u);
+    const uint8x16_t w_r16  = vdupq_n_u8(47u);
+    const uint8x16_t w_g16  = vdupq_n_u8(157u);
+    const uint8x16_t w_b16  = vdupq_n_u8(16u);
+    const uint8x8_t  y_off8 = vdup_n_u8(16u);
+    __attribute__((aligned(64))) uint8_t tmp[64];
+    for (; x + 16u <= width; x += 16u) {
+        enc_copy_64b_burst(tmp, srow + (size_t)x * 4u);
+        __asm__ volatile("" : "+m"(tmp) : : "memory");
+        uint8x16x4_t px = vld4q_u8(tmp);
+        uint8x16_t r = is_bgra ? px.val[2] : px.val[0];
+        uint8x16_t g = px.val[1];
+        uint8x16_t b = is_bgra ? px.val[0] : px.val[2];
+        uint16x8_t y_lo = vmlal_u8(vmlal_u8(vmull_u8(vget_low_u8(r), w_r8),
+                                            vget_low_u8(g), w_g8),
+                                   vget_low_u8(b), w_b8);
+        uint16x8_t y_hi = vmlal_high_u8(vmlal_high_u8(vmull_high_u8(r, w_r16),
+                                                      g, w_g16),
+                                        b, w_b16);
+        vst1q_u8(dy + x, vcombine_u8(vadd_u8(vrshrn_n_u16(y_lo, 8), y_off8),
+                                     vadd_u8(vrshrn_n_u16(y_hi, 8), y_off8)));
+    }
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
+#endif
+    for (; x < width; x++) {
+        const uint8_t *p = srow + (size_t)x * 4u;
+        dy[x] = bt709_y_u8(p[r_off], p[1], p[b_off]);
+    }
+    if (inline_row_pad && dst_stride_b > width) {
+        enc_fill_row_pad(dy + width, 0x00u, (size_t)(dst_stride_b - width));
+    }
+}
+
+DIJUN_ENC_NOINLINE void convert_rgb32_to_nv12_bt709_rows_rgba(const uint8_t *src_rgb,
+                                                              uint32_t src_stride_b,
+                                                              uint32_t width,
+                                                              uint32_t cy_begin, uint32_t cy_end,
+                                                              uint8_t *dst_y, uint8_t *dst_uv,
+                                                              uint32_t dst_stride_b,
+                                                              int inline_row_pad)
+{
+    convert_rgb32_to_nv12_bt709_rows_impl(src_rgb, src_stride_b, 0, width,
+                                          cy_begin, cy_end, dst_y, dst_uv,
+                                          dst_stride_b, inline_row_pad);
+}
+
+DIJUN_ENC_NOINLINE void convert_rgb32_to_nv12_bt709_rows_bgra(const uint8_t *src_rgb,
+                                                              uint32_t src_stride_b,
+                                                              uint32_t width,
+                                                              uint32_t cy_begin, uint32_t cy_end,
+                                                              uint8_t *dst_y, uint8_t *dst_uv,
+                                                              uint32_t dst_stride_b,
+                                                              int inline_row_pad)
+{
+    convert_rgb32_to_nv12_bt709_rows_impl(src_rgb, src_stride_b, 1, width,
+                                          cy_begin, cy_end, dst_y, dst_uv,
+                                          dst_stride_b, inline_row_pad);
+}
+
+static void convert_rgb32_to_nv12_bt709_rows(const uint8_t *src_rgb, uint32_t src_stride_b,
+                                             int is_bgra, uint32_t width,
+                                             uint32_t cy_begin, uint32_t cy_end,
+                                             uint8_t *dst_y, uint8_t *dst_uv,
+                                             uint32_t dst_stride_b, int inline_row_pad)
+{
+    if (cy_begin >= cy_end || width == 0u) return;
+    if (is_bgra) {
+        convert_rgb32_to_nv12_bt709_rows_bgra(src_rgb, src_stride_b, width,
+                                              cy_begin, cy_end, dst_y, dst_uv,
+                                              dst_stride_b, inline_row_pad);
+    } else {
+        convert_rgb32_to_nv12_bt709_rows_rgba(src_rgb, src_stride_b, width,
+                                              cy_begin, cy_end, dst_y, dst_uv,
+                                              dst_stride_b, inline_row_pad);
+    }
+}
+
+static void convert_rgb32_to_nv12_bt709(const uint8_t *src_rgb, uint32_t src_stride_b,
+                                        int is_bgra, uint32_t width, uint32_t height,
+                                        uint8_t *dst_y, uint8_t *dst_uv, uint32_t dst_stride_b)
+{
+    convert_rgb32_to_nv12_bt709_rows(src_rgb, src_stride_b, is_bgra, width,
+                                     0u, height / 2u, dst_y, dst_uv, dst_stride_b, 0);
+    convert_rgb32_to_nv12_bt709_odd_last_row(src_rgb, src_stride_b, is_bgra, width, height,
+                                             dst_y, dst_stride_b, 0);
+}
+
+#define DIJUN_RGB_CSC_MAX_HELPERS 5u /* 1 caller + up to 5 helpers = 6 threads */
+
+struct dijun_rgb_csc_job {
+    const uint8_t *src_rgb;
+    uint8_t       *dst_y;
+    uint8_t       *dst_uv;
+    uint32_t       src_stride_b;
+    uint32_t       dst_stride_b;
+    uint32_t       width;
+    uint32_t       ch;
+    uint32_t       chunk;
+    int            is_bgra;
+    int            inline_row_pad;
+};
+
+struct dijun_rgb_csc_pool {
+    pthread_mutex_t          mu;
+    pthread_cond_t           work_cv;
+    pthread_cond_t           done_cv;
+    pthread_t                helpers[DIJUN_RGB_CSC_MAX_HELPERS];
+    uint32_t                 n_helpers;
+    uint64_t                 gen;
+    uint32_t                 done_rem;
+    int                      stop;
+    struct dijun_rgb_csc_job job;
+    uint32_t                 next_cy;
+};
+
+static inline uint64_t enc_mono_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void rgb_csc_run_chunks(struct dijun_rgb_csc_pool *pool,
+                               const struct dijun_rgb_csc_job *j)
+{
+    for (;;) {
+        uint32_t cy0 = __atomic_fetch_add(&pool->next_cy, j->chunk, __ATOMIC_RELAXED);
+        if (cy0 >= j->ch) break;
+        uint32_t rem = j->ch - cy0;
+        uint32_t cy1 = cy0 + ((rem < j->chunk) ? rem : j->chunk);
+        convert_rgb32_to_nv12_bt709_rows(j->src_rgb, j->src_stride_b, j->is_bgra,
+                                         j->width, cy0, cy1,
+                                         j->dst_y, j->dst_uv, j->dst_stride_b,
+                                         j->inline_row_pad);
+    }
+}
+
+static void *rgb_csc_worker_main(void *arg)
+{
+    struct dijun_rgb_csc_pool *pool = (struct dijun_rgb_csc_pool *)arg;
+    uint64_t seen_gen = 0ULL;
+    for (;;) {
+        struct dijun_rgb_csc_job local_job;
+        pthread_mutex_lock(&pool->mu);
+        while (!pool->stop && pool->gen == seen_gen) {
+            pthread_cond_wait(&pool->work_cv, &pool->mu);
+        }
+        if (pool->stop) {
+            pthread_mutex_unlock(&pool->mu);
+            break;
+        }
+        seen_gen = pool->gen;
+        local_job = pool->job;
+        pthread_mutex_unlock(&pool->mu);
+
+        rgb_csc_run_chunks(pool, &local_job);
+
+        pthread_mutex_lock(&pool->mu);
+        if (pool->done_rem > 0u) {
+            pool->done_rem--;
+            if (pool->done_rem == 0u) {
+                pthread_cond_signal(&pool->done_cv);
+            }
+        }
+        pthread_mutex_unlock(&pool->mu);
+    }
+    return NULL;
+}
+
+static void rgb_csc_pool_destroy(struct dijun_vpu_hw_session *sess)
+{
+    if (!sess || !sess->rgb_csc_pool) return;
+    struct dijun_rgb_csc_pool *pool = sess->rgb_csc_pool;
+    sess->rgb_csc_pool = NULL;
+    pthread_mutex_lock(&pool->mu);
+    pool->stop = 1;
+    pthread_cond_broadcast(&pool->work_cv);
+    pthread_mutex_unlock(&pool->mu);
+    for (uint32_t i = 0u; i < pool->n_helpers; i++) {
+        (void)pthread_join(pool->helpers[i], NULL);
+    }
+    pthread_cond_destroy(&pool->done_cv);
+    pthread_cond_destroy(&pool->work_cv);
+    pthread_mutex_destroy(&pool->mu);
+    free(pool);
+}
+
+static struct dijun_rgb_csc_pool *rgb_csc_pool_ensure(struct dijun_vpu_hw_session *sess,
+                                                      uint32_t want_helpers)
+{
+    if (!sess || want_helpers == 0u) return NULL;
+    if (want_helpers > DIJUN_RGB_CSC_MAX_HELPERS) want_helpers = DIJUN_RGB_CSC_MAX_HELPERS;
+    if (sess->rgb_csc_pool) return sess->rgb_csc_pool;
+
+    struct dijun_rgb_csc_pool *pool = (struct dijun_rgb_csc_pool *)calloc(1u, sizeof(*pool));
+    if (!pool) return NULL;
+    if (pthread_mutex_init(&pool->mu, NULL) != 0) {
+        free(pool);
+        return NULL;
+    }
+    if (pthread_cond_init(&pool->work_cv, NULL) != 0) {
+        pthread_mutex_destroy(&pool->mu);
+        free(pool);
+        return NULL;
+    }
+    if (pthread_cond_init(&pool->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&pool->work_cv);
+        pthread_mutex_destroy(&pool->mu);
+        free(pool);
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < want_helpers; i++) {
+        if (pthread_create(&pool->helpers[pool->n_helpers], NULL, rgb_csc_worker_main, pool) == 0) {
+            pool->n_helpers++;
+        } else {
+            break;
+        }
+    }
+    if (pool->n_helpers == 0u) {
+        pthread_cond_destroy(&pool->done_cv);
+        pthread_cond_destroy(&pool->work_cv);
+        pthread_mutex_destroy(&pool->mu);
+        free(pool);
+        return NULL;
+    }
+    sess->rgb_csc_pool = pool;
+    return pool;
+}
+
+static uint32_t convert_rgb32_to_nv12_bt709_sess(struct dijun_vpu_hw_session *sess,
+                                                 const uint8_t *src_rgb, uint32_t src_stride_b,
+                                                 int is_bgra, uint32_t width, uint32_t height,
+                                                 uint8_t *dst_y, uint8_t *dst_uv,
+                                                 uint32_t dst_stride_b, uint32_t slice_h)
+{
+    uint32_t clamp_h = (height <= slice_h) ? height : slice_h;
+    uint32_t ch = clamp_h / 2u;
+    uint64_t px = (uint64_t)width * (uint64_t)clamp_h;
+    uint32_t threads_used = 1u;
+    struct dijun_rgb_csc_pool *pool = NULL;
+
+    if (sess && px >= 262144ULL && ch >= 32u) {
+        long onln = sysconf(_SC_NPROCESSORS_ONLN);
+        uint32_t ncpu = (onln > 1L) ? (uint32_t)onln : 1u;
+        uint32_t target_tot = (px >= 2000000ULL) ? 6u : 4u;
+        if (target_tot > ncpu) target_tot = ncpu;
+        if (target_tot > 1u) {
+            pool = rgb_csc_pool_ensure(sess, target_tot - 1u);
+        }
+    }
+
+    if (pool && pool->n_helpers > 0u) {
+        threads_used = pool->n_helpers + 1u;
+        uint32_t chunk = 32u;
+        if (ch < threads_used * 32u) {
+            chunk = ch / (threads_used * 2u);
+            if (chunk < 8u) chunk = 8u;
+        }
+        struct dijun_rgb_csc_job j;
+        j.src_rgb = src_rgb;
+        j.dst_y = dst_y;
+        j.dst_uv = dst_uv;
+        j.src_stride_b = src_stride_b;
+        j.dst_stride_b = dst_stride_b;
+        j.width = width;
+        j.ch = ch;
+        j.chunk = chunk;
+        j.is_bgra = is_bgra ? 1 : 0;
+        j.inline_row_pad = 1;
+
+        pthread_mutex_lock(&pool->mu);
+        pool->job = j;
+        __atomic_store_n(&pool->next_cy, 0u, __ATOMIC_RELAXED);
+        pool->done_rem = pool->n_helpers;
+        pool->gen++;
+        pthread_cond_broadcast(&pool->work_cv);
+        pthread_mutex_unlock(&pool->mu);
+
+        rgb_csc_run_chunks(pool, &j);
+        convert_rgb32_to_nv12_bt709_odd_last_row(src_rgb, src_stride_b, is_bgra,
+                                                 width, clamp_h, dst_y, dst_stride_b, 1);
+        if (slice_h > clamp_h) {
+            memset(dst_y + (size_t)clamp_h * dst_stride_b, 0x00,
+                   (size_t)(slice_h - clamp_h) * dst_stride_b);
+        }
+        uint32_t slice_uv_h = slice_h / 2u;
+        if (slice_uv_h > ch) {
+            memset(dst_uv + (size_t)ch * dst_stride_b, 0x80,
+                   (size_t)(slice_uv_h - ch) * dst_stride_b);
+        }
+
+        pthread_mutex_lock(&pool->mu);
+        while (pool->done_rem > 0u) {
+            pthread_cond_wait(&pool->done_cv, &pool->mu);
+        }
+        pthread_mutex_unlock(&pool->mu);
+        return threads_used;
+    }
+
+    convert_rgb32_to_nv12_bt709_rows(src_rgb, src_stride_b, is_bgra, width,
+                                     0u, ch, dst_y, dst_uv, dst_stride_b, 1);
+    convert_rgb32_to_nv12_bt709_odd_last_row(src_rgb, src_stride_b, is_bgra,
+                                             width, clamp_h, dst_y, dst_stride_b, 1);
+    if (slice_h > clamp_h) {
+        memset(dst_y + (size_t)clamp_h * dst_stride_b, 0x00,
+               (size_t)(slice_h - clamp_h) * dst_stride_b);
+    }
+    uint32_t slice_uv_h = slice_h / 2u;
+    if (slice_uv_h > ch) {
+        memset(dst_uv + (size_t)ch * dst_stride_b, 0x80,
+               (size_t)(slice_uv_h - ch) * dst_stride_b);
+    }
+    return 1u;
+}
+
+/* Pad only trailing alignment columns/rows of linear Y/UV DMA buffer (zero full-frame memset).
+ * Y padding = 0x00, 8-bit UV padding = 0x80 (neutral gray, eliminates green border),
+ * 10-bit P010 UV padding = 0x8000 (MSB-aligned 512 << 6 neutral chroma). */
+static void fill_yuv420sp_padding(uint8_t *dst_y, uint8_t *dst_uv,
+                                  uint32_t valid_y_row_b, uint32_t valid_uv_row_b,
+                                  uint32_t valid_h, uint32_t dst_stride_b,
+                                  uint32_t slice_h, int is_p010)
+{
+    uint32_t clamp_h = (valid_h <= slice_h) ? valid_h : slice_h;
+    if (dst_stride_b > valid_y_row_b) {
+        size_t pad_b = (size_t)(dst_stride_b - valid_y_row_b);
+        for (uint32_t y = 0u; y < clamp_h; y++) {
+            memset(dst_y + (size_t)y * dst_stride_b + valid_y_row_b, 0x00, pad_b);
+        }
+    }
+    if (slice_h > clamp_h) {
+        memset(dst_y + (size_t)clamp_h * dst_stride_b, 0x00,
+               (size_t)(slice_h - clamp_h) * dst_stride_b);
+    }
+    uint32_t valid_uv_h = clamp_h / 2u;
+    uint32_t slice_uv_h = slice_h / 2u;
+    if (!is_p010) {
+        if (dst_stride_b > valid_uv_row_b) {
+            size_t pad_b = (size_t)(dst_stride_b - valid_uv_row_b);
+            for (uint32_t cy = 0u; cy < valid_uv_h; cy++) {
+                memset(dst_uv + (size_t)cy * dst_stride_b + valid_uv_row_b, 0x80, pad_b);
+            }
+        }
+        if (slice_uv_h > valid_uv_h) {
+            memset(dst_uv + (size_t)valid_uv_h * dst_stride_b, 0x80,
+                   (size_t)(slice_uv_h - valid_uv_h) * dst_stride_b);
+        }
+    } else {
+        uint32_t pad_off = (valid_uv_row_b + 1u) & ~1u;
+        if (dst_stride_b > pad_off) {
+            for (uint32_t cy = 0u; cy < valid_uv_h; cy++) {
+                uint8_t *row = dst_uv + (size_t)cy * dst_stride_b;
+                for (uint32_t bx = pad_off; bx + 1u < dst_stride_b; bx += 2u) {
+                    row[bx] = 0x00u;
+                    row[bx + 1u] = 0x80u;
+                }
+            }
+        }
+        for (uint32_t cy = valid_uv_h; cy < slice_uv_h; cy++) {
+            uint8_t *row = dst_uv + (size_t)cy * dst_stride_b;
+            for (uint32_t bx = 0u; bx + 1u < dst_stride_b; bx += 2u) {
+                row[bx] = 0x00u;
+                row[bx + 1u] = 0x80u;
+            }
         }
     }
 }
@@ -645,7 +1486,7 @@ static void fill_ewl_param_v2(uint8_t ewl_param[48], const struct dijun_vpu_hw_o
  * Caller MUST keep tile_w[1] and tile_h[1] alive across VCEncInit(). */
 static void fill_vcenc_config_v2(uint8_t *cfg, uint32_t vc_codec,
                                  uint32_t width, uint32_t height,
-                                 uint32_t fps, uint32_t color_fmt,
+                                 uint32_t fps, uint32_t bitrate_bps, uint32_t color_fmt,
                                  uint32_t tile_w[1], uint32_t tile_h[1])
 {
     memset(cfg, 0, DIJUN_VCENC_CFG_ALLOC_BYTES);
@@ -653,16 +1494,14 @@ static void fill_vcenc_config_v2(uint8_t *cfg, uint32_t vc_codec,
     uint32_t stream_type = DIJUN_VCENC_BYTE_STREAM;/* BUG-VENC-3: 0 = Annex-B! */
     uint32_t bit_depth = dijun_vpu_fmt_is_p010(color_fmt) ? 10u : 8u;
     uint32_t u_fps = (fps >= 1u && fps <= 240u) ? fps : 30u;
-    uint32_t is_8k = (width > 4096u || height > 2304u) ? 1u : 0u;
-    uint32_t is_4k_or_60 = (width > 1920u || height > 1088u || u_fps > 30u) ? 1u : 0u;
+    uint32_t clamped_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, u_fps);
     uint32_t profile = (vc_codec == DIJUN_VCENC_CODEC_HEVC)
                            ? ((bit_depth == 10u) ? 2u : 0u)    /* HEVC Main=0, Main10=2 */
                            : ((bit_depth == 10u) ? 12u : 11u); /* H.264 High=11, High10=12 */
-    /* Post-W48 8K30/8K60 fix (verified against libvpuenc.so::EncGetLevelIdx @ 0x8782c):
-     * HEVC Level 6.0 = 180 (0xb4), Level 6.1 = 183 (0xb7), Level 5.2 = 156, Level 4.1 = 123 */
+    /* MOD04-R3B: ITU-T level_idc auto-selection matching libvpuenc.so::EncGetLevelIdx @ 0x8782c */
     uint32_t level = (vc_codec == DIJUN_VCENC_CODEC_HEVC)
-                         ? (is_8k ? ((u_fps > 30u) ? 183u : 180u) : (is_4k_or_60 ? 156u : 123u))
-                         : (is_8k ? ((u_fps > 30u) ? 61u  : 60u)  : (is_4k_or_60 ? 52u  : 41u));
+                         ? select_hevc_level_idc(width, height, u_fps, clamped_br)
+                         : select_h264_level_idc(width, height, u_fps, clamped_br);
     uint32_t tier = 0u;
     uint32_t u_zero = 0u;
     uint32_t u_one = 1u;
@@ -738,8 +1577,10 @@ static void fill_vcenc_config_v2(uint8_t *cfg, uint32_t vc_codec,
 }
 
 static int configure_vcenc_rc_and_preproc_v2(const struct dijun_vpu_hw_ops *hw,
-                                             void *vc_inst, uint32_t bitrate_bps,
+                                             void *vc_inst, uint32_t vc_codec,
+                                             uint32_t bitrate_bps,
                                              uint32_t fps, uint32_t width,
+                                             uint32_t height,
                                              uint32_t color_fmt,
                                              uint32_t orig_w_px, uint32_t orig_h,
                                              int enable_vbr,
@@ -787,22 +1628,56 @@ static int configure_vcenc_rc_and_preproc_v2(const struct dijun_vpu_hw_ops *hw,
             }
             /* EncCheckRateCtrlParam @ 0x94894..0x95204 invariants:
              * crf(+0x00) < 0 in 1-pass; bitrateWindow(+0x3c) in [1..300];
-             * monitorFrames(+0x58) in [3..120]; frameRateUpdatePicCnt(+0xb0) < 0. */
+             * monitorFrames(+0x58) in [3..120]; frameRateUpdatePicCnt(+0xb0) < 0.
+             * R3.1-F6: Align HEVC RC for ALL frame rates (including 720p60 & 8K24) with
+             * OS4 libvpuenc.so::VCEncSetRateCtrl normal RC controls:
+             *   - smoothPsnrInGOP(+0x60) = 1
+             *   - bounded qpMaxI(+0x24) <= 36, qpMaxPB(+0x1c) <= 38 (respecting stricter caller caps)
+             *   - moderate bpp-guided initial qpHdr(+0x14) and intraQpDelta(+0x40) = 0 so
+             *     f0 never overshoots CBR budget and starves f1..f3. */
+            int32_t init_qp_hdr = -1;
+            uint32_t qp_max_i = qp_max;
+            uint32_t qp_max_pb = qp_max;
+            int apply_hevc_rc_tune = (vc_codec == DIJUN_VCENC_CODEC_HEVC &&
+                                      width > 0u && height > 0u) ? 1 : 0;
+            if (apply_hevc_rc_tune) {
+                uint32_t cur_qmax_pb = 0u, cur_qmax_i = 0u;
+                memcpy(&cur_qmax_pb, rc_ctrl + 0x1cu, 4u);
+                memcpy(&cur_qmax_i, rc_ctrl + 0x24u, 4u);
+                qp_max_pb = (cur_qmax_pb >= qp_min && cur_qmax_pb < 38u) ? cur_qmax_pb : 38u;
+                qp_max_i  = (cur_qmax_i  >= qp_min && cur_qmax_i  < 36u) ? cur_qmax_i  : 36u;
+
+                uint64_t px_per_sec = (uint64_t)width * (uint64_t)height * (uint64_t)u_fps;
+                uint64_t bpp_x1000 = (px_per_sec > 0ULL)
+                                         ? ((uint64_t)clamped_bps * 1000ULL / px_per_sec)
+                                         : 0ULL;
+                if (bpp_x1000 >= 300ULL)      init_qp_hdr = 22;
+                else if (bpp_x1000 >= 160ULL) init_qp_hdr = 24;
+                else if (bpp_x1000 >= 100ULL) init_qp_hdr = 26;
+                else if (bpp_x1000 >= 60ULL)  init_qp_hdr = 27;
+                else if (bpp_x1000 >= 30ULL)  init_qp_hdr = 28;
+                else                          init_qp_hdr = 30;
+            }
             memcpy(rc_ctrl + 0x00u, &neg_one, 4u);       /* crf = -1 (1-pass required) */
             memcpy(rc_ctrl + 0x04u, &u_one, 4u);         /* pictureRc = 1 */
             memcpy(rc_ctrl + 0x10u, &u_zero, 4u);        /* pictureSkip = 0 */
-            memcpy(rc_ctrl + 0x14u, &neg_one, 4u);       /* qpHdr = -1 (auto) */
+            memcpy(rc_ctrl + 0x14u, &init_qp_hdr, 4u);   /* qpHdr = bpp-tuned or -1 (auto) */
             memcpy(rc_ctrl + 0x18u, &qp_min, 4u);        /* qpMinPB */
-            memcpy(rc_ctrl + 0x1cu, &qp_max, 4u);        /* qpMaxPB */
+            memcpy(rc_ctrl + 0x1cu, &qp_max_pb, 4u);     /* qpMaxPB (HEVC<=38, AVC=51) */
             memcpy(rc_ctrl + 0x20u, &qp_min, 4u);        /* qpMinI */
-            memcpy(rc_ctrl + 0x24u, &qp_max, 4u);        /* qpMaxI */
-            memcpy(rc_ctrl + 0x28u, &clamped_bps, 4u);   /* bitPerSecond <= 120 Mbps */
+            memcpy(rc_ctrl + 0x24u, &qp_max_i, 4u);      /* qpMaxI (HEVC<=36, AVC=51) */
+            memcpy(rc_ctrl + 0x28u, &clamped_bps, 4u);   /* bitPerSecond <= 240 Mbps */
             memcpy(rc_ctrl + 0x2cu, &clamped_bps, 4u);   /* cpbMaxRate */
             uint32_t vbr_flag = enable_vbr ? 1u : 0u;
             uint32_t rc_mode  = enable_vbr ? 2u : 1u; /* 1=CBR, 2=VBR; keep hrd(+0x34)==0 always! */
             memcpy(rc_ctrl + 0x34u, &u_zero, 4u);        /* hrd = 0 (HRD+VBR forbidden in libvpuenc) */
             memcpy(rc_ctrl + 0x38u, &clamped_bps, 4u);   /* hrdCpbSize */
             memcpy(rc_ctrl + 0x3cu, &cur_gop_win, 4u);   /* bitrateWindow in [1..300] */
+            if (apply_hevc_rc_tune) {
+                int32_t intra_qp_delta = 0;
+                memcpy(rc_ctrl + 0x40u, &intra_qp_delta, 4u); /* intraQpDelta = 0 */
+                memcpy(rc_ctrl + 0x60u, &u_one, 4u);          /* smoothPsnrInGOP = 1 */
+            }
             memcpy(rc_ctrl + 0x58u, &cur_mon_frames, 4u);/* monitorFrames in [3..120] */
             memcpy(rc_ctrl + 0x7cu, &vbr_flag, 4u);      /* vbr = 0 (CBR) or 1 (VBR) */
             memcpy(rc_ctrl + 0x80u, &rc_mode, 4u);       /* rcMode = 1 (CBR) or 2 (VBR) */
@@ -917,19 +1792,23 @@ static void fill_vcenc_in_v2(uint8_t *enc_in, uint64_t bus_luma, uint64_t bus_ch
                              uint64_t bus_chroma_v,
                              void *out_va, uint64_t out_iova, uint32_t out_cap,
                              uint32_t coding_type, int32_t poc, uint32_t time_inc,
-                             uint32_t pic_cnt,
-                             const uint8_t gop_blob[DIJUN_VCENC_GOP_BLOB_BYTES])
+                             uint32_t pic_cnt, int send_idr_pic,
+                             const uint8_t gop_blob[DIJUN_VCENC_GOP_BLOB_BYTES],
+                             uint32_t dvfs_codec, uint32_t dvfs_w, uint32_t dvfs_h,
+                             uint32_t dvfs_fps, int allow_boost)
 {
     memset(enc_in, 0, DIJUN_VCENC_IN_ALLOC_BYTES);
     int32_t  gop_sz = 1, gop_idx = 0, out_fd_none = -1;
     int32_t  neg_one = -1, neg_255 = -255;
     uint64_t neg_255_f64_bits = 0xc06fe00000000000ULL; /* IEEE-754 double -255.0 (vce_start_video @ 0x2ac88) */
-    uint32_t gdr_zero = 0u, u_one = 1u;
+    uint32_t gdr_zero = 0u;
+    uint32_t b_is_idr = send_idr_pic ? 1u : 0u;
     memcpy(enc_in + 0x00u, &bus_luma, 8u);
     memcpy(enc_in + 0x08u, &bus_chroma_u, 8u);
     memcpy(enc_in + 0x10u, &bus_chroma_v, 8u);
     memcpy(enc_in + 0x30u, &time_inc, 4u);
-    memcpy(enc_in + 0x38u, &out_fd_none, 4u); /* outBufFd = -1 (sync managed explicitly) */
+    memcpy(enc_in + 0x34u, &gdr_zero, 4u);     /* vui_timing_info_enable = 0 (VCEncStrmStart @ 0x77328) */
+    memcpy(enc_in + 0x38u, &out_fd_none, 4u);  /* outBufFd = -1 (sync managed explicitly) */
     memcpy(enc_in + 0x40u, &out_va, sizeof(void *));
     memcpy(enc_in + 0x50u, &out_iova, 8u);
     memcpy(enc_in + 0x60u, &out_cap, 4u);
@@ -941,8 +1820,11 @@ static void fill_vcenc_in_v2(uint8_t *enc_in, uint64_t bus_luma, uint64_t bus_ch
     memcpy(enc_in + 0xe0u, &gdr_zero, 4u); /* gdrDuration == 0 */
     memcpy(enc_in + 0x120u, &gop_sz, 4u);
     memcpy(enc_in + 0x124u, &gop_idx, 4u);
-    memcpy(enc_in + 0x194u, &pic_cnt, 4u); /* picture_cnt (vce_encode_video @ 0x2de28, VCEncStrmEncode @ 0x7d200) */
-    memcpy(enc_in + 0x1d0u, &u_one, 4u);   /* vui_timing_info_enable = 1 (vce_start_video @ 0x2aea8) */
+    memcpy(enc_in + 0x194u, &pic_cnt, 4u);  /* picture_cnt (vce_encode_video @ 0x2de28, VCEncStrmEncode @ 0x7d200) */
+    /* MOD04-R3B FIX: encIn+0x1d0 is send_idr_pic (bIsIDR / forceIdr) per libvpuenc.so::SinglePassEnqueueJob
+     * @ 0x8e60c & SetPictureCfgToJob @ 0x96468 (hardcoding 1 forced 747/747 all-IDR 0 P-frames!). */
+    memcpy(enc_in + 0x1d0u, &b_is_idr, 4u); /* send_idr_pic (1 ONLY on IDR / force_idr, 0 on P-frames!) */
+    memcpy(enc_in + 0x1d4u, &gdr_zero, 4u); /* send_intra_pic = 0 */
     /* R5 full-chain static audit FIX (libvpusdk.so::vce_start_video @ 0x2ac80..0x2ace0,
      * libvpuenc.so::VCEncStrmEncodeExt @ 0x7e7fc..0x7eb04, handleFrameDiscard @ 0x83944):
      * Initialize gopCurrPicConfig (+0x1e0..+0x23f), unused LTR POC slots (+0x2a0..+0x2bf = -1),
@@ -961,6 +1843,18 @@ static void fill_vcenc_in_v2(uint8_t *enc_in, uint64_t bus_luma, uint64_t bus_ch
         memcpy(enc_in + 0x2a0u + i * 4u, &neg_one, 4u);
     }
     enc_in[0x300u] = 0xffu;
+
+    /* F5 P0-1: Populate XRING O1 VENC request-level DVFS fields (+0xa98..+0xaa8) */
+    uint32_t eff_fps = (dvfs_fps >= 1u && dvfs_fps <= 240u) ? dvfs_fps : 30u;
+    uint64_t px_rate = (uint64_t)dvfs_w * (uint64_t)dvfs_h * (uint64_t)eff_fps;
+    uint32_t boost = (allow_boost &&
+                      (dvfs_w >= 3840u || dvfs_h >= 2160u ||
+                       px_rate >= DIJUN_VPU_DVFS_4K60_PIXEL_FLOOR)) ? 1u : 0u;
+    memcpy(enc_in + DIJUN_VCENC_IN_OFF_FORMAT, &dvfs_codec, 4u);
+    memcpy(enc_in + DIJUN_VCENC_IN_OFF_WIDTH,  &dvfs_w, 4u);
+    memcpy(enc_in + DIJUN_VCENC_IN_OFF_HEIGHT, &dvfs_h, 4u);
+    memcpy(enc_in + DIJUN_VCENC_IN_OFF_FPS,    &eff_fps, 4u);
+    memcpy(enc_in + DIJUN_VCENC_IN_OFF_BOOST,  &boost, 4u);
 }
 
 static void enc_smoke_emit(dijun_vpu_log_fn log_fn, const char *step, int32_t ret,
@@ -996,7 +1890,7 @@ int dijun_vpu_hw_enc_smoke_once_diag(const struct dijun_vpu_hw_ops *hw, dijun_vp
         uint32_t tile_w[1] = { 0u };
         uint32_t tile_h[1] = { 0u };
         fill_vcenc_config_v2(vc_cfg, DIJUN_VCENC_CODEC_H264, 320u, 240u, 30u,
-                             DIJUN_VPU_FMT_NV12, tile_w, tile_h);
+                             4000000u, DIJUN_VPU_FMT_NV12, tile_w, tile_h);
         enc_smoke_emit(log_fn, "vcenc_init_enter", 0, NULL, NULL, 0u, 0u, 0u);
         void *vc_inst = NULL;
         int32_t init_rc = hw->vcenc_init(vc_cfg, &vc_inst, NULL);
@@ -1028,7 +1922,8 @@ int dijun_vpu_hw_enc_smoke_once_diag(const struct dijun_vpu_hw_ops *hw, dijun_vp
                 int32_t rcp_raw = 0;
                 int rcp_rc = (gop_rc == 0)
                                  ? configure_vcenc_rc_and_preproc_v2(
-                                       hw, vc_inst, 4000000u, 30u, 320u,
+                                       hw, vc_inst, DIJUN_VCENC_CODEC_H264,
+                                       4000000u, 30u, 320u, 240u,
                                        DIJUN_VPU_FMT_NV12, 320u, 240u, 0,
                                        &rcp_step, &rcp_raw)
                                  : 0;
@@ -1056,7 +1951,8 @@ int dijun_vpu_hw_enc_smoke_once_diag(const struct dijun_vpu_hw_ops *hw, dijun_vp
                         fill_vcenc_in_v2(enc_in, yuv_mem.busAddress,
                                          yuv_mem.busAddress + (320u * 240u), 0u,
                                          bs_mem.virtualAddress, bs_mem.busAddress, 262144u,
-                                         DIJUN_VCENC_INTRA_FRAME, 0, 0u, 0u, gop_blob);
+                                         DIJUN_VCENC_INTRA_FRAME, 0, 0u, 0u, 1, gop_blob,
+                                         DIJUN_VCENC_CODEC_H264, 320u, 240u, 30u, 0);
                         int32_t st_rc = hw->vcenc_strm_start(vc_inst, enc_in, enc_out);
                         uint32_t hdr_sz = 0u;
                         if (st_rc == 0) {
@@ -1070,7 +1966,8 @@ int dijun_vpu_hw_enc_smoke_once_diag(const struct dijun_vpu_hw_ops *hw, dijun_vp
                                                  (uint8_t *)bs_mem.virtualAddress + hdr_sz,
                                                  bs_mem.busAddress + hdr_sz,
                                                  262144u - hdr_sz,
-                                                 DIJUN_VCENC_INTRA_FRAME, 0, 0u, 0u, gop_blob);
+                                                 DIJUN_VCENC_INTRA_FRAME, 0, 0u, 0u, 1, gop_blob,
+                                                 DIJUN_VCENC_CODEC_H264, 320u, 240u, 30u, 0);
                                 int32_t enc_rc = hw->vcenc_strm_encode(vc_inst, enc_in, enc_out, NULL, NULL);
                                 uint32_t strm_sz = 0u;
                                 if (enc_rc >= 0) {
@@ -1093,7 +1990,8 @@ int dijun_vpu_hw_enc_smoke_once_diag(const struct dijun_vpu_hw_ops *hw, dijun_vp
                                                          (uint8_t *)bs_mem.virtualAddress + hdr_sz + strm_sz,
                                                          bs_mem.busAddress + hdr_sz + strm_sz,
                                                          262144u - hdr_sz - strm_sz,
-                                                         DIJUN_VCENC_INTRA_FRAME, 0, 0u, 1u, gop_blob);
+                                                         DIJUN_VCENC_PREDICTED_FRAME, 1, 1u, 1u, 0, gop_blob,
+                                                         DIJUN_VCENC_CODEC_H264, 320u, 240u, 30u, 0);
                                     }
                                 }
                             } else {
@@ -1157,7 +2055,7 @@ int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
     uint32_t tile_w[1] = { 0u };
     uint32_t tile_h[1] = { 0u };
     fill_vcenc_config_v2(vc_cfg, vc_codec, sess->width, sess->height, sess->fps,
-                         hw_in_fmt, tile_w, tile_h);
+                         sess->bitrate, hw_in_fmt, tile_w, tile_h);
 
     /* Level 3b: Hold venc_lifecycle_mu ONLY around VCEncInit */
     void *vc_inst = NULL;
@@ -1193,30 +2091,45 @@ int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
         setup_gop_config_v2(&ctx->hw_ops, vc_codec, hw_id, sess->gop,
                             &sess->hw_gop_pic_cfg, &sess->hw_gop_special_cfg,
                             &sess->hw_gop_cfg_offset, sess->hw_gop_cfg_blob) == 0 &&
-        configure_vcenc_rc_and_preproc_v2(&ctx->hw_ops, vc_inst, sess->bitrate, sess->fps,
-                                          sess->width, hw_in_fmt,
+        configure_vcenc_rc_and_preproc_v2(&ctx->hw_ops, vc_inst, vc_codec,
+                                          sess->bitrate, sess->fps,
+                                          sess->width, sess->height, hw_in_fmt,
                                           hw_stride_px, sess->height, want_vbr,
                                           NULL, NULL) == 0 &&
         ctx->hw_ops.ewl_malloc_linear(ewl, DIJUN_VPU_MAX_PKT_BYTES_V2, 4096u, &sess->hw_bs_mem) == 0 &&
         ctx->hw_ops.ewl_malloc_linear(ewl, (uint32_t)yuv_bytes64, 4096u, &sess->hw_yuv_mem) == 0 &&
         sess->hw_bs_mem.virtualAddress && sess->hw_yuv_mem.virtualAddress) {
-        sess->hw_ewl_inst = ewl;
-        sess->hw_ewl_owned = ewl_owned;
-        sess->hw_vc_inst = vc_inst;
-        sess->hw_preproc_fmt = hw_in_fmt;
-        sess->hw_preproc_orig_w = hw_stride_px;
-        sess->hw_preproc_orig_h = sess->height;
-        sess->hw_vbr_enabled = want_vbr;
-        sess->hw_hdr_mode = (sess->create_flags & DIJUN_VPU_FLAG_HDR_HLG) ? 2u :
-                            ((sess->create_flags & DIJUN_VPU_FLAG_HDR_PQ) ? 1u : 0u);
-        if (sess->hw_vui_present) {
-            if (sess->hw_vui_transfer == 18u) sess->hw_hdr_mode = 2u;
-            else if (sess->hw_vui_transfer == 16u) sess->hw_hdr_mode = 1u;
+        if (!sess->hw_enc_in_buf) {
+            sess->hw_enc_in_buf = (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
         }
-        sess->hw_stream_hdr_len = 0u;
-        sess->enc_engine = DIJUN_ENC_ENGINE_HW_VC8000E;
-        return 0;
+        if (!sess->hw_enc_out_buf) {
+            sess->hw_enc_out_buf = (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+        }
+        if (sess->hw_enc_in_buf && sess->hw_enc_out_buf) {
+            sess->hw_ewl_inst = ewl;
+            sess->hw_ewl_owned = ewl_owned;
+            sess->hw_vc_inst = vc_inst;
+            sess->hw_preproc_fmt = hw_in_fmt;
+            sess->hw_preproc_orig_w = hw_stride_px;
+            sess->hw_preproc_orig_h = sess->height;
+            sess->hw_vbr_enabled = want_vbr;
+            sess->hw_hdr_mode = (sess->create_flags & DIJUN_VPU_FLAG_HDR_HLG) ? 2u :
+                                ((sess->create_flags & DIJUN_VPU_FLAG_HDR_PQ) ? 1u : 0u);
+            if (sess->hw_vui_present) {
+                if (sess->hw_vui_transfer == 18u) sess->hw_hdr_mode = 2u;
+                else if (sess->hw_vui_transfer == 16u) sess->hw_hdr_mode = 1u;
+            }
+            sess->hw_stream_hdr_len = 0u;
+            sess->hw_pic_cnt = 0u;
+            sess->hw_frames_since_idr = 0u;
+            sess->hw_force_next_idr = 0;
+            sess->enc_engine = DIJUN_ENC_ENGINE_HW_VC8000E;
+            return 0;
+        }
     }
+
+    free(sess->hw_enc_out_buf); sess->hw_enc_out_buf = NULL;
+    free(sess->hw_enc_in_buf);  sess->hw_enc_in_buf = NULL;
 
     if (ewl && ctx->hw_ops.ewl_free_linear) {
         if (sess->hw_yuv_mem.virtualAddress) ctx->hw_ops.ewl_free_linear(ewl, &sess->hw_yuv_mem);
@@ -1241,11 +2154,14 @@ void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun
 {
     if (!ctx || !sess) return;
     if (sess->hw_vc_inst && sess->hw_strm_started && ctx->hw_ops.vcenc_strm_end) {
-        uint8_t *dummy_in  = (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
-        uint8_t *dummy_out = (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+        uint8_t *dummy_in  = sess->hw_enc_in_buf ? sess->hw_enc_in_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
+        uint8_t *dummy_out = sess->hw_enc_out_buf ? sess->hw_enc_out_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+        int free_din = (dummy_in != sess->hw_enc_in_buf) ? 1 : 0;
+        int free_dout = (dummy_out != sess->hw_enc_out_buf) ? 1 : 0;
         uint8_t  eos_scratch[256];
         memset(eos_scratch, 0, sizeof(eos_scratch));
         if (dummy_in && dummy_out) {
+            memset(dummy_out, 0, DIJUN_VCENC_OUT_ALLOC_BYTES);
             /* VCEncStrmEnd @ 0x87484..0x874d4 passes pOutBuf(+0x40)/busOutBuf(+0x50)/outBufSize(+0x60)
              * into EndOfSequence to emit the trailing EOS NAL; NEVER pass NULL pOutBuf! */
             void    *eos_va  = sess->hw_bs_mem.virtualAddress ? (void *)sess->hw_bs_mem.virtualAddress : (void *)eos_scratch;
@@ -1255,13 +2171,17 @@ void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun
                                                     ? DIJUN_VPU_MAX_PKT_BYTES_V2
                                                     : sess->hw_bs_mem.size)
                                    : (uint32_t)sizeof(eos_scratch);
+            uint32_t vc_codec = (sess->codec_type == DIJUN_VPU_CODEC_HEVC)
+                                    ? DIJUN_VCENC_CODEC_HEVC
+                                    : DIJUN_VCENC_CODEC_H264;
             fill_vcenc_in_v2(dummy_in, sess->hw_yuv_mem.busAddress, sess->hw_yuv_mem.busAddress, 0u,
                              eos_va, eos_ba, eos_cap, DIJUN_VCENC_PREDICTED_FRAME, 0, 1u,
-                             sess->frame_index, sess->hw_gop_cfg_blob);
+                             sess->hw_pic_cnt, 0, sess->hw_gop_cfg_blob,
+                             vc_codec, sess->width, sess->height, sess->fps, 0);
             (void)ctx->hw_ops.vcenc_strm_end(sess->hw_vc_inst, dummy_in, dummy_out);
         }
-        free(dummy_out);
-        free(dummy_in);
+        if (free_dout) free(dummy_out);
+        if (free_din)  free(dummy_in);
     }
     if (sess->hw_ewl_inst && ctx->hw_ops.ewl_free_linear) {
         if (sess->hw_yuv_mem.virtualAddress) ctx->hw_ops.ewl_free_linear(sess->hw_ewl_inst, &sess->hw_yuv_mem);
@@ -1275,6 +2195,25 @@ void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun
     if (sess->hw_ewl_owned && sess->hw_ewl_inst && ctx->hw_ops.ewl_release) {
         (void)ctx->hw_ops.ewl_release(sess->hw_ewl_inst);
     }
+    if (sess->rgb_csc_frames > 0u) {
+        uint64_t n = (uint64_t)sess->rgb_csc_frames;
+        dijun_vpu_hw_logf(ctx,
+                          "enc_rgb_csc_stats: sid=%u codec=%u %ux%u frames=%u threads=%u "
+                          "sync_avg_us=%llu csc_avg_us=%llu enc_avg_us=%llu",
+                          sess->session_id, sess->codec_type, sess->width, sess->height,
+                          sess->rgb_csc_frames, sess->rgb_csc_threads_last,
+                          (unsigned long long)((sess->rgb_csc_sync_ns / n) / 1000ULL),
+                          (unsigned long long)((sess->rgb_csc_conv_ns / n) / 1000ULL),
+                          (unsigned long long)((sess->rgb_csc_enc_ns  / n) / 1000ULL));
+        sess->rgb_csc_frames = 0u;
+        sess->rgb_csc_threads_last = 0u;
+        sess->rgb_csc_sync_ns = 0ULL;
+        sess->rgb_csc_conv_ns = 0ULL;
+        sess->rgb_csc_enc_ns = 0ULL;
+    }
+    rgb_csc_pool_destroy(sess);
+    free(sess->hw_enc_out_buf); sess->hw_enc_out_buf = NULL;
+    free(sess->hw_enc_in_buf);  sess->hw_enc_in_buf = NULL;
     free(sess->hw_gop_cfg_offset); sess->hw_gop_cfg_offset = NULL;
     free(sess->hw_gop_special_cfg); sess->hw_gop_special_cfg = NULL;
     free(sess->hw_gop_pic_cfg); sess->hw_gop_pic_cfg = NULL;
@@ -1282,6 +2221,7 @@ void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun
     sess->hw_ewl_inst = NULL;
     sess->hw_ewl_owned = 0;
     sess->hw_strm_started = 0;
+    sess->hw_pic_cnt = 0u;
     memset(&sess->hw_bs_mem, 0, sizeof(sess->hw_bs_mem));
     memset(&sess->hw_yuv_mem, 0, sizeof(sess->hw_yuv_mem));
 }
@@ -1292,6 +2232,8 @@ void dijun_vpu_hw_enc_flush(struct dijun_vpu_hw_session *sess)
     sess->sw_h264.has_ref = 0;
     sess->sw_h264.frame_num = 0u;
     sess->frame_index = 0u;
+    sess->hw_frames_since_idr = 0u;
+    sess->hw_force_next_idr = 1;
     dijun_vpu_hw_mem_flush_enc_cache(sess);
 }
 
@@ -1307,6 +2249,25 @@ static int map_fd_local(int fd, size_t min_len, int prot, void **out_ptr, size_t
     *out_ptr = p;
     *out_map_len = sz;
     return 0;
+}
+
+static int map_fd_sess(struct dijun_vpu_hw_session *sess, int fd, size_t min_len, int prot,
+                       void **out_ptr, size_t *out_map_len, int *out_owned_map)
+{
+    if (out_owned_map) *out_owned_map = 0;
+    if (sess && dijun_vpu_hw_mem_map_fd_cached(sess, fd, min_len, prot, out_ptr, out_map_len) == 0) {
+        return 0;
+    }
+    int rc = map_fd_local(fd, min_len, prot, out_ptr, out_map_len);
+    if (rc == 0 && out_owned_map) *out_owned_map = 1;
+    return rc;
+}
+
+static inline void unmap_fd_sess(void *ptr, size_t map_len, int owned_map)
+{
+    if (owned_map && ptr && map_len > 0u) {
+        munmap(ptr, map_len);
+    }
 }
 
 static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
@@ -1410,7 +2371,7 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
     uint32_t hw_stride_b = (is_rgb32 || is_p010_vu)
                                ? dijun_vpu_aligned_stride_bytes(width, hw_fmt)
                                : stride_bytes;
-    uint32_t stride_px = hw_stride_b / ((hw_fmt == DIJUN_VPU_FMT_P010) ? 2u : 1u);
+    uint32_t eff_hw_stride_b = hw_stride_b;
 
     /* VPU-BUG-06 FIX: BufferHandle / tight DMA-BUF inputs place UV at stride * height (e.g. 1080),
      * NOT stride * 1088! Auto-detect tight plane height from flag or backing byte size so 1080p
@@ -1441,32 +2402,6 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                               ? ((size_t)pr->in_offset + (size_t)stride_bytes * (size_t)(height - 1u) + (size_t)min_row_b)
                               : ((size_t)pr->in_offset + y_plane_bytes + uv_plane_bytes);
 
-    /* VPU-BUG-06 FIX: Pass visible height (`height`, NOT padded `slice_h`) to VCEncPreProcessingCfg
-     * origHeight (+0x04 / +0x14) so 1080p never reads or crops 8 extra padding rows! */
-    if ((hw_fmt != sess->hw_preproc_fmt || stride_px != sess->hw_preproc_orig_w ||
-         height != sess->hw_preproc_orig_h) &&
-        ctx->hw_ops.vcenc_get_preproc && ctx->hw_ops.vcenc_set_preproc) {
-        uint8_t *pre_ctrl = (uint8_t *)calloc(1u, DIJUN_VCENC_PREPROC_ALLOC_BYTES);
-        if (pre_ctrl) {
-            if (ctx->hw_ops.vcenc_get_preproc(sess->hw_vc_inst, pre_ctrl) == 0) {
-                uint32_t in_type = vcenc_input_type(hw_fmt);
-                void *null_ptr = NULL;
-                memcpy(pre_ctrl + 0x00u, &stride_px, 4u);
-                memcpy(pre_ctrl + 0x04u, &height, 4u);
-                memcpy(pre_ctrl + 0x10u, &stride_px, 4u);
-                memcpy(pre_ctrl + 0x14u, &height, 4u);
-                memcpy(pre_ctrl + 0x18u, &in_type, 4u);
-                memcpy(pre_ctrl + 0xf90u, &null_ptr, sizeof(void *));
-                if (ctx->hw_ops.vcenc_set_preproc(sess->hw_vc_inst, pre_ctrl) == 0) {
-                    sess->hw_preproc_fmt = hw_fmt;
-                    sess->hw_preproc_orig_w = stride_px;
-                    sess->hw_preproc_orig_h = height;
-                }
-            }
-            free(pre_ctrl);
-        }
-    }
-
     uint64_t in_iova = 0u, out_iova = 0u;
     uint64_t bus_luma = 0u, bus_chroma_u = 0u, bus_chroma_v = 0u;
 
@@ -1475,6 +2410,12 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
         dijun_vpu_hw_mem_map_enc_cached(sess, in_fd, DIJUN_VPU_MEMMAP_FLAG_ENC,
                                         min_in_bytes, &in_iova) == 0 &&
         ((in_iova + pr->in_offset) % 64u) == 0u) {
+        /* F7 FIX: Flush CPU D-cache to DRAM strictly AFTER MEMMAP_IOVA (once in_fd is attached
+         * to venc0 SMMU) using SYNC_END|SYNC_WRITE; pure camera/GPU inputs bypass sync completely. */
+        if ((pr->flags & DIJUN_VPU_FLAG_CPU_TOUCHED_IN) != 0u) {
+            dijun_vpu_dmabuf_sync_with_ops(&ctx->sys_ops, in_fd,
+                                           DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+        }
         bus_luma = in_iova + (uint64_t)pr->in_offset;
         bus_chroma_u = bus_luma + (uint64_t)y_plane_bytes;
         if (fmt == DIJUN_VPU_FMT_I420) {
@@ -1501,27 +2442,33 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
 
         void *in_map = NULL;
         size_t in_map_sz = 0u;
+        int in_owned_map = 0;
         size_t tight_need = is_rgb32
                                 ? ((size_t)min_row_b * (size_t)height)
                                 : ((size_t)min_row_b * (size_t)height * 3u / 2u);
-        if (map_fd_local(in_fd, (size_t)pr->in_offset + tight_need, PROT_READ, &in_map, &in_map_sz) != 0) {
+        if (map_fd_sess(sess, in_fd, (size_t)pr->in_offset + tight_need, PROT_READ,
+                        &in_map, &in_map_sz, &in_owned_map) != 0) {
             return -EINVAL;
         }
+        uint64_t t_rgb_0 = is_rgb32 ? enc_mono_now_ns() : 0ULL;
         dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
+        uint64_t t_rgb_1 = is_rgb32 ? enc_mono_now_ns() : 0ULL;
         const uint8_t *src = (const uint8_t *)in_map + pr->in_offset;
         size_t avail = in_map_sz - (size_t)pr->in_offset;
         if (dijun_vpu_has_dmta_tail((const uint8_t *)in_map, in_map_sz) && avail >= 4096u) {
             avail -= 4096u;
         }
         uint8_t *dst = (uint8_t *)sess->hw_yuv_mem.virtualAddress;
-        memset(dst, 0, need_yuv_mem);
+        uint8_t *dst_uv = dst + (size_t)dst_stride_b * (size_t)sess->slice_height;
+        uint32_t rgb_thr = 1u;
         if (is_rgb32) {
             uint32_t eff_rgb_sb = (avail >= (size_t)stride_bytes * (size_t)height)
                                       ? stride_bytes
                                       : min_row_b;
-            uint8_t *dst_uv = dst + (size_t)dst_stride_b * (size_t)sess->slice_height;
-            convert_rgb32_to_nv12_bt709(src, eff_rgb_sb, (fmt == DIJUN_VPU_FMT_BGRA8888) ? 1 : 0,
-                                        width, height, dst, dst_uv, dst_stride_b);
+            rgb_thr = convert_rgb32_to_nv12_bt709_sess(sess, src, eff_rgb_sb,
+                                                       (fmt == DIJUN_VPU_FMT_BGRA8888) ? 1 : 0,
+                                                       width, height, dst, dst_uv,
+                                                       dst_stride_b, sess->slice_height);
         } else if (is_p010_vu) {
             uint32_t eff_src_sb = (avail >= (size_t)stride_bytes * (size_t)height * 3u / 2u)
                                       ? stride_bytes
@@ -1530,9 +2477,10 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                                avail >= (size_t)eff_src_sb * ((size_t)zc_plane_h + (size_t)(height / 2u)))
                                   ? zc_plane_h
                                   : height;
-            uint8_t *dst_uv = dst + (size_t)dst_stride_b * (size_t)sess->slice_height;
             convert_p010_vu_to_p010_uv(src, eff_src_sb, src_ph, width, height,
                                        dst, dst_uv, dst_stride_b);
+            fill_yuv420sp_padding(dst, dst_uv, width * 2u, (width / 2u) * 4u,
+                                  height, dst_stride_b, sess->slice_height, 1);
         } else {
             uint32_t eff_src_sb = (avail >= (size_t)stride_bytes * (size_t)height * 3u / 2u)
                                       ? stride_bytes
@@ -1545,15 +2493,55 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                 memcpy(dst + (size_t)y * dst_stride_b, src + (size_t)y * eff_src_sb, min_row_b);
             }
             const uint8_t *src_uv = src + (size_t)eff_src_sb * (size_t)src_ph;
-            uint8_t *dst_uv = dst + (size_t)dst_stride_b * (size_t)sess->slice_height;
             for (uint32_t y = 0u; y < height / 2u; y++) {
                 memcpy(dst_uv + (size_t)y * dst_stride_b, src_uv + (size_t)y * eff_src_sb, min_row_b);
             }
+            fill_yuv420sp_padding(dst, dst_uv, min_row_b, min_row_b,
+                                  height, dst_stride_b, sess->slice_height, is_p010);
         }
+        uint64_t t_rgb_2 = is_rgb32 ? enc_mono_now_ns() : 0ULL;
         dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
-        munmap(in_map, in_map_sz);
+        if (is_rgb32) {
+            uint64_t t_rgb_3 = enc_mono_now_ns();
+            if (t_rgb_1 >= t_rgb_0) sess->rgb_csc_sync_ns += (t_rgb_1 - t_rgb_0);
+            if (t_rgb_3 >= t_rgb_2) sess->rgb_csc_sync_ns += (t_rgb_3 - t_rgb_2);
+            if (t_rgb_2 >= t_rgb_1) sess->rgb_csc_conv_ns += (t_rgb_2 - t_rgb_1);
+            sess->rgb_csc_threads_last = rgb_thr;
+            sess->rgb_csc_frames++;
+        }
+        unmap_fd_sess(in_map, in_map_sz, in_owned_map);
         bus_luma = sess->hw_yuv_mem.busAddress;
         bus_chroma_u = bus_luma + (uint64_t)dst_stride_b * (uint64_t)sess->slice_height;
+        eff_hw_stride_b = dst_stride_b;
+    }
+
+    /* VPU-BUG-06 + R2-Track5 FIX: Configure VCEncPreProcessingCfg strictly AFTER deciding
+     * zero-copy vs copy-fallback so origWidth ALWAYS matches the true DMA buffer pitch
+     * (either input stride_bytes on zero-copy or 128B dst_stride_b on copy-fallback),
+     * while keeping origHeight = visible `height` (NOT padded `slice_h`). */
+    uint32_t eff_stride_px = eff_hw_stride_b / ((hw_fmt == DIJUN_VPU_FMT_P010) ? 2u : 1u);
+    if ((hw_fmt != sess->hw_preproc_fmt || eff_stride_px != sess->hw_preproc_orig_w ||
+         height != sess->hw_preproc_orig_h) &&
+        ctx->hw_ops.vcenc_get_preproc && ctx->hw_ops.vcenc_set_preproc) {
+        uint8_t *pre_ctrl = (uint8_t *)calloc(1u, DIJUN_VCENC_PREPROC_ALLOC_BYTES);
+        if (pre_ctrl) {
+            if (ctx->hw_ops.vcenc_get_preproc(sess->hw_vc_inst, pre_ctrl) == 0) {
+                uint32_t in_type = vcenc_input_type(hw_fmt);
+                void *null_ptr = NULL;
+                memcpy(pre_ctrl + 0x00u, &eff_stride_px, 4u);
+                memcpy(pre_ctrl + 0x04u, &height, 4u);
+                memcpy(pre_ctrl + 0x10u, &eff_stride_px, 4u);
+                memcpy(pre_ctrl + 0x14u, &height, 4u);
+                memcpy(pre_ctrl + 0x18u, &in_type, 4u);
+                memcpy(pre_ctrl + 0xf90u, &null_ptr, sizeof(void *));
+                if (ctx->hw_ops.vcenc_set_preproc(sess->hw_vc_inst, pre_ctrl) == 0) {
+                    sess->hw_preproc_fmt = hw_fmt;
+                    sess->hw_preproc_orig_w = eff_stride_px;
+                    sess->hw_preproc_orig_h = height;
+                }
+            }
+            free(pre_ctrl);
+        }
     }
 
     int zc_out = 0;
@@ -1562,13 +2550,16 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
         zc_out = 1;
     }
 
-    uint8_t *enc_in  = (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
-    uint8_t *enc_out = (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+    uint8_t *enc_in  = sess->hw_enc_in_buf ? sess->hw_enc_in_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
+    uint8_t *enc_out = sess->hw_enc_out_buf ? sess->hw_enc_out_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+    int free_enc_in  = (enc_in != sess->hw_enc_in_buf) ? 1 : 0;
+    int free_enc_out = (enc_out != sess->hw_enc_out_buf) ? 1 : 0;
     if (!enc_in || !enc_out) {
-        free(enc_out);
-        free(enc_in);
+        if (free_enc_out) free(enc_out);
+        if (free_enc_in)  free(enc_in);
         return -ENOMEM;
     }
+    memset(enc_out, 0, DIJUN_VCENC_OUT_ALLOC_BYTES);
 
     uint8_t *bs_va_base = zc_out ? out_map : (uint8_t *)sess->hw_bs_mem.virtualAddress;
     uint64_t bs_ba_base = zc_out ? out_iova : sess->hw_bs_mem.busAddress;
@@ -1581,14 +2572,19 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
 
     int rc = -EIO;
     uint32_t hdr_off = 0u;
-    int is_idr = (fidx == 0u || force_idr || (sess->gop > 0u && (fidx % sess->gop) == 0u)) ? 1 : 0;
+    int is_idr = (fidx == 0u || force_idr || sess->hw_force_next_idr ||
+                  (sess->gop > 0u && sess->hw_frames_since_idr >= sess->gop)) ? 1 : 0;
     uint32_t coding_type = is_idr ? DIJUN_VCENC_INTRA_FRAME : DIJUN_VCENC_PREDICTED_FRAME;
-    int32_t poc = (int32_t)fidx;
+    int32_t poc = is_idr ? 0 : (int32_t)sess->hw_frames_since_idr;
+    uint32_t dvfs_codec = (sess->codec_type == DIJUN_VPU_CODEC_HEVC)
+                              ? DIJUN_VCENC_CODEC_HEVC
+                              : DIJUN_VCENC_CODEC_H264;
 
     if (!sess->hw_strm_started) {
         fill_vcenc_in_v2(enc_in, bus_luma, bus_chroma_u, bus_chroma_v,
                          bs_va_base, bs_ba_base, bs_cap_max,
-                         DIJUN_VCENC_INTRA_FRAME, 0, 0u, 0u, sess->hw_gop_cfg_blob);
+                         DIJUN_VCENC_INTRA_FRAME, 0, 0u, 0u, 1, sess->hw_gop_cfg_blob,
+                         dvfs_codec, width, height, sess->fps, 1);
         if (bs_cap_max >= DIJUN_VCENC_MIN_OUTBUF_BYTES &&
             ctx->hw_ops.vcenc_strm_start(sess->hw_vc_inst, enc_in, enc_out) == 0) {
             if (zc_out) {
@@ -1604,7 +2600,7 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                     max_hdr_cap = (uint32_t)sizeof(sess->hw_stream_hdr);
                 }
                 if (zc_out) dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
-                hdr_off = inject_vui_into_stream_hdr(sess, bs_va_base, hdr_off, max_hdr_cap);
+                hdr_off = inject_vui_into_stream_hdr(sess, is_rgb32, bs_va_base, hdr_off, max_hdr_cap);
                 if (zc_out) dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
             }
             if (hdr_off < bs_cap_max && (bs_cap_max - hdr_off) >= DIJUN_VCENC_MIN_OUTBUF_BYTES &&
@@ -1619,10 +2615,19 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
     }
 
     if (sess->hw_strm_started && hdr_off < bs_cap_max && (bs_cap_max - hdr_off) >= DIJUN_VCENC_MIN_OUTBUF_BYTES) {
+        uint32_t hw_pc = sess->hw_pic_cnt;
+        memset(enc_out, 0, DIJUN_VCENC_OUT_ALLOC_BYTES);
         fill_vcenc_in_v2(enc_in, bus_luma, bus_chroma_u, bus_chroma_v,
                          bs_va_base + hdr_off, bs_ba_base + hdr_off, bs_cap_max - hdr_off,
-                         coding_type, poc, (fidx == 0u) ? 0u : 1u, fidx, sess->hw_gop_cfg_blob);
-        if (ctx->hw_ops.vcenc_strm_encode(sess->hw_vc_inst, enc_in, enc_out, NULL, NULL) >= 0) {
+                         coding_type, poc, (hw_pc == 0u) ? 0u : 1u, hw_pc, is_idr, sess->hw_gop_cfg_blob,
+                         dvfs_codec, width, height, sess->fps, 1);
+        uint64_t t_enc_s = is_rgb32 ? enc_mono_now_ns() : 0ULL;
+        int32_t enc_call_rc = ctx->hw_ops.vcenc_strm_encode(sess->hw_vc_inst, enc_in, enc_out, NULL, NULL);
+        if (is_rgb32) {
+            uint64_t t_enc_e = enc_mono_now_ns();
+            if (t_enc_e >= t_enc_s) sess->rgb_csc_enc_ns += (t_enc_e - t_enc_s);
+        }
+        if (enc_call_rc >= 0) {
             if (zc_out) {
                 dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
                 dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
@@ -1674,13 +2679,16 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                 }
                 *out_written = total_au;
                 *out_is_idr = eff_idr;
+                sess->hw_pic_cnt++;
+                sess->hw_force_next_idr = 0;
+                sess->hw_frames_since_idr = eff_idr ? 1u : (sess->hw_frames_since_idr + 1u);
                 rc = 0;
             }
         }
     }
 
-    free(enc_out);
-    free(enc_in);
+    if (free_enc_out) free(enc_out);
+    if (free_enc_in)  free(enc_in);
     return rc;
 }
 
@@ -1699,10 +2707,13 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
     resp->timestamp_us = pr->timestamp_us;
     resp->out_width = width;
     resp->out_height = height;
-    resp->backend_used = DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
+    resp->backend_used = DIJUN_VPU_BACKEND_NONE;
 
     if (is_eos && pr->in_bytes_used == 0u) {
         resp->out_flags = DIJUN_VPU_FLAG_EOS;
+        resp->backend_used = (sess->enc_engine == DIJUN_ENC_ENGINE_HW_VC8000E)
+                                 ? DIJUN_VPU_BACKEND_OS4_HW
+                                 : DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
         return 0;
     }
     if (in_fd < 0 || out_fd < 0) return -EINVAL;
@@ -1712,22 +2723,17 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
     if ((pr->reserved & 0x80000000u) != 0u) {
         hint_fmt = (pr->reserved >> 24) & 0x7Fu;
         uint32_t hs = pr->reserved & 0x00FFFFFFu;
-        uint32_t min_rb = width * (dijun_vpu_fmt_is_p010(hint_fmt) ? 2u : 1u);
+        uint32_t min_rb = width * (dijun_vpu_fmt_is_rgb32(hint_fmt) ? 4u
+                                   : (dijun_vpu_fmt_is_p010(hint_fmt) ? 2u : 1u));
         if (hs >= min_rb) hint_stride_b = hs;
     }
 
     void *out_map = NULL;
     size_t out_map_sz = 0u;
-    int rc = map_fd_local(out_fd, pr->out_capacity ? pr->out_capacity : 1u,
-                          PROT_READ | PROT_WRITE, &out_map, &out_map_sz);
+    int out_owned_map = 0;
+    int rc = map_fd_sess(sess, out_fd, pr->out_capacity ? pr->out_capacity : 1u,
+                         PROT_READ | PROT_WRITE, &out_map, &out_map_sz, &out_owned_map);
     if (rc != 0) return rc;
-
-    /* On-demand DMA_BUF_SYNC: only sync input fd when CPU-touched; zero-copy camera/GPU
-     * DMA-BUFs bypass redundant 24.9 MB dcache clean/invalidate at 4K60! */
-    int cpu_in_sync = (pr->flags & DIJUN_VPU_FLAG_CPU_TOUCHED_IN) ? 1 : 0;
-    if (cpu_in_sync) {
-        dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
-    }
 
     size_t cap = (pr->out_capacity > 0u && (size_t)pr->out_capacity <= out_map_sz)
                      ? (size_t)pr->out_capacity
@@ -1757,16 +2763,22 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
             __atomic_fetch_add(&sess->ctx->zerocopy_enc_frames, 1u, __ATOMIC_RELAXED);
         }
         rc = 0;
+    } else if (dijun_vpu_strict_hw_enc_enabled()) {
+        /* MOD03 Strict HW Encoder Contract: forbid silent SW encoder fallback! */
+        resp->backend_used = DIJUN_VPU_BACKEND_NONE;
+        rc = (hw_rc < 0) ? hw_rc : -EIO;
     } else {
-        /* Encoder-only SW fallback when HW is absent */
+        /* Explicit opt-in SW fallback (DIJUN_VPU_STRICT_HW_ENC=0 only) */
+        resp->backend_used = DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
         __atomic_fetch_add(&sess->ctx->sw_fallback_frames, 1u, __ATOMIC_RELAXED);
         void *in_map = NULL;
         size_t in_map_sz = 0u;
+        int in_owned_map = 0;
         size_t bpp = dijun_vpu_fmt_is_p010(hint_fmt) ? 2u : 1u;
         size_t min_in = dijun_vpu_fmt_is_rgb32(hint_fmt)
                             ? ((size_t)pr->in_offset + (size_t)width * 4u * (size_t)height)
                             : ((size_t)pr->in_offset + (size_t)width * bpp * (size_t)height * 3u / 2u);
-        rc = map_fd_local(in_fd, min_in, PROT_READ, &in_map, &in_map_sz);
+        rc = map_fd_sess(sess, in_fd, min_in, PROT_READ, &in_map, &in_map_sz, &in_owned_map);
         if (rc == 0) {
             dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
             size_t avail = in_map_sz - (size_t)pr->in_offset;
@@ -1780,15 +2792,22 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
             } else {
                 const uint8_t *in_ptr = (const uint8_t *)in_map + pr->in_offset;
                 if (dijun_vpu_fmt_is_rgb32(hint_fmt)) {
-                    uint32_t eff_rgb_sb = (eff_len >= (size_t)hint_stride_b * (size_t)height &&
-                                           hint_stride_b >= width * 4u)
-                                              ? hint_stride_b
-                                              : (width * 4u);
-                    convert_rgb32_to_nv12_bt709(in_ptr, eff_rgb_sb,
-                                                (hint_fmt == DIJUN_VPU_FMT_BGRA8888) ? 1 : 0,
-                                                width, height, norm_yuv,
-                                                norm_yuv + (size_t)width * (size_t)height, width);
-                    rc = 0;
+                    size_t tight_rgb = (size_t)width * 4u * (size_t)height;
+                    if (eff_len < tight_rgb) {
+                        rc = -EINVAL;
+                    } else {
+                        uint32_t eff_rgb_sb = (eff_len >= (size_t)hint_stride_b * (size_t)height &&
+                                               hint_stride_b >= width * 4u)
+                                                  ? hint_stride_b
+                                                  : (width * 4u);
+                        uint8_t *norm_uv = norm_yuv + (size_t)width * (size_t)height;
+                        convert_rgb32_to_nv12_bt709(in_ptr, eff_rgb_sb,
+                                                    (hint_fmt == DIJUN_VPU_FMT_BGRA8888) ? 1 : 0,
+                                                    width, height, norm_yuv, norm_uv, width);
+                        fill_yuv420sp_padding(norm_yuv, norm_uv, width, (width / 2u) * 2u,
+                                              height, width, height, 0);
+                        rc = 0;
+                    }
                 } else if (dijun_vpu_fmt_is_p010(hint_fmt)) {
                     rc = dijun_vpu_normalize_p010_ex(in_ptr, eff_len, width, height,
                                                      hint_stride_b, eff_slice_h,
@@ -1817,14 +2836,11 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
                 free(norm_yuv);
             }
             dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
-            munmap(in_map, in_map_sz);
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
         }
     }
 
-    if (cpu_in_sync) {
-        dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
-    }
-    munmap(out_map, out_map_sz);
+    unmap_fd_sess(out_map, out_map_sz, out_owned_map);
 
     if (rc == 0) {
         resp->out_bytes_written = (uint32_t)written;
@@ -1852,17 +2868,24 @@ int dijun_vpu_hw_enc_drain_eos(struct dijun_vpu_hw_session *sess,
     resp->out_height = sess->height;
     resp->out_color_format = sess->color_format;
     resp->out_flags = DIJUN_VPU_FLAG_EOS;
+    if (sess->enc_engine != DIJUN_ENC_ENGINE_HW_VC8000E && dijun_vpu_strict_hw_enc_enabled()) {
+        resp->backend_used = DIJUN_VPU_BACKEND_NONE;
+        return -ENODEV;
+    }
     resp->backend_used = (sess->enc_engine == DIJUN_ENC_ENGINE_HW_VC8000E)
                              ? DIJUN_VPU_BACKEND_OS4_HW
                              : DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
 
     struct dijun_vpu_hw_ctx *ctx = sess->ctx;
     if (ctx && sess->hw_vc_inst && sess->hw_strm_started && ctx->hw_ops.vcenc_strm_end) {
-        uint8_t *dummy_in  = (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
-        uint8_t *dummy_out = (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+        uint8_t *dummy_in  = sess->hw_enc_in_buf ? sess->hw_enc_in_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
+        uint8_t *dummy_out = sess->hw_enc_out_buf ? sess->hw_enc_out_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
+        int free_din = (dummy_in != sess->hw_enc_in_buf) ? 1 : 0;
+        int free_dout = (dummy_out != sess->hw_enc_out_buf) ? 1 : 0;
         uint8_t  eos_scratch[256];
         memset(eos_scratch, 0, sizeof(eos_scratch));
         if (dummy_in && dummy_out) {
+            memset(dummy_out, 0, DIJUN_VCENC_OUT_ALLOC_BYTES);
             void    *eos_va  = sess->hw_bs_mem.virtualAddress ? (void *)sess->hw_bs_mem.virtualAddress : (void *)eos_scratch;
             uint64_t eos_ba  = sess->hw_bs_mem.virtualAddress ? sess->hw_bs_mem.busAddress : 0u;
             uint32_t eos_cap = (sess->hw_bs_mem.virtualAddress && sess->hw_bs_mem.size >= 256u)
@@ -1870,11 +2893,18 @@ int dijun_vpu_hw_enc_drain_eos(struct dijun_vpu_hw_session *sess,
                                                     ? DIJUN_VPU_MAX_PKT_BYTES_V2
                                                     : sess->hw_bs_mem.size)
                                    : (uint32_t)sizeof(eos_scratch);
+            uint32_t vc_codec = (sess->codec_type == DIJUN_VPU_CODEC_HEVC)
+                                    ? DIJUN_VCENC_CODEC_HEVC
+                                    : DIJUN_VCENC_CODEC_H264;
             fill_vcenc_in_v2(dummy_in, sess->hw_yuv_mem.busAddress, sess->hw_yuv_mem.busAddress, 0u,
                              eos_va, eos_ba, eos_cap, DIJUN_VCENC_PREDICTED_FRAME, 0, 1u,
-                             sess->frame_index, sess->hw_gop_cfg_blob);
+                             sess->hw_pic_cnt, 0, sess->hw_gop_cfg_blob,
+                             vc_codec, sess->width, sess->height, sess->fps, 0);
             if (ctx->hw_ops.vcenc_strm_end(sess->hw_vc_inst, dummy_in, dummy_out) == 0) {
                 sess->hw_strm_started = 0;
+                sess->hw_pic_cnt = 0u;
+                sess->hw_frames_since_idr = 0u;
+                sess->hw_force_next_idr = 1;
                 uint32_t eos_sz = 0u;
                 memcpy(&eos_sz, dummy_out + 0x04u, 4u);
                 if (eos_sz > 0u && eos_sz <= eos_cap && out_fd >= 0) {
@@ -1894,8 +2924,8 @@ int dijun_vpu_hw_enc_drain_eos(struct dijun_vpu_hw_session *sess,
                 }
             }
         }
-        free(dummy_out);
-        free(dummy_in);
+        if (free_dout) free(dummy_out);
+        if (free_din)  free(dummy_in);
     }
     return 0;
 }

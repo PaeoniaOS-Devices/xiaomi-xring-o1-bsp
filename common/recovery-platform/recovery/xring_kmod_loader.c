@@ -200,7 +200,7 @@ static int load_ko_bounded_kmsg(const char *ko_path, const char *params, uint32_
                                 int kmsg_fd, const char *phase_tag,
                                 uint32_t ord_idx, uint32_t ord_total) {
     struct stat st;
-    if (!ko_path || stat(ko_path, &st) != 0 || !S_ISREG(st.st_mode)) return -ENOENT;
+    if (!ko_path || lstat(ko_path, &st) != 0 || !S_ISREG(st.st_mode)) return -ENOENT;
 
     const char *slash = strrchr(ko_path, '/');
     const char *base = slash ? (slash + 1) : ko_path;
@@ -213,7 +213,7 @@ static int load_ko_bounded_kmsg(const char *ko_path, const char *params, uint32_
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (pid == 0) {
-        int fd = open(ko_path, O_RDONLY | O_CLOEXEC);
+        int fd = open(ko_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) _exit(126);
 #ifdef __NR_finit_module
         long rc = syscall(__NR_finit_module, fd, params ? params : "", 0);
@@ -272,33 +272,53 @@ static int resolve_and_load_ko(const char *mod_root, const char *ko_base, const 
     return resolve_and_load_ko_kmsg(mod_root, ko_base, hwid_params, -1, NULL, 0U, 0U);
 }
 
+/* Exact 20-module UFS + Clock (xr-clk) + Watchdog PM Guard topological closure.
+ * Hard & softdep verified against XRING O1 OS4.0.5.0 / Wave B vendor_boot modules.dep:
+ *   securelib.ko -> xr_timestamp.ko -> xr_vote_mng.ko -> xr_pm_comm.ko ->
+ *   xr_doze.ko -> xr-clk.ko (satisfies e1a40000.dwc_ufs fw_devlink.strict=1) ->
+ *   fbe.ko -> xr_ufs.ko. */
+static const char *const kStage1Closure[] = {
+    "xr_ffa-module.ko",
+    "xrsp_driver.ko",
+    "xr-spmi-controller.ko",
+    "xr-pmic-spmi.ko",
+    "xr_bootup_stage1.ko",
+    "xr_dfx.ko",
+    "dw_wdt.ko",
+    "dijun_wdt_pm_guard.ko",
+    "hwid.ko",
+    "xr_rpmb.ko",
+    "miev.ko",
+    "mitee.ko",
+    "securelib.ko",
+    "xr_timestamp.ko",
+    "xr_vote_mng.ko",
+    "xr_pm_comm.ko",
+    "xr_doze.ko",
+    "xr-clk.ko",
+    "fbe.ko",
+    "xr_ufs.ko"
+};
+
+const char *const *xring_get_stage1_closure(size_t *out_count) {
+    if (out_count) *out_count = sizeof(kStage1Closure) / sizeof(kStage1Closure[0]);
+    return kStage1Closure;
+}
+
 int xring_load_stage1_ufs_wdt_modules(const char *mod_root,
                                       const char *bootconfig_path,
                                       uint32_t *out_loaded) {
-    const char *root = (mod_root && mod_root[0]) ? mod_root : "/lib/modules";
+    const char *root = (mod_root && mod_root[0]) ? mod_root : "/stage1_modules";
+    if (!mod_root || !mod_root[0]) {
+        struct stat st_s1;
+        if (stat(root, &st_s1) != 0 || !S_ISDIR(st_s1.st_mode)) {
+            root = "/rec_modules";
+        }
+    }
     char bc_buf[8192];
     char hwid_params[256];
     read_bootconfig_file(bootconfig_path, bc_buf, sizeof(bc_buf));
     (void)xring_parse_hwid_bootconfig(bc_buf, hwid_params, sizeof(hwid_params));
-
-    /* Exact 15-module UFS + Watchdog PM Guard topological closure */
-    static const char *const kStage1Closure[] = {
-        "xr_ffa-module.ko",
-        "xrsp_driver.ko",
-        "xr-spmi-controller.ko",
-        "xr-pmic-spmi.ko",
-        "xr_bootup_stage1.ko",
-        "xr_dfx.ko",
-        "dw_wdt.ko",
-        "dijun_wdt_pm_guard.ko",
-        "hwid.ko",
-        "xr_rpmb.ko",
-        "miev.ko",
-        "mitee.ko",
-        "securelib.ko",
-        "fbe.ko",
-        "xr_ufs.ko"
-    };
 
     uint32_t loaded = 0;
     for (size_t i = 0; i < sizeof(kStage1Closure) / sizeof(kStage1Closure[0]); ++i) {
@@ -310,12 +330,89 @@ int xring_load_stage1_ufs_wdt_modules(const char *mod_root,
     return 0;
 }
 
+static size_t norm_root_prefix(const char *root_prefix, const char **out_pfx) {
+    if (!root_prefix || !root_prefix[0] || strcmp(root_prefix, "/") == 0) {
+        *out_pfx = "";
+        return 0U;
+    }
+    size_t len = strlen(root_prefix);
+    while (len > 0U && root_prefix[len - 1U] == '/') {
+        len--;
+    }
+    *out_pfx = root_prefix;
+    return len;
+}
+
+int xring_resolve_recovery_mod_root(const char *root_prefix,
+                                    char *out_dir, size_t out_cap) {
+    if (out_dir && out_cap > 0U) out_dir[0] = '\0';
+    if (!out_dir || out_cap < 16U) return -1;
+    const char *pfx = "";
+    size_t pfx_len = norm_root_prefix(root_prefix, &pfx);
+
+    char cand[384];
+    int n = snprintf(cand, sizeof(cand), "%.*s/rec_modules", (int)pfx_len, pfx);
+    if (n <= 0 || (size_t)n >= sizeof(cand) || (size_t)n >= out_cap) return -1;
+    struct stat st;
+    if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+        memcpy(out_dir, cand, (size_t)n + 1U);
+        return 0;
+    }
+
+    n = snprintf(cand, sizeof(cand), "%.*s/lib/modules", (int)pfx_len, pfx);
+    if (n <= 0 || (size_t)n >= sizeof(cand) || (size_t)n >= out_cap) return -1;
+    if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+        memcpy(out_dir, cand, (size_t)n + 1U);
+        return 0;
+    }
+    return -1;
+}
+
+int xring_resolve_deferred_xhci_path(const char *root_prefix,
+                                     char *out_path, size_t out_cap) {
+    if (out_path && out_cap > 0U) out_path[0] = '\0';
+    if (!out_path || out_cap < 32U) return -1;
+    const char *pfx = "";
+    size_t pfx_len = norm_root_prefix(root_prefix, &pfx);
+
+    char rec_dir[384];
+    int dn = snprintf(rec_dir, sizeof(rec_dir), "%.*s/rec_modules", (int)pfx_len, pfx);
+    if (dn <= 0 || (size_t)dn >= sizeof(rec_dir)) return -1;
+
+    char cand[448];
+    struct stat st_dir, st_file;
+    if (stat(rec_dir, &st_dir) == 0 && S_ISDIR(st_dir.st_mode)) {
+        int fn = snprintf(cand, sizeof(cand), "%s/deferred/xring-xhci-hcd.ko", rec_dir);
+        if (fn <= 0 || (size_t)fn >= sizeof(cand) || (size_t)fn >= out_cap) return -1;
+        if (lstat(cand, &st_file) == 0 && S_ISREG(st_file.st_mode)) {
+            memcpy(out_path, cand, (size_t)fn + 1U);
+            return 0;
+        }
+        return -1;
+    }
+
+    int fn = snprintf(cand, sizeof(cand), "%.*s/lib/modules/deferred/xring-xhci-hcd.ko",
+                      (int)pfx_len, pfx);
+    if (fn <= 0 || (size_t)fn >= sizeof(cand) || (size_t)fn >= out_cap) return -1;
+    if (lstat(cand, &st_file) == 0 && S_ISREG(st_file.st_mode)) {
+        memcpy(out_path, cand, (size_t)fn + 1U);
+        return 0;
+    }
+    return -1;
+}
+
 int xring_load_recovery_module_list(const char *mod_root,
                                     const char *order_filename,
                                     const char *bootconfig_path,
                                     int *io_wdt_fd,
                                     uint32_t *out_loaded) {
-    const char *root = (mod_root && mod_root[0]) ? mod_root : "/lib/modules";
+    char resolved_root[384];
+    const char *root = (mod_root && mod_root[0]) ? mod_root : "/rec_modules";
+    if (strcmp(root, "/rec_modules") == 0) {
+        if (xring_resolve_recovery_mod_root(NULL, resolved_root, sizeof(resolved_root)) == 0) {
+            root = resolved_root;
+        }
+    }
     const char *olist = (order_filename && order_filename[0])
                             ? order_filename
                             : "modules.order.recovery";
@@ -472,9 +569,16 @@ int xring_otg_enable_and_mount(const char *deferred_xhci_ko,
                                const char *dev_dir,
                                const char *otg_mnt_dir,
                                char *out_mounted_dev, size_t dev_cap) {
+    char resolved_xhci[448];
     const char *xhci = (deferred_xhci_ko && deferred_xhci_ko[0])
                            ? deferred_xhci_ko
-                           : "/lib/modules/deferred/xring-xhci-hcd.ko";
+                           : "/rec_modules/deferred/xring-xhci-hcd.ko";
+    if (!deferred_xhci_ko || !deferred_xhci_ko[0] ||
+        strcmp(deferred_xhci_ko, "/rec_modules/deferred/xring-xhci-hcd.ko") == 0) {
+        if (xring_resolve_deferred_xhci_path(NULL, resolved_xhci, sizeof(resolved_xhci)) == 0) {
+            xhci = resolved_xhci;
+        }
+    }
     const char *sblk = (sys_class_block && sys_class_block[0]) ? sys_class_block : "/sys/class/block";
     const char *ddir = (dev_dir && dev_dir[0]) ? dev_dir : "/dev";
     const char *mdir = (otg_mnt_dir && otg_mnt_dir[0]) ? otg_mnt_dir : "/mnt/otg";

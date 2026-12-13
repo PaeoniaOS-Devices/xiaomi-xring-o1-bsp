@@ -17,8 +17,9 @@ static void print_usage(const char *prog)
             "Usage: %s [--ifname wlan0] <command> [args...]\n"
             "Commands:\n"
             "  status                       Dump live GET_CFG + show-mld + nl80211 station/ps/regdom\n"
-            "  apply-6g-320 [ap0]           Apply full-blood 6GHz 320MHz (Sta6gBw=6) + 5GHz 160MHz + ap0\n"
-            "  ensure-ap [ap0]              Create persistent virtual AP interface via nl80211\n"
+            "  apply-6g-320 [wlan1|none]    Apply full-blood 6GHz 320MHz (Sta6gBw=6) + 5GHz 160MHz\n"
+            "  ensure-ap [wlan1]            Create concurrent virtual AP interface via nl80211\n"
+            "  heal-hotspot-conf [path]     Validate or atomically heal hotspot_config.conf (zero psk_len=0)\n"
             "  get-cfg <key>                Query driver RAM config via ioctl(0x89F1) GET_CFG\n"
             "  set-cfg <key> <val>          Update driver RAM config + FW via SET_CFG\n"
             "  reload-cfg                   Live reload /vendor/firmware/wifi.cfg via SET_CFG reload 1\n"
@@ -41,7 +42,6 @@ static int cmd_status(const char *ifname)
 {
     struct mt6639_nl_caps caps;
     struct mt6639_nl_station sta;
-    struct mt6639_mld_summary mld;
     char reg_cc[3] = "--";
     int ps = -1;
     long sta6g_bw = -1, sta5g_bw = -1, ps_cfg = -1, dis_6g = -1, twt_req = -1, rx_ba = -1;
@@ -112,13 +112,15 @@ static int cmd_status(const char *ifname)
         printf("driver_cfg: RxEhtBaSize=%ld\n", rx_ba);
     }
 
-    if (mt6639_show_mld(NULL, ifname, 255U, &mld) == 0) {
+    struct mt6639_mld_summary *mld = (struct mt6639_mld_summary *)calloc(1U, sizeof(*mld));
+    if (mld && mt6639_show_mld(NULL, ifname, 255U, mld) == 0) {
         printf("driver_mld: valid=%d ch=%d width=%d(%s) s1=%d s2=%d\n",
-               mld.valid, mld.primary_channel, mld.width_code,
-               mt6639_cw_code_name(mld.width_code), mld.s1, mld.s2);
+               mld->valid, mld->primary_channel, mld->width_code,
+               mt6639_cw_code_name(mld->width_code), mld->s1, mld->s2);
     } else {
         printf("driver_mld: err\n");
     }
+    free(mld);
 
     if (mt6639_exec_priv_cmd(NULL, ifname, "SUPPORT_NVRAM", resp, sizeof(resp), NULL) == 0) {
         printf("driver_nvram: %s\n", resp);
@@ -159,20 +161,20 @@ int main(int argc, char **argv)
         return cmd_status(ifname);
     }
     if (strcmp(cmd, "apply-6g-320") == 0) {
-        const char *ap_if = (idx < argc) ? argv[idx] : "ap0";
+        const char *ap_if = (idx < argc) ? argv[idx] : "none";
         struct mt6639_6g320_result r320;
         int rc = mt6639_apply_6g_320_profile(NULL, ifname, ap_if, &r320);
         if (rc != 0) {
             fprintf(stderr, "ERROR: apply-6g-320 failed: %d (%s)\n", rc, strerror(-rc));
             return 1;
         }
-        printf("APPLY_6G_320 ok Sta6gBw=%ld Sta5gBw=%ld steps=%d ap0_ready=%d\n",
+        printf("APPLY_6G_320 ok Sta6gBw=%ld Sta5gBw=%ld steps=%d ap_ready=%d\n",
                r320.sta6g_bw_readback, r320.sta5g_bw_readback,
                r320.applied_steps, r320.ap0_ready);
         return 0;
     }
     if (strcmp(cmd, "ensure-ap") == 0) {
-        const char *ap_if = (idx < argc) ? argv[idx] : "ap0";
+        const char *ap_if = (idx < argc) ? argv[idx] : DIJUN_MT6639_DEFAULT_AP_IFACE;
         uint32_t ap_idx = 0;
         int rc = mt6639_nl_ensure_ap_iface(NULL, ifname, ap_if, &ap_idx);
         if (rc != 0) {
@@ -181,6 +183,18 @@ int main(int argc, char **argv)
             return 1;
         }
         printf("ENSURE_AP ok ap_ifname=%s ifindex=%u\n", ap_if, ap_idx);
+        return 0;
+    }
+    if (strcmp(cmd, "heal-hotspot-conf") == 0) {
+        const char *conf_p = (idx < argc) ? argv[idx] : DIJUN_MT6639_HOTSPOT_CONF_PATH;
+        int healed = 0;
+        int rc = mt6639_heal_hotspot_config(conf_p, NULL, NULL, &healed);
+        if (rc != 0) {
+            fprintf(stderr, "ERROR: heal-hotspot-conf %s failed: %d (%s)\n",
+                    conf_p, rc, strerror(-rc));
+            return 1;
+        }
+        printf("HEAL_HOTSPOT_CONF ok path=%s healed=%d\n", conf_p, healed);
         return 0;
     }
     if (strcmp(cmd, "get-cfg") == 0) {
@@ -251,15 +265,21 @@ int main(int argc, char **argv)
             }
             mld_idx = (unsigned int)v;
         }
-        struct mt6639_mld_summary mld;
-        int rc = mt6639_show_mld(NULL, ifname, mld_idx, &mld);
+        struct mt6639_mld_summary *mld = (struct mt6639_mld_summary *)calloc(1U, sizeof(*mld));
+        if (!mld) {
+            fprintf(stderr, "ERROR: show-mld %u failed: out of memory\n", mld_idx);
+            return 1;
+        }
+        int rc = mt6639_show_mld(NULL, ifname, mld_idx, mld);
         if (rc != 0) {
             fprintf(stderr, "ERROR: show-mld %u failed: %d (%s)\n", mld_idx, rc, strerror(-rc));
+            free(mld);
             return 1;
         }
         printf("SHOW_MLD valid=%d ch=%d width=%d(%s) s1=%d s2=%d\n%s\n",
-               mld.valid, mld.primary_channel, mld.width_code,
-               mt6639_cw_code_name(mld.width_code), mld.s1, mld.s2, mld.raw);
+               mld->valid, mld->primary_channel, mld->width_code,
+               mt6639_cw_code_name(mld->width_code), mld->s1, mld->s2, mld->raw);
+        free(mld);
         return 0;
     }
     if (strcmp(cmd, "stat") == 0) {

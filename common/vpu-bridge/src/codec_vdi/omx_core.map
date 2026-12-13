@@ -10,6 +10,7 @@
     OMX_SetupTunnel;
     OMX_GetContentPipe;
     dijun_vpu_omx_pop_rpu;
+    dijun_vpu_omx_classify_rpu_route;
     __cfi_check;
   local:
     *;

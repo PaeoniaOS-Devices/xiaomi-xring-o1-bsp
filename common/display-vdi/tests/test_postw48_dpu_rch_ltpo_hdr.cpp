@@ -26,6 +26,10 @@
 using namespace OHOS::HDI::Display::Composer;
 
 extern "C" void dijun_vdi_set_max_hw_planes_override_for_test(int val);
+extern "C" int dijun_vdi_get_virt_wb_cmdlist_pool_for_test(void);
+extern "C" uint32_t dijun_vdi_get_wb_plane_count_for_test(void);
+extern "C" void dijun_vdi_get_wb_plane_cmdlist_for_test(uint32_t idx, int *outHas, uint32_t *outProp);
+extern "C" void dijun_vdi_set_wb_plane_cmdlist_for_test(uint32_t idx, int hasNodeId, uint32_t propId);
 
 namespace {
 
@@ -384,6 +388,37 @@ void TestPeakHdr3200SpatialDapVividUltrahdrAndSdrProtection()
 	}
 }
 
+void TestWb1CmdlistRchPoolCapability()
+{
+	const uint32_t wbCnt = dijun_vdi_get_wb_plane_count_for_test();
+	check(wbCnt > 0u && wbCnt <= DIJUN_VDI_MAX_PLANES,
+	      "Post-W48 WB1 plane count valid");
+	int savedHas[DIJUN_VDI_MAX_PLANES] = {};
+	uint32_t savedProp[DIJUN_VDI_MAX_PLANES] = {};
+	for (uint32_t i = 0u; i < wbCnt && i < DIJUN_VDI_MAX_PLANES; i++) {
+		dijun_vdi_get_wb_plane_cmdlist_for_test(i, &savedHas[i], &savedProp[i]);
+		dijun_vdi_set_wb_plane_cmdlist_for_test(i, 0, 0u);
+	}
+	int32_t vfmt = 12;
+	uint32_t vid = 0u;
+	check(CreateVirtualDisplay(1920u, 1080u, vfmt, vid) == 0 && vid == 100u &&
+	      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+	      "Post-W48 C10: WB1 without has_cmdlist_node_id -> has_cmdlist_rch_pool == 0");
+	check(DestroyVirtualDisplay(vid) == 0 &&
+	      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 0,
+	      "Post-W48 C10: DestroyVirtualDisplay resets pool == 0");
+
+	for (uint32_t i = 0u; i < wbCnt && i < DIJUN_VDI_MAX_PLANES; i++) {
+		dijun_vdi_set_wb_plane_cmdlist_for_test(i, savedHas[i], savedProp[i]);
+	}
+	vid = 0u;
+	check(CreateVirtualDisplay(1920u, 1080u, vfmt, vid) == 0 && vid == 100u &&
+	      dijun_vdi_get_virt_wb_cmdlist_pool_for_test() == 1,
+	      "Post-W48 C10: WB1 with restored cmdlist_node_id -> has_cmdlist_rch_pool == 1");
+	check(DestroyVirtualDisplay(vid) == 0,
+	      "Post-W48 C10: DestroyVirtualDisplay(restored) ok");
+}
+
 } // namespace
 
 int main()
@@ -399,6 +434,7 @@ int main()
 
 	TestVideoRchDirectScanoutAndPriority();
 	TestLtpoCadencePhaseLock();
+	TestWb1CmdlistRchPoolCapability();
 	TestPeakHdr3200SpatialDapVividUltrahdrAndSdrProtection();
 
 	check(g_mock.close_calls == 0, "card0 never closed during runtime (close(card0)==0)");

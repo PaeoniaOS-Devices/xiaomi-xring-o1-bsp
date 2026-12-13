@@ -1,0 +1,7 @@
+{
+  global:
+    GnssVendorInterface;
+    __cfi_check;
+  local:
+    *;
+};

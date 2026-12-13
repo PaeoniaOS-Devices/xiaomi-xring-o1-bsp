@@ -25,42 +25,73 @@ extern "C" {
 #endif
 
 #define XR_MAX_AUDIO_STREAMS 16
+#define XR_AUDIO_PLAYBACK_FE_SLOTS 4u
 
 #define XR_AUDIO_ROUTE_XML_ODM          "/odm/etc/audio/sku_xring/audio_route_config.xml"
 #define XR_AUDIO_ROUTE_XML_VENDOR       "/vendor/etc/audio/phone/audio_route_config.xml"
-#define XR_AUDIO_BRIDGE_BUILD_TAG       "postw48-audio-bt-dac-20261128"
+#define XR_AUDIO_BRIDGE_BUILD_TAG       "mod11-w5-audio-dp-mi2s0-20261206"
 #define XR_AUDIO_DIAG_LOG_DEFAULT       "/data/vendor/audio_vdi_diag.log"
 #define XR_DP_AUDIO_POLICY_DEFAULT      "/data/vendor/dijun/dp_audio_policy.conf"
+#define XR_DP_AUDIO_STATE_DEFAULT       "/data/vendor/dijun/dp_audio.state"
+#define XR_AUDIO_DP_MAX_CH              8u
 #define XR_AUDIO_PROFILE_CONF_DEFAULT   "/data/vendor/dijun/audio_profile.conf"
 #define XR_AUDIO_RUNTIME_STATE_DEFAULT  "/data/vendor/dijun/audio_runtime.state"
 #define XR_AUDIO_DIAG_CAP_BYTES         (256u * 1024u)
 #define XR_AUDIO_PCM_DEV_INCALL_REC     15u /* audio_resource_config.xml:33 <device name="record incall" id="15"/> */
 #define XR_AUDIO_PCM_DEV_USB_DAC_BASE   0x100u
 
-/* Stock OS4.0.5.0 full-power CS35L43 gains (restored ONLY when smartpa_protected && calr_valid) */
+/* baseline-T4: Stock Xiaomi OS4.0.5.0 dual CS35L43 hardware gains (18 / 18 dB, 409 / 409 == 0.00 dB),
+ * unlocked STRICTLY AND ONLY when BOTH real factory persist CAL_R ([6500..14000] from
+ * /mnt/vendor/persist/audio/crus_calr.{bin,txt}) AND live ALSA card0 CS35L43 Halo DSP Protection
+ * (DSP Mode==1 Play + PCM Source==DSP + live CAL_R > 0) are verified active. */
 #define XR_SPEAKER_AMP_GAIN_MAX_PROTECTED 18
 #define XR_SPEAKER_B_AMP_GAIN_PROTECTED   18
 #define XR_SPEAKER_T_AMP_GAIN_MEDIA       18
-#define XR_SPEAKER_T_AMP_GAIN_VOICE       18
+#define XR_SPEAKER_T_AMP_GAIN_VOICE       13
 #define XR_SPEAKER_B_DIG_VOL_PROTECTED    409 /* 0.00 dB stock OS4.0.5.0 */
 #define XR_SPEAKER_T_DIG_VOL_PROTECTED    409 /* 0.00 dB stock OS4.0.5.0 */
 
-/* Conservative fallback when smartpa_protected && (!calr_valid || !speaker_full_power) */
+/* Conservative margin when Halo DSP + CAL_R verified but speaker_full_power explicitly set to 0 */
 #define XR_SPEAKER_B_AMP_GAIN_SAFE        15
 #define XR_SPEAKER_T_AMP_GAIN_SAFE        13
 #define XR_SPEAKER_B_DIG_VOL_SAFE         401 /* -2.0 dB */
 #define XR_SPEAKER_T_DIG_VOL_SAFE         393 /* -4.0 dB */
 
-/* Unprotected fail-safe redline (always paired with ASPRX1 + -12 dB SW coil guard) */
+/* Unprotected fail-safe redline when Halo DSP is NOT verified running on ALSA card 0
+ * (matches OS4 audio_route_config.xml nominal Amp Gain = 10 + ASPRX1 + soft coil guard) */
 #define XR_SPEAKER_AMP_GAIN_UNPROTECTED   10
+#define XR_SPEAKER_B_DIG_VOL_UNPROTECTED  401 /* -2.0 dB fail-safe */
+#define XR_SPEAKER_T_DIG_VOL_UNPROTECTED  397 /* -3.0 dB fail-safe */
 
-#define XR_SPEAKER_SOFT_LIMIT_KNEE_S16    DIJUN_SPK_SOFT_KNEE_S16 /* 24800 */
-#define XR_SPEAKER_SOFT_LIMIT_CEIL_S16    DIJUN_SPK_SOFT_CEIL_S16 /* 28000 (-1.36 dBFS) */
+#define XR_SPEAKER_SOFT_LIMIT_KNEE_S16    DIJUN_SPK_SOFT_KNEE_S16
+#define XR_SPEAKER_SOFT_LIMIT_CEIL_S16    DIJUN_SPK_SOFT_CEIL_S16
 
-/* tinyalsav2 PCM flags & 64-bit config ABI (OS4.0.5.0 libtinyalsav2.so) */
+/* Real ALSA card 0 CS35L43 Halo DSP hardware verification snapshot (cs35l43.c kcontrols) */
+struct xr_cs35l43_dsp_probe {
+    int  preload_b;       /* "B DSP1 Preload Switch" (1 == preloaded) */
+    int  preload_t;       /* "T DSP1 Preload Switch" (1 == preloaded) */
+    int  dsp_mode_b;      /* "B DSP Mode" (0=Stop/Bypass, 1=Play running, 2=Calib) */
+    int  dsp_mode_t;      /* "T DSP Mode" (0=Stop/Bypass, 1=Play running, 2=Calib) */
+    bool fw_prot_b;       /* "B DSP1 Firmware" == "Protection" */
+    bool fw_prot_t;       /* "T DSP1 Firmware" == "Protection" */
+    bool pcm_src_dsp_b;   /* "B PCM Source" == "DSP" or "DSP FS2" */
+    bool pcm_src_dsp_t;   /* "T PCM Source" == "DSP" or "DSP FS2" */
+    int  live_calr_b;     /* Effective live XM CAL_R (Get CAL_R or Set CAL_R/CAL_R_INIT; >0 iff cs_dsp.running) */
+    int  live_calr_t;     /* Effective live XM CAL_R (Get CAL_R or Set CAL_R/CAL_R_INIT; >0 iff cs_dsp.running) */
+    int  calr_get_b;      /* Raw "B DSP Get CAL_R" (CAL_R calibration output register) */
+    int  calr_get_t;      /* Raw "T DSP Get CAL_R" (CAL_R calibration output register) */
+    int  calr_init_b;     /* Live "B DSP Set CAL_R" readback (be32_to_cpu(CAL_R_INIT); 0 when !cs_dsp.running) */
+    int  calr_init_t;     /* Live "T DSP Set CAL_R" readback (be32_to_cpu(CAL_R_INIT); 0 when !cs_dsp.running) */
+    bool persist_calr_ok; /* Persisted factory CAL_R valid in [6500..14000] */
+};
+
+/* tinyalsav2 PCM flags & 64-bit config ABI (OS4.0.5.0 libtinyalsav2.so & kernel fk-dai-be.h) */
 #define TINYALSA_PCM_OUT        0x00000000u
 #define TINYALSA_PCM_IN         0x10000000u
-#define TINYALSA_PCM_FORMAT_S16 0u
+#define TINYALSA_PCM_FORMAT_S16     0u /* PCM_FORMAT_S16_LE */
+#define TINYALSA_PCM_FORMAT_S32     1u /* PCM_FORMAT_S32_LE */
+#define TINYALSA_PCM_FORMAT_S24_LE  3u /* PCM_FORMAT_S24_LE (24-in-32) */
+#define TINYALSA_PCM_FORMAT_S24_3LE 4u /* PCM_FORMAT_S24_3LE (packed 3B) */
 
 struct tinyalsa_pcm_config {
     unsigned int  channels;
@@ -93,6 +124,12 @@ struct xr_audio_stream {
     bool     is_capture;
     bool     is_incall_rec;       /* true iff XRING ADSP bidirectional silent incall-rec (pcmC0D15c) */
     bool     bit_perfect_active;  /* true iff USB DAC Bit-Perfect raw passthrough active */
+    bool     dp_bit_exact_active; /* MOD11-W5: true iff DP-1 MI2S0 raw s16/s24/s32 & up to 8ch LPCM passthrough */
+    bool     dp_mi2s0_active;     /* MOD11-W5: true for ANY DP_AUX render stream so FK_XR_MI2S0_RX is always programmed/reset */
+    uint32_t dp_be_rate_hz;       /* Negotiated FK_XR_MI2S0_RX BE rate (32000..192000) */
+    uint32_t dp_be_bits;          /* Negotiated FK_XR_MI2S0_RX BE bit_width (strictly 16 or 24 per dp_hw_ctrl) */
+    uint32_t dp_be_ch;            /* Negotiated FK_XR_MI2S0_RX BE channels (1..8) */
+    uint32_t dp_be_pcm_fmt;       /* Negotiated FK_XR_MI2S0_RX enum pcm_format (0/1/3/4) */
     bool     uses_shared_cap;     /* true iff multiplexed over ctx->shared_cap_pcm (pcmC0D2c) */
     bool     running;
     bool     paused;
@@ -152,6 +189,7 @@ struct xr_audio_ctx {
     void    *ar_handle;           /* struct audio_route * */
     char     loaded_route_xml[256];
     char     active_path_out[64];
+    char     active_fe_path_out[XR_AUDIO_PLAYBACK_FE_SLOTS][64];
     char     active_path_in[64];
     char     active_dev_out[64];
     char     active_dev_in[64];
@@ -193,7 +231,10 @@ struct xr_audio_ctx {
     void *(*fn_mixer_get_ctl_by_name)(void *mixer, const char *name);
     int   (*fn_mixer_ctl_get_value)(void *ctl, unsigned int id);
     int   (*fn_mixer_ctl_set_value)(void *ctl, unsigned int id, int value);
+    int   (*fn_mixer_ctl_set_array)(void *ctl, const void *array, size_t count);
     int   (*fn_mixer_ctl_set_enum_by_string)(void *ctl, const char *string);
+    const char *(*fn_mixer_ctl_get_enum_string)(void *ctl, unsigned int enum_id);
+    unsigned int (*fn_mixer_ctl_get_num_enums)(void *ctl);
 
     void *(*fn_ar_init)(unsigned int card, const char *xml_path);
     void  (*fn_ar_free)(void *ar);
@@ -214,8 +255,15 @@ struct xr_audio_ctx {
     uint32_t incall_rec_active_count;
     bool     active_incall_rec_path;
     bool     out_ctl_logged;
+    bool     post_playback_dsp_reprobed;
     bool     calr_checked;
     bool     calr_valid;
+    uint64_t calr_last_probe_ms;
+    char     calr_env_cached[192];
+    char     calr_source_path[192];
+    bool     dsp_hw_verified;     /* true ONLY when ALSA card0 CS35L43 Halo DSP verified running */
+    struct xr_cs35l43_dsp_probe dsp_probe;
+    char     smartpa_mode_reason[64];
     int32_t  calr_b;
     int32_t  calr_t;
     uint32_t eff_b_amp_gain;
@@ -228,6 +276,15 @@ struct xr_audio_ctx {
     uint64_t dp_policy_last_stat_ms;
     int64_t  dp_policy_mtime_sec;
     int64_t  dp_policy_mtime_nsec;
+    bool     dp_edid_present;
+    bool     dp_edid_connected;
+    bool     dp_edid_audio_sink;
+    uint32_t dp_edid_rates_mask;  /* CEA-861 SAD rate bitmask (0=unspecified; bit0=32k..bit6=192k) */
+    uint32_t dp_edid_max_rate_hz;
+    uint32_t dp_edid_max_ch;
+    uint32_t dp_edid_max_bits;
+    long     last_dp_mi2s0_cfg[4]; /* Last written FK_XR_MI2S0_RX [rate, bits, ch, pcm_fmt] */
+    uint32_t dp_mi2s0_cfg_count;
 
     /* Post-W48 Full-Power Acoustics, SpatialDap Spatial & USB DAC Bit-Perfect state */
     pthread_mutex_t                profile_lock;
@@ -265,7 +322,19 @@ uint64_t xr_audio_apply_speaker_soft_limiter_s16(struct xr_audio_stream *s,
                                                  uint32_t channels,
                                                  uint32_t *out_peak);
 
+bool xr_audio_parse_smartpa_calr_blob(const uint8_t *raw, size_t len,
+                                      int32_t *out_t, int32_t *out_b);
+bool xr_audio_eval_cs35l43_protection(const struct xr_cs35l43_dsp_probe *probe,
+                                      char *reason_out, size_t reason_cap);
 void xr_audio_compute_speaker_hw_gains(struct xr_audio_ctx *ctx);
+void xr_audio_load_dp_edid_state(struct xr_audio_ctx *ctx);
+int  xr_audio_write_dp_mi2s0_kctl(struct xr_audio_ctx *ctx,
+                                  uint32_t rate_hz, uint32_t bit_width,
+                                  uint32_t channels, uint32_t pcm_fmt);
+int  xr_audio_configure_dp_mi2s0_be(struct xr_audio_ctx *ctx,
+                                    uint32_t req_rate, uint32_t req_bits, uint32_t req_ch,
+                                    uint32_t *out_rate, uint32_t *out_bits,
+                                    uint32_t *out_ch, uint32_t *out_pcm_fmt);
 void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force);
 void xr_audio_write_runtime_state(struct xr_audio_ctx *ctx);
 

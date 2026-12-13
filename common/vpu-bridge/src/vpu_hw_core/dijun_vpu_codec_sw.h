@@ -217,8 +217,15 @@ static inline int dijun_vpu_alloc_dmabuf_with_ops(const struct dijun_vpu_sys_ops
     }
 
     uint32_t aligned = (size + 4095u) & ~4095u;
-    int heap_fd = ops.open_fn("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-    if (heap_fd >= 0) {
+    /* R3.1-F2: Prefer uncached DMA-BUF heap (matching OS4 libvpucommon.so::DmabufAlloc)
+     * with seamless fallback to cached /dev/dma_heap/system on ENOENT/EACCES. */
+    static const char *const k_dma_heaps[2] = {
+        "/dev/dma_heap/system-uncached",
+        "/dev/dma_heap/system",
+    };
+    for (size_t hi = 0u; hi < 2u; hi++) {
+        int heap_fd = ops.open_fn(k_dma_heaps[hi], O_RDONLY | O_CLOEXEC);
+        if (heap_fd < 0) continue;
         struct dijun_dma_heap_allocation_data alloc;
         memset(&alloc, 0, sizeof(alloc));
         alloc.len = aligned;
@@ -254,6 +261,18 @@ static inline void dijun_vpu_dmabuf_sync(int fd, uint64_t flags)
     if (fd < 0) return;
     struct dijun_dma_buf_sync sync = { .flags = flags };
     (void)ioctl(fd, DIJUN_DMA_BUF_IOCTL_SYNC, &sync);
+}
+
+static inline void dijun_vpu_dmabuf_sync_with_ops(const struct dijun_vpu_sys_ops *ops_in,
+                                                  int fd, uint64_t flags)
+{
+    if (fd < 0) return;
+    struct dijun_dma_buf_sync sync = { .flags = flags };
+    if (ops_in && ops_in->ioctl_fn) {
+        (void)ops_in->ioctl_fn(fd, DIJUN_DMA_BUF_IOCTL_SYNC, &sync);
+    } else {
+        (void)ioctl(fd, DIJUN_DMA_BUF_IOCTL_SYNC, &sync);
+    }
 }
 
 /* ---- YUV420SP (NV12 / NV21 / P010 10-bit) Normalizers ---- */

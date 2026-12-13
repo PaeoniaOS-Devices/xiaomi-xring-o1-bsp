@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# /vendor/etc/fstab.O1_asic - #08.4 XRING O1 True Hardware fscrypt=1 /data Mount
+#
+# NOTE:
+#   1) Split dual-fstab (#08.4 R2 errata): this file carries ONLY /data (F2FS +
+#      fscrypt=1:aes-256-cts:aes-256-xts) so Stage-2 pre-init mount_fstab_sp and
+#      init_global_key / storage_daemon parse fscrypt=1 cleanly without DoResizeF2fs
+#      umount conflict against factory calibration partitions.
+#   2) fscrypt=1:aes-256-cts:aes-256-xts MUST be option #1 (startup_init fstab.c:463
+#      15-option cap; total options == 14 <= 14). NEVER use fscrypt=2 (Huawei stock
+#      sb_init and storage_daemon hardcode struct fscrypt_policy_v1 version=0).
+#   3) Physical 70 MiB /metadata (F2FS discard,discard_unit=segment,fsync_mode=posix)
+#      and pure EROFS ro subpartitions are mounted directly by Stage-1 hmos-probe.
+#   4) Stock factory calibration & baseband ext4 partitions (persist, nvdata, nvcfg,
+#      protect_f, protect_s) are mounted ro,noload via /vendor/etc/fstab.O1_asic.cal.
+
+# <src>                      <mnt_point> <type> <mnt_flags>                                                                                                                                                              <fs_mgr_flags>
+/dev/block/by-name/userdata  /data       f2fs   fscrypt=1:aes-256-cts:aes-256-xts,rw,nosuid,nodev,noatime,discard,discard_unit=segment,inlinecrypt,nat_bits,atgc,gc_merge,age_extent_cache,checkpoint_merge,fsync_mode=posix  wait

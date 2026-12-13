@@ -1,0 +1,8 @@
+{
+    global:
+        HuksImplGetInstance;
+        HuksImplRelease;
+        __cfi_check;
+    local:
+        *;
+};

@@ -24,7 +24,8 @@ volatile sig_atomic_t g_stop = 0;
 
 void handle_sig(int)
 {
-    g_stop = 1;
+    DijunCamServerCore::EmergencyClearCameraActiveStateAsyncSafe();
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
 }
 
 } // namespace
@@ -37,8 +38,13 @@ int main(int argc, char **argv)
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_DFL); /* Ensure waitpid() always reaps & observes preflight child SIGABRT */
-    signal(SIGTERM, handle_sig);
-    signal(SIGINT, handle_sig);
+    struct sigaction sa{};
+    sa.sa_handler = handle_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGTERM, &sa, nullptr);
+    (void)sigaction(SIGINT, &sa, nullptr);
+    (void)sigaction(SIGHUP, &sa, nullptr);
 
     const char *sock_path = DIJUN_CAM_SOCKET_PATH;
     const char *jpeg_dir = "/data/local/tmp";

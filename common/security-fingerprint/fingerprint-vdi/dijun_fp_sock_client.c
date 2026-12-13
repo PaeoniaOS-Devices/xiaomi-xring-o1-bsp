@@ -14,7 +14,35 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t fp_sock_mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int resolve_connect_wait_cap(int requested_ms)
+{
+    if (requested_ms <= 0) {
+        return 0;
+    }
+    int cap = requested_ms > 15000 ? 15000 : requested_ms;
+    const char *env = getenv("DIJUN_FP_CONNECT_MAX_MS");
+    if (env && env[0] != '\0') {
+        char *endp = NULL;
+        long v = strtol(env, &endp, 10);
+        if (endp != env && v >= 0) {
+            if (v > 15000L) v = 15000L;
+            if ((int)v < cap) cap = (int)v;
+        }
+    }
+    return cap;
+}
 
 static const char *resolve_sock_dir(void)
 {
@@ -46,6 +74,42 @@ int dijun_fp_sock_connect(const char *sock_name)
         int err = -errno;
         close(fd);
         return err;
+    }
+    return fd;
+}
+
+int dijun_fp_sock_connect_retry(const char *sock_name, int max_wait_ms)
+{
+    int fd = dijun_fp_sock_connect(sock_name);
+    if (fd >= 0) {
+        return fd;
+    }
+    int cap_ms = resolve_connect_wait_cap(max_wait_ms);
+    if (cap_ms <= 0 || (fd != -ENOENT && fd != -ECONNREFUSED && fd != -EAGAIN)) {
+        return fd;
+    }
+    uint64_t t0 = fp_sock_mono_ms();
+    int backoff_ms = 10;
+    for (;;) {
+        uint64_t elapsed = fp_sock_mono_ms() - t0;
+        if (elapsed >= (uint64_t)cap_ms) {
+            break;
+        }
+        int remain = cap_ms - (int)elapsed;
+        int wait_now = backoff_ms < remain ? backoff_ms : remain;
+        if (wait_now > 0) {
+            (void)poll(NULL, 0, wait_now);
+        }
+        fd = dijun_fp_sock_connect(sock_name);
+        if (fd >= 0) {
+            return fd;
+        }
+        if (fd != -ENOENT && fd != -ECONNREFUSED && fd != -EAGAIN) {
+            return fd;
+        }
+        if (backoff_ms < 160) {
+            backoff_ms *= 2;
+        }
     }
     return fd;
 }
@@ -169,21 +233,22 @@ int dijun_fp_sock_recv(int fd,
     return 0;
 }
 
-int32_t dijun_fp_sock_rpc(const char *sock_name,
-                          uint8_t subsys,
-                          uint16_t opcode,
-                          const void *req_payload,
-                          uint32_t req_len,
-                          uint8_t *resp_payload,
-                          uint32_t resp_cap,
-                          uint32_t *out_resp_len,
-                          dijun_fp_evt_cb evt_cb,
-                          void *evt_ctx)
+int32_t dijun_fp_sock_rpc_retry(const char *sock_name,
+                                uint8_t subsys,
+                                uint16_t opcode,
+                                const void *req_payload,
+                                uint32_t req_len,
+                                uint8_t *resp_payload,
+                                uint32_t resp_cap,
+                                uint32_t *out_resp_len,
+                                dijun_fp_evt_cb evt_cb,
+                                void *evt_ctx,
+                                int max_wait_ms)
 {
     if (out_resp_len) {
         *out_resp_len = 0u;
     }
-    int fd = dijun_fp_sock_connect(sock_name);
+    int fd = dijun_fp_sock_connect_retry(sock_name, max_wait_ms);
     if (fd < 0) {
         return fd;
     }
@@ -228,4 +293,19 @@ int32_t dijun_fp_sock_rpc(const char *sock_name,
     }
     close(fd);
     return -EPROTO;
+}
+
+int32_t dijun_fp_sock_rpc(const char *sock_name,
+                          uint8_t subsys,
+                          uint16_t opcode,
+                          const void *req_payload,
+                          uint32_t req_len,
+                          uint8_t *resp_payload,
+                          uint32_t resp_cap,
+                          uint32_t *out_resp_len,
+                          dijun_fp_evt_cb evt_cb,
+                          void *evt_ctx)
+{
+    return dijun_fp_sock_rpc_retry(sock_name, subsys, opcode, req_payload, req_len,
+                                   resp_payload, resp_cap, out_resp_len, evt_cb, evt_ctx, 350);
 }

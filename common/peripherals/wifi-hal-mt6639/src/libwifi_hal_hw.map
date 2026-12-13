@@ -1,0 +1,7 @@
+1.0 {
+  global:
+    InitWifiVendorHalFuncTable;
+    __cfi_check;
+  local:
+    *;
+};

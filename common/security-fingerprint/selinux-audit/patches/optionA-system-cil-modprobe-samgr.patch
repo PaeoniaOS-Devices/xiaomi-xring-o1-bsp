@@ -1,0 +1,30 @@
+--- a/system/etc/selinux/system.cil
++++ b/system/etc/selinux/system.cil
+@@ -1645,10 +1645,10 @@
+ (typeattributeset base_typeattr_441 (and (dev_file_violator ) (not (aptouch_daemon ec_binary ))))
+ (typeattributeset base_typeattr_440 (and (cap_violator_syslog ) (not (init file_migrate_ability ))))
+ (typeattributeset base_typeattr_439 (and (cap_violator_sysrawio ) (not (updater updater_binary modem_driver ))))
+-(typeattributeset base_typeattr_438 (and (cap_violator_sysmodule ) (not (init modem_driver ))))
++(typeattributeset base_typeattr_438 (and (cap_violator_sysmodule ) (not (init modem_driver vendor_modprobe ))))
+ (typeattributeset base_typeattr_437 (and (cap_violator_perfmon ) (not (init ))))
+ (typeattributeset base_typeattr_436 (and (cap_violator_sysnice ) (not (bluetooth_service memmgrservice fusion_host fingerprint_auth_host audio_host vibrator_host kernel multimodalinput resource_schedule_service init nearlink_service hwsched_host nearlink_host hignss_1105_new aptouch_daemon cameradaemon hiaiserver perfgenius_host ))))
+-(typeattributeset base_typeattr_435 (and (cap_violator_wakealarm ) (not (bluetooth_service nearlink_service ))))
++(typeattributeset base_typeattr_435 (and (cap_violator_wakealarm ) (not (bluetooth_service nearlink_service samgr ))))
+ (typeattributeset base_typeattr_434 (and (cap_violator_sysadmin ) (not (security_collector sys_installer_sa updater_binary hwsched_host storage_info file_monitor_service file_system_service virus_protection_service ssd_auto_ffu secure_space_data_mgr secure_space_mgr ))))
+ (typeattributeset base_typeattr_433 (and (cap_violator_netraw ) (not (hiview ))))
+ (typeattributeset base_typeattr_432 (and (cap_violator_netadmin ) (not (wifi_host security_collector hinetmanager ))))
+--- a/system/etc/selinux/system_developer.cil
++++ b/system/etc/selinux/system_developer.cil
+@@ -4320,10 +4320,10 @@
+ (typeattributeset base_typeattr_444 (and (dev_file_violator ) (not (aptouch_daemon ec_binary ))))
+ (typeattributeset base_typeattr_443 (and (cap_violator_syslog ) (not (init file_migrate_ability ))))
+ (typeattributeset base_typeattr_442 (and (cap_violator_sysrawio ) (not (updater updater_binary modem_driver ))))
+-(typeattributeset base_typeattr_441 (and (cap_violator_sysmodule ) (not (init modem_driver ))))
++(typeattributeset base_typeattr_441 (and (cap_violator_sysmodule ) (not (init modem_driver vendor_modprobe ))))
+ (typeattributeset base_typeattr_440 (and (cap_violator_perfmon ) (not (init ))))
+ (typeattributeset base_typeattr_439 (and (cap_violator_sysnice ) (not (bluetooth_service memmgrservice fusion_host fingerprint_auth_host audio_host vibrator_host kernel multimodalinput resource_schedule_service init nearlink_service hwsched_host nearlink_host hignss_1105_new aptouch_daemon cameradaemon hiaiserver perfgenius_host ))))
+-(typeattributeset base_typeattr_438 (and (cap_violator_wakealarm ) (not (bluetooth_service nearlink_service ))))
++(typeattributeset base_typeattr_438 (and (cap_violator_wakealarm ) (not (bluetooth_service nearlink_service samgr ))))
+ (typeattributeset base_typeattr_437 (and (cap_violator_sysadmin ) (not (security_collector sys_installer_sa updater_binary hwsched_host storage_info file_monitor_service file_system_service virus_protection_service ssd_auto_ffu secure_space_data_mgr secure_space_mgr ))))
+ (typeattributeset base_typeattr_436 (and (cap_violator_netraw ) (not (hiview ))))
+ (typeattributeset base_typeattr_435 (and (cap_violator_netadmin ) (not (wifi_host security_collector hinetmanager atcmdserver ))))

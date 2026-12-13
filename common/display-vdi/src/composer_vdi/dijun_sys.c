@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "dijun_sys.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -208,6 +209,98 @@ int dijun_sys_getuid(void)
 	return (int)getuid();
 }
 
+typedef int (*dijun_ohos_get_param_fn)(const char *key, const char *def,
+	char *val, uint32_t len);
+
+int dijun_sys_bootanim_window_state(int *out_started, int *out_finished)
+{
+	static dijun_ohos_get_param_fn s_get_param;
+	static int s_probed;
+	dijun_ohos_get_param_fn fn;
+	char v_start[32];
+	char v_fin[32];
+
+	if (out_started != NULL)
+		*out_started = 0;
+	if (out_finished != NULL)
+		*out_finished = 0;
+
+	if (__atomic_load_n(&s_probed, __ATOMIC_ACQUIRE) == 0) {
+		void *sym = dlsym(RTLD_DEFAULT, "GetParameter");
+		dijun_ohos_get_param_fn resolved = NULL;
+
+		if (sym != NULL)
+			memcpy(&resolved, &sym, sizeof(sym));
+		__atomic_store_n(&s_get_param, resolved, __ATOMIC_RELEASE);
+		__atomic_store_n(&s_probed, 1, __ATOMIC_RELEASE);
+	}
+	fn = __atomic_load_n(&s_get_param, __ATOMIC_RELAXED);
+	if (fn == NULL)
+		return -ENOSYS;
+
+	memset(v_start, 0, sizeof(v_start));
+	memset(v_fin, 0, sizeof(v_fin));
+	if (fn("bootevent.bootanimation.started", "false", v_start, (uint32_t)sizeof(v_start)) >= 0) {
+		if (out_started != NULL &&
+		    (strcmp(v_start, "true") == 0 || strcmp(v_start, "1") == 0))
+			*out_started = 1;
+	}
+	if (fn("bootevent.bootanimation.finished", "false", v_fin, (uint32_t)sizeof(v_fin)) >= 0) {
+		if (out_finished != NULL &&
+		    (strcmp(v_fin, "true") == 0 || strcmp(v_fin, "1") == 0))
+			*out_finished = 1;
+	}
+	return 0;
+}
+
+int dijun_sys_aod_service_active(int *out_active)
+{
+	static dijun_ohos_get_param_fn s_get_param;
+	static int s_probed;
+	dijun_ohos_get_param_fn fn;
+	char v_pid[32];
+	char v_sw[32];
+
+	if (out_active != NULL)
+		*out_active = 0;
+
+	if (__atomic_load_n(&s_probed, __ATOMIC_ACQUIRE) == 0) {
+		void *sym = dlsym(RTLD_DEFAULT, "GetParameter");
+		dijun_ohos_get_param_fn resolved = NULL;
+
+		if (sym != NULL)
+			memcpy(&resolved, &sym, sizeof(sym));
+		__atomic_store_n(&s_get_param, resolved, __ATOMIC_RELEASE);
+		__atomic_store_n(&s_probed, 1, __ATOMIC_RELEASE);
+	}
+	fn = __atomic_load_n(&s_get_param, __ATOMIC_RELAXED);
+	if (fn == NULL)
+		return -ENOSYS;
+
+	memset(v_sw, 0, sizeof(v_sw));
+	if (fn("persist.dijun.aod.enable", "", v_sw, (uint32_t)sizeof(v_sw)) > 0) {
+		if (strcmp(v_sw, "0") == 0 || strcmp(v_sw, "false") == 0) {
+			if (out_active != NULL)
+				*out_active = 0;
+			return 0;
+		}
+		if (strcmp(v_sw, "1") == 0 || strcmp(v_sw, "true") == 0) {
+			if (out_active != NULL)
+				*out_active = 1;
+			return 0;
+		}
+	}
+
+	memset(v_pid, 0, sizeof(v_pid));
+	if (fn("startup.service.ctl.aod_service.pid", "0", v_pid, (uint32_t)sizeof(v_pid)) >= 0) {
+		if (v_pid[0] >= '1' && v_pid[0] <= '9') {
+			if (out_active != NULL)
+				*out_active = 1;
+		}
+	}
+	return 0;
+}
+
 const char *dijun_sys_log_primary_path(void)
 {
 	return DIJUN_LOG_PRIMARY;
@@ -301,16 +394,25 @@ static void log_file_append(const char *payload);
 static void log_file_open(void)
 {
 	char note[512];
-	int fd;
+	int fd = -1;
+	int uid;
 
 	if (g_log_tried)
 		return;
 	g_log_tried = 1;
 
-	fd = log_open_path(DIJUN_LOG_PRIMARY, &g_log_primary_errno);
-	if (fd >= 0) {
-		g_log_path = DIJUN_LOG_PRIMARY;
+	/* Under composer_host (non-root/non-shell vendor UID), /data/local/tmp is
+	 * 0771 root:shell and probing it with O_CREAT triggers kernel dac_override
+	 * and dac_read_search AVCs. Open /data/vendor/display/dijun-vdi.log directly. */
+	uid = dijun_sys_getuid();
+	if (uid == 0 || uid == 2000) {
+		fd = log_open_path(DIJUN_LOG_PRIMARY, &g_log_primary_errno);
+		if (fd >= 0)
+			g_log_path = DIJUN_LOG_PRIMARY;
 	} else {
+		g_log_primary_errno = EACCES;
+	}
+	if (fd < 0) {
 		fd = log_open_path(DIJUN_LOG_FALLBACK, &g_log_fallback_errno);
 		if (fd >= 0) {
 			g_log_path = DIJUN_LOG_FALLBACK;

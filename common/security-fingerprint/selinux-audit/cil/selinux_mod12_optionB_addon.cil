@@ -1,0 +1,9 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; selinux_mod12_optionB_addon.cil - Option B Vendor Addon (Zero system.cil mod)
+;; Pairs with Stage-2 init built-in insmod (completely retires vendor_modprobe).
+;; ============================================================================
+
+(allow init_40 self (system (module_load)))
+(allow init_40 vendor_file_40 (system (module_load)))
+(allow init_40 vendor_lib_file_40 (system (module_load)))

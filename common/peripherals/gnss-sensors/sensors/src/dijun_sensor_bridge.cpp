@@ -46,13 +46,17 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
+extern "C" char **environ;
+
 namespace {
 
-constexpr const char *kBridgeBuildTag = "w49b-t3-sensor-mrc-a-20261129";
+constexpr const char *kBridgeBuildTag = "mod11-w5-sensor-audio-rot-20261206";
 constexpr const char *kDefaultSubHalPath = "/vendor/lib64/hw/xr_sensor_hal.so";
 constexpr const char *kDefaultBridgeLogPath = "/data/vendor/sensor_bridge_diag.log";
 constexpr off_t kMaxBridgeLogBytes = 128 * 1024;
@@ -62,14 +66,28 @@ constexpr uint32_t kSubHal21VersionMajorMask = 0xFFFF0000U;
 constexpr uint32_t kSubHal21ExpectedMajor = 0x02010000U;
 
 /* XRING / Xiaomi custom Android sensor types verified from xr_sensor_hal.so .init_array */
+constexpr int32_t kXrTypeProxCustom    = 33171005;
 constexpr int32_t kXrTypeLightStrm     = 33171007;
 constexpr int32_t kXrTypeLightBoled    = 33171111;
 constexpr int32_t kXrTypeBackLight     = 33171055;
+constexpr int32_t kXrTypeFlicker       = 33171056; /* 0x01FA2670 xiaomi.sensor.flicker (sip2326, MSS=8) */
+constexpr int32_t kXrTypeBackCctStrm   = 33171057; /* 0x01FA2671 xiaomi.sensor.back_cct_strm (MSS=9) */
+constexpr int32_t kXrTypeBackCct       = 33171058; /* 0x01FA2672 xiaomi.sensor.back_cct */
 constexpr int32_t kXrTypeBackLightStrm = 33171085;
 constexpr int32_t kXrTypeCct           = 33171088;
 constexpr int32_t kXrTypeSar           = 33171015;
 constexpr int32_t kXrTypeDigitalHall   = 33171101;
 constexpr int32_t kXrTypeHall          = 33171131;
+
+constexpr const char *kDefaultFlickerHzPath    = "/data/vendor/dijun/flicker_hz";
+constexpr const char *kDefaultCameraActivePath = "/data/vendor/dijun/camera_active.state";
+constexpr int64_t kFlickerBatchDelayNs         = 200000000LL;  /* 200ms (5Hz; SCP computes 50-120Hz internally) */
+constexpr int64_t kFlickerWriteMinIntervalNs   = 500000000LL;  /* 500ms write throttle */
+constexpr int64_t kFlickerRefreshIntervalNs    = 2000000000LL; /* 2.0s steady timestamp refresh */
+constexpr int64_t kFlickerCamCacheTtlNs        = 500000000LL;  /* 500ms camera_active.state cache */
+constexpr int64_t kFlickerCctFreshNs           = 5000000000LL; /* 5.0s BackCct freshness window */
+constexpr uint32_t kFlickerDebounceCount       = 2U;           /* 2 consecutive samples to flip 50<->60Hz */
+constexpr size_t kFlickerMaxPayloadBytes       = 31U;          /* fits os4_hal_bridge char buf[32] + NUL */
 
 constexpr int64_t kAlsPrimaryFreshNs      = 1500000000LL; /* 1.5s */
 constexpr int64_t kAlsPrimaryCrossfadeNs  = 1000000000LL; /* 1.0s..1.5s C1 cross-fade to aux */
@@ -96,13 +114,14 @@ constexpr float kBoledMidNetStart       = 2000.0f;  /* End of pure linear indoor
 constexpr float kBoledMidNetEnd         = 6000.0f;  /* End of C1 cubic transition to outdoor gain (2596.7 lux) */
 constexpr float kAlsSoftKneeStartLux    = 24000.0f; /* 1:1 below 24k, C1 soft knee above */
 constexpr float kAlsSoftKneeSpanLux     = 12000.0f; /* Asymptote 36000 (< .115 40k deadzone) */
-constexpr float kBoledBaselineMinLux    = 14000.0f; /* Steady high-brightness OLED leakage baseline floor */
+constexpr float kBoledBaselineMinLux    = 14000.0f; /* High-brightness OLED leakage baseline floor */
+constexpr float kBoledDynamicBaseMin    = 350.0f;   /* Low/mid-brightness LightBoled dynamic baseline floor */
 constexpr float kBoledOcclEnterMaxLux   = 11600.0f; /* Occlusion entry ceiling */
 constexpr float kBoledOcclEnterRatio    = 0.56f;    /* <56% of leakage baseline enters front occlusion */
-constexpr float kBoledOcclExitMinLux    = 14800.0f; /* Schmitt hysteresis exit floor */
+constexpr float kBoledOcclExitMinLux    = 14800.0f; /* Schmitt hysteresis high-bri exit floor */
 constexpr float kBoledOcclExitRatio     = 0.74f;    /* >=74% of leakage baseline exits occlusion */
-constexpr float kOcclusionScale         = 0.12f;    /* Occlusion attenuation scale */
-constexpr float kOcclusionMaxLux        = 2.0f;     /* Occlusion dark cap */
+constexpr float kOcclusionScale         = 0.05f;    /* Occlusion attenuation scale */
+constexpr float kOcclusionMaxLux        = 0.5f;     /* Occlusion dark cap */
 
 /* P1-3: Continuous-zero front stall handover + OLED backlight calibration + Torch exclusion */
 constexpr int64_t kAlsFrontStallHandoverNs = 2000000000LL; /* 2.0s continuous 0 -> BackLight/Boled handover */
@@ -129,6 +148,90 @@ constexpr float kDualAlsBackAssistGain   = 0.24f;   /* One-way upward lift on ex
 constexpr float kDualAlsColorAssistGain  = 0.26f;   /* values[10] (+0x28) lift for .115 UpdateMultipleLuxBuffer */
 constexpr float kDualAlsBackMaxAddLux    = 480.0f;  /* Absolute additive lift ceiling */
 constexpr const char *kDefaultBriUserOffsetPath = "/data/vendor/dijun/brightness_user_offset.conf";
+constexpr const char *kDefaultSensorRotationConfPath = "/data/vendor/dijun/sensor_rotation.conf";
+constexpr const char *kDefaultAudioSockPath = "/dev/unix/socket/dijun/audio.v1";
+constexpr int64_t kAudioGravRotHoldNs = 150000000LL; /* 150ms gravity hysteresis for landscape L/R audio swap */
+
+/* 24B audio.v1 SEQPACKET header + 64B profile cfg (matching dijun_sidecar_protocol.h) */
+struct AudioScHdr24 {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t  subsys;
+    uint8_t  msg_type;
+    uint16_t opcode;
+    uint16_t fd_count;
+    uint32_t req_id;
+    uint32_t payload_len;
+    int32_t  status;
+} __attribute__((packed));
+static_assert(sizeof(AudioScHdr24) == 24, "AudioScHdr24 must be 24 bytes");
+
+struct AudioProfileCfg64 {
+    uint32_t speaker_full_power;
+    uint32_t outdoor_boost_200;
+    uint32_t sound_mode;
+    uint32_t auto_rotate_lr;
+    uint32_t rotation_deg;
+    uint32_t usb_dac_bit_perfect;
+    uint32_t usb_dac_dop_dsd;
+    uint32_t headset_mute_ramp_ms;
+    uint32_t spatial_dap_engine_state;
+    uint32_t active_b_amp_gain;
+    uint32_t active_t_amp_gain;
+    uint32_t active_b_dig_vol;
+    uint32_t active_t_dig_vol;
+    uint32_t calr_valid;
+    uint32_t lr_swapped_active;
+    uint32_t reserved;
+} __attribute__((packed));
+static_assert(sizeof(AudioProfileCfg64) == 64, "AudioProfileCfg64 must be 64 bytes");
+
+static int32_t MapDevOrientValToAudioDeg(float raw_val) noexcept
+{
+    if (!std::isfinite(raw_val)) return -1;
+    const int32_t code = static_cast<int32_t>(std::lround(raw_val));
+    if (code >= 0 && code <= 3) {
+        return code * 90;
+    }
+    int32_t deg = ((code % 360) + 360) % 360;
+    if (deg == 0 || deg == 90 || deg == 180 || deg == 270) {
+        return deg;
+    }
+    return -1;
+}
+
+static int32_t ComputeHysteresisRotationFromGravity(float x, float y, float z, int32_t cur_deg) noexcept
+{
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return cur_deg;
+    }
+    const float az = std::fabs(z);
+    const float ax = std::fabs(x);
+    const float ay = std::fabs(y);
+    const float xy = std::sqrt(x * x + y * y);
+    /* Flat deadzone: preserve current rotation without jitter */
+    if (az >= 7.8f || xy < 3.5f) {
+        return cur_deg;
+    }
+    /* Hysteresis band: dominant axis must exceed 5.0 m/s^2 and lead the other axis by >= 1.5 m/s^2 */
+    if (ax >= 5.0f && ax > (ay + 1.5f)) {
+        return (x > 0.0f) ? 90 : 270;
+    }
+    if (ay >= 5.0f && ay > (ax + 1.5f)) {
+        return (y > 0.0f) ? 0 : 180;
+    }
+    return cur_deg;
+}
+/* DEVICE_ORIENTATION(279) Schmitt-trigger flat deadzone (MOD07 B4; zero sign negation on IMU). */
+constexpr int64_t kDevOrientGravFreshNs      = 1000000000LL; /* 1000 ms gravity freshness TTL */
+constexpr float   kDevOrientFlatEnterZ       = 8.5f;         /* |z| > 8.5 m/s^2 flat entry */
+constexpr float   kDevOrientFlatEnterMinNorm = 1.0f;         /* norm > 1.0 m/s^2 guard */
+constexpr float   kDevOrientFlatEnterCos     = 0.866f;       /* |z|/norm > cos(30 deg) */
+constexpr int64_t kDevOrientFlatEnterHoldNs  = 120000000LL;  /* >= 120 ms flat dwell to latch */
+constexpr float   kDevOrientFlatExitZ        = 7.8f;         /* |z| < 7.8 m/s^2 hysteresis exit */
+constexpr int64_t kDevOrientFlatExitHoldNs   = 250000000LL;  /* >= 250 ms new discrete stable */
+constexpr int64_t kDevOrientCompanionDelayNs = 200000000LL;  /* 200 ms (5 Hz) companion poll */
+constexpr int64_t kSensorRotationConfPollNs  = 500000000LL;  /* 500 ms hot-config stat poll */
 constexpr int64_t kDualAlsBackMaxHoldNs  = 1600000000LL; /* Bounded 1.6s rear sample freshness */
 constexpr float kAlsSmoothTauUpMs        = 80.0f;   /* Log-domain brighten time constant */
 constexpr float kAlsSmoothTauDownMs      = 240.0f;  /* Log-domain darken time constant */
@@ -161,6 +264,9 @@ constexpr int64_t kBackTapTriggerCoolNs  = 1200000000LL;/* 1200ms clean post-tri
 constexpr int64_t kScreenCacheTtlNs      = 500000000LL;/* 500ms screen-on state cache */
 constexpr int64_t kBackTapAccelDelayNs   = 5000000LL;  /* 200Hz (5ms) hardware accel keepalive */
 constexpr int64_t kBackTapGyroDelayNs    = 10000000LL; /* 100Hz (10ms) hardware gyro keepalive */
+constexpr int64_t kBackTapFifoReportLatencyNs = 40000000LL; /* 40ms hardware FIFO batching when BackTap enabled */
+constexpr int kRunLoopPollScreenOnMs     = 2000;       /* 2000ms idle poll while screen ON */
+constexpr int kRunLoopPollScreenOffMs    = 10000;      /* 10000ms idle poll while screen OFF */
 constexpr const char *kDefaultBackTapEvtPath = "/data/vendor/dijun_backtap.evt";
 constexpr const char *kDefaultBackTapConfPath = "/data/vendor/backtap_action.conf";
 constexpr const char *kDefaultScreenStatePath = "/sys/class/drm/card0-DSI-1/enabled";
@@ -244,6 +350,7 @@ struct AlsAuxHandles {
     float last_back_lux = 0.0f;
     bool has_back_lux = false;
     int64_t last_color_emit_mono_ns = 0LL;
+    float last_color_front_lux = -1.0f;
     float last_color_back_lux = -1.0f;
     bool front_emitted_in_session = false;
     bool color_deferred_until_front = false;
@@ -291,6 +398,10 @@ struct AlsAuxHandles {
     int64_t last_cct_lux_mono_ns = 0LL;
     int64_t enable_mono_ns = 0LL;
     float boled_baseline_lux = 0.0f;
+    bool hw_prox_has_event = false;
+    bool hw_prox_near = false;
+    bool opt_prox_near = false;
+    bool prox_had_clear = false;
     bool prox_near = false;
     bool has_emitted = false;
     float last_emitted_lux = 0.0f;
@@ -302,6 +413,7 @@ struct AlsAuxHandles {
     bool smooth_pending = false;
     const AlsAuxChannel *last_src_ch = nullptr;
     uint64_t aux_emit_count = 0ULL;
+    bool sim_aux_exhausted = false;
     bool aux_fused_logged = false;
     bool front_boost_active = false;
     bool front_occluded_active = false;
@@ -402,7 +514,7 @@ struct BackTapState {
     bool internal_accel_batched = false;
     bool internal_gyro_active = false;
     bool internal_gyro_batched = false;
-    bool action_enabled = true;
+    bool action_enabled = false;
     BackTapAction double_action = BackTapAction::kScreenshot;
     BackTapAction triple_action = BackTapAction::kNotification;
     int64_t conf_cache_mono_ns = 0LL;
@@ -415,14 +527,40 @@ struct OrientationFusionState {
     bool has_mag_accuracy = false;
     uint32_t last_mag_accuracy = 3U;
     bool has_acc = false;
+    int64_t last_acc_ts_ns = 0LL;
+    int64_t last_acc_mono_ns = 0LL;
     float last_acc[3] {0.0f, 0.0f, 9.80665f};
+    bool has_gyro = false;
+    int64_t last_gyro_ts_ns = 0LL;
+    int64_t last_gyro_mono_ns = 0LL;
+    float last_gyro[3] {0.0f, 0.0f, 0.0f};
     bool has_mag = false;
+    int64_t last_mag_ts_ns = 0LL;
+    int64_t last_mag_mono_ns = 0LL;
     float last_mag[3] {0.0f, 25.0f, -40.0f};
     bool has_rotv = false;
+    int64_t last_native_rotv_mono_ns = 0LL;
+    int64_t last_native_gamerotv_mono_ns = 0LL;
+    int64_t last_native_grav_mono_ns = 0LL;
+    int64_t last_native_linacc_mono_ns = 0LL;
     float last_quat[4] {0.0f, 0.0f, 0.0f, 1.0f};
+    /* Real-hardware 6-DoF & 9-DoF Mahony quaternion fusion (Fail-Closed until real Accel arrives) */
+    bool mahony6_init = false;
+    float q6[4] {0.0f, 0.0f, 0.0f, 1.0f};
+    float err_int6[3] {0.0f, 0.0f, 0.0f};
+    bool mahony9_init = false;
+    bool mahony9_mag_aligned = false;
+    float q9[4] {0.0f, 0.0f, 0.0f, 1.0f};
+    float err_int9[3] {0.0f, 0.0f, 0.0f};
+    int64_t mahony_last_ts_ns = 0LL;
     bool internal_rotv_active = false;
     bool internal_acc_active = false;
+    bool internal_gyro_active = false;
     bool internal_mag_active = false;
+    bool internal_grav_active = false;
+    int64_t internal_acc_delay_ns = 0LL;
+    int64_t internal_acc_req_ns = 0LL;
+    int64_t internal_grav_delay_ns = 0LL;
 };
 
 struct PedometerBaselineState {
@@ -430,6 +568,48 @@ struct PedometerBaselineState {
     uint64_t last_raw_steps = 0ULL;
     uint64_t step_offset = 0ULL;
     uint64_t max_emitted_steps = 0ULL;
+};
+
+struct FlickerSubState {
+    int32_t flicker_handle = -1;
+    uint32_t flicker_flags = 0U;
+    int64_t flicker_min_delay_ns = kFlickerBatchDelayNs;
+    int64_t flicker_max_delay_ns = 1000000000LL;
+    bool flicker_activated = false;
+
+    int32_t back_cct_handle = -1;
+    int32_t back_cct_type = 0;
+    uint32_t back_cct_flags = 0U;
+    int64_t back_cct_min_delay_ns = kFlickerBatchDelayNs;
+    int64_t back_cct_max_delay_ns = 1000000000LL;
+    bool back_cct_activated = false;
+
+    uint32_t committed_hz = 0U;
+    uint32_t pending_hz = 0U;
+    uint32_t pending_streak = 0U;
+    uint32_t last_cct_k = 0U;
+    int64_t last_cct_mono_ns = 0LL;
+    uint32_t last_written_hz = 0U;
+    uint32_t last_written_cct_k = 0U;
+    int64_t last_write_mono_ns = 0LL;
+    uint32_t raw_log_count = 0U;
+    bool valid_logged = false;
+
+    int64_t cam_cache_mono_ns = 0LL;
+    bool cam_marker_present = false;
+    bool cam_marker_active = false;
+    uint32_t write_seq = 0U;
+    uint32_t last_committed_seq = 0U;
+    bool has_committed_write = false;
+};
+
+struct PendingFlickerWrite {
+    char line[32] {};
+    size_t len = 0U;
+    uint32_t seq = 0U;
+    uint32_t hz = 0U;
+    uint32_t cct_k = 0U;
+    int64_t mono_ns = 0LL;
 };
 
 /* Strictly monotonic piecewise OLED under-display transmittance compensation for TCS3720.
@@ -714,6 +894,7 @@ struct RefBaseVtableBlock {
 };
 
 std::atomic<bool> g_sig_stop{false};
+std::atomic<int> g_sig_wake_efd{-1};
 pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_diag_capped = false;
 
@@ -783,10 +964,89 @@ void BridgeDiagLog(const char *fmt, ...) noexcept
     ::pthread_mutex_unlock(&g_diag_mu);
 }
 
+#if !defined(DIJUN_SENSOR_BRIDGE_NO_MAIN)
 void OnSignal(int)
 {
     g_sig_stop.store(true, std::memory_order_release);
+    const int wfd = g_sig_wake_efd.load(std::memory_order_acquire);
+    if (wfd >= 0) {
+        uint64_t one = 1U;
+        (void)::write(wfd, &one, sizeof(one));
+    }
 }
+#endif
+
+/* -nostdlib++-safe CLOCK_MONOTONIC condition variable backed directly by pthread_cond_t */
+class MonotonicCondVar {
+public:
+    MonotonicCondVar() noexcept
+    {
+        pthread_condattr_t attr;
+        if (::pthread_condattr_init(&attr) == 0) {
+            (void)::pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+            if (::pthread_cond_init(&cond_, &attr) == 0) {
+                inited_ = true;
+            }
+            (void)::pthread_condattr_destroy(&attr);
+        }
+        if (!inited_ && ::pthread_cond_init(&cond_, nullptr) == 0) {
+            inited_ = true;
+            use_monotonic_ = false;
+        }
+    }
+
+    ~MonotonicCondVar() noexcept
+    {
+        if (inited_) {
+            (void)::pthread_cond_destroy(&cond_);
+            inited_ = false;
+        }
+    }
+
+    MonotonicCondVar(const MonotonicCondVar &) = delete;
+    MonotonicCondVar &operator=(const MonotonicCondVar &) = delete;
+
+    void Wait(std::mutex &mu) noexcept
+    {
+        if (!inited_) {
+            return;
+        }
+        (void)::pthread_cond_wait(&cond_, mu.native_handle());
+    }
+
+    void WaitForNs(std::mutex &mu, int64_t rel_ns) noexcept
+    {
+        if (!inited_ || rel_ns <= 0LL) {
+            return;
+        }
+        struct timespec ts {};
+        const clockid_t clk = use_monotonic_ ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+        if (::clock_gettime(clk, &ts) != 0) {
+            return;
+        }
+        const int64_t add_sec = rel_ns / 1000000000LL;
+        const int64_t add_nsec = rel_ns % 1000000000LL;
+        ts.tv_sec += static_cast<time_t>(add_sec);
+        ts.tv_nsec += static_cast<long>(add_nsec);
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)::pthread_cond_timedwait(&cond_, mu.native_handle(), &ts);
+    }
+
+    void NotifyAll() noexcept
+    {
+        if (inited_) {
+            (void)::pthread_cond_broadcast(&cond_);
+        }
+    }
+
+private:
+    pthread_cond_t cond_ {};
+    bool inited_ = false;
+    bool use_monotonic_ = true;
+};
 
 int64_t NowNs(clockid_t clk) noexcept
 {
@@ -917,7 +1177,7 @@ void QuaternionToOrientationDeg(const float q[4], float out_deg[3]) noexcept
     MatrixToOrientationDeg(R, out_deg);
 }
 
-bool AccelMagToOrientationDeg(const float acc[3], const float mag[3], float out_deg[3]) noexcept
+bool BuildEnuRotationMatrixFromAccelMag(const float acc[3], const float mag[3], float R[9]) noexcept
 {
     float ax = acc[0], ay = acc[1], az = acc[2];
     const float mx = mag[0], my = mag[1], mz = mag[2];
@@ -943,13 +1203,211 @@ bool AccelMagToOrientationDeg(const float acc[3], const float mag[3], float out_
     const float nx = ay * ez - az * ey;
     const float ny = az * ex - ax * ez;
     const float nz = ax * ey - ay * ex;
-    const float R[9] = {
-        ex, ey, ez,
-        nx, ny, nz,
-        ax, ay, az,
-    };
+    R[0] = ex; R[1] = ey; R[2] = ez;
+    R[3] = nx; R[4] = ny; R[5] = nz;
+    R[6] = ax; R[7] = ay; R[8] = az;
+    return true;
+}
+
+bool AccelMagToOrientationDeg(const float acc[3], const float mag[3], float out_deg[3]) noexcept
+{
+    float R[9] {};
+    if (!BuildEnuRotationMatrixFromAccelMag(acc, mag, R)) {
+        return false;
+    }
     MatrixToOrientationDeg(R, out_deg);
     return true;
+}
+
+void CanonicalizeUnitQuaternion(float q[4]) noexcept
+{
+    const float sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (!(sq > 1e-12f) || !std::isfinite(sq)) {
+        q[0] = 0.0f;
+        q[1] = 0.0f;
+        q[2] = 0.0f;
+        q[3] = 1.0f;
+        return;
+    }
+    float inv = 1.0f / std::sqrt(sq);
+    if (q[3] < 0.0f) {
+        inv = -inv;
+    }
+    q[0] *= inv;
+    q[1] *= inv;
+    q[2] *= inv;
+    q[3] *= inv;
+}
+
+void RotationMatrixToQuaternion(const float R[9], float out_q[4]) noexcept
+{
+    const float trace = R[0] + R[4] + R[8];
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        out_q[3] = 0.25f * s;
+        out_q[0] = (R[7] - R[5]) / s;
+        out_q[1] = (R[2] - R[6]) / s;
+        out_q[2] = (R[3] - R[1]) / s;
+    } else if (R[0] > R[4] && R[0] > R[8]) {
+        const float s = std::sqrt(1.0f + R[0] - R[4] - R[8]) * 2.0f;
+        out_q[3] = (R[7] - R[5]) / s;
+        out_q[0] = 0.25f * s;
+        out_q[1] = (R[1] + R[3]) / s;
+        out_q[2] = (R[2] + R[6]) / s;
+    } else if (R[4] > R[8]) {
+        const float s = std::sqrt(1.0f + R[4] - R[0] - R[8]) * 2.0f;
+        out_q[3] = (R[2] - R[6]) / s;
+        out_q[0] = (R[1] + R[3]) / s;
+        out_q[1] = 0.25f * s;
+        out_q[2] = (R[5] + R[7]) / s;
+    } else {
+        const float s = std::sqrt(1.0f + R[8] - R[0] - R[4]) * 2.0f;
+        out_q[3] = (R[3] - R[1]) / s;
+        out_q[0] = (R[2] + R[6]) / s;
+        out_q[1] = (R[5] + R[7]) / s;
+        out_q[2] = 0.25f * s;
+    }
+    CanonicalizeUnitQuaternion(out_q);
+}
+
+bool InitQuaternionFromAccelOnly(const float acc[3], float out_q[4]) noexcept
+{
+    const float a_sq = acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2];
+    if (!(a_sq > 1e-4f)) {
+        return false;
+    }
+    const float inv_a = 1.0f / std::sqrt(a_sq);
+    const float ux = acc[0] * inv_a;
+    const float uy = acc[1] * inv_a;
+    const float uz = acc[2] * inv_a;
+    /* Shortest arc mapping body unit-up (ux, uy, uz) -> world ENU Up (0, 0, 1):
+     * R row 2 = (ux, uy, uz). Construct orthogonal East/North rows with zero yaw bias. */
+    float ref_mx = 0.0f, ref_my = 1.0f, ref_mz = 0.0f;
+    if (std::fabs(uy) > 0.92f) {
+        ref_mx = -1.0f;
+        ref_my = 0.0f;
+    }
+    const float pseudo_acc[3] {ux, uy, uz};
+    const float pseudo_mag[3] {ref_mx, ref_my, ref_mz};
+    float R[9] {};
+    if (!BuildEnuRotationMatrixFromAccelMag(pseudo_acc, pseudo_mag, R)) {
+        out_q[0] = 0.0f;
+        out_q[1] = 0.0f;
+        out_q[2] = 0.0f;
+        out_q[3] = 1.0f;
+        return true;
+    }
+    RotationMatrixToQuaternion(R, out_q);
+    return true;
+}
+
+bool InitQuaternionFromAccelMag(const float acc[3], const float mag[3], float out_q[4]) noexcept
+{
+    float R[9] {};
+    if (!BuildEnuRotationMatrixFromAccelMag(acc, mag, R)) {
+        return InitQuaternionFromAccelOnly(acc, out_q);
+    }
+    RotationMatrixToQuaternion(R, out_q);
+    return true;
+}
+
+void StepMahonyFilter(float q[4], float err_int[3],
+                      const float gyro[3], const float *acc, const float *mag,
+                      float dt_sec, float kp_acc, float kp_mag, float ki) noexcept
+{
+    if (!(dt_sec > 0.0f) || dt_sec > 0.25f) {
+        dt_sec = 0.01f;
+    }
+    float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+    float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+
+    /* Estimated world Up vector expressed in body frame (row 2 of R(q)) */
+    const float vx = 2.0f * (qx * qz - qy * qw);
+    const float vy = 2.0f * (qy * qz + qx * qw);
+    const float vz = 1.0f - 2.0f * (qx * qx + qy * qy);
+
+    if (acc != nullptr) {
+        const float a_sq = acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2];
+        /* Gate accelerometer gravity correction to reasonable quasi-static range [3.5, 18.5] m/s^2 */
+        if (a_sq >= (3.5f * 3.5f) && a_sq <= (18.5f * 18.5f)) {
+            const float inv_a = 1.0f / std::sqrt(a_sq);
+            const float ax = acc[0] * inv_a;
+            const float ay = acc[1] * inv_a;
+            const float az = acc[2] * inv_a;
+            ex += kp_acc * (ay * vz - az * vy);
+            ey += kp_acc * (az * vx - ax * vz);
+            ez += kp_acc * (ax * vy - ay * vx);
+        }
+    }
+
+    if (mag != nullptr) {
+        const float m_sq = mag[0] * mag[0] + mag[1] * mag[1] + mag[2] * mag[2];
+        /* Gate geomagnetic field correction to realistic terrestrial range [12, 120] uT */
+        if (m_sq >= (12.0f * 12.0f) && m_sq <= (120.0f * 120.0f)) {
+            const float inv_m = 1.0f / std::sqrt(m_sq);
+            const float mx = mag[0] * inv_m;
+            const float my = mag[1] * inv_m;
+            const float mz = mag[2] * inv_m;
+
+            /* Rotate measured mag into world ENU: h = R(q) * m */
+            const float r00 = 1.0f - 2.0f * (qy * qy + qz * qz);
+            const float r01 = 2.0f * (qx * qy - qz * qw);
+            const float r02 = 2.0f * (qx * qz + qy * qw);
+            const float r10 = 2.0f * (qx * qy + qz * qw);
+            const float r11 = 1.0f - 2.0f * (qx * qx + qz * qz);
+            const float r12 = 2.0f * (qy * qz - qx * qw);
+
+            const float hx = r00 * mx + r01 * my + r02 * mz;
+            const float hy = r10 * mx + r11 * my + r12 * mz;
+            const float hz = vx * mx + vy * my + vz * mz;
+            const float by = std::sqrt(hx * hx + hy * hy);
+            const float bz = hz;
+
+            /* Reference field in body frame: w = R(q)^T * [0, by, bz]^T */
+            const float wx = r10 * by + vx * bz;
+            const float wy = r11 * by + vy * bz;
+            const float wz = r12 * by + vz * bz;
+
+            ex += kp_mag * (my * wz - mz * wy);
+            ey += kp_mag * (mz * wx - mx * wz);
+            ez += kp_mag * (mx * wy - my * wx);
+        }
+    }
+
+    if (ki > 0.0f && (ex != 0.0f || ey != 0.0f || ez != 0.0f)) {
+        err_int[0] += ki * ex * dt_sec;
+        err_int[1] += ki * ey * dt_sec;
+        err_int[2] += ki * ez * dt_sec;
+        constexpr float kMaxBiasInt = 0.15f;
+        for (int k = 0; k < 3; ++k) {
+            if (err_int[k] > kMaxBiasInt) err_int[k] = kMaxBiasInt;
+            if (err_int[k] < -kMaxBiasInt) err_int[k] = -kMaxBiasInt;
+        }
+    }
+
+    const float gx = gyro[0] + ex + err_int[0];
+    const float gy = gyro[1] + ey + err_int[1];
+    const float gz = gyro[2] + ez + err_int[2];
+
+    const float half_dt = 0.5f * dt_sec;
+    const float nqx = qx + ( qw * gx + qy * gz - qz * gy) * half_dt;
+    const float nqy = qy + ( qw * gy - qx * gz + qz * gx) * half_dt;
+    const float nqz = qz + ( qw * gz + qx * gy - qy * gx) * half_dt;
+    const float nqw = qw + (-qx * gx - qy * gy - qz * gz) * half_dt;
+    q[0] = nqx;
+    q[1] = nqy;
+    q[2] = nqz;
+    q[3] = nqw;
+    CanonicalizeUnitQuaternion(q);
+}
+
+void QuaternionToGravityBody(const float q[4], float out_grav[3]) noexcept
+{
+    constexpr float kStdGravity = 9.80665f;
+    const float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+    out_grav[0] = 2.0f * (qx * qz - qy * qw) * kStdGravity;
+    out_grav[1] = 2.0f * (qy * qz + qx * qw) * kStdGravity;
+    out_grav[2] = (1.0f - 2.0f * (qx * qx + qy * qy)) * kStdGravity;
 }
 
 int32_t MapAndroidTypeToOhosId(int32_t android_type, const char *type_as_str, const char *name) noexcept
@@ -978,6 +1436,8 @@ int32_t MapAndroidTypeToOhosId(int32_t android_type, const char *type_as_str, co
         case kXrTypeHall:
         case kXrTypeDigitalHall:
             return DIJUN_OHOS_SENSOR_HALL;
+        case kXrTypeProxCustom:
+            return DIJUN_OHOS_SENSOR_PROXIMITY;
         case kXrTypeCct:
             return DIJUN_OHOS_SENSOR_COLOR;
         case kXrTypeSar:
@@ -985,6 +1445,13 @@ int32_t MapAndroidTypeToOhosId(int32_t android_type, const char *type_as_str, co
         default:
             if (ContainsAsciiNoCase(type_as_str, "hall") || ContainsAsciiNoCase(name, "hall")) {
                 return DIJUN_OHOS_SENSOR_HALL;
+            }
+            if ((ContainsAsciiNoCase(type_as_str, "proximity") || ContainsAsciiNoCase(name, "proximity")) &&
+                !ContainsAsciiNoCase(name, "nonui") &&
+                !ContainsAsciiNoCase(name, "rear") &&
+                !ContainsAsciiNoCase(name, "back") &&
+                !ContainsAsciiNoCase(name, "touch")) {
+                return DIJUN_OHOS_SENSOR_PROXIMITY;
             }
             return -1;
     }
@@ -1084,6 +1551,236 @@ int EnsureParentDirs(const char *file_path) noexcept
     return 0;
 }
 
+/* Normalize sip2326 (xiaomi.sensor.flicker = 33171056) frequency to mains Hz (50 or 60).
+ * Accepts direct mains frequency (45..55 -> 50, 56..65 -> 60) and 2x optical AC ripple
+ * (95..105 -> 50, 114..126 -> 60). Rejects NaN, Inf, <=0 Hz, and out-of-band values with 0. */
+uint32_t NormalizeFlickerHz(float raw_hz) noexcept
+{
+    if (!IsFiniteFloat(raw_hz) || raw_hz <= 0.0f || raw_hz > 1000.0f) {
+        return 0U;
+    }
+    if (raw_hz >= 45.0f && raw_hz <= 55.0f) {
+        return 50U;
+    }
+    if (raw_hz >= 56.0f && raw_hz <= 65.0f) {
+        return 60U;
+    }
+    if (raw_hz >= 95.0f && raw_hz <= 105.0f) {
+        return 50U;
+    }
+    if (raw_hz >= 114.0f && raw_hz <= 126.0f) {
+        return 60U;
+    }
+    return 0U;
+}
+
+uint32_t ExtractFlickerHzFromPayload(const uint8_t payload[64], float out_d[4]) noexcept
+{
+    float d[4] {};
+    if (payload != nullptr) {
+        std::memcpy(d, payload, sizeof(d));
+    }
+    if (out_d != nullptr) {
+        std::memcpy(out_d, d, sizeof(d));
+    }
+    for (size_t i = 0U; i < 4U; ++i) {
+        if (!IsFiniteFloat(d[i]) || d[i] < 0.0f) {
+            return 0U; /* reject corrupt non-finite or negative sample immediately */
+        }
+        const uint32_t hz = NormalizeFlickerHz(d[i]);
+        if (hz == 50U || hz == 60U) {
+            return hz;
+        }
+    }
+    return 0U;
+}
+
+uint32_t ExtractBackCctKelvinFromPayload(const uint8_t payload[64]) noexcept
+{
+    if (payload == nullptr) {
+        return 0U;
+    }
+    float c[2] {};
+    std::memcpy(c, payload, sizeof(c));
+    for (size_t i = 0U; i < 2U; ++i) {
+        if (!IsFiniteFloat(c[i]) || c[i] < 0.0f) {
+            return 0U; /* reject corrupt non-finite or negative sample immediately */
+        }
+        if (c[i] >= 1000.0f && c[i] <= 25000.0f) {
+            return static_cast<uint32_t>(c[i] + 0.5f);
+        }
+    }
+    return 0U;
+}
+
+/* Format pure-integer-prefixed flicker telemetry strictly <= 31 B so legacy
+ * os4_hal_bridge::ProbeSip2326FlickerLocked() char buf[32] + strtol(buf, &endp, 10) hits seamlessly. */
+size_t FormatFlickerHzLine(uint32_t hz, uint32_t cct_k, int64_t mono_ms, char out[32]) noexcept
+{
+    if (out == nullptr) {
+        return 0U;
+    }
+    out[0] = '\0';
+    if (hz != 50U && hz != 60U) {
+        return 0U;
+    }
+    const uint32_t safe_cct = (cct_k >= 1000U && cct_k <= 25000U) ? cct_k : 0U;
+    const int64_t safe_ms = (mono_ms > 0LL) ? mono_ms : 0LL;
+    int n = std::snprintf(out, 32U, "%u %u %lld\n",
+                          hz, safe_cct, static_cast<long long>(safe_ms));
+    if (n > 0 && static_cast<size_t>(n) <= kFlickerMaxPayloadBytes) {
+        return static_cast<size_t>(n);
+    }
+    if (safe_cct > 0U) {
+        n = std::snprintf(out, 32U, "%u %u\n", hz, safe_cct);
+        if (n > 0 && static_cast<size_t>(n) <= kFlickerMaxPayloadBytes) {
+            return static_cast<size_t>(n);
+        }
+    }
+    n = std::snprintf(out, 32U, "%u\n", hz);
+    if (n > 0 && static_cast<size_t>(n) <= kFlickerMaxPayloadBytes) {
+        return static_cast<size_t>(n);
+    }
+    out[0] = '\0';
+    return 0U;
+}
+
+/* Symlink-safe atomic write (openat O_DIRECTORY|O_NOFOLLOW + O_CREAT|O_EXCL|O_NOFOLLOW + renameat).
+ * Strictly zero fchmod/fchmodat, zero chmod outside parent dir, zero leftover .tmp files on error. */
+bool AtomicWriteFlickerHzFile(const char *path, const char *data, size_t len, uint32_t seq) noexcept
+{
+    if (path == nullptr || data == nullptr || len == 0U || len > kFlickerMaxPayloadBytes) {
+        return false;
+    }
+    const size_t plen = ::strlen(path);
+    if (plen < 2U || plen >= 256U || path[0] != '/' || path[plen - 1U] == '/') {
+        return false;
+    }
+    const char *slash = ::strrchr(path, '/');
+    if (slash == nullptr || slash == path) {
+        return false;
+    }
+    const size_t dlen = static_cast<size_t>(slash - path);
+    const char *base = slash + 1;
+    const size_t blen = ::strlen(base);
+    if (blen == 0U || blen > 64U ||
+        std::strcmp(base, ".") == 0 || std::strcmp(base, "..") == 0) {
+        return false;
+    }
+    char dir_path[256] {};
+    if (dlen >= sizeof(dir_path)) {
+        return false;
+    }
+    std::memcpy(dir_path, path, dlen);
+    dir_path[dlen] = '\0';
+    if (std::strstr(dir_path, "/../") != nullptr ||
+        (dlen >= 3U && std::strcmp(dir_path + dlen - 3U, "/..") == 0)) {
+        return false;
+    }
+
+    int dirfd = ::open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0 && errno == ENOENT) {
+        if (EnsureParentDirs(path) == 0) {
+            dirfd = ::open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+    }
+    if (dirfd < 0) {
+        return false;
+    }
+
+    struct stat dst_st {};
+    if (::fstatat(dirfd, base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            ::close(dirfd);
+            return false; /* refuse symlinks, directories, FIFOs, devices */
+        }
+    } else if (errno != ENOENT) {
+        ::close(dirfd);
+        return false;
+    }
+
+    char tmp_name[128] {};
+    const int tn = std::snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp.%d.%u",
+                                 base, static_cast<int>(::getpid()), seq);
+    if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmp_name)) {
+        ::close(dirfd);
+        return false;
+    }
+
+    int tfd = ::openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (tfd < 0) {
+        ::close(dirfd);
+        return false;
+    }
+
+    size_t off = 0U;
+    bool write_ok = true;
+    while (off < len) {
+        ssize_t wr = ::write(tfd, data + off, len - off);
+        if (wr > 0) {
+            off += static_cast<size_t>(wr);
+        } else if (wr < 0 && errno == EINTR) {
+            continue;
+        } else {
+            write_ok = false;
+            break;
+        }
+    }
+    struct stat tst {};
+    const bool have_tst = (write_ok && off == len && ::fstat(tfd, &tst) == 0);
+    const int close_rc = ::close(tfd);
+    if (!write_ok || off != len || close_rc != 0) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+        ::close(dirfd);
+        return false;
+    }
+
+    /* Guarantee 0644 even under restrictive umask (e.g. 0077) strictly on the in-directory temp
+     * file after dev/ino/S_ISREG verification; zero fchmod/fchmodat, zero chmod outside dir_path. */
+    if (!have_tst || !S_ISREG(tst.st_mode)) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+        ::close(dirfd);
+        return false;
+    }
+    if ((tst.st_mode & 0777) != 0644) {
+        char full_tmp[392] {};
+        const int fn = std::snprintf(full_tmp, sizeof(full_tmp), "%s/%s", dir_path, tmp_name);
+        if (fn <= 0 || static_cast<size_t>(fn) >= sizeof(full_tmp)) {
+            (void)::unlinkat(dirfd, tmp_name, 0);
+            ::close(dirfd);
+            return false;
+        }
+        struct stat lst {};
+        struct stat lst2 {};
+        if (::lstat(full_tmp, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+            lst.st_dev != tst.st_dev || lst.st_ino != tst.st_ino ||
+            ::chmod(full_tmp, 0644) != 0 ||
+            ::fstatat(dirfd, tmp_name, &lst2, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(lst2.st_mode) ||
+            lst2.st_dev != tst.st_dev || lst2.st_ino != tst.st_ino ||
+            (lst2.st_mode & 0777) != 0644) {
+            (void)::unlinkat(dirfd, tmp_name, 0);
+            ::close(dirfd);
+            return false;
+        }
+    }
+
+    /* Re-verify destination is not a symlink or non-regular file before renameat */
+    if (::fstatat(dirfd, base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dst_st.st_mode)) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+        ::close(dirfd);
+        return false;
+    }
+
+    if (::renameat(dirfd, tmp_name, dirfd, base) != 0) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+        ::close(dirfd);
+        return false;
+    }
+    ::close(dirfd);
+    return true;
+}
+
 /* Callable vtable helpers for std::__1::function */
 HidlSensorListCallable *CallableClone0(HidlSensorListCallable *self) noexcept { return self; }
 void CallableClone1(HidlSensorListCallable *, HidlSensorListCallable *) noexcept {}
@@ -1134,6 +1831,57 @@ void *g_callable_vtable[8] = {
 
 class SensorBridgeServer {
 public:
+#if defined(DIJUN_HOST_TEST)
+    int32_t TestFlickerHandle() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.flicker_handle; }
+    int32_t TestBackCctHandle() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.back_cct_handle; }
+    int32_t TestBackCctType() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.back_cct_type; }
+    uint32_t TestFlickerWriteSeq() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.write_seq; }
+    uint32_t TestFlickerCommittedSeq() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.last_committed_seq; }
+    uint32_t TestFlickerCommittedHz() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.committed_hz; }
+    uint32_t TestFlickerLastCctK() noexcept { std::lock_guard<std::mutex> lk(mu_); return flicker_.last_cct_k; }
+    void TestSetFlickerHandle(int32_t h) noexcept { std::lock_guard<std::mutex> lk(mu_); flicker_.flicker_handle = h; }
+    void TestResetFlickerCaches() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        backtap_.screen_cache_mono_ns = 0LL;
+        flicker_.cam_cache_mono_ns = 0LL;
+    }
+    void TestSetSensorEnabled(int32_t sensor_id, bool en) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            RuntimeSensor *rs = FindSensorLocked(sensor_id);
+            if (rs != nullptr) rs->enabled = en;
+        }
+        NotifySim();
+    }
+    void TestSetProxNear(bool near) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        als_aux_.prox_near = near;
+    }
+    void TestRewindLastWriteMonoNs(int64_t delta_ns) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        flicker_.last_write_mono_ns -= delta_ns;
+    }
+    void TestResetBackTapConfigCache() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        backtap_.conf_cache_mono_ns = 0LL;
+        backtap_.screen_cache_mono_ns = 0LL;
+    }
+    bool TestBackTapActionEnabled() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return backtap_.action_enabled;
+    }
+    uint64_t TestSimLoopIterations() const noexcept {
+        return sim_loop_iters_.load(std::memory_order_acquire);
+    }
+    uint64_t TestSimIdleWaits() const noexcept {
+        return sim_idle_waits_.load(std::memory_order_acquire);
+    }
+    int TestComputeRunLoopPollMs() noexcept {
+        const int64_t mono_poll = NowNs(CLOCK_MONOTONIC);
+        std::lock_guard<std::mutex> lk(mu_);
+        return ComputeRunLoopPollMsLocked(mono_poll);
+    }
+#endif
     explicit SensorBridgeServer(const BridgeConfig &cfg) noexcept
         : cfg_(cfg),
           listen_fd_(-1),
@@ -1153,6 +1901,30 @@ public:
         Shutdown();
     }
 
+    static int ProbeSubHalOnceStatic(const char *subhal_path) noexcept
+    {
+        BridgeConfig pcfg {};
+        if (subhal_path != nullptr && subhal_path[0] != '\0') {
+            pcfg.subhal_path = subhal_path;
+        }
+        pcfg.quiet = true;
+        /* Heap-allocate and _exit() directly without running ~SensorBridgeServer() -> TeardownSubHal(),
+         * preventing child hang inside init_fn(iface, &null_cb) after XRING SensorHub enumeration. */
+        SensorBridgeServer *probe = new (std::nothrow) SensorBridgeServer(pcfg);
+        if (probe == nullptr) {
+            ::_exit(3);
+        }
+        probe->in_probe_child_ = true;
+        const bool ok = probe->TryLoadXringSubHal();
+        ::_exit(ok ? 0 : 2);
+    }
+
+    static bool IsAsyncSubHalInitForcedEnv() noexcept
+    {
+        const char *env = ::getenv("DIJUN_SENSOR_ASYNC_INIT");
+        return env != nullptr && env[0] == '1';
+    }
+
     bool Init() noexcept
     {
         RotateBridgeDiagLogIfCapped();
@@ -1161,24 +1933,19 @@ public:
                       static_cast<unsigned>(::getuid()), cfg_.sock_path,
                       cfg_.requested_backend, kSensorCount);
 
+        stop_requested_.store(false, std::memory_order_release);
         wake_efd_ = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
         if (wake_efd_ < 0) {
             return false;
         }
-
-        if (cfg_.requested_backend != 1) {
-            if (TryLoadXringSubHal()) {
-                active_backend_ = DIJUN_SENSOR_BACKEND_SUBHAL;
-                subhal_reprobe_pending_ = false;
-            } else {
-                if (cfg_.requested_backend == 2 && !cfg_.quiet) {
-                    std::fprintf(stderr, "[sensor-bridge] subhal requested but unavailable at startup, scheduling background reprobe\n");
-                }
-                active_backend_ = DIJUN_SENSOR_BACKEND_SIM;
-                ScheduleNextSubHalReprobe(NowNs(CLOCK_MONOTONIC));
-            }
+        g_sig_wake_efd.store(wake_efd_, std::memory_order_release);
+        loader_wake_efd_ = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (loader_wake_efd_ < 0) {
+            return false;
         }
 
+        /* Bind and listen on sensor.v1 FIRST so sensor_host connects immediately at 0ms latency
+         * even while XRING xr_sensor_hal.so spends ~8..14s enumerating SensorHub channels! */
         (void)EnsureParentDirs(cfg_.sock_path);
         struct sockaddr_un addr {};
         size_t slen = ::strlen(cfg_.sock_path);
@@ -1201,17 +1968,52 @@ public:
             return false;
         }
 
+        const bool is_default_hal = (std::strcmp(cfg_.subhal_path, kDefaultSubHalPath) == 0);
+        const bool defer_to_async_loader = (cfg_.requested_backend != 1) &&
+                                           (is_default_hal || IsAsyncSubHalInitForcedEnv());
+
+        if (cfg_.requested_backend != 1 && !defer_to_async_loader) {
+            if (TryLoadXringSubHal()) {
+                active_backend_.store(DIJUN_SENSOR_BACKEND_SUBHAL, std::memory_order_release);
+                subhal_reprobe_pending_.store(false, std::memory_order_release);
+            } else {
+                if (cfg_.requested_backend == 2 && !cfg_.quiet) {
+                    std::fprintf(stderr, "[sensor-bridge] subhal requested but unavailable at startup, scheduling background reprobe\n");
+                }
+                active_backend_.store(DIJUN_SENSOR_BACKEND_SIM, std::memory_order_release);
+                ScheduleNextSubHalReprobe(NowNs(CLOCK_MONOTONIC));
+            }
+        } else if (defer_to_async_loader) {
+            active_backend_.store(DIJUN_SENSOR_BACKEND_SIM, std::memory_order_release);
+            subhal_reprobe_pending_.store(true, std::memory_order_release);
+            next_subhal_reprobe_mono_ns_ = 0LL; /* fire immediately in background loader thread */
+        }
+
         if (::pthread_create(&sim_tid_, nullptr, &SensorBridgeServer::SimThreadEntry, this) != 0) {
             return false;
         }
         sim_running_ = true;
 
-        /* Pre-register virtual uinput device at daemon startup so ueventd + multimodalinput
-         * finish inotify enumeration well before the user performs the first back-tap. */
-        if (active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL) {
-            std::lock_guard<std::mutex> ulk(uinput_mu_);
-            int ufd = EnsureBackTapUinput();
-            BridgeDiagLog("backtap-uinput-prereg fd=%d real=%d", ufd, backtap_uinput_is_real_ ? 1 : 0);
+        if (cfg_.requested_backend != 1 &&
+            active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
+            if (::pthread_create(&loader_tid_, nullptr, &SensorBridgeServer::SubHalLoaderEntry, this) == 0) {
+                loader_running_ = true;
+            }
+        }
+
+        /* Pre-register virtual uinput device at startup ONLY if user explicitly enabled BackTap */
+        if (active_backend_.load(std::memory_order_acquire) == DIJUN_SENSOR_BACKEND_SUBHAL) {
+            bool bt_enabled = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                RefreshBackTapConfigLocked(NowNs(CLOCK_MONOTONIC));
+                bt_enabled = backtap_.action_enabled;
+            }
+            if (bt_enabled) {
+                std::lock_guard<std::mutex> ulk(uinput_mu_);
+                int ufd = EnsureBackTapUinput();
+                BridgeDiagLog("backtap-uinput-prereg fd=%d real=%d", ufd, backtap_uinput_is_real_ ? 1 : 0);
+            }
         }
 
         if (cfg_.ready_file != nullptr && cfg_.ready_file[0] != '\0') {
@@ -1222,40 +2024,121 @@ public:
                 ::close(rfd);
             }
         }
-        BridgeDiagLog("listening sock=%s active_backend=%u", cfg_.sock_path, active_backend_);
+        const uint32_t cur_backend = active_backend_.load(std::memory_order_acquire);
+        BridgeDiagLog("listening sock=%s active_backend=%u async_loader=%d",
+                      cfg_.sock_path, cur_backend, loader_running_ ? 1 : 0);
         if (!cfg_.quiet) {
             std::fprintf(stderr, "[sensor-bridge] listening on %s backend=%u sensors=%zu build=%s\n",
-                         cfg_.sock_path, active_backend_, kSensorCount, kBridgeBuildTag);
+                         cfg_.sock_path, cur_backend, kSensorCount, kBridgeBuildTag);
         }
         return true;
+    }
+
+    bool IsStopping() const noexcept
+    {
+        return stop_requested_.load(std::memory_order_acquire) ||
+               g_sig_stop.load(std::memory_order_acquire);
+    }
+
+    void NotifyScreenStateChanged() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            backtap_.screen_cache_mono_ns = 0LL;
+        }
+        WakeMainLoop();
+    }
+
+    void WakeMainLoop() noexcept
+    {
+        if (wake_efd_ >= 0) {
+            uint64_t one = 1U;
+            (void)::write(wake_efd_, &one, sizeof(one));
+        }
+    }
+
+    int ComputeRunLoopPollMsLocked(int64_t mono_poll, bool *out_screen_on = nullptr) noexcept
+    {
+        const bool screen_on = IsScreenOnCachedLocked(mono_poll);
+        if (out_screen_on != nullptr) {
+            *out_screen_on = screen_on;
+        }
+        const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
+        const bool als_enabled = (als_rt != nullptr && als_rt->enabled);
+        int64_t primary_age_ns = -1LL;
+        bool has_active_primary = false;
+        if (als_enabled && als_aux_.fallback_enabled &&
+            als_aux_.primary_last_nonzero_mono_ns > 0LL &&
+            als_aux_.primary_last_lux >= 0.01f) {
+            primary_age_ns = mono_poll - als_aux_.primary_last_nonzero_mono_ns;
+            if (primary_age_ns >= 0LL && primary_age_ns <= (kAlsPrimaryFreshNs + 200000000LL)) {
+                has_active_primary = true;
+            }
+        }
+        const bool in_crossfade_window =
+            has_active_primary && (primary_age_ns >= kAlsPrimaryCrossfadeNs);
+        const bool pending_smooth = (als_enabled && als_aux_.fallback_enabled && als_aux_.smooth_pending) ||
+                                    (backtap_.tap_count >= 2U) ||
+                                    backtap_.pending_cand.active ||
+                                    in_crossfade_window;
+        if (pending_smooth) {
+            return 40;
+        }
+        if (!loader_running_ && subhal_reprobe_pending_.load(std::memory_order_acquire)) {
+            return 50;
+        }
+        int base_ms = screen_on ? kRunLoopPollScreenOnMs : kRunLoopPollScreenOffMs;
+        if (has_active_primary && primary_age_ns < kAlsPrimaryCrossfadeNs) {
+            bool any_aux = false;
+            for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+                if (als_aux_.channels[i].has_sample) {
+                    any_aux = true;
+                    break;
+                }
+            }
+            if (any_aux) {
+                const int64_t rem_ms = ((kAlsPrimaryCrossfadeNs - primary_age_ns) / 1000000LL) + 20LL;
+                if (rem_ms > 40LL && rem_ms < static_cast<int64_t>(base_ms)) {
+                    base_ms = static_cast<int>(rem_ms);
+                }
+            }
+        }
+        return base_ms;
     }
 
     int RunLoop() noexcept
     {
         std::vector<struct pollfd> pfds;
         pfds.reserve(2U + kMaxClients);
+        bool have_prev_screen = false;
+        bool prev_screen_on = true;
 
-        while (!g_sig_stop.load(std::memory_order_acquire)) {
-            TryRecoverSubHalIfNeeded();
+        while (!IsStopping()) {
+            if (!loader_running_) {
+                TryRecoverSubHalIfNeeded();
+            }
             pfds.clear();
             pfds.push_back({wake_efd_, POLLIN, 0});
             pfds.push_back({listen_fd_, POLLIN, 0});
 
-            bool pending_smooth = false;
+            int poll_ms = kRunLoopPollScreenOnMs;
+            bool screen_on = true;
             {
+                const int64_t mono_poll = NowNs(CLOCK_MONOTONIC);
                 std::lock_guard<std::mutex> lk(mu_);
-                pending_smooth = als_aux_.smooth_pending ||
-                                 (backtap_.tap_count >= 2U) ||
-                                 backtap_.pending_cand.active ||
-                                 (als_aux_.fallback_enabled &&
-                                  als_aux_.primary_last_nonzero_mono_ns > 0LL &&
-                                  als_aux_.primary_last_lux >= 0.01f);
+                poll_ms = ComputeRunLoopPollMsLocked(mono_poll, &screen_on);
                 for (const auto &c : clients_) {
                     pfds.push_back({c.fd, POLLIN | POLLHUP | POLLERR, 0});
                 }
             }
+            if (have_prev_screen && screen_on != prev_screen_on) {
+                SyncBackTapAccelKeepalive();
+                SyncFlickerSubscription();
+                SyncDerivedOrientationDeps();
+            }
+            prev_screen_on = screen_on;
+            have_prev_screen = true;
 
-            int poll_ms = pending_smooth ? 40 : (subhal_reprobe_pending_ ? 50 : 200);
             int prc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), poll_ms);
             if (prc < 0) {
                 if (errno == EINTR) {
@@ -1267,7 +2150,7 @@ public:
                 if ((pfds[0].revents & POLLIN) != 0) {
                     uint64_t v = 0U;
                     (void)::read(wake_efd_, &v, sizeof(v));
-                    if (g_sig_stop.load(std::memory_order_acquire)) {
+                    if (IsStopping()) {
                         break;
                     }
                 }
@@ -1280,26 +2163,38 @@ public:
                     }
                 }
             }
+            if (IsStopping()) {
+                break;
+            }
             FlushPendingSmoothAls();
             FlushPendingBackTap();
             SyncBackTapAccelKeepalive();
+            SyncFlickerSubscription();
             SyncDerivedOrientationDeps();
         }
+        NotifySim();
         return 0;
     }
 
     void RequestStop() noexcept
     {
-        g_sig_stop.store(true, std::memory_order_release);
-        if (wake_efd_ >= 0) {
+        stop_requested_.store(true, std::memory_order_release);
+        NotifySim();
+        WakeMainLoop();
+        if (loader_wake_efd_ >= 0) {
             uint64_t one = 1U;
-            (void)::write(wake_efd_, &one, sizeof(one));
+            (void)::write(loader_wake_efd_, &one, sizeof(one));
         }
     }
 
     void Shutdown() noexcept
     {
         RequestStop();
+        if (loader_running_) {
+            (void)::pthread_join(loader_tid_, nullptr);
+            loader_running_ = false;
+        }
+        StopAudioRotationWorker();
         if (sim_running_) {
             (void)::pthread_join(sim_tid_, nullptr);
             sim_running_ = false;
@@ -1321,7 +2216,13 @@ public:
             listen_fd_ = -1;
             (void)::unlink(cfg_.sock_path);
         }
+        if (loader_wake_efd_ >= 0) {
+            ::close(loader_wake_efd_);
+            loader_wake_efd_ = -1;
+        }
         if (wake_efd_ >= 0) {
+            int expected = wake_efd_;
+            (void)g_sig_wake_efd.compare_exchange_strong(expected, -1, std::memory_order_acq_rel);
             ::close(wake_efd_);
             wake_efd_ = -1;
         }
@@ -1346,6 +2247,7 @@ public:
         const int64_t fallback_ts = NowNs(CLOCK_BOOTTIME);
         const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
         int64_t latest_imu_ts = 0LL;
+        PendingFlickerWrite pending_flk {};
 
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1357,6 +2259,25 @@ public:
                 }
                 const int64_t sample_ts = (hev.timestamp > 0LL) ? hev.timestamp : fallback_ts;
 
+                if ((flicker_.flicker_handle >= 0 && hev.sensorHandle == flicker_.flicker_handle) ||
+                    hev.sensorType == kXrTypeFlicker) {
+                    if (flicker_.flicker_activated && IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
+                        HandleFlickerEventLocked(hev, mono_now, &pending_flk);
+                    }
+                    continue;
+                }
+                if ((flicker_.back_cct_handle >= 0 && hev.sensorHandle == flicker_.back_cct_handle) ||
+                    hev.sensorType == kXrTypeBackCct || hev.sensorType == kXrTypeBackCctStrm) {
+                    if (flicker_.back_cct_activated && IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
+                        const uint32_t cct_k = ExtractBackCctKelvinFromPayload(hev.payload);
+                        if (cct_k >= 1000U && cct_k <= 25000U) {
+                            flicker_.last_cct_k = cct_k;
+                            flicker_.last_cct_mono_ns = mono_now;
+                        }
+                    }
+                    continue;
+                }
+
                 RuntimeSensor *rt = FindSensorBySubHalHandleLocked(hev.sensorHandle);
                 if (rt == nullptr) {
                     AlsAuxChannel *aux = FindAuxChannelByEventLocked(hev.sensorHandle, hev.sensorType);
@@ -1367,6 +2288,7 @@ public:
                             aux->has_sample = true;
                             aux->last_lux = aux_lux;
                             aux->last_mono_ns = mono_now;
+                            als_aux_.sim_aux_exhausted = false;
                             if (aux->android_type == kXrTypeLightStrm) {
                                 NoteFrontCalibSampleLocked(aux_lux, mono_now, false);
                             }
@@ -1378,19 +2300,24 @@ public:
                             if (aux->android_type == kXrTypeLightBoled &&
                                 !als_aux_.occl_latched &&
                                 !als_aux_.prox_near &&
-                                aux_lux >= kBoledBaselineMinLux &&
+                                aux_lux >= kBoledDynamicBaseMin &&
                                 aux_lux <= kBoledBoostStartLux) {
                                 if (als_aux_.boled_baseline_lux <= 0.0f) {
                                     als_aux_.boled_baseline_lux = aux_lux;
                                 } else {
+                                    const float alpha_b = (aux_lux < als_aux_.boled_baseline_lux) ? 0.06f : 0.14f;
                                     als_aux_.boled_baseline_lux =
-                                        als_aux_.boled_baseline_lux * 0.92f + aux_lux * 0.08f;
+                                        als_aux_.boled_baseline_lux * (1.0f - alpha_b) + aux_lux * alpha_b;
                                 }
                             }
                             if (!aux->nonzero_logged && aux_lux >= 0.01f) {
                                 aux->nonzero_logged = true;
                                 BridgeDiagLog("aux-als-sample name=%s type=%d h=%d lux=%.4f",
                                               aux->label, hev.sensorType, hev.sensorHandle, aux_lux);
+                            }
+                            struct dijun_sensor_event_wire prox_w {};
+                            if (MaybeUpdateOpticalProximityLocked(hev.timestamp, fallback_ts, mono_now, &prox_w)) {
+                                out_frames.push_back(prox_w);
                             }
                             struct dijun_sensor_event_wire fused_w {};
                             if (MaybeBuildAuxFusedAlsLocked(hev.timestamp, fallback_ts, mono_now, &fused_w)) {
@@ -1427,27 +2354,17 @@ public:
                     continue;
                 }
 
-                /* Update cached CCT Kelvin (and secondary front lux when Cct reports [lux, cct]) */
+                /* Update cached CCT Kelvin ONLY (never treat TCS3720 Cct Kelvin/clear count as ALS lux!) */
                 if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_COLOR) {
                     float cct_vals[2] {};
                     std::memcpy(cct_vals, hev.payload, sizeof(cct_vals));
-                    if (IsFiniteFloat(cct_vals[1]) && cct_vals[1] >= 1000.0f && cct_vals[1] <= 20000.0f) {
-                        als_aux_.last_cct_kelvin = cct_vals[1];
-                        als_aux_.persistent_front_cct = cct_vals[1];
-                        if (IsFiniteFloat(cct_vals[0]) && cct_vals[0] >= 0.01f && cct_vals[0] <= 65535.0f) {
-                            als_aux_.last_cct_lux = cct_vals[0];
-                            als_aux_.last_cct_lux_mono_ns = mono_now;
-                            als_aux_.last_cct_lux_valid = true;
-                            if (als_aux_.fallback_enabled) {
-                                struct dijun_sensor_event_wire cct_als_w {};
-                                if (MaybeBuildAuxFusedAlsLocked(hev.timestamp, fallback_ts, mono_now, &cct_als_w)) {
-                                    out_frames.push_back(cct_als_w);
-                                }
-                            }
-                        }
-                    } else if (IsFiniteFloat(cct_vals[0]) && cct_vals[0] >= 1000.0f && cct_vals[0] <= 20000.0f) {
+                    als_aux_.last_cct_lux_valid = false;
+                    if (IsFiniteFloat(cct_vals[0]) && cct_vals[0] >= 1000.0f && cct_vals[0] <= 25000.0f) {
                         als_aux_.last_cct_kelvin = cct_vals[0];
                         als_aux_.persistent_front_cct = cct_vals[0];
+                    } else if (IsFiniteFloat(cct_vals[1]) && cct_vals[1] >= 1000.0f && cct_vals[1] <= 25000.0f) {
+                        als_aux_.last_cct_kelvin = cct_vals[1];
+                        als_aux_.persistent_front_cct = cct_vals[1];
                     }
                 } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
                     float pval = 5.0f;
@@ -1456,19 +2373,31 @@ public:
                         const float near_thresh = (rt->meta.max_range > 1.0f && rt->meta.max_range <= 10.0f)
                                                       ? (rt->meta.max_range * 0.5f)
                                                       : 1.0f;
-                        const bool is_near = (pval < near_thresh);
+                        const bool is_hw_near = (pval < near_thresh);
+                        als_aux_.hw_prox_has_event = true;
+                        als_aux_.hw_prox_near = is_hw_near;
+                        als_aux_.opt_prox_near = false;
+                        const bool is_near = is_hw_near;
                         if (!als_aux_.prox_initialized || is_near != als_aux_.prox_near) {
                             als_aux_.prox_initialized = true;
                             als_aux_.prox_near = is_near;
                             als_aux_.prox_last_change_mono_ns = mono_now;
-                            BridgeDiagLog("prox-transition near=%d raw=%.3f norm=%.1f",
-                                          is_near ? 1 : 0, pval, is_near ? 0.0f : 5.0f);
+                            BridgeDiagLog("prox-transition near=%d hw=%d opt=%d raw=%.3f norm=%.1f",
+                                          is_near ? 1 : 0, is_hw_near ? 1 : 0,
+                                          als_aux_.opt_prox_near ? 1 : 0, pval, is_near ? 0.0f : 5.0f);
                         }
                     }
                 } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE) {
                     float gvec[3] {};
                     std::memcpy(gvec, hev.payload, sizeof(gvec));
                     if (IsFiniteFloat(gvec[0]) && IsFiniteFloat(gvec[1]) && IsFiniteFloat(gvec[2])) {
+                        fusion_.last_gyro[0] = gvec[0];
+                        fusion_.last_gyro[1] = gvec[1];
+                        fusion_.last_gyro[2] = gvec[2];
+                        fusion_.has_gyro = true;
+                        fusion_.last_gyro_ts_ns = sample_ts;
+                        fusion_.last_gyro_mono_ns = mono_now;
+                        UpdateMahonyFromGyroLocked(gvec, sample_ts, mono_now);
                         ProcessBackTapGyroLocked(gvec, sample_ts);
                         if (sample_ts > latest_imu_ts) {
                             latest_imu_ts = sample_ts;
@@ -1482,6 +2411,17 @@ public:
                         fusion_.last_acc[1] = avec[1];
                         fusion_.last_acc[2] = avec[2];
                         fusion_.has_acc = true;
+                        fusion_.last_acc_ts_ns = sample_ts;
+                        fusion_.last_acc_mono_ns = mono_now;
+                        RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER,
+                                                           avec[0], avec[1], avec[2], mono_now);
+                        {
+                            struct dijun_sensor_event_wire do_ev {};
+                            if (MaybeFlushPendingDevOrientExitLocked(sample_ts, mono_now, &do_ev)) {
+                                out_frames.push_back(do_ev);
+                            }
+                        }
+                        UpdateMahonyFromAccelLocked(avec, sample_ts);
                         ProcessBackTapAccelLocked(avec, mono_now, sample_ts);
                         if (sample_ts > latest_imu_ts) {
                             latest_imu_ts = sample_ts;
@@ -1495,6 +2435,21 @@ public:
                         fusion_.last_mag[1] = mvec[1];
                         fusion_.last_mag[2] = mvec[2];
                         fusion_.has_mag = true;
+                        fusion_.last_mag_ts_ns = sample_ts;
+                        fusion_.last_mag_mono_ns = mono_now;
+                        UpdateMahonyFromMagLocked(mvec);
+                    }
+                } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY) {
+                    float grvec[3] {};
+                    std::memcpy(grvec, hev.payload, sizeof(grvec));
+                    if (IsFiniteFloat(grvec[0]) && IsFiniteFloat(grvec[1]) && IsFiniteFloat(grvec[2])) {
+                        fusion_.last_native_grav_mono_ns = mono_now;
+                        RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_GRAVITY,
+                                                           grvec[0], grvec[1], grvec[2], mono_now);
+                        struct dijun_sensor_event_wire do_ev {};
+                        if (MaybeFlushPendingDevOrientExitLocked(sample_ts, mono_now, &do_ev)) {
+                            out_frames.push_back(do_ev);
+                        }
                     }
                 }
 
@@ -1507,16 +2462,10 @@ public:
                     }
                 }
 
-                RuntimeSensor *derived_ori = FindSensorLocked(DIJUN_OHOS_SENSOR_ORIENTATION);
-                const bool ori_wants_derived =
-                    (derived_ori != nullptr && derived_ori->enabled && !derived_ori->has_subhal);
-                const bool needed_for_derived_ori =
-                    ori_wants_derived &&
-                    (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_ROTATION_VECTOR ||
-                     rt->meta.sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER ||
-                     rt->meta.sensor_id == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD);
+                const bool needed_for_derived =
+                    NeedsSoftwareImuTriggerLocked(rt->meta.sensor_id, mono_now);
 
-                if (!rt->enabled && geomag_alias == nullptr && !needed_for_derived_ori) {
+                if (!rt->enabled && geomag_alias == nullptr && !needed_for_derived) {
                     continue;
                 }
 
@@ -1538,8 +2487,16 @@ public:
                             forward_client = false;
                         }
                     } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE &&
-                               backtap_.internal_gyro_active &&
+                               (backtap_.internal_gyro_active || fusion_.internal_gyro_active) &&
                                rt->sampling_ns > (kBackTapGyroDelayNs * 2LL) &&
+                               rt->last_client_emit_mono_ns > 0LL) {
+                        const int64_t min_gap = (rt->sampling_ns * 85LL) / 100LL;
+                        if ((mono_now - rt->last_client_emit_mono_ns) < min_gap) {
+                            forward_client = false;
+                        }
+                    } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY &&
+                               fusion_.internal_grav_active &&
+                               rt->sampling_ns > (kDevOrientCompanionDelayNs * 2LL) &&
                                rt->last_client_emit_mono_ns > 0LL) {
                         const int64_t min_gap = (rt->sampling_ns * 85LL) / 100LL;
                         if ((mono_now - rt->last_client_emit_mono_ns) < min_gap) {
@@ -1566,20 +2523,327 @@ public:
                     LogSubHalSampleLocked(geomag_alias, gw);
                     out_frames.push_back(gw);
                 }
-                if (needed_for_derived_ori) {
-                    struct dijun_sensor_event_wire ori_w {};
-                    if (MaybeBuildDerivedOrientationLocked(derived_ori, rt->meta.sensor_id, sample_ts, mono_now, &ori_w)) {
-                        LogSubHalSampleLocked(derived_ori, ori_w);
-                        out_frames.push_back(ori_w);
-                    }
+                if (needed_for_derived) {
+                    AppendSoftwareDerivedEventsLocked(rt->meta.sensor_id, sample_ts, mono_now, &out_frames);
                 }
             }
+        }
+
+        bool need_wake_loops = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
+            const bool aux_warmup_wake = (als_rt != nullptr && als_rt->enabled &&
+                                          als_aux_.fallback_enabled &&
+                                          !als_aux_.sim_aux_exhausted &&
+                                          (!als_aux_.has_emitted || als_aux_.aux_emit_count < 2U) &&
+                                          HasAnyFreshAlsOpticalSampleLocked(mono_now));
+            need_wake_loops = als_aux_.smooth_pending ||
+                              als_aux_.color_force_override ||
+                              aux_warmup_wake ||
+                              (backtap_.tap_count >= 2U) ||
+                              backtap_.pending_cand.active;
         }
 
         for (const auto &ev : out_frames) {
             BroadcastEvent(ev);
         }
+        if (pending_flk.len > 0U) {
+            WriteFlickerHzUnlocked(pending_flk);
+        }
         FlushPendingBackTapAt(latest_imu_ts > 0LL ? latest_imu_ts : fallback_ts);
+        if (need_wake_loops) {
+            WakeSim();
+        }
+    }
+
+    static int64_t ClampFlickerBatchNs(int64_t min_ns, int64_t max_ns) noexcept
+    {
+        int64_t ns = kFlickerBatchDelayNs;
+        if (min_ns > 0LL && ns < min_ns) {
+            ns = min_ns;
+        }
+        if (max_ns > 0LL && max_ns >= min_ns && ns > max_ns) {
+            ns = max_ns;
+        }
+        return ns;
+    }
+
+    void RefreshCameraActiveStateLocked(int64_t mono_now) noexcept
+    {
+        if (flicker_.cam_cache_mono_ns > 0LL &&
+            (mono_now - flicker_.cam_cache_mono_ns) >= 0LL &&
+            (mono_now - flicker_.cam_cache_mono_ns) < kFlickerCamCacheTtlNs) {
+            return;
+        }
+        flicker_.cam_cache_mono_ns = mono_now;
+        const char *cpath = ::getenv("DIJUN_FLICKER_ACTIVE_PATH");
+        if (cpath == nullptr || cpath[0] == '\0') {
+            cpath = kDefaultCameraActivePath;
+        }
+        int fd = ::open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            flicker_.cam_marker_present = false;
+            flicker_.cam_marker_active = false;
+            return;
+        }
+        struct stat cst {};
+        if (::fstat(fd, &cst) != 0 || !S_ISREG(cst.st_mode)) {
+            ::close(fd);
+            flicker_.cam_marker_present = false;
+            flicker_.cam_marker_active = false;
+            return;
+        }
+        char buf[32] {};
+        ssize_t n = ::read(fd, buf, sizeof(buf) - 1U);
+        ::close(fd);
+        flicker_.cam_marker_present = true;
+        if (n <= 0) {
+            flicker_.cam_marker_active = false;
+            return;
+        }
+        buf[n] = '\0';
+        const char *p = buf;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        size_t tlen = std::strlen(p);
+        while (tlen > 0U && (p[tlen - 1U] == ' ' || p[tlen - 1U] == '\t' ||
+                             p[tlen - 1U] == '\r' || p[tlen - 1U] == '\n')) {
+            --tlen;
+        }
+        auto ieq_tok = [](const char *s, size_t len, const char *lit) noexcept -> bool {
+            size_t i = 0U;
+            for (; i < len && lit[i] != '\0'; ++i) {
+                unsigned char a = static_cast<unsigned char>(s[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32U);
+                if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32U);
+                if (a != b) return false;
+            }
+            return i == len && lit[i] == '\0';
+        };
+        flicker_.cam_marker_active =
+            ieq_tok(p, tlen, "1") ||
+            ieq_tok(p, tlen, "on") ||
+            ieq_tok(p, tlen, "true");
+    }
+
+    bool ShouldActivateFlickerLocked(int64_t mono_now) noexcept
+    {
+        /* Do not activate back_cct alone when flicker(33171056) is absent:
+         * last_cct_k is only consumed when writing flicker_hz. */
+        if (flicker_.flicker_handle < 0) {
+            return false;
+        }
+        if (!IsScreenOnCachedLocked(mono_now) || als_aux_.prox_near) {
+            return false;
+        }
+        RefreshCameraActiveStateLocked(mono_now);
+        if (flicker_.cam_marker_present) {
+            return flicker_.cam_marker_active;
+        }
+        /* Default require_camera = true: zero background 5Hz sip2326 wakeups when camera is idle.
+         * Explicit opt-out DIJUN_FLICKER_REQUIRE_CAMERA=0 restores ALS/Color fallback. */
+        const char *req_env = ::getenv("DIJUN_FLICKER_REQUIRE_CAMERA");
+        const bool require_camera = !(req_env != nullptr && req_env[0] == '0' && req_env[1] == '\0');
+        if (require_camera) {
+            return false;
+        }
+        const RuntimeSensor *als = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
+        const RuntimeSensor *col = FindSensorLocked(DIJUN_OHOS_SENSOR_COLOR);
+        return (als != nullptr && als->enabled) || (col != nullptr && col->enabled);
+    }
+
+    void HandleFlickerEventLocked(const Event2_1Abi &hev, int64_t mono_now,
+                                  PendingFlickerWrite *out_pw) noexcept
+    {
+        float raw_d[4] {};
+        const uint32_t hz = ExtractFlickerHzFromPayload(hev.payload, raw_d);
+        if (flicker_.raw_log_count < 3U) {
+            float raw_ext[8] {};
+            std::memcpy(raw_ext, hev.payload, sizeof(raw_ext));
+            flicker_.raw_log_count++;
+            BridgeDiagLog("flicker-raw-sample h=%d type=%d d0=%.3f d1=%.3f d2=%.3f d3=%.3f d4=%.3f d5=%.3f d6=%.3f d7=%.3f norm_hz=%u",
+                          hev.sensorHandle, hev.sensorType,
+                          raw_ext[0], raw_ext[1], raw_ext[2], raw_ext[3],
+                          raw_ext[4], raw_ext[5], raw_ext[6], raw_ext[7], hz);
+        }
+        if (hz != 50U && hz != 60U) {
+            flicker_.pending_hz = 0U;
+            flicker_.pending_streak = 0U;
+            return;
+        }
+
+        if (flicker_.committed_hz == 0U) {
+            /* Commit first valid reading immediately for fast camera startup */
+            flicker_.committed_hz = hz;
+            flicker_.pending_hz = hz;
+            flicker_.pending_streak = kFlickerDebounceCount;
+        } else if (hz == flicker_.committed_hz) {
+            flicker_.pending_hz = hz;
+            flicker_.pending_streak = kFlickerDebounceCount;
+        } else {
+            /* Debounce 50 <-> 60 Hz transition across consecutive samples */
+            if (flicker_.pending_hz == hz) {
+                flicker_.pending_streak++;
+            } else {
+                flicker_.pending_hz = hz;
+                flicker_.pending_streak = 1U;
+            }
+            if (flicker_.pending_streak >= kFlickerDebounceCount) {
+                flicker_.committed_hz = hz;
+            }
+        }
+
+        const bool cct_fresh = (flicker_.last_cct_k >= 1000U && flicker_.last_cct_k <= 25000U &&
+                                flicker_.last_cct_mono_ns > 0LL &&
+                                (mono_now - flicker_.last_cct_mono_ns) >= 0LL &&
+                                (mono_now - flicker_.last_cct_mono_ns) <= kFlickerCctFreshNs);
+        const uint32_t eff_cct = cct_fresh ? flicker_.last_cct_k : 0U;
+        const uint32_t cct_delta = (eff_cct >= flicker_.last_written_cct_k)
+                                       ? (eff_cct - flicker_.last_written_cct_k)
+                                       : (flicker_.last_written_cct_k - eff_cct);
+        const int64_t elapsed = (flicker_.last_write_mono_ns > 0LL)
+                                    ? (mono_now - flicker_.last_write_mono_ns)
+                                    : kFlickerRefreshIntervalNs;
+        const bool first_write = (flicker_.last_write_mono_ns <= 0LL);
+        const bool hz_dirty = (flicker_.committed_hz != flicker_.last_written_hz);
+        const bool hz_update_due = (hz_dirty && elapsed >= kFlickerWriteMinIntervalNs);
+        const bool cct_update_due = (cct_delta >= 100U && elapsed >= kFlickerWriteMinIntervalNs);
+        const bool refresh_due = (elapsed >= kFlickerRefreshIntervalNs);
+
+        if (!first_write && !hz_update_due && !cct_update_due && !refresh_due) {
+            return;
+        }
+
+        const int64_t mono_ms = (mono_now > 0LL) ? (mono_now / 1000000LL) : 0LL;
+        char line[32] {};
+        const size_t n = FormatFlickerHzLine(flicker_.committed_hz, eff_cct, mono_ms, line);
+        if (n == 0U || out_pw == nullptr) {
+            return;
+        }
+        flicker_.write_seq++;
+        std::memcpy(out_pw->line, line, n + 1U);
+        out_pw->len = n;
+        out_pw->seq = flicker_.write_seq;
+        out_pw->hz = flicker_.committed_hz;
+        out_pw->cct_k = eff_cct;
+        out_pw->mono_ns = mono_now;
+    }
+
+    void WriteFlickerHzUnlocked(const PendingFlickerWrite &pw) noexcept
+    {
+        const char *fpath = ::getenv("DIJUN_FLICKER_HZ_PATH");
+        if (fpath == nullptr || fpath[0] == '\0') {
+            fpath = kDefaultFlickerHzPath;
+        }
+        bool wrote = false;
+        {
+            std::lock_guard<std::mutex> iolk(flicker_io_mu_);
+            if (flicker_has_last_io_seq_ &&
+                static_cast<int32_t>(pw.seq - flicker_last_io_seq_) <= 0) {
+                return; /* newer sequence already committed; drop stale out-of-order write */
+            }
+            if (AtomicWriteFlickerHzFile(fpath, pw.line, pw.len, pw.seq)) {
+                flicker_last_io_seq_ = pw.seq;
+                flicker_has_last_io_seq_ = true;
+                wrote = true;
+            }
+        }
+        if (wrote) {
+            bool log_first = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!flicker_.has_committed_write ||
+                    static_cast<int32_t>(pw.seq - flicker_.last_committed_seq) > 0) {
+                    flicker_.last_written_hz = pw.hz;
+                    flicker_.last_written_cct_k = pw.cct_k;
+                    flicker_.last_write_mono_ns = pw.mono_ns;
+                    flicker_.last_committed_seq = pw.seq;
+                    flicker_.has_committed_write = true;
+                    if (!flicker_.valid_logged) {
+                        flicker_.valid_logged = true;
+                        log_first = true;
+                    }
+                }
+            }
+            if (log_first) {
+                BridgeDiagLog("flicker-hz-commit hz=%u cct=%u bytes=%zu",
+                              pw.hz, pw.cct_k, pw.len);
+            }
+        }
+    }
+
+    void SyncFlickerSubscription() noexcept
+    {
+        if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
+            return;
+        }
+        std::lock_guard<std::mutex> synclk(flicker_sync_mu_);
+        bool need_flk = false;
+        bool flk_en = false;
+        int32_t flk_h = -1;
+        int64_t flk_batch_ns = kFlickerBatchDelayNs;
+
+        bool need_cct = false;
+        bool cct_en = false;
+        int32_t cct_h = -1;
+        int64_t cct_batch_ns = kFlickerBatchDelayNs;
+
+        const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool want = ShouldActivateFlickerLocked(mono_now);
+            if (flicker_.flicker_handle >= 0 && flicker_.flicker_activated != want) {
+                need_flk = true;
+                flk_en = want;
+                flk_h = flicker_.flicker_handle;
+                flk_batch_ns = ClampFlickerBatchNs(flicker_.flicker_min_delay_ns,
+                                                   flicker_.flicker_max_delay_ns);
+                flicker_.flicker_activated = want;
+                if (!want) {
+                    flicker_.pending_hz = 0U;
+                    flicker_.pending_streak = 0U;
+                }
+            }
+            if (flicker_.back_cct_handle >= 0 && flicker_.back_cct_activated != want) {
+                need_cct = true;
+                cct_en = want;
+                cct_h = flicker_.back_cct_handle;
+                cct_batch_ns = ClampFlickerBatchNs(flicker_.back_cct_min_delay_ns,
+                                                   flicker_.back_cct_max_delay_ns);
+                flicker_.back_cct_activated = want;
+            }
+        }
+        if (need_flk && flk_h >= 0) {
+            if (flk_en) {
+                (void)CallSubHalBatch(flk_h, flk_batch_ns, 0LL);
+            }
+            const int32_t rc = CallSubHalActivate(flk_h, flk_en);
+            if (rc != 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (flicker_.flicker_handle == flk_h) {
+                    flicker_.flicker_activated = !flk_en; /* retry failed enable OR disable */
+                }
+            }
+            BridgeDiagLog("flicker-activate h=%d en=%d batch_ns=%lld rc=%d",
+                          flk_h, flk_en ? 1 : 0, static_cast<long long>(flk_batch_ns), rc);
+        }
+        if (need_cct && cct_h >= 0) {
+            if (cct_en) {
+                (void)CallSubHalBatch(cct_h, cct_batch_ns, 0LL);
+            }
+            const int32_t rc = CallSubHalActivate(cct_h, cct_en);
+            if (rc != 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (flicker_.back_cct_handle == cct_h) {
+                    flicker_.back_cct_activated = !cct_en; /* retry failed enable OR disable */
+                }
+            }
+            BridgeDiagLog("back-cct-activate h=%d en=%d batch_ns=%lld rc=%d",
+                          cct_h, cct_en ? 1 : 0, static_cast<long long>(cct_batch_ns), rc);
+        }
     }
 
     static bool IsAuxAlsFallbackEnabledEnv() noexcept
@@ -2222,9 +3486,20 @@ public:
         float front_raw_lux = 0.0f;
         const AlsAuxChannel *base_src = &ch_strm;
 
+        const bool boled_fresh = is_fresh(ch_boled);
+        const float boled_raw = boled_fresh ? ch_boled.last_lux : 0.0f;
+
         if (primary_fresh && strm_fresh) {
             have_front = true;
-            if (als_aux_.primary_last_lux >= 0.01f) {
+            /* If one front stream updated >= 150ms more recently with a sharp dark drop,
+             * prefer the fresher reading so on-change primary never pins peak lux in darkness. */
+            if (ch_strm.last_mono_ns > als_aux_.primary_last_mono_ns + 150000000LL &&
+                ch_strm.last_lux < als_aux_.primary_last_lux * 0.5f) {
+                front_raw_lux = ch_strm.last_lux;
+            } else if (als_aux_.primary_last_mono_ns > ch_strm.last_mono_ns + 150000000LL &&
+                       als_aux_.primary_last_lux < ch_strm.last_lux * 0.5f) {
+                front_raw_lux = als_aux_.primary_last_lux;
+            } else if (als_aux_.primary_last_lux >= 0.01f) {
                 front_raw_lux = als_aux_.primary_last_lux;
             } else if (ch_strm.last_lux >= 0.01f) {
                 front_raw_lux = ch_strm.last_lux;
@@ -2240,14 +3515,13 @@ public:
             have_front = true;
             front_raw_lux = ch_strm.last_lux;
             base_src = &ch_strm;
-        } else if (als_aux_.persistent_front_valid) {
+        } else if (als_aux_.persistent_front_valid && !boled_fresh &&
+                   !als_aux_.occl_latched && !als_aux_.prox_near) {
             have_front = true;
             front_raw_lux = als_aux_.persistent_front_lux;
             base_src = &ch_strm;
         }
 
-        const bool boled_fresh = is_fresh(ch_boled);
-        const float boled_raw = boled_fresh ? ch_boled.last_lux : 0.0f;
         bool has_valid_bri = false;
         const float bri_norm = ReadPanelBacklightNormLocked(mono_now, &has_valid_bri);
         const float boled_cal_lux = (boled_fresh && !als_aux_.prox_near)
@@ -2332,19 +3606,24 @@ public:
             boost_lux = w_boost * (boled_raw - kBoledBoostStartLux) * kBoledBoostGain;
         }
 
-        /* 4. Schmitt hysteresis front occlusion detection */
-        const bool base_valid = (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux);
+        /* 4. Brightness-adaptive Schmitt hysteresis front occlusion detection */
+        const float oled_floor = has_valid_bri ? ComputeBoledOledFloor(bri_norm) : kBoledBaselineMinLux;
+        const bool base_valid =
+            (als_aux_.boled_baseline_lux >= kBoledDynamicBaseMin) &&
+            (als_aux_.boled_baseline_lux >= oled_floor * 0.70f);
         if (w_boost > 0.05f || direct_boled_outdoor || boled_indoor_linear) {
             als_aux_.occl_latched = false;
         } else if (als_aux_.prox_near) {
             als_aux_.occl_latched = true;
         } else if (boled_fresh && base_valid) {
-            const float enter_thresh = (als_aux_.boled_baseline_lux * kBoledOcclEnterRatio < kBoledOcclEnterMaxLux)
-                                           ? (als_aux_.boled_baseline_lux * kBoledOcclEnterRatio)
-                                           : kBoledOcclEnterMaxLux;
-            const float exit_thresh = (als_aux_.boled_baseline_lux * kBoledOcclExitRatio > kBoledOcclExitMinLux)
-                                          ? (als_aux_.boled_baseline_lux * kBoledOcclExitRatio)
-                                          : kBoledOcclExitMinLux;
+            float enter_thresh = als_aux_.boled_baseline_lux * kBoledOcclEnterRatio;
+            if (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux && enter_thresh > kBoledOcclEnterMaxLux) {
+                enter_thresh = kBoledOcclEnterMaxLux;
+            }
+            float exit_thresh = als_aux_.boled_baseline_lux * kBoledOcclExitRatio;
+            if (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux && exit_thresh < kBoledOcclExitMinLux) {
+                exit_thresh = kBoledOcclExitMinLux;
+            }
             if (!als_aux_.occl_latched && boled_raw <= enter_thresh) {
                 als_aux_.occl_latched = true;
             } else if (als_aux_.occl_latched && boled_raw >= exit_thresh) {
@@ -2388,15 +3667,19 @@ public:
         } else if (w_boost > 0.05f && out_boost != nullptr) {
             *out_boost = true;
         } else if (als_aux_.occl_latched) {
-            if (front_cal > 0.0f) {
+            if (safe_boled_lux < 0.05f &&
+                (!primary_fresh || als_aux_.primary_last_lux < 0.5f) &&
+                (!strm_fresh || ch_strm.last_lux < 0.5f)) {
+                unified = 0.0f;
+            } else if (front_cal > 0.0f) {
                 float occ = front_cal * kOcclusionScale;
                 if (occ > kOcclusionMaxLux) {
                     occ = kOcclusionMaxLux;
                 }
                 unified = occ;
-                if (out_occl != nullptr) {
-                    *out_occl = true;
-                }
+            }
+            if (out_occl != nullptr) {
+                *out_occl = true;
             }
             if (!als_aux_.prox_near && !torch_suppressed) {
                 bool assisted = false;
@@ -2494,8 +3777,9 @@ public:
         }
         const bool real_hw_override_src =
             (real_hw_front && !warmup_zero_flush) ||
+            is_occl ||
             ((is_boost || is_dual || (src_ch == &als_aux_.channels[kAuxSlotLightBoled])) &&
-             (target_lux >= 0.01f));
+             (!in_warmup_window || target_lux >= 0.01f));
 
         bool bootstrap_zero_delay_override = false;
         if (real_hw_override_src && als_aux_.bootstrap_awaiting_real_hw) {
@@ -2590,7 +3874,9 @@ public:
         const bool due_change =
             bootstrap_zero_delay_override ||
             (sig_change && ((elapsed >= min_emit) || first_nonzero_override));
-        const bool due_heartbeat = (elapsed >= kAlsHeartbeatNs);
+        /* Only emit unchanged heartbeat during initial 2-frame UpdateMultipleLuxBuffer warmup;
+         * in steady state, never spam unchanged lux every 500ms (fixes 1.5s manual slider snap-back). */
+        const bool due_heartbeat = (als_aux_.aux_emit_count < 2U) && (elapsed >= kAlsHeartbeatNs);
         if (als_aux_.has_emitted && !due_change && !due_heartbeat) {
             return false;
         }
@@ -2747,12 +4033,18 @@ public:
         const float rel_th = (als_aux_.last_color_back_lux > 0.0f && als_aux_.last_color_back_lux * 0.05f > 0.2f)
                                  ? (als_aux_.last_color_back_lux * 0.05f)
                                  : 0.2f;
+        const float front_th = (als_aux_.last_color_front_lux > 0.0f && als_aux_.last_color_front_lux * 0.05f > 0.2f)
+                                   ? (als_aux_.last_color_front_lux * 0.05f)
+                                   : 0.2f;
         const bool first_emit =
             (als_aux_.last_color_emit_mono_ns <= 0LL) ||
             als_aux_.color_deferred_until_front ||
             als_aux_.color_force_override;
-        const bool changed = first_emit || (AbsDiff(back_lux, als_aux_.last_color_back_lux) >= rel_th);
-        if (!first_emit && !changed && elapsed < kAlsHeartbeatNs) {
+        const bool changed = first_emit ||
+                             (als_aux_.last_color_front_lux < 0.0f) ||
+                             (AbsDiff(front_lux, als_aux_.last_color_front_lux) >= front_th) ||
+                             (AbsDiff(back_lux, als_aux_.last_color_back_lux) >= rel_th);
+        if (!changed) {
             return false;
         }
         if (!first_emit && elapsed < 60000000LL) {
@@ -2766,11 +4058,93 @@ public:
         cw.mode = col_rt->mode;
         FillColorEventPayload(cw, als_aux_.last_cct_kelvin, front_lux, back_lux);
         als_aux_.last_color_emit_mono_ns = mono_now;
+        als_aux_.last_color_front_lux = front_lux;
         als_aux_.last_color_back_lux = back_lux;
         als_aux_.color_deferred_until_front = false;
         als_aux_.color_force_override = false;
         LogSubHalSampleLocked(col_rt, cw);
         *out = cw;
+        return true;
+    }
+
+    bool MaybeUpdateOpticalProximityLocked(int64_t hev_ts, int64_t fallback_ts, int64_t mono_now,
+                                           struct dijun_sensor_event_wire *out) noexcept
+    {
+        if (out == nullptr) {
+            return false;
+        }
+        RuntimeSensor *prox_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_PROXIMITY);
+        if (prox_rt == nullptr || !prox_rt->enabled || als_aux_.hw_prox_has_event) {
+            als_aux_.opt_prox_near = false;
+            als_aux_.prox_near = als_aux_.hw_prox_near;
+            return false;
+        }
+
+        const AlsAuxChannel &ch_boled = als_aux_.channels[kAuxSlotLightBoled];
+        const AlsAuxChannel &ch_strm = als_aux_.channels[kAuxSlotLightStrm];
+        const bool boled_fresh = ch_boled.has_sample &&
+                                 (mono_now - ch_boled.last_mono_ns) >= 0LL &&
+                                 (mono_now - ch_boled.last_mono_ns) <= kAlsAuxFreshNs;
+        if (!boled_fresh) {
+            return false;
+        }
+        bool has_valid_bri = false;
+        const float bri_norm = ReadPanelBacklightNormLocked(mono_now, &has_valid_bri);
+        const float boled_raw = ch_boled.last_lux;
+        const float safe_boled_lux = ComputeOledCompensatedBoledLux(boled_raw, bri_norm);
+        const float raw_back_lux = ReadFreshRawBackLuxLocked(mono_now);
+
+        const bool strm_fresh = ch_strm.has_sample &&
+                                (mono_now - ch_strm.last_mono_ns) >= 0LL &&
+                                (mono_now - ch_strm.last_mono_ns) <= kAlsAuxFreshNs;
+        const bool prim_fresh = als_aux_.primary_has_sample &&
+                                (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
+                                (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs;
+        float front_lux = safe_boled_lux;
+        if (strm_fresh) {
+            front_lux = ch_strm.last_lux;
+        } else if (prim_fresh) {
+            front_lux = als_aux_.primary_last_lux;
+        }
+        if (safe_boled_lux >= 2.0f || front_lux >= 2.0f) {
+            als_aux_.prox_had_clear = true;
+        }
+
+        /* Never infer ear proximity solely from front ALS dropping to 0 (e.g. room lights turned off)!
+         * Optical backup only triggers before HW PROX fires AND requires rear SIP2326 >= 3.0 lux asymmetry. */
+        bool want_opt_near = als_aux_.opt_prox_near;
+        const bool front_dark = (safe_boled_lux < 0.10f) && (front_lux < 0.80f);
+        if (!want_opt_near) {
+            if (front_dark && raw_back_lux >= 3.0f) {
+                want_opt_near = true;
+            }
+        } else {
+            if (safe_boled_lux >= 0.80f || front_lux >= 1.50f || raw_back_lux < 1.5f) {
+                want_opt_near = false;
+            }
+        }
+        als_aux_.opt_prox_near = want_opt_near;
+
+        const bool combined_near = als_aux_.hw_prox_near || als_aux_.opt_prox_near;
+        if (als_aux_.prox_initialized && combined_near == als_aux_.prox_near) {
+            return false;
+        }
+        als_aux_.prox_initialized = true;
+        als_aux_.prox_near = combined_near;
+        als_aux_.prox_last_change_mono_ns = mono_now;
+
+        struct dijun_sensor_event_wire pw {};
+        pw.sensor_id = DIJUN_OHOS_SENSOR_PROXIMITY;
+        pw.version = 1;
+        pw.timestamp_ns = (hev_ts > 0LL) ? hev_ts : fallback_ts;
+        pw.option = prox_rt->option;
+        pw.mode = prox_rt->mode;
+        pw.data_len = sizeof(float);
+        pw.values[0] = combined_near ? 0.0f : 5.0f;
+        BridgeDiagLog("prox-opt-transition near=%d hw=%d opt=%d boled=%.1f back=%.1f val=%.1f",
+                      combined_near ? 1 : 0, als_aux_.hw_prox_near ? 1 : 0,
+                      als_aux_.opt_prox_near ? 1 : 0, boled_raw, raw_back_lux, pw.values[0]);
+        *out = pw;
         return true;
     }
 
@@ -2869,6 +4243,40 @@ public:
         return BackTapAction::kNone;
     }
 
+    static bool ParseBackTapEnabledToken(const char *v) noexcept
+    {
+        if (v == nullptr) {
+            return false;
+        }
+        while (*v == ' ' || *v == '\t') {
+            ++v;
+        }
+        size_t len = 0U;
+        while (v[len] != '\0' && v[len] != ' ' && v[len] != '\t' &&
+               v[len] != '\r' && v[len] != '\n' && v[len] != '#') {
+            ++len;
+        }
+        const char *tail = v + len;
+        while (*tail == ' ' || *tail == '\t') {
+            ++tail;
+        }
+        if (*tail != '\0' && *tail != '#' && *tail != '\r' && *tail != '\n') {
+            return false;
+        }
+        if (len == 1U && v[0] == '1') {
+            return true;
+        }
+        if (len == 2U && (v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) {
+            return true;
+        }
+        if (len == 4U &&
+            (v[0] == 't' || v[0] == 'T') && (v[1] == 'r' || v[1] == 'R') &&
+            (v[2] == 'u' || v[2] == 'U') && (v[3] == 'e' || v[3] == 'E')) {
+            return true;
+        }
+        return false;
+    }
+
     void RefreshBackTapConfigLocked(int64_t mono_now) noexcept
     {
         if (backtap_.conf_cache_mono_ns > 0LL &&
@@ -2876,11 +4284,17 @@ public:
             return;
         }
         backtap_.conf_cache_mono_ns = mono_now;
-        const char *cpath = ::getenv("DIJUN_BACKTAP_CONF_PATH");
-        if (cpath == nullptr || cpath[0] == '\0') {
-            cpath = kDefaultBackTapConfPath;
-        }
+        backtap_.action_enabled = false;
+        backtap_.double_action = BackTapAction::kScreenshot;
+        backtap_.triple_action = BackTapAction::kNotification;
+        const char *env_cpath = ::getenv("DIJUN_BACKTAP_CONF_PATH");
+        const char *cpath = (env_cpath != nullptr && env_cpath[0] != '\0')
+                                ? env_cpath
+                                : kDefaultBackTapConfPath;
         int fd = ::open(cpath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0 && (env_cpath == nullptr || env_cpath[0] == '\0')) {
+            fd = ::open("/vendor/etc/dijun/backtap_action.conf", O_RDONLY | O_CLOEXEC);
+        }
         if (fd < 0) {
             return;
         }
@@ -2908,7 +4322,7 @@ public:
             } else if (std::strncmp(p, "triple_tap=", 11U) == 0) {
                 backtap_.triple_action = ParseBackTapAction(p + 11U);
             } else if (std::strncmp(p, "enabled=", 8U) == 0) {
-                backtap_.action_enabled = (p[8] != '0');
+                backtap_.action_enabled = ParseBackTapEnabledToken(p + 8U);
             }
             p = eol;
         }
@@ -3104,6 +4518,12 @@ public:
                         fast_ns = min_d;
                     }
                     acc_batch_ns = fast_ns;
+                    /* Use 40ms hardware FIFO batching for BackTap keepalive unless an active
+                     * external client explicitly requested tighter reporting latency. */
+                    acc_report_ns = (acc->enabled && acc->report_ns >= 0LL &&
+                                     acc->report_ns < kBackTapFifoReportLatencyNs)
+                                        ? acc->report_ns
+                                        : kBackTapFifoReportLatencyNs;
                     need_acc_batch = true;
                     if (!was_active && !acc->enabled) {
                         need_acc_activate = true;
@@ -3141,6 +4561,10 @@ public:
                         fast_ns = min_d;
                     }
                     gyr_batch_ns = fast_ns;
+                    gyr_report_ns = (gyr->enabled && gyr->report_ns >= 0LL &&
+                                     gyr->report_ns < kBackTapFifoReportLatencyNs)
+                                        ? gyr->report_ns
+                                        : kBackTapFifoReportLatencyNs;
                     need_gyr_batch = true;
                     if (!was_active && !gyr->enabled) {
                         need_gyr_activate = true;
@@ -3879,6 +5303,7 @@ private:
 
     int32_t CallSubHalActivate(int32_t handle, bool enabled) noexcept
     {
+        std::lock_guard<std::mutex> slk(subhal_call_mu_);
         void **vt = SubHalVtable();
         if (vt == nullptr || vt[kSlotActivate] == nullptr) {
             return -ENOSYS;
@@ -3890,6 +5315,7 @@ private:
 
     int32_t CallSubHalBatch(int32_t handle, int64_t sampling_ns, int64_t report_ns) noexcept
     {
+        std::lock_guard<std::mutex> slk(subhal_call_mu_);
         void **vt = SubHalVtable();
         if (vt == nullptr || vt[kSlotBatch] == nullptr) {
             return -ENOSYS;
@@ -3901,6 +5327,7 @@ private:
 
     int32_t CallSubHalFlush(int32_t handle) noexcept
     {
+        std::lock_guard<std::mutex> slk(subhal_call_mu_);
         void **vt = SubHalVtable();
         if (vt == nullptr || vt[kSlotFlush] == nullptr) {
             return -ENOSYS;
@@ -3908,6 +5335,404 @@ private:
         auto fn = reinterpret_cast<FnSubHalFlush>(vt[kSlotFlush]);
         HidlReturnResult ret = fn(subhal_iface_, handle);
         return (ret.val == 0) ? 0 : -EIO;
+    }
+
+    static bool ParseFlatGravHoldConf(const char *text) noexcept
+    {
+        if (text == nullptr) {
+            return false;
+        }
+        bool enabled = false;
+        const char *p = text;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                ++p;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            if (*p == '#') {
+                while (*p != '\0' && *p != '\n') {
+                    ++p;
+                }
+                continue;
+            }
+            static constexpr const char kKey[] = "flat_grav_hold";
+            static constexpr size_t kKeyLen = sizeof(kKey) - 1U;
+            if (std::strncmp(p, kKey, kKeyLen) == 0) {
+                const char *q = p + kKeyLen;
+                while (*q == ' ' || *q == '\t') {
+                    ++q;
+                }
+                if (*q == '=') {
+                    ++q;
+                    while (*q == ' ' || *q == '\t') {
+                        ++q;
+                    }
+                    if ((*q == '0' || *q == '1') &&
+                        (q[1] == '\0' || q[1] == ' ' || q[1] == '\t' ||
+                         q[1] == '\r' || q[1] == '\n' || q[1] == '#')) {
+                        enabled = (*q == '1');
+                    }
+                }
+            }
+            while (*p != '\0' && *p != '\n') {
+                ++p;
+            }
+        }
+        return enabled;
+    }
+
+    void RefreshSensorRotationConfLocked(int64_t mono_now) noexcept
+    {
+        if (rot_conf_poll_mono_ns_ > 0LL && mono_now >= rot_conf_poll_mono_ns_ &&
+            (mono_now - rot_conf_poll_mono_ns_) < kSensorRotationConfPollNs) {
+            return;
+        }
+        rot_conf_poll_mono_ns_ = mono_now;
+        const char *rpath = ::getenv("DIJUN_SENSOR_ROTATION_CONF");
+        if (rpath == nullptr || rpath[0] == '\0') {
+            rpath = kDefaultSensorRotationConfPath;
+        }
+        int fd = ::open(rpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            flat_grav_hold_enabled_ = false;
+            rot_conf_size_ = -1;
+            rot_conf_ino_ = 0;
+            rot_conf_mtime_sec_ = 0;
+            rot_conf_mtime_nsec_ = 0;
+            return;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            ::close(fd);
+            flat_grav_hold_enabled_ = false;
+            rot_conf_size_ = -1;
+            rot_conf_ino_ = 0;
+            rot_conf_mtime_sec_ = 0;
+            rot_conf_mtime_nsec_ = 0;
+            return;
+        }
+        const time_t msec = st.st_mtim.tv_sec;
+        const long mnsec = st.st_mtim.tv_nsec;
+        if (st.st_ino != rot_conf_ino_ || st.st_size != rot_conf_size_ ||
+            msec != rot_conf_mtime_sec_ || mnsec != rot_conf_mtime_nsec_) {
+            char buf[4096] {};
+            size_t total = 0U;
+            while (total + 1U < sizeof(buf)) {
+                ssize_t n = ::read(fd, buf + total, sizeof(buf) - 1U - total);
+                if (n > 0) {
+                    total += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (total > 0U) {
+                buf[total] = '\0';
+                flat_grav_hold_enabled_ = ParseFlatGravHoldConf(buf);
+            } else {
+                flat_grav_hold_enabled_ = false;
+            }
+            rot_conf_ino_ = st.st_ino;
+            rot_conf_size_ = st.st_size;
+            rot_conf_mtime_sec_ = msec;
+            rot_conf_mtime_nsec_ = mnsec;
+        }
+        ::close(fd);
+    }
+
+    bool IsDevOrientGravFreshLocked(int64_t mono_now) const noexcept
+    {
+        return (last_grav_mono_ns_ > 0LL) &&
+               (mono_now >= last_grav_mono_ns_) &&
+               ((mono_now - last_grav_mono_ns_) <= kDevOrientGravFreshNs);
+    }
+
+    static bool IsGravFlatEnterCond(float z, float norm) noexcept
+    {
+        const float az = std::fabs(z);
+        return (az > kDevOrientFlatEnterZ) ||
+               (norm > kDevOrientFlatEnterMinNorm && (az / norm) > kDevOrientFlatEnterCos);
+    }
+
+    void UpdateDevOrientFlatStateLocked(int64_t mono_now, const float *raw_grav_vec3) noexcept
+    {
+        if (!IsDevOrientGravFreshLocked(mono_now)) {
+            flat_enter_since_mono_ns_ = 0LL;
+            flat_upright_since_mono_ns_ = 0LL;
+            flat_latched_ = false;
+            has_held_grav_ = false;
+            flat_exit_pending_valid_ = false;
+            flat_exit_pending_since_mono_ns_ = 0LL;
+            has_suppressed_dev_orient_ = false;
+            return;
+        }
+        const float az = std::fabs(last_grav_z_);
+        if (!flat_latched_) {
+            if (IsGravFlatEnterCond(last_grav_z_, last_grav_norm_)) {
+                if (flat_enter_since_mono_ns_ <= 0LL) {
+                    flat_enter_since_mono_ns_ = mono_now;
+                }
+                if (mono_now >= flat_enter_since_mono_ns_ &&
+                    (mono_now - flat_enter_since_mono_ns_) >= kDevOrientFlatEnterHoldNs) {
+                    flat_latched_ = true;
+                    flat_upright_since_mono_ns_ = 0LL;
+                    flat_exit_pending_valid_ = false;
+                    flat_exit_pending_since_mono_ns_ = 0LL;
+                    has_suppressed_dev_orient_ = false;
+                    if (raw_grav_vec3 != nullptr) {
+                        held_grav_[0] = raw_grav_vec3[0];
+                        held_grav_[1] = raw_grav_vec3[1];
+                        held_grav_[2] = raw_grav_vec3[2];
+                        has_held_grav_ = true;
+                    }
+                }
+            } else {
+                flat_enter_since_mono_ns_ = 0LL;
+                has_held_grav_ = false;
+            }
+        } else {
+            if (az >= kDevOrientFlatExitZ) {
+                flat_upright_since_mono_ns_ = 0LL;
+                flat_exit_pending_valid_ = false;
+                flat_exit_pending_since_mono_ns_ = 0LL;
+                /* Preserve has_suppressed_dev_orient_ so single on-change 279 rotation while flat
+                 * is armed for 250ms debounce once the user lifts the device below |z| < 7.8. */
+                if (!has_held_grav_ && raw_grav_vec3 != nullptr) {
+                    held_grav_[0] = raw_grav_vec3[0];
+                    held_grav_[1] = raw_grav_vec3[1];
+                    held_grav_[2] = raw_grav_vec3[2];
+                    has_held_grav_ = true;
+                }
+            } else {
+                has_held_grav_ = false;
+                if (!flat_exit_pending_valid_ && has_valid_dev_orient_ &&
+                    has_suppressed_dev_orient_ &&
+                    suppressed_dev_orient_code_ != last_valid_dev_orient_code_) {
+                    flat_exit_pending_valid_ = true;
+                    flat_exit_pending_code_ = suppressed_dev_orient_code_;
+                    flat_exit_pending_val_ = suppressed_dev_orient_val_;
+                    flat_exit_pending_since_mono_ns_ = mono_now;
+                    flat_upright_since_mono_ns_ = 0LL;
+                } else if (flat_exit_pending_valid_) {
+                    flat_upright_since_mono_ns_ = 0LL;
+                } else {
+                    if (flat_upright_since_mono_ns_ <= 0LL) {
+                        flat_upright_since_mono_ns_ = mono_now;
+                    } else if (mono_now >= flat_upright_since_mono_ns_ &&
+                               (mono_now - flat_upright_since_mono_ns_) >= kDevOrientFlatExitHoldNs) {
+                        flat_latched_ = false;
+                        flat_enter_since_mono_ns_ = 0LL;
+                        flat_upright_since_mono_ns_ = 0LL;
+                        has_held_grav_ = false;
+                        has_suppressed_dev_orient_ = false;
+                    }
+                }
+            }
+        }
+    }
+
+    void RecordDevOrientGravitySampleLocked(int32_t sensor_id,
+                                            float x, float y, float z,
+                                            int64_t mono_now) noexcept
+    {
+        if (!IsFiniteFloat(x) || !IsFiniteFloat(y) || !IsFiniteFloat(z)) {
+            return;
+        }
+        const float norm = std::sqrt(x * x + y * y + z * z);
+        /* Ignore [0, 0, 0] SensorHub warmup frames so valid gravity is never clobbered. */
+        if (!IsFiniteFloat(norm) || norm <= 1e-3f) {
+            return;
+        }
+        if (sensor_id == DIJUN_OHOS_SENSOR_GRAVITY) {
+            last_grav_z_ = z;
+            last_grav_norm_ = norm;
+            last_grav_mono_ns_ = mono_now;
+            last_grav_from_native_mono_ns_ = mono_now;
+            const float rv[3] {x, y, z};
+            UpdateDevOrientFlatStateLocked(mono_now, rv);
+            MaybeUpdateAudioRotationFromGravityLocked(x, y, z, mono_now);
+        } else if (sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER) {
+            const bool native_fresh =
+                (last_grav_from_native_mono_ns_ > 0LL) &&
+                (mono_now >= last_grav_from_native_mono_ns_) &&
+                ((mono_now - last_grav_from_native_mono_ns_) <= kDevOrientGravFreshNs);
+            if (!native_fresh) {
+                last_grav_z_ = z;
+                last_grav_norm_ = norm;
+                last_grav_mono_ns_ = mono_now;
+                UpdateDevOrientFlatStateLocked(mono_now, nullptr);
+                MaybeUpdateAudioRotationFromGravityLocked(x, y, z, mono_now);
+            }
+        }
+    }
+
+    bool FilterDeviceOrientationLocked(float raw_val, int64_t mono_now, float *out_val) noexcept
+    {
+        if (!IsFiniteFloat(raw_val) || raw_val < -1000.0f || raw_val > 1000.0f) {
+            if (has_valid_dev_orient_) {
+                return false;
+            }
+            raw_val = 0.0f;
+        }
+        const int32_t code = static_cast<int32_t>(std::lround(raw_val));
+        UpdateDevOrientFlatStateLocked(mono_now, nullptr);
+
+        /* Always pass the very first frame through and latch last_valid_dev_orient_. */
+        if (!has_valid_dev_orient_) {
+            has_valid_dev_orient_ = true;
+            last_valid_dev_orient_ = raw_val;
+            last_valid_dev_orient_code_ = code;
+            flat_exit_pending_valid_ = false;
+            flat_exit_pending_since_mono_ns_ = 0LL;
+            has_suppressed_dev_orient_ = false;
+            *out_val = raw_val;
+            return true;
+        }
+
+        if (!flat_latched_) {
+            last_valid_dev_orient_ = raw_val;
+            last_valid_dev_orient_code_ = code;
+            flat_exit_pending_valid_ = false;
+            flat_exit_pending_since_mono_ns_ = 0LL;
+            has_suppressed_dev_orient_ = false;
+            *out_val = raw_val;
+            return true;
+        }
+
+        /* Inside flat deadzone (with fresh gravity <= 1000 ms). */
+        if (std::fabs(last_grav_z_) >= kDevOrientFlatExitZ) {
+            if (code != last_valid_dev_orient_code_) {
+                has_suppressed_dev_orient_ = true;
+                suppressed_dev_orient_code_ = code;
+                suppressed_dev_orient_val_ = raw_val;
+            } else {
+                has_suppressed_dev_orient_ = false;
+            }
+            flat_upright_since_mono_ns_ = 0LL;
+            flat_exit_pending_valid_ = false;
+            flat_exit_pending_since_mono_ns_ = 0LL;
+            dev_orient_suppressed_cnt_++;
+            return false;
+        }
+
+        /* |z| < 7.8 m/s^2: require new discrete orientation stable >= 250 ms to exit. */
+        if (code == last_valid_dev_orient_code_) {
+            if (flat_exit_pending_valid_ || has_suppressed_dev_orient_) {
+                flat_upright_since_mono_ns_ = mono_now;
+            }
+            flat_exit_pending_valid_ = false;
+            flat_exit_pending_since_mono_ns_ = 0LL;
+            has_suppressed_dev_orient_ = false;
+            return false;
+        }
+        has_suppressed_dev_orient_ = true;
+        suppressed_dev_orient_code_ = code;
+        suppressed_dev_orient_val_ = raw_val;
+        flat_upright_since_mono_ns_ = 0LL;
+        if (!flat_exit_pending_valid_ || flat_exit_pending_code_ != code) {
+            flat_exit_pending_valid_ = true;
+            flat_exit_pending_code_ = code;
+            flat_exit_pending_val_ = raw_val;
+            flat_exit_pending_since_mono_ns_ = mono_now;
+            dev_orient_suppressed_cnt_++;
+            return false;
+        }
+        if (mono_now >= flat_exit_pending_since_mono_ns_ &&
+            (mono_now - flat_exit_pending_since_mono_ns_) >= kDevOrientFlatExitHoldNs) {
+            flat_latched_ = false;
+            flat_enter_since_mono_ns_ = 0LL;
+            flat_upright_since_mono_ns_ = 0LL;
+            has_held_grav_ = false;
+            flat_exit_pending_valid_ = false;
+            flat_exit_pending_since_mono_ns_ = 0LL;
+            has_suppressed_dev_orient_ = false;
+            last_valid_dev_orient_ = raw_val;
+            last_valid_dev_orient_code_ = code;
+            *out_val = raw_val;
+            return true;
+        }
+        dev_orient_suppressed_cnt_++;
+        return false;
+    }
+
+    bool MaybeFlushPendingDevOrientExitLocked(int64_t ts_ns, int64_t mono_now,
+                                              struct dijun_sensor_event_wire *out) noexcept
+    {
+        if (out == nullptr || !flat_latched_ || !flat_exit_pending_valid_) {
+            return false;
+        }
+        if (!IsDevOrientGravFreshLocked(mono_now) ||
+            std::fabs(last_grav_z_) >= kDevOrientFlatExitZ) {
+            return false;
+        }
+        if (mono_now < flat_exit_pending_since_mono_ns_ ||
+            (mono_now - flat_exit_pending_since_mono_ns_) < kDevOrientFlatExitHoldNs) {
+            return false;
+        }
+        const float commit_val = flat_exit_pending_val_;
+        const int32_t commit_code = flat_exit_pending_code_;
+        flat_latched_ = false;
+        flat_enter_since_mono_ns_ = 0LL;
+        flat_upright_since_mono_ns_ = 0LL;
+        has_held_grav_ = false;
+        flat_exit_pending_valid_ = false;
+        flat_exit_pending_since_mono_ns_ = 0LL;
+        has_suppressed_dev_orient_ = false;
+        has_valid_dev_orient_ = true;
+        last_valid_dev_orient_ = commit_val;
+        last_valid_dev_orient_code_ = commit_code;
+
+        RuntimeSensor *dev_orient = FindSensorLocked(DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION);
+        if (dev_orient == nullptr || !dev_orient->enabled) {
+            return false;
+        }
+        struct dijun_sensor_event_wire w {};
+        w.sensor_id = DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION;
+        w.version = 1;
+        w.timestamp_ns = ts_ns;
+        w.option = dev_orient->option;
+        w.mode = dev_orient->mode;
+        w.values[0] = commit_val;
+        w.data_len = sizeof(float);
+        dev_orient->last_client_emit_mono_ns = mono_now;
+        LogSubHalSampleLocked(dev_orient, w);
+        const int32_t deg = MapDevOrientValToAudioDeg(commit_val);
+        if (deg >= 0) {
+            MaybeNotifyAudioRotationLocked(deg, mono_now);
+        }
+        *out = w;
+        return true;
+    }
+
+    void ResetDevOrientDeadzoneLocked(bool clear_grav_cache) noexcept
+    {
+        has_valid_dev_orient_ = false;
+        last_valid_dev_orient_ = 0.0f;
+        last_valid_dev_orient_code_ = 0;
+        flat_exit_pending_valid_ = false;
+        flat_exit_pending_val_ = 0.0f;
+        flat_exit_pending_code_ = 0;
+        flat_exit_pending_since_mono_ns_ = 0LL;
+        has_suppressed_dev_orient_ = false;
+        suppressed_dev_orient_val_ = 0.0f;
+        suppressed_dev_orient_code_ = 0;
+        if (clear_grav_cache) {
+            last_grav_z_ = 0.0f;
+            last_grav_norm_ = 0.0f;
+            last_grav_mono_ns_ = 0LL;
+            last_grav_from_native_mono_ns_ = 0LL;
+            flat_enter_since_mono_ns_ = 0LL;
+            flat_upright_since_mono_ns_ = 0LL;
+            flat_latched_ = false;
+            has_held_grav_ = false;
+            held_grav_[0] = 0.0f;
+            held_grav_[1] = 0.0f;
+            held_grav_[2] = 0.0f;
+        }
     }
 
     bool PackSubHalEventLocked(const RuntimeSensor *rt, const Event2_1Abi &hev,
@@ -3939,13 +5764,39 @@ private:
                                          ? 0U
                                          : (raw_status > 3 ? 3U : static_cast<uint32_t>(raw_status));
                 w.option = acc;
+                const float fx = IsFiniteFloat(vec3[0]) ? vec3[0] : 0.0f;
+                const float fy = IsFiniteFloat(vec3[1]) ? vec3[1] : 0.0f;
+                const float fz = IsFiniteFloat(vec3[2]) ? vec3[2] : 0.0f;
+                /* STRICT INVARIANT: Never negate ACCEL(1)/GYRO(2)/MAG(6)/ROTV(259)/GRAVITY(257). */
                 if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD) {
                     fusion_.last_mag_accuracy = acc;
                     fusion_.has_mag_accuracy = true;
+                } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY) {
+                    fusion_.last_native_grav_mono_ns = mono_now;
+                    if (IsFiniteFloat(vec3[0]) && IsFiniteFloat(vec3[1]) && IsFiniteFloat(vec3[2])) {
+                        RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_GRAVITY,
+                                                           vec3[0], vec3[1], vec3[2], mono_now);
+                    }
+                    RefreshSensorRotationConfLocked(mono_now);
+                } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER) {
+                    if (IsFiniteFloat(vec3[0]) && IsFiniteFloat(vec3[1]) && IsFiniteFloat(vec3[2])) {
+                        RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER,
+                                                           vec3[0], vec3[1], vec3[2], mono_now);
+                    }
+                } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION) {
+                    fusion_.last_native_linacc_mono_ns = mono_now;
                 }
-                w.values[0] = IsFiniteFloat(vec3[0]) ? vec3[0] : 0.0f;
-                w.values[1] = IsFiniteFloat(vec3[1]) ? vec3[1] : 0.0f;
-                w.values[2] = IsFiniteFloat(vec3[2]) ? vec3[2] : 0.0f;
+                if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY &&
+                    flat_grav_hold_enabled_ && flat_latched_ && has_held_grav_ &&
+                    std::fabs(last_grav_z_) >= kDevOrientFlatExitZ) {
+                    w.values[0] = held_grav_[0];
+                    w.values[1] = held_grav_[1];
+                    w.values[2] = held_grav_[2];
+                } else {
+                    w.values[0] = fx;
+                    w.values[1] = fy;
+                    w.values[2] = fz;
+                }
                 w.data_len = 3U * sizeof(float);
                 break;
             }
@@ -3962,6 +5813,9 @@ private:
                 if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_ROTATION_VECTOR) {
                     std::memcpy(fusion_.last_quat, norm_q, sizeof(norm_q));
                     fusion_.has_rotv = true;
+                    fusion_.last_native_rotv_mono_ns = mono_now;
+                } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR) {
+                    fusion_.last_native_gamerotv_mono_ns = mono_now;
                 }
                 if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR) {
                     w.option = 3U;
@@ -3996,12 +5850,17 @@ private:
                     als_aux_.primary_has_sample = true;
                     als_aux_.primary_last_mono_ns = mono_now;
                     als_aux_.primary_last_lux = lux;
+                    als_aux_.sim_aux_exhausted = false;
                     if (lux >= 0.01f) {
                         als_aux_.primary_last_nonzero_mono_ns = mono_now;
                     }
                     NoteFrontCalibSampleLocked(lux, mono_now, true);
                 }
                 if (als_aux_.fallback_enabled) {
+                    struct dijun_sensor_event_wire prox_w {};
+                    if (MaybeUpdateOpticalProximityLocked(hev.timestamp, fallback_ts, mono_now, &prox_w)) {
+                        BroadcastEvent(prox_w);
+                    }
                     struct dijun_sensor_event_wire fused_w {};
                     if (MaybeBuildAuxFusedAlsLocked(hev.timestamp, fallback_ts, mono_now, &fused_w)) {
                         w = fused_w;
@@ -4039,18 +5898,21 @@ private:
                 }
                 float vals[2] {};
                 std::memcpy(vals, hev.payload, sizeof(vals));
-                const float raw_lux = (IsFiniteFloat(vals[0]) && vals[0] >= 0.0f) ? vals[0] : 0.0f;
-                const float cct_k = (IsFiniteFloat(vals[1]) && vals[1] >= 1000.0f && vals[1] <= 25000.0f)
-                                        ? vals[1]
-                                        : als_aux_.last_cct_kelvin;
+                float cct_k = als_aux_.last_cct_kelvin;
+                if (IsFiniteFloat(vals[0]) && vals[0] >= 1000.0f && vals[0] <= 25000.0f) {
+                    cct_k = vals[0];
+                } else if (IsFiniteFloat(vals[1]) && vals[1] >= 1000.0f && vals[1] <= 25000.0f) {
+                    cct_k = vals[1];
+                }
                 const float front_lux = als_aux_.has_emitted
                                             ? als_aux_.last_emitted_lux
                                             : (als_aux_.persistent_front_valid
                                                    ? als_aux_.persistent_front_lux
-                                                   : CalibrateFrontUnderDisplayLux(raw_lux));
+                                                   : kAlsDefaultColdStartLux);
                 const float back_lux = ResolveBackLuxForColorLocked(mono_now, front_lux);
                 FillColorEventPayload(w, cct_k, front_lux, back_lux);
                 als_aux_.last_color_emit_mono_ns = mono_now;
+                als_aux_.last_color_front_lux = front_lux;
                 als_aux_.last_color_back_lux = back_lux;
                 als_aux_.color_deferred_until_front = false;
                 break;
@@ -4128,10 +5990,10 @@ private:
                 const float near_thresh = (rt->meta.max_range > 1.0f && rt->meta.max_range <= 10.0f)
                                               ? (rt->meta.max_range * 0.5f)
                                               : 1.0f;
-                const bool near = IsFiniteFloat(val) && (val >= 0.0f) && (val < near_thresh);
+                const bool hw_near = IsFiniteFloat(val) && (val >= 0.0f) && (val < near_thresh);
                 /* Exact .115 libpowermgrservice.z.so:0xb2b38 proximity contract:
                  * fcvtzs w20, s0 -> 0=OnClose (screen off), 5=OnAway (wake), dataLen=4B */
-                w.values[0] = near ? 0.0f : 5.0f;
+                w.values[0] = hw_near ? 0.0f : 5.0f;
                 w.data_len = sizeof(float);
                 break;
             }
@@ -4147,10 +6009,24 @@ private:
                 w.data_len = sizeof(float);
                 break;
             }
+            case DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION: {
+                float raw_val = 0.0f;
+                std::memcpy(&raw_val, hev.payload, sizeof(raw_val));
+                float filtered = 0.0f;
+                if (!FilterDeviceOrientationLocked(raw_val, mono_now, &filtered)) {
+                    return false;
+                }
+                w.values[0] = filtered;
+                w.data_len = sizeof(float);
+                const int32_t deg = MapDevOrientValToAudioDeg(filtered);
+                if (deg >= 0) {
+                    MaybeNotifyAudioRotationLocked(deg, mono_now);
+                }
+                break;
+            }
             case DIJUN_OHOS_SENSOR_SAR:
             case DIJUN_OHOS_SENSOR_SIGNIFICANT_MOTION:
             case DIJUN_OHOS_SENSOR_PEDOMETER_DETECTION:
-            case DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION:
             default: {
                 float val = 0.0f;
                 std::memcpy(&val, hev.payload, sizeof(val));
@@ -4272,6 +6148,135 @@ private:
               DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED, 156.9064f, 0.004788f, 0.19f, 2500000LL, 200000000LL, 4096U);
     }
 
+    static bool IsForkPreflightForcedEnv() noexcept
+    {
+        const char *env = ::getenv("DIJUN_SENSOR_FORCE_FORK_PREFLIGHT");
+        return env != nullptr && env[0] == '1';
+    }
+
+    static bool IsExitOnEmptySubHalEnabledEnv(bool default_val) noexcept
+    {
+        const char *env = ::getenv("DIJUN_SENSOR_EXIT_ON_EMPTY");
+        if (env != nullptr && env[0] != '\0') {
+            return env[0] != '0';
+        }
+        return default_val;
+    }
+
+    static int ResolvePreflightWaitMsEnv(uint32_t timeout_streak) noexcept
+    {
+        const char *env = ::getenv("DIJUN_SENSOR_PREFLIGHT_WAIT_MS");
+        if (env != nullptr && env[0] != '\0') {
+            long v = ::strtol(env, nullptr, 10);
+            if (v >= 100L && v <= 65000L) {
+                return static_cast<int>(v);
+            }
+        }
+        /* XRING xr_sensor_hal.so SensorsHal::initConnect enumerates ~30 sensor factories;
+         * 8..12 foldable/dual-screen channels time out at 1000ms each in getSensorInfo(),
+         * requiring ~8..14s normal startup. On Boot 1 cold-boot contention (calib_runner rc=124),
+         * allow extra headroom on timeout retries (37000ms > 35s child alarm) so SensorHub
+         * finishes enumerating cleanly instead of perpetually deferring with wst=0xe. */
+        return (timeout_streak > 0U) ? 37000 : 26000;
+    }
+
+    static unsigned ResolvePreflightChildAlarmSec(uint32_t timeout_streak) noexcept
+    {
+        const char *env_sec = ::getenv("DIJUN_SENSOR_PROBE_TIMEOUT_SEC");
+        if (env_sec != nullptr && env_sec[0] != '\0') {
+            long sv = ::strtol(env_sec, nullptr, 10);
+            if (sv >= 1L && sv <= 60L) {
+                return static_cast<unsigned>(sv);
+            }
+        }
+        return (timeout_streak > 0U) ? 35U : 25U;
+    }
+
+    bool PreflightSubHalViaExec() noexcept
+    {
+        const char *probe_exe = ::getenv("DIJUN_SENSOR_PROBE_EXE_PATH");
+        if (probe_exe == nullptr || probe_exe[0] == '\0') {
+            probe_exe = "/proc/self/exe";
+        }
+        if (::access(probe_exe, X_OK) != 0) {
+            probe_exe = "/vendor/bin/dijun_sensor_bridge";
+            if (::access(probe_exe, X_OK) != 0) {
+                return true; /* fallback to direct load if self-exe unreadable in synthetic sandbox */
+            }
+        }
+
+        const uint32_t tmo_streak = subhal_preflight_timeout_streak_.load(std::memory_order_relaxed);
+        const unsigned child_sec = ResolvePreflightChildAlarmSec(tmo_streak);
+        char child_sec_buf[16];
+        std::snprintf(child_sec_buf, sizeof(child_sec_buf), "%u", child_sec);
+
+        char *const pargv[] = {
+            const_cast<char *>("dijun_sensor_bridge"),
+            const_cast<char *>("--probe-subhal-only"),
+            const_cast<char *>("--subhal-path"),
+            const_cast<char *>(cfg_.subhal_path),
+            const_cast<char *>("--probe-timeout-sec"),
+            child_sec_buf,
+            nullptr
+        };
+
+        pid_t cpid = ::fork();
+        if (cpid < 0) {
+            BridgeDiagLog("subhal-preflight fork errno=%d", errno);
+            return false;
+        }
+        if (cpid == 0) {
+            /* Strictly async-signal-safe calls between fork() and execve() (TSan-clean) */
+            (void)::setpgid(0, 0);
+            ::execve(probe_exe, pargv, environ);
+            ::_exit(127);
+        }
+        (void)::setpgid(cpid, cpid);
+
+        int wst = 0;
+        bool reaped = false;
+        const int max_wait_ms = ResolvePreflightWaitMsEnv(tmo_streak);
+        const int max_ticks = (max_wait_ms + 14) / 15;
+        for (int tick = 0; tick < max_ticks; ++tick) {
+            if (IsStopping()) {
+                break;
+            }
+            pid_t w = ::waitpid(cpid, &wst, WNOHANG);
+            if (w == cpid) {
+                reaped = true;
+                break;
+            }
+            if (w < 0 && errno != EINTR) {
+                break;
+            }
+            struct timespec ts { 0, 15000000L };
+            (void)::nanosleep(&ts, nullptr);
+        }
+        if (!reaped) {
+            (void)::kill(-cpid, SIGKILL);
+            (void)::kill(cpid, SIGKILL);
+            while (::waitpid(cpid, &wst, 0) < 0 && errno == EINTR) {}
+        }
+        (void)::kill(-cpid, SIGKILL);
+
+        if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) {
+            subhal_preflight_timeout_streak_.store(0U, std::memory_order_relaxed);
+            return true;
+        }
+        const bool timed_out = (!IsStopping()) &&
+                               ((!reaped) || (WIFSIGNALED(wst) && WTERMSIG(wst) == SIGALRM));
+        if (timed_out) {
+            subhal_preflight_timeout_streak_.fetch_add(1U, std::memory_order_relaxed);
+        } else {
+            subhal_preflight_timeout_streak_.store(0U, std::memory_order_relaxed);
+        }
+        BridgeDiagLog("subhal-preflight defer wst=0x%x attempts=%u tmo_streak=%u wait_ms=%d child_sec=%u (parent clean)",
+                      wst, subhal_reprobe_attempts_.load(std::memory_order_relaxed),
+                      subhal_preflight_timeout_streak_.load(std::memory_order_relaxed),
+                      max_wait_ms, child_sec);
+        return false;
+    }
+
     bool TryLoadXringSubHal() noexcept
     {
         const bool is_default_hal = (std::strcmp(cfg_.subhal_path, kDefaultSubHalPath) == 0);
@@ -4286,6 +6291,17 @@ private:
             }
             ::close(rfd);
 #endif
+        }
+
+        /* W49C (FINDING-W49B-LIVE-01): xr_sensor_hal.so constructs a static singleton in
+         * sensorsHalGetSubHal_2_1() that queries SensorHub ONLY once inside its constructor.
+         * Probe in an isolated fork+exec child BEFORE dlopen(..., RTLD_NODELETE) in parent so
+         * an unready 0-sensor response dies with the child and never poisons parent memory! */
+        if (!in_probe_child_ && subhal_dl_ == nullptr &&
+            (is_default_hal || IsForkPreflightForcedEnv())) {
+            if (!PreflightSubHalViaExec()) {
+                return false;
+            }
         }
 
         void *dl = ::dlopen(cfg_.subhal_path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
@@ -4350,6 +6366,9 @@ private:
             als_aux_.fallback_enabled = IsAuxAlsFallbackEnabledEnv();
             als_aux_.prox_initialized = prev_prox_init;
             als_aux_.prox_near = prev_prox_near;
+            const uint32_t prev_flk_seq = flicker_.write_seq;
+            flicker_ = FlickerSubState{};
+            flicker_.write_seq = prev_flk_seq;
             fusion_.has_rotv = false;
             for (const auto &info : listed) {
                 const char *nm = str_arena.data() + reinterpret_cast<uintptr_t>(info.name.mBuffer);
@@ -4373,6 +6392,42 @@ private:
                                   info.maxRange, info.minDelay, nm);
                 } else if (info.type == kXrTypeCct) {
                     als_aux_.cct_handle = info.sensorHandle;
+                } else if (info.type == kXrTypeFlicker ||
+                           (ts != nullptr && std::strcmp(ts, "xiaomi.sensor.flicker") == 0)) {
+                    const bool new_wakeup = (info.flags & 1U) != 0U;
+                    const bool cur_wakeup = (flicker_.flicker_flags & 1U) != 0U;
+                    const bool should_take = (flicker_.flicker_handle < 0) || (cur_wakeup && !new_wakeup);
+                    if (should_take) {
+                        flicker_.flicker_handle = info.sensorHandle;
+                        flicker_.flicker_flags = info.flags;
+                        flicker_.flicker_min_delay_ns =
+                            (info.minDelay > 0) ? (static_cast<int64_t>(info.minDelay) * 1000LL) : kFlickerBatchDelayNs;
+                        flicker_.flicker_max_delay_ns =
+                            (info.maxDelay > 0) ? (static_cast<int64_t>(info.maxDelay) * 1000LL) : 1000000000LL;
+                    }
+                    BridgeDiagLog("flicker-subhal type=%d h=%d wakeup=%u picked_h=%d minDelay_us=%d name=%.40s",
+                                  info.type, info.sensorHandle, new_wakeup ? 1U : 0U,
+                                  flicker_.flicker_handle, info.minDelay, nm);
+                } else if (info.type == kXrTypeBackCct || info.type == kXrTypeBackCctStrm) {
+                    const bool new_wakeup = (info.flags & 1U) != 0U;
+                    const bool cur_wakeup = (flicker_.back_cct_flags & 1U) != 0U;
+                    const bool prefer_type = (flicker_.back_cct_type != kXrTypeBackCct &&
+                                              info.type == kXrTypeBackCct);
+                    const bool should_take = (flicker_.back_cct_handle < 0) ||
+                                             (cur_wakeup && !new_wakeup) ||
+                                             (cur_wakeup == new_wakeup && prefer_type);
+                    if (should_take) {
+                        flicker_.back_cct_handle = info.sensorHandle;
+                        flicker_.back_cct_type = info.type;
+                        flicker_.back_cct_flags = info.flags;
+                        flicker_.back_cct_min_delay_ns =
+                            (info.minDelay > 0) ? (static_cast<int64_t>(info.minDelay) * 1000LL) : kFlickerBatchDelayNs;
+                        flicker_.back_cct_max_delay_ns =
+                            (info.maxDelay > 0) ? (static_cast<int64_t>(info.maxDelay) * 1000LL) : 1000000000LL;
+                    }
+                    BridgeDiagLog("back-cct-subhal type=%d h=%d wakeup=%u picked_h=%d minDelay_us=%d name=%.40s",
+                                  info.type, info.sensorHandle, new_wakeup ? 1U : 0U,
+                                  flicker_.back_cct_handle, info.minDelay, nm);
                 }
 
                 int32_t ohos_id = MapAndroidTypeToOhosId(info.type, ts, nm);
@@ -4406,8 +6461,11 @@ private:
                         continue;
                     }
                     if (ohos_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
-                        /* For call proximity: prefer WAKE_UP handle so ear-away wakes screen reliably */
-                        if (cur_is_wakeup && !new_is_wakeup) {
+                        /* Prefer standard Android TYPE_PROXIMITY(8) WAKE_UP handle over custom handles */
+                        if (rt->android_type == 8 && info.type != 8) {
+                            continue;
+                        }
+                        if (rt->android_type == info.type && cur_is_wakeup && !new_is_wakeup) {
                             continue;
                         }
                     } else if (!cur_is_wakeup && new_is_wakeup) {
@@ -4486,60 +6544,363 @@ private:
             }
         }
 
-        BridgeDiagLog("subhal-ready total_listed=%zu mapped=%zu als_fallback=%d",
+        BridgeDiagLog("subhal-%s total_listed=%zu mapped=%zu als_fallback=%d",
+                      in_probe_child_ ? "preflight-child" : "ready",
                       listed.size(), mapped_count, als_aux_.fallback_enabled ? 1 : 0);
         if (mapped_count == 0U) {
             TeardownSubHal();
+            if (!in_probe_child_ && IsExitOnEmptySubHalEnabledEnv(is_default_hal)) {
+                BridgeDiagLog("subhal-empty-guard exiting after RTLD_NODELETE mapped=0 so supervisor respawns clean process");
+                g_sig_stop.store(true, std::memory_order_release);
+            }
             return false;
         }
         return true;
     }
 
-    bool MaybeBuildDerivedOrientationLocked(RuntimeSensor *ori, int32_t trigger_sid,
-                                            int64_t sample_ts, int64_t mono_now,
-                                            struct dijun_sensor_event_wire *out) noexcept
+    static constexpr int64_t kNativeFusionStallNs = 250000000LL; /* 250ms silent native -> real IMU Mahony takeover */
+    static constexpr int64_t kNativeFusionAliveNs = 500000000LL; /* 500ms recent native frame suppresses duplicate sw frame */
+
+    void UpdateMahonyFromAccelLocked(const float avec[3], int64_t sample_ts) noexcept
     {
-        if (ori == nullptr || !ori->enabled || ori->has_subhal || out == nullptr) {
+        if (!fusion_.mahony6_init) {
+            if (InitQuaternionFromAccelOnly(avec, fusion_.q6)) {
+                fusion_.mahony6_init = true;
+            }
+        }
+        if (!fusion_.mahony9_init) {
+            if (fusion_.has_mag) {
+                (void)InitQuaternionFromAccelMag(avec, fusion_.last_mag, fusion_.q9);
+                fusion_.mahony9_mag_aligned = true;
+            } else {
+                (void)InitQuaternionFromAccelOnly(avec, fusion_.q9);
+            }
+            fusion_.mahony9_init = true;
+        }
+        /* When Gyro is absent or slower than 150ms, still step tilt/compass attitude from Accel(+Mag) */
+        const bool gyro_fresh = fusion_.has_gyro && fusion_.mahony_last_ts_ns > 0LL &&
+                                (sample_ts - fusion_.mahony_last_ts_ns) < 150000000LL;
+        if (!gyro_fresh) {
+            const float zero_gyro[3] {0.0f, 0.0f, 0.0f};
+            StepMahonyFilter(fusion_.q6, fusion_.err_int6, zero_gyro, avec, nullptr, 0.02f, 4.0f, 0.0f, 0.0f);
+            if (fusion_.has_mag) {
+                StepMahonyFilter(fusion_.q9, fusion_.err_int9, zero_gyro, avec, fusion_.last_mag, 0.02f, 4.0f, 3.0f, 0.0f);
+                fusion_.mahony9_mag_aligned = true;
+            } else {
+                std::memcpy(fusion_.q9, fusion_.q6, sizeof(fusion_.q9));
+            }
+        }
+    }
+
+    void UpdateMahonyFromMagLocked(const float mvec[3]) noexcept
+    {
+        if (fusion_.has_acc && !fusion_.mahony9_mag_aligned) {
+            if (InitQuaternionFromAccelMag(fusion_.last_acc, mvec, fusion_.q9)) {
+                fusion_.mahony9_init = true;
+                fusion_.mahony9_mag_aligned = true;
+            }
+        }
+    }
+
+    void UpdateMahonyFromGyroLocked(const float gvec[3], int64_t sample_ts, int64_t mono_now) noexcept
+    {
+        if (!fusion_.has_acc) {
+            /* Strict Fail-Closed: do not integrate blind attitude before at least 1 real Accel frame */
+            fusion_.mahony_last_ts_ns = sample_ts;
+            return;
+        }
+        if (!fusion_.mahony6_init) {
+            (void)InitQuaternionFromAccelOnly(fusion_.last_acc, fusion_.q6);
+            fusion_.mahony6_init = true;
+        }
+        if (!fusion_.mahony9_init) {
+            if (fusion_.has_mag) {
+                (void)InitQuaternionFromAccelMag(fusion_.last_acc, fusion_.last_mag, fusion_.q9);
+                fusion_.mahony9_mag_aligned = true;
+            } else {
+                std::memcpy(fusion_.q9, fusion_.q6, sizeof(fusion_.q9));
+            }
+            fusion_.mahony9_init = true;
+        }
+        float dt_sec = 0.01f;
+        if (fusion_.mahony_last_ts_ns > 0LL && sample_ts > fusion_.mahony_last_ts_ns) {
+            dt_sec = static_cast<float>(sample_ts - fusion_.mahony_last_ts_ns) * 1e-9f;
+            if (dt_sec > 0.25f) {
+                dt_sec = 0.02f;
+            }
+        }
+        fusion_.mahony_last_ts_ns = sample_ts;
+        const bool acc_fresh = (mono_now - fusion_.last_acc_mono_ns) <= 500000000LL;
+        const bool mag_fresh = fusion_.has_mag && ((mono_now - fusion_.last_mag_mono_ns) <= 1000000000LL);
+        const float *acc_ptr = acc_fresh ? fusion_.last_acc : nullptr;
+        const float *mag_ptr = mag_fresh ? fusion_.last_mag : nullptr;
+        StepMahonyFilter(fusion_.q6, fusion_.err_int6, gvec, acc_ptr, nullptr, dt_sec, 2.2f, 0.0f, 0.02f);
+        StepMahonyFilter(fusion_.q9, fusion_.err_int9, gvec, acc_ptr, mag_ptr, dt_sec, 2.2f, 1.8f, 0.02f);
+    }
+
+    bool SensorNeedsSoftwareFusionLocked(const RuntimeSensor *s, int64_t last_native_mono_ns, int64_t mono_now) const noexcept
+    {
+        if (s == nullptr || !s->enabled) {
             return false;
         }
-        float deg[3] {};
-        bool have_deg = false;
-        if (trigger_sid == DIJUN_OHOS_SENSOR_ROTATION_VECTOR && fusion_.has_rotv) {
-            QuaternionToOrientationDeg(fusion_.last_quat, deg);
-            have_deg = true;
-        } else if (!fusion_.has_rotv &&
-                   (trigger_sid == DIJUN_OHOS_SENSOR_ACCELEROMETER ||
-                    trigger_sid == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD) &&
-                   fusion_.has_acc && fusion_.has_mag) {
-            have_deg = AccelMagToOrientationDeg(fusion_.last_acc, fusion_.last_mag, deg);
+        if (!s->has_subhal && !s->alias_uses_rotv) {
+            return true;
         }
-        if (!have_deg) {
+        if (last_native_mono_ns > 0LL && (mono_now - last_native_mono_ns) <= kNativeFusionAliveNs) {
             return false;
         }
-        if (ori->sampling_ns > 0LL && ori->last_client_emit_mono_ns > 0LL) {
-            const int64_t min_gap = (ori->sampling_ns * 85LL) / 100LL;
-            if ((mono_now - ori->last_client_emit_mono_ns) < min_gap) {
+        /* Native virtual fusion handle exists in catalog, check if stalled >= 250ms since enable */
+        if (s->next_due_mono_ns > 0LL && (mono_now - s->next_due_mono_ns) >= kNativeFusionStallNs) {
+            return true;
+        }
+        return false;
+    }
+
+    bool NeedsSoftwareImuTriggerLocked(int32_t trigger_sid, int64_t mono_now) noexcept
+    {
+        if (trigger_sid != DIJUN_OHOS_SENSOR_ROTATION_VECTOR &&
+            trigger_sid != DIJUN_OHOS_SENSOR_ACCELEROMETER &&
+            trigger_sid != DIJUN_OHOS_SENSOR_GYROSCOPE &&
+            trigger_sid != DIJUN_OHOS_SENSOR_MAGNETIC_FIELD) {
+            return false;
+        }
+        const RuntimeSensor *ori = FindSensorLocked(DIJUN_OHOS_SENSOR_ORIENTATION);
+        const RuntimeSensor *rv = FindSensorLocked(DIJUN_OHOS_SENSOR_ROTATION_VECTOR);
+        const RuntimeSensor *grv = FindSensorLocked(DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR);
+        const RuntimeSensor *gmrv = FindSensorLocked(DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR);
+        const RuntimeSensor *grav = FindSensorLocked(DIJUN_OHOS_SENSOR_GRAVITY);
+        const RuntimeSensor *lacc = FindSensorLocked(DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION);
+        const RuntimeSensor *gyr_u = FindSensorLocked(DIJUN_OHOS_SENSOR_GYROSCOPE_UNCALIBRATED);
+        const RuntimeSensor *mag_u = FindSensorLocked(DIJUN_OHOS_SENSOR_MAGNETIC_FIELD_UNCALIBRATED);
+        const RuntimeSensor *acc_u = FindSensorLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED);
+
+        if (ori != nullptr && ori->enabled && !ori->has_subhal) return true;
+        if (SensorNeedsSoftwareFusionLocked(rv, fusion_.last_native_rotv_mono_ns, mono_now)) return true;
+        if (SensorNeedsSoftwareFusionLocked(grv, fusion_.last_native_gamerotv_mono_ns, mono_now)) return true;
+        if (SensorNeedsSoftwareFusionLocked(gmrv, fusion_.last_native_rotv_mono_ns, mono_now)) return true;
+        if (SensorNeedsSoftwareFusionLocked(grav, fusion_.last_native_grav_mono_ns, mono_now)) return true;
+        if (SensorNeedsSoftwareFusionLocked(lacc, fusion_.last_native_linacc_mono_ns, mono_now)) return true;
+        if (trigger_sid == DIJUN_OHOS_SENSOR_GYROSCOPE && gyr_u != nullptr && gyr_u->enabled && !gyr_u->has_subhal) return true;
+        if (trigger_sid == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD && mag_u != nullptr && mag_u->enabled && !mag_u->has_subhal) return true;
+        if (trigger_sid == DIJUN_OHOS_SENSOR_ACCELEROMETER && acc_u != nullptr && acc_u->enabled && !acc_u->has_subhal) return true;
+        return false;
+    }
+
+    static bool RateGateAllowLocked(RuntimeSensor *s, int64_t mono_now) noexcept
+    {
+        if (s == nullptr || !s->enabled) {
+            return false;
+        }
+        if (s->sampling_ns > 0LL && s->last_client_emit_mono_ns > 0LL) {
+            const int64_t min_gap = (s->sampling_ns * 85LL) / 100LL;
+            if ((mono_now - s->last_client_emit_mono_ns) < min_gap) {
                 return false;
             }
         }
-        ori->last_client_emit_mono_ns = mono_now;
-        struct dijun_sensor_event_wire w {};
-        w.sensor_id = DIJUN_OHOS_SENSOR_ORIENTATION;
-        w.version = 1;
-        w.timestamp_ns = sample_ts;
-        w.option = fusion_.has_mag_accuracy ? fusion_.last_mag_accuracy : 3U;
-        w.mode = ori->mode;
-        w.values[0] = deg[0];
-        w.values[1] = deg[1];
-        w.values[2] = deg[2];
-        w.data_len = 3U * sizeof(float);
-        *out = w;
+        s->last_client_emit_mono_ns = mono_now;
         return true;
+    }
+
+    void AppendSoftwareDerivedEventsLocked(int32_t trigger_sid, int64_t sample_ts, int64_t mono_now,
+                                           std::vector<struct dijun_sensor_event_wire> *out_frames) noexcept
+    {
+        if (out_frames == nullptr) {
+            return;
+        }
+
+        /* 1. Uncalibrated fallback from real calibrated hardware + estimated bias when SubHAL omits 14/16/35 */
+        if (trigger_sid == DIJUN_OHOS_SENSOR_GYROSCOPE && fusion_.has_gyro) {
+            RuntimeSensor *gyr_u = FindSensorLocked(DIJUN_OHOS_SENSOR_GYROSCOPE_UNCALIBRATED);
+            if (gyr_u != nullptr && !gyr_u->has_subhal && RateGateAllowLocked(gyr_u, mono_now)) {
+                struct dijun_sensor_event_wire w {};
+                w.sensor_id = DIJUN_OHOS_SENSOR_GYROSCOPE_UNCALIBRATED;
+                w.version = 1;
+                w.timestamp_ns = sample_ts;
+                w.option = 3U;
+                w.mode = gyr_u->mode;
+                w.values[0] = fusion_.last_gyro[0] - fusion_.err_int9[0];
+                w.values[1] = fusion_.last_gyro[1] - fusion_.err_int9[1];
+                w.values[2] = fusion_.last_gyro[2] - fusion_.err_int9[2];
+                w.values[3] = -fusion_.err_int9[0];
+                w.values[4] = -fusion_.err_int9[1];
+                w.values[5] = -fusion_.err_int9[2];
+                w.data_len = 6U * sizeof(float);
+                LogSubHalSampleLocked(gyr_u, w);
+                out_frames->push_back(w);
+            }
+        } else if (trigger_sid == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD && fusion_.has_mag) {
+            RuntimeSensor *mag_u = FindSensorLocked(DIJUN_OHOS_SENSOR_MAGNETIC_FIELD_UNCALIBRATED);
+            if (mag_u != nullptr && !mag_u->has_subhal && RateGateAllowLocked(mag_u, mono_now)) {
+                struct dijun_sensor_event_wire w {};
+                w.sensor_id = DIJUN_OHOS_SENSOR_MAGNETIC_FIELD_UNCALIBRATED;
+                w.version = 1;
+                w.timestamp_ns = sample_ts;
+                w.option = fusion_.has_mag_accuracy ? fusion_.last_mag_accuracy : 3U;
+                w.mode = mag_u->mode;
+                w.values[0] = fusion_.last_mag[0];
+                w.values[1] = fusion_.last_mag[1];
+                w.values[2] = fusion_.last_mag[2];
+                w.values[3] = 0.0f;
+                w.values[4] = 0.0f;
+                w.values[5] = 0.0f;
+                w.data_len = 6U * sizeof(float);
+                LogSubHalSampleLocked(mag_u, w);
+                out_frames->push_back(w);
+            }
+        } else if (trigger_sid == DIJUN_OHOS_SENSOR_ACCELEROMETER && fusion_.has_acc) {
+            RuntimeSensor *acc_u = FindSensorLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED);
+            if (acc_u != nullptr && !acc_u->has_subhal && RateGateAllowLocked(acc_u, mono_now)) {
+                struct dijun_sensor_event_wire w {};
+                w.sensor_id = DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED;
+                w.version = 1;
+                w.timestamp_ns = sample_ts;
+                w.option = 3U;
+                w.mode = acc_u->mode;
+                w.values[0] = fusion_.last_acc[0];
+                w.values[1] = fusion_.last_acc[1];
+                w.values[2] = fusion_.last_acc[2];
+                w.values[3] = 0.0f;
+                w.values[4] = 0.0f;
+                w.values[5] = 0.0f;
+                w.data_len = 6U * sizeof(float);
+                LogSubHalSampleLocked(acc_u, w);
+                out_frames->push_back(w);
+            }
+        }
+
+        /* 2. Attitude / Gravity / LinearAccel require genuine hardware Accel (strict Fail-Closed otherwise) */
+        const bool is_imu_tick = (trigger_sid == DIJUN_OHOS_SENSOR_GYROSCOPE) ||
+                                 (!fusion_.has_gyro && (trigger_sid == DIJUN_OHOS_SENSOR_ACCELEROMETER ||
+                                                        trigger_sid == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD));
+
+        /* ORIENTATION(256): prefer native Rotv(259) when alive, else real Mahony9 / Accel+Mag */
+        RuntimeSensor *ori = FindSensorLocked(DIJUN_OHOS_SENSOR_ORIENTATION);
+        if (ori != nullptr && ori->enabled && !ori->has_subhal) {
+            const bool native_rotv_fresh =
+                fusion_.has_rotv && fusion_.last_native_rotv_mono_ns > 0LL &&
+                (mono_now - fusion_.last_native_rotv_mono_ns) <= kNativeFusionAliveNs;
+            float deg[3] {};
+            bool have_deg = false;
+            if (native_rotv_fresh && trigger_sid == DIJUN_OHOS_SENSOR_ROTATION_VECTOR) {
+                QuaternionToOrientationDeg(fusion_.last_quat, deg);
+                have_deg = true;
+            } else if (!native_rotv_fresh && is_imu_tick && fusion_.has_acc && fusion_.mahony9_init) {
+                if (fusion_.has_gyro || !fusion_.has_mag) {
+                    QuaternionToOrientationDeg(fusion_.q9, deg);
+                    have_deg = true;
+                } else {
+                    have_deg = AccelMagToOrientationDeg(fusion_.last_acc, fusion_.last_mag, deg);
+                }
+            }
+            if (have_deg && RateGateAllowLocked(ori, mono_now)) {
+                struct dijun_sensor_event_wire w {};
+                w.sensor_id = DIJUN_OHOS_SENSOR_ORIENTATION;
+                w.version = 1;
+                w.timestamp_ns = sample_ts;
+                w.option = fusion_.has_mag_accuracy ? fusion_.last_mag_accuracy : 3U;
+                w.mode = ori->mode;
+                w.values[0] = deg[0];
+                w.values[1] = deg[1];
+                w.values[2] = deg[2];
+                w.data_len = 3U * sizeof(float);
+                LogSubHalSampleLocked(ori, w);
+                out_frames->push_back(w);
+            }
+        }
+
+        if (!is_imu_tick || !fusion_.has_acc || !fusion_.mahony6_init) {
+            return;
+        }
+
+        /* ROTATION_VECTOR(259) & GEOMAGNETIC_ROTATION_VECTOR(277) via 9-DoF Mahony when native missing/stalled */
+        RuntimeSensor *rv = FindSensorLocked(DIJUN_OHOS_SENSOR_ROTATION_VECTOR);
+        if (fusion_.mahony9_init && SensorNeedsSoftwareFusionLocked(rv, fusion_.last_native_rotv_mono_ns, mono_now) &&
+            RateGateAllowLocked(rv, mono_now)) {
+            struct dijun_sensor_event_wire w {};
+            w.sensor_id = DIJUN_OHOS_SENSOR_ROTATION_VECTOR;
+            w.version = 1;
+            w.timestamp_ns = sample_ts;
+            w.option = fusion_.has_mag_accuracy ? fusion_.last_mag_accuracy : 3U;
+            w.mode = rv->mode;
+            std::memcpy(w.values, fusion_.q9, 4U * sizeof(float));
+            w.data_len = 4U * sizeof(float);
+            LogSubHalSampleLocked(rv, w);
+            out_frames->push_back(w);
+        }
+
+        RuntimeSensor *gmrv = FindSensorLocked(DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR);
+        if (fusion_.mahony9_init && SensorNeedsSoftwareFusionLocked(gmrv, fusion_.last_native_rotv_mono_ns, mono_now) &&
+            RateGateAllowLocked(gmrv, mono_now)) {
+            struct dijun_sensor_event_wire w {};
+            w.sensor_id = DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR;
+            w.version = 1;
+            w.timestamp_ns = sample_ts;
+            w.option = fusion_.has_mag_accuracy ? fusion_.last_mag_accuracy : 3U;
+            w.mode = gmrv->mode;
+            std::memcpy(w.values, fusion_.q9, 4U * sizeof(float));
+            w.data_len = 4U * sizeof(float);
+            LogSubHalSampleLocked(gmrv, w);
+            out_frames->push_back(w);
+        }
+
+        /* GAME_ROTATION_VECTOR(262) via 6-DoF magnetic-immune Mahony when native missing/stalled */
+        RuntimeSensor *grv = FindSensorLocked(DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR);
+        if (SensorNeedsSoftwareFusionLocked(grv, fusion_.last_native_gamerotv_mono_ns, mono_now) &&
+            RateGateAllowLocked(grv, mono_now)) {
+            struct dijun_sensor_event_wire w {};
+            w.sensor_id = DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR;
+            w.version = 1;
+            w.timestamp_ns = sample_ts;
+            w.option = 3U;
+            w.mode = grv->mode;
+            std::memcpy(w.values, fusion_.q6, 4U * sizeof(float));
+            w.data_len = 4U * sizeof(float);
+            LogSubHalSampleLocked(grv, w);
+            out_frames->push_back(w);
+        }
+
+        /* GRAVITY(257) & LINEAR_ACCELERATION(258) from 6-DoF q6 + real Accel */
+        float g_body[3] {};
+        QuaternionToGravityBody(fusion_.q6, g_body);
+
+        RuntimeSensor *grav = FindSensorLocked(DIJUN_OHOS_SENSOR_GRAVITY);
+        if (SensorNeedsSoftwareFusionLocked(grav, fusion_.last_native_grav_mono_ns, mono_now) &&
+            RateGateAllowLocked(grav, mono_now)) {
+            struct dijun_sensor_event_wire w {};
+            w.sensor_id = DIJUN_OHOS_SENSOR_GRAVITY;
+            w.version = 1;
+            w.timestamp_ns = sample_ts;
+            w.option = 3U;
+            w.mode = grav->mode;
+            w.values[0] = g_body[0];
+            w.values[1] = g_body[1];
+            w.values[2] = g_body[2];
+            w.data_len = 3U * sizeof(float);
+            LogSubHalSampleLocked(grav, w);
+            out_frames->push_back(w);
+        }
+
+        RuntimeSensor *lacc = FindSensorLocked(DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION);
+        if (SensorNeedsSoftwareFusionLocked(lacc, fusion_.last_native_linacc_mono_ns, mono_now) &&
+            RateGateAllowLocked(lacc, mono_now)) {
+            struct dijun_sensor_event_wire w {};
+            w.sensor_id = DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION;
+            w.version = 1;
+            w.timestamp_ns = sample_ts;
+            w.option = 3U;
+            w.mode = lacc->mode;
+            w.values[0] = fusion_.last_acc[0] - g_body[0];
+            w.values[1] = fusion_.last_acc[1] - g_body[1];
+            w.values[2] = fusion_.last_acc[2] - g_body[2];
+            w.data_len = 3U * sizeof(float);
+            LogSubHalSampleLocked(lacc, w);
+            out_frames->push_back(w);
+        }
     }
 
     void SyncDerivedOrientationDeps() noexcept
     {
-        if (active_backend_ != DIJUN_SENSOR_BACKEND_SUBHAL) {
+        if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
             return;
         }
         struct DepOp {
@@ -4551,45 +6912,161 @@ private:
         };
         std::vector<DepOp> ops;
         {
+            const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
             std::lock_guard<std::mutex> lk(mu_);
-            RuntimeSensor *ori = FindSensorLocked(DIJUN_OHOS_SENSOR_ORIENTATION);
-            const bool want = (ori != nullptr && ori->enabled && !ori->has_subhal);
-            const int64_t req_ns = (ori != nullptr && ori->sampling_ns > 0) ? ori->sampling_ns : 20000000LL;
+            int64_t min_req_ns = 20000000LL;
+            auto note_rate = [&](const RuntimeSensor *s) {
+                if (s != nullptr && s->enabled && s->sampling_ns > 0 && s->sampling_ns < min_req_ns) {
+                    min_req_ns = s->sampling_ns;
+                }
+            };
 
-            auto sync_one = [&](int32_t sid, bool want_dep, bool &internal_flag) {
+            RuntimeSensor *ori = FindSensorLocked(DIJUN_OHOS_SENSOR_ORIENTATION);
+            RuntimeSensor *rv = FindSensorLocked(DIJUN_OHOS_SENSOR_ROTATION_VECTOR);
+            RuntimeSensor *grv = FindSensorLocked(DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR);
+            RuntimeSensor *gmrv = FindSensorLocked(DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR);
+            RuntimeSensor *grav = FindSensorLocked(DIJUN_OHOS_SENSOR_GRAVITY);
+            RuntimeSensor *lacc = FindSensorLocked(DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION);
+            RuntimeSensor *gyr_u = FindSensorLocked(DIJUN_OHOS_SENSOR_GYROSCOPE_UNCALIBRATED);
+            RuntimeSensor *mag_u = FindSensorLocked(DIJUN_OHOS_SENSOR_MAGNETIC_FIELD_UNCALIBRATED);
+            RuntimeSensor *acc_u = FindSensorLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED);
+            RuntimeSensor *dev_orient = FindSensorLocked(DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION);
+
+            const bool want_ori = (ori != nullptr && ori->enabled && !ori->has_subhal);
+            const bool sw_rv = SensorNeedsSoftwareFusionLocked(rv, fusion_.last_native_rotv_mono_ns, mono_now);
+            const bool sw_grv = SensorNeedsSoftwareFusionLocked(grv, fusion_.last_native_gamerotv_mono_ns, mono_now);
+            const bool sw_gmrv = SensorNeedsSoftwareFusionLocked(gmrv, fusion_.last_native_rotv_mono_ns, mono_now);
+            const bool sw_grav = SensorNeedsSoftwareFusionLocked(grav, fusion_.last_native_grav_mono_ns, mono_now);
+            const bool sw_lacc = SensorNeedsSoftwareFusionLocked(lacc, fusion_.last_native_linacc_mono_ns, mono_now);
+            const bool sw_gyr_u = (gyr_u != nullptr && gyr_u->enabled && !gyr_u->has_subhal);
+            const bool sw_mag_u = (mag_u != nullptr && mag_u->enabled && !mag_u->has_subhal);
+            const bool sw_acc_u = (acc_u != nullptr && acc_u->enabled && !acc_u->has_subhal);
+            const bool want_do_companion = (dev_orient != nullptr && dev_orient->enabled);
+            const bool has_hw_grav = (grav != nullptr && grav->has_subhal && grav->subhal_handle >= 0);
+
+            if (want_ori) note_rate(ori);
+            if (sw_rv) note_rate(rv);
+            if (sw_grv) note_rate(grv);
+            if (sw_gmrv) note_rate(gmrv);
+            if (sw_grav) note_rate(grav);
+            if (sw_lacc) note_rate(lacc);
+            if (sw_gyr_u) note_rate(gyr_u);
+            if (sw_mag_u) note_rate(mag_u);
+            if (sw_acc_u) note_rate(acc_u);
+
+            const bool native_rotv_alive =
+                (rv != nullptr && rv->has_subhal) &&
+                !(fusion_.internal_rotv_active && fusion_.last_native_rotv_mono_ns == 0LL &&
+                  ori != nullptr && ori->next_due_mono_ns > 0LL &&
+                  (mono_now - ori->next_due_mono_ns) >= kNativeFusionStallNs);
+
+            const bool need_9dof = sw_rv || sw_gmrv || (want_ori && !native_rotv_alive);
+            const bool need_6dof = need_9dof || sw_grv || sw_grav || sw_lacc;
+
+            const bool want_rotv = want_ori && ori->derived_from_rotv && native_rotv_alive;
+            const bool want_grav = want_do_companion && has_hw_grav;
+            const bool want_do_acc_fallback = want_do_companion && !has_hw_grav;
+            const bool want_acc = need_6dof || sw_acc_u || want_do_acc_fallback;
+            const bool want_gyro = need_6dof || sw_gyr_u;
+            const bool want_mag = need_9dof || sw_mag_u || (want_ori && ori->derived_from_rotv);
+            const int64_t acc_override_ns =
+                (need_6dof || sw_acc_u)
+                    ? 0LL
+                    : (want_do_acc_fallback ? kDevOrientCompanionDelayNs : 0LL);
+
+            auto sync_one = [&](int32_t sid, bool want_dep, bool &internal_flag,
+                                int64_t override_delay_ns = 0LL) {
                 RuntimeSensor *dep = FindSensorLocked(sid);
                 if (dep == nullptr || !dep->has_subhal || dep->subhal_handle < 0) {
                     return;
                 }
-                if (want_dep && !internal_flag) {
-                    const bool was_needed = IsHandleStillNeededLocked(dep->subhal_handle);
-                    internal_flag = true;
+                auto clamp_dep_delay = [&](int64_t ns) noexcept -> int64_t {
                     int64_t min_d = dep->meta.min_delay_ns > 0 ? dep->meta.min_delay_ns : 5000000LL;
-                    int64_t b_ns = (dep->enabled && dep->sampling_ns > 0 && dep->sampling_ns < req_ns)
+                    int64_t out_ns = ns;
+                    if (out_ns < min_d) {
+                        out_ns = min_d;
+                    }
+                    if (dep->meta.max_delay_ns > 0 && dep->meta.max_delay_ns >= min_d &&
+                        out_ns > dep->meta.max_delay_ns) {
+                        out_ns = dep->meta.max_delay_ns;
+                    }
+                    return out_ns;
+                };
+                auto compute_delay = [&]() noexcept -> int64_t {
+                    int64_t target_ns = (override_delay_ns > 0LL) ? override_delay_ns : min_req_ns;
+                    int64_t b_ns = (dep->enabled && dep->sampling_ns > 0 && dep->sampling_ns < target_ns)
                                        ? dep->sampling_ns
-                                       : req_ns;
+                                       : target_ns;
                     if (sid == DIJUN_OHOS_SENSOR_ACCELEROMETER && backtap_.internal_accel_active &&
                         b_ns > kBackTapAccelDelayNs) {
                         b_ns = kBackTapAccelDelayNs;
+                    } else if (sid == DIJUN_OHOS_SENSOR_GYROSCOPE && backtap_.internal_gyro_active &&
+                               b_ns > kBackTapGyroDelayNs) {
+                        b_ns = kBackTapGyroDelayNs;
                     }
-                    if (b_ns < min_d) {
-                        b_ns = min_d;
+                    return clamp_dep_delay(b_ns);
+                };
+                const int64_t internal_req_ns =
+                    clamp_dep_delay((override_delay_ns > 0LL) ? override_delay_ns : min_req_ns);
+                if (want_dep && !internal_flag) {
+                    const bool was_needed = IsHandleStillNeededLocked(dep->subhal_handle);
+                    internal_flag = true;
+                    const int64_t b_ns = compute_delay();
+                    if (sid == DIJUN_OHOS_SENSOR_ACCELEROMETER) {
+                        fusion_.internal_acc_delay_ns = b_ns;
+                        fusion_.internal_acc_req_ns = internal_req_ns;
+                    } else if (sid == DIJUN_OHOS_SENSOR_GRAVITY) {
+                        fusion_.internal_grav_delay_ns = b_ns;
                     }
                     ops.push_back({dep->subhal_handle, b_ns, true, !was_needed, true});
+                } else if (want_dep && internal_flag &&
+                           (sid == DIJUN_OHOS_SENSOR_ACCELEROMETER ||
+                            sid == DIJUN_OHOS_SENSOR_GRAVITY)) {
+                    /* Upgrade/relax batch period across companion(200ms), fusion(20ms) and external clients. */
+                    const int64_t b_ns = compute_delay();
+                    if (sid == DIJUN_OHOS_SENSOR_ACCELEROMETER) {
+                        fusion_.internal_acc_req_ns = internal_req_ns;
+                        if (fusion_.internal_acc_delay_ns != b_ns) {
+                            fusion_.internal_acc_delay_ns = b_ns;
+                            ops.push_back({dep->subhal_handle, b_ns, true, false, true});
+                        }
+                    } else if (fusion_.internal_grav_delay_ns != b_ns) {
+                        fusion_.internal_grav_delay_ns = b_ns;
+                        ops.push_back({dep->subhal_handle, b_ns, true, false, true});
+                    }
                 } else if (!want_dep && internal_flag) {
+                    int64_t prev_delay = 0LL;
                     internal_flag = false;
+                    if (sid == DIJUN_OHOS_SENSOR_ACCELEROMETER) {
+                        prev_delay = fusion_.internal_acc_delay_ns;
+                        fusion_.internal_acc_delay_ns = 0LL;
+                        fusion_.internal_acc_req_ns = 0LL;
+                    } else if (sid == DIJUN_OHOS_SENSOR_GRAVITY) {
+                        prev_delay = fusion_.internal_grav_delay_ns;
+                        fusion_.internal_grav_delay_ns = 0LL;
+                    }
                     const bool still_needed = IsHandleStillNeededLocked(dep->subhal_handle);
                     if (!still_needed) {
                         ops.push_back({dep->subhal_handle, 0LL, false, true, false});
+                    } else if ((sid == DIJUN_OHOS_SENSOR_GRAVITY ||
+                                (sid == DIJUN_OHOS_SENSOR_ACCELEROMETER &&
+                                 !backtap_.internal_accel_active)) &&
+                               dep->enabled && dep->sampling_ns > 0LL &&
+                               prev_delay > 0LL && dep->sampling_ns > prev_delay) {
+                        const int64_t restore_ns = clamp_dep_delay(dep->sampling_ns);
+                        if (restore_ns != prev_delay) {
+                            ops.push_back({dep->subhal_handle, restore_ns, true, false, true});
+                        }
                     }
                 }
             };
 
-            const bool want_rotv = want && ori->derived_from_rotv;
-            const bool want_acc = want && (ori->derived_from_accmag || !ori->derived_from_rotv);
-            const bool want_mag = want && (ori->derived_from_rotv || ori->derived_from_accmag);
             sync_one(DIJUN_OHOS_SENSOR_ROTATION_VECTOR, want_rotv, fusion_.internal_rotv_active);
-            sync_one(DIJUN_OHOS_SENSOR_ACCELEROMETER, want_acc, fusion_.internal_acc_active);
+            sync_one(DIJUN_OHOS_SENSOR_GRAVITY, want_grav, fusion_.internal_grav_active,
+                     kDevOrientCompanionDelayNs);
+            sync_one(DIJUN_OHOS_SENSOR_ACCELEROMETER, want_acc, fusion_.internal_acc_active,
+                     acc_override_ns);
+            sync_one(DIJUN_OHOS_SENSOR_GYROSCOPE, want_gyro, fusion_.internal_gyro_active);
             sync_one(DIJUN_OHOS_SENSOR_MAGNETIC_FIELD, want_mag, fusion_.internal_mag_active);
         }
         for (const auto &op : ops) {
@@ -4611,20 +7088,68 @@ private:
                 return static_cast<int64_t>(v) * 1000000LL;
             }
         }
+        const uint32_t tmo = subhal_preflight_timeout_streak_.load(std::memory_order_relaxed);
+        if (tmo > 0U) {
+            /* Step back cleanly on repeated SIGALRM timeouts so Boot 1 SCP/SensorHub contention
+             * can settle without non-stop 25s preflight thrashing. */
+            static constexpr int64_t kTmoBackoffMs[5] = {2000LL, 4000LL, 8000LL, 15000LL, 30000LL};
+            size_t tidx = ((tmo - 1U) < 5U) ? static_cast<size_t>(tmo - 1U) : 4U;
+            return kTmoBackoffMs[tidx] * 1000000LL;
+        }
         static constexpr int64_t kBackoffMs[4] = {1000LL, 2000LL, 3000LL, 5000LL};
-        size_t idx = (subhal_reprobe_attempts_ < 4U) ? subhal_reprobe_attempts_ : 3U;
+        uint32_t att = subhal_reprobe_attempts_.load(std::memory_order_relaxed);
+        size_t idx = (att < 4U) ? att : 3U;
         return kBackoffMs[idx] * 1000000LL;
     }
 
     void ScheduleNextSubHalReprobe(int64_t mono_now) noexcept
     {
         if (cfg_.requested_backend == 1) {
-            subhal_reprobe_pending_ = false;
+            subhal_reprobe_pending_.store(false, std::memory_order_release);
             return;
         }
-        subhal_reprobe_pending_ = true;
-        next_subhal_reprobe_mono_ns_ = mono_now + ComputeSubHalReprobeDelayNs();
-        ++subhal_reprobe_attempts_;
+        subhal_reprobe_pending_.store(true, std::memory_order_release);
+        next_subhal_reprobe_mono_ns_.store(mono_now + ComputeSubHalReprobeDelayNs(), std::memory_order_release);
+        subhal_reprobe_attempts_.fetch_add(1U, std::memory_order_relaxed);
+    }
+
+    static void *SubHalLoaderEntry(void *arg) noexcept
+    {
+        static_cast<SensorBridgeServer *>(arg)->SubHalLoaderLoop();
+        return nullptr;
+    }
+
+    void SubHalLoaderLoop() noexcept
+    {
+        while (!IsStopping()) {
+            if (active_backend_.load(std::memory_order_acquire) == DIJUN_SENSOR_BACKEND_SUBHAL ||
+                cfg_.requested_backend == 1) {
+                return;
+            }
+            const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+            const int64_t due_ns = next_subhal_reprobe_mono_ns_.load(std::memory_order_acquire);
+            if (due_ns > mono_now) {
+                int64_t wait_ms = (due_ns - mono_now) / 1000000LL;
+                if (wait_ms < 10LL) wait_ms = 10LL;
+                if (wait_ms > 1000LL) wait_ms = 1000LL;
+                struct pollfd pfd { loader_wake_efd_, POLLIN, 0 };
+                int prc = ::poll(&pfd, 1U, static_cast<int>(wait_ms));
+                if (prc > 0 && (pfd.revents & POLLIN) != 0) {
+                    uint64_t v = 0U;
+                    (void)::read(loader_wake_efd_, &v, sizeof(v));
+                }
+                continue;
+            }
+            if (TryLoadXringSubHal()) {
+                ActivateMappedSubHalSubscriptions();
+                if (wake_efd_ >= 0) {
+                    uint64_t one = 1U;
+                    (void)::write(wake_efd_, &one, sizeof(one));
+                }
+                return;
+            }
+            ScheduleNextSubHalReprobe(NowNs(CLOCK_MONOTONIC));
+        }
     }
 
     void ActivateMappedSubHalSubscriptions() noexcept
@@ -4643,14 +7168,22 @@ private:
         std::vector<SubHalReplayOp> ops;
         std::vector<AuxReplayOp> aux_ops;
         {
-            std::lock_guard<std::mutex> ulk(uinput_mu_);
-            int ufd = EnsureBackTapUinput();
-            BridgeDiagLog("backtap-uinput-hotreg fd=%d real=%d", ufd, backtap_uinput_is_real_ ? 1 : 0);
+            bool bt_enabled = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                RefreshBackTapConfigLocked(NowNs(CLOCK_MONOTONIC));
+                bt_enabled = backtap_.action_enabled;
+            }
+            if (bt_enabled) {
+                std::lock_guard<std::mutex> ulk(uinput_mu_);
+                int ufd = EnsureBackTapUinput();
+                BridgeDiagLog("backtap-uinput-hotreg fd=%d real=%d", ufd, backtap_uinput_is_real_ ? 1 : 0);
+            }
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            active_backend_ = DIJUN_SENSOR_BACKEND_SUBHAL;
-            subhal_reprobe_pending_ = false;
+            active_backend_.store(DIJUN_SENSOR_BACKEND_SUBHAL, std::memory_order_release);
+            subhal_reprobe_pending_.store(false, std::memory_order_release);
             RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
             RuntimeSensor *col_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_COLOR);
             const bool want_aux = als_aux_.fallback_enabled &&
@@ -4723,20 +7256,22 @@ private:
             BridgeDiagLog("subhal-hot-replay-aux name=%s h=%d rc=%d", aop.label, aop.handle, arc);
         }
         SyncBackTapAccelKeepalive();
+        SyncFlickerSubscription();
         SyncDerivedOrientationDeps();
         WakeSim();
         BridgeDiagLog("subhal-hot-switch sim->subhal attempts=%u replayed=%zu aux=%zu",
-                      subhal_reprobe_attempts_, ops.size(), aux_ops.size());
+                      subhal_reprobe_attempts_.load(std::memory_order_relaxed), ops.size(), aux_ops.size());
     }
 
     void TryRecoverSubHalIfNeeded() noexcept
     {
-        if (!subhal_reprobe_pending_ || cfg_.requested_backend == 1 ||
-            active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL) {
+        if (!subhal_reprobe_pending_.load(std::memory_order_acquire) || cfg_.requested_backend == 1 ||
+            active_backend_.load(std::memory_order_acquire) == DIJUN_SENSOR_BACKEND_SUBHAL) {
             return;
         }
         const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
-        if (next_subhal_reprobe_mono_ns_ > 0LL && mono_now < next_subhal_reprobe_mono_ns_) {
+        const int64_t due_ns = next_subhal_reprobe_mono_ns_.load(std::memory_order_acquire);
+        if (due_ns > 0LL && mono_now < due_ns) {
             return;
         }
         if (TryLoadXringSubHal()) {
@@ -4760,14 +7295,18 @@ private:
                             (backtap_.internal_accel_active || fusion_.internal_acc_active);
                         const bool internal_gyr =
                             (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE) &&
-                            backtap_.internal_gyro_active;
+                            (backtap_.internal_gyro_active || fusion_.internal_gyro_active);
                         const bool internal_rotv =
                             (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_ROTATION_VECTOR) &&
                             fusion_.internal_rotv_active;
                         const bool internal_mag =
                             (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_MAGNETIC_FIELD) &&
                             fusion_.internal_mag_active;
-                        if (sensors_[i].enabled || internal_acc || internal_gyr || internal_rotv || internal_mag) {
+                        const bool internal_grav =
+                            (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY) &&
+                            fusion_.internal_grav_active;
+                        if (sensors_[i].enabled || internal_acc || internal_gyr ||
+                            internal_rotv || internal_mag || internal_grav) {
                             bool dup = false;
                             for (int32_t h : active_handles) {
                                 if (h == sensors_[i].subhal_handle) {
@@ -4787,12 +7326,26 @@ private:
                 backtap_.internal_gyro_batched = false;
                 fusion_.internal_rotv_active = false;
                 fusion_.internal_acc_active = false;
+                fusion_.internal_gyro_active = false;
                 fusion_.internal_mag_active = false;
+                fusion_.internal_grav_active = false;
+                fusion_.internal_acc_delay_ns = 0LL;
+                fusion_.internal_acc_req_ns = 0LL;
+                fusion_.internal_grav_delay_ns = 0LL;
+                ResetDevOrientDeadzoneLocked(true);
                 for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
                     if (als_aux_.channels[i].activated && als_aux_.channels[i].handle >= 0) {
                         active_handles.push_back(als_aux_.channels[i].handle);
                         als_aux_.channels[i].activated = false;
                     }
+                }
+                if (flicker_.flicker_activated && flicker_.flicker_handle >= 0) {
+                    active_handles.push_back(flicker_.flicker_handle);
+                    flicker_.flicker_activated = false;
+                }
+                if (flicker_.back_cct_activated && flicker_.back_cct_handle >= 0) {
+                    active_handles.push_back(flicker_.back_cct_handle);
+                    flicker_.back_cct_activated = false;
                 }
             }
             for (int32_t h : active_handles) {
@@ -4893,7 +7446,7 @@ private:
                     return true;
                 }
                 if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE &&
-                    backtap_.internal_gyro_active) {
+                    (backtap_.internal_gyro_active || fusion_.internal_gyro_active)) {
                     return true;
                 }
                 if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_ROTATION_VECTOR &&
@@ -4904,6 +7457,10 @@ private:
                     fusion_.internal_mag_active) {
                     return true;
                 }
+                if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY &&
+                    fusion_.internal_grav_active) {
+                    return true;
+                }
             }
         }
         return false;
@@ -4912,8 +7469,11 @@ private:
     void HandleClientIo(int fd, short revents) noexcept
     {
         if ((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 && (revents & POLLIN) == 0) {
-            std::lock_guard<std::mutex> lk(mu_);
-            RemoveClientLocked(fd);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                RemoveClientLocked(fd);
+            }
+            NotifySim();
             return;
         }
 
@@ -4923,13 +7483,19 @@ private:
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 return;
             }
-            std::lock_guard<std::mutex> lk(mu_);
-            RemoveClientLocked(fd);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                RemoveClientLocked(fd);
+            }
+            NotifySim();
             return;
         }
         if (static_cast<size_t>(n) < sizeof(struct dijun_sc_hdr24)) {
-            std::lock_guard<std::mutex> lk(mu_);
-            RemoveClientLocked(fd);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                RemoveClientLocked(fd);
+            }
+            NotifySim();
             return;
         }
 
@@ -4940,8 +7506,11 @@ private:
             hdr.version != DIJUN_SC_WIRE_VERSION ||
             hdr.subsys != DIJUN_SC_SUBSYS_SENSOR ||
             hdr.payload_len != plen) {
-            std::lock_guard<std::mutex> lk(mu_);
-            RemoveClientLocked(fd);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                RemoveClientLocked(fd);
+            }
+            NotifySim();
             return;
         }
 
@@ -4985,6 +7554,7 @@ private:
                 bool forward_subhal = false;
                 int32_t subhal_h = -1;
                 int64_t eff_ns = 0;
+                int64_t eff_report_ns = req.report_ns;
                 struct AuxBatchOp {
                     int32_t handle;
                     int64_t eff_ns;
@@ -4993,7 +7563,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     RuntimeSensor *s = FindSensorLocked(req.sensor_id);
-                    if (s == nullptr || req.sampling_ns < 0) {
+                    if (s == nullptr || req.sampling_ns < 0 || req.report_ns < 0) {
                         st = -EINVAL;
                     } else {
                         /* Clamp strictly to per-sensor min_delay_ns (fixing 1ms bug) */
@@ -5015,16 +7585,46 @@ private:
                             (s->has_subhal || s->alias_uses_rotv) && s->subhal_handle >= 0) {
                             forward_subhal = true;
                             subhal_h = s->subhal_handle;
-                            /* Do not let slow client SetBatch downgrade hardware Accel(200Hz)/Gyro(100Hz)
-                             * while back-tap keepalive is active! */
-                            if (req.sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER &&
-                                backtap_.internal_accel_active &&
-                                eff_ns > kBackTapAccelDelayNs) {
-                                eff_ns = (kBackTapAccelDelayNs >= min_ns) ? kBackTapAccelDelayNs : min_ns;
+                            /* Do not let slow client SetBatch downgrade hardware Accel/Gyro/Gravity
+                             * while back-tap keepalive or orientation companion/fusion is active! */
+                            if (req.sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER) {
+                                if (backtap_.internal_accel_active) {
+                                    if (eff_ns > kBackTapAccelDelayNs) {
+                                        eff_ns = (kBackTapAccelDelayNs >= min_ns) ? kBackTapAccelDelayNs : min_ns;
+                                    }
+                                    if (!s->enabled) {
+                                        eff_report_ns = kBackTapFifoReportLatencyNs;
+                                    } else if (eff_report_ns > kBackTapFifoReportLatencyNs) {
+                                        eff_report_ns = kBackTapFifoReportLatencyNs;
+                                    }
+                                }
+                                if (fusion_.internal_acc_active) {
+                                    int64_t req_cap = (fusion_.internal_acc_req_ns > 0LL)
+                                                          ? fusion_.internal_acc_req_ns
+                                                          : kDevOrientCompanionDelayNs;
+                                    if (eff_ns > req_cap) {
+                                        eff_ns = (req_cap >= min_ns) ? req_cap : min_ns;
+                                    }
+                                    fusion_.internal_acc_delay_ns = eff_ns;
+                                }
                             } else if (req.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE &&
-                                       backtap_.internal_gyro_active &&
-                                       eff_ns > kBackTapGyroDelayNs) {
-                                eff_ns = (kBackTapGyroDelayNs >= min_ns) ? kBackTapGyroDelayNs : min_ns;
+                                       backtap_.internal_gyro_active) {
+                                if (eff_ns > kBackTapGyroDelayNs) {
+                                    eff_ns = (kBackTapGyroDelayNs >= min_ns) ? kBackTapGyroDelayNs : min_ns;
+                                }
+                                if (!s->enabled) {
+                                    eff_report_ns = kBackTapFifoReportLatencyNs;
+                                } else if (eff_report_ns > kBackTapFifoReportLatencyNs) {
+                                    eff_report_ns = kBackTapFifoReportLatencyNs;
+                                }
+                            } else if (req.sensor_id == DIJUN_OHOS_SENSOR_GRAVITY &&
+                                       fusion_.internal_grav_active) {
+                                if (eff_ns > kDevOrientCompanionDelayNs) {
+                                    eff_ns = (kDevOrientCompanionDelayNs >= min_ns)
+                                                 ? kDevOrientCompanionDelayNs
+                                                 : min_ns;
+                                }
+                                fusion_.internal_grav_delay_ns = eff_ns;
                             }
                         }
                         if (req.sensor_id == DIJUN_OHOS_SENSOR_AMBIENT_LIGHT &&
@@ -5040,14 +7640,12 @@ private:
                     }
                 }
                 if (forward_subhal) {
-                    st = CallSubHalBatch(subhal_h, eff_ns, req.report_ns);
+                    st = CallSubHalBatch(subhal_h, eff_ns, eff_report_ns);
                 }
                 for (const auto &ab : aux_batches) {
                     (void)CallSubHalBatch(ab.handle, ab.eff_ns, req.report_ns);
                 }
-                if (req.sensor_id == DIJUN_OHOS_SENSOR_ORIENTATION) {
-                    SyncDerivedOrientationDeps();
-                }
+                SyncDerivedOrientationDeps();
                 WakeSim();
                 (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, st, nullptr, 0U);
                 break;
@@ -5063,6 +7661,8 @@ private:
                 bool forward_subhal = false;
                 bool subhal_en = false;
                 int32_t subhal_h = -1;
+                int64_t subhal_batch_ns = 20000000LL;
+                int64_t subhal_report_ns = 0LL;
                 bool want_en = (req.enable != 0);
                 struct AuxToggleOp {
                     size_t idx;
@@ -5096,6 +7696,8 @@ private:
                         }
                         if (has_subhal_ref) {
                             subhal_h = s->subhal_handle;
+                            subhal_batch_ns = (s->sampling_ns > 0) ? s->sampling_ns : 20000000LL;
+                            subhal_report_ns = s->report_ns;
                             const bool now_needed = IsHandleStillNeededLocked(subhal_h);
                             if (!was_needed && now_needed) {
                                 forward_subhal = true;
@@ -5105,20 +7707,55 @@ private:
                                 subhal_en = false;
                             }
                         }
-                        if (req.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY && want_en) {
-                            /* Immediately publish initial proximity state (0.0f=NEAR, 5.0f=FAR, 4B)
-                             * so .115 RunningLockMgr::ProximityController synchronizes without delay. */
-                            emit_initial_prox = true;
-                            init_prox_ev.sensor_id = DIJUN_OHOS_SENSOR_PROXIMITY;
-                            init_prox_ev.version = 1;
-                            init_prox_ev.timestamp_ns = NowNs(CLOCK_BOOTTIME);
-                            init_prox_ev.option = s->option;
-                            init_prox_ev.mode = s->mode;
-                            init_prox_ev.data_len = sizeof(float);
-                            init_prox_ev.values[0] = (als_aux_.prox_initialized && als_aux_.prox_near) ? 0.0f : 5.0f;
-                            BridgeDiagLog("prox-enable-init near=%d val=%.1f dataLen=%u",
-                                          (als_aux_.prox_initialized && als_aux_.prox_near) ? 1 : 0,
-                                          init_prox_ev.values[0], init_prox_ev.data_len);
+                        if (req.sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER && backtap_.internal_accel_active) {
+                            backtap_.internal_accel_batched = false;
+                        } else if (req.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE && backtap_.internal_gyro_active) {
+                            backtap_.internal_gyro_batched = false;
+                        } else if (req.sensor_id == DIJUN_OHOS_SENSOR_AMBIENT_LIGHT ||
+                                   req.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
+                            backtap_.screen_cache_mono_ns = 0LL;
+                        }
+                        if (req.sensor_id == DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION) {
+                            ResetDevOrientDeadzoneLocked(false);
+                        }
+                        if (req.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
+                            als_aux_.opt_prox_near = false;
+                            als_aux_.prox_had_clear = false;
+                            als_aux_.prox_near = als_aux_.hw_prox_near;
+                            if (want_en) {
+                                /* Immediately publish initial proximity state (0.0f=NEAR, 5.0f=FAR, 4B)
+                                 * so .115 RunningLockMgr::ProximityController synchronizes without delay. */
+                                emit_initial_prox = true;
+                                init_prox_ev.sensor_id = DIJUN_OHOS_SENSOR_PROXIMITY;
+                                init_prox_ev.version = 1;
+                                init_prox_ev.timestamp_ns = NowNs(CLOCK_BOOTTIME);
+                                init_prox_ev.option = s->option;
+                                init_prox_ev.mode = s->mode;
+                                init_prox_ev.data_len = sizeof(float);
+                                init_prox_ev.values[0] = (als_aux_.prox_initialized && als_aux_.prox_near) ? 0.0f : 5.0f;
+                                BridgeDiagLog("prox-enable-init near=%d val=%.1f dataLen=%u",
+                                              (als_aux_.prox_initialized && als_aux_.prox_near) ? 1 : 0,
+                                              init_prox_ev.values[0], init_prox_ev.data_len);
+                            }
+                            RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
+                            RuntimeSensor *col_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_COLOR);
+                            const bool any_aux_en = want_en ||
+                                                    (als_rt != nullptr && als_rt->enabled) ||
+                                                    (col_rt != nullptr && col_rt->enabled);
+                            if (active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL && als_aux_.fallback_enabled) {
+                                for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+                                    AlsAuxChannel &ch = als_aux_.channels[i];
+                                    if (ch.handle >= 0 && ch.activated != any_aux_en) {
+                                        aux_ops.push_back({
+                                            i, ch.label, ch.handle,
+                                            ClampAuxBatchNs(ch, 50000000LL), any_aux_en
+                                        });
+                                        if (!any_aux_en) {
+                                            ch.activated = false;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (req.sensor_id == DIJUN_OHOS_SENSOR_COLOR) {
                             const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
@@ -5153,7 +7790,10 @@ private:
                                 als_aux_.color_deferred_until_front = false;
                             }
                             RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
-                            const bool any_als_color_en = want_en || (als_rt != nullptr && als_rt->enabled);
+                            RuntimeSensor *prox_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_PROXIMITY);
+                            const bool any_als_color_en = want_en ||
+                                                          (als_rt != nullptr && als_rt->enabled) ||
+                                                          (prox_rt != nullptr && prox_rt->enabled);
                             if (active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL && als_aux_.fallback_enabled) {
                                 for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
                                     AlsAuxChannel &ch = als_aux_.channels[i];
@@ -5173,7 +7813,10 @@ private:
                             const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
                             const int64_t boot_now = NowNs(CLOCK_BOOTTIME);
                             RuntimeSensor *col_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_COLOR);
-                            const bool keep_aux_for_color = (!want_en && col_rt != nullptr && col_rt->enabled);
+                            RuntimeSensor *prox_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_PROXIMITY);
+                            const bool keep_aux_for_color =
+                                (!want_en && ((col_rt != nullptr && col_rt->enabled) ||
+                                              (prox_rt != nullptr && prox_rt->enabled)));
                             als_aux_.primary_has_sample = false;
                             als_aux_.primary_last_mono_ns = 0LL;
                             als_aux_.primary_last_lux = 0.0f;
@@ -5193,11 +7836,26 @@ private:
                             als_aux_.last_hev_ts_ns = 0LL;
                             als_aux_.smooth_pending = false;
                             als_aux_.last_src_ch = nullptr;
+                            als_aux_.aux_emit_count = 0ULL; /* Reset multi-lux buffer fill counter on every ALS re-enable! */
+                            als_aux_.sim_aux_exhausted = false;
                             als_aux_.aux_fused_logged = false;
                             als_aux_.front_boost_active = false;
                             als_aux_.front_occluded_active = false;
                             als_aux_.dual_als_active = false;
                             als_aux_.occl_latched = false;
+                            float live_aux_lux = -1.0f;
+                            for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+                                if (i != kAuxSlotBackLight && i != kAuxSlotBackLightStrm &&
+                                    als_aux_.channels[i].has_sample &&
+                                    als_aux_.channels[i].last_mono_ns > 0LL &&
+                                    (mono_now - als_aux_.channels[i].last_mono_ns) <= kAlsAuxFreshNs &&
+                                    als_aux_.channels[i].last_lux >= 0.0f) {
+                                    if (i == kAuxSlotLightStrm) {
+                                        live_aux_lux = CalibrateFrontUnderDisplayLux(als_aux_.channels[i].last_lux);
+                                        break;
+                                    }
+                                }
+                            }
                             if (!keep_aux_for_color) {
                                 for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
                                     als_aux_.channels[i].has_sample = false;
@@ -5207,10 +7865,15 @@ private:
                                 }
                             }
                             if (want_en) {
-                                /* Immediately publish cached front ALS(5) first frame (<20ms, zero 264ms timeout!)
+                                /* Immediately publish front ALS(5) first frame (<20ms, zero timeout!)
                                  * BEFORE any COLOR(14) event can reach DisplayPowerBrightness!
-                                 * Mark stale_bootstrap when off-duration or cache age exceeds stale threshold (>30s)
-                                 * so the first real hardware sample overrides at zero added delay. */
+                                 * Prefer fresh live front sample if available, else persistent front cache,
+                                 * else cold-start baseline overridden at zero delay by first hardware frame. */
+                                if (live_aux_lux >= 0.0f) {
+                                    als_aux_.persistent_front_valid = true;
+                                    als_aux_.persistent_front_lux = live_aux_lux;
+                                    als_aux_.persistent_front_mono_ns = mono_now;
+                                }
                                 const int64_t stale_ns = ResolveAlsStaleBootstrapNs();
                                 const bool cache_age_stale =
                                     !als_aux_.persistent_front_valid ||
@@ -5219,8 +7882,8 @@ private:
                                 const bool off_dur_stale =
                                     (als_aux_.als_disable_mono_ns > 0LL) &&
                                     ((mono_now - als_aux_.als_disable_mono_ns) >= stale_ns);
-                                als_aux_.bootstrap_awaiting_real_hw = true;
-                                als_aux_.stale_bootstrap = (cache_age_stale || off_dur_stale);
+                                als_aux_.bootstrap_awaiting_real_hw = (live_aux_lux < 0.0f);
+                                als_aux_.stale_bootstrap = (live_aux_lux < 0.0f) && (cache_age_stale || off_dur_stale);
                                 als_aux_.color_force_override = false;
 
                                 const float init_front_lux = als_aux_.persistent_front_valid
@@ -5291,6 +7954,9 @@ private:
                     }
                 }
                 if (forward_subhal) {
+                    if (subhal_en) {
+                        (void)CallSubHalBatch(subhal_h, subhal_batch_ns, subhal_report_ns);
+                    }
                     st = CallSubHalActivate(subhal_h, subhal_en);
                     if (st == 0 && subhal_en) {
                         (void)CallSubHalFlush(subhal_h);
@@ -5311,6 +7977,8 @@ private:
                     BridgeDiagLog("als-aux-activate name=%s h=%d en=%d rc=%d",
                                   op.label, op.handle, op.enable ? 1 : 0, arc);
                 }
+                SyncBackTapAccelKeepalive();
+                SyncFlickerSubscription();
                 SyncDerivedOrientationDeps();
                 WakeSim();
                 (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, st, nullptr, 0U);
@@ -5342,6 +8010,9 @@ private:
                     } else {
                         s->mode = req.mode;
                     }
+                }
+                if (st == 0) {
+                    NotifySim();
                 }
                 (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, st, nullptr, 0U);
                 break;
@@ -5402,6 +8073,7 @@ private:
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         als_aux_.prox_initialized = true;
+                        als_aux_.hw_prox_near = is_near;
                         als_aux_.prox_near = is_near;
                         als_aux_.prox_last_change_mono_ns = NowNs(CLOCK_MONOTONIC);
                     }
@@ -5418,12 +8090,21 @@ private:
         }
     }
 
+    void NotifySimLocked() noexcept
+    {
+        sim_cv_.NotifyAll();
+    }
+
+    void NotifySim() noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sim_cv_.NotifyAll();
+    }
+
     void WakeSim() noexcept
     {
-        if (wake_efd_ >= 0) {
-            uint64_t one = 1U;
-            (void)::write(wake_efd_, &one, sizeof(one));
-        }
+        WakeMainLoop();
+        NotifySim();
     }
 
     void BroadcastEvent(const struct dijun_sensor_event_wire &ev) noexcept
@@ -5571,7 +8252,7 @@ private:
                 break;
             }
             case DIJUN_OHOS_SENSOR_PROXIMITY: {
-                ev.values[0] = 5.0f;
+                ev.values[0] = (als_aux_.prox_initialized && als_aux_.prox_near) ? 0.0f : 5.0f;
                 ev.data_len = sizeof(float);
                 break;
             }
@@ -5603,53 +8284,177 @@ private:
         return nullptr;
     }
 
+    bool HasAnyFreshAlsOpticalSampleLocked(int64_t mono_now) const noexcept
+    {
+        if (als_aux_.primary_has_sample && als_aux_.primary_last_mono_ns > 0LL &&
+            (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
+            (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs) {
+            return true;
+        }
+        for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+            const AlsAuxChannel &ch = als_aux_.channels[i];
+            if (ch.has_sample && ch.last_mono_ns > 0LL &&
+                (mono_now - ch.last_mono_ns) >= 0LL &&
+                (mono_now - ch.last_mono_ns) <= kAlsAuxFreshNs) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool SimHasActiveSynthWorkLocked(int64_t mono_now, bool *out_is_sim_mode,
+                                     int64_t *out_wait_ns = nullptr) const noexcept
+    {
+        if (out_wait_ns != nullptr) {
+            *out_wait_ns = 100000000LL;
+        }
+        bool has_sub = false;
+        for (const auto &c : clients_) {
+            if (c.subscribed) {
+                has_sub = true;
+                break;
+            }
+        }
+        if (!has_sub) {
+            if (out_is_sim_mode != nullptr) *out_is_sim_mode = false;
+            return false;
+        }
+        const uint32_t backend = active_backend_.load(std::memory_order_acquire);
+        if (backend == DIJUN_SENSOR_BACKEND_SIM && cfg_.requested_backend == 1) {
+            if (out_is_sim_mode != nullptr) *out_is_sim_mode = true;
+            for (size_t i = 0U; i < kSensorCount; ++i) {
+                const RuntimeSensor &s = sensors_[i];
+                if (!s.enabled) {
+                    continue;
+                }
+                if (s.meta.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY &&
+                    s.mode == DIJUN_SENSOR_MODE_ON_CHANGE && s.emitted_count > 0ULL) {
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+        if (backend == DIJUN_SENSOR_BACKEND_SUBHAL) {
+            if (out_is_sim_mode != nullptr) *out_is_sim_mode = false;
+            const RuntimeSensor *als = nullptr;
+            const RuntimeSensor *col = nullptr;
+            for (size_t i = 0U; i < kSensorCount; ++i) {
+                if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_AMBIENT_LIGHT) {
+                    als = &sensors_[i];
+                } else if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_COLOR) {
+                    col = &sensors_[i];
+                }
+            }
+            bool need_work = false;
+            int64_t wait_ns = 500000000LL;
+            if (als != nullptr && als->enabled && als_aux_.fallback_enabled) {
+                if (als_aux_.smooth_pending) {
+                    need_work = true;
+                    if (40000000LL < wait_ns) wait_ns = 40000000LL;
+                } else if (HasAnyFreshAlsOpticalSampleLocked(mono_now) && !als_aux_.sim_aux_exhausted &&
+                           (!als_aux_.has_emitted || als_aux_.aux_emit_count < 2U)) {
+                    need_work = true;
+                    if (als_aux_.has_emitted) {
+                        int64_t rem = kAlsHeartbeatNs - (mono_now - als_aux_.last_emit_mono_ns);
+                        int64_t w = (rem > 10000000LL) ? rem : 40000000LL;
+                        if (w < wait_ns) wait_ns = w;
+                    } else if (40000000LL < wait_ns) {
+                        wait_ns = 40000000LL;
+                    }
+                }
+            }
+            if (col != nullptr && col->enabled) {
+                if (CanEmitColorLocked(mono_now)) {
+                    if (als_aux_.last_color_emit_mono_ns <= 0LL ||
+                        als_aux_.color_deferred_until_front ||
+                        als_aux_.color_force_override) {
+                        need_work = true;
+                        if (40000000LL < wait_ns) wait_ns = 40000000LL;
+                    }
+                } else if (!als_aux_.front_emitted_in_session &&
+                           !(als != nullptr && als->enabled) &&
+                           als_aux_.color_enable_mono_ns > 0LL) {
+                    int64_t rem = kAlsColorStandaloneWaitNs - (mono_now - als_aux_.color_enable_mono_ns);
+                    int64_t w = (rem > 5000000LL) ? rem : 5000000LL;
+                    need_work = true;
+                    if (w < wait_ns) wait_ns = w;
+                }
+            }
+            if (out_wait_ns != nullptr) {
+                *out_wait_ns = wait_ns;
+            }
+            return need_work;
+        }
+        if (out_is_sim_mode != nullptr) *out_is_sim_mode = false;
+        return false;
+    }
+
     void SimLoop() noexcept
     {
         std::vector<struct dijun_sensor_event_wire> due_events;
         due_events.reserve(kSensorCount);
 
-        while (!g_sig_stop.load(std::memory_order_acquire)) {
+        while (!IsStopping()) {
             due_events.clear();
-            int64_t sleep_ns = 50000000LL; /* 50 ms idle poll */
+            int64_t sleep_ns = 50000000LL;
+            bool should_timed_wait = false;
 
             {
+                std::lock_guard<std::mutex> lk(mu_);
+                bool is_sim_mode = false;
+                while (!IsStopping() &&
+                       !SimHasActiveSynthWorkLocked(NowNs(CLOCK_MONOTONIC), &is_sim_mode)) {
+                    sim_idle_waits_.fetch_add(1ULL, std::memory_order_relaxed);
+                    sim_cv_.Wait(mu_);
+                }
+                if (IsStopping()) {
+                    break;
+                }
+                sim_loop_iters_.fetch_add(1ULL, std::memory_order_relaxed);
+
                 const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
                 const int64_t boot_now = NowNs(CLOCK_BOOTTIME);
-                std::lock_guard<std::mutex> lk(mu_);
-                bool has_sub = false;
-                for (const auto &c : clients_) {
-                    if (c.subscribed) {
-                        has_sub = true;
-                        break;
-                    }
-                }
-                if (has_sub) {
-                    if (active_backend_ == DIJUN_SENSOR_BACKEND_SIM && cfg_.requested_backend == 1) {
-                        for (size_t i = 0U; i < kSensorCount; ++i) {
-                            RuntimeSensor &s = sensors_[i];
-                            if (!s.enabled) {
-                                continue;
-                            }
-                            int64_t period = s.sampling_ns > 0 ? s.sampling_ns : 20000000LL;
-                            if (s.next_due_mono_ns <= 0 || mono_now >= s.next_due_mono_ns) {
-                                due_events.push_back(BuildSynthSampleLocked(s, boot_now));
-                                s.next_due_mono_ns = mono_now + period;
-                            }
-                            int64_t rem = s.next_due_mono_ns - mono_now;
-                            if (rem < sleep_ns) {
-                                sleep_ns = rem > 500000LL ? rem : 500000LL;
-                            }
+                if (is_sim_mode) {
+                    for (size_t i = 0U; i < kSensorCount; ++i) {
+                        RuntimeSensor &s = sensors_[i];
+                        if (!s.enabled) {
+                            continue;
                         }
-                    } else if (active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL) {
-                        struct dijun_sensor_event_wire fused_w {};
-                        if (MaybeBuildAuxFusedAlsLocked(0LL, boot_now, mono_now, &fused_w)) {
-                            due_events.push_back(fused_w);
+                        if (s.meta.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY &&
+                            s.mode == DIJUN_SENSOR_MODE_ON_CHANGE && s.emitted_count > 0ULL) {
+                            continue;
                         }
-                        struct dijun_sensor_event_wire color_w {};
-                        if (MaybeBuildCompanionColorLocked(0LL, boot_now, mono_now, &color_w)) {
-                            due_events.push_back(color_w);
+                        int64_t period = s.sampling_ns > 0 ? s.sampling_ns : 20000000LL;
+                        if (s.next_due_mono_ns <= 0 || mono_now >= s.next_due_mono_ns) {
+                            due_events.push_back(BuildSynthSampleLocked(s, boot_now));
+                            s.next_due_mono_ns = mono_now + period;
+                        }
+                        int64_t rem = s.next_due_mono_ns - mono_now;
+                        if (rem < sleep_ns) {
+                            sleep_ns = rem > 500000LL ? rem : 500000LL;
                         }
                     }
+                    should_timed_wait = SimHasActiveSynthWorkLocked(mono_now, &is_sim_mode);
+                } else if (active_backend_.load(std::memory_order_acquire) == DIJUN_SENSOR_BACKEND_SUBHAL) {
+                    struct dijun_sensor_event_wire fused_w {};
+                    const bool emitted_als = MaybeBuildAuxFusedAlsLocked(0LL, boot_now, mono_now, &fused_w);
+                    if (emitted_als) {
+                        due_events.push_back(fused_w);
+                    } else if (!als_aux_.smooth_pending &&
+                               (!als_aux_.has_emitted ||
+                                (mono_now - als_aux_.last_emit_mono_ns) >= kAlsHeartbeatNs)) {
+                        /* Optical data absent/unemittable/stale: sleep indefinitely on CV
+                         * until HandleSubHalEvents() receives a fresh optical sample (zero spin!). */
+                        als_aux_.sim_aux_exhausted = true;
+                    }
+                    struct dijun_sensor_event_wire color_w {};
+                    if (MaybeBuildCompanionColorLocked(0LL, boot_now, mono_now, &color_w)) {
+                        due_events.push_back(color_w);
+                    }
+                    int64_t next_wait_ns = 100000000LL;
+                    should_timed_wait = SimHasActiveSynthWorkLocked(mono_now, &is_sim_mode, &next_wait_ns);
+                    sleep_ns = next_wait_ns;
                 }
             }
 
@@ -5657,28 +8462,41 @@ private:
                 BroadcastEvent(ev);
             }
 
-            struct timespec req_ts {};
-            req_ts.tv_sec = static_cast<time_t>(sleep_ns / 1000000000LL);
-            req_ts.tv_nsec = static_cast<long>(sleep_ns % 1000000000LL);
-            (void)::nanosleep(&req_ts, nullptr);
+            if (should_timed_wait && !IsStopping()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                bool dummy = false;
+                if (!IsStopping() && SimHasActiveSynthWorkLocked(NowNs(CLOCK_MONOTONIC), &dummy)) {
+                    sim_cv_.WaitForNs(mu_, sleep_ns);
+                }
+            }
         }
     }
 
     BridgeConfig cfg_;
     std::mutex mu_;
+    MonotonicCondVar sim_cv_;
+    std::atomic<bool> stop_requested_ {false};
+    std::atomic<uint64_t> sim_loop_iters_ {0ULL};
+    std::atomic<uint64_t> sim_idle_waits_ {0ULL};
     std::mutex uinput_mu_;
+    std::mutex subhal_call_mu_;
     int listen_fd_;
     int wake_efd_;
+    int loader_wake_efd_ = -1;
     int backtap_uinput_fd_ = -1;
     bool backtap_uinput_is_real_ = false;
     void *subhal_dl_;
     void *subhal_fn_;
     void *subhal_iface_;
     BridgeCallbackObject *cb_obj_;
-    uint32_t active_backend_;
-    bool subhal_reprobe_pending_ = false;
-    uint32_t subhal_reprobe_attempts_ = 0U;
-    int64_t next_subhal_reprobe_mono_ns_ = 0LL;
+    std::atomic<uint32_t> active_backend_;
+    bool in_probe_child_ = false;
+    std::atomic<bool> subhal_reprobe_pending_ {false};
+    std::atomic<uint32_t> subhal_reprobe_attempts_ {0U};
+    std::atomic<uint32_t> subhal_preflight_timeout_streak_ {0U};
+    std::atomic<int64_t> next_subhal_reprobe_mono_ns_ {0LL};
+    pthread_t loader_tid_ {};
+    bool loader_running_ = false;
     pthread_t sim_tid_ {};
     bool sim_running_;
     uint32_t event_seq_ = 0U;
@@ -5686,6 +8504,363 @@ private:
     BackTapState backtap_ {};
     OrientationFusionState fusion_ {};
     PedometerBaselineState pedometer_ {};
+    FlickerSubState flicker_ {};
+    /* DEVICE_ORIENTATION(279) Schmitt-trigger flat deadzone & sensor_rotation.conf state */
+    float last_grav_z_ = 0.0f;
+    float last_grav_norm_ = 0.0f;
+    int64_t last_grav_mono_ns_ = 0LL;
+    int64_t last_grav_from_native_mono_ns_ = 0LL;
+    int64_t flat_enter_since_mono_ns_ = 0LL;
+    int64_t flat_upright_since_mono_ns_ = 0LL;
+    bool flat_latched_ = false;
+    bool has_valid_dev_orient_ = false;
+    float last_valid_dev_orient_ = 0.0f;
+    int32_t last_valid_dev_orient_code_ = 0;
+    bool has_suppressed_dev_orient_ = false;
+    float suppressed_dev_orient_val_ = 0.0f;
+    int32_t suppressed_dev_orient_code_ = 0;
+    bool flat_exit_pending_valid_ = false;
+    float flat_exit_pending_val_ = 0.0f;
+    int32_t flat_exit_pending_code_ = 0;
+    int64_t flat_exit_pending_since_mono_ns_ = 0LL;
+    bool has_held_grav_ = false;
+    float held_grav_[3] {0.0f, 0.0f, 0.0f};
+    bool flat_grav_hold_enabled_ = false;
+    int64_t rot_conf_poll_mono_ns_ = 0LL;
+    ino_t rot_conf_ino_ = 0;
+    off_t rot_conf_size_ = -1;
+    time_t rot_conf_mtime_sec_ = 0;
+    long rot_conf_mtime_nsec_ = 0;
+    uint64_t dev_orient_suppressed_cnt_ = 0ULL;
+
+    /* MOD11-W5: Event-driven screen-on-only landscape dual-speaker L/R rotation producer -> audio.v1 */
+    static int AudioV1Rpc(int fd, uint32_t *seq_io, uint16_t opcode,
+                          const void *req_pl, uint32_t req_len,
+                          void *resp_pl, size_t resp_cap) noexcept
+    {
+        AudioScHdr24 hdr {};
+        hdr.magic = 0x444A5343u; /* "DJSC" */
+        hdr.version = 1u;
+        hdr.subsys = 4u;         /* DIJUN_SUBSYS_AUDIO */
+        hdr.msg_type = 1u;       /* DIJUN_MSG_REQ */
+        hdr.opcode = opcode;
+        hdr.fd_count = 0u;
+        hdr.req_id = ++(*seq_io);
+        hdr.payload_len = req_len;
+        hdr.status = 0;
+
+        struct iovec iov[2] {};
+        iov[0].iov_base = &hdr;
+        iov[0].iov_len = sizeof(hdr);
+        size_t cnt = 1u;
+        if (req_pl && req_len > 0u) {
+            iov[1].iov_base = const_cast<void *>(req_pl);
+            iov[1].iov_len = req_len;
+            cnt = 2u;
+        }
+        struct msghdr msg {};
+        msg.msg_iov = iov;
+        msg.msg_iovlen = cnt;
+        ssize_t w = -1;
+        do {
+            w = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        } while (w < 0 && errno == EINTR);
+        if (w != static_cast<ssize_t>(sizeof(hdr) + req_len)) {
+            return -EIO;
+        }
+        struct pollfd pfd { fd, POLLIN, 0 };
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1, 300);
+        } while (prc < 0 && errno == EINTR);
+        if (prc <= 0) {
+            return -ETIMEDOUT;
+        }
+        uint8_t rx[256] {};
+        ssize_t r = -1;
+        do {
+            r = ::recv(fd, rx, sizeof(rx), 0);
+        } while (r < 0 && errno == EINTR);
+        if (r < static_cast<ssize_t>(sizeof(AudioScHdr24))) {
+            return -EPROTO;
+        }
+        AudioScHdr24 rh {};
+        std::memcpy(&rh, rx, sizeof(rh));
+        if (rh.magic != 0x444A5343u || rh.status != 0) {
+            return (rh.status != 0) ? rh.status : -EPROTO;
+        }
+        if (resp_pl && resp_cap > 0u) {
+            size_t avail = static_cast<size_t>(r) - sizeof(AudioScHdr24);
+            size_t cpy = (rh.payload_len < avail) ? rh.payload_len : avail;
+            if (cpy > resp_cap) cpy = resp_cap;
+            if (cpy > 0u) std::memcpy(resp_pl, rx + sizeof(AudioScHdr24), cpy);
+        }
+        return 0;
+    }
+
+    static bool PushAudioRotationSync(const char *sock_path, uint32_t deg) noexcept
+    {
+        if (!sock_path || !sock_path[0]) return false;
+        int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        if (::strlen(sock_path) >= sizeof(addr.sun_path)) {
+            ::close(fd);
+            return false;
+        }
+        std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+        if (::connect(fd, reinterpret_cast<const struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return false;
+        }
+        uint32_t seq = 0u;
+        AudioProfileCfg64 prof {};
+        /* Strict read-modify-write: abort if GET_AUDIO_PROFILE fails so user profile is never clobbered */
+        int grc = AudioV1Rpc(fd, &seq, 0x0041u /* GET_AUDIO_PROFILE */, nullptr, 0u, &prof, sizeof(prof));
+        if (grc != 0) {
+            ::close(fd);
+            return false;
+        }
+        prof.rotation_deg = deg;
+        int rc = AudioV1Rpc(fd, &seq, 0x0040u /* SET_AUDIO_PROFILE */, &prof, sizeof(prof), nullptr, 0u);
+        ::close(fd);
+        return (rc == 0);
+    }
+
+    static void *AudioRotationWorkerEntry(void *arg) noexcept
+    {
+        auto *self = static_cast<SensorBridgeServer *>(arg);
+        self->AudioRotationWorkerLoop();
+        return nullptr;
+    }
+
+    static constexpr int64_t kAudioRotRetryCooldownNs = 500000000LL; /* 500ms retry cooldown on boot/IPC failure */
+
+    void AudioRotationWorkerLoop() noexcept
+    {
+        for (;;) {
+            uint32_t target_deg = 0u;
+            int64_t req_mono_ns = 0LL;
+            char sock_copy[128] {};
+            (void)::pthread_mutex_lock(&audio_rot_mu_);
+            /* Pure event-driven pthread_cond_wait: ZERO polling, ZERO wakeups when idle/screen-off! */
+            while (!audio_rot_stop_ && !audio_rot_pending_) {
+                (void)::pthread_cond_wait(&audio_rot_cv_, &audio_rot_mu_);
+            }
+            if (audio_rot_stop_) {
+                (void)::pthread_mutex_unlock(&audio_rot_mu_);
+                break;
+            }
+            target_deg = static_cast<uint32_t>(audio_rot_pending_deg_);
+            req_mono_ns = audio_rot_pending_mono_ns_;
+            audio_rot_pending_ = false;
+            audio_rot_in_flight_ = true;
+            audio_rot_in_flight_deg_ = static_cast<int32_t>(target_deg);
+            std::snprintf(sock_copy, sizeof(sock_copy), "%s",
+                          audio_rot_pending_sock_[0] ? audio_rot_pending_sock_ : kDefaultAudioSockPath);
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+
+            bool ok = PushAudioRotationSync(sock_copy, target_deg);
+
+            (void)::pthread_mutex_lock(&audio_rot_mu_);
+            audio_rot_in_flight_ = false;
+            audio_rot_dispatch_cnt_++;
+            if (ok) {
+                audio_rot_ack_cnt_++;
+                audio_rot_last_ack_deg_ = static_cast<int32_t>(target_deg);
+                audio_rot_last_fail_deg_ = -1;
+            } else {
+                audio_rot_last_fail_deg_ = static_cast<int32_t>(target_deg);
+                audio_rot_last_fail_mono_ns_ = req_mono_ns;
+            }
+            (void)::pthread_cond_broadcast(&audio_rot_cv_);
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+        }
+    }
+
+    void EnsureAudioRotationWorkerStartedLocked() noexcept
+    {
+        if (audio_rot_running_ || audio_rot_stop_) return;
+        if (::pthread_create(&audio_rot_tid_, nullptr, AudioRotationWorkerEntry, this) == 0) {
+            audio_rot_running_ = true;
+        }
+    }
+
+    void StopAudioRotationWorker() noexcept
+    {
+        bool need_join = false;
+        (void)::pthread_mutex_lock(&audio_rot_mu_);
+        audio_rot_stop_ = true;
+        need_join = audio_rot_running_;
+        (void)::pthread_cond_broadcast(&audio_rot_cv_);
+        (void)::pthread_mutex_unlock(&audio_rot_mu_);
+        if (need_join) {
+            (void)::pthread_join(audio_rot_tid_, nullptr);
+            (void)::pthread_mutex_lock(&audio_rot_mu_);
+            audio_rot_running_ = false;
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+        }
+    }
+
+    void MaybeNotifyAudioRotationLocked(int32_t deg, int64_t mono_now) noexcept
+    {
+        if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return;
+        /* #129 hard power invariant: ZERO events, ZERO cond_signal, ZERO IPC when screen is OFF! */
+        if (!IsScreenOnCachedLocked(mono_now)) {
+            return;
+        }
+        const char *env_sock = ::getenv("DIJUN_AUDIO_SOCK_PATH");
+        const char *sp = (env_sock && env_sock[0]) ? env_sock : kDefaultAudioSockPath;
+
+        (void)::pthread_mutex_lock(&audio_rot_mu_);
+        if (audio_rot_last_ack_deg_ == deg && !audio_rot_pending_) {
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+            return;
+        }
+        if ((audio_rot_pending_ && audio_rot_pending_deg_ == deg) ||
+            (audio_rot_in_flight_ && audio_rot_in_flight_deg_ == deg)) {
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+            return;
+        }
+        if (audio_rot_last_fail_deg_ == deg && mono_now >= audio_rot_last_fail_mono_ns_ &&
+            (mono_now - audio_rot_last_fail_mono_ns_) < kAudioRotRetryCooldownNs) {
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+            return;
+        }
+        audio_rot_has_last_ = true;
+        audio_rot_last_deg_ = deg;
+        /* Reset any pending gravity hysteresis hold timer so stale pre-transition gravity
+         * samples can never fire a phantom rotation right after DEVICE_ORIENTATION updates! */
+        audio_grav_cand_deg_ = deg;
+        audio_grav_cand_since_ns_ = 0LL;
+        EnsureAudioRotationWorkerStartedLocked();
+        std::snprintf(audio_rot_pending_sock_, sizeof(audio_rot_pending_sock_), "%s", sp);
+        audio_rot_pending_deg_ = deg;
+        audio_rot_pending_mono_ns_ = mono_now;
+        audio_rot_pending_ = true;
+        (void)::pthread_cond_signal(&audio_rot_cv_);
+        (void)::pthread_mutex_unlock(&audio_rot_mu_);
+    }
+
+    void MaybeUpdateAudioRotationFromGravityLocked(float x, float y, float z, int64_t mono_now) noexcept
+    {
+        /* Strictly zero work and zero wakeups while screen is OFF */
+        if (!IsScreenOnCachedLocked(mono_now)) {
+            audio_grav_cand_since_ns_ = 0LL;
+            return;
+        }
+        int32_t cur = audio_rot_has_last_ ? audio_rot_last_deg_ : 0;
+        int32_t cand = ComputeHysteresisRotationFromGravity(x, y, z, cur);
+        if (cand == cur && audio_rot_has_last_) {
+            audio_grav_cand_deg_ = cand;
+            audio_grav_cand_since_ns_ = 0LL;
+            /* If previous push failed (e.g. audio.v1 not ready at boot), allow cooldown-bounded retry */
+            (void)::pthread_mutex_lock(&audio_rot_mu_);
+            bool needs_retry = (audio_rot_last_ack_deg_ != cand);
+            (void)::pthread_mutex_unlock(&audio_rot_mu_);
+            if (needs_retry) {
+                MaybeNotifyAudioRotationLocked(cand, mono_now);
+            }
+            return;
+        }
+        if (audio_grav_cand_since_ns_ <= 0LL || audio_grav_cand_deg_ != cand) {
+            audio_grav_cand_deg_ = cand;
+            audio_grav_cand_since_ns_ = mono_now;
+            return;
+        }
+        if (mono_now >= audio_grav_cand_since_ns_ &&
+            (mono_now - audio_grav_cand_since_ns_) >= kAudioGravRotHoldNs) {
+            audio_grav_cand_since_ns_ = 0LL;
+            MaybeNotifyAudioRotationLocked(cand, mono_now);
+        }
+    }
+
+public:
+    void SetScreenOnForTest(bool screen_on, int64_t mono_now) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        backtap_.cached_screen_on = screen_on;
+        backtap_.screen_cache_mono_ns = mono_now;
+    }
+
+    void FeedOrientationForTest(float raw_val, int64_t mono_now) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        float filtered = 0.0f;
+        if (FilterDeviceOrientationLocked(raw_val, mono_now, &filtered)) {
+            int32_t deg = MapDevOrientValToAudioDeg(filtered);
+            if (deg >= 0) MaybeNotifyAudioRotationLocked(deg, mono_now);
+        }
+    }
+
+    void FeedGravityForTest(float x, float y, float z, int64_t mono_now) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_GRAVITY, x, y, z, mono_now);
+    }
+
+    bool WaitAudioRotationDispatchesForTest(uint64_t expected_cnt, int timeout_ms) noexcept
+    {
+        struct timespec ts {};
+        (void)::clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += timeout_ms / 1000;
+        ts.tv_nsec += static_cast<long>(timeout_ms % 1000) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)::pthread_mutex_lock(&audio_rot_mu_);
+        while (audio_rot_dispatch_cnt_ < expected_cnt) {
+            int rc = ::pthread_cond_timedwait(&audio_rot_cv_, &audio_rot_mu_, &ts);
+            if (rc == ETIMEDOUT) break;
+        }
+        bool ok = (audio_rot_dispatch_cnt_ >= expected_cnt);
+        (void)::pthread_mutex_unlock(&audio_rot_mu_);
+        return ok;
+    }
+
+    uint64_t GetAudioRotationDispatchCountForTest() noexcept
+    {
+        (void)::pthread_mutex_lock(&audio_rot_mu_);
+        uint64_t c = audio_rot_dispatch_cnt_;
+        (void)::pthread_mutex_unlock(&audio_rot_mu_);
+        return c;
+    }
+
+    int32_t GetAudioRotationLastAckDegForTest() noexcept
+    {
+        (void)::pthread_mutex_lock(&audio_rot_mu_);
+        int32_t d = audio_rot_last_ack_deg_;
+        (void)::pthread_mutex_unlock(&audio_rot_mu_);
+        return d;
+    }
+
+private:
+    bool audio_rot_has_last_ = false;
+    int32_t audio_rot_last_deg_ = 0;
+    int32_t audio_grav_cand_deg_ = 0;
+    int64_t audio_grav_cand_since_ns_ = 0LL;
+    pthread_mutex_t audio_rot_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t audio_rot_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_t audio_rot_tid_ {};
+    bool audio_rot_running_ = false;
+    bool audio_rot_stop_ = false;
+    bool audio_rot_pending_ = false;
+    bool audio_rot_in_flight_ = false;
+    int32_t audio_rot_pending_deg_ = 0;
+    int32_t audio_rot_in_flight_deg_ = -1;
+    int64_t audio_rot_pending_mono_ns_ = 0LL;
+    char audio_rot_pending_sock_[128] {};
+    int32_t audio_rot_last_fail_deg_ = -1;
+    int64_t audio_rot_last_fail_mono_ns_ = 0LL;
+    uint64_t audio_rot_dispatch_cnt_ = 0ULL;
+    uint64_t audio_rot_ack_cnt_ = 0ULL;
+    int32_t audio_rot_last_ack_deg_ = -1;
+    std::mutex flicker_io_mu_;
+    std::mutex flicker_sync_mu_;
+    uint32_t flicker_last_io_seq_ = 0U;
+    bool flicker_has_last_io_seq_ = false;
     RuntimeSensor sensors_[kSensorCount] {};
     std::vector<ClientConn> clients_;
 };
@@ -5696,6 +8871,8 @@ private:
 int main(int argc, char **argv)
 {
     BridgeConfig cfg {};
+    bool probe_subhal_only = false;
+    unsigned cli_probe_timeout_sec = 0U;
     const char *env_sock = ::getenv("DIJUN_SENSOR_SOCK");
     if (env_sock != nullptr && env_sock[0] != '\0') {
         cfg.sock_path = env_sock;
@@ -5706,6 +8883,13 @@ int main(int argc, char **argv)
             cfg.sock_path = argv[++i];
         } else if (std::strcmp(argv[i], "--subhal-path") == 0 && i + 1 < argc) {
             cfg.subhal_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--probe-subhal-only") == 0) {
+            probe_subhal_only = true;
+        } else if (std::strcmp(argv[i], "--probe-timeout-sec") == 0 && i + 1 < argc) {
+            long sv = std::strtol(argv[++i], nullptr, 10);
+            if (sv >= 1L && sv <= 60L) {
+                cli_probe_timeout_sec = static_cast<unsigned>(sv);
+            }
         } else if (std::strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
             cfg.ready_file = argv[++i];
         } else if (std::strcmp(argv[i], "--backend=sim") == 0) {
@@ -5726,10 +8910,25 @@ int main(int argc, char **argv)
             cfg.quiet = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             std::printf("Usage: dijun_sensor_bridge [--socket <path>] [--backend=auto|subhal|sim]\n"
-                        "                           [--subhal-path <so>] [--posture=cycle|portrait|landscape]\n"
+                        "                           [--subhal-path <so>] [--probe-subhal-only]\n"
+                        "                           [--posture=cycle|portrait|landscape]\n"
                         "                           [--switch-frames <N>] [--ready-file <path>] [--quiet]\n");
             return 0;
         }
+    }
+
+    if (probe_subhal_only) {
+        unsigned probe_sec = (cli_probe_timeout_sec > 0U) ? cli_probe_timeout_sec : 25U;
+        const char *env_sec = ::getenv("DIJUN_SENSOR_PROBE_TIMEOUT_SEC");
+        if (env_sec != nullptr && env_sec[0] != '\0') {
+            long sv = ::strtol(env_sec, nullptr, 10);
+            if (sv >= 1L && sv <= 60L) {
+                probe_sec = static_cast<unsigned>(sv);
+            }
+        }
+        (void)::alarm(probe_sec);
+        int prc = SensorBridgeServer::ProbeSubHalOnceStatic(cfg.subhal_path);
+        ::_exit(prc);
     }
 
     std::signal(SIGINT, OnSignal);

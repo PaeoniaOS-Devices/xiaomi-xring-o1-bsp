@@ -37,6 +37,22 @@
 #include "dijun_sidecar_mounts.h"
 #include "dijun_sidecar_vpu_reap.h"
 
+static int g_mock_cam_stage = 0;
+static bool mock_cam_erofs_readable(const char *p)
+{
+    if (!p) return false;
+    if (g_mock_cam_stage == 1) {
+        return strcmp(p, "/vendor/etc/sidecar/camera_os4050_assets.erofs") == 0;
+    }
+    if (g_mock_cam_stage == 2) {
+        return strcmp(p, "/data/dijun-ext/camera_os4050_assets.erofs") == 0;
+    }
+    if (g_mock_cam_stage == 3) {
+        return strcmp(p, "/data/hmos_cam/camera_os4050_assets.core.erofs") == 0;
+    }
+    return false;
+}
+
 static char *read_all_file(const char *path)
 {
     FILE *f = fopen(path, "rb");
@@ -202,6 +218,40 @@ int main(int argc, char **argv)
     assert(dijun_is_forbidden_dev_path("/dev/rpmb0") == true);
     assert(dijun_is_cam_modem_bind_candidate("/dev/sr200") == true);
     assert(dijun_is_cam_modem_bind_candidate("/dev/hpc-cdev") == true);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/v4l-subdev0") == true);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/v4l-subdev12") == true);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/camlog") == true);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/xrisp-manager") == true);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/ois") == true);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/dri/card0") == false);
+    assert(dijun_is_cam_modem_bind_candidate("/dev/rpmb0") == false);
+
+    /* #00-B3a: Verify cam_erofs resolves strictly to built-in /vendor/etc/sidecar with dead /data fallbacks purged,
+     * plus npu_runtime.erofs & uwb_fw.erofs built-in /vendor/etc/sidecar priority resolution. */
+    assert(dijun_resolve_cam_erofs_path(NULL, NULL) == NULL);
+    assert(dijun_resolve_cam_erofs_path("none", NULL) == NULL);
+    {
+        char tmp_cam[128];
+        snprintf(tmp_cam, sizeof(tmp_cam), "/tmp/w49g_cam_erofs_%d.img", (int)getpid());
+        FILE *cf = fopen(tmp_cam, "wb");
+        assert(cf != NULL);
+        fwrite("EROFS", 1u, 5u, cf);
+        fclose(cf);
+        const char *res_direct = dijun_resolve_cam_erofs_path(tmp_cam, NULL);
+        assert(res_direct != NULL && strcmp(res_direct, tmp_cam) == 0);
+        unlink(tmp_cam);
+        assert(dijun_resolve_cam_erofs_path("/tmp/w49g_missing_cam_erofs.img", mock_cam_erofs_readable) == NULL);
+        g_mock_cam_stage = 1;
+        assert(strcmp(dijun_resolve_cam_erofs_path("/vendor/etc/sidecar/camera_os4050_assets.erofs", mock_cam_erofs_readable),
+                      "/vendor/etc/sidecar/camera_os4050_assets.erofs") == 0);
+        assert(strcmp(dijun_resolve_cam_erofs_path("/data/hmos_cam/camera_os4050_assets.erofs", mock_cam_erofs_readable),
+                      "/vendor/etc/sidecar/camera_os4050_assets.erofs") == 0);
+        g_mock_cam_stage = 2;
+        assert(dijun_resolve_cam_erofs_path("/data/hmos_cam/camera_os4050_assets.erofs", mock_cam_erofs_readable) == NULL);
+        g_mock_cam_stage = 3;
+        assert(dijun_resolve_cam_erofs_path("/data/hmos_cam/camera_os4050_assets.erofs", mock_cam_erofs_readable) == NULL);
+        g_mock_cam_stage = 0;
+    }
 
     struct dijun_bpf_devcg_cfg cfg;
     memset(&cfg, 0, sizeof(cfg));

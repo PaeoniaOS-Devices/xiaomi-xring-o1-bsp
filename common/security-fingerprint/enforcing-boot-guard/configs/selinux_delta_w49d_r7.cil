@@ -1,0 +1,44 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; baseline-R7 Track C Final SELinux CIL Delta (selinux_delta_w49d_r7.cil)
+;; Baseline: v2.1 R6 vendor_common.cil (120e8394...)
+;;
+;; Scope (clears Boot 1 Enforcing=1 non-fatal AVCs without weakening MAC):
+;;   a) dijun_usb_udc_guard:
+;;        - sysfs_extcon_40 read-only (/sys/class/extcon/extcon{0,1}/state)
+;;        - data_service_file_40 dir search & data_parameters_40 read-only
+;;          (/data/service/el1/startup/parameters/persist_parameters)
+;;   b) dijun_selinux_probe (running /vendor/bin/dijun_fod_touch_bridge):
+;;        - unix_stream_socket connectto dijun_sidecar_fp (/dev/unix/socket/dijun/fp.v1)
+;;        - sock_file write/open/getattr on dijun_sidecar_socket already present in R6
+;;   c) dijun_selinux_probe (coldboot / fix_bh17 / pidof / find transient):
+;;        - system_etc_hilog_file_40 dir search/getattr + file getattr/open/read
+;;        - process_etc_file_40 file getattr/open/read (/system/etc/{passwd,group})
+;;   d) composer_host:
+;;        - /data/vendor/display (/data/vendor/(.*)? -> data_vendor_40) already has
+;;          full dir (add_name create getattr open read remove_name search write) and
+;;          file (append create getattr ioctl lock open read rename setattr unlink write)
+;;          in R6; ZERO capability { dac_override dac_read_search } granted.
+;;
+;; Hard constraints:
+;;   - ZERO new domains or types (new_domains == 0, new_types == 0)
+;;   - ZERO dontaudit rules, ZERO unlabeled rules, ZERO sqlite3_exec rules
+;;   - ZERO capability dac_override / dac_read_search additions
+;;   - Strict neverallow +0 (normal == 379, developer == 653, exact multiset match)
+;; ============================================================================
+
+;; a) dijun_usb_udc_guard: Type-C extcon & persist_parameters read-only path
+(allow dijun_usb_udc_guard sysfs_extcon_40 (dir (getattr open read search)))
+(allow dijun_usb_udc_guard sysfs_extcon_40 (file (getattr open read)))
+(allow dijun_usb_udc_guard sysfs_extcon_40 (lnk_file (getattr read)))
+(allow dijun_usb_udc_guard data_service_file_40 (dir (getattr search)))
+(allow dijun_usb_udc_guard data_parameters_40 (dir (getattr search)))
+(allow dijun_usb_udc_guard data_parameters_40 (file (getattr open read)))
+
+;; b) dijun_selinux_probe (dijun_fod_touch_bridge) -> dijun_sidecar_fp fp.v1
+(allow dijun_selinux_probe dijun_sidecar_fp (unix_stream_socket (connectto)))
+
+;; c) dijun_selinux_probe coldboot / fix_bh17 / pidof / find transient read-only
+(allow dijun_selinux_probe system_etc_hilog_file_40 (dir (getattr search)))
+(allow dijun_selinux_probe system_etc_hilog_file_40 (file (getattr open read)))
+(allow dijun_selinux_probe process_etc_file_40 (file (getattr open read)))

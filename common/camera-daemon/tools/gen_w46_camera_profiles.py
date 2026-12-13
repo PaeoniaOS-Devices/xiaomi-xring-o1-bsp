@@ -25,7 +25,7 @@ CAM_ROOT = Path(__file__).resolve().parent.parent
 
 def resolve_orig_json() -> Path:
     cur = CAM_ROOT
-    for _ in range(6):
+    for _ in range(8):
         cand = cur / "local-build/cam-profile-ref/logs/CameraProfiles.orig.json"
         if cand.is_file():
             return cand
@@ -153,13 +153,13 @@ def ensure_front_4k60_video(mode_data: dict[str, Any], stats: dict[str, int]) ->
 def fix_mode_specific_profiles(mode_data: dict[str, Any], is_front: bool, mode_name: str, stats: dict[str, int]) -> None:
     m_upper = mode_name.upper()
 
-    # CAM-MODE-01: HIGH-RES 50MP rear (ovx9100/s5kjn1/imx858 8192x6144, strip 200M) & 32MP front (ov32b 6528x4896)
+    # CAM-MODE-01: HIGH-RES 50MP rear (ovx9100/imx858 8192x6144, s5kjn1 UW 8160x6144, strip 200M) & 32MP front (ov32b 6528x4896)
     if m_upper == "HIGH-RES":
         if not is_front:
             mode_data["lensMode"] = 1
             mode_data["photoProfiles"] = [
                 {"ratio": "4:3 MAIN", "profileWidth": 8192, "profileHeight": 6144, "format": ["JPEG"]},
-                {"ratio": "4:3 WIDE", "profileWidth": 8192, "profileHeight": 6144, "format": ["JPEG"]},
+                {"ratio": "4:3 WIDE", "profileWidth": 8160, "profileHeight": 6144, "format": ["JPEG"]},
                 {"ratio": "4:3 TELEPHOTO", "profileWidth": 8192, "profileHeight": 6144, "format": ["JPEG"]},
             ]
             mode_data["photoPreviewProfiles"] = [
@@ -176,6 +176,37 @@ def fix_mode_specific_profiles(mode_data: dict[str, Any], is_front: bool, mode_n
             ]
         stats["mode_fixed"] += 1
         return
+
+    # MOD05: Align PRO-MAXRAW ultra-wide S5KJN1 physical active width (8160x6144, not 8192x6144)
+    if m_upper == "PRO-MAXRAW" and not is_front:
+        pps = mode_data.get("photoProfiles")
+        if isinstance(pps, list):
+            for pp in pps:
+                if (
+                    isinstance(pp, dict)
+                    and str(pp.get("ratio", "")).upper() == "4:3 WIDE"
+                    and pp.get("profileWidth") == 8192
+                    and pp.get("profileHeight") == 6144
+                ):
+                    pp["profileWidth"] = 8160
+                    stats["mode_fixed"] += 1
+
+    # MOD05: Align front ov32b PHOTO & defaultData 4:3/1:1 to real 4-in-1 physical 3264x2448 / 2448x2448
+    if is_front and m_upper in ("", "PHOTO"):
+        pps = mode_data.get("photoProfiles")
+        if isinstance(pps, list):
+            for pp in pps:
+                if not isinstance(pp, dict):
+                    continue
+                ratio_l = str(pp.get("ratio", "")).lower()
+                if ratio_l == "4:3" and (pp.get("profileWidth") != 3264 or pp.get("profileHeight") != 2448):
+                    pp["profileWidth"] = 3264
+                    pp["profileHeight"] = 2448
+                    stats["mode_fixed"] += 1
+                elif ratio_l == "1:1" and (pp.get("profileWidth") != 2448 or pp.get("profileHeight") != 2448):
+                    pp["profileWidth"] = 2448
+                    pp["profileHeight"] = 2448
+                    stats["mode_fixed"] += 1
 
     # CAM-MODE-02: VIDEO SNAPSHOT rear & front aspect-matched JPEG sizes
     if m_upper == "VIDEO SNAPSHOT":
@@ -230,6 +261,21 @@ def fix_mode_specific_profiles(mode_data: dict[str, Any], is_front: bool, mode_n
                     and str(x.get("ratio", "")).upper() != "8K"
                     and int(x.get("profileWidth", 0)) <= 3840
                 ]
+
+    # MOD05-CLOSURE SLOW-MO: Explicitly declare SDR-only videoPreviewProfiles so rear SLOW-MO
+    # never inherits defaultData.videoPreviewProfiles (which carries YCBCR_P010/YCRCB_P010)
+    # and triggers CaptureSession::ValidateOutputProfile fail when HDR Vivid is enabled.
+    if m_upper in ("SLOW-MO", "SLOW_MO", "SUPER_SLOW_MO"):
+        slowmo_prev = [
+            {"ratio": "4K", "profileWidth": 1920, "profileHeight": 1080, "format": ["YUV_420_SP"]},
+            {"ratio": "21:9", "profileWidth": 2336, "profileHeight": 1080, "format": ["YUV_420_SP"]},
+            {"ratio": "full", "profileWidth": 2336, "profileHeight": 1080, "format": ["YUV_420_SP"]},
+            {"ratio": "16:9 1080p", "profileWidth": 1920, "profileHeight": 1080, "format": ["YUV_420_SP"]},
+            {"ratio": "16:9", "profileWidth": 1280, "profileHeight": 720, "format": ["YUV_420_SP"]},
+        ]
+        if mode_data.get("videoPreviewProfiles") != slowmo_prev:
+            mode_data["videoPreviewProfiles"] = slowmo_prev
+            stats["mode_fixed"] += 1
 
 
 def sanitize_mode_data(mode_data: Any, is_front: bool, mode_name: str = "") -> dict[str, int]:
@@ -308,7 +354,12 @@ def sanitize_mode_data(mode_data: Any, is_front: bool, mode_name: str = "") -> d
                 fps_arr = item["frameRateArray"]
                 if isinstance(fps_arr, list):
                     if is_front:
-                        norm = [30] if m_upper in ("TIME-LAPSE", "APERTURE_VIDEO", "PORTRAIT_VIDEO") else [30, 60]
+                        if is_slow_mo and pw == 1920 and ph == 1080:
+                            norm = [120]
+                        elif m_upper in ("TIME-LAPSE", "APERTURE_VIDEO", "PORTRAIT_VIDEO"):
+                            norm = [30]
+                        else:
+                            norm = [30, 60]
                         if fps_arr != norm:
                             item["frameRateArray"] = norm
                             st["fps_changed"] += 1
@@ -339,7 +390,7 @@ def sanitize_mode_data(mode_data: Any, is_front: bool, mode_name: str = "") -> d
     return st
 
 
-def remap_zoom_list(arr: list[Any], allow_uw: bool = True, max_zoom: float = 30.0) -> list[Any]:
+def remap_zoom_list(arr: list[Any], allow_uw: bool = True, max_zoom: float = 120.0) -> list[Any]:
     out: list[Any] = []
     for raw in arr:
         if not isinstance(raw, (int, float)):
@@ -392,6 +443,21 @@ def calibrate_rear_and_portrait_zoom(prof: dict[str, Any]) -> int:
                     arr_entries = filtered_entries
                     changed += 1
 
+                if sect == "zoomParameter" and arr_key == "cameraTypeData":
+                    has_night_zp = any(
+                        isinstance(e, dict) and str(e.get("modeName", "")).upper() == "NIGHT"
+                        for e in arr_entries
+                    )
+                    if not has_night_zp:
+                        arr_entries.append(
+                            {
+                                "modeName": "NIGHT",
+                                "quickZoomArray": [0.6, 1, 2, 5, 10],
+                                "opticalZoomArray": [0.6, 1, 1.5, 2, 5, 10],
+                            }
+                        )
+                        changed += 1
+
                 for entry in arr_entries:
                     mname = str(entry.get("modeName", "")).upper()
                     if mname in ("PORTRAIT", "APERTURE_PHOTO"):
@@ -437,7 +503,7 @@ def calibrate_rear_and_portrait_zoom(prof: dict[str, Any]) -> int:
                         for zkey in ("quickZoomArray", "opticalZoomArray"):
                             cur = entry.get(zkey)
                             if isinstance(cur, list) and cur:
-                                remapped = remap_zoom_list(cur, max_zoom=30.0)
+                                remapped = remap_zoom_list(cur, max_zoom=120.0)
                                 if remapped and remapped != cur:
                                     entry[zkey] = remapped
                                     changed += 1
@@ -464,7 +530,7 @@ def calibrate_rear_and_portrait_zoom(prof: dict[str, Any]) -> int:
             new_def = [
                 {"clickQuickZoom": 1, "cycleZoomArray": [1.5]},
                 {"clickQuickZoom": 5, "cycleZoomArray": [10]},
-                {"clickQuickZoom": 10, "cycleZoomArray": [15, 20, 30]},
+                {"clickQuickZoom": 10, "cycleZoomArray": [15, 30, 50, 100]},
             ]
             if zc.get("ZoomCycleClickData") != new_def:
                 zc["ZoomCycleClickData"] = new_def
@@ -481,7 +547,7 @@ def calibrate_rear_and_portrait_zoom(prof: dict[str, Any]) -> int:
                                 changed += 1
                             ca = item.get("cycleZoomArray")
                             if isinstance(ca, list):
-                                rca = remap_zoom_list(ca, max_zoom=30.0)
+                                rca = remap_zoom_list(ca, max_zoom=120.0)
                                 if rca != ca:
                                     item["cycleZoomArray"] = rca
                                     changed += 1
@@ -522,7 +588,6 @@ def ensure_missing_fold_modes(cdata: dict[str, Any], is_front: bool, stats: dict
             if macro_name not in existing:
                 fold_list.append(
                     {
-                        "foldStatus": 0,
                         "modeName": macro_name,
                         "modeData": {
                             "photoProfiles": clone_list(REAR_STD_PHOTO_PROFILES),
@@ -534,7 +599,6 @@ def ensure_missing_fold_modes(cdata: dict[str, Any], is_front: bool, stats: dict
         if "PANORAMA" not in existing:
             fold_list.append(
                 {
-                    "foldStatus": 0,
                     "modeName": "PANORAMA",
                     "modeData": {
                         "photoProfiles": [
@@ -550,7 +614,6 @@ def ensure_missing_fold_modes(cdata: dict[str, Any], is_front: bool, stats: dict
         if "NIGHT" not in existing:
             fold_list.append(
                 {
-                    "foldStatus": 0,
                     "modeName": "NIGHT",
                     "modeData": {
                         "photoProfiles": clone_list(REAR_STD_PHOTO_PROFILES),
@@ -563,7 +626,6 @@ def ensure_missing_fold_modes(cdata: dict[str, Any], is_front: bool, stats: dict
         if "HIGH-RES" not in existing:
             fold_list.append(
                 {
-                    "foldStatus": 0,
                     "modeName": "HIGH-RES",
                     "modeData": {
                         "photoProfiles": [
@@ -580,7 +642,15 @@ def ensure_missing_fold_modes(cdata: dict[str, Any], is_front: bool, stats: dict
 
 def sanitize_supported_modes(prof: dict[str, Any]) -> int:
     changed = 0
-    invalid_donor_modes = {"STAGE", "TELE_CONVERTER"}
+    # STAGE / TELE_CONVERTER: donor-only hardware modes absent on dijun.
+    # DOCUMENT_SCAN: blocked by two proprietary /system gaps outside bsp/camera-daemon:
+    #   (1) /system/lib64/module/hms/ai/libdocumentscanner.z.so (.data@0x8ba0 -> .rodata@0x630)
+    #       registers nm_modname="DocumentScanner" while Camera.hap imports "@hms:ai.DocumentScanner"
+    #       ([NMM:1467] Name mismatch: ai.DocumentScanner != DocumentScanner).
+    #   (2) libdocumentscanneruiextension.z.so launches com.huawei.hmsapp.hiai/DocUIExtensionAbility
+    #       (proprietary Huawei HiAI NNRt visual service/models), which is absent from system_b & sys_prod_b.
+    # Move DOCUMENT_SCAN out of moreModeList into filteredModeList so users never hit a dead blurry preview.
+    invalid_donor_modes = {"STAGE", "TELE_CONVERTER", "DOCUMENT_SCAN"}
     sup = prof.get("supportedMode")
     if isinstance(sup, dict):
         for k in ("modeBarList", "moreModeList"):
@@ -590,6 +660,13 @@ def sanitize_supported_modes(prof: dict[str, Any]) -> int:
                 if cleaned != arr:
                     sup[k] = cleaned
                     changed += 1
+        farr = sup.get("filteredModeList")
+        if not isinstance(farr, list):
+            farr = []
+        if "DOCUMENT_SCAN" not in farr:
+            farr = list(farr) + ["DOCUMENT_SCAN"]
+            sup["filteredModeList"] = farr
+            changed += 1
     cstyle = prof.get("customColorStyleSupportedMode")
     if isinstance(cstyle, list):
         cleaned = [m for m in cstyle if m not in invalid_donor_modes]
@@ -688,6 +765,8 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
     tele_conv_hits = out_text.count("TELE_CONVERTER")
     fps_960_hits = out_text.count("960")
     res_200m_hits = out_text.count("16384")
+    fold_status_hits = out_text.count('"foldStatus"')
+    night_zoom_ok = False
 
     pro_raw_dng = 0
     pro_maxraw_dng = 0
@@ -695,15 +774,31 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
     rear_4k60_ok = False
     front_4k60_ok = False
     front_1080p60_ok = False
+    front_slowmo_120_ok = False
+    rear_slowmo_prev_sdr_ok = False
+    front_slowmo_prev_sdr_ok = False
+    sup_m = prof.get("supportedMode", {})
+    doc_scan_filtered_ok = (
+        "DOCUMENT_SCAN" not in (sup_m.get("modeBarList") or [])
+        and "DOCUMENT_SCAN" not in (sup_m.get("moreModeList") or [])
+        and "DOCUMENT_SCAN" in (sup_m.get("filteredModeList") or [])
+    )
+    front_photo_3264_ok = False
+    front_photo_2448_ok = False
+    front_photo_4160_hits = 0
     front_8k_hits = 0
     front_dng = 0
     portrait_5x_ok = False
     portrait_photos_ok = False
     high_res_50m_ok = False
+    high_res_uw_8160_ok = False
+    pro_maxraw_uw_8160_ok = False
+    photo_optical_100x_ok = False
     front_high_res_32m_ok = False
     stitching_ok = False
     super_macro_photo_ok = False
     default_5x_cycle_ok = False
+    default_100x_cycle_ok = False
 
     for zp in prof.get("zoomParameter", []):
         if isinstance(zp, dict) and zp.get("cameraType") == 1:
@@ -711,12 +806,22 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                 if isinstance(d, dict) and d.get("modeName") == "PORTRAIT":
                     if d.get("quickZoomArray") == [1, 2, 5] and d.get("opticalZoomArray") == [1, 1.5, 2, 5]:
                         portrait_5x_ok = True
+                if isinstance(d, dict) and d.get("modeName") == "NIGHT":
+                    if d.get("quickZoomArray") == [0.6, 1, 2, 5, 10]:
+                        night_zoom_ok = True
+            for d in zp.get("defaultData", []):
+                if isinstance(d, dict) and d.get("modeName") == "PHOTO":
+                    oarr = d.get("opticalZoomArray", [])
+                    if isinstance(oarr, list) and any(isinstance(v, (int, float)) and v >= 100 for v in oarr):
+                        photo_optical_100x_ok = True
 
     for zc in prof.get("zoomCycleClickData", []):
         if isinstance(zc, dict) and zc.get("modeName") == "DEFAULT":
             arr = zc.get("ZoomCycleClickData", [])
             if any(isinstance(x, dict) and x.get("clickQuickZoom") == 5 and x.get("cycleZoomArray") == [10] for x in arr):
                 default_5x_cycle_ok = True
+            if any(isinstance(x, dict) and x.get("clickQuickZoom") == 10 and x.get("cycleZoomArray") == [15, 30, 50, 100] for x in arr):
+                default_100x_cycle_ok = True
 
     for cap in prof.get("cameraCapability", []):
         if not isinstance(cap, dict):
@@ -733,12 +838,21 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                 if not isinstance(blk, dict):
                     continue
                 if ct == 1:
-                    if mname == "PORTRAIT" and len(blk.get("photoProfiles", [])) >= 3:
+                    if mname == "SLOW-MO":
+                        vpps = blk.get("videoPreviewProfiles", [])
+                        if vpps and all(isinstance(v, dict) and v.get("format") == ["YUV_420_SP"] for v in vpps):
+                            rear_slowmo_prev_sdr_ok = True
+                    elif mname == "PORTRAIT" and len(blk.get("photoProfiles", [])) >= 3:
                         portrait_photos_ok = True
                     elif mname == "HIGH-RES":
                         pps = blk.get("photoProfiles", [])
-                        if len(pps) == 3 and all(p.get("profileWidth") == 8192 and p.get("profileHeight") == 6144 for p in pps):
+                        by_ratio = {str(p.get("ratio", "")).upper(): p for p in pps if isinstance(p, dict)}
+                        m_ok = by_ratio.get("4:3 MAIN", {}).get("profileWidth") == 8192 and by_ratio.get("4:3 MAIN", {}).get("profileHeight") == 6144
+                        w_ok = by_ratio.get("4:3 WIDE", {}).get("profileWidth") == 8160 and by_ratio.get("4:3 WIDE", {}).get("profileHeight") == 6144
+                        t_ok = by_ratio.get("4:3 TELEPHOTO", {}).get("profileWidth") == 8192 and by_ratio.get("4:3 TELEPHOTO", {}).get("profileHeight") == 6144
+                        if len(pps) == 3 and m_ok and w_ok and t_ok:
                             high_res_50m_ok = True
+                            high_res_uw_8160_ok = True
                     elif mname == "STITCHING":
                         pps = blk.get("photoProfiles", [])
                         if pps and all(p.get("format") == ["JPEG"] and p.get("profileWidth", 0) <= 8192 for p in pps):
@@ -753,6 +867,12 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                         for pp in blk.get("photoProfiles", []):
                             if isinstance(pp, dict) and pp.get("format") == ["DNG"]:
                                 pro_maxraw_dng += 1
+                                if (
+                                    str(pp.get("ratio", "")).upper() == "4:3 WIDE"
+                                    and pp.get("profileWidth") == 8160
+                                    and pp.get("profileHeight") == 6144
+                                ):
+                                    pro_maxraw_uw_8160_ok = True
                     for vp in blk.get("videoProfiles", []):
                         if not isinstance(vp, dict):
                             continue
@@ -771,6 +891,10 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                         ):
                             rear_4k60_ok = True
                 elif ct == 2:
+                    if mname == "SLOW-MO":
+                        vpps = blk.get("videoPreviewProfiles", [])
+                        if vpps and all(isinstance(v, dict) and v.get("format") == ["YUV_420_SP"] for v in vpps):
+                            front_slowmo_prev_sdr_ok = True
                     if mname == "HIGH-RES":
                         pps = blk.get("photoProfiles", [])
                         if len(pps) == 1 and pps[0].get("profileWidth") == 6528 and pps[0].get("profileHeight") == 4896:
@@ -778,6 +902,18 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                     for pp in blk.get("photoProfiles", []):
                         if isinstance(pp, dict) and "DNG" in (pp.get("format") or []):
                             front_dng += 1
+                        if isinstance(pp, dict) and mname in ("", "PHOTO"):
+                            rl = str(pp.get("ratio", "")).lower()
+                            if rl == "4:3":
+                                if pp.get("profileWidth") == 3264 and pp.get("profileHeight") == 2448:
+                                    front_photo_3264_ok = True
+                                elif pp.get("profileWidth") == 4160 and pp.get("profileHeight") == 3120:
+                                    front_photo_4160_hits += 1
+                            elif rl == "1:1":
+                                if pp.get("profileWidth") == 2448 and pp.get("profileHeight") == 2448:
+                                    front_photo_2448_ok = True
+                                elif pp.get("profileWidth") == 3120 and pp.get("profileHeight") == 3120:
+                                    front_photo_4160_hits += 1
                     for vp in blk.get("videoProfiles", []):
                         if not isinstance(vp, dict):
                             continue
@@ -790,6 +926,10 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                             front_4k60_ok = True
                         if pw == 1920 and ph == 1080 and fps_arr == [30, 60]:
                             front_1080p60_ok = True
+                        if mname == "SLOW-MO" and pw == 1920 and ph == 1080 and 120 in fps_arr:
+                            front_slowmo_120_ok = True
+                        if pw == 3840 and ph == 2160 and any(isinstance(x, int) and x > 60 for x in fps_arr):
+                            front_8k_hits += 1
 
     meta = prof.get("metadata", {})
     meta_ok = bool(
@@ -812,19 +952,32 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
         and tele_conv_hits == 0
         and fps_960_hits == 0
         and res_200m_hits == 0
+        and fold_status_hits == 0
+        and night_zoom_ok
         and pro_raw_dng >= 3
         and pro_maxraw_dng >= 3
         and rear_8k_ok
         and rear_4k60_ok
         and front_4k60_ok
         and front_1080p60_ok
+        and front_slowmo_120_ok
+        and rear_slowmo_prev_sdr_ok
+        and front_slowmo_prev_sdr_ok
+        and doc_scan_filtered_ok
+        and front_photo_3264_ok
+        and front_photo_2448_ok
+        and front_photo_4160_hits == 0
         and portrait_5x_ok
         and portrait_photos_ok
         and high_res_50m_ok
+        and high_res_uw_8160_ok
+        and pro_maxraw_uw_8160_ok
+        and photo_optical_100x_ok
         and front_high_res_32m_ok
         and stitching_ok
         and super_macro_photo_ok
         and default_5x_cycle_ok
+        and default_100x_cycle_ok
         and meta_ok
         and front_8k_hits == 0
         and front_dng == 0
@@ -838,19 +991,32 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
         "tele_conv_hits": tele_conv_hits,
         "fps_960_hits": fps_960_hits,
         "res_200m_hits": res_200m_hits,
+        "fold_status_hits": fold_status_hits,
+        "night_zoom_ok": night_zoom_ok,
         "pro_raw_dng": pro_raw_dng,
         "pro_maxraw_dng": pro_maxraw_dng,
         "rear_8k_24_30_ok": rear_8k_ok,
         "rear_4k_60_p010_ok": rear_4k60_ok,
         "front_4k_60_ok": front_4k60_ok,
         "front_1080p_60_ok": front_1080p60_ok,
+        "front_slowmo_120_ok": front_slowmo_120_ok,
+        "rear_slowmo_prev_sdr_ok": rear_slowmo_prev_sdr_ok,
+        "front_slowmo_prev_sdr_ok": front_slowmo_prev_sdr_ok,
+        "doc_scan_filtered_ok": doc_scan_filtered_ok,
+        "front_photo_3264_ok": front_photo_3264_ok,
+        "front_photo_2448_ok": front_photo_2448_ok,
+        "front_photo_4160_hits": front_photo_4160_hits,
         "portrait_5x_ok": portrait_5x_ok,
         "portrait_photos_ok": portrait_photos_ok,
         "high_res_50m_ok": high_res_50m_ok,
+        "high_res_uw_8160_ok": high_res_uw_8160_ok,
+        "pro_maxraw_uw_8160_ok": pro_maxraw_uw_8160_ok,
+        "photo_optical_100x_ok": photo_optical_100x_ok,
         "front_high_res_32m_ok": front_high_res_32m_ok,
         "stitching_ok": stitching_ok,
         "super_macro_photo_ok": super_macro_photo_ok,
         "default_5x_cycle_ok": default_5x_cycle_ok,
+        "default_100x_cycle_ok": default_100x_cycle_ok,
         "meta_ok": meta_ok,
         "front_8k_hits": front_8k_hits,
         "front_dng": front_dng,

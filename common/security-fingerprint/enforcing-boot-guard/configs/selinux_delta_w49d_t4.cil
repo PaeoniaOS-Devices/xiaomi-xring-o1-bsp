@@ -1,0 +1,21 @@
+; SPDX-License-Identifier: Apache-2.0
+;; Track D Zero-New-Domain SELinux CIL Delta (DEF-16 / DEF-11 / DEF-12)
+;; Strictly no new types, no new domains, zero neverallow expansion.
+;;
+;; 1. DEF-12 (MT6639 nl80211 regdom inside wifi_host):
+;;    wifi_host_40 loads libwifi_hal_hw.z.so (which dlopens libwifi_hal_hw_stock.z.so
+;;    under vendor_file_40 / vendor_lib_file) and queries/sets cfg80211 regulatory
+;;    domain via standard AF_NETLINK NETLINK_GENERIC (NL80211_CMD_GET_REG / REQ_SET_REG).
+(allow wifi_host_40 self (netlink_generic_socket (bind create getattr getopt read setopt write)))
+(allow wifi_host_40 vendor_file_40 (file (execute getattr map open read)))
+
+;; 2. DEF-11 (DijunControl live battery & 80% bypass telemetry read under Enforcing=1):
+;;    dijun_pd_jeita_guard publishes atomic status files under /data/vendor/dijun/
+;;    (dijun_sidecar_data_file); ensure system_basic_hap_40 and normal_hap_40 can read
+;;    charge_policy.state & escape_hatch/pd_jeita_guard.status cleanly.
+(allow dijun_pd_jeita_guard dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search watch write)))
+(allow dijun_pd_jeita_guard dijun_sidecar_data_file (file (append create getattr lock map open read rename setattr unlink watch write)))
+(allow system_basic_hap_40 dijun_sidecar_data_file (dir (getattr open read search)))
+(allow system_basic_hap_40 dijun_sidecar_data_file (file (getattr lock open read write)))
+(allow normal_hap_40 dijun_sidecar_data_file (dir (getattr open read search)))
+(allow normal_hap_40 dijun_sidecar_data_file (file (getattr map open read)))

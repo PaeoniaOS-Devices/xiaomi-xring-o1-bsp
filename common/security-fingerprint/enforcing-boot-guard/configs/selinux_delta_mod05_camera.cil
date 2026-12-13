@@ -1,0 +1,43 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Module #05 Flagship Camera Minimal SELinux CIL Delta (WS-C)
+;; Baseline: mod04-r4 vendor_b vendor_common.cil (920722 B, sha256=2c2331d3e6687875...)
+;;
+;; Hard Invariants:
+;;   - new_domains == 0, new_types == 0, typepermissive == 0, dontaudit == 0
+;;   - Normal policy.31 neverallow == 379 (+0 exact)
+;;   - Developer policy neverallow == 653 (+0 exact)
+;;   - Zero duplicate rules vs vendor_common.cil / system_common.cil
+;;   - Note: OpenHarmony CIL has no type named "sysfs"; genfscon sysfs "/" maps
+;;     to sys_file (versioned sys_file_40), grouped under typeattribute sysfs_attr.
+;;   - Note: /mnt/vendor/persist is already mounted with context
+;;     u:object_r:dijun_sidecar_file:s0 and allowed for dijun_sidecar_cam at
+;;     vendor_common.cil:10740-10742 (AVC-02 not duplicated here).
+;;   - Note: /data/vendor/dijun/flicker_hz (u:object_r:dijun_sidecar_data_file:s0)
+;;     is already fully allowed for dijun_sidecar_bridge (vc:10290-10291) and
+;;     dijun_sidecar_cam (vc:10292-10293) (AVC-08 not duplicated here).
+;; ============================================================================
+
+;; --- AVC-01: dijun_sidecar_cam sysfs directory and symlink traversal ---
+;; Fixes librcam_hwcaps.so RecordSgm37864ProbeState() access("sys/bus/i2c/devices/i2c-10/10-0063/uevent", F_OK),
+;; /sys/kernel/xrisp/xrisp_flash, and /sys/class/input/input*/name traversal.
+;; (file open/read/write/getattr on sysfs_attr is already present at vc:6076.)
+(allow dijun_sidecar_cam sysfs_attr (dir (getattr open read search)))
+(allow dijun_sidecar_cam sysfs_attr (lnk_file (getattr read)))
+
+;; --- AVC-03: cameradaemon_40 sysfs traversal and flash LED sysfs write ---
+;; Live probe (probe.txt) verified /sys/kernel/xrisp/xrisp_flash/* are labeled
+;; u:object_r:sys_file:s0; vc:4560 already grants cameradaemon_40 sys_file_40
+;; (file (ioctl read write create getattr setattr open)).
+;; Grant read-only sysfs_attr dir/lnk_file/file for /sys traversal and input name
+;; scan, plus narrow write on sysfs_leds_40 (avoiding blanket write on unrelated
+;; sysfs_power_40 / sysfs_wake_lck_40 / sysfs_net_40 / sysfs_rfkill_40).
+(allow cameradaemon_40 sysfs_attr (dir (getattr open read search)))
+(allow cameradaemon_40 sysfs_attr (lnk_file (getattr read)))
+(allow cameradaemon_40 sysfs_attr (file (getattr open read)))
+(allow cameradaemon_40 sysfs_leds_40 (file (getattr open read write)))
+
+;; --- AVC-06: cameradaemon_40 passive stat-only check on /dev/vi530x ---
+;; Explicitly getattr ONLY (no open/read/write/ioctl) so tof_release() cannot be
+;; triggered to power off vi5301 dToF under Enforcing.
+(allow cameradaemon_40 dev_xring_dtof (chr_file (getattr)))

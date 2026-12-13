@@ -41,6 +41,10 @@ enum dijun_ril_opcode {
     DIJUN_RIL_OP_GET_SIM_LOCK_STATUS    = 0x0205,
     DIJUN_RIL_OP_GET_ICCID              = 0x0206,
     DIJUN_RIL_OP_GET_SIM_MATCHED_FILE   = 0x0207,
+    /* MOD11-W4: Physical eUICC / OMAPI ISO-7816 Logical Channel APDU */
+    DIJUN_RIL_OP_ICC_OPEN_LOGICAL_CHANNEL   = 0x0210,
+    DIJUN_RIL_OP_ICC_TRANSMIT_APDU_LOGICAL  = 0x0211,
+    DIJUN_RIL_OP_ICC_CLOSE_LOGICAL_CHANNEL  = 0x0212,
 
     /* Network (5G NR SA/NSA + Signal + Operator + Ext SetTime) */
     DIJUN_RIL_OP_GET_SIGNAL_STRENGTH       = 0x0300,
@@ -58,6 +62,8 @@ enum dijun_ril_opcode {
     DIJUN_RIL_OP_SET_TIME                  = 0x030C,
     DIJUN_RIL_OP_GET_CELL_INFO             = 0x030D,
     DIJUN_RIL_OP_SET_DEVICE_STATE          = 0x030E,
+    DIJUN_RIL_OP_GET_PHY_CHNL_CFG          = 0x030F,
+    DIJUN_RIL_OP_SET_NOTIFICATION_FILTER   = 0x0310,
 
     /* Data (PDP / ccmni* / wwan* / Booster) */
     DIJUN_RIL_OP_SET_INIT_APN           = 0x0400,
@@ -121,6 +127,7 @@ enum dijun_ril_opcode {
     DIJUN_RIL_EVT_NET_REG_CHANGED       = 0x8300,
     DIJUN_RIL_EVT_SIGNAL_CHANGED        = 0x8301,
     DIJUN_RIL_EVT_CELL_INFO_CHANGED     = 0x8302,
+    DIJUN_RIL_EVT_PHY_CHNL_CFG_CHANGED  = 0x8303,
     DIJUN_RIL_EVT_DATA_CALL_CHANGED     = 0x8400,
     DIJUN_RIL_EVT_CALL_STATE_CHANGED    = 0x8500,
     DIJUN_RIL_EVT_IMS_REG_CHANGED       = 0x8501,
@@ -137,6 +144,7 @@ enum dijun_ril_opcode {
     /* Deterministic test triggers for host ASan E2E verification */
     DIJUN_RIL_OP_DEBUG_TRIGGER_UNSOL    = 0x0F00,
     DIJUN_RIL_OP_DEBUG_SET_SIM_STATE    = 0x0F01,
+    DIJUN_RIL_OP_DEBUG_INJECT_DDS_FAIL  = 0x0F02,
 };
 
 enum dijun_ril_backend_mode {
@@ -526,12 +534,49 @@ struct dijun_ril_cell_info_msg {
     int32_t rsrq_or_sinr;
     int32_t rssi;
     int64_t cell_id;       /* LTE ci or NR nci */
+    int64_t cell_time_ns;  /* Monotonic / boottime timestamp in nanoseconds (> 0 when valid) */
 };
 
 struct dijun_ril_sim_matched_file_req {
     struct dijun_ril_req_base base;
     int32_t file_id;
     int32_t reserved;
+};
+
+/* MOD11-W4: Logical Channel APDU wire structs (appended without altering any existing struct) */
+struct dijun_ril_sim_open_ch_req {
+    struct dijun_ril_req_base base;
+    int32_t p2;          /* ISO 7816-4 P2 parameter (usually 0x00 or 0x04) */
+    uint32_t reserved;
+    char aid[64];        /* Uppercase hex AID (e.g. ISD-R A0000005591010FFFFFFFF8900000100) */
+};
+
+struct dijun_ril_sim_open_ch_resp {
+    struct dijun_ril_resp_base base;
+    int32_t channel_id;       /* 1..19 on success, 0 on failure */
+    int32_t sw1;              /* SELECT response SW1 (0x90 on OK) */
+    int32_t sw2;              /* SELECT response SW2 (0x00 on OK) */
+    uint32_t select_resp_len; /* byte length of raw select_resp (hex len = 2 * select_resp_len) */
+    char select_resp_hex[520];
+};
+
+struct dijun_ril_sim_apdu_logical_req {
+    struct dijun_ril_req_base base;
+    int32_t channel_id;
+    int32_t cla;
+    int32_t ins;
+    int32_t p1;
+    int32_t p2;
+    int32_t p3;          /* Lc or Le (-1 if omitted) */
+    int32_t is_es10;     /* 1 for SGP.22 ES10x APDUs */
+    uint32_t reserved;
+    char data[544];      /* Hex-encoded command payload */
+};
+
+struct dijun_ril_sim_close_ch_req {
+    struct dijun_ril_req_base base;
+    int32_t channel_id;
+    uint32_t reserved;
 };
 
 struct dijun_ril_booster_raw_req {
@@ -641,6 +686,33 @@ struct dijun_ril_unsol_cb_msg {
     char dcs[16];
     char data[256];
     uint8_t pdu[DIJUN_RIL_MAX_CB_PDU_BYTES];
+};
+
+/* W49G 5G / 5G-A (NR-CA) PhysicalChannelConfig wire payload (HNOTI 1407 & GetPhysicalChannelConfig) */
+#define DIJUN_RIL_MAX_PHY_CHNL_ITEMS 16
+#define DIJUN_RIL_MAX_PHY_CTX_IDS    8
+
+struct dijun_ril_phy_chnl_item_wire {
+    int32_t cell_conn_status;        /* 0=NONE, 1=PRIMARY_SERVING, 2=SECONDARY_SERVING */
+    int32_t rat_type;                /* OHOS HRilRadioTech (9=LTE, 10=LTE_CA, 12=NR) */
+    int32_t dl_bw_khz;
+    int32_t ul_bw_khz;
+    int32_t freq_range;              /* 0=UNKNOWN, 1=LOW, 2=MID, 3=HIGH, 4=MMWAVE */
+    int32_t dl_arfcn;
+    int32_t ul_arfcn;
+    int32_t pci;
+    int32_t context_id_num;          /* 0..DIJUN_RIL_MAX_PHY_CTX_IDS */
+    int32_t band_num;                /* 3GPP band number for diagnostics */
+    int32_t context_ids[DIJUN_RIL_MAX_PHY_CTX_IDS];
+};
+
+struct dijun_ril_phy_chnl_list_msg {
+    struct dijun_ril_resp_base base;
+    int32_t count;                   /* 0..DIJUN_RIL_MAX_PHY_CHNL_ITEMS */
+    int32_t nr_cc_count;             /* active NR component carrier count */
+    int32_t total_nr_dl_bw_khz;      /* aggregated NR DL bandwidth in kHz */
+    int32_t reserved;
+    struct dijun_ril_phy_chnl_item_wire items[DIJUN_RIL_MAX_PHY_CHNL_ITEMS];
 };
 
 /* Audio call-state linkage notification sent to `/dev/unix/socket/dijun/audio.v1` */

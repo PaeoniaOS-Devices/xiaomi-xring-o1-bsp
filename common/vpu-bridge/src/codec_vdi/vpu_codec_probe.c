@@ -546,9 +546,20 @@ static int run_surface_alloc_preset_vec(const char *omx_so, const char *comp_nam
     if (wrc != 0) goto out_free;
 
     const uint32_t BS_CAP = 512u * 1024u;
-    uint32_t exp_stride = (W + 15u) & ~15u;
+    memset(&pd, 0, sizeof(pd));
+    pd.nSize = (OMX_U32)sizeof(pd);
+    pd.nVersion = 0x01010002u;
+    pd.nPortIndex = 1u;
+    comp->GetParameter(h, OMX_IndexParamPortDefinition, &pd);
+    uint32_t exp_slice_h = (pd.video.nSliceHeight > H) ? pd.video.nSliceHeight : H;
+    uint32_t exp_backing_h = (H + 15u) & ~15u;
+    if (exp_backing_h < exp_slice_h) exp_backing_h = exp_slice_h;
+    uint32_t exp_stride = (W + 127u) & ~127u;
+    uint32_t exp_reserve_h = (exp_backing_h + 63u) & ~63u;
     uint32_t exp_pixels = exp_stride * H * 3u / 2u;
-    uint32_t exp_aligned = (exp_pixels + 4095u) & ~4095u;
+    uint32_t exp_slice_pixels = exp_stride * exp_slice_h * 3u / 2u;
+    uint32_t exp_alloc_pixels = exp_stride * exp_reserve_h * 3u / 2u;
+    uint32_t exp_aligned = (exp_alloc_pixels + 4095u) & ~4095u;
     uint32_t exp_total = exp_aligned + 4096u;
 
     for (int i = 0; i < 4; i++) {
@@ -561,10 +572,14 @@ static int run_surface_alloc_preset_vec(const char *omx_so, const char *comp_nam
             goto out_idle;
         }
         ohos_buffer_handle_full bh;
+        int32_t bh_res[5];
         memcpy(&bh, out_hdrs[i]->pBuffer, sizeof(bh));
+        memcpy(bh_res, (const uint8_t *)out_hdrs[i]->pBuffer + sizeof(bh), sizeof(bh_res));
         if (bh.fd <= 2 || bh.width != (int32_t)W || bh.height != (int32_t)H ||
             bh.stride != (int32_t)exp_stride || bh.size != (int32_t)exp_total ||
             bh.format != OHOS_PIXEL_FMT_YCBCR_420_SP || bh.usage != 0x8408ULL ||
+            bh.reserveFds != 0u || bh.reserveInts != 5u ||
+            (uint32_t)bh_res[0] != 0x444A4D44u || bh_res[4] != (int32_t)exp_slice_h ||
             out_hdrs[i]->nAllocLen != exp_aligned) {
             goto out_idle;
         }
@@ -628,7 +643,7 @@ static int run_surface_alloc_preset_vec(const char *omx_so, const char *comp_nam
         st.fbd_done = 0;
         pthread_mutex_unlock(&st.mu);
 
-        if (wrc != 0 || flen != exp_pixels) goto out_exec;
+        if (wrc != 0 || (flen != exp_pixels && flen != exp_slice_pixels)) goto out_exec;
         last_flen = flen;
         const uint8_t *dec_map = (const uint8_t *)mmap(NULL, exp_total, PROT_READ, MAP_SHARED, cloned_fds[f], 0);
         if (dec_map == MAP_FAILED) goto out_exec;

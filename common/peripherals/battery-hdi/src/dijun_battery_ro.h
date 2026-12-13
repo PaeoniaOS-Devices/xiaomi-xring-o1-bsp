@@ -14,8 +14,10 @@
 extern "C" {
 #endif
 
-#define DIJUN_BATT_BUILD_TAG "vdi-build: dijun-battery-hdi-2.0-postw48-ro"
+#define DIJUN_BATT_BUILD_TAG "vdi-build: dijun-battery-hdi-2.0-w49f-t5-ro"
 #define DIJUN_BATT_RATED_UAH 6100000
+#define DIJUN_BATT_VALID_VOLT_MIN_UV 3300000
+#define DIJUN_BATT_LOW_SOC_VOLT_MAX_UV 3700000
 
 typedef struct DijunBatteryRoSnapshot {
     int32_t capacity;            /* 0..100 % (UI normalized when custom cap + normalize active) */
@@ -24,6 +26,7 @@ typedef struct DijunBatteryRoSnapshot {
     int8_t  ui_normalized;       /* 1 when UI 100% linear normalization applied */
     int8_t  bypass_active;       /* 1 when zero-current bypass supply is active */
     int8_t  wireless_revchg_active; /* 1 when 10W wireless reverse charging is active */
+    int8_t  fg_unready;          /* 1 when fuelgauge published unready low-capacity transient */
     int32_t battery_health_pct;  /* 1..100 % real health = charge_full / charge_full_design */
     int32_t charge_full_mah;     /* real full capacity in mAh */
     int32_t charge_design_mah;   /* rated design capacity in mAh (6100) */
@@ -53,6 +56,8 @@ typedef struct DijunBatteryRoSnapshot {
 void dijun_battery_ro_set_sysroot(const char *root_dir);
 const char *dijun_battery_ro_get_sysroot(void);
 void dijun_battery_ro_set_battery_dir(const char *rel_or_abs_dir);
+int dijun_battery_ro_is_unready_low_transient(int32_t raw_cap, int32_t voltage_uv,
+                                              int8_t present, int cap_ok, int volt_ok);
 int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out);
 
 #ifdef __cplusplus

@@ -17,6 +17,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -35,7 +36,7 @@
 
 #include "dijun_gnss_proto.h"
 
-#define DIJUN_GNSS_ADAPTER_BUILD_ID "w43-p1-gnss-adapter-20261126"
+#define DIJUN_GNSS_ADAPTER_BUILD_ID "mod07-w1-gnss-adapter-20261205"
 #define DIJUN_GNSS_DEFAULT_LOG_PATH "/data/vendor/gnss/gnss_adapter_diag.log"
 #define DIJUN_GNSS_LOG_MAX_BYTES    (256U * 1024U)
 
@@ -60,6 +61,7 @@ typedef struct {
     uint32_t pending_cmds;
     uint8_t  want_started;
     uint8_t  want_meas;
+    uint8_t  has_agnss_srv;
     uint8_t  stop_requested;
     uint8_t  superseded;
     uint8_t  caps_reported;
@@ -78,17 +80,47 @@ static uint64_t        g_session_gen = 0;
 static SessionCtx     *g_active_ctx = NULL;
 static OhosGnssMeasurementCallbackIfaces g_cached_meas_cb;
 static int             g_has_cached_meas_cb = 0;
+static DijunGnssWireAgnssServer g_cached_agnss_srv;
+static int             g_has_cached_agnss_srv = 0;
 static uint32_t        g_agps_ack_count = 0;
+static uint32_t        g_fix_dropped_count = 0;
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t        g_log_bytes = 0;
 static int             g_log_header_written = 0;
 static int             g_log_capped = 0;
 
+static int adapter_path_has_dotdot(const char *p)
+{
+    if (!p) return 0;
+    const char *s = p;
+    while (*s != '\0') {
+        while (*s == '/') ++s;
+        if (*s == '\0') break;
+        const char *start = s;
+        while (*s != '\0' && *s != '/') {
+            if ((unsigned char)*s < 0x20u || (unsigned char)*s == 0x7Fu) return 1;
+            ++s;
+        }
+        if ((size_t)(s - start) == 2u && start[0] == '.' && start[1] == '.') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t adapter_monotonic_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
 static const char *get_diag_log_path(void)
 {
     const char *p = getenv("DIJUN_GNSS_ADAPTER_LOG");
-    if (p && p[0] == '/') {
+    if (p && p[0] == '/' && !adapter_path_has_dotdot(p)) {
         return p;
     }
     return DIJUN_GNSS_DEFAULT_LOG_PATH;
@@ -105,16 +137,123 @@ static const char *get_gnss_socket_path(void)
 
 static void diag_write_raw(const char *path, const char *line, size_t len, int truncate_first)
 {
-    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (truncate_first ? O_TRUNC : O_APPEND);
-    int fd = open(path, flags, 0666);
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | (truncate_first ? O_TRUNC : O_APPEND);
+    int fd = open(path, flags, 0644);
     if (fd < 0) return;
     size_t off = 0;
     while (off < len) {
         ssize_t w = write(fd, line + off, len - off);
-        if (w <= 0) break;
-        off += (size_t)w;
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        break;
     }
     close(fd);
+}
+
+static int is_valid_wgs84_lat_lon(double lat, double lon)
+{
+    if (!__builtin_isfinite(lat) || !__builtin_isfinite(lon)) return 0;
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return 0;
+    if (__builtin_fabs(lat) < 1e-6 && __builtin_fabs(lon) < 1e-6) return 0;
+    return 1;
+}
+
+static int validate_agnss_server_params(uint16_t type, const char *server, size_t len,
+                                        int32_t port, const char **out_reason)
+{
+    if (type < 1u || type > 8u) {
+        if (out_reason) *out_reason = "bad_type";
+        return -EINVAL;
+    }
+    if (port < 1 || port > 65535) {
+        if (out_reason) *out_reason = "bad_port";
+        return -EINVAL;
+    }
+    if (!server || len == 0u) {
+        if (out_reason) *out_reason = "empty_host";
+        return -EINVAL;
+    }
+    if (len >= 128u) {
+        if (out_reason) *out_reason = "host_too_long";
+        return -EINVAL;
+    }
+    int has_colon = 0;
+    int all_digits_or_dot = 1;
+    int dot_cnt = 0;
+    char zbuf[128];
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)server[i];
+        if (c == '\0') {
+            if (out_reason) *out_reason = "embedded_nul";
+            return -EINVAL;
+        }
+        if (c <= 0x20u || c >= 0x7Fu) {
+            if (out_reason) *out_reason = "bad_char";
+            return -EINVAL;
+        }
+        if (c == ':') has_colon = 1;
+        if (c == '.') {
+            dot_cnt++;
+        } else if (c < '0' || c > '9') {
+            all_digits_or_dot = 0;
+        }
+        zbuf[i] = (char)c;
+    }
+    zbuf[len] = '\0';
+    if (has_colon) {
+        struct in6_addr v6;
+        if (inet_pton(AF_INET6, zbuf, &v6) != 1) {
+            if (out_reason) *out_reason = "bad_ipv6";
+            return -EINVAL;
+        }
+        return 0;
+    }
+    if (all_digits_or_dot && dot_cnt > 0) {
+        struct in_addr v4;
+        if (inet_pton(AF_INET, zbuf, &v4) != 1) {
+            if (out_reason) *out_reason = "bad_ipv4";
+            return -EINVAL;
+        }
+        return 0;
+    }
+    if (server[0] == '.' || server[0] == '-' ||
+        server[len - 1u] == '.' || server[len - 1u] == '-') {
+        if (out_reason) *out_reason = "bad_host_edge";
+        return -EINVAL;
+    }
+    size_t label_len = 0u;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)server[i];
+        if (c == '.') {
+            if (label_len == 0u || label_len > 63u || server[i - 1u] == '-') {
+                if (out_reason) *out_reason = "bad_label";
+                return -EINVAL;
+            }
+            label_len = 0u;
+            continue;
+        }
+        int ok = (c >= 'a' && c <= 'z') ||
+                 (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') ||
+                 c == '-';
+        if (!ok || (label_len == 0u && c == '-')) {
+            if (out_reason) *out_reason = "bad_host_char";
+            return -EINVAL;
+        }
+        label_len++;
+        if (label_len > 63u) {
+            if (out_reason) *out_reason = "label_too_long";
+            return -EINVAL;
+        }
+    }
+    if (label_len == 0u || label_len > 63u) {
+        if (out_reason) *out_reason = "bad_label";
+        return -EINVAL;
+    }
+    return 0;
 }
 
 static void diag_log(const char *fmt, ...)
@@ -134,13 +273,19 @@ static void diag_log(const char *fmt, ...)
         g_log_header_written = 1;
         int need_trunc = 0;
         struct stat st;
-        if (stat(path, &st) == 0 && st.st_size > 0) {
-            if ((uint64_t)st.st_size >= (uint64_t)(DIJUN_GNSS_LOG_MAX_BYTES - 8192U)) {
-                /* Rotate capped/stale log cleanly on process start so new boot is observable */
-                need_trunc = 1;
-                g_log_bytes = 0;
-            } else {
-                g_log_bytes = (uint32_t)st.st_size;
+        if (lstat(path, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                pthread_mutex_unlock(&g_log_lock);
+                return;
+            }
+            if (st.st_size > 0) {
+                if ((uint64_t)st.st_size >= (uint64_t)(DIJUN_GNSS_LOG_MAX_BYTES - 8192U)) {
+                    /* Rotate capped/stale log cleanly on process start so new boot is observable */
+                    need_trunc = 1;
+                    g_log_bytes = 0;
+                } else {
+                    g_log_bytes = (uint32_t)st.st_size;
+                }
             }
         }
         char hdr[192];
@@ -157,20 +302,21 @@ static void diag_log(const char *fmt, ...)
     }
 
     int pfx = snprintf(line, sizeof(line), "[%ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000L);
-    if (pfx < 0 || (size_t)pfx >= sizeof(line)) {
+    if (pfx < 0 || (size_t)pfx >= sizeof(line) - 2U) {
         pthread_mutex_unlock(&g_log_lock);
         return;
     }
+    size_t body_cap = sizeof(line) - (size_t)pfx - 1U;
     va_list ap;
     va_start(ap, fmt);
-    int body = vsnprintf(line + pfx, sizeof(line) - (size_t)pfx, fmt, ap);
+    int body = vsnprintf(line + pfx, body_cap, fmt, ap);
     va_end(ap);
     if (body < 0) {
         pthread_mutex_unlock(&g_log_lock);
         return;
     }
-    size_t total = (size_t)pfx + (size_t)body;
-    if (total >= sizeof(line) - 1U) total = sizeof(line) - 2U;
+    size_t body_len = ((size_t)body >= body_cap) ? (body_cap - 1U) : (size_t)body;
+    size_t total = (size_t)pfx + body_len;
     if (total == 0 || line[total - 1U] != '\n') line[total++] = '\n';
     line[total] = '\0';
 
@@ -250,21 +396,40 @@ static int send_wire_cmd(int fd, uint16_t msg_type, const void *payload, uint32_
     return rc;
 }
 
-static int recv_exact_cancellable(int sock_fd, int wake_fd, void *buf, size_t len)
+/* Reads exact len bytes. When allow_wake != 0 and off == 0 (between frames),
+ * blocks indefinitely in poll(-1) for zero idle wakeups (#10B deep sleep) and
+ * returns 2 on wake_pipe activity. Mid-frame (allow_wake == 0 or off > 0), never
+ * tears down a healthy connection on wake_pipe and uses a bounded 500ms deadline. */
+static int recv_exact_cancellable(int sock_fd, int wake_fd, void *buf, size_t len, int allow_wake)
 {
     uint8_t *p = (uint8_t *)buf;
     size_t off = 0;
+    uint64_t mid_deadline = (allow_wake == 0) ? (adapter_monotonic_ms() + 500ULL) : 0ULL;
     while (off < len) {
         struct pollfd pfds[2];
+        nfds_t nfds = 1;
+        int timeout_ms = -1;
         pfds[0].fd = sock_fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
-        pfds[1].fd = wake_fd; pfds[1].events = POLLIN; pfds[1].revents = 0;
-        int prc = poll(pfds, 2, 100);
+        if (allow_wake && off == 0 && wake_fd >= 0) {
+            pfds[1].fd = wake_fd; pfds[1].events = POLLIN; pfds[1].revents = 0;
+            nfds = 2;
+            timeout_ms = -1;
+        } else {
+            if (mid_deadline == 0ULL) {
+                mid_deadline = adapter_monotonic_ms() + 500ULL;
+            }
+            uint64_t now = adapter_monotonic_ms();
+            if (now >= mid_deadline) return -ETIMEDOUT;
+            uint64_t rem = mid_deadline - now;
+            timeout_ms = (rem > 500ULL) ? 500 : (int)rem;
+        }
+        int prc = poll(pfds, nfds, timeout_ms);
         if (prc < 0) {
             if (errno == EINTR) continue;
             return -errno;
         }
-        if (prc == 0) return 1; /* idle tick */
-        if ((pfds[1].revents & POLLIN) != 0 && off == 0) {
+        if (prc == 0) return -ETIMEDOUT;
+        if (nfds == 2 && (pfds[1].revents & POLLIN) != 0 && off == 0) {
             return 2; /* wake requested cleanly between frames */
         }
         if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 &&
@@ -346,28 +511,99 @@ static void handle_frame(SessionCtx *ctx, const DijunGnssFrameHdr *hdr, const ui
         if (hdr->payload_len >= sizeof(DijunGnssWireLocation) && has_cb && cb.locationUpdate) {
             DijunGnssWireLocation wl;
             memcpy(&wl, payload, sizeof(wl));
+            if ((wl.field_flags & OHOS_LOC_LAT_LON_VALID) == 0u ||
+                !is_valid_wgs84_lat_lon(wl.latitude, wl.longitude)) {
+                uint32_t dcnt = 0u;
+                pthread_mutex_lock(&g_mgr_lock);
+                dcnt = ++g_fix_dropped_count;
+                pthread_mutex_unlock(&g_mgr_lock);
+                diag_log("fix-dropped reason=invalid_coord flags=0x%x dropped=%u",
+                         (unsigned)wl.field_flags, dcnt);
+                break;
+            }
             OhosGnssLocation loc;
             memset(&loc, 0, sizeof(loc));
-            loc.size               = sizeof(loc);
-            loc.fieldFlags         = wl.field_flags;
-            loc.latitude           = wl.latitude;
-            loc.longitude          = wl.longitude;
-            loc.altitude           = wl.altitude;
-            loc.horizontalAccuracy = wl.horizontal_accuracy;
-            loc.speed              = wl.speed;
-            loc.bearing            = wl.bearing;
-            loc.verticalAccuracy   = wl.vertical_accuracy;
-            loc.speedAccuracy      = wl.speed_accuracy;
-            loc.bearingAccuracy    = wl.bearing_accuracy;
-            loc.timeForFix         = wl.time_for_fix;
-            loc.timeSinceBoot      = wl.time_since_boot;
-            loc.timeUncertainty    = wl.time_uncertainty;
+            loc.size            = sizeof(loc);
+            loc.fieldFlags      = wl.field_flags;
+            loc.latitude        = wl.latitude;
+            loc.longitude       = wl.longitude;
+            loc.timeForFix      = wl.time_for_fix;
+            loc.timeSinceBoot   = wl.time_since_boot;
+            loc.timeUncertainty = wl.time_uncertainty;
+
+            int alt_sanitized = 0;
+            if ((loc.fieldFlags & OHOS_LOC_ALTITUDE_VALID) != 0u) {
+                if (__builtin_isfinite(wl.altitude) &&
+                    wl.altitude >= -500.0 && wl.altitude <= 100000.0) {
+                    loc.altitude = wl.altitude;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_ALTITUDE_VALID;
+                    loc.altitude = 0.0;
+                    alt_sanitized = 1;
+                }
+            }
+            if ((loc.fieldFlags & OHOS_LOC_H_ACC_VALID) != 0u) {
+                if (__builtin_isfinite(wl.horizontal_accuracy) &&
+                    wl.horizontal_accuracy >= 0.0f && wl.horizontal_accuracy <= 50000.0f) {
+                    loc.horizontalAccuracy = wl.horizontal_accuracy;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_H_ACC_VALID;
+                    loc.horizontalAccuracy = 0.0f;
+                }
+            }
+            if ((loc.fieldFlags & OHOS_LOC_SPEED_VALID) != 0u) {
+                if (__builtin_isfinite(wl.speed) && wl.speed >= 0.0f && wl.speed <= 1000.0f) {
+                    loc.speed = wl.speed;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_SPEED_VALID;
+                    loc.speed = 0.0f;
+                }
+            }
+            if ((loc.fieldFlags & OHOS_LOC_BEARING_VALID) != 0u) {
+                if (__builtin_isfinite(wl.bearing) && wl.bearing >= 0.0f && wl.bearing <= 360.0f) {
+                    loc.bearing = wl.bearing;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_BEARING_VALID;
+                    loc.bearing = 0.0f;
+                }
+            }
+            if ((loc.fieldFlags & OHOS_LOC_V_ACC_VALID) != 0u) {
+                if (__builtin_isfinite(wl.vertical_accuracy) &&
+                    wl.vertical_accuracy >= 0.0f && wl.vertical_accuracy <= 50000.0f) {
+                    loc.verticalAccuracy = wl.vertical_accuracy;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_V_ACC_VALID;
+                    loc.verticalAccuracy = 0.0f;
+                }
+            }
+            if ((loc.fieldFlags & OHOS_LOC_S_ACC_VALID) != 0u) {
+                if (__builtin_isfinite(wl.speed_accuracy) &&
+                    wl.speed_accuracy >= 0.0f && wl.speed_accuracy <= 1000.0f) {
+                    loc.speedAccuracy = wl.speed_accuracy;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_S_ACC_VALID;
+                    loc.speedAccuracy = 0.0f;
+                }
+            }
+            if ((loc.fieldFlags & OHOS_LOC_B_ACC_VALID) != 0u) {
+                if (__builtin_isfinite(wl.bearing_accuracy) &&
+                    wl.bearing_accuracy >= 0.0f && wl.bearing_accuracy <= 360.0f) {
+                    loc.bearingAccuracy = wl.bearing_accuracy;
+                } else {
+                    loc.fieldFlags &= ~OHOS_LOC_B_ACC_VALID;
+                    loc.bearingAccuracy = 0.0f;
+                }
+            }
+            const char *src_lbl = ((loc.fieldFlags & OHOS_LOC_H_ACC_VALID) == 0u)
+                                      ? "unknown"
+                                      : ((loc.horizontalAccuracy > 25.0f) ? "nlp_hybrid" : "hw_gnss");
             /* Privacy-safe diag marker (zero raw coordinates or altitude values in logs) */
-            diag_log("fix-delivered flags=0x%x alt_valid=%u acc=%.1fm src=%s",
-                     (unsigned)wl.field_flags,
-                     (unsigned)((wl.field_flags & OHOS_LOC_ALTITUDE_VALID) != 0u ? 1u : 0u),
-                     (double)wl.horizontal_accuracy,
-                     (wl.horizontal_accuracy > 25.0f) ? "nlp_hybrid" : "hw_gnss");
+            diag_log("fix-delivered flags=0x%x alt_valid=%u alt_san=%d acc=%.1fm src=%s",
+                     (unsigned)loc.fieldFlags,
+                     (unsigned)((loc.fieldFlags & OHOS_LOC_ALTITUDE_VALID) != 0u ? 1u : 0u),
+                     alt_sanitized,
+                     (double)loc.horizontalAccuracy,
+                     src_lbl);
             cb.locationUpdate(&loc);
         }
         break;
@@ -391,10 +627,10 @@ static void handle_frame(SessionCtx *ctx, const DijunGnssFrameHdr *hdr, const ui
                         st->list[i].size              = sizeof(OhosGnssSatelliteInfo);
                         st->list[i].satelliteId       = wi.satellite_id;
                         st->list[i].constellationType = wi.constellation_type;
-                        st->list[i].cn0               = wi.cn0;
-                        st->list[i].elevation         = wi.elevation;
-                        st->list[i].azimuth           = wi.azimuth;
-                        st->list[i].carrierFrequency  = wi.carrier_frequency;
+                        st->list[i].cn0               = __builtin_isfinite(wi.cn0) ? wi.cn0 : 0.0f;
+                        st->list[i].elevation         = __builtin_isfinite(wi.elevation) ? wi.elevation : 0.0f;
+                        st->list[i].azimuth           = __builtin_isfinite(wi.azimuth) ? wi.azimuth : 0.0f;
+                        st->list[i].carrierFrequency  = __builtin_isfinite(wi.carrier_frequency) ? wi.carrier_frequency : 0.0f;
                         st->list[i].additionalInfo    = wi.additional_info;
                     }
                     cb.svStatusCallback(st);
@@ -438,11 +674,14 @@ static void handle_frame(SessionCtx *ctx, const DijunGnssFrameHdr *hdr, const ui
             pthread_mutex_lock(&g_mgr_lock);
             g_agps_ack_count = ack.injected_count;
             pthread_mutex_unlock(&g_mgr_lock);
-            diag_log("agps_ack cmd=0x%x rc=%d total=%u", ack.cmd_opcode, ack.status, ack.injected_count);
+            diag_log("agps_ack cmd=0x%x ok=%d rc=%d total=%u",
+                     (unsigned)ack.cmd_opcode, (ack.status == 0) ? 1 : 0,
+                     (int)ack.status, ack.injected_count);
         }
         break;
 
     default:
+        diag_log("frame-ignored type=0x%x plen=%u", (unsigned)hdr->msg_type, hdr->payload_len);
         break;
     }
 }
@@ -450,6 +689,7 @@ static void handle_frame(SessionCtx *ctx, const DijunGnssFrameHdr *hdr, const ui
 static int flush_pending_cmds(SessionCtx *ctx)
 {
     uint32_t mask = 0u;
+    uint32_t sent = 0u;
     DijunGnssWireAgpsTime     pt;
     DijunGnssWireAgpsLoc      pl;
     DijunGnssWireAgnssServer  ps;
@@ -466,39 +706,81 @@ static int flush_pending_cmds(SessionCtx *ctx)
     pd = ctx->pend_del;
     pthread_mutex_unlock(&g_mgr_lock);
 
-    if (ctx->sock_fd < 0 || mask == 0u) return 0;
+    if (mask == 0u) return 0;
+    if (ctx->sock_fd < 0) {
+        pthread_mutex_lock(&g_mgr_lock);
+        ctx->pending_cmds |= mask;
+        pthread_mutex_unlock(&g_mgr_lock);
+        return -ENOTCONN;
+    }
 
     int rc = 0;
     if (rc == 0 && (mask & DIJUN_PEND_MEAS_ENABLE)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_MEAS_ENABLE, NULL, 0u);
+        if (rc == 0) sent |= DIJUN_PEND_MEAS_ENABLE;
         diag_log("cmd-sent op=MEAS_ENABLE rc=%d", rc);
     }
     if (rc == 0 && (mask & DIJUN_PEND_MEAS_DISABLE)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_MEAS_DISABLE, NULL, 0u);
+        if (rc == 0) sent |= DIJUN_PEND_MEAS_DISABLE;
         diag_log("cmd-sent op=MEAS_DISABLE rc=%d", rc);
-    }
-    if (rc == 0 && (mask & DIJUN_PEND_INJ_TIME)) {
-        rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_INJECT_TIME, &pt, sizeof(pt));
-    }
-    if (rc == 0 && (mask & DIJUN_PEND_INJ_LOC)) {
-        rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_INJECT_LOCATION, &pl, sizeof(pl));
     }
     if (rc == 0 && (mask & DIJUN_PEND_AGNSS_SRV)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_SET_AGNSS_SERVER, &ps, sizeof(ps));
+        if (rc == 0) sent |= DIJUN_PEND_AGNSS_SRV;
+        diag_log("cmd-sent op=SET_AGNSS_SERVER type=%u port=%d host_len=%zu rc=%d",
+                 (unsigned)ps.agnss_type, ps.port,
+                 strnlen(ps.host, sizeof(ps.host)), rc);
+    }
+    if (rc == 0 && (mask & DIJUN_PEND_INJ_TIME)) {
+        rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_INJECT_TIME, &pt, sizeof(pt));
+        if (rc == 0) sent |= DIJUN_PEND_INJ_TIME;
+        diag_log("cmd-sent op=INJECT_TIME unc_ms=%d rc=%d", pt.uncertainty_ms, rc);
+    }
+    if (rc == 0 && (mask & DIJUN_PEND_INJ_LOC)) {
+        rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_INJECT_LOCATION, &pl, sizeof(pl));
+        if (rc == 0) sent |= DIJUN_PEND_INJ_LOC;
+        diag_log("cmd-sent op=INJECT_LOCATION acc=%.1fm rc=%d", (double)pl.accuracy_m, rc);
     }
     if (rc == 0 && (mask & DIJUN_PEND_REF_LOC)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_SET_REF_LOCATION, &pr, sizeof(pr));
+        if (rc == 0) sent |= DIJUN_PEND_REF_LOC;
+        diag_log("cmd-sent op=SET_REF_LOCATION cell_type=%u mcc=%u rc=%d",
+                 pr.cell_type, pr.mcc, rc);
     }
     if (rc == 0 && (mask & DIJUN_PEND_DEL_AIDING)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_DELETE_AIDING, &pd, sizeof(pd));
+        if (rc == 0) sent |= DIJUN_PEND_DEL_AIDING;
+        diag_log("cmd-sent op=DELETE_AIDING flags=0x%x rc=%d", (unsigned)pd.flags, rc);
     }
     if (rc == 0 && (mask & DIJUN_PEND_START)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_START, NULL, 0u);
+        if (rc == 0) sent |= DIJUN_PEND_START;
         diag_log("cmd-sent op=START rc=%d", rc);
     }
     if (rc == 0 && (mask & DIJUN_PEND_STOP)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_STOP, NULL, 0u);
+        if (rc == 0) sent |= DIJUN_PEND_STOP;
         diag_log("cmd-sent op=STOP rc=%d", rc);
+    }
+    if (rc != 0) {
+        uint32_t unsent = mask & ~sent;
+        if (unsent != 0u) {
+            pthread_mutex_lock(&g_mgr_lock);
+            /* Filter stale start/stop and meas bits against latest desired state. */
+            if (ctx->want_started) {
+                unsent &= ~DIJUN_PEND_STOP;
+            } else {
+                unsent &= ~DIJUN_PEND_START;
+            }
+            if (ctx->want_meas) {
+                unsent &= ~DIJUN_PEND_MEAS_DISABLE;
+            } else {
+                unsent &= ~DIJUN_PEND_MEAS_ENABLE;
+            }
+            ctx->pending_cmds |= unsent;
+            pthread_mutex_unlock(&g_mgr_lock);
+        }
     }
     return rc;
 }
@@ -508,6 +790,9 @@ static void *gnss_rx_thread(void *raw)
     SessionCtx *ctx = (SessionCtx *)raw;
     uint8_t *payload = (uint8_t *)malloc(DIJUN_GNSS_MAX_PAYLOAD);
     if (!payload) {
+        pthread_mutex_lock(&g_mgr_lock);
+        if (g_active_ctx == ctx) g_active_ctx = NULL;
+        pthread_mutex_unlock(&g_mgr_lock);
         if (ctx->wake_pipe[0] >= 0) close(ctx->wake_pipe[0]);
         if (ctx->wake_pipe[1] >= 0) close(ctx->wake_pipe[1]);
         free(ctx);
@@ -536,6 +821,14 @@ static void *gnss_rx_thread(void *raw)
     }
 
     const char *sock_path = get_gnss_socket_path();
+    static const int k_conn_backoff_ms[] = { 150, 300, 600, 1200, 2500, 5000 };
+    const int n_bk = (int)(sizeof(k_conn_backoff_ms) / sizeof(k_conn_backoff_ms[0]));
+    int conn_backoff_idx = 0;
+    int got_valid_frame = 0;
+    uint64_t conn_start_ms = 0ULL;
+    uint64_t next_conn_ms = 0ULL;
+    uint64_t last_drop_ms = 0ULL;
+
     for (;;) {
         pthread_mutex_lock(&g_mgr_lock);
         stopped = ctx->stop_requested || ctx->superseded;
@@ -543,16 +836,42 @@ static void *gnss_rx_thread(void *raw)
         if (stopped) break;
 
         if (ctx->sock_fd < 0) {
-            ctx->sock_fd = connect_bridge_nonblock(sock_path);
-            if (ctx->sock_fd < 0) {
+            uint64_t now_ms = adapter_monotonic_ms();
+            if (next_conn_ms > now_ms) {
+                uint64_t rem = next_conn_ms - now_ms;
+                int wait_ms = (rem > 5000ULL) ? 5000 : (int)rem;
                 struct pollfd pfd = { .fd = ctx->wake_pipe[0], .events = POLLIN, .revents = 0 };
-                (void)poll(&pfd, 1, 150);
-                if ((pfd.revents & POLLIN) != 0) drain_wake_pipe(ctx->wake_pipe[0]);
+                (void)poll(&pfd, 1, wait_ms);
+                if ((pfd.revents & POLLIN) != 0) {
+                    drain_wake_pipe(ctx->wake_pipe[0]);
+                    pthread_mutex_lock(&g_mgr_lock);
+                    stopped = ctx->stop_requested || ctx->superseded;
+                    pthread_mutex_unlock(&g_mgr_lock);
+                    if (stopped) break;
+                    /* Allow fast retry on new command while preserving >=100ms anti-spin cooldown. */
+                    conn_backoff_idx = 0;
+                    uint64_t wnow = adapter_monotonic_ms();
+                    uint64_t earliest = (last_drop_ms > 0ULL) ? (last_drop_ms + 100ULL) : wnow;
+                    next_conn_ms = (wnow >= earliest) ? wnow : earliest;
+                }
                 continue;
             }
-            /* Re-arm persistent session state on every connect/reconnect so START is never lost */
-            uint8_t replay_start = 0u, replay_meas = 0u;
+            ctx->sock_fd = connect_bridge_nonblock(sock_path);
+            if (ctx->sock_fd < 0) {
+                int wait_ms = k_conn_backoff_ms[(conn_backoff_idx < n_bk) ? conn_backoff_idx : (n_bk - 1)];
+                if (conn_backoff_idx + 1 < n_bk) conn_backoff_idx++;
+                next_conn_ms = adapter_monotonic_ms() + (uint64_t)wait_ms;
+                continue;
+            }
+            conn_start_ms = adapter_monotonic_ms();
+            got_valid_frame = 0;
+            /* Re-arm persistent session state on every connect/reconnect so AGNSS & START are never lost */
+            uint8_t replay_start = 0u, replay_meas = 0u, replay_agnss = 0u;
             pthread_mutex_lock(&g_mgr_lock);
+            if (ctx->has_agnss_srv) {
+                ctx->pending_cmds |= DIJUN_PEND_AGNSS_SRV;
+                replay_agnss = 1u;
+            }
             if (ctx->want_meas) {
                 ctx->pending_cmds |= DIJUN_PEND_MEAS_ENABLE;
                 replay_meas = 1u;
@@ -565,47 +884,85 @@ static void *gnss_rx_thread(void *raw)
             pthread_mutex_unlock(&g_mgr_lock);
 
             int erc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_ENABLE, NULL, 0u);
-            diag_log("bridge-connected sock=%s enable_rc=%d replay_start=%u replay_meas=%u",
-                     sock_path, erc, (unsigned)replay_start, (unsigned)replay_meas);
-            if (erc != 0 || flush_pending_cmds(ctx) != 0) {
+            diag_log("bridge-connected sock=%s enable_rc=%d replay_agnss=%u replay_start=%u replay_meas=%u",
+                     sock_path, erc, (unsigned)replay_agnss, (unsigned)replay_start, (unsigned)replay_meas);
+            int frc = (erc == 0) ? flush_pending_cmds(ctx) : erc;
+            if (frc != 0) {
+                diag_log("bridge-disconnected reason=init_flush rc=%d", frc);
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;
+                last_drop_ms = adapter_monotonic_ms();
+                int wait_ms = k_conn_backoff_ms[(conn_backoff_idx < n_bk) ? conn_backoff_idx : (n_bk - 1)];
+                if (conn_backoff_idx + 1 < n_bk) conn_backoff_idx++;
+                next_conn_ms = last_drop_ms + (uint64_t)wait_ms;
                 continue;
             }
         }
 
-        if (flush_pending_cmds(ctx) != 0) {
+        int frc = flush_pending_cmds(ctx);
+        if (frc != 0) {
+            diag_log("bridge-disconnected reason=flush rc=%d", frc);
             close(ctx->sock_fd);
             ctx->sock_fd = -1;
+            last_drop_ms = adapter_monotonic_ms();
+            if (got_valid_frame || (conn_start_ms > 0ULL && last_drop_ms >= conn_start_ms + 2000ULL)) {
+                conn_backoff_idx = 0;
+            }
+            int wait_ms = k_conn_backoff_ms[(conn_backoff_idx < n_bk) ? conn_backoff_idx : (n_bk - 1)];
+            if (conn_backoff_idx + 1 < n_bk) conn_backoff_idx++;
+            next_conn_ms = last_drop_ms + (uint64_t)wait_ms;
             continue;
         }
 
         DijunGnssFrameHdr hdr;
-        int rc = recv_exact_cancellable(ctx->sock_fd, ctx->wake_pipe[0], &hdr, sizeof(hdr));
-        if (rc == 1) continue;
+        int rc = recv_exact_cancellable(ctx->sock_fd, ctx->wake_pipe[0], &hdr, sizeof(hdr), 1);
         if (rc == 2) {
             drain_wake_pipe(ctx->wake_pipe[0]);
             continue;
         }
         if (rc < 0) {
+            diag_log("bridge-disconnected reason=recv_hdr rc=%d", rc);
             close(ctx->sock_fd);
             ctx->sock_fd = -1;
+            last_drop_ms = adapter_monotonic_ms();
+            if (got_valid_frame || (conn_start_ms > 0ULL && last_drop_ms >= conn_start_ms + 2000ULL)) {
+                conn_backoff_idx = 0;
+            }
+            int wait_ms = k_conn_backoff_ms[(conn_backoff_idx < n_bk) ? conn_backoff_idx : (n_bk - 1)];
+            if (conn_backoff_idx + 1 < n_bk) conn_backoff_idx++;
+            next_conn_ms = last_drop_ms + (uint64_t)wait_ms;
             continue;
         }
         if (hdr.magic != DIJUN_GNSS_WIRE_MAGIC || hdr.version != DIJUN_GNSS_WIRE_VERSION ||
             hdr.payload_len > DIJUN_GNSS_MAX_PAYLOAD) {
+            diag_log("bridge-disconnected reason=bad_hdr magic=0x%x ver=%u plen=%u",
+                     hdr.magic, (unsigned)hdr.version, hdr.payload_len);
             close(ctx->sock_fd);
             ctx->sock_fd = -1;
+            last_drop_ms = adapter_monotonic_ms();
+            int wait_ms = k_conn_backoff_ms[(conn_backoff_idx < n_bk) ? conn_backoff_idx : (n_bk - 1)];
+            if (conn_backoff_idx + 1 < n_bk) conn_backoff_idx++;
+            next_conn_ms = last_drop_ms + (uint64_t)wait_ms;
             continue;
         }
         if (hdr.payload_len > 0u) {
-            rc = recv_exact_cancellable(ctx->sock_fd, ctx->wake_pipe[0], payload, hdr.payload_len);
+            rc = recv_exact_cancellable(ctx->sock_fd, ctx->wake_pipe[0], payload, hdr.payload_len, 0);
             if (rc != 0) {
+                diag_log("bridge-disconnected reason=recv_payload rc=%d", rc);
                 close(ctx->sock_fd);
                 ctx->sock_fd = -1;
+                last_drop_ms = adapter_monotonic_ms();
+                if (got_valid_frame || (conn_start_ms > 0ULL && last_drop_ms >= conn_start_ms + 2000ULL)) {
+                    conn_backoff_idx = 0;
+                }
+                int wait_ms = k_conn_backoff_ms[(conn_backoff_idx < n_bk) ? conn_backoff_idx : (n_bk - 1)];
+                if (conn_backoff_idx + 1 < n_bk) conn_backoff_idx++;
+                next_conn_ms = last_drop_ms + (uint64_t)wait_ms;
                 continue;
             }
         }
+        got_valid_frame = 1;
+        conn_backoff_idx = 0;
         handle_frame(ctx, &hdr, payload);
     }
 
@@ -659,12 +1016,18 @@ static int dijun_enable_gnss(OhosGnssCallbackStruct *callbacks)
         wake_ctx_locked(g_active_ctx);
     }
     g_session_gen++;
-    ctx->gen = g_session_gen;
+    uint64_t local_gen = g_session_gen;
+    ctx->gen = local_gen;
     if (g_has_cached_meas_cb) {
         ctx->meas_cb     = g_cached_meas_cb;
         ctx->has_meas_cb = 1;
         ctx->want_meas   = 1u;
         ctx->pending_cmds |= DIJUN_PEND_MEAS_ENABLE;
+    }
+    if (g_has_cached_agnss_srv) {
+        ctx->pend_srv      = g_cached_agnss_srv;
+        ctx->has_agnss_srv = 1u;
+        ctx->pending_cmds |= DIJUN_PEND_AGNSS_SRV;
     }
     g_active_ctx = ctx;
     pthread_mutex_unlock(&g_mgr_lock);
@@ -682,9 +1045,10 @@ static int dijun_enable_gnss(OhosGnssCallbackStruct *callbacks)
         close(ctx->wake_pipe[0]);
         close(ctx->wake_pipe[1]);
         free(ctx);
+        diag_log("enableGnss fail reason=pthread_create rc=%d", rc);
         return -EAGAIN;
     }
-    diag_log("enableGnss async_armed=1 gen=%llu", (unsigned long long)ctx->gen);
+    diag_log("enableGnss async_armed=1 gen=%llu", (unsigned long long)local_gen);
     return 0;
 }
 
@@ -738,24 +1102,55 @@ static int dijun_stop_gnss(uint32_t type)
 
 static int dijun_inject_ref_info(int type, void *data, int length)
 {
-    if (!data || length <= 0) return -EINVAL;
+    if (!data || length <= 0) {
+        diag_log("injectRefInfo reject reason=null_or_len type=%d len=%d", type, length);
+        return -EINVAL;
+    }
+    DijunGnssWireAgpsTime local_time;
+    DijunGnssWireAgpsLoc  local_loc;
+    if (type == OHOS_GNSS_REF_TIME) {
+        if ((size_t)length < sizeof(local_time)) {
+            diag_log("injectRefInfo reject reason=short_time len=%d", length);
+            return -EINVAL;
+        }
+        memcpy(&local_time, data, sizeof(local_time));
+        if (local_time.time_ms <= 0 || local_time.uncertainty_ms < 0) {
+            diag_log("injectRefInfo reject reason=bad_time unc=%d", local_time.uncertainty_ms);
+            return -EINVAL;
+        }
+    } else if (type == OHOS_GNSS_REF_LOCATION || type == OHOS_GNSS_REF_BEST_LOC) {
+        if ((size_t)length < sizeof(local_loc)) {
+            diag_log("injectRefInfo reject reason=short_loc len=%d", length);
+            return -EINVAL;
+        }
+        memcpy(&local_loc, data, sizeof(local_loc));
+        if (!is_valid_wgs84_lat_lon(local_loc.latitude, local_loc.longitude) ||
+            !__builtin_isfinite(local_loc.accuracy_m) ||
+            local_loc.accuracy_m < 0.0f || local_loc.accuracy_m > 50000.0f) {
+            diag_log("injectRefInfo reject reason=invalid_coord type=%d", type);
+            return -EINVAL;
+        }
+    } else {
+        diag_log("injectRefInfo reject reason=unknown_type type=%d len=%d", type, length);
+        return -EINVAL;
+    }
+
     pthread_mutex_lock(&g_mgr_lock);
     if (!g_active_ctx) {
         pthread_mutex_unlock(&g_mgr_lock);
+        diag_log("injectRefInfo reject reason=no_active_ctx type=%d", type);
         return -ENODEV;
     }
-    if (type == OHOS_GNSS_REF_TIME && (size_t)length >= sizeof(DijunGnssWireAgpsTime)) {
-        memcpy(&g_active_ctx->pend_time, data, sizeof(DijunGnssWireAgpsTime));
+    if (type == OHOS_GNSS_REF_TIME) {
+        g_active_ctx->pend_time = local_time;
         g_active_ctx->pending_cmds |= DIJUN_PEND_INJ_TIME;
-        wake_ctx_locked(g_active_ctx);
-    } else if ((type == OHOS_GNSS_REF_LOCATION || type == OHOS_GNSS_REF_BEST_LOC) &&
-               (size_t)length >= sizeof(DijunGnssWireAgpsLoc)) {
-        memcpy(&g_active_ctx->pend_loc, data, sizeof(DijunGnssWireAgpsLoc));
+    } else {
+        g_active_ctx->pend_loc = local_loc;
         g_active_ctx->pending_cmds |= DIJUN_PEND_INJ_LOC;
-        wake_ctx_locked(g_active_ctx);
     }
+    wake_ctx_locked(g_active_ctx);
     pthread_mutex_unlock(&g_mgr_lock);
-    diag_log("injectRefInfo type=%d len=%d", type, length);
+    diag_log("injectRefInfo queued type=%d len=%d", type, length);
     return 0;
 }
 
@@ -847,16 +1242,16 @@ static int dijun_agnss_set_ref_loc(const void *refLoc)
      * before RIL bridge wrote its cell_info snapshot. */
     if (local_ref.mcc > 0 && local_ref.cid > 0) {
         const char *cpath = getenv("DIJUN_GNSS_CELL_INFO_PATH");
-        if (!cpath || !cpath[0]) cpath = "/data/vendor/gnss/cell_info.txt";
+        if (!cpath || !cpath[0] || adapter_path_has_dotdot(cpath)) cpath = "/data/vendor/gnss/cell_info.txt";
         struct stat st;
-        if (stat(cpath, &st) != 0 || st.st_size == 0) {
-            int fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (lstat(cpath, &st) != 0 || (S_ISREG(st.st_mode) && st.st_size == 0)) {
+            int fd = open(cpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
             if (fd >= 0) {
                 char line[96];
                 int n = snprintf(line, sizeof(line), "%u,%u,%u,%llu,-85\n",
                                  (unsigned)local_ref.mcc, (unsigned)local_ref.mnc,
                                  (unsigned)local_ref.lac, (unsigned long long)local_ref.cid);
-                if (n > 0) {
+                if (n > 0 && (size_t)n < sizeof(line)) {
                     ssize_t wr = write(fd, line, (size_t)n);
                     (void)wr;
                 }
@@ -877,22 +1272,98 @@ static int dijun_agnss_set_setid(uint16_t type, const char *setid, size_t len)
 
 static int dijun_agnss_set_server(uint16_t type, const char *server, size_t len, int32_t port)
 {
-    if (!server || len == 0u) return -EINVAL;
+    const char *reason = NULL;
+    if (validate_agnss_server_params(type, server, len, port, &reason) != 0) {
+        diag_log("agnss_set_server reject reason=%s type=%u port=%d len=%zu",
+                 reason ? reason : "invalid", (unsigned)type, port, len);
+        return -EINVAL;
+    }
+    DijunGnssWireAgnssServer srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.agnss_type = type;
+    srv.reserved   = 0u;
+    srv.port       = port;
+    memcpy(srv.host, server, len);
+    srv.host[len]  = '\0';
+
+    int has_ctx = 0;
     pthread_mutex_lock(&g_mgr_lock);
+    g_cached_agnss_srv     = srv;
+    g_has_cached_agnss_srv = 1;
     if (g_active_ctx) {
-        memset(&g_active_ctx->pend_srv, 0, sizeof(g_active_ctx->pend_srv));
-        g_active_ctx->pend_srv.agnss_type = type;
-        g_active_ctx->pend_srv.port       = port;
-        size_t clen = len < (sizeof(g_active_ctx->pend_srv.host) - 1u)
-                          ? len
-                          : (sizeof(g_active_ctx->pend_srv.host) - 1u);
-        memcpy(g_active_ctx->pend_srv.host, server, clen);
-        g_active_ctx->pend_srv.host[clen] = '\0';
+        has_ctx = 1;
+        g_active_ctx->pend_srv      = srv;
+        g_active_ctx->has_agnss_srv = 1u;
         g_active_ctx->pending_cmds |= DIJUN_PEND_AGNSS_SRV;
         wake_ctx_locked(g_active_ctx);
     }
     pthread_mutex_unlock(&g_mgr_lock);
-    diag_log("agnss_set_server type=%u port=%d", (unsigned)type, port);
+    diag_log("agnss_set_server cached type=%u port=%d host_len=%zu has_ctx=%d",
+             (unsigned)type, port, len, has_ctx);
+    return 0;
+}
+
+static OhosGnssNiCallbackIfaces g_cached_ni_cb;
+static int                      g_has_cached_ni_cb = 0;
+static uint32_t                 g_ni_rsp_count = 0;
+static uint32_t                 g_ni_msg_count = 0;
+
+static void dijun_ni_init(OhosGnssNiCallbackIfaces *callbacks)
+{
+    int local_has_cb = 0;
+    pthread_mutex_lock(&g_mgr_lock);
+    if (callbacks && callbacks->niNotifyCb) {
+        g_cached_ni_cb = *callbacks;
+        g_has_cached_ni_cb = 1;
+    } else {
+        memset(&g_cached_ni_cb, 0, sizeof(g_cached_ni_cb));
+        g_has_cached_ni_cb = 0;
+    }
+    local_has_cb = g_has_cached_ni_cb;
+    pthread_mutex_unlock(&g_mgr_lock);
+    diag_log("niInit has_cb=%d", local_has_cb);
+}
+
+static void dijun_ni_send_user_response(int32_t notification_id, int32_t user_response)
+{
+    uint32_t cnt = 0;
+    pthread_mutex_lock(&g_mgr_lock);
+    cnt = ++g_ni_rsp_count;
+    pthread_mutex_unlock(&g_mgr_lock);
+    diag_log("niSendUserResponse id=%d rsp=%d cnt=%u", notification_id, user_response, cnt);
+}
+
+static void dijun_ni_send_net_initiated_msg(uint8_t *msg, size_t length)
+{
+    uint32_t cnt = 0;
+    pthread_mutex_lock(&g_mgr_lock);
+    cnt = ++g_ni_msg_count;
+    pthread_mutex_unlock(&g_mgr_lock);
+    (void)msg;
+    diag_log("niSendNetworkInitiatedMsg len=%zu cnt=%u", length, cnt);
+}
+
+static void dijun_geofence_init(void *callbacks)
+{
+    (void)callbacks;
+    diag_log("geofenceInit ok=1");
+}
+
+static int dijun_geofence_add(int32_t fence_idx, double lat, double lon,
+                              double radius, int32_t monitor_transitions)
+{
+    if (!is_valid_wgs84_lat_lon(lat, lon) ||
+        !__builtin_isfinite(radius) || radius <= 0.0 || radius > 1000000.0) {
+        diag_log("geofenceAdd reject idx=%d reason=invalid_bounds", fence_idx);
+        return -EINVAL;
+    }
+    diag_log("geofenceAdd idx=%d trans=%d radius_ok=1", fence_idx, monitor_transitions);
+    return 0;
+}
+
+static int dijun_geofence_del(int32_t fence_idx)
+{
+    diag_log("geofenceDel idx=%d", fence_idx);
     return 0;
 }
 
@@ -911,10 +1382,27 @@ static const OhosAgnssModuleInterface g_agnss_iface = {
     .reserved         = { NULL, NULL, NULL },
 };
 
+static const OhosGnssNiModuleInterface g_ni_iface = {
+    .size                    = sizeof(OhosGnssNiModuleInterface),
+    .init                    = dijun_ni_init,
+    .sendNiUserResponse      = dijun_ni_send_user_response,
+    .sendNetworkInitiatedMsg = dijun_ni_send_net_initiated_msg,
+};
+
+static const OhosGnssGeofencingModuleInterface g_geofence_iface = {
+    .size               = sizeof(OhosGnssGeofencingModuleInterface),
+    .init               = dijun_geofence_init,
+    .addGnssGeofence    = dijun_geofence_add,
+    .deleteGnssGeofence = dijun_geofence_del,
+};
+
 static const void *dijun_get_module_iface(int iface)
 {
     if (iface == OHOS_GNSS_MOD_MEASUREMENT) return &g_meas_iface;
+    if (iface == OHOS_GNSS_MOD_NI)          return &g_ni_iface;
+    if (iface == OHOS_GNSS_MOD_GEOFENCING)  return &g_geofence_iface;
     if (iface == OHOS_GNSS_MOD_AGNSS)       return &g_agnss_iface;
+    diag_log("getModuleIface unknown=%d", iface);
     return NULL;
 }
 

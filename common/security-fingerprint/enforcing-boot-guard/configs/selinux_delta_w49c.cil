@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Surgical SELinux CIL Delta (selinux_delta_w49c.cil)
+;; Baseline: w49b-t6 vendor_common.cil
+;;
+;; Closes:
+;;   1. FINDING-W49B-LIVE-01: dijun_sidecar_domain & dijun_sidecar_init process
+;;      group isolation (setpgid) for isolated calib worker reaping and
+;;      dijun_sensor_bridge fork+exec preflight probe.
+;;   2. FINDING-W49B-LIVE-02: consumerir_host_40 full IPC/device/lock closure
+;;      (/dev/ir_spi, /dev/unix/socket/dijun/ir.v1, ir.v1.lock,
+;;      /data/vendor/dijun/ir_spi.lock).
+;;   3. FINDING-W49B-LIVE-03: dijun_selinux_probe & dijun_gnss_bridge explicit
+;;      read/write/lock/rename closure on data_service_el1_file_40 &
+;;      data_service_el2_file_40 for dijun_loc_el2_seed via libsqlite.z.so
+;;      (zero sqlite3_exec execution, zero new domains, neverallow +0: 379/653).
+;; ============================================================================
+
+;; 1. FINDING-W49B-LIVE-01: process group reap + fork/exec preflight
+(allow dijun_sidecar_domain self (process (setpgid)))
+(allow dijun_sidecar_init dijun_sidecar_domain (process (setpgid)))
+
+;; 2. FINDING-W49B-LIVE-02: consumerir_host_40 device, UDS and flock closure
+(allow consumerir_host_40 dev_dijun_ir_spi (chr_file (getattr ioctl lock open read write)))
+(allow consumerir_host_40 dijun_sidecar_socket (dir (add_name create getattr open read remove_name search setattr write)))
+(allow consumerir_host_40 dijun_sidecar_socket (sock_file (create getattr open read setattr unlink write)))
+(allow consumerir_host_40 dijun_sidecar_socket (file (append create getattr lock open read setattr unlink write)))
+(allow consumerir_host_40 dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search write)))
+(allow consumerir_host_40 dijun_sidecar_data_file (file (append create getattr lock open read setattr unlink write)))
+
+;; 3. FINDING-W49B-LIVE-03: Enforcing-safe SettingsData el1/el2 RDB seeder
+(allow dijun_selinux_probe data_service_file_40 (dir (getattr open read search)))
+(allow dijun_selinux_probe data_service_el1_file_40 (dir (add_name create getattr lock open read remove_name search setattr write)))
+(allow dijun_selinux_probe data_service_el1_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_selinux_probe data_service_el2_file_40 (dir (add_name create getattr lock open read remove_name search setattr write)))
+(allow dijun_selinux_probe data_service_el2_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+
+(allow dijun_gnss_bridge self (capability (dac_read_search)))
+(allow dijun_gnss_bridge dev_null_file_40 (chr_file (getattr open read write)))
+(allow dijun_gnss_bridge dev_random_file_40 (chr_file (getattr open read)))
+(allow dijun_gnss_bridge data_file_40 (dir (getattr search)))
+(allow dijun_gnss_bridge data_service_file_40 (dir (getattr open read search)))
+(allow dijun_gnss_bridge data_service_el1_file_40 (dir (add_name create getattr lock open read remove_name search setattr write)))
+(allow dijun_gnss_bridge data_service_el1_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))
+(allow dijun_gnss_bridge data_service_el2_file_40 (dir (add_name create getattr lock open read remove_name search setattr write)))
+(allow dijun_gnss_bridge data_service_el2_file_40 (file (append create getattr ioctl lock map open read rename setattr unlink write)))

@@ -111,6 +111,8 @@ struct mock_state {
 	int destroy_blob_calls;
 	int live_blob_count;
 	int dumb_calls;
+	int dumb_destroy_calls;
+	int live_dumb_handles;
 	int open_errno;
 	int conn_status;
 	int atomic_fail_from;       /* 第 N 次 atomic 起返回 EINVAL，0 = 不失败 */
@@ -237,6 +239,8 @@ struct mock_state {
 	int backlight_writes;
 	int primary_panel_powered_off;
 	int backlight_writes_while_panel_off;
+	int mock_oled_blank_lock_present;
+	int mock_backlight_ro_erofs;
 
 	/* r125：连接器状态翻转开关 */
 	int conn_probe_calls;
@@ -298,6 +302,36 @@ struct mock_state {
 	uint32_t hw_vsync_register_calls;
 	uint32_t hw_vsync_unregister_calls;
 
+	/* W49D-R7B bootanim window sustained brightness & composer_host service UID mock */
+	int mock_uid_override;
+	int mock_local_tmp_open_attempts;
+	int mock_vendor_wait_state_opens;
+	int mock_bootanim_param_present;
+	int mock_bootanim_started;
+	int mock_bootanim_finished;
+	int mock_panel_uninit_fail_bl_writes;
+	int mock_actual_bl_present;
+	uint32_t mock_actual_bl_hw;
+
+	/* W49G-T2: aod_service param & o2s mi,hwc-set-doze-brightness & disp_param mock */
+	int mock_aod_svc_param_present;
+	int mock_aod_svc_active;
+	int mock_mi_hwc_doze_skip;
+	int mock_mi_disp_param_present;
+	int mock_mi_disp_param_writes;
+	char mock_mi_disp_param_last[64];
+	int last_dsi_power_mode;
+
+	/* W49H cold-boot splash UOB1 & dumb FB mmap inspection mock */
+	int mock_boot_splash_ro_present;
+	int mock_boot_splash_data_present;
+	uint32_t mock_boot_splash_len;
+	uint32_t mock_boot_splash_read_off;
+	uint8_t mock_boot_splash_buf[131072];
+	uint32_t last_mmap_nonzero_u32;
+	uint32_t last_mmap_max_r;
+	uint64_t last_mmap_fnv1a64;
+
 	struct mock_commit last_test_commit;
 	struct mock_commit last_dsi_commit;
 	struct mock_commit last_dp_commit;
@@ -342,6 +376,8 @@ void mock_force_destroy_blob_in_kernel(uint32_t blob_id);
 void mock_set_now_ms(int ms);
 void mock_advance_now_ms(int delta_ms);
 void mock_set_now_ns(uint64_t ns);
+void mock_set_boot_splash_ro(const uint8_t *data, uint32_t len);
+void mock_set_boot_splash_data(const uint8_t *data, uint32_t len);
 const char *mock_logs(void);
 
 #ifdef __cplusplus

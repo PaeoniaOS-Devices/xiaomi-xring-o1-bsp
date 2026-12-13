@@ -23,6 +23,48 @@ class DijunCamServerCore {
 public:
     static constexpr size_t kMaxClients = 8;
     static constexpr size_t kMaxDpsJobs = 32;
+    static constexpr const char *kDefaultCameraActiveStatePath = "/data/vendor/dijun/camera_active.state";
+    static constexpr const char *kDefaultHostSummaryPath = "/data/vendor/dijun/cam_host_summary.txt";
+    static constexpr const char *kDefaultSensorSocketPath = "/dev/unix/socket/dijun/sensor.v1";
+    static constexpr uint32_t kInitialDegradedBackoffRetries = 8u;
+    static constexpr uint64_t kDefaultOnDemandReprobeCooldownMs = 15000ULL;
+    static constexpr uint64_t kStageWatchdogGraceMs = 2000ULL;
+
+    enum class ReprobeTrigger : uint32_t {
+        kPeriodicTick  = 0u,
+        kClientAcquire = 1u,
+        kClientEnum    = 2u,
+        kSensorReady   = 3u,
+    };
+
+    struct WorkerWatchdogDiag {
+        int32_t  worker_state;
+        int32_t  worker_pid;
+        uint32_t generation;
+        uint32_t init_phase;          /* 0=none, 1=preflight, 2=main_init, 3=done */
+        uint32_t backend;
+        uint32_t xrisp_present;
+        uint32_t isp_fw_present;
+        uint32_t hw_camera_count;
+        uint32_t preflight_hw_cams;
+        uint32_t degraded_retries;
+        uint32_t ondemand_reprobes;
+        uint32_t total_reprobes;
+        uint32_t crash_streak;
+        uint32_t sensor_sock_ready;
+        uint64_t preflight_elapsed_ms;
+        uint64_t main_init_elapsed_ms;
+        uint64_t total_init_elapsed_ms;
+        uint64_t probe_timeout_ms;
+        uint64_t stage_budget_ms;
+        uint64_t total_budget_ms;
+        uint64_t cooldown_ms;
+        uint64_t updated_mono_ms;
+        char     preflight_status[32];
+        char     reason[64];
+        char     last_fail_reason[64];
+        char     last_trigger[32];
+    };
 
     DijunCamServerCore();
     ~DijunCamServerCore();
@@ -54,6 +96,31 @@ public:
     Os4HalBridge &mutable_hal_bridge_for_test() { return hal_bridge_; }
     DijunHald8ColorLutPipeline &hald8_color_lut() { return hald8_color_lut_; }
     void GetArbiterDiag(struct dijun_cam_arbiter_diag_resp *out);
+    void TriggerEmergencyFlashOff(const char *reason) { ForceEmergencyFlashOff(reason); }
+
+    /* Single-writer /data/vendor/dijun/camera_active.state tracker (matched to dijun_sensor_bridge).
+     * Atomic openat(O_CREAT|O_EXCL|O_NOFOLLOW) + write("1\n"/"0\n") + renameat, zero fchmod/fchmodat.
+     * Override path with env DIJUN_CAMERA_ACTIVE_STATE_PATH for isolated unit tests. */
+    static bool AtomicWriteReadOnlyFile0644(
+        const char *path,
+        const char *data,
+        size_t len,
+        int *out_errno = nullptr) noexcept;
+    static bool AtomicWriteCameraActiveState(const char *path, bool active, int *out_errno = nullptr) noexcept;
+    static void EmergencyClearCameraActiveStateAsyncSafe() noexcept;
+    static const char *ResolveCameraActiveStatePath() noexcept;
+    static const char *ResolveHostSummaryPath() noexcept;
+    static const char *ResolveSensorSocketPath() noexcept;
+    static uint64_t ResolveOnDemandReprobeCooldownMs() noexcept;
+    static uint64_t CalcStageWatchdogBudgetMs(uint64_t probe_timeout_ms) noexcept;
+    static uint64_t CalcTotalWatchdogBudgetMs(uint64_t probe_timeout_ms, bool skip_preflight) noexcept;
+    bool TryRequestOnDemandReprobe(ReprobeTrigger trigger);
+    void GetWorkerWatchdogDiag(WorkerWatchdogDiag *out);
+    bool PublishHostSummary(int *out_errno = nullptr);
+    uint32_t AcquireCameraActiveRef();
+    uint32_t ReleaseCameraActiveRef();
+    void ResetCameraActiveRefs(bool force_write_zero);
+    uint32_t camera_active_refcount();
 
     /* Public for modular unit dispatch */
     void HandleFrame(
@@ -83,19 +150,56 @@ private:
         char     image_id[32];
     };
 
+    struct CamActiveHandoverGuard {
+        DijunCamServerCore *core = nullptr;
+        void Arm(DijunCamServerCore *c)
+        {
+            if (c && !core) {
+                (void)c->AcquireCameraActiveRef();
+                core = c;
+            }
+        }
+        void Release()
+        {
+            if (core) {
+                DijunCamServerCore *c = core;
+                core = nullptr;
+                (void)c->ReleaseCameraActiveRef();
+            }
+        }
+        ~CamActiveHandoverGuard()
+        {
+            Release();
+        }
+    };
+
     void ResetSessionLocked(bool force_flash_off = false, bool skip_hw_stop = false);
     void ResetSettingsToDefaultsLocked();
     void ForceEmergencyFlashOff(const char *reason);
+    bool HasShareClientLocked(int cfd) const;
+    bool AddShareClientLocked(int cfd);
+    bool RemoveShareClientLocked(int cfd);
+    bool ClearAllShareClientsLocked();
+    bool HasPendingCameraActiveCleanup();
+    void LogCameraActiveWriteWarnLocked(const char *path, bool active, int err);
     const struct dijun_cam_sensor_desc *FindSensor(uint32_t sensor_id) const;
     void BroadcastDeviceAvailable(int (&clients)[kMaxClients], int skip_fd);
     void PopulateDefaultSensors(uint32_t backend);
     void RouteZoomAndConfigureLocked(uint32_t requested_z100, bool allow_configure);
     bool IsEffectiveSensorFailed(uint32_t sensor_id) const;
     int EnsureIspWorkerStarted();
-    int SpawnIspWorker();
+    int SpawnIspWorker(const char *trigger_name = nullptr);
     void CloseAndReapIspWorker(bool fast_yield_route_b, uint32_t *out_closed_fds, uint64_t *out_elapsed_us);
     void PumpIspWorkerEvents(int wait_ms);
     bool WaitIspWorkerReadyBounded(uint32_t max_wait_ms);
+    bool SampleSensorSocketEdge(uint64_t now_ms, bool force_sample);
+    bool IsHardwarePrereqReadyForReprobe() const;
+    void SyncWatchdogDiagSnapshot(bool publish_summary, bool publish_host_status = false);
+    static bool WriteHostSummarySnapshot(
+        const char *path,
+        const WorkerWatchdogDiag &d,
+        int *out_errno) noexcept;
+    void WriteHostStatusFileAtomic(const struct dijun_os4_hal_status &st) const;
     int WorkerConfigureCurrentLocked();
     int WorkerRpc(
         uint16_t opcode,
@@ -177,6 +281,7 @@ private:
     uint32_t active_sensor_id_;
     uint32_t logical_zoom_x100_;
     uint32_t active_zoom_x100_;
+    uint8_t  tof_t2w_fallback_active_;
     uint32_t lens_switch_count_;
     uint32_t handoff_smooth_frames_;
     int      owner_fd_;
@@ -208,7 +313,37 @@ private:
     uint32_t worker_seq_gen_;
     uint32_t worker_generation_;
     uint32_t worker_crash_streak_;
+    uint32_t worker_degraded_retries_;
+    uint32_t worker_ondemand_reprobes_;
+    uint32_t worker_total_reprobes_;
+    uint32_t worker_init_phase_; /* 0=none, 1=preflight, 2=main_init, 3=done */
+    bool     worker_skip_preflight_cur_;
     uint64_t worker_spawn_ms_;
+    uint64_t worker_phase_start_ms_;
+    uint64_t worker_degraded_since_ms_;
+    uint64_t worker_last_reprobe_ms_;
+    uint64_t worker_reprobe_cooldown_ms_;
+    uint64_t worker_last_pf_ms_;
+    uint64_t worker_last_main_ms_;
+    uint64_t worker_last_total_ms_;
+    uint32_t worker_last_pf_cams_;
+    char     worker_last_pf_status_[32];
+    char     worker_last_fail_reason_[64];
+    char     worker_last_trigger_[32];
+    bool     sensor_sock_sampled_;
+    bool     sensor_sock_seen_;
+    bool     sensor_sock_edge_pending_;
+    dev_t    sensor_sock_dev_;
+    ino_t    sensor_sock_ino_;
+    uint64_t sensor_sock_last_poll_ms_;
+    uint64_t sensor_prereq_backoff_until_ms_;
+    pthread_mutex_t worker_reprobe_mu_;
+    bool     worker_reprobe_in_flight_;
+    bool     worker_ondemand_attempt_active_;
+    bool     runloop_active_;
+    pthread_t runloop_tid_;
+    uint32_t pending_async_reprobe_trigger_; /* 0=none, else static_cast<uint32_t>(trigger)+1 */
+    WorkerWatchdogDiag watchdog_diag_cache_;
     bool     worker_preflight_passed_once_;
     bool     worker_stream_configured_;
     uint32_t worker_failed_sensor_mask_;
@@ -216,6 +351,18 @@ private:
     struct dijun_os4_hw_diag worker_last_hw_diag_;
     Os4HalBridge::dijun_hw_result_meta worker_last_hw_meta_;
     char     worker_exe_path_[256];
+
+    pthread_mutex_t cam_active_mu_;
+    uint32_t cam_active_refcount_;
+    bool     cam_active_sig_registered_;
+    bool     cam_active_written_active_;
+    bool     cam_active_needs_clear_;
+    bool     owner_state_active_;
+    int      share_client_fds_[kMaxClients];
+    char     cam_active_last_path_[256];
+    uint64_t cam_active_last_warn_ms_;
+
+    bool IsProviderCandidateReadable() const;
 };
 
 #endif /* DIJUN_CAM_SERVER_CORE_H */

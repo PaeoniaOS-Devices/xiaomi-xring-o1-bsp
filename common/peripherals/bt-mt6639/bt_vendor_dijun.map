@@ -1,0 +1,7 @@
+{
+    global:
+        BLUETOOTH_VENDOR_LIB_INTERFACE;
+        __cfi_check;
+    local:
+        *;
+};

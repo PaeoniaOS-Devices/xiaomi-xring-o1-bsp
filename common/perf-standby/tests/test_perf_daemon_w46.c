@@ -184,9 +184,17 @@ static void setup_mock_xring_full(const char *root)
                "836000000 1600000000 2131000000 3200000000 4266000000 9600000000\n");
     write_node(root, "/sys/class/devfreq/ddr_devfreq/available_governors",
                "powersave simple_ondemand performance\n");
-    write_node(root, "/sys/class/devfreq/ddr_devfreq/governor", "powersave\n");
+    write_node(root, "/sys/class/devfreq/ddr_devfreq/governor", "performance\n");
     write_node(root, "/sys/class/devfreq/ddr_devfreq/min_freq", "836000000\n");
     write_node(root, "/sys/class/devfreq/ddr_devfreq/max_freq", "9600000000\n");
+
+    write_node(root, "/sys/class/devfreq/l3_devfreq/available_frequencies",
+               "600000000 1200000000 2000000000 2700000000\n");
+    write_node(root, "/sys/class/devfreq/l3_devfreq/available_governors",
+               "powersave simple_ondemand performance\n");
+    write_node(root, "/sys/class/devfreq/l3_devfreq/governor", "performance\n");
+    write_node(root, "/sys/class/devfreq/l3_devfreq/min_freq", "600000000\n");
+    write_node(root, "/sys/class/devfreq/l3_devfreq/max_freq", "2700000000\n");
 
     write_node(root, "/sys/class/backlight/panel0-backlight/actual_brightness", "850\n");
     write_node(root, "/sys/class/backlight/panel0-backlight/brightness", "850\n");
@@ -281,7 +289,7 @@ int main(void)
     perf_ctx_t *ctx = (perf_ctx_t *)calloc(1, sizeof(perf_ctx_t));
     assert(ctx != NULL);
     assert(dijun_perf_daemon_init(ctx, root) == 0);
-    assert(strcmp(PERF_DAEMON_VERSION, "2.7.0-w49b-t5") == 0);
+    assert(strcmp(PERF_DAEMON_VERSION, "2.8.0-w49f-t1") == 0);
     assert(ctx->wifi_ps_enabled == true);
     assert(ctx->wifi_ps_debounce_ms == 400ULL);
     assert(ctx->present_clusters == 4);
@@ -294,12 +302,23 @@ int main(void)
     ctx->wifi_ps_hook = mock_wifi_ps_apply;
     ctx->wifi_ps_user = &wps;
 
-    /* 1. Initial screen-on step -> establishes CAM_OFF (set-ps 0) + pins aidataservice/distributeddata */
+    /* 1. Initial screen-on step -> establishes CAM_OFF (set-ps 0) + pins aidataservice/distributeddata
+     *    AND enforces powersave (NEVER simple_ondemand!) on both ddr_devfreq & l3_devfreq. */
     assert(dijun_perf_daemon_step(ctx, 1000, false) == PERF_STATE_IDLE);
     assert(ctx->wifi_ps_state == WIFI_PS_CAM_OFF);
     assert(atomic_load(&wps.off_calls) == 1);
     assert(atomic_load(&wps.on_calls) == 0);
     assert(ctx->bound_bg_pids >= 2); /* s.aidataservice + distributeddata */
+    {
+        char gov_buf[64] = {0};
+        char gpath[PATH_MAX];
+        snprintf(gpath, sizeof(gpath), "%s/sys/class/devfreq/ddr_devfreq/governor", root);
+        assert(read_text_file(gpath, gov_buf, sizeof(gov_buf)) > 0);
+        assert(strncmp(gov_buf, "powersave", 9) == 0);
+        snprintf(gpath, sizeof(gpath), "%s/sys/class/devfreq/l3_devfreq/governor", root);
+        assert(read_text_file(gpath, gov_buf, sizeof(gov_buf)) > 0);
+        assert(strncmp(gov_buf, "powersave", 9) == 0);
+    }
 
     /* 2. Transient screen-off (< 400ms): arm at t=2000, check at t=2350 (350ms), wake at t=2390 -> ZERO PS_ON! */
     set_screen_state(root, false);
@@ -372,7 +391,7 @@ int main(void)
     assert(dijun_perf_daemon_step(ctx, 48000, false) == PERF_STATE_IDLE);
     char stbuf[3072];
     assert(read_text_file(ctx->status_path, stbuf, sizeof(stbuf)) > 0);
-    assert(strstr(stbuf, "version=2.7.0-w49b-t5") != NULL);
+    assert(strstr(stbuf, "version=2.8.0-w49f-t1") != NULL);
     assert(strstr(stbuf, "wifi_ps_enabled=1") != NULL);
     assert(strstr(stbuf, "wifi_ps_state=cam_off") != NULL);
     assert(strstr(stbuf, "wifi_ps_debounce_ms=400") != NULL);

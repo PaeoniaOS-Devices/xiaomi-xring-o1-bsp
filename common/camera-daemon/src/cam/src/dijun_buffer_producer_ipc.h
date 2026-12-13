@@ -159,7 +159,10 @@ public:
     void AttachCustomTransport(void *remote_token, const struct DijunParcelOps *ops);
 
     bool IsAttached() const;
-    void Reset();
+    void MarkClosing() { __atomic_store_n(&closing_, 1u, __ATOMIC_RELEASE); }
+    void ClearClosing() { __atomic_store_n(&closing_, 0u, __ATOMIC_RELEASE); }
+    bool IsClosing() const { return __atomic_load_n(&closing_, __ATOMIC_ACQUIRE) != 0u; }
+    void Reset(bool async_disconnect = false);
 
     /* 调 Connect (code=42)，幂等可重入 */
     int32_t Connect();
@@ -195,6 +198,20 @@ public:
         uint32_t src_h,
         uint32_t src_stride,
         int32_t override_format);
+
+    /* 将 10-bit P010 (小端 uint16, MSB 有效位 [15:6]) 降位为 8-bit NV12 (支持等比居中裁剪与非对齐 stride) */
+    static bool ConvertP010ToNv12(
+        const uint8_t *p010_src,
+        uint32_t src_w,
+        uint32_t src_h,
+        uint32_t src_stride_bytes,
+        uint8_t *nv12_dst,
+        uint32_t dst_w,
+        uint32_t dst_h,
+        uint32_t dst_stride_bytes,
+        bool src_is_vu = false,
+        size_t src_buf_bytes = 0u,
+        size_t dst_buf_bytes = 0u);
 
     /* 将 10-bit P010 像素 (小端 uint16, 有效位 [15:6]) 原生写入 slot->fd (保留 10-bit 精度) */
     static int WriteP010FrameToSlot(
@@ -258,13 +275,14 @@ private:
     int32_t EnsureConnectedLocked();
     int32_t CancelBufferLocked(uint32_t sequence);
     int32_t CleanCacheLocked(bool release_buffer);
-    int32_t DisconnectLocked();
+    int32_t DisconnectLocked(bool async_disconnect = false);
 
     mutable pthread_mutex_t lock_;
     void *remote_obj_;
     bool owns_ohos_ref_;
     bool connected_;
     bool has_custom_ops_;
+    uint8_t closing_;
     struct DijunParcelOps ops_;
     std::vector<DijunSurfaceBufferSlot> slots_;
 };

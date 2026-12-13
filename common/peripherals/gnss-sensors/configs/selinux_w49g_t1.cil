@@ -1,0 +1,60 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; Track 1 (w49g-t1-loc-sens-ir) Enforcing=1 SELinux CIL Delta
+;; Scope:
+;;   1. Location (#1): dijun_gnss_bridge -> dijun_sidecar_ril (gnss.v1) +
+;;      vendor_etc_file_40 (nlp_config.json) + wwanD0GCCI0 / gnss.v1 parity.
+;;   2. Gyroscope / Compass / ALS (#2, #3, #9): sensor_host_40 <->
+;;      dijun_sidecar_bridge unix_stream_socket (SOCK_SEQPACKET maps to
+;;      SECCLASS_UNIX_STREAM_SOCKET in Linux SELinux) + backlight read.
+;;   3. ConsumerIR (#10): consumerir_host_40 /dev/unix/socket/dijun search,
+;;      ir.v1[.lock] + /dev/ir_spi lock/ioctl + init_40 setattr on dev_dijun_ir_spi.
+;;
+;; Hard Invariants:
+;;   - new_domains == 0, new_types == 0 (types == 7010)
+;;   - handle_unknown == deny, typepermissive == 0
+;;   - ZERO capability { dac_override dac_read_search } added
+;;   - ZERO neverallow violations on both normal (379, +0) & developer (653, +0)
+;; ============================================================================
+
+;; --- 1. Location: dijun_gnss_bridge <-> dijun_sidecar_ril & /vendor/etc/gnss ---
+(allow dijun_gnss_bridge dijun_sidecar_ril (unix_stream_socket (connectto getattr getopt read setopt write)))
+(allow dijun_gnss_bridge dijun_sidecar_ril (fd (use)))
+(allow dijun_gnss_bridge vendor_etc_file_40 (dir (getattr open read search)))
+(allow dijun_gnss_bridge vendor_etc_file_40 (file (getattr map open read)))
+(allow dijun_gnss_bridge vendor_etc_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_ril dijun_wwan_dev (chr_file (getattr ioctl open read write)))
+(allow dijun_sidecar_ril dijun_sidecar_socket (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_sidecar_ril dijun_sidecar_socket (sock_file (create getattr open read setattr unlink write)))
+
+;; --- 2. Sensors & Auto-Brightness: sensor_host_40 <-> dijun_sidecar_bridge ---
+(allow sensor_host_40 dev_file_40 (dir (getattr search)))
+(allow sensor_host_40 dev_unix_file_40 (dir (getattr search)))
+(allow sensor_host_40 dev_unix_socket_40 (dir (getattr search)))
+(allow sensor_host_40 dijun_sidecar_socket (dir (getattr open read search)))
+(allow sensor_host_40 dijun_sidecar_socket (sock_file (getattr open read write)))
+(allow sensor_host_40 sensor_host_40 (unix_stream_socket (create getattr getopt read setopt shutdown write)))
+(allow sensor_host_40 dijun_sidecar_bridge (unix_stream_socket (connectto getattr getopt read setopt write)))
+(allow sensor_host_40 dijun_sidecar_init (unix_stream_socket (connectto getattr getopt read setopt write)))
+(allow sensor_host_40 data_vendor_40 (dir (getattr search)))
+(allow dijun_sidecar_bridge dijun_sidecar_bridge (unix_stream_socket (accept bind create getattr getopt listen read setattr setopt shutdown write)))
+(allow dijun_sidecar_bridge dijun_sidecar_socket (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_sidecar_bridge dijun_sidecar_socket (sock_file (create getattr open read setattr unlink write)))
+(allow dijun_sidecar_bridge sysfs_backlight_40 (dir (getattr open read search)))
+(allow dijun_sidecar_bridge sysfs_backlight_40 (file (getattr open read)))
+(allow dijun_sidecar_bridge sysfs_backlight_40 (lnk_file (getattr read)))
+
+;; --- 3. ConsumerIR: consumerir_host_40 /dev/ir_spi + ir.v1[.lock] + init_40 ---
+(allow init_40 dev_dijun_ir_spi (chr_file (getattr relabelfrom relabelto setattr)))
+(allow consumerir_host_40 dev_file_40 (dir (getattr search)))
+(allow consumerir_host_40 dev_unix_file_40 (dir (getattr search)))
+(allow consumerir_host_40 dev_unix_socket_40 (dir (getattr search)))
+(allow consumerir_host_40 dev_dijun_ir_spi (chr_file (getattr ioctl lock open read write)))
+(allow consumerir_host_40 dijun_sidecar_socket (dir (add_name getattr open read remove_name search write)))
+(allow consumerir_host_40 dijun_sidecar_socket (file (create getattr lock open read setattr unlink write)))
+(allow consumerir_host_40 dijun_sidecar_socket (sock_file (create getattr open read setattr unlink write)))
+(allow consumerir_host_40 data_vendor_40 (dir (getattr search)))
+(allow consumerir_host_40 dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search write)))
+(allow consumerir_host_40 dijun_sidecar_data_file (file (create getattr lock open read setattr unlink write)))
+(allow consumerir_host_40 consumerir_host_40 (unix_stream_socket (accept bind create getattr getopt listen read setattr setopt shutdown write)))
+(allow dijun_sidecar_client_domain consumerir_host_40 (unix_stream_socket (connectto getattr getopt read setopt write)))

@@ -19,12 +19,15 @@
 #include <linux/nl80211.h>
 #undef sockaddr_storage
 
+#include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "dijun_mt6639_ctl.h"
 
@@ -56,6 +59,8 @@ struct mock_driver_state {
     pthread_mutex_t mu;
     int sta6g_bw;
     int sta5g_bw;
+    int dbdc_mode;
+    int dbdc_set_count;
     int power_save_cfg;
     int twt_requester;
     int disallow_6g;
@@ -107,6 +112,8 @@ static int mock_priv_ioctl(void *ctx, const char *ifname, struct mt6639_priv_dri
             val = env->drv->fail_readback_mismatch ? 6 : env->drv->sta6g_bw;
         } else if (strcmp(key, "Sta5gBw") == 0) {
             val = env->drv->sta5g_bw;
+        } else if (strcmp(key, "DbdcMode") == 0) {
+            val = env->drv->dbdc_mode;
         } else if (strcmp(key, "PowerSave") == 0) {
             val = env->drv->power_save_cfg;
         } else if (strcmp(key, "TWTRequester") == 0) {
@@ -131,6 +138,10 @@ static int mock_priv_ioctl(void *ctx, const char *ifname, struct mt6639_priv_dri
         } else if (strcmp(key, "Sta6gBw") == 0) {
             env->drv->sta6g_bw = (int)v;
             env->drv->mld_width_code = (v <= 3) ? MT6639_CW_160MHZ : MT6639_CW_320_1MHZ;
+            cmd->used_len = snprintf(cmd->buf, sizeof(cmd->buf), "OK");
+        } else if (strcmp(key, "DbdcMode") == 0) {
+            env->drv->dbdc_mode = (int)v;
+            env->drv->dbdc_set_count++;
             cmd->used_len = snprintf(cmd->buf, sizeof(cmd->buf), "OK");
         } else if (strcmp(key, "PowerSave") == 0) {
             env->drv->power_save_cfg = (int)v;
@@ -168,7 +179,16 @@ static int mock_priv_ioctl(void *ctx, const char *ifname, struct mt6639_priv_dri
 static uint32_t mock_nametoindex(void *ctx, const char *ifname)
 {
     (void)ctx;
-    return (ifname && strcmp(ifname, "wlan0") == 0) ? 7U : 0U;
+    if (!ifname) {
+        return 0U;
+    }
+    if (strcmp(ifname, "wlan0") == 0) {
+        return 7U;
+    }
+    if (strcmp(ifname, "wlan1") == 0) {
+        return 19U;
+    }
+    return 0U;
 }
 
 static int mock_open_nl(void *ctx)
@@ -453,6 +473,8 @@ static void init_mock(struct mock_driver_state *drv, struct mock_env *env,
     pthread_mutex_init(&drv->mu, NULL);
     drv->sta6g_bw = MT6639_MAX_BW_320_1MHZ; /* Start from the reference baseline buggy value 5! */
     drv->sta5g_bw = MT6639_MAX_BW_160MHZ;
+    drv->dbdc_mode = 0;
+    drv->dbdc_set_count = 0;
     drv->power_save_cfg = 3;
     drv->twt_requester = 1;
     drv->disallow_6g = 0;
@@ -506,9 +528,94 @@ static void test_enum_and_parsers(void)
 
     struct mt6639_mld_summary mld;
     CHECK(mt6639_parse_mld_summary("MLD[0] CHANNEL=37 WIDTH=2 S1=47 S2=0", &mld) == 0, "mld 160");
-    CHECK(mld.valid == 1 && mld.primary_channel == 37 && mld.width_code == 2 && mld.s1 == 47, "mld 160 fields");
+    CHECK(mld.valid == 1 && mld.primary_channel == 37 && mld.width_code == 2 && mld.s1 == 47 && mld.s2 == 0, "mld 160 fields");
     CHECK(mt6639_parse_mld_summary("MLD[0] CHANNEL=37 WIDTH=4 S1=31 S2=0", &mld) == 0, "mld 320-1");
-    CHECK(mld.width_code == MT6639_CW_320_1MHZ && mld.s1 == 31, "mld 320-1 fields");
+    CHECK(mld.width_code == MT6639_CW_320_1MHZ && mld.s1 == 31 && mld.s2 == 0, "mld 320-1 fields");
+
+    /* Real boot_60 MT6639 gen4m cnm_mem.c output regression (formerly misparsed s2=36, valid=0) */
+    const char *boot60_raw =
+        "MldLinkMax:2\n"
+        "EnableMlo:1\n"
+        "MldBssInfo[0]:\n"
+        "OMAC_ID/GRP_MLD_ID/MAX_SIMU/OWN_EML_CAP/OM_REMAP_ID:0/0/0/0x0/255\n"
+        "{\n"
+        "\tBSS[0][RF_BAND=2][OMAC=00:11:22:33:44:55][LINK_ID=0]:\n"
+        "\tACTIVE/HW_BAND/OMAC_IDX: 1/1/0\n"
+        "\tSSID/QBSS/PHY/PWR_STATE: 4 Test/1/0xf8/1\n"
+        "\tCHANNEL/WIDTH/S1/S2: 36/2/50/0\n"
+        "\tGRP_MLD_ID/OWN_MLD_ID: 0/32\n"
+        "}\n";
+    CHECK(mt6639_parse_mld_summary(boot60_raw, &mld) == 0, "mld boot60 slash tuple");
+    CHECK(mld.valid == 1 && mld.primary_channel == 36 && mld.width_code == MT6639_CW_160MHZ &&
+          mld.s1 == 50 && mld.s2 == 0, "mld boot60 fields ch=36 w=2 s1=50 s2=0");
+
+    /* 6GHz 320MHz, 80+80 non-zero s2, '=' separator with spaces, hex, and ch 177 */
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 37/4/31/0\n", &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 37 && mld.width_code == 4 &&
+          mld.s1 == 31 && mld.s2 == 0, "mld slash 6g 320");
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 36/3/42/155\n", &mld) == 0 &&
+          mld.primary_channel == 36 && mld.width_code == 3 &&
+          mld.s1 == 42 && mld.s2 == 155, "mld slash 80+80 s2=155");
+    CHECK(mt6639_parse_mld_summary("CHANNEL/WIDTH/S1/S2 = 149 / 1 / 155 / 0", &mld) == 0 &&
+          mld.primary_channel == 149 && mld.width_code == 1 &&
+          mld.s1 == 155 && mld.s2 == 0, "mld slash equals with spaces");
+    CHECK(mt6639_parse_mld_summary("CHANNEL/WIDTH/S1/S2: 0x24/0x2/0x32/0x0", &mld) == 0 &&
+          mld.primary_channel == 36 && mld.width_code == 2 &&
+          mld.s1 == 50 && mld.s2 == 0, "mld slash hex");
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 177/3/163/0\n", &mld) == 0 &&
+          mld.primary_channel == 177 && mld.width_code == 3 &&
+          mld.s1 == 163 && mld.s2 == 0, "mld slash ch177");
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 36/2/50/0 GRP_MLD_ID:0\n", &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 36 && mld.width_code == 2 &&
+          mld.s1 == 50 && mld.s2 == 0, "mld slash same-line trailing field");
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 08/02/010/00\n", &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 8 && mld.width_code == 2 &&
+          mld.s1 == 10 && mld.s2 == 0, "mld slash zero-padded decimal not octal");
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 09/01/011/00\n", &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 9 && mld.width_code == 1 &&
+          mld.s1 == 11 && mld.s2 == 0, "mld slash zero-padded 09 decimal");
+
+    /* Multi-BSS: prefer first active (ch > 0) over leading inactive 0/0/0/0 */
+    const char *multi_bss =
+        "BSS[0]:\n\tCHANNEL/WIDTH/S1/S2: 0/0/0/0\n"
+        "BSS[1]:\n\tCHANNEL/WIDTH/S1/S2: 69/4/63/0\n"
+        "BSS[2]:\n\tCHANNEL/WIDTH/S1/S2: 36/2/50/0\n";
+    CHECK(mt6639_parse_mld_summary(multi_bss, &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 69 && mld.width_code == 4 &&
+          mld.s1 == 63 && mld.s2 == 0, "mld multi-bss skips inactive 0/0/0/0");
+    CHECK(mt6639_parse_mld_summary("\tCHANNEL/WIDTH/S1/S2: 0/0/0/0\n", &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 0 && mld.width_code == 0 &&
+          mld.s1 == 0 && mld.s2 == 0, "mld all-zero inactive fallback");
+
+    /* Malformed/truncated slash tuples must NEVER leak 36 into s2 */
+    static const char *const bad_mlds[] = {
+        "",
+        "CHANNEL/WIDTH/S1/S2: ",
+        "CHANNEL/WIDTH/S1/S2: 36",
+        "CHANNEL/WIDTH/S1/S2: 36/2/50",
+        "CHANNEL/WIDTH/S1/S2: 36/2/50/abc",
+        "CHANNEL/WIDTH/S1/S2: 36/2/50/0abc",
+        "CHANNEL/WIDTH/S1/S2: 36/2//0",
+        "CHANNEL/WIDTH/S1/S2: 36/2/50/0/9",
+        "CHANNEL/WIDTH/S1/S2: 36/2/50/0 / 9",
+        "CHANNEL/WIDTH/S1/S2: -1/2/50/0",
+        "CHANNEL/WIDTH/S1/S2: 36/-2/50/0",
+        "CHANNEL/WIDTH/S1/S2: 99999999999999999999/2/50/0",
+        "XCHANNEL/WIDTH/S1/S2: 36/2/50/0",
+        "FOOCH=12 BARBW=2 AS2: 99",
+    };
+    for (size_t bi = 0; bi < sizeof(bad_mlds) / sizeof(bad_mlds[0]); ++bi) {
+        CHECK(mt6639_parse_mld_summary(bad_mlds[bi], &mld) == -ENOENT, "bad mld rejected");
+        CHECK(mld.valid == 0 && mld.primary_channel == -1 &&
+              mld.width_code == MT6639_CW_UNKNOWN && mld.s1 == -1 && mld.s2 == -1,
+              "bad mld leaves all fields sentinel");
+    }
+    CHECK(mt6639_parse_mld_summary(NULL, &mld) == -EINVAL, "null raw rejected");
+    CHECK(mt6639_parse_mld_summary("CH=6 BW=0", NULL) == -EINVAL, "null out rejected");
+    /* Later valid CH/BW after a non-matching CHANNEL/WIDTH comment line */
+    CHECK(mt6639_parse_mld_summary("header CHANNEL/WIDTH/S1/S2: bad\nCH: 6 BW: 0 S1: 6 S2: 0\n", &mld) == 0 &&
+          mld.valid == 1 && mld.primary_channel == 6 && mld.width_code == 0 &&
+          mld.s1 == 6 && mld.s2 == 0, "mld skips bad header to valid CH/BW");
     printf("[PASS] Suite 1: ABI + Sta6gBw enum + GET_CFG / show-mld parsers\n");
 }
 
@@ -653,12 +760,329 @@ static void test_tsan_concurrency(void)
     printf("[PASS] Suite 4: 8-thread x 150-iter concurrent ioctl+nl80211 stress (0 errors)\n");
 }
 
+static void test_w49g_6g320_and_hotspot_heal(void)
+{
+    struct mock_driver_state drv;
+    struct mock_env env;
+    struct mt6639_transport tr;
+    init_mock(&drv, &env, &tr);
+
+    /* 1. Verify full-blood CN 6GHz 320MHz profile (Mod06: native CN, NO forced CAM/DbdcMode=1) */
+    struct mt6639_6g320_result r320;
+    CHECK(mt6639_apply_6g_320_profile(&tr, "wlan0", "none", &r320) == 0, "apply_6g_320 none");
+    CHECK(r320.sta6g_bw_readback == MT6639_MAX_BW_320_2MHZ && r320.ap0_ready == 0,
+          "Sta6gBw=6 readback & no orphan AP precreated");
+    CHECK(drv.power_save_cfg == 3 && drv.twt_requester == 1 && drv.nl_ps_enabled == 1,
+          "dynamic PS & TWT preserved (no forced CAM overwrite)");
+    CHECK(drv.dbdc_set_count == 0 && drv.dbdc_mode == 0,
+          "6g_320 profile does not force DbdcMode=1");
+    CHECK(strcmp(drv.regdom, "CN") == 0,
+          "6g_320 profile applies native CN regdom");
+
+    /* 2. Verify standalone hotspot keeps on-demand DBDC, relay enables DbdcMode=1, both apply CN */
+    uint32_t wlan1_idx = 0U;
+    CHECK(mt6639_nl_ensure_ap_iface(&tr, "wlan0", "wlan1", &wlan1_idx) == 0 && wlan1_idx == 19U,
+          "concurrent wlan1 AP iface ready");
+    struct mt6639_hotspot_result hres;
+    memcpy(drv.regdom, "US", 3);
+    CHECK(mt6639_apply_hotspot_profile(&tr, "wlan0", MT6639_HOTSPOT_5G_DEFAULT, &hres) == 0,
+          "apply standalone 5G hotspot profile");
+    CHECK(hres.dual_rf_concurrent == 0 && drv.dbdc_set_count == 0 && strcmp(drv.regdom, "CN") == 0,
+          "standalone 5G hotspot keeps on-demand DBDC & sets CN");
+    memcpy(drv.regdom, "US", 3);
+    CHECK(mt6639_apply_hotspot_profile(&tr, "wlan0", MT6639_HOTSPOT_6G_EHT, &hres) == 0,
+          "apply standalone 6G EHT hotspot profile");
+    CHECK(hres.dual_rf_concurrent == 0 && drv.dbdc_set_count == 0 && strcmp(drv.regdom, "CN") == 0,
+          "standalone 6G hotspot keeps on-demand DBDC & sets CN");
+    memcpy(drv.regdom, "US", 3);
+    CHECK(mt6639_apply_hotspot_profile(&tr, "wlan0", MT6639_HOTSPOT_WIFI_RELAY, &hres) == 0,
+          "apply dual-RF coex2g hotspot relay profile");
+    CHECK(hres.dual_rf_concurrent == 1 && hres.ap_band_2g_coex == 1 && drv.sta6g_bw == 6 &&
+          drv.dbdc_set_count == 1 && drv.dbdc_mode == 1 && strcmp(drv.regdom, "CN") == 0,
+          "relay hotspot enables DbdcMode=1, preserves Sta6gBw=6 & sets CN");
+
+    /* 3. Verify hotspot_config.conf atomic heal (missing, empty psk_len=0, bad ch36, user HUKS preservation) */
+    const char *base_tmp = getenv("DIJUN_TEST_TMPDIR");
+    char tdir[256];
+    if (base_tmp && base_tmp[0] != '\0') {
+        snprintf(tdir, sizeof(tdir), "%s/w49g_hs_conf_XXXXXX", base_tmp);
+    } else {
+        snprintf(tdir, sizeof(tdir), ".w49g_hs_conf_XXXXXX");
+    }
+    CHECK(mkdtemp(tdir) != NULL, "mkdtemp");
+    char conf_p[320];
+    snprintf(conf_p, sizeof(conf_p), "%s/hotspot_config.conf", tdir);
+
+    /* 3a. Missing file -> healed=1 */
+    int healed = -1;
+    CHECK(mt6639_heal_hotspot_config(conf_p, "DijunHotspot", "87654321", &healed) == 0 && healed == 1,
+          "missing hotspot_config.conf healed");
+    /* Second run on valid healed file -> idempotent healed=0 */
+    CHECK(mt6639_heal_hotspot_config(conf_p, "DijunHotspot", "87654321", &healed) == 0 && healed == 0,
+          "valid hotspot_config.conf kept idempotently");
+
+    /* 3b. Corrupted early-boot empty key (reproduces 06_hotspot_softap.log preSharedKey_len is 0!) -> healed=1 */
+    FILE *fp = fopen(conf_p, "wb");
+    CHECK(fp != NULL, "fopen broken conf");
+    fputs("[HotspotConfig]{\nssid=BrokenAP\nencryptedData=\nIV=\nband=1\nchannel=6\n}\n", fp);
+    fclose(fp);
+    CHECK(mt6639_heal_hotspot_config(conf_p, "DijunHotspot", "87654321", &healed) == 0 && healed == 1,
+          "empty-key preSharedKey_len==0 config healed");
+
+    /* 3c. Forbidden indoor channel=36 -> healed=1 */
+    fp = fopen(conf_p, "wb");
+    CHECK(fp != NULL, "fopen ch36 conf");
+    fputs("[HotspotConfig]{\nssid=IndoorAP\npreSharedKey=12345678\nband=2\nchannel=36\n}\n", fp);
+    fclose(fp);
+    CHECK(mt6639_heal_hotspot_config(conf_p, "DijunHotspot", "87654321", &healed) == 0 && healed == 1,
+          "forbidden channel 36 config healed to channel 6");
+
+    /* 3d. User-customized HUKS-encrypted config -> strictly preserved (healed=0)! */
+    const char *user_huks = "[HotspotConfig]{\nssid=UserCustomAP\nencryptedData=ABCDEF0123456789\nIV=11223344\nband=1\nchannel=11\n}\n";
+    fp = fopen(conf_p, "wb");
+    CHECK(fp != NULL, "fopen user huks conf");
+    fputs(user_huks, fp);
+    fclose(fp);
+    CHECK(mt6639_heal_hotspot_config(conf_p, "DijunHotspot", "87654321", &healed) == 0 && healed == 0,
+          "HUKS encryptedData user config preserved");
+    char check_buf[512] = { 0 };
+    fp = fopen(conf_p, "rb");
+    CHECK(fp != NULL, "reopen user huks conf");
+    size_t nr = fread(check_buf, 1, sizeof(check_buf) - 1U, fp);
+    fclose(fp);
+    check_buf[nr] = '\0';
+    CHECK(strstr(check_buf, "UserCustomAP") != NULL && strstr(check_buf, "channel=11") != NULL,
+          "user custom SSID and channel untouched");
+
+    /* 3e. Short PSK (<8 chars) rejected with -EINVAL */
+    CHECK(mt6639_heal_hotspot_config(conf_p, "DijunHotspot", "short", &healed) == -EINVAL,
+          "short PSK rejected");
+
+    unlink(conf_p);
+    rmdir(tdir);
+    destroy_mock(&drv, &env);
+    printf("[PASS] Suite 5: 6GHz 320MHz profile + wlan1 concurrent AP + hotspot_config heal\n");
+}
+
+struct mock_large_mld_ctx {
+    int mode; /* 0=large_1800B, 1=oversize_gt_8192B, 2=eopnotsupp, 3=enodev, 4=neg_used_len */
+    int wext_calls;
+    int priv_calls;
+    size_t last_cap;
+};
+
+static int mock_wext_large_mld(void *ctx,
+                               const char *ifname,
+                               const char *cmd_str,
+                               char *resp_buf,
+                               size_t resp_cap,
+                               size_t *out_len)
+{
+    struct mock_large_mld_ctx *mc = (struct mock_large_mld_ctx *)ctx;
+    (void)ifname;
+    mc->wext_calls++;
+    mc->last_cap = resp_cap;
+    if (strncmp(cmd_str, "show-mld ", 9) != 0) {
+        return -EOPNOTSUPP;
+    }
+    if (mc->mode == 2) {
+        return -EOPNOTSUPP;
+    }
+    if (mc->mode == 3) {
+        return -ENODEV;
+    }
+    if (mc->mode == 5) {
+        /* Simulate kernel priv_set_driver() quirk: i4BytesWritten < 0 echoes cmd_str with rc=0 */
+        size_t clen = strlen(cmd_str);
+        if (clen >= resp_cap) {
+            return -E2BIG;
+        }
+        memcpy(resp_buf, cmd_str, clen + 1U);
+        *out_len = clen + 1U;
+        return 0;
+    }
+    if (mc->mode == 0) {
+        /* Multi-BSS output > 512 B (1800+ B) with CHANNEL/WIDTH/S1/S2 past byte 1500 */
+        size_t pos = 0U;
+        for (int b = 0; b < 10; ++b) {
+            int n = snprintf(resp_buf + pos, resp_cap - pos,
+                             "MldBssInfo[%d]: OMAC_ID/GRP_MLD_ID/MAX_SIMU=0/0/2 "
+                             "BSS[%d][RF_BAND=2][OMAC=02:00:00:00:00:%02x][LINK_ID=%d] "
+                             "SSID=DijunWiFi7TestPad_%02d ACTIVE=1 PADDING_BLOCK_0123456789ABCDEF\n",
+                             b, b, b, b % 3, b);
+            if (n <= 0 || pos + (size_t)n >= resp_cap) {
+                break;
+            }
+            pos += (size_t)n;
+        }
+        int tail = snprintf(resp_buf + pos, resp_cap - pos,
+                            "TAIL_LINK CHANNEL=197 WIDTH=5 S1=191 S2=0 BAND=6G_320MHZ\n");
+        if (tail > 0 && pos + (size_t)tail < resp_cap) {
+            pos += (size_t)tail;
+        }
+        *out_len = pos;
+        return 0;
+    }
+    /* mode == 1: fill entire resp_cap without NUL and claim exaggerated out_len */
+    memset(resp_buf, 'X', resp_cap);
+    const char *hdr = "MldBssInfo[0] CHANNEL=37 WIDTH=4 S1=31 S2=0 ";
+    memcpy(resp_buf, hdr, strlen(hdr));
+    *out_len = resp_cap + 4096U;
+    return 0;
+}
+
+static int mock_priv_fallback_mld(void *ctx, const char *ifname, struct mt6639_priv_driver_cmd *cmd)
+{
+    struct mock_large_mld_ctx *mc = (struct mock_large_mld_ctx *)ctx;
+    (void)ifname;
+    mc->priv_calls++;
+    if (cmd->total_len != DIJUN_MT6639_PRIV_BUF_LEN) {
+        return -EINVAL;
+    }
+    if (mc->mode == 4) {
+        cmd->used_len = -12;
+        memcpy(cmd->buf, "MLD[0] CHANNEL=149 WIDTH=2 S1=155 S2=0", 39);
+        return 0;
+    }
+    cmd->used_len = snprintf(cmd->buf, sizeof(cmd->buf),
+                             "MLD[0] CHANNEL=69 WIDTH=4 S1=63 S2=0");
+    return 0;
+}
+
+static void test_show_mld_enlarged_buffer_and_bounds(void)
+{
+    struct mock_large_mld_ctx mc;
+    memset(&mc, 0, sizeof(mc));
+    struct mt6639_transport tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.ctx = &mc;
+    tr.wext_driver_ioctl = mock_wext_large_mld;
+    tr.priv_ioctl = mock_priv_fallback_mld;
+
+    struct mt6639_mld_summary *mld = (struct mt6639_mld_summary *)calloc(1U, sizeof(*mld));
+    CHECK(mld != NULL, "alloc mld summary");
+    CHECK(DIJUN_MT6639_MLD_BUF_LEN == 8192U, "MLD buffer must be 8192 B");
+    CHECK(sizeof(struct mt6639_priv_driver_cmd) == 520U, "0x89F1 ABI must remain 520 B");
+
+    /* 1. Large >512 B (~1.8 KB) show-mld 255 dump via WEXT 0x8BEF: zero truncation */
+    mc.mode = 0;
+    CHECK(mt6639_show_mld(&tr, "wlan0", 255U, mld) == 0, "large show-mld succeeds");
+    CHECK(mc.wext_calls == 1 && mc.priv_calls == 0, "prefers WEXT 0x8BEF");
+    CHECK(mc.last_cap == DIJUN_MT6639_MLD_BUF_LEN, "supplies full 8192 B buffer");
+    CHECK(strlen(mld->raw) > 1500U, "no 512 B truncation");
+    CHECK(strstr(mld->raw, "TAIL_LINK CHANNEL=197 WIDTH=5 S1=191 S2=0") != NULL, "tail preserved");
+    CHECK(mld->valid == 1 && mld->primary_channel == 197 &&
+          mld->width_code == MT6639_CW_320_2MHZ && mld->s1 == 191,
+          "parses fields past 512 B boundary");
+
+    /* 2. Oversized non-NUL-terminated driver reply & exaggerated out_len -> clamped & NUL-terminated */
+    mc.mode = 1;
+    CHECK(mt6639_show_mld(&tr, "wlan0", 255U, mld) == 0, "oversize show-mld safe");
+    CHECK(mld->raw[DIJUN_MT6639_MLD_BUF_LEN - 1U] == '\0', "strict NUL terminator");
+    CHECK(strlen(mld->raw) == DIJUN_MT6639_MLD_BUF_LEN - 1U, "clamped to cap-1");
+    CHECK(mld->valid == 1 && mld->primary_channel == 37 && mld->width_code == MT6639_CW_320_1MHZ,
+          "parses header safely");
+
+    /* 3. Small caller resp_cap to mt6639_exec_wext_driver_cmd still supplies >=2048 B internal buffer */
+    char tiny[32];
+    size_t got = 0U;
+    mc.mode = 0;
+    CHECK(mt6639_exec_wext_driver_cmd(&tr, "wlan0", "show-mld 255", tiny, sizeof(tiny), &got) == 0,
+          "small resp_cap succeeds safely");
+    CHECK(mc.last_cap >= DIJUN_MT6639_WEXT_GET_MAX + 1U, "internal kbuf >= 2048 B");
+    CHECK(tiny[sizeof(tiny) - 1U] == '\0' && strlen(tiny) == sizeof(tiny) - 1U, "tiny NUL-terminated");
+    CHECK(got > 1500U, "reports full kernel reply length");
+
+    /* 4. WEXT -EOPNOTSUPP falls back cleanly to strict 520 B 0x89F1 */
+    mc.mode = 2;
+    mc.priv_calls = 0;
+    CHECK(mt6639_show_mld(&tr, "wlan0", 255U, mld) == 0, "fallback to 0x89F1 succeeds");
+    CHECK(mc.priv_calls == 1 && mld->valid == 1 && mld->primary_channel == 69, "fallback parsed");
+
+    /* 5. WEXT -ENODEV propagates directly without spurious fallback */
+    mc.mode = 3;
+    mc.priv_calls = 0;
+    CHECK(mt6639_show_mld(&tr, "wlan0", 255U, mld) == -ENODEV && mc.priv_calls == 0,
+          "ENODEV does not fallback");
+
+    /* 6. Negative used_len from priv_ioctl is clamped to 0 and clears stale resp_out */
+    mc.mode = 4;
+    tr.wext_driver_ioctl = NULL;
+    int32_t clamped_used = -99;
+    char pbuf[64];
+    memset(pbuf, 'Z', sizeof(pbuf));
+    CHECK(mt6639_exec_priv_cmd(&tr, "wlan0", "show-mld 255", pbuf, sizeof(pbuf), &clamped_used) == 0,
+          "priv_cmd negative used_len handled");
+    CHECK(clamped_used == 0 && pbuf[0] == '\0', "negative used_len clamped to 0 and clears resp_out");
+
+    /* 6b. WEXT exact command echo (priv_set_driver i4BytesWritten<0 quirk) falls back cleanly */
+    mc.mode = 5;
+    mc.priv_calls = 0;
+    tr.wext_driver_ioctl = mock_wext_large_mld;
+    tr.priv_ioctl = mock_priv_fallback_mld;
+    CHECK(mt6639_show_mld(&tr, "wlan0", 255U, mld) == 0 && mc.priv_calls == 1 &&
+          mld->valid == 1 && mld->primary_channel == 69,
+          "WEXT echoed command triggers 0x89F1 fallback");
+    tr.priv_ioctl = NULL;
+    CHECK(mt6639_show_mld(&tr, "wlan0", 255U, mld) == -EOPNOTSUPP,
+          "WEXT echoed command without fallback returns -EOPNOTSUPP");
+    tr.priv_ioctl = mock_priv_fallback_mld;
+
+    /* 7. Invalid idx / ifname / oversized WEXT cmd rejected fail-closed */
+    CHECK(mt6639_show_mld(&tr, "wlan0", 256U, mld) == -EINVAL, "idx>255 rejected");
+    CHECK(mt6639_show_mld(&tr, "bad/if", 255U, mld) == -EINVAL, "bad ifname rejected");
+    char huge_cmd[DIJUN_MT6639_WEXT_SET_MAX + 16U];
+    memset(huge_cmd, 'A', sizeof(huge_cmd) - 1U);
+    huge_cmd[sizeof(huge_cmd) - 1U] = '\0';
+    tr.wext_driver_ioctl = mock_wext_large_mld;
+    CHECK(mt6639_exec_wext_driver_cmd(&tr, "wlan0", huge_cmd, tiny, sizeof(tiny), NULL) == -E2BIG,
+          "oversized WEXT cmd rejected");
+
+    free(mld);
+    printf("[PASS] Suite 6: show-mld 8192 B heap buffer + WEXT 0x8BEF + fallback + bounds & negative length clamp\n");
+}
+
+static int count_open_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) {
+        return -1;
+    }
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        count++;
+    }
+    closedir(d);
+    return count;
+}
+
 int main(void)
 {
+    int fds_before = count_open_fds();
+    if (fds_before <= 0) {
+        fprintf(stderr, "[FAIL] %s:%d: count_open_fds before (%d)\n",
+                __FILE__, __LINE__, fds_before);
+        g_failures++;
+    }
     test_enum_and_parsers();
     test_priv_ioctl_and_bw_lock();
     test_nl80211_flow();
     test_tsan_concurrency();
+    test_w49g_6g320_and_hotspot_heal();
+    test_show_mld_enlarged_buffer_and_bounds();
+    int fds_after = count_open_fds();
+    if (fds_before > 0 && fds_after != fds_before) {
+        fprintf(stderr, "[FAIL] %s:%d: fd_delta != 0 (before=%d after=%d)\n",
+                __FILE__, __LINE__, fds_before, fds_after);
+        g_failures++;
+    } else if (fds_before > 0) {
+        printf("[PASS] FD_LEAK_CHECK: before=%d after=%d delta=%d\n",
+               fds_before, fds_after, fds_after - fds_before);
+    }
     if (g_failures != 0) {
         fprintf(stderr, "W43_P0_WIFI6G_HOST_TEST=FAIL failures=%d\n", g_failures);
         return 1;

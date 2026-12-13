@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -68,7 +69,7 @@ extern "C" {
 #define DIJUN_VPU_FMT_NV12     0u /* 8-bit YUV420SP (UV) */
 #define DIJUN_VPU_FMT_NV21     1u /* 8-bit YVU420SP (VU) */
 #define DIJUN_VPU_FMT_I420     2u /* 8-bit YUV420P */
-#define DIJUN_VPU_FMT_P010     3u /* 10-bit MSB-aligned YUV420SP (2B/sample, 64B byte stride) */
+#define DIJUN_VPU_FMT_P010     3u /* 10-bit MSB-aligned YUV420SP (2B/sample, 128B byte stride) */
 #define DIJUN_VPU_FMT_RGBA8888 4u /* 8-bit RGBA_8888 Graphic Surface (60fps screen record) */
 #define DIJUN_VPU_FMT_BGRA8888 5u /* 8-bit BGRA_8888 Graphic Surface (60fps screen record) */
 #define DIJUN_VPU_FMT_P010_VU  6u /* 10-bit MSB-aligned YVU420SP (YCRCB_P010=36, CrCb) */
@@ -93,11 +94,13 @@ extern "C" {
 #define DIJUN_VPU_FLAG_HDR_PQ          0x00400000u /* BT.2020 SMPTE ST 2084 PQ HDR10 VUI */
 #define DIJUN_VPU_FLAG_HDR_HLG         0x00800000u /* BT.2020 ARIB STD-B67 HLG VUI */
 #define DIJUN_VPU_FLAG_HDR_VIVID       0x01000000u /* ITU-T T.35 CUVA HDR Vivid dynamic metadata */
-#define DIJUN_VPU_FLAG_CPU_TOUCHED_IN  0x02000000u /* Input DMA-BUF written by CPU; requires SYNC_READ */
+#define DIJUN_VPU_FLAG_CPU_TOUCHED_IN  0x02000000u /* Input DMA-BUF written by CPU; requires SYNC_END|WRITE after MEMMAP_IOVA */
 #define DIJUN_VPU_FLAG_TIGHT_PLANE_H   0x04000000u /* Input UV plane sits at stride*height (no 16-row pad) */
 #define DIJUN_VPU_FLAG_HDR10_STATIC    0x08000000u /* Carries HDR10 MDCV(137)/CLL(144) static metadata */
-#define DIJUN_VPU_FLAG_FULL_RANGE      0x10000000u /* VUI video_full_range_flag == 1 */
-#define DIJUN_VPU_FLAG_BT2020          0x20000000u /* VUI colour_primaries == 9 (BT.2020) */
+#define DIJUN_VPU_FLAG_FULL_RANGE           0x10000000u /* VUI video_full_range_flag == 1 */
+#define DIJUN_VPU_FLAG_BT2020               0x20000000u /* VUI colour_primaries == 9 (BT.2020) */
+/* R3.3-G2: Client handles EXT_BUF_MISS backpressure (bit 30 avoids colliding with HDR_PQ=0x00400000u) */
+#define DIJUN_VPU_FLAG_CLIENT_BACKPRESSURE  0x40000000u
 
 /* Dynamic Hardware Fuse Capability Bits */
 #define DIJUN_VPU_CAP_DEC_H264         (1u << 0)
@@ -119,11 +122,11 @@ extern "C" {
 #define DIJUN_VPU_CAP_ENC_VBR          (1u << 7)
 
 /* V2 Bitrate & Slice Caps:
- *   - 120 Mbps clamp covers 4K60 10-bit P010 camera/screen recording while blocking 637 Mbps runaway
+ *   - 240 Mbps clamp aligns with OS4 VC8000E 8K30/4K60 10-bit P010 spec while blocking 637 Mbps runaway
  *   - 2.75 MiB (2,883,584 B) encoded AU cap stays strictly below HMOS .115 SampleQueue 0x2f7600 (3,110,400 B)
  *   - 4.00 MiB (4,194,304 B) 8K compressed input bitstream cap */
 #define DIJUN_VPU_MIN_BITRATE_BPS      100000u
-#define DIJUN_VPU_MAX_BITRATE_BPS_V2   120000000u
+#define DIJUN_VPU_MAX_BITRATE_BPS_V2   240000000u
 #define DIJUN_VPU_MAX_BITRATE_BPS      DIJUN_VPU_MAX_BITRATE_BPS_V2
 #define DIJUN_VPU_MAX_PKT_BYTES_V2     2883584u
 #define DIJUN_VPU_MAX_PKT_BYTES        DIJUN_VPU_MAX_PKT_BYTES_V2
@@ -228,12 +231,23 @@ struct dijun_vpu_dma_buf {
 #define DIJUN_VCENC_CHROMA_IDC_400           0u
 #define DIJUN_VCENC_CHROMA_IDC_420           1u
 
-#define DIJUN_VCENC_YUV420_PLANAR            0u
-#define DIJUN_VCENC_YUV420_SEMIPLANAR        1u /* NV12 8-bit */
-#define DIJUN_VCENC_YUV420_SEMIPLANAR_VU     2u /* NV21 8-bit */
-#define DIJUN_VCENC_YUV420_MSB_101010        37u /* 0x25: P010 10-bit MSB-aligned */
-#define DIJUN_VCENC_INTRA_FRAME              1u
-#define DIJUN_VCENC_PREDICTED_FRAME          0u
+#define DIJUN_VCENC_YUV420_PLANAR                0u
+#define DIJUN_VCENC_YUV420_SEMIPLANAR            1u  /* NV12 8-bit */
+#define DIJUN_VCENC_YUV420_SEMIPLANAR_VU         2u  /* NV21 8-bit */
+/* BUG-CAM-04 FIX: Verified against OS4 libvpusdk.so::vce_tbl_pixfmt_video @ 0x52994
+ * & libvpuenc.so::EncPrpGetHwFormat @ 0x1f4b0:
+ * 37 (0x25) is 8-bit 3-plane YV12! True 10-bit P010 MSB semiplanar UV is 16 (0x10),
+ * and 10-bit P010_VU (CrCb) is 54 (0x36). */
+#define DIJUN_VCENC_YUV420_PLANAR_10BIT_P010     16u /* 0x10: P010 10-bit MSB UV */
+#define DIJUN_VCENC_YUV420_MSB_101010            DIJUN_VCENC_YUV420_PLANAR_10BIT_P010
+#define DIJUN_VCENC_YUV420_PLANAR_10BIT_P010_VU  54u /* 0x36: P010_VU 10-bit MSB CrCb */
+/* MOD04-R3B FIX: Verified against OS4 libvpuenc.so::VCEncStrmEncodeExt @ 0x7ddc0..0x7f1c8
+ * & StrmEncodeCheckPara @ 0x89910..0x89928: VeriSilicon VCEncPictureCodingType is
+ * 0=INTRA_FRAME, 1=PREDICTED_FRAME, 2=BIDIR_PREDICTED_FRAME, 3=NOTCODED_FRAME! */
+#define DIJUN_VCENC_INTRA_FRAME                  0u
+#define DIJUN_VCENC_PREDICTED_FRAME              1u
+#define DIJUN_VCENC_BIDIR_PREDICTED_FRAME        2u
+#define DIJUN_VCENC_NOTCODED_FRAME               3u
 
 #define DIJUN_VCENC_CFG_ALLOC_BYTES          1024u
 #define DIJUN_VCENC_CODING_ALLOC_BYTES       2048u
@@ -319,21 +333,45 @@ struct dijun_ewl_linear_mem {
 #define DIJUN_VCDEC_CODEC_H264           6u /* -> H264DecInit */
 #define DIJUN_VCDEC_CODEC_AV1            9u /* -> Av1DecInit @ 0x75750 */
 
-#define DIJUN_VCDEC_OK                   0
-#define DIJUN_VCDEC_STRM_PROCESSED       1
-#define DIJUN_VCDEC_PIC_RDY              2
-#define DIJUN_VCDEC_PIC_DECODED          3
-#define DIJUN_VCDEC_HDRS_RDY             4
-#define DIJUN_VCDEC_PENDING_FLUSH        8
-#define DIJUN_VCDEC_NONREF_PIC_SKIPPED   9
-#define DIJUN_VCDEC_END_OF_STREAM       10
-#define DIJUN_VCDEC_WAITING_FOR_BUFFER  12
-#define DIJUN_VCDEC_ABORTED             14
-#define DIJUN_VCDEC_FLUSHED             15
-#define DIJUN_VCDEC_NO_DECODING_BUFFER  16
-#define DIJUN_VCDEC_RESOLUTION_CHANGED  17
-#define DIJUN_VCDEC_PARAM_SET_PARSED    19
-#define DIJUN_VCDEC_SEI_PARSED          20
+#define DIJUN_VCDEC_OK                    0
+#define DIJUN_VCDEC_STRM_PROCESSED        1
+#define DIJUN_VCDEC_PIC_RDY               2
+#define DIJUN_VCDEC_PIC_DECODED           3
+#define DIJUN_VCDEC_HDRS_RDY              4
+#define DIJUN_VCDEC_ADVANCED_TOOLS        6
+#define DIJUN_VCDEC_PENDING_FLUSH         8
+#define DIJUN_VCDEC_NONREF_PIC_SKIPPED    9
+#define DIJUN_VCDEC_END_OF_STREAM        10
+#define DIJUN_VCDEC_END_OF_SEQ           11
+#define DIJUN_VCDEC_WAITING_FOR_BUFFER   12
+#define DIJUN_VCDEC_SCAN_PROCESSED       13
+#define DIJUN_VCDEC_ABORTED              14
+#define DIJUN_VCDEC_FLUSHED              15
+#define DIJUN_VCDEC_BUF_EMPTY            16
+#define DIJUN_VCDEC_RESOLUTION_CHANGED   17
+#define DIJUN_VCDEC_VOS_END              18
+#define DIJUN_VCDEC_PARAM_SET_PARSED     19
+#define DIJUN_VCDEC_SEI_PARSED           20
+#define DIJUN_VCDEC_PB_PIC_SKIPPED       21
+#define DIJUN_VCDEC_DISCARD_INTERNAL     22
+
+#define DIJUN_VCDEC_PARAM_ERROR                  (-1)
+#define DIJUN_VCDEC_STRM_ERROR                   (-2)
+#define DIJUN_VCDEC_MEMFAIL                      (-4)
+#define DIJUN_VCDEC_STREAM_NOT_SUPPORTED         (-8)
+#define DIJUN_VCDEC_EXT_BUFFER_REJECTED          (-9)
+#define DIJUN_VCDEC_NO_REFERENCE                 (-18)
+#define DIJUN_VCDEC_PARAM_SET_ERROR              (-19)
+#define DIJUN_VCDEC_SLICE_HDR_ERROR              (-20)
+#define DIJUN_VCDEC_REF_PICS_ERROR               (-21)
+#define DIJUN_VCDEC_NALUNIT_ERROR                (-22)
+#define DIJUN_VCDEC_AU_BOUNDARY_ERROR            (-23)
+#define DIJUN_VCDEC_STREAM_PARSING_CFG_ERROR     (-24)
+#define DIJUN_VCDEC_STREAM_ERROR_DEDECTED        (-25)
+#define DIJUN_VCDEC_EMPTY_ERROR                  (-26)
+#define DIJUN_VCDEC_STREAM_PROFILE_NOT_SUPPORTED (-27)
+#define DIJUN_VCDEC_NO_DECODING_BUFFER           (-99)
+#define DIJUN_VCDEC_HW_BUS_ERROR                 (-256)
 
 #define DIJUN_DWL_MEM_TYPE_CPU           0u
 #define DIJUN_DWL_MEM_TYPE_DPB           2u
@@ -341,6 +379,29 @@ struct dijun_ewl_linear_mem {
 #define DIJUN_DEC_ALIGN_64B              6u
 #define DIJUN_PP_TILED_LINEAR            0u
 #define DIJUN_PP_TILED_16X16             2u
+#define DIJUN_PP_TILED_32X8              3u
+
+/* Verified XRING O1 VCEncIn DVFS offsets (libvpuenc.so @ 0x7d904 & xring_venc.ko) */
+#define DIJUN_VCENC_IN_OFF_FORMAT            0xa98u /* uint32_t: codec format (0=HEVC, 1=H264) */
+#define DIJUN_VCENC_IN_OFF_WIDTH             0xa9cu /* uint32_t: width */
+#define DIJUN_VCENC_IN_OFF_HEIGHT            0xaa0u /* uint32_t: height */
+#define DIJUN_VCENC_IN_OFF_FPS               0xaa4u /* uint32_t: fps */
+#define DIJUN_VCENC_IN_OFF_BOOST             0xaa8u /* uint32_t: 1 = max OPP 960.0 MHz */
+
+/* Verified XRING O1 VCDecInput DVFS offsets (libvpudec.so @ 0x733fc/0x74c34 & xring_vdec.ko) */
+#define DIJUN_VCDEC_IN_OFF_BOOST             0x294u /* uint8_t: 1 = max OPP 835.584 MHz */
+#define DIJUN_VCDEC_IN_OFF_SECURE            0x295u /* uint8_t: 1 = secure/DRM session (MUST be 0 for non-secure!) */
+#define DIJUN_VCDEC_IN_OFF_HIGH_FPS          DIJUN_VCDEC_IN_OFF_SECURE /* legacy alias; +0x295 is actually secure flag */
+#define DIJUN_VCDEC_IN_OFF_FORMAT            0x298u /* uint32_t: DTS bitrate weight index (3=AVC,4=HEVC,5=VP9,6=AV1) */
+#define DIJUN_VCDEC_IN_OFF_WIDTH             0x29cu /* uint32_t: width */
+#define DIJUN_VCDEC_IN_OFF_HEIGHT            0x2a0u /* uint32_t: height */
+#define DIJUN_VCDEC_IN_OFF_FPS               0x2a4u /* uint32_t: fps */
+#define DIJUN_VCDEC_IN_OFF_BITRATE           0x2a8u /* uint32_t: bitrate load (Mbps) */
+#define DIJUN_VCDEC_IN_OFF_HIGH_PRIO         0x2acu /* uint8_t: 1 = high vcmd priority */
+#define DIJUN_VPU_DVFS_4K60_PIXEL_FLOOR      497664000ULL /* 3840 * 2160 * 60 (b.ls trap in recal_freq) */
+
+#define DIJUN_VCDEC_PP_BUF_STRIDE_BYTES      0x48u  /* 72B OS4 libvpudec.so DWLLinearMem element stride */
+#define DIJUN_VCDEC_PP_BUF_ARRAY_BYTES       0x360u /* 12 * 72B (PP0..PP11) expected by VCDecAddBuffer */
 
 #define DIJUN_VCDEC_CFG_ALLOC_BYTES          0x1070u
 /* R2-Bug #1 FIX: OS4 libvpudec.so::{Hevc,H264,Av1}DecGetBufferInfo empirically runs
@@ -351,18 +412,28 @@ _Static_assert(DIJUN_VCDEC_BUF_INFO_BYTES >= 0x3f0u, "VCDecGetBufferInfo require
 #define DIJUN_VCDEC_INIT_OFF_COMPRESSOR      0x018u /* use_video_compressor (RFC internal DPB) */
 #define DIJUN_VCDEC_DEC_CFG_OFFSET           0x0d0u
 #define DIJUN_VCDEC_SET_OFF_PPU0_EN          0x000u
-#define DIJUN_VCDEC_SET_OFF_PPU0_TILED       0x004u /* 0=linear, 2=TILED16x16 (AFBC) */
+#define DIJUN_VCDEC_SET_OFF_PPU0_TILED_E     0x004u /* PpUnitSetIntConfig @ 0x6fb2c: boolean 0/1 */
+#define DIJUN_VCDEC_SET_OFF_PPU0_TILED       DIJUN_VCDEC_SET_OFF_PPU0_TILED_E /* compat alias */
 #define DIJUN_VCDEC_SET_OFF_PPU0_CR1ST       0x010u /* 0=NV12, 1=NV21 */
 #define DIJUN_VCDEC_SET_OFF_PPU0_PLANAR      0x024u /* 0=semiplanar */
 #define DIJUN_VCDEC_SET_OFF_PPU0_ALIGN       0x028u /* 6=DEC_ALIGN_64B */
-#define DIJUN_VCDEC_SET_OFF_PPU0_YSTRIDE     0x0c8u /* PpUnitSetIntConfig @ 0x6fc8c */
-#define DIJUN_VCDEC_SET_OFF_PPU0_CSTRIDE     0x0ccu /* PpUnitSetIntConfig @ 0x6fc94 */
-#define DIJUN_VCDEC_SET_OFF_PPU0_OUT_P010    0x0f8u /* PpUnitSetIntConfig @ 0x6fcf4: 1=MSB P010 */
-#define DIJUN_VCDEC_SET_OFF_PPU0_CUT_8BITS   0x100u /* PpUnitSetIntConfig @ 0x6fcfc */
+#define DIJUN_VCDEC_SET_OFF_PPU0_YSTRIDE     0x034u /* PpUnitSetIntConfig @ 0x6fd6c -> x22+0x10c Ystride (0x0c8 was Scale# Width!) */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CSTRIDE     0x038u /* PpUnitSetIntConfig @ 0x6fd74 -> x22+0x110 Cstride (0x0cc was Scale# Height!) */
+#define DIJUN_VCDEC_SET_OFF_PPU0_STRIDE_USER 0x03cu /* PpUnitSetIntConfig @ 0x6fd7c -> x22+0x114 user_stride (bypasses sticky false_ystride in CheckPpStride @ 0x6bbb8/0x6bd78) */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CROP_EN     0x040u /* PpUnitSetIntConfig @ 0x6fb64 -> x22+0x16c Crop# Enabled */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CROP_USER   0x044u /* PpUnitSetIntConfig @ 0x6fb70 -> x22+0x170 Crop# Setbyuser */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CROP_X      0x048u /* PpUnitSetIntConfig @ 0x6fb94 -> x22+0x174 Crop# x */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CROP_Y      0x04cu /* PpUnitSetIntConfig @ 0x6fb9c -> x22+0x178 Crop# y */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CROP_W      0x050u /* PpUnitSetIntConfig @ 0x6fba4 -> x22+0x17c Crop# width */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CROP_H      0x054u /* PpUnitSetIntConfig @ 0x6fbac -> x22+0x180 Crop# height */
+#define DIJUN_VCDEC_SEQ_OFF_INTERLACED       0x070u /* ParseDecSequenceInfo @ 0x7d4f8..0x7d508 -> seq_inf+0x70 is_interlaced */
+#define DIJUN_VCDEC_SET_OFF_PPU0_OUT_P010    0x0f8u /* PpUnitSetIntConfig @ 0x6fcf4 -> x22+0x230 Out P010: 1=MSB P010 */
+#define DIJUN_VCDEC_SET_OFF_PPU0_CUT_8BITS   0x114u /* PpUnitSetIntConfig @ 0x6fd44 -> x22+0x248 Out cut 8bits (0x100 was Out I010!) */
 #define DIJUN_VCDEC_SET_OFF_PPU0_VRANGE      0x128u
 #define DIJUN_VCDEC_SET_OFF_PPU0_FILTER      0x184u
 #define DIJUN_VCDEC_SET_OFF_PPU0_FXPARM      0x188u
 #define DIJUN_VCDEC_SET_OFF_PPU0_FYPARM      0x18cu
+#define DIJUN_VCDEC_SET_OFF_PPU0_TILED_MODE  0x19cu /* PpUnitSetIntConfig @ 0x6fd8c (dec_cfg+0x26c): 2=TILED16x16, 3=TILED32x8 */
 #define DIJUN_VCDEC_SET_OFF_PPU0_COMP        0x1a0u /* PpUnitSetIntConfig @ 0x6f9b0: 1=PP0 HW_AFBC */
 #define DIJUN_VCDEC_SET_OFF_PPU0_CHROMA      0x1d0u
 #define DIJUN_VCDEC_SET_OFF_PPU0_ALPHA       0x2b0u
@@ -409,6 +480,8 @@ _Static_assert(DIJUN_VCDEC_BUF_INFO_BYTES >= 0x3f0u, "VCDecGetBufferInfo require
 #define DIJUN_VCDEC_PIC_OFF_CHROMA_VA        0x9c0u
 #define DIJUN_VCDEC_PIC_OFF_CHROMA_BA        0x9c8u
 #define DIJUN_VCDEC_PIC_OFF_PIC_ID           0xb9cu
+#define DIJUN_VCDEC_PIC_OFF_PIC_CODING_TYPE  0xba0u /* HevcNextPicture @ 0x737c0: 0=INTRA, 1=PRED */
+#define DIJUN_VCDEC_PIC_OFF_IS_IDR           0xba4u /* HevcNextPicture @ 0x737cc: 1=IDR/IRAP */
 #define DIJUN_VCDEC_PIC_OFF_WIDTH            0xc6cu
 #define DIJUN_VCDEC_PIC_OFF_HEIGHT           0xc70u
 #define DIJUN_VCDEC_PIC_OFF_STRIDE           0xc74u
@@ -717,7 +790,44 @@ _Static_assert(sizeof(struct dijun_vpu_process_resp) == 32u, "process_resp == 32
 _Static_assert(sizeof(struct dijun_vpu_process_resp_v2) == 72u, "process_resp_v2 == 72B");
 _Static_assert(offsetof(struct dijun_vpu_process_resp_v2, out_pool_gen) == 0x20u, "out_pool_gen @ +0x20");
 _Static_assert(offsetof(struct dijun_vpu_process_resp_v2, rpu_len) == 0x44u, "rpu_len @ +0x44");
+_Static_assert(DIJUN_VCDEC_DEC_CFG_OFFSET + DIJUN_VCDEC_SET_OFF_PPU0_TILED_MODE == 0x26cu,
+               "PpUnitConfig tiled_mode must sit at dec_cfg+0x26c (set_cfg+0x19c)");
+_Static_assert(DIJUN_VCDEC_NO_DECODING_BUFFER == -99, "DEC_NO_DECODING_BUFFER == -99");
+_Static_assert(DIJUN_VCDEC_BUF_EMPTY == 16, "DEC_BUF_EMPTY == 16");
+_Static_assert(DIJUN_VCDEC_STRM_ERROR == -2, "DEC_STRM_ERROR == -2");
+_Static_assert(DIJUN_VCDEC_NO_REFERENCE == -18, "DEC_NO_REFERENCE == -18");
+_Static_assert(DIJUN_VCDEC_PARAM_SET_ERROR == -19, "DEC_PARAM_SET_ERROR == -19");
+_Static_assert(DIJUN_VCDEC_STREAM_ERROR_DEDECTED == -25, "DEC_STREAM_ERROR_DEDECTED == -25");
+_Static_assert(DIJUN_VCDEC_EMPTY_ERROR == -26, "DEC_EMPTY_ERROR == -26");
+_Static_assert(DIJUN_VCDEC_STREAM_PROFILE_NOT_SUPPORTED == -27, "DEC_STREAM_PROFILE_NOT_SUPPORTED == -27");
+_Static_assert((DIJUN_VPU_FLAG_CLIENT_BACKPRESSURE & DIJUN_VPU_FLAG_HDR_PQ) == 0u,
+               "CLIENT_BACKPRESSURE must not collide with HDR_PQ");
 #endif
+
+/* Zero-breaking RES_CHANGED min-buffer hint packed in process_resp_v2.out_buf_id
+ * (ONLY valid when out_bytes_written == 0u && (out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u):
+ *   bits [31:24] = 0x52 ('R') magic tag
+ *   bits [7:0]   = suggested_min_bufs (1..DIJUN_VPU_MAX_EXT_OUT_BUFS) */
+#define DIJUN_VPU_RES_CHG_MIN_BUFS_MAGIC 0x52000000u
+
+static inline uint32_t dijun_vpu_pack_res_chg_min_bufs(uint32_t min_bufs)
+{
+    if (min_bufs == 0u) return 0u;
+    if (min_bufs > DIJUN_VPU_MAX_EXT_OUT_BUFS) min_bufs = DIJUN_VPU_MAX_EXT_OUT_BUFS;
+    return DIJUN_VPU_RES_CHG_MIN_BUFS_MAGIC | (min_bufs & 0xFFu);
+}
+
+static inline uint32_t dijun_vpu_unpack_res_chg_min_bufs(const struct dijun_vpu_process_resp_v2 *r)
+{
+    if (!r || r->out_bytes_written != 0u || (r->out_flags & DIJUN_VPU_FLAG_RES_CHANGED) == 0u) {
+        return 0u;
+    }
+    if ((r->out_buf_id & 0xFF000000u) != DIJUN_VPU_RES_CHG_MIN_BUFS_MAGIC) {
+        return 0u;
+    }
+    uint32_t n = r->out_buf_id & 0xFFu;
+    return (n <= DIJUN_VPU_MAX_EXT_OUT_BUFS) ? n : DIJUN_VPU_MAX_EXT_OUT_BUFS;
+}
 
 static inline uint32_t dijun_vpu_clamp_bitrate_ex(uint32_t bps, uint32_t width, uint32_t fps)
 {
@@ -735,6 +845,22 @@ static inline uint32_t dijun_vpu_clamp_bitrate_ex(uint32_t bps, uint32_t width, 
 static inline uint32_t dijun_vpu_clamp_bitrate(uint32_t bps, uint32_t width)
 {
     return dijun_vpu_clamp_bitrate_ex(bps, width, 30u);
+}
+
+/* Strict HW Encoder Policy (MOD03):
+ *   Default ON (1): forbid silent SW encoder fallback on VC8000E errors or bridge absence.
+ *   Set DIJUN_VPU_STRICT_HW_ENC=0 (or "false"/"off"/"no") only for explicit diagnostic opt-in. */
+static inline int dijun_vpu_strict_hw_enc_enabled(void)
+{
+    const char *env = getenv("DIJUN_VPU_STRICT_HW_ENC");
+    if (!env || !env[0]) return 1;
+    if (strcmp(env, "0") == 0 || strcmp(env, "false") == 0 ||
+        strcmp(env, "FALSE") == 0 || strcmp(env, "off") == 0 ||
+        strcmp(env, "OFF") == 0 || strcmp(env, "no") == 0 ||
+        strcmp(env, "NO") == 0) {
+        return 0;
+    }
+    return 1;
 }
 
 static inline uint32_t dijun_vpu_fmt_is_rgb32(uint32_t fmt)
@@ -780,11 +906,34 @@ static inline int dijun_vpu_unpack_vui_u32(uint32_t packed,
     return 1;
 }
 
-static inline uint32_t dijun_vpu_aligned_stride_bytes(uint32_t width, uint32_t fmt)
+/* VC9000D/VC8000E hardware burst floor (64B) used only for temporary empty-pool
+ * reset_iq_for_reconfig before client buffers are registered and recal_ext_stride
+ * promotes PPU0 to the exact client/128B stride. */
+static inline uint32_t dijun_vpu_hw_min_stride_bytes(uint32_t width, uint32_t fmt)
 {
     uint32_t bpp = dijun_vpu_fmt_is_rgb32(fmt) ? 4u : (dijun_vpu_fmt_is_p010(fmt) ? 2u : 1u);
     uint32_t raw_bytes = width * bpp;
     return (raw_bytes + 63u) & ~63u;
+}
+
+static inline uint32_t dijun_vpu_aligned_stride_bytes(uint32_t width, uint32_t fmt)
+{
+    if (dijun_vpu_fmt_is_rgb32(fmt)) {
+        return (width * 4u + 63u) & ~63u;
+    }
+    /* R2-Track5: Match dijun_buffer_vdi.cpp alignment contract across the entire
+     * VPU/OMX/BufferVDI/GPU pipeline:
+     *   - Semi-planar YUV420 (NV12/NV21/P010/P010_VU): even-rounded width, 128B stride
+     *   - 3-plane YUV420P (I420): even-rounded width, 256B Y stride (128B U/V stride)
+     *   - RGB32 (RGBA8888/BGRA8888): 64B stride
+     * 128B and 256B are exact multiples of VC9000D/VC8000E 64B hardware burst alignment. */
+    uint32_t even_w = (width + 1u) & ~1u;
+    uint32_t bpp = dijun_vpu_fmt_is_p010(fmt) ? 2u : 1u;
+    uint32_t raw_bytes = even_w * bpp;
+    if (fmt == DIJUN_VPU_FMT_I420) {
+        return (raw_bytes + 255u) & ~255u;
+    }
+    return (raw_bytes + 127u) & ~127u;
 }
 
 static inline uint32_t dijun_vpu_aligned_stride_pixels(uint32_t width, uint32_t fmt)
