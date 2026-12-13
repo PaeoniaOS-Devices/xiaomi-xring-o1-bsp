@@ -2,15 +2,18 @@
 
 # UniOHOS-Devices/xiaomi-xring-o1-bsp
 
+[![CI 状态](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/UniOHOS-Devices/xiaomi-xring-o1-bsp?include_prereleases&label=Release)](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+
 **小米玄戒 `XRING O1` 芯片平台硬件适配层（BSP）仓库**
 
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）移植指南 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **开发阶段与合规说明**：UniOHOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
 
-## 目录架构
+## 1. 目录架构
 
-### 1. `common/` — 玄戒 `XRING O1` 跨机型共享硬件适配模块（12 大子系统）
+### `common/` — 玄戒 `XRING O1` 跨机型共享硬件适配模块（12 大子系统）
 
 | 模块目录 | 核心职责 |
 | :--- | :--- |
@@ -27,13 +30,15 @@
 | [`common/perf-standby/`](common/perf-standby/) | 事件驱动 `perf_daemon`（低功耗深睡与 `l3_devfreq` 探测）与硅片测试套件（`fs-tools` 位于 [`UniOHOS/builder`](https://github.com/UniOHOS/builder)；GPL 自定义 `.ko` 与内核模块调优脚本位于 [`xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)）。 |
 | [`common/recovery-platform/`](common/recovery-platform/) | 玄戒 O1 恢复模式硬件适配层（`1440x3200@120Hz` DRM、`CS40L26A` 触觉、USB 救援与 `Fastbootd`、Stage-1 路由），对接 [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery)。 |
 
-### 2. `profiles/` — 同芯片多机型板级差异配置（无需切分 Git 分支）
+### `profiles/` — 同芯片多机型板级差异配置（无需切分 Git 分支）
 
 搭载小米玄戒 `XRING O1` 芯片的设备在 `main` 分支共享 `common/`，板级参数差异与硬件状态总表存放在 `profiles/<厂商>/<代号>/`：
 
 - [`profiles/xiaomi/dijun/`](profiles/xiaomi/dijun/)：**Xiaomi 15S Pro（`dijun`）** — [设备树硬件与驱动状态表](profiles/xiaomi/dijun/HARDWARE.zh-CN.md) | 机型档案见 [`UniOHOS/devices/devices/xiaomi/dijun/`](https://github.com/UniOHOS/devices/tree/main/devices/xiaomi/dijun)。
 
-### 3. 构建脚本环境变量
+---
+
+## 2. 构建脚本环境变量
 
 构建脚本支持以下可移植环境变量：
 - `UNIOHOS_LLVM_ROOT`（Clang/LLVM 工具链根目录）
@@ -42,13 +47,28 @@
 
 ---
 
-## 配套内核与本地校验
+## 3. 快速上手（30 秒宿主机静态与单测校验）
 
+```bash
+python3 scripts/check_hygiene.py
+make check
+```
+
+（`make check` 自动执行合规自检、脚本语法检查与宿主机 C 单测。）
+
+---
+
+## 4. 上下游协同与关联仓库
+
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun`）移植指南](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
 - **配套 `GPL-2.0-only` 内核仓**：[`UniOHOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)
+- **核心平台与机型档案**：[`UniOHOS/core`](https://github.com/UniOHOS/core)、[`UniOHOS/recovery`](https://github.com/UniOHOS/recovery)、[`UniOHOS/builder`](https://github.com/UniOHOS/builder)、[`UniOHOS/devices`](https://github.com/UniOHOS/devices)
 - **可选 `GPL-2.0-or-later` 动态 HDR 插件**：[`UniOHOS/plugin`](https://github.com/UniOHOS/plugin/tree/main/plugins/cb1-hdr)（`plugins/cb1-hdr`，目标设备部署为 `/vendor/lib64/libdijun_cb1_dyn_hdr.so`）
-- **宿主机校验**：`make check`（自动执行合规自检、脚本语法检查与宿主机 C 单测）
+- **玄戒 O1 开源配套独立轨**：[`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers)、[`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware)、[`Hi-Jiajun/mt6639-wifi7-dijun`](https://github.com/Hi-Jiajun/mt6639-wifi7-dijun)
 
-## 开源许可证与合规
+---
+
+## 5. 开源许可证与合规
 
 - 采用 [Apache License, Version 2.0](LICENSE) 开源发布（部分外设驱动与脚本采用兼容的 `MIT` 协议，详见 [`NOTICE`](NOTICE)、[`LICENSE-MIT`](LICENSE-MIT) 与 [`CREDITS.zh-CN.md`](CREDITS.zh-CN.md)）。
 - **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。

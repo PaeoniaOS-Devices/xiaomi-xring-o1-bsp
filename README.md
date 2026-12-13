@@ -2,15 +2,18 @@
 
 # UniOHOS-Devices/xiaomi-xring-o1-bsp
 
+[![CI](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/UniOHOS-Devices/xiaomi-xring-o1-bsp?include_prereleases&label=Release)](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2563eb)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/devices/xiaomi-dijun)
+
 **OpenHarmony / HarmonyOS Hardware Adaptation Layer (BSP) for Xiaomi `XRING O1` Silicon**
 
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Porting Guide — UniOHOS Docs Portal](https://uniohos.github.io/docs/devices/xiaomi-dijun)  
 > **Early Development & Compliance**: UniOHOS is under active development and interfaces may change. Public repositories contain source code, recipes, and documentation only (no proprietary firmware or prebuilt commercial images); see [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) for full compliance and non-affiliation terms.
 
 ---
 
-## Repository Layout
+## 1. Repository Layout
 
-### 1. `common/` — Shared `XRING O1` Hardware Adaptation Modules (12 Subsystems)
+### `common/` — Shared `XRING O1` Hardware Adaptation Modules (12 Subsystems)
 
 | Directory | Function |
 | :--- | :--- |
@@ -27,13 +30,15 @@
 | [`common/perf-standby/`](common/perf-standby/) | Event-driven `perf_daemon` (`l3_devfreq` hot-probe, low-overhead standby control) and silicon `bench-suite` (`fs-tools` lives in [`UniOHOS/builder`](https://github.com/UniOHOS/builder); GPL `kmod/` lives in [`xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)). |
 | [`common/recovery-platform/`](common/recovery-platform/) | XRING O1 hardware adaptation (`1440x3200@120Hz` DRM, `CS40L26A` haptics, USB FunctionFS rescue/Fastbootd, Stage-1 router) for [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery). |
 
-### 2. `profiles/` — Multi-Device Board Overlays on Shared `XRING O1`
+### `profiles/` — Multi-Device Board Overlays on Shared `XRING O1`
 
 Devices powered by `XRING O1` share `common/` on `main` without Git branching. Board-specific differences and per-device hardware matrices live under `profiles/<vendor>/<codename>/`:
 
 - [`profiles/xiaomi/dijun/`](profiles/xiaomi/dijun/): **Xiaomi 15S Pro (`dijun`)** — [Hardware & Driver Matrix](profiles/xiaomi/dijun/HARDWARE.md) | Device manifest: [`UniOHOS/devices/devices/xiaomi/dijun/`](https://github.com/UniOHOS/devices/tree/main/devices/xiaomi/dijun).
 
-### 3. Toolchain Environment Variables
+---
+
+## 2. Toolchain Environment Variables
 
 Build scripts honor standard portable environment variables:
 - `UNIOHOS_LLVM_ROOT` (Clang/LLVM toolchain root)
@@ -42,13 +47,28 @@ Build scripts honor standard portable environment variables:
 
 ---
 
-## Related Repositories & Host Verification
+## 3. Quick Start (30-Second Host Verification)
 
+```bash
+python3 scripts/check_hygiene.py
+make check
+```
+
+(`make check` runs `scripts/check_hygiene.py`, script syntax checks, and host C unit tests.)
+
+---
+
+## 4. Upstream & Downstream Ecosystem
+
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun`) Porting Guide](https://uniohos.github.io/docs/devices/xiaomi-dijun)
 - **Kernel & DeviceTree (`GPL-2.0-only`)**: [`UniOHOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)
+- **Core Platform & Device Manifest**: [`UniOHOS/core`](https://github.com/UniOHOS/core), [`UniOHOS/recovery`](https://github.com/UniOHOS/recovery), [`UniOHOS/builder`](https://github.com/UniOHOS/builder), [`UniOHOS/devices`](https://github.com/UniOHOS/devices)
 - **Optional Dynamic HDR Plugin (`GPL-2.0-or-later`)**: [`UniOHOS/plugin`](https://github.com/UniOHOS/plugin/tree/main/plugins/cb1-hdr) (`plugins/cb1-hdr`, deployed as `/vendor/lib64/libdijun_cb1_dyn_hdr.so`)
-- **Host Verification**: `make check` (runs `scripts/check_hygiene.py`, script syntax checks, and host C unit tests)
+- **Open-Source XRING O1 Companion Track**: [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers), [`Hi-Jiajun/xiaomi-xring-o1-firmware`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-firmware), [`Hi-Jiajun/mt6639-wifi7-dijun`](https://github.com/Hi-Jiajun/mt6639-wifi7-dijun)
 
-## License & Compliance
+---
+
+## 5. License & Compliance
 
 - Licensed under the [Apache License, Version 2.0](LICENSE) (selected auxiliary modules/scripts carry `MIT` headers; see [`NOTICE`](NOTICE), [`LICENSE-MIT`](LICENSE-MIT), and [`CREDITS.md`](CREDITS.md)).
 - **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.md).
