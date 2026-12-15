@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * dijun_oobe_datashare_guard.c - Pure native C11 OOBE + SettingsData
- * distributeddata KvStoreMetaData self-heal guard (replaces /system/bin/sh
- * dijun_oobe_datashare_guard.sh --heal-boot under u:r:dijun_init_sh:s0).
+ * distributeddata KvStoreMetaData self-heal guard (runs under least-privilege
+ * u:r:dijun_oobe_guard:s0 with RO appdat, RW sceneboard_hap_data_file, and
+ * normal_hap SIGTERM).
  *
  * Note on 6-dir non-recursive relabel:
  *   Per #12.1/#12.2 (selinux_mod12_enforcing.cil), unlabeled_40 relabel is
- *   strictly restricted to init_40 (never granted to dijun_init_sh) and is
+ *   strictly restricted to init_40 (never granted to dijun_oobe_guard) and is
  *   eliminated on clean #08.4/#12.4 /data. This binary therefore performs
  *   ZERO chcon/ls/restorecon/lsetxattr calls.
  *
@@ -49,6 +50,8 @@ struct dij_guard_stats {
     int last_killed_pid;
     int ticks;
     int symlinks_rejected;
+    int access_denied;
+    int snap_error;
 };
 
 #ifndef DIJUN_OOBE_GUARD_NO_MAIN
@@ -76,21 +79,31 @@ static int guard_find_meta_depth(const char *data_root, int dir_fd, const char *
         }
         return 0;
     }
+    int first_perm_err = 0;
     char cand_rel[DIJ_SH_PATH_CAP];
     int cn = snprintf(cand_rel, sizeof(cand_rel), "%s/single_ver/main", rel_dir);
-    if (cn > 0 && (size_t)cn < sizeof(cand_rel) &&
-        guard_try_meta_rel(data_root, cand_rel, out, sym_cnt)) {
-        close(dir_fd);
-        return 1;
+    if (cn > 0 && (size_t)cn < sizeof(cand_rel)) {
+        int trc = guard_try_meta_rel(data_root, cand_rel, out, sym_cnt);
+        if (trc > 0) {
+            close(dir_fd);
+            return 1;
+        }
+        if (dij_is_perm_err(trc) && first_perm_err == 0) {
+            first_perm_err = trc;
+        }
     }
     if (depth >= 3) {
         close(dir_fd);
-        return 0;
+        return first_perm_err;
     }
     DIR *dp = fdopendir(dir_fd);
     if (dp == NULL) {
+        int err = errno;
         close(dir_fd);
-        return 0;
+        if ((err == EACCES || err == EPERM) && first_perm_err == 0) {
+            first_perm_err = -err;
+        }
+        return first_perm_err;
     }
     int iter = 0;
     int found = 0;
@@ -103,6 +116,9 @@ static int guard_find_meta_depth(const char *data_root, int dir_fd, const char *
         }
         struct stat st;
         if (fstatat(dirfd(dp), nm, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if ((errno == EACCES || errno == EPERM) && first_perm_err == 0) {
+                first_perm_err = -errno;
+            }
             continue;
         }
         if (S_ISLNK(st.st_mode)) {
@@ -116,7 +132,9 @@ static int guard_find_meta_depth(const char *data_root, int dir_fd, const char *
         }
         int sub = openat(dirfd(dp), nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (sub < 0) {
-            if (errno == ELOOP && sym_cnt != NULL) {
+            if ((errno == EACCES || errno == EPERM) && first_perm_err == 0) {
+                first_perm_err = -errno;
+            } else if (errno == ELOOP && sym_cnt != NULL) {
                 (*sym_cnt)++;
             }
             continue;
@@ -127,13 +145,17 @@ static int guard_find_meta_depth(const char *data_root, int dir_fd, const char *
             close(sub);
             continue;
         }
-        if (guard_find_meta_depth(data_root, sub, sub_rel, depth + 1, out, sym_cnt)) {
+        int rrc = guard_find_meta_depth(data_root, sub, sub_rel, depth + 1, out, sym_cnt);
+        if (rrc > 0) {
             found = 1;
             break;
         }
+        if (dij_is_perm_err(rrc) && first_perm_err == 0) {
+            first_perm_err = rrc;
+        }
     }
     closedir(dp);
-    return found;
+    return found ? 1 : first_perm_err;
 }
 
 static int guard_find_distributeddata_meta_db(const char *data_root, const char *explicit_meta,
@@ -151,7 +173,7 @@ static int guard_find_distributeddata_meta_db(const char *data_root, const char 
         (*sym_cnt)++;
     }
     if (mfd < 0) {
-        return 0;
+        return dij_is_perm_err(mfd) ? mfd : 0;
     }
     return guard_find_meta_depth(data_root, mfd, k_meta_root, 0, out, sym_cnt);
 }
@@ -228,13 +250,19 @@ static int guard_meta_eval_cb(const struct dij_sql_vtable *vt, dij_sqlite3 *db, 
     return 0;
 }
 
-static pid_t guard_find_pid_by_exact_argv0(const char *proc_root, const char *want)
+static pid_t guard_find_pid_by_exact_argv0(const char *proc_root, const char *want, int *out_err)
 {
+    if (out_err != NULL) {
+        *out_err = 0;
+    }
     if (proc_root == NULL || want == NULL || want[0] == '\0') {
         return -1;
     }
     int pfd = dij_open_root_dir_checked(proc_root, O_RDONLY, NULL);
     if (pfd < 0) {
+        if (out_err != NULL) {
+            *out_err = -pfd;
+        }
         return -1;
     }
     DIR *dp = fdopendir(pfd);
@@ -305,37 +333,51 @@ static pid_t guard_find_pid_by_exact_argv0(const char *proc_root, const char *wa
     return found;
 }
 
-static void guard_try_bounded_restart(const struct dij_guard_opts *opts,
-                                      struct dij_guard_stats *st,
-                                      int64_t *last_restart_ms)
+static int guard_try_bounded_restart(const struct dij_guard_opts *opts,
+                                     struct dij_guard_stats *st,
+                                     int64_t *last_restart_ms)
 {
     snprintf(st->meta_state, sizeof(st->meta_state), "missing_settingsdata_meta");
     if (st->restarts_sent >= opts->max_restarts) {
-        return;
+        return 0;
     }
     int64_t now_ms = (int64_t)dij_monotonic_ms();
     int64_t cooldown_ms = (int64_t)opts->cooldown_sec * 1000LL;
     if (*last_restart_ms >= 0 && now_ms >= *last_restart_ms &&
         (now_ms - *last_restart_ms) < cooldown_ms) {
-        return;
+        return 0;
     }
-    pid_t pid = guard_find_pid_by_exact_argv0(opts->proc_root, "com.ohos.settingsdata");
+    int perr = 0;
+    pid_t pid = guard_find_pid_by_exact_argv0(opts->proc_root, "com.ohos.settingsdata", &perr);
     if (pid <= 1) {
-        return;
+        if (perr == EACCES || perr == EPERM) {
+            st->access_denied++;
+            snprintf(st->meta_state, sizeof(st->meta_state), "access_denied_proc");
+            return -perr;
+        }
+        return 0;
     }
     if (opts->dry_run || opts->no_real_kill) {
         st->restarts_sent++;
         st->last_killed_pid = (int)pid;
         *last_restart_ms = now_ms;
         snprintf(st->meta_state, sizeof(st->meta_state), "restarted_settingsdata");
-        return;
+        return 0;
     }
     if (kill(pid, SIGTERM) == 0) {
         st->restarts_sent++;
         st->last_killed_pid = (int)pid;
         *last_restart_ms = now_ms;
         snprintf(st->meta_state, sizeof(st->meta_state), "restarted_settingsdata");
+        return 0;
     }
+    int kerr = errno;
+    if (kerr == EPERM || kerr == EACCES) {
+        st->access_denied++;
+        snprintf(st->meta_state, sizeof(st->meta_state), "access_denied_kill");
+        return -kerr;
+    }
+    return 0;
 }
 
 static void guard_write_status(const struct dij_guard_opts *opts,
@@ -362,12 +404,14 @@ static void guard_write_status(const struct dij_guard_opts *opts,
                      "prefs_synced=%d\n"
                      "prefs_unchanged=%d\n"
                      "restarts_sent=%d\n"
+                     "access_denied=%d\n"
                      "symlinks_rejected=%d\n"
                      "sidecars_repaired=0\n"
                      "dirs_relabeled=0\n",
                      opts->sync_prefs_only ? "sync-prefs-only" : "heal-boot",
                      st->meta_state, st->oobe_done_in_db, st->prefs_synced,
-                     st->prefs_unchanged, st->restarts_sent, st->symlinks_rejected);
+                     st->prefs_unchanged, st->restarts_sent, st->access_denied,
+                     st->symlinks_rejected);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         int wsym = 0;
         (void)dij_atomic_write_file_at(pfd, bname, buf, (size_t)n, 0644, 0U, 0U, 0, &wsym);
@@ -427,17 +471,37 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
     }
 
     if (opts.sync_prefs_only) {
+        int err_rc = 0;
         st.ticks = 1;
         snprintf(st.meta_state, sizeof(st.meta_state), "skipped_sync_only");
         struct dij_oobe_sdb_loc sdb;
-        if (dij_oobe_find_settingsdata_db(opts.data_root, opts.explicit_db,
-                                          &sdb, &st.symlinks_rejected)) {
-            if (dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
-                                           &sdb, &st.symlinks_rejected)) {
+        int sdb_rc = dij_oobe_find_settingsdata_db(opts.data_root, opts.explicit_db,
+                                                   &sdb, &st.symlinks_rejected);
+        if (dij_is_perm_err(sdb_rc)) {
+            st.access_denied++;
+            err_rc = sdb_rc;
+            snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_settingsdata");
+        } else if (sdb_rc > 0) {
+            int done_rc = dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
+                                                     &sdb, &st.symlinks_rejected);
+            if (dij_is_perm_err(done_rc)) {
+                st.access_denied++;
+                err_rc = done_rc;
+                snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_settingsdata");
+            } else if (done_rc < 0) {
+                st.snap_error++;
+                err_rc = done_rc;
+                snprintf(st.meta_state, sizeof(st.meta_state), "snap_error_settingsdata");
+            } else if (done_rc > 0) {
                 st.oobe_done_in_db = 1;
-                (void)dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
-                                                         &st.prefs_synced, &st.prefs_unchanged,
-                                                         &st.symlinks_rejected);
+                int prc = dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
+                                                             &st.prefs_synced, &st.prefs_unchanged,
+                                                             &st.symlinks_rejected);
+                if (dij_is_perm_err(prc)) {
+                    st.access_denied++;
+                    err_rc = prc;
+                    snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_prefs");
+                }
             }
             close(sdb.dir_fd);
         }
@@ -446,7 +510,7 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
         if (out_st != NULL) {
             *out_st = st;
         }
-        return 0;
+        return err_rc;
     }
 
     uint64_t start_ms = dij_monotonic_ms();
@@ -454,6 +518,7 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
     int64_t no_sdb_heal_ms = (int64_t)opts.no_sdb_heal_sec * 1000LL;
     int64_t last_restart_ms = -1;
     int64_t mdb_no_sdb_since_ms = -1;
+    int err_rc = 0;
 
     int max_ticks = 1;
     if (opts.watch_sec > 0) {
@@ -469,22 +534,55 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
         st.ticks++;
 
         struct dij_oobe_sdb_loc sdb;
-        int has_sdb = dij_oobe_find_settingsdata_db(opts.data_root, opts.explicit_db,
-                                                    &sdb, &st.symlinks_rejected);
+        int sdb_rc = dij_oobe_find_settingsdata_db(opts.data_root, opts.explicit_db,
+                                                   &sdb, &st.symlinks_rejected);
+        if (dij_is_perm_err(sdb_rc)) {
+            st.access_denied++;
+            err_rc = sdb_rc;
+            snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_settingsdata");
+            break;
+        }
+        int has_sdb = (sdb_rc > 0) ? 1 : 0;
         if (has_sdb) {
-            if (dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
-                                           &sdb, &st.symlinks_rejected)) {
-                st.oobe_done_in_db = 1;
-                (void)dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
-                                                         &st.prefs_synced, &st.prefs_unchanged,
-                                                         &st.symlinks_rejected);
-            }
+            int done_rc = dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
+                                                     &sdb, &st.symlinks_rejected);
             close(sdb.dir_fd);
+            if (dij_is_perm_err(done_rc)) {
+                st.access_denied++;
+                err_rc = done_rc;
+                snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_settingsdata");
+                break;
+            }
+            if (done_rc < 0) {
+                st.snap_error++;
+                err_rc = done_rc;
+                snprintf(st.meta_state, sizeof(st.meta_state), "snap_error_settingsdata");
+                break;
+            }
+            if (done_rc > 0) {
+                st.oobe_done_in_db = 1;
+                int prc = dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
+                                                             &st.prefs_synced, &st.prefs_unchanged,
+                                                             &st.symlinks_rejected);
+                if (dij_is_perm_err(prc)) {
+                    st.access_denied++;
+                    err_rc = prc;
+                    snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_prefs");
+                    break;
+                }
+            }
         }
 
         struct dij_oobe_sdb_loc mdb;
-        int has_mdb = guard_find_distributeddata_meta_db(opts.data_root, opts.explicit_meta_db,
-                                                         &mdb, &st.symlinks_rejected);
+        int mdb_rc = guard_find_distributeddata_meta_db(opts.data_root, opts.explicit_meta_db,
+                                                        &mdb, &st.symlinks_rejected);
+        if (dij_is_perm_err(mdb_rc)) {
+            st.access_denied++;
+            err_rc = mdb_rc;
+            snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_meta");
+            break;
+        }
+        int has_mdb = (mdb_rc > 0) ? 1 : 0;
         int done = 0;
         if (!has_sdb) {
             if (!has_mdb) {
@@ -493,10 +591,20 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
             } else {
                 struct guard_meta_eval ev;
                 memset(&ev, 0, sizeof(ev));
-                (void)dij_sql_ro_snap_at(&vt, opts.data_root, opts.dry_run,
-                                         mdb.dir_fd, mdb.db_name, "oobe_meta_snap",
-                                         guard_meta_eval_cb, &ev, &st.symlinks_rejected);
-                if (ev.meta_ok) {
+                int msrc = dij_sql_ro_snap_at(&vt, opts.data_root, opts.dry_run,
+                                              mdb.dir_fd, mdb.db_name, "oobe_meta_snap",
+                                              guard_meta_eval_cb, &ev, &st.symlinks_rejected);
+                if (dij_is_perm_err(msrc)) {
+                    st.access_denied++;
+                    err_rc = msrc;
+                    snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_meta");
+                    done = 1;
+                } else if (msrc < 0) {
+                    st.snap_error++;
+                    err_rc = msrc;
+                    snprintf(st.meta_state, sizeof(st.meta_state), "snap_error_meta");
+                    done = 1;
+                } else if (ev.meta_ok) {
                     snprintf(st.meta_state, sizeof(st.meta_state), "%s",
                              (st.restarts_sent > 0) ? "healed" : "healthy");
                     done = 1;
@@ -506,7 +614,11 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
                         mdb_no_sdb_since_ms = now_ms;
                     }
                     if ((now_ms - mdb_no_sdb_since_ms) >= no_sdb_heal_ms) {
-                        guard_try_bounded_restart(&opts, &st, &last_restart_ms);
+                        int krc = guard_try_bounded_restart(&opts, &st, &last_restart_ms);
+                        if (dij_is_perm_err(krc)) {
+                            err_rc = krc;
+                            done = 1;
+                        }
                     } else {
                         snprintf(st.meta_state, sizeof(st.meta_state), "waiting_settingsdata_db");
                     }
@@ -519,10 +631,20 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
             mdb_no_sdb_since_ms = -1;
             struct guard_meta_eval ev;
             memset(&ev, 0, sizeof(ev));
-            (void)dij_sql_ro_snap_at(&vt, opts.data_root, opts.dry_run,
-                                     mdb.dir_fd, mdb.db_name, "oobe_meta_snap",
-                                     guard_meta_eval_cb, &ev, &st.symlinks_rejected);
-            if (!ev.has_schema) {
+            int msrc = dij_sql_ro_snap_at(&vt, opts.data_root, opts.dry_run,
+                                          mdb.dir_fd, mdb.db_name, "oobe_meta_snap",
+                                          guard_meta_eval_cb, &ev, &st.symlinks_rejected);
+            if (dij_is_perm_err(msrc)) {
+                st.access_denied++;
+                err_rc = msrc;
+                snprintf(st.meta_state, sizeof(st.meta_state), "access_denied_meta");
+                done = 1;
+            } else if (msrc < 0) {
+                st.snap_error++;
+                err_rc = msrc;
+                snprintf(st.meta_state, sizeof(st.meta_state), "snap_error_meta");
+                done = 1;
+            } else if (!ev.has_schema) {
                 snprintf(st.meta_state, sizeof(st.meta_state), "waiting_meta_schema");
             } else if (ev.meta_ok) {
                 snprintf(st.meta_state, sizeof(st.meta_state), "%s",
@@ -530,7 +652,11 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
                 done = 1;
             } else if (ev.meta_any >= 1 || st.ticks >= DIJ_GUARD_MIN_TICKS_EMPTY_META ||
                        opts.watch_sec == 0) {
-                guard_try_bounded_restart(&opts, &st, &last_restart_ms);
+                int krc = guard_try_bounded_restart(&opts, &st, &last_restart_ms);
+                if (dij_is_perm_err(krc)) {
+                    err_rc = krc;
+                    done = 1;
+                }
             } else {
                 snprintf(st.meta_state, sizeof(st.meta_state), "waiting_meta_warmup");
             }
@@ -553,7 +679,7 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
     if (out_st != NULL) {
         *out_st = st;
     }
-    return 0;
+    return err_rc;
 }
 
 #ifndef DIJUN_OOBE_GUARD_NO_MAIN
@@ -702,24 +828,38 @@ int main(int argc, char **argv)
     struct dij_guard_stats st;
     memset(&st, 0, sizeof(st));
     int rc = dij_oobe_guard_run(&opts, &st, &g_guard_stop);
-    if (rc == -ELOOP) {
+    if (rc == -ELOOP && strcmp(st.meta_state, "unknown") == 0) {
         printf("DIJUN_OOBE_GUARD=FAIL_SYMLINK_DATA_ROOT\n");
         return 1;
     }
-    if (rc == -ENOENT) {
+    if (rc == -ENOENT && st.ticks == 0) {
         printf("DIJUN_OOBE_GUARD=FAIL_NO_SQLITE3\n");
         return 1;
     }
+    if (rc == -EACCES || rc == -EPERM) {
+        printf("DIJUN_OOBE_GUARD=FAIL_EACCES build=%s mode=%s meta=%s rc=%d oobe_done=%d "
+               "prefs_synced=%d prefs_unchanged=%d restarts=%d access_denied=%d ticks=%d "
+               "symlinks_rejected=%d\n",
+               DIJ_GUARD_BUILD_ID, opts.sync_prefs_only ? "sync-prefs-only" : "heal-boot",
+               st.meta_state, rc, st.oobe_done_in_db, st.prefs_synced, st.prefs_unchanged,
+               st.restarts_sent, st.access_denied, st.ticks, st.symlinks_rejected);
+        return 1;
+    }
     if (rc != 0) {
-        printf("DIJUN_OOBE_GUARD=FAIL rc=%d\n", rc);
+        printf("DIJUN_OOBE_GUARD=FAIL build=%s mode=%s meta=%s rc=%d oobe_done=%d "
+               "prefs_synced=%d prefs_unchanged=%d restarts=%d access_denied=%d ticks=%d "
+               "symlinks_rejected=%d\n",
+               DIJ_GUARD_BUILD_ID, opts.sync_prefs_only ? "sync-prefs-only" : "heal-boot",
+               st.meta_state, rc, st.oobe_done_in_db, st.prefs_synced, st.prefs_unchanged,
+               st.restarts_sent, st.access_denied, st.ticks, st.symlinks_rejected);
         return 1;
     }
     printf("DIJUN_OOBE_GUARD=PASS build=%s mode=%s meta=%s oobe_done=%d prefs_synced=%d "
-           "prefs_unchanged=%d restarts=%d ticks=%d symlinks_rejected=%d "
+           "prefs_unchanged=%d restarts=%d access_denied=%d ticks=%d symlinks_rejected=%d "
            "sidecars_repaired=0 dirs_relabeled=0\n",
            DIJ_GUARD_BUILD_ID, opts.sync_prefs_only ? "sync-prefs-only" : "heal-boot",
            st.meta_state, st.oobe_done_in_db, st.prefs_synced, st.prefs_unchanged,
-           st.restarts_sent, st.ticks, st.symlinks_rejected);
+           st.restarts_sent, st.access_denied, st.ticks, st.symlinks_rejected);
     return 0;
 }
 #endif

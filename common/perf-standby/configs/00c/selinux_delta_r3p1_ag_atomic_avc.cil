@@ -1,0 +1,66 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; selinux_delta_r3p1_ag_atomic_avc.cil - Converged R3.1 AppGallery / Atomic
+;; Service / BMS / DCM / HuaweiID / Push / CodeProtect / DLP / OAID / Activation
+;; Minimal SELinux CIL Delta (17 statements / 19 rules)
+;; Target: Xiaomi 15S Pro (dijun / XRING O1) HarmonyOS NEXT 7.0 (.130 SP10)
+;;
+;; Audited against .130 SP10 stripped baseline and R4P10/R4P10-r5 full 11-CIL:
+;;   - All 19 rules are true .130 stock gaps (14 XDENY + 5 DENY when stripped)
+;;   - secilc35 Retail (normal + -D nodontaudit): neverallow delta == +0 / +0
+;;   - secilc35 Dev    (normal + -D nodontaudit): neverallow delta == +0 / +0
+;;   - ZERO grants to hap_domain / untrusted_app / normal_hap / *_hap / sh_exec / unlabeled
+;;   - ZERO Treble vendor_etc_file / data_file / system_usr_file neverallow violations
+;;
+;; Note on base ioctl AV: all 14 allowx rules already hold base ioctl AV (av=1, has_x=1)
+;; in .130 policy.31; only exact F2FS/SQLite xperm ioctls (0xf547, 0x5413, 0xf50c) are added.
+;; ============================================================================
+
+;; --- Section 1: Core Install / BMS / Foundation / CodeProtect / Account / HuaweiID / Push / DCM ---
+
+;; accountmgr: F2FS RDB dir ioctl 0xf547 on OS account KVDB under EL1
+(allowx accountmgr_40 data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; app_domain_verify_agent: F2FS RDB dir ioctl 0xf547 on AppLinking / domain verify DB
+(allowx app_domain_verify_agent_40 data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; atomicservice_ecological_rule_manager: F2FS RDB dir ioctl 0xf547 on atomicbasicengine / HAG DB
+(allowx atomicservice_ecological_rule_manager data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; cloud_develop_proxy: F2FS RDB dir ioctl 0xf547 on credential cache dir
+(allowx cloud_develop_proxy data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; code_protect: F2FS RDB dir ioctl 0xf547 on code_protect EL1 public dir
+(allowx code_protect data_service_el1_public_code_protect_file (ioctl dir (0xf547)))
+
+;; dcm_service: F2FS RDB dir ioctl 0xf547 and DB file ioctls 0x5413 / 0xf50c on DCM cert store
+(allowx dcm_service_40 data_service_el1_public_device_cert_manager_server_file (ioctl dir (0xf547)))
+(allowx dcm_service_40 data_service_el1_public_device_cert_manager_server_file (ioctl file (0x5413 0xf50c)))
+
+;; foundation (BMS / AppDomainVerify / Notification): F2FS RDB dir ioctl 0xf547
+(allowx foundation_40 adv_data_file (ioctl dir (0xf547)))
+(allowx foundation_40 reminder_db_file (ioctl dir (0xf547)))
+
+;; huaweiid_service: F2FS RDB dir ioctl 0xf547 on EL2 account DB dir
+(allowx huaweiid_service data_service_el2_file_40 (ioctl dir (0xf547)))
+
+;; init -> local_code_sign: boot-time /proc/<pid>/oom_score_adj write
+(allow init_40 local_code_sign_40 (file (write)))
+
+;; push_manager_service: F2FS RDB dir ioctl 0xf547 on HMS Push manager DB dir
+(allowx push_manager_service_40 data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; --- Section 2: Adjacent Identity / DLP / OAID / Activation Security Services ---
+
+;; oaid_service: F2FS RDB dir ioctl 0xf547 on OAID KVDB dir
+(allowx oaid_service data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; dlp_permission_service: F2FS RDB dir ioctl 0xf547 on DLP permission KVDB dir
+(allowx dlp_permission_service_40 data_service_el1_file_40 (ioctl dir (0xf547)))
+
+;; dlp_credential_service_sa: kmsg log write and CPU topology dir read
+(allow dlp_credential_service_sa_40 dev_kmsg_file_40 (chr_file (write)))
+(allow dlp_credential_service_sa_40 sysfs_devices_system_cpu_40 (dir (open read)))
+
+;; device_provision_guard: kmsg log write
+(allow device_provision_guard_40 dev_kmsg_file_40 (chr_file (write)))

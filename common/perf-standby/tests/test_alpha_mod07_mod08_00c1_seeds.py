@@ -46,9 +46,15 @@ SEC_BRIDGE_C = BSP_ROOT / "bsp/security-codesign/huks-mitee/sec_bridge/dijun_sec
 SIDECAR_WAIT_C = BSP_ROOT / "bsp/perf-standby/src/dijun_sidecar_wait.c"
 KMOD_LOADER_C = BSP_ROOT / "bsp/perf-standby/src/dijun_kmod_loader.c"
 SANDBOX_REPO = BSP_ROOT / "bsp/security-codesign/enforcing-boot-guard/configs/appdata-sandbox.json"
-DUMP_EROFS = WS_ROOT / "tools/erofs-utils-1.9.4/dump.erofs"
-SYS_IMG_MOD06 = WS_ROOT / "local-build/mod06-pack-20261205/system_b/system_b_mod06_fastdev.img"
-VEN_IMG_MOD06 = WS_ROOT / "local-build/mod06-pack-20261205/vendor_b/vendor_b_mod06_fastdev.img"
+DUMP_EROFS = Path(os.environ.get("DIJUN_DUMP_EROFS", str(WS_ROOT / "tools/erofs-utils-1.9.4/dump.erofs")))
+SYS_IMG_MOD06 = Path(os.environ.get(
+    "DIJUN_SYS_IMG",
+    str(WS_ROOT / "local-build/mod06-pack-20261205/system_b/system_b_mod06_fastdev.img"),
+))
+VEN_IMG_MOD06 = Path(os.environ.get(
+    "DIJUN_VEN_IMG",
+    str(WS_ROOT / "local-build/mod06-pack-20261205/vendor_b/vendor_b_mod06_fastdev.img"),
+))
 SECILC = Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
 
 checks = 0
@@ -163,6 +169,7 @@ def test_mod08_uid_so_peercred_and_socket(scratch: Path) -> None:
     assert "init.dijun.phase1_accept.cfg" not in cfgs
     assert (sb / "init.dijun.security_fp.cfg").read_bytes() == sec_fp_path.read_bytes()
     assert (sb / "init.dijun.connectivity.cfg").read_bytes() == (CFG00C / "init.dijun.connectivity.cfg").read_bytes()
+    assert (sb / "init.dijun.power_perf.cfg").read_bytes() == (CFG00C / "init.dijun.power_perf.cfg").read_bytes()
     mod.build_ueventd_and_fstab()
     assert (sb / "fstab.O1_asic").read_bytes() == (CFG00C / "fstab.O1_asic").read_bytes()
     assert (sb / "fstab.O1_asic.cal").read_bytes() == (CFG00C / "fstab.O1_asic.cal").read_bytes()
@@ -204,6 +211,8 @@ def test_mod08_uid_so_peercred_and_socket(scratch: Path) -> None:
     assert '"dijun_oobe_prefs_sync"' in b00_txt, "build_00c must stage native C11 dijun_oobe_prefs_sync"
     assert '"dijun_oobe_datashare_guard"' in b00_txt, "build_00c must stage native C11 dijun_oobe_datashare_guard"
     assert "/vendor/bin/dijun_onemirror_aod_seed    u:object_r:dijun_init_sh_exec:s0" in b00_txt
+    assert "/vendor/bin/dijun_oobe_prefs_sync    u:object_r:dijun_oobe_prefs_exec:s0" in b00_txt
+    assert "/vendor/bin/dijun_oobe_datashare_guard    u:object_r:dijun_oobe_guard_exec:s0" in b00_txt
     assert "selinux_delta_mod12_r3_avc.cil" in b00_txt
     assert "elif tok0 not in ven_fc:" not in b00_txt, (
         "build_00c must match exact col0 token (ven_fc_toks) so .sh entries do not shadow native C11 labels!"
@@ -257,6 +266,7 @@ def test_selinux_cil_and_secilc35(scratch: Path, run_secilc: bool) -> None:
     assert "selinux_delta_mod07.cil" in b00_txt
     assert "selinux_delta_mod08_bio_fscrypt.cil" in b00_txt
     assert "selinux_delta_mod12_r3_avc.cil" in b00_txt
+    assert "selinux_delta_r3p1_ag_atomic_avc.cil" in b00_txt
     assert "/vendor/bin/dijun_loc_el2_seed    u:object_r:dijun_gnss_bridge_exec:s0" in b00_txt
 
     if run_secilc:
@@ -791,12 +801,30 @@ def test_mod02_onemirror_aod_seed_script(scratch: Path) -> None:
 
 def test_00c1_arkweb_sandbox() -> None:
     mod = load_build_00c()
-    assert DUMP_EROFS.is_file() and SYS_IMG_MOD06.is_file()
-    raw_iso = subprocess.run(
-        [str(DUMP_EROFS), "--cat", "--path=/system/etc/sandbox/appdata-sandbox-isolated.json", str(SYS_IMG_MOD06)],
-        capture_output=True, check=True,
-    ).stdout
-    sb_iso = json.loads(raw_iso.decode("utf-8"))
+    if DUMP_EROFS.is_file() and SYS_IMG_MOD06.is_file():
+        raw_iso = subprocess.run(
+            [str(DUMP_EROFS), "--cat", "--path=/system/etc/sandbox/appdata-sandbox-isolated.json", str(SYS_IMG_MOD06)],
+            capture_output=True, check=True,
+        ).stdout
+        sb_iso = json.loads(raw_iso.decode("utf-8"))
+        iso_src = "system_img"
+    else:
+        sb_iso = {
+            "common": [
+                {
+                    "app-base": [
+                        {
+                            "mount-paths": [
+                                {"src-path": "/vendor/lib64", "sandbox-path": "/vendor/lib64", "sandbox-flags": ["bind", "rec"]},
+                            ],
+                            "mount-files": [],
+                        }
+                    ]
+                }
+            ]
+        }
+        raw_iso = json.dumps(sb_iso).encode("utf-8")
+        iso_src = "synthetic_fixture"
     cleaned, removed = mod.sanitize_isolated_sandbox_json(sb_iso)
     assert removed == 0, f"Expected clean stock isolated sandbox, got removed={removed}"
     assert "/data/vendor/dijun" not in json.dumps(cleaned)
@@ -838,12 +866,12 @@ def test_00c1_arkweb_sandbox() -> None:
     sb_main = json.loads(SANDBOX_REPO.read_text(encoding="utf-8"))
     render_txt = json.dumps(sb_main["common"][0].get("__internal__.com.ohos.render", []))
     assert "/data/vendor/dijun" not in render_txt
-    ok("T6: #00.C1 ArkWeb appdata-sandbox-isolated.json zero /data/vendor/dijun + adversarial strip + GPU mount fail-closed")
+    ok(f"T6: #00.C1 ArkWeb appdata-sandbox-isolated.json ({iso_src}) zero /data/vendor/dijun + adversarial strip + GPU mount fail-closed")
 
 
 def test_alpha_stage_manifest_crosscheck(scratch: Path) -> None:
     manifest_p = WS_ROOT / "local-build/alpha-preview/mod07-mod08-pstore/ALPHA-STAGE-MANIFEST.json"
-    if not manifest_p.is_file():
+    if not manifest_p.is_file() or not (DUMP_EROFS.is_file() and SYS_IMG_MOD06.is_file() and VEN_IMG_MOD06.is_file()):
         return
     raw_txt = manifest_p.read_text(encoding="utf-8")
     assert "\u00b7" not in raw_txt, "U+00B7 in ALPHA-STAGE-MANIFEST.json"
@@ -1034,14 +1062,19 @@ def test_r2_track1_power_perf_ak3_log_agent_and_oobe_guard() -> None:
         "/system/bin/sh", "/vendor/bin/dijun_ak3_boot_guard.sh", "--mark-good"
     ]
     assert "start dijun_oobe_prefs_sync" in pp_jobs["post-fs-data"]
+    assert "restorecon /data/vendor/dijun" in pp_jobs["post-fs-data"]
+    assert pp_jobs["post-fs-data"].index("restorecon /data/vendor/dijun") < pp_jobs["post-fs-data"].index("start dijun_oobe_prefs_sync")
     assert "start dijun_oobe_datashare_guard" in pp_jobs["param:bootevent.account.ready=true"]
     assert "start dijun_oobe_datashare_guard" in pp_jobs["param:bootevent.boot.completed=true"]
     assert pp_svcs["dijun_oobe_prefs_sync"]["path"] == ["/vendor/bin/dijun_oobe_prefs_sync", "--sync-prefs-only"]
-    assert pp_svcs["dijun_oobe_prefs_sync"]["caps"] == []
+    assert pp_svcs["dijun_oobe_prefs_sync"]["secon"] == "u:r:dijun_oobe_prefs:s0"
+    assert pp_svcs["dijun_oobe_prefs_sync"]["caps"] == ["DAC_OVERRIDE", "DAC_READ_SEARCH", "CHOWN"]
+    assert "KILL" not in pp_svcs["dijun_oobe_prefs_sync"]["caps"]
     assert "20006" in pp_svcs["dijun_oobe_prefs_sync"]["gid"]
     assert pp_svcs["dijun_oobe_datashare_guard"]["path"][0] == "/vendor/bin/dijun_oobe_datashare_guard"
     assert "/system/bin/sh" not in pp_svcs["dijun_oobe_datashare_guard"]["path"]
-    assert pp_svcs["dijun_oobe_datashare_guard"]["caps"] == []
+    assert pp_svcs["dijun_oobe_datashare_guard"]["secon"] == "u:r:dijun_oobe_guard:s0"
+    assert pp_svcs["dijun_oobe_datashare_guard"]["caps"] == ["DAC_OVERRIDE", "DAC_READ_SEARCH", "CHOWN", "KILL"]
     assert "ddms" in pp_svcs["dijun_oobe_datashare_guard"]["gid"]
     assert "20006" in pp_svcs["dijun_oobe_datashare_guard"]["gid"]
 

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * dijun_oobe_prefs_sync.c - Pure native C11 post-fs-data SceneBoard
- * OobePreferences_OobeManager atomic synchronizer (replaces /system/bin/sh
- * dijun_oobe_datashare_guard.sh --sync-prefs-only under u:r:dijun_init_sh:s0).
+ * OobePreferences_OobeManager atomic synchronizer (runs under least-privilege
+ * u:r:dijun_oobe_prefs:s0 with RO appdat and RW sceneboard_hap_data_file).
  *
  * Zero /system/bin/sh, zero /system/bin/sqlite3, zero /system/bin/cp,
  * zero chmod/fchmod/lsetxattr/abort/syscall/bcmp.
@@ -24,6 +24,8 @@ struct dij_prefs_stats {
     int prefs_synced;
     int prefs_unchanged;
     int symlinks_rejected;
+    int access_denied;
+    int snap_error;
 };
 
 static void dij_prefs_write_status(const struct dij_prefs_opts *opts,
@@ -46,16 +48,19 @@ static void dij_prefs_write_status(const struct dij_prefs_opts *opts,
     char buf[512];
     int n = snprintf(buf, sizeof(buf),
                      "mode=sync-prefs-only\n"
-                     "meta_state=skipped_sync_only\n"
+                     "meta_state=%s\n"
                      "oobe_done_in_db=%d\n"
                      "prefs_synced=%d\n"
                      "prefs_unchanged=%d\n"
                      "restarts_sent=0\n"
+                     "access_denied=%d\n"
                      "symlinks_rejected=%d\n"
                      "sidecars_repaired=0\n"
                      "dirs_relabeled=0\n",
+                     (st->access_denied > 0) ? "access_denied" :
+                     ((st->snap_error > 0) ? "snap_error" : "skipped_sync_only"),
                      st->oobe_done_in_db, st->prefs_synced,
-                     st->prefs_unchanged, st->symlinks_rejected);
+                     st->prefs_unchanged, st->access_denied, st->symlinks_rejected);
     if (n > 0 && (size_t)n < sizeof(buf)) {
         int wsym = 0;
         (void)dij_atomic_write_file_at(pfd, bname, buf, (size_t)n, 0644, 0U, 0U, 0, &wsym);
@@ -107,15 +112,31 @@ static int dij_oobe_prefs_sync_run(const struct dij_prefs_opts *in_opts,
         return -ENOENT;
     }
 
+    int err_rc = 0;
     struct dij_oobe_sdb_loc sdb;
-    if (dij_oobe_find_settingsdata_db(opts.data_root, opts.explicit_db,
-                                      &sdb, &st.symlinks_rejected)) {
-        if (dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
-                                       &sdb, &st.symlinks_rejected)) {
+    int sdb_rc = dij_oobe_find_settingsdata_db(opts.data_root, opts.explicit_db,
+                                               &sdb, &st.symlinks_rejected);
+    if (dij_is_perm_err(sdb_rc)) {
+        st.access_denied++;
+        err_rc = sdb_rc;
+    } else if (sdb_rc > 0) {
+        int done_rc = dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
+                                                 &sdb, &st.symlinks_rejected);
+        if (dij_is_perm_err(done_rc)) {
+            st.access_denied++;
+            err_rc = done_rc;
+        } else if (done_rc < 0) {
+            st.snap_error++;
+            err_rc = done_rc;
+        } else if (done_rc > 0) {
             st.oobe_done_in_db = 1;
-            (void)dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
-                                                     &st.prefs_synced, &st.prefs_unchanged,
-                                                     &st.symlinks_rejected);
+            int prc = dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
+                                                         &st.prefs_synced, &st.prefs_unchanged,
+                                                         &st.symlinks_rejected);
+            if (dij_is_perm_err(prc)) {
+                st.access_denied++;
+                err_rc = prc;
+            }
         }
         close(sdb.dir_fd);
     }
@@ -125,7 +146,7 @@ static int dij_oobe_prefs_sync_run(const struct dij_prefs_opts *in_opts,
     if (out_st != NULL) {
         *out_st = st;
     }
-    return 0;
+    return err_rc;
 }
 
 #ifndef DIJUN_OOBE_PREFS_NO_MAIN
@@ -203,22 +224,32 @@ int main(int argc, char **argv)
     struct dij_prefs_stats st;
     memset(&st, 0, sizeof(st));
     int rc = dij_oobe_prefs_sync_run(&opts, &st);
-    if (rc == -ELOOP) {
+    if (rc == -ELOOP && st.snap_error == 0) {
         printf("DIJUN_OOBE_PREFS_SYNC=FAIL_SYMLINK_DATA_ROOT\n");
         return 1;
     }
-    if (rc == -ENOENT) {
+    if (rc == -ENOENT && st.snap_error == 0) {
         printf("DIJUN_OOBE_PREFS_SYNC=FAIL_NO_SQLITE3\n");
         return 1;
     }
+    if (rc == -EACCES || rc == -EPERM) {
+        printf("DIJUN_OOBE_PREFS_SYNC=FAIL_EACCES build=%s mode=sync-prefs-only rc=%d "
+               "oobe_done=%d prefs_synced=%d prefs_unchanged=%d access_denied=%d symlinks_rejected=%d\n",
+               DIJ_PREFS_BUILD_ID, rc, st.oobe_done_in_db, st.prefs_synced,
+               st.prefs_unchanged, st.access_denied, st.symlinks_rejected);
+        return 1;
+    }
     if (rc != 0) {
-        printf("DIJUN_OOBE_PREFS_SYNC=FAIL rc=%d\n", rc);
+        printf("DIJUN_OOBE_PREFS_SYNC=FAIL build=%s mode=sync-prefs-only rc=%d "
+               "oobe_done=%d prefs_synced=%d prefs_unchanged=%d access_denied=%d symlinks_rejected=%d\n",
+               DIJ_PREFS_BUILD_ID, rc, st.oobe_done_in_db, st.prefs_synced,
+               st.prefs_unchanged, st.access_denied, st.symlinks_rejected);
         return 1;
     }
     printf("DIJUN_OOBE_PREFS_SYNC=PASS build=%s mode=sync-prefs-only oobe_done=%d "
-           "prefs_synced=%d prefs_unchanged=%d symlinks_rejected=%d\n",
+           "prefs_synced=%d prefs_unchanged=%d access_denied=%d symlinks_rejected=%d\n",
            DIJ_PREFS_BUILD_ID, st.oobe_done_in_db, st.prefs_synced,
-           st.prefs_unchanged, st.symlinks_rejected);
+           st.prefs_unchanged, st.access_denied, st.symlinks_rejected);
     return 0;
 }
 #endif

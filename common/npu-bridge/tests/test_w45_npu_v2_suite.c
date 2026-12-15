@@ -112,6 +112,105 @@ static int create_memfd_test(size_t bytes, uint8_t fill)
     return fd;
 }
 
+static uint8_t mock_hw_expected_byte(uint8_t in0, uint32_t out_idx, uint32_t byte_idx)
+{
+    return (uint8_t)(0xD0u ^ in0 ^ (uint8_t)(out_idx * 17u) ^ (uint8_t)((byte_idx & 0xffu) * 3u));
+}
+
+static int verify_memfd_range_const(int fd, size_t off, size_t len, uint8_t expected)
+{
+    if (len == 0u) return 1;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) return 0;
+    int ok = 1;
+    ssize_t r = pread(fd, buf, len, (off_t)off);
+    if (r != (ssize_t)len) {
+        ok = 0;
+    } else {
+        for (size_t i = 0; i < len; i++) {
+            if (buf[i] != expected) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+static int verify_memfd_hw_pattern(int fd, size_t off, size_t len, uint8_t in0, uint32_t out_idx)
+{
+    if (len == 0u) return 1;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) return 0;
+    int ok = 1;
+    ssize_t r = pread(fd, buf, len, (off_t)off);
+    if (r != (ssize_t)len) {
+        ok = 0;
+    } else {
+        for (size_t i = 0; i < len; i++) {
+            if (buf[i] != mock_hw_expected_byte(in0, out_idx, (uint32_t)i)) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+#if !defined(DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK) || (DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK == 0)
+static int verify_memfd_sentinel(int fd, size_t bytes, uint8_t expected)
+{
+    return verify_memfd_range_const(fd, 0u, bytes, expected);
+}
+#endif
+
+#define MOCK_DMA_MODE_FULL                     0
+#define MOCK_DMA_MODE_PARTIAL_LAUNCH           1
+#define MOCK_DMA_MODE_PARTIAL_LATE_ON_TIMEOUT  2
+#define MOCK_DMA_MODE_NONE                     3
+
+#define MOCK_UMD_MEM_MAGIC    0x4D454D31u
+#define MOCK_UMD_STREAM_MAGIC 0x53545231u
+#define MOCK_STREAM_POOL_CAP  64u
+
+struct mock_umd_mem_obj {
+    uint32_t magic;
+    uint32_t seq_id;
+    int      dup_fd;
+    size_t   size;
+    uint32_t flags;
+};
+
+struct mock_umd_io_binding {
+    struct mock_umd_mem_obj *mem;
+    uint32_t offset;
+    uint32_t size;
+    int      bound;
+};
+
+struct mock_umd_stream_obj {
+    uint32_t magic;
+    uint32_t stream_id;
+    int      in_use;
+};
+
+static pthread_mutex_t g_mock_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mock_umd_io_binding g_mock_bound_in[DIJUN_NPU_MAX_IN_TENSORS];
+static struct mock_umd_io_binding g_mock_bound_out[DIJUN_NPU_MAX_OUT_TENSORS];
+static struct mock_umd_stream_obj g_mock_stream_pool[MOCK_STREAM_POOL_CAP];
+static uint32_t g_mock_stream_cursor = 0u;
+static uint32_t g_mock_next_stream_id = 0u;
+static uint32_t g_mock_next_mem_seq = 0u;
+static uint32_t g_mock_map_log_len = 0u;
+static uintptr_t g_mock_map_log_ptrs[32];
+static uint32_t g_mock_map_log_seqs[32];
+static uint32_t g_mock_unmap_log_len = 0u;
+static uintptr_t g_mock_unmap_log_ptrs[32];
+static uint32_t g_mock_unmap_log_seqs[32];
+static uint32_t g_mock_unmap_call_idx = 0u;
+
 /* ============================================================================
  * Faithful XRING O1 Kernel + VIP9000 UMD Mock State (atomic for TSan cleanliness)
  * ============================================================================ */
@@ -147,12 +246,57 @@ struct mock_npu_hw_state {
     atomic_int umd_launch_calls;
     atomic_int umd_launch_null_patch_hits;
     atomic_int umd_sync_calls;
+    atomic_int umd_dev_sync_calls;
+    atomic_int umd_net_prepare_calls;
+    atomic_int umd_net_destroy_calls;
+    atomic_int umd_task_destroy_calls;
+    atomic_int umd_stream_create_calls;
+    atomic_int umd_stream_destroy_calls;
     atomic_uint umd_last_map_flags;
+
+    atomic_uint mock_net_in_cnt;
+    atomic_uint mock_net_out_cnt;
 
     atomic_int canary_abort_dev_get;
     atomic_int canary_abort_on_flag_0x1;
     atomic_int reject_all_mem_maps;
+    atomic_int mem_map_fail_rc;
+    atomic_int mem_map_fail_after;
+    atomic_int net_create_fail_rc;
+    atomic_int c_task_create_fail_rc;
+    atomic_int cpp_task_create_fail_rc;
+    atomic_int stream_create_fail_rc;
+    atomic_int net_set_in_fail_rc;
+    atomic_int net_set_in_fail_idx;
+    atomic_int net_set_out_fail_rc;
+    atomic_int net_set_out_fail_idx;
+    atomic_int net_prepare_fail_rc;
+    atomic_int cache_end_fail_rc;
+    atomic_int cache_start_fail_rc;
+    atomic_int stream_launch_fail_rc;
+    atomic_int stream_sync_fail_rc;
+    atomic_int mem_unmap_fail_idx_mask;
+    atomic_int mem_unmap_fail_rc;
+    atomic_int mem_unmap_fail_rc2;
+    atomic_int stream_destroy_fail_rc;
+    atomic_int task_destroy_fail_rc;
+    atomic_int net_destroy_fail_rc;
+    atomic_int dev_release_fail_rc;
+    atomic_int qos_open_fail_mode;
+    atomic_int qos_write_fail_mode;
+    atomic_int qos_write_fail_errno;
+    atomic_int task_set_freq_fail_rc;
+    atomic_int hw_dma_write_mode;
+    atomic_uint umd_last_created_stream_id;
+    atomic_uint umd_last_launch_stream_id;
+    atomic_uint umd_last_destroyed_stream_id;
+    atomic_uint umd_timedout_stream_id;
+    atomic_int umd_reused_timedout_stream_hits;
+    atomic_int umd_hw_dma_writes;
     atomic_int expect_c_wrapper_patch_nonnull;
+
+    atomic_int trace_len;
+    atomic_int trace_events[64];
 };
 
 /* Cross-fork shared memory telemetry so parent asserts exact canary child behavior */
@@ -245,13 +389,111 @@ static void mock_hw_reset(void)
     atomic_store(&g_hw.umd_launch_calls, 0);
     atomic_store(&g_hw.umd_launch_null_patch_hits, 0);
     atomic_store(&g_hw.umd_sync_calls, 0);
+    atomic_store(&g_hw.umd_dev_sync_calls, 0);
+    atomic_store(&g_hw.umd_net_prepare_calls, 0);
+    atomic_store(&g_hw.umd_net_destroy_calls, 0);
+    atomic_store(&g_hw.umd_task_destroy_calls, 0);
+    atomic_store(&g_hw.umd_stream_create_calls, 0);
+    atomic_store(&g_hw.umd_stream_destroy_calls, 0);
     atomic_store(&g_hw.umd_last_map_flags, 0u);
+
+    atomic_store(&g_hw.mock_net_in_cnt, 8u);
+    atomic_store(&g_hw.mock_net_out_cnt, 8u);
 
     atomic_store(&g_hw.canary_abort_dev_get, 0);
     atomic_store(&g_hw.canary_abort_on_flag_0x1, 0);
     atomic_store(&g_hw.reject_all_mem_maps, 0);
+    atomic_store(&g_hw.mem_map_fail_rc, 0);
+    atomic_store(&g_hw.mem_map_fail_after, -1);
+    atomic_store(&g_hw.net_create_fail_rc, 0);
+    atomic_store(&g_hw.c_task_create_fail_rc, 0);
+    atomic_store(&g_hw.cpp_task_create_fail_rc, 0);
+    atomic_store(&g_hw.stream_create_fail_rc, 0);
+    atomic_store(&g_hw.net_set_in_fail_rc, 0);
+    atomic_store(&g_hw.net_set_in_fail_idx, -1);
+    atomic_store(&g_hw.net_set_out_fail_rc, 0);
+    atomic_store(&g_hw.net_set_out_fail_idx, -1);
+    atomic_store(&g_hw.net_prepare_fail_rc, 0);
+    atomic_store(&g_hw.cache_end_fail_rc, 0);
+    atomic_store(&g_hw.cache_start_fail_rc, 0);
+    atomic_store(&g_hw.stream_launch_fail_rc, 0);
+    atomic_store(&g_hw.stream_sync_fail_rc, 0);
+    atomic_store(&g_hw.mem_unmap_fail_idx_mask, 0);
+    atomic_store(&g_hw.mem_unmap_fail_rc, 0);
+    atomic_store(&g_hw.mem_unmap_fail_rc2, 0);
+    atomic_store(&g_hw.stream_destroy_fail_rc, 0);
+    atomic_store(&g_hw.task_destroy_fail_rc, 0);
+    atomic_store(&g_hw.net_destroy_fail_rc, 0);
+    atomic_store(&g_hw.dev_release_fail_rc, 0);
+    atomic_store(&g_hw.qos_open_fail_mode, 0);
+    atomic_store(&g_hw.qos_write_fail_mode, 0);
+    atomic_store(&g_hw.qos_write_fail_errno, EIO);
+    atomic_store(&g_hw.task_set_freq_fail_rc, 0);
+    atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_FULL);
+    atomic_store(&g_hw.umd_last_created_stream_id, 0u);
+    atomic_store(&g_hw.umd_last_launch_stream_id, 0u);
+    atomic_store(&g_hw.umd_last_destroyed_stream_id, 0u);
+    atomic_store(&g_hw.umd_timedout_stream_id, 0u);
+    atomic_store(&g_hw.umd_reused_timedout_stream_hits, 0);
+    atomic_store(&g_hw.umd_hw_dma_writes, 0);
     atomic_store(&g_hw.expect_c_wrapper_patch_nonnull, 1);
+    atomic_store(&g_hw.trace_len, 0);
+    for (int i = 0; i < 64; i++) atomic_store(&g_hw.trace_events[i], 0);
+
+    pthread_mutex_lock(&g_mock_io_lock);
+    memset(g_mock_bound_in, 0, sizeof(g_mock_bound_in));
+    memset(g_mock_bound_out, 0, sizeof(g_mock_bound_out));
+    memset(g_mock_stream_pool, 0, sizeof(g_mock_stream_pool));
+    g_mock_stream_cursor = 0u;
+    g_mock_next_stream_id = 0u;
+    g_mock_next_mem_seq = 0u;
+    g_mock_map_log_len = 0u;
+    g_mock_unmap_log_len = 0u;
+    g_mock_unmap_call_idx = 0u;
+    pthread_mutex_unlock(&g_mock_io_lock);
+
     mock_r2_reset();
+}
+
+static void mock_reset_map_unmap_logs(void)
+{
+    pthread_mutex_lock(&g_mock_io_lock);
+    g_mock_map_log_len = 0u;
+    g_mock_unmap_log_len = 0u;
+    g_mock_unmap_call_idx = 0u;
+    memset(g_mock_map_log_ptrs, 0, sizeof(g_mock_map_log_ptrs));
+    memset(g_mock_map_log_seqs, 0, sizeof(g_mock_map_log_seqs));
+    memset(g_mock_unmap_log_ptrs, 0, sizeof(g_mock_unmap_log_ptrs));
+    memset(g_mock_unmap_log_seqs, 0, sizeof(g_mock_unmap_log_seqs));
+    pthread_mutex_unlock(&g_mock_io_lock);
+}
+
+static int mock_verify_exact_reverse_unmap(uint32_t expected_count)
+{
+    pthread_mutex_lock(&g_mock_io_lock);
+    int ok = (g_mock_map_log_len == expected_count &&
+              g_mock_unmap_log_len == expected_count &&
+              expected_count <= 32u);
+    if (ok) {
+        for (uint32_t k = 0; k < expected_count; k++) {
+            uint32_t rev = expected_count - 1u - k;
+            if (g_mock_unmap_log_ptrs[k] != g_mock_map_log_ptrs[rev] ||
+                g_mock_unmap_log_seqs[k] != g_mock_map_log_seqs[rev]) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_mock_io_lock);
+    return ok;
+}
+
+static void mock_trace_push(int ev)
+{
+    int idx = atomic_fetch_add(&g_hw.trace_len, 1);
+    if (idx >= 0 && idx < 64) {
+        atomic_store(&g_hw.trace_events[idx], ev);
+    }
 }
 
 /* Synthetic fake fd tags in [600..609] so mock syscalls never clash with real fds */
@@ -309,6 +551,10 @@ static int mock_sys_open(const char *path, int flags, ...)
         return MOCK_FD_HPC_RPMSG;
     }
     if (strcmp(path, "/dev/npu_freq_qos_min") == 0) {
+        if (atomic_load(&g_hw.qos_open_fail_mode)) {
+            errno = ENOENT;
+            return -1;
+        }
         atomic_fetch_add(&g_hw.qos_open_cnt, 1);
         return MOCK_FD_FREQ_QOS;
     }
@@ -380,6 +626,11 @@ static ssize_t mock_sys_write(int fd, const void *buf, size_t count)
             errno = EINVAL;
             return -1;
         }
+        if (atomic_load(&g_hw.qos_write_fail_mode)) {
+            int we = atomic_load(&g_hw.qos_write_fail_errno);
+            errno = (we > 0) ? we : EIO;
+            return -1;
+        }
         uint32_t hz = 0u;
         memcpy(&hz, buf, sizeof(hz));
         atomic_store(&g_hw.qos_last_written_hz, hz);
@@ -442,15 +693,34 @@ static int mock_umd_dev_release(void *dev)
     if (!dev) return 1;
     if (g_r2) atomic_fetch_add(&g_r2->dev_release_calls, 1);
     atomic_fetch_sub(&g_hw.rpmsg_concurrent_open, 1);
+    int frc = atomic_load(&g_hw.dev_release_fail_rc);
+    if (frc != 0) return frc;
     return 0;
 }
+
+#if !defined(DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK) || (DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK == 0)
+static int mock_umd_dev_sync(void *dev)
+{
+    if (!dev) return 1;
+    atomic_fetch_add(&g_hw.umd_dev_sync_calls, 1);
+    return 0;
+}
+#endif
 
 static int mock_umd_mem_map(void *dev, int fd, void *va, size_t size,
                             uint32_t flags, void **out_mem)
 {
     (void)va;
     if (!dev || fd < 0 || size == 0u || !out_mem) return 5;
-    if (atomic_load(&g_hw.reject_all_mem_maps)) return 5;
+    if (atomic_load(&g_hw.reject_all_mem_maps)) {
+        int frc = atomic_load(&g_hw.mem_map_fail_rc);
+        return frc ? frc : 5;
+    }
+    int fail_after = atomic_load(&g_hw.mem_map_fail_after);
+    if (fail_after >= 0 && atomic_load(&g_hw.umd_total_maps) >= fail_after) {
+        int frc = atomic_load(&g_hw.mem_map_fail_rc);
+        return frc ? frc : 5;
+    }
     /* Faithful libNPURuntime.so:0xf2e4 check: tst w4, #0x6; b.eq "need map mcu or npu" */
     if ((flags & 0x6u) == 0u) return 5;
     /* Faithful hpc_mem.ko::hpc_dma_buf_fill check during canary: require genuine
@@ -466,27 +736,94 @@ static int mock_umd_mem_map(void *dev, int fd, void *va, size_t size,
             return 5;
         }
     }
+    struct mock_umd_mem_obj *obj = (struct mock_umd_mem_obj *)calloc(1u, sizeof(*obj));
+    if (!obj) return 5;
+    int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        free(obj);
+        return 5;
+    }
+    obj->magic = MOCK_UMD_MEM_MAGIC;
+    obj->dup_fd = dup_fd;
+    obj->size = size;
+    obj->flags = flags;
+
+    pthread_mutex_lock(&g_mock_io_lock);
+    obj->seq_id = ++g_mock_next_mem_seq;
+    if (g_mock_map_log_len < 32u) {
+        g_mock_map_log_ptrs[g_mock_map_log_len] = (uintptr_t)obj;
+        g_mock_map_log_seqs[g_mock_map_log_len] = obj->seq_id;
+        g_mock_map_log_len++;
+    }
+    pthread_mutex_unlock(&g_mock_io_lock);
+
     atomic_store(&g_hw.umd_last_map_flags, flags);
     atomic_fetch_add(&g_hw.umd_active_mems, 1);
     atomic_fetch_add(&g_hw.umd_total_maps, 1);
-    *out_mem = malloc(16u);
-    if (!*out_mem) return 5;
+    mock_trace_push(4);
+    *out_mem = obj;
     return 0;
 }
 
 static int mock_umd_mem_unmap(void *mem)
 {
     if (!mem) return 1;
-    free(mem);
+    struct mock_umd_mem_obj *obj = (struct mock_umd_mem_obj *)mem;
+    int rc = 0;
+
+    pthread_mutex_lock(&g_mock_io_lock);
+    uint32_t call_idx = g_mock_unmap_call_idx++;
+    if (g_mock_unmap_log_len < 32u) {
+        g_mock_unmap_log_ptrs[g_mock_unmap_log_len] = (uintptr_t)obj;
+        g_mock_unmap_log_seqs[g_mock_unmap_log_len] =
+            (obj->magic == MOCK_UMD_MEM_MAGIC) ? obj->seq_id : 0u;
+        g_mock_unmap_log_len++;
+    }
+    for (uint32_t i = 0; i < DIJUN_NPU_MAX_IN_TENSORS; i++) {
+        if (g_mock_bound_in[i].mem == obj) {
+            g_mock_bound_in[i].mem = NULL;
+            g_mock_bound_in[i].bound = 0;
+        }
+    }
+    for (uint32_t j = 0; j < DIJUN_NPU_MAX_OUT_TENSORS; j++) {
+        if (g_mock_bound_out[j].mem == obj) {
+            g_mock_bound_out[j].mem = NULL;
+            g_mock_bound_out[j].bound = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_mock_io_lock);
+
+    int mask = atomic_load(&g_hw.mem_unmap_fail_idx_mask);
+    if (call_idx < 30u && (mask & (1 << (int)call_idx)) != 0) {
+        int f1 = atomic_load(&g_hw.mem_unmap_fail_rc);
+        int f2 = atomic_load(&g_hw.mem_unmap_fail_rc2);
+        /* Count prior failing bits to support distinct 1st vs 2nd cleanup errors */
+        int prior_fails = 0;
+        for (uint32_t b = 0; b < call_idx; b++) {
+            if ((mask & (1 << (int)b)) != 0) prior_fails++;
+        }
+        if (prior_fails > 0 && f2 != 0) rc = f2;
+        else rc = f1 ? f1 : -EIO;
+    }
+
+    if (obj->magic == MOCK_UMD_MEM_MAGIC) {
+        if (obj->dup_fd >= 0) close(obj->dup_fd);
+        obj->dup_fd = -1;
+        obj->magic = 0u;
+    }
+    free(obj);
     atomic_fetch_sub(&g_hw.umd_active_mems, 1);
     atomic_fetch_add(&g_hw.umd_total_unmaps, 1);
-    return 0;
+    mock_trace_push(9);
+    return rc;
 }
 
 static int mock_umd_cache_start(void *mem)
 {
     if (!mem) return 1;
     atomic_fetch_add(&g_hw.umd_cache_start_calls, 1);
+    int frc = atomic_load(&g_hw.cache_start_fail_rc);
+    if (frc != 0) return frc;
     return 0;
 }
 
@@ -494,44 +831,93 @@ static int mock_umd_cache_end(void *mem)
 {
     if (!mem) return 1;
     atomic_fetch_add(&g_hw.umd_cache_end_calls, 1);
+    int frc = atomic_load(&g_hw.cache_end_fail_rc);
+    if (frc != 0) return frc;
     return 0;
 }
 
 static int mock_umd_net_create(void *dev, void *nbg, uint32_t sz, void *cfg, void **out_net)
 {
     if (!dev || !nbg || sz < 64u || !cfg || !out_net) return 1;
+    int frc = atomic_load(&g_hw.net_create_fail_rc);
+    if (frc != 0) return frc;
+    mock_trace_push(1);
     *out_net = (void *)(uintptr_t)0xCAFE0002u;
     return 0;
 }
 
-static int mock_umd_net_destroy(void *net) { return net ? 0 : 1; }
-static uint32_t mock_umd_net_in_cnt(void *net) { return net ? 8u : 0u; }
-static uint32_t mock_umd_net_out_cnt(void *net) { return net ? 8u : 0u; }
+static int mock_umd_net_destroy(void *net)
+{
+    if (!net) return 1;
+    atomic_fetch_add(&g_hw.umd_net_destroy_calls, 1);
+    int frc = atomic_load(&g_hw.net_destroy_fail_rc);
+    if (frc != 0) return frc;
+    return 0;
+}
+static uint32_t mock_umd_net_in_cnt(void *net)
+{
+    return net ? atomic_load(&g_hw.mock_net_in_cnt) : 0u;
+}
+static uint32_t mock_umd_net_out_cnt(void *net)
+{
+    return net ? atomic_load(&g_hw.mock_net_out_cnt) : 0u;
+}
 
 static int mock_umd_net_set_in(void *net, uint32_t idx, void *mem, uint32_t off, uint32_t sz)
 {
-    (void)off; (void)sz;
-    if (!net || !mem || idx >= 8u) return 1;
+    if (!net || !mem || idx >= DIJUN_NPU_MAX_IN_TENSORS) return 1;
     atomic_fetch_add(&g_hw.umd_set_input_calls, 1);
+    if (atomic_load(&g_hw.net_set_in_fail_idx) == (int)idx) {
+        int frc = atomic_load(&g_hw.net_set_in_fail_rc);
+        return frc ? frc : 1;
+    }
+    pthread_mutex_lock(&g_mock_io_lock);
+    g_mock_bound_in[idx].mem = (struct mock_umd_mem_obj *)mem;
+    g_mock_bound_in[idx].offset = off;
+    g_mock_bound_in[idx].size = sz;
+    g_mock_bound_in[idx].bound = 1;
+    pthread_mutex_unlock(&g_mock_io_lock);
     atomic_fetch_or(&g_hw.umd_set_input_mask, (1u << idx));
+    mock_trace_push(5);
     return 0;
 }
 
 static int mock_umd_net_set_out(void *net, uint32_t idx, void *mem, uint32_t off, uint32_t sz)
 {
-    (void)off; (void)sz;
-    if (!net || !mem || idx >= 8u) return 1;
+    if (!net || !mem || idx >= DIJUN_NPU_MAX_OUT_TENSORS) return 1;
     atomic_fetch_add(&g_hw.umd_set_output_calls, 1);
+    if (atomic_load(&g_hw.net_set_out_fail_idx) == (int)idx) {
+        int frc = atomic_load(&g_hw.net_set_out_fail_rc);
+        return frc ? frc : 1;
+    }
+    pthread_mutex_lock(&g_mock_io_lock);
+    g_mock_bound_out[idx].mem = (struct mock_umd_mem_obj *)mem;
+    g_mock_bound_out[idx].offset = off;
+    g_mock_bound_out[idx].size = sz;
+    g_mock_bound_out[idx].bound = 1;
+    pthread_mutex_unlock(&g_mock_io_lock);
     atomic_fetch_or(&g_hw.umd_set_output_mask, (1u << idx));
+    mock_trace_push(5);
     return 0;
 }
 
-static int mock_umd_net_prepare(void *net) { return net ? 0 : 1; }
+static int mock_umd_net_prepare(void *net)
+{
+    if (!net) return 1;
+    atomic_fetch_add(&g_hw.umd_net_prepare_calls, 1);
+    int frc = atomic_load(&g_hw.net_prepare_fail_rc);
+    if (frc != 0) return frc;
+    mock_trace_push(6);
+    return 0;
+}
 
 static int mock_umd_c_task_create(void **nets, int count, void **out_task)
 {
     if (!nets || count < 1 || !out_task) return 1;
     atomic_fetch_add(&g_hw.umd_c_task_create_calls, 1);
+    int frc = atomic_load(&g_hw.c_task_create_fail_rc);
+    if (frc != 0) return frc;
+    mock_trace_push(2);
     *out_task = (void *)(uintptr_t)0xCAFE0003u;
     return 0;
 }
@@ -540,28 +926,125 @@ static int mock_umd_cpp_task_create(struct dijun_libcxx_ptr_vec *vec, void **out
 {
     if (!vec || !vec->begin || vec->end <= vec->begin || !out_task) return 1;
     atomic_fetch_add(&g_hw.umd_cpp_task_create_calls, 1);
+    int frc = atomic_load(&g_hw.cpp_task_create_fail_rc);
+    if (frc != 0) return frc;
+    mock_trace_push(2);
     *out_task = (void *)(uintptr_t)0xCAFE0003u;
     return 0;
 }
 
-static int mock_umd_task_destroy(void *task) { return task ? 0 : 1; }
+static int mock_umd_task_destroy(void *task)
+{
+    if (!task) return 1;
+    atomic_fetch_add(&g_hw.umd_task_destroy_calls, 1);
+    int frc = atomic_load(&g_hw.task_destroy_fail_rc);
+    if (frc != 0) return frc;
+    return 0;
+}
 
 static int mock_umd_task_set_freq(void *task, uint32_t min_mhz, uint32_t max_mhz)
 {
     if (!task) return 1;
+    int frc = atomic_load(&g_hw.task_set_freq_fail_rc);
+    if (frc != 0) return frc;
     atomic_store(&g_hw.umd_task_last_min_mhz, min_mhz);
     atomic_store(&g_hw.umd_task_last_max_mhz, max_mhz);
     return 0;
 }
 
+static int mock_is_pool_stream(const void *stream)
+{
+    uintptr_t p = (uintptr_t)stream;
+    uintptr_t base = (uintptr_t)&g_mock_stream_pool[0];
+    uintptr_t end = (uintptr_t)&g_mock_stream_pool[MOCK_STREAM_POOL_CAP];
+    return (p >= base && p < end &&
+            ((p - base) % sizeof(struct mock_umd_stream_obj)) == 0u);
+}
+
+static void mock_hw_dma_write_outputs_locked(int partial_only, int late_out1_only)
+{
+    uint8_t in0 = 0x5Au;
+    if (g_mock_bound_in[0].bound && g_mock_bound_in[0].mem &&
+        g_mock_bound_in[0].mem->magic == MOCK_UMD_MEM_MAGIC &&
+        g_mock_bound_in[0].mem->dup_fd >= 0) {
+        uint8_t b = 0u;
+        if (pread(g_mock_bound_in[0].mem->dup_fd, &b, 1u, (off_t)g_mock_bound_in[0].offset) == 1) {
+            in0 = b;
+        }
+    }
+
+    for (uint32_t j = 0; j < DIJUN_NPU_MAX_OUT_TENSORS; j++) {
+        if (!g_mock_bound_out[j].bound || !g_mock_bound_out[j].mem) continue;
+        struct mock_umd_mem_obj *m = g_mock_bound_out[j].mem;
+        if (m->magic != MOCK_UMD_MEM_MAGIC || m->dup_fd < 0) continue;
+        if (late_out1_only && j != 1u) continue;
+        if (partial_only && j != 0u) continue;
+
+        uint32_t wlen = g_mock_bound_out[j].size;
+        if (partial_only || late_out1_only) {
+            wlen = (wlen >= 2u) ? (wlen / 2u) : wlen;
+        }
+        if (wlen == 0u) continue;
+        uint8_t *tmp = (uint8_t *)malloc(wlen);
+        if (!tmp) continue;
+        for (uint32_t k = 0; k < wlen; k++) {
+            tmp[k] = mock_hw_expected_byte(in0, j, k);
+        }
+        ssize_t wr = pwrite(m->dup_fd, tmp, wlen, (off_t)g_mock_bound_out[j].offset);
+        if (wr == (ssize_t)wlen) {
+            atomic_fetch_add(&g_hw.umd_hw_dma_writes, 1);
+        }
+        free(tmp);
+    }
+}
+
 static int mock_umd_stream_create(void *dev, void **out_stream, void *cfg)
 {
     if (!dev || !out_stream || !cfg) return 1;
-    *out_stream = (void *)(uintptr_t)0xCAFE0004u;
+    atomic_fetch_add(&g_hw.umd_stream_create_calls, 1);
+    int frc = atomic_load(&g_hw.stream_create_fail_rc);
+    if (frc != 0) return frc;
+
+    struct mock_umd_stream_obj *sobj = NULL;
+    pthread_mutex_lock(&g_mock_io_lock);
+    for (uint32_t i = 0; i < MOCK_STREAM_POOL_CAP; i++) {
+        uint32_t idx = (g_mock_stream_cursor + i) % MOCK_STREAM_POOL_CAP;
+        if (!g_mock_stream_pool[idx].in_use) {
+            sobj = &g_mock_stream_pool[idx];
+            sobj->magic = MOCK_UMD_STREAM_MAGIC;
+            sobj->stream_id = ++g_mock_next_stream_id;
+            sobj->in_use = 1;
+            g_mock_stream_cursor = (idx + 1u) % MOCK_STREAM_POOL_CAP;
+            atomic_store(&g_hw.umd_last_created_stream_id, sobj->stream_id);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mock_io_lock);
+    if (!sobj) return -ENOMEM;
+
+    mock_trace_push(3);
+    *out_stream = sobj;
     return 0;
 }
 
-static int mock_umd_stream_destroy(void *stream) { return stream ? 0 : 1; }
+static int mock_umd_stream_destroy(void *stream)
+{
+    if (!stream) return 1;
+    atomic_fetch_add(&g_hw.umd_stream_destroy_calls, 1);
+    pthread_mutex_lock(&g_mock_io_lock);
+    if (mock_is_pool_stream(stream)) {
+        struct mock_umd_stream_obj *sobj = (struct mock_umd_stream_obj *)stream;
+        if (sobj->magic == MOCK_UMD_STREAM_MAGIC) {
+            atomic_store(&g_hw.umd_last_destroyed_stream_id, sobj->stream_id);
+            sobj->in_use = 0;
+            sobj->magic = 0u;
+        }
+    }
+    pthread_mutex_unlock(&g_mock_io_lock);
+    int frc = atomic_load(&g_hw.stream_destroy_fail_rc);
+    if (frc != 0) return frc;
+    return 0;
+}
 
 static int mock_umd_stream_launch(void *stream, void *task, void *patch_cfg)
 {
@@ -571,6 +1054,36 @@ static int mock_umd_stream_launch(void *stream, void *task, void *patch_cfg)
         return 1;
     }
     atomic_fetch_add(&g_hw.umd_launch_calls, 1);
+
+    pthread_mutex_lock(&g_mock_io_lock);
+    uint32_t sid = 0u;
+    if (mock_is_pool_stream(stream)) {
+        struct mock_umd_stream_obj *sobj = (struct mock_umd_stream_obj *)stream;
+        if (sobj->magic == MOCK_UMD_STREAM_MAGIC) {
+            sid = sobj->stream_id;
+        }
+    }
+    atomic_store(&g_hw.umd_last_launch_stream_id, sid);
+    uint32_t tmo_sid = atomic_load(&g_hw.umd_timedout_stream_id);
+    if (sid != 0u && tmo_sid != 0u && sid == tmo_sid) {
+        atomic_fetch_add(&g_hw.umd_reused_timedout_stream_hits, 1);
+    }
+    int frc = atomic_load(&g_hw.stream_launch_fail_rc);
+    if (frc != 0) {
+        pthread_mutex_unlock(&g_mock_io_lock);
+        return frc;
+    }
+    /* Simulate real VIP9000 zero-copy hardware DMA writing directly to bound output memfds */
+    int dma_mode = atomic_load(&g_hw.hw_dma_write_mode);
+    if (dma_mode == MOCK_DMA_MODE_FULL) {
+        mock_hw_dma_write_outputs_locked(0, 0);
+    } else if (dma_mode == MOCK_DMA_MODE_PARTIAL_LAUNCH ||
+               dma_mode == MOCK_DMA_MODE_PARTIAL_LATE_ON_TIMEOUT) {
+        mock_hw_dma_write_outputs_locked(1, 0);
+    }
+    pthread_mutex_unlock(&g_mock_io_lock);
+
+    mock_trace_push(7);
     return 0;
 }
 
@@ -578,6 +1091,23 @@ static int mock_umd_stream_sync(void *stream)
 {
     if (!stream) return 1;
     atomic_fetch_add(&g_hw.umd_sync_calls, 1);
+    int frc = atomic_load(&g_hw.stream_sync_fail_rc);
+    if (frc != 0) {
+        pthread_mutex_lock(&g_mock_io_lock);
+        if (mock_is_pool_stream(stream)) {
+            struct mock_umd_stream_obj *sobj = (struct mock_umd_stream_obj *)stream;
+            if (sobj->magic == MOCK_UMD_STREAM_MAGIC && frc == -ETIMEDOUT) {
+                atomic_store(&g_hw.umd_timedout_stream_id, sobj->stream_id);
+            }
+        }
+        /* Simulate in-flight late DMA write occurring during timeout window */
+        if (atomic_load(&g_hw.hw_dma_write_mode) == MOCK_DMA_MODE_PARTIAL_LATE_ON_TIMEOUT) {
+            mock_hw_dma_write_outputs_locked(0, 1);
+        }
+        pthread_mutex_unlock(&g_mock_io_lock);
+        return frc;
+    }
+    mock_trace_push(8);
     return 0;
 }
 
@@ -867,7 +1397,7 @@ int main(int argc, char **argv)
     char *root = mkdtemp(tmpl);
     CHECK(root != NULL, "mkdtemp failed");
 
-    char sock_path[256], gate_state[256], proc_mods[256], rcam_in[256], rcam_out[256];
+    char sock_path[108], gate_state[256], proc_mods[256], rcam_in[192], rcam_out[192];
     snprintf(sock_path, sizeof(sock_path), "%s/npu.v1", root);
     snprintf(gate_state, sizeof(gate_state), "%s/npu_aiawb_gate.state", root);
     snprintf(proc_mods, sizeof(proc_mods), "%s/proc_modules", root);
@@ -1010,11 +1540,23 @@ int main(int argc, char **argv)
         od8[k].offset = (uint32_t)(k * 32); od8[k].bytes = 256u;
     }
     struct dijun_npu_infer_v2_resp ir8;
+    mock_reset_map_unmap_logs();
     CHECK(dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
                                               in8, id8, 8u, out8, od8, 8u,
                                               DIJUN_NPU_PERF_MAX, 0u, &ir8) == 0,
           "8in/8out infer failed");
-    for (int k = 0; k < 8; k++) { close(in8[k]); close(out8[k]); }
+    CHECK(mock_verify_exact_reverse_unmap(16u),
+          "TEST 2: 8in/8out mem_unmap handle sequence did not match exact LIFO reverse order!");
+    for (int k = 0; k < 8; k++) {
+        CHECK(verify_memfd_hw_pattern(out8[k], od8[k].offset, od8[k].bytes, 0x20u, (uint32_t)k),
+              "TEST 2: real memfd DMA output[%d] pattern mismatch", k);
+        CHECK(verify_memfd_range_const(out8[k], 0u, od8[k].offset, 0u) &&
+              verify_memfd_range_const(out8[k], (size_t)od8[k].offset + od8[k].bytes,
+                                       4096u - ((size_t)od8[k].offset + od8[k].bytes), 0u),
+              "TEST 2: real memfd DMA output[%d] guard region corrupted", k);
+        close(in8[k]);
+        close(out8[k]);
+    }
 
     CHECK(ir8.backend_hw == 1u && ir8.zerocopy_mapped == 1u, "expected HW zero-copy infer");
     CHECK(ir8.inputs_bound == 8u && ir8.outputs_bound == 8u, "expected 8in/8out bound");
@@ -1075,6 +1617,8 @@ int main(int argc, char **argv)
     /* ========================================================================
      * TEST 3: Legacy v1 1in/1out wire compat + TSan 4-thread concurrent stress
      * ======================================================================== */
+    atomic_store(&g_hw.mock_net_in_cnt, 1u);
+    atomic_store(&g_hw.mock_net_out_cnt, 1u);
     CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0, "v1 load");
     int v1_in = create_memfd_test(4096u, 0x55);
     int v1_out = create_memfd_test(4096u, 0x00);
@@ -1103,7 +1647,9 @@ int main(int argc, char **argv)
     close(raw_s); close(v1_in); close(v1_out);
     CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "v1 unload");
 
-    /* 4-thread concurrent stress under TSan */
+    /* 4-thread concurrent stress under TSan (4in/4out model contract) */
+    atomic_store(&g_hw.mock_net_in_cnt, 4u);
+    atomic_store(&g_hw.mock_net_out_cnt, 4u);
     atomic_int stress_fails = 0;
     pthread_t workers[4];
     struct stress_worker_arg wargs[4];
@@ -1184,23 +1730,38 @@ int main(int argc, char **argv)
     CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "cpp unload");
     CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 0, "immediate release mode should drop hpc_fd");
 
-    /* Software fallback multi-tensor verification (when mem_map fails) */
+    /* Production fail-closed verification (or opt-in synthetic fallback when explicitly built) */
+    atomic_store(&g_hw.mock_net_in_cnt, 2u);
+    atomic_store(&g_hw.mock_net_out_cnt, 2u);
     atomic_store(&g_hw.reject_all_mem_maps, 1);
     CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0, "sw load");
     int sw_in[2] = { create_memfd_test(4096u, 0x42), create_memfd_test(4096u, 0x42) };
-    int sw_out[2] = { create_memfd_test(4096u, 0x00), create_memfd_test(4096u, 0x00) };
+    int sw_out[2] = { create_memfd_test(4096u, 0xA5u), create_memfd_test(4096u, 0x5Cu) };
     struct dijun_npu_tensor_desc sw_id[2] = { {0u, 256u}, {0u, 256u} };
     struct dijun_npu_tensor_desc sw_od[2] = { {0u, 128u}, {0u, 128u} };
     struct dijun_npu_infer_v2_resp sw_ir;
-    CHECK(dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
-                                              sw_in, sw_id, 2u, sw_out, sw_od, 2u,
-                                              DIJUN_NPU_PERF_BALANCED, 0u, &sw_ir) == 0,
-          "sw multi-tensor fallback failed");
+    int sw_rc = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                    sw_in, sw_id, 2u, sw_out, sw_od, 2u,
+                                                    DIJUN_NPU_PERF_BALANCED, 0u, &sw_ir);
+#if defined(DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK) && (DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK != 0)
+    CHECK(sw_rc == 0, "opt-in test synthetic multi-tensor fallback failed (rc=%d)", sw_rc);
     CHECK(sw_ir.backend_hw == 0u && sw_ir.inputs_bound == 2u && sw_ir.outputs_bound == 2u &&
           sw_ir.out_bytes_written == 256u, "sw fallback resp mismatch");
     uint8_t *om = (uint8_t *)mmap(NULL, 4096u, PROT_READ, MAP_SHARED, sw_out[0], 0);
     CHECK(om != MAP_FAILED && om[0] == (uint8_t)(0x42 ^ 0x00 ^ 0x5au), "sw output math mismatch");
     munmap(om, 4096u);
+#else
+    CHECK(sw_rc == -EIO, "production mem_map fail MUST return -EIO, got %d", sw_rc);
+    CHECK(sw_ir.backend_hw == 0u && sw_ir.out_bytes_written == 0u &&
+          sw_ir.zerocopy_mapped == 0u && sw_ir.inputs_bound == 0u &&
+          sw_ir.outputs_bound == 0u && sw_ir.out_tensor_bytes[0] == 0u &&
+          sw_ir.out_tensor_bytes[1] == 0u,
+          "production fail-closed resp must zero outputs and backend_hw");
+    CHECK(atomic_load(&g_hw.umd_active_mems) == 0, "mem_map failure leaked active mems");
+    CHECK(verify_memfd_sentinel(sw_out[0], 4096u, 0xA5u) &&
+          verify_memfd_sentinel(sw_out[1], 4096u, 0x5Cu),
+          "production fail-closed mutated caller output sentinel bytes!");
+#endif
     close(sw_in[0]); close(sw_in[1]); close(sw_out[0]); close(sw_out[1]);
     CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "sw unload");
 
@@ -1209,7 +1770,7 @@ int main(int argc, char **argv)
     pthread_join(srv_th, NULL);
     close(lfd);
     dijun_npu_bridge_shutdown();
-    fprintf(stdout, "[PASS] TEST 5: rpmsg 15x exhaustion (0xf5 fail-closed) + C++ 25-sym fallback + SW multi-tensor\n");
+    fprintf(stdout, "[PASS] TEST 5: rpmsg 15x exhaustion (0xf5 fail-closed) + C++ 25-sym fallback + production fail-closed sentinel guard\n");
 
     /* ========================================================================
      * TEST 6: Direct R2 Unit Coverage of npu_canary_create_test_fd() across
@@ -1310,6 +1871,1440 @@ int main(int argc, char **argv)
     CHECK(count_open_fds() == fd_t7, "TEST 7b: fd leak");
 
     fprintf(stdout, "[PASS] TEST 7: R3 Bug #3 anti-regression (manual_nbg_init=0, dev_get=1/dev_rel=1, NULL-hw_cfg pre-dev_get trap catches SIGSEGV sig:11, fd_delta=0)\n");
+
+#if !defined(DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK) || (DIJUN_NPU_BRIDGE_TEST_SYNTHETIC_FALLBACK == 0)
+    /* ========================================================================
+     * TEST 8 (ALL-P0-15): Production Fail-Closed Inference Semantics +
+     *         Pre-Submit 100% Sentinel Guard + Post-Submit Stream Isolation +
+     *         IPC Disconnect Cleanup
+     * ======================================================================== */
+    {
+        int fd_t8 = count_open_fds();
+        mock_hw_reset();
+        struct dijun_npu_hw_ops p015_ops;
+        fill_mock_ops(&p015_ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+        dijun_npu_bridge_set_hw_ops(&p015_ops);
+
+        lfd = dijun_npu_bridge_create_listener(sock_path);
+        CHECK(lfd >= 0, "TEST 8: create listener");
+        CHECK(pthread_create(&srv_th, NULL, bridge_thread_fn, (void *)(intptr_t)lfd) == 0,
+              "TEST 8: spawn bridge");
+        npu_sleep_us(120000u);
+
+        CHECK(dijun_npu_client_open(sock_path, &cli) == 0 && cli != NULL, "TEST 8: client open");
+
+        int p_in[2] = { create_memfd_test(4096u, 0x33u), create_memfd_test(4096u, 0x44u) };
+        int p_out[2] = { create_memfd_test(4096u, 0xC3u), create_memfd_test(4096u, 0x96u) };
+        CHECK(p_in[0] >= 0 && p_in[1] >= 0 && p_out[0] >= 0 && p_out[1] >= 0, "TEST 8: memfd");
+        struct dijun_npu_tensor_desc pid[2] = { {0u, 256u}, {0u, 256u} };
+        struct dijun_npu_tensor_desc pod[2] = { {0u, 128u}, {0u, 128u} };
+        struct dijun_npu_infer_v2_resp pir;
+
+        /* 8a. Stage 1 net_create failure -> LOAD_MODEL fails cleanly; direct backend_hw=0 -> -ENODEV */
+        atomic_store(&g_hw.mock_net_in_cnt, 2u);
+        atomic_store(&g_hw.mock_net_out_cnt, 2u);
+        atomic_store(&g_hw.net_create_fail_rc, -ENOMEM);
+        int rc8a_load = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+        atomic_store(&g_hw.net_create_fail_rc, 0);
+        CHECK(rc8a_load == -ENOMEM && lr.backend_hw == 0u && lr.model_handle == 0u,
+              "TEST 8a: load net_create failure must return -ENOMEM, got %d", rc8a_load);
+        {
+            struct dijun_npu_state nst;
+            memset(&nst, 0, sizeof(nst));
+            nst.hpc_fd = -1;
+            nst.freq_qos_fd = -1;
+            nst.ops = p015_ops;
+            nst.using_custom_ops = 1;
+            nst.umd_abi_mode = DIJUN_NPU_ABI_WRAPPER_C;
+            nst.slots[0].in_use = 1;
+            nst.slots[0].handle = 1u;
+            nst.slots[0].input_count = 2u;
+            nst.slots[0].output_count = 2u;
+            nst.slots[0].backend_hw = 0u;
+            struct dijun_npu_infer_v2_req nreq;
+            memset(&nreq, 0, sizeof(nreq));
+            nreq.model_handle = 1u;
+            nreq.num_inputs = 2u;
+            nreq.num_outputs = 2u;
+            nreq.inputs[0] = pid[0]; nreq.inputs[1] = pid[1];
+            nreq.outputs[0] = pod[0]; nreq.outputs[1] = pod[1];
+            int nfds_arr[4] = { p_in[0], p_in[1], p_out[0], p_out[1] };
+            int rc8a = npu_handle_infer_multi_Locked(&nst, &nreq, nfds_arr, 4u, &pir);
+            CHECK(rc8a == -ENODEV, "TEST 8a: expected -ENODEV for backend_hw=0, got %d", rc8a);
+            CHECK(pir.backend_hw == 0u && pir.out_bytes_written == 0u &&
+                  pir.zerocopy_mapped == 0u && pir.inputs_bound == 0u && pir.outputs_bound == 0u,
+                  "TEST 8a: non-zero infer resp on failure");
+            CHECK(verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+                  verify_memfd_sentinel(p_out[1], 4096u, 0x96u),
+                  "TEST 8a: output sentinel mutated!");
+        }
+
+        /* Load a real HW-backed model for 8b..8d */
+        CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0 &&
+              lr.backend_hw == 1u, "TEST 8: load HW model");
+
+        /* 8b-1. Partial DMA-BUF mem_map failure on 2nd input -> exact -ENOMEM + reverse unmap */
+        atomic_store(&g_hw.umd_total_maps, 0);
+        atomic_store(&g_hw.mem_map_fail_after, 1);
+        atomic_store(&g_hw.mem_map_fail_rc, -ENOMEM);
+        int rc8b1 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                        p_in, pid, 2u, p_out, pod, 2u,
+                                                        DIJUN_NPU_PERF_HIGH, 0u, &pir);
+        atomic_store(&g_hw.mem_map_fail_after, -1);
+        atomic_store(&g_hw.mem_map_fail_rc, 0);
+        CHECK(rc8b1 == -ENOMEM, "TEST 8b1: expected -ENOMEM, got %d", rc8b1);
+        CHECK(pir.backend_hw == 0u && pir.out_bytes_written == 0u, "TEST 8b1: resp must be zeroed");
+        CHECK(atomic_load(&g_hw.umd_active_mems) == 0, "TEST 8b1: reverse unmap leak");
+        CHECK(verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+              verify_memfd_sentinel(p_out[1], 4096u, 0x96u), "TEST 8b1: sentinel mutated");
+
+        /* 8b-2. Partial DMA-BUF mem_map failure on 2nd output -> exact -EACCES + reverse unmap */
+        atomic_store(&g_hw.umd_total_maps, 0);
+        atomic_store(&g_hw.mem_map_fail_after, 3);
+        atomic_store(&g_hw.mem_map_fail_rc, -EACCES);
+        int rc8b2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                        p_in, pid, 2u, p_out, pod, 2u,
+                                                        DIJUN_NPU_PERF_HIGH, 0u, &pir);
+        atomic_store(&g_hw.mem_map_fail_after, -1);
+        atomic_store(&g_hw.mem_map_fail_rc, 0);
+        CHECK(rc8b2 == -EACCES, "TEST 8b2: expected -EACCES, got %d", rc8b2);
+        CHECK(pir.backend_hw == 0u && pir.out_bytes_written == 0u, "TEST 8b2: resp must be zeroed");
+        CHECK(atomic_load(&g_hw.umd_active_mems) == 0, "TEST 8b2: reverse unmap leak");
+        CHECK(verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+              verify_memfd_sentinel(p_out[1], 4096u, 0x96u), "TEST 8b2: sentinel mutated");
+
+        /* 8c. stream_launch failure (-EBUSY & positive status 1) -> exact err, no cache_start, sentinel intact */
+        atomic_store(&g_hw.umd_cache_start_calls, 0);
+        atomic_store(&g_hw.stream_launch_fail_rc, -EBUSY);
+        int rc8c1 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                        p_in, pid, 2u, p_out, pod, 2u,
+                                                        DIJUN_NPU_PERF_MAX, 0u, &pir);
+        CHECK(rc8c1 == -EBUSY && pir.backend_hw == 0u && pir.out_bytes_written == 0u,
+              "TEST 8c1: expected -EBUSY, got %d", rc8c1);
+        CHECK(atomic_load(&g_hw.umd_cache_start_calls) == 0 && atomic_load(&g_hw.umd_active_mems) == 0,
+              "TEST 8c1: cache_start or mem leak on launch failure");
+        CHECK(verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+              verify_memfd_sentinel(p_out[1], 4096u, 0x96u), "TEST 8c1: sentinel mutated");
+
+        atomic_store(&g_hw.stream_launch_fail_rc, 1);
+        int rc8c2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                        p_in, pid, 2u, p_out, pod, 2u,
+                                                        DIJUN_NPU_PERF_MAX, 0u, &pir);
+        atomic_store(&g_hw.stream_launch_fail_rc, 0);
+        CHECK(rc8c2 == -EIO && pir.backend_hw == 0u && pir.out_bytes_written == 0u,
+              "TEST 8c2: positive launch status must map to -EIO, got %d", rc8c2);
+        CHECK(verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+              verify_memfd_sentinel(p_out[1], 4096u, 0x96u), "TEST 8c2: sentinel mutated");
+
+        /* 8d. Post-submit stream_sync failure (-ETIMEDOUT & positive status 1):
+         *     real hardware DMA already wrote to output memfds; bridge MUST fail closed
+         *     (zeroed resp, no cache_start, no CPU synthetic fallback) AND destroy/isolate
+         *     the timed-out stream so the next request creates a brand-new stream. */
+        {
+            int sd_before = atomic_load(&g_hw.umd_stream_destroy_calls);
+            atomic_store(&g_hw.umd_cache_start_calls, 0);
+            atomic_store(&g_hw.umd_timedout_stream_id, 0u);
+            atomic_store(&g_hw.umd_reused_timedout_stream_hits, 0);
+            atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_PARTIAL_LATE_ON_TIMEOUT);
+            atomic_store(&g_hw.stream_sync_fail_rc, -ETIMEDOUT);
+            int rc8d1 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            p_in, pid, 2u, p_out, pod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &pir);
+            CHECK(rc8d1 == -ETIMEDOUT && pir.backend_hw == 0u && pir.out_bytes_written == 0u &&
+                  pir.zerocopy_mapped == 0u && pir.out_tensor_bytes[0] == 0u &&
+                  pir.out_tensor_bytes[1] == 0u,
+                  "TEST 8d1: expected -ETIMEDOUT with zeroed resp, got %d", rc8d1);
+            CHECK(atomic_load(&g_hw.umd_cache_start_calls) == 0 && atomic_load(&g_hw.umd_active_mems) == 0,
+                  "TEST 8d1: cache_start or mem leak on sync failure");
+            CHECK(atomic_load(&g_hw.umd_stream_destroy_calls) == sd_before + 1 &&
+                  atomic_load(&g_hw.umd_timedout_stream_id) != 0u &&
+                  atomic_load(&g_hw.umd_last_destroyed_stream_id) == atomic_load(&g_hw.umd_timedout_stream_id),
+                  "TEST 8d1: timed-out stream was NOT destroyed/isolated!");
+            /* Prove real memfd received partial + late DMA bytes (not a no-op mock), and NOT synthetic CPU data */
+            CHECK(!verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+                  !verify_memfd_sentinel(p_out[1], 4096u, 0x96u),
+                  "TEST 8d1: mock hardware DMA did not write real output memfds!");
+            CHECK(verify_memfd_hw_pattern(p_out[0], 0u, 64u, 0x33u, 0u) &&
+                  verify_memfd_range_const(p_out[0], 64u, 64u, 0xC3u) &&
+                  verify_memfd_hw_pattern(p_out[1], 0u, 64u, 0x33u, 1u) &&
+                  verify_memfd_range_const(p_out[1], 64u, 64u, 0x96u),
+                  "TEST 8d1: real memfd partial/late DMA pattern mismatch!");
+
+            /* Re-arm fresh sentinels for 8d2 and verify timed-out stream is NEVER reused */
+            uint8_t s0[128], s1[128];
+            memset(s0, 0xC3u, sizeof(s0));
+            memset(s1, 0x96u, sizeof(s1));
+            CHECK(pwrite(p_out[0], s0, sizeof(s0), 0) == (ssize_t)sizeof(s0) &&
+                  pwrite(p_out[1], s1, sizeof(s1), 0) == (ssize_t)sizeof(s1),
+                  "TEST 8d2: reset sentinels");
+            atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_FULL);
+            atomic_store(&g_hw.stream_sync_fail_rc, 1);
+            int rc8d2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            p_in, pid, 2u, p_out, pod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &pir);
+            atomic_store(&g_hw.stream_sync_fail_rc, 0);
+            CHECK(rc8d2 == -EIO && pir.backend_hw == 0u && pir.out_bytes_written == 0u &&
+                  pir.zerocopy_mapped == 0u,
+                  "TEST 8d2: positive sync status must map to -EIO, got %d", rc8d2);
+            CHECK(atomic_load(&g_hw.umd_reused_timedout_stream_hits) == 0 &&
+                  atomic_load(&g_hw.umd_stream_destroy_calls) == sd_before + 2,
+                  "TEST 8d2: reused timed-out stream or failed to isolate faulted sync stream!");
+            /* Restore sentinels for 8e pre-submit test */
+            CHECK(pwrite(p_out[0], s0, sizeof(s0), 0) == (ssize_t)sizeof(s0) &&
+                  pwrite(p_out[1], s1, sizeof(s1), 0) == (ssize_t)sizeof(s1),
+                  "TEST 8d2: restore sentinels");
+        }
+
+        CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 8d: unload");
+
+        /* 8e. UMD unavailable (mem_map/mem_unmap NULL) direct check -> -ENOSYS, sentinel intact */
+        {
+            struct dijun_npu_state ust;
+            memset(&ust, 0, sizeof(ust));
+            ust.hpc_fd = -1;
+            ust.freq_qos_fd = -1;
+            ust.slots[0].in_use = 1;
+            ust.slots[0].handle = 1u;
+            ust.slots[0].input_count = 2u;
+            ust.slots[0].output_count = 2u;
+            ust.slots[0].backend_hw = 0u;
+            struct dijun_npu_infer_v2_req ureq;
+            memset(&ureq, 0, sizeof(ureq));
+            ureq.model_handle = 1u;
+            ureq.num_inputs = 2u;
+            ureq.num_outputs = 2u;
+            ureq.inputs[0] = pid[0]; ureq.inputs[1] = pid[1];
+            ureq.outputs[0] = pod[0]; ureq.outputs[1] = pod[1];
+            int ufds[4] = { p_in[0], p_in[1], p_out[0], p_out[1] };
+            struct dijun_npu_infer_v2_resp uresp;
+            int urc = npu_handle_infer_multi_Locked(&ust, &ureq, ufds, 4u, &uresp);
+            CHECK(urc == -ENOSYS && uresp.backend_hw == 0u && uresp.out_bytes_written == 0u,
+                  "TEST 8e: expected -ENOSYS when UMD symbols absent, got %d", urc);
+            CHECK(verify_memfd_sentinel(p_out[0], 4096u, 0xC3u) &&
+                  verify_memfd_sentinel(p_out[1], 4096u, 0x96u), "TEST 8e: sentinel mutated");
+        }
+
+        /* 8f. IPC abrupt disconnect cleanup: client loads 2 models and drops without unload */
+        {
+            dijun_npu_client_t *leaker = NULL;
+            CHECK(dijun_npu_client_open(sock_path, &leaker) == 0 && leaker != NULL,
+                  "TEST 8f: leaker open");
+            struct dijun_npu_load_resp l1, l2;
+            int nd_before = atomic_load(&g_hw.umd_net_destroy_calls);
+            int td_before = atomic_load(&g_hw.umd_task_destroy_calls);
+            CHECK(dijun_npu_client_load_nbg(leaker, "models/aiawb/aiawb_lum.nb", -1, 0u, &l1) == 0 &&
+                  dijun_npu_client_load_nbg(leaker, "models/aiawb/aiawb_lum.nb", -1, 0u, &l2) == 0,
+                  "TEST 8f: leaker load 2 models");
+            CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 1, "TEST 8f: hpc open during leak test");
+            /* Abrupt close WITHOUT calling unload */
+            dijun_npu_client_close(leaker);
+            for (int w = 0; w < 50 && atomic_load(&g_hw.hpc_cdev_open_cnt) != 0; w++) {
+                npu_sleep_us(10000u);
+            }
+            struct dijun_npu_probe_resp pr_clean;
+            CHECK(dijun_npu_client_probe(cli, 0u, &pr_clean) == 0, "TEST 8f: probe after disconnect");
+            CHECK(pr_clean.active_models == 0u,
+                  "TEST 8f: abrupt disconnect leaked %u active model slots!", pr_clean.active_models);
+            CHECK(atomic_load(&g_hw.umd_net_destroy_calls) >= nd_before + 2 &&
+                  atomic_load(&g_hw.umd_task_destroy_calls) >= td_before + 2,
+                  "TEST 8f: disconnect did not destroy UMD net/task (net=%d task=%d)",
+                  atomic_load(&g_hw.umd_net_destroy_calls) - nd_before,
+                  atomic_load(&g_hw.umd_task_destroy_calls) - td_before);
+            CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 0,
+                  "TEST 8f: disconnect leaked /dev/hpc-cdev wakelock (cnt=%d)",
+                  atomic_load(&g_hw.hpc_cdev_open_cnt));
+        }
+
+        close(p_in[0]); close(p_in[1]); close(p_out[0]); close(p_out[1]);
+        dijun_npu_client_close(cli);
+        dijun_npu_bridge_request_stop();
+        pthread_join(srv_th, NULL);
+        close(lfd);
+        dijun_npu_bridge_shutdown();
+        CHECK(count_open_fds() == fd_t8, "TEST 8: fd leak");
+        fprintf(stdout, "[PASS] TEST 8: ALL-P0-15 production fail-closed (UMD/backend_hw=0/mem_map/launch/sync) + 100%% output sentinel guard + IPC disconnect cleanup\n");
+    }
+
+    /* ========================================================================
+     * TEST 9 (ALL-P0-16): Complete 8-Stage Hardware Execution State Machine +
+     *         Full Required Symbol Contract + Tensor Count Mismatch +
+     *         All-8-Stage Per-Stage Fault Injection + Anti-dev_sync Bypass
+     * ======================================================================== */
+    {
+        int fd_t9 = count_open_fds();
+
+        /* 9A. Missing ANY ONE of 17 WRAPPER_C or CPP task_create required symbols => ready==0 */
+        for (int omit = 0; omit < 18; omit++) {
+            mock_hw_reset();
+            struct dijun_npu_hw_ops sops;
+            uint32_t abi = (omit == 17) ? DIJUN_NPU_ABI_CPP_FALLBACK : DIJUN_NPU_ABI_WRAPPER_C;
+            fill_mock_ops(&sops, npu_etc_root, proc_mods, abi, UINT32_MAX);
+            sops.dev_sync = mock_umd_dev_sync; /* dev_sync present MUST NOT bypass missing symbol */
+            switch (omit) {
+            case 0:  sops.dev_get = NULL; break;
+            case 1:  sops.dev_release = NULL; break;
+            case 2:  sops.mem_map = NULL; break;
+            case 3:  sops.mem_unmap = NULL; break;
+            case 4:  sops.net_create = NULL; break;
+            case 5:  sops.net_destroy = NULL; break;
+            case 6:  sops.net_get_in_cnt = NULL; break;
+            case 7:  sops.net_get_out_cnt = NULL; break;
+            case 8:  sops.net_set_input = NULL; break;
+            case 9:  sops.net_set_output = NULL; break;
+            case 10: sops.net_prepare = NULL; break;
+            case 11: sops.c_task_create = NULL; break;
+            case 12: sops.task_destroy = NULL; break;
+            case 13: sops.stream_create = NULL; break;
+            case 14: sops.stream_destroy = NULL; break;
+            case 15: sops.stream_launch = NULL; break;
+            case 16: sops.stream_sync = NULL; break;
+            case 17: sops.task_create = NULL; break;
+            }
+            struct dijun_npu_state sym_st;
+            memset(&sym_st, 0, sizeof(sym_st));
+            sym_st.hpc_fd = -1;
+            sym_st.freq_qos_fd = -1;
+            sym_st.ops = sops;
+            sym_st.using_custom_ops = 1;
+            int rdy = npu_bind_default_dl_Locked(&sym_st);
+            CHECK(rdy == 0 && sym_st.umd_abi_mode == DIJUN_NPU_ABI_NONE,
+                  "TEST 9A omit=%d: incomplete UMD ops MUST NOT report ready=1 (rdy=%d abi=%u)",
+                  omit, rdy, sym_st.umd_abi_mode);
+
+            struct dijun_npu_probe_resp spr;
+            npu_probe_Locked(&sym_st, 1, &spr);
+            CHECK(spr.runtime_dl_ready == 0u && spr.aiawb_gate_allow == 0u &&
+                  (spr.stage_bitmap & DIJUN_NPU_STAGE_UMD_DL) == 0u,
+                  "TEST 9A omit=%d: probe must fail Stage 3 UMD check", omit);
+
+            struct dijun_npu_load_req slreq;
+            memset(&slreq, 0, sizeof(slreq));
+            snprintf(slreq.model_rel_path, sizeof(slreq.model_rel_path),
+                     "models/aiawb/aiawb_lum.nb");
+            struct dijun_npu_load_resp slresp;
+            int slrc = npu_handle_load_model_Locked(&sym_st, &slreq, NULL, 0u, &slresp);
+            CHECK(slrc == -ENOSYS && slresp.backend_hw == 0u && slresp.model_handle == 0u,
+                  "TEST 9A omit=%d: load_model must return -ENOSYS, got %d", omit, slrc);
+            CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 0,
+                  "TEST 9A omit=%d: leaked hpc_fd", omit);
+        }
+
+        /* 9B..9E: IPC-driven + direct 8-stage fault injection matrix */
+        mock_hw_reset();
+        struct dijun_npu_hw_ops s8_ops;
+        fill_mock_ops(&s8_ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+        s8_ops.dev_sync = mock_umd_dev_sync; /* dev_sync trap active across all tests */
+        dijun_npu_bridge_set_hw_ops(&s8_ops);
+
+        lfd = dijun_npu_bridge_create_listener(sock_path);
+        CHECK(lfd >= 0, "TEST 9: create listener");
+        CHECK(pthread_create(&srv_th, NULL, bridge_thread_fn, (void *)(intptr_t)lfd) == 0,
+              "TEST 9: spawn bridge");
+        npu_sleep_us(120000u);
+        CHECK(dijun_npu_client_open(sock_path, &cli) == 0 && cli != NULL, "TEST 9: client open");
+
+        /* 9B-1. Invalid model tensor counts from UMD (0 or >8) rejected cleanly with net_destroy */
+        static const uint32_t bad_contracts[4][2] = {
+            { 0u, 2u }, { 2u, 0u }, { 9u, 2u }, { 2u, 9u }
+        };
+        for (int b = 0; b < 4; b++) {
+            int nd0 = atomic_load(&g_hw.umd_net_destroy_calls);
+            atomic_store(&g_hw.mock_net_in_cnt, bad_contracts[b][0]);
+            atomic_store(&g_hw.mock_net_out_cnt, bad_contracts[b][1]);
+            struct dijun_npu_load_resp blr;
+            int brc = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &blr);
+            CHECK(brc == -EINVAL && blr.backend_hw == 0u && blr.model_handle == 0u,
+                  "TEST 9B-1[%d]: expected -EINVAL, got %d", b, brc);
+            CHECK(atomic_load(&g_hw.umd_net_destroy_calls) == nd0 + 1,
+                  "TEST 9B-1[%d]: invalid contract leaked umd_net", b);
+            CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 0,
+                  "TEST 9B-1[%d]: invalid contract leaked hpc_fd", b);
+        }
+
+        /* 9B-2. Tensor count mismatch between request and loaded 3in/2out model */
+        int m_in[4], m_out[3];
+        struct dijun_npu_tensor_desc mid[4], mod[3];
+        for (int i = 0; i < 4; i++) {
+            m_in[i] = create_memfd_test(4096u, (uint8_t)(0x11u + i));
+            CHECK(m_in[i] >= 0, "TEST 9: in memfd");
+            mid[i].offset = 0u; mid[i].bytes = 256u;
+        }
+        for (int j = 0; j < 3; j++) {
+            m_out[j] = create_memfd_test(4096u, (uint8_t)(0xE0u + j));
+            CHECK(m_out[j] >= 0, "TEST 9: out memfd");
+            mod[j].offset = 0u; mod[j].bytes = 128u;
+        }
+        atomic_store(&g_hw.mock_net_in_cnt, 3u);
+        atomic_store(&g_hw.mock_net_out_cnt, 2u);
+        CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0 &&
+              lr.backend_hw == 1u && lr.input_count == 3u && lr.output_count == 2u,
+              "TEST 9B-2: load 3in/2out");
+
+        static const uint32_t bad_req_counts[4][2] = {
+            { 2u, 2u }, { 4u, 2u }, { 3u, 1u }, { 3u, 3u }
+        };
+        for (int c = 0; c < 4; c++) {
+            struct dijun_npu_infer_v2_resp mir;
+            int mrc = dijun_npu_client_infer_multi_dmabuf(
+                cli, lr.model_handle, m_in, mid, bad_req_counts[c][0],
+                m_out, mod, bad_req_counts[c][1], DIJUN_NPU_PERF_HIGH, 0u, &mir);
+            CHECK(mrc == -EINVAL && mir.backend_hw == 0u && mir.out_bytes_written == 0u,
+                  "TEST 9B-2[%d]: mismatch (%u,%u) vs (3,2) must return -EINVAL, got %d",
+                  c, bad_req_counts[c][0], bad_req_counts[c][1], mrc);
+            CHECK(verify_memfd_sentinel(m_out[0], 4096u, 0xE0u) &&
+                  verify_memfd_sentinel(m_out[1], 4096u, 0xE1u) &&
+                  verify_memfd_sentinel(m_out[2], 4096u, 0xE2u),
+                  "TEST 9B-2[%d]: sentinel mutated on mismatch!", c);
+        }
+        /* Matching 3in/2out succeeds with full 8-stage execution and real memfd DMA write */
+        {
+            struct dijun_npu_infer_v2_resp ok_ir;
+            mock_reset_map_unmap_logs();
+            CHECK(dijun_npu_client_infer_multi_dmabuf(
+                      cli, lr.model_handle, m_in, mid, 3u, m_out, mod, 2u,
+                      DIJUN_NPU_PERF_MAX, 0u, &ok_ir) == 0,
+                  "TEST 9B-2: matching 3in/2out infer failed");
+            CHECK(ok_ir.backend_hw == 1u && ok_ir.inputs_bound == 3u &&
+                  ok_ir.outputs_bound == 2u && ok_ir.out_bytes_written == 256u &&
+                  mock_verify_exact_reverse_unmap(5u),
+                  "TEST 9B-2: matching infer resp or reverse unmap mismatch");
+            CHECK(verify_memfd_hw_pattern(m_out[0], 0u, 128u, 0x11u, 0u) &&
+                  verify_memfd_hw_pattern(m_out[1], 0u, 128u, 0x11u, 1u),
+                  "TEST 9B-2: real memfd DMA outputs mismatch");
+            /* Restore clean sentinels in m_out[0..1] before 9C pre-submit fault injection */
+            uint8_t s0[128], s1[128];
+            memset(s0, 0xE0u, sizeof(s0));
+            memset(s1, 0xE1u, sizeof(s1));
+            CHECK(pwrite(m_out[0], s0, sizeof(s0), 0) == (ssize_t)sizeof(s0) &&
+                  pwrite(m_out[1], s1, sizeof(s1), 0) == (ssize_t)sizeof(s1),
+                  "TEST 9B-2: restore sentinels");
+        }
+        CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 9B-2: unload");
+        CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 0, "TEST 9B-2: idle hpc release");
+
+        /* 9C. Fault injection at EACH of the 8 stages (Stages 1..8) */
+        atomic_store(&g_hw.mock_net_in_cnt, 2u);
+        atomic_store(&g_hw.mock_net_out_cnt, 2u);
+
+        /* Stage 1 (net_create) fault injection: -ENOMEM & positive status 5 */
+        {
+            int tc0 = atomic_load(&g_hw.umd_c_task_create_calls);
+            int sc0 = atomic_load(&g_hw.umd_stream_create_calls);
+            atomic_store(&g_hw.net_create_fail_rc, -ENOMEM);
+            int rc1a = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+            CHECK(rc1a == -ENOMEM && lr.backend_hw == 0u && lr.model_handle == 0u,
+                  "TEST 9C-S1a: expected -ENOMEM, got %d", rc1a);
+            atomic_store(&g_hw.net_create_fail_rc, 5);
+            int rc1b = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+            atomic_store(&g_hw.net_create_fail_rc, 0);
+            CHECK(rc1b == -EIO && lr.backend_hw == 0u && lr.model_handle == 0u,
+                  "TEST 9C-S1b: expected -EIO, got %d", rc1b);
+            CHECK(atomic_load(&g_hw.umd_c_task_create_calls) == tc0 &&
+                  atomic_load(&g_hw.umd_stream_create_calls) == sc0 &&
+                  atomic_load(&g_hw.hpc_cdev_open_cnt) == 0 &&
+                  atomic_load(&g_r2->dev_get_calls) == atomic_load(&g_r2->dev_release_calls),
+                  "TEST 9C-S1: downstream called or resource leaked");
+        }
+
+        /* Stage 2 (c_task_create) fault injection: -EAGAIN & positive status 1 */
+        {
+            int nd0 = atomic_load(&g_hw.umd_net_destroy_calls);
+            int sc0 = atomic_load(&g_hw.umd_stream_create_calls);
+            atomic_store(&g_hw.c_task_create_fail_rc, -EAGAIN);
+            int rc2a = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+            CHECK(rc2a == -EAGAIN && lr.backend_hw == 0u && lr.model_handle == 0u,
+                  "TEST 9C-S2a: expected -EAGAIN, got %d", rc2a);
+            atomic_store(&g_hw.c_task_create_fail_rc, 1);
+            int rc2b = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+            atomic_store(&g_hw.c_task_create_fail_rc, 0);
+            CHECK(rc2b == -EIO && lr.backend_hw == 0u && lr.model_handle == 0u,
+                  "TEST 9C-S2b: expected -EIO, got %d", rc2b);
+            CHECK(atomic_load(&g_hw.umd_net_destroy_calls) == nd0 + 2 &&
+                  atomic_load(&g_hw.umd_stream_create_calls) == sc0 &&
+                  atomic_load(&g_hw.hpc_cdev_open_cnt) == 0 &&
+                  atomic_load(&g_r2->dev_get_calls) == atomic_load(&g_r2->dev_release_calls),
+                  "TEST 9C-S2: net_destroy reverse cleanup or stream/dev guard failed");
+        }
+
+        /* Stage 3 (stream_create) fault injection in LOAD_MODEL: -EBUSY & positive status 1 */
+        {
+            int td0 = atomic_load(&g_hw.umd_task_destroy_calls);
+            int nd0 = atomic_load(&g_hw.umd_net_destroy_calls);
+            atomic_store(&g_hw.stream_create_fail_rc, -EBUSY);
+            int rc3a = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+            CHECK(rc3a == -EBUSY && lr.backend_hw == 0u && lr.model_handle == 0u,
+                  "TEST 9C-S3a: expected -EBUSY, got %d", rc3a);
+            atomic_store(&g_hw.stream_create_fail_rc, 1);
+            int rc3b = dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr);
+            atomic_store(&g_hw.stream_create_fail_rc, 0);
+            CHECK(rc3b == -EIO && lr.backend_hw == 0u && lr.model_handle == 0u,
+                  "TEST 9C-S3b: expected -EIO, got %d", rc3b);
+            CHECK(atomic_load(&g_hw.umd_task_destroy_calls) == td0 + 2 &&
+                  atomic_load(&g_hw.umd_net_destroy_calls) == nd0 + 2 &&
+                  atomic_load(&g_hw.hpc_cdev_open_cnt) == 0 &&
+                  atomic_load(&g_r2->dev_get_calls) == atomic_load(&g_r2->dev_release_calls),
+                  "TEST 9C-S3: task/net/dev reverse cleanup failed");
+        }
+
+        /* Load clean 2in/2out model for Stages 4..8 fault injection & Stage 9E trace */
+        atomic_store(&g_hw.trace_len, 0);
+        CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0 &&
+              lr.backend_hw == 1u, "TEST 9C: load clean 2in/2out");
+
+        /* Stage 4 (mem_map) fault injection */
+        {
+            struct dijun_npu_infer_v2_resp r4;
+            int si0 = atomic_load(&g_hw.umd_set_input_calls);
+            int np0 = atomic_load(&g_hw.umd_net_prepare_calls);
+            int lc0 = atomic_load(&g_hw.umd_launch_calls);
+            int sy0 = atomic_load(&g_hw.umd_sync_calls);
+            atomic_store(&g_hw.umd_total_maps, 0);
+            atomic_store(&g_hw.mem_map_fail_after, 2); /* fails on out[0] after 2 inputs mapped */
+            atomic_store(&g_hw.mem_map_fail_rc, -ENOMEM);
+            int rc4 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                          m_in, mid, 2u, m_out, mod, 2u,
+                                                          DIJUN_NPU_PERF_MAX, 0u, &r4);
+            atomic_store(&g_hw.mem_map_fail_after, -1);
+            atomic_store(&g_hw.mem_map_fail_rc, 0);
+            CHECK(rc4 == -ENOMEM && r4.backend_hw == 0u && r4.out_bytes_written == 0u,
+                  "TEST 9C-S4: expected -ENOMEM, got %d", rc4);
+            CHECK(atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_set_input_calls) == si0 &&
+                  atomic_load(&g_hw.umd_net_prepare_calls) == np0 &&
+                  atomic_load(&g_hw.umd_launch_calls) == lc0 &&
+                  atomic_load(&g_hw.umd_sync_calls) == sy0,
+                  "TEST 9C-S4: downstream stage ran or mem leaked");
+            CHECK(verify_memfd_sentinel(m_out[0], 4096u, 0xE0u) &&
+                  verify_memfd_sentinel(m_out[1], 4096u, 0xE1u),
+                  "TEST 9C-S4: sentinel mutated");
+        }
+
+        /* Stage 5 (net_set_input, net_set_output, cache_end) fault injection */
+        {
+            struct dijun_npu_infer_v2_resp r5;
+            int np0 = atomic_load(&g_hw.umd_net_prepare_calls);
+            int lc0 = atomic_load(&g_hw.umd_launch_calls);
+            int sy0 = atomic_load(&g_hw.umd_sync_calls);
+
+            atomic_store(&g_hw.net_set_in_fail_idx, 1);
+            atomic_store(&g_hw.net_set_in_fail_rc, -EINVAL);
+            int rc5a = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r5);
+            CHECK(rc5a == -EINVAL && r5.backend_hw == 0u && r5.out_bytes_written == 0u,
+                  "TEST 9C-S5a: set_input fail expected -EINVAL, got %d", rc5a);
+            atomic_store(&g_hw.net_set_in_fail_idx, 0);
+            atomic_store(&g_hw.net_set_in_fail_rc, 1);
+            int rc5a2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            m_in, mid, 2u, m_out, mod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &r5);
+            atomic_store(&g_hw.net_set_in_fail_idx, -1);
+            atomic_store(&g_hw.net_set_in_fail_rc, 0);
+            CHECK(rc5a2 == -EIO && r5.backend_hw == 0u && r5.out_bytes_written == 0u,
+                  "TEST 9C-S5a2: positive set_input fail expected -EIO, got %d", rc5a2);
+
+            atomic_store(&g_hw.net_set_out_fail_idx, 1);
+            atomic_store(&g_hw.net_set_out_fail_rc, -EFAULT);
+            int rc5b = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r5);
+            CHECK(rc5b == -EFAULT && r5.backend_hw == 0u && r5.out_bytes_written == 0u,
+                  "TEST 9C-S5b: set_output fail expected -EFAULT, got %d", rc5b);
+            atomic_store(&g_hw.net_set_out_fail_idx, 0);
+            atomic_store(&g_hw.net_set_out_fail_rc, 1);
+            int rc5b2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            m_in, mid, 2u, m_out, mod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &r5);
+            atomic_store(&g_hw.net_set_out_fail_idx, -1);
+            atomic_store(&g_hw.net_set_out_fail_rc, 0);
+            CHECK(rc5b2 == -EIO && r5.backend_hw == 0u && r5.out_bytes_written == 0u,
+                  "TEST 9C-S5b2: positive set_output fail expected -EIO, got %d", rc5b2);
+
+            atomic_store(&g_hw.cache_end_fail_rc, -EREMOTEIO);
+            int rc5c = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r5);
+            CHECK(rc5c == -EREMOTEIO && r5.backend_hw == 0u && r5.out_bytes_written == 0u,
+                  "TEST 9C-S5c: cache_end fail expected -EREMOTEIO, got %d", rc5c);
+            atomic_store(&g_hw.cache_end_fail_rc, 1);
+            int rc5c2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            m_in, mid, 2u, m_out, mod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &r5);
+            atomic_store(&g_hw.cache_end_fail_rc, 0);
+            CHECK(rc5c2 == -EIO && r5.backend_hw == 0u && r5.out_bytes_written == 0u,
+                  "TEST 9C-S5c2: positive cache_end fail expected -EIO, got %d", rc5c2);
+
+            CHECK(atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_net_prepare_calls) == np0 &&
+                  atomic_load(&g_hw.umd_launch_calls) == lc0 &&
+                  atomic_load(&g_hw.umd_sync_calls) == sy0,
+                  "TEST 9C-S5: downstream stage ran or mem leaked");
+            CHECK(verify_memfd_sentinel(m_out[0], 4096u, 0xE0u) &&
+                  verify_memfd_sentinel(m_out[1], 4096u, 0xE1u),
+                  "TEST 9C-S5: sentinel mutated");
+        }
+
+        /* Stage 6 (net_prepare) fault injection: -ENOEXEC & positive status 1 */
+        {
+            struct dijun_npu_infer_v2_resp r6;
+            int lc0 = atomic_load(&g_hw.umd_launch_calls);
+            int sy0 = atomic_load(&g_hw.umd_sync_calls);
+
+            atomic_store(&g_hw.net_prepare_fail_rc, -ENOEXEC);
+            int rc6a = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r6);
+            CHECK(rc6a == -ENOEXEC && r6.backend_hw == 0u && r6.out_bytes_written == 0u,
+                  "TEST 9C-S6a: net_prepare fail expected -ENOEXEC, got %d", rc6a);
+
+            atomic_store(&g_hw.net_prepare_fail_rc, 1);
+            int rc6b = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r6);
+            atomic_store(&g_hw.net_prepare_fail_rc, 0);
+            CHECK(rc6b == -EIO && r6.backend_hw == 0u && r6.out_bytes_written == 0u,
+                  "TEST 9C-S6b: positive net_prepare fail expected -EIO, got %d", rc6b);
+
+            CHECK(atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_launch_calls) == lc0 &&
+                  atomic_load(&g_hw.umd_sync_calls) == sy0,
+                  "TEST 9C-S6: launch/sync ran or mem leaked");
+            CHECK(verify_memfd_sentinel(m_out[0], 4096u, 0xE0u) &&
+                  verify_memfd_sentinel(m_out[1], 4096u, 0xE1u),
+                  "TEST 9C-S6: sentinel mutated");
+        }
+
+        /* Stage 7 (stream_launch) fault injection: -EBUSY & positive 1 */
+        {
+            struct dijun_npu_infer_v2_resp r7;
+            int sy0 = atomic_load(&g_hw.umd_sync_calls);
+            int cs0 = atomic_load(&g_hw.umd_cache_start_calls);
+
+            atomic_store(&g_hw.stream_launch_fail_rc, -EBUSY);
+            int rc7a = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r7);
+            CHECK(rc7a == -EBUSY && r7.backend_hw == 0u && r7.out_bytes_written == 0u,
+                  "TEST 9C-S7a: stream_launch fail expected -EBUSY, got %d", rc7a);
+
+            atomic_store(&g_hw.stream_launch_fail_rc, 1);
+            int rc7b = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                           m_in, mid, 2u, m_out, mod, 2u,
+                                                           DIJUN_NPU_PERF_MAX, 0u, &r7);
+            atomic_store(&g_hw.stream_launch_fail_rc, 0);
+            CHECK(rc7b == -EIO && r7.backend_hw == 0u && r7.out_bytes_written == 0u,
+                  "TEST 9C-S7b: positive stream_launch fail expected -EIO, got %d", rc7b);
+
+            CHECK(atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_sync_calls) == sy0 &&
+                  atomic_load(&g_hw.umd_cache_start_calls) == cs0 &&
+                  atomic_load(&g_hw.umd_dev_sync_calls) == 0,
+                  "TEST 9C-S7: sync/cache_start/dev_sync ran or mem leaked");
+            CHECK(verify_memfd_sentinel(m_out[0], 4096u, 0xE0u) &&
+                  verify_memfd_sentinel(m_out[1], 4096u, 0xE1u),
+                  "TEST 9C-S7: sentinel mutated");
+        }
+
+        /* Stage 8 (stream_sync + cache_start) post-submit fault injection with real memfd DMA */
+        {
+            struct dijun_npu_infer_v2_resp r8;
+            int cs0 = atomic_load(&g_hw.umd_cache_start_calls);
+            int sd0 = atomic_load(&g_hw.umd_stream_destroy_calls);
+
+            atomic_store(&g_hw.stream_sync_fail_rc, -ETIMEDOUT);
+            int rc8s1 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            m_in, mid, 2u, m_out, mod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &r8);
+            atomic_store(&g_hw.stream_sync_fail_rc, 0);
+            CHECK(rc8s1 == -ETIMEDOUT && r8.backend_hw == 0u && r8.out_bytes_written == 0u &&
+                  r8.zerocopy_mapped == 0u,
+                  "TEST 9C-S8a: stream_sync fail expected -ETIMEDOUT, got %d", rc8s1);
+            CHECK(atomic_load(&g_hw.umd_cache_start_calls) == cs0 &&
+                  atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_stream_destroy_calls) == sd0 + 1,
+                  "TEST 9C-S8a: cache_start ran, mem leaked, or timed-out stream not isolated");
+
+            atomic_store(&g_hw.cache_start_fail_rc, -EIO);
+            int rc8s2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            m_in, mid, 2u, m_out, mod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &r8);
+            CHECK(rc8s2 == -EIO && r8.backend_hw == 0u && r8.out_bytes_written == 0u &&
+                  r8.zerocopy_mapped == 0u,
+                  "TEST 9C-S8b: cache_start fail expected -EIO, got %d", rc8s2);
+            atomic_store(&g_hw.cache_start_fail_rc, 1);
+            int rc8s3 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            m_in, mid, 2u, m_out, mod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &r8);
+            atomic_store(&g_hw.cache_start_fail_rc, 0);
+            CHECK(rc8s3 == -EIO && r8.backend_hw == 0u && r8.out_bytes_written == 0u &&
+                  r8.zerocopy_mapped == 0u,
+                  "TEST 9C-S8c: positive cache_start fail expected -EIO, got %d", rc8s3);
+            CHECK(atomic_load(&g_hw.umd_active_mems) == 0, "TEST 9C-S8: mem leak");
+            /* Restore m_out sentinels before 9E / 9D pre-submit tests */
+            uint8_t rs0[128], rs1[128];
+            memset(rs0, 0xE0u, sizeof(rs0));
+            memset(rs1, 0xE1u, sizeof(rs1));
+            CHECK(pwrite(m_out[0], rs0, sizeof(rs0), 0) == (ssize_t)sizeof(rs0) &&
+                  pwrite(m_out[1], rs1, sizeof(rs1), 0) == (ssize_t)sizeof(rs1),
+                  "TEST 9C-S8: restore sentinels");
+        }
+
+        /* 9E. Full 8-stage happy path strict stage ordering verification */
+        {
+            struct dijun_npu_infer_v2_resp ok8;
+            atomic_store(&g_hw.trace_len, 0);
+            /* Re-load fresh slot so trace captures Stages 1..3 + 4..8 + 9 end-to-end */
+            CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 9E: unload prev");
+            CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0 &&
+                  lr.backend_hw == 1u, "TEST 9E: fresh load");
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                      m_in, mid, 2u, m_out, mod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &ok8) == 0,
+                  "TEST 9E: 8-stage infer failed");
+            CHECK(ok8.backend_hw == 1u && ok8.zerocopy_mapped == 1u &&
+                  ok8.out_bytes_written == 256u && ok8.inputs_bound == 2u &&
+                  ok8.outputs_bound == 2u && atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_dev_sync_calls) == 0,
+                  "TEST 9E: unexpected 8-stage success telemetry");
+            int tlen = atomic_load(&g_hw.trace_len);
+            /* Expect non-decreasing trace containing all stages 1,2,3,4,5,6,7,8,9 */
+            uint32_t seen_mask = 0u;
+            int prev_ev = 0;
+            for (int ti = 0; ti < tlen && ti < 64; ti++) {
+                int ev = atomic_load(&g_hw.trace_events[ti]);
+                CHECK(ev >= prev_ev, "TEST 9E: out-of-order stage event %d after %d", ev, prev_ev);
+                prev_ev = ev;
+                if (ev >= 1 && ev <= 9) seen_mask |= (1u << ev);
+            }
+            CHECK(seen_mask == 0x3feu, "TEST 9E: missing stages in trace mask=0x%x (expected 0x3fe)",
+                  seen_mask);
+            /* Restore sentinels after 9E real hardware DMA write before 9D pre-submit assertions */
+            uint8_t rs0[128], rs1[128];
+            memset(rs0, 0xE0u, sizeof(rs0));
+            memset(rs1, 0xE1u, sizeof(rs1));
+            CHECK(pwrite(m_out[0], rs0, sizeof(rs0), 0) == (ssize_t)sizeof(rs0) &&
+                  pwrite(m_out[1], rs1, sizeof(rs1), 0) == (ssize_t)sizeof(rs1),
+                  "TEST 9E: restore sentinels before 9D");
+            CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 9E: unload");
+        }
+
+        dijun_npu_client_close(cli);
+        dijun_npu_bridge_request_stop();
+        pthread_join(srv_th, NULL);
+        close(lfd);
+        dijun_npu_bridge_shutdown();
+
+        /* 9D. Direct anti-bypass unit tests (missing umd_task / missing umd_stream + dev_sync trap +
+         *     round-local stream_create rollback + CPP task_create failure) */
+        {
+            struct dijun_npu_state dst;
+            memset(&dst, 0, sizeof(dst));
+            dst.hpc_fd = -1;
+            dst.freq_qos_fd = -1;
+            dst.ops = s8_ops;
+            dst.using_custom_ops = 1;
+            dst.umd_abi_mode = DIJUN_NPU_ABI_WRAPPER_C;
+            dst.umd_dev = (void *)(uintptr_t)0xCAFE0001u;
+            dst.umd_stream = (void *)(uintptr_t)0xCAFE0004u;
+            dst.slots[0].in_use = 1;
+            dst.slots[0].handle = 1u;
+            dst.slots[0].input_count = 2u;
+            dst.slots[0].output_count = 2u;
+            dst.slots[0].backend_hw = 1u;
+            dst.slots[0].umd_net = (void *)(uintptr_t)0xCAFE0002u;
+            dst.slots[0].umd_task = NULL; /* missing Stage 2 task */
+
+            struct dijun_npu_infer_v2_req dreq;
+            memset(&dreq, 0, sizeof(dreq));
+            dreq.model_handle = 1u;
+            dreq.num_inputs = 2u;
+            dreq.num_outputs = 2u;
+            dreq.inputs[0] = mid[0]; dreq.inputs[1] = mid[1];
+            dreq.outputs[0] = mod[0]; dreq.outputs[1] = mod[1];
+            int dfds[4] = { m_in[0], m_in[1], m_out[0], m_out[1] };
+            struct dijun_npu_infer_v2_resp dresp;
+
+            atomic_store(&g_hw.umd_dev_sync_calls, 0);
+            int drc1 = npu_handle_infer_multi_Locked(&dst, &dreq, dfds, 4u, &dresp);
+            CHECK(drc1 == -ENODEV && dresp.backend_hw == 0u && dresp.out_bytes_written == 0u &&
+                  atomic_load(&g_hw.umd_dev_sync_calls) == 0,
+                  "TEST 9D-1: missing task bypassed via dev_sync or succeeded (rc=%d)", drc1);
+
+            /* Missing stream + stream_create fails -> must NOT fall back to dev_sync */
+            dst.slots[0].umd_task = (void *)(uintptr_t)0xCAFE0003u;
+            dst.umd_stream = NULL;
+            atomic_store(&g_hw.stream_create_fail_rc, -EBUSY);
+            int drc2 = npu_handle_infer_multi_Locked(&dst, &dreq, dfds, 4u, &dresp);
+            atomic_store(&g_hw.stream_create_fail_rc, 0);
+            CHECK(drc2 == -EBUSY && dresp.backend_hw == 0u && dresp.out_bytes_written == 0u &&
+                  atomic_load(&g_hw.umd_dev_sync_calls) == 0 && dst.umd_stream == NULL,
+                  "TEST 9D-2: failed stream_create bypassed via dev_sync (rc=%d)", drc2);
+
+            /* Round-local stream created at Stage 3, then Stage 6 fails -> stream destroyed in reverse */
+            int sd0 = atomic_load(&g_hw.umd_stream_destroy_calls);
+            atomic_store(&g_hw.net_prepare_fail_rc, -ENOEXEC);
+            int drc3 = npu_handle_infer_multi_Locked(&dst, &dreq, dfds, 4u, &dresp);
+            atomic_store(&g_hw.net_prepare_fail_rc, 0);
+            CHECK(drc3 == -ENOEXEC && dresp.backend_hw == 0u && dresp.out_bytes_written == 0u &&
+                  dst.umd_stream == NULL &&
+                  atomic_load(&g_hw.umd_stream_destroy_calls) == sd0 + 1 &&
+                  atomic_load(&g_hw.umd_active_mems) == 0,
+                  "TEST 9D-3: round-local stream not rolled back on Stage 6 failure (rc=%d)", drc3);
+            if (dst.freq_qos_fd >= 0) {
+                (void)npu_vote_freq_Locked(&dst, 0u);
+            }
+
+            /* Missing stream_launch symbol with dev_sync present -> -ENOSYS */
+            dst.umd_stream = (void *)(uintptr_t)0xCAFE0004u;
+            dst.ops.stream_launch = NULL;
+            int drc4 = npu_handle_infer_multi_Locked(&dst, &dreq, dfds, 4u, &dresp);
+            CHECK(drc4 == -ENOSYS && dresp.backend_hw == 0u && dresp.out_bytes_written == 0u &&
+                  atomic_load(&g_hw.umd_dev_sync_calls) == 0,
+                  "TEST 9D-4: missing stream_launch bypassed via dev_sync (rc=%d)", drc4);
+
+            /* CPP_FALLBACK Stage 2 task_create failure -> exact error + net_destroy */
+            mock_hw_reset();
+            struct dijun_npu_hw_ops cpp_ops;
+            fill_mock_ops(&cpp_ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_CPP_FALLBACK, UINT32_MAX);
+            struct dijun_npu_state cst;
+            memset(&cst, 0, sizeof(cst));
+            cst.hpc_fd = -1;
+            cst.freq_qos_fd = -1;
+            cst.ops = cpp_ops;
+            cst.using_custom_ops = 1;
+            atomic_store(&g_hw.cpp_task_create_fail_rc, -ENOMEM);
+            struct dijun_npu_load_req clreq;
+            memset(&clreq, 0, sizeof(clreq));
+            snprintf(clreq.model_rel_path, sizeof(clreq.model_rel_path),
+                     "models/aiawb/aiawb_lum.nb");
+            struct dijun_npu_load_resp clresp;
+            int crc = npu_handle_load_model_Locked(&cst, &clreq, NULL, 0u, &clresp);
+            atomic_store(&g_hw.cpp_task_create_fail_rc, 0);
+            CHECK(crc == -ENOMEM && clresp.backend_hw == 0u && clresp.model_handle == 0u &&
+                  atomic_load(&g_hw.umd_net_destroy_calls) == 1 &&
+                  atomic_load(&g_hw.hpc_cdev_open_cnt) == 0,
+                  "TEST 9D-5: CPP task_create failure rollback failed (rc=%d)", crc);
+
+            CHECK(verify_memfd_sentinel(m_out[0], 4096u, 0xE0u) &&
+                  verify_memfd_sentinel(m_out[1], 4096u, 0xE1u),
+                  "TEST 9D: sentinel mutated");
+        }
+
+        for (int i = 0; i < 4; i++) close(m_in[i]);
+        for (int j = 0; j < 3; j++) close(m_out[j]);
+        CHECK(count_open_fds() == fd_t9, "TEST 9: fd leak");
+        fprintf(stdout, "[PASS] TEST 9: ALL-P0-16 8-stage state machine (18/18 missing-symbol gates + tensor contract mismatch + Stages 1..8 fault injection + zero dev_sync bypass + strict trace 0x3fe)\n");
+    }
+
+    /* ========================================================================
+     * TEST 10 (Codex P0-01 / P0-02 + 5 Non-Blocking Suggestions Closure):
+     *   10A. P0-02: Checked mem_unmap (input/output fail, compound exec+unmap fail,
+     *        exact handle-level LIFO reverse unmap order) + checked destroy
+     *        (stream/task/net/dev_release faulted non-reusable state & recovery)
+     *   10B. P0-01: Real memfd DMA two-phase failure contract (pre-submit 100%
+     *        unchanged vs post-submit partial/late DMA on -ETIMEDOUT + cache_start
+     *        fail + stream isolation + fresh stream recovery + 1in/1out & 8in/8out)
+     *   10C. Non-blocking #2 (optional mem_cache_start/end) & #3 (freq vote
+     *        failure warning + accurate effective freq reporting)
+     * ======================================================================== */
+    {
+        int fd_t10 = count_open_fds();
+        mock_hw_reset();
+        struct dijun_npu_hw_ops c_ops;
+        fill_mock_ops(&c_ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+        dijun_npu_bridge_set_hw_ops(&c_ops);
+
+        lfd = dijun_npu_bridge_create_listener(sock_path);
+        CHECK(lfd >= 0, "TEST 10: create listener");
+        CHECK(pthread_create(&srv_th, NULL, bridge_thread_fn, (void *)(intptr_t)lfd) == 0,
+              "TEST 10: spawn bridge");
+        npu_sleep_us(120000u);
+        CHECK(dijun_npu_client_open(sock_path, &cli) == 0 && cli != NULL, "TEST 10: client open");
+
+        int t_in[2] = { create_memfd_test(4096u, 0x21u), create_memfd_test(4096u, 0x22u) };
+        int t_out[2] = { create_memfd_test(4096u, 0xB1u), create_memfd_test(4096u, 0xB2u) };
+        CHECK(t_in[0] >= 0 && t_in[1] >= 0 && t_out[0] >= 0 && t_out[1] >= 0, "TEST 10: memfd");
+        struct dijun_npu_tensor_desc tid[2] = { {0u, 256u}, {0u, 256u} };
+        struct dijun_npu_tensor_desc tod[2] = { {0u, 128u}, {0u, 128u} };
+        struct dijun_npu_infer_v2_resp tir;
+
+        atomic_store(&g_hw.mock_net_in_cnt, 2u);
+        atomic_store(&g_hw.mock_net_out_cnt, 2u);
+        CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0 &&
+              lr.backend_hw == 1u, "TEST 10: load 2in/2out");
+
+        /* 10A-1. Main execution succeeds (exec_err==0), INPUT mem_unmap[in1] (3rd unmap, bit 2) fails:
+         *        MUST finish unmapping remaining in0 in exact reverse order, fail closed with -EBUSY,
+         *        and zero backend_hw / zerocopy_mapped / out_bytes_written! */
+        mock_reset_map_unmap_logs();
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, (1 << 2));
+        atomic_store(&g_hw.mem_unmap_fail_rc, -EBUSY);
+        int rc10a1 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                         t_in, tid, 2u, t_out, tod, 2u,
+                                                         DIJUN_NPU_PERF_MAX, 0u, &tir);
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, 0);
+        atomic_store(&g_hw.mem_unmap_fail_rc, 0);
+        CHECK(rc10a1 == -EBUSY && tir.backend_hw == 0u && tir.zerocopy_mapped == 0u &&
+              tir.out_bytes_written == 0u && tir.out_tensor_bytes[0] == 0u &&
+              tir.out_tensor_bytes[1] == 0u,
+              "TEST 10A-1: input mem_unmap failure MUST fail closed with -EBUSY (got %d)", rc10a1);
+        CHECK(atomic_load(&g_hw.umd_active_mems) == 0 && mock_verify_exact_reverse_unmap(4u),
+              "TEST 10A-1: remaining handles were NOT unmapped in exact reverse order!");
+
+        /* Also test positive UMD status (5) on input mem_unmap -> normalized -EIO */
+        mock_reset_map_unmap_logs();
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, (1 << 3));
+        atomic_store(&g_hw.mem_unmap_fail_rc, 5);
+        int rc10a1b = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                          t_in, tid, 2u, t_out, tod, 2u,
+                                                          DIJUN_NPU_PERF_MAX, 0u, &tir);
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, 0);
+        atomic_store(&g_hw.mem_unmap_fail_rc, 0);
+        CHECK(rc10a1b == -EIO && tir.backend_hw == 0u && tir.out_bytes_written == 0u &&
+              mock_verify_exact_reverse_unmap(4u),
+              "TEST 10A-1b: positive mem_unmap status must normalize to -EIO (got %d)", rc10a1b);
+
+        /* 10A-2. Main execution succeeds, BOTH output mem_unmaps fail (out[1]=-EFAULT, out[0]=-EBUSY):
+         *        MUST finish all 4 reverse unmaps and propagate FIRST cleanup_err (-EFAULT)! */
+        mock_reset_map_unmap_logs();
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, (1 << 0) | (1 << 1));
+        atomic_store(&g_hw.mem_unmap_fail_rc, -EFAULT);
+        atomic_store(&g_hw.mem_unmap_fail_rc2, -EBUSY);
+        int rc10a2 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                         t_in, tid, 2u, t_out, tod, 2u,
+                                                         DIJUN_NPU_PERF_MAX, 0u, &tir);
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, 0);
+        atomic_store(&g_hw.mem_unmap_fail_rc, 0);
+        atomic_store(&g_hw.mem_unmap_fail_rc2, 0);
+        CHECK(rc10a2 == -EFAULT && tir.backend_hw == 0u && tir.zerocopy_mapped == 0u &&
+              tir.out_bytes_written == 0u,
+              "TEST 10A-2: expected first output unmap err -EFAULT, got %d", rc10a2);
+        CHECK(atomic_load(&g_hw.umd_active_mems) == 0 && mock_verify_exact_reverse_unmap(4u),
+              "TEST 10A-2: exact reverse unmap order failed on double output unmap error!");
+
+        /* 10A-3. Compound error: pre-submit Stage 6 net_prepare (-ENOEXEC) + mem_unmap (-EBUSY):
+         *        MUST preserve primary exec_err (-ENOEXEC), complete all 4 reverse unmaps,
+         *        and leave caller output sentinels 100% unchanged! */
+        uint8_t b1[128], b2[128];
+        memset(b1, 0xB1u, sizeof(b1));
+        memset(b2, 0xB2u, sizeof(b2));
+        CHECK(pwrite(t_out[0], b1, sizeof(b1), 0) == (ssize_t)sizeof(b1) &&
+              pwrite(t_out[1], b2, sizeof(b2), 0) == (ssize_t)sizeof(b2), "TEST 10A-3: reset sentinels");
+        mock_reset_map_unmap_logs();
+        atomic_store(&g_hw.net_prepare_fail_rc, -ENOEXEC);
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, (1 << 0) | (1 << 2));
+        atomic_store(&g_hw.mem_unmap_fail_rc, -EBUSY);
+        int rc10a3 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                         t_in, tid, 2u, t_out, tod, 2u,
+                                                         DIJUN_NPU_PERF_MAX, 0u, &tir);
+        atomic_store(&g_hw.net_prepare_fail_rc, 0);
+        atomic_store(&g_hw.mem_unmap_fail_idx_mask, 0);
+        atomic_store(&g_hw.mem_unmap_fail_rc, 0);
+        CHECK(rc10a3 == -ENOEXEC && tir.backend_hw == 0u && tir.out_bytes_written == 0u,
+              "TEST 10A-3: compound pre-submit+unmap fail must preserve -ENOEXEC (got %d)", rc10a3);
+        CHECK(atomic_load(&g_hw.umd_active_mems) == 0 && mock_verify_exact_reverse_unmap(4u),
+              "TEST 10A-3: compound fail did not finish exact reverse unmaps!");
+        CHECK(verify_memfd_sentinel(t_out[0], 4096u, 0xB1u) &&
+              verify_memfd_sentinel(t_out[1], 4096u, 0xB2u),
+              "TEST 10A-3: pre-submit compound fail mutated output sentinels!");
+
+        /* 10A-4. Compound post-submit error: stream_sync (-ETIMEDOUT) + mem_unmap (-EIO):
+         *        MUST isolate timed-out stream, finish exact reverse unmaps, and preserve -ETIMEDOUT! */
+        {
+            int sd0 = atomic_load(&g_hw.umd_stream_destroy_calls);
+            mock_reset_map_unmap_logs();
+            atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_PARTIAL_LATE_ON_TIMEOUT);
+            atomic_store(&g_hw.stream_sync_fail_rc, -ETIMEDOUT);
+            atomic_store(&g_hw.mem_unmap_fail_idx_mask, (1 << 1));
+            atomic_store(&g_hw.mem_unmap_fail_rc, -EIO);
+            int rc10a4 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                             t_in, tid, 2u, t_out, tod, 2u,
+                                                             DIJUN_NPU_PERF_MAX, 0u, &tir);
+            atomic_store(&g_hw.stream_sync_fail_rc, 0);
+            atomic_store(&g_hw.mem_unmap_fail_idx_mask, 0);
+            atomic_store(&g_hw.mem_unmap_fail_rc, 0);
+            atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_FULL);
+            CHECK(rc10a4 == -ETIMEDOUT && tir.backend_hw == 0u && tir.out_bytes_written == 0u &&
+                  atomic_load(&g_hw.umd_active_mems) == 0 &&
+                  atomic_load(&g_hw.umd_stream_destroy_calls) == sd0 + 1 &&
+                  mock_verify_exact_reverse_unmap(4u),
+                  "TEST 10A-4: compound post-submit -ETIMEDOUT + unmap fail mismatch (rc=%d)", rc10a4);
+        }
+
+        /* 10B-2. Complete post-submit timeout -> late DMA -> stream isolation -> cache_start fail ->
+         *        clean recovery on NEW stream! Also pre-fill tir with 0xA5 to verify client zeroes on error. */
+        {
+            int clean_out[2] = { create_memfd_test(4096u, 0x71u), create_memfd_test(4096u, 0x72u) };
+            int cs_out[2] = { create_memfd_test(4096u, 0x81u), create_memfd_test(4096u, 0x82u) };
+            CHECK(clean_out[0] >= 0 && clean_out[1] >= 0 && cs_out[0] >= 0 && cs_out[1] >= 0,
+                  "TEST 10B-2: out memfd");
+            atomic_store(&g_hw.umd_timedout_stream_id, 0u);
+            atomic_store(&g_hw.umd_reused_timedout_stream_hits, 0);
+            atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_PARTIAL_LATE_ON_TIMEOUT);
+            atomic_store(&g_hw.stream_sync_fail_rc, -ETIMEDOUT);
+            memset(&tir, 0xA5, sizeof(tir));
+            int rc_tmo = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                             t_in, tid, 2u, t_out, tod, 2u,
+                                                             DIJUN_NPU_PERF_MAX, 0u, &tir);
+            uint32_t bad_sid = atomic_load(&g_hw.umd_timedout_stream_id);
+            atomic_store(&g_hw.stream_sync_fail_rc, 0);
+            atomic_store(&g_hw.hw_dma_write_mode, MOCK_DMA_MODE_FULL);
+            CHECK(rc_tmo == -ETIMEDOUT && bad_sid != 0u &&
+                  atomic_load(&g_hw.umd_last_destroyed_stream_id) == bad_sid &&
+                  tir.backend_hw == 0u && tir.zerocopy_mapped == 0u &&
+                  tir.out_bytes_written == 0u && tir.out_tensor_bytes[0] == 0u &&
+                  tir.out_tensor_bytes[1] == 0u,
+                  "TEST 10B-2: timeout did not isolate stream %u or zero resp (rc=%d)", bad_sid, rc_tmo);
+
+            /* Post-submit mem_cache_start failure: hardware DMA wrote cs_out, MUST fail closed & NOT report success */
+            mock_reset_map_unmap_logs();
+            atomic_store(&g_hw.cache_start_fail_rc, -EIO);
+            memset(&tir, 0xA5, sizeof(tir));
+            int rc_cs = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            t_in, tid, 2u, cs_out, tod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &tir);
+            atomic_store(&g_hw.cache_start_fail_rc, 0);
+            CHECK(rc_cs == -EIO && tir.backend_hw == 0u && tir.zerocopy_mapped == 0u &&
+                  tir.out_bytes_written == 0u && tir.out_tensor_bytes[0] == 0u &&
+                  tir.out_tensor_bytes[1] == 0u && mock_verify_exact_reverse_unmap(4u),
+                  "TEST 10B-2: post-submit cache_start fail must fail closed with zeroed resp (rc=%d)", rc_cs);
+            CHECK(!verify_memfd_sentinel(cs_out[0], 4096u, 0x81u) &&
+                  verify_memfd_hw_pattern(cs_out[0], 0u, 128u, 0x21u, 0u),
+                  "TEST 10B-2: cache_start fail test did not exercise real hardware DMA write");
+
+            /* Subsequent healthy request MUST allocate a fresh stream (never reusing bad_sid) and write clean DMA */
+            mock_reset_map_unmap_logs();
+            int rc_rec = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                             t_in, tid, 2u, clean_out, tod, 2u,
+                                                             DIJUN_NPU_PERF_MAX, 0u, &tir);
+            uint32_t new_sid = atomic_load(&g_hw.umd_last_launch_stream_id);
+            CHECK(rc_rec == 0 && tir.backend_hw == 1u && tir.zerocopy_mapped == 1u &&
+                  tir.out_bytes_written == 256u && new_sid != 0u && new_sid != bad_sid &&
+                  atomic_load(&g_hw.umd_reused_timedout_stream_hits) == 0 &&
+                  mock_verify_exact_reverse_unmap(4u),
+                  "TEST 10B-2: recovery failed or reused timed-out stream (bad=%u new=%u hits=%d rc=%d)",
+                  bad_sid, new_sid, atomic_load(&g_hw.umd_reused_timedout_stream_hits), rc_rec);
+            CHECK(verify_memfd_hw_pattern(clean_out[0], 0u, 128u, 0x21u, 0u) &&
+                  verify_memfd_hw_pattern(clean_out[1], 0u, 128u, 0x21u, 1u),
+                  "TEST 10B-2: recovered inference did not produce valid real memfd DMA outputs!");
+            close(cs_out[0]);
+            close(cs_out[1]);
+            close(clean_out[0]);
+            close(clean_out[1]);
+        }
+
+        /* 10A-6. Timeout stream_destroy FAILURE marks stream faulted, blocks reuse until UNLOAD rebuild! */
+        {
+            atomic_store(&g_hw.stream_sync_fail_rc, -ETIMEDOUT);
+            atomic_store(&g_hw.stream_destroy_fail_rc, -EIO);
+            int rc_df = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            t_in, tid, 2u, t_out, tod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &tir);
+            atomic_store(&g_hw.stream_sync_fail_rc, 0);
+            atomic_store(&g_hw.stream_destroy_fail_rc, 0);
+            CHECK(rc_df == -ETIMEDOUT && tir.backend_hw == 0u && tir.out_bytes_written == 0u,
+                  "TEST 10A-6: timeout + stream_destroy fail must preserve -ETIMEDOUT (got %d)", rc_df);
+
+            /* Next infer on same faulted context MUST fail closed (-EIO) without touching output sentinels */
+            CHECK(pwrite(t_out[0], b1, sizeof(b1), 0) == (ssize_t)sizeof(b1) &&
+                  pwrite(t_out[1], b2, sizeof(b2), 0) == (ssize_t)sizeof(b2), "TEST 10A-6: reset sentinels");
+            int sc_before = atomic_load(&g_hw.umd_stream_create_calls);
+            int rc_blk = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                             t_in, tid, 2u, t_out, tod, 2u,
+                                                             DIJUN_NPU_PERF_MAX, 0u, &tir);
+            CHECK(rc_blk == -EIO && tir.backend_hw == 0u && tir.out_bytes_written == 0u &&
+                  atomic_load(&g_hw.umd_stream_create_calls) == sc_before &&
+                  verify_memfd_sentinel(t_out[0], 4096u, 0xB1u) &&
+                  verify_memfd_sentinel(t_out[1], 4096u, 0xB2u),
+                  "TEST 10A-6: faulted stream context was NOT blocked (rc=%d)", rc_blk);
+
+            /* Unload triggers immediate teardown of faulted device; reload & infer recover cleanly */
+            CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 10A-6: unload faulted slot");
+            CHECK(atomic_load(&g_hw.hpc_cdev_open_cnt) == 0, "TEST 10A-6: faulted device not torn down");
+            CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0 &&
+                  lr.backend_hw == 1u, "TEST 10A-6: reload on fresh device failed");
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                      t_in, tid, 2u, t_out, tod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &tir) == 0 &&
+                  tir.backend_hw == 1u && tir.out_bytes_written == 256u,
+                  "TEST 10A-6: fresh device recovery infer failed");
+        }
+
+        /* 10C-2. Non-blocking #3: Frequency QoS vote failure + Task_SetWorkFreq failure:
+         *        MUST log warnings and report ONLY actual effective QoS frequency (NEVER misreport 1200 MHz)! */
+        {
+            CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 10C-2: unload to reset freq");
+            CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0,
+                  "TEST 10C-2: reload");
+            /* Case A: /dev/npu_freq_qos_min open fails -> effective freq MUST be 0 (not 1200!) */
+            atomic_store(&g_hw.qos_open_fail_mode, 1);
+            atomic_store(&g_hw.task_set_freq_fail_rc, -EIO);
+            int rc_f1 = dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                            t_in, tid, 2u, t_out, tod, 2u,
+                                                            DIJUN_NPU_PERF_MAX, 0u, &tir);
+            atomic_store(&g_hw.qos_open_fail_mode, 0);
+            atomic_store(&g_hw.task_set_freq_fail_rc, 0);
+            CHECK(rc_f1 == 0 && tir.backend_hw == 1u && tir.voted_freq_mhz == 0u,
+                  "TEST 10C-2a: failed QoS open misreported voted_freq_mhz=%u (expected 0)",
+                  tir.voted_freq_mhz);
+            CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 10C-2: unload");
+        }
+
+        /* 10B-3. Single-output (1in/1out, non-zero offset) real memfd DMA & exact reverse unmap */
+        {
+            atomic_store(&g_hw.mock_net_in_cnt, 1u);
+            atomic_store(&g_hw.mock_net_out_cnt, 1u);
+            CHECK(dijun_npu_client_load_nbg(cli, "models/aiawb/aiawb_lum.nb", -1, 0u, &lr) == 0,
+                  "TEST 10B-3: load 1in/1out");
+            int s_in = create_memfd_test(4096u, 0x67u);
+            int s_out = create_memfd_test(4096u, 0x99u);
+            CHECK(s_in >= 0 && s_out >= 0, "TEST 10B-3: memfd");
+            struct dijun_npu_tensor_desc sid1 = { 128u, 256u };
+            struct dijun_npu_tensor_desc sod1 = { 64u, 192u };
+            mock_reset_map_unmap_logs();
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, lr.model_handle,
+                                                      &s_in, &sid1, 1u, &s_out, &sod1, 1u,
+                                                      DIJUN_NPU_PERF_HIGH, 0u, &tir) == 0,
+                  "TEST 10B-3: 1in/1out infer failed");
+            CHECK(tir.backend_hw == 1u && tir.out_bytes_written == 192u &&
+                  tir.voted_freq_mhz == 855u && mock_verify_exact_reverse_unmap(2u),
+                  "TEST 10B-3: 1in/1out resp or reverse unmap mismatch");
+            CHECK(verify_memfd_range_const(s_out, 0u, 64u, 0x99u) &&
+                  verify_memfd_hw_pattern(s_out, 64u, 192u, 0x67u, 0u) &&
+                  verify_memfd_range_const(s_out, 256u, 4096u - 256u, 0x99u),
+                  "TEST 10B-3: 1in/1out non-zero offset DMA write or guard bytes corrupted!");
+            close(s_in);
+            close(s_out);
+            CHECK(dijun_npu_client_unload(cli, lr.model_handle) == 0, "TEST 10B-3: unload");
+        }
+
+        /* 10C-3. Client early-validation zeroing contract: pre-fill out_resp with stale success
+         *        sentinels (backend_hw=1, out_bytes_written=64, 0xA5 pattern) and pass invalid
+         *        parameters (!cli, model_handle=0, invalid tensor counts, NULL pointers, bad fd/size);
+         *        ALL early -EINVAL returns MUST zero every byte of non-NULL out_resp! */
+        {
+            struct dijun_npu_infer_v2_resp stale_ir, zero_ir;
+            memset(&zero_ir, 0, sizeof(zero_ir));
+            int bad_fd_arr[2] = { -1, t_in[1] };
+            struct dijun_npu_tensor_desc zero_desc[2] = { {0u, 0u}, {0u, 128u} };
+
+            /* Case 1: model_handle == 0 */
+            memset(&stale_ir, 0xA5, sizeof(stale_ir));
+            stale_ir.backend_hw = 1u;
+            stale_ir.zerocopy_mapped = 1u;
+            stale_ir.out_bytes_written = 64u;
+            stale_ir.out_tensor_bytes[0] = 64u;
+            stale_ir.voted_freq_mhz = 1200u;
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, 0u, t_in, tid, 2u, t_out, tod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &stale_ir) == -EINVAL &&
+                  stale_ir.backend_hw == 0u && stale_ir.out_bytes_written == 0u &&
+                  memcmp(&stale_ir, &zero_ir, sizeof(zero_ir)) == 0,
+                  "TEST 10C-3a: model_handle=0 did not zero out_resp");
+
+            /* Case 2: !cli */
+            memset(&stale_ir, 0xA5, sizeof(stale_ir));
+            stale_ir.backend_hw = 1u;
+            stale_ir.out_bytes_written = 64u;
+            CHECK(dijun_npu_client_infer_multi_dmabuf(NULL, 1u, t_in, tid, 2u, t_out, tod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &stale_ir) == -EINVAL &&
+                  stale_ir.backend_hw == 0u && stale_ir.out_bytes_written == 0u &&
+                  memcmp(&stale_ir, &zero_ir, sizeof(zero_ir)) == 0,
+                  "TEST 10C-3b: !cli did not zero out_resp");
+
+            /* Case 3: invalid tensor counts (num_inputs=0, >MAX, num_outputs=0, >MAX) */
+            const uint32_t bad_io[4][2] = {
+                { 0u, 2u },
+                { DIJUN_NPU_MAX_IN_TENSORS + 1u, 2u },
+                { 2u, 0u },
+                { 2u, DIJUN_NPU_MAX_OUT_TENSORS + 1u },
+            };
+            for (size_t k = 0; k < 4u; k++) {
+                memset(&stale_ir, 0xA5, sizeof(stale_ir));
+                stale_ir.backend_hw = 1u;
+                stale_ir.out_bytes_written = 64u;
+                CHECK(dijun_npu_client_infer_multi_dmabuf(cli, 1u, t_in, tid, bad_io[k][0],
+                                                          t_out, tod, bad_io[k][1],
+                                                          DIJUN_NPU_PERF_MAX, 0u, &stale_ir) == -EINVAL &&
+                      stale_ir.backend_hw == 0u && stale_ir.out_bytes_written == 0u &&
+                      memcmp(&stale_ir, &zero_ir, sizeof(zero_ir)) == 0,
+                      "TEST 10C-3c[%zu]: invalid tensor counts (%u,%u) did not zero out_resp",
+                      k, bad_io[k][0], bad_io[k][1]);
+            }
+
+            /* Case 4: NULL pointer arg, negative fd, zero-byte tensor, and NULL out_resp safety */
+            memset(&stale_ir, 0xA5, sizeof(stale_ir));
+            stale_ir.backend_hw = 1u;
+            stale_ir.out_bytes_written = 64u;
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, 1u, NULL, tid, 2u, t_out, tod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &stale_ir) == -EINVAL &&
+                  memcmp(&stale_ir, &zero_ir, sizeof(zero_ir)) == 0,
+                  "TEST 10C-3d: NULL in_fds did not zero out_resp");
+
+            memset(&stale_ir, 0xA5, sizeof(stale_ir));
+            stale_ir.backend_hw = 1u;
+            stale_ir.out_bytes_written = 64u;
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, 1u, bad_fd_arr, tid, 2u, t_out, tod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &stale_ir) == -EINVAL &&
+                  memcmp(&stale_ir, &zero_ir, sizeof(zero_ir)) == 0,
+                  "TEST 10C-3e: negative in_fd did not zero out_resp");
+
+            memset(&stale_ir, 0xA5, sizeof(stale_ir));
+            stale_ir.backend_hw = 1u;
+            stale_ir.out_bytes_written = 64u;
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, 1u, t_in, tid, 2u, t_out, zero_desc, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, &stale_ir) == -EINVAL &&
+                  memcmp(&stale_ir, &zero_ir, sizeof(zero_ir)) == 0,
+                  "TEST 10C-3f: zero-byte output desc did not zero out_resp");
+
+            CHECK(dijun_npu_client_infer_multi_dmabuf(cli, 1u, t_in, tid, 2u, t_out, tod, 2u,
+                                                      DIJUN_NPU_PERF_MAX, 0u, NULL) == -EINVAL,
+                  "TEST 10C-3g: NULL out_resp must return -EINVAL safely");
+
+            /* Case 5: sibling client APIs with out_resp (probe, query_gate, load_nbg, set_freq) */
+            struct dijun_npu_probe_resp stale_pr, zero_pr;
+            memset(&stale_pr, 0xA5, sizeof(stale_pr));
+            memset(&zero_pr, 0, sizeof(zero_pr));
+            CHECK(dijun_npu_client_probe(NULL, 0u, &stale_pr) == -EINVAL &&
+                  memcmp(&stale_pr, &zero_pr, sizeof(zero_pr)) == 0,
+                  "TEST 10C-3h: probe(!cli) did not zero out_resp");
+
+            struct dijun_npu_gate_resp stale_gr, zero_gr;
+            memset(&stale_gr, 0xA5, sizeof(stale_gr));
+            memset(&zero_gr, 0, sizeof(zero_gr));
+            CHECK(dijun_npu_client_query_gate(cli, NULL, &stale_gr) == -EINVAL &&
+                  memcmp(&stale_gr, &zero_gr, sizeof(zero_gr)) == 0,
+                  "TEST 10C-3i: query_gate(!req) did not zero out_resp");
+
+            struct dijun_npu_load_resp stale_lr, zero_lr;
+            memset(&stale_lr, 0xA5, sizeof(stale_lr));
+            memset(&zero_lr, 0, sizeof(zero_lr));
+            CHECK(dijun_npu_client_load_nbg(cli, NULL, -1, 0u, &stale_lr) == -EINVAL &&
+                  memcmp(&stale_lr, &zero_lr, sizeof(zero_lr)) == 0,
+                  "TEST 10C-3j: load_nbg(empty path & fd=-1) did not zero out_resp");
+
+            struct dijun_npu_freq_resp stale_fr, zero_fr;
+            memset(&stale_fr, 0xA5, sizeof(stale_fr));
+            memset(&zero_fr, 0, sizeof(zero_fr));
+            CHECK(dijun_npu_client_set_freq(NULL, DIJUN_NPU_PERF_MAX, 0u, 0u, &stale_fr) == -EINVAL &&
+                  memcmp(&stale_fr, &zero_fr, sizeof(zero_fr)) == 0,
+                  "TEST 10C-3k: set_freq(!cli) did not zero out_resp");
+        }
+
+        dijun_npu_client_close(cli);
+        dijun_npu_bridge_request_stop();
+        pthread_join(srv_th, NULL);
+        close(lfd);
+        dijun_npu_bridge_shutdown();
+
+        /* Direct unit checks for 10A-5 (temp stream_destroy fail), 10A-7 (load/unload/dev_release
+         * destroy failures), and 10C-1 (optional mem_cache_start/end NULL coherency contract) */
+        {
+            mock_hw_reset();
+            atomic_store(&g_hw.mock_net_in_cnt, 2u);
+            atomic_store(&g_hw.mock_net_out_cnt, 2u);
+            struct dijun_npu_state ust;
+            memset(&ust, 0, sizeof(ust));
+            ust.hpc_fd = -1;
+            ust.freq_qos_fd = -1;
+            fill_mock_ops(&ust.ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+            ust.using_custom_ops = 1;
+            ust.umd_abi_mode = DIJUN_NPU_ABI_WRAPPER_C;
+            ust.umd_dev = (void *)(uintptr_t)0xCAFE0001u;
+            ust.umd_stream = NULL;
+            ust.slots[0].in_use = 1;
+            ust.slots[0].handle = 1u;
+            ust.slots[0].input_count = 2u;
+            ust.slots[0].output_count = 2u;
+            ust.slots[0].backend_hw = 1u;
+            ust.slots[0].umd_net = (void *)(uintptr_t)0xCAFE0002u;
+            ust.slots[0].umd_task = (void *)(uintptr_t)0xCAFE0003u;
+
+            struct dijun_npu_infer_v2_req ureq;
+            memset(&ureq, 0, sizeof(ureq));
+            ureq.model_handle = 1u;
+            ureq.num_inputs = 2u;
+            ureq.num_outputs = 2u;
+            ureq.perf_level = DIJUN_NPU_PERF_HIGH;
+            ureq.inputs[0] = tid[0]; ureq.inputs[1] = tid[1];
+            ureq.outputs[0] = tod[0]; ureq.outputs[1] = tod[1];
+            int ufds[4] = { t_in[0], t_in[1], t_out[0], t_out[1] };
+            struct dijun_npu_infer_v2_resp uresp;
+
+            /* 10A-5: Temporary stream created at Stage 3, Stage 6 fails (-ENOEXEC),
+             *        and stream_destroy fails (-EIO) -> preserves -ENOEXEC, marks stream faulted,
+             *        and blocks next infer (-EIO)! */
+            mock_reset_map_unmap_logs();
+            atomic_store(&g_hw.net_prepare_fail_rc, -ENOEXEC);
+            atomic_store(&g_hw.stream_destroy_fail_rc, -EIO);
+            int rc5 = npu_handle_infer_multi_Locked(&ust, &ureq, ufds, 4u, &uresp);
+            atomic_store(&g_hw.net_prepare_fail_rc, 0);
+            atomic_store(&g_hw.stream_destroy_fail_rc, 0);
+            CHECK(rc5 == -ENOEXEC && ust.umd_stream == NULL && ust.umd_stream_faulted == 1 &&
+                  ust.umd_destroy_fail_count >= 1u && mock_verify_exact_reverse_unmap(4u),
+                  "TEST 10A-5: temp stream_destroy fail did not mark stream faulted (rc=%d faulted=%d)",
+                  rc5, ust.umd_stream_faulted);
+            int rc5_next = npu_handle_infer_multi_Locked(&ust, &ureq, ufds, 4u, &uresp);
+            CHECK(rc5_next == -EIO && uresp.backend_hw == 0u && uresp.out_bytes_written == 0u,
+                  "TEST 10A-5: subsequent infer on faulted stream must return -EIO (got %d)", rc5_next);
+            if (ust.freq_qos_fd >= 0) (void)npu_vote_freq_Locked(&ust, 0u);
+
+            /* 10A-7a: fail_load task_destroy failure still destroys umd_net & marks destroy failure */
+            mock_hw_reset();
+            atomic_store(&g_hw.mock_net_in_cnt, 2u);
+            atomic_store(&g_hw.mock_net_out_cnt, 2u);
+            struct dijun_npu_state lst;
+            memset(&lst, 0, sizeof(lst));
+            lst.hpc_fd = -1;
+            lst.freq_qos_fd = -1;
+            fill_mock_ops(&lst.ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+            lst.using_custom_ops = 1;
+            struct dijun_npu_load_req llreq;
+            memset(&llreq, 0, sizeof(llreq));
+            snprintf(llreq.model_rel_path, sizeof(llreq.model_rel_path), "models/aiawb/aiawb_lum.nb");
+            struct dijun_npu_load_resp llresp;
+            atomic_store(&g_hw.stream_create_fail_rc, -EBUSY);
+            atomic_store(&g_hw.task_destroy_fail_rc, -EIO);
+            int lrc7a = npu_handle_load_model_Locked(&lst, &llreq, NULL, 0u, &llresp);
+            atomic_store(&g_hw.stream_create_fail_rc, 0);
+            atomic_store(&g_hw.task_destroy_fail_rc, 0);
+            CHECK(lrc7a == -EBUSY && llresp.model_handle == 0u &&
+                  atomic_load(&g_hw.umd_net_destroy_calls) == 1 &&
+                  lst.umd_destroy_fail_count >= 1u && lst.umd_dev == NULL,
+                  "TEST 10A-7a: fail_load task_destroy fail did not complete net_destroy + dev teardown (rc=%d)",
+                  lrc7a);
+
+            /* 10A-7b: UNLOAD task_destroy failure still calls net_destroy, clears slot, returns -EIO;
+             *         dev_release failure leaves umd_dev_faulted=1 persistently across repeated
+             *         LOAD_MODEL retries and no-op idle cleanups until explicit context reset! */
+            CHECK(npu_handle_load_model_Locked(&lst, &llreq, NULL, 0u, &llresp) == 0 &&
+                  llresp.model_handle == 1u, "TEST 10A-7b: load before unload-fail");
+            int nd_u0 = atomic_load(&g_hw.umd_net_destroy_calls);
+            struct dijun_npu_unload_req ulreq = { .model_handle = llresp.model_handle, .reserved = 0u };
+            struct dijun_npu_unload_resp ulresp;
+            atomic_store(&g_hw.task_destroy_fail_rc, -EIO);
+            atomic_store(&g_hw.dev_release_fail_rc, -EIO);
+            int ulrc = npu_handle_unload_model_Locked(&lst, &ulreq, &ulresp);
+            atomic_store(&g_hw.task_destroy_fail_rc, 0);
+            atomic_store(&g_hw.dev_release_fail_rc, 0);
+            CHECK(ulrc == -EIO && ulresp.unloaded == 0u && !lst.slots[0].in_use &&
+                  atomic_load(&g_hw.umd_net_destroy_calls) == nd_u0 + 1 &&
+                  lst.umd_dev == NULL && lst.umd_dev_faulted == 1,
+                  "TEST 10A-7b: unload/dev_release fail did not mark dev faulted or finish net_destroy (rc=%d)",
+                  ulrc);
+
+            /* Repeated LOAD_MODEL retries (1st, 2nd, 3rd) MUST ALL fail with -EIO; fail_load's
+             * no-op idle cleanup MUST NOT clear persisted umd_dev_faulted! */
+            int dg_before = atomic_load(&g_r2->dev_get_calls);
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                int lrc_blk = npu_handle_load_model_Locked(&lst, &llreq, NULL, 0u, &llresp);
+                CHECK(lrc_blk == -EIO && llresp.model_handle == 0u &&
+                      lst.umd_dev == NULL && lst.umd_dev_faulted == 1 &&
+                      atomic_load(&g_r2->dev_get_calls) == dg_before,
+                      "TEST 10A-7b: faulted device retry #%d must stay blocked (rc=%d faulted=%d)",
+                      attempt, lrc_blk, lst.umd_dev_faulted);
+            }
+
+            /* Explicit no-op idle cleanup MUST preserve umd_dev_faulted=1 (and umd_stream_faulted=1)
+             * and keep rejecting subsequent LOAD_MODEL! */
+            lst.umd_stream_faulted = 1;
+            CHECK(npu_release_idle_hpc_Locked(&lst) == 0 &&
+                  lst.umd_dev == NULL && lst.umd_dev_faulted == 1 &&
+                  lst.umd_stream_faulted == 1,
+                  "TEST 10A-7b: no-op idle cleanup cleared persisted fault latch (dev=%d stream=%d)",
+                  lst.umd_dev_faulted, lst.umd_stream_faulted);
+            int lrc_after_idle = npu_handle_load_model_Locked(&lst, &llreq, NULL, 0u, &llresp);
+            CHECK(lrc_after_idle == -EIO && llresp.model_handle == 0u &&
+                  lst.umd_dev_faulted == 1 && atomic_load(&g_r2->dev_get_calls) == dg_before,
+                  "TEST 10A-7b: load after explicit no-op idle cleanup must stay blocked (rc=%d)",
+                  lrc_after_idle);
+
+            /* Explicit context reset restores clean load -> infer -> unload -> idle release */
+            memset(&lst, 0, sizeof(lst));
+            lst.hpc_fd = -1;
+            lst.freq_qos_fd = -1;
+            fill_mock_ops(&lst.ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+            lst.using_custom_ops = 1;
+            CHECK(npu_handle_load_model_Locked(&lst, &llreq, NULL, 0u, &llresp) == 0 &&
+                  llresp.model_handle == 1u && llresp.backend_hw == 1u &&
+                  lst.umd_dev != NULL && lst.umd_dev_faulted == 0,
+                  "TEST 10A-7b: explicit context reset did not restore LOAD_MODEL");
+            ureq.model_handle = llresp.model_handle;
+            mock_reset_map_unmap_logs();
+            CHECK(npu_handle_infer_multi_Locked(&lst, &ureq, ufds, 4u, &uresp) == 0 &&
+                  uresp.backend_hw == 1u && uresp.out_bytes_written == 256u &&
+                  mock_verify_exact_reverse_unmap(4u),
+                  "TEST 10A-7b: infer after explicit context reset failed");
+            ulreq.model_handle = llresp.model_handle;
+            CHECK(npu_handle_unload_model_Locked(&lst, &ulreq, &ulresp) == 0 &&
+                  ulresp.unloaded == 1u,
+                  "TEST 10A-7b: unload after explicit context reset failed");
+            CHECK(npu_release_idle_hpc_Locked(&lst) == 0 &&
+                  lst.umd_dev == NULL && lst.umd_stream == NULL &&
+                  lst.hpc_fd < 0 && lst.freq_qos_fd < 0,
+                  "TEST 10A-7b: final clean idle teardown after reset failed");
+
+            /* 10C-1: Optional mem_cache_start/end == NULL still passes 17-sym contract and HW infer */
+            mock_hw_reset();
+            atomic_store(&g_hw.mock_net_in_cnt, 2u);
+            atomic_store(&g_hw.mock_net_out_cnt, 2u);
+            struct dijun_npu_state nchst;
+            memset(&nchst, 0, sizeof(nchst));
+            nchst.hpc_fd = -1;
+            nchst.freq_qos_fd = -1;
+            fill_mock_ops(&nchst.ops, npu_etc_root, proc_mods, DIJUN_NPU_ABI_WRAPPER_C, UINT32_MAX);
+            nchst.ops.mem_cache_start = NULL;
+            nchst.ops.mem_cache_end = NULL;
+            nchst.using_custom_ops = 1;
+            CHECK(npu_bind_default_dl_Locked(&nchst) == 1 &&
+                  nchst.umd_abi_mode == DIJUN_NPU_ABI_WRAPPER_C,
+                  "TEST 10C-1: optional cache hooks NULL must still satisfy 17-sym contract");
+            CHECK(npu_handle_load_model_Locked(&nchst, &llreq, NULL, 0u, &llresp) == 0 &&
+                  llresp.backend_hw == 1u, "TEST 10C-1: load with optional cache hooks NULL");
+            ureq.model_handle = llresp.model_handle;
+            mock_reset_map_unmap_logs();
+            CHECK(npu_handle_infer_multi_Locked(&nchst, &ureq, ufds, 4u, &uresp) == 0 &&
+                  uresp.backend_hw == 1u && uresp.out_bytes_written == 256u &&
+                  mock_verify_exact_reverse_unmap(4u),
+                  "TEST 10C-1: infer with optional cache hooks NULL failed");
+
+            /* 10C-2b (deterministic): vote 538 MHz, then inject QoS write EIO + task_set_work_freq fail ->
+             * MUST record fail counts and report actual effective 538 MHz (not requested 1200 MHz);
+             * then inject ENODEV -> closes qos_fd and reports actual effective 0 MHz! */
+            struct dijun_npu_freq_req freq_538 = {
+                .perf_level = DIJUN_NPU_PERF_BALANCED, .freq_mhz = 0u, .flags = 0u, .reserved = 0u
+            };
+            struct dijun_npu_freq_resp freq_resp_538;
+            CHECK(npu_handle_set_freq_Locked(&nchst, &freq_538, &freq_resp_538) == 0 &&
+                  freq_resp_538.applied_freq_mhz == 538u, "TEST 10C-2b: direct set 538 MHz");
+            ureq.perf_level = DIJUN_NPU_PERF_MAX;
+            atomic_store(&g_hw.qos_write_fail_mode, 1);
+            atomic_store(&g_hw.qos_write_fail_errno, EIO);
+            atomic_store(&g_hw.task_set_freq_fail_rc, -EIO);
+            CHECK(npu_handle_infer_multi_Locked(&nchst, &ureq, ufds, 4u, &uresp) == 0 &&
+                  uresp.backend_hw == 1u && uresp.voted_freq_mhz == 538u &&
+                  nchst.freq_vote_fail_count >= 1u && nchst.task_freq_fail_count >= 1u,
+                  "TEST 10C-2b: EIO write fail misreported voted_freq_mhz=%u (expected 538)",
+                  uresp.voted_freq_mhz);
+            atomic_store(&g_hw.qos_write_fail_errno, ENODEV);
+            atomic_store(&g_hw.task_set_freq_fail_rc, 0);
+            CHECK(npu_handle_infer_multi_Locked(&nchst, &ureq, ufds, 4u, &uresp) == 0 &&
+                  uresp.backend_hw == 1u && uresp.voted_freq_mhz == 0u &&
+                  nchst.freq_qos_fd == -1,
+                  "TEST 10C-2b: ENODEV write fail misreported voted_freq_mhz=%u (expected 0)",
+                  uresp.voted_freq_mhz);
+            atomic_store(&g_hw.qos_write_fail_mode, 0);
+            atomic_store(&g_hw.qos_write_fail_errno, EIO);
+
+            ulreq.model_handle = llresp.model_handle;
+            CHECK(npu_handle_unload_model_Locked(&nchst, &ulreq, &ulresp) == 0,
+                  "TEST 10C-1: unload");
+        }
+
+        close(t_in[0]); close(t_in[1]); close(t_out[0]); close(t_out[1]);
+        CHECK(count_open_fds() == fd_t10, "TEST 10: fd leak");
+        fprintf(stdout, "[PASS] TEST 10: Codex P0-01/P0-02 + 5 suggestions closure (checked unmap/destroy + exact LIFO reverse + real memfd DMA two-phase fail + timeout stream isolation + optional cache + honest freq)\n");
+    }
+#endif
 
     mock_r2_fini_shared();
     remove_tree(root);

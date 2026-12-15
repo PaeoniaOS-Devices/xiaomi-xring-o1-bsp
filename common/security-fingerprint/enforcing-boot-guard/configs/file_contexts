@@ -1013,8 +1013,8 @@
 /vendor/bin/w44_fp_live_probe                                    u:object_r:dijun_hw_diag_exec:s0
 # Wave D R4 (#12.3 Native C11 dijun_init_sh Entrypoints & dpu_overlay.conf Label)
 /vendor/bin/dijun_onemirror_aod_seed                             u:object_r:dijun_init_sh_exec:s0
-/vendor/bin/dijun_oobe_prefs_sync                                u:object_r:dijun_init_sh_exec:s0
-/vendor/bin/dijun_oobe_datashare_guard                           u:object_r:dijun_init_sh_exec:s0
+/vendor/bin/dijun_oobe_prefs_sync                                u:object_r:dijun_oobe_prefs_exec:s0
+/vendor/bin/dijun_oobe_datashare_guard                           u:object_r:dijun_oobe_guard_exec:s0
 /data/vendor/dijun/dpu_overlay\.conf                             u:object_r:dijun_sidecar_data_file:s0
 # #12.2/#12.3 Device-node & MOD11-W1/W3/W6 Labels
 /dev/\.dijun_kmod\.ready                                         u:object_r:dijun_sidecar_data_file:s0

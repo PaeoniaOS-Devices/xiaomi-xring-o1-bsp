@@ -169,8 +169,8 @@ int dijun_npu_client_ping(dijun_npu_client_t *cli)
 int dijun_npu_client_probe(dijun_npu_client_t *cli, uint32_t force_reprobe,
                            struct dijun_npu_probe_resp *out_resp)
 {
+    if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
     if (!cli || !out_resp) return -EINVAL;
-    memset(out_resp, 0, sizeof(*out_resp));
     uint32_t rlen = 0u;
     pthread_mutex_lock(&cli->lock);
     int rc = npu_client_rpc_Locked(cli, DIJUN_NPU_MSG_REQ, DIJUN_NPU_OP_PROBE_STATUS,
@@ -187,8 +187,8 @@ int dijun_npu_client_query_gate(dijun_npu_client_t *cli,
                                 const struct dijun_npu_gate_req *req,
                                 struct dijun_npu_gate_resp *out_resp)
 {
+    if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
     if (!cli || !req || !out_resp) return -EINVAL;
-    memset(out_resp, 0, sizeof(*out_resp));
     uint32_t rlen = 0u;
     pthread_mutex_lock(&cli->lock);
     int rc = npu_client_rpc_Locked(cli, DIJUN_NPU_MSG_REQ, DIJUN_NPU_OP_EVAL_AIAWB_GATE,
@@ -205,9 +205,9 @@ int dijun_npu_client_load_nbg(dijun_npu_client_t *cli,
                               uint32_t flags,
                               struct dijun_npu_load_resp *out_resp)
 {
+    if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
     if (!cli || !out_resp) return -EINVAL;
     if ((!model_path || !model_path[0]) && nbg_fd < 0) return -EINVAL;
-    memset(out_resp, 0, sizeof(*out_resp));
 
     struct dijun_npu_load_req lreq;
     memset(&lreq, 0, sizeof(lreq));
@@ -226,8 +226,15 @@ int dijun_npu_client_load_nbg(dijun_npu_client_t *cli,
                                    nfds ? fd_arr : NULL, nfds,
                                    out_resp, sizeof(*out_resp), &rlen);
     pthread_mutex_unlock(&cli->lock);
-    if (rc == 0 && rlen < sizeof(*out_resp)) return -EBADMSG;
-    return rc;
+    if (rc != 0) {
+        memset(out_resp, 0, sizeof(*out_resp));
+        return (rc < 0) ? rc : -EIO;
+    }
+    if (rlen < sizeof(*out_resp)) {
+        memset(out_resp, 0, sizeof(*out_resp));
+        return -EBADMSG;
+    }
+    return 0;
 }
 
 int dijun_npu_client_infer_multi_dmabuf(dijun_npu_client_t *cli,
@@ -242,12 +249,11 @@ int dijun_npu_client_infer_multi_dmabuf(dijun_npu_client_t *cli,
                                         uint32_t flags,
                                         struct dijun_npu_infer_v2_resp *out_resp)
 {
+    if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
     if (!cli || !in_fds || !in_descs || !out_fds || !out_descs || !out_resp) return -EINVAL;
     if (model_handle == 0u) return -EINVAL;
     if (num_inputs == 0u || num_inputs > DIJUN_NPU_MAX_IN_TENSORS) return -EINVAL;
     if (num_outputs == 0u || num_outputs > DIJUN_NPU_MAX_OUT_TENSORS) return -EINVAL;
-
-    memset(out_resp, 0, sizeof(*out_resp));
 
     struct dijun_npu_infer_v2_req ireq;
     memset(&ireq, 0, sizeof(ireq));
@@ -276,8 +282,15 @@ int dijun_npu_client_infer_multi_dmabuf(dijun_npu_client_t *cli,
                                    send_fds, (uint16_t)(num_inputs + num_outputs),
                                    out_resp, sizeof(*out_resp), &rlen);
     pthread_mutex_unlock(&cli->lock);
-    if (rc == 0 && rlen < sizeof(*out_resp)) return -EBADMSG;
-    return rc;
+    if (rc != 0) {
+        memset(out_resp, 0, sizeof(*out_resp));
+        return (rc < 0) ? rc : -EIO;
+    }
+    if (rlen < sizeof(*out_resp) || out_resp->out_bytes_written == 0u) {
+        memset(out_resp, 0, sizeof(*out_resp));
+        return (rlen < sizeof(*out_resp)) ? -EBADMSG : -EIO;
+    }
+    return 0;
 }
 
 int dijun_npu_client_unload(dijun_npu_client_t *cli, uint32_t model_handle)
@@ -302,8 +315,8 @@ int dijun_npu_client_set_freq(dijun_npu_client_t *cli,
                               uint32_t query_only,
                               struct dijun_npu_freq_resp *out_resp)
 {
+    if (out_resp) memset(out_resp, 0, sizeof(*out_resp));
     if (!cli || !out_resp) return -EINVAL;
-    memset(out_resp, 0, sizeof(*out_resp));
     struct dijun_npu_freq_req freq_req = {
         .perf_level = perf_level,
         .freq_mhz = freq_mhz,

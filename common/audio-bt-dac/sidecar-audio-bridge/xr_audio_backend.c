@@ -27,6 +27,9 @@
 #ifdef __linux__
 #include <sound/asound.h>
 #endif
+#if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
+#include "uniodeck_audio_tap_server.h"
+#endif
 
 _Static_assert(sizeof(struct tinyalsa_pcm_config) == 64,
                "tinyalsa_pcm_config size must be 64 bytes");
@@ -2723,6 +2726,11 @@ int xr_audio_init(struct xr_audio_ctx *ctx, bool mock_mode) {
     (void)xr_btaudio_lhdcv5_init(&ctx->bt_lhdcv5, mock_mode);
     ctx->initialized = true;
     xr_audio_write_runtime_state(ctx);
+#if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
+    if (!mock_mode || getenv("UNIODECK_AUDIO_TAP_SOCK") != NULL) {
+        (void)uniodeck_audio_tap_start();
+    }
+#endif
     bridge_diag_logf("xr_audio_init mock=%d xml=%s ar_ok=%d tinyalsa=%d smartpa=%d calr=%d gain=%u/%u",
                      (int)mock_mode, ctx->loaded_route_xml, ctx->ar_handle != NULL ? 1 : 0,
                      ctx->fn_pcm_open != NULL ? 1 : 0, (int)ctx->smartpa_protected,
@@ -2733,6 +2741,9 @@ int xr_audio_init(struct xr_audio_ctx *ctx, bool mock_mode) {
 
 void xr_audio_deinit(struct xr_audio_ctx *ctx) {
     if (!ctx || !ctx->initialized) return;
+#if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
+    uniodeck_audio_tap_shutdown();
+#endif
     xr_audio_reset_dsp_reprobe_state(ctx, true);
     for (size_t i = 0; i < XR_MAX_AUDIO_STREAMS; i++) {
         if (ctx->streams[i].in_use) {
@@ -4180,6 +4191,12 @@ int xr_audio_commit_render(struct xr_audio_ctx *ctx, uint32_t stream_id,
             s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, raw_stage, n_bytes);
             s->bit_perfect_bytes_tx += n_bytes;
             ctx->stat_bit_perfect_frames += chunk;
+#if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
+            if (uniodeck_audio_tap_has_client()) {
+                (void)uniodeck_audio_tap_submit_raw(s->sample_rate, s->channels, s->bit_width,
+                                                    bpf, 0ULL, raw_stage, chunk);
+            }
+#endif
             blk_peak = 1u;
 
             if (s->usb_dac_fd >= 0) {
@@ -4218,6 +4235,12 @@ int xr_audio_commit_render(struct xr_audio_ctx *ctx, uint32_t stream_id,
             ctx->stat_bit_perfect_frames += chunk;
             hw_frames = chunk;
             pcm_write_ptr = raw_stage;
+#if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
+            if (uniodeck_audio_tap_has_client()) {
+                (void)uniodeck_audio_tap_submit_raw(s->sample_rate, s->channels, s->bit_width,
+                                                    bpf, 0ULL, raw_stage, chunk);
+            }
+#endif
         } else {
             /* PATH B: Standard S16_LE pipeline (+ 88.2k..384k -> 48kHz anti-aliased SRC when s->sample_rate != hw_sr) */
             int16_t *in_s16 = (int16_t *)raw_stage;
@@ -4249,6 +4272,14 @@ int xr_audio_commit_render(struct xr_audio_ctx *ctx, uint32_t stream_id,
                         stage_buf[i] = (int16_t)(((int64_t)stage_buf[i] * v) / 1000000ll);
                     }
                 }
+#if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
+                /* Pre-speaker-DSP full-bandwidth 48 kHz S16LE tap (after SRC and volume_q20,
+                 * strictly before L/R swap, SpatialDap, 200% boost, 220Hz/115Hz HPF, and limiter). */
+                if (uniodeck_audio_tap_has_client()) {
+                    (void)uniodeck_audio_tap_submit_s16(hw_sr, s->channels, 0ULL,
+                                                        stage_buf, hw_frames);
+                }
+#endif
 
                 if (ctx->active_out_route == DIJUN_AUDIO_ROUTE_SPEAKER) {
                     /* 1. Landscape 180-deg Pre-Crossover L/R Auto-Swap (unity-gain, safe in BOTH protected & fail-safe modes,
