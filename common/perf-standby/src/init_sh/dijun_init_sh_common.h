@@ -610,6 +610,24 @@ static inline int dij_write_all_fd(int fd, const void *buf, size_t len)
     return 0;
 }
 
+#ifdef DIJ_TEST_HOOKS
+typedef int (*dij_test_copy_hook_fn)(int src_dfd, const char *src_name,
+                                     int dst_dfd, const char *dst_name,
+                                     mode_t dst_mode, int *out_sym_hit,
+                                     int *out_rc);
+
+static inline dij_test_copy_hook_fn *dij_test_copy_hook_slot(void)
+{
+    static dij_test_copy_hook_fn s_hook = NULL;
+    return &s_hook;
+}
+
+static inline void dij_test_set_copy_hook(dij_test_copy_hook_fn fn)
+{
+    *dij_test_copy_hook_slot() = fn;
+}
+#endif
+
 static inline int dij_copy_reg_nofollow(int src_dfd, const char *src_name,
                                  int dst_dfd, const char *dst_name,
                                  mode_t dst_mode, int *out_sym_hit)
@@ -617,6 +635,17 @@ static inline int dij_copy_reg_nofollow(int src_dfd, const char *src_name,
     if (out_sym_hit != NULL) {
         *out_sym_hit = 0;
     }
+#ifdef DIJ_TEST_HOOKS
+    {
+        dij_test_copy_hook_fn hook = *dij_test_copy_hook_slot();
+        if (hook != NULL) {
+            int hook_rc = 0;
+            if (hook(src_dfd, src_name, dst_dfd, dst_name, dst_mode, out_sym_hit, &hook_rc)) {
+                return hook_rc;
+            }
+        }
+    }
+#endif
     int sfd = openat(src_dfd, src_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0) {
         int err = errno;
@@ -680,6 +709,10 @@ static inline int dij_copy_reg_nofollow(int src_dfd, const char *src_name,
         }
     }
     close(sfd);
+    if (rc == 0 && total < (size_t)st.st_size) {
+        /* Source shrank mid-copy (e.g. concurrent WAL truncate/checkpoint or short read). */
+        rc = -EAGAIN;
+    }
     if (close(dfd) != 0 && rc == 0) {
         rc = -errno;
     }
@@ -1155,10 +1188,25 @@ static inline int dij_sql_run_pinned_at(const struct dij_sql_vtable *vt,
 }
 
 /* Zero-side-effect RO SQLite callback runner:
- * Copies .db (+ optional .db-wal) into a private 0700 temp directory under snap_base_dir
- * (when available) so running daemons experience zero lock contention and zero root-owned
- * sidecars are ever created in live directories. In dry-run without external TMPDIR,
- * falls back to URI immutable=1 or -readonly when -shm already exists. */
+ * Copies .db (+ optional .db-wal) into a private 0700 temp directory under
+ * <data_root>/vendor/dijun (production) or external TMPDIR (explicit dry_run),
+ * so running daemons experience zero lock contention and zero root-owned
+ * sidecars are ever created in live directories.
+ * Fail-closed invariants:
+ *   - Production (!dry_run): ANY snapshot directory creation/open/check failure
+ *     (EACCES/EPERM/ELOOP/ENOTDIR/ENOSPC/EROFS/EIO/etc.) returns a negative
+ *     errno immediately and NEVER falls through to the dry-run fallback path.
+ *   - WAL integrity & strict transient retry whitelist: ONLY ENOENT on <db>-wal
+ *     is treated as optional WAL absence; ONLY two explicit transient cases may
+ *     retry once after 50 ms: (1) live SQLite checkpoint removed -wal between
+ *     fstatat and openat (wrc == -ENOENT mapped to -EAGAIN), or (2)
+ *     dij_sql_run_pinned_at() returned -EBUSY or -EAGAIN. Any other error in
+ *     fstatat, file checks, snap.db/-wal copy (including -EIO and short-read/
+ *     truncation), or query cleans up the temp snapshot and returns immediately
+ *     without retrying or overwriting the first error.
+ *   - Explicit dry-run fallback (dry_run != 0 without usable external TMPDIR):
+ *     strictly probes main .db, -wal, and -shm and refuses immutable=1 when a
+ *     non-empty -wal is present. */
 static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
                               const char *data_root, int dry_run,
                               int db_dir_fd, const char *db_name,
@@ -1178,16 +1226,25 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
         }
         return -ELOOP;
     }
-    if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+    if (!S_ISREG(st.st_mode)) {
         return -EINVAL;
+    }
+    if (st.st_nlink != 1) {
+        return -EMLINK;
     }
 
     int snap_parent_fd = -1;
     int sym_hit = 0;
-    if (!dry_run && data_root != NULL && data_root[0] != '\0') {
+    if (!dry_run) {
+        if (data_root == NULL || data_root[0] == '\0') {
+            return -EINVAL;
+        }
         snap_parent_fd = dij_mkdir_p_rel_nofollow(data_root, "/vendor/dijun", 0755, O_PATH, &sym_hit);
         if (sym_hit && sym_cnt != NULL) {
             (*sym_cnt)++;
+        }
+        if (snap_parent_fd < 0) {
+            return sym_hit ? -ELOOP : snap_parent_fd;
         }
     } else {
         const char *tmpd = getenv("TMPDIR");
@@ -1201,7 +1258,7 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
                 }
             }
             if (!under_data) {
-                snap_parent_fd = dij_open_root_dir_checked(tmpd, O_PATH, &sym_hit);
+                snap_parent_fd = dij_open_root_dir_checked(tmpd, O_PATH, NULL);
             }
         }
     }
@@ -1211,6 +1268,7 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
         for (int snap_try = 0; snap_try < 2; ++snap_try) {
             char sname[128];
             int sfd = -1;
+            int sfd_err = 0;
             for (int attempt = 0; attempt < 8; ++attempt) {
                 uint64_t seq = dij_next_tmp_seq();
                 snprintf(sname, sizeof(sname), ".%s_%ld_%llu",
@@ -1219,15 +1277,21 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
                 if (mkdirat(snap_parent_fd, sname, 0700) == 0) {
                     sfd = openat(snap_parent_fd, sname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                     if (sfd < 0) {
+                        sfd_err = errno;
+                        if (sfd_err == ELOOP && sym_cnt != NULL) {
+                            (*sym_cnt)++;
+                        }
                         (void)unlinkat(snap_parent_fd, sname, AT_REMOVEDIR);
                     }
                     break;
                 }
-                if (errno != EEXIST) {
+                sfd_err = errno;
+                if (sfd_err != EEXIST) {
                     break;
                 }
             }
             if (sfd < 0) {
+                last_rc = (sfd_err != 0) ? -sfd_err : -EIO;
                 break;
             }
             int csym = 0;
@@ -1236,26 +1300,54 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
                 (*sym_cnt)++;
             }
             int rc = crc;
-            if (crc == 0) {
+            int retryable = 0;
+            if (rc == 0) {
                 char wal_name[DIJ_SH_NAME_CAP + 8];
                 snprintf(wal_name, sizeof(wal_name), "%s-wal", db_name);
                 struct stat wst;
-                if (fstatat(db_dir_fd, wal_name, &wst, AT_SYMLINK_NOFOLLOW) == 0) {
-                    if (S_ISLNK(wst.st_mode)) {
-                        if (sym_cnt != NULL) {
-                            (*sym_cnt)++;
-                        }
-                    } else if (S_ISREG(wst.st_mode) && wst.st_nlink == 1) {
-                        int wsym = 0;
-                        (void)dij_copy_reg_nofollow(db_dir_fd, wal_name, sfd, "snap.db-wal", 0600, &wsym);
-                        if (wsym && sym_cnt != NULL) {
-                            (*sym_cnt)++;
+                if (fstatat(db_dir_fd, wal_name, &wst, AT_SYMLINK_NOFOLLOW) != 0) {
+                    int werr = errno;
+                    if (werr != ENOENT) {
+                        rc = -werr;
+                    }
+                } else if (S_ISLNK(wst.st_mode)) {
+                    if (sym_cnt != NULL) {
+                        (*sym_cnt)++;
+                    }
+                    rc = -ELOOP;
+                } else if (!S_ISREG(wst.st_mode)) {
+                    rc = -EINVAL;
+                } else if (wst.st_nlink != 1) {
+                    rc = -EMLINK;
+                } else {
+                    int wsym = 0;
+                    int wrc = dij_copy_reg_nofollow(db_dir_fd, wal_name, sfd, "snap.db-wal", 0600, &wsym);
+                    if (wsym && sym_cnt != NULL) {
+                        (*sym_cnt)++;
+                    }
+                    if (wrc != 0) {
+                        if (wrc == -ENOENT) {
+                            /* Live SQLite checkpoint removed -wal between fstatat and
+                             * openat; snap.db may predate the checkpoint: allow one
+                             * transient retry. */
+                            rc = -EAGAIN;
+                            retryable = 1;
+                        } else {
+                            /* All other copy errors (EIO/EACCES/EPERM/ELOOP/ENOSPC/
+                             * EFBIG/short-read/truncation/etc.) fail closed immediately
+                             * without retrying or overwriting the first error. */
+                            rc = wrc;
                         }
                     }
                 }
+            }
+            if (rc == 0) {
                 /* Open private temp snapshot RW so SQLite replays snap.db-wal cleanly
                  * without touching live directory sidecars or contending on locks. */
                 rc = dij_sql_run_pinned_at(vt, sfd, "snap.db", DIJ_SQLITE_OPEN_RW, 0, cb, ctx);
+                if (rc == -EBUSY || rc == -EAGAIN) {
+                    retryable = 1;
+                }
             }
             (void)unlinkat(sfd, "snap.db", 0);
             (void)unlinkat(sfd, "snap.db-wal", 0);
@@ -1264,8 +1356,7 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
             close(sfd);
             (void)unlinkat(snap_parent_fd, sname, AT_REMOVEDIR);
             last_rc = rc;
-            if (rc == 0 || rc == -ELOOP || rc == -ENOENT || rc == -EINVAL ||
-                rc == -EMLINK || rc == -EFBIG) {
+            if (rc == 0 || !retryable) {
                 close(snap_parent_fd);
                 return rc;
             }
@@ -1277,29 +1368,130 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
         return last_rc;
     }
 
-    /* Dry-run fallback without snapshot dir: never create -wal/-shm in live directory. */
+    /* Explicit dry-run-only fallback when no external TMPDIR snapshot dir is available.
+     * Production (!dry_run) MUST never enter this path. */
+    if (!dry_run) {
+        return -EIO;
+    }
+    {
+        int probe_fd = openat(db_dir_fd, db_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (probe_fd < 0) {
+            int err = errno;
+            if (err == ELOOP && sym_cnt != NULL) {
+                (*sym_cnt)++;
+            }
+            return -err;
+        }
+        close(probe_fd);
+    }
     char wal_name[DIJ_SH_NAME_CAP + 8];
     char shm_name[DIJ_SH_NAME_CAP + 8];
     snprintf(wal_name, sizeof(wal_name), "%s-wal", db_name);
     snprintf(shm_name, sizeof(shm_name), "%s-shm", db_name);
-    struct stat wst, shmst;
-    int has_nonempty_wal = (fstatat(db_dir_fd, wal_name, &wst, AT_SYMLINK_NOFOLLOW) == 0 &&
-                            S_ISREG(wst.st_mode) && wst.st_size > 0);
-    int has_shm = (fstatat(db_dir_fd, shm_name, &shmst, AT_SYMLINK_NOFOLLOW) == 0 &&
-                   S_ISREG(shmst.st_mode));
+
+    int has_nonempty_wal = 0;
+    struct stat wst;
+    if (fstatat(db_dir_fd, wal_name, &wst, AT_SYMLINK_NOFOLLOW) != 0) {
+        int werr = errno;
+        if (werr != ENOENT) {
+            return -werr;
+        }
+    } else if (S_ISLNK(wst.st_mode)) {
+        if (sym_cnt != NULL) {
+            (*sym_cnt)++;
+        }
+        return -ELOOP;
+    } else if (!S_ISREG(wst.st_mode)) {
+        return -EINVAL;
+    } else if (wst.st_nlink != 1) {
+        return -EMLINK;
+    } else {
+        int wfd = openat(db_dir_fd, wal_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (wfd < 0) {
+            int werr = errno;
+            if (werr == ELOOP && sym_cnt != NULL) {
+                (*sym_cnt)++;
+            }
+            if (werr != ENOENT) {
+                return -werr;
+            }
+        } else {
+            struct stat wfst;
+            if (fstat(wfd, &wfst) != 0) {
+                int werr = errno;
+                close(wfd);
+                return -werr;
+            }
+            close(wfd);
+            if (!S_ISREG(wfst.st_mode)) {
+                return -EINVAL;
+            }
+            if (wfst.st_nlink != 1) {
+                return -EMLINK;
+            }
+            if (wfst.st_size > 0) {
+                has_nonempty_wal = 1;
+            }
+        }
+    }
+
+    int has_shm = 0;
+    struct stat shmst;
+    if (fstatat(db_dir_fd, shm_name, &shmst, AT_SYMLINK_NOFOLLOW) != 0) {
+        int serr = errno;
+        if (serr != ENOENT) {
+            return -serr;
+        }
+    } else if (S_ISLNK(shmst.st_mode)) {
+        if (sym_cnt != NULL) {
+            (*sym_cnt)++;
+        }
+        return -ELOOP;
+    } else if (!S_ISREG(shmst.st_mode)) {
+        return -EINVAL;
+    } else if (shmst.st_nlink != 1) {
+        return -EMLINK;
+    } else {
+        int shfd = openat(db_dir_fd, shm_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (shfd < 0) {
+            int serr = errno;
+            if (serr == ELOOP && sym_cnt != NULL) {
+                (*sym_cnt)++;
+            }
+            if (serr != ENOENT) {
+                return -serr;
+            }
+        } else {
+            struct stat shfst;
+            if (fstat(shfd, &shfst) != 0) {
+                int serr = errno;
+                close(shfd);
+                return -serr;
+            }
+            close(shfd);
+            if (!S_ISREG(shfst.st_mode)) {
+                return -EINVAL;
+            }
+            if (shfst.st_nlink != 1) {
+                return -EMLINK;
+            }
+            has_shm = 1;
+        }
+    }
+
     if (!has_nonempty_wal) {
         int rc = dij_sql_run_pinned_at(vt, db_dir_fd, db_name, DIJ_SQLITE_OPEN_RO, 1, cb, ctx);
-        if (rc == 0) {
-            return 0;
+        if (rc == 0 || !has_shm) {
+            return rc;
         }
+        return dij_sql_run_pinned_at(vt, db_dir_fd, db_name, DIJ_SQLITE_OPEN_RO, 0, cb, ctx);
     }
     if (has_shm) {
-        int rc = dij_sql_run_pinned_at(vt, db_dir_fd, db_name, DIJ_SQLITE_OPEN_RO, 0, cb, ctx);
-        if (rc == 0) {
-            return 0;
-        }
+        return dij_sql_run_pinned_at(vt, db_dir_fd, db_name, DIJ_SQLITE_OPEN_RO, 0, cb, ctx);
     }
-    return dij_sql_run_pinned_at(vt, db_dir_fd, db_name, DIJ_SQLITE_OPEN_RO, 1, cb, ctx);
+    /* Non-empty -wal without -shm in dry-run without external TMPDIR:
+     * never fall back to immutable=1 (which ignores -wal and reads stale data). */
+    return -EIO;
 }
 
 #endif /* DIJUN_INIT_SH_COMMON_H */

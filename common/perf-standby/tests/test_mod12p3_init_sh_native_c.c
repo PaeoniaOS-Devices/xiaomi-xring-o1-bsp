@@ -598,10 +598,754 @@ static void test_oobe_prefs_and_guard_suite(const char *wd, const struct dij_sql
     if (orig_cwd >= 0) {
         chk(chdir("/") == 0, "chdir to / simulating PID 1 init");
         struct dij_prefs_stats pst_rootcwd;
-        chk(dij_oobe_prefs_sync_run(&popts, &pst_rootcwd) == 0 && pst_rootcwd.oobe_done_in_db == 1,
+        chk(dij_oobe_prefs_sync_run(&popts, &pst_rootcwd) == 0 && pst_rootcwd.oobe_done_in_db == 1 &&
+            pst_rootcwd.access_denied == 0,
             "SQLite RO snapshot succeeds when cwd == / (O_PATH saved_cwd)");
         chk(fchdir(orig_cwd) == 0, "Restore cwd via fchdir(O_PATH)");
         close(orig_cwd);
+    }
+
+    /* 11. True ENOENT (clean empty /data) returns 0 with access_denied==0 (distinct from EACCES) */
+    char empty_root[DIJ_SH_PATH_CAP], empty_dr[DIJ_SH_PATH_CAP];
+    snprintf(empty_root, sizeof(empty_root), "%s/oobe_empty_root", wd);
+    snprintf(empty_dr, sizeof(empty_dr), "%s/data", empty_root);
+    chk(mkdir_p_test(empty_dr) == 0, "Create clean empty /data for ENOENT test");
+    struct dij_prefs_opts popts_empty;
+    struct dij_prefs_stats pst_empty;
+    memset(&popts_empty, 0, sizeof(popts_empty));
+    snprintf(popts_empty.root_pfx, sizeof(popts_empty.root_pfx), "%s", empty_root);
+    chk(dij_oobe_prefs_sync_run(&popts_empty, &pst_empty) == 0 &&
+        pst_empty.oobe_done_in_db == 0 && pst_empty.prefs_synced == 0 &&
+        pst_empty.access_denied == 0,
+        "Prefs sync clean ENOENT returns 0 with access_denied=0");
+
+    struct dij_guard_opts gopts_empty = gopts;
+    struct dij_guard_stats gst_empty;
+    snprintf(gopts_empty.root_pfx, sizeof(gopts_empty.root_pfx), "%s", empty_root);
+    gopts_empty.explicit_db[0] = '\0';
+    gopts_empty.explicit_meta_db[0] = '\0';
+    chk(dij_oobe_guard_run(&gopts_empty, &gst_empty, NULL) == 0 &&
+        strcmp(gst_empty.meta_state, "waiting_settingsdata_db") == 0 &&
+        gst_empty.restarts_sent == 0 && gst_empty.access_denied == 0,
+        "Guard clean ENOENT returns waiting_settingsdata_db with access_denied=0");
+
+    /* 12-16. Explicit EACCES negative matrix (non-root host process enforces DAC 000/0555) */
+    if (geteuid() != 0U) {
+        char eacc_root[DIJ_SH_PATH_CAP], eacc_dr[DIJ_SH_PATH_CAP];
+        char eacc_sd_pkg[DIJ_SH_PATH_CAP], eacc_sdb_dir[DIJ_SH_PATH_CAP], eacc_sdb[DIJ_SH_PATH_CAP];
+        char eacc_sb_pref_dir[DIJ_SH_PATH_CAP], eacc_sb_pref[DIJ_SH_PATH_CAP];
+        char eacc_mdb_root[DIJ_SH_PATH_CAP], eacc_mdb_dir[DIJ_SH_PATH_CAP], eacc_mdb[DIJ_SH_PATH_CAP];
+        char eacc_status[DIJ_SH_PATH_CAP];
+
+        snprintf(eacc_root, sizeof(eacc_root), "%s/oobe_eacces_root", wd);
+        snprintf(eacc_dr, sizeof(eacc_dr), "%s/data", eacc_root);
+        snprintf(eacc_sd_pkg, sizeof(eacc_sd_pkg), "%s/app/el1/0/database/com.ohos.settingsdata", eacc_dr);
+        snprintf(eacc_sdb_dir, sizeof(eacc_sdb_dir), "%s/entry/rdb", eacc_sd_pkg);
+        snprintf(eacc_sdb, sizeof(eacc_sdb), "%s/settingsdata.db", eacc_sdb_dir);
+        snprintf(eacc_sb_pref_dir, sizeof(eacc_sb_pref_dir),
+                 "%s/app/el1/0/base/com.ohos.sceneboard/preferences", eacc_dr);
+        snprintf(eacc_sb_pref, sizeof(eacc_sb_pref), "%s/OobePreferences_OobeManager", eacc_sb_pref_dir);
+        snprintf(eacc_mdb_root, sizeof(eacc_mdb_root),
+                 "%s/service/el1/public/database/distributeddata/meta", eacc_dr);
+        snprintf(eacc_mdb_dir, sizeof(eacc_mdb_dir), "%s/aa/single_ver/main", eacc_mdb_root);
+        snprintf(eacc_mdb, sizeof(eacc_mdb), "%s/gen_natural_store.db", eacc_mdb_dir);
+        snprintf(eacc_status, sizeof(eacc_status), "%s/vendor/dijun/oobe_eacces.status", eacc_dr);
+
+        chk(mkdir_p_test(eacc_sdb_dir) == 0 && mkdir_p_test(eacc_sb_pref_dir) == 0 &&
+            mkdir_p_test(eacc_mdb_dir) == 0,
+            "EACCES mkdir test tree");
+        chk(host_sql_exec(vt, eacc_sdb,
+            "CREATE TABLE SETTINGSDATA (ID INTEGER PRIMARY KEY, KEYWORD TEXT UNIQUE, VALUE TEXT);"
+            "CREATE TABLE USER_SETTINGSDATA_SECURE_100 (ID INTEGER PRIMARY KEY, KEYWORD TEXT UNIQUE, VALUE TEXT);"
+            "INSERT INTO SETTINGSDATA (KEYWORD, VALUE) VALUES ('device_provisioned', '1');"
+            "INSERT INTO USER_SETTINGSDATA_SECURE_100 (KEYWORD, VALUE) VALUES ('user_setup_complete', '1');") == 0,
+            "EACCES create OOBE-done settingsdata.db");
+        chk(write_text_file(eacc_sb_pref, xml0, strlen(xml0)) == 0, "EACCES create SceneBoard pref=0");
+        /* Plant BROKEN distributeddata meta DB (missing settingsdata entry) so any EACCES->ENOENT
+         * misclassification would falsely fire guard_try_bounded_restart against PID 5150! */
+        chk(host_sql_exec(vt, eacc_mdb,
+            "CREATE TABLE sync_data (key BLOB PRIMARY KEY, value BLOB, flag INTEGER);"
+            "CREATE TABLE local_data (key BLOB PRIMARY KEY, value BLOB, timestamp INTEGER, hash_key BLOB);"
+            "INSERT INTO sync_data VALUES (CAST('KvStoreMetaData###d0###0###default###com.ohos.other###other' AS BLOB), X'7B7D', 0);") == 0,
+            "EACCES create broken distributeddata meta DB");
+
+        struct dij_prefs_opts epopts;
+        struct dij_prefs_stats epst;
+        memset(&epopts, 0, sizeof(epopts));
+        snprintf(epopts.root_pfx, sizeof(epopts.root_pfx), "%s", eacc_root);
+        snprintf(epopts.status_file, sizeof(epopts.status_file), "%s", eacc_status);
+
+        struct dij_guard_opts egopts = gopts;
+        struct dij_guard_stats egst;
+        snprintf(egopts.root_pfx, sizeof(egopts.root_pfx), "%s", eacc_root);
+        egopts.explicit_db[0] = '\0';
+        egopts.explicit_meta_db[0] = '\0';
+
+        /* 12. settingsdata package dir chmod 000 (simulates appdat:dir:search DENY) */
+        chk(chmod(eacc_sd_pkg, 0000) == 0, "chmod 000 settingsdata dir");
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == -EACCES &&
+            epst.access_denied == 1 && epst.oobe_done_in_db == 0 && epst.prefs_synced == 0,
+            "Prefs sync returns -EACCES (not 0/ENOENT) when settingsdata dir is 000");
+        char *st_txt = read_text_file(eacc_status, NULL);
+        chk(st_txt != NULL && strstr(st_txt, "meta_state=access_denied\n") != NULL &&
+            strstr(st_txt, "access_denied=1\n") != NULL,
+            "Prefs sync status file records meta_state=access_denied & access_denied=1");
+        free(st_txt);
+        epopts.dry_run = 1;
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == -EACCES && epst.access_denied == 1,
+            "Prefs sync --dry-run also returns -EACCES on settingsdata dir 000");
+        epopts.dry_run = 0;
+
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_settingsdata") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES with restarts_sent==0 (never misclassifies EACCES as !has_sdb)");
+        egopts.sync_prefs_only = 1;
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_settingsdata") == 0 &&
+            egst.access_denied == 1,
+            "Guard --sync-prefs-only returns -EACCES on settingsdata dir 000");
+        egopts.sync_prefs_only = 0;
+        chk(chmod(eacc_sd_pkg, 0755) == 0, "Restore settingsdata dir 0755");
+
+        /* 13. settingsdata.db file chmod 000 (simulates appdat:file:open DENY) */
+        chk(chmod(eacc_sdb, 0000) == 0, "chmod 000 settingsdata.db");
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == -EACCES &&
+            epst.access_denied == 1 && epst.oobe_done_in_db == 0,
+            "Prefs sync returns -EACCES when settingsdata.db file is 000");
+        epopts.dry_run = 1;
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == -EACCES && epst.access_denied == 1,
+            "Prefs sync --dry-run returns -EACCES when settingsdata.db file is 000");
+        epopts.dry_run = 0;
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_settingsdata") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES with restarts_sent==0 when settingsdata.db file is 000");
+        chk(chmod(eacc_sdb, 0644) == 0, "Restore settingsdata.db 0644");
+
+        /* 14a. Existing SceneBoard OobePreferences_OobeManager chmod 000 (read denied, never clobbered) */
+        chk(chmod(eacc_sb_pref, 0000) == 0, "chmod 000 SceneBoard pref file");
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == -EACCES &&
+            epst.oobe_done_in_db == 1 && epst.prefs_synced == 0 && epst.access_denied == 1,
+            "Prefs sync returns -EACCES on unreadable SceneBoard pref file without clobbering");
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_prefs") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES (access_denied_prefs) on unreadable SceneBoard pref file");
+        chk(chmod(eacc_sb_pref, 0644) == 0, "Restore SceneBoard pref file 0644");
+        char *orig_chk = read_text_file(eacc_sb_pref, NULL);
+        chk(orig_chk != NULL && strstr(orig_chk, ">0</string>") != NULL,
+            "Unreadable SceneBoard pref file remained untouched after fail-closed EACCES");
+        free(orig_chk);
+
+        /* 14b. SceneBoard preferences/ dir chmod 0555 (write denied) */
+        chk(chmod(eacc_sb_pref_dir, 0555) == 0, "chmod 0555 SceneBoard preferences dir");
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == -EACCES &&
+            epst.oobe_done_in_db == 1 && epst.prefs_synced == 0 && epst.access_denied == 1,
+            "Prefs sync returns -EACCES on read-only SceneBoard preferences dir");
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_prefs") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES (access_denied_prefs) on read-only SceneBoard preferences dir");
+        chk(chmod(eacc_sb_pref_dir, 0755) == 0, "Restore SceneBoard preferences dir 0755");
+
+        /* 15. distributeddata meta dir chmod 000 & gen_natural_store.db chmod 000 */
+        chk(chmod(eacc_mdb_root, 0000) == 0, "chmod 000 distributeddata/meta dir");
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_meta") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES (access_denied_meta) with restarts_sent==0 when meta dir is 000");
+        chk(chmod(eacc_mdb_root, 0755) == 0, "Restore distributeddata/meta dir 0755");
+
+        chk(chmod(eacc_mdb, 0000) == 0, "chmod 000 gen_natural_store.db");
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_meta") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES (access_denied_meta) with restarts_sent==0 when meta DB is 000");
+        chk(chmod(eacc_mdb, 0644) == 0, "Restore gen_natural_store.db 0644");
+
+        /* 16. Unreadable proc_root chmod 000 when meta is broken -> access_denied_proc */
+        char eacc_proc[DIJ_SH_PATH_CAP];
+        snprintf(eacc_proc, sizeof(eacc_proc), "%s/eacc_proc", wd);
+        chk(mkdir_p_test(eacc_proc) == 0 && chmod(eacc_proc, 0000) == 0, "chmod 000 mock proc dir");
+        struct dij_guard_opts egproc = egopts;
+        snprintf(egproc.proc_root, sizeof(egproc.proc_root), "%s", eacc_proc);
+        chk(dij_oobe_guard_run(&egproc, &egst, NULL) == -EACCES &&
+            strcmp(egst.meta_state, "access_denied_proc") == 0 &&
+            egst.access_denied == 1 && egst.restarts_sent == 0,
+            "Guard returns -EACCES (access_denied_proc) when proc_root is unreadable");
+        chk(chmod(eacc_proc, 0755) == 0, "Restore mock proc dir 0755");
+
+        /* Positive verification after restoring permissions: reset pref=0, then prefs sync & guard both succeed cleanly */
+        chk(write_text_file(eacc_sb_pref, xml0, strlen(xml0)) == 0, "Reset SceneBoard pref=0 after EACCES matrix");
+        chk(dij_oobe_prefs_sync_run(&epopts, &epst) == 0 &&
+            epst.oobe_done_in_db == 1 && epst.prefs_synced == 1 && epst.access_denied == 0,
+            "Prefs sync succeeds cleanly once EACCES is cleared");
+        chk(dij_oobe_guard_run(&egopts, &egst, NULL) == 0 &&
+            strcmp(egst.meta_state, "restarted_settingsdata") == 0 &&
+            egst.restarts_sent == 1 && egst.access_denied == 0,
+            "Guard heals broken meta cleanly once EACCES is cleared");
+    }
+}
+
+static int count_dir_entries_with_prefix(const char *dir_path, const char *prefix)
+{
+    DIR *dp = opendir(dir_path);
+    if (dp == NULL) {
+        return -1;
+    }
+    size_t plen = strlen(prefix);
+    int cnt = 0;
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, prefix, plen) == 0) {
+            cnt++;
+        }
+    }
+    closedir(dp);
+    return cnt;
+}
+
+struct counting_meta_cb_ctx {
+    struct guard_meta_eval ev;
+    int calls;
+    int inject_first_rc;
+};
+
+static int counting_meta_eval_cb(const struct dij_sql_vtable *vt, dij_sqlite3 *db, void *arg)
+{
+    struct counting_meta_cb_ctx *c = (struct counting_meta_cb_ctx *)arg;
+    c->calls++;
+    if (c->calls == 1 && c->inject_first_rc != 0) {
+        return c->inject_first_rc;
+    }
+    return guard_meta_eval_cb(vt, db, &c->ev);
+}
+
+#ifdef DIJ_TEST_HOOKS
+struct wal_copy_hook_state {
+    const char *match_src;
+    const char *match_dst;
+    int fail_times;
+    int inject_rc;
+    int matched_calls;
+};
+
+static struct wal_copy_hook_state g_wal_hook_st;
+
+static int test_copy_inject_hook(int src_dfd, const char *src_name,
+                                 int dst_dfd, const char *dst_name,
+                                 mode_t dst_mode, int *out_sym_hit,
+                                 int *out_rc)
+{
+    (void)src_dfd;
+    (void)dst_dfd;
+    (void)dst_mode;
+    (void)out_sym_hit;
+    if (g_wal_hook_st.match_src != NULL &&
+        (src_name == NULL || strcmp(src_name, g_wal_hook_st.match_src) != 0)) {
+        return 0;
+    }
+    if (g_wal_hook_st.match_dst != NULL &&
+        (dst_name == NULL || strcmp(dst_name, g_wal_hook_st.match_dst) != 0)) {
+        return 0;
+    }
+    g_wal_hook_st.matched_calls++;
+    if (g_wal_hook_st.matched_calls <= g_wal_hook_st.fail_times) {
+        *out_rc = g_wal_hook_st.inject_rc;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+static void test_snap_dir_and_wal_failclosed_suite(const char *wd, const struct dij_sql_vtable *vt)
+{
+    char root[DIJ_SH_PATH_CAP], dr[DIJ_SH_PATH_CAP];
+    char sdb_dir[DIJ_SH_PATH_CAP], sdb_p[DIJ_SH_PATH_CAP], sdb_wal[DIJ_SH_PATH_CAP];
+    char pref_dir[DIJ_SH_PATH_CAP], pref_p[DIJ_SH_PATH_CAP];
+    char mdb_dir[DIJ_SH_PATH_CAP], mdb_p[DIJ_SH_PATH_CAP], mdb_wal[DIJ_SH_PATH_CAP];
+    char proc_dir[DIJ_SH_PATH_CAP], p_target[DIJ_SH_PATH_CAP], fpath[DIJ_SH_PATH_CAP];
+    char snap_dir[DIJ_SH_PATH_CAP], snap_outside[DIJ_SH_PATH_CAP], snap_status[DIJ_SH_PATH_CAP];
+
+    snprintf(root, sizeof(root), "%s/snap_wal_fc_root", wd);
+    snprintf(dr, sizeof(dr), "%s/data", root);
+    snprintf(sdb_dir, sizeof(sdb_dir), "%s/app/el1/0/database/com.ohos.settingsdata/entry/rdb", dr);
+    snprintf(sdb_p, sizeof(sdb_p), "%s/settingsdata.db", sdb_dir);
+    snprintf(sdb_wal, sizeof(sdb_wal), "%s/settingsdata.db-wal", sdb_dir);
+    snprintf(pref_dir, sizeof(pref_dir), "%s/app/el1/0/base/com.ohos.sceneboard/preferences", dr);
+    snprintf(pref_p, sizeof(pref_p), "%s/OobePreferences_OobeManager", pref_dir);
+    snprintf(mdb_dir, sizeof(mdb_dir), "%s/service/el1/public/database/distributeddata/meta/aa/single_ver/main", dr);
+    snprintf(mdb_p, sizeof(mdb_p), "%s/gen_natural_store.db", mdb_dir);
+    snprintf(mdb_wal, sizeof(mdb_wal), "%s/gen_natural_store.db-wal", mdb_dir);
+    snprintf(proc_dir, sizeof(proc_dir), "%s/snap_wal_mock_proc", wd);
+    snprintf(p_target, sizeof(p_target), "%s/5250", proc_dir);
+    snprintf(snap_dir, sizeof(snap_dir), "%s/vendor/dijun", dr);
+    snprintf(snap_outside, sizeof(snap_outside), "%s/outside_snap_target", wd);
+    snprintf(snap_status, sizeof(snap_status), "%s/oobe_datashare_guard.status", snap_dir);
+
+    chk(mkdir_p_test(sdb_dir) == 0 && mkdir_p_test(pref_dir) == 0 &&
+        mkdir_p_test(mdb_dir) == 0 && mkdir_p_test(p_target) == 0 &&
+        mkdir_p_test(snap_outside) == 0,
+        "Snap/WAL fail-closed mkdir test tree");
+
+    const char *xml0 =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<preferences version=\"1.0\">\n"
+        "    <string key=\"device_provisioned\">0</string>\n"
+        "</preferences>\n";
+    chk(write_text_file(pref_p, xml0, strlen(xml0)) == 0, "Snap/WAL write pref=0");
+
+    snprintf(fpath, sizeof(fpath), "%s/comm", p_target);
+    chk(write_text_file(fpath, "os.settingsdata\n", 16U) == 0, "Snap/WAL write mock proc comm");
+    snprintf(fpath, sizeof(fpath), "%s/cmdline", p_target);
+    chk(write_text_file(fpath, "com.ohos.settingsdata\0", 22U) == 0, "Snap/WAL write mock proc cmdline");
+
+    /* Seed stale main .db files checkpointed cleanly:
+     *   - settingsdata.db main file: user_setup_complete='0' (incomplete)
+     *   - gen_natural_store.db main file: ONLY 'other' entry (stale/broken -> would trigger restart if WAL ignored!) */
+    chk(host_sql_exec(vt, sdb_p,
+        "PRAGMA journal_mode=WAL;"
+        "CREATE TABLE SETTINGSDATA (ID INTEGER PRIMARY KEY, KEYWORD TEXT UNIQUE, VALUE TEXT);"
+        "CREATE TABLE USER_SETTINGSDATA_SECURE_100 (ID INTEGER PRIMARY KEY, KEYWORD TEXT UNIQUE, VALUE TEXT);"
+        "INSERT INTO SETTINGSDATA (KEYWORD, VALUE) VALUES ('device_provisioned', '1');"
+        "INSERT INTO USER_SETTINGSDATA_SECURE_100 (KEYWORD, VALUE) VALUES ('user_setup_complete', '0');"
+        "PRAGMA wal_checkpoint(TRUNCATE);") == 0,
+        "Snap/WAL seed stale main settingsdata.db");
+    chk(host_sql_exec(vt, mdb_p,
+        "PRAGMA journal_mode=WAL;"
+        "CREATE TABLE sync_data (key BLOB PRIMARY KEY, value BLOB, flag INTEGER);"
+        "CREATE TABLE local_data (key BLOB PRIMARY KEY, value BLOB, timestamp INTEGER, hash_key BLOB);"
+        "INSERT INTO sync_data VALUES (CAST('KvStoreMetaData###d0###0###default###com.ohos.other###other' AS BLOB), X'7B7D', 0);"
+        "INSERT INTO local_data VALUES (CAST('KvStoreMetaData###d0###0###default###com.ohos.other###other###/p' AS BLOB), X'7B7D', 0, X'00');"
+        "PRAGMA wal_checkpoint(TRUNCATE);") == 0,
+        "Snap/WAL seed stale main gen_natural_store.db");
+
+    /* Hold open WAL connections with autocheckpoint disabled so the healthy state
+     * lives exclusively in -wal while main .db remains stale/broken on disk. */
+    dij_sqlite3 *hold_sdb = NULL;
+    dij_sqlite3 *hold_mdb = NULL;
+    chk(vt->open_v2(sdb_p, &hold_sdb, DIJ_SQLITE_OPEN_RW, NULL) == DIJ_SQLITE_OK && hold_sdb != NULL,
+        "Snap/WAL open live writer handle for settingsdata.db");
+    chk(vt->open_v2(mdb_p, &hold_mdb, DIJ_SQLITE_OPEN_RW, NULL) == DIJ_SQLITE_OK && hold_mdb != NULL,
+        "Snap/WAL open live writer handle for gen_natural_store.db");
+    if (hold_sdb != NULL) {
+        char *err = NULL;
+        int rc = vt->exec_sql(hold_sdb,
+            "PRAGMA wal_autocheckpoint=0;"
+            "UPDATE USER_SETTINGSDATA_SECURE_100 SET VALUE='1' WHERE KEYWORD='user_setup_complete';",
+            NULL, NULL, &err);
+        if (err && vt->free_mem) vt->free_mem(err);
+        chk(rc == DIJ_SQLITE_OK, "Snap/WAL commit user_setup_complete=1 into settingsdata.db-wal");
+    }
+    if (hold_mdb != NULL) {
+        char *err = NULL;
+        int rc = vt->exec_sql(hold_mdb,
+            "PRAGMA wal_autocheckpoint=0;"
+            "INSERT INTO sync_data VALUES (CAST('KvStoreMetaData###d0###0###default###com.ohos.settingsdata###settingsdata' AS BLOB), X'7B7D', 0);"
+            "INSERT INTO local_data VALUES (CAST('KvStoreMetaData###d0###0###default###com.ohos.settingsdata###settingsdata###/p' AS BLOB), X'7B7D', 0, X'01');",
+            NULL, NULL, &err);
+        if (err && vt->free_mem) vt->free_mem(err);
+        chk(rc == DIJ_SQLITE_OK, "Snap/WAL commit healthy settingsdata meta into gen_natural_store.db-wal");
+    }
+
+    struct stat wst_s, wst_m;
+    chk(lstat(sdb_wal, &wst_s) == 0 && S_ISREG(wst_s.st_mode) && wst_s.st_size > 0,
+        "Snap/WAL settingsdata.db-wal exists and is non-empty");
+    chk(lstat(mdb_wal, &wst_m) == 0 && S_ISREG(wst_m.st_mode) && wst_m.st_size > 0,
+        "Snap/WAL gen_natural_store.db-wal exists and is non-empty");
+
+    struct dij_prefs_opts popts;
+    struct dij_prefs_stats pst;
+    memset(&popts, 0, sizeof(popts));
+    snprintf(popts.root_pfx, sizeof(popts.root_pfx), "%s", root);
+
+    struct dij_guard_opts gopts;
+    struct dij_guard_stats gst;
+    memset(&gopts, 0, sizeof(gopts));
+    gopts.poll_ms = 100;
+    gopts.max_restarts = 2;
+    gopts.cooldown_sec = 0;
+    gopts.no_sdb_heal_sec = 0;
+    gopts.no_real_kill = 1;
+    snprintf(gopts.root_pfx, sizeof(gopts.root_pfx), "%s", root);
+    snprintf(gopts.proc_root, sizeof(gopts.proc_root), "%s", proc_dir);
+
+    /* Positive WAL replay sanity check */
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == 0 &&
+        strcmp(gst.meta_state, "healthy") == 0 &&
+        gst.oobe_done_in_db == 1 && gst.restarts_sent == 0 && gst.access_denied == 0,
+        "Snap/WAL positive replay reads healthy WAL state with restarts_sent==0");
+    chk(write_text_file(pref_p, xml0, strlen(xml0)) == 0, "Snap/WAL reset pref=0");
+
+    int mdb_dfd = open(mdb_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    chk(mdb_dfd >= 0, "Snap/WAL open mdb_dir fd");
+
+    /* 17. Snapshot directory /data/vendor/dijun is a symlink (ELOOP) -> strict Fail-Closed, restarts_sent==0 */
+    (void)unlink(snap_status);
+    chk(rmdir(snap_dir) == 0 && symlink(snap_outside, snap_dir) == 0,
+        "Replace /data/vendor/dijun with symlink");
+    if (mdb_dfd >= 0) {
+        struct guard_meta_eval ev;
+        memset(&ev, 0, sizeof(ev));
+        int sym_cnt = 0;
+        int src = dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                                     "ut_sym_snap", guard_meta_eval_cb, &ev, &sym_cnt);
+        chk(src == -ELOOP && sym_cnt >= 1 && ev.has_schema == 0,
+            "dij_sql_ro_snap_at(dry_run=0) returns -ELOOP on symlink snapshot dir (never falls back to dry-run)");
+
+        int empty_rc = dij_sql_ro_snap_at(vt, "", 0, mdb_dfd, "gen_natural_store.db",
+                                          "ut_empty_dr", guard_meta_eval_cb, &ev, &sym_cnt);
+        chk(empty_rc == -EINVAL,
+            "dij_sql_ro_snap_at(dry_run=0, empty data_root) returns -EINVAL fail-closed");
+    }
+    chk(dij_oobe_prefs_sync_run(&popts, &pst) == -ELOOP &&
+        pst.snap_error == 1 && pst.symlinks_rejected >= 1 && pst.prefs_synced == 0,
+        "Prefs sync returns -ELOOP fail-closed on symlink snapshot dir");
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -ELOOP &&
+        strcmp(gst.meta_state, "snap_error_settingsdata") == 0 &&
+        gst.symlinks_rejected >= 1 && gst.restarts_sent == 0,
+        "Guard returns -ELOOP with restarts_sent==0 on symlink snapshot dir (has_sdb=1)");
+
+    /* Also verify Branch A (!has_sdb && has_mdb with no_sdb_heal_sec=0) stays restarts_sent==0 */
+    struct dij_guard_opts g_nosdb = gopts;
+    snprintf(g_nosdb.explicit_db, sizeof(g_nosdb.explicit_db), "%s/nonexistent_sdb.db", dr);
+    chk(dij_oobe_guard_run(&g_nosdb, &gst, NULL) == -ELOOP &&
+        strcmp(gst.meta_state, "snap_error_meta") == 0 &&
+        gst.symlinks_rejected >= 1 && gst.restarts_sent == 0,
+        "Guard returns -ELOOP with restarts_sent==0 on symlink snapshot dir (!has_sdb branch)");
+
+    /* Non-symlink ENOTDIR on /data/vendor/dijun (regular file) -> production fails closed with -ENOTDIR */
+    chk(unlink(snap_dir) == 0 && write_text_file(snap_dir, "not_a_dir", 9U) == 0,
+        "Replace /data/vendor/dijun with regular file");
+    if (mdb_dfd >= 0) {
+        struct guard_meta_eval ev;
+        memset(&ev, 0, sizeof(ev));
+        int sym_cnt = 0;
+        int nrc = dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                                     "ut_notdir_snap", guard_meta_eval_cb, &ev, &sym_cnt);
+        chk(nrc == -ENOTDIR && ev.has_schema == 0,
+            "dij_sql_ro_snap_at(dry_run=0) returns -ENOTDIR on non-dir snapshot path");
+    }
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -ENOTDIR &&
+        strcmp(gst.meta_state, "snap_error_settingsdata") == 0 &&
+        gst.restarts_sent == 0,
+        "Guard returns -ENOTDIR with restarts_sent==0 on non-dir snapshot path");
+    chk(unlink(snap_dir) == 0 && mkdir(snap_dir, 0755) == 0,
+        "Restore /data/vendor/dijun directory");
+
+    /* 18a. Symlink -wal on stale broken meta DB -> -ELOOP fail-closed & restarts_sent==0 */
+    char wsym_dir[DIJ_SH_PATH_CAP], wsym_db[DIJ_SH_PATH_CAP], wsym_wal[DIJ_SH_PATH_CAP];
+    snprintf(wsym_dir, sizeof(wsym_dir), "%s/wal_sym_case", wd);
+    snprintf(wsym_db, sizeof(wsym_db), "%s/gen_natural_store.db", wsym_dir);
+    snprintf(wsym_wal, sizeof(wsym_wal), "%s/gen_natural_store.db-wal", wsym_dir);
+    chk(mkdir_p_test(wsym_dir) == 0 &&
+        host_sql_exec(vt, wsym_db,
+            "CREATE TABLE sync_data (key BLOB PRIMARY KEY, value BLOB, flag INTEGER);"
+            "INSERT INTO sync_data VALUES (CAST('KvStoreMetaData###d0###0###default###com.ohos.other###other' AS BLOB), X'7B7D', 0);") == 0 &&
+        symlink("/dev/null", wsym_wal) == 0,
+        "Create stale meta DB with symlink -wal");
+    int wsym_dfd = open(wsym_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (wsym_dfd >= 0) {
+        struct guard_meta_eval ev;
+        memset(&ev, 0, sizeof(ev));
+        int sym_cnt = 0;
+        chk(dij_sql_ro_snap_at(vt, dr, 0, wsym_dfd, "gen_natural_store.db",
+                               "ut_wsym_prod", guard_meta_eval_cb, &ev, &sym_cnt) == -ELOOP &&
+            sym_cnt >= 1 && ev.has_schema == 0,
+            "dij_sql_ro_snap_at(dry_run=0) returns -ELOOP on symlink -wal");
+        sym_cnt = 0;
+        chk(dij_sql_ro_snap_at(vt, dr, 1, wsym_dfd, "gen_natural_store.db",
+                               "ut_wsym_dry", guard_meta_eval_cb, &ev, &sym_cnt) == -ELOOP &&
+            sym_cnt >= 1 && ev.has_schema == 0,
+            "dij_sql_ro_snap_at(dry_run=1) returns -ELOOP on symlink -wal");
+        close(wsym_dfd);
+    }
+    struct dij_guard_opts g_wsym = gopts;
+    snprintf(g_wsym.explicit_meta_db, sizeof(g_wsym.explicit_meta_db), "%s", wsym_db);
+    chk(dij_oobe_guard_run(&g_wsym, &gst, NULL) == -ELOOP &&
+        strcmp(gst.meta_state, "snap_error_meta") == 0 &&
+        gst.symlinks_rejected >= 1 && gst.restarts_sent == 0,
+        "Guard returns -ELOOP with restarts_sent==0 when meta -wal is a symlink");
+
+    /* 18b. Main .db readable (0644, stale broken rows) but -wal is chmod 000 (EACCES):
+     * must propagate -EACCES fail-closed and NEVER read stale main .db or restart SettingsData */
+    if (geteuid() != 0U) {
+        const char *saved_tmp_ptr = getenv("TMPDIR");
+        char saved_tmp[DIJ_SH_PATH_CAP];
+        int had_tmp = 0;
+        if (saved_tmp_ptr != NULL && strlen(saved_tmp_ptr) < sizeof(saved_tmp)) {
+            snprintf(saved_tmp, sizeof(saved_tmp), "%s", saved_tmp_ptr);
+            had_tmp = 1;
+        }
+        unsetenv("TMPDIR");
+
+        chk(chmod(mdb_wal, 0000) == 0, "chmod 000 gen_natural_store.db-wal");
+        if (mdb_dfd >= 0) {
+            struct guard_meta_eval ev;
+            memset(&ev, 0, sizeof(ev));
+            int sym_cnt = 0;
+            chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                                   "ut_wal_eacc_prod", guard_meta_eval_cb, &ev, &sym_cnt) == -EACCES &&
+                ev.has_schema == 0,
+                "dij_sql_ro_snap_at(dry_run=0) propagates -EACCES when -wal is chmod 000");
+            chk(dij_sql_ro_snap_at(vt, dr, 1, mdb_dfd, "gen_natural_store.db",
+                                   "ut_wal_eacc_dry", guard_meta_eval_cb, &ev, &sym_cnt) == -EACCES &&
+                ev.has_schema == 0,
+                "dij_sql_ro_snap_at(dry_run=1, no TMPDIR) propagates -EACCES when -wal is chmod 000");
+        }
+        chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -EACCES &&
+            strcmp(gst.meta_state, "access_denied_meta") == 0 &&
+            gst.access_denied == 1 && gst.restarts_sent == 0,
+            "Guard propagates -EACCES with restarts_sent==0 when meta -wal is chmod 000 (no stale DB restart)");
+        gopts.dry_run = 1;
+        chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -EACCES &&
+            strcmp(gst.meta_state, "access_denied_meta") == 0 &&
+            gst.access_denied == 1 && gst.restarts_sent == 0,
+            "Guard --dry-run propagates -EACCES with restarts_sent==0 when meta -wal is chmod 000");
+        gopts.dry_run = 0;
+        chk(chmod(mdb_wal, 0644) == 0, "Restore gen_natural_store.db-wal 0644");
+
+        /* Also verify readable settingsdata.db + chmod 000 settingsdata.db-wal */
+        chk(write_text_file(pref_p, xml0, strlen(xml0)) == 0, "Reset pref=0 before sdb-wal chmod 000");
+        chk(chmod(sdb_wal, 0000) == 0, "chmod 000 settingsdata.db-wal");
+        chk(dij_oobe_prefs_sync_run(&popts, &pst) == -EACCES &&
+            pst.access_denied == 1 && pst.oobe_done_in_db == 0 && pst.prefs_synced == 0,
+            "Prefs sync propagates -EACCES when settingsdata.db-wal is chmod 000");
+        popts.dry_run = 1;
+        chk(dij_oobe_prefs_sync_run(&popts, &pst) == -EACCES && pst.access_denied == 1,
+            "Prefs sync --dry-run propagates -EACCES when settingsdata.db-wal is chmod 000");
+        popts.dry_run = 0;
+        chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -EACCES &&
+            strcmp(gst.meta_state, "access_denied_settingsdata") == 0 &&
+            gst.access_denied == 1 && gst.restarts_sent == 0,
+            "Guard propagates -EACCES with restarts_sent==0 when settingsdata.db-wal is chmod 000");
+        chk(chmod(sdb_wal, 0644) == 0, "Restore settingsdata.db-wal 0644");
+
+        /* Read-only snapshot parent dir (chmod 0555) propagates -EACCES (never masked as -EIO) */
+        chk(chmod(snap_dir, 0555) == 0, "chmod 0555 /data/vendor/dijun");
+        if (mdb_dfd >= 0) {
+            struct guard_meta_eval ev;
+            memset(&ev, 0, sizeof(ev));
+            int sym_cnt = 0;
+            chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                                   "ut_ro_snapdir", guard_meta_eval_cb, &ev, &sym_cnt) == -EACCES &&
+                ev.has_schema == 0,
+                "dij_sql_ro_snap_at(dry_run=0) propagates -EACCES on chmod 0555 snapshot dir");
+        }
+        chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -EACCES &&
+            strcmp(gst.meta_state, "access_denied_settingsdata") == 0 &&
+            gst.access_denied == 1 && gst.restarts_sent == 0,
+            "Guard propagates -EACCES with restarts_sent==0 on chmod 0555 snapshot dir");
+        chk(chmod(snap_dir, 0755) == 0, "Restore /data/vendor/dijun 0755");
+
+        if (had_tmp) {
+            setenv("TMPDIR", saved_tmp, 1);
+        }
+
+        /* Clean recovery once permissions are restored */
+        chk(dij_oobe_guard_run(&gopts, &gst, NULL) == 0 &&
+            strcmp(gst.meta_state, "healthy") == 0 &&
+            gst.oobe_done_in_db == 1 && gst.restarts_sent == 0 && gst.access_denied == 0 &&
+            gst.snap_error == 0,
+            "Guard recovers cleanly to healthy after restoring WAL & snapshot dir permissions");
+    }
+
+    /* 19. Strict transient retry whitelist for dij_sql_run_pinned_at() return codes
+     * (runs in both production build without DIJ_TEST_HOOKS and hooked test build). */
+    if (mdb_dfd >= 0) {
+        struct counting_meta_cb_ctx cctx;
+        int sym_cnt = 0;
+
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.inject_first_rc = -EBUSY;
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_cb_ebusy", counting_meta_eval_cb, &cctx, &sym_cnt) == 0 &&
+            cctx.calls == 2 && cctx.ev.meta_ok == 1 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_cb_ebusy_") == 0,
+            "dij_sql_ro_snap_at retries once on -EBUSY from dij_sql_run_pinned_at and cleans snap dir");
+
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.inject_first_rc = -EAGAIN;
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_cb_eagain", counting_meta_eval_cb, &cctx, &sym_cnt) == 0 &&
+            cctx.calls == 2 && cctx.ev.meta_ok == 1 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_cb_eagain_") == 0,
+            "dij_sql_ro_snap_at retries once on -EAGAIN from dij_sql_run_pinned_at and cleans snap dir");
+
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.inject_first_rc = -EIO;
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_cb_eio", counting_meta_eval_cb, &cctx, &sym_cnt) == -EIO &&
+            cctx.calls == 1 && cctx.ev.has_schema == 0 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_cb_eio_") == 0,
+            "dij_sql_ro_snap_at fails immediately without retry on -EIO from dij_sql_run_pinned_at");
+    }
+
+#ifdef DIJ_TEST_HOOKS
+    /* 20. Scenario A: first -wal copy returns -EIO (second copy would succeed) ->
+     * strict whitelist MUST NOT retry or mask the first -EIO, cleans snapshot dir,
+     * keeps restarts_sent==0 and increments snap_error; subsequent independent call recovers. */
+    dij_test_set_copy_hook(test_copy_inject_hook);
+    if (mdb_dfd >= 0) {
+        struct counting_meta_cb_ctx cctx;
+        int sym_cnt = 0;
+
+        /* 20a. Direct dij_sql_ro_snap_at(dry_run=0): -wal first -EIO, second succeeds */
+        memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+        g_wal_hook_st.match_src = "gen_natural_store.db-wal";
+        g_wal_hook_st.match_dst = "snap.db-wal";
+        g_wal_hook_st.fail_times = 1;
+        g_wal_hook_st.inject_rc = -EIO;
+        memset(&cctx, 0, sizeof(cctx));
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_wal_eio", counting_meta_eval_cb, &cctx, &sym_cnt) == -EIO &&
+            cctx.calls == 0 && g_wal_hook_st.matched_calls == 1 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_wal_eio_") == 0,
+            "dij_sql_ro_snap_at(dry_run=0) returns -EIO immediately on first -wal -EIO (1 attempt, 0 cb, clean snap dir)");
+
+        /* Subsequent independent call succeeds cleanly on attempt 2 */
+        memset(&cctx, 0, sizeof(cctx));
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_wal_eio", counting_meta_eval_cb, &cctx, &sym_cnt) == 0 &&
+            cctx.calls == 1 && cctx.ev.meta_ok == 1 && g_wal_hook_st.matched_calls == 2 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_wal_eio_") == 0,
+            "dij_sql_ro_snap_at(dry_run=0) recovers cleanly on subsequent independent call");
+
+        /* 20b. Non-whitelisted copy errors (-EAGAIN short-read/truncation on -wal, -EIO on snap.db)
+         * also fail immediately with 1 attempt and zero retry. */
+        memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+        g_wal_hook_st.match_src = "gen_natural_store.db-wal";
+        g_wal_hook_st.match_dst = "snap.db-wal";
+        g_wal_hook_st.fail_times = 1;
+        g_wal_hook_st.inject_rc = -EAGAIN;
+        memset(&cctx, 0, sizeof(cctx));
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_wal_trunc", counting_meta_eval_cb, &cctx, &sym_cnt) == -EAGAIN &&
+            cctx.calls == 0 && g_wal_hook_st.matched_calls == 1 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_wal_trunc_") == 0,
+            "dij_sql_ro_snap_at(dry_run=0) does NOT retry -EAGAIN copy truncation on -wal");
+
+        memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+        g_wal_hook_st.match_src = "gen_natural_store.db";
+        g_wal_hook_st.match_dst = "snap.db";
+        g_wal_hook_st.fail_times = 1;
+        g_wal_hook_st.inject_rc = -EIO;
+        memset(&cctx, 0, sizeof(cctx));
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_db_eio", counting_meta_eval_cb, &cctx, &sym_cnt) == -EIO &&
+            cctx.calls == 0 && g_wal_hook_st.matched_calls == 1 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_db_eio_") == 0,
+            "dij_sql_ro_snap_at(dry_run=0) does NOT retry -EIO on snap.db copy");
+    }
+
+    /* 20c. dij_oobe_guard_run against live target PID 5250: first meta -wal -EIO fails closed
+     * in 1 attempt with restarts_sent==0 & snap_error==1; next independent call recovers healthy. */
+    memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+    g_wal_hook_st.match_src = "gen_natural_store.db-wal";
+    g_wal_hook_st.match_dst = "snap.db-wal";
+    g_wal_hook_st.fail_times = 1;
+    g_wal_hook_st.inject_rc = -EIO;
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -EIO &&
+        g_wal_hook_st.matched_calls == 1 &&
+        strcmp(gst.meta_state, "snap_error_meta") == 0 &&
+        gst.snap_error == 1 && gst.restarts_sent == 0 && gst.access_denied == 0 &&
+        count_dir_entries_with_prefix(snap_dir, ".oobe_meta_snap_") == 0,
+        "Guard fails closed in 1 attempt on first meta -wal -EIO (restarts_sent==0, snap_error==1)");
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == 0 &&
+        g_wal_hook_st.matched_calls == 2 &&
+        strcmp(gst.meta_state, "healthy") == 0 &&
+        gst.snap_error == 0 && gst.restarts_sent == 0 && gst.oobe_done_in_db == 1,
+        "Guard recovers cleanly to healthy on second independent call after meta -wal -EIO");
+
+    /* 20d. settingsdata.db-wal first -EIO on prefs_sync and guard -> 1 attempt, snap_error==1, restarts_sent==0 */
+    chk(write_text_file(pref_p, xml0, strlen(xml0)) == 0, "Reset pref=0 before sdb-wal -EIO hook test");
+    memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+    g_wal_hook_st.match_src = "settingsdata.db-wal";
+    g_wal_hook_st.match_dst = "snap.db-wal";
+    g_wal_hook_st.fail_times = 1;
+    g_wal_hook_st.inject_rc = -EIO;
+    chk(dij_oobe_prefs_sync_run(&popts, &pst) == -EIO &&
+        g_wal_hook_st.matched_calls == 1 &&
+        pst.snap_error == 1 && pst.oobe_done_in_db == 0 && pst.prefs_synced == 0 &&
+        count_dir_entries_with_prefix(snap_dir, ".oobe_sdb_snap_") == 0,
+        "Prefs sync fails closed in 1 attempt on first settingsdata.db-wal -EIO (snap_error==1)");
+    chk(dij_oobe_prefs_sync_run(&popts, &pst) == 0 &&
+        g_wal_hook_st.matched_calls == 2 &&
+        pst.snap_error == 0 && pst.oobe_done_in_db == 1 && pst.prefs_synced == 1,
+        "Prefs sync recovers cleanly on second independent call after settingsdata.db-wal -EIO");
+
+    memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+    g_wal_hook_st.match_src = "settingsdata.db-wal";
+    g_wal_hook_st.match_dst = "snap.db-wal";
+    g_wal_hook_st.fail_times = 1;
+    g_wal_hook_st.inject_rc = -EIO;
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == -EIO &&
+        g_wal_hook_st.matched_calls == 1 &&
+        strcmp(gst.meta_state, "snap_error_settingsdata") == 0 &&
+        gst.snap_error == 1 && gst.restarts_sent == 0 &&
+        count_dir_entries_with_prefix(snap_dir, ".oobe_sdb_snap_") == 0,
+        "Guard fails closed in 1 attempt on first settingsdata.db-wal -EIO (restarts_sent==0, snap_error==1)");
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == 0 &&
+        g_wal_hook_st.matched_calls == 2 &&
+        strcmp(gst.meta_state, "healthy") == 0 &&
+        gst.snap_error == 0 && gst.restarts_sent == 0,
+        "Guard recovers cleanly to healthy on second independent call after settingsdata.db-wal -EIO");
+
+    /* 21. Scenario B (positive control): wrc == -ENOENT (live SQLite checkpoint removed -wal
+     * between fstatat and openat, mapped to -EAGAIN) STILL retries once per whitelist and succeeds. */
+    if (mdb_dfd >= 0) {
+        struct counting_meta_cb_ctx cctx;
+        int sym_cnt = 0;
+
+        memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+        g_wal_hook_st.match_src = "gen_natural_store.db-wal";
+        g_wal_hook_st.match_dst = "snap.db-wal";
+        g_wal_hook_st.fail_times = 1;
+        g_wal_hook_st.inject_rc = -ENOENT;
+        memset(&cctx, 0, sizeof(cctx));
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_wal_enoent_ok", counting_meta_eval_cb, &cctx, &sym_cnt) == 0 &&
+            g_wal_hook_st.matched_calls == 2 && cctx.calls == 1 && cctx.ev.meta_ok == 1 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_wal_enoent_ok_") == 0,
+            "Positive control: wrc==-ENOENT checkpoint race retries once and reads healthy WAL snapshot");
+
+        /* Bounded retry cap: persistent -ENOENT across both attempts returns -EAGAIN after 2 tries */
+        memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+        g_wal_hook_st.match_src = "gen_natural_store.db-wal";
+        g_wal_hook_st.match_dst = "snap.db-wal";
+        g_wal_hook_st.fail_times = 2;
+        g_wal_hook_st.inject_rc = -ENOENT;
+        memset(&cctx, 0, sizeof(cctx));
+        chk(dij_sql_ro_snap_at(vt, dr, 0, mdb_dfd, "gen_natural_store.db",
+                               "ut_wal_enoent_cap", counting_meta_eval_cb, &cctx, &sym_cnt) == -EAGAIN &&
+            g_wal_hook_st.matched_calls == 2 && cctx.calls == 0 &&
+            count_dir_entries_with_prefix(snap_dir, ".ut_wal_enoent_cap_") == 0,
+            "Positive control: persistent wrc==-ENOENT stops after 2 attempts and returns -EAGAIN");
+    }
+
+    memset(&g_wal_hook_st, 0, sizeof(g_wal_hook_st));
+    g_wal_hook_st.match_src = "gen_natural_store.db-wal";
+    g_wal_hook_st.match_dst = "snap.db-wal";
+    g_wal_hook_st.fail_times = 1;
+    g_wal_hook_st.inject_rc = -ENOENT;
+    chk(dij_oobe_guard_run(&gopts, &gst, NULL) == 0 &&
+        g_wal_hook_st.matched_calls == 2 &&
+        strcmp(gst.meta_state, "healthy") == 0 &&
+        gst.snap_error == 0 && gst.restarts_sent == 0,
+        "Positive control: Guard recovers within single call on transient meta -wal -ENOENT");
+
+    dij_test_set_copy_hook(NULL);
+#endif
+
+    if (mdb_dfd >= 0) {
+        close(mdb_dfd);
+    }
+    if (hold_mdb != NULL) {
+        (void)vt->close_db(hold_mdb);
+    }
+    if (hold_sdb != NULL) {
+        (void)vt->close_db(hold_sdb);
     }
 }
 
@@ -670,6 +1414,7 @@ int main(int argc, char **argv)
     test_json_and_xml_rewriters();
     test_aod_seed_suite(wd, &vt);
     test_oobe_prefs_and_guard_suite(wd, &vt);
+    test_snap_dir_and_wal_failclosed_suite(wd, &vt);
 
     /* Concurrent TSan stress across 4 threads */
     pthread_t th[4];

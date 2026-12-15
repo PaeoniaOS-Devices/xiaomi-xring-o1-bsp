@@ -50,7 +50,14 @@ int dijun_npu_client_load_nbg(dijun_npu_client_t *cli,
                               struct dijun_npu_load_resp *out_resp);
 
 /* Zero-copy multi-tensor inference (1..8 inputs + 1..8 outputs via SCM_RIGHTS DMA-BUF fds).
- * perf_level selects XRING O1 OPP: 0=auto, 1=177, 2=538, 3=855, 4=1200 MHz. */
+ * perf_level selects XRING O1 OPP: 0=auto, 1=177, 2=538, 3=855, 4=1200 MHz.
+ *
+ * Failure contract (see dijun_npu_proto.h):
+ *   - On any negative return value, out_resp is zeroed (backend_hw=0,
+ *     zerocopy_mapped=0, out_bytes_written=0) and callers MUST NOT consume
+ *     output DMA-BUF contents (pre-submit failures leave outputs unchanged;
+ *     post-submit launch/sync/cache/unmap failures leave outputs hardware
+ *     indeterminate). */
 int dijun_npu_client_infer_multi_dmabuf(dijun_npu_client_t *cli,
                                         uint32_t model_handle,
                                         const int *in_fds,

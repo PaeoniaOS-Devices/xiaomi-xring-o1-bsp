@@ -24,8 +24,8 @@
 /vendor/bin/dijun_vfs_share_mounter                     u:object_r:dijun_vfs_mounter_exec:s0
 /vendor/bin/dijun_oobe_seed                             u:object_r:dijun_oobe_seeder_exec:s0
 /vendor/bin/dijun_onemirror_aod_seed                    u:object_r:dijun_init_sh_exec:s0
-/vendor/bin/dijun_oobe_prefs_sync                       u:object_r:dijun_init_sh_exec:s0
-/vendor/bin/dijun_oobe_datashare_guard                  u:object_r:dijun_init_sh_exec:s0
+/vendor/bin/dijun_oobe_prefs_sync                       u:object_r:dijun_oobe_prefs_exec:s0
+/vendor/bin/dijun_oobe_datashare_guard                  u:object_r:dijun_oobe_guard_exec:s0
 #
 # 2b. DEVICE NODE LABEL ALIGNMENT (zero generic dev_file neverallow):
 /dev/xiaomi-touch                                       u:object_r:dev_thp:s0

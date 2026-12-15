@@ -5104,24 +5104,37 @@ public:
         void *hook_ctx = nullptr;
         bool already_up = false;
         pid_t stale_pid = -1;
+        char stale_if[IFNAMSIZ]{};
 
         pthread_mutex_lock(&mu_);
         hook = clat_spawn_hook_;
         hook_ctx = clat_spawn_ctx_;
         if (clat_ifname_[sc][0] != '\0' && strcmp(clat_ifname_[sc], item.net_port_name) == 0) {
-            if (hook && clat_pid_[sc] > 0) {
-                already_up = true;
+            if (hook) {
+                if (clat_pid_[sc] > 0) {
+                    already_up = true;
+                }
             } else if (clat_pid_[sc] > 1 && kill(clat_pid_[sc], 0) == 0) {
                 already_up = true;
             }
-        } else if (clat_pid_[sc] > 1) {
-            stale_pid = clat_pid_[sc];
+        } else if (clat_pid_[sc] > 0 || clat_ifname_[sc][0] != '\0') {
+            if (!hook && clat_pid_[sc] > 1) {
+                stale_pid = clat_pid_[sc];
+            }
+            copy_str(stale_if, sizeof(stale_if), clat_ifname_[sc]);
             clat_pid_[sc] = -1;
             clat_ifname_[sc][0] = '\0';
         }
         pthread_mutex_unlock(&mu_);
 
-        if (stale_pid > 1) {
+        if (hook) {
+            if (stale_if[0] != '\0') {
+                (void)hook(hook_ctx, sc, stale_if, "", false);
+            }
+        } else if (stale_pid > 1) {
+#ifdef DIJUN_RIL_BRIDGE_NO_MAIN
+            __atomic_fetch_add(&test_clat_os_kill_calls_ref(), 1, __ATOMIC_RELAXED);
+#endif
             (void)kill(stale_pid, SIGTERM);
             (void)waitpid(stale_pid, nullptr, WNOHANG);
         }
@@ -5133,7 +5146,9 @@ public:
             int hrc = hook(hook_ctx, sc, item.net_port_name, dns64_ip, true);
             if (hrc >= 0) {
                 pthread_mutex_lock(&mu_);
-                clat_pid_[sc] = (hrc > 0) ? static_cast<pid_t>(hrc) : 1;
+                /* Synthetic active sentinel 1 (never > 1) guarantees no code path can
+                 * ever pass a mock hook PID into real OS kill()/waitpid(). */
+                clat_pid_[sc] = 1;
                 copy_str(clat_ifname_[sc], sizeof(clat_ifname_[sc]), item.net_port_name);
                 pthread_mutex_unlock(&mu_);
             }
@@ -5451,6 +5466,31 @@ public:
         clat_spawn_hook_ = fn;
         clat_spawn_ctx_ = ctx;
         pthread_mutex_unlock(&mu_);
+    }
+
+    static int &test_clat_os_kill_calls_ref()
+    {
+        static int calls = 0;
+        return calls;
+    }
+
+    static int TestGetClatOsKillCalls()
+    {
+        return __atomic_load_n(&test_clat_os_kill_calls_ref(), __ATOMIC_RELAXED);
+    }
+
+    static void TestResetClatOsKillCalls()
+    {
+        __atomic_store_n(&test_clat_os_kill_calls_ref(), 0, __ATOMIC_RELAXED);
+    }
+
+    pid_t TestGetClatPid(int32_t slot)
+    {
+        int s = clamp_slot(slot);
+        pthread_mutex_lock(&mu_);
+        pid_t p = clat_pid_[s];
+        pthread_mutex_unlock(&mu_);
+        return p;
     }
 
     struct dijun_ril_pdp_list_msg TestUpsertCachedPdp(int32_t slot, const struct dijun_ril_pdp_item_wire &item)
@@ -10588,6 +10628,15 @@ private:
     {
         if (!item || item->active != 2) return;
         int s = clamp_slot(slot);
+        const bool item_if_terminated =
+            (memchr(item->net_port_name, '\0', sizeof(item->net_port_name)) != nullptr);
+        item->type[sizeof(item->type) - 1u] = '\0';
+        item->net_port_name[sizeof(item->net_port_name) - 1u] = '\0';
+        item->address[sizeof(item->address) - 1u] = '\0';
+        item->dns[sizeof(item->dns) - 1u] = '\0';
+        item->dns_sec[sizeof(item->dns_sec) - 1u] = '\0';
+        item->gateway[sizeof(item->gateway) - 1u] = '\0';
+
         (void)reconcile_pdp_item_with_kernel_netdev(nullptr, item);
 
         /* BUG-RIL-03: Strip placeholder "0.0.0.0" / "::" / link-local tokens before checking DNS presence! */
@@ -10599,7 +10648,7 @@ private:
         bool cur_dns_v4 = has_ipv4_token(item->dns) || has_ipv4_token(item->dns_sec);
         bool cur_dns_v6 = has_ipv6_token(item->dns) || has_ipv6_token(item->dns_sec);
 
-        if (!cur_dns_v4 && !cur_dns_v6) {
+        if (!cur_dns_v4 && !cur_dns_v6 && !(v6 && !v4)) {
             pthread_mutex_lock(&mu_);
             uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
                                ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
@@ -10629,32 +10678,128 @@ private:
         if (v6 && !v4) {
             /* Track 4: Pure IPv6 single-stack bearer:
              * 1. Pass through carrier PCO/RDNSS IPv6 DNS untouched (zero foreign DNS64 injection!).
-             * 2. Pair with local clatd 464XLAT (RFC 6052 64:ff9b::/96 or carrier RFC 7050 prefix). */
+             * 2. If valid global IPv6 DNS is missing, backfill ONLY from a trusted same-(cid, ifname)
+             *    active IPv6-capable cache entry (never borrow IPv4 DNS or another bearer's IPv6 DNS).
+             * 3. Pair with local clatd 464XLAT (RFC 6052 64:ff9b::/96 or carrier RFC 7050 prefix). */
+            auto extract_v6_dns = [](const char *src, char *dst, size_t cap) {
+                if (!dst || cap == 0u) return;
+                dst[0] = '\0';
+                scan_ip_tokens(src, [&](const char *tok, size_t len) -> bool {
+                    if (is_global_ipv6_token(tok, len)) {
+                        char bare[96]{};
+                        strip_ip_token_suffix(tok, len, bare, sizeof(bare), nullptr);
+                        if (bare[0]) append_space_token(dst, cap, bare);
+                    }
+                    return false;
+                });
+            };
+            auto copy_bounded = [](char *dst, size_t dst_cap, const char *src, size_t src_cap) {
+                if (!dst || dst_cap == 0u) return;
+                if (!src || src_cap == 0u) {
+                    dst[0] = '\0';
+                    return;
+                }
+                size_t n = strnlen(src, src_cap);
+                if (n >= dst_cap) n = dst_cap - 1u;
+                memcpy(dst, src, n);
+                dst[n] = '\0';
+            };
+            auto is_trusted_cellular_ifname = [](const char *buf, size_t cap, bool terminated) -> bool {
+                if (!terminated || !buf || cap == 0u) return false;
+                size_t len = strnlen(buf, cap);
+                if (len == 0u || len >= cap || len >= IFNAMSIZ) return false;
+                for (size_t k = 0; k < len; ++k) {
+                    unsigned char ch = static_cast<unsigned char>(buf[k]);
+                    if (ch <= 0x20u || ch >= 0x7Fu || ch == '/') return false;
+                }
+                return is_cellular_netdev_name(buf);
+            };
+
             char v6_only_1[sizeof(item->dns)]{};
             char v6_only_2[sizeof(item->dns_sec)]{};
-            scan_ip_tokens(item->dns, [&](const char *tok, size_t len) -> bool {
-                if (is_global_ipv6_token(tok, len)) {
-                    char bare[96]{};
-                    strip_ip_token_suffix(tok, len, bare, sizeof(bare), nullptr);
-                    if (bare[0]) append_space_token(v6_only_1, sizeof(v6_only_1), bare);
-                }
-                return false;
-            });
-            scan_ip_tokens(item->dns_sec, [&](const char *tok, size_t len) -> bool {
-                if (is_global_ipv6_token(tok, len)) {
-                    char bare[96]{};
-                    strip_ip_token_suffix(tok, len, bare, sizeof(bare), nullptr);
-                    if (bare[0]) append_space_token(v6_only_2, sizeof(v6_only_2), bare);
-                }
-                return false;
-            });
+            extract_v6_dns(item->dns, v6_only_1, sizeof(v6_only_1));
+            extract_v6_dns(item->dns_sec, v6_only_2, sizeof(v6_only_2));
             if (!v6_only_1[0] && v6_only_2[0]) {
                 copy_str(v6_only_1, sizeof(v6_only_1), v6_only_2);
                 v6_only_2[0] = '\0';
             }
+
+            int32_t mms_cid = -1;
+            pthread_mutex_lock(&mu_);
+            mms_cid = mms_cid_[s];
+            if (!v6_only_1[0] && item->cid > 0 &&
+                is_trusted_cellular_ifname(item->net_port_name, sizeof(item->net_port_name),
+                                           item_if_terminated)) {
+                uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                   ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+                char best_1[sizeof(item->dns)]{};
+                char best_2[sizeof(item->dns_sec)]{};
+                bool found = false;
+                bool ambiguous = false;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    const struct dijun_ril_pdp_item_wire &other = cache_pdp_list_[s].items[i];
+                    if (other.active != 2 || other.cid <= 0 || other.cid != item->cid) continue;
+                    if (item->pdu_session_id > 0 && other.pdu_session_id > 0 &&
+                        other.pdu_session_id != item->pdu_session_id) {
+                        continue;
+                    }
+                    const bool other_if_terminated =
+                        (memchr(other.net_port_name, '\0', sizeof(other.net_port_name)) != nullptr);
+                    if (!is_trusted_cellular_ifname(other.net_port_name, sizeof(other.net_port_name),
+                                                    other_if_terminated)) {
+                        continue;
+                    }
+                    if (strcmp(other.net_port_name, item->net_port_name) != 0) continue;
+
+                    char other_addr[sizeof(other.address)]{};
+                    char other_type[sizeof(other.type)]{};
+                    copy_bounded(other_addr, sizeof(other_addr), other.address, sizeof(other.address));
+                    copy_bounded(other_type, sizeof(other_type), other.type, sizeof(other.type));
+                    const bool other_v4 = has_ipv4_token(other_addr);
+                    const bool other_v6 = has_ipv6_token(other_addr);
+                    const bool other_type_explicit_v4_only =
+                        equals_ci(other_type, "IP") || equals_ci(other_type, "IPV4");
+                    const bool other_type_v6_capable =
+                        equals_ci(other_type, "IPV6") || equals_ci(other_type, "IPV4V6");
+                    const bool other_v6_capable =
+                        (!other_type_explicit_v4_only) &&
+                        (other_v6 || (!other_v4 && other_type_v6_capable));
+                    if (!other_v6_capable) continue;
+
+                    char other_dns1[sizeof(other.dns)]{};
+                    char other_dns2[sizeof(other.dns_sec)]{};
+                    copy_bounded(other_dns1, sizeof(other_dns1), other.dns, sizeof(other.dns));
+                    copy_bounded(other_dns2, sizeof(other_dns2), other.dns_sec, sizeof(other.dns_sec));
+
+                    char cand1[sizeof(item->dns)]{};
+                    char cand2[sizeof(item->dns_sec)]{};
+                    extract_v6_dns(other_dns1, cand1, sizeof(cand1));
+                    extract_v6_dns(other_dns2, cand2, sizeof(cand2));
+                    if (!cand1[0] && cand2[0]) {
+                        copy_str(cand1, sizeof(cand1), cand2);
+                        cand2[0] = '\0';
+                    }
+                    if (!cand1[0]) continue;
+
+                    if (!found) {
+                        copy_str(best_1, sizeof(best_1), cand1);
+                        copy_str(best_2, sizeof(best_2), cand2);
+                        found = true;
+                    } else if (strcmp(best_1, cand1) != 0 || strcmp(best_2, cand2) != 0) {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+                if (found && !ambiguous) {
+                    copy_str(v6_only_1, sizeof(v6_only_1), best_1);
+                    copy_str(v6_only_2, sizeof(v6_only_2), best_2);
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+
             copy_str(item->dns, sizeof(item->dns), v6_only_1);
             copy_str(item->dns_sec, sizeof(item->dns_sec), v6_only_2);
-            if (!is_mms_apn_name(item->net_port_name) && item->cid != mms_cid_[s]) {
+            if (!is_mms_apn_name(item->net_port_name) && item->cid != mms_cid) {
                 reconcile_clatd_for_pdp_item(s, *item, true);
             }
         } else if (v4 && v6) {

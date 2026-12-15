@@ -290,7 +290,48 @@ struct dijun_npu_infer_resp {
     uint32_t backend_hw;
 };
 
-/* v2 multi-tensor (up to 8 in + 8 out SCM_RIGHTS DMA-BUF fds) + OPP perf_level */
+/* v2 multi-tensor (up to 8 in + 8 out SCM_RIGHTS DMA-BUF fds) + OPP perf_level.
+ *
+ * Zero-Copy DMA-BUF Two-Phase Failure Semantics & Cache Coherency Contract:
+ *   Production dijun_npu_bridge performs strict zero-copy hardware DMA-BUF
+ *   execution (zero CPU mmap/munmap copies and zero synthetic output fallback):
+ *   1. Pre-submit failures (Stages 1..6: invalid args/fds/bounds, UMD symbols
+ *      unavailable [-ENOSYS], model/device/stream unavailable or faulted
+ *      [-ENODEV/-EIO], tensor count mismatch [-EINVAL], DMA-BUF mem_map,
+ *      optional mem_cache_end, net_set_input/output, or net_prepare failure):
+ *      - Zero hardware submission and zero CPU writes.
+ *      - Caller output DMA-BUF buffers are guaranteed 100% byte-for-byte
+ *        unchanged.
+ *      - Response fields are zeroed (backend_hw=0, zerocopy_mapped=0,
+ *        out_bytes_written=0, out_tensor_bytes[*]=0) with a negative errno.
+ *   2. Post-submit failures (Stage 7 stream_launch fault, Stage 8 stream_sync
+ *      timeout/failure, post-sync optional mem_cache_start failure, or
+ *      post-execution mem_unmap / teardown failure):
+ *      - Because hardware DMA may already have written partial or complete
+ *        bytes directly into caller output DMA-BUFs (and hardware DMA cannot
+ *        be rolled back in software), output DMA-BUF contents are HARDWARE
+ *        INDETERMINATE. Callers MUST NOT consume output buffers whenever the
+ *        RPC status is non-zero.
+ *      - The bridge NEVER synthesizes CPU data and NEVER reports success:
+ *        it returns a negative errno (preserving primary execution error if
+ *        both execution and teardown fail, or returning the first teardown
+ *        error if execution succeeded but teardown failed) with backend_hw=0,
+ *        zerocopy_mapped=0, out_bytes_written=0, and out_tensor_bytes[*]=0.
+ *      - Stream isolation on timeout/submit/sync fault: any stream that failed
+ *        at Stage 7/8 is immediately destroyed and retired (never returned to
+ *        the stream cache for reuse) so in-flight late DMA cannot contaminate
+ *        subsequent requests. If stream_destroy itself fails, the stream/device
+ *        context is marked faulted and blocked until full teardown/reset.
+ *   3. Optional cache maintenance symbols (Memory_CacheEnd / Memory_CacheStart):
+ *      - These two hooks are optional for UMD symbol-readiness (when absent,
+ *        coherency relies on kernel DMA-BUF / hpc_mem.ko). Whenever exported
+ *        by UMD, they are mandatory at Stage 5 (inputs) and Stage 8 (outputs),
+ *        and any non-zero return value immediately fails the inference.
+ *   4. Frequency reporting:
+ *      - voted_freq_mhz reports ONLY the actual effective QoS frequency
+ *        applied to /dev/npu_freq_qos_min (0 if QoS voting failed/unapplied),
+ *        never an unapplied requested frequency.
+ */
 struct dijun_npu_tensor_desc {
     uint32_t offset;
     uint32_t bytes;
@@ -445,10 +486,14 @@ static inline int dijun_npu_recv_msg(int sock_fd, struct dijun_npu_hdr *hdr,
     memcpy(hdr, raw, sizeof(*hdr));
     int recv_fds[DIJUN_NPU_MAX_FDS];
     uint16_t rf_cnt = 0;
+#ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-compare"
+#endif
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+#ifdef __clang__
 #pragma clang diagnostic pop
+#endif
         if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
             size_t bytes = cm->cmsg_len - CMSG_LEN(0);
             size_t cnt = bytes / sizeof(int);

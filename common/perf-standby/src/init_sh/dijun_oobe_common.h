@@ -20,6 +20,11 @@ struct dij_oobe_sdb_loc {
     char full_path[DIJ_SH_PATH_CAP];
 };
 
+static inline int dij_is_perm_err(int rc)
+{
+    return (rc == -EACCES || rc == -EPERM) ? 1 : 0;
+}
+
 static inline int dij_oobe_try_sdb_rel(const char *data_root, const char *rel_dir,
                                 const char *db_name,
                                 struct dij_oobe_sdb_loc *out, int *sym_cnt)
@@ -30,12 +35,13 @@ static inline int dij_oobe_try_sdb_rel(const char *data_root, const char *rel_di
         if (sym_hit && sym_cnt != NULL) {
             (*sym_cnt)++;
         }
-        return 0;
+        return dij_is_perm_err(dfd) ? dfd : 0;
     }
     struct stat st;
     if (fstatat(dfd, db_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int err = errno;
         close(dfd);
-        return 0;
+        return (err == EACCES || err == EPERM) ? -err : 0;
     }
     if (S_ISLNK(st.st_mode)) {
         if (sym_cnt != NULL) {
@@ -60,7 +66,8 @@ static inline int dij_oobe_try_sdb_rel(const char *data_root, const char *rel_di
  *   3. /service/el1/public/database/settingsdata/rdb/settingsdata.db
  *   4. /service/el1/public/database/com.ohos.settingsdata/rdb/settingsdata.db
  *   5. bounded single-level subdir scan under /app/el1/0/database/com.ohos.settingsdata
- *      (skipping backup, entry, rdb, hidden .*, and rejecting symlinks). */
+ *      (skipping backup, entry, rdb, hidden .*, and rejecting symlinks).
+ * Returns 1 if found, 0 if genuinely absent (ENOENT), or -EACCES/-EPERM if access was denied. */
 static inline int dij_oobe_find_settingsdata_db(const char *data_root, const char *explicit_db,
                                          struct dij_oobe_sdb_loc *out, int *sym_cnt)
 {
@@ -76,12 +83,13 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
             (*sym_cnt)++;
         }
         if (pfd < 0) {
-            return 0;
+            return dij_is_perm_err(pfd) ? pfd : 0;
         }
         struct stat st;
         if (fstatat(pfd, bname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            int err = errno;
             close(pfd);
-            return 0;
+            return (err == EACCES || err == EPERM) ? -err : 0;
         }
         if (S_ISLNK(st.st_mode)) {
             if (sym_cnt != NULL) {
@@ -100,6 +108,7 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
         return 1;
     }
 
+    int first_perm_err = 0;
     static const char *const k_fixed_dirs[] = {
         "/app/el1/0/database/com.ohos.settingsdata/entry/rdb",
         "/app/el1/0/database/com.ohos.settingsdata/rdb",
@@ -107,8 +116,12 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
         "/service/el1/public/database/com.ohos.settingsdata/rdb",
     };
     for (size_t i = 0U; i < sizeof(k_fixed_dirs) / sizeof(k_fixed_dirs[0]); ++i) {
-        if (dij_oobe_try_sdb_rel(data_root, k_fixed_dirs[i], "settingsdata.db", out, sym_cnt)) {
+        int trc = dij_oobe_try_sdb_rel(data_root, k_fixed_dirs[i], "settingsdata.db", out, sym_cnt);
+        if (trc > 0) {
             return 1;
+        }
+        if (dij_is_perm_err(trc) && first_perm_err == 0) {
+            first_perm_err = trc;
         }
     }
 
@@ -119,12 +132,19 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
         if (sym_hit && sym_cnt != NULL) {
             (*sym_cnt)++;
         }
-        return 0;
+        if (dij_is_perm_err(sd_fd) && first_perm_err == 0) {
+            first_perm_err = sd_fd;
+        }
+        return first_perm_err;
     }
     DIR *dp = fdopendir(sd_fd);
     if (dp == NULL) {
+        int err = errno;
         close(sd_fd);
-        return 0;
+        if ((err == EACCES || err == EPERM) && first_perm_err == 0) {
+            first_perm_err = -err;
+        }
+        return first_perm_err;
     }
     int iter = 0;
     int found = 0;
@@ -138,6 +158,9 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
         }
         struct stat st;
         if (fstatat(dirfd(dp), nm, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if ((errno == EACCES || errno == EPERM) && first_perm_err == 0) {
+                first_perm_err = -errno;
+            }
             continue;
         }
         if (S_ISLNK(st.st_mode)) {
@@ -152,14 +175,19 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
         char sub_rel[DIJ_SH_PATH_CAP];
         int sn = snprintf(sub_rel, sizeof(sub_rel),
                           "/app/el1/0/database/com.ohos.settingsdata/%s/rdb", nm);
-        if (sn > 0 && (size_t)sn < sizeof(sub_rel) &&
-            dij_oobe_try_sdb_rel(data_root, sub_rel, "settingsdata.db", out, sym_cnt)) {
-            found = 1;
-            break;
+        if (sn > 0 && (size_t)sn < sizeof(sub_rel)) {
+            int trc = dij_oobe_try_sdb_rel(data_root, sub_rel, "settingsdata.db", out, sym_cnt);
+            if (trc > 0) {
+                found = 1;
+                break;
+            }
+            if (dij_is_perm_err(trc) && first_perm_err == 0) {
+                first_perm_err = trc;
+            }
         }
     }
     closedir(dp);
-    return found;
+    return found ? 1 : first_perm_err;
 }
 
 struct dij_oobe_done_ctx {
@@ -218,8 +246,8 @@ static inline int dij_oobe_check_done_in_sdb(const struct dij_sql_vtable *vt,
     int rc = dij_sql_ro_snap_at(vt, data_root, dry_run,
                                 sdb->dir_fd, sdb->db_name, "oobe_sdb_snap",
                                 dij_oobe_done_sql_cb, &ctx, sym_cnt);
-    if (rc != 0) {
-        return 0;
+    if (rc < 0) {
+        return rc;
     }
     return (ctx.dp_ok && ctx.usc_ok) ? 1 : 0;
 }
@@ -447,30 +475,57 @@ static inline char *dij_oobe_rewrite_prefs_xml(const char *in, size_t in_len, si
     return out;
 }
 
-static inline char *dij_read_reg_file_at(int dir_fd, const char *name, size_t max_bytes,
-                                  size_t *out_len, int *out_sym_hit)
+static inline char *dij_read_reg_file_at_ex(int dir_fd, const char *name, size_t max_bytes,
+                                     size_t *out_len, int *out_sym_hit, int *out_err)
 {
     if (out_sym_hit != NULL) {
         *out_sym_hit = 0;
     }
+    if (out_err != NULL) {
+        *out_err = 0;
+    }
     *out_len = 0U;
     int fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
-        if (errno == ELOOP && out_sym_hit != NULL) {
+        int err = errno;
+        if (err == ELOOP && out_sym_hit != NULL) {
             *out_sym_hit = 1;
+        }
+        if (out_err != NULL) {
+            *out_err = err;
         }
         return NULL;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
-        st.st_size < 0 || (size_t)st.st_size > max_bytes) {
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
         close(fd);
+        if (out_err != NULL) {
+            *out_err = err;
+        }
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        close(fd);
+        if (out_err != NULL) {
+            *out_err = EINVAL;
+        }
+        return NULL;
+    }
+    if (st.st_size < 0 || (size_t)st.st_size > max_bytes) {
+        close(fd);
+        if (out_err != NULL) {
+            *out_err = EFBIG;
+        }
         return NULL;
     }
     size_t sz = (size_t)st.st_size;
     char *buf = (char *)malloc(sz + 1U);
     if (buf == NULL) {
         close(fd);
+        if (out_err != NULL) {
+            *out_err = ENOMEM;
+        }
         return NULL;
     }
     size_t off = 0U;
@@ -483,8 +538,12 @@ static inline char *dij_read_reg_file_at(int dir_fd, const char *name, size_t ma
             if (errno == EINTR) {
                 continue;
             }
+            int err = errno;
             free(buf);
             close(fd);
+            if (out_err != NULL) {
+                *out_err = err;
+            }
             return NULL;
         }
         off += (size_t)r;
@@ -499,6 +558,12 @@ static inline char *dij_read_reg_file_at(int dir_fd, const char *name, size_t ma
     buf[off] = '\0';
     *out_len = off;
     return buf;
+}
+
+static inline char *dij_read_reg_file_at(int dir_fd, const char *name, size_t max_bytes,
+                                  size_t *out_len, int *out_sym_hit)
+{
+    return dij_read_reg_file_at_ex(dir_fd, name, max_bytes, out_len, out_sym_hit, NULL);
 }
 
 static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
@@ -520,6 +585,9 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
             return 0;
         }
         exists = 1;
+    } else if (errno != ENOENT) {
+        /* Fail closed: never treat EACCES/EPERM/etc. on fstatat as missing file. */
+        return -errno;
     }
 
     int has_stale_bak = 0;
@@ -532,16 +600,22 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
         } else if (S_ISREG(bst.st_mode) && bst.st_nlink == 1) {
             size_t blen = 0U;
             int bsym = 0;
-            char *btxt = dij_read_reg_file_at(pref_dir_fd, k_bak, DIJ_OOBE_MAX_XML_BYTES,
-                                              &blen, &bsym);
+            int berr = 0;
+            char *btxt = dij_read_reg_file_at_ex(pref_dir_fd, k_bak, DIJ_OOBE_MAX_XML_BYTES,
+                                                 &blen, &bsym, &berr);
             if (bsym && sym_cnt != NULL) {
                 (*sym_cnt)++;
+            }
+            if (btxt == NULL && (berr == EACCES || berr == EPERM)) {
+                return -berr;
             }
             if (btxt == NULL || !dij_xml_has_dp_one(btxt, blen)) {
                 has_stale_bak = 1;
             }
             free(btxt);
         }
+    } else if (errno == EACCES || errno == EPERM) {
+        return -errno;
     }
 
     uid_t ou = 0U;
@@ -554,8 +628,9 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
         dij_resolve_nonroot_owner_at(pref_dir_fd, k_pf, &ou, &og);
         om = (st.st_mode & 0777);
         int rsym = 0;
-        cur_xml = dij_read_reg_file_at(pref_dir_fd, k_pf, DIJ_OOBE_MAX_XML_BYTES,
-                                       &cur_len, &rsym);
+        int rerr = 0;
+        cur_xml = dij_read_reg_file_at_ex(pref_dir_fd, k_pf, DIJ_OOBE_MAX_XML_BYTES,
+                                          &cur_len, &rsym, &rerr);
         if (rsym) {
             if (sym_cnt != NULL) {
                 (*sym_cnt)++;
@@ -563,8 +638,10 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
             return 0;
         }
         if (cur_xml == NULL) {
-            /* Fail closed: never overwrite an existing file we failed to read
-             * (e.g. >128 KiB, EACCES, EIO, or changed nlink/type). */
+            /* Fail closed: distinguish permission denial (EACCES/EPERM) from size/IO errors. */
+            if (rerr == EACCES || rerr == EPERM) {
+                return -rerr;
+            }
             return -EIO;
         }
         if (dij_xml_has_dp_one(cur_xml, cur_len)) {
@@ -574,7 +651,10 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
                     struct stat bst2;
                     if (fstatat(pref_dir_fd, k_bak, &bst2, AT_SYMLINK_NOFOLLOW) == 0 &&
                         S_ISREG(bst2.st_mode) && bst2.st_nlink == 1) {
-                        (void)unlinkat(pref_dir_fd, k_bak, 0);
+                        if (unlinkat(pref_dir_fd, k_bak, 0) != 0 &&
+                            (errno == EACCES || errno == EPERM)) {
+                            return -errno;
+                        }
                     }
                 }
                 if (synced_cnt != NULL) {
@@ -618,7 +698,10 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
         struct stat bst2;
         if (fstatat(pref_dir_fd, k_bak, &bst2, AT_SYMLINK_NOFOLLOW) == 0 &&
             S_ISREG(bst2.st_mode) && bst2.st_nlink == 1) {
-            (void)unlinkat(pref_dir_fd, k_bak, 0);
+            if (unlinkat(pref_dir_fd, k_bak, 0) != 0 &&
+                (errno == EACCES || errno == EPERM)) {
+                return -errno;
+            }
         }
     }
     if (synced_cnt != NULL) {
@@ -630,6 +713,7 @@ static inline int dij_oobe_sync_one_prefs_at(int pref_dir_fd, int dry_run,
 static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int dry_run,
                                               int *synced_cnt, int *unchanged_cnt, int *sym_cnt)
 {
+    int first_perm_err = 0;
     static const char *const k_slots[] = { "0", "100" };
     for (size_t s = 0U; s < sizeof(k_slots) / sizeof(k_slots[0]); ++s) {
         char base_rel[160];
@@ -640,14 +724,24 @@ static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int 
             if (sym_hit && sym_cnt != NULL) {
                 (*sym_cnt)++;
             }
+            if (dij_is_perm_err(base_fd) && first_perm_err == 0) {
+                first_perm_err = base_fd;
+            }
             continue;
         }
 
         /* 1. ApplicationContext preferences/ */
         int pfd = openat(base_fd, "preferences", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (pfd >= 0) {
-            (void)dij_oobe_sync_one_prefs_at(pfd, dry_run, synced_cnt, unchanged_cnt, sym_cnt);
+            int orc = dij_oobe_sync_one_prefs_at(pfd, dry_run, synced_cnt, unchanged_cnt, sym_cnt);
+            if (dij_is_perm_err(orc) && first_perm_err == 0) {
+                first_perm_err = orc;
+            }
             close(pfd);
+        } else if (errno == EACCES || errno == EPERM) {
+            if (first_perm_err == 0) {
+                first_perm_err = -errno;
+            }
         } else if (errno == ELOOP) {
             if (sym_cnt != NULL) {
                 (*sym_cnt)++;
@@ -674,6 +768,9 @@ static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int 
                     }
                     struct stat mst;
                     if (fstatat(dirfd(dp), de->d_name, &mst, AT_SYMLINK_NOFOLLOW) != 0) {
+                        if ((errno == EACCES || errno == EPERM) && first_perm_err == 0) {
+                            first_perm_err = -errno;
+                        }
                         continue;
                     }
                     if (S_ISLNK(mst.st_mode)) {
@@ -687,15 +784,24 @@ static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int 
                     }
                     int mfd = openat(dirfd(dp), de->d_name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                     if (mfd < 0) {
-                        if (errno == ELOOP && sym_cnt != NULL) {
+                        if ((errno == EACCES || errno == EPERM) && first_perm_err == 0) {
+                            first_perm_err = -errno;
+                        } else if (errno == ELOOP && sym_cnt != NULL) {
                             (*sym_cnt)++;
                         }
                         continue;
                     }
                     int mpfd = openat(mfd, "preferences", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                     if (mpfd >= 0) {
-                        (void)dij_oobe_sync_one_prefs_at(mpfd, dry_run, synced_cnt, unchanged_cnt, sym_cnt);
+                        int orc = dij_oobe_sync_one_prefs_at(mpfd, dry_run, synced_cnt, unchanged_cnt, sym_cnt);
+                        if (dij_is_perm_err(orc) && first_perm_err == 0) {
+                            first_perm_err = orc;
+                        }
                         close(mpfd);
+                    } else if (errno == EACCES || errno == EPERM) {
+                        if (first_perm_err == 0) {
+                            first_perm_err = -errno;
+                        }
                     } else if (errno == ELOOP) {
                         if (sym_cnt != NULL) {
                             (*sym_cnt)++;
@@ -713,6 +819,10 @@ static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int 
             } else {
                 close(haps_fd);
             }
+        } else if (errno == EACCES || errno == EPERM) {
+            if (first_perm_err == 0) {
+                first_perm_err = -errno;
+            }
         } else if (errno == ELOOP) {
             if (sym_cnt != NULL) {
                 (*sym_cnt)++;
@@ -727,7 +837,7 @@ static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int 
 
         close(base_fd);
     }
-    return 0;
+    return first_perm_err;
 }
 
 #endif /* DIJUN_OOBE_COMMON_H */
