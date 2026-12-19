@@ -1042,6 +1042,128 @@ static void test_show_mld_enlarged_buffer_and_bounds(void)
     printf("[PASS] Suite 6: show-mld 8192 B heap buffer + WEXT 0x8BEF + fallback + bounds & negative length clamp\n");
 }
 
+static int mock_can_nl_deny(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
+static int mock_can_nl_allow(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static void write_text_file(const char *path, const char *body)
+{
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL, "fopen temp fixture");
+    if (fp) {
+        fputs(body, fp);
+        fclose(fp);
+    }
+}
+
+static void test_m4_p0_3_wlan_init_net_admin_skip(void)
+{
+    /* 1. CapEff parser unit tests */
+    uint64_t mask = 0U;
+    CHECK(mt6639_parse_cap_eff_hex("Name:\ttest\nCapEff:\t0000000000001000\n", &mask) == 1 &&
+          mask == 0x1000ULL, "CapEff bit 12 parsed");
+    CHECK(mt6639_parse_cap_eff_hex("CapEff: 0000000000000000\n", &mask) == 1 &&
+          mask == 0ULL, "CapEff zero parsed");
+    CHECK(mt6639_parse_cap_eff_hex("CapEff: 000001ffffffffff\n", &mask) == 1 &&
+          ((mask >> 12U) & 1ULL) == 1ULL, "CapEff full caps has CAP_NET_ADMIN");
+    CHECK(mt6639_parse_cap_eff_hex("Name:\tno_cap\n", &mask) == 0, "missing CapEff rejected");
+    CHECK(mt6639_parse_cap_eff_hex("CapEff:\tnot_hex\n", &mask) == 0, "malformed CapEff rejected");
+    CHECK(mt6639_parse_cap_eff_hex(NULL, &mask) == 0, "NULL status rejected");
+    CHECK(mt6639_parse_cap_eff_hex("CapEff: 1000\n", NULL) == 0, "NULL out_mask rejected");
+
+    /* 2. SELinux context + /proc/self/status file fixture matrix */
+    const char *base_tmp = getenv("DIJUN_TEST_TMPDIR");
+    char tdir[256];
+    if (base_tmp && base_tmp[0] != '\0') {
+        snprintf(tdir, sizeof(tdir), "%s/m4_p0_3_cap_XXXXXX", base_tmp);
+    } else {
+        snprintf(tdir, sizeof(tdir), ".m4_p0_3_cap_XXXXXX");
+    }
+    CHECK(mkdtemp(tdir) != NULL, "mkdtemp m4_p0_3");
+    char attr_wlan[320], attr_host[320], st_yes[320], st_no[320], missing_p[320];
+    snprintf(attr_wlan, sizeof(attr_wlan), "%s/attr_wlan", tdir);
+    snprintf(attr_host, sizeof(attr_host), "%s/attr_host", tdir);
+    snprintf(st_yes, sizeof(st_yes), "%s/status_yes", tdir);
+    snprintf(st_no, sizeof(st_no), "%s/status_no", tdir);
+    snprintf(missing_p, sizeof(missing_p), "%s/does_not_exist", tdir);
+
+    write_text_file(attr_wlan, "u:r:dijun_wlan_init:s0");
+    write_text_file(attr_host, "u:r:wifi_host:s0");
+    write_text_file(st_yes, "Name:\tdijun_mt6639_ctl\nCapPrm:\t0000000000001000\nCapEff:\t0000000000001000\n");
+    write_text_file(st_no, "Name:\tdijun_mt6639_ctl\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n");
+
+    CHECK(mt6639_is_restricted_wlan_init_domain(attr_wlan) == 1, "dijun_wlan_init detected as restricted");
+    CHECK(mt6639_is_restricted_wlan_init_domain(attr_host) == 0, "wifi_host not restricted");
+    CHECK(mt6639_is_restricted_wlan_init_domain(missing_p) == 0, "missing attr_path fails open to cap check");
+    CHECK(mt6639_has_effective_net_admin(st_yes) == 1, "CAP_NET_ADMIN present");
+    CHECK(mt6639_has_effective_net_admin(st_no) == 0, "CAP_NET_ADMIN absent");
+    CHECK(mt6639_has_effective_net_admin(missing_p) == 0, "missing status fails closed");
+
+    /* 4-way matrix: only non-restricted + CAP_NET_ADMIN returns 1 */
+    CHECK(mt6639_can_nl_set_regdom(attr_wlan, st_yes) == 0, "dijun_wlan_init skips even with CapEff bit12");
+    CHECK(mt6639_can_nl_set_regdom(attr_wlan, st_no) == 0, "dijun_wlan_init without CapEff skips");
+    CHECK(mt6639_can_nl_set_regdom(attr_host, st_no) == 0, "wifi_host without CAP_NET_ADMIN skips");
+    CHECK(mt6639_can_nl_set_regdom(attr_host, st_yes) == 1, "wifi_host with CAP_NET_ADMIN allowed");
+
+    /* CAP_CHOWN (bit 0) matrix: stock system.cil neverallows CAP_CHOWN for dijun_wlan_init */
+    char st_chown[320];
+    snprintf(st_chown, sizeof(st_chown), "%s/status_chown", tdir);
+    write_text_file(st_chown, "Name:\tdijun_mt6639_ctl\nCapEff:\t0000000000000001\n");
+    CHECK(mt6639_can_use_wlan_cap(attr_wlan, st_chown, 0U) == 0, "dijun_wlan_init blocks CAP_CHOWN even with bit0");
+    CHECK(mt6639_can_use_wlan_cap(attr_host, st_chown, 0U) == 1, "wifi_host with CAP_CHOWN allowed");
+    CHECK(mt6639_can_use_wlan_cap(attr_host, st_no, 0U) == 0, "wifi_host without CAP_CHOWN blocked");
+
+    /* 3. Behavioral test: apply_6g_320 & apply_hotspot_profile under restricted domain
+     * MUST complete all ioctl(0x89F1) 6GHz 320MHz steps with ZERO nl80211 CAP_NET_ADMIN calls! */
+    struct mock_driver_state drv;
+    struct mock_env env;
+    struct mt6639_transport tr;
+    init_mock(&drv, &env, &tr);
+    snprintf(drv.regdom, sizeof(drv.regdom), "00");
+    tr.can_nl_net_admin = mock_can_nl_deny;
+
+    struct mt6639_6g320_result r320;
+    CHECK(mt6639_apply_6g_320_profile(&tr, "wlan0", "wlan1", &r320) == 0,
+          "apply-6g-320 with ap_ifname succeeds under dijun_wlan_init without net_admin");
+    CHECK(r320.sta6g_bw_readback == MT6639_MAX_BW_320_2MHZ &&
+          r320.sta5g_bw_readback == MT6639_MAX_BW_160MHZ &&
+          r320.applied_steps == 10 && strcmp(drv.regdom, "00") == 0 && r320.ap0_ready == 0,
+          "6GHz 320MHz applied with zero nl80211 regdom/NEW_INTERFACE CAP_NET_ADMIN write");
+    CHECK(mt6639_nl_set_power_save(&tr, "wlan0", 1) == -EPERM,
+          "nl_set_power_save fail-closed -EPERM without CAP_NET_ADMIN");
+    CHECK(mt6639_nl_ensure_ap_iface(&tr, "wlan0", "ap0", NULL) == -EPERM,
+          "nl_ensure_ap_iface blocks NEW_INTERFACE for absent ap0 without CAP_NET_ADMIN");
+
+    struct mt6639_hotspot_result hs;
+    CHECK(mt6639_apply_hotspot_profile(&tr, "wlan0", MT6639_HOTSPOT_6G_EHT, &hs) == 0,
+          "hotspot-profile 6g-eht succeeds without net_admin");
+    CHECK(strcmp(drv.regdom, "00") == 0 && hs.eht_enabled == 1,
+          "hotspot-profile skipped nl80211 regdom write when restricted");
+
+    /* 4. Under wifi_host + CAP_NET_ADMIN, nl80211 regdom write still runs cleanly */
+    tr.can_nl_net_admin = mock_can_nl_allow;
+    CHECK(mt6639_apply_6g_320_profile(&tr, "wlan0", "none", &r320) == 0 &&
+          strcmp(drv.regdom, "CN") == 0,
+          "wifi_host with CAP_NET_ADMIN preserves nl80211 regdom CN call");
+
+    unlink(attr_wlan);
+    unlink(attr_host);
+    unlink(st_yes);
+    unlink(st_no);
+    unlink(st_chown);
+    rmdir(tdir);
+    destroy_mock(&drv, &env);
+    printf("[PASS] Suite 7: M4-P0-3 dijun_wlan_init / CAP_NET_ADMIN nl_set_regdom skip + 6GHz 320MHz preserved\n");
+}
+
 static int count_open_fds(void)
 {
     DIR *d = opendir("/proc/self/fd");
@@ -1074,6 +1196,7 @@ int main(void)
     test_tsan_concurrency();
     test_w49g_6g320_and_hotspot_heal();
     test_show_mld_enlarged_buffer_and_bounds();
+    test_m4_p0_3_wlan_init_net_admin_skip();
     int fds_after = count_open_fds();
     if (fds_before > 0 && fds_after != fds_before) {
         fprintf(stderr, "[FAIL] %s:%d: fd_delta != 0 (before=%d after=%d)\n",

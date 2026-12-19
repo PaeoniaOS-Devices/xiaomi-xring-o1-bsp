@@ -25,14 +25,23 @@ sys.dont_write_bytecode = True
 
 
 def _resolve_ws_root() -> Path | None:
-    env_ws = os.environ.get("UNIOHOS_WORKSPACE")
+    p_ws = os.environ.get("PAEONIA_WORKSPACE")
+    u_ws = os.environ.get("UNIOHOS_WORKSPACE")
+    if p_ws is not None and p_ws.strip():
+        env_key, env_ws = "PAEONIA_WORKSPACE", p_ws
+    elif u_ws is not None and u_ws.strip():
+        env_key, env_ws = "UNIOHOS_WORKSPACE", u_ws
+    elif p_ws is not None:
+        raise RuntimeError("PAEONIA_WORKSPACE must not be empty")
+    elif u_ws is not None:
+        raise RuntimeError("UNIOHOS_WORKSPACE must not be empty")
+    else:
+        env_key, env_ws = "", None
     if env_ws is not None:
         cleaned = env_ws.strip()
-        if not cleaned:
-            raise RuntimeError("UNIOHOS_WORKSPACE must not be empty")
         cand = Path(cleaned).expanduser().resolve()
         if not cand.is_dir() or cand == cand.parent:
-            raise RuntimeError(f"UNIOHOS_WORKSPACE must name an existing non-root directory: {env_ws!r}")
+            raise RuntimeError(f"{env_key} must name an existing non-root directory: {env_ws!r}")
         return cand
 
     cur = Path(__file__).resolve()
@@ -48,7 +57,7 @@ def _is_ram_tmp(path: Path) -> bool:
 
 
 def _resolve_scratch_parent(ws_root: Path | None) -> Path:
-    for env_key in ("UNIOHOS_MOD10_TMPDIR", "TMPDIR"):
+    for env_key in ("PAEONIA_MOD10_TMPDIR", "UNIOHOS_MOD10_TMPDIR", "TMPDIR"):
         raw = os.environ.get(env_key, "").strip()
         if raw:
             cand = Path(raw).expanduser().resolve()
@@ -59,39 +68,42 @@ def _resolve_scratch_parent(ws_root: Path | None) -> Path:
         cand = ws_root / ".build_tmp"
         cand.mkdir(parents=True, exist_ok=True)
         return cand
-    cand = Path.home() / ".cache/uniohos-tmp"
+    cand = Path.home() / ".cache/paeonia-tmp"
     cand.mkdir(parents=True, exist_ok=True)
     return cand
 
 
-def _resolve_optional_path(env_key: str, default: Path | None) -> Path | None:
-    raw = os.environ.get(env_key)
-    if raw is not None:
-        cleaned = raw.strip()
-        if not cleaned:
-            raise RuntimeError(f"{env_key} must not be empty")
-        return Path(cleaned).expanduser().resolve()
+def _resolve_optional_pair(primary_key: str, legacy_key: str, default: Path | None) -> Path | None:
+    for env_key in (primary_key, legacy_key):
+        raw = os.environ.get(env_key)
+        if raw is not None:
+            cleaned = raw.strip()
+            if not cleaned:
+                raise RuntimeError(f"{env_key} must not be empty")
+            return Path(cleaned).expanduser().resolve()
     return default
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent / "scripts"
 PATCHER = SCRIPT_DIR / "patch_mod10_music_focus.py"
-OUT_PATCHED_ENV = os.environ.get("UNIOHOS_MOD10_PATCHED_SO", "").strip()
+OUT_PATCHED_ENV = (os.environ.get("PAEONIA_MOD10_PATCHED_SO", "").strip() or os.environ.get("UNIOHOS_MOD10_PATCHED_SO", "").strip())
 OUT_PATCHED = Path(OUT_PATCHED_ENV) if OUT_PATCHED_ENV else (Path(__file__).resolve().parent.parent / "out" / "libmedia_client.z.so")
 WS_ROOT = _resolve_ws_root()
-R2_SYSTEM_IMG = _resolve_optional_path(
+R2_SYSTEM_IMG = _resolve_optional_pair(
+    "PAEONIA_MOD10_SYSTEM_IMG",
     "UNIOHOS_MOD10_SYSTEM_IMG",
     (WS_ROOT / "local-byof/images/system_b.img") if WS_ROOT is not None else None,
 )
 _which_dump = shutil.which("dump.erofs")
-DUMP_EROFS = _resolve_optional_path(
+DUMP_EROFS = _resolve_optional_pair(
+    "PAEONIA_DUMP_EROFS",
     "UNIOHOS_DUMP_EROFS",
     (WS_ROOT / "uniohos-tools/erofs-utils/bin/dump.erofs")
     if (WS_ROOT is not None and (WS_ROOT / "uniohos-tools/erofs-utils/bin/dump.erofs").is_file())
     else (Path(_which_dump) if _which_dump else None),
 )
-LLVM_OBJDUMP = Path.home() / "uniohos-toolchains/llvm/bin/llvm-objdump"
-LLVM_READELF = Path.home() / "uniohos-toolchains/llvm/bin/llvm-readelf"
+LLVM_OBJDUMP = Path.home() / "paeonia-toolchains/llvm/bin/llvm-objdump"
+LLVM_READELF = Path.home() / "paeonia-toolchains/llvm/bin/llvm-readelf"
 
 R2_ORIG_SHA256 = "595fba79b69930cf9e0a0a029e53674b7da7df5ffcea7a3af86a3a9a5a2f3b68"
 R2_PATCHED_SHA256 = "572baf8c1220707491df5b61305ffb4ce339e789eae3d16f37158b22a1c2ba4d"
@@ -244,7 +256,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    force_synthetic = args.force_synthetic or os.environ.get("UNIOHOS_MOD10_FORCE_SYNTHETIC", "") == "1"
+    force_synthetic = args.force_synthetic or (
+        os.environ.get("PAEONIA_MOD10_FORCE_SYNTHETIC", "").strip() == "1"
+        or os.environ.get("UNIOHOS_MOD10_FORCE_SYNTHETIC", "").strip() == "1"
+    )
     has_real_r2 = (
         not force_synthetic
         and R2_SYSTEM_IMG is not None

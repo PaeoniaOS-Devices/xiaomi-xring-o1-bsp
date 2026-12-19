@@ -1,0 +1,29 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R4P10-S2 (P1-06 / P1-07 / P1-16): Formal Native Huawei AOD & Frame Telemetry SELinux CIL Delta.
+;;
+;; Design constraints verified against HarmonyOS .130 SP10 retail (std) and developer (dev) policies:
+;;   - Zero new SELinux domains and zero new file_attr/dev_attr type declarations (reuses native
+;;     samain_exec for /system/bin/dijun_aod_launcher, data_vendor for /data/vendor/display/* and
+;;     /data/vendor/dijun/*, and tmpfs for sparse memfd DMA-BUF allocations).
+;;   - Eliminates init-level LD_PRELOAD (stripped by AT_SECURE=1 under Phase 2 Enforcing=1):
+;;     init enters u:r:aod_service:s0 via /system/bin/dijun_aod_launcher (samain_exec entrypoint),
+;;     and dijun_aod_launcher executes /system/bin/sa_main inside the same aod_service domain
+;;     via (allow aod_service samain_exec (file (execute_no_trans))) so AT_SECURE=0 holds cleanly.
+;;   - Grants composer_host (data_vendor file (map)) required by both Native AOD frame mmap and
+;;     4 KiB frame_telemetry.mmap publisher/consumer pages.
+;;   - Verified via secilc35 -m -M true -G -c 35 on both std and dev policies: rc=0, delta_neverallow=0.
+
+;; 1. composer_host: mmap native_aod_frame.bin and frame_telemetry.mmap under /data/vendor/*
+(allow composer_host data_vendor (file (map)))
+
+;; 2. aod_service: atomic O_EXCL+rename frame publish, mmap/read live status, and 32B aod_ipc.sock sendto
+(allow aod_service data_vendor (file (read getattr map rename unlink)))
+(allow aod_service data_vendor (sock_file (write)))
+(allow aod_service composer_host (unix_dgram_socket (sendto)))
+
+;; 3. aod_service: unique kernel-object fd identity fstat/ioctl forwarding on unix_dgram_socket & sparse memfd
+(allow aod_service aod_service (unix_dgram_socket (getattr ioctl)))
+(allow aod_service tmpfs (file (getattr)))
+
+;; 4. aod_service: Phase 2 Enforcing=1 same-domain launcher (/system/bin/dijun_aod_launcher -> /system/bin/sa_main)
+(allow aod_service samain_exec (file (execute_no_trans)))

@@ -17,14 +17,30 @@
 extern "C" {
 #endif
 
-#define DIJUN_THERMD_MAX_ZONES        32
+#define DIJUN_THERMD_MAX_ZONES        96
 #define DIJUN_THERMD_MAX_OPPS         32
 #define DIJUN_THERMD_LOG_MAX_BYTES    (256U * 1024U)
 #define DIJUN_THERMD_DEFAULT_POLL_MS         1000
 #define DIJUN_THERMD_DEFAULT_STANDBY_POLL_MS 30000
 #define DIJUN_THERMD_BACKOFF_TEMP_GUARD_MC   42000
+#define DIJUN_THERMD_SKIN_VIGILANCE_MC       39500
 #define DIJUN_THERMD_STATUS_HB_MS            10000ULL
 #define DIJUN_PERF_STATUS_STALE_SEC   120ULL
+#define DIJUN_L05_PERF_STALE_SEC      5ULL
+#define DIJUN_L05_DIE_TRIP_MC         92000
+#define DIJUN_L05_DIE_CLEAR_MC        86000
+#define DIJUN_L05_SKIN_TRIP_MC        50000
+#define DIJUN_L05_SKIN_CLEAR_MC       47000
+#define DIJUN_L05_BATT_TRIP_MC        52000
+#define DIJUN_L05_BATT_CLEAR_MC       49000
+#define DIJUN_THERMD_SHELL_GUARD_INTERVAL_MS 10000ULL
+#define DIJUN_THERMD_SHELL_TRIP0_TARGET_MC   40000
+#define DIJUN_THERMD_SHELL_TRIP1_TARGET_MC   45000
+#define DIJUN_THERMD_SHELL_SAFE_SKIN_MC      39000
+#define DIJUN_THERMD_SHELL_SAFE_SOC_MC       75000
+#define DIJUN_THERMD_SHELL_SAFE_GPU_MC       70000
+#define DIJUN_THERMD_SHELL_SAFE_BATT_MC      43000
+#define DIJUN_THERMD_SHELL_CDEV_COUNT        4
 
 typedef enum {
     THERM_SENSOR_SOC      = 0,
@@ -109,11 +125,13 @@ typedef struct {
     bool enable_gpu_cap;
     bool enable_npu_cap;
     bool enable_ddr_cap;
+    bool l05_watchdog_mode;
     int interval_ms;
     int standby_interval_ms;
     uint32_t rise_debounce_ticks;
     uint32_t clear_debounce_ticks;
     uint64_t perf_stale_sec;
+    uint64_t l05_perf_stale_sec;
 } dijun_thermd_config_t;
 
 typedef struct {
@@ -131,10 +149,17 @@ typedef struct {
 
     dijun_hyst_state_t hyst[THERM_SENSOR_DOM_CNT];
     int32_t dom_temp_mc[THERM_SENSOR_DOM_CNT];
+    bool dom_temp_valid[THERM_SENSOR_DOM_CNT];
+    bool panel_bri_known;
+    uint64_t panel_bri_val;
+    bool critical_tz_ok;
 
     dijun_perf_snapshot_t perf_snap;
     dijun_thermal_ceiling_t last_ceiling;
     dijun_thermd_owner_mode_t owner_mode;
+    bool l05_watchdog_tripped;
+    bool l05_failover_active;
+    char l05_failover_reason[32];
     bool prev_cpu_throttled;
     bool prev_gpu_throttled;
     bool prev_ddr_throttled;
@@ -154,6 +179,15 @@ typedef struct {
     bool log_header_written;
     bool log_capped;
     bool initialized;
+
+    /* Persistent guard for emulated fixed-35C shell-thermal (vsens3); never sampled as temperature. */
+    char shell_thermal_dir[PATH_MAX];
+    bool shell_thermal_present;
+    bool shell_guard_checked;
+    uint64_t last_shell_guard_ms;
+    uint64_t shell_guard_repairs;
+    uint64_t shell_guard_cdev_clears;
+    uint64_t shell_guard_eacces_retries;
 
     pthread_mutex_t lock;
 } dijun_thermd_ctx_t;

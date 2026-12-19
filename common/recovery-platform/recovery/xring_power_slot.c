@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include "xring_platform.h"
+#include "xring_stage1_router.h"
 #include "rec_boot_ctrl.h"
 
 #include <dirent.h>
@@ -34,24 +35,17 @@ static int read_int64_sysfs(const char *path, long long *out_val) {
     ssize_t n = read(fd, buf, sizeof(buf) - 1U);
     close(fd);
     if (n <= 0) return -1;
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p == '\0') return -1;
     char *end = NULL;
-    long long v = strtoll(buf, &end, 10);
-    if (end == buf) return -1;
+    errno = 0;
+    long long v = strtoll(p, &end, 10);
+    if (errno != 0 || end == p) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return -1;
     *out_val = v;
     return 0;
-}
-
-static void detect_slot_from_text(const char *text, char *out_slot, size_t cap) {
-    if (!text || !out_slot || cap < 2U) return;
-    if (strstr(text, "slot_suffix=_a") != NULL ||
-        strstr(text, "slot_suffix = \"_a\"") != NULL ||
-        strstr(text, "slot_suffix=\"_a\"") != NULL) {
-        snprintf(out_slot, cap, "A");
-    } else if (strstr(text, "slot_suffix=_b") != NULL ||
-               strstr(text, "slot_suffix = \"_b\"") != NULL ||
-               strstr(text, "slot_suffix=\"_b\"") != NULL) {
-        snprintf(out_slot, cap, "B");
-    }
 }
 
 int xring_poll_telemetry_readonly(const char *sys_root,
@@ -60,32 +54,29 @@ int xring_poll_telemetry_readonly(const char *sys_root,
                                   xring_telemetry_raw_t *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
-    snprintf(out->active_slot, sizeof(out->active_slot), "B");
+    out->slot_state = (int)STAGE1_SLOT_UNKNOWN;
+    snprintf(out->active_slot, sizeof(out->active_slot), "UNKNOWN");
     out->bootlu_sel = -1;
 
     const char *sroot = (sys_root && sys_root[0]) ? sys_root : "/sys";
     const char *cmdp  = (cmdline_path && cmdline_path[0]) ? cmdline_path : "/proc/cmdline";
     const char *bcp   = (bootconfig_path && bootconfig_path[0]) ? bootconfig_path : "/proc/bootconfig";
 
-    /* 1. Read-only slot suffix from cmdline / bootconfig + UFS bootlu_sel */
-    char buf[4096];
-    int fd = open(cmdp, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t r = read(fd, buf, sizeof(buf) - 1U);
-        close(fd);
-        if (r > 0) {
-            buf[r] = '\0';
-            detect_slot_from_text(buf, out->active_slot, sizeof(out->active_slot));
-        }
-    }
-    fd = open(bcp, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        ssize_t r = read(fd, buf, sizeof(buf) - 1U);
-        close(fd);
-        if (r > 0) {
-            buf[r] = '\0';
-            detect_slot_from_text(buf, out->active_slot, sizeof(out->active_slot));
-        }
+    /* 1. Unified Stage-1 36864B cmdline + bootconfig slot parser (zero 4KiB truncation,
+     *    zero hardcoded slot B fallback; exposes UNKNOWN and CONFLICT fail-closed states). */
+    char slot_sfx[4] = {0};
+    int trunc_warn = 0;
+    stage1_slot_t s1_slot = stage1_resolve_slot_from_files(cmdp, bcp, slot_sfx, &trunc_warn);
+    (void)trunc_warn;
+    out->slot_state = (int)s1_slot;
+    if (s1_slot == STAGE1_SLOT_A) {
+        snprintf(out->active_slot, sizeof(out->active_slot), "A");
+    } else if (s1_slot == STAGE1_SLOT_B) {
+        snprintf(out->active_slot, sizeof(out->active_slot), "B");
+    } else if (s1_slot == STAGE1_SLOT_CONFLICT) {
+        snprintf(out->active_slot, sizeof(out->active_slot), "CONFLICT");
+    } else {
+        snprintf(out->active_slot, sizeof(out->active_slot), "UNKNOWN");
     }
 
     char bootlu_p[512];
@@ -104,7 +95,7 @@ int xring_poll_telemetry_readonly(const char *sys_root,
         }
     }
 
-    /* 2. Battery capacity, voltage, current, and temperature */
+    /* 2. Battery capacity, voltage, current, and temperature (NEVER fabricate fallback numbers!) */
     char p[512];
     snprintf(p, sizeof(p), "%s/class/power_supply/battery/capacity", sroot);
     if (read_int64_sysfs(p, &v) == 0 && v >= 0 && v <= 100) {
@@ -115,30 +106,35 @@ int xring_poll_telemetry_readonly(const char *sys_root,
     snprintf(p, sizeof(p), "%s/class/power_supply/battery/voltage_now", sroot);
     if (read_int64_sysfs(p, &v) == 0 && v > 0) {
         /* Kernel reports uV (>= 100000) or mV */
+        out->voltage_valid = 1;
         out->voltage_mv = (v > 100000LL) ? (int)(v / 1000LL) : (int)v;
-    } else {
-        out->voltage_mv = 4000;
     }
 
     snprintf(p, sizeof(p), "%s/class/power_supply/battery/current_now", sroot);
     if (read_int64_sysfs(p, &v) == 0) {
         long long abs_v = v >= 0 ? v : -v;
+        out->current_valid = 1;
         out->current_ma = (abs_v > 50000LL) ? (int)(v / 1000LL) : (int)v;
     } else {
         snprintf(p, sizeof(p), "%s/class/xm_power/charger/charge_interface/iin_limit", sroot);
         if (read_int64_sysfs(p, &v) == 0) {
+            out->current_valid = 1;
             out->current_ma = (v > 50000LL) ? (int)(v / 1000LL) : (int)v;
         }
     }
 
-    long long mw = ((long long)out->voltage_mv * (long long)out->current_ma) / 1000LL;
-    out->power_mw = (int)mw;
+    if (out->voltage_valid && out->current_valid) {
+        long long mw = ((long long)out->voltage_mv * (long long)out->current_ma) / 1000LL;
+        out->power_valid = 1;
+        out->power_mw = (int)mw;
+    }
 
+    /* Strict raw battery temperature in 0.1 deg C within physical range [-200, 800] (-20C..80C).
+     * Never divide out-of-range sentinel readings like 9999 by 100 into a fake valid temperature! */
     snprintf(p, sizeof(p), "%s/class/power_supply/battery/temp", sroot);
-    if (read_int64_sysfs(p, &v) == 0) {
-        out->batt_temp_deci_c = (v > 1000LL || v < -1000LL) ? (int)(v / 100LL) : (int)v;
-    } else {
-        out->batt_temp_deci_c = 300;
+    if (read_int64_sysfs(p, &v) == 0 && v >= -200LL && v <= 800LL) {
+        out->batt_temp_valid = 1;
+        out->batt_temp_deci_c = (int)v;
     }
 
     /* 3. XRing O1 SoC temperature: dynamically locate `soc-thermal`, fallback `cpu_therm`/`thermal_zone6` */
@@ -166,6 +162,7 @@ int xring_poll_telemetry_readonly(const char *sys_root,
                 snprintf(p, sizeof(p), "%s/%s/temp", th_dir, de->d_name);
                 if (read_int64_sysfs(p, &v) == 0) {
                     out->soc_temp_deci_c = (v > 1000LL) ? (int)(v / 100LL) : (int)(v * 10LL);
+                    out->soc_temp_valid = 1;
                     found_soc_temp = 1;
                     break;
                 }
@@ -179,6 +176,7 @@ int xring_poll_telemetry_readonly(const char *sys_root,
         closedir(td);
         if (!found_soc_temp && has_fallback) {
             out->soc_temp_deci_c = (fallback_v > 1000LL) ? (int)(fallback_v / 100LL) : (int)(fallback_v * 10LL);
+            out->soc_temp_valid = 1;
             found_soc_temp = 1;
         }
     }
@@ -186,11 +184,198 @@ int xring_poll_telemetry_readonly(const char *sys_root,
         snprintf(p, sizeof(p), "%s/class/thermal/thermal_zone6/temp", sroot);
         if (read_int64_sysfs(p, &v) == 0) {
             out->soc_temp_deci_c = (v > 1000LL) ? (int)(v / 100LL) : (int)(v * 10LL);
-        } else {
-            out->soc_temp_deci_c = out->batt_temp_deci_c;
+            out->soc_temp_valid = 1;
         }
     }
 
+    return 0;
+}
+
+int xring_check_write_power_safe_raw(const char *sys_root,
+                                     const char *cmdline_path,
+                                     const char *bootconfig_path,
+                                     xring_telemetry_raw_t *out_raw) {
+    xring_telemetry_raw_t raw;
+    if (xring_poll_telemetry_readonly(sys_root, cmdline_path, bootconfig_path, &raw) != 0) {
+        if (out_raw) memset(out_raw, 0, sizeof(*out_raw));
+        return -1;
+    }
+    if (out_raw) *out_raw = raw;
+    if (!raw.battery_valid) return -1;
+    if (raw.battery_pct < 15) return -2;
+    return 0;
+}
+
+int xring_guarded_slot_switch_hw(const char *sys_root,
+                                 const char *cmdline_path,
+                                 const char *bootconfig_path,
+                                 const char *misc_path,
+                                 const char *slot_bootable_dev,
+                                 const char *target_slot_suffix,
+                                 uint32_t nonce,
+                                 xring_telemetry_raw_t *out_raw,
+                                 char *err_buf, size_t err_cap) {
+    xring_telemetry_raw_t raw;
+    int prc = xring_check_write_power_safe_raw(sys_root, cmdline_path, bootconfig_path, &raw);
+    if (out_raw) *out_raw = raw;
+    if (prc != 0) {
+        if (err_buf && err_cap > 0U) {
+            if (prc == -2) {
+                snprintf(err_buf, err_cap, "blocked: battery %d%% below 15%% minimum for slot commit",
+                         raw.battery_pct);
+            } else {
+                snprintf(err_buf, err_cap, "blocked: battery telemetry unknown for slot commit");
+            }
+        }
+        return (prc == -2) ? -21 : -20;
+    }
+    return rec_boot_ctrl_switch_slot_hw(misc_path, slot_bootable_dev, sys_root,
+                                        target_slot_suffix, nonce, err_buf, err_cap);
+}
+
+int xring_guarded_auto_wipe_exec(const char *sys_root,
+                                 const char *cmdline_path,
+                                 const char *bootconfig_path,
+                                 xring_auto_wipe_fn_t wipe_cb,
+                                 void *wipe_ctx,
+                                 xring_telemetry_raw_t *out_raw) {
+    if (!wipe_cb) return -1;
+    xring_telemetry_raw_t raw;
+    int prc = xring_check_write_power_safe_raw(sys_root, cmdline_path, bootconfig_path, &raw);
+    if (out_raw) *out_raw = raw;
+    if (prc != 0) {
+        return (prc == -2) ? -21 : -20;
+    }
+    return wipe_cb(wipe_ctx);
+}
+
+static void pwr_set_err(char *buf, size_t cap, const char *msg) {
+    if (!buf || cap == 0U) return;
+    snprintf(buf, cap, "%s", msg ? msg : "");
+}
+
+int xring_prepare_reboot_misc(xring_pwr_cmd_t cmd,
+                              const char *misc_path,
+                              const char *slot_suffix_override,
+                              const char *cmdline_path,
+                              const char *bootconfig_path,
+                              uint32_t nonce,
+                              char *err_buf, size_t err_cap) {
+    if (cmd <= XRING_PWR_CMD_NONE || cmd > XRING_PWR_CMD_POWEROFF) {
+        pwr_set_err(err_buf, err_cap, "invalid power command");
+        return -1;
+    }
+    const char *mpath = (misc_path && misc_path[0]) ? misc_path : REC_MISC_DEFAULT_PATH;
+
+    if (cmd == XRING_PWR_CMD_REBOOT_SYSTEM ||
+        cmd == XRING_PWR_CMD_REBOOT_BOOTLOADER ||
+        cmd == XRING_PWR_CMD_POWEROFF) {
+        if (rec_bcb_clear(mpath) != 0) {
+            pwr_set_err(err_buf, err_cap, "failed clearing BCB in misc");
+            return -2;
+        }
+        djbc_block_t tmp_dj;
+        if (djbc_consume_oneshot(mpath, &tmp_dj) < 0) {
+            pwr_set_err(err_buf, err_cap, "failed clearing DJBC in misc");
+            return -3;
+        }
+        rec_bcb_msg_t ver_bcb;
+        rec_bcb_parsed_t ver_parsed;
+        memset(&ver_parsed, 0, sizeof(ver_parsed));
+        if (rec_bcb_read(mpath, &ver_bcb) != 0 ||
+            rec_bcb_parse(&ver_bcb, &ver_parsed) != 0 ||
+            ver_parsed.action != REC_BCB_ACTION_NONE ||
+            djbc_peek_oneshot(mpath, &tmp_dj) != 0) {
+            pwr_set_err(err_buf, err_cap, "misc BCB/DJBC clear readback verification failed");
+            return -4;
+        }
+        pwr_set_err(err_buf, err_cap, "");
+        return 0;
+    }
+
+    uint32_t dj_mode = (cmd == XRING_PWR_CMD_REBOOT_RECOVERY)
+                           ? (uint32_t)DJBC_MODE_RECOVERY
+                           : (uint32_t)DJBC_MODE_FASTBOOTD;
+    char slot_buf[4] = {0};
+    const char *eff_slot = NULL;
+    if (slot_suffix_override && slot_suffix_override[0]) {
+        if (strcmp(slot_suffix_override, "_a") != 0 && strcmp(slot_suffix_override, "_b") != 0) {
+            pwr_set_err(err_buf, err_cap, "invalid slot suffix override for DJBC");
+            return -5;
+        }
+        eff_slot = slot_suffix_override;
+    } else if (rec_bcab_read_active_slot(mpath, slot_buf) == 0 &&
+               (strcmp(slot_buf, "_a") == 0 || strcmp(slot_buf, "_b") == 0)) {
+        eff_slot = slot_buf;
+    } else {
+        const char *cmdp = (cmdline_path && cmdline_path[0]) ? cmdline_path : "/proc/cmdline";
+        const char *bcp  = (bootconfig_path && bootconfig_path[0]) ? bootconfig_path : "/proc/bootconfig";
+        stage1_slot_t s1 = stage1_resolve_slot_from_files(cmdp, bcp, slot_buf, NULL);
+        if (s1 == STAGE1_SLOT_A || s1 == STAGE1_SLOT_B) {
+            eff_slot = slot_buf;
+        } else {
+            pwr_set_err(err_buf, err_cap, "unable to resolve active slot for DJBC arming");
+            return -5;
+        }
+    }
+
+    if (rec_bcb_clear(mpath) != 0) {
+        pwr_set_err(err_buf, err_cap, "failed clearing BCB before arming DJBC");
+        return -2;
+    }
+    if (djbc_write_oneshot_slot(mpath, eff_slot, dj_mode, NULL, nonce, err_buf, err_cap) != 0) {
+        if (err_buf && err_cap > 0U && err_buf[0] == '\0') {
+            pwr_set_err(err_buf, err_cap, "failed arming DJBC in misc");
+        }
+        return -6;
+    }
+    rec_bcb_msg_t ver_bcb;
+    rec_bcb_parsed_t ver_parsed;
+    djbc_block_t ver_dj;
+    memset(&ver_parsed, 0, sizeof(ver_parsed));
+    memset(&ver_dj, 0, sizeof(ver_dj));
+    if (rec_bcb_read(mpath, &ver_bcb) != 0 ||
+        rec_bcb_parse(&ver_bcb, &ver_parsed) != 0 ||
+        ver_parsed.action != REC_BCB_ACTION_NONE ||
+        djbc_peek_oneshot(mpath, &ver_dj) != 1 ||
+        ver_dj.target_mode != dj_mode) {
+        pwr_set_err(err_buf, err_cap, "misc BCB/DJBC arm readback verification failed");
+        return -7;
+    }
+    pwr_set_err(err_buf, err_cap, "");
+    return 0;
+}
+
+int xring_execute_recovery_power_transition(xring_pwr_cmd_t cmd,
+                                            const xring_recovery_power_ops_t *ops,
+                                            char *err_buf, size_t err_cap) {
+    if (cmd <= XRING_PWR_CMD_NONE || cmd > XRING_PWR_CMD_POWEROFF || !ops) {
+        pwr_set_err(err_buf, err_cap, "invalid recovery power transition args");
+        return -1;
+    }
+    /* Strictly verify misc BCB/DJBC FIRST before tearing down Wi-Fi, mounts, USB, or display! */
+    int mrc = xring_prepare_reboot_misc(cmd, ops->misc_path, ops->slot_suffix,
+                                        ops->cmdline_path, ops->bootconfig_path,
+                                        ops->nonce, err_buf, err_cap);
+    if (mrc != 0) {
+        return mrc;
+    }
+    if (ops->teardown_wifi_cb) ops->teardown_wifi_cb(ops->user_ctx);
+    if (ops->unmount_all_cb)   ops->unmount_all_cb(ops->user_ctx);
+    if (ops->shutdown_usb_cb)  ops->shutdown_usb_cb(ops->user_ctx);
+    if (ops->force_bri0_cb)    ops->force_bri0_cb(ops->user_ctx);
+    if (ops->kcall_reboot_cb) {
+        ops->kcall_reboot_cb(cmd, ops->user_ctx);
+        return 0;
+    }
+    switch (cmd) {
+        case XRING_PWR_CMD_REBOOT_SYSTEM:     xring_reboot_system();     break;
+        case XRING_PWR_CMD_REBOOT_BOOTLOADER: xring_reboot_bootloader(); break;
+        case XRING_PWR_CMD_REBOOT_RECOVERY:   xring_reboot_system();     break;
+        case XRING_PWR_CMD_REBOOT_FASTBOOTD:  xring_reboot_system();     break;
+        case XRING_PWR_CMD_POWEROFF:          xring_power_off();         break;
+        default: break;
+    }
     return 0;
 }
 
@@ -495,7 +680,9 @@ int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
     if (is_dry ? (!pfx[0] || is_live_root_prefix(pfx)) : (pfx[0] != '\0')) return -1;
 
     char misc_p[512], bri_p[512], udc_p[512], state_p[512];
-    int n_misc = snprintf(misc_p, sizeof(misc_p), "%s/dev/block/by-name/misc", pfx);
+    int n_misc = (opts->misc_path_override && opts->misc_path_override[0])
+                     ? snprintf(misc_p, sizeof(misc_p), "%s", opts->misc_path_override)
+                     : snprintf(misc_p, sizeof(misc_p), "%s/dev/block/by-name/misc", pfx);
     int n_bri  = snprintf(bri_p,  sizeof(bri_p),  "%s/sys/class/backlight/panel0-backlight/brightness", pfx);
     int n_udc  = snprintf(udc_p,  sizeof(udc_p),  "%s/config/usb_gadget/g1/UDC", pfx);
     int n_st   = snprintf(state_p, sizeof(state_p), "%s/dry_run_power.state", pfx);
@@ -506,12 +693,62 @@ int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
         return -1;
     }
 
+    const char *mode_name = "system";
+    const char *kcall_name = "xring_reboot_system";
+    switch (cmd) {
+        case XRING_PWR_CMD_REBOOT_SYSTEM:
+            mode_name = "system";
+            kcall_name = "xring_reboot_system";
+            break;
+        case XRING_PWR_CMD_REBOOT_BOOTLOADER:
+            mode_name = "bootloader";
+            kcall_name = "xring_reboot_bootloader";
+            break;
+        case XRING_PWR_CMD_REBOOT_RECOVERY:
+            mode_name = "recovery";
+            kcall_name = "xring_reboot_system";
+            break;
+        case XRING_PWR_CMD_REBOOT_FASTBOOTD:
+            mode_name = "fastbootd";
+            kcall_name = "xring_reboot_system";
+            break;
+        case XRING_PWR_CMD_POWEROFF:
+            mode_name = "poweroff";
+            kcall_name = "xring_power_off";
+            break;
+        default:
+            return -1;
+    }
+
+    const int shield_sigs = (!is_dry || opts->ignore_signals) ? 1 : 0;
+
+    /* Unified dry-run & live gate: prepare & verify misc BCB/DJBC BEFORE shielding signals,
+     * detaching session, killing Wi-Fi, unmounting /data, or dropping backlight/UDC! */
+    int bcb_rc = xring_prepare_reboot_misc(cmd, misc_p, NULL, NULL, NULL, 0U, NULL, 0U);
+    if (bcb_rc != 0) {
+        if (is_dry) {
+            int sfd = open(state_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (sfd >= 0) {
+                char line[256];
+                int n = snprintf(line, sizeof(line),
+                                 "target=%s\nkernel_call=%s\nbcb_rc=%d\nbri_rc=-1\nudc_rc=-1\nwifi_teardown=0\nunmount_data=0\nsig_shield=0\naborted=1\n",
+                                 mode_name, kcall_name, bcb_rc);
+                if (n > 0) {
+                    size_t wn = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1U);
+                    ssize_t wr = write(sfd, line, wn);
+                    (void)wr;
+                }
+                close(sfd);
+            }
+        }
+        return -3;
+    }
+
     static const char *const kMountPoints[] = {
         "/data", "/mnt/otg", "/mnt/persist", "/metadata",
         "/mnt/sys_prod", "/mnt/vendor", "/mnt/system"
     };
 
-    const int shield_sigs = (!is_dry || opts->ignore_signals) ? 1 : 0;
     if (shield_sigs) {
         /* Ignore SIGHUP/SIGINT/SIGQUIT/SIGPIPE/SIGTERM/SIGTSTP/SIGTTIN/SIGTTOU
          * BEFORE wireless hdcd -t teardown or UDC unbind so `hdc shell '/bin/reboot'`
@@ -541,53 +778,6 @@ int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
         sync();
     }
 
-    int bcb_rc = 0;
-    const char *mode_name = "system";
-    const char *kcall_name = "xring_reboot_system";
-
-    switch (cmd) {
-        case XRING_PWR_CMD_REBOOT_SYSTEM:
-            bcb_rc = rec_bcb_clear(misc_p);
-            mode_name = "system";
-            kcall_name = "xring_reboot_system";
-            break;
-        case XRING_PWR_CMD_REBOOT_BOOTLOADER:
-            bcb_rc = rec_bcb_clear(misc_p);
-            mode_name = "bootloader";
-            kcall_name = "xring_reboot_bootloader";
-            break;
-        case XRING_PWR_CMD_REBOOT_RECOVERY:
-            bcb_rc = rec_bcb_clear(misc_p);
-            if (bcb_rc == 0) {
-                bcb_rc = djbc_write_oneshot(misc_p, DJBC_MODE_RECOVERY,
-                                            NULL, 0U, NULL, 0U);
-            }
-            mode_name = "recovery";
-            kcall_name = "xring_reboot_system";
-            break;
-        case XRING_PWR_CMD_REBOOT_FASTBOOTD:
-            bcb_rc = rec_bcb_clear(misc_p);
-            if (bcb_rc == 0) {
-                bcb_rc = djbc_write_oneshot(misc_p, DJBC_MODE_FASTBOOTD,
-                                            NULL, 0U, NULL, 0U);
-            }
-            mode_name = "fastbootd";
-            kcall_name = "xring_reboot_system";
-            break;
-        case XRING_PWR_CMD_POWEROFF:
-            bcb_rc = rec_bcb_clear(misc_p);
-            mode_name = "poweroff";
-            kcall_name = "xring_power_off";
-            break;
-        default:
-            return -1;
-    }
-
-    if (!is_dry) {
-        /* Flush misc BCB/DJBC before dropping UDC so post-unbind reboot has minimal race window. */
-        sync();
-    }
-
     int bri_rc = write_str_file_trunc(bri_p, "0\n");
     int udc_rc = write_str_file_trunc(udc_p, "\n");
     if (opts->after_udc_unbind_cb) {
@@ -599,7 +789,7 @@ int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
         if (sfd >= 0) {
             char line[256];
             int n = snprintf(line, sizeof(line),
-                             "target=%s\nkernel_call=%s\nbcb_rc=%d\nbri_rc=%d\nudc_rc=%d\nwifi_teardown=%d\nunmount_data=1\nsig_shield=%d\n",
+                             "target=%s\nkernel_call=%s\nbcb_rc=%d\nbri_rc=%d\nudc_rc=%d\nwifi_teardown=%d\nunmount_data=1\nsig_shield=%d\naborted=0\n",
                              mode_name, kcall_name, bcb_rc, bri_rc, udc_rc, wifi_td, shield_sigs);
             if (n > 0) {
                 size_t wn = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1U);
@@ -614,8 +804,8 @@ int xring_execute_multicall_power_ex(xring_pwr_cmd_t cmd,
         return (bcb_rc == 0 && bri_rc == 0 && udc_rc == 0) ? 0 : -3;
     }
 
-    /* No duplicate post-UDC sync(): misc BCB/DJBC was already synced before UDC unbind,
-     * and xring_reboot_*()/xring_power_off() invoke the final sync() right before __NR_reboot. */
+    /* No duplicate post-UDC sync(): misc BCB/DJBC was already synced and verified before
+     * UDC unbind, and xring_reboot_*()/xring_power_off() invoke final sync() before __NR_reboot. */
     if (opts->before_kcall_cb) {
         opts->before_kcall_cb(cmd, kcall_name, opts->user_ctx);
     }

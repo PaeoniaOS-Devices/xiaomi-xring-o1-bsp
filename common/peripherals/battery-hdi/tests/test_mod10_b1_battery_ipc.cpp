@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "battery/v2_0/ibattery_callback.h"
 #include "battery/v2_0/ibattery_interface.h"
 #include "dijun_w39_guard.h"
 
@@ -135,6 +136,12 @@ void SetupMockRoot(const std::string& root)
     WriteNode(root, "/sys/class/power_supply/wireless/online", "0\n");
     WriteNode(root, "/sys/class/drm/card0-DP-1/status", "disconnected\n");
     WriteNode(root, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode", "0\n");
+    WriteNode(root, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state", "0\n");
+    WriteNode(root, "/sys/class/xm_power/hw_monitor/lpd/lpd_status", "0\n");
+    WriteNode(root, "/sys/class/xm_power/hw_monitor/connector/ntc_alarm", "0\n");
+    WriteNode(root, "/sys/class/xm_power/hw_monitor/connector/reset_vsafe0V", "0\n");
+    WriteNode(root, "/sys/class/xm_power/hw_monitor/connector/connector_temp_1", "290\n");
+    WriteNode(root, "/sys/class/xm_power/hw_monitor/connector/connector_temp_2", "290\n");
     WriteNode(root, "/sys/class/xm_power/charger/wls_basic_charge/fod_status", "0\n");
     WriteNode(root, "/sys/class/xm_power/charger/smart_charge/smart_fv", "0\n");
     WriteNode(root, "/sys/devices/platform/soc/e1ac0000.xr_usb/force_role", "0\n");
@@ -179,7 +186,7 @@ int main(int argc, char** argv)
     }
     MkdirP(tmp_base);
     /* Keep root short so <root>/dev/unix/socket/dijun/pd_jeita.v1 fits UNIX_PATH_MAX (108B) */
-    std::string tmpl = std::string(tmp_base) + "/bi_XXXXXX";
+    std::string tmpl = std::string(tmp_base) + "/b_XXXXXX";
     std::vector<char> tbuf(tmpl.begin(), tmpl.end());
     tbuf.push_back('\0');
     char* mdir = mkdtemp(tbuf.data());
@@ -306,6 +313,96 @@ int main(int argc, char** argv)
         Check(svc->SetBatteryConfig("wireless_tx", "1") == HDF_ERR_DEVICE_BUSY,
               "wireless RX online returns HDF_ERR_DEVICE_BUSY");
         WriteNode(root, "/sys/class/power_supply/wireless/online", "0\n");
+
+        /* R4P10-W1: IsBatteryConfigSupported for new Settings/thermal/safety keys */
+        for (const char* k : {"usb_not_charging", "wireless_tx_status", "bypass_ctrl",
+                              "charge_temp_limit", "typec_safety"}) {
+            bool s_ok = false;
+            Check(svc->IsBatteryConfigSupported(k, s_ok) == HDF_SUCCESS && s_ok, k);
+        }
+
+        /* R4P10-W1: usb_not_charging (stopsink/startsink + STOP_SINK/START_SINK + unplug auto-clear) */
+        Check(svc->SetBatteryConfig("usb_not_charging", "badval") == HDF_ERR_INVALID_PARAM,
+              "usb_not_charging rejects invalid value");
+        Check(svc->SetBatteryConfig("usb_not_charging", "stopsink") == HDF_ERR_DEVICE_BUSY,
+              "usb_not_charging stopsink rejected when usb_online==0");
+        WriteNode(root, "/sys/class/power_supply/usb/online", "1\n");
+        Check(svc->SetBatteryConfig("usb_not_charging", "stopsink") == HDF_SUCCESS,
+              "usb_not_charging stopsink succeeds when USB online & SOC=65%");
+        Check(svc->GetBatteryConfig("usb_not_charging", val) == HDF_SUCCESS && val == "STOP_SINK",
+              "GetBatteryConfig usb_not_charging == STOP_SINK");
+        WriteNode(root, "/sys/class/power_supply/usb/online", "0\n");
+        Check(w39_guard_step(&gctx, 72000LL, static_cast<uint64_t>(NowMs()), &sn) == W39_OK &&
+              !sn.usb_not_charging_active, "unplug auto-clears usb_not_charging");
+        Check(svc->SetBatteryConfig("usb_not_charging", "startsink") == HDF_SUCCESS,
+              "usb_not_charging startsink succeeds");
+        Check(svc->GetBatteryConfig("usb_not_charging", val) == HDF_SUCCESS && val == "START_SINK",
+              "GetBatteryConfig usb_not_charging == START_SINK");
+
+        /* R4P10-W1: wireless_tx_status (0 -> 1 -> 2 -> 19 -> 0) */
+        WriteNode(root, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state", "5\n");
+        Check(svc->SetBatteryConfig("wireless_tx", "1") == HDF_SUCCESS, "wls_tx=1 for status check");
+        Check(svc->GetBatteryConfig("wireless_tx_status", val) == HDF_SUCCESS && val == "1",
+              "wireless_tx_status == 1 (standby)");
+        WriteNode(root, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state", "4\n");
+        Check(w39_guard_step(&gctx, 73000LL, static_cast<uint64_t>(NowMs()), &sn) == W39_OK, "step transfer");
+        Check(svc->ChangePath("battery") == HDF_SUCCESS, "refresh cache for transfer");
+        Check(svc->GetBatteryConfig("wireless_tx_status", val) == HDF_SUCCESS && val == "2",
+              "wireless_tx_status == 2 (transferring)");
+        WriteNode(root, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state", "1\n");
+        Check(w39_guard_step(&gctx, 74000LL, static_cast<uint64_t>(NowMs()), &sn) == W39_OK, "step timeout");
+        Check(svc->ChangePath("battery") == HDF_SUCCESS, "refresh cache for timeout");
+        Check(svc->GetBatteryConfig("wireless_tx_status", val) == HDF_SUCCESS && val == "19",
+              "wireless_tx_status == 19 (timeout_closed)");
+        Check(svc->SetBatteryConfig("wireless_tx", "0") == HDF_SUCCESS, "wls_tx=0 clear 19");
+        Check(svc->GetBatteryConfig("wireless_tx_status", val) == HDF_SUCCESS && val == "0",
+              "wireless_tx_status == 0 (off)");
+
+        /* R4P10-W1: bypass_ctrl & charge_temp_limit delegation */
+        Check(svc->SetBatteryConfig("bypass_ctrl", "1") == HDF_SUCCESS &&
+              svc->GetBatteryConfig("bypass_ctrl", val) == HDF_SUCCESS && val == "1",
+              "bypass_ctrl 1 delegated & read back");
+        Check(svc->SetBatteryConfig("bypass_ctrl", "0") == HDF_SUCCESS &&
+              svc->GetBatteryConfig("bypass_ctrl", val) == HDF_SUCCESS && val == "0",
+              "bypass_ctrl 0 delegated & read back");
+        Check(svc->SetBatteryConfig("charge_temp_limit", "1") == HDF_SUCCESS &&
+              svc->GetBatteryConfig("charge_temp_limit", val) == HDF_SUCCESS && val == "1",
+              "charge_temp_limit 1 delegated & read back");
+        Check(svc->SetBatteryConfig("charge_temp_limit", "0") == HDF_SUCCESS &&
+              svc->GetBatteryConfig("charge_temp_limit", val) == HDF_SUCCESS && val == "0",
+              "charge_temp_limit 0 delegated & read back");
+
+        /* R4P10-W1: Type-C LPD safety alert uevent + auto-clear callback verification */
+        struct SafetyCb : public IBatteryCallback {
+            std::atomic<int> lpd_ev{0};
+            std::atomic<int> clear_ev{0};
+            int32_t Update(const BatteryInfo& ev) override
+            {
+                if (ev.uevent == "TYPEC_SAFETY_ALERT=LPD$sendcommonevent") {
+                    lpd_ev.fetch_add(1, std::memory_order_relaxed);
+                } else if (ev.uevent == "TYPEC_SAFETY_ALERT=CLEAR$sendcommonevent") {
+                    clear_ev.fetch_add(1, std::memory_order_relaxed);
+                }
+                return HDF_SUCCESS;
+            }
+        };
+        sptr<SafetyCb> scb(new SafetyCb());
+        Check(svc->Register(scb) == HDF_SUCCESS, "register SafetyCb");
+        usleep(80000);
+        WriteNode(root, "/sys/class/xm_power/hw_monitor/lpd/lpd_status", "1\n");
+        Check(w39_guard_step(&gctx, 75000LL, static_cast<uint64_t>(NowMs()), &sn) == W39_OK, "guard step LPD=1");
+        for (int w = 0; w < 40 && scb->lpd_ev.load() == 0; ++w) usleep(20000);
+        Check(scb->lpd_ev.load() >= 1, "MonitorLoop emitted TYPEC_SAFETY_ALERT=LPD$sendcommonevent");
+        Check(svc->GetBatteryConfig("typec_safety", val) == HDF_SUCCESS && val == "lpd_liquid",
+              "GetBatteryConfig typec_safety == lpd_liquid");
+
+        WriteNode(root, "/sys/class/xm_power/hw_monitor/lpd/lpd_status", "0\n");
+        Check(w39_guard_step(&gctx, 76000LL, static_cast<uint64_t>(NowMs()), &sn) == W39_OK, "guard step LPD=0");
+        for (int w = 0; w < 40 && scb->clear_ev.load() == 0; ++w) usleep(20000);
+        Check(scb->clear_ev.load() >= 1, "MonitorLoop emitted TYPEC_SAFETY_ALERT=CLEAR$sendcommonevent");
+        Check(svc->GetBatteryConfig("typec_safety", val) == HDF_SUCCESS && val == "none",
+              "GetBatteryConfig typec_safety == none after recovery");
+        Check(svc->UnRegister() == HDF_SUCCESS, "unregister SafetyCb");
 
         /* 4-thread TSan concurrency */
         std::vector<std::thread> workers;

@@ -19,6 +19,15 @@
 #endif
 
 #include "dijun_thermd_core.h"
+#if defined(__has_include)
+#  if __has_include("dijun_r4p10_contracts.h")
+#    include "dijun_r4p10_contracts.h"
+#  else
+#    include "../../../include/dijun_r4p10_contracts.h"
+#  endif
+#else
+#  include "dijun_r4p10_contracts.h"
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -571,6 +580,14 @@ bool dijun_parse_perf_status_text(const char *text, dijun_perf_snapshot_t *out)
                     out->ddr_min_hz = (uint64_t)strtoull(v, NULL, 10);
                 } else if (strcmp(k, "ddr_max_hz") == 0) {
                     out->ddr_max_hz = (uint64_t)strtoull(v, NULL, 10);
+                } else if (strcmp(k, DIJUN_R4P10_TS_KEY_PERF_HB_MONO_MS) == 0) {
+                    out->perf_hb_mono_ms = (uint64_t)strtoull(v, NULL, 10);
+                    out->has_perf_hb = true;
+                } else if (strcmp(k, DIJUN_R4P10_TS_KEY_PERF_HB_TTL_MS) == 0) {
+                    out->perf_hb_ttl_ms = (uint32_t)strtoul(v, NULL, 10);
+                } else if (strcmp(k, DIJUN_R4P10_TS_KEY_TZ_VALID_MASK) == 0) {
+                    out->tz_valid_mask = (uint64_t)strtoull(v, NULL, 0);
+                    out->has_tz_valid_mask = true;
                 }
             }
         }
@@ -814,6 +831,8 @@ static void discover_thermal_zones_locked(dijun_thermd_ctx_t *ctx)
 {
     ctx->zone_count = 0U;
     ctx->ignored_emulated_zones = 0U;
+    ctx->shell_thermal_dir[0] = '\0';
+    ctx->shell_thermal_present = false;
 
     char tdir[PATH_MAX];
     build_rooted_path(ctx->cfg.sysfs_root, tdir, sizeof(tdir), "/sys/class/thermal");
@@ -841,6 +860,16 @@ static void discover_thermal_zones_locked(dijun_thermd_ctx_t *ctx)
         if (!classify_thermal_zone(tz_type, &dom, &is_emul)) {
             if (is_emul) {
                 ctx->ignored_emulated_zones++;
+                if (strcmp(tz_type, "shell-thermal") == 0 && !ctx->shell_thermal_present) {
+                    int sn = snprintf(ctx->shell_thermal_dir, sizeof(ctx->shell_thermal_dir),
+                                      "%s/%s", tdir, ent->d_name);
+                    if (sn > 0 && (size_t)sn < sizeof(ctx->shell_thermal_dir) &&
+                        !path_has_dotdot(ctx->shell_thermal_dir)) {
+                        ctx->shell_thermal_present = true;
+                    } else {
+                        ctx->shell_thermal_dir[0] = '\0';
+                    }
+                }
                 thermd_log_locked(ctx, "skip emulated zone=%s type=%s", ent->d_name, tz_type);
             }
             continue;
@@ -1103,12 +1132,94 @@ static int max_int(int a, int b)
     return (a > b) ? a : b;
 }
 
-/* ---------- Perf Daemon Snapshot Ingestion ---------- */
+/* ---------- Perf Daemon Snapshot Ingestion (Contract C Monotonic Watchdog) ---------- */
 
-static void refresh_perf_snapshot_locked(dijun_thermd_ctx_t *ctx)
+static void supplement_perf_hb_from_scene_locked(const dijun_thermd_ctx_t *ctx,
+                                                 dijun_perf_snapshot_t *parsed)
+{
+    if (!ctx || !parsed || (parsed->has_perf_hb && parsed->has_tz_valid_mask)) {
+        return;
+    }
+    char spath[PATH_MAX];
+    build_rooted_path(ctx->cfg.sysfs_root, spath, sizeof(spath), DIJUN_R4P10_THERMAL_SCENE_PATH);
+    char sbuf[1536];
+    if (read_whole_text(spath, sbuf, sizeof(sbuf)) <= 0) {
+        return;
+    }
+    bool scene_has_hb = false;
+    uint64_t scene_hb_ms = 0ULL;
+    uint32_t scene_ttl_ms = 0U;
+    bool scene_has_tz = false;
+    uint64_t scene_tz_mask = 0ULL;
+    const char *p = sbuf;
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+        if (l > 0U && l < 128U) {
+            char line[128];
+            memcpy(line, p, l);
+            line[l] = '\0';
+            if (l > 0U && line[l - 1U] == '\r') line[--l] = '\0';
+            char *eq = strchr(line, '=');
+            if (eq) {
+                *eq = '\0';
+                const char *k = line;
+                const char *v = eq + 1;
+                if (strcmp(k, DIJUN_R4P10_TS_KEY_PERF_HB_MONO_MS) == 0) {
+                    scene_hb_ms = (uint64_t)strtoull(v, NULL, 10);
+                    scene_has_hb = true;
+                } else if (strcmp(k, DIJUN_R4P10_TS_KEY_PERF_HB_TTL_MS) == 0) {
+                    scene_ttl_ms = (uint32_t)strtoul(v, NULL, 10);
+                } else if (strcmp(k, DIJUN_R4P10_TS_KEY_TZ_VALID_MASK) == 0) {
+                    scene_tz_mask = (uint64_t)strtoull(v, NULL, 0);
+                    scene_has_tz = true;
+                }
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (!parsed->has_perf_hb && scene_has_hb) {
+        parsed->perf_hb_mono_ms = scene_hb_ms;
+        parsed->has_perf_hb = true;
+        if (parsed->perf_hb_ttl_ms == 0U && scene_ttl_ms > 0U) {
+            parsed->perf_hb_ttl_ms = scene_ttl_ms;
+        }
+    }
+    /* Never backfill a stale thermal_scene.state tz_valid_mask into a newer perf_daemon.status */
+    if (!parsed->has_tz_valid_mask && scene_has_tz && scene_has_hb &&
+        (!parsed->has_perf_hb || scene_hb_ms >= parsed->perf_hb_mono_ms)) {
+        parsed->tz_valid_mask = scene_tz_mask;
+        parsed->has_tz_valid_mask = true;
+    }
+}
+
+static void sample_panel_brightness_locked(dijun_thermd_ctx_t *ctx)
+{
+    ctx->panel_bri_known = false;
+    ctx->panel_bri_val = 0ULL;
+    static const char *const k_bri_rels[2] = {
+        "/sys/class/backlight/panel0-backlight/brightness",
+        "/sys/class/backlight/panel0-backlight/actual_brightness"
+    };
+    for (size_t i = 0U; i < 2U; ++i) {
+        char bri_path[PATH_MAX];
+        build_rooted_path(ctx->cfg.sysfs_root, bri_path, sizeof(bri_path), k_bri_rels[i]);
+        uint64_t bri = 0ULL;
+        if (read_u64_sysfs(bri_path, &bri)) {
+            ctx->panel_bri_known = true;
+            ctx->panel_bri_val = bri;
+            return;
+        }
+    }
+}
+
+static void refresh_perf_snapshot_locked(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
 {
     memset(&ctx->perf_snap, 0, sizeof(ctx->perf_snap));
     ctx->perf_snap.screen_on = true;
+    sample_panel_brightness_locked(ctx);
+
     if (ctx->cfg.perf_status_path[0] == '\0' || path_has_dotdot(ctx->cfg.perf_status_path)) {
         return;
     }
@@ -1129,29 +1240,29 @@ static void refresh_perf_snapshot_locked(dijun_thermd_ctx_t *ctx)
         return;
     }
     parsed.mtime_sec = (uint64_t)st.st_mtime;
+    supplement_perf_hb_from_scene_locked(ctx, &parsed);
 
-    time_t now_wall = time(NULL);
-    bool is_stale = (ctx->cfg.perf_stale_sec > 0ULL && now_wall > 0 && st.st_mtime > 0 &&
-                     now_wall > st.st_mtime &&
-                     (uint64_t)(now_wall - st.st_mtime) > ctx->cfg.perf_stale_sec);
-    if (is_stale) {
-        /* #10B: dijun_xring_perf_daemon intentionally skips status rewrites during s2idle_ready
-         * STANDBY (and uses 300s heartbeat in AOD_DOZE) to avoid dirtying flash during 8h deep sleep.
-         * Accept aged STANDBY/AOD_DOZE snapshots ONLY when panel backlight is NOT active (>0);
-         * if panel backlight is >0, perf_daemon is genuinely stalled while screen is ON -> fail-safe! */
-        bool is_low_power_snap = (!parsed.screen_on ||
-                                  parsed.state == DIJUN_PERF_REMOTE_STANDBY ||
-                                  parsed.state == DIJUN_PERF_REMOTE_AOD_DOZE);
-        if (!is_low_power_snap) {
-            return;
+    /* R4P10 P0-07 (Contract C): Strictly monotonic liveness via dijun_r4p10_perf_hb_is_alive().
+     * Completely wall-clock independent (ZERO time(NULL) / st_mtime comparisons!).
+     * Standby/AOD bounded ceiling (<=45000ms) requires readable panel backlight confirming
+     * non-active display; if brightness is unknown or active (>0 while STANDBY), enforce
+     * strict screen-on TTL (<=5000ms) and trigger failover on expiry or missing heartbeat! */
+    bool standby_or_aod = (!parsed.screen_on ||
+                           parsed.state == DIJUN_PERF_REMOTE_STANDBY ||
+                           parsed.state == DIJUN_PERF_REMOTE_AOD_DOZE);
+    if (standby_or_aod) {
+        if (!ctx->panel_bri_known) {
+            standby_or_aod = false;
+        } else if (ctx->panel_bri_val > 0ULL && parsed.state == DIJUN_PERF_REMOTE_STANDBY) {
+            standby_or_aod = false;
         }
-        char bri_path[PATH_MAX];
-        build_rooted_path(ctx->cfg.sysfs_root, bri_path, sizeof(bri_path),
-                          "/sys/class/backlight/panel0-backlight/brightness");
-        uint64_t bri = 0ULL;
-        if (read_u64_sysfs(bri_path, &bri) && bri > 0ULL) {
-            return;
-        }
+    }
+
+    uint64_t eff_now_ms = (now_ms > 0ULL) ? now_ms : dijun_thermd_monotonic_ms();
+    if (!parsed.has_perf_hb ||
+        !dijun_r4p10_perf_hb_is_alive(parsed.perf_hb_mono_ms, parsed.perf_hb_ttl_ms,
+                                      standby_or_aod, eff_now_ms)) {
+        return;
     }
 
     ctx->perf_snap = parsed;
@@ -1347,7 +1458,13 @@ static size_t format_ceiling_payload_locked(const dijun_thermd_ctx_t *ctx, bool 
         "sysfs_dedup_hits=%" PRIu64 "\n"
         "coop_clamp_enforcements=%" PRIu64 "\n"
         "standby_yield_ticks=%" PRIu64 "\n"
-        "blocked_writes=%" PRIu64 "\n",
+        "blocked_writes=%" PRIu64 "\n"
+        "l05_watchdog_mode=%d\n"
+        "l05_watchdog_tripped=%d\n"
+        "l05_failover_active=%d\n"
+        "l05_failover_reason=%s\n"
+        "panel_bri_known=%d\n"
+        "critical_tz_ok=%d\n",
         DIJUN_THERMD_PROTO_VERSION,
         alive ? 1 : 0,
         (int)getpid(),
@@ -1390,7 +1507,13 @@ static size_t format_ceiling_payload_locked(const dijun_thermd_ctx_t *ctx, bool 
         ctx->sysfs_dedup_hits,
         ctx->coop_clamp_enforcements,
         ctx->standby_yield_ticks,
-        ctx->blocked_writes);
+        ctx->blocked_writes,
+        ctx->cfg.l05_watchdog_mode ? 1 : 0,
+        ctx->l05_watchdog_tripped ? 1 : 0,
+        ctx->l05_failover_active ? 1 : 0,
+        ctx->l05_failover_reason[0] ? ctx->l05_failover_reason : "none",
+        ctx->panel_bri_known ? 1 : 0,
+        ctx->critical_tz_ok ? 1 : 0);
     if (n <= 0) {
         return 0U;
     }
@@ -1450,11 +1573,13 @@ void dijun_thermd_config_defaults(dijun_thermd_config_t *cfg)
     cfg->enable_gpu_cap = true;
     cfg->enable_npu_cap = true;
     cfg->enable_ddr_cap = true;
+    cfg->l05_watchdog_mode = true;
     cfg->interval_ms = DIJUN_THERMD_DEFAULT_POLL_MS;
     cfg->standby_interval_ms = DIJUN_THERMD_DEFAULT_STANDBY_POLL_MS;
     cfg->rise_debounce_ticks = 2U;
     cfg->clear_debounce_ticks = 3U;
     cfg->perf_stale_sec = DIJUN_PERF_STATUS_STALE_SEC;
+    cfg->l05_perf_stale_sec = DIJUN_L05_PERF_STALE_SEC;
 }
 
 int dijun_thermd_init(dijun_thermd_ctx_t *ctx, const dijun_thermd_config_t *cfg)
@@ -1492,7 +1617,7 @@ int dijun_thermd_init(dijun_thermd_ctx_t *ctx, const dijun_thermd_config_t *cfg)
     discover_thermal_zones_locked(ctx);
     discover_cpu_domains_locked(ctx);
     discover_devfreq_domains_locked(ctx);
-    refresh_perf_snapshot_locked(ctx);
+    refresh_perf_snapshot_locked(ctx, dijun_thermd_monotonic_ms());
 
     ctx->owner_mode = ctx->perf_snap.alive ? DIJUN_OWNER_COOP_SYNTH : DIJUN_OWNER_FALLBACK_STANDALONE;
     ctx->last_ceiling.proto_version = DIJUN_THERMD_PROTO_VERSION;
@@ -1531,6 +1656,260 @@ void dijun_thermd_destroy(dijun_thermd_ctx_t *ctx)
     pthread_mutex_destroy(&ctx->lock);
 }
 
+static bool is_shell_guard_allowed_path(const dijun_thermd_ctx_t *ctx, const char *path)
+{
+    if (!ctx || !path || path[0] != '/' || path_has_dotdot(path)) {
+        return false;
+    }
+    if (ctx->shell_thermal_present && ctx->shell_thermal_dir[0] != '\0') {
+        static const char *const k_tz_attrs[3] = {
+            "/trip_point_0_temp",
+            "/trip_point_1_temp",
+            "/mode"
+        };
+        size_t dlen = strlen(ctx->shell_thermal_dir);
+        if (strncmp(path, ctx->shell_thermal_dir, dlen) == 0) {
+            const char *suffix = path + dlen;
+            for (size_t i = 0U; i < 3U; ++i) {
+                if (strcmp(suffix, k_tz_attrs[i]) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    char cdev_pfx[PATH_MAX];
+    build_rooted_path(ctx->cfg.sysfs_root, cdev_pfx, sizeof(cdev_pfx),
+                      "/sys/class/thermal/cooling_device");
+    size_t clen = strlen(cdev_pfx);
+    if (strncmp(path, cdev_pfx, clen) == 0) {
+        char idx_ch = path[clen];
+        if (idx_ch >= '0' && idx_ch < ('0' + DIJUN_THERMD_SHELL_CDEV_COUNT) &&
+            strcmp(path + clen + 1U, "/cur_state") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_shell_attr_readonly(const char *path)
+{
+    struct stat st;
+    if (!path || path_has_dotdot(path) || lstat(path, &st) != 0) {
+        return false;
+    }
+    return S_ISREG(st.st_mode) && ((st.st_mode & (mode_t)0222) == (mode_t)0);
+}
+
+static int write_shell_guard_attr_locked(const dijun_thermd_ctx_t *ctx, const char *path,
+                                         const char *val)
+{
+    if (!is_shell_guard_allowed_path(ctx, path) || !val || val[0] == '\0') {
+        return -EPERM;
+    }
+    if (ctx->cfg.dry_run) {
+        return 0;
+    }
+    int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%s\n", val);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        close(fd);
+        return -EINVAL;
+    }
+    ssize_t w;
+    do {
+        w = write(fd, buf, (size_t)n);
+    } while (w < 0 && errno == EINTR);
+    int saved_err = (w < 0) ? errno : 0;
+    close(fd);
+    if (w != (ssize_t)n) {
+        return (saved_err != 0) ? -saved_err : -EIO;
+    }
+    return 0;
+}
+
+static bool read_signed_i32_sysfs(const char *path, int32_t *out)
+{
+    char buf[64];
+    if (!out || read_small_text(path, buf, sizeof(buf)) <= 0) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(buf, &end, 10);
+    if (errno != 0 || end == buf || *end != '\0' || v < INT32_MIN || v > INT32_MAX) {
+        return false;
+    }
+    *out = (int32_t)v;
+    return true;
+}
+
+/*
+ * Persistently guard against emulated fixed-35C shell-thermal (vsens3) pinning
+ * cpufreq cooling_device0..3 at room temperature when all real thermal domains
+ * are valid and safely cool. Never touches trip_point_2 (110C critical),
+ * non-passive trips, or emul_temp, and never requires CAP_DAC_OVERRIDE.
+ */
+static void guard_shell_thermal_locked(dijun_thermd_ctx_t *ctx, uint64_t now_ms,
+                                       const int32_t max_mc[THERM_SENSOR_DOM_CNT],
+                                       bool critical_tz_ok, int overall_lvl)
+{
+    if (!ctx || ctx->cfg.dry_run || !ctx->shell_thermal_present ||
+        ctx->shell_thermal_dir[0] == '\0') {
+        return;
+    }
+    if (ctx->shell_guard_checked && now_ms >= ctx->last_shell_guard_ms &&
+        (now_ms - ctx->last_shell_guard_ms) < DIJUN_THERMD_SHELL_GUARD_INTERVAL_MS) {
+        return;
+    }
+    if (!critical_tz_ok || overall_lvl > 0 ||
+        max_mc[THERM_SENSOR_SKIN] >= DIJUN_THERMD_SHELL_SAFE_SKIN_MC ||
+        max_mc[THERM_SENSOR_SOC] >= DIJUN_THERMD_SHELL_SAFE_SOC_MC ||
+        (ctx->dom_temp_valid[THERM_SENSOR_GPU] &&
+         max_mc[THERM_SENSOR_GPU] >= DIJUN_THERMD_SHELL_SAFE_GPU_MC) ||
+        max_mc[THERM_SENSOR_BATT] >= DIJUN_THERMD_SHELL_SAFE_BATT_MC) {
+        return;
+    }
+
+    char type_path[PATH_MAX];
+    char mode_path[PATH_MAX];
+    char tp0_type_path[PATH_MAX];
+    char tp1_type_path[PATH_MAX];
+    char tp0_temp_path[PATH_MAX];
+    char tp1_temp_path[PATH_MAX];
+    if (snprintf(type_path, sizeof(type_path), "%s/type", ctx->shell_thermal_dir) >= (int)sizeof(type_path) ||
+        snprintf(mode_path, sizeof(mode_path), "%s/mode", ctx->shell_thermal_dir) >= (int)sizeof(mode_path) ||
+        snprintf(tp0_type_path, sizeof(tp0_type_path), "%s/trip_point_0_type", ctx->shell_thermal_dir) >= (int)sizeof(tp0_type_path) ||
+        snprintf(tp1_type_path, sizeof(tp1_type_path), "%s/trip_point_1_type", ctx->shell_thermal_dir) >= (int)sizeof(tp1_type_path) ||
+        snprintf(tp0_temp_path, sizeof(tp0_temp_path), "%s/trip_point_0_temp", ctx->shell_thermal_dir) >= (int)sizeof(tp0_temp_path) ||
+        snprintf(tp1_temp_path, sizeof(tp1_temp_path), "%s/trip_point_1_temp", ctx->shell_thermal_dir) >= (int)sizeof(tp1_temp_path)) {
+        return;
+    }
+
+    char ztype[64];
+    if (read_small_text(type_path, ztype, sizeof(ztype)) <= 0 ||
+        strcmp(ztype, "shell-thermal") != 0) {
+        return;
+    }
+    char mode[32];
+    if (read_small_text(mode_path, mode, sizeof(mode)) <= 0) {
+        return;
+    }
+
+    bool repaired = false;
+    bool allow_cdev_clear = false;
+    if (strcmp(mode, "disabled") == 0) {
+        allow_cdev_clear = true;
+    } else if (strcmp(mode, "enabled") == 0) {
+        char tp0_type[32];
+        char tp1_type[32];
+        if (read_small_text(tp0_type_path, tp0_type, sizeof(tp0_type)) <= 0 ||
+            read_small_text(tp1_type_path, tp1_type, sizeof(tp1_type)) <= 0 ||
+            strcmp(tp0_type, "passive") != 0 || strcmp(tp1_type, "passive") != 0) {
+            ctx->shell_guard_checked = true;
+            ctx->last_shell_guard_ms = now_ms;
+            return;
+        }
+        int32_t t0 = 0;
+        int32_t t1 = 0;
+        if (!read_signed_i32_sysfs(tp0_temp_path, &t0) ||
+            !read_signed_i32_sysfs(tp1_temp_path, &t1)) {
+            return;
+        }
+        if (t0 < DIJUN_THERMD_SHELL_TRIP0_TARGET_MC ||
+            t1 < DIJUN_THERMD_SHELL_TRIP1_TARGET_MC) {
+            bool any_ro = false;
+            bool any_eacces = false;
+            bool t0_ok = (t0 >= DIJUN_THERMD_SHELL_TRIP0_TARGET_MC);
+            bool t1_ok = (t1 >= DIJUN_THERMD_SHELL_TRIP1_TARGET_MC);
+            if (!t0_ok) {
+                int rc = write_shell_guard_attr_locked(ctx, tp0_temp_path, "40000");
+                if (rc == 0) {
+                    t0_ok = true;
+                    repaired = true;
+                } else if (rc == -EROFS || (rc == -EACCES && is_shell_attr_readonly(tp0_temp_path))) {
+                    any_ro = true;
+                } else if (rc == -EACCES || rc == -EPERM) {
+                    any_eacces = true;
+                }
+            }
+            if (!t1_ok) {
+                int rc = write_shell_guard_attr_locked(ctx, tp1_temp_path, "45000");
+                if (rc == 0) {
+                    t1_ok = true;
+                    repaired = true;
+                } else if (rc == -EROFS || (rc == -EACCES && is_shell_attr_readonly(tp1_temp_path))) {
+                    any_ro = true;
+                } else if (rc == -EACCES || rc == -EPERM) {
+                    any_eacces = true;
+                }
+            }
+            if (any_eacces) {
+                ctx->shell_guard_eacces_retries++;
+            } else if (any_ro && !(t0_ok && t1_ok)) {
+                int mrc = write_shell_guard_attr_locked(ctx, mode_path, "disabled");
+                if (mrc == 0) {
+                    repaired = true;
+                    allow_cdev_clear = true;
+                    thermd_log_locked(ctx, "shell-thermal guard fallback mode=disabled (trips ro)");
+                } else if (mrc == -EACCES || mrc == -EPERM) {
+                    ctx->shell_guard_eacces_retries++;
+                }
+            }
+            if (t0_ok && t1_ok) {
+                allow_cdev_clear = true;
+            }
+            if (repaired) {
+                ctx->shell_guard_repairs++;
+                thermd_log_locked(ctx, "shell-thermal guard repaired t0=%d t1=%d", (int)t0, (int)t1);
+            }
+        } else {
+            allow_cdev_clear = true;
+        }
+    }
+
+    if (allow_cdev_clear) {
+        for (int ci = 0; ci < DIJUN_THERMD_SHELL_CDEV_COUNT; ++ci) {
+            char rel_type[96];
+            char rel_cur[96];
+            char ctype_path[PATH_MAX];
+            char ccur_path[PATH_MAX];
+            snprintf(rel_type, sizeof(rel_type), "/sys/class/thermal/cooling_device%d/type", ci);
+            snprintf(rel_cur, sizeof(rel_cur), "/sys/class/thermal/cooling_device%d/cur_state", ci);
+            build_rooted_path(ctx->cfg.sysfs_root, ctype_path, sizeof(ctype_path), rel_type);
+            build_rooted_path(ctx->cfg.sysfs_root, ccur_path, sizeof(ccur_path), rel_cur);
+            char ctype[64];
+            if (read_small_text(ctype_path, ctype, sizeof(ctype)) <= 0 ||
+                strncmp(ctype, "cpufreq-cpu", 11) != 0) {
+                continue;
+            }
+            uint64_t cur_state = 0ULL;
+            if (!read_u64_sysfs(ccur_path, &cur_state) || cur_state == 0ULL) {
+                continue;
+            }
+            int crc = write_shell_guard_attr_locked(ctx, ccur_path, "0");
+            if (crc == 0) {
+                ctx->shell_guard_cdev_clears++;
+                thermd_log_locked(ctx, "shell-thermal guard cleared cooling_device%d state=%" PRIu64 "->0",
+                                  ci, cur_state);
+            } else if (crc == -EACCES || crc == -EPERM) {
+                ctx->shell_guard_eacces_retries++;
+            }
+        }
+    }
+
+    ctx->shell_guard_checked = true;
+    ctx->last_shell_guard_ms = now_ms;
+}
+
 int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
 {
     if (!ctx || !ctx->initialized) {
@@ -1538,24 +1917,36 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
     }
     pthread_mutex_lock(&ctx->lock);
 
-    /* 1. Read real thermal sensors (shell-thermal / virtual sensors were already filtered) */
+    /* 1. Read real thermal sensors with per-domain validity tracking (NEVER backfill 0 as cool!) */
     int32_t max_mc[THERM_SENSOR_DOM_CNT];
+    bool dom_has_zone[THERM_SENSOR_DOM_CNT];
+    bool dom_valid[THERM_SENSOR_DOM_CNT];
     for (int d = 0; d < THERM_SENSOR_DOM_CNT; ++d) {
         max_mc[d] = 0;
+        dom_has_zone[d] = false;
+        dom_valid[d] = false;
     }
     for (size_t i = 0U; i < ctx->zone_count; ++i) {
+        dijun_sensor_domain_t dom = ctx->zones[i].domain;
+        dom_has_zone[dom] = true;
         int32_t t = 0;
         if (!read_temp_mc(ctx->zones[i].temp_path, &t)) {
             continue;
         }
-        dijun_sensor_domain_t dom = ctx->zones[i].domain;
-        if (t > max_mc[dom]) {
+        if (!dom_valid[dom] || t > max_mc[dom]) {
             max_mc[dom] = t;
+            dom_valid[dom] = true;
         }
     }
     for (int d = 0; d < THERM_SENSOR_DOM_CNT; ++d) {
-        ctx->dom_temp_mc[d] = max_mc[d];
+        ctx->dom_temp_mc[d] = dom_valid[d] ? max_mc[d] : 0;
+        ctx->dom_temp_valid[d] = dom_valid[d];
     }
+    bool critical_tz_ok = (ctx->zone_count > 0U) &&
+                          dom_valid[THERM_SENSOR_SOC] &&
+                          dom_valid[THERM_SENSOR_SKIN] &&
+                          dom_valid[THERM_SENSOR_BATT];
+    ctx->critical_tz_ok = critical_tz_ok;
 
     /* 2. Per-domain hysteresis + debounce update */
     bool immediate = ctx->cfg.once_mode;
@@ -1606,15 +1997,85 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
 
     int overall_lvl = max_int(max_int(cpu_lvl, gpu_lvl), max_int(npu_lvl, ddr_lvl));
 
-    /* 3. Refresh perf_daemon snapshot & resolve write ownership */
-    refresh_perf_snapshot_locked(ctx);
+    /* 3. Refresh perf_daemon snapshot (Contract C monotonic heartbeat) & resolve write ownership */
+    refresh_perf_snapshot_locked(ctx, now_ms);
+    bool perf_tz_ok = ctx->perf_snap.has_tz_valid_mask &&
+                      ((ctx->perf_snap.tz_valid_mask & 0x7ULL) == 0x7ULL);
     bool perf_standby = ctx->perf_snap.alive &&
+                        ctx->panel_bri_known &&
                         (!ctx->perf_snap.screen_on ||
                          ctx->perf_snap.state == DIJUN_PERF_REMOTE_STANDBY ||
                          ctx->perf_snap.state == DIJUN_PERF_REMOTE_AOD_DOZE);
 
+    /* R4P10 P0-07 Anti-Fight SSOT with Monotonic Watchdog & Failover:
+     * Yield <92C Die / <50C Skin governance to perf_daemon ONLY when:
+     *   - perf_daemon monotonic heartbeat passes dijun_r4p10_perf_hb_is_alive(), AND
+     *   - panel backlight readability is known, AND
+     *   - critical thermal zones (SoC/Skin/Battery) are valid on both thermd and perf_daemon.
+     * On timeout, unknown brightness, or critical thermal zone failure, immediately disengage
+     * L0.5 passive yield and take over conservative thermal throttling! */
+    bool l05_yield_npu = false;
+    ctx->l05_failover_active = false;
+    snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "none");
+
+    bool can_yield_l05 = ctx->cfg.l05_watchdog_mode &&
+                         ctx->perf_snap.alive &&
+                         ctx->panel_bri_known &&
+                         critical_tz_ok &&
+                         perf_tz_ok;
+    if (ctx->cfg.l05_watchdog_mode && !can_yield_l05) {
+        ctx->l05_failover_active = true;
+        if (!ctx->perf_snap.alive) {
+            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "hb_timeout");
+        } else if (!ctx->panel_bri_known) {
+            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "bri_unknown");
+        } else {
+            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "tz_invalid");
+        }
+    }
+    if (!critical_tz_ok || (ctx->cfg.l05_watchdog_mode && ctx->perf_snap.alive && !perf_tz_ok)) {
+        /* Missing/failed critical thermal sensor -> enforce conservative L2 safety floor! */
+        if (cpu_lvl < 2) cpu_lvl = 2;
+        if (gpu_lvl < 2) gpu_lvl = 2;
+        if (npu_lvl < 2) npu_lvl = 2;
+        if (ddr_lvl < 2) ddr_lvl = 2;
+        if (overall_lvl < 2) overall_lvl = 2;
+    }
+
+    if (can_yield_l05) {
+        int32_t max_die_mc = max_int(max_mc[THERM_SENSOR_SOC],
+                                     max_int(max_mc[THERM_SENSOR_GPU], max_mc[THERM_SENSOR_NPU]));
+        bool trip_now = (max_die_mc >= DIJUN_L05_DIE_TRIP_MC) ||
+                        (max_mc[THERM_SENSOR_SKIN] >= DIJUN_L05_SKIN_TRIP_MC) ||
+                        (max_mc[THERM_SENSOR_BATT] >= DIJUN_L05_BATT_TRIP_MC);
+        bool clear_now = (max_die_mc <= DIJUN_L05_DIE_CLEAR_MC) &&
+                         (max_mc[THERM_SENSOR_SKIN] <= DIJUN_L05_SKIN_CLEAR_MC) &&
+                         (max_mc[THERM_SENSOR_BATT] <= DIJUN_L05_BATT_CLEAR_MC);
+        if (trip_now) {
+            ctx->l05_watchdog_tripped = true;
+        } else if (clear_now) {
+            ctx->l05_watchdog_tripped = false;
+        }
+        if (ctx->l05_watchdog_tripped) {
+            cpu_lvl = 4;
+            gpu_lvl = 4;
+            npu_lvl = 4;
+            ddr_lvl = 4;
+            overall_lvl = 4;
+        } else {
+            cpu_lvl = 0;
+            gpu_lvl = 0;
+            npu_lvl = 0;
+            ddr_lvl = 0;
+            overall_lvl = 0;
+            l05_yield_npu = true;
+        }
+    } else {
+        ctx->l05_watchdog_tripped = false;
+    }
+
     dijun_thermd_owner_mode_t next_owner = DIJUN_OWNER_FALLBACK_STANDALONE;
-    if (ctx->perf_snap.alive) {
+    if (ctx->perf_snap.alive && !ctx->l05_failover_active) {
         if (perf_standby && overall_lvl < 4) {
             next_owner = DIJUN_OWNER_STANDBY_YIELD;
             ctx->standby_yield_ticks++;
@@ -1651,6 +2112,9 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
     }
     ctx->owner_mode = next_owner;
 
+    /* 3b. Persist shell-thermal passive-trip guard when real thermal domains are safely cool */
+    guard_shell_thermal_locked(ctx, now_ms, max_mc, critical_tz_ok, overall_lvl);
+
     /* 4. Synthesize ceilings & actuate without fighting perf_daemon */
     bool cpu_active = (cpu_lvl > 0);
     bool cpu_release = (!cpu_active && ctx->prev_cpu_throttled);
@@ -1668,12 +2132,19 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
                              gpu_active, gpu_release, perf_standby, false, &eff_gpu);
     ctx->prev_gpu_throttled = gpu_active;
 
-    /* NPU is exclusively thermally managed by thermd (perf_daemon does not write npu_freq) */
+    /* NPU is exclusively thermally managed by thermd unless L0.5 watchdog yields cleanly */
     bool npu_active = (npu_lvl > 0);
     bool npu_release = (!npu_active && ctx->prev_npu_throttled);
-    uint64_t eff_npu = 0ULL;
-    apply_devfreq_cap_locked(ctx, DEVFREQ_DOM_NPU, k_opp_ladder[npu_lvl].npu_hz,
-                             npu_active, npu_release, false, true, &eff_npu);
+    uint64_t eff_npu = k_opp_ladder[0].npu_hz;
+    if (l05_yield_npu && !npu_release) {
+        if (ctx->devfreqs[DEVFREQ_DOM_NPU].present) {
+            eff_npu = ctx->devfreqs[DEVFREQ_DOM_NPU].hw_max_hz;
+        }
+        ctx->sysfs_dedup_hits++;
+    } else {
+        apply_devfreq_cap_locked(ctx, DEVFREQ_DOM_NPU, k_opp_ladder[npu_lvl].npu_hz,
+                                 npu_active, npu_release, false, true, &eff_npu);
+    }
     ctx->prev_npu_throttled = npu_active;
 
     bool ddr_active = (ddr_lvl > 0);
@@ -1734,10 +2205,17 @@ int dijun_thermd_compute_sleep_ms(dijun_thermd_ctx_t *ctx)
         return base_ms;
     }
     bool perf_standby = ctx->perf_snap.alive &&
+                        ctx->panel_bri_known &&
+                        !ctx->l05_failover_active &&
                         (!ctx->perf_snap.screen_on ||
                          ctx->perf_snap.state == DIJUN_PERF_REMOTE_STANDBY ||
                          ctx->perf_snap.state == DIJUN_PERF_REMOTE_AOD_DOZE);
-    bool hot_or_active = (ctx->last_ceiling.overall_level > 0);
+    bool hot_or_active = (ctx->last_ceiling.overall_level > 0) || !ctx->critical_tz_ok || !ctx->panel_bri_known;
+    if (!hot_or_active) {
+        if (ctx->dom_temp_mc[THERM_SENSOR_SKIN] >= DIJUN_THERMD_SKIN_VIGILANCE_MC) {
+            hot_or_active = true;
+        }
+    }
     if (!hot_or_active) {
         for (int d = 0; d < THERM_SENSOR_DOM_CNT; ++d) {
             if (ctx->dom_temp_mc[d] >= DIJUN_THERMD_BACKOFF_TEMP_GUARD_MC) {
@@ -1762,7 +2240,7 @@ void dijun_thermd_restore_baselines(dijun_thermd_ctx_t *ctx)
         return;
     }
     pthread_mutex_lock(&ctx->lock);
-    refresh_perf_snapshot_locked(ctx);
+    refresh_perf_snapshot_locked(ctx, dijun_thermd_monotonic_ms());
 
     for (int i = 0; i < DIJUN_CPU_CLUSTER_COUNT; ++i) {
         dijun_cpu_domain_t *c = &ctx->cpus[i];

@@ -10,6 +10,15 @@
 
 set -eu
 
+TB="${DIJUN_TOYBOX_BIN:-/system/bin/toybox}"
+_tb() {
+    if [ -x "$TB" ]; then
+        "$TB" "$@"
+    else
+        "$@"
+    fi
+}
+
 SYS_ROOT="${DIJUN_SYS_ROOT:-}"
 DRY_RUN="${FORCE_DRY_RUN:-0}"
 SELF_TEST=0
@@ -43,7 +52,7 @@ write_inplace() {
         echo "[DRY-RUN] write_inplace $wi_path"
         return 0
     fi
-    printf '%s\n' "$wi_body" > "$wi_path"
+    _tb printf '%s\n' "$wi_body" > "$wi_path"
 }
 
 apply_rtc0_s2idle() {
@@ -55,7 +64,7 @@ apply_rtc0_s2idle() {
     ar_vendor_dir="$ar_root/data/vendor/dijun"
 
     if [ "$DRY_RUN" != "1" ]; then
-        mkdir -p "$ar_vendor_dir"
+        _tb mkdir -p "$ar_vendor_dir"
     fi
 
     ar_found=0
@@ -93,17 +102,20 @@ extra_keepalive_daemon=0"
 }
 
 run_self_test() {
-    st_dir=$(mktemp -d "${TMPDIR:-/tmp}/pw48_rtc0_test.XXXXXX")
-    mkdir -p "$st_dir/sys/class/rtc/rtc0/device/power"
-    mkdir -p "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power"
-    mkdir -p "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power"
-    mkdir -p "$st_dir/data/vendor/dijun"
+    st_base="${DIJUN_TEST_DIR:-${TMPDIR:-}}"
+    [ -n "$st_base" ] || { echo "[rtc0-setup] ERROR: --self-test requires DIJUN_TEST_DIR or TMPDIR" >&2; exit 2; }
+    _tb mkdir -p "$st_base"
+    st_dir=$(_tb mktemp -d "${st_base}/pw48_rtc0_test.XXXXXX")
+    _tb mkdir -p "$st_dir/sys/class/rtc/rtc0/device/power"
+    _tb mkdir -p "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power"
+    _tb mkdir -p "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power"
+    _tb mkdir -p "$st_dir/data/vendor/dijun"
 
-    printf 'disabled\n' > "$st_dir/sys/class/rtc/rtc0/device/power/wakeup"
-    printf 'disabled\n' > "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power/wakeup"
-    printf 'disabled\n' > "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power/wakeup"
-    printf '1\n' > "$st_dir/sys/class/rtc/rtc0/hctosys"
-    printf '0\n' > "$st_dir/sys/class/rtc/rtc0/wakealarm"
+    _tb printf 'disabled\n' > "$st_dir/sys/class/rtc/rtc0/device/power/wakeup"
+    _tb printf 'disabled\n' > "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power/wakeup"
+    _tb printf 'disabled\n' > "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power/wakeup"
+    _tb printf '1\n' > "$st_dir/sys/class/rtc/rtc0/hctosys"
+    _tb printf '0\n' > "$st_dir/sys/class/rtc/rtc0/wakealarm"
 
     DRY_RUN=0
     apply_rtc0_s2idle "$st_dir"
@@ -114,17 +126,17 @@ run_self_test() {
         echo "[rtc0-setup] FAIL wakeup state: $st_w1 / $st_w2" >&2
         exit 1
     fi
-    grep -qE "com\.huawei\.hmos\.clock|time_service" "$st_dir/data/vendor/dijun/rtc0_alarm_exempt.conf"
+    _tb grep -qE "com\.huawei\.hmos\.clock|time_service" "$st_dir/data/vendor/dijun/rtc0_alarm_exempt.conf"
 
     # Explicit safe cleanup without recursive-remove
-    rm -f "$st_dir/sys/class/rtc/rtc0/device/power/wakeup" \
+    _tb rm -f "$st_dir/sys/class/rtc/rtc0/device/power/wakeup" \
           "$st_dir/sys/class/rtc/rtc0/hctosys" \
           "$st_dir/sys/class/rtc/rtc0/wakealarm" \
           "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power/wakeup" \
           "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power/wakeup" \
           "$st_dir/data/vendor/dijun/rtc0_alarm_exempt.conf" \
           "$st_dir/data/vendor/dijun/rtc0_s2idle.status"
-    rmdir "$st_dir/sys/class/rtc/rtc0/device/power" \
+    _tb rmdir "$st_dir/sys/class/rtc/rtc0/device/power" \
           "$st_dir/sys/class/rtc/rtc0/device" \
           "$st_dir/sys/class/rtc/rtc0" \
           "$st_dir/sys/class/rtc" \

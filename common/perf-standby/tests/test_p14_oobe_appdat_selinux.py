@@ -42,7 +42,7 @@ SRC_DIR = BSP_ROOT / "bsp/perf-standby/src/init_sh"
 
 DEFAULT_SECILC = Path(os.environ.get(
     "DIJUN_SECILC",
-    str(Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"),
+    str(Path.home() / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"),
 ))
 DEFAULT_AVTAB_QUERY = Path(os.environ.get(
     "DIJUN_AVTAB_QUERY",
@@ -51,7 +51,7 @@ DEFAULT_AVTAB_QUERY = Path(os.environ.get(
 ))
 DEFAULT_SELINUX_DIR = Path(os.environ.get(
     "DIJUN_130_SELINUX_DIR",
-    str(Path.home() / ".cache/uniohos-tmp/p14_oobe_kstate_cil_gap4_work/r4p10_r5_selinux"),
+    str(Path.home() / ".cache/paeonia-tmp/p14_oobe_kstate_cil_gap4_work/r4p10_r5_selinux"),
 ))
 
 CHECKS = 0
@@ -77,8 +77,13 @@ def test_static_config_and_cil_invariants(scratch: Path) -> str:
 
     pfs = jobs["post-fs-data"]
     assert "mkdir /data/vendor/dijun 0775 root system" in pfs
-    assert "restorecon /data/vendor/dijun" in pfs
-    assert pfs.index("restorecon /data/vendor/dijun") < pfs.index("start dijun_oobe_prefs_sync")
+    assert "chown root system /data/vendor/dijun" in pfs
+    assert "chmod 0775 /data/vendor/dijun" in pfs
+    assert "restorecon /data/vendor/dijun" not in pfs
+    assert pfs.index("mkdir /data/vendor/dijun 0775 root system") < pfs.index("start dijun_oobe_prefs_sync")
+    assert pfs.index("chown root system /data/vendor/dijun") < pfs.index("start dijun_oobe_prefs_sync")
+    assert pfs.index("chmod 0775 /data/vendor/dijun") < pfs.index("start dijun_oobe_prefs_sync")
+    assert "start dijun_oobe_datashare_guard" in jobs["boot"]
 
     ps = svcs["dijun_oobe_prefs_sync"]
     assert ps["secon"] == "u:r:dijun_oobe_prefs:s0"
@@ -473,7 +478,7 @@ def test_real_130_secilc_and_avtab(scratch: Path, selinux_dir: Path, secilc: Pat
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scratch", default=str(Path.home() / ".cache/uniohos-tmp/p14_ut_oobe_appdat"))
+    ap.add_argument("--scratch", default=str(Path.home() / ".cache/paeonia-tmp/p14_ut_oobe_appdat"))
     ap.add_argument("--selinux-dir", default=str(DEFAULT_SELINUX_DIR))
     ap.add_argument("--secilc", default=str(DEFAULT_SECILC))
     ap.add_argument("--avtab-query", default=str(DEFAULT_AVTAB_QUERY))

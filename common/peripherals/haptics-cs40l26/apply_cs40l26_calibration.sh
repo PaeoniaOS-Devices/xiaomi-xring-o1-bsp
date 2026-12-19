@@ -17,6 +17,15 @@
 set -u
 umask 0022
 
+TB="${DIJUN_TOYBOX_BIN:-/system/bin/toybox}"
+_tb() {
+    if [ -x "$TB" ]; then
+        "$TB" "$@"
+    else
+        "$@"
+    fi
+}
+
 SYSROOT="${DIJUN_VIB_SYSROOT:-}"
 PERSIST_DIR="${PERSIST_DIR:-}"
 SYSFS_ROOT="${SYSFS_ROOT:-}"
@@ -29,7 +38,7 @@ POLL_MS="${POLL_MS:-100}"
 DRY_RUN="${DRY_RUN:-0}"
 
 usage() {
-    printf '%s\n' "Usage: apply_cs40l26_calibration.sh [--sysroot DIR] [--persist-dir DIR] [--wait-ms N] [--poll-ms N] [--dry-run]"
+    _tb printf '%s\n' "Usage: apply_cs40l26_calibration.sh [--sysroot DIR] [--persist-dir DIR] [--wait-ms N] [--poll-ms N] [--dry-run]"
 }
 
 is_uint() {
@@ -49,22 +58,22 @@ has_dotdot() {
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --sysroot)
-            [ "$#" -ge 2 ] || { printf 'ERR: --sysroot requires arg\n' >&2; exit 2; }
+            [ "$#" -ge 2 ] || { _tb printf 'ERR: --sysroot requires arg\n' >&2; exit 2; }
             SYSROOT="$2"
             shift 2
             ;;
         --persist-dir)
-            [ "$#" -ge 2 ] || { printf 'ERR: --persist-dir requires arg\n' >&2; exit 2; }
+            [ "$#" -ge 2 ] || { _tb printf 'ERR: --persist-dir requires arg\n' >&2; exit 2; }
             PERSIST_DIR="$2"
             shift 2
             ;;
         --wait-ms)
-            [ "$#" -ge 2 ] || { printf 'ERR: --wait-ms requires arg\n' >&2; exit 2; }
+            [ "$#" -ge 2 ] || { _tb printf 'ERR: --wait-ms requires arg\n' >&2; exit 2; }
             WAIT_MS="$2"
             shift 2
             ;;
         --poll-ms)
-            [ "$#" -ge 2 ] || { printf 'ERR: --poll-ms requires arg\n' >&2; exit 2; }
+            [ "$#" -ge 2 ] || { _tb printf 'ERR: --poll-ms requires arg\n' >&2; exit 2; }
             POLL_MS="$2"
             shift 2
             ;;
@@ -77,30 +86,30 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         *)
-            printf 'ERR: unknown argument: %s\n' "$1" >&2
+            _tb printf 'ERR: unknown argument: %s\n' "$1" >&2
             exit 2
             ;;
     esac
 done
 
 if [ -n "$SYSROOT" ] && has_dotdot "$SYSROOT"; then
-    printf 'ERR: --sysroot rejects .. segment\n' >&2
+    _tb printf 'ERR: --sysroot rejects .. segment\n' >&2
     exit 2
 fi
 if [ -n "$PERSIST_DIR" ] && has_dotdot "$PERSIST_DIR"; then
-    printf 'ERR: --persist-dir rejects .. segment\n' >&2
+    _tb printf 'ERR: --persist-dir rejects .. segment\n' >&2
     exit 2
 fi
 if ! is_uint "$WAIT_MS" || [ "$WAIT_MS" -gt 30000 ]; then
-    printf 'ERR: invalid --wait-ms: %s\n' "$WAIT_MS" >&2
+    _tb printf 'ERR: invalid --wait-ms: %s\n' "$WAIT_MS" >&2
     exit 2
 fi
 if ! is_uint "$POLL_MS" || [ "$POLL_MS" -lt 10 ] || [ "$POLL_MS" -gt 1000 ]; then
-    printf 'ERR: invalid --poll-ms: %s\n' "$POLL_MS" >&2
+    _tb printf 'ERR: invalid --poll-ms: %s\n' "$POLL_MS" >&2
     exit 2
 fi
 if ! is_uint "$VIB_GROUP"; then
-    printf 'ERR: invalid VIB_GROUP: %s\n' "$VIB_GROUP" >&2
+    _tb printf 'ERR: invalid VIB_GROUP: %s\n' "$VIB_GROUP" >&2
     exit 2
 fi
 
@@ -127,15 +136,25 @@ fi
 log_msg() {
     _msg="dijun-cs40l26-cal: $*"
     if [ -n "$KMSG_PATH" ] && [ ! -L "$KMSG_PATH" ] && [ -w "$KMSG_PATH" ]; then
-        printf '<6>%s\n' "$_msg" > "$KMSG_PATH" 2>/dev/null || true
+        _tb printf '<6>%s\n' "$_msg" > "$KMSG_PATH" 2>/dev/null || true
     fi
-    printf '%s\n' "$_msg"
+    _tb printf '%s\n' "$_msg"
 }
 
 sleep_poll_ms() {
     _ms="$1"
-    if command -v usleep >/dev/null 2>&1; then
-        usleep "$((_ms * 1000))" 2>/dev/null && return 0
+    # Direct toybox fractional sleep: system_b:/system/bin/usleep -> toybox is a dangling symlink (exit 127).
+    case "$_ms" in
+        ''|*[!0-9]*) _ms=100 ;;
+    esac
+    while [ "${#_ms}" -gt 1 ]; do
+        case "$_ms" in
+            0*) _ms="${_ms#0}" ;;
+            *) break ;;
+        esac
+    done
+    if [ "$_ms" -eq 0 ]; then
+        return 0
     fi
     _sec=$((_ms / 1000))
     _rem=$((_ms % 1000))
@@ -146,15 +165,19 @@ sleep_poll_ms() {
     else
         _frac="${_rem}"
     fi
-    if sleep "${_sec}.${_frac}" 2>/dev/null; then
+    if _tb sleep "${_sec}.${_frac}" 2>/dev/null; then
         return 0
     fi
-    sleep 1 2>/dev/null || true
+    if [ "$_sec" -gt 0 ]; then
+        _tb sleep "$_sec" 2>/dev/null || _tb sleep 1 2>/dev/null || true
+    else
+        _tb sleep 1 2>/dev/null || true
+    fi
     return 0
 }
 
 trim_hex() {
-    _ws_ifs="$(printf ' \t\r\n')"
+    _ws_ifs="$(_tb printf ' \t\r\n')"
     set -f
     _old_ifs="$IFS"
     IFS="$_ws_ifs"
@@ -166,15 +189,15 @@ trim_hex() {
     _raw="${_raw#0X}"
     case "$_raw" in
         ''|*[!0-9a-fA-F]*)
-            printf ''
+            _tb printf ''
             return 1
             ;;
     esac
     if [ "${#_raw}" -gt 8 ]; then
-        printf ''
+        _tb printf ''
         return 1
     fi
-    printf '%s' "$_raw"
+    _tb printf '%s' "$_raw"
     return 0
 }
 
@@ -184,7 +207,7 @@ match_cs40l26_dir() {
     [ -r "${_cand}/name" ] || return 1
     IFS= read -r _nm < "${_cand}/name" 2>/dev/null || _nm=""
     if [ "$_nm" = "cs40l26_input" ]; then
-        printf '%s' "$_cand"
+        _tb printf '%s' "$_cand"
         return 0
     fi
     return 1
@@ -209,7 +232,7 @@ find_event_subdir() {
     _idir="$1"
     for _evd in "${_idir}/event"*; do
         if [ -d "$_evd" ]; then
-            printf '%s' "$_evd"
+            _tb printf '%s' "$_evd"
             return 0
         fi
     done
@@ -248,8 +271,8 @@ fi
 # Ensure /dev/input/eventN node exists and grant dev_vibrator (3080) 0660 access BEFORE calibration check
 if [ "$DRY_RUN" = "0" ]; then
     if [ ! -L "$DEV_INPUT_DIR" ]; then
-        mkdir -p "$DEV_INPUT_DIR" 2>/dev/null || true
-        chmod 0755 "$DEV_INPUT_DIR" 2>/dev/null || true
+        _tb mkdir -p "$DEV_INPUT_DIR" 2>/dev/null || true
+        _tb chmod 0755 "$DEV_INPUT_DIR" 2>/dev/null || true
     fi
 fi
 
@@ -267,21 +290,20 @@ if [ -n "$EVENT_SUBDIR" ]; then
             _maj="${_dev_mm%%:*}"
             _min="${_dev_mm#*:}"
             if is_uint "$_maj" && is_uint "$_min" && [ "$_maj" != "$_dev_mm" ]; then
-                mknod "$EVENT_NODE" c "$_maj" "$_min" 2>/dev/null || true
+                _tb mknod "$EVENT_NODE" c "$_maj" "$_min" 2>/dev/null || true
             fi
         fi
         if [ -e "$EVENT_NODE" ]; then
             if [ "$DRY_RUN" = "0" ]; then
                 if [ "$SKIP_CHOWN" != "1" ]; then
-                    if ! chown "0:${VIB_GROUP}" "$EVENT_NODE" 2>/dev/null && ! chown root:dev_vibrator "$EVENT_NODE" 2>/dev/null; then
+                    if ! _tb chown "0:${VIB_GROUP}" "$EVENT_NODE" 2>/dev/null && ! _tb chown root:dev_vibrator "$EVENT_NODE" 2>/dev/null; then
                         log_msg "status=warn reason=chown_failed path=${EVENT_NODE} gid=${VIB_GROUP}"
                         NODE_RC=1
                     fi
                 fi
-                chmod 0660 "$EVENT_NODE" 2>/dev/null || NODE_RC=1
-                if [ -z "$SYSROOT" ] && command -v restorecon >/dev/null 2>&1; then
-                    restorecon -F "$EVENT_NODE" 2>/dev/null || restorecon "$EVENT_NODE" 2>/dev/null || true
-                fi
+                _tb chmod 0660 "$EVENT_NODE" 2>/dev/null || NODE_RC=1
+                # M4-P0-5 Gate L: zero bare /system/bin/restorecon under chipset_init
+                # (ueventd labels /dev/input/eventN via file_contexts automatically).
             fi
         else
             log_msg "status=warn reason=evdev_node_missing path=${EVENT_NODE}"
@@ -350,7 +372,7 @@ write_cal_attr() {
         return 0
     fi
 
-    if printf '0x%s\n' "$_hex_val" > "$_target_path" 2>/dev/null; then
+    if _tb printf '0x%s\n' "$_hex_val" > "$_target_path" 2>/dev/null; then
         log_msg "attr=${_dst_attr} status=ok val=0x${_hex_val}"
         return 0
     fi
@@ -378,7 +400,7 @@ fi
 if [ "$DRY_RUN" = "0" ] && [ -d "$DEF_DIR" ] && [ ! -L "$DEF_DIR" ]; then
     for _comp in "f0_comp_enable" "redc_comp_enable"; do
         if [ ! -L "${DEF_DIR}/${_comp}" ] && [ -w "${DEF_DIR}/${_comp}" ]; then
-            printf '1\n' > "${DEF_DIR}/${_comp}" 2>/dev/null || true
+            _tb printf '1\n' > "${DEF_DIR}/${_comp}" 2>/dev/null || true
         fi
     done
 fi

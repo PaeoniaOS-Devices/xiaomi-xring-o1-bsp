@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- dijun R4P10-W2 / R8-r10 Audio Effect Configuration (sys_prod:/etc/audio/audio_effect_config.xml)
+     Establishes clean mutual exclusion between HarmonyOS .130 histen chain and
+     Sidecar SpatialDap Atmos DAX3 (libswdapaidl.so + dax-default.xml), with zero 200% speaker boost.
+     XRING O1 has no Kirin HiFi DSP so the Kirin HVS DSP plugin is omitted; EFFECTCHAIN_BT_MUSIC
+     retains label="PERSONALIZED_SPATIALIZATION_AND_HEADTRACKING" for audio_policy_service while
+     Sidecar spatializer.v1 + headtracker.v1 provide real BT spatial audio and head tracking. -->
+<audio_effects_conf version="2.0">
+  <libraries>
+    <library name="histen" path="libaudio_integration.z.so"/>
+    <library name="collaboration" path="libcollaborative_recording_process.z.so"/>
+    <library name="audio_aiss_enhance" path="libaudio_aiss_enhance.z.so"/>
+  </libraries>
+  <effects>
+    <effect name="histen" library="histen"/>
+    <effect name="collaboration" library="collaboration"/>
+    <effect name="audio_aiss_enhance" library="audio_aiss_enhance"/>
+  </effects>
+  <effectChains>
+    <effectChain name="EFFECTCHAIN_SPK_MUSIC" label="BASIC_EFFECT">
+      <apply effect="histen"/>
+    </effectChain>
+    <effectChain name="EFFECTCHAIN_BT_MUSIC" label="PERSONALIZED_SPATIALIZATION_AND_HEADTRACKING"/>
+    <effectChain name="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH" label="DIJUN_DAX3_MUTEX"/>
+    <effectChain name="EFFECTCHAIN_COLLABORATIVE_RECORD" label="">
+      <apply effect="collaboration"/>
+    </effectChain>
+  </effectChains>
+  <preProcess>
+    <priorScene>
+      <stream scene="SCENE_COLLABORATIVE_RECORD">
+        <streamEffectMode mode="ENHANCE_DEFAULT">
+          <devicePort type="DEVICE_TYPE_MIC" effectChain="EFFECTCHAIN_COLLABORATIVE_RECORD"/>
+        </streamEffectMode>
+      </stream>
+    </priorScene>
+  </preProcess>
+  <postProcess>
+    <defaultScene>
+      <stream scene="SCENE_MUSIC">
+        <streamEffectMode mode="EFFECT_DEFAULT">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPK_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+        </streamEffectMode>
+        <streamEffectMode mode="EFFECT_NONE">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+        </streamEffectMode>
+      </stream>
+    </defaultScene>
+    <priorScene/>
+    <normalScene maxExtSceneNumber="0">
+      <stream scene="SCENE_MOVIE">
+        <streamEffectMode mode="EFFECT_DEFAULT">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPK_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+        </streamEffectMode>
+        <streamEffectMode mode="EFFECT_NONE">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+        </streamEffectMode>
+      </stream>
+      <stream scene="SCENE_GAME">
+        <streamEffectMode mode="EFFECT_DEFAULT">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPK_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+        </streamEffectMode>
+        <streamEffectMode mode="EFFECT_NONE">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+        </streamEffectMode>
+      </stream>
+      <stream scene="SCENE_SPEECH">
+        <streamEffectMode mode="EFFECT_DEFAULT">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPK_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+        </streamEffectMode>
+        <streamEffectMode mode="EFFECT_NONE">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH"/>
+        </streamEffectMode>
+      </stream>
+      <stream scene="SCENE_RING">
+        <streamEffectMode mode="EFFECT_DEFAULT">
+          <devicePort type="DEVICE_TYPE_SPEAKER" effectChain="EFFECTCHAIN_SPK_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_BLUETOOTH_A2DP" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+          <devicePort type="DEVICE_TYPE_NEARLINK" effectChain="EFFECTCHAIN_BT_MUSIC"/>
+        </streamEffectMode>
+      </stream>
+    </normalScene>
+    <sceneMap>
+      <streamUsage name="STREAM_USAGE_INVALID" scene="SCENE_MUSIC"/>
+      <streamUsage name="STREAM_USAGE_UNKNOWN" scene="SCENE_MUSIC"/>
+      <streamUsage name="STREAM_USAGE_MEDIA" scene="SCENE_MUSIC"/>
+      <streamUsage name="STREAM_USAGE_MUSIC" scene="SCENE_MUSIC"/>
+      <streamUsage name="STREAM_USAGE_VOICE_COMMUNICATION" scene="SCENE_SPEECH"/>
+      <streamUsage name="STREAM_USAGE_VOICE_ASSISTANT" scene="SCENE_SPEECH"/>
+      <streamUsage name="STREAM_USAGE_ALARM" scene="SCENE_RING"/>
+      <streamUsage name="STREAM_USAGE_VOICE_MESSAGE" scene="SCENE_SPEECH"/>
+      <streamUsage name="STREAM_USAGE_NOTIFICATION_RINGTONE" scene="SCENE_RING"/>
+      <streamUsage name="STREAM_USAGE_RINGTONE" scene="SCENE_RING"/>
+      <streamUsage name="STREAM_USAGE_ACCESSIBILITY" scene="SCENE_MUSIC"/>
+      <streamUsage name="STREAM_USAGE_MOVIE" scene="SCENE_MOVIE"/>
+      <streamUsage name="STREAM_USAGE_GAME" scene="SCENE_GAME"/>
+      <streamUsage name="STREAM_USAGE_AUDIOBOOK" scene="SCENE_SPEECH"/>
+      <streamUsage name="STREAM_USAGE_VIDEO_COMMUNICATION" scene="SCENE_SPEECH"/>
+      <streamUsage name="STREAM_USAGE_VOICE_MODEM_COMMUNICATION" scene="SCENE_SPEECH"/>
+      <streamUsage name="STREAM_USAGE_VOICE_RINGTONE" scene="SCENE_RING"/>
+      <streamUsage name="STREAM_USAGE_VOICE_CALL_ASSISTANT" scene="SCENE_SPEECH"/>
+    </sceneMap>
+  </postProcess>
+</audio_effects_conf>

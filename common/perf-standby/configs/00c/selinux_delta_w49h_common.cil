@@ -1077,3 +1077,14 @@
 (allow isolated_gpu_40 dev_dri_file_40 (chr_file (getattr ioctl map open read write)))
 (allow isolated_render_40 vendor_file_40 (dir (getattr open read search)))
 (allow isolated_render_40 vendor_file_40 (lnk_file (getattr read)))
+
+;; --- 6. OpenCL RPC (mali_cl.sock) medialibrary_hap_40 <-> dijun_sidecar_bridge (Enforcing Day-0 readiness) ---
+(allow medialibrary_hap_40 dev_unix_socket_40 (dir (getattr search)))
+(allow medialibrary_hap_40 dev_unix_file_40 (dir (getattr search)))
+(allow medialibrary_hap_40 dev_unix_file_40 (sock_file (getattr open read write)))
+(allow medialibrary_hap_40 dijun_sidecar_socket (dir (getattr search)))
+(allow medialibrary_hap_40 dijun_sidecar_socket (sock_file (getattr open read write)))
+(allow medialibrary_hap_40 dijun_sidecar_bridge (unix_stream_socket (connectto getattr getopt read setopt write)))
+(allow medialibrary_hap_40 dijun_sidecar_bridge (fd (use)))
+(allow dijun_sidecar_bridge medialibrary_hap_40 (fd (use)))
+(allow dijun_sidecar_bridge medialibrary_hap_40 (unix_stream_socket (getattr getopt read setopt write)))

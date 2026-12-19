@@ -66,11 +66,51 @@ extern "C" {
 #define TOUCH_KEY_POWER              116U
 #define TOUCH_KEY_SLEEP              142U
 #define TOUCH_KEY_GOTO_SINGLE_TAP    354U  /* 0x162 */
+#define TOUCH_WAKEUP_EMIT_KEY_CODE   TOUCH_KEY_POWER /* OHOS MMI only wakes on KEY_POWER (116) */
 
 #define AOD_DEFAULT_DURATION_MS      5000ULL
 #define AOD_TICK_INTERVAL_MS         1000ULL /* Strict 1Hz AOD refresh cadence */
 #define AOD_HW_MAX_BRIGHTNESS        327U    /* Hardware safe low-power AOD ceiling */
 #define AOD_PIXEL_SHIFT_MAX_PX       8       /* +/-8px anti-burn-in orbit */
+
+/* R3/R3.2-A/R3.3-A anti-self-excitation & anti-accidental-screen-off wakeup guard constants */
+#define TOUCH_WAKEUP_COOLDOWN_MS          400ULL   /* Minimum interval between accepted wakeups */
+#define TOUCH_POWER_WAKE_SETTLE_MS        1200ULL  /* Post-KEY_POWER panel ramp settle guard */
+#define TOUCH_PHYS_PWRKEY_GUARD_MS        1500ULL  /* Post-physical-KEY_POWER suppression window */
+#define TOUCH_WAKEUP_RATE_WINDOW_MS       10000ULL /* Sliding window duration (10s) */
+#define TOUCH_WAKEUP_RATE_MAX_IN_WINDOW   8U       /* Max wakeups allowed per 10s window */
+#define TOUCH_WAKEUP_FUSE_LOCKOUT_MS      15000ULL /* Protective lockout when fuse trips */
+/* Verified on live R2/R3.1 silicon (#375): OHOS libinput/MMI drops KEY_WAKEUP(143) as
+ * "Unknown key code" from BOTH Xiaomi_Touch_Input_0 and uinput; system wake requires
+ * KEY_POWER(116) via pure-EV_KEY uinput bridge guarded by strict screen-OFF/DOZE + settle
+ * + dual-sided 400ms cooldown & 8/10s sliding-window fuse (15s lockout). */
+#define TOUCH_DEFAULT_FORWARD_WAKEUP      1U
+
+#define TOUCH_UINPUT_VENDOR_ID            0x2717U
+#define TOUCH_UINPUT_PRODUCT_ID           0xD14AU
+#define TOUCH_UINPUT_BRIDGE_NAME          "dijun_touch_wake_bridge"
+
+/* Verified Xiaomi 15S Pro kernel wrapper (xiaomi_touch_dijun.ko::register_xiaomi_input_dev:129) */
+#define XM_KERNEL_TOUCH_BUS_TYPE          0x0000U
+#define XM_KERNEL_TOUCH_VENDOR_ID         0x06C2U  /* 1730 */
+#define XM_KERNEL_TOUCH_PRODUCT_ID        0x0040U  /* 64 */
+
+/* Return codes for touch_aod_rate_limiter_check() */
+#define TOUCH_RATE_ALLOW                  0
+#define TOUCH_RATE_DROP_COOLDOWN          1
+#define TOUCH_RATE_DROP_FUSE_TRIPPED      2
+#define TOUCH_RATE_DROP_FUSE_LOCKED       3
+
+typedef struct {
+    uint8_t  has_last;
+    uint8_t  window_count;
+    uint64_t last_ms;
+    uint64_t lockout_until_ms;
+    uint64_t window_ts[TOUCH_WAKEUP_RATE_MAX_IN_WINDOW];
+    uint64_t debounce_drops;
+    uint64_t fuse_trips;
+    uint64_t fuse_drops;
+} touch_rate_limiter_t;
 
 typedef struct {
     int8_t   touch_id;
@@ -90,7 +130,7 @@ typedef struct {
     uint8_t  aod_enabled;            /* 1=allow 5s 1Hz AOD, 0=disabled */
     uint8_t  force_aod_off;          /* 1=hard test/burn-in override -> lock BRI=0 */
     uint8_t  single_tap_aod_5s;      /* 1=0x02 triggers 5s 1Hz AOD */
-    uint8_t  double_tap_wake;        /* 1=0x04 triggers KEY_WAKEUP */
+    uint8_t  double_tap_wake;        /* 1=0x04 triggers KEY_POWER(116) wake via bridge */
     uint8_t  lockscreen_dt2s;        /* 1=double-tap blank lockscreen sleeps display */
     uint8_t  pocket_guard;           /* 1=block wake/AOD & drive NONUI when occluded */
     uint32_t aod_duration_ms;        /* default 5000 ms */
@@ -100,7 +140,7 @@ typedef struct {
     uint8_t  fastchg_antinoise_auto; /* 0 or 1 (telemetry only on OS4; kernel auto-syncs) */
     float    pocket_lux_max;         /* default 5.0f lux (configurable 0.0..100.0) */
     uint8_t  nonui_pocket_mode;      /* 1=keep FOD (default), 2=block all incl FOD */
-    uint8_t  forward_wakeup_uinput;  /* 0=let MMI consume KEY_WAKEUP, 1=forward via uinput */
+    uint8_t  forward_wakeup_uinput;  /* 1=forward DT2W as guarded KEY_POWER(116) via uinput */
     int32_t  normal_report_rate_hz;  /* default 240, must be in {60,68,120,135,240,300} */
     int32_t  game_report_rate_hz;    /* default 300, must be in {60,68,120,135,240,300} */
     char     extra_game_pkgs[256];   /* optional CSV game package whitelist extension */
@@ -173,6 +213,19 @@ typedef struct {
     uint64_t first_screen_on_ms;
     uint64_t touch_raw_resets;
     uint64_t touch_irq_syncs;
+    uint8_t  sensorhub_nonui_disabled;
+    uint64_t sensorhub_nonui_disables;
+
+    /* R3 anti-self-excitation wakeup limiter + evdev filter telemetry */
+    touch_rate_limiter_t wakeup_limiter;
+    uint64_t evdev_virtual_rejected;
+    uint64_t evdev_probe_failed;
+    uint64_t wakeup_debounce_drops;
+    uint64_t wakeup_fuse_trips;
+    uint64_t wakeup_fuse_drops;
+    uint64_t uinput_egress_drops;
+    uint64_t power_on_guard_drops;
+    uint64_t phys_pwrkey_guard_drops;
 
     /* Telemetry counters */
     uint64_t pocket_blocks;
@@ -191,7 +244,7 @@ typedef struct {
     uint64_t orientation_updates;
     uint64_t tp_host_updates;
     uint64_t malformed_state_reads;
-    char     last_snapshot_body[1536];
+    char     last_snapshot_body[2048];
 
     xm_touch_ioctl_hook_t ioctl_hook;
     void                 *ioctl_user;
@@ -207,6 +260,9 @@ int touch_aod_reload_policy(touch_aod_ctx_t *ctx);
 /* DEF-02: Non-flicker coldboot touch health sync
  * (unconditional enable_touch_raw=0 + DATA_MODE_62 report_rate=240 IRQ activation). */
 int touch_aod_coldboot_health_sync(touch_aod_ctx_t *ctx, uint64_t now_ms);
+/* R3.3-A: Write "11\n" to touch_doze_analysis -> xiaomi_set_sensorhub_nonui_enable(0)
+ * so xiaomi_touch_dijun.ko keeps AP IRQ 223 + irq_wake live during screen-off for DT2W & FOD. */
+int touch_aod_disable_sensorhub_nonui(touch_aod_ctx_t *ctx);
 void touch_aod_note_touch_activity(touch_aod_ctx_t *ctx);
 
 void touch_aod_update_environment(touch_aod_ctx_t *ctx, uint8_t prox_near,
@@ -249,7 +305,15 @@ int touch_aod_parse_sensor_state_text(const char *txt, size_t len,
 int touch_aod_apply_tp_feature_text(touch_aod_ctx_t *ctx, const char *txt,
                                     size_t len, uint64_t now_ms);
 
-/* Handle screen-off gesture key (TOUCH_KEY_GOTO_SINGLE_TAP or TOUCH_KEY_WAKEUP) */
+/* Check CLOCK_MONOTONIC cooldown (>=400ms) + sliding-window fuse (<=8 per 10s, 15s lockout).
+ * Fail-Closed on non-monotonic (backward) timestamps and NULL pointer. */
+int touch_aod_rate_limiter_check(touch_rate_limiter_t *lim, uint64_t now_ms,
+                                 uint64_t cooldown_ms, uint64_t window_ms,
+                                 uint8_t max_in_window, uint64_t lockout_ms);
+
+/* Handle screen-off gesture key (TOUCH_KEY_GOTO_SINGLE_TAP or TOUCH_KEY_WAKEUP)
+ * Returns: 0=handled/already-on, 1=pocket blocked, 2=policy disabled, 3=rate-limited,
+ *          4=screen-on/egress-blocked, -1=invalid/emit-error */
 int touch_aod_handle_gesture_key(touch_aod_ctx_t *ctx, uint16_t key_code, uint64_t now_ms);
 
 /* Handle lockscreen tap coordinate (1440x3200 panel space) for blank-area double-tap sleep */

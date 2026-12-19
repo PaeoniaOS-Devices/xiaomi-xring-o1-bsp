@@ -633,7 +633,7 @@ void test_t3_night_mode_metadata_and_streams(const char *mock_so, const std::str
                 ++mode_cnt;
                 p = q + 2u;
             }
-            assert(mode_cnt == 20u && saw_night_cfg);
+            assert(mode_cnt == 21u && saw_night_cfg);
         }
 
         /* 0x00000043 abilityAutoExtendedGainmapDelivery: BYTE[1] = {0xFF} so NO SceneMode (incl. NORMAL=0) matches! */
@@ -838,7 +838,7 @@ void test_t3_night_mode_metadata_and_streams(const char *mock_so, const std::str
     {
         const char *cands[] = {
             "src/xiaomi-dijun-bsp/bsp/camera-daemon/configs/CameraProfiles.json",
-            "src/uniohos-bsp/bsp/camera-daemon/configs/CameraProfiles.json",
+            "src/paeoniaos-bsp/bsp/camera-daemon/configs/CameraProfiles.json",
             "configs/CameraProfiles.json",
         };
         const char *found = nullptr;

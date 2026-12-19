@@ -77,6 +77,12 @@ typedef struct {
     uint64_t ddr_min_hz;
     uint64_t ddr_max_hz;
     uint64_t mtime_sec;
+    /* Contract C monotonic watchdog & thermal zone validity telemetry */
+    uint64_t perf_hb_mono_ms;
+    uint32_t perf_hb_ttl_ms;
+    uint64_t tz_valid_mask;
+    bool has_perf_hb;
+    bool has_tz_valid_mask;
 } dijun_perf_snapshot_t;
 
 typedef struct {

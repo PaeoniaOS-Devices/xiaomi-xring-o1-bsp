@@ -160,6 +160,7 @@ if [ -d "$WIFI_DIR" ]; then
     _hs_psk=""
     _hs_enc=""
     _hs_iv=""
+    _hs_sec=""
     if [ ! -s "$HS_CONF" ]; then
         _need_hs_seed=1
     else
@@ -181,13 +182,18 @@ if [ -d "$WIFI_DIR" ]; then
                 IV=*)
                     _hs_iv="$(t4_trim_ws "${_ln#IV=}")"
                     ;;
+                securityType=*)
+                    _hs_sec="$(t4_trim_ws "${_ln#securityType=}")"
+                    ;;
             esac
         done < "$HS_CONF"
         if [ "$_hs_has_open" -ne 1 ] || [ "$_hs_has_close" -ne 1 ]; then
             _need_hs_seed=1
-        elif [ "${#_hs_psk}" -ge 8 ]; then
+        elif [ "$_hs_sec" = "0" ] && [ -z "$_hs_psk" ]; then
             _need_hs_seed=0
-        elif [ -n "$_hs_enc" ] && [ -n "$_hs_iv" ]; then
+        elif [ -n "$_hs_enc" ] && [ -n "$_hs_iv" ] && [ "$_hs_sec" != "0" ]; then
+            _need_hs_seed=0
+        elif [ "${#_hs_psk}" -ge 8 ] && { [ "$_hs_sec" = "1" ] || [ "$_hs_sec" = "4" ]; }; then
             _need_hs_seed=0
         else
             _need_hs_seed=1
@@ -210,8 +216,8 @@ if [ -d "$WIFI_DIR" ]; then
     ssid=Xiaomi_15S_Pro_Hotspot
     preSharedKey=${_new_psk}
     securityType=4
-    band=2
-    channel=36
+    band=1
+    channel=6
     maxConn=8
     ipAddress=192.168.43.1
     leaseTime=21600

@@ -472,7 +472,7 @@ void WriteApp1ExifSegment(
     size_t model_off = tw.AppendBytes("25042PN24C", 11u);
     size_t xres_off = tw.AppendRational(72u, 1u);
     size_t yres_off = tw.AppendRational(72u, 1u);
-    size_t sw_off = tw.AppendBytes("dijun-hmos-r6", 14u);
+    size_t sw_off = tw.AppendBytes("dijun-hmos-r7", 14u);
     size_t dt_off = tw.AppendBytes(dt, 20u);
     size_t tz_off = tw.AppendBytes("+08:00", 7u);
     size_t exp_off = tw.AppendRational(info.exposure_us, 1000000u);
@@ -1454,4 +1454,9 @@ int dijun_write_file_exact(const char *path, const uint8_t *data, size_t len)
         return -errno;
     }
     return 0;
+}
+
+extern "C" const char *dijun_cam_build_tag(void)
+{
+    return "r8r8-cam-20261217";
 }

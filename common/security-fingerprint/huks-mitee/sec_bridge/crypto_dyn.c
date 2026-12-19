@@ -28,8 +28,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
 
 typedef struct evp_md_st          OSSL_MD;
 typedef struct evp_cipher_st      OSSL_CIPHER;
@@ -159,11 +164,27 @@ struct crypto_vtable {
     OSSL_X509 *(*d2i_X509)(OSSL_X509 **px, const uint8_t **in, long len);
     void (*X509_free)(OSSL_X509 *x);
     OSSL_PKEY *(*X509_get0_pubkey)(const OSSL_X509 *x);
+
+    OSSL_PKEY *(*EVP_PKEY_new_raw_private_key)(int type, void *e, const uint8_t *priv, size_t len);
+    OSSL_PKEY *(*EVP_PKEY_new_raw_public_key)(int type, void *e, const uint8_t *pub, size_t len);
+    int (*EVP_PKEY_get_raw_private_key)(const OSSL_PKEY *pkey, uint8_t *priv, size_t *len);
+    int (*EVP_PKEY_get_raw_public_key)(const OSSL_PKEY *pkey, uint8_t *pub, size_t *len);
+    int (*EVP_PKEY_base_id)(const OSSL_PKEY *pkey);
+    OSSL_PKEY *(*d2i_AutoPrivateKey)(OSSL_PKEY **a, const uint8_t **pp, long length);
+    int (*EVP_DigestSign)(OSSL_MD_CTX *ctx, uint8_t *sigret, size_t *siglen, const uint8_t *tbs, size_t tbslen);
+    int (*EVP_DigestVerify)(OSSL_MD_CTX *ctx, const uint8_t *sigret, size_t siglen, const uint8_t *tbs, size_t tbslen);
+    int (*OBJ_txt2nid)(const char *s);
+    int (*OBJ_sn2nid)(const char *s);
+    int nid_ed25519;
 };
 
 static struct crypto_vtable g_ossl;
 static pthread_mutex_t g_km_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_inflight_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct dijun_km_inflight_snap g_km_inflight;
+static uint32_t g_km_inflight_seq = 0u;
+static uint32_t g_active_session_count = 0u;
 static bool g_crypto_ready = false;
 static bool g_require_hw_tee = true;
 static bool g_hw_keymint_online = false;
@@ -171,6 +192,7 @@ static bool g_hw_keymint_online = false;
 static uint8_t  g_hw_wrap_blob[2048];
 static uint32_t g_hw_wrap_blob_len = 0;
 static bool     g_hw_wrap_loaded = false;
+static bool     g_hw_wrap_needs_recovery = false;
 
 /* Read-only legacy sidecar_kek.seed cache for one-way MTKB -> MTHW upgrade and
  * SA 931 DJBS v1 -> DJBW v2 migration. NEVER created or written by unified HW bridge! */
@@ -185,13 +207,15 @@ static bool g_diag_capped = false;
 static uint32_t g_diag_err_lines = 0;
 
 /* P1-HUKS: Per-tuple km-err deduplication (first 3 verbatim, then every 32 repeats) */
-#define DIJUN_DIAG_DEDUP_SLOTS     32u
+#define DIJUN_DIAG_DEDUP_SLOTS     64u
 struct diag_dedup_entry {
     bool     used;
     char     op[24];
     char     detail[32];
     int32_t  rc;
     uint32_t uid;
+    uint32_t puid;
+    uint32_t pname_hash;
     uint32_t alg;
     uint32_t mode;
     uint32_t in_len;
@@ -202,15 +226,24 @@ static uint32_t g_diag_dedup_next = 0u;
 
 #define DIJUN_SEC_DIAG_MAX_BYTES   (256u * 1024u)
 #define DIJUN_SEC_DIAG_MAX_ERRS    512u
+#define DIJUN_KM_SLOW_DEFAULT_MS   1000u
 #define DIJUN_EXT_MTHW_MAGIC       0x4D544846u /* "MTHF" */
 #define DIJUN_EXT_MTHW_VERSION     0x0002u
 #define DIJUN_EXT_KEYFILE_MAGIC    0x444A584Bu /* legacy "DJXK" */
 #define DIJUN_EXT_KEYFILE_VERSION  0x0001u
 #define DIJUN_EXT_KEY_REF_LEN      32u
 #define DIJUN_ALIAS_REF_MAGIC      0x444A4152u /* "DJAR" */
+#define DIJUN_ALIAS_REF_MAX        64u
+#define DIJUN_HKS_STORAGE_PERSIST  1u
+#define DIJUN_HKS_STORAGE_HUKS     2u
+#define DIJUN_HKS_TAG_KEY_ACCESS_GROUP ((5u << 28) | 524u) /* 0x5000020c: OHOS group key isolation */
 #define DIJUN_MAX_SECRET_BUF       8192u
 #define DIJUN_MAX_CERTS_BLOB       32768u
+#ifndef DIJUN_OUTER_MTHW_FIXED_LEN
 #define DIJUN_OUTER_MTHW_FIXED_LEN 352u
+#endif
+DIJUN_STATIC_ASSERT(8u + 10u * sizeof(struct HksParam) + sizeof(struct dijun_mthw_hdr) + DIJUN_EXT_KEY_REF_LEN == DIJUN_OUTER_MTHW_FIXED_LEN,
+                    "DIJUN_OUTER_MTHW_FIXED_LEN must match exact outer MTHW layout");
 
 struct dijun_ext_keyfile_hdr {
     uint32_t magic;
@@ -296,6 +329,16 @@ struct km_session {
     uint32_t payload_len;
     bool     has_payload_len;
     uint32_t user_auth_type;
+    uint8_t  auth_mthw_reserved[12];
+    uint8_t  auth_challenge[32];
+    uint32_t auth_challenge_len;
+    uint32_t auth_challenge_type;
+    uint32_t auth_challenge_pos;
+    bool     auth_verified;
+    bool     was_auth_gated;
+    bool     has_key_auth_purpose;
+    uint32_t key_purpose;
+    uint32_t key_auth_purpose;
     uint8_t  ext_ref[DIJUN_EXT_KEY_REF_LEN];
     bool     has_ext_ref;
     OSSL_CIPHER_CTX *evp_ctx;
@@ -310,6 +353,7 @@ struct km_session {
 };
 
 static struct km_session g_sessions[DIJUN_MAX_KM_SESSIONS];
+static void djtk_state_cleanup_locked(void);
 
 static void secure_zero(void *ptr, size_t len)
 {
@@ -323,6 +367,7 @@ static void secure_zero(void *ptr, size_t len)
 static void free_session_locked(struct km_session *s)
 {
     if (!s) return;
+    bool was_in_use = s->in_use;
     if (s->evp_ctx) {
         if (g_ossl.EVP_CIPHER_CTX_free) {
             g_ossl.EVP_CIPHER_CTX_free(s->evp_ctx);
@@ -338,9 +383,14 @@ static void free_session_locked(struct km_session *s)
     secure_zero(s->iv, sizeof(s->iv));
     secure_zero(s->aad, sizeof(s->aad));
     secure_zero(s->ae_tag, sizeof(s->ae_tag));
+    secure_zero(s->auth_challenge, sizeof(s->auth_challenge));
+    secure_zero(s->auth_mthw_reserved, sizeof(s->auth_mthw_reserved));
     secure_zero(s->ext_ref, sizeof(s->ext_ref));
     secure_zero(s->stream_auto_nonce, sizeof(s->stream_auto_nonce));
     memset(s, 0, sizeof(*s));
+    if (was_in_use) {
+        __atomic_fetch_sub(&g_active_session_count, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 static int load_libcrypto(void)
@@ -466,7 +516,70 @@ static int load_libcrypto(void)
     LOAD_SYM(d2i_X509);
     LOAD_SYM(X509_free);
     LOAD_SYM(X509_get0_pubkey);
+    LOAD_SYM(EVP_PKEY_new_raw_private_key);
+    LOAD_SYM(EVP_PKEY_new_raw_public_key);
+    LOAD_SYM(EVP_PKEY_get_raw_private_key);
+    LOAD_SYM(EVP_PKEY_get_raw_public_key);
+    LOAD_SYM(d2i_AutoPrivateKey);
+    LOAD_SYM(EVP_DigestSign);
+    LOAD_SYM(EVP_DigestVerify);
+    LOAD_SYM(OBJ_txt2nid);
+    LOAD_SYM(OBJ_sn2nid);
 #undef LOAD_SYM
+
+    /* BoringSSL exports EVP_PKEY_base_id; OpenSSL 3.x exports EVP_PKEY_get_base_id. */
+    {
+        void *sym = dlsym(h, "EVP_PKEY_base_id");
+        if (!sym) sym = dlsym(h, "EVP_PKEY_get_base_id");
+        if (!sym) {
+            dlclose(h);
+            memset(&g_ossl, 0, sizeof(g_ossl));
+            return -ENOENT;
+        }
+        memcpy(&g_ossl.EVP_PKEY_base_id, &sym, sizeof(sym));
+    }
+
+    /* Dynamically resolve Ed25519 EVP_PKEY NID: BoringSSL uses 949, OpenSSL 3.x uses 1087.
+     * Verify candidate via one-shot EVP_DigestSign -> 64B sig so X25519 can never match. */
+    int ed_cands[4];
+    ed_cands[0] = g_ossl.OBJ_sn2nid("ED25519");
+    ed_cands[1] = g_ossl.OBJ_txt2nid("1.3.101.112");
+    ed_cands[2] = 949;
+    ed_cands[3] = 1087;
+    static const uint8_t probe_seed[32] = {
+        0x9du, 0x61u, 0xb1u, 0x9du, 0xefu, 0xfdu, 0x5au, 0x60u,
+        0xbau, 0x84u, 0x4au, 0xf4u, 0x92u, 0xecu, 0x2cu, 0xc4u,
+        0x44u, 0x49u, 0xc5u, 0x69u, 0x7bu, 0x32u, 0x69u, 0x19u,
+        0x70u, 0x3bu, 0xacu, 0x03u, 0x1cu, 0xaeu, 0x7fu, 0x60u
+    };
+    static const uint8_t probe_msg[1] = { 0x42u };
+    g_ossl.nid_ed25519 = 0;
+    for (size_t i = 0; i < sizeof(ed_cands) / sizeof(ed_cands[0]); ++i) {
+        int cand = ed_cands[i];
+        if (cand <= 0) continue;
+        OSSL_PKEY *pk = g_ossl.EVP_PKEY_new_raw_private_key(cand, NULL, probe_seed, sizeof(probe_seed));
+        if (!pk) continue;
+        OSSL_MD_CTX *mctx = g_ossl.EVP_MD_CTX_new();
+        uint8_t sig[64];
+        size_t slen = sizeof(sig);
+        bool ok = (mctx != NULL) &&
+                  (g_ossl.EVP_PKEY_base_id(pk) == cand) &&
+                  (g_ossl.EVP_DigestSignInit(mctx, NULL, NULL, NULL, pk) == 1) &&
+                  (g_ossl.EVP_DigestSign(mctx, sig, &slen, probe_msg, sizeof(probe_msg)) == 1) &&
+                  (slen == 64u);
+        secure_zero(sig, sizeof(sig));
+        if (mctx) g_ossl.EVP_MD_CTX_free(mctx);
+        g_ossl.EVP_PKEY_free(pk);
+        if (ok) {
+            g_ossl.nid_ed25519 = cand;
+            break;
+        }
+    }
+    if (g_ossl.nid_ed25519 <= 0) {
+        dlclose(h);
+        memset(&g_ossl, 0, sizeof(g_ossl));
+        return -ENOENT;
+    }
     return 0;
 }
 
@@ -542,41 +655,367 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len)
 
 static uint64_t g_atomic_tmp_seq = 0u;
 
-static int write_file_atomic_0600(const char *path, const uint8_t *data, size_t len)
+#ifdef DIJUN_HOST_TEST_BUILD
+static dijun_fsync_dir_hook_fn g_test_fsync_dir_hook = NULL;
+static dijun_rename_hook_fn    g_test_rename_hook    = NULL;
+static int                     g_test_hw_wait_override = 0;
+static unsigned                g_test_hw_wait_max_ms   = 0u;
+static dijun_hw_wait_sleep_fn  g_test_hw_wait_sleep_fn = NULL;
+
+void dijun_crypto_test_set_fsync_dir_hook(dijun_fsync_dir_hook_fn fn)
 {
-    if (!path || !path[0]) return -1;
-    uint64_t seq = __atomic_fetch_add(&g_atomic_tmp_seq, 1u, __ATOMIC_RELAXED);
-    char tmp[384];
-    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu",
-                      path, (long)getpid(), (unsigned long long)seq);
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return -1;
-    (void)unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return -1;
-    struct stat st;
-    bool ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) &&
-              (write_all_fd(fd, data, len) == 0) &&
-              (fsync(fd) == 0);
-    if (close(fd) != 0) ok = false;
-    if (ok) {
-        (void)chmod(tmp, 0600);
-        if (rename(tmp, path) != 0) ok = false;
+    __atomic_store_n(&g_test_fsync_dir_hook, fn, __ATOMIC_RELEASE);
+}
+
+void dijun_crypto_test_set_rename_hook(dijun_rename_hook_fn fn)
+{
+    __atomic_store_n(&g_test_rename_hook, fn, __ATOMIC_RELEASE);
+}
+
+void dijun_crypto_test_set_hw_wait_hooks(unsigned max_wait_ms, dijun_hw_wait_sleep_fn sleep_fn)
+{
+    __atomic_store_n(&g_test_hw_wait_max_ms, max_wait_ms, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_hw_wait_sleep_fn, sleep_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_hw_wait_override, 1, __ATOMIC_RELEASE);
+}
+
+void dijun_crypto_test_reset_hw_wait_hooks(void)
+{
+    __atomic_store_n(&g_test_hw_wait_override, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_hw_wait_max_ms, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_hw_wait_sleep_fn, NULL, __ATOMIC_RELEASE);
+}
+#endif
+
+static int do_atomic_rename(const char *oldpath, const char *newpath)
+{
+#ifdef DIJUN_HOST_TEST_BUILD
+    dijun_rename_hook_fn hook = __atomic_load_n(&g_test_rename_hook, __ATOMIC_ACQUIRE);
+    if (hook != NULL) {
+        return hook(oldpath, newpath);
     }
-    if (!ok) {
-        unlink(tmp);
+#endif
+    return rename(oldpath, newpath);
+}
+
+static int fsync_parent_dir(const char *path)
+{
+    if (!path || !path[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    char dir[448];
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else if (slash == path) {
+        dir[0] = '/';
+        dir[1] = '\0';
+    } else {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen >= sizeof(dir)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int frc = -1;
+    int ferr = 0;
+    if (dfd >= 0) {
+        frc = fsync(dfd);
+        ferr = (frc != 0) ? (errno ? errno : EIO) : 0;
+        close(dfd);
+    } else {
+        ferr = errno ? errno : EIO;
+    }
+#ifdef DIJUN_HOST_TEST_BUILD
+    {
+        dijun_fsync_dir_hook_fn hook = __atomic_load_n(&g_test_fsync_dir_hook, __ATOMIC_ACQUIRE);
+        if (hook != NULL) {
+            return hook(path, frc, ferr);
+        }
+    }
+#endif
+    if (frc != 0) {
+        errno = ferr;
         return -1;
     }
     return 0;
 }
 
+/* Enforce exact 0600 on freshly created O_EXCL temp file without invoking fchmod()
+ * (preserves OHOS/dijun ELF fchmod=0 security contract gate). */
+static int ensure_tmp_mode_0600(const char *tmp_path, int fd, const struct stat *fd_st)
+{
+    if ((fd_st->st_mode & 0777) == 0600) {
+        return 0;
+    }
+    struct stat lst;
+    if (lstat(tmp_path, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        lst.st_dev != fd_st->st_dev || lst.st_ino != fd_st->st_ino) {
+        errno = EPERM;
+        return -1;
+    }
+    if (chmod(tmp_path, 0600) != 0) {
+        return -1;
+    }
+    struct stat st2;
+    if (fstat(fd, &st2) != 0 || (st2.st_mode & 0777) != 0600) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+static int stage_temp_file_0600(const char *path, const uint8_t *data, size_t len,
+                                char *out_tmp, size_t tmp_cap)
+{
+    if (!path || !path[0] || !out_tmp || tmp_cap == 0u) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t seq = __atomic_fetch_add(&g_atomic_tmp_seq, 1u, __ATOMIC_RELAXED);
+    int tn = snprintf(out_tmp, tmp_cap, "%s.tmp.%ld.%llu",
+                      path, (long)getpid(), (unsigned long long)seq);
+    if (tn <= 0 || (size_t)tn >= tmp_cap) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    (void)unlink(out_tmp);
+    int fd = open(out_tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    int saved_err = 0;
+    bool ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) &&
+              (write_all_fd(fd, data, len) == 0) &&
+              (ensure_tmp_mode_0600(out_tmp, fd, &st) == 0) &&
+              (fsync(fd) == 0);
+    if (!ok) saved_err = errno ? errno : EIO;
+    if (close(fd) != 0) {
+        if (ok) saved_err = errno ? errno : EIO;
+        ok = false;
+    }
+    if (!ok) {
+        (void)unlink(out_tmp);
+        errno = saved_err ? saved_err : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int write_file_atomic_0600_impl(const char *path, const uint8_t *data, size_t len, bool create_only)
+{
+    char tmp[384];
+    if (stage_temp_file_0600(path, data, len, tmp, sizeof(tmp)) != 0) {
+        return -1;
+    }
+    int saved_err = 0;
+    if (create_only) {
+        /* Non-clobbering atomic create via renameat2(RENAME_NOREPLACE): fails with EEXIST
+         * if path appeared concurrently, never leaves an orphan tmp on success, and requires
+         * only SELinux file { rename } + dir { add_name remove_name } (zero file { link }). */
+        if (syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, path, (unsigned int)RENAME_NOREPLACE) != 0) {
+            saved_err = errno ? errno : EIO;
+            (void)unlink(tmp);
+            errno = saved_err;
+            return -1;
+        }
+        if (fsync_parent_dir(path) != 0) {
+            saved_err = errno ? errno : EIO;
+            errno = saved_err;
+            return -1;
+        }
+        return 0;
+    }
+    if (do_atomic_rename(tmp, path) != 0) {
+        saved_err = errno ? errno : EIO;
+        (void)unlink(tmp);
+        errno = saved_err;
+        return -1;
+    }
+    if (fsync_parent_dir(path) != 0) {
+        saved_err = errno ? errno : EIO;
+        errno = saved_err;
+        return -1;
+    }
+    return 0;
+}
+
+typedef enum {
+    DIJUN_UPG_COMMIT_OK          =  0,
+    DIJUN_UPG_ERR_UNCHANGED      = -1, /* Failed before rename OR cleanly rolled back + dir-fsynced */
+    DIJUN_UPG_ERR_NEEDS_RECOVERY = -2, /* Post-rename dir fsync failed AND rollback not durably confirmed */
+} dijun_upg_persist_rc_t;
+
+/* Restore wrap_path from already-durable bak_data WITHOUT prematurely consuming bak_path.
+ * Stages bak_data to an isolated O_EXCL 0600 temp file (zero fchmod(), fsync'd), atomically
+ * renames over wrap_path, and ONLY unlinks bak_path (+ dir-fsync) AFTER fsync_parent_dir(wrap_path)
+ * confirms the restored primary entry is durable. If dir-fsync fails with EIO, bak_path stays on
+ * disk as crash/restart-visible recovery evidence so a service restart cannot skip recovery. */
+static int restore_primary_preserving_bak_0600(const char *wrap_path,
+                                               const char *bak_path,
+                                               const uint8_t *bak_data,
+                                               size_t bak_len,
+                                               int *out_err)
+{
+    if (out_err) *out_err = 0;
+    char rb_tmp[384];
+    if (stage_temp_file_0600(bak_path, bak_data, bak_len, rb_tmp, sizeof(rb_tmp)) != 0) {
+        int e = errno ? errno : EIO;
+        if (out_err) *out_err = e;
+        errno = e;
+        return -1;
+    }
+    if (do_atomic_rename(rb_tmp, wrap_path) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(rb_tmp);
+        if (out_err) *out_err = e;
+        errno = e;
+        return -1;
+    }
+    if (fsync_parent_dir(wrap_path) != 0) {
+        int e = errno ? errno : EIO;
+        /* Keep bak_path intact on disk until parent dir fsync durably confirms primary. */
+        if (out_err) *out_err = e;
+        errno = e;
+        return -1;
+    }
+    if (unlink(bak_path) != 0 && errno != ENOENT) {
+        int e = errno ? errno : EIO;
+        if (out_err) *out_err = e;
+        errno = e;
+        return -1;
+    }
+    if (fsync_parent_dir(bak_path) != 0) {
+        int e = errno ? errno : EIO;
+        if (out_err) *out_err = e;
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+
+/* Codex R2/R3 P0-C: Two-phase recoverable replacement for hw_wrap.km3blob.
+ * 1) Persists immutable .bak backup of old_data (+ fsync(file) + fsync(dir)) BEFORE touching wrap_path.
+ * 2) Stages new_data to O_EXCL .tmp (+ 0600 + fsync(file)) and atomically renames over wrap_path.
+ * 3) Calls fsync_parent_dir(wrap_path). If EIO occurs post-rename:
+ *    - Rolls back wrap_path to old_data via restore_primary_preserving_bak_0600() (stages tmp ->
+ *      atomic rename -> dir-fsync -> only then unlinks .bak + dir-fsync), so .bak is NEVER consumed
+ *      before rollback dir-fsync actually succeeds.
+ *    - If rollback + dir-fsync + .bak cleanup succeed -> returns DIJUN_UPG_ERR_UNCHANGED (disk == old == RAM).
+ *    - Otherwise -> returns DIJUN_UPG_ERR_NEEDS_RECOVERY with .bak preserved on disk (if primary
+ *      dir-fsync failed), so both in-process retries and full daemon restarts stay Fail-Closed
+ *      until parent directory fsync succeeds. */
+static dijun_upg_persist_rc_t replace_hw_wrap_recoverable_0600(const char *wrap_path,
+                                                               const char *bak_path,
+                                                               const uint8_t *old_data, size_t old_len,
+                                                               const uint8_t *new_data, size_t new_len,
+                                                               int *out_commit_err,
+                                                               int *out_rollback_err)
+{
+    if (out_commit_err) *out_commit_err = 0;
+    if (out_rollback_err) *out_rollback_err = 0;
+
+    /* Phase 0: Durably persist old key backup before mutating primary path. */
+    if (write_file_atomic_0600_impl(bak_path, old_data, old_len, false) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(bak_path);
+        if (out_commit_err) *out_commit_err = e;
+        errno = e;
+        return DIJUN_UPG_ERR_UNCHANGED;
+    }
+
+    /* Phase 1: Stage new key to isolated O_EXCL 0600 temp file and fsync it. */
+    char tmp[384];
+    if (stage_temp_file_0600(wrap_path, new_data, new_len, tmp, sizeof(tmp)) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(bak_path);
+        (void)fsync_parent_dir(bak_path);
+        if (out_commit_err) *out_commit_err = e;
+        errno = e;
+        return DIJUN_UPG_ERR_UNCHANGED;
+    }
+
+    /* Phase 2: Atomic switch over primary path. */
+    if (do_atomic_rename(tmp, wrap_path) != 0) {
+        int e = errno ? errno : EIO;
+        (void)unlink(tmp);
+        (void)unlink(bak_path);
+        (void)fsync_parent_dir(bak_path);
+        if (out_commit_err) *out_commit_err = e;
+        errno = e;
+        return DIJUN_UPG_ERR_UNCHANGED;
+    }
+
+    /* Phase 3: Parent directory fsync durability barrier. */
+    if (fsync_parent_dir(wrap_path) == 0) {
+        if (unlink(bak_path) == 0) {
+            (void)fsync_parent_dir(bak_path);
+        }
+        return DIJUN_UPG_COMMIT_OK;
+    }
+
+    /* Post-rename parent directory fsync FAILED (e.g. EIO)!
+     * Roll back primary to old_data via staged temp + atomic rename + dir-fsync, preserving
+     * durable .bak on disk until rollback dir-fsync succeeds. */
+    int commit_err = errno ? errno : EIO;
+    if (out_commit_err) *out_commit_err = commit_err;
+
+    int rb_err = 0;
+    if (restore_primary_preserving_bak_0600(wrap_path, bak_path, old_data, old_len, &rb_err) == 0) {
+        errno = commit_err;
+        return DIJUN_UPG_ERR_UNCHANGED;
+    }
+
+    if (out_rollback_err) *out_rollback_err = rb_err ? rb_err : EIO;
+    errno = commit_err;
+    return DIJUN_UPG_ERR_NEEDS_RECOVERY;
+}
+
+static int write_file_atomic_0600(const char *path, const uint8_t *data, size_t len)
+{
+    return write_file_atomic_0600_impl(path, data, len, false);
+}
+
+static int write_file_create_new_atomic_0600(const char *path, const uint8_t *data, size_t len)
+{
+    return write_file_atomic_0600_impl(path, data, len, true);
+}
+
+#ifdef DIJUN_HOST_TEST_BUILD
+int dijun_crypto_test_write_create_new_atomic_0600(const char *path, const uint8_t *data, size_t len)
+{
+    return write_file_create_new_atomic_0600(path, data, len);
+}
+#endif
+
 static int read_file_bounded(const char *path, uint8_t *buf, size_t cap, size_t *out_len)
 {
-    if (!path || !buf || !out_len) return -1;
+    if (!path || !buf || !out_len) {
+        errno = EINVAL;
+        return -1;
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size > cap) {
+    if (fstat(fd, &st) != 0) {
+        int e = errno ? errno : EIO;
         close(fd);
+        errno = e;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+        return -1;
+    }
+    if (st.st_size < 0 || (size_t)st.st_size > cap) {
+        close(fd);
+        errno = EFBIG;
         return -1;
     }
     size_t sz = (size_t)st.st_size;
@@ -585,8 +1024,10 @@ static int read_file_bounded(const char *path, uint8_t *buf, size_t cap, size_t 
         ssize_t r = read(fd, buf + off, sz - off);
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
+            int e = (r < 0 && errno) ? errno : EIO;
             close(fd);
             secure_zero(buf, off);
+            errno = e;
             return -1;
         }
         off += (size_t)r;
@@ -596,7 +1037,117 @@ static int read_file_bounded(const char *path, uint8_t *buf, size_t cap, size_t 
     return 0;
 }
 
-static void sec_diag_write_line_locked_inner(const char *line)
+static uint64_t sec_diag_mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static unsigned km_slow_threshold_ms(void)
+{
+#ifdef DIJUN_HOST_TEST_BUILD
+    const char *ov = getenv("DIJUN_KM_SLOW_MS");
+    if (ov && ov[0] != '\0') {
+        char *ep = NULL;
+        unsigned long v = strtoul(ov, &ep, 10);
+        if (ep != ov && *ep == '\0' && v >= 10UL && v <= 60000UL) {
+            return (unsigned)v;
+        }
+    }
+#endif
+    return DIJUN_KM_SLOW_DEFAULT_MS;
+}
+
+static uint32_t km_inflight_begin(uint32_t uid, uint32_t op, uint32_t stage, uint64_t start_ms)
+{
+    pthread_mutex_lock(&g_inflight_mu);
+    uint32_t seq = ++g_km_inflight_seq;
+    if (seq == 0u) {
+        seq = ++g_km_inflight_seq;
+    }
+    g_km_inflight.active        = true;
+    g_km_inflight.seq           = seq;
+    g_km_inflight.uid           = uid;
+    g_km_inflight.op            = op;
+    g_km_inflight.alg           = 0u;
+    g_km_inflight.stage         = stage;
+    g_km_inflight.start_mono_ms = start_ms;
+    pthread_mutex_unlock(&g_inflight_mu);
+    return seq;
+}
+
+static void km_inflight_set_stage(uint32_t stage)
+{
+    pthread_mutex_lock(&g_inflight_mu);
+    if (g_km_inflight.active) {
+        g_km_inflight.stage = stage;
+    }
+    pthread_mutex_unlock(&g_inflight_mu);
+}
+
+static void km_inflight_set_alg(uint32_t alg)
+{
+    pthread_mutex_lock(&g_inflight_mu);
+    if (g_km_inflight.active) {
+        g_km_inflight.alg = alg;
+    }
+    pthread_mutex_unlock(&g_inflight_mu);
+}
+
+static void km_inflight_end(void)
+{
+    pthread_mutex_lock(&g_inflight_mu);
+    g_km_inflight.active = false;
+    g_km_inflight.stage  = DIJUN_KM_STAGE_NONE;
+    pthread_mutex_unlock(&g_inflight_mu);
+}
+
+bool dijun_km_get_inflight_snapshot(struct dijun_km_inflight_snap *out)
+{
+    if (!out) return false;
+    pthread_mutex_lock(&g_inflight_mu);
+    *out = g_km_inflight;
+    pthread_mutex_unlock(&g_inflight_mu);
+    return out->active;
+}
+
+static void km_maybe_log_slow(uint32_t seq, uint32_t uid, uint16_t opcode,
+                              uint32_t alg, int32_t rc, uint64_t start_ms)
+{
+    uint64_t now = sec_diag_mono_ms();
+    uint64_t elapsed = (now >= start_ms) ? (now - start_ms) : 0ULL;
+    if (elapsed < (uint64_t)km_slow_threshold_ms()) {
+        return;
+    }
+    uint32_t ms32 = (elapsed > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)elapsed;
+    char det[32];
+    snprintf(det, sizeof(det), "uid=%u", uid);
+    dijun_sec_diag_log_event_ex("km", "SLOW", rc, seq, (uint32_t)opcode, alg, ms32, det, false, false);
+}
+
+static void sec_diag_write_prefixed_fd(int fd, const char *line, size_t line_len)
+{
+    char pfx[32];
+    int pn = snprintf(pfx, sizeof(pfx), "[%llu] ", (unsigned long long)sec_diag_mono_ms());
+    if (pn <= 0 || (size_t)pn >= sizeof(pfx)) {
+        (void)write_all_fd(fd, (const uint8_t *)line, line_len);
+        return;
+    }
+    char buf[896];
+    if ((size_t)pn + line_len <= sizeof(buf)) {
+        memcpy(buf, pfx, (size_t)pn);
+        memcpy(buf + (size_t)pn, line, line_len);
+        (void)write_all_fd(fd, (const uint8_t *)buf, (size_t)pn + line_len);
+        return;
+    }
+    (void)write_all_fd(fd, (const uint8_t *)pfx, (size_t)pn);
+    (void)write_all_fd(fd, (const uint8_t *)line, line_len);
+}
+
+static void sec_diag_write_line_locked_ex(const char *line, bool sync_disk)
 {
     if (g_diag_path[0] == '\0' || !line || g_diag_capped) return;
     int fd = open(g_diag_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0640);
@@ -605,10 +1156,13 @@ static void sec_diag_write_line_locked_inner(const char *line)
         if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
             if ((uint64_t)st.st_size >= (uint64_t)DIJUN_SEC_DIAG_MAX_BYTES) {
                 const char cap_msg[] = "vdi-diag capped=1 reason=256KiB_limit\n";
-                (void)write_all_fd(fd, (const uint8_t *)cap_msg, sizeof(cap_msg) - 1u);
+                sec_diag_write_prefixed_fd(fd, cap_msg, sizeof(cap_msg) - 1u);
                 g_diag_capped = true;
             } else {
-                (void)write_all_fd(fd, (const uint8_t *)line, strlen(line));
+                sec_diag_write_prefixed_fd(fd, line, strlen(line));
+            }
+            if (sync_disk) {
+                (void)fdatasync(fd);
             }
             (void)chmod(g_diag_path, 0640);
         }
@@ -616,11 +1170,59 @@ static void sec_diag_write_line_locked_inner(const char *line)
     }
 }
 
+static void sec_diag_write_line_locked_inner(const char *line)
+{
+    sec_diag_write_line_locked_ex(line, false);
+}
+
 static void sec_diag_write_line_locked(const char *line)
 {
     pthread_mutex_lock(&g_diag_mu);
     sec_diag_write_line_locked_inner(line);
     pthread_mutex_unlock(&g_diag_mu);
+}
+
+static bool parse_process_name_uid(const uint8_t *bp, uint32_t bsz, uint32_t *out_uid)
+{
+    if (!bp || bsz == 0u || !out_uid) return false;
+    /* Strip a single trailing NUL only when bsz != 4, so 4-byte LE uint32 values
+     * whose upper bytes are 0x00 (e.g. uid=50 -> {'2',0,0,0}) stay unambiguous. */
+    uint32_t eff = bsz;
+    if (bsz != 4u && bsz >= 2u && bsz <= 11u && bp[bsz - 1u] == '\0') {
+        eff = bsz - 1u;
+    }
+    if (eff >= 1u && eff <= 10u) {
+        bool all_digits = true;
+        uint64_t acc = 0u;
+        for (uint32_t i = 0u; i < eff; ++i) {
+            if (bp[i] < '0' || bp[i] > '9') {
+                all_digits = false;
+                break;
+            }
+            acc = acc * 10u + (uint64_t)(bp[i] - '0');
+        }
+        if (all_digits && acc <= UINT32_MAX) {
+            *out_uid = (uint32_t)acc;
+            return true;
+        }
+    }
+    if (bsz == 4u) {
+        uint32_t raw_uid = 0u;
+        memcpy(&raw_uid, bp, 4u);
+        *out_uid = raw_uid;
+        return true;
+    }
+    return false;
+}
+
+static uint32_t fnv1a_u32_nonzero(const uint8_t *p, uint32_t len)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < len; ++i) {
+        h ^= (uint32_t)p[i];
+        h *= 16777619u;
+    }
+    return (h == 0u) ? 1u : h;
 }
 
 static void sec_diag_log_km_err_detail(const char *op_name,
@@ -643,6 +1245,65 @@ static void sec_diag_log_km_err_detail(const char *op_name,
         return;
     }
 
+    char tags_buf[256];
+    char ctx_buf[128];
+    size_t tpos = 0;
+    tags_buf[0] = '\0';
+    ctx_buf[0] = '\0';
+    uint32_t dec_puid = 0u;
+    uint32_t dec_pname_hash = 0u;
+    bool has_dec_puid = false;
+    if (ps_raw && ps_raw_len >= 8u) {
+        uint32_t ps_size = 0, ps_cnt = 0;
+        memcpy(&ps_size, ps_raw, 4);
+        memcpy(&ps_cnt, ps_raw + 4, 4);
+        uint32_t eff_len = (ps_size >= 8u && ps_size <= ps_raw_len) ? ps_size : ps_raw_len;
+        if (ps_cnt <= 128u && 8ULL + 24ULL * (uint64_t)ps_cnt <= (uint64_t)eff_len) {
+            uint32_t limit = ps_cnt < 16u ? ps_cnt : 16u;
+            uint32_t dec_slevel = 0xFFFFFFFFu, dec_tok = 0u;
+            int32_t  dec_suid = -1;
+            int      dec_scr = -1;
+            uint32_t run_off = 8u + 24u * ps_cnt;
+            for (uint32_t i = 0; i < ps_cnt; ++i) {
+                uint64_t off = 8ULL + 24ULL * (uint64_t)i;
+                if (off + 24ULL > (uint64_t)eff_len) break;
+                struct HksParam hp;
+                memcpy(&hp, ps_raw + off, sizeof(hp));
+                if (i < limit) {
+                    int n = snprintf(tags_buf + tpos, sizeof(tags_buf) - tpos, "%s0x%08x", (i == 0) ? "" : ",", hp.tag);
+                    if (n > 0 && tpos + (size_t)n < sizeof(tags_buf)) {
+                        tpos += (size_t)n;
+                    }
+                }
+                if (hp.tag == HKS_TAG_AUTH_STORAGE_LEVEL) {
+                    dec_slevel = hp.uint32Param;
+                } else if (hp.tag == HKS_TAG_SPECIFIC_USER_ID) {
+                    dec_suid = hp.int32Param;
+                } else if (hp.tag == HKS_TAG_SCREEN_STATE) {
+                    dec_scr = hp.boolParam ? 1 : 0;
+                } else if (hp.tag == HKS_TAG_ACCESS_TOKEN_ID) {
+                    dec_tok = hp.uint32Param;
+                } else if ((hp.tag & (0xFu << 28)) == HKS_TAG_TYPE_BYTES) {
+                    uint32_t bsz = hp.blob.size;
+                    if ((uint64_t)run_off + (uint64_t)bsz > (uint64_t)eff_len) {
+                        break;
+                    }
+                    if (hp.tag == HKS_TAG_PROCESS_NAME) {
+                        if (parse_process_name_uid(ps_raw + run_off, bsz, &dec_puid)) {
+                            has_dec_puid = true;
+                        }
+                        dec_pname_hash = fnv1a_u32_nonzero(ps_raw + run_off, bsz);
+                    }
+                    run_off += bsz;
+                }
+            }
+            if (dec_slevel != 0xFFFFFFFFu || dec_suid >= 0 || has_dec_puid || dec_scr >= 0 || dec_tok != 0u) {
+                snprintf(ctx_buf, sizeof(ctx_buf), " slevel=%u suid=%d puid=%u scr=%d tok=0x%x",
+                         dec_slevel == 0xFFFFFFFFu ? 0u : dec_slevel, dec_suid, dec_puid, dec_scr, dec_tok);
+            }
+        }
+    }
+
     const char *eff_op = op_name ? op_name : "OP";
     const char *eff_det = (detail && detail[0]) ? detail : "-";
     uint32_t repeat_cnt = 1u;
@@ -651,6 +1312,8 @@ static void sec_diag_log_km_err_detail(const char *op_name,
         if (g_diag_dedup[i].used &&
             g_diag_dedup[i].rc == rc &&
             g_diag_dedup[i].uid == peer_uid &&
+            g_diag_dedup[i].puid == dec_puid &&
+            g_diag_dedup[i].pname_hash == dec_pname_hash &&
             g_diag_dedup[i].alg == alg &&
             g_diag_dedup[i].mode == mode &&
             g_diag_dedup[i].in_len == in_len &&
@@ -676,6 +1339,8 @@ static void sec_diag_log_km_err_detail(const char *op_name,
         snprintf(slot->detail, sizeof(slot->detail), "%s", eff_det);
         slot->rc = rc;
         slot->uid = peer_uid;
+        slot->puid = dec_puid;
+        slot->pname_hash = dec_pname_hash;
         slot->alg = alg;
         slot->mode = mode;
         slot->in_len = in_len;
@@ -684,67 +1349,11 @@ static void sec_diag_log_km_err_detail(const char *op_name,
 
     g_diag_err_lines++;
 
-    char tags_buf[256];
-    char ctx_buf[128];
-    size_t tpos = 0;
-    tags_buf[0] = '\0';
-    ctx_buf[0] = '\0';
-    if (ps_raw && ps_raw_len >= 8u) {
-        uint32_t ps_size = 0, ps_cnt = 0;
-        memcpy(&ps_size, ps_raw, 4);
-        memcpy(&ps_cnt, ps_raw + 4, 4);
-        uint32_t limit = ps_cnt < 16u ? ps_cnt : 16u;
-        uint32_t dec_slevel = 0xFFFFFFFFu, dec_puid = 0u, dec_tok = 0u;
-        int32_t  dec_suid = -1;
-        int      dec_scr = -1;
-        uint32_t run_off = 8u + 24u * ps_cnt;
-        for (uint32_t i = 0; i < ps_cnt; ++i) {
-            uint64_t off = 8ULL + 24ULL * (uint64_t)i;
-            if (off + 24ULL > ps_raw_len) break;
-            struct HksParam hp;
-            memcpy(&hp, ps_raw + off, sizeof(hp));
-            if (i < limit) {
-                int n = snprintf(tags_buf + tpos, sizeof(tags_buf) - tpos, "%s0x%08x", (i == 0) ? "" : ",", hp.tag);
-                if (n > 0 && tpos + (size_t)n < sizeof(tags_buf)) {
-                    tpos += (size_t)n;
-                }
-            }
-            if (hp.tag == HKS_TAG_AUTH_STORAGE_LEVEL) {
-                dec_slevel = hp.uint32Param;
-            } else if (hp.tag == HKS_TAG_SPECIFIC_USER_ID) {
-                dec_suid = hp.int32Param;
-            } else if (hp.tag == HKS_TAG_SCREEN_STATE) {
-                dec_scr = hp.boolParam ? 1 : 0;
-            } else if (hp.tag == HKS_TAG_ACCESS_TOKEN_ID) {
-                dec_tok = hp.uint32Param;
-            } else if ((hp.tag & (0xFu << 28)) == HKS_TAG_TYPE_BYTES) {
-                uint32_t bsz = hp.blob.size;
-                if ((uint64_t)run_off + (uint64_t)bsz <= ps_raw_len) {
-                    if (hp.tag == HKS_TAG_PROCESS_NAME && bsz == 4u) {
-                        const uint8_t *bp = ps_raw + run_off;
-                        if (bp[0] >= '0' && bp[0] <= '9' && bp[1] >= '0' && bp[1] <= '9' &&
-                            bp[2] >= '0' && bp[2] <= '9' && bp[3] >= '0' && bp[3] <= '9') {
-                            dec_puid = (uint32_t)((bp[0] - '0') * 1000u + (bp[1] - '0') * 100u +
-                                                  (bp[2] - '0') * 10u + (bp[3] - '0'));
-                        } else {
-                            memcpy(&dec_puid, bp, 4u);
-                        }
-                    }
-                    run_off += bsz;
-                }
-            }
-        }
-        if (dec_slevel != 0xFFFFFFFFu || dec_suid >= 0 || dec_puid != 0u || dec_scr >= 0 || dec_tok != 0u) {
-            snprintf(ctx_buf, sizeof(ctx_buf), " slevel=%u suid=%d puid=%u scr=%d tok=0x%x",
-                     dec_slevel == 0xFFFFFFFFu ? 0u : dec_slevel, dec_suid, dec_puid, dec_scr, dec_tok);
-        }
-    }
-
     char line[768];
     if (repeat_cnt > 3u) {
         snprintf(line, sizeof(line),
-                 "km-err op=%s detail=%s rc=%d uid=%u alg=%u mode=%u purp=%u iv=%u in=%u tag=%d plen=%d repeat=%u suppressed=31\n",
-                 eff_op, eff_det, rc, peer_uid, alg, mode, purpose, iv_len, in_len,
+                 "km-err op=%s detail=%s rc=%d uid=%u puid=%u alg=%u mode=%u purp=%u iv=%u in=%u tag=%d plen=%d repeat=%u suppressed=31\n",
+                 eff_op, eff_det, rc, peer_uid, dec_puid, alg, mode, purpose, iv_len, in_len,
                  has_tag, has_plen, repeat_cnt);
     } else {
         snprintf(line, sizeof(line),
@@ -772,6 +1381,37 @@ static void sec_diag_log_km_err_locked(const char *op_name,
                                iv_len, in_len, has_tag, 0, ps_raw, ps_raw_len);
 }
 
+void dijun_sec_diag_log_event_ex(const char *subsys,
+                                 const char *op_name,
+                                 int32_t status,
+                                 uint32_t arg0,
+                                 uint32_t arg1,
+                                 uint32_t arg2,
+                                 uint32_t arg3,
+                                 const char *detail,
+                                 bool sync_disk,
+                                 bool bypass_err_cap)
+{
+    pthread_mutex_lock(&g_diag_mu);
+    if (g_diag_capped || g_diag_path[0] == '\0' ||
+        (!bypass_err_cap && g_diag_err_lines >= DIJUN_SEC_DIAG_MAX_ERRS)) {
+        pthread_mutex_unlock(&g_diag_mu);
+        return;
+    }
+    if (!bypass_err_cap) {
+        g_diag_err_lines++;
+    }
+    char line[512];
+    snprintf(line, sizeof(line),
+             "sec-evt sub=%s op=%s rc=%d a0=%u a1=%u a2=%u a3=%u det=%s\n",
+             subsys ? subsys : "-",
+             op_name ? op_name : "-",
+             status, arg0, arg1, arg2, arg3,
+             detail ? detail : "-");
+    sec_diag_write_line_locked_ex(line, sync_disk);
+    pthread_mutex_unlock(&g_diag_mu);
+}
+
 void dijun_sec_diag_log_event(const char *subsys,
                               const char *op_name,
                               int32_t status,
@@ -781,21 +1421,7 @@ void dijun_sec_diag_log_event(const char *subsys,
                               uint32_t arg3,
                               const char *detail)
 {
-    pthread_mutex_lock(&g_diag_mu);
-    if (g_diag_capped || g_diag_path[0] == '\0' || g_diag_err_lines >= DIJUN_SEC_DIAG_MAX_ERRS) {
-        pthread_mutex_unlock(&g_diag_mu);
-        return;
-    }
-    g_diag_err_lines++;
-    char line[512];
-    snprintf(line, sizeof(line),
-             "sec-evt sub=%s op=%s rc=%d a0=%u a1=%u a2=%u a3=%u det=%s\n",
-             subsys ? subsys : "-",
-             op_name ? op_name : "-",
-             status, arg0, arg1, arg2, arg3,
-             detail ? detail : "-");
-    sec_diag_write_line_locked_inner(line);
-    pthread_mutex_unlock(&g_diag_mu);
+    dijun_sec_diag_log_event_ex(subsys, op_name, status, arg0, arg1, arg2, arg3, detail, false, false);
 }
 
 static int ensure_dir_0700(const char *path)
@@ -834,6 +1460,7 @@ int dijun_crypto_global_init(const char *state_dir, bool require_hw_tee)
     g_require_hw_tee = require_hw_tee;
     g_hw_wrap_blob_len = 0;
     g_hw_wrap_loaded = false;
+    g_hw_wrap_needs_recovery = false;
     secure_zero(g_legacy_master_kek, sizeof(g_legacy_master_kek));
     secure_zero(g_legacy_auth_token_key, sizeof(g_legacy_auth_token_key));
     g_has_legacy_kek = false;
@@ -845,6 +1472,11 @@ int dijun_crypto_global_init(const char *state_dir, bool require_hw_tee)
     memset(g_diag_dedup, 0, sizeof(g_diag_dedup));
     g_diag_dedup_next = 0u;
     pthread_mutex_unlock(&g_diag_mu);
+
+    pthread_mutex_lock(&g_inflight_mu);
+    memset(&g_km_inflight, 0, sizeof(g_km_inflight));
+    g_km_inflight_seq = 0u;
+    pthread_mutex_unlock(&g_inflight_mu);
 
     if (state_dir && state_dir[0] != '\0') {
         snprintf(g_state_dir, sizeof(g_state_dir), "%s", state_dir);
@@ -861,7 +1493,7 @@ int dijun_crypto_global_init(const char *state_dir, bool require_hw_tee)
          * NEVER creates or writes sidecar_kek.seed! */
         const char *mig_env = getenv("DIJUN_LEGACY_MTKB_MIGRATE");
         if (!mig_env || strcmp(mig_env, "0") != 0) {
-            char seed_path[384];
+            char seed_path[448];
             snprintf(seed_path, sizeof(seed_path), "%s/sidecar_kek.seed", g_state_dir);
             int sfd = open(seed_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
             if (sfd >= 0) {
@@ -916,6 +1548,7 @@ int dijun_crypto_global_init(const char *state_dir, bool require_hw_tee)
     }
 
     memset(g_sessions, 0, sizeof(g_sessions));
+    __atomic_store_n(&g_active_session_count, 0u, __ATOMIC_RELEASE);
     g_crypto_ready = true;
     pthread_mutex_unlock(&g_km_mu);
     return 0;
@@ -932,14 +1565,19 @@ void dijun_crypto_global_cleanup(void)
     secure_zero(g_hw_wrap_blob, sizeof(g_hw_wrap_blob));
     g_hw_wrap_blob_len = 0;
     g_hw_wrap_loaded = false;
+    g_hw_wrap_needs_recovery = false;
     g_hw_keymint_online = false;
     secure_zero(g_legacy_master_kek, sizeof(g_legacy_master_kek));
     secure_zero(g_legacy_auth_token_key, sizeof(g_legacy_auth_token_key));
     g_has_legacy_kek = false;
+    djtk_state_cleanup_locked();
     pthread_mutex_lock(&g_diag_mu);
     memset(g_diag_dedup, 0, sizeof(g_diag_dedup));
     g_diag_dedup_next = 0u;
     pthread_mutex_unlock(&g_diag_mu);
+    pthread_mutex_lock(&g_inflight_mu);
+    memset(&g_km_inflight, 0, sizeof(g_km_inflight));
+    pthread_mutex_unlock(&g_inflight_mu);
     km3_shutdown();
     if (g_ossl.handle) {
         dlclose(g_ossl.handle);
@@ -963,6 +1601,17 @@ bool dijun_crypto_hw_is_ready(void)
     return on;
 }
 
+bool dijun_crypto_hw_is_ready_nonblock(void)
+{
+    if (pthread_mutex_trylock(&g_km_mu) != 0) {
+        return false;
+    }
+    bool on = g_crypto_ready && km3_is_online();
+    g_hw_keymint_online = on;
+    pthread_mutex_unlock(&g_km_mu);
+    return on;
+}
+
 uint32_t dijun_km_reap_client_sessions(int client_fd)
 {
     uint32_t reaped = 0;
@@ -979,13 +1628,7 @@ uint32_t dijun_km_reap_client_sessions(int client_fd)
 
 uint32_t dijun_km_active_session_count(void)
 {
-    uint32_t cnt = 0;
-    pthread_mutex_lock(&g_km_mu);
-    for (int i = 0; i < DIJUN_MAX_KM_SESSIONS; ++i) {
-        if (g_sessions[i].in_use) cnt++;
-    }
-    pthread_mutex_unlock(&g_km_mu);
-    return cnt;
+    return __atomic_load_n(&g_active_session_count, __ATOMIC_ACQUIRE);
 }
 
 int dijun_crypto_rand_bytes(uint8_t *out, size_t len)
@@ -1010,19 +1653,146 @@ int dijun_crypto_hmac_sha256(const uint8_t *key, size_t key_len,
 
 static int load_or_create_hw_wrap_locked(void)
 {
-    if (g_hw_wrap_loaded && g_hw_wrap_blob_len >= 16u) {
+    if (g_hw_wrap_loaded && !g_hw_wrap_needs_recovery && g_hw_wrap_blob_len >= 16u) {
         return HKS_SUCCESS;
     }
 
-    if (g_state_dir[0] != '\0') {
-        char wrap_path[320];
-        snprintf(wrap_path, sizeof(wrap_path), "%s/hw_wrap.km3blob", g_state_dir);
-        size_t sz = 0;
-        if (read_file_bounded(wrap_path, g_hw_wrap_blob, sizeof(g_hw_wrap_blob), &sz) == 0 &&
-            sz >= 16u && sz <= sizeof(g_hw_wrap_blob)) {
+    char wrap_path[320];
+    char bak_path[328];
+    bool has_state_dir = (g_state_dir[0] != '\0');
+    if (has_state_dir) {
+        int pn = snprintf(wrap_path, sizeof(wrap_path), "%s/hw_wrap.km3blob", g_state_dir);
+        int bn = snprintf(bak_path, sizeof(bak_path), "%s/hw_wrap.km3blob.bak", g_state_dir);
+        if (pn <= 0 || (size_t)pn >= sizeof(wrap_path) ||
+            bn <= 0 || (size_t)bn >= sizeof(bak_path)) {
+            return HKS_ERROR_STORAGE_FAILURE;
+        }
+        uint8_t tmp_blob[sizeof(g_hw_wrap_blob)];
+        uint8_t bak_blob[sizeof(g_hw_wrap_blob)];
+        size_t sz = 0, bsz = 0;
+        errno = 0;
+        int rrc = read_file_bounded(wrap_path, tmp_blob, sizeof(tmp_blob), &sz);
+        int rerr = errno;
+        errno = 0;
+        int brc = read_file_bounded(bak_path, bak_blob, sizeof(bak_blob), &bsz);
+        int berr = errno;
+
+        bool wrap_valid = (rrc == 0 && sz >= 16u && sz <= sizeof(g_hw_wrap_blob));
+        bool bak_valid  = (brc == 0 && bsz >= 16u && bsz <= sizeof(g_hw_wrap_blob));
+
+        struct stat lst;
+        errno = 0;
+        bool wrap_truly_absent = (!wrap_valid && rrc != 0 && rerr == ENOENT &&
+                                  lstat(wrap_path, &lst) != 0 && errno == ENOENT);
+        errno = 0;
+        bool bak_truly_absent  = (!bak_valid && brc != 0 && berr == ENOENT &&
+                                  lstat(bak_path, &lst) != 0 && errno == ENOENT);
+
+        if (wrap_valid) {
+            if (!bak_valid && !bak_truly_absent) {
+                /* Anomalous non-valid .bak artifact present alongside primary -> Fail-Closed. */
+                secure_zero(tmp_blob, sizeof(tmp_blob));
+                secure_zero(bak_blob, sizeof(bak_blob));
+                sec_diag_log_km_err_detail("HW_WRAP_LOAD", "anomalous_bak", HKS_ERROR_STORAGE_FAILURE,
+                                           (uint32_t)(brc == 0 ? bsz : (size_t)berr), KM3_ALG_AES, KM3_MODE_GCM,
+                                           0u, 0u, (uint32_t)sz, 0, 0, NULL, 0u);
+                return HKS_ERROR_STORAGE_FAILURE;
+            }
+            bool was_recovery = (bak_valid || g_hw_wrap_needs_recovery);
+            /* Codex R3 P0-C: Unconditionally enforce parent directory fsync durability barrier
+             * on every cold/recovery load of hw_wrap.km3blob before trusting primary. Even across
+             * a full process restart where RAM flags are reset (and even if .bak is absent),
+             * persistent directory EIO MUST remain strictly Fail-Closed. */
+            if (fsync_parent_dir(wrap_path) != 0) {
+                int ferr = errno ? errno : EIO;
+                g_hw_wrap_needs_recovery = true;
+                secure_zero(tmp_blob, sizeof(tmp_blob));
+                secure_zero(bak_blob, sizeof(bak_blob));
+                sec_diag_log_km_err_detail(was_recovery ? "HW_WRAP_RECOVER" : "HW_WRAP_LOAD",
+                                           "dir_fsync_fail", HKS_ERROR_STORAGE_FAILURE,
+                                           (uint32_t)ferr, KM3_ALG_AES, KM3_MODE_GCM,
+                                           0u, 0u, (uint32_t)sz, 0, 0, NULL, 0u);
+                return HKS_ERROR_STORAGE_FAILURE;
+            }
+            if (was_recovery) {
+                if (bak_valid) {
+                    if (unlink(bak_path) != 0 && errno != ENOENT) {
+                        int uerr = errno ? errno : EIO;
+                        g_hw_wrap_needs_recovery = true;
+                        secure_zero(tmp_blob, sizeof(tmp_blob));
+                        secure_zero(bak_blob, sizeof(bak_blob));
+                        sec_diag_log_km_err_detail("HW_WRAP_RECOVER", "bak_unlink_fail", HKS_ERROR_STORAGE_FAILURE,
+                                                   (uint32_t)uerr, KM3_ALG_AES, KM3_MODE_GCM,
+                                                   0u, 0u, (uint32_t)bsz, 0, 0, NULL, 0u);
+                        return HKS_ERROR_STORAGE_FAILURE;
+                    }
+                    if (fsync_parent_dir(bak_path) != 0) {
+                        int ferr = errno ? errno : EIO;
+                        g_hw_wrap_needs_recovery = true;
+                        secure_zero(tmp_blob, sizeof(tmp_blob));
+                        secure_zero(bak_blob, sizeof(bak_blob));
+                        sec_diag_log_km_err_detail("HW_WRAP_RECOVER", "bak_dir_fsync_fail", HKS_ERROR_STORAGE_FAILURE,
+                                                   (uint32_t)ferr, KM3_ALG_AES, KM3_MODE_GCM,
+                                                   0u, 0u, (uint32_t)bsz, 0, 0, NULL, 0u);
+                        return HKS_ERROR_STORAGE_FAILURE;
+                    }
+                }
+                sec_diag_write_line_locked(bak_valid
+                                           ? "hw-wrap-recover action=confirmed_primary_cleaned_bak\n"
+                                           : "hw-wrap-recover action=confirmed_primary\n");
+            }
+            memcpy(g_hw_wrap_blob, tmp_blob, sz);
             g_hw_wrap_blob_len = (uint32_t)sz;
             g_hw_wrap_loaded = true;
+            g_hw_wrap_needs_recovery = false;
+            secure_zero(tmp_blob, sizeof(tmp_blob));
+            secure_zero(bak_blob, sizeof(bak_blob));
             return HKS_SUCCESS;
+        }
+
+        /* Codex R2/R3 P0-C: Self-heal on startup/recovery when durable .bak survived an
+         * interrupted upgrade that left primary absent or truncated (<16B regular file).
+         * Preserve .bak until restored primary dir-fsync succeeds; never clobber symlinks,
+         * directories, unreadable, or oversized primaries. */
+        if (bak_valid && (wrap_truly_absent || (rrc == 0 && sz < 16u))) {
+            int rberr = 0;
+            if (restore_primary_preserving_bak_0600(wrap_path, bak_path, bak_blob, bsz, &rberr) != 0) {
+                g_hw_wrap_needs_recovery = true;
+                secure_zero(tmp_blob, sizeof(tmp_blob));
+                secure_zero(bak_blob, sizeof(bak_blob));
+                sec_diag_log_km_err_detail("HW_WRAP_RECOVER", "restore_bak_fail", HKS_ERROR_STORAGE_FAILURE,
+                                           (uint32_t)(rberr ? rberr : EIO), KM3_ALG_AES, KM3_MODE_GCM,
+                                           0u, 0u, (uint32_t)bsz, 0, 0, NULL, 0u);
+                return HKS_ERROR_STORAGE_FAILURE;
+            }
+            memcpy(g_hw_wrap_blob, bak_blob, bsz);
+            g_hw_wrap_blob_len = (uint32_t)bsz;
+            g_hw_wrap_loaded = true;
+            g_hw_wrap_needs_recovery = false;
+            secure_zero(tmp_blob, sizeof(tmp_blob));
+            secure_zero(bak_blob, sizeof(bak_blob));
+            sec_diag_write_line_locked("hw-wrap-recover action=restored_from_bak\n");
+            return HKS_SUCCESS;
+        }
+
+        secure_zero(tmp_blob, sizeof(tmp_blob));
+        secure_zero(bak_blob, sizeof(bak_blob));
+
+        if (rrc == 0) {
+            /* Codex P0-03: Existing hw_wrap file is empty/truncated/corrupt with no valid .bak.
+             * Fail-Closed and preserve the on-disk file; NEVER silently regenerate/overwrite. */
+            sec_diag_log_km_err_detail("HW_WRAP_LOAD", "existing_corrupt_len", HKS_ERROR_STORAGE_FAILURE,
+                                       (uint32_t)sz, KM3_ALG_AES, KM3_MODE_GCM,
+                                       0u, 0u, (uint32_t)sz, 0, 0, NULL, 0u);
+            return HKS_ERROR_STORAGE_FAILURE;
+        }
+
+        /* Codex P0-03: Only allow first-time creation when BOTH primary and .bak are truly ENOENT. */
+        if (!wrap_truly_absent || !bak_truly_absent) {
+            sec_diag_log_km_err_detail("HW_WRAP_LOAD", "existing_read_err", HKS_ERROR_STORAGE_FAILURE,
+                                       (uint32_t)(!wrap_truly_absent ? rerr : berr), KM3_ALG_AES, KM3_MODE_GCM,
+                                       0u, 0u, 0u, 0, 0, NULL, 0u);
+            return HKS_ERROR_STORAGE_FAILURE;
         }
     }
 
@@ -1038,6 +1808,7 @@ static int load_or_create_hw_wrap_locked(void)
     };
     struct km3_key_result res;
     memset(&res, 0, sizeof(res));
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_WRAP_GEN);
     int32_t rc = km3_generate_key(wp, 8, NULL, 0, NULL, 0, NULL, 0, &res);
     if (rc != 0 || !res.key_blob || res.key_blob_len < 16u || res.key_blob_len > sizeof(g_hw_wrap_blob)) {
         sec_diag_log_km_err_detail("HW_WRAP_GEN", "km3_gen_fail", rc, 0u, KM3_ALG_AES, KM3_MODE_GCM,
@@ -1046,10 +1817,17 @@ static int load_or_create_hw_wrap_locked(void)
         return HKS_ERROR_HARDWARE_FAILURE;
     }
 
-    if (g_state_dir[0] != '\0') {
-        char wrap_path[320];
-        snprintf(wrap_path, sizeof(wrap_path), "%s/hw_wrap.km3blob", g_state_dir);
-        if (write_file_atomic_0600(wrap_path, res.key_blob, res.key_blob_len) != 0) {
+    if (has_state_dir) {
+        if (write_file_create_new_atomic_0600(wrap_path, res.key_blob, res.key_blob_len) != 0) {
+            int werr = errno;
+            struct stat st_chk;
+            if (lstat(wrap_path, &st_chk) == 0) {
+                /* File was published onto wrap_path via renameat2(RENAME_NOREPLACE) before dir fsync failed; require recovery barrier. */
+                g_hw_wrap_needs_recovery = true;
+            }
+            sec_diag_log_km_err_detail("HW_WRAP_CREATE", "atomic_create_fail", HKS_ERROR_STORAGE_FAILURE,
+                                       (uint32_t)werr, KM3_ALG_AES, KM3_MODE_GCM,
+                                       0u, 0u, res.key_blob_len, 0, 0, NULL, 0u);
             km3_free_key_result(&res);
             return HKS_ERROR_STORAGE_FAILURE;
         }
@@ -1058,8 +1836,35 @@ static int load_or_create_hw_wrap_locked(void)
     memcpy(g_hw_wrap_blob, res.key_blob, res.key_blob_len);
     g_hw_wrap_blob_len = res.key_blob_len;
     g_hw_wrap_loaded = true;
+    g_hw_wrap_needs_recovery = false;
     km3_free_key_result(&res);
     return HKS_SUCCESS;
+}
+
+#define DIJUN_HW_WAIT_ONLINE_DEFAULT_MAX_MS 8000u
+
+static uint64_t hw_wait_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void hw_wait_sleep_ms(unsigned ms)
+{
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&req, &req) != 0 && errno == EINTR) {
+    }
+}
+
+static unsigned hw_wait_next_step_ms(unsigned cur_ms)
+{
+    if (cur_ms < 100u) return 100u;
+    return 200u;
 }
 
 static int ensure_hw_ready_locked(void)
@@ -1069,9 +1874,64 @@ static int ensure_hw_ready_locked(void)
         if (g_hw_keymint_online) {
             sec_diag_log_km_err_detail("HW_GATE", "km3_went_offline", HKS_ERROR_HARDWARE_FAILURE,
                                        0u, 0u, 0u, 0u, 0u, 0u, 0, 0, NULL, 0u);
+            g_hw_keymint_online = false;
+            return HKS_ERROR_HARDWARE_FAILURE;
         }
-        g_hw_keymint_online = false;
-        return HKS_ERROR_HARDWARE_FAILURE;
+
+        /* Cold-boot bounded hardware KeyMint V3 AIDL online convergence (strictly Fail-Closed:
+         * ZERO software fallback; returns HKS_ERROR_HARDWARE_FAILURE if still offline at cap). */
+        unsigned max_wait_ms = DIJUN_HW_WAIT_ONLINE_DEFAULT_MAX_MS;
+#ifdef DIJUN_HOST_TEST_BUILD
+        dijun_hw_wait_sleep_fn test_sleep = __atomic_load_n(&g_test_hw_wait_sleep_fn, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_test_hw_wait_override, __ATOMIC_ACQUIRE)) {
+            max_wait_ms = __atomic_load_n(&g_test_hw_wait_max_ms, __ATOMIC_ACQUIRE);
+        }
+#endif
+        bool online = false;
+        unsigned waited_ms = 0u;
+        unsigned polls = 1u;
+        unsigned step_ms = 50u;
+        const uint64_t t0 = hw_wait_monotonic_ms();
+        km_inflight_set_stage(DIJUN_KM_STAGE_HW_WAIT);
+
+        while (waited_ms < max_wait_ms) {
+            unsigned rem = max_wait_ms - waited_ms;
+            unsigned slp = (step_ms < rem) ? step_ms : rem;
+            if (slp == 0u) break;
+#ifdef DIJUN_HOST_TEST_BUILD
+            if (test_sleep != NULL) {
+                test_sleep(slp);
+                waited_ms += slp;
+            } else {
+                hw_wait_sleep_ms(slp);
+                uint64_t now = hw_wait_monotonic_ms();
+                unsigned elapsed = (now >= t0) ? (unsigned)(now - t0) : (waited_ms + slp);
+                waited_ms = (elapsed > waited_ms) ? elapsed : (waited_ms + slp);
+            }
+#else
+            hw_wait_sleep_ms(slp);
+            uint64_t now = hw_wait_monotonic_ms();
+            unsigned elapsed = (now >= t0) ? (unsigned)(now - t0) : (waited_ms + slp);
+            waited_ms = (elapsed > waited_ms) ? elapsed : (waited_ms + slp);
+#endif
+            polls++;
+            if (km3_is_online()) {
+                online = true;
+                break;
+            }
+            step_ms = hw_wait_next_step_ms(step_ms);
+        }
+
+        char wmsg[192];
+        snprintf(wmsg, sizeof(wmsg),
+                 "hw-wait-online waited_ms=%u online=%d budget_ms=%u polls=%u software_fallback=0\n",
+                 waited_ms, online ? 1 : 0, max_wait_ms, polls);
+        sec_diag_write_line_locked(wmsg);
+
+        if (!online) {
+            g_hw_keymint_online = false;
+            return HKS_ERROR_HARDWARE_FAILURE;
+        }
     }
     if (!g_hw_keymint_online) {
         g_hw_keymint_online = true;
@@ -1087,18 +1947,61 @@ static int km3_upgrade_hw_wrap_locked(void)
 {
     uint8_t *nb = NULL;
     uint32_t nl = 0;
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_WRAP_UPG);
     int32_t rc = km3_upgrade_key(g_hw_wrap_blob, g_hw_wrap_blob_len, NULL, 0, &nb, &nl);
     if (rc != 0 || !nb || nl < 16u || nl > sizeof(g_hw_wrap_blob)) {
-        free(nb);
+        if (nb) {
+            secure_zero(nb, nl);
+            free(nb);
+        }
         return HKS_ERROR_HARDWARE_FAILURE;
     }
     if (g_state_dir[0] != '\0') {
         char wrap_path[320];
-        snprintf(wrap_path, sizeof(wrap_path), "%s/hw_wrap.km3blob", g_state_dir);
-        (void)write_file_atomic_0600(wrap_path, nb, nl);
+        char bak_path[328];
+        int pn = snprintf(wrap_path, sizeof(wrap_path), "%s/hw_wrap.km3blob", g_state_dir);
+        int bn = snprintf(bak_path, sizeof(bak_path), "%s/hw_wrap.km3blob.bak", g_state_dir);
+        if (pn <= 0 || (size_t)pn >= sizeof(wrap_path) ||
+            bn <= 0 || (size_t)bn >= sizeof(bak_path)) {
+            secure_zero(nb, nl);
+            free(nb);
+            return HKS_ERROR_STORAGE_FAILURE;
+        }
+        int commit_err = 0, rollback_err = 0;
+        dijun_upg_persist_rc_t prc = replace_hw_wrap_recoverable_0600(
+            wrap_path, bak_path,
+            g_hw_wrap_blob, g_hw_wrap_blob_len,
+            nb, nl,
+            &commit_err, &rollback_err);
+        if (prc == DIJUN_UPG_ERR_UNCHANGED) {
+            /* Failed before rename OR cleanly rolled back + dir-fsynced: disk == old == RAM. */
+            sec_diag_log_km_err_detail("HW_WRAP_UPG", "persist_fail_rolled_back", HKS_ERROR_STORAGE_FAILURE,
+                                       (uint32_t)commit_err, KM3_ALG_AES, KM3_MODE_GCM,
+                                       0u, 0u, nl, 0, 0, NULL, 0u);
+            secure_zero(nb, nl);
+            free(nb);
+            return HKS_ERROR_STORAGE_FAILURE;
+        }
+        if (prc == DIJUN_UPG_ERR_NEEDS_RECOVERY) {
+            /* Codex R2 P0-C: Post-rename dir fsync failed AND rollback could not be durably
+             * confirmed. Clear RAM loaded state and arm Fail-Closed recovery marker so RAM
+             * can NEVER silently diverge from on-disk state. */
+            secure_zero(g_hw_wrap_blob, sizeof(g_hw_wrap_blob));
+            g_hw_wrap_blob_len = 0u;
+            g_hw_wrap_loaded = false;
+            g_hw_wrap_needs_recovery = true;
+            sec_diag_log_km_err_detail("HW_WRAP_UPG", "dir_fsync_fail_needs_recovery", HKS_ERROR_STORAGE_FAILURE,
+                                       (uint32_t)commit_err, KM3_ALG_AES, KM3_MODE_GCM,
+                                       (uint32_t)rollback_err, 0u, nl, 0, 0, NULL, 0u);
+            secure_zero(nb, nl);
+            free(nb);
+            return HKS_ERROR_STORAGE_FAILURE;
+        }
     }
     memcpy(g_hw_wrap_blob, nb, nl);
     g_hw_wrap_blob_len = nl;
+    g_hw_wrap_needs_recovery = false;
+    secure_zero(nb, nl);
     free(nb);
     return HKS_SUCCESS;
 }
@@ -1120,10 +2023,17 @@ static int hw_seal_gcm_locked(const uint8_t *aad, uint32_t aad_len,
     uint8_t nbuf[16];
     uint32_t nlen = (uint32_t)sizeof(nbuf);
     km3_op_t *op = NULL;
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_SEAL_BEGIN);
     int32_t rc = km3_begin(KM3_PURPOSE_ENCRYPT, g_hw_wrap_blob, g_hw_wrap_blob_len,
                            ep, 3, NULL, &op, NULL, nbuf, &nlen);
-    if (rc == KM3_ERR_KEY_REQUIRES_UPG && km3_upgrade_hw_wrap_locked() == HKS_SUCCESS) {
+    if (rc == KM3_ERR_KEY_REQUIRES_UPG) {
+        int urc = km3_upgrade_hw_wrap_locked();
+        if (urc != HKS_SUCCESS) {
+            if (op) km3_op_abort(op);
+            return urc;
+        }
         nlen = (uint32_t)sizeof(nbuf);
+        km_inflight_set_stage(DIJUN_KM_STAGE_HW_SEAL_BEGIN);
         rc = km3_begin(KM3_PURPOSE_ENCRYPT, g_hw_wrap_blob, g_hw_wrap_blob_len,
                        ep, 3, NULL, &op, NULL, nbuf, &nlen);
     }
@@ -1134,6 +2044,7 @@ static int hw_seal_gcm_locked(const uint8_t *aad, uint32_t aad_len,
     memcpy(nonce12, nbuf, 12u);
 
     if (aad && aad_len > 0u) {
+        km_inflight_set_stage(DIJUN_KM_STAGE_HW_SEAL_AAD);
         rc = km3_op_update_aad(op, aad, aad_len, NULL);
         if (rc != 0) {
             km3_op_abort(op);
@@ -1143,6 +2054,7 @@ static int hw_seal_gcm_locked(const uint8_t *aad, uint32_t aad_len,
 
     uint8_t *fin = NULL;
     uint32_t fin_len = 0;
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_SEAL_FINISH);
     rc = km3_op_finish(op, plain, plain_len, NULL, 0, NULL, &fin, &fin_len);
     if (rc != 0 || !fin || fin_len <= 16u) {
         free(fin);
@@ -1176,9 +2088,16 @@ static int hw_unseal_gcm_locked(const uint8_t *aad, uint32_t aad_len,
         km3_param_bytes(KM3_TAG_NONCE, nonce12, 12u),
     };
     km3_op_t *op = NULL;
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_UNSEAL_BEGIN);
     int32_t rc = km3_begin(KM3_PURPOSE_DECRYPT, g_hw_wrap_blob, g_hw_wrap_blob_len,
                            dp, 4, NULL, &op, NULL, NULL, NULL);
-    if (rc == KM3_ERR_KEY_REQUIRES_UPG && km3_upgrade_hw_wrap_locked() == HKS_SUCCESS) {
+    if (rc == KM3_ERR_KEY_REQUIRES_UPG) {
+        int urc = km3_upgrade_hw_wrap_locked();
+        if (urc != HKS_SUCCESS) {
+            if (op) km3_op_abort(op);
+            return urc;
+        }
+        km_inflight_set_stage(DIJUN_KM_STAGE_HW_UNSEAL_BEGIN);
         rc = km3_begin(KM3_PURPOSE_DECRYPT, g_hw_wrap_blob, g_hw_wrap_blob_len,
                        dp, 4, NULL, &op, NULL, NULL, NULL);
     }
@@ -1188,6 +2107,7 @@ static int hw_unseal_gcm_locked(const uint8_t *aad, uint32_t aad_len,
     }
 
     if (aad && aad_len > 0u) {
+        km_inflight_set_stage(DIJUN_KM_STAGE_HW_UNSEAL_AAD);
         rc = km3_op_update_aad(op, aad, aad_len, NULL);
         if (rc != 0) {
             km3_op_abort(op);
@@ -1197,12 +2117,14 @@ static int hw_unseal_gcm_locked(const uint8_t *aad, uint32_t aad_len,
 
     uint8_t *upd = NULL, *fin = NULL;
     uint32_t upd_len = 0, fin_len = 0;
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_UNSEAL_UPD);
     rc = km3_op_update(op, ct, ct_len, NULL, &upd, &upd_len);
     if (rc != 0) {
         free(upd);
         km3_op_abort(op);
         return HKS_ERROR_VERIFICATION_FAILED;
     }
+    km_inflight_set_stage(DIJUN_KM_STAGE_HW_UNSEAL_FIN);
     rc = km3_op_finish(op, NULL, 0, NULL, 0, NULL, &fin, &fin_len);
     if (rc != 0) {
         if (upd) { secure_zero(upd, upd_len); free(upd); }
@@ -1234,6 +2156,28 @@ int dijun_crypto_hw_seal_blob(const uint8_t *aad, uint32_t aad_len,
     return rc;
 }
 
+int dijun_crypto_hw_seal_blob_nonblock(const uint8_t *aad, uint32_t aad_len,
+                                       const uint8_t *plain, uint32_t plain_len,
+                                       uint8_t nonce12[12],
+                                       uint8_t *out_ct, uint32_t out_cap, uint32_t *out_ct_len)
+{
+    if (pthread_mutex_trylock(&g_km_mu) != 0) {
+        return -EBUSY;
+    }
+    if (!g_crypto_ready) {
+        pthread_mutex_unlock(&g_km_mu);
+        return HKS_ERROR_BAD_STATE;
+    }
+    if (!km3_is_online()) {
+        g_hw_keymint_online = false;
+        pthread_mutex_unlock(&g_km_mu);
+        return HKS_ERROR_HARDWARE_FAILURE;
+    }
+    int rc = hw_seal_gcm_locked(aad, aad_len, plain, plain_len, nonce12, out_ct, out_cap, out_ct_len);
+    pthread_mutex_unlock(&g_km_mu);
+    return rc;
+}
+
 int dijun_crypto_hw_unseal_blob(const uint8_t *aad, uint32_t aad_len,
                                 const uint8_t nonce12[12],
                                 const uint8_t *ct, uint32_t ct_len,
@@ -1245,10 +2189,48 @@ int dijun_crypto_hw_unseal_blob(const uint8_t *aad, uint32_t aad_len,
     return rc;
 }
 
+int dijun_crypto_hw_unseal_blob_nonblock(const uint8_t *aad, uint32_t aad_len,
+                                         const uint8_t nonce12[12],
+                                         const uint8_t *ct, uint32_t ct_len,
+                                         uint8_t *out_plain, uint32_t out_cap, uint32_t *out_plain_len)
+{
+    if (pthread_mutex_trylock(&g_km_mu) != 0) {
+        return -EBUSY;
+    }
+    if (!g_crypto_ready) {
+        pthread_mutex_unlock(&g_km_mu);
+        return HKS_ERROR_BAD_STATE;
+    }
+    if (!km3_is_online()) {
+        g_hw_keymint_online = false;
+        pthread_mutex_unlock(&g_km_mu);
+        return HKS_ERROR_HARDWARE_FAILURE;
+    }
+    int rc = hw_unseal_gcm_locked(aad, aad_len, nonce12, ct, ct_len, out_plain, out_cap, out_plain_len);
+    pthread_mutex_unlock(&g_km_mu);
+    return rc;
+}
+
 int dijun_crypto_legacy_seal_mac(const uint8_t *msg, size_t msg_len, uint8_t out_mac[32])
 {
     if (!msg || !out_mac) return -EINVAL;
     pthread_mutex_lock(&g_km_mu);
+    if (!g_crypto_ready || !g_has_legacy_kek) {
+        pthread_mutex_unlock(&g_km_mu);
+        return -ENOENT;
+    }
+    int rc = dijun_crypto_hmac_sha256(g_legacy_auth_token_key, sizeof(g_legacy_auth_token_key),
+                                      msg, msg_len, out_mac);
+    pthread_mutex_unlock(&g_km_mu);
+    return rc;
+}
+
+int dijun_crypto_legacy_seal_mac_nonblock(const uint8_t *msg, size_t msg_len, uint8_t out_mac[32])
+{
+    if (!msg || !out_mac) return -EINVAL;
+    if (pthread_mutex_trylock(&g_km_mu) != 0) {
+        return -EBUSY;
+    }
     if (!g_crypto_ready || !g_has_legacy_kek) {
         pthread_mutex_unlock(&g_km_mu);
         return -ENOENT;
@@ -1274,12 +2256,14 @@ struct parsed_params {
     uint32_t iter;
     uint32_t derive_size;
     uint32_t import_type;
+    uint32_t attestation_mode;
     uint32_t ae_tag_len;
     uint32_t payload_len;
     uint32_t user_auth_type;
     uint32_t user_id;
     int32_t  specific_user_id;
     uint32_t storage_level;
+    uint32_t storage_flag;
     uint32_t access_token_id;
     uint32_t process_uid;
     uint32_t calling_pkg_type;
@@ -1291,12 +2275,16 @@ struct parsed_params {
     bool     has_key_size;
     bool     has_purpose;
     bool     has_padding;
+    bool     has_import_type;
+    bool     has_attestation_mode;
+    bool     has_app_id;
     bool     has_payload_len;
     bool     has_ae_tag_len;
     bool     has_user_auth_type;
     bool     has_user_id;
     bool     has_specific_user_id;
     bool     has_storage_level;
+    bool     has_storage_flag;
     bool     has_access_token_id;
     bool     has_process_uid;
     bool     has_is_key_alias;
@@ -1313,6 +2301,7 @@ struct parsed_params {
     const uint8_t *challenge;    uint32_t challenge_len;
     const uint8_t *app_id;       uint32_t app_id_len;
     const uint8_t *process_name; uint32_t process_name_len;
+    const uint8_t *access_group; uint32_t access_group_len;
     const uint8_t *key_alias;    uint32_t key_alias_len;
     const uint8_t *mthw_blob;    uint32_t mthw_blob_len;
 };
@@ -1348,6 +2337,7 @@ static int parse_hks_paramset(const uint8_t *raw, uint32_t raw_len, struct parse
     out->param_count = ps_cnt;
 
     uint32_t running_off = (uint32_t)tail_off;
+    bool saw_auth_atl = false;
     for (uint32_t i = 0; i < ps_cnt; ++i) {
         struct HksParam p;
         memcpy(&p, raw + 8u + i * sizeof(struct HksParam), sizeof(p));
@@ -1362,7 +2352,8 @@ static int parse_hks_paramset(const uint8_t *raw, uint32_t raw_len, struct parse
             case HKS_TAG_BLOCK_MODE:         out->block_mode = p.uint32Param; break;
             case HKS_TAG_ITERATION:          out->iter = p.uint32Param; break;
             case HKS_TAG_DERIVE_KEY_SIZE:    out->derive_size = p.uint32Param; break;
-            case HKS_TAG_IMPORT_KEY_TYPE:    out->import_type = p.uint32Param; break;
+            case HKS_TAG_IMPORT_KEY_TYPE:    out->import_type = p.uint32Param; out->has_import_type = true; break;
+            case HKS_TAG_ATTESTATION_MODE:   out->attestation_mode = p.uint32Param; out->has_attestation_mode = true; break;
             case HKS_TAG_AE_TAG_LEN:
                 out->ae_tag_len = normalize_gcm_tag_bytes(p.uint32Param);
                 out->has_ae_tag_len = true;
@@ -1372,10 +2363,12 @@ static int parse_hks_paramset(const uint8_t *raw, uint32_t raw_len, struct parse
             case HKS_TAG_USER_ID:            out->user_id = p.uint32Param; out->has_user_id = true; break;
             case HKS_TAG_SPECIFIC_USER_ID:   out->specific_user_id = p.int32Param; out->has_specific_user_id = true; break;
             case HKS_TAG_AUTH_STORAGE_LEVEL: out->storage_level = p.uint32Param; out->has_storage_level = true; break;
+            case HKS_TAG_KEY_STORAGE_FLAG:   out->storage_flag = p.uint32Param; out->has_storage_flag = true; break;
             case HKS_TAG_ACCESS_TOKEN_ID:    out->access_token_id = p.uint32Param; out->has_access_token_id = true; break;
             case HKS_TAG_CALLING_PKG_TYPE:   out->calling_pkg_type = p.uint32Param; break;
             case HKS_TAG_ACCESS_TIME:        out->access_time = p.uint32Param; break;
             case HKS_TAG_USES_TIME:          out->uses_time = p.uint32Param; break;
+            case HKS_TAG_USER_AUTH_TYPE_ATL: saw_auth_atl = true; break;
             default: break;
             }
         } else if (tag_type == HKS_TAG_TYPE_ULONG) {
@@ -1417,23 +2410,16 @@ static int parse_hks_paramset(const uint8_t *raw, uint32_t raw_len, struct parse
             case HKS_TAG_ATTESTATION_CHALLENGE:
                 out->challenge = bptr; out->challenge_len = bsz; break;
             case HKS_TAG_ATTESTATION_APPLICATION_ID:
-                out->app_id = bptr; out->app_id_len = bsz; break;
+                out->app_id = bptr; out->app_id_len = bsz; out->has_app_id = true; break;
             case HKS_TAG_PROCESS_NAME:
                 out->process_name = bptr; out->process_name_len = bsz;
-                /* .115 HksGetProcessInfoForIPC: native SA processName is 4-byte LE uint32 uid (e.g. 05 0d 00 00 = 3333) */
-                if (bsz == 4u) {
-                    uint32_t raw_uid = 0u;
-                    memcpy(&raw_uid, bptr, 4u);
-                    if (bptr[0] >= '0' && bptr[0] <= '9' && bptr[1] >= '0' && bptr[1] <= '9' &&
-                        bptr[2] >= '0' && bptr[2] <= '9' && bptr[3] >= '0' && bptr[3] <= '9') {
-                        out->process_uid = (uint32_t)((bptr[0] - '0') * 1000u + (bptr[1] - '0') * 100u +
-                                                      (bptr[2] - '0') * 10u + (bptr[3] - '0'));
-                    } else {
-                        out->process_uid = raw_uid;
-                    }
+                /* .115 HksGetProcessInfoForIPC: native SA / app processName is 4-byte LE uint32 uid or ASCII decimal uid */
+                if (parse_process_name_uid(bptr, bsz, &out->process_uid)) {
                     out->has_process_uid = true;
                 }
                 break;
+            case DIJUN_HKS_TAG_KEY_ACCESS_GROUP:
+                out->access_group = bptr; out->access_group_len = bsz; break;
             case HKS_TAG_KEY_ALIAS:
                 out->key_alias = bptr; out->key_alias_len = bsz; break;
             case HKS_TAG_KEY:
@@ -1444,6 +2430,14 @@ static int parse_hks_paramset(const uint8_t *raw, uint32_t raw_len, struct parse
     }
     if (running_off > ps_size || (ps_size - running_off) >= 4u) {
         return HKS_ERROR_INVALID_ARGUMENT;
+    }
+    if (saw_auth_atl && !out->has_user_auth_type) {
+        /* storage_daemon v1.2 Branch-1 sends HKS_TAG_USER_AUTH_TYPE_ATL (0x2000272f)
+         * without HKS_TAG_USER_AUTH_TYPE (0x20000130); gate across FP|FACE|PIN (7). */
+        out->user_auth_type = HKS_USER_AUTH_TYPE_FINGERPRINT |
+                              HKS_USER_AUTH_TYPE_FACE |
+                              HKS_USER_AUTH_TYPE_PIN;
+        out->has_user_auth_type = true;
     }
     return HKS_SUCCESS;
 }
@@ -1461,8 +2455,123 @@ static int format_ext_key_path(const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN], cha
     return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
 }
 
-static int format_alias_refs_path(uint32_t peer_uid, const uint8_t *alias, uint32_t alias_len,
-                                  char *out, size_t out_cap)
+struct dijun_alias_scope {
+    const uint8_t *process_name;
+    uint32_t       process_name_len;
+    const uint8_t *access_group;
+    uint32_t       access_group_len;
+    uint32_t       user_id;
+    int32_t        specific_user_id;
+    uint32_t       storage_level;
+    bool           has_process_name;
+    bool           has_access_group;
+    bool           has_user_id;
+    bool           has_specific_user_id;
+    bool           has_storage_level;
+    bool           skip_alias_record;
+};
+
+static void build_alias_scope(const struct parsed_params *pp, struct dijun_alias_scope *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!pp) return;
+    if (pp->process_name && pp->process_name_len > 0u) {
+        out->process_name = pp->process_name;
+        out->process_name_len = pp->process_name_len;
+        out->has_process_name = true;
+    }
+    if (pp->access_group && pp->access_group_len > 0u) {
+        out->access_group = pp->access_group;
+        out->access_group_len = pp->access_group_len;
+        out->has_access_group = true;
+    }
+    if (pp->has_user_id) {
+        out->user_id = pp->user_id;
+        out->has_user_id = true;
+    }
+    if (pp->has_specific_user_id) {
+        out->specific_user_id = pp->specific_user_id;
+        out->has_specific_user_id = true;
+    }
+    if (pp->has_storage_level) {
+        out->storage_level = pp->storage_level;
+        out->has_storage_level = true;
+    }
+    if ((pp->has_storage_flag &&
+         pp->storage_flag != DIJUN_HKS_STORAGE_PERSIST &&
+         pp->storage_flag != DIJUN_HKS_STORAGE_HUKS) ||
+        (pp->has_is_key_alias && !pp->is_key_alias)) {
+        out->skip_alias_record = true;
+    }
+}
+
+static int format_alias_refs_path_v2(uint32_t peer_uid,
+                                     const struct dijun_alias_scope *scope,
+                                     const uint8_t *alias, uint32_t alias_len,
+                                     char *out, size_t out_cap)
+{
+    if (g_keys_dir[0] == '\0' || !alias || alias_len == 0u || !g_crypto_ready) return -1;
+    OSSL_MD_CTX *ctx = g_ossl.EVP_MD_CTX_new();
+    if (!ctx) return -1;
+
+    static const uint8_t kDomain[8] = { 'D', 'J', 'A', 'R', 'v', '2', 0, 0 };
+    uint32_t flags = 0u;
+    uint32_t pname_len = 0u;
+    uint32_t ag_len = 0u;
+    uint32_t uid_tag = 0u;
+    int32_t  suid_tag = 0;
+    uint32_t slevel_tag = 0u;
+    if (scope) {
+        if (scope->has_process_name && scope->process_name && scope->process_name_len > 0u) {
+            flags |= 1u << 0;
+            pname_len = scope->process_name_len;
+        }
+        if (scope->has_user_id) {
+            flags |= 1u << 1;
+            uid_tag = scope->user_id;
+        }
+        if (scope->has_specific_user_id) {
+            flags |= 1u << 2;
+            suid_tag = scope->specific_user_id;
+        }
+        if (scope->has_storage_level) {
+            flags |= 1u << 3;
+            slevel_tag = scope->storage_level;
+        }
+        if (scope->has_access_group && scope->access_group && scope->access_group_len > 0u) {
+            flags |= 1u << 4;
+            ag_len = scope->access_group_len;
+        }
+    }
+
+    uint8_t digest[32];
+    unsigned int dlen = 0u;
+    bool ok = (g_ossl.EVP_DigestInit_ex(ctx, g_ossl.EVP_sha256(), NULL) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, kDomain, sizeof(kDomain)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &peer_uid, sizeof(peer_uid)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &flags, sizeof(flags)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &uid_tag, sizeof(uid_tag)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &suid_tag, sizeof(suid_tag)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &slevel_tag, sizeof(slevel_tag)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &pname_len, sizeof(pname_len)) == 1) &&
+              (pname_len == 0u || g_ossl.EVP_DigestUpdate(ctx, scope->process_name, pname_len) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &ag_len, sizeof(ag_len)) == 1) &&
+              (ag_len == 0u || g_ossl.EVP_DigestUpdate(ctx, scope->access_group, ag_len) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, &alias_len, sizeof(alias_len)) == 1) &&
+              (g_ossl.EVP_DigestUpdate(ctx, alias, alias_len) == 1) &&
+              (g_ossl.EVP_DigestFinal_ex(ctx, digest, &dlen) == 1) &&
+              (dlen == 32u);
+    g_ossl.EVP_MD_CTX_free(ctx);
+    if (!ok) return -1;
+
+    char hex[65];
+    sec_bytes_to_hex(digest, 32u, hex);
+    int n = snprintf(out, out_cap, "%s/alias_%s.ref", g_keys_dir, hex);
+    return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+}
+
+static int format_alias_refs_path_legacy_v1(uint32_t peer_uid, const uint8_t *alias, uint32_t alias_len,
+                                            char *out, size_t out_cap)
 {
     if (g_keys_dir[0] == '\0' || !alias || alias_len == 0u) return -1;
     uint8_t digest[32];
@@ -1481,6 +2590,13 @@ static int format_alias_refs_path(uint32_t peer_uid, const uint8_t *alias, uint3
 static void zero_and_unlink(const char *path)
 {
     if (!path) return;
+    size_t plen = strlen(path);
+    if (plen > 5u && strcmp(path + plen - 5u, ".mthw") == 0 && plen < 440u) {
+        char auth_path[448];
+        memcpy(auth_path, path, plen - 5u);
+        memcpy(auth_path + (plen - 5u), ".auth", 6u);
+        zero_and_unlink(auth_path);
+    }
     int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
         struct stat st;
@@ -1505,7 +2621,7 @@ static int read_ext_mthw_file_locked(const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN
                                      struct dijun_ext_mthw_hdr *out_hdr,
                                      uint8_t **out_buf, size_t *out_sz)
 {
-    char path[384];
+    char path[448];
     if (format_ext_key_path(key_ref, path, sizeof(path)) != 0) return HKS_ERROR_STORAGE_FAILURE;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return HKS_ERROR_NOT_EXIST;
@@ -1555,7 +2671,7 @@ static int write_ext_mthw_file_locked(const struct dijun_ext_mthw_hdr *hdr,
                                       const uint8_t *pub_spki, uint32_t pub_len,
                                       const uint8_t *certs_blob, uint32_t certs_blob_len)
 {
-    char path[384];
+    char path[448];
     if (format_ext_key_path(hdr->key_ref, path, sizeof(path)) != 0) return HKS_ERROR_STORAGE_FAILURE;
     size_t total = sizeof(*hdr) + (size_t)payload_len + (size_t)pub_len + (size_t)certs_blob_len;
     uint8_t *buf = (uint8_t *)malloc(total);
@@ -1578,37 +2694,41 @@ static void delete_external_key_ref_locked(const uint8_t key_ref[DIJUN_EXT_KEY_R
     size_t fsize = 0;
     if (read_ext_mthw_file_locked(key_ref, &hdr, &buf, &fsize) == HKS_SUCCESS) {
         if (hdr.key_kind == DIJUN_MTHW_KIND_DIRECT_KM3 && hdr.payload_len > 0u && km3_is_online()) {
+            km_inflight_set_stage(DIJUN_KM_STAGE_DELETE_KEY);
             (void)km3_delete_key(buf + sizeof(hdr), hdr.payload_len);
         }
         secure_zero(buf, fsize);
         free(buf);
     }
-    char path[384];
+    char path[448];
     if (format_ext_key_path(key_ref, path, sizeof(path)) == 0) {
         zero_and_unlink(path);
     }
 }
 
-static void record_alias_ref_locked(uint32_t peer_uid, const uint8_t *alias, uint32_t alias_len,
+struct dijun_alias_ref_file {
+    uint32_t magic;
+    uint32_t count;
+    uint8_t  refs[DIJUN_ALIAS_REF_MAX][DIJUN_EXT_KEY_REF_LEN];
+};
+
+static void record_alias_ref_locked(uint32_t peer_uid,
+                                    const struct dijun_alias_scope *scope,
+                                    const uint8_t *alias, uint32_t alias_len,
                                     const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN])
 {
-    char rpath[384];
-    if (format_alias_refs_path(peer_uid, alias, alias_len, rpath, sizeof(rpath)) != 0) return;
+    if (scope && scope->skip_alias_record) return;
+    char rpath[448];
+    if (format_alias_refs_path_v2(peer_uid, scope, alias, alias_len, rpath, sizeof(rpath)) != 0) return;
 
-    struct {
-        uint32_t magic;
-        uint32_t count;
-        uint8_t  refs[16][DIJUN_EXT_KEY_REF_LEN];
-    } rec;
+    struct dijun_alias_ref_file rec;
     memset(&rec, 0, sizeof(rec));
     rec.magic = DIJUN_ALIAS_REF_MAGIC;
 
-    int fd = open(rpath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd >= 0) {
-        struct stat rst;
-        ssize_t n = (fstat(fd, &rst) == 0 && S_ISREG(rst.st_mode)) ? read(fd, &rec, sizeof(rec)) : -1;
-        close(fd);
-        if (n < 8 || rec.magic != DIJUN_ALIAS_REF_MAGIC || rec.count > 16u) {
+    size_t rbytes = 0u;
+    if (read_file_bounded(rpath, (uint8_t *)&rec, sizeof(rec), &rbytes) == 0) {
+        if (rbytes < 8u || rec.magic != DIJUN_ALIAS_REF_MAGIC || rec.count > DIJUN_ALIAS_REF_MAX ||
+            rbytes != 8u + (size_t)rec.count * DIJUN_EXT_KEY_REF_LEN) {
             memset(&rec, 0, sizeof(rec));
             rec.magic = DIJUN_ALIAS_REF_MAGIC;
         }
@@ -1617,38 +2737,57 @@ static void record_alias_ref_locked(uint32_t peer_uid, const uint8_t *alias, uin
     for (uint32_t i = 0; i < rec.count; ++i) {
         if (memcmp(rec.refs[i], key_ref, DIJUN_EXT_KEY_REF_LEN) == 0) return;
     }
-    if (rec.count == 16u) {
-        delete_external_key_ref_locked(rec.refs[0]);
-        memmove(rec.refs[0], rec.refs[1], 15u * DIJUN_EXT_KEY_REF_LEN);
-        rec.count = 15u;
+    if (rec.count == DIJUN_ALIAS_REF_MAX) {
+        /* NEVER silently unlink external .mthw files on GenerateKey/ImportKey/UpgradeKey:
+         * libhuks_service.z.so (uid=3510) performs HksServiceRenameKeyAlias,
+         * HksServiceChangeStorageLevel, bakdata fallback, and KEY_OVERRIDE checks
+         * purely in its POSIX store without notifying IHuks, so older key_refs
+         * previously recorded under this alias may still be live under another alias
+         * or storage level. Keep only the bounded newest index for explicit DELETE_KEY. */
+        memmove(rec.refs[0], rec.refs[1], (DIJUN_ALIAS_REF_MAX - 1u) * DIJUN_EXT_KEY_REF_LEN);
+        rec.count = DIJUN_ALIAS_REF_MAX - 1u;
     }
     memcpy(rec.refs[rec.count], key_ref, DIJUN_EXT_KEY_REF_LEN);
     rec.count++;
     (void)write_file_atomic_0600(rpath, (const uint8_t *)&rec, 8u + (size_t)rec.count * DIJUN_EXT_KEY_REF_LEN);
 }
 
-static void delete_alias_refs_locked(uint32_t peer_uid, const uint8_t *alias, uint32_t alias_len)
+static void delete_alias_refs_file_locked(const char *rpath)
 {
-    char rpath[384];
-    if (format_alias_refs_path(peer_uid, alias, alias_len, rpath, sizeof(rpath)) != 0) return;
-    struct {
-        uint32_t magic;
-        uint32_t count;
-        uint8_t  refs[16][DIJUN_EXT_KEY_REF_LEN];
-    } rec;
+    if (!rpath || !rpath[0]) return;
+    struct dijun_alias_ref_file rec;
     memset(&rec, 0, sizeof(rec));
-    int fd = open(rpath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd >= 0) {
-        struct stat rst;
-        ssize_t n = (fstat(fd, &rst) == 0 && S_ISREG(rst.st_mode)) ? read(fd, &rec, sizeof(rec)) : -1;
-        close(fd);
-        if (n >= 8 && rec.magic == DIJUN_ALIAS_REF_MAGIC && rec.count <= 16u) {
+    size_t rbytes = 0u;
+    if (read_file_bounded(rpath, (uint8_t *)&rec, sizeof(rec), &rbytes) == 0) {
+        if (rbytes >= 8u && rec.magic == DIJUN_ALIAS_REF_MAGIC && rec.count <= DIJUN_ALIAS_REF_MAX &&
+            rbytes == 8u + (size_t)rec.count * DIJUN_EXT_KEY_REF_LEN) {
             for (uint32_t i = 0; i < rec.count; ++i) {
                 delete_external_key_ref_locked(rec.refs[i]);
             }
         }
     }
     zero_and_unlink(rpath);
+}
+
+static void delete_alias_refs_locked(uint32_t peer_uid,
+                                     const struct dijun_alias_scope *scope,
+                                     const uint8_t *alias, uint32_t alias_len)
+{
+    char rpath[448];
+    if (format_alias_refs_path_v2(peer_uid, scope, alias, alias_len, rpath, sizeof(rpath)) == 0) {
+        delete_alias_refs_file_locked(rpath);
+    }
+    /* Backward-compatible cleanup for pre-v2 unscoped direct callers (NEVER uid=3510,
+     * where a legacy v1 file could have mixed multiple apps' keys under one shared alias). */
+    bool is_unscoped = (!scope || (!scope->has_process_name && !scope->has_access_group &&
+                                   !scope->has_user_id && !scope->has_specific_user_id &&
+                                   !scope->has_storage_level));
+    if (peer_uid != DIJUN_UID_HUKS_SERVICE && is_unscoped) {
+        char legacy_path[448];
+        if (format_alias_refs_path_legacy_v1(peer_uid, alias, alias_len, legacy_path, sizeof(legacy_path)) == 0) {
+            delete_alias_refs_file_locked(legacy_path);
+        }
+    }
 }
 
 static void ext_hdr_aad(const struct dijun_ext_mthw_hdr *h, uint8_t out_aad[48])
@@ -1663,6 +2802,9 @@ static void ext_hdr_aad(const struct dijun_ext_mthw_hdr *h, uint8_t out_aad[48])
     memcpy(out_aad + 36, &h->block_mode, 4);
     memcpy(out_aad + 40, &h->owner_uid, 4);
     memcpy(out_aad + 44, &h->key_kind, 2);
+    /* Bind auth-gate mask into unused trailing 2 bytes (0x0000 for legacy non-auth keys) */
+    uint16_t ua_bits = (uint16_t)((h->has_chal >> 16) & 0xFFFFu);
+    memcpy(out_aad + 46, &ua_bits, 2);
 }
 
 static int seal_keyblob_hw_locked(uint32_t peer_uid,
@@ -1679,12 +2821,19 @@ static int seal_keyblob_hw_locked(uint32_t peer_uid,
                                   uint32_t cert_cnt,
                                   const uint8_t *certs_blob, uint32_t certs_blob_len,
                                   const uint8_t *chal_sha256, bool has_chal,
+                                  const struct dijun_alias_scope *alias_scope,
                                   const uint8_t *alias, uint32_t alias_len,
-                                  uint8_t *out, uint32_t out_cap, uint32_t *out_len)
+                                  uint8_t *out, uint32_t out_cap, uint32_t *out_len,
+                                  uint8_t out_ext_ref_opt[DIJUN_EXT_KEY_REF_LEN])
 {
     int hrc = ensure_hw_ready_locked();
     if (hrc != HKS_SUCCESS) return hrc;
-    if (out_cap < DIJUN_OUTER_MTHW_FIXED_LEN) return HKS_ERROR_BUFFER_TOO_SMALL;
+    const uint32_t hdr_bytes = (uint32_t)sizeof(struct dijun_mthw_hdr);
+    const uint32_t mthw_len  = hdr_bytes + DIJUN_EXT_KEY_REF_LEN;
+    const uint32_t param_cnt = 10u;
+    const uint32_t hdr_ps    = 8u + param_cnt * (uint32_t)sizeof(struct HksParam);
+    const uint32_t total     = hdr_ps + mthw_len;
+    if (out_cap < DIJUN_OUTER_MTHW_FIXED_LEN || total > out_cap) return HKS_ERROR_BUFFER_TOO_SMALL;
     if (g_keys_dir[0] == '\0') return HKS_ERROR_STORAGE_FAILURE;
 
     uint8_t ext_ref[DIJUN_EXT_KEY_REF_LEN];
@@ -1740,18 +2889,7 @@ static int seal_keyblob_hw_locked(uint32_t peer_uid,
     if (frc != HKS_SUCCESS) return frc;
 
     if (alias && alias_len > 0u) {
-        record_alias_ref_locked(peer_uid, alias, alias_len, ext_ref);
-    }
-
-    const uint32_t hdr_bytes = (uint32_t)sizeof(struct dijun_mthw_hdr);
-    const uint32_t mthw_len  = hdr_bytes + DIJUN_EXT_KEY_REF_LEN;
-    const uint32_t param_cnt = 10u;
-    const uint32_t hdr_ps    = 8u + param_cnt * (uint32_t)sizeof(struct HksParam);
-
-    uint32_t total = hdr_ps + mthw_len;
-    if (total > out_cap) {
-        delete_external_key_ref_locked(ext_ref);
-        return HKS_ERROR_BUFFER_TOO_SMALL;
+        record_alias_ref_locked(peer_uid, alias_scope, alias, alias_len, ext_ref);
     }
 
     struct HksParamSet outer;
@@ -1799,6 +2937,9 @@ static int seal_keyblob_hw_locked(uint32_t peer_uid,
     memcpy(out + hdr_ps, &hdr, hdr_bytes);
     memcpy(out + hdr_ps + hdr_bytes, ext_ref, DIJUN_EXT_KEY_REF_LEN);
     *out_len = total;
+    if (out_ext_ref_opt) {
+        memcpy(out_ext_ref_opt, ext_ref, DIJUN_EXT_KEY_REF_LEN);
+    }
     secure_zero(ext_ref, sizeof(ext_ref));
     return HKS_SUCCESS;
 }
@@ -1894,7 +3035,7 @@ static int unseal_legacy_mtkb_locked(uint32_t peer_uid,
         memcpy(key_ref, tmp_plain, DIJUN_EXT_KEY_REF_LEN);
         secure_zero(tmp_plain, DIJUN_EXT_KEY_REF_LEN);
 
-        char epath[384];
+        char epath[448];
         if (format_legacy_ext_mtkb_path(key_ref, epath, sizeof(epath)) != 0) {
             secure_zero(key_ref, sizeof(key_ref));
             if (out_stage) *out_stage = "legacy_ext_path";
@@ -2133,7 +3274,7 @@ static int unseal_keyblob_hw_locked(uint32_t peer_uid,
         if (out_stage) *out_stage = "ext_meta_mismatch";
         return HKS_ERROR_NOT_EXIST;
     }
-    if (fhdr.pub_len > pub_cap) {
+    if (out_pub && out_pub_len && fhdr.pub_len > pub_cap) {
         secure_zero(fbuf, fsize);
         free(fbuf);
         return HKS_ERROR_BUFFER_TOO_SMALL;
@@ -2195,10 +3336,8 @@ static int unseal_keyblob_hw_locked(uint32_t peer_uid,
     if (out_fhdr) *out_fhdr = fhdr;
     if (out_ext_ref) memcpy(out_ext_ref, key_ref, DIJUN_EXT_KEY_REF_LEN);
     {
-        uint32_t disk_ua = (fhdr.has_chal >> 16) & 0xFFFFu;
-        if (disk_ua != 0u) {
-            memcpy(hdr.reserved, &disk_ua, sizeof(disk_ua));
-        }
+        uint16_t disk_ua = (uint16_t)((fhdr.has_chal >> 16) & 0xFFFFu);
+        memcpy(hdr.reserved, &disk_ua, sizeof(disk_ua));
     }
     *out_hdr = hdr;
     secure_zero(fbuf, fsize);
@@ -2286,9 +3425,758 @@ static int compute_hkdf(uint32_t digest,
     return HKS_SUCCESS;
 }
 
-static int verify_key_user_auth_token_locked(const struct dijun_mthw_hdr *mhdr,
-                                             const uint8_t *tok_raw,
-                                             uint32_t tok_len)
+/* ============================================================================
+ * 140-Byte "DJTK" UserAuth AuthToken Verification (True HMAC-SHA256 + TTL +
+ * Challenge/SecureUid/EnrolledId Binding + Constant-Time Compare + Replay Guard)
+ * ============================================================================ */
+
+#define DIJUN_DJTK_DEFAULT_TTL_MS       (300ULL * 1000ULL)          /* 5 min bounded default */
+#define DIJUN_DJTK_MAX_TTL_MS           (24ULL * 3600ULL * 1000ULL) /* 24 h ceiling matching user_auth */
+#define DIJUN_DJTK_REPLAY_RING_SIZE     256u
+#define DIJUN_KEY_AUTH_BIND_MAGIC             0x42414A44u /* "DJAB" */
+#define DIJUN_KEY_AUTH_BIND_VERSION           3u
+#define DIJUN_KEY_AUTH_MAX_ENROLLED           8u
+
+#define DIJUN_MTHW_AUTH_FLAG_HAS_BINDING      (1u << 0)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_TIMEOUT      (1u << 1)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_ACCESS       (1u << 2)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_SECURE_UID   (1u << 3)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_ENROLLED     (1u << 4)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE    (1u << 5)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_POS     (1u << 6)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE (1u << 7)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_ATL          (1u << 8)
+#define DIJUN_MTHW_AUTH_FLAG_HAS_USER_ID      (1u << 9)
+
+struct djtk_auth_param_meta {
+    bool     has_user_auth_type;
+    uint32_t user_auth_type;
+    bool     has_auth_atl;
+    uint32_t user_auth_type_atl; /* 1..4 -> ATL1..ATL4 (10000..40000) */
+    bool     has_invalid_atl;
+    bool     has_atl_dup;
+    bool     has_no_auth_tag;
+    bool     no_auth_required;
+    bool     has_challenge_type;
+    uint32_t challenge_type;
+    bool     has_challenge_pos;
+    uint32_t challenge_pos;
+    bool     has_auth_timeout;
+    uint32_t auth_timeout_s;
+    bool     seen_zero_timeout;
+    bool     has_timeout_dup;
+    bool     has_access_type;
+    uint32_t auth_access_type;
+    bool     has_auth_purpose;
+    uint32_t key_auth_purpose;
+    bool     has_specific_user_id;
+    int32_t  specific_user_id;
+    bool     has_front_user_id;
+    int32_t  front_user_id;
+    bool     has_secure_uid;
+    uint64_t secure_uid;
+    bool     has_enrolled_tag;
+    bool     has_dup_conflict;
+    uint32_t enrolled_cnt;
+    uint32_t enrolled_auth_types[DIJUN_KEY_AUTH_MAX_ENROLLED]; /* HksUserAuthType: 1=FP, 2=FACE, 4=PIN */
+    uint64_t enrolled_ids[DIJUN_KEY_AUTH_MAX_ENROLLED];
+};
+
+struct dijun_key_auth_binding_plain {
+    uint32_t magic;
+    uint32_t version;
+    uint8_t  key_ref[DIJUN_EXT_KEY_REF_LEN];
+    uint32_t owner_uid;
+    uint32_t user_auth_type;
+    uint32_t flags;
+    uint32_t challenge_type;
+    uint32_t auth_timeout_s;
+    uint32_t auth_access_type;
+    uint64_t secure_uid;
+    uint32_t enrolled_cnt;
+    uint32_t challenge_pos;
+    uint32_t key_purpose;
+    uint32_t key_auth_purpose;
+    uint32_t enrolled_auth_types[DIJUN_KEY_AUTH_MAX_ENROLLED];
+    uint64_t enrolled_ids[DIJUN_KEY_AUTH_MAX_ENROLLED];
+    uint32_t user_auth_type_atl;
+    int32_t  bound_user_id;
+} __attribute__((packed));
+
+struct dijun_key_auth_file_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint8_t  key_ref[DIJUN_EXT_KEY_REF_LEN];
+    uint32_t owner_uid;
+    uint32_t user_auth_type;
+    uint8_t  nonce[12];
+    uint32_t ct_len;
+} __attribute__((packed));
+
+static char              g_djtk_hmac_path[384] = DIJUN_DJTK_DEFAULT_HMAC_KEY_PATH;
+static bool              g_djtk_hmac_path_override = false;
+static uint8_t           g_djtk_hmac_key[DIJUN_DJTK_HMAC_KEY_SIZE];
+static bool              g_djtk_hmac_loaded = false;
+static dev_t             g_djtk_hmac_dev = 0;
+static ino_t             g_djtk_hmac_ino = 0;
+static struct timespec   g_djtk_hmac_mtim = { 0, 0 };
+static dijun_clock_ms_fn g_djtk_clock_fn = NULL;
+
+static uint8_t           g_djtk_replay_ring[DIJUN_DJTK_REPLAY_RING_SIZE][32];
+static uint32_t          g_djtk_replay_head = 0u;
+static uint32_t          g_djtk_replay_count = 0u;
+
+static void djtk_state_cleanup_locked(void)
+{
+    secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+    g_djtk_hmac_loaded = false;
+    g_djtk_hmac_dev = 0;
+    g_djtk_hmac_ino = 0;
+    g_djtk_hmac_mtim.tv_sec = 0;
+    g_djtk_hmac_mtim.tv_nsec = 0;
+    secure_zero(g_djtk_replay_ring, sizeof(g_djtk_replay_ring));
+    g_djtk_replay_head = 0u;
+    g_djtk_replay_count = 0u;
+}
+
+void dijun_crypto_set_userauth_hmac_key_path(const char *path)
+{
+    pthread_mutex_lock(&g_km_mu);
+    if (path && path[0] != '\0' && strlen(path) < sizeof(g_djtk_hmac_path)) {
+        snprintf(g_djtk_hmac_path, sizeof(g_djtk_hmac_path), "%s", path);
+        g_djtk_hmac_path_override = true;
+    } else {
+        snprintf(g_djtk_hmac_path, sizeof(g_djtk_hmac_path), "%s", DIJUN_DJTK_DEFAULT_HMAC_KEY_PATH);
+        g_djtk_hmac_path_override = false;
+    }
+    djtk_state_cleanup_locked();
+    pthread_mutex_unlock(&g_km_mu);
+}
+
+void dijun_crypto_set_clock_ms_fn(dijun_clock_ms_fn fn)
+{
+    pthread_mutex_lock(&g_km_mu);
+    g_djtk_clock_fn = fn;
+    pthread_mutex_unlock(&g_km_mu);
+}
+
+static bool ct_memeq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    if (!a || !b) return false;
+    volatile uint8_t diff = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    }
+    return diff == 0u;
+}
+
+static uint64_t djtk_monotonic_ms_locked(void)
+{
+    if (g_djtk_clock_fn != NULL) {
+        return g_djtk_clock_fn();
+    }
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0ULL;
+}
+
+static uint32_t djtk_read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) |
+           ((uint32_t)p[3] << 24u);
+}
+
+static uint64_t djtk_read_le64(const uint8_t *p)
+{
+    uint64_t v = 0ULL;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        v |= ((uint64_t)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+static int parse_hks_auth_meta(const uint8_t *raw, uint32_t raw_len,
+                               struct djtk_auth_param_meta *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!raw || raw_len == 0u) return HKS_SUCCESS;
+    if (raw_len < 8u) return HKS_ERROR_INVALID_ARGUMENT;
+
+    uint32_t ps_size = 0u, ps_cnt = 0u;
+    memcpy(&ps_size, raw, 4u);
+    memcpy(&ps_cnt, raw + 4u, 4u);
+    if (ps_size < 8u || ps_size > raw_len || ps_cnt > 128u) {
+        return HKS_ERROR_INVALID_ARGUMENT;
+    }
+    uint64_t tail_off = 8ULL + 24ULL * (uint64_t)ps_cnt;
+    if (tail_off > ps_size) return HKS_ERROR_INVALID_ARGUMENT;
+
+    uint32_t running_off = (uint32_t)tail_off;
+    for (uint32_t i = 0u; i < ps_cnt; ++i) {
+        struct HksParam p;
+        memcpy(&p, raw + 8u + i * sizeof(struct HksParam), sizeof(p));
+        uint32_t tag_type = p.tag & (0xFu << 28);
+        if (tag_type == HKS_TAG_TYPE_UINT || tag_type == HKS_TAG_TYPE_INT) {
+            switch (p.tag) {
+            case HKS_TAG_USER_AUTH_TYPE:
+                if (out->has_user_auth_type && out->user_auth_type != p.uint32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->user_auth_type = p.uint32Param;
+                out->has_user_auth_type = true;
+                break;
+            case HKS_TAG_USER_AUTH_TYPE_ATL:
+                if (p.uint32Param < 1u || p.uint32Param > 4u) {
+                    out->has_invalid_atl = true;
+                }
+                if (out->has_auth_atl) {
+                    if (out->user_auth_type_atl != p.uint32Param) {
+                        out->has_atl_dup = true;
+                    }
+                    if (p.uint32Param > out->user_auth_type_atl) {
+                        out->user_auth_type_atl = p.uint32Param;
+                    }
+                } else {
+                    out->user_auth_type_atl = p.uint32Param;
+                    out->has_auth_atl = true;
+                }
+                break;
+            case HKS_TAG_KEY_AUTH_ACCESS_TYPE:
+                if (out->has_access_type && out->auth_access_type != p.uint32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->auth_access_type = p.uint32Param;
+                out->has_access_type = true;
+                break;
+            case HKS_TAG_CHALLENGE_TYPE:
+                if (out->has_challenge_type && out->challenge_type != p.uint32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->challenge_type = p.uint32Param;
+                out->has_challenge_type = true;
+                break;
+            case HKS_TAG_CHALLENGE_POS:
+                if (out->has_challenge_pos && out->challenge_pos != p.uint32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->challenge_pos = p.uint32Param;
+                out->has_challenge_pos = true;
+                break;
+            case HKS_TAG_KEY_AUTH_PURPOSE:
+                if (out->has_auth_purpose && out->key_auth_purpose != p.uint32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->key_auth_purpose = p.uint32Param;
+                out->has_auth_purpose = true;
+                break;
+            case HKS_TAG_AUTH_TIMEOUT:
+                if (p.uint32Param == 0u) {
+                    out->seen_zero_timeout = true;
+                }
+                if (out->has_auth_timeout) {
+                    if (out->auth_timeout_s != p.uint32Param) {
+                        out->has_timeout_dup = true;
+                    }
+                    if (p.uint32Param == 0u ||
+                        (out->auth_timeout_s != 0u && p.uint32Param < out->auth_timeout_s)) {
+                        out->auth_timeout_s = p.uint32Param;
+                    }
+                } else {
+                    out->auth_timeout_s = p.uint32Param;
+                    out->has_auth_timeout = true;
+                }
+                break;
+            case HKS_TAG_SPECIFIC_USER_ID:
+                if (out->has_specific_user_id && out->specific_user_id != p.int32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->specific_user_id = p.int32Param;
+                out->has_specific_user_id = true;
+                break;
+            case HKS_TAG_FRONT_USER_ID:
+                if (out->has_front_user_id && out->front_user_id != p.int32Param) {
+                    out->has_dup_conflict = true;
+                }
+                out->front_user_id = p.int32Param;
+                out->has_front_user_id = true;
+                break;
+            default:
+                break;
+            }
+        } else if (tag_type == HKS_TAG_TYPE_BOOL) {
+            if (p.tag == HKS_TAG_NO_AUTH_REQUIRED) {
+                if (out->has_no_auth_tag && out->no_auth_required != p.boolParam) {
+                    out->has_dup_conflict = true;
+                }
+                out->no_auth_required = p.boolParam;
+                out->has_no_auth_tag = true;
+            }
+        } else if (tag_type == HKS_TAG_TYPE_BYTES) {
+            uint32_t bsz = p.blob.size;
+            if ((uint64_t)running_off + (uint64_t)bsz > ps_size) {
+                return HKS_ERROR_INVALID_ARGUMENT;
+            }
+            const uint8_t *bptr = raw + running_off;
+            running_off += bsz;
+            if (p.tag == HKS_TAG_USER_AUTH_SECURE_UID) {
+                if (bsz != 8u) return HKS_ERROR_INVALID_ARGUMENT;
+                uint64_t su = djtk_read_le64(bptr);
+                if (out->has_secure_uid && out->secure_uid != su) {
+                    out->has_dup_conflict = true;
+                }
+                out->secure_uid = su;
+                out->has_secure_uid = true;
+            } else if (p.tag == HKS_TAG_USER_AUTH_ENROLL_ID_INFO) {
+                if (bsz < 4u) return HKS_ERROR_INVALID_ARGUMENT;
+                uint32_t ecnt = djtk_read_le32(bptr);
+                if (ecnt > DIJUN_KEY_AUTH_MAX_ENROLLED ||
+                    4u + ecnt * 12u != bsz) {
+                    return HKS_ERROR_INVALID_ARGUMENT;
+                }
+                if (out->has_enrolled_tag) {
+                    bool same = (out->enrolled_cnt == ecnt);
+                    for (uint32_t e = 0u; same && e < ecnt; ++e) {
+                        const uint8_t *ep = bptr + 4u + e * 12u;
+                        if (out->enrolled_auth_types[e] != djtk_read_le32(ep) ||
+                            out->enrolled_ids[e] != djtk_read_le64(ep + 4u)) {
+                            same = false;
+                        }
+                    }
+                    if (!same) {
+                        out->has_dup_conflict = true;
+                    }
+                }
+                out->has_enrolled_tag = true;
+                out->enrolled_cnt = ecnt;
+                for (uint32_t e = 0u; e < ecnt; ++e) {
+                    const uint8_t *ep = bptr + 4u + e * 12u;
+                    out->enrolled_auth_types[e] = djtk_read_le32(ep);
+                    out->enrolled_ids[e] = djtk_read_le64(ep + 4u);
+                }
+            }
+        }
+    }
+    return HKS_SUCCESS;
+}
+
+static int format_ext_auth_path(const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN],
+                                char *out, size_t out_cap)
+{
+    if (g_keys_dir[0] == '\0') return -1;
+    char hex[DIJUN_EXT_KEY_REF_LEN * 2u + 1u];
+    sec_bytes_to_hex(key_ref, DIJUN_EXT_KEY_REF_LEN, hex);
+    int n = snprintf(out, out_cap, "%s/%s.auth", g_keys_dir, hex);
+    return (n > 0 && (size_t)n < out_cap) ? 0 : -1;
+}
+
+static void key_auth_binding_aad(const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN],
+                                 uint32_t owner_uid,
+                                 uint32_t user_auth_type,
+                                 uint8_t out_aad[44])
+{
+    uint32_t magic = DIJUN_KEY_AUTH_BIND_MAGIC;
+    memcpy(out_aad, &magic, 4u);
+    memcpy(out_aad + 4u, key_ref, DIJUN_EXT_KEY_REF_LEN);
+    memcpy(out_aad + 36u, &owner_uid, 4u);
+    memcpy(out_aad + 40u, &user_auth_type, 4u);
+}
+
+static bool djtk_is_single_bit_u32(uint32_t v)
+{
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+static bool djtk_access_type_valid(uint32_t a)
+{
+    const uint32_t all_bits = HKS_AUTH_ACCESS_INVALID_CLEAR_PASSWORD |
+                              HKS_AUTH_ACCESS_INVALID_NEW_BIO_ENROLL |
+                              HKS_AUTH_ACCESS_ALWAYS_VALID;
+    if (a == 0u || (a & ~all_bits) != 0u) return false;
+    if ((a & HKS_AUTH_ACCESS_ALWAYS_VALID) != 0u && a != HKS_AUTH_ACCESS_ALWAYS_VALID) return false;
+    return true;
+}
+
+static bool djtk_purpose_is_exempt(bool has_auth_purpose,
+                                   uint32_t key_purpose,
+                                   uint32_t key_auth_purpose,
+                                   uint32_t op_single_purpose)
+{
+    if (!has_auth_purpose || key_auth_purpose == 0u) return false;
+    if (!djtk_is_single_bit_u32(op_single_purpose)) return false;
+    if ((op_single_purpose & key_purpose) != op_single_purpose) return false;
+    return (op_single_purpose & key_auth_purpose) == 0u;
+}
+
+static void djtk_fill_hdr_reserved_from_meta(uint8_t reserved[12],
+                                             const struct djtk_auth_param_meta *meta)
+{
+    memset(reserved + 2u, 0, 10u);
+    uint8_t aflags = DIJUN_MTHW_AUTH_FLAG_HAS_BINDING;
+    if (meta->has_challenge_type) {
+        reserved[2] = (uint8_t)(meta->challenge_type + 1u);
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE;
+    }
+    if (meta->has_auth_timeout && meta->auth_timeout_s > 0u) {
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_TIMEOUT;
+        memcpy(reserved + 4u, &meta->auth_timeout_s, 4u);
+    }
+    if (meta->has_access_type) {
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_ACCESS;
+        memcpy(reserved + 8u, &meta->auth_access_type, 4u);
+    }
+    if (meta->has_secure_uid && meta->secure_uid != 0ULL) {
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_SECURE_UID;
+    }
+    if (meta->enrolled_cnt > 0u) {
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_ENROLLED;
+    }
+    if (meta->has_challenge_pos) {
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_POS;
+    }
+    if (meta->has_auth_purpose) {
+        aflags |= DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE;
+    }
+    reserved[3] = aflags;
+}
+
+static int write_key_auth_binding_locked(uint32_t owner_uid,
+                                         const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN],
+                                         uint32_t user_auth_type,
+                                         uint32_t key_purpose,
+                                         const struct djtk_auth_param_meta *meta)
+{
+    char path[448];
+    if (format_ext_auth_path(key_ref, path, sizeof(path)) != 0) {
+        return HKS_ERROR_STORAGE_FAILURE;
+    }
+
+    struct dijun_key_auth_binding_plain plain;
+    memset(&plain, 0, sizeof(plain));
+    plain.magic          = DIJUN_KEY_AUTH_BIND_MAGIC;
+    plain.version        = DIJUN_KEY_AUTH_BIND_VERSION;
+    memcpy(plain.key_ref, key_ref, DIJUN_EXT_KEY_REF_LEN);
+    plain.owner_uid      = owner_uid;
+    plain.user_auth_type = user_auth_type & 0xFFFFu;
+    plain.key_purpose    = key_purpose;
+    plain.flags          = DIJUN_MTHW_AUTH_FLAG_HAS_BINDING;
+    if (meta->has_challenge_type) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE;
+        plain.challenge_type = meta->challenge_type;
+    }
+    if (meta->has_challenge_pos) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_POS;
+        plain.challenge_pos = meta->challenge_pos;
+    }
+    if (meta->has_auth_timeout && meta->auth_timeout_s > 0u) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_TIMEOUT;
+        plain.auth_timeout_s = meta->auth_timeout_s;
+    }
+    if (meta->has_access_type) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_ACCESS;
+        plain.auth_access_type = meta->auth_access_type;
+    }
+    if (meta->has_auth_purpose) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE;
+        plain.key_auth_purpose = meta->key_auth_purpose;
+    }
+    if (meta->has_secure_uid && meta->secure_uid != 0ULL) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_SECURE_UID;
+        plain.secure_uid = meta->secure_uid;
+    }
+    if (meta->enrolled_cnt > 0u) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_ENROLLED;
+        plain.enrolled_cnt = meta->enrolled_cnt;
+        for (uint32_t i = 0u; i < meta->enrolled_cnt && i < DIJUN_KEY_AUTH_MAX_ENROLLED; ++i) {
+            plain.enrolled_auth_types[i] = meta->enrolled_auth_types[i];
+            plain.enrolled_ids[i] = meta->enrolled_ids[i];
+        }
+    }
+    if (meta->has_auth_atl) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_ATL;
+        plain.user_auth_type_atl = meta->user_auth_type_atl;
+    }
+    if (meta->has_specific_user_id) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_USER_ID;
+        plain.bound_user_id = meta->specific_user_id;
+    } else if (meta->has_front_user_id) {
+        plain.flags |= DIJUN_MTHW_AUTH_FLAG_HAS_USER_ID;
+        plain.bound_user_id = meta->front_user_id;
+    }
+
+    struct dijun_key_auth_file_hdr fhdr;
+    memset(&fhdr, 0, sizeof(fhdr));
+    fhdr.magic          = DIJUN_KEY_AUTH_BIND_MAGIC;
+    fhdr.version        = DIJUN_KEY_AUTH_BIND_VERSION;
+    memcpy(fhdr.key_ref, key_ref, DIJUN_EXT_KEY_REF_LEN);
+    fhdr.owner_uid      = owner_uid;
+    fhdr.user_auth_type = user_auth_type & 0xFFFFu;
+
+    uint8_t aad[44];
+    key_auth_binding_aad(key_ref, owner_uid, fhdr.user_auth_type, aad);
+
+    uint8_t ct[sizeof(plain) + 32u];
+    uint32_t ct_len = 0u;
+    int rc = hw_seal_gcm_locked(aad, sizeof(aad),
+                                (const uint8_t *)&plain, (uint32_t)sizeof(plain),
+                                fhdr.nonce, ct, (uint32_t)sizeof(ct), &ct_len);
+    secure_zero(&plain, sizeof(plain));
+    if (rc != HKS_SUCCESS) {
+        secure_zero(ct, sizeof(ct));
+        return rc;
+    }
+    fhdr.ct_len = ct_len;
+
+    uint8_t file_buf[sizeof(fhdr) + sizeof(ct)];
+    memcpy(file_buf, &fhdr, sizeof(fhdr));
+    memcpy(file_buf + sizeof(fhdr), ct, ct_len);
+    int wrc = write_file_atomic_0600(path, file_buf, sizeof(fhdr) + (size_t)ct_len);
+    secure_zero(ct, sizeof(ct));
+    secure_zero(file_buf, sizeof(file_buf));
+    return (wrc == 0) ? HKS_SUCCESS : HKS_ERROR_STORAGE_FAILURE;
+}
+
+static int load_key_auth_binding_locked(uint32_t owner_uid,
+                                        const uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN],
+                                        uint32_t req_auth,
+                                        bool required,
+                                        struct dijun_key_auth_binding_plain *out_bind)
+{
+    memset(out_bind, 0, sizeof(*out_bind));
+    char path[448];
+    if (format_ext_auth_path(key_ref, path, sizeof(path)) != 0) {
+        return required ? -1 : 0;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT && !required) return 0;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(struct dijun_key_auth_file_hdr) ||
+        st.st_size > 4096) {
+        close(fd);
+        return -1;
+    }
+    size_t fsize = (size_t)st.st_size;
+    uint8_t fbuf[4096];
+    size_t off = 0u;
+    while (off < fsize) {
+        ssize_t r = read(fd, fbuf + off, fsize - off);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            close(fd);
+            secure_zero(fbuf, fsize);
+            return -1;
+        }
+        off += (size_t)r;
+    }
+    close(fd);
+
+    struct dijun_key_auth_file_hdr fhdr;
+    memcpy(&fhdr, fbuf, sizeof(fhdr));
+    if (fhdr.magic != DIJUN_KEY_AUTH_BIND_MAGIC ||
+        fhdr.version != DIJUN_KEY_AUTH_BIND_VERSION ||
+        !ct_memeq(fhdr.key_ref, key_ref, DIJUN_EXT_KEY_REF_LEN) ||
+        fhdr.owner_uid != owner_uid ||
+        fhdr.user_auth_type != (req_auth & 0xFFFFu) ||
+        sizeof(fhdr) + (uint64_t)fhdr.ct_len != (uint64_t)fsize) {
+        secure_zero(fbuf, fsize);
+        return -1;
+    }
+
+    uint8_t aad[44];
+    key_auth_binding_aad(key_ref, owner_uid, fhdr.user_auth_type, aad);
+    struct dijun_key_auth_binding_plain plain;
+    uint32_t plain_len = 0u;
+    int urc = hw_unseal_gcm_locked(aad, sizeof(aad), fhdr.nonce,
+                                   fbuf + sizeof(fhdr), fhdr.ct_len,
+                                   (uint8_t *)&plain, (uint32_t)sizeof(plain), &plain_len);
+    secure_zero(fbuf, fsize);
+    if (urc != HKS_SUCCESS || plain_len != (uint32_t)sizeof(plain) ||
+        plain.magic != DIJUN_KEY_AUTH_BIND_MAGIC ||
+        plain.version != DIJUN_KEY_AUTH_BIND_VERSION ||
+        !ct_memeq(plain.key_ref, key_ref, DIJUN_EXT_KEY_REF_LEN) ||
+        plain.owner_uid != owner_uid ||
+        plain.user_auth_type != (req_auth & 0xFFFFu) ||
+        plain.enrolled_cnt > DIJUN_KEY_AUTH_MAX_ENROLLED ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE) != 0u && plain.challenge_type > HKS_CHALLENGE_TYPE_NONE) ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_POS) != 0u && plain.challenge_pos > 3u) ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_TIMEOUT) != 0u && plain.auth_timeout_s == 0u) ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_ACCESS) != 0u && !djtk_access_type_valid(plain.auth_access_type)) ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE) != 0u && plain.key_auth_purpose == 0u) ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_ATL) != 0u &&
+         (plain.user_auth_type_atl < 1u || plain.user_auth_type_atl > 4u)) ||
+        ((plain.flags & DIJUN_MTHW_AUTH_FLAG_HAS_USER_ID) != 0u && plain.bound_user_id < 0)) {
+        secure_zero(&plain, sizeof(plain));
+        return -1;
+    }
+    *out_bind = plain;
+    secure_zero(&plain, sizeof(plain));
+    return 1;
+}
+
+static int load_userauth_hmac_key_locked(uint8_t out_key[DIJUN_DJTK_HMAC_KEY_SIZE])
+{
+#ifdef DIJUN_HOST_TEST_BUILD
+    if (!g_djtk_hmac_path_override) {
+        const char *env_p = getenv("DIJUN_USERAUTH_HMAC_KEY_PATH");
+        if (env_p && env_p[0] != '\0' && strlen(env_p) < sizeof(g_djtk_hmac_path)) {
+            if (strcmp(g_djtk_hmac_path, env_p) != 0) {
+                snprintf(g_djtk_hmac_path, sizeof(g_djtk_hmac_path), "%s", env_p);
+                g_djtk_hmac_loaded = false;
+                secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+            }
+        }
+    }
+#endif
+
+    int fd = open(g_djtk_hmac_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+        g_djtk_hmac_loaded = false;
+        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+    }
+
+    struct stat st;
+    /* Reject symlinks (O_NOFOLLOW above), non-regular files, wrong size, world rwx,
+     * group wx, user exec, and SUID/SGID/sticky bits (allow only 0400/0600/0440/0640). */
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size != (off_t)DIJUN_DJTK_HMAC_KEY_SIZE ||
+        (st.st_mode & 07137) != 0) {
+        close(fd);
+        secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+        g_djtk_hmac_loaded = false;
+        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+    }
+
+    if (g_djtk_hmac_loaded &&
+        st.st_dev == g_djtk_hmac_dev &&
+        st.st_ino == g_djtk_hmac_ino &&
+        st.st_mtim.tv_sec == g_djtk_hmac_mtim.tv_sec &&
+        st.st_mtim.tv_nsec == g_djtk_hmac_mtim.tv_nsec) {
+        close(fd);
+        memcpy(out_key, g_djtk_hmac_key, DIJUN_DJTK_HMAC_KEY_SIZE);
+        return HKS_SUCCESS;
+    }
+
+    uint8_t raw[DIJUN_DJTK_HMAC_KEY_SIZE + 1u];
+    size_t got = 0u;
+    while (got < sizeof(raw)) {
+        ssize_t r = read(fd, raw + got, sizeof(raw) - got);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            secure_zero(raw, sizeof(raw));
+            secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+            g_djtk_hmac_loaded = false;
+            return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+        }
+    }
+    close(fd);
+
+    if (got != DIJUN_DJTK_HMAC_KEY_SIZE) {
+        secure_zero(raw, sizeof(raw));
+        secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+        g_djtk_hmac_loaded = false;
+        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+    }
+
+    uint8_t nz = 0u;
+    for (size_t i = 0u; i < DIJUN_DJTK_HMAC_KEY_SIZE; ++i) {
+        nz |= raw[i];
+    }
+    if (nz == 0u) {
+        secure_zero(raw, sizeof(raw));
+        secure_zero(g_djtk_hmac_key, sizeof(g_djtk_hmac_key));
+        g_djtk_hmac_loaded = false;
+        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+    }
+
+    memcpy(g_djtk_hmac_key, raw, DIJUN_DJTK_HMAC_KEY_SIZE);
+    g_djtk_hmac_dev = st.st_dev;
+    g_djtk_hmac_ino = st.st_ino;
+    g_djtk_hmac_mtim = st.st_mtim;
+    g_djtk_hmac_loaded = true;
+    memcpy(out_key, raw, DIJUN_DJTK_HMAC_KEY_SIZE);
+    secure_zero(raw, sizeof(raw));
+    return HKS_SUCCESS;
+}
+
+static bool djtk_replay_check_and_record_locked(const uint8_t tok_sha256[32])
+{
+    uint32_t cnt = (g_djtk_replay_count < DIJUN_DJTK_REPLAY_RING_SIZE)
+                       ? g_djtk_replay_count
+                       : DIJUN_DJTK_REPLAY_RING_SIZE;
+    bool seen = false;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (ct_memeq(g_djtk_replay_ring[i], tok_sha256, 32u)) {
+            seen = true;
+        }
+    }
+    if (seen) return false;
+    memcpy(g_djtk_replay_ring[g_djtk_replay_head], tok_sha256, 32u);
+    g_djtk_replay_head = (g_djtk_replay_head + 1u) % DIJUN_DJTK_REPLAY_RING_SIZE;
+    if (g_djtk_replay_count < DIJUN_DJTK_REPLAY_RING_SIZE) {
+        g_djtk_replay_count++;
+    }
+    return true;
+}
+
+static uint32_t map_ua_authtype_to_hks_bit(int32_t ua_auth_type)
+{
+    switch (ua_auth_type) {
+    case DIJUN_UA_AUTH_TYPE_PIN:         return HKS_USER_AUTH_TYPE_PIN;         /* 1 -> 4 */
+    case DIJUN_UA_AUTH_TYPE_FACE:        return HKS_USER_AUTH_TYPE_FACE;        /* 2 -> 2 */
+    case DIJUN_UA_AUTH_TYPE_FINGERPRINT: return HKS_USER_AUTH_TYPE_FINGERPRINT; /* 4 -> 1 */
+    default:                             return 0u;
+    }
+}
+
+/* auth_types[] entries carry HksUserAuthType (1=FP, 2=FACE, 4=PIN), matching
+ * libhuks_service.z.so OnSecUserInfo (0x81e2c..0x81e90) + AddEnrolledInfoInParamSet (0x537dc). */
+static bool enrolled_list_matches(const uint32_t *auth_types,
+                                  const uint64_t *enrolled_ids,
+                                  uint32_t cnt,
+                                  uint32_t tok_hks_auth_type,
+                                  uint64_t tok_enrolled_id)
+{
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        if (auth_types[i] == tok_hks_auth_type && enrolled_ids[i] == tok_enrolled_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int verify_djtk_auth_token_locked(uint32_t peer_uid,
+                                         const struct dijun_mthw_hdr *mhdr,
+                                         const uint8_t ext_ref[DIJUN_EXT_KEY_REF_LEN],
+                                         bool has_ext_ref,
+                                         uint32_t op_single_purpose,
+                                         const uint8_t *op_ps,
+                                         uint32_t op_ps_len,
+                                         const uint8_t *session_chal,
+                                         uint32_t session_chal_len,
+                                         uint32_t session_chal_type,
+                                         uint32_t session_chal_pos,
+                                         const uint8_t *tok_raw,
+                                         uint32_t tok_len)
 {
     if (!mhdr) return HKS_SUCCESS;
     uint32_t req_auth = 0u;
@@ -2297,36 +4185,411 @@ static int verify_key_user_auth_token_locked(const struct dijun_mthw_hdr *mhdr,
     if (req_auth == 0u) {
         return HKS_SUCCESS;
     }
-    if (!tok_raw || tok_len < sizeof(struct dijun_hw_auth_token)) {
+
+    /* Always require hardware-GCM-sealed .auth sidecar for auth-gated keys; NEVER fall back
+     * to untrusted caller-controlled outer mhdr->reserved[2..11]. */
+    if (!has_ext_ref || ext_ref == NULL) {
         return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
     }
-    struct dijun_hw_auth_token tok;
-    memcpy(&tok, tok_raw, sizeof(tok));
-    if (tok.version != 0u) {
+    struct dijun_key_auth_binding_plain bind;
+    memset(&bind, 0, sizeof(bind));
+    if (load_key_auth_binding_locked(peer_uid, ext_ref, req_auth, true, &bind) != 1) {
+        secure_zero(&bind, sizeof(bind));
         return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
     }
-    uint8_t hmac_nz = 0u;
-    for (size_t i = 0; i < sizeof(tok.hmac); ++i) {
-        hmac_nz |= tok.hmac[i];
+
+    /* Honor keygen-bound HKS_TAG_KEY_AUTH_PURPOSE (e.g. ENCRYPT exempt when only DECRYPT gated) */
+    if (op_single_purpose != 0u &&
+        djtk_purpose_is_exempt((bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE) != 0u,
+                               bind.key_purpose, bind.key_auth_purpose, op_single_purpose)) {
+        secure_zero(&bind, sizeof(bind));
+        return HKS_SUCCESS;
     }
-    if (hmac_nz == 0u) {
-        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+
+    int ret = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+
+    /* Strictly require exact 140B "DJTK" token (closes unverified 69B legacy HAT bypass) */
+    if (!tok_raw || tok_len != DIJUN_DJTK_WIRE_SIZE) {
+        goto out;
     }
-    uint32_t at_host = tok.authenticator_type;
-    uint32_t at_be   = __builtin_bswap32(tok.authenticator_type);
-    uint32_t eff_at  = (at_host != 0u && at_host <= 0xFFu) ? at_host : at_be;
-    if (eff_at == 0u) {
-        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+    if (!g_ossl.HMAC || !g_ossl.EVP_sha256) {
+        goto out;
     }
-    /* Map KeyMint HardwareAuthenticatorType (1=PASSWORD/PIN, 2=FINGERPRINT) and
-     * OHOS UserAuthType (1=FINGERPRINT, 2=FACE, 4=PIN, 32=TUI_PIN) cleanly. */
-    uint32_t ohos_mask = eff_at;
-    if (eff_at == 1u) ohos_mask |= (1u | 4u);
-    if (eff_at == 2u) ohos_mask |= (1u | 2u);
-    if (eff_at == 4u) ohos_mask |= (1u | 4u);
-    if ((ohos_mask & req_auth) == 0u) {
-        return HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+
+    uint32_t magic            = djtk_read_le32(tok_raw + 0u);
+    uint32_t version          = djtk_read_le32(tok_raw + 4u);
+    int32_t  tok_user_id      = (int32_t)djtk_read_le32(tok_raw + 8u);
+    uint32_t auth_trust_level = djtk_read_le32(tok_raw + 12u);
+    int32_t  tok_auth_type    = (int32_t)djtk_read_le32(tok_raw + 16u);
+    int32_t  tok_auth_mode    = (int32_t)djtk_read_le32(tok_raw + 20u);
+    uint32_t security_level   = djtk_read_le32(tok_raw + 24u);
+    int32_t  tok_token_type   = (int32_t)djtk_read_le32(tok_raw + 28u);
+    uint64_t issued_ms        = djtk_read_le64(tok_raw + 32u);
+    uint64_t secure_uid       = djtk_read_le64(tok_raw + 40u);
+    uint64_t enrolled_id      = djtk_read_le64(tok_raw + 48u);
+    uint32_t ch_len           = djtk_read_le32(tok_raw + 64u);
+    uint32_t reserved         = djtk_read_le32(tok_raw + 68u);
+    uint32_t pad_align        = djtk_read_le32(tok_raw + 104u);
+
+    /* Require auth_mode==1 for normal auth, except allow PIN auth_mode==0 enrollment/update
+     * receipt strictly on challenge-less ATL-gated keys (storage_daemon v1.2 AddCredential /
+     * UpdateCredential PIN -> UpdateStorageUserAuth flow; BeginEnrollmentExt already enforces
+     * old authToken when a PIN exists). All bio (FP/FACE) enroll receipts, NORMAL/CUSTOM keys,
+     * and non-ATL application keys continue rejecting auth_mode==0 Fail-Closed. */
+    bool allow_pin_enroll_mode =
+        (tok_auth_mode == 0 &&
+         tok_auth_type == DIJUN_UA_AUTH_TYPE_PIN &&
+         (session_chal == NULL || session_chal_len == 0u) &&
+         (bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_ATL) != 0u &&
+         (bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE) != 0u &&
+         bind.challenge_type == HKS_CHALLENGE_TYPE_NONE);
+    if (magic != DIJUN_DJTK_MAGIC || version != DIJUN_DJTK_VERSION ||
+        tok_user_id < 0 ||
+        auth_trust_level < 10000u ||
+        (tok_auth_mode != 1 && !allow_pin_enroll_mode) ||
+        security_level < 3u ||
+        tok_token_type != 0 ||
+        ch_len > 32u || reserved != 0u || pad_align != 0u ||
+        secure_uid == 0ULL || enrolled_id == 0ULL) {
+        goto out;
     }
+    for (uint32_t i = ch_len; i < 32u; ++i) {
+        if (tok_raw[72u + i] != 0u) {
+            goto out;
+        }
+    }
+
+    /* Strict UserAuth::AuthType -> HksUserAuthType mapping (no PIN<->FP cross-unlock) */
+    uint32_t hks_auth_bit = map_ua_authtype_to_hks_bit(tok_auth_type);
+    if (hks_auth_bit == 0u || (hks_auth_bit & req_auth) == 0u) {
+        goto out;
+    }
+
+    /* Load read-only UserAuth HMAC key and verify HMAC-SHA256 in constant time */
+    uint8_t hkey[DIJUN_DJTK_HMAC_KEY_SIZE];
+    int krc = load_userauth_hmac_key_locked(hkey);
+    if (krc != HKS_SUCCESS) {
+        secure_zero(hkey, sizeof(hkey));
+        goto out;
+    }
+
+    uint8_t mac_msg[DIJUN_DJTK_DOMAIN_LEN + 108u];
+    memcpy(mac_msg, DIJUN_DJTK_DOMAIN_STR, DIJUN_DJTK_DOMAIN_LEN);
+    memcpy(mac_msg + DIJUN_DJTK_DOMAIN_LEN, tok_raw, 108u);
+
+    uint8_t expected_mac[32];
+    unsigned int expected_len = 0u;
+    uint8_t *hm = g_ossl.HMAC(g_ossl.EVP_sha256(), hkey, (int)sizeof(hkey),
+                              mac_msg, sizeof(mac_msg), expected_mac, &expected_len);
+    secure_zero(hkey, sizeof(hkey));
+    secure_zero(mac_msg, sizeof(mac_msg));
+    bool mac_ok = (hm != NULL && expected_len == 32u &&
+                   ct_memeq(expected_mac, tok_raw + 108u, 32u));
+    secure_zero(expected_mac, sizeof(expected_mac));
+    if (!mac_ok) {
+        goto out;
+    }
+
+    /* Parse op paramSet metadata (caller may only tighten TTL/ATL or assert runtime bindings) */
+    struct djtk_auth_param_meta op_meta;
+    if (parse_hks_auth_meta(op_ps, op_ps_len, &op_meta) != HKS_SUCCESS ||
+        op_meta.has_dup_conflict ||
+        op_meta.has_invalid_atl ||
+        op_meta.seen_zero_timeout ||
+        (op_meta.has_specific_user_id && op_meta.specific_user_id < 0) ||
+        (op_meta.has_front_user_id && op_meta.front_user_id < 0)) {
+        goto out;
+    }
+
+    /* Enforce minimum AuthTrustLevel from sealed .auth ATL (1..4 -> 10000..40000); op may only tighten */
+    uint32_t min_atl = 10000u;
+    if ((bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_ATL) != 0u) {
+        if (bind.user_auth_type_atl < 1u || bind.user_auth_type_atl > 4u) {
+            goto out;
+        }
+        uint32_t b_atl = bind.user_auth_type_atl * 10000u;
+        if (b_atl > min_atl) min_atl = b_atl;
+    }
+    if (op_meta.has_auth_atl) {
+        uint32_t o_atl = op_meta.user_auth_type_atl * 10000u;
+        if (o_atl > min_atl) min_atl = o_atl;
+    }
+    if (auth_trust_level < min_atl) {
+        goto out;
+    }
+
+    /* Cross-user isolation: bind tok_user_id to sealed bound_user_id and op SPECIFIC/FRONT_USER_ID
+     * (critical for ALWAYS_VALID keys including storage_daemon EL2/EL3/EL4 fscrypt keys). */
+    if ((bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_USER_ID) != 0u &&
+        tok_user_id != bind.bound_user_id) {
+        goto out;
+    }
+    if (op_meta.has_specific_user_id && tok_user_id != op_meta.specific_user_id) {
+        goto out;
+    }
+    if (op_meta.has_front_user_id && tok_user_id != op_meta.front_user_id) {
+        goto out;
+    }
+
+    /* Bounded monotonic/boottime TTL check strictly from sealed .auth binding */
+    uint64_t now_ms = djtk_monotonic_ms_locked();
+    if (issued_ms == 0ULL || now_ms < issued_ms) {
+        goto out;
+    }
+    uint64_t elapsed_ms = now_ms - issued_ms;
+
+    uint64_t eff_ttl_ms = DIJUN_DJTK_DEFAULT_TTL_MS;
+    if ((bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_TIMEOUT) != 0u && bind.auth_timeout_s > 0u) {
+        uint64_t kt_ms = (uint64_t)bind.auth_timeout_s * 1000ULL;
+        eff_ttl_ms = (kt_ms > DIJUN_DJTK_MAX_TTL_MS) ? DIJUN_DJTK_MAX_TTL_MS : kt_ms;
+    }
+    if (op_meta.has_auth_timeout && op_meta.auth_timeout_s > 0u) {
+        uint64_t ot_ms = (uint64_t)op_meta.auth_timeout_s * 1000ULL;
+        if (ot_ms > DIJUN_DJTK_MAX_TTL_MS) ot_ms = DIJUN_DJTK_MAX_TTL_MS;
+        if (ot_ms < eff_ttl_ms) eff_ttl_ms = ot_ms;
+    }
+    if (eff_ttl_ms > DIJUN_DJTK_MAX_TTL_MS) eff_ttl_ms = DIJUN_DJTK_MAX_TTL_MS;
+    if (elapsed_ms > eff_ttl_ms) {
+        goto out;
+    }
+
+    /* Enforce secureUid & enrolledId per OHOS HksAuthAccessType contract (from sealed .auth only):
+     *   - ALWAYS_VALID (4): survives clear-password (secureUid change) & bio re-enroll (enrolledId change).
+     *   - INVALID_CLEAR_PASSWORD (1, without bit 2): checks secureUid; survives bio re-enroll / PIN update.
+     *   - INVALID_NEW_BIO_ENROLL (2), (1|2), or unset (0, fail-closed): checks both secureUid & enrolledId
+     *     using HksUserAuthType (hks_auth_bit: 1=FP, 2=FACE, 4=PIN). */
+    uint32_t eff_access_type = ((bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_ACCESS) != 0u)
+                                   ? bind.auth_access_type
+                                   : 0u;
+    bool check_bind_suid = (eff_access_type != HKS_AUTH_ACCESS_ALWAYS_VALID);
+    bool check_bind_enr  = (eff_access_type != HKS_AUTH_ACCESS_ALWAYS_VALID &&
+                            eff_access_type != HKS_AUTH_ACCESS_INVALID_CLEAR_PASSWORD);
+
+    if (check_bind_suid && (bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_SECURE_UID) != 0u) {
+        if (secure_uid != bind.secure_uid) {
+            goto out;
+        }
+    }
+    if (op_meta.has_secure_uid && op_meta.secure_uid != 0ULL) {
+        if (secure_uid != op_meta.secure_uid) {
+            goto out;
+        }
+    }
+
+    if (check_bind_enr &&
+        (bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_ENROLLED) != 0u && bind.enrolled_cnt > 0u) {
+        if (!enrolled_list_matches(bind.enrolled_auth_types, bind.enrolled_ids,
+                                   bind.enrolled_cnt, hks_auth_bit, enrolled_id)) {
+            goto out;
+        }
+    }
+    if (op_meta.enrolled_cnt > 0u) {
+        if (!enrolled_list_matches(op_meta.enrolled_auth_types, op_meta.enrolled_ids,
+                                   op_meta.enrolled_cnt, hks_auth_bit, enrolled_id)) {
+            goto out;
+        }
+    }
+
+    /* Challenge match & single-use replay guard */
+    if (session_chal != NULL && session_chal_len > 0u) {
+        if (session_chal_type == HKS_CHALLENGE_TYPE_CUSTOM && session_chal_len == 8u) {
+            if (session_chal_pos > 3u || ch_len < (session_chal_pos + 1u) * 8u ||
+                !ct_memeq(tok_raw + 72u + session_chal_pos * 8u, session_chal, 8u)) {
+                goto out;
+            }
+        } else {
+            if (ch_len != session_chal_len ||
+                !ct_memeq(tok_raw + 72u, session_chal, session_chal_len)) {
+                goto out;
+            }
+        }
+        /* Domain-separated replay key binds (token, challenge_type, challenge_pos):
+         * - NORMAL (type=0, pos=0): strictly single-use across all sessions.
+         * - CUSTOM (type=1, pos=0..3): one combined 32B-challenge token can validly
+         *   authenticate up to 4 distinct slice positions (once per pos), while
+         *   replaying the same (token, pos) is strictly blocked. */
+        uint8_t replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 8u];
+        memcpy(replay_msg, "DJTK-REPLAY-V1", 14u);
+        memcpy(replay_msg + 14u, tok_raw, DIJUN_DJTK_WIRE_SIZE);
+        uint32_t r_type = (session_chal_type == HKS_CHALLENGE_TYPE_CUSTOM && session_chal_len == 8u)
+                              ? HKS_CHALLENGE_TYPE_CUSTOM
+                              : HKS_CHALLENGE_TYPE_NORMAL;
+        uint32_t r_pos  = (r_type == HKS_CHALLENGE_TYPE_CUSTOM) ? session_chal_pos : 0u;
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 0u] = (uint8_t)(r_type & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 1u] = (uint8_t)((r_type >> 8u) & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 2u] = (uint8_t)((r_type >> 16u) & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 3u] = (uint8_t)((r_type >> 24u) & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 4u] = (uint8_t)(r_pos & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 5u] = (uint8_t)((r_pos >> 8u) & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 6u] = (uint8_t)((r_pos >> 16u) & 0xFFu);
+        replay_msg[14u + DIJUN_DJTK_WIRE_SIZE + 7u] = (uint8_t)((r_pos >> 24u) & 0xFFu);
+        uint8_t tok_digest[32];
+        bool replay_ok = (sha256_bytes(replay_msg, sizeof(replay_msg), tok_digest) == 0 &&
+                          djtk_replay_check_and_record_locked(tok_digest));
+        secure_zero(replay_msg, sizeof(replay_msg));
+        secure_zero(tok_digest, sizeof(tok_digest));
+        if (!replay_ok) {
+            goto out;
+        }
+    } else {
+        /* 1-stage op or INIT with pre-auth token: ONLY allowed when key explicitly opted into
+         * HKS_CHALLENGE_TYPE_NONE in hardware-sealed .auth (unspecified defaults to NORMAL). */
+        if ((bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE) == 0u ||
+            bind.challenge_type != HKS_CHALLENGE_TYPE_NONE) {
+            goto out;
+        }
+    }
+
+    ret = HKS_SUCCESS;
+out:
+    secure_zero(&bind, sizeof(bind));
+    return ret;
+}
+
+static int finalize_key_auth_binding_locked(uint32_t peer_uid,
+                                            const uint8_t *ps_raw,
+                                            uint32_t ps_len,
+                                            uint8_t *resp_payload,
+                                            uint32_t resp_len)
+{
+    if (!resp_payload || resp_len < sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN) {
+        return HKS_SUCCESS;
+    }
+    struct dijun_km_wire_hdr rwh;
+    memcpy(&rwh, resp_payload, sizeof(rwh));
+    if ((rwh.present_mask & 1u) == 0u || rwh.blob_lens[0] != DIJUN_OUTER_MTHW_FIXED_LEN) {
+        return HKS_SUCCESS;
+    }
+    uint8_t *outer = resp_payload + sizeof(rwh);
+    const uint32_t hdr_off = 8u + 10u * (uint32_t)sizeof(struct HksParam);
+    struct dijun_mthw_hdr hdr;
+    memcpy(&hdr, outer + hdr_off, sizeof(hdr));
+    if (hdr.magic != DIJUN_MTHW_MAGIC || hdr.version != DIJUN_MTHW_VERSION ||
+        hdr.ct_len != DIJUN_EXT_KEY_REF_LEN) {
+        return HKS_SUCCESS;
+    }
+    uint32_t req_auth = 0u;
+    memcpy(&req_auth, hdr.reserved, sizeof(req_auth));
+    req_auth &= 0xFFFFu;
+
+    const uint8_t *ext_ref = outer + hdr_off + sizeof(hdr);
+    struct djtk_auth_param_meta meta;
+    int prc = parse_hks_auth_meta(ps_raw, ps_len, &meta);
+    if (prc == HKS_SUCCESS) {
+        if (meta.no_auth_required && (meta.has_user_auth_type || meta.has_auth_atl)) {
+            delete_external_key_ref_locked(ext_ref);
+            return HKS_ERROR_INVALID_ARGUMENT;
+        }
+        if (!meta.no_auth_required && meta.has_user_auth_type &&
+            (meta.user_auth_type == 0u || (meta.user_auth_type & ~0xFFFFu) != 0u)) {
+            /* Reject zero or upper-16-bit HKS_TAG_USER_AUTH_TYPE (no silent downgrade to no-auth) */
+            delete_external_key_ref_locked(ext_ref);
+            return HKS_ERROR_INVALID_ARGUMENT;
+        }
+        if (!meta.no_auth_required && meta.has_auth_atl &&
+            (meta.has_invalid_atl || meta.user_auth_type_atl < 1u || meta.user_auth_type_atl > 4u)) {
+            delete_external_key_ref_locked(ext_ref);
+            return HKS_ERROR_INVALID_ARGUMENT;
+        }
+        if ((meta.has_user_auth_type || meta.has_auth_atl) &&
+            (meta.has_dup_conflict || meta.has_timeout_dup || meta.has_atl_dup)) {
+            delete_external_key_ref_locked(ext_ref);
+            return HKS_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (req_auth == 0u) {
+        return HKS_SUCCESS;
+    }
+    if (prc != HKS_SUCCESS) {
+        delete_external_key_ref_locked(ext_ref);
+        return prc;
+    }
+    if (meta.has_dup_conflict || meta.has_timeout_dup || meta.has_atl_dup ||
+        meta.seen_zero_timeout || (meta.has_auth_timeout && meta.auth_timeout_s == 0u) ||
+        (meta.has_specific_user_id && meta.specific_user_id < 0) ||
+        (meta.has_front_user_id && meta.front_user_id < 0) ||
+        (meta.has_specific_user_id && meta.has_front_user_id &&
+         meta.specific_user_id != meta.front_user_id) ||
+        (meta.has_challenge_type && meta.challenge_type > HKS_CHALLENGE_TYPE_NONE) ||
+        (meta.has_challenge_pos && meta.challenge_pos > 3u) ||
+        (meta.has_access_type && !djtk_access_type_valid(meta.auth_access_type)) ||
+        (meta.has_auth_purpose && (meta.key_auth_purpose == 0u ||
+         (hdr.purpose != 0u && (meta.key_auth_purpose & hdr.purpose) != meta.key_auth_purpose)))) {
+        delete_external_key_ref_locked(ext_ref);
+        return HKS_ERROR_INVALID_ARGUMENT;
+    }
+
+    djtk_fill_hdr_reserved_from_meta(hdr.reserved, &meta);
+    int wrc = write_key_auth_binding_locked(peer_uid, ext_ref, req_auth, hdr.purpose, &meta);
+    if (wrc != HKS_SUCCESS) {
+        delete_external_key_ref_locked(ext_ref);
+        return wrc;
+    }
+    memcpy(outer + hdr_off, &hdr, sizeof(hdr));
+    return HKS_SUCCESS;
+}
+
+static int finalize_upgraded_key_auth_binding_locked(
+    uint32_t peer_uid,
+    const struct dijun_key_auth_binding_plain *bind,
+    uint8_t *resp_payload, uint32_t resp_len)
+{
+    if (!bind || !resp_payload || resp_len < sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN) {
+        return HKS_ERROR_INVALID_ARGUMENT;
+    }
+    struct dijun_km_wire_hdr rwh;
+    memcpy(&rwh, resp_payload, sizeof(rwh));
+    if ((rwh.present_mask & 1u) == 0u || rwh.blob_lens[0] != DIJUN_OUTER_MTHW_FIXED_LEN) {
+        return HKS_ERROR_INVALID_KEY_INFO;
+    }
+    uint8_t *outer = resp_payload + sizeof(rwh);
+    const uint32_t hdr_off = 8u + 10u * (uint32_t)sizeof(struct HksParam);
+    struct dijun_mthw_hdr hdr;
+    memcpy(&hdr, outer + hdr_off, sizeof(hdr));
+    if (hdr.magic != DIJUN_MTHW_MAGIC || hdr.version != DIJUN_MTHW_VERSION ||
+        hdr.ct_len != DIJUN_EXT_KEY_REF_LEN) {
+        return HKS_ERROR_INVALID_KEY_INFO;
+    }
+    uint16_t req_auth_u16 = 0u;
+    memcpy(&req_auth_u16, hdr.reserved, sizeof(req_auth_u16));
+    uint32_t req_auth = req_auth_u16;
+    if (req_auth == 0u) {
+        return HKS_ERROR_INVALID_KEY_INFO;
+    }
+
+    struct djtk_auth_param_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.has_challenge_type = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE) != 0u;
+    meta.challenge_type     = bind->challenge_type;
+    meta.has_challenge_pos  = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_POS) != 0u;
+    meta.challenge_pos      = bind->challenge_pos;
+    meta.has_auth_timeout   = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_TIMEOUT) != 0u;
+    meta.auth_timeout_s     = bind->auth_timeout_s;
+    meta.has_access_type    = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_ACCESS) != 0u;
+    meta.auth_access_type   = bind->auth_access_type;
+    meta.has_auth_purpose   = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE) != 0u;
+    meta.key_auth_purpose   = bind->key_auth_purpose;
+    meta.has_secure_uid       = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_SECURE_UID) != 0u;
+    meta.secure_uid           = bind->secure_uid;
+    meta.has_auth_atl         = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_ATL) != 0u;
+    meta.user_auth_type_atl   = bind->user_auth_type_atl;
+    meta.has_specific_user_id = (bind->flags & DIJUN_MTHW_AUTH_FLAG_HAS_USER_ID) != 0u;
+    meta.specific_user_id     = bind->bound_user_id;
+    meta.enrolled_cnt         = bind->enrolled_cnt;
+    for (uint32_t i = 0u; i < bind->enrolled_cnt && i < DIJUN_KEY_AUTH_MAX_ENROLLED; ++i) {
+        meta.enrolled_auth_types[i] = bind->enrolled_auth_types[i];
+        meta.enrolled_ids[i]        = bind->enrolled_ids[i];
+    }
+
+    const uint8_t *new_ext_ref = outer + hdr_off + sizeof(hdr);
+    uint32_t eff_kp = (bind->key_purpose != 0u) ? bind->key_purpose : hdr.purpose;
+    int wrc = write_key_auth_binding_locked(peer_uid, new_ext_ref, req_auth, eff_kp, &meta);
+    if (wrc != HKS_SUCCESS) {
+        delete_external_key_ref_locked(new_ext_ref);
+        return wrc;
+    }
+    djtk_fill_hdr_reserved_from_meta(hdr.reserved, &meta);
+    memcpy(outer + hdr_off, &hdr, sizeof(hdr));
     return HKS_SUCCESS;
 }
 
@@ -2834,8 +5097,206 @@ struct HksKeyMaterialPub {
     uint32_t dOrZSize;
 } __attribute__((packed));
 
+static OSSL_PKEY *generate_ed25519_pkey(void)
+{
+    if (g_ossl.nid_ed25519 <= 0 || !g_ossl.RAND_bytes || !g_ossl.EVP_PKEY_new_raw_private_key) {
+        return NULL;
+    }
+    uint8_t seed[32];
+    if (g_ossl.RAND_bytes(seed, sizeof(seed)) != 1) {
+        secure_zero(seed, sizeof(seed));
+        return NULL;
+    }
+    OSSL_PKEY *pk = g_ossl.EVP_PKEY_new_raw_private_key(g_ossl.nid_ed25519, NULL, seed, sizeof(seed));
+    secure_zero(seed, sizeof(seed));
+    return pk;
+}
+
+static bool parse_der_tlv(const uint8_t *buf, uint32_t len, uint32_t *pos,
+                          uint8_t *out_tag, const uint8_t **out_val, uint32_t *out_vlen)
+{
+    if (!buf || !pos || !out_tag || !out_val || !out_vlen) return false;
+    uint32_t p = *pos;
+    if (p + 2u > len) return false;
+    uint8_t tag = buf[p++];
+    uint8_t b1 = buf[p++];
+    uint32_t vlen = 0u;
+    if ((b1 & 0x80u) == 0u) {
+        vlen = b1;
+    } else {
+        uint32_t nbytes = b1 & 0x7Fu;
+        if (nbytes == 0u || nbytes > 2u || p + nbytes > len) return false;
+        if (buf[p] == 0u) return false; /* reject non-minimal DER length */
+        for (uint32_t i = 0u; i < nbytes; ++i) {
+            vlen = (vlen << 8u) | buf[p++];
+        }
+        if (vlen < 0x80u) return false; /* reject non-minimal DER length */
+    }
+    if ((uint64_t)p + (uint64_t)vlen > (uint64_t)len) return false;
+    *out_tag = tag;
+    *out_val = buf + p;
+    *out_vlen = vlen;
+    *pos = p + vlen;
+    return true;
+}
+
+/* Strict RFC 8410 Ed25519 PrivateKeyInfo (v0) & OneAsymmetricKey (v1) DER decoder.
+ * Required because BoringSSL d2i_AutoPrivateKey rejects PKCS#8 v1 ([1] publicKey),
+ * and ensures embedded v1 publicKey is verified identically on BoringSSL & OpenSSL 3.x. */
+static OSSL_PKEY *decode_ed25519_pkcs8_der(const uint8_t *der, uint32_t der_len, bool *out_matched_oid)
+{
+    static const uint8_t k_ed25519_oid[3] = { 0x2bu, 0x65u, 0x70u };
+    if (out_matched_oid) *out_matched_oid = false;
+    if (!der || der_len < 16u || der[0] != 0x30u) return NULL;
+
+    uint32_t outer_pos = 0u;
+    uint8_t tag = 0u;
+    const uint8_t *seq = NULL;
+    uint32_t seq_len = 0u;
+    if (!parse_der_tlv(der, der_len, &outer_pos, &tag, &seq, &seq_len) ||
+        tag != 0x30u || outer_pos != der_len) {
+        return NULL;
+    }
+
+    uint32_t spos = 0u;
+    const uint8_t *val = NULL;
+    uint32_t vlen = 0u;
+    if (!parse_der_tlv(seq, seq_len, &spos, &tag, &val, &vlen) ||
+        tag != 0x02u || vlen != 1u || (val[0] != 0u && val[0] != 1u)) {
+        return NULL;
+    }
+    uint8_t ver = val[0];
+
+    const uint8_t *alg_seq = NULL;
+    uint32_t alg_len = 0u;
+    if (!parse_der_tlv(seq, seq_len, &spos, &tag, &alg_seq, &alg_len) || tag != 0x30u) {
+        return NULL;
+    }
+    uint32_t apos = 0u;
+    const uint8_t *oid = NULL;
+    uint32_t oid_len = 0u;
+    if (!parse_der_tlv(alg_seq, alg_len, &apos, &tag, &oid, &oid_len) ||
+        tag != 0x06u || oid_len != sizeof(k_ed25519_oid) ||
+        memcmp(oid, k_ed25519_oid, sizeof(k_ed25519_oid)) != 0) {
+        return NULL;
+    }
+    if (out_matched_oid) *out_matched_oid = true;
+    /* RFC 8410 Section 3: AlgorithmIdentifier parameters MUST be absent for Ed25519 */
+    if (apos != alg_len) return NULL;
+
+    const uint8_t *priv_oct = NULL;
+    uint32_t priv_oct_len = 0u;
+    if (!parse_der_tlv(seq, seq_len, &spos, &tag, &priv_oct, &priv_oct_len) || tag != 0x04u) {
+        return NULL;
+    }
+    uint32_t ppos = 0u;
+    const uint8_t *seed = NULL;
+    uint32_t seed_len = 0u;
+    if (!parse_der_tlv(priv_oct, priv_oct_len, &ppos, &tag, &seed, &seed_len) ||
+        tag != 0x04u || seed_len != 32u || ppos != priv_oct_len) {
+        return NULL;
+    }
+
+    if (spos < seq_len && seq[spos] == 0xA0u) {
+        if (!parse_der_tlv(seq, seq_len, &spos, &tag, &val, &vlen)) return NULL;
+    }
+
+    const uint8_t *emb_pub = NULL;
+    if (ver == 1u && spos < seq_len && (seq[spos] == 0x81u || seq[spos] == 0xA1u)) {
+        if (!parse_der_tlv(seq, seq_len, &spos, &tag, &val, &vlen)) return NULL;
+        if (tag == 0x81u) {
+            if (vlen != 33u || val[0] != 0x00u) return NULL;
+            emb_pub = val + 1u;
+        } else {
+            uint32_t bpos = 0u;
+            uint8_t btag = 0u;
+            const uint8_t *bval = NULL;
+            uint32_t bvlen = 0u;
+            if (!parse_der_tlv(val, vlen, &bpos, &btag, &bval, &bvlen) ||
+                btag != 0x03u || bvlen != 33u || bval[0] != 0x00u || bpos != vlen) {
+                return NULL;
+            }
+            emb_pub = bval + 1u;
+        }
+    }
+    if (spos != seq_len) return NULL;
+
+    OSSL_PKEY *pk = g_ossl.EVP_PKEY_new_raw_private_key(g_ossl.nid_ed25519, NULL, seed, 32u);
+    if (!pk) return NULL;
+    if (emb_pub) {
+        uint8_t derived_pub[32];
+        size_t dplen = sizeof(derived_pub);
+        bool match = (g_ossl.EVP_PKEY_get_raw_public_key(pk, derived_pub, &dplen) == 1) &&
+                     (dplen == 32u) && (memcmp(derived_pub, emb_pub, 32u) == 0);
+        secure_zero(derived_pub, sizeof(derived_pub));
+        if (!match) {
+            g_ossl.EVP_PKEY_free(pk);
+            return NULL;
+        }
+    }
+    return pk;
+}
+
 static OSSL_PKEY *decode_private_pkey(uint32_t alg, const uint8_t *der, uint32_t der_len)
 {
+    if (!der || der_len == 0u) return NULL;
+    if (alg == HKS_ALG_ED25519) {
+        if (g_ossl.nid_ed25519 <= 0) return NULL;
+        /* 1. Raw 32-byte Ed25519 private seed (also our sealed .mthw secret format) */
+        if (der_len == 32u) {
+            return g_ossl.EVP_PKEY_new_raw_private_key(g_ossl.nid_ed25519, NULL, der, 32u);
+        }
+        /* 2. OpenHarmony HksKeyMaterial25519 (20B hdr + [32B pub] + 32B priv) */
+        if (der_len >= sizeof(struct HksKeyMaterial25519)) {
+            struct HksKeyMaterial25519 hdr;
+            memcpy(&hdr, der, sizeof(hdr));
+            if (hdr.keyAlg == HKS_ALG_ED25519) {
+                if ((hdr.keySize != 256u && hdr.keySize != 0u) ||
+                    hdr.priKeySize != 32u ||
+                    (hdr.pubKeySize != 0u && hdr.pubKeySize != 32u) ||
+                    (uint64_t)sizeof(hdr) + (uint64_t)hdr.pubKeySize + (uint64_t)hdr.priKeySize != (uint64_t)der_len) {
+                    return NULL;
+                }
+                const uint8_t *priv_raw = der + sizeof(hdr) + hdr.pubKeySize;
+                OSSL_PKEY *pk = g_ossl.EVP_PKEY_new_raw_private_key(g_ossl.nid_ed25519, NULL, priv_raw, 32u);
+                if (!pk) return NULL;
+                if (hdr.pubKeySize == 32u) {
+                    const uint8_t *pub_raw = der + sizeof(hdr);
+                    bool all_zero = true;
+                    for (size_t i = 0; i < 32u; ++i) {
+                        if (pub_raw[i] != 0u) { all_zero = false; break; }
+                    }
+                    if (!all_zero) {
+                        uint8_t derived_pub[32];
+                        size_t dplen = sizeof(derived_pub);
+                        if (g_ossl.EVP_PKEY_get_raw_public_key(pk, derived_pub, &dplen) != 1 ||
+                            dplen != 32u || memcmp(derived_pub, pub_raw, 32u) != 0) {
+                            secure_zero(derived_pub, sizeof(derived_pub));
+                            g_ossl.EVP_PKEY_free(pk);
+                            return NULL;
+                        }
+                        secure_zero(derived_pub, sizeof(derived_pub));
+                    }
+                }
+                return pk;
+            }
+        }
+        /* 3. Strict RFC 8410 PKCS#8 v0/v1 (OneAsymmetricKey) DER parser (BoringSSL + OpenSSL 3.x) */
+        bool matched_ed_oid = false;
+        OSSL_PKEY *pk = decode_ed25519_pkcs8_der(der, der_len, &matched_ed_oid);
+        if (pk || matched_ed_oid) return pk;
+        /* 4. Fallback to d2i_AutoPrivateKey (reject non-Ed25519 keys and trailing bytes) */
+        const uint8_t *p = der;
+        pk = g_ossl.d2i_AutoPrivateKey(NULL, &p, (long)der_len);
+        if (pk) {
+            if (p != der + der_len || g_ossl.EVP_PKEY_base_id(pk) != g_ossl.nid_ed25519) {
+                g_ossl.EVP_PKEY_free(pk);
+                return NULL;
+            }
+            return pk;
+        }
+        return NULL;
+    }
     int pkey_type = (alg == HKS_ALG_RSA) ? OSSL_EVP_PKEY_RSA : OSSL_EVP_PKEY_EC;
     const uint8_t *p = der;
     OSSL_PKEY *pk = g_ossl.d2i_PrivateKey(pkey_type, NULL, &p, (long)der_len);
@@ -2897,11 +5358,41 @@ static OSSL_PKEY *decode_private_pkey(uint32_t alg, const uint8_t *der, uint32_t
     return NULL;
 }
 
-static OSSL_PKEY *decode_public_pkey(const uint8_t *der, uint32_t der_len)
+static OSSL_PKEY *decode_public_pkey_for_alg(uint32_t alg_hint, const uint8_t *der, uint32_t der_len)
 {
+    if (!der || der_len == 0u) return NULL;
     const uint8_t *p = der;
     OSSL_PKEY *pk = g_ossl.d2i_PUBKEY(NULL, &p, (long)der_len);
-    if (pk) return pk;
+    if (pk) {
+        if (alg_hint == HKS_ALG_ED25519) {
+            if (p != der + der_len || g_ossl.EVP_PKEY_base_id(pk) != g_ossl.nid_ed25519) {
+                g_ossl.EVP_PKEY_free(pk);
+                return NULL;
+            }
+        }
+        return pk;
+    }
+    if ((alg_hint == HKS_ALG_ED25519 || alg_hint == 0u) &&
+        der_len >= sizeof(struct HksKeyMaterial25519)) {
+        struct HksKeyMaterial25519 hdr25519;
+        memcpy(&hdr25519, der, sizeof(hdr25519));
+        if (hdr25519.keyAlg == HKS_ALG_ED25519) {
+            if (g_ossl.nid_ed25519 <= 0 ||
+                (hdr25519.keySize != 256u && hdr25519.keySize != 0u) ||
+                hdr25519.pubKeySize != 32u ||
+                hdr25519.priKeySize != 0u ||
+                (uint64_t)sizeof(hdr25519) + (uint64_t)hdr25519.pubKeySize != (uint64_t)der_len) {
+                return NULL;
+            }
+            return g_ossl.EVP_PKEY_new_raw_public_key(g_ossl.nid_ed25519, NULL, der + sizeof(hdr25519), 32u);
+        }
+    }
+    if (alg_hint == HKS_ALG_ED25519) {
+        if (der_len == 32u && g_ossl.nid_ed25519 > 0) {
+            return g_ossl.EVP_PKEY_new_raw_public_key(g_ossl.nid_ed25519, NULL, der, 32u);
+        }
+        return NULL;
+    }
     if (der_len < sizeof(struct HksKeyMaterialPub)) return NULL;
     struct HksKeyMaterialPub hdr;
     memcpy(&hdr, der, sizeof(hdr));
@@ -2954,6 +5445,11 @@ static OSSL_PKEY *decode_public_pkey(const uint8_t *der, uint32_t der_len)
         return pk;
     }
     return NULL;
+}
+
+static OSSL_PKEY *decode_public_pkey(const uint8_t *der, uint32_t der_len)
+{
+    return decode_public_pkey_for_alg(0u, der, der_len);
 }
 
 static int extract_spki_from_x509_der(const uint8_t *cert_der, uint32_t cert_len,
@@ -3048,6 +5544,28 @@ static int export_hks_key_material_pub(uint32_t alg,
         hdr.nOrXSize = coord_len;
         hdr.eOrYSize = coord_len;
         hdr.dOrZSize = 0u;
+        memcpy(out, &hdr, sizeof(hdr));
+        *out_len = total;
+        return HKS_SUCCESS;
+    }
+    if (alg == HKS_ALG_ED25519) {
+        uint32_t total = (uint32_t)sizeof(struct HksKeyMaterial25519) + 32u;
+        if (total > out_cap) return HKS_ERROR_BUFFER_TOO_SMALL;
+        if (g_ossl.nid_ed25519 <= 0 || g_ossl.EVP_PKEY_base_id(pkey) != g_ossl.nid_ed25519) {
+            return HKS_ERROR_INVALID_PUBLIC_KEY;
+        }
+        size_t raw_len = 32u;
+        if (g_ossl.EVP_PKEY_get_raw_public_key(pkey, out + sizeof(struct HksKeyMaterial25519), &raw_len) != 1 ||
+            raw_len != 32u) {
+            return HKS_ERROR_INVALID_PUBLIC_KEY;
+        }
+        struct HksKeyMaterial25519 hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.keyAlg     = HKS_ALG_ED25519;
+        hdr.keySize    = 256u;
+        hdr.pubKeySize = 32u;
+        hdr.priKeySize = 0u;
+        hdr.reserved   = 0u;
         memcpy(out, &hdr, sizeof(hdr));
         *out_len = total;
         return HKS_SUCCESS;
@@ -3152,6 +5670,7 @@ static int km3_generate_asym_hw_locked(uint32_t alg,
     }
 
     memset(out_res, 0, sizeof(*out_res));
+    km_inflight_set_stage(DIJUN_KM_STAGE_ASYM_GEN);
     int32_t rc = km3_generate_key(kp, kcnt, NULL, 0, NULL, 0, NULL, 0, out_res);
     if (rc != 0 || !out_res->key_blob || out_res->key_blob_len == 0u ||
         out_res->cert_count == 0u || !out_res->certs || !out_res->certs[0].der) {
@@ -3197,6 +5716,95 @@ static int pack_km3_certs_blob(const struct km3_key_result *res, uint8_t *out, u
     return HKS_SUCCESS;
 }
 
+/* Verified against libdevice_cert_mgr_service.z.so ParseAppIdAndCert (0x96200..0x96464):
+ *   [u32 appIdLen (1..512)]
+ *   [appId bytes + zero pad to 4B boundary]
+ *   [u32 certLen (1..8192)]
+ *   [localAttestCert DER bytes]
+ * Never forges Huawei G2 hardware attestation; wraps local MiTEE KeyMint V3 leaf cert[0].
+ */
+#define DIJUN_DCM_ANON_MAX_APPID_LEN 512u
+#define DIJUN_DCM_ANON_MAX_CERT_LEN  8192u
+
+static int compute_attest_cache_hash(const uint8_t *chal, uint32_t chal_len,
+                                     const uint8_t *app_id, uint32_t app_id_len,
+                                     uint8_t out32[32])
+{
+    if (!chal || chal_len == 0u || !out32) return -1;
+    /* Preserve legacy SHA256(challenge) when app_id is absent for existing .mthw compatibility;
+     * bind both challenge and app_id via domain-separated SHA-256 whenever app_id is present so
+     * distinct app_ids sharing a challenge never reuse a stale hardware certificate. */
+    if (!app_id || app_id_len == 0u) {
+        return sha256_bytes(chal, chal_len, out32);
+    }
+    if (!g_ossl.EVP_MD_CTX_new || !g_ossl.EVP_sha256) return -1;
+    OSSL_MD_CTX *ctx = g_ossl.EVP_MD_CTX_new();
+    if (!ctx) return -1;
+    static const uint8_t kDomain[8] = { 'D', 'J', 'A', 'T', 'v', '2', 0, 0 };
+    unsigned int olen = 0u;
+    int ok = (g_ossl.EVP_DigestInit_ex(ctx, g_ossl.EVP_sha256(), NULL) == 1) &&
+             (g_ossl.EVP_DigestUpdate(ctx, kDomain, sizeof(kDomain)) == 1) &&
+             (g_ossl.EVP_DigestUpdate(ctx, &chal_len, sizeof(chal_len)) == 1) &&
+             (g_ossl.EVP_DigestUpdate(ctx, chal, chal_len) == 1) &&
+             (g_ossl.EVP_DigestUpdate(ctx, &app_id_len, sizeof(app_id_len)) == 1) &&
+             (g_ossl.EVP_DigestUpdate(ctx, app_id, app_id_len) == 1) &&
+             (g_ossl.EVP_DigestFinal_ex(ctx, out32, &olen) == 1) &&
+             (olen == 32u);
+    g_ossl.EVP_MD_CTX_free(ctx);
+    return ok ? 0 : -1;
+}
+
+static int pack_anon_attest_dcm_blob(const uint8_t *app_id, uint32_t app_id_len,
+                                     const uint8_t *cert_der, uint32_t cert_len,
+                                     uint8_t *out, uint32_t cap, uint32_t *out_len)
+{
+    if (!out || !out_len) return HKS_ERROR_NULL_POINTER;
+    if (!app_id || app_id_len == 0u || app_id_len > DIJUN_DCM_ANON_MAX_APPID_LEN) {
+        return HKS_ERROR_INVALID_ARGUMENT;
+    }
+    if (!cert_der || cert_len == 0u || cert_len > DIJUN_DCM_ANON_MAX_CERT_LEN) {
+        return HKS_ERROR_HARDWARE_FAILURE;
+    }
+    uint32_t aligned_app = (app_id_len + 3u) & ~3u;
+    uint64_t total = 4ULL + (uint64_t)aligned_app + 4ULL + (uint64_t)cert_len;
+    if (total > (uint64_t)cap) {
+        return HKS_ERROR_BUFFER_TOO_SMALL;
+    }
+    uint32_t pos = 0u;
+    memcpy(out + pos, &app_id_len, 4u);
+    pos += 4u;
+    memset(out + pos, 0, aligned_app);
+    memcpy(out + pos, app_id, app_id_len);
+    pos += aligned_app;
+    memcpy(out + pos, &cert_len, 4u);
+    pos += 4u;
+    memcpy(out + pos, cert_der, cert_len);
+    pos += cert_len;
+    *out_len = pos;
+    return HKS_SUCCESS;
+}
+
+static int extract_first_cert_from_km3_blob(const uint8_t *certs_blob, uint32_t certs_blob_len,
+                                            const uint8_t **out_der, uint32_t *out_der_len)
+{
+    if (!certs_blob || certs_blob_len < 12u || !out_der || !out_der_len) {
+        return HKS_ERROR_HARDWARE_FAILURE;
+    }
+    uint32_t count = 0u, c0_len = 0u;
+    memcpy(&count, certs_blob, 4u);
+    memcpy(&c0_len, certs_blob + 4u, 4u);
+    if (count < 1u || c0_len == 0u || c0_len > DIJUN_DCM_ANON_MAX_CERT_LEN) {
+        return HKS_ERROR_HARDWARE_FAILURE;
+    }
+    uint64_t aligned_c0 = ((uint64_t)c0_len + 3ULL) & ~3ULL;
+    if (8ULL + aligned_c0 > (uint64_t)certs_blob_len) {
+        return HKS_ERROR_HARDWARE_FAILURE;
+    }
+    *out_der = certs_blob + 8u;
+    *out_der_len = c0_len;
+    return HKS_SUCCESS;
+}
+
 static int km3_direct_sign_locked(const uint8_t *km3_blob, uint32_t km3_len,
                                   uint32_t alg, uint32_t digest, uint32_t padding,
                                   const uint8_t *msg, uint32_t msg_len,
@@ -3214,6 +5822,7 @@ static int km3_direct_sign_locked(const uint8_t *km3_blob, uint32_t km3_len,
     }
 
     km3_op_t *op = NULL;
+    km_inflight_set_stage(DIJUN_KM_STAGE_SIGN_BEGIN);
     int32_t rc = km3_begin(KM3_PURPOSE_SIGN, km3_blob, km3_len, sp, scnt, NULL, &op, NULL, NULL, NULL);
     if (rc != 0 || !op) {
         if (op) km3_op_abort(op);
@@ -3223,6 +5832,7 @@ static int km3_direct_sign_locked(const uint8_t *km3_blob, uint32_t km3_len,
     while (msg_len - sent > 8192u) {
         uint8_t *uout = NULL;
         uint32_t ulen = 0;
+        km_inflight_set_stage(DIJUN_KM_STAGE_SIGN_UPDATE);
         rc = km3_op_update(op, msg + sent, 8192u, NULL, &uout, &ulen);
         free(uout);
         if (rc != 0) {
@@ -3233,6 +5843,7 @@ static int km3_direct_sign_locked(const uint8_t *km3_blob, uint32_t km3_len,
     }
     uint8_t *sig = NULL;
     uint32_t slen = 0;
+    km_inflight_set_stage(DIJUN_KM_STAGE_SIGN_FINISH);
     rc = km3_op_finish(op, msg + sent, msg_len - sent, NULL, 0, NULL, &sig, &slen);
     if (rc != 0 || !sig || slen == 0u) {
         free(sig);
@@ -3266,6 +5877,7 @@ static int km3_direct_rsa_decrypt_locked(const uint8_t *km3_blob, uint32_t km3_l
         dp[dcnt++] = km3_param_i32(KM3_TAG_PADDING, KM3_PAD_RSA_PKCS1_ENCRYPT);
     }
     km3_op_t *op = NULL;
+    km_inflight_set_stage(DIJUN_KM_STAGE_DEC_BEGIN);
     int32_t rc = km3_begin(KM3_PURPOSE_DECRYPT, km3_blob, km3_len, dp, dcnt, NULL, &op, NULL, NULL, NULL);
     if (rc != 0 || !op) {
         if (op) km3_op_abort(op);
@@ -3273,6 +5885,7 @@ static int km3_direct_rsa_decrypt_locked(const uint8_t *km3_blob, uint32_t km3_l
     }
     uint8_t *pt = NULL;
     uint32_t plen = 0;
+    km_inflight_set_stage(DIJUN_KM_STAGE_DEC_FINISH);
     rc = km3_op_finish(op, in, in_len, NULL, 0, NULL, &pt, &plen);
     if (rc != 0 || !pt) {
         free(pt);
@@ -3300,16 +5913,48 @@ static int do_asym_sign_verify(bool is_sign,
                                uint8_t *sig_io, uint32_t sig_cap_or_len, uint32_t *out_sig_len)
 {
     OSSL_PKEY *pkey = is_sign ? decode_private_pkey(alg, priv_der, priv_len)
-                              : (pub_len > 0 ? decode_public_pkey(pub_der, pub_len)
+                              : (pub_len > 0 ? decode_public_pkey_for_alg(alg, pub_der, pub_len)
                                              : decode_private_pkey(alg, priv_der, priv_len));
     if (!pkey) return is_sign ? HKS_ERROR_INVALID_PRIVATE_KEY : HKS_ERROR_INVALID_PUBLIC_KEY;
 
-    const OSSL_MD *md = select_md(digest == HKS_DIGEST_NONE ? HKS_DIGEST_SHA256 : digest);
     OSSL_MD_CTX *mctx = g_ossl.EVP_MD_CTX_new();
     if (!mctx) {
         g_ossl.EVP_PKEY_free(pkey);
         return HKS_ERROR_MALLOC_FAIL;
     }
+
+    if (alg == HKS_ALG_ED25519) {
+        const uint8_t *safe_msg = msg ? msg : (const uint8_t *)"";
+        int rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
+        if (is_sign) {
+            if (!sig_io || !out_sig_len) {
+                rc = HKS_ERROR_NULL_POINTER;
+            } else if (sig_cap_or_len < 64u) {
+                rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            } else if (g_ossl.EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey) == 1) {
+                size_t slen = sig_cap_or_len;
+                if (g_ossl.EVP_DigestSign(mctx, sig_io, &slen, safe_msg, msg_len) == 1 &&
+                    slen == 64u) {
+                    *out_sig_len = (uint32_t)slen;
+                    rc = HKS_SUCCESS;
+                }
+            }
+        } else {
+            if (!sig_io || sig_cap_or_len != 64u) {
+                rc = HKS_ERROR_VERIFICATION_FAILED;
+            } else if (g_ossl.EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) == 1 &&
+                       g_ossl.EVP_DigestVerify(mctx, sig_io, sig_cap_or_len, safe_msg, msg_len) == 1) {
+                rc = HKS_SUCCESS;
+            } else {
+                rc = HKS_ERROR_VERIFICATION_FAILED;
+            }
+        }
+        g_ossl.EVP_MD_CTX_free(mctx);
+        g_ossl.EVP_PKEY_free(pkey);
+        return rc;
+    }
+
+    const OSSL_MD *md = select_md(digest == HKS_DIGEST_NONE ? HKS_DIGEST_SHA256 : digest);
 
     OSSL_PKEY_CTX *pctx = NULL;
     int rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
@@ -3438,9 +6083,23 @@ static int unpack_km_wire(const uint8_t *payload, uint32_t len,
     return HKS_SUCCESS;
 }
 
+static int pack_km_resp0_preserve(uint8_t *resp, uint32_t resp_cap, uint32_t *out_resp_len)
+{
+    if (!resp || !out_resp_len) return HKS_ERROR_NULL_POINTER;
+    if (sizeof(struct dijun_km_wire_hdr) > resp_cap) return HKS_ERROR_BUFFER_TOO_SMALL;
+    struct dijun_km_wire_hdr wh;
+    memset(&wh, 0, sizeof(wh));
+    /* present_mask = 0 preserves caller's out0->size in huks_ca_hdi.c (matches stock
+     * HksCoreSignVerifyThreeStageUpdate / Mac / Agree / Derive which do not zero outData->size). */
+    memcpy(resp, &wh, sizeof(wh));
+    *out_resp_len = (uint32_t)sizeof(wh);
+    return HKS_SUCCESS;
+}
+
 static int pack_km_resp1(const uint8_t *b0, uint32_t l0,
                          uint8_t *resp, uint32_t resp_cap, uint32_t *out_resp_len)
 {
+    if (!resp || !out_resp_len) return HKS_ERROR_NULL_POINTER;
     if (sizeof(struct dijun_km_wire_hdr) + (uint64_t)l0 > resp_cap) return HKS_ERROR_BUFFER_TOO_SMALL;
     struct dijun_km_wire_hdr wh;
     memset(&wh, 0, sizeof(wh));
@@ -3511,10 +6170,15 @@ static int resolve_session_cipher_purpose(uint32_t purpose,
 static bool aes_session_can_stream(const struct km_session *s, bool *out_enc)
 {
     bool enc = false;
-    if (!s || s->alg != HKS_ALG_AES || s->user_auth_type != 0u) return false;
+    if (!s || s->alg != HKS_ALG_AES) return false;
     if (s->key_size != 128u && s->key_size != 192u && s->key_size != 256u) return false;
     if (s->secret_len != s->key_size / 8u) return false;
     if (resolve_session_cipher_purpose(s->purpose, s->purpose_explicit, s->has_ae_tag, &enc) != 1) {
+        return false;
+    }
+    if (s->user_auth_type != 0u &&
+        !djtk_purpose_is_exempt(s->has_key_auth_purpose, s->key_purpose, s->key_auth_purpose,
+                                enc ? HKS_KEY_PURPOSE_ENCRYPT : HKS_KEY_PURPOSE_DECRYPT)) {
         return false;
     }
     if (s->block_mode == HKS_MODE_GCM) {
@@ -3747,6 +6411,8 @@ int32_t dijun_km_dispatch(int client_fd,
     }
 
     pthread_mutex_lock(&g_km_mu);
+    uint64_t km_t0 = sec_diag_mono_ms();
+    uint32_t km_seq = km_inflight_begin(peer_uid, (uint32_t)opcode, DIJUN_KM_STAGE_DISPATCH, km_t0);
 
     /* baseline-P1: Serve kernel CSPRNG random bytes and local session ABORT BEFORE the
      * KeyMint hardware gate so CleanFile random wipes and session cleanup never suffer
@@ -3785,7 +6451,9 @@ int32_t dijun_km_dispatch(int client_fd,
                 }
             }
         }
+        km_inflight_end();
         pthread_mutex_unlock(&g_km_mu);
+        km_maybe_log_slow(km_seq, peer_uid, opcode, 0u, frc, km_t0);
         return frc;
     }
 
@@ -3793,12 +6461,16 @@ int32_t dijun_km_dispatch(int client_fd,
     if (ensure_hw_ready_locked() != HKS_SUCCESS) {
         sec_diag_log_km_err_detail("HW_FAILCLOSED", "keymint_offline", HKS_ERROR_HARDWARE_FAILURE,
                                    peer_uid, opcode, 0u, 0u, 0u, req_len, 0, 0, NULL, 0u);
+        km_inflight_end();
         pthread_mutex_unlock(&g_km_mu);
+        km_maybe_log_slow(km_seq, peer_uid, opcode, 0u, HKS_ERROR_HARDWARE_FAILURE, km_t0);
         return HKS_ERROR_HARDWARE_FAILURE;
     }
 
     if (opcode == DIJUN_KM_OP_MODULE_INIT) {
+        km_inflight_end();
         pthread_mutex_unlock(&g_km_mu);
+        km_maybe_log_slow(km_seq, peer_uid, opcode, 0u, HKS_SUCCESS, km_t0);
         return HKS_SUCCESS;
     }
 
@@ -3808,7 +6480,9 @@ int32_t dijun_km_dispatch(int client_fd,
     if (rc != HKS_SUCCESS) {
         sec_diag_log_km_err_detail("KM_UNPACK", "wire_hdr", rc, peer_uid,
                                    opcode, 0u, 0u, 0u, req_len, 0, 0, NULL, 0u);
+        km_inflight_end();
         pthread_mutex_unlock(&g_km_mu);
+        km_maybe_log_slow(km_seq, peer_uid, opcode, 0u, rc, km_t0);
         return rc;
     }
 
@@ -3825,6 +6499,9 @@ int32_t dijun_km_dispatch(int client_fd,
     int diag_has_tag = 0, diag_has_plen = 0;
     const uint8_t *diag_ps = NULL;
     uint32_t diag_ps_len = 0u;
+    struct dijun_key_auth_binding_plain upg_auth_bind;
+    bool upg_has_auth_bind = false;
+    memset(&upg_auth_bind, 0, sizeof(upg_auth_bind));
 
     switch (opcode) {
     case DIJUN_KM_OP_GENERATE_KEY: {
@@ -3832,16 +6509,28 @@ int32_t dijun_km_dispatch(int client_fd,
         diag_ps = b[1];
         diag_ps_len = wh.blob_lens[1];
         rc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
-        if (rc != HKS_SUCCESS || !pp.has_alg || !pp.has_key_size) {
+        if (rc != HKS_SUCCESS || !pp.has_alg || (!pp.has_key_size && pp.alg != HKS_ALG_ED25519)) {
             diag_detail = "paramset";
             rc = HKS_ERROR_INVALID_ARGUMENT;
             break;
         }
+        if (pp.alg == HKS_ALG_ED25519 && !pp.has_key_size) {
+            pp.key_size = 256u;
+        }
         diag_alg = pp.alg;
+        km_inflight_set_alg(pp.alg);
         diag_mode = pp.block_mode;
         diag_purpose = pp.purpose;
         uint32_t seal_cap = (wh.aux_u32 > 0u && wh.aux_u32 < (uint32_t)sizeof(work))
                             ? wh.aux_u32 : (uint32_t)sizeof(work);
+        if (!resp_payload || !out_resp_len || seal_cap < DIJUN_OUTER_MTHW_FIXED_LEN ||
+            (uint64_t)sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN > (uint64_t)resp_cap) {
+            diag_detail = "resp_cap";
+            rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            break;
+        }
+        struct dijun_alias_scope ascope;
+        build_alias_scope(&pp, &ascope);
         uint32_t req_uauth = (!pp.no_auth_required && pp.has_user_auth_type) ? pp.user_auth_type : 0u;
 
         if (pp.alg == HKS_ALG_AES || pp.alg == HKS_ALG_HMAC) {
@@ -3862,7 +6551,7 @@ int32_t dijun_km_dispatch(int client_fd,
                                         pp.alg, pp.key_size, pp.purpose, pp.digest, pp.padding, pp.block_mode,
                                         req_uauth, secret, secret_len, NULL, 0u,
                                         0u, NULL, 0u, NULL, false,
-                                        b[0], wh.blob_lens[0], work, seal_cap, &work_len);
+                                        &ascope, b[0], wh.blob_lens[0], work, seal_cap, &work_len, NULL);
         } else if (pp.alg == HKS_ALG_ECDH) {
             int nid = (pp.key_size == 256u) ? OSSL_NID_P256 :
                       (pp.key_size == 384u) ? OSSL_NID_P384 :
@@ -3890,7 +6579,34 @@ int32_t dijun_km_dispatch(int client_fd,
                                         pp.alg, pp.key_size, pp.purpose, pp.digest, pp.padding, pp.block_mode,
                                         req_uauth, secret, secret_len, pub_spki, pub_len,
                                         0u, NULL, 0u, NULL, false,
-                                        b[0], wh.blob_lens[0], work, seal_cap, &work_len);
+                                        &ascope, b[0], wh.blob_lens[0], work, seal_cap, &work_len, NULL);
+        } else if (pp.alg == HKS_ALG_ED25519) {
+            if (pp.key_size != 256u) { rc = HKS_ERROR_INVALID_KEY_INFO; break; }
+            OSSL_PKEY *pkey = generate_ed25519_pkey();
+            if (!pkey) { rc = HKS_ERROR_CRYPTO_ENGINE_ERROR; break; }
+            size_t raw_priv_len = sizeof(secret);
+            if (g_ossl.EVP_PKEY_get_raw_private_key(pkey, secret, &raw_priv_len) != 1 ||
+                raw_priv_len != 32u) {
+                g_ossl.EVP_PKEY_free(pkey);
+                rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
+                break;
+            }
+            secret_len = 32u;
+            int plen = g_ossl.i2d_PUBKEY(pkey, NULL);
+            if (plen <= 0 || (uint32_t)plen > sizeof(pub_spki)) {
+                g_ossl.EVP_PKEY_free(pkey);
+                rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
+                break;
+            }
+            uint8_t *pp_p = pub_spki;
+            g_ossl.i2d_PUBKEY(pkey, &pp_p);
+            pub_len = (uint32_t)plen;
+            g_ossl.EVP_PKEY_free(pkey);
+            rc = seal_keyblob_hw_locked(peer_uid, DIJUN_MTHW_KIND_KM3_WRAPPED,
+                                        pp.alg, pp.key_size, pp.purpose, pp.digest, pp.padding, pp.block_mode,
+                                        req_uauth, secret, secret_len, pub_spki, pub_len,
+                                        0u, NULL, 0u, NULL, false,
+                                        &ascope, b[0], wh.blob_lens[0], work, seal_cap, &work_len, NULL);
         } else if (pp.alg == HKS_ALG_ECC || pp.alg == HKS_ALG_RSA) {
             struct km3_key_result kres;
             rc = km3_generate_asym_hw_locked(pp.alg, pp.key_size, pp.purpose,
@@ -3906,7 +6622,8 @@ int32_t dijun_km_dispatch(int client_fd,
                 if (pp.challenge && pp.challenge_len > 0u && kres.cert_count >= 4u) {
                     cblob = (uint8_t *)malloc(DIJUN_MAX_CERTS_BLOB);
                     if (cblob && pack_km3_certs_blob(&kres, cblob, DIJUN_MAX_CERTS_BLOB, &cblen) == HKS_SUCCESS &&
-                        sha256_bytes(pp.challenge, pp.challenge_len, chal_hash) == 0) {
+                        compute_attest_cache_hash(pp.challenge, pp.challenge_len,
+                                                  pp.app_id, pp.app_id_len, chal_hash) == 0) {
                         ccnt = 4u;
                         has_c = true;
                     }
@@ -3915,8 +6632,11 @@ int32_t dijun_km_dispatch(int client_fd,
                                             pp.alg, pp.key_size, pp.purpose, pp.digest, pp.padding, pp.block_mode,
                                             req_uauth, kres.key_blob, kres.key_blob_len, pub_spki, pub_len,
                                             ccnt, cblob, cblen, chal_hash, has_c,
-                                            b[0], wh.blob_lens[0], work, seal_cap, &work_len);
-                if (rc != HKS_SUCCESS) (void)km3_delete_key(kres.key_blob, kres.key_blob_len);
+                                            &ascope, b[0], wh.blob_lens[0], work, seal_cap, &work_len, NULL);
+                if (rc != HKS_SUCCESS) {
+                    km_inflight_set_stage(DIJUN_KM_STAGE_DELETE_KEY);
+                    (void)km3_delete_key(kres.key_blob, kres.key_blob_len);
+                }
                 free(cblob);
                 km3_free_key_result(&kres);
             } else if ((!pp.challenge || pp.challenge_len == 0u) && ensure_hw_ready_locked() == HKS_SUCCESS) {
@@ -3948,7 +6668,7 @@ int32_t dijun_km_dispatch(int client_fd,
                                                     pp.alg, pp.key_size, pp.purpose, pp.digest, pp.padding, pp.block_mode,
                                                     req_uauth, secret, secret_len, pub_spki, pub_len,
                                                     0u, NULL, 0u, NULL, false,
-                                                    b[0], wh.blob_lens[0], work, seal_cap, &work_len);
+                                                    &ascope, b[0], wh.blob_lens[0], work, seal_cap, &work_len, NULL);
                         if (rc == HKS_SUCCESS) {
                             sec_diag_log_km_err_detail("GEN_KEY_ASYM", "km3_wrapped_fallback_ok", 0, peer_uid,
                                                        pp.alg, pp.block_mode, pp.purpose, 0u, pp.key_size, 0, 0, NULL, 0u);
@@ -3978,6 +6698,7 @@ int32_t dijun_km_dispatch(int client_fd,
             break;
         }
         diag_alg = pp.alg;
+        km_inflight_set_alg(pp.alg);
         diag_mode = pp.block_mode;
         diag_purpose = pp.purpose;
         if (pp.alg == HKS_ALG_AES || pp.alg == HKS_ALG_HMAC) {
@@ -3985,8 +6706,15 @@ int32_t dijun_km_dispatch(int client_fd,
             memcpy(secret, b[2], wh.blob_lens[2]);
             secret_len = wh.blob_lens[2];
             if (!pp.has_key_size) pp.key_size = secret_len * 8u;
+        } else if (pp.alg == HKS_ALG_ED25519 && pp.has_key_size && pp.key_size != 256u) {
+            rc = HKS_ERROR_INVALID_KEY_INFO;
+            break;
+        } else if (pp.alg == HKS_ALG_ED25519 && pp.has_import_type && pp.import_type > HKS_KEY_TYPE_KEY_PAIR) {
+            rc = HKS_ERROR_INVALID_ARGUMENT;
+            break;
         } else if (pp.import_type == HKS_KEY_TYPE_PUBLIC_KEY) {
-            OSSL_PKEY *pub = decode_public_pkey(b[2], wh.blob_lens[2]);
+            if (pp.alg == HKS_ALG_ED25519 && !pp.has_key_size) pp.key_size = 256u;
+            OSSL_PKEY *pub = decode_public_pkey_for_alg(pp.alg, b[2], wh.blob_lens[2]);
             if (!pub) { rc = HKS_ERROR_INVALID_PUBLIC_KEY; break; }
             int plen = g_ossl.i2d_PUBKEY(pub, NULL);
             if (plen <= 0 || (uint32_t)plen > sizeof(pub_spki)) {
@@ -4001,33 +6729,63 @@ int32_t dijun_km_dispatch(int client_fd,
             secret[0] = 0xA5;
             secret_len = 1u;
         } else {
+            if (pp.alg == HKS_ALG_ED25519 && !pp.has_key_size) pp.key_size = 256u;
             OSSL_PKEY *priv = decode_private_pkey(pp.alg, b[2], wh.blob_lens[2]);
             if (!priv) { rc = HKS_ERROR_INVALID_PRIVATE_KEY; break; }
-            int dlen = g_ossl.i2d_PrivateKey(priv, NULL);
-            if (dlen <= 0 || (uint32_t)dlen > sizeof(secret)) {
-                g_ossl.EVP_PKEY_free(priv);
-                rc = HKS_ERROR_INVALID_PRIVATE_KEY;
-                break;
-            }
-            uint8_t *dp = secret;
-            g_ossl.i2d_PrivateKey(priv, &dp);
-            secret_len = (uint32_t)dlen;
-            int plen = g_ossl.i2d_PUBKEY(priv, NULL);
-            if (plen > 0 && (uint32_t)plen <= sizeof(pub_spki)) {
+            if (pp.alg == HKS_ALG_ED25519) {
+                /* BoringSSL i2d_PrivateKey returns -1 for Ed25519; seal exact 32B raw seed. */
+                size_t raw_priv_len = sizeof(secret);
+                if (g_ossl.EVP_PKEY_get_raw_private_key(priv, secret, &raw_priv_len) != 1 ||
+                    raw_priv_len != 32u) {
+                    g_ossl.EVP_PKEY_free(priv);
+                    rc = HKS_ERROR_INVALID_PRIVATE_KEY;
+                    break;
+                }
+                secret_len = 32u;
+                int plen = g_ossl.i2d_PUBKEY(priv, NULL);
+                if (plen <= 0 || (uint32_t)plen > sizeof(pub_spki)) {
+                    g_ossl.EVP_PKEY_free(priv);
+                    rc = HKS_ERROR_INVALID_PRIVATE_KEY;
+                    break;
+                }
                 uint8_t *pp_ptr = pub_spki;
                 g_ossl.i2d_PUBKEY(priv, &pp_ptr);
                 pub_len = (uint32_t)plen;
+            } else {
+                int dlen = g_ossl.i2d_PrivateKey(priv, NULL);
+                if (dlen <= 0 || (uint32_t)dlen > sizeof(secret)) {
+                    g_ossl.EVP_PKEY_free(priv);
+                    rc = HKS_ERROR_INVALID_PRIVATE_KEY;
+                    break;
+                }
+                uint8_t *dp = secret;
+                g_ossl.i2d_PrivateKey(priv, &dp);
+                secret_len = (uint32_t)dlen;
+                int plen = g_ossl.i2d_PUBKEY(priv, NULL);
+                if (plen > 0 && (uint32_t)plen <= sizeof(pub_spki)) {
+                    uint8_t *pp_ptr = pub_spki;
+                    g_ossl.i2d_PUBKEY(priv, &pp_ptr);
+                    pub_len = (uint32_t)plen;
+                }
             }
             g_ossl.EVP_PKEY_free(priv);
         }
         uint32_t seal_cap = (wh.aux_u32 > 0u && wh.aux_u32 < (uint32_t)sizeof(work))
                             ? wh.aux_u32 : (uint32_t)sizeof(work);
+        if (!resp_payload || !out_resp_len || seal_cap < DIJUN_OUTER_MTHW_FIXED_LEN ||
+            (uint64_t)sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN > (uint64_t)resp_cap) {
+            diag_detail = "resp_cap";
+            rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            break;
+        }
+        struct dijun_alias_scope ascope_imp;
+        build_alias_scope(&pp, &ascope_imp);
         uint32_t req_uauth_imp = (!pp.no_auth_required && pp.has_user_auth_type) ? pp.user_auth_type : 0u;
         rc = seal_keyblob_hw_locked(peer_uid, DIJUN_MTHW_KIND_KM3_WRAPPED,
                                     pp.alg, pp.key_size, pp.purpose, pp.digest, pp.padding, pp.block_mode,
                                     req_uauth_imp, secret, secret_len, pub_spki, pub_len,
                                     0u, NULL, 0u, NULL, false,
-                                    b[0], wh.blob_lens[0], work, seal_cap, &work_len);
+                                    &ascope_imp, b[0], wh.blob_lens[0], work, seal_cap, &work_len, NULL);
         if (rc == HKS_SUCCESS) {
             rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
         } else {
@@ -4048,13 +6806,44 @@ int32_t dijun_km_dispatch(int client_fd,
             break;
         }
         diag_alg = pp.alg;
+        km_inflight_set_alg(pp.alg);
         diag_mode = pp.block_mode;
         diag_purpose = pp.purpose;
+        uint8_t wrap_ext_ref[DIJUN_EXT_KEY_REF_LEN];
+        memset(wrap_ext_ref, 0, sizeof(wrap_ext_ref));
         rc = unseal_keyblob_hw_locked(peer_uid, b[1], wh.blob_lens[1], &mhdr,
                                       secret, sizeof(secret), &secret_len,
                                       pub_spki, sizeof(pub_spki), &pub_len,
-                                      NULL, NULL, NULL, NULL, &diag_detail);
-        if (rc != HKS_SUCCESS) break;
+                                      wrap_ext_ref, NULL, NULL, NULL, &diag_detail);
+        if (rc != HKS_SUCCESS) { secure_zero(wrap_ext_ref, sizeof(wrap_ext_ref)); break; }
+        /* b[3] carries the newly imported key's paramSet (its own timeout/ATL/enrolledIds/uid);
+         * NEVER feed b[3] as op_ps for wrapping key b[1] or it contaminates wrapping-key policy.
+         * Enforce only wrapping key's sealed .auth plus optional foreground HKS_TAG_FRONT_USER_ID. */
+        rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                           wrap_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                           HKS_KEY_PURPOSE_UNWRAP,
+                                           NULL, 0u,
+                                           NULL, 0u, 0u, 0u,
+                                           pp.auth_token, pp.auth_token_len);
+        if (rc == HKS_SUCCESS) {
+            uint32_t wrap_req_ua = 0u;
+            memcpy(&wrap_req_ua, mhdr.reserved, sizeof(wrap_req_ua));
+            if ((wrap_req_ua & 0xFFFFu) != 0u &&
+                pp.auth_token && pp.auth_token_len == DIJUN_DJTK_WIRE_SIZE) {
+                struct djtk_auth_param_meta wrap_op_meta;
+                if (parse_hks_auth_meta(b[3], wh.blob_lens[3], &wrap_op_meta) != HKS_SUCCESS ||
+                    wrap_op_meta.has_dup_conflict) {
+                    rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                } else if (wrap_op_meta.has_front_user_id) {
+                    int32_t wtok_uid = (int32_t)djtk_read_le32(pp.auth_token + 8u);
+                    if (wrap_op_meta.front_user_id < 0 || wtok_uid != wrap_op_meta.front_user_id) {
+                        rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                    }
+                }
+            }
+        }
+        secure_zero(wrap_ext_ref, sizeof(wrap_ext_ref));
+        if (rc != HKS_SUCCESS) { diag_detail = "user_not_authenticated"; break; }
 
         uint32_t aad_len_w = 0;
         memcpy(&aad_len_w, b[2] + 12, 4);
@@ -4089,12 +6878,23 @@ int32_t dijun_km_dispatch(int client_fd,
         uint32_t ksz_out  = pp.has_key_size ? pp.key_size : (pt_len * 8u);
         uint32_t seal_cap = (wh.aux_u32 > 0u && wh.aux_u32 < (uint32_t)sizeof(work))
                             ? wh.aux_u32 : (uint32_t)sizeof(work);
+        if (!resp_payload || !out_resp_len || seal_cap < DIJUN_OUTER_MTHW_FIXED_LEN ||
+            (uint64_t)sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN > (uint64_t)resp_cap) {
+            secure_zero(pt, sizeof(pt));
+            diag_detail = "resp_cap";
+            rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            break;
+        }
+        /* b[0] is wrappingKeyAlias (the parent wrapping key), NOT the newly imported key's alias.
+         * Use pp.key_alias (HKS_TAG_KEY_ALIAS) if provided, otherwise do not bind to wrappingKeyAlias. */
+        struct dijun_alias_scope ascope_w;
+        build_alias_scope(&pp, &ascope_w);
         uint32_t req_uauth_w = (!pp.no_auth_required && pp.has_user_auth_type) ? pp.user_auth_type : 0u;
         rc = seal_keyblob_hw_locked(peer_uid, DIJUN_MTHW_KIND_KM3_WRAPPED,
                                     alg_out, ksz_out, pp.purpose, pp.digest, pp.padding, pp.block_mode,
                                     req_uauth_w, pt, pt_len, NULL, 0u,
                                     0u, NULL, 0u, NULL, false,
-                                    b[0], wh.blob_lens[0], work, seal_cap, &work_len);
+                                    &ascope_w, pp.key_alias, pp.key_alias_len, work, seal_cap, &work_len, NULL);
         secure_zero(pt, sizeof(pt));
         if (rc == HKS_SUCCESS) {
             rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
@@ -4114,10 +6914,11 @@ int32_t dijun_km_dispatch(int client_fd,
         diag_purpose = mhdr.purpose;
         OSSL_PKEY *pkey = NULL;
         if (pub_len > 0u) {
-            pkey = decode_public_pkey(pub_spki, pub_len);
+            pkey = decode_public_pkey_for_alg(mhdr.alg, pub_spki, pub_len);
         }
         if (!pkey && mhdr.key_kind == DIJUN_MTHW_KIND_KM3_WRAPPED &&
-            (mhdr.alg == HKS_ALG_RSA || mhdr.alg == HKS_ALG_ECC || mhdr.alg == HKS_ALG_ECDH) && secret_len > 1u) {
+            (mhdr.alg == HKS_ALG_RSA || mhdr.alg == HKS_ALG_ECC ||
+             mhdr.alg == HKS_ALG_ECDH || mhdr.alg == HKS_ALG_ED25519) && secret_len > 1u) {
             pkey = decode_private_pkey(mhdr.alg, secret, secret_len);
         }
         if (!pkey) {
@@ -4137,8 +6938,19 @@ int32_t dijun_km_dispatch(int client_fd,
 
     case DIJUN_KM_OP_DELETE_KEY: {
         diag_op = "DELETE_KEY";
+        diag_ps = b[1];
+        diag_ps_len = wh.blob_lens[1];
         diag_in_len = wh.blob_lens[0];
         rc = HKS_SUCCESS;
+        memset(&pp, 0, sizeof(pp));
+        if (b[1] && wh.blob_lens[1] > 0u) {
+            int prc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
+            if (prc != HKS_SUCCESS) {
+                diag_detail = "paramset";
+                rc = prc;
+                break;
+            }
+        }
         if (b[0] && wh.blob_lens[0] > 0u) {
             struct dijun_mthw_hdr dhdr;
             uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN];
@@ -4150,7 +6962,9 @@ int32_t dijun_km_dispatch(int client_fd,
                 diag_detail = "perm_uid_mismatch";
                 rc = HKS_ERROR_NO_PERMISSION;
             } else {
-                delete_alias_refs_locked(peer_uid, b[0], wh.blob_lens[0]);
+                struct dijun_alias_scope dscope;
+                build_alias_scope(&pp, &dscope);
+                delete_alias_refs_locked(peer_uid, &dscope, b[0], wh.blob_lens[0]);
             }
         }
         break;
@@ -4171,6 +6985,22 @@ int32_t dijun_km_dispatch(int client_fd,
         diag_ps = b[1];
         diag_ps_len = wh.blob_lens[1];
         diag_in_len = wh.blob_lens[0];
+
+        /* Codex R2 P0-D: Pre-validate output buffer capacity (both caller aux_u32 and wire
+         * resp_cap) BEFORE touching KeyMint or writing any new .mthw file; NEVER treat
+         * aux_u32 == 0 as unbounded sizeof(work). */
+        uint32_t min_resp_bytes = (uint32_t)sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN;
+        if (wh.aux_u32 < DIJUN_OUTER_MTHW_FIXED_LEN) {
+            diag_detail = "out_cap_small";
+            rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            break;
+        }
+        if (resp_cap < min_resp_bytes) {
+            diag_detail = "resp_cap_small";
+            rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            break;
+        }
+
         rc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
         if (rc != HKS_SUCCESS) {
             diag_detail = "paramset";
@@ -4185,37 +7015,101 @@ int32_t dijun_km_dispatch(int client_fd,
                                       pub_spki, sizeof(pub_spki), &pub_len,
                                       old_ext_ref, &fhdr, &old_certs, &old_certs_len, &diag_detail);
         if (rc != HKS_SUCCESS) break;
+        {
+            uint32_t upg_req_auth = (fhdr.has_chal >> 16) & 0xFFFFu;
+            if (upg_req_auth != 0u) {
+                int brc = (mhdr.magic == DIJUN_MTHW_MAGIC)
+                              ? load_key_auth_binding_locked(peer_uid, old_ext_ref, upg_req_auth,
+                                                             true, &upg_auth_bind)
+                              : -1;
+                if (brc != 1) {
+                    free(old_certs);
+                    secure_zero(old_ext_ref, sizeof(old_ext_ref));
+                    secure_zero(&upg_auth_bind, sizeof(upg_auth_bind));
+                    diag_detail = "auth_bind";
+                    rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                    break;
+                }
+                upg_has_auth_bind = true;
+            }
+        }
 
-        uint32_t seal_cap = (wh.aux_u32 > 0u && wh.aux_u32 < (uint32_t)sizeof(work))
+        uint32_t seal_cap = (wh.aux_u32 < (uint32_t)sizeof(work))
                             ? wh.aux_u32 : (uint32_t)sizeof(work);
+        if (!resp_payload || !out_resp_len || seal_cap < DIJUN_OUTER_MTHW_FIXED_LEN ||
+            (uint64_t)sizeof(struct dijun_km_wire_hdr) + DIJUN_OUTER_MTHW_FIXED_LEN > (uint64_t)resp_cap) {
+            free(old_certs);
+            secure_zero(old_ext_ref, sizeof(old_ext_ref));
+            diag_detail = "resp_cap";
+            rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            break;
+        }
+        bool did_km3_upgrade = false;
         if (mhdr.key_kind == DIJUN_MTHW_KIND_DIRECT_KM3) {
             uint8_t *up_blob = NULL;
             uint32_t up_len = 0;
+            km_inflight_set_stage(DIJUN_KM_STAGE_UPGRADE_KEY);
             int32_t urc = km3_upgrade_key(secret, secret_len, NULL, 0, &up_blob, &up_len);
-            if (urc == 0 && up_blob && up_len > 0u && up_len <= sizeof(secret)) {
-                memcpy(secret, up_blob, up_len);
-                secret_len = up_len;
+            if (urc != 0 || !up_blob || up_len == 0u || up_len > sizeof(secret)) {
+                /* Codex P0-03: Fail-Closed on KM3 key upgrade failure; keep old MTHW key intact. */
+                if (up_blob) {
+                    secure_zero(up_blob, up_len);
+                    free(up_blob);
+                }
+                free(old_certs);
+                secure_zero(old_ext_ref, sizeof(old_ext_ref));
+                diag_detail = "km3_upgrade";
+                rc = (urc != 0) ? HKS_ERROR_HARDWARE_FAILURE : HKS_ERROR_BUFFER_TOO_SMALL;
+                break;
             }
+            memcpy(secret, up_blob, up_len);
+            secret_len = up_len;
+            did_km3_upgrade = true;
+            secure_zero(up_blob, up_len);
             free(up_blob);
         }
+        struct dijun_alias_scope ascope_up;
+        build_alias_scope(&pp, &ascope_up);
+        uint8_t new_ext_ref[DIJUN_EXT_KEY_REF_LEN];
+        memset(new_ext_ref, 0, sizeof(new_ext_ref));
         rc = seal_keyblob_hw_locked(peer_uid, mhdr.key_kind, mhdr.alg, mhdr.key_size,
                                     mhdr.purpose, mhdr.digest, mhdr.padding, mhdr.block_mode,
                                     (fhdr.has_chal >> 16) & 0xFFFFu,
                                     secret, secret_len, pub_spki, pub_len,
                                     fhdr.cert_cnt, old_certs, old_certs_len,
                                     fhdr.chal_sha256, (fhdr.has_chal & 1u) != 0u,
-                                    NULL, 0u, work, seal_cap, &work_len);
+                                    &ascope_up, pp.key_alias, pp.key_alias_len,
+                                    work, seal_cap, &work_len, new_ext_ref);
         free(old_certs);
         if (rc == HKS_SUCCESS) {
-            /* Retain TEE key if DIRECT_KM3 failed upgrade; delete old MTHW file only if upgrading from MTHW */
-            if (mhdr.magic == DIJUN_MTHW_MAGIC) {
-                char opath[384];
-                if (format_ext_key_path(old_ext_ref, opath, sizeof(opath)) == 0) zero_and_unlink(opath);
-            }
             rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
+            if (rc == HKS_SUCCESS) {
+                /* Codex R2 P0-D: NEVER unlink old .mthw upon in-memory pack_km_resp1().
+                 * Socket transmission may still fail or the client (HUKS SA) may crash
+                 * before persisting the upgraded key reference. Retain old .mthw intact
+                 * for safe fallback until explicit DIJUN_KM_OP_DELETE_KEY cleanup. */
+            } else {
+                /* Roll back only the newly created .mthw file; keep old_ext_ref intact. */
+                if (memcmp(new_ext_ref, old_ext_ref, DIJUN_EXT_KEY_REF_LEN) != 0) {
+                    if (did_km3_upgrade) {
+                        delete_external_key_ref_locked(new_ext_ref);
+                    } else {
+                        char npath[448];
+                        if (format_ext_key_path(new_ext_ref, npath, sizeof(npath)) == 0) {
+                            zero_and_unlink(npath);
+                        }
+                    }
+                }
+                diag_detail = "pack_resp";
+            }
         } else {
+            if (did_km3_upgrade && km3_is_online()) {
+                km_inflight_set_stage(DIJUN_KM_STAGE_DELETE_KEY);
+                (void)km3_delete_key(secret, secret_len);
+            }
             diag_detail = "seal";
         }
+        secure_zero(new_ext_ref, sizeof(new_ext_ref));
         secure_zero(old_ext_ref, sizeof(old_ext_ref));
         break;
     }
@@ -4253,6 +7147,20 @@ int32_t dijun_km_dispatch(int client_fd,
             rc = HKS_ERROR_INVALID_ARGUMENT;
             break;
         }
+        if (pp.has_attestation_mode && pp.attestation_mode > HKS_ATTESTATION_MODE_ANONYMOUS) {
+            diag_detail = "bad_attest_mode";
+            rc = HKS_ERROR_INVALID_ARGUMENT;
+            break;
+        }
+        bool is_anon_attest = (pp.has_attestation_mode &&
+                               pp.attestation_mode == HKS_ATTESTATION_MODE_ANONYMOUS);
+        if (is_anon_attest &&
+            (!pp.has_app_id || !pp.app_id || pp.app_id_len == 0u ||
+             pp.app_id_len > DIJUN_DCM_ANON_MAX_APPID_LEN)) {
+            diag_detail = "anon_appid_invalid";
+            rc = HKS_ERROR_INVALID_ARGUMENT;
+            break;
+        }
         uint8_t key_ref[DIJUN_EXT_KEY_REF_LEN];
         struct dijun_ext_mthw_hdr fhdr;
         uint8_t *cached_certs = NULL;
@@ -4273,7 +7181,8 @@ int32_t dijun_km_dispatch(int client_fd,
         }
 
         uint8_t chal_hash[32];
-        if (sha256_bytes(pp.challenge, pp.challenge_len, chal_hash) != 0) {
+        if (compute_attest_cache_hash(pp.challenge, pp.challenge_len,
+                                      pp.app_id, pp.app_id_len, chal_hash) != 0) {
             free(cached_certs);
             rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
             break;
@@ -4282,12 +7191,27 @@ int32_t dijun_km_dispatch(int client_fd,
         if (fhdr.cert_cnt == 4u && (fhdr.has_chal & 1u) != 0u &&
             cached_certs && cached_certs_len > 16u &&
             memcmp(chal_hash, fhdr.chal_sha256, 32) == 0) {
-            if (cached_certs_len <= sizeof(work)) {
+            if (is_anon_attest) {
+                const uint8_t *c0_der = NULL;
+                uint32_t c0_len = 0u;
+                rc = extract_first_cert_from_km3_blob(cached_certs, cached_certs_len, &c0_der, &c0_len);
+                if (rc == HKS_SUCCESS) {
+                    rc = pack_anon_attest_dcm_blob(pp.app_id, pp.app_id_len,
+                                                   c0_der, c0_len,
+                                                   work, sizeof(work), &work_len);
+                }
+                if (rc == HKS_SUCCESS && work_len > wh.aux_u32) {
+                    rc = HKS_ERROR_BUFFER_TOO_SMALL;
+                }
+                if (rc == HKS_SUCCESS) {
+                    rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
+                }
+            } else if (cached_certs_len > wh.aux_u32 || cached_certs_len > sizeof(work)) {
+                rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            } else {
                 memcpy(work, cached_certs, cached_certs_len);
                 work_len = cached_certs_len;
                 rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
-            } else {
-                rc = HKS_ERROR_BUFFER_TOO_SMALL;
             }
             free(cached_certs);
             break;
@@ -4306,6 +7230,29 @@ int32_t dijun_km_dispatch(int client_fd,
             break;
         }
         rc = pack_km3_certs_blob(&ares, work, sizeof(work), &work_len);
+        uint8_t *anon_buf = NULL;
+        uint32_t anon_len = 0u;
+        if (rc == HKS_SUCCESS && is_anon_attest) {
+            uint32_t anon_cap = 4u + DIJUN_DCM_ANON_MAX_APPID_LEN + 4u + DIJUN_DCM_ANON_MAX_CERT_LEN;
+            anon_buf = (uint8_t *)malloc(anon_cap);
+            if (!anon_buf) {
+                rc = HKS_ERROR_MALLOC_FAIL;
+            } else {
+                rc = pack_anon_attest_dcm_blob(pp.app_id, pp.app_id_len,
+                                               ares.certs[0].der, ares.certs[0].der_len,
+                                               anon_buf, anon_cap, &anon_len);
+            }
+        }
+        /* Validate caller output buffer capacity BEFORE overwriting .mthw or deleting
+         * the previous hardware KeyMint key so a small-buffer probe stays atomic. */
+        if (rc == HKS_SUCCESS) {
+            uint32_t final_out_len = is_anon_attest ? anon_len : work_len;
+            if (final_out_len > wh.aux_u32 ||
+                !resp_payload || !out_resp_len ||
+                (uint64_t)sizeof(struct dijun_km_wire_hdr) + (uint64_t)final_out_len > (uint64_t)resp_cap) {
+                rc = HKS_ERROR_BUFFER_TOO_SMALL;
+            }
+        }
         if (rc == HKS_SUCCESS) {
             struct dijun_ext_mthw_hdr new_fhdr = fhdr;
             new_fhdr.key_kind       = DIJUN_MTHW_KIND_DIRECT_KM3;
@@ -4322,16 +7269,24 @@ int32_t dijun_km_dispatch(int client_fd,
                                                  work, work_len);
             if (wrc == HKS_SUCCESS) {
                 if (fhdr.key_kind == DIJUN_MTHW_KIND_DIRECT_KM3 && secret_len > 0u) {
+                    km_inflight_set_stage(DIJUN_KM_STAGE_DELETE_KEY);
                     (void)km3_delete_key(secret, secret_len);
                 }
-                rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
+                if (is_anon_attest) {
+                    rc = pack_km_resp1(anon_buf, anon_len, resp_payload, resp_cap, out_resp_len);
+                } else {
+                    rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
+                }
             } else {
+                km_inflight_set_stage(DIJUN_KM_STAGE_DELETE_KEY);
                 (void)km3_delete_key(ares.key_blob, ares.key_blob_len);
                 rc = wrc;
             }
         } else {
+            km_inflight_set_stage(DIJUN_KM_STAGE_DELETE_KEY);
             (void)km3_delete_key(ares.key_blob, ares.key_blob_len);
         }
+        free(anon_buf);
         km3_free_key_result(&ares);
         break;
     }
@@ -4362,8 +7317,14 @@ int32_t dijun_km_dispatch(int client_fd,
         }
         uint32_t eff_mode = pp.block_mode ? pp.block_mode : mhdr.block_mode;
         uint32_t eff_pad  = pp.padding ? pp.padding : mhdr.padding;
-        rc = verify_key_user_auth_token_locked(&mhdr, pp.auth_token, pp.auth_token_len);
+        rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                           active_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                           enc ? HKS_KEY_PURPOSE_ENCRYPT : HKS_KEY_PURPOSE_DECRYPT,
+                                           b[1], wh.blob_lens[1],
+                                           NULL, 0u, 0u, 0u,
+                                           pp.auth_token, pp.auth_token_len);
         if (rc != HKS_SUCCESS) {
+            secure_zero(active_ext_ref, sizeof(active_ext_ref));
             diag_op = enc ? "ENCRYPT_AUTH" : "DECRYPT_AUTH";
             diag_detail = "user_not_authenticated";
             diag_alg = mhdr.alg; diag_mode = eff_mode; diag_purpose = pp.purpose ? pp.purpose : mhdr.purpose;
@@ -4412,6 +7373,7 @@ int32_t dijun_km_dispatch(int client_fd,
         } else {
             rc = HKS_ERROR_NOT_SUPPORTED;
         }
+        secure_zero(active_ext_ref, sizeof(active_ext_ref));
         if (rc != HKS_SUCCESS) {
             diag_op = enc ? "ENCRYPT_CIPHER" : "DECRYPT_CIPHER";
             if (!enc && rc == HKS_ERROR_VERIFICATION_FAILED && eff_mode == HKS_MODE_GCM) {
@@ -4434,18 +7396,28 @@ int32_t dijun_km_dispatch(int client_fd,
         diag_ps = b[1]; diag_ps_len = wh.blob_lens[1]; diag_in_len = wh.blob_lens[2];
         rc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
         if (rc != HKS_SUCCESS) { diag_detail = "paramset"; break; }
+        uint8_t sign_ext_ref[DIJUN_EXT_KEY_REF_LEN];
+        memset(sign_ext_ref, 0, sizeof(sign_ext_ref));
         rc = unseal_keyblob_hw_locked(peer_uid, b[0], wh.blob_lens[0], &mhdr,
                                       secret, sizeof(secret), &secret_len,
                                       pub_spki, sizeof(pub_spki), &pub_len,
-                                      NULL, NULL, NULL, NULL, &diag_detail);
-        if (rc != HKS_SUCCESS) break;
+                                      sign_ext_ref, NULL, NULL, NULL, &diag_detail);
+        if (rc != HKS_SUCCESS) { secure_zero(sign_ext_ref, sizeof(sign_ext_ref)); break; }
         diag_alg = mhdr.alg; diag_purpose = mhdr.purpose;
         if (is_sign) {
-            rc = verify_key_user_auth_token_locked(&mhdr, pp.auth_token, pp.auth_token_len);
+            rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                               sign_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                               HKS_KEY_PURPOSE_SIGN,
+                                               b[1], wh.blob_lens[1],
+                                               NULL, 0u, 0u, 0u,
+                                               pp.auth_token, pp.auth_token_len);
+            secure_zero(sign_ext_ref, sizeof(sign_ext_ref));
             if (rc != HKS_SUCCESS) {
                 diag_detail = "user_not_authenticated";
                 break;
             }
+        } else {
+            secure_zero(sign_ext_ref, sizeof(sign_ext_ref));
         }
         uint32_t eff_dig = pp.digest ? pp.digest : mhdr.digest;
         uint32_t eff_pad = pp.padding ? pp.padding : mhdr.padding;
@@ -4479,11 +7451,21 @@ int32_t dijun_km_dispatch(int client_fd,
         diag_ps = b[1]; diag_ps_len = wh.blob_lens[1]; diag_in_len = wh.blob_lens[2];
         rc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
         if (rc != HKS_SUCCESS) { diag_detail = "paramset"; break; }
+        uint8_t mac_ext_ref[DIJUN_EXT_KEY_REF_LEN];
+        memset(mac_ext_ref, 0, sizeof(mac_ext_ref));
         rc = unseal_keyblob_hw_locked(peer_uid, b[0], wh.blob_lens[0], &mhdr,
                                       secret, sizeof(secret), &secret_len,
-                                      NULL, 0u, NULL, NULL, NULL, NULL, NULL, &diag_detail);
-        if (rc != HKS_SUCCESS) break;
+                                      NULL, 0u, NULL, mac_ext_ref, NULL, NULL, NULL, &diag_detail);
+        if (rc != HKS_SUCCESS) { secure_zero(mac_ext_ref, sizeof(mac_ext_ref)); break; }
         diag_alg = mhdr.alg; diag_purpose = mhdr.purpose;
+        rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                           mac_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                           HKS_KEY_PURPOSE_MAC,
+                                           b[1], wh.blob_lens[1],
+                                           NULL, 0u, 0u, 0u,
+                                           pp.auth_token, pp.auth_token_len);
+        secure_zero(mac_ext_ref, sizeof(mac_ext_ref));
+        if (rc != HKS_SUCCESS) { diag_detail = "user_not_authenticated"; break; }
         unsigned int mlen = 0;
         const OSSL_MD *md = select_md(pp.digest ? pp.digest : mhdr.digest);
         if (!g_ossl.HMAC(md, secret, (int)secret_len, b[2], wh.blob_lens[2], work, &mlen)) {
@@ -4500,10 +7482,20 @@ int32_t dijun_km_dispatch(int client_fd,
         if (rc != HKS_SUCCESS || !b[1] || !b[2]) {
             diag_detail = "paramset_or_arg"; rc = HKS_ERROR_INVALID_ARGUMENT; break;
         }
+        uint8_t agree_ext_ref[DIJUN_EXT_KEY_REF_LEN];
+        memset(agree_ext_ref, 0, sizeof(agree_ext_ref));
         rc = unseal_keyblob_hw_locked(peer_uid, b[1], wh.blob_lens[1], &mhdr,
                                       secret, sizeof(secret), &secret_len,
-                                      NULL, 0u, NULL, NULL, NULL, NULL, NULL, &diag_detail);
-        if (rc != HKS_SUCCESS) break;
+                                      NULL, 0u, NULL, agree_ext_ref, NULL, NULL, NULL, &diag_detail);
+        if (rc != HKS_SUCCESS) { secure_zero(agree_ext_ref, sizeof(agree_ext_ref)); break; }
+        rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                           agree_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                           HKS_KEY_PURPOSE_AGREE,
+                                           b[0], wh.blob_lens[0],
+                                           NULL, 0u, 0u, 0u,
+                                           pp.auth_token, pp.auth_token_len);
+        secure_zero(agree_ext_ref, sizeof(agree_ext_ref));
+        if (rc != HKS_SUCCESS) { diag_detail = "user_not_authenticated"; break; }
         if (mhdr.key_kind == DIJUN_MTHW_KIND_DIRECT_KM3) { rc = HKS_ERROR_NOT_SUPPORTED; break; }
         rc = do_ecdh_agree(secret, secret_len, b[2], wh.blob_lens[2], work, sizeof(work), &work_len);
         if (rc == HKS_SUCCESS) rc = pack_km_resp1(work, work_len, resp_payload, resp_cap, out_resp_len);
@@ -4517,10 +7509,20 @@ int32_t dijun_km_dispatch(int client_fd,
         if (rc != HKS_SUCCESS || !b[1]) {
             diag_detail = "paramset_or_arg"; rc = HKS_ERROR_INVALID_ARGUMENT; break;
         }
+        uint8_t derive_ext_ref[DIJUN_EXT_KEY_REF_LEN];
+        memset(derive_ext_ref, 0, sizeof(derive_ext_ref));
         rc = unseal_keyblob_hw_locked(peer_uid, b[1], wh.blob_lens[1], &mhdr,
                                       secret, sizeof(secret), &secret_len,
-                                      NULL, 0u, NULL, NULL, NULL, NULL, NULL, &diag_detail);
-        if (rc != HKS_SUCCESS) break;
+                                      NULL, 0u, NULL, derive_ext_ref, NULL, NULL, NULL, &diag_detail);
+        if (rc != HKS_SUCCESS) { secure_zero(derive_ext_ref, sizeof(derive_ext_ref)); break; }
+        rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                           derive_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                           HKS_KEY_PURPOSE_DERIVE,
+                                           b[0], wh.blob_lens[0],
+                                           NULL, 0u, 0u, 0u,
+                                           pp.auth_token, pp.auth_token_len);
+        secure_zero(derive_ext_ref, sizeof(derive_ext_ref));
+        if (rc != HKS_SUCCESS) { diag_detail = "user_not_authenticated"; break; }
         uint32_t out_bytes = pp.derive_size ? pp.derive_size : 32u;
         if (out_bytes > sizeof(work)) { rc = HKS_ERROR_INVALID_ARGUMENT; break; }
         uint32_t alg_d = pp.alg ? pp.alg : mhdr.alg;
@@ -4567,15 +7569,126 @@ int32_t dijun_km_dispatch(int client_fd,
             uint32_t init_ua = 0u;
             memcpy(&init_ua, mhdr.reserved, sizeof(init_ua));
             init_ua &= 0xFFFFu;
-            if (init_ua != 0u && pp.auth_token && pp.auth_token_len > 0u) {
-                rc = verify_key_user_auth_token_locked(&mhdr, pp.auth_token, pp.auth_token_len);
-                if (rc != HKS_SUCCESS) {
-                    sec_diag_log_km_err_detail("INIT_AUTH", "user_not_authenticated", rc, peer_uid,
-                                               mhdr.alg, pp.block_mode, pp.purpose,
-                                               pp.nonce_len, wh.blob_lens[0], 0, 0, b[1], wh.blob_lens[1]);
+            bool     init_was_auth_gated = (init_ua != 0u);
+            bool     init_has_auth_purpose = false;
+            uint32_t init_key_purpose = 0u;
+            uint32_t init_key_auth_purpose = 0u;
+            uint32_t eff_chal_type = HKS_CHALLENGE_TYPE_NORMAL;
+            uint32_t eff_chal_pos  = 0u;
+            uint8_t  init_chal[32];
+            uint32_t init_chal_len = 0u;
+            memset(init_chal, 0, sizeof(init_chal));
+
+            if (init_ua != 0u) {
+                struct djtk_auth_param_meta init_meta;
+                int mrc = parse_hks_auth_meta(b[1], wh.blob_lens[1], &init_meta);
+                if (mrc != HKS_SUCCESS) {
+                    rc = mrc;
+                    secure_zero(init_ext_ref, sizeof(init_ext_ref));
                     break;
                 }
-                init_ua = 0u; /* authenticated at INIT */
+                if (init_meta.has_challenge_type && init_meta.challenge_type > HKS_CHALLENGE_TYPE_NONE) {
+                    rc = HKS_ERROR_INVALID_ARGUMENT;
+                    secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                    break;
+                }
+                if (init_meta.has_challenge_pos && init_meta.challenge_pos > 3u) {
+                    rc = HKS_ERROR_INVALID_ARGUMENT;
+                    secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                    break;
+                }
+                if (!(pp.auth_token && pp.auth_token_len > 0u) &&
+                    (init_meta.has_dup_conflict || init_meta.has_invalid_atl ||
+                     init_meta.seen_zero_timeout ||
+                     (init_meta.has_specific_user_id && init_meta.specific_user_id < 0) ||
+                     (init_meta.has_front_user_id && init_meta.front_user_id < 0))) {
+                    rc = HKS_ERROR_INVALID_ARGUMENT;
+                    secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                    break;
+                }
+
+                /* Always require hardware-GCM-sealed .auth sidecar; NEVER fall back to untrusted outer mhdr.reserved */
+                struct dijun_key_auth_binding_plain init_bind;
+                memset(&init_bind, 0, sizeof(init_bind));
+                if (mhdr.magic != DIJUN_MTHW_MAGIC ||
+                    load_key_auth_binding_locked(peer_uid, init_ext_ref, init_ua,
+                                                 true, &init_bind) != 1) {
+                    secure_zero(&init_bind, sizeof(init_bind));
+                    rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                    secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                    break;
+                }
+
+                bool key_has_ct = (init_bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_TYPE) != 0u;
+                uint32_t key_ct = key_has_ct ? init_bind.challenge_type : HKS_CHALLENGE_TYPE_NORMAL;
+                bool key_has_cp = (init_bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_CHAL_POS) != 0u;
+                uint32_t key_cp = init_bind.challenge_pos;
+                init_has_auth_purpose = (init_bind.flags & DIJUN_MTHW_AUTH_FLAG_HAS_AUTH_PURPOSE) != 0u;
+                init_key_purpose      = init_bind.key_purpose;
+                init_key_auth_purpose = init_bind.key_auth_purpose;
+                secure_zero(&init_bind, sizeof(init_bind));
+
+                /* Never permit caller INIT paramSet to downgrade key policy to challenge-less NONE */
+                if ((!key_has_ct || key_ct != HKS_CHALLENGE_TYPE_NONE) &&
+                    init_meta.has_challenge_type && init_meta.challenge_type == HKS_CHALLENGE_TYPE_NONE) {
+                    rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                    secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                    break;
+                }
+                if (key_has_ct) {
+                    eff_chal_type = key_ct;
+                } else if (init_meta.has_challenge_type) {
+                    eff_chal_type = init_meta.challenge_type;
+                }
+                if (key_has_cp) {
+                    if (init_meta.has_challenge_pos && init_meta.challenge_pos != key_cp) {
+                        rc = HKS_ERROR_INVALID_ARGUMENT;
+                        secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                        break;
+                    }
+                    eff_chal_pos = key_cp;
+                } else if (init_meta.has_challenge_pos) {
+                    eff_chal_pos = init_meta.challenge_pos;
+                }
+
+                bool init_purpose_exempt = (pp.has_purpose &&
+                    djtk_purpose_is_exempt(init_has_auth_purpose, init_key_purpose,
+                                           init_key_auth_purpose, pp.purpose));
+
+                if (pp.auth_token && pp.auth_token_len > 0u) {
+                    rc = verify_djtk_auth_token_locked(peer_uid, &mhdr,
+                                                       init_ext_ref, (mhdr.magic == DIJUN_MTHW_MAGIC),
+                                                       0u,
+                                                       b[1], wh.blob_lens[1],
+                                                       NULL, 0u, eff_chal_type, eff_chal_pos,
+                                                       pp.auth_token, pp.auth_token_len);
+                    if (rc != HKS_SUCCESS) {
+                        sec_diag_log_km_err_detail("INIT_AUTH", "user_not_authenticated", rc, peer_uid,
+                                                   mhdr.alg, pp.block_mode, pp.purpose,
+                                                   pp.nonce_len, wh.blob_lens[0], 0, 0, b[1], wh.blob_lens[1]);
+                        secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                        break;
+                    }
+                    init_ua = 0u; /* authenticated at INIT */
+                } else if (init_purpose_exempt) {
+                    /* Non-auth purpose (per sealed KEY_AUTH_PURPOSE): emit 0B challenge while
+                     * keeping s->user_auth_type armed so UPDATE/FINISH cannot pivot to a gated purpose. */
+                    init_chal_len = 0u;
+                } else if (eff_chal_type == HKS_CHALLENGE_TYPE_CUSTOM) {
+                    if (g_ossl.RAND_bytes(init_chal, 8u) != 1) {
+                        rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
+                        secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                        break;
+                    }
+                    init_chal_len = 8u;
+                } else if (eff_chal_type == HKS_CHALLENGE_TYPE_NORMAL) {
+                    if (g_ossl.RAND_bytes(init_chal, 32u) != 1) {
+                        rc = HKS_ERROR_CRYPTO_ENGINE_ERROR;
+                        secure_zero(init_ext_ref, sizeof(init_ext_ref));
+                        break;
+                    }
+                    init_chal_len = 32u;
+                }
             }
             int slot = -1;
             for (int i = 0; i < DIJUN_MAX_KM_SESSIONS; ++i) {
@@ -4592,6 +7705,7 @@ int32_t dijun_km_dispatch(int client_fd,
             struct km_session *s = &g_sessions[slot];
             memset(s, 0, sizeof(*s));
             s->in_use     = true;
+            __atomic_fetch_add(&g_active_session_count, 1u, __ATOMIC_RELEASE);
             s->last_seq   = g_km_seq++;
             s->owner_fd   = client_fd;
             s->owner_uid  = peer_uid;
@@ -4606,7 +7720,20 @@ int32_t dijun_km_dispatch(int client_fd,
             s->key_kind   = mhdr.key_kind;
             s->ae_tag_len = pp.ae_tag_len ? pp.ae_tag_len : 16u;
             s->ae_tag_len_explicit = pp.has_ae_tag_len;
-            s->user_auth_type = init_ua;
+            s->user_auth_type       = init_ua;
+            s->was_auth_gated       = init_was_auth_gated;
+            s->auth_verified        = (init_was_auth_gated && init_ua == 0u);
+            s->has_key_auth_purpose = init_has_auth_purpose;
+            s->key_purpose          = init_key_purpose;
+            s->key_auth_purpose     = init_key_auth_purpose;
+            memcpy(s->auth_mthw_reserved, mhdr.reserved, sizeof(s->auth_mthw_reserved));
+            if (init_chal_len > 0u) {
+                memcpy(s->auth_challenge, init_chal, init_chal_len);
+                s->auth_challenge_len  = init_chal_len;
+                s->auth_challenge_type = eff_chal_type;
+                s->auth_challenge_pos  = eff_chal_pos;
+            }
+            secure_zero(init_chal, sizeof(init_chal));
             if (mhdr.magic == DIJUN_MTHW_MAGIC) {
                 memcpy(s->ext_ref, init_ext_ref, DIJUN_EXT_KEY_REF_LEN);
                 s->has_ext_ref = true;
@@ -4632,7 +7759,9 @@ int32_t dijun_km_dispatch(int client_fd,
                 s->payload_len = pp.payload_len;
                 s->has_payload_len = true;
             }
-            rc = pack_km_resp2((const uint8_t *)&s->handle, sizeof(s->handle), NULL, 0u,
+            rc = pack_km_resp2((const uint8_t *)&s->handle, sizeof(s->handle),
+                               s->auth_challenge_len > 0u ? s->auth_challenge : NULL,
+                               s->auth_challenge_len,
                                resp_payload, resp_cap, out_resp_len);
             if (rc != HKS_SUCCESS) free_session_locked(s);
         }
@@ -4656,6 +7785,30 @@ int32_t dijun_km_dispatch(int client_fd,
         if (b[1] && wh.blob_lens[1] > 0u) {
             int prc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
             if (prc == HKS_SUCCESS) {
+                /* Verify supplied auth_token BEFORE mutating session parameters so failed
+                 * authentication leaves session state cleanly untouched. */
+                if (s->user_auth_type != 0u && pp.auth_token && pp.auth_token_len > 0u) {
+                    struct dijun_mthw_hdr tmp_mh;
+                    memset(&tmp_mh, 0, sizeof(tmp_mh));
+                    memcpy(tmp_mh.reserved, s->auth_mthw_reserved, sizeof(tmp_mh.reserved));
+                    uint16_t cur_ua = (uint16_t)(s->user_auth_type & 0xFFFFu);
+                    memcpy(tmp_mh.reserved, &cur_ua, sizeof(cur_ua));
+                    int arc = verify_djtk_auth_token_locked(peer_uid, &tmp_mh,
+                                                            s->ext_ref, s->has_ext_ref,
+                                                            0u,
+                                                            b[1], wh.blob_lens[1],
+                                                            s->auth_challenge, s->auth_challenge_len,
+                                                            s->auth_challenge_type, s->auth_challenge_pos,
+                                                            pp.auth_token, pp.auth_token_len);
+                    if (arc != HKS_SUCCESS) {
+                        rc = arc;
+                        break;
+                    }
+                    s->user_auth_type = 0u;
+                    s->auth_verified = true;
+                    secure_zero(s->auth_challenge, sizeof(s->auth_challenge));
+                    s->auth_challenge_len = 0u;
+                }
                 if (s->evp_ctx != NULL) {
                     if (!aes_stream_params_compatible(s, &pp)) {
                         rc = HKS_ERROR_INVALID_ARGUMENT;
@@ -4685,14 +7838,6 @@ int32_t dijun_km_dispatch(int client_fd,
                     if (pp.has_payload_len) {
                         s->payload_len = pp.payload_len;
                         s->has_payload_len = true;
-                    }
-                }
-                if (s->user_auth_type != 0u && pp.auth_token && pp.auth_token_len > 0u) {
-                    struct dijun_mthw_hdr tmp_mh;
-                    memset(&tmp_mh, 0, sizeof(tmp_mh));
-                    memcpy(tmp_mh.reserved, &s->user_auth_type, sizeof(s->user_auth_type));
-                    if (verify_key_user_auth_token_locked(&tmp_mh, pp.auth_token, pp.auth_token_len) == HKS_SUCCESS) {
-                        s->user_auth_type = 0u;
                     }
                 }
             }
@@ -4756,7 +7901,17 @@ int32_t dijun_km_dispatch(int client_fd,
             memcpy(s->buf + s->buf_len, b[2], in_len);
             s->buf_len += in_len;
         }
-        rc = pack_km_resp1(NULL, 0u, resp_payload, resp_cap, out_resp_len);
+        bool is_noncipher_update =
+            ((s->purpose & (HKS_KEY_PURPOSE_SIGN | HKS_KEY_PURPOSE_VERIFY |
+                            HKS_KEY_PURPOSE_MAC | HKS_KEY_PURPOSE_AGREE |
+                            HKS_KEY_PURPOSE_DERIVE)) != 0u) &&
+            ((s->purpose & (HKS_KEY_PURPOSE_ENCRYPT | HKS_KEY_PURPOSE_DECRYPT |
+                            HKS_KEY_PURPOSE_WRAP | HKS_KEY_PURPOSE_UNWRAP)) == 0u);
+        if (is_noncipher_update) {
+            rc = pack_km_resp0_preserve(resp_payload, resp_cap, out_resp_len);
+        } else {
+            rc = pack_km_resp1(NULL, 0u, resp_payload, resp_cap, out_resp_len);
+        }
         break;
     }
 
@@ -4781,6 +7936,8 @@ int32_t dijun_km_dispatch(int client_fd,
                                        b[1], wh.blob_lens[1]);
             break;
         }
+        diag_alg = s->alg;
+        km_inflight_set_alg(s->alg);
         memset(&pp, 0, sizeof(pp));
         if (b[1] && wh.blob_lens[1] > 0u) {
             int prc = parse_hks_paramset(b[1], wh.blob_lens[1], &pp);
@@ -4821,10 +7978,25 @@ int32_t dijun_km_dispatch(int client_fd,
                 if (s->user_auth_type != 0u && pp.auth_token && pp.auth_token_len > 0u) {
                     struct dijun_mthw_hdr tmp_mh;
                     memset(&tmp_mh, 0, sizeof(tmp_mh));
-                    memcpy(tmp_mh.reserved, &s->user_auth_type, sizeof(s->user_auth_type));
-                    if (verify_key_user_auth_token_locked(&tmp_mh, pp.auth_token, pp.auth_token_len) == HKS_SUCCESS) {
-                        s->user_auth_type = 0u;
+                    memcpy(tmp_mh.reserved, s->auth_mthw_reserved, sizeof(tmp_mh.reserved));
+                    uint16_t cur_ua = (uint16_t)(s->user_auth_type & 0xFFFFu);
+                    memcpy(tmp_mh.reserved, &cur_ua, sizeof(cur_ua));
+                    int arc = verify_djtk_auth_token_locked(peer_uid, &tmp_mh,
+                                                            s->ext_ref, s->has_ext_ref,
+                                                            0u,
+                                                            b[1], wh.blob_lens[1],
+                                                            s->auth_challenge, s->auth_challenge_len,
+                                                            s->auth_challenge_type, s->auth_challenge_pos,
+                                                            pp.auth_token, pp.auth_token_len);
+                    if (arc != HKS_SUCCESS) {
+                        free_session_locked(s);
+                        rc = arc;
+                        break;
                     }
+                    s->user_auth_type = 0u;
+                    s->auth_verified = true;
+                    secure_zero(s->auth_challenge, sizeof(s->auth_challenge));
+                    s->auth_challenge_len = 0u;
                 }
             }
         }
@@ -4833,6 +8005,13 @@ int32_t dijun_km_dispatch(int client_fd,
 
         /* Finalize active streaming AES context (GCM encrypt/detached-tag decrypt / CBC / CTR / ECB) */
         if (s->evp_ctx != NULL) {
+            if (s->user_auth_type != 0u &&
+                !djtk_purpose_is_exempt(s->has_key_auth_purpose, s->key_purpose, s->key_auth_purpose,
+                                        s->stream_encrypt ? HKS_KEY_PURPOSE_ENCRYPT : HKS_KEY_PURPOSE_DECRYPT)) {
+                free_session_locked(s);
+                rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                break;
+            }
             uint64_t final_tail = 0ULL;
             uint64_t upd_pad = 0ULL;
             if (s->block_mode == HKS_MODE_GCM && s->stream_encrypt) {
@@ -4910,16 +8089,23 @@ int32_t dijun_km_dispatch(int client_fd,
             break;
         }
 
-        /* Multi-stage verify: Update(msg) followed by Finish(signature) */
+        /* Multi-stage verify: Update(msg) followed by Finish(signature) — asymmetric public-key only */
         if ((s->purpose & HKS_KEY_PURPOSE_VERIFY) != 0u &&
-            (s->purpose & HKS_KEY_PURPOSE_SIGN) == 0u &&
-            s->buf_len > 0u && fin_in && fin_in_len > 0u && fin_in_len <= sizeof(work)) {
-            memcpy(work, fin_in, fin_in_len);
-            rc = do_asym_sign_verify(false, s->alg, s->digest, s->padding,
-                                     (s->key_kind == DIJUN_MTHW_KIND_KM3_WRAPPED) ? s->secret : NULL,
-                                     (s->key_kind == DIJUN_MTHW_KIND_KM3_WRAPPED) ? s->secret_len : 0u,
-                                     s->pub_spki, s->pub_len,
-                                     s->buf, (uint32_t)s->buf_len, work, fin_in_len, &work_len);
+            (s->purpose & (HKS_KEY_PURPOSE_SIGN | HKS_KEY_PURPOSE_DERIVE |
+                           HKS_KEY_PURPOSE_ENCRYPT | HKS_KEY_PURPOSE_DECRYPT)) == 0u &&
+            (s->alg == HKS_ALG_RSA || s->alg == HKS_ALG_ECC || s->alg == HKS_ALG_ED25519) &&
+            pp.alg != HKS_ALG_HKDF && pp.alg != HKS_ALG_PBKDF2) {
+            if (!fin_in || fin_in_len == 0u || fin_in_len > sizeof(work)) {
+                rc = HKS_ERROR_INVALID_ARGUMENT;
+            } else {
+                memcpy(work, fin_in, fin_in_len);
+                const uint8_t *vmsg = s->buf ? s->buf : (const uint8_t *)"";
+                rc = do_asym_sign_verify(false, s->alg, s->digest, s->padding,
+                                         (s->key_kind == DIJUN_MTHW_KIND_KM3_WRAPPED) ? s->secret : NULL,
+                                         (s->key_kind == DIJUN_MTHW_KIND_KM3_WRAPPED) ? s->secret_len : 0u,
+                                         s->pub_spki, s->pub_len,
+                                         vmsg, (uint32_t)s->buf_len, work, fin_in_len, &work_len);
+            }
             work_len = 0u;
             free_session_locked(s);
             if (rc == HKS_SUCCESS) rc = pack_km_resp1(NULL, 0u, resp_payload, resp_cap, out_resp_len);
@@ -4944,26 +8130,40 @@ int32_t dijun_km_dispatch(int client_fd,
         const uint8_t *msg_ptr = s->buf ? s->buf : (const uint8_t *)"";
         uint32_t msg_len = (uint32_t)s->buf_len;
 
-        if (s->user_auth_type != 0u &&
-            (s->purpose & (HKS_KEY_PURPOSE_ENCRYPT |
-                           HKS_KEY_PURPOSE_DECRYPT |
-                           HKS_KEY_PURPOSE_WRAP |
-                           HKS_KEY_PURPOSE_UNWRAP |
-                           HKS_KEY_PURPOSE_SIGN |
-                           HKS_KEY_PURPOSE_DERIVE |
-                           HKS_KEY_PURPOSE_MAC |
-                           HKS_KEY_PURPOSE_AGREE)) != 0u) {
-            rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
-            sec_diag_log_km_err_detail("FINISH_AUTH", "user_not_authenticated", rc, peer_uid,
-                                       s->alg, s->block_mode, s->purpose, s->iv_len, msg_len,
-                                       s->has_ae_tag ? 1 : 0, s->has_payload_len ? 1 : 0,
-                                       b[1], wh.blob_lens[1]);
-            free_session_locked(s);
-            break;
-        }
-
         bool enc = false;
         int cpres = resolve_session_cipher_purpose(s->purpose, s->purpose_explicit, s->has_ae_tag, &enc);
+        /* Pure public-key VERIFY was already dispatched above; every remaining FINISH branch
+         * consumes unsealed key material (including HKDF/PBKDF2 via pp.alg). Resolve the exact
+         * single-bit purpose that will actually execute and Fail-Closed unless sealed
+         * HKS_TAG_KEY_AUTH_PURPOSE explicitly exempts it (and key_purpose allows it). */
+        if (s->user_auth_type != 0u) {
+            uint32_t fin_op_purpose = 0u;
+            if (cpres == 1) {
+                fin_op_purpose = enc ? HKS_KEY_PURPOSE_ENCRYPT : HKS_KEY_PURPOSE_DECRYPT;
+            } else if (cpres == 0) {
+                if ((s->purpose & HKS_KEY_PURPOSE_DERIVE) != 0u ||
+                    s->alg == HKS_ALG_HKDF || s->alg == HKS_ALG_PBKDF2 ||
+                    pp.alg == HKS_ALG_HKDF || pp.alg == HKS_ALG_PBKDF2) {
+                    fin_op_purpose = HKS_KEY_PURPOSE_DERIVE;
+                } else if ((s->purpose & HKS_KEY_PURPOSE_MAC) != 0u && s->alg == HKS_ALG_HMAC) {
+                    fin_op_purpose = HKS_KEY_PURPOSE_MAC;
+                } else if ((s->purpose & HKS_KEY_PURPOSE_SIGN) != 0u) {
+                    fin_op_purpose = HKS_KEY_PURPOSE_SIGN;
+                } else if ((s->purpose & HKS_KEY_PURPOSE_AGREE) != 0u) {
+                    fin_op_purpose = HKS_KEY_PURPOSE_AGREE;
+                }
+            }
+            if (!djtk_purpose_is_exempt(s->has_key_auth_purpose, s->key_purpose,
+                                        s->key_auth_purpose, fin_op_purpose)) {
+                rc = HKS_ERROR_KEY_USER_NOT_AUTHENTICATED;
+                sec_diag_log_km_err_detail("FINISH_AUTH", "user_not_authenticated", rc, peer_uid,
+                                           s->alg, s->block_mode, s->purpose, s->iv_len, msg_len,
+                                           s->has_ae_tag ? 1 : 0, s->has_payload_len ? 1 : 0,
+                                           b[1], wh.blob_lens[1]);
+                free_session_locked(s);
+                break;
+            }
+        }
         if (cpres < 0) {
             rc = HKS_ERROR_INVALID_ARGUMENT;
             sec_diag_log_km_err_detail("FINISH_PURPOSE", "ambiguous_dual_cipher_purpose", rc, peer_uid,
@@ -4980,7 +8180,7 @@ int32_t dijun_km_dispatch(int client_fd,
                                    s->aad, s->aad_len, s->ae_tag, ftlen, s->has_ae_tag,
                                    s->payload_len, s->has_payload_len,
                                    msg_ptr, msg_len, work, sizeof(work), &work_len);
-                if (!enc && rc == HKS_ERROR_VERIFICATION_FAILED && s->block_mode == HKS_MODE_GCM) {
+                if (!s->was_auth_gated && !enc && rc == HKS_ERROR_VERIFICATION_FAILED && s->block_mode == HKS_MODE_GCM) {
                     rc = try_historical_aes_decrypt_locked(peer_uid, s->ext_ref, s->has_ext_ref,
                                                            s->key_size, s->iv, s->iv_len,
                                                            s->aad, s->aad_len, s->ae_tag, ftlen, s->has_ae_tag,
@@ -5079,6 +8279,31 @@ int32_t dijun_km_dispatch(int client_fd,
         break;
     }
 
+    if (rc == HKS_SUCCESS &&
+        (opcode == DIJUN_KM_OP_GENERATE_KEY ||
+         opcode == DIJUN_KM_OP_IMPORT_KEY ||
+         opcode == DIJUN_KM_OP_IMPORT_WRAPPED_KEY)) {
+        const uint8_t *auth_ps = (opcode == DIJUN_KM_OP_IMPORT_WRAPPED_KEY) ? b[3] : b[1];
+        uint32_t auth_ps_len   = (opcode == DIJUN_KM_OP_IMPORT_WRAPPED_KEY) ? wh.blob_lens[3] : wh.blob_lens[1];
+        int brc = finalize_key_auth_binding_locked(peer_uid, auth_ps, auth_ps_len,
+                                                   resp_payload, out_resp_len ? *out_resp_len : 0u);
+        if (brc != HKS_SUCCESS) {
+            rc = brc;
+            if (out_resp_len) *out_resp_len = 0u;
+        }
+    } else if (rc == HKS_SUCCESS &&
+               opcode == DIJUN_KM_OP_UPGRADE_KEY &&
+               upg_has_auth_bind) {
+        int brc = finalize_upgraded_key_auth_binding_locked(
+            peer_uid, &upg_auth_bind,
+            resp_payload, out_resp_len ? *out_resp_len : 0u);
+        if (brc != HKS_SUCCESS) {
+            rc = brc;
+            if (out_resp_len) *out_resp_len = 0u;
+        }
+    }
+    secure_zero(&upg_auth_bind, sizeof(upg_auth_bind));
+
     if (rc != HKS_SUCCESS && diag_op != NULL) {
         sec_diag_log_km_err_detail(diag_op, diag_detail ? diag_detail : "err",
                                    rc, peer_uid, diag_alg, diag_mode, diag_purpose,
@@ -5086,7 +8311,9 @@ int32_t dijun_km_dispatch(int client_fd,
                                    diag_has_plen, diag_ps, diag_ps_len);
     }
 
+    km_inflight_end();
     pthread_mutex_unlock(&g_km_mu);
+    km_maybe_log_slow(km_seq, peer_uid, opcode, diag_alg, rc, km_t0);
     secure_zero(secret, sizeof(secret));
     secure_zero(pub_spki, sizeof(pub_spki));
     secure_zero(work, sizeof(work));

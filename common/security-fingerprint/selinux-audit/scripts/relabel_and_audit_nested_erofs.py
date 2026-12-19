@@ -720,16 +720,13 @@ def relabel_erofs_image(
     *,
     archive_name: str | None = None,
     uuid_str: str | None = None,
-    workers: int = 8,
-    profile: str = "fast-dev",
+    workers: int = 16,
     verify_r1_r2: bool = True,
     mkfs_erofs: Path = DEFAULT_MKFS,
     fsck_erofs: Path = DEFAULT_FSCK,
     dump_erofs: Path = DEFAULT_DUMP,
 ) -> dict[str, Any]:
     """Deterministically relabel all inodes in src_img via PAX tar -> mkfs.erofs --tar=f & verify."""
-    if profile not in ("fast-dev", "release"):
-        raise ValueError(f"Unsupported profile {profile!r}; expected 'fast-dev' or 'release'")
     t0 = time.time()
     name = archive_name or src_img.name
     img_uuid = uuid_str or str(uuid.uuid5(NESTED_UUID_NS, f"dijun.nested.{name}"))
@@ -817,14 +814,15 @@ def relabel_erofs_image(
                     raise RuntimeError(f"Unsupported special inode type {e.ftype!r} at {e.path} (requires explicit device table)")
 
         dst_img.parent.mkdir(parents=True, exist_ok=True)
-        if profile == "release":
-            comp_flags = ["-zlz4hc,level=12:zstd,level=15", "-Ededupe,ztailpacking"]
-        else:
-            comp_flags = ["-zlz4hc,level=6", "-Eztailpacking"]
+        # Unified single profile (2026-12-19): no -Ededupe, keep compress_hints=None
+        # so sidecar_m4_unified.erofs avoids unintended datalayout drift.
+        comp_flags = ["--MZ=id", "-zlz4hc,level=12:zstd,level=9", "-Eztailpacking"]
         cmd_base = [
             str(mkfs_erofs),
             "--tar=f",
-            f"--workers={workers}",
+            f"--workers={max(1, int(workers))}",
+            "-b4096",
+            "-C65536",
             *comp_flags,
             f"-T{FIXED_MTIME}",
             f"-U{img_uuid}",
@@ -871,7 +869,7 @@ def relabel_erofs_image(
 
         return {
             "archive": name,
-            "profile": profile,
+            "profile": "unified",
             "src_bytes": src_img.stat().st_size,
             "dst_bytes": dst_img.stat().st_size,
             "dst_sha256": h_r1,
@@ -894,8 +892,7 @@ def audit_vendor_nested_erofs(
     *,
     repack_dir: Path | None = None,
     repack_filter: set[str] | None = None,
-    workers: int = 12,
-    profile: str = "fast-dev",
+    workers: int = 16,
     mkfs_erofs: Path = DEFAULT_MKFS,
     fsck_erofs: Path = DEFAULT_FSCK,
     dump_erofs: Path = DEFAULT_DUMP,
@@ -946,7 +943,7 @@ def audit_vendor_nested_erofs(
                 dst_p = repack_dir / ef.name
                 rk = relabel_erofs_image(
                     ef, dst_p, fc_rules, work_dir,
-                    archive_name=ef.name, workers=workers, profile=profile, verify_r1_r2=True,
+                    archive_name=ef.name, workers=workers, verify_r1_r2=True,
                     mkfs_erofs=mkfs_erofs, fsck_erofs=fsck_erofs, dump_erofs=dump_erofs,
                 )
                 repacks.append(rk)
@@ -980,7 +977,6 @@ def main() -> int:
     ap.add_argument("--report-out", type=Path, default=OUT_ROOT / "out/r3_nested_erofs_audit.json")
     ap.add_argument("--verify-repack-all", action="store_true", help="Relabel & verify all 6 nested EROFS in temp work dir")
     ap.add_argument("--repack-out-dir", type=Path, default=None, help="Persist relabeled EROFS images into this directory")
-    ap.add_argument("--profile", choices=("fast-dev", "release"), default="fast-dev", help="EROFS compression profile")
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 8))
     args = ap.parse_args()
 
@@ -993,7 +989,6 @@ def main() -> int:
             work,
             repack_dir=tmp_repack,
             workers=args.workers,
-            profile=args.profile,
         )
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
         args.report_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

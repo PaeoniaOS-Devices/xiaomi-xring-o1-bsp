@@ -69,13 +69,13 @@ is_forbidden_device() {
 validate_policy_invariants() {
     case ",$F2FS_FEATURES," in
         *,compression,*)
-            echo "ERROR: compression feature is FORBIDDEN in F2FS v2 policy" >&2
+            echo "ERROR: compression feature is FORBIDDEN in F2FS policy" >&2
             return 1
             ;;
     esac
     case ",$F2FS_MOUNT_OPTS," in
         *,compress_*)
-            echo "ERROR: compress_* mount option is FORBIDDEN in F2FS v2 policy" >&2
+            echo "ERROR: compress_* mount option is FORBIDDEN in F2FS policy" >&2
             return 1
             ;;
         *,noatime,*|*,rw,*|*,nosuid,*|*,nodev,*)
@@ -165,7 +165,7 @@ run_format() {
             return 3
         fi
     else
-        printf 'WARNING: About to format %s as fresh zero-compression F2FS v2 (ALL /data content erased).\n' "$TARGET_DEV" >&2
+        printf 'WARNING: About to format %s as fresh zero-compression F2FS (ALL /data content erased).\n' "$TARGET_DEV" >&2
         printf 'Type ERASE_DIJUN_USERDATA_V2 to confirm: ' >&2
         if ! read -r reply; then
             echo "ERROR: confirmation aborted (EOF)" >&2

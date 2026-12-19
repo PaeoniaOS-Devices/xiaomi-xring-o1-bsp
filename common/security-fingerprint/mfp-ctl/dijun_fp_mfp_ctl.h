@@ -5,7 +5,7 @@
  *   1. 8/8 UFS partitions (including persist) remain 100% read-only (ro,norecovery);
  *      NEVER executes remount rw on host or Sidecar persist partition.
  *   2. Seeds /mnt/vendor/persist/goodix/ -> /data/vendor/goodix_persist_rw without
- *      overwriting any pre-existing template/calibration files (atomic link() guard),
+ *      overwriting any pre-existing template/calibration files (atomic renameat2(RENAME_NOREPLACE) guard),
  *      and bind-mounts ONLY inside Sidecar mount namespace.
  *   3. Enrolls /vendor/bin/hw/mfp-daemon strictly inside /dijun_sidecar cgroup2 (NEVER
  *      /dijun_sidecar_tee), uid=1000, gid=1000, u:r:dijun_sidecar_fp:s0.

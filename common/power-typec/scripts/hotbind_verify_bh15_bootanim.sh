@@ -14,9 +14,10 @@ RAM_COMPAT_DIR="/dijun-compat-v1/bootanim"
 DELTA_STAGED_DIR="/data/local/tmp/bh15_bootanim_stage"
 
 EXP_CFG_SHA="be461fd4e187c1aeb3eb9044ec65d51e8b3c77f1c573490de2811dd6493b7026"
-EXP_ZIP_SHA="ec763e916aa804679d95bfcb15d1f6269374b0a35497f2a6d0121f4bac3ab548"
-EXP_REAL_SHA="376a9d952e65176fdbfcb2fd5395e36e003545c7eedaea53e3e5b87e70ec223e"
-EXP_VK_SHA="cf4e8a47f5ae743977e9673e37f707c9fff12655315fa8dc0f507a578b15105d"
+EXP_THEME_SHA="5af1e587e9042aff4665824b64dd8b60dff888371eed46b6f68bbb05c2ae67b7"
+EXP_PAEONIA_SHA="c9b42aced4dbb55cf3fd27d7af85d641646d4cb44023c8a29b35c74dc87bf30b"
+EXP_WAV_RING_SHA="f5dc2e22c0e82eeac63b501b9ef54f32df88a3510227a322f216484f304b9991"
+EXP_WAV_STAR_SHA="47b8f2c44a41752c5a781be127e883f4b34b3e8bd4db54682e0dd8933b049c8c"
 
 enforce_bri_zero() {
     for bl in /sys/class/backlight/*/brightness; do
@@ -46,16 +47,18 @@ pick_asset_src() {
     return 1
 }
 
-verify_four_assets() {
+verify_five_assets() {
     base="$1"
     s_cfg=$(sha256_first_tok "${base}/bootanimation_custom_config.json")
-    s_zip=$(sha256_first_tok "${base}/cust_bootpic.zip")
-    s_real=$(sha256_first_tok "${base}/bootanimation-real")
-    s_vk=$(sha256_first_tok "${base}/libdijun_bootanim_vk.z.so")
+    s_theme=$(sha256_first_tok "${base}/bootanim_theme.conf")
+    s_paeonia=$(sha256_first_tok "${base}/paeonia-bootanim")
+    s_wring=$(sha256_first_tok "${base}/hmos_v1_pure_ring_audio.wav")
+    s_wstar=$(sha256_first_tok "${base}/hmos_v2_stardust_audio.wav")
     [ "$s_cfg" = "$EXP_CFG_SHA" ] || { echo "FAIL cfg sha=$s_cfg" >&2; return 1; }
-    [ "$s_zip" = "$EXP_ZIP_SHA" ] || { echo "FAIL zip sha=$s_zip" >&2; return 1; }
-    [ "$s_real" = "$EXP_REAL_SHA" ] || { echo "FAIL real sha=$s_real" >&2; return 1; }
-    [ "$s_vk" = "$EXP_VK_SHA" ] || { echo "FAIL vk sha=$s_vk" >&2; return 1; }
+    [ "$s_theme" = "$EXP_THEME_SHA" ] || { echo "FAIL theme sha=$s_theme" >&2; return 1; }
+    [ "$s_paeonia" = "$EXP_PAEONIA_SHA" ] || { echo "FAIL paeonia sha=$s_paeonia" >&2; return 1; }
+    [ "$s_wring" = "$EXP_WAV_RING_SHA" ] || { echo "FAIL wav-ring sha=$s_wring" >&2; return 1; }
+    [ "$s_wstar" = "$EXP_WAV_STAR_SHA" ] || { echo "FAIL wav-star sha=$s_wstar" >&2; return 1; }
     return 0
 }
 
@@ -71,15 +74,16 @@ do_rollback() {
 }
 
 do_apply() {
-    if verify_four_assets "$TARGET_DIR" 2>/dev/null; then
+    if verify_five_assets "$TARGET_DIR" 2>/dev/null; then
         enforce_bri_zero
-        echo "BH15_HOTBIND_APPLY=ALREADY_VERIFIED_9X20 bri=0"
+        echo "BH15_HOTBIND_APPLY=ALREADY_VERIFIED_OPTION_C bri=0"
         return 0
     fi
     c_cfg=$(pick_asset_src "bootanimation_custom_config.json")
-    c_zip=$(pick_asset_src "cust_bootpic.zip")
-    c_real=$(pick_asset_src "bootanimation-real")
-    c_vk=$(pick_asset_src "libdijun_bootanim_vk.z.so")
+    c_theme=$(pick_asset_src "bootanim_theme.conf")
+    c_paeonia=$(pick_asset_src "paeonia-bootanim")
+    c_wring=$(pick_asset_src "hmos_v1_pure_ring_audio.wav")
+    c_wstar=$(pick_asset_src "hmos_v2_stardust_audio.wav")
 
     mkdir -p "$STAGE_TMPFS"
     chmod 0755 "$STAGE_TMPFS"
@@ -91,18 +95,20 @@ do_apply() {
 
     cp "$c_cfg" "${STAGE_TMPFS}/dir/bootanimation_custom_config.json"
     chmod 0644 "${STAGE_TMPFS}/dir/bootanimation_custom_config.json"
-    cp "$c_zip" "${STAGE_TMPFS}/dir/cust_bootpic.zip"
-    chmod 0644 "${STAGE_TMPFS}/dir/cust_bootpic.zip"
-    cp "$c_real" "${STAGE_TMPFS}/dir/bootanimation-real"
-    chmod 0755 "${STAGE_TMPFS}/dir/bootanimation-real"
-    cp "$c_vk" "${STAGE_TMPFS}/dir/libdijun_bootanim_vk.z.so"
-    chmod 0755 "${STAGE_TMPFS}/dir/libdijun_bootanim_vk.z.so"
+    cp "$c_theme" "${STAGE_TMPFS}/dir/bootanim_theme.conf"
+    chmod 0644 "${STAGE_TMPFS}/dir/bootanim_theme.conf"
+    cp "$c_paeonia" "${STAGE_TMPFS}/dir/paeonia-bootanim"
+    chmod 0755 "${STAGE_TMPFS}/dir/paeonia-bootanim"
+    cp "$c_wring" "${STAGE_TMPFS}/dir/hmos_v1_pure_ring_audio.wav"
+    chmod 0644 "${STAGE_TMPFS}/dir/hmos_v1_pure_ring_audio.wav"
+    cp "$c_wstar" "${STAGE_TMPFS}/dir/hmos_v2_stardust_audio.wav"
+    chmod 0644 "${STAGE_TMPFS}/dir/hmos_v2_stardust_audio.wav"
 
-    verify_four_assets "${STAGE_TMPFS}/dir"
+    verify_five_assets "${STAGE_TMPFS}/dir"
     mount -o bind "${STAGE_TMPFS}/dir" "$TARGET_DIR"
-    verify_four_assets "$TARGET_DIR"
+    verify_five_assets "$TARGET_DIR"
     enforce_bri_zero
-    echo "BH15_HOTBIND_APPLY=OK target=${TARGET_DIR} aspect=9:20 bri=0"
+    echo "BH15_HOTBIND_APPLY=OK target=${TARGET_DIR} option=c files=5 bri=0"
 }
 
 do_selftest() {
@@ -110,8 +116,8 @@ do_selftest() {
     DELTA_STAGED_DIR="$wd"
     RAM_COMPAT_DIR="$wd"
     TARGET_DIR="$wd"
-    verify_four_assets "$wd"
-    echo "BH15_HOTBIND_SELFTEST=PASS aspect=9:20"
+    verify_five_assets "$wd"
+    echo "BH15_HOTBIND_SELFTEST=PASS option=c files=5"
 }
 
 MODE="${1:---status}"
@@ -123,8 +129,8 @@ case "$MODE" in
         do_rollback
         ;;
     --status)
-        if verify_four_assets "$TARGET_DIR" 2>/dev/null; then
-            echo "BH15_STATUS=VERIFIED_9X20"
+        if verify_five_assets "$TARGET_DIR" 2>/dev/null; then
+            echo "BH15_STATUS=VERIFIED_OPTION_C"
         else
             echo "BH15_STATUS=STALE_UNPATCHED"
             exit 1

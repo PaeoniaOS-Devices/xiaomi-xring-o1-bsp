@@ -40,6 +40,8 @@ extern "C" {
 #define DIJUN_DAC_RATE_192000  (1u << 5)
 #define DIJUN_DAC_RATE_352800  (1u << 6)
 #define DIJUN_DAC_RATE_384000  (1u << 7)
+#define DIJUN_DAC_RATE_705600  (1u << 8)
+#define DIJUN_DAC_RATE_768000  (1u << 9)
 
 /* Bitmask of supported USB DAC hardware formats */
 #define DIJUN_DAC_FMT_S16_LE     (1u << 0)
@@ -87,6 +89,16 @@ int xr_usb_dac_plan_hw_params(const struct xr_usb_dac_caps *caps,
                               bool want_bit_perfect,
                               bool want_dop_dsd,
                               struct xr_usb_dac_hw_plan *out_plan);
+
+/* Explicit Native DSD_U32_BE hardware planner (32 DSD bits per 32-bit frame):
+ * 88200Hz=DSD64, 176400Hz=DSD128, 352800Hz=DSD256, 705600Hz=DSD512.
+ * Fail-closed: returns -ENOTSUP unless DAC stream0 explicitly advertises both
+ * DIJUN_DAC_FMT_DSD_U32_BE and the requested frame rate. Never used for PCM. */
+int xr_usb_dac_plan_native_dsd_hw_params(const struct xr_usb_dac_caps *caps,
+                                         uint32_t req_rate_hz,
+                                         uint32_t req_channels,
+                                         uint32_t req_bit_width,
+                                         struct xr_usb_dac_hw_plan *out_plan);
 
 /* Detect standard DoP (DSD over PCM) alternating 0x05 / 0xFA marker bytes in 24/32-bit stereo PCM */
 uint32_t xr_usb_dac_detect_dop_marker(const uint8_t *pcm_bytes,

@@ -21,6 +21,7 @@
  *      xr_sensor_hal.so does not register standalone Android type 20.
  */
 #include "dijun_sensor_wire.h"
+#include "dijun_als_cwb_roi.h"
 
 #include <atomic>
 #include <cctype>
@@ -44,6 +45,7 @@
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -56,11 +58,13 @@ extern "C" char **environ;
 
 namespace {
 
-constexpr const char *kBridgeBuildTag = "mod11-w5-sensor-audio-rot-20261206";
+constexpr const char *kBridgeBuildTag = "r8-r10-stage1d-sensor-bridge-20261218";
 constexpr const char *kDefaultSubHalPath = "/vendor/lib64/hw/xr_sensor_hal.so";
 constexpr const char *kDefaultBridgeLogPath = "/data/vendor/sensor_bridge_diag.log";
+constexpr const char *kMirrorBridgeLogPath = "/data/vendor/dijun/sensor_bridge_diag.log";
 constexpr off_t kMaxBridgeLogBytes = 128 * 1024;
 constexpr size_t kSensorCount = DIJUN_SENSOR_CATALOG_COUNT;
+static_assert(kSensorCount == 21U, "dijun R4-A3 bridge catalog must contain exactly 21 real sensors");
 constexpr size_t kMaxClients = 16U;
 constexpr uint32_t kSubHal21VersionMajorMask = 0xFFFF0000U;
 constexpr uint32_t kSubHal21ExpectedMajor = 0x02010000U;
@@ -99,36 +103,108 @@ constexpr int64_t kAlsColorStandaloneWaitNs = 120000000LL;/* 120ms wait before s
 constexpr int64_t kAlsWarmupZeroIgnoreNs    = 150000000LL;/* 150ms ignore warmup 0.0 flush sentinel on ENABLE(5) */
 constexpr float kAlsDefaultColdStartLux   = 18.0f;        /* Conservative indoor default only before any real front sample */
 
-/* LightBoled (front under-display raw ALS) Hermite outdoor boost + Schmitt occlusion + C1 soft-knee */
+/* LightBoled (front under-display raw ALS, type=33171111, h=200) anti-leakage ceiling +
+ * cross-confirmed outdoor boost + debounced Schmitt occlusion + C1 soft-knee.
+ * Grounded in OS4 lightSensorConfig.json (PWM data_w=27506 @ 5460, DC data_w=30600 @ 2047,
+ * coef_lux/C ~= 0.0355 lux/count) and R2 live sensor_bridge_diag.log (max indoor white HBM
+ * OLED leakage 44,829.5 @ back=17.8 lux; direct front flashlight 442,272..694,000 raw). */
 constexpr size_t kAuxSlotLightStrm      = 0U;
 constexpr size_t kAuxSlotBackLightStrm  = 1U;
 constexpr size_t kAuxSlotBackLight      = 2U;
 constexpr size_t kAuxSlotLightBoled     = 3U;
 
-constexpr float kBoledBoostStartLux     = 25200.0f; /* Max-brightness OLED leakage ceiling */
-constexpr float kBoledBoostFullLux      = 31200.0f; /* High-lux transition reference */
-constexpr float kBoledBoostGain         = 1.65f;    /* Bright outdoor 70k -> ~33.4k (<40k deadzone) */
-constexpr float kBoledBoostCalibGateLux = 1200.0f;  /* Require calibrated FRONT ALS >= 1200 lux when front is alive */
-constexpr float kBoledLowLuxSlope       = 0.085f;   /* Linear low-lux mapping for OLED-subtracted LightBoled */
-constexpr float kBoledMidNetStart       = 2000.0f;  /* End of pure linear indoor LightBoled segment (170 lux) */
-constexpr float kBoledMidNetEnd         = 6000.0f;  /* End of C1 cubic transition to outdoor gain (2596.7 lux) */
-constexpr float kAlsSoftKneeStartLux    = 24000.0f; /* 1:1 below 24k, C1 soft knee above */
-constexpr float kAlsSoftKneeSpanLux     = 12000.0f; /* Asymptote 36000 (< .115 40k deadzone) */
-constexpr float kBoledBaselineMinLux    = 14000.0f; /* High-brightness OLED leakage baseline floor */
-constexpr float kBoledDynamicBaseMin    = 350.0f;   /* Low/mid-brightness LightBoled dynamic baseline floor */
-constexpr float kBoledOcclEnterMaxLux   = 11600.0f; /* Occlusion entry ceiling */
-constexpr float kBoledOcclEnterRatio    = 0.56f;    /* <56% of leakage baseline enters front occlusion */
-constexpr float kBoledOcclExitMinLux    = 14800.0f; /* Schmitt hysteresis high-bri exit floor */
-constexpr float kBoledOcclExitRatio     = 0.74f;    /* >=74% of leakage baseline exits occlusion */
-constexpr float kOcclusionScale         = 0.05f;    /* Occlusion attenuation scale */
-constexpr float kOcclusionMaxLux        = 0.5f;     /* Occlusion dark cap */
+constexpr float kBoledFloorDarkMin         = 600.0f;   /* R4-A3: bri=0 dark OLED base floor (piecewise LUT min) */
+constexpr float kBoledBoostStartLux        = 49500.0f; /* R4-A3: bri=1.0 HBM white OLED leakage ceil (+10.4% over 44,829.5) */
+constexpr float kBoledBoostExitLux         = 45000.0f; /* Schmitt exit hysteresis for cross-confirmed high boost */
+constexpr float kBoledBoostFullLux         = 72000.0f; /* C1 cross-confirmed boost full-weight raw threshold */
+constexpr float kBoledExtremeDirectStartRaw = 76000.0f; /* 1.70x max HBM white leakage: direct front light onset */
+constexpr float kBoledExtremeDirectExitRaw  = 66000.0f; /* Schmitt exit hysteresis for extreme direct front light */
+constexpr float kBoledExtremeDirectRampEndRaw = 96000.0f;/* Full C1 weight for unconfirmed direct front flashlight */
+constexpr float kBoledExtremeDirectFullRaw  = 120000.0f;/* 2.68x max HBM white leakage: immediate 0ms takeover */
+constexpr float kBoledLuxPerCount          = 0.045f;   /* Calibrated TCS3720 raw-count -> lux slope (OS4 ~0.036..0.045) */
+constexpr float kBoledIndoorMarginRaw      = 350.0f;   /* R4-A3: Indoor LightBoled net-above-floor noise deadband */
+constexpr int64_t kBoledIndoorEnterDebounceNs = 120000000LL; /* R4P8-S1: 120ms (>100ms HW period -> >=3 consecutive frames) */
+constexpr int64_t kBoledIndoorRiseHoldNs      = 250000000LL; /* R4P8-S1: 250ms guard right after backlight step-up */
+constexpr float   kBoledIndoorExitMarginRatio = 0.25f;       /* R4P8-S1: Schmitt exit margin = 25% of enter margin */
+constexpr int64_t kBoledIndoorExitDebounceNs  = 400000000LL; /* R4P8-S1: 400ms continuous below-exit before releasing latch */
+constexpr float   kBoledIndoorEmaTauMs        = 220.0f;      /* R4P8-S1: Indoor LightBoled low-pass tau against UI jitter */
+constexpr float   kIndoorSrcSwitchMarginRatio = 1.35f;       /* R4P8-S1: Indoor LightBoled <-> BackLight ratio hysteresis */
+constexpr float   kIndoorSrcSwitchMarginAbsLux = 5.0f;       /* R4P8-S1: Indoor source-switch absolute lux deadband */
+constexpr int64_t kIndoorSrcSwitchConfirmNs   = 400000000LL; /* R4P8-S1: 400ms continuous dominance to switch indoor source */
+constexpr int64_t kIndoorSrcMinDwellNs        = 600000000LL; /* R4P8-S1: 600ms minimum dwell after strong indoor source switch */
+constexpr float   kIndoorSrcSwitchMarginRatioCalm = 1.80f;   /* R8-r7: Calm indoor LightBoled <-> BackLight ratio hysteresis */
+constexpr float   kIndoorSrcSwitchMarginAbsLuxCalm = 12.0f;  /* R8-r7: Calm indoor source-switch absolute lux deadband */
+constexpr int64_t kIndoorSrcSwitchConfirmCalmNs = 1000000000LL; /* R8-r7: 1.0s continuous dominance in calm indoor light */
+constexpr int64_t kIndoorSrcMinDwellCalmNs      = 2500000000LL; /* R8-r7: 2.5s minimum dwell in calm indoor light */
+constexpr int64_t kIndoorSrcDropoutHoldNs       = 800000000LL;  /* R8-r7: 800ms single-sided dropout hold against <1s ping-pong */
+constexpr int64_t kAlsFirstFrameWindowNs      = 800000000LL; /* R4P8-S1: 800ms screen-on first-frame safe-seed window */
+constexpr int64_t kAlsFirstFrameZeroDeferNs   = 350000000LL; /* R4P8-S1: 350ms defer 0.0 first frame while BackLight warms up */
+constexpr float   kAlsFirstFrameBackMinLux    = 0.25f;       /* R4P8-S1: Non-zero BackLight floor for screen-on first-frame seed */
+constexpr float   kAlsFirstFrameBoledSeedCapLux = 30.0f;     /* R4P8-S1: Conservative cap for marginal first-frame LightBoled seed */
+constexpr float   kAlsFirstFrameWakeMinFloorRaw = 1450.0f;   /* R4P8-S1 R2: Guard DBV=0..31 sysfs lag against OLED wake self-excitation */
+constexpr float   kAlsFirstFrameWakeDbvGuard    = 32.0f;     /* R4P8-S1 R2: DBV below this uses DBV=32 floor during wake seed window */
+constexpr int64_t kAlsSrcSwitchSmoothWindowNs = 500000000LL; /* R4P8-S1: 500ms gentle ramp window after indoor source switch */
+constexpr float   kAlsSmoothTauSrcSwitchMs    = 260.0f;      /* R4P8-S1: Gentle indoor source-switch smoothing time constant */
+constexpr float   kAlsMaxSrcSwitchLogStepPer50Ms = 0.35f;    /* R4P8-S1: Bounded indoor source-switch log step per 50ms */
+constexpr size_t kBoledDbvLutMaxPoints     = 32U;      /* External als_dbv_floor_lut.conf point cap */
+constexpr int64_t kBoledDbvLutPollTtlNs    = 5000000000LL; /* 5s stat() hot-reload TTL for DBV floor LUT */
+constexpr const char *kDefaultAlsDbvLutPath = "/vendor/etc/dijun/als_dbv_floor_lut.conf";
+constexpr float kBoledRawPhysicalMax       = 1000000.0f;/* Physical raw ceiling for TCS3720 LightBoled */
+constexpr float kBoledCompensatedMaxLux    = 40000.0f; /* Physical lux upper clamp for compensated LightBoled */
+constexpr float kBoledUnconfirmedSpikeRaw  = 700000.0f;/* Unconfirmed single-frame overflow spike gate (above 694k real torch) */
+constexpr int64_t kBoledSpikeWindowNs      = 2500000000LL;/* 2.5s sliding window for median-3 spike rejection */
+constexpr float kBoledSpikeJumpRatio       = 6.0f;     /* Unconfirmed single-frame jump outlier ratio */
+constexpr size_t kBoledHistCap             = 3U;       /* 3-sample sliding median ring capacity */
+constexpr float kBoledBoostCalibGateLux    = 1200.0f;  /* Require calibrated front ALS >= 1200 lux for mid boost */
+constexpr float kBoledBoostCalibExitLux    = 900.0f;   /* Schmitt exit hysteresis for calibrated front cross-confirm */
+constexpr float kBoledBackConfirmLux       = 400.0f;   /* Or rear sip2326lr1n >= 400 lux cross-confirmation */
+constexpr float kBoledBackConfirmExitLux   = 300.0f;   /* Schmitt exit hysteresis for rear ALS cross-confirmation */
+constexpr float kAlsProxBrightExemptLux    = 200.0f;   /* Exempt direct front flashlight from prox occlusion */
+constexpr float kAlsSoftKneeStartLux       = 24000.0f; /* 1:1 below 24k, C1 soft knee above */
+constexpr float kAlsSoftKneeSpanLux        = 12000.0f; /* Asymptote 36000 (< .115 40k deadzone) */
+constexpr float kBoledBaselineMinLux       = 14000.0f; /* High-brightness OLED leakage baseline floor */
+constexpr float kBoledDynamicBaseMin       = 350.0f;   /* Low/mid-brightness LightBoled dynamic baseline floor */
+constexpr float kBoledOcclEnterMaxLux      = 11600.0f; /* Optical occlusion entry ceiling */
+constexpr float kBoledOcclEnterRatio       = 0.56f;    /* <=56% of leakage baseline for optical occlusion */
+constexpr float kBoledOcclExitMinLux       = 14800.0f; /* Schmitt hysteresis high-bri exit floor */
+constexpr float kBoledOcclExitRatio        = 0.74f;    /* >=74% of leakage baseline exits optical occlusion */
+constexpr float kOcclOpticalMinBaseFrontLux = 30.0f;   /* Require prior lit calibrated front baseline */
+constexpr float kOcclOpticalMaxFrontLux    = 10.0f;    /* Calibrated front must itself drop <= 10 lux */
+constexpr float kOcclLowLightMinBaseFrontLux = 2.0f;   /* Dim indoor front baseline eligible for optical occlusion */
+constexpr float kOcclLowLightMaxFrontLux   = 0.5f;     /* Dim indoor occluded front ceiling */
+constexpr float kOcclColdBoledBaseMinRaw   = 800.0f;   /* Cold stalled-front LightBoled baseline floor for cover detect */
+constexpr float kOcclColdBoledDarkMaxRaw   = 600.0f;   /* R4-A3: Cold stalled-front cover ceiling (below indoor baseline) */
+constexpr float kOcclColdBoledDropRatio    = 0.35f;    /* <=35% of baseline required for cold cover latch */
+constexpr float kOcclFrontUnlockMinLux     = 15.0f;    /* Minimum calibrated front rise to immediately unlock */
+constexpr float kOcclFrontHardUnlockLux    = 30.0f;    /* Unconditional non-prox unlock for real room/lamp light */
+constexpr float kBackHandoverEnterLux      = 3.0f;     /* R4-A3: Unlock indoor rear BackLight fallback (>= 3.0 lux) when front==0 */
+constexpr float kBackHandoverExitLux       = 2.0f;     /* R4-A3: Indoor rear fallback Schmitt exit (< 2.0 lux) */
+constexpr float kBackHandoverAfterAliveEnterLux = 3.0f; /* R4-A3: Post-alive stalled-zero indoor rear fallback entry */
+constexpr float kBackHandoverAfterAliveExitLux  = 2.0f; /* R4-A3: Post-alive stalled-zero indoor rear fallback exit */
+constexpr int64_t kIndoorBackEnterDebounceNs = 150000000LL; /* R4-A3: 150ms confirm for indoor rear fallback */
+constexpr int64_t kGravityPostureFreshNs   = 5000000000LL; /* 5s gravity freshness for face-down posture guard */
+constexpr float kPostureFaceDownMaxNz      = -0.75f;   /* cos(~138 deg): face-down on desk (suppress rear lift) */
+constexpr float kOptProxBoledDarkMaxRaw    = 120.0f;   /* Pre-HW-prox optical dark threshold (immune to OLED floor) */
+constexpr float kOptProxBoledClearMinRaw   = 300.0f;   /* Pre-HW-prox optical clear hysteresis threshold */
+constexpr float kOcclusionScale            = 0.05f;    /* Occlusion attenuation scale */
+constexpr float kOcclusionMaxLux           = 0.5f;     /* Occlusion dark cap */
 
-/* P1-3: Continuous-zero front stall handover + OLED backlight calibration + Torch exclusion */
-constexpr int64_t kAlsFrontStallHandoverNs = 2000000000LL; /* 2.0s continuous 0 -> BackLight/Boled handover */
-constexpr int64_t kBacklightCacheTtlNs     = 80000000LL;   /* 80ms backlight sysfs cache */
-constexpr int64_t kTorchPollTtlNs          = 50000000LL;   /* 50ms torch state cache */
+/* P1-3 + R3 debounce/hysteresis timers */
+constexpr int64_t kAlsFrontStallHandoverNs   = 2000000000LL; /* 2.0s continuous 0 -> BackLight handover */
+constexpr int64_t kAlsBackWarmupDeferNs      = 500000000LL;  /* 500ms wait for rear ALS (covers 397..412ms cold boot) */
+constexpr int64_t kBacklightCacheTtlNs       = 20000000LL;   /* 20ms backlight sysfs cache (anti-dimming lag) */
+constexpr int64_t kBacklightPeakHoldNs       = 350000000LL;  /* 350ms decaying peak backlight hold */
+constexpr int64_t kOcclBriStepSuppressNs     = 1000000000LL; /* 1.0s suppress optical occl after backlight dimming */
+constexpr int64_t kOcclProxEnterDebounceNs   = 100000000LL;  /* 100ms debounce for proximity occlusion entry */
+constexpr int64_t kOcclProxExitDebounceNs    = 120000000LL;  /* 120ms debounce for proximity exit in dim room */
+constexpr int64_t kOcclOpticalEnterDebounceNs = 400000000LL; /* 400ms debounce for optical-only occlusion entry */
+constexpr int64_t kOcclExitDebounceNs        = 150000000LL;  /* 150ms debounce for marginal hysteresis exit */
+constexpr int64_t kBoledBoostEnterDebounceNs = 150000000LL;  /* 150ms debounce for cross-confirmed LightBoled boost */
+constexpr int64_t kBoledExtremeEnterDebounceNs = 120000000LL;/* 120ms debounce for 76k..120k direct front boost */
+constexpr int64_t kTorchPollTtlNs            = 50000000LL;   /* 50ms torch state cache */
 constexpr int64_t kTorchCooldownNs         = 2500000000LL; /* 2.5s post-off anti-rebound window */
 constexpr float   kDefaultBacklightMax     = 16383.0f;     /* dijun panel0-backlight max_brightness */
+constexpr const char *kDefaultActualBacklightPath = "/sys/class/backlight/panel0-backlight/actual_brightness";
 constexpr const char *kDefaultBacklightPath    = "/sys/class/backlight/panel0-backlight/brightness";
 constexpr const char *kDefaultBacklightMaxPath = "/sys/class/backlight/panel0-backlight/max_brightness";
 constexpr const char *kDefaultTorchSysfsDir    = "/sys/kernel/xrisp/xrisp_flash";
@@ -137,16 +213,20 @@ constexpr const char *kDefaultTorchStatePath   = "/data/vendor/torch_state";
 constexpr const char *kDefaultTorchDiagLogPath = "/data/vendor/torch_diag.log";
 constexpr const char *kDefaultBaroAltPath      = "/data/vendor/gnss/baro_alt_m.txt";
 
-/* 360-degree C1 continuous Dual-ALS contract:
- * Front under-display TCS3720 + LightBoled (33171111) fuse continuously across [0..70000] lux;
- * Rear sip2326lr1n (33171055/33171085) provides C1-smooth one-way backlight assist starting from
- * indoor window/lamp backlighting (backLux >= 8.0 lux && backLux >= 2.5 * frontLux). */
-constexpr float kDualAlsBackBrightLux    = 8.0f;    /* Indoor+outdoor 360 backlight onset (>=8 lux) */
-constexpr float kDualAlsBackFullLux      = 24.0f;   /* C1 smooth onset completion lux */
-constexpr float kDualAlsBackRatioThresh  = 2.5f;    /* 360-degree backlight ratio gate (back > 2.5 * front) */
-constexpr float kDualAlsBackAssistGain   = 0.24f;   /* One-way upward lift on excess backLux */
-constexpr float kDualAlsColorAssistGain  = 0.26f;   /* values[10] (+0x28) lift for .115 UpdateMultipleLuxBuffer */
-constexpr float kDualAlsBackMaxAddLux    = 480.0f;  /* Absolute additive lift ceiling */
+/* R3.5.6 Dual-ALS strong-backlight contract (aligned with OS4 / .115 threshDeltaPoints):
+ * Front under-display TCS3720 + LightBoled (33171111) dominate across normal indoor/dim scenes;
+ * Rear sip2326lr1n (33171055/33171085) provides debounced C1 one-way upward assist ONLY under
+ * genuine strong backlight (back >= 350.0 lux && back >= 4.0 * max(front, 1.0)), with Schmitt
+ * exit hysteresis (< 250.0 lux || < 3.0 * max(front, 1.0)) to eliminate dim-room scatter lift. */
+constexpr float kDualAlsBackBrightLux        = 350.0f;  /* Strong backlight assist entry (>= 350 lux) */
+constexpr float kDualAlsBackExitLux          = 250.0f;  /* Strong backlight assist Schmitt exit (< 250 lux) */
+constexpr float kDualAlsBackFullLux          = 700.0f;  /* C1 smooth onset completion lux (350..700 lux) */
+constexpr float kDualAlsBackRatioThresh      = 4.0f;    /* Ratio entry gate: back >= 4.0 * max(front, 1.0) */
+constexpr float kDualAlsBackRatioExitThresh  = 3.0f;    /* Ratio exit hysteresis gate */
+constexpr int64_t kDualAlsBackEnterDebounceNs = 200000000LL; /* 200ms entry debounce against transient scatter */
+constexpr float kDualAlsBackAssistGain       = 0.24f;   /* One-way upward lift on excess backLux */
+constexpr float kDualAlsColorAssistGain      = 0.26f;   /* values[10] (+0x28) lift for .115 UpdateMultipleLuxBuffer */
+constexpr float kDualAlsBackMaxAddLux        = 480.0f;  /* Absolute additive lift ceiling */
 constexpr const char *kDefaultBriUserOffsetPath = "/data/vendor/dijun/brightness_user_offset.conf";
 constexpr const char *kDefaultSensorRotationConfPath = "/data/vendor/dijun/sensor_rotation.conf";
 constexpr const char *kDefaultAudioSockPath = "/dev/unix/socket/dijun/audio.v1";
@@ -232,12 +312,19 @@ constexpr float   kDevOrientFlatExitZ        = 7.8f;         /* |z| < 7.8 m/s^2 
 constexpr int64_t kDevOrientFlatExitHoldNs   = 250000000LL;  /* >= 250 ms new discrete stable */
 constexpr int64_t kDevOrientCompanionDelayNs = 200000000LL;  /* 200 ms (5 Hz) companion poll */
 constexpr int64_t kSensorRotationConfPollNs  = 500000000LL;  /* 500 ms hot-config stat poll */
-constexpr int64_t kDualAlsBackMaxHoldNs  = 1600000000LL; /* Bounded 1.6s rear sample freshness */
-constexpr float kAlsSmoothTauUpMs        = 80.0f;   /* Log-domain brighten time constant */
-constexpr float kAlsSmoothTauDownMs      = 240.0f;  /* Log-domain darken time constant */
-constexpr float kAlsSmoothTauOcclMs      = 65.0f;   /* Occlusion rapid darken time constant */
-constexpr float kAlsMaxLogStepPer50Ms    = 1.30f;   /* Brighten max log step per 50ms */
-constexpr float kAlsMaxDownLogStepPer50Ms = 0.45f;  /* Darken smooth log step per 50ms */
+constexpr int64_t kDualAlsBackMaxHoldNs  = 2500000000LL; /* Bounded 2.5s rear sample freshness (matches 1Hz strm) */
+constexpr float kAlsSmoothTauUpMs              = 80.0f;   /* Log-domain brighten time constant */
+constexpr float kAlsSmoothTauDownMs            = 240.0f;  /* Log-domain normal darken time constant */
+constexpr float kAlsSmoothTauFastDownMs        = 110.0f;  /* Confirmed strong-to-dark step-down time constant */
+constexpr float kAlsSmoothTauOcclMs            = 65.0f;   /* Occlusion rapid darken time constant */
+constexpr float kAlsMaxLogStepPer50Ms          = 1.30f;   /* Brighten max log step per 50ms */
+constexpr float kAlsMaxDownLogStepPer50Ms      = 0.45f;   /* Normal darken smooth log step per 50ms */
+constexpr float kAlsMaxFastDownLogStepPer50Ms  = 1.05f;   /* Confirmed strong-to-dark max log step per 50ms */
+constexpr int64_t kAlsFastDropConfirmNs        = 120000000LL; /* 120ms continuous dark drop confirmation (rejects 1-frame glitch) */
+constexpr float kAlsFastDropEnterLogDiff       = 1.50f;   /* >=4.5x downward drop starts fast-drop confirmation */
+constexpr float kAlsFastDropKeepLogDiff        = 0.40f;   /* Keep fast-drop active until within ~1.5x of dark target */
+constexpr float kAlsFastDropResetUpLogDiff     = 0.08f;   /* R8-r7: Tolerate <=+8% micro noise without resetting fast-drop */
+constexpr int64_t kAlsFastDropResetHoldNs      = 250000000LL; /* R8-r7: 250ms transient jitter hold before clearing fast-drop */
 
 /* lsm6dsvq320x 200Hz Back-Tap detector (morphology + pre/post motion silence):
  *   1. Pre-150ms & Post-80ms strict freeze: |gyro| > 0.85 rad/s OR gravity tilt > 12 deg -> 100% freeze
@@ -270,6 +357,9 @@ constexpr int kRunLoopPollScreenOffMs    = 10000;      /* 10000ms idle poll whil
 constexpr const char *kDefaultBackTapEvtPath = "/data/vendor/dijun_backtap.evt";
 constexpr const char *kDefaultBackTapConfPath = "/data/vendor/backtap_action.conf";
 constexpr const char *kDefaultScreenStatePath = "/sys/class/drm/card0-DSI-1/enabled";
+constexpr const char *kDefaultScreenDpmsPath = "/sys/class/drm/card0-DSI-1/dpms";
+constexpr const char *kDefaultPanelDcModePath = "/sys/class/mi_display/disp-DSI-0/disp_param";
+constexpr int64_t kPanelDcModeCacheTtlNs = 2000000000LL;
 
 enum class BackTapAction : uint8_t {
     kNone = 0,
@@ -302,6 +392,7 @@ struct BridgeConfig {
 struct RuntimeSensor {
     struct dijun_sensor_meta_wire meta;
     bool enabled;
+    bool screen_off_suspended;
     bool has_subhal;
     bool alias_uses_rotv;   /* true for GEOMAGNETIC_ROTATION_VECTOR(277) when SubHAL lacks type 20 */
     bool derived_from_rotv; /* true for ORIENTATION(256) derived from ROTATION_VECTOR(259) */
@@ -323,6 +414,14 @@ struct RuntimeSensor {
 
 constexpr size_t kAlsAuxSlotCount = 4U;
 
+enum class AlsSampleState : uint8_t {
+    kUnseen = 0,
+    kValidZero = 1,
+    kValidPos = 2,
+    kInvalid = 3,
+    kStale = 4,
+};
+
 struct AlsAuxChannel {
     int32_t android_type = 0;
     const char *label = "";
@@ -335,20 +434,24 @@ struct AlsAuxChannel {
     float last_lux = 0.0f;
     int64_t last_mono_ns = 0LL;
     bool nonzero_logged = false;
+    AlsSampleState sample_state = AlsSampleState::kUnseen;
+    uint64_t sample_gen = 0ULL;
+    int64_t last_event_ts_ns = 0LL;
 };
 
 struct AlsAuxHandles {
     AlsAuxChannel channels[kAlsAuxSlotCount] {
-        {kXrTypeLightStrm,     "LightStrm",     -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false},
-        {kXrTypeBackLightStrm, "BackLightStrm", -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false},
-        {kXrTypeBackLight,     "BackLight",     -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false},
-        {kXrTypeLightBoled,    "LightBoled",    -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false},
+        {kXrTypeLightStrm,     "LightStrm",     -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false, AlsSampleState::kUnseen, 0ULL, 0LL},
+        {kXrTypeBackLightStrm, "BackLightStrm", -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false, AlsSampleState::kUnseen, 0ULL, 0LL},
+        {kXrTypeBackLight,     "BackLight",     -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false, AlsSampleState::kUnseen, 0ULL, 0LL},
+        {kXrTypeLightBoled,    "LightBoled",    -1, 0U, 50000000LL, 1000000000LL, false, false, 0.0f, 0LL, false, AlsSampleState::kUnseen, 0ULL, 0LL},
     };
     int32_t cct_handle = -1;
     bool fallback_enabled = true;
     float last_cct_kelvin = 5200.0f;
     float last_back_lux = 0.0f;
     bool has_back_lux = false;
+    int64_t last_back_mono_ns = 0LL;
     int64_t last_color_emit_mono_ns = 0LL;
     float last_color_front_lux = -1.0f;
     float last_color_back_lux = -1.0f;
@@ -376,6 +479,12 @@ struct AlsAuxHandles {
     bool backlight_cache_valid = false;
     float backlight_cache_norm = 1.0f;
     float backlight_max_cached = kDefaultBacklightMax;
+    float backlight_peak_norm = 0.0f;
+    int64_t backlight_peak_mono_ns = 0LL;
+    float backlight_prev_norm = -1.0f;
+    int64_t backlight_anchor_mono_ns = 0LL;
+    int64_t backlight_drop_mono_ns = 0LL;
+    int64_t backlight_rise_mono_ns = 0LL;
     /* Torch / xrisp_flash mutual-exclusion & post-off anti-rebound cooldown state */
     int64_t torch_poll_mono_ns = 0LL;
     bool torch_sysfs_wo_detected = false;
@@ -397,7 +506,82 @@ struct AlsAuxHandles {
     float last_cct_lux = 0.0f;
     int64_t last_cct_lux_mono_ns = 0LL;
     int64_t enable_mono_ns = 0LL;
+    int64_t aux_activate_mono_ns = 0LL;
     float boled_baseline_lux = 0.0f;
+    float boled_baseline_bri_norm = -1.0f;
+    float front_cal_baseline_lux = 0.0f;
+    float back_cal_baseline_lux = 0.0f;
+    int64_t occl_enter_cand_mono_ns = 0LL;
+    int64_t occl_exit_cand_mono_ns = 0LL;
+    bool occl_entered_by_prox = false;
+    bool occl_entered_by_low_light = false;
+    float occl_enter_front_lux = 0.0f;
+    float occl_enter_boled_raw = 0.0f;
+    float occl_enter_back_lux = 0.0f;
+    bool boled_boost_latched = false;
+    bool boled_cross_confirmed_latched = false;
+    int64_t boled_boost_cand_mono_ns = 0LL;
+    bool boled_indoor_latched = false;
+    int64_t boled_indoor_cand_mono_ns = 0LL;
+    int64_t boled_indoor_exit_cand_mono_ns = 0LL;
+    int64_t boled_indoor_ema_mono_ns = 0LL;
+    float boled_indoor_ema_lux = 0.0f;
+    bool indoor_src_initialized = false;
+    bool indoor_src_is_back = false;
+    int64_t indoor_src_switch_cand_mono_ns = 0LL;
+    int64_t indoor_src_last_switch_mono_ns = 0LL;
+    int64_t indoor_src_dropout_cand_mono_ns = 0LL;
+    float indoor_src_last_front_lux = 0.0f;
+    float indoor_src_last_back_lux = 0.0f;
+    bool indoor_back_fallback_active = false;
+    int64_t last_src_change_mono_ns = 0LL;
+    const AlsAuxChannel *last_picked_src_ch = nullptr;
+    /* External-overridable piecewise DBV -> LightBoled OLED self-leakage LUT */
+    struct BoledDbvPoint {
+        float dbv = 0.0f;
+        float floor_raw = 0.0f;
+    };
+    BoledDbvPoint dbv_lut_pts[kBoledDbvLutMaxPoints] {};
+    size_t dbv_lut_count = 0U;
+    float dbv_lut_lux_per_count = kBoledLuxPerCount;
+    float dbv_lut_indoor_margin = kBoledIndoorMarginRaw;
+    float dbv_lut_back_min_lux = kBackHandoverEnterLux;
+    float dbv_lut_back_exit_lux = kBackHandoverExitLux;
+    bool dbv_lut_4ch_matrix_enable = false;
+    int dbv_lut_panel_dc_mode = 0; /* 0=auto disp_param, 1=force PWM, 2=force DC */
+    bool dbv_lut_loaded_external = false;
+    int64_t dbv_lut_poll_mono_ns = 0LL;
+    time_t dbv_lut_mtime = 0;
+    long dbv_lut_mtime_nsec = 0L;
+    ino_t dbv_lut_ino = 0;
+    off_t dbv_lut_size = -1;
+    /* R8-r10 Stage 1D: (821, 230) ALS CWB/ROI 64-byte seqlock shared memory consumer */
+    const struct dijun_als_cwb_roi_v1 *roi_shm_ptr = nullptr;
+    size_t roi_shm_len = 0U;
+    ino_t roi_shm_ino = 0;
+    int64_t roi_open_try_mono_ns = 0LL;
+    char roi_mapped_path[256] {};
+    uint64_t roi_hit_count = 0ULL;
+    uint64_t roi_fallback_count = 0ULL;
+    float roi_last_leak_frac = 1.0f;
+    float boled_hist_raw[kBoledHistCap] {};
+    int64_t boled_hist_mono_ns[kBoledHistCap] {};
+    size_t boled_hist_count = 0U;
+    size_t boled_hist_head = 0U;
+    int64_t boled_last_recorded_mono_ns = 0LL;
+    float boled_last_recorded_raw = -1.0f;
+    bool back_handover_latched = false;
+    int64_t back_handover_cand_mono_ns = 0LL;
+    bool strong_backlight_latched = false;
+    int64_t strong_backlight_cand_mono_ns = 0LL;
+    int64_t fast_drop_since_mono_ns = 0LL;
+    int64_t fast_drop_noise_since_mono_ns = 0LL;
+    bool cct_raw_logged = false;
+    bool boled_4ch_valid = false;
+    float boled_last_4ch[4] {};
+    float boled_4ch_lux = 0.0f;
+    bool panel_dc_mode = false;
+    int64_t panel_dc_cache_mono_ns = 0LL;
     bool hw_prox_has_event = false;
     bool hw_prox_near = false;
     bool opt_prox_near = false;
@@ -414,6 +598,7 @@ struct AlsAuxHandles {
     const AlsAuxChannel *last_src_ch = nullptr;
     uint64_t aux_emit_count = 0ULL;
     bool sim_aux_exhausted = false;
+    bool sim_steady_hb_armed = false;
     bool aux_fused_logged = false;
     bool front_boost_active = false;
     bool front_occluded_active = false;
@@ -426,6 +611,14 @@ struct AlsAuxHandles {
     off_t user_offset_size = -1;
     float user_offset_scale = 1.0f;
     float user_offset_bias_lux = 0.0f;
+    uint64_t enable_gen = 0ULL;
+    AlsSampleState primary_sample_state = AlsSampleState::kUnseen;
+    uint64_t primary_sample_gen = 0ULL;
+    int64_t primary_last_event_ts_ns = 0LL;
+    bool last_screen_on_known = false;
+    bool last_screen_on = true;
+    int64_t last_screen_off_mono_ns = 0LL;
+    int64_t last_screen_on_mono_ns = 0LL;
 };
 
 static constexpr size_t kBackTapAccRingCap  = 64U; /* 320ms @ 200Hz */
@@ -476,6 +669,7 @@ struct BackTapState {
     float prev_abs_z = 0.0f;
     int64_t prev_sample_ts_ns = 0LL;
     int64_t last_sample_ts_ns = 0LL;
+    int64_t last_sample_mono_ns = 0LL;
 
     BackTapAccSample acc_ring[kBackTapAccRingCap] {};
     size_t acc_ring_head = 0U;
@@ -632,28 +826,36 @@ float CalibrateFrontUnderDisplayLux(float raw_lux) noexcept
     return raw_lux;
 }
 
-/* Gentle one-way strong-backlight assist ONLY when rear sip2326lr1n sees extreme backlight:
- *   !prox_near && back_lux > 350.0 lux (>= 300 lux) && back_lux > 4.0 * front_lux.
- * Never pulls brightness down and has 0.0% effect in normal indoor/outdoor scenes. */
+/* Gentle one-way strong-backlight assist ONLY when rear sip2326lr1n sees genuine strong backlight:
+ *   Entry  (!latched): !prox_near && back_lux >= 350.0 lux && back_lux >= 4.0 * max(front_lux, 1.0)
+ *   Hold   ( latched): !prox_near && back_lux >= 250.0 lux && back_lux >= 3.0 * max(front_lux, 1.0)
+ * Never pulls brightness down and has 0.0% effect in normal/dim indoor rooms (back < 350 lux). */
 float SmoothStep(float e0, float e1, float x) noexcept;
 
 float ComputeStrongBacklightAssist(float front_lux, float back_lux, bool prox_near,
-                                   float gain, bool *out_assisted) noexcept
+                                   float gain, bool *out_assisted, bool latched = false) noexcept
 {
     if (out_assisted != nullptr) {
         *out_assisted = false;
     }
-    const float safe_front = (front_lux > 0.0f) ? front_lux : 0.0f;
-    if (prox_near || back_lux <= kDualAlsBackBrightLux) {
+    const float safe_front = (std::isfinite(front_lux) && front_lux > 0.0f) ? front_lux : 0.0f;
+    if (prox_near || !std::isfinite(back_lux) || back_lux <= 0.0f || !std::isfinite(gain) || gain <= 0.0f) {
         return safe_front;
     }
-    const float gate_lux = kDualAlsBackRatioThresh * safe_front;
-    if (back_lux <= gate_lux) {
+    const float eff_front = (safe_front > 1.0f) ? safe_front : 1.0f;
+    const float onset_lux = latched ? kDualAlsBackExitLux : kDualAlsBackBrightLux;
+    const float ratio_thresh = latched ? kDualAlsBackRatioExitThresh : kDualAlsBackRatioThresh;
+    const float gate_lux = ratio_thresh * eff_front;
+    if (back_lux < onset_lux || back_lux < gate_lux) {
         return safe_front;
     }
-    const float w_abs = SmoothStep(kDualAlsBackBrightLux, kDualAlsBackFullLux, back_lux);
-    const float w_rat = SmoothStep(gate_lux, gate_lux + safe_front * 0.75f + 6.0f, back_lux);
-    const float excess = back_lux - gate_lux;
+    const float w_abs = SmoothStep(kDualAlsBackExitLux, kDualAlsBackFullLux, back_lux);
+    const float w_rat = SmoothStep(gate_lux, gate_lux + eff_front + 50.0f, back_lux);
+    const float base_ref = (kDualAlsBackExitLux > gate_lux) ? kDualAlsBackExitLux : gate_lux;
+    const float excess = back_lux - base_ref;
+    if (excess <= 0.0f) {
+        return safe_front;
+    }
     float add = excess * gain * w_abs * w_rat;
     const float rel_cap = safe_front * 2.2f + 65.0f;
     const float max_add = (rel_cap < kDualAlsBackMaxAddLux) ? rel_cap : kDualAlsBackMaxAddLux;
@@ -897,6 +1099,60 @@ std::atomic<bool> g_sig_stop{false};
 std::atomic<int> g_sig_wake_efd{-1};
 pthread_mutex_t g_diag_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_diag_capped = false;
+bool g_diag_mirror_capped = false;
+
+static const char *ResolveMirrorBridgeLogPath(const char *primary_path) noexcept
+{
+    const char *mirror_env = ::getenv("DIJUN_SENSOR_BRIDGE_MIRROR_LOG");
+    if (mirror_env != nullptr) {
+        return (mirror_env[0] != '\0') ? mirror_env : nullptr;
+    }
+    const char *primary_env = ::getenv("DIJUN_SENSOR_BRIDGE_LOG");
+    if (primary_env != nullptr && primary_env[0] != '\0') {
+        return nullptr; /* Host unit tests overriding DIJUN_SENSOR_BRIDGE_LOG stay isolated */
+    }
+    if (primary_path != nullptr && std::strcmp(primary_path, kMirrorBridgeLogPath) == 0) {
+        return nullptr;
+    }
+    return kMirrorBridgeLogPath;
+}
+
+static void RotateSingleDiagFileLocked(const char *path) noexcept
+{
+    if (path == nullptr || path[0] == '\0') {
+        return;
+    }
+    struct stat st {};
+    if (::lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= kMaxBridgeLogBytes) {
+        int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+}
+
+static void AppendSingleDiagLineLocked(const char *path, bool *capped_flag,
+                                       const char *buf, size_t total) noexcept
+{
+    if (path == nullptr || path[0] == '\0' || capped_flag == nullptr || *capped_flag) {
+        return;
+    }
+    int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (st.st_size >= kMaxBridgeLogBytes) {
+            const char cap[] = "[sensor-bridge] capped=1 (128KiB limit reached)\n";
+            (void)::write(fd, cap, sizeof(cap) - 1U);
+            *capped_flag = true;
+        } else {
+            (void)::write(fd, buf, total);
+        }
+    }
+    ::close(fd);
+}
 
 void RotateBridgeDiagLogIfCapped() noexcept
 {
@@ -904,15 +1160,14 @@ void RotateBridgeDiagLogIfCapped() noexcept
     if (path == nullptr || path[0] == '\0') {
         path = kDefaultBridgeLogPath;
     }
+    const char *mirror = ResolveMirrorBridgeLogPath(path);
     ::pthread_mutex_lock(&g_diag_mu);
-    struct stat st {};
-    if (::stat(path, &st) == 0 && st.st_size >= kMaxBridgeLogBytes) {
-        int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd >= 0) {
-            ::close(fd);
-        }
+    RotateSingleDiagFileLocked(path);
+    if (mirror != nullptr) {
+        RotateSingleDiagFileLocked(mirror);
     }
     g_diag_capped = false;
+    g_diag_mirror_capped = false;
     ::pthread_mutex_unlock(&g_diag_mu);
 }
 
@@ -922,46 +1177,112 @@ void BridgeDiagLog(const char *fmt, ...) noexcept
     if (path == nullptr || path[0] == '\0') {
         path = kDefaultBridgeLogPath;
     }
+    const char *mirror = ResolveMirrorBridgeLogPath(path);
     ::pthread_mutex_lock(&g_diag_mu);
-    if (g_diag_capped) {
+    if (g_diag_capped && (mirror == nullptr || g_diag_mirror_capped)) {
         ::pthread_mutex_unlock(&g_diag_mu);
         return;
     }
-    int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        struct stat st {};
-        if (::fstat(fd, &st) == 0 && st.st_size >= kMaxBridgeLogBytes) {
-            const char cap[] = "[sensor-bridge] capped=1 (128KiB limit reached)\n";
-            (void)::write(fd, cap, sizeof(cap) - 1U);
-            g_diag_capped = true;
-            ::close(fd);
-            ::pthread_mutex_unlock(&g_diag_mu);
-            return;
-        }
-        struct timespec ts {};
-        (void)::clock_gettime(CLOCK_BOOTTIME, &ts);
-        char buf[512];
-        int pfx = ::snprintf(buf, sizeof(buf), "[%lld.%06ld] ",
-                             static_cast<long long>(ts.tv_sec),
-                             static_cast<long>(ts.tv_nsec / 1000L));
-        if (pfx < 0) {
-            pfx = 0;
-        } else if (static_cast<size_t>(pfx) >= sizeof(buf)) {
-            pfx = static_cast<int>(sizeof(buf) - 1U);
-        }
-        va_list ap;
-        va_start(ap, fmt);
-        int body = ::vsnprintf(buf + pfx, sizeof(buf) - static_cast<size_t>(pfx), fmt, ap);
-        va_end(ap);
-        size_t total = static_cast<size_t>(pfx) + (body > 0 ? static_cast<size_t>(body) : 0U);
-        if (total >= sizeof(buf) - 1U) {
-            total = sizeof(buf) - 2U;
-        }
-        buf[total++] = '\n';
-        (void)::write(fd, buf, total);
-        ::close(fd);
+    struct timespec ts {};
+    (void)::clock_gettime(CLOCK_BOOTTIME, &ts);
+    char buf[512];
+    int pfx = ::snprintf(buf, sizeof(buf), "[%lld.%06ld] ",
+                         static_cast<long long>(ts.tv_sec),
+                         static_cast<long>(ts.tv_nsec / 1000L));
+    if (pfx < 0) {
+        pfx = 0;
+    } else if (static_cast<size_t>(pfx) >= sizeof(buf)) {
+        pfx = static_cast<int>(sizeof(buf) - 1U);
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int body = ::vsnprintf(buf + pfx, sizeof(buf) - static_cast<size_t>(pfx), fmt, ap);
+    va_end(ap);
+    size_t total = static_cast<size_t>(pfx) + (body > 0 ? static_cast<size_t>(body) : 0U);
+    if (total >= sizeof(buf) - 1U) {
+        total = sizeof(buf) - 2U;
+    }
+    buf[total++] = '\n';
+
+    AppendSingleDiagLineLocked(path, &g_diag_capped, buf, total);
+    if (mirror != nullptr) {
+        AppendSingleDiagLineLocked(mirror, &g_diag_mirror_capped, buf, total);
     }
     ::pthread_mutex_unlock(&g_diag_mu);
+}
+
+using AndroidLogPrintFn = int (*)(int, const char *, const char *, ...);
+AndroidLogPrintFn g_alog_fn = nullptr;
+int g_alog_probed = 0;
+uint64_t g_warn_last_ns = 0ULL;
+uint32_t g_warn_suppressed = 0U;
+
+void BridgeWarnLog(uint32_t min_interval_ms, const char *fmt, ...) noexcept
+{
+    if (fmt == nullptr) {
+        return;
+    }
+    const int saved_errno = errno;
+    struct timespec ts {};
+    uint64_t now_ns = 0ULL;
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+    const uint64_t min_ns = static_cast<uint64_t>(min_interval_ms) * 1000000ULL;
+    uint32_t sup = 0U;
+    if (min_ns > 0ULL) {
+        const uint64_t prev_ns = __atomic_load_n(&g_warn_last_ns, __ATOMIC_RELAXED);
+        if (now_ns != 0ULL && prev_ns != 0ULL && now_ns >= prev_ns && (now_ns - prev_ns) < min_ns) {
+            (void)__atomic_fetch_add(&g_warn_suppressed, 1U, __ATOMIC_RELAXED);
+            errno = saved_errno;
+            return;
+        }
+        if (now_ns != 0ULL) {
+            __atomic_store_n(&g_warn_last_ns, now_ns, __ATOMIC_RELAXED);
+        }
+        sup = __atomic_exchange_n(&g_warn_suppressed, 0U, __ATOMIC_RELAXED);
+    }
+    char msg[384];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (sup > 0U) {
+        BridgeDiagLog("[WARN] %s (suppressed=%u)", msg, static_cast<unsigned>(sup));
+    } else {
+        BridgeDiagLog("[WARN] %s", msg);
+    }
+    if (__atomic_load_n(&g_alog_probed, __ATOMIC_ACQUIRE) == 0) {
+        void *sym = ::dlsym(RTLD_DEFAULT, "__android_log_print");
+        bool done = true;
+#if defined(__ANDROID__)
+        if (sym == nullptr) {
+            /* SubHAL loads liblog.so asynchronously (possibly RTLD_LOCAL); probe RTLD_NOLOAD without adding DT_NEEDED. */
+            void *lh = ::dlopen("liblog.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (lh != nullptr) {
+                sym = ::dlsym(lh, "__android_log_print");
+                if (sym == nullptr) {
+                    (void)::dlclose(lh);
+                }
+            } else {
+                done = false;
+            }
+        }
+#endif
+        if (sym != nullptr) {
+            AndroidLogPrintFn resolved = nullptr;
+            ::memcpy(&resolved, &sym, sizeof(sym));
+            __atomic_store_n(&g_alog_fn, resolved, __ATOMIC_RELEASE);
+        }
+        if (done) {
+            __atomic_store_n(&g_alog_probed, 1, __ATOMIC_RELEASE);
+        }
+    }
+    AndroidLogPrintFn fn = __atomic_load_n(&g_alog_fn, __ATOMIC_RELAXED);
+    if (fn != nullptr) {
+        (void)fn(5 /* ANDROID_LOG_WARN */, "DIJUN_SENSOR_BRIDGE", "%s", msg);
+    }
+    errno = saved_errno;
 }
 
 #if !defined(DIJUN_SENSOR_BRIDGE_NO_MAIN)
@@ -1099,12 +1420,6 @@ bool IsFiniteFloat(float v) noexcept
     uint32_t bits = 0U;
     std::memcpy(&bits, &v, sizeof(bits));
     return (bits & 0x7f800000U) != 0x7f800000U;
-}
-
-bool IsHallCoverLockEnabled() noexcept
-{
-    const char *env = ::getenv("DIJUN_HALL_COVER_LOCK_ENABLE");
-    return (env != nullptr && env[0] == '1' && env[1] == '\0');
 }
 
 void NormalizeSubHalQuaternion(const uint8_t payload[64], float out_q[4]) noexcept
@@ -1432,10 +1747,11 @@ int32_t MapAndroidTypeToOhosId(int32_t android_type, const char *type_as_str, co
         case 20: return DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR;
         case 27: return DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION;
         case 35: return DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED;
-        case 36: return DIJUN_OHOS_SENSOR_HALL;
+        case 36:
         case kXrTypeHall:
         case kXrTypeDigitalHall:
-            return DIJUN_OHOS_SENSOR_HALL;
+            /* R4-A3 [B4]: dijun has zero Hall hardware (DTS support-hall=<0x00>); never map to HALL */
+            return -1;
         case kXrTypeProxCustom:
             return DIJUN_OHOS_SENSOR_PROXIMITY;
         case kXrTypeCct:
@@ -1444,7 +1760,7 @@ int32_t MapAndroidTypeToOhosId(int32_t android_type, const char *type_as_str, co
             return DIJUN_OHOS_SENSOR_SAR;
         default:
             if (ContainsAsciiNoCase(type_as_str, "hall") || ContainsAsciiNoCase(name, "hall")) {
-                return DIJUN_OHOS_SENSOR_HALL;
+                return -1;
             }
             if ((ContainsAsciiNoCase(type_as_str, "proximity") || ContainsAsciiNoCase(name, "proximity")) &&
                 !ContainsAsciiNoCase(name, "nonui") &&
@@ -2063,35 +2379,48 @@ public:
         if (out_screen_on != nullptr) {
             *out_screen_on = screen_on;
         }
+        const int base_idle_ms = screen_on ? kRunLoopPollScreenOnMs : kRunLoopPollScreenOffMs;
         const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
         const bool als_enabled = (als_rt != nullptr && als_rt->enabled);
         int64_t primary_age_ns = -1LL;
         bool has_active_primary = false;
-        if (als_enabled && als_aux_.fallback_enabled &&
-            als_aux_.primary_last_nonzero_mono_ns > 0LL &&
-            als_aux_.primary_last_lux >= 0.01f) {
-            primary_age_ns = mono_poll - als_aux_.primary_last_nonzero_mono_ns;
-            if (primary_age_ns >= 0LL && primary_age_ns <= (kAlsPrimaryFreshNs + 200000000LL)) {
-                has_active_primary = true;
-            }
+        if (screen_on && als_enabled && als_aux_.fallback_enabled &&
+            IsPrimaryAlsPosFreshLocked(mono_poll, kAlsPrimaryFreshNs + 200000000LL) &&
+            SafeElapsedNs(mono_poll, als_aux_.primary_last_nonzero_mono_ns, &primary_age_ns) &&
+            primary_age_ns <= (kAlsPrimaryFreshNs + 200000000LL)) {
+            has_active_primary = true;
         }
         const bool in_crossfade_window =
             has_active_primary && (primary_age_ns >= kAlsPrimaryCrossfadeNs);
-        const bool pending_smooth = (als_enabled && als_aux_.fallback_enabled && als_aux_.smooth_pending) ||
-                                    (backtap_.tap_count >= 2U) ||
-                                    backtap_.pending_cand.active ||
-                                    in_crossfade_window;
+        const bool pending_smooth =
+            screen_on &&
+            ((als_enabled && als_aux_.fallback_enabled &&
+              (als_aux_.smooth_pending || HasPendingAlsDebounceLocked(mono_poll))) ||
+             (backtap_.tap_count >= 2U) ||
+             backtap_.pending_cand.active ||
+             in_crossfade_window);
         if (pending_smooth) {
             return 40;
         }
         if (!loader_running_ && subhal_reprobe_pending_.load(std::memory_order_acquire)) {
+            const int64_t due_ns = next_subhal_reprobe_mono_ns_.load(std::memory_order_acquire);
+            if (due_ns > 0LL && mono_poll > 0LL && due_ns > mono_poll) {
+                int64_t rem_ms = (due_ns - mono_poll + 999999LL) / 1000000LL;
+                if (rem_ms < 50LL) {
+                    rem_ms = 50LL;
+                }
+                if (rem_ms > static_cast<int64_t>(base_idle_ms)) {
+                    rem_ms = static_cast<int64_t>(base_idle_ms);
+                }
+                return static_cast<int>(rem_ms);
+            }
             return 50;
         }
-        int base_ms = screen_on ? kRunLoopPollScreenOnMs : kRunLoopPollScreenOffMs;
+        int base_ms = base_idle_ms;
         if (has_active_primary && primary_age_ns < kAlsPrimaryCrossfadeNs) {
             bool any_aux = false;
             for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
-                if (als_aux_.channels[i].has_sample) {
+                if (IsAuxChannelFreshLocked(als_aux_.channels[i], mono_poll, kAlsAuxFreshNs)) {
                     any_aux = true;
                     break;
                 }
@@ -2127,14 +2456,22 @@ public:
                 const int64_t mono_poll = NowNs(CLOCK_MONOTONIC);
                 std::lock_guard<std::mutex> lk(mu_);
                 poll_ms = ComputeRunLoopPollMsLocked(mono_poll, &screen_on);
+                runloop_screen_on_ = screen_on;
+                runloop_screen_known_ = true;
                 for (const auto &c : clients_) {
                     pfds.push_back({c.fd, POLLIN | POLLHUP | POLLERR, 0});
                 }
             }
             if (have_prev_screen && screen_on != prev_screen_on) {
-                SyncBackTapAccelKeepalive();
-                SyncFlickerSubscription();
-                SyncDerivedOrientationDeps();
+                SyncScreenStateDependentSubHal(screen_on);
+                if (screen_on) {
+                    ClampReprobeDeadlineForScreenOn(NowNs(CLOCK_MONOTONIC));
+                    if (loader_wake_efd_ >= 0) {
+                        uint64_t one = 1U;
+                        (void)::write(loader_wake_efd_, &one, sizeof(one));
+                    }
+                }
+                WakeSim();
             }
             prev_screen_on = screen_on;
             have_prev_screen = true;
@@ -2168,9 +2505,7 @@ public:
             }
             FlushPendingSmoothAls();
             FlushPendingBackTap();
-            SyncBackTapAccelKeepalive();
-            SyncFlickerSubscription();
-            SyncDerivedOrientationDeps();
+            SyncScreenStateDependentSubHal(QueryEffectiveScreenOn());
         }
         NotifySim();
         return 0;
@@ -2203,6 +2538,7 @@ public:
         TeardownSubHal();
         {
             std::lock_guard<std::mutex> lk(mu_);
+            UnmapAlsCwbRoiLocked();
             for (auto &c : clients_) {
                 if (c.fd >= 0) {
                     ::close(c.fd);
@@ -2284,10 +2620,44 @@ public:
                     if (aux != nullptr) {
                         float aux_lux = 0.0f;
                         std::memcpy(&aux_lux, hev.payload, sizeof(aux_lux));
-                        if (IsFiniteFloat(aux_lux) && aux_lux >= 0.0f) {
+                        if (!IsFiniteFloat(aux_lux) || aux_lux < 0.0f) {
+                            aux->has_sample = false;
+                            aux->sample_state = AlsSampleState::kInvalid;
+                            aux->sample_gen = als_aux_.enable_gen;
+                            aux->last_lux = 0.0f;
+                            aux->last_mono_ns = mono_now;
+                            aux->last_event_ts_ns = hev.timestamp;
+                            if (aux->android_type == kXrTypeBackLight ||
+                                aux->android_type == kXrTypeBackLightStrm) {
+                                const size_t other_slot = (aux->android_type == kXrTypeBackLight)
+                                                              ? kAuxSlotBackLightStrm
+                                                              : kAuxSlotBackLight;
+                                if (!IsAuxChannelFreshLocked(als_aux_.channels[other_slot],
+                                                             mono_now, kDualAlsBackMaxHoldNs)) {
+                                    als_aux_.has_back_lux = false;
+                                    als_aux_.last_back_lux = 0.0f;
+                                    als_aux_.last_back_mono_ns = 0LL;
+                                }
+                            }
+                            if (aux->android_type == kXrTypeLightBoled) {
+                                als_aux_.boled_hist_count = 0U;
+                                als_aux_.boled_hist_head = 0U;
+                                als_aux_.boled_last_recorded_mono_ns = 0LL;
+                                als_aux_.boled_last_recorded_raw = -1.0f;
+                                ResetBoledIndoorFullLocked();
+                                als_aux_.boled_boost_latched = false;
+                                als_aux_.boled_boost_cand_mono_ns = 0LL;
+                                als_aux_.boled_4ch_valid = false;
+                                als_aux_.boled_4ch_lux = 0.0f;
+                            }
+                        } else {
                             aux->has_sample = true;
+                            aux->sample_state =
+                                (aux_lux >= 0.01f) ? AlsSampleState::kValidPos : AlsSampleState::kValidZero;
+                            aux->sample_gen = als_aux_.enable_gen;
                             aux->last_lux = aux_lux;
                             aux->last_mono_ns = mono_now;
+                            aux->last_event_ts_ns = hev.timestamp;
                             als_aux_.sim_aux_exhausted = false;
                             if (aux->android_type == kXrTypeLightStrm) {
                                 NoteFrontCalibSampleLocked(aux_lux, mono_now, false);
@@ -2296,24 +2666,46 @@ public:
                                 aux->android_type == kXrTypeBackLightStrm) {
                                 als_aux_.last_back_lux = aux_lux;
                                 als_aux_.has_back_lux = true;
+                                als_aux_.last_back_mono_ns = mono_now;
                             }
-                            if (aux->android_type == kXrTypeLightBoled &&
-                                !als_aux_.occl_latched &&
-                                !als_aux_.prox_near &&
-                                aux_lux >= kBoledDynamicBaseMin &&
-                                aux_lux <= kBoledBoostStartLux) {
-                                if (als_aux_.boled_baseline_lux <= 0.0f) {
-                                    als_aux_.boled_baseline_lux = aux_lux;
+                            if (aux->android_type == kXrTypeLightBoled) {
+                                (void)ReadPanelDcModeLocked(mono_now);
+                                RecordBoledRawSampleLocked(aux_lux, mono_now);
+                                UpdateBoledBaselineLocked(aux_lux, mono_now);
+                                if (aux_lux >= kBoledUnconfirmedSpikeRaw) {
+                                    BridgeWarnLog(5000U, "als-boled-spike raw=%.1f h=%d", aux_lux, hev.sensorHandle);
+                                }
+                                if (IsAls4ChMatrixEnabled()) {
+                                    float crgb[4] {};
+                                    std::memcpy(crgb, hev.payload, sizeof(crgb));
+                                    float lux4 = 0.0f;
+                                    if (ComputeTcs3720DualIrLux(crgb[0], crgb[1], crgb[2], crgb[3], false, &lux4)) {
+                                        std::memcpy(als_aux_.boled_last_4ch, crgb, sizeof(crgb));
+                                        als_aux_.boled_4ch_lux = lux4;
+                                        als_aux_.boled_4ch_valid = true;
+                                    } else {
+                                        als_aux_.boled_4ch_valid = false;
+                                        als_aux_.boled_4ch_lux = 0.0f;
+                                    }
                                 } else {
-                                    const float alpha_b = (aux_lux < als_aux_.boled_baseline_lux) ? 0.06f : 0.14f;
-                                    als_aux_.boled_baseline_lux =
-                                        als_aux_.boled_baseline_lux * (1.0f - alpha_b) + aux_lux * alpha_b;
+                                    als_aux_.boled_4ch_valid = false;
+                                    als_aux_.boled_4ch_lux = 0.0f;
                                 }
                             }
                             if (!aux->nonzero_logged && aux_lux >= 0.01f) {
                                 aux->nonzero_logged = true;
-                                BridgeDiagLog("aux-als-sample name=%s type=%d h=%d lux=%.4f",
-                                              aux->label, hev.sensorType, hev.sensorHandle, aux_lux);
+                                if (aux->android_type == kXrTypeLightBoled) {
+                                    float raw8[8] {};
+                                    std::memcpy(raw8, hev.payload, sizeof(raw8));
+                                    BridgeDiagLog("aux-als-sample name=%s type=%d h=%d lux=%.4f "
+                                                  "d0=%.3f d1=%.3f d2=%.3f d3=%.3f d4=%.3f d5=%.3f d6=%.3f d7=%.3f",
+                                                  aux->label, hev.sensorType, hev.sensorHandle, aux_lux,
+                                                  raw8[0], raw8[1], raw8[2], raw8[3],
+                                                  raw8[4], raw8[5], raw8[6], raw8[7]);
+                                } else {
+                                    BridgeDiagLog("aux-als-sample name=%s type=%d h=%d lux=%.4f",
+                                                  aux->label, hev.sensorType, hev.sensorHandle, aux_lux);
+                                }
                             }
                             struct dijun_sensor_event_wire prox_w {};
                             if (MaybeUpdateOpticalProximityLocked(hev.timestamp, fallback_ts, mono_now, &prox_w)) {
@@ -2342,6 +2734,7 @@ public:
                             if (IsFiniteFloat(sec_lux) && sec_lux >= 0.0f) {
                                 als_aux_.last_back_lux = sec_lux;
                                 als_aux_.has_back_lux = true;
+                                als_aux_.last_back_mono_ns = mono_now;
                             }
                             continue;
                         }
@@ -2358,6 +2751,18 @@ public:
                 if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_COLOR) {
                     float cct_vals[2] {};
                     std::memcpy(cct_vals, hev.payload, sizeof(cct_vals));
+                    if (!als_aux_.cct_raw_logged &&
+                        ((IsFiniteFloat(cct_vals[0]) && cct_vals[0] > 0.0f) ||
+                         (IsFiniteFloat(cct_vals[1]) && cct_vals[1] > 0.0f))) {
+                        float raw8[8] {};
+                        std::memcpy(raw8, hev.payload, sizeof(raw8));
+                        als_aux_.cct_raw_logged = true;
+                        BridgeDiagLog("cct-raw-sample h=%d type=%d d0=%.3f d1=%.3f d2=%.3f d3=%.3f "
+                                      "d4=%.3f d5=%.3f d6=%.3f d7=%.3f",
+                                      hev.sensorHandle, hev.sensorType,
+                                      raw8[0], raw8[1], raw8[2], raw8[3],
+                                      raw8[4], raw8[5], raw8[6], raw8[7]);
+                    }
                     als_aux_.last_cct_lux_valid = false;
                     if (IsFiniteFloat(cct_vals[0]) && cct_vals[0] >= 1000.0f && cct_vals[0] <= 25000.0f) {
                         als_aux_.last_cct_kelvin = cct_vals[0];
@@ -2385,6 +2790,16 @@ public:
                             BridgeDiagLog("prox-transition near=%d hw=%d opt=%d raw=%.3f norm=%.1f",
                                           is_near ? 1 : 0, is_hw_near ? 1 : 0,
                                           als_aux_.opt_prox_near ? 1 : 0, pval, is_near ? 0.0f : 5.0f);
+                            if (als_aux_.fallback_enabled) {
+                                struct dijun_sensor_event_wire fused_w {};
+                                if (MaybeBuildAuxFusedAlsLocked(hev.timestamp, fallback_ts, mono_now, &fused_w)) {
+                                    out_frames.push_back(fused_w);
+                                }
+                                struct dijun_sensor_event_wire color_w {};
+                                if (MaybeBuildCompanionColorLocked(hev.timestamp, fallback_ts, mono_now, &color_w)) {
+                                    out_frames.push_back(color_w);
+                                }
+                            }
                         }
                     }
                 } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_GYROSCOPE) {
@@ -2470,7 +2885,14 @@ public:
                 }
 
                 struct dijun_sensor_event_wire w {};
-                if (!PackSubHalEventLocked(rt, hev, fallback_ts, mono_now, &w)) {
+                struct dijun_sensor_event_wire opt_prox_w {};
+                bool has_opt_prox_w = false;
+                const bool packed = PackSubHalEventLocked(rt, hev, fallback_ts, mono_now, &w,
+                                                          &opt_prox_w, &has_opt_prox_w);
+                if (has_opt_prox_w) {
+                    out_frames.push_back(opt_prox_w);
+                }
+                if (!packed) {
                     continue;
                 }
 
@@ -2530,19 +2952,31 @@ public:
         }
 
         bool need_wake_loops = false;
+        bool need_wake_main = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            const bool screen_on = IsScreenOnCachedLocked(mono_now);
+            if (runloop_screen_known_ && screen_on != runloop_screen_on_) {
+                need_wake_main = true;
+            }
             const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
-            const bool aux_warmup_wake = (als_rt != nullptr && als_rt->enabled &&
+            const bool aux_warmup_wake = (screen_on && als_rt != nullptr && als_rt->enabled &&
                                           als_aux_.fallback_enabled &&
                                           !als_aux_.sim_aux_exhausted &&
                                           (!als_aux_.has_emitted || als_aux_.aux_emit_count < 2U) &&
                                           HasAnyFreshAlsOpticalSampleLocked(mono_now));
-            need_wake_loops = als_aux_.smooth_pending ||
-                              als_aux_.color_force_override ||
-                              aux_warmup_wake ||
-                              (backtap_.tap_count >= 2U) ||
-                              backtap_.pending_cand.active;
+            const bool steady_hb_kick =
+                screen_on &&
+                ShouldEmitSteadyAlsHeartbeatLocked(mono_now) &&
+                !als_aux_.sim_steady_hb_armed;
+            need_wake_loops = screen_on &&
+                              (als_aux_.smooth_pending ||
+                               HasPendingAlsDebounceLocked(mono_now) ||
+                               als_aux_.color_force_override ||
+                               aux_warmup_wake ||
+                               steady_hb_kick ||
+                               (backtap_.tap_count >= 2U) ||
+                               backtap_.pending_cand.active);
         }
 
         for (const auto &ev : out_frames) {
@@ -2552,6 +2986,9 @@ public:
             WriteFlickerHzUnlocked(pending_flk);
         }
         FlushPendingBackTapAt(latest_imu_ts > 0LL ? latest_imu_ts : fallback_ts);
+        if (need_wake_main) {
+            WakeMainLoop();
+        }
         if (need_wake_loops) {
             WakeSim();
         }
@@ -2865,12 +3302,128 @@ public:
         return nullptr;
     }
 
+    static bool SafeElapsedNs(int64_t now_ns, int64_t ref_ns, int64_t *out_elapsed_ns = nullptr) noexcept
+    {
+        if (now_ns <= 0LL || ref_ns <= 0LL || now_ns < ref_ns) {
+            return false;
+        }
+        if (out_elapsed_ns != nullptr) {
+            *out_elapsed_ns = now_ns - ref_ns;
+        }
+        return true;
+    }
+
+    static bool IsStrictlyNewerByNs(int64_t newer_ns, int64_t older_ns, int64_t lead_ns = 0LL) noexcept
+    {
+        if (newer_ns <= 0LL || older_ns <= 0LL || lead_ns < 0LL || newer_ns <= older_ns) {
+            return false;
+        }
+        return (newer_ns - older_ns) >= lead_ns;
+    }
+
+    AlsSampleState EvaluateAuxChannelStateLocked(const AlsAuxChannel &ch, int64_t mono_now,
+                                               int64_t max_age_ns) const noexcept
+    {
+        if (ch.sample_state == AlsSampleState::kInvalid) {
+            return (ch.sample_gen == als_aux_.enable_gen) ? AlsSampleState::kInvalid
+                                                          : AlsSampleState::kUnseen;
+        }
+        if (ch.sample_state != AlsSampleState::kUnseen && ch.sample_gen != als_aux_.enable_gen) {
+            return AlsSampleState::kUnseen;
+        }
+        if (!ch.has_sample) {
+            return AlsSampleState::kUnseen;
+        }
+        if (!IsFiniteFloat(ch.last_lux) || ch.last_lux < 0.0f) {
+            return AlsSampleState::kInvalid;
+        }
+        if (als_aux_.enable_mono_ns > 0LL && ch.last_mono_ns > 0LL &&
+            ch.last_mono_ns < als_aux_.enable_mono_ns) {
+            return AlsSampleState::kUnseen;
+        }
+        int64_t elapsed = 0LL;
+        if (!SafeElapsedNs(mono_now, ch.last_mono_ns, &elapsed) || elapsed > max_age_ns) {
+            return AlsSampleState::kStale;
+        }
+        if (ch.sample_state == AlsSampleState::kValidZero) {
+            return AlsSampleState::kValidZero;
+        }
+        return (ch.last_lux >= 0.01f) ? AlsSampleState::kValidPos : AlsSampleState::kValidZero;
+    }
+
+    static bool IsValidSampleState(AlsSampleState st) noexcept
+    {
+        return st == AlsSampleState::kValidZero || st == AlsSampleState::kValidPos;
+    }
+
+    bool IsAuxChannelFreshLocked(const AlsAuxChannel &ch, int64_t mono_now,
+                                 int64_t max_age_ns) const noexcept
+    {
+        return IsValidSampleState(EvaluateAuxChannelStateLocked(ch, mono_now, max_age_ns));
+    }
+
+    AlsSampleState EvaluatePrimaryAlsStateLocked(int64_t mono_now,
+                                               int64_t max_age_ns = kAlsPrimaryFreshNs) const noexcept
+    {
+        if (als_aux_.primary_sample_state == AlsSampleState::kInvalid) {
+            return (als_aux_.primary_sample_gen == als_aux_.enable_gen) ? AlsSampleState::kInvalid
+                                                                          : AlsSampleState::kUnseen;
+        }
+        if (als_aux_.primary_sample_state != AlsSampleState::kUnseen &&
+            als_aux_.primary_sample_gen != als_aux_.enable_gen) {
+            return AlsSampleState::kUnseen;
+        }
+        if (!als_aux_.primary_has_sample) {
+            return AlsSampleState::kUnseen;
+        }
+        if (!IsFiniteFloat(als_aux_.primary_last_lux) || als_aux_.primary_last_lux < 0.0f) {
+            return AlsSampleState::kInvalid;
+        }
+        if (als_aux_.enable_mono_ns > 0LL && als_aux_.primary_last_mono_ns > 0LL &&
+            als_aux_.primary_last_mono_ns < als_aux_.enable_mono_ns) {
+            return AlsSampleState::kUnseen;
+        }
+        int64_t elapsed = 0LL;
+        if (!SafeElapsedNs(mono_now, als_aux_.primary_last_mono_ns, &elapsed) || elapsed > max_age_ns) {
+            return AlsSampleState::kStale;
+        }
+        if (als_aux_.primary_sample_state == AlsSampleState::kValidZero) {
+            return AlsSampleState::kValidZero;
+        }
+        return (als_aux_.primary_last_lux >= 0.01f) ? AlsSampleState::kValidPos : AlsSampleState::kValidZero;
+    }
+
+    bool IsPrimaryAlsFreshLocked(int64_t mono_now, int64_t max_age_ns = kAlsPrimaryFreshNs) const noexcept
+    {
+        return IsValidSampleState(EvaluatePrimaryAlsStateLocked(mono_now, max_age_ns));
+    }
+
+    bool IsPrimaryAlsPosFreshLocked(int64_t mono_now, int64_t max_age_ns = kAlsPrimaryFreshNs) const noexcept
+    {
+        return EvaluatePrimaryAlsStateLocked(mono_now, max_age_ns) == AlsSampleState::kValidPos;
+    }
+
     AlsAuxChannel *FindAuxChannelByEventLocked(int32_t sensor_handle, int32_t sensor_type) noexcept
     {
-        for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
-            const AlsAuxChannel &ch = als_aux_.channels[i];
-            if ((ch.handle >= 0 && ch.handle == sensor_handle) || ch.android_type == sensor_type) {
-                return &als_aux_.channels[i];
+        /* Pass 1: exact SubHAL handle match (with type conflict rejection on handle reuse) */
+        if (sensor_handle >= 0) {
+            for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+                const AlsAuxChannel &ch = als_aux_.channels[i];
+                if (ch.handle >= 0 && ch.handle == sensor_handle) {
+                    if (sensor_type <= 0 || ch.android_type == sensor_type) {
+                        return &als_aux_.channels[i];
+                    }
+                    return nullptr;
+                }
+            }
+        }
+        /* Pass 2: android_type fallback only when channel handle or event handle is unbound */
+        if (sensor_type > 0) {
+            for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+                const AlsAuxChannel &ch = als_aux_.channels[i];
+                if (ch.android_type == sensor_type && (ch.handle < 0 || sensor_handle < 0)) {
+                    return &als_aux_.channels[i];
+                }
             }
         }
         return nullptr;
@@ -2895,21 +3448,31 @@ public:
 
     float ReadFreshRawBackLuxLocked(int64_t mono_now) const noexcept
     {
-        auto is_back_fresh = [mono_now](const AlsAuxChannel &ch) noexcept -> bool {
-            return ch.has_sample && ch.activated &&
-                   (mono_now - ch.last_mono_ns) >= 0LL &&
-                   (mono_now - ch.last_mono_ns) <= kDualAlsBackMaxHoldNs;
+        auto is_back_fresh = [this, mono_now](const AlsAuxChannel &ch) noexcept -> bool {
+            return ch.activated && IsAuxChannelFreshLocked(ch, mono_now, kDualAlsBackMaxHoldNs);
         };
         const AlsAuxChannel &ch_bks = als_aux_.channels[kAuxSlotBackLightStrm];
         const AlsAuxChannel &ch_bk = als_aux_.channels[kAuxSlotBackLight];
-        float raw_back = 0.0f;
-        if (is_back_fresh(ch_bks) && ch_bks.last_lux > raw_back) {
-            raw_back = ch_bks.last_lux;
+        const bool bks_ok = is_back_fresh(ch_bks);
+        const bool bk_ok = is_back_fresh(ch_bk);
+        if (bks_ok && bk_ok) {
+            /* Prefer the significantly fresher rear stream (>=150ms newer) with overflow-safe
+             * subtraction so on-change BackLight darkening is not pinned by older 1Hz BackLightStrm. */
+            if (IsStrictlyNewerByNs(ch_bk.last_mono_ns, ch_bks.last_mono_ns, 150000000LL)) {
+                return ch_bk.last_lux;
+            }
+            if (IsStrictlyNewerByNs(ch_bks.last_mono_ns, ch_bk.last_mono_ns, 150000000LL)) {
+                return ch_bks.last_lux;
+            }
+            return (ch_bk.last_lux >= ch_bks.last_lux) ? ch_bk.last_lux : ch_bks.last_lux;
         }
-        if (is_back_fresh(ch_bk) && ch_bk.last_lux > raw_back) {
-            raw_back = ch_bk.last_lux;
+        if (bk_ok) {
+            return ch_bk.last_lux;
         }
-        return raw_back;
+        if (bks_ok) {
+            return ch_bks.last_lux;
+        }
+        return 0.0f;
     }
 
     static int64_t ResolveEnvMsClamped(const char *env_name, int64_t def_ms, int64_t min_ms, int64_t max_ms) noexcept
@@ -2945,43 +3508,55 @@ public:
         return ResolveEnvMsClamped("DIJUN_ALS_TORCH_POLL_MS", kTorchPollTtlNs / 1000000LL, 0LL, 5000LL);
     }
 
+    static int64_t ResolveAlsHeartbeatNs() noexcept
+    {
+        return ResolveEnvMsClamped("DIJUN_ALS_HEARTBEAT_MS", kAlsHeartbeatNs / 1000000LL, 100LL, 2000LL);
+    }
+
     /* Update continuous-zero sliding-window tracker for calibrated front ALS (h=20 & h=88).
      * Never permanently latches; a single glitch spike followed by 2.0s of 0.0 hands back over. */
     void NoteFrontCalibSampleLocked(float raw_lux, int64_t mono_now, bool is_primary) noexcept
     {
+        if (!IsFiniteFloat(raw_lux) || raw_lux < 0.0f || mono_now <= 0LL) {
+            return;
+        }
         if (raw_lux >= 0.01f) {
             als_aux_.front_calib_last_nonzero_mono_ns = mono_now;
             als_aux_.front_calib_zero_since_mono_ns = 0LL;
             als_aux_.front_handover_logged = false;
             return;
         }
-        /* Check if the sibling calibrated front channel is freshly non-zero */
+        /* Check if the sibling calibrated front channel is freshly non-zero in the current epoch */
         bool sibling_alive = false;
         if (is_primary) {
             const AlsAuxChannel &ch_strm = als_aux_.channels[kAuxSlotLightStrm];
-            sibling_alive = ch_strm.has_sample && ch_strm.last_lux >= 0.01f &&
-                            (mono_now - ch_strm.last_mono_ns) >= 0LL &&
-                            (mono_now - ch_strm.last_mono_ns) <= kAlsPrimaryFreshNs;
+            sibling_alive = EvaluateAuxChannelStateLocked(ch_strm, mono_now, kAlsPrimaryFreshNs) ==
+                            AlsSampleState::kValidPos;
         } else {
-            sibling_alive = als_aux_.primary_has_sample && als_aux_.primary_last_lux >= 0.01f &&
-                            (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
-                            (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs;
+            sibling_alive = IsPrimaryAlsPosFreshLocked(mono_now, kAlsPrimaryFreshNs);
         }
         if (!sibling_alive && als_aux_.front_calib_zero_since_mono_ns <= 0LL) {
             als_aux_.front_calib_zero_since_mono_ns = mono_now;
         }
     }
 
-    bool IsFrontCalibHandoverReadyLocked(int64_t mono_now) noexcept
+    bool IsFrontCalibHandoverReadyLocked(int64_t mono_now) const noexcept
     {
         if (als_aux_.front_calib_last_nonzero_mono_ns <= 0LL) {
             return true; /* Never observed real calibrated front > 0 yet -> immediate handover */
         }
-        const int64_t stall_ns = ResolveAlsFrontStallNs();
-        if (als_aux_.front_calib_zero_since_mono_ns > 0LL) {
-            return (mono_now - als_aux_.front_calib_zero_since_mono_ns) >= stall_ns;
+        if (als_aux_.enable_mono_ns > 0LL &&
+            als_aux_.front_calib_last_nonzero_mono_ns < als_aux_.enable_mono_ns) {
+            return true; /* Quarantine any pre-ENABLE non-zero timestamp */
         }
-        return (mono_now - als_aux_.front_calib_last_nonzero_mono_ns) >= stall_ns;
+        const int64_t stall_ns = ResolveAlsFrontStallNs();
+        int64_t elapsed = 0LL;
+        if (als_aux_.front_calib_zero_since_mono_ns > 0LL) {
+            return SafeElapsedNs(mono_now, als_aux_.front_calib_zero_since_mono_ns, &elapsed) &&
+                   elapsed >= stall_ns;
+        }
+        return SafeElapsedNs(mono_now, als_aux_.front_calib_last_nonzero_mono_ns, &elapsed) &&
+               elapsed >= stall_ns;
     }
 
     static bool ReadSysfsUint64(const char *path, uint64_t *out_val) noexcept
@@ -3029,10 +3604,7 @@ public:
         }
         als_aux_.backlight_cache_mono_ns = mono_now;
 
-        const char *bpath = ::getenv("DIJUN_BACKLIGHT_PATH");
-        if (bpath == nullptr || bpath[0] == '\0') {
-            bpath = kDefaultBacklightPath;
-        }
+        const char *env_bpath = ::getenv("DIJUN_BACKLIGHT_PATH");
         const char *mpath = ::getenv("DIJUN_BACKLIGHT_MAX_PATH");
         if (mpath == nullptr || mpath[0] == '\0') {
             mpath = kDefaultBacklightMaxPath;
@@ -3042,8 +3614,16 @@ public:
             als_aux_.backlight_max_cached = static_cast<float>(max_v);
         }
         uint64_t bri_v = 0ULL;
-        if (!ReadSysfsUint64(bpath, &bri_v)) {
-            /* Conservative high-brightness fallback (25200 floor) if sysfs node is absent */
+        bool got_bri = false;
+        if (env_bpath != nullptr && env_bpath[0] != '\0') {
+            got_bri = ReadSysfsUint64(env_bpath, &bri_v);
+        } else {
+            /* R4-A3: Prefer kernel actual_brightness (true panel DBV) with fallback to brightness */
+            got_bri = ReadSysfsUint64(kDefaultActualBacklightPath, &bri_v) ||
+                      ReadSysfsUint64(kDefaultBacklightPath, &bri_v);
+        }
+        if (!got_bri) {
+            /* Conservative high-brightness fallback if sysfs node is absent */
             als_aux_.backlight_cache_valid = false;
             als_aux_.backlight_cache_norm = 1.0f;
             if (out_valid != nullptr) {
@@ -3066,53 +3646,1951 @@ public:
         return norm;
     }
 
-    /* Piece-wise calibrated OLED self-leakage floor for under-display TCS3720 LightBoled (h=200):
-     *   bri_norm = 0.00          ->   220 (dark offset)
-     *   bri_norm = 0.0375 (614)  ->   426 (live indoor LightBoled 526..964 yields positive net 100..538!)
-     *   bri_norm = 0.12  (1966)  ->   880
-     *   bri_norm = 0.45  (7372)  -> 12500
-     *   bri_norm = 1.00 (16383)  -> 25200 (100% immune to full-brightness OLED leakage 15.8k..24.7k) */
-    static float ComputeBoledOledFloor(float bri_norm) noexcept
+    static constexpr size_t kDefaultDbvLutCount = 11U;
+    static const AlsAuxHandles::BoledDbvPoint (&DefaultDbvLutPoints() noexcept)[kDefaultDbvLutCount]
     {
-        if (!IsFiniteFloat(bri_norm) || bri_norm >= 1.0f) {
-            return kBoledBoostStartLux;
-        }
-        if (bri_norm <= 0.0f) {
-            return 220.0f;
-        }
-        if (bri_norm <= 0.12f) {
-            return 220.0f + (bri_norm / 0.12f) * (880.0f - 220.0f);
-        }
-        if (bri_norm <= 0.45f) {
-            return 880.0f + ((bri_norm - 0.12f) / 0.33f) * (12500.0f - 880.0f);
-        }
-        return 12500.0f + ((bri_norm - 0.45f) / 0.55f) * (kBoledBoostStartLux - 12500.0f);
+        /* R4-A3: Empirically grounded piecewise DBV (0..16383) -> LightBoled (h=200) full-white OLED
+         * self-leakage upper envelope (+10%..+15% safety margin over all 14 live R2 white-screen
+         * captures, strictly monotonic non-decreasing so d(net)/d(DBV) <= 0 guarantees zero
+         * positive-feedback self-excitation). Overridable at /vendor/etc/dijun/als_dbv_floor_lut.conf. */
+        static constexpr AlsAuxHandles::BoledDbvPoint kDefaultPts[kDefaultDbvLutCount] = {
+            {    0.0f, kBoledFloorDarkMin},
+            {   32.0f,  1450.0f},
+            {  256.0f,  2100.0f},
+            {  600.0f,  3100.0f},
+            { 2441.0f,  8500.0f},
+            { 4735.0f, 15250.0f},
+            { 8192.0f, 25400.0f},
+            {11468.0f, 35000.0f},
+            {13926.0f, 42200.0f},
+            {15564.0f, 47000.0f},
+            {16383.0f, 49500.0f},
+        };
+        return kDefaultPts;
     }
 
-    /* C1-smooth strictly monotonic OLED-subtracted ambient lux curve replacing blunt 25200 cutoff:
-     *   - Low-illuminance linear segment (net 0..2000): net * 0.085 -> 0..170 lux
-     *     (e.g. indoor bri=614, LightBoled 526..964 -> 8.5..45.7 lux monotonically!)
-     *   - Smooth C1 cubic transition (net 2000..6000): slope increases 0.085 -> 1.65 (170..2596.7 lux)
-     *   - High-illuminance segment (net > 6000): 2596.7 + (net - 6000) * 1.65 (soft-knee < 36,000) */
+    static float InterpolateDbvFloorTable(const AlsAuxHandles::BoledDbvPoint *pts, size_t cnt,
+                                          float bri_norm) noexcept
+    {
+        if (pts == nullptr || cnt == 0U) {
+            return kBoledBoostStartLux;
+        }
+        if (!IsFiniteFloat(bri_norm) || bri_norm >= 1.0f) {
+            return pts[cnt - 1U].floor_raw;
+        }
+        if (bri_norm <= 0.0f) {
+            return pts[0].floor_raw;
+        }
+        const float dbv = bri_norm * kDefaultBacklightMax;
+        if (dbv <= pts[0].dbv) {
+            return pts[0].floor_raw;
+        }
+        for (size_t i = 1U; i < cnt; ++i) {
+            if (dbv <= pts[i].dbv) {
+                const float span = pts[i].dbv - pts[i - 1U].dbv;
+                if (span <= 1e-3f) {
+                    return pts[i].floor_raw;
+                }
+                const float t = (dbv - pts[i - 1U].dbv) / span;
+                return pts[i - 1U].floor_raw + t * (pts[i].floor_raw - pts[i - 1U].floor_raw);
+            }
+        }
+        return pts[cnt - 1U].floor_raw;
+    }
+
+    void ResetBoledDbvLutToDefaultLocked() noexcept
+    {
+        const auto &def = DefaultDbvLutPoints();
+        for (size_t i = 0U; i < kDefaultDbvLutCount; ++i) {
+            als_aux_.dbv_lut_pts[i] = def[i];
+        }
+        als_aux_.dbv_lut_count = kDefaultDbvLutCount;
+        als_aux_.dbv_lut_lux_per_count = kBoledLuxPerCount;
+        als_aux_.dbv_lut_indoor_margin = kBoledIndoorMarginRaw;
+        als_aux_.dbv_lut_back_min_lux = kBackHandoverEnterLux;
+        als_aux_.dbv_lut_back_exit_lux = kBackHandoverExitLux;
+        als_aux_.dbv_lut_4ch_matrix_enable = false;
+        als_aux_.dbv_lut_panel_dc_mode = 0;
+        als_aux_.dbv_lut_loaded_external = false;
+    }
+
+    static int64_t ResolveDbvLutPollTtlNs() noexcept
+    {
+        return ResolveEnvMsClamped("DIJUN_ALS_DBV_LUT_TTL_MS", kBoledDbvLutPollTtlNs / 1000000LL, 0LL, 60000LL);
+    }
+
+    /* Hot-reloadable external DBV self-leakage calibration LUT (/vendor/etc/dijun/als_dbv_floor_lut.conf).
+     * Fail-closed: symlinks (O_NOFOLLOW), malformed syntax, out-of-range values, or non-monotonic
+     * DBV/floor tables safely fall back to built-in empirical defaults. */
+    void RefreshBoledDbvLutLocked(int64_t mono_now) noexcept
+    {
+        if (als_aux_.dbv_lut_count == 0U) {
+            ResetBoledDbvLutToDefaultLocked();
+        }
+        const int64_t ttl_ns = ResolveDbvLutPollTtlNs();
+        if (ttl_ns > 0LL && als_aux_.dbv_lut_poll_mono_ns > 0LL &&
+            mono_now >= als_aux_.dbv_lut_poll_mono_ns &&
+            (mono_now - als_aux_.dbv_lut_poll_mono_ns) < ttl_ns) {
+            return;
+        }
+        als_aux_.dbv_lut_poll_mono_ns = mono_now;
+
+        const char *lpath = ::getenv("DIJUN_ALS_DBV_LUT_PATH");
+        if (lpath == nullptr || lpath[0] == '\0') {
+            lpath = kDefaultAlsDbvLutPath;
+        }
+        struct stat st {};
+        if (::lstat(lpath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 4096) {
+            if (als_aux_.dbv_lut_loaded_external || als_aux_.dbv_lut_size != -1) {
+                ResetBoledDbvLutToDefaultLocked();
+                als_aux_.dbv_lut_size = -1;
+                als_aux_.dbv_lut_mtime = 0;
+                als_aux_.dbv_lut_mtime_nsec = 0L;
+                als_aux_.dbv_lut_ino = 0;
+            }
+            return;
+        }
+        if (st.st_size == als_aux_.dbv_lut_size &&
+            st.st_ino == als_aux_.dbv_lut_ino &&
+            st.st_mtim.tv_sec == als_aux_.dbv_lut_mtime &&
+            st.st_mtim.tv_nsec == als_aux_.dbv_lut_mtime_nsec) {
+            return;
+        }
+
+        int fd = ::open(lpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            ResetBoledDbvLutToDefaultLocked();
+            als_aux_.dbv_lut_size = -1;
+            als_aux_.dbv_lut_mtime = 0;
+            als_aux_.dbv_lut_mtime_nsec = 0L;
+            als_aux_.dbv_lut_ino = 0;
+            return;
+        }
+        struct stat fst {};
+        if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 || fst.st_size > 4096) {
+            ::close(fd);
+            ResetBoledDbvLutToDefaultLocked();
+            als_aux_.dbv_lut_size = -1;
+            als_aux_.dbv_lut_mtime = 0;
+            als_aux_.dbv_lut_mtime_nsec = 0L;
+            als_aux_.dbv_lut_ino = 0;
+            return;
+        }
+        als_aux_.dbv_lut_size = fst.st_size;
+        als_aux_.dbv_lut_ino = fst.st_ino;
+        als_aux_.dbv_lut_mtime = fst.st_mtim.tv_sec;
+        als_aux_.dbv_lut_mtime_nsec = fst.st_mtim.tv_nsec;
+
+        char buf[4098] {};
+        ssize_t n = ::read(fd, buf, 4097U);
+        ::close(fd);
+        if (n <= 0 || n > 4096) {
+            ResetBoledDbvLutToDefaultLocked();
+            return;
+        }
+        buf[n] = '\0';
+
+        AlsAuxHandles::BoledDbvPoint parsed[kBoledDbvLutMaxPoints] {};
+        size_t pcnt = 0U;
+        float parsed_slope = kBoledLuxPerCount;
+        float parsed_margin = kBoledIndoorMarginRaw;
+        float parsed_back_min = kBackHandoverEnterLux;
+        float parsed_back_exit = kBackHandoverExitLux;
+        bool parsed_4ch_matrix = false;
+        int parsed_dc_mode = 0;
+        bool syntax_ok = true;
+        auto is_valid_tail = [](const char *p) noexcept -> bool {
+            if (p == nullptr) {
+                return false;
+            }
+            while (*p == ' ' || *p == '\t' || *p == '\r') {
+                ++p;
+            }
+            return (*p == '\0' || *p == '#');
+        };
+
+        char *line = buf;
+        while (*line != '\0') {
+            char *eol = std::strchr(line, '\n');
+            if (eol != nullptr) {
+                *eol++ = '\0';
+            }
+            while (*line == ' ' || *line == '\t' || *line == '\r') {
+                ++line;
+            }
+            if (*line != '\0' && *line != '#') {
+                if (std::strncmp(line, "point=", 6) == 0) {
+                    if (pcnt >= kBoledDbvLutMaxPoints) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    char *end1 = nullptr;
+                    float dbv_v = ::strtof(line + 6, &end1);
+                    if (end1 == (line + 6) || *end1 != ',') {
+                        syntax_ok = false;
+                        break;
+                    }
+                    char *end2 = nullptr;
+                    float fl_v = ::strtof(end1 + 1, &end2);
+                    if (end2 == (end1 + 1) || !is_valid_tail(end2) ||
+                        !IsFiniteFloat(dbv_v) || !IsFiniteFloat(fl_v) ||
+                        dbv_v < 0.0f || dbv_v > kDefaultBacklightMax || fl_v < 0.0f || fl_v > 120000.0f) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    if (pcnt > 0U && (dbv_v <= parsed[pcnt - 1U].dbv || fl_v < parsed[pcnt - 1U].floor_raw)) {
+                        /* Must be strictly increasing DBV and monotonic non-decreasing floor */
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed[pcnt].dbv = dbv_v;
+                    parsed[pcnt].floor_raw = fl_v;
+                    ++pcnt;
+                } else if (std::strncmp(line, "lux_per_count=", 14) == 0) {
+                    char *endp = nullptr;
+                    float v = ::strtof(line + 14, &endp);
+                    if (endp == (line + 14) || !is_valid_tail(endp) ||
+                        !IsFiniteFloat(v) || v < 0.005f || v > 0.25f) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed_slope = v;
+                } else if (std::strncmp(line, "indoor_boled_margin=", 20) == 0) {
+                    char *endp = nullptr;
+                    float v = ::strtof(line + 20, &endp);
+                    if (endp == (line + 20) || !is_valid_tail(endp) ||
+                        !IsFiniteFloat(v) || v < 0.0f || v > 5000.0f) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed_margin = v;
+                } else if (std::strncmp(line, "indoor_back_min_lux=", 20) == 0) {
+                    char *endp = nullptr;
+                    float v = ::strtof(line + 20, &endp);
+                    if (endp == (line + 20) || !is_valid_tail(endp) ||
+                        !IsFiniteFloat(v) || v < 0.5f || v > 50.0f) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed_back_min = v;
+                } else if (std::strncmp(line, "indoor_back_exit_lux=", 21) == 0) {
+                    char *endp = nullptr;
+                    float v = ::strtof(line + 21, &endp);
+                    if (endp == (line + 21) || !is_valid_tail(endp) ||
+                        !IsFiniteFloat(v) || v < 0.2f || v > 50.0f) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed_back_exit = v;
+                } else if (std::strncmp(line, "als_4ch_matrix=", 15) == 0) {
+                    char *endp = nullptr;
+                    long v = std::strtol(line + 15, &endp, 10);
+                    if (endp == (line + 15) || !is_valid_tail(endp) || (v != 0L && v != 1L)) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed_4ch_matrix = (v == 1L);
+                } else if (std::strncmp(line, "panel_dc_table_mode=", 20) == 0) {
+                    char *endp = nullptr;
+                    long v = std::strtol(line + 20, &endp, 10);
+                    if (endp == (line + 20) || !is_valid_tail(endp) || v < 0L || v > 2L) {
+                        syntax_ok = false;
+                        break;
+                    }
+                    parsed_dc_mode = static_cast<int>(v);
+                } else {
+                    /* Fail-closed on unknown keys or malformed lines */
+                    syntax_ok = false;
+                    break;
+                }
+            }
+            if (eol == nullptr) {
+                break;
+            }
+            line = eol;
+        }
+
+        if (!syntax_ok || pcnt < 2U || parsed_back_exit >= parsed_back_min) {
+            ResetBoledDbvLutToDefaultLocked();
+            BridgeWarnLog(500U, "als-dbv-lut reject path=%s fallback=default", lpath);
+            return;
+        }
+        for (size_t i = 0U; i < pcnt; ++i) {
+            als_aux_.dbv_lut_pts[i] = parsed[i];
+        }
+        als_aux_.dbv_lut_count = pcnt;
+        als_aux_.dbv_lut_lux_per_count = parsed_slope;
+        als_aux_.dbv_lut_indoor_margin = parsed_margin;
+        als_aux_.dbv_lut_back_min_lux = parsed_back_min;
+        als_aux_.dbv_lut_back_exit_lux = parsed_back_exit;
+        als_aux_.dbv_lut_4ch_matrix_enable = parsed_4ch_matrix;
+        als_aux_.dbv_lut_panel_dc_mode = parsed_dc_mode;
+        als_aux_.dbv_lut_loaded_external = true;
+        BridgeDiagLog("als-dbv-lut loaded path=%s pts=%zu slope=%.4f margin=%.1f back_min=%.1f 4ch=%d dc_mode=%d",
+                      lpath, pcnt, parsed_slope, parsed_margin, parsed_back_min,
+                      parsed_4ch_matrix ? 1 : 0, parsed_dc_mode);
+    }
+
+    float ComputeBoledOledFloorLocked(float bri_norm) const noexcept
+    {
+        const AlsAuxHandles::BoledDbvPoint *base_pts =
+            (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_pts : DefaultDbvLutPoints();
+        const size_t base_cnt =
+            (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_count : kDefaultDbvLutCount;
+        if (!als_aux_.panel_dc_mode || !IsFiniteFloat(bri_norm) || bri_norm <= 0.0f) {
+            return InterpolateDbvFloorTable(base_pts, base_cnt, bri_norm);
+        }
+        /* Build a strictly monotonic, minimum-slope-preserving upper envelope for DC dimming so
+         * piecewise oscillations in dc(dbv*2047/5460)/pwm(dbv) can never create negative slopes
+         * or violate the strict negative-feedback invariant d(floor)/d(bri_norm) >= min_slope. */
+        double min_slope = -1.0;
+        for (size_t i = 1U; i < base_cnt; ++i) {
+            const double span = static_cast<double>(base_pts[i].dbv) - static_cast<double>(base_pts[i - 1U].dbv);
+            if (span > 1e-3) {
+                double s = (static_cast<double>(base_pts[i].floor_raw) -
+                            static_cast<double>(base_pts[i - 1U].floor_raw)) /
+                           (span / static_cast<double>(kDefaultBacklightMax));
+                if (s < 0.0) {
+                    s = 0.0;
+                }
+                if (min_slope < 0.0 || s < min_slope) {
+                    min_slope = s;
+                }
+            }
+        }
+        if (min_slope < 0.0) {
+            min_slope = 0.0;
+        }
+        const auto &pwm_pts = StockO2sPwmLeakagePoints();
+        const auto &dc_pts = StockO2sDcLeakagePoints();
+        float raw_k[96] {};
+        size_t rk = 0U;
+        auto push_knot = [&](float k) {
+            if (rk < 96U && IsFiniteFloat(k) && k >= 0.0f && k <= kDefaultBacklightMax) {
+                raw_k[rk++] = k;
+            }
+        };
+        push_knot(0.0f);
+        push_knot(1.0f);
+        push_knot(kDefaultBacklightMax);
+        for (size_t i = 0U; i < base_cnt; ++i) {
+            push_knot(base_pts[i].dbv);
+        }
+        for (size_t i = 0U; i < kStockO2sPwmPointCount; ++i) {
+            push_knot(pwm_pts[i].dbv);
+        }
+        for (size_t i = 0U; i < kStockO2sDcPointCount; ++i) {
+            push_knot(dc_pts[i].dbv * (5460.0f / 2047.0f));
+        }
+        for (size_t i = 1U; i < rk; ++i) {
+            const float key = raw_k[i];
+            size_t j = i;
+            while (j > 0U && raw_k[j - 1U] > key) {
+                raw_k[j] = raw_k[j - 1U];
+                --j;
+            }
+            raw_k[j] = key;
+        }
+        AlsAuxHandles::BoledDbvPoint env[96] {};
+        size_t ec = 0U;
+        for (size_t i = 0U; i < rk; ++i) {
+            const float k = raw_k[i];
+            const bool is_end = (k == kDefaultBacklightMax);
+            if (ec > 0U && !is_end && (k - env[ec - 1U].dbv) < 0.5f) {
+                continue;
+            }
+            if (ec > 0U && is_end && (k - env[ec - 1U].dbv) < 0.5f) {
+                --ec;
+            }
+            const float pf = InterpolateDbvFloorTable(base_pts, base_cnt, k / kDefaultBacklightMax);
+            double v = static_cast<double>(pf);
+            if (k > 0.0f) {
+                const float ratio = ComputeStockO2sDcToPwmRatio(k);
+                if (ratio > 1.0f) {
+                    v *= static_cast<double>(ratio);
+                }
+            }
+            if (ec > 0U) {
+                const double pk = static_cast<double>(env[ec - 1U].dbv);
+                const double pv = static_cast<double>(env[ec - 1U].floor_raw);
+                const double vmin = pv + min_slope * (static_cast<double>(k) - pk) /
+                                             static_cast<double>(kDefaultBacklightMax);
+                if (v < vmin) {
+                    v = vmin;
+                }
+            }
+            env[ec].dbv = k;
+            env[ec].floor_raw = static_cast<float>(v);
+            ++ec;
+        }
+        return InterpolateDbvFloorTable(env, ec, bri_norm);
+    }
+
+    static bool IsAls4ChMatrixEnabled() noexcept
+    {
+        /* Fail-closed default OFF until live LightBoled/Cct payload[0..7] dump confirms [C,R,G,B] layout. */
+        const char *env = ::getenv("DIJUN_ALS_4CH_MATRIX");
+        return (env != nullptr && std::strcmp(env, "1") == 0);
+    }
+
+    bool IsAls4ChMatrixEnabledLocked() const noexcept
+    {
+        const char *env = ::getenv("DIJUN_ALS_4CH_MATRIX");
+        if (env != nullptr && env[0] != '\0') {
+            return (std::strcmp(env, "1") == 0);
+        }
+        return als_aux_.dbv_lut_4ch_matrix_enable;
+    }
+
+    void UnmapAlsCwbRoiLocked() noexcept
+    {
+        if (als_aux_.roi_shm_ptr != nullptr && als_aux_.roi_shm_len > 0U) {
+            (void)::munmap(const_cast<struct dijun_als_cwb_roi_v1 *>(als_aux_.roi_shm_ptr), als_aux_.roi_shm_len);
+        }
+        als_aux_.roi_shm_ptr = nullptr;
+        als_aux_.roi_shm_len = 0U;
+        als_aux_.roi_shm_ino = 0;
+        als_aux_.roi_mapped_path[0] = '\0';
+        als_aux_.roi_open_try_mono_ns = 0LL;
+    }
+
+    bool ReadFreshAlsCwbRoiLocked(int64_t mono_now, struct dijun_als_cwb_roi_v1 *out_roi) noexcept
+    {
+        if (out_roi == nullptr || mono_now <= 0LL) {
+            return false;
+        }
+        const char *env_path = ::getenv(DIJUN_ALS_CWB_ROI_ENV_PATH);
+        const char *path = (env_path != nullptr && env_path[0] == '/') ? env_path : DIJUN_ALS_CWB_ROI_PATH;
+        if (std::strstr(path, "..") != nullptr || std::strlen(path) >= sizeof(als_aux_.roi_mapped_path)) {
+            return false;
+        }
+        if (als_aux_.roi_shm_ptr != nullptr && std::strcmp(als_aux_.roi_mapped_path, path) != 0) {
+            UnmapAlsCwbRoiLocked();
+        }
+        if (als_aux_.roi_shm_ptr != nullptr) {
+            struct stat st {};
+            if (::lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+                st.st_ino != als_aux_.roi_shm_ino || st.st_size < static_cast<off_t>(sizeof(struct dijun_als_cwb_roi_v1))) {
+                UnmapAlsCwbRoiLocked();
+            }
+        }
+        if (als_aux_.roi_shm_ptr == nullptr) {
+            int64_t el = 0LL;
+            if (als_aux_.roi_open_try_mono_ns > 0LL &&
+                SafeElapsedNs(mono_now, als_aux_.roi_open_try_mono_ns, &el) &&
+                el < 200000000LL) {
+                return false;
+            }
+            als_aux_.roi_open_try_mono_ns = mono_now;
+            int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) {
+                return false;
+            }
+            struct stat fst {};
+            if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+                fst.st_size < static_cast<off_t>(sizeof(struct dijun_als_cwb_roi_v1)) ||
+                fst.st_size > 65536) {
+                ::close(fd);
+                return false;
+            }
+            const size_t mlen = static_cast<size_t>(fst.st_size);
+            void *mapped = ::mmap(nullptr, mlen, PROT_READ, MAP_SHARED, fd, 0);
+            ::close(fd);
+            if (mapped == MAP_FAILED) {
+                return false;
+            }
+            als_aux_.roi_shm_ptr = static_cast<const struct dijun_als_cwb_roi_v1 *>(mapped);
+            als_aux_.roi_shm_len = mlen;
+            als_aux_.roi_shm_ino = fst.st_ino;
+            std::snprintf(als_aux_.roi_mapped_path, sizeof(als_aux_.roi_mapped_path), "%s", path);
+        }
+
+        struct dijun_als_cwb_roi_v1 rec {};
+        if (dijun_als_cwb_read_seqlock(als_aux_.roi_shm_ptr, &rec) != 0) {
+            return false;
+        }
+        if ((rec.flags & DIJUN_ALS_CWB_FLAG_VALID) == 0U) {
+            return false;
+        }
+        if (rec.mono_ts_ns == 0ULL || static_cast<uint64_t>(mono_now) < rec.mono_ts_ns) {
+            return false;
+        }
+        const uint64_t age_ns = static_cast<uint64_t>(mono_now) - rec.mono_ts_ns;
+        if (age_ns > static_cast<uint64_t>(DIJUN_ALS_CWB_STALE_TIMEOUT_NS)) {
+            return false;
+        }
+        *out_roi = rec;
+        return true;
+    }
+
+    /* R8-r10 Stage 1D: Compute effective OLED self-leakage floor using live (821, 230) ROI
+     * pixels when fresh (<= 500 ms), CRC-verified, and VALID. Fail-Closed to full-white
+     * als_dbv_floor_lut.conf envelope on any timeout/error, and strictly enforce
+     * leak_c >= 0.15 * floor_white(dbv) to guarantee negative-feedback stability. */
+    float ComputeBoledEffectiveOledFloorLocked(int64_t mono_now, float eff_bri_norm,
+                                               bool *out_roi_used = nullptr,
+                                               float *out_roi_frac = nullptr) noexcept
+    {
+        if (out_roi_used != nullptr) {
+            *out_roi_used = false;
+        }
+        if (out_roi_frac != nullptr) {
+            *out_roi_frac = 1.0f;
+        }
+        const float floor_white = ComputeBoledOledFloorLocked(eff_bri_norm);
+        if (!IsFiniteFloat(eff_bri_norm) || eff_bri_norm <= 0.0f ||
+            !IsFiniteFloat(floor_white) || floor_white <= 0.0f) {
+            return floor_white;
+        }
+        struct dijun_als_cwb_roi_v1 roi {};
+        if (!ReadFreshAlsCwbRoiLocked(mono_now, &roi)) {
+            als_aux_.roi_fallback_count++;
+            als_aux_.roi_last_leak_frac = 1.0f;
+            return floor_white;
+        }
+        /* Conservative DBV envelope: take max(current_panel_bri, roi.dbv_raw/16383) so a
+         * lagging ROI snapshot during backlight ramp-up never underestimates OLED leakage. */
+        const float roi_bri_norm = static_cast<float>(roi.dbv_raw) / kDefaultBacklightMax;
+        const float ref_bri_norm = (roi_bri_norm > eff_bri_norm) ? roi_bri_norm : eff_bri_norm;
+        const float ref_floor_white = (ref_bri_norm > eff_bri_norm)
+                                          ? ComputeBoledOledFloorLocked(ref_bri_norm)
+                                          : floor_white;
+        const float frac = dijun_als_cwb_compute_leak_fraction(&roi);
+        float leak_c = ref_floor_white * frac;
+        const float min_floor = floor_white * DIJUN_ALS_CWB_MIN_LEAK_FRAC;
+        if (!IsFiniteFloat(leak_c) || leak_c < min_floor) {
+            leak_c = min_floor;
+        }
+        if (leak_c > ref_floor_white) {
+            leak_c = ref_floor_white;
+        }
+        als_aux_.roi_hit_count++;
+        als_aux_.roi_last_leak_frac = frac;
+        if (out_roi_used != nullptr) {
+            *out_roi_used = true;
+        }
+        if (out_roi_frac != nullptr) {
+            *out_roi_frac = frac;
+        }
+        return leak_c;
+    }
+
+    /* Stock OS4 tcs3720.json dual-IR 4-channel (C, R, G, B) -> lux matrix.
+     * Note: in stock dijun tcs3720.json both .coef and .coef2 store identical lo/hi 4-tuples
+     * while .coef (ir_thres=0.087) and .coef2 (ir_thres=0.10) differ across tables. */
+    static bool ComputeTcs3720DualIrLux(float c, float r, float g, float b, bool use_coef2,
+                                        float *out_lux, bool *out_high_ir = nullptr) noexcept
+    {
+        if (out_lux == nullptr || !IsFiniteFloat(c) || !IsFiniteFloat(r) ||
+            !IsFiniteFloat(g) || !IsFiniteFloat(b)) {
+            return false;
+        }
+        if (c <= 0.0f || r < 0.0f || g < 0.0f || b < 0.0f || (r + g + b) <= 0.0f ||
+            c > 1e7f || r > 1e7f || g > 1e7f || b > 1e7f) {
+            return false;
+        }
+        const float ch_cap = c * 1.05f;
+        if (r > ch_cap || g > ch_cap || b > ch_cap) {
+            return false;
+        }
+        float ir = (r + g + b - c) * 0.5f;
+        if (ir < 0.0f) {
+            ir = 0.0f;
+        }
+        const float ir_ratio = ir / c;
+        const float ir_thres = use_coef2 ? 0.10f : 0.087f;
+        const bool high_ir = (ir_ratio > ir_thres);
+        if (out_high_ir != nullptr) {
+            *out_high_ir = high_ir;
+        }
+        static constexpr float kCoef1Lo[4] = { 0.060093792f, -0.048240809f, 0.044676626f, -0.068216814f };
+        static constexpr float kCoef1Hi[4] = { 0.060093792f, -0.048240809f, 0.044676626f, -0.068216814f };
+        static constexpr float kCoef2Lo[4] = { 0.059395556f, -0.034094377f, 0.070594439f, -0.127335445f };
+        static constexpr float kCoef2Hi[4] = { 0.059395556f, -0.034094377f, 0.070594439f, -0.127335445f };
+        const float *w = use_coef2 ? (high_ir ? kCoef2Hi : kCoef2Lo) : (high_ir ? kCoef1Hi : kCoef1Lo);
+        float lux = w[0] * c + w[1] * r + w[2] * g + w[3] * b;
+        if (!IsFiniteFloat(lux)) {
+            return false;
+        }
+        if (lux < 0.0f) {
+            lux = 0.0f;
+        }
+        if (lux > kBoledCompensatedMaxLux) {
+            lux = kBoledCompensatedMaxLux;
+        }
+        *out_lux = lux;
+        return true;
+    }
+
+    /* Convert OLED-subtracted LightBoled net counts to lux. When DIJUN_ALS_4CH_MATRIX=1 and
+     * a matching 4-channel TCS3720 sample is valid, applies the dual-IR 4-channel matrix with
+     * floor subtracted at max(base_slope, 0.042) (stock o2s white-OLED max lux4/C is 0.04197)
+     * so d(lux)/d(DBV) <= 0 holds strictly for all spectra without self-excitation. */
+    float ComputeBoledNetLuxLocked(float clamped_raw, float threshold_raw, float base_slope) const noexcept
+    {
+        if (!IsFiniteFloat(clamped_raw) || !IsFiniteFloat(threshold_raw) || clamped_raw <= threshold_raw) {
+            return 0.0f;
+        }
+        float lux = (clamped_raw - threshold_raw) * base_slope;
+        if (IsAls4ChMatrixEnabledLocked() && als_aux_.boled_4ch_valid) {
+            const float c = als_aux_.boled_last_4ch[0];
+            const float lux4 = als_aux_.boled_4ch_lux;
+            if (IsFiniteFloat(c) && c > 1.0f && IsFiniteFloat(lux4) && lux4 >= 0.0f) {
+                const float ref = (clamped_raw > c) ? clamped_raw : c;
+                if (AbsDiff(clamped_raw, c) <= (ref * 0.25f + 50.0f)) {
+                    const float floor_slope = (base_slope > 0.042f) ? base_slope : 0.042f;
+                    const float scaled_lux4 = (lux4 / c) * clamped_raw;
+                    const float net_4ch = scaled_lux4 - threshold_raw * floor_slope;
+                    lux = (net_4ch > 0.0f) ? net_4ch : 0.0f;
+                }
+            }
+        }
+        if (lux > kBoledCompensatedMaxLux) {
+            lux = kBoledCompensatedMaxLux;
+        }
+        return lux;
+    }
+
+    static bool ParsePanelDcModeText(const char *buf) noexcept
+    {
+        if (buf == nullptr) {
+            return false;
+        }
+        const char *p = buf;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                ++p;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            const char *val = nullptr;
+            if (std::strncmp(p, "dc_mode[08]:", 12U) == 0) {
+                val = p + 12U;
+            } else if (std::strncmp(p, "dc_mode:", 8U) == 0) {
+                val = p + 8U;
+            }
+            if (val != nullptr) {
+                while (*val == ' ' || *val == '\t') {
+                    ++val;
+                }
+                char *endp = nullptr;
+                long v = std::strtol(val, &endp, 10);
+                if (endp != val && v > 0L) {
+                    return true;
+                }
+                return false;
+            }
+            while (*p != '\0' && *p != '\n') {
+                ++p;
+            }
+        }
+        return false;
+    }
+
+    bool ReadPanelDcModeLocked(int64_t mono_now) noexcept
+    {
+        int mode_override = als_aux_.dbv_lut_panel_dc_mode;
+        const char *env_mode = ::getenv("DIJUN_ALS_PANEL_DC_MODE");
+        if (env_mode != nullptr && env_mode[0] != '\0') {
+            char *ep = nullptr;
+            long mv = std::strtol(env_mode, &ep, 10);
+            if (ep != env_mode && *ep == '\0' && mv >= 0L && mv <= 2L) {
+                mode_override = static_cast<int>(mv);
+            }
+        }
+        if (mode_override == 1) {
+            als_aux_.panel_dc_mode = false;
+            return false;
+        }
+        if (mode_override == 2) {
+            als_aux_.panel_dc_mode = true;
+            return true;
+        }
+        int64_t el = 0LL;
+        if (als_aux_.panel_dc_cache_mono_ns > 0LL &&
+            SafeElapsedNs(mono_now, als_aux_.panel_dc_cache_mono_ns, &el) &&
+            el < kPanelDcModeCacheTtlNs) {
+            return als_aux_.panel_dc_mode;
+        }
+        als_aux_.panel_dc_cache_mono_ns = mono_now;
+        const char *env = ::getenv("DIJUN_PANEL_DC_MODE_PATH");
+        const char *path = (env != nullptr && env[0] != '\0') ? env : kDefaultPanelDcModePath;
+        int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            als_aux_.panel_dc_mode = false;
+            return false;
+        }
+        char buf[1024] {};
+        ssize_t n = ::read(fd, buf, sizeof(buf) - 1U);
+        ::close(fd);
+        if (n <= 0) {
+            als_aux_.panel_dc_mode = false;
+            return false;
+        }
+        buf[n] = '\0';
+        als_aux_.panel_dc_mode = ParsePanelDcModeText(buf);
+        return als_aux_.panel_dc_mode;
+    }
+
+    static constexpr size_t kStockO2sPwmPointCount = 31U;
+    static constexpr size_t kStockO2sDcPointCount = 24U;
+
+    static const AlsAuxHandles::BoledDbvPoint (&StockO2sPwmLeakagePoints() noexcept)[kStockO2sPwmPointCount]
+    {
+        static constexpr AlsAuxHandles::BoledDbvPoint kPwmPts[kStockO2sPwmPointCount] = {
+            {   0.0f,     0.000000f}, {  15.0f,   139.687241f}, {  83.0f,   600.909119f},
+            { 132.0f,   778.692871f}, { 206.0f,  1332.870239f}, { 314.0f,  1938.350830f},
+            { 412.0f,  2718.313721f}, { 500.0f,  3025.625488f}, { 600.0f,  3427.416748f},
+            { 700.0f,  3795.175293f}, { 800.0f,  4202.045898f}, { 900.0f,  4754.191406f},
+            {1000.0f,  5317.003906f}, {1100.0f,  5904.452637f}, {1200.0f,  6627.524414f},
+            {1300.0f,  7253.323242f}, {1500.0f,  8322.057617f}, {1700.0f,  8907.219727f},
+            {1900.0f,  9655.181641f}, {2200.0f, 10898.398438f}, {2500.0f, 12054.754883f},
+            {2800.0f, 13523.501953f}, {3100.0f, 15349.956055f}, {3400.0f, 16791.097656f},
+            {3700.0f, 18556.787109f}, {4000.0f, 20542.744141f}, {4095.0f, 21275.267578f},
+            {4400.0f, 22589.744141f}, {4750.0f, 23851.822266f}, {5100.0f, 26016.332031f},
+            {5460.0f, 27505.798828f},
+        };
+        return kPwmPts;
+    }
+
+    static const AlsAuxHandles::BoledDbvPoint (&StockO2sDcLeakagePoints() noexcept)[kStockO2sDcPointCount]
+    {
+        static constexpr AlsAuxHandles::BoledDbvPoint kDcPts[kStockO2sDcPointCount] = {
+            {   0.0f,     0.0f}, {  10.0f,   267.5f}, {  50.0f,   875.5f}, { 100.0f,  1639.5f},
+            { 150.0f,  2415.0f}, { 200.0f,  3181.0f}, { 250.0f,  3912.5f}, { 300.0f,  4731.5f},
+            { 350.0f,  5504.5f}, { 400.0f,  6368.0f}, { 450.0f,  7268.0f}, { 500.0f,  8025.0f},
+            { 550.0f,  8736.0f}, { 600.0f,  9494.0f}, { 650.0f, 10207.5f}, { 800.0f, 12508.5f},
+            { 950.0f, 14779.0f}, {1100.0f, 17099.0f}, {1250.0f, 19337.0f}, {1400.0f, 21622.5f},
+            {1550.0f, 23910.5f}, {1700.0f, 26125.5f}, {1850.0f, 28386.0f}, {2047.0f, 30600.0f},
+        };
+        return kDcPts;
+    }
+
+    /* Stock OS4 lightSensorConfig.json panel_Info_cali_ori (31 pts, 14-bit DBV 0..5460) and
+     * panel_Info_cali_ori_dc (24 pts, legacy 11-bit DBV 0..2047). When dc_mode is true, input
+     * 14-bit DBV is normalized by (2047 / 5460) to prevent the ~3x unit-mismatch jump at DBV=1000. */
+    static float ComputeStockO2sPanelLeakageClear(float dbv, bool dc_mode) noexcept
+    {
+        if (!IsFiniteFloat(dbv) || dbv <= 0.0f) {
+            return 0.0f;
+        }
+        if (dbv > kDefaultBacklightMax) {
+            dbv = kDefaultBacklightMax;
+        }
+        const AlsAuxHandles::BoledDbvPoint *pts = dc_mode ? StockO2sDcLeakagePoints() : StockO2sPwmLeakagePoints();
+        const size_t cnt = dc_mode ? kStockO2sDcPointCount : kStockO2sPwmPointCount;
+        const float x = dc_mode ? (dbv * (2047.0f / 5460.0f)) : dbv;
+        if (x <= pts[cnt - 1U].dbv) {
+            for (size_t i = 1U; i < cnt; ++i) {
+                if (x <= pts[i].dbv) {
+                    const float span = pts[i].dbv - pts[i - 1U].dbv;
+                    if (span <= 1e-3f) {
+                        return pts[i].floor_raw;
+                    }
+                    const float t = (x - pts[i - 1U].dbv) / span;
+                    return pts[i - 1U].floor_raw + t * (pts[i].floor_raw - pts[i - 1U].floor_raw);
+                }
+            }
+        }
+        const float slope = (pts[cnt - 1U].floor_raw - pts[cnt - 2U].floor_raw) /
+                            (pts[cnt - 1U].dbv - pts[cnt - 2U].dbv);
+        return pts[cnt - 1U].floor_raw + (x - pts[cnt - 1U].dbv) * slope;
+    }
+
+    static float ComputeStockO2sDcToPwmRatio(float dbv) noexcept
+    {
+        if (!IsFiniteFloat(dbv) || dbv <= 0.0f) {
+            return 1.0f;
+        }
+        const float pwm = ComputeStockO2sPanelLeakageClear(dbv, false);
+        const float dc = ComputeStockO2sPanelLeakageClear(dbv, true);
+        if (pwm <= 1e-3f || !IsFiniteFloat(dc)) {
+            return 1.0f;
+        }
+        float ratio = dc / pwm;
+        if (ratio < 0.5f) {
+            ratio = 0.5f;
+        }
+        if (ratio > 2.0f) {
+            ratio = 2.0f;
+        }
+        return ratio;
+    }
+
+    static float ComputeBoledOledFloor(float bri_norm) noexcept
+    {
+        const auto &def = DefaultDbvLutPoints();
+        return InterpolateDbvFloorTable(def, kDefaultDbvLutCount, bri_norm);
+    }
+
+    static float Median3Float(float a, float b, float c) noexcept
+    {
+        if (a > b) {
+            const float t = a;
+            a = b;
+            b = t;
+        }
+        if (b > c) {
+            const float t = b;
+            b = c;
+            c = t;
+        }
+        if (a > b) {
+            b = a;
+        }
+        return b;
+    }
+
+    static float ClampBoledRawPhysical(float boled_raw) noexcept
+    {
+        if (!IsFiniteFloat(boled_raw) || boled_raw <= 0.0f) {
+            return 0.0f;
+        }
+        return (boled_raw > kBoledRawPhysicalMax) ? kBoledRawPhysicalMax : boled_raw;
+    }
+
+    /* Strictly monotonic OLED-subtracted ambient lux mapping using calibrated TCS3720
+     * count-to-lux slope (kBoledLuxPerCount = 0.045 lux/count; zero positive feedback),
+     * with R3.5 physical raw and lux upper-bound clamping. */
     static float ComputeOledCompensatedBoledLux(float boled_raw, float bri_norm) noexcept
     {
         const float floor_raw = ComputeBoledOledFloor(bri_norm);
-        if (!IsFiniteFloat(boled_raw) || boled_raw <= floor_raw) {
+        const float clamped_raw = ClampBoledRawPhysical(boled_raw);
+        if (clamped_raw <= floor_raw) {
             return 0.0f;
         }
-        const float net = boled_raw - floor_raw;
-        if (net <= kBoledMidNetStart) {
-            return net * kBoledLowLuxSlope;
+        const float lux = (clamped_raw - floor_raw) * kBoledLuxPerCount;
+        return (lux > kBoledCompensatedMaxLux) ? kBoledCompensatedMaxLux : lux;
+    }
+
+    void RecordBoledRawSampleLocked(float raw_in, int64_t mono_now) noexcept
+    {
+        /* R8-r7: Reject hardware overflow samples (> kBoledRawPhysicalMax, e.g. 1,154,016)
+         * instead of clamping them to 1,000,000 and poisoning the 3-frame median window. */
+        if (!IsFiniteFloat(raw_in) || raw_in < 0.0f || raw_in > kBoledRawPhysicalMax) {
+            return;
         }
-        const float base_mid = kBoledMidNetStart * kBoledLowLuxSlope; /* 170.0 lux */
-        const float span = kBoledMidNetEnd - kBoledMidNetStart;      /* 4000.0 */
-        const float dslope = kBoledBoostGain - kBoledLowLuxSlope;    /* 1.565 */
-        if (net <= kBoledMidNetEnd) {
-            const float u = (net - kBoledMidNetStart) / span;
-            return base_mid + span * (kBoledLowLuxSlope * u + (dslope / 3.0f) * u * u * u);
+        const float clamped = ClampBoledRawPhysical(raw_in);
+        if (als_aux_.boled_hist_count > 0U &&
+            mono_now == als_aux_.boled_last_recorded_mono_ns &&
+            AbsDiff(clamped, als_aux_.boled_last_recorded_raw) <= 1e-3f) {
+            return;
         }
-        const float base_hi = base_mid + span * (kBoledLowLuxSlope + dslope / 3.0f); /* 2596.67 lux */
-        return base_hi + (net - kBoledMidNetEnd) * kBoledBoostGain;
+        if (als_aux_.boled_hist_count > 0U && mono_now < als_aux_.boled_last_recorded_mono_ns) {
+            als_aux_.boled_hist_count = 0U;
+            als_aux_.boled_hist_head = 0U;
+        }
+        als_aux_.boled_hist_raw[als_aux_.boled_hist_head] = clamped;
+        als_aux_.boled_hist_mono_ns[als_aux_.boled_hist_head] = mono_now;
+        als_aux_.boled_hist_head = (als_aux_.boled_hist_head + 1U) % kBoledHistCap;
+        if (als_aux_.boled_hist_count < kBoledHistCap) {
+            als_aux_.boled_hist_count++;
+        }
+        als_aux_.boled_last_recorded_mono_ns = mono_now;
+        als_aux_.boled_last_recorded_raw = clamped;
+    }
+
+    /* R3.5 LightBoled raw spike/outlier median-3 rejection + physical ceiling clamp:
+     *   - Rejects isolated single-frame hardware overflow spikes (e.g. 759,280 raw -> 30,955 lux)
+     *     via 3-sample sliding median within 2.5s and 2-sample 6x unconfirmed jump guard.
+     *   - Rejects unconfirmed sparse single-frame >700,000 overflow spikes until 2 consecutive frames.
+     *   - Preserves genuine sustained flashlight/sunlight boost (>=2 frames or cross-confirmed). */
+    float FilterBoledRawForFusionLocked(int64_t mono_now, int64_t sample_mono_ns,
+                                        float boled_raw, bool cross_confirmed) noexcept
+    {
+        if (!IsFiniteFloat(boled_raw) || boled_raw <= 0.0f) {
+            return 0.0f;
+        }
+        const bool is_overflow = (boled_raw > kBoledRawPhysicalMax);
+        const float clamped = ClampBoledRawPhysical(boled_raw);
+        if (clamped <= 0.0f) {
+            return 0.0f;
+        }
+        const int64_t rec_ts = (sample_mono_ns > 0LL) ? sample_mono_ns : mono_now;
+        if (!is_overflow || cross_confirmed) {
+            RecordBoledRawSampleLocked(clamped, rec_ts);
+        }
+        if (cross_confirmed) {
+            return clamped;
+        }
+        float recent[kBoledHistCap] {};
+        size_t n = 0U;
+        const size_t total = als_aux_.boled_hist_count;
+        const size_t oldest = (total < kBoledHistCap) ? 0U : als_aux_.boled_hist_head;
+        for (size_t i = 0U; i < total; ++i) {
+            const size_t idx = (oldest + i) % kBoledHistCap;
+            const int64_t ts = als_aux_.boled_hist_mono_ns[idx];
+            if (mono_now >= ts && (mono_now - ts) <= kBoledSpikeWindowNs) {
+                recent[n++] = als_aux_.boled_hist_raw[idx];
+            }
+        }
+        if (is_overflow) {
+            if (n >= 3U) {
+                const float med = Median3Float(recent[n - 3U], recent[n - 2U], recent[n - 1U]);
+                if (med <= kBoledUnconfirmedSpikeRaw) {
+                    return med;
+                }
+            }
+            for (size_t i = n; i > 0U; --i) {
+                if (recent[i - 1U] <= kBoledUnconfirmedSpikeRaw) {
+                    return recent[i - 1U];
+                }
+            }
+            return (als_aux_.boled_baseline_lux > 0.0f &&
+                    als_aux_.boled_baseline_lux < kBoledBoostStartLux)
+                       ? als_aux_.boled_baseline_lux
+                       : 0.0f;
+        }
+        if (n >= 3U) {
+            const float a = recent[n - 3U];
+            const float b = recent[n - 2U];
+            const float c = recent[n - 1U];
+            const float med = Median3Float(a, b, c);
+            /* R2 hardening: unconfirmed >700k hardware overflow bursts (even 2 consecutive frames)
+             * require all 3 frames in window >700k before takeover; <=700k real flashlights still
+             * pass immediately on frame 2 via median-3. */
+            if (clamped > kBoledUnconfirmedSpikeRaw &&
+                !(a > kBoledUnconfirmedSpikeRaw && b > kBoledUnconfirmedSpikeRaw &&
+                  c > kBoledUnconfirmedSpikeRaw)) {
+                const float min_ab = (a < b) ? a : b;
+                const float min_abc = (min_ab < c) ? min_ab : c;
+                return (min_abc <= kBoledUnconfirmedSpikeRaw) ? min_abc : 0.0f;
+            }
+            if (clamped >= kBoledExtremeDirectStartRaw &&
+                (med < kBoledBoostStartLux || clamped > med * kBoledSpikeJumpRatio)) {
+                return med;
+            }
+            return clamped;
+        }
+        if (n == 2U) {
+            const float prev = recent[0];
+            if (clamped > kBoledUnconfirmedSpikeRaw) {
+                return (prev <= kBoledUnconfirmedSpikeRaw) ? prev : 0.0f;
+            }
+            if (clamped >= kBoledExtremeDirectStartRaw &&
+                prev < kBoledBoostStartLux &&
+                clamped > prev * kBoledSpikeJumpRatio + 40000.0f) {
+                return prev;
+            }
+            return clamped;
+        }
+        /* n <= 1 (cold start or >2.5s sparse interval): reject unconfirmed >700k overflow spike */
+        if (clamped > kBoledUnconfirmedSpikeRaw) {
+            return (als_aux_.boled_baseline_lux > 0.0f &&
+                    als_aux_.boled_baseline_lux < kBoledBoostStartLux)
+                       ? als_aux_.boled_baseline_lux
+                       : 0.0f;
+        }
+        return clamped;
+    }
+
+    /* Track cumulative backlight dimming/brightening ramps (>=5% vs anchor, catching smooth
+     * 120Hz animations) and a continuous decaying 350ms peak norm with no secondary-peak cliff. */
+    float UpdateBacklightTrackLocked(float bri_norm, bool has_valid_bri, int64_t mono_now) noexcept
+    {
+        const float clamped = (!has_valid_bri || !IsFiniteFloat(bri_norm))
+                                  ? 1.0f
+                                  : ((bri_norm < 0.0f) ? 0.0f : ((bri_norm > 1.0f) ? 1.0f : bri_norm));
+        if (has_valid_bri) {
+            if (als_aux_.backlight_prev_norm < 0.0f) {
+                als_aux_.backlight_prev_norm = clamped;
+                als_aux_.backlight_anchor_mono_ns = mono_now;
+            } else if (clamped <= als_aux_.backlight_prev_norm - 0.05f) {
+                als_aux_.backlight_drop_mono_ns = mono_now;
+                als_aux_.backlight_prev_norm = clamped;
+                als_aux_.backlight_anchor_mono_ns = mono_now;
+            } else if (clamped >= als_aux_.backlight_prev_norm + 0.05f) {
+                als_aux_.backlight_rise_mono_ns = mono_now;
+                als_aux_.backlight_prev_norm = clamped;
+                als_aux_.backlight_anchor_mono_ns = mono_now;
+            } else if (als_aux_.backlight_anchor_mono_ns > 0LL &&
+                       (mono_now < als_aux_.backlight_anchor_mono_ns ||
+                        (mono_now - als_aux_.backlight_anchor_mono_ns) >= (kOcclBriStepSuppressNs * 2LL))) {
+                als_aux_.backlight_prev_norm = clamped;
+                als_aux_.backlight_anchor_mono_ns = mono_now;
+            }
+        }
+        if (als_aux_.backlight_peak_mono_ns <= 0LL || mono_now < als_aux_.backlight_peak_mono_ns) {
+            als_aux_.backlight_peak_norm = clamped;
+            als_aux_.backlight_peak_mono_ns = mono_now;
+            return clamped;
+        }
+        const int64_t age_ns = mono_now - als_aux_.backlight_peak_mono_ns;
+        float held = 0.0f;
+        if (age_ns < kBacklightPeakHoldNs) {
+            const float frac = static_cast<float>(age_ns) / static_cast<float>(kBacklightPeakHoldNs);
+            held = als_aux_.backlight_peak_norm * (1.0f - frac);
+        }
+        if (clamped >= held) {
+            als_aux_.backlight_peak_norm = clamped;
+            als_aux_.backlight_peak_mono_ns = mono_now;
+            return clamped;
+        }
+        return held;
+    }
+
+    /* Lower-envelope brightness-normalized LightBoled baseline:
+     * OLED leakage from white desktop pixels is strictly non-negative, so tracking faster
+     * downward (0.14) than upward (0.05) plus rescaling across cumulative >=5% backlight ramps
+     * prevents bright-page inflation from triggering false occlusion when switching to a dark desktop. */
+    void UpdateBoledBaselineLocked(float aux_lux, int64_t mono_now) noexcept
+    {
+        if (!IsFiniteFloat(aux_lux) || aux_lux < 0.0f || als_aux_.prox_near || als_aux_.occl_latched) {
+            return;
+        }
+        bool has_valid_bri = false;
+        RefreshBoledDbvLutLocked(mono_now);
+        const float bri_norm = ReadPanelBacklightNormLocked(mono_now, &has_valid_bri);
+        const float cur_floor = ComputeBoledOledFloorLocked(has_valid_bri ? bri_norm : 1.0f);
+        if (has_valid_bri) {
+            if (als_aux_.boled_baseline_bri_norm < 0.0f) {
+                als_aux_.boled_baseline_bri_norm = bri_norm;
+            } else if (AbsDiff(bri_norm, als_aux_.boled_baseline_bri_norm) >= 0.05f) {
+                if (als_aux_.boled_baseline_lux > 0.0f) {
+                    const float prev_floor = ComputeBoledOledFloorLocked(als_aux_.boled_baseline_bri_norm);
+                    if (prev_floor > 1.0f) {
+                        als_aux_.boled_baseline_lux *= (cur_floor / prev_floor);
+                    }
+                }
+                als_aux_.boled_baseline_bri_norm = bri_norm;
+            }
+        }
+        const float active_floor_cap = ComputeBoledOledFloorLocked(1.0f);
+        const float baseline_cap =
+            (active_floor_cap > kBoledBoostStartLux) ? active_floor_cap : kBoledBoostStartLux;
+        if (aux_lux > baseline_cap) {
+            return;
+        }
+        const float sample = (aux_lux <= cur_floor) ? aux_lux : cur_floor;
+        if (als_aux_.boled_baseline_lux <= 0.0f) {
+            if (sample >= kBoledDynamicBaseMin) {
+                als_aux_.boled_baseline_lux = sample;
+            }
+            return;
+        }
+        const float alpha_b = (sample < als_aux_.boled_baseline_lux) ? 0.14f : 0.05f;
+        als_aux_.boled_baseline_lux =
+            als_aux_.boled_baseline_lux * (1.0f - alpha_b) + sample * alpha_b;
+        if (als_aux_.boled_baseline_lux > cur_floor) {
+            als_aux_.boled_baseline_lux = cur_floor;
+        }
+    }
+
+    bool HasFreshBackSampleLocked(int64_t mono_now) const noexcept
+    {
+        auto is_back_fresh = [this, mono_now](const AlsAuxChannel &ch) noexcept -> bool {
+            return ch.activated && IsAuxChannelFreshLocked(ch, mono_now, kDualAlsBackMaxHoldNs);
+        };
+        return is_back_fresh(als_aux_.channels[kAuxSlotBackLightStrm]) ||
+               is_back_fresh(als_aux_.channels[kAuxSlotBackLight]);
+    }
+
+    bool HasPendingAlsDebounceLocked(int64_t mono_now) const noexcept
+    {
+        if (!als_aux_.fallback_enabled || mono_now <= 0LL) {
+            return false;
+        }
+        if (als_aux_.occl_enter_cand_mono_ns > 0LL ||
+            als_aux_.occl_exit_cand_mono_ns > 0LL ||
+            als_aux_.boled_boost_cand_mono_ns > 0LL ||
+            als_aux_.boled_indoor_cand_mono_ns > 0LL ||
+            als_aux_.boled_indoor_exit_cand_mono_ns > 0LL ||
+            als_aux_.indoor_src_switch_cand_mono_ns > 0LL ||
+            als_aux_.indoor_src_dropout_cand_mono_ns > 0LL ||
+            als_aux_.back_handover_cand_mono_ns > 0LL ||
+            als_aux_.strong_backlight_cand_mono_ns > 0LL) {
+            return true;
+        }
+        const int64_t warmup_ref_ns =
+            (als_aux_.aux_activate_mono_ns > als_aux_.enable_mono_ns)
+                ? als_aux_.aux_activate_mono_ns
+                : als_aux_.enable_mono_ns;
+        int64_t warmup_elapsed = 0LL;
+        const bool pending_back_warmup =
+            !als_aux_.has_emitted &&
+            IsAuxChannelFreshLocked(als_aux_.channels[kAuxSlotLightBoled], mono_now, kAlsAuxFreshNs) &&
+            !HasFreshBackSampleLocked(mono_now) &&
+            SafeElapsedNs(mono_now, warmup_ref_ns, &warmup_elapsed) &&
+            (warmup_elapsed <= (kAlsBackWarmupDeferNs + 150000000LL));
+        int64_t enable_elapsed = 0LL;
+        const bool pending_first_frame_zero_defer =
+            !als_aux_.has_emitted &&
+            !HasFreshBackSampleLocked(mono_now) &&
+            SafeElapsedNs(mono_now, als_aux_.enable_mono_ns, &enable_elapsed) &&
+            (enable_elapsed <= (kAlsFirstFrameZeroDeferNs + 150000000LL)) &&
+            HasAnyFreshAlsOpticalSampleLocked(mono_now);
+        int64_t fast_drop_noise_elapsed = 0LL;
+        const bool pending_fast_drop_noise =
+            (als_aux_.fast_drop_since_mono_ns > 0LL) &&
+            (als_aux_.fast_drop_noise_since_mono_ns > 0LL) &&
+            SafeElapsedNs(mono_now, als_aux_.fast_drop_noise_since_mono_ns, &fast_drop_noise_elapsed) &&
+            (fast_drop_noise_elapsed < kAlsFastDropResetHoldNs);
+        return pending_back_warmup || pending_first_frame_zero_defer || pending_fast_drop_noise;
+    }
+
+    bool IsEffectiveProxOccludedLocked(bool have_live_front_calib, float front_cal,
+                                       bool boled_fresh, float boled_raw,
+                                       bool torch_suppressed) const noexcept
+    {
+        const bool bright_direct_exempt =
+            !torch_suppressed &&
+            ((have_live_front_calib && IsFiniteFloat(front_cal) && front_cal >= kAlsProxBrightExemptLux) ||
+             (boled_fresh && IsFiniteFloat(boled_raw) && boled_raw >= kBoledExtremeDirectStartRaw));
+        return als_aux_.prox_near && !bright_direct_exempt;
+    }
+
+    bool GetGravityNormalZLocked(int64_t mono_now, float *out_nz) const noexcept
+    {
+        if (out_nz == nullptr) {
+            return false;
+        }
+        /* 1. Native SensorHub GRAVITY(257) if fresh (immune to linear motion acceleration) */
+        if (last_grav_from_native_mono_ns_ > 0LL &&
+            mono_now >= last_grav_from_native_mono_ns_ &&
+            (mono_now - last_grav_from_native_mono_ns_) <= kGravityPostureFreshNs &&
+            IsFiniteFloat(last_grav_norm_) &&
+            last_grav_norm_ >= 4.0f && last_grav_norm_ <= 20.0f) {
+            *out_nz = last_grav_z_ / last_grav_norm_;
+            return true;
+        }
+        /* 2. Active fusion accelerometer if fresh */
+        if (fusion_.has_acc && fusion_.last_acc_mono_ns > 0LL &&
+            mono_now >= fusion_.last_acc_mono_ns &&
+            (mono_now - fusion_.last_acc_mono_ns) <= kGravityPostureFreshNs) {
+            const float ax = fusion_.last_acc[0];
+            const float ay = fusion_.last_acc[1];
+            const float az = fusion_.last_acc[2];
+            const float n2 = ax * ax + ay * ay + az * az;
+            if (IsFiniteFloat(n2) && n2 >= 16.0f && n2 <= 400.0f) {
+                *out_nz = az / std::sqrt(n2);
+                return true;
+            }
+        }
+        /* 3. Accelerometer-derived dev-orient gravity tracker if fresh */
+        if (last_grav_mono_ns_ > 0LL &&
+            mono_now >= last_grav_mono_ns_ &&
+            (mono_now - last_grav_mono_ns_) <= kGravityPostureFreshNs &&
+            IsFiniteFloat(last_grav_norm_) &&
+            last_grav_norm_ >= 4.0f && last_grav_norm_ <= 20.0f) {
+            *out_nz = last_grav_z_ / last_grav_norm_;
+            return true;
+        }
+        /* 4. BackTap LPF gravity tracker strictly bounded by CLOCK_MONOTONIC freshness */
+        if (backtap_.initialized && backtap_.last_sample_mono_ns > 0LL &&
+            mono_now >= backtap_.last_sample_mono_ns &&
+            (mono_now - backtap_.last_sample_mono_ns) <= kGravityPostureFreshNs) {
+            const float gx = backtap_.grav_x;
+            const float gy = backtap_.grav_y;
+            const float gz = backtap_.grav_z;
+            const float n2 = gx * gx + gy * gy + gz * gz;
+            if (IsFiniteFloat(n2) && n2 >= 16.0f && n2 <= 400.0f) {
+                *out_nz = gz / std::sqrt(n2);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ResetBoledIndoorTimersLocked() noexcept
+    {
+        als_aux_.boled_indoor_cand_mono_ns = 0LL;
+        als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+    }
+
+    void ResetBoledIndoorFullLocked() noexcept
+    {
+        als_aux_.boled_indoor_latched = false;
+        als_aux_.boled_indoor_cand_mono_ns = 0LL;
+        als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+        als_aux_.boled_indoor_ema_mono_ns = 0LL;
+        als_aux_.boled_indoor_ema_lux = 0.0f;
+    }
+
+    /* R4P8-S1: Indoor LightBoled path (<56,000 raw) using piecewise DBV OLED self-leakage
+     * subtraction with Schmitt entry/exit hysteresis, 400ms continuous exit-hold window,
+     * and indoor EMA low-pass filtering against single-frame dark/white UI jitter.
+     * Proximity occlusion, torch exclusion, and steep outdoor-to-indoor/dark drop release
+     * or reset immediately at 0ms so dimming never locks bright or lingers after strong sun. */
+    float ComputeBoledIndoorLuxLocked(int64_t mono_now, bool boled_fresh, float boled_raw,
+                                      float oled_floor, bool effective_prox_occl,
+                                      bool torch_suppressed, bool bri_recently_rose,
+                                      bool *out_indoor_active,
+                                      bool allow_first_frame_seed = false,
+                                      bool boled_boost_active = false,
+                                      float first_frame_floor_min = 0.0f) noexcept
+    {
+        if (out_indoor_active != nullptr) {
+            *out_indoor_active = false;
+        }
+        if (!boled_fresh || effective_prox_occl || torch_suppressed ||
+            !IsFiniteFloat(boled_raw) || boled_raw <= 0.0f) {
+            ResetBoledIndoorFullLocked();
+            return 0.0f;
+        }
+        const float clamped_raw = ClampBoledRawPhysical(boled_raw);
+        const float safe_floor = (IsFiniteFloat(oled_floor) && oled_floor >= 0.0f) ? oled_floor : kBoledBoostStartLux;
+        const float margin = (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_indoor_margin : kBoledIndoorMarginRaw;
+        const float slope = (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_lux_per_count : kBoledLuxPerCount;
+        const float enter_thresh = safe_floor + margin;
+        const float exit_margin = margin * kBoledIndoorExitMarginRatio;
+        const float exit_thresh = safe_floor + exit_margin;
+        const float net_raw = clamped_raw - enter_thresh;
+
+        if (!als_aux_.boled_indoor_latched) {
+            als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+            if (net_raw <= 0.0f) {
+                als_aux_.boled_indoor_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_ema_mono_ns = 0LL;
+                als_aux_.boled_indoor_ema_lux = 0.0f;
+                return 0.0f;
+            }
+            const float seed_floor =
+                (first_frame_floor_min > safe_floor) ? first_frame_floor_min : safe_floor;
+            const float seed_net_raw = clamped_raw - (seed_floor + margin);
+            float inst_lux = ComputeBoledNetLuxLocked(clamped_raw, enter_thresh, slope);
+            if (allow_first_frame_seed && seed_net_raw > 0.0f) {
+                float seed_inst_lux = ComputeBoledNetLuxLocked(clamped_raw, seed_floor + margin, slope);
+                if (seed_inst_lux > kAlsFirstFrameBoledSeedCapLux) {
+                    seed_inst_lux = kAlsFirstFrameBoledSeedCapLux;
+                }
+                if (seed_inst_lux >= 0.05f) {
+                    als_aux_.boled_indoor_latched = true;
+                    als_aux_.boled_indoor_cand_mono_ns = 0LL;
+                    als_aux_.boled_indoor_ema_lux = seed_inst_lux;
+                    als_aux_.boled_indoor_ema_mono_ns = (mono_now > 0LL) ? mono_now : 0LL;
+                }
+            } else if (!allow_first_frame_seed || seed_floor <= safe_floor) {
+                if (mono_now > 0LL) {
+                    if (als_aux_.boled_indoor_cand_mono_ns <= 0LL ||
+                        mono_now < als_aux_.boled_indoor_cand_mono_ns) {
+                        als_aux_.boled_indoor_cand_mono_ns = mono_now;
+                    }
+                    const int64_t need_ns = bri_recently_rose ? kBoledIndoorRiseHoldNs : kBoledIndoorEnterDebounceNs;
+                    if ((mono_now - als_aux_.boled_indoor_cand_mono_ns) >= need_ns) {
+                        als_aux_.boled_indoor_latched = true;
+                        als_aux_.boled_indoor_cand_mono_ns = 0LL;
+                        als_aux_.boled_indoor_ema_lux = inst_lux;
+                        als_aux_.boled_indoor_ema_mono_ns = mono_now;
+                    }
+                }
+            } else {
+                /* Inside wake DBV=0..31 guard window with boled <= DBV32_floor + margin:
+                 * do not arm indoor enter debounce on potential OLED wake leakage. */
+                als_aux_.boled_indoor_cand_mono_ns = 0LL;
+            }
+            if (!als_aux_.boled_indoor_latched) {
+                return 0.0f;
+            }
+        } else {
+            als_aux_.boled_indoor_cand_mono_ns = 0LL;
+            if (net_raw > 0.0f) {
+                als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+                float inst_lux = ComputeBoledNetLuxLocked(clamped_raw, enter_thresh, slope);
+                const bool steep_high_drop =
+                    (als_aux_.boled_indoor_ema_lux > kDualAlsBackBrightLux) &&
+                    (inst_lux < als_aux_.boled_indoor_ema_lux * 0.25f);
+                if (boled_boost_active || clamped_raw >= kBoledBoostExitLux || steep_high_drop ||
+                    mono_now <= 0LL || als_aux_.boled_indoor_ema_mono_ns <= 0LL ||
+                    mono_now < als_aux_.boled_indoor_ema_mono_ns ||
+                    als_aux_.boled_indoor_ema_lux < 0.05f) {
+                    als_aux_.boled_indoor_ema_lux = inst_lux;
+                } else {
+                    float dt_ms = static_cast<float>(mono_now - als_aux_.boled_indoor_ema_mono_ns) / 1000000.0f;
+                    if (dt_ms < 10.0f) {
+                        dt_ms = 10.0f;
+                    } else if (dt_ms > 500.0f) {
+                        dt_ms = 500.0f;
+                    }
+                    const float alpha = 1.0f - InlineExpf(-dt_ms / kBoledIndoorEmaTauMs);
+                    als_aux_.boled_indoor_ema_lux += alpha * (inst_lux - als_aux_.boled_indoor_ema_lux);
+                }
+                als_aux_.boled_indoor_ema_mono_ns = (mono_now > 0LL) ? mono_now : 0LL;
+            } else if (clamped_raw > exit_thresh) {
+                /* Inside Schmitt hysteresis band (safe_floor + 0.25*margin .. safe_floor + margin):
+                 * keep indoor latch active without triggering exit timer or dropping to zero.
+                 * If retreating sharply from outdoor strong light (>350 lux), reset EMA immediately
+                 * so outdoor-to-indoor dimming never lingers for seconds. */
+                als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+                float band_lux = ComputeBoledNetLuxLocked(clamped_raw, safe_floor, slope) * 0.35f;
+                if (band_lux < 0.5f) {
+                    band_lux = 0.5f;
+                }
+                const bool steep_high_drop =
+                    (als_aux_.boled_indoor_ema_lux > kDualAlsBackBrightLux) &&
+                    (band_lux < als_aux_.boled_indoor_ema_lux * 0.25f);
+                if (steep_high_drop || mono_now <= 0LL ||
+                    als_aux_.boled_indoor_ema_mono_ns <= 0LL ||
+                    mono_now < als_aux_.boled_indoor_ema_mono_ns ||
+                    als_aux_.boled_indoor_ema_lux < 0.5f) {
+                    als_aux_.boled_indoor_ema_lux = band_lux;
+                } else {
+                    float dt_ms = static_cast<float>(mono_now - als_aux_.boled_indoor_ema_mono_ns) / 1000000.0f;
+                    if (dt_ms < 10.0f) {
+                        dt_ms = 10.0f;
+                    } else if (dt_ms > 500.0f) {
+                        dt_ms = 500.0f;
+                    }
+                    const float alpha = 1.0f - InlineExpf(-dt_ms / (kBoledIndoorEmaTauMs * 1.5f));
+                    als_aux_.boled_indoor_ema_lux += alpha * (band_lux - als_aux_.boled_indoor_ema_lux);
+                    if (als_aux_.boled_indoor_ema_lux < 0.5f) {
+                        als_aux_.boled_indoor_ema_lux = 0.5f;
+                    }
+                }
+                als_aux_.boled_indoor_ema_mono_ns = (mono_now > 0LL) ? mono_now : 0LL;
+            } else {
+                /* Below Schmitt exit threshold:
+                 * - Steep drop from high-illuminance (>350 lux) down to <= exit_thresh releases
+                 *   immediately at 0ms so flashlight/sunlight removal never stalls bright.
+                 * - Normal indoor UI darkening must persist >= 400ms continuously before releasing latch. */
+                const bool steep_high_to_dark =
+                    (als_aux_.boled_indoor_ema_lux > kDualAlsBackBrightLux) && (clamped_raw <= exit_thresh);
+                if (steep_high_to_dark) {
+                    ResetBoledIndoorFullLocked();
+                    return 0.0f;
+                }
+                if (mono_now > 0LL) {
+                    if (als_aux_.boled_indoor_exit_cand_mono_ns <= 0LL ||
+                        mono_now < als_aux_.boled_indoor_exit_cand_mono_ns) {
+                        als_aux_.boled_indoor_exit_cand_mono_ns = mono_now;
+                    }
+                    if ((mono_now - als_aux_.boled_indoor_exit_cand_mono_ns) >= kBoledIndoorExitDebounceNs) {
+                        ResetBoledIndoorFullLocked();
+                        return 0.0f;
+                    }
+                }
+                if (als_aux_.boled_indoor_ema_lux < 0.5f) {
+                    als_aux_.boled_indoor_ema_lux = 0.5f;
+                }
+            }
+        }
+
+        float lux = als_aux_.boled_indoor_ema_lux;
+        if (!IsFiniteFloat(lux) || lux < 0.05f) {
+            return 0.0f;
+        }
+        if (lux > kBoledCompensatedMaxLux) {
+            lux = kBoledCompensatedMaxLux;
+        }
+        if (out_indoor_active != nullptr) {
+            *out_indoor_active = true;
+        }
+        return lux;
+    }
+
+    /* R4P8-S1 R2: Unified screen-on first-frame safe seed helper (zero duplicate logic).
+     * Eliminates wake 0.0000 lux dark flash on marginal rooms (e.g. SB671..SB675 BackLight=0.50,
+     * LightBoled=1154) while strictly guarding DBV=0..31 sysfs lag and noise margin so true
+     * pitch-dark rooms (BackLight=0.0) always emit exact 0.0000 lux with zero self-excitation. */
+    bool TryComputeFirstFrameSafeSeedLocked(AlsSampleState boled_state, float boled_raw,
+                                            float oled_floor, float first_frame_floor_min,
+                                            bool back_fresh, float raw_back_lux, bool is_face_down,
+                                            const AlsAuxChannel &ch_boled, const AlsAuxChannel &ch_back,
+                                            float *out_lux, const AlsAuxChannel **out_src,
+                                            bool *out_indoor_back) const noexcept
+    {
+        if (out_lux == nullptr || out_src == nullptr) {
+            return false;
+        }
+        /* Strictly forbid first-frame seed fallback after an explicit invalid LightBoled sample. */
+        if (boled_state == AlsSampleState::kInvalid) {
+            return false;
+        }
+        const bool boled_fresh = IsValidSampleState(boled_state);
+        const float clamped_b = boled_fresh ? ClampBoledRawPhysical(boled_raw) : 0.0f;
+        const float slope = (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_lux_per_count : kBoledLuxPerCount;
+        const float margin = (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_indoor_margin : kBoledIndoorMarginRaw;
+        const float safe_fl = (IsFiniteFloat(oled_floor) && oled_floor >= 0.0f) ? oled_floor : kBoledBoostStartLux;
+        const float seed_fl = (first_frame_floor_min > safe_fl) ? first_frame_floor_min : safe_fl;
+        const float seed_enter = seed_fl + margin;
+
+        float seed_lux = 0.0f;
+        const AlsAuxChannel *seed_src = &ch_boled;
+        bool seed_indoor_back = false;
+
+        if (boled_fresh && clamped_b > seed_enter) {
+            seed_lux = ComputeBoledNetLuxLocked(clamped_b, seed_enter, slope);
+            if (seed_lux > kAlsFirstFrameBoledSeedCapLux) {
+                seed_lux = kAlsFirstFrameBoledSeedCapLux;
+            }
+            if (back_fresh && !is_face_down && raw_back_lux > seed_lux) {
+                seed_lux = raw_back_lux;
+                seed_src = &ch_back;
+                seed_indoor_back = true;
+            }
+        } else if (back_fresh && !is_face_down && raw_back_lux >= kAlsFirstFrameBackMinLux &&
+                   ((boled_state == AlsSampleState::kUnseen) ||
+                    (boled_fresh && clamped_b >= kBoledFloorDarkMin))) {
+            seed_lux = raw_back_lux;
+            seed_src = &ch_back;
+            seed_indoor_back = true;
+        }
+
+        if (seed_lux >= 0.05f) {
+            *out_lux = seed_lux;
+            *out_src = seed_src;
+            if (out_indoor_back != nullptr) {
+                *out_indoor_back = seed_indoor_back;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /* R4P8-S1: Hysteresis + minimum dwell indoor source selector (LightBoled <-> BackLight).
+     * Strictly separates genuine strong backlight (>= 350 lux && >= 4x front) from ordinary
+     * indoor rear fallback so indoor 17.9 lux never masquerades as als-strong-backlight=1. */
+    void SelectIndoorSourceLocked(int64_t mono_now, float front_est, float back_est, bool is_face_down,
+                                  float *out_lux, bool *out_use_back,
+                                  bool *out_strong_back, bool *out_indoor_back) noexcept
+    {
+        const bool has_front = (IsFiniteFloat(front_est) && front_est >= 0.05f);
+        const bool has_back = (IsFiniteFloat(back_est) && back_est >= 0.05f);
+        if (has_front) {
+            als_aux_.indoor_src_last_front_lux = front_est;
+        }
+        if (has_back) {
+            als_aux_.indoor_src_last_back_lux = back_est;
+        }
+        bool pick_back = false;
+        float held_front_lux = 0.0f;
+        float held_back_lux = 0.0f;
+
+        if (has_front && !has_back) {
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            if (!als_aux_.indoor_src_initialized) {
+                als_aux_.indoor_src_initialized = true;
+                als_aux_.indoor_src_is_back = false;
+                als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                pick_back = false;
+            } else if (als_aux_.indoor_src_is_back) {
+                const bool can_hold_back =
+                    !is_face_down && (mono_now > 0LL) &&
+                    (als_aux_.indoor_src_last_back_lux >= 0.05f) &&
+                    (front_est < 100.0f);
+                if (can_hold_back) {
+                    if (als_aux_.indoor_src_dropout_cand_mono_ns <= 0LL ||
+                        mono_now < als_aux_.indoor_src_dropout_cand_mono_ns) {
+                        als_aux_.indoor_src_dropout_cand_mono_ns = mono_now;
+                    }
+                    if ((mono_now - als_aux_.indoor_src_dropout_cand_mono_ns) < kIndoorSrcDropoutHoldNs) {
+                        pick_back = true;
+                        held_back_lux = als_aux_.indoor_src_last_back_lux;
+                    } else {
+                        als_aux_.indoor_src_is_back = false;
+                        als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                        als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                        pick_back = false;
+                    }
+                } else {
+                    als_aux_.indoor_src_is_back = false;
+                    als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                    als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                    pick_back = false;
+                }
+            } else {
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                pick_back = false;
+            }
+        } else if (has_back && !has_front) {
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            if (!als_aux_.indoor_src_initialized) {
+                als_aux_.indoor_src_initialized = true;
+                als_aux_.indoor_src_is_back = true;
+                als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                pick_back = true;
+            } else if (!als_aux_.indoor_src_is_back) {
+                const bool strong_back_fast = !is_face_down && (back_est >= kDualAlsBackBrightLux);
+                const bool can_hold_front =
+                    !strong_back_fast && (mono_now > 0LL) &&
+                    (als_aux_.indoor_src_last_front_lux >= 0.05f) &&
+                    (als_aux_.indoor_src_last_front_lux <= kDualAlsBackBrightLux);
+                if (can_hold_front) {
+                    if (als_aux_.indoor_src_dropout_cand_mono_ns <= 0LL ||
+                        mono_now < als_aux_.indoor_src_dropout_cand_mono_ns) {
+                        als_aux_.indoor_src_dropout_cand_mono_ns = mono_now;
+                    }
+                    if ((mono_now - als_aux_.indoor_src_dropout_cand_mono_ns) < kIndoorSrcDropoutHoldNs) {
+                        pick_back = false;
+                        held_front_lux = als_aux_.indoor_src_last_front_lux;
+                    } else {
+                        als_aux_.indoor_src_is_back = true;
+                        als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                        als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                        pick_back = true;
+                    }
+                } else {
+                    als_aux_.indoor_src_is_back = true;
+                    als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                    als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                    pick_back = true;
+                }
+            } else {
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                pick_back = true;
+            }
+        } else if (has_front && has_back) {
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            if (!als_aux_.indoor_src_initialized) {
+                als_aux_.indoor_src_initialized = true;
+                als_aux_.indoor_src_is_back = (!is_face_down && (back_est > front_est));
+                als_aux_.indoor_src_last_switch_mono_ns = (mono_now > 0LL) ? mono_now : 0LL;
+                als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            } else if (als_aux_.indoor_src_is_back && is_face_down) {
+                /* Face-down posture immediately releases rear BackLight back to front without dwell lag */
+                als_aux_.indoor_src_is_back = false;
+                als_aux_.indoor_src_last_switch_mono_ns = (mono_now > 0LL) ? mono_now : 0LL;
+                als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            } else {
+                const bool strong_jump =
+                    (front_est >= 100.0f && front_est >= back_est * 3.0f) ||
+                    (back_est >= 100.0f && back_est >= front_est * 3.0f);
+                const int64_t need_dwell_ns = strong_jump ? kIndoorSrcMinDwellNs : kIndoorSrcMinDwellCalmNs;
+                const float margin_ratio = strong_jump ? kIndoorSrcSwitchMarginRatio : kIndoorSrcSwitchMarginRatioCalm;
+                const float margin_abs = strong_jump ? kIndoorSrcSwitchMarginAbsLux : kIndoorSrcSwitchMarginAbsLuxCalm;
+                const bool dwell_ok =
+                    (mono_now <= 0LL) ||
+                    (als_aux_.indoor_src_last_switch_mono_ns <= 0LL) ||
+                    (mono_now < als_aux_.indoor_src_last_switch_mono_ns) ||
+                    ((mono_now - als_aux_.indoor_src_last_switch_mono_ns) >= need_dwell_ns);
+                const float cmp_front = (front_est > 1.0f) ? front_est : 1.0f;
+                const bool strong_back_fast =
+                    !is_face_down &&
+                    (back_est >= kDualAlsBackBrightLux) &&
+                    (back_est >= kDualAlsBackRatioThresh * cmp_front);
+                bool want_switch = false;
+                int64_t need_confirm_ns = strong_jump ? kIndoorSrcSwitchConfirmNs : kIndoorSrcSwitchConfirmCalmNs;
+                if (als_aux_.indoor_src_is_back) {
+                    want_switch = dwell_ok &&
+                                  (front_est >= (back_est * margin_ratio + margin_abs));
+                } else if (strong_back_fast) {
+                    want_switch = true;
+                    need_confirm_ns = kDualAlsBackEnterDebounceNs;
+                } else {
+                    want_switch = dwell_ok && !is_face_down &&
+                                  (back_est >= (front_est * margin_ratio + margin_abs));
+                }
+                if (want_switch && mono_now > 0LL) {
+                    if (als_aux_.indoor_src_switch_cand_mono_ns <= 0LL ||
+                        mono_now < als_aux_.indoor_src_switch_cand_mono_ns) {
+                        als_aux_.indoor_src_switch_cand_mono_ns = mono_now;
+                    }
+                    if ((mono_now - als_aux_.indoor_src_switch_cand_mono_ns) >= need_confirm_ns) {
+                        als_aux_.indoor_src_is_back = !als_aux_.indoor_src_is_back;
+                        als_aux_.indoor_src_last_switch_mono_ns = mono_now;
+                        als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+                    }
+                } else {
+                    als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+                }
+            }
+            pick_back = als_aux_.indoor_src_is_back;
+        } else {
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_last_front_lux = 0.0f;
+            als_aux_.indoor_src_last_back_lux = 0.0f;
+            pick_back = false;
+        }
+
+        const float eff_back = has_back ? back_est : held_back_lux;
+        const float eff_front = has_front ? front_est : held_front_lux;
+        if (pick_back && eff_back >= 0.05f) {
+            const float cmp_front = (has_front && front_est > 1.0f) ? front_est : 1.0f;
+            const bool genuine_strong =
+                (eff_back >= kDualAlsBackBrightLux && eff_back >= kDualAlsBackRatioThresh * cmp_front) ||
+                (als_aux_.strong_backlight_latched &&
+                 eff_back >= kDualAlsBackExitLux && eff_back >= kDualAlsBackRatioExitThresh * cmp_front);
+            als_aux_.strong_backlight_latched = genuine_strong;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            if (out_lux != nullptr) *out_lux = eff_back;
+            if (out_use_back != nullptr) *out_use_back = true;
+            if (out_strong_back != nullptr) *out_strong_back = genuine_strong;
+            if (out_indoor_back != nullptr) *out_indoor_back = !genuine_strong;
+        } else {
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            if (out_lux != nullptr) *out_lux = (eff_front >= 0.05f) ? eff_front : 0.0f;
+            if (out_use_back != nullptr) *out_use_back = false;
+            if (out_strong_back != nullptr) *out_strong_back = false;
+            if (out_indoor_back != nullptr) *out_indoor_back = false;
+        }
+    }
+
+    /* R4-A3 + R4P8-S1: Unlock indoor rear BackLight fallback (<350 lux) when calibrated front==0,
+     * guarded by proximity, optical occlusion, torch exclusion, and accelerometer posture
+     * (face-down suppresses rear lift; face-up flat on desk never pulls bright front down). */
+    bool UpdateBackHandoverLatchLocked(int64_t mono_now, float raw_back_lux, bool back_fresh, bool allow,
+                                       bool front_was_alive = false,
+                                       bool allow_first_frame_seed = false) noexcept
+    {
+        if (!allow || !back_fresh || !IsFiniteFloat(raw_back_lux) || raw_back_lux < 0.0f) {
+            als_aux_.back_handover_latched = false;
+            als_aux_.back_handover_cand_mono_ns = 0LL;
+            return false;
+        }
+        const float enter_lux = (als_aux_.dbv_lut_count >= 2U)
+                                    ? als_aux_.dbv_lut_back_min_lux
+                                    : (front_was_alive ? kBackHandoverAfterAliveEnterLux : kBackHandoverEnterLux);
+        const float exit_lux  = (als_aux_.dbv_lut_count >= 2U)
+                                    ? als_aux_.dbv_lut_back_exit_lux
+                                    : (front_was_alive ? kBackHandoverAfterAliveExitLux  : kBackHandoverExitLux);
+        if (!als_aux_.back_handover_latched) {
+            if (raw_back_lux >= enter_lux) {
+                if (allow_first_frame_seed) {
+                    als_aux_.back_handover_latched = true;
+                    als_aux_.back_handover_cand_mono_ns = 0LL;
+                } else {
+                    if (als_aux_.back_handover_cand_mono_ns <= 0LL ||
+                        mono_now < als_aux_.back_handover_cand_mono_ns) {
+                        als_aux_.back_handover_cand_mono_ns = mono_now;
+                    }
+                    if ((mono_now - als_aux_.back_handover_cand_mono_ns) >= kIndoorBackEnterDebounceNs) {
+                        als_aux_.back_handover_latched = true;
+                        als_aux_.back_handover_cand_mono_ns = 0LL;
+                    }
+                }
+            } else {
+                als_aux_.back_handover_cand_mono_ns = 0LL;
+            }
+        } else {
+            als_aux_.back_handover_cand_mono_ns = 0LL;
+            if (raw_back_lux < exit_lux) {
+                als_aux_.back_handover_latched = false;
+            }
+        }
+        return als_aux_.back_handover_latched;
+    }
+
+    float ComputeDebouncedStrongBacklightAssistLocked(int64_t mono_now, float front_lux, float back_lux,
+                                                      bool prox_near, float gain, bool *out_assisted) noexcept
+    {
+        if (out_assisted != nullptr) {
+            *out_assisted = false;
+        }
+        const float safe_front = (IsFiniteFloat(front_lux) && front_lux > 0.0f) ? front_lux : 0.0f;
+        if (prox_near || !IsFiniteFloat(back_lux) || back_lux <= 0.0f) {
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            return safe_front;
+        }
+        const float eff_front = (safe_front > 1.0f) ? safe_front : 1.0f;
+        if (!als_aux_.strong_backlight_latched) {
+            const bool enter_cond = (back_lux >= kDualAlsBackBrightLux) &&
+                                    (back_lux >= kDualAlsBackRatioThresh * eff_front);
+            if (enter_cond) {
+                if (als_aux_.strong_backlight_cand_mono_ns <= 0LL ||
+                    mono_now < als_aux_.strong_backlight_cand_mono_ns) {
+                    als_aux_.strong_backlight_cand_mono_ns = mono_now;
+                }
+                if ((mono_now - als_aux_.strong_backlight_cand_mono_ns) >= kDualAlsBackEnterDebounceNs) {
+                    als_aux_.strong_backlight_latched = true;
+                    als_aux_.strong_backlight_cand_mono_ns = 0LL;
+                }
+            } else {
+                als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            }
+        } else {
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            const bool exit_cond = (back_lux < kDualAlsBackExitLux) ||
+                                   (back_lux < kDualAlsBackRatioExitThresh * eff_front);
+            if (exit_cond) {
+                als_aux_.strong_backlight_latched = false;
+            }
+        }
+        if (!als_aux_.strong_backlight_latched) {
+            return safe_front;
+        }
+        return ComputeStrongBacklightAssist(safe_front, back_lux, false, gain, out_assisted, true);
+    }
+
+    /* Debounced Schmitt-hysteresis LightBoled high-illuminance takeover:
+     *   - <= 56,000 raw: NEVER boosts indoors (100% immune to PWM & DC white OLED leakage).
+     *   - (56,000..76,000): boosts ONLY when cross-confirmed (front_cal >= 1200/900 OR back >= 400/300).
+     *   - >= 76,000 raw (>1.70x max HBM white leakage): smooth direct external front light takeover
+     *     (120ms debounce in [76k..120k), immediate 0ms at >= 120k for direct flashlights/sun).
+     *   - Once latched, subtracts peak-held oled_floor (d(net)/d(bri) = -9000 < 0, strictly negative
+     *     feedback) and ramps smoothly from the Schmitt exit threshold so hysteresis never lies boost=1
+     *     with 0.0 lux output and real 76k..100k flashlights at low backlight are never crushed. */
+    float ComputeSafeBoledBoostLocked(int64_t mono_now, bool boled_fresh, float boled_raw,
+                                      float oled_floor, float front_cal, float raw_back_lux,
+                                      bool effective_prox_occl, bool torch_suppressed,
+                                      bool *out_boost_active) noexcept
+    {
+        if (out_boost_active != nullptr) {
+            *out_boost_active = false;
+        }
+        if (!boled_fresh || effective_prox_occl || torch_suppressed ||
+            !IsFiniteFloat(boled_raw) || boled_raw < 0.0f) {
+            als_aux_.boled_boost_latched = false;
+            als_aux_.boled_cross_confirmed_latched = false;
+            als_aux_.boled_boost_cand_mono_ns = 0LL;
+            return 0.0f;
+        }
+        const float safe_front = (IsFiniteFloat(front_cal) && front_cal >= 0.0f) ? front_cal : 0.0f;
+        const float safe_back = (IsFiniteFloat(raw_back_lux) && raw_back_lux >= 0.0f) ? raw_back_lux : 0.0f;
+        if (!als_aux_.boled_cross_confirmed_latched) {
+            if (safe_front >= kBoledBoostCalibGateLux || safe_back >= kBoledBackConfirmLux) {
+                als_aux_.boled_cross_confirmed_latched = true;
+            }
+        } else if (safe_front < kBoledBoostCalibExitLux && safe_back < kBoledBackConfirmExitLux) {
+            als_aux_.boled_cross_confirmed_latched = false;
+        }
+        const bool cross_confirmed = als_aux_.boled_cross_confirmed_latched;
+        const bool extreme_instant = (boled_raw >= kBoledExtremeDirectFullRaw);
+        const bool extreme_enter = (boled_raw >= kBoledExtremeDirectStartRaw);
+        const bool confirmed_enter = cross_confirmed && (boled_raw > kBoledBoostStartLux);
+
+        if (!als_aux_.boled_boost_latched) {
+            if (extreme_instant) {
+                als_aux_.boled_boost_latched = true;
+                als_aux_.boled_boost_cand_mono_ns = 0LL;
+            } else if (extreme_enter || confirmed_enter) {
+                if (als_aux_.boled_boost_cand_mono_ns <= 0LL ||
+                    mono_now < als_aux_.boled_boost_cand_mono_ns) {
+                    als_aux_.boled_boost_cand_mono_ns = mono_now;
+                }
+                const int64_t need_ns = extreme_enter ? kBoledExtremeEnterDebounceNs
+                                                      : kBoledBoostEnterDebounceNs;
+                if ((mono_now - als_aux_.boled_boost_cand_mono_ns) >= need_ns) {
+                    als_aux_.boled_boost_latched = true;
+                    als_aux_.boled_boost_cand_mono_ns = 0LL;
+                }
+            } else {
+                als_aux_.boled_boost_cand_mono_ns = 0LL;
+            }
+        } else {
+            const bool stay_extreme = (boled_raw >= kBoledExtremeDirectExitRaw);
+            const bool stay_confirmed = cross_confirmed && (boled_raw >= kBoledBoostExitLux);
+            if (!stay_extreme && !stay_confirmed) {
+                als_aux_.boled_boost_latched = false;
+                als_aux_.boled_boost_cand_mono_ns = 0LL;
+            }
+        }
+
+        if (!als_aux_.boled_boost_latched) {
+            return 0.0f;
+        }
+        const float safe_floor =
+            (IsFiniteFloat(oled_floor) && oled_floor >= 0.0f && oled_floor <= 120000.0f)
+                ? oled_floor
+                : kBoledBoostStartLux;
+        const float clamped_raw = ClampBoledRawPhysical(boled_raw);
+        if (clamped_raw <= safe_floor) {
+            return 0.0f;
+        }
+        const float slope = (als_aux_.dbv_lut_count >= 2U) ? als_aux_.dbv_lut_lux_per_count : kBoledLuxPerCount;
+        float net_lux = ComputeBoledNetLuxLocked(clamped_raw, safe_floor, slope);
+        const float w = cross_confirmed
+                            ? SmoothStep(kBoledBoostExitLux, kBoledBoostFullLux, clamped_raw)
+                            : SmoothStep(kBoledExtremeDirectExitRaw, kBoledExtremeDirectRampEndRaw, clamped_raw);
+        const float boost_lux = w * net_lux;
+        if (boost_lux < 0.05f) {
+            return 0.0f;
+        }
+        if (out_boost_active != nullptr) {
+            *out_boost_active = true;
+        }
+        return boost_lux;
+    }
+
+    /* Debounced Schmitt-hysteresis front occlusion state machine:
+     *   - Primary trigger: true hardware proximity near (exempting direct bright light).
+     *   - Secondary (optical-only) trigger: requires BOTH calibrated front ALS plunging >=75%
+     *     from >=30 lux to <=10 lux AND LightBoled plunging <=enter_thresh while backlight did
+     *     not recently dim AND rear ambient did not simultaneously turn off, held >=400ms.
+     *   - Immediate 0ms unlock whenever calibrated front, external LightBoled, or rear room
+     *     ambient (on stalled-zero front) surges! */
+    void UpdateOcclusionStateLocked(int64_t mono_now, bool have_live_front_calib, float front_cal,
+                                    bool boled_fresh, float boled_raw, float oled_floor,
+                                    bool back_fresh, float raw_back_lux, bool front_handover_ready,
+                                    bool effective_prox_occl, bool torch_suppressed,
+                                    bool boled_boost_active, float boled_boost_lux) noexcept
+    {
+        const bool bri_recently_dropped =
+            (als_aux_.backlight_drop_mono_ns > 0LL) &&
+            (mono_now >= als_aux_.backlight_drop_mono_ns) &&
+            ((mono_now - als_aux_.backlight_drop_mono_ns) < kOcclBriStepSuppressNs);
+        const bool bri_recently_rose =
+            (als_aux_.backlight_rise_mono_ns > 0LL) &&
+            (mono_now >= als_aux_.backlight_rise_mono_ns) &&
+            ((mono_now - als_aux_.backlight_rise_mono_ns) < kOcclBriStepSuppressNs);
+
+        const float safe_boled_raw =
+            (boled_fresh && IsFiniteFloat(boled_raw) && boled_raw >= 0.0f) ? boled_raw : 0.0f;
+        const bool boled_valid = boled_fresh && IsFiniteFloat(boled_raw) && (boled_raw >= 0.0f);
+        const float safe_front_cal = (IsFiniteFloat(front_cal) && front_cal >= 0.0f) ? front_cal : 0.0f;
+        const float safe_back_lux = (IsFiniteFloat(raw_back_lux) && raw_back_lux >= 0.0f) ? raw_back_lux : 0.0f;
+
+        const bool base_valid =
+            (als_aux_.boled_baseline_lux >= kBoledDynamicBaseMin) &&
+            (als_aux_.boled_baseline_lux >= oled_floor * 0.28f);
+        float enter_thresh = als_aux_.boled_baseline_lux * kBoledOcclEnterRatio;
+        if (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux && enter_thresh > kBoledOcclEnterMaxLux) {
+            enter_thresh = kBoledOcclEnterMaxLux;
+        }
+        float exit_thresh = als_aux_.boled_baseline_lux * kBoledOcclExitRatio;
+        if (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux && exit_thresh < kBoledOcclExitMinLux) {
+            exit_thresh = kBoledOcclExitMinLux;
+        }
+
+        if (boled_boost_active && boled_boost_lux >= kOcclFrontUnlockMinLux) {
+            als_aux_.occl_latched = false;
+            als_aux_.occl_entered_by_prox = false;
+            als_aux_.occl_enter_cand_mono_ns = 0LL;
+            als_aux_.occl_exit_cand_mono_ns = 0LL;
+            return;
+        }
+
+        if (effective_prox_occl) {
+            als_aux_.occl_exit_cand_mono_ns = 0LL;
+            if (!als_aux_.occl_latched) {
+                if (als_aux_.occl_enter_cand_mono_ns <= 0LL ||
+                    mono_now < als_aux_.occl_enter_cand_mono_ns) {
+                    als_aux_.occl_enter_cand_mono_ns = mono_now;
+                }
+                if ((mono_now - als_aux_.occl_enter_cand_mono_ns) >= kOcclProxEnterDebounceNs) {
+                    als_aux_.occl_latched = true;
+                    als_aux_.occl_entered_by_prox = true;
+                    als_aux_.occl_enter_front_lux = safe_front_cal;
+                    als_aux_.occl_enter_boled_raw = safe_boled_raw;
+                    als_aux_.occl_enter_back_lux = safe_back_lux;
+                    als_aux_.occl_enter_cand_mono_ns = 0LL;
+                }
+            } else if (!als_aux_.occl_entered_by_prox) {
+                /* Upgrade existing optical occlusion to HW proximity ownership so removing
+                 * the phone from a pocket unlocks cleanly via the prox-exit path. */
+                als_aux_.occl_entered_by_prox = true;
+                als_aux_.occl_enter_cand_mono_ns = 0LL;
+            }
+            return;
+        }
+
+        const bool front_is_dark_drop =
+            have_live_front_calib &&
+            (als_aux_.front_cal_baseline_lux >= kOcclOpticalMinBaseFrontLux) &&
+            (safe_front_cal <= kOcclOpticalMaxFrontLux) &&
+            (safe_front_cal <= als_aux_.front_cal_baseline_lux * 0.25f);
+        const bool low_light_base_valid = (als_aux_.boled_baseline_lux >= kBoledDynamicBaseMin);
+        const bool low_light_front_drop =
+            have_live_front_calib &&
+            (als_aux_.front_cal_baseline_lux >= kOcclLowLightMinBaseFrontLux) &&
+            (als_aux_.front_cal_baseline_lux < kOcclOpticalMinBaseFrontLux) &&
+            (safe_front_cal <= kOcclLowLightMaxFrontLux) &&
+            (safe_front_cal <= als_aux_.front_cal_baseline_lux * 0.20f) &&
+            boled_valid && low_light_base_valid && (safe_boled_raw <= enter_thresh);
+        const bool cold_cover_drop =
+            (!have_live_front_calib || safe_front_cal < 0.01f) &&
+            (als_aux_.front_cal_baseline_lux < kOcclLowLightMinBaseFrontLux) &&
+            boled_valid &&
+            (als_aux_.boled_baseline_lux >= kOcclColdBoledBaseMinRaw) &&
+            (safe_boled_raw <= kOcclColdBoledDarkMaxRaw) &&
+            (safe_boled_raw <= als_aux_.boled_baseline_lux * kOcclColdBoledDropRatio);
+        const bool back_dropped_together =
+            back_fresh && !torch_suppressed &&
+            (als_aux_.back_cal_baseline_lux >= 15.0f) &&
+            (safe_back_lux <= 10.0f) &&
+            (safe_back_lux <= als_aux_.back_cal_baseline_lux * 0.30f);
+
+        if (als_aux_.occl_latched) {
+            als_aux_.occl_enter_cand_mono_ns = 0LL;
+            const bool front_fast_unlock =
+                have_live_front_calib &&
+                ((safe_front_cal >= kOcclFrontHardUnlockLux) ||
+                 (safe_front_cal >= kOcclFrontUnlockMinLux &&
+                  safe_front_cal >= als_aux_.occl_enter_front_lux * 1.6f + 8.0f) ||
+                 (als_aux_.occl_entered_by_low_light &&
+                  safe_front_cal >= 3.0f &&
+                  safe_front_cal >= als_aux_.occl_enter_front_lux * 1.6f + 2.0f));
+            const bool boled_fast_unlock =
+                !torch_suppressed && boled_valid &&
+                ((safe_boled_raw >= kBoledExtremeDirectStartRaw) ||
+                 (!bri_recently_rose &&
+                  safe_boled_raw >= als_aux_.occl_enter_boled_raw * 2.5f + 3000.0f));
+            const bool prox_clear_fast_unlock =
+                als_aux_.occl_entered_by_prox && !torch_suppressed && (safe_back_lux >= 10.0f);
+            const bool back_fast_unlock =
+                !als_aux_.occl_entered_by_prox && !torch_suppressed && back_fresh &&
+                (safe_front_cal < 0.01f) && front_handover_ready &&
+                (safe_back_lux >= kDualAlsBackBrightLux) &&
+                (safe_back_lux >= als_aux_.occl_enter_back_lux * 2.5f + 15.0f);
+
+            if (front_fast_unlock || boled_fast_unlock || prox_clear_fast_unlock || back_fast_unlock) {
+                als_aux_.occl_latched = false;
+                als_aux_.occl_entered_by_prox = false;
+                als_aux_.occl_entered_by_low_light = false;
+                als_aux_.occl_exit_cand_mono_ns = 0LL;
+                if (have_live_front_calib && (front_fast_unlock || prox_clear_fast_unlock || back_fast_unlock)) {
+                    als_aux_.front_cal_baseline_lux = safe_front_cal;
+                }
+                if (back_fresh && (prox_clear_fast_unlock || back_fast_unlock)) {
+                    als_aux_.back_cal_baseline_lux = safe_back_lux;
+                    if (back_fast_unlock && boled_valid) {
+                        als_aux_.boled_baseline_lux = safe_boled_raw;
+                    }
+                }
+                return;
+            }
+
+            const bool prox_dim_exit = als_aux_.occl_entered_by_prox;
+            const bool still_optically_dark = front_is_dark_drop || low_light_front_drop || cold_cover_drop;
+            const bool optical_hyst_exit =
+                !als_aux_.occl_entered_by_prox &&
+                (!boled_valid || (!still_optically_dark && (!base_valid || safe_boled_raw >= exit_thresh)) ||
+                 (have_live_front_calib && !als_aux_.occl_entered_by_low_light &&
+                  safe_front_cal > kOcclOpticalMaxFrontLux * 1.5f) ||
+                 (have_live_front_calib && als_aux_.occl_entered_by_low_light &&
+                  safe_front_cal > 1.5f));
+            if (prox_dim_exit || optical_hyst_exit) {
+                if (als_aux_.occl_exit_cand_mono_ns <= 0LL ||
+                    mono_now < als_aux_.occl_exit_cand_mono_ns) {
+                    als_aux_.occl_exit_cand_mono_ns = mono_now;
+                }
+                const int64_t need_ns = prox_dim_exit ? kOcclProxExitDebounceNs : kOcclExitDebounceNs;
+                if ((mono_now - als_aux_.occl_exit_cand_mono_ns) >= need_ns) {
+                    als_aux_.occl_latched = false;
+                    als_aux_.occl_entered_by_prox = false;
+                    als_aux_.occl_entered_by_low_light = false;
+                    als_aux_.occl_exit_cand_mono_ns = 0LL;
+                    if (prox_dim_exit && have_live_front_calib) {
+                        als_aux_.front_cal_baseline_lux = safe_front_cal;
+                    }
+                    if (prox_dim_exit && back_fresh) {
+                        als_aux_.back_cal_baseline_lux = safe_back_lux;
+                    }
+                }
+            } else {
+                als_aux_.occl_exit_cand_mono_ns = 0LL;
+            }
+            return;
+        }
+
+        als_aux_.occl_exit_cand_mono_ns = 0LL;
+        const bool bright_optical_enter =
+            front_is_dark_drop && !back_dropped_together && boled_valid && base_valid &&
+            (safe_boled_raw <= enter_thresh) && !bri_recently_dropped;
+        const bool dim_optical_enter =
+            (low_light_front_drop || cold_cover_drop) && !back_dropped_together && !bri_recently_dropped;
+        const bool optical_enter_cond = bright_optical_enter || dim_optical_enter;
+        if (optical_enter_cond) {
+            if (als_aux_.occl_enter_cand_mono_ns <= 0LL ||
+                mono_now < als_aux_.occl_enter_cand_mono_ns) {
+                als_aux_.occl_enter_cand_mono_ns = mono_now;
+            }
+            if ((mono_now - als_aux_.occl_enter_cand_mono_ns) >= kOcclOpticalEnterDebounceNs) {
+                als_aux_.occl_latched = true;
+                als_aux_.occl_entered_by_prox = false;
+                als_aux_.occl_entered_by_low_light = !bright_optical_enter;
+                als_aux_.occl_enter_front_lux = safe_front_cal;
+                als_aux_.occl_enter_boled_raw = safe_boled_raw;
+                als_aux_.occl_enter_back_lux = safe_back_lux;
+                als_aux_.occl_enter_cand_mono_ns = 0LL;
+            }
+        } else {
+            als_aux_.occl_enter_cand_mono_ns = 0LL;
+        }
     }
 
     static bool ParseTorchEnText(const char *s) noexcept
@@ -3447,7 +5925,8 @@ public:
 
     bool PickFusedAuxLuxLocked(int64_t mono_now, float *out_lux, const AlsAuxChannel **out_src,
                                bool *out_boost = nullptr, bool *out_occl = nullptr,
-                               bool *out_dual = nullptr) noexcept
+                               bool *out_dual = nullptr,
+                               bool *out_indoor_back = nullptr) noexcept
     {
         if (out_boost != nullptr) {
             *out_boost = false;
@@ -3458,45 +5937,43 @@ public:
         if (out_dual != nullptr) {
             *out_dual = false;
         }
-
-        auto is_fresh = [mono_now](const AlsAuxChannel &ch) noexcept -> bool {
-            return ch.has_sample && (mono_now - ch.last_mono_ns) >= 0LL &&
-                   (mono_now - ch.last_mono_ns) <= kAlsAuxFreshNs;
-        };
+        if (out_indoor_back != nullptr) {
+            *out_indoor_back = false;
+        }
 
         const AlsAuxChannel &ch_strm = als_aux_.channels[kAuxSlotLightStrm];
         const AlsAuxChannel &ch_boled = als_aux_.channels[kAuxSlotLightBoled];
         const AlsAuxChannel &ch_back = als_aux_.channels[kAuxSlotBackLight];
 
         /* 1. Front under-display TCS3720 is ALWAYS the primary source. */
-        const bool primary_fresh =
-            als_aux_.primary_has_sample &&
-            als_aux_.primary_last_mono_ns > 0LL &&
-            (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
-            (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs;
-        const bool strm_fresh = is_fresh(ch_strm);
+        const AlsSampleState primary_state = EvaluatePrimaryAlsStateLocked(mono_now, kAlsPrimaryFreshNs);
+        const AlsSampleState strm_state = EvaluateAuxChannelStateLocked(ch_strm, mono_now, kAlsAuxFreshNs);
+        const AlsSampleState boled_state = EvaluateAuxChannelStateLocked(ch_boled, mono_now, kAlsAuxFreshNs);
+
+        const bool primary_fresh = IsValidSampleState(primary_state);
+        const bool strm_fresh = IsValidSampleState(strm_state);
+        int64_t cct_elapsed = 0LL;
         const bool cct_lux_fresh =
             als_aux_.last_cct_lux_valid &&
             als_aux_.last_cct_lux >= 0.01f &&
-            als_aux_.last_cct_lux_mono_ns > 0LL &&
-            (mono_now - als_aux_.last_cct_lux_mono_ns) >= 0LL &&
-            (mono_now - als_aux_.last_cct_lux_mono_ns) <= kAlsAuxFreshNs;
+            SafeElapsedNs(mono_now, als_aux_.last_cct_lux_mono_ns, &cct_elapsed) &&
+            cct_elapsed <= kAlsAuxFreshNs;
 
         bool have_front = false;
         float front_raw_lux = 0.0f;
         const AlsAuxChannel *base_src = &ch_strm;
 
-        const bool boled_fresh = is_fresh(ch_boled);
-        const float boled_raw = boled_fresh ? ch_boled.last_lux : 0.0f;
+        const bool boled_fresh = IsValidSampleState(boled_state);
+        const float boled_raw_unfiltered = boled_fresh ? ch_boled.last_lux : 0.0f;
 
         if (primary_fresh && strm_fresh) {
             have_front = true;
             /* If one front stream updated >= 150ms more recently with a sharp dark drop,
-             * prefer the fresher reading so on-change primary never pins peak lux in darkness. */
-            if (ch_strm.last_mono_ns > als_aux_.primary_last_mono_ns + 150000000LL &&
+             * prefer the fresher reading with overflow-safe timestamp subtraction. */
+            if (IsStrictlyNewerByNs(ch_strm.last_mono_ns, als_aux_.primary_last_mono_ns, 150000000LL) &&
                 ch_strm.last_lux < als_aux_.primary_last_lux * 0.5f) {
                 front_raw_lux = ch_strm.last_lux;
-            } else if (als_aux_.primary_last_mono_ns > ch_strm.last_mono_ns + 150000000LL &&
+            } else if (IsStrictlyNewerByNs(als_aux_.primary_last_mono_ns, ch_strm.last_mono_ns, 150000000LL) &&
                        als_aux_.primary_last_lux < ch_strm.last_lux * 0.5f) {
                 front_raw_lux = als_aux_.primary_last_lux;
             } else if (als_aux_.primary_last_lux >= 0.01f) {
@@ -3516,6 +5993,7 @@ public:
             front_raw_lux = ch_strm.last_lux;
             base_src = &ch_strm;
         } else if (als_aux_.persistent_front_valid && !boled_fresh &&
+                   boled_state != AlsSampleState::kInvalid &&
                    !als_aux_.occl_latched && !als_aux_.prox_near) {
             have_front = true;
             front_raw_lux = als_aux_.persistent_front_lux;
@@ -3523,48 +6001,226 @@ public:
         }
 
         bool has_valid_bri = false;
+        RefreshBoledDbvLutLocked(mono_now);
         const float bri_norm = ReadPanelBacklightNormLocked(mono_now, &has_valid_bri);
-        const float boled_cal_lux = (boled_fresh && !als_aux_.prox_near)
-                                        ? ComputeOledCompensatedBoledLux(boled_raw, bri_norm)
-                                        : 0.0f;
+        const float eff_bri_norm = UpdateBacklightTrackLocked(bri_norm, has_valid_bri, mono_now);
+        const float oled_floor = ComputeBoledEffectiveOledFloorLocked(mono_now, eff_bri_norm);
+        const bool bri_recently_rose =
+            (als_aux_.backlight_rise_mono_ns > 0LL) &&
+            (mono_now >= als_aux_.backlight_rise_mono_ns) &&
+            ((mono_now - als_aux_.backlight_rise_mono_ns) < kOcclBriStepSuppressNs);
+        float grav_nz = 0.0f;
+        const bool has_grav_nz = GetGravityNormalZLocked(mono_now, &grav_nz);
+        const bool is_face_down = has_grav_nz && (grav_nz < kPostureFaceDownMaxNz);
 
         /* Torch mutual exclusion: while rear flash/torch is ON or in 2.5s post-off cooldown,
-         * hard-suppress rear BackLight AND clamp torch-reflected LightBoled spikes to pre-torch lux! */
+         * hard-suppress rear BackLight AND clamp LightBoled boost! */
         const bool torch_suppressed = IsTorchSuppressedLocked(mono_now);
-        const float raw_back_lux = torch_suppressed ? 0.0f : ReadFreshRawBackLuxLocked(mono_now);
-        const float safe_boled_lux =
-            (torch_suppressed && boled_cal_lux > als_aux_.torch_pre_lux)
-                ? als_aux_.torch_pre_lux
-                : boled_cal_lux;
+        const bool back_fresh = !torch_suppressed && HasFreshBackSampleLocked(mono_now);
+        const float raw_back_lux = back_fresh ? ReadFreshRawBackLuxLocked(mono_now) : 0.0f;
         const bool front_handover_ready = IsFrontCalibHandoverReadyLocked(mono_now);
 
+        /* Preliminary calibrated front lux for direct-bright-light proximity exemption */
+        const bool have_live_front_calib = (primary_fresh || strm_fresh);
+        float front_cal = 0.0f;
+        if (have_front) {
+            front_cal = have_live_front_calib
+                            ? CalibrateFrontUnderDisplayLux(front_raw_lux)
+                            : front_raw_lux;
+            if (!IsFiniteFloat(front_cal) || front_cal < 0.0f) {
+                front_cal = 0.0f;
+            }
+        }
+
+        const bool boled_cross_now =
+            als_aux_.boled_cross_confirmed_latched ||
+            (front_cal >= kBoledBoostCalibGateLux) ||
+            (back_fresh && raw_back_lux >= kBoledBackConfirmLux);
+        const float boled_raw = boled_fresh
+                                    ? FilterBoledRawForFusionLocked(mono_now, ch_boled.last_mono_ns,
+                                                                    boled_raw_unfiltered, boled_cross_now)
+                                    : 0.0f;
+
+        /* Real flashlight/sun held near earpiece triggers HW proximity (R2 L686-688: boled=694k,
+         * prox_near=1); exempt genuine high front illuminance while keeping true pocket/ear occluded. */
+        const bool effective_prox_occl = IsEffectiveProxOccludedLocked(
+            have_live_front_calib, front_cal, boled_fresh, boled_raw, torch_suppressed);
+
+        int64_t ff_elapsed = 0LL;
+        const bool in_first_frame_window =
+            als_aux_.bootstrap_awaiting_real_hw &&
+            !als_aux_.has_emitted &&
+            SafeElapsedNs(mono_now, als_aux_.enable_mono_ns, &ff_elapsed) &&
+            (ff_elapsed <= kAlsFirstFrameWindowNs);
+        const bool allow_first_frame_seed =
+            in_first_frame_window && !effective_prox_occl && !als_aux_.occl_latched && !torch_suppressed;
+        const float first_frame_floor_min =
+            (allow_first_frame_seed && (eff_bri_norm * kDefaultBacklightMax < kAlsFirstFrameWakeDbvGuard))
+                ? kAlsFirstFrameWakeMinFloorRaw
+                : 0.0f;
+
+        bool boled_boost_active = false;
+        float boled_boost_lux = ComputeSafeBoledBoostLocked(
+            mono_now, boled_fresh, boled_raw, oled_floor, front_cal, raw_back_lux,
+            effective_prox_occl, torch_suppressed, &boled_boost_active);
+        if (boled_boost_active) {
+            /* Keep indoor LightBoled pre-latched with zero pending timer so stepping across
+             * the 66k..96k boost ramp / hysteresis edge is strictly monotonic with zero dip. */
+            als_aux_.boled_indoor_latched = true;
+            ResetBoledIndoorTimersLocked();
+        }
+        bool boled_indoor_active = false;
+        float boled_indoor_lux = ComputeBoledIndoorLuxLocked(
+            mono_now, boled_fresh, boled_raw, oled_floor,
+            effective_prox_occl, torch_suppressed, bri_recently_rose, &boled_indoor_active,
+            allow_first_frame_seed, boled_boost_active, first_frame_floor_min);
+        if (torch_suppressed && boled_boost_lux > als_aux_.torch_pre_lux) {
+            boled_boost_lux = als_aux_.torch_pre_lux;
+        }
+        if (torch_suppressed && boled_indoor_lux > als_aux_.torch_pre_lux) {
+            boled_indoor_lux = als_aux_.torch_pre_lux;
+        }
+
         if (!have_front) {
-            if (boled_fresh && !als_aux_.prox_near && safe_boled_lux >= 0.05f) {
-                float out_v = safe_boled_lux;
-                if (!torch_suppressed && front_handover_ready && raw_back_lux >= 0.5f && out_v < 300.0f) {
-                    out_v = 0.60f * out_v + 0.40f * raw_back_lux;
+            UpdateOcclusionStateLocked(mono_now, false, 0.0f, boled_fresh, boled_raw,
+                                       oled_floor, back_fresh, raw_back_lux, front_handover_ready,
+                                       effective_prox_occl, torch_suppressed,
+                                       boled_boost_active, boled_boost_lux);
+            if (back_fresh && !torch_suppressed && !als_aux_.occl_latched &&
+                !effective_prox_occl && als_aux_.occl_enter_cand_mono_ns <= 0LL) {
+                if (als_aux_.back_cal_baseline_lux <= 0.0f) {
+                    als_aux_.back_cal_baseline_lux = raw_back_lux;
+                } else {
+                    als_aux_.back_cal_baseline_lux =
+                        als_aux_.back_cal_baseline_lux * 0.85f + raw_back_lux * 0.15f;
                 }
-                *out_lux = CompressHighLux(out_v);
+            }
+            if (boled_boost_active && boled_boost_lux >= 0.05f) {
+                als_aux_.back_handover_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+                als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                als_aux_.strong_backlight_latched = false;
+                als_aux_.strong_backlight_cand_mono_ns = 0LL;
+                const float eff_boled_lux =
+                    (boled_indoor_lux > boled_boost_lux) ? boled_indoor_lux : boled_boost_lux;
+                const float out_v = (!is_face_down && raw_back_lux > eff_boled_lux && front_handover_ready)
+                                        ? raw_back_lux
+                                        : eff_boled_lux;
+                *out_lux = CompressHighLux(ApplyUserBrightnessOffsetLocked(mono_now, out_v));
                 if (out_boost != nullptr) {
-                    *out_boost = (boled_raw > kBoledBoostStartLux && !torch_suppressed);
+                    *out_boost = true;
                 }
-                *out_src = &ch_boled;
+                *out_src = (out_v == raw_back_lux && raw_back_lux > eff_boled_lux) ? &ch_back : &ch_boled;
                 return true;
             }
-            if (cct_lux_fresh && !als_aux_.prox_near) {
-                *out_lux = CompressHighLux(CalibrateFrontUnderDisplayLux(als_aux_.last_cct_lux));
+            if (cct_lux_fresh && !als_aux_.occl_latched) {
+                als_aux_.back_handover_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+                als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                als_aux_.strong_backlight_latched = false;
+                als_aux_.strong_backlight_cand_mono_ns = 0LL;
+                *out_lux = CompressHighLux(ApplyUserBrightnessOffsetLocked(
+                    mono_now, CalibrateFrontUnderDisplayLux(als_aux_.last_cct_lux)));
                 *out_src = &ch_strm;
                 return true;
             }
-            if (front_handover_ready && !torch_suppressed && !als_aux_.prox_near && raw_back_lux >= 0.5f) {
-                *out_lux = CompressHighLux(raw_back_lux);
-                if (out_dual != nullptr) {
-                    *out_dual = true;
+            if (als_aux_.occl_latched) {
+                als_aux_.back_handover_latched = false;
+                als_aux_.back_handover_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_latched = false;
+                als_aux_.boled_indoor_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+                als_aux_.boled_indoor_ema_mono_ns = 0LL;
+                als_aux_.boled_indoor_ema_lux = 0.0f;
+                als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+                als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+                als_aux_.strong_backlight_latched = false;
+                als_aux_.strong_backlight_cand_mono_ns = 0LL;
+                *out_lux = 0.0f;
+                if (out_occl != nullptr) {
+                    *out_occl = true;
                 }
-                *out_src = &ch_back;
+                *out_src = &ch_strm;
                 return true;
             }
+            /* R4P8-S1: Hysteresis-stabilized indoor front LightBoled + posture-guarded rear BackLight.
+             * When LightBoled is explicitly kInvalid before any valid frame in this epoch, never
+             * disguise kInvalid as kUnseen for immediate rear-first handover. */
+            const bool allow_indoor_back =
+                front_handover_ready && !torch_suppressed && !is_face_down &&
+                !als_aux_.occl_latched &&
+                (als_aux_.back_handover_latched || als_aux_.occl_enter_cand_mono_ns <= 0LL) &&
+                !(!als_aux_.has_emitted && boled_state == AlsSampleState::kInvalid);
+            const bool use_back = UpdateBackHandoverLatchLocked(
+                mono_now, raw_back_lux, back_fresh, allow_indoor_back, false,
+                allow_first_frame_seed && (boled_state != AlsSampleState::kInvalid));
+            const float front_est = (boled_indoor_active && boled_indoor_lux >= 0.05f) ? boled_indoor_lux : 0.0f;
+            const float back_est = (use_back && raw_back_lux >= 0.05f) ? raw_back_lux : 0.0f;
+            if (front_est > 0.0f || back_est > 0.0f) {
+                float picked_lux = 0.0f;
+                bool picked_back = false;
+                bool picked_strong_back = false;
+                bool picked_indoor_back = false;
+                SelectIndoorSourceLocked(mono_now, front_est, back_est, is_face_down,
+                                         &picked_lux, &picked_back, &picked_strong_back, &picked_indoor_back);
+                *out_lux = CompressHighLux(ApplyUserBrightnessOffsetLocked(mono_now, picked_lux));
+                if (out_dual != nullptr) {
+                    *out_dual = picked_strong_back;
+                }
+                if (out_indoor_back != nullptr) {
+                    *out_indoor_back = picked_indoor_back;
+                }
+                *out_src = picked_back ? &ch_back : &ch_boled;
+                return true;
+            }
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            /* R4P8-S1: Screen-on first-frame safe seed when LightBoled / BackLight already have
+             * non-zero optical energy (e.g. SB671..SB675 LightBoled=1154 + BackLight=0.50) to
+             * prevent a 0.0000 lux dark flash on wake without ever lifting true pitch-dark rooms. */
+            if (allow_first_frame_seed && !als_aux_.occl_latched) {
+                float seed_lux = 0.0f;
+                const AlsAuxChannel *seed_src = &ch_boled;
+                bool seed_indoor_back = false;
+                if (TryComputeFirstFrameSafeSeedLocked(
+                        boled_state, boled_raw, oled_floor, first_frame_floor_min,
+                        back_fresh, raw_back_lux, is_face_down, ch_boled, ch_back,
+                        &seed_lux, &seed_src, &seed_indoor_back)) {
+                    *out_lux = CompressHighLux(ApplyUserBrightnessOffsetLocked(mono_now, seed_lux));
+                    if (out_indoor_back != nullptr) {
+                        *out_indoor_back = seed_indoor_back;
+                    }
+                    *out_src = seed_src;
+                    return true;
+                }
+            }
             if (!boled_fresh) {
+                if (!als_aux_.bootstrap_awaiting_real_hw &&
+                    (boled_state == AlsSampleState::kInvalid || strm_state == AlsSampleState::kInvalid)) {
+                    *out_lux = 0.0f;
+                    *out_src = &ch_boled;
+                    return true;
+                }
+                return false;
+            }
+            /* Defer emitting 0.0 from an indoor-range LightBoled frame right after ENABLE(5)
+             * or subhal-hot-replay-aux while rear sip2326 BackLight has not delivered its first sample. */
+            const int64_t warmup_ref_ns =
+                (als_aux_.aux_activate_mono_ns > als_aux_.enable_mono_ns)
+                    ? als_aux_.aux_activate_mono_ns
+                    : als_aux_.enable_mono_ns;
+            int64_t warmup_el = 0LL;
+            const bool in_back_warmup =
+                !back_fresh && !torch_suppressed &&
+                SafeElapsedNs(mono_now, warmup_ref_ns, &warmup_el) &&
+                (warmup_el < kAlsBackWarmupDeferNs);
+            if (in_back_warmup) {
                 return false;
             }
             *out_lux = 0.0f;
@@ -3572,103 +6228,137 @@ public:
             return true;
         }
 
-        /* 2. Apply C1-monotonic under-display TCS3720 transmittance compensation */
-        float front_cal = (primary_fresh || strm_fresh)
-                              ? CalibrateFrontUnderDisplayLux(front_raw_lux)
-                              : front_raw_lux;
+        /* 2. Debounced Schmitt-hysteresis front occlusion state machine (immune to dark desktop) */
+        UpdateOcclusionStateLocked(mono_now, have_live_front_calib, front_cal,
+                                   boled_fresh, boled_raw, oled_floor,
+                                   back_fresh, raw_back_lux, front_handover_ready,
+                                   effective_prox_occl, torch_suppressed,
+                                   boled_boost_active, boled_boost_lux);
 
-        /* 3. C1-continuous full-span LightBoled + 360 Dual-ALS fusion:
-         *    - Eliminates the [0.01, 1200) lux LightBoled deadzone: whenever calibrated front is alive
-         *      (>= 0.01 lux) and OLED-compensated LightBoled (safe_boled_lux) reads higher ambient light,
-         *      C1-smoothly blend safe_boled_lux across indoor -> outdoor [0..70,000] lux!
-         *    - Preserves 2.0s zero-stall debounce after transient front glitches when boled <= OLED floor. */
+        /* Maintain calibrated front & rear ambient baselines outside occlusion / pending drop windows */
         const bool front_stalled_zero = (front_cal < 0.01f);
-        const bool direct_boled_outdoor =
-            front_stalled_zero && !als_aux_.prox_near && boled_fresh &&
-            (boled_raw > kBoledBoostStartLux) && (safe_boled_lux >= 0.05f);
-        const bool boled_indoor_linear =
-            front_stalled_zero && front_handover_ready && !als_aux_.prox_near &&
-            boled_fresh && has_valid_bri && (safe_boled_lux >= 0.05f);
-        const bool boled_continuous_assist =
-            !front_stalled_zero && !als_aux_.prox_near && !torch_suppressed &&
-            boled_fresh && has_valid_bri && (safe_boled_lux > front_cal);
-        const float w_boost = (boled_fresh && !als_aux_.prox_near && !torch_suppressed)
-                                  ? SmoothStep(kBoledBoostStartLux, kBoledBoostFullLux, boled_raw)
-                                  : 0.0f;
-        float boost_lux = 0.0f;
-        if (direct_boled_outdoor) {
-            boost_lux = safe_boled_lux;
-        } else if (boled_continuous_assist) {
-            const float w_cont = SmoothStep(0.5f, 8.0f, safe_boled_lux);
-            const float blend = 0.65f + 0.35f * w_boost;
-            boost_lux = w_cont * blend * (safe_boled_lux - front_cal);
-        } else if (w_boost > 0.0f && (front_cal >= kBoledBoostCalibGateLux) && boled_raw > kBoledBoostStartLux) {
-            boost_lux = w_boost * (boled_raw - kBoledBoostStartLux) * kBoledBoostGain;
+        if (!als_aux_.occl_latched && !effective_prox_occl &&
+            als_aux_.occl_enter_cand_mono_ns <= 0LL) {
+            if (have_live_front_calib) {
+                if (!front_stalled_zero) {
+                    if (als_aux_.front_cal_baseline_lux <= 0.0f) {
+                        als_aux_.front_cal_baseline_lux = front_cal;
+                    } else {
+                        als_aux_.front_cal_baseline_lux =
+                            als_aux_.front_cal_baseline_lux * 0.85f + front_cal * 0.15f;
+                    }
+                } else if (front_handover_ready) {
+                    als_aux_.front_cal_baseline_lux = 0.0f;
+                }
+            }
+            if (back_fresh && !torch_suppressed) {
+                if (als_aux_.back_cal_baseline_lux <= 0.0f) {
+                    als_aux_.back_cal_baseline_lux = raw_back_lux;
+                } else {
+                    als_aux_.back_cal_baseline_lux =
+                        als_aux_.back_cal_baseline_lux * 0.85f + raw_back_lux * 0.15f;
+                }
+            }
         }
 
-        /* 4. Brightness-adaptive Schmitt hysteresis front occlusion detection */
-        const float oled_floor = has_valid_bri ? ComputeBoledOledFloor(bri_norm) : kBoledBaselineMinLux;
-        const bool base_valid =
-            (als_aux_.boled_baseline_lux >= kBoledDynamicBaseMin) &&
-            (als_aux_.boled_baseline_lux >= oled_floor * 0.70f);
-        if (w_boost > 0.05f || direct_boled_outdoor || boled_indoor_linear) {
-            als_aux_.occl_latched = false;
-        } else if (als_aux_.prox_near) {
-            als_aux_.occl_latched = true;
-        } else if (boled_fresh && base_valid) {
-            float enter_thresh = als_aux_.boled_baseline_lux * kBoledOcclEnterRatio;
-            if (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux && enter_thresh > kBoledOcclEnterMaxLux) {
-                enter_thresh = kBoledOcclEnterMaxLux;
-            }
-            float exit_thresh = als_aux_.boled_baseline_lux * kBoledOcclExitRatio;
-            if (als_aux_.boled_baseline_lux >= kBoledBaselineMinLux && exit_thresh < kBoledOcclExitMinLux) {
-                exit_thresh = kBoledOcclExitMinLux;
-            }
-            if (!als_aux_.occl_latched && boled_raw <= enter_thresh) {
-                als_aux_.occl_latched = true;
-            } else if (als_aux_.occl_latched && boled_raw >= exit_thresh) {
-                als_aux_.occl_latched = false;
-            }
-        } else {
-            als_aux_.occl_latched = false;
-        }
+        /* 3. R4-A3 single-stream anti-leakage fusion (unlocked indoor LightBoled + BackLight):
+         *    - Alive calibrated front (TYPE_LIGHT / LightStrm > 0) is authoritative indoors.
+         *    - When calibrated front stalls at 0.00 (no OS4 CWB), piecewise DBV-subtracted
+         *      LightBoled (strict negative feedback) and posture/proximity-guarded rear BackLight
+         *      seamlessly cover 0..350+ lux without deadzones or positive-feedback lock.
+         *    - High-illuminance LightBoled seamlessly takes over for flashlight / sunlight HBM. */
+        float unified = front_cal;
+        const bool direct_boled_takeover =
+            boled_boost_active && (boled_boost_lux > front_cal) &&
+            (boled_boost_lux >= 0.05f);
+        const bool front_was_alive = (als_aux_.front_calib_last_nonzero_mono_ns > 0LL);
+        const bool allow_back_handover =
+            front_stalled_zero && front_handover_ready && !torch_suppressed && !is_face_down &&
+            !als_aux_.occl_latched &&
+            (als_aux_.back_handover_latched || als_aux_.occl_enter_cand_mono_ns <= 0LL) &&
+            !direct_boled_takeover;
+        const bool use_back_handover =
+            UpdateBackHandoverLatchLocked(mono_now, raw_back_lux, back_fresh, allow_back_handover,
+                                          front_was_alive, allow_first_frame_seed);
 
-        /* 5. Combine front + OLED-calibrated LightBoled + stalled-front BackLight + torch-safe assist */
-        float unified = front_cal + boost_lux;
-        if (direct_boled_outdoor) {
-            base_src = &ch_boled;
-            if (out_boost != nullptr) {
-                *out_boost = !torch_suppressed;
-            }
-        } else if (boled_indoor_linear) {
-            unified = safe_boled_lux;
-            if (!torch_suppressed && !als_aux_.occl_latched && raw_back_lux >= 0.5f && unified < 300.0f) {
-                unified = 0.60f * unified + 0.40f * raw_back_lux;
-            }
-            base_src = &ch_boled;
-            if (!als_aux_.front_handover_logged) {
-                als_aux_.front_handover_logged = true;
-                BridgeDiagLog("als-boled-linear-handover bri=%.3f boled=%.1f back=%.1f lux=%.2f",
-                              bri_norm, boled_raw, raw_back_lux, unified);
-            }
-        } else if (front_stalled_zero && !als_aux_.prox_near && cct_lux_fresh) {
-            unified = CalibrateFrontUnderDisplayLux(als_aux_.last_cct_lux);
-        } else if (front_stalled_zero && front_handover_ready && !torch_suppressed &&
-                   !als_aux_.prox_near && !als_aux_.occl_latched && raw_back_lux >= 0.5f) {
-            unified = raw_back_lux;
-            base_src = &ch_back;
-            if (out_dual != nullptr) {
-                *out_dual = true;
-            }
-            if (!als_aux_.front_handover_logged) {
-                als_aux_.front_handover_logged = true;
-                BridgeDiagLog("als-backlight-handover stall_zero=1 back=%.2f", raw_back_lux);
-            }
-        } else if (w_boost > 0.05f && out_boost != nullptr) {
+        if (boled_boost_active && !als_aux_.occl_latched && out_boost != nullptr) {
             *out_boost = true;
+        }
+        if (direct_boled_takeover) {
+            ResetBoledIndoorTimersLocked();
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            const float eff_boled_lux =
+                (front_stalled_zero && boled_indoor_lux > boled_boost_lux)
+                    ? boled_indoor_lux
+                    : boled_boost_lux;
+            if (front_stalled_zero && front_handover_ready && !torch_suppressed && !is_face_down &&
+                raw_back_lux > eff_boled_lux) {
+                unified = raw_back_lux;
+                base_src = &ch_back;
+            } else {
+                unified = eff_boled_lux;
+                base_src = &ch_boled;
+            }
+        } else if (front_stalled_zero && !als_aux_.occl_latched && cct_lux_fresh) {
+            ResetBoledIndoorTimersLocked();
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            unified = CalibrateFrontUnderDisplayLux(als_aux_.last_cct_lux);
+        } else if (front_stalled_zero && !als_aux_.occl_latched &&
+                   ((boled_indoor_active && boled_indoor_lux >= 0.05f) || use_back_handover)) {
+            const float front_est =
+                (boled_indoor_active && boled_indoor_lux >= 0.05f) ? boled_indoor_lux : 0.0f;
+            const float back_est =
+                (use_back_handover && raw_back_lux >= 0.05f) ? raw_back_lux : 0.0f;
+            float picked_lux = 0.0f;
+            bool picked_back = false;
+            bool picked_strong_back = false;
+            bool picked_indoor_back = false;
+            SelectIndoorSourceLocked(mono_now, front_est, back_est, is_face_down,
+                                     &picked_lux, &picked_back, &picked_strong_back, &picked_indoor_back);
+            unified = picked_lux;
+            base_src = picked_back ? &ch_back : &ch_boled;
+            if (out_dual != nullptr) {
+                *out_dual = picked_strong_back;
+            }
+            if (out_indoor_back != nullptr) {
+                *out_indoor_back = picked_indoor_back;
+            }
+            if (picked_back && !als_aux_.front_handover_logged) {
+                als_aux_.front_handover_logged = true;
+                BridgeDiagLog("als-backlight-handover stall_zero=1 back=%.2f strong=%d",
+                              raw_back_lux, picked_strong_back ? 1 : 0);
+            }
+        } else if (front_stalled_zero && allow_first_frame_seed && !als_aux_.occl_latched) {
+            /* R4P8-S1: Screen-on first-frame safe seed when LightStrm arrives as 0.0000 while
+             * LightBoled or BackLight already reports valid non-zero optical energy (SB671..SB675). */
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            float seed_lux = 0.0f;
+            const AlsAuxChannel *seed_src = &ch_boled;
+            bool seed_indoor_back = false;
+            if (TryComputeFirstFrameSafeSeedLocked(
+                    boled_state, boled_raw, oled_floor, first_frame_floor_min,
+                    back_fresh, raw_back_lux, is_face_down, ch_boled, ch_back,
+                    &seed_lux, &seed_src, &seed_indoor_back)) {
+                unified = seed_lux;
+                base_src = seed_src;
+                if (out_indoor_back != nullptr) {
+                    *out_indoor_back = seed_indoor_back;
+                }
+            }
         } else if (als_aux_.occl_latched) {
-            if (safe_boled_lux < 0.05f &&
-                (!primary_fresh || als_aux_.primary_last_lux < 0.5f) &&
+            ResetBoledIndoorFullLocked();
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            if ((!primary_fresh || als_aux_.primary_last_lux < 0.5f) &&
                 (!strm_fresh || ch_strm.last_lux < 0.5f)) {
                 unified = 0.0f;
             } else if (front_cal > 0.0f) {
@@ -3681,10 +6371,10 @@ public:
             if (out_occl != nullptr) {
                 *out_occl = true;
             }
-            if (!als_aux_.prox_near && !torch_suppressed) {
+            if (!effective_prox_occl && !torch_suppressed) {
                 bool assisted = false;
-                const float lifted = ComputeStrongBacklightAssist(unified, raw_back_lux, false,
-                                                                  kDualAlsBackAssistGain, &assisted);
+                const float lifted = ComputeDebouncedStrongBacklightAssistLocked(
+                    mono_now, unified, raw_back_lux, false, kDualAlsBackAssistGain, &assisted);
                 if (assisted) {
                     unified = lifted;
                     if (out_dual != nullptr) {
@@ -3694,17 +6384,28 @@ public:
                         *out_occl = false;
                     }
                 }
+            } else {
+                als_aux_.strong_backlight_latched = false;
+                als_aux_.strong_backlight_cand_mono_ns = 0LL;
             }
-        } else if (!torch_suppressed && (!front_stalled_zero || front_handover_ready)) {
+        } else if (!torch_suppressed && !front_stalled_zero) {
+            ResetBoledIndoorTimersLocked();
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
             bool assisted = false;
-            const float lifted = ComputeStrongBacklightAssist(unified, raw_back_lux, als_aux_.prox_near,
-                                                              kDualAlsBackAssistGain, &assisted);
+            const float lifted = ComputeDebouncedStrongBacklightAssistLocked(
+                mono_now, unified, raw_back_lux, effective_prox_occl, kDualAlsBackAssistGain, &assisted);
             if (assisted) {
                 unified = lifted;
                 if (out_dual != nullptr) {
                     *out_dual = true;
                 }
             }
+        } else {
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
         }
 
         unified = ApplyUserBrightnessOffsetLocked(mono_now, unified);
@@ -3737,26 +6438,63 @@ public:
             return false;
         }
 
-        const bool primary_real_fresh =
-            als_aux_.primary_has_sample &&
-            als_aux_.primary_last_mono_ns > 0LL &&
-            (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
-            (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs;
+        const bool primary_real_fresh = IsPrimaryAlsFreshLocked(mono_now, kAlsPrimaryFreshNs);
         const AlsAuxChannel &ch_strm_ref = als_aux_.channels[kAuxSlotLightStrm];
-        const bool strm_real_fresh =
-            ch_strm_ref.has_sample &&
-            ch_strm_ref.last_mono_ns > 0LL &&
-            (mono_now - ch_strm_ref.last_mono_ns) >= 0LL &&
-            (mono_now - ch_strm_ref.last_mono_ns) <= kAlsAuxFreshNs;
+        const bool strm_real_fresh = IsAuxChannelFreshLocked(ch_strm_ref, mono_now, kAlsAuxFreshNs);
         const bool real_hw_front = primary_real_fresh || strm_real_fresh;
+
+        const int64_t heartbeat_ns = ResolveAlsHeartbeatNs();
+        const bool allow_steady_hb = ShouldEmitSteadyAlsHeartbeatLocked(mono_now);
 
         float target_lux = 0.0f;
         const AlsAuxChannel *src_ch = nullptr;
         bool is_boost = false;
         bool is_occl = false;
         bool is_dual = false;
-        if (!PickFusedAuxLuxLocked(mono_now, &target_lux, &src_ch, &is_boost, &is_occl, &is_dual) || src_ch == nullptr) {
-            return false;
+        bool is_indoor_back = false;
+        if (!PickFusedAuxLuxLocked(mono_now, &target_lux, &src_ch, &is_boost, &is_occl, &is_dual, &is_indoor_back) ||
+            src_ch == nullptr) {
+            if (!HasAnyFreshAlsOpticalSampleLocked(mono_now)) {
+                als_aux_.smooth_pending = false;
+                als_aux_.fast_drop_since_mono_ns = 0LL;
+                als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+            } else if (als_aux_.fast_drop_noise_since_mono_ns > 0LL &&
+                       (mono_now < als_aux_.fast_drop_noise_since_mono_ns ||
+                        (mono_now - als_aux_.fast_drop_noise_since_mono_ns) >= kAlsFastDropResetHoldNs)) {
+                als_aux_.fast_drop_since_mono_ns = 0LL;
+                als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+            }
+            /* If hardware optical channels went quiet (>2.5s) in steady darkness while screen is ON
+             * with an active subscriber and real samples were already emitted in this session,
+             * keep feeding periodic steady-state ALS heartbeats so event-driven OHOS
+             * DisplayPowerBrightness darkenDebounceTime (3000ms) never starves. */
+            if (!allow_steady_hb || !als_aux_.has_emitted) {
+                return false;
+            }
+            int64_t quiet_elapsed = 0LL;
+            if (!SafeElapsedNs(mono_now, als_aux_.last_emit_mono_ns, &quiet_elapsed) ||
+                quiet_elapsed < heartbeat_ns) {
+                return false;
+            }
+            const float steady_lux = (IsFiniteFloat(als_aux_.smooth_lux) && als_aux_.smooth_lux >= 0.0f)
+                                         ? als_aux_.smooth_lux
+                                         : 0.0f;
+            struct dijun_sensor_event_wire hw_quiet {};
+            hw_quiet.sensor_id = DIJUN_OHOS_SENSOR_AMBIENT_LIGHT;
+            hw_quiet.version = 1;
+            hw_quiet.timestamp_ns = (hev_ts > 0) ? hev_ts : fallback_ts;
+            hw_quiet.option = als_rt->option;
+            hw_quiet.mode = als_rt->mode;
+            hw_quiet.values[0] = steady_lux;
+            hw_quiet.values[1] = als_aux_.last_cct_kelvin;
+            hw_quiet.values[2] = 2.0f;
+            hw_quiet.data_len = 3U * sizeof(float);
+            als_aux_.last_emitted_lux = steady_lux;
+            als_aux_.last_emit_mono_ns = mono_now;
+            als_aux_.aux_emit_count++;
+            LogSubHalSampleLocked(als_rt, hw_quiet);
+            *out = hw_quiet;
+            return true;
         }
 
         als_aux_.target_lux = target_lux;
@@ -3765,21 +6503,55 @@ public:
             als_aux_.last_hev_ts_ns = hev_ts;
         }
 
+        int64_t en_elapsed = 0LL;
         const bool in_warmup_window =
-            (als_aux_.enable_mono_ns > 0LL) &&
-            ((mono_now - als_aux_.enable_mono_ns) >= 0LL) &&
-            ((mono_now - als_aux_.enable_mono_ns) < kAlsWarmupZeroIgnoreNs);
+            SafeElapsedNs(mono_now, als_aux_.enable_mono_ns, &en_elapsed) &&
+            (en_elapsed < kAlsWarmupZeroIgnoreNs);
         const bool warmup_zero_flush = in_warmup_window && real_hw_front && (target_lux < 0.01f);
         if (warmup_zero_flush && als_aux_.has_emitted) {
             /* Ignore initial 0.0000 flush sentinel right after ENABLE(5) so it neither poisons
              * stale_bootstrap nor drags brightness to zero before real optical readings arrive. */
             return false;
         }
+        /* R4P8-S1: On fresh screen-on before any first frame has been emitted, defer an initial
+         * 0.0000 LightStrm frame up to 350ms while rear BackLight has not delivered its first sample
+         * (covers SB386..SB389 where LightStrm=0 arrived at +159ms and BackLight=15.7 at +217ms). */
+        int64_t ff_zero_elapsed = 0LL;
+        const bool in_first_frame_zero_defer =
+            !als_aux_.has_emitted &&
+            !is_occl && !is_boost && !is_dual && !is_indoor_back &&
+            (target_lux < 0.01f) &&
+            SafeElapsedNs(mono_now, als_aux_.enable_mono_ns, &ff_zero_elapsed) &&
+            (ff_zero_elapsed < kAlsFirstFrameZeroDeferNs) &&
+            !HasFreshBackSampleLocked(mono_now) &&
+            !IsTorchSuppressedLocked(mono_now);
+        if (in_first_frame_zero_defer) {
+            return false;
+        }
         const bool real_hw_override_src =
             (real_hw_front && !warmup_zero_flush) ||
             is_occl ||
-            ((is_boost || is_dual || (src_ch == &als_aux_.channels[kAuxSlotLightBoled])) &&
+            ((is_boost || is_dual || is_indoor_back || (src_ch == &als_aux_.channels[kAuxSlotLightBoled])) &&
              (!in_warmup_window || target_lux >= 0.01f));
+
+        const bool is_active_indoor_pair_switch =
+            (als_aux_.last_picked_src_ch != nullptr) &&
+            (src_ch != als_aux_.last_picked_src_ch) &&
+            (als_aux_.smooth_lux >= 1.0f) &&
+            ((als_aux_.last_picked_src_ch == &als_aux_.channels[kAuxSlotLightBoled] &&
+              src_ch == &als_aux_.channels[kAuxSlotBackLight]) ||
+             (als_aux_.last_picked_src_ch == &als_aux_.channels[kAuxSlotBackLight] &&
+              src_ch == &als_aux_.channels[kAuxSlotLightBoled]));
+        if (is_active_indoor_pair_switch) {
+            als_aux_.last_src_change_mono_ns = mono_now;
+        }
+        als_aux_.last_picked_src_ch = src_ch;
+        const bool in_indoor_src_switch_ramp =
+            !is_boost && !is_occl && !is_dual &&
+            (target_lux < kDualAlsBackBrightLux) &&
+            (als_aux_.last_src_change_mono_ns > 0LL) &&
+            (mono_now >= als_aux_.last_src_change_mono_ns) &&
+            ((mono_now - als_aux_.last_src_change_mono_ns) < kAlsSrcSwitchSmoothWindowNs);
 
         bool bootstrap_zero_delay_override = false;
         if (real_hw_override_src && als_aux_.bootstrap_awaiting_real_hw) {
@@ -3797,15 +6569,24 @@ public:
             als_aux_.smooth_lux = target_lux;
             als_aux_.last_smooth_mono_ns = mono_now;
             als_aux_.smooth_pending = false;
+            als_aux_.fast_drop_since_mono_ns = 0LL;
+            als_aux_.fast_drop_noise_since_mono_ns = 0LL;
         } else {
+            /* P1-4: expire stale fast-drop noise hold (or clock rollback) before deadband & drop_matches. */
+            if (als_aux_.fast_drop_noise_since_mono_ns > 0LL &&
+                (mono_now < als_aux_.fast_drop_noise_since_mono_ns ||
+                 (mono_now - als_aux_.fast_drop_noise_since_mono_ns) >= kAlsFastDropResetHoldNs)) {
+                als_aux_.fast_drop_since_mono_ns = 0LL;
+                als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+            }
             const int64_t elapsed_smooth =
                 (als_aux_.last_smooth_mono_ns > 0LL) ? (mono_now - als_aux_.last_smooth_mono_ns) : kAlsAuxMinEmitNs;
             if (!was_pending || elapsed_smooth >= 20000000LL) {
                 float dt_ms = was_pending ? (static_cast<float>(elapsed_smooth) / 1000000.0f) : 40.0f;
                 if (dt_ms < 20.0f) {
                     dt_ms = 20.0f;
-                } else if (dt_ms > 200.0f) {
-                    dt_ms = 200.0f;
+                } else if (dt_ms > 300.0f) {
+                    dt_ms = 300.0f;
                 }
                 const float l_cur = InlineLogf(1.0f + als_aux_.smooth_lux);
                 const float l_tgt = InlineLogf(1.0f + target_lux);
@@ -3813,10 +6594,51 @@ public:
                 if (AbsDiff(l_tgt, l_cur) <= 0.025f) {
                     als_aux_.smooth_lux = target_lux;
                     als_aux_.smooth_pending = false;
+                    if (als_aux_.fast_drop_since_mono_ns > 0LL &&
+                        mono_now > 0LL && target_lux > 0.15f) {
+                        if (als_aux_.fast_drop_noise_since_mono_ns <= 0LL) {
+                            als_aux_.fast_drop_noise_since_mono_ns = mono_now;
+                        }
+                    } else {
+                        als_aux_.fast_drop_since_mono_ns = 0LL;
+                        als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+                    }
                 } else {
+                    bool fast_drop_confirmed = false;
+                    const float drop_ln = (diff_ln < 0.0f) ? -diff_ln : 0.0f;
+                    const bool drop_matches =
+                        (diff_ln < 0.0f) &&
+                        (drop_ln >= kAlsFastDropEnterLogDiff ||
+                         (als_aux_.fast_drop_since_mono_ns > 0LL && drop_ln >= kAlsFastDropKeepLogDiff));
+                    if (drop_matches) {
+                        als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+                        if (als_aux_.fast_drop_since_mono_ns <= 0LL ||
+                            mono_now < als_aux_.fast_drop_since_mono_ns) {
+                            als_aux_.fast_drop_since_mono_ns = mono_now;
+                        }
+                        fast_drop_confirmed =
+                            (mono_now - als_aux_.fast_drop_since_mono_ns) >= kAlsFastDropConfirmNs;
+                    } else if (als_aux_.fast_drop_since_mono_ns > 0LL &&
+                               diff_ln <= kAlsFastDropResetUpLogDiff && mono_now > 0LL) {
+                        if (als_aux_.fast_drop_noise_since_mono_ns <= 0LL) {
+                            als_aux_.fast_drop_noise_since_mono_ns = mono_now;
+                        }
+                        if (diff_ln < 0.0f && mono_now >= als_aux_.fast_drop_since_mono_ns) {
+                            fast_drop_confirmed =
+                                (mono_now - als_aux_.fast_drop_since_mono_ns) >= kAlsFastDropConfirmNs;
+                        }
+                    } else {
+                        als_aux_.fast_drop_since_mono_ns = 0LL;
+                        als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+                    }
                     float tau_ms = (diff_ln >= 0.0f)
                                        ? kAlsSmoothTauUpMs
-                                       : (is_occl ? kAlsSmoothTauOcclMs : kAlsSmoothTauDownMs);
+                                       : (is_occl ? kAlsSmoothTauOcclMs
+                                                  : (fast_drop_confirmed ? kAlsSmoothTauFastDownMs
+                                                                         : kAlsSmoothTauDownMs));
+                    if (in_indoor_src_switch_ramp && !fast_drop_confirmed && tau_ms < kAlsSmoothTauSrcSwitchMs) {
+                        tau_ms = kAlsSmoothTauSrcSwitchMs;
+                    }
                     float alpha = 1.0f - InlineExpf(-dt_ms / tau_ms);
                     if (alpha < 0.05f) {
                         alpha = 0.05f;
@@ -3824,8 +6646,17 @@ public:
                         alpha = 0.95f;
                     }
                     float step_ln = alpha * diff_ln;
-                    const float max_step_up = kAlsMaxLogStepPer50Ms * (dt_ms / 50.0f);
-                    const float max_step_dn = (is_occl ? kAlsMaxLogStepPer50Ms : kAlsMaxDownLogStepPer50Ms) * (dt_ms / 50.0f);
+                    float max_step_up = kAlsMaxLogStepPer50Ms * (dt_ms / 50.0f);
+                    const float max_step_dn_base =
+                        is_occl ? kAlsMaxLogStepPer50Ms
+                                : (fast_drop_confirmed ? kAlsMaxFastDownLogStepPer50Ms
+                                                       : kAlsMaxDownLogStepPer50Ms);
+                    float max_step_dn = max_step_dn_base * (dt_ms / 50.0f);
+                    if (in_indoor_src_switch_ramp && !fast_drop_confirmed) {
+                        const float sw_cap = kAlsMaxSrcSwitchLogStepPer50Ms * (dt_ms / 50.0f);
+                        if (max_step_up > sw_cap) max_step_up = sw_cap;
+                        if (max_step_dn > sw_cap) max_step_dn = sw_cap;
+                    }
                     if (step_ln > max_step_up) {
                         step_ln = max_step_up;
                     } else if (step_ln < -max_step_dn) {
@@ -3836,9 +6667,14 @@ public:
                     if (next_lux < 0.0f) {
                         next_lux = 0.0f;
                     }
-                    if (AbsDiff(l_tgt, l_next) <= 0.025f || (target_lux <= 0.05f && next_lux <= 0.15f)) {
+                    const bool settled_dark = (target_lux <= 0.05f && next_lux <= 0.15f);
+                    if (AbsDiff(l_tgt, l_next) <= 0.025f || settled_dark) {
                         als_aux_.smooth_lux = target_lux;
                         als_aux_.smooth_pending = false;
+                        if (settled_dark || als_aux_.fast_drop_noise_since_mono_ns <= 0LL) {
+                            als_aux_.fast_drop_since_mono_ns = 0LL;
+                            als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+                        }
                     } else {
                         als_aux_.smooth_lux = next_lux;
                         als_aux_.smooth_pending = true;
@@ -3856,7 +6692,12 @@ public:
         if (min_emit > kAlsAuxMaxEmitNs) {
             min_emit = kAlsAuxMaxEmitNs;
         }
-        const int64_t elapsed = (als_aux_.has_emitted) ? (mono_now - als_aux_.last_emit_mono_ns) : kAlsHeartbeatNs;
+        int64_t elapsed = heartbeat_ns;
+        if (als_aux_.has_emitted) {
+            if (!SafeElapsedNs(mono_now, als_aux_.last_emit_mono_ns, &elapsed)) {
+                elapsed = (als_aux_.last_emit_mono_ns <= 0LL) ? heartbeat_ns : 0LL;
+            }
+        }
         const float rel_thresh = (als_aux_.last_emitted_lux * 0.04f > 0.15f)
                                      ? (als_aux_.last_emitted_lux * 0.04f)
                                      : 0.15f;
@@ -3874,9 +6715,13 @@ public:
         const bool due_change =
             bootstrap_zero_delay_override ||
             (sig_change && ((elapsed >= min_emit) || first_nonzero_override));
-        /* Only emit unchanged heartbeat during initial 2-frame UpdateMultipleLuxBuffer warmup;
-         * in steady state, never spam unchanged lux every 500ms (fixes 1.5s manual slider snap-back). */
-        const bool due_heartbeat = (als_aux_.aux_emit_count < 2U) && (elapsed >= kAlsHeartbeatNs);
+        /* R3.5.6: Keep controlled steady-state ALS heartbeats (500ms) alive whenever screen is ON
+         * with an active subscriber and real samples have been emitted, so event-driven OHOS
+         * DisplayPowerBrightness darkenDebounceTime (3000ms) smoothly converges in darkness,
+         * while guaranteeing ZERO extra wakeups when screen is OFF or no subscriber exists. */
+        const bool due_heartbeat =
+            ((als_aux_.aux_emit_count < 2U) || allow_steady_hb) &&
+            (elapsed >= heartbeat_ns);
         if (als_aux_.has_emitted && !due_change && !due_heartbeat) {
             return false;
         }
@@ -3896,7 +6741,7 @@ public:
         als_aux_.front_emitted_in_session = true;
         als_aux_.last_emitted_lux = emit_lux;
         als_aux_.last_emit_mono_ns = mono_now;
-        if (real_hw_override_src) {
+        if (real_hw_override_src && (!due_heartbeat || due_change)) {
             als_aux_.persistent_front_valid = true;
             als_aux_.persistent_front_lux = emit_lux;
             als_aux_.persistent_front_cct = als_aux_.last_cct_kelvin;
@@ -3930,7 +6775,14 @@ public:
             BridgeDiagLog("als-strong-backlight=%d src=%s front_occl=%d back=%.2f fused=%.2f",
                           is_dual ? 1 : 0, src_ch->label,
                           als_aux_.occl_latched ? 1 : 0,
-                          als_aux_.channels[kAuxSlotBackLight].last_lux, emit_lux);
+                          ReadFreshRawBackLuxLocked(mono_now), emit_lux);
+        }
+        if (is_indoor_back != als_aux_.indoor_back_fallback_active) {
+            als_aux_.indoor_back_fallback_active = is_indoor_back;
+            BridgeDiagLog("als-indoor-back=%d src=%s front_occl=%d back=%.2f fused=%.2f",
+                          is_indoor_back ? 1 : 0, src_ch->label,
+                          als_aux_.occl_latched ? 1 : 0,
+                          ReadFreshRawBackLuxLocked(mono_now), emit_lux);
         }
         LogSubHalSampleLocked(als_rt, w);
         *out = w;
@@ -3955,11 +6807,45 @@ public:
             return CompressHighLux(safe_front);
         }
         float raw_back = ReadFreshRawBackLuxLocked(mono_now);
-        if (raw_back <= 0.0f && als_aux_.has_back_lux && als_aux_.last_back_lux > 0.0f) {
+        if (raw_back <= 0.0f && !HasFreshBackSampleLocked(mono_now) &&
+            als_aux_.has_back_lux && als_aux_.last_back_lux > 0.0f &&
+            als_aux_.last_back_mono_ns > 0LL &&
+            (mono_now - als_aux_.last_back_mono_ns) >= 0LL &&
+            (mono_now - als_aux_.last_back_mono_ns) <= kDualAlsBackMaxHoldNs) {
             raw_back = als_aux_.last_back_lux;
         }
-        const float eff_back = ComputeStrongBacklightAssist(safe_front, raw_back, als_aux_.prox_near,
-                                                            kDualAlsColorAssistGain, nullptr);
+        const AlsAuxChannel &ch_boled = als_aux_.channels[kAuxSlotLightBoled];
+        const AlsAuxChannel &ch_strm = als_aux_.channels[kAuxSlotLightStrm];
+        const bool boled_fresh = IsAuxChannelFreshLocked(ch_boled, mono_now, kAlsAuxFreshNs);
+        const bool prim_fresh = IsPrimaryAlsFreshLocked(mono_now, kAlsPrimaryFreshNs);
+        const bool strm_fresh = IsAuxChannelFreshLocked(ch_strm, mono_now, kAlsAuxFreshNs);
+        const bool live_front = prim_fresh || strm_fresh;
+        float live_front_cal = 0.0f;
+        if (prim_fresh && IsFiniteFloat(als_aux_.primary_last_lux) && als_aux_.primary_last_lux > 0.0f) {
+            live_front_cal = CalibrateFrontUnderDisplayLux(als_aux_.primary_last_lux);
+        }
+        if (strm_fresh && IsFiniteFloat(ch_strm.last_lux) && ch_strm.last_lux > 0.0f) {
+            const float sc = CalibrateFrontUnderDisplayLux(ch_strm.last_lux);
+            if (sc > live_front_cal) {
+                live_front_cal = sc;
+            }
+        }
+        const bool effective_prox = IsEffectiveProxOccludedLocked(
+            live_front, live_front_cal, boled_fresh, boled_fresh ? ch_boled.last_lux : 0.0f, false);
+        if (als_aux_.occl_latched && safe_front <= kOcclLowLightMaxFrontLux &&
+            raw_back < kDualAlsBackBrightLux) {
+            return 0.0f;
+        }
+        if (als_aux_.fallback_enabled &&
+            (als_aux_.has_emitted ||
+             als_aux_.strong_backlight_cand_mono_ns > 0LL ||
+             als_aux_.back_handover_cand_mono_ns > 0LL) &&
+            !als_aux_.strong_backlight_latched) {
+            return CompressHighLux(safe_front);
+        }
+        const float eff_back = ComputeStrongBacklightAssist(
+            safe_front, raw_back, effective_prox, kDualAlsColorAssistGain, nullptr,
+            als_aux_.strong_backlight_latched);
         return CompressHighLux(eff_back);
     }
 
@@ -4022,14 +6908,20 @@ public:
         if (!CanEmitColorLocked(mono_now)) {
             return false;
         }
+        /* Fail-Closed production rule: never synthesize fake kAlsDefaultColdStartLux (18.0 lux)
+         * in standalone COLOR(14) frames before a real front hardware ALS sample exists. */
+        if (cfg_.requested_backend != 1 && !als_aux_.has_emitted && !als_aux_.persistent_front_valid) {
+            return false;
+        }
         const float front_lux = als_aux_.has_emitted
                                     ? als_aux_.last_emitted_lux
                                     : (als_aux_.persistent_front_valid ? als_aux_.persistent_front_lux
                                                                        : kAlsDefaultColdStartLux);
         const float back_lux = ResolveBackLuxForColorLocked(mono_now, front_lux);
+        const int64_t heartbeat_ns = ResolveAlsHeartbeatNs();
         const int64_t elapsed = (als_aux_.last_color_emit_mono_ns > 0LL)
                                     ? (mono_now - als_aux_.last_color_emit_mono_ns)
-                                    : kAlsHeartbeatNs;
+                                    : heartbeat_ns;
         const float rel_th = (als_aux_.last_color_back_lux > 0.0f && als_aux_.last_color_back_lux * 0.05f > 0.2f)
                                  ? (als_aux_.last_color_back_lux * 0.05f)
                                  : 0.2f;
@@ -4040,7 +6932,11 @@ public:
             (als_aux_.last_color_emit_mono_ns <= 0LL) ||
             als_aux_.color_deferred_until_front ||
             als_aux_.color_force_override;
+        const bool steady_color_hb =
+            ShouldEmitSteadyAlsHeartbeatLocked(mono_now) &&
+            (elapsed >= heartbeat_ns);
         const bool changed = first_emit ||
+                             steady_color_hb ||
                              (als_aux_.last_color_front_lux < 0.0f) ||
                              (AbsDiff(front_lux, als_aux_.last_color_front_lux) >= front_th) ||
                              (AbsDiff(back_lux, als_aux_.last_color_back_lux) >= rel_th);
@@ -4082,9 +6978,7 @@ public:
 
         const AlsAuxChannel &ch_boled = als_aux_.channels[kAuxSlotLightBoled];
         const AlsAuxChannel &ch_strm = als_aux_.channels[kAuxSlotLightStrm];
-        const bool boled_fresh = ch_boled.has_sample &&
-                                 (mono_now - ch_boled.last_mono_ns) >= 0LL &&
-                                 (mono_now - ch_boled.last_mono_ns) <= kAlsAuxFreshNs;
+        const bool boled_fresh = IsAuxChannelFreshLocked(ch_boled, mono_now, kAlsAuxFreshNs);
         if (!boled_fresh) {
             return false;
         }
@@ -4094,12 +6988,8 @@ public:
         const float safe_boled_lux = ComputeOledCompensatedBoledLux(boled_raw, bri_norm);
         const float raw_back_lux = ReadFreshRawBackLuxLocked(mono_now);
 
-        const bool strm_fresh = ch_strm.has_sample &&
-                                (mono_now - ch_strm.last_mono_ns) >= 0LL &&
-                                (mono_now - ch_strm.last_mono_ns) <= kAlsAuxFreshNs;
-        const bool prim_fresh = als_aux_.primary_has_sample &&
-                                (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
-                                (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs;
+        const bool strm_fresh = IsAuxChannelFreshLocked(ch_strm, mono_now, kAlsAuxFreshNs);
+        const bool prim_fresh = IsPrimaryAlsFreshLocked(mono_now, kAlsPrimaryFreshNs);
         float front_lux = safe_boled_lux;
         if (strm_fresh) {
             front_lux = ch_strm.last_lux;
@@ -4110,16 +7000,21 @@ public:
             als_aux_.prox_had_clear = true;
         }
 
-        /* Never infer ear proximity solely from front ALS dropping to 0 (e.g. room lights turned off)!
-         * Optical backup only triggers before HW PROX fires AND requires rear SIP2326 >= 3.0 lux asymmetry. */
+        /* Never infer ear proximity solely from front ALS dropping to 0 (e.g. room lights turned off)
+         * or from indoor LightBoled falling below the conservative full-white OLED ceiling!
+         * Optical backup only triggers before HW PROX fires, requires raw LightBoled near-dark,
+         * and requires rear SIP2326 >= 3.0 lux asymmetry. */
         bool want_opt_near = als_aux_.opt_prox_near;
-        const bool front_dark = (safe_boled_lux < 0.10f) && (front_lux < 0.80f);
+        const bool front_dark = (safe_boled_lux < 0.10f) &&
+                                (boled_raw < kOptProxBoledDarkMaxRaw) &&
+                                (front_lux < 0.80f);
         if (!want_opt_near) {
             if (front_dark && raw_back_lux >= 3.0f) {
                 want_opt_near = true;
             }
         } else {
-            if (safe_boled_lux >= 0.80f || front_lux >= 1.50f || raw_back_lux < 1.5f) {
+            if (safe_boled_lux >= 0.80f || boled_raw >= kOptProxBoledClearMinRaw ||
+                front_lux >= 1.50f || raw_back_lux < 1.5f) {
                 want_opt_near = false;
             }
         }
@@ -4163,7 +7058,8 @@ public:
                 (als_aux_.primary_last_lux >= 0.01f) &&
                 ((mono_now - als_aux_.primary_last_nonzero_mono_ns) >= kAlsPrimaryCrossfadeNs) &&
                 ((mono_now - als_aux_.primary_last_nonzero_mono_ns) <= (kAlsPrimaryFreshNs + 150000000LL));
-            if (als_aux_.fallback_enabled && (als_aux_.smooth_pending || primary_fading)) {
+            if (als_aux_.fallback_enabled &&
+                (als_aux_.smooth_pending || primary_fading || HasPendingAlsDebounceLocked(mono_now))) {
                 emit = MaybeBuildAuxFusedAlsLocked(0LL, fallback_ts, mono_now, &w);
                 if (emit) {
                     emit_color = MaybeBuildCompanionColorLocked(0LL, fallback_ts, mono_now, &cw);
@@ -4181,34 +7077,231 @@ public:
         }
     }
 
+    void ResetAlsSessionEpochLocked(bool want_en, bool keep_aux_for_color,
+                                    bool preserve_steady_emit, int64_t mono_now) noexcept
+    {
+        als_aux_.enable_gen++;
+        als_aux_.primary_has_sample = false;
+        als_aux_.primary_sample_state = AlsSampleState::kUnseen;
+        als_aux_.primary_sample_gen = als_aux_.enable_gen;
+        als_aux_.primary_last_mono_ns = 0LL;
+        als_aux_.primary_last_lux = 0.0f;
+        als_aux_.primary_last_nonzero_mono_ns = 0LL;
+        als_aux_.primary_last_event_ts_ns = 0LL;
+        als_aux_.front_calib_last_nonzero_mono_ns = 0LL;
+        als_aux_.front_calib_zero_since_mono_ns = 0LL;
+        als_aux_.front_handover_logged = false;
+        als_aux_.enable_mono_ns = want_en ? mono_now : 0LL;
+        als_aux_.aux_activate_mono_ns = want_en ? mono_now : 0LL;
+        als_aux_.boled_baseline_lux = 0.0f;
+        als_aux_.boled_baseline_bri_norm = -1.0f;
+        als_aux_.front_cal_baseline_lux = 0.0f;
+        als_aux_.back_cal_baseline_lux = 0.0f;
+        als_aux_.backlight_peak_norm = 0.0f;
+        als_aux_.backlight_peak_mono_ns = 0LL;
+        als_aux_.backlight_prev_norm = -1.0f;
+        als_aux_.backlight_anchor_mono_ns = 0LL;
+        als_aux_.backlight_drop_mono_ns = 0LL;
+        als_aux_.backlight_rise_mono_ns = 0LL;
+        als_aux_.occl_enter_cand_mono_ns = 0LL;
+        als_aux_.occl_exit_cand_mono_ns = 0LL;
+        als_aux_.occl_entered_by_prox = false;
+        als_aux_.occl_entered_by_low_light = false;
+        als_aux_.occl_enter_front_lux = 0.0f;
+        als_aux_.occl_enter_boled_raw = 0.0f;
+        als_aux_.occl_enter_back_lux = 0.0f;
+        als_aux_.boled_boost_latched = false;
+        als_aux_.boled_cross_confirmed_latched = false;
+        als_aux_.boled_boost_cand_mono_ns = 0LL;
+        als_aux_.boled_indoor_latched = false;
+        als_aux_.boled_indoor_cand_mono_ns = 0LL;
+        als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+        als_aux_.boled_indoor_ema_mono_ns = 0LL;
+        als_aux_.boled_indoor_ema_lux = 0.0f;
+        als_aux_.indoor_src_initialized = false;
+        als_aux_.indoor_src_is_back = false;
+        als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+        als_aux_.indoor_src_last_switch_mono_ns = 0LL;
+        als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+        als_aux_.indoor_src_last_front_lux = 0.0f;
+        als_aux_.indoor_src_last_back_lux = 0.0f;
+        als_aux_.indoor_back_fallback_active = false;
+        als_aux_.last_src_change_mono_ns = 0LL;
+        als_aux_.last_picked_src_ch = nullptr;
+        for (size_t bi = 0U; bi < kBoledHistCap; ++bi) {
+            als_aux_.boled_hist_raw[bi] = 0.0f;
+            als_aux_.boled_hist_mono_ns[bi] = 0LL;
+        }
+        als_aux_.boled_hist_count = 0U;
+        als_aux_.boled_hist_head = 0U;
+        als_aux_.boled_last_recorded_mono_ns = 0LL;
+        als_aux_.boled_last_recorded_raw = -1.0f;
+        als_aux_.boled_4ch_valid = false;
+        als_aux_.boled_4ch_lux = 0.0f;
+        als_aux_.back_handover_latched = false;
+        als_aux_.back_handover_cand_mono_ns = 0LL;
+        als_aux_.strong_backlight_latched = false;
+        als_aux_.strong_backlight_cand_mono_ns = 0LL;
+        als_aux_.fast_drop_since_mono_ns = 0LL;
+        als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+        als_aux_.smooth_pending = false;
+        als_aux_.last_src_ch = nullptr;
+        if (!preserve_steady_emit) {
+            /* Do NOT clobber als_aux_.prox_near OR persistent_front_lux when ALS toggles! */
+            als_aux_.has_emitted = false;
+            als_aux_.front_emitted_in_session = false;
+            als_aux_.last_emitted_lux = 0.0f;
+            als_aux_.last_emit_mono_ns = 0LL;
+            als_aux_.smooth_lux = 0.0f;
+            als_aux_.target_lux = 0.0f;
+            als_aux_.last_smooth_mono_ns = 0LL;
+            als_aux_.last_hev_ts_ns = 0LL;
+            als_aux_.aux_emit_count = 0ULL;
+            als_aux_.sim_aux_exhausted = false;
+            als_aux_.sim_steady_hb_armed = false;
+            als_aux_.aux_fused_logged = false;
+            als_aux_.front_boost_active = false;
+            als_aux_.front_occluded_active = false;
+            als_aux_.dual_als_active = false;
+            als_aux_.occl_latched = false;
+        }
+        if (!keep_aux_for_color) {
+            als_aux_.has_back_lux = false;
+            als_aux_.last_back_lux = 0.0f;
+            als_aux_.last_back_mono_ns = 0LL;
+            for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
+                als_aux_.channels[i].has_sample = false;
+                als_aux_.channels[i].sample_state = AlsSampleState::kUnseen;
+                als_aux_.channels[i].sample_gen = als_aux_.enable_gen;
+                als_aux_.channels[i].last_lux = 0.0f;
+                als_aux_.channels[i].last_mono_ns = 0LL;
+                als_aux_.channels[i].last_event_ts_ns = 0LL;
+                als_aux_.channels[i].nonzero_logged = false;
+            }
+        }
+    }
+
+    void SyncAlsScreenPowerTransitionLocked(bool screen_on, int64_t mono_now) noexcept
+    {
+        if (!als_aux_.last_screen_on_known) {
+            als_aux_.last_screen_on_known = true;
+            als_aux_.last_screen_on = screen_on;
+            if (!screen_on && mono_now > 0LL) {
+                als_aux_.last_screen_off_mono_ns = mono_now;
+            }
+            return;
+        }
+        if (screen_on == als_aux_.last_screen_on) {
+            return;
+        }
+        als_aux_.last_screen_on = screen_on;
+        if (!screen_on) {
+            if (mono_now > 0LL) {
+                als_aux_.last_screen_off_mono_ns = mono_now;
+            }
+            als_aux_.smooth_pending = false;
+            als_aux_.occl_enter_cand_mono_ns = 0LL;
+            als_aux_.occl_exit_cand_mono_ns = 0LL;
+            als_aux_.boled_boost_cand_mono_ns = 0LL;
+            als_aux_.boled_indoor_cand_mono_ns = 0LL;
+            als_aux_.boled_indoor_exit_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_switch_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.back_handover_cand_mono_ns = 0LL;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            als_aux_.fast_drop_since_mono_ns = 0LL;
+            als_aux_.fast_drop_noise_since_mono_ns = 0LL;
+        } else {
+            if (mono_now > 0LL) {
+                als_aux_.last_screen_on_mono_ns = mono_now;
+            }
+            const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
+            const bool als_en = (als_rt != nullptr && als_rt->enabled);
+            if (als_en) {
+                ResetAlsSessionEpochLocked(true, false, true, mono_now);
+            }
+        }
+    }
+
+    static bool ParseScreenStateBuf(const char *buf) noexcept
+    {
+        if (buf == nullptr) {
+            return true;
+        }
+        if (std::strncmp(buf, "disabled", 8U) == 0 ||
+            std::strncmp(buf, "Off", 3U) == 0 ||
+            std::strncmp(buf, "off", 3U) == 0 ||
+            std::strncmp(buf, "Suspend", 7U) == 0 ||
+            std::strncmp(buf, "Standby", 7U) == 0 ||
+            buf[0] == '0') {
+            return false;
+        }
+        return true;
+    }
+
     bool IsScreenOnCachedLocked(int64_t mono_now) noexcept
     {
+        int64_t cache_el = 0LL;
         if (backtap_.screen_cache_mono_ns > 0LL &&
-            (mono_now - backtap_.screen_cache_mono_ns) < kScreenCacheTtlNs) {
+            SafeElapsedNs(mono_now, backtap_.screen_cache_mono_ns, &cache_el) &&
+            cache_el < kScreenCacheTtlNs) {
+            SyncAlsScreenPowerTransitionLocked(backtap_.cached_screen_on, mono_now);
             return backtap_.cached_screen_on;
         }
         backtap_.screen_cache_mono_ns = mono_now;
-        const char *spath = ::getenv("DIJUN_SCREEN_STATE_PATH");
-        if (spath == nullptr || spath[0] == '\0') {
-            spath = kDefaultScreenStatePath;
-        }
+        const char *env_primary = ::getenv("DIJUN_SCREEN_STATE_PATH");
+        const bool has_env_primary = (env_primary != nullptr && env_primary[0] != '\0');
+        const char *spath = has_env_primary ? env_primary : kDefaultScreenStatePath;
+        const char *env_dpms = ::getenv("DIJUN_SCREEN_DPMS_PATH");
+        const char *dpath = (env_dpms != nullptr && env_dpms[0] != '\0')
+                                ? env_dpms
+                                : (!has_env_primary ? kDefaultScreenDpmsPath : nullptr);
+        bool used_dpms = false;
         int fd = ::open(spath, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
-            backtap_.cached_screen_on = true;
-            return true;
+            if (dpath != nullptr) {
+                fd = ::open(dpath, O_RDONLY | O_CLOEXEC);
+                used_dpms = (fd >= 0);
+            }
+            if (fd < 0) {
+                if (!has_env_primary) {
+                    BridgeWarnLog(60000U, "screen-state-unreadable primary=%s dpms=%s fallback=on",
+                                  spath, dpath ? dpath : "none");
+                }
+                backtap_.cached_screen_on = true;
+                screen_on_hint_.store(true, std::memory_order_release);
+                SyncAlsScreenPowerTransitionLocked(true, mono_now);
+                return true;
+            }
         }
         char buf[32] {};
         ssize_t n = ::read(fd, buf, sizeof(buf) - 1U);
         ::close(fd);
         if (n <= 0) {
+            SyncAlsScreenPowerTransitionLocked(backtap_.cached_screen_on, mono_now);
             return backtap_.cached_screen_on;
         }
         buf[n] = '\0';
-        if (std::strncmp(buf, "disabled", 8U) == 0 || buf[0] == '0') {
-            backtap_.cached_screen_on = false;
-        } else {
-            backtap_.cached_screen_on = true;
+        bool screen_on = ParseScreenStateBuf(buf);
+        if (screen_on && !used_dpms && dpath != nullptr) {
+            /* During DOZE_SUSPEND (CRTC_ACTIVE=0 with CRTC_ID attached), DRM connector 'enabled'
+             * can remain "enabled" while 'dpms' reports "Off"/"Suspend"/"Standby". */
+            int dfd = ::open(dpath, O_RDONLY | O_CLOEXEC);
+            if (dfd >= 0) {
+                char dbuf[32] {};
+                ssize_t dn = ::read(dfd, dbuf, sizeof(dbuf) - 1U);
+                ::close(dfd);
+                if (dn > 0) {
+                    dbuf[dn] = '\0';
+                    if (!ParseScreenStateBuf(dbuf)) {
+                        screen_on = false;
+                    }
+                }
+            }
         }
+        backtap_.cached_screen_on = screen_on;
+        screen_on_hint_.store(screen_on, std::memory_order_release);
+        SyncAlsScreenPowerTransitionLocked(backtap_.cached_screen_on, mono_now);
         return backtap_.cached_screen_on;
     }
 
@@ -4505,13 +7598,15 @@ public:
 
             RuntimeSensor *acc = FindSensorLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER);
             if (acc != nullptr && acc->has_subhal && acc->subhal_handle >= 0) {
+                const bool ext_active = (acc->enabled && !acc->screen_off_suspended);
                 if (want_active && (!backtap_.internal_accel_active || !backtap_.internal_accel_batched)) {
                     const bool was_active = backtap_.internal_accel_active;
+                    const bool was_needed = IsHandleStillNeededLocked(acc->subhal_handle);
                     backtap_.internal_accel_active = true;
                     backtap_.internal_accel_batched = true;
                     acc_handle = acc->subhal_handle;
                     int64_t min_d = (acc->meta.min_delay_ns > 0) ? acc->meta.min_delay_ns : 2500000LL;
-                    int64_t fast_ns = (acc->enabled && acc->sampling_ns > 0 && acc->sampling_ns < kBackTapAccelDelayNs)
+                    int64_t fast_ns = (ext_active && acc->sampling_ns > 0 && acc->sampling_ns < kBackTapAccelDelayNs)
                                           ? acc->sampling_ns
                                           : kBackTapAccelDelayNs;
                     if (fast_ns < min_d) {
@@ -4520,12 +7615,12 @@ public:
                     acc_batch_ns = fast_ns;
                     /* Use 40ms hardware FIFO batching for BackTap keepalive unless an active
                      * external client explicitly requested tighter reporting latency. */
-                    acc_report_ns = (acc->enabled && acc->report_ns >= 0LL &&
+                    acc_report_ns = (ext_active && acc->report_ns >= 0LL &&
                                      acc->report_ns < kBackTapFifoReportLatencyNs)
                                         ? acc->report_ns
                                         : kBackTapFifoReportLatencyNs;
                     need_acc_batch = true;
-                    if (!was_active && !acc->enabled) {
+                    if (!was_active && !was_needed) {
                         need_acc_activate = true;
                         acc_activate_val = true;
                     }
@@ -4533,10 +7628,10 @@ public:
                     backtap_.internal_accel_active = false;
                     backtap_.internal_accel_batched = false;
                     acc_handle = acc->subhal_handle;
-                    if (!acc->enabled && !IsHandleStillNeededLocked(acc->subhal_handle)) {
+                    if (!IsHandleStillNeededLocked(acc->subhal_handle)) {
                         need_acc_activate = true;
                         acc_activate_val = false;
-                    } else if (acc->enabled) {
+                    } else if (ext_active) {
                         acc_batch_ns = acc->sampling_ns > 0 ? acc->sampling_ns : 20000000LL;
                         acc_report_ns = acc->report_ns;
                         need_acc_batch = true;
@@ -4548,25 +7643,27 @@ public:
              * strict 0.85 rad/s pre-150ms/post-80ms motion freeze gate is NEVER blind on desktop! */
             RuntimeSensor *gyr = FindSensorLocked(DIJUN_OHOS_SENSOR_GYROSCOPE);
             if (gyr != nullptr && gyr->has_subhal && gyr->subhal_handle >= 0) {
+                const bool ext_active = (gyr->enabled && !gyr->screen_off_suspended);
                 if (want_active && (!backtap_.internal_gyro_active || !backtap_.internal_gyro_batched)) {
                     const bool was_active = backtap_.internal_gyro_active;
+                    const bool was_needed = IsHandleStillNeededLocked(gyr->subhal_handle);
                     backtap_.internal_gyro_active = true;
                     backtap_.internal_gyro_batched = true;
                     gyr_handle = gyr->subhal_handle;
                     int64_t min_d = (gyr->meta.min_delay_ns > 0) ? gyr->meta.min_delay_ns : 2500000LL;
-                    int64_t fast_ns = (gyr->enabled && gyr->sampling_ns > 0 && gyr->sampling_ns < kBackTapGyroDelayNs)
+                    int64_t fast_ns = (ext_active && gyr->sampling_ns > 0 && gyr->sampling_ns < kBackTapGyroDelayNs)
                                           ? gyr->sampling_ns
                                           : kBackTapGyroDelayNs;
                     if (fast_ns < min_d) {
                         fast_ns = min_d;
                     }
                     gyr_batch_ns = fast_ns;
-                    gyr_report_ns = (gyr->enabled && gyr->report_ns >= 0LL &&
+                    gyr_report_ns = (ext_active && gyr->report_ns >= 0LL &&
                                      gyr->report_ns < kBackTapFifoReportLatencyNs)
                                         ? gyr->report_ns
                                         : kBackTapFifoReportLatencyNs;
                     need_gyr_batch = true;
-                    if (!was_active && !gyr->enabled) {
+                    if (!was_active && !was_needed) {
                         need_gyr_activate = true;
                         gyr_activate_val = true;
                     }
@@ -4574,10 +7671,10 @@ public:
                     backtap_.internal_gyro_active = false;
                     backtap_.internal_gyro_batched = false;
                     gyr_handle = gyr->subhal_handle;
-                    if (!gyr->enabled && !IsHandleStillNeededLocked(gyr->subhal_handle)) {
+                    if (!IsHandleStillNeededLocked(gyr->subhal_handle)) {
                         need_gyr_activate = true;
                         gyr_activate_val = false;
-                    } else if (gyr->enabled) {
+                    } else if (ext_active) {
                         gyr_batch_ns = gyr->sampling_ns > 0 ? gyr->sampling_ns : 20000000LL;
                         gyr_report_ns = gyr->report_ns;
                         need_gyr_batch = true;
@@ -4940,6 +8037,7 @@ public:
             backtap_.prev_abs_z = 0.0f;
             backtap_.prev_sample_ts_ns = sample_ts_ns;
             backtap_.last_sample_ts_ns = sample_ts_ns;
+            backtap_.last_sample_mono_ns = mono_now;
             backtap_.acc_ring_head = 0U;
             backtap_.acc_ring_count = 0U;
             ResetBackTapPendingLocked();
@@ -4977,6 +8075,7 @@ public:
         backtap_.prev_abs_z = abs_z;
         backtap_.prev_sample_ts_ns = sample_ts_ns;
         backtap_.last_sample_ts_ns = sample_ts_ns;
+        backtap_.last_sample_mono_ns = mono_now;
 
         /* Gate 1 & 2: Screen must be ON and not near ear (proximity) */
         if (!IsScreenOnCachedLocked(mono_now) || als_aux_.prox_near) {
@@ -5737,7 +8836,9 @@ private:
 
     bool PackSubHalEventLocked(const RuntimeSensor *rt, const Event2_1Abi &hev,
                                int64_t fallback_ts, int64_t mono_now,
-                               struct dijun_sensor_event_wire *out) noexcept
+                               struct dijun_sensor_event_wire *out,
+                               struct dijun_sensor_event_wire *out_opt_prox = nullptr,
+                               bool *out_has_opt_prox = nullptr) noexcept
     {
         if (rt == nullptr || out == nullptr) {
             return false;
@@ -5846,9 +8947,20 @@ private:
             case DIJUN_OHOS_SENSOR_AMBIENT_LIGHT: {
                 float lux = 0.0f;
                 std::memcpy(&lux, hev.payload, sizeof(lux));
-                if (IsFiniteFloat(lux) && lux >= 0.0f) {
+                als_aux_.primary_sample_gen = als_aux_.enable_gen;
+                als_aux_.primary_last_mono_ns = mono_now;
+                als_aux_.primary_last_event_ts_ns = hev.timestamp;
+                if (!IsFiniteFloat(lux) || lux < 0.0f) {
+                    als_aux_.primary_has_sample = false;
+                    als_aux_.primary_sample_state = AlsSampleState::kInvalid;
+                    als_aux_.primary_last_lux = 0.0f;
+                    if (!als_aux_.fallback_enabled) {
+                        return false;
+                    }
+                } else {
                     als_aux_.primary_has_sample = true;
-                    als_aux_.primary_last_mono_ns = mono_now;
+                    als_aux_.primary_sample_state =
+                        (lux >= 0.01f) ? AlsSampleState::kValidPos : AlsSampleState::kValidZero;
                     als_aux_.primary_last_lux = lux;
                     als_aux_.sim_aux_exhausted = false;
                     if (lux >= 0.01f) {
@@ -5859,7 +8971,12 @@ private:
                 if (als_aux_.fallback_enabled) {
                     struct dijun_sensor_event_wire prox_w {};
                     if (MaybeUpdateOpticalProximityLocked(hev.timestamp, fallback_ts, mono_now, &prox_w)) {
-                        BroadcastEvent(prox_w);
+                        /* Never call BroadcastEvent() while mu_ is held (self-deadlock on non-recursive mutex);
+                         * defer emission to caller after releasing mu_. */
+                        if (out_opt_prox != nullptr && out_has_opt_prox != nullptr) {
+                            *out_opt_prox = prox_w;
+                            *out_has_opt_prox = true;
+                        }
                     }
                     struct dijun_sensor_event_wire fused_w {};
                     if (MaybeBuildAuxFusedAlsLocked(hev.timestamp, fallback_ts, mono_now, &fused_w)) {
@@ -5903,6 +9020,10 @@ private:
                     cct_k = vals[0];
                 } else if (IsFiniteFloat(vals[1]) && vals[1] >= 1000.0f && vals[1] <= 25000.0f) {
                     cct_k = vals[1];
+                }
+                if (cfg_.requested_backend != 1 && !als_aux_.has_emitted && !als_aux_.persistent_front_valid) {
+                    als_aux_.color_deferred_until_front = true;
+                    return false;
                 }
                 const float front_lux = als_aux_.has_emitted
                                             ? als_aux_.last_emitted_lux
@@ -5997,18 +9118,6 @@ private:
                 w.data_len = sizeof(float);
                 break;
             }
-            case DIJUN_OHOS_SENSOR_HALL: {
-                float val = 1.0f;
-                std::memcpy(&val, hev.payload, sizeof(val));
-                if (IsHallCoverLockEnabled() && rt->android_type != 36) {
-                    w.values[0] = (IsFiniteFloat(val) && val <= 0.0f) ? 0.0f : 1.0f;
-                } else {
-                    /* SENS-BUG-04: dijun bar-phone anti-false-lock guard (1.0f = cover open) */
-                    w.values[0] = 1.0f;
-                }
-                w.data_len = sizeof(float);
-                break;
-            }
             case DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION: {
                 float raw_val = 0.0f;
                 std::memcpy(&raw_val, hev.payload, sizeof(raw_val));
@@ -6069,6 +9178,9 @@ private:
         const bool mock_flag = (cfg_.requested_backend == 1);
         auto set_s = [&](size_t idx, const char *nm, const char *vnd, const char *fw, const char *hw,
                          int32_t id, float range, float acc, float pwr, int64_t min_d, int64_t max_d, uint32_t fifo) {
+            if (idx >= kSensorCount) {
+                return;
+            }
             RuntimeSensor &r = sensors_[idx];
             std::memset(&r, 0, sizeof(r));
             CopyStr(r.meta.sensor_name, sizeof(r.meta.sensor_name), nm);
@@ -6112,39 +9224,37 @@ private:
               DIJUN_OHOS_SENSOR_MAGNETIC_FIELD, 3000.0f, 0.15f, 0.25f, 20000000LL, 200000000LL, 512U);
         set_s(4,  "SPL07 Barometer", "Goertek", "1.0.1", "O1-SPL07",
               DIJUN_OHOS_SENSOR_BAROMETER, 1100.0f, 0.001f, 0.05f, 40000000LL, 1000000000LL, 256U);
-        set_s(5,  "SIP2326 Hall Sensor", "SiliconMit", "1.0.0", "O1-SIP2326",
-              DIJUN_OHOS_SENSOR_HALL, 1.0f, 1.0f, 0.01f, 0LL, 0LL, 0U);
-        set_s(6,  "TCS3720 Proximity Sensor", "ams-OSRAM", "2.1.0", "O1-TCS3720-PROX",
+        set_s(5,  "TCS3720 Proximity Sensor", "ams-OSRAM", "2.1.0", "O1-TCS3720-PROX",
               DIJUN_OHOS_SENSOR_PROXIMITY, 5.0f, 5.0f, 0.15f, 100000000LL, 1000000000LL, 0U);
-        set_s(7,  "TCS3720 Color Sensor", "ams-OSRAM", "2.1.0", "O1-TCS3720-CCT",
+        set_s(6,  "TCS3720 Color Sensor", "ams-OSRAM", "2.1.0", "O1-TCS3720-CCT",
               DIJUN_OHOS_SENSOR_COLOR, 65535.0f, 1.0f, 0.12f, 100000000LL, 1000000000LL, 0U);
-        set_s(8,  "XRING SAR Sensor", "XRING-SensorHub", "4.0.5", "O1-SHUB-SAR",
+        set_s(7,  "XRING SAR Sensor", "XRING-SensorHub", "4.0.5", "O1-SHUB-SAR",
               DIJUN_OHOS_SENSOR_SAR, 5.0f, 1.0f, 0.05f, 0LL, 0LL, 0U);
-        set_s(9,  "XRING Orientation", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(8,  "XRING Orientation", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_ORIENTATION, 360.0f, 0.01f, 0.90f, 5000000LL, 200000000LL, 256U);
-        set_s(10, "XRING Gravity", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(9,  "XRING Gravity", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_GRAVITY, 19.6133f, 0.004788f, 0.45f, 5000000LL, 200000000LL, 256U);
-        set_s(11, "XRING Linear Acceleration", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(10, "XRING Linear Acceleration", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION, 156.9064f, 0.004788f, 0.45f, 5000000LL, 200000000LL, 256U);
-        set_s(12, "XRING Rotation Vector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(11, "XRING Rotation Vector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_ROTATION_VECTOR, 1.0f, 0.001f, 0.90f, 5000000LL, 200000000LL, 256U);
-        set_s(13, "ict1531x Uncalibrated Magnetometer", "TDK", "1.0.2", "O1-ICT1531X",
+        set_s(12, "ict1531x Uncalibrated Magnetometer", "TDK", "1.0.2", "O1-ICT1531X",
               DIJUN_OHOS_SENSOR_MAGNETIC_FIELD_UNCALIBRATED, 3000.0f, 0.15f, 0.25f, 20000000LL, 200000000LL, 512U);
-        set_s(14, "XRING Game Rotation Vector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(13, "XRING Game Rotation Vector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR, 1.0f, 0.001f, 0.70f, 5000000LL, 200000000LL, 256U);
-        set_s(15, "LSM6DSV320X Uncalibrated Gyroscope", "STMicroelectronics", "1.0.4", "O1-LSM6DSV320X",
+        set_s(14, "LSM6DSV320X Uncalibrated Gyroscope", "STMicroelectronics", "1.0.4", "O1-LSM6DSV320X",
               DIJUN_OHOS_SENSOR_GYROSCOPE_UNCALIBRATED, 34.906585f, 0.001222f, 0.65f, 2500000LL, 200000000LL, 4096U);
-        set_s(16, "XRING Significant Motion", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(15, "XRING Significant Motion", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_SIGNIFICANT_MOTION, 1.0f, 1.0f, 0.03f, 0LL, 0LL, 0U);
-        set_s(17, "XRING Step Detector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(16, "XRING Step Detector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_PEDOMETER_DETECTION, 1.0f, 1.0f, 0.03f, 0LL, 0LL, 0U);
-        set_s(18, "XRING Step Counter", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(17, "XRING Step Counter", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_PEDOMETER, 4294967296.0f, 1.0f, 0.03f, 0LL, 0LL, 0U);
-        set_s(19, "XRING Geomagnetic Rotation Vector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(18, "XRING Geomagnetic Rotation Vector", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR, 1.0f, 0.001f, 0.45f, 10000000LL, 200000000LL, 256U);
-        set_s(20, "XRING Device Orientation", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
+        set_s(19, "XRING Device Orientation", "XRING-SensorHub", "4.0.5", "O1-SHUB-FUSION",
               DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION, 3.0f, 1.0f, 0.05f, 0LL, 0LL, 0U);
-        set_s(21, "LSM6DSV320X Uncalibrated Accelerometer", "STMicroelectronics", "1.0.4", "O1-LSM6DSV320X",
+        set_s(20, "LSM6DSV320X Uncalibrated Accelerometer", "STMicroelectronics", "1.0.4", "O1-LSM6DSV320X",
               DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED, 156.9064f, 0.004788f, 0.19f, 2500000LL, 200000000LL, 4096U);
     }
 
@@ -6277,20 +9387,90 @@ private:
         return false;
     }
 
+    static bool CheckShubModuleInitStateLive(const char *env_key, const char *default_path,
+                                             const char *mod_label) noexcept
+    {
+        const char *p = (env_key != nullptr) ? ::getenv(env_key) : nullptr;
+        if (p == nullptr || p[0] == '\0') {
+            p = default_path;
+        }
+        int fd = ::open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            /* Fail-open when sysfs initstate is absent or restricted in sandbox/host tests. */
+            return true;
+        }
+        char buf[32] {};
+        ssize_t n = ::read(fd, buf, sizeof(buf) - 1U);
+        ::close(fd);
+        if (n <= 0) {
+            return true;
+        }
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+            buf[--n] = '\0';
+        }
+        if (std::strcmp(buf, "live") != 0) {
+            BridgeDiagLog("subhal skip: shub module %s initstate=%s",
+                          mod_label, buf[0] ? buf : "empty");
+            return false;
+        }
+        return true;
+    }
+
+    static bool CheckSubHalDevNodesAccessible() noexcept
+    {
+        const char *ar_path = ::getenv("DIJUN_SENSOR_APP_ROUTER_DEV");
+        if (ar_path == nullptr || ar_path[0] == '\0') {
+            ar_path = "/dev/app_router_hal";
+        }
+        const char *dc_path = ::getenv("DIJUN_SENSOR_DIRECT_CH_DEV");
+        if (dc_path == nullptr || dc_path[0] == '\0') {
+            dc_path = "/dev/direct_channel";
+        }
+        int rfd = ::open(ar_path, O_RDWR | O_CLOEXEC);
+        if (rfd < 0) {
+            BridgeDiagLog("subhal skip: open(%s) errno=%d", ar_path, errno);
+            return false;
+        }
+        ::close(rfd);
+        /* shub_direct_channel.ko::direct_channel_open_lock is side-effect-free (only sets private_data=NULL)
+         * and open() checks both node presence and BPF_CGROUP_DEVICE permission before a 35s probe. */
+        int dfd = ::open(dc_path, O_RDWR | O_CLOEXEC);
+        if (dfd < 0) {
+            BridgeDiagLog("subhal skip: open(%s) errno=%d", dc_path, errno);
+            return false;
+        }
+        ::close(dfd);
+        /* Verify SHUB handshake modules are live (e.g. skip 35s hang if shub_app_router is stuck in coming). */
+        if (!CheckShubModuleInitStateLive("DIJUN_SENSOR_SHUB_BOOT_INITSTATE",
+                                          "/sys/module/shub_boot/initstate", "shub_boot")) {
+            return false;
+        }
+        if (!CheckShubModuleInitStateLive("DIJUN_SENSOR_SHUB_ROUTER_INITSTATE",
+                                          "/sys/module/shub_app_router/initstate", "shub_app_router")) {
+            return false;
+        }
+        return true;
+    }
+
     bool TryLoadXringSubHal() noexcept
     {
         const bool is_default_hal = (std::strcmp(cfg_.subhal_path, kDefaultSubHalPath) == 0);
+        const bool dev_check_env = (::getenv("DIJUN_SENSOR_DIRECT_CH_DEV") != nullptr ||
+                                    ::getenv("DIJUN_SENSOR_APP_ROUTER_DEV") != nullptr ||
+                                    ::getenv("DIJUN_SENSOR_SHUB_BOOT_INITSTATE") != nullptr ||
+                                    ::getenv("DIJUN_SENSOR_SHUB_ROUTER_INITSTATE") != nullptr);
         if (is_default_hal) {
 #if defined(DIJUN_HOST_TEST)
             return false;
 #else
-            int rfd = ::open("/dev/app_router_hal", O_RDWR | O_CLOEXEC);
-            if (rfd < 0) {
-                BridgeDiagLog("subhal skip: open(/dev/app_router_hal) errno=%d", errno);
+            if (!CheckSubHalDevNodesAccessible()) {
                 return false;
             }
-            ::close(rfd);
 #endif
+        } else if (dev_check_env) {
+            if (!CheckSubHalDevNodesAccessible()) {
+                return false;
+            }
         }
 
         /* W49C (FINDING-W49B-LIVE-01): xr_sensor_hal.so constructs a static singleton in
@@ -6454,12 +9634,6 @@ private:
                 const bool new_is_wakeup = (info.flags & 1U) != 0U;
                 const bool cur_is_wakeup = (rt->subhal_flags & 1U) != 0U;
                 if (rt->has_subhal) {
-                    /* For HALL: prefer genuine XRING Hall(33171131/33171101) over HingeAngle(36) */
-                    if (ohos_id == DIJUN_OHOS_SENSOR_HALL &&
-                        (rt->android_type == kXrTypeHall || rt->android_type == kXrTypeDigitalHall) &&
-                        info.type == 36) {
-                        continue;
-                    }
                     if (ohos_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
                         /* Prefer standard Android TYPE_PROXIMITY(8) WAKE_UP handle over custom handles */
                         if (rt->android_type == 8 && info.type != 8) {
@@ -6898,6 +10072,161 @@ private:
         }
     }
 
+    static bool KeepImuScreenOffEnabled() noexcept
+    {
+        const char *v = ::getenv("DIJUN_SENSOR_KEEP_IMU_SCREEN_OFF");
+        return (v != nullptr && v[0] == '1' && v[1] == '\0');
+    }
+
+    static bool IsNonWakeupScreenOffSuspendableSensor(int32_t sid) noexcept
+    {
+        switch (sid) {
+            case DIJUN_OHOS_SENSOR_ACCELEROMETER:
+            case DIJUN_OHOS_SENSOR_GYROSCOPE:
+            case DIJUN_OHOS_SENSOR_MAGNETIC_FIELD:
+            case DIJUN_OHOS_SENSOR_ORIENTATION:
+            case DIJUN_OHOS_SENSOR_GRAVITY:
+            case DIJUN_OHOS_SENSOR_LINEAR_ACCELERATION:
+            case DIJUN_OHOS_SENSOR_ROTATION_VECTOR:
+            case DIJUN_OHOS_SENSOR_MAGNETIC_FIELD_UNCALIBRATED:
+            case DIJUN_OHOS_SENSOR_GAME_ROTATION_VECTOR:
+            case DIJUN_OHOS_SENSOR_GYROSCOPE_UNCALIBRATED:
+            case DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED:
+            case DIJUN_OHOS_SENSOR_GEOMAGNETIC_ROTATION_VECTOR:
+            case DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool QueryEffectiveScreenOn() noexcept
+    {
+        const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+        std::lock_guard<std::mutex> lk(mu_);
+        return KeepImuScreenOffEnabled() || IsScreenOnCachedLocked(mono_now);
+    }
+
+    void SyncScreenStateDependentSubHal(bool screen_on) noexcept
+    {
+        if (screen_on) {
+            SyncScreenOffNonWakeupSubHal();
+            SyncBackTapAccelKeepalive();
+            SyncFlickerSubscription();
+            SyncDerivedOrientationDeps();
+        } else {
+            SyncBackTapAccelKeepalive();
+            SyncFlickerSubscription();
+            SyncDerivedOrientationDeps();
+            SyncScreenOffNonWakeupSubHal();
+        }
+    }
+
+    void SyncScreenOffNonWakeupSubHal() noexcept
+    {
+        if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
+            return;
+        }
+        struct SuspendOp {
+            int32_t handle;
+            bool enable;
+            bool need_activate;
+            int64_t sampling_ns;
+            int64_t report_ns;
+        };
+        std::vector<SuspendOp> ops;
+        bool screen_on = true;
+        {
+            const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+            std::lock_guard<std::mutex> lk(mu_);
+            screen_on = KeepImuScreenOffEnabled() || IsScreenOnCachedLocked(mono_now);
+            if (!screen_on) {
+                for (size_t i = 0U; i < kSensorCount; ++i) {
+                    RuntimeSensor &s = sensors_[i];
+                    if (!s.enabled || s.screen_off_suspended ||
+                        (!s.has_subhal && !s.alias_uses_rotv) || s.subhal_handle < 0) {
+                        continue;
+                    }
+                    if (!IsNonWakeupScreenOffSuspendableSensor(s.meta.sensor_id) ||
+                        (s.subhal_flags & 1U) != 0U) {
+                        continue;
+                    }
+                    s.screen_off_suspended = true;
+                    if (!IsHandleStillNeededLocked(s.subhal_handle)) {
+                        bool dup = false;
+                        for (const auto &op : ops) {
+                            if (op.handle == s.subhal_handle) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            ops.push_back({s.subhal_handle, false, true, 0LL, 0LL});
+                        }
+                    }
+                }
+            } else {
+                for (size_t i = 0U; i < kSensorCount; ++i) {
+                    RuntimeSensor &s = sensors_[i];
+                    if (!s.screen_off_suspended) {
+                        continue;
+                    }
+                    const bool has_ref = (s.has_subhal || s.alias_uses_rotv) && (s.subhal_handle >= 0);
+                    const bool was_needed = has_ref ? IsHandleStillNeededLocked(s.subhal_handle) : false;
+                    s.screen_off_suspended = false;
+                    if (!s.enabled || !has_ref) {
+                        continue;
+                    }
+                    int64_t min_ns = s.meta.min_delay_ns > 0 ? s.meta.min_delay_ns : 1000000LL;
+                    int64_t def_ns = min_ns > 20000000LL ? min_ns : 20000000LL;
+                    int64_t eff_ns = s.sampling_ns > 0 ? s.sampling_ns : def_ns;
+                    if (eff_ns < min_ns) {
+                        eff_ns = min_ns;
+                    }
+                    if (s.meta.max_delay_ns > 0 && s.meta.max_delay_ns >= min_ns && eff_ns > s.meta.max_delay_ns) {
+                        eff_ns = s.meta.max_delay_ns;
+                    }
+                    s.sampling_ns = eff_ns;
+                    s.last_client_emit_mono_ns = 0LL;
+                    bool merged = false;
+                    for (auto &op : ops) {
+                        if (op.handle == s.subhal_handle) {
+                            if (eff_ns < op.sampling_ns) {
+                                op.sampling_ns = eff_ns;
+                            }
+                            if (s.report_ns < op.report_ns) {
+                                op.report_ns = s.report_ns;
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        ops.push_back({s.subhal_handle, true, !was_needed, eff_ns, s.report_ns});
+                    }
+                }
+            }
+        }
+        for (const auto &op : ops) {
+            if (op.enable) {
+                (void)CallSubHalBatch(op.handle, op.sampling_ns, op.report_ns);
+                int32_t rc = 0;
+                if (op.need_activate) {
+                    rc = CallSubHalActivate(op.handle, true);
+                    if (rc == 0) {
+                        (void)CallSubHalFlush(op.handle);
+                    }
+                }
+                BridgeDiagLog("screen-on-imu-resume h=%d ns=%lld act=%d rc=%d",
+                              op.handle, static_cast<long long>(op.sampling_ns),
+                              op.need_activate ? 1 : 0, rc);
+            } else {
+                int32_t rc = CallSubHalActivate(op.handle, false);
+                BridgeDiagLog("screen-off-imu-suspend h=%d rc=%d", op.handle, rc);
+            }
+        }
+    }
+
     void SyncDerivedOrientationDeps() noexcept
     {
         if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
@@ -6914,6 +10243,7 @@ private:
         {
             const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
             std::lock_guard<std::mutex> lk(mu_);
+            const bool screen_on = KeepImuScreenOffEnabled() || IsScreenOnCachedLocked(mono_now);
             int64_t min_req_ns = 20000000LL;
             auto note_rate = [&](const RuntimeSensor *s) {
                 if (s != nullptr && s->enabled && s->sampling_ns > 0 && s->sampling_ns < min_req_ns) {
@@ -6932,16 +10262,16 @@ private:
             RuntimeSensor *acc_u = FindSensorLocked(DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED);
             RuntimeSensor *dev_orient = FindSensorLocked(DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION);
 
-            const bool want_ori = (ori != nullptr && ori->enabled && !ori->has_subhal);
-            const bool sw_rv = SensorNeedsSoftwareFusionLocked(rv, fusion_.last_native_rotv_mono_ns, mono_now);
-            const bool sw_grv = SensorNeedsSoftwareFusionLocked(grv, fusion_.last_native_gamerotv_mono_ns, mono_now);
-            const bool sw_gmrv = SensorNeedsSoftwareFusionLocked(gmrv, fusion_.last_native_rotv_mono_ns, mono_now);
-            const bool sw_grav = SensorNeedsSoftwareFusionLocked(grav, fusion_.last_native_grav_mono_ns, mono_now);
-            const bool sw_lacc = SensorNeedsSoftwareFusionLocked(lacc, fusion_.last_native_linacc_mono_ns, mono_now);
-            const bool sw_gyr_u = (gyr_u != nullptr && gyr_u->enabled && !gyr_u->has_subhal);
-            const bool sw_mag_u = (mag_u != nullptr && mag_u->enabled && !mag_u->has_subhal);
-            const bool sw_acc_u = (acc_u != nullptr && acc_u->enabled && !acc_u->has_subhal);
-            const bool want_do_companion = (dev_orient != nullptr && dev_orient->enabled);
+            const bool want_ori = screen_on && (ori != nullptr && ori->enabled && !ori->has_subhal);
+            const bool sw_rv = screen_on && SensorNeedsSoftwareFusionLocked(rv, fusion_.last_native_rotv_mono_ns, mono_now);
+            const bool sw_grv = screen_on && SensorNeedsSoftwareFusionLocked(grv, fusion_.last_native_gamerotv_mono_ns, mono_now);
+            const bool sw_gmrv = screen_on && SensorNeedsSoftwareFusionLocked(gmrv, fusion_.last_native_rotv_mono_ns, mono_now);
+            const bool sw_grav = screen_on && SensorNeedsSoftwareFusionLocked(grav, fusion_.last_native_grav_mono_ns, mono_now);
+            const bool sw_lacc = screen_on && SensorNeedsSoftwareFusionLocked(lacc, fusion_.last_native_linacc_mono_ns, mono_now);
+            const bool sw_gyr_u = screen_on && (gyr_u != nullptr && gyr_u->enabled && !gyr_u->has_subhal);
+            const bool sw_mag_u = screen_on && (mag_u != nullptr && mag_u->enabled && !mag_u->has_subhal);
+            const bool sw_acc_u = screen_on && (acc_u != nullptr && acc_u->enabled && !acc_u->has_subhal);
+            const bool want_do_companion = screen_on && (dev_orient != nullptr && dev_orient->enabled);
             const bool has_hw_grav = (grav != nullptr && grav->has_subhal && grav->subhal_handle >= 0);
 
             if (want_ori) note_rate(ori);
@@ -7088,18 +10418,40 @@ private:
                 return static_cast<int64_t>(v) * 1000000LL;
             }
         }
+        int64_t delay_ns = 0LL;
         const uint32_t tmo = subhal_preflight_timeout_streak_.load(std::memory_order_relaxed);
         if (tmo > 0U) {
             /* Step back cleanly on repeated SIGALRM timeouts so Boot 1 SCP/SensorHub contention
              * can settle without non-stop 25s preflight thrashing. */
             static constexpr int64_t kTmoBackoffMs[5] = {2000LL, 4000LL, 8000LL, 15000LL, 30000LL};
             size_t tidx = ((tmo - 1U) < 5U) ? static_cast<size_t>(tmo - 1U) : 4U;
-            return kTmoBackoffMs[tidx] * 1000000LL;
+            delay_ns = kTmoBackoffMs[tidx] * 1000000LL;
+        } else {
+            static constexpr int64_t kBackoffMs[4] = {1000LL, 2000LL, 3000LL, 5000LL};
+            uint32_t att = subhal_reprobe_attempts_.load(std::memory_order_relaxed);
+            size_t idx = (att < 4U) ? att : 3U;
+            delay_ns = kBackoffMs[idx] * 1000000LL;
         }
-        static constexpr int64_t kBackoffMs[4] = {1000LL, 2000LL, 3000LL, 5000LL};
-        uint32_t att = subhal_reprobe_attempts_.load(std::memory_order_relaxed);
-        size_t idx = (att < 4U) ? att : 3U;
-        return kBackoffMs[idx] * 1000000LL;
+        if (!screen_on_hint_.load(std::memory_order_acquire)) {
+            const int64_t off_floor_ns = static_cast<int64_t>(kRunLoopPollScreenOffMs) * 1000000LL;
+            if (delay_ns < off_floor_ns) {
+                delay_ns = off_floor_ns;
+            }
+        }
+        return delay_ns;
+    }
+
+    void ClampReprobeDeadlineForScreenOn(int64_t mono_now) noexcept
+    {
+        if (!subhal_reprobe_pending_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const int64_t on_due = mono_now + ComputeSubHalReprobeDelayNs();
+        int64_t cur_due = next_subhal_reprobe_mono_ns_.load(std::memory_order_acquire);
+        while (cur_due > on_due &&
+               !next_subhal_reprobe_mono_ns_.compare_exchange_weak(
+                   cur_due, on_due, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
     }
 
     void ScheduleNextSubHalReprobe(int64_t mono_now) noexcept
@@ -7115,6 +10467,9 @@ private:
 
     static void *SubHalLoaderEntry(void *arg) noexcept
     {
+#ifdef __linux__
+        (void)::pthread_setname_np(::pthread_self(), "dijun_sns_ldr");
+#endif
         static_cast<SensorBridgeServer *>(arg)->SubHalLoaderLoop();
         return nullptr;
     }
@@ -7129,9 +10484,12 @@ private:
             const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
             const int64_t due_ns = next_subhal_reprobe_mono_ns_.load(std::memory_order_acquire);
             if (due_ns > mono_now) {
+                const int64_t max_wait_ms = screen_on_hint_.load(std::memory_order_acquire)
+                                                ? 1000LL
+                                                : static_cast<int64_t>(kRunLoopPollScreenOffMs);
                 int64_t wait_ms = (due_ns - mono_now) / 1000000LL;
                 if (wait_ms < 10LL) wait_ms = 10LL;
-                if (wait_ms > 1000LL) wait_ms = 1000LL;
+                if (wait_ms > max_wait_ms) wait_ms = max_wait_ms;
                 struct pollfd pfd { loader_wake_efd_, POLLIN, 0 };
                 int prc = ::poll(&pfd, 1U, static_cast<int>(wait_ms));
                 if (prc > 0 && (pfd.revents & POLLIN) != 0) {
@@ -7192,11 +10550,20 @@ private:
             int64_t aux_ref_ns = (als_rt != nullptr && als_rt->sampling_ns > 0)
                                      ? als_rt->sampling_ns
                                      : 100000000LL;
+            const bool screen_on_replay =
+                KeepImuScreenOffEnabled() || IsScreenOnCachedLocked(NowNs(CLOCK_MONOTONIC));
             for (size_t i = 0U; i < kSensorCount; ++i) {
                 RuntimeSensor &s = sensors_[i];
                 if (!s.enabled || (!s.has_subhal && !s.alias_uses_rotv) || s.subhal_handle < 0) {
                     continue;
                 }
+                if (!screen_on_replay &&
+                    IsNonWakeupScreenOffSuspendableSensor(s.meta.sensor_id) &&
+                    (s.subhal_flags & 1U) == 0U) {
+                    s.screen_off_suspended = true;
+                    continue;
+                }
+                s.screen_off_suspended = false;
                 int64_t min_ns = s.meta.min_delay_ns > 0 ? s.meta.min_delay_ns : 1000000LL;
                 int64_t def_ns = min_ns > 20000000LL ? min_ns : 20000000LL;
                 int64_t eff_ns = s.sampling_ns > 0 ? s.sampling_ns : def_ns;
@@ -7250,14 +10617,13 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     als_aux_.channels[aop.idx].activated = true;
+                    als_aux_.aux_activate_mono_ns = NowNs(CLOCK_MONOTONIC);
                 }
                 (void)CallSubHalFlush(aop.handle);
             }
             BridgeDiagLog("subhal-hot-replay-aux name=%s h=%d rc=%d", aop.label, aop.handle, arc);
         }
-        SyncBackTapAccelKeepalive();
-        SyncFlickerSubscription();
-        SyncDerivedOrientationDeps();
+        SyncScreenStateDependentSubHal(QueryEffectiveScreenOn());
         WakeSim();
         BridgeDiagLog("subhal-hot-switch sim->subhal attempts=%u replayed=%zu aux=%zu",
                       subhal_reprobe_attempts_.load(std::memory_order_relaxed), ops.size(), aux_ops.size());
@@ -7438,7 +10804,7 @@ private:
         for (size_t i = 0U; i < kSensorCount; ++i) {
             if ((sensors_[i].has_subhal || sensors_[i].alias_uses_rotv) &&
                 sensors_[i].subhal_handle == subhal_handle) {
-                if (sensors_[i].enabled) {
+                if (sensors_[i].enabled && !sensors_[i].screen_off_suspended) {
                     return true;
                 }
                 if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_ACCELEROMETER &&
@@ -7579,10 +10945,20 @@ private:
                         }
                         s->sampling_ns = eff_ns;
                         s->report_ns = req.report_ns;
-                        s->next_due_mono_ns = NowNs(CLOCK_MONOTONIC);
+                        const int64_t mono_batch = NowNs(CLOCK_MONOTONIC);
+                        s->next_due_mono_ns = mono_batch;
                         s->last_client_emit_mono_ns = 0LL;
-                        if (active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL &&
-                            (s->has_subhal || s->alias_uses_rotv) && s->subhal_handle >= 0) {
+                        const bool has_subhal_ref =
+                            (active_backend_ == DIJUN_SENSOR_BACKEND_SUBHAL) &&
+                            (s->has_subhal || s->alias_uses_rotv) && (s->subhal_handle >= 0);
+                        const bool defer_batch_screen_off =
+                            has_subhal_ref &&
+                            IsNonWakeupScreenOffSuspendableSensor(s->meta.sensor_id) &&
+                            (s->subhal_flags & 1U) == 0U &&
+                            !KeepImuScreenOffEnabled() &&
+                            !IsScreenOnCachedLocked(mono_batch) &&
+                            !IsHandleStillNeededLocked(s->subhal_handle);
+                        if (has_subhal_ref && !s->screen_off_suspended && !defer_batch_screen_off) {
                             forward_subhal = true;
                             subhal_h = s->subhal_handle;
                             /* Do not let slow client SetBatch downgrade hardware Accel/Gyro/Gravity
@@ -7690,9 +11066,21 @@ private:
                         const bool was_needed = has_subhal_ref ? IsHandleStillNeededLocked(s->subhal_handle) : false;
                         s->enabled = want_en;
                         if (s->enabled) {
-                            s->next_due_mono_ns = NowNs(CLOCK_MONOTONIC);
+                            const int64_t mono_en = NowNs(CLOCK_MONOTONIC);
+                            s->next_due_mono_ns = mono_en;
                             s->last_client_emit_mono_ns = 0LL;
                             s->first_event_logged = false;
+                            if (has_subhal_ref &&
+                                IsNonWakeupScreenOffSuspendableSensor(s->meta.sensor_id) &&
+                                (s->subhal_flags & 1U) == 0U &&
+                                !KeepImuScreenOffEnabled() &&
+                                !IsScreenOnCachedLocked(mono_en)) {
+                                s->screen_off_suspended = true;
+                            } else {
+                                s->screen_off_suspended = false;
+                            }
+                        } else {
+                            s->screen_off_suspended = false;
                         }
                         if (has_subhal_ref) {
                             subhal_h = s->subhal_handle;
@@ -7723,19 +11111,27 @@ private:
                             als_aux_.prox_had_clear = false;
                             als_aux_.prox_near = als_aux_.hw_prox_near;
                             if (want_en) {
-                                /* Immediately publish initial proximity state (0.0f=NEAR, 5.0f=FAR, 4B)
-                                 * so .115 RunningLockMgr::ProximityController synchronizes without delay. */
-                                emit_initial_prox = true;
-                                init_prox_ev.sensor_id = DIJUN_OHOS_SENSOR_PROXIMITY;
-                                init_prox_ev.version = 1;
-                                init_prox_ev.timestamp_ns = NowNs(CLOCK_BOOTTIME);
-                                init_prox_ev.option = s->option;
-                                init_prox_ev.mode = s->mode;
-                                init_prox_ev.data_len = sizeof(float);
-                                init_prox_ev.values[0] = (als_aux_.prox_initialized && als_aux_.prox_near) ? 0.0f : 5.0f;
-                                BridgeDiagLog("prox-enable-init near=%d val=%.1f dataLen=%u",
-                                              (als_aux_.prox_initialized && als_aux_.prox_near) ? 1 : 0,
-                                              init_prox_ev.values[0], init_prox_ev.data_len);
+                                const uint32_t cur_be = active_backend_.load(std::memory_order_acquire);
+                                const bool allow_init_prox =
+                                    (cur_be == DIJUN_SENSOR_BACKEND_SUBHAL) || (cfg_.requested_backend == 1);
+                                if (allow_init_prox) {
+                                    /* Immediately publish initial proximity state (0.0f=NEAR, 5.0f=FAR, 4B)
+                                     * so .115 RunningLockMgr::ProximityController synchronizes without delay. */
+                                    emit_initial_prox = true;
+                                    init_prox_ev.sensor_id = DIJUN_OHOS_SENSOR_PROXIMITY;
+                                    init_prox_ev.version = 1;
+                                    init_prox_ev.timestamp_ns = NowNs(CLOCK_BOOTTIME);
+                                    init_prox_ev.option = s->option;
+                                    init_prox_ev.mode = s->mode;
+                                    init_prox_ev.data_len = sizeof(float);
+                                    init_prox_ev.values[0] = (als_aux_.prox_initialized && als_aux_.prox_near) ? 0.0f : 5.0f;
+                                    BridgeDiagLog("prox-enable-init near=%d val=%.1f dataLen=%u",
+                                                  (als_aux_.prox_initialized && als_aux_.prox_near) ? 1 : 0,
+                                                  init_prox_ev.values[0], init_prox_ev.data_len);
+                                } else {
+                                    BridgeDiagLog("prox-enable-init-deferred reason=subhal_not_ready req_backend=%d active_backend=%u",
+                                                  cfg_.requested_backend, cur_be);
+                                }
                             }
                             RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
                             RuntimeSensor *col_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_COLOR);
@@ -7763,9 +11159,12 @@ private:
                             als_aux_.last_color_back_lux = -1.0f;
                             als_aux_.color_enable_mono_ns = want_en ? mono_now : 0LL;
                             if (want_en) {
+                                const uint32_t cur_be = active_backend_.load(std::memory_order_acquire);
+                                const bool allow_init_color =
+                                    (cur_be == DIJUN_SENSOR_BACKEND_SUBHAL) || (cfg_.requested_backend == 1);
                                 /* STRICT ORDERING BARRIER: Never let COLOR(14)/backLux initialize
-                                 * DisplayPowerBrightness fusion before front ALS(5) reports! */
-                                if (als_aux_.front_emitted_in_session) {
+                                 * DisplayPowerBrightness fusion before real front ALS(5) reports! */
+                                if (allow_init_color && als_aux_.front_emitted_in_session) {
                                     const float front_lux = als_aux_.has_emitted
                                                                 ? als_aux_.last_emitted_lux
                                                                 : als_aux_.persistent_front_lux;
@@ -7784,7 +11183,8 @@ private:
                                                   init_color_ev.values[0], front_lux, back_lux, init_color_ev.data_len);
                                 } else {
                                     als_aux_.color_deferred_until_front = true;
-                                    BridgeDiagLog("color-enable-deferred waiting-for-front-als5");
+                                    BridgeDiagLog("color-enable-deferred waiting-for-front-als5 req_backend=%d active_backend=%u",
+                                                  cfg_.requested_backend, cur_be);
                                 }
                             } else {
                                 als_aux_.color_deferred_until_front = false;
@@ -7817,116 +11217,107 @@ private:
                             const bool keep_aux_for_color =
                                 (!want_en && ((col_rt != nullptr && col_rt->enabled) ||
                                               (prox_rt != nullptr && prox_rt->enabled)));
-                            als_aux_.primary_has_sample = false;
-                            als_aux_.primary_last_mono_ns = 0LL;
-                            als_aux_.primary_last_lux = 0.0f;
-                            als_aux_.primary_last_nonzero_mono_ns = 0LL;
-                            als_aux_.front_calib_zero_since_mono_ns = 0LL;
-                            als_aux_.front_handover_logged = false;
-                            als_aux_.enable_mono_ns = want_en ? mono_now : 0LL;
-                            als_aux_.boled_baseline_lux = 0.0f;
-                            /* Do NOT clobber als_aux_.prox_near OR persistent_front_lux when ALS toggles! */
-                            als_aux_.has_emitted = false;
-                            als_aux_.front_emitted_in_session = false;
-                            als_aux_.last_emitted_lux = 0.0f;
-                            als_aux_.last_emit_mono_ns = 0LL;
-                            als_aux_.smooth_lux = 0.0f;
-                            als_aux_.target_lux = 0.0f;
-                            als_aux_.last_smooth_mono_ns = 0LL;
-                            als_aux_.last_hev_ts_ns = 0LL;
-                            als_aux_.smooth_pending = false;
-                            als_aux_.last_src_ch = nullptr;
-                            als_aux_.aux_emit_count = 0ULL; /* Reset multi-lux buffer fill counter on every ALS re-enable! */
-                            als_aux_.sim_aux_exhausted = false;
-                            als_aux_.aux_fused_logged = false;
-                            als_aux_.front_boost_active = false;
-                            als_aux_.front_occluded_active = false;
-                            als_aux_.dual_als_active = false;
-                            als_aux_.occl_latched = false;
                             float live_aux_lux = -1.0f;
-                            for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
-                                if (i != kAuxSlotBackLight && i != kAuxSlotBackLightStrm &&
-                                    als_aux_.channels[i].has_sample &&
-                                    als_aux_.channels[i].last_mono_ns > 0LL &&
-                                    (mono_now - als_aux_.channels[i].last_mono_ns) <= kAlsAuxFreshNs &&
-                                    als_aux_.channels[i].last_lux >= 0.0f) {
-                                    if (i == kAuxSlotLightStrm) {
-                                        live_aux_lux = CalibrateFrontUnderDisplayLux(als_aux_.channels[i].last_lux);
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!keep_aux_for_color) {
-                                for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
-                                    als_aux_.channels[i].has_sample = false;
-                                    als_aux_.channels[i].last_lux = 0.0f;
-                                    als_aux_.channels[i].last_mono_ns = 0LL;
-                                    als_aux_.channels[i].nonzero_logged = false;
-                                }
-                            }
                             if (want_en) {
-                                /* Immediately publish front ALS(5) first frame (<20ms, zero timeout!)
-                                 * BEFORE any COLOR(14) event can reach DisplayPowerBrightness!
-                                 * Prefer fresh live front sample if available, else persistent front cache,
-                                 * else cold-start baseline overridden at zero delay by first hardware frame. */
+                                const AlsAuxChannel &ch_strm = als_aux_.channels[kAuxSlotLightStrm];
+                                if (ch_strm.activated &&
+                                    EvaluateAuxChannelStateLocked(ch_strm, mono_now, kAlsAuxFreshNs) ==
+                                        AlsSampleState::kValidPos &&
+                                    ch_strm.last_lux >= 0.01f &&
+                                    (als_aux_.als_disable_mono_ns <= 0LL ||
+                                     IsStrictlyNewerByNs(ch_strm.last_mono_ns, als_aux_.als_disable_mono_ns))) {
+                                    live_aux_lux = CalibrateFrontUnderDisplayLux(ch_strm.last_lux);
+                                }
+                            }
+                            ResetAlsSessionEpochLocked(want_en, keep_aux_for_color, false, mono_now);
+                            if (want_en) {
+                                /* Fail-Closed production rule: NEVER synthesize fake kAlsDefaultColdStartLux (18.0 lux)
+                                 * when running production (--backend=auto / subhal) before real SubHAL hardware samples
+                                 * exist! Emitting static 18.0 lux locks Auto Brightness at 7/255 whenever SHUB is slow.
+                                 * Only explicit --backend=sim (requested_backend==1) or a verified real SubHAL sample
+                                 * (live_aux_lux >= 0 or cached persistent_front_valid) may publish an immediate frame. */
                                 if (live_aux_lux >= 0.0f) {
                                     als_aux_.persistent_front_valid = true;
                                     als_aux_.persistent_front_lux = live_aux_lux;
                                     als_aux_.persistent_front_mono_ns = mono_now;
                                 }
-                                const int64_t stale_ns = ResolveAlsStaleBootstrapNs();
-                                const bool cache_age_stale =
-                                    !als_aux_.persistent_front_valid ||
-                                    als_aux_.persistent_front_mono_ns <= 0LL ||
-                                    (mono_now - als_aux_.persistent_front_mono_ns) >= stale_ns;
-                                const bool off_dur_stale =
-                                    (als_aux_.als_disable_mono_ns > 0LL) &&
-                                    ((mono_now - als_aux_.als_disable_mono_ns) >= stale_ns);
-                                als_aux_.bootstrap_awaiting_real_hw = (live_aux_lux < 0.0f);
-                                als_aux_.stale_bootstrap = (live_aux_lux < 0.0f) && (cache_age_stale || off_dur_stale);
-                                als_aux_.color_force_override = false;
+                                const uint32_t cur_be = active_backend_.load(std::memory_order_acquire);
+                                const bool is_explicit_sim = (cfg_.requested_backend == 1);
+                                const bool cached_front_usable =
+                                    als_aux_.persistent_front_valid &&
+                                    ((live_aux_lux >= 0.01f) || (als_aux_.persistent_front_lux >= 0.01f));
+                                const bool subhal_ready_with_real_lux =
+                                    (cur_be == DIJUN_SENSOR_BACKEND_SUBHAL) &&
+                                    cached_front_usable;
+                                if (!is_explicit_sim && !subhal_ready_with_real_lux) {
+                                    als_aux_.bootstrap_awaiting_real_hw = true;
+                                    als_aux_.stale_bootstrap = true;
+                                    als_aux_.color_force_override = false;
+                                    BridgeDiagLog("als-enable-init-suppressed reason=%s req_backend=%d active_backend=%u cached=%d",
+                                                  (cur_be != DIJUN_SENSOR_BACKEND_SUBHAL)
+                                                      ? "subhal_not_ready"
+                                                      : (als_aux_.persistent_front_valid ? "zero_cache_awaiting_hw"
+                                                                                         : "awaiting_first_hw_lux"),
+                                                  cfg_.requested_backend, cur_be,
+                                                  als_aux_.persistent_front_valid ? 1 : 0);
+                                } else {
+                                    const int64_t stale_ns = ResolveAlsStaleBootstrapNs();
+                                    int64_t cache_age = 0LL;
+                                    const bool cache_age_stale =
+                                        !als_aux_.persistent_front_valid ||
+                                        !SafeElapsedNs(mono_now, als_aux_.persistent_front_mono_ns, &cache_age) ||
+                                        (cache_age >= stale_ns);
+                                    int64_t off_dur = 0LL;
+                                    const bool off_dur_stale =
+                                        (als_aux_.als_disable_mono_ns > 0LL) &&
+                                        (!SafeElapsedNs(mono_now, als_aux_.als_disable_mono_ns, &off_dur) ||
+                                         off_dur >= stale_ns);
+                                    als_aux_.bootstrap_awaiting_real_hw = (live_aux_lux < 0.0f);
+                                    als_aux_.stale_bootstrap = (live_aux_lux < 0.0f) && (cache_age_stale || off_dur_stale);
+                                    als_aux_.color_force_override = false;
 
-                                const float init_front_lux = als_aux_.persistent_front_valid
-                                                                 ? als_aux_.persistent_front_lux
-                                                                 : kAlsDefaultColdStartLux;
-                                const float init_cct = als_aux_.persistent_front_cct;
-                                emit_initial_als = true;
-                                init_als_ev.sensor_id = DIJUN_OHOS_SENSOR_AMBIENT_LIGHT;
-                                init_als_ev.version = 1;
-                                init_als_ev.timestamp_ns = boot_now;
-                                init_als_ev.option = s->option;
-                                init_als_ev.mode = s->mode;
-                                init_als_ev.values[0] = init_front_lux;
-                                init_als_ev.values[1] = init_cct;
-                                init_als_ev.values[2] = 2.0f;
-                                init_als_ev.data_len = 3U * sizeof(float);
+                                    const float init_front_lux = als_aux_.persistent_front_valid
+                                                                     ? als_aux_.persistent_front_lux
+                                                                     : kAlsDefaultColdStartLux;
+                                    const float init_cct = als_aux_.persistent_front_cct;
+                                    emit_initial_als = true;
+                                    init_als_ev.sensor_id = DIJUN_OHOS_SENSOR_AMBIENT_LIGHT;
+                                    init_als_ev.version = 1;
+                                    init_als_ev.timestamp_ns = boot_now;
+                                    init_als_ev.option = s->option;
+                                    init_als_ev.mode = s->mode;
+                                    init_als_ev.values[0] = init_front_lux;
+                                    init_als_ev.values[1] = init_cct;
+                                    init_als_ev.values[2] = 2.0f;
+                                    init_als_ev.data_len = 3U * sizeof(float);
 
-                                als_aux_.has_emitted = true;
-                                als_aux_.front_emitted_in_session = true;
-                                als_aux_.last_emitted_lux = init_front_lux;
-                                als_aux_.smooth_lux = init_front_lux;
-                                als_aux_.target_lux = init_front_lux;
-                                als_aux_.last_emit_mono_ns = mono_now;
-                                als_aux_.last_smooth_mono_ns = mono_now;
-                                BridgeDiagLog("als-enable-init-front lux=%.2f cct=%.1f cached=%d stale=%d",
-                                              init_front_lux, init_cct,
-                                              als_aux_.persistent_front_valid ? 1 : 0,
-                                              als_aux_.stale_bootstrap ? 1 : 0);
+                                    als_aux_.has_emitted = true;
+                                    als_aux_.front_emitted_in_session = true;
+                                    als_aux_.last_emitted_lux = init_front_lux;
+                                    als_aux_.smooth_lux = init_front_lux;
+                                    als_aux_.target_lux = init_front_lux;
+                                    als_aux_.last_emit_mono_ns = mono_now;
+                                    als_aux_.last_smooth_mono_ns = mono_now;
+                                    BridgeDiagLog("als-enable-init-front lux=%.2f cct=%.1f cached=%d stale=%d",
+                                                  init_front_lux, init_cct,
+                                                  als_aux_.persistent_front_valid ? 1 : 0,
+                                                  als_aux_.stale_bootstrap ? 1 : 0);
 
-                                /* If COLOR(14) was enabled earlier and deferred waiting for front ALS(5),
-                                 * build its companion frame NOW so it emits strictly AFTER init_als_ev! */
-                                if (col_rt != nullptr && col_rt->enabled && als_aux_.color_deferred_until_front) {
-                                    const float back_lux = ResolveBackLuxForColorLocked(mono_now, init_front_lux);
-                                    emit_initial_color = true;
-                                    init_color_ev.sensor_id = DIJUN_OHOS_SENSOR_COLOR;
-                                    init_color_ev.version = 1;
-                                    init_color_ev.timestamp_ns = boot_now + 1000000LL; /* +1ms strictly after sid=5 */
-                                    init_color_ev.option = col_rt->option;
-                                    init_color_ev.mode = col_rt->mode;
-                                    FillColorEventPayload(init_color_ev, init_cct, init_front_lux, back_lux);
-                                    als_aux_.last_color_emit_mono_ns = mono_now;
-                                    als_aux_.last_color_back_lux = back_lux;
-                                    als_aux_.color_deferred_until_front = false;
+                                    /* If COLOR(14) was enabled earlier and deferred waiting for front ALS(5),
+                                     * build its companion frame NOW so it emits strictly AFTER init_als_ev! */
+                                    if (col_rt != nullptr && col_rt->enabled && als_aux_.color_deferred_until_front) {
+                                        const float back_lux = ResolveBackLuxForColorLocked(mono_now, init_front_lux);
+                                        emit_initial_color = true;
+                                        init_color_ev.sensor_id = DIJUN_OHOS_SENSOR_COLOR;
+                                        init_color_ev.version = 1;
+                                        init_color_ev.timestamp_ns = boot_now + 1000000LL; /* +1ms strictly after sid=5 */
+                                        init_color_ev.option = col_rt->option;
+                                        init_color_ev.mode = col_rt->mode;
+                                        FillColorEventPayload(init_color_ev, init_cct, init_front_lux, back_lux);
+                                        als_aux_.last_color_emit_mono_ns = mono_now;
+                                        als_aux_.last_color_back_lux = back_lux;
+                                        als_aux_.color_deferred_until_front = false;
+                                    }
                                 }
                             } else {
                                 als_aux_.als_disable_mono_ns = mono_now;
@@ -7971,15 +11362,14 @@ private:
                         {
                             std::lock_guard<std::mutex> lk(mu_);
                             als_aux_.channels[op.idx].activated = true;
+                            als_aux_.aux_activate_mono_ns = NowNs(CLOCK_MONOTONIC);
                         }
                         (void)CallSubHalFlush(op.handle);
                     }
                     BridgeDiagLog("als-aux-activate name=%s h=%d en=%d rc=%d",
                                   op.label, op.handle, op.enable ? 1 : 0, arc);
                 }
-                SyncBackTapAccelKeepalive();
-                SyncFlickerSubscription();
-                SyncDerivedOrientationDeps();
+                SyncScreenStateDependentSubHal(QueryEffectiveScreenOn());
                 WakeSim();
                 (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, st, nullptr, 0U);
                 if (emit_initial_prox && st == 0) {
@@ -8044,18 +11434,35 @@ private:
                 }
                 struct dijun_sensor_subscribe_req req {};
                 std::memcpy(&req, payload, sizeof(req));
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    for (auto &c : clients_) {
-                        if (c.fd == fd) {
-                            c.subscribed = (req.subscribe != 0);
-                            c.group_id = req.group_id;
-                            break;
+                if (req.subscribe != 0) {
+                    /* P1-17: emit SUBSCRIBE RSP strictly BEFORE flipping c.subscribed and waking sim
+                     * so no async EVENT packet can race ahead of the SUBSCRIBE response frame. */
+                    if (SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, 0, nullptr, 0U)) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            for (auto &c : clients_) {
+                                if (c.fd == fd) {
+                                    c.subscribed = true;
+                                    c.group_id = req.group_id;
+                                    break;
+                                }
+                            }
+                        }
+                        WakeSim();
+                    }
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        for (auto &c : clients_) {
+                            if (c.fd == fd) {
+                                c.subscribed = false;
+                                c.group_id = req.group_id;
+                                break;
+                            }
                         }
                     }
+                    (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, 0, nullptr, 0U);
                 }
-                WakeSim();
-                (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, 0, nullptr, 0U);
                 break;
             }
             case DIJUN_SENSOR_OP_INJECT_EVENT: {
@@ -8246,11 +11653,6 @@ private:
                 ev.data_len = 6U * sizeof(float);
                 break;
             }
-            case DIJUN_OHOS_SENSOR_HALL: {
-                ev.values[0] = 1.0f;
-                ev.data_len = sizeof(float);
-                break;
-            }
             case DIJUN_OHOS_SENSOR_PROXIMITY: {
                 ev.values[0] = (als_aux_.prox_initialized && als_aux_.prox_near) ? 0.0f : 5.0f;
                 ev.data_len = sizeof(float);
@@ -8280,42 +11682,59 @@ private:
 
     static void *SimThreadEntry(void *arg) noexcept
     {
+#ifdef __linux__
+        (void)::pthread_setname_np(::pthread_self(), "dijun_sns_sim");
+#endif
         static_cast<SensorBridgeServer *>(arg)->SimLoop();
         return nullptr;
     }
 
     bool HasAnyFreshAlsOpticalSampleLocked(int64_t mono_now) const noexcept
     {
-        if (als_aux_.primary_has_sample && als_aux_.primary_last_mono_ns > 0LL &&
-            (mono_now - als_aux_.primary_last_mono_ns) >= 0LL &&
-            (mono_now - als_aux_.primary_last_mono_ns) <= kAlsPrimaryFreshNs) {
+        if (IsPrimaryAlsFreshLocked(mono_now, kAlsPrimaryFreshNs)) {
             return true;
         }
         for (size_t i = 0U; i < kAlsAuxSlotCount; ++i) {
-            const AlsAuxChannel &ch = als_aux_.channels[i];
-            if (ch.has_sample && ch.last_mono_ns > 0LL &&
-                (mono_now - ch.last_mono_ns) >= 0LL &&
-                (mono_now - ch.last_mono_ns) <= kAlsAuxFreshNs) {
+            if (IsAuxChannelFreshLocked(als_aux_.channels[i], mono_now, kAlsAuxFreshNs)) {
                 return true;
             }
         }
         return false;
     }
 
+    bool HasSubscribedClientLocked() const noexcept
+    {
+        for (const auto &c : clients_) {
+            if (c.subscribed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ShouldEmitSteadyAlsHeartbeatLocked(int64_t mono_now) noexcept
+    {
+        if (!als_aux_.fallback_enabled || !als_aux_.has_emitted) {
+            return false;
+        }
+        const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
+        if (als_rt == nullptr || !als_rt->enabled) {
+            return false;
+        }
+        if (!HasSubscribedClientLocked()) {
+            return false;
+        }
+        return IsScreenOnCachedLocked(mono_now);
+    }
+
     bool SimHasActiveSynthWorkLocked(int64_t mono_now, bool *out_is_sim_mode,
-                                     int64_t *out_wait_ns = nullptr) const noexcept
+                                     int64_t *out_wait_ns = nullptr) noexcept
     {
         if (out_wait_ns != nullptr) {
             *out_wait_ns = 100000000LL;
         }
-        bool has_sub = false;
-        for (const auto &c : clients_) {
-            if (c.subscribed) {
-                has_sub = true;
-                break;
-            }
-        }
-        if (!has_sub) {
+        if (!HasSubscribedClientLocked()) {
+            als_aux_.sim_steady_hb_armed = false;
             if (out_is_sim_mode != nullptr) *out_is_sim_mode = false;
             return false;
         }
@@ -8337,6 +11756,13 @@ private:
         }
         if (backend == DIJUN_SENSOR_BACKEND_SUBHAL) {
             if (out_is_sim_mode != nullptr) *out_is_sim_mode = false;
+            if (!IsScreenOnCachedLocked(mono_now)) {
+                als_aux_.sim_steady_hb_armed = false;
+                if (out_wait_ns != nullptr) {
+                    *out_wait_ns = static_cast<int64_t>(kRunLoopPollScreenOffMs) * 1000000LL;
+                }
+                return false;
+            }
             const RuntimeSensor *als = nullptr;
             const RuntimeSensor *col = nullptr;
             for (size_t i = 0U; i < kSensorCount; ++i) {
@@ -8346,17 +11772,42 @@ private:
                     col = &sensors_[i];
                 }
             }
+            const int64_t heartbeat_ns = ResolveAlsHeartbeatNs();
             bool need_work = false;
-            int64_t wait_ns = 500000000LL;
+            bool steady_hb_armed = false;
+            int64_t wait_ns = heartbeat_ns;
             if (als != nullptr && als->enabled && als_aux_.fallback_enabled) {
-                if (als_aux_.smooth_pending) {
+                if (als_aux_.smooth_pending || HasPendingAlsDebounceLocked(mono_now)) {
                     need_work = true;
                     if (40000000LL < wait_ns) wait_ns = 40000000LL;
+                } else if (ShouldEmitSteadyAlsHeartbeatLocked(mono_now)) {
+                    need_work = true;
+                    steady_hb_armed = true;
+                    const bool final_snap =
+                        AbsDiff(als_aux_.smooth_lux, als_aux_.last_emitted_lux) >= 0.05f;
+                    int64_t target_gap = heartbeat_ns;
+                    if (final_snap) {
+                        int64_t min_emit = als->sampling_ns;
+                        if (min_emit < kAlsAuxMinEmitNs) min_emit = kAlsAuxMinEmitNs;
+                        if (min_emit > kAlsAuxMaxEmitNs) min_emit = kAlsAuxMaxEmitNs;
+                        if (min_emit < target_gap) target_gap = min_emit;
+                    }
+                    int64_t emit_el = 0LL;
+                    if (!SafeElapsedNs(mono_now, als_aux_.last_emit_mono_ns, &emit_el)) {
+                        emit_el = (als_aux_.last_emit_mono_ns <= 0LL) ? target_gap : 0LL;
+                    }
+                    int64_t rem = target_gap - emit_el;
+                    int64_t w = (rem > 10000000LL) ? rem : 20000000LL;
+                    if (w < wait_ns) wait_ns = w;
                 } else if (HasAnyFreshAlsOpticalSampleLocked(mono_now) && !als_aux_.sim_aux_exhausted &&
                            (!als_aux_.has_emitted || als_aux_.aux_emit_count < 2U)) {
                     need_work = true;
                     if (als_aux_.has_emitted) {
-                        int64_t rem = kAlsHeartbeatNs - (mono_now - als_aux_.last_emit_mono_ns);
+                        int64_t emit_el = 0LL;
+                        if (!SafeElapsedNs(mono_now, als_aux_.last_emit_mono_ns, &emit_el)) {
+                            emit_el = (als_aux_.last_emit_mono_ns <= 0LL) ? heartbeat_ns : 0LL;
+                        }
+                        int64_t rem = heartbeat_ns - emit_el;
                         int64_t w = (rem > 10000000LL) ? rem : 40000000LL;
                         if (w < wait_ns) wait_ns = w;
                     } else if (40000000LL < wait_ns) {
@@ -8364,18 +11815,24 @@ private:
                     }
                 }
             }
+            als_aux_.sim_steady_hb_armed = steady_hb_armed;
             if (col != nullptr && col->enabled) {
-                if (CanEmitColorLocked(mono_now)) {
+                const bool color_has_front_lux =
+                    (cfg_.requested_backend == 1) || als_aux_.has_emitted || als_aux_.persistent_front_valid;
+                if (color_has_front_lux && CanEmitColorLocked(mono_now)) {
                     if (als_aux_.last_color_emit_mono_ns <= 0LL ||
                         als_aux_.color_deferred_until_front ||
                         als_aux_.color_force_override) {
                         need_work = true;
                         if (40000000LL < wait_ns) wait_ns = 40000000LL;
                     }
-                } else if (!als_aux_.front_emitted_in_session &&
+                } else if (color_has_front_lux && !als_aux_.front_emitted_in_session &&
                            !(als != nullptr && als->enabled) &&
                            als_aux_.color_enable_mono_ns > 0LL) {
-                    int64_t rem = kAlsColorStandaloneWaitNs - (mono_now - als_aux_.color_enable_mono_ns);
+                    int64_t col_el = 0LL;
+                    int64_t rem = SafeElapsedNs(mono_now, als_aux_.color_enable_mono_ns, &col_el)
+                                      ? (kAlsColorStandaloneWaitNs - col_el)
+                                      : kAlsColorStandaloneWaitNs;
                     int64_t w = (rem > 5000000LL) ? rem : 5000000LL;
                     need_work = true;
                     if (w < wait_ns) wait_ns = w;
@@ -8442,11 +11899,16 @@ private:
                     if (emitted_als) {
                         due_events.push_back(fused_w);
                     } else if (!als_aux_.smooth_pending &&
-                               (!als_aux_.has_emitted ||
-                                (mono_now - als_aux_.last_emit_mono_ns) >= kAlsHeartbeatNs)) {
-                        /* Optical data absent/unemittable/stale: sleep indefinitely on CV
-                         * until HandleSubHalEvents() receives a fresh optical sample (zero spin!). */
-                        als_aux_.sim_aux_exhausted = true;
+                               !HasPendingAlsDebounceLocked(mono_now) &&
+                               !ShouldEmitSteadyAlsHeartbeatLocked(mono_now)) {
+                        int64_t hb_el = 0LL;
+                        if (!als_aux_.has_emitted ||
+                            !SafeElapsedNs(mono_now, als_aux_.last_emit_mono_ns, &hb_el) ||
+                            hb_el >= ResolveAlsHeartbeatNs()) {
+                            /* Optical data absent/unemittable/stale and no active screen-on steady heartbeat:
+                             * sleep indefinitely on CV until HandleSubHalEvents() receives a fresh optical sample. */
+                            als_aux_.sim_aux_exhausted = true;
+                        }
                     }
                     struct dijun_sensor_event_wire color_w {};
                     if (MaybeBuildCompanionColorLocked(0LL, boot_now, mono_now, &color_w)) {
@@ -8683,6 +12145,9 @@ private:
     {
         if (audio_rot_running_ || audio_rot_stop_) return;
         if (::pthread_create(&audio_rot_tid_, nullptr, AudioRotationWorkerEntry, this) == 0) {
+#ifdef __linux__
+            (void)::pthread_setname_np(audio_rot_tid_, "dijun_sns_arot");
+#endif
             audio_rot_running_ = true;
         }
     }
@@ -8837,6 +12302,9 @@ public:
     }
 
 private:
+    std::atomic<bool> screen_on_hint_{true};
+    bool runloop_screen_known_ = false;
+    bool runloop_screen_on_ = true;
     bool audio_rot_has_last_ = false;
     int32_t audio_rot_last_deg_ = 0;
     int32_t audio_grav_cand_deg_ = 0;

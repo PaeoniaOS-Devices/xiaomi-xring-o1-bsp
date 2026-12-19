@@ -1,0 +1,35 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r7 System Config & SELinux Convergence Delta (W8B-3A)
+;;
+;; Single-source-of-truth CIL delta layered on top of R8-r6 vendor_common.cil
+;; (SHA-256 de8aeb8d34bb72502428e35d69302cd4b345e564d61851619e39b5a62b3d6f3d).
+;;
+;; Security invariants (verified via secilc35 -m -M true -G -O -c 31 -U deny -v):
+;;   - Retail neverallow/neverallowx delta: +0 / +0 (verbose allow hits delta: +0)
+;;   - Developer neverallow/neverallowx delta: +0 / +0 (verbose allow hits delta: +0)
+;;   - chipset_init_40 is NOT granted data_vendor_40, data_file_40, or unlabeled_40 relabel
+;;   - unlabeled:sock_file relabelfrom remains DENY
+;;   - dijun_ril_bridge data_file:dir remains DENY (0 live AVC on R8-r6)
+;;   - msdp_sa_40 sys_file_40 is strictly read-only (no write/ioctl/setattr/map)
+;;   - REQ-CIL-01 (face_auth_host_40 -> dijun_sidecar_init connectto) is NOT enabled
+;;     while Track A defaults to backend=local_oss.
+
+;; 1. CIL-R7-GNSS-01 (closes W8C-1 P1-3 & W8C-3 P1-2)
+;;    Allow init_40 (u:r:init:s0, executing vendor:/etc/init.O1_asic.cfg post-fs-data)
+;;    to relabel files under /data/vendor/gnss to data_vendor on dirty /data upgrades.
+(allow init_40 data_vendor_40 (file (relabelto)))
+
+;; 2. CIL-R7-FACE2D-01 (closes W8C-2 P1-1)
+;;    Grant relabelfrom/relabelto on dijun_face_auth_data_file ({dir, file}) matching
+;;    dijun_face_misa_socket symmetry; runtime restorecon runs in init.O1_asic.cfg
+;;    (u:r:init:s0) to cover stale data_file/unlabeled entries on dirty /data.
+;;    Synced with bsp/face-auth-2d/configs/selinux_delta_face2d.cil via patches_sync/0001.
+(allow init_40 dijun_face_auth_data_file (dir (relabelfrom relabelto)))
+(allow init_40 dijun_face_auth_data_file (file (relabelfrom relabelto)))
+(allow chipset_init_40 dijun_face_auth_data_file (dir (relabelfrom relabelto)))
+(allow chipset_init_40 dijun_face_auth_data_file (file (relabelfrom relabelto)))
+
+;; 3. MSDP sysfs dpms read-only AVC (R8-r6 kmsg_x.txt: 50 hits / 42.2s, 2 Hz,
+;;    comm=OS_FFRT_2_{0,1,2}, name="dpms", dev="sysfs", ino=75066, tcontext=sys_file).
+;;    Keeping dpms on default sys_file preserves composer_host/render_service/powermgr reads.
+(allow msdp_sa_40 sys_file_40 (file (getattr open read)))

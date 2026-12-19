@@ -1288,7 +1288,8 @@ void xring_drm_compute_stats(const xring_drm_ctx_t *ctx, uint32_t bg_rgb24,
         uint8_t g = (uint8_t)((rgb >> 8) & 0xFFU);
         uint8_t b = (uint8_t)(rgb & 0xFFU);
 
-        if (b > 180U && b > r + 40U) {
+        /* Pure blue only (exclude lavender/iris purple icons #C084FC/#7E3AF2/#B088F9/#6D4AFF) */
+        if (b > 180U && b > r + 40U && r < 110U && g >= r) {
             out_stats->accent_blue_pixels++;
         }
         if (g > 135U && g > r + 35U && b < 170U) {
@@ -1298,12 +1299,12 @@ void xring_drm_compute_stats(const xring_drm_ctx_t *ctx, uint32_t bg_rgb24,
             out_stats->danger_red_pixels++;
         }
         if (is_light_bg) {
-            /* Dark typography (`#182431` / `#64707D`) on `#F1F3F5` / `#FFFFFF` */
+            /* Dark typography (`#1F171A` / `#6E6167`) on `#F6F3F4` / `#FFFFFF` */
             if (r < 95U && g < 110U && b < 125U) {
                 out_stats->contrast_text_pixels++;
             }
         } else {
-            /* Crisp light typography (`#F1F5F9`) on `#090D16` / `#131B2E` */
+            /* Crisp light typography (`#FBF8F9`) on `#000000` / `#181518` */
             if (r > 200U && g > 200U && b > 200U) {
                 out_stats->contrast_text_pixels++;
             }

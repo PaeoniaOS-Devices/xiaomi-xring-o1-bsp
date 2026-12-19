@@ -36,7 +36,7 @@
 
 #include "dijun_gnss_proto.h"
 
-#define DIJUN_GNSS_ADAPTER_BUILD_ID "mod07-w1-gnss-adapter-20261205"
+#define DIJUN_GNSS_ADAPTER_BUILD_ID "fix-r3p1-h1-adapter-20261207"
 #define DIJUN_GNSS_DEFAULT_LOG_PATH "/data/vendor/gnss/gnss_adapter_diag.log"
 #define DIJUN_GNSS_LOG_MAX_BYTES    (256U * 1024U)
 
@@ -49,6 +49,7 @@
 #define DIJUN_PEND_AGNSS_SRV    (1U << 6)
 #define DIJUN_PEND_REF_LOC      (1U << 7)
 #define DIJUN_PEND_DEL_AIDING   (1U << 8)
+#define DIJUN_PEND_SET_ID       (1U << 9)
 
 typedef struct {
     uint64_t gen;
@@ -62,6 +63,7 @@ typedef struct {
     uint8_t  want_started;
     uint8_t  want_meas;
     uint8_t  has_agnss_srv;
+    uint8_t  has_setid;
     uint8_t  stop_requested;
     uint8_t  superseded;
     uint8_t  caps_reported;
@@ -73,6 +75,7 @@ typedef struct {
     DijunGnssWireAgnssServer  pend_srv;
     DijunGnssWireRefLoc       pend_ref;
     DijunGnssWireDeleteAiding pend_del;
+    DijunGnssWireSetId        pend_setid;
 } SessionCtx;
 
 static pthread_mutex_t g_mgr_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -82,6 +85,8 @@ static OhosGnssMeasurementCallbackIfaces g_cached_meas_cb;
 static int             g_has_cached_meas_cb = 0;
 static DijunGnssWireAgnssServer g_cached_agnss_srv;
 static int             g_has_cached_agnss_srv = 0;
+static DijunGnssWireSetId g_cached_setid;
+static int             g_has_cached_setid = 0;
 static uint32_t        g_agps_ack_count = 0;
 static uint32_t        g_fix_dropped_count = 0;
 
@@ -113,6 +118,11 @@ static uint64_t adapter_monotonic_ms(void)
 {
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
@@ -256,12 +266,20 @@ static int validate_agnss_server_params(uint16_t type, const char *server, size_
     return 0;
 }
 
+static void adapter_boottime_ts(struct timespec *ts)
+{
+    memset(ts, 0, sizeof(*ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, ts) == 0) return;
+#endif
+    (void)clock_gettime(CLOCK_MONOTONIC, ts);
+}
+
 static void diag_log(const char *fmt, ...)
 {
     char line[384];
     struct timespec ts;
-    memset(&ts, 0, sizeof(ts));
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    adapter_boottime_ts(&ts);
 
     pthread_mutex_lock(&g_log_lock);
     if (g_log_capped) {
@@ -352,8 +370,7 @@ static int send_all_bounded(int fd, const void *buf, size_t len, int timeout_ms)
     const uint8_t *p = (const uint8_t *)buf;
     size_t off = 0;
     struct timespec st;
-    memset(&st, 0, sizeof(st));
-    clock_gettime(CLOCK_MONOTONIC, &st);
+    adapter_boottime_ts(&st);
 
     while (off < len) {
         ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
@@ -364,8 +381,7 @@ static int send_all_bounded(int fd, const void *buf, size_t len, int timeout_ms)
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             struct timespec now;
-            memset(&now, 0, sizeof(now));
-            clock_gettime(CLOCK_MONOTONIC, &now);
+            adapter_boottime_ts(&now);
             long elapsed = (now.tv_sec - st.tv_sec) * 1000L + (now.tv_nsec - st.tv_nsec) / 1000000L;
             long rem = (long)timeout_ms - elapsed;
             if (rem <= 0) return -ETIMEDOUT;
@@ -695,15 +711,17 @@ static int flush_pending_cmds(SessionCtx *ctx)
     DijunGnssWireAgnssServer  ps;
     DijunGnssWireRefLoc       pr;
     DijunGnssWireDeleteAiding pd;
+    DijunGnssWireSetId        pid;
 
     pthread_mutex_lock(&g_mgr_lock);
     mask = ctx->pending_cmds;
     ctx->pending_cmds = 0u;
-    pt = ctx->pend_time;
-    pl = ctx->pend_loc;
-    ps = ctx->pend_srv;
-    pr = ctx->pend_ref;
-    pd = ctx->pend_del;
+    pt  = ctx->pend_time;
+    pl  = ctx->pend_loc;
+    ps  = ctx->pend_srv;
+    pr  = ctx->pend_ref;
+    pd  = ctx->pend_del;
+    pid = ctx->pend_setid;
     pthread_mutex_unlock(&g_mgr_lock);
 
     if (mask == 0u) return 0;
@@ -752,6 +770,11 @@ static int flush_pending_cmds(SessionCtx *ctx)
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_DELETE_AIDING, &pd, sizeof(pd));
         if (rc == 0) sent |= DIJUN_PEND_DEL_AIDING;
         diag_log("cmd-sent op=DELETE_AIDING flags=0x%x rc=%d", (unsigned)pd.flags, rc);
+    }
+    if (rc == 0 && (mask & DIJUN_PEND_SET_ID)) {
+        rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_SET_SET_ID, &pid, sizeof(pid));
+        if (rc == 0) sent |= DIJUN_PEND_SET_ID;
+        diag_log("cmd-sent op=SET_SET_ID type=%u rc=%d", (unsigned)pid.setid_type, rc);
     }
     if (rc == 0 && (mask & DIJUN_PEND_START)) {
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_START, NULL, 0u);
@@ -871,6 +894,9 @@ static void *gnss_rx_thread(void *raw)
             if (ctx->has_agnss_srv) {
                 ctx->pending_cmds |= DIJUN_PEND_AGNSS_SRV;
                 replay_agnss = 1u;
+            }
+            if (ctx->has_setid) {
+                ctx->pending_cmds |= DIJUN_PEND_SET_ID;
             }
             if (ctx->want_meas) {
                 ctx->pending_cmds |= DIJUN_PEND_MEAS_ENABLE;
@@ -1028,6 +1054,11 @@ static int dijun_enable_gnss(OhosGnssCallbackStruct *callbacks)
         ctx->pend_srv      = g_cached_agnss_srv;
         ctx->has_agnss_srv = 1u;
         ctx->pending_cmds |= DIJUN_PEND_AGNSS_SRV;
+    }
+    if (g_has_cached_setid) {
+        ctx->pend_setid = g_cached_setid;
+        ctx->has_setid  = 1u;
+        ctx->pending_cmds |= DIJUN_PEND_SET_ID;
     }
     g_active_ctx = ctx;
     pthread_mutex_unlock(&g_mgr_lock);
@@ -1264,9 +1295,33 @@ static int dijun_agnss_set_ref_loc(const void *refLoc)
 
 static int dijun_agnss_set_setid(uint16_t type, const char *setid, size_t len)
 {
-    (void)type;
-    (void)setid;
-    (void)len;
+    if (!setid || len == 0u || len >= sizeof(((DijunGnssWireSetId *)0)->setid)) {
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)setid[i];
+        if (c < 0x20u || c >= 0x7Fu) return -EINVAL;
+    }
+    DijunGnssWireSetId sid;
+    memset(&sid, 0, sizeof(sid));
+    sid.setid_type = type;
+    sid.reserved   = 0u;
+    memcpy(sid.setid, setid, len);
+    sid.setid[len] = '\0';
+
+    int has_ctx = 0;
+    pthread_mutex_lock(&g_mgr_lock);
+    g_cached_setid     = sid;
+    g_has_cached_setid = 1;
+    if (g_active_ctx) {
+        has_ctx = 1;
+        g_active_ctx->pend_setid = sid;
+        g_active_ctx->has_setid  = 1u;
+        g_active_ctx->pending_cmds |= DIJUN_PEND_SET_ID;
+        wake_ctx_locked(g_active_ctx);
+    }
+    pthread_mutex_unlock(&g_mgr_lock);
+    diag_log("agnss_set_setid cached type=%u len=%zu has_ctx=%d", (unsigned)type, len, has_ctx);
     return 0;
 }
 

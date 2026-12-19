@@ -265,7 +265,7 @@ static void make_sandbox_root(char *out, size_t cap)
 {
     const char *base = getenv("MOD09_TEST_TMPDIR");
     if (!base || !base[0]) {
-        base = "${UNIOHOS_WORKSPACE:-.}/.build_tmp/mod09_wsb";
+        base = "${PAEONIA_WORKSPACE:-${UNIOHOS_WORKSPACE:-.}}/.build_tmp/mod09_wsb";
     }
     mkdir_p(base);
     snprintf(out, cap, "%s/ut_%d_XXXXXX", base, (int)getpid());
@@ -829,7 +829,7 @@ static void test_t7_single_consumer_and_ipc(const char *root)
     tctx.policy.forward_wakeup_uinput = 1U;
     touch_aod_update_environment(&tctx, 0U, 100.0f, 0U, 0U);
     CHECK(touch_aod_handle_gesture_key(&tctx, TOUCH_KEY_WAKEUP, 31000ULL) == 0, "dt2w fwd");
-    CHECK(mkey.count == 1U && mkey.codes[0] == TOUCH_KEY_WAKEUP, "uinput emitted when forward=1");
+    CHECK(mkey.count == 1U && mkey.codes[0] == TOUCH_KEY_POWER, "uinput emitted KEY_POWER when forward=1");
 
     /* tp_host tap=0/1 relays FORCE_OFF without spam; aod.conf force_off=1 always wins */
     const char *t_off = "seq=1\ntap=0\n";

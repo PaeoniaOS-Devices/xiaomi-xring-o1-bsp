@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0
  * dijun_gnss_bridge.c - Track 5 Zero-Container Four-Tier GNSS & Native NLP Bridge
  *
- *   1. Pre-warms dijun_nlp_resolver AND triggers 6h MediaTek HTTPS :443 QEPO/EPO.DAT refresh
- *      on ENABLE/START so outdoor cold TTFF drops to ~3s and indoor/pure-NETWORK fixes return
- *      in <= 150ms with full field_flags = 0xFF + synthetic $GNGGA/$GNRMC.
+ *   1. Hardware-first GNSS acquisition window (3..5s, default 4s) paired with MediaTek HTTPS :443
+ *      QEPO/EPO.DAT refresh, P0-A anti-AGPS-poisoning (DIJUN_NLP_SRC_IP never caches or injects
+ *      hal2mnl 106, honest 5000..25000m accuracy), ZERO synthetic $GNGGA/$GNRMC NMEA sentences,
+ *      CLOCK_BOOTTIME timing, and embedded musl bionic_dnsproxyd for Sidecar QEPO/SUPL DNS.
  *   2. Zero Android container dependency (allow_container_assist = false by default).
  *   3. Eliminates 50Hz /dev/gps2scp poll storm and 5s root SQLite seed polling
  *      (seeding moved to standalone privilege-dropped oneshot dijun_loc_el2_seed),
@@ -39,17 +40,137 @@
 
 #include "dijun_gnss_proto.h"
 #include "dijun_nlp_resolver.h"
+#ifndef DIJUN_GNSS_BRIDGE_NO_MAIN
+#include "dijun_bionic_dnsproxyd.h"
+#endif
 
-#define GNSS_BRIDGE_BUILD_ID      "mod07-w1-gnss-bridge-20261205"
-#define GNSS_BRIDGE_LOG_MAX_BYTES 65536U
-#define DIJUN_GNSS_DEFAULT_SUPL_HOST "supl.bd-caict.com"
-#define DIJUN_GNSS_DEFAULT_SUPL_PORT 7275
-#define DIJUN_GNSS_DEFAULT_SUPL_TYPE 1u
+#define GNSS_BRIDGE_BUILD_ID          "fix-r8-r7-gnss-20261217"
+#define GNSS_BRIDGE_LOG_MAX_BYTES     65536U
+#define DIJUN_GNSS_HW_FIRST_WINDOW_MS 4000u
+#define DIJUN_GNSS_DEFAULT_SUPL_HOST  "supl.bd-caict.com"
+#define DIJUN_GNSS_DEFAULT_SUPL_PORT  7275
+#define DIJUN_GNSS_DEFAULT_SUPL_TYPE  1u
 
 static volatile sig_atomic_t g_stop = 0;
 static int    g_sig_pipe[2] = { -1, -1 };
 static size_t g_bridge_log_bytes = 0;
 static int    g_bridge_log_inited = 0;
+
+static pthread_mutex_t g_dns_priv_mu = PTHREAD_MUTEX_INITIALIZER;
+static char            g_dns_priv_path[DIJUN_NLP_PATH_MAX] = DIJUN_NLP_PRIVACY_DEFAULT_CONF;
+static int             g_dns_priv_base_offline = 0;
+static int             g_dns_priv_cached_offline = 0;
+static int             g_dns_priv_cached_present = 0;
+static time_t          g_dns_priv_mtime_sec = 0;
+static long            g_dns_priv_mtime_nsec = 0;
+static int64_t         g_dns_priv_size = -1;
+static uint64_t        g_dns_priv_ino = 0ULL;
+
+static void bridge_dnsproxy_init_priv_base(const char *conf_path, int base_offline, int cur_offline)
+{
+    pthread_mutex_lock(&g_dns_priv_mu);
+    if (conf_path && conf_path[0]) {
+        snprintf(g_dns_priv_path, sizeof(g_dns_priv_path), "%s", conf_path);
+    }
+    g_dns_priv_base_offline   = base_offline ? 1 : 0;
+    g_dns_priv_cached_offline = cur_offline ? 1 : 0;
+    g_dns_priv_cached_present = 0;
+    g_dns_priv_size           = -1;
+    pthread_mutex_unlock(&g_dns_priv_mu);
+}
+
+static void bridge_dnsproxy_sync_priv_hint(const char *conf_path, int offline_mode)
+{
+    pthread_mutex_lock(&g_dns_priv_mu);
+    if (conf_path && conf_path[0]) {
+        snprintf(g_dns_priv_path, sizeof(g_dns_priv_path), "%s", conf_path);
+    }
+    g_dns_priv_cached_offline = offline_mode ? 1 : 0;
+    pthread_mutex_unlock(&g_dns_priv_mu);
+}
+
+static int bridge_dnsproxy_is_offline(void *user)
+{
+    (void)user;
+    pthread_mutex_lock(&g_dns_priv_mu);
+    int offline = g_dns_priv_cached_offline;
+    if (g_dns_priv_path[0]) {
+        struct stat st;
+        if (lstat(g_dns_priv_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            int unchanged = (g_dns_priv_cached_present &&
+                             st.st_mtim.tv_sec == g_dns_priv_mtime_sec &&
+                             st.st_mtim.tv_nsec == g_dns_priv_mtime_nsec &&
+                             (int64_t)st.st_size == g_dns_priv_size &&
+                             (uint64_t)st.st_ino == g_dns_priv_ino);
+            if (!unchanged) {
+                int fd = open(g_dns_priv_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                if (fd >= 0) {
+                    struct stat fst;
+                    if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                        size_t cap = (fst.st_size > 0 && (size_t)fst.st_size < DIJUN_NLP_PRIVACY_MAX_BYTES)
+                                         ? (size_t)fst.st_size
+                                         : (size_t)DIJUN_NLP_PRIVACY_MAX_BYTES;
+                        char *buf = (char *)malloc(cap + 1u);
+                        if (buf) {
+                            size_t got = 0u;
+                            while (got < cap) {
+                                ssize_t rn = read(fd, buf + got, cap - got);
+                                if (rn < 0 && errno == EINTR) continue;
+                                if (rn <= 0) break;
+                                got += (size_t)rn;
+                            }
+                            buf[got] = '\0';
+                            int parsed = 0;
+                            int prc = dijun_nlp_parse_privacy_conf_text(buf, got, &parsed);
+                            if (prc == 1) {
+                                g_dns_priv_cached_offline = parsed ? 1 : 0;
+                            } else if (prc == 0) {
+                                /* R2-4: Comments-only/empty override reverts to base default. */
+                                g_dns_priv_cached_offline = g_dns_priv_base_offline;
+                            }
+                            offline = g_dns_priv_cached_offline;
+                            free(buf);
+                        }
+                        g_dns_priv_cached_present = 1;
+                        g_dns_priv_mtime_sec      = fst.st_mtim.tv_sec;
+                        g_dns_priv_mtime_nsec     = fst.st_mtim.tv_nsec;
+                        g_dns_priv_size           = (int64_t)fst.st_size;
+                        g_dns_priv_ino            = (uint64_t)fst.st_ino;
+                    }
+                    close(fd);
+                }
+            }
+        } else {
+            /* R2-4: Deleted/absent override file reverts cleanly to base default. */
+            if (g_dns_priv_cached_present) {
+                g_dns_priv_cached_present = 0;
+                g_dns_priv_size           = -1;
+                g_dns_priv_ino            = 0ULL;
+                g_dns_priv_cached_offline = g_dns_priv_base_offline;
+                offline = g_dns_priv_cached_offline;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_dns_priv_mu);
+    return offline;
+}
+
+#ifndef DIJUN_GNSS_BRIDGE_NO_MAIN
+static DijunBionicDnsProxy *g_dnsproxy = NULL;
+
+static uint32_t bridge_get_dnsproxy_queries(void)
+{
+    if (!g_dnsproxy) return 0u;
+    DijunDnsProxyStats st;
+    dijun_bionic_dnsproxyd_get_stats(g_dnsproxy, &st);
+    return (st.total_queries > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)st.total_queries;
+}
+#else
+static uint32_t bridge_get_dnsproxy_queries(void)
+{
+    return 0u;
+}
+#endif
 
 static void on_sig(int sig)
 {
@@ -74,9 +195,12 @@ static void drain_sig_pipe(void)
 typedef struct {
     const char *sock_path;
     const char *sidecar_sock;
+    const char *dnsproxyd_sock;
     const char *nmea_dev;
     const char *nlp_config;
     int         use_sidecar;
+    int         use_dnsproxyd;
+    int         dnsproxyd_explicit;
     int         allow_gps2scp_fallback;
     int         mock_mode;
     int         allow_self_uid;
@@ -96,12 +220,26 @@ typedef struct {
     uint32_t              agps_injected_count;
     uint32_t              nlp_emitted_count;
     uint32_t              hw_emitted_count;
+    uint32_t              cmd_start_tx;
+    uint32_t              nmea_rx_lines;
+    uint32_t              sv_in_view;
+    float                 max_cn0;
+    float                 avg_cn0;
+    uint32_t              mnl2hal_301_utc_req_cnt;
+    uint32_t              mnl2hal_1_reboot_cnt;
+    uint32_t              hal2mnl_501_502_cnt;
+    uint32_t              agps_ip_blocked_cnt;
 } NmeaState;
 
 static uint64_t monotonic_ms(void)
 {
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
@@ -110,6 +248,11 @@ static int64_t monotonic_ns(void)
 {
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    }
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
@@ -176,6 +319,130 @@ static void bridge_log(const char *fmt, ...)
         if (wn > 0) g_bridge_log_bytes += (size_t)wn;
         close(fd);
     }
+}
+
+typedef struct {
+    int         sc_connected;
+    int         nlp_enabled;
+    uint32_t    hw_emitted;
+    uint32_t    nlp_emitted;
+    uint32_t    nlp_miss;
+    int         last_src;
+    const char *last_stage;
+    const char *last_err_stage;
+    uint32_t    last_aps;
+    uint32_t    last_cells;
+    int         curl_rc;
+    int         http_code;
+    const char *curl_lib;
+    int         epo_rc;
+    size_t      epo_bytes;
+    int         epo_last_curl_rc;
+    int         epo_last_http_code;
+    int         epo_write_errno;
+    const char *epo_fail_stage;
+    uint32_t    cmd_start_tx;
+    uint32_t    nmea_rx_lines;
+    uint32_t    sv_in_view;
+    float       max_cn0;
+    float       avg_cn0;
+    uint32_t    mnl2hal_301_utc_req_cnt;
+    uint32_t    mnl2hal_1_reboot_cnt;
+    uint32_t    hal2mnl_501_502_cnt;
+    uint32_t    agps_ip_blocked_cnt;
+    uint32_t    qepo_dns_queries;
+    int         offline_privacy_mode;
+} GnssStatusMirror;
+
+/* Track 3D + R3-K: Atomic, privacy-safe 0644 diagnostic status mirror readable by uid=2000 shell
+ * without exposing 0770 /data/vendor/gnss. ZERO coordinates/MACs/PII, ZERO chmod/fchmod! */
+static void write_gnss_status_mirror(const GnssStatusMirror *st)
+{
+    if (!st) return;
+    const char *mpath = getenv("DIJUN_GNSS_STATUS_MIRROR");
+    if (!mpath || !mpath[0]) {
+        mpath = "/data/vendor/dijun/gnss_bridge.status";
+    }
+    if (bridge_path_has_dotdot(mpath)) return;
+    const char *slash = strrchr(mpath, '/');
+    char dir_path[256];
+    const char *base_name = mpath;
+    if (slash) {
+        size_t dlen = (size_t)(slash - mpath);
+        if (dlen == 0u) {
+            snprintf(dir_path, sizeof(dir_path), "/");
+        } else if (dlen < sizeof(dir_path)) {
+            memcpy(dir_path, mpath, dlen);
+            dir_path[dlen] = '\0';
+        } else {
+            return;
+        }
+        base_name = slash + 1;
+    } else {
+        snprintf(dir_path, sizeof(dir_path), ".");
+    }
+    if (!base_name[0] || base_name[0] == '.') return;
+    int dfd = open(dir_path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    struct stat est;
+    if (fstatat(dfd, base_name, &est, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(est.st_mode)) {
+        close(dfd);
+        return;
+    }
+    char tmp_name[128];
+    int fd = -1;
+    /* Process umask is fixed once to 0022 in single-threaded main() (zero multi-threaded umask race,
+     * zero chmod/fchmod), so openat(..., 0644) atomically creates exact 0644 files. */
+    uint64_t nonce = (uint64_t)monotonic_ns();
+    for (unsigned seq = 0u; seq < 8u; ++seq) {
+        int tn = snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp.%d.%llu.%u",
+                          base_name, (int)getpid(),
+                          (unsigned long long)(nonce & 0xFFFFFFFFULL), seq);
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp_name)) break;
+        fd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        close(dfd);
+        return;
+    }
+    const char *stage_s = (st->last_stage && st->last_stage[0]) ? st->last_stage : "none";
+    const char *err_s = (st->last_err_stage && st->last_err_stage[0]) ? st->last_err_stage : "none";
+    const char *lib_s = (st->curl_lib && st->curl_lib[0]) ? st->curl_lib : "none";
+    const char *epo_stage_s = (st->epo_fail_stage && st->epo_fail_stage[0]) ? st->epo_fail_stage : "none";
+    char line[1024];
+    int n = snprintf(line, sizeof(line),
+                     "build=%s sc_connected=%d nlp_enabled=%d hw_emitted=%u "
+                     "nlp_emitted=%u nlp_miss=%u last_src=%d last_stage=%s "
+                     "last_err_stage=%s last_aps=%u last_cells=%u curl_rc=%d "
+                     "http=%d lib=%s epo_rc=%d epo_bytes=%zu "
+                     "cmd_start_tx=%u nmea_rx_lines=%u sv_in_view=%u "
+                     "max_cn0=%.1f avg_cn0=%.1f "
+                     "mnl2hal_301_utc_req_cnt=%u mnl2hal_1_reboot_cnt=%u "
+                     "hal2mnl_501_502_cnt=%u agps_ip_blocked_cnt=%u "
+                     "qepo_dns_queries=%u offline_privacy_mode=%d "
+                     "epo_last_curl_rc=%d epo_last_http_code=%d epo_fail_stage=%s epo_write_errno=%d\n",
+                     GNSS_BRIDGE_BUILD_ID, st->sc_connected ? 1 : 0, st->nlp_enabled ? 1 : 0,
+                     st->hw_emitted, st->nlp_emitted, st->nlp_miss, st->last_src,
+                     stage_s, err_s, st->last_aps, st->last_cells, st->curl_rc,
+                     st->http_code, lib_s, st->epo_rc, st->epo_bytes,
+                     st->cmd_start_tx, st->nmea_rx_lines, st->sv_in_view,
+                     (double)(isfinite(st->max_cn0) ? st->max_cn0 : 0.0f),
+                     (double)(isfinite(st->avg_cn0) ? st->avg_cn0 : 0.0f),
+                     st->mnl2hal_301_utc_req_cnt, st->mnl2hal_1_reboot_cnt,
+                     st->hal2mnl_501_502_cnt, st->agps_ip_blocked_cnt,
+                     st->qepo_dns_queries, st->offline_privacy_mode ? 1 : 0,
+                     st->epo_last_curl_rc, st->epo_last_http_code, epo_stage_s, st->epo_write_errno);
+    int ok = 0;
+    if (n > 0 && (size_t)n < sizeof(line)) {
+        ssize_t wn = write(fd, line, (size_t)n);
+        ok = (wn == (ssize_t)n);
+    }
+    if (close(fd) != 0) ok = 0;
+    if (!ok || renameat(dfd, tmp_name, dfd, base_name) != 0) {
+        (void)unlinkat(dfd, tmp_name, 0);
+    }
+    close(dfd);
 }
 
 static int is_sidecar_binary_cci_dev(const char *path)
@@ -441,6 +708,88 @@ static int split_csv(char *line, char **fields, int max_fields)
     return cnt;
 }
 
+typedef struct {
+    int      nlp_enabled;
+    int      last_src;
+    int      last_fix_ok;
+    int      last_curl_rc;
+    int      last_http;
+    int      last_epo_rc;
+    int      last_epo_curl_rc;
+    int      last_epo_http_code;
+    int      last_epo_write_errno;
+    int      last_offline_priv;
+    uint32_t last_aps;
+    uint32_t last_cells;
+    size_t   last_epo_bytes;
+    uint64_t last_mirror_ms;
+    char     last_stage[32];
+    char     last_err_stage[32];
+    char     last_epo_fail_stage[16];
+    char     last_lib[48];
+} SessionMirrorCtx;
+
+static void flush_session_status_mirror(SessionMirrorCtx *mc, int sc_connected,
+                                        const NmeaState *ns, uint32_t nlp_miss,
+                                        const char *stage_override,
+                                        const char *err_override,
+                                        uint64_t now_ms)
+{
+    if (!mc || !ns) return;
+    GnssStatusMirror sm;
+    memset(&sm, 0, sizeof(sm));
+    sm.sc_connected         = sc_connected ? 1 : 0;
+    sm.nlp_enabled          = mc->nlp_enabled ? 1 : 0;
+    sm.hw_emitted           = ns->hw_emitted_count;
+    sm.nlp_emitted          = ns->nlp_emitted_count;
+    sm.nlp_miss             = nlp_miss;
+    sm.last_src             = mc->last_src;
+    sm.last_stage           = stage_override ? stage_override : mc->last_stage;
+    sm.last_err_stage       = err_override ? err_override : mc->last_err_stage;
+    sm.last_aps             = mc->last_aps;
+    sm.last_cells           = mc->last_cells;
+    sm.curl_rc              = mc->last_curl_rc;
+    sm.http_code            = mc->last_http;
+    sm.curl_lib             = mc->last_lib;
+    sm.epo_rc               = mc->last_epo_rc;
+    sm.epo_bytes            = mc->last_epo_bytes;
+    sm.epo_last_curl_rc     = mc->last_epo_curl_rc;
+    sm.epo_last_http_code   = mc->last_epo_http_code;
+    sm.epo_write_errno      = mc->last_epo_write_errno;
+    sm.epo_fail_stage       = mc->last_epo_fail_stage;
+    sm.cmd_start_tx            = ns->cmd_start_tx;
+    sm.nmea_rx_lines           = ns->nmea_rx_lines;
+    sm.sv_in_view              = ns->sv_in_view;
+    sm.max_cn0                 = ns->max_cn0;
+    sm.avg_cn0                 = ns->avg_cn0;
+    sm.mnl2hal_301_utc_req_cnt = ns->mnl2hal_301_utc_req_cnt;
+    sm.mnl2hal_1_reboot_cnt    = ns->mnl2hal_1_reboot_cnt;
+    sm.hal2mnl_501_502_cnt     = ns->hal2mnl_501_502_cnt;
+    sm.agps_ip_blocked_cnt     = ns->agps_ip_blocked_cnt;
+    sm.qepo_dns_queries        = bridge_get_dnsproxy_queries();
+    sm.offline_privacy_mode    = mc->last_offline_priv ? 1 : 0;
+    write_gnss_status_mirror(&sm);
+    mc->last_mirror_ms = now_ms;
+}
+
+static void update_sv_cn0_stats(NmeaState *st, const DijunGnssWireSvItem *items, uint32_t count)
+{
+    if (!st) return;
+    float max_c = 0.0f;
+    double sum_c = 0.0;
+    uint32_t pos_cnt = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        float c = items[i].cn0;
+        if (isfinite(c) && c > 0.0f && c <= 99.0f) {
+            if (c > max_c) max_c = c;
+            sum_c += (double)c;
+            pos_cnt++;
+        }
+    }
+    st->max_cn0 = max_c;
+    st->avg_cn0 = (pos_cnt > 0u) ? (float)(sum_c / (double)pos_cnt) : 0.0f;
+}
+
 static bool sv_is_used(const NmeaState *st, int16_t prn)
 {
     for (uint32_t i = 0; i < st->used_count; ++i) {
@@ -452,6 +801,7 @@ static bool sv_is_used(const NmeaState *st, int16_t prn)
 static void parse_nmea_line(NmeaState *st, const char *raw_line, int client_fd)
 {
     if (!verify_nmea_checksum(raw_line)) return;
+    st->nmea_rx_lines++;
 
     size_t nlen = strlen(raw_line);
     if (client_fd >= 0 && nlen > 0u && nlen < 512u) {
@@ -564,7 +914,8 @@ static void parse_nmea_line(NmeaState *st, const char *raw_line, int client_fd)
 
         int total_msgs = atoi(f[1]);
         int msg_num    = atoi(f[2]);
-        if (msg_num == 1 && st->sv_count >= OHOS_GNSS_MAX_SVS - 16u) st->sv_count = 0u;
+        int total_svs  = atoi(f[3]);
+        if (total_msgs <= 0 || msg_num <= 0 || total_svs < 0) return;
         char sig_id = '1';
         int sv_fields_end = nf;
         if (nf > 4 && ((nf - 4) % 4) == 1) {
@@ -572,6 +923,23 @@ static void parse_nmea_line(NmeaState *st, const char *raw_line, int client_fd)
             sv_fields_end = nf - 1;
         }
         float freq_hz = nmea411_carrier_freq(cons, sig_id);
+        if (msg_num == 1) {
+            /* Replace only prior entries for this (constellation, carrier_frequency) pair so
+             * an empty constellation ($GAGSV,1,1,00) never wipes other constellations, dual-band
+             * L1+L5 signals coexist, and repeated 1Hz epochs do not inflate sv_in_view. */
+            uint32_t keep = 0u;
+            for (uint32_t k = 0u; k < st->sv_count; ++k) {
+                if (st->svs[k].constellation_type == cons &&
+                    fabsf(st->svs[k].carrier_frequency - freq_hz) < 1.0f) {
+                    continue;
+                }
+                if (keep != k) {
+                    st->svs[keep] = st->svs[k];
+                }
+                keep++;
+            }
+            st->sv_count = keep;
+        }
 
         for (int i = 4; i + 3 < sv_fields_end && st->sv_count < OHOS_GNSS_MAX_SVS; i += 4) {
             if (!f[i][0]) continue;
@@ -588,13 +956,17 @@ static void parse_nmea_line(NmeaState *st, const char *raw_line, int client_fd)
                 sv->additional_info |= OHOS_SV_INFO_USED_IN_FIX;
             }
         }
-        if (msg_num >= total_msgs && st->sv_count > 0u && client_fd >= 0) {
-            uint8_t sbuf[sizeof(DijunGnssWireSvHdr) + OHOS_GNSS_MAX_SVS * sizeof(DijunGnssWireSvItem)];
-            DijunGnssWireSvHdr sh = { .count = st->sv_count, .reserved = 0u };
-            size_t blen = sizeof(sh) + (size_t)st->sv_count * sizeof(DijunGnssWireSvItem);
-            memcpy(sbuf, &sh, sizeof(sh));
-            memcpy(sbuf + sizeof(sh), st->svs, (size_t)st->sv_count * sizeof(DijunGnssWireSvItem));
-            (void)send_frame(client_fd, DIJUN_GNSS_EVT_SV_STATUS, sbuf, (uint32_t)blen);
+        if (msg_num >= total_msgs) {
+            st->sv_in_view = st->sv_count;
+            update_sv_cn0_stats(st, st->svs, st->sv_count);
+            if (st->sv_count > 0u && client_fd >= 0) {
+                uint8_t sbuf[sizeof(DijunGnssWireSvHdr) + OHOS_GNSS_MAX_SVS * sizeof(DijunGnssWireSvItem)];
+                DijunGnssWireSvHdr sh = { .count = st->sv_count, .reserved = 0u };
+                size_t blen = sizeof(sh) + (size_t)st->sv_count * sizeof(DijunGnssWireSvItem);
+                memcpy(sbuf, &sh, sizeof(sh));
+                memcpy(sbuf + sizeof(sh), st->svs, (size_t)st->sv_count * sizeof(DijunGnssWireSvItem));
+                (void)send_frame(client_fd, DIJUN_GNSS_EVT_SV_STATUS, sbuf, (uint32_t)blen);
+            }
         }
     }
 }
@@ -637,31 +1009,25 @@ static void emit_mock_dualband_fix(int client_fd, uint32_t seq)
     send_nmea_sentence(client_fd, "GNGGA,120000.00,3954.2520,N,11624.4440,E,1,08,0.8,48.5,M,0.0,M,,");
 }
 
-static void deg_to_nmea_dm(double deg, int is_lon, char *out, size_t cap, char *hemi)
-{
-    double a = fabs(deg);
-    int d = (int)a;
-    double m = (a - (double)d) * 60.0;
-    if (is_lon) {
-        *hemi = (deg < 0.0) ? 'W' : 'E';
-        snprintf(out, cap, "%03d%07.4f", d, m);
-    } else {
-        *hemi = (deg < 0.0) ? 'S' : 'N';
-        snprintf(out, cap, "%02d%07.4f", d, m);
-    }
-}
-
 static int emit_nlp_assisted_fix(int client_fd, int sc_fd, const DijunNlpFix *fix,
                                  int inject_agps, NmeaState *st)
 {
     if (!fix || client_fd < 0) return 0;
     DijunGnssWireLocation loc;
     memset(&loc, 0, sizeof(loc));
-    loc.field_flags         = 0xFFu;
-    loc.latitude            = fix->latitude;
-    loc.longitude           = fix->longitude;
-    loc.altitude            = fix->altitude;
-    loc.horizontal_accuracy = (fix->accuracy_m >= 8.0f) ? fix->accuracy_m : 10.0f;
+    loc.field_flags = OHOS_LOC_LAT_LON_VALID | OHOS_LOC_H_ACC_VALID | OHOS_LOC_V_ACC_VALID;
+    if (fix->has_altitude) {
+        loc.field_flags |= OHOS_LOC_ALTITUDE_VALID;
+    }
+    loc.latitude  = fix->latitude;
+    loc.longitude = fix->longitude;
+    loc.altitude  = fix->altitude;
+    if (fix->source == DIJUN_NLP_SRC_IP) {
+        /* P0-A: Honest city-level IP accuracy (5000..25000m); never fake 1500m. */
+        loc.horizontal_accuracy = dijun_nlp_clamp_ip_accuracy(fix->accuracy_m);
+    } else {
+        loc.horizontal_accuracy = (fix->accuracy_m >= 8.0f) ? fix->accuracy_m : 10.0f;
+    }
     loc.vertical_accuracy   = (fix->vertical_accuracy_m > 0.0f) ? fix->vertical_accuracy_m : 15.0f;
     loc.speed               = 0.0f;
     loc.bearing             = 0.0f;
@@ -670,26 +1036,9 @@ static int emit_nlp_assisted_fix(int client_fd, int sc_fd, const DijunNlpFix *fi
     loc.time_for_fix        = realtime_ms();
     loc.time_since_boot     = monotonic_ns();
     loc.time_uncertainty    = 10000000ULL;
+    /* P1: NEVER emit fake 6-SV $GNGGA/$GNRMC NMEA sentences for NLP fallback fixes
+     * (prevents single-shot location apps from prematurely sending STOP to hardware GNSS). */
     (void)send_frame(client_fd, DIJUN_GNSS_EVT_LOCATION, &loc, sizeof(loc));
-
-    char lat_dm[24], lon_dm[24];
-    char ns = 'N', ew = 'E';
-    deg_to_nmea_dm(fix->latitude, 0, lat_dm, sizeof(lat_dm), &ns);
-    deg_to_nmea_dm(fix->longitude, 1, lon_dm, sizeof(lon_dm), &ew);
-    time_t sec = (time_t)(loc.time_for_fix / 1000LL);
-    struct tm gmt;
-    memset(&gmt, 0, sizeof(gmt));
-    gmtime_r(&sec, &gmt);
-    char gga_body[160], rmc_body[160];
-    snprintf(gga_body, sizeof(gga_body),
-             "GNGGA,%02d%02d%02d.00,%s,%c,%s,%c,1,06,1.8,%.1f,M,0.0,M,,",
-             gmt.tm_hour, gmt.tm_min, gmt.tm_sec, lat_dm, ns, lon_dm, ew, fix->altitude);
-    snprintf(rmc_body, sizeof(rmc_body),
-             "GNRMC,%02d%02d%02d.00,A,%s,%c,%s,%c,0.0,0.0,%02d%02d%02d,,,A",
-             gmt.tm_hour, gmt.tm_min, gmt.tm_sec, lat_dm, ns, lon_dm, ew,
-             gmt.tm_mday, gmt.tm_mon + 1, (gmt.tm_year + 1900) % 100);
-    send_nmea_sentence(client_fd, gga_body);
-    send_nmea_sentence(client_fd, rmc_body);
 
     if (st) {
         st->nlp_emitted_count++;
@@ -701,13 +1050,22 @@ static int emit_nlp_assisted_fix(int client_fd, int sc_fd, const DijunNlpFix *fi
         }
     }
 
+    /* P0-A hard anti-AGPS-poisoning gate: pure IP fixes MUST NEVER be injected into T800 SAP! */
     if (inject_agps && sc_fd >= 0) {
-        DijunGnssWireAgpsLoc iloc;
-        memset(&iloc, 0, sizeof(iloc));
-        iloc.latitude   = fix->latitude;
-        iloc.longitude  = fix->longitude;
-        iloc.accuracy_m = loc.horizontal_accuracy;
-        return send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_LOCATION, &iloc, sizeof(iloc));
+        if (dijun_nlp_source_may_inject_agps(fix)) {
+            DijunGnssWireAgpsLoc iloc;
+            memset(&iloc, 0, sizeof(iloc));
+            iloc.latitude   = fix->latitude;
+            iloc.longitude  = fix->longitude;
+            iloc.accuracy_m = loc.horizontal_accuracy;
+            return send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_LOCATION, &iloc, sizeof(iloc));
+        } else if (fix->source == DIJUN_NLP_SRC_IP && st) {
+            st->agps_ip_blocked_cnt++;
+            if (st->agps_ip_blocked_cnt <= 3u || (st->agps_ip_blocked_cnt % 15u) == 0u) {
+                bridge_log("agps-inject-blocked reason=ip_source acc=%.1fm blocked=%u",
+                           (double)loc.horizontal_accuracy, st->agps_ip_blocked_cnt);
+            }
+        }
     }
     return 0;
 }
@@ -951,6 +1309,7 @@ typedef struct {
     DijunNlpResolver *nlp;
     /* Main -> worker requests */
     int               req_nlp;
+    int               req_nlp_active_loc;
     uint64_t          req_nlp_mono_ms;
     int64_t           req_nlp_utc_ms;
     int               req_epo;
@@ -977,6 +1336,11 @@ typedef struct {
     int               epo_done_flag;
     int               epo_rc;
     size_t            epo_bytes;
+    int               epo_last_curl_rc;
+    int               epo_last_http_code;
+    int               epo_write_errno;
+    char              epo_fail_stage[16];
+    int               offline_privacy_mode;
 } DijunNlpWorker;
 
 static int nlp_worker_should_cancel(void *user)
@@ -1002,7 +1366,7 @@ static void *nlp_worker_main(void *arg)
 {
     DijunNlpWorker *w = (DijunNlpWorker *)arg;
     for (;;) {
-        int do_learn = 0, do_nlp = 0, do_epo = 0;
+        int do_learn = 0, do_nlp = 0, do_epo = 0, n_active_loc = 0;
         double l_lat = 0.0, l_lon = 0.0, l_alt = 0.0;
         float l_acc = 0.0f;
         int64_t l_utc = 0, n_utc = 0, e_utc = 0;
@@ -1026,6 +1390,7 @@ static void *nlp_worker_main(void *arg)
             w->req_learn = 0;
         } else if (w->req_nlp) {
             do_nlp = 1;
+            n_active_loc = w->req_nlp_active_loc ? 1 : 0;
             n_mono = w->req_nlp_mono_ms;
             n_utc  = w->req_nlp_utc_ms;
             w->req_nlp = 0;
@@ -1043,6 +1408,7 @@ static void *nlp_worker_main(void *arg)
         } else if (do_nlp) {
             DijunNlpFix fix;
             memset(&fix, 0, sizeof(fix));
+            dijun_nlp_set_active_scan_context(w->nlp, n_active_loc, -1);
             int rc = dijun_nlp_resolve(w->nlp, n_mono, n_utc, &fix);
             uint64_t done_ms = monotonic_ms();
             pthread_mutex_lock(&w->mu);
@@ -1053,10 +1419,11 @@ static void *nlp_worker_main(void *arg)
                 w->result_fix     = fix;
                 w->result_mono_ms = done_ms;
             }
-            w->last_curl_rc   = w->nlp->last_curl_rc;
-            w->last_http_code = w->nlp->last_http_code;
-            w->last_n_aps     = w->nlp->last_n_aps;
-            w->last_n_cells   = w->nlp->last_n_cells;
+            w->last_curl_rc         = w->nlp->last_curl_rc;
+            w->last_http_code       = w->nlp->last_http_code;
+            w->last_n_aps           = w->nlp->last_n_aps;
+            w->last_n_cells         = w->nlp->last_n_cells;
+            w->offline_privacy_mode = w->nlp->cfg.offline_privacy_mode ? 1 : 0;
             snprintf(w->last_curl_lib, sizeof(w->last_curl_lib), "%s",
                      w->nlp->last_curl_lib[0] ? w->nlp->last_curl_lib : "none");
             snprintf(w->last_err_stage, sizeof(w->last_err_stage), "%s",
@@ -1066,13 +1433,27 @@ static void *nlp_worker_main(void *arg)
         } else if (do_epo) {
             int erc = dijun_nlp_maybe_refresh_epo(w->nlp, e_mono, e_utc);
             pthread_mutex_lock(&w->mu);
-            w->epo_done_flag  = 1;
-            w->epo_rc         = erc;
-            w->epo_bytes      = w->nlp->last_epo_bytes;
-            w->last_curl_rc   = w->nlp->last_curl_rc;
-            w->last_http_code = w->nlp->last_http_code;
-            snprintf(w->last_curl_lib, sizeof(w->last_curl_lib), "%s",
-                     w->nlp->last_curl_lib[0] ? w->nlp->last_curl_lib : "none");
+            w->epo_done_flag        = 1;
+            w->epo_rc               = erc;
+            w->epo_bytes            = w->nlp->last_epo_bytes;
+            w->epo_last_curl_rc     = w->nlp->epo_last_curl_rc;
+            w->epo_last_http_code   = w->nlp->epo_last_http_code;
+            w->epo_write_errno      = w->nlp->epo_write_errno;
+            snprintf(w->epo_fail_stage, sizeof(w->epo_fail_stage), "%s",
+                     w->nlp->epo_fail_stage[0] ? w->nlp->epo_fail_stage : "none");
+            w->offline_privacy_mode = w->nlp->cfg.offline_privacy_mode ? 1 : 0;
+            if (erc == -EPERM) {
+                snprintf(w->last_err_stage, sizeof(w->last_err_stage), "privacy_block");
+            } else {
+                if (w->offline_privacy_mode == 0 &&
+                    strcmp(w->last_err_stage, "privacy_block") == 0) {
+                    w->last_err_stage[0] = '\0';
+                }
+                if (w->last_err_stage[0] == '\0' && w->nlp->last_err_stage[0] != '\0') {
+                    snprintf(w->last_err_stage, sizeof(w->last_err_stage), "%s",
+                             w->nlp->last_err_stage);
+                }
+            }
             pthread_mutex_unlock(&w->mu);
             nlp_worker_notify_main(w);
         }
@@ -1108,6 +1489,7 @@ static int nlp_worker_start(DijunNlpWorker *w, DijunNlpResolver *nlp)
     }
     w->inited = 1;
     w->nlp    = nlp;
+    w->offline_privacy_mode = nlp->cfg.offline_privacy_mode ? 1 : 0;
     nlp->cancel_fn   = nlp_worker_should_cancel;
     nlp->cancel_user = w;
     if (pthread_create(&w->tid, NULL, nlp_worker_main, w) != 0) {
@@ -1150,14 +1532,16 @@ static void nlp_worker_stop(DijunNlpWorker *w)
     w->inited = 0;
 }
 
-static void nlp_worker_request_nlp(DijunNlpWorker *w, uint64_t now_mono, int64_t now_utc)
+static void nlp_worker_request_nlp(DijunNlpWorker *w, uint64_t now_mono, int64_t now_utc,
+                                   int active_loc)
 {
     if (!w || !w->running) return;
     pthread_mutex_lock(&w->mu);
     if (!w->stop && !w->nlp_in_flight) {
-        w->req_nlp         = 1;
-        w->req_nlp_mono_ms = now_mono;
-        w->req_nlp_utc_ms  = now_utc;
+        w->req_nlp            = 1;
+        w->req_nlp_active_loc = active_loc ? 1 : 0;
+        w->req_nlp_mono_ms    = now_mono;
+        w->req_nlp_utc_ms     = now_utc;
         pthread_cond_signal(&w->cv);
     }
     pthread_mutex_unlock(&w->mu);
@@ -1310,6 +1694,27 @@ static void wake_sidecar_retry(uint64_t now_ms, int *backoff_idx, int *suspended
     *next_try_ms = (now_ms >= earliest) ? now_ms : earliest;
 }
 
+static int sync_privacy_and_net_to_sidecar(int sc_fd, int offline_priv)
+{
+    if (sc_fd < 0) return -ENOTCONN;
+    DijunGnssWirePrivacyMode pm;
+    memset(&pm, 0, sizeof(pm));
+    pm.offline_privacy_mode = offline_priv ? 1u : 0u;
+    if (send_frame(sc_fd, DIJUN_GNSS_CMD_SET_PRIVACY_MODE, &pm, sizeof(pm)) != 0) {
+        return -EPIPE;
+    }
+    DijunGnssWireNetState ns;
+    memset(&ns, 0, sizeof(ns));
+    ns.network_handle = 1ULL;
+    ns.is_connected   = offline_priv ? 0u : 1u;
+    ns.available      = offline_priv ? 0u : 1u;
+    ns.capabilities   = (uint16_t)(MTK_NET_CAP_NOT_METERED | MTK_NET_CAP_NOT_ROAMING);
+    if (send_frame(sc_fd, DIJUN_GNSS_CMD_UPDATE_NET_STATE, &ns, sizeof(ns)) != 0) {
+        return -EPIPE;
+    }
+    return 0;
+}
+
 static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                         DijunNlpResolver *nlp, DijunAgnssServerCache *agnss_cache)
 {
@@ -1338,9 +1743,13 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
     /* Snapshot immutable NLP config and previous session fix BEFORE starting worker thread */
     int      nlp_enabled     = (!cfg->mock_mode && nlp && nlp->cfg.enabled) ? 1 : 0;
     int      nlp_inject_agps = (nlp_enabled && nlp->cfg.inject_agps_ref_loc) ? 1 : 0;
-    uint32_t nlp_delay_ms    = (cfg->nlp_delay_override_ms >= 0)
-                                   ? (uint32_t)cfg->nlp_delay_override_ms
-                                   : (nlp_enabled ? nlp->cfg.fallback_delay_ms : 150u);
+    /* P1: 3..5s hardware-first acquisition window (default 4000ms) unless CLI overrides */
+    uint32_t nlp_delay_ms    = DIJUN_GNSS_HW_FIRST_WINDOW_MS;
+    if (cfg->nlp_delay_override_ms >= 0) {
+        nlp_delay_ms = (uint32_t)cfg->nlp_delay_override_ms;
+    } else if (nlp_enabled && nlp->cfg.fallback_delay_ms >= 3000u && nlp->cfg.fallback_delay_ms <= 5000u) {
+        nlp_delay_ms = nlp->cfg.fallback_delay_ms;
+    }
     DijunNlpFix cached_nlp_fix;
     memset(&cached_nlp_fix, 0, sizeof(cached_nlp_fix));
     int      has_cached_nlp_fix = 0;
@@ -1351,6 +1760,32 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
         cached_nlp_mono_ms = nlp->last_resolve_mono_ms;
     }
 
+    if (nlp) {
+        (void)dijun_nlp_reload_privacy_conf(nlp, 0);
+        bridge_dnsproxy_init_priv_base(nlp->cfg.privacy_conf_path,
+                                       nlp->privacy_conf_present ? 0 : nlp->cfg.offline_privacy_mode,
+                                       nlp->cfg.offline_privacy_mode);
+    }
+
+    SessionMirrorCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.nlp_enabled       = nlp_enabled;
+    mctx.last_src          = has_cached_nlp_fix ? (int)cached_nlp_fix.source : 0;
+    mctx.last_fix_ok       = has_cached_nlp_fix ? 1 : 0;
+    mctx.last_epo_rc        = nlp ? nlp->last_epo_rc : 0;
+    mctx.last_epo_bytes     = nlp ? nlp->last_epo_bytes : 0u;
+    mctx.last_epo_curl_rc    = nlp ? nlp->epo_last_curl_rc : 0;
+    mctx.last_epo_http_code  = nlp ? nlp->epo_last_http_code : 0;
+    mctx.last_epo_write_errno = nlp ? nlp->epo_write_errno : 0;
+    snprintf(mctx.last_epo_fail_stage, sizeof(mctx.last_epo_fail_stage), "%s",
+             (nlp && nlp->epo_fail_stage[0]) ? nlp->epo_fail_stage : "none");
+    mctx.last_offline_priv = (nlp && nlp->cfg.offline_privacy_mode) ? 1 : 0;
+    snprintf(mctx.last_stage, sizeof(mctx.last_stage), "%s", has_cached_nlp_fix ? "last_fix" : "startup");
+    snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "%s",
+             dijun_nlp_classify_err_stage(mctx.last_stage, mctx.last_offline_priv,
+                                          0u, 0u, 0, 0, mctx.last_fix_ok));
+    snprintf(mctx.last_lib, sizeof(mctx.last_lib), "%s", dijun_nlp_curl_lib_name());
+
     DijunNlpWorker nlp_worker;
     memset(&nlp_worker, 0, sizeof(nlp_worker));
     nlp_worker.wake_pipe[0] = -1;
@@ -1358,6 +1793,7 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
     if (nlp_enabled) {
         if (nlp_worker_start(&nlp_worker, nlp) != 0) {
             nlp_enabled = 0;
+            mctx.nlp_enabled = 0;
         }
     }
 
@@ -1395,12 +1831,20 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                 sc_fd = cfd;
                 sc_connected_ms = now;
                 sc_got_frame = 0;
+                /* R2-5: Probe latest nlp_privacy.conf synchronously before replaying to Sidecar. */
+                mctx.last_offline_priv = bridge_dnsproxy_is_offline(NULL) ? 1 : 0;
                 int replay_ok = 1;
                 DijunGnssWireAgnssServer cached_srv;
                 uint64_t cached_gen = 0ULL;
                 int has_srv = agnss_cache_snapshot(agnss_cache, &cached_srv, &cached_gen, NULL);
-                bridge_log("sidecar_connected=%s enabled=%d started=%d meas=%d has_agnss=%d",
-                           cfg->sidecar_sock, enabled, started, meas_enabled, has_srv);
+                bridge_log("sidecar_connected=%s enabled=%d started=%d meas=%d has_agnss=%d priv=%d",
+                           cfg->sidecar_sock, enabled, started, meas_enabled, has_srv,
+                           mctx.last_offline_priv);
+                if (replay_ok) {
+                    if (sync_privacy_and_net_to_sidecar(sc_fd, mctx.last_offline_priv) != 0) {
+                        replay_ok = 0;
+                    }
+                }
                 if (replay_ok && (enabled || started)) {
                     if (send_frame(sc_fd, DIJUN_GNSS_CMD_ENABLE, NULL, 0u) != 0) replay_ok = 0;
                 }
@@ -1428,7 +1872,14 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                     if (send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_TIME, &itime, sizeof(itime)) != 0 ||
                         send_frame(sc_fd, DIJUN_GNSS_CMD_START, NULL, 0u) != 0) {
                         replay_ok = 0;
+                    } else {
+                        nstate.cmd_start_tx++;
+                        flush_session_status_mirror(&mctx, 1, &nstate, nlp_miss_cnt,
+                                                    NULL, NULL, monotonic_ms());
                     }
+                } else if (replay_ok) {
+                    flush_session_status_mirror(&mctx, 1, &nstate, nlp_miss_cnt,
+                                                NULL, NULL, monotonic_ms());
                 }
                 if (!replay_ok) {
                     sc_last_drop_ms = monotonic_ms();
@@ -1508,18 +1959,24 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
         /* Drain async NLP / EPO worker completions without blocking event loop */
         if (nlp_idx >= 0 && (pfds[nlp_idx].revents & POLLIN) != 0) {
             nlp_worker_drain_pipe(&nlp_worker);
-            int got_res = 0, res_ok = 0, got_epo = 0, epo_rc = 0;
-            int l_curl_rc = 0, l_http = 0;
-            uint32_t l_aps = 0u, l_cells = 0u;
-            size_t epo_bytes = 0u;
+            int got_res = 0, res_ok = 0, got_epo = 0, epo_rc = mctx.last_epo_rc;
+            int epo_curl_rc = mctx.last_epo_curl_rc, epo_http = mctx.last_epo_http_code;
+            int epo_werrno = mctx.last_epo_write_errno;
+            int l_curl_rc = mctx.last_curl_rc, l_http = mctx.last_http;
+            int l_off_priv = mctx.last_offline_priv;
+            uint32_t l_aps = mctx.last_aps, l_cells = mctx.last_cells;
+            size_t epo_bytes = mctx.last_epo_bytes;
             uint64_t res_ms = 0ULL;
             DijunNlpFix res_fix;
-            char l_lib[48], l_stage[32];
+            char l_lib[48], l_stage[32], epo_stage[16];
             memset(&res_fix, 0, sizeof(res_fix));
-            l_lib[0] = '\0';
-            l_stage[0] = '\0';
+            snprintf(l_lib, sizeof(l_lib), "%s", mctx.last_lib);
+            snprintf(l_stage, sizeof(l_stage), "%s", mctx.last_stage);
+            snprintf(epo_stage, sizeof(epo_stage), "%s",
+                     mctx.last_epo_fail_stage[0] ? mctx.last_epo_fail_stage : "none");
 
             pthread_mutex_lock(&nlp_worker.mu);
+            l_off_priv = nlp_worker.offline_privacy_mode ? 1 : 0;
             if (nlp_worker.has_result) {
                 got_res    = 1;
                 res_ok     = nlp_worker.result_ok;
@@ -1534,25 +1991,66 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                 nlp_worker.has_result = 0;
             }
             if (nlp_worker.epo_done_flag) {
-                got_epo   = 1;
-                epo_rc    = nlp_worker.epo_rc;
-                epo_bytes = nlp_worker.epo_bytes;
+                got_epo     = 1;
+                epo_rc      = nlp_worker.epo_rc;
+                epo_bytes   = nlp_worker.epo_bytes;
+                epo_curl_rc = nlp_worker.epo_last_curl_rc;
+                epo_http    = nlp_worker.epo_last_http_code;
+                epo_werrno  = nlp_worker.epo_write_errno;
+                snprintf(epo_stage, sizeof(epo_stage), "%s",
+                         nlp_worker.epo_fail_stage[0] ? nlp_worker.epo_fail_stage : "none");
                 if (!got_res) {
-                    l_curl_rc = nlp_worker.last_curl_rc;
-                    l_http    = nlp_worker.last_http_code;
-                    snprintf(l_lib, sizeof(l_lib), "%s", nlp_worker.last_curl_lib);
+                    if (epo_rc == -EPERM) {
+                        snprintf(l_stage, sizeof(l_stage), "privacy_block");
+                    } else if (l_off_priv == 0 && strcmp(l_stage, "privacy_block") == 0) {
+                        snprintf(l_stage, sizeof(l_stage), "%s",
+                                 nlp_worker.last_err_stage[0] ? nlp_worker.last_err_stage : "none");
+                    } else if ((strcmp(l_stage, "startup") == 0 || strcmp(l_stage, "none") == 0) &&
+                               nlp_worker.last_err_stage[0]) {
+                        snprintf(l_stage, sizeof(l_stage), "%s", nlp_worker.last_err_stage);
+                    }
                 }
                 nlp_worker.epo_done_flag = 0;
             }
             pthread_mutex_unlock(&nlp_worker.mu);
 
+            int prev_offline_priv = mctx.last_offline_priv;
+            mctx.last_offline_priv = l_off_priv;
+            if (l_off_priv != prev_offline_priv) {
+                bridge_dnsproxy_sync_priv_hint(NULL, l_off_priv);
+                if (sc_fd >= 0 && sync_privacy_and_net_to_sidecar(sc_fd, l_off_priv) != 0) {
+                    sc_last_drop_ms = monotonic_ms();
+                    drop_sidecar_conn(&sc_fd, sc_last_drop_ms, sc_connected_ms, sc_got_frame,
+                                      &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
+                                      active_stream, agnss_cache);
+                }
+            }
             if (got_epo) {
-                bridge_log("epo-refresh rc=%d bytes=%zu curl_rc=%d http=%d lib=%s",
-                           epo_rc, epo_bytes, l_curl_rc, l_http, l_lib);
+                mctx.last_epo_rc        = epo_rc;
+                mctx.last_epo_bytes     = epo_bytes;
+                mctx.last_epo_curl_rc    = epo_curl_rc;
+                mctx.last_epo_http_code  = epo_http;
+                mctx.last_epo_write_errno = epo_werrno;
+                snprintf(mctx.last_epo_fail_stage, sizeof(mctx.last_epo_fail_stage), "%s", epo_stage);
+                if (!got_res) {
+                    snprintf(mctx.last_stage, sizeof(mctx.last_stage), "%s", l_stage);
+                    snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "%s",
+                             dijun_nlp_classify_err_stage(mctx.last_stage, mctx.last_offline_priv,
+                                                          mctx.last_aps, mctx.last_cells,
+                                                          mctx.last_curl_rc, mctx.last_http,
+                                                          (epo_rc == -EPERM) ? 0 : mctx.last_fix_ok));
+                }
+                bridge_log("epo-refresh rc=%d bytes=%zu epo_curl_rc=%d epo_http=%d stage=%s write_errno=%d lib=%s priv=%d",
+                           epo_rc, epo_bytes, epo_curl_rc, epo_http, epo_stage, epo_werrno, l_lib, mctx.last_offline_priv);
+                if (!got_res) {
+                    flush_session_status_mirror(&mctx, sc_fd >= 0, &nstate, nlp_miss_cnt,
+                                                NULL, NULL, monotonic_ms());
+                }
             }
             if (got_res) {
                 uint64_t rnow = monotonic_ms();
-                if (res_ok && is_valid_bridge_lat_lon(res_fix.latitude, res_fix.longitude)) {
+                int valid_res = (res_ok && is_valid_bridge_lat_lon(res_fix.latitude, res_fix.longitude)) ? 1 : 0;
+                if (valid_res) {
                     cached_nlp_fix     = res_fix;
                     has_cached_nlp_fix = 1;
                     cached_nlp_mono_ms = res_ms;
@@ -1568,26 +2066,58 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                         }
                         next_nlp_emit_ms = rnow + 2000ULL;
                     } else if (enabled && sc_fd >= 0 && nlp_inject_agps) {
-                        DijunGnssWireAgpsLoc iloc;
-                        memset(&iloc, 0, sizeof(iloc));
-                        iloc.latitude   = cached_nlp_fix.latitude;
-                        iloc.longitude  = cached_nlp_fix.longitude;
-                        iloc.accuracy_m = (cached_nlp_fix.accuracy_m >= 8.0f) ? cached_nlp_fix.accuracy_m : 10.0f;
-                        if (send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_LOCATION, &iloc, sizeof(iloc)) != 0) {
-                            sc_last_drop_ms = rnow;
-                            drop_sidecar_conn(&sc_fd, rnow, sc_connected_ms, sc_got_frame,
-                                              &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
-                                              active_stream, agnss_cache);
+                        /* P0-A hard anti-AGPS-poisoning gate on pre-START injection path too */
+                        if (dijun_nlp_source_may_inject_agps(&cached_nlp_fix)) {
+                            DijunGnssWireAgpsLoc iloc;
+                            memset(&iloc, 0, sizeof(iloc));
+                            iloc.latitude   = cached_nlp_fix.latitude;
+                            iloc.longitude  = cached_nlp_fix.longitude;
+                            iloc.accuracy_m = (cached_nlp_fix.accuracy_m >= 8.0f) ? cached_nlp_fix.accuracy_m : 10.0f;
+                            if (send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_LOCATION, &iloc, sizeof(iloc)) != 0) {
+                                sc_last_drop_ms = rnow;
+                                drop_sidecar_conn(&sc_fd, rnow, sc_connected_ms, sc_got_frame,
+                                                  &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
+                                                  active_stream, agnss_cache);
+                            }
+                        } else if (cached_nlp_fix.source == DIJUN_NLP_SRC_IP) {
+                            nstate.agps_ip_blocked_cnt++;
+                            if (nstate.agps_ip_blocked_cnt <= 3u || (nstate.agps_ip_blocked_cnt % 15u) == 0u) {
+                                bridge_log("agps-inject-blocked reason=ip_source_prestart acc=%.1fm blocked=%u",
+                                           (double)cached_nlp_fix.accuracy_m, nstate.agps_ip_blocked_cnt);
+                            }
                         }
                     }
                 } else {
                     nlp_miss_cnt++;
                     if (nlp_miss_cnt <= 5u || (nlp_miss_cnt % 15u) == 0u) {
-                        bridge_log("nlp-miss#%u stage=%s aps=%u cells=%u curl_rc=%d http=%d lib=%s",
-                                   nlp_miss_cnt, l_stage, l_aps, l_cells, l_curl_rc, l_http, l_lib);
+                        bridge_log("nlp-miss#%u stage=%s aps=%u cells=%u curl_rc=%d http=%d lib=%s priv=%d",
+                                   nlp_miss_cnt, l_stage, l_aps, l_cells, l_curl_rc, l_http, l_lib,
+                                   mctx.last_offline_priv);
                     }
                     next_nlp_emit_ms = rnow + 2000ULL;
                 }
+                mctx.last_src     = valid_res ? (int)res_fix.source : 0;
+                mctx.last_fix_ok  = valid_res;
+                mctx.last_aps     = l_aps;
+                mctx.last_cells   = l_cells;
+                mctx.last_curl_rc = l_curl_rc;
+                mctx.last_http    = l_http;
+                snprintf(mctx.last_lib, sizeof(mctx.last_lib), "%s", l_lib);
+                snprintf(mctx.last_stage, sizeof(mctx.last_stage), "%s", l_stage);
+                if (!valid_res && strcmp(l_stage, "rate_limited") == 0 &&
+                    (strcmp(mctx.last_err_stage, "net_offline") == 0 ||
+                     strcmp(mctx.last_err_stage, "no_aps_cells") == 0 ||
+                     (mctx.last_offline_priv != 0 && strcmp(mctx.last_err_stage, "privacy_block") == 0) ||
+                     strcmp(mctx.last_err_stage, "api_parse") == 0)) {
+                    /* Preserve active concrete failure root cause across rate-limited retries. */
+                } else {
+                    snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "%s",
+                             dijun_nlp_classify_err_stage(mctx.last_stage, mctx.last_offline_priv,
+                                                          mctx.last_aps, mctx.last_cells,
+                                                          mctx.last_curl_rc, mctx.last_http, valid_res));
+                }
+                flush_session_status_mirror(&mctx, sc_fd >= 0, &nstate, nlp_miss_cnt,
+                                            NULL, NULL, rnow);
             }
         }
 
@@ -1611,6 +2141,19 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                                        &next_sc_try_ms, sc_last_drop_ms);
                 }
                 bridge_log("cmd=ENABLE sc_fd=%d", sc_fd >= 0 ? 1 : 0);
+                {
+                    /* R2-5: Sync live privacy toggle to Sidecar before ENABLE triggers hal2mnl 501/502. */
+                    int live_priv = bridge_dnsproxy_is_offline(NULL) ? 1 : 0;
+                    if (live_priv != mctx.last_offline_priv) {
+                        mctx.last_offline_priv = live_priv;
+                        if (sc_fd >= 0 && sync_privacy_and_net_to_sidecar(sc_fd, live_priv) != 0) {
+                            sc_last_drop_ms = cnow;
+                            drop_sidecar_conn(&sc_fd, cnow, sc_connected_ms, sc_got_frame,
+                                              &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
+                                              1, agnss_cache);
+                        }
+                    }
+                }
                 if (sc_fd >= 0 && send_frame(sc_fd, DIJUN_GNSS_CMD_ENABLE, NULL, 0u) != 0) {
                     sc_last_drop_ms = cnow;
                     drop_sidecar_conn(&sc_fd, cnow, sc_connected_ms, sc_got_frame,
@@ -1632,7 +2175,8 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                 }
                 if (nlp_enabled) {
                     int64_t prtc = realtime_ms();
-                    nlp_worker_request_nlp(&nlp_worker, cnow, prtc);
+                    /* ENABLE warmup: passive only (active_loc=0; never trigger Wi-Fi scan on idle enable) */
+                    nlp_worker_request_nlp(&nlp_worker, cnow, prtc, 0);
                     nlp_worker_request_epo(&nlp_worker, cnow, prtc);
                     next_epo_check_ms = cnow + 300000ULL;
                 }
@@ -1677,38 +2221,51 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                     }
                 }
                 if (sc_fd >= 0) {
+                    /* R2-5: Sync live privacy toggle to Sidecar BEFORE CMD_START so SET_POSITION_MODE
+                     * (108) always uses the latest STANDALONE vs MS_BASED setting! */
+                    int live_priv = bridge_dnsproxy_is_offline(NULL) ? 1 : 0;
+                    int priv_sync_ok = 1;
+                    if (live_priv != mctx.last_offline_priv) {
+                        mctx.last_offline_priv = live_priv;
+                        if (sync_privacy_and_net_to_sidecar(sc_fd, live_priv) != 0) {
+                            priv_sync_ok = 0;
+                        }
+                    }
                     DijunGnssWireAgpsTime itime;
                     itime.time_ms        = realtime_ms();
                     itime.time_ref_ms    = (int64_t)start_mono_ms;
                     itime.uncertainty_ms = 500;
                     itime.reserved       = 0u;
-                    if (send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_TIME, &itime, sizeof(itime)) != 0 ||
+                    if (!priv_sync_ok ||
+                        send_frame(sc_fd, DIJUN_GNSS_CMD_INJECT_TIME, &itime, sizeof(itime)) != 0 ||
                         send_frame(sc_fd, DIJUN_GNSS_CMD_START, NULL, 0u) != 0) {
                         sc_last_drop_ms = cnow;
                         drop_sidecar_conn(&sc_fd, cnow, sc_connected_ms, sc_got_frame,
                                           &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
                                           1, agnss_cache);
+                    } else {
+                        nstate.cmd_start_tx++;
                     }
                 }
-                /* Fast <= 150ms path: emit cached warm fix immediately or kick async NLP worker */
-                if (nlp_enabled && nstate.last_hw_fix_ms == 0ULL &&
-                    has_cached_nlp_fix && start_mono_ms >= cached_nlp_mono_ms &&
-                    (start_mono_ms - cached_nlp_mono_ms) <= 120000ULL &&
-                    cfg->nlp_delay_override_ms < 0) {
-                    if (emit_nlp_assisted_fix(client_fd, sc_fd, &cached_nlp_fix,
-                                              nlp_inject_agps, &nstate) != 0) {
-                        sc_last_drop_ms = monotonic_ms();
-                        drop_sidecar_conn(&sc_fd, sc_last_drop_ms, sc_connected_ms, sc_got_frame,
-                                          &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
-                                          1, agnss_cache);
-                    }
-                    next_nlp_emit_ms = start_mono_ms + 2000ULL;
-                } else if (nlp_enabled) {
-                    nlp_worker_request_nlp(&nlp_worker, cnow, realtime_ms());
+                /* P1: Always honor hardware-first acquisition window (start_mono_ms + nlp_delay_ms)
+                 * instead of jumping ahead with 0ms warm NLP; warm up NLP worker asynchronously
+                 * in background so fallback is ready only if hardware GNSS does not fix in time. */
+                if (nlp_enabled) {
+                    nlp_worker_request_nlp(&nlp_worker, cnow, realtime_ms(), 1);
                 }
+                flush_session_status_mirror(&mctx, sc_fd >= 0, &nstate, nlp_miss_cnt,
+                                            NULL, NULL, monotonic_ms());
             } else if (hdr.msg_type == DIJUN_GNSS_CMD_STOP) {
                 started = 0;
-                bridge_log("cmd=STOP hw=%u nlp=%u", nstate.hw_emitted_count, nstate.nlp_emitted_count);
+                bridge_log("cmd=STOP hw=%u nlp=%u cmd_start_tx=%u nmea=%u sv=%u",
+                           nstate.hw_emitted_count, nstate.nlp_emitted_count,
+                           nstate.cmd_start_tx, nstate.nmea_rx_lines, nstate.sv_in_view);
+                snprintf(mctx.last_stage, sizeof(mctx.last_stage), "stopped");
+                if (strcmp(mctx.last_err_stage, "startup") == 0) {
+                    snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "stopped");
+                }
+                flush_session_status_mirror(&mctx, sc_fd >= 0, &nstate, nlp_miss_cnt,
+                                            NULL, NULL, cnow);
                 DijunGnssWireStatus ws = { .status = OHOS_GNSS_STATUS_SESSION_END, .reserved = 0u };
                 (void)send_frame(client_fd, DIJUN_GNSS_EVT_STATUS, &ws, sizeof(ws));
                 if (sc_fd >= 0 && send_frame(sc_fd, DIJUN_GNSS_CMD_STOP, NULL, 0u) != 0) {
@@ -1784,7 +2341,7 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                     ack.injected_count = nstate.agps_injected_count;
                 }
                 (void)send_frame(client_fd, DIJUN_GNSS_EVT_AGPS_ACK, &ack, sizeof(ack));
-            } else if (hdr.msg_type >= DIJUN_GNSS_CMD_INJECT_TIME && hdr.msg_type <= DIJUN_GNSS_CMD_DELETE_AIDING) {
+            } else if (hdr.msg_type >= DIJUN_GNSS_CMD_INJECT_TIME && hdr.msg_type <= DIJUN_GNSS_CMD_SET_SET_ID) {
                 DijunGnssWireAgpsAck ack;
                 memset(&ack, 0, sizeof(ack));
                 ack.cmd_opcode = hdr.msg_type;
@@ -1798,6 +2355,8 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                     min_len = sizeof(DijunGnssWireRefLoc);
                 } else if (hdr.msg_type == DIJUN_GNSS_CMD_DELETE_AIDING) {
                     min_len = sizeof(DijunGnssWireDeleteAiding);
+                } else if (hdr.msg_type == DIJUN_GNSS_CMD_SET_SET_ID) {
+                    min_len = sizeof(DijunGnssWireSetId);
                 }
                 if (hdr.payload_len < min_len) {
                     valid = 0;
@@ -1812,6 +2371,13 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                     memcpy(&iloc, io_buf, sizeof(iloc));
                     if (!is_valid_bridge_lat_lon(iloc.latitude, iloc.longitude) ||
                         !isfinite(iloc.accuracy_m) || iloc.accuracy_m < 0.0f || iloc.accuracy_m > 50000.0f) {
+                        valid = 0;
+                    }
+                } else if (hdr.msg_type == DIJUN_GNSS_CMD_SET_SET_ID) {
+                    DijunGnssWireSetId sid;
+                    memcpy(&sid, io_buf, sizeof(sid));
+                    size_t slen = strnlen(sid.setid, sizeof(sid.setid));
+                    if (slen == 0u || slen >= sizeof(sid.setid)) {
                         valid = 0;
                     }
                 }
@@ -1857,6 +2423,8 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                 drop_sidecar_conn(&sc_fd, snow, sc_connected_ms, sc_got_frame,
                                   &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
                                   active_stream, agnss_cache);
+                flush_session_status_mirror(&mctx, 0, &nstate, nlp_miss_cnt,
+                                            NULL, NULL, snow);
             } else if (shdr.payload_len == 0u || recv_exact(sc_fd, io_buf, shdr.payload_len, 500) == 0) {
                 sc_got_frame = 1;
                 int forward = 1;
@@ -1881,7 +2449,59 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                                                      hwloc.altitude, hwloc.horizontal_accuracy,
                                                      realtime_ms());
                         }
+                        mctx.last_fix_ok = 1;
+                        snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "ok");
+                        if (nstate.hw_emitted_count == 1u || snow >= mctx.last_mirror_ms + 2000ULL) {
+                            flush_session_status_mirror(&mctx, 1, &nstate, nlp_miss_cnt,
+                                                        NULL, NULL, snow);
+                        }
                     }
+                } else if (shdr.msg_type == DIJUN_GNSS_EVT_NMEA &&
+                           shdr.payload_len >= sizeof(DijunGnssWireNmeaHdr)) {
+                    DijunGnssWireNmeaHdr nh;
+                    memcpy(&nh, io_buf, sizeof(nh));
+                    if (nh.length > 0u && (shdr.payload_len - sizeof(nh)) >= (size_t)nh.length) {
+                        nstate.nmea_rx_lines++;
+                        if (nstate.nmea_rx_lines == 1u || snow >= mctx.last_mirror_ms + 2000ULL) {
+                            flush_session_status_mirror(&mctx, 1, &nstate, nlp_miss_cnt,
+                                                        NULL, NULL, snow);
+                        }
+                    }
+                } else if (shdr.msg_type == DIJUN_GNSS_EVT_SV_STATUS &&
+                           shdr.payload_len >= sizeof(DijunGnssWireSvHdr)) {
+                    DijunGnssWireSvHdr svh;
+                    memcpy(&svh, io_buf, sizeof(svh));
+                    uint32_t max_items = (uint32_t)((shdr.payload_len - sizeof(svh)) /
+                                                    sizeof(DijunGnssWireSvItem));
+                    uint32_t new_sv = (svh.count <= max_items) ? svh.count : max_items;
+                    if (new_sv > OHOS_GNSS_MAX_SVS) new_sv = OHOS_GNSS_MAX_SVS;
+                    uint32_t prev_sv = nstate.sv_in_view;
+                    int changed = (new_sv != prev_sv) ? 1 : 0;
+                    nstate.sv_in_view = new_sv;
+                    if (new_sv > 0u) {
+                        DijunGnssWireSvItem sv_tmp[OHOS_GNSS_MAX_SVS];
+                        memcpy(sv_tmp, io_buf + sizeof(svh),
+                               (size_t)new_sv * sizeof(DijunGnssWireSvItem));
+                        update_sv_cn0_stats(&nstate, sv_tmp, new_sv);
+                    } else {
+                        nstate.max_cn0 = 0.0f;
+                        nstate.avg_cn0 = 0.0f;
+                    }
+                    if (changed && ((prev_sv == 0u && new_sv > 0u) ||
+                                    mctx.last_mirror_ms == 0ULL || snow >= mctx.last_mirror_ms + 2000ULL)) {
+                        flush_session_status_mirror(&mctx, 1, &nstate, nlp_miss_cnt,
+                                                    NULL, NULL, snow);
+                    }
+                } else if (shdr.msg_type == DIJUN_GNSS_EVT_SIDECAR_DIAG &&
+                           shdr.payload_len >= sizeof(DijunGnssWireSidecarDiag)) {
+                    DijunGnssWireSidecarDiag dg;
+                    memcpy(&dg, io_buf, sizeof(dg));
+                    nstate.mnl2hal_301_utc_req_cnt = dg.mnl2hal_301_utc_req_cnt;
+                    nstate.mnl2hal_1_reboot_cnt    = dg.mnl2hal_1_reboot_cnt;
+                    nstate.hal2mnl_501_502_cnt     = dg.hal2mnl_501_502_cnt;
+                    forward = 0;
+                    flush_session_status_mirror(&mctx, 1, &nstate, nlp_miss_cnt,
+                                                NULL, NULL, snow);
                 }
                 if (forward) {
                     (void)send_frame(client_fd, shdr.msg_type,
@@ -1893,6 +2513,8 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                 drop_sidecar_conn(&sc_fd, snow, sc_connected_ms, sc_got_frame,
                                   &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
                                   active_stream, agnss_cache);
+                flush_session_status_mirror(&mctx, 0, &nstate, nlp_miss_cnt,
+                                            NULL, NULL, snow);
             }
         }
 
@@ -1911,6 +2533,9 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                 next_nmea_try_ms = monotonic_ms() + compute_nmea_backoff_ms(nmea_backoff_idx);
                 if (nmea_backoff_idx < 8) nmea_backoff_idx++;
             } else if (nr > 0) {
+                uint64_t batch_prev_hw    = nstate.last_hw_fix_ms;
+                uint32_t batch_prev_lines = nstate.nmea_rx_lines;
+                uint32_t batch_prev_sv    = nstate.sv_in_view;
                 for (ssize_t i = 0; i < nr; ++i) {
                     char ch = rbuf[i];
                     if (ch == '\r') continue;
@@ -1919,18 +2544,33 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                         if (nmea_pos > 0u && started) {
                             uint64_t prev_hw = nstate.last_hw_fix_ms;
                             parse_nmea_line(&nstate, nmea_line, client_fd);
-                            if (nlp_enabled && nstate.last_hw_fix_ms != prev_hw && nstate.has_loc) {
-                                nlp_worker_request_learn(&nlp_worker, nstate.loc.latitude,
-                                                         nstate.loc.longitude,
-                                                         nstate.loc.altitude,
-                                                         nstate.loc.horizontal_accuracy,
-                                                         realtime_ms());
+                            if (nstate.last_hw_fix_ms != prev_hw && nstate.has_loc) {
+                                mctx.last_fix_ok = 1;
+                                snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "ok");
+                                if (nlp_enabled) {
+                                    nlp_worker_request_learn(&nlp_worker, nstate.loc.latitude,
+                                                             nstate.loc.longitude,
+                                                             nstate.loc.altitude,
+                                                             nstate.loc.horizontal_accuracy,
+                                                             realtime_ms());
+                                }
                             }
                         }
                         nmea_pos = 0u;
                     } else if (nmea_pos + 1u < sizeof(nmea_line)) {
                         nmea_line[nmea_pos++] = ch;
                     }
+                }
+                uint64_t mnow = monotonic_ms();
+                if ((batch_prev_lines == 0u && nstate.nmea_rx_lines > 0u) ||
+                    (nstate.nmea_rx_lines != batch_prev_lines && mnow >= mctx.last_mirror_ms + 2000ULL) ||
+                    (batch_prev_sv == 0u && nstate.sv_in_view > 0u) ||
+                    (batch_prev_sv != nstate.sv_in_view && mnow >= mctx.last_mirror_ms + 2000ULL) ||
+                    (nstate.last_hw_fix_ms != batch_prev_hw &&
+                     (batch_prev_hw == 0ULL || nstate.hw_emitted_count == 1u ||
+                      mnow >= mctx.last_mirror_ms + 2000ULL))) {
+                    flush_session_status_mirror(&mctx, sc_fd >= 0, &nstate, nlp_miss_cnt,
+                                                NULL, NULL, mnow);
                 }
             }
         }
@@ -1957,12 +2597,19 @@ static void run_session(int client_fd, const GnssBridgeCfg *cfg,
                                           &sc_backoff_idx, &sc_suspended, &next_sc_try_ms,
                                           active_stream, agnss_cache);
                     }
+                    mctx.last_fix_ok = 1;
+                    mctx.last_src = (int)cached_nlp_fix.source;
+                    snprintf(mctx.last_err_stage, sizeof(mctx.last_err_stage), "ok");
+                    if (now >= mctx.last_mirror_ms + 2000ULL) {
+                        flush_session_status_mirror(&mctx, sc_fd >= 0, &nstate, nlp_miss_cnt,
+                                                    NULL, NULL, now);
+                    }
                     next_nlp_emit_ms = now + 2000ULL;
                     if ((now - cached_nlp_mono_ms) >= 15000ULL) {
-                        nlp_worker_request_nlp(&nlp_worker, now, realtime_ms());
+                        nlp_worker_request_nlp(&nlp_worker, now, realtime_ms(), 1);
                     }
                 } else {
-                    nlp_worker_request_nlp(&nlp_worker, now, realtime_ms());
+                    nlp_worker_request_nlp(&nlp_worker, now, realtime_ms(), 1);
                     next_nlp_emit_ms = now + 2000ULL;
                 }
             }
@@ -1994,9 +2641,12 @@ int main(int argc, char **argv)
     memset(&cfg, 0, sizeof(cfg));
     cfg.sock_path              = DIJUN_GNSS_DEFAULT_INNER_SOCK;
     cfg.sidecar_sock           = DIJUN_GNSS_DEFAULT_SIDECAR_SOCK;
+    cfg.dnsproxyd_sock         = DIJUN_GNSS_DEFAULT_DNSPROXYD_SOCK;
     cfg.nmea_dev               = DIJUN_GNSS_DEFAULT_STPGPS_DEV;
     cfg.nlp_config             = NULL;
     cfg.use_sidecar            = 1;
+    cfg.use_dnsproxyd          = 1;
+    cfg.dnsproxyd_explicit     = 0;
     cfg.allow_gps2scp_fallback = 0;
     cfg.tick_ms                = 100;
     cfg.nlp_delay_override_ms  = -1;
@@ -2011,6 +2661,12 @@ int main(int argc, char **argv)
             cfg.sidecar_sock = argv[++i];
         } else if (strcmp(argv[i], "--no-sidecar") == 0) {
             cfg.use_sidecar = 0;
+        } else if (strcmp(argv[i], "--dnsproxyd-sock") == 0 && i + 1 < argc) {
+            cfg.dnsproxyd_sock = argv[++i];
+            cfg.use_dnsproxyd = 1;
+            cfg.dnsproxyd_explicit = 1;
+        } else if (strcmp(argv[i], "--no-dnsproxyd") == 0) {
+            cfg.use_dnsproxyd = 0;
         } else if (strcmp(argv[i], "--nmea-dev") == 0 && i + 1 < argc) {
             cfg.nmea_dev = argv[++i];
         } else if (strcmp(argv[i], "--enable-gps2scp-fallback") == 0) {
@@ -2034,6 +2690,9 @@ int main(int argc, char **argv)
     DijunNlpResolver *nlp = (DijunNlpResolver *)calloc(1, sizeof(*nlp));
     if (nlp) {
         (void)dijun_nlp_init(nlp, cfg.nlp_config);
+        bridge_dnsproxy_init_priv_base(nlp->cfg.privacy_conf_path,
+                                       nlp->privacy_conf_present ? 0 : nlp->cfg.offline_privacy_mode,
+                                       nlp->cfg.offline_privacy_mode);
     }
 
     DijunAgnssServerCache agnss_cache;
@@ -2081,10 +2740,11 @@ int main(int argc, char **argv)
     if (lstat(cfg.sock_path, &ust) == 0 && S_ISSOCK(ust.st_mode)) {
         (void)unlink(cfg.sock_path);
     }
-    /* Atomic 0666 socket creation via umask(0111) -- ZERO chmod() call! */
-    mode_t old_um = umask(0111);
+    /* Atomic 0666 socket creation via umask(0111), then lock process umask to 0022 once while
+     * single-threaded (before run_session spawns nlp_worker) -- ZERO chmod(), ZERO umask race! */
+    (void)umask(0111);
     int brc = bind(lfd, (const struct sockaddr *)&addr, sizeof(addr));
-    (void)umask(old_um);
+    (void)umask(0022);
     if (brc != 0 || listen(lfd, 4) != 0) {
         close(lfd);
         if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
@@ -2094,6 +2754,21 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (cfg.use_dnsproxyd && cfg.dnsproxyd_sock && cfg.dnsproxyd_sock[0] &&
+        (!cfg.mock_mode || cfg.dnsproxyd_explicit)) {
+        DijunDnsProxyCfg dcfg;
+        memset(&dcfg, 0, sizeof(dcfg));
+        dcfg.sock_path       = cfg.dnsproxyd_sock;
+        dcfg.allow_self_uid  = cfg.allow_self_uid;
+        dcfg.io_timeout_ms   = DIJUN_DNSPROXY_IO_TIMEOUT_MS;
+        dcfg.max_workers     = DIJUN_DNSPROXY_MAX_WORKERS;
+        dcfg.is_offline_fn   = bridge_dnsproxy_is_offline;
+        dcfg.is_offline_user = NULL;
+        g_dnsproxy = dijun_bionic_dnsproxyd_start(&dcfg);
+        bridge_log("bionic_dnsproxyd sock=%s started=%d",
+                   cfg.dnsproxyd_sock, g_dnsproxy ? 1 : 0);
+    }
+
     bridge_log("listen=%s sidecar=%s use_sc=%d nmea_dev=%s open_nmea=%d nlp_en=%d container_assist=%d port=%u seed_poll=0",
                cfg.sock_path, cfg.sidecar_sock, cfg.use_sidecar,
                cfg.nmea_dev ? cfg.nmea_dev : "none",
@@ -2101,6 +2776,17 @@ int main(int argc, char **argv)
                (nlp && nlp->cfg.enabled) ? 1 : 0,
                nlp ? nlp->cfg.allow_container_assist : 0,
                nlp ? (unsigned)nlp->cfg.geolocate_port : 0u);
+    {
+        int init_priv = (nlp && nlp->cfg.offline_privacy_mode) ? 1 : 0;
+        GnssStatusMirror sm;
+        memset(&sm, 0, sizeof(sm));
+        sm.nlp_enabled          = (nlp && nlp->cfg.enabled) ? 1 : 0;
+        sm.last_stage           = "startup";
+        sm.last_err_stage       = dijun_nlp_classify_err_stage("startup", init_priv, 0u, 0u, 0, 0, 0);
+        sm.curl_lib             = dijun_nlp_curl_lib_name();
+        sm.offline_privacy_mode = init_priv;
+        write_gnss_status_mirror(&sm);
+    }
 
     int sessions = 0;
     while (!g_stop) {
@@ -2133,6 +2819,10 @@ int main(int argc, char **argv)
         if (cfg.max_sessions > 0 && sessions >= cfg.max_sessions) break;
     }
 
+    if (g_dnsproxy) {
+        dijun_bionic_dnsproxyd_stop(g_dnsproxy);
+        g_dnsproxy = NULL;
+    }
     close(lfd);
     if (lstat(cfg.sock_path, &ust) == 0 && S_ISSOCK(ust.st_mode)) {
         (void)unlink(cfg.sock_path);

@@ -31,7 +31,7 @@ PKG_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="$(CDPATH='' cd -- "$PKG_ROOT/../../.." && pwd)"
 UPSTREAM_STANDBY_PKG="${W46_STANDBY_PKG:-$PROJECT_ROOT/local-build/standby-verify-work}"
 HARNESS_SH="$PROJECT_ROOT/tools/hmos-workflow/hotbind_test_harness.sh"
-PROBE_RW_DIR="${UNIOHOS_PROBE_RW_DIR:-$PROJECT_ROOT/tools/oled-guard}"
+PROBE_RW_DIR="${PAEONIA_PROBE_RW_DIR:-${UNIOHOS_PROBE_RW_DIR:-$PROJECT_ROOT/tools/oled-guard}}"
 
 LOCAL_PERF_BIN="$UPSTREAM_STANDBY_PKG/out/dijun_xring_perf_daemon"
 LOCAL_MEMMGR_SO="$UPSTREAM_STANDBY_PKG/out/libmemmgrservice.z.so"

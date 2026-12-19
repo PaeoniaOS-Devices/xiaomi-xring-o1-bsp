@@ -87,8 +87,31 @@ static int g_screen_off_substate = 0;
 static uint32_t g_seq = 1;
 static pthread_t g_rx_thread;
 static int g_rx_thread_started = 0;
+static int g_rx_wake_pipe[2] = { -1, -1 };
 static pthread_mutex_t g_hdi_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_hdi_log_capped = 0;
+
+#ifdef DIJUN_HOST_TEST_BUILD
+typedef int (*nfc_test_pthread_create_fn)(pthread_t *thread, const pthread_attr_t *attr,
+                                          void *(*start_routine)(void *), void *arg);
+static nfc_test_pthread_create_fn g_nfc_test_pthread_create_hook = NULL;
+
+void dijun_nfc_hdi_test_set_pthread_create_hook(nfc_test_pthread_create_fn fn)
+{
+    pthread_mutex_lock(&g_lock);
+    g_nfc_test_pthread_create_hook = fn;
+    pthread_mutex_unlock(&g_lock);
+}
+
+int dijun_nfc_hdi_test_is_connected(void)
+{
+    pthread_mutex_lock(&g_lock);
+    int connected = (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) != 0 &&
+                     (g_sock_fd >= 0 || g_dev_fd >= 0)) ? 1 : 0;
+    pthread_mutex_unlock(&g_lock);
+    return connected;
+}
+#endif
 
 static pthread_once_t g_hdi_chip_once = PTHREAD_ONCE_INIT;
 static char g_hdi_chip_type[16] = "sn220u";
@@ -300,6 +323,16 @@ static int send_sidecar_req(int fd, uint16_t type, int32_t arg0,
     hdr.payload_len = plen;
 
     pthread_mutex_lock(&g_tx_lock);
+    /* Lock order: g_tx_lock -> g_lock. Verify active connection fd hasn't been closed/reused. */
+    if (type != DIJUN_NFC_MSG_OPEN && type != DIJUN_NFC_MSG_MIN_OPEN) {
+        pthread_mutex_lock(&g_lock);
+        if (!g_using_sidecar || g_sock_fd != fd || fd < 0) {
+            pthread_mutex_unlock(&g_lock);
+            pthread_mutex_unlock(&g_tx_lock);
+            return -1;
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
     int rx_active = __atomic_load_n(&g_rx_thread_started, __ATOMIC_ACQUIRE);
     if (rx_active && out_status) {
         pthread_mutex_lock(&g_reply_lock);
@@ -367,11 +400,32 @@ static int send_sidecar_req(int fd, uint16_t type, int32_t arg0,
     return res;
 }
 
-static int read_exact_dev_bytes(int fd, uint8_t *dst, size_t n)
+static int read_exact_dev_bytes(int fd, int wake_rfd, uint8_t *dst, size_t n)
 {
     size_t off = 0;
     while (off < n) {
         if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) return -1;
+        if (wake_rfd >= 0) {
+            struct pollfd pfds[2] = {
+                { .fd = fd, .events = POLLIN, .revents = 0 },
+                { .fd = wake_rfd, .events = POLLIN, .revents = 0 },
+            };
+            int pr = poll(pfds, 2, -1);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if ((pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 ||
+                !__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) {
+                return -1;
+            }
+            if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
+                return -1;
+            }
+            if ((pfds[0].revents & (POLLIN | POLLHUP)) == 0) {
+                continue;
+            }
+        }
         ssize_t r = read(fd, dst + off, n - off);
         if (r > 0) {
             off += (size_t)r;
@@ -391,22 +445,22 @@ static int read_exact_dev_bytes(int fd, uint8_t *dst, size_t n)
     return 0;
 }
 
-static int read_nci_frame_exact(int fd, uint8_t *frame, size_t cap, size_t *out_len)
+static int read_nci_frame_exact(int fd, int wake_rfd, uint8_t *frame, size_t cap, size_t *out_len)
 {
     if (cap < 3U || !out_len) return -1;
     uint8_t hdr[3] = {0xFFU, 0xFFU, 0xFFU};
-    if (read_exact_dev_bytes(fd, hdr, 3U) != 0) return -1;
+    if (read_exact_dev_bytes(fd, wake_rfd, hdr, 3U) != 0) return -1;
 
     for (int skip = 0; skip < 32 && hdr[0] == 0xFFU; ++skip) {
         if (hdr[1] == 0xFFU && hdr[2] == 0xFFU) {
-            if (read_exact_dev_bytes(fd, hdr, 3U) != 0) return -1;
+            if (read_exact_dev_bytes(fd, wake_rfd, hdr, 3U) != 0) return -1;
         } else if (hdr[1] == 0xFFU) {
             hdr[0] = hdr[2];
-            if (read_exact_dev_bytes(fd, hdr + 1U, 2U) != 0) return -1;
+            if (read_exact_dev_bytes(fd, wake_rfd, hdr + 1U, 2U) != 0) return -1;
         } else {
             hdr[0] = hdr[1];
             hdr[1] = hdr[2];
-            if (read_exact_dev_bytes(fd, hdr + 2U, 1U) != 0) return -1;
+            if (read_exact_dev_bytes(fd, wake_rfd, hdr + 2U, 1U) != 0) return -1;
         }
     }
     if (hdr[0] == 0xFFU) return -1;
@@ -416,7 +470,7 @@ static int read_nci_frame_exact(int fd, uint8_t *frame, size_t cap, size_t *out_
     frame[0] = hdr[0];
     frame[1] = hdr[1];
     frame[2] = hdr[2];
-    if (plen > 0U && read_exact_dev_bytes(fd, frame + 3U, plen) != 0) return -1;
+    if (plen > 0U && read_exact_dev_bytes(fd, wake_rfd, frame + 3U, plen) != 0) return -1;
     *out_len = 3U + plen;
     return 0;
 }
@@ -449,11 +503,14 @@ static void *rx_worker_main(void *arg)
 {
     (void)arg;
     uint8_t buf[DIJUN_NFC_MAX_PAYLOAD];
+    int direct_hard_errs = 0;
+
     for (;;) {
         pthread_mutex_lock(&g_lock);
         int running = __atomic_load_n(&g_running, __ATOMIC_ACQUIRE);
         int sfd = g_using_sidecar ? g_sock_fd : -1;
         int dfd = (!g_using_sidecar) ? g_dev_fd : -1;
+        int wake_rfd = g_rx_wake_pipe[0];
         nfc_stack_data_callback_t dcb = g_data_cback;
         nfc_stack_callback_t ecb = g_cback;
         pthread_mutex_unlock(&g_lock);
@@ -461,11 +518,23 @@ static void *rx_worker_main(void *arg)
         if (!running) break;
 
         if (sfd >= 0) {
-            struct pollfd pfd = { .fd = sfd, .events = POLLIN, .revents = 0 };
-            /* BH13 pure blocking poll(-1): woken immediately by shutdown(g_sock_fd) */
-            int pr = poll(&pfd, 1, -1);
+            struct pollfd pfds[2];
+            nfds_t nf = 0U;
+            pfds[nf++] = (struct pollfd){ .fd = sfd, .events = POLLIN, .revents = 0 };
+            if (wake_rfd >= 0) {
+                pfds[nf++] = (struct pollfd){ .fd = wake_rfd, .events = POLLIN, .revents = 0 };
+            }
+            /* BH13 pure blocking poll(-1): woken immediately by wake_pipe or shutdown(g_sock_fd) */
+            int pr = poll(pfds, nf, -1);
             if (pr <= 0) {
                 if (pr < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (nf > 1U && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                break;
+            }
+            if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) break;
+            if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
                 break;
             }
             struct dijun_nfc_hdr rh;
@@ -494,58 +563,145 @@ static void *rx_worker_main(void *arg)
             }
         } else if (dfd >= 0) {
             size_t flen = 0U;
-            if (read_nci_frame_exact(dfd, buf, sizeof(buf), &flen) == 0) {
+            if (read_nci_frame_exact(dfd, wake_rfd, buf, sizeof(buf), &flen) == 0) {
+                direct_hard_errs = 0;
                 if (dcb && flen > 0U) {
                     dispatch_nci_payload(dcb, buf, (uint32_t)flen);
                 }
             } else {
                 if (!__atomic_load_n(&g_running, __ATOMIC_ACQUIRE)) break;
+                if (++direct_hard_errs >= 5) {
+                    break;
+                }
                 usleep(5000);
             }
         } else {
             break;
         }
     }
+
+    /* P1-20: On abnormal exit (g_running still 1), clear connection state safely, wake
+     * blocked reply waiters, drain g_tx_lock before closing fds, and notify stack recovery. */
+    int unexpected_exit = 0;
+    int close_sfd = -1;
+    int close_dfd = -1;
+    nfc_stack_callback_t recovery_cb = NULL;
+
+    pthread_mutex_lock(&g_lock);
+    if (__atomic_load_n(&g_running, __ATOMIC_ACQUIRE) != 0) {
+        unexpected_exit = 1;
+        __atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
+        if (g_sock_fd >= 0) {
+            (void)shutdown(g_sock_fd, SHUT_RDWR);
+            close_sfd = g_sock_fd;
+            g_sock_fd = -1;
+        }
+        if (g_dev_fd >= 0) {
+            close_dfd = g_dev_fd;
+            g_dev_fd = -1;
+        }
+        g_using_sidecar = 0;
+        recovery_cb = g_cback;
+    }
+    pthread_mutex_unlock(&g_lock);
+
     pthread_mutex_lock(&g_reply_lock);
+    if (unexpected_exit) {
+        g_reply_status = -1;
+    }
     pthread_cond_broadcast(&g_reply_cv);
     pthread_mutex_unlock(&g_reply_lock);
+
+    if (close_sfd >= 0 || close_dfd >= 0) {
+        /* Drain barrier: ensure any concurrent send_sidecar_req has released g_tx_lock before close(). */
+        pthread_mutex_lock(&g_tx_lock);
+        pthread_mutex_unlock(&g_tx_lock);
+        if (close_sfd >= 0) close(close_sfd);
+        if (close_dfd >= 0) close(close_dfd);
+    }
+
+    if (unexpected_exit) {
+        hdi_diag_log("rx_worker abnormal exit: connection state cleared, notifying recovery error");
+        if (recovery_cb) {
+            recovery_cb(DIJUN_NFC_EVT_ERROR, DIJUN_NFC_STATUS_FAILED);
+        }
+    }
     return NULL;
 }
 
-static void start_rx_thread_locked(void)
+static int start_rx_thread_locked(void)
 {
-    if (!__atomic_load_n(&g_rx_thread_started, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&g_running, 1, __ATOMIC_RELEASE);
-        if (pthread_create(&g_rx_thread, NULL, rx_worker_main, NULL) == 0) {
-            __atomic_store_n(&g_rx_thread_started, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_rx_thread_started, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (g_rx_wake_pipe[0] < 0 && g_rx_wake_pipe[1] < 0) {
+        if (pipe2(g_rx_wake_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+            return -1;
         }
     }
+    __atomic_store_n(&g_running, 1, __ATOMIC_RELEASE);
+    int trc = 0;
+#ifdef DIJUN_HOST_TEST_BUILD
+    if (g_nfc_test_pthread_create_hook) {
+        trc = g_nfc_test_pthread_create_hook(&g_rx_thread, NULL, rx_worker_main, NULL);
+    } else
+#endif
+    {
+        trc = pthread_create(&g_rx_thread, NULL, rx_worker_main, NULL);
+    }
+    if (trc != 0) {
+        __atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
+        if (g_rx_wake_pipe[0] >= 0) { close(g_rx_wake_pipe[0]); g_rx_wake_pipe[0] = -1; }
+        if (g_rx_wake_pipe[1] >= 0) { close(g_rx_wake_pipe[1]); g_rx_wake_pipe[1] = -1; }
+        return -1;
+    }
+    __atomic_store_n(&g_rx_thread_started, 1, __ATOMIC_RELEASE);
+    return 0;
 }
 
 static void stop_rx_thread(int power_off_ven)
 {
     pthread_t th;
     int join_it = 0;
+    int close_sfd = -1;
+    int close_dfd = -1;
+    int wake_rfd = -1;
+    int wake_wfd = -1;
 
     pthread_mutex_lock(&g_lock);
     __atomic_store_n(&g_running, 0, __ATOMIC_RELEASE);
     if (g_sock_fd >= 0) {
         (void)shutdown(g_sock_fd, SHUT_RDWR);
-        close(g_sock_fd);
+        close_sfd = g_sock_fd;
         g_sock_fd = -1;
     }
     if (g_dev_fd >= 0) {
         if (power_off_ven) {
             (void)ioctl(g_dev_fd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_OFF);
         }
-        close(g_dev_fd);
+        close_dfd = g_dev_fd;
         g_dev_fd = -1;
     }
     g_using_sidecar = 0;
+    if (g_rx_wake_pipe[1] >= 0) {
+        uint8_t b = 1U;
+        ssize_t wr = write(g_rx_wake_pipe[1], &b, sizeof(b));
+        (void)wr;
+    }
+    wake_rfd = g_rx_wake_pipe[0];
+    wake_wfd = g_rx_wake_pipe[1];
+    g_rx_wake_pipe[0] = -1;
+    g_rx_wake_pipe[1] = -1;
     if (__atomic_load_n(&g_rx_thread_started, __ATOMIC_ACQUIRE)) {
         th = g_rx_thread;
         __atomic_store_n(&g_rx_thread_started, 0, __ATOMIC_RELEASE);
-        join_it = 1;
+        if (pthread_equal(pthread_self(), th)) {
+            /* Self-invoked from recovery callback inside rx_worker_main: detach instead of self-join. */
+            (void)pthread_detach(th);
+            join_it = 0;
+        } else {
+            join_it = 1;
+        }
     }
     pthread_mutex_unlock(&g_lock);
 
@@ -556,6 +712,15 @@ static void stop_rx_thread(int power_off_ven)
     if (join_it) {
         pthread_join(th, NULL);
     }
+
+    if (close_sfd >= 0 || close_dfd >= 0) {
+        pthread_mutex_lock(&g_tx_lock);
+        pthread_mutex_unlock(&g_tx_lock);
+        if (close_sfd >= 0) close(close_sfd);
+        if (close_dfd >= 0) close(close_dfd);
+    }
+    if (wake_rfd >= 0) close(wake_rfd);
+    if (wake_wfd >= 0) close(wake_wfd);
 }
 
 /* BUG-NFC-3C: Strip active Reader Poll technologies (tech < 0x80) when screen is off,
@@ -654,8 +819,19 @@ int phNxpNciHal_open(nfc_stack_callback_t *p_cback, nfc_stack_data_callback_t *p
                 pthread_mutex_lock(&g_lock);
                 g_sock_fd = sfd;
                 g_using_sidecar = 1;
-                start_rx_thread_locked();
+                int rx_rc = start_rx_thread_locked();
+                if (rx_rc != 0) {
+                    g_sock_fd = -1;
+                    g_using_sidecar = 0;
+                }
                 pthread_mutex_unlock(&g_lock);
+                if (rx_rc != 0) {
+                    close(sfd);
+                    hdi_diag_log("hdi-build=%s open route=sidecar_rx_create_failed sock=%s tries=%d",
+                                 NFC_HDI_TAG, get_sidecar_sock_path(), tries);
+                    if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_FAILED);
+                    return -1;
+                }
                 hdi_diag_log("hdi-build=%s open route=sidecar chip=%s sock=%s tries=%d status=0",
                              NFC_HDI_TAG, get_cached_hdi_chip_type(), get_sidecar_sock_path(), tries);
                 if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_OK);
@@ -675,8 +851,19 @@ int phNxpNciHal_open(nfc_stack_callback_t *p_cback, nfc_stack_data_callback_t *p
             pthread_mutex_lock(&g_lock);
             g_dev_fd = dfd;
             g_using_sidecar = 0;
-            start_rx_thread_locked();
+            int rx_rc = start_rx_thread_locked();
+            if (rx_rc != 0) {
+                g_dev_fd = -1;
+            }
             pthread_mutex_unlock(&g_lock);
+            if (rx_rc != 0) {
+                (void)ioctl(dfd, DIJUN_NFC_IOCTL_SET_PWR, DIJUN_NFC_PWR_OFF);
+                close(dfd);
+                hdi_diag_log("hdi-build=%s open route=direct_rx_create_failed dev=%s tries=%d",
+                             NFC_HDI_TAG, get_dev_node_path(), tries);
+                if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_FAILED);
+                return -1;
+            }
             hdi_diag_log("hdi-build=%s open route=direct chip=%s dev=%s tries=%d status=0",
                          NFC_HDI_TAG, get_cached_hdi_chip_type(), get_dev_node_path(), tries);
             if (cb) cb(DIJUN_NFC_EVT_OPEN_CPLT, DIJUN_NFC_STATUS_OK);

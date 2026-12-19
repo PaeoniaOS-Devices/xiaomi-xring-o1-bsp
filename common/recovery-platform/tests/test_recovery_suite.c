@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_recovery_suite.c - Comprehensive 3-Mode Host Verification Suite
- * (`Normal`, `ASan+UBSan+LSan`, `TSan`) for UniOHOS Recovery.
+ * (`Normal`, `ASan+UBSan+LSan`, `TSan`) for PaeoniaOS Recovery.
  *
  * Verifies all Hardware, UX & Round-3 Functional Usability Closures with
  * `failed == 0` and `fd_delta == 0`.
@@ -344,50 +344,50 @@ static void test_t02_stage1_router_and_bcb(const char *td) {
              strcmp(plan.recovery_part, "recovery_a") == 0,
              "slot _a VolUp routes to Recovery UI with recovery_a");
 
-    /* Missing or illegal/traversal slot_suffix safely falls back to _b with warning flag */
+    /* P1-05: Missing or illegal/traversal slot_suffix MUST fail closed to UNKNOWN (never default _b) */
     char sfx[4] = {0};
     int fb_warn = 0;
-    T_ASSERT(stage1_resolve_slot_suffix("", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "missing slot_suffix falls back to _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=_c", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "illegal slot _c falls back to _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=../_a", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "traversal slot ../_a falls back to _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=_a_b", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "double suffix _a_b falls back to _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("foo_androidboot.slot_suffix=_a", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "non-boundary key prefix ignored and falls back to _b with warning");
+    T_ASSERT(stage1_resolve_slot_suffix("", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "missing slot_suffix fails closed to UNKNOWN with warning");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=_c", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "illegal slot _c fails closed to UNKNOWN with warning");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=../_a", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "traversal slot ../_a fails closed to UNKNOWN with warning");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=_a_b", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "double suffix _a_b fails closed to UNKNOWN with warning");
+    T_ASSERT(stage1_resolve_slot_suffix("foo_androidboot.slot_suffix=_a", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "non-boundary key prefix ignored and fails closed to UNKNOWN with warning");
     /* R2-D8: single-quote bootconfig support + mismatched/unclosed/nested injection attacks */
     T_ASSERT(stage1_resolve_slot_suffix("", "androidboot.slot_suffix = '_a'\n", sfx, &fb_warn) == STAGE1_SLOT_A &&
              strcmp(sfx, "_a") == 0 && fb_warn == 0,
              "R2-D8: single-quoted bootconfig _a accepted cleanly");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=\"_a'", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "R2-D8: mismatched quote \"_a' falls back _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=\"_a", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "R2-D8: unclosed quote \"_a falls back _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=\"_a\"foo", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "R2-D8: trailing garbage after quote falls back _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=androidboot.slot_suffix=_a", "", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "R2-D8: nested key value injection falls back _b with warning");
-    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=_c", "androidboot.slot_suffix=\"_a\"", sfx, &fb_warn) == STAGE1_SLOT_B &&
-             strcmp(sfx, "_b") == 0 && fb_warn == 1,
-             "R2-D8: invalid cmdline _c overrides valid bootconfig _a to safe fallback _b");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=\"_a'", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "R2-D8: mismatched quote \"_a' fails closed to UNKNOWN");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=\"_a", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "R2-D8: unclosed quote \"_a fails closed to UNKNOWN");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=\"_a\"foo", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "R2-D8: trailing garbage after quote fails closed to UNKNOWN");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=androidboot.slot_suffix=_a", "", sfx, &fb_warn) == STAGE1_SLOT_UNKNOWN &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "R2-D8: nested key value injection fails closed to UNKNOWN");
+    T_ASSERT(stage1_resolve_slot_suffix("androidboot.slot_suffix=_c", "androidboot.slot_suffix=\"_a\"", sfx, &fb_warn) == STAGE1_SLOT_CONFLICT &&
+             sfx[0] == '\0' && fb_warn == 1,
+             "R2-D8/P1-05: invalid cmdline _c with valid bootconfig _a resolves to CONFLICT");
     (void)stage1_decide_route_v22(misc_p, 0, "androidboot.slot_suffix=_bad", "", &plan);
-    T_ASSERT(plan.active_slot == STAGE1_SLOT_B &&
-             plan.route == STAGE1_ROUTE_HMOS_MAIN &&
-             strcmp(plan.slot_suffix, "_b") == 0 &&
-             strcmp(plan.recovery_part, "recovery_b") == 0 &&
+    T_ASSERT(plan.active_slot == STAGE1_SLOT_UNKNOWN &&
+             plan.route == STAGE1_ROUTE_FAIL_CLOSED_HOLD &&
+             plan.slot_suffix[0] == '\0' &&
+             plan.recovery_part[0] == '\0' &&
              plan.slot_fallback_warn == 1,
-             "decide_route illegal slot safely falls back to _b with slot_fallback_warn=1");
+             "P1-05: decide_route illegal slot fails closed to HOLD without defaulting to _b");
 
     /* Dynamic partition formatter for system/vendor/sys_prod/chip_prod/odm/recovery on _a & _b */
     {
@@ -427,8 +427,11 @@ static void test_t02_stage1_router_and_bcb(const char *td) {
     T_ASSERT(rec_bcb_clear(misc_p) == 0, "rec_bcb_clear wipes BCB after completion");
     T_ASSERT(rec_bcb_read(misc_p, &peek_bcb) == 0 && peek_bcb.command[0] == '\0', "BCB command cleared");
 
-    /* DJBC one-shot routing & consumption */
-    T_ASSERT(djbc_write_oneshot(misc_p, DJBC_MODE_FASTBOOTD, NULL, 42U, err, sizeof(err)) == 0, "write DJBC");
+    /* DJBC one-shot routing & consumption (P1-05: blank misc fails closed without hardcoded _b) */
+    T_ASSERT(djbc_write_oneshot(misc_p, DJBC_MODE_FASTBOOTD, NULL, 42U, err, sizeof(err)) < 0,
+             "P1-05: djbc_write_oneshot fails closed on blank misc without slot source");
+    T_ASSERT(djbc_write_oneshot_slot(misc_p, "_b", DJBC_MODE_FASTBOOTD, NULL, 42U, err, sizeof(err)) == 0,
+             "write DJBC with explicit _b");
     (void)stage1_decide_route_v22(misc_p, 0, "androidboot.slot_suffix=_b", "", &plan);
     T_ASSERT(plan.route == STAGE1_ROUTE_FASTBOOTD && plan.djbc_consumed == 1, "DJBC fastbootd routed");
     (void)stage1_decide_route_v22(misc_p, 0, "androidboot.slot_suffix=_b", "", &plan);
@@ -655,53 +658,53 @@ static void test_t02_stage1_router_and_bcb(const char *td) {
             char sfx2[4] = {0};
             int warn2 = 0;
 
-            /* 1a: cmdline quoted+quoted slot conflict -> Fail-Closed */
+            /* 1a: cmdline quoted+quoted slot conflict -> Fail-Closed CONFLICT */
             const char *cl_qconf1 = "androidboot.slot_suffix=\"_a\" androidboot.slot_suffix=\"_b\"";
-            T_ASSERT(stage1_detect_active_slot(cl_qconf1, "") == STAGE1_SLOT_UNKNOWN,
+            T_ASSERT(stage1_detect_active_slot(cl_qconf1, "") == STAGE1_SLOT_CONFLICT,
                      "MOD10B5-Sync D1a: detect_active_slot rejects cmdline quoted+quoted _a/_b conflict");
-            T_ASSERT(stage1_resolve_slot_suffix(cl_qconf1, "", sfx2, &warn2) == STAGE1_SLOT_UNKNOWN &&
+            T_ASSERT(stage1_resolve_slot_suffix(cl_qconf1, "", sfx2, &warn2) == STAGE1_SLOT_CONFLICT &&
                      warn2 == 1,
                      "MOD10B5-Sync D1a: resolve_slot_suffix fails closed on cmdline quoted+quoted conflict");
             (void)stage1_decide_route_ex(misc_p, 0, cl_qconf1, "", 0, &plan);
-            T_ASSERT(plan.active_slot == STAGE1_SLOT_UNKNOWN &&
+            T_ASSERT(plan.active_slot == STAGE1_SLOT_CONFLICT &&
                      plan.route == STAGE1_ROUTE_FAIL_CLOSED_HOLD &&
                      strcmp(plan.reason, "slot_conflict_fail_closed") == 0,
                      "MOD10B5-Sync D1a: decide_route fails closed on cmdline quoted+quoted conflict");
 
-            /* 1b: cmdline quoted+unquoted & single-quoted slot conflicts -> Fail-Closed */
+            /* 1b: cmdline quoted+unquoted & single-quoted slot conflicts -> Fail-Closed CONFLICT */
             const char *cl_qconf2 = "androidboot.slot_suffix=\"_a\" androidboot.slot_suffix=_b";
-            T_ASSERT(stage1_detect_active_slot(cl_qconf2, "") == STAGE1_SLOT_UNKNOWN &&
-                     stage1_resolve_slot_suffix(cl_qconf2, "", sfx2, &warn2) == STAGE1_SLOT_UNKNOWN &&
+            T_ASSERT(stage1_detect_active_slot(cl_qconf2, "") == STAGE1_SLOT_CONFLICT &&
+                     stage1_resolve_slot_suffix(cl_qconf2, "", sfx2, &warn2) == STAGE1_SLOT_CONFLICT &&
                      warn2 == 1,
                      "MOD10B5-Sync D1b: cmdline quoted+unquoted _a/_b conflict fails closed");
 
             const char *cl_sqconf = "androidboot.slot_suffix='_b' androidboot.slot_suffix='_a'";
-            T_ASSERT(stage1_detect_active_slot(cl_sqconf, "") == STAGE1_SLOT_UNKNOWN &&
-                     stage1_resolve_slot_suffix(cl_sqconf, "", sfx2, &warn2) == STAGE1_SLOT_UNKNOWN &&
+            T_ASSERT(stage1_detect_active_slot(cl_sqconf, "") == STAGE1_SLOT_CONFLICT &&
+                     stage1_resolve_slot_suffix(cl_sqconf, "", sfx2, &warn2) == STAGE1_SLOT_CONFLICT &&
                      warn2 == 1,
                      "MOD10B5-Sync D1b: cmdline single-quoted _b/_a conflict fails closed");
 
-            /* 1c: bootconfig semicolon-separated quoted slot conflict & invalid 2nd slot */
+            /* 1c: bootconfig semicolon-separated quoted slot conflict & invalid 2nd slot -> CONFLICT */
             const char *bc_semi_conf = "androidboot.slot_suffix = \"_a\"; androidboot.slot_suffix = \"_b\"\n";
-            T_ASSERT(stage1_detect_active_slot("console=tty0", bc_semi_conf) == STAGE1_SLOT_UNKNOWN,
+            T_ASSERT(stage1_detect_active_slot("console=tty0", bc_semi_conf) == STAGE1_SLOT_CONFLICT,
                      "MOD10B5-Sync D1c: detect_active_slot catches bootconfig semicolon quoted _a/_b conflict");
             (void)stage1_decide_route_ex(misc_p, 0, "console=tty0", bc_semi_conf, 0, &plan);
-            T_ASSERT(plan.active_slot == STAGE1_SLOT_UNKNOWN &&
+            T_ASSERT(plan.active_slot == STAGE1_SLOT_CONFLICT &&
                      plan.route == STAGE1_ROUTE_FAIL_CLOSED_HOLD,
                      "MOD10B5-Sync D1c: decide_route fails closed on bootconfig semicolon quoted conflict");
 
             const char *bc_semi_bad = "androidboot.slot_suffix = \"_a\"; androidboot.slot_suffix = \"_bad\"\n";
-            T_ASSERT(stage1_detect_active_slot("console=tty0", bc_semi_bad) == STAGE1_SLOT_UNKNOWN,
+            T_ASSERT(stage1_detect_active_slot("console=tty0", bc_semi_bad) == STAGE1_SLOT_CONFLICT,
                      "MOD10B5-Sync D1d: detect_active_slot fails closed on bootconfig semicolon invalid 2nd slot");
-            T_ASSERT(stage1_resolve_slot_suffix("console=tty0", bc_semi_bad, sfx2, &warn2) == STAGE1_SLOT_B &&
-                     strcmp(sfx2, "_b") == 0 && warn2 == 1,
+            T_ASSERT(stage1_resolve_slot_suffix("console=tty0", bc_semi_bad, sfx2, &warn2) == STAGE1_SLOT_CONFLICT &&
+                     sfx2[0] == '\0' && warn2 == 1,
                      "MOD10B5-Sync D1d: resolve_slot_suffix rejects _a when 2nd semicolon slot is _bad");
 
             const char *bc_semi_b_bad = "androidboot.slot_suffix = \"_b\"; androidboot.slot_suffix = \"_bad\"\n";
-            T_ASSERT(stage1_detect_active_slot("", bc_semi_b_bad) == STAGE1_SLOT_UNKNOWN &&
-                     stage1_resolve_slot_suffix("", bc_semi_b_bad, sfx2, &warn2) == STAGE1_SLOT_B &&
-                     warn2 == 1,
-                     "MOD10B5-Sync D1d: bootconfig _b then _bad triggers invalid warning (not silently swallowed)");
+            T_ASSERT(stage1_detect_active_slot("", bc_semi_b_bad) == STAGE1_SLOT_CONFLICT &&
+                     stage1_resolve_slot_suffix("", bc_semi_b_bad, sfx2, &warn2) == STAGE1_SLOT_CONFLICT &&
+                     sfx2[0] == '\0' && warn2 == 1,
+                     "MOD10B5-Sync D1d: bootconfig _b then _bad triggers CONFLICT warning (not silently swallowed)");
 
             /* 1e: duplicate identical quoted slot remains valid with warn=0 */
             const char *bc_semi_dup = "androidboot.slot_suffix = \"_a\"; androidboot.slot_suffix = \"_a\"\n";
@@ -714,18 +717,18 @@ static void test_t02_stage1_router_and_bcb(const char *td) {
             T_ASSERT(stage1_resolve_slot_suffix(
                          "androidboot.slot_suffix=_a",
                          "androidboot.slot_suffix = \"_b\"\nandroidboot.slot_suffix = \"_bad\"\n",
-                         sfx2, &warn2) == STAGE1_SLOT_UNKNOWN && warn2 == 1,
+                         sfx2, &warn2) == STAGE1_SLOT_CONFLICT && warn2 == 1,
                      "MOD10B5-Sync D1f: cross-source _a vs (_b + _bad) still fails closed as split-brain");
             T_ASSERT(stage1_resolve_slot_suffix(
                          "androidboot.slot_suffix=_a androidboot.slot_suffix=_bad androidboot.slot_suffix=_b",
-                         "", sfx2, &warn2) == STAGE1_SLOT_UNKNOWN && warn2 == 1,
+                         "", sfx2, &warn2) == STAGE1_SLOT_CONFLICT && warn2 == 1,
                      "MOD10B5-Sync D1f: intra-source _a + _bad + _b still fails closed as split-brain");
             (void)stage1_decide_route_ex(
                 misc_p, 0,
                 "androidboot.slot_suffix=_a",
                 "androidboot.slot_suffix = \"_b\"\nandroidboot.slot_suffix = \"_bad\"\n",
                 0, &plan);
-            T_ASSERT(plan.active_slot == STAGE1_SLOT_UNKNOWN &&
+            T_ASSERT(plan.active_slot == STAGE1_SLOT_CONFLICT &&
                      plan.route == STAGE1_ROUTE_FAIL_CLOSED_HOLD,
                      "MOD10B5-Sync D1f: decide_route holds Fail-Closed on masked cross-source split-brain");
         }
@@ -1114,6 +1117,8 @@ static void test_t03_t04_liblp_and_fastbootd(const char *td) {
     rec_fastbootd_ctx_t fb;
     T_ASSERT(rec_fastbootd_init(&fb, 0U, by_name, mapper_d, super_p) == 0, "rec_fastbootd_init succeeds");
     T_ASSERT(fb.dl_cap == FB_DL_PRIMARY_BYTES, "fastbootd allocates full 512 MiB buffer");
+    fb.battery_valid = 1;
+    fb.battery_pct = 85;
     fb.dm_test_hook = test_dm_hook;
     fb.dm_test_ctx  = &dm_cap;
 
@@ -1836,7 +1841,7 @@ static void test_t11_hdc_fm_terminal_intro_and_ui(const char *td) {
     T_ASSERT(strcmp(term.cmd_buf, "echo TERM_REC_OK") == 0, "Terminal Up recalls command history");
     rec_term_destroy(&term);
 
-    /* 4. Homologous `uniohos_scene` Intro Animation + Unified LVGL Views */
+    /* 4. PaeoniaOS Recovery R-B1 Option C Intro Animation + Unified LVGL Views */
     char bl_dir[384];
     snprintf(bl_dir, sizeof(bl_dir), "%s/ui_bl", td);
     (void)mkdir(bl_dir, 0755);
@@ -1855,88 +1860,180 @@ static void test_t11_hdc_fm_terminal_intro_and_ui(const char *td) {
 
     xring_fb_stats_t st_dark, st_light, st_hdc100;
     xring_drm_compute_stats(&drm, REC_BG_OLED_DARK_RGB24, &st_dark);
-    T_ASSERT(st_dark.non_bg_pixels > 100000ULL && st_dark.accent_blue_pixels > 15000ULL,
-             "OLED Dark home renders UniOHOS halo, 2x2 tiles & 5-row grouped list");
+    T_ASSERT(st_dark.non_bg_pixels > 100000ULL && st_dark.danger_red_pixels > 15000ULL &&
+             st_dark.accent_blue_pixels == 0ULL,
+             "OLED Dark home renders PaeoniaOS peony halo, crimson Reboot tile & zero pure blue");
+    {
+        uint64_t red_c = 0ULL, pink_c = 0ULL, green_c = 0ULL, leg_blue = 0ULL;
+        for (size_t i = 0U; i < (size_t)XRING_FB_WIDTH * XRING_FB_HEIGHT; ++i) {
+            uint32_t c = drm.shadow_fb[i];
+            int r = (int)((c >> 16) & 0xFFU), g = (int)((c >> 8) & 0xFFU), b = (int)(c & 0xFFU);
+            if (r > 180 && g < 70 && b < 100) red_c++;
+            else if (r > 210 && g > 115 && g < 170 && b > 135 && b < 190) pink_c++;
+            else if (g > 75 && g > r + 25 && b > 50) green_c++;
+            if (abs(r - 0x0A) <= 10 && abs(g - 0x59) <= 12 && abs(b - 0xF7) <= 12) leg_blue++;
+        }
+        T_ASSERT(red_c > 500ULL && pink_c > 50ULL && green_c > 50ULL && leg_blue == 0ULL,
+                 "OLED Dark home contains official 3-channel peony pixels and zero #D62846");
+    }
 
-    /* Verify homologous intro frame rendering ("UniOHOS" + "Recovery" wordmarks & zero-ghosting pure-black exit) */
+    /* Verify PaeoniaOS Recovery R-B1 Option C intro frame rendering & zero-ghosting pure-black exit */
     uint32_t *anim_fb = (uint32_t *)malloc(XRING_FB_SIZE_BYTES);
     T_ASSERT(anim_fb != NULL, "allocate intro frame test buffer");
     if (anim_fb) {
-        rec_intro_render_frame(anim_fb, drm.shadow_fb, 1280U);
-        uint64_t blue_px = 0ULL;
-        for (size_t i = 0; i < (size_t)XRING_FB_WIDTH * XRING_FB_HEIGHT; i += 16U) {
-            uint32_t c = anim_fb[i];
-            if ((c & 0xFFU) > 120U) blue_px++;
+        /* t=1000ms (Flow f120): exact 408x369 x=[516..923] y=[1416..1784] and tri-color peony */
+        rec_intro_render_frame(anim_fb, drm.shadow_fb, 1000U);
+        int32_t b_x0 = (int32_t)XRING_FB_WIDTH, b_x1 = -1, b_y0 = (int32_t)XRING_FB_HEIGHT, b_y1 = -1;
+        uint64_t red_px = 0ULL, pink_px = 0ULL, green_px = 0ULL;
+        for (int32_t y = 1380; y < 1820; ++y) {
+            for (int32_t x = 480; x < 960; ++x) {
+                uint32_t c = anim_fb[(size_t)y * XRING_FB_WIDTH + (size_t)x];
+                uint32_t cr = (c >> 16) & 0xFFU, cg = (c >> 8) & 0xFFU, cb = c & 0xFFU;
+                uint32_t m = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
+                if (m > 16U) {
+                    if (x < b_x0) b_x0 = x;
+                    if (x > b_x1) b_x1 = x;
+                    if (y < b_y0) b_y0 = y;
+                    if (y > b_y1) b_y1 = y;
+                }
+                if (cr > 190U && cg < 60U && cb < 90U) red_px++;
+                else if (cr > 220U && cg > 120U && cg < 165U && cb > 140U && cb < 185U) pink_px++;
+                else if (cg > 80U && cg > cr + 30U && cb > 55U) green_px++;
+            }
         }
-        T_ASSERT(blue_px > 50ULL, "uniohos_scene t=1280ms (0.65x Plan C) renders sapphire capillary liquid field");
+        T_ASSERT(b_x0 == 516 && b_x1 == 923 && b_y0 == 1416 && b_y1 == 1784 &&
+                 red_px > 40000ULL && pink_px > 2000ULL && green_px > 4000ULL,
+                 "PaeoniaOS Flow f120 t=1000ms matches 408x369 x=[516..923] y=[1416..1784] tri-color");
 
-        /* t=3000ms: verify 360px boot_logo-matched emblem, dual-axis centering, & pure-white wordmarks */
+        /* t=1280ms: 3-channel peony SDF horizontal slide */
+        rec_intro_render_frame(anim_fb, drm.shadow_fb, 1280U);
+        uint64_t slide_red = 0ULL;
+        for (size_t i = 0; i < (size_t)XRING_FB_WIDTH * XRING_FB_HEIGHT; i += 8U) {
+            uint32_t c = anim_fb[i];
+            uint32_t cr = (c >> 16) & 0xFFU, cg = (c >> 8) & 0xFFU, cb = c & 0xFFU;
+            if (cr > 180U && cg < 80U && cb < 100U) slide_red++;
+        }
+        T_ASSERT(slide_red > 3000ULL, "PaeoniaOS t=1280ms renders 3-channel peony SDF slide");
+
+        /* t=3000ms: R-B1 settled lockup 1046x216 x=[197..1242] y=[1492..1707], P_x0==R_x0==487 */
         rec_intro_render_frame(anim_fb, drm.shadow_fb, 3000U);
-        uint64_t uni_white = 0ULL, rec_white = 0ULL;
+        uint64_t p_white = 0ULL, r_gray = 0ULL;
         int32_t fx0 = (int32_t)XRING_FB_WIDTH, fx1 = -1, fy0 = (int32_t)XRING_FB_HEIGHT, fy1 = -1;
-        int32_t ex0 = (int32_t)XRING_FB_WIDTH, ex1 = -1, ey0 = (int32_t)XRING_FB_HEIGHT, ey1 = -1;
+        int32_t fl_x1 = -1, p_x0 = (int32_t)XRING_FB_WIDTH, p_y1 = -1;
+        int32_t r_x0 = (int32_t)XRING_FB_WIDTH, r_y0 = (int32_t)XRING_FB_HEIGHT, r_y1 = -1;
         for (int32_t y = 0; y < (int32_t)XRING_FB_HEIGHT; ++y) {
             for (int32_t x = 0; x < (int32_t)XRING_FB_WIDTH; ++x) {
                 uint32_t c = anim_fb[(size_t)y * XRING_FB_WIDTH + (size_t)x];
                 uint32_t cr = (c >> 16) & 0xFFU, cg = (c >> 8) & 0xFFU, cb = c & 0xFFU;
                 uint32_t m = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
-                if (m > 32U) {
+                if (m > 16U) {
                     if (x < fx0) fx0 = x;
                     if (x > fx1) fx1 = x;
                     if (y < fy0) fy0 = y;
                     if (y > fy1) fy1 = y;
-                    if (y <= 1735) {
-                        if (x < ex0) ex0 = x;
-                        if (x > ex1) ex1 = x;
-                        if (y < ey0) ey0 = y;
-                        if (y > ey1) ey1 = y;
+                    int is_col = ((int)cr - (int)cb > 35) || ((int)cg - (int)cr > 18);
+                    if (is_col) {
+                        if (x > fl_x1) fl_x1 = x;
+                    } else if (x >= 460 && y <= 1630) {
+                        if (x < p_x0) p_x0 = x;
+                        if (y > p_y1) p_y1 = y;
+                        if (cr > 210U && cg > 210U && cb > 210U) p_white++;
+                    } else if (x >= 460 && y >= 1640) {
+                        if (x < r_x0) r_x0 = x;
+                        if (y < r_y0) r_y0 = y;
+                        if (y > r_y1) r_y1 = y;
+                        if (cr > 140U && cg > 140U && cb > 140U) r_gray++;
                     }
-                }
-                if (y >= 1740 && y <= 1796 && x >= 560 && x <= 880 && cr > 200U && cg > 200U && cb > 200U) {
-                    uni_white++;
-                }
-                if (y >= 1798 && y <= 1852 && x >= 580 && x <= 860 && cr > 180U && cg > 180U && cb > 180U) {
-                    rec_white++;
                 }
             }
         }
-        int32_t emb_w = ex1 - ex0 + 1;
-        int32_t emb_h = ey1 - ey0 + 1;
-        int32_t full_cx2 = fx0 + fx1; /* target 1439 (= 2 * 719.5) */
-        int32_t full_cy2 = fy0 + fy1; /* target 3199 (= 2 * 1599.5) */
-        T_ASSERT(uni_white > 400ULL && rec_white > 180ULL,
-                 "t=3000ms (0.65x, 360px centered) renders crisp pure-white UniOHOS and Recovery SDF wordmarks");
-        T_ASSERT(emb_w >= 358 && emb_w <= 362 && emb_h >= 356 && emb_h <= 362,
-                 "t=3000ms emblem size matches 360x360 boot_logo icon");
-        T_ASSERT(full_cx2 >= 1437 && full_cx2 <= 1441 && full_cy2 >= 3197 && full_cy2 <= 3201,
-                 "t=3000ms full lockup is dual-axis centered on 1440x3200");
+        T_ASSERT(p_white > 15000ULL && r_gray > 2000ULL,
+                 "t=3000ms renders crisp PaeoniaOS (#EEEEEE) and Recovery (#B4BAC5) SDF wordmarks");
+        T_ASSERT(fx0 == 197 && fx1 == 1242 && fy0 == 1492 && fy1 == 1707 &&
+                 (fx0 + fx1) == 1439 && (fy0 + fy1) == 3199,
+                 "t=3000ms R-B1 lockup matches exact 1046x216 dual-axis center");
+        T_ASSERT(p_x0 == 487 && r_x0 == 487 && (p_x0 - fl_x1 - 1) == 52 &&
+                 (r_y0 - p_y1 - 1) >= 22 && (r_y0 - p_y1 - 1) <= 25 && r_y1 <= 1707,
+                 "t=3000ms R-B1 aligns P_x0==R_x0==487 with 52px flower-text gap and y<=1707");
 
-        /* t=3650ms: exact boundary after 0.45s exit fade MUST be pure #000000 (zero ghosting!) */
+        /* P0-1/P0-2/P2-1 spot assertions via microsecond API */
+        rec_intro_pool_t *pool_chk = rec_intro_pool_create(4U);
+        if (pool_chk) {
+            int32_t dy0 = 0, dy1 = -1;
+            rec_intro_render_frame_mt_us(pool_chk, anim_fb, drm.shadow_fb, 3500000ULL, 0, 3199, &dy0, &dy1);
+            uint32_t f420_mx = 0U;
+            for (int32_t y = 1460; y <= 1740; ++y) {
+                for (int32_t x = 160; x <= 1280; ++x) {
+                    uint32_t c = anim_fb[(size_t)y * XRING_FB_WIDTH + (size_t)x];
+                    uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                    uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    if (m > f420_mx) f420_mx = m;
+                }
+            }
+            rec_intro_render_frame_mt_us(pool_chk, anim_fb, drm.shadow_fb, 3600000ULL, 0, 3199, &dy0, &dy1);
+            uint32_t f432_mx = 0U;
+            for (int32_t y = 1460; y <= 1740; ++y) {
+                for (int32_t x = 160; x <= 1280; ++x) {
+                    uint32_t c = anim_fb[(size_t)y * XRING_FB_WIDTH + (size_t)x];
+                    uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                    uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    if (m > f432_mx) f432_mx = m;
+                }
+            }
+            rec_intro_render_frame_mt_us(pool_chk, anim_fb, drm.shadow_fb, 3608333ULL, 0, 3199, &dy0, &dy1);
+            uint32_t f433_mx = 0U;
+            for (int32_t y = 1460; y <= 1740; ++y) {
+                for (int32_t x = 160; x <= 1280; ++x) {
+                    uint32_t c = anim_fb[(size_t)y * XRING_FB_WIDTH + (size_t)x];
+                    uint32_t r = (c >> 16) & 0xFFU, g = (c >> 8) & 0xFFU, b = c & 0xFFU;
+                    uint32_t m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    if (m > f433_mx) f433_mx = m;
+                }
+            }
+            T_ASSERT(f420_mx <= 20U && f432_mx <= 3U && (f432_mx - f433_mx) <= 2U,
+                     "P0-1 E2 sRGB curve matches f420<=20 and smooth f432->f433 fade");
+            rec_intro_pool_destroy(pool_chk);
+        }
+
+        /* t=3650ms: exact boundary after E2 exit MUST be pure #000000 (zero ghosting) */
         rec_intro_render_frame(anim_fb, drm.shadow_fb, 3650U);
         uint64_t mid_nonblack = 0ULL;
-        for (size_t i = 0; i < (size_t)XRING_FB_WIDTH * XRING_FB_HEIGHT; i += 32U) {
+        for (size_t i = 0; i < (size_t)XRING_FB_WIDTH * XRING_FB_HEIGHT; ++i) {
             if ((anim_fb[i] & 0x00FFFFFFU) != 0U) mid_nonblack++;
         }
         T_ASSERT(mid_nonblack == 0ULL,
-                 "t=3650ms (0.65x) zero-ghosting gate: emblem fully dissolved to #000000 before Home UI fades in");
+                 "t=3650ms E2 zero-ghosting gate: lockup fully dissolved to #000000");
 
-        /* Multi-threaded worker pool parity + dirty-band tracking (Normal / ASan / TSan) */
+        /* t=4000ms: exact Home UI restore */
+        rec_intro_render_frame(anim_fb, drm.shadow_fb, 4000U);
+        T_ASSERT(memcmp(anim_fb, drm.shadow_fb, XRING_FB_SIZE_BYTES) == 0,
+                 "t=4000ms Phase 2 restores full Home UI framebuffer exactly");
+
+        /* Multi-threaded worker pool parity + zero-L1-sheen hold + dirty-band tracking */
         uint32_t *anim_mt = (uint32_t *)calloc(XRING_FB_WIDTH * XRING_FB_HEIGHT, sizeof(uint32_t));
         rec_intro_pool_t *pool = rec_intro_pool_create(4U);
         T_ASSERT(anim_mt != NULL && pool != NULL, "create 4-thread intro worker pool");
         if (anim_mt && pool) {
             int32_t py0 = 0, py1 = (int32_t)XRING_FB_HEIGHT - 1;
             int32_t dy0 = 0, dy1 = -1;
-            rec_intro_render_frame(anim_fb, drm.shadow_fb, 1280U);
-            rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 1280U, py0, py1, &dy0, &dy1);
-            T_ASSERT(dy0 > 800 && dy1 < 2400 &&
+            rec_intro_render_frame(anim_fb, drm.shadow_fb, 1000U);
+            rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 1000U, py0, py1, &dy0, &dy1);
+            T_ASSERT(dy0 >= 1400 && dy1 <= 1800 &&
                      memcmp(anim_fb, anim_mt, XRING_FB_SIZE_BYTES) == 0,
-                     "MT t=1280ms produces bit-identical frame and tight dirty band");
+                     "MT t=1000ms (Flow f120) bit-identical with tight dirty band");
             py0 = dy0; py1 = dy1;
-            rec_intro_render_frame(anim_fb, drm.shadow_fb, 3000U);
-            rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 3000U, py0, py1, &dy0, &dy1);
+            rec_intro_render_frame(anim_fb, drm.shadow_fb, 2800U);
+            rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 2800U, py0, py1, &dy0, &dy1);
+            int hold_ok = (memcmp(anim_fb, anim_mt, XRING_FB_SIZE_BYTES) == 0);
+            py0 = dy0; py1 = dy1;
+            rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 3180U, py0, py1, &dy0, &dy1);
+            hold_ok = hold_ok && (memcmp(anim_fb, anim_mt, XRING_FB_SIZE_BYTES) == 0);
+            T_ASSERT(hold_ok == 1, "MT hold 2800..3180ms zero L1 sheen (max_diff == 0)");
+            py0 = dy0; py1 = dy1;
+            rec_intro_render_frame(anim_fb, drm.shadow_fb, 3425U);
+            rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 3425U, py0, py1, &dy0, &dy1);
             T_ASSERT(memcmp(anim_fb, anim_mt, XRING_FB_SIZE_BYTES) == 0,
-                     "MT t=3000ms (emblem + wordmarks) bit-identical with incremental clear");
+                     "MT t=3425ms (E2 defocus exit) bit-identical with incremental clear");
             py0 = dy0; py1 = dy1;
             rec_intro_render_frame(anim_fb, drm.shadow_fb, 3650U);
             rec_intro_render_frame_mt(pool, anim_mt, drm.shadow_fb, 3650U, py0, py1, &dy0, &dy1);
@@ -1950,18 +2047,33 @@ static void test_t11_hdc_fm_terminal_intro_and_ui(const char *td) {
 
     rec_ui_set_theme(&ui, REC_THEME_HMOS_LIGHT);
     rec_ui_tick(&ui, 32U);
-    xring_drm_compute_stats(&drm, REC_BG_HMOS_LIGHT_RGB24, &st_light);
-    T_ASSERT(st_light.non_bg_pixels > 100000ULL && st_light.frame_crc32 != st_dark.frame_crc32,
-             "Soft Light #F1F3F5 theme renders distinct floating cards");
+    xring_drm_compute_stats(&drm, REC_BG_PAEONIA_LIGHT_RGB24, &st_light);
+    T_ASSERT(st_light.non_bg_pixels > 100000ULL && st_light.frame_crc32 != st_dark.frame_crc32 &&
+             st_light.accent_blue_pixels == 0ULL,
+             "Soft Porcelain Light #F6F3F4 theme renders distinct floating cards with zero pure blue");
+    {
+        uint64_t red_c = 0ULL, pink_c = 0ULL, green_c = 0ULL, leg_blue = 0ULL;
+        for (size_t i = 0U; i < (size_t)XRING_FB_WIDTH * XRING_FB_HEIGHT; ++i) {
+            uint32_t c = drm.shadow_fb[i];
+            int r = (int)((c >> 16) & 0xFFU), g = (int)((c >> 8) & 0xFFU), b = (int)(c & 0xFFU);
+            if (r > 180 && g < 70 && b < 100) red_c++;
+            else if (r > 210 && g > 115 && g < 170 && b > 135 && b < 190) pink_c++;
+            else if (g > 75 && g > r + 25 && b > 50) green_c++;
+            if (abs(r - 0x0A) <= 10 && abs(g - 0x59) <= 12 && abs(b - 0xF7) <= 12) leg_blue++;
+        }
+        T_ASSERT(red_c > 500ULL && pink_c > 50ULL && green_c > 50ULL && leg_blue == 0ULL,
+                 "Soft Porcelain Light home contains official 3-channel peony pixels and zero #D62846");
+    }
 
-    /* Verify 100% HDC Sideload renders full closed 360-degree ring */
+    /* Verify 100% HDC Sideload renders full closed 360-degree jade ring + crimson action button */
     rec_ui_set_theme(&ui, REC_THEME_OLED_DARK);
     rec_ui_show_view(&ui, REC_VIEW_HDC_SIDELOAD);
     rec_ui_update_hdc_state(&ui, 2, 100U, "更新完成", "[done] 100%");
     rec_ui_tick(&ui, 32U);
     xring_drm_compute_stats(&drm, REC_BG_OLED_DARK_RGB24, &st_hdc100);
-    T_ASSERT(st_hdc100.ready_green_pixels > 8000ULL && st_hdc100.accent_blue_pixels > 20000ULL,
-             "HDC 100% renders full closed 360-degree green ring + primary action button");
+    T_ASSERT(st_hdc100.ready_green_pixels > 8000ULL && st_hdc100.danger_red_pixels > 20000ULL &&
+             st_hdc100.accent_blue_pixels == 0ULL,
+             "HDC 100% renders full closed 360-degree jade ring + crimson button + zero pure blue");
 
     /* Step focus across all 11 Home items */
     rec_ui_show_view(&ui, REC_VIEW_HOME);
@@ -2462,7 +2574,16 @@ static void test_t12_multicall_power_multisparse_and_ro_probe(const char *td) {
     for (size_t i = 0; i < sizeof(expected_bcab); ++i) {
         expected_bcab[i] = (uint8_t)((i * 37U + 0x5AU) & 0xFFU);
     }
-    memcpy(expected_bcab, "BCAB_SLOT_B_GUARD", 17U);
+    /* Format valid AOSP v1 BCAB for _b at [0..32) while keeping canary bytes in [32..2048) */
+    memset(expected_bcab, 0, 32U);
+    memcpy(expected_bcab, "_b", 2U);
+    put_le32_t(expected_bcab + 4U, 0x42414342U);
+    expected_bcab[8] = 1U;
+    expected_bcab[9] = 2U;
+    expected_bcab[12] = (uint8_t)((1U << 7) | (3U << 4) | 14U);
+    expected_bcab[14] = (uint8_t)((1U << 7) | (3U << 4) | 15U);
+    put_le32_t(expected_bcab + 28U, rec_crc32_ieee(expected_bcab, 28U));
+    memcpy(expected_bcab + 32U, "BCAB_SLOT_B_GUARD", 17U);
     memcpy(misc_seed + REC_BCAB_OFFSET, expected_bcab, sizeof(expected_bcab));
 
     struct {
@@ -3110,7 +3231,7 @@ static void *tsan_worker_fn(void *vp) {
         if (sota_compute_merkle_root(leaves, 2U, root) != 0) ok = 0;
 
         /* Concurrent stage1 router lexical & truncation safety under TSan */
-        if (stage1_detect_active_slot("androidboot.slot_suffix=\"_a\" androidboot.slot_suffix=\"_b\"", "") != STAGE1_SLOT_UNKNOWN) ok = 0;
+        if (stage1_detect_active_slot("androidboot.slot_suffix=\"_a\" androidboot.slot_suffix=\"_b\"", "") != STAGE1_SLOT_CONFLICT) ok = 0;
         if (stage1_detect_active_slot("foo= androidboot.slot_suffix=_b", "") != STAGE1_SLOT_B) ok = 0;
         if (stage1_detect_active_slot("foo=bar , androidboot.slot_suffix=_b", "") != STAGE1_SLOT_B) ok = 0;
         if (stage1_detect_active_slot("foo\"bar\"androidboot.slot_suffix=_a", "") != STAGE1_SLOT_UNKNOWN) ok = 0;
@@ -3631,6 +3752,8 @@ static void test_t15_fastbootd_highspeed_pipe_and_slot_edges(const char *td) {
     rec_fastbootd_ctx_t fb;
     T_ASSERT(rec_fastbootd_init(&fb, 20U * 1024U * 1024U, by_name, mapper_d, super_p) == 0,
              "t15 init fastbootd with 20 MiB buffer");
+    fb.battery_valid = 1;
+    fb.battery_pct = 85;
     dm_hook_capture_t dm_cap;
     memset(&dm_cap, 0, sizeof(dm_cap));
     fb.dm_test_hook = test_dm_hook;
@@ -4636,7 +4759,7 @@ static void test_t17_i18n_wlan_copy_and_bilingual_parity(const char *td) {
 
         ws.enabled = 1; ws.state = REC_WIFI_CONNECTED; ws.status_code = REC_WSTAT_CONNECTED;
         ws.wireless_hdc_enabled = 1; ws.wireless_hdc_active = 1; ws.wireless_hdc_port = 5555U;
-        snprintf(ws.connected_ssid, sizeof(ws.connected_ssid), "UniOHOS-6G");
+        snprintf(ws.connected_ssid, sizeof(ws.connected_ssid), "PaeoniaOS-6G");
         snprintf(ws.ip_addr, sizeof(ws.ip_addr), "192.168.1.168");
         rec_ui_update_wifi(&ui, &ws);
         rec_ui_tick(&ui, 16U);
@@ -5328,6 +5451,8 @@ static void test_t19_mod01p7_zlp_multiextent_ab_hardening(const char *td) {
     rec_fastbootd_ctx_t fb;
     T_ASSERT(rec_fastbootd_init(&fb, 8U * 1024U * 1024U, by_name, mapper_d, super_p) == 0,
              "t19 init fastbootd with 8 MiB buffer");
+    fb.battery_valid = 1;
+    fb.battery_pct = 85;
     char resp[FB_RESP_CAP];
 
     /* Grow chip_prod_b to 4,358,144 B (4.156 MiB) -> spans 2 extents (3 MiB + 1.156 MiB, sorted asc LBA!) */
@@ -5341,14 +5466,22 @@ static void test_t19_mod01p7_zlp_multiextent_ab_hardening(const char *td) {
              rec_lp_validate_metadata(&fb.lp_meta, err, sizeof(err)) == 0,
              "t19 multi-extent resize allocates minimal 2 ascending extents for 4,358,144 B chip_prod_b");
 
-    /* Grow chip_prod_b to 5.5 MiB -> spans all 3 disjoint holes (1M + 2M + 3M) */
+    /* Snapshot first 2 extents before 2nd grow to verify P0-02 in-place data preservation */
+    rec_lp_extent_t prev_ext0 = fb.lp_meta.extents[fb.lp_meta.partitions[cidx].first_extent_index];
+    rec_lp_extent_t prev_ext1 = fb.lp_meta.extents[fb.lp_meta.partitions[cidx].first_extent_index + 1U];
+
+    /* Grow chip_prod_b to 5.5 MiB -> preserves existing 2 extents in exact order and appends tail extents */
     (void)rec_fastbootd_handle_cmd(&fb, "resize-logical-partition:chip_prod_b:5767168", resp);
     cidx = rec_lp_find_partition(&fb.lp_meta, "chip_prod_b");
     T_ASSERT(strcmp(resp, "OKAY") == 0 && cidx >= 0 &&
-             fb.lp_meta.partitions[cidx].num_extents == 3U &&
+             fb.lp_meta.partitions[cidx].num_extents >= 3U &&
              fb.lp_meta.partitions[cidx].total_bytes == 5767168ULL &&
+             fb.lp_meta.extents[fb.lp_meta.partitions[cidx].first_extent_index].target_data == prev_ext0.target_data &&
+             fb.lp_meta.extents[fb.lp_meta.partitions[cidx].first_extent_index].num_sectors == prev_ext0.num_sectors &&
+             fb.lp_meta.extents[fb.lp_meta.partitions[cidx].first_extent_index + 1U].target_data == prev_ext1.target_data &&
+             fb.lp_meta.extents[fb.lp_meta.partitions[cidx].first_extent_index + 1U].num_sectors == prev_ext1.num_sectors &&
              rec_lp_validate_metadata(&fb.lp_meta, err, sizeof(err)) == 0,
-             "t19 multi-extent resize spans all 3 disjoint free gaps cleanly");
+             "t19/P0-02 multi-extent grow preserves prior extents in place and appends free gaps cleanly");
 
     /* Verify AOSP /usr/bin/lpdump parses our fragmented dual-slot multi-extent super image with rc==0! */
     if (access("/usr/bin/lpdump", X_OK) == 0) {
@@ -6025,20 +6158,37 @@ static void test_t20_mod10b6_charger_mode_and_adapter(const char *td) {
              tel.speed == REC_CHG_SPEED_WIRELESS,
              "t20 sysfs poll recognizes wireless charger online");
 
-    /* Extreme -5 / 105 / corrupt NaN / completely missing sysfs */
+    /* P1-08: Out-of-range raw capacity (-5 / 105), raw temp (9999 / 801 / -201), NaN, missing sysfs */
     snprintf(p, sizeof(p), "%s/online", ps_usb); write_file_str(p, "1\n", 0644);
     snprintf(p, sizeof(p), "%s/online", ps_wls); write_file_str(p, "0\n", 0644);
     snprintf(p, sizeof(p), "%s/capacity", ps_batt); write_file_str(p, "-5\n", 0644);
     T_ASSERT(xring_charger_poll_sysfs(sroot, &tel) == 0 &&
-             tel.capacity_valid == 1 && tel.capacity_pct == 0,
-             "t20 sysfs poll clamps extreme -5 capacity to 0%");
+             tel.capacity_valid == 0 && tel.capacity_pct == 0,
+             "t20/P1-08 sysfs poll invalidates out-of-range raw capacity -5 (capacity_valid=0)");
 
     snprintf(p, sizeof(p), "%s/capacity", ps_batt); write_file_str(p, "105\n", 0644);
     T_ASSERT(xring_charger_poll_sysfs(sroot, &tel) == 0 &&
-             tel.capacity_valid == 1 && tel.capacity_pct == 100 &&
-             tel.speed == REC_CHG_SPEED_FULL,
-             "t20 sysfs poll clamps extreme 105 capacity to 100% FULL");
+             tel.capacity_valid == 0 && tel.capacity_pct == 0 &&
+             tel.speed != REC_CHG_SPEED_FULL,
+             "t20/P1-08 sysfs poll invalidates out-of-range raw capacity 105 (NOT FULL)");
 
+    snprintf(p, sizeof(p), "%s/capacity", ps_batt); write_file_str(p, "60\n", 0644);
+    snprintf(p, sizeof(p), "%s/temp", ps_batt); write_file_str(p, "9999\n", 0644);
+    T_ASSERT(xring_charger_poll_sysfs(sroot, &tel) == 0 &&
+             tel.temp_valid == 0 && tel.batt_temp_deci_c == 0,
+             "t20/P1-08 raw temp 9999 invalidated (NEVER divided by 100 into fake 9.9C)");
+
+    snprintf(p, sizeof(p), "%s/temp", ps_batt); write_file_str(p, "801\n", 0644);
+    T_ASSERT(xring_charger_poll_sysfs(sroot, &tel) == 0 &&
+             tel.temp_valid == 0 && tel.batt_temp_deci_c == 0,
+             "t20/P1-08 raw temp 801 (>80.0C) invalidated");
+
+    snprintf(p, sizeof(p), "%s/temp", ps_batt); write_file_str(p, "-201\n", 0644);
+    T_ASSERT(xring_charger_poll_sysfs(sroot, &tel) == 0 &&
+             tel.temp_valid == 0 && tel.batt_temp_deci_c == 0,
+             "t20/P1-08 raw temp -201 (<-20.0C) invalidated");
+
+    snprintf(p, sizeof(p), "%s/temp", ps_batt); write_file_str(p, "325\n", 0644);
     snprintf(p, sizeof(p), "%s/capacity", ps_batt); write_file_str(p, "NaN\n", 0644);
     T_ASSERT(xring_charger_poll_sysfs(sroot, &tel) == 0 &&
              tel.capacity_valid == 0 && tel.capacity_pct == 0,
@@ -6106,7 +6256,7 @@ static void test_t20_mod10b6_charger_mode_and_adapter(const char *td) {
     }
     T_ASSERT(rec_bcb_write(misc_p, "boot-recovery", "recovery\n--prompt\n") == 0,
              "t20 seed BCB in misc+0x0000");
-    T_ASSERT(djbc_write_oneshot(misc_p, DJBC_MODE_RECOVERY, NULL, 1234U, NULL, 0U) == 0,
+    T_ASSERT(djbc_write_oneshot_slot(misc_p, "_b", DJBC_MODE_RECOVERY, NULL, 1234U, NULL, 0U) == 0,
              "t20 seed DJBC in misc+0x1000");
 
     int kpipe[2] = { -1, -1 };
@@ -6366,8 +6516,500 @@ static void test_t20_mod10b6_charger_mode_and_adapter(const char *td) {
     }
 }
 
+typedef struct {
+    uint64_t now_ms;
+    int key_wr_fd;
+    int step;
+    int mode; /* 0=overheat, 1=low batt, 2=unplug, 3=raw temp 9999, 4=raw cap 105, 5=ro misc clear fail */
+    char temp_path[512];
+    char cap_path[512];
+    char usb_path[512];
+    int reboot_called;
+    int poweroff_called;
+} t21_chg_ctx_t;
+
+static uint64_t t21_chg_now(void *ctx) {
+    return ((t21_chg_ctx_t *)ctx)->now_ms;
+}
+
+static void t21_chg_advance(uint32_t wait_ms, void *ctx) {
+    t21_chg_ctx_t *c = (t21_chg_ctx_t *)ctx;
+    uint32_t adv = (wait_ms > 0U && wait_ms < 250U) ? wait_ms : 250U;
+    c->now_ms += adv;
+    c->step++;
+    if (c->step == 1 && c->key_wr_fd >= 0) {
+        t20_write_key(c->key_wr_fd, REC_CHG_KEY_POWER, 1);
+    } else if (c->step == 4) {
+        /* Mutate live sysfs BEFORE 3s power-hold threshold fires */
+        if (c->mode == 0) {
+            write_file_str(c->temp_path, "525\n", 0644);
+        } else if (c->mode == 1) {
+            write_file_str(c->cap_path, "3\n", 0644);
+        } else if (c->mode == 2) {
+            write_file_str(c->usb_path, "0\n", 0644);
+        } else if (c->mode == 3) {
+            write_file_str(c->temp_path, "9999\n", 0644);
+        } else if (c->mode == 4) {
+            write_file_str(c->cap_path, "105\n", 0644);
+        }
+    }
+}
+
+typedef struct {
+    int wifi_calls;
+    int unmount_calls;
+    int usb_calls;
+    int bri0_calls;
+    int kcall_calls;
+    xring_pwr_cmd_t last_cmd;
+} t21_rec_pwr_spy_t;
+
+static void t21_rec_wifi_cb(void *ctx)    { ((t21_rec_pwr_spy_t *)ctx)->wifi_calls++; }
+static void t21_rec_unmount_cb(void *ctx) { ((t21_rec_pwr_spy_t *)ctx)->unmount_calls++; }
+static void t21_rec_usb_cb(void *ctx)     { ((t21_rec_pwr_spy_t *)ctx)->usb_calls++; }
+static void t21_rec_bri0_cb(void *ctx)    { ((t21_rec_pwr_spy_t *)ctx)->bri0_calls++; }
+static void t21_rec_kcall_cb(xring_pwr_cmd_t cmd, void *ctx) {
+    t21_rec_pwr_spy_t *s = (t21_rec_pwr_spy_t *)ctx;
+    s->kcall_calls++;
+    s->last_cmd = cmd;
+}
+
+static int t21_auto_wipe_spy_cb(void *ctx) {
+    (*(int *)ctx)++;
+    return 0;
+}
+
+static void t21_live_wifi_spy(const char *pfx, void *ctx) {
+    (void)pfx;
+    (*(int *)ctx)++;
+}
+
+static void t21_live_udc_spy(const char *udc_p, int udc_rc, void *ctx) {
+    (void)udc_p;
+    (void)udc_rc;
+    (*(int *)ctx)++;
+}
+
+static void t21_chg_reboot(void *ctx) {
+    ((t21_chg_ctx_t *)ctx)->reboot_called++;
+}
+
+static void t21_chg_poweroff(void *ctx) {
+    ((t21_chg_ctx_t *)ctx)->poweroff_called++;
+}
+
+static void t21_kcall_spy(xring_pwr_cmd_t cmd, const char *kcall_name, void *ctx) {
+    (void)cmd;
+    (void)kcall_name;
+    (*(int *)ctx)++;
+}
+
+/* T21: Platform-side Adversarial Closure for Codex 2 P0 + 8 P1 (P1-04..P1-08) */
+static void test_t21_codex_2p0_8p1_platform_closure(const char *td) {
+    /* 1. P1-05: 36864B bootconfig (>4096B) unified slot parser + UNKNOWN + CONFLICT */
+    {
+        char cmd_p[420], bc_p[420], empty_sys[420];
+        snprintf(cmd_p, sizeof(cmd_p), "%s/t21_cmdline", td);
+        snprintf(bc_p, sizeof(bc_p), "%s/t21_bootconfig_36k", td);
+        snprintf(empty_sys, sizeof(empty_sys), "%s/t21_empty_sys", td);
+        (void)mkdir(empty_sys, 0755);
+
+        /* Place androidboot.slot_suffix = "_a" at byte offset > 20 KiB (well past old 4095B cap!) */
+        size_t pad_len = 22000U;
+        char *big_bc = (char *)malloc(pad_len + 128U);
+        T_ASSERT(big_bc != NULL, "t21/P1-05 alloc 22 KiB bootconfig buffer");
+        if (big_bc) {
+            size_t pos = 0U;
+            while (pos + 24U < pad_len) {
+                memcpy(big_bc + pos, "androidboot.pad = \"0\"\n", 22U);
+                pos += 22U;
+            }
+            const char *tail = "androidboot.slot_suffix = \"_a\"\n";
+            memcpy(big_bc + pos, tail, strlen(tail) + 1U);
+            write_file_str(cmd_p, "console=tty0 quiet\n", 0644);
+            write_file_str(bc_p, big_bc, 0644);
+            free(big_bc);
+        }
+
+        char sfx[4] = {0};
+        int warn = 0;
+        T_ASSERT(stage1_resolve_slot_from_files(cmd_p, bc_p, sfx, &warn) == STAGE1_SLOT_A &&
+                 strcmp(sfx, "_a") == 0 && warn == 0,
+                 "t21/P1-05 stage1_resolve_slot_from_files parses slot_suffix past 20 KiB in bootconfig");
+
+        /* P1-05 + P1-07: xring_poll_telemetry_readonly parses >20 KiB slot AND fabricates ZERO fake power/temp! */
+        xring_telemetry_raw_t tel;
+        T_ASSERT(xring_poll_telemetry_readonly(empty_sys, cmd_p, bc_p, &tel) == 0 &&
+                 tel.slot_state == STAGE1_SLOT_A &&
+                 strcmp(tel.active_slot, "A") == 0 &&
+                 tel.battery_valid == 0 && tel.battery_pct == 0 &&
+                 tel.voltage_valid == 0 && tel.voltage_mv == 0 &&
+                 tel.current_valid == 0 && tel.current_ma == 0 &&
+                 tel.power_valid == 0 && tel.power_mw == 0 &&
+                 tel.batt_temp_valid == 0 && tel.batt_temp_deci_c == 0 &&
+                 tel.soc_temp_valid == 0 && tel.soc_temp_deci_c == 0,
+                 "t21/P1-05+P1-07 reads >20 KiB bootconfig slot A and fabricates zero fake 4000mV/30C/86%");
+
+        /* Missing slot -> UNKNOWN (never B) */
+        write_file_str(bc_p, "androidboot.hardware = \"dijun\"\n", 0644);
+        T_ASSERT(xring_poll_telemetry_readonly(empty_sys, cmd_p, bc_p, &tel) == 0 &&
+                 tel.slot_state == STAGE1_SLOT_UNKNOWN &&
+                 strcmp(tel.active_slot, "UNKNOWN") == 0,
+                 "t21/P1-05 missing slot returns UNKNOWN rather than defaulting to B");
+
+        /* Conflicting cmdline _b vs bootconfig _a -> CONFLICT */
+        write_file_str(cmd_p, "androidboot.slot_suffix=_b\n", 0644);
+        write_file_str(bc_p, "androidboot.slot_suffix = \"_a\"\n", 0644);
+        T_ASSERT(xring_poll_telemetry_readonly(empty_sys, cmd_p, bc_p, &tel) == 0 &&
+                 tel.slot_state == STAGE1_SLOT_CONFLICT &&
+                 strcmp(tel.active_slot, "CONFLICT") == 0,
+                 "t21/P1-05 disagreeing cmdline/bootconfig returns CONFLICT");
+
+        (void)unlink(cmd_p);
+        (void)unlink(bc_p);
+        (void)rmdir(empty_sys);
+    }
+
+    /* 2. P1-06: xring_execute_multicall_power_ex aborts on failed BCB clear (dry-run/live parity!) */
+    {
+        char proot[384], p[512], misc_p[512], bri_p[512], udc_p[512], st_p[512];
+        snprintf(proot, sizeof(proot), "%s/t21_pwr_fail", td);
+        const char *dirs[] = {
+            "", "/dev", "/dev/block", "/dev/block/by-name",
+            "/sys", "/sys/class", "/sys/class/backlight", "/sys/class/backlight/panel0-backlight",
+            "/config", "/config/usb_gadget", "/config/usb_gadget/g1"
+        };
+        for (size_t i = 0U; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+            snprintf(p, sizeof(p), "%s%s", proot, dirs[i]);
+            (void)mkdir(p, 0755);
+        }
+        snprintf(misc_p, sizeof(misc_p), "%s/dev/block/by-name/misc", proot);
+        snprintf(bri_p, sizeof(bri_p), "%s/sys/class/backlight/panel0-backlight/brightness", proot);
+        snprintf(udc_p, sizeof(udc_p), "%s/config/usb_gadget/g1/UDC", proot);
+        snprintf(st_p, sizeof(st_p), "%s/dry_run_power.state", proot);
+
+        uint8_t zero16k[16384];
+        memset(zero16k, 0, sizeof(zero16k));
+        write_file_bin(misc_p, zero16k, sizeof(zero16k));
+        T_ASSERT(rec_bcb_write(misc_p, "boot-updater", "recovery\n--user_wipe_data\n") == 0,
+                 "t21/P1-06 seed wipe BCB in mock misc");
+        write_file_str(bri_p, "4096\n", 0644);
+        write_file_str(udc_p, "e1ac0000.dwc3\n", 0644);
+        /* Lock misc read-only so BCB clear MUST fail */
+        T_ASSERT(chmod(misc_p, 0444) == 0, "t21/P1-06 make mock misc read-only");
+
+        int kcall_hits = 0;
+        xring_multicall_power_opts_t popts;
+        memset(&popts, 0, sizeof(popts));
+        popts.root_prefix = proot;
+        popts.dry_run = 1;
+        popts.before_kcall_cb = t21_kcall_spy;
+        popts.user_ctx = &kcall_hits;
+        int rc = xring_execute_multicall_power_ex(XRING_PWR_CMD_REBOOT_SYSTEM, &popts);
+        char bri_txt[32] = {0}, udc_txt[32] = {0}, st_txt[256] = {0};
+        read_small_text(bri_p, bri_txt, sizeof(bri_txt));
+        read_small_text(udc_p, udc_txt, sizeof(udc_txt));
+        read_small_text(st_p, st_txt, sizeof(st_txt));
+        T_ASSERT(rc == -3 && kcall_hits == 0 &&
+                 strcmp(bri_txt, "4096\n") == 0 &&
+                 strcmp(udc_txt, "e1ac0000.dwc3\n") == 0 &&
+                 strstr(st_txt, "aborted=1") != NULL,
+                 "t21/P1-06 failed BCB clear aborts power transition before dropping backlight/UDC or rebooting");
+        /* P1-06 R2: non-dry-run live production reboot path aborts before setsid/wifi/umount/UDC/kcall! */
+        {
+            static const xring_pwr_cmd_t kAllCmds[5] = {
+                XRING_PWR_CMD_REBOOT_SYSTEM,
+                XRING_PWR_CMD_REBOOT_BOOTLOADER,
+                XRING_PWR_CMD_REBOOT_RECOVERY,
+                XRING_PWR_CMD_REBOOT_FASTBOOTD,
+                XRING_PWR_CMD_POWEROFF
+            };
+            int live_ok = 1;
+            for (size_t ci = 0U; ci < 5U; ++ci) {
+                fflush(NULL);
+                pid_t lpid = fork();
+                if (lpid == 0) {
+                    int side_hits = 0;
+                    xring_multicall_power_opts_t lopts;
+                    memset(&lopts, 0, sizeof(lopts));
+                    lopts.root_prefix = "";
+                    lopts.misc_path_override = misc_p; /* read-only 0444! */
+                    lopts.dry_run = 0; /* REAL live production path! */
+                    lopts.before_wifi_teardown_cb = t21_live_wifi_spy;
+                    lopts.after_udc_unbind_cb = t21_live_udc_spy;
+                    lopts.before_kcall_cb = t21_kcall_spy;
+                    lopts.user_ctx = &side_hits;
+                    int lrc = xring_execute_multicall_power_ex(kAllCmds[ci], &lopts);
+                    _exit((lrc == -3 && side_hits == 0) ? 0 : 11);
+                }
+                int lst = 0;
+                if (lpid <= 0 || waitpid(lpid, &lst, 0) != lpid ||
+                    !WIFEXITED(lst) || WEXITSTATUS(lst) != 0) {
+                    live_ok = 0;
+                }
+            }
+            T_ASSERT(live_ok == 1,
+                     "t21/P1-06 LIVE non-dry-run multicall power aborts all 5 commands with zero side effects on RO misc");
+
+            /* P1-06 R2: Recovery UI / Fastbootd / Slot-Switch unified executor (all 5 commands, RO fail + RW pass) */
+            int rec_ro_ok = 1;
+            char perr[160] = {0};
+            for (size_t ci = 0U; ci < 5U; ++ci) {
+                t21_rec_pwr_spy_t pspy;
+                memset(&pspy, 0, sizeof(pspy));
+                xring_recovery_power_ops_t rops;
+                memset(&rops, 0, sizeof(rops));
+                rops.misc_path = misc_p; /* still 0444 read-only */
+                rops.slot_suffix = "_b";
+                rops.nonce = 77U;
+                rops.teardown_wifi_cb = t21_rec_wifi_cb;
+                rops.unmount_all_cb = t21_rec_unmount_cb;
+                rops.shutdown_usb_cb = t21_rec_usb_cb;
+                rops.force_bri0_cb = t21_rec_bri0_cb;
+                rops.kcall_reboot_cb = t21_rec_kcall_cb;
+                rops.user_ctx = &pspy;
+                if (xring_execute_recovery_power_transition(kAllCmds[ci], &rops, perr, sizeof(perr)) >= 0 ||
+                    pspy.wifi_calls != 0 || pspy.unmount_calls != 0 ||
+                    pspy.usb_calls != 0 || pspy.bri0_calls != 0 || pspy.kcall_calls != 0) {
+                    rec_ro_ok = 0;
+                }
+            }
+            T_ASSERT(rec_ro_ok == 1,
+                     "t21/P1-06 Recovery UI/Fastbootd power executor aborts all 5 commands on RO misc with zero teardown");
+
+            (void)chmod(misc_p, 0644);
+            int rec_rw_ok = 1;
+            for (size_t ci = 0U; ci < 5U; ++ci) {
+                (void)rec_bcb_write(misc_p, "boot-updater", "recovery\n--user_wipe_data\n");
+                t21_rec_pwr_spy_t pspy;
+                memset(&pspy, 0, sizeof(pspy));
+                xring_recovery_power_ops_t rops;
+                memset(&rops, 0, sizeof(rops));
+                rops.misc_path = misc_p;
+                rops.slot_suffix = "_b";
+                rops.nonce = 88U + (uint32_t)ci;
+                rops.teardown_wifi_cb = t21_rec_wifi_cb;
+                rops.unmount_all_cb = t21_rec_unmount_cb;
+                rops.shutdown_usb_cb = t21_rec_usb_cb;
+                rops.force_bri0_cb = t21_rec_bri0_cb;
+                rops.kcall_reboot_cb = t21_rec_kcall_cb;
+                rops.user_ctx = &pspy;
+                if (xring_execute_recovery_power_transition(kAllCmds[ci], &rops, perr, sizeof(perr)) != 0 ||
+                    pspy.wifi_calls != 1 || pspy.unmount_calls != 1 ||
+                    pspy.usb_calls != 1 || pspy.bri0_calls != 1 ||
+                    pspy.kcall_calls != 1 || pspy.last_cmd != kAllCmds[ci]) {
+                    rec_rw_ok = 0;
+                }
+            }
+            T_ASSERT(rec_rw_ok == 1,
+                     "t21/P1-06 Recovery UI/Fastbootd power executor commits & verifies all 5 commands on RW misc");
+        }
+        (void)chmod(misc_p, 0644);
+    }
+
+    /* 3. P1-04: hw slot switch fails & rolls back misc when bootlu_sel is unwritable */
+    {
+        char misc_p[420], sb_p[420], sys_r[420], p[512], err[128] = {0};
+        snprintf(misc_p, sizeof(misc_p), "%s/t21_hw_misc.img", td);
+        snprintf(sb_p, sizeof(sb_p), "%s/t21_hw_sb", td);
+        snprintf(sys_r, sizeof(sys_r), "%s/t21_hw_sys", td);
+        uint8_t zero16k[16384];
+        memset(zero16k, 0, sizeof(zero16k));
+        write_file_bin(misc_p, zero16k, sizeof(zero16k));
+        write_file_str(sb_p, "", 0644);
+        snprintf(p, sizeof(p), "%s/devices", sys_r); (void)mkdir(sys_r, 0755); (void)mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/devices/platform", sys_r); (void)mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/devices/platform/soc", sys_r); (void)mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs", sys_r); (void)mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs/xring-ufs", sys_r); (void)mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs/xring-ufs/bootlu_sel", sys_r);
+        write_file_str(p, "2\n", 0444);
+
+        T_ASSERT(rec_boot_ctrl_switch_slot_hw(misc_p, sb_p, sys_r, "_a", 201U, err, sizeof(err)) < 0,
+                 "t21/P1-04 hw slot switch fails when bootlu_sel is read-only");
+        char active_suf[4] = {0};
+        T_ASSERT(rec_bcab_read_active_slot(misc_p, active_suf) != 0,
+                 "t21/P1-04 failed hw slot switch rolled back misc cleanly");
+
+        T_ASSERT(chmod(p, 0644) == 0 &&
+                 rec_boot_ctrl_switch_slot_hw(misc_p, sb_p, sys_r, "_a", 202U, err, sizeof(err)) == 0,
+                 "t21/P1-04 hw slot switch succeeds when bootlu_sel writable & readback verified");
+        uint8_t bcab[32] = {0};
+        int mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+        if (mfd >= 0) {
+            ssize_t pr = pread(mfd, bcab, sizeof(bcab), (off_t)REC_BCAB_OFFSET);
+            (void)pr;
+            close(mfd);
+        }
+        uint8_t a_succ = (uint8_t)((bcab[12] >> 7) & 0x01U);
+        uint8_t a_tries = (uint8_t)((bcab[12] >> 4) & 0x07U);
+        T_ASSERT(a_succ == 0U && a_tries == 7U,
+                 "t21/P1-04 newly selected slot _a has successful_boot=0 and tries_remaining=7");
+    }
+
+    /* 4. P1-08: Charger adapter live sysfs recheck blocks unsafe long-press reboot (overheat, low batt, unplug) */
+    {
+        char sroot[384], ps_usb[440], ps_batt[440], bl_dir[384], misc_p[384], p[512];
+        snprintf(sroot, sizeof(sroot), "%s/t21_chg_sys", td);
+        snprintf(ps_usb, sizeof(ps_usb), "%s/class/power_supply/usb", sroot);
+        snprintf(ps_batt, sizeof(ps_batt), "%s/class/power_supply/battery", sroot);
+        snprintf(bl_dir, sizeof(bl_dir), "%s/t21_chg_bl", td);
+        snprintf(misc_p, sizeof(misc_p), "%s/t21_chg_misc.img", td);
+
+        snprintf(p, sizeof(p), "%s/class", sroot); (void)mkdir(sroot, 0755); (void)mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/class/power_supply", sroot); (void)mkdir(p, 0755);
+        (void)mkdir(ps_usb, 0755);
+        (void)mkdir(ps_batt, 0755);
+        (void)mkdir(bl_dir, 0755);
+        snprintf(p, sizeof(p), "%s/max_brightness", bl_dir); write_file_str(p, "4095\n", 0644);
+
+        uint8_t zero16k[16384];
+        memset(zero16k, 0, sizeof(zero16k));
+        write_file_bin(misc_p, zero16k, sizeof(zero16k));
+
+        for (int mode = 0; mode < 6; ++mode) {
+            snprintf(p, sizeof(p), "%s/online", ps_usb); write_file_str(p, "1\n", 0644);
+            snprintf(p, sizeof(p), "%s/capacity", ps_batt); write_file_str(p, "60\n", 0644);
+            snprintf(p, sizeof(p), "%s/voltage_now", ps_batt); write_file_str(p, "4200000\n", 0644);
+            snprintf(p, sizeof(p), "%s/current_now", ps_batt); write_file_str(p, "5000000\n", 0644);
+            snprintf(p, sizeof(p), "%s/temp", ps_batt); write_file_str(p, "310\n", 0644);
+            snprintf(p, sizeof(p), "%s/status", ps_batt); write_file_str(p, "Charging\n", 0644);
+            (void)chmod(misc_p, (mode == 5) ? 0444 : 0644);
+
+            int kp[2] = { -1, -1 };
+            T_ASSERT(pipe2(kp, O_CLOEXEC | O_NONBLOCK) == 0, "t21/P1-08 create key pipe");
+            if (kp[0] >= 0 && kp[1] >= 0) {
+                t21_chg_ctx_t cc;
+                memset(&cc, 0, sizeof(cc));
+                cc.now_ms = 1000ULL;
+                cc.key_wr_fd = kp[1];
+                cc.mode = mode;
+                snprintf(cc.temp_path, sizeof(cc.temp_path), "%s/temp", ps_batt);
+                snprintf(cc.cap_path, sizeof(cc.cap_path), "%s/capacity", ps_batt);
+                snprintf(cc.usb_path, sizeof(cc.usb_path), "%s/online", ps_usb);
+
+                xring_charger_ops_t ops;
+                memset(&ops, 0, sizeof(ops));
+                ops.sys_root = sroot;
+                ops.backlight_dir = bl_dir;
+                ops.misc_path = misc_p;
+                ops.smooth_fade_steps = 0;
+                ops.headless = 1;
+                ops.skip_hw_key_scan = 1;
+                ops.key_fds_override[0] = kp[0];
+                ops.key_fd_override_count = 1;
+                ops.max_iterations = 200U;
+                ops.now_ms_cb = t21_chg_now;
+                ops.sleep_advance_cb = t21_chg_advance;
+                ops.reboot_system_cb = t21_chg_reboot;
+                ops.power_off_cb = t21_chg_poweroff;
+                ops.user_ctx = &cc;
+
+                xring_charger_run_result_t res;
+                memset(&res, 0, sizeof(res));
+                int src = xring_charger_run_session(NULL, &ops, &res);
+                if (mode == 0) {
+                    T_ASSERT(src == 0 && cc.reboot_called == 0 && res.exit_action == REC_CHG_ACT_NONE &&
+                             res.misc_cleared == 0,
+                             "t21/P1-08 overheat cancels >=3s Power long-press reboot");
+                } else if (mode == 1) {
+                    T_ASSERT(src == 0 && cc.reboot_called == 0 && res.exit_action == REC_CHG_ACT_NONE &&
+                             res.misc_cleared == 0,
+                             "t21/P1-08 low battery (3%) cancels >=3s Power long-press reboot");
+                } else if (mode == 2) {
+                    T_ASSERT(src == 0 && cc.reboot_called == 0 && cc.poweroff_called == 1 &&
+                             res.exit_action == REC_CHG_ACT_POWER_OFF && res.misc_cleared == 0,
+                             "t21/P1-08 unplug during Power hold blocks reboot and completes POWER_OFF");
+                } else if (mode == 3) {
+                    T_ASSERT(src == 0 && cc.reboot_called == 0 && res.exit_action == REC_CHG_ACT_NONE &&
+                             res.misc_cleared == 0,
+                             "t21/P1-08 raw temp 9999 invalidated (NOT 9.9C) and blocks >=3s Power reboot");
+                } else if (mode == 4) {
+                    T_ASSERT(src == 0 && cc.reboot_called == 0 && res.exit_action == REC_CHG_ACT_NONE &&
+                             res.misc_cleared == 0,
+                             "t21/P1-08 raw capacity 105 invalidated and blocks >=3s Power reboot");
+                } else {
+                    T_ASSERT(src == -2 && cc.reboot_called == 0 && res.exit_action == REC_CHG_ACT_NONE &&
+                             res.misc_cleared == 0 && res.misc_clear_failed == 1,
+                             "t21/P1-06 charger mode blocks >=3s reboot & returns -2 when misc clear fails");
+                }
+                close(kp[0]);
+                close(kp[1]);
+            }
+        }
+        (void)chmod(misc_p, 0644);
+
+        /* 5. P1-07 & P1-08 R2: Live battery gate on auto-wipe & slot switch commit + raw temp 9999 in telemetry */
+        {
+            char p107_sys[420], p107_batt[480], p107_misc[420], p107_sb[420], p107_cmd[420], p107_bc[420];
+            char err107[128] = {0};
+            snprintf(p107_sys, sizeof(p107_sys), "%s/t21_p107_sys", td);
+            snprintf(p107_batt, sizeof(p107_batt), "%s/class/power_supply/battery", p107_sys);
+            snprintf(p107_misc, sizeof(p107_misc), "%s/t21_p107_misc.img", td);
+            snprintf(p107_sb, sizeof(p107_sb), "%s/t21_p107_sb", td);
+            snprintf(p107_cmd, sizeof(p107_cmd), "%s/t21_p107_cmd", td);
+            snprintf(p107_bc, sizeof(p107_bc), "%s/t21_p107_bc", td);
+
+            snprintf(p, sizeof(p), "%s/class", p107_sys); (void)mkdir(p107_sys, 0755); (void)mkdir(p, 0755);
+            snprintf(p, sizeof(p), "%s/class/power_supply", p107_sys); (void)mkdir(p, 0755);
+            (void)mkdir(p107_batt, 0755);
+            snprintf(p, sizeof(p), "%s/devices", p107_sys); (void)mkdir(p, 0755);
+            snprintf(p, sizeof(p), "%s/devices/platform", p107_sys); (void)mkdir(p, 0755);
+            snprintf(p, sizeof(p), "%s/devices/platform/soc", p107_sys); (void)mkdir(p, 0755);
+            snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs", p107_sys); (void)mkdir(p, 0755);
+            snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs/xring-ufs", p107_sys); (void)mkdir(p, 0755);
+            snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs/xring-ufs/bootlu_sel", p107_sys);
+            write_file_str(p, "2\n", 0644);
+            write_file_str(p107_cmd, "androidboot.slot_suffix=_b\n", 0644);
+            write_file_str(p107_bc, "", 0644);
+            write_file_bin(p107_misc, zero16k, sizeof(zero16k));
+            write_file_str(p107_sb, "1 1", 0644);
+
+            /* Unknown battery (missing capacity file) -> blocks both auto-wipe and slot switch commit */
+            int wipe_hits = 0;
+            xring_telemetry_raw_t raw107;
+            T_ASSERT(xring_guarded_auto_wipe_exec(p107_sys, p107_cmd, p107_bc,
+                                                  t21_auto_wipe_spy_cb, &wipe_hits, &raw107) == -20 &&
+                     wipe_hits == 0,
+                     "t21/P1-07 unknown battery blocks automatic wipe before touching /data");
+            T_ASSERT(xring_guarded_slot_switch_hw(p107_sys, p107_cmd, p107_bc,
+                                                  p107_misc, p107_sb, "_a", 301U,
+                                                  &raw107, err107, sizeof(err107)) == -20,
+                     "t21/P1-07 unknown battery blocks slot switch commit before writing misc/hw");
+
+            /* Low battery 14% -> blocks both auto-wipe and slot switch commit */
+            snprintf(p, sizeof(p), "%s/capacity", p107_batt); write_file_str(p, "14\n", 0644);
+            T_ASSERT(xring_guarded_auto_wipe_exec(p107_sys, p107_cmd, p107_bc,
+                                                  t21_auto_wipe_spy_cb, &wipe_hits, &raw107) == -21 &&
+                     wipe_hits == 0 && raw107.battery_pct == 14,
+                     "t21/P1-07 low battery (14%) blocks automatic wipe");
+            T_ASSERT(xring_guarded_slot_switch_hw(p107_sys, p107_cmd, p107_bc,
+                                                  p107_misc, p107_sb, "_a", 302U,
+                                                  &raw107, err107, sizeof(err107)) == -21,
+                     "t21/P1-07 low battery (14%) blocks slot switch commit");
+
+            /* Raw out-of-range temp 9999 in xring_poll_telemetry_readonly -> batt_temp_valid == 0 */
+            snprintf(p, sizeof(p), "%s/temp", p107_batt); write_file_str(p, "9999\n", 0644);
+            T_ASSERT(xring_poll_telemetry_readonly(p107_sys, p107_cmd, p107_bc, &raw107) == 0 &&
+                     raw107.batt_temp_valid == 0 && raw107.batt_temp_deci_c == 0,
+                     "t21/P1-08 xring_poll_telemetry_readonly invalidates raw temp 9999 (never 9.9C)");
+
+            /* Battery 15% -> allows both auto-wipe and slot switch commit */
+            snprintf(p, sizeof(p), "%s/capacity", p107_batt); write_file_str(p, "15\n", 0644);
+            T_ASSERT(xring_guarded_auto_wipe_exec(p107_sys, p107_cmd, p107_bc,
+                                                  t21_auto_wipe_spy_cb, &wipe_hits, &raw107) == 0 &&
+                     wipe_hits == 1,
+                     "t21/P1-07 battery 15% permits automatic wipe");
+            T_ASSERT(xring_guarded_slot_switch_hw(p107_sys, p107_cmd, p107_bc,
+                                                  p107_misc, p107_sb, "_a", 303U,
+                                                  &raw107, err107, sizeof(err107)) == 0,
+                     "t21/P1-07 battery 15% permits hardware slot switch commit");
+        }
+    }
+}
+
 int main(void) {
-    printf("=== UniOHOS Recovery 3-Mode Host Verification Suite ===\n");
+    printf("=== PaeoniaOS Recovery 3-Mode Host Verification Suite ===\n");
     fflush(stdout);
 
     int fd_before = count_open_fds();
@@ -6401,6 +7043,7 @@ int main(void) {
     test_t18_f2fs_ufs_geometry_and_mount_opts(td);
     test_t19_mod01p7_zlp_multiextent_ab_hardening(td);
     test_t20_mod10b6_charger_mode_and_adapter(td);
+    test_t21_codex_2p0_8p1_platform_closure(td);
 
     int fd_after = count_open_fds();
     int fd_delta = (fd_before >= 0 && fd_after >= 0) ? (fd_after - fd_before) : 0;

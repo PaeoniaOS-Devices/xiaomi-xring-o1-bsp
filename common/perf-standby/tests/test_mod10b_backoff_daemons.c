@@ -164,7 +164,12 @@ static void test_thermd_backoff(const char *tmp_dir, const char *thermd_bin)
     snprintf(log_p, sizeof(log_p), "%s/data/vendor/thermal/thermd.log", root);
     snprintf(pid_p, sizeof(pid_p), "%s/data/vendor/thermal/thermd.pid", root);
 
-    write_file_str(perf_p, "state=IDLE\nscreen_on=1\naod_doze_active=0\n");
+    char bri_root_p[512];
+    snprintf(bri_root_p, sizeof(bri_root_p), "%s/sys/class/backlight/panel0-backlight/brightness", root);
+    write_file_str(bri_root_p, "512\n");
+    write_file_str(perf_p,
+                   "state=IDLE\nscreen_on=1\naod_doze_active=0\n"
+                   "perf_hb_mono_ms=1000\nperf_hb_ttl_ms=5000\ntz_valid_mask=0x7\n");
 
     dijun_thermd_config_t cfg;
     dijun_thermd_config_defaults(&cfg);
@@ -188,17 +193,24 @@ static void test_thermd_backoff(const char *tmp_dir, const char *thermd_bin)
           "thermd screen_on=1 must stay 1000ms (got %d)", dijun_thermd_compute_sleep_ms(ctx));
 
     /* Screen OFF + cool (<42 C) -> 30000ms */
-    write_file_str(perf_p, "state=STANDBY\nscreen_on=0\naod_doze_active=0\n");
+    write_file_str(bri_root_p, "0\n");
+    write_file_str(perf_p,
+                   "state=STANDBY\nscreen_on=0\naod_doze_active=0\n"
+                   "perf_hb_mono_ms=2000\nperf_hb_ttl_ms=45000\ntz_valid_mask=0x7\n");
     (void)dijun_thermd_step(ctx, 2000ULL);
     CHECK(dijun_thermd_compute_sleep_ms(ctx) == 30000,
           "thermd cool screen-off standby must back off to 30000ms (got %d)",
           dijun_thermd_compute_sleep_ms(ctx));
 
     /* Review Bug 6 regression: steady cool STANDBY_YIELD MUST NOT rewrite thermal_ceiling.conf
-     * on 30s heartbeat (which would wake dijun_xring_perf_daemon out of poll(-1) every 30s!). */
+     * on 30s heartbeat (which would wake dijun_xring_perf_daemon out of poll(-1) every 30s!).
+     * perf_daemon refreshes bounded standby heartbeat every 20s (< 45s TTL). */
     CHECK(access(ceil_p, R_OK) == 0, "initial STANDBY_YIELD published thermal_ceiling.conf");
     CHECK(unlink(ceil_p) == 0, "unlink ceiling sentinel");
     (void)dijun_thermd_step(ctx, 37000ULL);
+    write_file_str(perf_p,
+                   "state=STANDBY\nscreen_on=0\naod_doze_active=0\n"
+                   "perf_hb_mono_ms=52000\nperf_hb_ttl_ms=45000\ntz_valid_mask=0x7\n");
     (void)dijun_thermd_step(ctx, 72000ULL);
     CHECK(access(ceil_p, F_OK) != 0,
           "steady cool STANDBY_YIELD +70s MUST NOT rewrite thermal_ceiling.conf");
@@ -233,7 +245,9 @@ static void test_thermd_backoff(const char *tmp_dir, const char *thermd_bin)
         snprintf(bri_p, sizeof(bri_p), "%s/sys/class/backlight/panel0-backlight/brightness", root);
         seed_thermal_sysfs(root, 34000, 31000, 30000);
         write_file_str(bri_p, "0\n");
-        write_file_str(perf_p, "state=STANDBY\nscreen_on=0\naod_doze_active=0\n");
+        write_file_str(perf_p,
+                       "state=STANDBY\nscreen_on=0\naod_doze_active=0\n"
+                       "perf_hb_mono_ms=60000\nperf_hb_ttl_ms=45000\ntz_valid_mask=0x7\n");
         struct utimbuf old_ts;
         old_ts.actime = time(NULL) - 3600;
         old_ts.modtime = time(NULL) - 3600;
@@ -241,9 +255,9 @@ static void test_thermd_backoff(const char *tmp_dir, const char *thermd_bin)
 
         (void)dijun_thermd_step(ctx, 76000ULL);
         CHECK(ctx->owner_mode == DIJUN_OWNER_STANDBY_YIELD,
-              "aged 1h STANDBY with bri=0 stays in STANDBY_YIELD");
+              "P0-07 wall-clock immune STANDBY (backdated mtime, fresh mono_hb) stays STANDBY_YIELD");
         CHECK(dijun_thermd_compute_sleep_ms(ctx) == 30000,
-              "aged 1h STANDBY with bri=0 stays at 30000ms (got %d)",
+              "P0-07 wall-clock immune STANDBY with bri=0 stays at 30000ms (got %d)",
               dijun_thermd_compute_sleep_ms(ctx));
 
         /* Screen actually woke (bri=512) while perf_daemon froze -> fail-safe 1000ms! */
@@ -268,8 +282,14 @@ static void test_thermd_backoff(const char *tmp_dir, const char *thermd_bin)
 
     /* Subprocess live inotify wakeup test (if thermd_bin provided) */
     if (thermd_bin && thermd_bin[0]) {
+        char live_perf[256];
         seed_thermal_sysfs(root, 33000, 30000, 29000);
-        write_file_str(perf_p, "state=STANDBY\nscreen_on=0\naod_doze_active=0\n");
+        write_file_str(bri_root_p, "0\n");
+        snprintf(live_perf, sizeof(live_perf),
+                 "state=STANDBY\nscreen_on=0\naod_doze_active=0\n"
+                 "perf_hb_mono_ms=%llu\nperf_hb_ttl_ms=45000\ntz_valid_mask=0x7\n",
+                 (unsigned long long)now_ms_test());
+        write_file_str(perf_p, live_perf);
         (void)unlink(status_p);
         pid_t pid = fork();
         CHECK(pid >= 0, "fork thermd");
@@ -302,7 +322,12 @@ static void test_thermd_backoff(const char *tmp_dir, const char *thermd_bin)
         /* Now flip perf_daemon.status to screen_on=1 -> inotify MUST wake thermd in < 500ms
          * (NOT waiting 20000ms!) */
         uint64_t t0 = now_ms_test();
-        write_file_str(perf_p, "state=IDLE\nscreen_on=1\naod_doze_active=0\n");
+        write_file_str(bri_root_p, "512\n");
+        snprintf(live_perf, sizeof(live_perf),
+                 "state=IDLE\nscreen_on=1\naod_doze_active=0\n"
+                 "perf_hb_mono_ms=%llu\nperf_hb_ttl_ms=5000\ntz_valid_mask=0x7\n",
+                 (unsigned long long)t0);
+        write_file_str(perf_p, live_perf);
         bool woke = false;
         for (int i = 0; i < 80; ++i) {
             usleep(10000);
@@ -347,6 +372,8 @@ static void test_pd_jeita_backoff(const char *tmp_dir, const char *pd_jeita_bin)
     s.charger_therm_dc = 300;
     s.eff_temp_dc = 310;
     s.vbat_mv = 4050;
+    s.jeita_tri_state = W39_TRI_NORMAL;
+    s.ovp_tri_state = W39_TRI_NORMAL;
     s.usb_online = 0;
     s.wls_online = 0;
 

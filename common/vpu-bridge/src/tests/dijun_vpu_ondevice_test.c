@@ -2009,7 +2009,9 @@ static void run_layer_a_omx_enc_case(const struct bench_opts *opts,
                                         outb->pBuffer ? (outb->pBuffer + outb->nOffset) : NULL,
                                         outb->nFilledLen, outb->nFlags, OMX_BUFFERFLAG_EOS)
                                   : 0;
-            if (!oob_out && outb->nFilledLen > 0u && !(outb->nFlags & OMX_BUFFERFLAG_CODECCONFIG) && !is_eos_tail) {
+            int is_pure_csd = ((outb->nFlags & OMX_BUFFERFLAG_CODECCONFIG) != 0u &&
+                               (outb->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u) ? 1 : 0;
+            if (!oob_out && outb->nFilledLen > 0u && !is_pure_csd && !is_eos_tail) {
                 if (t_first_out == 0ULL) t_first_out = now;
                 if (lat_ms && lat_cnt < total_frames + 8u) {
                     size_t li = lat_cnt++;

@@ -29,7 +29,7 @@ BATT_ROOT = SCRIPT_DIR.parent
 SRC_DIR = BATT_ROOT / "src"
 TEST_DIR = BATT_ROOT / "tests"
 REPO_ROOT = BATT_ROOT.parents[4]  # ${HOME}/dijun
-PORT_REPO = BATT_ROOT.parents[2]  # src/uniohos-bsp
+PORT_REPO = BATT_ROOT.parents[2]  # src/paeoniaos-bsp
 HOME = Path.home()
 
 OUT_BASE = REPO_ROOT / "local-build/mod03-vpu-r3p3-build-20261203/battery_hdi"
@@ -39,9 +39,9 @@ P2_ROOT = REPO_ROOT / "local-build/phase2-battery-thermal-20261118"
 DONOR_SYSROOT = P2_ROOT / "donor-207115/sysroot"
 IDL_GEN = P2_ROOT / "idl-gen"
 BASELINE_SO = REPO_ROOT / "local-build/w49f-t5-loc-nfc-fp-chg-20261130/out/libbattery_interface_service_2.0.z.so"
-TMP_CACHE = HOME / ".cache/uniohos-tmp"
+TMP_CACHE = HOME / ".cache/paeonia-tmp"
 
-LLVM_ROOT = HOME / "uniohos-toolchains/llvm"
+LLVM_ROOT = HOME / "paeonia-toolchains/llvm"
 LLVM_BIN = LLVM_ROOT / "bin"
 CLANG = LLVM_BIN / "clang"
 CLANGXX = LLVM_BIN / "clang++"
@@ -64,19 +64,26 @@ FORBIDDEN_ABORT_OR_CHMOD_SYMS = {
     "exit", "_exit", "_Exit", "quick_exit", "_ZSt9terminatev",
     "__cxa_call_unexpected", "_ZNSt3__h22__libcpp_verbose_abortEPKcz",
     "fchmod", "fchmodat", "chmod", "__emutls_get_address",
+    "bcmp", "__udivti3",
 }
 
 FORBIDDEN_CHARGER_WRITE_LITERALS = [
     b"iin_limit", b"ichg_limit", b"charge_enable", b"input_suspend",
     b"wired_chg_curr", b"wired_ctrl_limit", b"wireless_ctrl_limit",
     b"smart_chg", b"smart_fv", b"reverse_chg_mode", b"set_rx_sleep",
-    b"hw_power",
+    b"hw_power", b"actual_brightness", b"sys/class/backlight",
 ]
 
 FORBIDDEN_PROD_TEST_HOOKS = [
+    b"__dijun_test_", b"dijun_battery_ro_test_",
     b"__dijun_test_sysroot", b"__dijun_test_sample_count",
     b"__dijun_test_cache_hits", b"__dijun_test_sample_delay_ms",
-    b"__dijun_test_reset_stats",
+    b"__dijun_test_reset_stats", b"__dijun_test_fake_mono_ms",
+    b"__dijun_test_real_cadence", b"__dijun_test_uevent_fd",
+    b"__dijun_test_wake", b"__dijun_test_async_wakes",
+    b"__dijun_test_eff_poll_ms", b"__dijun_test_eff_fresh_ms",
+    b"__dijun_test_eff_stale_ms", b"__dijun_test_uevent_stats",
+    b"__dijun_test_screen_on",
 ]
 
 
@@ -249,7 +256,7 @@ def compile_ohos_so(round_dir: Path) -> Path:
         "-g0",
     ]
     c_flags = [
-        "--target=aarch64-linux-ohos", "-std=c11", "-O2", "-fPIC", "-DNDEBUG", "-D_GNU_SOURCE",
+        "--target=aarch64-linux-ohos", "-std=c11", "-O2", "-fno-builtin-bcmp", "-fPIC", "-DNDEBUG", "-D_GNU_SOURCE",
         "-mbranch-protection=pac-ret+b-key+bti", "-fno-emulated-tls",
         "-Wall", "-Wextra", "-Werror",
         *prefix_map,
@@ -261,7 +268,7 @@ def compile_ohos_so(round_dir: Path) -> Path:
         "-I", str(SRC_DIR / "compat-include"),
     ]
     cxx_flags = [
-        "--target=aarch64-linux-ohos", "-std=c++17", "-O2", "-fPIC", "-fno-rtti", "-fno-exceptions",
+        "--target=aarch64-linux-ohos", "-std=c++17", "-O2", "-fno-builtin-bcmp", "-fPIC", "-fno-rtti", "-fno-exceptions",
         "-DNDEBUG", "-D_GNU_SOURCE",
         "-D_LIBCPP_HAS_MUSL_LIBC=1",
         "-D_LIBCPP_PSTL_CPU_BACKEND_SERIAL=1",
@@ -394,21 +401,27 @@ def main() -> int:
 
     try:
         # 1. Strict source-level read-only & hygiene audit
+        ro_h = (SRC_DIR / "dijun_battery_ro.h").read_bytes()
         ro_src = (SRC_DIR / "dijun_battery_ro.c").read_bytes()
         impl_h = (SRC_DIR / "battery_interface_impl.h").read_bytes()
         impl_cpp = (SRC_DIR / "battery_interface_impl.cpp").read_bytes()
         test_cpp = (TEST_DIR / "test_battery_ro.cpp").read_bytes()
+        r3n_test_path = TEST_DIR / "test_r3_battery_hdi_sc6601a_poll.cpp"
         for label, blob in [("dijun_battery_ro.c", ro_src), ("battery_interface_impl.cpp", impl_cpp)]:
             assert b"O_WRONLY" not in blob and b"O_RDWR" not in blob, f"Forbidden write open flag in {label}"
             assert b"fchmod" not in blob and b"chmod(" not in blob, f"Forbidden chmod in {label}"
             for fw in FORBIDDEN_CHARGER_WRITE_LITERALS:
                 assert fw not in blob, f"Forbidden charger write literal {fw!r} in {label}"
-        for label, blob in [
+        hygiene_blobs = [
+            ("dijun_battery_ro.h", ro_h),
             ("dijun_battery_ro.c", ro_src),
             ("battery_interface_impl.h", impl_h),
             ("battery_interface_impl.cpp", impl_cpp),
             ("test_battery_ro.cpp", test_cpp),
-        ]:
+        ]
+        if r3n_test_path.exists():
+            hygiene_blobs.append(("test_r3_battery_hdi_sc6601a_poll.cpp", r3n_test_path.read_bytes()))
+        for label, blob in hygiene_blobs:
             assert "\u00b7".encode("utf-8") not in blob, f"Forbidden interpunct U+00B7 in {label}"
 
         # 2. 3-mode host sanitizer unit tests
@@ -473,6 +486,7 @@ def main() -> int:
         assert "AARCH64_PAC_PLT" not in dyn, "AARCH64_PAC_PLT forbidden"
         assert "BTI" in notes and "PAC" in notes, f"Missing BTI/PAC note:\n{notes}"
         assert not re.search(r"\bautia1716\b|\bhint\s+#0xc\b", dis), "autia1716 forbidden"
+        assert not re.search(r"\bpaciasp\b|\bautiasp\b", dis), "PAC A-key instructions forbidden (must use B-key)"
         assert "__emutls" not in dis, "__emutls forbidden"
 
         donor_pool = set()
@@ -581,10 +595,10 @@ def main() -> int:
 - **工位代号**: `MOD03-R3-BATTERY-HDI-CACHE-BUILD`（纯离线 `offline`，零设备命令，零 `git commit` / `git push`）
 - **修复目标**: 消除 `power_host` 中 `IBatteryInterface`（`libbattery_interface_service_2.0.z.so`）单属性 IPC 同步阻塞读 25+ 个 sysfs 节点（607-638 ms/次）引发的 `com.ohos.sceneboard` 主线程 `THREAD_BLOCK_6S` 连续冻屏重启
 - **源码改动范围**:
-  - `src/uniohos-bsp/bsp/peripherals/battery-hdi/src/battery_interface_impl.h`
-  - `src/uniohos-bsp/bsp/peripherals/battery-hdi/src/battery_interface_impl.cpp`
-  - `src/uniohos-bsp/bsp/peripherals/battery-hdi/tests/test_battery_ro.cpp`
-  - `src/uniohos-bsp/bsp/peripherals/battery-hdi/scripts/build_and_verify_battery_hdi.py`
+  - `src/paeoniaos-bsp/bsp/peripherals/battery-hdi/src/battery_interface_impl.h`
+  - `src/paeoniaos-bsp/bsp/peripherals/battery-hdi/src/battery_interface_impl.cpp`
+  - `src/paeoniaos-bsp/bsp/peripherals/battery-hdi/tests/test_battery_ro.cpp`
+  - `src/paeoniaos-bsp/bsp/peripherals/battery-hdi/scripts/build_and_verify_battery_hdi.py`
 
 ## 2. 核心实现机制
 1. **独立叶锁内存快照 (`snap_mtx_`)**: 在 `BatteryInterfaceImpl` 中维护 `cached_snap_`、`cached_snap_valid_`、`cached_snap_mono_ms_`（`CLOCK_MONOTONIC`）与 `snap_epoch_`，严禁在持 `snap_mtx_` 期间执行任何 `dijun_battery_ro_sample()` I/O 阻塞。

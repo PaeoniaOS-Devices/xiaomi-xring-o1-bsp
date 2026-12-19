@@ -93,7 +93,7 @@ def resolve_ws_root(start: Path) -> Path:
 
 def resolve_ohos_toolchain() -> dict[str, Path | list[str]]:
     home = Path.home()
-    llvm_root = home / "uniohos-toolchains/llvm"
+    llvm_root = home / "paeonia-toolchains/llvm"
     sysroot = home / "uniohos-sdk/openharmony/native/sysroot"
     inc_flags = [
         f"-isystem{sysroot / 'usr/include/aarch64-linux-ohos'}",

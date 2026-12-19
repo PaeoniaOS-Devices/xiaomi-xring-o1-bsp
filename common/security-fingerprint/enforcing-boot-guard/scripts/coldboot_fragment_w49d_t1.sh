@@ -116,7 +116,7 @@ w49d_t1_reconcile_totemweather_form() {
             # On offline test or if param not set yet but huks_service is alive after Step 6d
             [ "$_tries" -ge 4 ] && break
         fi
-        usleep 500000 2>/dev/null || sleep 1
+        sleep 0.5 2>/dev/null || sleep 1
         _tries=$((_tries + 1))
     done
 
@@ -151,7 +151,7 @@ w49d_t1_reconcile_totemweather_form() {
                         # Wait briefly (up to 2s) for graceful exit
                         _w=0
                         while [ "$_w" -lt 10 ] && [ -d "$_pdir" ]; do
-                            usleep 200000 2>/dev/null || sleep 1
+                            sleep 0.2 2>/dev/null || sleep 1
                             _w=$((_w + 1))
                         done
                     else
@@ -185,7 +185,7 @@ dijun_w49d_t1_coldboot_apply() {
     _f2fs_seed_mark="${_W49D_ROOT}/data/vendor/dijun/.f2fs_clean_seeded_v2"
 
     # Step A: Track 1 Pure F2FS Fastpath vs Legacy Dirty ext4 Full-Depth xattr Repair
-    # When /data is formatted as fresh zero-compression F2FS v2 (mounted with seclabel),
+    # When /data is formatted as fresh zero-compression F2FS (mounted with seclabel),
     # skip the 45s legacy ext4 full-disk unlabeled scan and record clean F2FS state immediately.
     _is_clean_f2fs=0
     if [ -r "$_mounts_file" ] && grep -qaE " (${_W49D_ROOT})?/data f2fs " "$_mounts_file" 2>/dev/null; then

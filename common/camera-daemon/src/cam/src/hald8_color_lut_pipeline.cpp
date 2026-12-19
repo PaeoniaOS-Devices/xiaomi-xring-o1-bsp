@@ -2593,6 +2593,245 @@ extern "C" int dijun_hald8_color_apply_nv12_cube64_fast(
     return 0;
 }
 
+namespace {
+
+static inline bool is_finite_f32_lut(float v)
+{
+    uint32_t bits = 0u;
+    memcpy(&bits, &v, 4u);
+    return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline float clamp_f32_lut(float v, float lo, float hi)
+{
+    if (!is_finite_f32_lut(v)) return lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline float abs_f32_lut(float v)
+{
+    return (v < 0.0f) ? -v : v;
+}
+
+/* Pure polynomial sin/cos for |x| <= pi/2 (zero libm dependency, -nostdlib++ safe) */
+static inline void sincos_small_lut(float rad, float *out_sin, float *out_cos)
+{
+    const float x2 = rad * rad;
+    const float x3 = x2 * rad;
+    const float x4 = x2 * x2;
+    const float x5 = x4 * rad;
+    *out_sin = rad - x3 * (1.0f / 6.0f) + x5 * (1.0f / 120.0f);
+    *out_cos = 1.0f - x2 * 0.5f + x4 * (1.0f / 24.0f);
+}
+
+static inline uint8_t clamp_u8_lut(int32_t v)
+{
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return static_cast<uint8_t>(v);
+}
+
+} // namespace
+
+extern "C" int dijun_nv12_apply_filter_and_color_style(
+    uint8_t *nv12_buf,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride,
+    uint8_t filter_type,
+    uint8_t color_style_active,
+    const float color_style_params[7])
+{
+    if (!nv12_buf || width < 2u || height < 2u) {
+        return -EINVAL;
+    }
+    const uint8_t ftype = (filter_type <= 8u) ? filter_type : 0u;
+    float p[7] = {0.0f, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f};
+    uint8_t cs_type = 0u;
+    bool cs_effect = false;
+    if (color_style_active != 0u && color_style_params != nullptr) {
+        if (is_finite_f32_lut(color_style_params[0]) &&
+            color_style_params[0] >= 0.0f && color_style_params[0] <= 10.5f) {
+            cs_type = static_cast<uint8_t>(static_cast<uint32_t>(color_style_params[0] + 0.5f));
+            if (cs_type > 10u) cs_type = 0u;
+        }
+        p[0] = static_cast<float>(cs_type);
+        p[1] = is_finite_f32_lut(color_style_params[1]) ? clamp_f32_lut(color_style_params[1], 0.0f, 1.0f) : 0.5f;
+        p[2] = is_finite_f32_lut(color_style_params[2]) ? clamp_f32_lut(color_style_params[2], 0.0f, 1.0f) : 0.5f;
+        p[3] = is_finite_f32_lut(color_style_params[3]) ? clamp_f32_lut(color_style_params[3], 0.0f, 1.0f) : 0.5f;
+        /* HarmonyOS .130 libcamera_framework uses -1.0f as UNSET/DISABLED sentinel for
+         * vignette/noise/lambency (active range [0.0f, 1.0f]). Map <= 0.0f to 0.0f (OFF)
+         * so .130 default {0, 0.5, 0.5, 0.5, -1, -1, -1} is strictly zero-write identity. */
+        p[4] = (is_finite_f32_lut(color_style_params[4]) && color_style_params[4] > 0.0f)
+                   ? clamp_f32_lut(color_style_params[4], 0.0f, 1.0f)
+                   : 0.0f;
+        p[5] = (is_finite_f32_lut(color_style_params[5]) && color_style_params[5] > 0.0f)
+                   ? clamp_f32_lut(color_style_params[5], 0.0f, 1.0f)
+                   : 0.0f;
+        p[6] = (is_finite_f32_lut(color_style_params[6]) && color_style_params[6] > 0.0f)
+                   ? clamp_f32_lut(color_style_params[6], 0.0f, 1.0f)
+                   : 0.0f;
+
+        /* Verified .130 CaptureSession::SetColorStyleSetting (@ 0x290e4c):
+         * type == 0 means ColorStyle is OFF regardless of trailing slider bytes
+         * (e.g. all-zero reset {0,0,0,0,...} or -1.0f sentinels). Keep cs_effect
+         * false so ftype == 0 stays strictly zero-write identity. */
+        if (cs_type != 0u) {
+            cs_effect = true;
+        }
+    }
+
+    if (ftype == 0u && !cs_effect) {
+        return 0; /* Strict identity: 0 pixel writes */
+    }
+
+    float contrast = 1.0f;
+    float y_bias = 0.0f;
+    float sat_scale = 1.0f;
+    float hue_rad = 0.0f;
+    float cb_bias = 0.0f;
+    float cr_bias = 0.0f;
+    float vignette = 0.0f;
+    float noise = 0.0f;
+    float lambency = 0.0f;
+
+    /* Base preset for OHOS 0x20000001 FilterType (1..8) */
+    switch (ftype) {
+    case 1u: contrast *= 1.12f; sat_scale *= 1.20f; cr_bias += 5.0f; cb_bias -= 3.0f; break;
+    case 2u: y_bias -= 6.0f; contrast *= 1.08f; sat_scale *= 0.85f; cb_bias -= 6.0f; cr_bias += 4.0f; break;
+    case 3u: y_bias += 6.0f; sat_scale *= 1.10f; cb_bias += 5.0f; cr_bias -= 4.0f; break;
+    case 4u: y_bias += 12.0f; contrast *= 1.08f; sat_scale *= 1.18f; break;
+    case 5u: sat_scale *= 1.08f; cr_bias += 14.0f; cb_bias -= 10.0f; break;
+    case 6u: sat_scale *= 1.05f; cb_bias += 14.0f; cr_bias -= 10.0f; break;
+    case 7u: contrast *= 1.15f; sat_scale = 0.0f; break;
+    case 8u: contrast *= 1.06f; sat_scale *= 0.45f; cb_bias -= 14.0f; cr_bias += 14.0f; vignette += 0.18f; break;
+    default: break;
+    }
+
+    /* Base preset + 7-float modulation for OHOS 0x50000005 ColorStyleSetting */
+    if (cs_effect) {
+        switch (cs_type) {
+        case 1u: contrast *= 1.10f; sat_scale *= 1.22f; break; /* Vivid */
+        case 2u: contrast *= 1.08f; y_bias -= 4.0f; cr_bias += 6.0f; cb_bias -= 5.0f; break; /* Film */
+        case 3u: contrast *= 1.18f; sat_scale *= 0.08f; break; /* Monochrome */
+        case 4u: y_bias += 8.0f; sat_scale *= 0.92f; lambency += 0.12f; break; /* Luminous */
+        case 5u: cr_bias += 10.0f; cb_bias -= 8.0f; sat_scale *= 1.06f; break; /* Warm Sunset */
+        case 6u: cb_bias += 10.0f; cr_bias -= 8.0f; contrast *= 1.05f; break; /* Cool Cinema */
+        case 7u: contrast *= 1.22f; y_bias -= 6.0f; sat_scale *= 0.78f; vignette += 0.16f; break; /* Dramatic */
+        case 8u: y_bias += 6.0f; sat_scale *= 1.14f; cb_bias += 4.0f; break; /* Fresh */
+        case 9u: contrast *= 1.12f; sat_scale *= 0.60f; cr_bias += 8.0f; cb_bias -= 8.0f; break; /* Vintage */
+        case 10u: contrast *= 1.25f; sat_scale = 0.0f; y_bias -= 4.0f; break; /* High-Contrast Mono */
+        default: break;
+        }
+        hue_rad += (p[1] - 0.5f) * 1.0471975f; /* +-60 deg */
+        sat_scale *= (p[2] * 2.0f);            /* 0.0 -> grayscale, 0.5 -> 1.0x, 1.0 -> 2.0x */
+        y_bias += (p[3] - 0.5f) * 48.0f;
+        contrast *= (1.0f + (p[3] - 0.5f) * 0.30f);
+        if (p[4] > 0.01f) vignette += p[4];
+        if (p[5] > 0.01f) noise += p[5];
+        if (p[6] > 0.01f) lambency += p[6];
+    }
+
+    if (vignette > 1.0f) vignette = 1.0f;
+    if (vignette < 0.0f) vignette = 0.0f;
+    if (noise > 1.0f) noise = 1.0f;
+    if (noise < 0.0f) noise = 0.0f;
+    if (lambency > 1.0f) lambency = 1.0f;
+    if (lambency < 0.0f) lambency = 0.0f;
+    if (sat_scale < 0.0f) sat_scale = 0.0f;
+    if (sat_scale > 2.5f) sat_scale = 2.5f;
+
+    /* Precompute 256-entry luma LUT (contrast + tone bias + soft lambency lift/micro-contrast) */
+    uint8_t y_lut[256];
+    for (int32_t i = 0; i < 256; ++i) {
+        float fy = (static_cast<float>(i) - 128.0f) * contrast + 128.0f + y_bias;
+        if (abs_f32_lut(lambency) > 0.01f) {
+            const float norm = clamp_f32_lut(fy, 0.0f, 255.0f) * (1.0f / 255.0f);
+            /* Positive lambency: soft-glow midtone lift; negative: gentle clarity deepen */
+            const float lift = lambency * 28.0f * (1.0f - norm) * (0.35f + norm);
+            fy += lift;
+        }
+        const int32_t yi = static_cast<int32_t>(fy + ((fy >= 0.0f) ? 0.5f : -0.5f));
+        y_lut[i] = clamp_u8_lut(yi);
+    }
+
+    /* Precompute Q8 2x2 chroma rotation + saturation matrix */
+    float sin_h = 0.0f, cos_h = 1.0f;
+    sincos_small_lut(clamp_f32_lut(hue_rad, -1.5f, 1.5f), &sin_h, &cos_h);
+    const int32_t c00 = static_cast<int32_t>(sat_scale * cos_h * 256.0f + ((cos_h >= 0.0f) ? 0.5f : -0.5f));
+    const int32_t c01 = static_cast<int32_t>(-sat_scale * sin_h * 256.0f + ((-sin_h >= 0.0f) ? 0.5f : -0.5f));
+    const int32_t c10 = static_cast<int32_t>(sat_scale * sin_h * 256.0f + ((sin_h >= 0.0f) ? 0.5f : -0.5f));
+    const int32_t c11 = static_cast<int32_t>(sat_scale * cos_h * 256.0f + ((cos_h >= 0.0f) ? 0.5f : -0.5f));
+    const int32_t cb_off = static_cast<int32_t>(cb_bias + ((cb_bias >= 0.0f) ? 0.5f : -0.5f));
+    const int32_t cr_off = static_cast<int32_t>(cr_bias + ((cr_bias >= 0.0f) ? 0.5f : -0.5f));
+    const bool do_vignette = (vignette > 0.01f);
+    const bool do_noise = (noise > 0.01f);
+    const float vig_scaled = vignette * 0.45f * 256.0f;
+    const int32_t vig_q8 = static_cast<int32_t>(vig_scaled + 0.5f);
+    const int32_t noise_amp = static_cast<int32_t>(noise * 14.0f + 0.5f);
+
+    const uint32_t stride = (row_stride >= width) ? row_stride : width;
+    const uint32_t even_w = width & ~1u;
+    const uint32_t even_h = height & ~1u;
+    uint8_t *y_plane = nv12_buf;
+    uint8_t *uv_plane = nv12_buf + static_cast<size_t>(stride) * height;
+    const int64_t half_w = static_cast<int64_t>(even_w >> 1u);
+    const int64_t half_h = static_cast<int64_t>(even_h >> 1u);
+    const int64_t max_r2 = (half_w * half_w + half_h * half_h) > 0LL ? (half_w * half_w + half_h * half_h) : 1LL;
+
+    for (uint32_t y = 0u; y < even_h; y += 2u) {
+        uint8_t *yr0 = y_plane + static_cast<size_t>(y) * stride;
+        uint8_t *yr1 = y_plane + static_cast<size_t>(y + 1u) * stride;
+        uint8_t *uvr = uv_plane + static_cast<size_t>(y >> 1u) * stride;
+        const int64_t dy = static_cast<int64_t>(y) - half_h;
+        const int64_t dy2 = dy * dy;
+
+        for (uint32_t x = 0u; x < even_w; x += 2u) {
+            int32_t y00 = static_cast<int32_t>(y_lut[yr0[x]]);
+            int32_t y01 = static_cast<int32_t>(y_lut[yr0[x + 1u]]);
+            int32_t y10 = static_cast<int32_t>(y_lut[yr1[x]]);
+            int32_t y11 = static_cast<int32_t>(y_lut[yr1[x + 1u]]);
+
+            if (do_vignette) {
+                const int64_t dx = static_cast<int64_t>(x) - half_w;
+                const int32_t r2_q8 = static_cast<int32_t>(((dx * dx + dy2) * 256LL) / max_r2);
+                int32_t gain_q8 = 256 - ((vig_q8 * r2_q8) >> 8);
+                if (gain_q8 < 96) gain_q8 = 96;
+                if (gain_q8 > 256) gain_q8 = 256;
+                y00 = (y00 * gain_q8 + 128) >> 8;
+                y01 = (y01 * gain_q8 + 128) >> 8;
+                y10 = (y10 * gain_q8 + 128) >> 8;
+                y11 = (y11 * gain_q8 + 128) >> 8;
+            }
+            if (do_noise && noise_amp > 0) {
+                const uint32_t h0 = ((x * 73856093u) ^ (y * 19349663u)) * 2654435761u;
+                const int32_t n0 = static_cast<int32_t>(h0 % static_cast<uint32_t>(noise_amp * 2 + 1)) - noise_amp;
+                const int32_t n1 = static_cast<int32_t>((h0 >> 8u) % static_cast<uint32_t>(noise_amp * 2 + 1)) - noise_amp;
+                const int32_t n2 = static_cast<int32_t>((h0 >> 16u) % static_cast<uint32_t>(noise_amp * 2 + 1)) - noise_amp;
+                const int32_t n3 = static_cast<int32_t>((h0 >> 24u) % static_cast<uint32_t>(noise_amp * 2 + 1)) - noise_amp;
+                y00 += n0;
+                y01 += n1;
+                y10 += n2;
+                y11 += n3;
+            }
+            yr0[x] = clamp_u8_lut(y00);
+            yr0[x + 1u] = clamp_u8_lut(y01);
+            yr1[x] = clamp_u8_lut(y10);
+            yr1[x + 1u] = clamp_u8_lut(y11);
+
+            const int32_t cb = static_cast<int32_t>(uvr[x]) - 128;
+            const int32_t cr = static_cast<int32_t>(uvr[x + 1u]) - 128;
+            const int32_t ncb = ((c00 * cb + c01 * cr + 128) >> 8) + 128 + cb_off;
+            const int32_t ncr = ((c10 * cb + c11 * cr + 128) >> 8) + 128 + cr_off;
+            uvr[x] = clamp_u8_lut(ncb);
+            uvr[x + 1u] = clamp_u8_lut(ncr);
+        }
+    }
+    return 1;
+}
+
 void DijunHald8ColorLutPipeline::EvaluateRgb8(
     uint8_t style_id,
     uint8_t r,

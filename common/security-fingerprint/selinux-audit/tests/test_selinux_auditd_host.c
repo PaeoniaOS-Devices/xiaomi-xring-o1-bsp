@@ -3082,6 +3082,69 @@ static void *tsan_full_stress_worker(void *arg)
     return NULL;
 }
 
+static void test_r3p2_early_kmsg_pre_tsv_snapshot(const char *wd)
+{
+    char sr[640], dm_d[680], dm_f[700], map_d[680], map_f[700], kf[640], out_d[640], led_p[700];
+    snprintf(sr, sizeof(sr), "%s/early_snap_sr", wd);
+    snprintf(dm_d, sizeof(dm_d), "%s/sys/block/dm-2/dm", sr);
+    snprintf(dm_f, sizeof(dm_f), "%s/name", dm_d);
+    snprintf(map_d, sizeof(map_d), "%s/vendor/etc/dijun", sr);
+    snprintf(map_f, sizeof(map_f), "%s/super_inode_map.tsv", map_d);
+    snprintf(kf, sizeof(kf), "%s/early_kmsg.txt", wd);
+    snprintf(out_d, sizeof(out_d), "%s/early_snap_out", wd);
+    snprintf(led_p, sizeof(led_p), "%s/avc_ledger_boot_1.jsonl", out_d);
+
+    assert(mkdir_p_mode(dm_d, 0755) == 0);
+    assert(mkdir_p_mode(map_d, 0755) == 0);
+    write_phase_conf(sr, "selinux_phase=1\n");
+
+    FILE *fp = fopen(dm_f, "we");
+    assert(fp != NULL);
+    fputs("hmos_vendor_b\n", fp);
+    fclose(fp);
+
+    fp = fopen(map_f, "we");
+    assert(fp != NULL);
+    fputs("# part\tmnt_prefix\tnid\ttype\tscon\tfull_path\n"
+          "vendor_b\t/vendor\t777\treg\tu:object_r:dijun_sidecar_file:s0\t/vendor/bin/tee-supplicant\n", fp);
+    fclose(fp);
+
+    fp = fopen(kf, "we");
+    assert(fp != NULL);
+    fputs("5,1,512000,-;audit: type=1400 audit(10.0:1): avc:  denied  { entrypoint } for  pid=401 comm=\"dijun_sidecar_i\" dev=\"dm-2\" ino=777 scontext=u:r:dijun_sidecar_tee:s0 tcontext=u:object_r:dijun_sidecar_file:s0 tclass=file permissive=1\n"
+          "5,2,512010,-;audit: type=1300 audit(10.0:1): arch=c00000b7 syscall=221 items=1 comm=\"dijun_sidecar_i\"\n"
+          "5,3,512020,-;audit: type=1320 audit(10.0:1):\n"
+          "5,4,523000,-;audit: type=1400 audit(10.5:523): avc:  denied  { mounton } for  pid=401 comm=\"dijun_sidecar_i\" path=\"/dev/rpmb0\" dev=\"tmpfs\" ino=88 scontext=u:r:dijun_sidecar_init:s0 tcontext=u:object_r:dijun_sidecar_tmpfs:s0 tclass=chr_file permissive=1\n"
+          "5,5,523010,-;audit: type=1320 audit(10.5:523):\n", fp);
+    fclose(fp);
+
+    uint64_t snap_lines = 0ULL;
+    struct auditd_run_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.force_early_kmsg_snapshot = true;
+    opts.out_early_snap_lines = &snap_lines;
+    assert(auditd_run_ex(sr, map_f, out_d, kf, NULL, true, &opts) == 0);
+    assert(snap_lines == 5ULL);
+
+    char *txt = read_all_file(led_p, NULL);
+    assert(strstr(txt, "\"serial\":\"10.0:1\"") != NULL);
+    assert(strstr(txt, "\"resolved_path\":\"/vendor/bin/tee-supplicant\"") != NULL);
+    assert(strstr(txt, "\"syscall\":221") != NULL);
+    assert(strstr(txt, "\"serial\":\"10.5:523\"") != NULL);
+    assert(strstr(txt, "\"perms\":\"mounton\"") != NULL);
+    free(txt);
+
+    (void)unlink(led_p);
+    snprintf(led_p, sizeof(led_p), "%s/latest.jsonl", out_d);
+    (void)unlink(led_p);
+    snprintf(led_p, sizeof(led_p), "%s/boot_seq", out_d);
+    (void)unlink(led_p);
+    (void)rmdir(out_d);
+    (void)unlink(kf);
+    (void)unlink(map_f);
+    (void)unlink(dm_f);
+}
+
 int main(void)
 {
     char wd_buf[512];
@@ -3107,6 +3170,7 @@ int main(void)
     test_r3_bare_stream_prefilter_and_tag_only(wd);
     test_r3_filesystem_associate_resolved_path(wd);
     test_r4_server_filter_and_fallback(wd);
+    test_r3p2_early_kmsg_pre_tsv_snapshot(wd);
     int fds_r3_after = count_open_fds();
     assert(fds_r3_before == fds_r3_after);
 

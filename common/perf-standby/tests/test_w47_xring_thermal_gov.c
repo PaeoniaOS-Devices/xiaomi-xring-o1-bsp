@@ -205,6 +205,9 @@ static void setup_mock_xring_sysfs(const char *root)
     write_file_str(root, "/sys/class/devfreq/ddr_devfreq/max_freq", "9600000000\n");
     write_file_str(root, "/sys/class/devfreq/ddr_devfreq/available_frequencies",
                    "836000000 1672000000 2133000000 2750000000 3608000000 4200000000 5472000000 6400000000 8533000000 9600000000\n");
+
+    /* Panel backlight node for Contract C P0-07 readability gate */
+    write_file_str(root, "/sys/class/backlight/panel0-backlight/brightness", "512\n");
 }
 
 static void init_cfg_for_root(dijun_thermd_config_t *cfg, const char *root)
@@ -328,17 +331,21 @@ static void test_t4_t5_perf_coop_and_security(const char *base_dir)
     setup_mock_xring_sysfs(root);
 
     /* Simulate perf_daemon in STANDBY with low standby caps */
+    write_file_str(root, "/sys/class/backlight/panel0-backlight/brightness", "0\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "835200\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", "1017600\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "1344000\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy8/scaling_max_freq", "1891200\n");
     write_file_str(root, "/sys/class/devfreq/gpufreq/max_freq", "278530000\n");
     write_file_str(root, "/data/vendor/dijun/perf_daemon.status",
-                   "version=2.4.0-w46-standby\n"
+                   "version=2.8.0-w49f-t1\n"
                    "state=STANDBY\n"
                    "perf_mode=balance\n"
                    "screen_on=0\n"
                    "aod_doze_active=0\n"
+                   "perf_hb_mono_ms=1000\n"
+                   "perf_hb_ttl_ms=45000\n"
+                   "tz_valid_mask=0x7\n"
                    "policy0_min_khz=334230\n"
                    "policy0_max_khz=835200\n"
                    "policy2_min_khz=417790\n"
@@ -355,6 +362,7 @@ static void test_t4_t5_perf_coop_and_security(const char *base_dir)
     init_cfg_for_root(&cfg, root);
     cfg.rise_debounce_ticks = 1U;
     cfg.clear_debounce_ticks = 1U;
+    cfg.l05_watchdog_mode = false; /* Exercise legacy cooperative clamp synthesis */
 
     dijun_thermd_ctx_t ctx;
     CHECK(dijun_thermd_init(&ctx, &cfg) == 0, "T4 init");
@@ -367,6 +375,7 @@ static void test_t4_t5_perf_coop_and_security(const char *base_dir)
           "T4a standby p8 preserved");
 
     /* T4b: Screen wakes -> perf_daemon enters INTERACTION (powersave caps + boosted scaling_min_freq) */
+    write_file_str(root, "/sys/class/backlight/panel0-backlight/brightness", "512\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1411200\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq", "1536000\n");
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "2380800\n");
@@ -374,11 +383,14 @@ static void test_t4_t5_perf_coop_and_security(const char *base_dir)
     write_file_str(root, "/sys/devices/system/cpu/cpufreq/policy8/scaling_max_freq", "3897600\n");
     write_file_str(root, "/sys/class/devfreq/gpufreq/max_freq", "1392000000\n");
     write_file_str(root, "/data/vendor/dijun/perf_daemon.status",
-                   "version=2.4.0-w46-standby\n"
+                   "version=2.8.0-w49f-t1\n"
                    "state=INTERACTION\n"
                    "perf_mode=powersave\n"
                    "screen_on=1\n"
                    "aod_doze_active=0\n"
+                   "perf_hb_mono_ms=2000\n"
+                   "perf_hb_ttl_ms=5000\n"
+                   "tz_valid_mask=0x7\n"
                    "policy0_min_khz=835200\n"
                    "policy0_max_khz=1411200\n"
                    "policy2_min_khz=1017600\n"
@@ -441,6 +453,58 @@ static void test_t4_t5_perf_coop_and_security(const char *base_dir)
     CHECK(ctx.blocked_writes == 1ULL, "T5 blocked_writes counter incremented");
 
     dijun_thermd_destroy(&ctx);
+
+    /* T4e: R4P10-W5 default L0.5 watchdog mode (>=92C Die / >=50C Skin hard survival only) */
+    {
+        char wroot[PATH_MAX];
+        snprintf(wroot, sizeof(wroot), "%s/t4e_l05", base_dir);
+        setup_mock_xring_sysfs(wroot);
+        write_file_str(wroot, "/data/vendor/dijun/perf_daemon.status",
+                       "version=2.8.0-w49f-t1\nstate=INTERACTION\nperf_mode=performance\n"
+                       "screen_on=1\naod_doze_active=0\n"
+                       "perf_hb_mono_ms=1000\nperf_hb_ttl_ms=5000\ntz_valid_mask=0x7\n"
+                       "policy0_min_khz=1228800\npolicy0_max_khz=1795200\n"
+                       "policy2_min_khz=1363200\npolicy2_max_khz=1891200\n"
+                       "policy4_min_khz=2544000\npolicy4_max_khz=3398400\n"
+                       "policy8_min_khz=2793600\npolicy8_max_khz=3897600\n"
+                       "gpu_min_hz=672000000\ngpu_max_hz=1392000000\nddr_min_hz=2750000000\n");
+
+        dijun_thermd_config_t wcfg;
+        init_cfg_for_root(&wcfg, wroot);
+        CHECK(wcfg.l05_watchdog_mode == true, "T4e default l05_watchdog_mode is true");
+
+        dijun_thermd_ctx_t wctx;
+        CHECK(dijun_thermd_init(&wctx, &wcfg) == 0, "T4e init");
+
+        /* 75C SoC + 85C GPU + 44C skin while perf_daemon alive -> ZERO sysfs writes, L0! */
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone22/temp", "75000\n");
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone28/temp", "85000\n");
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone29/temp", "44000\n");
+        CHECK(dijun_thermd_step(&wctx, 1000ULL) == 0, "T4e L0.5 stays L0 at 85C die / 44C skin");
+        CHECK(wctx.sysfs_writes == 0ULL, "T4e L0.5 emits 0 sysfs writes below 92C/50C");
+        CHECK(read_u64_rel(wroot, "/sys/devices/system/cpu/cpufreq/policy8/scaling_max_freq") == 3897600ULL,
+              "T4e cooler-clip / gaming full X925 preserved");
+
+        /* >=92C Die -> immediate L4 survival clamp in 1 tick */
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone22/temp", "92500\n");
+        CHECK(dijun_thermd_step(&wctx, 2000ULL) == 4, "T4e >=92C die trips L0.5 L4 immediately");
+        CHECK(wctx.l05_watchdog_tripped == true, "T4e l05_watchdog_tripped=1");
+        CHECK(read_u64_rel(wroot, "/sys/devices/system/cpu/cpufreq/policy8/scaling_max_freq") == 1891200ULL,
+              "T4e L0.5 emergency clamped policy8");
+
+        /* Cooldown <=86C Die & <=47C Skin -> releases cleanly */
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone22/temp", "84000\n");
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone28/temp", "80000\n");
+        CHECK(dijun_thermd_step(&wctx, 3000ULL) == 0, "T4e <=86C die clears L0.5");
+        CHECK(wctx.l05_watchdog_tripped == false, "T4e l05_watchdog_tripped=0");
+
+        /* >=50C Skin -> immediate L4 survival clamp */
+        write_file_str(wroot, "/sys/class/thermal/thermal_zone29/temp", "50500\n");
+        CHECK(dijun_thermd_step(&wctx, 4000ULL) == 4, "T4e >=50C skin trips L0.5 L4 immediately");
+        CHECK(wctx.l05_watchdog_tripped == true, "T4e skin trip flag set");
+
+        dijun_thermd_destroy(&wctx);
+    }
 }
 
 /* ---------- T7: Multi-threaded TSan Concurrency Stress ---------- */

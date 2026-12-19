@@ -35,7 +35,7 @@ CIL_00C = CFG00C / "selinux_delta_00c_services.cil"
 
 DEFAULT_SECILC = Path(os.environ.get(
     "DIJUN_SECILC",
-    str(Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"),
+    str(Path.home() / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"),
 ))
 DEFAULT_AVTAB_QUERY = Path(os.environ.get(
     "DIJUN_AVTAB_QUERY",
@@ -44,7 +44,7 @@ DEFAULT_AVTAB_QUERY = Path(os.environ.get(
 ))
 DEFAULT_SELINUX_DIR = Path(os.environ.get(
     "DIJUN_130_SELINUX_DIR",
-    str(Path.home() / ".cache/uniohos-tmp/p14_oobe_kstate_cil_gap4_work/r4p10_r5_selinux"),
+    str(Path.home() / ".cache/paeonia-tmp/p14_oobe_kstate_cil_gap4_work/r4p10_r5_selinux"),
 ))
 DEFAULT_DUMP_EROFS = Path(os.environ.get(
     "DIJUN_DUMP_EROFS",
@@ -52,7 +52,7 @@ DEFAULT_DUMP_EROFS = Path(os.environ.get(
 ))
 DEFAULT_WORK = Path(os.environ.get(
     "DIJUN_130_WORK_DIR",
-    str(Path.home() / ".cache/uniohos-tmp/p14_oobe_kstate_cil_gap4_work"),
+    str(Path.home() / ".cache/paeonia-tmp/p14_oobe_kstate_cil_gap4_work"),
 ))
 
 # 19 effective rules corresponding to the 17 CIL statements
@@ -314,7 +314,7 @@ def test_gap4_stock_parity(work_dir: Path, dump_erofs: Path, selinux_dir: Path, 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scratch", default=str(Path.home() / ".cache/uniohos-tmp/p14_ut_r3p1_gap4"))
+    ap.add_argument("--scratch", default=str(Path.home() / ".cache/paeonia-tmp/p14_ut_r3p1_gap4"))
     ap.add_argument("--selinux-dir", default=str(DEFAULT_SELINUX_DIR))
     ap.add_argument("--secilc", default=str(DEFAULT_SECILC))
     ap.add_argument("--avtab-query", default=str(DEFAULT_AVTAB_QUERY))

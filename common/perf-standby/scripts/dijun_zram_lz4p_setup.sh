@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # dijun Topic 11 v2.1 8 GiB ZRAM (Built-in ARM64 ASM LZ4P Primary + ZSTD Idle Recomp)
-# & /data F2FS v2 Hot-Stream Runtime Controller
+# & /data F2FS Hot-Stream Runtime Controller
 #
 # BH#13 Fix (P1-ZRAM-LZ4P-SETUP-NO-RESET-WHEN-ACTIVE):
 # - Idempotent fast-path: if zram0 is already active with target [lz4p] and matching disksize,
@@ -12,6 +12,15 @@
 # - Strictly POSIX /bin/sh & Toybox compliant, supports --dry-run and FORCE_DRY_RUN=1.
 
 set -eu
+
+TB="${DIJUN_TOYBOX_BIN:-/system/bin/toybox}"
+_tb() {
+    if [ -x "$TB" ]; then
+        "$TB" "$@"
+    else
+        "$@"
+    fi
+}
 
 SYSFS_ROOT="${DIJUN_SYSFS_ROOT:-/sys}"
 PROC_ROOT="${DIJUN_PROC_ROOT:-/proc}"
@@ -26,7 +35,7 @@ if [ "${FORCE_DRY_RUN:-0}" = "1" ]; then
 fi
 
 usage() {
-    cat <<'EOF'
+    _tb cat <<'EOF'
 Usage:
   dijun_zram_lz4p_setup.sh [--dry-run] --apply-zram
   dijun_zram_lz4p_setup.sh [--dry-run] --recompress-idle
@@ -39,11 +48,11 @@ write_node() {
     node="$1"
     val="$2"
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf 'DRY_WRITE %s <= %s\n' "$node" "$val"
+        _tb printf 'DRY_WRITE %s <= %s\n' "$node" "$val"
         return 0
     fi
     if [ -w "$node" ] || [ -f "$node" ]; then
-        printf '%s\n' "$val" > "$node"
+        _tb printf '%s\n' "$val" > "$node"
         return 0
     fi
     echo "WARN: node not writable: $node" >&2
@@ -74,30 +83,30 @@ active_alg_from_list() {
             \[*\])
                 clean="${tok#[}"
                 clean="${clean%]}"
-                printf '%s\n' "$clean"
+                _tb printf '%s\n' "$clean"
                 return 0
                 ;;
         esac
     done
     if [ "$tok_cnt" -eq 1 ] && [ -n "$single_tok" ]; then
-        printf '%s\n' "$single_tok"
+        _tb printf '%s\n' "$single_tok"
         return 0
     fi
-    printf '\n'
+    _tb printf '\n'
 }
 
 choose_primary_alg() {
     alg_list="$1"
     if alg_supported "$alg_list" "lz4p"; then
-        printf 'lz4p\n'
+        _tb printf 'lz4p\n'
     elif alg_supported "$alg_list" "lz4"; then
-        printf 'lz4\n'
+        _tb printf 'lz4\n'
     elif alg_supported "$alg_list" "zstd"; then
-        printf 'zstd\n'
+        _tb printf 'zstd\n'
     elif alg_supported "$alg_list" "lzo-rle"; then
-        printf 'lzo-rle\n'
+        _tb printf 'lzo-rle\n'
     else
-        printf 'lz4\n'
+        _tb printf 'lz4\n'
     fi
 }
 
@@ -105,7 +114,7 @@ is_zram_swapon_with_prio() {
     swaps_f="$PROC_ROOT/swaps"
     want_prio="$1"
     [ -r "$swaps_f" ] || return 1
-    swaps_txt=$(cat "$swaps_f" 2>/dev/null || true)
+    swaps_txt=$(_tb cat "$swaps_f" 2>/dev/null || true)
     [ -n "$swaps_txt" ] || return 1
     OLD_IFS="$IFS"
     IFS='
@@ -129,17 +138,17 @@ is_zram_swapon_with_prio() {
 
 safe_swapoff_zram() {
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf 'DRY_EXEC swapoff %s\n' "$DEV_ZRAM"
+        _tb printf 'DRY_EXEC swapoff %s\n' "$DEV_ZRAM"
         return 0
     fi
     if [ -n "${DIJUN_SWAPOFF_LOG:-}" ]; then
-        printf 'swapoff %s\n' "$DEV_ZRAM" >> "$DIJUN_SWAPOFF_LOG"
+        _tb printf 'swapoff %s\n' "$DEV_ZRAM" >> "$DIJUN_SWAPOFF_LOG"
     fi
     if [ -b "$DEV_ZRAM" ]; then
-        swapoff "$DEV_ZRAM" >/dev/null 2>&1 || true
+        _tb swapoff "$DEV_ZRAM" >/dev/null 2>&1 || true
     elif [ -r "$PROC_ROOT/swaps" ]; then
-        case "$(cat "$PROC_ROOT/swaps" 2>/dev/null || true)" in
-            *"zram0"*) swapoff "$DEV_ZRAM" >/dev/null 2>&1 || true ;;
+        case "$(_tb cat "$PROC_ROOT/swaps" 2>/dev/null || true)" in
+            *"zram0"*) _tb swapoff "$DEV_ZRAM" >/dev/null 2>&1 || true ;;
         esac
     fi
 }
@@ -153,7 +162,7 @@ apply_zram_v2() {
 
     avail_algs=""
     if [ -r "$zdir/comp_algorithm" ]; then
-        avail_algs=$(cat "$zdir/comp_algorithm" 2>/dev/null || true)
+        avail_algs=$(_tb cat "$zdir/comp_algorithm" 2>/dev/null || true)
     fi
 
     if [ -n "$avail_algs" ]; then
@@ -166,7 +175,7 @@ apply_zram_v2() {
 
     cur_disksize="0"
     if [ -r "$zdir/disksize" ]; then
-        raw_ds=$(cat "$zdir/disksize" 2>/dev/null || true)
+        raw_ds=$(_tb cat "$zdir/disksize" 2>/dev/null || true)
         for dtok in $raw_ds; do
             cur_disksize="$dtok"
             break
@@ -178,7 +187,7 @@ apply_zram_v2() {
 
     # Guard against active flash backing_dev to enforce flash_swap=0
     if [ -r "$zdir/backing_dev" ]; then
-        bdev=$(cat "$zdir/backing_dev" 2>/dev/null || true)
+        bdev=$(_tb cat "$zdir/backing_dev" 2>/dev/null || true)
         bdev="${bdev%%
 *}"
         case "$bdev" in
@@ -191,7 +200,7 @@ apply_zram_v2() {
     if [ "$DRY_RUN" -eq 0 ] && [ "$cur_disksize" = "$ZRAM_SIZE_BYTES" ] && [ "$cur_active" = "$primary" ]; then
         recomp_active=0
         if [ -r "$zdir/recomp_algorithm" ]; then
-            rc_cur=$(cat "$zdir/recomp_algorithm" 2>/dev/null || true)
+            rc_cur=$(_tb cat "$zdir/recomp_algorithm" 2>/dev/null || true)
             case "$rc_cur" in
                 *"zstd"*) recomp_active=1 ;;
             esac
@@ -202,13 +211,13 @@ apply_zram_v2() {
             fi
         fi
         if [ -b "$DEV_ZRAM" ] && ! is_zram_swapon_with_prio "32767"; then
-            swapon -p 32767 "$DEV_ZRAM" >/dev/null 2>&1 || true
+            _tb swapon -p 32767 "$DEV_ZRAM" >/dev/null 2>&1 || true
         fi
         if [ -d "$PROC_ROOT/sys/vm" ]; then
             write_node "$PROC_ROOT/sys/vm/page-cluster" "0" || true
             write_node "$PROC_ROOT/sys/vm/swappiness" "100" || true
         fi
-        printf 'ZRAM_V2_ACTIVE primary=%s recomp_zstd=%s disksize=%s idle_threshold=%s flash_swap=0 idempotent_skip=1\n' \
+        _tb printf 'ZRAM_V2_ACTIVE primary=%s recomp_zstd=%s disksize=%s idle_threshold=%s flash_swap=0 idempotent_skip=1\n' \
             "$primary" "$recomp_active" "$ZRAM_SIZE_BYTES" "$ZRAM_IDLE_SECS"
         return 0
     fi
@@ -223,7 +232,7 @@ apply_zram_v2() {
             was_reset=1
         fi
         if [ -r "$zdir/comp_algorithm" ]; then
-            avail_algs=$(cat "$zdir/comp_algorithm" 2>/dev/null || true)
+            avail_algs=$(_tb cat "$zdir/comp_algorithm" 2>/dev/null || true)
             if [ -n "$avail_algs" ]; then
                 primary=$(choose_primary_alg "$avail_algs")
             fi
@@ -250,8 +259,8 @@ apply_zram_v2() {
     write_node "$zdir/disksize" "$ZRAM_SIZE_BYTES"
 
     if [ "$DRY_RUN" -eq 0 ] && [ -b "$DEV_ZRAM" ]; then
-        mkswap "$DEV_ZRAM" >/dev/null 2>&1 || true
-        swapon -p 32767 "$DEV_ZRAM" >/dev/null 2>&1 || true
+        _tb mkswap "$DEV_ZRAM" >/dev/null 2>&1 || true
+        _tb swapon -p 32767 "$DEV_ZRAM" >/dev/null 2>&1 || true
     fi
 
     if [ -d "$PROC_ROOT/sys/vm" ] || [ "$DRY_RUN" -eq 1 ]; then
@@ -259,7 +268,7 @@ apply_zram_v2() {
         write_node "$PROC_ROOT/sys/vm/swappiness" "100" || true
     fi
 
-    printf 'ZRAM_V2_ACTIVE primary=%s recomp_zstd=%s disksize=%s idle_threshold=%s flash_swap=0 reset=%s\n' \
+    _tb printf 'ZRAM_V2_ACTIVE primary=%s recomp_zstd=%s disksize=%s idle_threshold=%s flash_swap=0 reset=%s\n' \
         "$primary" "$recomp_active" "$ZRAM_SIZE_BYTES" "$ZRAM_IDLE_SECS" "$was_reset"
 }
 
@@ -271,7 +280,7 @@ recompress_idle_pages() {
     fi
     write_node "$zdir/idle" "$ZRAM_IDLE_SECS"
     write_node "$zdir/recompress" "type=idle"
-    printf 'ZRAM_V2_IDLE_RECOMPRESS_TRIGGERED idle_ge_secs=%s algo=zstd priority=1\n' "$ZRAM_IDLE_SECS"
+    _tb printf 'ZRAM_V2_IDLE_RECOMPRESS_TRIGGERED idle_ge_secs=%s algo=zstd priority=1\n' "$ZRAM_IDLE_SECS"
 }
 
 apply_f2fs_hot_ext() {
@@ -283,28 +292,28 @@ apply_f2fs_hot_ext() {
     fi
     for ext in $F2FS_HOT_EXT_SYSFS; do
         if [ "$DRY_RUN" -eq 1 ]; then
-            printf 'DRY_WRITE %s <= [c]!%s\n' "$ext_node" "$ext"
-            printf 'DRY_WRITE %s <= [h]%s\n' "$ext_node" "$ext"
+            _tb printf 'DRY_WRITE %s <= [c]!%s\n' "$ext_node" "$ext"
+            _tb printf 'DRY_WRITE %s <= [h]%s\n' "$ext_node" "$ext"
         else
-            printf '[c]!%s\n' "$ext" > "$ext_node" 2>/dev/null || true
-            printf '[h]%s\n' "$ext" > "$ext_node"
+            _tb printf '[c]!%s\n' "$ext" > "$ext_node" 2>/dev/null || true
+            _tb printf '[h]%s\n' "$ext" > "$ext_node"
         fi
     done
-    printf 'F2FS_V2_HOT_EXT_APPLIED dev=%s exts=%s compression=0\n' "$bdev" "$F2FS_HOT_EXT_SYSFS"
+    _tb printf 'F2FS_V2_HOT_EXT_APPLIED dev=%s exts=%s compression=0\n' "$bdev" "$F2FS_HOT_EXT_SYSFS"
 }
 
 run_selftest() {
     mdir="$1"
-    mkdir -p "$mdir/sys/block/zram0" "$mdir/sys/fs/f2fs/sdc86" "$mdir/proc/sys/vm"
+    _tb mkdir -p "$mdir/sys/block/zram0" "$mdir/sys/fs/f2fs/sdc86" "$mdir/proc/sys/vm"
 
     # Case A: Cold uninitialized zram0 (disksize=0) -> lz4p + zstd multi-comp
-    printf 'lzo-rle lzo [lz4] lz4p zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
+    _tb printf 'lzo-rle lzo [lz4] lz4p zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
     : > "$mdir/sys/block/zram0/recomp_algorithm"
-    printf '0\n' > "$mdir/sys/block/zram0/disksize"
+    _tb printf '0\n' > "$mdir/sys/block/zram0/disksize"
     : > "$mdir/sys/block/zram0/reset"
     : > "$mdir/sys/block/zram0/idle"
     : > "$mdir/sys/block/zram0/recompress"
-    printf 'none\n' > "$mdir/sys/block/zram0/backing_dev"
+    _tb printf 'none\n' > "$mdir/sys/block/zram0/backing_dev"
     : > "$mdir/sys/fs/f2fs/sdc86/extension_list"
     : > "$mdir/proc/sys/vm/page-cluster"
     : > "$mdir/proc/sys/vm/swappiness"
@@ -323,18 +332,18 @@ run_selftest() {
             *"primary=lz4p recomp_zstd=1 disksize=8589934592 idle_threshold=300 flash_swap=0 reset=0"*) ;;
             *) echo "ERROR: Case A unexpected output: $out_a" >&2; return 1 ;;
         esac
-        [ "$(cat "$mdir/sys/block/zram0/comp_algorithm")" = "lz4p" ] || return 1
-        [ "$(cat "$mdir/sys/block/zram0/recomp_algorithm")" = "algo=zstd priority=1" ] || return 1
-        [ "$(cat "$mdir/sys/block/zram0/disksize")" = "8589934592" ] || return 1
-        [ "$(cat "$mdir/proc/sys/vm/page-cluster")" = "0" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/comp_algorithm")" = "lz4p" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/recomp_algorithm")" = "algo=zstd priority=1" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/disksize")" = "8589934592" ] || return 1
+        [ "$(_tb cat "$mdir/proc/sys/vm/page-cluster")" = "0" ] || return 1
 
         recompress_idle_pages >/dev/null
-        [ "$(cat "$mdir/sys/block/zram0/idle")" = "300" ] || return 1
-        [ "$(cat "$mdir/sys/block/zram0/recompress")" = "type=idle" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/idle")" = "300" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/recompress")" = "type=idle" ] || return 1
 
         # Case B: Active zram0 with [lz4] (disksize=8589934592) -> MUST swapoff + reset=1 -> lz4p
-        printf 'lzo-rle lzo [lz4] lz4p zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
-        printf '8589934592\n' > "$mdir/sys/block/zram0/disksize"
+        _tb printf 'lzo-rle lzo [lz4] lz4p zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
+        _tb printf '8589934592\n' > "$mdir/sys/block/zram0/disksize"
         : > "$mdir/sys/block/zram0/reset"
         DIJUN_SWAPOFF_LOG="$mdir/swapoff.log"
         export DIJUN_SWAPOFF_LOG
@@ -344,14 +353,14 @@ run_selftest() {
             *"primary=lz4p recomp_zstd=1 disksize=8589934592"*"reset=1"*) ;;
             *) echo "ERROR: Case B active reset failed: $out_rst" >&2; return 1 ;;
         esac
-        [ "$(cat "$mdir/sys/block/zram0/reset")" = "1" ] || return 1
-        [ "$(cat "$mdir/sys/block/zram0/comp_algorithm")" = "lz4p" ] || return 1
-        grep -q "swapoff" "$mdir/swapoff.log"
+        [ "$(_tb cat "$mdir/sys/block/zram0/reset")" = "1" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/comp_algorithm")" = "lz4p" ] || return 1
+        _tb grep -q "swapoff" "$mdir/swapoff.log"
 
         # Case C: Idempotent skip when already [lz4p] and disksize matches -> reset untouched!
-        printf 'lzo-rle lzo lz4 [lz4p] zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
-        printf 'algo=zstd priority=1\n' > "$mdir/sys/block/zram0/recomp_algorithm"
-        printf '8589934592\n' > "$mdir/sys/block/zram0/disksize"
+        _tb printf 'lzo-rle lzo lz4 [lz4p] zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
+        _tb printf 'algo=zstd priority=1\n' > "$mdir/sys/block/zram0/recomp_algorithm"
+        _tb printf '8589934592\n' > "$mdir/sys/block/zram0/disksize"
         : > "$mdir/sys/block/zram0/reset"
         out_idem=$(apply_zram_v2)
         case "$out_idem" in
@@ -361,32 +370,32 @@ run_selftest() {
         [ ! -s "$mdir/sys/block/zram0/reset" ] || return 1
 
         # Case D: Compatible fallback to lz4 when kernel lacks lz4p
-        printf '0\n' > "$mdir/sys/block/zram0/disksize"
-        printf 'lzo-rle lzo [lz4] zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
+        _tb printf '0\n' > "$mdir/sys/block/zram0/disksize"
+        _tb printf 'lzo-rle lzo [lz4] zstd\n' > "$mdir/sys/block/zram0/comp_algorithm"
         out_fb=$(apply_zram_v2)
         case "$out_fb" in
             *"primary=lz4 recomp_zstd=1"*) ;;
             *) echo "ERROR: Case D fallback failed: $out_fb" >&2; return 1 ;;
         esac
-        [ "$(cat "$mdir/sys/block/zram0/comp_algorithm")" = "lz4" ] || return 1
+        [ "$(_tb cat "$mdir/sys/block/zram0/comp_algorithm")" = "lz4" ] || return 1
 
         # Case E: F2FS hot extension list
         apply_f2fs_hot_ext "sdc86" >/dev/null
-        grep -q "^\[h\]db-shm$" "$mdir/sys/fs/f2fs/sdc86/extension_list"
+        _tb grep -q "^\[h\]db-shm$" "$mdir/sys/fs/f2fs/sdc86/extension_list"
     fi
 
     # Safe cleanup using explicit unlink and rmdir
-    rm -f "$mdir/swapoff.log" \
+    _tb rm -f "$mdir/swapoff.log" \
           "$mdir/sys/block/zram0/comp_algorithm" "$mdir/sys/block/zram0/recomp_algorithm" \
           "$mdir/sys/block/zram0/disksize" "$mdir/sys/block/zram0/reset" \
           "$mdir/sys/block/zram0/idle" "$mdir/sys/block/zram0/recompress" \
           "$mdir/sys/block/zram0/backing_dev" \
           "$mdir/sys/fs/f2fs/sdc86/extension_list" \
           "$mdir/proc/sys/vm/page-cluster" "$mdir/proc/sys/vm/swappiness"
-    rmdir "$mdir/sys/block/zram0" "$mdir/sys/block" "$mdir/sys/fs/f2fs/sdc86" "$mdir/sys/fs/f2fs" \
+    _tb rmdir "$mdir/sys/block/zram0" "$mdir/sys/block" "$mdir/sys/fs/f2fs/sdc86" "$mdir/sys/fs/f2fs" \
           "$mdir/sys/fs" "$mdir/sys" "$mdir/proc/sys/vm" "$mdir/proc/sys" "$mdir/proc" "$mdir" 2>/dev/null || true
 
-    printf 'ZRAM_LZ4P_SETUP_SELFTEST_PASS\n'
+    _tb printf 'ZRAM_LZ4P_SETUP_SELFTEST_PASS\n'
 }
 
 while [ $# -gt 0 ]; do

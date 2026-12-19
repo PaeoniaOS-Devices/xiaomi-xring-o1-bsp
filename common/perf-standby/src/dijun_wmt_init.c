@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,13 @@ static void sleep_ms(unsigned ms)
     ts.tv_sec = (time_t)(ms / 1000u);
     ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
     (void)nanosleep(&ts, NULL);
+}
+
+static __attribute__((unused)) unsigned next_wmt_backoff_ms(unsigned cur_ms)
+{
+    if (cur_ms < 100u) return 100u;
+    if (cur_ms < 250u) return 250u;
+    return 500u;
 }
 
 static int run_bin(char *const argv[])
@@ -154,12 +162,81 @@ static bool read_wifi_regdom_override(const char *root, char out_cc[3])
     return overridden;
 }
 
+/* Parse Linux /proc/self/status CapEff hex bitmask so dijun_wmt_init never invokes
+ * guaranteed-EPERM CAP_CHOWN / CAP_NET_ADMIN calls forbidden by stock system.cil neverallow
+ * when launched with caps: [] under u:r:dijun_wlan_init:s0. */
+static bool parse_cap_eff_mask(const char *status_buf, uint64_t *out_mask)
+{
+    if (!status_buf || !out_mask) return false;
+    const char *p = status_buf;
+    while (*p != '\0') {
+        if (strncmp(p, "CapEff:", 7u) == 0) {
+            const char *v = p + 7u;
+            while (*v == ' ' || *v == '\t') v++;
+            if (!isxdigit((unsigned char)*v)) return false;
+            errno = 0;
+            char *ep = NULL;
+            unsigned long long mask = strtoull(v, &ep, 16);
+            if (errno != 0 || ep == v) return false;
+            *out_mask = (uint64_t)mask;
+            return true;
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool is_restricted_wlan_init_domain(void)
+{
+    const char *p = "/proc/self/attr/current";
+#ifdef DIJUN_WMT_INIT_UNIT_TEST
+    const char *tp = getenv("DIJUN_TEST_SELINUX_CURR_PATH");
+    if (tp && tp[0]) p = tp;
+#endif
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return strncmp(buf, "u:r:dijun_wlan_init:", 20u) == 0;
+}
+
+static bool has_effective_cap(unsigned cap_bit)
+{
+    if (cap_bit >= 64u) return false;
+    int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    uint64_t mask = 0u;
+    if (!parse_cap_eff_mask(buf, &mask)) return false;
+    return ((mask >> cap_bit) & 1ULL) != 0ULL;
+}
+
+static bool can_use_wlan_cap(unsigned cap_bit)
+{
+    /* Stock system.cil:346,652,1654,1813 permanently neverallows CAP_CHOWN and
+     * CAP_NET_ADMIN for u:r:dijun_wlan_init:s0; skip redundant syscalls cleanly. */
+    if ((cap_bit == 0u || cap_bit == 12u) && is_restricted_wlan_init_domain()) {
+        return false;
+    }
+    return has_effective_cap(cap_bit);
+}
+
 static void heal_wpa_supplicant_conf(const char *root, bool chown_live, const char *regdom)
 {
     char dir_p[512], conf_p[512], tmp_p[512];
     join_w(dir_p, sizeof(dir_p), root, "/data/service/el1/public/wifi/wpa_supplicant");
     mkdir_p(dir_p, 0770);
-    if (chown_live) (void)chown(dir_p, 1010, 1010);
+    const bool allow_chown = chown_live && can_use_wlan_cap(0u /* CAP_CHOWN */);
+    if (allow_chown) (void)chown(dir_p, 1010, 1010);
 
     snprintf(conf_p, sizeof(conf_p), "%s/wpa_supplicant.conf", dir_p);
     snprintf(tmp_p, sizeof(tmp_p), "%s/wpa_supplicant.conf.00c.tmp", dir_p);
@@ -197,7 +274,7 @@ static void heal_wpa_supplicant_conf(const char *root, bool chown_live, const ch
     }
     fclose(out);
     (void)chmod(tmp_p, 0660);
-    if (chown_live) (void)chown(tmp_p, 1010, 1010);
+    if (allow_chown) (void)chown(tmp_p, 1010, 1010);
     if (rename(tmp_p, conf_p) != 0) (void)unlink(tmp_p);
 }
 
@@ -212,21 +289,41 @@ static void copy_hostapd_coex(const char *root, bool chown_live)
     close(sfd);
     if (n <= 0) return;
 
+    const bool allow_chown = chown_live && can_use_wlan_cap(0u /* CAP_CHOWN */);
     join_w(d1, sizeof(d1), root, "/data/service/el1/public/wifi/wpa_supplicant/hostapd.conf");
     join_w(d2, sizeof(d2), root, "/data/service/el1/public/wifi/wpa_supplicant/hostapd_coex.conf");
     const char *dsts[2] = { d1, d2 };
     for (int i = 0; i < 2; i++) {
-        int dfd = open(dsts[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+        mode_t old_um = umask(0007);
+        int dfd = open(dsts[i], O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0660);
+        (void)umask(old_um);
         if (dfd >= 0) {
             (void)!write(dfd, buf, (size_t)n);
-            (void)fchmod(dfd, 0660);
             close(dfd);
-            if (chown_live) (void)chown(dsts[i], 1010, 1010);
+            if (allow_chown) (void)chown(dsts[i], 1010, 1010);
         }
     }
 }
 
-static bool proc_comm_alive(const char *root, const char *target_comm)
+static bool proc_pid_matches_comm(const char *root, pid_t pid, const char *target_comm)
+{
+    if (pid <= 1 || !target_comm || !target_comm[0]) return false;
+    /* Verify directly via /proc/<pid>/comm (O_NOFOLLOW) without kill(pid, 0) to avoid
+     * unauthorized cross-domain SELinux process { signull } AVCs. */
+    char proc_p[512], cp[600], buf[64];
+    join_w(proc_p, sizeof(proc_p), root, "/proc");
+    if (snprintf(cp, sizeof(cp), "%s/%ld/comm", proc_p, (long)pid) >= (int)sizeof(cp)) return false;
+    int fd = open(cp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    return strcmp(buf, target_comm) == 0;
+}
+
+static __attribute__((unused)) bool proc_comm_alive(const char *root, const char *target_comm)
 {
     char proc_p[512];
     join_w(proc_p, sizeof(proc_p), root, "/proc");
@@ -238,7 +335,7 @@ static bool proc_comm_alive(const char *root, const char *target_comm)
         if (!isdigit((unsigned char)de->d_name[0])) continue;
         char cp[600], buf[64];
         if (snprintf(cp, sizeof(cp), "%s/%s/comm", proc_p, de->d_name) >= (int)sizeof(cp)) continue;
-        int fd = open(cp, O_RDONLY | O_CLOEXEC);
+        int fd = open(cp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) continue;
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
@@ -252,6 +349,100 @@ static bool proc_comm_alive(const char *root, const char *target_comm)
     }
     closedir(d);
     return found;
+}
+
+/* Single-pass /proc scan locating wifi_host, wpa_host, and wifi_manager_se together
+ * (replaces 3 separate opendir("/proc") scans per poll iteration). */
+static void scan_wifi_hdi_procs_once(const char *root, pid_t *wh_pid, pid_t *wp_pid, pid_t *wm_pid)
+{
+    *wh_pid = -1;
+    *wp_pid = -1;
+    *wm_pid = -1;
+    char proc_p[512];
+    join_w(proc_p, sizeof(proc_p), root, "/proc");
+    DIR *d = opendir(proc_p);
+    if (!d) return;
+    pid_t self_pid = getpid();
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        char *dep = NULL;
+        long pid_l = strtol(de->d_name, &dep, 10);
+        if (dep == de->d_name || *dep != '\0' || pid_l <= 2L || pid_l > 4194304L) continue;
+        pid_t pid = (pid_t)pid_l;
+        if (pid == self_pid) continue;
+        char cp[600], buf[64];
+        if (snprintf(cp, sizeof(cp), "%s/%s/comm", proc_p, de->d_name) >= (int)sizeof(cp)) continue;
+        int fd = open(cp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+        if (*wh_pid <= 1 && strcmp(buf, "wifi_host") == 0) {
+            *wh_pid = pid;
+        } else if (*wp_pid <= 1 && strcmp(buf, "wpa_host") == 0) {
+            *wp_pid = pid;
+        } else if (*wm_pid <= 1 && strcmp(buf, "wifi_manager_se") == 0) {
+            *wm_pid = pid;
+        }
+        if (*wh_pid > 1 && *wp_pid > 1 && *wm_pid > 1) {
+            break;
+        }
+    }
+    closedir(d);
+}
+
+static __attribute__((unused)) unsigned wait_for_wifi_hdi_ready(const char *root, unsigned timeout_ms, bool dry_run,
+                                        unsigned *out_full_scans)
+{
+    unsigned w = 0u;
+    unsigned poll_ms = 100u; /* Progressive backoff: 100 -> 250 -> 500 ms */
+    unsigned full_scans = 0u;
+    pid_t cached_wh = -1;
+    pid_t cached_wp = -1;
+    pid_t cached_wm = -1;
+    bool scanned_once = false;
+
+    for (;;) {
+        bool wh_ok = (cached_wh > 1) && proc_pid_matches_comm(root, cached_wh, "wifi_host");
+        bool wp_ok = (cached_wp > 1) && proc_pid_matches_comm(root, cached_wp, "wpa_host");
+        bool wm_alive = (cached_wm > 1) && proc_pid_matches_comm(root, cached_wm, "wifi_manager_se");
+        if (!wh_ok) cached_wh = -1;
+        if (!wp_ok) cached_wp = -1;
+        if (!wm_alive) cached_wm = -1;
+
+        /* Only perform a single-pass full /proc scan if:
+         *   - first iteration, OR
+         *   - wifi_host or wpa_host is not yet cached/alive, OR
+         *   - a previously-alive zombie wifi_manager_se just exited (confirm no duplicate).
+         * While waiting for a known zombie wifi_manager_se to exit, zero full /proc scans run! */
+        if (!scanned_once || !wh_ok || !wp_ok || !wm_alive) {
+            bool need_scan = (!scanned_once || !wh_ok || !wp_ok);
+            if (!need_scan && wh_ok && wp_ok && !wm_alive) {
+                /* Verify no second wifi_manager_se instance exists before returning ready */
+                need_scan = true;
+            }
+            if (need_scan) {
+                full_scans++;
+                scanned_once = true;
+                scan_wifi_hdi_procs_once(root, &cached_wh, &cached_wp, &cached_wm);
+                wh_ok = (cached_wh > 1);
+                wp_ok = (cached_wp > 1);
+                wm_alive = (cached_wm > 1);
+            }
+        }
+        if (wh_ok && wp_ok && !wm_alive) break;
+        if (dry_run || w >= timeout_ms) break;
+        unsigned rem = timeout_ms - w;
+        unsigned step = (rem < poll_ms) ? rem : poll_ms;
+        sleep_ms(step);
+        w += step;
+        poll_ms = next_wmt_backoff_ms(poll_ms);
+    }
+    if (out_full_scans) *out_full_scans = full_scans;
+    return w;
 }
 
 #ifndef DIJUN_WMT_INIT_UNIT_TEST
@@ -276,18 +467,11 @@ int main(int argc, char **argv)
 
     if (wait_wifi_hdi) {
         /* R15: Wait until wifi_host & wpa_host are alive AND any pre-started zombie
-         * wifi_manager_service has exited before init launches clean wifi_manager_service. */
-        unsigned w = 0;
-        while (w < timeout_ms) {
-            bool wh = proc_comm_alive(root, "wifi_host");
-            bool wp = proc_comm_alive(root, "wpa_host");
-            bool wm = proc_comm_alive(root, "wifi_manager_se");
-            if (wh && wp && !wm) break;
-            if (dry_run) break;
-            sleep_ms(25);
-            w += 25;
-        }
-        printf("DIJUN_WIFI_POST_START_READY waited_ms=%u\n", w);
+         * wifi_manager_service has exited before init launches clean wifi_manager_service.
+         * Single-pass /proc scan + cached PID check + 100->250->500ms progressive backoff. */
+        unsigned full_scans = 0u;
+        unsigned w = wait_for_wifi_hdi_ready(root, timeout_ms, dry_run, &full_scans);
+        printf("DIJUN_WIFI_POST_START_READY waited_ms=%u proc_scans=%u\n", w, full_scans);
         return 0;
     }
 
@@ -297,14 +481,18 @@ int main(int argc, char **argv)
     join_w(stpbt_p, sizeof(stpbt_p), root, "/dev/stpbt");
     join_w(btsock_p, sizeof(btsock_p), root, "/dev/unix/socket/dijun.bt.h4");
 
-    /* Event-driven 25ms readiness check (ZERO unconditional sleep 3!) */
-    unsigned waited_ms = 0;
+    /* Event-driven readiness check with 50->100->250->500ms backoff (ZERO unconditional sleep 3!) */
+    unsigned waited_ms = 0u;
+    unsigned dev_poll_ms = 50u;
     struct stat st1, st2;
-    while (waited_ms <= timeout_ms) {
+    for (;;) {
         if (stat(wmt_p, &st1) == 0 && stat(stpbt_p, &st2) == 0) break;
-        if (waited_ms == timeout_ms) break;
-        sleep_ms(25);
-        waited_ms += 25;
+        if (dry_run || waited_ms >= timeout_ms) break;
+        unsigned rem = timeout_ms - waited_ms;
+        unsigned step = (rem < dev_poll_ms) ? rem : dev_poll_ms;
+        sleep_ms(step);
+        waited_ms += step;
+        dev_poll_ms = next_wmt_backoff_ms(dev_poll_ms);
     }
 
     char regdom[3] = "CN";
@@ -324,11 +512,16 @@ int main(int argc, char **argv)
             nvram_rc = run_bin(nv_argv);
         }
         if (stat(wmt_p, &st1) == 0) {
+            const bool allow_net_admin = can_use_wlan_cap(12u /* CAP_NET_ADMIN */);
+            const bool allow_chown = can_use_wlan_cap(0u /* CAP_CHOWN */);
             for (int r = 0; r < 3; r++) {
-                char *const wl_argv[] = {
+                char *const wl_argv_reg[] = {
                     (char *)"/vendor/bin/dijun_wlan_ctl", (char *)"on", (char *)"--regdom", regdom, NULL
                 };
-                wlan_rc = run_bin(wl_argv);
+                char *const wl_argv_noreg[] = {
+                    (char *)"/vendor/bin/dijun_wlan_ctl", (char *)"on", NULL
+                };
+                wlan_rc = run_bin(allow_net_admin ? wl_argv_reg : wl_argv_noreg);
                 if (wlan_rc == 0 && stat("/sys/class/net/wlan0/phy80211", &nst) == 0) break;
                 sleep_ms(250);
             }
@@ -339,8 +532,9 @@ int main(int argc, char **argv)
                 };
                 bw320_rc = run_bin(mt_320);
                 /* Mod06: dynamic PS restored (no forced set-ps 0).
-                 * Apply explicit wifi_regdom.conf override if provided (default is native CN). */
-                if (has_reg_override && strcmp(regdom, "CN") != 0) {
+                 * Apply explicit wifi_regdom.conf override only when CAP_NET_ADMIN is permitted
+                 * (skipped under u:r:dijun_wlan_init:s0 where system.cil neverallows net_admin). */
+                if (allow_net_admin && has_reg_override && strcmp(regdom, "CN") != 0) {
                     char *const mt_reg[] = {
                         (char *)"/vendor/bin/dijun_mt6639_ctl", (char *)"--ifname",
                         (char *)"wlan0", (char *)"set-reg", regdom, NULL
@@ -353,27 +547,36 @@ int main(int argc, char **argv)
                 (char *)"/data/service/el1/public/wifi/hotspot_config.conf", NULL
             };
             (void)run_bin(mt_hs);
+            if (allow_chown) {
+                (void)chown("/data/service/el1/public/wifi/hotspot_config.conf", 1010, 1010);
+            }
+            (void)chmod("/data/service/el1/public/wifi/hotspot_config.conf", 0660);
         }
     }
 
     /* Also wait briefly (up to 1500ms) for dijun.bt.h4 socket so fusion_host starts cleanly */
-    unsigned bt_wait = 0;
-    while (bt_wait < 1500 && stat(btsock_p, &st1) != 0) {
+    unsigned bt_wait = 0u;
+    unsigned bt_poll_ms = 50u;
+    while (bt_wait < 1500u && stat(btsock_p, &st1) != 0) {
         if (dry_run) break;
-        sleep_ms(25);
-        bt_wait += 25;
+        unsigned rem = 1500u - bt_wait;
+        unsigned step = (rem < bt_poll_ms) ? rem : bt_poll_ms;
+        sleep_ms(step);
+        bt_wait += step;
+        bt_poll_ms = next_wmt_backoff_ms(bt_poll_ms);
     }
 
     char rp[512], out[256];
     if (!live_root && ready_file[0] == '/') join_w(rp, sizeof(rp), root, ready_file);
     else snprintf(rp, sizeof(rp), "%s", ready_file);
-    int fd = open(rp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    mode_t old_um = umask(0022);
+    int fd = open(rp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    (void)umask(old_um);
     int n = snprintf(out, sizeof(out),
                      "waited_ms=%u bt_wait_ms=%u nvram_rc=%d wlan_rc=%d bw320_rc=%d\n",
                      waited_ms, bt_wait, nvram_rc, wlan_rc, bw320_rc);
     if (fd >= 0) {
         if (n > 0) (void)!write(fd, out, (size_t)n);
-        (void)fchmod(fd, 0644);
         close(fd);
     }
     printf("DIJUN_WMT_INIT_DONE %s", out);

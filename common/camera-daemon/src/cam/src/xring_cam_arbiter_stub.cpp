@@ -7,6 +7,7 @@
  * ============================================================================ */
 
 #include "cam_server_core.h"
+#include "jpeg_encoder.h"
 
 #include <signal.h>
 #include <string.h>
@@ -52,6 +53,7 @@ int main(int argc, char **argv, char **)
     cfg.enable_hw_probe = 0; /* OHOS musl arbiter operates in safe SW/arbiter mode */
     cfg.require_xrisp_dev = 0;
 
+    Os4HalBridge::WriteDiagLine("arbiter_stub: startup exp_tag=%s sock=%s", dijun_cam_build_tag(), sock_path);
     DijunCamServerCore core;
     core.Init(&cfg, jpeg_dir);
     return core.RunLoop(sock_path, allow_self_uid, &g_stop);

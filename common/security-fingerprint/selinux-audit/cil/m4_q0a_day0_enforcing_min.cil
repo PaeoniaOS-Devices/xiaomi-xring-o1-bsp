@@ -1,0 +1,12 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Beta M4 Q0-A (M4-P0-1): Minimal zero-neverallow chipset_init -> dijun_userauth_data_file
+;; Day-0 Enforcing=1 closure for post-fs-data /data/chipset/el1/userauth ownership & restorecon.
+;; Strictly zero read/write on credential file contents; zero new domains; zero base_typeattr_*.
+;; Forbidden additions (verified neverallow / zero-escalation redlines):
+;;   - NO dijun_wlan_init -> self:capability(net_admin)
+;;   - NO composer_host / audio_host -> self:capability(dac_override / dac_read_search)
+;;   - NO chipset_init -> data_log:dir(add_name / write)
+;;   - NO sceneboard_hap -> sys_prod_file:lnk_file(read)
+;;   - NO nwebspawn -> dev_dec
+(allow chipset_init_40 dijun_userauth_data_file (dir (create getattr open read relabelfrom relabelto search setattr)))
+(allow chipset_init_40 dijun_userauth_data_file (file (getattr relabelfrom relabelto setattr)))

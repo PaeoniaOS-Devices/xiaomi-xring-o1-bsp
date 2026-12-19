@@ -59,7 +59,9 @@ static void print_usage(void)
         "  --enable-npu-cap        Enable NPU devfreq 5-OPP capping (default: on)\n"
         "  --no-npu-cap            Disable NPU devfreq capping\n"
         "  --enable-ddr-cap        Enable DDR devfreq capping (default: on)\n"
-        "  --no-ddr-cap            Disable DDR devfreq capping\n",
+        "  --no-ddr-cap            Disable DDR devfreq capping\n"
+        "  --l05-watchdog          L0.5 >=92C Die / >=50C Skin hard watchdog (default: on)\n"
+        "  --legacy-governor       Use legacy L1..L4 cooperative governor mode\n",
         DIJUN_THERMD_DEFAULT_PID,
         DIJUN_THERMD_DEFAULT_LOG,
         DIJUN_THERMD_DEFAULT_STATUS,
@@ -172,6 +174,10 @@ int main(int argc, char **argv)
             cfg.enable_ddr_cap = true;
         } else if (strcmp(argv[i], "--no-ddr-cap") == 0) {
             cfg.enable_ddr_cap = false;
+        } else if (strcmp(argv[i], "--l05-watchdog") == 0) {
+            cfg.l05_watchdog_mode = true;
+        } else if (strcmp(argv[i], "--legacy-governor") == 0) {
+            cfg.l05_watchdog_mode = false;
         } else if (strcmp(argv[i], "--sysfs-root") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             if (has_dotdot(v) || strlen(v) >= sizeof(cfg.sysfs_root)) {

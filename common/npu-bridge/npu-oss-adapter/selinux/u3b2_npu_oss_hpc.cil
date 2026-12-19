@@ -1,0 +1,51 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; U-3b2 Pure Open-Source NPU (/dev/hpc-* + DMA-BUF) Day-0 Enforcing=1 Delta
+;; Target: Xiaomi 15S Pro (dijun / XRING O1) HarmonyOS NEXT 7.0
+;;
+;; Hard invariants (verified on #468 MAINLINE-FINAL-R3.5.2 [.115] & .130[SP10] 11-CIL Retail+Dev):
+;;   1. new_domains == 0 (reuses existing hiaiserver_40 & dijun_sidecar_bridge).
+;;   2. Pure minimal allow only: zero type/typealias/dontaudit/typepermissive,
+;;      zero base_typeattr_*, zero dac_override/dac_read_search/sys_admin/unlabeled,
+;;      zero sh_40 widening (/dev/hpc-* remains strictly DENY for sh_40).
+;;   3. 100% of expanded AV pairs verified PRE-DENY -> POST-ALLOW (zero dupes).
+;;   4. Covers PID 1 init_40 direct launch & graceful SIGTERM stop of
+;;      dijun_npu_bridge_dual (persist.dijun.npu.backend=oss|oss-fallback),
+;;      OHOS init/chipset_init ondemand SOCK_SEQPACKET socket inheritance
+;;      (SELinux maps AF_UNIX SOCK_SEQPACKET to unix_stream_socket), and
+;;      bidirectional graceful shutdown.
+;;   5. Zero widening of sh_40, normal_hap, aoco_untrusted_app, aoco_gmscore_app,
+;;      or unrelated system domains; RPMB/TEE/DRI/ISP/FP remain strictly MUST_DENY.
+;; ============================================================================
+
+;; 1. HarmonyOS NNRT/HiAI HDF devhost (hiaiserver_40): direct /dev/hpc-* & DMA-BUF
+(allow hiaiserver_40 dijun_npu_device (chr_file (getattr ioctl map open read write)))
+(allow hiaiserver_40 dev_dma_heap_file_40 (chr_file (getattr map write)))
+(allow hiaiserver_40 dev_xr_dmabuf (chr_file (getattr ioctl map open read write)))
+(allow hiaiserver_40 sys_file_40 (file (getattr)))
+
+;; 2. hiaiserver_40 <-> dijun_sidecar_bridge (/dev/unix/socket/dijun/npu.v1 + SCM_RIGHTS)
+(allow hiaiserver_40 dijun_sidecar_socket (dir (getattr open read search)))
+(allow hiaiserver_40 dijun_sidecar_socket (sock_file (getattr open read write)))
+(allow hiaiserver_40 dijun_sidecar_bridge (unix_stream_socket (connectto getattr getopt read setopt shutdown write)))
+(allow hiaiserver_40 dijun_sidecar_bridge (fd (use)))
+
+;; 3. dijun_sidecar_bridge (dijun_npu_bridge_dual): OHOS ondemand socket inheritance,
+;;    hiaiserver DMA-BUF fd use, and read-only backend switch config
+(allow dijun_sidecar_bridge init_40 (unix_stream_socket (accept getattr getopt listen read setopt shutdown write)))
+(allow dijun_sidecar_bridge chipset_init_40 (unix_stream_socket (accept getattr getopt listen read setopt shutdown write)))
+(allow dijun_sidecar_bridge chipset_init_40 (fd (use)))
+(allow dijun_sidecar_bridge hiaiserver_40 (fd (use)))
+(allow dijun_sidecar_bridge dijun_m4_param (file (getattr map open read)))
+(allow dijun_sidecar_bridge dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_bridge vendor_etc_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_bridge vendor_etc_file_40 (file (getattr map open read)))
+
+;; 4. PID 1 init_40 direct reversible launch & graceful SIGTERM lifecycle for
+;;    dijun_npu_oss / dijun_npu_oss_fallback (init.dijun.npu_oss.cfg).
+;;    Note: init_40 -> dijun_sidecar_bridge (process (sigkill)),
+;;          init_40 -> dijun_sidecar_exec (file (execute getattr map open read)),
+;;          dijun_sidecar_bridge -> dijun_sidecar_exec (file (entrypoint)),
+;;          and dijun_sidecar_bridge -> init_40 (fd (use)) already exist in baseline.
+(allow init_40 dijun_sidecar_bridge (process (noatsecure rlimitinh siginh signal transition)))
+(allow dijun_sidecar_bridge init_40 (process (sigchld)))

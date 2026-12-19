@@ -1,0 +1,161 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- R4P10-W5 P0 Anti-Fight SSOT override for XRING O1 (Xiaomi 15S Pro / dijun)
+     All direct CPU/GPU/DDR/NPU/L3 frequency and uclamp sysfs writer IDs are set to switch="0"
+     so socperf_server never fights dijun_xring_perf_daemon, while SceneResource PerfHint remains active. -->
+<Configs>
+  <Resource>
+    <res id="1000" name="lit_cpu_min_freq" pair="1001" switch="0" trace="0">
+      <default>334230</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq</path>
+      <node>334230 417790 557060 643200 835200 1036800 1228800 1411200 1603200 1795200</node>
+    </res>
+    <res id="1001" name="lit_cpu_max_freq" pair="1000" mode="1" switch="0" trace="0">
+      <default>1795200</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq</path>
+      <node>334230 417790 557060 643200 835200 1036800 1228800 1411200 1603200 1795200</node>
+    </res>
+    <res id="1002" name="mid_cpu_min_freq" pair="1003" switch="0" trace="0">
+      <default>417790</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy2/scaling_min_freq</path>
+      <node>417790 557060 691200 844800 1017600 1200000 1363200 1536000 1718400 1891200</node>
+    </res>
+    <res id="1003" name="mid_cpu_max_freq" pair="1002" mode="1" switch="0" trace="0">
+      <default>1891200</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy2/scaling_max_freq</path>
+      <node>417790 557060 691200 844800 1017600 1200000 1363200 1536000 1718400 1891200</node>
+    </res>
+    <res id="1004" name="big_cpu_min_freq" pair="1005" switch="0" trace="0">
+      <default>691200</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq</path>
+      <node>691200 816000 940800 1142400 1344000 1555200 1728000 1900800 2083200 2236800 2380800 2544000 2678400 2812800 2928000 3043200 3120000 3196800 3398400</node>
+    </res>
+    <res id="1005" name="big_cpu_max_freq" pair="1004" mode="1" switch="0" trace="0">
+      <default>3398400</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq</path>
+      <node>691200 816000 940800 1142400 1344000 1555200 1728000 1900800 2083200 2236800 2380800 2544000 2678400 2812800 2928000 3043200 3120000 3196800 3398400</node>
+    </res>
+    <res id="1101" name="big_2_cpu_min_freq" pair="1102" switch="0" trace="0">
+      <default>1891200</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy8/scaling_min_freq</path>
+      <node>1891200 2044800 2198400 2400000 2592000 2793600 2976000 3148800 3264000 3398400 3542400 3696000 3792000 3897600</node>
+    </res>
+    <res id="1102" name="big_2_cpu_max_freq" pair="1101" mode="1" switch="0" trace="0">
+      <default>3897600</default>
+      <path>/sys/devices/system/cpu/cpufreq/policy8/scaling_max_freq</path>
+      <node>1891200 2044800 2198400 2400000 2592000 2793600 2976000 3148800 3264000 3398400 3542400 3696000 3792000 3897600</node>
+    </res>
+    <res id="1020" name="gpu_min_freq" pair="1021" switch="0" trace="0">
+      <default>52225000</default>
+      <path>/sys/class/devfreq/gpufreq/min_freq</path>
+      <node>52225000 104450000 156675000 208900000 278530000 334230000 441600000 556800000 672000000 806400000 960000000 1075200000 1200000000 1296000000 1392000000</node>
+    </res>
+    <res id="1021" name="gpu_max_freq" pair="1020" mode="1" switch="0" trace="0">
+      <default>1392000000</default>
+      <path>/sys/class/devfreq/gpufreq/max_freq</path>
+      <node>52225000 104450000 156675000 208900000 278530000 334230000 441600000 556800000 672000000 806400000 960000000 1075200000 1200000000 1296000000 1392000000</node>
+    </res>
+    <res id="1022" name="ddr_min_freq" pair="1023" switch="0" trace="0">
+      <default>836000000</default>
+      <path>/sys/class/devfreq/ddr_devfreq/min_freq</path>
+      <node>836000000 1672000000 2133000000 2750000000 3608000000 4200000000 5472000000 6400000000 8533000000 9600000000</node>
+    </res>
+    <res id="1023" name="ddr_max_freq" pair="1022" mode="1" switch="0" trace="0">
+      <default>9600000000</default>
+      <path>/sys/class/devfreq/ddr_devfreq/max_freq</path>
+      <node>836000000 1672000000 2133000000 2750000000 3608000000 4200000000 5472000000 6400000000 8533000000 9600000000</node>
+    </res>
+    <res id="1024" name="l3c_min_freq" pair="1025" switch="0" trace="0">
+      <default>238700000</default>
+      <path>/sys/class/devfreq/l3_devfreq/min_freq</path>
+      <node>238700000 417800000 691200000 940800000 1200000000 1555200000 1804800000 2083200000 2380800000 2640000000</node>
+    </res>
+    <res id="1025" name="l3c_max_freq" pair="1024" mode="1" switch="0" trace="0">
+      <default>2640000000</default>
+      <path>/sys/class/devfreq/l3_devfreq/max_freq</path>
+      <node>238700000 417800000 691200000 940800000 1200000000 1555200000 1804800000 2083200000 2380800000 2640000000</node>
+    </res>
+    <res id="1026" name="npu_min_freq" pair="1027" switch="0" trace="0">
+      <default>177000000</default>
+      <path>/sys/class/devfreq/npu_freq/min_freq</path>
+      <node>177000000 355000000 538000000 855000000 1200000000</node>
+    </res>
+    <res id="1027" name="npu_max_freq" pair="1026" mode="1" switch="0" trace="0">
+      <default>1200000000</default>
+      <path>/sys/class/devfreq/npu_freq/max_freq</path>
+      <node>177000000 355000000 538000000 855000000 1200000000</node>
+    </res>
+    <res id="1030" name="ipa_power" switch="0" trace="0">
+      <default>4500</default>
+      <path>/dev/null</path>
+      <node>1500 2500 3500 4500 6000 8500 10000</node>
+    </res>
+  </Resource>
+  <GovResource>
+    <res id="4000" name="root" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4001" name="foreground" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/foreground/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4002" name="background" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/background/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4003" name="top-app" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/top-app/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4004" name="system-background" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/system-background/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4005" name="key-background" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/key-background/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4006" name="graphic" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/graphic/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4007" name="boost" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/boost/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4009" name="self-render" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/self-render/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4010" name="graphic-high" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/graphic-high/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+    <res id="4011" name="graphic-normal" switch="0">
+      <default>0</default>
+      <path>/dev/cpuctl/graphic-normal/cpu.uclamp.min</path>
+      <node level="0">0</node>
+    </res>
+  </GovResource>
+  <SceneResource>
+    <scene name="power" switch="0">
+      <item>powerMode</item>
+    </scene>
+  </SceneResource>
+  <SceneResource>
+    <scene name="powerStatus" switch="1">
+      <item>perfMode</item>
+      <item>normalMode</item>
+    </scene>
+  </SceneResource>
+</Configs>

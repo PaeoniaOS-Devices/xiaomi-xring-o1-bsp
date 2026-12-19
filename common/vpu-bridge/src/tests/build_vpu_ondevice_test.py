@@ -7,7 +7,7 @@ Cross-Compiler, ELF Contract Gate, Host 3-Mode Sanitizer Test Runner
 
 Invoke with:
   PYTHONDONTWRITEBYTECODE=1 python3 -B \
-    src/uniohos-bsp/bsp/vpu-bridge/src/tests/build_vpu_ondevice_test.py
+    src/paeoniaos-bsp/bsp/vpu-bridge/src/tests/build_vpu_ondevice_test.py
 """
 
 import argparse
@@ -43,7 +43,7 @@ STREAMS_DIR = HBASE / "mod03-vpu-bench-20261202/streams"
 RP_STREAMS_DIR = HBASE / "mod03-vpu-r3p7-bench-20261204/streams"
 BUILD_TMP_ROOT = BASE / ".build_tmp"
 
-OHOS_CLANG_ROOT = HOME / "uniohos-toolchains/llvm"
+OHOS_CLANG_ROOT = HOME / "paeonia-toolchains/llvm"
 OHOS_CC = OHOS_CLANG_ROOT / "bin/clang"
 READELF = OHOS_CLANG_ROOT / "bin/llvm-readelf"
 OBJDUMP = OHOS_CLANG_ROOT / "bin/llvm-objdump"

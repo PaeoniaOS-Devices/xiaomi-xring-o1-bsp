@@ -67,7 +67,46 @@ extern "C" {
 #define W39_DEFAULT_CAP_PCT              W39_DAILY_DEFAULT_CAP_PCT
 #define W39_BYPASS_STOP_SOC              80
 #define W39_BYPASS_RESUME_SOC            75
+#define W39_THERMAL_BYPASS_ENTER_SOC     25    /* R4P10-W5 plugged gaming bypass enter SoC */
+#define W39_THERMAL_BYPASS_EXIT_SOC      20    /* R4P10-W5 plugged gaming bypass exit SoC */
+#define W39_THERMAL_BYPASS_STALE_MS      15000ULL /* 15s stale fail-safe for thermal_scene/game_bridge */
+#define W39_THERMAL_BYPASS_QUIET_ON_DC   375   /* 37.5 C quiet_therm enter */
+#define W39_THERMAL_BYPASS_QUIET_OFF_DC  355   /* 35.5 C quiet_therm release */
+#define W39_THERMAL_BYPASS_BATT_ON_DC    385   /* 38.5 C battery enter */
+#define W39_THERMAL_BYPASS_BATT_OFF_DC   365   /* 36.5 C battery release */
+#define W39_TEMP_JEITA_BYPASS_BATT_DC    480   /* 48.0 C JEITA hard battery ceiling */
 #define W39_REVCHG_MIN_SOC               25
+#define W39_USB_NOT_CHARGING_MIN_SOC     15    /* <=15% low-SOC failsafe clears stopsink */
+#define W39_SMART_FV_MAX_MV              200   /* Bounded anti-aging vterm decrement [0..200mV] */
+#define W39_REVCHG_IDLE_TIMEOUT_MS       30000ULL
+#define W39_CONN_UEVENT_TTL_MS           60000ULL
+#define W39_LPD_UEVENT_TTL_MS            60000ULL
+#define W39_REVCHG_UEVENT_TTL_MS         60000ULL
+#define W39_REVCHG_FOD_COOLDOWN_MS       5000ULL
+
+/* Generic 3rd-party PPS (65W/100W/140W) DIV_4 safe unlock redlines */
+#define W39_PPS_DIV4_MAX_SKIN_DC         430   /* 43.0 C ceiling */
+#define W39_PPS_DIV4_STRICT_SKIN_DC      400   /* 40.0 C ceiling when charge_temp_limit=1 */
+#define W39_PPS_DIV4_MIN_BATT_DC         150   /* 15.0 C min cell temp (DTS 15-48C fastchg band) */
+#define W39_PPS_DIV4_MAX_BATT_DC         450   /* 45.0 C safety margin below 48C */
+#define W39_PPS_DIV4_MAX_VBAT_MV         4520  /* Headroom below 4580mV FFC / 4650mV OVP */
+#define W39_PPS_DIV4_MAX_FCC_MA          15600 /* o2s_phone_overlay.dts:17436 DIV_4 max */
+#define W39_PPS_DIV4_OCP_MARGIN_MA       800   /* -800mA OCP guard for 3.0A..4.1A adapters */
+#define W39_XIAOMI_PD_SVID               0x2717U
+
+/* OHOS Settings.hap WirelessReverseChargeSwitchController wireless_tx_status codes */
+#define W39_WLS_TX_STATUS_OFF            0
+#define W39_WLS_TX_STATUS_STANDBY        1
+#define W39_WLS_TX_STATUS_TRANSFERRING   2
+#define W39_WLS_TX_STATUS_TIMEOUT_CLOSED 19
+
+/* Kernel mca_wireless_revchg.h reverse_chg_state enum */
+#define W39_MCA_REV_STATE_OPEN           0
+#define W39_MCA_REV_STATE_TIMEOUT        1
+#define W39_MCA_REV_STATE_ENDTRANS       2
+#define W39_MCA_REV_STATE_FORWARD        3
+#define W39_MCA_REV_STATE_TRANSFER       4
+#define W39_MCA_REV_STATE_WAITPING       5
 
 /* Charge Rate Tiers (mA battery-side equiv) & Auto-Bypass Scene Bitmask */
 #define W39_TIER_30W_MA                  6000
@@ -99,12 +138,26 @@ extern "C" {
 #define W39_GADGET_BASE_REL              "/config/usb_gadget/dijun"
 
 /* Single-writer AF_UNIX SOCK_STREAM control plane (/dev/unix/socket/dijun/pd_jeita.v1)
- * UIDs verified against system_b_mod02_fit.img:/system/etc/passwd */
+ * UIDs verified against .130 system_b.img:/system/etc/passwd & vendor_b.img init cfg files */
 #define W39_PD_JEITA_SOCK_REL            "/dev/unix/socket/dijun/pd_jeita.v1"
 #define W39_UID_ROOT                     0U
 #define W39_UID_SYSTEM                   1000U
 #define W39_UID_POWER_HOST               3025U
 #define W39_UID_BATTERY_EXTRA_HOST       5001U
+/* Real .130 bms_host_40 process UID block [6253..6265] (bms_event..usb_port) */
+#define W39_UID_BMS_EVENT                6253U
+#define W39_UID_BMS_AUTH                 6254U
+#define W39_UID_BMS_ALARM                6255U
+#define W39_UID_BMS_BEHAVIOR             6256U
+#define W39_UID_BMS_FW                   6257U
+#define W39_UID_BMS_HEATING              6258U
+#define W39_UID_BMS_LOGCAT               6259U
+#define W39_UID_BMS_PROTOCOL             6260U
+#define W39_UID_BMS_SOC                  6261U
+#define W39_UID_BMS_THERMAL              6262U
+#define W39_UID_BSOH                     6263U
+#define W39_UID_POWERCT                  6264U
+#define W39_UID_USB_PORT                 6265U
 #define W39_PD_JEITA_IPC_MAX_LINE        256U
 #define W39_PD_JEITA_IPC_IO_TIMEOUT_MS   200
 
@@ -148,6 +201,11 @@ typedef enum {
     W39_FUSE_REVCHG_INTERLOCK_BLOCKED     = (1U << 5),
     W39_FUSE_RESCUE_WINDOW_PERIPHERAL     = (1U << 6),
     W39_FUSE_AUTO_BYPASS_SCENE            = (1U << 7),
+    W39_FUSE_USB_NOT_CHARGING             = (1U << 8),
+    W39_FUSE_TYPEC_LPD_MOISTURE           = (1U << 9),
+    W39_FUSE_CONN_ANTIBURN_ALARM          = (1U << 10),
+    W39_FUSE_CHARGE_TEMP_LIMIT            = (1U << 11),
+    W39_FUSE_PPS_DIV4_UNLOCKED            = (1U << 12),
 } w39_fuse_bits_t;
 
 typedef enum {
@@ -163,6 +221,31 @@ typedef enum {
     W39_DRP_WLOSS_SAFE_500MA      = 0, /* Graceful degradation: keep DRP force_role=0, clamp 5V/500mA */
     W39_DRP_WLOSS_LOCK_PERIPHERAL = 1, /* Strict fallback: lock xr_usb force_role=2 + 5V/500mA */
 } w39_drp_wloss_action_t;
+
+typedef enum {
+    W39_OTG_DRP_AUTO   = 0, /* Screen-on Try.SNK DRP enabled, screen-off idle -> 0 (deep sleep zero drain) */
+    W39_OTG_DRP_ALWAYS = 1, /* Keep cc_toggle=1 whenever no charger/PC is attached */
+    W39_OTG_DRP_OFF    = 2, /* Never auto-enable cc_toggle (stock CID-only behavior) */
+} w39_otg_drp_mode_t;
+
+typedef enum {
+    W39_TRI_UNKNOWN = 0,
+    W39_TRI_NORMAL  = 1,
+    W39_TRI_FAULT   = 2,
+} w39_tri_state_t;
+
+typedef enum {
+    W39_ONLINE_UNKNOWN = -1,
+    W39_ONLINE_OFFLINE = 0,
+    W39_ONLINE_ONLINE  = 1,
+} w39_online_state_t;
+
+typedef enum {
+    W39_PPS_TXN_IDLE      = 0,
+    W39_PPS_TXN_CAP_ARMED = 1,
+    W39_PPS_TXN_PROMOTED  = 2,
+    W39_PPS_TXN_DEMOTING  = 3,
+} w39_pps_txn_state_t;
 
 typedef struct {
     bool wlan_up;
@@ -210,6 +293,9 @@ typedef struct {
     uint32_t auto_bypass_scenes; /* 0 -> W39_BYPASS_SCENE_DEFAULT_ALL */
     int unlock_smart_fv_zero;  /* 0 = default ON (write smart_fv=0), -1 = leave untouched */
     int power_tier_w;          /* 0 = requested_max_ma, or 30 / 45 / 67 / 90 */
+    int pps_full_unlock;       /* 0 = conf/off, 1 = enable safe 3rd-party PPS DIV_4, -1 = force off */
+    int charge_temp_limit;     /* 0 = conf/off, 1 = strict skin thermal limit, -1 = force off */
+    bool enable_legacy_pps_path_a; /* Default false (R4P10 P0-03): Path A kmod retired */
 } w39_guard_config_t;
 
 typedef struct {
@@ -264,6 +350,54 @@ typedef struct {
     int charger_therm_dc;
     int screen_on;
     int unattended_mode;
+    /* R3P3-B Type-C OTG / USB Audio / Analog Accessory DRP (cc_toggle) telemetry */
+    int cc_toggle_mode;
+    int cc_toggle_cur;
+    int cc_toggle_host_active;
+    int cc_toggle_audio_acc;
+    int cc_toggle_usb_audio;
+    uint64_t cc_toggle_writes;
+    /* R4P10-W1 control plane, PPS unlock & Type-C LPD/antiburn telemetry */
+    int wireless_tx_status;    /* 0=off, 1=standby, 2=transferring, 19=timeout_closed */
+    bool usb_not_charging_active;
+    bool charge_temp_limit_active;
+    bool bypass_ctrl_active;
+    bool pps_div4_unlock_active;
+    int pps_ocp_cap_ua;
+    bool typec_lpd_active;
+    int typec_lpd_status;
+    bool typec_antiburn_active;
+    int typec_ntc_alarm;
+    int typec_reset_vsafe0v;
+    int typec_sbu1;
+    int typec_sbu2;
+    int typec_cc1;
+    int typec_cc2;
+    uint64_t typec_alert_seq;
+    int soc_ctrl_strategy;
+    int soc_ctrl_min_soc;
+    int soc_ctrl_max_soc;
+    int soc_ctrl_enable;
+    /* R4P10-W5 P1 thermal_scene.state v2 & game_bridge.state bypass decoupling telemetry */
+    bool thermal_game_bypass_active;
+    bool thermal_scene_valid;
+    bool game_bridge_valid;
+    int thermal_bypass_soc_min;
+    /* R4P10 Stage 2 hardening telemetry */
+    w39_pps_txn_state_t pps_txn_state;
+    bool pps_path_a_disabled;
+    bool normal_bypass_active;
+    w39_tri_state_t lpd_tri_state;
+    w39_tri_state_t antiburn_tri_state;
+    w39_tri_state_t jeita_tri_state;
+    w39_tri_state_t ovp_tri_state;
+    bool revchg_disable_write_failed;
+    /* R4P10-r2 P0-04/05 strict tri-state online & PPS demotion failure telemetry */
+    w39_online_state_t usb_online_tri_state;
+    w39_online_state_t wls_online_tri_state;
+    bool pps_demote_failed;
+    /* R4P10-r4 P0-04 shutdown hardware clamp write/readback failure telemetry */
+    bool shutdown_clamp_write_failed;
 } w39_guard_snapshot_t;
 
 typedef struct {
@@ -311,6 +445,7 @@ typedef struct {
     int last_smart_fv_val;
     uint64_t smart_fv_write_count;
     int cached_adapter_max_w;
+    int cached_adapter_src;
     int cached_adapter_vmax_mv;
     int cached_adapter_imax_ma;
     /* Single-writer pd_jeita.v1 IPC state (guarded by lock) */
@@ -322,7 +457,92 @@ typedef struct {
     uint64_t ipc_denied_count;
     uint64_t ipc_revchg_busy_count;
     uint64_t policy_write_seq;
+    bool cc_toggle_write_tracked;
+    int last_cc_toggle_written;
+    uint64_t last_cc_toggle_write_ms;
     char last_cccv_ratio[128];
+    /* R4P10-W1 volatile usb_not_charging (RAM-only, NEVER persisted to disk conf) */
+    int prev_usb_online;
+    bool usb_not_charging_stopsink;
+    uint64_t usb_not_charging_unplug_clear_count;
+    uint64_t usb_not_charging_low_soc_clear_count;
+    /* R4P10-W1 wireless reverse TX state machine */
+    uint64_t revchg_enabled_since_ms;
+    bool revchg_transfer_seen;
+    bool revchg_timeout_latched;
+    /* R4P10-W1 single-writer IPC controls (pd_jeita.v1) */
+    bool has_ipc_charge_temp_limit;
+    int ipc_charge_temp_limit;
+    bool has_ipc_bypass_ctrl;
+    int ipc_bypass_ctrl;
+    bool has_ipc_soc_ctrl;
+    int ipc_soc_ctrl_strategy;
+    int ipc_soc_ctrl_min_soc;
+    int ipc_soc_ctrl_max_soc;
+    int ipc_soc_ctrl_enable;
+    bool has_ipc_smart_fv;
+    int ipc_smart_fv_mv;
+    bool has_ipc_chrg_disable;
+    bool ipc_chrg_disable;
+    int ipc_iin_limit_ma;
+    int ipc_ichg_limit_ma;
+    bool has_ipc_turbo_charge;
+    int ipc_turbo_charge_en;
+    bool has_ipc_pps_unlock;
+    int ipc_pps_unlock_req;
+    bool pps_kmod_written_once;
+    int last_pps_kmod_en;
+    bool pps_userspace_promoted;
+    /* R4P10-W1 Type-C LPD & connector anti-burn event-driven state */
+    bool lpd_active_latched;
+    bool uev_ntc_alarm_hint;
+    bool uev_reset_vsafe0v_hint;
+    int uev_conn_temp_dc_hint;
+    bool uev_has_conn_temp_hint;
+    bool uev_lpd_hint;
+    uint64_t typec_alert_seq;
+    bool last_typec_alert_active;
+    int last_typec_alert_reason_code;
+    bool typec_alert_written_once;
+    bool thermal_game_bypass_latched;
+    /* R4P10 Stage 2 boot_id, PPS transactional FSM, tri-state TTL & retry tracking */
+    char current_boot_id[37];
+    w39_pps_txn_state_t pps_txn_state;
+    unsigned int pps_promoted_svid;
+    int pps_promoted_cap_ua;
+    bool adapter_vmax_measured;
+    bool adapter_imax_measured;
+    int raw_adapter_vmax_mv;
+    int raw_adapter_imax_ma;
+    uint64_t uev_conn_temp_ts_ms;
+    uint64_t uev_ntc_ts_ms;
+    bool uev_ntc_seen;
+    uint64_t uev_vsafe_ts_ms;
+    bool uev_vsafe_seen;
+    uint64_t uev_lpd_ts_ms;
+    bool uev_lpd_seen;
+    /* Wave H1-B: event-driven wireless reverse TX & FOD uevent state */
+    bool uev_rev_fod_hint;
+    bool uev_rev_fod_seen;
+    uint64_t uev_rev_fod_ts_ms;
+    int uev_rev_state_hint;
+    bool uev_rev_state_seen;
+    uint64_t uev_rev_state_ts_ms;
+    int uev_rev_mode_hint;
+    bool uev_rev_mode_seen;
+    uint64_t uev_rev_mode_ts_ms;
+    bool lpd_charging_written_once;
+    int last_lpd_charging;
+    bool rev_fod_latched;
+    uint64_t rev_fod_ts_ms;
+    bool rev_fod_clear_pending;
+    bool rev_fod_allow_rearm;
+    bool typec_alert_retry_pending;
+    bool revchg_disable_retry_pending;
+    bool revchg_timeout_blocks_non_ipc;
+    bool pps_demote_failed;
+    uint64_t pps_demote_fail_count;
+    bool shutdown_clamp_write_failed;
     w39_guard_snapshot_t snap;
 } w39_guard_ctx_t;
 
@@ -367,6 +587,10 @@ int w39_escape_request_switch(const char *sysroot, w39_port_mode_t target_mode,
                               uint64_t max_hb_age_ms, w39_escape_result_t *out_res);
 
 /* Component 2: dijun_pd_jeita_guard APIs */
+static inline bool w39_capacity_is_valid(int read_rc, int raw_cap)
+{
+    return (read_rc == W39_OK) && (raw_cap >= 0) && (raw_cap <= 100);
+}
 int w39_guard_init(w39_guard_ctx_t *ctx, const w39_guard_config_t *cfg);
 void w39_guard_destroy(w39_guard_ctx_t *ctx);
 int w39_guard_step(w39_guard_ctx_t *ctx, int64_t override_uptime_ms, uint64_t now_mono_ms,
@@ -377,6 +601,10 @@ int w39_guard_shutdown(w39_guard_ctx_t *ctx, w39_guard_snapshot_t *out_snap);
 int w39_guard_compute_poll_interval_ms(const w39_guard_ctx_t *ctx,
                                        const w39_guard_snapshot_t *snap,
                                        int base_interval_ms);
+/* R4P10-W1 netlink uevent ingestion for Type-C LPD, connector anti-burn & wireless revchg */
+bool w39_guard_ingest_uevent(w39_guard_ctx_t *ctx, const char *buf, size_t len,
+                             uint64_t now_mono_ms);
+const char *w39_typec_safety_reason_name(bool lpd_active, bool antiburn_active);
 
 /* Component 2b: pd_jeita.v1 single-writer AF_UNIX control plane (SO_PEERCRED gated) */
 bool w39_pd_jeita_path_is_safe(const char *path);
@@ -396,6 +624,11 @@ int w39_pd_jeita_ipc_accept_pending(w39_guard_ctx_t *ctx, int listen_fd,
                                     int max_clients);
 #ifdef DIJUN_HOST_TEST
 void w39_guard_set_test_peer_uid(w39_guard_ctx_t *ctx, bool enable, uint32_t uid);
+void w39_guard_set_test_accept4_err(int err_num);
+uint64_t w39_guard_get_test_accept4_calls(void);
+void w39_guard_reset_test_accept4_calls(void);
+uint64_t w39_guard_get_test_is_pd_reads(void);
+void w39_guard_reset_test_is_pd_reads(void);
 #endif
 
 #ifdef __cplusplus

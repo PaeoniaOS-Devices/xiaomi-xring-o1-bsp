@@ -1955,7 +1955,7 @@ void test_t5_vi530x_evdev_passive_reader(const std::string &work_dir)
 void test_t6_camera_profiles_contract()
 {
     const char *cands[] = {
-        "src/uniohos-bsp/bsp/camera-daemon/configs/CameraProfiles.json",
+        "src/paeoniaos-bsp/bsp/camera-daemon/configs/CameraProfiles.json",
         "bsp/camera-daemon/configs/CameraProfiles.json",
         "configs/CameraProfiles.json",
     };

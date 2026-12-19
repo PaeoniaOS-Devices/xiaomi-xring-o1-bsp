@@ -1178,7 +1178,11 @@ Cs40l26EvdevEngine::Cs40l26EvdevEngine() noexcept
       profile_mtime_nsec_(0),
       overlay_file_present_(false),
       overlay_mtime_sec_(0),
-      overlay_mtime_nsec_(0)
+      overlay_mtime_nsec_(0),
+      rtp_mu_(PTHREAD_MUTEX_INITIALIZER),
+      rtp_lib_(),
+      rtp_loaded_(false),
+      rtp_last_try_ns_(0ULL)
 {
     pthread_condattr_t attr;
     if (::pthread_condattr_init(&attr) == 0) {
@@ -1193,6 +1197,7 @@ Cs40l26EvdevEngine::Cs40l26EvdevEngine() noexcept
 Cs40l26EvdevEngine::~Cs40l26EvdevEngine() noexcept
 {
     Shutdown();
+    ::pthread_mutex_destroy(&rtp_mu_);
     ::pthread_cond_destroy(&cv_);
     ::pthread_mutex_destroy(&mu_);
 }
@@ -1689,6 +1694,155 @@ void Cs40l26EvdevEngine::SetControlOverlayPathForTest(const char *overlay_path) 
 }
 #endif
 
+#ifdef DIJUN_HOST_TEST
+static char g_rtp_dir_override[256] = {0};
+
+void Cs40l26EvdevEngine::SetRtpDirPathForTest(const char *rtp_dir) noexcept
+{
+    ::pthread_mutex_lock(&g_prof_path_mu);
+    if (rtp_dir != nullptr && rtp_dir[0] != '\0') {
+        ::snprintf(g_rtp_dir_override, sizeof(g_rtp_dir_override), "%s", rtp_dir);
+    } else {
+        g_rtp_dir_override[0] = '\0';
+    }
+    ::pthread_mutex_unlock(&g_prof_path_mu);
+}
+#endif
+
+void Cs40l26EvdevEngine::EnsureRtpLibraryLoaded() const noexcept
+{
+    ::pthread_mutex_lock(&rtp_mu_);
+    char custom_dir[256] = {0};
+#ifdef DIJUN_HOST_TEST
+    ::pthread_mutex_lock(&g_prof_path_mu);
+    if (g_rtp_dir_override[0] != '\0') {
+        ::snprintf(custom_dir, sizeof(custom_dir), "%s", g_rtp_dir_override);
+    }
+    ::pthread_mutex_unlock(&g_prof_path_mu);
+#endif
+    if (custom_dir[0] != '\0') {
+        if (!rtp_loaded_ || ::strcmp(rtp_lib_.LoadedDir(), custom_dir) != 0) {
+            (void)rtp_lib_.LoadFromDirectory(custom_dir);
+            rtp_loaded_ = (rtp_lib_.NonEmptyCount() > 0U);
+        }
+        ::pthread_mutex_unlock(&rtp_mu_);
+        return;
+    }
+
+    if (!rtp_loaded_) {
+        static constexpr uint64_t kRtpRetryBackoffNs = 2000000000ULL;
+        uint64_t now_ns = NowMonotonicNs();
+        if (rtp_last_try_ns_ != 0ULL && now_ns >= rtp_last_try_ns_ &&
+            (now_ns - rtp_last_try_ns_) < kRtpRetryBackoffNs) {
+            ::pthread_mutex_unlock(&rtp_mu_);
+            return;
+        }
+        rtp_last_try_ns_ = now_ns;
+        static const char *kDefaultRtpDirs[] = {
+            "/vendor/firmware/haptics_rtp",
+            "/odm/firmware",
+            "/vendor/firmware",
+            "/vendor/etc/haptics/rtp",
+        };
+        for (const char *dir : kDefaultRtpDirs) {
+            if (rtp_lib_.LoadFromDirectory(dir) > 0U && rtp_lib_.NonEmptyCount() > 0U) {
+                rtp_loaded_ = true;
+                break;
+            }
+        }
+    }
+    ::pthread_mutex_unlock(&rtp_mu_);
+}
+
+size_t Cs40l26EvdevEngine::GetLoadedRtpCount() const noexcept
+{
+    EnsureRtpLibraryLoaded();
+    ::pthread_mutex_lock(&rtp_mu_);
+    size_t n = rtp_lib_.NonEmptyCount();
+    ::pthread_mutex_unlock(&rtp_mu_);
+    return n;
+}
+
+int32_t Cs40l26EvdevEngine::PlayRtpEffectByIdLocked(int32_t rtp_id, uint8_t eff_gain_pct,
+                                                    HdfVibratorModeVdi mode) noexcept
+{
+    EnsureRtpLibraryLoaded();
+    auto *pcm_buf = static_cast<int8_t *>(::malloc(RtpLibrary::kMaxPcmReadBytes));
+    if (pcm_buf == nullptr) {
+        return HDF_FAILURE;
+    }
+    size_t pcm_len = 0U;
+    uint32_t sr_hz = RtpLibrary::kDefaultSampleRateHz;
+    bool read_ok = false;
+
+    ::pthread_mutex_lock(&rtp_mu_);
+    read_ok = rtp_lib_.ReadPcmBounded(rtp_id, pcm_buf, RtpLibrary::kMaxPcmReadBytes, pcm_len, sr_hz);
+    ::pthread_mutex_unlock(&rtp_mu_);
+    if (!read_ok || pcm_len == 0U) {
+        ::free(pcm_buf);
+        return HDF_ERR_NOT_SUPPORT;
+    }
+
+    if (!cal_synced_) {
+        MaybeSyncCalibrationLocked();
+    }
+    uint16_t cal_f0_q = EffectiveCalibratedF0Q10_2Locked();
+    uint8_t brk_qms = profile_.lab_brake_qms;
+    if (brk_qms < kSafePwleMinBrakeQms) brk_qms = kSafePwleMinBrakeQms;
+    if (brk_qms > kSafePwleMaxBrakeQms) brk_qms = kSafePwleMaxBrakeQms;
+
+    int16_t s16_buf[96] = {0};
+    uint32_t s16_len = 0U;
+    uint32_t total_ms = 0U;
+    uint8_t g = (eff_gain_pct == 0U) ? 100U : (eff_gain_pct > 100U ? 100U : eff_gain_pct);
+    bool enc_ok = RtpLibrary::EncodeRtpPcmToSafePwle(pcm_buf, pcm_len, sr_hz, g, cal_f0_q,
+                                                     kSafePwlePeakMaxPct, RtpLibrary::kMaxDurationMs,
+                                                     brk_qms, s16_buf, 96U, s16_len, total_ms);
+    ::free(pcm_buf);
+    if (!enc_ok) {
+        return HDF_ERR_INVALID_PARAM;
+    }
+
+    CancelSequenceLocked();
+    has_active_session_ = false;
+    active_session_id_ = 0U;
+
+    struct ff_effect eff {};
+    eff.type = FF_PERIODIC;
+    eff.id = -1;
+    eff.direction = 0x0000U;
+    eff.replay.length = static_cast<uint16_t>(total_ms > kMaxDurationMs ? kMaxDurationMs : total_ms);
+    eff.replay.delay = 0U;
+    eff.u.periodic.waveform = FF_CUSTOM;
+    eff.u.periodic.magnitude = static_cast<int16_t>(MapVmaxPctToQ15(kSafePwlePeakMaxPct));
+    eff.u.periodic.custom_len = s16_len;
+    eff.u.periodic.custom_data = s16_buf;
+
+    // eff_gain_pct (g) ALREADY includes user_scale * master_gain_pct * scene_scale and was
+    // applied inside EncodeRtpPcmToSafePwle(); do NOT re-multiply master_gain_pct via FF_GAIN.
+    uint8_t ff_gain = (profile_.style == STYLE_PEBBLE_NIGHT) ? 75U : 100U;
+    int32_t rc = UploadAndTriggerLocked(eff, ff_gain, total_ms, mode);
+    if (rc != HDF_SUCCESS) {
+        // Safe Bank-0 RAM fallback on OWT -ENOSPC or leds-only sysfs fallback
+        int8_t fb_idx = (profile_.style == STYLE_PEBBLE_NIGHT) ? RemapRamForGentleStyle(5) : 5;
+        uint8_t fb_gain = ScaleGainPct(g, ff_gain);
+        int16_t fb_pkt[2] = {0, fb_idx};
+        uint32_t fb_dur = kCs40l26RamWaves[static_cast<size_t>(fb_idx)].duration_ms;
+        struct ff_effect fb {};
+        fb.type = FF_PERIODIC;
+        fb.id = -1;
+        fb.direction = 0x0000U;
+        fb.replay.length = static_cast<uint16_t>(fb_dur < 8U ? 8U : fb_dur);
+        fb.replay.delay = 0U;
+        fb.u.periodic.waveform = FF_CUSTOM;
+        fb.u.periodic.magnitude = static_cast<int16_t>(MapVmaxPctToQ15(ComputeEffectiveVmaxPct(0, fb_idx, fb_gain)));
+        fb.u.periodic.custom_len = 2U;
+        fb.u.periodic.custom_data = fb_pkt;
+        rc = UploadAndTriggerLocked(fb, fb_gain, fb_dur, mode);
+    }
+    return rc;
+}
+
 bool Cs40l26EvdevEngine::ReadBacklightZero() noexcept
 {
     char bri_path[256] = {0};
@@ -1728,7 +1882,7 @@ bool Cs40l26EvdevEngine::ReadBacklightZero() noexcept
     return v == 0L;
 }
 
-void Cs40l26EvdevEngine::ReloadProfileIfChangedLocked(bool force) noexcept
+void Cs40l26EvdevEngine::ReloadProfileIfChangedLocked(bool force) const noexcept
 {
     char prof_path[256] = {0};
     char overlay_path[256] = {0};
@@ -3179,6 +3333,50 @@ int32_t Cs40l26EvdevEngine::StartEffect(const std::string &effect_type, uint16_t
 
     ScheduledStep steps[kMaxPendingSteps] = {};
     size_t step_cnt = 0U;
+
+    // Wave H1-B: Direct CS40L26 stock odm:/firmware/*_RTP.bin high-definition waveform bridge
+    int32_t rtp_id = -1;
+    if (RtpLibrary::ResolveEffectId(effect_type.c_str(), rtp_id)) {
+        uint8_t rtp_gain = ScaleGainPct(ScaleGainPct(100U, user_scale),
+                                        ScaleGainPct(prof.master_gain_pct, scene_scale));
+        int32_t rtp_rc = PlayRtpEffectByIdLocked(rtp_id, rtp_gain, HDF_VIBRATOR_MODE_PRESET);
+        int16_t eid = active_effect_id_;
+        ::pthread_mutex_unlock(&mu_);
+        VibLog(VibLogLevel::INFO,
+               "StartEffect(RTP) name=%s rtp_id=%d gain=%u id=%d rc=%d",
+               effect_type.c_str(), rtp_id, rtp_gain, static_cast<int>(eid), rtp_rc);
+        return rtp_rc;
+    }
+
+    // Wave H1-B: Seamless stock RTP routing for curated HarmonyOS flagship cues when mounted
+    // (preserves pwle_enable=0 / STYLE_STOCK_XIAOMI_RAM Bank-0 RAM mode, Hald8Color Shutter override,
+    // crisp keyboard PWLE, and preset fallback).
+    int32_t scene_rtp_id = -1;
+    bool allow_scene_rtp = prof.pwle_enable && (prof.style != STYLE_STOCK_XIAOMI_RAM) &&
+                           !(prof.style == STYLE_HALD8_COLOR_SHUTTER && (scene == SCENE_SHUTTER || scene == SCENE_DIAL));
+    if (allow_scene_rtp &&
+        RtpLibrary::ResolveOhosSceneId(effect_type.c_str(), scene_rtp_id)) {
+        EnsureRtpLibraryLoaded();
+        bool has_scene_rtp = false;
+        ::pthread_mutex_lock(&rtp_mu_);
+        const RtpCatalogEntry *ent = rtp_lib_.FindById(scene_rtp_id);
+        has_scene_rtp = (ent != nullptr && !ent->is_placeholder);
+        ::pthread_mutex_unlock(&rtp_mu_);
+        if (has_scene_rtp) {
+            uint8_t rtp_gain = ScaleGainPct(ScaleGainPct(100U, user_scale),
+                                            ScaleGainPct(prof.master_gain_pct, scene_scale));
+            int32_t rtp_rc = PlayRtpEffectByIdLocked(scene_rtp_id, rtp_gain, HDF_VIBRATOR_MODE_PRESET);
+            if (rtp_rc == HDF_SUCCESS) {
+                int16_t eid = active_effect_id_;
+                ::pthread_mutex_unlock(&mu_);
+                VibLog(VibLogLevel::INFO,
+                       "StartEffect(OHOS->RTP) name=%s rtp_id=%d gain=%u id=%d rc=%d",
+                       effect_type.c_str(), scene_rtp_id, rtp_gain, static_cast<int>(eid), rtp_rc);
+                return rtp_rc;
+            }
+        }
+    }
+
     const bool is_ring_or_alarm = (effect_type.compare(0U, 16U, "haptic.ringtone.") == 0 ||
                                    effect_type.compare(0U, 13U, "haptic.alarm.") == 0);
 
@@ -3331,6 +3529,45 @@ int32_t Cs40l26EvdevEngine::StartEffect(const std::string &effect_type, uint16_t
 int32_t Cs40l26EvdevEngine::GetEffectInfo(const std::string &effect_type,
                                           HdfEffectInfoVdi &out_info) const noexcept
 {
+    int32_t rtp_id = -1;
+    if (RtpLibrary::ResolveEffectId(effect_type.c_str(), rtp_id)) {
+        EnsureRtpLibraryLoaded();
+        ::pthread_mutex_lock(&rtp_mu_);
+        const RtpCatalogEntry *ent = rtp_lib_.FindById(rtp_id);
+        if (ent != nullptr && !ent->is_placeholder) {
+            out_info.duration = static_cast<int32_t>(ent->duration_ms);
+            out_info.isSupportEffect = true;
+            ::pthread_mutex_unlock(&rtp_mu_);
+            return HDF_SUCCESS;
+        }
+        ::pthread_mutex_unlock(&rtp_mu_);
+        out_info.duration = 0;
+        out_info.isSupportEffect = false;
+        return HDF_SUCCESS;
+    }
+    int32_t scene_rtp_id = -1;
+    if (RtpLibrary::ResolveOhosSceneId(effect_type.c_str(), scene_rtp_id)) {
+        HapticsSceneKind scene = ClassifyEffectScene(effect_type);
+        ::pthread_mutex_lock(&mu_);
+        ReloadProfileIfChangedLocked(false);
+        HapticsStyleTrack active_style = profile_.style;
+        bool active_pwle_enable = profile_.pwle_enable;
+        ::pthread_mutex_unlock(&mu_);
+        bool allow_scene_rtp = active_pwle_enable && (active_style != STYLE_STOCK_XIAOMI_RAM) &&
+                               !(active_style == STYLE_HALD8_COLOR_SHUTTER && (scene == SCENE_SHUTTER || scene == SCENE_DIAL));
+        if (allow_scene_rtp) {
+            EnsureRtpLibraryLoaded();
+            ::pthread_mutex_lock(&rtp_mu_);
+            const RtpCatalogEntry *ent = rtp_lib_.FindById(scene_rtp_id);
+            if (ent != nullptr && !ent->is_placeholder) {
+                out_info.duration = static_cast<int32_t>(ent->duration_ms);
+                out_info.isSupportEffect = true;
+                ::pthread_mutex_unlock(&rtp_mu_);
+                return HDF_SUCCESS;
+            }
+            ::pthread_mutex_unlock(&rtp_mu_);
+        }
+    }
     const PresetEffectDef *preset = FindPresetExact(effect_type.c_str());
     if (preset != nullptr) {
         out_info.duration = preset->duration_ms;

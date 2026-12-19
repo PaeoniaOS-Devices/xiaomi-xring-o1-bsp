@@ -109,6 +109,26 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
     }
 
     int first_perm_err = 0;
+    const int restricted_init_sh = dij_is_restricted_init_sh_domain(data_root);
+    static const char *const k_service_dirs[] = {
+        "/service/el1/public/database/settingsdata/rdb",
+        "/service/el1/public/database/com.ohos.settingsdata/rdb",
+    };
+    if (restricted_init_sh) {
+        /* M4-P0-7: Under Day-0 Enforcing=1, u:r:dijun_init_sh:s0 is legally allowed
+         * on data_service_el1_file but denied on appdat (/app/el1/.../settingsdata).
+         * Probe only legal service paths to avoid fruitless appdat/dac_read_search AVCs. */
+        for (size_t i = 0U; i < sizeof(k_service_dirs) / sizeof(k_service_dirs[0]); ++i) {
+            int trc = dij_oobe_try_sdb_rel(data_root, k_service_dirs[i], "settingsdata.db", out, sym_cnt);
+            if (trc > 0) {
+                return 1;
+            }
+            if (dij_is_perm_err(trc) && first_perm_err == 0) {
+                first_perm_err = trc;
+            }
+        }
+        return first_perm_err;
+    }
     static const char *const k_fixed_dirs[] = {
         "/app/el1/0/database/com.ohos.settingsdata/entry/rdb",
         "/app/el1/0/database/com.ohos.settingsdata/rdb",
@@ -193,6 +213,7 @@ static inline int dij_oobe_find_settingsdata_db(const char *data_root, const cha
 struct dij_oobe_done_ctx {
     int dp_ok;
     int usc_ok;
+    int ota_ok;
 };
 
 static inline int dij_oobe_done_sql_cb(const struct dij_sql_vtable *vt, dij_sqlite3 *db, void *arg)
@@ -200,6 +221,7 @@ static inline int dij_oobe_done_sql_cb(const struct dij_sql_vtable *vt, dij_sqli
     struct dij_oobe_done_ctx *ctx = (struct dij_oobe_done_ctx *)arg;
     ctx->dp_ok = 0;
     ctx->usc_ok = 0;
+    ctx->ota_ok = 0;
     char val[64];
     int has_row = 0;
 
@@ -207,6 +229,9 @@ static inline int dij_oobe_done_sql_cb(const struct dij_sql_vtable *vt, dij_sqli
         "SELECT COALESCE(VALUE,'') FROM SETTINGSDATA WHERE KEYWORD='device_provisioned' LIMIT 1;",
         "SELECT COALESCE(VALUE,'') FROM SETTINGSDATA WHERE KEY='device_provisioned' LIMIT 1;",
         "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_100 WHERE KEYWORD='device_provisioned' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_100 WHERE KEY='device_provisioned' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='device_provisioned' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_SECURE_100 WHERE KEY='device_provisioned' LIMIT 1;",
     };
     for (size_t i = 0U; i < sizeof(k_dp_sqls) / sizeof(k_dp_sqls[0]); ++i) {
         if (dij_sql_query_scalar_text(vt, db, k_dp_sqls[i], val, sizeof(val), &has_row) == 0 &&
@@ -222,11 +247,34 @@ static inline int dij_oobe_done_sql_cb(const struct dij_sql_vtable *vt, dij_sqli
     static const char *const k_usc_sqls[] = {
         "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='user_setup_complete' LIMIT 1;",
         "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_SECURE_100 WHERE KEY='user_setup_complete' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_100 WHERE KEYWORD='user_setup_complete' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_100 WHERE KEY='user_setup_complete' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM SETTINGSDATA WHERE KEYWORD='user_setup_complete' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM SETTINGSDATA WHERE KEY='user_setup_complete' LIMIT 1;",
     };
     for (size_t i = 0U; i < sizeof(k_usc_sqls) / sizeof(k_usc_sqls[0]); ++i) {
         if (dij_sql_query_scalar_text(vt, db, k_usc_sqls[i], val, sizeof(val), &has_row) == 0 &&
             has_row && strcmp(val, "1") == 0) {
             ctx->usc_ok = 1;
+            break;
+        }
+    }
+    if (ctx->usc_ok) {
+        return 0;
+    }
+
+    static const char *const k_ota_sqls[] = {
+        "SELECT COALESCE(VALUE,'') FROM SETTINGSDATA WHERE KEYWORD='is_ota_finished' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM SETTINGSDATA WHERE KEY='is_ota_finished' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_100 WHERE KEYWORD='is_ota_finished' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_100 WHERE KEY='is_ota_finished' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='is_ota_finished' LIMIT 1;",
+        "SELECT COALESCE(VALUE,'') FROM USER_SETTINGSDATA_SECURE_100 WHERE KEY='is_ota_finished' LIMIT 1;",
+    };
+    for (size_t i = 0U; i < sizeof(k_ota_sqls) / sizeof(k_ota_sqls[0]); ++i) {
+        if (dij_sql_query_scalar_text(vt, db, k_ota_sqls[i], val, sizeof(val), &has_row) == 0 &&
+            has_row && strcmp(val, "1") == 0) {
+            ctx->ota_ok = 1;
             break;
         }
     }
@@ -249,7 +297,7 @@ static inline int dij_oobe_check_done_in_sdb(const struct dij_sql_vtable *vt,
     if (rc < 0) {
         return rc;
     }
-    return (ctx.dp_ok && ctx.usc_ok) ? 1 : 0;
+    return (ctx.dp_ok && (ctx.usc_ok || ctx.ota_ok)) ? 1 : 0;
 }
 
 static inline int dij_xml_has_dp_one(const char *xml, size_t len)
@@ -714,6 +762,11 @@ static inline int dij_oobe_sync_all_sceneboard_prefs(const char *data_root, int 
                                               int *synced_cnt, int *unchanged_cnt, int *sym_cnt)
 {
     int first_perm_err = 0;
+    if (dij_is_restricted_init_sh_domain(data_root)) {
+        /* M4-P0-7: sceneboard_hap_data_file is neverallow-protected from dijun_init_sh;
+         * skip direct XML writes under live dijun_init_sh domain on Day-0 Enforcing=1. */
+        return 0;
+    }
     static const char *const k_slots[] = { "0", "100" };
     for (size_t s = 0U; s < sizeof(k_slots) / sizeof(k_slots[0]); ++s) {
         char base_rel[160];

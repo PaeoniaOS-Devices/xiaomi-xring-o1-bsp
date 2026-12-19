@@ -1552,13 +1552,15 @@ int main(int argc, char **argv)
         int sc1 = AcceptWait(sc_lfd, 2500);
         CHECK(sc1 >= 0, "T8 bridge connected to mock sidecar #1");
         bool got_replay1 = false;
-        if (sc1 >= 0 && RecvWire(sc1, &hdr, &body, 1500) == 0 &&
-            hdr.msg_type == DIJUN_GNSS_CMD_SET_AGNSS_SERVER &&
-            body.size() == sizeof(DijunGnssWireAgnssServer)) {
-            DijunGnssWireAgnssServer rs;
-            std::memcpy(&rs, body.data(), sizeof(rs));
-            got_replay1 = (rs.agnss_type == 1u && rs.port == 7275 &&
-                           std::strcmp(rs.host, "supl.bd-caict.com") == 0);
+        for (int tries = 0; sc1 >= 0 && tries < 6 && !got_replay1; ++tries) {
+            if (RecvWire(sc1, &hdr, &body, 1500) != 0) break;
+            if (hdr.msg_type == DIJUN_GNSS_CMD_SET_AGNSS_SERVER &&
+                body.size() == sizeof(DijunGnssWireAgnssServer)) {
+                DijunGnssWireAgnssServer rs;
+                std::memcpy(&rs, body.data(), sizeof(rs));
+                got_replay1 = (rs.agnss_type == 1u && rs.port == 7275 &&
+                               std::strcmp(rs.host, "supl.bd-caict.com") == 0);
+            }
         }
         CHECK(got_replay1, "T8 Sidecar #1 received auto-replayed supl.bd-caict.com:7275");
 
@@ -1567,13 +1569,15 @@ int main(int argc, char **argv)
         int sc2 = AcceptWait(sc_lfd, 2500);
         CHECK(sc2 >= 0, "T8 bridge reconnected to mock sidecar #2");
         bool got_replay2 = false;
-        if (sc2 >= 0 && RecvWire(sc2, &hdr, &body, 1500) == 0 &&
-            hdr.msg_type == DIJUN_GNSS_CMD_SET_AGNSS_SERVER &&
-            body.size() == sizeof(DijunGnssWireAgnssServer)) {
-            DijunGnssWireAgnssServer rs;
-            std::memcpy(&rs, body.data(), sizeof(rs));
-            got_replay2 = (rs.agnss_type == 1u && rs.port == 7275 &&
-                           std::strcmp(rs.host, "supl.bd-caict.com") == 0);
+        for (int tries = 0; sc2 >= 0 && tries < 6 && !got_replay2; ++tries) {
+            if (RecvWire(sc2, &hdr, &body, 1500) != 0) break;
+            if (hdr.msg_type == DIJUN_GNSS_CMD_SET_AGNSS_SERVER &&
+                body.size() == sizeof(DijunGnssWireAgnssServer)) {
+                DijunGnssWireAgnssServer rs;
+                std::memcpy(&rs, body.data(), sizeof(rs));
+                got_replay2 = (rs.agnss_type == 1u && rs.port == 7275 &&
+                               std::strcmp(rs.host, "supl.bd-caict.com") == 0);
+            }
         }
         CHECK(got_replay2, "T8 Sidecar #2 received auto-replayed supl.bd-caict.com:7275 after drop");
 
@@ -1590,12 +1594,14 @@ int main(int argc, char **argv)
         std::memcpy(&ack, body.data(), sizeof(ack));
         CHECK(ack.status == 0 && ack.injected_count >= 1u, "T8 online SET_AGNSS_SERVER ACK status=0");
         bool got_qxwz = false;
-        if (sc2 >= 0 && RecvWire(sc2, &hdr, &body, 1000) == 0 &&
-            hdr.msg_type == DIJUN_GNSS_CMD_SET_AGNSS_SERVER &&
-            body.size() == sizeof(DijunGnssWireAgnssServer)) {
-            DijunGnssWireAgnssServer rs;
-            std::memcpy(&rs, body.data(), sizeof(rs));
-            got_qxwz = (std::strcmp(rs.host, "supl.qxwz.com") == 0 && rs.port == 7275);
+        for (int tries = 0; sc2 >= 0 && tries < 6 && !got_qxwz; ++tries) {
+            if (RecvWire(sc2, &hdr, &body, 1000) != 0) break;
+            if (hdr.msg_type == DIJUN_GNSS_CMD_SET_AGNSS_SERVER &&
+                body.size() == sizeof(DijunGnssWireAgnssServer)) {
+                DijunGnssWireAgnssServer rs;
+                std::memcpy(&rs, body.data(), sizeof(rs));
+                got_qxwz = (std::strcmp(rs.host, "supl.qxwz.com") == 0 && rs.port == 7275);
+            }
         }
         CHECK(got_qxwz, "T8 Sidecar received live updated supl.qxwz.com:7275");
 
@@ -1825,7 +1831,7 @@ int main(int argc, char **argv)
         ::dlclose(adl);
 
         std::string alog_txt = ReadText(alog);
-        CHECK(alog_txt.find("vdi-build=mod07-w1-gnss-adapter-20261205") != std::string::npos &&
+        CHECK(alog_txt.find("vdi-build=fix-r3p1-h1-adapter-20261207") != std::string::npos &&
                   alog_txt.find("cmd-sent op=SET_AGNSS_SERVER") != std::string::npos &&
                   alog_txt.find("fix-dropped reason=invalid_coord") != std::string::npos &&
                   alog_txt.find("fix-delivered") != std::string::npos,

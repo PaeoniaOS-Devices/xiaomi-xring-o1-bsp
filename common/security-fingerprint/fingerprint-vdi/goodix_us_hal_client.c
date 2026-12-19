@@ -118,6 +118,7 @@ struct binder_ndk_syms {
     bool (*associateClass)(AIBinder *binder, const AIBinder_Class *clazz);
     void (*markVintfStability)(AIBinder *binder);
     AIBinder *(*AIBinder_new)(const AIBinder_Class *clazz, void *args);
+    void (*incStrong)(AIBinder *binder);
     void (*decStrong)(AIBinder *binder);
     binder_status_t (*prepareTransaction)(AIBinder *binder, AParcel **in);
     binder_status_t (*transact)(AIBinder *binder, transaction_code_t code,
@@ -165,8 +166,12 @@ struct dijun_goodix_hal {
     bool            ta_challenge_valid;
     uint64_t        ta_challenge;
     uint64_t        active_ta_challenge;
+    uint64_t        enroll_completed_chal;
+    uint64_t        last_revoked_ta_challenge;
     dijun_goodix_hal_evt_cb cb;
     void *cb_ctx;
+    dijun_goodix_hal_diag_cb diag_cb;
+    void *diag_ctx;
     char store_dir[192];
     uint32_t ready_mask;
     uint32_t active_uid;
@@ -192,6 +197,9 @@ struct dijun_goodix_hal {
     AIBinder *session_binder;
     AIBinder *cancel_binder;
     bool     active_biometric_op;
+    bool     fod_press_armed;
+    bool     aidl_ptr_down_sent;
+    int      last_fod_press_rc;
     bool     screen_is_on;
     uint64_t op_launch_seq;
     uint64_t cancel_req_seq;
@@ -205,15 +213,130 @@ struct dijun_goodix_hal {
     struct gf_fp_device_raw *hmi_dev;
     char probe_diag[224];
     char last_enroll_diag[224];
+    char last_auth_diag[224];
+    char last_ptr_diag[192];
 
     /* In-flight callback drain guard against concurrent dijun_goodix_hal_close() on reprobe */
     uint32_t cb_inflight;
     bool     closing;
+    bool     deferred_free;
+    bool     binder_wedged;
 };
+
+static uint64_t hal_mono_ms_now(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void hal_emit_diag(struct dijun_goodix_hal *h, const char *fmt, ...)
+{
+    if (!h || !fmt) {
+        return;
+    }
+    pthread_mutex_lock(&h->mu);
+    dijun_goodix_hal_diag_cb cb = h->diag_cb;
+    void *ctx = h->diag_ctx;
+    pthread_mutex_unlock(&h->mu);
+    if (!cb) {
+        return;
+    }
+    char buf[288];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        buf[sizeof(buf) - 1u] = '\0';
+        cb(ctx, buf);
+    }
+}
+
+void dijun_goodix_hal_set_diag_cb(struct dijun_goodix_hal *h,
+                                  dijun_goodix_hal_diag_cb cb,
+                                  void *ctx)
+{
+    if (!h) {
+        return;
+    }
+    pthread_mutex_lock(&h->mu);
+    h->diag_cb  = cb;
+    h->diag_ctx = ctx;
+    pthread_mutex_unlock(&h->mu);
+}
 
 static pthread_mutex_t g_hmi_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_hmi_cb_drain_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t  g_hmi_cb_drain_cv_once = PTHREAD_ONCE_INIT;
+static clockid_t       g_hmi_cb_drain_clk = CLOCK_REALTIME;
 static struct dijun_goodix_hal *g_hmi_owner = NULL;
+
+static void init_hmi_cb_drain_cv(void)
+{
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&g_hmi_cb_drain_cv, &attr) == 0) {
+            g_hmi_cb_drain_clk = CLOCK_MONOTONIC;
+        }
+        pthread_condattr_destroy(&attr);
+    }
+}
+
+static void finalize_hal_release(struct dijun_goodix_hal *h,
+                                 bool skip_binder_tx,
+                                 bool skip_hmi_unload);
+
+uint32_t dijun_goodix_normalize_aidl_fid(int32_t raw_id)
+{
+    /* Android AIDL V4 enrollmentId is signed int32_t while Goodix/MiTEE TA generates full
+     * 32-bit random template IDs (bit 31 set ~50% of the time). Only 0 is invalid/sentinel. */
+    return raw_id != 0 ? (uint32_t)raw_id : 0u;
+}
+
+static uint32_t resolve_close_drain_ms(void)
+{
+    uint32_t cap = 2000u;
+    const char *env = getenv("DIJUN_FP_CLOSE_DRAIN_MS");
+    if (env && env[0] != '\0') {
+        char *endp = NULL;
+        errno = 0;
+        unsigned long v = strtoul(env, &endp, 10);
+        if (errno != ERANGE && endp != env && *endp == '\0' && v >= 10UL && v <= 15000UL) {
+            cap = (uint32_t)v;
+        }
+    }
+    return cap;
+}
+
+static void release_cb_inflight(struct dijun_goodix_hal *h, bool from_hmi_cb)
+{
+    bool do_deferred = false;
+    pthread_once(&g_hmi_cb_drain_cv_once, init_hmi_cb_drain_cv);
+    pthread_mutex_lock(&g_hmi_cb_mu);
+    if (h->cb_inflight > 0u) {
+        h->cb_inflight--;
+    }
+    if (h->cb_inflight == 0u && h->closing) {
+        if (h->deferred_free) {
+            h->deferred_free = false;
+            do_deferred = true;
+        } else {
+            pthread_cond_broadcast(&g_hmi_cb_drain_cv);
+        }
+    }
+    pthread_mutex_unlock(&g_hmi_cb_mu);
+    if (do_deferred) {
+        finalize_hal_release(h, true, from_hmi_cb);
+    }
+}
+/* Serialize all /dev/xiaomi-touch ioctl writes in-process because xiaomi_touch_dijun.ko::xiaomi_touch_mode
+ * skips mutex_lock on cmd=7 mode=0x20 and copies data_buf into an unlocked static buffer (.bss+0x7684). */
+static pthread_mutex_t g_xm_touch_mu = PTHREAD_MUTEX_INITIALIZER;
 
 struct binder_global_cache {
     bool ready;
@@ -275,13 +398,50 @@ void dijun_goodix_hal_set_test_binder_ndk(const struct dijun_binder_ndk_test_ops
         g_test_binder_syms.readStrongBinder              = ops->readStrongBinder;
         g_test_binder_syms.getDataPosition               = ops->getDataPosition;
         g_test_binder_syms.setDataPosition               = ops->setDataPosition;
+        g_test_binder_syms.isAlive                       = ops->isAlive;
         g_has_test_binder_ndk = true;
     } else {
         g_has_test_binder_ndk = false;
     }
     pthread_mutex_unlock(&g_binder_cache_mu);
 }
+
+void dijun_goodix_hal_set_test_binder_inc_strong(void (*inc_fn)(struct AIBinder *binder))
+{
+    pthread_mutex_lock(&g_binder_cache_mu);
+    g_test_binder_syms.incStrong = inc_fn;
+    if (g_binder_cache.ready) {
+        g_binder_cache.syms.incStrong = inc_fn;
+    }
+    pthread_mutex_unlock(&g_binder_cache_mu);
+}
 #endif
+
+static inline uint32_t hal_load_ready_mask(const struct dijun_goodix_hal *h)
+{
+    return h ? __atomic_load_n(&h->ready_mask, __ATOMIC_ACQUIRE) : DIJUN_FP_HW_READY_NONE;
+}
+
+static inline AIBinder *hal_acquire_binder_locked(const struct dijun_goodix_hal *h, AIBinder *b)
+{
+    if (!h || !b) {
+        return NULL;
+    }
+    if (h->bsyms.incStrong && h->bsyms.decStrong) {
+        h->bsyms.incStrong(b);
+    }
+    return b;
+}
+
+static inline void hal_release_binder(const struct dijun_goodix_hal *h, AIBinder *b)
+{
+    if (!h || !b) {
+        return;
+    }
+    if (h->bsyms.incStrong && h->bsyms.decStrong) {
+        h->bsyms.decStrong(b);
+    }
+}
 
 static int32_t read_pid_file_checked(const char *pid_path)
 {
@@ -581,14 +741,7 @@ static void hmi_static_notify_cb(const void *raw_msg)
         cb(cb_ctx, &ev);
     }
 
-    pthread_mutex_lock(&g_hmi_cb_mu);
-    if (h->cb_inflight > 0u) {
-        h->cb_inflight--;
-    }
-    if (h->cb_inflight == 0u && h->closing) {
-        pthread_cond_broadcast(&g_hmi_cb_drain_cv);
-    }
-    pthread_mutex_unlock(&g_hmi_cb_mu);
+    release_cb_inflight(h, true);
 }
 
 /* ============================================================================
@@ -644,14 +797,16 @@ static void aidl_cb_on_destroy(void *user_data)
 static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t code,
                                            const AParcel *in, AParcel *out)
 {
-    (void)binder;
     pthread_mutex_lock(&g_hmi_cb_mu);
     struct dijun_goodix_hal *h = g_hmi_owner;
-    dijun_goodix_hal_evt_cb cb = (h && !h->closing) ? h->cb : NULL;
-    void *cb_ctx = (h && !h->closing) ? h->cb_ctx : NULL;
+    /* Reject stale cb_binder transactions from a previous deferred-freed HAL generation. */
+    bool binder_ok = (h != NULL &&
+                      (binder == NULL || (h->cb_binder != NULL && h->cb_binder == binder)));
+    dijun_goodix_hal_evt_cb cb = (binder_ok && !h->closing) ? h->cb : NULL;
+    void *cb_ctx = (binder_ok && !h->closing) ? h->cb_ctx : NULL;
     struct binder_ndk_syms syms;
     bool have_syms = false;
-    if (h && !h->closing && h->binder_dl) {
+    if (binder_ok && !h->closing && h->binder_dl) {
         syms = h->bsyms;
         have_syms = true;
         h->cb_inflight++;
@@ -662,14 +817,7 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         return -1;
     }
     if (!in) {
-        pthread_mutex_lock(&g_hmi_cb_mu);
-        if (h->cb_inflight > 0u) {
-            h->cb_inflight--;
-        }
-        if (h->cb_inflight == 0u && h->closing) {
-            pthread_cond_broadcast(&g_hmi_cb_drain_cv);
-        }
-        pthread_mutex_unlock(&g_hmi_cb_mu);
+        release_cb_inflight(h, false);
         return -1;
     }
 
@@ -700,11 +848,22 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         int64_t chal = 0;
         (void)syms.readInt64(in, &chal);
         if (h) {
+            bool matched = false;
             pthread_mutex_lock(&h->chal_mu);
-            if (h->active_ta_challenge == (uint64_t)chal) {
-                h->active_ta_challenge = 0ULL;
+            if (chal != 0 &&
+                (h->active_ta_challenge == (uint64_t)chal ||
+                 h->last_revoked_ta_challenge == (uint64_t)chal)) {
+                if (h->active_ta_challenge == (uint64_t)chal) {
+                    h->active_ta_challenge = 0ULL;
+                }
+                if (h->last_revoked_ta_challenge == (uint64_t)chal) {
+                    h->last_revoked_ta_challenge = 0ULL;
+                }
+                matched = true;
             }
             pthread_mutex_unlock(&h->chal_mu);
+            hal_emit_diag(h, "revoke_challenge_cb_done matched=%d nonzero=%d",
+                          matched ? 1 : 0, chal != 0 ? 1 : 0);
         }
         break;
     }
@@ -733,11 +892,18 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         int32_t eid = 0, rem = 0;
         if (syms.readInt32(in, &eid) == 0 && syms.readInt32(in, &rem) == 0) {
             ev.type      = DIJUN_GHAL_EVT_ENROLL_PROGRESS;
-            ev.hw_fid    = eid > 0 ? (uint32_t)eid : 0u;
+            ev.hw_fid    = dijun_goodix_normalize_aidl_fid(eid);
             ev.remaining = rem > 0 ? (uint32_t)rem : 0u;
             emit = true;
             if (ev.remaining == 0u) {
                 op_terminal = true;
+                if (h) {
+                    pthread_mutex_lock(&h->chal_mu);
+                    if (h->active_ta_challenge != 0ULL) {
+                        h->enroll_completed_chal = h->active_ta_challenge;
+                    }
+                    pthread_mutex_unlock(&h->chal_mu);
+                }
             }
         }
         break;
@@ -745,25 +911,35 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
     case OS4_FP_CB_TX_AUTH_SUCCEEDED: {
         int32_t eid = 0, has_hat = 0, psize = 0, auth_type = 0, ts_non_null = 0, ts_sz = 0;
         int64_t chal = 0, suid = 0, aid = 0, ts_ms = 0;
-        (void)syms.readInt32(in, &eid);
-        (void)syms.readInt32(in, &has_hat);
+        int32_t rc_eid = syms.readInt32(in, &eid);
+        int32_t rc_has = syms.readInt32(in, &has_hat);
+        if (rc_eid != 0 || rc_has != 0) {
+            hal_emit_diag(h, "auth_succeeded_reject reason=parcel_hdr rc_eid=%d rc_has=%d",
+                          (int)rc_eid, (int)rc_has);
+            ev.type = DIJUN_GHAL_EVT_AUTH_FAILED;
+            emit = true;
+            break;
+        }
         if (has_hat != 0) {
-            (void)syms.readInt32(in, &psize);
-            (void)syms.readInt64(in, &chal);
-            (void)syms.readInt64(in, &suid);
-            (void)syms.readInt64(in, &aid);
-            (void)syms.readInt32(in, &auth_type);
-            (void)syms.readInt32(in, &ts_non_null);
-            if (ts_non_null != 0) {
-                (void)syms.readInt32(in, &ts_sz);
-                (void)syms.readInt64(in, &ts_ms);
+            int32_t rc_p = syms.readInt32(in, &psize);
+            if (rc_p == 0) rc_p = syms.readInt64(in, &chal);
+            if (rc_p == 0) rc_p = syms.readInt64(in, &suid);
+            if (rc_p == 0) rc_p = syms.readInt64(in, &aid);
+            if (rc_p == 0) rc_p = syms.readInt32(in, &auth_type);
+            if (rc_p == 0) rc_p = syms.readInt32(in, &ts_non_null);
+            if (rc_p == 0 && ts_non_null != 0) {
+                rc_p = syms.readInt32(in, &ts_sz);
+                if (rc_p == 0) rc_p = syms.readInt64(in, &ts_ms);
             }
             struct hat_mac_buf mb;
             memset(&mb, 0, sizeof(mb));
-            (void)syms.readByteArray(in, &mb, hat_mac_alloc_cb);
-            if (eid > 0 && mb.len == 32 && bytes_nonzero(mb.bytes, 32u)) {
+            mb.len = -2;
+            int32_t rc_mac = (rc_p == 0) ? syms.readByteArray(in, &mb, hat_mac_alloc_cb) : rc_p;
+            uint32_t norm_eid = dijun_goodix_normalize_aidl_fid(eid);
+            bool mac_ok = (rc_p == 0 && rc_mac == 0 && mb.len == 32 && bytes_nonzero(mb.bytes, 32u));
+            if (norm_eid != 0u && mac_ok) {
                 ev.type    = DIJUN_GHAL_EVT_AUTH_SUCCEEDED;
-                ev.hw_fid  = (uint32_t)eid;
+                ev.hw_fid  = norm_eid;
                 ev.has_hat = true;
                 ev.raw_hat[0] = 0u;
                 memcpy(ev.raw_hat + 1u, &chal, 8u);
@@ -774,10 +950,29 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
                 memcpy(ev.raw_hat + 29u, &ts_ms, 8u);
                 memcpy(ev.raw_hat + 37u, mb.bytes, 32u);
                 op_terminal = true;
+                hal_emit_diag(h, "auth_succeeded_hat_ok mac_len=%d at=0x%x ts_nn=%d chal_nz=%d suid_nz=%d aid_nz=%d",
+                              (int)mb.len, (unsigned)at_u32, ts_non_null != 0 ? 1 : 0,
+                              chal != 0 ? 1 : 0, suid != 0 ? 1 : 0, aid != 0 ? 1 : 0);
             } else {
+                const char *reason = (rc_p != 0) ? "parcel_body" :
+                                     (mb.len != -2 && mb.len != 32) ? "mac_len" :
+                                     (rc_mac != 0) ? "parcel_mac" :
+                                     (norm_eid == 0u) ? "eid_zero" :
+                                     (mb.len != 32) ? "mac_len" : "mac_zero";
+                hal_emit_diag(h, "auth_succeeded_reject reason=%s rc_p=%d rc_mac=%d eid_nz=%d mac_len=%d at=0x%x psize=%d ts_nn=%d",
+                              reason, (int)rc_p, (int)rc_mac, norm_eid != 0u ? 1 : 0,
+                              (int)mb.len, (unsigned)(uint32_t)auth_type, (int)psize,
+                              ts_non_null != 0 ? 1 : 0);
                 ev.type = DIJUN_GHAL_EVT_AUTH_FAILED;
             }
+            wipe_local_bytes(&mb, sizeof(mb));
+            wipe_local_bytes(&chal, sizeof(chal));
+            wipe_local_bytes(&suid, sizeof(suid));
+            wipe_local_bytes(&aid, sizeof(aid));
+            wipe_local_bytes(&ts_ms, sizeof(ts_ms));
         } else {
+            hal_emit_diag(h, "auth_succeeded_reject reason=no_hat eid_nz=%d",
+                          dijun_goodix_normalize_aidl_fid(eid) != 0u ? 1 : 0);
             ev.type = DIJUN_GHAL_EVT_AUTH_FAILED;
         }
         emit = true;
@@ -802,6 +997,12 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         emit = true;
         op_terminal = true;
         break;
+    case OS4_FP_CB_TX_LOCKOUT_CLEARED:
+    case OS4_FP_CB_TX_INTERACTION_DETECTED:
+    case OS4_FP_CB_TX_AUTH_ID_RETRIEVED:
+    case OS4_FP_CB_TX_AUTH_ID_INVALIDATED:
+    case OS4_FP_CB_TX_SESSION_CLOSED:
+        break;
     case OS4_FP_CB_TX_ENROLLMENTS_ENUM: {
         int32_t cnt = 0;
         if (syms.readInt32(in, &cnt) == 0 && cnt >= 0 && cnt <= 32) {
@@ -809,8 +1010,9 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
             for (int32_t i = 0; i < cnt; ++i) {
                 int32_t fid = 0;
                 (void)syms.readInt32(in, &fid);
-                if (fid > 0 && ev.enum_count < 8u) {
-                    ev.enum_fids[ev.enum_count++] = (uint32_t)fid;
+                uint32_t norm_fid = dijun_goodix_normalize_aidl_fid(fid);
+                if (norm_fid != 0u && ev.enum_count < 8u) {
+                    ev.enum_fids[ev.enum_count++] = norm_fid;
                 }
             }
             emit = true;
@@ -823,8 +1025,11 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         if (syms.readInt32(in, &cnt) == 0 && cnt > 0 && cnt <= 32) {
             for (int32_t i = 0; i < cnt; ++i) {
                 int32_t fid = 0;
-                if (syms.readInt32(in, &fid) == 0 && fid > 0 && removed_cnt < 32u) {
-                    removed_fids[removed_cnt++] = (uint32_t)fid;
+                if (syms.readInt32(in, &fid) == 0) {
+                    uint32_t norm_fid = dijun_goodix_normalize_aidl_fid(fid);
+                    if (norm_fid != 0u && removed_cnt < 32u) {
+                        removed_fids[removed_cnt++] = norm_fid;
+                    }
                 }
             }
         }
@@ -839,6 +1044,12 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         pthread_mutex_lock(&h->mu);
         h->op_completed_seq    = h->op_launch_seq;
         h->active_biometric_op = false;
+        /* R3.1-E1 Defect #4: Do NOT clear h->fod_press_armed or h->aidl_ptr_down_sent here!
+         * Terminal callbacks (e.g. Enroll press #10 rem=0 or AuthSucceeded) arrive while the
+         * user's finger is still down (fod_press_status == 1 in xiaomi_touch_dijun.ko).
+         * Preserving both flags guarantees pointer_up() / disarm_fod_idle() / next op start
+         * emits 0x81 (clearing fod_press_status back to 0 so the next 0x80 triggers sysfs_notify)
+         * and pairs ISession::onPointerUp(0) cleanly without hanging pointer_down. */
         done_sig               = h->cancel_binder;
         h->cancel_binder       = NULL;
         pthread_mutex_unlock(&h->mu);
@@ -867,14 +1078,7 @@ static binder_status_t aidl_cb_on_transact(AIBinder *binder, transaction_code_t 
         cb(cb_ctx, &ev);
     }
 
-    pthread_mutex_lock(&g_hmi_cb_mu);
-    if (h->cb_inflight > 0u) {
-        h->cb_inflight--;
-    }
-    if (h->cb_inflight == 0u && h->closing) {
-        pthread_cond_broadcast(&g_hmi_cb_drain_cv);
-    }
-    pthread_mutex_unlock(&g_hmi_cb_mu);
+    release_cb_inflight(h, false);
     return 0;
 }
 
@@ -892,6 +1096,7 @@ static bool load_binder_syms(void *dl, struct binder_ndk_syms *s)
     LOAD_SYM(Class_define,                    "AIBinder_Class_define");
     LOAD_SYM(associateClass,                  "AIBinder_associateClass");
     LOAD_SYM(AIBinder_new,                    "AIBinder_new");
+    LOAD_SYM(incStrong,                       "AIBinder_incStrong");
     LOAD_SYM(decStrong,                       "AIBinder_decStrong");
     LOAD_SYM(prepareTransaction,              "AIBinder_prepareTransaction");
     LOAD_SYM(transact,                        "AIBinder_transact");
@@ -1128,12 +1333,18 @@ struct dijun_xm_touch_ioctl_pkt {
 };
 DIJUN_FP_STATIC_ASSERT(sizeof(struct dijun_xm_touch_ioctl_pkt) == 1032, "xm_touch_ioctl_pkt must be 1032B");
 
-#define DIJUN_XM_TOUCH_IOC_SEL_LOCAL _IOC(_IOC_NONE, 'T', 3, 0)
-#define DIJUN_XM_TOUCH_IOC_CMD_LOCAL _IOWR('T', 0, struct dijun_xm_touch_ioctl_pkt)
+#define DIJUN_XM_TOUCH_IOC_SEL_LOCAL       _IOC(_IOC_NONE, 'T', 3, 0)
+#define DIJUN_XM_TOUCH_IOC_CMD_LOCAL       _IOWR('T', 0, struct dijun_xm_touch_ioctl_pkt)
+#define DIJUN_XM_TOUCH_CMD_SET_CUR_LOCAL   0u
+#define DIJUN_XM_TOUCH_CMD_SET_LONG_LOCAL  7u    /* SET_LONG_VALUE: xiaomi_touch_mode @ 0x90e8 */
+#define DIJUN_XM_TOUCH_MODE_FOD_EN_LOCAL   10u   /* Touch_Fod_Enable */
+#define DIJUN_XM_TOUCH_MODE_FOD_VAL_LOCAL  0x20u /* FOD coordinate/press trigger: xiaomi_touch_mode @ 0x90f0 */
+#define DIJUN_XM_TOUCH_FOD_VAL_DOWN        0x80  /* syna_touch_fod_down_event -> update_fod_press_status(1) */
+#define DIJUN_XM_TOUCH_FOD_VAL_UP          0x81  /* syna_touch_fod_up_event   -> update_fod_press_status(0) */
 
 static AIBinder *ensure_xmfx_svc(struct dijun_goodix_hal *h)
 {
-    if (!h || (h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) == 0u || !h->cls_ixiaomifp) {
+    if (!h || (hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) == 0u || !h->cls_ixiaomifp) {
         return NULL;
     }
     pthread_mutex_lock(&h->mu);
@@ -1202,22 +1413,34 @@ static void set_xiaomi_touch_fod_enable(bool enable)
         tpath = "/dev/xiaomi-touch";
     }
 #endif
+    pthread_mutex_lock(&g_xm_touch_mu);
     struct stat sb;
-    if (stat(tpath, &sb) == 0 && S_ISREG(sb.st_mode)) {
-        int rfd = open(tpath, O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
-        if (rfd >= 0) {
-            char line[48];
-            int n = snprintf(line, sizeof(line), "Touch_Fod_Enable=%d\n", enable ? 1 : 0);
-            if (n > 0) {
-                ssize_t wr = write(rfd, line, (size_t)n);
-                (void)wr;
-            }
-            close(rfd);
+    if (lstat(tpath, &sb) == 0) {
+        if (S_ISLNK(sb.st_mode)) {
+            pthread_mutex_unlock(&g_xm_touch_mu);
+            return;
         }
-        return;
+        if (S_ISREG(sb.st_mode)) {
+            int rfd = open(tpath, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+            if (rfd >= 0) {
+                struct stat fst;
+                if (fstat(rfd, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                    char line[48];
+                    int n = snprintf(line, sizeof(line), "Touch_Fod_Enable=%d\n", enable ? 1 : 0);
+                    if (n > 0) {
+                        ssize_t wr = write(rfd, line, (size_t)n);
+                        (void)wr;
+                    }
+                }
+                close(rfd);
+            }
+            pthread_mutex_unlock(&g_xm_touch_mu);
+            return;
+        }
     }
-    int fd = open(tpath, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    int fd = open(tpath, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
+        pthread_mutex_unlock(&g_xm_touch_mu);
         return;
     }
     struct dijun_xm_touch_ioctl_pkt pkt;
@@ -1230,21 +1453,167 @@ static void set_xiaomi_touch_fod_enable(bool enable)
     (void)ioctl(fd, DIJUN_XM_TOUCH_IOC_SEL_LOCAL, 0UL);
     (void)ioctl(fd, DIJUN_XM_TOUCH_IOC_CMD_LOCAL, &pkt);
     close(fd);
+    pthread_mutex_unlock(&g_xm_touch_mu);
 }
 
-static void sync_fod_press_sysfs_fallback(bool down)
+int dijun_goodix_build_fod_press_pkt(bool down, int32_t x, int32_t y,
+                                     uint32_t minor, uint32_t major,
+                                     void *out_pkt_1032, size_t out_cap)
 {
-    const char *spath = getenv("DIJUN_FOD_PRESS_SYSFS_PATH");
+    if (!out_pkt_1032 || out_cap < sizeof(struct dijun_xm_touch_ioctl_pkt)) {
+        return -EINVAL;
+    }
+    struct dijun_xm_touch_ioctl_pkt pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.touch_id = 0;
+    pkt.cmd      = DIJUN_XM_TOUCH_CMD_SET_LONG_LOCAL;
+    pkt.mode     = DIJUN_XM_TOUCH_MODE_FOD_VAL_LOCAL;
+    pkt.data_len = 5u;
+    if (down) {
+        int32_t cx = (x > 0 && x < 1440) ? x : DIJUN_FP_PHYS_SENSOR_CX_PX;
+        int32_t cy = (y > 0 && y < 3200) ? y : DIJUN_FP_PHYS_SENSOR_CY_PX;
+        uint32_t ma = (major > 0u) ? major : 64u;
+        uint32_t mi = (minor > 0u) ? minor : 64u;
+        if (ma > 255u) ma = 255u;
+        if (mi > 255u) mi = 255u;
+        /* Verified synaptics_tcm2.ko::syna_tcm_set_fod_value (0x1a258..0x1a2e4):
+         * [0]=0x80 (DOWN), [1]=px_x (kernel scales by resolution_factor), [2]=px_y,
+         * [3]=width_minor (w19->w4->ABS_MT_WIDTH_MINOR), [4]=width_major (w22->w3->ABS_MT_WIDTH_MAJOR). */
+        pkt.data_buf[0] = DIJUN_XM_TOUCH_FOD_VAL_DOWN;
+        pkt.data_buf[1] = cx;
+        pkt.data_buf[2] = cy;
+        pkt.data_buf[3] = (int32_t)mi;
+        pkt.data_buf[4] = (int32_t)ma;
+    } else {
+        pkt.data_buf[0] = DIJUN_XM_TOUCH_FOD_VAL_UP;
+    }
+    memcpy(out_pkt_1032, &pkt, sizeof(pkt));
+    return 0;
+}
+
+static int sync_fod_press_via_xiaomi_touch(bool down, int32_t x, int32_t y,
+                                           uint32_t minor, uint32_t major)
+{
+    const char *tpath = getenv("DIJUN_XM_TOUCH_PATH");
 #ifdef DIJUN_HOST_TEST_BUILD
-    if (!spath || !spath[0]) {
-        return;
+    if (!tpath || !tpath[0]) {
+        return -ENOENT;
     }
 #else
-    if (!spath || !spath[0]) {
-        spath = "/sys/class/touch/touch_dev/fod_press_status";
+    if (!tpath || !tpath[0]) {
+        tpath = "/dev/xiaomi-touch";
     }
 #endif
-    int rfd = open(spath, O_RDONLY | O_CLOEXEC);
+    struct dijun_xm_touch_ioctl_pkt pkt;
+    int brc = dijun_goodix_build_fod_press_pkt(down, x, y, minor, major, &pkt, sizeof(pkt));
+    if (brc != 0) {
+        return brc;
+    }
+
+    pthread_mutex_lock(&g_xm_touch_mu);
+    struct stat sb;
+    if (lstat(tpath, &sb) == 0) {
+        if (S_ISLNK(sb.st_mode)) {
+            pthread_mutex_unlock(&g_xm_touch_mu);
+            return -ELOOP;
+        }
+        if (S_ISREG(sb.st_mode)) {
+            int rfd = open(tpath, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if (rfd < 0) {
+                int err = -errno;
+                pthread_mutex_unlock(&g_xm_touch_mu);
+                return err;
+            }
+            struct stat fst;
+            int wrc = -EINVAL;
+            if (fstat(rfd, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                char line[96];
+                int n = down
+                        ? snprintf(line, sizeof(line), "Fod_Press=0x80 x=%d y=%d mi=%d ma=%d\n",
+                                   pkt.data_buf[1], pkt.data_buf[2], pkt.data_buf[3], pkt.data_buf[4])
+                        : snprintf(line, sizeof(line), "Fod_Press=0x81\n");
+                if (n > 0) {
+                    ssize_t wr = write(rfd, line, (size_t)n);
+                    wrc = (wr == (ssize_t)n) ? 0 : -EIO;
+                }
+            }
+            close(rfd);
+            pthread_mutex_unlock(&g_xm_touch_mu);
+            return wrc;
+        }
+    }
+
+    int fd = open(tpath, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        int err = -errno;
+        pthread_mutex_unlock(&g_xm_touch_mu);
+        return err;
+    }
+    (void)ioctl(fd, DIJUN_XM_TOUCH_IOC_SEL_LOCAL, 0UL);
+    if (down) {
+        /* Guarantee touch_mode[0][10].active_val != 0 before 0x80 so xiaomi_touch_mode
+         * (0x9288..0x9570) dispatches syna_tcm_set_fod_value -> update_fod_press_status(1)
+         * -> sysfs_notify("fod_press_status") -> mfp-daemon TouchMonitorThread wakeup. */
+        struct dijun_xm_touch_ioctl_pkt en_pkt;
+        memset(&en_pkt, 0, sizeof(en_pkt));
+        en_pkt.touch_id    = 0;
+        en_pkt.cmd         = DIJUN_XM_TOUCH_CMD_SET_CUR_LOCAL;
+        en_pkt.mode        = DIJUN_XM_TOUCH_MODE_FOD_EN_LOCAL;
+        en_pkt.data_len    = 1u;
+        en_pkt.data_buf[0] = 1;
+        (void)ioctl(fd, DIJUN_XM_TOUCH_IOC_CMD_LOCAL, &en_pkt);
+    }
+    int rc = (ioctl(fd, DIJUN_XM_TOUCH_IOC_CMD_LOCAL, &pkt) == 0) ? 0 : -errno;
+    close(fd);
+    pthread_mutex_unlock(&g_xm_touch_mu);
+    return rc;
+}
+
+int dijun_goodix_sync_fod_press(bool down, int32_t x, int32_t y,
+                                uint32_t minor, uint32_t major)
+{
+    return sync_fod_press_via_xiaomi_touch(down, x, y, minor, major);
+}
+
+int dijun_goodix_hal_last_fod_press_rc(struct dijun_goodix_hal *h)
+{
+    if (!h) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&h->mu);
+    int rc = h->last_fod_press_rc;
+    pthread_mutex_unlock(&h->mu);
+    return rc;
+}
+
+static int sync_fod_press_sysfs_fallback(struct dijun_goodix_hal *h, bool down,
+                                         int32_t x, int32_t y,
+                                         uint32_t minor, uint32_t major)
+{
+    /* Primary hardware trigger: OS4 /dev/xiaomi-touch SET_LONG_VALUE mode=0x20.
+     * Kernel store_fod_press_status (xiaomi_touch_dijun.ko @ 0x5d80) is a 3-insn no-op
+     * (bti c; mov x0, x3; ret) that never updates fod_press_status_value or calls
+     * sysfs_notify(); only /dev/xiaomi-touch cmd=7 mode=0x20 invokes update_fod_press_status(). */
+    int rc = sync_fod_press_via_xiaomi_touch(down, x, y, minor, major);
+    if (h) {
+        pthread_mutex_lock(&h->mu);
+        h->last_fod_press_rc = rc;
+        if (down) {
+            if (rc == 0) {
+                h->fod_press_armed = true;
+            }
+        } else {
+            h->fod_press_armed = false;
+        }
+        pthread_mutex_unlock(&h->mu);
+    }
+
+    /* Explicit env-override path is used exclusively by host mock tests. */
+    const char *spath = getenv("DIJUN_FOD_PRESS_SYSFS_PATH");
+    if (!spath || !spath[0]) {
+        return rc;
+    }
+    int rfd = open(spath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (rfd >= 0) {
         char cbuf[16];
         ssize_t rn = read(rfd, cbuf, sizeof(cbuf) - 1u);
@@ -1252,41 +1621,191 @@ static void sync_fod_press_sysfs_fallback(bool down)
         if (rn > 0) {
             char cur = cbuf[0];
             if (down && cur == '1') {
-                return;
+                return rc;
             }
             if (!down && cur == '0') {
-                return;
+                return rc;
             }
         }
     }
-    int wfd = open(spath, O_WRONLY | O_CLOEXEC);
+    int wfd = open(spath, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (wfd >= 0) {
         const char *msg = down ? "1\n" : "0\n";
         ssize_t wr = write(wfd, msg, 2u);
         (void)wr;
         close(wfd);
     }
+    return rc;
 }
+
+static int send_aidl_pointer_up_raw(struct dijun_goodix_hal *h, AIBinder *sess)
+{
+    if (!h || !sess || !h->bsyms.prepareTransaction || !h->bsyms.writeInt32 ||
+        !h->bsyms.transact || !h->bsyms.AParcel_delete) {
+        return -ENODEV;
+    }
+    AParcel *in = NULL, *out = NULL;
+    int rc = -EIO;
+    if (h->bsyms.prepareTransaction(sess, &in) == 0 &&
+        h->bsyms.writeInt32(in, 0) == 0 &&
+        h->bsyms.transact(sess, OS4_FP_SESS_TX_POINTER_UP, &in, &out, 0u) == 0 &&
+        check_out_status_ok(&h->bsyms, out)) {
+        rc = 0;
+    }
+    if (in) h->bsyms.AParcel_delete(in);
+    if (out) h->bsyms.AParcel_delete(out);
+    return rc;
+}
+
+#ifndef DIJUN_HOST_TEST_BUILD
+static bool kernel_fod_press_status_is_stuck_high(void)
+{
+    int fd = open("/sys/class/touch/touch_dev/fod_press_status",
+                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return false;
+    }
+    char ch = '0';
+    ssize_t n = read(fd, &ch, 1u);
+    close(fd);
+    return (n == 1 && ch == '1');
+}
+#endif
 
 static void arm_fod_engine_for_active_op(struct dijun_goodix_hal *h, bool active)
 {
-    if (!h || (h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
+    if (!h || (hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
         return;
     }
     pthread_mutex_lock(&h->mu);
-    h->active_biometric_op = active;
+    AIBinder *sess     = hal_acquire_binder_locked(h, h->session_binder);
+    bool was_armed     = h->fod_press_armed;
+    bool was_aidl_down = h->aidl_ptr_down_sent;
+    if (active) {
+        if (was_armed) {
+            h->fod_press_armed = false;
+        }
+        if (was_aidl_down) {
+            h->aidl_ptr_down_sent = false;
+        }
+        h->active_biometric_op = true;
+    } else {
+        h->active_biometric_op = false;
+        h->fod_press_armed     = false;
+        h->aidl_ptr_down_sent  = false;
+    }
     bool scr_on = h->screen_is_on;
     pthread_mutex_unlock(&h->mu);
 
     if (active) {
+        /* R3.1-E1 Defect #4: Guarantee fod_press_status == 0 before arming a new op so
+         * update_fod_press_status(1) never hits (new_val == cur_val) and skips sysfs_notify! */
+        bool need_clear_stuck = was_armed;
+#ifndef DIJUN_HOST_TEST_BUILD
+        if (!need_clear_stuck && kernel_fod_press_status_is_stuck_high()) {
+            need_clear_stuck = true;
+        }
+#endif
+        if (need_clear_stuck) {
+            (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
+        }
+        if (was_aidl_down) {
+            (void)send_aidl_pointer_up_raw(h, sess);
+        }
         set_xiaomi_touch_fod_enable(true);
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
     } else {
-        sync_fod_press_sysfs_fallback(false);
+        if (was_armed || getenv("DIJUN_FOD_PRESS_SYSFS_PATH") != NULL) {
+            (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
+        }
+        if (was_aidl_down) {
+            (void)send_aidl_pointer_up_raw(h, sess);
+        }
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 0);
     }
+    hal_release_binder(h, sess);
+}
+
+int dijun_goodix_hal_disarm_fod_idle(struct dijun_goodix_hal *h, bool release_fod_press)
+{
+    if (!h) {
+        return -ENODEV;
+    }
+    uint64_t t0 = hal_mono_ms_now();
+    pthread_mutex_lock(&h->mu);
+    uint32_t rmask = h->ready_mask;
+    if (rmask == 0u) {
+        pthread_mutex_unlock(&h->mu);
+        return -ENODEV;
+    }
+    if (h->test_ops) {
+        pthread_mutex_unlock(&h->mu);
+        hal_emit_diag(h, "fod_disarm_idle_done rc=0 release_press=%d test_ops=1 elapsed_ms=%llu",
+                      release_fod_press ? 1 : 0, (unsigned long long)(hal_mono_ms_now() - t0));
+        return 0;
+    }
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
+        pthread_mutex_unlock(&h->mu);
+        return 0;
+    }
+    if (h->active_biometric_op) {
+        pthread_mutex_unlock(&h->mu);
+        hal_emit_diag(h, "fod_disarm_idle_done rc=0 release_press=%d active_op=1 elapsed_ms=%llu",
+                      release_fod_press ? 1 : 0, (unsigned long long)(hal_mono_ms_now() - t0));
+        return 0;
+    }
+    AIBinder *sess     = hal_acquire_binder_locked(h, h->session_binder);
+    bool was_armed     = release_fod_press && h->fod_press_armed;
+    bool was_aidl_down = release_fod_press && h->aidl_ptr_down_sent;
+    if (was_armed) {
+        h->fod_press_armed = false;
+    }
+    if (was_aidl_down) {
+        h->aidl_ptr_down_sent = false;
+    }
+    pthread_mutex_unlock(&h->mu);
+
+    if (was_armed) {
+        (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
+    }
+    if (was_aidl_down) {
+        (void)send_aidl_pointer_up_raw(h, sess);
+    }
+    hal_release_binder(h, sess);
+    int rc = xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 0);
+    uint64_t t1 = hal_mono_ms_now();
+    hal_emit_diag(h, "fod_disarm_idle_done rc=%d release_press=%d was_armed=%d was_down=%d active_op=0 elapsed_ms=%llu",
+                  rc, release_fod_press ? 1 : 0, was_armed ? 1 : 0, was_aidl_down ? 1 : 0,
+                  (unsigned long long)(t1 >= t0 ? (t1 - t0) : 0ULL));
+    return rc;
+}
+
+int dijun_goodix_hal_rearm_fod_ext(struct dijun_goodix_hal *h)
+{
+    uint32_t rmask = hal_load_ready_mask(h);
+    if (!h || rmask == 0u) {
+        return -ENODEV;
+    }
+    if (h->test_ops) {
+        return 0;
+    }
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
+        return 0;
+    }
+    pthread_mutex_lock(&h->mu);
+    bool active = h->active_biometric_op;
+    bool scr_on = h->screen_is_on;
+    pthread_mutex_unlock(&h->mu);
+    if (!active) {
+        return 0;
+    }
+    set_xiaomi_touch_fod_enable(true);
+    int rc1 = xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
+    int rc2 = xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
+    int rc3 = xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
+    return (rc3 != 0) ? rc3 : ((rc2 != 0) ? rc2 : rc1);
 }
 
 /* Verified against android.hardware.biometrics.fingerprint-V4-ndk.so::SensorProps::readFromParcel (0x1cb10)
@@ -1307,6 +1826,342 @@ static bool parse_v4_first_sensor_id(const struct binder_ndk_syms *s, const APar
     if (s->readInt32(out, &sid) != 0) return false;
     if (out_sid) *out_sid = sid;
     return true;
+}
+
+#define HAL_MAX_WEDGED_BINDER_WORKERS 4u
+static uint32_t g_wedged_binder_workers = 0u;
+
+#ifdef DIJUN_HOST_TEST_BUILD
+uint32_t dijun_goodix_hal_test_wedged_workers(void)
+{
+    return __atomic_load_n(&g_wedged_binder_workers, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static uint32_t resolve_binder_op_timeout_ms(const char *env_name, uint32_t def_ms)
+{
+    uint32_t cap = def_ms;
+    const char *env = env_name ? getenv(env_name) : NULL;
+    if (env && env[0] != '\0') {
+        char *endp = NULL;
+        errno = 0;
+        unsigned long v = strtoul(env, &endp, 10);
+        if (errno != ERANGE && endp != env && *endp == '\0' && v >= 20UL && v <= 15000UL) {
+            cap = (uint32_t)v;
+        }
+    }
+    return cap;
+}
+
+enum hal_timed_binder_op {
+    HAL_TBO_CLOSE_SESSION  = 1,
+    HAL_TBO_CREATE_SESSION = 2,
+    HAL_TBO_GET_PROPS      = 3,
+};
+
+struct hal_timed_binder_res {
+    binder_status_t prep_rc;
+    binder_status_t tx_rc;
+    struct aidl_status_diag st_diag;
+    AIBinder *out_sess;
+    int32_t sensor_id;
+    bool sensor_id_ok;
+    int assoc_ok;
+    bool timed_out;
+};
+
+struct hal_timed_binder_job {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            cv_inited;
+    clockid_t       clk;
+    uint32_t        refcnt;
+    bool            done;
+    bool            abandoned;
+
+    struct binder_ndk_syms   syms;
+    enum hal_timed_binder_op op;
+    AIBinder                *target;
+    bool                     owns_target_ref;
+    AIBinder                *cb_binder;
+    bool                     owns_cb_ref;
+    AIBinder_Class          *cls_isession;
+    int32_t                  sensor_id;
+    int32_t                  android_user_id;
+
+    struct hal_timed_binder_res res;
+};
+
+static void hal_timed_job_unref(struct hal_timed_binder_job *job)
+{
+    if (!job) {
+        return;
+    }
+    if (__atomic_fetch_sub(&job->refcnt, 1u, __ATOMIC_ACQ_REL) == 1u) {
+        if (job->cv_inited) {
+            pthread_cond_destroy(&job->cv);
+        }
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+    }
+}
+
+static void *hal_timed_binder_worker(void *raw)
+{
+    struct hal_timed_binder_job *job = (struct hal_timed_binder_job *)raw;
+    struct hal_timed_binder_res local;
+    memset(&local, 0, sizeof(local));
+    local.prep_rc = -1;
+    local.tx_rc = -1;
+    local.st_diag.ex_code = -1;
+    local.st_diag.status_code = -1;
+
+    AParcel *in = NULL;
+    AParcel *out = NULL;
+    AIBinder *sess = NULL;
+
+    if (job->op == HAL_TBO_CLOSE_SESSION) {
+        local.prep_rc = job->syms.prepareTransaction(job->target, &in);
+        if (local.prep_rc == 0) {
+            local.tx_rc = job->syms.transact(job->target, OS4_FP_SESS_TX_CLOSE, &in, &out, 0u);
+        } else {
+            local.tx_rc = local.prep_rc;
+        }
+    } else if (job->op == HAL_TBO_GET_PROPS) {
+        local.prep_rc = job->syms.prepareTransaction(job->target, &in);
+        if (local.prep_rc == 0) {
+            local.tx_rc = job->syms.transact(job->target, OS4_FP_AIDL_TX_GET_PROPS, &in, &out, 0u);
+            if (local.tx_rc == 0 && read_out_status_diag(&job->syms, out, &local.st_diag)) {
+                int32_t sid = 0;
+                if (parse_v4_first_sensor_id(&job->syms, out, &sid)) {
+                    local.sensor_id = sid;
+                    local.sensor_id_ok = true;
+                }
+            } else if (local.tx_rc != 0) {
+                local.st_diag.ok = false;
+                local.st_diag.status_code = local.tx_rc;
+            }
+        }
+    } else if (job->op == HAL_TBO_CREATE_SESSION) {
+        local.prep_rc = job->syms.prepareTransaction(job->target, &in);
+        if (local.prep_rc == 0) {
+            bool wr_ok = (job->syms.writeInt32(in, job->sensor_id) == 0 &&
+                          job->syms.writeInt32(in, job->android_user_id) == 0 &&
+                          job->syms.writeStrongBinder(in, job->cb_binder) == 0);
+            if (wr_ok) {
+                local.tx_rc = job->syms.transact(job->target, OS4_FP_AIDL_TX_CREATE_SESSION, &in, &out, 0u);
+                if (local.tx_rc == 0 && read_out_status_diag(&job->syms, out, &local.st_diag)) {
+                    if (job->syms.readStrongBinder(out, &sess) == 0 && sess != NULL) {
+                        if (job->syms.associateClass(sess, job->cls_isession)) {
+                            local.assoc_ok = 1;
+                        } else {
+                            if (job->syms.decStrong) {
+                                job->syms.decStrong(sess);
+                            }
+                            sess = NULL;
+                            local.assoc_ok = 0;
+                        }
+                    }
+                } else if (local.tx_rc != 0) {
+                    local.st_diag.ok = false;
+                    local.st_diag.status_code = local.tx_rc;
+                }
+            } else {
+                local.tx_rc = -EINVAL;
+            }
+        }
+    }
+
+    if (in && job->syms.AParcel_delete) {
+        job->syms.AParcel_delete(in);
+    }
+    if (out && job->syms.AParcel_delete) {
+        job->syms.AParcel_delete(out);
+    }
+
+    AIBinder *orphan_sess = NULL;
+    pthread_mutex_lock(&job->mu);
+    bool abandoned = job->abandoned;
+    if (!abandoned) {
+        local.out_sess = sess;
+        job->res = local;
+        job->done = true;
+        pthread_cond_signal(&job->cv);
+    } else {
+        job->done = true;
+        orphan_sess = sess;
+    }
+    pthread_mutex_unlock(&job->mu);
+
+    if (orphan_sess && job->syms.decStrong) {
+        job->syms.decStrong(orphan_sess);
+    }
+    if (job->owns_target_ref && job->target && job->syms.decStrong) {
+        job->syms.decStrong(job->target);
+    }
+    if (job->owns_cb_ref && job->cb_binder && job->syms.decStrong) {
+        job->syms.decStrong(job->cb_binder);
+    }
+    if (abandoned) {
+        __atomic_fetch_sub(&g_wedged_binder_workers, 1u, __ATOMIC_ACQ_REL);
+    }
+    hal_timed_job_unref(job);
+    return NULL;
+}
+
+static int run_timed_binder_op(const struct binder_ndk_syms *syms,
+                               enum hal_timed_binder_op op,
+                               AIBinder *target,
+                               bool transfer_target_ref,
+                               AIBinder *cb_binder,
+                               AIBinder_Class *cls_isession,
+                               int32_t sensor_id,
+                               int32_t android_user_id,
+                               uint32_t timeout_ms,
+                               struct hal_timed_binder_res *out_res)
+{
+    if (out_res) {
+        memset(out_res, 0, sizeof(*out_res));
+        out_res->prep_rc = -1;
+        out_res->tx_rc = -1;
+        out_res->st_diag.ex_code = -1;
+        out_res->st_diag.status_code = -1;
+    }
+    if (!syms || !target || !syms->prepareTransaction || !syms->transact ||
+        (op == HAL_TBO_CREATE_SESSION && !cb_binder)) {
+        if (transfer_target_ref && target && syms && syms->decStrong) {
+            syms->decStrong(target);
+        }
+        return -EINVAL;
+    }
+    if (__atomic_load_n(&g_wedged_binder_workers, __ATOMIC_ACQUIRE) >= HAL_MAX_WEDGED_BINDER_WORKERS) {
+        if (transfer_target_ref && syms->decStrong) {
+            syms->decStrong(target);
+        }
+        if (out_res) {
+            out_res->timed_out = true;
+            out_res->tx_rc = -ETIMEDOUT;
+        }
+        return -ETIMEDOUT;
+    }
+
+    struct hal_timed_binder_job *job = (struct hal_timed_binder_job *)calloc(1, sizeof(*job));
+    if (!job) {
+        if (transfer_target_ref && syms->decStrong) {
+            syms->decStrong(target);
+        }
+        return -ENOMEM;
+    }
+    pthread_mutex_init(&job->mu, NULL);
+    job->clk = CLOCK_REALTIME;
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+            pthread_cond_init(&job->cv, &attr) == 0) {
+            job->clk = CLOCK_MONOTONIC;
+            job->cv_inited = true;
+        }
+        pthread_condattr_destroy(&attr);
+    }
+    if (!job->cv_inited && pthread_cond_init(&job->cv, NULL) == 0) {
+        job->cv_inited = true;
+    }
+    if (!job->cv_inited) {
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+        if (transfer_target_ref && syms->decStrong) {
+            syms->decStrong(target);
+        }
+        return -ENOMEM;
+    }
+
+    job->refcnt = 2u;
+    job->syms = *syms;
+    job->op = op;
+    job->target = target;
+    if (transfer_target_ref) {
+        job->owns_target_ref = (syms->decStrong != NULL);
+    } else if (syms->incStrong && syms->decStrong) {
+        syms->incStrong(target);
+        job->owns_target_ref = true;
+    }
+    job->cb_binder = cb_binder;
+    if (cb_binder && syms->incStrong && syms->decStrong) {
+        syms->incStrong(cb_binder);
+        job->owns_cb_ref = true;
+    }
+    job->cls_isession = cls_isession;
+    job->sensor_id = sensor_id;
+    job->android_user_id = android_user_id;
+
+    pthread_t tid;
+    memset(&tid, 0, sizeof(tid));
+    int prc = pthread_create(&tid, NULL, hal_timed_binder_worker, job);
+    if (prc != 0) {
+        if (job->owns_target_ref && job->syms.decStrong) {
+            job->syms.decStrong(job->target);
+        }
+        if (job->owns_cb_ref && job->syms.decStrong) {
+            job->syms.decStrong(job->cb_binder);
+        }
+        pthread_cond_destroy(&job->cv);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+        return -EAGAIN;
+    }
+
+    struct timespec dl;
+    memset(&dl, 0, sizeof(dl));
+    bool have_dl = (clock_gettime(job->clk, &dl) == 0);
+    if (have_dl) {
+        dl.tv_sec += (time_t)(timeout_ms / 1000u);
+        dl.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+        if (dl.tv_nsec >= 1000000000L) {
+            dl.tv_sec += 1;
+            dl.tv_nsec -= 1000000000L;
+        }
+    }
+
+    bool timed_out = false;
+    struct hal_timed_binder_res res_copy;
+    memset(&res_copy, 0, sizeof(res_copy));
+    pthread_mutex_lock(&job->mu);
+    while (!job->done) {
+        int wrc = have_dl
+                  ? pthread_cond_timedwait(&job->cv, &job->mu, &dl)
+                  : pthread_cond_wait(&job->cv, &job->mu);
+        if (wrc == ETIMEDOUT && !job->done) {
+            break;
+        }
+    }
+    if (job->done) {
+        res_copy = job->res;
+        job->res.out_sess = NULL;
+    } else {
+        job->abandoned = true;
+        __atomic_fetch_add(&g_wedged_binder_workers, 1u, __ATOMIC_ACQ_REL);
+        timed_out = true;
+    }
+    pthread_mutex_unlock(&job->mu);
+
+    if (timed_out) {
+        (void)pthread_detach(tid);
+        hal_timed_job_unref(job);
+        if (out_res) {
+            out_res->timed_out = true;
+            out_res->tx_rc = -ETIMEDOUT;
+        }
+        return -ETIMEDOUT;
+    }
+
+    (void)pthread_join(tid, NULL);
+    hal_timed_job_unref(job);
+    if (out_res) {
+        *out_res = res_copy;
+    } else if (res_copy.out_sess && syms->decStrong) {
+        syms->decStrong(res_copy.out_sess);
+    }
+    return 0;
 }
 
 int dijun_goodix_hal_check_mfp_service_once(int32_t *out_sensor_id,
@@ -1450,33 +2305,44 @@ static bool try_open_mfp_aidl(struct dijun_goodix_hal *h)
         return false;
     }
 
-    /* Query sensorId via getSensorProps (tx=1) */
+    /* Query sensorId via getSensorProps (tx=1) with bounded timeout */
     h->sensor_id = 0;
-    AParcel *in = NULL, *out = NULL;
-    if (h->bsyms.prepareTransaction(h->fp_svc, &in) == 0 &&
-        h->bsyms.transact(h->fp_svc, OS4_FP_AIDL_TX_GET_PROPS, &in, &out, 0u) == 0) {
-        if (check_out_status_ok(&h->bsyms, out)) {
-            int32_t sid = 0;
-            if (parse_v4_first_sensor_id(&h->bsyms, out, &sid)) {
-                h->sensor_id = sid;
-            }
-        }
-    }
-    if (in) { h->bsyms.AParcel_delete(in); in = NULL; }
-    if (out) { h->bsyms.AParcel_delete(out); out = NULL; }
-
-    h->cb_binder = h->bsyms.AIBinder_new(h->cb_class, h);
-    if (!h->cb_binder) {
+    const uint32_t open_to_ms = resolve_binder_op_timeout_ms("DIJUN_FP_CREATE_SESSION_TIMEOUT_MS", 1500u);
+    struct hal_timed_binder_res gp_res;
+    int gp_rc = run_timed_binder_op(&h->bsyms, HAL_TBO_GET_PROPS,
+                                    h->fp_svc, false, NULL, NULL, 0, 0,
+                                    open_to_ms, &gp_res);
+    if (gp_rc == -ETIMEDOUT || gp_res.timed_out) {
+        __atomic_store_n(&h->binder_wedged, true, __ATOMIC_RELEASE);
         snprintf(h->probe_diag, sizeof(h->probe_diag),
-                 "engine1_cb_binder_fail(mfp_pid=%d)", (int)h->mfp_pid);
+                 "engine1_get_props_timeout(timeout_ms=%u,sensor_id=%d,mfp_pid=%d)",
+                 open_to_ms, (int)h->sensor_id, (int)h->mfp_pid);
         h->bsyms.decStrong(h->fp_svc);
         h->fp_svc    = NULL;
         h->binder_dl = NULL;
         return false;
     }
-    if (h->bsyms.markVintfStability) {
-        h->bsyms.markVintfStability(h->cb_binder);
+    if (gp_rc == 0 && gp_res.sensor_id_ok) {
+        h->sensor_id = gp_res.sensor_id;
     }
+
+    AIBinder *new_cb = h->bsyms.AIBinder_new(h->cb_class, h);
+    if (!new_cb) {
+        snprintf(h->probe_diag, sizeof(h->probe_diag),
+                 "engine1_cb_binder_fail(mfp_pid=%d)", (int)h->mfp_pid);
+        pthread_mutex_lock(&g_hmi_cb_mu);
+        h->binder_dl = NULL;
+        pthread_mutex_unlock(&g_hmi_cb_mu);
+        h->bsyms.decStrong(h->fp_svc);
+        h->fp_svc = NULL;
+        return false;
+    }
+    if (h->bsyms.markVintfStability) {
+        h->bsyms.markVintfStability(new_cb);
+    }
+    pthread_mutex_lock(&g_hmi_cb_mu);
+    h->cb_binder = new_cb;
+    pthread_mutex_unlock(&g_hmi_cb_mu);
 
     /* createSession(sensorId, android_user_id=0, cbBinder) -> ISession
      * Pass Android userId=0 to match /data/vendor_de/0/fpdata bound in Sidecar mntns,
@@ -1486,54 +2352,57 @@ static bool try_open_mfp_aidl(struct dijun_goodix_hal *h)
     binder_status_t last_tx_rc = -1;
     struct aidl_status_diag last_st = { false, 0, 0, -1 };
     int last_assoc_ok = 0;
+    bool cs_timed_out = false;
 
     for (int stry = 1; stry <= 5; ++stry) {
-        in = NULL;
-        out = NULL;
-        last_prep_rc = h->bsyms.prepareTransaction(h->fp_svc, &in);
-        if (last_prep_rc == 0) {
-            bool wr_ok = (h->bsyms.writeInt32(in, h->sensor_id) == 0 &&
-                          h->bsyms.writeInt32(in, android_user_id) == 0 &&
-                          h->bsyms.writeStrongBinder(in, h->cb_binder) == 0);
-            if (wr_ok) {
-                last_tx_rc = h->bsyms.transact(h->fp_svc, OS4_FP_AIDL_TX_CREATE_SESSION, &in, &out, 0u);
-                if (last_tx_rc == 0 && read_out_status_diag(&h->bsyms, out, &last_st)) {
-                    AIBinder *sess = NULL;
-                    if (h->bsyms.readStrongBinder(out, &sess) == 0 && sess != NULL) {
-                        if (h->bsyms.associateClass(sess, h->cls_isession)) {
-                            h->session_binder = sess;
-                            last_assoc_ok = 1;
-                        } else {
-                            h->bsyms.decStrong(sess);
-                            sess = NULL;
-                            last_assoc_ok = 0;
-                        }
-                    }
-                } else if (last_tx_rc != 0) {
-                    last_st.ok = false;
-                    last_st.status_code = last_tx_rc;
-                }
-            } else {
-                last_tx_rc = -EINVAL;
-            }
+        struct hal_timed_binder_res cs_res;
+        int csrc = run_timed_binder_op(&h->bsyms, HAL_TBO_CREATE_SESSION,
+                                       h->fp_svc, false, h->cb_binder, h->cls_isession,
+                                       h->sensor_id, android_user_id, open_to_ms, &cs_res);
+        if (csrc == -ETIMEDOUT || cs_res.timed_out) {
+            __atomic_store_n(&h->binder_wedged, true, __ATOMIC_RELEASE);
+            cs_timed_out = true;
+            last_tx_rc = -ETIMEDOUT;
+            last_st.ok = false;
+            last_st.status_code = -ETIMEDOUT;
+            break;
         }
-        if (in) { h->bsyms.AParcel_delete(in); in = NULL; }
-        if (out) { h->bsyms.AParcel_delete(out); out = NULL; }
-        if (h->session_binder) break;
+        last_prep_rc = cs_res.prep_rc;
+        last_tx_rc = (csrc != 0) ? csrc : cs_res.tx_rc;
+        last_st = cs_res.st_diag;
+        last_assoc_ok = cs_res.assoc_ok;
+        if (csrc == 0 && cs_res.out_sess != NULL) {
+            h->session_binder = cs_res.out_sess;
+            break;
+        }
 #ifndef DIJUN_HOST_TEST_BUILD
         usleep(80000);
 #endif
     }
 
     if (!h->session_binder) {
-        snprintf(h->probe_diag, sizeof(h->probe_diag),
-                 "engine1_create_session_fail(assoc_ok=%d,prep_rc=%d,tx_rc=%d,status_ok=%d,ex=%d,svc_err=%d,sensor_id=%d,mfp_pid=%d)",
-                 last_assoc_ok, (int)last_prep_rc, (int)last_tx_rc,
-                 last_st.ok ? 1 : 0, (int)last_st.ex_code, (int)last_st.svc_err,
-                 (int)h->sensor_id, (int)h->mfp_pid);
-        h->bsyms.decStrong(h->cb_binder); h->cb_binder = NULL;
-        h->bsyms.decStrong(h->fp_svc);    h->fp_svc = NULL;
+        if (cs_timed_out) {
+            snprintf(h->probe_diag, sizeof(h->probe_diag),
+                     "engine1_create_session_timeout(timeout_ms=%u,assoc_ok=%d,prep_rc=%d,tx_rc=%d,status_ok=%d,ex=%d,svc_err=%d,sensor_id=%d,mfp_pid=%d)",
+                     open_to_ms, last_assoc_ok, (int)last_prep_rc, (int)last_tx_rc,
+                     last_st.ok ? 1 : 0, (int)last_st.ex_code, (int)last_st.svc_err,
+                     (int)h->sensor_id, (int)h->mfp_pid);
+        } else {
+            snprintf(h->probe_diag, sizeof(h->probe_diag),
+                     "engine1_create_session_fail(assoc_ok=%d,prep_rc=%d,tx_rc=%d,status_ok=%d,ex=%d,svc_err=%d,sensor_id=%d,mfp_pid=%d)",
+                     last_assoc_ok, (int)last_prep_rc, (int)last_tx_rc,
+                     last_st.ok ? 1 : 0, (int)last_st.ex_code, (int)last_st.svc_err,
+                     (int)h->sensor_id, (int)h->mfp_pid);
+        }
+        AIBinder *stale_cb = NULL;
+        pthread_mutex_lock(&g_hmi_cb_mu);
+        stale_cb = h->cb_binder;
+        h->cb_binder = NULL;
         h->binder_dl = NULL;
+        pthread_mutex_unlock(&g_hmi_cb_mu);
+        if (stale_cb && h->bsyms.decStrong) h->bsyms.decStrong(stale_cb);
+        if (h->fp_svc && h->bsyms.decStrong) h->bsyms.decStrong(h->fp_svc);
+        h->fp_svc = NULL;
         return false;
     }
     h->ready_mask |= DIJUN_FP_HW_READY_MFP_AIDL;
@@ -1583,6 +2452,38 @@ static void hal_set_enroll_diag(struct dijun_goodix_hal *h, const char *fmt, ...
     }
     pthread_mutex_lock(&h->mu);
     snprintf(h->last_enroll_diag, sizeof(h->last_enroll_diag), "%s", buf);
+    pthread_mutex_unlock(&h->mu);
+}
+
+static void hal_set_auth_diag(struct dijun_goodix_hal *h, const char *fmt, ...)
+{
+    if (!h || !fmt) return;
+    char buf[224];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        buf[0] = '\0';
+    }
+    pthread_mutex_lock(&h->mu);
+    snprintf(h->last_auth_diag, sizeof(h->last_auth_diag), "%s", buf);
+    pthread_mutex_unlock(&h->mu);
+}
+
+static void hal_set_ptr_diag(struct dijun_goodix_hal *h, const char *fmt, ...)
+{
+    if (!h || !fmt) return;
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        buf[0] = '\0';
+    }
+    pthread_mutex_lock(&h->mu);
+    snprintf(h->last_ptr_diag, sizeof(h->last_ptr_diag), "%s", buf);
     pthread_mutex_unlock(&h->mu);
 }
 
@@ -2115,19 +3016,11 @@ struct dijun_goodix_hal *dijun_goodix_hal_open(const struct dijun_goodix_hal_cfg
     return h;
 }
 
-void dijun_goodix_hal_close(struct dijun_goodix_hal *h)
+static void finalize_hal_release(struct dijun_goodix_hal *h,
+                                 bool skip_binder_tx,
+                                 bool skip_hmi_unload)
 {
     if (!h) return;
-
-    pthread_mutex_lock(&g_hmi_cb_mu);
-    h->closing = true;
-    if (g_hmi_owner == h) {
-        g_hmi_owner = NULL;
-    }
-    while (h->cb_inflight > 0u) {
-        pthread_cond_wait(&g_hmi_cb_drain_cv, &g_hmi_cb_mu);
-    }
-    pthread_mutex_unlock(&g_hmi_cb_mu);
 
     if (h->test_ops) {
         if (h->test_ops->close_hal) {
@@ -2142,59 +3035,70 @@ void dijun_goodix_hal_close(struct dijun_goodix_hal *h)
         return;
     }
 
-    (void)dijun_goodix_hal_cancel(h);
-    (void)dijun_goodix_hal_revoke_challenge(h);
+    bool wedged = __atomic_load_n(&h->binder_wedged, __ATOMIC_ACQUIRE);
+    bool skip_tx = skip_binder_tx || wedged || (hal_load_ready_mask(h) == 0u);
+    if (!skip_tx) {
+        (void)dijun_goodix_hal_cancel(h);
+        (void)dijun_goodix_hal_revoke_challenge(h);
+    }
 
-    if (h->cancel_binder && h->bsyms.decStrong) {
-        h->bsyms.decStrong(h->cancel_binder);
-        h->cancel_binder = NULL;
+    pthread_mutex_lock(&h->mu);
+    AIBinder *old_cancel = h->cancel_binder;  h->cancel_binder  = NULL;
+    AIBinder *old_sess   = h->session_binder; h->session_binder = NULL;
+    AIBinder *old_cb     = h->cb_binder;      h->cb_binder      = NULL;
+    AIBinder *old_fp     = h->fp_svc;         h->fp_svc         = NULL;
+    AIBinder *old_xm     = h->xm_fx_svc;      h->xm_fx_svc      = NULL;
+    pthread_mutex_unlock(&h->mu);
+
+    if (old_cancel && h->bsyms.decStrong) {
+        h->bsyms.decStrong(old_cancel);
     }
-    if (h->session_binder) {
-        AParcel *in = NULL, *out = NULL;
-        if (h->bsyms.prepareTransaction(h->session_binder, &in) == 0) {
-            (void)h->bsyms.transact(h->session_binder, OS4_FP_SESS_TX_CLOSE, &in, &out, 0u);
+    if (old_sess) {
+        if (!skip_tx && h->bsyms.prepareTransaction && h->bsyms.transact) {
+            uint32_t close_to = resolve_binder_op_timeout_ms("DIJUN_FP_CLOSE_SESSION_TIMEOUT_MS", 1000u);
+            struct hal_timed_binder_res close_res;
+            (void)run_timed_binder_op(&h->bsyms, HAL_TBO_CLOSE_SESSION,
+                                      old_sess, true, NULL, NULL, 0, 0,
+                                      close_to, &close_res);
+            old_sess = NULL;
         }
-        if (in) h->bsyms.AParcel_delete(in);
-        if (out) h->bsyms.AParcel_delete(out);
-        h->bsyms.decStrong(h->session_binder);
-        h->session_binder = NULL;
-    }
-    if (h->cb_binder) {
-        h->bsyms.decStrong(h->cb_binder);
-        h->cb_binder = NULL;
-    }
-    if (h->fp_svc) {
-        h->bsyms.decStrong(h->fp_svc);
-        h->fp_svc = NULL;
-    }
-    if (h->xm_fx_svc) {
-        if (h->bsyms.decStrong) {
-            h->bsyms.decStrong(h->xm_fx_svc);
+        if (old_sess && h->bsyms.decStrong) {
+            h->bsyms.decStrong(old_sess);
         }
-        h->xm_fx_svc = NULL;
+    }
+    if (old_cb && h->bsyms.decStrong) {
+        h->bsyms.decStrong(old_cb);
+    }
+    if (old_fp && h->bsyms.decStrong) {
+        h->bsyms.decStrong(old_fp);
+    }
+    if (old_xm && h->bsyms.decStrong) {
+        h->bsyms.decStrong(old_xm);
     }
     /* Do NOT dlclose(h->binder_dl): libbinder_ndk.so is opened with RTLD_NODELETE and
      * retains process-global AIBinder_Class callback pointers for process lifetime. */
     h->binder_dl = NULL;
 
-    if (h->hmi_dev) {
-        if (h->hmi_dev->close) {
+    /* When unwinding from inside hmi_static_notify_cb() (deferred_free), NEVER invoke
+     * hmi_dev->close() reentrantly or dlclose() the caller DSOs while on their stack frame. */
+    if (!skip_hmi_unload) {
+        if (h->hmi_dev && h->hmi_dev->close) {
             (void)h->hmi_dev->close(h->hmi_dev);
         }
-        h->hmi_dev = NULL;
+        if (h->goodix_dl) {
+            dlclose(h->goodix_dl);
+        }
+        if (h->gf_core_dl) {
+            dlclose(h->gf_core_dl);
+        }
+        if (h->teecli_dl) {
+            dlclose(h->teecli_dl);
+        }
     }
-    if (h->goodix_dl) {
-        dlclose(h->goodix_dl);
-        h->goodix_dl = NULL;
-    }
-    if (h->gf_core_dl) {
-        dlclose(h->gf_core_dl);
-        h->gf_core_dl = NULL;
-    }
-    if (h->teecli_dl) {
-        dlclose(h->teecli_dl);
-        h->teecli_dl = NULL;
-    }
+    h->hmi_dev    = NULL;
+    h->goodix_dl  = NULL;
+    h->gf_core_dl = NULL;
+    h->teecli_dl  = NULL;
 
     if (h->chal_cv_inited) {
         pthread_cond_destroy(&h->chal_cv);
@@ -2204,9 +3108,53 @@ void dijun_goodix_hal_close(struct dijun_goodix_hal *h)
     free(h);
 }
 
+void dijun_goodix_hal_close(struct dijun_goodix_hal *h)
+{
+    if (!h) return;
+
+    pthread_once(&g_hmi_cb_drain_cv_once, init_hmi_cb_drain_cv);
+
+    struct timespec deadline;
+    bool have_deadline = (clock_gettime(g_hmi_cb_drain_clk, &deadline) == 0);
+    if (have_deadline) {
+        uint32_t drain_ms = resolve_close_drain_ms();
+        deadline.tv_sec  += (time_t)(drain_ms / 1000u);
+        deadline.tv_nsec += (long)(drain_ms % 1000u) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec  += 1;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+
+    bool defer_to_cb = false;
+    pthread_mutex_lock(&g_hmi_cb_mu);
+    h->closing = true;
+    if (g_hmi_owner == h) {
+        g_hmi_owner = NULL;
+    }
+    while (h->cb_inflight > 0u) {
+        int wrc = have_deadline
+                  ? pthread_cond_timedwait(&g_hmi_cb_drain_cv, &g_hmi_cb_mu, &deadline)
+                  : pthread_cond_wait(&g_hmi_cb_drain_cv, &g_hmi_cb_mu);
+        if (wrc == ETIMEDOUT && h->cb_inflight > 0u) {
+            /* Bound close latency so a wedged Binder callback cannot hang bridge_event_loop;
+             * hand ownership to the last unwinding callback to avoid any UAF or leak. */
+            h->deferred_free = true;
+            defer_to_cb = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_hmi_cb_mu);
+
+    if (defer_to_cb) {
+        return;
+    }
+    finalize_hal_release(h, false, false);
+}
+
 uint32_t dijun_goodix_hal_ready_mask(const struct dijun_goodix_hal *h)
 {
-    return h ? h->ready_mask : DIJUN_FP_HW_READY_NONE;
+    return hal_load_ready_mask(h);
 }
 
 int32_t dijun_goodix_hal_mfp_pid(const struct dijun_goodix_hal *h)
@@ -2231,45 +3179,62 @@ bool dijun_goodix_hal_hw_gatekeeper_online(const struct dijun_goodix_hal *h)
     return h ? __atomic_load_n(&h->hw_gatekeeper_online, __ATOMIC_ACQUIRE) : false;
 }
 
+bool dijun_goodix_hal_is_locally_ready(const struct dijun_goodix_hal *h)
+{
+    if (!h || __atomic_load_n(&h->binder_wedged, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    return hal_load_ready_mask(h) != DIJUN_FP_HW_READY_NONE;
+}
+
 bool dijun_goodix_hal_is_alive(const struct dijun_goodix_hal *h)
 {
-    if (!h || h->ready_mask == DIJUN_FP_HW_READY_NONE) {
+    if (!h || __atomic_load_n(&h->binder_wedged, __ATOMIC_ACQUIRE)) {
         return false;
     }
     if (h->test_ops) {
+        if (h->ready_mask == DIJUN_FP_HW_READY_NONE) {
+            return false;
+        }
         if (h->test_ops->is_alive) {
             return h->test_ops->is_alive(h->test_ops->driver_ctx);
         }
         return true;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
-        if (!h->fp_svc || !h->session_binder) {
-            return false;
-        }
-        if (h->bsyms.isAlive &&
-            (!h->bsyms.isAlive(h->fp_svc) || !h->bsyms.isAlive(h->session_binder))) {
-            return false;
-        }
-        if (h->bsyms.ping &&
-            (h->bsyms.ping(h->fp_svc) != 0 || h->bsyms.ping(h->session_binder) != 0)) {
-            return false;
-        }
-        if (h->bsyms.checkService) {
+    pthread_mutex_lock(&((struct dijun_goodix_hal *)(uintptr_t)h)->mu);
+    uint32_t rmask = hal_load_ready_mask(h);
+    AIBinder *fp_svc = hal_acquire_binder_locked(h, h->fp_svc);
+    AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
+    pthread_mutex_unlock(&((struct dijun_goodix_hal *)(uintptr_t)h)->mu);
+    bool alive = true;
+    if (rmask == DIJUN_FP_HW_READY_NONE) {
+        alive = false;
+    } else if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
+        if (!fp_svc || !sess) {
+            alive = false;
+        } else if (h->bsyms.isAlive &&
+                   (!h->bsyms.isAlive(fp_svc) || !h->bsyms.isAlive(sess))) {
+            alive = false;
+        } else if (h->bsyms.ping &&
+                   (h->bsyms.ping(fp_svc) != 0 || h->bsyms.ping(sess) != 0)) {
+            alive = false;
+        } else if (h->bsyms.checkService) {
             AIBinder *probe = h->bsyms.checkService(OS4_FP_AIDL_IFINGERPRINT_DESC "/default");
             if (!probe) {
-                return false;
-            }
-            if (h->bsyms.decStrong) {
+                alive = false;
+            } else if (h->bsyms.decStrong) {
                 h->bsyms.decStrong(probe);
             }
         }
-    } else if ((h->ready_mask & DIJUN_FP_HW_READY_GOODIX_HMI) != 0u) {
+    } else if ((rmask & DIJUN_FP_HW_READY_GOODIX_HMI) != 0u) {
         /* If mfp-daemon came online after Engine 2 fallback, force reprobe to Engine 1 AIDL V4. */
         if (find_mfp_daemon_pid() > 1) {
-            return false;
+            alive = false;
         }
     }
-    return true;
+    hal_release_binder(h, sess);
+    hal_release_binder(h, fp_svc);
+    return alive;
 }
 
 const char *dijun_goodix_hal_probe_diag(const struct dijun_goodix_hal *h)
@@ -2296,9 +3261,41 @@ int dijun_goodix_hal_copy_enroll_diag(struct dijun_goodix_hal *h, char *out, siz
     return 0;
 }
 
+int dijun_goodix_hal_copy_auth_diag(struct dijun_goodix_hal *h, char *out, size_t cap)
+{
+    if (!out || cap == 0u) {
+        return -EINVAL;
+    }
+    out[0] = '\0';
+    if (!h) {
+        snprintf(out, cap, "hal_null");
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&h->mu);
+    snprintf(out, cap, "%s", h->last_auth_diag[0] ? h->last_auth_diag : "none");
+    pthread_mutex_unlock(&h->mu);
+    return 0;
+}
+
+int dijun_goodix_hal_copy_ptr_diag(struct dijun_goodix_hal *h, char *out, size_t cap)
+{
+    if (!out || cap == 0u) {
+        return -EINVAL;
+    }
+    out[0] = '\0';
+    if (!h) {
+        snprintf(out, cap, "hal_null");
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&h->mu);
+    snprintf(out, cap, "%s", h->last_ptr_diag[0] ? h->last_ptr_diag : "none");
+    pthread_mutex_unlock(&h->mu);
+    return 0;
+}
+
 int dijun_goodix_hal_set_group(struct dijun_goodix_hal *h, uint32_t uid)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     uint32_t eff_uid = uid ? uid : 100u;
     if (h->test_ops) {
         h->active_uid = eff_uid;
@@ -2334,7 +3331,7 @@ static void fire_and_release_cancel_binder(struct dijun_goodix_hal *h, AIBinder 
 
 static void cancel_pending_aidl_signal(struct dijun_goodix_hal *h)
 {
-    if (!h || (h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
+    if (!h || (hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
         return;
     }
     pthread_mutex_lock(&h->mu);
@@ -2351,20 +3348,23 @@ static void cancel_pending_aidl_signal(struct dijun_goodix_hal *h)
 
 static int request_aidl_ta_challenge(struct dijun_goodix_hal *h, uint64_t *out_ta_challenge)
 {
-    if (!h || !h->session_binder || !out_ta_challenge) {
+    if (!h || !out_ta_challenge) {
         return -ENODEV;
     }
     *out_ta_challenge = 0ULL;
+
+    pthread_mutex_lock(&h->mu);
+    AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
+    pthread_mutex_unlock(&h->mu);
+    if (!sess) {
+        return -ENODEV;
+    }
 
     pthread_mutex_lock(&h->chal_mu);
     h->ta_challenge         = 0ULL;
     h->ta_challenge_valid   = false;
     h->ta_challenge_pending = true;
     pthread_mutex_unlock(&h->chal_mu);
-
-    pthread_mutex_lock(&h->mu);
-    AIBinder *sess = h->session_binder;
-    pthread_mutex_unlock(&h->mu);
 
     AParcel *in = NULL, *out = NULL;
     binder_status_t prep_rc = -1, tx_rc = -1;
@@ -2381,6 +3381,7 @@ static int request_aidl_ta_challenge(struct dijun_goodix_hal *h, uint64_t *out_t
     }
     if (in) h->bsyms.AParcel_delete(in);
     if (out) h->bsyms.AParcel_delete(out);
+    hal_release_binder(h, sess);
 
     if (!tx_ok) {
         pthread_mutex_lock(&h->chal_mu);
@@ -2425,25 +3426,54 @@ static int request_aidl_ta_challenge(struct dijun_goodix_hal *h, uint64_t *out_t
 
 int dijun_goodix_hal_revoke_challenge(struct dijun_goodix_hal *h)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
+    uint64_t t0 = hal_mono_ms_now();
     pthread_mutex_lock(&h->chal_mu);
     uint64_t chal = h->active_ta_challenge;
-    h->active_ta_challenge = 0ULL;
-    h->ta_challenge_valid  = false;
-    h->ta_challenge        = 0ULL;
+    uint64_t completed_chal = h->enroll_completed_chal;
+    h->active_ta_challenge   = 0ULL;
+    h->enroll_completed_chal = 0ULL;
+    if (chal != 0ULL) {
+        h->last_revoked_ta_challenge = chal;
+    }
+    h->ta_challenge_valid    = false;
+    h->ta_challenge          = 0ULL;
     pthread_mutex_unlock(&h->chal_mu);
 
     if (chal == 0ULL) {
+        hal_emit_diag(h, "revoke_challenge_tx_done rc=0 had_chal=0 elapsed_ms=0");
         return 0;
     }
     if (h->test_ops) {
-        return h->test_ops->revoke_challenge
-               ? h->test_ops->revoke_challenge(h->test_ops->driver_ctx, chal)
-               : 0;
+        int trc = h->test_ops->revoke_challenge
+                  ? h->test_ops->revoke_challenge(h->test_ops->driver_ctx, chal)
+                  : 0;
+        uint64_t t1 = hal_mono_ms_now();
+        hal_emit_diag(h, "revoke_challenge_tx_done rc=%d had_chal=1 test_ops=1 elapsed_ms=%llu",
+                      trc, (unsigned long long)(t1 >= t0 ? (t1 - t0) : 0ULL));
+        return trc;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
+        if (__atomic_load_n(&h->binder_wedged, __ATOMIC_ACQUIRE)) {
+            hal_emit_diag(h, "revoke_challenge_tx_done rc=%d had_chal=1 skipped=binder_wedged elapsed_ms=0",
+                          -ETIMEDOUT);
+            return -ETIMEDOUT;
+        }
+        if (completed_chal != 0ULL && chal == completed_chal) {
+            const char *force_env = getenv("DIJUN_FP_FORCE_POST_ENROLL_REVOKE");
+            if (!force_env || strcmp(force_env, "1") != 0) {
+                /* R8-r7: On OS4.0.5.0 mfp-daemon, ISession::revokeChallenge after enroll
+                 * completion (remaining==0) wedges WorkerThread inside libgf_hal.so
+                 * invokeCommand(cmd=1000, sub=15, len=40) holding ctx+0x50, stalling
+                 * subsequent authenticate() and createSession(). Local challenge and
+                 * HAT are already cleared/scrubbed; every new enroll calls
+                 * generateChallenge() and Gatekeeper HAT verification. */
+                hal_emit_diag(h, "revoke_challenge_tx_done rc=0 had_chal=1 skipped=post_enroll_completed elapsed_ms=0");
+                return 0;
+            }
+        }
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
         pthread_mutex_unlock(&h->mu);
         AParcel *in = NULL, *out = NULL;
         int rc = -EIO;
@@ -2456,10 +3486,19 @@ int dijun_goodix_hal_revoke_challenge(struct dijun_goodix_hal *h)
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
+        bool had_sess = (sess != NULL);
+        hal_release_binder(h, sess);
+        uint64_t t1 = hal_mono_ms_now();
+        hal_emit_diag(h, "revoke_challenge_tx_done rc=%d had_chal=1 has_sess=%d elapsed_ms=%llu",
+                      rc, had_sess ? 1 : 0, (unsigned long long)(t1 >= t0 ? (t1 - t0) : 0ULL));
         return rc;
     }
     if (h->hmi_dev && h->hmi_dev->revoke_challenge) {
-        return h->hmi_dev->revoke_challenge(h->hmi_dev, chal);
+        int hrc = h->hmi_dev->revoke_challenge(h->hmi_dev, chal);
+        uint64_t t1 = hal_mono_ms_now();
+        hal_emit_diag(h, "revoke_challenge_tx_done rc=%d had_chal=1 hmi=1 elapsed_ms=%llu",
+                      hrc, (unsigned long long)(t1 >= t0 ? (t1 - t0) : 0ULL));
+        return hrc;
     }
     return 0;
 }
@@ -2468,7 +3507,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
                             const uint8_t bridge_key[32])
 {
     (void)bridge_key; /* Local software HMAC signing is permanently forbidden! */
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     uint32_t eff_uid = uid ? uid : 100u;
     (void)dijun_goodix_hal_set_group(h, eff_uid);
 
@@ -2522,6 +3561,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         }
         pthread_mutex_lock(&h->chal_mu);
         h->active_ta_challenge = ta_chal;
+        h->enroll_completed_chal = 0ULL;
         pthread_mutex_unlock(&h->chal_mu);
         int trc = h->test_ops->enroll
                   ? h->test_ops->enroll(h->test_ops->driver_ctx, hat69, eff_uid, 60u)
@@ -2541,7 +3581,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         return trc;
     }
 
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         /* FP-BUG-01: Idempotently cancel any previous dangling session operation first */
         cancel_pending_aidl_signal(h);
         (void)dijun_goodix_hal_revoke_challenge(h);
@@ -2552,6 +3592,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         }
         pthread_mutex_lock(&h->chal_mu);
         h->active_ta_challenge = ta_chal;
+        h->enroll_completed_chal = 0ULL;
         pthread_mutex_unlock(&h->chal_mu);
 
         struct gk_aidl_hat gh;
@@ -2569,7 +3610,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         arm_fod_engine_for_active_op(h, true);
 
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
         uint64_t launch_seq = ++h->op_launch_seq;
         pthread_mutex_unlock(&h->mu);
 
@@ -2603,6 +3644,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
+        hal_release_binder(h, sess);
         if (rc != 0) {
             hal_set_enroll_diag(h, "isession_enroll_fail st=%s prep=%d wh=%d tx=%d ex=%d svc=%d bs=%d",
                                 fail_stage, (int)prep_rc, write_hat_ok ? 1 : 0, (int)tx_rc,
@@ -2659,11 +3701,18 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         }
         pthread_mutex_lock(&h->chal_mu);
         h->active_ta_challenge = ta_chal;
+        h->enroll_completed_chal = 0ULL;
         pthread_mutex_unlock(&h->chal_mu);
+        pthread_mutex_lock(&h->mu);
+        h->active_biometric_op = true;
+        pthread_mutex_unlock(&h->mu);
         int hmi_rc = h->hmi_dev->enroll(h->hmi_dev, hat69, eff_uid, 60u);
         wipe_local_bytes(&gh, sizeof(gh));
         wipe_local_bytes(hat69, sizeof(hat69));
         if (hmi_rc != 0) {
+            pthread_mutex_lock(&h->mu);
+            h->active_biometric_op = false;
+            pthread_mutex_unlock(&h->mu);
             hal_set_enroll_diag(h, "hmi_enroll_fail rc=%d", hmi_rc);
             pthread_mutex_lock(&h->chal_mu);
             h->active_ta_challenge = 0ULL;
@@ -2676,50 +3725,70 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         }
         return hmi_rc;
     }
-    hal_set_enroll_diag(h, "enroll_no_backend ready_mask=0x%x", h->ready_mask);
+    hal_set_enroll_diag(h, "enroll_no_backend ready_mask=0x%x", hal_load_ready_mask(h));
     return -ENODEV;
 }
 
 int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint64_t operation_id)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     uint32_t eff_uid = uid ? uid : 100u;
     (void)dijun_goodix_hal_set_group(h, eff_uid);
 
     if (h->test_ops) {
-        return h->test_ops->authenticate
-               ? h->test_ops->authenticate(h->test_ops->driver_ctx, operation_id, eff_uid)
-               : -ENOTSUP;
+        int trc = h->test_ops->authenticate
+                  ? h->test_ops->authenticate(h->test_ops->driver_ctx, operation_id, eff_uid)
+                  : -ENOTSUP;
+        hal_set_auth_diag(h, "rc=%d st=%s prep=0 tx=0 ex=0 svc=0 has_cancel_tok=0",
+                          trc, trc == 0 ? "test_ok" : "test_fail");
+        return trc;
     }
 
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         /* FP-BUG-01: Send ICancellationSignal::cancel(tx=1) on any stale session op before new authenticate */
         cancel_pending_aidl_signal(h);
         arm_fod_engine_for_active_op(h, true);
 
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
         uint64_t launch_seq = ++h->op_launch_seq;
         pthread_mutex_unlock(&h->mu);
 
         AParcel *in = NULL, *out = NULL;
         AIBinder *cand_cancel = NULL;
         int rc = -EIO;
-        if (sess != NULL &&
-            h->bsyms.prepareTransaction(sess, &in) == 0 &&
-            h->bsyms.writeInt64(in, (int64_t)operation_id) == 0 &&
-            h->bsyms.transact(sess, OS4_FP_SESS_TX_AUTHENTICATE, &in, &out, 0u) == 0 &&
-            check_out_status_ok(&h->bsyms, out)) {
-            if (h->bsyms.readStrongBinder(out, &cand_cancel) == 0 && cand_cancel != NULL) {
-                if (!h->bsyms.associateClass(cand_cancel, h->cls_icancel)) {
-                    h->bsyms.decStrong(cand_cancel);
-                    cand_cancel = NULL;
+        binder_status_t prep_rc = -1, tx_rc = -1;
+        struct aidl_status_diag st_diag = { false, -1, 0, -1 };
+        const char *fail_stage = "sess_null";
+        if (sess != NULL) {
+            prep_rc = h->bsyms.prepareTransaction(sess, &in);
+            if (prep_rc != 0) {
+                fail_stage = "prep";
+            } else if (h->bsyms.writeInt64(in, (int64_t)operation_id) != 0) {
+                fail_stage = "write_opid";
+            } else if ((tx_rc = h->bsyms.transact(sess, OS4_FP_SESS_TX_AUTHENTICATE, &in, &out, 0u)) != 0) {
+                fail_stage = "transact";
+            } else if (!read_out_status_diag(&h->bsyms, out, &st_diag)) {
+                fail_stage = "aidl_status";
+            } else {
+                if (h->bsyms.readStrongBinder(out, &cand_cancel) == 0 && cand_cancel != NULL) {
+                    if (!h->bsyms.associateClass(cand_cancel, h->cls_icancel)) {
+                        h->bsyms.decStrong(cand_cancel);
+                        cand_cancel = NULL;
+                    }
                 }
+                fail_stage = "ok";
+                rc = 0;
             }
-            rc = 0;
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
+        hal_release_binder(h, sess);
+
+        hal_set_auth_diag(h, "rc=%d st=%s prep=%d tx=%d ex=%d svc=%d bs=%d has_cancel_tok=%d",
+                          rc, fail_stage, (int)prep_rc, (int)tx_rc,
+                          (int)st_diag.ex_code, (int)st_diag.svc_err,
+                          (int)st_diag.status_code, cand_cancel != NULL ? 1 : 0);
 
         if (cand_cancel != NULL) {
             AIBinder *immediate_cancel = NULL;
@@ -2746,23 +3815,44 @@ int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint
     }
 
     if (h->hmi_dev && h->hmi_dev->authenticate) {
-        return h->hmi_dev->authenticate(h->hmi_dev, operation_id, eff_uid);
+        pthread_mutex_lock(&h->mu);
+        h->active_biometric_op = true;
+        pthread_mutex_unlock(&h->mu);
+        int hrc = h->hmi_dev->authenticate(h->hmi_dev, operation_id, eff_uid);
+        if (hrc != 0) {
+            pthread_mutex_lock(&h->mu);
+            h->active_biometric_op = false;
+            pthread_mutex_unlock(&h->mu);
+        }
+        hal_set_auth_diag(h, "rc=%d st=%s prep=0 tx=0 ex=0 svc=0 has_cancel_tok=0",
+                          hrc, hrc == 0 ? "hmi_ok" : "hmi_fail");
+        return hrc;
     }
+    hal_set_auth_diag(h, "rc=-19 st=no_backend prep=-1 tx=-1 ex=-1 svc=0 has_cancel_tok=0");
     return -ENODEV;
 }
 
 int dijun_goodix_hal_cancel(struct dijun_goodix_hal *h)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    uint32_t rmask = hal_load_ready_mask(h);
+    if (!h || rmask == 0u) return -ENODEV;
     if (h->test_ops) {
         return h->test_ops->cancel ? h->test_ops->cancel(h->test_ops->driver_ctx) : 0;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         cancel_pending_aidl_signal(h);
         arm_fod_engine_for_active_op(h, false);
         return 0;
     }
     if (h->hmi_dev && h->hmi_dev->cancel) {
+        pthread_mutex_lock(&h->mu);
+        bool had_down = h->aidl_ptr_down_sent;
+        h->active_biometric_op = false;
+        h->aidl_ptr_down_sent  = false;
+        pthread_mutex_unlock(&h->mu);
+        if (had_down && h->hmi_dev->goodix_ext_cmd) {
+            (void)h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 1, 0);
+        }
         return h->hmi_dev->cancel(h->hmi_dev);
     }
     return -ENODEV;
@@ -2770,13 +3860,14 @@ int dijun_goodix_hal_cancel(struct dijun_goodix_hal *h)
 
 int dijun_goodix_hal_enumerate(struct dijun_goodix_hal *h)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    uint32_t rmask = hal_load_ready_mask(h);
+    if (!h || rmask == 0u) return -ENODEV;
     if (h->test_ops) {
         return h->test_ops->enumerate ? h->test_ops->enumerate(h->test_ops->driver_ctx) : 0;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
         pthread_mutex_unlock(&h->mu);
         AParcel *in = NULL, *out = NULL;
         int rc = -EIO;
@@ -2788,6 +3879,7 @@ int dijun_goodix_hal_enumerate(struct dijun_goodix_hal *h)
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
+        hal_release_binder(h, sess);
         return rc;
     }
     if (h->hmi_dev && h->hmi_dev->enumerate) {
@@ -2798,13 +3890,14 @@ int dijun_goodix_hal_enumerate(struct dijun_goodix_hal *h)
 
 int dijun_goodix_hal_remove(struct dijun_goodix_hal *h, const uint32_t *fids, uint32_t count)
 {
-    if (!h || h->ready_mask == 0u || !fids || count == 0u) return -ENODEV;
+    uint32_t rmask = hal_load_ready_mask(h);
+    if (!h || rmask == 0u || !fids || count == 0u) return -ENODEV;
     if (h->test_ops) {
         return h->test_ops->remove ? h->test_ops->remove(h->test_ops->driver_ctx, fids, count) : 0;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
         pthread_mutex_unlock(&h->mu);
         AParcel *in = NULL, *out = NULL;
         int rc = -EIO;
@@ -2821,6 +3914,7 @@ int dijun_goodix_hal_remove(struct dijun_goodix_hal *h, const uint32_t *fids, ui
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
+        hal_release_binder(h, sess);
         return rc;
     }
     if (h->hmi_dev && h->hmi_dev->remove) {
@@ -2834,7 +3928,7 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
 {
     (void)uid;
     (void)bridge_key;
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     struct gk_aidl_hat gh;
     uint8_t hat69[69];
     memset(&gh, 0, sizeof(gh));
@@ -2861,9 +3955,9 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
         wipe_local_bytes(hat69, sizeof(hat69));
         return -EACCES;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
         pthread_mutex_unlock(&h->mu);
         AParcel *in = NULL, *out = NULL;
         int rc = -EIO;
@@ -2876,6 +3970,7 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
+        hal_release_binder(h, sess);
         wipe_local_bytes(&gh, sizeof(gh));
         wipe_local_bytes(hat69, sizeof(hat69));
         return rc;
@@ -2892,31 +3987,55 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
 int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t y,
                                   uint32_t minor, uint32_t major)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     int32_t cx = x > 0 ? x : DIJUN_FP_PHYS_SENSOR_CX_PX;
     int32_t cy = y > 0 ? y : DIJUN_FP_PHYS_SENSOR_CY_PX;
     uint32_t mi = minor ? minor : 64u;
     uint32_t ma = major ? major : 64u;
 
     if (h->test_ops) {
-        return h->test_ops->pointer_down
-               ? h->test_ops->pointer_down(h->test_ops->driver_ctx, cx, cy, mi, ma)
-               : 0;
+        int trc = h->test_ops->pointer_down
+                  ? h->test_ops->pointer_down(h->test_ops->driver_ctx, cx, cy, mi, ma)
+                  : 0;
+        pthread_mutex_lock(&h->mu);
+        bool scr_on = h->screen_is_on;
+        pthread_mutex_unlock(&h->mu);
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=0 tx_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, trc);
+        return trc;
     }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
+    if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         /* Snapshot session_binder and transact OUTSIDE h->mu so nested/reentrant Binder
          * callbacks (e.g. ISessionCallback::onAuthenticationSucceeded) never deadlock on h->mu! */
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        AIBinder *sess    = hal_acquire_binder_locked(h, h->session_binder);
         bool is_active_op = h->active_biometric_op;
         bool scr_on       = h->screen_is_on;
+        bool was_armed    = h->fod_press_armed;
         pthread_mutex_unlock(&h->mu);
-        if (is_active_op) {
-            (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
-            (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
-            (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
-            sync_fod_press_sysfs_fallback(true);
+        /* R3.1-E1 Defect #1: NEVER flood mfp-daemon ISession with idle onPointerDown/onUiReady
+         * when no biometric operation is active! */
+        if (!is_active_op) {
+            hal_release_binder(h, sess);
+            hal_set_ptr_diag(h, "active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                             scr_on ? 1 : 0);
+            return 0;
         }
+        bool need_clear_before_down = was_armed;
+#ifndef DIJUN_HOST_TEST_BUILD
+        if (!need_clear_before_down && kernel_fod_press_status_is_stuck_high()) {
+            need_clear_before_down = true;
+        }
+#endif
+        if (need_clear_before_down) {
+            /* Guarantee clean 0->1 rising edge on fod_press_status if a prior up was lost. */
+            (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
+        }
+        (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
+        (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
+        (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
+        int fprc = sync_fod_press_sysfs_fallback(h, true, cx, cy, mi, ma);
+
         AParcel *in = NULL, *out = NULL;
         int rc = -EIO;
         if (sess != NULL &&
@@ -2932,51 +4051,292 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
         }
         if (in) h->bsyms.AParcel_delete(in);
         if (out) h->bsyms.AParcel_delete(out);
-        /* Ultrasonic requires zero HBM spot, notify onUiReady immediately */
-        in = NULL; out = NULL;
-        if (sess != NULL && h->bsyms.prepareTransaction(sess, &in) == 0) {
-            (void)h->bsyms.transact(sess, OS4_FP_SESS_TX_UI_READY, &in, &out, 0u);
+        int ui_rc = rc;
+        if (rc == 0) {
+            pthread_mutex_lock(&h->mu);
+            h->aidl_ptr_down_sent = true;
+            pthread_mutex_unlock(&h->mu);
+            /* Ultrasonic requires zero HBM spot, notify onUiReady immediately */
+            in = NULL; out = NULL;
+            ui_rc = -EIO;
+            if (sess != NULL && h->bsyms.prepareTransaction(sess, &in) == 0) {
+                if (h->bsyms.transact(sess, OS4_FP_SESS_TX_UI_READY, &in, &out, 0u) == 0 &&
+                    check_out_status_ok(&h->bsyms, out)) {
+                    ui_rc = 0;
+                }
+            }
+            if (in) h->bsyms.AParcel_delete(in);
+            if (out) h->bsyms.AParcel_delete(out);
         }
-        if (in) h->bsyms.AParcel_delete(in);
-        if (out) h->bsyms.AParcel_delete(out);
+        hal_release_binder(h, sess);
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=%d tx_rc=%d ui_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, fprc, rc, ui_rc);
         return rc;
     }
     if (h->hmi_dev && h->hmi_dev->goodix_ext_cmd) {
+        pthread_mutex_lock(&h->mu);
+        bool is_active_op = h->active_biometric_op;
+        bool scr_on       = h->screen_is_on;
+        pthread_mutex_unlock(&h->mu);
+        if (!is_active_op) {
+            hal_set_ptr_diag(h, "active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                             scr_on ? 1 : 0);
+            return 0;
+        }
         (void)h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 2, cx);
         (void)h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 3, cy);
-        return h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 1, 1);
+        int rc = h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 1, 1);
+        pthread_mutex_lock(&h->mu);
+        if (rc == 0) {
+            h->aidl_ptr_down_sent = true;
+        }
+        pthread_mutex_unlock(&h->mu);
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=0 tx_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, rc);
+        return rc;
     }
     return -ENODEV;
 }
 
 int dijun_goodix_hal_pointer_up(struct dijun_goodix_hal *h)
 {
-    if (!h || h->ready_mask == 0u) return -ENODEV;
+    uint32_t rmask = hal_load_ready_mask(h);
+    if (!h || rmask == 0u) return -ENODEV;
     if (h->test_ops) {
-        return h->test_ops->pointer_up ? h->test_ops->pointer_up(h->test_ops->driver_ctx) : 0;
-    }
-    if ((h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u && h->session_binder) {
-        sync_fod_press_sysfs_fallback(false);
+        int trc = h->test_ops->pointer_up ? h->test_ops->pointer_up(h->test_ops->driver_ctx) : 0;
         pthread_mutex_lock(&h->mu);
-        AIBinder *sess = h->session_binder;
+        bool scr_on = h->screen_is_on;
         pthread_mutex_unlock(&h->mu);
-        AParcel *in = NULL, *out = NULL;
-        int rc = -EIO;
-        if (sess != NULL &&
-            h->bsyms.prepareTransaction(sess, &in) == 0 &&
-            h->bsyms.writeInt32(in, 0) == 0 &&
-            h->bsyms.transact(sess, OS4_FP_SESS_TX_POINTER_UP, &in, &out, 0u) == 0 &&
-            check_out_status_ok(&h->bsyms, out)) {
-            rc = 0;
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=0 tx_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, trc);
+        return trc;
+    }
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
+        pthread_mutex_lock(&h->mu);
+        bool is_active_op  = h->active_biometric_op;
+        bool scr_on        = h->screen_is_on;
+        bool was_armed     = h->fod_press_armed;
+        bool was_aidl_down = h->aidl_ptr_down_sent;
+        /* R3.1-E1 Defect #1 + paired-up invariant:
+         * Suppress idle onPointerUp when no op is active AND no prior down/fod_press is pending.
+         * If a press was in flight when the op finished or canceled, MUST pair 0x81 + onPointerUp! */
+        if (!is_active_op && !was_armed && !was_aidl_down) {
+            pthread_mutex_unlock(&h->mu);
+            hal_set_ptr_diag(h, "active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                             scr_on ? 1 : 0);
+            return 0;
         }
-        if (in) h->bsyms.AParcel_delete(in);
-        if (out) h->bsyms.AParcel_delete(out);
+        AIBinder *sess        = hal_acquire_binder_locked(h, h->session_binder);
+        h->fod_press_armed    = false;
+        h->aidl_ptr_down_sent = false;
+        pthread_mutex_unlock(&h->mu);
+
+        int fprc = 0;
+        if (was_armed || getenv("DIJUN_FOD_PRESS_SYSFS_PATH") != NULL) {
+            fprc = sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
+        }
+        int rc = 0;
+        if (was_aidl_down || is_active_op) {
+            rc = send_aidl_pointer_up_raw(h, sess);
+        }
+        hal_release_binder(h, sess);
+        hal_set_ptr_diag(h, "active_op=%d scr_on=%d fod_press_rc=%d tx_rc=%d suppressed=0 paired=%d",
+                         is_active_op ? 1 : 0, scr_on ? 1 : 0, fprc, rc,
+                         (!is_active_op && (was_armed || was_aidl_down)) ? 1 : 0);
         return rc;
     }
     if (h->hmi_dev && h->hmi_dev->goodix_ext_cmd) {
-        return h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 1, 0);
+        pthread_mutex_lock(&h->mu);
+        bool is_active_op  = h->active_biometric_op;
+        bool was_aidl_down = h->aidl_ptr_down_sent;
+        bool scr_on        = h->screen_is_on;
+        if (!is_active_op && !was_aidl_down) {
+            pthread_mutex_unlock(&h->mu);
+            hal_set_ptr_diag(h, "active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                             scr_on ? 1 : 0);
+            return 0;
+        }
+        h->aidl_ptr_down_sent = false;
+        pthread_mutex_unlock(&h->mu);
+        int rc = h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 1, 0);
+        hal_set_ptr_diag(h, "active_op=%d scr_on=%d fod_press_rc=0 tx_rc=%d suppressed=0",
+                         is_active_op ? 1 : 0, scr_on ? 1 : 0, rc);
+        return rc;
     }
     return -ENODEV;
+}
+
+int dijun_goodix_hal_reset_session(struct dijun_goodix_hal *h)
+{
+    uint32_t rmask = hal_load_ready_mask(h);
+    if (!h || rmask == 0u) return -ENODEV;
+    if (h->test_ops) {
+        return h->test_ops->reset_session
+               ? h->test_ops->reset_session(h->test_ops->driver_ctx)
+               : 0;
+    }
+    pthread_mutex_lock(&h->mu);
+    rmask = hal_load_ready_mask(h);
+    AIBinder *fp_svc = hal_acquire_binder_locked(h, h->fp_svc);
+    pthread_mutex_unlock(&h->mu);
+    if ((rmask & DIJUN_FP_HW_READY_MFP_AIDL) == 0u || !fp_svc) {
+        hal_release_binder(h, fp_svc);
+        return -ENOTSUP;
+    }
+    if (h->bsyms.isAlive && !h->bsyms.isAlive(fp_svc)) {
+        pthread_mutex_lock(&h->mu);
+        __atomic_fetch_and(&h->ready_mask, ~DIJUN_FP_HW_READY_MFP_AIDL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&h->mu);
+        hal_release_binder(h, fp_svc);
+        return -EPIPE;
+    }
+
+    if (__atomic_load_n(&h->binder_wedged, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&h->mu);
+        __atomic_fetch_and(&h->ready_mask, ~DIJUN_FP_HW_READY_MFP_AIDL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&h->mu);
+        hal_release_binder(h, fp_svc);
+        return -ETIMEDOUT;
+    }
+
+    uint64_t s0 = hal_mono_ms_now();
+    cancel_pending_aidl_signal(h);
+    uint64_t s1 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=cancel_signal phase=done elapsed_ms=%llu",
+                  (unsigned long long)(s1 >= s0 ? (s1 - s0) : 0ULL));
+
+    pthread_mutex_lock(&h->mu);
+    h->active_biometric_op = false;
+    pthread_mutex_unlock(&h->mu);
+
+    hal_emit_diag(h, "reset_session_stage stage=disarm_fod_idle phase=start");
+    int drc = dijun_goodix_hal_disarm_fod_idle(h, true);
+    uint64_t s2 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=disarm_fod_idle phase=done rc=%d elapsed_ms=%llu",
+                  drc, (unsigned long long)(s2 >= s1 ? (s2 - s1) : 0ULL));
+
+    pthread_mutex_lock(&h->mu);
+    AIBinder *old_sess = h->session_binder;
+    h->session_binder      = NULL;
+    h->active_biometric_op = false;
+    h->aidl_ptr_down_sent  = false;
+    h->fod_press_armed     = false;
+    bool scr_on            = h->screen_is_on;
+    pthread_mutex_unlock(&h->mu);
+
+    uint64_t c0 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=isession_close phase=start has_sess=%d",
+                  old_sess != NULL ? 1 : 0);
+    binder_status_t close_tx_rc = 0;
+    bool close_timed_out = false;
+    if (old_sess) {
+        uint32_t close_to = resolve_binder_op_timeout_ms("DIJUN_FP_CLOSE_SESSION_TIMEOUT_MS", 1000u);
+        struct hal_timed_binder_res close_res;
+        int crc = run_timed_binder_op(&h->bsyms, HAL_TBO_CLOSE_SESSION,
+                                      old_sess, true, NULL, NULL, 0, 0,
+                                      close_to, &close_res);
+        old_sess = NULL;
+        if (crc == -ETIMEDOUT || close_res.timed_out) {
+            close_tx_rc = -ETIMEDOUT;
+            close_timed_out = true;
+        } else if (crc != 0) {
+            close_tx_rc = crc;
+        } else {
+            close_tx_rc = (close_res.prep_rc == 0) ? close_res.tx_rc : close_res.prep_rc;
+        }
+    }
+    uint64_t c1 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=isession_close phase=done tx_rc=%d timed_out=%d elapsed_ms=%llu",
+                  (int)close_tx_rc, close_timed_out ? 1 : 0,
+                  (unsigned long long)(c1 >= c0 ? (c1 - c0) : 0ULL));
+    if (close_timed_out) {
+        __atomic_store_n(&h->binder_wedged, true, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&h->mu);
+        __atomic_fetch_and(&h->ready_mask, ~DIJUN_FP_HW_READY_MFP_AIDL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&h->mu);
+        hal_release_binder(h, fp_svc);
+        hal_emit_diag(h, "reset_session_stage stage=create_session phase=abort reason=close_timed_out");
+        return -ETIMEDOUT;
+    }
+
+    pthread_mutex_lock(&g_hmi_cb_mu);
+    AIBinder *cb_b = hal_acquire_binder_locked(h, h->cb_binder);
+    pthread_mutex_unlock(&g_hmi_cb_mu);
+    if (!cb_b) {
+        hal_release_binder(h, fp_svc);
+        hal_emit_diag(h, "reset_session_stage stage=create_session phase=abort reason=no_cb_binder");
+        return -ENODEV;
+    }
+
+    uint64_t cs0 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=create_session phase=start");
+    AIBinder *new_sess = NULL;
+    const int32_t android_user_id = 0;
+    int tries_done = 0;
+    binder_status_t last_cs_tx = -1;
+    struct aidl_status_diag last_cs_diag = { false, -1, 0, -1 };
+    bool cs_timed_out = false;
+    uint32_t cs_to = resolve_binder_op_timeout_ms("DIJUN_FP_CREATE_SESSION_TIMEOUT_MS", 1500u);
+    for (int stry = 1; stry <= 3 && !new_sess; ++stry) {
+        tries_done = stry;
+        struct hal_timed_binder_res cs_res;
+        int csrc = run_timed_binder_op(&h->bsyms, HAL_TBO_CREATE_SESSION,
+                                       fp_svc, false, cb_b, h->cls_isession,
+                                       h->sensor_id, android_user_id, cs_to, &cs_res);
+        if (csrc == -ETIMEDOUT || cs_res.timed_out) {
+            cs_timed_out = true;
+            last_cs_tx = -ETIMEDOUT;
+            last_cs_diag.ok = false;
+            last_cs_diag.status_code = -ETIMEDOUT;
+            break;
+        }
+        last_cs_tx = (csrc != 0) ? csrc : ((cs_res.prep_rc == 0) ? cs_res.tx_rc : cs_res.prep_rc);
+        last_cs_diag = cs_res.st_diag;
+        if (csrc == 0 && cs_res.out_sess != NULL) {
+            new_sess = cs_res.out_sess;
+        }
+#ifndef DIJUN_HOST_TEST_BUILD
+        if (!new_sess && stry < 3) {
+            usleep(40000);
+        }
+#endif
+    }
+    hal_release_binder(h, cb_b);
+    hal_release_binder(h, fp_svc);
+    uint64_t cs1 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=create_session phase=done ok=%d tries=%d tx_rc=%d ex=%d svc=%d st=%d timed_out=%d elapsed_ms=%llu",
+                  new_sess != NULL ? 1 : 0, tries_done, (int)last_cs_tx,
+                  (int)last_cs_diag.ex_code, (int)last_cs_diag.svc_err, (int)last_cs_diag.status_code,
+                  cs_timed_out ? 1 : 0,
+                  (unsigned long long)(cs1 >= cs0 ? (cs1 - cs0) : 0ULL));
+    if (!new_sess) {
+        if (cs_timed_out) {
+            __atomic_store_n(&h->binder_wedged, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_lock(&h->mu);
+        __atomic_fetch_and(&h->ready_mask, ~DIJUN_FP_HW_READY_MFP_AIDL, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&h->mu);
+        return cs_timed_out ? -ETIMEDOUT : -EIO;
+    }
+
+    pthread_mutex_lock(&h->mu);
+    AIBinder *prev_race_sess = h->session_binder;
+    h->session_binder = new_sess;
+    pthread_mutex_unlock(&h->mu);
+    if (prev_race_sess && h->bsyms.decStrong) {
+        h->bsyms.decStrong(prev_race_sess);
+    }
+
+    uint64_t x0 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=xmfx_ext_cmd phase=start scr_on=%d", scr_on ? 1 : 0);
+    int pm_rc = xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
+    int anim_rc = xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
+    uint64_t x1 = hal_mono_ms_now();
+    hal_emit_diag(h, "reset_session_stage stage=xmfx_ext_cmd phase=done pm_rc=%d anim_rc=%d elapsed_ms=%llu total_ms=%llu",
+                  pm_rc, anim_rc,
+                  (unsigned long long)(x1 >= x0 ? (x1 - x0) : 0ULL),
+                  (unsigned long long)(x1 >= s0 ? (x1 - s0) : 0ULL));
+    return 0;
 }
 
 void dijun_goodix_hal_notify_screen_state(struct dijun_goodix_hal *h, bool screen_on)
@@ -2988,7 +4348,7 @@ void dijun_goodix_hal_notify_screen_state(struct dijun_goodix_hal *h, bool scree
     h->screen_is_on = screen_on;
     pthread_mutex_unlock(&h->mu);
 
-    if (!h->test_ops && (h->ready_mask & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
+    if (!h->test_ops && (hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         /* powermode=3 (screen ON, 1<<3 & 0x2a != 0) or 1 (AOD/blind-ready, 1<<1 & 0x2a != 0) */
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, screen_on ? 3 : 1);
     }

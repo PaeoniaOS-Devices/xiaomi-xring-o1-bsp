@@ -8,11 +8,15 @@
 #endif
 #include "dijun_aod_renderer.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "dijun_sys.h"
 
@@ -78,19 +82,35 @@ void dijun_aod_fp_micro_offset(uint32_t step, int32_t *out_dx, int32_t *out_dy)
 static int read_small_sysfs_text(const char *path, char *buf, size_t cap)
 {
 	int fd;
-	long n;
+	size_t total = 0u;
+	int eintr_left = 8;
 
 	if (path == NULL || buf == NULL || cap < 2u)
 		return -1;
 	fd = dijun_sys_open_ro(path);
 	if (fd < 0)
 		return -1;
-	n = dijun_sys_read(fd, buf, cap - 1u);
+	while (total < cap - 1u) {
+		long n = dijun_sys_read(fd, buf + total, cap - 1u - total);
+		if (n < 0) {
+			if (errno == EINTR && eintr_left > 0) {
+				eintr_left--;
+				continue;
+			}
+			(void)dijun_sys_close(fd);
+			return -1;
+		}
+		if (n == 0)
+			break;
+		if ((size_t)n > (cap - 1u - total))
+			n = (long)(cap - 1u - total);
+		total += (size_t)n;
+	}
 	(void)dijun_sys_close(fd);
-	if (n <= 0)
+	if (total == 0u)
 		return -1;
-	buf[n] = '\0';
-	return (int)n;
+	buf[total] = '\0';
+	return (int)total;
 }
 
 void dijun_aod_sample_env_info(uint32_t shift_step, struct dijun_aod_frame_info *out_info)
@@ -507,15 +527,15 @@ int dijun_aod_render_frame(uint32_t *pixels, uint32_t width, uint32_t height,
 			local_info.shift_step, 0x0078B8DCu, 0x00487898u);
 	}
 
-	/* Ensure exact ultrasonic sensor center pixel is 0x00000000 (zero optical HBM bright spot) */
-	if (fp_base_cx >= 0 && (uint32_t)fp_base_cx < width &&
-	    fp_base_cy >= 0 && (uint32_t)fp_base_cy < height) {
-		uint32_t *cp = &pixels[(size_t)(uint32_t)fp_base_cy * row_elems + (uint32_t)fp_base_cx];
-		if (*cp != 0u) {
-			*cp = 0u;
-			if (cv.lit_count > 0ull)
-				cv.lit_count--;
-		}
+	/* R4P10 P0-11: Clear entire ultrasonic sensor disc (720, 2502) r=24px to pure black 0x00000000 */
+	{
+		int32_t core_r = dijun_aod_fp_core_radius_px(width, height);
+		uint64_t cleared = dijun_aod_clear_fp_core_disc(pixels, width, height,
+			stride_bytes, fp_base_cx, fp_base_cy, core_r);
+		if (cleared <= cv.lit_count)
+			cv.lit_count -= cleared;
+		else
+			cv.lit_count = 0ull;
 	}
 
 	if (out_stats != NULL) {
@@ -540,4 +560,1387 @@ int dijun_aod_render_frame(uint32_t *pixels, uint32_t width, uint32_t height,
 	if (((cv.lit_count * 1000000ull) / total_px) >= DIJUN_AOD_MAX_OPR_PPM)
 		return -EOVERFLOW;
 	return 0;
+}
+
+/* =========================================================================
+ * Alpha R4-B1 (R4-08B): Self-contained pure-C11 RFC 1950/1951 Inflate +
+ * PNG decoder and dynamic .130 fpthemes res/black/ animation compositor.
+ * Zero external library dependencies (DT_NEEDED remains [libc++.so, libc.so]).
+ * ========================================================================= */
+
+#define DIJUN_PNG_MAX_FILE_BYTES  (2u * 1024u * 1024u)
+#define DIJUN_PNG_MAX_IDAT_BYTES  (4u * 1024u * 1024u)
+#define DIJUN_PNG_MAX_DIM         1024u
+#define DIJUN_PNG_MAX_PIXELS      (1024u * 1024u)
+#define DIJUN_INFLATE_MAXBITS     15
+#define DIJUN_INFLATE_MAXLCODES   286
+#define DIJUN_INFLATE_MAXDCODES   30
+#define DIJUN_INFLATE_MAXCODES    (DIJUN_INFLATE_MAXLCODES + DIJUN_INFLATE_MAXDCODES)
+#define DIJUN_INFLATE_FIXLCODES   288
+
+struct dijun_bit_reader {
+	const uint8_t *in;
+	size_t in_len;
+	size_t in_pos;
+	uint32_t bitbuf;
+	int bitcnt;
+};
+
+struct dijun_huff {
+	int16_t count[DIJUN_INFLATE_MAXBITS + 1];
+	int16_t symbol[DIJUN_INFLATE_FIXLCODES];
+};
+
+static uint32_t read_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) |
+	       ((uint32_t)p[2] << 8u) | (uint32_t)p[3];
+}
+
+static int bit_pull(struct dijun_bit_reader *br, int need, uint32_t *out_val)
+{
+	uint32_t val = br->bitbuf;
+
+	while (br->bitcnt < need) {
+		if (br->in_pos >= br->in_len)
+			return -EILSEQ;
+		val |= (uint32_t)br->in[br->in_pos++] << (uint32_t)br->bitcnt;
+		br->bitcnt += 8;
+	}
+	br->bitbuf = val >> (uint32_t)need;
+	br->bitcnt -= need;
+	*out_val = val & ((1u << (uint32_t)need) - 1u);
+	return 0;
+}
+
+static int huff_construct(struct dijun_huff *h, const int16_t *lengths, int n, int max_syms)
+{
+	int offs[DIJUN_INFLATE_MAXBITS + 1];
+	int len;
+	int sym;
+	int left;
+
+	if (n <= 0 || n > max_syms || max_syms > DIJUN_INFLATE_FIXLCODES)
+		return -EINVAL;
+	memset(h->count, 0, sizeof(h->count));
+	for (sym = 0; sym < n; sym++) {
+		if (lengths[sym] < 0 || lengths[sym] > DIJUN_INFLATE_MAXBITS)
+			return -EILSEQ;
+		h->count[lengths[sym]]++;
+	}
+	if (h->count[0] == n)
+		return 0;
+
+	left = 1;
+	for (len = 1; len <= DIJUN_INFLATE_MAXBITS; len++) {
+		left <<= 1;
+		left -= h->count[len];
+		if (left < 0)
+			return -EILSEQ; /* oversubscribed */
+	}
+
+	offs[1] = 0;
+	for (len = 1; len < DIJUN_INFLATE_MAXBITS; len++)
+		offs[len + 1] = offs[len] + h->count[len];
+
+	for (sym = 0; sym < n; sym++) {
+		if (lengths[sym] != 0)
+			h->symbol[offs[lengths[sym]]++] = (int16_t)sym;
+	}
+	return left;
+}
+
+static int huff_decode(struct dijun_bit_reader *br, const struct dijun_huff *h, int *out_sym)
+{
+	int len;
+	int code = 0;
+	int first = 0;
+	int index = 0;
+
+	for (len = 1; len <= DIJUN_INFLATE_MAXBITS; len++) {
+		uint32_t bit = 0u;
+		int count;
+
+		if (bit_pull(br, 1, &bit) != 0)
+			return -EILSEQ;
+		code |= (int)bit;
+		count = h->count[len];
+		if (code - count < first) {
+			*out_sym = h->symbol[index + (code - first)];
+			return 0;
+		}
+		index += count;
+		first += count;
+		first <<= 1;
+		code <<= 1;
+	}
+	return -EILSEQ;
+}
+
+static int inflate_codes(struct dijun_bit_reader *br,
+	const struct dijun_huff *lencode, const struct dijun_huff *distcode,
+	uint8_t *out, size_t out_cap, size_t *io_out_pos)
+{
+	static const uint16_t k_lens[29] = {
+		3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+		35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+	};
+	static const uint8_t k_lext[29] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+		3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+	};
+	static const uint16_t k_dists[30] = {
+		1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+		257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+		8193, 12289, 16385, 24577
+	};
+	static const uint8_t k_dext[30] = {
+		0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+		7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+	};
+	size_t out_pos = *io_out_pos;
+
+	for (;;) {
+		int sym = 0;
+
+		if (huff_decode(br, lencode, &sym) != 0)
+			return -EILSEQ;
+		if (sym < 0)
+			return -EILSEQ;
+		if (sym < 256) {
+			if (out_pos >= out_cap)
+				return -EOVERFLOW;
+			out[out_pos++] = (uint8_t)sym;
+		} else if (sym == 256) {
+			*io_out_pos = out_pos;
+			return 0;
+		} else {
+			uint32_t extra = 0u;
+			uint32_t len;
+			uint32_t dist;
+			int dsym = 0;
+
+			sym -= 257;
+			if (sym >= 29)
+				return -EILSEQ;
+			if (k_lext[sym] > 0u && bit_pull(br, (int)k_lext[sym], &extra) != 0)
+				return -EILSEQ;
+			len = (uint32_t)k_lens[sym] + extra;
+
+			if (huff_decode(br, distcode, &dsym) != 0)
+				return -EILSEQ;
+			if (dsym < 0 || dsym >= 30)
+				return -EILSEQ;
+			extra = 0u;
+			if (k_dext[dsym] > 0u && bit_pull(br, (int)k_dext[dsym], &extra) != 0)
+				return -EILSEQ;
+			dist = (uint32_t)k_dists[dsym] + extra;
+			if (dist == 0u || (size_t)dist > out_pos)
+				return -EILSEQ;
+			if (len > out_cap - out_pos)
+				return -EOVERFLOW;
+			while (len-- > 0u) {
+				out[out_pos] = out[out_pos - (size_t)dist];
+				out_pos++;
+			}
+		}
+	}
+}
+
+static int inflate_stored(struct dijun_bit_reader *br,
+	uint8_t *out, size_t out_cap, size_t *io_out_pos)
+{
+	uint32_t len;
+	uint32_t nlen;
+	size_t out_pos = *io_out_pos;
+
+	br->bitbuf = 0u;
+	br->bitcnt = 0;
+	if (br->in_len - br->in_pos < 4u)
+		return -EILSEQ;
+	len = (uint32_t)br->in[br->in_pos] | ((uint32_t)br->in[br->in_pos + 1u] << 8u);
+	nlen = (uint32_t)br->in[br->in_pos + 2u] | ((uint32_t)br->in[br->in_pos + 3u] << 8u);
+	br->in_pos += 4u;
+	if ((len ^ 0xFFFFu) != nlen)
+		return -EILSEQ;
+	if ((size_t)len > br->in_len - br->in_pos)
+		return -EILSEQ;
+	if ((size_t)len > out_cap - out_pos)
+		return -EOVERFLOW;
+	if (len > 0u) {
+		memcpy(out + out_pos, br->in + br->in_pos, (size_t)len);
+		br->in_pos += (size_t)len;
+		out_pos += (size_t)len;
+	}
+	*io_out_pos = out_pos;
+	return 0;
+}
+
+static int inflate_fixed(struct dijun_bit_reader *br,
+	uint8_t *out, size_t out_cap, size_t *io_out_pos)
+{
+	int16_t lengths[DIJUN_INFLATE_FIXLCODES];
+	struct dijun_huff lencode;
+	struct dijun_huff distcode;
+	int sym;
+
+	for (sym = 0; sym < 144; sym++)
+		lengths[sym] = 8;
+	for (; sym < 256; sym++)
+		lengths[sym] = 9;
+	for (; sym < 280; sym++)
+		lengths[sym] = 7;
+	for (; sym < 288; sym++)
+		lengths[sym] = 8;
+	if (huff_construct(&lencode, lengths, DIJUN_INFLATE_FIXLCODES, DIJUN_INFLATE_FIXLCODES) < 0)
+		return -EILSEQ;
+
+	for (sym = 0; sym < DIJUN_INFLATE_MAXDCODES; sym++)
+		lengths[sym] = 5;
+	if (huff_construct(&distcode, lengths, DIJUN_INFLATE_MAXDCODES, DIJUN_INFLATE_FIXLCODES) < 0)
+		return -EILSEQ;
+
+	return inflate_codes(br, &lencode, &distcode, out, out_cap, io_out_pos);
+}
+
+static int inflate_dynamic(struct dijun_bit_reader *br,
+	uint8_t *out, size_t out_cap, size_t *io_out_pos)
+{
+	static const uint8_t k_order[19] = {
+		16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+	};
+	uint32_t v_nlen = 0u, v_ndist = 0u, v_ncode = 0u;
+	int nlen, ndist, ncode, idx;
+	int16_t lengths[DIJUN_INFLATE_MAXCODES];
+	struct dijun_huff lencode;
+	struct dijun_huff distcode;
+
+	if (bit_pull(br, 5, &v_nlen) != 0 ||
+	    bit_pull(br, 5, &v_ndist) != 0 ||
+	    bit_pull(br, 4, &v_ncode) != 0)
+		return -EILSEQ;
+	nlen = (int)v_nlen + 257;
+	ndist = (int)v_ndist + 1;
+	ncode = (int)v_ncode + 4;
+	if (nlen > DIJUN_INFLATE_MAXLCODES || ndist > DIJUN_INFLATE_MAXDCODES)
+		return -EILSEQ;
+
+	memset(lengths, 0, sizeof(lengths));
+	for (idx = 0; idx < ncode; idx++) {
+		uint32_t cl = 0u;
+		if (bit_pull(br, 3, &cl) != 0)
+			return -EILSEQ;
+		lengths[k_order[idx]] = (int16_t)cl;
+	}
+	if (huff_construct(&lencode, lengths, 19, DIJUN_INFLATE_FIXLCODES) != 0)
+		return -EILSEQ;
+
+	idx = 0;
+	while (idx < nlen + ndist) {
+		int sym = 0;
+		int len_val = 0;
+		uint32_t rep = 0u;
+
+		if (huff_decode(br, &lencode, &sym) != 0)
+			return -EILSEQ;
+		if (sym < 16) {
+			lengths[idx++] = (int16_t)sym;
+		} else {
+			if (sym == 16) {
+				if (idx == 0 || bit_pull(br, 2, &rep) != 0)
+					return -EILSEQ;
+				len_val = lengths[idx - 1];
+				rep += 3u;
+			} else if (sym == 17) {
+				if (bit_pull(br, 3, &rep) != 0)
+					return -EILSEQ;
+				rep += 3u;
+			} else if (sym == 18) {
+				if (bit_pull(br, 7, &rep) != 0)
+					return -EILSEQ;
+				rep += 11u;
+			} else {
+				return -EILSEQ;
+			}
+			if (idx + (int)rep > nlen + ndist)
+				return -EILSEQ;
+			while (rep-- > 0u)
+				lengths[idx++] = (int16_t)len_val;
+		}
+	}
+	if (lengths[256] == 0)
+		return -EILSEQ;
+
+	if (huff_construct(&lencode, lengths, nlen, DIJUN_INFLATE_FIXLCODES) < 0)
+		return -EILSEQ;
+	if (huff_construct(&distcode, lengths + nlen, ndist, DIJUN_INFLATE_FIXLCODES) < 0)
+		return -EILSEQ;
+
+	return inflate_codes(br, &lencode, &distcode, out, out_cap, io_out_pos);
+}
+
+static uint32_t zlib_adler32(const uint8_t *buf, size_t len)
+{
+	uint32_t s1 = 1u;
+	uint32_t s2 = 0u;
+	size_t i;
+
+	for (i = 0u; i < len; i++) {
+		s1 += (uint32_t)buf[i];
+		if (s1 >= 65521u)
+			s1 -= 65521u;
+		s2 += s1;
+		if (s2 >= 65521u)
+			s2 -= 65521u;
+	}
+	return (s2 << 16u) | s1;
+}
+
+static int zlib_inflate_exact(const uint8_t *zdata, size_t zlen,
+	uint8_t *out, size_t expected_out)
+{
+	struct dijun_bit_reader br;
+	size_t out_pos = 0u;
+	uint8_t cmf, flg;
+	uint32_t bfinal = 0u;
+	uint32_t want_adler;
+
+	if (zdata == NULL || out == NULL || zlen < 6u)
+		return -EINVAL;
+	cmf = zdata[0];
+	flg = zdata[1];
+	if ((cmf & 0x0Fu) != 8u || (cmf >> 4u) > 7u)
+		return -EILSEQ;
+	if ((((uint32_t)cmf * 256u + (uint32_t)flg) % 31u) != 0u)
+		return -EILSEQ;
+	if ((flg & 0x20u) != 0u) /* preset dictionary unsupported in PNG */
+		return -EILSEQ;
+
+	/* Exclude 2-byte zlib header and 4-byte Adler-32 trailer from DEFLATE bitstream */
+	memset(&br, 0, sizeof(br));
+	br.in = zdata + 2u;
+	br.in_len = zlen - 6u;
+	br.in_pos = 0u;
+
+	do {
+		uint32_t btype = 0u;
+		int rc;
+
+		if (bit_pull(&br, 1, &bfinal) != 0 || bit_pull(&br, 2, &btype) != 0)
+			return -EILSEQ;
+		if (btype == 0u)
+			rc = inflate_stored(&br, out, expected_out, &out_pos);
+		else if (btype == 1u)
+			rc = inflate_fixed(&br, out, expected_out, &out_pos);
+		else if (btype == 2u)
+			rc = inflate_dynamic(&br, out, expected_out, &out_pos);
+		else
+			rc = -EILSEQ;
+		if (rc != 0)
+			return rc;
+	} while (bfinal == 0u);
+
+	if (out_pos != expected_out)
+		return -EILSEQ;
+	want_adler = read_be32(zdata + zlen - 4u);
+	if (zlib_adler32(out, expected_out) != want_adler)
+		return -EILSEQ;
+	return 0;
+}
+
+static uint8_t png_paeth(uint8_t a, uint8_t b, uint8_t c)
+{
+	int p = (int)a + (int)b - (int)c;
+	int pa = p - (int)a;
+	int pb = p - (int)b;
+	int pc = p - (int)c;
+
+	if (pa < 0)
+		pa = -pa;
+	if (pb < 0)
+		pb = -pb;
+	if (pc < 0)
+		pc = -pc;
+	if (pa <= pb && pa <= pc)
+		return a;
+	if (pb <= pc)
+		return b;
+	return c;
+}
+
+static uint8_t scale_sample_to_8(uint8_t v, uint8_t bit_depth)
+{
+	switch (bit_depth) {
+	case 1u:
+		return v ? 255u : 0u;
+	case 2u:
+		return (uint8_t)(v * 85u);
+	case 4u:
+		return (uint8_t)(v * 17u);
+	case 8u:
+	default:
+		return v;
+	}
+}
+
+int dijun_aod_decode_png_rgba(const uint8_t *png_bytes, size_t png_len,
+	uint32_t *out_w, uint32_t *out_h, uint8_t **out_rgba)
+{
+	static const uint8_t k_png_sig[8] = {
+		0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au
+	};
+	size_t pos = 8u;
+	uint32_t w = 0u, h = 0u;
+	uint8_t bit_depth = 0u, color_type = 0u;
+	int seen_ihdr = 0, seen_iend = 0;
+	uint8_t palette[256][3];
+	uint32_t palette_entries = 0u;
+	uint8_t trns_alpha[256];
+	int has_trns_key = 0;
+	uint16_t trns_r = 0u, trns_g = 0u, trns_b = 0u;
+	uint8_t *idat = NULL;
+	size_t idat_len = 0u;
+	size_t idat_cap = 0u;
+	uint8_t *raw_scan = NULL;
+	uint8_t *rgba = NULL;
+	size_t channels = 0u;
+	size_t row_bytes = 0u;
+	size_t filter_bpp = 1u;
+	size_t expected_raw = 0u;
+	uint32_t y;
+	int rc = 0;
+
+	if (out_w != NULL)
+		*out_w = 0u;
+	if (out_h != NULL)
+		*out_h = 0u;
+	if (out_rgba != NULL)
+		*out_rgba = NULL;
+	if (png_bytes == NULL || out_w == NULL || out_h == NULL || out_rgba == NULL)
+		return -EINVAL;
+	if (png_len < 33u || png_len > DIJUN_PNG_MAX_FILE_BYTES)
+		return -EINVAL;
+	if (memcmp(png_bytes, k_png_sig, sizeof(k_png_sig)) != 0)
+		return -EINVAL;
+
+	memset(palette, 0, sizeof(palette));
+	memset(trns_alpha, 0xFF, sizeof(trns_alpha));
+
+	while (pos + 12u <= png_len) {
+		uint32_t clen = read_be32(png_bytes + pos);
+		const uint8_t *ctype = png_bytes + pos + 4u;
+		const uint8_t *cdata = png_bytes + pos + 8u;
+
+		if ((size_t)clen > png_len - pos - 12u) {
+			rc = -EILSEQ;
+			goto fail;
+		}
+		if (memcmp(ctype, "IHDR", 4) == 0) {
+			if (seen_ihdr || clen != 13u) {
+				rc = -EILSEQ;
+				goto fail;
+			}
+			w = read_be32(cdata);
+			h = read_be32(cdata + 4u);
+			bit_depth = cdata[8];
+			color_type = cdata[9];
+			if (w == 0u || h == 0u || w > DIJUN_PNG_MAX_DIM || h > DIJUN_PNG_MAX_DIM ||
+			    (uint64_t)w * (uint64_t)h > (uint64_t)DIJUN_PNG_MAX_PIXELS) {
+				rc = -EOVERFLOW;
+				goto fail;
+			}
+			if (cdata[10] != 0u || cdata[11] != 0u || cdata[12] != 0u) {
+				rc = -ENOTSUP; /* non-standard compression/filter or interlaced */
+				goto fail;
+			}
+			if (color_type == 3u) {
+				if (bit_depth != 1u && bit_depth != 2u && bit_depth != 4u && bit_depth != 8u) {
+					rc = -ENOTSUP;
+					goto fail;
+				}
+				channels = 1u;
+			} else if (color_type == 0u) {
+				if (bit_depth != 1u && bit_depth != 2u && bit_depth != 4u && bit_depth != 8u) {
+					rc = -ENOTSUP;
+					goto fail;
+				}
+				channels = 1u;
+			} else if (color_type == 2u) {
+				if (bit_depth != 8u) {
+					rc = -ENOTSUP;
+					goto fail;
+				}
+				channels = 3u;
+			} else if (color_type == 4u) {
+				if (bit_depth != 8u) {
+					rc = -ENOTSUP;
+					goto fail;
+				}
+				channels = 2u;
+			} else if (color_type == 6u) {
+				if (bit_depth != 8u) {
+					rc = -ENOTSUP;
+					goto fail;
+				}
+				channels = 4u;
+			} else {
+				rc = -ENOTSUP;
+				goto fail;
+			}
+			seen_ihdr = 1;
+		} else if (memcmp(ctype, "PLTE", 4) == 0) {
+			uint32_t i;
+
+			if (!seen_ihdr || clen == 0u || (clen % 3u) != 0u || clen > 768u) {
+				rc = -EILSEQ;
+				goto fail;
+			}
+			palette_entries = clen / 3u;
+			for (i = 0u; i < palette_entries; i++) {
+				palette[i][0] = cdata[i * 3u];
+				palette[i][1] = cdata[i * 3u + 1u];
+				palette[i][2] = cdata[i * 3u + 2u];
+			}
+		} else if (memcmp(ctype, "tRNS", 4) == 0) {
+			if (!seen_ihdr) {
+				rc = -EILSEQ;
+				goto fail;
+			}
+			if (color_type == 3u) {
+				if (clen > 256u || (palette_entries > 0u && clen > palette_entries)) {
+					rc = -EILSEQ;
+					goto fail;
+				}
+				if (clen > 0u)
+					memcpy(trns_alpha, cdata, clen);
+			} else if (color_type == 0u && clen == 2u) {
+				trns_r = (uint16_t)(((uint16_t)cdata[0] << 8u) | cdata[1]);
+				has_trns_key = 1;
+			} else if (color_type == 2u && clen == 6u) {
+				trns_r = (uint16_t)(((uint16_t)cdata[0] << 8u) | cdata[1]);
+				trns_g = (uint16_t)(((uint16_t)cdata[2] << 8u) | cdata[3]);
+				trns_b = (uint16_t)(((uint16_t)cdata[4] << 8u) | cdata[5]);
+				has_trns_key = 1;
+			}
+		} else if (memcmp(ctype, "IDAT", 4) == 0) {
+			if (!seen_ihdr) {
+				rc = -EILSEQ;
+				goto fail;
+			}
+			if (clen > DIJUN_PNG_MAX_IDAT_BYTES || idat_len > DIJUN_PNG_MAX_IDAT_BYTES - clen) {
+				rc = -EOVERFLOW;
+				goto fail;
+			}
+			if (idat_len + clen > idat_cap) {
+				size_t new_cap = idat_cap == 0u ? 16384u : idat_cap * 2u;
+				uint8_t *grown;
+
+				while (new_cap < idat_len + clen)
+					new_cap *= 2u;
+				if (new_cap > DIJUN_PNG_MAX_IDAT_BYTES)
+					new_cap = DIJUN_PNG_MAX_IDAT_BYTES;
+				grown = (uint8_t *)realloc(idat, new_cap);
+				if (grown == NULL) {
+					rc = -ENOMEM;
+					goto fail;
+				}
+				idat = grown;
+				idat_cap = new_cap;
+			}
+			if (clen > 0u) {
+				memcpy(idat + idat_len, cdata, clen);
+				idat_len += clen;
+			}
+		} else if (memcmp(ctype, "IEND", 4) == 0) {
+			seen_iend = 1;
+			break;
+		}
+		pos += 12u + (size_t)clen;
+	}
+
+	if (!seen_ihdr || !seen_iend || idat == NULL || idat_len == 0u) {
+		rc = -EILSEQ;
+		goto fail;
+	}
+	if (color_type == 3u && palette_entries == 0u) {
+		rc = -EILSEQ;
+		goto fail;
+	}
+
+	row_bytes = ((size_t)w * channels * (size_t)bit_depth + 7u) / 8u;
+	filter_bpp = (channels * (size_t)bit_depth + 7u) / 8u;
+	if (filter_bpp == 0u)
+		filter_bpp = 1u;
+	expected_raw = (size_t)h * (1u + row_bytes);
+
+	raw_scan = (uint8_t *)malloc(expected_raw);
+	if (raw_scan == NULL) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	rc = zlib_inflate_exact(idat, idat_len, raw_scan, expected_raw);
+	if (rc != 0)
+		goto fail;
+
+	/* Unfilter all scanlines in-place */
+	for (y = 0u; y < h; y++) {
+		uint8_t *row = raw_scan + (size_t)y * (1u + row_bytes) + 1u;
+		const uint8_t *prev = (y > 0u) ? (row - (1u + row_bytes)) : NULL;
+		uint8_t ftype = raw_scan[(size_t)y * (1u + row_bytes)];
+		size_t i;
+
+		if (ftype == 0u) {
+			continue;
+		} else if (ftype == 1u) {
+			for (i = filter_bpp; i < row_bytes; i++)
+				row[i] = (uint8_t)(row[i] + row[i - filter_bpp]);
+		} else if (ftype == 2u) {
+			if (prev != NULL) {
+				for (i = 0u; i < row_bytes; i++)
+					row[i] = (uint8_t)(row[i] + prev[i]);
+			}
+		} else if (ftype == 3u) {
+			for (i = 0u; i < row_bytes; i++) {
+				uint32_t a = (i >= filter_bpp) ? row[i - filter_bpp] : 0u;
+				uint32_t b = (prev != NULL) ? prev[i] : 0u;
+				row[i] = (uint8_t)(row[i] + ((a + b) >> 1u));
+			}
+		} else if (ftype == 4u) {
+			for (i = 0u; i < row_bytes; i++) {
+				uint8_t a = (i >= filter_bpp) ? row[i - filter_bpp] : 0u;
+				uint8_t b = (prev != NULL) ? prev[i] : 0u;
+				uint8_t c = (prev != NULL && i >= filter_bpp) ? prev[i - filter_bpp] : 0u;
+				row[i] = (uint8_t)(row[i] + png_paeth(a, b, c));
+			}
+		} else {
+			rc = -EILSEQ;
+			goto fail;
+		}
+	}
+
+	rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+	if (rgba == NULL) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	for (y = 0u; y < h; y++) {
+		const uint8_t *src = raw_scan + (size_t)y * (1u + row_bytes) + 1u;
+		uint8_t *dst = rgba + (size_t)y * (size_t)w * 4u;
+		uint32_t x;
+
+		if (color_type == 3u) {
+			for (x = 0u; x < w; x++) {
+				uint8_t idx = 0u;
+
+				if (bit_depth == 8u) {
+					idx = src[x];
+				} else if (bit_depth == 4u) {
+					idx = (uint8_t)((src[x >> 1u] >> (4u * (1u - (x & 1u)))) & 0x0Fu);
+				} else if (bit_depth == 2u) {
+					idx = (uint8_t)((src[x >> 2u] >> (2u * (3u - (x & 3u)))) & 0x03u);
+				} else {
+					idx = (uint8_t)((src[x >> 3u] >> (7u - (x & 7u))) & 0x01u);
+				}
+				if (idx < palette_entries) {
+					dst[x * 4u + 0u] = palette[idx][0];
+					dst[x * 4u + 1u] = palette[idx][1];
+					dst[x * 4u + 2u] = palette[idx][2];
+					dst[x * 4u + 3u] = trns_alpha[idx];
+				} else {
+					dst[x * 4u + 0u] = 0u;
+					dst[x * 4u + 1u] = 0u;
+					dst[x * 4u + 2u] = 0u;
+					dst[x * 4u + 3u] = 0u;
+				}
+			}
+		} else if (color_type == 6u) {
+			memcpy(dst, src, (size_t)w * 4u);
+		} else if (color_type == 2u) {
+			for (x = 0u; x < w; x++) {
+				uint8_t r = src[x * 3u + 0u];
+				uint8_t g = src[x * 3u + 1u];
+				uint8_t b = src[x * 3u + 2u];
+				uint8_t a = (has_trns_key && r == trns_r && g == trns_g && b == trns_b) ? 0u : 255u;
+
+				dst[x * 4u + 0u] = r;
+				dst[x * 4u + 1u] = g;
+				dst[x * 4u + 2u] = b;
+				dst[x * 4u + 3u] = a;
+			}
+		} else if (color_type == 4u) {
+			for (x = 0u; x < w; x++) {
+				uint8_t gv = src[x * 2u + 0u];
+				uint8_t av = src[x * 2u + 1u];
+
+				dst[x * 4u + 0u] = gv;
+				dst[x * 4u + 1u] = gv;
+				dst[x * 4u + 2u] = gv;
+				dst[x * 4u + 3u] = av;
+			}
+		} else { /* color_type == 0 */
+			for (x = 0u; x < w; x++) {
+				uint8_t rawv = 0u;
+				uint8_t g8;
+
+				if (bit_depth == 8u) {
+					rawv = src[x];
+				} else if (bit_depth == 4u) {
+					rawv = (uint8_t)((src[x >> 1u] >> (4u * (1u - (x & 1u)))) & 0x0Fu);
+				} else if (bit_depth == 2u) {
+					rawv = (uint8_t)((src[x >> 2u] >> (2u * (3u - (x & 3u)))) & 0x03u);
+				} else {
+					rawv = (uint8_t)((src[x >> 3u] >> (7u - (x & 7u))) & 0x01u);
+				}
+				g8 = scale_sample_to_8(rawv, bit_depth);
+				dst[x * 4u + 0u] = g8;
+				dst[x * 4u + 1u] = g8;
+				dst[x * 4u + 2u] = g8;
+				dst[x * 4u + 3u] = (has_trns_key && rawv == trns_r) ? 0u : 255u;
+			}
+		}
+	}
+
+	free(raw_scan);
+	free(idat);
+	*out_w = w;
+	*out_h = h;
+	*out_rgba = rgba;
+	return 0;
+
+fail:
+	free(rgba);
+	free(raw_scan);
+	free(idat);
+	return rc != 0 ? rc : -EILSEQ;
+}
+
+static int sanitize_theme_name(const char *raw, char *out, size_t cap)
+{
+	size_t i = 0u;
+	size_t o = 0u;
+
+	if (raw == NULL || out == NULL || cap < 2u)
+		return -EINVAL;
+	while (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')
+		i++;
+	while (raw[i] != '\0' && raw[i] != '\r' && raw[i] != '\n' &&
+	       raw[i] != ' ' && raw[i] != '\t') {
+		char ch = raw[i++];
+
+		if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		      (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
+			return -EINVAL;
+		if (o + 1u >= cap)
+			return -ENAMETOOLONG;
+		out[o++] = ch;
+	}
+	if (o == 0u)
+		return -EINVAL;
+	out[o] = '\0';
+	return 0;
+}
+
+static int read_real_small_file(const char *path, uint8_t **out_buf, size_t *out_len, size_t max_bytes)
+{
+	struct stat st;
+	uint8_t *buf;
+	size_t total = 0u;
+	int fd;
+
+	if (path == NULL || out_buf == NULL || out_len == NULL || max_bytes == 0u)
+		return -EINVAL;
+	*out_buf = NULL;
+	*out_len = 0u;
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return -(errno != 0 ? errno : ENOENT);
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+		(void)close(fd);
+		return -EINVAL;
+	}
+	buf = (uint8_t *)malloc((size_t)st.st_size + 1u);
+	if (buf == NULL) {
+		(void)close(fd);
+		return -ENOMEM;
+	}
+	while (total < (size_t)st.st_size) {
+		ssize_t n = read(fd, buf + total, (size_t)st.st_size - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			free(buf);
+			(void)close(fd);
+			return -(errno != 0 ? errno : EIO);
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	(void)close(fd);
+	if (total == 0u) {
+		free(buf);
+		return -EIO;
+	}
+	buf[total] = 0u;
+	*out_buf = buf;
+	*out_len = total;
+	return 0;
+}
+
+static int parse_png_frame_name_order(const char *a, const char *b)
+{
+	const char *ba = strrchr(a, '/');
+	const char *bb = strrchr(b, '/');
+	char *ea = NULL;
+	char *eb = NULL;
+	unsigned long va;
+	unsigned long vb;
+
+	ba = (ba != NULL) ? (ba + 1) : a;
+	bb = (bb != NULL) ? (bb + 1) : b;
+	va = strtoul(ba, &ea, 10);
+	vb = strtoul(bb, &eb, 10);
+	if (ea != ba && eb != bb && va != vb)
+		return va < vb ? -1 : 1;
+	return strcmp(ba, bb);
+}
+
+static uint32_t enumerate_png_dir(const char *dir_path,
+	char out_paths[DIJUN_AOD_FP_ANIM_MAX_FRAMES][384])
+{
+	DIR *dp;
+	struct dirent *de;
+	uint32_t count = 0u;
+
+	if (dir_path == NULL || dir_path[0] == '\0')
+		return 0u;
+	dp = opendir(dir_path);
+	if (dp == NULL)
+		return 0u;
+	/* Maintain a deterministic sorted top-K (K=DIJUN_AOD_FP_ANIM_MAX_FRAMES) across ALL entries
+	 * so filesystem readdir() hash order never drops 001.png when >32 files exist. */
+	while ((de = readdir(dp)) != NULL) {
+		size_t nl = strlen(de->d_name);
+		char cand[384];
+		uint32_t j;
+		int n;
+
+		if (nl < 5u || de->d_name[0] == '.')
+			continue;
+		if (strcmp(de->d_name + nl - 4u, ".png") != 0 &&
+		    strcmp(de->d_name + nl - 4u, ".PNG") != 0)
+			continue;
+		n = snprintf(cand, sizeof(cand), "%s/%s", dir_path, de->d_name);
+		if (n <= 0 || (size_t)n >= sizeof(cand))
+			continue;
+		if (count < DIJUN_AOD_FP_ANIM_MAX_FRAMES) {
+			j = count++;
+			while (j > 0u && parse_png_frame_name_order(out_paths[j - 1u], cand) > 0) {
+				memcpy(out_paths[j], out_paths[j - 1u], sizeof(cand));
+				j--;
+			}
+			memcpy(out_paths[j], cand, sizeof(cand));
+		} else if (parse_png_frame_name_order(cand, out_paths[DIJUN_AOD_FP_ANIM_MAX_FRAMES - 1u]) < 0) {
+			j = DIJUN_AOD_FP_ANIM_MAX_FRAMES - 1u;
+			while (j > 0u && parse_png_frame_name_order(out_paths[j - 1u], cand) > 0) {
+				memcpy(out_paths[j], out_paths[j - 1u], sizeof(cand));
+				j--;
+			}
+			memcpy(out_paths[j], cand, sizeof(cand));
+		}
+	}
+	(void)closedir(dp);
+	return count;
+}
+
+static int parse_theme_conf_buf(const char *buf, size_t len, char *out_theme, size_t cap)
+{
+	const char *p = buf;
+	const char *end = buf + len;
+
+	while (p < end) {
+		const char *line_end = p;
+
+		while (line_end < end && *line_end != '\n' && *line_end != '\r')
+			line_end++;
+		while (p < line_end && (*p == ' ' || *p == '\t'))
+			p++;
+		if (p < line_end && *p != '#') {
+			size_t ll = (size_t)(line_end - p);
+			char line_tmp[64];
+
+			if (ll > 6u && strncmp(p, "theme=", 6) == 0) {
+				size_t vl = ll - 6u;
+				if (vl >= sizeof(line_tmp))
+					vl = sizeof(line_tmp) - 1u;
+				memcpy(line_tmp, p + 6, vl);
+				line_tmp[vl] = '\0';
+				if (sanitize_theme_name(line_tmp, out_theme, cap) == 0)
+					return 0;
+			}
+		}
+		p = line_end;
+		while (p < end && (*p == '\n' || *p == '\r'))
+			p++;
+	}
+	return -ENOENT;
+}
+
+static void resolve_active_fp_theme(const char *root, const char *theme_override,
+	char *out_theme, size_t cap)
+{
+	uint8_t *buf = NULL;
+	size_t len = 0u;
+	char param_val[64];
+	char def_path[320];
+
+	if (theme_override != NULL && theme_override[0] != '\0' &&
+	    sanitize_theme_name(theme_override, out_theme, cap) == 0)
+		return;
+
+	/* Optional runtime system parameter (persist.dijun.fp_theme) */
+	param_val[0] = '\0';
+	if (dijun_sys_get_param(DIJUN_AOD_FP_THEME_PARAM, "", param_val,
+		(uint32_t)sizeof(param_val)) >= 0 &&
+	    param_val[0] != '\0' &&
+	    sanitize_theme_name(param_val, out_theme, cap) == 0)
+		return;
+
+	/* Optional user theme override file (/data/vendor/dijun/fp_theme.conf: theme=themeX) */
+	if (read_real_small_file(DIJUN_AOD_FP_THEME_CONF_PATH, &buf, &len,
+	                         DIJUN_AOD_FP_CONF_MAX_BYTES) == 0 && buf != NULL) {
+		if (parse_theme_conf_buf((const char *)buf, len, out_theme, cap) == 0) {
+			free(buf);
+			return;
+		}
+		free(buf);
+		buf = NULL;
+	}
+
+	/* Stock .130 /sys_prod/resource/fpthemes/default (6 B: "theme1") */
+	if (root != NULL && root[0] != '\0') {
+		int n = snprintf(def_path, sizeof(def_path), "%s/default", root);
+		if (n > 0 && (size_t)n < sizeof(def_path) &&
+		    read_real_small_file(def_path, &buf, &len, 128u) == 0 && buf != NULL) {
+			if (sanitize_theme_name((const char *)buf, out_theme, cap) == 0) {
+				free(buf);
+				return;
+			}
+			free(buf);
+			buf = NULL;
+		}
+	}
+	(void)snprintf(out_theme, cap, "theme1");
+}
+
+void dijun_aod_fp_anim_init(struct dijun_aod_fp_anim_cache *cache)
+{
+	if (cache == NULL)
+		return;
+	memset(cache, 0, sizeof(*cache));
+	cache->oled_hbm_spot = (uint8_t)DIJUN_AOD_FP_OLED_HBM_SPOT;
+}
+
+void dijun_aod_fp_anim_release(struct dijun_aod_fp_anim_cache *cache)
+{
+	uint32_t i;
+
+	if (cache == NULL)
+		return;
+	for (i = 0u; i < DIJUN_AOD_FP_ANIM_MAX_FRAMES; i++) {
+		free(cache->frames[i].rgba);
+		cache->frames[i].rgba = NULL;
+		cache->frames[i].width = 0u;
+		cache->frames[i].height = 0u;
+	}
+	memset(cache, 0, sizeof(*cache));
+	cache->oled_hbm_spot = (uint8_t)DIJUN_AOD_FP_OLED_HBM_SPOT;
+}
+
+int dijun_aod_fp_anim_load(struct dijun_aod_fp_anim_cache *cache,
+	const char *fpthemes_root, const char *theme_override)
+{
+	const char *root;
+	char cand_dir[320];
+	uint32_t cnt = 0u;
+	int n;
+
+	if (cache == NULL)
+		return -EINVAL;
+	dijun_aod_fp_anim_release(cache);
+
+	root = (fpthemes_root != NULL && fpthemes_root[0] != '\0') ?
+		fpthemes_root : DIJUN_AOD_FP_THEMES_DEFAULT_ROOT;
+	resolve_active_fp_theme(root, theme_override,
+		cache->resolved_theme, sizeof(cache->resolved_theme));
+
+	/* 1) Primary .130 off-screen / AOD path: <root>/<theme>/res/black/ */
+	n = snprintf(cand_dir, sizeof(cand_dir), "%s/%s/res/black", root, cache->resolved_theme);
+	if (n > 0 && (size_t)n < sizeof(cand_dir))
+		cnt = enumerate_png_dir(cand_dir, cache->frame_paths);
+
+	/* 2) Fallback to theme1/res/black/ if selected theme dir missing */
+	if (cnt == 0u && strcmp(cache->resolved_theme, "theme1") != 0) {
+		n = snprintf(cand_dir, sizeof(cand_dir), "%s/theme1/res/black", root);
+		if (n > 0 && (size_t)n < sizeof(cand_dir)) {
+			cnt = enumerate_png_dir(cand_dir, cache->frame_paths);
+			if (cnt > 0u)
+				(void)snprintf(cache->resolved_theme, sizeof(cache->resolved_theme), "theme1");
+		}
+	}
+
+	/* 3) Fail-Safe fallback to <root>/<theme>/res/light/ */
+	if (cnt == 0u) {
+		n = snprintf(cand_dir, sizeof(cand_dir), "%s/%s/res/light", root, cache->resolved_theme);
+		if (n > 0 && (size_t)n < sizeof(cand_dir)) {
+			cnt = enumerate_png_dir(cand_dir, cache->frame_paths);
+			if (cnt > 0u)
+				cache->used_fallback_light = 1u;
+		}
+	}
+
+	/* 4) Final Fail-Safe fallback to <root>/theme1/res/light/ */
+	if (cnt == 0u && strcmp(cache->resolved_theme, "theme1") != 0) {
+		n = snprintf(cand_dir, sizeof(cand_dir), "%s/theme1/res/light", root);
+		if (n > 0 && (size_t)n < sizeof(cand_dir)) {
+			cnt = enumerate_png_dir(cand_dir, cache->frame_paths);
+			if (cnt > 0u) {
+				(void)snprintf(cache->resolved_theme, sizeof(cache->resolved_theme), "theme1");
+				cache->used_fallback_light = 1u;
+			}
+		}
+	}
+
+	if (cnt == 0u)
+		return -ENOENT;
+
+	cache->loaded = 1u;
+	cache->oled_hbm_spot = (uint8_t)DIJUN_AOD_FP_OLED_HBM_SPOT;
+	cache->frame_count = cnt;
+	(void)snprintf(cache->resolved_dir, sizeof(cache->resolved_dir), "%s", cand_dir);
+	return 0;
+}
+
+int dijun_aod_fp_anim_get_frame(struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, const struct dijun_aod_fp_rgba_frame **out_frame)
+{
+	struct dijun_aod_fp_rgba_frame *slot;
+	uint8_t *file_buf = NULL;
+	size_t file_len = 0u;
+	uint32_t w = 0u, h = 0u;
+	uint8_t *rgba = NULL;
+	int rc;
+
+	if (out_frame != NULL)
+		*out_frame = NULL;
+	if (cache == NULL || !cache->loaded || cache->frame_count == 0u || out_frame == NULL)
+		return -ENOENT;
+	if (frame_idx >= cache->frame_count)
+		return -ERANGE;
+
+	slot = &cache->frames[frame_idx];
+	if (slot->rgba != NULL && slot->width > 0u && slot->height > 0u) {
+		*out_frame = slot;
+		return 0;
+	}
+	rc = read_real_small_file(cache->frame_paths[frame_idx], &file_buf, &file_len,
+		DIJUN_PNG_MAX_FILE_BYTES);
+	if (rc != 0)
+		return rc;
+	rc = dijun_aod_decode_png_rgba(file_buf, file_len, &w, &h, &rgba);
+	free(file_buf);
+	if (rc != 0)
+		return rc;
+
+	slot->width = w;
+	slot->height = h;
+	slot->rgba = rgba;
+	cache->decoded_count++;
+	*out_frame = slot;
+	return 0;
+}
+
+void dijun_aod_fp_center_px(uint32_t fb_width, uint32_t fb_height,
+	int32_t *out_cx, int32_t *out_cy)
+{
+	int32_t cx;
+	int32_t cy;
+
+	if (fb_width == DIJUN_AOD_PANEL_REF_W && fb_height == DIJUN_AOD_PANEL_REF_H) {
+		cx = DIJUN_AOD_FP_REF_CX;
+		cy = DIJUN_AOD_FP_REF_CY;
+	} else {
+		cx = (int32_t)(fb_width / 2u);
+		cy = (int32_t)(((uint64_t)fb_height * DIJUN_AOD_FP_CENTER_Y_THOUSANDTH + 500ull) / 1000ull);
+	}
+	if (out_cx != NULL)
+		*out_cx = cx;
+	if (out_cy != NULL)
+		*out_cy = cy;
+}
+
+int32_t dijun_aod_fp_core_radius_px(uint32_t fb_width, uint32_t fb_height)
+{
+	int32_t r;
+
+	if (fb_width == DIJUN_AOD_PANEL_REF_W && fb_height == DIJUN_AOD_PANEL_REF_H)
+		return DIJUN_AOD_FP_CORE_REF_RADIUS;
+	r = (int32_t)(((uint64_t)fb_width * (uint64_t)DIJUN_AOD_FP_CORE_REF_RADIUS +
+		(uint64_t)(DIJUN_AOD_PANEL_REF_W / 2u)) / (uint64_t)DIJUN_AOD_PANEL_REF_W);
+	if (r < 1)
+		r = 1;
+	return r;
+}
+
+uint64_t dijun_aod_clear_fp_core_disc(uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int32_t cx, int32_t cy, int32_t radius_px)
+{
+	uint32_t row_elems;
+	int32_t dy, dx;
+	int32_t r2;
+	uint64_t cleared = 0ull;
+
+	if (pixels == NULL || width == 0u || height == 0u ||
+	    stride_bytes < width * 4u || (stride_bytes & 3u) != 0u || radius_px < 0)
+		return 0ull;
+	row_elems = stride_bytes / 4u;
+	r2 = radius_px * radius_px;
+	for (dy = -radius_px; dy <= radius_px; dy++) {
+		int32_t y = cy + dy;
+		uint32_t *row;
+
+		if (y < 0 || (uint32_t)y >= height)
+			continue;
+		row = pixels + (size_t)(uint32_t)y * row_elems;
+		for (dx = -radius_px; dx <= radius_px; dx++) {
+			int32_t x = cx + dx;
+			if (x < 0 || (uint32_t)x >= width)
+				continue;
+			if (dx * dx + dy * dy <= r2) {
+				if ((row[(uint32_t)x] & 0x00FFFFFFu) != 0u)
+					cleared++;
+				row[(uint32_t)x] = 0x00000000u;
+			}
+		}
+	}
+	return cleared;
+}
+
+int dijun_aod_verify_fp_core_disc_black(const uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int32_t cx, int32_t cy, int32_t radius_px)
+{
+	uint32_t row_elems;
+	int32_t dy, dx;
+	int32_t r2;
+
+	if (pixels == NULL || width == 0u || height == 0u ||
+	    stride_bytes < width * 4u || (stride_bytes & 3u) != 0u || radius_px < 0)
+		return 0;
+	row_elems = stride_bytes / 4u;
+	r2 = radius_px * radius_px;
+	for (dy = -radius_px; dy <= radius_px; dy++) {
+		int32_t y = cy + dy;
+		const uint32_t *row;
+
+		if (y < 0 || (uint32_t)y >= height)
+			continue;
+		row = pixels + (size_t)(uint32_t)y * row_elems;
+		for (dx = -radius_px; dx <= radius_px; dx++) {
+			int32_t x = cx + dx;
+			if (x < 0 || (uint32_t)x >= width)
+				continue;
+			if (dx * dx + dy * dy <= r2) {
+				if ((row[(uint32_t)x] & 0x00FFFFFFu) != 0u)
+					return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+int dijun_aod_fp_anim_composite_xrgb8888(struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int clear_black_first,
+	struct dijun_aod_fp_anim_stats *out_stats)
+{
+	return dijun_aod_fp_anim_composite_dirty_xrgb8888(cache, frame_idx, pixels,
+		width, height, stride_bytes,
+		clear_black_first ? 1 : 0,
+		0, 0, (int32_t)width, (int32_t)height,
+		NULL, NULL, NULL, NULL, out_stats);
+}
+
+int dijun_aod_fp_anim_composite_dirty_xrgb8888(struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int has_prev_dirty,
+	int32_t prev_x0, int32_t prev_y0, int32_t prev_x1, int32_t prev_y1,
+	int32_t *out_x0, int32_t *out_y0, int32_t *out_x1, int32_t *out_y1,
+	struct dijun_aod_fp_anim_stats *out_stats)
+{
+	const struct dijun_aod_fp_rgba_frame *frame = NULL;
+	uint32_t row_elems;
+	int32_t cx = 0, cy = 0;
+	int32_t origin_x, origin_y;
+	int32_t cur_x0, cur_y0, cur_x1, cur_y1;
+	uint32_t sy, sx;
+	uint64_t blended = 0ull;
+	uint64_t lit = 0ull;
+	int rc;
+
+	if (pixels == NULL || width < 64u || height < 64u ||
+	    stride_bytes < width * 4u || (stride_bytes & 3u) != 0u)
+		return -EINVAL;
+	if (cache == NULL || !cache->loaded || cache->frame_count == 0u)
+		return -ENOENT;
+	if (frame_idx >= cache->frame_count)
+		return -ERANGE;
+
+	rc = dijun_aod_fp_anim_get_frame(cache, frame_idx, &frame);
+	if (rc != 0 || frame == NULL || frame->rgba == NULL)
+		return rc != 0 ? rc : -EIO;
+
+	row_elems = stride_bytes / 4u;
+	if (has_prev_dirty) {
+		int32_t cx0 = prev_x0 < 0 ? 0 : prev_x0;
+		int32_t cy0 = prev_y0 < 0 ? 0 : prev_y0;
+		int32_t cx1 = prev_x1 > (int32_t)width ? (int32_t)width : prev_x1;
+		int32_t cy1 = prev_y1 > (int32_t)height ? (int32_t)height : prev_y1;
+
+		if (cx0 < cx1 && cy0 < cy1) {
+			size_t clear_bytes = (size_t)(uint32_t)(cx1 - cx0) * sizeof(uint32_t);
+			int32_t y;
+
+			for (y = cy0; y < cy1; y++)
+				memset(&pixels[(size_t)(uint32_t)y * row_elems + (uint32_t)cx0],
+					0, clear_bytes);
+		}
+	}
+
+	/* Strictly lock fingerprint animation center to physical y=782 ((720, 2502) on 1440x3200) */
+	dijun_aod_fp_center_px(width, height, &cx, &cy);
+	origin_x = cx - (int32_t)(frame->width / 2u);
+	origin_y = cy - (int32_t)(frame->height / 2u);
+	cur_x0 = origin_x < 0 ? 0 : origin_x;
+	cur_y0 = origin_y < 0 ? 0 : origin_y;
+	cur_x1 = origin_x + (int32_t)frame->width;
+	cur_y1 = origin_y + (int32_t)frame->height;
+	if (cur_x1 > (int32_t)width)
+		cur_x1 = (int32_t)width;
+	if (cur_y1 > (int32_t)height)
+		cur_y1 = (int32_t)height;
+	if (out_x0 != NULL)
+		*out_x0 = cur_x0;
+	if (out_y0 != NULL)
+		*out_y0 = cur_y0;
+	if (out_x1 != NULL)
+		*out_x1 = cur_x1;
+	if (out_y1 != NULL)
+		*out_y1 = cur_y1;
+
+	for (sy = 0u; sy < frame->height; sy++) {
+		int32_t dy = origin_y + (int32_t)sy;
+		const uint8_t *srow;
+		uint32_t *drow;
+
+		if (dy < 0 || (uint32_t)dy >= height)
+			continue;
+		srow = frame->rgba + (size_t)sy * (size_t)frame->width * 4u;
+		drow = pixels + (size_t)(uint32_t)dy * row_elems;
+		for (sx = 0u; sx < frame->width; sx++) {
+			int32_t dx = origin_x + (int32_t)sx;
+			uint32_t sr, sg, sb, sa;
+			uint32_t dst_px, dr, dg, db, inv_a;
+			uint32_t or_, og_, ob_, out_px;
+
+			if (dx < 0 || (uint32_t)dx >= width)
+				continue;
+			sa = srow[sx * 4u + 3u];
+			if (sa == 0u)
+				continue;
+			sr = srow[sx * 4u + 0u];
+			sg = srow[sx * 4u + 1u];
+			sb = srow[sx * 4u + 2u];
+			if (sa == 255u) {
+				or_ = sr;
+				og_ = sg;
+				ob_ = sb;
+			} else {
+				dst_px = drow[(uint32_t)dx];
+				dr = (dst_px >> 16u) & 0xFFu;
+				dg = (dst_px >> 8u) & 0xFFu;
+				db = dst_px & 0xFFu;
+				inv_a = 255u - sa;
+				or_ = (sr * sa + dr * inv_a + 127u) / 255u;
+				og_ = (sg * sa + dg * inv_a + 127u) / 255u;
+				ob_ = (sb * sa + db * inv_a + 127u) / 255u;
+			}
+			out_px = (or_ << 16u) | (og_ << 8u) | ob_;
+			drow[(uint32_t)dx] = out_px;
+			blended++;
+			if (out_px != 0u)
+				lit++;
+		}
+	}
+
+	/* R4P10 P0-11: Redline oled_hbm_spot == 0, clear ENTIRE r=24px ultrasonic disc at (720, 2502) */
+	{
+		int32_t core_r = dijun_aod_fp_core_radius_px(width, height);
+		uint64_t cleared = dijun_aod_clear_fp_core_disc(pixels, width, height,
+			stride_bytes, cx, cy, core_r);
+		if (cleared <= lit)
+			lit -= cleared;
+		else
+			lit = 0ull;
+	}
+
+	if (out_stats != NULL) {
+		memset(out_stats, 0, sizeof(*out_stats));
+		out_stats->frame_index = frame_idx;
+		out_stats->frame_count = cache->frame_count;
+		out_stats->src_width = frame->width;
+		out_stats->src_height = frame->height;
+		out_stats->center_x = cx;
+		out_stats->center_y = cy;
+		out_stats->oled_hbm_spot = DIJUN_AOD_FP_OLED_HBM_SPOT;
+		if (cx >= 0 && (uint32_t)cx < width && cy >= 0 && (uint32_t)cy < height)
+			out_stats->center_pixel =
+				pixels[(size_t)(uint32_t)cy * row_elems + (uint32_t)cx];
+		out_stats->blended_pixels = blended;
+		out_stats->lit_pixels = lit;
+	}
+	return 0;
+}
+
+int dijun_aod_render_fp_anim_frame(uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, const struct dijun_aod_frame_info *aod_info,
+	int include_aod_base, struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, struct dijun_aod_render_stats *out_aod_stats,
+	struct dijun_aod_fp_anim_stats *out_fp_stats)
+{
+	int rc;
+
+	if (pixels == NULL || width < 64u || height < 64u ||
+	    stride_bytes < width * 4u || (stride_bytes & 3u) != 0u)
+		return -EINVAL;
+
+	if (include_aod_base) {
+		struct dijun_aod_frame_info info_copy;
+
+		if (aod_info != NULL) {
+			info_copy = *aod_info;
+		} else {
+			dijun_aod_sample_env_info(0u, &info_copy);
+		}
+		/* Hide static guide ring during active ripple burst so PNG glow sits cleanly at (720, 2502) */
+		info_copy.show_fp_ring = 0u;
+		rc = dijun_aod_render_frame(pixels, width, height, stride_bytes,
+			&info_copy, out_aod_stats);
+		if (rc != 0)
+			return rc;
+	}
+
+	rc = dijun_aod_fp_anim_composite_xrgb8888(cache, frame_idx, pixels, width, height,
+		stride_bytes, include_aod_base ? 0 : 1, out_fp_stats);
+	return rc;
 }

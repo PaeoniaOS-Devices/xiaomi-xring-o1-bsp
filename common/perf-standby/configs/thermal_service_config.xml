@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- R4P10-W5 P0 Anti-Fight SSOT config for OHOS thermal_service on XRING O1 (dijun)
+     CPU/GPU/NPU/DDR frequency capping actions are completely removed so thermal_service never
+     fights dijun_xring_perf_daemon. Only thermallevel IPC broadcast and 55C battery shut_down remain. -->
+<thermal version="0.02" product="dijun">
+    <base>
+        <item tag="history_temp_count" value="10"/>
+        <item tag="temperature_query_enum" value="soc,battery,shell,cpu,charger,ambient,ap,pa,gpu,npu,wireless_therm"/>
+        <item tag="sim_tz" value="0"/>
+    </base>
+
+    <level>
+        <sensor_cluster name="shell_telemetry" sensor="shell">
+            <item level="1" threshold="40500" threshold_clr="38500"/>
+            <item level="2" threshold="43500" threshold_clr="41500"/>
+            <item level="3" threshold="46500" threshold_clr="44500"/>
+            <item level="4" threshold="50000" threshold_clr="47000"/>
+        </sensor_cluster>
+
+        <sensor_cluster name="batt_safety" sensor="battery">
+            <item level="1" threshold="42000" threshold_clr="40000"/>
+            <item level="2" threshold="45000" threshold_clr="43000"/>
+            <item level="3" threshold="48000" threshold_clr="46000"/>
+            <item level="4" threshold="55000" threshold_clr="52000"/>
+        </sensor_cluster>
+    </level>
+
+    <state>
+        <item name="scene" param="cam,call,game"/>
+        <item name="screen"/>
+        <item name="charge"/>
+    </state>
+
+    <action>
+        <item name="thermallevel" event="1"/>
+        <item name="shut_down" event="0"/>
+    </action>
+
+    <policy>
+        <config name="shell_telemetry" level="1">
+            <thermallevel>1</thermallevel>
+        </config>
+        <config name="shell_telemetry" level="2">
+            <thermallevel>2</thermallevel>
+        </config>
+        <config name="shell_telemetry" level="3">
+            <thermallevel>3</thermallevel>
+        </config>
+        <config name="shell_telemetry" level="4">
+            <thermallevel>4</thermallevel>
+        </config>
+
+        <config name="batt_safety" level="1">
+            <thermallevel>1</thermallevel>
+        </config>
+        <config name="batt_safety" level="2">
+            <thermallevel>2</thermallevel>
+        </config>
+        <config name="batt_safety" level="3">
+            <thermallevel>4</thermallevel>
+        </config>
+        <config name="batt_safety" level="4">
+            <shut_down>1</shut_down>
+            <thermallevel>6</thermallevel>
+        </config>
+    </policy>
+</thermal>

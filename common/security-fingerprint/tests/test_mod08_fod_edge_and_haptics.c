@@ -13,7 +13,7 @@
  *       UINT32_MAX remaining overflow guard, synthetic sample rejection, HAT69 validation
  *   T8. Static source hygiene guards (zero opendir("/proc"), zero /proc in fp bridge/goodix,
  *       zero Touch_Edge_Filter mode 6 write, zero fchmod/fchmodat, zero U+00B7)
- *   T9. Diag log permission 0640 under umask(0) + O_NOFOLLOW symlink rejection
+ *   T9. Diag log permission 0644 (fod_touch_bridge.log) / 0640 (sec_bridge) under umask(0) + O_NOFOLLOW symlink rejection
  *   T10. Deterministic PID file security (atomic write, symlink/malformed/negative/overflow/reuse/dead-pid)
  *        & cgroup.procs bounded list parser
  *   T11. Multi-threaded concurrency stress (TSan clean) + strict fd_delta == 0 check
@@ -953,7 +953,7 @@ static int test_t6_debounce_and_e2e(const char *td, const char *fod_bin)
               "exact 4 downs + 4 ups forwarded (25ms move, 40ms/20ms stationary, 50ms BTN_INFO; 10ms/19ms/slot-switch/sat suppressed)");
 
         struct stat dst;
-        CHECK(stat(diag_p, &dst) == 0 && (dst.st_mode & 0777) == 0640, "fod_bin diag mode == 0640");
+        CHECK(stat(diag_p, &dst) == 0 && (dst.st_mode & 0777) == 0644, "fod_bin diag mode == 0644");
         char *dtxt = read_whole_file(diag_p, NULL);
         CHECK(dtxt != NULL &&
               strstr(dtxt, "fod_debounce_suppressed held_ms=10 delay_ms=20") != NULL &&
@@ -1461,7 +1461,7 @@ static int test_t9_diag_perm_and_symlink(const char *td)
     CHECK(dijun_fod_write_diag_line(dp, "perm_test_ok") == 0, "write diag line");
     struct stat st;
     CHECK(stat(dp, &st) == 0, "stat diag file");
-    CHECK((st.st_mode & 0777) == 0640, "diag file created with exact mode 0640 under umask(0)");
+    CHECK((st.st_mode & 0777) == 0644, "diag file created with exact mode 0644 under umask(0)");
 
     CHECK(write_all_file(decoy, "UNTOUCHED\n", 10u, 0600) == 0, "write decoy");
     CHECK(symlink(decoy, sym) == 0, "create symlink diag");

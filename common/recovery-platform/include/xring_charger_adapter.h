@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
     rec_chg_action_t exit_action;
     int misc_cleared;
+    int misc_clear_failed;          /* 1 if long-press reboot was blocked by misc BCB/DJBC clear failure */
     int final_blanked;
     uint32_t final_bri;
     uint32_t wake_count;
@@ -67,11 +68,11 @@ typedef struct {
 } xring_charger_run_result_t;
 
 /* Read dijun `/sys/class/power_supply` & `/sys/class/xm_power` charger telemetry.
- * Clamps extreme capacity values (-5 -> 0, 105 -> 100) and degrades safely on missing sysfs. */
+ * Strictly validates raw capacity [0, 100] and raw temp [-200, 800] (0.1 deg C); invalidates out-of-range values. */
 int xring_charger_poll_sysfs(const char *sys_root, rec_charger_telemetry_t *out);
 
-/* Prepare clean power transition: optionally clear misc BCB+DJBC (preserving 0x0800 BCAB),
- * zero OLED buffers, force BRI=0 and DRM/DPMS off. */
+/* Prepare clean power transition: when `clear_misc != 0`, clears & readback-verifies misc BCB+DJBC
+ * (preserving 0x0800 BCAB) BEFORE blanking OLED. Returns 1 if cleared, 0 if !clear_misc, -1 on failure. */
 int xring_charger_prepare_power_transition(const char *misc_path,
                                            xring_drm_ctx_t *drm,
                                            int clear_misc);

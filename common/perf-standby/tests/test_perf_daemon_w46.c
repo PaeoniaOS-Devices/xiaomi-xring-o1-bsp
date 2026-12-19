@@ -58,6 +58,7 @@ static void read_node(const char *root, const char *rel, char *buf, size_t cap)
     assert(read_text_file(full, buf, cap) > 0);
 }
 
+__attribute__((unused))
 static uint64_t read_u64_node(const char *root, const char *rel)
 {
     char buf[64];
@@ -239,6 +240,7 @@ static void setup_mock_xring_full(const char *root)
     write_node(root, "/data/vendor/dijun/perf_mode.conf", "balance\n");
     write_node(root, "/data/vendor/dijun/refresh_mode.conf", "lock120\n");
     write_node(root, "/data/vendor/dijun/aod.conf", "enable=0\n");
+    write_node(root, "/sys/class/net/wlan0/operstate", "up\n");
     write_node(root, "/data/vendor/dijun/wifi_ps_policy.conf",
                "enable=1\ndebounce_ms=400\nifname=wlan0\nctl_path=/vendor/bin/dijun_mt6639_ctl\nretry_cooldown_ms=5000\n");
 }
@@ -280,7 +282,11 @@ static void set_screen_state(const char *root, bool on)
 int main(void)
 {
     int fd_base = count_open_fds();
-    char tpl[] = "/tmp/w46_perf_test_XXXXXX";
+    const char *env_tmp = getenv("DIJUN_TEST_TMPDIR");
+    const char *base_tmp = (env_tmp && env_tmp[0]) ? env_tmp : ".build_tmp";
+    mkdirs(base_tmp);
+    char tpl[PATH_MAX];
+    snprintf(tpl, sizeof(tpl), "%s/w46_perf_test_XXXXXX", base_tmp);
     char *root = mkdtemp(tpl);
     assert(root != NULL);
 

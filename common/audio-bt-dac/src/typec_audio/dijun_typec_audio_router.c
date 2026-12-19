@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * dijun_typec_audio_router.c - + Type-C Wired Headset (fsa4480/hl5281 Analog +
  * CTIA/OMTP detection + non-exclusive event9 KEY_MEDIA(226)->uinput KEY_PLAYPAUSE(164) forwarding +
- * 15ms zero-pop pre-route mute handshake), External USB Audio Class DAC/ADC Bit-Perfect capability
+ * 30ms zero-pop pre-route mute handshake), External USB Audio Class DAC/ADC Bit-Perfect capability
  * probe, 6-field HDF Audio PNP state publisher, and DisplayPort DP-1 (MI2S0) Auto-Probe, Policy
  * Arbitration & HPD Debounce Switcher for dijun_sidecar_bridge.
  *
@@ -42,7 +42,23 @@
 
 #ifdef __linux__
 #include <linux/input.h>
+#ifdef __OHOS__
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
+#ifndef NETLINK_KOBJECT_UEVENT
+#define NETLINK_KOBJECT_UEVENT 15
+#endif
+struct sockaddr_nl {
+    sa_family_t nl_family;
+    unsigned short nl_pad;
+    uint32_t nl_pid;
+    uint32_t nl_groups;
+};
+_Static_assert(sizeof(struct sockaddr_nl) == 12u, "Linux sockaddr_nl ABI must be 12 bytes");
+#else
 #include <linux/netlink.h>
+#endif
 #include <linux/uinput.h>
 #include <sys/inotify.h>
 #endif
@@ -63,12 +79,39 @@
 #define DIJUN_DP_AUDIO_STATE_REL        "/data/vendor/dijun/dp_audio.state"
 #define DIJUN_DP_AUDIO_STATE_FB_REL     "/data/vendor/dijun/dp_audio.state.fallback"
 #define DIJUN_DP_AUDIO_POLICY_REL       "/data/vendor/dijun/dp_audio_policy.conf"
+#define DIJUN_TYPEC_ROUTING_CONF_DATA_REL   "/data/vendor/dijun/typec_audio_routing.conf"
+#define DIJUN_TYPEC_ROUTING_CONF_VENDOR_REL "/vendor/etc/dijun/typec_audio_routing.conf"
+#define DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES  4096u
+#define DIJUN_TYPEC_AUDIO_SOCK_PREFIX       "/dev/unix/socket/dijun/"
+#define DIJUN_TYPEC_I2C_SYSFS_PREFIX        "/sys/bus/i2c/devices/"
+#define DIJUN_TYPEC_I2C_SYSFS_SUFFIX        "/audio_sw_switch_mode"
 #define DIJUN_AUDIO_PNP_STATE_REL       "/data/vendor/dijun/audio_pnp.state"
+#define DIJUN_AUDIO_RUNTIME_STATE_REL   "/data/vendor/dijun/audio_runtime.state"
 #define DIJUN_TYPEC_ROUTER_LOCK_REL     "/data/vendor/dijun/typec_audio_router.lock"
 #define DIJUN_DP_AUDIO_CONF_DIR_REL     "/data/vendor/dijun"
 #define DIJUN_DP_HPD_DEBOUNCE_DEFAULT_MS 250u
 #define DIJUN_DP_HPD_DEBOUNCE_MAX_MS    5000u
-#define DIJUN_HEADSET_MUTE_RAMP_MS      15u
+#define DIJUN_HEADSET_MUTE_RAMP_MS      30u
+#define TYPEC_ROUTER_RESCAN_SHOTS       7
+#define TYPEC_ROUTER_I2C_THROTTLE_MS    40ull
+#define TYPEC_ROUTER_DETACH_SUPPRESS_MS 250ull
+
+uint64_t typec_audio_rescan_delay_ms(int shot_idx);
+uint64_t typec_audio_rescan_delay_ms(int shot_idx) {
+    /* R8-r7: Keep front-loaded 15/30/60/200ms shots (first two in 45ms) and extend the strictly
+     * bounded tail (250/350/450ms; total 1355ms) to cover XRING O1 DRD host-switch ~250ms bounce
+     * plus ~925ms USB-Audio enumeration before converging back to poll(-1). */
+    static const uint64_t k_delays[TYPEC_ROUTER_RESCAN_SHOTS] = {
+        15ull, 30ull, 60ull, 200ull, 250ull, 350ull, 450ull
+    };
+    if (shot_idx < 0 || shot_idx >= TYPEC_ROUTER_RESCAN_SHOTS) return 0ull;
+    return k_delays[shot_idx];
+}
+
+bool typec_audio_parse_runtime_unplug_hint(const char *sysroot,
+                                           uint64_t *out_fallbacks,
+                                           int *out_usb_conn,
+                                           uint32_t *out_route);
 
 #ifndef DIJUN_SIDECAR_PROTOCOL_H
 enum dijun_audio_route_id {
@@ -146,10 +189,33 @@ struct dijun_audio_status_resp {
 };
 #endif
 
+enum typec_audio_route_slot {
+    TYPEC_SLOT_USB_DIGITAL  = 0,
+    TYPEC_SLOT_ANALOG_4POLE = 1,
+    TYPEC_SLOT_ANALOG_3POLE = 2,
+    TYPEC_SLOT_SPEAKER      = 3,
+    TYPEC_SLOT_COUNT        = 4,
+};
+
+struct typec_audio_routing_config {
+    int      loaded_from; /* 0=defaults, 1=/data/vendor/dijun, 2=/vendor/etc/dijun */
+    uint32_t valid_fields;
+    uint32_t rejected_fields;
+    uint8_t  priority[TYPEC_SLOT_COUNT];
+    uint32_t out_id[TYPEC_SLOT_COUNT];
+    uint32_t in_id[TYPEC_SLOT_COUNT];
+    char     audio_bridge_sock[108];
+    char     analog_switch_sysfs[128];
+    char     analog_switch_i2c_dev[32];
+    bool     has_sock_override;
+    bool     has_exact_i2c_dev;
+};
+
 struct typec_audio_probe_result {
     int      usb_card_idx;
     int      usb_has_playback;
     int      usb_has_capture;
+    int      usb_dev_node_ready; /* R3.5.6-C + R2 P2-1: bit0=pcmC<N>D0p ready, bit1=pcmC<N>D0c ready */
     uint32_t usb_dac_max_rate_hz;
     int      usb_dac_bit_perfect_ready;
     int      usb_dac_supports_dsd;
@@ -179,6 +245,7 @@ struct typec_audio_probe_result {
 
     int      typec_accessory_audio;
     int      typec_host_active;
+    struct typec_audio_routing_config routing_cfg;
 };
 
 struct typec_dp_debouncer {
@@ -458,7 +525,391 @@ uint32_t typec_audio_map_remote_keycode(uint16_t linux_keycode) {
 }
 
 #ifdef __linux__
-static int open_evdev_node_safe(const char *path) {
+#ifndef BUS_VIRTUAL
+#define BUS_VIRTUAL 0x06
+#endif
+
+#define TYPEC_SELF_UINPUT_NAME       "dijun-headset-media-key"
+#define TYPEC_SELF_UINPUT_VENDOR_ID  0x2717u
+#define TYPEC_SELF_UINPUT_PRODUCT_ID 0x4904u
+
+typedef enum {
+    TYPEC_EVDEV_ACCEPT = 0,
+    TYPEC_EVDEV_REJ_NAME_MISMATCH = 1,
+    TYPEC_EVDEV_REJ_VIRTUAL_NAME = 2,
+    TYPEC_EVDEV_REJ_SYSFS_ID_PROBE = 3,
+    TYPEC_EVDEV_REJ_BUS_VIRTUAL = 4,
+    TYPEC_EVDEV_REJ_VIRTUAL_VID_PID = 5,
+    TYPEC_EVDEV_REJ_SELF_SYSNAME = 6,
+    TYPEC_EVDEV_REJ_SYSFS_VIRTUAL = 7,
+    TYPEC_EVDEV_REJ_SYSFS_PROBE = 8,
+    TYPEC_EVDEV_REJ_OPEN_FAIL = 9,
+    TYPEC_EVDEV_REJ_IOCTL_ID = 10,
+    TYPEC_EVDEV_REJ_IOCTL_NAME = 11,
+} typec_evdev_reject_reason_t;
+
+typedef struct {
+    int     (*get_id)(int fd, struct input_id *out, void *user);
+    int     (*get_name)(int fd, char *buf, size_t cap, void *user);
+    ssize_t (*readlink_fn)(const char *path, char *buf, size_t cap, void *user);
+    void     *user;
+} typec_evdev_probe_ops_t;
+
+typedef struct {
+    uint64_t virtual_rejected;
+    uint64_t probe_failed;
+    typec_evdev_reject_reason_t last_reason;
+} typec_evdev_scan_stats_t;
+
+static int typec_evdev_ioctl_ptr(int fd, uint32_t req, void *arg) {
+#if defined(__GLIBC__)
+    return ioctl(fd, (unsigned long)req, arg);
+#else
+    return ioctl(fd, (int)req, arg);
+#endif
+}
+
+static unsigned char typec_ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+static bool typec_starts_with_icase(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (*s == '\0' ||
+            typec_ascii_lower((unsigned char)*s) != typec_ascii_lower((unsigned char)*prefix)) {
+            return false;
+        }
+        s++;
+        prefix++;
+    }
+    return true;
+}
+
+static bool typec_ends_with_icase(const char *s, const char *suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = strlen(s);
+    size_t xlen = strlen(suffix);
+    if (xlen == 0u || slen < xlen) return false;
+    return typec_starts_with_icase(s + (slen - xlen), suffix);
+}
+
+static bool typec_contains_icase(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p != '\0'; ++p) {
+        size_t i = 0u;
+        while (i < nlen && p[i] != '\0' &&
+               typec_ascii_lower((unsigned char)p[i]) ==
+                   typec_ascii_lower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool typec_has_prefixed_digits(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    size_t plen = strlen(prefix);
+    if (strncmp(s, prefix, plen) != 0) return false;
+    if (s[plen] < '0' || s[plen] > '9') return false;
+    for (size_t i = plen + 1u; s[i] != '\0'; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+static void typec_trim_trailing_ws(char *s) {
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0u &&
+           (s[len - 1u] == '\n' || s[len - 1u] == '\r' ||
+            s[len - 1u] == ' ' || s[len - 1u] == '\t')) {
+        s[--len] = '\0';
+    }
+}
+
+static bool typec_is_known_virtual_vid_pid(const struct input_id *id) {
+    if (!id) return true;
+    if (id->vendor == 0x2717u &&
+        (id->product == TYPEC_SELF_UINPUT_PRODUCT_ID || /* dijun-headset-media-key */
+         id->product == 0xD14Au ||                      /* dijun_touch_wake_bridge */
+         id->product == 0x5F0Du ||                      /* dijun-fod-wakeup */
+         id->product == 0x5B7Au)) {                     /* dijun-backtap-input */
+        return true;
+    }
+    if (id->vendor == 0x18D1u && id->product == 0x4E45u) {
+        return true; /* dijun_anco_touch_240hz */
+    }
+    return false;
+}
+
+static bool typec_is_virtual_input_name(const char *name) {
+    if (!name || !name[0]) return true;
+    if (strcmp(name, TYPEC_SELF_UINPUT_NAME) == 0) return true;
+    if (typec_starts_with_icase(name, "dijun-") ||
+        typec_starts_with_icase(name, "dijun_") ||
+        typec_starts_with_icase(name, "uinput") ||
+        typec_contains_icase(name, "uinput")) {
+        return true;
+    }
+    if (typec_ends_with_icase(name, "-bridge") ||
+        typec_ends_with_icase(name, "_bridge")) {
+        return true;
+    }
+    return false;
+}
+
+static bool typec_name_matches_headset(const char *name) {
+    if (!name || !name[0]) return false;
+    if (typec_is_virtual_input_name(name)) return false;
+    return (strstr(name, "Headset") != NULL ||
+            strstr(name, "headset") != NULL ||
+            strstr(name, "madera") != NULL ||
+            strstr(name, "Jack") != NULL);
+}
+
+static bool typec_path_has_segment(const char *path, const char *seg) {
+    if (!path || !seg || !seg[0]) return false;
+    size_t slen = strlen(seg);
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        if ((size_t)(p - start) == slen && memcmp(start, seg, slen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool typec_path_is_virtual_input_sysfs(const char *target) {
+    if (!target || !target[0]) return false;
+    return (strstr(target, "devices/virtual/input/") != NULL ||
+            strstr(target, "/virtual/input/") != NULL ||
+            strncmp(target, "virtual/input/", 14u) == 0 ||
+            strcmp(target, "devices/virtual/input") == 0 ||
+            strstr(target, "devices/virtual/misc/uinput") != NULL ||
+            typec_path_has_segment(target, "uinput"));
+}
+
+static bool typec_extract_input_leaf(const char *target, char *out, size_t cap) {
+    if (!target || !out || cap < 8u) return false;
+    const char *sl = strrchr(target, '/');
+    const char *leaf = sl ? (sl + 1) : target;
+    if (!typec_has_prefixed_digits(leaf, "input")) return false;
+    int n = snprintf(out, cap, "%s", leaf);
+    return (n > 0 && (size_t)n < cap);
+}
+
+/* Returns >0 link len, -1 readlink error (sets *out_errno), -2 truncation (Fail-Closed). */
+static ssize_t typec_do_readlink(const char *path, char *buf, size_t cap,
+                                 const typec_evdev_probe_ops_t *ops,
+                                 int *out_errno) {
+    if (out_errno) *out_errno = 0;
+    if (!path || !buf || cap < 2u) {
+        if (out_errno) *out_errno = EINVAL;
+        return -1;
+    }
+    errno = 0;
+    ssize_t rl = (ops && ops->readlink_fn)
+                     ? ops->readlink_fn(path, buf, cap - 1u, ops->user)
+                     : readlink(path, buf, cap - 1u);
+    if (rl <= 0) {
+        if (out_errno) *out_errno = (rl < 0) ? errno : EINVAL;
+        buf[0] = '\0';
+        return -1;
+    }
+    if ((size_t)rl >= (cap - 1u)) {
+        buf[0] = '\0';
+        return -2; /* Truncation -> immediate Fail-Closed without fallback */
+    }
+    buf[rl] = '\0';
+    return rl;
+}
+
+/* Classify <sysroot>/sys/class/input/<ev_name> via 2-hop readlink (aligned with #246).
+ * Returns:
+ *   1  = physical sysfs path (contains devices/, non-virtual)
+ *   0  = virtual (/devices/virtual/input/, /virtual/input/, misc/uinput, uinput segment)
+ *  -2  = matches self_sysname
+ *  -3  = readlink truncation (strict Fail-Closed even for S_ISREG test fixtures)
+ *  -4  = plain directory fixture (all existing readlinks returned EINVAL)
+ *  -1  = probe failed (missing, EACCES, ambiguous non-devices target, or path too long) */
+static int typec_probe_sysfs_evdev_kind(const char *sysroot, const char *ev_name,
+                                        const char *self_sysname,
+                                        const typec_evdev_probe_ops_t *ops) {
+    if (!ev_name || !typec_has_prefixed_digits(ev_name, "event")) return -1;
+    if (self_sysname && self_sysname[0] && strcmp(ev_name, self_sysname) == 0) {
+        return -2;
+    }
+
+    char rel_ev[96], rel_dev[96], rel_inp[96];
+    char p_ev[PATH_MAX], p_dev[PATH_MAX], p_inp[PATH_MAX];
+    char l_ev[512], l_dev[512], l_inp[512];
+    l_ev[0] = '\0';
+    l_dev[0] = '\0';
+    l_inp[0] = '\0';
+
+    int n1 = snprintf(rel_ev, sizeof(rel_ev), "/sys/class/input/%s", ev_name);
+    int n2 = snprintf(rel_dev, sizeof(rel_dev), "/sys/class/input/%s/device", ev_name);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(rel_ev) ||
+        n2 <= 0 || (size_t)n2 >= sizeof(rel_dev)) {
+        return -1;
+    }
+    if (join_root(p_ev, sizeof(p_ev), sysroot, rel_ev) != 0 ||
+        join_root(p_dev, sizeof(p_dev), sysroot, rel_dev) != 0) {
+        return -1;
+    }
+
+    int e_ev = 0, e_dev = 0, e_inp = 0;
+    ssize_t r_ev = typec_do_readlink(p_ev, l_ev, sizeof(l_ev), ops, &e_ev);
+    if (r_ev == -2) return -3;
+    ssize_t r_dev = typec_do_readlink(p_dev, l_dev, sizeof(l_dev), ops, &e_dev);
+    if (r_dev == -2) return -3;
+    bool got_ev = (r_ev > 0);
+    bool got_dev = (r_dev > 0);
+    bool got_inp = false;
+
+    if (got_dev && !typec_path_has_segment(l_dev, "devices")) {
+        char in_leaf[64];
+        if (typec_extract_input_leaf(l_dev, in_leaf, sizeof(in_leaf))) {
+            int n3 = snprintf(rel_inp, sizeof(rel_inp), "/sys/class/input/%s", in_leaf);
+            if (n3 > 0 && (size_t)n3 < sizeof(rel_inp) &&
+                join_root(p_inp, sizeof(p_inp), sysroot, rel_inp) == 0) {
+                ssize_t r_inp = typec_do_readlink(p_inp, l_inp, sizeof(l_inp), ops, &e_inp);
+                if (r_inp == -2) return -3;
+                got_inp = (r_inp > 0);
+            }
+        }
+    }
+
+    if (!got_ev && !got_dev && !got_inp) {
+        if ((e_ev == EINVAL || e_dev == EINVAL) && e_ev != EACCES && e_dev != EACCES) {
+            return -4;
+        }
+        return -1;
+    }
+
+    if (self_sysname && self_sysname[0]) {
+        if ((got_ev && typec_path_has_segment(l_ev, self_sysname)) ||
+            (got_dev && typec_path_has_segment(l_dev, self_sysname)) ||
+            (got_inp && typec_path_has_segment(l_inp, self_sysname))) {
+            return -2;
+        }
+    }
+
+    if ((got_ev && typec_path_is_virtual_input_sysfs(l_ev)) ||
+        (got_dev && typec_path_is_virtual_input_sysfs(l_dev)) ||
+        (got_inp && typec_path_is_virtual_input_sysfs(l_inp))) {
+        return 0;
+    }
+
+    bool has_devices = (got_ev && typec_path_has_segment(l_ev, "devices")) ||
+                       (got_dev && typec_path_has_segment(l_dev, "devices")) ||
+                       (got_inp && typec_path_has_segment(l_inp, "devices"));
+    return has_devices ? 1 : -1;
+}
+
+static int typec_parse_hex_u16(const char *s, uint16_t *out) {
+    if (!s || !out) return -1;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '\0' || *s == '-' || *s == '+') return -1;
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 16);
+    if (errno != 0 || end == s || v > 0xFFFFul) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return -1;
+    *out = (uint16_t)v;
+    return 0;
+}
+
+/* Check optional sysfs id/{bustype,vendor,product} files when present.
+ * Returns TYPEC_EVDEV_ACCEPT if absent or physical, otherwise rejection reason. */
+static typec_evdev_reject_reason_t typec_check_sysfs_input_id(const char *sysroot,
+                                                              const char *ev_name) {
+    char rel[112], path[PATH_MAX], buf[64];
+    struct input_id id;
+    memset(&id, 0, sizeof(id));
+    bool has_bus = false, has_ven = false, has_prod = false;
+
+    int nb = snprintf(rel, sizeof(rel), "/sys/class/input/%s/device/id/bustype", ev_name);
+    if (nb > 0 && (size_t)nb < sizeof(rel) &&
+        join_root(path, sizeof(path), sysroot, rel) == 0) {
+        int rrc = read_small_file(path, buf, sizeof(buf));
+        if (rrc == 0) {
+            if (typec_parse_hex_u16(buf, &id.bustype) != 0) {
+                return TYPEC_EVDEV_REJ_SYSFS_ID_PROBE;
+            }
+            has_bus = true;
+        } else if (rrc != -ENOENT && rrc != -ENOTDIR) {
+            return TYPEC_EVDEV_REJ_SYSFS_ID_PROBE;
+        }
+    }
+    int nv = snprintf(rel, sizeof(rel), "/sys/class/input/%s/device/id/vendor", ev_name);
+    if (nv > 0 && (size_t)nv < sizeof(rel) &&
+        join_root(path, sizeof(path), sysroot, rel) == 0) {
+        int rrc = read_small_file(path, buf, sizeof(buf));
+        if (rrc == 0) {
+            if (typec_parse_hex_u16(buf, &id.vendor) != 0) {
+                return TYPEC_EVDEV_REJ_SYSFS_ID_PROBE;
+            }
+            has_ven = true;
+        } else if (rrc != -ENOENT && rrc != -ENOTDIR) {
+            return TYPEC_EVDEV_REJ_SYSFS_ID_PROBE;
+        }
+    }
+    int np = snprintf(rel, sizeof(rel), "/sys/class/input/%s/device/id/product", ev_name);
+    if (np > 0 && (size_t)np < sizeof(rel) &&
+        join_root(path, sizeof(path), sysroot, rel) == 0) {
+        int rrc = read_small_file(path, buf, sizeof(buf));
+        if (rrc == 0) {
+            if (typec_parse_hex_u16(buf, &id.product) != 0) {
+                return TYPEC_EVDEV_REJ_SYSFS_ID_PROBE;
+            }
+            has_prod = true;
+        } else if (rrc != -ENOENT && rrc != -ENOTDIR) {
+            return TYPEC_EVDEV_REJ_SYSFS_ID_PROBE;
+        }
+    }
+    if (has_bus && id.bustype == BUS_VIRTUAL) {
+        return TYPEC_EVDEV_REJ_BUS_VIRTUAL;
+    }
+    if (has_ven && has_prod && typec_is_known_virtual_vid_pid(&id)) {
+        return TYPEC_EVDEV_REJ_VIRTUAL_VID_PID;
+    }
+    return TYPEC_EVDEV_ACCEPT;
+}
+
+static void typec_record_evdev_reject(typec_evdev_scan_stats_t *stats,
+                                      typec_evdev_reject_reason_t reason) {
+    if (!stats) return;
+    stats->last_reason = reason;
+    switch (reason) {
+    case TYPEC_EVDEV_REJ_VIRTUAL_NAME:
+    case TYPEC_EVDEV_REJ_BUS_VIRTUAL:
+    case TYPEC_EVDEV_REJ_VIRTUAL_VID_PID:
+    case TYPEC_EVDEV_REJ_SELF_SYSNAME:
+    case TYPEC_EVDEV_REJ_SYSFS_VIRTUAL:
+        stats->virtual_rejected++;
+        break;
+    case TYPEC_EVDEV_REJ_SYSFS_ID_PROBE:
+    case TYPEC_EVDEV_REJ_SYSFS_PROBE:
+    case TYPEC_EVDEV_REJ_IOCTL_ID:
+    case TYPEC_EVDEV_REJ_IOCTL_NAME:
+        stats->probe_failed++;
+        break;
+    default:
+        break;
+    }
+}
+
+static int open_evdev_node_safe(const char *path, bool *out_is_chr) {
+    if (out_is_chr) *out_is_chr = false;
     char leaf[256];
     int dfd = open_parent_opath(path, leaf, sizeof(leaf), false);
     if (dfd < 0) return dfd;
@@ -471,45 +922,216 @@ static int open_evdev_node_safe(const char *path) {
         close(fd);
         return -EINVAL;
     }
+    if (out_is_chr) *out_is_chr = S_ISCHR(st.st_mode);
     return fd;
 }
 
-/* BUG-USB-2D: Non-exclusive open of Madera/Headset input event node (ZERO EVIOCGRAB!) */
-int typec_headset_open_evdev(const char *sysroot) {
+static typec_evdev_reject_reason_t typec_validate_open_evdev_fd(int fd, bool is_chr,
+                                                                bool require_headset_name,
+                                                                const typec_evdev_probe_ops_t *ops) {
+    bool check_id = is_chr || (ops && ops->get_id != NULL);
+    bool check_name = is_chr || (ops && ops->get_name != NULL);
+
+    if (check_id) {
+        struct input_id id;
+        memset(&id, 0, sizeof(id));
+        int irc = (ops && ops->get_id)
+                      ? ops->get_id(fd, &id, ops->user)
+                      : typec_evdev_ioctl_ptr(fd, (uint32_t)EVIOCGID, &id);
+        if (irc < 0) return TYPEC_EVDEV_REJ_IOCTL_ID;
+        if (id.bustype == BUS_VIRTUAL) return TYPEC_EVDEV_REJ_BUS_VIRTUAL;
+        if (typec_is_known_virtual_vid_pid(&id)) return TYPEC_EVDEV_REJ_VIRTUAL_VID_PID;
+    }
+    if (check_name) {
+        char ioctl_name[128];
+        memset(ioctl_name, 0, sizeof(ioctl_name));
+        int nrc = (ops && ops->get_name)
+                      ? ops->get_name(fd, ioctl_name, sizeof(ioctl_name) - 1u, ops->user)
+                      : typec_evdev_ioctl_ptr(fd, (uint32_t)EVIOCGNAME(sizeof(ioctl_name) - 1u), ioctl_name);
+        ioctl_name[sizeof(ioctl_name) - 1u] = '\0';
+        if (nrc < 0) return TYPEC_EVDEV_REJ_IOCTL_NAME;
+        typec_trim_trailing_ws(ioctl_name);
+        if (typec_is_virtual_input_name(ioctl_name)) return TYPEC_EVDEV_REJ_VIRTUAL_NAME;
+        if (require_headset_name && !typec_name_matches_headset(ioctl_name)) {
+            return TYPEC_EVDEV_REJ_NAME_MISMATCH;
+        }
+    }
+    return TYPEC_EVDEV_ACCEPT;
+}
+
+static int try_open_headset_evdev_idx(const char *sysroot, int idx,
+                                      const char *self_sysname,
+                                      const typec_evdev_probe_ops_t *ops,
+                                      typec_evdev_scan_stats_t *stats) {
+    if (idx < 0 || idx >= 1024) return -EINVAL;
+    char ev_name[24], rel_n[80], rel_d[64];
+    char name_p[PATH_MAX], dev_p[PATH_MAX], nbuf[128];
+
+    int ne = snprintf(ev_name, sizeof(ev_name), "event%d", idx);
+    int nn = snprintf(rel_n, sizeof(rel_n), "/sys/class/input/event%d/device/name", idx);
+    int nd = snprintf(rel_d, sizeof(rel_d), "/dev/input/event%d", idx);
+    if (ne <= 0 || (size_t)ne >= sizeof(ev_name) ||
+        nn <= 0 || (size_t)nn >= sizeof(rel_n) ||
+        nd <= 0 || (size_t)nd >= sizeof(rel_d)) {
+        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_PROBE);
+        return -ENAMETOOLONG;
+    }
+    if (join_root(name_p, sizeof(name_p), sysroot, rel_n) != 0) return -ENAMETOOLONG;
+    if (read_small_file(name_p, nbuf, sizeof(nbuf)) != 0) return -ENOENT;
+    typec_trim_trailing_ws(nbuf);
+
+    if (typec_is_virtual_input_name(nbuf)) {
+        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_VIRTUAL_NAME);
+        return -EPERM;
+    }
+    if (!typec_name_matches_headset(nbuf)) {
+        return -ENOENT;
+    }
+
+    typec_evdev_reject_reason_t id_rej = typec_check_sysfs_input_id(sysroot, ev_name);
+    if (id_rej != TYPEC_EVDEV_ACCEPT) {
+        typec_record_evdev_reject(stats, id_rej);
+        return -EPERM;
+    }
+
+    int skind = typec_probe_sysfs_evdev_kind(sysroot, ev_name, self_sysname, ops);
+    if (skind == -2) {
+        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SELF_SYSNAME);
+        return -EPERM;
+    }
+    if (skind == 0) {
+        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_VIRTUAL);
+        return -EPERM;
+    }
+    if (skind == -3 || skind == -1) {
+        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_PROBE);
+        return -EPERM;
+    }
+
+    if (join_root(dev_p, sizeof(dev_p), sysroot, rel_d) != 0) return -ENAMETOOLONG;
+    bool is_chr = false;
+    int fd = open_evdev_node_safe(dev_p, &is_chr);
+    if (fd < 0) return fd;
+
+    /* Plain-directory sysfs fixtures (-4) are only accepted for S_ISREG host tests;
+     * real S_ISCHR evdev nodes require verified physical sysfs symlinks (Fail-Closed). */
+    if (skind == -4 && (is_chr || (ops && ops->readlink_fn != NULL))) {
+        close(fd);
+        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_PROBE);
+        return -EPERM;
+    }
+
+    typec_evdev_reject_reason_t fd_rej = typec_validate_open_evdev_fd(fd, is_chr, true, ops);
+    if (fd_rej != TYPEC_EVDEV_ACCEPT) {
+        close(fd);
+        typec_record_evdev_reject(stats, fd_rej);
+        return -EPERM;
+    }
+    if (stats) stats->last_reason = TYPEC_EVDEV_ACCEPT;
+    return fd;
+}
+
+/* BUG-USB-2D + R3-M: Non-exclusive open of physical Madera/Headset input event node
+ * (ZERO EVIOCGRAB, O_NOFOLLOW, 5-layer virtual/uinput anti-self-match filter). */
+__attribute__((unused))
+static int typec_headset_open_evdev_with_ops(const char *sysroot,
+                                             const char *self_sysname,
+                                             const typec_evdev_probe_ops_t *ops,
+                                             typec_evdev_scan_stats_t *stats) {
+    if (stats) memset(stats, 0, sizeof(*stats));
+
     const char *env_ev = getenv("DIJUN_HEADSET_EVDEV_PATH");
     if (env_ev && env_ev[0] != '\0') {
         if (strcmp(env_ev, "NONE") == 0) return -ENOENT;
-        return open_evdev_node_safe(env_ev);
-    }
-
-    /* Check event9 first if its sysfs name matches Headset/madera/Jack */
-    char name_p[PATH_MAX], dev_p[PATH_MAX], nbuf[128];
-    if (join_root(name_p, sizeof(name_p), sysroot, "/sys/class/input/event9/device/name") == 0 &&
-        read_small_file(name_p, nbuf, sizeof(nbuf)) == 0) {
-        if (strstr(nbuf, "Headset") != NULL || strstr(nbuf, "headset") != NULL ||
-            strstr(nbuf, "madera") != NULL || strstr(nbuf, "Jack") != NULL) {
-            if (join_root(dev_p, sizeof(dev_p), sysroot, "/dev/input/event9") == 0) {
-                int fd = open_evdev_node_safe(dev_p);
-                if (fd >= 0) return fd;
+        if (path_has_dotdot(env_ev)) return -EPERM;
+        const char *sl = strrchr(env_ev, '/');
+        const char *leaf = sl ? (sl + 1) : env_ev;
+        int skind = 1;
+        if (self_sysname && self_sysname[0] && strcmp(leaf, self_sysname) == 0) {
+            typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SELF_SYSNAME);
+            return -EPERM;
+        }
+        if (typec_has_prefixed_digits(leaf, "event")) {
+            char rel_n[80], name_p[PATH_MAX], nbuf[128];
+            int nn = snprintf(rel_n, sizeof(rel_n), "/sys/class/input/%s/device/name", leaf);
+            if (nn > 0 && (size_t)nn < sizeof(rel_n) &&
+                join_root(name_p, sizeof(name_p), sysroot, rel_n) == 0 &&
+                read_small_file(name_p, nbuf, sizeof(nbuf)) == 0) {
+                typec_trim_trailing_ws(nbuf);
+                if (typec_is_virtual_input_name(nbuf)) {
+                    typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_VIRTUAL_NAME);
+                    return -EPERM;
+                }
+            }
+            typec_evdev_reject_reason_t id_rej = typec_check_sysfs_input_id(sysroot, leaf);
+            if (id_rej != TYPEC_EVDEV_ACCEPT) {
+                typec_record_evdev_reject(stats, id_rej);
+                return -EPERM;
+            }
+            char rel_ev[80], ev_p[PATH_MAX];
+            int ne = snprintf(rel_ev, sizeof(rel_ev), "/sys/class/input/%s", leaf);
+            if (ne > 0 && (size_t)ne < sizeof(rel_ev) &&
+                join_root(ev_p, sizeof(ev_p), sysroot, rel_ev) == 0) {
+                struct stat est;
+                errno = 0;
+                int lrc = lstat(ev_p, &est);
+                int lerr = (lrc != 0) ? errno : 0;
+                if (lrc == 0 || (ops && ops->readlink_fn != NULL)) {
+                    skind = typec_probe_sysfs_evdev_kind(sysroot, leaf, self_sysname, ops);
+                    if (skind == -2) {
+                        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SELF_SYSNAME);
+                        return -EPERM;
+                    }
+                    if (skind == 0) {
+                        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_VIRTUAL);
+                        return -EPERM;
+                    }
+                    if (skind == -3 || skind == -1) {
+                        typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_PROBE);
+                        return -EPERM;
+                    }
+                } else if (lerr != ENOENT && lerr != ENOTDIR) {
+                    typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_PROBE);
+                    return -EPERM;
+                }
             }
         }
+        bool is_chr = false;
+        int fd = open_evdev_node_safe(env_ev, &is_chr);
+        if (fd < 0) return fd;
+        if (skind == -4 && (is_chr || (ops && ops->readlink_fn != NULL))) {
+            close(fd);
+            typec_record_evdev_reject(stats, TYPEC_EVDEV_REJ_SYSFS_PROBE);
+            return -EPERM;
+        }
+        typec_evdev_reject_reason_t fd_rej = typec_validate_open_evdev_fd(fd, is_chr, false, ops);
+        if (fd_rej != TYPEC_EVDEV_ACCEPT) {
+            close(fd);
+            typec_record_evdev_reject(stats, fd_rej);
+            return -EPERM;
+        }
+        if (stats) stats->last_reason = TYPEC_EVDEV_ACCEPT;
+        return fd;
+    }
+
+    /* Check event9 first (preferred Madera/Headset Jack slot), then event0..31 */
+    int fd = -1;
+    static const int k_pref_ev[2] = { 7, 9 };
+    for (size_t pi = 0u; pi < 2u; ++pi) {
+        fd = try_open_headset_evdev_idx(sysroot, k_pref_ev[pi], self_sysname, ops, stats);
+        if (fd >= 0) return fd;
     }
 
     for (int idx = 0; idx < 32; idx++) {
-        char rel_n[64], rel_d[64];
-        snprintf(rel_n, sizeof(rel_n), "/sys/class/input/event%d/device/name", idx);
-        if (join_root(name_p, sizeof(name_p), sysroot, rel_n) != 0) continue;
-        if (read_small_file(name_p, nbuf, sizeof(nbuf)) != 0) continue;
-        if (strstr(nbuf, "Headset") != NULL || strstr(nbuf, "headset") != NULL ||
-            strstr(nbuf, "madera") != NULL || strstr(nbuf, "Jack") != NULL) {
-            snprintf(rel_d, sizeof(rel_d), "/dev/input/event%d", idx);
-            if (join_root(dev_p, sizeof(dev_p), sysroot, rel_d) == 0) {
-                int fd = open_evdev_node_safe(dev_p);
-                if (fd >= 0) return fd;
-            }
-        }
+        if (idx == 7 || idx == 9) continue;
+        fd = try_open_headset_evdev_idx(sysroot, idx, self_sysname, ops, stats);
+        if (fd >= 0) return fd;
     }
     return -ENOENT;
+}
+
+int typec_headset_open_evdev(const char *sysroot) {
+    return typec_headset_open_evdev_with_ops(sysroot, NULL, NULL, NULL);
 }
 
 int typec_headset_open_uinput(const char *sysroot) {
@@ -546,10 +1168,10 @@ int typec_headset_open_uinput(const char *sysroot) {
 
         struct uinput_user_dev udev;
         memset(&udev, 0, sizeof(udev));
-        snprintf(udev.name, sizeof(udev.name), "dijun-headset-media-key");
+        snprintf(udev.name, sizeof(udev.name), "%s", TYPEC_SELF_UINPUT_NAME);
         udev.id.bustype = BUS_VIRTUAL;
-        udev.id.vendor  = 0x2717u;
-        udev.id.product = 0x4904u;
+        udev.id.vendor  = TYPEC_SELF_UINPUT_VENDOR_ID;
+        udev.id.product = TYPEC_SELF_UINPUT_PRODUCT_ID;
         udev.id.version = 1u;
         if (write(fd, &udev, sizeof(udev)) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
             int e = -errno;
@@ -600,12 +1222,17 @@ static void probe_usb_dac_stream0_summary(const char *sysroot, int card_num, str
     if (join_root(p, sizeof(p), sysroot, rel) != 0) return;
     if (read_small_file(p, buf, sizeof(buf)) != 0) return;
 
-    res->usb_dac_bit_perfect_ready = 1;
+    if (strstr(buf, "Playback:") != NULL) {
+        res->usb_has_playback = 1;
+        res->usb_dac_bit_perfect_ready = 1;
+    }
     if (strstr(buf, "Capture:") != NULL) {
         res->usb_has_capture = 1;
     }
     uint32_t max_r = 48000u;
-    if (strstr(buf, "384000")) max_r = 384000u;
+    if (strstr(buf, "768000")) max_r = 768000u;
+    else if (strstr(buf, "705600")) max_r = 705600u;
+    else if (strstr(buf, "384000")) max_r = 384000u;
     else if (strstr(buf, "352800")) max_r = 352800u;
     else if (strstr(buf, "192000")) max_r = 192000u;
     else if (strstr(buf, "176400")) max_r = 176400u;
@@ -614,7 +1241,9 @@ static void probe_usb_dac_stream0_summary(const char *sysroot, int card_num, str
     else if (strstr(buf, "48000")) max_r = 48000u;
     else if (strstr(buf, "44100")) max_r = 44100u;
     res->usb_dac_max_rate_hz = max_r;
-    if (strstr(buf, "DSD") != NULL || (max_r >= 176400u && (strstr(buf, "S24") || strstr(buf, "S32")))) {
+    if (strstr(buf, "DSD_U32") != NULL || strstr(buf, "DSD_U16") != NULL ||
+        strstr(buf, "DSD") != NULL || strstr(buf, "SPECIAL") != NULL ||
+        (max_r >= 176400u && (strstr(buf, "S24") != NULL || strstr(buf, "S32") != NULL))) {
         res->usb_dac_supports_dsd = 1;
     }
 }
@@ -625,6 +1254,7 @@ static void probe_usb_audio_cards(const char *sysroot, struct typec_audio_probe_
     res->usb_card_idx = -1;
     res->usb_has_playback = 0;
     res->usb_has_capture = 0;
+    res->usb_dev_node_ready = 0;
     res->usb_dac_max_rate_hz = 0u;
     res->usb_dac_bit_perfect_ready = 0;
     res->usb_dac_supports_dsd = 0;
@@ -657,27 +1287,397 @@ static void probe_usb_audio_cards(const char *sysroot, struct typec_audio_probe_
                                strstr(line, "Type-C") != NULL ||
                                strstr(line, "Headset") != NULL ||
                                strstr(line, "DAC") != NULL);
-                char pcm_p[64], pcm_c[64], proc_c[64];
+                char pcm_p[64], pcm_c[64], proc_p[64], proc_c[64];
                 snprintf(pcm_p, sizeof(pcm_p), "/dev/snd/pcmC%ldD0p", card_num);
                 snprintf(pcm_c, sizeof(pcm_c), "/dev/snd/pcmC%ldD0c", card_num);
+                snprintf(proc_p, sizeof(proc_p), "/proc/asound/card%ld/pcm0p", card_num);
                 snprintf(proc_c, sizeof(proc_c), "/proc/asound/card%ld/pcm0c", card_num);
-                bool has_p = file_exists_under(sysroot, pcm_p);
-                bool has_c = file_exists_under(sysroot, pcm_c) || file_exists_under(sysroot, proc_c);
+                bool has_dev_p = file_exists_under(sysroot, pcm_p);
+                bool has_dev_c = file_exists_under(sysroot, pcm_c);
+                bool has_p = has_dev_p || file_exists_under(sysroot, proc_p);
+                bool has_c = has_dev_c || file_exists_under(sysroot, proc_c);
                 if (is_usb) {
                     res->usb_card_idx = (int)card_num;
-                    res->usb_has_playback = has_p ? 1 : 1;
+                    res->usb_has_playback = has_p ? 1 : 0;
                     res->usb_has_capture = has_c ? 1 : 0;
+                    res->usb_dev_node_ready = (has_dev_p ? 1 : 0) | (has_dev_c ? 2 : 0);
                     const char *colon = strchr(line, ':');
                     const char *name = colon ? colon + 1 : line;
                     while (*name == ' ' || *name == '\t') ++name;
                     snprintf(res->usb_card_name, sizeof(res->usb_card_name), "%s", name);
                     probe_usb_dac_stream0_summary(sysroot, (int)card_num, res);
+                    /* Fallback only if neither /dev/snd nor stream0 gave any direction clue */
+                    if (!res->usb_has_playback && !res->usb_has_capture) {
+                        res->usb_has_playback = 1;
+                    }
                     return;
                 }
             }
         }
         line = strtok_r(NULL, "\n", &saveptr);
     }
+}
+
+static void typec_audio_routing_config_init_defaults(struct typec_audio_routing_config *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->loaded_from = 0;
+    cfg->priority[0] = TYPEC_SLOT_USB_DIGITAL;
+    cfg->priority[1] = TYPEC_SLOT_ANALOG_4POLE;
+    cfg->priority[2] = TYPEC_SLOT_ANALOG_3POLE;
+    cfg->priority[3] = TYPEC_SLOT_SPEAKER;
+    cfg->out_id[TYPEC_SLOT_USB_DIGITAL]  = DIJUN_AUDIO_ROUTE_USB_HEADSET;
+    cfg->in_id[TYPEC_SLOT_USB_DIGITAL]   = DIJUN_AUDIO_ROUTE_USB_MIC;
+    cfg->out_id[TYPEC_SLOT_ANALOG_4POLE] = DIJUN_AUDIO_ROUTE_WIRED_HEADSET;
+    cfg->in_id[TYPEC_SLOT_ANALOG_4POLE]  = DIJUN_AUDIO_ROUTE_HEADSET_MIC;
+    cfg->out_id[TYPEC_SLOT_ANALOG_3POLE] = DIJUN_AUDIO_ROUTE_WIRED_HEADPHN;
+    cfg->in_id[TYPEC_SLOT_ANALOG_3POLE]  = DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
+    cfg->out_id[TYPEC_SLOT_SPEAKER]      = DIJUN_AUDIO_ROUTE_SPEAKER;
+    cfg->in_id[TYPEC_SLOT_SPEAKER]       = DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
+    snprintf(cfg->audio_bridge_sock, sizeof(cfg->audio_bridge_sock), "%s", DIJUN_DEFAULT_AUDIO_SOCK);
+    snprintf(cfg->analog_switch_sysfs, sizeof(cfg->analog_switch_sysfs), "%s*%s",
+             DIJUN_TYPEC_I2C_SYSFS_PREFIX, DIJUN_TYPEC_I2C_SYSFS_SUFFIX);
+}
+
+static bool typec_routing_is_safe_label(const char *s, size_t max_len, bool allow_space, bool allow_at_comma) {
+    if (!s || s[0] == '\0') return false;
+    size_t n = 0u;
+    for (; s[n] != '\0'; ++n) {
+        if (n >= max_len) return false;
+        unsigned char c = (unsigned char)s[n];
+        bool ok = (isalnum(c) != 0 || c == '.' || c == '_' || c == '-');
+        if (allow_space && c == ' ') ok = true;
+        if (allow_at_comma && (c == '@' || c == ',')) ok = true;
+        if (!ok) return false;
+    }
+    return n > 0u;
+}
+
+static bool typec_routing_validate_sock(const char *val) {
+    if (!val) return false;
+    const size_t pfx_len = strlen(DIJUN_TYPEC_AUDIO_SOCK_PREFIX);
+    size_t vlen = strlen(val);
+    if (vlen <= pfx_len || vlen >= 108u) return false;
+    if (memcmp(val, DIJUN_TYPEC_AUDIO_SOCK_PREFIX, pfx_len) != 0) return false;
+    if (path_has_dotdot(val)) return false;
+    const char *leaf = val + pfx_len;
+    if (leaf[0] == '\0' || strcmp(leaf, ".") == 0) return false;
+    for (size_t i = 0u; leaf[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)leaf[i];
+        if (!(isalnum(c) != 0 || c == '.' || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool typec_routing_validate_i2c_sysfs(const char *val, char *dev_out, size_t dev_cap, bool *is_exact) {
+    if (!val || !dev_out || dev_cap == 0u || !is_exact) return false;
+    dev_out[0] = '\0';
+    *is_exact = false;
+    const size_t pfx_len = strlen(DIJUN_TYPEC_I2C_SYSFS_PREFIX);
+    const size_t sfx_len = strlen(DIJUN_TYPEC_I2C_SYSFS_SUFFIX);
+    size_t vlen = strlen(val);
+    if (vlen <= pfx_len + sfx_len || vlen >= 128u) return false;
+    if (memcmp(val, DIJUN_TYPEC_I2C_SYSFS_PREFIX, pfx_len) != 0) return false;
+    if (memcmp(val + vlen - sfx_len, DIJUN_TYPEC_I2C_SYSFS_SUFFIX, sfx_len) != 0) return false;
+    if (path_has_dotdot(val)) return false;
+    const char *mid = val + pfx_len;
+    size_t mlen = vlen - pfx_len - sfx_len;
+    if (mlen == 1u && mid[0] == '*') {
+        return true;
+    }
+    /* Strict <bus:1..4 dec>-<addr:4 hex> */
+    size_t dash = 0u;
+    while (dash < mlen && mid[dash] != '-') {
+        if (!isdigit((unsigned char)mid[dash])) return false;
+        dash++;
+    }
+    if (dash < 1u || dash > 4u || dash >= mlen) return false;
+    size_t addr_len = mlen - dash - 1u;
+    if (addr_len != 4u) return false;
+    for (size_t i = dash + 1u; i < mlen; ++i) {
+        if (!isxdigit((unsigned char)mid[i])) return false;
+    }
+    if (mlen >= dev_cap) return false;
+    memcpy(dev_out, mid, mlen);
+    dev_out[mlen] = '\0';
+    *is_exact = true;
+    return true;
+}
+
+static int typec_routing_slot_from_name(const char *name, size_t nlen) {
+    if (nlen == 19u && memcmp(name, "usb_headset_digital", 19u) == 0) return TYPEC_SLOT_USB_DIGITAL;
+    if (nlen == 26u && memcmp(name, "wired_headset_analog_4pole", 26u) == 0) return TYPEC_SLOT_ANALOG_4POLE;
+    if (nlen == 28u && memcmp(name, "wired_headphone_analog_3pole", 28u) == 0) return TYPEC_SLOT_ANALOG_3POLE;
+    if (nlen == 15u && memcmp(name, "speaker_builtin", 15u) == 0) return TYPEC_SLOT_SPEAKER;
+    return -1;
+}
+
+static bool typec_routing_valid_out_id(long v) {
+    return (v == DIJUN_AUDIO_ROUTE_SPEAKER ||
+            v == DIJUN_AUDIO_ROUTE_EARPIECE ||
+            v == DIJUN_AUDIO_ROUTE_WIRED_HEADSET ||
+            v == DIJUN_AUDIO_ROUTE_WIRED_HEADPHN ||
+            v == DIJUN_AUDIO_ROUTE_USB_HEADSET ||
+            v == DIJUN_AUDIO_ROUTE_DP_AUX);
+}
+
+static bool typec_routing_valid_in_id(long v) {
+    return (v == DIJUN_AUDIO_ROUTE_BUILTIN_MIC ||
+            v == DIJUN_AUDIO_ROUTE_BACK_MIC ||
+            v == DIJUN_AUDIO_ROUTE_HEADSET_MIC ||
+            v == DIJUN_AUDIO_ROUTE_USB_MIC);
+}
+
+/* Fail-Closed regular-file reader for routing config: rejects symlinks on every component,
+ * non-regular nodes (FIFO/dir/chr), files > DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES, and NUL bytes. */
+static int read_routing_conf_strict(const char *path, char *buf, size_t buf_cap) {
+    if (!path || !buf || buf_cap < DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES + 2u) return -EINVAL;
+    char leaf[256];
+    int dfd = open_parent_opath(path, leaf, sizeof(leaf), false);
+    if (dfd < 0) return dfd;
+    int fd = openat(dfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int oerr = (fd < 0) ? -errno : 0;
+    close(dfd);
+    if (fd < 0) return oerr ? oerr : -ENOENT;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES) {
+        close(fd);
+        return -EFBIG;
+    }
+    size_t got = 0u;
+    size_t limit = DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES + 1u;
+    while (got < limit) {
+        ssize_t n = read(fd, buf + got, limit - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        int rerr = -errno;
+        close(fd);
+        return rerr ? rerr : -EIO;
+    }
+    close(fd);
+    if (got > DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES) return -EFBIG;
+    if (got > 0u && memchr(buf, '\0', got) != NULL) return -EINVAL;
+    buf[got] = '\0';
+    return 0;
+}
+
+int typec_audio_load_routing_config(const char *sysroot, struct typec_audio_routing_config *cfg);
+int typec_audio_load_routing_config(const char *sysroot, struct typec_audio_routing_config *cfg) {
+    if (!cfg) return -EINVAL;
+    typec_audio_routing_config_init_defaults(cfg);
+
+    char p[PATH_MAX];
+    char buf[DIJUN_TYPEC_ROUTING_CONF_MAX_BYTES + 2u];
+    int src_kind = 0;
+    int rc = join_root(p, sizeof(p), sysroot, DIJUN_TYPEC_ROUTING_CONF_DATA_REL);
+    if (rc == 0) {
+        rc = read_routing_conf_strict(p, buf, sizeof(buf));
+        if (rc == 0) {
+            src_kind = 1;
+        } else if (rc == -ENOENT || rc == -ENOTDIR) {
+            rc = join_root(p, sizeof(p), sysroot, DIJUN_TYPEC_ROUTING_CONF_VENDOR_REL);
+            if (rc == 0) {
+                rc = read_routing_conf_strict(p, buf, sizeof(buf));
+                if (rc == 0) {
+                    src_kind = 2;
+                } else if (rc != -ENOENT && rc != -ENOTDIR) {
+                    cfg->rejected_fields++;
+                    return rc;
+                }
+            }
+        } else {
+            /* Existing /data config is symlink, FIFO, dir, oversized, or contains NUL: Fail-Closed. */
+            cfg->rejected_fields++;
+            return rc;
+        }
+    }
+    if (src_kind == 0) {
+        return 0;
+    }
+    cfg->loaded_from = src_kind;
+
+    enum { SEC_NONE = 0, SEC_DEVICE = 1, SEC_PRIORITY = 2, SEC_ROUTE_MAP = 3, SEC_UNKNOWN = 4 } sec = SEC_NONE;
+    uint8_t pending_prio[TYPEC_SLOT_COUNT];
+    memcpy(pending_prio, cfg->priority, sizeof(pending_prio));
+    uint32_t seen_rank = 0u;
+    uint32_t seen_slot = 0u;
+    bool prio_bad = false;
+
+    char *cur = buf;
+    while (*cur != '\0') {
+        char *nl = cur;
+        while (*nl != '\0' && *nl != '\n') nl++;
+        size_t raw_len = (size_t)(nl - cur);
+        bool had_nl = (*nl == '\n');
+        if (had_nl) *nl = '\0';
+        char *next = had_nl ? (nl + 1) : nl;
+
+        if (raw_len > 256u) {
+            cfg->rejected_fields++;
+            cur = next;
+            continue;
+        }
+        char *line = cur;
+        while (*line == ' ' || *line == '\t') line++;
+        trim_kv_token(line);
+        if (*line == '\0') {
+            cur = next;
+            continue;
+        }
+        if (*line == '[') {
+            size_t llen = strlen(line);
+            if (llen >= 3u && line[llen - 1u] == ']') {
+                if (strcmp(line, "[device]") == 0) sec = SEC_DEVICE;
+                else if (strcmp(line, "[priority]") == 0) sec = SEC_PRIORITY;
+                else if (strcmp(line, "[route_map]") == 0) sec = SEC_ROUTE_MAP;
+                else {
+                    sec = SEC_UNKNOWN;
+                    cfg->rejected_fields++;
+                }
+            } else {
+                sec = SEC_UNKNOWN;
+                cfg->rejected_fields++;
+            }
+            cur = next;
+            continue;
+        }
+        char *eq = strchr(line, '=');
+        if (!eq) {
+            cfg->rejected_fields++;
+            cur = next;
+            continue;
+        }
+        *eq = '\0';
+        char *key = line;
+        char *val = eq + 1;
+        trim_kv_token(key);
+        while (*val == ' ' || *val == '\t') val++;
+        trim_kv_token(val);
+
+        if (sec == SEC_DEVICE) {
+            if (strcmp(key, "audio_bridge_sock") == 0) {
+                if (typec_routing_validate_sock(val)) {
+                    snprintf(cfg->audio_bridge_sock, sizeof(cfg->audio_bridge_sock), "%s", val);
+                    cfg->has_sock_override = true;
+                    cfg->valid_fields++;
+                } else {
+                    cfg->rejected_fields++;
+                }
+            } else if (strcmp(key, "analog_switch_sysfs") == 0) {
+                char dev_tmp[32];
+                bool exact = false;
+                if (typec_routing_validate_i2c_sysfs(val, dev_tmp, sizeof(dev_tmp), &exact)) {
+                    snprintf(cfg->analog_switch_sysfs, sizeof(cfg->analog_switch_sysfs), "%s", val);
+                    snprintf(cfg->analog_switch_i2c_dev, sizeof(cfg->analog_switch_i2c_dev), "%s", dev_tmp);
+                    cfg->has_exact_i2c_dev = exact;
+                    cfg->valid_fields++;
+                } else {
+                    cfg->rejected_fields++;
+                }
+            } else if (strcmp(key, "platform") == 0 ||
+                       strcmp(key, "analog_switch_dt") == 0 ||
+                       strcmp(key, "analog_switch_compat") == 0) {
+                if (typec_routing_is_safe_label(val, 64u, false, true)) {
+                    cfg->valid_fields++;
+                } else {
+                    cfg->rejected_fields++;
+                }
+            } else {
+                cfg->rejected_fields++;
+            }
+        } else if (sec == SEC_PRIORITY) {
+            long rank = 0l;
+            int slot = typec_routing_slot_from_name(val, strlen(val));
+            if (parse_long_strict(key, &rank) && rank >= 1l && rank <= (long)TYPEC_SLOT_COUNT && slot >= 0) {
+                uint32_t rbit = 1u << (uint32_t)(rank - 1l);
+                uint32_t sbit = 1u << (uint32_t)slot;
+                if ((seen_rank & rbit) != 0u || (seen_slot & sbit) != 0u) {
+                    prio_bad = true;
+                    cfg->rejected_fields++;
+                } else {
+                    seen_rank |= rbit;
+                    seen_slot |= sbit;
+                    pending_prio[rank - 1l] = (uint8_t)slot;
+                    cfg->valid_fields++;
+                }
+            } else {
+                prio_bad = true;
+                cfg->rejected_fields++;
+            }
+        } else if (sec == SEC_ROUTE_MAP) {
+            char *dot = strchr(key, '.');
+            int slot = dot ? typec_routing_slot_from_name(key, (size_t)(dot - key)) : -1;
+            const char *field = dot ? (dot + 1) : "";
+            long rv = 0l;
+            if (slot >= 0 && strcmp(field, "out_id") == 0 && parse_long_strict(val, &rv) &&
+                typec_routing_valid_out_id(rv)) {
+                cfg->out_id[slot] = (uint32_t)rv;
+                cfg->valid_fields++;
+            } else if (slot >= 0 && strcmp(field, "in_id") == 0 && parse_long_strict(val, &rv) &&
+                       typec_routing_valid_in_id(rv)) {
+                cfg->in_id[slot] = (uint32_t)rv;
+                cfg->valid_fields++;
+            } else if (slot >= 0 && (strcmp(field, "xml_out") == 0 || strcmp(field, "xml_in") == 0) &&
+                       typec_routing_is_safe_label(val, 64u, true, false)) {
+                cfg->valid_fields++;
+            } else {
+                cfg->rejected_fields++;
+            }
+        } else {
+            cfg->rejected_fields++;
+        }
+        cur = next;
+    }
+
+    if (!prio_bad && seen_rank == 0x0Fu && seen_slot == 0x0Fu &&
+        pending_prio[TYPEC_SLOT_COUNT - 1u] == TYPEC_SLOT_SPEAKER) {
+        memcpy(cfg->priority, pending_prio, sizeof(cfg->priority));
+    } else if (seen_rank != 0u && !prio_bad) {
+        cfg->rejected_fields++;
+    }
+    return 0;
+}
+
+static bool probe_fsa4480_try_entry(const char *dir_path, const char *ent_name,
+                                    struct typec_audio_probe_result *res) {
+    char fpath[PATH_MAX];
+    char buf[128];
+    int n = snprintf(fpath, sizeof(fpath), "%s/%s/audio_sw_switch_mode", dir_path, ent_name);
+    if (n <= 0 || (size_t)n >= sizeof(fpath)) return false;
+    if (read_small_file(fpath, buf, sizeof(buf)) != 0) return false;
+    snprintf(res->fsa_sysfs_path, sizeof(res->fsa_sysfs_path), "%s", fpath);
+    trim_kv_token(buf);
+    if (strstr(buf, "HEADSET_MODE") != NULL || strstr(buf, ": 3") != NULL || strcmp(buf, "3") == 0) {
+        res->fsa_switch_mode = 3;
+        res->pole_standard = POLE_STD_CTIA;
+        if (strstr(buf, "OMTP") != NULL) {
+            res->pole_standard = POLE_STD_OMTP;
+        } else {
+            char ppath[PATH_MAX], pbuf[64];
+            int pn = snprintf(ppath, sizeof(ppath), "%s/%s/mic_gnd_swap", dir_path, ent_name);
+            long swap_v = 0l;
+            if (pn > 0 && (size_t)pn < sizeof(ppath) &&
+                read_small_file(ppath, pbuf, sizeof(pbuf)) == 0 &&
+                parse_long_strict(pbuf, &swap_v) && swap_v != 0l) {
+                res->pole_standard = POLE_STD_OMTP;
+            }
+        }
+    } else if (strstr(buf, "USB_MODE") != NULL || strstr(buf, ": 2") != NULL || strcmp(buf, "2") == 0) {
+        res->fsa_switch_mode = 2;
+    } else if (strstr(buf, "NOT_CONNECTED") != NULL || strstr(buf, ": 1") != NULL || strcmp(buf, "1") == 0) {
+        res->fsa_switch_mode = 1;
+    }
+    return true;
 }
 
 static void probe_fsa4480_switch(const char *sysroot, struct typec_audio_probe_result *res) {
@@ -687,38 +1687,17 @@ static void probe_fsa4480_switch(const char *sysroot, struct typec_audio_probe_r
     res->fsa_sysfs_path[0] = '\0';
 
     if (join_root(dir_path, sizeof(dir_path), sysroot, "/sys/bus/i2c/devices") != 0) return;
+    if (res->routing_cfg.has_exact_i2c_dev && res->routing_cfg.analog_switch_i2c_dev[0] != '\0') {
+        if (probe_fsa4480_try_entry(dir_path, res->routing_cfg.analog_switch_i2c_dev, res)) {
+            return;
+        }
+    }
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *ent = NULL;
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
-        char fpath[PATH_MAX];
-        char buf[128];
-        int n = snprintf(fpath, sizeof(fpath), "%s/%s/audio_sw_switch_mode", dir_path, ent->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(fpath)) continue;
-        if (read_small_file(fpath, buf, sizeof(buf)) == 0) {
-            snprintf(res->fsa_sysfs_path, sizeof(res->fsa_sysfs_path), "%s", fpath);
-            trim_kv_token(buf);
-            if (strstr(buf, "HEADSET_MODE") != NULL || strstr(buf, ": 3") != NULL || strcmp(buf, "3") == 0) {
-                res->fsa_switch_mode = 3;
-                res->pole_standard = POLE_STD_CTIA;
-                if (strstr(buf, "OMTP") != NULL) {
-                    res->pole_standard = POLE_STD_OMTP;
-                } else {
-                    char ppath[PATH_MAX], pbuf[64];
-                    int pn = snprintf(ppath, sizeof(ppath), "%s/%s/mic_gnd_swap", dir_path, ent->d_name);
-                    long swap_v = 0l;
-                    if (pn > 0 && (size_t)pn < sizeof(ppath) &&
-                        read_small_file(ppath, pbuf, sizeof(pbuf)) == 0 &&
-                        parse_long_strict(pbuf, &swap_v) && swap_v != 0l) {
-                        res->pole_standard = POLE_STD_OMTP;
-                    }
-                }
-            } else if (strstr(buf, "USB_MODE") != NULL || strstr(buf, ": 2") != NULL || strcmp(buf, "2") == 0) {
-                res->fsa_switch_mode = 2;
-            } else if (strstr(buf, "NOT_CONNECTED") != NULL || strstr(buf, ": 1") != NULL || strcmp(buf, "1") == 0) {
-                res->fsa_switch_mode = 1;
-            }
+        if (probe_fsa4480_try_entry(dir_path, ent->d_name, res)) {
             break;
         }
     }
@@ -766,29 +1745,70 @@ static void probe_extcon_and_h2w(const char *sysroot, struct typec_audio_probe_r
         parse_long_strict(hbuf, &h2w_v) && h2w_v >= 0l && h2w_v <= 16l) {
         res->h2w_state = (int)h2w_v;
     }
+    /* BUG-USB-2B: strictly read-only fallback when Linux 6.18 reports host role via typec class
+     * without an extcon USB-HOST=1 entry (never writes data_role). */
+    if (!res->typec_host_active) {
+        char dr_path[PATH_MAX];
+        char dr_buf[64];
+        if (join_root(dr_path, sizeof(dr_path), sysroot, "/sys/class/typec/port0/data_role") == 0 &&
+            read_small_file(dr_path, dr_buf, sizeof(dr_buf)) == 0 &&
+            strstr(dr_buf, "[host]") != NULL) {
+            res->typec_host_active = 1;
+        }
+    }
 }
 
-/* BUG-USB-2B: Read-only Type-C accessory check (ONLY touch fsa4480 when kernel TCPC explicitly
- * reports Ra/Ra accessory_mode=="audio"; NEVER write to port0/data_role, NEVER abort on vbus=1!). */
+/* BUG-USB-2B + R3P3-B Layer C: Multi-source Type-C analog audio accessory sync.
+ *   - Fixes Linux 6.18 sysfs path (/sys/class/typec/port0-partner/accessory_mode)
+ *     and adds Xiaomi MCA /sys/class/xm_power/typec/{typec_mode==8,typec_accessory_mode==1};
+ *   - Switches fsa4480 to HEADSET_MODE("3") ONLY when analog audio accessory is active
+ *     and NO digital USB audio card is present (never disrupts digital USB/DSD DACs);
+ *   - Fixes unplug restore: reliably switches fsa4480 back to USB_MODE("2") whenever
+ *     all analog sources clear (no longer gated on non-existent port0/accessory_mode=="none"). */
 static void sync_typec_analog_accessory(const char *sysroot, struct typec_audio_probe_result *res) {
-    char p[PATH_MAX], acc_buf[64] = {0};
+    char p[PATH_MAX], buf[64] = {0};
+    bool any_sysfs_seen = false;
     res->typec_accessory_audio = 0;
 
-    if (join_root(p, sizeof(p), sysroot, "/sys/class/typec/port0/accessory_mode") == 0 &&
-        read_small_file(p, acc_buf, sizeof(acc_buf)) == 0) {
-        trim_kv_token(acc_buf);
-        if (strstr(acc_buf, "audio") != NULL) res->typec_accessory_audio = 1;
-    }
-    if (!res->typec_accessory_audio) {
-        char pbuf[64] = {0};
-        if (join_root(p, sizeof(p), sysroot, "/sys/class/typec/port0/port0-partner/accessory_mode") == 0 &&
-            read_small_file(p, pbuf, sizeof(pbuf)) == 0) {
-            trim_kv_token(pbuf);
-            if (strstr(pbuf, "audio") != NULL) res->typec_accessory_audio = 1;
+    static const char *const kAccPaths[3] = {
+        "/sys/class/typec/port0-partner/accessory_mode",
+        "/sys/class/typec/port0/accessory_mode",
+        "/sys/class/typec/port0/port0-partner/accessory_mode",
+    };
+    for (size_t i = 0u; i < 3u; ++i) {
+        buf[0] = '\0';
+        if (join_root(p, sizeof(p), sysroot, kAccPaths[i]) == 0 &&
+            read_small_file(p, buf, sizeof(buf)) == 0) {
+            any_sysfs_seen = true;
+            trim_kv_token(buf);
+            if (strstr(buf, "audio") != NULL) {
+                res->typec_accessory_audio = 1;
+            }
         }
     }
 
-    if (res->typec_accessory_audio) {
+    long lv = 0l;
+    buf[0] = '\0';
+    if (join_root(p, sizeof(p), sysroot, "/sys/class/xm_power/typec/typec_mode") == 0 &&
+        read_small_file(p, buf, sizeof(buf)) == 0) {
+        any_sysfs_seen = true;
+        trim_kv_token(buf);
+        if (parse_long_strict(buf, &lv) && lv == 8l) {
+            res->typec_accessory_audio = 1;
+        }
+    }
+    buf[0] = '\0';
+    if (join_root(p, sizeof(p), sysroot, "/sys/class/xm_power/typec/typec_accessory_mode") == 0 &&
+        read_small_file(p, buf, sizeof(buf)) == 0) {
+        any_sysfs_seen = true;
+        trim_kv_token(buf);
+        if (parse_long_strict(buf, &lv) && lv == 1l) {
+            res->typec_accessory_audio = 1;
+        }
+    }
+
+    bool digital_usb_present = (res->usb_card_idx >= 1);
+    if (res->typec_accessory_audio && !digital_usb_present) {
         if (res->fsa_sysfs_path[0] != '\0' && res->fsa_switch_mode != 3) {
             if (write_small_file(res->fsa_sysfs_path, "3") == 0) {
                 probe_fsa4480_switch(sysroot, res);
@@ -798,9 +1818,10 @@ static void sync_typec_analog_accessory(const char *sysroot, struct typec_audio_
                 }
             }
         }
-    } else if (acc_buf[0] != '\0' && strcmp(acc_buf, "none") == 0 &&
-               res->extcon_headphone == 0 && res->h2w_state == 0 &&
-               res->fsa_sysfs_path[0] != '\0' && res->fsa_switch_mode == 3) {
+    } else if (res->fsa_sysfs_path[0] != '\0' && res->fsa_switch_mode == 3 &&
+               (digital_usb_present ||
+                (any_sysfs_seen && !res->typec_accessory_audio &&
+                 res->extcon_headphone == 0 && res->h2w_state == 0))) {
         if (write_small_file(res->fsa_sysfs_path, "2") == 0) {
             res->fsa_switch_mode = 2;
             res->pole_standard = POLE_STD_UNKNOWN;
@@ -957,33 +1978,54 @@ int typec_dp_debouncer_next_timeout_ms(const struct typec_dp_debouncer *db, uint
 }
 
 static void select_hardware_route(struct typec_audio_probe_result *res, bool dp_ready_effective) {
-    if (res->usb_card_idx >= 1 && res->usb_has_playback) {
-        res->selected_out_route = DIJUN_AUDIO_ROUTE_USB_HEADSET;
-        res->selected_in_route = res->usb_has_capture ? DIJUN_AUDIO_ROUTE_USB_MIC : DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
-        snprintf(res->reason, sizeof(res->reason),
-                 res->usb_dac_bit_perfect_ready ? "usb_dac_bitperfect_card%d" : "digital_usb_audio_card%d",
-                 res->usb_card_idx);
-    } else if (res->fsa_switch_mode == 3 || res->extcon_headphone || res->h2w_state == 1 || res->h2w_state == 2) {
-        bool has_mic = (res->extcon_microphone != 0 || res->h2w_state == 1 ||
-                        (res->fsa_switch_mode == 3 && res->h2w_state != 2));
-        if (has_mic) {
-            res->selected_out_route = DIJUN_AUDIO_ROUTE_WIRED_HEADSET;
-            res->selected_in_route = DIJUN_AUDIO_ROUTE_HEADSET_MIC;
+    struct typec_audio_routing_config def_cfg;
+    const struct typec_audio_routing_config *cfg = &res->routing_cfg;
+    if (cfg->out_id[TYPEC_SLOT_SPEAKER] == 0u) {
+        typec_audio_routing_config_init_defaults(&def_cfg);
+        cfg = &def_cfg;
+    }
+    bool usb_active = (res->usb_card_idx >= 1 && res->usb_has_playback);
+    bool analog_present = (res->fsa_switch_mode == 3 || res->extcon_headphone ||
+                           res->h2w_state == 1 || res->h2w_state == 2);
+    bool has_mic = analog_present &&
+                   (res->extcon_microphone != 0 || res->h2w_state == 1 ||
+                    (res->fsa_switch_mode == 3 && res->h2w_state != 2));
+
+    for (size_t i = 0u; i < TYPEC_SLOT_COUNT; ++i) {
+        uint8_t slot = cfg->priority[i];
+        if (slot == TYPEC_SLOT_USB_DIGITAL && usb_active) {
+            res->selected_out_route = cfg->out_id[TYPEC_SLOT_USB_DIGITAL];
+            res->selected_in_route = res->usb_has_capture
+                                         ? cfg->in_id[TYPEC_SLOT_USB_DIGITAL]
+                                         : cfg->in_id[TYPEC_SLOT_SPEAKER];
+            snprintf(res->reason, sizeof(res->reason),
+                     res->usb_dac_bit_perfect_ready ? "usb_dac_bitperfect_card%d" : "digital_usb_audio_card%d",
+                     res->usb_card_idx);
+            return;
+        }
+        if (slot == TYPEC_SLOT_ANALOG_4POLE && analog_present && has_mic) {
+            res->selected_out_route = cfg->out_id[TYPEC_SLOT_ANALOG_4POLE];
+            res->selected_in_route = cfg->in_id[TYPEC_SLOT_ANALOG_4POLE];
             snprintf(res->reason, sizeof(res->reason), "analog_fsa4480_4pole_%s",
                      res->pole_standard == POLE_STD_OMTP ? "omtp" : "ctia");
-        } else {
-            res->selected_out_route = DIJUN_AUDIO_ROUTE_WIRED_HEADPHN;
-            res->selected_in_route = DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
-            snprintf(res->reason, sizeof(res->reason), "analog_fsa4480_3pole_headphone");
+            return;
         }
-    } else if (dp_ready_effective && res->dp_policy != DP_POLICY_PHONE_SPEAKER) {
+        if (slot == TYPEC_SLOT_ANALOG_3POLE && analog_present && !has_mic) {
+            res->selected_out_route = cfg->out_id[TYPEC_SLOT_ANALOG_3POLE];
+            res->selected_in_route = cfg->in_id[TYPEC_SLOT_ANALOG_3POLE];
+            snprintf(res->reason, sizeof(res->reason), "analog_fsa4480_3pole_headphone");
+            return;
+        }
+    }
+
+    if (dp_ready_effective && res->dp_policy != DP_POLICY_PHONE_SPEAKER) {
         res->selected_out_route = DIJUN_AUDIO_ROUTE_DP_AUX;
-        res->selected_in_route = DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
+        res->selected_in_route = cfg->in_id[TYPEC_SLOT_SPEAKER];
         snprintf(res->reason, sizeof(res->reason), "%s",
                  res->dp_policy == DP_POLICY_DP_SINK ? "dp1_mi2s0_policy_dp_sink" : "dp1_mi2s0_auto");
     } else {
-        res->selected_out_route = DIJUN_AUDIO_ROUTE_SPEAKER;
-        res->selected_in_route = DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
+        res->selected_out_route = cfg->out_id[TYPEC_SLOT_SPEAKER];
+        res->selected_in_route = cfg->in_id[TYPEC_SLOT_SPEAKER];
         snprintf(res->reason, sizeof(res->reason), "%s",
                  (dp_ready_effective && res->dp_policy == DP_POLICY_PHONE_SPEAKER)
                      ? "dp1_policy_phone_speaker"
@@ -1073,7 +2115,7 @@ int typec_audio_publish_pnp_state(const char *sysroot,
         close(dfd);
         return -EINVAL;
     }
-    char body[384];
+    char body[512];
     int n = snprintf(body, sizeof(body),
                      "event_type=%d\n"
                      "pnp_device_type=%d\n"
@@ -1084,10 +2126,16 @@ int typec_audio_publish_pnp_state(const char *sysroot,
                      "route_id=%u\n"
                      "in_route_id=%u\n"
                      "seq=%llu\n"
-                     "name=%s\n",
+                     "name=%s\n"
+                     "usb_max_rate_hz=%u\n"
+                     "usb_dsd=%d\n"
+                     "usb_bit_perfect=%d\n",
                      ev_type, pnp_dev, ohos_dev, has_mic, card_idx,
                      res->selected_out_route, res->selected_in_route,
-                     (unsigned long long)seq, ev_name);
+                     (unsigned long long)seq, ev_name,
+                     res->usb_dac_max_rate_hz,
+                     res->usb_dac_supports_dsd ? 1 : 0,
+                     res->usb_dac_bit_perfect_ready ? 1 : 0);
     int wrc = (n > 0 && (size_t)n < sizeof(body)) ? write_fd_all(fd, body, (size_t)n) : -ENOSPC;
     close(fd);
     if (wrc != 0) {
@@ -1107,8 +2155,14 @@ static int typec_audio_probe_ex(const char *sysroot, struct typec_audio_probe_re
                                 bool probe_hw_i2c, const struct typec_audio_probe_result *cached_hw) {
     if (!res) return -EINVAL;
     memset(res, 0, sizeof(*res));
+    (void)typec_audio_load_routing_config(sysroot, &res->routing_cfg);
     probe_usb_audio_cards(sysroot, res);
-    if (probe_hw_i2c || !cached_hw) {
+    bool i2c_cfg_changed = (cached_hw != NULL &&
+                            (res->routing_cfg.has_exact_i2c_dev != cached_hw->routing_cfg.has_exact_i2c_dev ||
+                             strcmp(res->routing_cfg.analog_switch_i2c_dev,
+                                    cached_hw->routing_cfg.analog_switch_i2c_dev) != 0));
+    bool do_probe_i2c = (probe_hw_i2c || !cached_hw || i2c_cfg_changed);
+    if (do_probe_i2c) {
         probe_fsa4480_switch(sysroot, res);
     } else {
         res->fsa_switch_mode = cached_hw->fsa_switch_mode;
@@ -1116,7 +2170,7 @@ static int typec_audio_probe_ex(const char *sysroot, struct typec_audio_probe_re
         snprintf(res->fsa_sysfs_path, sizeof(res->fsa_sysfs_path), "%s", cached_hw->fsa_sysfs_path);
     }
     probe_extcon_and_h2w(sysroot, res);
-    if (probe_hw_i2c || !cached_hw) {
+    if (do_probe_i2c) {
         sync_typec_analog_accessory(sysroot, res);
     }
     probe_dp_audio_state(sysroot, res);
@@ -1135,7 +2189,6 @@ static inline bool uevent_tok_eq(const char *tok, size_t tlen, const char *lit, 
     return tlen == lit_len && memcmp(tok, lit, lit_len) == 0;
 }
 
-#ifndef DIJUN_TYPEC_AUDIO_LIB
 static bool typec_audio_uevent_needs_i2c(const char *buf, size_t len) {
     if (!buf || len == 0u) return false;
     bool i2c_subsys = false;
@@ -1147,7 +2200,10 @@ static bool typec_audio_uevent_needs_i2c(const char *buf, size_t len) {
         if (uevent_tok_eq(tok, tlen, "SUBSYSTEM=sound", 15u) ||
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=extcon", 16u) ||
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=typec", 15u) ||
-            uevent_tok_eq(tok, tlen, "SUBSYSTEM=switch", 16u)) {
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb", 13u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb_device", 20u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=switch", 16u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=power_supply", 22u)) {
             i2c_subsys = true;
         }
         if (uevent_tok_eq(tok, tlen, "ACTION=add", 10u) ||
@@ -1161,6 +2217,7 @@ static bool typec_audio_uevent_needs_i2c(const char *buf, size_t len) {
     return i2c_subsys && action_hit;
 }
 
+#ifndef DIJUN_TYPEC_AUDIO_LIB
 static int open_router_inotify(const char *sysroot) {
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) return -1;
@@ -1205,6 +2262,76 @@ bool typec_audio_uevent_is_input(const char *buf, size_t len) {
     return false;
 }
 
+bool typec_audio_parse_runtime_unplug_hint(const char *sysroot,
+                                           uint64_t *out_fallbacks,
+                                           int *out_usb_conn,
+                                           uint32_t *out_route) {
+    char p[PATH_MAX];
+    char buf[2048];
+    if (out_fallbacks) *out_fallbacks = 0ull;
+    if (out_usb_conn) *out_usb_conn = 1;
+    if (out_route) *out_route = 0u;
+    if (join_root(p, sizeof(p), sysroot, DIJUN_AUDIO_RUNTIME_STATE_REL) != 0) return false;
+    if (read_small_file_strict(p, buf, sizeof(buf)) != 0) return false;
+
+    bool found_fb = false;
+    char *saveptr = NULL;
+    char *line = strtok_r(buf, "\n", &saveptr);
+    while (line) {
+        if (strncmp(line, "usb_inline_fallbacks=", 21u) == 0) {
+            const char *val = line + 21u;
+            if (val[0] >= '0' && val[0] <= '9') {
+                char *ep = NULL;
+                errno = 0;
+                unsigned long long v = strtoull(val, &ep, 10);
+                if (errno != ERANGE && ep != val && (*ep == '\0' || *ep == '\r' || *ep == ' ')) {
+                    if (out_fallbacks) *out_fallbacks = (uint64_t)v;
+                    found_fb = true;
+                }
+            }
+        } else if (strncmp(line, "usb_dac_connected=", 18u) == 0) {
+            long lv = 0l;
+            if (parse_long_strict(line + 18u, &lv) && out_usb_conn) {
+                *out_usb_conn = (lv != 0l) ? 1 : 0;
+            }
+        } else if (strncmp(line, "active_out_route=", 17u) == 0) {
+            long lv = 0l;
+            if (parse_long_strict(line + 17u, &lv) && lv >= 0l && lv <= 255l && out_route) {
+                *out_route = (uint32_t)lv;
+            }
+        }
+        line = strtok_r(NULL, "\n", &saveptr);
+    }
+    return found_fb;
+}
+
+bool typec_audio_uevent_is_usb_audio_add(const char *buf, size_t len);
+bool typec_audio_uevent_is_usb_audio_add(const char *buf, size_t len) {
+    if (!buf || len == 0u) return false;
+    bool is_add = false;
+    bool is_usb_or_sound = false;
+    size_t pos = 0u;
+    while (pos < len) {
+        const char *tok = buf + pos;
+        size_t tlen = strnlen(tok, len - pos);
+        if (uevent_tok_eq(tok, tlen, "ACTION=add", 10u)) {
+            is_add = true;
+        } else if (uevent_tok_eq(tok, tlen, "SUBSYSTEM=sound", 15u) ||
+                   uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb", 13u) ||
+                   uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb_device", 20u)) {
+            is_usb_or_sound = true;
+        }
+        if (tlen >= len - pos) break;
+        pos += tlen + 1u;
+    }
+    return is_add && is_usb_or_sound;
+}
+
+bool typec_audio_uevent_is_add(const char *buf, size_t len);
+bool typec_audio_uevent_is_add(const char *buf, size_t len) {
+    return typec_audio_uevent_is_usb_audio_add(buf, len);
+}
+
 bool typec_audio_uevent_is_relevant(const char *buf, size_t len) {
     if (!buf || len == 0u) return false;
     bool subsys_hit = false;
@@ -1217,6 +2344,8 @@ bool typec_audio_uevent_is_relevant(const char *buf, size_t len) {
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=extcon", 16u) ||
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=typec", 15u) ||
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb", 13u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=usb_device", 20u) ||
+            uevent_tok_eq(tok, tlen, "SUBSYSTEM=power_supply", 22u) ||
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=switch", 16u) ||
             uevent_tok_eq(tok, tlen, "SUBSYSTEM=drm", 13u)) {
             subsys_hit = true;
@@ -1256,7 +2385,35 @@ static int typec_connect_audio_sock(const char *sock_path) {
     return fd;
 }
 
-int typec_audio_send_pre_mute(const char *sock_path, uint32_t next_route_id, uint32_t ramp_ms, uint32_t req_id) {
+static void typec_audio_sleep_ms(uint32_t ms) {
+    if (ms == 0u) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000l);
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+    }
+}
+
+static ssize_t typec_recv_seqpacket_msg(int fd, void *buf, size_t cap) {
+    if (fd < 0 || !buf || cap < sizeof(struct dijun_sc_hdr)) return -EINVAL;
+    ssize_t rd;
+    do {
+        rd = recv(fd, buf, cap, MSG_TRUNC);
+    } while (rd < 0 && errno == EINTR);
+    if (rd < 0) return -errno;
+    if (rd == 0) return -ECONNRESET;
+    if ((size_t)rd > cap || (size_t)rd < sizeof(struct dijun_sc_hdr)) return -EPROTO;
+    struct dijun_sc_hdr hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.payload_len > cap - sizeof(struct dijun_sc_hdr)) return -EPROTO;
+    if ((size_t)rd != sizeof(struct dijun_sc_hdr) + (size_t)hdr.payload_len) return -EPROTO;
+    return rd;
+}
+
+static int typec_audio_send_pre_mute_ex(const char *sock_path, uint32_t next_route_id,
+                                        uint32_t ramp_ms, uint32_t req_id,
+                                        uint32_t *out_drain_ms) {
+    if (out_drain_ms) *out_drain_ms = 0u;
     int fd = typec_connect_audio_sock(sock_path);
     if (fd < 0) return fd;
 
@@ -1285,17 +2442,24 @@ int typec_audio_send_pre_mute(const char *sock_path, uint32_t next_route_id, uin
         close(fd);
         return e;
     }
-    struct dijun_sc_hdr resp;
-    memset(&resp, 0, sizeof(resp));
-    ssize_t rd;
-    do {
-        rd = recv(fd, &resp, sizeof(resp), 0);
-    } while (rd < 0 && errno == EINTR);
-    int e = (rd < (ssize_t)sizeof(resp)) ? ((rd < 0) ? -errno : -EPROTO) : 0;
+    struct {
+        struct dijun_sc_hdr hdr;
+        uint32_t drain_ms;
+    } __attribute__((packed)) rbuf;
+    memset(&rbuf, 0, sizeof(rbuf));
+    ssize_t rd = typec_recv_seqpacket_msg(fd, &rbuf, sizeof(rbuf));
     close(fd);
-    if (e != 0) return e;
-    if (resp.magic != DIJUN_SC_MAGIC || resp.msg_type != DIJUN_MSG_RESP) return -EPROTO;
-    return resp.status;
+    if (rd < 0) return (int)rd;
+    if (rbuf.hdr.magic != DIJUN_SC_MAGIC || rbuf.hdr.msg_type != DIJUN_MSG_RESP) return -EPROTO;
+    if (rbuf.hdr.payload_len != 0u && rbuf.hdr.payload_len != sizeof(rbuf.drain_ms)) return -EPROTO;
+    if (rbuf.hdr.status == 0 && out_drain_ms && rbuf.hdr.payload_len == sizeof(rbuf.drain_ms)) {
+        *out_drain_ms = rbuf.drain_ms;
+    }
+    return rbuf.hdr.status;
+}
+
+int typec_audio_send_pre_mute(const char *sock_path, uint32_t next_route_id, uint32_t ramp_ms, uint32_t req_id) {
+    return typec_audio_send_pre_mute_ex(sock_path, next_route_id, ramp_ms, req_id, NULL);
 }
 
 int typec_audio_send_route(const char *sock_path, uint32_t route_id, uint32_t call_mode, uint32_t req_id) {
@@ -1329,13 +2493,9 @@ int typec_audio_send_route(const char *sock_path, uint32_t route_id, uint32_t ca
 
     struct dijun_sc_hdr resp;
     memset(&resp, 0, sizeof(resp));
-    ssize_t rd;
-    do {
-        rd = recv(fd, &resp, sizeof(resp), 0);
-    } while (rd < 0 && errno == EINTR);
-    int e = (rd < (ssize_t)sizeof(resp)) ? ((rd < 0) ? -errno : -EPROTO) : 0;
+    ssize_t rd = typec_recv_seqpacket_msg(fd, &resp, sizeof(resp));
     close(fd);
-    if (e != 0) return e;
+    if (rd < 0) return (int)rd;
     if (resp.magic != DIJUN_SC_MAGIC || resp.msg_type != DIJUN_MSG_RESP) return -EPROTO;
     return resp.status;
 }
@@ -1371,14 +2531,11 @@ static int typec_audio_query_status(const char *sock_path, struct dijun_audio_st
         struct dijun_audio_status_resp body;
     } __attribute__((packed)) rbuf;
     memset(&rbuf, 0, sizeof(rbuf));
-    ssize_t rd;
-    do {
-        rd = recv(fd, &rbuf, sizeof(rbuf), 0);
-    } while (rd < 0 && errno == EINTR);
+    ssize_t rd = typec_recv_seqpacket_msg(fd, &rbuf, sizeof(rbuf));
     close(fd);
-    if (rd < (ssize_t)sizeof(rbuf) || rbuf.rhdr.magic != DIJUN_SC_MAGIC ||
+    if (rd != (ssize_t)sizeof(rbuf) || rbuf.rhdr.magic != DIJUN_SC_MAGIC ||
         rbuf.rhdr.msg_type != DIJUN_MSG_RESP || rbuf.rhdr.status != 0 ||
-        rbuf.rhdr.payload_len < sizeof(rbuf.body)) {
+        rbuf.rhdr.payload_len != sizeof(rbuf.body)) {
         return -EPROTO;
     }
     *st = rbuf.body;
@@ -1447,10 +2604,16 @@ static int apply_arbitrated_route(const char *sock_path, uint32_t call_mode,
         }
     }
 
-    /* Post-W48 Anti-Pop Handshake: send 15ms pre-route mute ramp whenever output route changes */
+    /* R3.5.7-C / R8-r5 Anti-Pop Handshake: send >=30ms pre-route mute ramp whenever output route
+     * changes, and honor any remaining drain_ms returned by sidecar before sending SET_ROUTE. */
     if (!st_ok || st.active_out_route != out_route) {
-        if (typec_audio_send_pre_mute(sock_path, out_route, DIJUN_HEADSET_MUTE_RAMP_MS, 10u) == 0) {
+        uint32_t drain_ms = 0u;
+        if (typec_audio_send_pre_mute_ex(sock_path, out_route, DIJUN_HEADSET_MUTE_RAMP_MS, 10u, &drain_ms) == 0) {
             res->pre_mute_sent = 1u;
+            if (drain_ms > 100u) drain_ms = 100u;
+            if (drain_ms > 0u) {
+                typec_audio_sleep_ms(drain_ms);
+            }
         }
     }
 
@@ -1491,6 +2654,362 @@ int typec_audio_apply_auto_debounced(const char *sysroot, const char *sock_path,
         (void)typec_audio_publish_pnp_state(sysroot, res, 0u, 0u, -1, 1ull);
     }
     return rc;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * R3.5.7-C shared watch state machine (compiled into BOTH daemon binary and DIJUN_TYPEC_AUDIO_LIB
+ * so host/TSan tests exercise the EXACT production unplug/suppression/retry/poll(-1) logic).
+ * --------------------------------------------------------------------------------------------- */
+struct typec_router_watch_state {
+    struct typec_dp_debouncer db;
+    struct typec_audio_probe_result cached_hw;
+    uint64_t last_hw_i2c_ms;
+    uint64_t pnp_seq;
+    uint32_t last_out;
+    uint32_t last_in;
+    int last_usb_card;
+    int last_usb_dev_ready;
+    int last_pol;
+    int rescan_shot_idx;
+    int rescan_shots_left;
+    uint64_t rescan_deadline_ms;
+    bool pending_sidecar_sync;
+    int sidecar_retry_count;
+    uint64_t last_seen_fb;
+    int detached_usb_card;
+    uint64_t detached_until_ms;
+};
+
+void typec_router_watch_init(struct typec_router_watch_state *ws,
+                             const char *sysroot,
+                             const struct typec_audio_probe_result *init_res,
+                             uint64_t now_ms,
+                             uint64_t next_pnp_seq);
+void typec_router_watch_init(struct typec_router_watch_state *ws,
+                             const char *sysroot,
+                             const struct typec_audio_probe_result *init_res,
+                             uint64_t now_ms,
+                             uint64_t next_pnp_seq) {
+    if (!ws) return;
+    memset(ws, 0, sizeof(*ws));
+    ws->last_hw_i2c_ms = now_ms;
+    ws->pnp_seq = next_pnp_seq ? next_pnp_seq : 1ull;
+    ws->last_usb_card = -1;
+    ws->detached_usb_card = -1;
+    if (init_res) {
+        ws->cached_hw = *init_res;
+        ws->last_out = init_res->selected_out_route;
+        ws->last_in = init_res->selected_in_route;
+        ws->last_usb_card = init_res->usb_card_idx;
+        ws->last_usb_dev_ready = init_res->usb_dev_node_ready;
+        ws->last_pol = init_res->dp_policy;
+    }
+    (void)typec_audio_parse_runtime_unplug_hint(sysroot, &ws->last_seen_fb, NULL, NULL);
+}
+
+int typec_router_watch_next_timeout_ms(const struct typec_router_watch_state *ws,
+                                       uint64_t now_ms,
+                                       bool want_inot_retry,
+                                       int inot_backoff_ms);
+int typec_router_watch_next_timeout_ms(const struct typec_router_watch_state *ws,
+                                       uint64_t now_ms,
+                                       bool want_inot_retry,
+                                       int inot_backoff_ms) {
+    if (!ws) return -1;
+    int timeout_ms = ws->db.pending_active
+                         ? typec_dp_debouncer_next_timeout_ms(&ws->db, now_ms, 2000)
+                         : -1;
+    if (ws->rescan_shots_left > 0 && ws->rescan_deadline_ms > 0ull) {
+        int rem_rs = (now_ms < ws->rescan_deadline_ms)
+                         ? (int)(ws->rescan_deadline_ms - now_ms)
+                         : 1;
+        if (rem_rs < 1) rem_rs = 1;
+        if (timeout_ms < 0 || rem_rs < timeout_ms) timeout_ms = rem_rs;
+    }
+    if (want_inot_retry && inot_backoff_ms > 0) {
+        if (timeout_ms < 0 || inot_backoff_ms < timeout_ms) timeout_ms = inot_backoff_ms;
+    }
+    return timeout_ms;
+}
+
+void typec_router_watch_on_uevent(struct typec_router_watch_state *ws,
+                                  const char *ubuf,
+                                  size_t ulen,
+                                  bool *io_triggered,
+                                  bool *io_need_hw_i2c);
+void typec_router_watch_on_uevent(struct typec_router_watch_state *ws,
+                                  const char *ubuf,
+                                  size_t ulen,
+                                  bool *io_triggered,
+                                  bool *io_need_hw_i2c) {
+    if (!ws || !ubuf || ulen == 0u) return;
+    if (typec_audio_uevent_is_relevant(ubuf, ulen)) {
+        if (io_triggered) *io_triggered = true;
+        /* R2 P1-3: Only clear detached_usb_card suppression on real USB/sound ACTION=add;
+         * ignore unrelated power_supply/extcon/typec/drm/switch ACTION=add during unplug. */
+        if (typec_audio_uevent_is_usb_audio_add(ubuf, ulen)) {
+            ws->detached_usb_card = -1;
+            ws->detached_until_ms = 0ull;
+        }
+        if (typec_audio_uevent_needs_i2c(ubuf, ulen) && io_need_hw_i2c) {
+            *io_need_hw_i2c = true;
+        }
+    }
+}
+
+static void typec_router_watch_arm_sidecar_retry(struct typec_router_watch_state *ws,
+                                                 uint64_t now_ms) {
+    static const uint64_t k_sc_backoff_ms[5] = { 100ull, 250ull, 1000ull, 2000ull, 4000ull };
+    if (!ws) return;
+    if (ws->pending_sidecar_sync && ws->rescan_shots_left == 0 && ws->sidecar_retry_count < 5) {
+        ws->rescan_shots_left = 1;
+        ws->rescan_shot_idx = TYPEC_ROUTER_RESCAN_SHOTS;
+        ws->rescan_deadline_ms = now_ms + k_sc_backoff_ms[ws->sidecar_retry_count];
+        ws->sidecar_retry_count++;
+    }
+}
+
+bool typec_router_watch_handle_runtime_unplug(struct typec_router_watch_state *ws,
+                                              const char *sysroot,
+                                              const char *sock_path,
+                                              uint32_t call_mode,
+                                              uint64_t now_ms,
+                                              struct typec_audio_probe_result *out_cur);
+bool typec_router_watch_handle_runtime_unplug(struct typec_router_watch_state *ws,
+                                              const char *sysroot,
+                                              const char *sock_path,
+                                              uint32_t call_mode,
+                                              uint64_t now_ms,
+                                              struct typec_audio_probe_result *out_cur) {
+    if (!ws || ws->last_usb_card < 1) return false;
+    uint64_t cur_fb = 0ull;
+    int rt_usb_conn = 1;
+    uint32_t rt_out = 0u;
+    if (!typec_audio_parse_runtime_unplug_hint(sysroot, &cur_fb, &rt_usb_conn, &rt_out)) {
+        return false;
+    }
+    /* R2 P1-2: Self-heal if dijun_sidecar_bridge restarted and reset usb_inline_fallbacks. */
+    if (cur_fb < ws->last_seen_fb) {
+        ws->last_seen_fb = 0ull;
+    }
+    if (cur_fb <= ws->last_seen_fb) {
+        return false;
+    }
+    ws->last_seen_fb = cur_fb;
+    if (rt_usb_conn != 0 || rt_out == DIJUN_AUDIO_ROUTE_USB_HEADSET) {
+        return false;
+    }
+
+    ws->detached_usb_card = ws->last_usb_card;
+    ws->detached_until_ms = now_ms + TYPEC_ROUTER_DETACH_SUPPRESS_MS;
+
+    struct typec_audio_probe_result cur;
+    if (typec_audio_probe_ex(sysroot, &cur, false, &ws->cached_hw) != 0) {
+        return false;
+    }
+    if (cur.usb_card_idx == ws->detached_usb_card) {
+        cur.usb_card_idx = -1;
+        cur.usb_has_playback = 0;
+        cur.usb_has_capture = 0;
+        cur.usb_dev_node_ready = 0;
+        cur.usb_card_name[0] = '\0';
+    } else {
+        ws->detached_usb_card = -1;
+        ws->detached_until_ms = 0ull;
+    }
+
+    bool raw_dp = (cur.dp_connected != 0 && cur.dp_audio_sink != 0);
+    bool eff_dp = raw_dp;
+    (void)typec_dp_debouncer_update(&ws->db, raw_dp, now_ms, cur.dp_hpd_debounce_ms, &eff_dp);
+    select_hardware_route(&cur, eff_dp);
+    if (cur.selected_out_route == DIJUN_AUDIO_ROUTE_SPEAKER &&
+        (rt_out == DIJUN_AUDIO_ROUTE_EARPIECE ||
+         rt_out == DIJUN_AUDIO_ROUTE_BT_A2DP ||
+         rt_out == DIJUN_AUDIO_ROUTE_BT_SCO)) {
+        cur.selected_out_route = rt_out;
+        if (rt_out == DIJUN_AUDIO_ROUTE_EARPIECE) {
+            cur.selected_in_route = DIJUN_AUDIO_ROUTE_BUILTIN_MIC;
+        } else if (rt_out == DIJUN_AUDIO_ROUTE_BT_SCO) {
+            cur.selected_in_route = DIJUN_AUDIO_ROUTE_BT_SCO_MIC;
+        }
+    }
+
+    uint32_t prev_out = ws->last_out;
+    uint32_t prev_in = ws->last_in;
+    int prev_card = ws->last_usb_card;
+
+    /* R2 P0-3: Keep sidecar in strict lockstep when output differs from inline fallback
+     * (e.g., DP_AUX present alongside unplugged USB headset) or when input route leaves
+     * USB_MIC(104) -> BUILTIN_MIC(101), without sending a redundant SET_ROUTE(SPEAKER). */
+    bool need_out_sync = (cur.selected_out_route != rt_out);
+    bool need_in_sync = (prev_in != cur.selected_in_route);
+    int sync_rc = 0;
+    if (sock_path && sock_path[0]) {
+        if (need_out_sync) {
+            sync_rc = apply_arbitrated_route(sock_path, call_mode, &cur);
+        } else if (need_in_sync) {
+            sync_rc = typec_audio_send_route(sock_path, cur.selected_in_route, call_mode, 2u);
+        }
+    }
+    if (need_out_sync || need_in_sync) {
+        ws->pending_sidecar_sync = (sync_rc != 0);
+        if (!ws->pending_sidecar_sync) {
+            ws->sidecar_retry_count = 0;
+        }
+    }
+
+    ws->last_out = cur.selected_out_route;
+    ws->last_in = cur.selected_in_route;
+    ws->last_usb_card = cur.usb_card_idx;
+    ws->last_usb_dev_ready = cur.usb_dev_node_ready;
+    ws->last_pol = cur.dp_policy;
+    (void)typec_audio_publish_pnp_state(sysroot, &cur, prev_out, prev_in,
+                                        prev_card, ws->pnp_seq++);
+    ws->rescan_shots_left = 0;
+    ws->rescan_deadline_ms = 0ull;
+    if (ws->pending_sidecar_sync) {
+        typec_router_watch_arm_sidecar_retry(ws, now_ms);
+    }
+    if (out_cur) *out_cur = cur;
+    return true;
+}
+
+bool typec_router_watch_step_probe(struct typec_router_watch_state *ws,
+                                   const char *sysroot,
+                                   const char *sock_path,
+                                   uint32_t call_mode,
+                                   uint64_t now_ms,
+                                   bool triggered,
+                                   bool need_hw_i2c,
+                                   struct typec_audio_probe_result *out_cur);
+bool typec_router_watch_step_probe(struct typec_router_watch_state *ws,
+                                   const char *sysroot,
+                                   const char *sock_path,
+                                   uint32_t call_mode,
+                                   uint64_t now_ms,
+                                   bool triggered,
+                                   bool need_hw_i2c,
+                                   struct typec_audio_probe_result *out_cur) {
+    if (!ws) return false;
+    bool rescan_due = (ws->rescan_shots_left > 0 && ws->rescan_deadline_ms > 0ull &&
+                       now_ms >= ws->rescan_deadline_ms);
+    if (triggered) {
+        /* R3.5.7-C: Arm front-loaded bounded 4-shot rescan (15/30/60/200ms) after hotplug uevent */
+        ws->rescan_shot_idx = 0;
+        ws->rescan_shots_left = TYPEC_ROUTER_RESCAN_SHOTS;
+        ws->rescan_deadline_ms = now_ms + typec_audio_rescan_delay_ms(0);
+        ws->sidecar_retry_count = 0;
+    } else if (rescan_due) {
+        ws->rescan_shots_left--;
+        ws->rescan_shot_idx++;
+        if (ws->rescan_shots_left > 0 && ws->rescan_shot_idx < TYPEC_ROUTER_RESCAN_SHOTS) {
+            ws->rescan_deadline_ms = now_ms + typec_audio_rescan_delay_ms(ws->rescan_shot_idx);
+        } else {
+            ws->rescan_shots_left = 0;
+            ws->rescan_deadline_ms = 0ull;
+        }
+    }
+    if (!triggered && !rescan_due && !ws->db.pending_active) {
+        return false;
+    }
+
+    bool do_i2c = false;
+    if (need_hw_i2c || rescan_due) {
+        if (now_ms < ws->last_hw_i2c_ms ||
+            (now_ms - ws->last_hw_i2c_ms) >= TYPEC_ROUTER_I2C_THROTTLE_MS) {
+            do_i2c = true;
+            ws->last_hw_i2c_ms = now_ms;
+        }
+    }
+    struct typec_audio_probe_result cur;
+    if (typec_audio_probe_ex(sysroot, &cur, do_i2c, &ws->cached_hw) != 0) {
+        return false;
+    }
+    bool i2c_cfg_changed = (cur.routing_cfg.has_exact_i2c_dev != ws->cached_hw.routing_cfg.has_exact_i2c_dev ||
+                            strcmp(cur.routing_cfg.analog_switch_i2c_dev,
+                                   ws->cached_hw.routing_cfg.analog_switch_i2c_dev) != 0);
+    if (do_i2c || i2c_cfg_changed) {
+        ws->cached_hw = cur;
+    }
+    if (ws->detached_usb_card >= 1) {
+        if (cur.usb_card_idx != ws->detached_usb_card || now_ms >= ws->detached_until_ms) {
+            ws->detached_usb_card = -1;
+            ws->detached_until_ms = 0ull;
+        } else {
+            cur.usb_card_idx = -1;
+            cur.usb_has_playback = 0;
+            cur.usb_has_capture = 0;
+            cur.usb_dev_node_ready = 0;
+            cur.usb_card_name[0] = '\0';
+        }
+    }
+    bool raw_dp = (cur.dp_connected != 0 && cur.dp_audio_sink != 0);
+    bool eff_dp = raw_dp;
+    bool dp_changed = typec_dp_debouncer_update(&ws->db, raw_dp, now_ms,
+                                                cur.dp_hpd_debounce_ms, &eff_dp);
+    select_hardware_route(&cur, eff_dp);
+    bool hw_changed = (dp_changed || cur.selected_out_route != ws->last_out ||
+                       cur.selected_in_route != ws->last_in ||
+                       cur.usb_card_idx != ws->last_usb_card ||
+                       cur.dp_policy != ws->last_pol);
+    /* R3.5.6-C + R2 P2-1: Re-trigger sidecar SET_ROUTE whenever either playback (bit0)
+     * or capture (bit1) /dev/snd/pcmC<N>D0[pc] transitions 0->1 without duplicate PnP. */
+    bool usb_node_ready_edge = (cur.usb_card_idx >= 1 &&
+                                (cur.usb_dev_node_ready & ~ws->last_usb_dev_ready) != 0);
+    bool emitted_event = false;
+    if (hw_changed || usb_node_ready_edge || ws->pending_sidecar_sync) {
+        uint32_t prev_out = ws->last_out;
+        uint32_t prev_in  = ws->last_in;
+        int prev_card     = ws->last_usb_card;
+        int arc = apply_arbitrated_route(sock_path, call_mode, &cur);
+        ws->pending_sidecar_sync = (arc != 0);
+        if (!ws->pending_sidecar_sync) {
+            ws->sidecar_retry_count = 0;
+        }
+        /* Decouple audio_pnp.state publication from transient sidecar RPC errors
+         * so audio_hdi_pnp_server NEVER stalls at seq=1 on USB/analog hotplug! */
+        if (hw_changed) {
+            if (cur.usb_card_idx >= 1 && prev_card < 1) {
+                /* R2 P1-2: Unconditionally adopt runtime fallback baseline on fresh USB attach
+                 * so a sidecar_bridge restart (counter reset to 0) never stalls fast unplug. */
+                uint64_t fb_snap = 0ull;
+                if (typec_audio_parse_runtime_unplug_hint(sysroot, &fb_snap, NULL, NULL)) {
+                    ws->last_seen_fb = fb_snap;
+                }
+            }
+            ws->last_out = cur.selected_out_route;
+            ws->last_in = cur.selected_in_route;
+            ws->last_usb_card = cur.usb_card_idx;
+            ws->last_usb_dev_ready = cur.usb_dev_node_ready;
+            ws->last_pol = cur.dp_policy;
+            (void)typec_audio_publish_pnp_state(sysroot, &cur, prev_out, prev_in,
+                                                prev_card, ws->pnp_seq++);
+            emitted_event = true;
+        } else if (usb_node_ready_edge) {
+            ws->last_usb_dev_ready = cur.usb_dev_node_ready;
+            emitted_event = true;
+        }
+        /* Strictly bounded retry (max 5 attempts) before returning to poll(-1) */
+        typec_router_watch_arm_sidecar_retry(ws, now_ms);
+    } else {
+        ws->last_usb_dev_ready = cur.usb_dev_node_ready;
+    }
+    /* Early-converge back to poll(-1) once ALL probed USB directions' /dev/snd nodes exist,
+     * or after unplug has settled with no USB card present (zero #10B periodic wakeups). */
+    int expected_usb_mask = (cur.usb_has_playback ? 1 : 0) | (cur.usb_has_capture ? 2 : 0);
+    if (!ws->pending_sidecar_sync && !hw_changed && !usb_node_ready_edge && ws->rescan_shots_left > 0) {
+        bool usb_ready = (cur.usb_card_idx >= 1 && expected_usb_mask != 0 &&
+                          (cur.usb_dev_node_ready & expected_usb_mask) == expected_usb_mask);
+        bool unplug_settled = (!cur.typec_host_active && cur.usb_card_idx < 1 &&
+                               ws->last_usb_card < 1 && ws->detached_usb_card < 1 &&
+                               ws->rescan_shot_idx >= 2);
+        if (usb_ready || unplug_settled) {
+            ws->rescan_shots_left = 0;
+            ws->rescan_deadline_ms = 0ull;
+        }
+    }
+    if (out_cur) *out_cur = cur;
+    return emitted_event;
 }
 
 #ifndef DIJUN_TYPEC_AUDIO_LIB
@@ -1602,11 +3121,13 @@ static bool is_dp_audio_watched_file(const char *name) {
     if (!name || !name[0]) return false;
     return (strcmp(name, "dp_audio.state") == 0 ||
             strcmp(name, "dp_audio.state.fallback") == 0 ||
-            strcmp(name, "dp_audio_policy.conf") == 0);
+            strcmp(name, "dp_audio_policy.conf") == 0 ||
+            strcmp(name, "typec_audio_routing.conf") == 0);
 }
 
-static bool drain_router_inotify(int inot_fd, bool *out_dead) {
+static bool drain_router_inotify(int inot_fd, bool *out_dead, bool *out_runtime_changed) {
     bool hit = false;
+    if (out_runtime_changed) *out_runtime_changed = false;
     char ibuf[1024] __attribute__((aligned(__alignof__(struct inotify_event))));
     for (;;) {
         ssize_t n = read(inot_fd, ibuf, sizeof(ibuf));
@@ -1634,9 +3155,12 @@ static bool drain_router_inotify(int inot_fd, bool *out_dead) {
             if ((ev->mask & (IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) != 0U && out_dead) {
                 *out_dead = true;
             }
-            if (ev->len > 0U && strnlen(ev->name, ev->len) < ev->len &&
-                is_dp_audio_watched_file(ev->name)) {
-                hit = true;
+            if (ev->len > 0U && strnlen(ev->name, ev->len) < ev->len) {
+                if (is_dp_audio_watched_file(ev->name)) {
+                    hit = true;
+                } else if (strcmp(ev->name, "audio_runtime.state") == 0 && out_runtime_changed) {
+                    *out_runtime_changed = true;
+                }
             }
             off += sizeof(struct inotify_event) + ev->len;
         }
@@ -1648,6 +3172,8 @@ static bool drain_router_inotify(int inot_fd, bool *out_dead) {
 int main(int argc, char **argv) {
     const char *sysroot = "/";
     const char *sock_path = DIJUN_DEFAULT_AUDIO_SOCK;
+    bool sock_explicit = false;
+    char cfg_sock_buf[108];
     const char *metrics_out = getenv("DIJUN_DAEMON_METRICS_OUT");
     bool do_apply = false;
     bool do_watch = false;
@@ -1656,7 +3182,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--sysroot") == 0 && i + 1 < argc) sysroot = argv[++i];
-        else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
+        else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) { sock_path = argv[++i]; sock_explicit = true; }
         else if (strcmp(argv[i], "--metrics-out") == 0 && i + 1 < argc) metrics_out = argv[++i];
         else if (strcmp(argv[i], "--call-mode") == 0 && i + 1 < argc) {
             long cmv = 0l;
@@ -1690,6 +3216,13 @@ int main(int argc, char **argv) {
     uint64_t loop_iters = 0ull;
 
     struct typec_audio_probe_result res;
+    if (!sock_explicit) {
+        struct typec_audio_routing_config boot_cfg;
+        if (typec_audio_load_routing_config(sysroot, &boot_cfg) == 0 && boot_cfg.has_sock_override) {
+            snprintf(cfg_sock_buf, sizeof(cfg_sock_buf), "%s", boot_cfg.audio_bridge_sock);
+            sock_path = cfg_sock_buf;
+        }
+    }
     if (!do_watch) {
         int rc = do_apply ? typec_audio_apply_auto(sysroot, sock_path, call_mode, &res)
                           : typec_audio_probe(sysroot, &res);
@@ -1737,18 +3270,17 @@ int main(int argc, char **argv) {
     int hs_ev_fd = typec_headset_open_evdev(sysroot);
     int uinput_fd = -1;
 
-    struct typec_dp_debouncer db;
-    memset(&db, 0, sizeof(db));
     uint64_t now0 = router_now_ms();
-    uint64_t pnp_seq = 1ull;
-    (void)typec_audio_apply_auto_debounced(sysroot, sock_path, call_mode, &db, now0, &res);
-    (void)typec_audio_publish_pnp_state(sysroot, &res, 0u, 0u, -1, pnp_seq++);
-    struct typec_audio_probe_result cached_hw = res;
-    uint64_t last_hw_i2c_ms = now0;
-    uint32_t last_out = res.selected_out_route;
-    uint32_t last_in = res.selected_in_route;
-    int last_usb_card = res.usb_card_idx;
-    int last_pol = res.dp_policy;
+    struct typec_router_watch_state ws;
+    memset(&ws, 0, sizeof(ws));
+    (void)typec_audio_apply_auto_debounced(sysroot, sock_path, call_mode, &ws.db, now0, &res);
+    (void)typec_audio_publish_pnp_state(sysroot, &res, 0u, 0u, -1, 1ull);
+    /* R3.5.7-C: Front-loaded bounded 4-shot rescan ladder (15/30/60/200ms) after USB/Type-C
+     * hotplug catches snd-usb-audio /proc/asound/cardN/stream0 and /dev/snd/pcmCND0p quickly,
+     * cancels early once ready, and returns strictly to poll(-1) (zero #10B wakeups). */
+    struct typec_dp_debouncer saved_db = ws.db;
+    typec_router_watch_init(&ws, sysroot, &res, now0, 2ull);
+    ws.db = saved_db;
     print_probe(&res, as_json);
 
     char ubuf[4096];
@@ -1773,22 +3305,17 @@ int main(int argc, char **argv) {
             pfds[nfds++] = (struct pollfd){ .fd = hs_ev_fd, .events = POLLIN, .revents = 0 };
         }
 
-        /* Pure event-driven block (-1) whenever DP debouncer is steady and inotify is healthy
-         * (or bounded exponential backoff is exhausted): zero periodic idle wakeups (#10B)! */
+        /* Pure event-driven block (-1) whenever DP debouncer, bounded rescan & inotify are steady */
         uint64_t start_ms = router_now_ms();
-        int timeout_ms = db.pending_active
-                             ? typec_dp_debouncer_next_timeout_ms(&db, start_ms, 2000)
-                             : -1;
         bool want_inot_retry = (inot_fd < 0 &&
                                 inot_retry_idx < (sizeof(k_inot_backoff_ms) / sizeof(k_inot_backoff_ms[0])));
-        if (want_inot_retry) {
-            int bms = k_inot_backoff_ms[inot_retry_idx];
-            if (timeout_ms < 0 || bms < timeout_ms) timeout_ms = bms;
-        }
+        int inot_bms = want_inot_retry ? k_inot_backoff_ms[inot_retry_idx] : 0;
+        int timeout_ms = typec_router_watch_next_timeout_ms(&ws, start_ms, want_inot_retry, inot_bms);
         uint64_t deadline_ms = (timeout_ms > 0) ? (start_ms + (uint64_t)timeout_ms) : 0ull;
 
         bool triggered = false;
         bool need_hw_i2c = false;
+        bool runtime_unplug_check = false;
         if (nfds == 0) {
             int pr0 = poll(NULL, 0, timeout_ms);
             if (pr0 == 0 && want_inot_retry) {
@@ -1800,7 +3327,7 @@ int main(int argc, char **argv) {
                     inot_retry_idx++;
                 }
             }
-            if (!triggered && !db.pending_active) continue;
+            if (!triggered && !ws.db.pending_active && ws.rescan_shots_left == 0) continue;
         }
         for (;;) {
             if (g_router_stop || nfds == 0) break;
@@ -1903,19 +3430,18 @@ int main(int argc, char **argv) {
                     if (hs_ev_fd < 0 && typec_audio_uevent_is_input(ubuf, (size_t)n)) {
                         hs_ev_fd = typec_headset_open_evdev(sysroot);
                     }
-                    if (typec_audio_uevent_is_relevant(ubuf, (size_t)n)) {
-                        triggered = true;
-                        if (typec_audio_uevent_needs_i2c(ubuf, (size_t)n)) {
-                            need_hw_i2c = true;
-                        }
-                    }
+                    typec_router_watch_on_uevent(&ws, ubuf, (size_t)n, &triggered, &need_hw_i2c);
                 }
             }
             if (inot_idx >= 0 && pfds[inot_idx].revents != 0) {
                 bool dead = ((pfds[inot_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0);
+                bool rt_chg = false;
                 if ((pfds[inot_idx].revents & POLLIN) != 0) {
-                    if (drain_router_inotify(inot_fd, &dead)) {
+                    if (drain_router_inotify(inot_fd, &dead, &rt_chg)) {
                         triggered = true;
+                    }
+                    if (rt_chg && ws.last_usb_card >= 1) {
+                        runtime_unplug_check = true;
                     }
                 }
                 if (dead) {
@@ -1925,46 +3451,39 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
-            if (triggered || (nl_idx >= 0 && nl < 0) ||
+            if (triggered || runtime_unplug_check || (nl_idx >= 0 && nl < 0) ||
                 (ev_idx >= 0 && hs_ev_fd < 0) || (ev_idx < 0 && hs_ev_fd >= 0)) {
                 break;
             }
         }
 
         uint64_t now_ms = router_now_ms();
-        if (triggered || db.pending_active) {
-            bool do_i2c = false;
-            if (need_hw_i2c) {
-                if (now_ms < last_hw_i2c_ms || (now_ms - last_hw_i2c_ms) >= 250ull) {
-                    do_i2c = true;
-                    last_hw_i2c_ms = now_ms;
-                }
+        if (triggered && !sock_explicit) {
+            struct typec_audio_routing_config rel_cfg;
+            (void)typec_audio_load_routing_config(sysroot, &rel_cfg);
+            const char *next_sock = rel_cfg.has_sock_override
+                                        ? rel_cfg.audio_bridge_sock
+                                        : DIJUN_DEFAULT_AUDIO_SOCK;
+            if (!sock_path || strcmp(sock_path, next_sock) != 0) {
+                ws.pending_sidecar_sync = true;
             }
+            snprintf(cfg_sock_buf, sizeof(cfg_sock_buf), "%s", next_sock);
+            sock_path = cfg_sock_buf;
+        }
+        /* R3.5.7-C (3a): Fast unplug propagation (<10ms instead of 50-90ms netlink/udev lag).
+         * Only inspected when last_usb_card >= 1 (zero wakeups when idle / #10B deep sleep). */
+        if (runtime_unplug_check && ws.last_usb_card >= 1) {
             struct typec_audio_probe_result cur;
-            if (typec_audio_probe_ex(sysroot, &cur, do_i2c, &cached_hw) == 0) {
-                if (do_i2c) {
-                    cached_hw = cur;
-                }
-                bool raw_dp = (cur.dp_connected != 0 && cur.dp_audio_sink != 0);
-                bool eff_dp = raw_dp;
-                bool dp_changed = typec_dp_debouncer_update(&db, raw_dp, now_ms, cur.dp_hpd_debounce_ms, &eff_dp);
-                select_hardware_route(&cur, eff_dp);
-                if (dp_changed || cur.selected_out_route != last_out ||
-                    cur.selected_in_route != last_in || cur.usb_card_idx != last_usb_card ||
-                    cur.dp_policy != last_pol) {
-                    if (apply_arbitrated_route(sock_path, call_mode, &cur) == 0) {
-                        uint32_t prev_out = last_out;
-                        uint32_t prev_in  = last_in;
-                        int prev_card     = last_usb_card;
-                        last_out = cur.selected_out_route;
-                        last_in = cur.selected_in_route;
-                        last_usb_card = cur.usb_card_idx;
-                        last_pol = cur.dp_policy;
-                        (void)typec_audio_publish_pnp_state(sysroot, &cur, prev_out, prev_in,
-                                                            prev_card, pnp_seq++);
-                        print_probe(&cur, as_json);
-                    }
-                }
+            if (typec_router_watch_handle_runtime_unplug(&ws, sysroot, sock_path,
+                                                         call_mode, now_ms, &cur)) {
+                print_probe(&cur, as_json);
+            }
+        }
+        {
+            struct typec_audio_probe_result cur;
+            if (typec_router_watch_step_probe(&ws, sysroot, sock_path, call_mode,
+                                              now_ms, triggered, need_hw_i2c, &cur)) {
+                print_probe(&cur, as_json);
             }
         }
     }

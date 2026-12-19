@@ -27,6 +27,15 @@ violations exist across ALL retail-seal invariants:
           /vendor/bin/dijun_vpu_bridge MUST carry u:object_r:dijun_sidecar_exec:s0 (verified via
           on-disk ErofsOnDiskReader, never dump.erofs alone); all nested EROFS images MUST have
           zero missing, unlabeled, retired, or misaligned executable xattrs and zero symlink evasion.
+  6. [R6] All chipset_init shell scripts (direct .cfg services + transitive /vendor/bin/*.sh callees)
+          MUST comply with Gate L: zero bare symlinked Toybox applet calls, zero bare/absolute
+          restorecon or insmod/modprobe calls, and zero insmod in consumerir_host.cfg.
+  7. [R7] chipset_init -> dijun_userauth_data_file minimal Day-0 Enforcing=1 policy coverage
+          (8 dir + 4 file relabel/setattr perms) MUST be present in CIL AST and compiled binary
+          policies, with zero over-privilege (file:read/write/append/open/unlink strictly denied).
+  8. [R8] Active sys_prod/vendor/chip_prod etc/battery/battery_config.json MUST enforce safe
+          thermal limits (high <= 600, low >= -200), zero dead hw_power references anywhere,
+          SUBSYSTEM=power_supply uevent routing, and /data/service/el0/battery/charger_type.
 """
 from __future__ import annotations
 
@@ -57,6 +66,10 @@ OUT_ROOT = SCRIPT_DIR.parent
 WORKSPACE = _resolve_workspace(SCRIPT_DIR)
 HOME = Path.home()
 sys.path.insert(0, str(SCRIPT_DIR))
+if not (SCRIPT_DIR / "relabel_and_audit_nested_erofs.py").is_file():
+    _fallback_scripts = WORKSPACE / "src/xiaomi-dijun-bsp/bsp/security-codesign/selinux-audit/scripts"
+    if _fallback_scripts.is_dir():
+        sys.path.insert(0, str(_fallback_scripts))
 
 from relabel_and_audit_nested_erofs import (  # noqa: E402
     DEFAULT_DUMP,
@@ -67,8 +80,8 @@ from relabel_and_audit_nested_erofs import (  # noqa: E402
 
 DEFAULT_R3_IMAGES = WORKSPACE / "local-build/wave-b-build-20261206/images"
 DEFAULT_WORK = WORKSPACE / ".build_tmp/mod12-23-work/retail_gate_work"
-SEPOL_INC = HOME / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/libsepol-3.10/include"
-LIBSEPOL_A = HOME / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/libsepol-3.10/src/libsepol.a"
+SEPOL_INC = HOME / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/libsepol-3.10/include"
+LIBSEPOL_A = HOME / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/libsepol-3.10/src/libsepol.a"
 
 SELINUX_POLICY_MAGIC = 0xF97CFF8C
 EROFS_MAGIC = 0xE0F5E1E2
@@ -154,6 +167,35 @@ STOCK_VENDOR_UNLABELED_EXACT = {
 }
 
 SUSPICIOUS_ROOT_TEST_TOKENS = ("phase1_accept", "ondevice_test", "test_runner", "accept_runner", "selinux_probe")
+
+# R6: Toybox symlink applets in OHOS /system/bin/* -> toybox (calling bare triggers system_bin_file:lnk_file read)
+GATE_L_TOYBOX_SYMLINK_APPLETS = frozenset({
+    "basename", "cat", "chmod", "chown", "cmp", "cp", "cut", "date", "dd",
+    "dirname", "env", "find", "fstrim", "grep", "head", "hexdump", "id",
+    "ln", "ls", "mkdir", "mkfifo", "mknod", "mkswap", "mktemp", "mount",
+    "mv", "od", "printf", "ps", "readlink", "realpath", "rm", "rmdir",
+    "sed", "seq", "sleep", "sort", "stat", "strings", "swapoff", "swapon",
+    "sync", "tail", "tee", "touch", "tr", "truncate", "uname", "uniq",
+    "usleep", "wc", "which", "xargs", "xxd",
+})
+GATE_L_FORBIDDEN_RESTORECON = frozenset({"restorecon"})
+GATE_L_FORBIDDEN_INSMOD = frozenset({"insmod", "modprobe"})
+
+# R7: Minimal 2-rule chipset_init -> dijun_userauth_data_file Day-0 Enforcing=1 contract
+R7_USERAUTH_REQUIRED_DIR_PERMS = frozenset({
+    "create", "getattr", "open", "read", "relabelfrom", "relabelto", "search", "setattr",
+})
+R7_USERAUTH_REQUIRED_FILE_PERMS = frozenset({
+    "getattr", "relabelfrom", "relabelto", "setattr",
+})
+R7_USERAUTH_FORBIDDEN_FILE_PERMS = frozenset({
+    "append", "create", "execute", "open", "read", "rename", "unlink", "write",
+})
+
+# R8: Battery config safety invariants (#10B 60 C thermal shutdown + zero hw_power dead paths)
+R8_BATTERY_TEMP_HIGH_MAX = 600
+R8_BATTERY_TEMP_LOW_MIN = -200
+R8_BATTERY_CHARGER_TYPE_PATH = "/data/service/el0/battery/charger_type"
 
 BINPOL_INSPECTOR_C = r"""
 /* SPDX-License-Identifier: Apache-2.0 */
@@ -248,11 +290,41 @@ int main(int argc, char **argv) {
         {"dijun_sidecar_bridge", "unlabeled", "file", "read"},
         {"dijun_anco_container", "unlabeled", "file", "read"},
         {"dijun_vfs_share_mounter", "unlabeled", "file", "read"},
+        {"dijun_wlan_init", "dijun_wlan_init", "capability", "net_admin"},
+        {"composer_host", "composer_host", "capability", "dac_override"},
+        {"composer_host", "composer_host", "capability", "dac_read_search"},
+        {"audio_host", "audio_host", "capability", "dac_override"},
         {NULL, NULL, NULL, NULL}
     };
     for (int i = 0; forb[i][0]; ++i) {
         if (av_allowed(&db, forb[i][0], forb[i][1], forb[i][2], forb[i][3])) {
             printf("FORBIDDEN_AV %s %s %s %s\n", forb[i][0], forb[i][1], forb[i][2], forb[i][3]);
+        }
+    }
+    if (hashtab_search(db.p_types.table, (hashtab_key_t)"dijun_userauth_data_file") != NULL) {
+        const char *ua_dir[] = {
+            "create", "getattr", "open", "read", "relabelfrom", "relabelto", "search", "setattr", NULL
+        };
+        const char *ua_file[] = {
+            "getattr", "relabelfrom", "relabelto", "setattr", NULL
+        };
+        const char *ua_over[] = {
+            "append", "create", "execute", "open", "read", "rename", "unlink", "write", NULL
+        };
+        for (int i = 0; ua_dir[i]; ++i) {
+            if (!av_allowed(&db, "chipset_init", "dijun_userauth_data_file", "dir", ua_dir[i])) {
+                printf("USERAUTH_MISSING dir %s\n", ua_dir[i]);
+            }
+        }
+        for (int i = 0; ua_file[i]; ++i) {
+            if (!av_allowed(&db, "chipset_init", "dijun_userauth_data_file", "file", ua_file[i])) {
+                printf("USERAUTH_MISSING file %s\n", ua_file[i]);
+            }
+        }
+        for (int i = 0; ua_over[i]; ++i) {
+            if (av_allowed(&db, "chipset_init", "dijun_userauth_data_file", "file", ua_over[i])) {
+                printf("USERAUTH_OVERPRIV file %s\n", ua_over[i]);
+            }
         }
     }
     for (int ai = 2; ai < argc; ++ai) {
@@ -277,8 +349,8 @@ def _get_binpol_inspector(work_hint: Path | None = None) -> Path | None:
         return None
     cache_dir = work_hint or (WORKSPACE / ".build_tmp/mod12-23-work/gate_binpol_helper")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    src = cache_dir / "gate_binpol_inspect_v2.c"
-    exe = cache_dir / "gate_binpol_inspect_v2"
+    src = cache_dir / "gate_binpol_inspect_v3.c"
+    exe = cache_dir / "gate_binpol_inspect_v3"
     if not exe.is_file():
         src.write_text(BINPOL_INSPECTOR_C, encoding="utf-8")
         r = subprocess.run(
@@ -711,6 +783,7 @@ def _walk_cil_node(
     rel: str,
     is_stock_system_common: bool,
     violations: list[GateViolation],
+    r7_state: dict[str, Any] | None = None,
 ) -> None:
     lineno, elems = node
     if not elems:
@@ -720,11 +793,39 @@ def _walk_cil_node(
     if head in ("block", "optional", "in", "macro", "booleanif", "tunableif", "true", "false"):
         for child in elems[1:]:
             if isinstance(child, tuple):
-                _walk_cil_node(child, rel, is_stock_system_common, violations)
+                _walk_cil_node(child, rel, is_stock_system_common, violations, r7_state=r7_state)
         return
 
     norm_expr = _format_sexpr(node)
     atoms = _flatten_atoms(node)
+
+    # R7: Track dijun_userauth_data_file declaration & chipset_init -> dijun_userauth_data_file grants
+    if r7_state is not None:
+        if head == "type" and len(elems) >= 2 and elems[1] == "dijun_userauth_data_file":
+            r7_state["userauth_declared"] = True
+        if head == "allow" and len(elems) >= 4:
+            src_atoms = _flatten_atoms(elems[1])
+            tgt_atoms = _flatten_atoms(elems[2])
+            if any(s in ("chipset_init", "chipset_init_40") for s in src_atoms) and any(
+                t in ("dijun_userauth_data_file", "dijun_userauth_data_file_40") for t in tgt_atoms
+            ):
+                r7_state["userauth_declared"] = True
+                cp = elems[3]
+                if isinstance(cp, tuple) and len(cp[1]) >= 2 and isinstance(cp[1][0], str):
+                    cls_name = cp[1][0]
+                    perms = _flatten_atoms(cp[1][1])
+                    if cls_name == "dir":
+                        r7_state["dir_perms"].update(perms)
+                    elif cls_name == "file":
+                        r7_state["file_perms"].update(perms)
+                        over = sorted(set(perms) & R7_USERAUTH_FORBIDDEN_FILE_PERMS)
+                        if over:
+                            violations.append(GateViolation(
+                                "R7_CIL_USERAUTH_CHIPSET_INIT_OVERPRIV",
+                                "selinux_userauth",
+                                f"{rel}:{lineno}",
+                                f"chipset_init granted over-privileged file perm(s) {over!r} on dijun_userauth_data_file: {norm_expr}",
+                            ))
 
     # 4a. typepermissive strictly forbidden in Phase-2 retail seal
     if head == "typepermissive":
@@ -781,19 +882,35 @@ def _walk_cil_node(
         if isinstance(child, tuple) and child[1] and isinstance(child[1][0], str):
             sub_head = child[1][0]
             if sub_head in ("typepermissive", "typealias", "typealiasactual", "allow", "allowx", "block", "optional", "in"):
-                _walk_cil_node(child, rel, is_stock_system_common, violations)
+                _walk_cil_node(child, rel, is_stock_system_common, violations, r7_state=r7_state)
 
 
 def _check_selinux_cils(root: Path, violations: list[GateViolation], stats: dict[str, int]) -> None:
     cil_files = [p for p in sorted(root.rglob("*.cil")) if p.is_file()]
     stats["cil_files_scanned"] = len(cil_files)
 
+    r7_state: dict[str, Any] = {
+        "userauth_declared": False,
+        "dir_perms": set(),
+        "file_perms": set(),
+    }
     for cf in cil_files:
         rel = cf.relative_to(root).as_posix()
         is_stock_system_common = _is_genuine_stock_system_common(rel)
         txt = cf.read_text(encoding="utf-8", errors="replace")
         for top_node in _parse_cil_sexprs(txt):
-            _walk_cil_node(top_node, rel, is_stock_system_common, violations)
+            _walk_cil_node(top_node, rel, is_stock_system_common, violations, r7_state=r7_state)
+
+    if r7_state["userauth_declared"]:
+        miss_dir = sorted(R7_USERAUTH_REQUIRED_DIR_PERMS - r7_state["dir_perms"])
+        miss_file = sorted(R7_USERAUTH_REQUIRED_FILE_PERMS - r7_state["file_perms"])
+        if miss_dir or miss_file:
+            violations.append(GateViolation(
+                "R7_CIL_USERAUTH_CHIPSET_INIT_MISSING",
+                "selinux_userauth",
+                "selinux/cil",
+                f"chipset_init -> dijun_userauth_data_file missing CIL perm(s): dir={miss_dir} file={miss_file}",
+            ))
 
     # Check system.cil.sha256 vs prebuild_sepolicy.system.cil.sha256 parity when both exist
     sys_sha_files = {p.name: p.read_text(encoding="utf-8", errors="replace").strip() for p in root.rglob("*.cil.sha256") if p.is_file()}
@@ -906,6 +1023,20 @@ def _check_binary_policies(
                     "selinux_hygiene",
                     rel,
                     f"Init cfg service secon domain {toks[1]!r} does not exist in compiled policy (refs={refs[:5]})",
+                ))
+            elif toks[0] == "USERAUTH_MISSING" and len(toks) >= 3:
+                violations.append(GateViolation(
+                    "R7_BINPOL_USERAUTH_CHIPSET_INIT_MISSING",
+                    "selinux_userauth",
+                    rel,
+                    f"Compiled policy missing required chipset_init -> dijun_userauth_data_file:{toks[1]}({toks[2]})",
+                ))
+            elif toks[0] == "USERAUTH_OVERPRIV" and len(toks) >= 3:
+                violations.append(GateViolation(
+                    "R7_BINPOL_USERAUTH_CHIPSET_INIT_OVERPRIV",
+                    "selinux_userauth",
+                    rel,
+                    f"Compiled policy grants over-privileged chipset_init -> dijun_userauth_data_file:{toks[1]}({toks[2]})",
                 ))
 
 
@@ -1022,6 +1153,699 @@ def _check_nested_erofs(
     return nested_reports
 
 
+def _strip_sh_comment_outside_quotes(line: str) -> str:
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            out.append(ch)
+            out.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#" and not in_sq and not in_dq:
+            if i == 0 or line[i - 1] in (" ", "\t", ";", "&", "|", "(", ")"):
+                break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_sh_segments_outside_quotes(code: str) -> list[str]:
+    """Split a shell line into simple command segments while respecting single/double quotes and $(...)."""
+    segs: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(code[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and ch == "$" and i + 1 < n and code[i + 1] == "(":
+            if i + 2 < n and code[i + 2] == "(":
+                buf.append("$((")
+                i += 3
+                continue
+            segs.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if not in_sq and ch == "`":
+            segs.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if code[i : i + 2] in ("&&", "||", ";;"):
+                segs.append("".join(buf))
+                buf = []
+                i += 2
+                continue
+            if ch in (";", "|", "(", ")", "{", "}"):
+                segs.append("".join(buf))
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        segs.append("".join(buf))
+    return segs
+
+
+def _join_sh_continuations(raw_lines: list[str]) -> list[tuple[int, str]]:
+    """Merge physical backslash-newline continuations outside heredocs while preserving start line numbers."""
+    merged: list[tuple[int, str]] = []
+    in_heredoc: str | None = None
+    idx = 0
+    n = len(raw_lines)
+    while idx < n:
+        ln = raw_lines[idx]
+        start_no = idx + 1
+        if in_heredoc is not None:
+            merged.append((start_no, ln))
+            if ln.strip() == in_heredoc:
+                in_heredoc = None
+            idx += 1
+            continue
+        buf = ln
+        while True:
+            # Count trailing backslashes; odd count means physical line continuation
+            bs = 0
+            k = len(buf) - 1
+            while k >= 0 and buf[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 1 and idx + 1 < n:
+                idx += 1
+                buf = buf[:-1] + raw_lines[idx]
+            else:
+                break
+        merged.append((start_no, buf))
+        code_no_cmt = _strip_sh_comment_outside_quotes(buf).strip()
+        m_hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", code_no_cmt)
+        if m_hd:
+            in_heredoc = m_hd.group(1)
+        idx += 1
+    return merged
+
+
+def _tokenize_sh_segment(seg: str) -> list[str]:
+    """Quote- and escape-aware shell word tokenizer (keeps VAR='a b' intact as one token)."""
+    toks: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(seg[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch in (" ", "\t"):
+            if buf:
+                toks.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        toks.append("".join(buf))
+    return toks
+
+
+def _unquote_sh_word(tok: str) -> str:
+    """Remove matching outer/inline shell quotes and unquote escaped chars outside single quotes."""
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    i, n = 0, len(tok)
+    while i < n:
+        ch = tok[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            out.append(tok[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_case_arm_prefix_safe(code: str) -> str:
+    """Strip 'pat1|pat2)' ONLY when ')' is outside quotes and preceded solely by a valid case pattern."""
+    in_sq = False
+    in_dq = False
+    saw_space_outside_pipe = False
+    last_nonspace = ""
+    i, n = 0, len(code)
+    if i < n and code[i] == "(":
+        i += 1
+    while i < n:
+        ch = code[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            last_nonspace = code[i + 1]
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_sq
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == ")":
+                if saw_space_outside_pipe:
+                    return code
+                return code[i + 1 :].strip()
+            if ch in (";", "&", "{", "}", "("):
+                return code
+            if ch in (" ", "\t"):
+                j = i + 1
+                while j < n and code[j] in (" ", "\t"):
+                    j += 1
+                next_ch = code[j] if j < n else ""
+                if last_nonspace != "|" and next_ch not in ("|", ")"):
+                    saw_space_outside_pipe = True
+                i = j
+                continue
+            last_nonspace = ch
+        i += 1
+    return code
+
+
+def _extract_cmd_alias_value(rhs: str) -> str | None:
+    """Extract literal or ${X:-val} / ${X:=val} command target from a variable assignment RHS."""
+    u = _unquote_sh_word(rhs.strip())
+    m_def = re.match(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=](.+)\}$", u)
+    if m_def:
+        u = _unquote_sh_word(m_def.group(1).strip())
+    if re.match(r"^(?:/[A-Za-z0-9_.-]+)*[A-Za-z0-9_.-]+$", u):
+        return u
+    return None
+
+
+def _is_forbidden_or_symlink_cmd(val: str) -> bool:
+    bn = os.path.basename(val)
+    return (
+        bn in GATE_L_FORBIDDEN_RESTORECON
+        or bn in GATE_L_FORBIDDEN_INSMOD
+        or (bn in GATE_L_TOYBOX_SYMLINK_APPLETS and val != "/system/bin/toybox")
+    )
+
+
+def _scan_single_chipset_init_script(
+    script_path: Path,
+    rel: str,
+    violations: list[GateViolation],
+) -> None:
+    txt = script_path.read_text(encoding="utf-8", errors="replace")
+    raw_lines = txt.splitlines()
+    logical_lines = _join_sh_continuations(raw_lines)
+
+    # 1. Identify variables that default to /system/bin/toybox AND variables aliasing forbidden/symlink cmds
+    toybox_vars: set[str] = set()
+    cmd_alias_vars: dict[str, str] = {}
+    for _ln_no, ln in logical_lines:
+        s = _strip_sh_comment_outside_quotes(ln).strip()
+        m_var = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=.*/system/bin/toybox\b", s)
+        if m_var:
+            toybox_vars.add(m_var.group(1))
+            continue
+        for seg in _split_sh_segments_outside_quotes(s):
+            toks = _tokenize_sh_segment(seg.strip())
+            if not toks:
+                continue
+            m_asgn = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", toks[0])
+            if m_asgn:
+                cand = _extract_cmd_alias_value(m_asgn.group(2))
+                if cand and _is_forbidden_or_symlink_cmd(cand):
+                    cmd_alias_vars[m_asgn.group(1)] = cand
+
+    # 2. Identify validated toybox dispatch wrappers ONLY:
+    #    - Generic dispatcher (e.g. _tb): routes "$@" via /system/bin/toybox (zero bare applets needed)
+    #    - Paired single-applet host-fallback wrapper (e.g. run_printf): allows ONLY the exact paired
+    #      applet `<cmd> "$@"` when the same function dispatches `"$TB" <cmd> "$@"` on device.
+    valid_tb_wrappers: set[str] = set()
+    paired_wrapper_line_calls: dict[int, set[tuple[str, tuple[str, ...]]]] = {}
+    idx = 0
+    while idx < len(logical_lines):
+        start_ln, raw_l = logical_lines[idx]
+        s = _strip_sh_comment_outside_quotes(raw_l).strip()
+        m_fn = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{(.*)$", s)
+        if m_fn:
+            fn_name = m_fn.group(1)
+            depth = s.count("{") - s.count("}")
+            body_lines: list[tuple[int, str]] = [(start_ln, s)]
+            end_idx = idx
+            while depth > 0 and end_idx + 1 < len(logical_lines):
+                end_idx += 1
+                ln_no, nl = logical_lines[end_idx]
+                ns = _strip_sh_comment_outside_quotes(nl)
+                depth += ns.count("{") - ns.count("}")
+                body_lines.append((ln_no, ns))
+            body = "\n".join(b for _, b in body_lines)
+            tb_pat_refs = [r"/system/bin/toybox"] + [
+                rf'["\']?\$\{{?{re.escape(v)}\}}?["\']?' for v in sorted(toybox_vars)
+            ]
+            tb_ref_re = "(?:" + "|".join(tb_pat_refs) + ")"
+            is_generic_dispatcher = bool(re.search(rf"{tb_ref_re}\s+[\"']?\$@[\"']?", body))
+            paired_calls: set[tuple[str, tuple[str, ...]]] = set()
+            for _, bl in body_lines:
+                for bseg in _split_sh_segments_outside_quotes(bl):
+                    btoks = _tokenize_sh_segment(bseg.strip())
+                    bi = 0
+                    while bi < len(btoks) and _unquote_sh_word(btoks[bi]) in ("if", "elif", "then", "else", "do", "!"):
+                        bi += 1
+                    if bi + 1 >= len(btoks):
+                        continue
+                    bhead = btoks[bi]
+                    bhead_u = _unquote_sh_word(bhead)
+                    if bhead_u == "/system/bin/toybox" or any(
+                        bhead in (f"${v}", f'"${v}"', f"${{{v}}}", f'"${{{v}}}"') for v in toybox_vars
+                    ):
+                        bapp = _unquote_sh_word(btoks[bi + 1])
+                        if bapp in GATE_L_TOYBOX_SYMLINK_APPLETS:
+                            paired_calls.add((bapp, tuple(btoks[bi + 2 :])))
+            if (end_idx - idx + 1) <= 22 and (is_generic_dispatcher or paired_calls):
+                valid_tb_wrappers.add(fn_name)
+                if paired_calls and re.search(r'(?:=\s*["\']?host["\']?|!\s*-x\b)', body):
+                    for ln_no, _ in body_lines:
+                        paired_wrapper_line_calls.setdefault(ln_no, set()).update(paired_calls)
+            idx = end_idx + 1
+        else:
+            idx += 1
+
+    # 3. Walk logical lines (skipping comments and heredoc bodies)
+    in_heredoc: str | None = None
+    in_case_depth = 0
+    seen_hits: set[tuple[str, int, str]] = set()
+
+    def _add_hit(rule_id: str, lineno: int, detail: str) -> None:
+        key = (rule_id, lineno, detail)
+        if key not in seen_hits:
+            seen_hits.add(key)
+            violations.append(GateViolation(rule_id, "chipset_init_gate_l", f"{rel}:{lineno}", detail))
+
+    def _scan_snippet(snippet: str, lineno: int, orig_code: str, depth: int = 0) -> None:
+        if depth > 3:
+            return
+        for seg in _split_sh_segments_outside_quotes(snippet):
+            seg = seg.strip()
+            if not seg:
+                continue
+            toks = _tokenize_sh_segment(seg)
+            i = 0
+            while i < len(toks):
+                t = toks[i]
+                t_unq = _unquote_sh_word(t)
+                if (
+                    re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t)
+                    or re.match(r"^\d*[<>]", t)
+                    or t_unq in ("if", "elif", "then", "else", "do", "while", "until", "!", "exec", "time")
+                ):
+                    i += 1
+                    continue
+                break
+            if i >= len(toks):
+                continue
+            raw_cmd_tok = toks[i]
+            cmd = _unquote_sh_word(raw_cmd_tok)
+            rest = toks[i + 1 :]
+
+            # Resolve variable indirections: "$RESTORECON_BIN" or "${X:-restorecon}"
+            m_var_ref = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$", cmd)
+            if m_var_ref and m_var_ref.group(1) in cmd_alias_vars:
+                cmd = cmd_alias_vars[m_var_ref.group(1)]
+            else:
+                def_cand = _extract_cmd_alias_value(cmd)
+                if def_cand and def_cand != cmd:
+                    cmd = def_cand
+
+            # Recursive payload audit for eval / sh -c
+            if cmd == "eval" and rest:
+                payload = " ".join(_unquote_sh_word(r) for r in rest)
+                _scan_snippet(payload, lineno, orig_code, depth + 1)
+                continue
+            if os.path.basename(cmd) in ("sh", "mksh", "ash", "dash", "bash") and rest:
+                for ri, rtok in enumerate(rest):
+                    if _unquote_sh_word(rtok) == "-c" and ri + 1 < len(rest):
+                        payload = _unquote_sh_word(rest[ri + 1])
+                        _scan_snippet(payload, lineno, orig_code, depth + 1)
+                        break
+                continue
+
+            # Check toybox direct invocation or validated wrapper invocation
+            is_tb_dispatch = (
+                cmd == "/system/bin/toybox"
+                or cmd in valid_tb_wrappers
+                or any(
+                    raw_cmd_tok in (f"${v}", f'"${v}"', f"${{{v}}}", f'"${{{v}}}"')
+                    for v in toybox_vars
+                )
+            )
+            if is_tb_dispatch:
+                if rest:
+                    sub = _unquote_sh_word(rest[0])
+                    if sub in GATE_L_FORBIDDEN_RESTORECON:
+                        _add_hit("R6_CHIPSET_INIT_BARE_RESTORECON", lineno, f"Forbidden restorecon inside chipset_init script: {orig_code[:120]}")
+                    elif sub in GATE_L_FORBIDDEN_INSMOD:
+                        _add_hit("R6_CHIPSET_INIT_BARE_INSMOD", lineno, f"Forbidden insmod/modprobe inside chipset_init script: {orig_code[:120]}")
+                    elif sub == "xargs":
+                        xi = 1
+                        while xi < len(rest):
+                            xt = _unquote_sh_word(rest[xi])
+                            if xt in ("-n", "-P", "-I", "-L", "-s", "-d", "-E"):
+                                xi += 2
+                                continue
+                            if xt.startswith("-"):
+                                xi += 1
+                                continue
+                            _scan_snippet(" ".join(rest[xi:]), lineno, orig_code, depth + 1)
+                            break
+                continue
+
+            if cmd == "command":
+                if rest and _unquote_sh_word(rest[0]) in ("-v", "-V"):
+                    continue
+                if rest:
+                    sub = _unquote_sh_word(rest[0])
+                    if sub in GATE_L_FORBIDDEN_RESTORECON:
+                        _add_hit("R6_CHIPSET_INIT_BARE_RESTORECON", lineno, f"Forbidden command restorecon: {orig_code[:120]}")
+                    elif sub in GATE_L_FORBIDDEN_INSMOD:
+                        _add_hit("R6_CHIPSET_INIT_BARE_INSMOD", lineno, f"Forbidden command {sub}: {orig_code[:120]}")
+                    elif sub in GATE_L_TOYBOX_SYMLINK_APPLETS:
+                        _add_hit("R6_CHIPSET_INIT_BARE_SYMLINK_CMD", lineno, f"Bare 'command {sub}' bypasses /system/bin/toybox: {orig_code[:120]}")
+                continue
+
+            # Absolute path command checks
+            if cmd.startswith("/"):
+                bn = os.path.basename(cmd)
+                if bn in GATE_L_FORBIDDEN_RESTORECON:
+                    _add_hit("R6_CHIPSET_INIT_BARE_RESTORECON", lineno, f"Forbidden {cmd} in chipset_init script: {orig_code[:120]}")
+                elif bn in GATE_L_FORBIDDEN_INSMOD:
+                    _add_hit("R6_CHIPSET_INIT_BARE_INSMOD", lineno, f"Forbidden {cmd} in chipset_init script: {orig_code[:120]}")
+                elif bn in GATE_L_TOYBOX_SYMLINK_APPLETS and cmd != "/system/bin/toybox":
+                    _add_hit("R6_CHIPSET_INIT_BARE_SYMLINK_CMD", lineno, f"Absolute symlink applet {cmd} bypasses /system/bin/toybox: {orig_code[:120]}")
+                continue
+
+            if cmd in GATE_L_FORBIDDEN_RESTORECON:
+                _add_hit("R6_CHIPSET_INIT_BARE_RESTORECON", lineno, f"Forbidden bare restorecon in chipset_init script: {orig_code[:120]}")
+            elif cmd in GATE_L_FORBIDDEN_INSMOD:
+                _add_hit("R6_CHIPSET_INIT_BARE_INSMOD", lineno, f"Forbidden bare {cmd} in chipset_init script: {orig_code[:120]}")
+            elif cmd in GATE_L_TOYBOX_SYMLINK_APPLETS:
+                # Allow ONLY exact paired `<cmd> <args>` fallback matching `"$TB" <cmd> <args>` in a verified host-fallback wrapper
+                if (cmd, tuple(rest)) in paired_wrapper_line_calls.get(lineno, ()):
+                    continue
+                _add_hit("R6_CHIPSET_INIT_BARE_SYMLINK_CMD", lineno, f"Bare symlink applet '{cmd}' in chipset_init script (must route via /system/bin/toybox): {orig_code[:120]}")
+
+    for lineno, raw in logical_lines:
+        if in_heredoc is not None:
+            if raw.strip() == in_heredoc:
+                in_heredoc = None
+            continue
+        code = _strip_sh_comment_outside_quotes(raw).strip()
+        if not code:
+            continue
+        m_hd = re.search(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", code)
+        if m_hd:
+            in_heredoc = m_hd.group(1)
+
+        if re.match(r"^case\b", code):
+            in_case_depth += 1
+        if re.match(r"^esac\b", code):
+            in_case_depth = max(0, in_case_depth - 1)
+            continue
+
+        scan_code = code
+        if in_case_depth > 0:
+            scan_code = _strip_case_arm_prefix_safe(scan_code)
+            if not scan_code:
+                continue
+
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{?\s*$", scan_code):
+            continue
+
+        _scan_snippet(scan_code, lineno, code, depth=0)
+
+
+def _resolve_device_script_path(root: Path, dev_path: str) -> Path | None:
+    if dev_path.startswith("/vendor/"):
+        rel = dev_path[len("/vendor/"):]
+        for pref in ("vendor_b", "vendor_a", "vendor"):
+            cand = root / pref / rel
+            if cand.is_file():
+                return cand
+    elif dev_path.startswith("/system/"):
+        rel = dev_path[len("/system/"):]
+        for pref in ("system_b/system", "system_a/system", "system"):
+            cand = root / pref / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _check_chipset_init_scripts_gate_l(
+    root: Path,
+    violations: list[GateViolation],
+    stats: dict[str, int],
+) -> None:
+    """R6: Audit all chipset_init shell scripts (direct .cfg + transitive callees) and consumerir_host.cfg insmod."""
+    discovered_dev_paths: set[str] = set()
+    cfg_files = sorted(root.rglob("*.cfg"))
+
+    for cfg in cfg_files:
+        if not cfg.is_file():
+            continue
+        rel = cfg.relative_to(root).as_posix()
+        txt = cfg.read_text(encoding="utf-8", errors="replace")
+        data = _parse_json_lenient(txt)
+        if data is None:
+            continue
+
+        # M4-P0-2: consumerir_host.cfg must never invoke insmod under chipset_init
+        if cfg.name == "consumerir_host.cfg":
+            for job in data.get("jobs", []) or []:
+                if not isinstance(job, dict):
+                    continue
+                for cmd in job.get("cmds", []) or []:
+                    if isinstance(cmd, str) and re.match(r"^\s*insmod\b", cmd):
+                        violations.append(GateViolation(
+                            "R6_CONSUMERIR_CFG_REDUNDANT_INSMOD",
+                            "chipset_init_gate_l",
+                            rel,
+                            f"Redundant insmod in consumerir_host.cfg triggers chipset_init module_load AVC: {cmd!r}",
+                        ))
+
+        is_vendor_cfg = ("vendor" in rel.lower())
+        for svc in data.get("services", []) or []:
+            if not isinstance(svc, dict):
+                continue
+            secon = str(svc.get("secon", "")).strip()
+            is_chipset_init = (secon == "u:r:chipset_init:s0") or (secon == "" and is_vendor_cfg)
+            if not is_chipset_init:
+                continue
+            path_list = [str(x) for x in (svc.get("path", []) or [])]
+            for arg in path_list:
+                if arg.endswith(".sh") and (arg.startswith("/vendor/") or arg.startswith("/system/")):
+                    discovered_dev_paths.add(arg)
+
+    # Transitive closure: scripts invoked from already-discovered chipset_init scripts
+    queue = sorted(discovered_dev_paths)
+    visited: set[str] = set()
+    scanned = 0
+    while queue:
+        dp = queue.pop(0)
+        if dp in visited:
+            continue
+        visited.add(dp)
+        sp = _resolve_device_script_path(root, dp)
+        if sp is None or sp.stat().st_size == 0:
+            continue
+        scanned += 1
+        rel = sp.relative_to(root).as_posix()
+        _scan_single_chipset_init_script(sp, rel, violations)
+        txt = sp.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r"/(?:vendor|system)/bin/[A-Za-z0-9_.-]+\.sh\b", txt):
+            callee = m.group(0)
+            if callee not in visited:
+                queue.append(callee)
+
+    stats["chipset_init_scripts_scanned"] = scanned
+
+
+def _find_hw_power_refs(obj: Any, path_prefix: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            cur = f"{path_prefix}.{k}" if path_prefix else str(k)
+            if isinstance(k, str) and "hw_power" in k.lower():
+                hits.append(f"key:{cur}")
+            hits.extend(_find_hw_power_refs(v, cur))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            hits.extend(_find_hw_power_refs(item, f"{path_prefix}[{idx}]"))
+    elif isinstance(obj, str):
+        if "hw_power" in obj.lower():
+            hits.append(f"val:{path_prefix}={obj!r}")
+    return hits
+
+
+def _check_battery_config_safety(
+    root: Path,
+    violations: list[GateViolation],
+    stats: dict[str, int],
+) -> None:
+    """R8: Verify active sys_prod/vendor/chip_prod battery_config.json thermal ceiling (<=600) & zero hw_power."""
+    bat_files: list[Path] = []
+    for p in sorted(root.rglob("battery_config.json")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        low = rel.lower()
+        # Audit active override partitions (sys_prod, vendor, chip_prod, cust, preload);
+        # ignore lowest-priority stock system_b/system/etc/battery/battery_config.json fallback.
+        if low.startswith(("system_b/", "system_a/", "system/")):
+            continue
+        bat_files.append(p)
+
+    stats["battery_configs_scanned"] = len(bat_files)
+    for bf in bat_files:
+        rel = bf.relative_to(root).as_posix()
+        txt = bf.read_text(encoding="utf-8", errors="replace")
+        try:
+            doc = json.loads(txt)
+        except Exception as exc:
+            violations.append(GateViolation(
+                "R8_BATTERY_CONFIG_INVALID_JSON",
+                "battery_safety",
+                rel,
+                f"battery_config.json is not valid JSON: {exc}",
+            ))
+            continue
+        if not isinstance(doc, dict):
+            violations.append(GateViolation(
+                "R8_BATTERY_CONFIG_INVALID_JSON",
+                "battery_safety",
+                rel,
+                "battery_config.json root must be a JSON object",
+            ))
+            continue
+
+        temp = doc.get("temperature")
+        if not isinstance(temp, dict):
+            violations.append(GateViolation(
+                "R8_BATTERY_TEMP_HIGH_UNSAFE",
+                "battery_safety",
+                rel,
+                "battery_config.json missing 'temperature' object",
+            ))
+        else:
+            high = temp.get("high")
+            low_t = temp.get("low")
+            if isinstance(high, bool) or not isinstance(high, (int, float)) or high > R8_BATTERY_TEMP_HIGH_MAX:
+                violations.append(GateViolation(
+                    "R8_BATTERY_TEMP_HIGH_UNSAFE",
+                    "battery_safety",
+                    rel,
+                    f"Unsafe thermal shutdown ceiling temperature.high={high!r} (must be <= {R8_BATTERY_TEMP_HIGH_MAX})",
+                ))
+            if isinstance(low_t, bool) or not isinstance(low_t, (int, float)) or low_t < R8_BATTERY_TEMP_LOW_MIN:
+                violations.append(GateViolation(
+                    "R8_BATTERY_TEMP_LOW_UNSAFE",
+                    "battery_safety",
+                    rel,
+                    f"Unsafe low-temp shutdown floor temperature.low={low_t!r} (must be >= {R8_BATTERY_TEMP_LOW_MIN})",
+                ))
+            elif isinstance(high, (int, float)) and not isinstance(high, bool) and low_t >= high:
+                violations.append(GateViolation(
+                    "R8_BATTERY_TEMP_LOW_UNSAFE",
+                    "battery_safety",
+                    rel,
+                    f"Invalid temperature range low={low_t!r} >= high={high!r}",
+                ))
+
+        hw_hits = _find_hw_power_refs(doc)
+        if hw_hits:
+            violations.append(GateViolation(
+                "R8_BATTERY_DEAD_HW_POWER_REF",
+                "battery_safety",
+                rel,
+                f"Dead Huawei hw_power reference(s) present: {hw_hits[:6]}",
+            ))
+
+        uevent = doc.get("uevent")
+        if not isinstance(uevent, dict) or "SUBSYSTEM=power_supply" not in uevent:
+            violations.append(GateViolation(
+                "R8_BATTERY_MISSING_POWER_SUPPLY_UEVENT",
+                "battery_safety",
+                rel,
+                "battery_config.json uevent missing SUBSYSTEM=power_supply",
+            ))
+
+        charger = doc.get("charger")
+        ctype_path = (
+            charger.get("type", {}).get("path")
+            if isinstance(charger, dict) and isinstance(charger.get("type"), dict)
+            else None
+        )
+        if ctype_path != R8_BATTERY_CHARGER_TYPE_PATH:
+            violations.append(GateViolation(
+                "R8_BATTERY_CHARGER_TYPE_UNSAFE",
+                "battery_safety",
+                rel,
+                f"battery_config.json charger.type.path={ctype_path!r} (expected {R8_BATTERY_CHARGER_TYPE_PATH!r})",
+            ))
+
+
 def scan_staging_tree(
     staging_root: Path,
     *,
@@ -1029,7 +1853,7 @@ def scan_staging_tree(
     dump_erofs: Path = DEFAULT_DUMP,
     fsck_erofs: Path = DEFAULT_FSCK,
 ) -> dict[str, Any]:
-    """Scan an unpacked staging directory (containing system_b/ and vendor_b/) against all #12.3 gates."""
+    """Scan an unpacked staging directory (containing system_b/ and vendor_b/) against all #12.3 + M4 Q0-A gates."""
     t0 = time.time()
     violations: list[GateViolation] = []
     stats: dict[str, int] = {}
@@ -1057,13 +1881,15 @@ def scan_staging_tree(
         dump_erofs=dump_erofs,
         fsck_erofs=fsck_erofs,
     )
+    _check_chipset_init_scripts_gate_l(staging_root, violations, stats)
+    _check_battery_config_safety(staging_root, violations, stats)
 
     by_rule: dict[str, int] = {}
     for v in violations:
         by_rule[v.rule_id] = by_rule.get(v.rule_id, 0) + 1
 
     return {
-        "schema_version": "mod12p3-retail-seal-gate-v2",
+        "schema_version": "mod12p3-retail-seal-gate-v3",
         "target": str(staging_root),
         "gate_pass": (len(violations) == 0),
         "violation_count": len(violations),
@@ -1092,6 +1918,7 @@ def extract_images_for_scan(
     scratch: Path,
     *,
     fsck_erofs: Path = DEFAULT_FSCK,
+    dump_erofs: Path = DEFAULT_DUMP,
 ) -> Path:
     """Read-only targeted extraction from system_b, vendor_b, and optional sys_prod_b/chip_prod_b into scratch."""
     sb = images_dir / "system_b.img"
@@ -1116,29 +1943,30 @@ def extract_images_for_scan(
     for img, inner_p, dst in required_extractions:
         _try_extract_erofs_path(fsck_erofs, img, inner_p, dst, required=True)
 
-    # Top-level init entrypoints that can import /vendor/etc/init/*.cfg!
+    # Top-level init entrypoints that can import /vendor/etc/init/*.cfg + battery safety configs (R8)!
     optional_extractions = [
         (vb, "/etc/init.O1_asic.cfg", stage / "vendor_b/etc/init.O1_asic.cfg"),
         (vb, "/etc/init.O1_asic.usb.cfg", stage / "vendor_b/etc/init.O1_asic.usb.cfg"),
+        (vb, "/etc/battery", stage / "vendor_b/etc/battery"),
         (sb, "/system/etc/init.cfg", stage / "system_b/system/etc/init.cfg"),
     ]
     # Also scan optional sibling partitions if present in images_dir
     for extra_name in ("sys_prod_b", "chip_prod_b", "cust_b", "preload_b"):
         eimg = images_dir / f"{extra_name}.img"
         if eimg.is_file():
-            for ep in ("/etc/init", "/etc/param", "/etc/selinux"):
+            for ep in ("/etc/init", "/etc/param", "/etc/selinux", "/etc/battery"):
                 optional_extractions.append((eimg, ep, stage / extra_name / ep.lstrip("/")))
 
     for img, inner_p, dst in optional_extractions:
         _try_extract_erofs_path(fsck_erofs, img, inner_p, dst, required=False)
 
-    # Materialize zero-byte marker files for /vendor/bin & /system/bin listing (both regular files AND symlinks!)
+    # Materialize /vendor/bin & /system/bin listings; extract real contents of regular *.sh scripts for R6 Gate L!
     for img, dir_p, dst_dir in [
         (vb, "/bin", stage / "vendor_b/bin"),
         (sb, "/system/bin", stage / "system_b/system/bin"),
     ]:
         dst_dir.mkdir(parents=True, exist_ok=True)
-        out = subprocess.check_output([str(DEFAULT_DUMP), "--ls", f"--path={dir_p}", str(img)], text=True)
+        out = subprocess.check_output([str(dump_erofs), "--ls", f"--path={dir_p}", str(img)], text=True)
         in_t = False
         for ln in out.splitlines():
             if ln.strip().startswith("NID ") and "FILENAME" in ln:
@@ -1146,9 +1974,18 @@ def extract_images_for_scan(
                 continue
             if not in_t or not ln.strip():
                 continue
-            m = re.match(r"^\s*\d+\s+(?:1|7)\s+(.+)$", ln)
-            if m and m.group(1) not in (".", ".."):
-                (dst_dir / m.group(1)).write_bytes(b"")
+            m = re.match(r"^\s*\d+\s+(1|7)\s+(.+)$", ln)
+            if m and m.group(2) not in (".", ".."):
+                ftype, fname = m.group(1), m.group(2)
+                dst_f = dst_dir / fname
+                if ftype == "1" and fname.endswith(".sh") and dir_p == "/bin":
+                    cat_r = subprocess.run(
+                        [str(dump_erofs), "--cat", f"--path={dir_p}/{fname}", str(img)],
+                        capture_output=True,
+                    )
+                    dst_f.write_bytes(cat_r.stdout if cat_r.returncode == 0 else b"")
+                else:
+                    dst_f.write_bytes(b"")
     return stage
 
 

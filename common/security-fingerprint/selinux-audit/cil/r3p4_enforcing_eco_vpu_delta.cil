@@ -1,0 +1,56 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; MAINLINE-FINAL-R3.4 Joint Day-0 Enforcing=1 + AnCo Plan B DAC/VPU + Power Bypass CIL Delta
+;;
+;; Strict invariants:
+;;   - new_domains == 0 (zero type / typeattributeset statements; 23 pure (allow ...) rules)
+;;   - ZERO pre-ALLOW redundancy on R3.3 Retail & Dev baselines (78/78 pre-DENY -> 78/78 ALLOW)
+;;   - ZERO neverallow / neverallowx block regression (Retail 379/27 +0/+0, Dev 653/36 +0/+0)
+;;   - R3.4 Core 14 rules achieve exact_same_blocks==true and verbose delta_hits==0 on Retail & Dev
+;;   - Preserves ALL MUST_DENY redlines: dac_override (including dijun_sidecar_cam),
+;;     cgroup/cgroup2 create/setattr, dev_rpmb_file, normal_hap -> dev_tee_file,
+;;     normal_hap -> dijun_m4_param:parameter_service {set}, sh -> persist_param {set},
+;;     noatsecure (wifi_host fixed natively in libwifi_hal_hw.z.so, zero LD_PRELOAD),
+;;     unlabeled, dev_block_file write/ioctl, mnt_vendor_persist.
+
+;; ============================================================================
+;; [R3.4-E4] dijun_pd_jeita_guard 80% bypass & extcon/asound read-only closure
+;; ============================================================================
+(allow dijun_pd_jeita_guard sysfs_extcon_40 (dir (getattr open read search)))
+(allow dijun_pd_jeita_guard sysfs_extcon_40 (file (getattr open read)))
+(allow dijun_pd_jeita_guard sysfs_extcon_40 (lnk_file (getattr read)))
+(allow dijun_pd_jeita_guard proc_asound_file_40 (dir (getattr open read search)))
+(allow dijun_pd_jeita_guard proc_asound_file_40 (file (getattr open read)))
+(allow dijun_pd_jeita_guard dijun_m4_param (file (getattr map open read)))
+
+;; ============================================================================
+;; [R3.4-E4] dijun_usb_udc_guard /data/service/el1/public/usb/mode atomic write
+;; ============================================================================
+(allow dijun_usb_udc_guard data_service_el1_file_40 (dir (add_name remove_name write)))
+(allow dijun_usb_udc_guard data_service_el1_file_40 (file (create rename unlink write)))
+
+;; ============================================================================
+;; [R3.4-A1/E4] Least-privilege dijun_m4_param MAC unlock for:
+;;   - persist.dijun.anco_native.enable
+;;   - persist.dijun.unattended_mode
+;; Keeps normal_hap -> dijun_m4_param:parameter_service {set} strictly DENY
+;; and leaves global persist_param locked down for sh.
+;; ============================================================================
+(allow sh_40 dijun_m4_param (parameter_service (set)))
+(allow sh_40 dijun_m4_param (file (getattr map open read)))
+(allow hdcd_40 dijun_m4_param (parameter_service (set)))
+(allow system_basic_hap_40 dijun_m4_param (parameter_service (set)))
+(allow chipset_init_40 dijun_m4_param (parameter_service (set)))
+(allow dijun_anco_container dijun_m4_param (file (getattr map open read)))
+
+;; ============================================================================
+;; [#410 WO-P1-02] XRING O1 VPU Codec2 in AnCo Plan B Track A (9 rules, 39 AVs)
+;; ============================================================================
+(allow aoco_mediacodec_40 dev_dijun_vpu (chr_file (getattr ioctl map open read write)))
+(allow aoco_mediacodec_40 dev_dma_heap_file_40 (dir (getattr open read search)))
+(allow aoco_mediacodec_40 dev_dma_heap_file_40 (chr_file (getattr ioctl map open read write)))
+(allow aoco_mediacodec_40 dev_xr_dmabuf (chr_file (getattr ioctl map open read write)))
+(allow aoco_mediacodec_40 dev_ashmem_file_40 (chr_file (getattr ioctl map open read write)))
+(allow aoco_mediacodec_40 dijun_sidecar_binder_dev (dir (getattr search)))
+(allow aoco_mediacodec_40 dijun_sidecar_binder_dev (chr_file (getattr ioctl map open read write)))
+(allow dijun_anco_container dev_dijun_vpu (chr_file (getattr)))
+(allow ohos_lxc_40 dev_dijun_vpu (chr_file (getattr mounton)))

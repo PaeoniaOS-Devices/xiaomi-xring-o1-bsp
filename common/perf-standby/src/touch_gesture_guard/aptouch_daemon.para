@@ -1,0 +1,37 @@
+# Alpha R4-A5 (R4-13 P2): Incremental vendor:/etc/param/aptouch_daemon.para for .130 SP10
+# Preserves all 31 original .130 SP10 parameters verbatim (incl. all 14+ non-empty entries),
+# enables adaptive holding feature bit ("1;-1;-1") while keeping Synaptics S3910P 0xc0 raw
+# frame capture STRICTLY DISABLED (odm.thp.debug.raw=false, odm.thp.service_enable=0).
+# Target path: vendor:/etc/param/aptouch_daemon.para
+
+persist.odm.thp.logtofile_onboot=false
+persist.odm.thp.remotelog=false
+persist.odm.thp.debug.aft_diff=""
+persist.odm.thp.thplog_extended=false
+persist.odm.thp.feature="1;-1;-1"
+odm.thp.debug.raw=false
+odm.thp.thplog_enabled="none"
+odm.thp.service_enable=0
+odm.thp.thp_extra_enable="0"
+odm.thp.dae_alive=false
+odm.thp.dae_reboot_times=1
+odm.thp.binder=false
+odm.thp.tui_init_done=false
+odm.thp.is_updating_fw=false
+odm.thp.loglevel=3
+odm.thp.dae_bootflag=false
+odm.thp.rotate=1
+odm.thp.trigger_input=0
+odm.thp.screen_status=""
+odm.thp.ver_algo=""
+odm.thp.ver_asa=""
+odm.thp.ver_dae=""
+odm.thp.ver_hal=""
+odm.thp.ver_aft_algo=""
+odm.thp.ver_thplog=""
+odm.thp.ver_api=""
+odm.thp.ver_firmware=""
+odm.thp.debug.afelog=false
+odm.thp.camera_calib=false
+odm.thp.os.flag=false
+odm.thp.project_id_list=""

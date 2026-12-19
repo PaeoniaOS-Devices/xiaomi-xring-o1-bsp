@@ -1,0 +1,23 @@
+; SPDX-License-Identifier: Apache-2.0
+;; FIX-R8-R8-LANE-C-GFX-DISPLAY-GPU-20261217
+;; Minimal SELinux CIL delta for R8-r8 Lane C (keeps Enforcing=1, selinux_phase=2,
+;; REQUIRE_HW_TEE=1, SOFTWARE_FALLBACK=0 intact; zero broad data_file grants).
+;;
+;; 1. normal_hap -> isolated_gpu:dir { search }
+;;    Observed 2x in R8-r7 21_hilog_kmsg.txt (browser pid=2750 -> 2997,
+;;    maps.app pid=22830 -> 23252) inspecting isolated_gpu /proc/<pid> (same MLS categories).
+(allow normal_hap_40 isolated_gpu_40 (dir (search)))
+;;
+;; 2. isolated_render -> init:file { getattr }
+;;    Observed 2x in R8-r7 21_hilog_kmsg.txt (maps.app:render pid=23293 /proc/1/status);
+;;    init:dir search and init:file open/read are already ALLOW in R8-r7 policy.31.
+(allow isolated_render_40 init_40 (file (getattr)))
+;;
+;; Note: aod_service -> data_file:dir { write } on /data/vendor/display is NOT granted here
+;; because aod_service already has data_vendor:dir { write search add_name remove_name };
+;; the directory is mislabeled due to missing restorecon /data/vendor/display in
+;; vendor:/etc/init.O1_asic.cfg post-fs-data under u:r:init:s0 (OHOS .130 restorecon
+;; is recursive by default without -r; displayengine.cfg / init.dijun.sidecar.cfg run under
+;; u:r:chipset_init:s0 where relabelfrom is denied; recorded in pending_sys_cfg_requests).
+;; Note: composer_host -> self:netlink_kobject_uevent_socket { create bind read setopt } is
+;; already ALLOW in R8-r7 policy.31; no extra composer_host rule is needed.

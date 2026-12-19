@@ -1,0 +1,21 @@
+{
+  global:
+    __cfi_check;
+    dijun_lhdcv5_proxy_abi_version;
+    dijun_lhdcv5_proxy_default_policy;
+    dijun_lhdcv5_proxy_create;
+    dijun_lhdcv5_proxy_destroy;
+    dijun_lhdcv5_proxy_init;
+    dijun_lhdcv5_proxy_deinit;
+    dijun_lhdcv5_proxy_reset_session;
+    dijun_lhdcv5_proxy_process_host_tx;
+    dijun_lhdcv5_proxy_process_ctrl_rx;
+    dijun_lhdcv5_proxy_set_low_latency;
+    dijun_lhdcv5_proxy_update_abr;
+    dijun_lhdcv5_proxy_build_reconfigure_h4;
+    dijun_lhdcv5_proxy_pack_media_to_acl;
+    dijun_lhdcv5_proxy_reassemble_media_acl;
+    dijun_lhdcv5_proxy_get_stats;
+  local:
+    *;
+};

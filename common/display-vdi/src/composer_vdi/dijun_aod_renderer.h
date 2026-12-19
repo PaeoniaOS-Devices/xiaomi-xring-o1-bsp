@@ -22,15 +22,23 @@
 extern "C" {
 #endif
 
-#define DIJUN_AOD_PANEL_REF_W        1440u
-#define DIJUN_AOD_PANEL_REF_H        3200u
-#define DIJUN_AOD_FP_REF_CX          720
-#define DIJUN_AOD_FP_REF_CY          2502
-#define DIJUN_AOD_FP_REF_RADIUS      92
-#define DIJUN_AOD_MAX_OPR_PPM        8000u /* 0.8% = 8000 ppm (< 1.0% redline) */
-#define DIJUN_AOD_LISSAJOUS_STEPS    16u
-#define DIJUN_AOD_LISSAJOUS_MAX_PX   16
-#define DIJUN_AOD_FP_JITTER_MAX_PX   2
+#define DIJUN_AOD_PANEL_REF_W            1440u
+#define DIJUN_AOD_PANEL_REF_H            3200u
+#define DIJUN_AOD_FP_REF_CX              720
+#define DIJUN_AOD_FP_REF_CY              2502
+#define DIJUN_AOD_FP_REF_RADIUS          92
+#define DIJUN_AOD_FP_CORE_REF_RADIUS     24
+#define DIJUN_AOD_FP_CENTER_Y_THOUSANDTH 782u
+#define DIJUN_AOD_FP_OLED_HBM_SPOT       0u
+#define DIJUN_AOD_FP_ANIM_MAX_FRAMES     32u
+#define DIJUN_AOD_FP_CONF_MAX_BYTES      4096u
+#define DIJUN_AOD_FP_THEMES_DEFAULT_ROOT "/sys_prod/resource/fpthemes"
+#define DIJUN_AOD_FP_THEME_PARAM         "persist.dijun.fp_theme"
+#define DIJUN_AOD_FP_THEME_CONF_PATH     "/data/vendor/dijun/fp_theme.conf"
+#define DIJUN_AOD_MAX_OPR_PPM            8000u /* 0.8% = 8000 ppm (< 1.0% redline) */
+#define DIJUN_AOD_LISSAJOUS_STEPS        16u
+#define DIJUN_AOD_LISSAJOUS_MAX_PX       16
+#define DIJUN_AOD_FP_JITTER_MAX_PX       2
 
 struct dijun_aod_frame_info {
 	uint8_t  hour;          /* 0..23 */
@@ -65,6 +73,86 @@ void dijun_aod_sample_env_info(uint32_t shift_step, struct dijun_aod_frame_info 
 int dijun_aod_render_frame(uint32_t *pixels, uint32_t width, uint32_t height,
 	uint32_t stride_bytes, const struct dijun_aod_frame_info *info,
 	struct dijun_aod_render_stats *out_stats);
+
+/*
+ * Alpha R4-B1 (R4-08B): Self-contained pure-C11 PNG decoder & dynamic frame
+ * cache for HarmonyOS .130 /sys_prod/resource/fpthemes/theme{1..4}/res/black/
+ * (12 frames 001.png..012.png, indexed palette + tRNS alpha; compatible with
+ * 1..32 frames and RGBA/RGB/Gray PNGs). Strict physical center lock y=782
+ * ((720, 2502) on 1440x3200 @ 640 DPI) and oled_hbm_spot == 0.
+ */
+struct dijun_aod_fp_rgba_frame {
+	uint32_t width;
+	uint32_t height;
+	uint8_t *rgba; /* width * height * 4 bytes (R,G,B,A) */
+};
+
+struct dijun_aod_fp_anim_cache {
+	uint8_t  loaded;
+	uint8_t  used_fallback_light;
+	uint8_t  oled_hbm_spot; /* Always 0 (ultrasonic sensor, zero optical white spot) */
+	uint8_t  pad0;
+	uint32_t frame_count;
+	uint32_t decoded_count;
+	char     resolved_theme[40];
+	char     resolved_dir[320];
+	char     frame_paths[DIJUN_AOD_FP_ANIM_MAX_FRAMES][384];
+	struct dijun_aod_fp_rgba_frame frames[DIJUN_AOD_FP_ANIM_MAX_FRAMES];
+};
+
+struct dijun_aod_fp_anim_stats {
+	uint32_t frame_index;
+	uint32_t frame_count;
+	uint32_t src_width;
+	uint32_t src_height;
+	int32_t  center_x;
+	int32_t  center_y;
+	uint32_t oled_hbm_spot; /* Strictly 0 */
+	uint32_t center_pixel;  /* Pixel at (center_x, center_y) */
+	uint64_t blended_pixels;
+	uint64_t lit_pixels;
+};
+
+int dijun_aod_decode_png_rgba(const uint8_t *png_bytes, size_t png_len,
+	uint32_t *out_w, uint32_t *out_h, uint8_t **out_rgba);
+
+void dijun_aod_fp_anim_init(struct dijun_aod_fp_anim_cache *cache);
+void dijun_aod_fp_anim_release(struct dijun_aod_fp_anim_cache *cache);
+
+int dijun_aod_fp_anim_load(struct dijun_aod_fp_anim_cache *cache,
+	const char *fpthemes_root, const char *theme_override);
+
+int dijun_aod_fp_anim_get_frame(struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, const struct dijun_aod_fp_rgba_frame **out_frame);
+
+void dijun_aod_fp_center_px(uint32_t fb_width, uint32_t fb_height,
+	int32_t *out_cx, int32_t *out_cy);
+
+int32_t dijun_aod_fp_core_radius_px(uint32_t fb_width, uint32_t fb_height);
+
+uint64_t dijun_aod_clear_fp_core_disc(uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int32_t cx, int32_t cy, int32_t radius_px);
+
+int dijun_aod_verify_fp_core_disc_black(const uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int32_t cx, int32_t cy, int32_t radius_px);
+
+int dijun_aod_fp_anim_composite_xrgb8888(struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int clear_black_first,
+	struct dijun_aod_fp_anim_stats *out_stats);
+
+int dijun_aod_fp_anim_composite_dirty_xrgb8888(struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, int has_prev_dirty,
+	int32_t prev_x0, int32_t prev_y0, int32_t prev_x1, int32_t prev_y1,
+	int32_t *out_x0, int32_t *out_y0, int32_t *out_x1, int32_t *out_y1,
+	struct dijun_aod_fp_anim_stats *out_stats);
+
+int dijun_aod_render_fp_anim_frame(uint32_t *pixels, uint32_t width, uint32_t height,
+	uint32_t stride_bytes, const struct dijun_aod_frame_info *aod_info,
+	int include_aod_base, struct dijun_aod_fp_anim_cache *cache,
+	uint32_t frame_idx, struct dijun_aod_render_stats *out_aod_stats,
+	struct dijun_aod_fp_anim_stats *out_fp_stats);
 
 #ifdef __cplusplus
 }

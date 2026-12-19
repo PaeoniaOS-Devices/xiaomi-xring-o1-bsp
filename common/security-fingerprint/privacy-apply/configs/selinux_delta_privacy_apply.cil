@@ -1,0 +1,50 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Standalone R4P10-r2 (P1-18 / P1-19 / Zero-Neverallow) SELinux CIL Delta for dijun_privacy_apply
+;; Reuses stock OHOS .130 exempt domain ohos_container_engine_plugin_service (capped to
+;; CAP_NET_ADMIN + CAP_NET_RAW in init.dijun.privacy_apply.cfg) and dedicated data_file_attr type
+;; dijun_privacy_data_file (/data/vendor/dijun_privacy) so ZERO retail neverallows are hit.
+
+;; dijun_ctrl_agent torch sysfs write (xrisp_flash_torch_curr)
+(allow dijun_ctrl_agent sys_file_40 (file (write)))
+
+(type dijun_privacy_apply_exec)
+(roletype object_r dijun_privacy_apply_exec)
+(allow dijun_privacy_apply_exec labeledfs_40 (filesystem (associate)))
+(typeattributeset file_attr (dijun_privacy_apply_exec))
+(typeattributeset vendor_file_attr (dijun_privacy_apply_exec))
+(typeattributeset exec_attr (dijun_privacy_apply_exec))
+
+(allow init_40 dijun_privacy_apply_exec (file (read getattr map open execute)))
+(typetransition init_40 dijun_privacy_apply_exec process ohos_container_engine_plugin_service)
+
+(allow dijun_ctrl_agent dijun_privacy_apply_exec (file (read getattr map open execute)))
+(allow dijun_ctrl_agent ohos_container_engine_plugin_service (process (transition siginh rlimitinh signal sigkill sigstop signull)))
+(typetransition dijun_ctrl_agent dijun_privacy_apply_exec process ohos_container_engine_plugin_service)
+
+(allow sh_40 dijun_privacy_apply_exec (file (read getattr map open execute)))
+(allow sh_40 ohos_container_engine_plugin_service (process (transition siginh rlimitinh signal sigkill sigstop signull)))
+(typetransition sh_40 dijun_privacy_apply_exec process ohos_container_engine_plugin_service)
+
+(allow ohos_container_engine_plugin_service dijun_privacy_apply_exec (file (entrypoint read getattr map open execute execute_no_trans)))
+(allow ohos_container_engine_plugin_service dijun_ctrl_agent (fd (use)))
+(allow ohos_container_engine_plugin_service dijun_ctrl_agent (fifo_file (getattr write)))
+(allow ohos_container_engine_plugin_service dijun_ctrl_agent (process (sigchld)))
+(allow ohos_container_engine_plugin_service sh_40 (fd (use)))
+(allow ohos_container_engine_plugin_service sh_40 (fifo_file (getattr write)))
+(allow ohos_container_engine_plugin_service sh_40 (process (sigchld)))
+
+(allow ohos_container_engine_plugin_service param_exec_40 (file (execute execute_no_trans getattr map open read)))
+(allow ohos_container_engine_plugin_service data_vendor_40 (dir (getattr search)))
+
+(allow ohos_container_engine_plugin_service data_app_file_40 (dir (getattr search)))
+(allow ohos_container_engine_plugin_service data_app_el2_file_40 (dir (getattr open read search)))
+(allow ohos_container_engine_plugin_service system_basic_hap_data_file_40 (dir (getattr)))
+(allow ohos_container_engine_plugin_service system_core_hap_data_file_40 (dir (getattr)))
+(allow ohos_container_engine_plugin_service data_service_el1_file_40 (dir (getattr open read search)))
+(allow ohos_container_engine_plugin_service bms_db_file (dir (getattr open read search)))
+(allow ohos_container_engine_plugin_service bms_db_file (file (getattr open read)))
+
+(allow ohos_container_engine_plugin_service dijun_m4_param (parameter_service (set)))
+(allow ohos_container_engine_plugin_service persist_param_40 (parameter_service (set)))
+(allow ohos_container_engine_plugin_service persist_sys_param_40 (parameter_service (set)))
+(allow ohos_container_engine_plugin_service hiviewdfx_hiview_param_40 (parameter_service (set)))

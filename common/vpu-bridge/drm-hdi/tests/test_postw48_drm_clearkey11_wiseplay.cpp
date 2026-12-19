@@ -258,6 +258,134 @@ int TestFactoryLifecycle(void *dso_handle, const char *label, bool test_wiseplay
     return 0;
 }
 
+/* Prev-2 P1-08 Regression: concurrent session Destroy() + sptr release vs multi-thread DecryptMediaData()
+ * Verifies intrusive refcounted ClearKeySessionState prevents dangling raw pointer UAF and TSan races. */
+int TestConcurrentDestroyAndDecrypt(void *dso_handle, const char *label)
+{
+    using GetFn = void *(*)();
+    auto get_fn = reinterpret_cast<GetFn>(dlsym(dso_handle, "MediaKeySystemFactoryImplGetInstance"));
+    CHECK(get_fn != nullptr, "%s missing GetInstance for P1-08 race test", label);
+    void *raw_inst = get_fn();
+    CHECK(raw_inst != nullptr, "%s GetInstance null", label);
+    OHOS::sptr<OHOS::HDI::Drm::V1_1::IMediaKeySystemFactory> factory(
+        reinterpret_cast<OHOS::HDI::Drm::V1_1::IMediaKeySystemFactory *>(raw_inst));
+
+    const uint8_t kid[16] = {
+        0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+        0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+    };
+    const char *jwk_resp =
+        "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"ABEiM0RVZneImaq7zN3u_w\","
+        "\"k\":\"K34VFiiu0qar9xWICc9PPA\"}],\"type\":\"temporary\"}";
+    const std::vector<uint8_t> resp_vec(
+        reinterpret_cast<const uint8_t *>(jwk_resp),
+        reinterpret_cast<const uint8_t *>(jwk_resp) + std::strlen(jwk_resp));
+
+    const size_t buf_sz = 4096;
+    int fd_src = CreateTempShmFd(buf_sz);
+    int fd_dst = CreateTempShmFd(buf_sz);
+    CHECK(fd_src >= 0 && fd_dst >= 0, "P1-08 CreateTempShmFd failed");
+
+    CryptoInfo ci_ctr;
+    ci_ctr.type = ALGTYPE_AES_CTR;
+    ci_ctr.keyId.assign(kid, kid + 16);
+    ci_ctr.iv = {0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01};
+    ci_ctr.pattern = {0, 0};
+    ci_ctr.subSamples = { {64, 192} };
+
+    std::atomic<int> ok_decrypts{0};
+    std::atomic<int> closed_rejects{0};
+    std::atomic<int> bad_rc{0};
+
+    for (int round = 0; round < 64; ++round) {
+        OHOS::sptr<OHOS::HDI::Drm::V1_0::IMediaKeySystem> mks;
+        CHECK(factory->CreateMediaKeySystemWithBundleName("app.p108.race", mks) == 0 && mks.GetRefPtr() != nullptr,
+              "%s P1-08 round %d CreateMediaKeySystem failed", label, round);
+        OHOS::sptr<IMediaKeySession> sess;
+        CHECK(mks->CreateMediaKeySession(CONTENT_PROTECTION_LEVEL_SW_CRYPTO, sess) == 0 && sess.GetRefPtr() != nullptr,
+              "%s P1-08 round %d CreateMediaKeySession failed", label, round);
+        std::vector<uint8_t> rel_id;
+        CHECK(sess->ProcessMediaKeyResponse(resp_vec, rel_id) == 0,
+              "%s P1-08 round %d ProcessMediaKeyResponse failed", label, round);
+        OHOS::sptr<IMediaDecryptModule> dec_mod;
+        CHECK(sess->GetMediaDecryptModule(dec_mod) == 0 && dec_mod.GetRefPtr() != nullptr,
+              "%s P1-08 round %d GetMediaDecryptModule failed", label, round);
+
+        std::atomic<bool> go{false};
+        std::vector<std::thread> decryptors;
+        for (int t = 0; t < 4; ++t) {
+            decryptors.emplace_back([&, dec_mod]() mutable {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int k = 0; k < 8; ++k) {
+                    int d_in = dup(fd_src);
+                    int d_out = dup(fd_dst);
+                    if (d_in < 0 || d_out < 0) {
+                        if (d_in >= 0) close(d_in);
+                        if (d_out >= 0) close(d_out);
+                        bad_rc.fetch_add(1);
+                        continue;
+                    }
+                    DrmBuffer b_in{0u, d_in, 256u, 0u, 256u, 0u, 0u};
+                    DrmBuffer b_out{0u, d_out, 256u, 0u, 256u, 0u, 0u};
+                    int32_t rc = dec_mod->DecryptMediaData(false, ci_ctr, b_in, b_out);
+                    if (rc == 0) {
+                        ok_decrypts.fetch_add(1, std::memory_order_relaxed);
+                    } else if (rc == -1 || rc == -3) {
+                        closed_rejects.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        bad_rc.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+
+        std::thread destroyer([&, sess_local = sess, mks_local = mks]() mutable {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            if ((round & 1) == 0) {
+                /* Destroy session first and drop its sptr while decryptors hold only dec_mod */
+                sess_local->Destroy();
+                sess_local = nullptr;
+                mks_local->Destroy();
+                mks_local = nullptr;
+            } else {
+                /* Destroy mks + release session sptr directly (triggers ClearKeySessionImpl dtor) */
+                sess_local = nullptr;
+                mks_local->Destroy();
+                mks_local = nullptr;
+            }
+        });
+
+        /* Drop main thread's references to sess and mks so destroyer truly frees ClearKeySessionImpl! */
+        sess = nullptr;
+        mks = nullptr;
+        go.store(true, std::memory_order_release);
+
+        destroyer.join();
+        for (auto &th : decryptors) th.join();
+
+        /* Post-destruction decrypt through surviving dec_mod MUST fail closed without UAF */
+        DrmBuffer post_in{0u, dup(fd_src), 256u, 0u, 256u, 0u, 0u};
+        DrmBuffer post_out{0u, dup(fd_dst), 256u, 0u, 256u, 0u, 0u};
+        int32_t post_rc = dec_mod->DecryptMediaData(false, ci_ctr, post_in, post_out);
+        CHECK(post_rc != 0, "%s P1-08 round %d post-destroy decrypt unexpectedly succeeded", label, round);
+        dec_mod->Release();
+        dec_mod = nullptr;
+    }
+
+    close(fd_src);
+    close(fd_dst);
+    CHECK(bad_rc.load() == 0 && closed_rejects.load() > 0,
+          "%s P1-08 unexpected rc=%d ok=%d rejects=%d", label, bad_rc.load(),
+          ok_decrypts.load(), closed_rejects.load());
+    std::printf("[%s] P1-08 concurrent Destroy+Decrypt 64x4t OK (ok=%d closed_rejects=%d)\n",
+                label, ok_decrypts.load(), closed_rejects.load());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -275,6 +403,8 @@ int main(int argc, char **argv)
 
     CHECK(TestFactoryLifecycle(ck_so, "clearkey_service_1.1", false) == 0, "clearkey_service_1.1 failed");
     CHECK(TestFactoryLifecycle(wp_so, "wiseplay_router_1.1", true) == 0, "wiseplay_router_1.1 failed");
+    CHECK(TestConcurrentDestroyAndDecrypt(ck_so, "clearkey_service_1.1") == 0, "clearkey_service_1.1 P1-08 race failed");
+    CHECK(TestConcurrentDestroyAndDecrypt(wp_so, "wiseplay_router_1.1") == 0, "wiseplay_router_1.1 P1-08 race failed");
 
     /* 8-thread TSan concurrency stress on unified WisePlay+ClearKey router */
     using GetFn = void *(*)();

@@ -28,7 +28,7 @@ sys.dont_write_bytecode = True
 
 W44_ROOT = Path(__file__).resolve().parent.parent
 SRC_W39 = W44_ROOT / "src/w39"
-CORE_ROOT = Path(os.environ.get("UNIOHOS_CORE_DIR", str(W44_ROOT.parents[3] / "UniOHOS/core")))
+CORE_ROOT = Path(os.environ.get("PAEONIA_CORE_DIR", "").strip() or os.environ.get("UNIOHOS_CORE_DIR", "").strip() or str(W44_ROOT.parents[3] / "PaeoniaOS/core"))
 SRC_USB = CORE_ROOT / "early-bringup/usb-udc-guard/src"
 UDC_TEST_DIR = CORE_ROOT / "early-bringup/usb-udc-guard/tests"
 INC_DIR = W44_ROOT / "include"
@@ -37,15 +37,15 @@ SCRIPT_DIR = W44_ROOT / "scripts"
 OUT_DIR = W44_ROOT / "out"
 LOG_DIR = W44_ROOT / "logs"
 
-LLVM_BIN = Path.home() / "uniohos-toolchains/llvm/bin"
+LLVM_BIN = Path.home() / "paeonia-toolchains/llvm/bin"
 CLANG = LLVM_BIN / "clang"
 READELF = LLVM_BIN / "llvm-readelf"
 OBJDUMP = LLVM_BIN / "llvm-objdump"
 NM = LLVM_BIN / "llvm-nm"
 STRIP = LLVM_BIN / "llvm-strip"
 
-CLANG_INC = Path.home() / "uniohos-toolchains/llvm/lib/clang/18/include"
-CLANG_RT = Path.home() / "uniohos-toolchains/llvm/lib/clang/18/lib/aarch64-unknown-linux-musl/libclang_rt.builtins.a"
+CLANG_INC = Path.home() / "paeonia-toolchains/llvm/lib/clang/18/include"
+CLANG_RT = Path.home() / "paeonia-toolchains/llvm/lib/clang/18/lib/aarch64-unknown-linux-musl/libclang_rt.builtins.a"
 OHOS_INC = Path.home() / "uniohos-sdk/openharmony/native/sysroot/usr/include"
 OHOS_LIBC = Path.home() / "uniohos-sdk/openharmony/native/sysroot/usr/lib/aarch64-linux-ohos/libc.so"
 MUSL_INC = Path.home() / "uniohos-sysroot/aarch64-linux-musl/include"

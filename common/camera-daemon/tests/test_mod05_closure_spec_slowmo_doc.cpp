@@ -50,8 +50,8 @@ namespace {
 using namespace OHOS::Camera;
 using namespace OHOS::HDI::Camera;
 
-constexpr int32_t kExpectedModes[20] = {
-    0, 1, 2, 3, 4, 6, 8, 9, 11, 12,
+constexpr int32_t kExpectedModes[21] = {
+    0, 1, 2, 3, 4, 6, 8, 9, 11, 12, 13,
     14, 15, 16, 17, 18, 19, 20, 21, 23, 24,
 };
 
@@ -540,7 +540,7 @@ void test_t1_profile_level_and_mirror_parity()
             fprintf(stderr, "T1 FAIL sid=%u: %s\n", sid, err.c_str());
         }
         assert(ok);
-        assert(parsed_pl.size() == 20u);
+        assert(parsed_pl.size() == 21u);
 
         for (int32_t m : kExpectedModes) {
             assert(parsed_pl.count(m) == 1u);
@@ -581,7 +581,7 @@ void test_t1_profile_level_and_mirror_parity()
             assert(!(plv[k] == -1 && plv[k + 1u] == -1 && plv[k + 2u] == -1 &&
                      plv[k + 3u] == -1 && plv[k + 4u] == -1));
         }
-        for (int32_t bad_m : {5, 7, 10, 13, 22}) {
+        for (int32_t bad_m : {5, 7, 10, 22}) {
             assert(parsed_pl.count(bad_m) == 0u);
         }
 
@@ -616,8 +616,8 @@ void test_t1_profile_level_and_mirror_parity()
             assert(ext_streams == parsed_pl[m][0].streams);
             ++ext_modes;
         }
-        assert(ext_modes == 20u);
-        printf("  [T1] device/%u: blob=%zu B (<58000) pl_ints=%zu ext_ints=%zu modes=20 mirror=EXACT\n",
+        assert(ext_modes == 21u);
+        printf("  [T1] device/%u: blob=%zu B (<58000) pl_ints=%zu ext_ints=%zu modes=21 mirror=EXACT\n",
                sid, blob.size(), plv.size(), extv.size());
     }
     printf("[MOD05-C-T1] PASS: 6/6 sensors 0x2000003e 4-level sentinels & 0x30000002 mirror exact (max=%zu B)\n",
@@ -919,7 +919,7 @@ void test_t4_camera_profiles_json_cartesian_cross_check()
         std::map<int32_t, std::vector<SimSpec>> pm;
         std::string err;
         assert(sim_parse_all_profile_levels(plv, pm, err));
-        assert(pm.size() == 20u);
+        assert(pm.size() == 21u);
         assert(has_profile(pm.at(4)[0].streams, 0, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1440, 1080, 0)); /* NIGHT preview */
         assert(has_profile(pm.at(6)[0].streams, 1, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1920, 1080, (sid == 5u) ? 120 : 240));
         assert(has_profile(pm.at(6)[0].streams, 1, OHOS_META_CAMERA_FORMAT_YCRCB_420_SP, 1280, 720, (sid == 5u) ? 120 : 240));
@@ -1093,7 +1093,7 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
             auto hd = srv.hal_bridge().hw_diag();
             assert(hd.last_fps_max == 240);
             assert(hd.last_frame_duration_ns >= 4000000LL && hd.last_frame_duration_ns <= 4300000LL);
-            assert(hd.last_hal_op_mode == 0x800D);
+            assert(hd.last_hal_op_mode == 0x0001);
         }
         assert(op0->ReleaseStreams({10, 11}) == 0);
 
@@ -1126,12 +1126,12 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
         }
         assert(op0->ReleaseStreams({10, 11}) == 0);
 
-        /* Rear SLOW-MO 4K@60 -> 1080p@240 (downsize + HFR tier up) MUST reconfigure into 0x800D 240fps! */
+        /* Rear SLOW-MO 4K@60 -> 1080p@240 (downsize + HFR tier up) MUST reconfigure into 0x0001 240fps! */
         commit_rear(sm, 1920, 1080, 240);
         {
             auto hd = srv.hal_bridge().hw_diag();
             assert(hd.last_fps_max == 240);
-            assert(hd.last_hal_op_mode == 0x800D);
+            assert(hd.last_hal_op_mode == 0x0001);
             assert(hd.last_frame_duration_ns >= 4000000LL && hd.last_frame_duration_ns <= 4300000LL);
         }
         assert(op0->ReleaseStreams({10, 11}) == 0);
@@ -1163,7 +1163,7 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
         assert(srv.hal_bridge().hw_diag().last_fps_max == 60);
         assert(op0->ReleaseStreams({10, 11}) == 0);
         commit_rear(sm, 1920, 1080, 240);
-        assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x800D);
+        assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x0001);
         assert(srv.hal_bridge().hw_diag().last_fps_max == 240);
         assert(op0->ReleaseStreams({10, 11}) == 0);
 
@@ -1181,14 +1181,14 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
             {
                 auto hd4k = srv.hal_bridge().hw_diag();
                 assert(hd4k.last_frame_duration_ns >= 16500000LL && hd4k.last_frame_duration_ns <= 16800000LL);
-                assert(hd4k.last_hal_op_mode != 0x800D);
+                assert(hd4k.last_hal_op_mode != 0x0001);
             }
             assert(cli.ConfigureStreams(1920u, 1080u, 1920u, 1080u, false) == 0);
             {
                 auto hd1080 = srv.hal_bridge().hw_diag();
                 assert(hd1080.last_fps_max == 240);
                 assert(hd1080.last_frame_duration_ns >= 4000000LL && hd1080.last_frame_duration_ns <= 4300000LL);
-                assert(hd1080.last_hal_op_mode == 0x800D);
+                assert(hd1080.last_hal_op_mode == 0x0001);
             }
             /* Red-team case E (no-thrash reuse): repeated SLOW-MO 4K with raw 240fps MUST reuse stream! */
             assert(cli.ConfigureStreams(3840u, 2160u, 3840u, 2160u, false) == 0);
@@ -1216,7 +1216,7 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
             assert(cli.ConfigureStreams(1920u, 1080u, 1920u, 1080u, false) == 0);
             {
                 auto hd_re = srv.hal_bridge().hw_diag();
-                assert(hd_re.last_hal_op_mode == 0x800D);
+                assert(hd_re.last_hal_op_mode == 0x0001);
                 assert(hd_re.last_frame_duration_ns >= 4000000LL && hd_re.last_frame_duration_ns <= 4300000LL);
             }
 
@@ -1307,11 +1307,11 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
             sm240.operation_mode = OHOS_OP_MODE_SLOW_MOTION;
             sm240.fps_min = 240; sm240.fps_max = 240;
 
-            /* 1) 0x800D stalls -> auto-fallback to 0x8004 and deliver valid frame */
+            /* 1) 0x0001 stalls -> auto-fallback to 0x8004 and deliver valid frame */
             fn_set_stall_mask(0x1u);
             assert(cli.UpdateSettings(sm240) == 0);
             assert(cli.ConfigureStreams(sw, sh, sw, sh, false) == 0);
-            assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x800D);
+            assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x0001);
             struct dijun_cam_frame_meta fm{};
             assert(qframe_sync(cli, 1u, sw, sh, static_cast<uint32_t>(ssz), fd720, &fm, sstride) == 0);
             assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x8004);
@@ -1339,11 +1339,11 @@ void test_t5_and_t6_slowmo_hfr_and_mode_switch(const std::string &mock_so, const
             assert(srv.hal_bridge().hw_diag().last_frame_duration_ns >= 33000000LL);
             assert(srv.hal_bridge().hw_diag().last_max_exposure_ns >= 66000000LL);
 
-            /* 3) Both 0x800D & 0x8004 stall -> starts at 0x800D (latch reset!) -> falls back to op=0 */
+            /* 3) Both 0x0001 & 0x8004 stall -> starts at 0x0001 (latch reset!) -> falls back to op=0 */
             fn_set_stall_mask(0x3u);
             assert(cli.UpdateSettings(sm240) == 0);
             assert(cli.ConfigureStreams(sw, sh, sw, sh, false) == 0);
-            assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x800D);
+            assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0x0001);
             assert(qframe_sync(cli, 3u, sw, sh, static_cast<uint32_t>(ssz), fd720, &fm, sstride) == 0);
             assert(srv.hal_bridge().hw_diag().last_hal_op_mode == 0);
 

@@ -76,6 +76,127 @@ static int is_safe_token(const char *s, size_t max_len)
     return 1;
 }
 
+int mt6639_parse_cap_eff_hex(const char *status_buf, uint64_t *out_mask)
+{
+    if (!status_buf || !out_mask) {
+        return 0;
+    }
+    const char *p = status_buf;
+    while (*p != '\0') {
+        if (strncmp(p, "CapEff:", 7U) == 0) {
+            const char *v = p + 7U;
+            while (*v == ' ' || *v == '\t') {
+                v++;
+            }
+            if (!isxdigit((unsigned char)*v)) {
+                return 0;
+            }
+            errno = 0;
+            char *ep = NULL;
+            unsigned long long mask = strtoull(v, &ep, 16);
+            if (errno != 0 || ep == v) {
+                return 0;
+            }
+            *out_mask = (uint64_t)mask;
+            return 1;
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return 0;
+}
+
+int mt6639_is_restricted_wlan_init_domain(const char *attr_path)
+{
+    const char *p = (attr_path && attr_path[0] != '\0') ? attr_path : "/proc/self/attr/current";
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[128];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1U);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    return (strncmp(buf, "u:r:dijun_wlan_init:", 20U) == 0) ? 1 : 0;
+}
+
+int mt6639_has_effective_cap(const char *status_path, unsigned cap_bit)
+{
+    if (cap_bit >= 64U) {
+        return 0;
+    }
+    const char *p = (status_path && status_path[0] != '\0') ? status_path : "/proc/self/status";
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[4096];
+    ssize_t total = 0;
+    while (total < (ssize_t)(sizeof(buf) - 1U)) {
+        ssize_t n = read(fd, buf + total, (sizeof(buf) - 1U) - (size_t)total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return 0;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += n;
+    }
+    close(fd);
+    if (total <= 0) {
+        return 0;
+    }
+    buf[total] = '\0';
+    uint64_t mask = 0U;
+    if (!mt6639_parse_cap_eff_hex(buf, &mask)) {
+        return 0;
+    }
+    return (((mask >> cap_bit) & 1ULL) != 0ULL) ? 1 : 0;
+}
+
+int mt6639_has_effective_net_admin(const char *status_path)
+{
+    /* Linux CAP_NET_ADMIN == bit 12 */
+    return mt6639_has_effective_cap(status_path, 12U);
+}
+
+int mt6639_can_use_wlan_cap(const char *attr_path, const char *status_path, unsigned cap_bit)
+{
+    if ((cap_bit == 0U || cap_bit == 12U) && mt6639_is_restricted_wlan_init_domain(attr_path)) {
+        return 0;
+    }
+    return mt6639_has_effective_cap(status_path, cap_bit);
+}
+
+int mt6639_can_nl_set_regdom(const char *attr_path, const char *status_path)
+{
+    return mt6639_can_use_wlan_cap(attr_path, status_path, 12U);
+}
+
+static int mt6639_best_effort_nl_regdom_allowed(const struct mt6639_transport *tr)
+{
+    if (tr != NULL) {
+        if (tr->can_nl_net_admin != NULL) {
+            return tr->can_nl_net_admin(tr->ctx) != 0 ? 1 : 0;
+        }
+        return 1;
+    }
+    return mt6639_can_nl_set_regdom(NULL, NULL);
+}
+
 int mt6639_parse_bw_arg(const char *arg, int *bw_enum_out)
 {
     if (!arg || !*arg || !bw_enum_out) {
@@ -768,8 +889,10 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
     out->disallow_band_6g = -1;
     out->dbdc_mode = -1;
 
-    /* Ensure concurrent wlan1 (IFTYPE_AP) exists via nl80211 when nl transport is available */
-    (void)mt6639_nl_ensure_ap_iface(tr, ifname, DIJUN_MT6639_DEFAULT_AP_IFACE, NULL);
+    /* Ensure concurrent wlan1 (IFTYPE_AP) exists via nl80211 when CAP_NET_ADMIN is permitted */
+    if (mt6639_best_effort_nl_regdom_allowed(tr)) {
+        (void)mt6639_nl_ensure_ap_iface(tr, ifname, DIJUN_MT6639_DEFAULT_AP_IFACE, NULL);
+    }
 
     char resp[DIJUN_MT6639_PRIV_BUF_LEN];
     int rc = 0;
@@ -831,7 +954,9 @@ int mt6639_apply_hotspot_profile(const struct mt6639_transport *tr,
     if (rc != 0) return rc;
     out->applied_steps++;
 
-    (void)mt6639_nl_set_regdom(tr, "CN");
+    if (mt6639_best_effort_nl_regdom_allowed(tr)) {
+        (void)mt6639_nl_set_regdom(tr, "CN");
+    }
 
     long rb = -1;
     if (mt6639_get_cfg(tr, ifname, "DisallowBand6G", resp, sizeof(resp), &rb) == 0) {
@@ -895,9 +1020,12 @@ int mt6639_apply_6g_320_profile(const struct mt6639_transport *tr,
     }
     (void)mt6639_get_cfg(tr, ifname, "Sta5gBw", resp, sizeof(resp), &local_res.sta5g_bw_readback);
 
-    (void)mt6639_nl_set_regdom(tr, "CN");
+    if (mt6639_best_effort_nl_regdom_allowed(tr)) {
+        (void)mt6639_nl_set_regdom(tr, "CN");
+    }
 
-    if (ap_ifname && *ap_ifname && strcmp(ap_ifname, "none") != 0) {
+    if (ap_ifname && *ap_ifname && strcmp(ap_ifname, "none") != 0 &&
+        mt6639_best_effort_nl_regdom_allowed(tr)) {
         if (mt6639_nl_ensure_ap_iface(tr, ifname, ap_ifname, NULL) == 0) {
             local_res.ap0_ready = 1;
         }
@@ -1230,7 +1358,12 @@ int mt6639_nl_ensure_ap_iface(const struct mt6639_transport *tr,
         goto out;
     }
 
-    /* Step 2: Create virtual AP interface (NL80211_IFTYPE_AP = 3) via NL80211_CMD_NEW_INTERFACE */
+    /* Step 2: Create virtual AP interface (NL80211_IFTYPE_AP = 3) via NL80211_CMD_NEW_INTERFACE.
+     * Requires CAP_NET_ADMIN (GENL_ADMIN_PERM); skip cleanly under restricted dijun_wlan_init. */
+    if (!mt6639_best_effort_nl_regdom_allowed(tr)) {
+        rc = -EPERM;
+        goto out;
+    }
     uint32_t iftype_ap = NL80211_IFTYPE_AP;
     unsigned ifname_sz = (unsigned)(strlen(ap_ifname) + 1U);
     rc = nl_send3(&q, q.family, NL80211_CMD_NEW_INTERFACE, NLM_F_ACK,
@@ -1638,6 +1771,9 @@ int mt6639_nl_set_power_save(const struct mt6639_transport *tr,
     if (!is_valid_ifname(ifname)) {
         return -EINVAL;
     }
+    if (!mt6639_best_effort_nl_regdom_allowed(tr)) {
+        return -EPERM;
+    }
     uint32_t ifindex = nl_resolve_ifindex(tr, ifname);
     if (!ifindex) {
         return -ENODEV;
@@ -1758,6 +1894,9 @@ int mt6639_nl_set_regdom(const struct mt6639_transport *tr, const char *alpha2)
     if (!alpha2 || !isupper((unsigned char)alpha2[0]) ||
         !isupper((unsigned char)alpha2[1]) || alpha2[2] != '\0') {
         return -EINVAL;
+    }
+    if (!tr && !mt6639_can_nl_set_regdom(NULL, NULL)) {
+        return -EPERM;
     }
     struct nl_query q;
     int rc = nl_open(&q, tr);
@@ -1895,9 +2034,15 @@ static int inspect_existing_hotspot_conf(const char *path)
     buf[n] = '\0';
 
     int has_header = 0;
+    int has_xml_open = 0;
+    int has_xml_close = 0;
     int has_enc = 0;
+    int has_iv = 0;
     int has_psk = 0;
+    int has_nonempty_psk = 0;
     int bad_channel = 0;
+    int bad_sec = 0;
+    int sec_type = -1;
 
     const char *cur = buf;
     while (*cur) {
@@ -1908,7 +2053,11 @@ static int inspect_existing_hotspot_conf(const char *path)
         trim_span(cur, lsz, &tp, &tn);
         if (tn >= 2U && tp[0] == '[' && tp[tn - 1] == '{') {
             has_header = 1;
-        } else if (tn > 0U) {
+        } else if (tn == 15U && memcmp(tp, "<HotspotConfig>", 15U) == 0) {
+            has_xml_open = 1;
+        } else if (tn == 16U && memcmp(tp, "</HotspotConfig>", 16U) == 0) {
+            has_xml_close = 1;
+        } else if (tn > 0U && tp[0] != '#') {
             const char *eq = (const char *)memchr(tp, '=', tn);
             if (eq) {
                 const char *kp = NULL, *vp = NULL;
@@ -1917,12 +2066,26 @@ static int inspect_existing_hotspot_conf(const char *path)
                 trim_span(eq + 1, tn - (size_t)(eq - tp) - 1U, &vp, &vn);
                 if (kn == 13U && memcmp(kp, "encryptedData", 13U) == 0 && vn > 0U) {
                     has_enc = 1;
-                } else if (kn == 12U && memcmp(kp, "preSharedKey", 12U) == 0 &&
-                           vn >= 8U && vn <= 63U) {
-                    has_psk = 1;
+                } else if (kn == 2U && memcmp(kp, "IV", 2U) == 0 && vn > 0U) {
+                    has_iv = 1;
+                } else if (kn == 12U && memcmp(kp, "preSharedKey", 12U) == 0) {
+                    if (vn > 0U) {
+                        has_nonempty_psk = 1;
+                    }
+                    if (vn >= 8U && vn <= 63U) {
+                        has_psk = 1;
+                    }
                 } else if (kn == 7U && memcmp(kp, "channel", 7U) == 0 &&
                            vn == 2U && memcmp(vp, "36", 2U) == 0) {
                     bad_channel = 1;
+                } else if (kn == 12U && memcmp(kp, "securityType", 12U) == 0) {
+                    /* OpenHarmony 7.0 KeyMgmt (libwifi_hotspot_ability.z.so VerifyConfigValidity):
+                     * 0 = NONE (empty PSK), 1 = WPA_PSK (8..63B), 4 = WPA2_PSK (8..63B); legacy 3 rejected. */
+                    if (vn == 1U && (vp[0] == '0' || vp[0] == '1' || vp[0] == '4')) {
+                        sec_type = (int)(vp[0] - '0');
+                    } else {
+                        bad_sec = 1;
+                    }
                 }
             }
         }
@@ -1932,7 +2095,65 @@ static int inspect_existing_hotspot_conf(const char *path)
         cur = nl + 1;
     }
 
-    return (has_header && (has_enc || has_psk) && !bad_channel) ? 1 : 0;
+    if (bad_sec) {
+        return 0;
+    }
+    /* Preserve user HUKS-encrypted configs (including 5GHz channel=36) unconditionally. */
+    if (has_header && has_enc && has_iv && sec_type != 0) {
+        return 1;
+    }
+    if (bad_channel || !has_header || !has_xml_open || !has_xml_close) {
+        return 0;
+    }
+    if (sec_type == 0) {
+        return has_nonempty_psk ? 0 : 1;
+    }
+    if (sec_type == 1 || sec_type == 4) {
+        return has_psk ? 1 : 0;
+    }
+    return 0;
+}
+
+#ifdef DIJUN_HOST_TEST
+typedef int (*mt6639_chown_hook_fn)(const char *path, uid_t uid, gid_t gid);
+typedef uid_t (*mt6639_geteuid_hook_fn)(void);
+static mt6639_chown_hook_fn g_hotspot_chown_hook = NULL;
+static mt6639_geteuid_hook_fn g_hotspot_geteuid_hook = NULL;
+
+void mt6639_set_hotspot_perm_hooks(mt6639_chown_hook_fn chown_cb, mt6639_geteuid_hook_fn euid_cb)
+{
+    g_hotspot_chown_hook = chown_cb;
+    g_hotspot_geteuid_hook = euid_cb;
+}
+#endif
+
+static void ensure_hotspot_wifi_owner(const char *path)
+{
+    uid_t eff_uid =
+#ifdef DIJUN_HOST_TEST
+        g_hotspot_geteuid_hook ? g_hotspot_geteuid_hook() : geteuid();
+#else
+        geteuid();
+#endif
+    if (eff_uid != 0U) {
+        return;
+    }
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_uid == (uid_t)1010U && st.st_gid == (gid_t)1010U) {
+        return;
+    }
+#ifdef DIJUN_HOST_TEST
+    if (g_hotspot_chown_hook) {
+        (void)g_hotspot_chown_hook(path, (uid_t)1010U, (gid_t)1010U);
+        return;
+    }
+#endif
+    if (!mt6639_can_use_wlan_cap(NULL, NULL, 0U /* CAP_CHOWN */)) {
+        return;
+    }
+    if (chown(path, (uid_t)1010U, (gid_t)1010U) != 0) {
+        /* Best effort when non-root / non-CAP_CHOWN domain runs heal */
+    }
 }
 
 int mt6639_heal_hotspot_config(const char *conf_path,
@@ -1964,6 +2185,8 @@ int mt6639_heal_hotspot_config(const char *conf_path,
     }
 
     if (inspect_existing_hotspot_conf(path) == 1) {
+        /* Repair root:root ownership on already-valid configs so wifi_manager_service (uid 1010) never hits EACCES */
+        ensure_hotspot_wifi_owner(path);
         return 0;
     }
 
@@ -1975,22 +2198,29 @@ int mt6639_heal_hotspot_config(const char *conf_path,
 
     char content[1024];
     int cn = snprintf(content, sizeof(content),
-                      "[HotspotConfig]{\n"
-                      "ssid=%s\n"
-                      "preSharedKey=%s\n"
-                      "securityType=3\n"
-                      "band=1\n"
-                      "channel=6\n"
-                      "maxConn=10\n"
-                      "leaseTime=21600\n"
-                      "randomMac=1\n"
+                      "[HotspotConfig_0] {\n"
+                      "    <HotspotConfig>\n"
+                      "    ssid=%s\n"
+                      "    preSharedKey=%s\n"
+                      "    securityType=4\n"
+                      "    band=1\n"
+                      "    channel=6\n"
+                      "    maxConn=8\n"
+                      "    ipAddress=192.168.43.1\n"
+                      "    leaseTime=21600\n"
+                      "    randomMac=\n"
+                      "    passwdDefault=0\n"
+                      "    </HotspotConfig>\n"
                       "}\n",
                       ssid, psk);
     if (cn <= 0 || (size_t)cn >= sizeof(content)) {
         return -E2BIG;
     }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+    /* Enforce exact 0660 permissions at creation via umask(0007) + open (zero chmod/fchmod). */
+    mode_t old_um = umask(0007);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0660);
+    umask(old_um);
     if (fd < 0) {
         return -errno;
     }
@@ -2003,7 +2233,8 @@ int mt6639_heal_hotspot_config(const char *conf_path,
     }
     (void)fsync(fd);
     close(fd);
-    (void)chmod(tmp_path, 0660);
+    /* Set wifi:wifi (1010:1010) BEFORE atomic rename to eliminate any root:root visibility window. */
+    ensure_hotspot_wifi_owner(tmp_path);
 
     if (rename(tmp_path, path) != 0) {
         int err = -errno;

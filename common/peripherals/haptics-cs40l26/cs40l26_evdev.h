@@ -30,6 +30,7 @@
 #ifndef DIJUN_CS40L26_EVDEV_H
 #define DIJUN_CS40L26_EVDEV_H
 
+#include "cs40l26_rtp_lib.h"
 #include "dijun_vibrator_vdi.h"
 
 #include <cstddef>
@@ -182,7 +183,9 @@ public:
     static void SetProfilePathsForTest(const char *profile_path, const char *backlight_path,
                                        uint64_t stat_interval_ns) noexcept;
     static void SetControlOverlayPathForTest(const char *overlay_path) noexcept;
+    static void SetRtpDirPathForTest(const char *rtp_dir) noexcept;
 #endif
+    size_t GetLoadedRtpCount() const noexcept;
     static bool EncodeOverdriveBrakePwle(uint8_t atk_qms, uint8_t taper_qms, uint8_t brake_qms,
                                          uint8_t peak_pct, uint8_t taper_pct,
                                          int32_t atk_freq_hz, int32_t settle_freq_hz,
@@ -206,7 +209,7 @@ private:
     static void *WorkerThreadMain(void *arg) noexcept;
     void WorkerLoop() noexcept;
 
-    void ReloadProfileIfChangedLocked(bool force = false) noexcept;
+    void ReloadProfileIfChangedLocked(bool force = false) const noexcept;
     bool IsSuppressedByProfileLocked() const noexcept;
     static bool ReadBacklightZero() noexcept;
     static HapticsSceneKind ClassifyEffectScene(const std::string &effect_type) noexcept;
@@ -230,6 +233,9 @@ private:
 
     int32_t UploadOverdriveBrakePwleLocked(const PwleProfileSpec &spec, uint8_t gain_pct,
                                            OHOS::HDI::Vibrator::V1_1::HdfVibratorModeVdi mode) noexcept;
+    void EnsureRtpLibraryLoaded() const noexcept;
+    int32_t PlayRtpEffectByIdLocked(int32_t rtp_id, uint8_t eff_gain_pct,
+                                    OHOS::HDI::Vibrator::V1_1::HdfVibratorModeVdi mode) noexcept;
     int32_t UploadSustainedResonantPwleLocked(uint32_t duration_ms, uint8_t target_vbst_pct,
                                               uint16_t fq_q10_2, uint8_t master_gain_pct,
                                               OHOS::HDI::Vibrator::V1_1::HdfVibratorModeVdi mode) noexcept;
@@ -245,7 +251,7 @@ private:
                                    OHOS::HDI::Vibrator::V1_1::HdfVibratorModeVdi mode) noexcept;
     void StopLedsSysfsLocked() noexcept;
 
-    pthread_mutex_t mu_;
+    mutable pthread_mutex_t mu_;
     pthread_cond_t cv_;
     bool cond_monotonic_;
     bool shutting_down_;
@@ -271,14 +277,19 @@ private:
     OHOS::HDI::Vibrator::V1_1::HdfVibratorModeVdi pending_mode_;
     ScheduledStep pending_steps_[kMaxPendingSteps];
 
-    HapticsRuntimeProfile profile_;
-    uint64_t last_profile_stat_ns_;
-    bool profile_file_present_;
-    int64_t profile_mtime_sec_;
-    int64_t profile_mtime_nsec_;
-    bool overlay_file_present_;
-    int64_t overlay_mtime_sec_;
-    int64_t overlay_mtime_nsec_;
+    mutable HapticsRuntimeProfile profile_;
+    mutable uint64_t last_profile_stat_ns_;
+    mutable bool profile_file_present_;
+    mutable int64_t profile_mtime_sec_;
+    mutable int64_t profile_mtime_nsec_;
+    mutable bool overlay_file_present_;
+    mutable int64_t overlay_mtime_sec_;
+    mutable int64_t overlay_mtime_nsec_;
+
+    mutable pthread_mutex_t rtp_mu_;
+    mutable RtpLibrary rtp_lib_;
+    mutable bool rtp_loaded_;
+    mutable uint64_t rtp_last_try_ns_;
 };
 
 } // namespace dijun_vib

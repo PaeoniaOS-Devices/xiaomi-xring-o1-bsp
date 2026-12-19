@@ -4,12 +4,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __cplusplus
@@ -119,13 +121,125 @@ static inline void dijun_close_fds(int *fds, size_t count)
     }
 }
 
-/* Send a 24-byte (default) or 40-byte (when use_ext40 != 0) SEQPACKET frame with optional SCM_RIGHTS fds */
-static inline int dijun_sc_send(
+static inline int64_t dijun_sc_mono_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline int dijun_sc_poll_wait(int sock_fd, short events, int cancel_fd,
+                                     int has_deadline, int64_t deadline_ms)
+{
+    for (;;) {
+        int wait_ms = -1;
+        if (has_deadline) {
+            int64_t now = dijun_sc_mono_ms();
+            if (now >= deadline_ms) {
+                return -ETIMEDOUT;
+            }
+            int64_t rem = deadline_ms - now;
+            wait_ms = (rem > 60000LL) ? 60000 : (int)rem;
+        }
+        struct pollfd pfds[2];
+        nfds_t nf = 0u;
+        pfds[nf].fd = sock_fd;
+        pfds[nf].events = events;
+        pfds[nf].revents = 0;
+        nf++;
+        if (cancel_fd >= 0) {
+            pfds[nf].fd = cancel_fd;
+            pfds[nf].events = POLLIN;
+            pfds[nf].revents = 0;
+            nf++;
+        }
+        int pr = poll(pfds, nf, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (pr == 0) {
+            if (has_deadline && dijun_sc_mono_ms() >= deadline_ms) {
+                return -ETIMEDOUT;
+            }
+            continue;
+        }
+        if (cancel_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            return -ECANCELED;
+        }
+        if ((pfds[0].revents & (events | POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return 0;
+        }
+    }
+}
+
+/* Non-blocking SEQPACKET connect with monotonic deadline and optional cancel_fd wakeup (P1-16). */
+static inline int dijun_sc_connect_timed(
+    const char *sock_path,
+    int timeout_ms,
+    int cancel_fd,
+    int *out_fd)
+{
+    if (!sock_path || !sock_path[0] || !out_fd) {
+        return -EINVAL;
+    }
+    *out_fd = -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        return -ENAMETOOLONG;
+    }
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1u);
+
+    int has_deadline = (timeout_ms > 0) ? 1 : 0;
+    int64_t deadline_ms = has_deadline ? (dijun_sc_mono_ms() + (int64_t)timeout_ms) : 0LL;
+
+    int rc = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0) {
+        int ce = errno;
+        if (ce == EINPROGRESS || ce == EAGAIN || ce == EINTR) {
+            int prc = dijun_sc_poll_wait(fd, POLLOUT, cancel_fd, has_deadline, deadline_ms);
+            if (prc != 0) {
+                close(fd);
+                return prc;
+            }
+            int so_err = 0;
+            socklen_t so_len = (socklen_t)sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0) {
+                int ge = -errno;
+                close(fd);
+                return ge;
+            }
+            if (so_err != 0) {
+                close(fd);
+                return -so_err;
+            }
+        } else {
+            close(fd);
+            return -ce;
+        }
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+/* Send a 24-byte (default) or 40-byte SEQPACKET frame with monotonic deadline & optional cancel_fd (P1-16). */
+static inline int dijun_sc_send_timed(
     int sock_fd,
     const struct dijun_sc_hdr40 *hdr_in,
     const void *payload,
     const int *fds,
-    int use_ext40)
+    int use_ext40,
+    int timeout_ms,
+    int cancel_fd)
 {
     if (sock_fd < 0 || !hdr_in) {
         return -EINVAL;
@@ -178,18 +292,47 @@ static inline int dijun_sc_send(
         memcpy(CMSG_DATA(cm), fds, fd_bytes);
     }
 
-    ssize_t sent;
-    do {
-        sent = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
-    } while (sent < 0 && errno == EINTR);
+    int use_poll = (timeout_ms > 0 || cancel_fd >= 0) ? 1 : 0;
+    int has_deadline = (timeout_ms > 0) ? 1 : 0;
+    int64_t deadline_ms = has_deadline ? (dijun_sc_mono_ms() + (int64_t)timeout_ms) : 0LL;
+    int sflags = MSG_NOSIGNAL | (use_poll ? MSG_DONTWAIT : 0);
 
-    if (sent < 0) {
-        return -errno;
+    ssize_t sent;
+    for (;;) {
+        if (use_poll) {
+            int prc = dijun_sc_poll_wait(sock_fd, POLLOUT, cancel_fd, has_deadline, deadline_ms);
+            if (prc != 0) {
+                return prc;
+            }
+        }
+        sent = sendmsg(sock_fd, &msg, sflags);
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (use_poll && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                continue;
+            }
+            return -errno;
+        }
+        break;
     }
+
     if ((size_t)sent != hdr_sz + (size_t)h40.payload_len) {
         return -EIO;
     }
     return 0;
+}
+
+/* Send a 24-byte (default) or 40-byte (when use_ext40 != 0) SEQPACKET frame with optional SCM_RIGHTS fds */
+static inline int dijun_sc_send(
+    int sock_fd,
+    const struct dijun_sc_hdr40 *hdr_in,
+    const void *payload,
+    const int *fds,
+    int use_ext40)
+{
+    return dijun_sc_send_timed(sock_fd, hdr_in, payload, fds, use_ext40, 0, -1);
 }
 
 /* Receive a 24B or 40B SEQPACKET frame; strictly closes all SCM_RIGHTS fds on ANY framing/truncation error */

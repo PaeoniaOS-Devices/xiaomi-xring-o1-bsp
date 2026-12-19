@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "module": "dijun_lhdcv5_avdtp_proxy",
+  "path_strategy": "path1_transparent_avdtp_proxy",
+  "ohos_cfi_boundary": {
+    "modify_closed_libbt_bluetooth_z_so": false,
+    "touch_kirin_a2dp_offload": false,
+    "interception_layer": "hci_h4_acl_l2cap_avdtp_v1_3"
+  },
+  "hi_res_bt_lhdcv5": {
+    "vendor_id_hex": "0x0000053A",
+    "codec_id_hex": "0x4C35",
+    "ie_bytes": 11,
+    "supported_sample_rates_hz": [48000, 96000],
+    "supported_bits_per_sample": [16, 24],
+    "default_sample_rate_hz": 96000,
+    "default_bits_per_sample": 24,
+    "frame_duration_ms": 5,
+    "low_latency_supported": true,
+    "abr_ladder_kbps": [128, 256, 400, 600, 900, 1000],
+    "low_latency_max_bitrate_kbps": 600,
+    "non_lhdc_passthrough_policy": "byte_identical_zero_rewrite",
+    "peer_reject_fallback": "transparent_native_codec",
+    "sco_preemption_policy": "suspend_media_until_sco_disconnect"
+  },
+  "spatializer_coexistence": {
+    "compatible_codecs": ["LDAC", "LHDC_V5", "AAC", "SBC"],
+    "dax3_mutex_enforced": true
+  }
+}

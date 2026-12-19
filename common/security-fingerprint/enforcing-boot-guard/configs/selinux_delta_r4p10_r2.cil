@@ -1,0 +1,25 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R4P10-r2 Codex P0/P1 Remediation SELinux CIL Delta
+;; 1. P1-14: WALT RTG minimal chr_file access on /dev/sched_rtg_ctrl for dijun_xring_perf_daemon.
+;; 2. Zero-neverallow privacy data isolation: dedicated data_file_attr type dijun_privacy_data_file
+;;    for /data/vendor/dijun_privacy(/.*)? so ohos_container_engine_plugin_service never accesses
+;;    dijun_sidecar_data_file (eliminating all +8 retail domain.te:158/172 neverallow hits).
+
+;; 1. WALT RTG minimal /dev/sched_rtg_ctrl permissions for dijun_xring_perf_daemon (P1-14)
+(allow dijun_xring_perf_daemon dev_sched_rtg_ctrl_40 (chr_file (getattr open read write ioctl)))
+
+;; 2. Dedicated data_file_attr type for /data/vendor/dijun_privacy (0 retail neverallow delta)
+(type dijun_privacy_data_file)
+(roletype object_r dijun_privacy_data_file)
+(allow dijun_privacy_data_file labeledfs_40 (filesystem (associate)))
+(typeattributeset file_attr (dijun_privacy_data_file))
+(typeattributeset data_file_attr (dijun_privacy_data_file))
+
+(allow init_40 dijun_privacy_data_file (dir (add_name create getattr open read remove_name rmdir search setattr write)))
+(allow init_40 dijun_privacy_data_file (file (create getattr open read rename setattr unlink write)))
+(allow dijun_sidecar_init dijun_privacy_data_file (dir (add_name create getattr open read remove_name search setattr write)))
+(allow dijun_sidecar_init dijun_privacy_data_file (file (create getattr open read rename setattr unlink write)))
+(allow dijun_ctrl_agent dijun_privacy_data_file (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_ctrl_agent dijun_privacy_data_file (file (create getattr open read rename setattr unlink write)))
+(allow ohos_container_engine_plugin_service dijun_privacy_data_file (dir (add_name create getattr open read remove_name search write)))
+(allow ohos_container_engine_plugin_service dijun_privacy_data_file (file (create getattr lock open read rename setattr unlink write)))

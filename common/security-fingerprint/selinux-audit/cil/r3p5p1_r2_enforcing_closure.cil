@@ -1,0 +1,40 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; MAINLINE-FINAL-R3.5.1 R2 Enforcing Closure SELinux CIL Delta (21 pure-allow rules, 56 AVs)
+;;
+;; Closes ALL R2 Round 1 & Round 2 adversarial findings under Day-0 Enforcing=1 with ZERO
+;; new domains, ZERO unlabeled, ZERO dac_override, ZERO pre-ALLOW redundancy, and ZERO neverallow drift:
+;;   - P0-3: dijun_ctrl_agent least-privilege /system/bin/param execution (caps=[], ZERO sh_exec,
+;;           ZERO ohos_anco_hmos_file, ZERO SYS_ADMIN) for enable/disable/restart_req trigger.
+;;   - P1-1: dijun_anco_freezer_daemon write/getattr on sh_40 fifo_file so hdc shell POSIX
+;;           verify_anco_opt1_s4a_mitee_pay.sh command substitution captures --selftest output.
+;;   - P1-2, P0-3, R2-NEW-P0-1 & R2-NEW-P1-1: complete dijun_anco_container (sandbox=0, SYS_ADMIN)
+;;           runtime chain for /system/bin/sh, /lib/ld-musl-aarch64.so.1, /etc/ld-musl-aarch64.path,
+;;           /system/bin/toybox, /vendor/bin/dijun-anco-gms-ctl.sh, /system/bin/param, tree hardlink,
+;;           RO overlayfs/EROFS mount + context=u:object_r:aoco_system_file:s0 + umount2 + restart_phase.
+
+;; 1. P0-3: dijun_ctrl_agent param_exec (execute_no_trans only; preserves caps=[] & zero sh_exec)
+(allow dijun_ctrl_agent param_exec_40 (file (getattr open read execute execute_no_trans map)))
+
+;; 2. P1-1: S4A bridge --selftest output capture under hdc shell (sh domain)
+(allow dijun_anco_freezer_daemon sh_40 (fifo_file (write getattr)))
+
+;; 3. P1-2, P0-3 & R2-NEW-P0-1: Stage 3 RO overlayfs/EROFS mount/umount + two-phase restart handoff in dijun_anco_container
+(allow dijun_anco_container sh_exec_40 (file (getattr open read execute execute_no_trans entrypoint map)))
+(allow dijun_anco_container system_file_40 (dir (search)))
+(allow dijun_anco_container lib_file_40 (lnk_file (getattr read)))
+(allow dijun_anco_container system_lib_file_40 (lnk_file (getattr read)))
+(allow dijun_anco_container etc_file_40 (lnk_file (getattr read)))
+(allow dijun_anco_container system_etc_file_40 (dir (search)))
+(allow dijun_anco_container system_etc_file_40 (file (getattr open read map)))
+(allow dijun_anco_container vendor_file_40 (dir (search)))
+(allow dijun_anco_container vendor_file_40 (file (getattr open read)))
+(allow dijun_anco_container vendor_bin_file_40 (dir (search)))
+(allow dijun_anco_container system_bin_file_40 (lnk_file (getattr read)))
+(allow dijun_anco_container toybox_exec_40 (file (getattr open read execute execute_no_trans map)))
+(allow dijun_anco_container dijun_m4_param (parameter_service (set)))
+(allow dijun_anco_container ohos_anco_hmos_file_40 (file (link)))
+(allow dijun_anco_container aoco_system_file (filesystem (getattr mount remount unmount relabelfrom relabelto)))
+(allow dijun_anco_container labeledfs_40 (filesystem (relabelfrom)))
+(allow aoco_system_file aoco_system_file (filesystem (associate)))
+(allow dijun_anco_container dev_block_file_40 (dir (search)))
+(allow dijun_anco_container ohos_dev_loop_file_40 (blk_file (getattr open read write ioctl)))

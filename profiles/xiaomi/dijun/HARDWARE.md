@@ -2,19 +2,19 @@
 
 # Xiaomi 15S Pro (`dijun`) — Hardware & Driver Status Matrix
 
-Hardware inventory grouped directly by the `Xiaomi 15S Pro` (`dijun` / `XRING O1`) Linux 6.18 DeviceTree (`dts-reconstructed/6.18.21-os4.0.5.0/base.dts` and `dtbo/entry05_id090f0000_rev0.dts` in upstream [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree), with OpenHarmony / HarmonyOS incremental overlays in [`UniOHOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel)), paired with current verified driver status.
+Hardware inventory grouped directly by the `Xiaomi 15S Pro` (`dijun` / `XRING O1`) Linux 6.18 DeviceTree (`dts-reconstructed/6.18.21-os4.0.5.0/base.dts` and `dtbo/entry05_id090f0000_rev0.dts` in upstream [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree), with OpenHarmony / HarmonyOS incremental overlays in [`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)), paired with current verified driver status.
 
 > Status Legend: **Working** = verified on device; **Partial** = core path online with known remaining edge item; **Unsupported** = hardware/firmware boundary prevents support.
 
 | Subsystem | Hardware Component | DeviceTree Node / Compatible | Driver Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **SoC & Core** | CPU / L3 / DDR DVFS | `XiaoMi,Xring_o1-o2s-phone`, `xring,xr-cpufreq`, `xring,l3_devfreq`, `xring,ddr_devfreq` | **Working** | Linux 6.18.32 baseline (optional 6.18.65 LTS backports) boots cleanly with full cluster DVFS |
+| **SoC & Core** | CPU / L3 / DDR DVFS | `XiaoMi,Xring_o1-o2s-phone`, `xring,xr-cpufreq`, `xring,l3_devfreq`, `xring,ddr_devfreq` | **Working** | Linux `6.18.67-4k` LTS (`KMI_GENERATION=6`, `O1_Xhee2KVM`, `rust_binder.ko`, `CONFIG_SND_VERBOSE_PROCFS`; stock `6.18.32` compatible) boots cleanly with full cluster DVFS |
 | **SoC & Core** | UFS Storage Controller | `xring,ufs` | **Working** | Dynamic `super` + `8/8` modem/calibration partitions `ro,norecovery` |
 | **SoC & Core** | PMIC, Power Key & RTC | `xring,pmic-regulator`, `xring,pmic-pwrkey`, `xring,pmic-rtc` | **Working** | Regulators, power key, and RTC operational |
 | **SoC & Core** | Watchdog, Buses & Pinctrl | `snps,dw-wdt`, `xring,adsp-wdt`, `xring,dw-apb-uart`, `xring,dw-apb-ssi`, `xring,pinctrl` | **Working** | Watchdog closure, UART/SPI/I2C, and GPIO pinctrl working |
 | **Display & Video** | Display Processor (DPU KMS) | `xring,dpu-kms`, `xring,dpu-cmdlist`, `xring,dpu-wb` | **Working** | DRM/KMS Atomic composition across 8 hardware planes |
 | **Display & Video** | Primary Panel (MIPI DSI LTPO) | `xring,dsi-ctrl`, `xring,dsi-phy`, `xring,dsi-display`, `wp,wp_panel` | **Working** | `1440x3200` LTPO `1-120Hz` and `1Hz` AOD working |
-| **Display & Video** | External Video (DP Alt-Mode) | `xring,dp-display` | **Working** | Type-C `DP-1` 4K60 output working |
+| **Display & Video** | External Video (DP Alt-Mode) | `xring,dp-display` | **Partial** | `drm_dp_dpcd_read_link_status` regression observed on `Linux 6.18.67-4k`; fix merged in `Hi-Jiajun/xiaomi-xring-o1-kernel-modules`, pending next joint on-device retest |
 | **GPU, Media & NPU** | GPU (`Immortalis-G925 MC16`) | `arm,mali-midgard`, `xring,gpufreq` | **Working** | In-process EGL/GLES/Vulkan bridge + open-source Mesa `PanVK` fallback |
 | **GPU, Media & NPU** | Video Codec (`VC9000D/E`) | `xring,vpu-dec`, `xring,vpu-enc` | **Working** | Hardware AVC/HEVC/VP9/AV1 decode & 10-bit `P010` 4K60 encode |
 | **GPU, Media & NPU** | 6-Core NPU | `xring,npu_freq`, `xring,npu_dym`, `xring,hpc` | **Working** | Cross-namespace NPU RPC bridge operational |
@@ -33,7 +33,7 @@ Hardware inventory grouped directly by the `Xiaomi 15S Pro` (`dijun` / `XRING O1
 | **Touch, Bio & Sensors** | NFC & Embedded Secure Element | `nxp,sn-nci` | **Working** | NFC reader/writer communication working (`Fail-Closed` hardware path) |
 | **Touch, Bio & Sensors** | Ultra-Wideband (UWB) | `nxp,sr200` | **Working** | Kernel node and userland service ready |
 | **Touch, Bio & Sensors** | Infrared Blaster (IR) | `ir-spi` | **Partial** | Kernel SPI IR driver node ready; cold-boot service autostart in progress |
-| **USB Type-C & Power** | USB 3.2 Controller & Type-C PHY | `xring,o1,usb`, `xring,snps,dwc3`, `xring,o1,usb-combophy`, `usb-c-connector`, `usb-repeater,PTN3222` | **Working** | Reversible USB 3.2 Gen 2 (10Gbps), `hdc`, OTG, and DP Alt-Mode working |
+| **USB Type-C & Power** | USB 3.2 Controller & Type-C PHY | `xring,o1,usb`, `xring,snps,dwc3`, `xring,o1,usb-combophy`, `usb-c-connector`, `usb-repeater,PTN3222` | **Working** | USB 3.2 Gen 2 (10Gbps), `hdc`, and OTG working (DP Alt-Mode currently Partial on 6.18.67-4k; see Display row) |
 | **USB Type-C & Power** | Wired/Wireless Charging & Fuel Gauge | `mca,buckchg_jeita`, `mca,protocol_pd`, `mca,quick_wireless`, `mca,wireless_revchg`, `ti,bq27z561_master` | **Working** | 90W `PD_PPS`, 50W wireless, 10W reverse wireless, and 80% thermal bypass working |
-| **Security & Virt** | SELinux Access Control | Linux Security Module (`SELinux`) | **Partial** | Running `Permissive=0` AVC collection during Stage 3 hardware bring-up; Day-0 `Enforcing=1` transition planned for Phase 2 |
+| **Security & Virt** | SELinux Access Control | Linux Security Module (`SELinux`) | **Working** | Day-0 `SELinux Enforcing=1` Verified (`neverallow == 0`, `REQUIRE_HW_TEE=1`, `SOFTWARE_FALLBACK=0`, `Alpha 1`) |
 | **Security & Virt** | Hardware Virtualization (KVM) | `xring,xhee-xrvm` | **Unsupported** | OEM EL2 hypervisor (`xhee`) occupies EL2; `/dev/kvm` unavailable |

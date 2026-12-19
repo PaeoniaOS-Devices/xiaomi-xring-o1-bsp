@@ -31,7 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DIJUN_SVSYNC_BUILD_TAG "r2-track3-sensor-vib-sync-20261205"
+#define DIJUN_SVSYNC_BUILD_TAG "fix-r1-sensor-vib-sync-20261206"
 
 static uint64_t mono_ms_now(void)
 {
@@ -99,8 +99,12 @@ static bool parse_u32_bounded(const char *s, uint32_t min_v, uint32_t max_v, uin
 }
 #endif
 
-static int probe_sensor_bridge_once(const char *sock_path, uint32_t io_timeout_ms)
+static int probe_sensor_bridge_once(const char *sock_path, uint32_t io_timeout_ms,
+                                    uint32_t *out_backend)
 {
+    if (out_backend) {
+        *out_backend = 0u;
+    }
     if (!sock_path || !sock_path[0] || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
         return -EINVAL;
     }
@@ -164,6 +168,13 @@ static int probe_sensor_bridge_once(const char *sock_path, uint32_t io_timeout_m
     if (rsp.magic != DIJUN_SC_WIRE_MAGIC || rsp.subsys != DIJUN_SC_SUBSYS_SENSOR ||
         rsp.opcode != DIJUN_SENSOR_OP_HELLO || rsp.status != 0) {
         return -EPROTO;
+    }
+    if (out_backend &&
+        (size_t)rn >= sizeof(struct dijun_sc_hdr24) + sizeof(struct dijun_sensor_hello_rsp) &&
+        rsp.payload_len >= sizeof(struct dijun_sensor_hello_rsp)) {
+        struct dijun_sensor_hello_rsp hrsp;
+        memcpy(&hrsp, rx + sizeof(struct dijun_sc_hdr24), sizeof(hrsp));
+        *out_backend = hrsp.backend_kind;
     }
     return 0;
 }
@@ -259,6 +270,7 @@ struct svsync_cfg {
     uint32_t    settle_ms;
     bool        skip_calib;
     bool        skip_sensor;
+    bool        require_subhal;
 };
 
 static void write_status_atomic(const char *path, const char *line)
@@ -331,16 +343,26 @@ int dijun_sensor_vib_sync_run(const struct svsync_cfg *cfg)
     }
 
     int sensor_rc = 0;
+    uint32_t backend_kind = 0u;
     if (!cfg->skip_sensor) {
         sensor_rc = -ENOENT;
         uint64_t s_deadline = mono_ms_now() + (uint64_t)cfg->sensor_wait_ms;
         for (;;) {
-            sensor_rc = probe_sensor_bridge_once(cfg->sock_path, 250u);
+            uint32_t bk = 0u;
+            sensor_rc = probe_sensor_bridge_once(cfg->sock_path, 250u, &bk);
             if (sensor_rc == 0) {
-                break;
+                backend_kind = bk;
+                if (!cfg->require_subhal || bk == DIJUN_SENSOR_BACKEND_SUBHAL) {
+                    break;
+                }
+                /* Bridge is alive in SIM mode while SubHAL loads asynchronously; keep waiting until
+                 * SubHAL activates or deadline expires so sensors SA resets after real SubHAL is ready. */
             }
             uint64_t now = mono_ms_now();
             if (now >= s_deadline) {
+                if (sensor_rc == 0 && cfg->require_subhal && backend_kind != DIJUN_SENSOR_BACKEND_SUBHAL) {
+                    sensor_rc = -EAGAIN;
+                }
                 break;
             }
             uint64_t rem = s_deadline - now;
@@ -359,9 +381,9 @@ int dijun_sensor_vib_sync_run(const struct svsync_cfg *cfg)
     uint64_t elapsed_ms = mono_ms_now() - t0;
     char line[256];
     snprintf(line, sizeof(line),
-             "status=%s vib_rc=%d sensor_rc=%d elapsed_ms=%llu build=%s\n",
+             "status=%s vib_rc=%d sensor_rc=%d backend=%u elapsed_ms=%llu build=%s\n",
              (vib_rc == 0 && sensor_rc == 0) ? "OK" : "DEGRADED",
-             vib_rc, sensor_rc, (unsigned long long)elapsed_ms, DIJUN_SVSYNC_BUILD_TAG);
+             vib_rc, sensor_rc, (unsigned)backend_kind, (unsigned long long)elapsed_ms, DIJUN_SVSYNC_BUILD_TAG);
     write_status_atomic(cfg->status_file, line);
     printf("DIJUN_SENSOR_VIB_SYNC %s", line);
     return 0; /* Always exit 0 so init triggers reset vibrator_host + reset sensors cleanly */
@@ -403,7 +425,7 @@ int main(int argc, char **argv)
             cfg.status_file = argv[++i];
             if (has_dotdot_segment(cfg.status_file)) return 2;
         } else if (strcmp(argv[i], "--sensor-wait-ms") == 0 && i + 1 < argc) {
-            if (!parse_u32_bounded(argv[++i], 0u, 15000u, &cfg.sensor_wait_ms)) return 2;
+            if (!parse_u32_bounded(argv[++i], 0u, 45000u, &cfg.sensor_wait_ms)) return 2;
         } else if (strcmp(argv[i], "--vib-wait-ms") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded(argv[++i], 0u, 15000u, &cfg.vib_wait_ms)) return 2;
         } else if (strcmp(argv[i], "--poll-ms") == 0 && i + 1 < argc) {
@@ -414,6 +436,8 @@ int main(int argc, char **argv)
             cfg.skip_calib = true;
         } else if (strcmp(argv[i], "--skip-sensor") == 0) {
             cfg.skip_sensor = true;
+        } else if (strcmp(argv[i], "--require-subhal") == 0) {
+            cfg.require_subhal = true;
         } else {
             return 2;
         }

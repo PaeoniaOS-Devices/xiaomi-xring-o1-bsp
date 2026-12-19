@@ -19,8 +19,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "dijun_als_cwb_roi.h"
 #include "dijun_aod_ipc.h"
 #include "dijun_aod_renderer.h"
+#include "dijun_cie2015_3dlut.h"
+#include "dijun_dyn_hdr_3dlut.h"
+#include "dijun_frame_telemetry.h"
+#include "dijun_mi_disp_ctrl.h"
+#include "../aod_bridge/dijun_native_aod_frame.h"
 #include "uapi/dijun_drm_uapi.h"
 
 #ifdef __cplusplus
@@ -30,6 +36,7 @@ extern "C" {
 #define DIJUN_VDI_MAX_MODES 24
 #define DIJUN_VDI_MAX_FB 2
 #define DIJUN_VDI_MAX_SOLID_FBS 4
+#define DIJUN_VDI_SOLID_RING    2
 #define DIJUN_VDI_SOLID_FB_DIM 512u
 #define DIJUN_VDI_MAX_PLANES 10
 #define DIJUN_VDI_REQ_OBJ 32
@@ -43,6 +50,16 @@ extern "C" {
 
 #define DIJUN_DP_EXTENDED_CONF_PATH "/data/vendor/dijun/dp_extended.conf"
 #define DIJUN_DP_EXTENDED_CONF_FALLBACK_PATH "/data/local/tmp/dp_extended.conf"
+#define DIJUN_DP_MIRROR_MODE_PARAM "persist.dijun.dp_mirror_mode"
+#define DIJUN_DP_MIRROR_MODE_CONF_PATH "/data/vendor/dijun/dp_mirror_mode.conf"
+#define DIJUN_DP_DIAG_THROTTLE_MS 2000u
+
+enum dijun_dp_mirror_mode {
+	DIJUN_DP_MIRROR_RS_HOTPLUG = 0,       /* W44-P1 default: OnHotPlug(1, CONNECTED) + RS 1:1 zero-scale */
+	DIJUN_DP_MIRROR_VDI_NOSCALE_1TO1 = 1, /* VDI mirror 1:1 center-crop/place, prepq_scaler_en=0 */
+	DIJUN_DP_MIRROR_VDI_SCALER_LINEAR = 2,/* VDI mirror letterbox+2D scaler, linear-only (AFBC -> 1:1) */
+	DIJUN_DP_MIRROR_VDI_SCALER_AFBC = 3,  /* VDI mirror letterbox+2D scaler, AFBC allowed (R3.5.7) */
+};
 
 #define DIJUN_DP_AUDIO_STATE_PATH "/data/vendor/dijun/dp_audio.state"
 #define DIJUN_DP_AUDIO_STATE_FALLBACK_PATH "/data/vendor/dijun/dp_audio.state.fallback"
@@ -97,8 +114,9 @@ enum dijun_phaseb_fuse_reason {
 #define DIJUN_VDI_MODE_DOWN_COALESCE_MS 1500u
 
 /* OLED 分段背光常量：Normal 1..57800 -> 15..5460 (0x1554), HBM 57801..65535 -> 5461..16383 */
-/* OS4 odm xiaomi_o2s_42_02_0a_cmd_mode_dsc_dsi_panel_bl.json 实证锚点：
- *   15=2.0nit, 411=IC dimming, 5460=normal max, 5461=740.96nit,
+/* OS4 odm xiaomi_o2s_42_02_0a_cmd_mode_dsc_dsi_panel_bl.json 与 DTSI 实证锚点：
+ *   dsi-panel-brightness-min-level=<15> (dsi_display.c:1324 将非零 1..14 钳位至 15),
+ *   15=2.0nit, 411=IC dimming, 5460=normal max(740.83nit), 5461=740.96nit,
  *   8191=ManualMaxBl(1059.52nit), 12285=RemapThreshold(1664.66~1800nit), 16383=autoMaxBl */
 #define DIJUN_BL_NORMAL_INPUT_MAX 57800u
 #define DIJUN_BL_INPUT_MAX 65535u
@@ -114,7 +132,11 @@ enum dijun_phaseb_fuse_reason {
 #define DIJUN_MI_DISP_PARAM_HBM 1u
 #define DIJUN_MI_DISP_PARAM_DOZE_BRIGHTNESS 3u
 #define DIJUN_MI_DISP_PARAM_FLAT_MODE 6u
+#define DIJUN_MI_DISP_PARAM_DC 8u
 #define DIJUN_MI_DISP_PARAM_SENSOR_LUX 10u
+#define DIJUN_MI_DISP_PARAM_DC_BACKLIGHT 18u
+#define DIJUN_MI_DISP_PARAM_GIR 19u
+#define DIJUN_MI_DISP_PARAM_DBI 20u
 #define DIJUN_MI_DISP_PARAM_FULLSCREEN_AOD_STATUS 35u
 #define DIJUN_MI_DISP_PARAM_MAX_LUX 100000u
 
@@ -174,6 +196,14 @@ struct dijun_vdi_ddic_mode {
 	uint32_t raw_bytes[17]; /* struct drm_mode_modeinfo (68 bytes) */
 };
 
+enum dijun_ltpo_conf_err {
+	DIJUN_LTPO_CONF_ERR_NONE = 0,
+	DIJUN_LTPO_CONF_ERR_OPEN = 1,
+	DIJUN_LTPO_CONF_ERR_IO = 2,
+	DIJUN_LTPO_CONF_ERR_TRUNCATED = 3,
+	DIJUN_LTPO_CONF_ERR_EMPTY = 4,
+};
+
 struct dijun_vdi_ltpo_conf {
 	int conf_present;
 	uint32_t extra_modes_mask; /* bit0=24Hz, bit1=40Hz, bit2=10Hz/1Hz HGM full LTPO */
@@ -191,6 +221,8 @@ struct dijun_vdi_ltpo_conf {
 	int has_mode_down_debounce_ms;
 	uint32_t mode_down_debounce_ms;
 	uint32_t real_vblank_ns;
+	int conf_error; /* enum dijun_ltpo_conf_err */
+	int conf_errno; /* captured errno / EMSGSIZE / ENODATA */
 };
 
 struct dijun_vdi_phaseb_env {
@@ -239,6 +271,9 @@ struct dijun_vdi_layer_commit {
 	uint32_t slice_h;        /* Optional coded luma slice height for linear NV12/NV21/P010/P016 (0 = compact height) */
 	uint32_t buffer_size;    /* Optional BufferHandle::size ceiling in bytes (0 = derive from fstat) */
 	uint32_t has_dmta_tail;  /* 1 = trailing 4KB DMTA v4 metadata page confirmed at ceiling */
+	uint8_t dmabuf_sync_skip; /* 1 = uncached heap or no CPU-write usage; skip redundant END|WRITE sync */
+	uint8_t dmabuf_cpu_write; /* 1 = explicit CPU-write linear RGB; bounded fence poll before sync */
+	uint8_t dmabuf_sync_pad[2];
 };
 
 struct dijun_vdi_plane {
@@ -272,6 +307,7 @@ struct dijun_vdi_plane {
 	uint32_t ext_state_prop;
 	uint32_t sharefd_prop;
 	uint32_t sram_prop;
+	uint32_t rch_id_prop;
 	uint32_t cmdlist_node_id_prop;
 
 	/* Stage D1+ PrePQ properties (Video RCH {1,3,7,8}) */
@@ -281,12 +317,31 @@ struct dijun_vdi_plane {
 	uint32_t prepq_scaler_prop;
 	uint32_t prepq_tm_en_prop;
 	uint32_t prepq_tm_prop;
+	/* R4P10-W2: PrePQ blk_pre_3dlut (17x17x17 -> 31,216 B) properties */
+	uint32_t prepq_lut3d_en_prop;
+	uint32_t prepq_lut3d_prop;
 
 	uint32_t active_fb_id;
 	int32_t active_rch_id;
 	uint32_t active_y2r_blob;
 	uint32_t active_scaler_blob;
 	uint32_t active_tm_blob;
+	uint32_t active_lut3d_blob;
+	uint8_t cached_y2r_valid;
+	uint8_t cached_scaler_valid;
+	uint8_t cached_tm_valid;
+	uint8_t cached_lut3d_valid;
+	uint8_t staged_lut3d_active;
+	uint8_t cached_prepq_pad[3];
+	uint64_t cached_lut3d_hash;
+	uint64_t staged_lut3d_hash;
+	struct dijun_dpu_lut_3d_cfg *staged_lut3d_cfg;
+	struct dijun_dpu_csc_matrix_cfg cached_y2r_cfg;
+	struct dijun_dpu_2d_scaler_cfg cached_scaler_cfg;
+	struct dijun_dpu_tm_cfg cached_tm_cfg;
+	int32_t resident_fd;
+	uint8_t resident_fd_valid;
+	uint8_t resident_fd_owned;
 };
 
 struct dijun_wb_connector {
@@ -374,6 +429,16 @@ struct dijun_vdi_hdr_meta_input {
 	uint8_t dyn_data[DIJUN_DP_MAX_METADATA_SIZE];
 };
 
+struct dijun_native_aod_staged_frame {
+	uint32_t valid;
+	uint32_t frame_seq;
+	uint32_t opr_ppm;
+	uint32_t lit_pixels;
+	uint64_t timestamp_ns;
+	int stage_rc;
+	uint32_t *pixels;
+};
+
 struct dijun_vdi {
 	int fd;
 	int shared_fd;     /* 1 = 借用主屏 card0 fd，绝不 close / DROP_MASTER */
@@ -413,6 +478,10 @@ struct dijun_vdi {
 	int pending_mode_due_ms;
 	uint32_t mode_down_debounce_ms;
 	int mode_down_debounce_configured;
+	int mode_last_dir;
+	int mode_last_change_ms;
+	uint32_t mode_flipflop_count;
+	uint32_t mode_osc_guard_blocks;
 	uint32_t frame_commit_count;
 	uint32_t modeset_exec_count;
 	uint32_t modeset_coalesced_count;
@@ -435,6 +504,8 @@ struct dijun_vdi {
 	uint32_t crtc_mul_matrix_en_prop;
 	uint32_t crtc_color_matrix_prop;
 	uint32_t crtc_color_matrix_en_prop;
+	uint32_t crtc_post_3dlut_prop;
+	uint32_t crtc_post_3dlut_en_prop;
 	uint32_t crtc_update_en_prop;
 	uint32_t crtc_ext_state_prop;
 	uint32_t crtc_frame_no_prop;
@@ -481,11 +552,26 @@ struct dijun_vdi {
 	uint32_t color_matrix_blob;
 	int color_transform_en;
 	int color_transform_dirty;
+	uint32_t postpq_deferred_count;
+	int postpq_deferred_set_ms;
+	uint32_t postpq_flush_count;
+	uint8_t postpq_flush_retries;
+	uint8_t client_dmabuf_sync_skip;
+	uint8_t client_dmabuf_cpu_write;
 	struct dijun_dpu_post_matrix_3x4_cfg color_transform_cfg;
 	int gamut_matrix_active;
 	struct dijun_dpu_post_matrix_3x4_cfg gamut_matrix_cfg;
 	int transform_matrix_active;
 	struct dijun_dpu_post_matrix_3x4_cfg transform_matrix_cfg;
+	int effect_matrix_active;
+	struct dijun_dpu_post_matrix_3x4_cfg effect_matrix_cfg;
+	uint32_t effect_state_seq;
+	int32_t effect_color_mode;
+	int32_t effect_xcc_mode;
+	uint32_t effect_flags;
+	int effect_hdr_bypassed;
+	int gamut_hdr_bypassed;
+	char color_state_path_override[256];
 	int mi_disp_hbm_enabled;
 	int mi_disp_flat_mode;
 	int mi_disp_flat_mode_known;
@@ -526,6 +612,10 @@ struct dijun_vdi {
 
 	int powered_on;
 	uint32_t power_mode;
+	uint8_t pre_on_active;
+	uint8_t rch_id_prop_absent_logged;
+	uint8_t pre_on_bl_fallback_applied;
+	uint8_t r3p5p7_pad;
 	int handoff_done;
 	uint32_t commit_count;
 	uint32_t handoff_release_frame;
@@ -600,6 +690,11 @@ struct dijun_vdi {
 	uint32_t phase_b_nonblock_commits;
 	uint32_t phase_b_low_bl_blocks;
 	uint64_t phase_b_last_activity_ms;
+	uint64_t phase_b_last_enter_ms;
+	uint64_t phase_b_last_leave_ms;
+	uint64_t phase_b_last_thrash_ms;
+	uint32_t phase_b_thrash_level;
+	uint32_t phase_b_hysteresis_blocks;
 	uint64_t phase_b_last_ioctl_us;
 	uint64_t phase_b_max_ioctl_us;
 	uint64_t phase_b_fuse_latency_us;
@@ -653,12 +748,15 @@ struct dijun_vdi {
 	uint32_t aod_settle_us;
 	struct dijun_aod_render_stats aod_last_stats;
 
-	uint32_t solid_fb_id[DIJUN_VDI_MAX_SOLID_FBS];
-	uint32_t solid_gem_handle[DIJUN_VDI_MAX_SOLID_FBS];
-	uint32_t solid_pitch[DIJUN_VDI_MAX_SOLID_FBS];
-	uint64_t solid_dumb_size[DIJUN_VDI_MAX_SOLID_FBS];
-	uint32_t solid_color_argb[DIJUN_VDI_MAX_SOLID_FBS];
-	uint8_t solid_color_valid[DIJUN_VDI_MAX_SOLID_FBS];
+	uint32_t solid_fb_id[DIJUN_VDI_MAX_SOLID_FBS][DIJUN_VDI_SOLID_RING];
+	uint32_t solid_gem_handle[DIJUN_VDI_MAX_SOLID_FBS][DIJUN_VDI_SOLID_RING];
+	uint32_t solid_pitch[DIJUN_VDI_MAX_SOLID_FBS][DIJUN_VDI_SOLID_RING];
+	uint64_t solid_dumb_size[DIJUN_VDI_MAX_SOLID_FBS][DIJUN_VDI_SOLID_RING];
+	uint32_t solid_color_argb[DIJUN_VDI_MAX_SOLID_FBS][DIJUN_VDI_SOLID_RING];
+	uint8_t solid_color_valid[DIJUN_VDI_MAX_SOLID_FBS][DIJUN_VDI_SOLID_RING];
+	uint8_t solid_active_idx[DIJUN_VDI_MAX_SOLID_FBS];
+	uint8_t solid_last_committed_idx[DIJUN_VDI_MAX_SOLID_FBS];
+	uint8_t solid_last_committed_valid[DIJUN_VDI_MAX_SOLID_FBS];
 
 	/* cold-boot one-shot Frame-90 splash dumb FB (0 daily wake-up pollution, 0 steady-state RAM) */
 	uint32_t splash_fb_id[2];
@@ -676,6 +774,164 @@ struct dijun_vdi {
 	uint32_t video_dyn_hdr_p5_gpu_routed;
 	uint32_t video_dyn_hdr_p7fel_gpu_routed;
 	uint32_t video_fallback_count;
+
+	/* Alpha R4-B1 (R4-07): DP-1 4-tier mode & 2s throttled diagnostic snapshot */
+	uint64_t dp_diag_last_log_ms;
+	int dp_diag_last_mode;
+	uint32_t dp_diag_snapshot_count;
+	uint32_t dp_mirror_afbc_scaler_skips;
+
+	/* Alpha R4-B1 (P0-1): PrePQ blob content-dedup cache telemetry */
+	uint32_t prepq_y2r_blob_creates;
+	uint32_t prepq_y2r_blob_cache_hits;
+	uint32_t prepq_scaler_blob_creates;
+	uint32_t prepq_scaler_blob_cache_hits;
+	uint32_t prepq_tm_blob_creates;
+	uint32_t prepq_tm_blob_cache_hits;
+	/* R4P10-W2: PrePQ blk_pre_3dlut blob cache & SpatialDap Vision 3DLUT telemetry */
+	uint32_t prepq_lut3d_blob_creates;
+	uint32_t prepq_lut3d_blob_cache_hits;
+	uint32_t mi_disp_feat_unsupported_mask;
+	struct dijun_dyn_hdr_display_cfg dyn_hdr_disp_cfg;
+	dijun_dyn_hdr_lut_provider_fn dyn_hdr_lut_provider;
+	void *dyn_hdr_lut_provider_user;
+	uint32_t dyn_hdr_lut_source_last;
+	uint32_t dyn_hdr_drm_rejected_count;
+	uint32_t dyn_hdr_gpu_reshape_count;
+	uint32_t dyn_hdr_hw_3dlut_staged_count;
+	uint32_t dyn_hdr_hw_3dlut_applied_count;
+	uint32_t dyn_hdr_hw_3dlut_commit_fail_count;
+	uint8_t mi_disp_unverified_hdr_feat_enabled; /* R4P10 P1-09: default 0 (cmds 27/34 disabled) */
+
+	/* Alpha R4-B1 (R4-08B): Screen-off / AOD fingerprint glow animation overlay */
+	struct dijun_aod_fp_anim_cache fp_anim_cache;
+	char fp_anim_root_override[256];
+	char fp_anim_theme_override[40];
+	uint8_t fp_anim_active;
+	uint8_t fp_anim_restore_aod_on_stop;
+	uint8_t fp_anim_restore_off_on_stop;
+	uint8_t fp_anim_saved_doze_bl_valid;
+	uint8_t fp_anim_saved_doze_bl_mode;
+	uint8_t fp_anim_boosted_hbm;
+	uint8_t fp_anim_dirty_valid[2];
+	uint8_t fp_anim_base_valid[2];
+	uint8_t fp_anim_base_with_aod[2];
+	uint32_t fp_anim_cur_frame;
+	uint32_t fp_anim_frames_committed;
+	uint32_t fp_anim_start_count;
+	uint32_t fp_anim_stop_count;
+	uint32_t fp_anim_hbm_boost_count;
+	uint32_t fp_anim_hbm_restore_count;
+	uint32_t fp_anim_partial_blits;
+	uint32_t fp_anim_base_shift_step[2];
+	uint32_t fp_anim_base_width[2];
+	uint32_t fp_anim_base_height[2];
+	uint32_t fp_anim_base_env_key[2];
+	int32_t fp_anim_dirty_x0[2];
+	int32_t fp_anim_dirty_y0[2];
+	int32_t fp_anim_dirty_x1[2];
+	int32_t fp_anim_dirty_y1[2];
+	uint64_t fp_anim_start_ms;
+	uint64_t fp_anim_step_start_ms;
+	uint64_t fp_anim_last_step_ms;
+	struct dijun_aod_fp_anim_stats fp_anim_last_stats;
+
+	/* R4P8-D1: Urgent PRE_ON/ON waiter callback & post-off preemption telemetry */
+	int (*urgent_wake_cb)(void *user);
+	void *urgent_wake_user;
+	uint32_t post_off_preempt_yields;
+	uint32_t aod_short_dwell_ignored;
+
+	/* R4P8-D1-R4: Explicit LTPO hot-reload error state & fallback tracking */
+	int ltpo_conf_was_present;
+	int ltpo_conf_last_error;
+	int ltpo_conf_last_errno;
+	uint32_t ltpo_conf_reload_errors;
+
+	/* R4P10-W3 / R4P10-S2 P1-05: Native Huawei AOD (Route A) frame bridge & unlocked staging */
+	char native_aod_frame_path_override[256];
+	char native_aod_status_path_override[256];
+	uint8_t native_aod_frame_active;
+	uint8_t native_aod_last_used;
+	uint8_t native_aod_defer_status_write;
+	uint8_t native_aod_status_dirty;
+	uint32_t native_aod_frame_seq;
+	uint32_t native_aod_latched_seq;
+	uint32_t native_aod_hit_count;
+	uint32_t native_aod_fallback_count;
+	uint32_t native_aod_staged_hit_count;
+	uint32_t native_aod_deferred_status_flushes;
+	uint32_t native_aod_max_opr_ppm;
+	uint64_t native_aod_max_age_ns;
+	uint32_t fp_anim_base_native_seq[2];
+	const struct dijun_native_aod_staged_frame *native_aod_staged;
+	struct dijun_native_aod_status_snap native_aod_pending_status;
+	char native_aod_pending_status_path[256];
+
+	/* R4P9-D1-Next: Synchronous frame-merged modeset, resident sharefd & HGM VSync ownership */
+	int32_t last_client_format;
+	int32_t active_client_fd;
+	uint8_t active_client_fd_valid;
+	uint8_t active_client_fd_owned;
+	uint8_t deferred_modeset_pending;
+	uint32_t deferred_mode_id;
+	uint32_t deferred_mode_blob;
+	int deferred_modeset_set_ms;
+	uint32_t deferred_modeset_fail_count;
+	uint32_t deferred_modeset_timeout_flushes;
+	uint8_t frame_prepare_in_flight;
+	uint8_t entry_managed_layers;
+	uint8_t active_stream_has_layers;
+	int last_frame_commit_ms;
+	uint8_t hgm_owns_vsync;
+
+	/* R4P10-W5 P2 / R4P10-S2 P1-16 & P2-04: 4 KiB lockless seqlock frame telemetry page */
+	char frame_telemetry_path_override[256];
+	struct dijun_frame_telemetry_page *frame_telemetry_page;
+	uint64_t frame_telemetry_last_try_ns;
+	uint64_t frame_telemetry_last_present_ns;
+	uint64_t frame_telemetry_total_commits;
+	uint64_t frame_telemetry_total_janks;
+	uint32_t frame_telemetry_jank_streak;
+	uint32_t frame_telemetry_write_errors;
+	uint32_t frame_telemetry_writer_epoch;
+	uint32_t frame_telemetry_last_seq;
+
+	/* R4P10-S2 P1-21: thermal_scene.state v2 display policy consumer */
+	char thermal_scene_path_override[256];
+	uint32_t thermal_bl_cap_pct;        /* 20..100 (100 = unclamped) */
+	uint32_t thermal_hz_cap;            /* 0 = unclamped, else e.g. 60/90 */
+	uint64_t thermal_last_poll_ms;
+	uint64_t thermal_last_hb_ms;
+	uint32_t thermal_last_ttl_ms;
+	uint8_t thermal_cap_active;         /* 1 iff valid v2 & dijun_r4p10_perf_hb_is_alive */
+	uint8_t thermal_unclamped_mode_valid;
+	uint32_t thermal_unclamped_mode_id;
+	uint32_t thermal_bl_clamp_count;
+	uint32_t thermal_hz_clamp_count;
+	uint32_t thermal_hb_expired_count;
+
+	/* R8-r10 Stage 1D: CIE 2015 persist calibration + DPU PostPQ 17x17x17 3DLUT */
+	char cie2015_persist_dir_override[256];
+	char cie2015_wp_info_path_override[256];
+	uint32_t post_3dlut_blob;
+	uint64_t post_3dlut_hash;
+	int post_3dlut_en;
+	int post_3dlut_dirty;
+	int post_3dlut_hdr_bypassed;
+	int cie2015_prefer_d75;
+	int cie2015_profile_active;
+	int cie2015_last_status;
+	uint32_t post_3dlut_blob_creates;
+	uint32_t post_3dlut_blob_cache_hits;
+	uint32_t cie2015_fallback_count;
+
+	/* R8-r10 Stage 1D: mi_disp GIR(19) / DC(8) / DC_BACKLIGHT(18) / DBI(20) control */
+	struct dijun_mi_disp_ctrl_state mi_disp_ctrl;
+	uint32_t last_hw_bl_dbv;
+
+	/* R8-r10 Stage 1D: (821, 230) ALS ROI seqlock producer */
+	struct dijun_als_roi_producer als_roi;
 };
 
 struct dijun_vdi_probe {
@@ -715,6 +971,8 @@ struct dijun_vdi_phaseb_job {
 	struct dijun_dpu_plane_ext_state_618 plane_ext[DIJUN_VDI_MAX_PLANES];
 	struct dijun_dpu_sram_param plane_sram[DIJUN_VDI_MAX_PLANES];
 	struct dijun_vdi_atomic_req req;
+	int32_t owned_fds[DIJUN_VDI_MAX_PLANES];
+	uint32_t owned_fd_count;
 	int ioctl_rc;
 	int ioctl_errno;
 	uint64_t elapsed_us;
@@ -730,7 +988,12 @@ void dijun_vdi_detach_external(struct dijun_vdi *dp);
 int dijun_vdi_get_edid(struct dijun_vdi *v, uint8_t *buf, uint32_t cap, uint32_t *out_len);
 
 int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id);
+int dijun_vdi_flush_deferred_mode(struct dijun_vdi *v, int force_now);
+int dijun_vdi_get_active_mode(const struct dijun_vdi *v, uint32_t *out_active_mode,
+	uint32_t *out_target_mode, uint8_t *out_deferred);
+uint64_t dijun_vdi_get_active_vblank_period_ns(const struct dijun_vdi *v);
 int dijun_vdi_power_on(struct dijun_vdi *v);
+int dijun_vdi_power_pre_on(struct dijun_vdi *v);
 int dijun_vdi_power_off(struct dijun_vdi *v);
 int dijun_vdi_set_power_status(struct dijun_vdi *v, int32_t ohos_status);
 int dijun_vdi_get_power(struct dijun_vdi *v, int32_t *status);
@@ -777,12 +1040,24 @@ int32_t dijun_dpu_pick_rch_from_pool(int need_video, int is_yuv, int rot90,
 	uint16_t *io_free_video_mask, uint16_t *io_free_gfx_mask);
 int dijun_dpu_build_2d_scaler_cfg(int32_t scale_in_w, int32_t scale_in_h,
 	int32_t dst_w, int32_t dst_h, struct dijun_dpu_2d_scaler_cfg *out);
+int dijun_vdi_compute_mirror_letterbox(int32_t src_w, int32_t src_h,
+	int32_t crtc_w, int32_t crtc_h,
+	int32_t *out_dst_x, int32_t *out_dst_y,
+	int32_t *out_dst_w, int32_t *out_dst_h);
 int dijun_vdi_scale_supported(const struct dijun_vdi *v, int plane_index,
 	int is_yuv, int32_t src_w, int32_t src_h, int32_t dst_w, int32_t dst_h);
 int dijun_vdi_sanitize_layer_rects(const struct dijun_vdi *v,
 	struct dijun_vdi_layer_commit *lc);
 int dijun_vdi_read_max_hw_planes(int override_val);
+int dijun_vdi_parse_dp_mirror_mode(const char *val, int *out_mode);
+const char *dijun_vdi_dp_mirror_mode_name(int mode);
+int dijun_vdi_read_dp_mirror_mode(int mode_override, int legacy_ext_override);
 int dijun_vdi_read_dp_extended_mode(int override_val);
+void dijun_vdi_dp_log_diag_snapshot(struct dijun_vdi *dp, int mode, int32_t rch_id,
+	int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
+	int32_t dst_x, int32_t dst_y, int32_t dst_w, int32_t dst_h,
+	uint64_t modifier, int scaler_en, int commit_rc,
+	uint32_t ok_count, uint32_t err_count, int force);
 
 /* Hardware Writeback (WB0 online clone & WB1 offline CRTC-2, SPEC §3) */
 int dijun_vdi_wb_init(struct dijun_wb_engine *wb, int drm_fd);
@@ -819,6 +1094,7 @@ int dijun_vdi_unregister_hw_vsync_fd(int fd, uint32_t crtc_id, uint32_t event_ty
 #define DIJUN_SMART_AOD_CONF_PATH "/data/vendor/dijun/smart_aod.conf"
 #define DIJUN_SMART_AOD_RO_CONF_PATH "/vendor/etc/dijun/smart_aod.conf.default"
 #define DIJUN_AOD_GESTURE_CONF_PATH "/data/vendor/dijun/aod_gesture.conf"
+#define DIJUN_UNATTENDED_MODE_PATH "/data/vendor/dijun/unattended_mode"
 #define DIJUN_AOD_CONTROL_PATH "/data/local/tmp/dijun_aod.enable"
 #define DIJUN_MI_DISP_DOZE_BL_PATH "/sys/class/mi_display/disp-DSI-0/doze_brightness"
 #define DIJUN_MI_DISP_PARAM_PATH "/sys/class/mi_display/disp-DSI-0/disp_param"
@@ -827,6 +1103,8 @@ int dijun_vdi_unregister_hw_vsync_fd(int fd, uint32_t crtc_id, uint32_t event_ty
 #define DIJUN_DOZE_BL_LBM 2u
 #define DIJUN_AOD_DOZE_LBM_DBV 35u
 #define DIJUN_AOD_DOZE_HBM_DBV 300u
+#define DIJUN_PRE_ON_WAKE_GATE_MS 50u
+#define DIJUN_PRE_ON_ANIM_HW_BL DIJUN_AOD_DOZE_HBM_DBV
 #define DIJUN_AOD_MAX_PERCENT 2u
 #define DIJUN_AOD_MAX_HW_BL 327u
 #define DIJUN_AOD_MAX_HDI_BL 1310u
@@ -858,6 +1136,8 @@ int dijun_vdi_unregister_hw_vsync_fd(int fd, uint32_t crtc_id, uint32_t event_ty
 
 /* LTPO Phase B async DDIC self-refresh & Post-W48 content cadence lock API */
 void dijun_vdi_ltpo_read_conf(struct dijun_vdi_ltpo_conf *out);
+void dijun_vdi_apply_ltpo_conf(struct dijun_vdi *v,
+	const struct dijun_vdi_ltpo_conf *cfg, int is_init);
 void dijun_vdi_ltpo_touch_boost(struct dijun_vdi *v, uint64_t now_ns);
 void dijun_vdi_ltpo_observe_video_frame(struct dijun_vdi *v, uint64_t now_ns);
 uint32_t dijun_vdi_ltpo_recommend_hz(struct dijun_vdi *v, uint64_t now_ns);
@@ -869,6 +1149,7 @@ int dijun_vdi_phaseb_prepare_job(struct dijun_vdi *v,
 	int dp_active, int wb_active,
 	struct dijun_vdi_phaseb_job *job);
 void dijun_vdi_phaseb_execute_job(struct dijun_vdi_phaseb_job *job);
+void dijun_vdi_phaseb_release_job_fds(struct dijun_vdi_phaseb_job *job);
 int dijun_vdi_phaseb_complete_job(struct dijun_vdi *v,
 	const struct dijun_vdi_phaseb_job *job,
 	int gen_current);
@@ -878,6 +1159,7 @@ const char *dijun_vdi_phaseb_fuse_reason_name(uint32_t reason);
 uint64_t dijun_vdi_phaseb_pack_cap(const struct dijun_vdi *v);
 uint64_t dijun_vdi_phaseb_pack_state(const struct dijun_vdi *v);
 
+uint32_t dijun_vdi_sanitize_refresh_hz(const struct dijun_vdi *v, uint32_t req_hz);
 uint64_t dijun_vdi_get_vblank_period_ns(const struct dijun_vdi *v);
 uint64_t dijun_vdi_get_mode_period_ns(const struct dijun_vdi *v, uint32_t mode_id);
 uint32_t dijun_vdi_pick_doze_mode_id(const struct dijun_vdi *v);
@@ -901,6 +1183,23 @@ void dijun_vdi_bootanim_backlight_tick(struct dijun_vdi *v, int from_commit);
 int dijun_vdi_aod_tick_and_guard(struct dijun_vdi *v);
 int dijun_vdi_enter_hw_aod_gram(struct dijun_vdi *v);
 int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg *msg);
+void dijun_vdi_fp_anim_set_paths(struct dijun_vdi *v, const char *root_dir,
+	const char *theme_override);
+void dijun_vdi_native_aod_set_paths(struct dijun_vdi *v, const char *frame_path,
+	const char *status_path);
+void dijun_vdi_native_aod_get_config(const struct dijun_vdi *v,
+	char *out_frame_path, size_t frame_cap,
+	char *out_status_path, size_t status_cap,
+	uint32_t *out_max_opr_ppm, uint64_t *out_max_age_ns);
+int dijun_vdi_native_aod_stage_frame_unlocked(const char *frame_path,
+	uint32_t max_opr_ppm, uint64_t max_age_ns, uint64_t now_ns,
+	struct dijun_native_aod_staged_frame *out);
+void dijun_vdi_native_aod_stage_free(struct dijun_native_aod_staged_frame *staged);
+void dijun_vdi_native_aod_write_status_unlocked(const char *dst_path,
+	const struct dijun_native_aod_status_snap *snap);
+int dijun_vdi_fp_anim_start(struct dijun_vdi *v);
+int dijun_vdi_fp_anim_step(struct dijun_vdi *v);
+int dijun_vdi_fp_anim_stop(struct dijun_vdi *v, int restore_prev_state);
 
 /* 色域、PostPQ 3x4 色彩矩阵、mi_display 十进制 lux 与 HDR 元数据 */
 int dijun_vdi_get_hdr_caps(struct dijun_vdi *v, struct dijun_vdi_hdr_caps *out);
@@ -913,14 +1212,72 @@ int dijun_vdi_set_color_gamut(struct dijun_vdi *v, int32_t gamut);
 int dijun_vdi_set_color_transform(struct dijun_vdi *v, const float *matrix, uint32_t count);
 int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,
 	const struct dijun_dpu_post_matrix_3x4_cfg *cfg, int enable);
+int dijun_vdi_flush_deferred_postpq(struct dijun_vdi *v, int force_now);
+void dijun_vdi_set_color_state_path(struct dijun_vdi *v, const char *path);
+int dijun_vdi_set_color_effect_matrix(struct dijun_vdi *v,
+	const struct dijun_dpu_post_matrix_3x4_cfg *cfg, int enable,
+	uint32_t seq, int32_t color_mode, int32_t xcc_mode, uint32_t flags);
+int dijun_vdi_reload_color_effect_state(struct dijun_vdi *v);
+int dijun_vdi_refresh_color_postpq(struct dijun_vdi *v);
 int dijun_vdi_set_hdr_metadata(struct dijun_vdi *v, const struct dijun_vdi_hdr_meta_input *in);
 void dijun_vdi_clear_hdr_metadata(struct dijun_vdi *v);
+
+/* R4P10-W2: Cleartext SpatialDap Vision blk_pre_3dlut (31,216 B) hardware closure API */
+int dijun_vdi_set_plane_lut3d(struct dijun_vdi *v, uint32_t plane_index,
+	const struct dijun_dpu_lut_3d_cfg *cfg);
+void dijun_vdi_clear_plane_lut3d(struct dijun_vdi *v, uint32_t plane_index);
+void dijun_vdi_set_dyn_hdr_lut_provider(struct dijun_vdi *v,
+	dijun_dyn_hdr_lut_provider_fn fn, void *user);
+int dijun_vdi_load_dyn_hdr_cfg(struct dijun_vdi *v, const char *cfg_path);
+int dijun_vdi_apply_dyn_hdr_3dlut(struct dijun_vdi *v, uint32_t plane_index,
+	const struct dijun_dyn_hdr_rpu_meta *rpu, enum dijun_dyn_hdr_route *out_route);
+void dijun_vdi_set_mi_disp_hdr_feat_optin(struct dijun_vdi *v, int enable);
+
+/* R4P10-S2 P1-21: thermal_scene.state v2 display cap consumer API */
+void dijun_vdi_set_thermal_scene_path(struct dijun_vdi *v, const char *path);
+uint32_t dijun_vdi_thermal_clamp_level_pct(uint32_t level, uint32_t bl_cap_pct);
+uint32_t dijun_vdi_thermal_effective_bl_cap_pct(const struct dijun_vdi *v);
+uint32_t dijun_vdi_thermal_effective_hz_cap(const struct dijun_vdi *v);
+int dijun_vdi_refresh_thermal_scene_cap(struct dijun_vdi *v, uint64_t now_mono_ms);
 
 const char *dijun_vdi_stage_name(int stage);
 int dijun_vdi_backlight_get(uint32_t *level);
 int dijun_vdi_backlight_set(uint32_t level);
+int dijun_vdi_backlight_write_nonzero_standalone(uint32_t level,
+	int *io_hbm_enabled, uint32_t *out_hw);
 uint32_t dijun_vdi_backlight_map_to_hw(uint32_t level, uint32_t hw_max);
 uint32_t dijun_vdi_backlight_map_from_hw(uint32_t hw, uint32_t hw_max);
+void dijun_vdi_invalidate_borrowed_fd(struct dijun_vdi *v, int32_t closing_fd);
+int dijun_vdi_eval_aod_param_active(const char *persist_sw, const char *aod_svc_pid,
+	int has_dev_aod);
+
+/* R4P10-W5 P2: 4 KiB lockless seqlock frame telemetry publisher helpers */
+void dijun_vdi_set_frame_telemetry_path(struct dijun_vdi *v, const char *path);
+int dijun_vdi_publish_frame_telemetry_now(struct dijun_vdi *v,
+	uint64_t commit_ts_ns, uint64_t present_ts_ns,
+	uint32_t refresh_hz, uint32_t layer_count, uint32_t power_on);
+
+/* R8-r10 Stage 1D: CIE 2015 persist calibration & DPU PostPQ 17x17x17 3DLUT API */
+void dijun_vdi_set_cie2015_paths(struct dijun_vdi *v, const char *persist_dir,
+	const char *wp_info_path);
+int dijun_vdi_set_postpq_3dlut(struct dijun_vdi *v,
+	const struct dijun_dpu_lut_3d_cfg *cfg, int enable);
+int dijun_vdi_apply_cie2015_for_gamut(struct dijun_vdi *v, int32_t gamut, int prefer_d75);
+
+/* R8-r10 Stage 1D: mi_disp GIR(19) / DC(8) / DC_BACKLIGHT(18) / DBI(20) API */
+int dijun_vdi_set_mi_disp_dc(struct dijun_vdi *v, int enable);
+int dijun_vdi_set_mi_disp_dc_backlight(struct dijun_vdi *v, uint32_t hw_bl);
+int dijun_vdi_set_mi_disp_gir_policy(struct dijun_vdi *v, uint32_t policy);
+int dijun_vdi_set_mi_disp_dbi_enable(struct dijun_vdi *v, int enable);
+int dijun_vdi_update_mi_disp_dbi_temp(struct dijun_vdi *v, int32_t temp_c);
+int dijun_vdi_set_mi_disp_dbi_raw(struct dijun_vdi *v, uint32_t raw_val);
+
+/* R8-r10 Stage 1D: (821, 230) ALS ROI producer configuration & WB callback API */
+void dijun_vdi_als_roi_set_paths(struct dijun_vdi *v, const char *shm_path,
+	const char *conf_path);
+void dijun_vdi_als_roi_set_enabled(struct dijun_vdi *v, int enable);
+void dijun_vdi_als_roi_set_wb_callback(struct dijun_vdi *v,
+	dijun_als_roi_wb_readback_fn cb, void *user);
 
 #ifdef __cplusplus
 }

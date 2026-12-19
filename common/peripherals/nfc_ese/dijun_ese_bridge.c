@@ -41,6 +41,7 @@
 #define ESE_BRIDGE_TAG          "w49f-t5-ese-failclosed-20261130"
 #define ESE_DIAG_CAP_BYTES      (128 * 1024)
 #define ESE_MAX_LOGICAL_CHANS   4U
+#define ESE_MAX_ACTIVE_CLIENTS  64U
 #define AIDL_FLAG_CLEAR_BUF     0x10000000U
 
 #define ESE_AIDL_SVC_NAME       "android.hardware.secure_element.ISecureElement/eSE1"
@@ -164,6 +165,7 @@ static void ese_diag_log(const struct ese_cfg *cfg, const char *fmt, ...)
     pthread_mutex_unlock(&g_diag_mu);
 }
 
+__attribute__((unused))
 static void on_sig(int sig)
 {
     (void)sig;
@@ -175,6 +177,7 @@ static void on_sig(int sig)
     }
 }
 
+__attribute__((unused))
 static int ensure_parent_dir(const char *path)
 {
     char tmp[256];
@@ -299,11 +302,20 @@ static void binder_api_load(struct binder_api *b)
     }
 }
 
+struct ese_client_slot {
+    int       in_use;
+    int       exited;
+    int       cfd;
+    pthread_t tid;
+};
+
 struct ese_state {
     const struct ese_cfg *cfg;
     struct binder_api bapi;
     struct AIBinder *hw_svc;
     int initialized;
+    uint32_t init_ref_count;
+    uint64_t init_cids[ESE_MAX_ACTIVE_CLIENTS];
     int hw_online;
     int basic_open;
     uint64_t basic_owner_cid;
@@ -313,6 +325,13 @@ struct ese_state {
     uint32_t reaped_channels;
     uint32_t nfc_pwr_proxy_calls;
     pthread_mutex_t mu;
+
+    /* P1-19: Active client connection registry for ordered drain before dlclose/destroy */
+    pthread_mutex_t client_mu;
+    pthread_cond_t  client_cv;
+    int             clients_stopping;
+    uint32_t        active_clients;
+    struct ese_client_slot clients[ESE_MAX_ACTIVE_CLIENTS];
 };
 
 static int hw_try_connect_locked(struct ese_state *st)
@@ -328,6 +347,15 @@ static int hw_try_connect_locked(struct ese_state *st)
     if (st->hw_svc && st->bapi.loaded) {
         st->bapi.AIBinder_decStrong(st->hw_svc);
         st->hw_svc = NULL;
+        /* Stage 5A R5 [P2-1]: Remote Binder died/restarted; purge stale channel ownership
+         * and initialization refs so no client acts on dead server handles. */
+        st->initialized = 0;
+        st->init_ref_count = 0U;
+        memset(st->init_cids, 0, sizeof(st->init_cids));
+        st->basic_open = 0;
+        st->basic_owner_cid = 0ULL;
+        memset(st->logical_open, 0, sizeof(st->logical_open));
+        memset(st->logical_owner_cid, 0, sizeof(st->logical_owner_cid));
     }
     st->hw_online = 0;
     if (!st->bapi.loaded) {
@@ -492,26 +520,71 @@ static int hw_aidl_reset_locked(struct ese_state *st)
     return rc;
 }
 
-static void ese_reap_client_channels(struct ese_state *st, uint64_t client_id)
+static int ese_init_ref_add_locked(struct ese_state *st, uint64_t client_id)
+{
+    if (!st || client_id == 0ULL) return DIJUN_SE_ERR_INVALID_ARG;
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        if (st->init_cids[i] == client_id) {
+            st->initialized = 1;
+            return DIJUN_SE_OK;
+        }
+    }
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        if (st->init_cids[i] == 0ULL) {
+            st->init_cids[i] = client_id;
+            st->init_ref_count++;
+            st->initialized = 1;
+            return DIJUN_SE_OK;
+        }
+    }
+    return DIJUN_SE_ERR_UNAVAILABLE;
+}
+
+static void ese_init_ref_remove_locked(struct ese_state *st, uint64_t client_id)
 {
     if (!st || client_id == 0ULL) return;
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        if (st->init_cids[i] == client_id) {
+            st->init_cids[i] = 0ULL;
+            if (st->init_ref_count > 0U) {
+                st->init_ref_count--;
+            }
+            break;
+        }
+    }
+    if (st->init_ref_count == 0U) {
+        st->initialized = 0;
+    }
+}
+
+static uint32_t ese_reap_client_channels_locked(struct ese_state *st, uint64_t client_id, int close_hw)
+{
+    if (!st || client_id == 0ULL) return 0U;
     uint32_t reaped = 0U;
-    pthread_mutex_lock(&st->mu);
     if (st->basic_open && st->basic_owner_cid == client_id) {
-        (void)hw_aidl_close_channel_locked(st, 0U);
+        if (close_hw) (void)hw_aidl_close_channel_locked(st, 0U);
         st->basic_open = 0;
         st->basic_owner_cid = 0ULL;
         reaped++;
     }
     for (uint32_t i = 0U; i < ESE_MAX_LOGICAL_CHANS; ++i) {
         if (st->logical_open[i] && st->logical_owner_cid[i] == client_id) {
-            (void)hw_aidl_close_channel_locked(st, (uint8_t)(i + 1U));
+            if (close_hw) (void)hw_aidl_close_channel_locked(st, (uint8_t)(i + 1U));
             st->logical_open[i] = 0U;
             st->logical_owner_cid[i] = 0ULL;
             reaped++;
         }
     }
     st->reaped_channels += reaped;
+    return reaped;
+}
+
+static void ese_reap_client_channels(struct ese_state *st, uint64_t client_id)
+{
+    if (!st || client_id == 0ULL) return;
+    pthread_mutex_lock(&st->mu);
+    uint32_t reaped = ese_reap_client_channels_locked(st, client_id, 1);
+    ese_init_ref_remove_locked(st, client_id);
     uint32_t total_reaped = st->reaped_channels;
     pthread_mutex_unlock(&st->mu);
     if (reaped > 0U) {
@@ -561,24 +634,26 @@ static int handle_ese_request(struct ese_state *st,
 
     case DIJUN_ESE_MSG_INIT:
         if (!avail) {
-            st->initialized = 0;
             rc = DIJUN_SE_ERR_UNAVAILABLE;
         } else {
-            st->initialized = 1;
-            st->basic_open = 0;
-            st->basic_owner_cid = 0ULL;
-            memset(st->logical_open, 0, sizeof(st->logical_open));
-            memset(st->logical_owner_cid, 0, sizeof(st->logical_owner_cid));
-            rc = DIJUN_SE_OK;
+            /* Multi-client isolation: INIT is idempotent once initialized so a second
+             * client (e.g. dijun_anco_s4b_uwb_ese_broker) NEVER wipes active global
+             * basic_open / logical_open[] tracking belonging to se_service or other clients. */
+            int was_init = st->initialized;
+            rc = ese_init_ref_add_locked(st, client_id);
+            if (rc == DIJUN_SE_OK && !was_init) {
+                st->basic_open = 0;
+                st->basic_owner_cid = 0ULL;
+                memset(st->logical_open, 0, sizeof(st->logical_open));
+                memset(st->logical_owner_cid, 0, sizeof(st->logical_owner_cid));
+            }
         }
         break;
 
     case DIJUN_ESE_MSG_UNINIT:
-        st->initialized = 0;
-        st->basic_open = 0;
-        st->basic_owner_cid = 0ULL;
-        memset(st->logical_open, 0, sizeof(st->logical_open));
-        memset(st->logical_owner_cid, 0, sizeof(st->logical_owner_cid));
+        /* Stage 5A R5 [P2-1]: Release ONLY caller cid's channels and decrement its init ref. */
+        (void)ese_reap_client_channels_locked(st, client_id, avail);
+        ese_init_ref_remove_locked(st, client_id);
         rc = DIJUN_SE_OK;
         break;
 
@@ -676,6 +751,7 @@ static int handle_ese_request(struct ese_state *st,
     return rc;
 }
 
+__attribute__((unused))
 static int check_peer_cred(int cli_fd, const struct ese_cfg *cfg)
 {
     struct ucred cred;
@@ -699,7 +775,14 @@ struct client_thread_arg {
     struct ese_state *st;
     int cli_fd;
     uint64_t client_id;
+    int slot; /* >= 0 when registered in st->clients[] */
 };
+
+static int ese_client_should_stop(const struct ese_state *st)
+{
+    return (is_stopped() ||
+            (st && __atomic_load_n(&st->clients_stopping, __ATOMIC_ACQUIRE) != 0)) ? 1 : 0;
+}
 
 static void *serve_client_thread(void *arg)
 {
@@ -707,12 +790,13 @@ static void *serve_client_thread(void *arg)
     struct ese_state *st = ta->st;
     int cfd = ta->cli_fd;
     uint64_t cid = ta->client_id;
+    int slot = ta->slot;
     free(ta);
 
     uint8_t req_buf[DIJUN_ESE_MAX_PAYLOAD];
     uint8_t rsp_buf[DIJUN_ESE_MAX_PAYLOAD];
 
-    while (!is_stopped()) {
+    while (!ese_client_should_stop(st)) {
         struct dijun_ese_hdr hdr;
         if (read_full(cfd, &hdr, sizeof(hdr)) != 0) break;
         if (hdr.magic != DIJUN_ESE_MAGIC || hdr.payload_len > sizeof(req_buf)) break;
@@ -739,10 +823,168 @@ static void *serve_client_thread(void *arg)
     }
 
     ese_reap_client_channels(st, cid);
+
+    if (slot >= 0 && (uint32_t)slot < ESE_MAX_ACTIVE_CLIENTS) {
+        /* Clear slot cfd under client_mu BEFORE close(cfd) to prevent fd reuse shutdown race. */
+        pthread_mutex_lock(&st->client_mu);
+        st->clients[slot].cfd = -1;
+        pthread_mutex_unlock(&st->client_mu);
+    }
+
     close(cfd);
+
+    if (slot >= 0 && (uint32_t)slot < ESE_MAX_ACTIVE_CLIENTS) {
+        pthread_mutex_lock(&st->client_mu);
+        st->clients[slot].exited = 1;
+        if (st->active_clients > 0U) st->active_clients--;
+        pthread_cond_broadcast(&st->client_cv);
+        pthread_mutex_unlock(&st->client_mu);
+    }
     return NULL;
 }
 
+static void ese_state_init(struct ese_state *st, const struct ese_cfg *cfg)
+{
+    memset(st, 0, sizeof(*st));
+    st->cfg = cfg;
+    pthread_mutex_init(&st->mu, NULL);
+    pthread_mutex_init(&st->client_mu, NULL);
+    pthread_cond_init(&st->client_cv, NULL);
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        st->clients[i].cfd = -1;
+    }
+}
+
+static void ese_reap_exited_clients(struct ese_state *st)
+{
+    pthread_t done_tids[ESE_MAX_ACTIVE_CLIENTS];
+    uint32_t done_cnt = 0U;
+
+    pthread_mutex_lock(&st->client_mu);
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        if (st->clients[i].in_use && st->clients[i].exited) {
+            done_tids[done_cnt++] = st->clients[i].tid;
+            st->clients[i].in_use = 0;
+            st->clients[i].exited = 0;
+            st->clients[i].cfd = -1;
+        }
+    }
+    pthread_mutex_unlock(&st->client_mu);
+
+    for (uint32_t i = 0U; i < done_cnt; ++i) {
+        (void)pthread_join(done_tids[i], NULL);
+    }
+}
+
+static int ese_spawn_client(struct ese_state *st, int cfd)
+{
+    if (!st || cfd < 0) return -EINVAL;
+    ese_reap_exited_clients(st);
+
+    struct client_thread_arg *ta = (struct client_thread_arg *)malloc(sizeof(*ta));
+    if (!ta) {
+        close(cfd);
+        return -ENOMEM;
+    }
+
+    pthread_mutex_lock(&st->mu);
+    uint64_t cid = ++st->next_client_id;
+    pthread_mutex_unlock(&st->mu);
+
+    int rc = 0;
+    pthread_mutex_lock(&st->client_mu);
+    if (__atomic_load_n(&st->clients_stopping, __ATOMIC_ACQUIRE) != 0 || is_stopped()) {
+        rc = -ESHUTDOWN;
+    } else {
+        int slot = -1;
+        for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+            if (!st->clients[i].in_use) {
+                slot = (int)i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            rc = -EAGAIN;
+        } else {
+            ta->st = st;
+            ta->cli_fd = cfd;
+            ta->client_id = cid;
+            ta->slot = slot;
+            st->clients[slot].in_use = 1;
+            st->clients[slot].exited = 0;
+            st->clients[slot].cfd = cfd;
+            st->active_clients++;
+            int trc = pthread_create(&st->clients[slot].tid, NULL, serve_client_thread, ta);
+            if (trc != 0) {
+                st->clients[slot].in_use = 0;
+                st->clients[slot].cfd = -1;
+                st->active_clients--;
+                rc = -trc;
+            }
+        }
+    }
+    pthread_mutex_unlock(&st->client_mu);
+
+    if (rc != 0) {
+        free(ta);
+        close(cfd);
+    }
+    return rc;
+}
+
+static void ese_stop_and_drain_clients(struct ese_state *st)
+{
+    if (!st) return;
+    pthread_t join_tids[ESE_MAX_ACTIVE_CLIENTS];
+    uint32_t join_cnt = 0U;
+
+    pthread_mutex_lock(&st->client_mu);
+    __atomic_store_n(&st->clients_stopping, 1, __ATOMIC_RELEASE);
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        if (st->clients[i].in_use && st->clients[i].cfd >= 0) {
+            (void)shutdown(st->clients[i].cfd, SHUT_RDWR);
+        }
+    }
+    while (st->active_clients > 0U) {
+        pthread_cond_wait(&st->client_cv, &st->client_mu);
+    }
+    for (uint32_t i = 0U; i < ESE_MAX_ACTIVE_CLIENTS; ++i) {
+        if (st->clients[i].in_use) {
+            join_tids[join_cnt++] = st->clients[i].tid;
+            st->clients[i].in_use = 0;
+            st->clients[i].exited = 0;
+            st->clients[i].cfd = -1;
+        }
+    }
+    pthread_mutex_unlock(&st->client_mu);
+
+    for (uint32_t i = 0U; i < join_cnt; ++i) {
+        (void)pthread_join(join_tids[i], NULL);
+    }
+}
+
+static void ese_state_destroy(struct ese_state *st)
+{
+    if (!st) return;
+    ese_stop_and_drain_clients(st);
+
+    pthread_mutex_lock(&st->mu);
+    if (st->hw_svc && st->bapi.loaded) {
+        st->bapi.AIBinder_decStrong(st->hw_svc);
+        st->hw_svc = NULL;
+    }
+    if (st->bapi.dl) {
+        dlclose(st->bapi.dl);
+        st->bapi.dl = NULL;
+    }
+    pthread_mutex_unlock(&st->mu);
+
+    pthread_cond_destroy(&st->client_cv);
+    pthread_mutex_destroy(&st->client_mu);
+    pthread_mutex_destroy(&st->mu);
+}
+
+#ifndef DIJUN_ESE_BRIDGE_EMBED
 int main(int argc, char **argv)
 {
     struct ese_cfg cfg;
@@ -777,9 +1019,7 @@ int main(int argc, char **argv)
     }
 
     struct ese_state st;
-    memset(&st, 0, sizeof(st));
-    st.cfg = &cfg;
-    pthread_mutex_init(&st.mu, NULL);
+    ese_state_init(&st, &cfg);
     if (!cfg.force_unavail) {
         binder_api_load(&st.bapi);
     }
@@ -809,7 +1049,7 @@ int main(int argc, char **argv)
         g_stop_wfd = -1;
         if (stop_pipe[0] >= 0) close(stop_pipe[0]);
         if (stop_pipe[1] >= 0) close(stop_pipe[1]);
-        pthread_mutex_destroy(&st.mu);
+        ese_state_destroy(&st);
         return 1;
     }
 
@@ -821,7 +1061,7 @@ int main(int argc, char **argv)
         g_stop_wfd = -1;
         if (stop_pipe[0] >= 0) close(stop_pipe[0]);
         if (stop_pipe[1] >= 0) close(stop_pipe[1]);
-        pthread_mutex_destroy(&st.mu);
+        ese_state_destroy(&st);
         return 1;
     }
     snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", cfg.sock_path);
@@ -834,7 +1074,7 @@ int main(int argc, char **argv)
         g_stop_wfd = -1;
         if (stop_pipe[0] >= 0) close(stop_pipe[0]);
         if (stop_pipe[1] >= 0) close(stop_pipe[1]);
-        pthread_mutex_destroy(&st.mu);
+        ese_state_destroy(&st);
         return 1;
     }
     if (chown(cfg.sock_path, 0, (gid_t)DIJUN_UID_SE_HOST) == 0) {
@@ -847,7 +1087,7 @@ int main(int argc, char **argv)
         g_stop_wfd = -1;
         if (stop_pipe[0] >= 0) close(stop_pipe[0]);
         if (stop_pipe[1] >= 0) close(stop_pipe[1]);
-        pthread_mutex_destroy(&st.mu);
+        ese_state_destroy(&st);
         return 1;
     }
 
@@ -891,27 +1131,22 @@ int main(int argc, char **argv)
             close(cfd);
             continue;
         }
-        struct client_thread_arg *ta = (struct client_thread_arg *)malloc(sizeof(*ta));
-        if (!ta) {
-            close(cfd);
-            continue;
-        }
-        ta->st = &st;
-        ta->cli_fd = cfd;
-        pthread_mutex_lock(&st.mu);
-        ta->client_id = ++st.next_client_id;
-        pthread_mutex_unlock(&st.mu);
         if (cfg.once_mode) {
+            struct client_thread_arg *ta = (struct client_thread_arg *)malloc(sizeof(*ta));
+            if (!ta) {
+                close(cfd);
+                break;
+            }
+            ta->st = &st;
+            ta->cli_fd = cfd;
+            ta->slot = -1;
+            pthread_mutex_lock(&st.mu);
+            ta->client_id = ++st.next_client_id;
+            pthread_mutex_unlock(&st.mu);
             serve_client_thread(ta);
             break;
         }
-        pthread_t tid;
-        if (pthread_create(&tid, NULL, serve_client_thread, ta) == 0) {
-            pthread_detach(tid);
-        } else {
-            free(ta);
-            close(cfd);
-        }
+        (void)ese_spawn_client(&st, cfd);
     }
 
     g_stop_wfd = -1;
@@ -919,17 +1154,7 @@ int main(int argc, char **argv)
     if (stop_pipe[1] >= 0) close(stop_pipe[1]);
     close(lfd);
     (void)unlink(cfg.sock_path);
-    pthread_mutex_lock(&st.mu);
-    if (st.hw_svc && st.bapi.loaded) {
-        st.bapi.AIBinder_decStrong(st.hw_svc);
-        st.hw_svc = NULL;
-    }
-    if (st.bapi.dl) {
-        dlclose(st.bapi.dl);
-        st.bapi.dl = NULL;
-    }
-    pthread_mutex_unlock(&st.mu);
-    pthread_mutex_destroy(&st.mu);
+    ese_state_destroy(&st);
 
     if (cfg.metrics_out && cfg.metrics_out[0]) {
         struct timespec cput = {0, 0};
@@ -947,3 +1172,4 @@ int main(int argc, char **argv)
     }
     return 0;
 }
+#endif /* DIJUN_ESE_BRIDGE_EMBED */

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# R3.2 Day-0 Enforcing=1 file_contexts exact-literal delta (#376 Sidecar helper exec labels)
+# Apply to vendor/etc/selinux/targeted/contexts/file_contexts (exact literals beat system /vendor/bin(/.*)?)
+/vendor/bin/dijun_sec_fp_bridge                        u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_suspend_stub                         u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_sensor_calib_runner                  u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_gnss_sidecar_runner                  u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_hw_probe                             u:object_r:dijun_sidecar_exec:s0

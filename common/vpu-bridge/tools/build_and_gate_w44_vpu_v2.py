@@ -25,8 +25,9 @@ sys.dont_write_bytecode = True
 
 HOME = Path.home()
 PKG_ROOT = Path(__file__).resolve().parent.parent
-if os.environ.get("UNIOHOS_WORKSPACE"):
-    BASE = Path(os.environ["UNIOHOS_WORKSPACE"]).resolve()
+_env_ws = os.environ.get("PAEONIA_WORKSPACE", "").strip() or os.environ.get("UNIOHOS_WORKSPACE", "").strip()
+if _env_ws:
+    BASE = Path(_env_ws).resolve()
 else:
     BASE = PKG_ROOT.parents[2]
     for anc in PKG_ROOT.parents:
@@ -47,7 +48,7 @@ LOG_DIR = OUT_ROOT / "logs"
 NDK_BIN = HOME / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 BIONIC_CC = NDK_BIN / "aarch64-linux-android35-clang"
 
-OHOS_CLANG_ROOT = HOME / "uniohos-toolchains/llvm"
+OHOS_CLANG_ROOT = HOME / "paeonia-toolchains/llvm"
 OHOS_CC = OHOS_CLANG_ROOT / "bin/clang"
 READELF = OHOS_CLANG_ROOT / "bin/llvm-readelf"
 OBJDUMP = OHOS_CLANG_ROOT / "bin/llvm-objdump"
@@ -329,22 +330,29 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
         log_lines,
     )
 
-    # 4. Sidecar Static ARM64 Supervisor `dijun_sidecar_init`
-    sc_src = Path(os.environ.get("UNIOHOS_CORE_DIR", str(PKG_ROOT.parents[3] / "UniOHOS/core"))) / "sidecar-runtime"
+    # 4. Sidecar Static ARM64 Supervisor `dijun_sidecar_init` (single source of truth: bsp/sidecar-init)
+    sc_src = Path(os.environ.get("PAEONIA_CORE_DIR", "").strip() or os.environ.get("UNIOHOS_CORE_DIR", "").strip() or str(PKG_ROOT.parents[3] / "PaeoniaOS/core")) / "sidecar-runtime"
+    cam_src = PKG_ROOT.parent / "camera-daemon/src"
     bin_sc = out_dir / "dijun_sidecar_init"
     sc_objs: list[Path] = []
-    for fn in ("dijun_sidecar_init.c", "dijun_sidecar_mounts.c", "dijun_prop_area.c"):
-        obj = obj_dir / f"{fn}.o"
+    sc_units = [
+        (sc_src / "dijun_sidecar_init.c", "sidecar_init/dijun_sidecar_init.c"),
+        (sc_src / "dijun_sidecar_mounts.c", "sidecar_init/dijun_sidecar_mounts.c"),
+        (sc_src / "dijun_prop_area.c", "sidecar_init/dijun_prop_area.c"),
+        (cam_src / "cam_provider_sidecar_ctrl.c", "camera-daemon/src/cam_provider_sidecar_ctrl.c"),
+    ]
+    for src_path, label in sc_units:
+        obj = obj_dir / f"{src_path.name}.o"
         run_cmd(
             [
-                str(BIONIC_CC), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                str(BIONIC_CC), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                 "-mbranch-protection=standard", "-fno-emulated-tls",
-                f"-I{sc_src / 'include'}",
-            ] + prefix_flags + ["-c", str(sc_src / fn), "-o", str(obj)],
+                f"-I{sc_src / 'include'}", f"-I{sc_src}", f"-I{cam_src}",
+            ] + prefix_flags + ["-c", str(src_path), "-o", str(obj)],
             log_lines,
         )
         audit_tu_clean(
-            obj, f"sidecar_init/{fn}", allow_exit=False,
+            obj, label, allow_exit=False,
             check_zero_socket=False, log_lines=log_lines, allow_chmod=True,
         )
         sc_objs.append(obj)
@@ -580,7 +588,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         w49b_c = str(PKG_ROOT / "tests/test_w49b_t2_vpu_hdr_suite.c")
         mod03_c = str(PKG_ROOT / "tests/test_mod03_vpu_contract.c")
         wd_test_c = str(PKG_ROOT / "tests/test_w44_sidecar_vpu_watchdog.c")
-        sc_src = Path(os.environ.get("UNIOHOS_CORE_DIR", str(PKG_ROOT.parents[3] / "UniOHOS/core"))) / "sidecar-runtime"
+        sc_src = Path(os.environ.get("PAEONIA_CORE_DIR", "").strip() or os.environ.get("UNIOHOS_CORE_DIR", "").strip() or str(PKG_ROOT.parents[3] / "PaeoniaOS/core")) / "sidecar-runtime"
 
         vpu_inc = [
             "-I", str(SRC_DIR / "vpu_hw_core"),
@@ -717,7 +725,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
                     str(sc_src / "dijun_prop_area.c"),
                     str(sc_src / "dijun_sidecar_mounts.c"),
                     str(sc_src / "dijun_sidecar_bridge.c"),
-                    str(PKG_ROOT.parent / "sidecar-init/xr_audio_backend.c"),
+                    str(PKG_ROOT.parent / "audio-bt-dac/sidecar-audio-bridge/xr_audio_backend.c"),
                     "-lpthread", "-ldl", "-lm", "-o", t_w33,
                 ],
                 asan_log,

@@ -41,17 +41,17 @@ TOOLS_DIR = ROOT / "tools"
 OUT_DIR = ROOT / "out"
 LOGS_DIR = ROOT / "logs"
 
-LLVM_BIN = HOME / "uniohos-toolchains/llvm/bin"
+LLVM_BIN = HOME / "paeonia-toolchains/llvm/bin"
 OHOS_CC = LLVM_BIN / "clang"
 OHOS_CXX = LLVM_BIN / "clang++"
 LLVM_READELF = LLVM_BIN / "llvm-readelf"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump"
-LIBCXX_HOST_DIR = HOME / "uniohos-toolchains/llvm/lib/x86_64-unknown-linux-gnu"
+LIBCXX_HOST_DIR = HOME / "paeonia-toolchains/llvm/lib/x86_64-unknown-linux-gnu"
 
-CLANG18_INC = HOME / "uniohos-toolchains/llvm/lib/clang/18/include"
-OHOS_LIBCXX_INC = HOME / "uniohos-toolchains/llvm/include/c++/v1"
+CLANG18_INC = HOME / "paeonia-toolchains/llvm/lib/clang/18/include"
+OHOS_LIBCXX_INC = HOME / "paeonia-toolchains/llvm/include/c++/v1"
 MUSL_INC = HOME / "uniohos-sysroot/aarch64-linux-musl/include"
-RT_DIR = HOME / "uniohos-toolchains/llvm/lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux"
+RT_DIR = HOME / "paeonia-toolchains/llvm/lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux"
 UPSTREAM_CPP_CFG = HOME / "uniohos-deps/ohos-headers/compat/platform/platform_cpp_config.h"
 
 HDF_HDI_INC = HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/hdi"
@@ -69,6 +69,11 @@ OHOS_LIBSURFACE = next((p for p in OHOS_LIBSURFACE_CANDS if p.is_file()), OHOS_L
 
 NDK_BIN = HOME / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 NDK_CXX = NDK_BIN / "aarch64-linux-android35-clang++"
+
+# W9-REV-D P2-1: keep V1_7::CameraHostStub::OnRemoteRequest (cmd 32 interpose) exported under --gc-sections
+V17_INTERPOSE_SYM = (
+    "_ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE"
+)
 
 READONLY_UPSTREAMS = [
     HMOS_RESUME / "w43-p0-camera-fix-20261126",
@@ -208,6 +213,7 @@ def build_arm64_round(rdir: Path, log_fp) -> dict[str, str]:
         "-Wl,-z,max-page-size=4096",
         "-Wl,-z,defs,-z,relro,-z,now,-z,noexecstack",
         "-Wl,--build-id=none", "-Wl,--gc-sections",
+        f"-Wl,--export-dynamic-symbol={V17_INTERPOSE_SYM}",
         crt_o, *cam_objs,
         "-Wl,--no-as-needed", *cam_stubs, OHOS_LIBSURFACE,
         "-Wl,--as-needed", *cam_deps,
@@ -365,8 +371,20 @@ def audit_elf(p: Path) -> dict:
 
     needed = [ln.split("[")[-1].rstrip("]") for ln in dyn.splitlines() if "(NEEDED)" in ln]
     extra_ok = True
-    if p.name == "dijun_camera_daemon" and "libsurface.z.so" not in needed:
-        extra_ok = False
+    v17_interpose_exported = None
+    if p.name == "dijun_camera_daemon":
+        if "libsurface.z.so" not in needed:
+            extra_ok = False
+        v17_interpose_exported = False
+        for ln in dynsym.splitlines():
+            toks = ln.split()
+            if (len(toks) >= 8 and toks[-1].split("@")[0] == V17_INTERPOSE_SYM and
+                    toks[3] == "FUNC" and toks[4] in ("GLOBAL", "WEAK") and
+                    toks[5] == "DEFAULT" and toks[6] != "UND"):
+                v17_interpose_exported = True
+                break
+        if not v17_interpose_exported:
+            extra_ok = False
     if p.name == "xring_cam_host":
         allowed_host = {"libc.so", "libdl.so", "libm.so"}
         if any(dep not in allowed_host for dep in needed):
@@ -401,6 +419,7 @@ def audit_elf(p: Path) -> dict:
         "bind_now": has_bind_now,
         "page_align_4k": load_align_ok,
         "needed": needed,
+        "v17_interpose_exported": v17_interpose_exported,
         "extra_ok": extra_ok,
         "pass": ok,
     }

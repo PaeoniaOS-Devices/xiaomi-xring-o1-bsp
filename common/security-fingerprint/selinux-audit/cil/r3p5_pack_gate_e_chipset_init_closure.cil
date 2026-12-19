@@ -1,0 +1,19 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; MAINLINE-FINAL-R3.5 Gate-E Day-0 Enforcing=1 chipset_init sh_exec Entrypoint Closure
+;;
+;; Rationale:
+;;   system.cil enforces (neverallow base_typeattr_73 sh_exec (file (execute))), permitting
+;;   only sh_exec_violator domains (chipset_init, hiview, etc.) to execute /system/bin/sh.
+;;   Three new R3.5 oneshot .sh services (dijun_theme_dirty_data_heal, dijun_anco_opt1_ctl_start/stop,
+;;   dijun_anco_opt1_s2_prestart) run in u:r:chipset_init:s0 for Day-0 Enforcing=1 compatibility.
+;;   All 10 rules below are minimal pure (allow chipset_init_40 ...) rules (new_domains == 0).
+(allow chipset_init_40 sys_prod_file_40 (dir (getattr open read)))
+(allow chipset_init_40 sys_prod_file_40 (file (getattr open read)))
+(allow chipset_init_40 data_service_el1_file_40 (dir (remove_name)))
+(allow chipset_init_40 data_service_el1_file_40 (file (read rename unlink)))
+(allow chipset_init_40 ohos_isula_etc_file_40 (dir (search)))
+(allow chipset_init_40 ohos_isula_etc_file_40 (file (getattr open read)))
+(allow chipset_init_40 aoco_vendor_file_40 (dir (search)))
+(allow chipset_init_40 aoco_hal_camera_default_exec (file (getattr)))
+(allow chipset_init_40 ohos_anco_hmos_file_40 (dir (add_name create getattr open read remove_name search write)))
+(allow chipset_init_40 ohos_anco_hmos_file_40 (file (create getattr open read rename setattr unlink write)))

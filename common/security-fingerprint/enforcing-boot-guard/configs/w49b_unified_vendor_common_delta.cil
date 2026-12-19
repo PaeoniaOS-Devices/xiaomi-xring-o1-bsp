@@ -425,9 +425,10 @@ RGED DELTA: w49_t4_bh18_mrcb <<<
 ;;   2. BUG-ENF-08 (/data/vendor/dijun -> dijun_sidecar_data_file) collateral
 ;;      parity across Sidecar bridges, graphics/Mali-Hybris clients, and init
 ;;      restorecon relabelfrom/relabelto
-;;   3. UniOHOS Native 1440x3200@120fps GPU Bootanim + bootanimation-real.bak
-;;      fallback Enforcing=1 closure (execute_no_trans on bootanimation_exec_40,
-;;      sys_prod_file_40 SDF/ZIP read, dev_kmsg_file_40, Mali-Hybris/Vulkan libs)
+;;   3. PaeoniaOS Native 1440x3200@120fps GPU Bootanim (paeonia-bootanim)
+;;      Enforcing=1 closure (execute_no_trans on bootanimation_exec_40,
+;;      sys_prod_file_40 theme/WAV/config read, dev_kmsg_file_40,
+;;      Mali-Hybris/Vulkan libs, and minimal libohaudio client closure)
 ;;   4. Zero new domains (new_domains == 0), zero sysfs_backlight write on
 ;;      dijun_sidecar_init, neverallow +0 (379 / 653).
 ;; ============================================================================
@@ -495,7 +496,7 @@ RGED DELTA: w49_t4_bh18_mrcb <<<
 (allow normal_hap_40 dijun_sidecar_data_file (file (getattr map open read)))
 (allow normal_hap_40 dijun_sidecar_data_file (sock_file (getattr write)))
 
-;; 3. UniOHOS Native 1440x3200@120fps GPU Bootanim + Plan A Fallback Enforcing=1 Closure
+;; 3. PaeoniaOS Option-C 1440x3200@120fps GPU Bootanim + libohaudio Enforcing=1 Closure
 (allow bootanimation_40 bootanimation_exec_40 (file (entrypoint execute execute_no_trans getattr map open read)))
 (allow bootanimation_40 sys_prod_file_40 (dir (getattr open read search)))
 (allow bootanimation_40 sys_prod_file_40 (file (getattr map open read)))
@@ -507,6 +508,12 @@ RGED DELTA: w49_t4_bh18_mrcb <<<
 (allow bootanimation_40 composer_host_40 (binder (call transfer)))
 (allow bootanimation_40 composer_host_40 (fd (use)))
 (allow bootanimation_40 bootevent_param_40 (parameter_service (set)))
+(allow bootanimation_40 sa_audio_policy_service_40 (samgr_class (get)))
+(allow bootanimation_40 sa_pulseaudio_audio_service_40 (samgr_class (get)))
+(allow bootanimation_40 audio_server_40 (binder (call transfer)))
+(allow audio_server_40 bootanimation_40 (binder (call transfer)))
+(allow bootanimation_40 audio_server_40 (fd (use)))
+(allow audio_server_40 bootanimation_40 (fd (use)))
 (allow kernel_40 sys_prod_file_40 (dir (getattr open read search)))
 (allow kernel_40 sys_prod_file_40 (file (getattr open read)))
 (allow kernel_40 bootanimation_exec_40 (file (getattr open read)))

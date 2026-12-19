@@ -329,7 +329,7 @@ int main() {
         if (std::strcmp(plist[i].name, "persist.vendor.sys.fp.fod.lhbmoffafterresult") == 0 &&
             std::strcmp(plist[i].value, "0") == 0) has_lhbm_0 = true;
         if (std::strcmp(plist[i].name, "ro.hardware.fp.anti_auth_inpocket") == 0 &&
-            std::strcmp(plist[i].value, "true") == 0) has_inpocket = true;
+            std::strcmp(plist[i].value, "false") == 0) has_inpocket = true;
         if (std::strcmp(plist[i].name, "persist.vendor.sys.fp.fod.delay.fingerdown.ms") == 0 &&
             std::strcmp(plist[i].value, "20") == 0) has_delay_20 = true;
     }

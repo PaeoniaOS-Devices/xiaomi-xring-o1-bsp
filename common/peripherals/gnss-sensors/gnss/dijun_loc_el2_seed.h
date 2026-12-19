@@ -12,7 +12,7 @@ extern "C" {
 
 #define DIJUN_LOC_SEED_GPS_UID 1021U
 #define DIJUN_LOC_SEED_GPS_GID 1021U
-#define DIJUN_LOC_SEED_WHITELIST_DIR_COUNT 8U
+#define DIJUN_LOC_SEED_WHITELIST_DIR_COUNT 9U
 
 #define DIJUN_LOC_WHITELIST_JSON \
     "{\"ble\":[\"com.yongyou.youpuhos\",\"com.ss.feishu\",\"com.dingtalk.hmos\",\"com.tencent.wework.hmos\"]," \
@@ -67,18 +67,19 @@ typedef struct {
     int busy_timeout_ms;   /* 0 => default 3000 ms */
     int retry_base_ms;     /* 0 => default 100 ms (100/200/400 ms backoff) */
     int child_timeout_ms;  /* 0 => default 15000 ms */
+    int watch_grace_ms;    /* 0 => default 30000 ms bounded grace when max_wait_sec >= 10 */
 } DijunLocSeedOps;
 
 /* Install or clear (ops == NULL) syscall hooks for testing. Thread-safe. */
 void dijun_loc_seed_set_ops(const DijunLocSeedOps *ops);
 
-/* Returns 1 iff rel_path matches one of the 8 exact whitelisted settingsdata roots. */
+/* Returns 1 iff rel_path matches one of the 9 exact whitelisted settingsdata roots. */
 int dijun_loc_seed_is_whitelisted_dir(const char *rel_path);
 
 /* Returns 1 iff filename matches the strict settingsdata *.db whitelist (no backups/temps). */
 int dijun_loc_seed_is_whitelisted_db_name(const char *filename);
 
-/* Lightweight zero-dlopen probes limited strictly to the 8 whitelisted settingsdata roots. */
+/* Lightweight zero-dlopen probes limited strictly to the 9 whitelisted settingsdata roots. */
 int dijun_loc_el1_has_candidate_db(const char *sysroot);
 int dijun_loc_el2_has_candidate_db(const char *sysroot);
 

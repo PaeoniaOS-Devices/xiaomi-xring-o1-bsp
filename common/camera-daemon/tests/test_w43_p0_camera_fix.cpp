@@ -222,6 +222,8 @@ struct FlushMetaRecord {
     int32_t data_height = 0;
     int32_t data_stride = 0;
     int32_t is_degraded = -1;
+    bool has_data_rotation = false;
+    int32_t data_rotation = -1;
     uint64_t mono_ms = 0ULL;
 };
 
@@ -418,6 +420,10 @@ int32_t MockSendRequest(
                     else if (k == "dataHeight") rec.data_height = iv;
                     else if (k == "dataStride") rec.data_stride = iv;
                     else if (k == "isDegradedImage") rec.is_degraded = iv;
+                    else if (k == "dataRotation") {
+                        rec.has_data_rotation = true;
+                        rec.data_rotation = iv;
+                    }
                 } else if (vtype == 1) {
                     int64_t lv = 0;
                     if (!MockReadI64(req, &lv)) break;
@@ -1268,9 +1274,12 @@ int main(int argc, char **argv)
         DefaultSensorDesc(0u, desc);
         std::vector<uint8_t> ab;
         OHOS::Camera::OhosMetadataCodec::BuildCameraAbility(desc, ab);
-        uint8_t qt_avail = 0u;
+        /* Single-stage mode without deferred asset merging advertises 0x30000003 == 0
+         * to prevent Camera.hap + camera_service from saving duplicate photos per shot;
+         * explicit ExtendedStreamInfo(type=0) callers still receive fast thumbnails + dataRotation. */
+        uint8_t qt_avail = 1u;
         assert(FindU8TagInMetadataBlob(ab, OHOS::Camera::OHOS_ABILITY_STREAM_QUICK_THUMBNAIL_AVAILABLE, &qt_avail));
-        assert(qt_avail == 1u);
+        assert(qt_avail == 0u);
 
         DijunCamClientSession host_cli;
         DijunCameraHostImpl host(&host_cli);
@@ -1324,15 +1333,18 @@ int main(int argc, char **argv)
         assert(tr.capture_id == 4001 && pr.capture_id == 4001);
         assert(tr.image_id != 0 && tr.image_id == pr.image_id);
         assert(tr.is_degraded == 1 && pr.is_degraded == 0);
+        assert(tr.has_data_rotation && pr.has_data_rotation);
+        assert(tr.data_rotation == pr.data_rotation);
 
         assert(op->ReleaseStreams({41}) == 0);
         assert(dev->Close() == 0);
         op_base = nullptr;
         dev_base = nullptr;
         cb_base = nullptr;
-        printf("[W43-T4] PASS: QuickThumbnail ability=1 delivered in %llu ms (<500ms) with matching captureId=4001 imageId=%lld\n",
+        printf("[W43-T4] PASS: QuickThumbnail ability=0 (single-stage dedup), explicit ext delivered in %llu ms (<500ms) with matching captureId=4001 imageId=%lld rot=%d\n",
                static_cast<unsigned long long>(thumb_latency_ms),
-               static_cast<long long>(tr.image_id));
+               static_cast<long long>(tr.image_id),
+               tr.data_rotation);
     }
 
     /* ======================================================================

@@ -32,7 +32,7 @@ extern "C" {
 #define DIJUN_SENSOR_SOCK_DEFAULT   "/dev/unix/socket/dijun/sensor.v1"
 #define DIJUN_SENSOR_MAX_PAYLOAD    8192u       /* >= 32 * 176B (5632B) */
 #define DIJUN_SENSOR_MAX_CATALOG    32u
-#define DIJUN_SENSOR_CATALOG_COUNT  22u
+#define DIJUN_SENSOR_CATALOG_COUNT  21u
 #define DIJUN_SENSOR_MAX_VALUES     16u
 
 /* Standard 24-byte cross-runtime frame header */
@@ -77,7 +77,7 @@ enum dijun_ohos_sensor_type {
     DIJUN_OHOS_SENSOR_AMBIENT_LIGHT               = 5,   /* 0x005 */
     DIJUN_OHOS_SENSOR_MAGNETIC_FIELD              = 6,   /* 0x006 */
     DIJUN_OHOS_SENSOR_BAROMETER                   = 8,   /* 0x008 */
-    DIJUN_OHOS_SENSOR_HALL                        = 10,  /* 0x00a */
+    DIJUN_OHOS_SENSOR_HALL                        = 10,  /* 0x00a (removed from dijun catalog in R4-A3: no Hall HW) */
     DIJUN_OHOS_SENSOR_PROXIMITY                   = 12,  /* 0x00c */
     DIJUN_OHOS_SENSOR_COLOR                       = 14,  /* 0x00e */
     DIJUN_OHOS_SENSOR_SAR                         = 15,  /* 0x00f */

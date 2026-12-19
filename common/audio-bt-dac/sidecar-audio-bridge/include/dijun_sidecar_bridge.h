@@ -7,6 +7,7 @@
 
 #include "dijun_sidecar_protocol.h"
 #include "xr_audio_backend.h"
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,6 +43,25 @@ struct dijun_client_session {
     int      held_fds[DIJUN_SESSION_MAX_FDS];
     bool     owns_bt_offload;
     bool     owns_bt_lhdcv5;
+    bool     owns_spatial_mutex;
+    uint64_t spatial_mutex_token;
+    bool     cap_inflight;
+    uint32_t session_gen;
+};
+
+struct dijun_cap_job {
+    size_t   slot;
+    uint32_t session_gen;
+    int      client_fd;
+    uint32_t req_id;
+    uint32_t stream_id;
+    uint32_t req_frames;
+};
+
+struct dijun_cap_done {
+    size_t   slot;
+    uint32_t session_gen;
+    int      send_rc;
 };
 
 struct dijun_bridge_server {
@@ -55,15 +75,34 @@ struct dijun_bridge_server {
     struct dijun_client_session sessions[DIJUN_BRIDGE_MAX_SESSIONS];
     struct xr_audio_ctx audio;
 
+    /* R3.5.7-H async capture worker: offloads blocking PULL_CAPTURE from epoll loop */
+    int                   cap_done_efd;
+    bool                  cap_lock_inited;
+    bool                  cap_worker_started;
+    bool                  cap_stop;
+    pthread_mutex_t       cap_q_lock;
+    pthread_cond_t        cap_q_cv;
+    pthread_t             cap_tid;
+    struct dijun_cap_job  cap_req_q[DIJUN_BRIDGE_MAX_SESSIONS];
+    uint32_t              cap_req_head;
+    uint32_t              cap_req_tail;
+    uint32_t              cap_req_count;
+    struct dijun_cap_done cap_done_q[DIJUN_BRIDGE_MAX_SESSIONS];
+    uint32_t              cap_done_head;
+    uint32_t              cap_done_tail;
+    uint32_t              cap_done_count;
+
     uint32_t active_sessions;
     uint32_t reaped_sessions;
     uint32_t reaped_streams;
     uint32_t rejected_FormatOrCred;
+    uint32_t next_session_gen;
 };
 
 int  dijun_bridge_init(struct dijun_bridge_server *srv, const struct dijun_bridge_cfg *cfg);
 int  dijun_bridge_poll_once(struct dijun_bridge_server *srv, int timeout_ms);
-void dijun_bridge_shutdown(struct dijun_bridge_server *srv);
+/* Returns true if the render worker timed out and was detached (caller should _exit). */
+bool dijun_bridge_shutdown(struct dijun_bridge_server *srv);
 
 /* Client/test helper: send/recv 24B SEQPACKET frame with optional SCM_RIGHTS fds */
 int dijun_sc_send_frame(int fd, const struct dijun_sc_hdr *hdr,

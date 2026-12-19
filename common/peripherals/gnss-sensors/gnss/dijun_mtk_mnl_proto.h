@@ -39,6 +39,17 @@ static inline int mtk_put_byte(uint8_t *buf, size_t cap, size_t *off, uint8_t v)
     return 0;
 }
 
+static inline int mtk_put_short(uint8_t *buf, size_t cap, size_t *off, uint16_t v)
+{
+    if (*off + 2U > cap) {
+        return -1;
+    }
+    buf[*off + 0U] = (uint8_t)(v & 0xffU);
+    buf[*off + 1U] = (uint8_t)((v >> 8) & 0xffU);
+    *off += 2U;
+    return 0;
+}
+
 static inline int mtk_put_int(uint8_t *buf, size_t cap, size_t *off, int32_t v)
 {
     if (*off + 4U > cap) {
@@ -112,6 +123,26 @@ static inline int mtk_put_string(uint8_t *buf, size_t cap, size_t *off, const ch
     memcpy(buf + *off, s, slen);
     buf[*off + slen] = '\0';
     *off += (size_t)wire_len;
+    return 0;
+}
+
+static inline int mtk_get_byte(const uint8_t *buf, size_t len, size_t *off, uint8_t *out)
+{
+    if (*off + 1U > len) {
+        return -1;
+    }
+    *out = buf[(*off)++];
+    return 0;
+}
+
+static inline int mtk_get_short(const uint8_t *buf, size_t len, size_t *off, uint16_t *out)
+{
+    if (*off + 2U > len) {
+        return -1;
+    }
+    *out = (uint16_t)(((uint16_t)buf[*off + 0U]) |
+                      ((uint16_t)buf[*off + 1U] << 8));
+    *off += 2U;
     return 0;
 }
 
@@ -202,6 +233,157 @@ static inline int mtk_get_string(const uint8_t *buf, size_t len, size_t *off,
         }
     }
     *off += take;
+    return 0;
+}
+
+/* ============================================================================
+ * OS4.0.5.0 gps.default.so Byte-Exact hal2mnl Encoders (Single Source of Truth)
+ * ============================================================================ */
+
+static inline int mtk_encode_set_pos_mode(uint8_t *buf, size_t cap, size_t *out_len,
+                                          int32_t mode, int32_t recurrence,
+                                          int32_t min_interval_ms,
+                                          int32_t preferred_acc,
+                                          int32_t preferred_time,
+                                          uint8_t low_power_mode)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_GPS_SET_POSITION_MODE) != 0 ||
+        mtk_put_int(buf, cap, &off, mode) != 0 ||
+        mtk_put_int(buf, cap, &off, recurrence) != 0 ||
+        mtk_put_int(buf, cap, &off, min_interval_ms) != 0 ||
+        mtk_put_int(buf, cap, &off, preferred_acc) != 0 ||
+        mtk_put_int(buf, cap, &off, preferred_time) != 0 ||
+        mtk_put_byte(buf, cap, &off, (uint8_t)(low_power_mode & 1u)) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+static inline int mtk_encode_inject_time(uint8_t *buf, size_t cap, size_t *out_len,
+                                         int64_t time_ms, int64_t time_ref_ms,
+                                         int32_t uncertainty_ms)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_INJECT_TIME) != 0 ||
+        mtk_put_long(buf, cap, &off, time_ms) != 0 ||
+        mtk_put_long(buf, cap, &off, time_ref_ms) != 0 ||
+        mtk_put_int(buf, cap, &off, uncertainty_ms) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+static inline int mtk_encode_inject_location(uint8_t *buf, size_t cap, size_t *out_len,
+                                             double lat, double lon, float accuracy_m)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_INJECT_LOCATION) != 0 ||
+        mtk_put_double(buf, cap, &off, lat) != 0 ||
+        mtk_put_double(buf, cap, &off, lon) != 0 ||
+        mtk_put_float(buf, cap, &off, accuracy_m) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+/* gps.default.so @ 0xd25c: ver(1), cmd(301), int(type), string(host), int(port) */
+static inline int mtk_encode_set_server(uint8_t *buf, size_t cap, size_t *out_len,
+                                        int32_t type, const char *host, int32_t port)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_AGPS_SET_SERVER) != 0 ||
+        mtk_put_int(buf, cap, &off, type) != 0 ||
+        mtk_put_string(buf, cap, &off, host) != 0 ||
+        mtk_put_int(buf, cap, &off, port) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+/* gps.default.so @ 0xd358: ver(1), cmd(302), 5 x int32(type, mcc, mnc, lac, cid) = 28 bytes */
+static inline int mtk_encode_set_ref_location(uint8_t *buf, size_t cap, size_t *out_len,
+                                              int32_t type, int32_t mcc, int32_t mnc,
+                                              int32_t lac, int32_t cid)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_SET_REF_LOCATION) != 0 ||
+        mtk_put_int(buf, cap, &off, type) != 0 ||
+        mtk_put_int(buf, cap, &off, mcc) != 0 ||
+        mtk_put_int(buf, cap, &off, mnc) != 0 ||
+        mtk_put_int(buf, cap, &off, lac) != 0 ||
+        mtk_put_int(buf, cap, &off, cid) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+/* gps.default.so @ 0xd480: ver(1), cmd(303), int(type), string(setid) */
+static inline int mtk_encode_set_id(uint8_t *buf, size_t cap, size_t *out_len,
+                                    int32_t type, const char *setid)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_SET_ID) != 0 ||
+        mtk_put_int(buf, cap, &off, type) != 0 ||
+        mtk_put_string(buf, cap, &off, setid) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+/* gps.default.so @ 0xd718 & gnss_daemon @ 0x18a3c..0x18ae0:
+ * ver(1), cmd(501), long(networkHandle), byte(isConnected & 1), short(capabilities), string(apn) */
+static inline int mtk_encode_update_network_state(uint8_t *buf, size_t cap, size_t *out_len,
+                                                  uint64_t network_handle,
+                                                  uint8_t is_connected,
+                                                  uint16_t capabilities,
+                                                  const char *apn)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_UPDATE_NETWORK_STATE) != 0 ||
+        mtk_put_long(buf, cap, &off, (int64_t)network_handle) != 0 ||
+        mtk_put_byte(buf, cap, &off, (uint8_t)(is_connected ? 1u : 0u)) != 0 ||
+        mtk_put_short(buf, cap, &off, capabilities) != 0 ||
+        mtk_put_string(buf, cap, &off, apn) != 0) {
+        return -1;
+    }
+    *out_len = off;
+    return 0;
+}
+
+/* gps.default.so @ 0xd834: ver(1), cmd(502), int(available), string(apn) */
+static inline int mtk_encode_update_network_avail(uint8_t *buf, size_t cap, size_t *out_len,
+                                                  int32_t available, const char *apn)
+{
+    size_t off = 0;
+    if (!buf || !out_len) return -1;
+    if (mtk_put_int(buf, cap, &off, MTK_MNL_WIRE_VERSION) != 0 ||
+        mtk_put_int(buf, cap, &off, MTK_HAL2MNL_UPDATE_NETWORK_AVAIL) != 0 ||
+        mtk_put_int(buf, cap, &off, available ? 1 : 0) != 0 ||
+        mtk_put_string(buf, cap, &off, apn) != 0) {
+        return -1;
+    }
+    *out_len = off;
     return 0;
 }
 

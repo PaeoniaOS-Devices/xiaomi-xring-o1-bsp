@@ -152,7 +152,8 @@ enum {
     DIJ_SQLITE_OPEN_NOMTX = 0x00008000,
 };
 
-/* Exact 8 whitelisted root directories (PLAN-CARD-MOD07.md section 2.3). */
+/* Exact 9 whitelisted root directories (aligned with dijun_loc_el2_seed_idempotent.sh:635-643
+ * and HarmonyOS NEXT 7.0 live shared /data/app/el2/0/database/com.ohos.settingsdata layout). */
 static const char *const k_el1_rel_dirs[] = {
     "/data/service/el1/public/database/settingsdata",
     "/data/service/el1/public/database/com.ohos.settingsdata",
@@ -164,6 +165,7 @@ static const char *const k_el1_rel_dirs[] = {
 static const char *const k_el2_rel_dirs[] = {
     "/data/service/el2/100/database/settingsdata",
     "/data/service/el2/100/database/com.ohos.settingsdata",
+    "/data/app/el2/0/database/com.ohos.settingsdata",
     "/data/app/el2/100/database/com.ohos.settingsdata",
 };
 
@@ -172,7 +174,7 @@ _Static_assert(
     (sizeof(k_el1_rel_dirs) / sizeof(k_el1_rel_dirs[0])) +
         (sizeof(k_el2_rel_dirs) / sizeof(k_el2_rel_dirs[0])) ==
         DIJUN_LOC_SEED_WHITELIST_DIR_COUNT,
-    "Exact 8 directory whitelist count mismatch");
+    "Exact 9 directory whitelist count mismatch");
 #endif
 
 static const char *const k_target_tables[DIJ_TARGET_TABLE_COUNT] = {
@@ -2662,8 +2664,14 @@ int dijun_loc_seed_watch_loop(const char *sysroot, int max_wait_sec, int poll_ms
         max_wait_sec = 3600;
     }
 
+    DijunLocSeedOps watch_ops;
+    pthread_mutex_lock(&g_seed_lock);
+    snapshot_ops_locked(&watch_ops);
+    pthread_mutex_unlock(&g_seed_lock);
+
     const uint64_t start_ms = seed_monotonic_ms();
-    const uint64_t deadline_ms = start_ms + (uint64_t)max_wait_sec * 1000ULL;
+    uint64_t deadline_ms = start_ms + (uint64_t)max_wait_sec * 1000ULL;
+    int grace_extended = 0;
     int total_el1 = 0;
     int total_el2 = 0;
     int last_written_el1 = -1;
@@ -2737,6 +2745,27 @@ int dijun_loc_seed_watch_loop(const char *sysroot, int max_wait_sec, int poll_ms
                     if (end_st.el2_seeded > total_el2) {
                         total_el2 = end_st.el2_seeded;
                     }
+                }
+            }
+            if (total_el2 == 0 && !grace_extended && last_diag.el2_dirs_open > 0) {
+                uint64_t grace_ms = 0ULL;
+                if (watch_ops.watch_grace_ms > 0) {
+                    grace_ms = (uint64_t)watch_ops.watch_grace_ms;
+                } else if (max_wait_sec >= 10) {
+                    grace_ms = 30000ULL;
+                }
+                if (grace_ms > 0ULL) {
+                    /* One bounded grace extension when EL2 dir unlocked near deadline
+                     * and settingsdata.db is still being materialized by data_share. */
+                    grace_extended = 1;
+                    deadline_ms = now_ms + grace_ms;
+                    dijun_loc_write_seed_status_ex(status_file, total_el1, total_el2, ticks, &last_diag);
+                    last_written_diag = last_diag;
+                    has_written_diag = 1;
+                    uint64_t grem = deadline_ms - now_ms;
+                    int gnap = (grem < (uint64_t)poll_ms) ? (int)grem : poll_ms;
+                    sleep_ms_intr(gnap);
+                    continue;
                 }
             }
             dijun_loc_write_seed_status_ex(status_file, total_el1, total_el2, ticks, &last_diag);

@@ -1,12 +1,7 @@
-# Track 5: chip_prod /etc/param/higeo.para replacement for Xiaomi 15S Pro (dijun / MT6639)
-# Clears Huawei HMS closed-source com.huawei.hmos.location:core ExtensionAbility binding so
-# NetworkAbility/Locator never hits HMS UCS 631008 -> 3301204, routing 100% natively through
-# vendorGnssAdapter.so <-> dijun_gnss_bridge (MT6639 L1+L5 GNSS + QEPO + :443 TLS NLP).
+# R3.4-L1: chip_prod /etc/param/higeo.para for Xiaomi 15S Pro (dijun / MT6639)
+# Keeps MT6639 schiptype/gnsschiptype while preserving system/etc/param/location.para
+# (const.location.{nlp,geocode}_{service,ability}_name -> com.dijun.location).
 
-const.location.nlp_service_name=""
-const.location.nlp_ability_name=""
-const.location.geocode_service_name=""
-const.location.geocode_ability_name=""
 const.init.odm.conn.schiptype=mt6639
 const.init.odm.conn.gnsschiptype=mt6639
 const.location.gnss.chipType=mt6639

@@ -1,10 +1,14 @@
-[HotspotConfig]{
-ssid=HotspotAP
-preSharedKey=12345678
-securityType=3
-band=1
-channel=6
-maxConn=10
-leaseTime=21600
-randomMac=1
+[HotspotConfig_0] {
+    <HotspotConfig>
+    ssid=Xiaomi_15S_Pro_Hotspot
+    preSharedKey=Dijun84729163
+    securityType=4
+    band=1
+    channel=6
+    maxConn=8
+    ipAddress=192.168.43.1
+    leaseTime=21600
+    randomMac=
+    passwdDefault=0
+    </HotspotConfig>
 }

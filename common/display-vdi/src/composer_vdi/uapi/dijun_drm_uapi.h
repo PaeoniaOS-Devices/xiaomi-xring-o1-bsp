@@ -229,12 +229,29 @@ static inline uint64_t dijun_dpu_encode_rch_cmdlist_prop(uint8_t rch_id)
 	return ((uint64_t)rch_id) << 32;
 }
 
-/* Xiaomi mi_disp /dev/mi_display/disp_feature Peak HDR & SpatialDap Status UAPI (SPEC §5.3) */
+/* Xiaomi mi_disp /dev/mi_display/disp_feature UAPI (kernel mi_disp.h verified) */
 #define DIJUN_MI_DISP_DEV_PATH "/dev/mi_display/disp_feature"
 #define DIJUN_MI_DISP_PRIMARY 0
 #define DIJUN_MI_DISP_FLAG_BLOCK 0u
+#define DIJUN_DISP_FEATURE_DIMMING       0u
+#define DIJUN_DISP_FEATURE_HBM           1u
+#define DIJUN_DISP_FEATURE_DOZE_BL       3u
+#define DIJUN_DISP_FEATURE_FLAT_MODE     6u
+#define DIJUN_DISP_FEATURE_DC            8u  /* dc_mode: 0=off, 1=on */
+#define DIJUN_DISP_FEATURE_SENSOR_LUX    10u
+#define DIJUN_DISP_FEATURE_DC_BACKLIGHT  18u /* dc_backlight: 0..16383 */
+#define DIJUN_DISP_FEATURE_GIR           19u /* gir: enum gir_mode {0=OFF, 1=ON} */
+#define DIJUN_DISP_FEATURE_DBI           20u /* dbi: 0=off or 20..52 degC (O2S_PANEL_PA) */
 #define DIJUN_DISP_FEATURE_PEAK_HDR_MODE 27u
 #define DIJUN_DISP_FEATURE_SPATIAL_DAP_STATUS  34u
+#define DIJUN_DISP_FEATURE_FULLSCREEN_AOD 35u
+
+/* Kernel mi_disp.h enum gir_mode & DBI temperature bounds */
+#define DIJUN_MI_DISP_GIR_OFF 0u
+#define DIJUN_MI_DISP_GIR_ON  1u
+#define DIJUN_MI_DISP_DBI_OFF 0u
+#define DIJUN_MI_DISP_DBI_TEMP_MIN 20u
+#define DIJUN_MI_DISP_DBI_TEMP_MAX 52u
 
 /* ITU-T T.35 country & provider codes for HDR Vivid (CUVA 005) & HDR10+ (ST 2094-40) */
 #define DIJUN_ITUT_T35_COUNTRY_CHINA      0x26u
@@ -775,6 +792,29 @@ DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_post_matrix_3x4_cfg) == 48u,
 	"dijun_dpu_post_matrix_3x4_cfg must be 48 bytes");
 DIJUN_UAPI_ASSERT(sizeof(struct dijun_mi_disp_feature_req) == 48u,
 	"dijun_mi_disp_feature_req must be 48 bytes");
+
+/*
+ * XRing O1 DPU PrePQ blk_pre_3dlut UAPI (calibrated from OS4.0.5.0 xring-drm.ko
+ * dpu_hw_pre_3dlut_set @ 0x11ebf0 & libcolormanager.so getLut3dRegTbl @ 0x3ac80):
+ *   - Logical 17x17x17x3 = 14,739 12-bit entries (0..4095)
+ *   - Packed hardware register table: 289 rows x (51 active + 3 zero pad) = 15,606 u16 (31,212 B)
+ *   - 8-byte aligned kernel struct length check: hw_cfg->len == 0x79f0 (31,216 B)
+ */
+#define DIJUN_DPU_LUT_3D_GRID_SIZE  17u
+#define DIJUN_DPU_LUT_3D_IN_COUNT   (17u * 17u * 17u * 3u) /* 14739 */
+#define DIJUN_DPU_LUT_3D_ROW_ACTIVE (17u * 3u)             /* 51 */
+#define DIJUN_DPU_LUT_3D_ROW_PAD    3u
+#define DIJUN_DPU_LUT_3D_ROW_STRIDE (DIJUN_DPU_LUT_3D_ROW_ACTIVE + DIJUN_DPU_LUT_3D_ROW_PAD) /* 54 */
+#define DIJUN_DPU_LUT_3D_ROWS       (17u * 17u)            /* 289 */
+#define DIJUN_DPU_LUT_3D_REG_SIZE   (DIJUN_DPU_LUT_3D_ROWS * DIJUN_DPU_LUT_3D_ROW_STRIDE)    /* 15606 */
+#define DIJUN_DPU_LUT_3D_MAX_VAL    4095u
+
+struct dijun_dpu_lut_3d_cfg {
+	uint16_t lut_3d[DIJUN_DPU_LUT_3D_REG_SIZE];
+} __attribute__((aligned(8)));
+
+DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_lut_3d_cfg) == 31216u,
+	"dijun_dpu_lut_3d_cfg must be 31216 bytes (0x79f0)");
 
 #define DRM_IOCTL_BASE 'd'
 #define DRM_IOWR(nr, type) _IOWR(DRM_IOCTL_BASE, nr, type)

@@ -19,6 +19,15 @@
 
 set -eu
 
+TB="${DIJUN_TOYBOX_BIN:-/system/bin/toybox}"
+_tb() {
+    if [ -x "$TB" ]; then
+        "$TB" "$@"
+    else
+        "$@"
+    fi
+}
+
 RA_SYS_ROOT="${DIJUN_SYS_ROOT:-}"
 RA_DRY_RUN=1
 RA_ACTION=""
@@ -31,7 +40,7 @@ if [ "${FORCE_DRY_RUN:-0}" = "1" ]; then
 fi
 
 ra_usage() {
-    cat <<'EOF'
+    _tb cat <<'EOF'
 Usage:
   dijun_readahead_stage.sh [--dry-run|--apply] [--sys-root <dir>] --stage <early-fs|boot-completed>
   dijun_readahead_stage.sh [--sys-root <dir>] --status
@@ -51,18 +60,18 @@ ra_normalize_sys_root() {
     while :; do
         case "$_nsr_v" in
             "")
-                printf ''
+                _tb printf ''
                 return 0
                 ;;
             "/")
-                printf ''
+                _tb printf ''
                 return 0
                 ;;
             */)
                 _nsr_v="${_nsr_v%/}"
                 ;;
             *)
-                printf '%s' "$_nsr_v"
+                _tb printf '%s' "$_nsr_v"
                 return 0
                 ;;
         esac
@@ -83,7 +92,7 @@ ra_read_line() {
     _rrl_p="$1"
     if [ -r "$_rrl_p" ]; then
         IFS= read -r _rrl_v < "$_rrl_p" || true
-        printf '%s' "$_rrl_v"
+        _tb printf '%s' "$_rrl_v"
     fi
 }
 
@@ -92,12 +101,12 @@ ra_write_node() {
     _rwn_val="$2"
     _rwn_full="${RA_SYS_ROOT}${_rwn_rel}"
     if ra_is_dry; then
-        printf 'DRY_WRITE %s <= %s\n' "$_rwn_full" "$_rwn_val"
+        _tb printf 'DRY_WRITE %s <= %s\n' "$_rwn_full" "$_rwn_val"
         return 0
     fi
     if [ -w "$_rwn_full" ] || [ -f "$_rwn_full" ]; then
-        { printf '%s\n' "$_rwn_val" > "$_rwn_full"; } 2>/dev/null || return 1
-        printf 'WRITE_OK %s <= %s\n' "$_rwn_full" "$_rwn_val"
+        { _tb printf '%s\n' "$_rwn_val" > "$_rwn_full"; } 2>/dev/null || return 1
+        _tb printf 'WRITE_OK %s <= %s\n' "$_rwn_full" "$_rwn_val"
         return 0
     fi
     return 1
@@ -109,12 +118,12 @@ ra_strip_root_prefix() {
     if [ -n "$_srp_root" ]; then
         case "$_srp_path" in
             "$_srp_root"/*)
-                printf '%s' "${_srp_path#"$_srp_root"}"
+                _tb printf '%s' "${_srp_path#"$_srp_root"}"
                 return 0
                 ;;
         esac
     fi
-    printf '%s' "$_srp_path"
+    _tb printf '%s' "$_srp_path"
 }
 
 ra_is_under_root() {
@@ -138,13 +147,13 @@ ra_canon_within_root() {
     _cwr_base="${_cwr_path##*/}"
     [ -n "$_cwr_dir" ] || _cwr_dir="/"
     if [ -z "$_cwr_base" ] || [ "$_cwr_base" = "." ] || [ "$_cwr_base" = ".." ]; then
-        _cwr_full=$(readlink -f "$_cwr_path" 2>/dev/null || true)
+        _cwr_full=$(_tb readlink -f "$_cwr_path" 2>/dev/null || true)
         [ -n "$_cwr_full" ] || return 1
         ra_is_under_root "$_cwr_full" "$_cwr_root" || return 1
-        printf '%s' "$_cwr_full"
+        _tb printf '%s' "$_cwr_full"
         return 0
     fi
-    _cwr_cdir=$(readlink -f "$_cwr_dir" 2>/dev/null || true)
+    _cwr_cdir=$(_tb readlink -f "$_cwr_dir" 2>/dev/null || true)
     [ -n "$_cwr_cdir" ] || return 1
     _cwr_cdir="${_cwr_cdir%/}"
     if [ -z "$_cwr_cdir" ]; then
@@ -153,7 +162,7 @@ ra_canon_within_root() {
         _cwr_out="${_cwr_cdir}/${_cwr_base}"
     fi
     ra_is_under_root "$_cwr_out" "$_cwr_root" || return 1
-    printf '%s' "$_cwr_out"
+    _tb printf '%s' "$_cwr_out"
     return 0
 }
 
@@ -162,7 +171,7 @@ ra_resolve_dev_link() {
     _rdl_hops=0
     _rdl_canon_root=""
     if [ -n "$RA_SYS_ROOT" ]; then
-        _rdl_canon_root=$(readlink -f "$RA_SYS_ROOT" 2>/dev/null || printf '%s' "$RA_SYS_ROOT")
+        _rdl_canon_root=$(_tb readlink -f "$RA_SYS_ROOT" 2>/dev/null || _tb printf '%s' "$RA_SYS_ROOT")
         _rdl_canon_root=$(ra_normalize_sys_root "$_rdl_canon_root")
     fi
 
@@ -171,7 +180,7 @@ ra_resolve_dev_link() {
 
     while [ "$_rdl_hops" -lt 8 ]; do
         if [ -L "$_rdl_cur" ]; then
-            _rdl_raw=$(readlink "$_rdl_cur" 2>/dev/null || true)
+            _rdl_raw=$(_tb readlink "$_rdl_cur" 2>/dev/null || true)
             [ -n "$_rdl_raw" ] || return 1
             case "$_rdl_raw" in
                 */)
@@ -199,13 +208,13 @@ ra_resolve_dev_link() {
             if [ -n "$_rdl_canon_root" ]; then
                 _rdl_cur="${_rdl_cur#"$_rdl_canon_root"}"
             fi
-            printf '%s' "$_rdl_cur"
+            _tb printf '%s' "$_rdl_cur"
             return 0
         elif [ -e "$_rdl_cur" ]; then
             if [ -n "$_rdl_canon_root" ]; then
                 _rdl_cur="${_rdl_cur#"$_rdl_canon_root"}"
             fi
-            printf '%s' "$_rdl_cur"
+            _tb printf '%s' "$_rdl_cur"
             return 0
         else
             return 1
@@ -234,7 +243,7 @@ ra_extract_dev_part() {
             ;;
     esac
     ra_is_safe_token "$_edp_part" || return 1
-    printf '%s' "$_edp_part"
+    _tb printf '%s' "$_edp_part"
     return 0
 }
 
@@ -244,7 +253,7 @@ ra_parent_from_sysfs() {
     _pfs_bdir="${RA_SYS_ROOT}/sys/block"
     _pfs_canon_root=""
     if [ -n "$RA_SYS_ROOT" ]; then
-        _pfs_canon_root=$(readlink -f "$RA_SYS_ROOT" 2>/dev/null || printf '%s' "${RA_SYS_ROOT%/}")
+        _pfs_canon_root=$(_tb readlink -f "$RA_SYS_ROOT" 2>/dev/null || _tb printf '%s' "${RA_SYS_ROOT%/}")
         _pfs_canon_root="${_pfs_canon_root%/}"
     fi
 
@@ -252,27 +261,27 @@ ra_parent_from_sysfs() {
     if [ -L "$_pfs_cls" ] || [ -d "$_pfs_cls" ]; then
         _pfs_target=""
         if [ -L "$_pfs_cls" ]; then
-            _pfs_raw=$(readlink "$_pfs_cls" 2>/dev/null || true)
+            _pfs_raw=$(_tb readlink "$_pfs_cls" 2>/dev/null || true)
             case "$_pfs_raw" in
                 /*)
                     if [ -n "$RA_SYS_ROOT" ]; then
-                        _pfs_cand_dir=$(readlink -f "${_pfs_canon_root}${_pfs_raw}" 2>/dev/null || true)
+                        _pfs_cand_dir=$(_tb readlink -f "${_pfs_canon_root}${_pfs_raw}" 2>/dev/null || true)
                         if [ -n "$_pfs_cand_dir" ] && ra_is_under_root "$_pfs_cand_dir" "$_pfs_canon_root" && [ -d "$_pfs_cand_dir" ]; then
                             _pfs_target="$_pfs_cand_dir"
                         fi
                     else
-                        _pfs_target=$(readlink -f "$_pfs_cls" 2>/dev/null || true)
+                        _pfs_target=$(_tb readlink -f "$_pfs_cls" 2>/dev/null || true)
                     fi
                     ;;
                 *)
-                    _pfs_target=$(readlink -f "$_pfs_cls" 2>/dev/null || true)
+                    _pfs_target=$(_tb readlink -f "$_pfs_cls" 2>/dev/null || true)
                     if [ -n "$_pfs_canon_root" ] && [ -n "$_pfs_target" ]; then
                         ra_is_under_root "$_pfs_target" "$_pfs_canon_root" || _pfs_target=""
                     fi
                     ;;
             esac
         else
-            _pfs_target=$(readlink -f "$_pfs_cls" 2>/dev/null || printf '%s' "$_pfs_cls")
+            _pfs_target=$(_tb readlink -f "$_pfs_cls" 2>/dev/null || _tb printf '%s' "$_pfs_cls")
             if [ -n "$_pfs_canon_root" ] && [ -n "$_pfs_target" ]; then
                 ra_is_under_root "$_pfs_target" "$_pfs_canon_root" || _pfs_target=""
             fi
@@ -288,7 +297,7 @@ ra_parent_from_sysfs() {
             _pfs_up="${_pfs_target%/*}"
             _pfs_cand="${_pfs_up##*/}"
             if ra_is_safe_token "$_pfs_cand" && [ "$_pfs_cand" != "block" ] && [ -d "${_pfs_bdir}/${_pfs_cand}/queue" ]; then
-                printf '%s' "$_pfs_cand"
+                _tb printf '%s' "$_pfs_cand"
                 return 0
             fi
         fi
@@ -301,7 +310,7 @@ ra_parent_from_sysfs() {
             _pfs_up="${_pfs_entry%/*}"
             _pfs_cand="${_pfs_up##*/}"
             if ra_is_safe_token "$_pfs_cand" && [ -d "${_pfs_bdir}/${_pfs_cand}/queue" ]; then
-                printf '%s' "$_pfs_cand"
+                _tb printf '%s' "$_pfs_cand"
                 return 0
             fi
         done
@@ -309,7 +318,7 @@ ra_parent_from_sysfs() {
 
     # 3) Whole block device (unpartitioned disk or dm-*)
     if [ -d "${_pfs_bdir}/${_pfs_part}/queue" ]; then
-        printf '%s' "$_pfs_part"
+        _tb printf '%s' "$_pfs_part"
         return 0
     fi
 
@@ -326,7 +335,7 @@ ra_parent_from_sysfs() {
             case "$_pfs_cand" in
                 sd[a-z]|sd[a-z][a-z]|sd[a-z][a-z][a-z])
                     if [ -d "${_pfs_bdir}/${_pfs_cand}/queue" ]; then
-                        printf '%s' "$_pfs_cand"
+                        _tb printf '%s' "$_pfs_cand"
                         return 0
                     fi
                     ;;
@@ -400,7 +409,7 @@ ra_apply_early_fs() {
         fi
     fi
 
-    printf 'DIJUN_RA_STAGE_DONE stage=early-fs dm_count=%s dm_ra=2048 userdata_disk=%s userdata_ra=%s\n' \
+    _tb printf 'DIJUN_RA_STAGE_DONE stage=early-fs dm_count=%s dm_ra=2048 userdata_disk=%s userdata_ra=%s\n' \
         "$_dm_cnt" "$_ud_disk" "$_ud_ra"
 }
 
@@ -451,7 +460,7 @@ ra_apply_boot_completed() {
         _zram_ra="0"
     fi
 
-    printf 'DIJUN_RA_STAGE_DONE stage=boot-completed dm_count=%s dm_ra=128 userdata_disk=%s userdata_ra=%s zram0_ra=%s\n' \
+    _tb printf 'DIJUN_RA_STAGE_DONE stage=boot-completed dm_count=%s dm_ra=128 userdata_disk=%s userdata_ra=%s zram0_ra=%s\n' \
         "$_dm_cnt" "$_ud_disk" "$_ud_ra" "$_zram_ra"
 }
 
@@ -466,12 +475,12 @@ ra_show_status() {
     elif [ -n "$RA_RESOLVED_PART" ]; then
         _st_part="$RA_RESOLVED_PART"
     fi
-    printf 'dm0_ra=%s\n' "$(ra_read_line "${RA_SYS_ROOT}/sys/block/dm-0/queue/read_ahead_kb")"
-    printf 'userdata_part=%s\n' "$_st_part"
-    printf 'userdata_disk=%s\n' "$_st_disk"
-    printf 'userdata_ra=%s\n' "$_st_ud_ra"
-    printf 'zram0_ra=%s\n' "$(ra_read_line "${RA_SYS_ROOT}/sys/block/zram0/queue/read_ahead_kb")"
-    printf 'DIJUN_RA_STATUS_DONE\n'
+    _tb printf 'dm0_ra=%s\n' "$(ra_read_line "${RA_SYS_ROOT}/sys/block/dm-0/queue/read_ahead_kb")"
+    _tb printf 'userdata_part=%s\n' "$_st_part"
+    _tb printf 'userdata_disk=%s\n' "$_st_disk"
+    _tb printf 'userdata_ra=%s\n' "$_st_ud_ra"
+    _tb printf 'zram0_ra=%s\n' "$(ra_read_line "${RA_SYS_ROOT}/sys/block/zram0/queue/read_ahead_kb")"
+    _tb printf 'DIJUN_RA_STATUS_DONE\n'
 }
 
 ra_selftest_one_disk() {
@@ -480,7 +489,7 @@ ra_selftest_one_disk() {
     _sod_other="$3"
     _sod_part="${_sod_disk}86"
 
-    mkdir -p "$_sod_root/dev/block/by-name" \
+    _tb mkdir -p "$_sod_root/dev/block/by-name" \
              "$_sod_root/sys/block/dm-0/queue" \
              "$_sod_root/sys/block/dm-5/queue" \
              "$_sod_root/sys/block/${_sod_disk}/queue" \
@@ -490,15 +499,15 @@ ra_selftest_one_disk() {
              "$_sod_root/sys/class/block"
 
     : > "$_sod_root/sys/devices/soc/e1a40000.dwc_ufs/block/${_sod_disk}/${_sod_part}/partition"
-    ln -sf "/sys/devices/soc/e1a40000.dwc_ufs/block/${_sod_disk}/${_sod_part}" \
+    _tb ln -sf "/sys/devices/soc/e1a40000.dwc_ufs/block/${_sod_disk}/${_sod_part}" \
            "$_sod_root/sys/class/block/${_sod_part}"
-    ln -sf "/dev/block/${_sod_part}" "$_sod_root/dev/block/by-name/userdata"
+    _tb ln -sf "/dev/block/${_sod_part}" "$_sod_root/dev/block/by-name/userdata"
 
-    printf '128\n' > "$_sod_root/sys/block/dm-0/queue/read_ahead_kb"
-    printf '128\n' > "$_sod_root/sys/block/dm-5/queue/read_ahead_kb"
-    printf '128\n' > "$_sod_root/sys/block/${_sod_disk}/queue/read_ahead_kb"
-    printf '999\n' > "$_sod_root/sys/block/${_sod_other}/queue/read_ahead_kb"
-    printf '128\n' > "$_sod_root/sys/block/zram0/queue/read_ahead_kb"
+    _tb printf '128\n' > "$_sod_root/sys/block/dm-0/queue/read_ahead_kb"
+    _tb printf '128\n' > "$_sod_root/sys/block/dm-5/queue/read_ahead_kb"
+    _tb printf '128\n' > "$_sod_root/sys/block/${_sod_disk}/queue/read_ahead_kb"
+    _tb printf '999\n' > "$_sod_root/sys/block/${_sod_other}/queue/read_ahead_kb"
+    _tb printf '128\n' > "$_sod_root/sys/block/zram0/queue/read_ahead_kb"
 
     RA_SYS_ROOT="$_sod_root"
     ra_apply_early_fs >/dev/null
@@ -531,14 +540,14 @@ ra_run_selftest() {
     ra_selftest_one_disk "$_st/case_sdd" "sdd" "sdc" || return 1
 
     # Fail-Safe when by-name/userdata is absent: touch neither sdc nor sdd
-    mkdir -p "$_st/case_missing/sys/block/dm-0/queue" \
+    _tb mkdir -p "$_st/case_missing/sys/block/dm-0/queue" \
              "$_st/case_missing/sys/block/sdc/queue" \
              "$_st/case_missing/sys/block/sdd/queue" \
              "$_st/case_missing/sys/block/zram0/queue"
-    printf '128\n' > "$_st/case_missing/sys/block/dm-0/queue/read_ahead_kb"
-    printf '777\n' > "$_st/case_missing/sys/block/sdc/queue/read_ahead_kb"
-    printf '888\n' > "$_st/case_missing/sys/block/sdd/queue/read_ahead_kb"
-    printf '128\n' > "$_st/case_missing/sys/block/zram0/queue/read_ahead_kb"
+    _tb printf '128\n' > "$_st/case_missing/sys/block/dm-0/queue/read_ahead_kb"
+    _tb printf '777\n' > "$_st/case_missing/sys/block/sdc/queue/read_ahead_kb"
+    _tb printf '888\n' > "$_st/case_missing/sys/block/sdd/queue/read_ahead_kb"
+    _tb printf '128\n' > "$_st/case_missing/sys/block/zram0/queue/read_ahead_kb"
     RA_SYS_ROOT="$_st/case_missing"
     ra_apply_boot_completed >/dev/null
     if ! ra_is_dry; then
@@ -547,7 +556,7 @@ ra_run_selftest() {
         [ "$(ra_read_line "$_st/case_missing/sys/block/zram0/queue/read_ahead_kb")" = "0" ] || return 1
     fi
 
-    printf 'DIJUN_READAHEAD_STAGE_SELFTEST_PASS cases=sdc,sdd,missing stages=early-fs:2048->boot-completed:128,256,0\n'
+    _tb printf 'DIJUN_READAHEAD_STAGE_SELFTEST_PASS cases=sdc,sdd,missing stages=early-fs:2048->boot-completed:128,256,0\n'
 }
 
 while [ $# -gt 0 ]; do

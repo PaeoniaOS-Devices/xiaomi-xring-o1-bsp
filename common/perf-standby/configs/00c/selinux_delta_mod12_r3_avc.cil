@@ -21,6 +21,10 @@
 (allow dijun_bt_bridge rootfs_40 (dir (search)))
 (allow dijun_wlan_init rootfs_40 (dir (search)))
 (allow dijun_sidecar_init dev_media_file_40 (chr_file (getattr)))
+(allow dijun_sidecar_init dev_thp_40 (chr_file (getattr)))
+(allow dijun_sidecar_init dijun_xiaomi_fp_dev (chr_file (getattr)))
+(allow dijun_sidecar_init dijun_sidecar_tmpfs (file (mounton)))
+(allow dijun_sidecar_fp dijun_sidecar_tmpfs (chr_file (getattr ioctl open read write)))
 
 ;; A2. System Telemetry / Crash / Dump Inspection of dijun Daemons (5 tuples)
 (allow hiview_40 dijun_sidecar_init (file (getattr open)))
@@ -100,7 +104,7 @@
 ;; Section C: Cross-Module eUICC (euicc.v1 on dijun_sidecar_ril) Enforcing Parity
 ;;   dijun_euicc_bridge runs in dijun_sidecar_ril inside Sidecar; Wave B R3 already
 ;;   grants telephony_sa_40 & riladapter_host_40 connectto, while se_service_40 (3064),
-;;   secure_element_host_40 (3047), and system_basic_hap_40 (com.dijun.control) need
+;;   secure_element_host_40 (3047), and system_basic_hap_40 (org.uniohos.device.services) need
 ;;   minimal connectto + dijun_sidecar_socket access (peer ACL enforced via SO_PEERCRED).
 ;; ============================================================================
 (allow se_service_40 dijun_sidecar_socket (dir (getattr search)))
@@ -117,3 +121,37 @@
 ;; Allow Sidecar init/ril to execute dijun_euicc_bridge even if outer dijun_euicc_exec label is mounted/relabeled
 (allow dijun_sidecar_init dijun_euicc_exec (file (execute getattr map open read)))
 (allow dijun_sidecar_ril dijun_euicc_exec (file (entrypoint execute execute_no_trans getattr map open read)))
+
+;; ============================================================================
+;; Section D: SA 66560 (libpower_ext_service.z.so hosted by powermgr) Day-0 Enforcing=1 Fix
+;;   Eliminates powermgr avc: denied { add } tcontext=u:object_r:default_service:s0.
+;;   Paired with service_contexts entry: 66560 u:object_r:sa_powermgr_power_ext_service:s0
+;; ============================================================================
+(type sa_powermgr_power_ext_service)
+(roletype object_r sa_powermgr_power_ext_service)
+(typeattributeset sa_service_attr (sa_powermgr_power_ext_service))
+(allow powermgr_40 sa_powermgr_power_ext_service (samgr_class (add get)))
+(allow samgr_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow foundation_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow system_core_hap_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow system_basic_hap_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow sceneboard_hap_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow power_shell_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow hidumper_service_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow hiview_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow resource_schedule_service_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow render_service_40 sa_powermgr_power_ext_service (samgr_class (get)))
+(allow multimodalinput_40 sa_powermgr_power_ext_service (samgr_class (get)))
+
+;; ============================================================================
+;; Section E: #08 HUKS 140B "DJTK" UserAuth HMAC Key Minimal Read-Only Transport
+;;   dijun_sidecar_init bind-mounts /data/chipset/el1/userauth strictly MS_RDONLY|
+;;   MS_NOSUID|MS_NODEV|MS_NOEXEC into Sidecar; only dijun_sec_fp_bridge receives
+;;   extra_gid=1112 to read 0640 hmac.key (userauth_db.bin remains strict 0600).
+;;   Strictly ZERO write/create/unlink/setattr and ZERO dac_override/dac_read_search.
+;; ============================================================================
+(allow dijun_sidecar_init data_chipset_file_40 (dir (getattr search)))
+(allow dijun_sidecar_init data_chipset_el1_file_40 (dir (getattr search)))
+(allow dijun_sidecar_init dijun_userauth_data_file (dir (getattr search mounton)))
+(allow dijun_sidecar_bridge dijun_userauth_data_file (dir (getattr search)))
+(allow dijun_sidecar_bridge dijun_userauth_data_file (file (getattr open read)))

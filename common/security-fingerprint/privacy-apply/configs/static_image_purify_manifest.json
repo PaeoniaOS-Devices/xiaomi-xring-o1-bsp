@@ -1,0 +1,73 @@
+{
+  "schema_version": "1.0",
+  "id": "r4p10-w4-static-image-purify-manifest",
+  "donor_baseline": "HarmonyOS NEXT 7.0 (.130 SP10 / R4P8)",
+  "invariants": {
+    "r4p9_class_c_188_keys_untouched": true,
+    "keep_stock_sceneboard": true,
+    "preserve_ads_service_hsp_stub": "system/app/appServiceFwk/AdsServiceHsp/AdsServiceHsp.hsp",
+    "protected_uids_never_blocked": [
+      { "uid": 0, "name": "root" },
+      { "uid": 1202, "name": "faultloggerd" },
+      { "uid": 3060, "name": "installs" }
+    ],
+    "obsolete_115_uids_removed": [3111, 6104],
+    "new_130_uids_covered": [7508, 7995]
+  },
+  "hap_pruning": {
+    "remove_safe": [
+      "system/app/Ads/ads_data.hap",
+      "system/app/Ads/ads_service.hap",
+      "system/app/Ads/ads_ui.hap",
+      "system/app/Analytics/analyticsservice.hap",
+      "system/app/HiViewX/HiViewX.hap",
+      "system/app/FeatureAdvisor/FeatureAdvisor.hap",
+      "system/app/AccountGlobalService/GiftCenter.hap"
+    ],
+    "remove_optional_after_live_verify": [
+      "system/app/Tips/Tips.hap",
+      "system/app/MyHuaweiHmos/MyHuaweiHmos.hap"
+    ],
+    "must_preserve_stubs": [
+      "system/app/appServiceFwk/AdsServiceHsp/AdsServiceHsp.hsp",
+      "system/app/AccountGlobalService/AccountGlobalService.hap"
+    ]
+  },
+  "init_cfg_demotions": [
+    {
+      "path": "system/etc/init/hianalytics.cfg",
+      "patch": { "ondemand": true },
+      "reason": "Stop always-on boot resident hianalytics (UID 7508) on .130"
+    }
+  ],
+  "hosts_purification": {
+    "target_file": "/system/etc/initHosts",
+    "append_file": "initHosts.dijun_purify.append",
+    "audit_source_counts": {
+      "ads_oaid_bidding_audited": 49,
+      "ads_oaid_bidding_sinked_pure": 28,
+      "ads_category_protected_appgallery_excluded": 29,
+      "telemetry_diagnostics_sinked": 52,
+      "total_sinked_domains": 80
+    },
+    "must_not_block_domains": [
+      "connectivitycheck.platform.hicloud.com",
+      "connectivitycheck.cbg-app.huawei.com",
+      "account.cloud.huawei.com",
+      "store-drcn.hispace.dbankcloud.cn",
+      "store-dra.hispace.dbankcloud.com",
+      "store-dre.hispace.dbankcloud.com",
+      "store-drru.hispace.dbankcloud.ru",
+      "store.hispace.hicloud.com",
+      "appgallery.cloud.huawei.com",
+      "appgallery.huawei.com"
+    ]
+  },
+  "oneshot_executor": {
+    "binary": "/vendor/bin/dijun_privacy_apply",
+    "rules": "/vendor/etc/dijun/privacy_rules_130.conf",
+    "init_cfg": "/vendor/etc/init/init.dijun.privacy_apply.cfg",
+    "resident_ram_bytes": 0,
+    "null_sink_http_revived": false
+  }
+}

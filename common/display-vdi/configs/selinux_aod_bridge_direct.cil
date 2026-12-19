@@ -1,0 +1,11 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R4P10-W3 Native Huawei AOD (Route A) - Direct IPC minimal SELinux delta (3 rules, zero new domains)
+;; Verified against .130 SP10 R4P8 policy via secilc35 (delta_neverallow == 0).
+;; Note: aod_service already holds (data_vendor dir add_name/create/remove_name/search/write),
+;; (data_vendor file create/open/write), (vendor_lib_file file execute/getattr/map/open/read),
+;; and (self unix_dgram_socket connect/create/write). Only these 3 delta rules are required
+;; for atomic O_EXCL+rename frame publish, live status readback, and 32B aod_ipc.sock sendto:
+
+(allow aod_service data_vendor (file (read getattr rename unlink)))
+(allow aod_service data_vendor (sock_file (write)))
+(allow aod_service composer_host (unix_dgram_socket (sendto)))

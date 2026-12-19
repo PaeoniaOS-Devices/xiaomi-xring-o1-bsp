@@ -58,6 +58,8 @@ bool xr_usb_dac_rate_valid(uint32_t rate_hz)
     case 192000u:
     case 352800u:
     case 384000u:
+    case 705600u:
+    case 768000u:
         return true;
     default:
         return false;
@@ -75,6 +77,8 @@ uint32_t xr_usb_dac_rate_to_mask(uint32_t rate_hz)
     case 192000u: return DIJUN_DAC_RATE_192000;
     case 352800u: return DIJUN_DAC_RATE_352800;
     case 384000u: return DIJUN_DAC_RATE_384000;
+    case 705600u: return DIJUN_DAC_RATE_705600;
+    case 768000u: return DIJUN_DAC_RATE_768000;
     default:      return 0u;
     }
 }
@@ -129,10 +133,11 @@ static void parse_stream0_caps(const char *txt, struct xr_usb_dac_caps *caps)
                 if (dash && strstr(rt_p, "continuous") != NULL) {
                     unsigned long lo = strtoul(rt_p, NULL, 10);
                     unsigned long hi = strtoul(dash + 1, NULL, 10);
-                    static const uint32_t k_rates[8] = {
-                        44100u, 48000u, 88200u, 96000u, 176400u, 192000u, 352800u, 384000u
+                    static const uint32_t k_rates[10] = {
+                        44100u, 48000u, 88200u, 96000u, 176400u, 192000u,
+                        352800u, 384000u, 705600u, 768000u
                     };
-                    for (size_t i = 0; i < 8u; i++) {
+                    for (size_t i = 0; i < 10u; i++) {
                         if (k_rates[i] >= lo && k_rates[i] <= hi) {
                             caps->supported_rate_mask |= xr_usb_dac_rate_to_mask(k_rates[i]);
                             if (k_rates[i] > caps->max_rate_hz) caps->max_rate_hz = k_rates[i];
@@ -265,10 +270,92 @@ int xr_usb_dac_plan_hw_params(const struct xr_usb_dac_caps *caps,
 
     if (!want_bit_perfect) {
         out_plan->rate_hz = (caps->supported_rate_mask & DIJUN_DAC_RATE_48000) ? 48000u : 44100u;
-        out_plan->bit_width = 16u;
-        out_plan->bytes_per_frame = req_channels * 2u;
-        out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
-        out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+        /* R4-A2 (R4-10 Fix 4): Allow native S24_3LE / S32_LE on PATH B (non-Bit-Perfect)
+         * when natively supported by the USB dongle, eliminating forced 16-bit truncation
+         * while falling back cleanly to S16_LE on UAC1-only dongles (and S24_LE only if
+         * none of S24_3LE / S32_LE / S16_LE are advertised). */
+        if (bw == 32u) {
+            if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S32_LE) {
+                out_plan->bit_width = 32u;
+                out_plan->bytes_per_frame = req_channels * 4u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S32_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S32_LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_3LE) {
+                out_plan->bit_width = 24u;
+                out_plan->bytes_per_frame = req_channels * 3u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_3LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_3LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S16_LE) {
+                out_plan->bit_width = 16u;
+                out_plan->bytes_per_frame = req_channels * 2u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_LE) {
+                out_plan->bit_width = 24u;
+                out_plan->bytes_per_frame = req_channels * 4u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_LE;
+            } else {
+                out_plan->bit_width = 16u;
+                out_plan->bytes_per_frame = req_channels * 2u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+            }
+        } else if (bw == 24u) {
+            if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_3LE) {
+                out_plan->bit_width = 24u;
+                out_plan->bytes_per_frame = req_channels * 3u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_3LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_3LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S32_LE) {
+                out_plan->bit_width = 32u;
+                out_plan->bytes_per_frame = req_channels * 4u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S32_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S32_LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S16_LE) {
+                out_plan->bit_width = 16u;
+                out_plan->bytes_per_frame = req_channels * 2u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_LE) {
+                out_plan->bit_width = 24u;
+                out_plan->bytes_per_frame = req_channels * 4u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_LE;
+            } else {
+                out_plan->bit_width = 16u;
+                out_plan->bytes_per_frame = req_channels * 2u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+            }
+        } else {
+            if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_3LE) {
+                out_plan->bit_width = 24u;
+                out_plan->bytes_per_frame = req_channels * 3u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_3LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_3LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S32_LE) {
+                out_plan->bit_width = 32u;
+                out_plan->bytes_per_frame = req_channels * 4u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S32_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S32_LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S16_LE) {
+                out_plan->bit_width = 16u;
+                out_plan->bytes_per_frame = req_channels * 2u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+            } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_LE) {
+                out_plan->bit_width = 24u;
+                out_plan->bytes_per_frame = req_channels * 4u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_LE;
+            } else {
+                out_plan->bit_width = 16u;
+                out_plan->bytes_per_frame = req_channels * 2u;
+                out_plan->alsa_fmt = DIJUN_ALSA_FMT_S16_LE;
+                out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S16_LE;
+            }
+        }
         return 0;
     }
 
@@ -362,6 +449,46 @@ int xr_usb_dac_plan_hw_params(const struct xr_usb_dac_caps *caps,
     return 0;
 }
 
+int xr_usb_dac_plan_native_dsd_hw_params(const struct xr_usb_dac_caps *caps,
+                                         uint32_t req_rate_hz,
+                                         uint32_t req_channels,
+                                         uint32_t req_bit_width,
+                                         struct xr_usb_dac_hw_plan *out_plan)
+{
+    if (!caps || !caps->connected || caps->card_idx < 1 || !out_plan) return -ENODEV;
+    if (req_channels != 2u || req_bit_width != 32u) return -EINVAL;
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    if ((caps->supported_fmt_mask & DIJUN_DAC_FMT_DSD_U32_BE) == 0u) {
+        return -ENOTSUP;
+    }
+    /* Linux SNDRV_PCM_FORMAT_DSD_U32_BE packs 32 DSD bits per 32-bit frame:
+     * 88200Hz -> DSD64 (2.8224 MHz), 176400Hz -> DSD128 (5.6448 MHz),
+     * 352800Hz -> DSD256 (11.2896 MHz), 705600Hz -> DSD512 (22.5792 MHz). */
+    uint32_t dsd_mult = 0u;
+    switch (req_rate_hz) {
+    case 88200u:  dsd_mult = 64u;  break;
+    case 176400u: dsd_mult = 128u; break;
+    case 352800u: dsd_mult = 256u; break;
+    case 705600u: dsd_mult = 512u; break;
+    default:      return -EINVAL;
+    }
+    uint32_t rmask = xr_usb_dac_rate_to_mask(req_rate_hz);
+    if (rmask == 0u || (caps->supported_rate_mask & rmask) == 0u) {
+        return -ENOTSUP;
+    }
+    out_plan->card_idx = caps->card_idx;
+    out_plan->rate_hz = req_rate_hz;
+    out_plan->channels = req_channels;
+    out_plan->bit_width = 32u;
+    out_plan->bytes_per_frame = req_channels * 4u;
+    out_plan->alsa_fmt = DIJUN_ALSA_FMT_DSD_U32_BE;
+    out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S32_LE;
+    out_plan->dop_dsd_rate = dsd_mult;
+    out_plan->bit_perfect = true;
+    return 0;
+}
+
 uint32_t xr_usb_dac_detect_dop_marker(const uint8_t *pcm_bytes,
                                       size_t byte_len,
                                       uint32_t sample_rate_hz,
@@ -439,33 +566,47 @@ int xr_usb_dac_alsa_open_hw(const char *sysroot,
     int fd = open(dev_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -errno;
 
-    struct snd_pcm_hw_params hwp;
-    alsa_hw_params_any(&hwp);
-
-    memset(&hwp.masks[SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK], 0, sizeof(struct snd_mask));
-    alsa_mask_set(&hwp.masks[SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK],
-                  SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-
-    memset(&hwp.masks[SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK], 0, sizeof(struct snd_mask));
-    alsa_mask_set(&hwp.masks[SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK],
-                  plan->alsa_fmt);
-
-    alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
-                            plan->channels);
-    alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
-                            plan->rate_hz);
-
     uint32_t period_frames = plan->rate_hz / 50u; /* 20 ms period */
     if (period_frames < 256u) period_frames = 256u;
-    alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
-                            period_frames);
-    alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_PERIODS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
-                            4u);
 
-    if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hwp) < 0) {
-        int e = -errno;
+    /* R4-A2 (R4-10 Fix 3/4): Keep O_NONBLOCK so unplug/stall never blocks 10s in ALSA
+     * (paired with bounded poll(POLLOUT) retry in xr_audio_backend.c) and request 6 periods
+     * (120ms jitter cushion) with automatic fallback to 4 periods if hw_params rejects 6. */
+    static const uint32_t k_try_periods[2] = { 6u, 4u };
+    int hw_err = -EINVAL;
+    for (size_t pi = 0u; pi < 2u; pi++) {
+        struct snd_pcm_hw_params hwp;
+        alsa_hw_params_any(&hwp);
+
+        memset(&hwp.masks[SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK], 0, sizeof(struct snd_mask));
+        alsa_mask_set(&hwp.masks[SNDRV_PCM_HW_PARAM_ACCESS - SNDRV_PCM_HW_PARAM_FIRST_MASK],
+                      SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+
+        memset(&hwp.masks[SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK], 0, sizeof(struct snd_mask));
+        alsa_mask_set(&hwp.masks[SNDRV_PCM_HW_PARAM_FORMAT - SNDRV_PCM_HW_PARAM_FIRST_MASK],
+                      plan->alsa_fmt);
+
+        alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
+                                plan->channels);
+        alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_RATE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
+                                plan->rate_hz);
+        alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
+                                period_frames);
+        alsa_interval_set_exact(&hwp.intervals[SNDRV_PCM_HW_PARAM_PERIODS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL],
+                                k_try_periods[pi]);
+
+        if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hwp) == 0) {
+            hw_err = 0;
+            break;
+        }
+        hw_err = -errno;
+        if (hw_err == -ENODEV || hw_err == -EBADFD || hw_err == -EIO) {
+            break;
+        }
+    }
+    if (hw_err != 0) {
         close(fd);
-        return e;
+        return hw_err;
     }
     if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) < 0) {
         int e = -errno;

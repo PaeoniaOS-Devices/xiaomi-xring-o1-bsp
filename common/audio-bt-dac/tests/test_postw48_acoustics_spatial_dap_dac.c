@@ -300,14 +300,15 @@ static void test_spatial_dap_dual_engine(void) {
     CHECK(memcmp(buf, orig, sizeof(orig)) == 0, "bypass_route keeps Bit-Perfect/DP-1 untouched in SpatialDap mode");
     xr_spatial_dap_deinit(&dctx);
 
-    /* 4b. Deterministic pure-C builtin spatial fallback when library absent */
+    /* 4b. Safe zero-pop bit-exact pass-through fallback when library absent (R4P10-W2: no 3-band biquad fake) */
     struct xr_spatial_dap_ctx fb;
-    CHECK(xr_spatial_dap_init(&fb, true) == 0, "xr_spatial_dap_init builtin fallback");
-    CHECK(xr_spatial_dap_set_mode(&fb, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "enable SpatialDap builtin fallback");
-    CHECK(xr_spatial_dap_get_engine_state(&fb) == XR_SPATIAL_DAP_ENGINE_BUILTIN_SPATIAL, "builtin spatial fallback active");
+    CHECK(xr_spatial_dap_init(&fb, true) == 0, "xr_spatial_dap_init passthrough fallback");
+    CHECK(xr_spatial_dap_set_mode(&fb, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "enable SpatialDap passthrough fallback");
+    CHECK(xr_spatial_dap_get_engine_state(&fb) == XR_SPATIAL_DAP_ENGINE_PASSTHROUGH_FALLBACK,
+          "passthrough fallback active when lib absent");
     memcpy(buf, orig, sizeof(orig));
     xr_spatial_dap_process_s16(&fb, buf, 512u, 48000u, 2u, false);
-    CHECK(memcmp(buf, orig, sizeof(orig)) != 0, "builtin spatial fallback modifies stereo image");
+    CHECK(memcmp(buf, orig, sizeof(orig)) == 0, "passthrough fallback stays zero-pop bit-exact");
     xr_spatial_dap_deinit(&fb);
 }
 
@@ -623,7 +624,10 @@ static void test_bridge_vdi_incall_and_tsan(const char *tmpdir) {
 
 int main(void) {
     int fd0 = count_open_fds();
-    char tmp_tmpl[] = "/tmp/postw48_acoustics_XXXXXX";
+    const char *base_tmp = getenv("TMPDIR");
+    if (!base_tmp || !base_tmp[0]) base_tmp = "/tmp";
+    char tmp_tmpl[256];
+    snprintf(tmp_tmpl, sizeof(tmp_tmpl), "%s/postw48_acoustics_XXXXXX", base_tmp);
     char *tmpdir = mkdtemp(tmp_tmpl);
     CHECK(tmpdir != NULL, "mkdtemp");
     if (!tmpdir) return 1;

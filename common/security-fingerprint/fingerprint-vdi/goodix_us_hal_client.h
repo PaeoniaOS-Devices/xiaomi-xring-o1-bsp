@@ -45,6 +45,7 @@ struct dijun_goodix_hal_evt {
 };
 
 typedef void (*dijun_goodix_hal_evt_cb)(void *user_ctx, const struct dijun_goodix_hal_evt *evt);
+typedef void (*dijun_goodix_hal_diag_cb)(void *user_ctx, const char *msg);
 
 /* Optional vtable allowing deterministic host ASan/TSan simulation of the exact
  * Goodix AIDL/HMI + MiTEE TA asynchronous callback state machine without any software
@@ -68,6 +69,7 @@ struct dijun_goodix_hal_test_ops {
     uint64_t (*generate_challenge)(void *driver_ctx);
     int (*revoke_challenge)(void *driver_ctx, uint64_t challenge);
     int (*mint_gatekeeper_hat)(void *driver_ctx, uint64_t ta_challenge, uint8_t out_hat69[69]);
+    int (*reset_session)(void *driver_ctx);
 };
 
 struct dijun_goodix_hal_cfg {
@@ -83,10 +85,14 @@ struct dijun_goodix_hal *dijun_goodix_hal_open(const struct dijun_goodix_hal_cfg
                                                dijun_goodix_hal_evt_cb cb,
                                                void *cb_ctx);
 void        dijun_goodix_hal_close(struct dijun_goodix_hal *h);
+void        dijun_goodix_hal_set_diag_cb(struct dijun_goodix_hal *h,
+                                         dijun_goodix_hal_diag_cb cb,
+                                         void *ctx);
 uint32_t    dijun_goodix_hal_ready_mask(const struct dijun_goodix_hal *h);
 int32_t     dijun_goodix_hal_mfp_pid(const struct dijun_goodix_hal *h);
 bool        dijun_goodix_hal_ifp_online(const struct dijun_goodix_hal *h);
 bool        dijun_goodix_hal_hw_gatekeeper_online(const struct dijun_goodix_hal *h);
+bool        dijun_goodix_hal_is_locally_ready(const struct dijun_goodix_hal *h);
 bool        dijun_goodix_hal_is_alive(const struct dijun_goodix_hal *h);
 const char *dijun_goodix_hal_probe_diag(const struct dijun_goodix_hal *h);
 
@@ -141,11 +147,16 @@ struct dijun_binder_ndk_test_ops {
     int32_t (*readStrongBinder)(const struct AParcel *p, struct AIBinder **binder);
     int32_t (*getDataPosition)(const struct AParcel *p);
     int32_t (*setDataPosition)(const struct AParcel *p, int32_t pos);
+    bool (*isAlive)(const struct AIBinder *binder);
 };
 
 void dijun_goodix_hal_set_test_binder_ndk(const struct dijun_binder_ndk_test_ops *ops,
                                           int32_t simulated_mfp_pid);
+void dijun_goodix_hal_set_test_binder_inc_strong(void (*inc_fn)(struct AIBinder *binder));
+uint32_t dijun_goodix_hal_test_wedged_workers(void);
 #endif
+
+uint32_t dijun_goodix_normalize_aidl_fid(int32_t raw_id);
 
 int dijun_goodix_hal_set_group(struct dijun_goodix_hal *h, uint32_t uid);
 int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t challenge,
@@ -161,6 +172,21 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
                                   uint32_t minor, uint32_t major);
 int dijun_goodix_hal_pointer_up(struct dijun_goodix_hal *h);
 void dijun_goodix_hal_notify_screen_state(struct dijun_goodix_hal *h, bool screen_on);
+
+/* OS4 /dev/xiaomi-touch SET_LONG_VALUE (cmd=7, mode=0x20, len=5, [0x80/0x81, cx, cy, minor, major])
+ * packet builder & serialized hardware trigger verified against xiaomi_touch_dijun.ko::xiaomi_touch_mode
+ * & synaptics_tcm2.ko::syna_tcm_set_fod_value. */
+int dijun_goodix_build_fod_press_pkt(bool down, int32_t x, int32_t y,
+                                     uint32_t minor, uint32_t major,
+                                     void *out_pkt_1032, size_t out_cap);
+int dijun_goodix_sync_fod_press(bool down, int32_t x, int32_t y,
+                                uint32_t minor, uint32_t major);
+int dijun_goodix_hal_last_fod_press_rc(struct dijun_goodix_hal *h);
+int dijun_goodix_hal_copy_auth_diag(struct dijun_goodix_hal *h, char *out, size_t cap);
+int dijun_goodix_hal_copy_ptr_diag(struct dijun_goodix_hal *h, char *out, size_t cap);
+int dijun_goodix_hal_disarm_fod_idle(struct dijun_goodix_hal *h, bool release_fod_press);
+int dijun_goodix_hal_rearm_fod_ext(struct dijun_goodix_hal *h);
+int dijun_goodix_hal_reset_session(struct dijun_goodix_hal *h);
 
 #ifdef __cplusplus
 }

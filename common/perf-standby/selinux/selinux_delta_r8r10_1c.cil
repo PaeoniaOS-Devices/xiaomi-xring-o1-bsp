@@ -1,0 +1,9 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r10 Stage 1C (R10-P0-2) standalone SELinux CIL delta (appended verbatim to vendor_common.cil).
+;; Scope:
+;;   Label the zero-KMI dijun_memcg pseudofs (mounted at /dev/memcg by init in post-fs)
+;;   with the standard cgroup filesystem context so init, memmgrservice, and system services
+;;   reuse existing least-privilege cgroup rules with zero new allow statements and
+;;   zero neverallow regressions (neverallow +0 across both policy.31 and developer_policy).
+
+(genfscon dijun_memcg "/" (u object_r cgroup ((s0) (s0))))

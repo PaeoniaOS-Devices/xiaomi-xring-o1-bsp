@@ -45,14 +45,14 @@ TEST_DIR = PKG_ROOT / "tests"
 OUT_DIR = PKG_ROOT / "out"
 LOG_DIR = PKG_ROOT / "logs"
 
-LLVM_BIN = HOME_DIR / "uniohos-toolchains/llvm/bin"
+LLVM_BIN = HOME_DIR / "paeonia-toolchains/llvm/bin"
 LLVM_CLANG = LLVM_BIN / "clang"
 LLVM_CLANGXX = LLVM_BIN / "clang++"
 LLVM_READELF = LLVM_BIN / "llvm-readelf"
 LLVM_NM = LLVM_BIN / "llvm-nm"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump"
-CLANG_INC = str(HOME_DIR / "uniohos-toolchains/llvm/lib/clang/18/include")
-CXX_INC = str(HOME_DIR / "uniohos-toolchains/llvm/include/c++/v1")
+CLANG_INC = str(HOME_DIR / "paeonia-toolchains/llvm/lib/clang/18/include")
+CXX_INC = str(HOME_DIR / "paeonia-toolchains/llvm/include/c++/v1")
 
 MUSL_INCLUDE = HOME_DIR / "uniohos-sysroot/aarch64-linux-musl/include"
 UPSTREAM_CPP_CONFIG = HOME_DIR / "uniohos-deps/ohos-headers/compat/platform/platform_cpp_config.h"
@@ -548,8 +548,23 @@ def main() -> int:
              "RegSeamlessChangeCallback", "RegDisplayVBlankIdleCallback"],
         )
         buf_elf = audit_ohos_elf(
-            out_buf, b_objs1, "libdisplay_buffer_vdi_impl.z.so", 2,
-            ["CreateDisplayBufferVdi", "DestroyDisplayBufferVdi"],
+            out_buf, b_objs1, "libdisplay_buffer_vdi_impl.z.so", 14,
+            [
+                "CreateDisplayBufferVdi",
+                "DestroyDisplayBufferVdi",
+                "_ZN7gralloc20GrallocAttrBufferMgr15AllocAttrBufferERNS_10PrivHandleE",
+                "_ZN7gralloc20GrallocAttrBufferMgr14FreeAttrBufferERNS_10PrivHandleE",
+                "_ZN7gralloc20GrallocAttrBufferMgr11SetMetadataERNS_10PrivHandleEjRKNSt3__h6vectorIhNS3_9allocatorIhEEEE",
+                "_ZN7gralloc20GrallocAttrBufferMgr11GetMetadataERNS_10PrivHandleEjRNSt3__h6vectorIhNS3_9allocatorIhEEEE",
+                "_ZN7gralloc20GrallocAttrBufferMgr16ListMetadataKeysERNS_10PrivHandleERNSt3__h6vectorIjNS3_9allocatorIjEEEE",
+                "_ZN7gralloc20GrallocAttrBufferMgr16EraseMetadataKeyERNS_10PrivHandleEj",
+                "_ZN7gralloc21GrallocCompressionMgrC1Ev",
+                "_ZN7gralloc21GrallocCompressionMgrD1Ev",
+                "_ZN7gralloc21GrallocCompressionMgr21DetermineCompressTypeERKNS_11GrAllocInfoE",
+                "_ZN7gralloc17GrallocMemInfoMgrC1Ev",
+                "_ZN7gralloc17GrallocMemInfoMgrD1Ev",
+                "_ZN7gralloc17GrallocMemInfoMgr10GetMemInfoERKNS_11GrAllocInfoERNS_7MemInfoE",
+            ],
         )
 
         report: dict = {
@@ -584,6 +599,7 @@ def main() -> int:
                 "test_buffer_vdi_d1p.cpp",
                 "test_w49b_t1_buffer_dmta.cpp",
                 "test_w49f_t2_buffer_vpu_afbc.cpp",
+                "test_gralloc_priv_compat.cpp",
             ]
             report["host_tests"] = {
                 "composer_normal": run_composer_host_suite(work, "normal", [], comp_tests),

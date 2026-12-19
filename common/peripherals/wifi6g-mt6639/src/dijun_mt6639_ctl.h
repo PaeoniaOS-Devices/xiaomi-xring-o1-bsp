@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define DIJUN_MT6639_BUILD_TAG "w49g-t4-wifi6g-ap-20261130"
+#define DIJUN_MT6639_BUILD_TAG "m4-q0a-wifi6g-ap-20261210"
 #define DIJUN_MT6639_DEFAULT_AP_IFACE "wlan1"
 #define DIJUN_MT6639_HOTSPOT_CONF_PATH "/data/service/el1/public/wifi/hotspot_config.conf"
 
@@ -132,7 +132,23 @@ struct mt6639_transport {
                              char *resp_buf,
                              size_t resp_cap,
                              size_t *out_len);
+    /* Optional M4-P0-3 capability/domain probe hook for offline mock testing.
+     * NULL keeps existing mock transport behavior; non-NULL returns 1 if
+     * best-effort nl80211 CAP_NET_ADMIN ops (e.g. REQ_SET_REG) are allowed,
+     * 0 to skip without issuing guaranteed-EPERM/neverallow netlink calls. */
+    int (*can_nl_net_admin)(void *ctx);
 };
+
+/* M4-P0-3: Zero-escalation domain/capability guards for nl80211 CAP_NET_ADMIN & CAP_CHOWN ops.
+ * Stock system.cil neverallows CAP_NET_ADMIN (bit 12) and CAP_CHOWN (bit 0) for
+ * u:r:dijun_wlan_init:s0; skipping redundant best-effort netlink/chown calls eliminates
+ * Day-0 Enforcing=1 AVCs without affecting wifi_host or wlan_drv_gen4m_eap_6639.ko 6GHz 320MHz. */
+int mt6639_parse_cap_eff_hex(const char *status_buf, uint64_t *out_mask);
+int mt6639_is_restricted_wlan_init_domain(const char *attr_path);
+int mt6639_has_effective_cap(const char *status_path, unsigned cap_bit);
+int mt6639_has_effective_net_admin(const char *status_path);
+int mt6639_can_use_wlan_cap(const char *attr_path, const char *status_path, unsigned cap_bit);
+int mt6639_can_nl_set_regdom(const char *attr_path, const char *status_path);
 
 /* Convert human BW token ("160", "320", "320-1", "320-2", "80", "40", "20", "0".."6") */
 int mt6639_parse_bw_arg(const char *arg, int *bw_enum_out);

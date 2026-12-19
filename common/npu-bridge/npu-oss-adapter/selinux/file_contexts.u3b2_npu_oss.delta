@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# U-3b2 reversible dual-backend NPU adapter file_contexts delta (new_domains == 0)
+/vendor/bin/dijun_npu_bridge_dual                                u:object_r:dijun_sidecar_exec:s0
+/dev/unix/socket/dijun/npu_oss\.v1                               u:object_r:dijun_sidecar_socket:s0
+/vendor/etc/dijun/npu_backend\.conf                              u:object_r:vendor_etc_file:s0
+/data/vendor/dijun/npu_oss_switch\.conf                          u:object_r:dijun_sidecar_data_file:s0

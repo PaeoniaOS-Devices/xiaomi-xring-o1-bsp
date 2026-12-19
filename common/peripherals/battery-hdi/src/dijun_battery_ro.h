@@ -26,6 +26,13 @@ typedef struct DijunBatteryRoSnapshot {
     int8_t  ui_normalized;       /* 1 when UI 100% linear normalization applied */
     int8_t  bypass_active;       /* 1 when zero-current bypass supply is active */
     int8_t  wireless_revchg_active; /* 1 when 10W wireless reverse charging is active */
+    int32_t wireless_tx_status;  /* 0=off, 1=standby, 2=transferring, 19=timeout_closed */
+    int8_t  usb_not_charging_active; /* 1 when volatile STOP_SINK is active */
+    int8_t  charge_temp_limit_active; /* 1 when strict skin thermal limit is enabled */
+    int8_t  bypass_ctrl_active;  /* 1 when thermal bypass_ctrl pause is active */
+    int8_t  typec_lpd_active;    /* 1 when Type-C liquid presence alarm is active */
+    int8_t  typec_antiburn_active; /* 1 when Type-C connector anti-burn alarm is active */
+    uint64_t typec_alert_seq;    /* monotonic Type-C safety transition counter */
     int8_t  fg_unready;          /* 1 when fuelgauge published unready low-capacity transient */
     int32_t battery_health_pct;  /* 1..100 % real health = charge_full / charge_full_design */
     int32_t charge_full_mah;     /* real full capacity in mAh */
@@ -47,7 +54,7 @@ typedef struct DijunBatteryRoSnapshot {
     int32_t charge_type;         /* ChargeType 0..6 */
     int32_t display_power_mw;    /* display wattage in mW */
     int32_t icon_type;           /* UI_ICON_TYPE 0..5 */
-    int32_t soc_decimal;         /* 0..1000 scaled */
+    int32_t soc_decimal;         /* 0..10000 scaled (0.00%..100.00% for OHOS supercharge UI) */
     int8_t  is_turbo;            /* 0 or 1 */
     char    technology[32];      /* e.g. "Li-poly" */
     char    uevent_hint[160];    /* cleared by default; normal updates emit empty uevent */
@@ -59,6 +66,14 @@ void dijun_battery_ro_set_battery_dir(const char *rel_or_abs_dir);
 int dijun_battery_ro_is_unready_low_transient(int32_t raw_cap, int32_t voltage_uv,
                                               int8_t present, int cap_ok, int volt_ok);
 int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out);
+void dijun_battery_ro_invalidate_telem_cache(int full_plug_reset);
+
+#ifdef DIJUN_HOST_TEST
+typedef void (*DijunBatteryRoOpenHook)(const char *path, void *user);
+void dijun_battery_ro_test_set_mono_ms(int enable, int64_t mono_ms);
+void dijun_battery_ro_test_set_open_hook(DijunBatteryRoOpenHook hook, void *user);
+int dijun_battery_ro_test_parse_bool_str(const char *s, int *out_val);
+#endif
 
 #ifdef __cplusplus
 }

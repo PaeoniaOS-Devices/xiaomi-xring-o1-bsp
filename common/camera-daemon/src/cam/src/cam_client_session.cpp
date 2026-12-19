@@ -23,14 +23,6 @@
 
 namespace {
 
-uint64_t client_monotonic_ms()
-{
-    struct timespec ts{};
-    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
-           static_cast<uint64_t>(ts.tv_nsec / 1000000L);
-}
-
 void copy_cstr(char *dst, size_t cap, const char *src)
 {
     if (!dst || cap == 0) {
@@ -50,6 +42,62 @@ void copy_cstr(char *dst, size_t cap, const char *src)
 
 } // namespace
 
+namespace {
+
+void add_mono_deadline_ms(uint64_t ms, struct timespec *ts_out)
+{
+    (void)clock_gettime(CLOCK_MONOTONIC, ts_out);
+    const uint64_t add_ns = ms * 1000000ULL;
+    ts_out->tv_sec += static_cast<time_t>(add_ns / 1000000000ULL);
+    ts_out->tv_nsec += static_cast<long>(add_ns % 1000000000ULL);
+    if (ts_out->tv_nsec >= 1000000000L) {
+        ts_out->tv_sec += 1;
+        ts_out->tv_nsec -= 1000000000L;
+    }
+}
+
+uint64_t ts_to_ns(const struct timespec &ts)
+{
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+void wake_eventfd(int efd)
+{
+    if (efd >= 0) {
+        const uint64_t one = 1ULL;
+        (void)write(efd, &one, sizeof(one));
+    }
+}
+
+void drain_eventfd(int efd)
+{
+    if (efd >= 0) {
+        uint64_t tmp = 0ULL;
+        while (read(efd, &tmp, sizeof(tmp)) > 0) {
+        }
+    }
+}
+
+} // namespace
+
+struct DijunCamClientSession::PendingWaiter {
+    uint16_t expected_op1 = 0u;
+    uint16_t expected_op2 = 0u;
+    uint32_t expected_seq = 0u;
+    bool is_still_wait = false;
+    bool is_frame_wait = false;
+    bool linked = false;
+    bool done = false;
+    int rc = -EIO;
+    struct dijun_sc_hdr40 *hdr_out = nullptr;
+    void *payload_out = nullptr;
+    size_t payload_cap = 0u;
+    int *fds_out = nullptr;
+    PendingWaiter *prev = nullptr;
+    PendingWaiter *next = nullptr;
+};
+
 DijunCamClientSession::DijunCamClientSession()
     : sock_fd_(-1),
       abort_efd_(eventfd(0u, EFD_CLOEXEC | EFD_NONBLOCK)),
@@ -59,7 +107,13 @@ DijunCamClientSession::DijunCamClientSession()
       seq_gen_(1),
       preempted_flag_(0),
       abort_frame_wait_(0),
+      abort_still_wait_(0),
       soft_aborted_inflight_(0),
+      reader_active_(false),
+      closing_(false),
+      active_io_users_(0),
+      waiters_head_(nullptr),
+      waiters_tail_(nullptr),
       preempt_cb_(nullptr),
       preempt_ctx_(nullptr),
       avail_cb_(nullptr),
@@ -67,7 +121,14 @@ DijunCamClientSession::DijunCamClientSession()
       last_synced_hald8_color_hash_(0u),
       last_sock_path_{}
 {
+    pthread_mutex_init(&tx_lock_, nullptr);
     pthread_mutex_init(&io_lock_, nullptr);
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&demux_cv_, &cattr);
+    pthread_cond_init(&io_done_cv_, &cattr);
+    pthread_condattr_destroy(&cattr);
 }
 
 DijunCamClientSession::~DijunCamClientSession()
@@ -77,23 +138,37 @@ DijunCamClientSession::~DijunCamClientSession()
         close(abort_efd_);
         abort_efd_ = -1;
     }
+    pthread_cond_destroy(&io_done_cv_);
+    pthread_cond_destroy(&demux_cv_);
     pthread_mutex_destroy(&io_lock_);
+    pthread_mutex_destroy(&tx_lock_);
 }
 
 void DijunCamClientSession::SetAbortFrameWait(bool abort, bool drop_socket)
 {
     const int mode = abort ? (drop_socket ? 2 : 1) : 0;
+    pthread_mutex_lock(&io_lock_);
     __atomic_store_n(&abort_frame_wait_, mode, __ATOMIC_RELEASE);
-    if (abort_efd_ >= 0) {
-        if (abort) {
-            const uint64_t one = 1ULL;
-            (void)write(abort_efd_, &one, sizeof(one));
-        } else {
-            uint64_t tmp = 0ULL;
-            while (read(abort_efd_, &tmp, sizeof(tmp)) > 0) {
-            }
-        }
+    if (abort) {
+        wake_eventfd(abort_efd_);
+        pthread_cond_broadcast(&demux_cv_);
+    } else if (!closing_ && __atomic_load_n(&abort_still_wait_, __ATOMIC_ACQUIRE) == 0) {
+        drain_eventfd(abort_efd_);
     }
+    pthread_mutex_unlock(&io_lock_);
+}
+
+void DijunCamClientSession::SetAbortStillWait(bool abort)
+{
+    pthread_mutex_lock(&io_lock_);
+    __atomic_store_n(&abort_still_wait_, abort ? 1 : 0, __ATOMIC_RELEASE);
+    if (abort) {
+        wake_eventfd(abort_efd_);
+        pthread_cond_broadcast(&demux_cv_);
+    } else if (!closing_ && __atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) == 0) {
+        drain_eventfd(abort_efd_);
+    }
+    pthread_mutex_unlock(&io_lock_);
 }
 
 void DijunCamClientSession::SetPreemptCallback(DijunCamPreemptCallback cb, void *user_ctx)
@@ -114,7 +189,10 @@ void DijunCamClientSession::SetAvailableCallback(DijunCamAvailableCallback cb, v
 
 int DijunCamClientSession::ConnectLocked(const char *socket_path)
 {
-    if (sock_fd_ >= 0) {
+    while (closing_) {
+        pthread_cond_wait(&io_done_cv_, &io_lock_);
+    }
+    if (__atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) >= 0) {
         return 0;
     }
     const char *path = socket_path;
@@ -158,44 +236,360 @@ int DijunCamClientSession::Connect(const char *socket_path)
     return rc;
 }
 
+void DijunCamClientSession::CloseSocketLocked(bool keep_last_aborted_sid, int wake_err)
+{
+    if (closing_) {
+        while (closing_) {
+            pthread_cond_wait(&io_done_cv_, &io_lock_);
+        }
+        return;
+    }
+    const int cur_fd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+    if (cur_fd < 0) {
+        if (!keep_last_aborted_sid) {
+            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    closing_ = true;
+    const uint64_t cur_sid = __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE);
+    if (keep_last_aborted_sid && cur_sid != 0ULL) {
+        __atomic_store_n(&last_aborted_sid_, cur_sid, __ATOMIC_RELEASE);
+    }
+    (void)shutdown(cur_fd, SHUT_RDWR);
+    wake_eventfd(abort_efd_);
+    pthread_cond_broadcast(&demux_cv_);
+    while (active_io_users_ > 0) {
+        pthread_cond_wait(&io_done_cv_, &io_lock_);
+    }
+    const int close_fd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+    if (close_fd >= 0) {
+        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
+        close(close_fd);
+    }
+    __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
+    while (waiters_head_ != nullptr) {
+        PendingWaiter *w = waiters_head_;
+        UnlinkWaiterLocked(w);
+        w->rc = wake_err;
+        w->done = true;
+    }
+    closing_ = false;
+    pthread_cond_broadcast(&demux_cv_);
+    pthread_cond_broadcast(&io_done_cv_);
+}
+
 void DijunCamClientSession::Disconnect()
 {
     pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-    }
-    __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    CloseSocketLocked(false, -ENOTCONN);
     __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&last_synced_hald8_color_hash_, 0u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&io_lock_);
 }
 
-void DijunCamClientSession::HandlePreemptEventLocked(const struct dijun_cam_preempt_evt &evt)
+void DijunCamClientSession::UnlinkWaiterLocked(PendingWaiter *w)
 {
-    __atomic_store_n(&preempted_flag_, 1, __ATOMIC_RELEASE);
-    uint64_t sid = session_id_;
-    if (sid != 0 && sock_fd_ >= 0) {
-        /* Immediately send graceful stream drain & session release ACK */
-        struct dijun_cam_release_req rel{};
-        rel.session_id = sid;
-        rel.reason = 1; /* preempt_ack */
-        struct dijun_sc_hdr40 rh{};
-        rh.subsys = DIJUN_SC_SUBSYS_CAM;
-        rh.opcode = DIJUN_CAM_OP_RELEASE_SESSION;
-        rh.flags = DIJUN_SC_FLAG_REQ;
-        rh.seq_id = seq_gen_++;
-        rh.payload_len = sizeof(rel);
-        (void)dijun_sc_send(sock_fd_, &rh, &rel, nullptr, 0);
-        __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    if (!w || !w->linked) {
+        return;
     }
-    DijunCamPreemptCallback cb = preempt_cb_;
-    void *ctx = preempt_ctx_;
-    pthread_mutex_unlock(&io_lock_);
-    if (cb) {
-        cb(evt.victim_session_id, evt.new_owner_route, ctx);
+    if (w->prev) {
+        w->prev->next = w->next;
+    } else {
+        waiters_head_ = w->next;
     }
-    pthread_mutex_lock(&io_lock_);
+    if (w->next) {
+        w->next->prev = w->prev;
+    } else {
+        waiters_tail_ = w->prev;
+    }
+    w->prev = nullptr;
+    w->next = nullptr;
+    w->linked = false;
+}
+
+int DijunCamClientSession::WaitRegisteredLocked(PendingWaiter *w, int timeout_ms)
+{
+    uint8_t scratch[4096];
+    const bool zero_budget = (timeout_ms <= 0);
+    const uint64_t budget_ms = (timeout_ms > 0) ? static_cast<uint64_t>(timeout_ms) : 0ULL;
+    struct timespec deadline_ts{};
+    add_mono_deadline_ms(budget_ms, &deadline_ts);
+    const uint64_t deadline_ns = ts_to_ns(deadline_ts);
+    bool tried_zero_poll = false;
+
+    for (;;) {
+        if (w->done) {
+            UnlinkWaiterLocked(w);
+            return w->rc;
+        }
+        const int abt_mode = w->is_frame_wait ? __atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) : 0;
+        const int abt_still = w->is_still_wait ? __atomic_load_n(&abort_still_wait_, __ATOMIC_ACQUIRE) : 0;
+        if (abt_mode != 0 || abt_still != 0) {
+            UnlinkWaiterLocked(w);
+            if (abt_mode == 2) {
+                CloseSocketLocked(true, -ECANCELED);
+            } else {
+                __atomic_store_n(&soft_aborted_inflight_, 1, __ATOMIC_RELEASE);
+                if (abt_still != 0) {
+                    __atomic_store_n(&abort_still_wait_, 0, __ATOMIC_RELEASE);
+                    if (__atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) == 0) {
+                        drain_eventfd(abort_efd_);
+                    }
+                }
+            }
+            return -ECANCELED;
+        }
+        if (__atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0 || closing_) {
+            UnlinkWaiterLocked(w);
+            return -ENOTCONN;
+        }
+        struct timespec now_ts{};
+        (void)clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        const uint64_t now_ns = ts_to_ns(now_ts);
+        if (!zero_budget && now_ns >= deadline_ns) {
+            UnlinkWaiterLocked(w);
+            return -ETIMEDOUT;
+        }
+        if (zero_budget && tried_zero_poll) {
+            UnlinkWaiterLocked(w);
+            return -ETIMEDOUT;
+        }
+
+        if (reader_active_) {
+            if (zero_budget) {
+                UnlinkWaiterLocked(w);
+                return -ETIMEDOUT;
+            }
+            (void)pthread_cond_timedwait(&demux_cv_, &io_lock_, &deadline_ts);
+            continue;
+        }
+
+        /* Elect this thread as Reader Leader for sock_fd_ */
+        const int rfd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+        if (rfd < 0 || closing_) {
+            UnlinkWaiterLocked(w);
+            return -ENOTCONN;
+        }
+        reader_active_ = true;
+        ++active_io_users_;
+        tried_zero_poll = true;
+
+        int rem_ms = 0;
+        if (!zero_budget && deadline_ns > now_ns) {
+            const uint64_t rem_ns = deadline_ns - now_ns;
+            rem_ms = static_cast<int>((rem_ns + 999999ULL) / 1000000ULL);
+        }
+        const int step_cap = w->is_frame_wait ? 10 : 20;
+        const int wait_step = (rem_ms > step_cap) ? step_cap : rem_ms;
+        pthread_mutex_unlock(&io_lock_);
+
+        struct pollfd pfds[2];
+        pfds[0].fd = rfd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        nfds_t nfds = 1;
+        if (abort_efd_ >= 0) {
+            pfds[1].fd = abort_efd_;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, nfds, wait_step);
+        int poll_err = (pr < 0) ? errno : 0;
+
+        if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
+            drain_eventfd(abort_efd_);
+        }
+
+        bool have_pkt = false;
+        int recv_rc = 0;
+        struct dijun_sc_hdr40 hdr{};
+        int rx_fds[DIJUN_SC_MAX_FDS];
+        for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+            rx_fds[i] = -1;
+        }
+        bool peer_hup = false;
+
+        if (pr > 0 && (pfds[0].revents & POLLIN) != 0) {
+            recv_rc = dijun_sc_recv(rfd, &hdr, scratch, sizeof(scratch), rx_fds, nullptr);
+            have_pkt = true;
+        } else if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            peer_hup = true;
+        }
+
+        pthread_mutex_lock(&io_lock_);
+        --active_io_users_;
+        reader_active_ = false;
+        if (active_io_users_ == 0) {
+            pthread_cond_broadcast(&io_done_cv_);
+        }
+        pthread_cond_broadcast(&demux_cv_);
+
+        if (pr < 0) {
+            if (poll_err == EINTR) {
+                continue;
+            }
+            UnlinkWaiterLocked(w);
+            return -poll_err;
+        }
+
+        if (have_pkt) {
+            if (recv_rc != 0) {
+                dijun_close_fds(rx_fds, DIJUN_SC_MAX_FDS);
+                const bool already_closing = closing_;
+                UnlinkWaiterLocked(w);
+                if (!already_closing) {
+                    CloseSocketLocked(false, recv_rc);
+                }
+                return already_closing ? -ENOTCONN : recv_rc;
+            }
+
+            if (hdr.opcode == DIJUN_CAM_EVT_PREEMPTED &&
+                hdr.payload_len >= sizeof(struct dijun_cam_preempt_evt)) {
+                dijun_close_fds(rx_fds, hdr.fd_count);
+                struct dijun_cam_preempt_evt pe{};
+                memcpy(&pe, scratch, sizeof(pe));
+                __atomic_store_n(&preempted_flag_, 1, __ATOMIC_RELEASE);
+                const uint64_t sid = __atomic_exchange_n(&session_id_, 0ULL, __ATOMIC_ACQ_REL);
+                uint32_t rel_seq = seq_gen_++;
+                if (rel_seq == 0u) {
+                    rel_seq = seq_gen_++;
+                }
+                for (PendingWaiter *pw = waiters_head_; pw != nullptr;) {
+                    PendingWaiter *nxt = pw->next;
+                    if (pw->expected_seq == 0u &&
+                        (pw->expected_op1 == DIJUN_CAM_EVT_PREEMPTED ||
+                         pw->expected_op2 == DIJUN_CAM_EVT_PREEMPTED)) {
+                        UnlinkWaiterLocked(pw);
+                        if (pw->hdr_out) {
+                            *pw->hdr_out = hdr;
+                        }
+                        pw->rc = 0;
+                        pw->done = true;
+                    }
+                    pw = nxt;
+                }
+                pthread_cond_broadcast(&demux_cv_);
+                DijunCamPreemptCallback cb = preempt_cb_;
+                void *ctx = preempt_ctx_;
+                pthread_mutex_unlock(&io_lock_);
+
+                if (sid != 0ULL) {
+                    struct dijun_cam_release_req rel{};
+                    rel.session_id = sid;
+                    rel.reason = 1u;
+                    struct dijun_sc_hdr40 rh{};
+                    rh.subsys = DIJUN_SC_SUBSYS_CAM;
+                    rh.opcode = DIJUN_CAM_OP_RELEASE_SESSION;
+                    rh.flags = DIJUN_SC_FLAG_REQ;
+                    rh.seq_id = rel_seq;
+                    rh.payload_len = sizeof(rel);
+                    pthread_mutex_lock(&tx_lock_);
+                    pthread_mutex_lock(&io_lock_);
+                    const int sfd = (!closing_) ? __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) : -1;
+                    if (sfd >= 0) {
+                        ++active_io_users_;
+                    }
+                    pthread_mutex_unlock(&io_lock_);
+                    if (sfd >= 0) {
+                        (void)dijun_sc_send(sfd, &rh, &rel, nullptr, 0);
+                        pthread_mutex_lock(&io_lock_);
+                        if (--active_io_users_ == 0) {
+                            pthread_cond_broadcast(&io_done_cv_);
+                        }
+                        pthread_mutex_unlock(&io_lock_);
+                    }
+                    pthread_mutex_unlock(&tx_lock_);
+                }
+                if (cb) {
+                    cb(pe.victim_session_id, pe.new_owner_route, ctx);
+                }
+                pthread_mutex_lock(&io_lock_);
+                continue;
+            }
+
+            if (hdr.opcode == DIJUN_CAM_EVT_DEVICE_AVAILABLE) {
+                dijun_close_fds(rx_fds, hdr.fd_count);
+                __atomic_store_n(&preempted_flag_, 0, __ATOMIC_RELEASE);
+                for (PendingWaiter *pw = waiters_head_; pw != nullptr;) {
+                    PendingWaiter *nxt = pw->next;
+                    if (pw->expected_seq == 0u &&
+                        (pw->expected_op1 == DIJUN_CAM_EVT_DEVICE_AVAILABLE ||
+                         pw->expected_op2 == DIJUN_CAM_EVT_DEVICE_AVAILABLE)) {
+                        UnlinkWaiterLocked(pw);
+                        if (pw->hdr_out) {
+                            *pw->hdr_out = hdr;
+                        }
+                        pw->rc = 0;
+                        pw->done = true;
+                    }
+                    pw = nxt;
+                }
+                pthread_cond_broadcast(&demux_cv_);
+                DijunCamAvailableCallback acb = avail_cb_;
+                void *actx = avail_ctx_;
+                pthread_mutex_unlock(&io_lock_);
+                if (acb) {
+                    acb(actx);
+                }
+                pthread_mutex_lock(&io_lock_);
+                continue;
+            }
+
+            PendingWaiter *match = nullptr;
+            for (PendingWaiter *pw = waiters_head_; pw != nullptr; pw = pw->next) {
+                const bool seq_ok = (pw->expected_seq == 0u || hdr.seq_id == 0u || pw->expected_seq == hdr.seq_id);
+                const bool op_ok = (hdr.opcode == pw->expected_op1 ||
+                                    (pw->expected_op2 != 0u && hdr.opcode == pw->expected_op2));
+                if (seq_ok && op_ok) {
+                    match = pw;
+                    break;
+                }
+            }
+            if (match != nullptr) {
+                UnlinkWaiterLocked(match);
+                if (match->payload_cap == 0u && hdr.payload_len > 0u && match->payload_out != nullptr) {
+                    dijun_close_fds(rx_fds, hdr.fd_count);
+                    match->rc = -ENOBUFS;
+                } else {
+                    if (match->hdr_out) {
+                        *match->hdr_out = hdr;
+                    }
+                    if (hdr.payload_len > 0u && match->payload_out && match->payload_cap > 0u) {
+                        const size_t cp = (hdr.payload_len <= match->payload_cap) ? hdr.payload_len : match->payload_cap;
+                        memcpy(match->payload_out, scratch, cp);
+                    }
+                    if (match->fds_out && hdr.status == 0) {
+                        for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+                            match->fds_out[i] = rx_fds[i];
+                        }
+                    } else {
+                        dijun_close_fds(rx_fds, hdr.fd_count);
+                    }
+                    match->rc = hdr.status;
+                }
+                match->done = true;
+                pthread_cond_broadcast(&demux_cv_);
+                continue;
+            }
+
+            /* Unmatched late/stale reply or unrelated async event -> drop cleanly */
+            dijun_close_fds(rx_fds, hdr.fd_count);
+            __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
+            continue;
+        }
+
+        if (peer_hup) {
+            const bool already_closing = closing_;
+            UnlinkWaiterLocked(w);
+            if (!already_closing) {
+                CloseSocketLocked(false, -ECONNRESET);
+            }
+            return already_closing ? -ENOTCONN : -ECONNRESET;
+        }
+    }
 }
 
 int DijunCamClientSession::WaitMatchingReply(
@@ -208,160 +602,156 @@ int DijunCamClientSession::WaitMatchingReply(
     int timeout_ms,
     uint32_t expected_seq)
 {
-    uint8_t scratch[4096];
-    const uint64_t start_ms = client_monotonic_ms();
-    const uint64_t budget_ms = (timeout_ms > 0) ? static_cast<uint64_t>(timeout_ms) : 0ULL;
-    const bool is_frame_wait =
+    PendingWaiter w;
+    w.expected_op1 = expected_op1;
+    w.expected_op2 = expected_op2;
+    w.expected_seq = expected_seq;
+    w.is_still_wait =
+        (expected_op1 == DIJUN_CAM_OP_CAPTURE_STILL ||
+         expected_op2 == DIJUN_CAM_OP_CAPTURE_STILL);
+    w.is_frame_wait =
         (expected_op1 == DIJUN_CAM_EVT_FRAME_READY ||
          expected_op2 == DIJUN_CAM_OP_QUEUE_FRAME ||
-         expected_op1 == DIJUN_CAM_OP_CAPTURE_STILL ||
-         expected_op2 == DIJUN_CAM_OP_CAPTURE_STILL ||
+         w.is_still_wait ||
          expected_op1 == DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW ||
          expected_op2 == DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW);
-    for (;;) {
-        if (sock_fd_ < 0) {
-            return -ENOTCONN;
-        }
-        const int abt_mode = is_frame_wait ? __atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) : 0;
-        if (abt_mode != 0) {
-            if (abt_mode == 2) {
-                if (session_id_ != 0ULL) {
-                    __atomic_store_n(&last_aborted_sid_, session_id_, __ATOMIC_RELEASE);
-                }
-                close(sock_fd_);
-                __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-                __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-                __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
-            } else {
-                /* Soft abort (same-camera CancelCapture / ReleaseStreams):
-                 * Preserve sock_fd_ & session_id_ so warm ISP session is NEVER torn down;
-                 * late frame reply is drained via strict seq_id correlation below. */
-                __atomic_store_n(&soft_aborted_inflight_, 1, __ATOMIC_RELEASE);
-            }
-            return -ECANCELED;
-        }
-        const uint64_t now_ms = client_monotonic_ms();
-        const uint64_t elapsed_ms = (now_ms >= start_ms) ? (now_ms - start_ms) : 0ULL;
-        const int rem_ms = (elapsed_ms < budget_ms) ? static_cast<int>(budget_ms - elapsed_ms) : 0;
-        struct pollfd pfds[2];
-        pfds[0].fd = sock_fd_;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        nfds_t nfds = 1;
-        if (is_frame_wait && abort_efd_ >= 0) {
-            pfds[1].fd = abort_efd_;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
-        }
-        const int step_cap = is_frame_wait ? 10 : 20;
-        int wait_step = (rem_ms > step_cap) ? step_cap : rem_ms;
-        int pr = poll(pfds, nfds, wait_step);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN) != 0 && (pfds[0].revents & POLLIN) == 0) {
-            continue;
-        }
-        if (pr == 0) {
-            if (rem_ms <= 0) {
-                break;
-            }
-            continue;
-        }
-        /* W42-CAM: Always drain POLLIN before checking POLLHUP so unread packets
-         * queued prior to peer close are never prematurely discarded on AF_UNIX. */
-        if (pfds[0].revents & POLLIN) {
-            struct dijun_sc_hdr40 hdr;
-            int rx_fds[DIJUN_SC_MAX_FDS];
-            int rc = dijun_sc_recv(sock_fd_, &hdr, scratch, sizeof(scratch), rx_fds, nullptr);
-            if (rc != 0) {
-                if (sock_fd_ >= 0) {
-                    close(sock_fd_);
-                    __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-                }
-                __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-                return rc;
-            }
-            if (hdr.opcode == DIJUN_CAM_EVT_PREEMPTED &&
-                hdr.payload_len >= sizeof(struct dijun_cam_preempt_evt)) {
-                dijun_close_fds(rx_fds, hdr.fd_count);
-                struct dijun_cam_preempt_evt pe;
-                memcpy(&pe, scratch, sizeof(pe));
-                HandlePreemptEventLocked(pe);
-                if (expected_op1 == DIJUN_CAM_EVT_PREEMPTED) {
-                    if (hdr_out) {
-                        *hdr_out = hdr;
-                    }
-                    return 0;
-                }
-                continue;
-            }
-            if (hdr.opcode == DIJUN_CAM_EVT_DEVICE_AVAILABLE) {
-                dijun_close_fds(rx_fds, hdr.fd_count);
-                __atomic_store_n(&preempted_flag_, 0, __ATOMIC_RELEASE);
-                DijunCamAvailableCallback acb = avail_cb_;
-                void *actx = avail_ctx_;
-                pthread_mutex_unlock(&io_lock_);
-                if (acb) {
-                    acb(actx);
-                }
-                pthread_mutex_lock(&io_lock_);
-                if (expected_op1 == DIJUN_CAM_EVT_DEVICE_AVAILABLE ||
-                    expected_op2 == DIJUN_CAM_EVT_DEVICE_AVAILABLE) {
-                    if (hdr_out) {
-                        *hdr_out = hdr;
-                    }
-                    return 0;
-                }
-                continue;
-            }
-            /* W42-CAM: Strict seq_id correlation on SOCK_SEQPACKET RPC replies!
-             * Drain and discard any late/stale reply from a previously timed-out call
-             * so client & server sequence state can NEVER drift out-of-sync. */
-            if (expected_seq != 0u && hdr.seq_id != 0u && hdr.seq_id != expected_seq) {
-                dijun_close_fds(rx_fds, hdr.fd_count);
-                __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
-                continue;
-            }
-            if (hdr.opcode == expected_op1 || (expected_op2 != 0 && hdr.opcode == expected_op2)) {
-                if (payload_cap == 0u && hdr.payload_len > 0u && payload_out != nullptr) {
-                    dijun_close_fds(rx_fds, hdr.fd_count);
-                    return -ENOBUFS;
-                }
-                if (hdr_out) {
-                    *hdr_out = hdr;
-                }
-                if (hdr.payload_len > 0 && payload_out && payload_cap > 0u) {
-                    const size_t cp = (hdr.payload_len <= payload_cap) ? hdr.payload_len : payload_cap;
-                    memcpy(payload_out, scratch, cp);
-                }
-                if (fds_out) {
-                    for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
-                        fds_out[i] = rx_fds[i];
-                    }
-                } else {
-                    dijun_close_fds(rx_fds, hdr.fd_count);
-                }
-                return hdr.status;
-            }
-            /* Unrelated async event -> close any attached fds cleanly */
-            dijun_close_fds(rx_fds, hdr.fd_count);
-            continue;
-        }
-        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            if (sock_fd_ >= 0) {
-                close(sock_fd_);
-                __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            }
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-            return -ECONNRESET;
+    w.hdr_out = hdr_out;
+    w.payload_out = payload_out;
+    w.payload_cap = payload_cap;
+    w.fds_out = fds_out;
+    w.prev = waiters_tail_;
+    w.next = nullptr;
+    w.linked = true;
+    if (waiters_tail_) {
+        waiters_tail_->next = &w;
+    } else {
+        waiters_head_ = &w;
+    }
+    waiters_tail_ = &w;
+    return WaitRegisteredLocked(&w, timeout_ms);
+}
+
+int DijunCamClientSession::SendAndWaitRpc(
+    bool require_session,
+    uint16_t opcode,
+    const void *req_payload,
+    uint32_t req_len,
+    const int *tx_fds,
+    uint8_t tx_fd_count,
+    const uint8_t *tx_fd_roles,
+    uint16_t expected_op1,
+    uint16_t expected_op2,
+    struct dijun_sc_hdr40 *rhdr_out,
+    void *resp_payload,
+    size_t resp_cap,
+    int *rx_fds_out,
+    int timeout_ms,
+    uint64_t *sid_field_patch)
+{
+    uint8_t req_copy[2048];
+    if (req_len > sizeof(req_copy)) {
+        return -EMSGSIZE;
+    }
+    if (req_payload && req_len > 0u) {
+        memcpy(req_copy, req_payload, req_len);
+    }
+
+    PendingWaiter w;
+    w.expected_op1 = expected_op1;
+    w.expected_op2 = expected_op2;
+    w.is_still_wait =
+        (expected_op1 == DIJUN_CAM_OP_CAPTURE_STILL ||
+         expected_op2 == DIJUN_CAM_OP_CAPTURE_STILL);
+    w.is_frame_wait =
+        (expected_op1 == DIJUN_CAM_EVT_FRAME_READY ||
+         expected_op2 == DIJUN_CAM_OP_QUEUE_FRAME ||
+         w.is_still_wait ||
+         expected_op1 == DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW ||
+         expected_op2 == DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW);
+    w.hdr_out = rhdr_out;
+    w.payload_out = resp_payload;
+    w.payload_cap = resp_cap;
+    w.fds_out = rx_fds_out;
+
+    struct dijun_sc_hdr40 hdr{};
+    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
+    hdr.opcode = opcode;
+    hdr.flags = DIJUN_SC_FLAG_REQ;
+    hdr.fd_count = tx_fd_count;
+    if (tx_fd_roles && tx_fd_count > 0u) {
+        for (uint8_t i = 0u; i < tx_fd_count && i < DIJUN_SC_MAX_FDS; ++i) {
+            hdr.fd_roles[i] = tx_fd_roles[i];
         }
     }
-    return -ETIMEDOUT;
+    hdr.payload_len = req_len;
+
+    pthread_mutex_lock(&tx_lock_);
+    pthread_mutex_lock(&io_lock_);
+    if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
+        pthread_mutex_unlock(&io_lock_);
+        pthread_mutex_unlock(&tx_lock_);
+        return -ENOTCONN;
+    }
+    const uint64_t sid = __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE);
+    if (require_session && sid == 0ULL) {
+        pthread_mutex_unlock(&io_lock_);
+        pthread_mutex_unlock(&tx_lock_);
+        return -ENOTCONN;
+    }
+    if (sid_field_patch != nullptr && req_len >= sizeof(uint64_t)) {
+        const ptrdiff_t off = reinterpret_cast<const uint8_t *>(sid_field_patch) -
+                              reinterpret_cast<const uint8_t *>(req_payload);
+        if (off >= 0 && static_cast<size_t>(off) + sizeof(uint64_t) <= req_len) {
+            memcpy(req_copy + off, &sid, sizeof(sid));
+        }
+    }
+    hdr.seq_id = seq_gen_++;
+    if (hdr.seq_id == 0u) {
+        hdr.seq_id = seq_gen_++;
+    }
+    w.expected_seq = hdr.seq_id;
+    w.prev = waiters_tail_;
+    w.next = nullptr;
+    w.linked = true;
+    if (waiters_tail_) {
+        waiters_tail_->next = &w;
+    } else {
+        waiters_head_ = &w;
+    }
+    waiters_tail_ = &w;
+
+    const int sfd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+    ++active_io_users_;
+    pthread_mutex_unlock(&io_lock_);
+
+    const int send_rc = dijun_sc_send(sfd, &hdr, (req_len > 0u) ? req_copy : nullptr, tx_fds, 0);
+
+    pthread_mutex_lock(&io_lock_);
+    if (--active_io_users_ == 0) {
+        pthread_cond_broadcast(&io_done_cv_);
+    }
+    if (send_rc != 0) {
+        UnlinkWaiterLocked(&w);
+        const bool need_close = (send_rc != -EINVAL && !closing_);
+        pthread_mutex_unlock(&io_lock_);
+        pthread_mutex_unlock(&tx_lock_);
+        if (need_close) {
+            pthread_mutex_lock(&io_lock_);
+            CloseSocketLocked(false, send_rc);
+            pthread_mutex_unlock(&io_lock_);
+        }
+        return send_rc;
+    }
+    pthread_mutex_unlock(&io_lock_);
+    pthread_mutex_unlock(&tx_lock_);
+
+    pthread_mutex_lock(&io_lock_);
+    const int wait_rc = WaitRegisteredLocked(&w, timeout_ms);
+    if (wait_rc == -ETIMEDOUT && opcode == DIJUN_CAM_OP_STOP_STREAM && !closing_) {
+        CloseSocketLocked(false, -ETIMEDOUT);
+    }
+    pthread_mutex_unlock(&io_lock_);
+    return wait_rc;
 }
 
 int DijunCamClientSession::PumpAsyncEvents(int timeout_ms)
@@ -386,6 +776,7 @@ int DijunCamClientSession::AcquireSession(
     }
     pthread_mutex_lock(&io_lock_);
     __atomic_store_n(&preempted_flag_, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&io_lock_);
 
     struct dijun_cam_acquire_req req{};
     req.route = route;
@@ -402,37 +793,34 @@ int DijunCamClientSession::AcquireSession(
     req.sensor_id = sensor_id;
     copy_cstr(req.camera_id, sizeof(req.camera_id), camera_id ? camera_id : "device/0");
 
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_ACQUIRE_SESSION;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc != 0) {
-        if (rc != -EINVAL && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&io_lock_);
-        return rc;
-    }
-
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_acquire_resp resp{};
-    rc = WaitMatchingReply(DIJUN_CAM_OP_ACQUIRE_SESSION, 0, &rhdr, &resp, sizeof(resp), nullptr, 3000, hdr.seq_id);
+    rc = SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_ACQUIRE_SESSION,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_ACQUIRE_SESSION,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        nullptr,
+        3000);
     if (rc == 0) {
+        pthread_mutex_lock(&io_lock_);
         __atomic_store_n(&session_id_, resp.session_id, __ATOMIC_RELEASE);
         route_ = route;
+        pthread_mutex_unlock(&io_lock_);
         if (resp_out) {
             *resp_out = resp;
         }
-    }
-    pthread_mutex_unlock(&io_lock_);
-    if (rc == 0 && route == DIJUN_CAM_ROUTE_HMOS_A) {
-        (void)SyncHostHald8ColorConfIfChanged(nullptr);
+        if (route == DIJUN_CAM_ROUTE_HMOS_A) {
+            (void)SyncHostHald8ColorConfIfChanged(nullptr);
+        }
     }
     return rc;
 }
@@ -445,26 +833,13 @@ int DijunCamClientSession::ConfigureStreams(
     bool dps_enabled,
     uint32_t preview_format)
 {
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
     struct dijun_cam_stream_cfg_req req{};
-    req.session_id = session_id_;
     req.preview_width = preview_w;
     req.preview_height = preview_h;
     req.preview_format = (preview_format != 0u) ? preview_format : DIJUN_CAM_WIRE_FMT_NV12;
     req.capture_width = capture_w;
     req.capture_height = capture_h;
     req.dps_enabled = dps_enabled ? 1u : 0u;
-
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_CONFIGURE_STREAMS;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
 
     int cfg_timeout_ms = 6000;
     const char *env_cto = getenv("DIJUN_CAM_CLIENT_CFG_TIMEOUT_MS");
@@ -473,36 +848,33 @@ int DijunCamClientSession::ConfigureStreams(
         if (v >= 50 && v <= 20000) cfg_timeout_ms = v;
     }
 
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_CONFIGURE_STREAMS, 0, &rhdr, nullptr, 0, nullptr, cfg_timeout_ms, hdr.seq_id);
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-        __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&io_lock_);
-    return rc;
+    struct dijun_sc_hdr40 rhdr{};
+    return SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_CONFIGURE_STREAMS,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_CONFIGURE_STREAMS,
+        0u,
+        &rhdr,
+        nullptr,
+        0u,
+        nullptr,
+        cfg_timeout_ms,
+        &req.session_id);
 }
 
 int DijunCamClientSession::StopStream(uint32_t reason)
 {
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
+    if (__atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0 ||
+        __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE) == 0ULL) {
         return 0;
     }
     struct dijun_cam_stop_stream_req req{};
-    req.session_id = session_id_;
     req.reason = reason;
-
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_STOP_STREAM;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
 
     int stop_timeout_ms = 500;
     const char *env_sto = getenv("DIJUN_CAM_STOP_TIMEOUT_MS");
@@ -511,21 +883,26 @@ int DijunCamClientSession::StopStream(uint32_t reason)
         if (v >= 20 && v <= 5000) stop_timeout_ms = v;
     }
 
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_STOP_STREAM, 0, &rhdr, nullptr, 0, nullptr, stop_timeout_ms, hdr.seq_id);
-        if (rc == -ETIMEDOUT && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-        }
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-        __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    struct dijun_sc_hdr40 rhdr{};
+    int rc = SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_STOP_STREAM,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_STOP_STREAM,
+        0u,
+        &rhdr,
+        nullptr,
+        0u,
+        nullptr,
+        stop_timeout_ms,
+        &req.session_id);
+    if (rc == -ENOTCONN) {
+        return 0;
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -556,14 +933,7 @@ int DijunCamClientSession::QueueFrameZeroCopy(
         (void)SyncHostHald8ColorConfIfChanged(nullptr);
     }
 
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
-
     struct dijun_cam_frame_req req{};
-    req.session_id = session_id_;
     req.stream_id = 1;
     req.frame_number = frame_number;
     req.width = width;
@@ -580,26 +950,6 @@ int DijunCamClientSession::QueueFrameZeroCopy(
     }
     req.byte_size = byte_size;
 
-    int tx_fds[2] = {dmabuf_fd, acq_fence_fd};
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.fd_count = 2;
-    hdr.opcode = DIJUN_CAM_OP_QUEUE_FRAME;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, tx_fds, 0);
-    if (rc != 0) {
-        if (rc != -EINVAL && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&io_lock_);
-        return rc;
-    }
-
     int q_timeout_ms = 5000;
     const char *env_qto = getenv("DIJUN_CAM_CLIENT_FRAME_TIMEOUT_MS");
     if (env_qto && env_qto[0]) {
@@ -607,10 +957,29 @@ int DijunCamClientSession::QueueFrameZeroCopy(
         if (v >= 50 && v <= 20000) q_timeout_ms = v;
     }
 
+    int tx_fds[2] = {dmabuf_fd, acq_fence_fd};
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_frame_meta meta{};
     int rx_fds[DIJUN_SC_MAX_FDS];
-    rc = WaitMatchingReply(DIJUN_CAM_EVT_FRAME_READY, DIJUN_CAM_OP_QUEUE_FRAME, &rhdr, &meta, sizeof(meta), rx_fds, q_timeout_ms, hdr.seq_id);
+    for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+        rx_fds[i] = -1;
+    }
+    int rc = SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_QUEUE_FRAME,
+        &req,
+        sizeof(req),
+        tx_fds,
+        2u,
+        nullptr,
+        DIJUN_CAM_EVT_FRAME_READY,
+        DIJUN_CAM_OP_QUEUE_FRAME,
+        &rhdr,
+        &meta,
+        sizeof(meta),
+        rx_fds,
+        q_timeout_ms,
+        &req.session_id);
     if (rc == 0) {
         if (rhdr.fd_count == 2) {
             *out_dmabuf_fd = rx_fds[0];
@@ -623,7 +992,6 @@ int DijunCamClientSession::QueueFrameZeroCopy(
             rc = -EBADMSG;
         }
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -651,14 +1019,8 @@ int DijunCamClientSession::CaptureStage1QuickView(
     }
 
     (void)SyncHostHald8ColorConfIfChanged(nullptr);
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
 
     struct dijun_cam_quickview_req req{};
-    req.session_id = session_id_;
     req.capture_seq = capture_seq;
     req.qv_width = qv_width;
     req.qv_height = qv_height;
@@ -667,29 +1029,28 @@ int DijunCamClientSession::CaptureStage1QuickView(
     req.full_height = full_height;
 
     int tx_fds[2] = {qv_dmabuf_fd, acq_fence_fd};
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.fd_count = 2;
-    hdr.opcode = DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, tx_fds, 0);
-    if (rc != 0) {
-        if (rc != -EINVAL && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&io_lock_);
-        return rc;
-    }
-
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_quickview_resp resp{};
     int rx_fds[DIJUN_SC_MAX_FDS];
-    rc = WaitMatchingReply(DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW, 0, &rhdr, &resp, sizeof(resp), rx_fds, 4000, hdr.seq_id);
+    for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+        rx_fds[i] = -1;
+    }
+    int rc = SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW,
+        &req,
+        sizeof(req),
+        tx_fds,
+        2u,
+        nullptr,
+        DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        rx_fds,
+        4000,
+        &req.session_id);
     if (rc == 0) {
         if (rhdr.fd_count == 2) {
             *out_qv_dmabuf_fd = rx_fds[0];
@@ -702,7 +1063,6 @@ int DijunCamClientSession::CaptureStage1QuickView(
             rc = -EBADMSG;
         }
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -722,38 +1082,31 @@ int DijunCamClientSession::ProcessImageStage2(
         return -EINVAL;
     }
 
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
-
     struct dijun_cam_dps_req req{};
-    req.session_id = session_id_;
     copy_cstr(req.image_id, sizeof(req.image_id), image_id);
-
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_DPS_PROCESS_IMAGE;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc != 0) {
-        if (rc != -EINVAL && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&io_lock_);
-        return rc;
-    }
 
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_dps_done_msg done{};
     int rx_fds[DIJUN_SC_MAX_FDS];
-    rc = WaitMatchingReply(DIJUN_CAM_EVT_DPS_PROCESS_DONE_EXT, 0, &rhdr, &done, sizeof(done), rx_fds, 4000, hdr.seq_id);
+    for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+        rx_fds[i] = -1;
+    }
+    int rc = SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_DPS_PROCESS_IMAGE,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_EVT_DPS_PROCESS_DONE_EXT,
+        0u,
+        &rhdr,
+        &done,
+        sizeof(done),
+        rx_fds,
+        4000,
+        &req.session_id);
     if (rc == 0) {
         if (rhdr.fd_count == 2) {
             *out_hq_dmabuf_fd = rx_fds[0];
@@ -766,28 +1119,78 @@ int DijunCamClientSession::ProcessImageStage2(
             rc = -EBADMSG;
         }
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
 int DijunCamClientSession::ReleaseSession(uint32_t reason)
 {
+    return ReleaseSessionIfMatches(0ULL, reason);
+}
+
+int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32_t reason)
+{
+    pthread_mutex_lock(&tx_lock_);
     pthread_mutex_lock(&io_lock_);
-    uint64_t target_sid = session_id_;
-    if (target_sid == 0ULL) {
-        target_sid = __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE);
+    const uint64_t cur_sid = __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE);
+    const uint64_t abt_sid = __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE);
+    uint64_t target_sid = expected_sid;
+    if (expected_sid == 0ULL) {
+        target_sid = (cur_sid != 0ULL) ? cur_sid : abt_sid;
+    } else if (cur_sid != expected_sid && abt_sid != expected_sid) {
+        pthread_mutex_unlock(&io_lock_);
+        pthread_mutex_unlock(&tx_lock_);
+        return 0;
     }
     if (target_sid == 0ULL) {
         pthread_mutex_unlock(&io_lock_);
+        pthread_mutex_unlock(&tx_lock_);
         return 0;
     }
-    if (sock_fd_ < 0) {
-        if (ConnectLocked(nullptr) != 0) {
-            __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
+    if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
+        pthread_mutex_unlock(&io_lock_);
+        pthread_mutex_unlock(&tx_lock_);
+        if (Connect() != 0) {
+            pthread_mutex_lock(&io_lock_);
+            if (expected_sid == 0ULL || __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE) == expected_sid) {
+                __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
+            }
+            if (expected_sid == 0ULL || __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE) == expected_sid) {
+                __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&io_lock_);
             return 0;
         }
+        pthread_mutex_lock(&tx_lock_);
+        pthread_mutex_lock(&io_lock_);
+        if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
+            pthread_mutex_unlock(&io_lock_);
+            pthread_mutex_unlock(&tx_lock_);
+            return 0;
+        }
+        const uint64_t cur_sid2 = __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE);
+        const uint64_t abt_sid2 = __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE);
+        if (expected_sid == 0ULL) {
+            target_sid = (cur_sid2 != 0ULL) ? cur_sid2 : abt_sid2;
+        } else if (cur_sid2 != expected_sid && abt_sid2 != expected_sid) {
+            pthread_mutex_unlock(&io_lock_);
+            pthread_mutex_unlock(&tx_lock_);
+            return 0;
+        }
+        if (target_sid == 0ULL) {
+            pthread_mutex_unlock(&io_lock_);
+            pthread_mutex_unlock(&tx_lock_);
+            return 0;
+        }
     }
+
+    int rel_timeout_ms = 500;
+    const char *env_rto = getenv("DIJUN_CAM_RELEASE_TIMEOUT_MS");
+    if (env_rto && env_rto[0]) {
+        int v = atoi(env_rto);
+        if (v >= 20 && v <= 5000) rel_timeout_ms = v;
+    }
+    (void)__atomic_exchange_n(&soft_aborted_inflight_, 0, __ATOMIC_ACQ_REL);
+
     struct dijun_cam_release_req req{};
     req.session_id = target_sid;
     req.reason = reason;
@@ -797,90 +1200,53 @@ int DijunCamClientSession::ReleaseSession(uint32_t reason)
     hdr.opcode = DIJUN_CAM_OP_RELEASE_SESSION;
     hdr.flags = DIJUN_SC_FLAG_REQ;
     hdr.seq_id = seq_gen_++;
+    if (hdr.seq_id == 0u) {
+        hdr.seq_id = seq_gen_++;
+    }
     hdr.payload_len = sizeof(req);
 
-    int rel_timeout_ms = 500;
-    const char *env_rto = getenv("DIJUN_CAM_RELEASE_TIMEOUT_MS");
-    if (env_rto && env_rto[0]) {
-        int v = atoi(env_rto);
-        if (v >= 20 && v <= 5000) rel_timeout_ms = v;
+    struct dijun_sc_hdr40 rhdr{};
+    PendingWaiter w;
+    w.expected_op1 = DIJUN_CAM_OP_RELEASE_SESSION;
+    w.expected_seq = hdr.seq_id;
+    w.hdr_out = &rhdr;
+    w.prev = waiters_tail_;
+    w.next = nullptr;
+    w.linked = true;
+    if (waiters_tail_) {
+        waiters_tail_->next = &w;
+    } else {
+        waiters_head_ = &w;
     }
-    (void)__atomic_exchange_n(&soft_aborted_inflight_, 0, __ATOMIC_ACQ_REL);
+    waiters_tail_ = &w;
 
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        int wrc = WaitMatchingReply(DIJUN_CAM_OP_RELEASE_SESSION, 0, &rhdr, nullptr, 0, nullptr, rel_timeout_ms, hdr.seq_id);
-        if (wrc == -ETIMEDOUT && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-        }
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-    }
-    __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
+    const int sfd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+    ++active_io_users_;
     pthread_mutex_unlock(&io_lock_);
-    return rc;
-}
 
-int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32_t reason)
-{
-    if (expected_sid == 0ULL) {
-        return ReleaseSession(reason);
-    }
+    int rc = dijun_sc_send(sfd, &hdr, &req, nullptr, 0);
+
     pthread_mutex_lock(&io_lock_);
-    const uint64_t cur_sid = session_id_;
-    const uint64_t abt_sid = __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE);
-    if (cur_sid != expected_sid && abt_sid != expected_sid) {
-        pthread_mutex_unlock(&io_lock_);
-        return 0;
+    if (--active_io_users_ == 0) {
+        pthread_cond_broadcast(&io_done_cv_);
     }
-    if (sock_fd_ < 0) {
-        if (ConnectLocked(nullptr) != 0) {
-            if (abt_sid == expected_sid) {
-                __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
-            }
-            pthread_mutex_unlock(&io_lock_);
-            return 0;
-        }
-    }
-    struct dijun_cam_release_req req{};
-    req.session_id = expected_sid;
-    req.reason = reason;
+    pthread_mutex_unlock(&tx_lock_);
 
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_RELEASE_SESSION;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    int rel_timeout_ms = 500;
-    const char *env_rto = getenv("DIJUN_CAM_RELEASE_TIMEOUT_MS");
-    if (env_rto && env_rto[0]) {
-        int v = atoi(env_rto);
-        if (v >= 20 && v <= 5000) rel_timeout_ms = v;
-    }
-    (void)__atomic_exchange_n(&soft_aborted_inflight_, 0, __ATOMIC_ACQ_REL);
-
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
     if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        int wrc = WaitMatchingReply(DIJUN_CAM_OP_RELEASE_SESSION, 0, &rhdr, nullptr, 0, nullptr, rel_timeout_ms, hdr.seq_id);
-        if (wrc == -ETIMEDOUT && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
+        int wrc = WaitRegisteredLocked(&w, rel_timeout_ms);
+        if (wrc == -ETIMEDOUT && !closing_) {
+            CloseSocketLocked(false, -ETIMEDOUT);
         }
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
+    } else {
+        UnlinkWaiterLocked(&w);
+        if (rc != -EINVAL && !closing_) {
+            CloseSocketLocked(false, rc);
+        }
     }
-    if (session_id_ == expected_sid) {
+    if (expected_sid == 0ULL || __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE) == expected_sid) {
         __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
     }
-    if (abt_sid == expected_sid) {
+    if (expected_sid == 0ULL || __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE) == expected_sid) {
         __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&io_lock_);
@@ -893,26 +1259,26 @@ int DijunCamClientSession::EnumCameras(struct dijun_cam_enum_resp *resp_out)
     if (rc != 0) {
         return rc;
     }
-    pthread_mutex_lock(&io_lock_);
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_ENUM_CAMERAS;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    rc = dijun_sc_send(sock_fd_, &hdr, nullptr, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        struct dijun_cam_enum_resp resp{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_ENUM_CAMERAS, 0, &rhdr, &resp, sizeof(resp), nullptr, 2500, hdr.seq_id);
-        if (rc == 0 && resp_out) {
-            *resp_out = resp;
-        }
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-        __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    struct dijun_sc_hdr40 rhdr{};
+    struct dijun_cam_enum_resp resp{};
+    rc = SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_ENUM_CAMERAS,
+        nullptr,
+        0u,
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_ENUM_CAMERAS,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        nullptr,
+        2500);
+    if (rc == 0 && resp_out) {
+        *resp_out = resp;
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -925,32 +1291,30 @@ int DijunCamClientSession::GetCameraAbility(
     if (rc != 0) {
         return rc;
     }
-    pthread_mutex_lock(&io_lock_);
     struct dijun_cam_ability_req req{};
     req.sensor_id = sensor_id;
     copy_cstr(req.camera_id, sizeof(req.camera_id), camera_id ? camera_id : "");
 
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_GET_ABILITY;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        struct dijun_cam_sensor_desc resp{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_GET_ABILITY, 0, &rhdr, &resp, sizeof(resp), nullptr, 2500, hdr.seq_id);
-        if (rc == 0 && desc_out) {
-            *desc_out = resp;
-        }
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-        __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    struct dijun_sc_hdr40 rhdr{};
+    struct dijun_cam_sensor_desc resp{};
+    rc = SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_GET_ABILITY,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_GET_ABILITY,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        nullptr,
+        2500);
+    if (rc == 0 && desc_out) {
+        *desc_out = resp;
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -958,31 +1322,32 @@ int DijunCamClientSession::UpdateSettings(const struct dijun_cam_settings &setti
 {
     (void)SyncHostHald8ColorConfIfChanged(nullptr);
     pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
-    struct dijun_cam_settings req = settings;
-    req.session_id = session_id_;
-
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_UPDATE_SETTINGS;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_UPDATE_SETTINGS, 0, &rhdr, nullptr, 0, nullptr, 3000, hdr.seq_id);
-    } else if (rc != -EINVAL && sock_fd_ >= 0) {
-        close(sock_fd_);
-        __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-        __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
+    /* Clear any pending one-shot still abort before dispatching settings so subsequent still
+     * captures after lens switch are never spuriously aborted. */
+    __atomic_store_n(&abort_still_wait_, 0, __ATOMIC_RELEASE);
+    if (!closing_ && __atomic_load_n(&abort_frame_wait_, __ATOMIC_ACQUIRE) == 0) {
+        drain_eventfd(abort_efd_);
     }
     pthread_mutex_unlock(&io_lock_);
-    return rc;
+
+    struct dijun_cam_settings req = settings;
+    struct dijun_sc_hdr40 rhdr{};
+    return SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_UPDATE_SETTINGS,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_UPDATE_SETTINGS,
+        0u,
+        &rhdr,
+        nullptr,
+        0u,
+        nullptr,
+        3000,
+        &req.session_id);
 }
 
 int DijunCamClientSession::CaptureStill(
@@ -1003,14 +1368,8 @@ int DijunCamClientSession::CaptureStill(
         return -EINVAL;
     }
     (void)SyncHostHald8ColorConfIfChanged(nullptr);
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0 || session_id_ == 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
 
     struct dijun_cam_still_req req{};
-    req.session_id = session_id_;
     req.capture_seq = capture_seq;
     req.width = width;
     req.height = height;
@@ -1018,28 +1377,29 @@ int DijunCamClientSession::CaptureStill(
     req.dump_to_disk = (dump_to_disk ? DIJUN_STILL_FLAG_SAVE_DISK : 0u) | (still_flags & ~DIJUN_STILL_FLAG_SAVE_DISK);
     copy_cstr(req.out_path, sizeof(req.out_path), out_path ? out_path : "");
 
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_CAPTURE_STILL;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    int rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc != 0) {
-        if (rc != -EINVAL && sock_fd_ >= 0) {
-            close(sock_fd_);
-            __atomic_store_n(&sock_fd_, -1, __ATOMIC_RELEASE);
-            __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
-        }
-        pthread_mutex_unlock(&io_lock_);
-        return rc;
-    }
-
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_still_resp resp{};
     int rx_fds[DIJUN_SC_MAX_FDS];
-    rc = WaitMatchingReply(DIJUN_CAM_OP_CAPTURE_STILL, 0, &rhdr, &resp, sizeof(resp), rx_fds, 6000, hdr.seq_id);
+    for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+        rx_fds[i] = -1;
+    }
+    const int still_wait_ms = ((still_flags & DIJUN_STILL_FLAG_NIGHT_MULTIFRAME) != 0u) ? 10500 : 6000;
+    int rc = SendAndWaitRpc(
+        true,
+        DIJUN_CAM_OP_CAPTURE_STILL,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_CAPTURE_STILL,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        rx_fds,
+        still_wait_ms,
+        &req.session_id);
     if (rc == 0) {
         if (rhdr.fd_count == 1) {
             *out_jpeg_fd = rx_fds[0];
@@ -1051,7 +1411,6 @@ int DijunCamClientSession::CaptureStill(
             rc = -EBADMSG;
         }
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -1061,35 +1420,30 @@ int DijunCamClientSession::SetColorCube(int cube_fd, uint32_t byte_size, bool en
     if (rc != 0) {
         return rc;
     }
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
     struct dijun_cam_color_cube_req req{};
-    req.session_id = session_id_;
     req.byte_size = byte_size;
     req.enable = enable ? 1u : 0u;
-
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_SET_COLOR_CUBE;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
     int tx_fds[1] = {cube_fd};
-    if (cube_fd >= 0) {
-        hdr.fd_count = 1;
-        hdr.fd_roles[0] = DIJUN_SC_FD_DMABUF;
-    }
+    uint8_t roles[DIJUN_SC_MAX_FDS]{};
+    roles[0] = DIJUN_SC_FD_DMABUF;
 
-    rc = dijun_sc_send(sock_fd_, &hdr, &req, (cube_fd >= 0) ? tx_fds : nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_SET_COLOR_CUBE, 0, &rhdr, nullptr, 0, nullptr, 3000, hdr.seq_id);
-    }
-    pthread_mutex_unlock(&io_lock_);
-    return rc;
+    struct dijun_sc_hdr40 rhdr{};
+    return SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_SET_COLOR_CUBE,
+        &req,
+        sizeof(req),
+        (cube_fd >= 0) ? tx_fds : nullptr,
+        (cube_fd >= 0) ? 1u : 0u,
+        (cube_fd >= 0) ? roles : nullptr,
+        DIJUN_CAM_OP_SET_COLOR_CUBE,
+        0u,
+        &rhdr,
+        nullptr,
+        0u,
+        nullptr,
+        3000,
+        &req.session_id);
 }
 
 int DijunCamClientSession::SyncHald8ColorConfig(
@@ -1101,30 +1455,27 @@ int DijunCamClientSession::SyncHald8ColorConfig(
     if (rc != 0) {
         return rc;
     }
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
     struct dijun_cam_hald8_color_cfg_sync_req req{};
     req.global_enabled = global_enabled ? 1u : 0u;
     req.default_style = default_style;
     req.persist_shared = persist_shared ? 1u : 0u;
 
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_SYNC_HALD8_COLOR_CONFIG;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_SYNC_HALD8_COLOR_CONFIG, 0, &rhdr, nullptr, 0, nullptr, 1500, hdr.seq_id);
-    }
-    pthread_mutex_unlock(&io_lock_);
-    return rc;
+    struct dijun_sc_hdr40 rhdr{};
+    return SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_SYNC_HALD8_COLOR_CONFIG,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_SYNC_HALD8_COLOR_CONFIG,
+        0u,
+        &rhdr,
+        nullptr,
+        0u,
+        nullptr,
+        1500);
 }
 
 int DijunCamClientSession::SyncHostHald8ColorConfIfChanged(const char *host_conf_path)
@@ -1226,43 +1577,44 @@ int DijunCamClientSession::BorrowSharedFrame(
     if (rc != 0) {
         return rc;
     }
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
-    }
     struct dijun_cam_borrow_req req{};
     req.sensor_id = sensor_id;
     req.width = width;
     req.height = height;
     req.row_stride = row_stride;
 
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_BORROW_FRAME;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-    hdr.payload_len = sizeof(req);
-
-    rc = dijun_sc_send(sock_fd_, &hdr, &req, nullptr, 0);
+    struct dijun_sc_hdr40 rhdr{};
+    struct dijun_cam_borrow_resp resp{};
+    int rx_fds[DIJUN_SC_MAX_FDS];
+    for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
+        rx_fds[i] = -1;
+    }
+    rc = SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_BORROW_FRAME,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_BORROW_FRAME,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        rx_fds,
+        3000);
     if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        struct dijun_cam_borrow_resp resp{};
-        int rx_fds[DIJUN_SC_MAX_FDS];
-        rc = WaitMatchingReply(DIJUN_CAM_OP_BORROW_FRAME, 0, &rhdr, &resp, sizeof(resp), rx_fds, 3000, hdr.seq_id);
-        if (rc == 0) {
-            if (rhdr.fd_count == 1) {
-                *out_dmabuf_fd = rx_fds[0];
-                if (resp_out) {
-                    *resp_out = resp;
-                }
-            } else {
-                dijun_close_fds(rx_fds, rhdr.fd_count);
-                rc = -EBADMSG;
+        if (rhdr.fd_count == 1) {
+            *out_dmabuf_fd = rx_fds[0];
+            if (resp_out) {
+                *resp_out = resp;
             }
+        } else {
+            dijun_close_fds(rx_fds, rhdr.fd_count);
+            rc = -EBADMSG;
         }
     }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
@@ -1272,26 +1624,25 @@ int DijunCamClientSession::GetArbiterDiag(struct dijun_cam_arbiter_diag_resp *di
     if (rc != 0) {
         return rc;
     }
-    pthread_mutex_lock(&io_lock_);
-    if (sock_fd_ < 0) {
-        pthread_mutex_unlock(&io_lock_);
-        return -ENOTCONN;
+    struct dijun_sc_hdr40 rhdr{};
+    struct dijun_cam_arbiter_diag_resp resp{};
+    rc = SendAndWaitRpc(
+        false,
+        DIJUN_CAM_OP_GET_ARBITER_DIAG,
+        nullptr,
+        0u,
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_GET_ARBITER_DIAG,
+        0u,
+        &rhdr,
+        &resp,
+        sizeof(resp),
+        nullptr,
+        2500);
+    if (rc == 0 && diag_out) {
+        *diag_out = resp;
     }
-    struct dijun_sc_hdr40 hdr{};
-    hdr.subsys = DIJUN_SC_SUBSYS_CAM;
-    hdr.opcode = DIJUN_CAM_OP_GET_ARBITER_DIAG;
-    hdr.flags = DIJUN_SC_FLAG_REQ;
-    hdr.seq_id = seq_gen_++;
-
-    rc = dijun_sc_send(sock_fd_, &hdr, nullptr, nullptr, 0);
-    if (rc == 0) {
-        struct dijun_sc_hdr40 rhdr{};
-        struct dijun_cam_arbiter_diag_resp resp{};
-        rc = WaitMatchingReply(DIJUN_CAM_OP_GET_ARBITER_DIAG, 0, &rhdr, &resp, sizeof(resp), nullptr, 2500, hdr.seq_id);
-        if (rc == 0 && diag_out) {
-            *diag_out = resp;
-        }
-    }
-    pthread_mutex_unlock(&io_lock_);
     return rc;
 }

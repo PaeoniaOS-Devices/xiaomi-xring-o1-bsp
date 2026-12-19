@@ -186,18 +186,31 @@ int w39_escape_enforce_peripheral_lock(const char *sysroot, const char *voter,
     }
 
     /* 1. Clamp charging back to 5V/500mA safe baseline & disable reverse TX */
-    (void)w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charge_interface/iin_limit",
-                            "%s buck %d\n", vname, W39_SAFE_FALLBACK_MA);
-    (void)w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charge_interface/ichg_limit",
-                            "%s buck %d\n", vname, W39_SAFE_FALLBACK_MA);
-    (void)w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charger_thermal/wired_chg_curr",
-                            "%d\n", W39_SAFE_FALLBACK_UA);
-    (void)w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charger_thermal/wired_ctrl_limit",
-                            "%d\n", W39_CTRL_LIMIT_FLOOR_500MA);
-    (void)w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charger_thermal/wireless_ctrl_limit",
-                            "%d\n", W39_CTRL_LIMIT_FLOOR_500MA);
-    (void)w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode",
-                            "0\n");
+    int clamp_rc = W39_OK;
+    if (w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charge_interface/iin_limit",
+                          "%s buck %d\n", vname, W39_SAFE_FALLBACK_MA) != W39_OK) {
+        clamp_rc = W39_ERR_IO;
+    }
+    if (w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charge_interface/ichg_limit",
+                          "%s buck %d\n", vname, W39_SAFE_FALLBACK_MA) != W39_OK) {
+        clamp_rc = W39_ERR_IO;
+    }
+    if (w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charger_thermal/wired_chg_curr",
+                          "%d\n", W39_SAFE_FALLBACK_UA) != W39_OK) {
+        clamp_rc = W39_ERR_IO;
+    }
+    if (w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charger_thermal/wired_ctrl_limit",
+                          "%d\n", W39_CTRL_LIMIT_FLOOR_500MA) != W39_OK) {
+        clamp_rc = W39_ERR_IO;
+    }
+    if (w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/charger_thermal/wireless_ctrl_limit",
+                          "%d\n", W39_CTRL_LIMIT_FLOOR_500MA) != W39_OK) {
+        clamp_rc = W39_ERR_IO;
+    }
+    if (w39_write_rel_fmt(sysroot, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode",
+                          "0\n") != W39_OK) {
+        clamp_rc = W39_ERR_IO;
+    }
 
     /* 2. Force XRING USB & DWC3 role switch to peripheral/device (dual-path e1ac0000 -> e1890000) */
     (void)w39_write_xr_force_role(sysroot, 2);
@@ -225,7 +238,7 @@ int w39_escape_enforce_peripheral_lock(const char *sysroot, const char *voter,
         (void)w39_write_rel_fmt(sysroot, "/data/vendor/dijun/escape_hatch/rescue_hold", "1\n");
     }
     (void)w39_write_rel_fmt(sysroot, "/data/vendor/dijun/escape_hatch/active_port_mode", "peripheral\n");
-    return W39_OK;
+    return clamp_rc;
 }
 
 int w39_escape_early_preload_gate(const char *sysroot, int64_t override_uptime_ms,

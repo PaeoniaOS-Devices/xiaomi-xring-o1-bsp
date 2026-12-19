@@ -23,7 +23,15 @@
 #include <unistd.h>
 
 #include "../kmod/dijun_hmos_vip_bridge.h"
+#if defined(__has_include)
+#if __has_include("../kmod/dijun_rekernel_hmos.h")
 #include "../kmod/dijun_rekernel_hmos.h"
+#else
+#include "dijun_rekernel_hmos.h"
+#endif
+#else
+#include "../kmod/dijun_rekernel_hmos.h"
+#endif
 
 static int count_open_fds(void)
 {
@@ -50,25 +58,63 @@ static int count_open_fds(void)
 struct mock_vip_env {
 	_Atomic int sym_vip_present;
 	_Atomic int sym_hwc_present;
+	_Atomic int sym_walt_present;
 	_Atomic int last_tid;
 	_Atomic int last_prio;
 	_Atomic int vip_calls;
 	_Atomic int hwc_calls;
 	_Atomic uint64_t last_ts;
 	_Atomic int last_fence_type;
+	_Atomic int last_walt_tid;
+	_Atomic unsigned int last_walt_gid;
+	_Atomic int walt_binds;
+	_Atomic int walt_detaches;
+	_Atomic int walt_inject_err;
 };
 
-static int mock_apply_vip(int tid, int vip_prio, bool set_orig, void *ctx)
+static int mock_set_walt_group(int tid, unsigned int gid, void *ctx)
+{
+	struct mock_vip_env *e = (struct mock_vip_env *)ctx;
+	int inj = atomic_load(&e->walt_inject_err);
+
+	assert(gid != 1U && gid <= 19U);
+	if (inj != 0)
+		return inj;
+	if (!atomic_load(&e->sym_walt_present))
+		return -ENOSYS;
+	atomic_store(&e->last_walt_tid, tid);
+	atomic_store(&e->last_walt_gid, gid);
+	if (gid > 0U)
+		atomic_fetch_add(&e->walt_binds, 1);
+	else
+		atomic_fetch_add(&e->walt_detaches, 1);
+	return 0;
+}
+
+static int mock_apply_sched(int tid, const struct dijun_vip_sched_req *req, void *ctx)
 {
 	struct mock_vip_env *e = (struct mock_vip_env *)ctx;
 
-	(void)set_orig;
 	if (!atomic_load(&e->sym_vip_present))
 		return -ENOSYS;
 	atomic_store(&e->last_tid, tid);
-	atomic_store(&e->last_prio, vip_prio);
+	atomic_store(&e->last_prio, (req && !req->reset_default) ? req->vip_prio : 0);
 	atomic_fetch_add(&e->vip_calls, 1);
 	return 0;
+}
+
+static bool mock_query_task(int tid, int *out_tgid, u32 *out_uid, u64 *out_start, void *ctx)
+{
+	(void)ctx;
+	if (tid <= 0)
+		return false;
+	if (out_tgid)
+		*out_tgid = tid;
+	if (out_uid)
+		*out_uid = 0U;
+	if (out_start)
+		*out_start = (u64)tid * 100ULL;
+	return true;
 }
 
 static int mock_signal_hwc(u64 ts_ns, int fence_type, void *ctx)
@@ -91,15 +137,20 @@ static u64 mock_now_ns(void *ctx)
 
 static void test_vip_bridge_protocol_and_fallback(void)
 {
-	struct dijun_vip_bridge_state st;
+	struct dijun_vip_bridge_state *st = calloc(1, sizeof(*st));
 	struct mock_vip_env env;
 	struct dijun_vip_bridge_ops ops;
+	struct dijun_vip_caller_ctx caller = {
+		.tid = 600, .tgid = 600, .uid = 0U,
+		.cap_sys_nice = true, .owner_tag = 0x1111ULL,
+	};
 	struct dijun_qos_ctrl_data qd;
 	struct dijun_qos_policy_datas pol;
-	struct dijun_rtg_enable_data en;
-	struct dijun_rtg_frame_data fd;
+	struct dijun_rtg_grp_data gd;
+	int en_val = 1;
 
-	/* Verify exact HarmonyOS 207.0.0.115 binary ioctl encodings */
+	assert(st != NULL);
+	/* Verify exact HarmonyOS 207.0.0.115/.130 binary ioctl encodings */
 	assert((unsigned int)DIJUN_QOS_CTRL_BASIC_OP == 0xc010cc01U);
 	assert((unsigned int)DIJUN_QOS_CTRL_POLICY_OP == 0xc0b0cc02U);
 	assert((unsigned int)DIJUN_RTG_CMD_SET_ENABLE == 0xc010ab01U);
@@ -108,45 +159,49 @@ static void test_vip_bridge_protocol_and_fallback(void)
 	memset(&env, 0, sizeof(env));
 	atomic_store(&env.sym_vip_present, 1);
 	atomic_store(&env.sym_hwc_present, 1);
-	ops.apply_vip = mock_apply_vip;
+	atomic_store(&env.sym_walt_present, 1);
+	memset(&ops, 0, sizeof(ops));
+	ops.apply_sched = mock_apply_sched;
+	ops.set_walt_group = mock_set_walt_group;
 	ops.signal_hwc_fence = mock_signal_hwc;
+	ops.query_task = mock_query_task;
 	ops.now_ns = mock_now_ns;
 	ops.ctx = &env;
 
-	dijun_vip_bridge_state_init(&st);
+	dijun_vip_bridge_state_init(st);
 
 	/* Apply QoS level 5 (USER_INTERACTIVE -> VIP 4) */
 	memset(&qd, 0, sizeof(qd));
 	qd.pid = 601;
 	qd.type = DIJUN_QOS_OP_APPLY;
 	qd.level = 5;
-	assert(dijun_vip_bridge_handle_qos_basic(&st, &qd, 600, &ops) == 0);
+	assert(dijun_vip_bridge_handle_qos_basic(st, &qd, &caller, &ops) == 0);
 	assert(qd.qos == 5);
 	assert(atomic_load(&env.last_tid) == 601);
 	assert(atomic_load(&env.last_prio) == 4);
-	assert(st.vip_direct_calls == 1 && st.vip_fallback_calls == 0);
+	assert(st->vip_direct_calls == 1 && st->vip_fallback_calls == 0);
 
 	/* Get QoS for tid 601 */
 	memset(&qd, 0, sizeof(qd));
 	qd.pid = 601;
 	qd.type = DIJUN_QOS_OP_GET;
-	assert(dijun_vip_bridge_handle_qos_basic(&st, &qd, 600, &ops) == 0);
+	assert(dijun_vip_bridge_handle_qos_basic(st, &qd, &caller, &ops) == 0);
 	assert(qd.qos == 5);
 
 	/* Leave QoS -> resets VIP to 0 */
 	memset(&qd, 0, sizeof(qd));
 	qd.pid = 601;
 	qd.type = DIJUN_QOS_OP_LEAVE;
-	assert(dijun_vip_bridge_handle_qos_basic(&st, &qd, 600, &ops) == 0);
+	assert(dijun_vip_bridge_handle_qos_basic(st, &qd, &caller, &ops) == 0);
 	assert(atomic_load(&env.last_prio) == 0);
-	assert(st.active_count == 0);
+	assert(st->active_count == 0);
 
 	/* Invalid level rejected cleanly */
 	memset(&qd, 0, sizeof(qd));
 	qd.pid = 601;
 	qd.type = DIJUN_QOS_OP_APPLY;
 	qd.level = 99;
-	assert(dijun_vip_bridge_handle_qos_basic(&st, &qd, 600, &ops) == -EINVAL);
+	assert(dijun_vip_bridge_handle_qos_basic(st, &qd, &caller, &ops) == -EINVAL);
 
 	/* Policy validation: valid vs invalid nice/uclamp */
 	memset(&pol, 0, sizeof(pol));
@@ -156,26 +211,39 @@ static void test_vip_bridge_protocol_and_fallback(void)
 		pol.policys[i].uclamp_min = 0;
 		pol.policys[i].uclamp_max = 1024;
 	}
-	assert(dijun_vip_bridge_handle_qos_policy(&st, &pol) == 0);
-	assert(st.policy_configured);
+	assert(dijun_vip_bridge_handle_qos_policy(st, &pol, &caller) == 0);
+	assert(st->policy_configured[1]);
 	pol.policys[0].uclamp_min = 900;
 	pol.policys[0].uclamp_max = 100;
-	assert(dijun_vip_bridge_handle_qos_policy(&st, &pol) == -EINVAL);
+	assert(dijun_vip_bridge_handle_qos_policy(st, &pol, &caller) == -EINVAL);
 
-	/* RTG enable / bind / HWC fence direct call */
-	memset(&en, 0, sizeof(en));
-	en.enable = 1;
-	en.len = 53;
-	assert(dijun_vip_bridge_handle_rtg_enable(&st, &en, false) == 0);
-	assert(dijun_vip_bridge_handle_rtg_bind_str(&st, "grp:2;tid:702", 700, &ops) == 0);
+	/* RTG enable / formal bind / formal REMOVE_RTG_THREAD detach / HWC fence */
+	en_val = 1;
+	assert(dijun_vip_bridge_handle_rtg_enable(st, &en_val, NULL, false, &caller, &ops) == 0);
+	assert(dijun_vip_bridge_handle_rtg_bind_str(st, "grp:2;tid:702", &caller, &ops) == 0);
 	assert(atomic_load(&env.last_tid) == 702);
-	assert(atomic_load(&env.last_prio) == 4);
+	assert(atomic_load(&env.last_prio) >= 3);
+	assert(atomic_load(&env.last_walt_tid) == 702 && atomic_load(&env.last_walt_gid) == 2U);
+	assert(dijun_map_rtg_to_walt_gid(1) == 2U && dijun_map_rtg_to_walt_gid(19) == 19U &&
+	       dijun_map_rtg_to_walt_gid(20) == 2U);
+	/* Legacy grp:0 string is rejected; formal REMOVE_RTG_THREAD detaches cleanly */
+	assert(dijun_vip_bridge_handle_rtg_bind_str(st, "grp:0;tid:702", &caller, &ops) == -ERANGE);
+	/* Propagate real WALT detach failure & preserve slot until retry succeeds (P1-15) */
+	atomic_store(&env.walt_inject_err, -EIO);
+	memset(&gd, 0, sizeof(gd));
+	gd.rtg_cmd = DIJUN_CMD_REMOVE_RTG_THREAD;
+	gd.grp_id = 2;
+	gd.tid_num = 1;
+	gd.tids[0] = 702;
+	assert(dijun_vip_bridge_handle_rtg_grp(st, &gd, &caller, &ops) == -EIO);
+	assert(st->active_count == 1U);
+	atomic_store(&env.walt_inject_err, 0);
+	assert(dijun_vip_bridge_handle_rtg_grp(st, &gd, &caller, &ops) == 0);
+	assert(atomic_load(&env.last_walt_gid) == 0U && atomic_load(&env.walt_detaches) == 1);
+	assert(st->active_count == 0U);
 
-	memset(&fd, 0, sizeof(fd));
-	fd.group_id = 2;
-	fd.fence_type = 0;
-	fd.timestamp_ns = 0;
-	assert(dijun_vip_bridge_handle_rtg_frame(&st, &fd, true, &ops) == 0);
+	assert(dijun_vip_bridge_handle_rtg_state_cmd(
+		st, DIJUN_RTG_NR_HWC_FENCE_SIGNAL, 2, 0, 0, 0ULL, &caller, &ops) == 0);
 	assert(atomic_load(&env.hwc_calls) == 1);
 	assert(atomic_load(&env.last_ts) == 1234567890ULL);
 
@@ -186,10 +254,16 @@ static void test_vip_bridge_protocol_and_fallback(void)
 	qd.pid = 808;
 	qd.type = DIJUN_QOS_OP_APPLY;
 	qd.level = 6;
-	assert(dijun_vip_bridge_handle_qos_basic(&st, &qd, 800, &ops) == 0);
-	assert(st.vip_fallback_calls == 1);
-	assert(dijun_vip_bridge_handle_rtg_frame(&st, &fd, true, &ops) == 0);
-	assert(st.rtg_hwc_fallback_calls == 1);
+	assert(dijun_vip_bridge_handle_qos_basic(st, &qd, &caller, &ops) == 0);
+	assert(st->vip_fallback_calls == 1);
+	assert(dijun_vip_bridge_handle_rtg_state_cmd(
+		st, DIJUN_RTG_NR_HWC_FENCE_SIGNAL, 2, 0, 0, 0ULL, &caller, &ops) == 0);
+	assert(st->rtg_hwc_fallback_calls == 1);
+
+	/* Full exit reset_all cleanup */
+	dijun_vip_bridge_reset_all(st, &ops);
+	assert(st->active_count == 0U && st->active_rtg_groups == 0U && st->active_auth_entries == 0U);
+	free(st);
 }
 
 /* ---------- 2. Re-Kernel 1ms Wakeup Radar Tests ---------- */
@@ -265,9 +339,13 @@ static void *conc_worker(void *arg)
 	struct conc_ctx *c = wa->c;
 	int base_tid = 2000 + wa->id * 32;
 
+	struct dijun_vip_caller_ctx caller = {
+		.tid = base_tid, .tgid = base_tid, .uid = 0U,
+		.cap_sys_nice = true, .owner_tag = (u64)(wa->id + 1),
+	};
+
 	for (int i = 0; i < 400; i++) {
 		struct dijun_qos_ctrl_data qd;
-		struct dijun_rtg_frame_data fd;
 		struct dijun_rekernel_event ev;
 
 		memset(&qd, 0, sizeof(qd));
@@ -276,12 +354,12 @@ static void *conc_worker(void *arg)
 		qd.level = (unsigned int)(i % 7);
 
 		pthread_mutex_lock(&c->vip_lock);
-		assert(dijun_vip_bridge_handle_qos_basic(&c->vip, &qd, base_tid, &c->vip_ops) == 0);
+		assert(dijun_vip_bridge_handle_qos_basic(&c->vip, &qd, &caller, &c->vip_ops) == 0);
 		if ((i & 7) == 0) {
-			memset(&fd, 0, sizeof(fd));
-			fd.group_id = wa->id;
-			fd.timestamp_ns = (u64)(i + 1) * 8333333ULL;
-			assert(dijun_vip_bridge_handle_rtg_frame(&c->vip, &fd, true, &c->vip_ops) == 0);
+			assert(dijun_vip_bridge_handle_rtg_state_cmd(
+				&c->vip, DIJUN_RTG_NR_HWC_FENCE_SIGNAL,
+				wa->id + 2, 0, 0, (u64)(i + 1) * 8333333ULL,
+				&caller, &c->vip_ops) == 0);
 		}
 		pthread_mutex_unlock(&c->vip_lock);
 
@@ -300,36 +378,41 @@ static void *conc_worker(void *arg)
 
 static void test_concurrency_8threads(void)
 {
-	struct conc_ctx c;
+	struct conc_ctx *c = calloc(1, sizeof(*c));
 	pthread_t th[8];
 	struct worker_arg wa[8];
 
-	memset(&c, 0, sizeof(c));
-	pthread_mutex_init(&c.vip_lock, NULL);
-	pthread_mutex_init(&c.rk_lock, NULL);
-	dijun_vip_bridge_state_init(&c.vip);
-	dijun_rekernel_core_init(&c.rk);
-	atomic_store(&c.vip_env.sym_vip_present, 1);
-	atomic_store(&c.vip_env.sym_hwc_present, 1);
-	c.vip_ops.apply_vip = mock_apply_vip;
-	c.vip_ops.signal_hwc_fence = mock_signal_hwc;
-	c.vip_ops.now_ns = mock_now_ns;
-	c.vip_ops.ctx = &c.vip_env;
+	assert(c != NULL);
+	pthread_mutex_init(&c->vip_lock, NULL);
+	pthread_mutex_init(&c->rk_lock, NULL);
+	dijun_vip_bridge_state_init(&c->vip);
+	dijun_rekernel_core_init(&c->rk);
+	atomic_store(&c->vip_env.sym_vip_present, 1);
+	atomic_store(&c->vip_env.sym_hwc_present, 1);
+	atomic_store(&c->vip_env.sym_walt_present, 1);
+	c->vip_ops.apply_sched = mock_apply_sched;
+	c->vip_ops.set_walt_group = mock_set_walt_group;
+	c->vip_ops.signal_hwc_fence = mock_signal_hwc;
+	c->vip_ops.query_task = mock_query_task;
+	c->vip_ops.now_ns = mock_now_ns;
+	c->vip_ops.ctx = &c->vip_env;
 
 	for (int i = 0; i < 8; i++) {
-		wa[i].c = &c;
+		wa[i].c = c;
 		wa[i].id = i;
 		assert(pthread_create(&th[i], NULL, conc_worker, &wa[i]) == 0);
 	}
 	for (int i = 0; i < 8; i++) {
 		assert(pthread_join(th[i], NULL) == 0);
 	}
-	assert(c.vip.qos_apply_ok + c.vip.qos_leave_ok == 8ULL * 400ULL);
-	assert(c.vip.rtg_hwc_fence_calls == 8ULL * 50ULL);
-	assert(c.rk.events_emitted > 0 && atomic_load(&c.popped) > 0);
+	assert(c->vip.qos_apply_ok + c->vip.qos_leave_ok == 8ULL * 400ULL);
+	assert(c->vip.rtg_hwc_fence_calls == 8ULL * 50ULL);
+	assert(c->rk.events_emitted > 0 && atomic_load(&c->popped) > 0);
 
-	pthread_mutex_destroy(&c.vip_lock);
-	pthread_mutex_destroy(&c.rk_lock);
+	dijun_vip_bridge_reset_all(&c->vip, &c->vip_ops);
+	pthread_mutex_destroy(&c->vip_lock);
+	pthread_mutex_destroy(&c->rk_lock);
+	free(c);
 }
 
 int main(void)

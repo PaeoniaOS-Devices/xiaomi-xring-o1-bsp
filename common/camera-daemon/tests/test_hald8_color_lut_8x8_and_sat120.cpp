@@ -1544,24 +1544,24 @@ void test_t9_front_ov32b_opmode_and_slomo120(const std::string &mock_so, const s
         assert(cli.UpdateSettings(st) == 0);
         assert(srv.core.hal_bridge().hw_diag().last_fps_max <= 60);
 
-        /* SLOW-MO (op=6) 1080p@120fps -> unlocked 120fps + 0x800D + 8333333ns */
+        /* SLOW-MO (op=6) 1080p@120fps -> unlocked 120fps + 0x0001 + 8333333ns */
         st.operation_mode = 6u;
         st.fps_min = 120; st.fps_max = 120;
         assert(cli.UpdateSettings(st) == 0);
         assert(cli.ConfigureStreams(1920u, 1080u, 1920u, 1080u, false) == 0);
         d = srv.core.hal_bridge().hw_diag();
-        assert(d.last_hal_op_mode == 0x800D);
+        assert(d.last_hal_op_mode == 0x0001);
         assert(d.last_fps_max == 120);
         assert(d.last_frame_duration_ns == 8333333LL);
 
-        /* Reject 0x800D -> auto-fallback to 0x8004 */
-        setenv("DIJUN_MOCK_REJECT_FRONT_OP_0x800D", "1", 1);
+        /* Reject 0x0001 -> auto-fallback to 0x8004 */
+        setenv("DIJUN_MOCK_REJECT_FRONT_OP_0x0001", "1", 1);
         assert(cli.StopStream() == 0);
         assert(cli.ConfigureStreams(1920u, 1080u, 1920u, 1080u, false) == 0);
         d = srv.core.hal_bridge().hw_diag();
         assert(d.last_hal_op_mode == 0x8004);
         assert(d.last_fps_max == 120);
-        unsetenv("DIJUN_MOCK_REJECT_FRONT_OP_0x800D");
+        unsetenv("DIJUN_MOCK_REJECT_FRONT_OP_0x0001");
 
         /* SLOW-MO (op=6) at 4K (3840x2160) stays clamped to <= 60fps */
         assert(cli.ConfigureStreams(3840u, 2160u, 3840u, 2160u, false) == 0);
@@ -2547,7 +2547,7 @@ void test_t17_adversarial_regressions(
         assert(srv.core.hal_bridge().hw_diag().last_fps_max <= 60);
         assert(cli.ConfigureStreams(1920u, 1080u, 1920u, 1080u, false) == 0);
         auto d120 = srv.core.hal_bridge().hw_diag();
-        assert(d120.last_hal_op_mode == 0x800D && d120.last_fps_max == 120);
+        assert(d120.last_hal_op_mode == 0x0001 && d120.last_fps_max == 120);
 
         /* Reconfiguring back to 4K must clamp fps back to 60 */
         assert(cli.ConfigureStreams(3840u, 2160u, 3840u, 2160u, false) == 0);
@@ -2610,7 +2610,7 @@ void test_t17_adversarial_regressions(
         br.UpdateFpsRange(120, 120);
         assert(br.ConfigureStream(1u, 1920u, 1080u, 1920u, 1080u) == 0);
         assert(br.hw_diag().front_video_op_fallback == 0u);
-        assert(br.hw_diag().last_hal_op_mode == 0x800D);
+        assert(br.hw_diag().last_hal_op_mode == 0x0001);
         br.Shutdown();
         unsetenv("DIJUN_MOCK_ALLOW_FRONT_120");
     }

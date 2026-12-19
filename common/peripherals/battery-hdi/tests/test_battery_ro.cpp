@@ -669,6 +669,110 @@ int main(int argc, char** argv)
 
             check_eq_i64(batt->UnRegister(), HDF_SUCCESS, "Case 9 UnRegister");
         }
+
+        /* Case 10 (R3.5.5-F2 6b): soc_decimal 0..10000 OHOS supercharge UI contract,
+         * real charge_full denominator (not design), monotonic anchoring to UI capacity,
+         * hardware soc_decimal/capacity_raw parsing, ui_norm scaling, and missing sysfs fallback. */
+        {
+            std::string dec_val;
+            auto sample_soc_dec = [&]() -> int64_t {
+                check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS,
+                             "Case 10 invalidate singleflight cache");
+                dec_val.clear();
+                check_eq_i64(batt->GetBatteryConfig("soc_decimal", dec_val), HDF_SUCCESS,
+                             "Case 10 GetBatteryConfig(soc_decimal)");
+                return std::stoll(dec_val);
+            };
+            const std::string socdec_p = mock_root + "/sys/class/power_supply/battery/soc_decimal";
+            const std::string capraw_p = mock_root + "/sys/class/power_supply/battery/capacity_raw";
+            const std::string cnt_p = mock_root + "/sys/class/power_supply/battery/charge_counter";
+            const std::string bms_cnt_p = mock_root + "/sys/class/power_supply/bms/charge_counter";
+            const std::string pol_p = mock_root + "/data/vendor/dijun/charge_policy.state";
+            (void)unlink(socdec_p.c_str());
+            (void)unlink(capraw_p.c_str());
+            (void)unlink(pol_p.c_str());
+
+            /* 10.1 Real-silicon 90W bug repro: capacity=100, charge_full=5440mAh, design=6100mAh,
+             * charge_counter=5374000 uAh => MUST output 10000 (100.00%), NEVER 881 (8.81%) or 8810! */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "100", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "100", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_full", "5440000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_full_design", "6100000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_counter", "5374000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "4450000", 0444);
+            write_node(mock_root, "sys/class/power_supply/usb/online", "1", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/real_type", "PD_PPS", 0444);
+            write_node(mock_root, "sys/class/subpmic-battery/power_max", "90", 0444);
+            check_eq_i64(sample_soc_dec(), 10000, "Case 10.1 100% 90W real-silicon repro == 10000 (100.00%)");
+
+            /* 10.2 0% boundary (depleted voltage so fg_unready does not substitute last_valid) */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "0", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "0", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "3400000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_counter", "0", 0444);
+            check_eq_i64(sample_soc_dec(), 0, "Case 10.2 0% == 0 (0.00%)");
+
+            /* 10.3 1% boundary with fractional charge_counter (1.40% of 5440mAh = 76160 uAh) */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "1", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "1", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "3550000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_counter", "76160", 0444);
+            check_eq_i64(sample_soc_dec(), 140, "Case 10.3 1.40% == 140");
+
+            /* 10.4 50.25% using real charge_full (5440000 * 5025 / 10000 = 2733600 uAh) */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "50", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "50", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "3950000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_counter", "2733600", 0444);
+            check_eq_i64(sample_soc_dec(), 5025, "Case 10.4 50.25% via charge_full == 5025");
+
+            /* 10.5 88.10% using real charge_full (5440000 * 8810 / 10000 = 4792640 uAh) */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "88", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "88", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/voltage_now", "4280000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_counter", "4792640", 0444);
+            check_eq_i64(sample_soc_dec(), 8810, "Case 10.5 88.10% via charge_full == 8810");
+
+            /* 10.6 99.99% upper clamp when charge_counter >= charge_full while capacity==99 */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "99", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "99", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_counter", "5440000", 0444);
+            check_eq_i64(sample_soc_dec(), 9999, "Case 10.6 capacity=99 clamps to 9999 (99.99%)");
+
+            /* 10.7 Hardware soc_decimal (0..99 fractional part) and capacity_raw (0..10000) */
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "73", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "73", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/soc_decimal", "42", 0444);
+            check_eq_i64(sample_soc_dec(), 7342, "Case 10.7a hw soc_decimal=42 -> 7342 (73.42%)");
+            (void)unlink(socdec_p.c_str());
+            write_node(mock_root, "sys/class/power_supply/battery/capacity_raw", "7389", 0444);
+            check_eq_i64(sample_soc_dec(), 7389, "Case 10.7b hw capacity_raw=7389 -> 7389 (73.89%)");
+            /* 10.7c Out-of-window soc_decimal falls through cleanly to valid capacity_raw */
+            write_node(mock_root, "sys/class/power_supply/battery/soc_decimal", "9999", 0444);
+            check_eq_i64(sample_soc_dec(), 7389, "Case 10.7c stale out-of-window soc_decimal falls back to capacity_raw");
+            (void)unlink(socdec_p.c_str());
+            (void)unlink(capraw_p.c_str());
+
+            /* 10.8 Missing charge_counter fallback -> exact capacity * 100 (no design/full skew) */
+            (void)unlink(cnt_p.c_str());
+            (void)unlink(bms_cnt_p.c_str());
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "64", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "64", 0444);
+            check_eq_i64(sample_soc_dec(), 6400, "Case 10.8 missing charge_counter fallback == 6400");
+
+            /* 10.9 ui_norm=1 with 80% cap: raw 80% -> 10000; raw 40.2% -> 5025 (ui_cap=50) */
+            write_node(mock_root, "data/vendor/dijun/charge_policy.state",
+                       "cap_pct=80\nui_normalize=1\nbypass=0\nrevchg=0\n", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "80", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "80", 0444);
+            check_eq_i64(sample_soc_dec(), 10000, "Case 10.9a ui_norm raw=80/cap=80 -> 10000");
+            write_node(mock_root, "sys/class/power_supply/battery/capacity", "40", 0444);
+            write_node(mock_root, "sys/class/power_supply/bms/capacity", "40", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/soc_decimal", "20", 0444);
+            check_eq_i64(sample_soc_dec(), 5025, "Case 10.9b ui_norm raw=40.20%/cap=80 -> 5025 (50.25%)");
+            (void)unlink(socdec_p.c_str());
+            (void)unlink(pol_p.c_str());
+        }
     }
 
 #if defined(__has_feature)

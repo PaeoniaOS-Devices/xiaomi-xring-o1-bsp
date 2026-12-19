@@ -1,0 +1,27 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r10 Stage 1D R2 Minimal SELinux CIL Delta
+;; Display PostPQ CIE 2015 3DLUT persist read + ALS CWB ROI shared page
+;;
+;; Scope (strictly least-privilege, zero neverallow delta):
+;;   1. P0-1: composer_host_40 creates/maps /data/vendor/dijun/als_cwb_roi.bin
+;;      (u:object_r:dijun_sidecar_data_file:s0, mode 0644) shared cross-namespace
+;;      with Sidecar dijun_sensor_bridge (u:r:dijun_sidecar_bridge:s0, which already
+;;      holds dijun_sidecar_data_file:file { open read getattr map } in baseline).
+;;   2. P0-3: composer_host_40 reads factory CIE 2015 calibration assets under
+;;      /mnt/vendor/persist/display (mounted ro with context=u:object_r:dijun_sidecar_file:s0).
+;;      Strictly read-only (dir:search + file:open/read/getattr); ZERO write/exec/unlink.
+;;
+;; DAC deployment prerequisites (composer_host runs uid=3036 without dac_override/dac_read_search):
+;;   - /data/vendor/dijun/als_cwb_roi.bin: pre-create or chown 0644 composer_host:graphics
+;;     in post-fs-data (if /data/vendor/dijun is 0775 root:system without composer_host group).
+;;   - /mnt/vendor/persist/display and screenColorCal_panelInfo.txt / LUT_{sRGB,P3}_D{65,75}_0.txt: ensure world
+;;     search/read bits (dir >=0755, files >=0644) or shared group readability by composer_host;
+;;     never modify /mnt/vendor/persist mount (remains ro,noload).
+
+;; P0-1: composer_host_40 -> /data/vendor/dijun/als_cwb_roi.bin (dijun_sidecar_data_file)
+(allow composer_host_40 dijun_sidecar_data_file (dir (search write add_name)))
+(allow composer_host_40 dijun_sidecar_data_file (file (create open read write getattr setattr map)))
+
+;; P0-3: composer_host_40 -> /mnt/vendor/persist/display (dijun_sidecar_file, strictly read-only)
+(allow composer_host_40 dijun_sidecar_file (dir (search)))
+(allow composer_host_40 dijun_sidecar_file (file (open read getattr)))

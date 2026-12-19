@@ -9,7 +9,13 @@ BIONIC_CC      ?= aarch64-linux-android35-clang
 LLVM_STRIP     ?= llvm-strip
 HOST_CC        ?= clang
 BUILD_DIR      ?= build
-UNIOHOS_CORE_DIR ?= ../../../../../UniOHOS/core
+ifeq ($(strip $(PAEONIA_CORE_DIR)),)
+ifneq ($(strip $(UNIOHOS_CORE_DIR)),)
+PAEONIA_CORE_DIR := $(UNIOHOS_CORE_DIR)
+else
+PAEONIA_CORE_DIR := ../../../../../PaeoniaOS/core
+endif
+endif
 
 ifneq ($(DIJUN_DEV_TAP),0)
 DEV_TAP_CFLAGS := -DDIJUN_DEV_TAP=1
@@ -29,7 +35,7 @@ BRIDGE_SRCS := \
 BRIDGE_OBJS := $(patsubst %.c,$(BUILD_DIR)/arm64/%.o,$(BRIDGE_SRCS))
 
 COMMON_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -DNDEBUG -fno-ident -g0 \
-	-Iinclude -I$(UNIOHOS_CORE_DIR)/sidecar-runtime/include $(DEV_TAP_CFLAGS)
+	-Iinclude -I$(PAEONIA_CORE_DIR)/sidecar-runtime/include $(DEV_TAP_CFLAGS)
 
 BIONIC_CFLAGS := $(COMMON_CFLAGS) \
 	-mbranch-protection=standard -fno-emulated-tls -fPIE \

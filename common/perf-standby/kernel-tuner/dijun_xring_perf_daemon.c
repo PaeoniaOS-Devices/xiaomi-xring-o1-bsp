@@ -1138,21 +1138,6 @@ static bool drain_touch_events(perf_ctx_t *ctx)
     return touched;
 }
 
-static bool is_aod_opt_in_enabled(const perf_ctx_t *ctx)
-{
-    char buf[256] = {0};
-    if (ctx->aod_conf_path[0] && read_text_file(ctx->aod_conf_path, buf, sizeof(buf)) > 0) {
-        if (strstr(buf, "enable=1") != NULL) {
-            return true;
-        }
-        return false;
-    }
-    if (ctx->aod_legacy_path[0] && read_text_file(ctx->aod_legacy_path, buf, sizeof(buf)) > 0) {
-        return buf[0] == '1';
-    }
-    return false;
-}
-
 static void sample_display_power_state(perf_ctx_t *ctx)
 {
     int64_t bri = -1;
@@ -1185,15 +1170,19 @@ static void sample_display_power_state(perf_ctx_t *ctx)
         screen_on = true;
     }
 
-    /* Detect AP-DOZE / AOD low-luminance state (strictly read-only; zero card0 opens) */
+    /* R4P10 P0-NIGHT-AOD-DOZE:
+     * When /sys/class/mi_display/disp-DSI-0/doze_brightness is readable,
+     * (mi_doze == 1 || mi_doze == 2) is the sole authoritative hardware truth;
+     * mi_doze == 0 MUST NEVER fall through to is_aod_opt_in_enabled(ctx).
+     * Even when unreadable, NEVER classify static aod.conf enable=1 + low brightness
+     * as PERF_STATE_AOD_DOZE (prevents night lockscreen touch boost starvation). */
     bool aod_active = false;
     if (screen_on && bri > 0 && bri <= AOD_MAX_BRIGHTNESS_HW && (!drm_known || drm_enabled)) {
         int64_t mi_doze = 0;
-        if (ctx->mi_doze_bl_path[0] && read_i64_file(ctx->mi_doze_bl_path, &mi_doze) &&
-            (mi_doze == 1 || mi_doze == 2)) {
-            aod_active = true;
-        } else if (is_aod_opt_in_enabled(ctx)) {
-            aod_active = true;
+        if (ctx->mi_doze_bl_path[0] && read_i64_file(ctx->mi_doze_bl_path, &mi_doze)) {
+            aod_active = (mi_doze == 1 || mi_doze == 2);
+        } else {
+            aod_active = false;
         }
     }
     ctx->screen_on = screen_on;

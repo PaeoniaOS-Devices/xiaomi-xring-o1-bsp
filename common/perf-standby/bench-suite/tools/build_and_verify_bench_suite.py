@@ -27,20 +27,46 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DELIV = SCRIPT_DIR.parent
 HOME = Path.home()
 
-# Discover repo root cleanly whether running inside outputs/ or src/uniohos-bsp/bench-suite
+
+def configured_path(name: str, default: Path) -> Path:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    if not value.strip():
+        raise SystemExit(f"{name} must not be empty")
+    try:
+        return Path(value).expanduser().resolve()
+    except (OSError, RuntimeError):
+        raise SystemExit(f"Cannot resolve {name}") from None
+
+
 def find_repo_root(start: Path) -> Path:
-    for p in [start, *start.parents]:
-        if (p / "src/uniohos-bsp/scripts/check_open_source_hygiene.py").is_file():
-            return p
-    return start.parents[2] if len(start.parents) >= 3 else start
+    """Use the physical suite layout, independent of cwd and checkout name."""
+    if "UNIOHOS_WORKSPACE" in os.environ:
+        root = configured_path("UNIOHOS_WORKSPACE", start)
+        if not root.is_dir() or root == root.parent:
+            raise SystemExit("UNIOHOS_WORKSPACE must name an existing workspace directory")
+        return root
+
+    suite = start.resolve()
+    if len(suite.parents) > 3 and suite.parts[-3:] == ("common", "perf-standby", "bench-suite"):
+        return suite.parents[2]
+    if (len(suite.parents) > 4 and suite.parts[-4] == "src"
+            and suite.parts[-2:] == ("bsp", "bench-suite")):
+        return suite.parents[3]
+    # A standalone suite needs no enclosing workspace with an explicit libc.
+    if "DIJUN_HMOS_LIBC" in os.environ:
+        configured_path("DIJUN_HMOS_LIBC", suite)
+        return suite
+    raise SystemExit("Unknown bench-suite layout: set UNIOHOS_WORKSPACE or DIJUN_HMOS_LIBC")
+
 
 REPO = find_repo_root(DELIV)
 
-LLVM_ROOT = Path(os.environ.get("UNIOHOS_LLVM_ROOT", str(HOME / "uniohos-toolchains/llvm")))
+LLVM_ROOT = configured_path("UNIOHOS_LLVM_ROOT", HOME / "paeonia-toolchains/llvm")
 LLVM_BIN = LLVM_ROOT / "bin"
 OHOS_CC = LLVM_BIN / "clang"
 READELF = Path(shutil.which("readelf") or str(LLVM_BIN / "llvm-readelf"))
-LLVM_READELF = LLVM_BIN / "llvm-readelf"
 OBJDUMP = LLVM_BIN / "llvm-objdump"
 NM = LLVM_BIN / "llvm-nm"
 LLVM_STRIP = LLVM_BIN / "llvm-strip"
@@ -49,14 +75,14 @@ OHOS_BUILTINS = LLVM_ROOT / "lib/clang/18/lib/linux/aarch64-unknown-linux-musl/l
 if not OHOS_BUILTINS.exists():
     OHOS_BUILTINS = LLVM_ROOT / "lib/clang/18/lib/aarch64-unknown-linux-musl/libclang_rt.builtins.a"
 
-MUSL_INC = Path(os.environ.get(
+MUSL_INC = configured_path(
     "UNIOHOS_MUSL_INC",
-    str(HOME / "uniohos-sysroot/aarch64-linux-musl/include"),
-))
-HMOS_LIBC = Path(os.environ.get(
+    HOME / "uniohos-sysroot/aarch64-linux-musl/include",
+)
+HMOS_LIBC = configured_path(
     "DIJUN_HMOS_LIBC",
-    str(REPO / "local-build/phase3-m6-modem-20261119/local-byof/system/sysroot/libc.so"),
-))
+    REPO / "local-build/phase3-m6-modem-20261119/local-byof/system/sysroot/libc.so",
+)
 HOST_CC = shutil.which("clang") or "/usr/bin/clang"
 
 C_CORE_SRCS = [
@@ -107,17 +133,25 @@ def run_cmd(cmd: list[str | Path], env: dict[str, str] | None = None,
     return proc
 
 
+def build_file_prefix_maps(work_root: Path, *, include_repo: bool = True) -> list[str]:
+    """Keep one mapping per resolved prefix, giving the suite priority when standalone."""
+    prefixes: dict[Path, str] = {HOME.resolve(): "./home"}
+    if include_repo:
+        prefixes[REPO.resolve()] = "./repo"
+    prefixes[work_root.resolve()] = "./w"
+    prefixes[DELIV.resolve()] = "."
+    return [
+        f"-ffile-prefix-map={path}={prefixes[path]}"
+        for path in sorted(prefixes, key=lambda p: len(p.parts), reverse=True)
+    ]
+
+
 def build_arm64_round(round_out: Path, obj_dir: Path, work_root: Path) -> Path:
     round_out.mkdir(parents=True, exist_ok=True)
     obj_dir.mkdir(parents=True, exist_ok=True)
     env = clean_env()
     src_dir = DELIV / "src"
-    pmaps = [
-        f"-ffile-prefix-map={DELIV}=.",
-        f"-ffile-prefix-map={REPO}=./repo",
-        f"-ffile-prefix-map={work_root}=./w",
-        f"-ffile-prefix-map={HOME}=./home",
-    ]
+    pmaps = build_file_prefix_maps(work_root, include_repo=True)
     c_flags = [
         OHOS_CC, "--target=aarch64-linux-ohos",
         "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-macro-redefined", "-fno-ident",
@@ -153,11 +187,10 @@ def build_host_round(round_out: Path, work_root: Path) -> Path:
     round_out.mkdir(parents=True, exist_ok=True)
     src_dir = DELIV / "src"
     out_bin = round_out / "dijun_full_verify_and_bench_host"
+    pmaps = build_file_prefix_maps(work_root, include_repo=False)
     run_cmd([
         HOST_CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-g0", "-fno-ident",
-        f"-ffile-prefix-map={DELIV}=.",
-        f"-ffile-prefix-map={work_root}=./w",
-        f"-ffile-prefix-map={HOME}=./home",
+        *pmaps,
         "-fPIE", "-pie", "-pthread",
         "-Wl,-z,relro,-z,now,-z,noexecstack,--build-id=none",
         *[src_dir / s for s in (*C_CORE_SRCS, C_MAIN_SRC)],
@@ -376,17 +409,32 @@ def verify_delivery_hygiene(log_dir: Path) -> None:
         raise AssertionError(f"Delivery hygiene FAILED: {summary}")
 
 
+def check_inputs() -> None:
+    sources = ("ohos_crt_start.c", *C_CORE_SRCS, C_MAIN_SRC, "dijun_bench_common.h")
+    required = [f"src/{name}" for name in sources]
+    required.extend(("tests/test_bench_suite.c", "scripts/run_dijun_12topics_bughunt.sh"))
+    for rel in required:
+        if not (DELIV / rel).is_file():
+            raise SystemExit(f"Missing bench-suite input: {rel}")
+    if not HMOS_LIBC.is_file():
+        raise SystemExit("Missing target libc.so: set DIJUN_HMOS_LIBC or check UNIOHOS_WORKSPACE")
+    if not (MUSL_INC / "stdlib.h").is_file():
+        raise SystemExit("Missing musl headers: check UNIOHOS_MUSL_INC")
+    if not (CLANG18_INC / "stddef.h").is_file() or not OHOS_BUILTINS.is_file():
+        raise SystemExit("Missing clang headers or target builtins: check UNIOHOS_LLVM_ROOT")
+    for tool in (OHOS_CC, LLVM_STRIP, READELF, NM, OBJDUMP, Path(HOST_CC)):
+        if not tool.is_file() or not os.access(tool, os.X_OK):
+            raise SystemExit(f"Missing executable: {tool.name} (check UNIOHOS_LLVM_ROOT and PATH)")
+
+
 def main() -> int:
+    check_inputs()
     out_dir = DELIV / "out"
     host_dir = out_dir / "host-tools"
     log_dir = DELIV / "logs"
     out_dir.mkdir(parents=True, exist_ok=True)
     host_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
-
-    assert OHOS_CC.is_file(), f"Missing OHOS clang: {OHOS_CC}"
-    assert HMOS_LIBC.is_file(), f"Missing HMOS libc.so: {HMOS_LIBC}"
-    assert MUSL_INC.is_dir(), f"Missing musl headers: {MUSL_INC}"
 
     det_lines: list[str] = []
     with tempfile.TemporaryDirectory(prefix="dijun-bench-det-") as tmp:

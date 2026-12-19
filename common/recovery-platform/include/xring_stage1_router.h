@@ -15,9 +15,10 @@
 #include <stdint.h>
 
 typedef enum {
-    STAGE1_SLOT_UNKNOWN = 0,
-    STAGE1_SLOT_A       = 1,
-    STAGE1_SLOT_B       = 2
+    STAGE1_SLOT_UNKNOWN  = 0,
+    STAGE1_SLOT_A        = 1,
+    STAGE1_SLOT_B        = 2,
+    STAGE1_SLOT_CONFLICT = 3
 } stage1_slot_t;
 
 typedef enum {
@@ -66,6 +67,10 @@ stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline,
                                          const char *bootconfig,
                                          char out_suffix[4],
                                          int *out_fallback_warn);
+stage1_slot_t stage1_resolve_slot_from_files(const char *cmdline_path,
+                                             const char *bootconfig_path,
+                                             char out_suffix[4],
+                                             int *out_truncated_warn);
 int stage1_format_slot_partition(const char *base_name,
                                  const char *slot_suffix,
                                  char *out_buf,

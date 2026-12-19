@@ -225,14 +225,26 @@ int w39_write_text_direct(const char *path, const char *data, size_t len)
     if (!path || !data) {
         return W39_ERR_ARG;
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        if (errno == ENOENT) {
-            (void)ensure_parent_dirs(path);
-            fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        }
+    /* Never pass O_CREAT or attempt mkdir() on live kernel /sys/ paths (avoids SELinux
+     * dir write / add_name / file create AVC noise on absent sysfs attributes).
+     * Keep O_CREAT + ensure_parent_dirs for synthetic host test sysroots. */
+    const bool is_live_sysfs = (strncmp(path, "/sys/", 5) == 0);
+    int fd;
+    if (is_live_sysfs) {
+        fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
         if (fd < 0) {
             return -errno;
+        }
+    } else {
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            if (errno == ENOENT) {
+                (void)ensure_parent_dirs(path);
+                fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            }
+            if (fd < 0) {
+                return -errno;
+            }
         }
     }
     size_t off = 0;

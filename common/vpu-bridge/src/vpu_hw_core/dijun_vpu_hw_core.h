@@ -206,6 +206,9 @@ struct dijun_vpu_hw_ops {
     int32_t  (*vcdec_abort)(void *inst);
     int32_t  (*vcdec_abort_after)(void *inst);
     int32_t  (*vcdec_end_of_stream)(void *inst);
+    int32_t  (*dwl_reserve_cmdbuf)(const void *inst, const void *client_info, uint32_t *cmdbuf_id);
+    int32_t  (*dwl_release_cmdbuf)(const void *inst, uint32_t cmdbuf_id);
+    int      dwl_cmdbuf_required;
 };
 
 typedef void (*dijun_vpu_log_fn)(const char *msg);
@@ -231,6 +234,7 @@ struct dijun_vpu_hw_ctx {
     uint64_t zerocopy_dec_frames;
     uint64_t repack_dec_frames;
     uint64_t sw_fallback_frames;
+    uint32_t active_dec_sessions; /* Atomic active decoder count for adaptive headroom */
 
     void    *dl_common;
     void    *dl_dec;
@@ -429,6 +433,7 @@ struct dijun_vpu_hw_session {
     uint32_t dec_log_vis_w;
     uint32_t dec_log_vis_h;
     uint32_t dec_log_afbc;
+    uint8_t  dec_count_tracked;
 };
 
 /* ---- Public Layer A Exports (SPEC §1.2) ---- */

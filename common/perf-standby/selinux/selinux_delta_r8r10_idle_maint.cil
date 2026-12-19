@@ -1,0 +1,22 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r10 P1-2: Least-privilege SELinux delta for screen-off ZRAM zstd + F2FS idle maintenance
+;;
+;; Design (zero CAP_SYS_ADMIN / zero sh_exec_40 expansion on dijun_xring_perf_daemon):
+;;   - dijun_xring_perf_daemon evaluates 4 gates (screen-off, ext power + charging/full/bypass,
+;;     battery temp < 35.0 C & therm < WARN, CLOCK_MONOTONIC dwell >= 5 min) and triggers
+;;     once=1 chipset_init service `dijun_idle_maint` via `dijun.idle_maint.trigger`
+;;     (dijun_m4_param) over /dev/unix/socket/paramservice.
+;;   - On screen wake or gate drop, dijun_xring_perf_daemon immediately writes gc_urgent=0
+;;     under f2fs_hc_file (minimal read/write grant) and resets `dijun.idle_maint.trigger` to 0.
+;;   - chipset_init_40 receives strictly scoped FITRIM ioctl (0x5879) on data_file_40 dir
+;;     and read-only proc_mounts_file_40 access so `/vendor/bin/dijun_fstrim /data` and
+;;     mount-option auditing succeed cleanly under Enforcing=1.
+
+(allow dijun_xring_perf_daemon paramservice_socket_40 (sock_file (write)))
+(allow dijun_xring_perf_daemon init_40 (unix_stream_socket (connectto)))
+(allow dijun_xring_perf_daemon dijun_m4_param (parameter_service (set)))
+(allow dijun_xring_perf_daemon f2fs_hc_file (dir (getattr open read search)))
+(allow dijun_xring_perf_daemon f2fs_hc_file (file (getattr open read write)))
+(allow chipset_init_40 data_file_40 (dir (ioctl)))
+(allowx chipset_init_40 data_file_40 (ioctl dir (0x5879)))
+(allow chipset_init_40 proc_mounts_file_40 (file (getattr open read)))
