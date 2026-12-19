@@ -232,7 +232,9 @@ static void test_t01_dag_invariants_and_blacklist(void)
             assert((k_stage2_mods[i].flags & KMOD_F_NONFATAL) == 0u);
         }
     }
-    assert(total == 200u);
+    assert(total == 201u);
+    assert(kmod_find_stage2_wave("omnisu") == 0);
+    assert(!kmod_is_blacklisted("omnisu.ko"));
     assert(mod10s_cnt == 16u && saw_l3);
     assert(kmod_find_stage2_wave("dijun_pps_smartfv_unlock") == -1);
     assert(kmod_find_stage2_wave("sched_walt") < kmod_find_stage2_wave("dijun_hmos_vip_bridge"));
@@ -254,6 +256,18 @@ static void test_t01_dag_invariants_and_blacklist(void)
     assert(kmod_find_stage2_wave("dynamic_readahead") == 15);
     assert(kmod_find_stage2_wave("xring_xhci_hcd") == -1);
     assert(!kmod_is_blacklisted("timesync_eap.ko"));
+    /* Verify omnisu.ko lives in the reference baseline with KMOD_F_NONE and empty default params (zero-root Fail-Closed) */
+    bool saw_omnisu = false;
+    for (size_t i = 0; i < total; i++) {
+        if (strcmp(k_stage2_mods[i].mod_name, "omnisu") == 0) {
+            assert(k_stage2_mods[i].wave == 0u);
+            assert(strcmp(k_stage2_mods[i].ko_file, "omnisu.ko") == 0);
+            assert(k_stage2_mods[i].params[0] == '\0');
+            assert(k_stage2_mods[i].flags == KMOD_F_NONE);
+            saw_omnisu = true;
+        }
+    }
+    assert(saw_omnisu);
     /* Verify USB gadget Stage-1 shared modules present in Stage-2 live in distinct waves */
     int w_ur = kmod_find_stage2_wave("xring_usb_reset");
     int w_us = kmod_find_stage2_wave("xring_usb");

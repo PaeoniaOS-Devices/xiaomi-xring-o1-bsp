@@ -72,7 +72,7 @@
 (allow dijun_ctrl_agent data_vendor_40 (dir (add_name create getattr open read remove_name search write)))
 (allow dijun_ctrl_agent data_vendor_40 (file (create getattr open read rename setattr unlink write)))
 (allow dijun_ctrl_agent dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search write)))
-(allow dijun_ctrl_agent dijun_sidecar_data_file (file (create getattr open read rename setattr unlink write)))
+(allow dijun_ctrl_agent dijun_sidecar_data_file (file (create getattr lock open read rename setattr unlink write)))
 (allow dijun_ctrl_agent dijun_gpu_state_file (dir (add_name create getattr open read remove_name search write)))
 (allow dijun_ctrl_agent dijun_gpu_state_file (file (create getattr open read rename setattr unlink write)))
 ;; F-2/F-3 allowlisted hald8_color_lut.conf dual-path mirror (/dev/unix/socket/dijun/hald8_color_lut.conf)

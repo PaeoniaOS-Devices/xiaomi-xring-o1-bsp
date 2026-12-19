@@ -2,22 +2,22 @@
 
 # PaeoniaOS-Devices/xiaomi-xring-o1-bsp
 
-[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-bsp?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/releases) [![开源许可证: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-bsp?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/releases) [![开源许可证：Apache-2.0](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-Apache--2.0-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
 **小米玄戒 `XRING O1` 芯片平台硬件适配层（BSP）仓库**
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）移植指南 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）移植指南：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **开发阶段与合规说明**：PaeoniaOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
 
 ## 1. 目录架构
 
-### `common/` — 玄戒 `XRING O1` 跨机型共享硬件适配模块（12 大子系统）
+### `common/`：玄戒 `XRING O1` 跨机型共享硬件适配模块（12 大子系统）
 
 | 模块目录 | 核心职责 |
 | :--- | :--- |
-| [`common/display-vdi/`](common/display-vdi/) | 55 符号自研 DPU 送显与图形缓冲 VDI（`RCH_V_0..3`、AFBC `0x31`、`3200 nits` HDR、LTPO `1-120Hz`、Smart AOD `1Hz`、`DP-1 4K60`（`6.18.67-4k` 暂列部分正常，补丁已合入待复测）与可选息屏 `BRI=0` 护屏）。 |
+| [`common/display-vdi/`](common/display-vdi/) | 55 符号自研 DPU 送显与图形缓冲 VDI（`RCH_V_0..3`、AFBC `0x31`、`3200 nits` HDR、LTPO `1-120Hz`、Smart AOD `1Hz`、`DP-1 4K60` [`6.18.67-4k` 暂列部分正常，补丁已合入待复测] 与可选息屏 `BRI=0` 护屏）。 |
 | [`common/gpu-hdr-opencl/`](common/gpu-hdr-opencl/) | `Arm Immortalis-G925` 纯 `Apache-2.0` OpenCL 3.0 探测与运行态桥接（`opencl-runtime/`；通用 `TPIDR_EL0` `Hybris` 跳板位于 [`PaeoniaOS/core/hybris-bridge`](https://github.com/PaeoniaOS/core/tree/main/hybris-bridge)；可选 `GPL-2.0-or-later` 动态 HDR 插件位于 [`PaeoniaOS/plugin`](https://github.com/PaeoniaOS/plugin/tree/main/plugins/cb1-hdr)）。 |
 | [`common/vpu-bridge/`](common/vpu-bridge/) | `VC9000D/E` 零拷贝 `DMA-BUF` 8K 硬解 / 4K60 硬编桥接、Media DRM HDI v1.1 与小米 MITEE DRM 后端（通用 Sidecar 运行态位于 [`PaeoniaOS/core/sidecar-runtime`](https://github.com/PaeoniaOS/core/tree/main/sidecar-runtime)）。 |
 | [`common/npu-bridge/`](common/npu-bridge/) | 玄戒 6 核 NPU 跨命名空间推理桥接、客户端库与空闲唤醒锁自动释放守卫（跨 OS 中立开源 NPU 后端位于 [`Hi-Jiajun/xiaomi-xring-o1-user-drivers`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-user-drivers) 的 `npu-nnrt/` 与 `npu-timvx-aot/`）。 |
@@ -30,24 +30,25 @@
 | [`common/perf-standby/`](common/perf-standby/) | 事件驱动 `perf_daemon`（低功耗深睡与 `l3_devfreq` 探测）与硅片测试套件（`fs-tools` 位于 [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)；GPL 自定义 `.ko` 与内核模块调优脚本位于 [`xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)）。 |
 | [`common/recovery-platform/`](common/recovery-platform/) | 玄戒 O1 恢复模式硬件适配层（`1440x3200@120Hz` DRM、`CS40L26A` 触觉、USB 救援与 `Fastbootd`、Stage-1 路由），对接 [`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery)。 |
 
-### `profiles/` — 同芯片多机型板级差异配置（无需切分 Git 分支）
+### `profiles/`：同芯片多机型板级差异配置（无需切分 Git 分支）
 
 搭载小米玄戒 `XRING O1` 芯片的设备在 `main` 分支共享 `common/`，板级参数差异与硬件状态总表存放在 `profiles/<厂商>/<代号>/`：
 
-- [`profiles/xiaomi/dijun/`](profiles/xiaomi/dijun/)：**Xiaomi 15S Pro（`dijun`）** — [设备树硬件与驱动状态表](profiles/xiaomi/dijun/HARDWARE.zh-CN.md) | 机型档案见 [`PaeoniaOS/devices/devices/xiaomi/dijun/`](https://github.com/PaeoniaOS/devices/tree/main/devices/xiaomi/dijun)。
+- [`profiles/xiaomi/dijun/`](profiles/xiaomi/dijun/)：**Xiaomi 15S Pro（`dijun`）**，[设备树硬件与驱动状态表](profiles/xiaomi/dijun/HARDWARE.zh-CN.md) | 机型档案见 [`PaeoniaOS/devices/devices/xiaomi/dijun/`](https://github.com/PaeoniaOS/devices/tree/main/devices/xiaomi/dijun)。
 
 ---
 
 ## 2. 构建脚本环境变量
 
-构建脚本支持以下可移植环境变量：
-- `UNIOHOS_LLVM_ROOT`（Clang/LLVM 工具链根目录）
-- `UNIOHOS_MUSL_INC` / `UNIOHOS_SYSROOT`（OpenHarmony/Musl 头文件与运行库路径）
-- `UNIOHOS_WORK_DIR`（位于 Git 仓库外的本地构建输出目录）
+当前构建脚本读取以下环境变量：
+- `UNIOHOS_LLVM_ROOT` / `UNIOHOS_LLVM_BIN`（Clang/LLVM 工具链根目录与编译器路径）
+- `UNIOHOS_MUSL_INC` / `OHOS_SYSROOT`（OpenHarmony/Musl 头文件与 sysroot）
+- `PAEONIA_WORKSPACE`（位于 Git 仓库外的本地工作区根目录；兼容回退变量 `UNIOHOS_WORKSPACE`）
+- `PAEONIA_CORE_DIR`（`PaeoniaOS/core` 仓路径；兼容回退变量 `UNIOHOS_CORE_DIR`）
 
 ---
 
-## 3. 快速上手（30 秒宿主机静态与单测校验）
+## 3. 快速上手（宿主机静态与单测校验）
 
 ```bash
 python3 scripts/check_hygiene.py
@@ -58,7 +59,7 @@ make check
 
 ---
 
-## 4. 上下游协同与关联仓库
+## 4. 相关仓库
 
 - **官方文档站点**：[Xiaomi 15S Pro（`dijun`）移植指南](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 - **配套 `GPL-2.0-only` 内核仓**：[`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)

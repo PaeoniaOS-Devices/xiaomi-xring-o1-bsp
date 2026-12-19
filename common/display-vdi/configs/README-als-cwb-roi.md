@@ -1,8 +1,22 @@
 **English** | [简体中文](README-als-cwb-roi.zh-CN.md)
 
-# `common/display-vdi/configs` Module Documentation
+# Stage 1D ALS CWB ROI & Persist CIE 2015 Deployment Notes
 
-Hardware adaptation component under `PaeoniaOS-Devices/xiaomi-xring-o1-bsp/common/display-vdi/configs`.
+## 1. Configuration Template (`als_cwb_roi.conf`)
 
-- For detailed subsystem design notes, build commands, and ABI checklists, see the Chinese companion document [`README-als-cwb-roi.zh-CN.md`](README-als-cwb-roi.zh-CN.md).
-- All sources in this directory are licensed under `Apache-2.0`.
+- Read-only default template path: `/vendor/etc/dijun/als_cwb_roi.conf` (`0644 root:root`, size strictly `<= 511 B` per `dijun_als_roi_parse_conf_file`).
+- Runtime override path: `/data/vendor/dijun/als_cwb_roi.conf` (`0644`, optional; takes precedence over `/vendor/etc/dijun/als_cwb_roi.conf`).
+- Default is `enable=0` (Fail-Closed opt-in). Set `enable=1` once on-device ALS ROI baseline verification is ready.
+- Geometry keys for Xiaomi 15S Pro (`dijun`) under-display TCS3720: `center_x=821`, `center_y=230`, `radius_px=30`.
+
+## 2. Shared Page Cross-Namespace Path & DAC Requirements (P0-1)
+
+- Producer (`composer_host`, `uid=3036`, `u:r:composer_host:s0`) writes and mmaps `/data/vendor/dijun/als_cwb_roi.bin` (4 KiB, 64-byte seqlock record, `u:object_r:dijun_sidecar_data_file:s0`).
+- Consumer (`dijun_sensor_bridge` inside Sidecar mount namespace, `u:r:dijun_sidecar_bridge:s0`) reads and mmaps the same file via the `/data/vendor/dijun` bind-mount (`dijun_sidecar_init.c`).
+- Because `composer_host` runs without `CAP_DAC_OVERRIDE` / `CAP_DAC_READ_SEARCH` and `/data/vendor/dijun` is `0775 root:system`, `post-fs-data` init should pre-create `/data/vendor/dijun/als_cwb_roi.bin` with `0644 composer_host graphics` + `restorecon` (zero `chmod`/`fchmod` in `display-vdi`).
+
+## 3. Persist CIE 2015 Calibration Read-Only DAC & SELinux Requirements (P0-3)
+
+- `/mnt/vendor/persist` is mounted `ro,nosuid,nodev,noatime,noload,context=u:object_r:dijun_sidecar_file:s0`.
+- SELinux read-only access for `composer_host_40` is granted in `common/display-vdi/selinux/selinux_delta_r8r10_display_stage1d.cil` (`dijun_sidecar_file:dir { search }`, `dijun_sidecar_file:file { open read getattr }`).
+- DAC prerequisite: `composer_host` (`uid=3036`) has no `CAP_DAC_READ_SEARCH`, so `/mnt/vendor/persist/display` must permit directory traversal (`>=0755` or matching supplementary group) and `screenColorCal_panelInfo.txt` / `LUT_{sRGB,P3}_D{65,75}_0.txt` must be readable (`>=0644` or group-readable; kernel panel identity is read from `/sys/class/mi_display/disp-DSI-0/wp_info`). Never remount `/mnt/vendor/persist` read-write; if persist DAC denies read, `dijun_vdi_apply_cie2015_for_gamut` fails closed to the 3x4 PostPQ gamut matrix.

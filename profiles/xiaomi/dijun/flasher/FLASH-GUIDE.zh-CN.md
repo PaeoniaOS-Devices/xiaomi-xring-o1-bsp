@@ -2,13 +2,13 @@
 
 # 小米 15S Pro (`dijun` / XRING O1) HarmonyOS NEXT 7.0 R3.5.1 双槽 Bootloader 线刷与回退指南
 
-- **版本标识**：`MAINLINE-FINAL-R3P5P1-OS4050-ENFORCING-安卓方案（安卓容器方案）-OPT1-S1S4B-FASTDEV-20261208`
+- **版本标识**：`MAINLINE-FINAL-R3P5P1-OS4050-ENFORCING-ANDROID-CONTAINER-OPT1-S1S4B-FASTDEV-20261208`
 - **适用机型**：小米 15S Pro（`dijun`，`25042PN24C`，官方已解锁 Bootloader）
 - **唯一底包基线**：小米 HyperOS `OS4.0.5.0.XODCNXM`
 - **刷机套件核心特性**：
   - 完整支持 `_a` / `_b` 双槽任选刷写、`--skip-recovery` 跳过重刷 Recovery、`--super-only` 增量单刷 `super`、`--wipe-data` 二次确认清数据与 `--dry-run` 零写入预检。
   - Linux / macOS（`flash_mainline_final_r3p5p1.sh`）与 Windows（`flash_mainline_final_r3p5p1.bat`，100% 纯 7-bit ASCII 与严格 `CRLF`，支持双击纯 ASCII 交互菜单与命令行双模式）功能完全对等。
-  - 严格内置 2026-12-07 实硅物理红线防护：先刷小物理分区 -> 后刷 `super` -> 强制 `fastboot reboot-bootloader` 同步落盘 -> 再次双哨兵复验 -> 按需擦除 `userdata` -> `set_active` -> `reboot`。
+  - 严格内置 2026-12-07 实硅物理红线防护：刷前双哨兵 -> 先刷小物理分区 -> 后刷 `super` -> 强制 `fastboot reboot-bootloader` 同步落盘 -> 再次双哨兵复验 -> 按需擦除 `userdata` -> `set_active` -> `reboot`。
 
 ---
 
@@ -18,11 +18,11 @@
 
 | 顺序 | 逻辑角色 | 目标分区 | 精确体积 (Bytes) | 完整 64 位 SHA-256 | 来源锚点说明 |
 | :---: | :--- | :--- | ---: | :--- | :--- |
-| 1 | `boot` | `boot_<slot>` | `100,663,296` | `2f1bb44a370d4e740b925f3e064d583b1f0062dc73925668c7b555ea53f26c8a` | `#223` Linux `6.18.32-4k opt4-v3.3.7`（`hdr_sz=1584`） |
-| 2 | `vendor_boot` | `vendor_boot_<slot>` | `100,663,296` | `e0bbd12eb42c0c87eae5b687c7b025bae51d175c6473863c9f6393bedbcd7caa` | `#305` 内核模块与 DTB（`hdr_sz=2128`） |
-| 3 | `init_boot` | `init_boot_<slot>` | `16,777,216` | `1cb6077c530149c37095506350576dee2ec282b9d75f5fd7d9be69d51c70ff81` | `#305` Stage-1 引导与隔离救援串口 |
-| 4 | `recovery` | `recovery_<slot>`（可选） | `104,857,600` | `9c140e29c5f89446aee53fb156ee80fa8b4316a714113faefb70b920936e800e` | `#390` 自研 UniOHOS Recovery（静态 `f2fs-tools 1.17.0`） |
-| 5 | `super` | `super` | `8,152,374,708` | `abf89a4f020a2f8d65f84ef6c17354494434fa91fbfceb5440a5ba1fb11eb2c8` | `#454` `MAINLINE-FINAL-R3.5.1` 双槽稀疏镜像（净余 `2,956.20 MiB`） |
+| 1 | `boot` | `boot_<slot>` | `100,663,296` | `2f1bb44a370d4e740b925f3e064d583b1f0062dc73925668c7b555ea53f26c8a` | Linux `6.18.32-4k opt4-v3.3.7`（`hdr_sz=1584`） |
+| 2 | `vendor_boot` | `vendor_boot_<slot>` | `100,663,296` | `e0bbd12eb42c0c87eae5b687c7b025bae51d175c6473863c9f6393bedbcd7caa` | 内核模块与 DTB（`hdr_sz=2128`） |
+| 3 | `init_boot` | `init_boot_<slot>` | `16,777,216` | `1cb6077c530149c37095506350576dee2ec282b9d75f5fd7d9be69d51c70ff81` | Stage-1 引导与隔离救援串口 |
+| 4 | `recovery` | `recovery_<slot>`（可选） | `104,857,600` | `9c140e29c5f89446aee53fb156ee80fa8b4316a714113faefb70b920936e800e` | 自研 PaeoniaOS Recovery（静态 `f2fs-tools 1.17.0`） |
+| 5 | `super` | `super` | `8,152,374,708` | `abf89a4f020a2f8d65f84ef6c17354494434fa91fbfceb5440a5ba1fb11eb2c8` | `MAINLINE-FINAL-R3.5.1` 双槽稀疏镜像（净余 `2,956.20 MiB`） |
 
 > 提示：若需把套件单独拷到另一台电脑或 U 盘，只需将上述 5 枚镜像按标准文件名（`boot_b.img`、`vendor_boot_b.img`、`init_boot_b.img`、`recovery_b.img`、`super.img`；亦兼容 `boot.img` / `boot_a.img` 等槽位变体）放进同一文件夹（例如同级 `images/` 目录），运行脚本时自动识别，或传入 `--images-dir <目录路径>` 指定位置。
 
@@ -87,7 +87,7 @@
 
 ### 场景 2：跳过重刷 Recovery（`--skip-recovery`）
 
-若机内已安装新版 `#390` UniOHOS Recovery 且只想更新内核、引导与系统分区：
+若机内已安装新版 PaeoniaOS Recovery 且只想更新内核、引导与系统分区：
 - **Linux / macOS**：`bash flash_mainline_final_r3p5p1.sh --slot b --skip-recovery`
 - **Windows**：`flash_mainline_final_r3p5p1.bat --slot b --skip-recovery`
 
@@ -110,7 +110,7 @@
 - **Linux / macOS**：`bash flash_mainline_final_r3p5p1.sh --slot b --wipe-data`
 - **Windows**：`flash_mainline_final_r3p5p1.bat --slot b --wipe-data`
 - 交互确认时需**先后输入 `WIPE_DATA` 与 `YES`** 两道确认词（非交互 `-y`/`--yes` 模式下必须同时附加 `--confirm-wipe-data`，绝不误删）。
-- **重要后续动作**：擦除 `userdata` 后，脚本不会破坏 `/metadata` 与校准分区；建议开机前先进入自研 **UniOHOS Recovery**（关机后长按「音量上 + 电源键」），点击 **「清除数据 -> 格式化 /data（输入 yes）」** 以生成 UFS 几何对齐零压缩 F2FS 分区，再点击「重启系统」。
+- **重要后续动作**：擦除 `userdata` 后，脚本不会破坏 `/metadata` 与校准分区；建议开机前先进入自研 **PaeoniaOS Recovery**（关机后长按「音量上 + 电源键」），点击 **「清除数据 -> 格式化 /data（输入 yes）」** 以生成 UFS 几何对齐零压缩 F2FS 分区，再点击「重启系统」。
 
 ### 全部命令行选项汇总
 
@@ -145,4 +145,4 @@
      2. 若此前仅升级了 `super`（`--super-only`），直接用上一个已知可启动版本的 `super.img` 重新执行单刷 + `fastboot reboot-bootloader` + 双哨兵对齐即可恢复；
      3. 若需要切换回另一套已知可用槽位，在确认另一槽物理分区完好且 `super` 元数据匹配的前提下，执行 `fastboot set_active <旧槽位>` 后重启；
      4. 若需要彻底回到小米原厂 HyperOS `OS4.0.5.0.XODCNXM`，在 Bootloader 下使用不回锁的原厂恢复方案刷回原厂分区镜像（切勿误选任何带回锁选项的脚本）。
-   - **情况 C（需在 Recovery 下排查或重新格式化 `/data`）**：关机后长按「音量上 + 电源键」进入自研 UniOHOS Recovery，可使用触摸菜单格式化 `/data` 或连接电脑通过 `0x12d1:0x5000` 救援通道导出日志诊断。
+   - **情况 C（需在 Recovery 下排查或重新格式化 `/data`）**：关机后长按「音量上 + 电源键」进入自研 PaeoniaOS Recovery，可使用触摸菜单格式化 `/data` 或连接电脑通过 `0x12d1:0x5000` 救援通道导出日志诊断。

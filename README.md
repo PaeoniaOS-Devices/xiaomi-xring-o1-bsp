@@ -40,14 +40,15 @@ Devices powered by `XRING O1` share `common/` on `main` without Git branching. B
 
 ## 2. Toolchain Environment Variables
 
-Build scripts honor standard portable environment variables:
-- `UNIOHOS_LLVM_ROOT` (Clang/LLVM toolchain root)
-- `UNIOHOS_MUSL_INC` / `UNIOHOS_SYSROOT` (OpenHarmony/Musl sysroot headers & libraries)
-- `UNIOHOS_WORK_DIR` (Local private build workspace outside Git)
+Build scripts read the following portable environment variables:
+- `UNIOHOS_LLVM_ROOT` / `UNIOHOS_LLVM_BIN` (Clang/LLVM toolchain root & compiler binary)
+- `UNIOHOS_MUSL_INC` / `OHOS_SYSROOT` (OpenHarmony/Musl headers & sysroot)
+- `PAEONIA_WORKSPACE` (local workspace root outside Git; fallback: `UNIOHOS_WORKSPACE`)
+- `PAEONIA_CORE_DIR` (path to `PaeoniaOS/core`; fallback: `UNIOHOS_CORE_DIR`)
 
 ---
 
-## 3. Quick Start (30-Second Host Verification)
+## 3. Quick Start (Host Verification)
 
 ```bash
 python3 scripts/check_hygiene.py

@@ -204,7 +204,7 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
             body = subprocess.check_output(
                 ["git", "-C", root, "show", "-s", "--format=%B", rev], text=True
             )
-            if "Signed-off-by:" not in body:
+            if not re.search(r"^Signed-off-by:[ \t]+.+[ \t]+<[^<>\s@]+@[^<>\s@.]+(?:\.[^<>\s@.]+)+>[ \t\r]*$", body, re.M):
                 failures.append(f"missing_dco_signoff:{rev[:12]}")
 
     print(f"checked_files={checked_files} failures={len(failures)}")

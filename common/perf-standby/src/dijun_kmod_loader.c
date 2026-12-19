@@ -129,6 +129,7 @@ static const struct kmod_spec k_stage2_mods[] = {
     { 0, "cam_ois", "cam_ois.ko", "", KMOD_F_NONE },
     { 0, "zsmalloc", "zsmalloc.ko", "", KMOD_F_SKIP_IF_ZRAM0 },
     { 0, "dijun_rekernel_hmos", "dijun_rekernel_hmos.ko", "", KMOD_F_NONE },
+    { 0, "omnisu", "omnisu.ko", "", KMOD_F_NONE },
 
     /* Topological DAG (strict .modinfo + modules.dep verified: 0 intra-wave edges) */
     { 1, "bluetooth", "bluetooth.ko", "", KMOD_F_NONE },

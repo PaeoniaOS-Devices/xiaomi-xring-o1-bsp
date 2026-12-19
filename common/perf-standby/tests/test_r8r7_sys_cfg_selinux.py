@@ -178,6 +178,14 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
             "chown composer_host graphics /data/vendor/display",
             "chmod 0770 /data/vendor/display",
             "restorecon /data/vendor/display",
+            "syncexec /system/bin/toybox touch /data/vendor/dijun/als_cwb_roi.bin",
+            "chown composer_host graphics /data/vendor/dijun/als_cwb_roi.bin",
+            "chmod 0644 /data/vendor/dijun/als_cwb_roi.bin",
+            "restorecon /data/vendor/dijun/als_cwb_roi.bin",
+            "restorecon /data/service/el0/render_service",
+            "restorecon /data/local/shader_cache",
+            "restorecon /data/app/el1/public/shader_cache",
+            "restorecon /data/service/el1/public/shader_cache",
         ]
         prev = -1
         for cmd in required_cmds:
