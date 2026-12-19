@@ -7,4 +7,5 @@ auto_rotate_lr=1
 rotation_deg=0
 usb_dac_bit_perfect=1
 usb_dac_dop_dsd=1
-headset_mute_ramp_ms=15
+headset_mute_ramp_ms=30
+audio_seed_version=2

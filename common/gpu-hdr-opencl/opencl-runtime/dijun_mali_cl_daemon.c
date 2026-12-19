@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include "mali_cl_rpc_wire.h"
+#include "../../r3p5-track-e-gallery-cl-avcodec/include/dijun_mali_cl_vpe_compat.h"
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -98,6 +99,12 @@ struct mali_cl_dispatch {
     cl_int (*clReleaseMemObject)(cl_mem);
     cl_int (*clGetImageInfo)(cl_mem, cl_image_info, size_t, void *, size_t *);
 
+    cl_sampler (*clCreateSampler)(cl_context, cl_bool, cl_addressing_mode, cl_filter_mode, cl_int *);
+    cl_sampler (*clCreateSamplerWithProperties)(cl_context, const cl_sampler_properties *, cl_int *);
+    cl_int (*clRetainSampler)(cl_sampler);
+    cl_int (*clReleaseSampler)(cl_sampler);
+    cl_int (*clGetSamplerInfo)(cl_sampler, cl_sampler_info, size_t, void *, size_t *);
+
     cl_int (*clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, void *, cl_uint, const cl_event *, cl_event *);
     cl_int (*clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_bool, size_t, size_t, const void *, cl_uint, const cl_event *, cl_event *);
     cl_int (*clEnqueueReadImage)(cl_command_queue, cl_mem, cl_bool, const size_t *, const size_t *, size_t, size_t, void *, cl_uint, const cl_event *, cl_event *);
@@ -130,13 +137,28 @@ struct mali_cl_dispatch {
     void  *(*clGetExtensionFunctionAddress)(const char *);
 };
 
-#define MCL_MAX_HANDLES 2048
+#define MCL_MAX_HANDLES      2048
+#define MCL_MAX_QUEUE_HEALS  4u
+#ifndef CL_CONTEXT_REFERENCE_COUNT
+#define CL_CONTEXT_REFERENCE_COUNT 0x1080u
+#endif
+#ifndef CL_QUEUE_REFERENCE_COUNT
+#define CL_QUEUE_REFERENCE_COUNT   0x1092u
+#endif
+#ifndef CL_QUEUE_PROPERTIES
+#define CL_QUEUE_PROPERTIES        0x1093u
+#endif
+#ifndef CL_QUEUE_ON_DEVICE
+#define CL_QUEUE_ON_DEVICE         (1ull << 2)
+#endif
 
 struct mcl_srv_slot {
     uint32_t kind;
     uint32_t gen;
     uint32_t session_id; /* 0 = global persistent (platform/device) */
     uint32_t refcount;
+    uint32_t in_flight;
+    uint32_t pending_destroy;
     void    *real_ptr;
     /* Extra backing state for MCL_HT_MEM */
     int      shm_fd;
@@ -144,7 +166,140 @@ struct mcl_srv_slot {
     void    *shm_ptr;
     size_t   shm_map_len;
     size_t   buf_size;
+    /* Extra state for MCL_HT_PROGRAM Maleoon VPE compatibility cache (#7B) */
+    uint8_t  vpe_compat_flags;
+    uint8_t  vpe_cache_key[32];
+    /* Queue / Program / Kernel context tracking & bounded -36 CSF queue heal (R4-01) */
+    uint64_t ctx_handle;
+    uint64_t dev_handle;
+    uint32_t q_ctx_slot_idx;
+    uint32_t q_ctx_gen;
+    uint64_t q_properties;
+    uint64_t q_extra_key;
+    uint64_t q_extra_val;
+    uint32_t q_with_props;
+    uint32_t q_prop_words;
+    uint64_t q_raw_props[64];
+    uint32_t q_heal_count;
+    uint32_t q_retired_count;
+    void    *q_retired_ptrs[MCL_MAX_QUEUE_HEALS];
 };
+
+static uint64_t g_ndrange_diag_seq = 0ull;
+static uint64_t g_ndrange_diag_last_ns = 0ull;
+
+static uint64_t mcl_srv_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ull;
+    }
+    return ((uint64_t)ts.tv_sec * 1000000000ull) + (uint64_t)ts.tv_nsec;
+}
+
+static cl_int mcl_invalid_handle_err(uint32_t kind)
+{
+    switch (kind) {
+    case MCL_HT_PLATFORM: return CL_INVALID_PLATFORM;
+    case MCL_HT_DEVICE:   return CL_INVALID_DEVICE;
+    case MCL_HT_CONTEXT:  return CL_INVALID_CONTEXT;
+    case MCL_HT_QUEUE:    return CL_INVALID_COMMAND_QUEUE;
+    case MCL_HT_MEM:      return CL_INVALID_MEM_OBJECT;
+    case MCL_HT_PROGRAM:  return CL_INVALID_PROGRAM;
+    case MCL_HT_KERNEL:   return CL_INVALID_KERNEL;
+    case MCL_HT_EVENT:    return CL_INVALID_EVENT;
+    case MCL_HT_SAMPLER:  return CL_INVALID_SAMPLER;
+    default:              return CL_INVALID_VALUE;
+    }
+}
+
+static uint64_t mcl_extract_qprops_mask(uint32_t with_props,
+                                        uint64_t legacy_props,
+                                        const uint64_t *raw_props,
+                                        uint32_t prop_words)
+{
+    if (!with_props) {
+        return legacy_props;
+    }
+    uint64_t mask = 0ull;
+    if (raw_props != NULL && prop_words > 0u) {
+        for (uint32_t i = 0u; i < prop_words && raw_props[i] != 0ull; i += 2u) {
+            if (i + 1u >= prop_words) break;
+            if (raw_props[i] == (uint64_t)CL_QUEUE_PROPERTIES) {
+                mask |= raw_props[i + 1u];
+            }
+        }
+    }
+    return mask;
+}
+
+static void mcl_extract_qextra_prop(uint32_t with_props,
+                                    const uint64_t *raw_props,
+                                    uint32_t prop_words,
+                                    uint64_t *out_key,
+                                    uint64_t *out_val)
+{
+    uint64_t k = 0ull, v = 0ull;
+    if (with_props && raw_props != NULL && prop_words > 0u) {
+        for (uint32_t i = 0u; i < prop_words && raw_props[i] != 0ull; i += 2u) {
+            if (i + 1u >= prop_words) break;
+            if (raw_props[i] != (uint64_t)CL_QUEUE_PROPERTIES) {
+                k = raw_props[i];
+                v = raw_props[i + 1u];
+                break;
+            }
+        }
+    }
+    if (out_key != NULL) *out_key = k;
+    if (out_val != NULL) *out_val = v;
+}
+
+static void mcl_log_ndrange_diag(uint32_t session_id,
+                                 uint64_t qh,
+                                 const void *rq,
+                                 uint64_t qprops,
+                                 uint64_t qext_k,
+                                 uint64_t qext_v,
+                                 int ctx_match,
+                                 cl_int st,
+                                 int healed)
+{
+    uint64_t seq = __atomic_add_fetch(&g_ndrange_diag_seq, 1ull, __ATOMIC_RELAXED);
+    uint64_t now = mcl_srv_now_ns();
+    uint64_t prev = __atomic_load_n(&g_ndrange_diag_last_ns, __ATOMIC_RELAXED);
+    if (seq > 16ull && (seq % 64ull) != 0ull && now >= prev && (now - prev) < 5000000000ull) {
+        return;
+    }
+    __atomic_store_n(&g_ndrange_diag_last_ns, now, __ATOMIC_RELAXED);
+    char line[320];
+    int n = snprintf(line, sizeof(line),
+                     "mali_cl_daemon: ndrange_err session_id=%u qh=0x%llx rq=%p qprops=0x%llx qext=0x%llx:0x%llx ctx_match=%d st=%d healed=%d\n",
+                     session_id,
+                     (unsigned long long)qh,
+                     rq,
+                     (unsigned long long)qprops,
+                     (unsigned long long)qext_k,
+                     (unsigned long long)qext_v,
+                     ctx_match,
+                     (int)st,
+                     healed);
+    if (n <= 0) return;
+    size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1u);
+    ssize_t w = write(STDERR_FILENO, line, len);
+    (void)w;
+    const char *dpath = getenv("DIJUN_MALI_CL_DIAG_LOG");
+    if (dpath != NULL && dpath[0] == '/' && strstr(dpath, "..") == NULL) {
+        int dfd = open(dpath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0640);
+        if (dfd >= 0) {
+            struct stat dst;
+            if (fstat(dfd, &dst) == 0 && S_ISREG(dst.st_mode)) {
+                ssize_t dw = write(dfd, line, len);
+                (void)dw;
+            }
+            close(dfd);
+        }
+    }
+}
 
 static struct mali_cl_dispatch g_cl;
 static pthread_mutex_t g_tbl_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -380,10 +535,24 @@ static struct mcl_srv_slot *mcl_lookup_slot_locked(uint64_t h, uint32_t expected
         return NULL;
     }
     struct mcl_srv_slot *s = &g_slots[idx];
-    if (s->kind == MCL_HT_NONE || s->gen != gen) {
+    if (s->kind == MCL_HT_NONE || s->gen != gen || s->pending_destroy != 0u) {
         return NULL;
     }
     if (expected_kind != 0u && s->kind != expected_kind) {
+        return NULL;
+    }
+    return s;
+}
+
+static struct mcl_srv_slot *mcl_lookup_slot_session_locked(uint64_t h,
+                                                           uint32_t expected_kind,
+                                                           uint32_t session_id)
+{
+    struct mcl_srv_slot *s = mcl_lookup_slot_locked(h, expected_kind);
+    if (s == NULL) {
+        return NULL;
+    }
+    if (s->session_id != 0u && s->session_id != session_id) {
         return NULL;
     }
     return s;
@@ -419,11 +588,21 @@ static void mcl_destroy_slot_resources(struct mcl_srv_slot *copy)
         case MCL_HT_PROGRAM:
             if (g_cl.clReleaseProgram != NULL) (void)g_cl.clReleaseProgram(copy->real_ptr);
             break;
+        case MCL_HT_SAMPLER:
+            if (g_cl.clReleaseSampler != NULL) (void)g_cl.clReleaseSampler(copy->real_ptr);
+            break;
         case MCL_HT_MEM:
             if (g_cl.clReleaseMemObject != NULL) (void)g_cl.clReleaseMemObject(copy->real_ptr);
             break;
         case MCL_HT_QUEUE:
-            if (g_cl.clReleaseCommandQueue != NULL) (void)g_cl.clReleaseCommandQueue(copy->real_ptr);
+            if (g_cl.clReleaseCommandQueue != NULL) {
+                (void)g_cl.clReleaseCommandQueue(copy->real_ptr);
+                for (uint32_t ri = 0u; ri < copy->q_retired_count && ri < MCL_MAX_QUEUE_HEALS; ri++) {
+                    if (copy->q_retired_ptrs[ri] != NULL) {
+                        (void)g_cl.clReleaseCommandQueue(copy->q_retired_ptrs[ri]);
+                    }
+                }
+            }
             break;
         case MCL_HT_CONTEXT:
             if (g_cl.clReleaseContext != NULL) (void)g_cl.clReleaseContext(copy->real_ptr);
@@ -440,11 +619,51 @@ static void mcl_destroy_slot_resources(struct mcl_srv_slot *copy)
     }
 }
 
+static void mcl_release_inflight_slot(uint32_t idx, uint32_t gen)
+{
+    while (idx > 0u && idx < MCL_MAX_HANDLES) {
+        struct mcl_srv_slot victim;
+        int do_destroy = 0;
+        pthread_mutex_lock(&g_tbl_lock);
+        struct mcl_srv_slot *s = &g_slots[idx];
+        if (s->kind != MCL_HT_NONE && s->gen == gen) {
+            if (s->in_flight > 0u) {
+                s->in_flight--;
+            }
+            if (s->in_flight == 0u && s->pending_destroy != 0u) {
+                victim = *s;
+                memset(s, 0, sizeof(*s));
+                s->shm_fd = -1;
+                do_destroy = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_tbl_lock);
+        if (!do_destroy) {
+            break;
+        }
+        mcl_destroy_slot_resources(&victim);
+        if (victim.kind == MCL_HT_QUEUE && victim.q_ctx_slot_idx > 0u) {
+            idx = victim.q_ctx_slot_idx;
+            gen = victim.q_ctx_gen;
+        } else {
+            break;
+        }
+    }
+}
+
+static void mcl_destroy_slot_and_parents(struct mcl_srv_slot *copy)
+{
+    mcl_destroy_slot_resources(copy);
+    if (copy->kind == MCL_HT_QUEUE && copy->q_ctx_slot_idx > 0u) {
+        mcl_release_inflight_slot(copy->q_ctx_slot_idx, copy->q_ctx_gen);
+    }
+}
+
 static void mcl_reap_session(uint32_t session_id)
 {
     static const uint32_t destroy_order[] = {
         MCL_HT_EVENT, MCL_HT_KERNEL, MCL_HT_PROGRAM,
-        MCL_HT_MEM, MCL_HT_QUEUE, MCL_HT_CONTEXT
+        MCL_HT_SAMPLER, MCL_HT_MEM, MCL_HT_QUEUE, MCL_HT_CONTEXT
     };
     for (size_t pass = 0; pass < sizeof(destroy_order) / sizeof(destroy_order[0]); pass++) {
         uint32_t target_kind = destroy_order[pass];
@@ -453,14 +672,19 @@ static void mcl_reap_session(uint32_t session_id)
             int found = 0;
             pthread_mutex_lock(&g_tbl_lock);
             if (g_slots[i].kind == target_kind && g_slots[i].session_id == session_id) {
-                victim = g_slots[i];
-                memset(&g_slots[i], 0, sizeof(g_slots[i]));
-                g_slots[i].shm_fd = -1;
-                found = 1;
+                if (g_slots[i].in_flight > 0u) {
+                    g_slots[i].refcount = 0u;
+                    g_slots[i].pending_destroy = 1u;
+                } else {
+                    victim = g_slots[i];
+                    memset(&g_slots[i], 0, sizeof(g_slots[i]));
+                    g_slots[i].shm_fd = -1;
+                    found = 1;
+                }
             }
             pthread_mutex_unlock(&g_tbl_lock);
             if (found) {
-                mcl_destroy_slot_resources(&victim);
+                mcl_destroy_slot_and_parents(&victim);
             }
         }
     }
@@ -569,6 +793,11 @@ static int mcl_load_mali_driver(const char *explicit_blob)
     RESOLVE_SYM(g_cl.clRetainMemObject, "clRetainMemObject", 1);
     RESOLVE_SYM(g_cl.clReleaseMemObject, "clReleaseMemObject", 1);
     RESOLVE_SYM(g_cl.clGetImageInfo, "clGetImageInfo", 0);
+    RESOLVE_SYM(g_cl.clCreateSampler, "clCreateSampler", 0);
+    RESOLVE_SYM(g_cl.clCreateSamplerWithProperties, "clCreateSamplerWithProperties", 0);
+    RESOLVE_SYM(g_cl.clRetainSampler, "clRetainSampler", 0);
+    RESOLVE_SYM(g_cl.clReleaseSampler, "clReleaseSampler", 0);
+    RESOLVE_SYM(g_cl.clGetSamplerInfo, "clGetSamplerInfo", 0);
     RESOLVE_SYM(g_cl.clEnqueueReadBuffer, "clEnqueueReadBuffer", 1);
     RESOLVE_SYM(g_cl.clEnqueueWriteBuffer, "clEnqueueWriteBuffer", 1);
     RESOLVE_SYM(g_cl.clEnqueueReadImage, "clEnqueueReadImage", 0);
@@ -1026,6 +1255,7 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         pthread_mutex_lock(&g_tbl_lock);
         struct mcl_srv_slot *s = mcl_lookup_slot_locked(req->handle, req->kind);
         void *real_obj = (s != NULL) ? s->real_ptr : NULL;
+        uint32_t slot_refcount = (s != NULL) ? s->refcount : 0u;
         void *real_sub = NULL;
         if (req->sub_handle >= MALI_CL_HANDLE_TAG_VAL) {
             struct mcl_srv_slot *ss = mcl_lookup_slot_locked(req->sub_handle, MCL_HT_DEVICE);
@@ -1033,7 +1263,127 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         pthread_mutex_unlock(&g_tbl_lock);
         if (real_obj == NULL) {
-            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            cl_int err = mcl_invalid_handle_err(req->kind);
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, err, NULL, 0u, -1);
+        }
+
+        if (hdr->opcode == MCL_OP_GET_OBJECT_INFO &&
+            ((req->kind == MCL_HT_SAMPLER && req->param_name == CL_SAMPLER_REFERENCE_COUNT) ||
+             (req->kind == MCL_HT_QUEUE && req->param_name == CL_QUEUE_REFERENCE_COUNT) ||
+             (req->kind == MCL_HT_CONTEXT && req->param_name == CL_CONTEXT_REFERENCE_COUNT))) {
+            cl_uint rc_val = slot_refcount;
+            if (req->param_value_size > 0ull && req->param_value_size < sizeof(rc_val)) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            }
+            uint32_t ret_sz = (req->param_value_size > 0ull) ? (uint32_t)sizeof(rc_val) : 0u;
+            uint8_t rbuf[sizeof(struct mcl_get_info_resp) + sizeof(rc_val)];
+            memset(rbuf, 0, sizeof(rbuf));
+            struct mcl_get_info_resp *resp = (struct mcl_get_info_resp *)rbuf;
+            resp->actual_size = sizeof(rc_val);
+            resp->returned_size = ret_sz;
+            if (ret_sz > 0u) {
+                memcpy(rbuf + sizeof(*resp), &rc_val, sizeof(rc_val));
+            }
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS,
+                                  rbuf, (uint32_t)(sizeof(*resp) + ret_sz), -1);
+        }
+
+        /* Dedicated handler for CL_PROGRAM_BINARIES (0x1166):
+         * OpenCL specifies param_value as unsigned char ** (array of pointers, one per device).
+         * Standard callers pass param_value_size == num_devs * sizeof(unsigned char *) (8B for 1 GPU),
+         * while Huawei libtextureEncoderCL passes param_value_size == bin_sz. Handle both safely
+         * before generic actual_size checks, enforce strict size ceilings, and never fall through
+         * into generic clGetProgramInfo(0x1166) with a raw payload buffer. */
+        if (hdr->opcode == MCL_OP_GET_OBJECT_INFO && req->kind == MCL_HT_PROGRAM &&
+            req->param_name == 0x1166u /* CL_PROGRAM_BINARIES */) {
+            if (req->param_value_size == 0ull) {
+                size_t ptr_arr_sz = 0u;
+                cl_int qst = g_cl.clGetProgramInfo(real_obj, 0x1166u /* CL_PROGRAM_BINARIES */,
+                                                   0u, NULL, &ptr_arr_sz);
+                if (qst != CL_SUCCESS) {
+                    return srv_send_reply(cfd, hdr->opcode, hdr->req_id, qst, NULL, 0u, -1);
+                }
+                if (ptr_arr_sz == 0u) {
+                    ptr_arr_sz = sizeof(unsigned char *);
+                }
+                if (ptr_arr_sz > (64u * sizeof(unsigned char *))) {
+                    return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                }
+                struct mcl_get_info_resp resp;
+                memset(&resp, 0, sizeof(resp));
+                resp.actual_size = ptr_arr_sz;
+                resp.returned_size = 0u;
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS,
+                                      &resp, (uint32_t)sizeof(resp), -1);
+            }
+            if (req->param_value_size < (uint64_t)sizeof(unsigned char *)) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            }
+
+            size_t sizes_bytes = 0u;
+            cl_int bst = g_cl.clGetProgramInfo(real_obj, 0x1165u /* CL_PROGRAM_BINARY_SIZES */,
+                                               0u, NULL, &sizes_bytes);
+            if (bst != CL_SUCCESS) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, bst, NULL, 0u, -1);
+            }
+            if (sizes_bytes == 0u) {
+                struct mcl_get_info_resp resp;
+                memset(&resp, 0, sizeof(resp));
+                resp.actual_size = 0u;
+                resp.returned_size = 0u;
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS,
+                                      &resp, (uint32_t)sizeof(resp), -1);
+            }
+            if ((sizes_bytes % sizeof(size_t)) != 0u) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            }
+            size_t num_devs = sizes_bytes / sizeof(size_t);
+            if (num_devs > 64u) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            }
+
+            size_t bin_sizes[64];
+            memset(bin_sizes, 0, num_devs * sizeof(size_t));
+            bst = g_cl.clGetProgramInfo(real_obj, 0x1165u /* CL_PROGRAM_BINARY_SIZES */,
+                                        num_devs * sizeof(size_t), bin_sizes, NULL);
+            if (bst != CL_SUCCESS) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, bst, NULL, 0u, -1);
+            }
+
+            size_t bin_sz = bin_sizes[0];
+            const size_t max_bin_sz = (16u * 1024u * 1024u);
+            if (bin_sz == 0u) {
+                struct mcl_get_info_resp resp;
+                memset(&resp, 0, sizeof(resp));
+                resp.actual_size = 0u;
+                resp.returned_size = 0u;
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS,
+                                      &resp, (uint32_t)sizeof(resp), -1);
+            }
+            if (bin_sz > max_bin_sz ||
+                bin_sz > (size_t)MALI_CL_MAX_PAYLOAD - sizeof(struct mcl_get_info_resp)) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            }
+
+            size_t rsz = sizeof(struct mcl_get_info_resp) + bin_sz;
+            uint8_t *rbuf = (uint8_t *)calloc(1u, rsz);
+            if (rbuf == NULL) {
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_OUT_OF_HOST_MEMORY, NULL, 0u, -1);
+            }
+            struct mcl_get_info_resp *resp = (struct mcl_get_info_resp *)rbuf;
+            resp->actual_size = bin_sz;
+            resp->returned_size = (uint32_t)bin_sz;
+
+            unsigned char *ptrs[64];
+            memset(ptrs, 0, num_devs * sizeof(ptrs[0]));
+            ptrs[0] = rbuf + sizeof(*resp);
+            bst = g_cl.clGetProgramInfo(real_obj, 0x1166u /* CL_PROGRAM_BINARIES */,
+                                        num_devs * sizeof(ptrs[0]), ptrs, NULL);
+            int rc = (bst == CL_SUCCESS)
+                ? srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS, rbuf, (uint32_t)rsz, -1)
+                : srv_send_reply(cfd, hdr->opcode, hdr->req_id, bst, NULL, 0u, -1);
+            free(rbuf);
+            return rc;
         }
 
         size_t actual = 0u;
@@ -1055,6 +1405,8 @@ static int srv_handle_request(int cfd, uint32_t session_id,
                 st = g_cl.clGetProgramInfo(real_obj, req->param_name, 0u, NULL, &actual);
             } else if (req->kind == MCL_HT_MEM && g_cl.clGetImageInfo != NULL) {
                 st = g_cl.clGetImageInfo(real_obj, req->param_name, 0u, NULL, &actual);
+            } else if (req->kind == MCL_HT_SAMPLER && g_cl.clGetSamplerInfo != NULL) {
+                st = g_cl.clGetSamplerInfo(real_obj, req->param_name, 0u, NULL, &actual);
             } else if (req->kind == MCL_HT_EVENT) {
                 if (req->sub_handle == 2ull) {
                     st = g_cl.clGetEventProfilingInfo(real_obj, req->param_name, 0u, NULL, &actual);
@@ -1083,30 +1435,6 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         void *dst = rbuf + sizeof(*resp);
 
         if (ret_sz > 0u) {
-            /* Special case CL_PROGRAM_BINARIES (0x1166): caller passes array of uchar* pointers! */
-            if (hdr->opcode == MCL_OP_GET_OBJECT_INFO && req->kind == MCL_HT_PROGRAM &&
-                req->param_name == 0x1166u) {
-                size_t bin_sz = 0u;
-                if (g_cl.clGetProgramInfo(real_obj, 0x1165u /* CL_PROGRAM_BINARY_SIZES */,
-                                          sizeof(bin_sz), &bin_sz, NULL) == CL_SUCCESS && bin_sz > 0u &&
-                    bin_sz <= (16u * 1024u * 1024u)) {
-                    free(rbuf);
-                    rsz = sizeof(struct mcl_get_info_resp) + bin_sz;
-                    rbuf = (uint8_t *)calloc(1u, rsz);
-                    if (rbuf == NULL) {
-                        return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_OUT_OF_HOST_MEMORY, NULL, 0u, -1);
-                    }
-                    resp = (struct mcl_get_info_resp *)rbuf;
-                    resp->actual_size = bin_sz;
-                    resp->returned_size = (uint32_t)bin_sz;
-                    unsigned char *bptr = rbuf + sizeof(*resp);
-                    st = g_cl.clGetProgramInfo(real_obj, 0x1166u, sizeof(bptr), &bptr, NULL);
-                    int rc = srv_send_reply(cfd, hdr->opcode, hdr->req_id, st, rbuf, (uint32_t)rsz, -1);
-                    free(rbuf);
-                    return rc;
-                }
-            }
-
             if (hdr->opcode == MCL_OP_GET_PLATFORM_INFO) {
                 st = g_cl.clGetPlatformInfo(real_obj, req->param_name, ret_sz, dst, NULL);
             } else if (hdr->opcode == MCL_OP_GET_DEVICE_INFO) {
@@ -1150,6 +1478,18 @@ static int srv_handle_request(int cfd, uint32_t session_id,
                 }
             } else if (req->kind == MCL_HT_MEM && g_cl.clGetImageInfo != NULL) {
                 st = g_cl.clGetImageInfo(real_obj, req->param_name, ret_sz, dst, NULL);
+            } else if (req->kind == MCL_HT_SAMPLER && g_cl.clGetSamplerInfo != NULL) {
+                st = g_cl.clGetSamplerInfo(real_obj, req->param_name, ret_sz, dst, NULL);
+                if (st == CL_SUCCESS && req->param_name == CL_SAMPLER_CONTEXT) {
+                    if (ret_sz != sizeof(void *)) {
+                        free(rbuf);
+                        return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                    }
+                    void *rp = *(void **)dst;
+                    pthread_mutex_lock(&g_tbl_lock);
+                    *(uint64_t *)dst = mcl_find_handle_by_real_locked(MCL_HT_CONTEXT, session_id, rp);
+                    pthread_mutex_unlock(&g_tbl_lock);
+                }
             } else if (req->kind == MCL_HT_EVENT) {
                 if (req->sub_handle == 2ull) {
                     st = g_cl.clGetEventProfilingInfo(real_obj, req->param_name, ret_sz, dst, NULL);
@@ -1174,10 +1514,11 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         struct mcl_srv_slot victim;
         int do_destroy = 0;
         pthread_mutex_lock(&g_tbl_lock);
-        struct mcl_srv_slot *s = mcl_lookup_slot_locked(req->handle, req->kind);
+        struct mcl_srv_slot *s = mcl_lookup_slot_session_locked(req->handle, req->kind, session_id);
         if (s == NULL) {
             pthread_mutex_unlock(&g_tbl_lock);
-            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+            cl_int err = mcl_invalid_handle_err(req->kind);
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, err, NULL, 0u, -1);
         }
         if (!req->is_release) {
             if (s->refcount < UINT32_MAX) {
@@ -1186,6 +1527,9 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         } else {
             if (s->refcount > 1u) {
                 s->refcount--;
+            } else if (s->in_flight > 0u) {
+                s->refcount = 0u;
+                s->pending_destroy = 1u;
             } else {
                 victim = *s;
                 memset(s, 0, sizeof(*s));
@@ -1195,7 +1539,7 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         pthread_mutex_unlock(&g_tbl_lock);
         if (do_destroy) {
-            mcl_destroy_slot_resources(&victim);
+            mcl_destroy_slot_and_parents(&victim);
         }
         return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS, NULL, 0u, -1);
     }
@@ -1265,22 +1609,36 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         const struct mcl_create_queue_req *req = (const struct mcl_create_queue_req *)body;
         pthread_mutex_lock(&g_tbl_lock);
-        struct mcl_srv_slot *cs = mcl_lookup_slot_locked(req->ctx_handle, MCL_HT_CONTEXT);
-        struct mcl_srv_slot *ds = mcl_lookup_slot_locked(req->dev_handle, MCL_HT_DEVICE);
+        struct mcl_srv_slot *cs = mcl_lookup_slot_session_locked(req->ctx_handle, MCL_HT_CONTEXT, session_id);
+        struct mcl_srv_slot *ds = mcl_lookup_slot_session_locked(req->dev_handle, MCL_HT_DEVICE, session_id);
         void *rctx = (cs != NULL) ? cs->real_ptr : NULL;
         void *rdev = (ds != NULL) ? ds->real_ptr : NULL;
+        uint32_t cs_idx = 0u;
+        uint32_t cs_gen = 0u;
+        if (cs != NULL && ds != NULL) {
+            cs->in_flight++;
+            cs_idx = (uint32_t)(cs - g_slots);
+            cs_gen = cs->gen;
+        }
         pthread_mutex_unlock(&g_tbl_lock);
-        if (rctx == NULL || rdev == NULL) {
+        if (rctx == NULL) {
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_CONTEXT, NULL, 0u, -1);
+        }
+        if (rdev == NULL) {
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_DEVICE, NULL, 0u, -1);
         }
         cl_int st = CL_INVALID_OPERATION;
         cl_command_queue rq = NULL;
+        cl_queue_properties qprops[64];
+        memset(qprops, 0, sizeof(qprops));
+        uint32_t saved_pwords = 0u;
+        uint32_t used_with_props = 0u;
         if (req->with_props && g_cl.clCreateCommandQueueWithProperties != NULL) {
-            cl_queue_properties qprops[64];
             const cl_queue_properties *qp = NULL;
             if (req->prop_words > 0u) {
                 if (req->prop_words > 64u ||
                     (size_t)req->prop_words > ((size_t)(len - sizeof(*req)) / sizeof(uint64_t))) {
+                    mcl_release_inflight_slot(cs_idx, cs_gen);
                     return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
                 }
                 memcpy(qprops, body + sizeof(*req), (size_t)req->prop_words * sizeof(uint64_t));
@@ -1298,22 +1656,48 @@ static int srv_handle_request(int cfd, uint32_t session_id,
                     pi += 2u;
                 }
                 if (!term_ok) {
+                    mcl_release_inflight_slot(cs_idx, cs_gen);
                     return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
                 }
+                saved_pwords = req->prop_words;
                 qp = qprops;
             }
+            used_with_props = 1u;
             rq = g_cl.clCreateCommandQueueWithProperties(rctx, rdev, qp, &st);
         } else {
             rq = g_cl.clCreateCommandQueue(rctx, rdev, req->properties, &st);
         }
         if (rq == NULL || st != CL_SUCCESS) {
+            mcl_release_inflight_slot(cs_idx, cs_gen);
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, st != CL_SUCCESS ? st : CL_OUT_OF_RESOURCES, NULL, 0u, -1);
         }
+        uint64_t qprops_mask = mcl_extract_qprops_mask(used_with_props, req->properties, qprops, saved_pwords);
+        uint64_t qext_k = 0ull, qext_v = 0ull;
+        mcl_extract_qextra_prop(used_with_props, qprops, saved_pwords, &qext_k, &qext_v);
         pthread_mutex_lock(&g_tbl_lock);
         uint64_t qh = mcl_alloc_session_handle_locked(MCL_HT_QUEUE, session_id, rq);
+        if (qh != 0ull) {
+            struct mcl_srv_slot *nqs = mcl_lookup_slot_locked(qh, MCL_HT_QUEUE);
+            if (nqs != NULL) {
+                nqs->ctx_handle = req->ctx_handle;
+                nqs->dev_handle = req->dev_handle;
+                /* Transfer cs in_flight pin to queue slot so rctx stays valid even after clReleaseContext */
+                nqs->q_ctx_slot_idx = cs_idx;
+                nqs->q_ctx_gen = cs_gen;
+                nqs->q_properties = qprops_mask;
+                nqs->q_extra_key = qext_k;
+                nqs->q_extra_val = qext_v;
+                nqs->q_with_props = used_with_props;
+                nqs->q_prop_words = saved_pwords;
+                if (saved_pwords > 0u) {
+                    memcpy(nqs->q_raw_props, qprops, (size_t)saved_pwords * sizeof(uint64_t));
+                }
+            }
+        }
         pthread_mutex_unlock(&g_tbl_lock);
         if (qh == 0ull) {
             g_cl.clReleaseCommandQueue(rq);
+            mcl_release_inflight_slot(cs_idx, cs_gen);
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_OUT_OF_HOST_MEMORY, NULL, 0u, -1);
         }
         struct mcl_handle_resp resp = { .handle = qh, .extra = 0ull };
@@ -1326,13 +1710,20 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         const struct mcl_retain_release_req *req = (const struct mcl_retain_release_req *)body;
         pthread_mutex_lock(&g_tbl_lock);
-        struct mcl_srv_slot *qs = mcl_lookup_slot_locked(req->handle, MCL_HT_QUEUE);
+        struct mcl_srv_slot *qs = mcl_lookup_slot_session_locked(req->handle, MCL_HT_QUEUE, session_id);
         void *rq = (qs != NULL) ? qs->real_ptr : NULL;
+        uint32_t qs_idx = 0u, qs_gen = 0u;
+        if (qs != NULL) {
+            qs->in_flight++;
+            qs_idx = (uint32_t)(qs - g_slots);
+            qs_gen = qs->gen;
+        }
         pthread_mutex_unlock(&g_tbl_lock);
         if (rq == NULL) {
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_COMMAND_QUEUE, NULL, 0u, -1);
         }
         cl_int st = req->is_release ? g_cl.clFinish(rq) : g_cl.clFlush(rq);
+        mcl_release_inflight_slot(qs_idx, qs_gen);
         return srv_send_reply(cfd, hdr->opcode, hdr->req_id, st, NULL, 0u, -1);
     }
 
@@ -1899,6 +2290,12 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         pthread_mutex_lock(&g_tbl_lock);
         uint64_t ph = mcl_alloc_session_handle_locked(MCL_HT_PROGRAM, session_id, rp);
+        if (ph != 0ull) {
+            struct mcl_srv_slot *nps = mcl_lookup_slot_locked(ph, MCL_HT_PROGRAM);
+            if (nps != NULL) {
+                nps->ctx_handle = req->ctx_handle;
+            }
+        }
         pthread_mutex_unlock(&g_tbl_lock);
         if (ph == 0ull) {
             g_cl.clReleaseProgram(rp);
@@ -1930,12 +2327,88 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         cl_int bstat = CL_SUCCESS;
         cl_int st = CL_INVALID_OPERATION;
         cl_device_id dlist[1] = { rdev };
+        uint8_t vpe_flags = 0u;
+        uint8_t vpe_key[32];
+        memset(vpe_key, 0, sizeof(vpe_key));
+
+        /* 1. Native Mali binary always passes through first with zero overhead */
         cl_program rp = g_cl.clCreateProgramWithBinary(rctx, 1u, dlist, &blen, &bptr, &bstat, &st);
+
+        /* 2. #7B: If Mali rejects a verified Maleoon CLCC container (-42), try
+         *    cached Mali native binary first (auto-evict on corruption), then
+         *    independent OpenCL C source compilation via clCreateProgramWithSource. */
+        if ((rp == NULL || st != CL_SUCCESS) &&
+            (st == CL_INVALID_BINARY || bstat == CL_INVALID_BINARY)) {
+            if (rp != NULL) {
+                g_cl.clReleaseProgram(rp);
+                rp = NULL;
+            }
+            enum mcl_vpe_family fam = mcl_vpe_classify_maleoon_binary(bptr, blen);
+            if (fam != MCL_VPE_FAM_NONE) {
+                mcl_vpe_compute_cache_key(bptr, blen, fam, vpe_key);
+                uint8_t *cached_buf = NULL;
+                size_t cached_len = 0u;
+                if (mcl_vpe_cache_lookup(vpe_key, &cached_buf, &cached_len) == 0 &&
+                    cached_buf != NULL && cached_len >= MCL_VPE_MIN_CACHED_BIN) {
+                    const unsigned char *cptr = cached_buf;
+                    size_t clen = cached_len;
+                    cl_int cbstat = CL_SUCCESS;
+                    cl_int cst = CL_INVALID_OPERATION;
+                    cl_program crp = g_cl.clCreateProgramWithBinary(rctx, 1u, dlist, &clen,
+                                                                    &cptr, &cbstat, &cst);
+                    free(cached_buf);
+                    if (crp != NULL && cst == CL_SUCCESS && cbstat == CL_SUCCESS) {
+                        rp = crp;
+                        st = CL_SUCCESS;
+                        bstat = CL_SUCCESS;
+                        vpe_flags = MCL_VPE_SLOT_TRANSLATED;
+                    } else {
+                        if (crp != NULL) g_cl.clReleaseProgram(crp);
+                        /* Corrupted or driver-mismatched cached binary: evict & recompile */
+                        mcl_vpe_cache_evict(vpe_key);
+                    }
+                } else {
+                    free(cached_buf);
+                }
+
+                if (rp == NULL || st != CL_SUCCESS) {
+                    size_t src_len = 0u;
+                    const char *src_ptr = mcl_vpe_source_for_family(fam, &src_len);
+                    if (src_ptr != NULL && src_len > 0u &&
+                        g_cl.clCreateProgramWithSource != NULL) {
+                        cl_int sst = CL_INVALID_OPERATION;
+                        cl_program srp = g_cl.clCreateProgramWithSource(rctx, 1u, &src_ptr,
+                                                                        &src_len, &sst);
+                        if (srp != NULL && sst == CL_SUCCESS) {
+                            rp = srp;
+                            st = CL_SUCCESS;
+                            bstat = CL_SUCCESS;
+                            vpe_flags = MCL_VPE_SLOT_TRANSLATED | MCL_VPE_SLOT_NEEDS_SAVE;
+                        } else {
+                            if (srp != NULL) g_cl.clReleaseProgram(srp);
+                            st = (sst != CL_SUCCESS) ? sst : CL_INVALID_BINARY;
+                            bstat = st;
+                        }
+                    }
+                }
+            }
+        }
+
         if (rp == NULL || st != CL_SUCCESS) {
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, st != CL_SUCCESS ? st : CL_INVALID_BINARY, NULL, 0u, -1);
         }
         pthread_mutex_lock(&g_tbl_lock);
         uint64_t ph = mcl_alloc_session_handle_locked(MCL_HT_PROGRAM, session_id, rp);
+        if (ph != 0ull) {
+            struct mcl_srv_slot *nps = mcl_lookup_slot_locked(ph, MCL_HT_PROGRAM);
+            if (nps != NULL) {
+                nps->ctx_handle = req->ctx_handle;
+                if (vpe_flags != 0u) {
+                    nps->vpe_compat_flags = vpe_flags;
+                    memcpy(nps->vpe_cache_key, vpe_key, sizeof(vpe_key));
+                }
+            }
+        }
         pthread_mutex_unlock(&g_tbl_lock);
         if (ph == 0ull) {
             g_cl.clReleaseProgram(rp);
@@ -1961,6 +2434,13 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         pthread_mutex_lock(&g_tbl_lock);
         struct mcl_srv_slot *ps = mcl_lookup_slot_locked(req->prog_handle, MCL_HT_PROGRAM);
         void *rprog = (ps != NULL) ? ps->real_ptr : NULL;
+        uint8_t vpe_flags = (ps != NULL) ? ps->vpe_compat_flags : 0u;
+        uint8_t vpe_key[32];
+        if (ps != NULL) {
+            memcpy(vpe_key, ps->vpe_cache_key, sizeof(vpe_key));
+        } else {
+            memset(vpe_key, 0, sizeof(vpe_key));
+        }
         for (uint32_t i = 0; i < req->num_devices && rprog != NULL; i++) {
             struct mcl_srv_slot *ds = mcl_lookup_slot_locked(dh[i], MCL_HT_DEVICE);
             if (ds == NULL) {
@@ -1980,6 +2460,53 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         cl_int st = g_cl.clBuildProgram(rprog, req->num_devices,
                                         req->num_devices > 0u ? rdevs : NULL,
                                         opts[0] ? opts : NULL, NULL, NULL);
+        if (st == CL_INVALID_BUILD_OPTIONS && (vpe_flags & MCL_VPE_SLOT_TRANSLATED) != 0u &&
+            opts[0] != '\0') {
+            char clean_opts[512];
+            mcl_vpe_sanitize_build_options(opts, clean_opts, sizeof(clean_opts));
+            st = g_cl.clBuildProgram(rprog, req->num_devices,
+                                     req->num_devices > 0u ? rdevs : NULL,
+                                     clean_opts[0] ? clean_opts : NULL, NULL, NULL);
+            if (st == CL_INVALID_BUILD_OPTIONS && clean_opts[0] != '\0') {
+                st = g_cl.clBuildProgram(rprog, req->num_devices,
+                                         req->num_devices > 0u ? rdevs : NULL,
+                                         NULL, NULL, NULL);
+            }
+        }
+        /* Persist newly compiled native Mali binary into two-level cache (outside table lock) */
+        if (st == CL_SUCCESS && (vpe_flags & MCL_VPE_SLOT_NEEDS_SAVE) != 0u &&
+            g_cl.clGetProgramInfo != NULL) {
+            size_t bsz_arr[64];
+            memset(bsz_arr, 0, sizeof(bsz_arr));
+            size_t ret_sz = 0u;
+            if (g_cl.clGetProgramInfo(rprog, CL_PROGRAM_BINARY_SIZES,
+                                      sizeof(bsz_arr), bsz_arr, &ret_sz) == CL_SUCCESS &&
+                ret_sz >= sizeof(size_t) && (ret_sz % sizeof(size_t)) == 0u) {
+                size_t ndevs = ret_sz / sizeof(size_t);
+                size_t bsz = bsz_arr[0];
+                if (ndevs >= 1u && ndevs <= 64u &&
+                    bsz >= MCL_VPE_MIN_CACHED_BIN && bsz <= MCL_VPE_MAX_CACHED_BIN) {
+                    uint8_t *mbuf = (uint8_t *)malloc(bsz);
+                    if (mbuf != NULL) {
+                        unsigned char *bptrs[64];
+                        memset(bptrs, 0, sizeof(bptrs));
+                        bptrs[0] = mbuf;
+                        if (g_cl.clGetProgramInfo(rprog, CL_PROGRAM_BINARIES,
+                                                  ndevs * sizeof(unsigned char *),
+                                                  bptrs, NULL) == CL_SUCCESS) {
+                            mcl_vpe_cache_save(vpe_key, mbuf, bsz);
+                            pthread_mutex_lock(&g_tbl_lock);
+                            struct mcl_srv_slot *ps2 = mcl_lookup_slot_locked(req->prog_handle, MCL_HT_PROGRAM);
+                            if (ps2 != NULL && ps2->real_ptr == rprog) {
+                                ps2->vpe_compat_flags &= (uint8_t)(~MCL_VPE_SLOT_NEEDS_SAVE);
+                            }
+                            pthread_mutex_unlock(&g_tbl_lock);
+                        }
+                        free(mbuf);
+                    }
+                }
+            }
+        }
         return srv_send_reply(cfd, hdr->opcode, hdr->req_id, st, NULL, 0u, -1);
     }
 
@@ -1998,6 +2525,7 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         pthread_mutex_lock(&g_tbl_lock);
         struct mcl_srv_slot *ps = mcl_lookup_slot_locked(req->prog_handle, MCL_HT_PROGRAM);
         void *rprog = (ps != NULL) ? ps->real_ptr : NULL;
+        uint64_t prog_ctx_h = (ps != NULL) ? ps->ctx_handle : 0ull;
         pthread_mutex_unlock(&g_tbl_lock);
         if (rprog == NULL) {
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_PROGRAM, NULL, 0u, -1);
@@ -2009,6 +2537,12 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         pthread_mutex_lock(&g_tbl_lock);
         uint64_t kh = mcl_alloc_session_handle_locked(MCL_HT_KERNEL, session_id, rk);
+        if (kh != 0ull) {
+            struct mcl_srv_slot *nks = mcl_lookup_slot_locked(kh, MCL_HT_KERNEL);
+            if (nks != NULL) {
+                nks->ctx_handle = prog_ctx_h;
+            }
+        }
         pthread_mutex_unlock(&g_tbl_lock);
         if (kh == 0ull) {
             g_cl.clReleaseKernel(rk);
@@ -2023,11 +2557,15 @@ static int srv_handle_request(int cfd, uint32_t session_id,
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
         }
         const struct mcl_set_kernel_arg_req *req = (const struct mcl_set_kernel_arg_req *)body;
+        if (req->arg_kind > MCL_ARG_KIND_SAMPLER) {
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_ARG_VALUE, NULL, 0u, -1);
+        }
         pthread_mutex_lock(&g_tbl_lock);
         struct mcl_srv_slot *ks = mcl_lookup_slot_locked(req->kernel_handle, MCL_HT_KERNEL);
         void *rk = (ks != NULL) ? ks->real_ptr : NULL;
         void *rmem = NULL;
-        if (req->arg_kind == 1u) {
+        void *rsampler = NULL;
+        if (req->arg_kind == MCL_ARG_KIND_MEM) {
             if (len < sizeof(*req) + sizeof(uint64_t)) {
                 pthread_mutex_unlock(&g_tbl_lock);
                 return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_ARG_VALUE, NULL, 0u, -1);
@@ -2040,6 +2578,19 @@ static int srv_handle_request(int cfd, uint32_t session_id,
                 pthread_mutex_unlock(&g_tbl_lock);
                 return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_MEM_OBJECT, NULL, 0u, -1);
             }
+        } else if (req->arg_kind == MCL_ARG_KIND_SAMPLER) {
+            if (len < sizeof(*req) + sizeof(uint64_t)) {
+                pthread_mutex_unlock(&g_tbl_lock);
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_ARG_VALUE, NULL, 0u, -1);
+            }
+            uint64_t sh = 0ull;
+            memcpy(&sh, body + sizeof(*req), sizeof(uint64_t));
+            struct mcl_srv_slot *ss = mcl_lookup_slot_locked(sh, MCL_HT_SAMPLER);
+            rsampler = (ss != NULL) ? ss->real_ptr : NULL;
+            if (rsampler == NULL) {
+                pthread_mutex_unlock(&g_tbl_lock);
+                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_SAMPLER, NULL, 0u, -1);
+            }
         }
         pthread_mutex_unlock(&g_tbl_lock);
         if (rk == NULL) {
@@ -2047,10 +2598,12 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
 
         cl_int st = CL_INVALID_OPERATION;
-        if (req->arg_kind == 2u) {
+        if (req->arg_kind == MCL_ARG_KIND_LOCAL) {
             st = g_cl.clSetKernelArg(rk, req->arg_index, (size_t)req->arg_size, NULL);
-        } else if (req->arg_kind == 1u) {
+        } else if (req->arg_kind == MCL_ARG_KIND_MEM) {
             st = g_cl.clSetKernelArg(rk, req->arg_index, sizeof(cl_mem), &rmem);
+        } else if (req->arg_kind == MCL_ARG_KIND_SAMPLER) {
+            st = g_cl.clSetKernelArg(rk, req->arg_index, sizeof(cl_sampler), &rsampler);
         } else {
             if (req->arg_size > (uint64_t)(len - sizeof(*req))) {
                 return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_ARG_SIZE, NULL, 0u, -1);
@@ -2058,6 +2611,111 @@ static int srv_handle_request(int cfd, uint32_t session_id,
             st = g_cl.clSetKernelArg(rk, req->arg_index, (size_t)req->arg_size, body + sizeof(*req));
         }
         return srv_send_reply(cfd, hdr->opcode, hdr->req_id, st, NULL, 0u, -1);
+    }
+
+    case MCL_OP_CREATE_SAMPLER: {
+        if (len < sizeof(struct mcl_create_sampler_req)) {
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+        }
+        const struct mcl_create_sampler_req *req = (const struct mcl_create_sampler_req *)body;
+        pthread_mutex_lock(&g_tbl_lock);
+        struct mcl_srv_slot *cs = mcl_lookup_slot_locked(req->ctx_handle, MCL_HT_CONTEXT);
+        void *rctx = (cs != NULL) ? cs->real_ptr : NULL;
+        pthread_mutex_unlock(&g_tbl_lock);
+        if (rctx == NULL) {
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_CONTEXT, NULL, 0u, -1);
+        }
+
+        cl_int st = CL_INVALID_OPERATION;
+        cl_sampler rs = NULL;
+        if (req->with_props != 0u) {
+            cl_sampler_properties sprops[64];
+            const cl_sampler_properties *sp = NULL;
+            if (req->prop_words > 0u) {
+                if (req->prop_words > 64u ||
+                    (size_t)req->prop_words > ((size_t)(len - sizeof(*req)) / sizeof(uint64_t))) {
+                    return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                }
+                memcpy(sprops, body + sizeof(*req), (size_t)req->prop_words * sizeof(uint64_t));
+                size_t pi = 0u;
+                int term_ok = 0;
+                while (pi < (size_t)req->prop_words) {
+                    if (sprops[pi] == 0ull) {
+                        term_ok = 1;
+                        break;
+                    }
+                    if (pi + 1u >= (size_t)req->prop_words) {
+                        break;
+                    }
+                    pi += 2u;
+                }
+                if (!term_ok) {
+                    return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_PROPERTY, NULL, 0u, -1);
+                }
+                sp = sprops;
+            }
+            if (g_cl.clCreateSamplerWithProperties != NULL) {
+                rs = g_cl.clCreateSamplerWithProperties(rctx, sp, &st);
+            } else if (g_cl.clCreateSampler != NULL) {
+                cl_bool norm = 1u;
+                cl_addressing_mode addr = CL_ADDRESS_CLAMP;
+                cl_filter_mode filt = CL_FILTER_NEAREST;
+                int seen_norm = 0, seen_addr = 0, seen_filt = 0;
+                if (sp != NULL) {
+                    for (size_t i = 0u; sp[i] != 0ull; i += 2u) {
+                        uint64_t k = sp[i];
+                        uint64_t v = sp[i + 1u];
+                        if ((v >> 32) != 0ull) {
+                            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                        }
+                        if (k == CL_SAMPLER_NORMALIZED_COORDS) {
+                            if (seen_norm) return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                            seen_norm = 1;
+                            norm = (cl_bool)v;
+                        } else if (k == CL_SAMPLER_ADDRESSING_MODE) {
+                            if (seen_addr) return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                            seen_addr = 1;
+                            addr = (cl_addressing_mode)v;
+                        } else if (k == CL_SAMPLER_FILTER_MODE) {
+                            if (seen_filt) return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                            seen_filt = 1;
+                            filt = (cl_filter_mode)v;
+                        } else {
+                            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_VALUE, NULL, 0u, -1);
+                        }
+                    }
+                }
+                rs = g_cl.clCreateSampler(rctx, norm, addr, filt, &st);
+            }
+        } else {
+            if (g_cl.clCreateSampler != NULL) {
+                rs = g_cl.clCreateSampler(rctx, req->normalized_coords,
+                                          req->addressing_mode, req->filter_mode, &st);
+            } else if (g_cl.clCreateSamplerWithProperties != NULL) {
+                const cl_sampler_properties sprops[7] = {
+                    CL_SAMPLER_NORMALIZED_COORDS, (cl_sampler_properties)req->normalized_coords,
+                    CL_SAMPLER_ADDRESSING_MODE,   (cl_sampler_properties)req->addressing_mode,
+                    CL_SAMPLER_FILTER_MODE,       (cl_sampler_properties)req->filter_mode,
+                    0ull
+                };
+                rs = g_cl.clCreateSamplerWithProperties(rctx, sprops, &st);
+            }
+        }
+        if (rs == NULL || st != CL_SUCCESS) {
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id,
+                                  st != CL_SUCCESS ? st : CL_INVALID_OPERATION, NULL, 0u, -1);
+        }
+        pthread_mutex_lock(&g_tbl_lock);
+        uint64_t sh = mcl_alloc_session_handle_locked(MCL_HT_SAMPLER, session_id, rs);
+        pthread_mutex_unlock(&g_tbl_lock);
+        if (sh == 0ull) {
+            if (g_cl.clReleaseSampler != NULL) {
+                (void)g_cl.clReleaseSampler(rs);
+            }
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_OUT_OF_HOST_MEMORY, NULL, 0u, -1);
+        }
+        struct mcl_handle_resp resp = { .handle = sh, .extra = 0ull };
+        return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_SUCCESS, &resp, sizeof(resp), -1);
     }
 
     case MCL_OP_ENQUEUE_NDRANGE_KERNEL: {
@@ -2071,23 +2729,72 @@ static int srv_handle_request(int cfd, uint32_t session_id,
         }
         const uint64_t *ev_h = (const uint64_t *)(body + sizeof(*req));
         cl_event wait_evs[64];
+        uint32_t ev_idxs[64], ev_gens[64];
+        uint32_t ev_pinned = 0u;
 
         pthread_mutex_lock(&g_tbl_lock);
-        struct mcl_srv_slot *qs = mcl_lookup_slot_locked(req->queue_handle, MCL_HT_QUEUE);
-        struct mcl_srv_slot *ks = mcl_lookup_slot_locked(req->kernel_handle, MCL_HT_KERNEL);
+        struct mcl_srv_slot *qs = mcl_lookup_slot_session_locked(req->queue_handle, MCL_HT_QUEUE, session_id);
+        struct mcl_srv_slot *ks = mcl_lookup_slot_session_locked(req->kernel_handle, MCL_HT_KERNEL, session_id);
         void *rq = (qs != NULL) ? qs->real_ptr : NULL;
         void *rk = (ks != NULL) ? ks->real_ptr : NULL;
+        uint64_t q_ctx_h = (qs != NULL) ? qs->ctx_handle : 0ull;
+        uint64_t k_ctx_h = (ks != NULL) ? ks->ctx_handle : 0ull;
+        uint64_t q_dev_h = (qs != NULL) ? qs->dev_handle : 0ull;
+        uint32_t q_ctx_slot_idx = (qs != NULL) ? qs->q_ctx_slot_idx : 0u;
+        uint32_t q_ctx_gen = (qs != NULL) ? qs->q_ctx_gen : 0u;
+        uint64_t q_props = (qs != NULL) ? qs->q_properties : 0ull;
+        uint64_t q_ext_k = (qs != NULL) ? qs->q_extra_key : 0ull;
+        uint64_t q_ext_v = (qs != NULL) ? qs->q_extra_val : 0ull;
+        uint32_t q_with_props = (qs != NULL) ? qs->q_with_props : 0u;
+        uint32_t q_prop_words = (qs != NULL) ? qs->q_prop_words : 0u;
+        uint32_t q_heal_cnt = (qs != NULL) ? qs->q_heal_count : MCL_MAX_QUEUE_HEALS;
+        uint32_t qs_idx = 0u, qs_gen = 0u, ks_idx = 0u, ks_gen = 0u;
+        uint64_t q_raw_props[64];
+        memset(q_raw_props, 0, sizeof(q_raw_props));
+        if (qs != NULL && q_prop_words > 0u && q_prop_words <= 64u) {
+            memcpy(q_raw_props, qs->q_raw_props, (size_t)q_prop_words * sizeof(uint64_t));
+        }
+        int ev_ok = 1;
         for (uint32_t i = 0; i < req->num_wait_events && rq != NULL && rk != NULL; i++) {
-            struct mcl_srv_slot *es = mcl_lookup_slot_locked(ev_h[i], MCL_HT_EVENT);
+            struct mcl_srv_slot *es = mcl_lookup_slot_session_locked(ev_h[i], MCL_HT_EVENT, session_id);
             if (es == NULL) {
-                pthread_mutex_unlock(&g_tbl_lock);
-                return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_EVENT, NULL, 0u, -1);
+                ev_ok = 0;
+                break;
             }
             wait_evs[i] = es->real_ptr;
+            ev_idxs[i] = (uint32_t)(es - g_slots);
+            ev_gens[i] = es->gen;
+        }
+        int ctx_match = (q_ctx_h != 0ull && k_ctx_h != 0ull) ? ((q_ctx_h == k_ctx_h) ? 1 : 0) : -1;
+        if (rq != NULL && rk != NULL && ev_ok && ctx_match != 0) {
+            qs->in_flight++;
+            qs_idx = (uint32_t)(qs - g_slots);
+            qs_gen = qs->gen;
+            ks->in_flight++;
+            ks_idx = (uint32_t)(ks - g_slots);
+            ks_gen = ks->gen;
+            for (uint32_t i = 0; i < req->num_wait_events; i++) {
+                g_slots[ev_idxs[i]].in_flight++;
+            }
+            ev_pinned = req->num_wait_events;
         }
         pthread_mutex_unlock(&g_tbl_lock);
-        if (rq == NULL || rk == NULL) {
+
+        if (rq == NULL) {
+            mcl_log_ndrange_diag(session_id, req->queue_handle, NULL, 0ull, 0ull, 0ull, -1, CL_INVALID_COMMAND_QUEUE, 0);
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_COMMAND_QUEUE, NULL, 0u, -1);
+        }
+        if (rk == NULL) {
+            mcl_log_ndrange_diag(session_id, req->queue_handle, rq, q_props, q_ext_k, q_ext_v, -1, CL_INVALID_KERNEL, 0);
             return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_KERNEL, NULL, 0u, -1);
+        }
+        if (!ev_ok) {
+            mcl_log_ndrange_diag(session_id, req->queue_handle, rq, q_props, q_ext_k, q_ext_v, ctx_match, CL_INVALID_EVENT, 0);
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_EVENT, NULL, 0u, -1);
+        }
+        if (ctx_match == 0) {
+            mcl_log_ndrange_diag(session_id, req->queue_handle, rq, q_props, q_ext_k, q_ext_v, 0, CL_INVALID_CONTEXT, 0);
+            return srv_send_reply(cfd, hdr->opcode, hdr->req_id, CL_INVALID_CONTEXT, NULL, 0u, -1);
         }
 
         size_t gwo[3] = { (size_t)req->global_work_offset[0], (size_t)req->global_work_offset[1], (size_t)req->global_work_offset[2] };
@@ -2101,6 +2808,80 @@ static int srv_handle_request(int cfd, uint32_t session_id,
                                                 req->num_wait_events,
                                                 req->num_wait_events ? wait_evs : NULL,
                                                 req->want_event ? &rev : NULL);
+        int healed = 0;
+        /* Bounded 1-shot CSF fatal-error queue recovery when Mali poisons a host queue (-36).
+         * Because qs holds an in_flight pin on its parent context slot (q_ctx_slot_idx), rctx
+         * remains live even if the caller already called clReleaseContext(ctx). */
+        if (st == CL_INVALID_COMMAND_QUEUE && ctx_match != 0 &&
+            (q_props & CL_QUEUE_ON_DEVICE) == 0ull &&
+            q_heal_cnt < MCL_MAX_QUEUE_HEALS && q_ctx_h != 0ull && q_dev_h != 0ull) {
+            pthread_mutex_lock(&g_tbl_lock);
+            void *rctx = NULL;
+            if (q_ctx_slot_idx > 0u && q_ctx_slot_idx < MCL_MAX_HANDLES &&
+                g_slots[q_ctx_slot_idx].kind == MCL_HT_CONTEXT &&
+                g_slots[q_ctx_slot_idx].gen == q_ctx_gen) {
+                rctx = g_slots[q_ctx_slot_idx].real_ptr;
+            } else {
+                struct mcl_srv_slot *cs = mcl_lookup_slot_session_locked(q_ctx_h, MCL_HT_CONTEXT, session_id);
+                rctx = (cs != NULL) ? cs->real_ptr : NULL;
+            }
+            struct mcl_srv_slot *ds = mcl_lookup_slot_locked(q_dev_h, MCL_HT_DEVICE);
+            void *rdev = (ds != NULL) ? ds->real_ptr : NULL;
+            pthread_mutex_unlock(&g_tbl_lock);
+            if (rctx != NULL && rdev != NULL) {
+                cl_int cst = CL_INVALID_OPERATION;
+                cl_command_queue new_rq = NULL;
+                if (q_with_props && g_cl.clCreateCommandQueueWithProperties != NULL) {
+                    const cl_queue_properties *qp = (q_prop_words > 0u) ? q_raw_props : NULL;
+                    new_rq = g_cl.clCreateCommandQueueWithProperties(rctx, rdev, qp, &cst);
+                } else if (g_cl.clCreateCommandQueue != NULL) {
+                    new_rq = g_cl.clCreateCommandQueue(rctx, rdev, q_props, &cst);
+                }
+                if (new_rq != NULL && cst == CL_SUCCESS) {
+                    cl_command_queue retry_rq = NULL;
+                    cl_command_queue discard_rq = new_rq;
+                    pthread_mutex_lock(&g_tbl_lock);
+                    struct mcl_srv_slot *qs2 = mcl_lookup_slot_session_locked(req->queue_handle, MCL_HT_QUEUE, session_id);
+                    if (qs2 != NULL && qs2->real_ptr == rq &&
+                        qs2->q_heal_count < MCL_MAX_QUEUE_HEALS &&
+                        qs2->q_retired_count < MCL_MAX_QUEUE_HEALS) {
+                        qs2->q_retired_ptrs[qs2->q_retired_count++] = rq;
+                        qs2->real_ptr = new_rq;
+                        qs2->q_heal_count++;
+                        retry_rq = new_rq;
+                        discard_rq = NULL;
+                    } else if (qs2 != NULL && qs2->real_ptr != rq && qs2->real_ptr != NULL) {
+                        /* Another worker already recreated the queue concurrently */
+                        retry_rq = qs2->real_ptr;
+                    }
+                    pthread_mutex_unlock(&g_tbl_lock);
+                    if (discard_rq != NULL && g_cl.clReleaseCommandQueue != NULL) {
+                        (void)g_cl.clReleaseCommandQueue(discard_rq);
+                    }
+                    if (retry_rq != NULL) {
+                        rev = NULL;
+                        st = g_cl.clEnqueueNDRangeKernel(retry_rq, rk, req->work_dim,
+                                                         req->has_global_offset ? gwo : NULL,
+                                                         gws,
+                                                         req->has_local_size ? lws : NULL,
+                                                         req->num_wait_events,
+                                                         req->num_wait_events ? wait_evs : NULL,
+                                                         req->want_event ? &rev : NULL);
+                        healed = 1;
+                        mcl_log_ndrange_diag(session_id, req->queue_handle, retry_rq, q_props, q_ext_k, q_ext_v, ctx_match, st, healed);
+                    }
+                }
+            }
+        }
+        if (st != CL_SUCCESS && !healed) {
+            mcl_log_ndrange_diag(session_id, req->queue_handle, rq, q_props, q_ext_k, q_ext_v, ctx_match, st, 0);
+        }
+        for (uint32_t i = 0; i < ev_pinned; i++) {
+            mcl_release_inflight_slot(ev_idxs[i], ev_gens[i]);
+        }
+        mcl_release_inflight_slot(ks_idx, ks_gen);
+        mcl_release_inflight_slot(qs_idx, qs_gen);
+
         struct mcl_handle_resp resp = { .handle = 0ull, .extra = 0ull };
         if (st == CL_SUCCESS && req->want_event && rev != NULL) {
             pthread_mutex_lock(&g_tbl_lock);
@@ -2205,6 +2986,7 @@ static void *mcl_session_worker(void *arg)
     return NULL;
 }
 
+#ifndef DIJUN_MALI_CL_DAEMON_EMBED
 int main(int argc, char **argv)
 {
     const char *sock_path = NULL;
@@ -2513,6 +3295,7 @@ int main(int argc, char **argv)
     (void)sigaction(SIGINT, &sa_dfl, NULL);
     (void)sigaction(SIGTERM, &sa_dfl, NULL);
     if (__atomic_load_n(&g_active_workers, __ATOMIC_ACQUIRE) == 0) {
+        mcl_vpe_cache_reset_mem();
         mcl_unload_driver();
         mcl_wake_close();
     } else {
@@ -2521,3 +3304,4 @@ int main(int argc, char **argv)
     }
     return 0;
 }
+#endif /* DIJUN_MALI_CL_DAEMON_EMBED */

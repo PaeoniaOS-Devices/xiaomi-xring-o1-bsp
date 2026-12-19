@@ -479,7 +479,8 @@ static size_t build_full_hevc_sps_nal(uint8_t *nal, size_t cap,
     uint32_t prof = (bit_depth == 10u) ? 2u : 1u; /* Main10=2, Main=1 */
     uint32_t aligned_w = (width + 7u) & ~7u;
     uint32_t aligned_h = (height + 7u) & ~7u;
-    uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, fps);
+    uint32_t max_dim = (width >= height) ? width : height;
+    uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, max_dim, fps);
     uint32_t hevc_lvl = select_hevc_level_idc(width, height, fps, eff_br);
     bw_put_bits(&bw, 0u, 4); /* vps_id */
     bw_put_bits(&bw, 0u, 3); /* max_sub_layers_minus1 */
@@ -542,7 +543,8 @@ static size_t build_full_avc_sps_nal(uint8_t *nal, size_t cap,
     uint32_t prof = (bit_depth == 10u) ? 110u : 100u; /* High10=110, High=100 */
     uint32_t mb_w = (width + 15u) / 16u;
     uint32_t mb_h = (height + 15u) / 16u;
-    uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, fps);
+    uint32_t max_dim = (width >= height) ? width : height;
+    uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, max_dim, fps);
     uint32_t avc_lvl = select_h264_level_idc(width, height, fps, eff_br);
     bw_put_bits(&bw, prof, 8);
     bw_put_bits(&bw, 0u, 8);
@@ -1494,7 +1496,8 @@ static void fill_vcenc_config_v2(uint8_t *cfg, uint32_t vc_codec,
     uint32_t stream_type = DIJUN_VCENC_BYTE_STREAM;/* BUG-VENC-3: 0 = Annex-B! */
     uint32_t bit_depth = dijun_vpu_fmt_is_p010(color_fmt) ? 10u : 8u;
     uint32_t u_fps = (fps >= 1u && fps <= 240u) ? fps : 30u;
-    uint32_t clamped_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, u_fps);
+    uint32_t max_dim = (width >= height) ? width : height;
+    uint32_t clamped_br = dijun_vpu_clamp_bitrate_ex(bitrate_bps, max_dim, u_fps);
     uint32_t profile = (vc_codec == DIJUN_VCENC_CODEC_HEVC)
                            ? ((bit_depth == 10u) ? 2u : 0u)    /* HEVC Main=0, Main10=2 */
                            : ((bit_depth == 10u) ? 12u : 11u); /* H.264 High=11, High10=12 */
@@ -1616,7 +1619,8 @@ static int configure_vcenc_rc_and_preproc_v2(const struct dijun_vpu_hw_ops *hw,
             if (out_raw_ret) *out_raw_ret = grr;
         } else {
             uint32_t u_fps = (fps >= 1u && fps <= 240u) ? fps : 30u;
-            uint32_t clamped_bps = dijun_vpu_clamp_bitrate_ex(bitrate_bps, width, u_fps);
+            uint32_t max_dim = (width >= height) ? width : height;
+            uint32_t clamped_bps = dijun_vpu_clamp_bitrate_ex(bitrate_bps, max_dim, u_fps);
             uint32_t u_one = 1u, u_zero = 0u, qp_min = 10u, qp_max = 51u;
             int32_t  neg_one = -1;
             uint32_t cur_gop_win = 0u, cur_mon_frames = 0u;
@@ -2073,7 +2077,9 @@ int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
     if (!ewl && ctx->hw_ops.ewl_init) {
         uint8_t ewl_param[48];
         fill_ewl_param_v2(ewl_param, &ctx->hw_ops, vc_codec);
+        pthread_mutex_lock(&ctx->venc_lifecycle_mu);
         ewl = ctx->hw_ops.ewl_init(ewl_param);
+        pthread_mutex_unlock(&ctx->venc_lifecycle_mu);
         if (ewl) ewl_owned = 1;
     }
 
@@ -2140,10 +2146,10 @@ int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
 
     pthread_mutex_lock(&ctx->venc_lifecycle_mu);
     (void)ctx->hw_ops.vcenc_release(vc_inst);
-    pthread_mutex_unlock(&ctx->venc_lifecycle_mu);
     if (ewl_owned && ewl && ctx->hw_ops.ewl_release) {
         (void)ctx->hw_ops.ewl_release(ewl);
     }
+    pthread_mutex_unlock(&ctx->venc_lifecycle_mu);
     free(sess->hw_gop_cfg_offset); sess->hw_gop_cfg_offset = NULL;
     free(sess->hw_gop_special_cfg); sess->hw_gop_special_cfg = NULL;
     free(sess->hw_gop_pic_cfg); sess->hw_gop_pic_cfg = NULL;
@@ -2190,10 +2196,16 @@ void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun
     if (sess->hw_vc_inst && ctx->hw_ops.vcenc_release) {
         pthread_mutex_lock(&ctx->venc_lifecycle_mu);
         (void)ctx->hw_ops.vcenc_release(sess->hw_vc_inst);
+        if (sess->hw_ewl_owned && sess->hw_ewl_inst && ctx->hw_ops.ewl_release) {
+            (void)ctx->hw_ops.ewl_release(sess->hw_ewl_inst);
+            sess->hw_ewl_inst = NULL;
+            sess->hw_ewl_owned = 0;
+        }
         pthread_mutex_unlock(&ctx->venc_lifecycle_mu);
-    }
-    if (sess->hw_ewl_owned && sess->hw_ewl_inst && ctx->hw_ops.ewl_release) {
+    } else if (sess->hw_ewl_owned && sess->hw_ewl_inst && ctx->hw_ops.ewl_release) {
+        pthread_mutex_lock(&ctx->venc_lifecycle_mu);
         (void)ctx->hw_ops.ewl_release(sess->hw_ewl_inst);
+        pthread_mutex_unlock(&ctx->venc_lifecycle_mu);
     }
     if (sess->rgb_csc_frames > 0u) {
         uint64_t n = (uint64_t)sess->rgb_csc_frames;
@@ -2293,8 +2305,9 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
     if ((pr->target_bitrate > 0u || pr->target_fps > 0u || req_vbr != sess->hw_vbr_enabled) &&
         ctx->hw_ops.vcenc_get_rc && ctx->hw_ops.vcenc_set_rc) {
         uint32_t new_fps = (pr->target_fps >= 1u && pr->target_fps <= 240u) ? pr->target_fps : sess->fps;
+        uint32_t max_dim = (width >= height) ? width : height;
         uint32_t new_bps = dijun_vpu_clamp_bitrate_ex(
-            pr->target_bitrate ? pr->target_bitrate : sess->bitrate, width, new_fps);
+            pr->target_bitrate ? pr->target_bitrate : sess->bitrate, max_dim, new_fps);
         if (new_bps != sess->bitrate || new_fps != sess->fps || req_vbr != sess->hw_vbr_enabled) {
             uint8_t *rc_ctrl = (uint8_t *)calloc(1u, DIJUN_VCENC_RC_ALLOC_BYTES);
             if (rc_ctrl) {
@@ -2698,7 +2711,7 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
                                    struct dijun_vpu_process_resp_v2 *resp)
 {
     memset(resp, 0, sizeof(*resp));
-    uint32_t fidx = sess->frame_index++;
+    uint32_t fidx = sess->frame_index;
     uint32_t width = pr->width >= 16u ? pr->width : sess->width;
     uint32_t height = pr->height >= 16u ? pr->height : sess->height;
     int is_eos = (pr->flags & DIJUN_VPU_FLAG_EOS) ? 1 : 0;
@@ -2822,9 +2835,10 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
                 if (rc == 0) {
                     dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
                     if (sess->codec_type == DIJUN_VPU_CODEC_AVC) {
+                        uint32_t sw_max_dim = (width >= height) ? width : height;
                         rc = dijun_sw_encode_h264_au(
                             &sess->sw_h264, norm_yuv, width, height,
-                            sess->fps, dijun_vpu_clamp_bitrate_ex(sess->bitrate, width, sess->fps),
+                            sess->fps, dijun_vpu_clamp_bitrate_ex(sess->bitrate, sw_max_dim, sess->fps),
                             fidx, force_idr, (uint8_t *)out_map, eff_cap, &written, &is_idr);
                     } else {
                         rc = dijun_sw_encode_hevc_au(norm_yuv, width, height, fidx,
@@ -2843,10 +2857,13 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
     unmap_fd_sess(out_map, out_map_sz, out_owned_map);
 
     if (rc == 0) {
+        if (written > 0u) {
+            sess->frame_index++;
+        }
         resp->out_bytes_written = (uint32_t)written;
         resp->out_color_format = hint_fmt;
         resp->out_flags |= (is_idr ? DIJUN_VPU_FLAG_KEYFRAME : 0u) |
-                           ((fidx == 0u) ? DIJUN_VPU_FLAG_CODECCFG : 0u) |
+                           ((fidx == 0u && written > 0u) ? DIJUN_VPU_FLAG_CODECCFG : 0u) |
                            (sess->hw_hdr_vivid ? DIJUN_VPU_FLAG_HDR_VIVID : 0u) |
                            ((sess->hw_hdr_mode == 2u) ? DIJUN_VPU_FLAG_HDR_HLG : 0u) |
                            ((sess->hw_hdr_mode == 1u) ? DIJUN_VPU_FLAG_HDR_PQ : 0u) |

@@ -169,7 +169,9 @@ struct InteractiveHalMock {
     void *cb_ctx = nullptr;
     std::atomic<int> ptr_down_cnt{0};
     std::atomic<int> enroll_cnt{0};
+    std::atomic<int> auth_cnt{0};
     std::atomic<int> cancel_cnt{0};
+    std::atomic<bool> auth_emit_early_fail{false};
 };
 
 int MockOpen(void *ctx, dijun_goodix_hal_evt_cb cb, void *cb_ctx)
@@ -188,7 +190,27 @@ int MockEnroll(void *ctx, const uint8_t[69], uint32_t, uint32_t)
     static_cast<InteractiveHalMock *>(ctx)->enroll_cnt.fetch_add(1);
     return 0;
 }
-int MockAuth(void *, uint64_t, uint32_t) { return 0; }
+int MockAuth(void *ctx, uint64_t, uint32_t)
+{
+    auto *m = static_cast<InteractiveHalMock *>(ctx);
+    m->auth_cnt.fetch_add(1, std::memory_order_acq_rel);
+    if (m->auth_emit_early_fail.load(std::memory_order_acquire)) {
+        dijun_goodix_hal_evt_cb cb = nullptr;
+        void *cctx = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(m->mu);
+            cb = m->cb;
+            cctx = m->cb_ctx;
+        }
+        if (cb) {
+            struct dijun_goodix_hal_evt ev {};
+            ev.type = DIJUN_GHAL_EVT_ERROR;
+            ev.code = 1; /* generic failure -> emits OnResult immediately during start handshake */
+            cb(cctx, &ev);
+        }
+    }
+    return 0;
+}
 int MockCancel(void *ctx)
 {
     static_cast<InteractiveHalMock *>(ctx)->cancel_cnt.fetch_add(1);
@@ -458,6 +480,7 @@ int main(int argc, char **argv)
         std::memcpy(extra32.data() + 16u, &uid, 4u);
         OHOS::sptr<DummyVdiCb> ecb(new DummyVdiCb());
         CHECK(exec->Enroll(9001ULL, extra32, ecb) == 0, "Start interactive first-time Enroll");
+        for (int w = 0; w < 100 && mhal.enroll_cnt.load() < 1; ++w) ::usleep(10000);
         CHECK(mhal.enroll_cnt.load() == 1, "HAL enroll invoked");
 
         /* Prepare synthetic evdev tap at ultrasonic center (720, 2502) + release */
@@ -499,6 +522,7 @@ int main(int argc, char **argv)
         CHECK(ReadText(ready_file) == "ready=1\n", "--ready-file written by foreground daemon");
         CHECK(ReadText(xm_touch) == "Touch_Fod_Enable=1\n",
               "Touch_Fod_Enable=1 enabled during first-time enrollment even with enrolled==0");
+        for (int w = 0; w < 100 && mhal.ptr_down_cnt.load() < 1; ++w) ::usleep(10000);
         CHECK(mhal.ptr_down_cnt.load() >= 1, "FOD tap forwarded to ultrasonic HAL during enrollment");
 
         /* Cancel enrollment via VDI and verify OnResult(2) is delivered */
@@ -511,6 +535,211 @@ int main(int argc, char **argv)
         {
             std::lock_guard<std::mutex> lk(ecb->mu);
             CHECK(ecb->last_rc == 2, "VDI Cancel delivered OnResult(CANCELED=2)");
+        }
+
+        /* 2b. Prev-2 P1-21: 4-thread concurrent Enroll/Authenticate/Identify/Cancel stress on ONE VDI executor.
+         *     Proves strict op serialization, per-op stop_flag/generation isolation, zero UAF, zero race under TSan. */
+        {
+            struct VdiRaceArg {
+                OHOS::sptr<OHOS::HDI::FingerprintAuth::V2_0::IAllInOneExecutor> exec;
+                uint32_t worker_id;
+                std::atomic<int> errors{0};
+            };
+            auto vdi_race_worker = +[](void *raw) -> void * {
+                auto *a = static_cast<VdiRaceArg *>(raw);
+                for (uint32_t iter = 0; iter < 8u; ++iter) {
+                    uint64_t sid = 10000ULL + static_cast<uint64_t>(a->worker_id) * 100ULL + iter;
+                    std::vector<uint8_t> ex(32u, 0u);
+                    uint64_t ch = 0x55AA0000ULL ^ sid;
+                    uint32_t u = 100u;
+                    std::memcpy(ex.data(), &ch, 8u);
+                    std::memcpy(ex.data() + 8u, &sid, 8u);
+                    std::memcpy(ex.data() + 16u, &u, 4u);
+                    OHOS::sptr<DummyVdiCb> cb(new DummyVdiCb());
+                    int32_t rc = 0;
+                    switch ((a->worker_id + iter) % 4u) {
+                    case 0u:
+                        rc = a->exec->Enroll(sid, ex, cb);
+                        break;
+                    case 1u:
+                        rc = a->exec->Authenticate(sid, { 1001ULL }, false, ex, cb);
+                        break;
+                    case 2u:
+                        rc = a->exec->Identify(sid, ex, cb);
+                        break;
+                    default:
+                        rc = a->exec->Cancel(sid);
+                        break;
+                    }
+                    if (rc != 0) {
+                        a->errors.fetch_add(1);
+                    }
+                }
+                return nullptr;
+            };
+            VdiRaceArg vargs[4] = {
+                { exec, 0u }, { exec, 1u }, { exec, 2u }, { exec, 3u }
+            };
+            pthread_t vths[4] {};
+            for (int i = 0; i < 4; ++i) {
+                CHECK(::pthread_create(&vths[i], nullptr, vdi_race_worker, &vargs[i]) == 0,
+                      "2b spawn VDI concurrent lifecycle worker");
+            }
+            int vdi_errs = 0;
+            for (int i = 0; i < 4; ++i) {
+                ::pthread_join(vths[i], nullptr);
+                vdi_errs += vargs[i].errors.load();
+            }
+            CHECK(vdi_errs == 0, "2b zero errors across 4-thread VDI Enroll/Auth/Identify/Cancel stress");
+
+            /* Post-stress clean Enroll + Cancel still delivers OnResult(CANCELED=2) deterministically */
+            OHOS::sptr<DummyVdiCb> post_cb(new DummyVdiCb());
+            CHECK(exec->Enroll(9999ULL, extra32, post_cb) == 0, "2b post-stress Enroll");
+            CHECK(exec->Cancel(9999ULL) == 0, "2b post-stress Cancel");
+            {
+                std::lock_guard<std::mutex> lk(post_cb->mu);
+                CHECK(post_cb->last_rc == 2, "2b post-stress Cancel delivered OnResult(2) cleanly");
+            }
+        }
+
+        /* 2c. P1-21 Callback Reentrancy & 4-Thread Concurrent Cancel/Reenter Deadlock Regression:
+         *     - Sync Cancel() inside OnResult (both async worker path AND early-event startPendingAsyncOp path)
+         *     - Sync next Authenticate()/Enroll() inside OnResult
+         *     - 4-thread reentrant callback vs external concurrent Cancel() stress (TSan x3) */
+        {
+            class ReentrantVdiCb final : public OHOS::HDI::FingerprintAuth::V2_0::IExecutorCallback {
+            public:
+                OHOS::sptr<OHOS::HDI::FingerprintAuth::V2_0::IAllInOneExecutor> exec;
+                int mode = 0; /* 1=sync Cancel, 2=sync next Authenticate, 3=sync next Enroll */
+                uint64_t next_sid = 0ULL;
+                std::vector<uint8_t> extra;
+                OHOS::sptr<OHOS::HDI::FingerprintAuth::V2_0::IExecutorCallback> chained_cb;
+                std::atomic<int> entered{0};
+                std::atomic<int> done{0};
+                std::atomic<int> reenter_rc{-999};
+
+                int32_t OnResult(int32_t, const std::vector<uint8_t> &) override
+                {
+                    if (entered.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                        int32_t rc = 0;
+                        if (mode == 1) {
+                            rc = exec->Cancel(next_sid);
+                        } else if (mode == 2) {
+                            rc = exec->Authenticate(next_sid, {1001ULL}, false, extra, chained_cb);
+                        } else if (mode == 3) {
+                            rc = exec->Enroll(next_sid, extra, chained_cb);
+                        }
+                        reenter_rc.store(rc, std::memory_order_release);
+                        done.store(1, std::memory_order_release);
+                    }
+                    return 0;
+                }
+                int32_t OnTip(int32_t, const std::vector<uint8_t> &) override { return 0; }
+                int32_t OnMessage(int32_t, const std::vector<uint8_t> &) override { return 0; }
+            };
+
+            /* 2c-1: Async worker OnResult(2) synchronously calls Cancel() while external Cancel() joins */
+            OHOS::sptr<ReentrantVdiCb> rcb1(new ReentrantVdiCb());
+            rcb1->exec = exec;
+            rcb1->mode = 1;
+            rcb1->next_sid = 11001ULL;
+            CHECK(exec->Enroll(11001ULL, extra32, rcb1) == 0, "2c-1 Enroll");
+            CHECK(exec->Cancel(11001ULL) == 0, "2c-1 external Cancel did NOT deadlock with callback sync Cancel");
+            CHECK(rcb1->done.load(std::memory_order_acquire) == 1 &&
+                  rcb1->reenter_rc.load(std::memory_order_acquire) == 0,
+                  "2c-1 callback sync Cancel returned 0 without deadlock");
+
+            /* 2c-2: Async worker OnResult(2) synchronously starts next Authenticate() while external Cancel() joins */
+            OHOS::sptr<DummyVdiCb> chain_cb2(new DummyVdiCb());
+            OHOS::sptr<ReentrantVdiCb> rcb2(new ReentrantVdiCb());
+            rcb2->exec = exec;
+            rcb2->mode = 2;
+            rcb2->next_sid = 11002ULL;
+            rcb2->extra = extra32;
+            rcb2->chained_cb = chain_cb2;
+            CHECK(exec->Enroll(11002ULL, extra32, rcb2) == 0, "2c-2 Enroll");
+            CHECK(exec->Cancel(11002ULL) == 0, "2c-2 external Cancel did NOT deadlock with callback sync Authenticate");
+            CHECK(rcb2->done.load(std::memory_order_acquire) == 1 &&
+                  rcb2->reenter_rc.load(std::memory_order_acquire) == 0,
+                  "2c-2 callback sync Authenticate returned 0 without deadlock");
+            CHECK(exec->Cancel(11002ULL) == 0, "2c-2 cancel chained Authenticate cleanly");
+            {
+                std::lock_guard<std::mutex> lk(chain_cb2->mu);
+                CHECK(chain_cb2->last_rc == 2, "2c-2 chained Authenticate received OnResult(2) on Cancel");
+            }
+
+            /* 2c-3: Synchronous early-event path inside startPendingAsyncOp (LOCK_TEMPLATE makes sidecar emit
+             *       DIJUN_MSG_ASYNC_EVT BEFORE DIJUN_MSG_RESP): invokes callback OUTSIDE op_mu_, allowing
+             *       sync reentrant Enroll() on the same thread with ZERO op_mu_ self-deadlock! */
+            OHOS::sptr<DummyVdiCb> lck_cb(new DummyVdiCb());
+            CHECK(exec->SendCommand(DIJUN_FP_CMD_LOCK_TEMPLATE, {}, lck_cb) == 0, "2c-3 LOCK_TEMPLATE");
+            OHOS::sptr<DummyVdiCb> chain_cb3(new DummyVdiCb());
+            OHOS::sptr<ReentrantVdiCb> rcb3(new ReentrantVdiCb());
+            rcb3->exec = exec;
+            rcb3->mode = 3;
+            rcb3->next_sid = 11003ULL;
+            rcb3->extra = extra32;
+            rcb3->chained_cb = chain_cb3;
+            CHECK(exec->Authenticate(11003ULL, {1001ULL}, true, extra32, rcb3) == 0,
+                  "2c-3 Authenticate with synchronous early OnResult completed without op_mu_ self-deadlock");
+            CHECK(rcb3->done.load(std::memory_order_acquire) == 1 &&
+                  rcb3->reenter_rc.load(std::memory_order_acquire) == 0,
+                  "2c-3 early-event callback sync Enroll returned 0");
+            CHECK(exec->Cancel(11003ULL) == 0, "2c-3 cancel chained Enroll");
+            CHECK(exec->SendCommand(DIJUN_FP_CMD_UNLOCK_TEMPLATE, {}, lck_cb) == 0, "2c-3 UNLOCK_TEMPLATE");
+
+            /* 2c-4: 4-thread concurrent stress mixing reentrant callbacks (Cancel/Auth/Enroll) with external Cancel */
+            struct ReentStressArg {
+                OHOS::sptr<OHOS::HDI::FingerprintAuth::V2_0::IAllInOneExecutor> exec;
+                InteractiveHalMock *mhal;
+                uint32_t tid;
+                std::atomic<int> errors{0};
+            };
+            auto reent_worker = +[](void *raw) -> void * {
+                auto *a = static_cast<ReentStressArg *>(raw);
+                for (uint32_t i = 0; i < 8u; ++i) {
+                    uint64_t sid = 12000ULL + static_cast<uint64_t>(a->tid) * 100ULL + i;
+                    std::vector<uint8_t> ex(32u, 0u);
+                    uint64_t ch = 0x33CC0000ULL ^ sid;
+                    uint32_t u = 100u;
+                    std::memcpy(ex.data(), &ch, 8u);
+                    std::memcpy(ex.data() + 8u, &sid, 8u);
+                    std::memcpy(ex.data() + 16u, &u, 4u);
+                    if (a->tid == 3u) {
+                        if (a->exec->Cancel(sid) != 0) a->errors.fetch_add(1);
+                        ::usleep(2000);
+                    } else {
+                        OHOS::sptr<DummyVdiCb> tail(new DummyVdiCb());
+                        OHOS::sptr<ReentrantVdiCb> rcb(new ReentrantVdiCb());
+                        rcb->exec = a->exec;
+                        rcb->mode = static_cast<int>((a->tid + i) % 3u) + 1; /* 1=Cancel, 2=Auth, 3=Enroll */
+                        rcb->next_sid = sid + 50ULL;
+                        rcb->extra = ex;
+                        rcb->chained_cb = tail;
+                        int32_t rc = ((i & 1u) == 0u)
+                            ? a->exec->Enroll(sid, ex, rcb)
+                            : a->exec->Authenticate(sid, {1001ULL}, false, ex, rcb);
+                        if (rc != 0) a->errors.fetch_add(1);
+                        if (a->exec->Cancel(sid) != 0) a->errors.fetch_add(1);
+                    }
+                }
+                return nullptr;
+            };
+            ReentStressArg sargs[4] = {
+                {exec, &mhal, 0u}, {exec, &mhal, 1u}, {exec, &mhal, 2u}, {exec, &mhal, 3u}
+            };
+            pthread_t sths[4] {};
+            for (int i = 0; i < 4; ++i) {
+                CHECK(::pthread_create(&sths[i], nullptr, reent_worker, &sargs[i]) == 0,
+                      "2c-4 spawn reentrant stress worker");
+            }
+            int reent_errs = 0;
+            for (int i = 0; i < 4; ++i) {
+                ::pthread_join(sths[i], nullptr);
+                reent_errs += sargs[i].errors.load();
+            }
+            CHECK(reent_errs == 0, "2c-4 zero errors & zero deadlocks in 4-thread reentrant callback stress");
+            CHECK(exec->Cancel(12999ULL) == 0, "2c-4 final cleanup Cancel");
         }
         delete fp_if;
     }

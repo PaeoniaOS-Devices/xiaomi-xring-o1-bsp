@@ -533,4 +533,117 @@ for _bad22 in "" "/" "$ROOT_LINK"; do
 done
 pass "32-bit mksh safe huge temp/smart_chg, --self-test=, and symlink-to-root rejection"
 
-echo "TEST_FSP0_B_TUNE_SCRIPTS_PASS shell=${SH_BIN} passed=${PASS_CNT}/22"
+# T23: ae_run_fstrim_data prefers native dijun_fstrim, rejects symlink helper, falls back to PATH fstrim, and reports missing tool
+T23="$SCRATCH/t23_fstrim"
+mkdir -p "$T23/bin_empty" "$T23/bin_fb" "$T23/bin_bad"
+cat > "$T23/mock_dijun_fstrim_ok" <<'EOF'
+#!/bin/sh
+[ "$1" = "/data" ] || exit 99
+printf 'dijun_fstrim: status=ok path=/data fs=f2fs trimmed=67108864\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_notsup" <<'EOF'
+#!/bin/sh
+exit 4
+EOF
+cat > "$T23/bin_fb/fstrim" <<'EOF'
+#!/bin/sh
+[ "$1" = "/data" ] || exit 99
+exit 0
+EOF
+cat > "$T23/bin_bad/fstrim" <<'EOF'
+#!/bin/sh
+exit 127
+EOF
+chmod 0755 "$T23/mock_dijun_fstrim_ok" "$T23/mock_dijun_fstrim_notsup" "$T23/bin_fb/fstrim" "$T23/bin_bad/fstrim"
+: > "$T23/mock_dijun_fstrim_noexec"
+chmod 0644 "$T23/mock_dijun_fstrim_noexec"
+ln -sf "$T23/mock_dijun_fstrim_ok" "$T23/mock_dijun_fstrim_link"
+ln -sf "$T23/dangling_target" "$T23/mock_dijun_fstrim_dangling"
+AE_FT_FN=$(sed -n '/^ae_run_fstrim_data()/,/^}/p' "$AE_SH")
+O23_OK=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_ok'")
+[ "$O23_OK" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=67108864" ] || fail "T23 helper OK mismatch: $O23_OK"
+O23_ERR=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_notsup'")
+[ "$O23_ERR" = "FSTRIM_SKIP /data tool=dijun_fstrim rc=4" ] || fail "T23 helper rc mismatch: $O23_ERR"
+O23_LNK=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_link'")
+[ "$O23_LNK" = "FSTRIM_SKIP /data tool=dijun_fstrim reason=unsafe_helper" ] || fail "T23 symlink helper did not fail-closed: $O23_LNK"
+O23_DLNK=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_dangling'")
+[ "$O23_DLNK" = "FSTRIM_SKIP /data tool=dijun_fstrim reason=unsafe_helper" ] || fail "T23 dangling symlink helper did not fail-closed: $O23_DLNK"
+O23_NX=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_noexec'")
+[ "$O23_NX" = "FSTRIM_SKIP /data tool=dijun_fstrim reason=unsafe_helper" ] || fail "T23 non-exec helper did not fail-closed: $O23_NX"
+O23_FB=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/absent'")
+[ "$O23_FB" = "FSTRIM_OK /data tool=fstrim" ] || fail "T23 fallback fstrim OK mismatch: $O23_FB"
+O23_FBBAD=$(run_shell -c "set -eu; PATH='$T23/bin_bad'; $AE_FT_FN; ae_run_fstrim_data '$T23/absent'")
+[ "$O23_FBBAD" = "FSTRIM_SKIP /data tool=fstrim rc=127" ] || fail "T23 fallback fstrim rc=127 mismatch: $O23_FBBAD"
+O23_NONE=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/absent'")
+[ "$O23_NONE" = "FSTRIM_SKIP /data reason=no_fstrim_tool" ] || fail "T23 no-tool mismatch: $O23_NONE"
+# R2 adversarial: malformed trimmed= under set -eu must NOT trip errexit via case exit status; FIFO/dir helper fail-closed
+cat > "$T23/mock_dijun_fstrim_badtok" <<'EOF'
+#!/bin/sh
+printf 'dijun_fstrim: status=ok path=/data fs=f2fs trimmed=abc\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_empty" <<'EOF'
+#!/bin/sh
+printf 'trimmed=\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_extra" <<'EOF'
+#!/bin/sh
+printf 'foo_trimmed=999 trimmed=4096 extra=1\n'
+EOF
+chmod 0755 "$T23/mock_dijun_fstrim_badtok" "$T23/mock_dijun_fstrim_empty" "$T23/mock_dijun_fstrim_extra"
+mkfifo "$T23/mock_dijun_fstrim_fifo"
+mkdir -p "$T23/mock_dijun_fstrim_dir"
+O23_BT=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_badtok'")
+[ "$O23_BT" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=unknown" ] || fail "T23 badtok mismatch: $O23_BT"
+O23_EM=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_empty'")
+[ "$O23_EM" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=unknown" ] || fail "T23 empty trimmed mismatch: $O23_EM"
+O23_EX=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_extra'")
+[ "$O23_EX" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=4096" ] || fail "T23 extra token mismatch: $O23_EX"
+O23_FF=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_fifo'")
+[ "$O23_FF" = "FSTRIM_SKIP /data tool=dijun_fstrim reason=unsafe_helper" ] || fail "T23 FIFO helper mismatch: $O23_FF"
+O23_DR=$(run_shell -c "set -eu; PATH='$T23/bin_fb'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_dir'")
+[ "$O23_DR" = "FSTRIM_SKIP /data tool=dijun_fstrim reason=unsafe_helper" ] || fail "T23 dir helper mismatch: $O23_DR"
+# R3 adversarial: reject partial-digit tokens (123abc), take final trimmed= token, allow CRLF/tab/0, handle empty helper arg
+cat > "$T23/mock_dijun_fstrim_partial" <<'EOF'
+#!/bin/sh
+printf 'dijun_fstrim: status=ok path=/data fs=f2fs trimmed=123abc\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_lead_partial" <<'EOF'
+#!/bin/sh
+printf 'trimmed=555xyz\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_multi" <<'EOF'
+#!/bin/sh
+printf 'dijun_fstrim: status=ok path=/data trimmed=999 trimmed=4096\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_multi_bad" <<'EOF'
+#!/bin/sh
+printf 'dijun_fstrim: status=ok path=/data trimmed=4096 trimmed=bad\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_crlf_zero" <<'EOF'
+#!/bin/sh
+printf 'dijun_fstrim: status=ok path=/data fs=f2fs trimmed=0\r\n'
+EOF
+cat > "$T23/mock_dijun_fstrim_tab" <<'EOF'
+#!/bin/sh
+printf 'dijun_fstrim: status=ok path=/data trimmed=8192\textra=1\n'
+EOF
+chmod 0755 "$T23/mock_dijun_fstrim_partial" "$T23/mock_dijun_fstrim_lead_partial" \
+    "$T23/mock_dijun_fstrim_multi" "$T23/mock_dijun_fstrim_multi_bad" \
+    "$T23/mock_dijun_fstrim_crlf_zero" "$T23/mock_dijun_fstrim_tab"
+O23_PT=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_partial'")
+[ "$O23_PT" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=unknown" ] || fail "T23 partial-digit mismatch: $O23_PT"
+O23_LP=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_lead_partial'")
+[ "$O23_LP" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=unknown" ] || fail "T23 lead partial-digit mismatch: $O23_LP"
+O23_MU=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_multi'")
+[ "$O23_MU" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=4096" ] || fail "T23 multi trimmed mismatch: $O23_MU"
+O23_MB=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_multi_bad'")
+[ "$O23_MB" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=unknown" ] || fail "T23 multi bad trimmed mismatch: $O23_MB"
+O23_CZ=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_crlf_zero'")
+[ "$O23_CZ" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=0" ] || fail "T23 CRLF zero mismatch: $O23_CZ"
+O23_TB=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data '$T23/mock_dijun_fstrim_tab'")
+[ "$O23_TB" = "FSTRIM_OK /data tool=dijun_fstrim trimmed=8192" ] || fail "T23 tab delimiter mismatch: $O23_TB"
+O23_EA=$(run_shell -c "set -eu; PATH='$T23/bin_empty'; $AE_FT_FN; ae_run_fstrim_data ''")
+[ "$O23_EA" = "FSTRIM_SKIP /data reason=no_fstrim_tool" ] || fail "T23 empty helper arg mismatch: $O23_EA"
+pass "ae_run_fstrim_data prefers native helper, blocks symlink/FIFO/dir, falls back cleanly, parses exact trimmed token, and resists set -e trap"
+
+echo "TEST_FSP0_B_TUNE_SCRIPTS_PASS shell=${SH_BIN} passed=${PASS_CNT}/23"

@@ -32,6 +32,7 @@ namespace {
 constexpr int32_t OK = 0;
 constexpr int32_t FAIL = -1;
 constexpr int32_t INVALID = -3;
+constexpr int32_t NULL_PTR = -4;    // DISPLAY_NULL_PTR
 constexpr int32_t UNSUPPORTED = -5; // DISPLAY_NOT_SUPPORT
 constexpr int32_t NOMEM = -6;       // DISPLAY_NOMEM
 constexpr int32_t BUSY = -7;        // DISPLAY_SYS_BUSY
@@ -82,6 +83,7 @@ constexpr const char *DPU_AFBC_CONF_PRIMARY = "/data/vendor/dijun/dpu_afbc.conf"
 constexpr const char *DPU_AFBC_CONF_FALLBACK = "/data/local/tmp/dpu_afbc.conf";
 #ifndef DIJUN_HOST_TEST
 constexpr const char *DPU_AFBC_CONF_VENDOR_RO = "/vendor/etc/dijun/dpu_afbc.conf.default";
+constexpr const char *DPU_AFBC_CONF_VENDOR_RO_ALT = "/vendor/etc/dijun/dpu_afbc_default.conf";
 #endif
 constexpr const char *XR_DMABUF_HELPER_DEV = "/dev/xr_dmabuf_helper";
 
@@ -271,6 +273,8 @@ constexpr uint32_t DIAG_HIGH_FREQ_LIMIT = 64U;
 std::atomic<uint32_t> gFlushLogCount{0};
 std::atomic<uint32_t> gInvalidateLogCount{0};
 std::atomic<uint32_t> gMetaLogCount{0};
+std::atomic<uint32_t> gReAllocLogCount{0};
+std::atomic<uint32_t> gCloneLogCount{0};
 
 bool ShouldLogDiag(std::atomic<uint32_t> &counter, bool forceLog)
 {
@@ -499,22 +503,27 @@ DpuAfbcConfig ReadDpuAfbcConfig()
     }
 #endif
     if (!loaded) {
-        int fd = open(DPU_AFBC_CONF_PRIMARY, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            fd = open(DPU_AFBC_CONF_FALLBACK, O_RDONLY | O_CLOEXEC);
-        }
+        const char *cands[4] = {
+            DPU_AFBC_CONF_PRIMARY,
+            DPU_AFBC_CONF_FALLBACK,
 #ifdef DIJUN_HOST_TEST
-        if (fd < 0) {
-            const char *envVendorRo = getenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH");
-            if (envVendorRo != nullptr && envVendorRo[0] != '\0') {
-                fd = open(envVendorRo, O_RDONLY | O_CLOEXEC);
+            getenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH"),
+            getenv("DIJUN_DPU_AFBC_VENDOR_ALT_DEFAULT_PATH"),
+#else
+            DPU_AFBC_CONF_VENDOR_RO,
+            DPU_AFBC_CONF_VENDOR_RO_ALT,
+#endif
+        };
+        int fd = -1;
+        for (size_t i = 0; i < 4U; ++i) {
+            if (cands[i] == nullptr || cands[i][0] == '\0') {
+                continue;
+            }
+            fd = open(cands[i], O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                break;
             }
         }
-#else
-        if (fd < 0) {
-            fd = open(DPU_AFBC_CONF_VENDOR_RO, O_RDONLY | O_CLOEXEC);
-        }
-#endif
         if (fd >= 0) {
             char buf[kConfBufCap]{};
             const ssize_t n = ReadConfFdBounded(fd, buf, sizeof(buf));
@@ -673,18 +682,46 @@ bool ComputeAfbc16x16Layout(uint32_t width, uint32_t height, uint32_t format, ui
     return true;
 }
 
-uint64_t ExtractHandleModifier(const BufferHandle &h)
+enum class DmtaModProbe {
+    NONE = 0,
+    VALID = 1,
+    CORRUPT = 2,
+};
+
+DmtaModProbe ProbeDmtaModifierTrailer(int fd, int32_t width, int32_t height, int32_t stride,
+                                      int32_t format, int32_t declaredSize, uint64_t &outMod);
+
+bool HasDjmdReserveTag(const BufferHandle &h)
 {
     if (h.reserveInts < 3U || h.reserveFds > MAX_RESERVE_FDS || h.reserveInts > MAX_RESERVE_INTS) {
-        return DIJUN_MOD_LINEAR;
+        return false;
     }
-    const uint32_t base = h.reserveFds;
-    if (static_cast<uint32_t>(h.reserve[base]) != DIJUN_BH_RESERVE_MOD_MAGIC) {
-        return DIJUN_MOD_LINEAR;
+    return static_cast<uint32_t>(h.reserve[h.reserveFds]) == DIJUN_BH_RESERVE_MOD_MAGIC;
+}
+
+bool ResolveHandleModifier(const BufferHandle &h, uint64_t &outMod)
+{
+    outMod = DIJUN_MOD_LINEAR;
+    if (HasDjmdReserveTag(h)) {
+        const uint32_t base = h.reserveFds;
+        const uint64_t lo = static_cast<uint32_t>(h.reserve[base + 1U]);
+        const uint64_t hi = static_cast<uint32_t>(h.reserve[base + 2U]);
+        outMod = lo | (hi << 32U);
+        return true;
     }
-    const uint64_t lo = static_cast<uint32_t>(h.reserve[base + 1U]);
-    const uint64_t hi = static_cast<uint32_t>(h.reserve[base + 2U]);
-    return lo | (hi << 32U);
+    if (h.fd >= 0) {
+        uint64_t dmtaMod = DIJUN_MOD_LINEAR;
+        const DmtaModProbe pr = ProbeDmtaModifierTrailer(
+            h.fd, h.width, h.height, h.stride, h.format, h.size, dmtaMod);
+        if (pr == DmtaModProbe::VALID) {
+            outMod = dmtaMod;
+            return true;
+        }
+        if (pr == DmtaModProbe::CORRUPT) {
+            return false;
+        }
+    }
+    return true;
 }
 
 uint32_t ExtractHandleSliceHeight(const BufferHandle &h, uint32_t fallbackHeight)
@@ -919,26 +956,218 @@ bool ValidateLinearImportLayout(const BufferHandle &h, uint64_t &compactPixelsOu
     return true;
 }
 
-bool Valid(const BufferHandle &h)
+bool ValidWithModifier(const BufferHandle &h, uint64_t &outMod,
+                       uint64_t *outPixels = nullptr, uint32_t *outHeaderBytes = nullptr)
 {
+    outMod = DIJUN_MOD_LINEAR;
+    if (outPixels) {
+        *outPixels = 0;
+    }
+    if (outHeaderBytes) {
+        *outHeaderBytes = 0;
+    }
     if (h.fd < 0 || h.reserveFds != 0 || h.reserveInts > MAX_RESERVE_INTS ||
         (h.reserveInts != 0U && h.reserveInts < 3U) ||
         h.width <= 0 || h.height <= 0 || h.stride <= 0 || h.size <= 0) {
         return false;
     }
-    const uint64_t mod = ExtractHandleModifier(h);
+    uint64_t mod = DIJUN_MOD_LINEAR;
+    if (!ResolveHandleModifier(h, mod)) {
+        return false;
+    }
     if (mod == DIJUN_MOD_LINEAR) {
         uint64_t compactPixels = 0;
-        return ValidateLinearImportLayout(h, compactPixels);
+        if (!ValidateLinearImportLayout(h, compactPixels)) {
+            return false;
+        }
+        outMod = mod;
+        if (outPixels) {
+            *outPixels = compactPixels;
+        }
+        return true;
     }
     uint32_t stride = 0;
     uint64_t size = 0;
     uint32_t headerBytes = 0;
-    return LayoutWithModifier(static_cast<uint32_t>(h.width), static_cast<uint32_t>(h.height),
-                              h.usage, static_cast<uint32_t>(h.format), mod, stride, size, headerBytes) &&
-           static_cast<uint32_t>(h.stride) == stride &&
-           static_cast<uint64_t>(h.size) >= size &&
-           static_cast<uint64_t>(h.size) <= MAX_SIZE;
+    if (!LayoutWithModifier(static_cast<uint32_t>(h.width), static_cast<uint32_t>(h.height),
+                            h.usage, static_cast<uint32_t>(h.format), mod, stride, size, headerBytes) ||
+        static_cast<uint32_t>(h.stride) != stride ||
+        static_cast<uint64_t>(h.size) < size ||
+        static_cast<uint64_t>(h.size) > MAX_SIZE) {
+        return false;
+    }
+    outMod = mod;
+    if (outPixels) {
+        *outPixels = size;
+    }
+    if (outHeaderBytes) {
+        *outHeaderBytes = headerBytes;
+    }
+    return true;
+}
+
+bool Valid(const BufferHandle &h)
+{
+    uint64_t mod = DIJUN_MOD_LINEAR;
+    return ValidWithModifier(h, mod);
+}
+
+inline bool IsNullRef(const void *p)
+{
+    // Defeat optimizer nonnull folding so raw vtable callers passing NULL fail closed.
+    __asm__("" : "+r"(p));
+    return p == nullptr;
+}
+
+bool IsOpenFd(int fd)
+{
+    return fd >= 0 && fcntl(fd, F_GETFD) >= 0;
+}
+
+int DupFdCloexec(int srcFd, int &errOut)
+{
+    errOut = 0;
+    if (srcFd < 0) {
+        errOut = EBADF;
+        return -1;
+    }
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const int dupFd = fcntl(srcFd, F_DUPFD_CLOEXEC, 0);
+        if (dupFd >= 0) {
+            return dupFd;
+        }
+        errOut = errno;
+        if (errOut != EINTR) {
+            break;
+        }
+    }
+    return -1;
+}
+
+int32_t DupErrorToDispCode(int err)
+{
+    if (err == EBADF || err == EINVAL) {
+        return INVALID;
+    }
+    if (err == EMFILE || err == ENFILE || err == ENOMEM) {
+        return NOMEM;
+    }
+    return FAIL;
+}
+
+bool CollidesPendingSourceFd(int dupFd, const int32_t *srcFds, uint32_t startIdx, uint32_t count)
+{
+    for (uint32_t k = startIdx; k < count; ++k) {
+        if (dupFd == srcFds[k]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t ExtractModifierFromInts(const int32_t *ints, uint32_t reserveInts)
+{
+    if (reserveInts < 3U || reserveInts > MAX_RESERVE_INTS) {
+        return DIJUN_MOD_LINEAR;
+    }
+    if (static_cast<uint32_t>(ints[0]) != DIJUN_BH_RESERVE_MOD_MAGIC) {
+        return DIJUN_MOD_LINEAR;
+    }
+    const uint64_t lo = static_cast<uint32_t>(ints[1]);
+    const uint64_t hi = static_cast<uint32_t>(ints[2]);
+    return lo | (hi << 32U);
+}
+
+bool ValidHandleGeometrySnapshot(int32_t widthIn, int32_t heightIn, int32_t strideIn,
+                                 int32_t sizeIn, int32_t formatIn, uint64_t usage,
+                                 uint64_t mod, bool allowUnknownFormat)
+{
+    if (widthIn <= 0 || heightIn <= 0 || strideIn <= 0 || sizeIn <= 0 ||
+        formatIn < 0 || static_cast<uint64_t>(sizeIn) > MAX_SIZE) {
+        return false;
+    }
+    const uint32_t width = static_cast<uint32_t>(widthIn);
+    const uint32_t height = static_cast<uint32_t>(heightIn);
+    const uint32_t fmt = NormalizeLegacyPixelFormat(static_cast<uint32_t>(formatIn));
+    if (mod != DIJUN_MOD_LINEAR) {
+        uint32_t afbcStride = 0;
+        uint64_t afbcSize = 0;
+        uint32_t headerBytes = 0;
+        return LayoutWithModifier(width, height, usage, fmt, mod,
+                                  afbcStride, afbcSize, headerBytes) &&
+               static_cast<uint32_t>(strideIn) == afbcStride &&
+               static_cast<uint64_t>(sizeIn) >= afbcSize &&
+               static_cast<uint64_t>(sizeIn) <= MAX_SIZE;
+    }
+
+    const uint64_t rawW = static_cast<uint64_t>(width);
+    const uint64_t rawH = static_cast<uint64_t>(height);
+    const uint64_t rawStride = static_cast<uint64_t>(strideIn);
+    const uint64_t rawSize = static_cast<uint64_t>(sizeIn);
+    // Reject overflowing or under-sized linear stride * height (subsumes size < stride).
+    if (rawStride > rawSize / rawH) {
+        return false;
+    }
+    if (fmt == FMT_BLOB) {
+        return rawH == 1ULL && rawStride >= rawW && (usage & HW_ONLY_MASK) == 0ULL;
+    }
+    if (Is1dYuvStorage(fmt, height, usage)) {
+        return rawStride >= rawW;
+    }
+    if (IsYuvPlanarOrSemi(fmt)) {
+        if (width > 16384U || height > 16384U) {
+            return false;
+        }
+        const uint64_t evenW = (rawW + 1ULL) & ~1ULL;
+        const uint64_t minStride = evenW * (IsP010(fmt) ? 2ULL : 1ULL);
+        if (rawStride < minStride) {
+            return false;
+        }
+        if ((IsPlanar420(fmt) || IsPlanar422(fmt)) && (rawStride & 1ULL) != 0ULL) {
+            return false;
+        }
+        const uint64_t luma = rawStride * rawH;
+        const uint64_t chromaRows = IsYuv420(fmt) ? ((rawH + 1ULL) / 2ULL) : rawH;
+        return chromaRows == 0ULL || rawStride <= (rawSize - luma) / chromaRows;
+    }
+    const unsigned bpp = BytesPerPixel(fmt);
+    if (bpp != 0U) {
+        // Accept valid external padded linear RGB strides (>= width * bpp) and exact
+        // compact row heights (no mandatory 4-row backing pad) since ReAllocMem and
+        // CloneDmaBufferHandle never map or read source pixel bytes.
+        return width <= 16384U && height <= 16384U &&
+               rawW <= rawStride / static_cast<uint64_t>(bpp);
+    }
+    if (!allowUnknownFormat) {
+        return false;
+    }
+    // Permit unknown/external non-negative PixelFormat (e.g. PIXEL_FMT_CLUT8 = 0) in
+    // CloneDmaBufferHandle while still capping width to sub-byte 1-bpp maximum.
+    return rawW <= rawStride * 8ULL;
+}
+
+bool ValidHandleLayoutForReAlloc(const BufferHandle &h)
+{
+    if (h.fd < 0 || h.reserveFds > MAX_RESERVE_FDS || h.reserveInts > MAX_RESERVE_INTS) {
+        return false;
+    }
+    uint64_t mod = DIJUN_MOD_LINEAR;
+    if (!ResolveHandleModifier(h, mod)) {
+        return false;
+    }
+    if (!ValidHandleGeometrySnapshot(h.width, h.height, h.stride, h.size, h.format,
+                                     h.usage, mod, false)) {
+        return false;
+    }
+    if (!IsOpenFd(h.fd)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < h.reserveFds; ++i) {
+        if (!IsOpenFd(h.reserve[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int32_t SyncFdRaw(int fd, uint64_t flags, int &errOut)
@@ -978,12 +1207,19 @@ int32_t Sync(const BufferHandle &h, uint64_t flags)
 constexpr uint32_t META_MAGIC = 0x444D5441; // 'DMTA'
 constexpr uint32_t META_VERSION = 4;
 constexpr uint32_t META_FLAG_CACHED_HEAP = 1U << 0;
+constexpr uint32_t META_FLAG_HAS_MOD_TRAILER = 1U << 1;
+constexpr uint32_t DMTA_MOD_TRAILER_MAGIC = 0x444D544DU; // 'DMTM'
+constexpr uint32_t DMTA_MOD_TRAILER_VERSION = 1U;
+constexpr size_t DMTA_MOD_TRAILER_SIZE = 64U;
+constexpr uint32_t DMTA_MOD_FLAG_SCRAMBLE = 1U << 0;
+constexpr uint32_t DMTA_MOD_FLAG_CACHED_HEAP = 1U << 1;
 constexpr uint32_t META_CROP_KEY = 7;
 constexpr uint32_t META_ALPHA_KEY = 12;
 constexpr uint32_t META_COLORSPACE_INFO_KEY = 1;
+constexpr uint32_t META_KEY_DIJUN_SLICE_H = 0x444A5348U; // 'DJSH'
 constexpr uint32_t MAX_META_KEY_ID = 0x7FFFU;
 constexpr uint32_t MAX_META_KEYS = 32;
-constexpr size_t MAX_META_VALUE_SIZE = 2048;
+constexpr size_t MAX_META_VALUE_SIZE = 3296; /* 0xCE0: aligned with GrallocAttrBufferMgr & < META_ARENA_SIZE (3680) */
 
 constexpr uint32_t META_ENTRY_ACTIVE = 1U;
 constexpr uint32_t META_ENTRY_TOMBSTONE = 2U;
@@ -1014,6 +1250,107 @@ struct MetadataPage {
     uint8_t arena[META_ARENA_SIZE];
 };
 static_assert(sizeof(MetadataPage) == PAGE_SIZE_BYTES, "MetadataPage must be 4096 bytes");
+
+struct DmtaModifierTrailer {
+    uint32_t magic;           // 'DMTM'
+    uint32_t version;         // 1
+    uint32_t modLo;
+    uint32_t modHi;
+    uint32_t afbcHeaderBytes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;          // Normalized OHOS pixel format
+    uint32_t totalSize;       // Total DMA-BUF size including trailing 4KB DMTA page
+    uint32_t flags;           // Bit 0 = scramble enabled, bit 1 = cached heap
+    uint32_t usageLo;
+    uint32_t usageHi;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    uint32_t crc32;           // CRC32-IEEE over bytes [0..59]
+};
+static_assert(sizeof(DmtaModifierTrailer) == DMTA_MOD_TRAILER_SIZE,
+              "DmtaModifierTrailer must be 64 bytes");
+constexpr size_t META_ARENA_WITH_TRAILER_SIZE = META_ARENA_SIZE - DMTA_MOD_TRAILER_SIZE; // 3616 B
+static_assert(META_ARENA_WITH_TRAILER_SIZE >= MAX_META_VALUE_SIZE,
+              "Metadata arena with modifier trailer must fit MAX_META_VALUE_SIZE");
+constexpr size_t DMTA_MOD_TRAILER_OFFSET = PAGE_SIZE_BYTES - DMTA_MOD_TRAILER_SIZE; // 4032 B
+
+uint32_t Crc32Ieee(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (unsigned b = 0; b < 8U; ++b) {
+            const uint32_t mask = (crc & 1U) ? 0xEDB88320U : 0U;
+            crc = (crc >> 1U) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+size_t EffectiveArenaSize(const MetadataPage *page)
+{
+    const uint32_t r0 = __atomic_load_n(&page->reserved0, __ATOMIC_ACQUIRE);
+    return ((r0 & META_FLAG_HAS_MOD_TRAILER) != 0U) ? META_ARENA_WITH_TRAILER_SIZE : META_ARENA_SIZE;
+}
+
+DmtaModProbe ProbeDmtaModifierTrailer(int fd, int32_t width, int32_t height, int32_t stride,
+                                      int32_t format, int32_t declaredSize, uint64_t &outMod)
+{
+    outMod = DIJUN_MOD_LINEAR;
+    if (fd < 0 || width <= 0 || height <= 0 || stride <= 0 || format < 0 || declaredSize < 0) {
+        return DmtaModProbe::NONE;
+    }
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(PAGE_SIZE_BYTES * 2ULL)) {
+        return DmtaModProbe::NONE;
+    }
+    const uint64_t statBytes = static_cast<uint64_t>(st.st_size);
+    const uint64_t probeSize = (declaredSize > 0) ? static_cast<uint64_t>(declaredSize) : statBytes;
+    if (probeSize < PAGE_SIZE_BYTES * 2ULL || (probeSize & (PAGE_SIZE_BYTES - 1ULL)) != 0ULL ||
+        probeSize > statBytes || probeSize > MAX_SIZE) {
+        return DmtaModProbe::NONE;
+    }
+    void *mp = mmap(nullptr, PAGE_SIZE_BYTES, PROT_READ, MAP_SHARED, fd,
+                    static_cast<off_t>(probeSize - PAGE_SIZE_BYTES));
+    if (mp == MAP_FAILED) {
+        return DmtaModProbe::NONE;
+    }
+    const auto *page = static_cast<const MetadataPage *>(mp);
+    const uint32_t magic = __atomic_load_n(&page->magic, __ATOMIC_ACQUIRE);
+    const uint32_t ver = __atomic_load_n(&page->version, __ATOMIC_ACQUIRE);
+    const uint32_t res0 = __atomic_load_n(&page->reserved0, __ATOMIC_ACQUIRE);
+    if (magic != META_MAGIC || ver != META_VERSION || (res0 & META_FLAG_HAS_MOD_TRAILER) == 0U) {
+        munmap(mp, PAGE_SIZE_BYTES);
+        return DmtaModProbe::NONE;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint8_t raw[DMTA_MOD_TRAILER_SIZE]{};
+    AtomicCopyFromShared(raw, static_cast<const uint8_t *>(mp) + DMTA_MOD_TRAILER_OFFSET,
+                         DMTA_MOD_TRAILER_SIZE);
+    munmap(mp, PAGE_SIZE_BYTES);
+
+    DmtaModifierTrailer t{};
+    memcpy(&t, raw, sizeof(t));
+    if (t.magic != DMTA_MOD_TRAILER_MAGIC || t.version != DMTA_MOD_TRAILER_VERSION ||
+        Crc32Ieee(raw, sizeof(t) - sizeof(t.crc32)) != t.crc32) {
+        return DmtaModProbe::CORRUPT;
+    }
+    if (t.width != static_cast<uint32_t>(width) ||
+        t.height != static_cast<uint32_t>(height) ||
+        t.stride != static_cast<uint32_t>(stride) ||
+        NormalizeLegacyPixelFormat(t.format) != NormalizeLegacyPixelFormat(static_cast<uint32_t>(format)) ||
+        static_cast<uint64_t>(t.totalSize) != probeSize) {
+        return DmtaModProbe::CORRUPT;
+    }
+    const uint64_t cand = static_cast<uint64_t>(t.modLo) | (static_cast<uint64_t>(t.modHi) << 32U);
+    if (cand == DIJUN_MOD_LINEAR) {
+        return DmtaModProbe::CORRUPT;
+    }
+    outMod = cand;
+    return DmtaModProbe::VALID;
+}
 
 bool KnownMetadata(uint32_t key)
 {
@@ -1088,21 +1425,25 @@ bool SynthesizeDefaultMetadata(const BufferHandle &h, uint32_t key,
 bool ValidMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_t> &value)
 {
     const size_t size = value.size();
-    if (size == 0 || size > MAX_META_VALUE_SIZE) {
+    if (size > MAX_META_VALUE_SIZE) {
         return false;
     }
     switch (key) {
-        case META_COLORSPACE_INFO_KEY: // ATTRKEY_COLORSPACE_INFO: CM_ColorSpaceInfo (4 enums)
-            return size == 16;
+        case META_COLORSPACE_INFO_KEY: // ATTRKEY_COLORSPACE_INFO: CM_ColorSpaceInfo (16B) or compact 4B CM_ColorSpaceType
+            return size == 16 || size == 4;
         case 2:  // ATTRKEY_COLORSPACE_TYPE
-        case 3:  // ATTRKEY_HDR_METADATA_TYPE
         case 8:  // ATTRKEY_EXPECT_FPS
         case 9:  // ATTRKEY_DATA_ACCESS
         case 10: // ATTRKEY_REQUEST_ACCESS_TYPE
         case 11: // ATTRKEY_ACCESS_TYPE
             return size == 4;
-        case 6:  // ATTRKEY_HDR_PROCESSED (4B) or DMTA_KEY_DYN_HDR_RPU (NAL_UNSPEC62 >= 8B)
-            return size == 4 || (size >= 8 && size <= MAX_META_VALUE_SIZE);
+        case 3:  // ATTRKEY_HDR_METADATA_TYPE: 4B enum or 1B compact byte enum
+            return size == 4 || size == 1;
+        case 4:  // ATTRKEY_HDR_STATIC_METADATA (may be empty on HLG/HDR Vivid streams via VpeUtils)
+        case 5:  // ATTRKEY_HDR_DYNAMIC_METADATA (may be empty on SDR/HLG streams via VpeUtils)
+            return true;
+        case 6:  // ATTRKEY_HDR_PROCESSED (1B/4B), DMTA_KEY_DYN_HDR_RPU (>= 8B), or empty clear (0B)
+            return size == 0 || size == 1 || size == 4 || (size >= 8 && size <= MAX_META_VALUE_SIZE);
         case META_ALPHA_KEY: { // ATTRKEY_FORCE_GLOBAL_ALPHA
             if (size != 4) {
                 return false;
@@ -1117,41 +1458,46 @@ bool ValidMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_
             }
             uint32_t rect[4]{};
             memcpy(rect, value.data(), sizeof(rect));
-            return rect[2] > 0 && rect[3] > 0 &&
-                   uint64_t(rect[0]) + rect[2] <= static_cast<uint32_t>(h.width) &&
+            if (rect[0] == 0U && rect[1] == 0U && rect[2] == 0U && rect[3] == 0U) {
+                return true; // Explicit zero-rect crop reset
+            }
+            if (h.width <= 0 || h.height <= 0 || rect[2] == 0U || rect[3] == 0U ||
+                rect[0] > 16384U || rect[1] > 16384U || rect[2] > 16384U || rect[3] > 16384U) {
+                return false;
+            }
+            // Full-frame origin-zero crop copied across rotated/thumbnail buffers (VpeUtils::CopySurfaceBufferInfo)
+            // is accepted and safely clamped to target dimensions in SetMetadata().
+            if (rect[0] == 0U && rect[1] == 0U) {
+                return true;
+            }
+            return uint64_t(rect[0]) + rect[2] <= static_cast<uint32_t>(h.width) &&
                    uint64_t(rect[1]) + rect[3] <= static_cast<uint32_t>(h.height);
         }
         default:
+            // General variable-length metadata keys (key >= 13): allow empty payload clear semantics
             return true;
     }
 }
 
 bool HasTailMetadataPage(const BufferHandle &h)
 {
-    if (!Valid(h)) {
+    uint64_t mod = DIJUN_MOD_LINEAR;
+    uint64_t pixels = 0;
+    uint32_t headerBytes = 0;
+    if (!ValidWithModifier(h, mod, &pixels, &headerBytes)) {
         return false;
     }
-    const uint64_t mod = ExtractHandleModifier(h);
-    uint64_t pixels = 0;
-    if (mod == DIJUN_MOD_LINEAR) {
-        if (!ValidateLinearImportLayout(h, pixels)) {
-            return false;
-        }
-    } else {
-        uint32_t stride = 0;
-        uint32_t headerBytes = 0;
-        if (!LayoutWithModifier(static_cast<uint32_t>(h.width), static_cast<uint32_t>(h.height),
-                                h.usage, static_cast<uint32_t>(h.format), mod,
-                                stride, pixels, headerBytes)) {
-            return false;
-        }
-    }
+    const uint32_t fmt = NormalizeLegacyPixelFormat(static_cast<uint32_t>(h.format));
+    const uint64_t minExtra =
+        (mod != DIJUN_MOD_LINEAR && !IsYuvPlanarOrSemi(fmt) && headerBytes > 0U)
+            ? (2ULL * PAGE_SIZE_BYTES)
+            : PAGE_SIZE_BYTES;
     uint64_t alignedPixels = 0;
     if (!CheckedAlignUp(pixels, PAGE_SIZE_BYTES, alignedPixels) ||
-        alignedPixels > MAX_SIZE - PAGE_SIZE_BYTES) {
+        alignedPixels > MAX_SIZE - minExtra) {
         return false;
     }
-    const uint64_t minWithTail = alignedPixels + PAGE_SIZE_BYTES;
+    const uint64_t minWithTail = alignedPixels + minExtra;
     return static_cast<uint64_t>(h.size) >= minWithTail &&
            (static_cast<uint64_t>(h.size) % PAGE_SIZE_BYTES) == 0;
 }
@@ -1257,6 +1603,7 @@ void CompactArena(MetadataPage *page)
     if (c > MAX_META_KEYS) {
         c = MAX_META_KEYS;
     }
+    const size_t arenaCap = EffectiveArenaSize(page);
     uint8_t scratch[META_ARENA_SIZE]{};
     uint32_t newUsed = 0;
     for (uint32_t i = 0; i < c; ++i) {
@@ -1269,9 +1616,13 @@ void CompactArena(MetadataPage *page)
             __atomic_store_n(&e.length, static_cast<uint16_t>(0U), __ATOMIC_RELAXED);
             continue;
         }
-        if (ef != META_ENTRY_ACTIVE || el == 0 || el > MAX_META_VALUE_SIZE ||
-            uint32_t(eo) + el > META_ARENA_SIZE ||
-            newUsed + el > META_ARENA_SIZE) {
+        if (ef == META_ENTRY_ACTIVE && el == 0) {
+            __atomic_store_n(&e.offset, static_cast<uint16_t>(0U), __ATOMIC_RELAXED);
+            continue;
+        }
+        if (ef != META_ENTRY_ACTIVE || el > MAX_META_VALUE_SIZE ||
+            uint32_t(eo) + el > arenaCap ||
+            newUsed + el > arenaCap) {
             __atomic_store_n(&e.flags, 0U, __ATOMIC_RELAXED);
             __atomic_store_n(&e.offset, static_cast<uint16_t>(0U), __ATOMIC_RELAXED);
             __atomic_store_n(&e.length, static_cast<uint16_t>(0U), __ATOMIC_RELAXED);
@@ -1281,7 +1632,12 @@ void CompactArena(MetadataPage *page)
         __atomic_store_n(&e.offset, static_cast<uint16_t>(newUsed), __ATOMIC_RELAXED);
         newUsed += el;
     }
-    AtomicCopyToShared(page->arena, scratch, META_ARENA_SIZE);
+    const uint32_t prevUsedRaw = __atomic_load_n(&page->arenaUsed, __ATOMIC_RELAXED);
+    const uint32_t prevUsed = (prevUsedRaw > arenaCap) ? static_cast<uint32_t>(arenaCap) : prevUsedRaw;
+    const uint32_t copySpan = (prevUsed > newUsed) ? prevUsed : newUsed;
+    if (copySpan > 0U) {
+        AtomicCopyToShared(page->arena, scratch, copySpan);
+    }
     __atomic_store_n(&page->arenaUsed, newUsed, __ATOMIC_RELAXED);
 }
 
@@ -1567,9 +1923,32 @@ public:
             }
             memset(p, 0, PAGE_SIZE_BYTES);
             auto *meta = static_cast<MetadataPage *>(p);
+            const bool hasModTrailer = (chosenMod != DIJUN_MOD_LINEAR);
+            uint32_t metaFlags = metaCpuSync ? META_FLAG_CACHED_HEAP : 0U;
+            if (hasModTrailer) {
+                DmtaModifierTrailer tr{};
+                tr.magic = DMTA_MOD_TRAILER_MAGIC;
+                tr.version = DMTA_MOD_TRAILER_VERSION;
+                tr.modLo = static_cast<uint32_t>(chosenMod & 0xFFFFFFFFULL);
+                tr.modHi = static_cast<uint32_t>((chosenMod >> 32U) & 0xFFFFFFFFULL);
+                tr.afbcHeaderBytes = afbcHeaderBytes;
+                tr.width = info.width;
+                tr.height = info.height;
+                tr.stride = stride;
+                tr.format = normFormat;
+                tr.totalSize = static_cast<uint32_t>(size);
+                tr.flags = ((headerPages > 0ULL) ? DMTA_MOD_FLAG_SCRAMBLE : 0U) |
+                           (metaCpuSync ? DMTA_MOD_FLAG_CACHED_HEAP : 0U);
+                tr.usageLo = static_cast<uint32_t>(info.usage & 0xFFFFFFFFULL);
+                tr.usageHi = static_cast<uint32_t>((info.usage >> 32U) & 0xFFFFFFFFULL);
+                tr.crc32 = Crc32Ieee(reinterpret_cast<const uint8_t *>(&tr),
+                                     sizeof(tr) - sizeof(tr.crc32));
+                memcpy(static_cast<uint8_t *>(p) + DMTA_MOD_TRAILER_OFFSET, &tr, sizeof(tr));
+                metaFlags |= META_FLAG_HAS_MOD_TRAILER;
+            }
             __atomic_store_n(&meta->version, META_VERSION, __ATOMIC_RELAXED);
             __atomic_store_n(&meta->seq, 0U, __ATOMIC_RELAXED);
-            __atomic_store_n(&meta->reserved0, metaCpuSync ? META_FLAG_CACHED_HEAP : 0U, __ATOMIC_RELAXED);
+            __atomic_store_n(&meta->reserved0, metaFlags, __ATOMIC_RELAXED);
             __atomic_store_n(&meta->magic, META_MAGIC, __ATOMIC_RELEASE);
             if (metaCpuSync) {
                 (void)SyncFd(h->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
@@ -1749,27 +2128,36 @@ public:
 
     int32_t SetMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_t> &value) override
     {
+        dijun_buf_log::EmitIdentityOnce("SetMetadata");
+        auto logSetFail = [&](int32_t rc) {
+            if (ShouldLogDiag(gMetaLogCount, true)) {
+                DijunLogWarn("SetMetadata w=%d h=%d format=%d stride=%d size=%d usage=0x%llx key=%u len=%zu rc=%d",
+                         h.width, h.height, h.format, h.stride, h.size,
+                         static_cast<unsigned long long>(h.usage), key, value.size(), rc);
+            }
+            return rc;
+        };
         if (!KnownMetadata(key)) {
-            return UNSUPPORTED;
+            return logSetFail(UNSUPPORTED);
         }
         if (!ValidMetadata(h, key, value)) {
-            return INVALID;
+            return logSetFail(INVALID);
         }
         TailPageMapping m(h, true);
         if (!m.HeaderValid()) {
-            return UNSUPPORTED;
+            return logSetFail(UNSUPPORTED);
         }
         if (!m.locked) {
-            return BUSY;
+            return logSetFail(BUSY);
         }
         MetadataPage *page = m.page;
         uint32_t c = __atomic_load_n(&page->count, __ATOMIC_RELAXED);
         if (c > MAX_META_KEYS) {
-            return INVALID;
+            return logSetFail(INVALID);
         }
         const uint32_t s = __atomic_load_n(&page->seq, __ATOMIC_RELAXED);
         if (s & 1U) {
-            return BUSY;
+            return logSetFail(BUSY);
         }
 
         int foundIdx = -1;
@@ -1782,15 +2170,38 @@ public:
             }
         }
 
+        const uint8_t *writePtr = value.data();
+        uint32_t clampedCrop[4]{};
+        if (key == META_CROP_KEY && value.size() == sizeof(clampedCrop) &&
+            h.width > 0 && h.height > 0) {
+            memcpy(clampedCrop, value.data(), sizeof(clampedCrop));
+            if (clampedCrop[0] == 0U && clampedCrop[1] == 0U &&
+                (clampedCrop[2] > static_cast<uint32_t>(h.width) ||
+                 clampedCrop[3] > static_cast<uint32_t>(h.height))) {
+                if (clampedCrop[2] > static_cast<uint32_t>(h.width)) {
+                    clampedCrop[2] = static_cast<uint32_t>(h.width);
+                }
+                if (clampedCrop[3] > static_cast<uint32_t>(h.height)) {
+                    clampedCrop[3] = static_cast<uint32_t>(h.height);
+                }
+                writePtr = reinterpret_cast<const uint8_t *>(clampedCrop);
+            }
+        }
+
+        const size_t arenaCap = EffectiveArenaSize(page);
         const uint16_t newLen = static_cast<uint16_t>(value.size());
         if (foundIdx >= 0 &&
             __atomic_load_n(&page->entries[foundIdx].flags, __ATOMIC_RELAXED) == META_ENTRY_ACTIVE &&
             newLen <= __atomic_load_n(&page->entries[foundIdx].length, __ATOMIC_RELAXED) &&
-            uint32_t(__atomic_load_n(&page->entries[foundIdx].offset, __ATOMIC_RELAXED)) + newLen <= META_ARENA_SIZE) {
+            uint32_t(__atomic_load_n(&page->entries[foundIdx].offset, __ATOMIC_RELAXED)) + newLen <= arenaCap) {
             const uint16_t existOff = __atomic_load_n(&page->entries[foundIdx].offset, __ATOMIC_RELAXED);
             __atomic_store_n(&page->seq, s + 1U, __ATOMIC_RELEASE);
             __atomic_thread_fence(__ATOMIC_ACQ_REL);
-            AtomicCopyToShared(page->arena + existOff, value.data(), newLen);
+            if (newLen > 0U) {
+                AtomicCopyToShared(page->arena + existOff, writePtr, newLen);
+            } else {
+                __atomic_store_n(&page->entries[foundIdx].offset, static_cast<uint16_t>(0U), __ATOMIC_RELAXED);
+            }
             __atomic_store_n(&page->entries[foundIdx].length, newLen, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_RELEASE);
             __atomic_store_n(&page->seq, s + 2U, __ATOMIC_RELEASE);
@@ -1813,7 +2224,7 @@ public:
                     }
                 }
                 if (reusableSlot < 0) {
-                    return NOMEM;
+                    return logSetFail(NOMEM);
                 }
             }
         }
@@ -1827,8 +2238,8 @@ public:
             }
             activeSum += __atomic_load_n(&page->entries[i].length, __ATOMIC_RELAXED);
         }
-        if (activeSum + newLen > META_ARENA_SIZE) {
-            return NOMEM;
+        if (activeSum + newLen > arenaCap) {
+            return logSetFail(NOMEM);
         }
 
         __atomic_store_n(&page->seq, s + 1U, __ATOMIC_RELEASE);
@@ -1838,7 +2249,7 @@ public:
             __atomic_store_n(&page->entries[foundIdx].flags, 0U, __ATOMIC_RELAXED);
             __atomic_store_n(&page->entries[foundIdx].length, static_cast<uint16_t>(0U), __ATOMIC_RELAXED);
         }
-        if (__atomic_load_n(&page->arenaUsed, __ATOMIC_RELAXED) + newLen > META_ARENA_SIZE) {
+        if (newLen > 0U && __atomic_load_n(&page->arenaUsed, __ATOMIC_RELAXED) + newLen > arenaCap) {
             CompactArena(page);
         }
         uint32_t slot = 0;
@@ -1850,10 +2261,13 @@ public:
             slot = c;
             __atomic_store_n(&page->count, c + 1U, __ATOMIC_RELAXED);
         }
-        const uint32_t curUsed = __atomic_load_n(&page->arenaUsed, __ATOMIC_RELAXED);
-        const uint16_t off = static_cast<uint16_t>(curUsed);
-        AtomicCopyToShared(page->arena + off, value.data(), newLen);
-        __atomic_store_n(&page->arenaUsed, curUsed + newLen, __ATOMIC_RELAXED);
+        uint16_t off = 0U;
+        if (newLen > 0U) {
+            const uint32_t curUsed = __atomic_load_n(&page->arenaUsed, __ATOMIC_RELAXED);
+            off = static_cast<uint16_t>(curUsed);
+            AtomicCopyToShared(page->arena + off, writePtr, newLen);
+            __atomic_store_n(&page->arenaUsed, curUsed + newLen, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&page->entries[slot].key, key, __ATOMIC_RELAXED);
         __atomic_store_n(&page->entries[slot].offset, off, __ATOMIC_RELAXED);
         __atomic_store_n(&page->entries[slot].length, newLen, __ATOMIC_RELAXED);
@@ -1913,12 +2327,14 @@ public:
                 if (ef == META_ENTRY_ACTIVE && ek == key) {
                     const uint16_t eo = __atomic_load_n(&page->entries[i].offset, __ATOMIC_RELAXED);
                     const uint16_t el = __atomic_load_n(&page->entries[i].length, __ATOMIC_RELAXED);
-                    if (el == 0 || el > MAX_META_VALUE_SIZE ||
-                        uint32_t(eo) + el > META_ARENA_SIZE) {
+                    if (el > MAX_META_VALUE_SIZE ||
+                        uint32_t(eo) + el > EffectiveArenaSize(page)) {
                         corrupt = true;
                         break;
                     }
-                    AtomicCopyFromShared(localBuf, page->arena + eo, el);
+                    if (el > 0U) {
+                        AtomicCopyFromShared(localBuf, page->arena + eo, el);
+                    }
                     len = el;
                     found = true;
                     break;
@@ -2097,7 +2513,8 @@ public:
 
     int32_t GetImageLayout(const BufferHandle &h, V1_2::ImageLayout &layout) const override
     {
-        if (!Valid(h)) {
+        uint64_t mod = DIJUN_MOD_LINEAR;
+        if (!ValidWithModifier(h, mod)) {
             return INVALID;
         }
         const uint32_t fmt = NormalizeLegacyPixelFormat(static_cast<uint32_t>(h.format));
@@ -2110,7 +2527,6 @@ public:
             //   vStride (+0x08 -> OH_NativeBuffer_Plane.columnStride) = vertical row byte pitch (+dy)
             // YUV planar/semi-planar always returns 3 planes in fixed [0]=Y, [1]=Cb(U), [2]=Cr(V) order.
             std::vector<V1_2::ImagePlane> planes;
-            const uint64_t mod = ExtractHandleModifier(h);
             if (mod != DIJUN_MOD_LINEAR) {
                 // Single combined AFBC header+payload stream (DRM num_planes == 1)
                 const uint32_t elem = IsYuvPlanarOrSemi(fmt) ? (IsP010(fmt) ? 2U : 1U) : BytesPerPixel(fmt);
@@ -2125,6 +2541,46 @@ public:
                     usableCap -= PAGE_SIZE_BYTES;
                 }
                 uint32_t sliceHeight = ExtractHandleSliceHeight(h, height);
+                if (sliceHeight == height && tailCheck.HeaderValid()) {
+                    const MetadataPage *page = tailCheck.page;
+                    const size_t arenaCap = EffectiveArenaSize(page);
+                    for (int retry = 0; retry < 16; ++retry) {
+                        const uint32_t s1 = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
+                        if ((s1 & 1U) != 0U) {
+                            continue;
+                        }
+                        const uint32_t c = __atomic_load_n(&page->count, __ATOMIC_RELAXED);
+                        uint32_t candSh = 0U;
+                        if (c <= MAX_META_KEYS) {
+                            for (uint32_t i = 0; i < c; ++i) {
+                                const uint32_t ef = __atomic_load_n(&page->entries[i].flags, __ATOMIC_RELAXED);
+                                const uint32_t ek = __atomic_load_n(&page->entries[i].key, __ATOMIC_RELAXED);
+                                const uint16_t eo = __atomic_load_n(&page->entries[i].offset, __ATOMIC_RELAXED);
+                                const uint16_t el = __atomic_load_n(&page->entries[i].length, __ATOMIC_RELAXED);
+                                if (ef != META_ENTRY_ACTIVE || ek != META_KEY_DIJUN_SLICE_H ||
+                                    el < 4U || static_cast<size_t>(eo) + el > arenaCap) {
+                                    continue;
+                                }
+                                uint8_t rawSh[4]{};
+                                AtomicCopyFromShared(rawSh, page->arena + eo, sizeof(rawSh));
+                                const uint32_t shVal = static_cast<uint32_t>(rawSh[0]) |
+                                                       (static_cast<uint32_t>(rawSh[1]) << 8U) |
+                                                       (static_cast<uint32_t>(rawSh[2]) << 16U) |
+                                                       (static_cast<uint32_t>(rawSh[3]) << 24U);
+                                if (shVal > height && shVal <= height + 128U) {
+                                    candSh = shVal;
+                                }
+                            }
+                        }
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        if (__atomic_load_n(&page->seq, __ATOMIC_ACQUIRE) == s1) {
+                            if (candSh > height) {
+                                sliceHeight = candSh;
+                            }
+                            break;
+                        }
+                    }
+                }
                 uint64_t luma64 = uint64_t(stride) * uint64_t(sliceHeight);
                 const uint32_t chromaH = IsYuv420(fmt) ? ((height + 1U) / 2U) : height;
                 if (IsPlanar420(fmt) || IsPlanar422(fmt)) {
@@ -2195,9 +2651,301 @@ public:
     {
         return UNSUPPORTED; // Strictly DISPLAY_NOT_SUPPORT (-5)
     }
+
+    int32_t ReAllocMem(const AllocInfo &info, const BufferHandle &inHandle,
+                       BufferHandle *&outHandle) const override
+    {
+        dijun_buf_log::EmitIdentityOnce("ReAllocMem");
+        const bool infoNull = IsNullRef(&info);
+        const bool inNull = IsNullRef(&inHandle);
+        const bool outNull = IsNullRef(&outHandle);
+        if (infoNull || inNull || outNull) {
+            if (ShouldLogDiag(gReAllocLogCount, true)) {
+                DijunLog("ReAllocMem null_arg info=%d in=%d out=%d rc=%d",
+                         infoNull ? 1 : 0, inNull ? 1 : 0, outNull ? 1 : 0, NULL_PTR);
+            }
+            return NULL_PTR;
+        }
+
+        // Snapshot and validate source handle under its bucket lock, then unlock
+        // before AllocMem so no bucket lock is held across heap ioctl/mmap or logging.
+        // Ownership: inHandle stays caller-owned and unmodified (never freed or closed);
+        // outHandle is written only after AllocMem succeeds.
+        int32_t inFd = -1;
+        int32_t inW = 0;
+        int32_t inH = 0;
+        int32_t inFmt = 0;
+        int32_t inSize = 0;
+        uint64_t inUsage = 0;
+        bool inUnsupportedUsage = false;
+        bool inValid = false;
+        {
+            BucketLockGuard guard(HandleBucketLock(inHandle));
+            inFd = inHandle.fd;
+            inW = inHandle.width;
+            inH = inHandle.height;
+            inFmt = inHandle.format;
+            inSize = inHandle.size;
+            inUsage = inHandle.usage;
+            inUnsupportedUsage =
+                ((inUsage & USE_PROTECTED) != 0ULL) || ((inUsage & ~SUPPORTED_USAGE) != 0ULL);
+            if (!inUnsupportedUsage) {
+                inValid = ValidHandleLayoutForReAlloc(inHandle);
+            }
+        }
+        if (inUnsupportedUsage) {
+            if (ShouldLogDiag(gReAllocLogCount, true)) {
+                DijunLog("ReAllocMem reject unsupported inHandle usage fd=%d usage=0x%llx rc=%d",
+                         inFd, static_cast<unsigned long long>(inUsage), UNSUPPORTED);
+            }
+            return UNSUPPORTED;
+        }
+        if (!inValid) {
+            if (ShouldLogDiag(gReAllocLogCount, true)) {
+                DijunLog("ReAllocMem invalid inHandle fd=%d w=%d h=%d fmt=%d size=%d rc=%d",
+                         inFd, inW, inH, inFmt, inSize, INVALID);
+            }
+            return INVALID;
+        }
+
+        if (info.width == 0U || info.height == 0U ||
+            info.width > static_cast<uint32_t>(INT32_MAX) ||
+            info.height > static_cast<uint32_t>(INT32_MAX)) {
+            if (ShouldLogDiag(gReAllocLogCount, true)) {
+                DijunLog("ReAllocMem invalid info w=%u h=%u fmt=%u usage=0x%llx rc=%d",
+                         info.width, info.height, info.format,
+                         static_cast<unsigned long long>(info.usage), INVALID);
+            }
+            return INVALID;
+        }
+        if ((info.usage & USE_PROTECTED) != 0ULL || (info.usage & ~SUPPORTED_USAGE) != 0ULL) {
+            if (ShouldLogDiag(gReAllocLogCount, true)) {
+                DijunLog("ReAllocMem unsupported usage=0x%llx w=%u h=%u fmt=%u rc=%d",
+                         static_cast<unsigned long long>(info.usage),
+                         info.width, info.height, info.format, UNSUPPORTED);
+            }
+            return UNSUPPORTED;
+        }
+
+        // Match OpenHarmony MapperService::ReAllocMem contract: allocate a fresh buffer
+        // with the requested layout without copying old pixel bytes (cross-format,
+        // cross-usage, expand/shrink, and LINEAR <-> AFBC transitions all work cleanly).
+        BufferHandle *newHandle = nullptr;
+        const int32_t rc = AllocMem(info, newHandle);
+        if (rc != OK || newHandle == nullptr) {
+            if (newHandle != nullptr) {
+                FreeMem(*newHandle);
+            }
+            const int32_t errRc = (rc != OK) ? rc : FAIL;
+            if (ShouldLogDiag(gReAllocLogCount, true)) {
+                DijunLog("ReAllocMem AllocMem failed in_fd=%d (%dx%d fmt=%d) -> (%ux%u fmt=%u) rc=%d",
+                         inFd, inW, inH, inFmt, info.width, info.height, info.format, errRc);
+            }
+            return errRc;
+        }
+
+        outHandle = newHandle;
+        if (ShouldLogDiag(gReAllocLogCount, false)) {
+            DijunLog("ReAllocMem success in_fd=%d (%dx%d fmt=%d size=%d) -> out_fd=%d (%dx%d fmt=%d stride=%d size=%d)",
+                     inFd, inW, inH, inFmt, inSize,
+                     newHandle->fd, newHandle->width, newHandle->height,
+                     newHandle->format, newHandle->stride, newHandle->size);
+        }
+        return OK;
+    }
+
+    int32_t CloneDmaBufferHandle(const BufferHandle &inHandle,
+                                 BufferHandle *&outHandle) const override
+    {
+        dijun_buf_log::EmitIdentityOnce("CloneDmaBufferHandle");
+        const bool inNull = IsNullRef(&inHandle);
+        const bool outNull = IsNullRef(&outHandle);
+        if (inNull || outNull) {
+            if (ShouldLogDiag(gCloneLogCount, true)) {
+                DijunLog("CloneDmaBufferHandle null_arg in=%d out=%d rc=%d",
+                         inNull ? 1 : 0, outNull ? 1 : 0, NULL_PTR);
+            }
+            return NULL_PTR;
+        }
+
+        int32_t dupMainFd = -1;
+        int32_t dupReserveFds[MAX_RESERVE_FDS]{};
+        int32_t reserveIntCopy[MAX_RESERVE_INTS]{};
+        for (uint32_t i = 0; i < MAX_RESERVE_FDS; ++i) {
+            dupReserveFds[i] = -1;
+        }
+
+        int32_t inFd = -1;
+        int32_t width = 0;
+        int32_t stride = 0;
+        int32_t height = 0;
+        int32_t size = 0;
+        int32_t format = 0;
+        uint64_t usage = 0;
+        uint64_t phyAddr = 0;
+        uint32_t reserveFds = 0;
+        uint32_t reserveInts = 0;
+        uint32_t dupedReserveCount = 0;
+        int dupErr = 0;
+        int32_t errRc = OK;
+
+        {
+            BucketLockGuard guard(HandleBucketLock(inHandle));
+            inFd = inHandle.fd;
+            width = inHandle.width;
+            stride = inHandle.stride;
+            height = inHandle.height;
+            size = inHandle.size;
+            format = inHandle.format;
+            usage = inHandle.usage;
+            phyAddr = inHandle.phyAddr;
+            reserveFds = inHandle.reserveFds;
+            reserveInts = inHandle.reserveInts;
+
+            if ((usage & USE_PROTECTED) != 0ULL || (usage & ~SUPPORTED_USAGE) != 0ULL) {
+                errRc = UNSUPPORTED;
+            } else if (inFd < 0 || width <= 0 || height <= 0 || stride <= 0 || size <= 0 ||
+                       format < 0 || static_cast<uint64_t>(size) > MAX_SIZE ||
+                       reserveFds > MAX_RESERVE_FDS || reserveInts > MAX_RESERVE_INTS) {
+                errRc = INVALID;
+            } else {
+                const uint64_t totalReserve =
+                    static_cast<uint64_t>(reserveFds) + static_cast<uint64_t>(reserveInts);
+                if (totalReserve > (SIZE_MAX - sizeof(BufferHandle)) / sizeof(int32_t)) {
+                    errRc = INVALID;
+                } else {
+                    int32_t srcReserveFds[MAX_RESERVE_FDS]{};
+                    for (uint32_t i = 0; i < reserveFds; ++i) {
+                        srcReserveFds[i] = inHandle.reserve[i];
+                    }
+                    for (uint32_t i = 0; i < reserveInts; ++i) {
+                        reserveIntCopy[i] = inHandle.reserve[reserveFds + i];
+                    }
+                    uint64_t mod = ExtractModifierFromInts(reserveIntCopy, reserveInts);
+                    const bool hasDjmd = (reserveInts >= 3U &&
+                        static_cast<uint32_t>(reserveIntCopy[0]) == DIJUN_BH_RESERVE_MOD_MAGIC);
+                    bool modCorrupt = false;
+                    if (!hasDjmd) {
+                        uint64_t dmtaMod = DIJUN_MOD_LINEAR;
+                        const DmtaModProbe pr = ProbeDmtaModifierTrailer(
+                            inFd, width, height, stride, format, size, dmtaMod);
+                        if (pr == DmtaModProbe::VALID) {
+                            mod = dmtaMod;
+                        } else if (pr == DmtaModProbe::CORRUPT) {
+                            modCorrupt = true;
+                        }
+                    }
+                    if (modCorrupt || !ValidHandleGeometrySnapshot(width, height, stride, size, format,
+                                                                   usage, mod, true)) {
+                        errRc = INVALID;
+                    } else if (!IsOpenFd(inFd)) {
+                        dupErr = errno;
+                        errRc = DupErrorToDispCode(dupErr);
+                    } else {
+                        // Pre-validate all snapshotted source fds before calling F_DUPFD_CLOEXEC.
+                        for (uint32_t i = 0; i < reserveFds; ++i) {
+                            if (!IsOpenFd(srcReserveFds[i])) {
+                                dupErr = (srcReserveFds[i] < 0) ? EBADF : errno;
+                                errRc = DupErrorToDispCode(dupErr);
+                                break;
+                            }
+                        }
+                    }
+                    if (errRc == OK) {
+                        dupMainFd = DupFdCloexec(inFd, dupErr);
+                        if (dupMainFd < 0) {
+                            errRc = DupErrorToDispCode(dupErr);
+                        } else if (CollidesPendingSourceFd(dupMainFd, srcReserveFds, 0U, reserveFds)) {
+                            // A reserve fd was closed concurrently after IsOpenFd and F_DUPFD_CLOEXEC
+                            // recycled its numeric slot; fail closed instead of silently aliasing inFd.
+                            dupErr = EBADF;
+                            errRc = INVALID;
+                        } else {
+                            for (uint32_t i = 0; i < reserveFds; ++i) {
+                                const int d = DupFdCloexec(srcReserveFds[i], dupErr);
+                                if (d < 0) {
+                                    errRc = DupErrorToDispCode(dupErr);
+                                    break;
+                                }
+                                dupReserveFds[i] = static_cast<int32_t>(d);
+                                dupedReserveCount = i + 1U;
+                                if (CollidesPendingSourceFd(d, srcReserveFds, i + 1U, reserveFds)) {
+                                    dupErr = EBADF;
+                                    errRc = INVALID;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        auto rollbackFds = [&]() {
+            for (uint32_t i = 0; i < dupedReserveCount; ++i) {
+                if (dupReserveFds[i] >= 0) {
+                    close(dupReserveFds[i]);
+                    dupReserveFds[i] = -1;
+                }
+            }
+            dupedReserveCount = 0;
+            if (dupMainFd >= 0) {
+                close(dupMainFd);
+                dupMainFd = -1;
+            }
+        };
+
+        if (errRc != OK) {
+            rollbackFds();
+            if (ShouldLogDiag(gCloneLogCount, true)) {
+                DijunLog("CloneDmaBufferHandle failed in_fd=%d w=%d h=%d stride=%d size=%d fmt=%d rfds=%u rints=%u errno=%d rc=%d",
+                         inFd, width, height, stride, size, format, reserveFds, reserveInts, dupErr, errRc);
+            }
+            return errRc;
+        }
+
+        const size_t totalReserve =
+            static_cast<size_t>(reserveFds) + static_cast<size_t>(reserveInts);
+        const size_t allocBytes = sizeof(BufferHandle) + totalReserve * sizeof(int32_t);
+        auto *cloned = static_cast<BufferHandle *>(calloc(1, allocBytes));
+        if (!cloned) {
+            rollbackFds();
+            if (ShouldLogDiag(gCloneLogCount, true)) {
+                DijunLog("CloneDmaBufferHandle calloc failed bytes=%zu rc=%d", allocBytes, NOMEM);
+            }
+            return NOMEM;
+        }
+
+        cloned->fd = dupMainFd;
+        cloned->width = width;
+        cloned->stride = stride;
+        cloned->height = height;
+        cloned->size = size;
+        cloned->format = format;
+        cloned->usage = usage;
+        cloned->virAddr = nullptr; // Independent VMA ownership; never alias inHandle.virAddr
+        cloned->phyAddr = phyAddr;
+        cloned->reserveFds = reserveFds;
+        cloned->reserveInts = reserveInts;
+        for (uint32_t i = 0; i < reserveFds; ++i) {
+            cloned->reserve[i] = dupReserveFds[i];
+        }
+        for (uint32_t i = 0; i < reserveInts; ++i) {
+            cloned->reserve[reserveFds + i] = reserveIntCopy[i];
+        }
+
+        outHandle = cloned;
+        if (ShouldLogDiag(gCloneLogCount, false)) {
+            DijunLog("CloneDmaBufferHandle success in_fd=%d out_fd=%d w=%d h=%d fmt=%d size=%d rfds=%u rints=%u",
+                     inFd, cloned->fd, width, height, format, size, reserveFds, reserveInts);
+        }
+        return OK;
+    }
 };
 
 static_assert(sizeof(BufferHandle) == 56, "BufferHandle ABI size mismatch");
+static_assert(offsetof(BufferHandle, reserve) == sizeof(BufferHandle),
+              "BufferHandle reserve tail offset mismatch");
 static_assert(sizeof(AllocInfo) == 24, "AllocInfo ABI size mismatch");
 static_assert(sizeof(V1_2::ImagePlane) == 16, "ImagePlane ABI size mismatch");
 
@@ -2255,3 +3003,6 @@ extern "C" void dijun_buffer_set_afbc_override_for_test(int mode)
 #endif
 
 } // namespace OHOS::HDI::Display::Buffer::V1_0
+
+#define DIJUN_GRALLOC_PRIV_COMPAT_IMPL 1
+#include "dijun_gralloc_priv_compat.h"

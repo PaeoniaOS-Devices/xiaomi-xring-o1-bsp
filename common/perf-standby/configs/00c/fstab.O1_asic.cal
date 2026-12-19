@@ -7,8 +7,8 @@
 #   /vendor/etc/fstab.O1_asic to prevent DoResizeF2fs umount interference on /data).
 
 # <src>                         <mnt_point>           <type> <mnt_flags>                     <fs_mgr_flags>
-/dev/block/by-name/persist      /mnt/vendor/persist   ext4   ro,nosuid,nodev,noatime,noload  wait
-/dev/block/by-name/nvdata       /mnt/vendor/nvdata    ext4   ro,nosuid,nodev,noatime,noload  wait
-/dev/block/by-name/nvcfg        /mnt/vendor/nvcfg     ext4   ro,nosuid,nodev,noatime,noload  wait
-/dev/block/by-name/protect_f    /mnt/vendor/protect_f ext4   ro,nosuid,nodev,noatime,noload  wait
-/dev/block/by-name/protect_s    /mnt/vendor/protect_s ext4   ro,nosuid,nodev,noatime,noload  wait
+/dev/block/by-name/persist      /mnt/vendor/persist   ext4   ro,nosuid,nodev,noatime,noload,context=u:object_r:dijun_sidecar_file:s0  wait
+/dev/block/by-name/nvdata       /mnt/vendor/nvdata    ext4   ro,nosuid,nodev,noatime,noload,context=u:object_r:dijun_nvdata_file:s0  wait
+/dev/block/by-name/nvcfg        /mnt/vendor/nvcfg     ext4   ro,nosuid,nodev,noatime,noload,context=u:object_r:dijun_nvdata_file:s0  wait
+/dev/block/by-name/protect_f    /mnt/vendor/protect_f ext4   ro,nosuid,nodev,noatime,noload,context=u:object_r:dijun_nvdata_file:s0  wait
+/dev/block/by-name/protect_s    /mnt/vendor/protect_s ext4   ro,nosuid,nodev,noatime,noload,context=u:object_r:dijun_nvdata_file:s0  wait

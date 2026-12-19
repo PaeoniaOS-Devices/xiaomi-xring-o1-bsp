@@ -394,6 +394,11 @@ static void ensure_os4_and_fuses_probed(struct dijun_vpu_hw_ctx *ctx)
             ctx->hw_ops.vcdec_abort = (int32_t (*)(void *))dlsym(ctx->dl_dec, "VCDecAbort");
             ctx->hw_ops.vcdec_abort_after = (int32_t (*)(void *))dlsym(ctx->dl_dec, "VCDecAbortAfter");
             ctx->hw_ops.vcdec_end_of_stream = (int32_t (*)(void *))dlsym(ctx->dl_dec, "VCDecEndOfStream");
+            ctx->hw_ops.dwl_reserve_cmdbuf =
+                (int32_t (*)(const void *, const void *, uint32_t *))dlsym(ctx->dl_dec, "DWLReserveCmdBuf");
+            ctx->hw_ops.dwl_release_cmdbuf =
+                (int32_t (*)(const void *, uint32_t))dlsym(ctx->dl_dec, "DWLReleaseCmdBuf");
+            ctx->hw_ops.dwl_cmdbuf_required = 1;
         }
         if (ctx->dl_enc) {
             ctx->hw_ops.vcenc_get_client_type = (uint32_t (*)(int))dlsym(ctx->dl_enc, "VCEncGetClientType");
@@ -588,7 +593,8 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
     sess->stride_pixels = dijun_vpu_aligned_stride_pixels(req->width, req->color_format);
     sess->slice_height = (req->height + 15u) & ~15u;
     sess->fps = (req->fps >= 1u && req->fps <= 240u) ? req->fps : 30u;
-    sess->bitrate = dijun_vpu_clamp_bitrate_ex(req->bitrate, req->width, sess->fps);
+    uint32_t max_dim = (req->width >= req->height) ? req->width : req->height;
+    sess->bitrate = dijun_vpu_clamp_bitrate_ex(req->bitrate, max_dim, sess->fps);
     uint32_t eff_gop = (req->profile >> 16) & 0xFFFFu;
     if (eff_gop == 0u) eff_gop = sess->fps;
     else if (eff_gop > 300u) eff_gop = 300u;
@@ -677,6 +683,11 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
     resp->active_flags = (sess->ext_pool_mode ? DIJUN_VPU_FLAG_EXT_POOL_MODE : 0u) |
                          (sess->ext_afbc_active ? DIJUN_VPU_FLAG_AFBC_OUT : 0u);
 
+    if (!sess->is_encoder) {
+        __atomic_add_fetch(&ctx->active_dec_sessions, 1u, __ATOMIC_ACQ_REL);
+        sess->dec_count_tracked = 1u;
+    }
+
     *out_sess = sess;
     return 0;
 }
@@ -686,6 +697,11 @@ void dijun_vpu_hw_session_destroy(struct dijun_vpu_hw_ctx *ctx,
 {
     if (!sess) return;
     if (!ctx) ctx = sess->ctx;
+
+    if (ctx && sess->dec_count_tracked) {
+        sess->dec_count_tracked = 0u;
+        __atomic_sub_fetch(&ctx->active_dec_sessions, 1u, __ATOMIC_ACQ_REL);
+    }
 
     pthread_mutex_lock(&sess->op_mu);
     dijun_h264_sw_ctx_free(&sess->sw_h264);

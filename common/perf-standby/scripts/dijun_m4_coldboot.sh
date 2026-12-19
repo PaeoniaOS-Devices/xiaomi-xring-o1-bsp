@@ -1661,7 +1661,7 @@ if [ -x /vendor/bin/dijun_fp_mfp_ctl ] && [ ! -e /data/vendor/disable_w44_mfp_da
 fi
 
 # 7k. Architecture v2.1 12-Topic Convergence: Companion KMods, Runtime Tune, Default Seeds & RES-1 Verify
-for _v21_ko in dijun_hmos_vip_bridge dijun_rekernel_hmos dijun_pps_smartfv_unlock; do
+for _v21_ko in dijun_hmos_vip_bridge dijun_rekernel_hmos; do
     ensure_kmod_safe "$_v21_ko" "${_v21_ko}.ko" ""
 done
 if [ -x /vendor/bin/dijun_opt4_v331_tune_ae.sh ]; then

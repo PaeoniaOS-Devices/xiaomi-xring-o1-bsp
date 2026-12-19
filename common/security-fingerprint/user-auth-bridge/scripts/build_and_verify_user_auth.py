@@ -45,7 +45,7 @@ BASELINE_SO = HMOS_BASE / "w49g-t5-fp-selinux-20261130/out/libuser_auth_interfac
 HDF_HDI_INC = HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/hdi"
 HDF_UTILS_INC = HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/utils"
 
-LLVM_ROOT = HOME / "uniohos-toolchains/llvm"
+LLVM_ROOT = HOME / "paeonia-toolchains/llvm"
 LLVM_BIN = LLVM_ROOT / "bin"
 OHOS_CXX = LLVM_BIN / "clang++"
 LLVM_STRIP = LLVM_BIN / "llvm-strip"

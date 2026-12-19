@@ -202,21 +202,30 @@ enum HksTag {
     HKS_TAG_IMPORT_KEY_TYPE            = (2u << 28) | 25u,
     HKS_TAG_UNWRAP_ALGORITHM_SUITE     = (2u << 28) | 26u,
     HKS_TAG_MGF_DIGEST                 = (2u << 28) | 31u,
-    HKS_TAG_USER_ID                    = (2u << 28) | 302u,
-    HKS_TAG_NO_AUTH_REQUIRED           = (4u << 28) | 303u,
-    HKS_TAG_USER_AUTH_TYPE             = (2u << 28) | 304u,
-    HKS_TAG_AUTH_TOKEN                 = (5u << 28) | 306u,
+    HKS_TAG_USER_ID                    = (2u << 28) | 302u, /* 0x2000012e */
+    HKS_TAG_NO_AUTH_REQUIRED           = (4u << 28) | 303u, /* 0x4000012f */
+    HKS_TAG_USER_AUTH_TYPE             = (2u << 28) | 304u, /* 0x20000130 */
+    HKS_TAG_AUTH_TIMEOUT               = (2u << 28) | 305u, /* 0x20000131: seconds (verified libhuks.z.so & libhuks_service.z.so) */
+    HKS_TAG_AUTH_TOKEN                 = (5u << 28) | 306u, /* 0x50000132 */
+    HKS_TAG_KEY_AUTH_ACCESS_TYPE       = (2u << 28) | 307u, /* 0x20000133: 1=CLEAR_PWD, 2=NEW_BIO, 4=ALWAYS */
+    HKS_TAG_KEY_SECURE_SIGN_TYPE       = (2u << 28) | 308u, /* 0x20000134: 1=WITH_AUTHINFO */
+    HKS_TAG_CHALLENGE_TYPE             = (2u << 28) | 309u, /* 0x20000135: 0=NORMAL, 1=CUSTOM, 2=NONE */
+    HKS_TAG_CHALLENGE_POS              = (2u << 28) | 310u, /* 0x20000136: 0..3 (8B slice offset for CUSTOM) */
+    HKS_TAG_KEY_AUTH_PURPOSE           = (2u << 28) | 311u, /* 0x20000137: subset of key purpose requiring auth */
+    HKS_TAG_FRONT_USER_ID              = (1u << 28) | 312u, /* 0x10000138: int32 foreground userId (ALWAYS_VALID isolation) */
     /* Exact .115 / OHOS SDK native_huks_type.h verified definitions:
      *   0x2000013c = UINT | 316 = HKS_TAG_AUTH_STORAGE_LEVEL (0=DE, 1=CE, 2=ECE, 99=OLD_DE_TMP)
      *   0x1000013d = INT  | 317 = HKS_TAG_SPECIFIC_USER_ID   (int32 osAccountId, e.g. 100) */
     HKS_TAG_AUTH_STORAGE_LEVEL         = (2u << 28) | 316u, /* 0x2000013c: 0=DE, 1=CE, 2=ECE, 99=OLD */
     HKS_TAG_SPECIFIC_USER_ID           = (1u << 28) | 317u, /* 0x1000013d: int32 storage userid (e.g. 100) */
+    HKS_TAG_USER_AUTH_MODE             = (2u << 28) | 319u, /* 0x2000013f */
     HKS_TAG_ATTESTATION_CHALLENGE      = (5u << 28) | 501u,
     HKS_TAG_ATTESTATION_APPLICATION_ID = (5u << 28) | 502u,
     HKS_TAG_ATTESTATION_ID_BRAND       = (5u << 28) | 503u,
     HKS_TAG_ATTESTATION_ID_DEVICE      = (5u << 28) | 504u,
     HKS_TAG_ATTESTATION_ID_PRODUCT     = (5u << 28) | 505u,
     HKS_TAG_ATTESTATION_ID_MODEL       = (5u << 28) | 510u,
+    HKS_TAG_ATTESTATION_MODE           = (2u << 28) | 517u, /* 0x20000205: 0=DEFAULT, 1=ANONYMOUS */
     HKS_TAG_AE_TAG_LEN                 = (2u << 28) | 521u,
     HKS_TAG_AAD                        = (5u << 28) | 527u,
     HKS_TAG_IS_KEY_ALIAS               = (4u << 28) | 1001u,
@@ -229,6 +238,12 @@ enum HksTag {
     HKS_TAG_PAYLOAD_LEN                = (2u << 28) | 10008u,
     HKS_TAG_AE_TAG                     = (5u << 28) | 10009u,
     HKS_TAG_IS_KEY_HANDLE              = (3u << 28) | 10010u,
+    /* Exact API 26 libhuks_service.z.so OnSecUserInfo (0x81e2c..0x81e90) + AddEnrolledInfoInParamSet (0x53518..0x53860):
+     *   0x5000271e = BYTES | 10014 = u32 count + count * { u32 hksUserAuthType (1=FP,2=FACE,4=PIN), u64 enrolledId } (12B/entry)
+     *   0x5000271f = BYTES | 10015 = 8B LE uint64_t secureUid */
+    HKS_TAG_USER_AUTH_ENROLL_ID_INFO   = (5u << 28) | 10014u, /* 0x5000271e */
+    HKS_TAG_USER_AUTH_SECURE_UID       = (5u << 28) | 10015u, /* 0x5000271f */
+    HKS_TAG_USER_AUTH_TYPE_ATL         = (2u << 28) | 10031u, /* 0x2000272f: 1..4 -> ATL1..ATL4 (10000..40000), storage_daemon v1.2 */
     HKS_TAG_OS_VERSION                 = (2u << 28) | 10101u,
     HKS_TAG_OS_PATCHLEVEL              = (2u << 28) | 10102u,
     HKS_TAG_SYMMETRIC_KEY_DATA         = (5u << 28) | 20001u,
@@ -246,6 +261,40 @@ enum HksTag {
     HKS_TAG_CALLING_PKG_TYPE           = (2u << 28) | 30026u, /* 0x2000754a */
 };
 
+/* Compile-time ABI anchors verified against HarmonyOS 7.0 API 26 libhuks.z.so,
+ * libhuks_service.z.so, and OpenHarmony hks_tag.h (prevent silent tag scrambling). */
+DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_TYPE           == 0x20000130u, "HKS_TAG_USER_AUTH_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_AUTH_TIMEOUT             == 0x20000131u, "HKS_TAG_AUTH_TIMEOUT ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_AUTH_TOKEN               == 0x50000132u, "HKS_TAG_AUTH_TOKEN ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_KEY_AUTH_ACCESS_TYPE     == 0x20000133u, "HKS_TAG_KEY_AUTH_ACCESS_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_KEY_SECURE_SIGN_TYPE     == 0x20000134u, "HKS_TAG_KEY_SECURE_SIGN_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_CHALLENGE_TYPE           == 0x20000135u, "HKS_TAG_CHALLENGE_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_CHALLENGE_POS            == 0x20000136u, "HKS_TAG_CHALLENGE_POS ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_KEY_AUTH_PURPOSE         == 0x20000137u, "HKS_TAG_KEY_AUTH_PURPOSE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_FRONT_USER_ID            == 0x10000138u, "HKS_TAG_FRONT_USER_ID ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_AUTH_STORAGE_LEVEL       == 0x2000013cu, "HKS_TAG_AUTH_STORAGE_LEVEL ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_SPECIFIC_USER_ID         == 0x1000013du, "HKS_TAG_SPECIFIC_USER_ID ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_MODE           == 0x2000013fu, "HKS_TAG_USER_AUTH_MODE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_ENROLL_ID_INFO == 0x5000271eu, "HKS_TAG_USER_AUTH_ENROLL_ID_INFO ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_SECURE_UID     == 0x5000271fu, "HKS_TAG_USER_AUTH_SECURE_UID ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_TYPE_ATL       == 0x2000272fu, "HKS_TAG_USER_AUTH_TYPE_ATL ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_ATTESTATION_MODE         == 0x20000205u, "HKS_TAG_ATTESTATION_MODE ABI");
+
+enum HksAttestationMode {
+    HKS_ATTESTATION_MODE_DEFAULT   = 0u,
+    HKS_ATTESTATION_MODE_ANONYMOUS = 1u,
+};
+
+/* OpenHarmony hks_type.h Curve25519 key material header (20B + pubKey + priKey) */
+struct HksKeyMaterial25519 {
+    uint32_t keyAlg;
+    uint32_t keySize;
+    uint32_t pubKeySize;
+    uint32_t priKeySize;
+    uint32_t reserved;
+} __attribute__((packed));
+DIJUN_STATIC_ASSERT(sizeof(struct HksKeyMaterial25519) == 20, "HksKeyMaterial25519 must be 20 bytes");
+
 enum HksKeyAlg {
     HKS_ALG_RSA    = 1,
     HKS_ALG_ECC    = 2,
@@ -258,6 +307,68 @@ enum HksKeyAlg {
     HKS_ALG_X25519 = 101,
     HKS_ALG_ED25519= 102,
 };
+
+/* OHOS HUKS user-auth bitmask (HKS_TAG_USER_AUTH_TYPE) */
+enum HksUserAuthType {
+    HKS_USER_AUTH_TYPE_FINGERPRINT = 1u << 0, /* 1 */
+    HKS_USER_AUTH_TYPE_FACE        = 1u << 1, /* 2 */
+    HKS_USER_AUTH_TYPE_PIN         = 1u << 2, /* 4 */
+    HKS_USER_AUTH_TYPE_TUI_PIN     = 1u << 5, /* 32 */
+};
+
+enum HksChallengeType {
+    HKS_CHALLENGE_TYPE_NORMAL = 0u,
+    HKS_CHALLENGE_TYPE_CUSTOM = 1u,
+    HKS_CHALLENGE_TYPE_NONE   = 2u,
+};
+
+enum HksAuthAccessType {
+    HKS_AUTH_ACCESS_INVALID_CLEAR_PASSWORD = 1u,
+    HKS_AUTH_ACCESS_INVALID_NEW_BIO_ENROLL = 2u,
+    HKS_AUTH_ACCESS_ALWAYS_VALID           = 4u,
+};
+
+/* OHOS UserAuth V4_0::AuthType values embedded inside 140B "DJTK" tokens */
+enum DijunUserAuthTokenType {
+    DIJUN_UA_AUTH_TYPE_PIN          = 1,
+    DIJUN_UA_AUTH_TYPE_FACE         = 2,
+    DIJUN_UA_AUTH_TYPE_FINGERPRINT  = 4,
+    DIJUN_UA_AUTH_TYPE_RECOVERY_KEY = 8,
+    DIJUN_UA_AUTH_TYPE_PRIVATE_PIN  = 16,
+};
+
+#define DIJUN_DJTK_MAGIC                 0x4B544A44u /* "DJTK" */
+#define DIJUN_DJTF_MAGIC                 0x46544A44u /* "DJTF" failure envelope (MUST reject) */
+#define DIJUN_DJTK_VERSION               1u
+#define DIJUN_DJTK_WIRE_SIZE             140u
+#define DIJUN_DJTK_HMAC_KEY_SIZE         32u
+#define DIJUN_DJTK_DOMAIN_STR            "dijun-userauth-token-v1"
+#define DIJUN_DJTK_DOMAIN_LEN            23u
+#define DIJUN_DJTK_DEFAULT_HMAC_KEY_PATH "/data/chipset/el1/userauth/hmac.key"
+
+/* 140-byte UserAuth Stage-B AuthToken wire format (user_auth_interface_service_4_1.cpp) */
+struct dijun_userauth_djtk_token {
+    uint32_t magic;            /* [0..4)   0x4B544A44 ("DJTK") */
+    uint32_t version;          /* [4..8)   1 */
+    int32_t  user_id;          /* [8..12)  OS userId */
+    uint32_t auth_trust_level; /* [12..16) ATL1..ATL4 (10000..40000) */
+    int32_t  auth_type;        /* [16..20) V4_0::AuthType (1=PIN, 2=FACE, 4=FP) */
+    int32_t  auth_mode;        /* [20..24) 0=enroll, 1=auth */
+    uint32_t security_level;   /* [24..28) >= 3 */
+    int32_t  token_type;       /* [28..32) */
+    uint64_t issued_ms;        /* [32..40) CLOCK_BOOTTIME (fallback CLOCK_MONOTONIC) ms */
+    uint64_t secure_uid;       /* [40..48) non-zero UserIAM secureUid */
+    uint64_t enrolled_id;      /* [48..56) non-zero enrolledId */
+    uint64_t credential_id;    /* [56..64) */
+    uint32_t challenge_len;    /* [64..68) <= 32 */
+    uint32_t reserved;         /* [68..72) must be 0 */
+    uint8_t  challenge[32];    /* [72..104) zero-padded past challenge_len */
+    uint32_t pad_align;        /* [104..108) must be 0 (zero-initialized in 108B MAC body) */
+    uint8_t  hmac[32];         /* [108..140) HMAC-SHA256(hmac.key, "dijun-userauth-token-v1" || tok[0..108]) */
+} __attribute__((packed));
+
+DIJUN_STATIC_ASSERT(sizeof(struct dijun_userauth_djtk_token) == DIJUN_DJTK_WIRE_SIZE,
+                    "dijun_userauth_djtk_token must be exactly 140 bytes");
 
 enum HksKeyPurpose {
     HKS_KEY_PURPOSE_ENCRYPT = 1,
@@ -410,6 +521,10 @@ struct dijun_mthw_hdr {
 
 DIJUN_STATIC_ASSERT(sizeof(struct dijun_mthw_hdr) == 72, "dijun_mthw_hdr must be 72 bytes");
 
+#define DIJUN_OUTER_MTHW_FIXED_LEN   352u /* 8B HksParamSet + 10*24B HksParam + 72B mthw_hdr + 32B ext_ref */
+DIJUN_STATIC_ASSERT(8u + 10u * sizeof(struct HksParam) + sizeof(struct dijun_mthw_hdr) + 32u == DIJUN_OUTER_MTHW_FIXED_LEN,
+                    "DIJUN_OUTER_MTHW_FIXED_LEN must equal exact serialized outer MTHW blob size");
+
 /* ============================================================================
  * 4. Gatekeeper / PIN Subsystem Wire Contract (gatekeeper.v1, subsys == 2)
  * ============================================================================ */
@@ -494,8 +609,8 @@ struct dijun_gk_prop_resp {
 #ifndef DIJUN_FP_SENSOR_INFO_JSON
 #define DIJUN_FP_SENSOR_INFO_JSON \
     "{\"sensorType\":\"UNDER_SCREEN_SENSOR\",\"udSensorCenterXInThousandth\":500," \
-    "\"udSensorCenterYInThousandth\":890,\"udSensorRadiusInPx\":128," \
-    "\"udSensorInTouchLocation\":\"underScreenSensorLow\"}"
+    "\"udSensorCenterYInThousandth\":782,\"udSensorRadiusInPx\":92," \
+    "\"udSensorInTouchLocation\":\"underScreenSensorHigh\"}"
 #endif
 
 #ifndef DIJUN_FP_ENROLL_PROGRESS_IDLE_JSON

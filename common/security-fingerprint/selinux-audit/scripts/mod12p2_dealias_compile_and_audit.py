@@ -58,9 +58,9 @@ DEFAULT_FSCK_EROFS = WORKSPACE / "tools/erofs-utils-1.9.4/fsck.erofs"
 CANONICAL_R3_AVC_CIL = BSP_ROOT / "bsp/perf-standby/configs/00c/selinux_delta_mod12_r3_avc.cil"
 CANONICAL_MOD11_W123_CIL = BSP_ROOT / "bsp/peripherals/uwb/configs/mod11_w123_selinux_delta.cil"
 CANONICAL_MOD11_W6_CIL = BSP_ROOT / "bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_mod11_w6.cil"
-SECILC35 = HOME / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
-SEPOL_INC = HOME / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/libsepol-3.10/include"
-LIBSEPOL_A = HOME / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/libsepol-3.10/src/libsepol.a"
+SECILC35 = HOME / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
+SEPOL_INC = HOME / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/libsepol-3.10/include"
+LIBSEPOL_A = HOME / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/libsepol-3.10/src/libsepol.a"
 
 RETIRED_ALIASES = (
     "vendor_modprobe",

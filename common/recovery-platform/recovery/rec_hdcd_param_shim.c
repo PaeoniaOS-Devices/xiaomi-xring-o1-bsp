@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * rec_hdcd_param_shim.c - Zero-dependency musl LD_PRELOAD parameter provider
- * strictly for UniOHOS Recovery standalone `/bin/hdcd` (only loaded AFTER
+ * strictly for PaeoniaOS Recovery standalone `/bin/hdcd` (only loaded AFTER
  * Recovery's 6-digit PBKDF2 PIN gate approves REC_AUTH_DEBUG_SENSITIVE).
  *
  * Rationale: Recovery runs without OpenHarmony `param_service`, so `.115`
@@ -62,9 +62,9 @@ static const shim_kv_t kStaticParams[] = {
     { "persist.hdc.control.file",           "true" },
     { "persist.hdc.control.fport",          "true" },
     { "ohos.boot.sn",                       "DIJUN-HMOS-REC" },
-    { "const.product.name",                 "UniOHOS Recovery" },
+    { "const.product.name",                 "PaeoniaOS Recovery" },
     { "const.product.model",                "Xiaomi 15S Pro (dijun)" },
-    { "const.product.software.version",     "UniOHOS Recovery 1.0.0" },
+    { "const.product.software.version",     "PaeoniaOS Recovery 1.0.0" },
 };
 
 #define SHIM_DYN_SLOTS 16

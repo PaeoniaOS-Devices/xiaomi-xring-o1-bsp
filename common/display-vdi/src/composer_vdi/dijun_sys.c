@@ -263,6 +263,8 @@ int dijun_sys_aod_service_active(int *out_active)
 
 	if (out_active != NULL)
 		*out_active = 0;
+	if (dijun_sys_access(DIJUN_NATIVE_AOD_DISABLE_PATH, F_OK) == 0)
+		return 0;
 
 	if (__atomic_load_n(&s_probed, __ATOMIC_ACQUIRE) == 0) {
 		void *sym = dlsym(RTLD_DEFAULT, "GetParameter");
@@ -278,27 +280,82 @@ int dijun_sys_aod_service_active(int *out_active)
 		return -ENOSYS;
 
 	memset(v_sw, 0, sizeof(v_sw));
-	if (fn("persist.dijun.aod.enable", "", v_sw, (uint32_t)sizeof(v_sw)) > 0) {
-		if (strcmp(v_sw, "0") == 0 || strcmp(v_sw, "false") == 0) {
-			if (out_active != NULL)
-				*out_active = 0;
-			return 0;
-		}
-		if (strcmp(v_sw, "1") == 0 || strcmp(v_sw, "true") == 0) {
-			if (out_active != NULL)
-				*out_active = 1;
-			return 0;
-		}
-	}
+	(void)fn("persist.dijun.aod.enable", "", v_sw, (uint32_t)sizeof(v_sw));
 
 	memset(v_pid, 0, sizeof(v_pid));
-	if (fn("startup.service.ctl.aod_service.pid", "0", v_pid, (uint32_t)sizeof(v_pid)) >= 0) {
-		if (v_pid[0] >= '1' && v_pid[0] <= '9') {
+	(void)fn("startup.service.ctl.aod_service.pid", "0", v_pid, (uint32_t)sizeof(v_pid));
+
+	if (out_active != NULL) {
+		int has_dev_aod = (dijun_sys_access("/dev/aod", F_OK) == 0 ||
+			dijun_sys_access("/data/vendor/display/native_aod_frame.bin", F_OK) == 0) ? 1 : 0;
+
+		*out_active = dijun_vdi_eval_aod_param_active(v_sw, v_pid, has_dev_aod);
+	}
+	return 0;
+}
+
+int dijun_sys_unattended_mode_active(int *out_active)
+{
+	static dijun_ohos_get_param_fn s_get_param;
+	static int s_probed;
+	dijun_ohos_get_param_fn fn;
+	char v_mode[32];
+
+	if (out_active != NULL)
+		*out_active = 0;
+
+	if (__atomic_load_n(&s_probed, __ATOMIC_ACQUIRE) == 0) {
+		void *sym = dlsym(RTLD_DEFAULT, "GetParameter");
+		dijun_ohos_get_param_fn resolved = NULL;
+
+		if (sym != NULL)
+			memcpy(&resolved, &sym, sizeof(sym));
+		__atomic_store_n(&s_get_param, resolved, __ATOMIC_RELEASE);
+		__atomic_store_n(&s_probed, 1, __ATOMIC_RELEASE);
+	}
+	fn = __atomic_load_n(&s_get_param, __ATOMIC_RELAXED);
+	if (fn == NULL)
+		return -ENOSYS;
+
+	memset(v_mode, 0, sizeof(v_mode));
+	if (fn("persist.dijun.unattended_mode", "0", v_mode, (uint32_t)sizeof(v_mode)) >= 0) {
+		if (strcmp(v_mode, "1") == 0 || strcmp(v_mode, "true") == 0 ||
+		    strcmp(v_mode, "enable") == 0) {
 			if (out_active != NULL)
 				*out_active = 1;
 		}
 	}
 	return 0;
+}
+
+int dijun_sys_get_param(const char *key, const char *def, char *val, uint32_t cap)
+{
+	static dijun_ohos_get_param_fn s_get_param;
+	static int s_probed;
+	dijun_ohos_get_param_fn fn;
+	int rc;
+
+	if (key == NULL || key[0] == '\0' || val == NULL || cap < 2u)
+		return -EINVAL;
+	val[0] = '\0';
+
+	if (__atomic_load_n(&s_probed, __ATOMIC_ACQUIRE) == 0) {
+		void *sym = dlsym(RTLD_DEFAULT, "GetParameter");
+		dijun_ohos_get_param_fn resolved = NULL;
+
+		if (sym != NULL)
+			memcpy(&resolved, &sym, sizeof(sym));
+		__atomic_store_n(&s_get_param, resolved, __ATOMIC_RELEASE);
+		__atomic_store_n(&s_probed, 1, __ATOMIC_RELEASE);
+	}
+	fn = __atomic_load_n(&s_get_param, __ATOMIC_RELAXED);
+	if (fn == NULL)
+		return -ENOSYS;
+
+	memset(val, 0, cap);
+	rc = fn(key, def != NULL ? def : "", val, cap);
+	val[cap - 1u] = '\0';
+	return rc >= 0 ? rc : -ENOENT;
 }
 
 const char *dijun_sys_log_primary_path(void)
@@ -496,4 +553,71 @@ void dijun_sys_log(const char *line)
 	log_file_append(line);
 	kmsg_stderr_write(line);
 	pthread_mutex_unlock(&g_log_lock);
+}
+
+typedef int (*dijun_hilog_print_fn)(int type, int level, unsigned int domain,
+	const char *tag, const char *fmt, ...);
+
+void dijun_sys_hilog_mirror(int slot, int level, uint32_t min_interval_ms, const char *line)
+{
+	static dijun_hilog_print_fn s_hilog;
+	static int s_hilog_probed;
+	static uint64_t s_last_ns[DIJUN_HILOG_SLOT_COUNT];
+	static uint32_t s_suppressed[DIJUN_HILOG_SLOT_COUNT];
+	dijun_hilog_print_fn fn;
+	uint64_t now_ns;
+	uint64_t prev_ns;
+	uint64_t min_ns;
+	uint32_t sup;
+	int saved_errno;
+	char msg[448];
+
+	if (line == NULL || line[0] == '\0')
+		return;
+	if (slot < 0 || slot >= DIJUN_HILOG_SLOT_COUNT)
+		slot = DIJUN_HILOG_SLOT_OTHER;
+
+	saved_errno = errno;
+	if (__atomic_load_n(&s_hilog_probed, __ATOMIC_ACQUIRE) == 0) {
+		void *sym = dlsym(RTLD_DEFAULT, "HiLogPrint");
+		dijun_hilog_print_fn resolved = NULL;
+
+		if (sym != NULL)
+			memcpy(&resolved, &sym, sizeof(sym));
+		__atomic_store_n(&s_hilog, resolved, __ATOMIC_RELEASE);
+		__atomic_store_n(&s_hilog_probed, 1, __ATOMIC_RELEASE);
+	}
+	fn = __atomic_load_n(&s_hilog, __ATOMIC_RELAXED);
+	if (fn == NULL) {
+		errno = saved_errno;
+		return;
+	}
+
+	now_ns = dijun_sys_now_ns();
+	min_ns = (uint64_t)min_interval_ms * 1000000ull;
+	if (now_ns != 0ull) {
+		prev_ns = __atomic_load_n(&s_last_ns[slot], __ATOMIC_RELAXED);
+		for (;;) {
+			if (min_ns > 0ull && prev_ns != 0ull &&
+			    (now_ns <= prev_ns || (now_ns - prev_ns) < min_ns)) {
+				(void)__atomic_fetch_add(&s_suppressed[slot], 1u, __ATOMIC_RELAXED);
+				errno = saved_errno;
+				return;
+			}
+			if (now_ns <= prev_ns)
+				break;
+			if (__atomic_compare_exchange_n(&s_last_ns[slot], &prev_ns, now_ns, 1,
+			    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+				break;
+		}
+	}
+	sup = __atomic_exchange_n(&s_suppressed[slot], 0u, __ATOMIC_RELAXED);
+	/* LogType 3 = LOG_CORE (matches composer_host / libdisplay_composer_service_1.5.z.so). */
+	if (sup > 0u) {
+		(void)snprintf(msg, sizeof(msg), "%s (suppressed=%u)", line, (unsigned)sup);
+		(void)fn(3, level, 0xD002515u, "DIJUN_COMPOSER_VDI", "%{public}s", msg);
+	} else {
+		(void)fn(3, level, 0xD002515u, "DIJUN_COMPOSER_VDI", "%{public}s", line);
+	}
+	errno = saved_errno;
 }

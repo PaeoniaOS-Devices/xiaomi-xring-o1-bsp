@@ -1422,6 +1422,7 @@ static void test_e2e_fc72_ab_modes_and_timeout(const char *bridge_bin, const cha
         pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) {
+            close(mfd); /* Do not hold PTY master open across exec so parent close(mfd) sends HUP/EOF */
             prctl(PR_SET_PDEATHSIG, SIGTERM);
             execl(bridge_bin, bridge_bin, "--socket", sock, "--tty", sname,
                   "--allow-self-uid", "--max-h4-sessions", "1", NULL);
@@ -1565,15 +1566,24 @@ static void test_e2e_fc72_ab_modes_and_timeout(const char *bridge_bin, const cha
         const uint8_t rst[4] = { 0x01, 0x03, 0x0c, 0x00 };
         uint64_t t0 = mono_ms();
         assert(write_exact(cfd, rst, sizeof(rst)) == 0);
-        uint8_t dummy = 0U;
-        assert(read_exact(cfd, &dummy, 1U, 1000) == -EIO);
+        /* SEC-2 zero-EOF contract: backend TX timeout emits HCI HW Error + CC(0x03), NOT EOF! */
+        uint8_t ev[11];
+        assert(read_exact(cfd, ev, sizeof(ev), 1000) == 0);
         uint64_t dt = mono_ms() - t0;
         assert(dt >= 120ULL && dt < 700ULL);
+        assert(ev[0] == 0x04 && ev[1] == 0x10 && ev[2] == 0x01 && ev[3] == DIJUN_BT_HW_ERR_TX_TIMEOUT);
+        assert(ev[4] == 0x04 && ev[5] == 0x0e && ev[6] == 0x04 && ev[7] == 0x01 &&
+               ev[8] == 0x03 && ev[9] == 0x0c && ev[10] == HCI_ERR_HARDWARE_FAILURE);
+        /* Socket must stay quiet (no EOF / readLen=0 storm) until peer closes */
+        struct pollfd qfd = { .fd = cfd, .events = POLLIN, .revents = 0 };
+        assert(poll(&qfd, 1, 80) == 0);
         close(cfd);
         int st = 0;
         assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
         char *ltxt = slurp_file(blog);
         assert(strstr(ltxt, "fc72-voice-cfg stage=fwcfg action=write_err") != NULL);
+        assert(strstr(ltxt, "session-fault-hold reason=fc72_fwcfg_err") != NULL);
+        assert(strstr(ltxt, "session-fault-hold-exit reason=peer_eof") != NULL);
         free(ltxt);
         close(shold); close(mfd);
     }
@@ -1689,6 +1699,7 @@ static void *delayed_vendor_op_thread(void *arg)
 typedef struct {
     int          srv_fd;
     unsigned int delay_ms;
+    int          filler_count;
     int          accepted_fd;
 } DelayedAcceptArg;
 
@@ -1696,8 +1707,34 @@ static void *delayed_accept_thread(void *arg)
 {
     DelayedAcceptArg *a = (DelayedAcceptArg *)arg;
     msleep(a->delay_ms);
-    int afd = accept4(a->srv_fd, NULL, NULL, SOCK_CLOEXEC);
-    __atomic_store_n(&a->accepted_fd, afd, __ATOMIC_SEQ_CST);
+    int matched = -1;
+    int total = a->filler_count + 1;
+    for (int i = 0; i < total; ++i) {
+        int afd = accept4(a->srv_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (afd < 0) {
+            break;
+        }
+        uint8_t req[DIJUN_BT_HS_LEN];
+        /* Fillers never write anything; only the final HCI_CHANNEL_OPEN socket sends DBH1 */
+        int to_ms = (i < a->filler_count) ? 0 : 1000;
+        if (to_ms > 0 &&
+            read_exact(afd, req, sizeof(req), to_ms) == 0 &&
+            req[0] == DIJUN_BT_HS_REQ_0 && req[1] == DIJUN_BT_HS_REQ_1 &&
+            req[2] == DIJUN_BT_HS_REQ_2 && req[3] == DIJUN_BT_HS_REQ_3) {
+            const uint8_t ok[DIJUN_BT_HS_LEN] = {
+                DIJUN_BT_HS_OK_0, DIJUN_BT_HS_OK_1, DIJUN_BT_HS_OK_2, DIJUN_BT_HS_OK_3
+            };
+            (void)write_exact(afd, ok, sizeof(ok));
+            matched = afd;
+            break;
+        }
+        close(afd);
+        if (i == 0 && a->filler_count > 1) {
+            /* Give HCI_CHANNEL_OPEN retry loop time to enqueue right after slot opens */
+            msleep(100U);
+        }
+    }
+    __atomic_store_n(&a->accepted_fd, matched, __ATOMIC_SEQ_CST);
     return NULL;
 }
 
@@ -1801,7 +1838,7 @@ static void test_e2e_vendor_dso_8thread_and_lpm_5000(const DijunBtVendorInterfac
 
         /* When server drains one queued slot mid-retry, OPEN recovers with a connected socket */
         setenv("DIJUN_BT_CONNECT_RETRY_MS", "600", 1);
-        DelayedAcceptArg da = { srv, 80U, -1 };
+        DelayedAcceptArg da = { srv, 80U, nfill, -1 };
         pthread_t ath;
         assert(pthread_create(&ath, NULL, delayed_accept_thread, &da) == 0);
         int okfd = -1;
@@ -1899,6 +1936,510 @@ static void test_e2e_vendor_dso_8thread_and_lpm_5000(const DijunBtVendorInterfac
            (unsigned long long)dt_hi);
 }
 
+static int count_pid_fds(pid_t pid)
+{
+    char pdir[64];
+    snprintf(pdir, sizeof(pdir), "/proc/%ld/fd", (long)pid);
+    DIR *d = opendir(pdir);
+    if (!d) {
+        return -1;
+    }
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] != '.') {
+            n++;
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+/* ============================================================================
+ * 12. SEC-2: Sync handshake, /dev/stpbt fail zero-EOF storm guard, dup/partial
+ *     handshake, runtime backend EOF, preemption, concurrent cancel, SIGTERM,
+ *     overlong frame sink, --fault-hold-ms bounds, and daemon fd_delta == 0
+ * ============================================================================ */
+static void test_e2e_sec2_eof_storm_prevention_and_edges(const DijunBtVendorInterfaceT *iface,
+                                                         const char *bridge_bin,
+                                                         const char *tmp)
+{
+    const uint8_t hs_req[4] = {
+        DIJUN_BT_HS_REQ_0, DIJUN_BT_HS_REQ_1, DIJUN_BT_HS_REQ_2, DIJUN_BT_HS_REQ_3
+    };
+    const uint8_t rst[4] = { 0x01, 0x03, 0x0c, 0x00 };
+    const uint8_t ver[4] = { 0x01, 0x01, 0x10, 0x00 };
+    DijunBtVendorCallbacksT good_cb = { sizeof(good_cb), on_bt_init, on_alloc, on_free, on_xmit };
+
+    /* (a) CLI validation for --fault-hold-ms */
+    {
+        char *a_neg[] = { (char *)bridge_bin, (char *)"--fault-hold-ms", (char *)"-1", NULL };
+        char *a_abc[] = { (char *)bridge_bin, (char *)"--fault-hold-ms", (char *)"abc", NULL };
+        char *a_mis[] = { (char *)bridge_bin, (char *)"--fault-hold-ms", NULL };
+        assert(run_cli_expect_exit(bridge_bin, a_neg) == 2);
+        assert(run_cli_expect_exit(bridge_bin, a_abc) == 2);
+        assert(run_cli_expect_exit(bridge_bin, a_mis) == 2);
+    }
+
+    /* (b) Absent /dev/stpbt (ENOENT): vendor HCI_CHANNEL_OPEN fails cleanly (-1),
+     *     raw H4 gets HW Error + CC(0x03) with ZERO EOF storm, dup DBH1 gets DBE,
+     *     new peer preempts stale fault-hold, oversize junk sinks safely, daemon fd_delta == 0 */
+    {
+        char sock[256], blog[256], missing_dev[256];
+        snprintf(sock, sizeof(sock), "%s/s2_miss.s", tmp);
+        snprintf(blog, sizeof(blog), "%s/s2_miss.log", tmp);
+        snprintf(missing_dev, sizeof(missing_dev), "%s/no_stpbt", tmp);
+        (void)unlink(sock); (void)unlink(blog); (void)unlink(missing_dev);
+        setenv("DIJUN_BT_BRIDGE_LOG", blog, 1);
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+            execl(bridge_bin, bridge_bin, "--socket", sock, "--stpbt", missing_dev,
+                  "--no-wait-dev", "--open-retry-ms", "150", "--allow-self-uid", NULL);
+            _exit(127);
+        }
+        assert(wait_for_file(sock, 2000) == 0);
+        msleep(30U);
+        int base_daemon_fds = count_pid_fds(pid);
+        assert(base_daemon_fds > 0);
+
+        /* Vendor DSO: POWER_ON ok, HCI_CHANNEL_OPEN returns -1 (fd == -1, never enters HciWatcher) */
+        assert(iface->init(&good_cb, NULL) == 0);
+        setenv("DIJUN_BT_SOCKET", sock, 1);
+        setenv("DIJUN_BT_CONNECT_RETRY_MS", "1000", 1);
+        assert(iface->op(DIJUN_BT_OP_POWER_ON, NULL) == 0);
+        int vfd = 555;
+        assert(iface->op(DIJUN_BT_OP_HCI_CHANNEL_OPEN, &vfd) == -1 && vfd == -1);
+        iface->cleanup();
+        unsetenv("DIJUN_BT_CONNECT_RETRY_MS");
+
+        /* Handshake client ignoring DBE and repeating DBH1: gets DBE again, zero EOF storm */
+        int hfd = connect_unix_retry(sock, 1000);
+        assert(hfd >= 0);
+        assert(write_exact(hfd, hs_req, 4U) == 0);
+        uint8_t hrsp[4];
+        assert(read_exact(hfd, hrsp, 4U, 1000) == 0);
+        assert(hrsp[0] == 'D' && hrsp[1] == 'B' && hrsp[2] == 'E' && hrsp[3] == (uint8_t)ENOENT);
+        struct pollfd hpfd = { .fd = hfd, .events = POLLIN, .revents = 0 };
+        assert(poll(&hpfd, 1, 120) == 0); /* ZERO premature EOF! */
+        assert(write_exact(hfd, hs_req, 4U) == 0);
+        assert(read_exact(hfd, hrsp, 4U, 1000) == 0);
+        assert(hrsp[0] == 'D' && hrsp[1] == 'B' && hrsp[2] == 'E' && hrsp[3] == (uint8_t)ENOENT);
+        close(hfd);
+
+        /* Raw legacy H4 client: receives HW Error (0x02) + CC(0x03), ZERO EOF over 200ms,
+         * answers follow-up cmd with CC(0x03), swallows >70 KiB overlong/malformed flood */
+        int rfd = connect_unix_retry(sock, 1000);
+        assert(rfd >= 0);
+        assert(write_exact(rfd, rst, 4U) == 0);
+        uint8_t ev[11];
+        assert(read_exact(rfd, ev, sizeof(ev), 1000) == 0);
+        assert(ev[0] == 0x04 && ev[1] == 0x10 && ev[2] == 0x01 && ev[3] == DIJUN_BT_HW_ERR_OPEN_FAIL);
+        assert(ev[4] == 0x04 && ev[5] == 0x0e && ev[6] == 0x04 && ev[7] == 0x01 &&
+               ev[8] == 0x03 && ev[9] == 0x0c && ev[10] == HCI_ERR_HARDWARE_FAILURE);
+        struct pollfd rpfd = { .fd = rfd, .events = POLLIN, .revents = 0 };
+        assert(poll(&rpfd, 1, 200) == 0); /* Simulate H4Protocol::ReadData: 0 readLen=0 events */
+        assert(write_exact(rfd, ver, 4U) == 0);
+        uint8_t cc2[7];
+        assert(read_exact(rfd, cc2, 7U, 1000) == 0);
+        assert(cc2[0] == 0x04 && cc2[1] == 0x0e && cc2[4] == 0x01 && cc2[5] == 0x10 &&
+               cc2[6] == HCI_ERR_HARDWARE_FAILURE);
+        /* Flood 72 KiB (exceeding DIJUN_H4_MAX_FRAME_LEN=65540) starting with ACL max header */
+        uint8_t *big = (uint8_t *)malloc(73728U);
+        assert(big != NULL);
+        memset(big, 0x5a, 73728U);
+        big[0] = 0x02; big[1] = 0x01; big[2] = 0x00; big[3] = 0xff; big[4] = 0xff;
+        big[65540] = 0x99; /* malformed byte right after 65540B frame -> forces sink mode */
+        assert(write_exact(rfd, big, 73728U) == 0);
+        free(big);
+        assert(poll(&rpfd, 1, 100) == 0); /* Still alive, zero EOF storm */
+
+        /* New peer preemption while rfd is still parked in fault-hold */
+        int p2 = connect_unix_retry(sock, 1000);
+        assert(p2 >= 0);
+        assert(write_exact(p2, hs_req, 4U) == 0);
+        assert(read_exact(p2, hrsp, 4U, 1000) == 0);
+        assert(hrsp[0] == 'D' && hrsp[1] == 'B' && hrsp[2] == 'E');
+        close(rfd);
+        close(p2);
+
+        /* Bad handshake prefix ("DX") and stalled partial ("DB") rejected cleanly */
+        int b1 = connect_unix_retry(sock, 1000);
+        assert(b1 >= 0);
+        const uint8_t bad_hs[2] = { 'D', 'X' };
+        assert(write_exact(b1, bad_hs, 2U) == 0);
+        uint8_t dmy = 0;
+        assert(read_exact(b1, &dmy, 1U, 1000) == -EIO);
+        close(b1);
+
+        int b2 = connect_unix_retry(sock, 1000);
+        assert(b2 >= 0);
+        const uint8_t part_hs[2] = { 'D', 'B' };
+        assert(write_exact(b2, part_hs, 2U) == 0);
+        uint64_t pt0 = mono_ms();
+        assert(read_exact(b2, &dmy, 1U, 2000) == -EIO);
+        uint64_t pdt = mono_ms() - pt0;
+        assert(pdt >= 900ULL && pdt < 1800ULL);
+        close(b2);
+
+        msleep(60U);
+        int end_daemon_fds = count_pid_fds(pid);
+        assert(end_daemon_fds == base_daemon_fds);
+
+        /* SIGTERM while parked inside fault-hold exits cleanly with rc=0 and unlinks socket */
+        int sfd = connect_unix_retry(sock, 1000);
+        assert(sfd >= 0);
+        assert(write_exact(sfd, rst, 4U) == 0);
+        assert(read_exact(sfd, ev, sizeof(ev), 1000) == 0);
+        uint64_t st0 = mono_ms();
+        assert(kill(pid, SIGTERM) == 0);
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        assert((mono_ms() - st0) < 1000ULL);
+        close(sfd);
+        assert(access(sock, F_OK) != 0);
+
+        char *ltxt = slurp_file(blog);
+        assert(strstr(ltxt, "sec2=r3p1-sec2-eof-guard-20261207") != NULL);
+        assert(strstr(ltxt, "handshake-fail") != NULL);
+        assert(strstr(ltxt, "session-fault-hold reason=lazy_open_fail") != NULL);
+        assert(strstr(ltxt, "session-fault-hold-exit reason=new_peer") != NULL);
+        assert(strstr(ltxt, "handshake-timeout") != NULL);
+        assert(strstr(ltxt, "session-fault-hold-exit reason=signal") != NULL);
+        free(ltxt);
+    }
+
+    /* (c) EACCES fast-fail (if non-root) + concurrent cancel mid-open_retry_ms + --fault-hold-ms timeout */
+    {
+        char sock[256], blog[256], no_dev[256], perm_dev[256];
+        snprintf(sock, sizeof(sock), "%s/s2_cnc.s", tmp);
+        snprintf(blog, sizeof(blog), "%s/s2_cnc.log", tmp);
+        snprintf(no_dev, sizeof(no_dev), "%s/no_stpbt2", tmp);
+        snprintf(perm_dev, sizeof(perm_dev), "%s/eacces_stpbt", tmp);
+        (void)unlink(sock); (void)unlink(blog); (void)unlink(no_dev); (void)unlink(perm_dev);
+        setenv("DIJUN_BT_BRIDGE_LOG", blog, 1);
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+            execl(bridge_bin, bridge_bin, "--socket", sock, "--stpbt", no_dev,
+                  "--no-wait-dev", "--open-retry-ms", "2500", "--fault-hold-ms", "150",
+                  "--allow-self-uid", NULL);
+            _exit(127);
+        }
+        assert(wait_for_file(sock, 2000) == 0);
+
+        /* Concurrent client close cancels 2500ms open_retry_ms promptly (< 500ms) */
+        int cfd = connect_unix_retry(sock, 1000);
+        assert(cfd >= 0);
+        assert(write_exact(cfd, hs_req, 4U) == 0);
+        msleep(60U);
+        close(cfd);
+
+        /* Concurrent vendor POWER_OFF cancels in-flight handshake promptly */
+        assert(iface->init(&good_cb, NULL) == 0);
+        setenv("DIJUN_BT_SOCKET", sock, 1);
+        setenv("DIJUN_BT_CONNECT_RETRY_MS", "2500", 1);
+        DelayedVendorOpArg doa = { iface, DIJUN_BT_OP_POWER_OFF, 80U };
+        pthread_t cth;
+        assert(pthread_create(&cth, NULL, delayed_vendor_op_thread, &doa) == 0);
+        uint64_t ct0 = mono_ms();
+        int zfd = 42;
+        assert(iface->op(DIJUN_BT_OP_HCI_CHANNEL_OPEN, &zfd) == -1 && zfd == -1);
+        uint64_t cdt = mono_ms() - ct0;
+        pthread_join(cth, NULL);
+        assert(cdt < 600ULL);
+        iface->cleanup();
+        unsetenv("DIJUN_BT_CONNECT_RETRY_MS");
+
+        /* SIGINT clean exit while idle */
+        assert(kill(pid, SIGINT) == 0);
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        /* EACCES fast-fail (non-root) + bounded --fault-hold-ms=150 timeout check */
+        if (geteuid() != 0) {
+            int pf = open(perm_dev, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0000);
+            assert(pf >= 0);
+            close(pf);
+            (void)chmod(perm_dev, 0000);
+            (void)unlink(sock); (void)unlink(blog);
+            pid_t ep = fork();
+            assert(ep >= 0);
+            if (ep == 0) {
+                prctl(PR_SET_PDEATHSIG, SIGTERM);
+                int dn = open("/dev/null", O_WRONLY);
+                if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+                execl(bridge_bin, bridge_bin, "--socket", sock, "--stpbt", perm_dev,
+                      "--no-wait-dev", "--open-retry-ms", "2500", "--fault-hold-ms", "150",
+                      "--allow-self-uid", NULL);
+                _exit(127);
+            }
+            assert(wait_for_file(sock, 2000) == 0);
+            int ef = connect_unix_retry(sock, 1000);
+            assert(ef >= 0);
+            uint64_t et0 = mono_ms();
+            assert(write_exact(ef, hs_req, 4U) == 0);
+            uint8_t hrsp[4];
+            assert(read_exact(ef, hrsp, 4U, 1000) == 0);
+            uint64_t edt = mono_ms() - et0;
+            assert(hrsp[0] == 'D' && hrsp[1] == 'B' && hrsp[2] == 'E' && hrsp[3] == (uint8_t)EACCES);
+            assert(edt < 500ULL); /* Fast-failed EACCES without sleeping 2500ms! */
+            /* Bounded --fault-hold-ms=150 closes after ~150ms */
+            uint8_t dmy = 0;
+            uint64_t ht0 = mono_ms();
+            assert(read_exact(ef, &dmy, 1U, 1000) == -EIO);
+            uint64_t hdt = mono_ms() - ht0;
+            assert(hdt >= 110ULL && hdt < 700ULL);
+            close(ef);
+            assert(kill(ep, SIGTERM) == 0);
+            assert(waitpid(ep, &st, 0) == ep && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            (void)chmod(perm_dev, 0600);
+            (void)unlink(perm_dev);
+        }
+    }
+
+    /* (d) Healthy PTY: split byte-by-byte DBH1, idempotent dup DBH1 (0 extra fds),
+     *     sticky DBH1 + HCI_Reset, then runtime backend EOF -> HW Error + zero-EOF hold */
+    {
+        char sname[128], sock[256], blog[256];
+        int mfd = open_raw_pty(sname, sizeof(sname));
+        snprintf(sock, sizeof(sock), "%s/s2_pty.s", tmp);
+        snprintf(blog, sizeof(blog), "%s/s2_pty.log", tmp);
+        (void)unlink(sock); (void)unlink(blog);
+        setenv("DIJUN_BT_BRIDGE_LOG", blog, 1);
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(mfd); /* Do not hold PTY master open across exec so parent close(mfd) sends HUP/EOF */
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            execl(bridge_bin, bridge_bin, "--socket", sock, "--tty", sname,
+                  "--allow-self-uid", "--max-h4-sessions", "1", NULL);
+            _exit(127);
+        }
+        assert(wait_for_file(sock, 2000) == 0);
+        int cfd = connect_unix_retry(sock, 1000);
+        assert(cfd >= 0);
+        /* Split byte-by-byte DBH1 */
+        for (size_t i = 0; i < 4U; ++i) {
+            assert(write_exact(cfd, &hs_req[i], 1U) == 0);
+            msleep(10U);
+        }
+        uint8_t ok[4];
+        assert(read_exact(cfd, ok, 4U, 1000) == 0 && memcmp(ok, "DBOK", 4U) == 0);
+        int fds_after_open = count_pid_fds(pid);
+        /* Duplicate DBH1 must be idempotent with 0 extra open fds */
+        assert(write_exact(cfd, hs_req, 4U) == 0);
+        assert(read_exact(cfd, ok, 4U, 1000) == 0 && memcmp(ok, "DBOK", 4U) == 0);
+        assert(count_pid_fds(pid) == fds_after_open);
+        /* Sticky duplicate DBH1 + HCI_Reset */
+        uint8_t sticky[8] = { 'D', 'B', 'H', '1', 0x01, 0x03, 0x0c, 0x00 };
+        assert(write_exact(cfd, sticky, 8U) == 0);
+        assert(read_exact(cfd, ok, 4U, 1000) == 0 && memcmp(ok, "DBOK", 4U) == 0);
+        uint8_t rx_cmd[4];
+        assert(read_exact(mfd, rx_cmd, 4U, 1000) == 0 && memcmp(rx_cmd, rst, 4U) == 0);
+        const uint8_t cc_ok[7] = { 0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00 };
+        assert(write_exact(mfd, cc_ok, 7U) == 0);
+        uint8_t cc_rx[7];
+        assert(read_exact(cfd, cc_rx, 7U, 1000) == 0 && memcmp(cc_rx, cc_ok, 7U) == 0);
+
+        /* Trigger runtime backend EOF/HUP by closing PTY master */
+        close(mfd);
+        uint8_t hwe[4];
+        assert(read_exact(cfd, hwe, 4U, 1000) == 0);
+        assert(hwe[0] == 0x04 && hwe[1] == 0x10 && hwe[2] == 0x01 && hwe[3] == DIJUN_BT_HW_ERR_BACKEND_IO);
+        /* dev_fd must have been closed immediately (fd count decreased by 1) */
+        msleep(30U);
+        assert(count_pid_fds(pid) == fds_after_open - 1);
+        /* Zero EOF storm on client_fd */
+        struct pollfd cpfd = { .fd = cfd, .events = POLLIN, .revents = 0 };
+        assert(poll(&cpfd, 1, 150) == 0);
+        /* Follow-up HCI command gets CC(0x03) */
+        assert(write_exact(cfd, ver, 4U) == 0);
+        assert(read_exact(cfd, cc_rx, 7U, 1000) == 0 && cc_rx[6] == HCI_ERR_HARDWARE_FAILURE);
+        /* Real peer close tears down bridge cleanly */
+        close(cfd);
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+        char *ltxt = slurp_file(blog);
+        assert(strstr(ltxt, "handshake-dup status=ok") != NULL);
+        assert(strstr(ltxt, "session-fault-hold-exit reason=peer_eof") != NULL);
+        free(ltxt);
+    }
+
+    printf("[PASS] test_e2e_sec2_eof_storm_prevention_and_edges\n");
+}
+
+/* ============================================================================
+ * 12. W6 P1-06/P1-07: dijun_bt_bridge LHDC V5 H4 Proxy Toggle & 100% Transparent
+ *     SBC/AAC/LDAC/L2HC Full Wire Replay over Real PTY <-> UDS
+ * ============================================================================ */
+static size_t bt_mk_acl_l2cap(uint16_t h, uint16_t cid, const uint8_t *pay, size_t plen, uint8_t *out)
+{
+    out[0] = HCI_PKT_ACL;
+    out[1] = (uint8_t)(h & 0xFFu);
+    out[2] = (uint8_t)((h >> 8) & 0xFFu);
+    uint16_t alen = (uint16_t)(4u + plen);
+    out[3] = (uint8_t)(alen & 0xFFu);
+    out[4] = (uint8_t)((alen >> 8) & 0xFFu);
+    out[5] = (uint8_t)(plen & 0xFFu);
+    out[6] = (uint8_t)((plen >> 8) & 0xFFu);
+    out[7] = (uint8_t)(cid & 0xFFu);
+    out[8] = (uint8_t)((cid >> 8) & 0xFFu);
+    if (plen > 0u && pay) memcpy(out + 9, pay, plen);
+    return 9u + plen;
+}
+
+static void test_e2e_lhdcv5_h4_proxy_toggle_and_transparent_replay(const char *bridge_bin, const char *tmp)
+{
+    const uint16_t H = 0x0044u;
+    const uint8_t hs_req[4] = { 'D', 'B', 'H', '1' };
+    uint8_t ok[4];
+
+    /* Helper payloads: L2CAP signaling channel 0x0040 <-> 0x0050 */
+    const uint8_t creq[8]  = { 0x02, 1, 4, 0, 0x19, 0x00, 0x40, 0x00 };
+    const uint8_t crsp[12] = { 0x03, 1, 8, 0, 0x50, 0x00, 0x40, 0x00, 0, 0, 0, 0 };
+    /* SBC / AAC / LDAC / L2HC SET_CONFIGURATION frames (MUST pass 100% unmodified!) */
+    const uint8_t set_sbc[16]  = { 0x30, 0x03, 0x04, 0x04, 0x01, 0, 0x07, 6, 0x00, 0x00, 0x21, 0x15, 2, 53, 0, 0 };
+    const uint8_t set_aac[16]  = { 0x40, 0x03, 0x08, 0x04, 0x01, 0, 0x07, 8, 0x00, 0x02, 0x80, 0x01, 0x04, 0x84, 0xE2, 0x00 };
+    const uint8_t set_ldac[18] = { 0x50, 0x03, 0x0C, 0x04, 0x01, 0, 0x07, 10, 0x00, 0xFF,
+                                   0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x04, 0x01 };
+    const uint8_t set_l2hc[18] = { 0x60, 0x03, 0x10, 0x04, 0x01, 0, 0x07, 10, 0x00, 0xFF,
+                                   0x7D, 0x02, 0x00, 0x00, 0x37, 0x4C, 0x01, 0x02 };
+
+    /* Part A: --lhdcv5-proxy ON -> SBC/AAC/LDAC/L2HC 100% byte-identical transparent passthrough,
+     *         AND HiResBt LHDC V5 SEP 5 transparently rewritten on wire! */
+    {
+        char sname[128], sock[256], blog[256];
+        int mfd = open_raw_pty(sname, sizeof(sname));
+        snprintf(sock, sizeof(sock), "%s/lhdc_on.s", tmp);
+        snprintf(blog, sizeof(blog), "%s/lhdc_on.log", tmp);
+        (void)unlink(sock); (void)unlink(blog);
+        setenv("DIJUN_BT_BRIDGE_LOG", blog, 1);
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(mfd);
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            execl(bridge_bin, bridge_bin, "--socket", sock, "--tty", sname,
+                  "--lhdcv5-proxy", "--allow-self-uid", "--max-h4-sessions", "1", NULL);
+            _exit(127);
+        }
+        assert(wait_for_file(sock, 2000) == 0);
+        int cfd = connect_unix_retry(sock, 1000);
+        assert(cfd >= 0);
+        assert(write_exact(cfd, hs_req, 4U) == 0);
+        assert(read_exact(cfd, ok, 4U, 1000) == 0 && memcmp(ok, "DBOK", 4U) == 0);
+
+        uint8_t tx[128], rx[128];
+        size_t n = bt_mk_acl_l2cap(H, 0x0001u, creq, sizeof(creq), tx);
+        assert(write_exact(cfd, tx, n) == 0 && read_exact(mfd, rx, n, 1000) == 0 && memcmp(tx, rx, n) == 0);
+        n = bt_mk_acl_l2cap(H, 0x0001u, crsp, sizeof(crsp), tx);
+        assert(write_exact(mfd, tx, n) == 0 && read_exact(cfd, rx, n, 1000) == 0 && memcmp(tx, rx, n) == 0);
+
+        /* Non-LHDC headsets: SBC, AAC, LDAC, L2HC MUST arrive 100% byte-identical! */
+        const uint8_t *non_lhdc[4] = { set_sbc, set_aac, set_ldac, set_l2hc };
+        const size_t non_lhdc_len[4] = { 14u, 16u, 18u, 18u };
+        for (int i = 0; i < 4; i++) {
+            n = bt_mk_acl_l2cap(H, 0x0050u, non_lhdc[i], non_lhdc_len[i], tx);
+            assert(write_exact(cfd, tx, n) == 0);
+            assert(read_exact(mfd, rx, n, 1000) == 0);
+            assert(memcmp(tx, rx, n) == 0);
+        }
+
+        /* Disconnect non-LHDC headset (HCI Disconnection Complete 0x05) so proxy resets cleanly */
+        const uint8_t disc_evt[7] = { 0x04, 0x05, 0x04, 0x00, (uint8_t)(H & 0xFFu), (uint8_t)(H >> 8), 0x13 };
+        assert(write_exact(mfd, disc_evt, sizeof(disc_evt)) == 0 &&
+               read_exact(cfd, rx, sizeof(disc_evt), 1000) == 0 &&
+               memcmp(disc_evt, rx, sizeof(disc_evt)) == 0);
+
+        /* Reconnect new LHDC V5 headset L2CAP signaling channel & advertise HiResBt LHDC V5 on SEP 5 */
+        n = bt_mk_acl_l2cap(H, 0x0001u, creq, sizeof(creq), tx);
+        assert(write_exact(cfd, tx, n) == 0 && read_exact(mfd, rx, n, 1000) == 0 && memcmp(tx, rx, n) == 0);
+        n = bt_mk_acl_l2cap(H, 0x0001u, crsp, sizeof(crsp), tx);
+        assert(write_exact(mfd, tx, n) == 0 && read_exact(cfd, rx, n, 1000) == 0 && memcmp(tx, rx, n) == 0);
+
+        const uint8_t gcap_cmd[3] = { 0x20, 0x0C, (uint8_t)(5u << 2) };
+        n = bt_mk_acl_l2cap(H, 0x0050u, gcap_cmd, sizeof(gcap_cmd), tx);
+        assert(write_exact(cfd, tx, n) == 0 && read_exact(mfd, rx, n, 1000) == 0);
+
+        const uint8_t gcap_rsp[19] = {
+            0x22, 0x0C, 0x01, 0, 0x07, 13, 0x00, 0xFF,
+            0x3A, 0x05, 0x00, 0x00, 0x35, 0x4C, 0x35, 0x37, 0x31, 0x40, 0x00
+        };
+        n = bt_mk_acl_l2cap(H, 0x0040u, gcap_rsp, sizeof(gcap_rsp), tx);
+        assert(write_exact(mfd, tx, n) == 0 && read_exact(cfd, rx, n, 1000) == 0 && memcmp(tx, rx, n) == 0);
+
+        /* Host sends SBC SET_CONFIGURATION (14B payload) -> bridge rewrites to LHDC V5 SEP 5! */
+        n = bt_mk_acl_l2cap(H, 0x0050u, set_sbc, 14u, tx);
+        assert(write_exact(cfd, tx, n) == 0);
+        uint8_t hdr5[5];
+        assert(read_exact(mfd, hdr5, 5u, 1000) == 0 && hdr5[0] == HCI_PKT_ACL);
+        uint16_t rew_alen = (uint16_t)hdr5[3] | ((uint16_t)hdr5[4] << 8);
+        assert(rew_alen > 18u && rew_alen < 80u);
+        assert(read_exact(mfd, rx, rew_alen, 1000) == 0);
+        /* Rewritten AVDTP ACP SEID == 5 and HiResBt VID 0x053A / CID 0x4C35 present */
+        assert(((rx[4 + 2] >> 2) & 0x3Fu) == 5u);
+        assert(rx[rew_alen - 11] == 0x3Au && rx[rew_alen - 10] == 0x05u &&
+               rx[rew_alen - 7] == 0x35u && rx[rew_alen - 6] == 0x4Cu);
+
+        close(cfd);
+        close(mfd);
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        char *ltxt = slurp_file(blog);
+        assert(strstr(ltxt, "lhdcv5_proxy=1") != NULL);
+        free(ltxt);
+    }
+
+    /* Part B: Default (no --lhdcv5-proxy) -> lhdcv5_proxy=0 & zero rewrite even when LHDC V5 SEP advertised */
+    {
+        char sname[128], sock[256], blog[256];
+        int mfd = open_raw_pty(sname, sizeof(sname));
+        snprintf(sock, sizeof(sock), "%s/lhdc_off.s", tmp);
+        snprintf(blog, sizeof(blog), "%s/lhdc_off.log", tmp);
+        (void)unlink(sock); (void)unlink(blog);
+        setenv("DIJUN_BT_BRIDGE_LOG", blog, 1);
+        unsetenv("DIJUN_BT_LHDCV5_PROXY");
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(mfd);
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            execl(bridge_bin, bridge_bin, "--socket", sock, "--tty", sname,
+                  "--allow-self-uid", "--max-h4-sessions", "1", NULL);
+            _exit(127);
+        }
+        assert(wait_for_file(sock, 2000) == 0);
+        int cfd = connect_unix_retry(sock, 1000);
+        assert(cfd >= 0);
+        assert(write_exact(cfd, hs_req, 4U) == 0 && read_exact(cfd, ok, 4U, 1000) == 0);
+        uint8_t tx[128], rx[128];
+        size_t n = bt_mk_acl_l2cap(H, 0x0050u, set_sbc, 14u, tx);
+        assert(write_exact(cfd, tx, n) == 0 && read_exact(mfd, rx, n, 1000) == 0 && memcmp(tx, rx, n) == 0);
+        close(cfd);
+        close(mfd);
+        int st = 0;
+        assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        char *ltxt = slurp_file(blog);
+        assert(strstr(ltxt, "lhdcv5_proxy=0") != NULL);
+        free(ltxt);
+    }
+
+    printf("[PASS] test_e2e_lhdcv5_h4_proxy_toggle_and_transparent_replay\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) {
@@ -1934,6 +2475,8 @@ int main(int argc, char **argv)
     test_e2e_vendor_dso_8thread_and_lpm_5000(iface, bridge_bin, tmp, vlog);
     test_e2e_pty_20_toggles_and_800ms_watchdog(iface, bridge_bin, tmp);
     test_e2e_fc72_ab_modes_and_timeout(bridge_bin, tmp);
+    test_e2e_sec2_eof_storm_prevention_and_edges(iface, bridge_bin, tmp);
+    test_e2e_lhdcv5_h4_proxy_toggle_and_transparent_replay(bridge_bin, tmp);
 
     iface->cleanup();
     dlclose(dl);

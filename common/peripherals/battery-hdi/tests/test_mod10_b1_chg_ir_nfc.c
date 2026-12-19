@@ -1009,6 +1009,24 @@ static void *kmod_eval_worker(void *arg)
 
 void mod10_run_kmod_tests(void)
 {
+    /* 0. R4P10 P0-03: module defaults MUST stay conservative safe (disabled by default) */
+    M10_CHECK(!enable_pps_div4 && !enable_smart_fv_zero,
+              "P0-03: kmod defaults enable_pps_div4=false & enable_smart_fv_zero=false");
+    memset(&g_mpd, 0, sizeof(g_mpd));
+    g_mock_v_fv = (struct mca_votable){ .name = "smartchg_delta_fv", .present = true, .client_smart_batt = 30, .client_smart_chg = 20 };
+    g_mock_v_s = (struct mca_votable){ .name = "div4_single", .present = true };
+    g_mock_v_m = (struct mca_votable){ .name = "div4_multi", .present = true };
+    g_mpd.pd_type = DIJUN_XM_CHARGER_TYPE_PPS;
+    g_mpd.svid = 0x291au;
+    g_mpd.batt_auth = 1;
+    mock_set_single_apdo(5000u, 20000u, 5000u);
+    dijun_enforce_smart_fv_zero_locked();
+    dijun_enforce_pps_div4_unlock_locked();
+    M10_CHECK(g_mpd.verified == 0 && g_pps_unlock_count == 0u &&
+              g_mock_v_fv.client_smart_batt == 30 && g_mock_v_fv.client_smart_chg == 20 &&
+              g_pps_disabled_noop_count >= 1u && g_smartfv_disabled_noop_count >= 1u,
+              "P0-03: default-disabled kmod performs zero promotion and zero smart_fv intervention");
+
     /* 1. Defect #1: strictly event-driven, poll_ms == 0, exact OS4.0.5.0 MCA event numbers */
     M10_CHECK(poll_ms == 0u, "kmod poll_ms == 0 (no periodic polling)");
     M10_CHECK(DIJUN_MCA_EVENT_USB_DISCONNECT == 0ul && DIJUN_MCA_EVENT_USB_CONNECT == 1ul,

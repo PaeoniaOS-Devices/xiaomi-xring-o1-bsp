@@ -68,18 +68,40 @@
                         <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_HOA_ORDER3_FUMA" bufferSize="61440" supportDevices="Speaker_Out, Bt_A2DP_Offload_Out, Nearlink_Out" />
                     </streamProps>
                     <attributes>
-                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_MULTICHANNEL|AUDIO_OUTPUT_FLAG_COMPRESS_OFFLOAD"/>
+                        <attribute name="flag" value="AUDIO_OUTPUT_FLAG_MULTICHANNEL"/>
                     </attributes>
                 </pipe>
                 <pipe name="direct_output" role="output">
                     <paProp lib="libmodule-hdi-sink.z.so" role="sink"/>
                     <streamProps>
+                        <streamProp format="s24le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="5292" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="44100" channelLayout="CH_LAYOUT_MONO" bufferSize="2646" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="5760" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="2880" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="10584" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="88200" channelLayout="CH_LAYOUT_MONO" bufferSize="5292" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="11520" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="96000" channelLayout="CH_LAYOUT_MONO" bufferSize="5760" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="21168" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="176400" channelLayout="CH_LAYOUT_MONO" bufferSize="10584" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="23040" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="192000" channelLayout="CH_LAYOUT_MONO" bufferSize="11520" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="46080" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s24le" sampleRates="384000" channelLayout="CH_LAYOUT_MONO" bufferSize="23040" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="44100" channelLayout="CH_LAYOUT_STEREO" bufferSize="7056" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="44100" channelLayout="CH_LAYOUT_MONO" bufferSize="3528" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                         <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_STEREO" bufferSize="7680" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                         <streamProp format="s32le" sampleRates="48000" channelLayout="CH_LAYOUT_MONO" bufferSize="3840" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="88200" channelLayout="CH_LAYOUT_STEREO" bufferSize="14112" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="88200" channelLayout="CH_LAYOUT_MONO" bufferSize="7056" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                         <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_STEREO" bufferSize="15360" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                         <streamProp format="s32le" sampleRates="96000" channelLayout="CH_LAYOUT_MONO" bufferSize="7680" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="176400" channelLayout="CH_LAYOUT_STEREO" bufferSize="28224" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="176400" channelLayout="CH_LAYOUT_MONO" bufferSize="14112" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                         <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_STEREO" bufferSize="30720" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                         <streamProp format="s32le" sampleRates="192000" channelLayout="CH_LAYOUT_MONO" bufferSize="15360" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="384000" channelLayout="CH_LAYOUT_STEREO" bufferSize="61440" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
+                        <streamProp format="s32le" sampleRates="384000" channelLayout="CH_LAYOUT_MONO" bufferSize="30720" supportDevices="Hifi_Headset_Out, Nearlink_Out"/>
                     </streamProps>
                     <attributes>
                         <attribute name="flag" value="AUDIO_OUTPUT_FLAG_HD|AUDIO_OUTPUT_FLAG_DIRECT"/>
@@ -248,7 +270,7 @@
             <devices>
                 <device name="Speaker_Out" type="DEVICE_TYPE_SPEAKER" pin="PIN_OUT_SPEAKER" role="output" supportPipes="primary_output,multichannel_output,primary_output_interphone,tts_out"/>
                 <device name="Earpiece_Out" type="DEVICE_TYPE_EARPIECE" pin="PIN_OUT_EARPIECE" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
-                <device name="Hifi_Headset_Out" type="DEVICE_TYPE_USB_HEADSET" pin="PIN_OUT_USB_EXT" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
+                <device name="Hifi_Headset_Out" type="DEVICE_TYPE_USB_HEADSET" pin="PIN_OUT_USB_EXT" role="output" supportPipes="primary_output,direct_output,primary_output_interphone,tts_out"/>
                 <device name="Wired_Headset_Out" type="DEVICE_TYPE_WIRED_HEADSET" pin="PIN_OUT_HEADSET" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
                 <device name="Wired_Headphones_Out" type="DEVICE_TYPE_WIRED_HEADPHONES" pin="PIN_OUT_HEADPHONE" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>
                 <device name="Bt_SCO_Out" type="DEVICE_TYPE_BLUETOOTH_SCO" pin="PIN_OUT_BLUETOOTH_SCO" role="output" supportPipes="primary_output,primary_output_interphone,tts_out"/>

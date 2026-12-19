@@ -105,20 +105,46 @@ def test_mod08p4_dual_fstab_and_init_timing() -> None:
         assert not re.search(r"/data/(app|service|chipset)/el\d", c), f"Forbidden ELx touch in fs: {c}"
         assert "bootevent.dijun.sidecar.ready" not in c, "sidecar.ready must never be set in fs"
 
-    # Exact ordering in fs: kmod.ready -> mkdirs -> rm stale pre_el1 -> pre_el1 -> wait pre_el1 -> sidecar_init -> tee_ready_wait -> wait tee.ready
-    idx_kmod = fs_cmds.index("wait /dev/.dijun_kmod.ready 8")
+    # Exact ordering in fs:
+    #   chained 5s kmod.ready (defeats OHOS init WaitForFile 5s clamp) -> mkdirs ->
+    #   explicit restorecon /data/vendor/dijun & /data/local/tmp (defeats DoMkDir stale EEXIST bug) ->
+    #   rm stale pre_el1 -> pre_el1 -> wait pre_el1 -> sidecar_init -> tee_ready_wait ->
+    #   chained 7x5s (=35s) tee.ready (defeats OHOS init WaitForFile 5s clamp)
+    for c in fs_cmds:
+        m_w = re.match(r"^wait\s+\S+\s+(\d+)$", c)
+        if m_w:
+            assert int(m_w.group(1)) <= 5, f"OHOS init WaitForFile clamps >5s to 5s; must chain <=5s waits: {c}"
+    kmod_wait_idxs = [i for i, c in enumerate(fs_cmds) if c == "wait /dev/.dijun_kmod.ready 5"]
+    tee_wait_idxs = [i for i, c in enumerate(fs_cmds) if c == "wait /dev/.dijun_tee.ready 5"]
+    assert len(kmod_wait_idxs) >= 2, f"Expected >=2 chained 5s kmod waits, got {len(kmod_wait_idxs)}"
+    assert len(tee_wait_idxs) >= 7, f"Expected >=7 chained 5s (35s) tee waits, got {len(tee_wait_idxs)}"
+    idx_kmod = kmod_wait_idxs[-1]
+    idx_rc_vd = fs_cmds.index("restorecon /data/vendor/dijun")
+    idx_rc_lt = fs_cmds.index("restorecon /data/local/tmp")
     idx_rm = fs_cmds.index("rm /data/vendor/dijun/.seed_pre_el1_ready")
     idx_pre = fs_cmds.index("start dijun_data_seed_pre_el1")
     idx_wpre = fs_cmds.index("wait /data/vendor/dijun/.seed_pre_el1_ready 5")
     idx_sci = fs_cmds.index("start dijun_sidecar_init")
     idx_tee = fs_cmds.index("start dijun_tee_ready_wait")
-    idx_wtee = fs_cmds.index("wait /dev/.dijun_tee.ready 15")
+    idx_wtee = tee_wait_idxs[0]
+    assert idx_kmod < idx_rc_vd < idx_rm and idx_kmod < idx_rc_lt < idx_rm, "fs restorecon ordering violated"
     assert idx_kmod < idx_rm < idx_pre < idx_wpre < idx_sci < idx_tee < idx_wtee, "fs barrier ordering violated"
 
     # Zero duplicate start dijun_sidecar_init in param:startup.service.ctl.dijun_data_seed=5
     seed5 = sc_jobs["param:startup.service.ctl.dijun_data_seed=5"]
     assert "start dijun_sidecar_init" not in seed5, "Duplicate start dijun_sidecar_init in dijun_data_seed=5"
     assert "start dijun_sidecar_wait" in seed5
+    # R8-r4 (0010): remove 0007's 3 chipset_init-failing restorecon /data/service/el1/public/huks_service*
+    # lines (already labeled by system_b PID 1 in post-fs-data) while retaining early start huks_service.
+    for c in seed5:
+        assert not c.startswith("restorecon /data/service/el1/public/huks_service"), (
+            f"Forbidden chipset_init huks_service restorecon in dijun_data_seed=5: {c}"
+        )
+    expected_huks_tail = [
+        "start dijun_sidecar_wait",
+        "start huks_service",
+    ]
+    assert seed5[-2:] == expected_huks_tail, f"dijun_data_seed=5 tail mismatch: {seed5}"
 
     # bootevent.dijun.sidecar.ready=true ONLY triggered by full dijun_sidecar_wait=5, NEVER tee_ready_wait
     assert "param:startup.service.ctl.dijun_tee_ready_wait=5" not in sc_jobs
@@ -136,6 +162,8 @@ def test_mod08p4_dual_fstab_and_init_timing() -> None:
         "--tee-only",
         "--ready-file",
         "/dev/.dijun_tee.ready",
+        "--timeout-ms",
+        "30000",
     ]
     assert sc_svcs["dijun_ril_wait"]["path"] == ["/vendor/bin/dijun_sidecar_wait", "--wait-rild"]
 

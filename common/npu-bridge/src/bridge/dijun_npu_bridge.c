@@ -2582,6 +2582,17 @@ static int npu_handle_set_freq_Locked(struct dijun_npu_state *st,
     return 0;
 }
 
+static void npu_close_rx_fds(int *fds, uint16_t nfds)
+{
+    if (!fds) return;
+    for (uint16_t i = 0u; i < nfds && i < DIJUN_NPU_MAX_FDS; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+            fds[i] = -1;
+        }
+    }
+}
+
 static void npu_serve_client(int cfd)
 {
     pthread_mutex_lock(&g_npu.lock);
@@ -2594,15 +2605,20 @@ static void npu_serve_client(int cfd)
         memset(&req_hdr, 0, sizeof(req_hdr));
         uint8_t req_buf[DIJUN_NPU_MAX_PAYLOAD];
         int fds[DIJUN_NPU_MAX_FDS];
-        for (uint16_t i = 0; i < DIJUN_NPU_MAX_FDS; i++) fds[i] = -1;
+        for (uint16_t i = 0u; i < DIJUN_NPU_MAX_FDS; i++) fds[i] = -1;
         uint16_t nfds = 0u;
 
         int rrc = dijun_npu_recv_msg(cfd, &req_hdr, req_buf, sizeof(req_buf), fds, &nfds);
         if (rrc != 0) break;
 
+        uint8_t resp_buf[DIJUN_NPU_MAX_PAYLOAD];
+        uint32_t resp_len = 0u;
+        int32_t status = 0;
+
         if (req_hdr.msg_type == DIJUN_NPU_MSG_PING_PONG) {
-            for (uint16_t i = 0; i < nfds; i++) {
-                if (fds[i] >= 0) close(fds[i]);
+            if (nfds != 0u) {
+                status = -EINVAL;
+                goto send_and_cleanup;
             }
             struct dijun_npu_hdr pong;
             dijun_npu_hdr_init(&pong, DIJUN_NPU_MSG_PING_PONG, req_hdr.opcode,
@@ -2611,14 +2627,18 @@ static void npu_serve_client(int cfd)
             (void)dijun_npu_send_msg(cfd, &pong, NULL, NULL, 0u);
             continue;
         }
-
-        uint8_t resp_buf[DIJUN_NPU_MAX_PAYLOAD];
-        uint32_t resp_len = 0u;
-        int32_t status = 0;
+        if (req_hdr.msg_type != DIJUN_NPU_MSG_REQ) {
+            status = -EPROTO;
+            goto send_and_cleanup;
+        }
 
         pthread_mutex_lock(&g_npu.lock);
         switch (req_hdr.opcode) {
         case DIJUN_NPU_OP_PROBE_STATUS: {
+            if (nfds != 0u) {
+                status = -EINVAL;
+                break;
+            }
             int force = 0;
             if (req_hdr.payload_len >= sizeof(uint32_t)) {
                 uint32_t f = 0u;
@@ -2633,7 +2653,7 @@ static void npu_serve_client(int cfd)
             break;
         }
         case DIJUN_NPU_OP_EVAL_AIAWB_GATE: {
-            if (req_hdr.payload_len < sizeof(struct dijun_npu_gate_req)) {
+            if (nfds != 0u || req_hdr.payload_len < sizeof(struct dijun_npu_gate_req)) {
                 status = -EINVAL;
                 break;
             }
@@ -2662,7 +2682,7 @@ static void npu_serve_client(int cfd)
             break;
         }
         case DIJUN_NPU_OP_LOAD_MODEL: {
-            if (req_hdr.payload_len < sizeof(struct dijun_npu_load_req)) {
+            if (nfds > 1u || req_hdr.payload_len < sizeof(struct dijun_npu_load_req)) {
                 status = -EINVAL;
                 break;
             }
@@ -2718,7 +2738,7 @@ static void npu_serve_client(int cfd)
             break;
         }
         case DIJUN_NPU_OP_UNLOAD_MODEL: {
-            if (req_hdr.payload_len < sizeof(struct dijun_npu_unload_req)) {
+            if (nfds != 0u || req_hdr.payload_len < sizeof(struct dijun_npu_unload_req)) {
                 status = -EINVAL;
                 break;
             }
@@ -2732,7 +2752,7 @@ static void npu_serve_client(int cfd)
             break;
         }
         case DIJUN_NPU_OP_SET_FREQ: {
-            if (req_hdr.payload_len < sizeof(struct dijun_npu_freq_req)) {
+            if (nfds != 0u || req_hdr.payload_len < sizeof(struct dijun_npu_freq_req)) {
                 status = -EINVAL;
                 break;
             }
@@ -2750,9 +2770,8 @@ static void npu_serve_client(int cfd)
         }
         pthread_mutex_unlock(&g_npu.lock);
 
-        for (uint16_t i = 0; i < nfds; i++) {
-            if (fds[i] >= 0) close(fds[i]);
-        }
+send_and_cleanup:
+        npu_close_rx_fds(fds, nfds);
 
         struct dijun_npu_hdr resp_hdr;
         dijun_npu_hdr_init(&resp_hdr, DIJUN_NPU_MSG_RESP, req_hdr.opcode,

@@ -16,11 +16,14 @@
 #include "dijun_fp_diag.h"
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <errno.h>
 #include <new>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace OHOS {
@@ -30,7 +33,71 @@ namespace V2_0 {
 
 namespace {
 
+#ifndef HDF_ERR_INVALID_PARAM
+#define HDF_ERR_INVALID_PARAM (-3)
+#endif
+
 static constexpr const char *kFpDiagRole = "mod08-wsa-fp-vdi-20261205";
+
+using FpHiLogPrintFn = int (*)(int, int, unsigned int, const char *, const char *, ...);
+static pthread_once_t g_fp_hilog_once = PTHREAD_ONCE_INIT;
+static FpHiLogPrintFn g_fp_hilog_fn = nullptr;
+static std::atomic<uint64_t> g_fp_hilog_last_ms{0ULL};
+static std::atomic<uint32_t> g_fp_hilog_sup{0u};
+
+static void fp_vdi_resolve_hilog(void)
+{
+    void *sym = dlsym(RTLD_DEFAULT, "HiLogPrint");
+    if (sym != nullptr) {
+        std::memcpy(&g_fp_hilog_fn, &sym, sizeof(g_fp_hilog_fn));
+    }
+}
+
+static uint64_t fp_vdi_mono_ms(void)
+{
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        uint64_t ms = static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+                      static_cast<uint64_t>(ts.tv_nsec / 1000000L);
+        return ms ? ms : 1ULL;
+    }
+    return 1ULL;
+}
+
+static void fp_vdi_hilog(int level, bool bypass_rl, const char *fmt, ...)
+{
+    (void)pthread_once(&g_fp_hilog_once, fp_vdi_resolve_hilog);
+    if (g_fp_hilog_fn == nullptr || fmt == nullptr) {
+        return;
+    }
+    uint32_t sup = 0u;
+    if (!bypass_rl) {
+        uint64_t now = fp_vdi_mono_ms();
+        uint64_t prev = g_fp_hilog_last_ms.load(std::memory_order_acquire);
+        if (prev != 0ULL && now >= prev && (now - prev) < 100ULL) {
+            g_fp_hilog_sup.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        if (!g_fp_hilog_last_ms.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+            g_fp_hilog_sup.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        sup = g_fp_hilog_sup.exchange(0u, std::memory_order_acq_rel);
+    }
+    char buf[320];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
+    }
+    if (sup > 0u) {
+        (void)g_fp_hilog_fn(3, level, 0xD002405U, "DIJUN_FP_VDI", "%{public}s sup=%{public}u", buf, sup);
+    } else {
+        (void)g_fp_hilog_fn(3, level, 0xD002405U, "DIJUN_FP_VDI", "%{public}s", buf);
+    }
+}
 
 enum FpHdiPropertyType : int32_t {
     kPropAuthSubType    = 1, /* Framework ATTR_PIN_SUB_TYPE (100021 / 0x186b5) */
@@ -191,7 +258,9 @@ static std::vector<uint8_t> packFpResultAttributes(const struct dijun_fp_async_e
     out.reserve(160);
     uint32_t rcU32 = static_cast<uint32_t>(effRc);
     uint32_t remU32 = static_cast<uint32_t>(ev.remain_attempts < 0 ? 0 : ev.remain_attempts);
-    uint32_t frzSec = ev.lockout_duration_ms > 0 ? static_cast<uint32_t>((ev.lockout_duration_ms + 999) / 1000) : 0u;
+    /* Preserve exact millisecond precision in TLV 100010 (ATTR_LOCKOUT_DURATION) so UserAuth
+     * lockout deadline strictly matches GetProperty (zero +1s ceiling rounding drift). */
+    uint32_t lockMs = ev.lockout_duration_ms > 0 ? static_cast<uint32_t>(ev.lockout_duration_ms) : 0u;
     appendFpAttrTlv(out, 100001u, &rcU32, 4u);
 
     uint8_t sig[sizeof(uint64_t) + sizeof(ev.auth_token)];
@@ -211,13 +280,13 @@ static std::vector<uint8_t> packFpResultAttributes(const struct dijun_fp_async_e
         std::memcpy(failTok.hmac, kFailTag, sizeof(kFailTag));
         std::memcpy(failTok.hmac + 8, &rcU32, 4u);
         std::memcpy(failTok.hmac + 12, &remU32, 4u);
-        std::memcpy(failTok.hmac + 16, &frzSec, 4u);
+        std::memcpy(failTok.hmac + 16, &lockMs, 4u);
         std::memcpy(sig + sizeof(uint64_t), &failTok, sizeof(failTok));
     }
     appendFpAttrTlv(out, 100004u, sig, static_cast<uint32_t>(sizeof(sig)));
     appendFpAttrTlv(out, 100008u, &tid, static_cast<uint32_t>(sizeof(uint64_t)));
     appendFpAttrTlv(out, 100009u, &remU32, 4u);
-    appendFpAttrTlv(out, 100010u, &frzSec, 4u);
+    appendFpAttrTlv(out, 100010u, &lockMs, 4u);
     return out;
 }
 
@@ -229,10 +298,10 @@ static std::vector<uint8_t> packFpCommandAttributes(int32_t resultCode,
     out.reserve(64u + extraLen);
     uint32_t rcU32 = static_cast<uint32_t>(resultCode);
     uint32_t remU32 = 5u;
-    uint32_t frzSec = 0u;
+    uint32_t lockMs = 0u;
     appendFpAttrTlv(out, 100001u, &rcU32, 4u);
     appendFpAttrTlv(out, 100009u, &remU32, 4u);
-    appendFpAttrTlv(out, 100010u, &frzSec, 4u);
+    appendFpAttrTlv(out, 100010u, &lockMs, 4u);
     if (extraPayload != nullptr && extraLen > 0u) {
         appendFpAttrTlv(out, 100023u, extraPayload, extraLen);
     }
@@ -339,11 +408,17 @@ static void dispatch_fp_evt(const struct dijun_sc_hdr *hdr,
                                static_cast<unsigned long long>(ev.schedule_id),
                                static_cast<unsigned long long>(ev.template_id),
                                static_cast<unsigned>(ev.auth_token.version), denyReason);
+            fp_vdi_hilog(6, true, "SECURITY_BLOCK sched_lo=0x%04x ver=%u reason=%s -> rc=1",
+                         static_cast<unsigned>(ev.schedule_id & 0xFFFFULL),
+                         static_cast<unsigned>(ev.auth_token.version), denyReason);
         }
         dijun_fp_diag::Log(kFpDiagRole, "OnResult sched=%llu rc=%d remain=%d lockMs=%d hbm=%u",
                            static_cast<unsigned long long>(ev.schedule_id),
                            effRc, ev.remain_attempts,
                            ev.lockout_duration_ms, ev.oled_hbm_spot);
+        fp_vdi_hilog(effRc == 0 ? 4 : 5, false, "OnResult sched_lo=0x%04x rc=%d remain=%d lockMs=%d",
+                     static_cast<unsigned>(ev.schedule_id & 0xFFFFULL),
+                     effRc, ev.remain_attempts, ev.lockout_duration_ms);
         if (ctx->cb != nullptr) {
             ctx->cb->OnResult(effRc, packFpResultAttributes(ev, effRc));
         }
@@ -456,12 +531,53 @@ static void parse_extra_challenge_inner(uint64_t scheduleId,
     }
 }
 
+struct AsyncOpControl {
+    std::atomic<uint32_t> refs{1u};
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> drain_on_stop{true};
+    const uint64_t generation;
+
+    explicit AsyncOpControl(uint64_t gen) : generation(gen) {}
+
+    void retain()
+    {
+        refs.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void release()
+    {
+        if (refs.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            delete this;
+        }
+    }
+};
+
+struct BufferedFpEvt {
+    struct dijun_sc_hdr hdr;
+    uint8_t payload[1024];
+};
+
+struct WorkerNode {
+    pthread_t tid;
+    AsyncOpControl *ctrl;
+    WorkerNode *next;
+};
+
 struct AsyncWaitArg {
     int fd;
     sptr<IExecutorCallback> cb;
     sptr<ISaCommandCallback> sa_cb;
     bool keep_open_after_result;
-    std::atomic<bool> *stop_flag;
+    AsyncOpControl *ctrl;
+    std::vector<BufferedFpEvt> early_evts;
+};
+
+struct MutexGuard {
+    pthread_mutex_t *mu;
+    explicit MutexGuard(pthread_mutex_t *m) : mu(m) { pthread_mutex_lock(mu); }
+    ~MutexGuard() { pthread_mutex_unlock(mu); }
+    MutexGuard(const MutexGuard &) = delete;
+    MutexGuard &operator=(const MutexGuard &) = delete;
 };
 
 static void *fp_async_wait_thread(void *raw)
@@ -469,10 +585,24 @@ static void *fp_async_wait_thread(void *raw)
     auto *arg = static_cast<AsyncWaitArg *>(raw);
     FpEventDispatchCtx dctx{arg->cb, arg->sa_cb};
     uint8_t buf[1024];
-    while (!arg->stop_flag->load(std::memory_order_acquire)) {
+    bool finished_normal = false;
+    /* P1-21: Dispatch any early async events captured during startPendingAsyncOp()
+     * strictly outside op_mu_/mu_ in exact FIFO order before reading further socket events. */
+    for (size_t i = 0; i < arg->early_evts.size(); ++i) {
+        const BufferedFpEvt &be = arg->early_evts[i];
+        dispatch_fp_evt(&be.hdr, be.payload, be.hdr.payload_len, &dctx);
+        struct dijun_fp_async_evt ev;
+        if (unpack_fp_async_evt(be.payload, be.hdr.payload_len, ev)) {
+            if (ev.evt_kind == DIJUN_FP_EVT_RESULT && !arg->keep_open_after_result) {
+                finished_normal = true;
+                break;
+            }
+        }
+    }
+    while (!finished_normal && !arg->ctrl->stop_flag.load(std::memory_order_acquire)) {
         struct dijun_sc_hdr hdr;
         std::memset(&hdr, 0, sizeof(hdr));
-        int rc = dijun_fp_sock_recv(arg->fd, &hdr, buf, sizeof(buf), 200);
+        int rc = dijun_fp_sock_recv(arg->fd, &hdr, buf, sizeof(buf), 20);
         if (rc == -ETIMEDOUT) {
             continue;
         }
@@ -484,25 +614,32 @@ static void *fp_async_wait_thread(void *raw)
             struct dijun_fp_async_evt ev;
             if (unpack_fp_async_evt(buf, hdr.payload_len, ev)) {
                 if (ev.evt_kind == DIJUN_FP_EVT_RESULT && !arg->keep_open_after_result) {
-                    close(arg->fd);
-                    delete arg;
-                    return nullptr;
+                    finished_normal = true;
+                    break;
                 }
             }
         }
     }
-    /* Drain any queued async events (e.g., Cancel OnResult(2)) before closing socket */
-    for (int drain = 0; drain < 4; ++drain) {
-        struct dijun_sc_hdr hdr;
-        std::memset(&hdr, 0, sizeof(hdr));
-        if (dijun_fp_sock_recv(arg->fd, &hdr, buf, sizeof(buf), 25) != 0) {
-            break;
-        }
-        if (hdr.msg_type == DIJUN_MSG_ASYNC_EVT) {
-            dispatch_fp_evt(&hdr, buf, hdr.payload_len, &dctx);
+    /* Drain any queued async events (e.g., Cancel OnResult(2)) ONLY when requested by Cancel */
+    if (!finished_normal && arg->ctrl->drain_on_stop.load(std::memory_order_acquire)) {
+        for (int drain = 0; drain < 4; ++drain) {
+            struct dijun_sc_hdr hdr;
+            std::memset(&hdr, 0, sizeof(hdr));
+            if (dijun_fp_sock_recv(arg->fd, &hdr, buf, sizeof(buf), 25) != 0) {
+                break;
+            }
+            if (hdr.msg_type == DIJUN_MSG_ASYNC_EVT) {
+                dispatch_fp_evt(&hdr, buf, hdr.payload_len, &dctx);
+                struct dijun_fp_async_evt ev;
+                if (unpack_fp_async_evt(buf, hdr.payload_len, ev) &&
+                    ev.evt_kind == DIJUN_FP_EVT_RESULT && !arg->keep_open_after_result) {
+                    break;
+                }
+            }
         }
     }
     close(arg->fd);
+    arg->ctrl->release();
     delete arg;
     return nullptr;
 }
@@ -513,13 +650,22 @@ class GoodixUltrasonicExecutorImpl final : public IAllInOneExecutor {
 public:
     GoodixUltrasonicExecutorImpl()
     {
+        pthread_mutex_init(&op_mu_, nullptr);
         pthread_mutex_init(&mu_, nullptr);
+        pthread_cond_init(&joiners_cv_, nullptr);
     }
 
     ~GoodixUltrasonicExecutorImpl() override
     {
-        joinPendingWorker();
+        stopAndReapWorkersUnlocked(false);
+        pthread_mutex_lock(&mu_);
+        while (joiners_inflight_ > 0) {
+            pthread_cond_wait(&joiners_cv_, &mu_);
+        }
+        pthread_mutex_unlock(&mu_);
+        pthread_cond_destroy(&joiners_cv_);
         pthread_mutex_destroy(&mu_);
+        pthread_mutex_destroy(&op_mu_);
     }
 
     int32_t GetExecutorInfo(ExecutorInfo &info) override
@@ -537,6 +683,7 @@ public:
         if (rc != 0 || rlen < minInfoLen) {
             int32_t err = rc != 0 ? rc : -EIO;
             dijun_fp_diag::Log(kFpDiagRole, "GetExecutorInfo err rc=%d rlen=%u waitMs=%d", err, rlen, waitMs);
+            fp_vdi_hilog(6, false, "GetExecutorInfo err rc=%d rlen=%u waitMs=%d", err, rlen, waitMs);
             return err;
         }
         markSidecarReadyAndFlushDeferred();
@@ -585,6 +732,9 @@ public:
         int32_t rc = startPendingAsyncOp(DIJUN_FP_OP_ENROLL_START, &req, sizeof(req), callbackObj, false);
         dijun_fp_diag::Log(kFpDiagRole, "Enroll sched=%llu uid=%u rc=%d",
                            static_cast<unsigned long long>(scheduleId), user_id, rc);
+        if (rc != 0) {
+            fp_vdi_hilog(5, false, "Enroll err uid=%u rc=%d", user_id, rc);
+        }
         return rc;
     }
 
@@ -615,6 +765,10 @@ public:
         int32_t rc = startPendingAsyncOp(DIJUN_FP_OP_AUTHENTICATE, &req, sizeof(req), callbackObj, false);
         dijun_fp_diag::Log(kFpDiagRole, "Authenticate sched=%llu uid=%u tmpls=%zu rc=%d",
                            static_cast<unsigned long long>(scheduleId), user_id, templateIdList.size(), rc);
+        if (rc != 0) {
+            fp_vdi_hilog(5, false, "Authenticate err uid=%u tmpls=%zu rc=%d",
+                         user_id, templateIdList.size(), rc);
+        }
         return rc;
     }
 
@@ -644,14 +798,29 @@ public:
 
     int32_t Cancel(uint64_t scheduleId) override
     {
-        struct dijun_fp_cancel_req req = { scheduleId };
-        uint32_t rlen = 0;
-        int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
-                                             DIJUN_FP_OP_CANCEL,
-                                             &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr, 1200);
-        joinPendingWorker();
-        dijun_fp_diag::Log(kFpDiagRole, "Cancel sched=%llu rc=%d",
-                           static_cast<unsigned long long>(scheduleId), rc);
+        int32_t rc = 0;
+        uint64_t gen_snap = 0ULL;
+        WorkerNode *to_join = nullptr;
+        {
+            MutexGuard op_lk(&op_mu_);
+            struct dijun_fp_cancel_req req = { scheduleId };
+            uint32_t rlen = 0;
+            rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
+                                         DIJUN_FP_OP_CANCEL,
+                                         &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr, 1200);
+            /* P1-21: Mark cancel & detach old worker control blocks under mu_, then release
+             * BOTH mu_ and op_mu_ BEFORE calling pthread_join to prevent callback reentrancy deadlock. */
+            to_join = detachWorkersForJoinLocked(true, true);
+            gen_snap = op_generation_;
+        }
+        joinAndReleaseWorkersUnlocked(to_join);
+        dijun_fp_diag::Log(kFpDiagRole, "Cancel sched=%llu gen=%llu rc=%d",
+                           static_cast<unsigned long long>(scheduleId),
+                           static_cast<unsigned long long>(gen_snap), rc);
+        if (rc != 0) {
+            fp_vdi_hilog(5, false, "Cancel err sched_lo=0x%04x rc=%d",
+                         static_cast<unsigned>(scheduleId & 0xFFFFULL), rc);
+        }
         return rc;
     }
 
@@ -676,6 +845,7 @@ public:
                                              DIJUN_FP_OP_DELETE,
                                              &req, sizeof(req), nullptr, 0, &rlen, nullptr, nullptr, 1500);
         dijun_fp_diag::Log(kFpDiagRole, "Delete cnt=%u rc=%d", req.template_count, rc);
+        fp_vdi_hilog(rc == 0 ? 4 : 5, false, "Delete cnt=%u rc=%d", req.template_count, rc);
         return rc;
     }
 
@@ -821,6 +991,7 @@ public:
         if (rc != 0 || rlen < minPropLen) {
             int32_t err = rc != 0 ? rc : -EIO;
             dijun_fp_diag::Log(kFpDiagRole, "GetProperty err rc=%d rlen=%u mask=0x%x", err, rlen, mask);
+            fp_vdi_hilog(5, false, "GetProperty err rc=%d rlen=%u mask=0x%x", err, rlen, mask);
             return err;
         }
         markSidecarReadyAndFlushDeferred();
@@ -875,9 +1046,32 @@ public:
     {
         struct dijun_fp_delete_req req;
         std::memset(&req, 0, sizeof(req));
-        req.template_count = static_cast<uint32_t>(templateIdList.size() > 8 ? 8 : templateIdList.size());
-        for (uint32_t i = 0; i < req.template_count; ++i) {
-            req.template_ids[i] = templateIdList[i];
+        constexpr size_t kMaxCachedTemplates = sizeof(req.template_ids) / sizeof(req.template_ids[0]);
+        static_assert(kMaxCachedTemplates == 8u, "dijun_fp_delete_req::template_ids capacity must be 8");
+        if (templateIdList.size() > kMaxCachedTemplates) {
+            dijun_fp_diag::Log(kFpDiagRole,
+                               "SetCachedTemplates reject oversized cnt=%zu max=%zu rc=%d",
+                               templateIdList.size(), kMaxCachedTemplates, HDF_ERR_INVALID_PARAM);
+            return HDF_ERR_INVALID_PARAM;
+        }
+        for (size_t i = 0u; i < templateIdList.size(); ++i) {
+            const uint64_t tid = templateIdList[i];
+            if (tid == 0ULL) {
+                dijun_fp_diag::Log(kFpDiagRole,
+                                   "SetCachedTemplates reject zero_tid idx=%zu cnt=%zu rc=%d",
+                                   i, templateIdList.size(), HDF_ERR_INVALID_PARAM);
+                return HDF_ERR_INVALID_PARAM;
+            }
+            bool dup = false;
+            for (uint32_t j = 0u; j < req.template_count; ++j) {
+                if (req.template_ids[j] == tid) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                req.template_ids[req.template_count++] = tid;
+            }
         }
         uint32_t rlen = 0;
         int32_t rc = dijun_fp_sock_rpc_retry(DIJUN_FP_SOCK_NAME, DIJUN_SUBSYS_FP,
@@ -896,6 +1090,7 @@ public:
             dijun_fp_diag::Log(kFpDiagRole, "SetCachedTemplates deferred_coldboot=1 cnt=%u rc=0", req.template_count);
             return 0;
         }
+        fp_vdi_hilog(5, false, "SetCachedTemplates err cnt=%u rc=%d", req.template_count, rc);
         return rc;
     }
 
@@ -917,21 +1112,92 @@ private:
         return ret;
     }
 
-    void joinPendingWorker()
+    /* Caller may hold op_mu_ (must NOT hold mu_). NEVER calls pthread_join while holding any lock.
+     * Moves self-worker to retired_workers_ to avoid self-join deadlock on callback reentrancy. */
+    WorkerNode *detachWorkersForJoinLocked(bool stop_active, bool drain_on_stop)
     {
-        pthread_t th = 0;
-        bool need_join = false;
+        const pthread_t self = pthread_self();
+        WorkerNode *to_join = nullptr;
         pthread_mutex_lock(&mu_);
-        if (has_worker_) {
-            worker_stop_.store(true, std::memory_order_release);
-            th = worker_th_;
-            has_worker_ = false;
-            need_join = true;
+        if (stop_active && active_worker_ != nullptr) {
+            WorkerNode *cur = active_worker_;
+            active_worker_ = nullptr;
+            if (cur->ctrl != nullptr) {
+                cur->ctrl->drain_on_stop.store(drain_on_stop, std::memory_order_release);
+                cur->ctrl->stop_flag.store(true, std::memory_order_release);
+            }
+            if (pthread_equal(self, cur->tid) != 0) {
+                cur->next = retired_workers_;
+                retired_workers_ = cur;
+            } else {
+                cur->next = to_join;
+                to_join = cur;
+            }
+        }
+        WorkerNode **pp = &retired_workers_;
+        while (*pp != nullptr) {
+            WorkerNode *cur = *pp;
+            if (pthread_equal(self, cur->tid) != 0) {
+                pp = &cur->next;
+                continue;
+            }
+            *pp = cur->next;
+            if (cur->ctrl != nullptr) {
+                cur->ctrl->stop_flag.store(true, std::memory_order_release);
+            }
+            cur->next = to_join;
+            to_join = cur;
+        }
+        if (to_join != nullptr) {
+            ++joiners_inflight_;
         }
         pthread_mutex_unlock(&mu_);
-        if (need_join) {
-            pthread_join(th, nullptr);
+        return to_join;
+    }
+
+    /* Caller must NOT hold op_mu_ or mu_. */
+    void joinAndReleaseWorkersUnlocked(WorkerNode *to_join)
+    {
+        if (to_join == nullptr) {
+            return;
         }
+        while (to_join != nullptr) {
+            WorkerNode *cur = to_join;
+            to_join = cur->next;
+            (void)pthread_join(cur->tid, nullptr);
+            if (cur->ctrl != nullptr) {
+                cur->ctrl->release();
+            }
+            delete cur;
+        }
+        pthread_mutex_lock(&mu_);
+        --joiners_inflight_;
+        if (joiners_inflight_ == 0) {
+            pthread_cond_broadcast(&joiners_cv_);
+        }
+        pthread_mutex_unlock(&mu_);
+    }
+
+    void stopAndReapWorkersUnlocked(bool drain_on_stop)
+    {
+        WorkerNode *to_join = detachWorkersForJoinLocked(true, drain_on_stop);
+        joinAndReleaseWorkersUnlocked(to_join);
+    }
+
+    void retireActiveWorkerNonBlockingLocked(bool drain_on_stop)
+    {
+        pthread_mutex_lock(&mu_);
+        if (active_worker_ != nullptr) {
+            WorkerNode *cur = active_worker_;
+            active_worker_ = nullptr;
+            if (cur->ctrl != nullptr) {
+                cur->ctrl->drain_on_stop.store(drain_on_stop, std::memory_order_release);
+                cur->ctrl->stop_flag.store(true, std::memory_order_release);
+            }
+            cur->next = retired_workers_;
+            retired_workers_ = cur;
+        }
+        pthread_mutex_unlock(&mu_);
     }
 
     void latchDeferredScreenCmd(const struct dijun_fp_screen_cmd_req &req)
@@ -997,71 +1263,136 @@ private:
                                 const sptr<IExecutorCallback> &cb,
                                 bool keep_open_after_result)
     {
-        joinPendingWorker();
-        int fd = dijun_fp_sock_connect_retry(DIJUN_FP_SOCK_NAME, resolveColdbootRpcWaitMs(2500, 5000));
-        if (fd < 0) {
-            return fd;
-        }
-        markSidecarReadyAndFlushDeferred();
-        int rc = dijun_fp_sock_send(fd, DIJUN_SUBSYS_FP, DIJUN_MSG_REQ, opcode, 1u, req, req_len);
-        if (rc != 0) {
-            close(fd);
-            return rc;
-        }
-        /* Drain any immediate async event that arrived BEFORE or AFTER DIJUN_MSG_RESP */
-        FpEventDispatchCtx dctx{cb, getSaCb()};
-        bool got_resp = false;
-        bool already_finished = false;
-        uint8_t rx[1024];
-        for (int iter = 0; iter < 8 && !got_resp; ++iter) {
-            struct dijun_sc_hdr rhdr;
-            std::memset(&rhdr, 0, sizeof(rhdr));
-            rc = dijun_fp_sock_recv(fd, &rhdr, rx, sizeof(rx), 5000);
-            if (rc != 0) {
-                close(fd);
-                return rc;
-            }
-            if (rhdr.msg_type == DIJUN_MSG_ASYNC_EVT) {
-                dispatch_fp_evt(&rhdr, rx, rhdr.payload_len, &dctx);
-                struct dijun_fp_async_evt ev;
-                if (unpack_fp_async_evt(rx, rhdr.payload_len, ev) && ev.evt_kind == DIJUN_FP_EVT_RESULT) {
-                    already_finished = true;
-                }
-            } else if (rhdr.msg_type == DIJUN_MSG_RESP) {
-                if (rhdr.status != 0) {
+        /* P1-21:
+         * 1. Stop & reap any previous non-self worker OUTSIDE op_mu_ (no lock-held pthread_join).
+         * 2. Hold op_mu_ ONLY for RPC setup + buffering early async events + spawning worker.
+         * 3. NEVER invoke external callbacks (OnTip/OnResult/OnSaCommands) while holding op_mu_ or mu_. */
+        stopAndReapWorkersUnlocked(false);
+
+        std::vector<BufferedFpEvt> sync_dispatch_evts;
+        sptr<ISaCommandCallback> sa_cb_snap;
+        int32_t ret_rc = 0;
+        WorkerNode *extra_reap = nullptr;
+
+        {
+            MutexGuard op_lk(&op_mu_);
+            /* Retire any worker installed concurrently while we waited for op_mu_ without joining under lock */
+            retireActiveWorkerNonBlockingLocked(false);
+
+            int fd = dijun_fp_sock_connect_retry(DIJUN_FP_SOCK_NAME, resolveColdbootRpcWaitMs(2500, 5000));
+            if (fd < 0) {
+                ret_rc = fd;
+                extra_reap = detachWorkersForJoinLocked(false, false);
+            } else {
+                markSidecarReadyAndFlushDeferred();
+                int rc = dijun_fp_sock_send(fd, DIJUN_SUBSYS_FP, DIJUN_MSG_REQ, opcode, 1u, req, req_len);
+                if (rc != 0) {
                     close(fd);
-                    return rhdr.status;
+                    ret_rc = rc;
+                    extra_reap = detachWorkersForJoinLocked(false, false);
+                } else {
+                    /* Buffer any early async events arriving before DIJUN_MSG_RESP; never call cb under op_mu_! */
+                    std::vector<BufferedFpEvt> early_evts;
+                    bool got_resp = false;
+                    bool already_finished = false;
+                    bool io_err = false;
+                    for (int iter = 0; iter < 8 && !got_resp; ++iter) {
+                        BufferedFpEvt be;
+                        std::memset(&be, 0, sizeof(be));
+                        rc = dijun_fp_sock_recv(fd, &be.hdr, be.payload, sizeof(be.payload), 5000);
+                        if (rc != 0) {
+                            close(fd);
+                            ret_rc = rc;
+                            io_err = true;
+                            break;
+                        }
+                        if (be.hdr.msg_type == DIJUN_MSG_ASYNC_EVT) {
+                            early_evts.push_back(be);
+                            struct dijun_fp_async_evt ev;
+                            if (unpack_fp_async_evt(be.payload, be.hdr.payload_len, ev) &&
+                                ev.evt_kind == DIJUN_FP_EVT_RESULT) {
+                                already_finished = true;
+                            }
+                        } else if (be.hdr.msg_type == DIJUN_MSG_RESP) {
+                            if (be.hdr.status != 0) {
+                                close(fd);
+                                ret_rc = be.hdr.status;
+                                io_err = true;
+                                break;
+                            }
+                            got_resp = true;
+                        }
+                    }
+
+                    if (io_err) {
+                        /* Dispatch any valid async events captured prior to error outside op_mu_ if needed */
+                        extra_reap = detachWorkersForJoinLocked(false, false);
+                    } else if (already_finished && !keep_open_after_result) {
+                        close(fd);
+                        sa_cb_snap = getSaCb();
+                        sync_dispatch_evts.swap(early_evts);
+                        ret_rc = 0;
+                        extra_reap = detachWorkersForJoinLocked(false, false);
+                    } else {
+                        const uint64_t next_gen = ++op_generation_;
+                        auto *ctrl = new (std::nothrow) AsyncOpControl(next_gen);
+                        auto *node = new (std::nothrow) WorkerNode{};
+                        auto *warg = new (std::nothrow) AsyncWaitArg{
+                            fd, cb, getSaCb(), keep_open_after_result, ctrl, std::move(early_evts)
+                        };
+                        if (!ctrl || !node || !warg) {
+                            delete warg;
+                            delete node;
+                            if (ctrl) ctrl->release();
+                            close(fd);
+                            ret_rc = -ENOMEM;
+                            extra_reap = detachWorkersForJoinLocked(false, false);
+                        } else {
+                            ctrl->retain(); /* worker thread reference */
+                            pthread_mutex_lock(&mu_);
+                            if (pthread_create(&node->tid, nullptr, fp_async_wait_thread, warg) != 0) {
+                                pthread_mutex_unlock(&mu_);
+                                ctrl->release(); /* worker ref */
+                                ctrl->release(); /* owner ref */
+                                delete node;
+                                close(fd);
+                                delete warg;
+                                ret_rc = -EAGAIN;
+                            } else {
+                                node->ctrl = ctrl;
+                                node->next = nullptr;
+                                active_worker_ = node;
+                                pthread_mutex_unlock(&mu_);
+                                ret_rc = 0;
+                            }
+                            extra_reap = detachWorkersForJoinLocked(false, false);
+                        }
+                    }
                 }
-                got_resp = true;
             }
-        }
-        if (already_finished && !keep_open_after_result) {
-            close(fd);
-            return 0;
         }
 
-        worker_stop_.store(false, std::memory_order_release);
-        auto *warg = new (std::nothrow) AsyncWaitArg{fd, cb, getSaCb(), keep_open_after_result, &worker_stop_};
-        if (!warg) {
-            close(fd);
-            return -ENOMEM;
+        /* Outside op_mu_ & mu_: reap any retired non-self workers, then dispatch sync early events */
+        joinAndReleaseWorkersUnlocked(extra_reap);
+        if (!sync_dispatch_evts.empty()) {
+            FpEventDispatchCtx dctx{cb, sa_cb_snap};
+            for (size_t i = 0; i < sync_dispatch_evts.size(); ++i) {
+                dispatch_fp_evt(&sync_dispatch_evts[i].hdr,
+                                sync_dispatch_evts[i].payload,
+                                sync_dispatch_evts[i].hdr.payload_len,
+                                &dctx);
+            }
         }
-        pthread_mutex_lock(&mu_);
-        if (pthread_create(&worker_th_, nullptr, fp_async_wait_thread, warg) != 0) {
-            pthread_mutex_unlock(&mu_);
-            close(fd);
-            delete warg;
-            return -EAGAIN;
-        }
-        has_worker_ = true;
-        pthread_mutex_unlock(&mu_);
-        return 0;
+        return ret_rc;
     }
 
+    pthread_mutex_t op_mu_;
     pthread_mutex_t mu_;
-    bool has_worker_ = false;
-    pthread_t worker_th_ = 0;
-    std::atomic<bool> worker_stop_{false};
+    pthread_cond_t joiners_cv_;
+    WorkerNode *active_worker_ = nullptr;
+    WorkerNode *retired_workers_ = nullptr;
+    int joiners_inflight_ = 0;
+    uint64_t op_generation_ = 0ULL;
     std::atomic<bool> sidecar_ready_{false};
     bool has_deferred_tmpls_ = false;
     struct dijun_fp_delete_req deferred_tmpls_ {};

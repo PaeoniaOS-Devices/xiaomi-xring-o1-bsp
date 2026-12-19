@@ -46,6 +46,11 @@ static int32_t km_call_blobs(const char *fn_name,
                              struct HksBlob *out0,
                              struct HksBlob *out1)
 {
+    if ((out0 != NULL && out0->size > 0u && out0->data == NULL) ||
+        (out1 != NULL && out1->size > 0u && out1->data == NULL)) {
+        record_err(fn_name, HKS_ERROR_NULL_POINTER);
+        return HKS_ERROR_NULL_POINTER;
+    }
     const struct HksBlob *ins[4] = {b0, b1, b2, b3};
     struct dijun_km_wire_hdr wh;
     memset(&wh, 0, sizeof(wh));
@@ -111,17 +116,19 @@ static int32_t km_call_blobs(const char *fn_name,
         if (out0) {
             uint32_t l0 = rwh.blob_lens[0];
             if (l0 > 0) {
-                if (!out0->data) {
-                    ret = HKS_ERROR_NULL_POINTER;
-                    goto done;
-                }
                 if (out0->size < l0) {
                     ret = HKS_ERROR_BUFFER_TOO_SMALL;
                     goto done;
                 }
+                if (!out0->data) {
+                    ret = HKS_ERROR_NULL_POINTER;
+                    goto done;
+                }
                 memcpy(out0->data, resp + roff, l0);
+                out0->size = l0;
+            } else if ((rwh.present_mask & 1u) != 0u) {
+                out0->size = 0;
             }
-            out0->size = l0;
         }
         roff += rwh.blob_lens[0];
         if (out1 && (rwh.present_mask & 2u)) {
@@ -434,7 +441,25 @@ int32_t HuksHdiUpgradeKey(const struct HksBlob *oldKey,
                           const struct HksParamSet *paramSet,
                           struct HksBlob *newKey)
 {
-    if (!oldKey || !newKey) return HKS_ERROR_NULL_POINTER;
+    if (!oldKey || !newKey) {
+        record_err("UpgradeKey", HKS_ERROR_NULL_POINTER);
+        return HKS_ERROR_NULL_POINTER;
+    }
+    if (!oldKey->data || oldKey->size == 0u) {
+        record_err("UpgradeKey", HKS_ERROR_INVALID_ARGUMENT);
+        return HKS_ERROR_INVALID_ARGUMENT;
+    }
+    if (!newKey->data) {
+        record_err("UpgradeKey", HKS_ERROR_NULL_POINTER);
+        return HKS_ERROR_NULL_POINTER;
+    }
+    /* Codex R2 P0-D: Pre-IPC output buffer capacity validation; refuse zero or
+     * undersized newKey buffers before crossing IPC so server never performs
+     * side-effecting key upgrades for an unreceivable response. */
+    if (newKey->size < DIJUN_OUTER_MTHW_FIXED_LEN) {
+        record_err("UpgradeKey", HKS_ERROR_BUFFER_TOO_SMALL);
+        return HKS_ERROR_BUFFER_TOO_SMALL;
+    }
     bool vp = false;
     struct HksBlob psb = ps_as_blob(paramSet, &vp);
     return km_call_blobs("UpgradeKey", DIJUN_KM_OP_UPGRADE_KEY,

@@ -31,7 +31,7 @@ def _resolve_ws_root() -> Path:
 
 
 WS_ROOT = _resolve_ws_root()
-BSP_ROOT = WS_ROOT / "src/xiaomi-dijun-bsp"
+BSP_ROOT = Path(__file__).resolve().parents[3]
 CFG00C = BSP_ROOT / "bsp/perf-standby/configs/00c"
 BUILD_00C = BSP_ROOT / "bsp/perf-standby/scripts/build_00c_configs_and_overlay.py"
 LOC_PARA = BSP_ROOT / "bsp/peripherals/gnss-sensors/configs/location.para"
@@ -55,7 +55,7 @@ VEN_IMG_MOD06 = Path(os.environ.get(
     "DIJUN_VEN_IMG",
     str(WS_ROOT / "local-build/mod06-pack-20261205/vendor_b/vendor_b_mod06_fastdev.img"),
 ))
-SECILC = Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
+SECILC = Path.home() / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
 
 checks = 0
 
@@ -379,13 +379,24 @@ def test_mod07_w3_configs() -> None:
         "param:bootevent.user.unlocked=true",
     ):
         assert "start dijun_loc_el2_seed" in jobs[ev], f"Missing dijun_loc_el2_seed on {ev}"
-        assert "start dijun_onemirror_aod_seed" in jobs[ev], f"Missing dijun_onemirror_aod_seed on {ev}"
+        assert "start dijun_onemirror_aod_seed" in jobs[ev], (
+            f"Missing dijun_onemirror_aod_seed on {ev} (R3 #269 daily Kirin OneMirror suppression)"
+        )
+    for ev in (
+        "param:persist.dijun.unattended_mode=1",
+        "param:bootevent.boot.completed=true && param:persist.dijun.unattended_mode=1",
+    ):
+        assert "start dijun_onemirror_aod_seed" in jobs[ev], (
+            f"Missing unattended-gated dijun_onemirror_aod_seed on {ev}"
+        )
     ls = svcs["dijun_loc_el2_seed"]
     assert ls["once"] == 1 and ls["disabled"] == 1 and ls["secon"] == "u:r:dijun_gnss_bridge:s0"
     assert "180" in ls["path"], "dijun_loc_el2_seed watch window must be 180s for OOBE/unlock"
     assert set(["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH"]).issubset(set(ls["caps"]))
     aod = svcs["dijun_onemirror_aod_seed"]
-    assert aod["once"] == 1 and aod["disabled"] == 1 and aod["secon"] == "u:r:dijun_init_sh:s0"
+    assert aod["once"] == 1 and aod["disabled"] == 1 and aod["secon"] == "u:r:dijun_gnss_bridge:s0"
+    assert "180" in aod["path"], "dijun_onemirror_aod_seed watch window must be 180s for OOBE/unlock"
+    assert set(["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH"]).issubset(set(aod["caps"]))
 
     sw_txt = SIDECAR_WAIT_C.read_text(encoding="utf-8")
     assert '"--seed-once"' not in sw_txt, "dijun_sidecar_wait.c still runs early --seed-once"
@@ -815,7 +826,10 @@ def test_00c1_arkweb_sandbox() -> None:
                     "app-base": [
                         {
                             "mount-paths": [
+                                {"src-path": "/dev", "sandbox-path": "/dev", "sandbox-flags": ["bind", "rec"]},
                                 {"src-path": "/vendor/lib64", "sandbox-path": "/vendor/lib64", "sandbox-flags": ["bind", "rec"]},
+                                {"src-path": "/vendor/etc", "sandbox-path": "/vendor/etc", "sandbox-flags": ["bind", "rec"]},
+                                {"src-path": "/chip_prod/lib64/passthrough", "sandbox-path": "/chip_prod/lib64/passthrough", "sandbox-flags": ["bind", "rec"]},
                             ],
                             "mount-files": [],
                         }

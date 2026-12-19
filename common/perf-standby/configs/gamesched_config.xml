@@ -6,12 +6,12 @@
 <gamesched>
     <gamesched_common_config>
         <featureCfg>
-            <mGpuAIEnable>1</mGpuAIEnable>
-            <mSupportHotplug>1</mSupportHotplug>
+            <mGpuAIEnable>0</mGpuAIEnable>
+            <mSupportHotplug>0</mSupportHotplug>
             <mSupportGpuHotplug>0</mSupportGpuHotplug>
-            <mSupportGpuMargin>1</mSupportGpuMargin>
+            <mSupportGpuMargin>0</mSupportGpuMargin>
             <mSupportOnlineLearning>0</mSupportOnlineLearning>
-            <mSupportScProfile>1</mSupportScProfile>
+            <mSupportScProfile>0</mSupportScProfile>
             <mUseYieldThreadDetect>1</mUseYieldThreadDetect>
             <mSupportL3Profiler>0</mSupportL3Profiler>
             <mIsLite>0</mIsLite>
@@ -25,27 +25,27 @@
             <mFavorLittleEnable>0</mFavorLittleEnable>
             <mSupportGpuDop>0</mSupportGpuDop>
             <mSupportCpuHwpInfo>1</mSupportCpuHwpInfo>
-            <mSupportSmt>1</mSupportSmt>
+            <mSupportSmt>0</mSupportSmt>
             <mSupportCloseOnsysAvs>0</mSupportCloseOnsysAvs>
-            <mSupportImproveCpuFreq>1</mSupportImproveCpuFreq>
+            <mSupportImproveCpuFreq>0</mSupportImproveCpuFreq>
             <mOptCpuBIdle>0</mOptCpuBIdle>
             <mSupportAmu>1</mSupportAmu>
             <mSupportPerfFeedBack>1</mSupportPerfFeedBack>
-            <mSupportBoost>1</mSupportBoost>
+            <mSupportBoost>0</mSupportBoost>
             <mSupportIsolateCpuM>0</mSupportIsolateCpuM>
             <mSupportCpuLFreq>0</mSupportCpuLFreq>
             <mSupportHeca>0</mSupportHeca>
-            <mUseGpuPmu>1</mUseGpuPmu>
-            <mSupportScQuota>1</mSupportScQuota>
-            <mSupportIsolateCpuBS>1</mSupportIsolateCpuBS>
-            <mSupportIsolateCpuB>1</mSupportIsolateCpuB>
+            <mUseGpuPmu>0</mUseGpuPmu>
+            <mSupportScQuota>0</mSupportScQuota>
+            <mSupportIsolateCpuBS>0</mSupportIsolateCpuBS>
+            <mSupportIsolateCpuB>0</mSupportIsolateCpuB>
             <mSupportGlobalSched>0</mSupportGlobalSched>
-            <mSupportSwitchGovernor>1</mSupportSwitchGovernor>
-            <mGpuPmAffinity>1</mGpuPmAffinity>
+            <mSupportSwitchGovernor>0</mSupportSwitchGovernor>
+            <mGpuPmAffinity>0</mGpuPmAffinity>
             <mSupportEventEnableMask>0x5F</mSupportEventEnableMask>
-            <mSupportAdaptiveFreq>1</mSupportAdaptiveFreq>
+            <mSupportAdaptiveFreq>0</mSupportAdaptiveFreq>
             <mSupportRs>1</mSupportRs>
-            <mSupportGpuCafs>1</mSupportGpuCafs>
+            <mSupportGpuCafs>0</mSupportGpuCafs>
         </featureCfg>
 
         <globalCfg>
@@ -71,19 +71,19 @@
 
         <stringCfg>
             <mGpuCurFreqPath>/sys/class/devfreq/gpufreq/cur_freq</mGpuCurFreqPath>
-            <mGpuUserFreqPath>/sys/class/devfreq/gpufreq/gpu_scene_aware/user_set_freq</mGpuUserFreqPath>
+            <mGpuUserFreqPath>/dev/null</mGpuUserFreqPath>
             <mDdrCurFreqPath>/sys/class/devfreq/ddr_devfreq/cur_freq</mDdrCurFreqPath>
-            <mPerfCtlPath>/dev/hisi_perf_ctrl</mPerfCtlPath>
+            <mPerfCtlPath>/dev/sched_rtg_ctrl</mPerfCtlPath>
             <mGpuDevPath>/dev/mali0</mGpuDevPath>
-            <mScDevPath>/dev/perf_ctrl_lb</mScDevPath>
-            <mThermalCtrlPath>/dev/smart_ithermal_ctrl</mThermalCtrlPath>
+            <mScDevPath>/dev/null</mScDevPath>
+            <mThermalCtrlPath>/dev/null</mThermalCtrlPath>
             <mCpuPossiblePath>/sys/devices/system/cpu/possible</mCpuPossiblePath>
             <mCpuCoreSiblingListPath>/sys/devices/system/cpu/cpu*/topology/core_siblings_list</mCpuCoreSiblingListPath>
             <mClusterIdPath>/sys/devices/system/cpu/cpu*/topology/physical_package_id</mClusterIdPath>
             <mCpuCoreSiblingPath>/sys/devices/system/cpu/cpu*/topology/core_siblings</mCpuCoreSiblingPath>
             <mCpuAvlFreqPath>/sys/devices/system/cpu/cpufreq/policy*/scaling_available_frequencies</mCpuAvlFreqPath>
             <mGpuAvlFreqPath>/sys/class/devfreq/gpufreq/available_frequencies</mGpuAvlFreqPath>
-            <mGpuTopAvlFreqPath>/sys/devices/platform/gputop/available_frequencies</mGpuTopAvlFreqPath>
+            <mGpuTopAvlFreqPath>/sys/class/devfreq/gpufreq/available_frequencies</mGpuTopAvlFreqPath>
             <mDdrAvlFreqPath>/sys/class/devfreq/ddr_devfreq/available_frequencies</mDdrAvlFreqPath>
             <mGpuAvlCoreMaskPath>/sys/class/misc/mali0/device/core_mask</mGpuAvlCoreMaskPath>
             <mCpuCapacityPath>/sys/devices/system/cpu/cpu*/cpu_capacity</mCpuCapacityPath>
@@ -93,8 +93,8 @@
         <chipCfg>
             <mDdrTypePath>/sys/class/devfreq/ddr_devfreq/available_frequencies</mDdrTypePath>
             <mPossibleCpuPath>/sys/devices/system/cpu/possible</mPossibleCpuPath>
-            <mChipTypePath>/proc/device-tree/hisi,chiptype</mChipTypePath>
-            <mEnumEsStr>es</mEnumEsStr>
+            <mChipTypePath>/proc/device-tree/compatible</mChipTypePath>
+            <mEnumEsStr>xring</mEnumEsStr>
         </chipCfg>
     </gamesched_common_config>
 
@@ -124,23 +124,23 @@
     <gamesched_platform_config>
         <cpu_domain_list para_size="4">
             <mCpuDomains id="0">
-                <freqs>417 557 640 730 855 980 1090 1200 1310 1420 1550 1680 1750</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>334 418 557 643 835 1037 1229 1411 1603 1795</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCpuDomains>
             <mCpuDomains id="1">
-                <freqs>417 557 640 740 855 970 1084 1197 1310 1423 1530 1637 1744 1850</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>418 557 691 845 1018 1200 1363 1536 1718 1891</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCpuDomains>
             <mCpuDomains id="2">
-                <freqs>1200 1300 1450 1566 1675 1788 1900 1997 2094 2190 2295 2400 2503 2600 2700</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>691 816 941 1142 1344 1555 1728 1901 2083 2237 2381 2544 2678 2813 2928 3043 3120 3197 3398</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCpuDomains>
             <mCpuDomains id="3">
-                <freqs>1200 1370 1511 1642 1772 1903 2033 2203 2350 2508 2629 2750 2867 3000 3100</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>1891 2045 2198 2400 2592 2794 2976 3149 3264 3398 3542 3696 3792 3898</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCpuDomains>
         </cpu_domain_list>
@@ -221,23 +221,23 @@
 
         <camera_cpu_domain_list para_size="4">
             <mCamCpuDomains id="0">
-                <freqs>417 557 640 730 855 980 1090 1200 1310 1420 1550 1680 1750</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>334 418 557 643 835 1037 1229 1411 1603 1795</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCamCpuDomains>
             <mCamCpuDomains id="1">
-                <freqs>417 557 640 740 855 970 1084 1197 1310 1423 1530 1637 1744 1850 1950 2050 2200</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>418 557 691 845 1018 1200 1363 1536 1718 1891</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCamCpuDomains>
             <mCamCpuDomains id="2">
-                <freqs>1200 1300 1450 1566 1675 1788 1900 1997 2094 2190 2295 2400 2503 2600 2700</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>691 816 941 1142 1344 1555 1728 1901 2083 2237 2381 2544 2678 2813 2928 3043 3120 3197 3398</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCamCpuDomains>
             <mCamCpuDomains id="3">
-                <freqs>1200 1370 1511 1642 1772 1903 2033 2203 2350 2508 2629 2750 2867 3000 3100</freqs>
-                <scalingGovernor>schedutil</scalingGovernor>
+                <freqs>1891 2045 2198 2400 2592 2794 2976 3149 3264 3398 3542 3696 3792 3898</freqs>
+                <scalingGovernor>xres</scalingGovernor>
                 <cpuType>armv8_pmuv3</cpuType>
             </mCamCpuDomains>
         </camera_cpu_domain_list>
@@ -325,7 +325,7 @@
 
         <ddr5_info_list para_size="1">
             <mDdrInfo id="0">
-                <ddrFreq>418 749 1056 1536 2131 2746 3187 3744 4262 4800</ddrFreq>
+                <ddrFreq>836 1672 2133 2750 3608 4200 5472 6400 8533 9600</ddrFreq>
                 <ddrBws>4012 7190 10137 14745 20457 26361 30595 35942 40915 46080</ddrBws>
                 <ddrBwsLowThre>3344 4793 6336 9216 12788 17048 21968 25496 29952 34096</ddrBwsLowThre>
             </mDdrInfo>
@@ -333,7 +333,7 @@
 
         <ddr6_info_list para_size="1">
             <mDdrInfo id="0">
-                <ddrFreq>334 557 806 1056 1536 2131 2746 3187 4800 5318</ddrFreq>
+                <ddrFreq>836 1672 2133 2750 3608 4200 5472 6400 8533 9600</ddrFreq>
                 <ddrBws>4208 7018 10155 13305 19353 26850 34599 40156 60480 67006</ddrBws>
                 <ddrBwsLowThre>3000 3344 4793 6336 9216 12788 17048 29952 34096 55839</ddrBwsLowThre>
             </mDdrInfo>

@@ -37,7 +37,8 @@ struct dijun_isp_render_params {
     int32_t  fps_max;         /* 0 -> default 30 */
     uint8_t  want_p010;       /* 1 -> output 10-bit P010 [15:6] LE uint16 into destination buffer */
     uint8_t  hdr_vivid;       /* 1 -> BT.2020 HLG HDR Vivid active */
-    uint8_t  pad_hdr[2];
+    uint8_t  night_multiframe;/* 1 -> enable bounded <=6-frame night fusion in CaptureStillConverged */
+    uint8_t  night_frame_budget; /* 0 -> default 6 frames, clamped [4..6] */
 };
 
 struct dijun_jpeg_exif_info {
@@ -141,6 +142,9 @@ int dijun_nv12_apply_hald8_color_watermark(
 
 /* Persist buffer cleanly to `path` via POSIX write+fsync (`0` or `-errno`). */
 int dijun_write_file_exact(const char *path, const uint8_t *data, size_t len);
+
+/* Return immutable experiment build tag embedded in all camera binaries. */
+const char *dijun_cam_build_tag(void);
 
 #ifdef __cplusplus
 }

@@ -354,7 +354,7 @@ def sanitize_mode_data(mode_data: Any, is_front: bool, mode_name: str = "") -> d
                 fps_arr = item["frameRateArray"]
                 if isinstance(fps_arr, list):
                     if is_front:
-                        if is_slow_mo and pw == 1920 and ph == 1080:
+                        if is_slow_mo and ((pw == 1920 and ph == 1080) or (pw == 1280 and ph == 720)):
                             norm = [120]
                         elif m_upper in ("TIME-LAPSE", "APERTURE_VIDEO", "PORTRAIT_VIDEO"):
                             norm = [30]
@@ -369,10 +369,16 @@ def sanitize_mode_data(mode_data: Any, is_front: bool, mode_name: str = "") -> d
                             item["frameRateArray"] = norm
                             st["fps_changed"] += 1
                     elif is_slow_mo:
-                        # CAM-MODE-05: Strip donor 960fps AI interpolation; keep real 1080p@[120, 240] HFR
-                        cleaned_hfr = [x for x in fps_arr if isinstance(x, int) and x <= 240]
-                        if not cleaned_hfr:
-                            cleaned_hfr = [120, 240] if (pw == 1920 and ph == 1080) else [30, 60]
+                        # CAM-MODE-05 + R3.2-D: Strip donor 960fps AI interpolation; keep real
+                        # 1080p@[120, 240] and 720p@[120, 240] HFR (while preserving [0] 4K and
+                        # [1] 21:9 as [30, 60] so SlowMotionUtil.getSlowMoVideoResolution() == 3
+                        # (1080p) and VideoResolutionFunction.handleSlowMo keeps hiding 4K/21:9).
+                        if (pw == 1920 and ph == 1080) or (pw == 1280 and ph == 720):
+                            cleaned_hfr = [120, 240]
+                        else:
+                            cleaned_hfr = [x for x in fps_arr if isinstance(x, int) and x <= 240]
+                            if not cleaned_hfr:
+                                cleaned_hfr = [30, 60]
                         if fps_arr != cleaned_hfr:
                             item["frameRateArray"] = cleaned_hfr
                             st["fps_changed"] += 1

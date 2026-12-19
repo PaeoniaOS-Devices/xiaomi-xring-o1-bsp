@@ -147,6 +147,20 @@ int dijun_hald8_color_apply_nv12_cube64_fast(
     uint32_t height,
     uint32_t row_stride);
 
+/* R4-A4: Pure zero-allocation, stride-safe in-place NV12 Filter (0x20000001) &
+ * 7-float ColorStyleSetting (0x50000005: [type, hue, sat, tone, vignette, noise, lambency])
+ * processor. Strictly identity (0 pixel writes) when filter_type == 0 and color_style is
+ * inactive/neutral; never touches padding bytes [width..row_stride).
+ * Returns 1 if pixels were graded, 0 if identity/no-op, negative errno on invalid args. */
+int dijun_nv12_apply_filter_and_color_style(
+    uint8_t *nv12_buf,
+    uint32_t width,
+    uint32_t height,
+    uint32_t row_stride,
+    uint8_t filter_type,
+    uint8_t color_style_active,
+    const float color_style_params[7]);
+
 #ifdef __cplusplus
 } /* extern "C" */
 

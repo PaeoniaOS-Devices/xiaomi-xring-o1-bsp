@@ -43,6 +43,7 @@
 #define MOCK_MI_DISP_PARAM_PATH "/sys/class/mi_display/disp-DSI-0/disp_param"
 #define MOCK_OVERLAY_CONF_PATH "/data/vendor/dijun/dpu_overlay.conf"
 #define MOCK_DP_EXT_CONF_PATH "/data/vendor/dijun/dp_extended.conf"
+#define MOCK_DP_MIRROR_CONF_PATH "/data/vendor/dijun/dp_mirror_mode.conf"
 #define MOCK_MI_DISP_FEAT_PATH "/dev/mi_display/disp_feature"
 #define MOCK_DP_AUDIO_STATE_PATH "/data/vendor/dijun/dp_audio.state"
 #define MOCK_DP_AUDIO_FALLBACK_PATH "/data/local/tmp/dijun_dp_audio.state"
@@ -78,6 +79,7 @@
 #define MOCK_MI_DISP_PARAM_FD 77020
 #define MOCK_BOOT_SPLASH_RO_FD 77021
 #define MOCK_BOOT_SPLASH_DATA_FD 77022
+#define MOCK_DP_MIRROR_CONF_FD 77023
 
 struct mock_state g_mock;
 static pthread_mutex_t g_mock_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -233,6 +235,75 @@ void mock_set_dp_extended_conf(const char *content)
 	pthread_mutex_unlock(&g_mock_lock);
 }
 
+void mock_set_dp_mirror_mode_conf(const char *content)
+{
+	pthread_mutex_lock(&g_mock_lock);
+	if (content == NULL) {
+		g_mock.dp_mirror_mode_conf_present = 0;
+		g_mock.dp_mirror_mode_conf_text[0] = '\0';
+	} else {
+		g_mock.dp_mirror_mode_conf_present = 1;
+		snprintf(g_mock.dp_mirror_mode_conf_text, sizeof(g_mock.dp_mirror_mode_conf_text),
+			"%s", content);
+	}
+	pthread_mutex_unlock(&g_mock_lock);
+}
+
+void mock_set_dp_mirror_param(const char *val)
+{
+	pthread_mutex_lock(&g_mock_lock);
+	if (val == NULL) {
+		g_mock.mock_dp_mirror_param_present = 0;
+		g_mock.mock_dp_mirror_param_val[0] = '\0';
+	} else {
+		g_mock.mock_dp_mirror_param_present = 1;
+		snprintf(g_mock.mock_dp_mirror_param_val, sizeof(g_mock.mock_dp_mirror_param_val),
+			"%s", val);
+	}
+	pthread_mutex_unlock(&g_mock_lock);
+}
+
+void mock_set_fp_theme_param(const char *val)
+{
+	pthread_mutex_lock(&g_mock_lock);
+	if (val == NULL) {
+		g_mock.mock_fp_theme_param_present = 0;
+		g_mock.mock_fp_theme_param_val[0] = '\0';
+	} else {
+		g_mock.mock_fp_theme_param_present = 1;
+		snprintf(g_mock.mock_fp_theme_param_val, sizeof(g_mock.mock_fp_theme_param_val),
+			"%s", val);
+	}
+	pthread_mutex_unlock(&g_mock_lock);
+}
+
+void mock_set_backlight_write_sleep_ms(int ms)
+{
+	pthread_mutex_lock(&g_mock_lock);
+	g_mock.mock_backlight_write_sleep_ms = ms > 0 ? ms : 0;
+	pthread_mutex_unlock(&g_mock_lock);
+}
+
+uint32_t mock_get_backlight_hw_tsan(void)
+{
+	uint32_t v;
+
+	pthread_mutex_lock(&g_mock_lock);
+	v = g_mock.backlight_hw;
+	pthread_mutex_unlock(&g_mock_lock);
+	return v;
+}
+
+int mock_get_backlight_writes_tsan(void)
+{
+	int v;
+
+	pthread_mutex_lock(&g_mock_lock);
+	v = g_mock.backlight_writes;
+	pthread_mutex_unlock(&g_mock_lock);
+	return v;
+}
+
 void mock_set_ltpo_modes_conf(const char *content)
 {
 	pthread_mutex_lock(&g_mock_lock);
@@ -361,7 +432,10 @@ void mock_emit_dp_uevent(int connected)
 	off += (size_t)snprintf(msg + off, sizeof(msg) - off, "SUBSYSTEM=drm") + 1u;
 	off += (size_t)snprintf(msg + off, sizeof(msg) - off, "HOTPLUG=1") + 1u;
 	off += (size_t)snprintf(msg + off, sizeof(msg) - off, "DP_HPD=%d", connected ? 1 : 0) + 1u;
-	(void)write(wr, msg, off);
+	{
+		ssize_t nw = write(wr, msg, off);
+		(void)nw;
+	}
 }
 
 void mock_emit_raw_uevent(const char *buf, size_t len)
@@ -373,8 +447,10 @@ void mock_emit_raw_uevent(const char *buf, size_t len)
 	pthread_mutex_lock(&g_mock_lock);
 	wr = g_mock.netlink_pipe_wr;
 	pthread_mutex_unlock(&g_mock_lock);
-	if (wr >= 0)
-		(void)write(wr, buf, len);
+	if (wr >= 0) {
+		ssize_t nw = write(wr, buf, len);
+		(void)nw;
+	}
 }
 
 void mock_emit_vblank(uint64_t seq, int64_t time_ns, uint64_t user_data)
@@ -393,7 +469,10 @@ void mock_emit_vblank(uint64_t seq, int64_t time_ns, uint64_t user_data)
 	ev.user_data = user_data;
 	ev.time_ns = time_ns;
 	ev.sequence = seq;
-	(void)write(wr, &ev, sizeof(ev));
+	{
+		ssize_t nw = write(wr, &ev, sizeof(ev));
+		(void)nw;
+	}
 }
 
 void mock_emit_hw_vsync(int64_t time_ns)
@@ -413,7 +492,10 @@ void mock_emit_hw_vsync(int64_t time_ns)
 	ev.base.type = ev_type;
 	ev.base.length = (uint32_t)sizeof(ev);
 	memcpy(ev.data, &time_ns, sizeof(time_ns));
-	(void)write(wr, &ev, sizeof(ev));
+	{
+		ssize_t nw = write(wr, &ev, sizeof(ev));
+		(void)nw;
+	}
 }
 
 void mock_get_hw_vsync_stats(struct mock_hw_vsync_stats *out)
@@ -492,6 +574,20 @@ static unsigned int prop_value(unsigned int object, unsigned int prop)
 		return object == 41u ? 1u : 0u;
 	}
 	if (prop == 115) { /* rch_id */
+		if (g_mock.mock_expose_open_source_rch_id) {
+			/* 复刻开源 6.18.32-4k dpu_plane_res_mgr_lite_update: 前 5 平面依次 0/2/4/6/8，其余为 0 */
+			if (object == 34u)
+				return DIJUN_RCH_G_0;
+			if (object == 105u)
+				return DIJUN_RCH_G_1;
+			if (object == 176u)
+				return DIJUN_RCH_G_2;
+			if (object == 247u)
+				return DIJUN_RCH_G_4;
+			if (object == 276u)
+				return DIJUN_RCH_V_3;
+			return DIJUN_RCH_G_0;
+		}
 		if (g_mock.use_w38_16planes_dp) {
 			int idx = find_w38_plane_idx(object);
 			return idx >= 0 ? k_w38_plane_rch[idx] : 0u;
@@ -529,9 +625,27 @@ void dijun_sys_log(const char *line)
 	pthread_mutex_unlock(&g_mock_lock);
 }
 
+void dijun_sys_hilog_mirror(int slot, int level, uint32_t min_interval_ms, const char *line)
+{
+	(void)level;
+	(void)min_interval_ms;
+	if (line == NULL)
+		return;
+	pthread_mutex_lock(&g_mock_lock);
+	g_mock.hilog_mirror_calls++;
+	if (slot >= 0 && slot < 8)
+		g_mock.hilog_mirror_slot_calls[slot]++;
+	(void)snprintf(g_mock.last_hilog_mirror, sizeof(g_mock.last_hilog_mirror), "%s", line);
+	pthread_mutex_unlock(&g_mock_lock);
+}
+
 const char *mock_logs(void)
 {
-	return g_mock.logs;
+	static _Thread_local char snapshot[MOCK_LOG_BYTES];
+	pthread_mutex_lock(&g_mock_lock);
+	memcpy(snapshot, g_mock.logs, g_mock.log_used + 1);
+	pthread_mutex_unlock(&g_mock_lock);
+	return snapshot;
 }
 
 const char *dijun_sys_log_primary_path(void)
@@ -671,6 +785,51 @@ int dijun_sys_open_create(const char *path, int flags, unsigned int mode)
 	return -1;
 }
 
+static int mock_conf_fd_slot(int fd)
+{
+	switch (fd) {
+	case MOCK_WAIT_STATE_FD:        return 0;
+	case MOCK_BL_MAX_FD:            return 1;
+	case MOCK_BL_CUR_FD:            return 2;
+	case MOCK_BL_ACTUAL_FD:         return 3;
+	case MOCK_AOD_CONF_FD:          return 4;
+	case MOCK_MI_DOZE_FD:           return 5;
+	case MOCK_AOD_CTRL_FD:          return 6;
+	case MOCK_OVERLAY_CONF_FD:      return 7;
+	case MOCK_DP_EXT_CONF_FD:       return 8;
+	case MOCK_DP_MIRROR_CONF_FD:    return 9;
+	case MOCK_LTPO_MODES_CONF_FD:   return 10;
+	case MOCK_LTPO_RO_MODES_CONF_FD:return 11;
+	case MOCK_SMART_AOD_CONF_FD:    return 12;
+	case MOCK_PERF_STATUS_FD:       return 13;
+	case MOCK_OLED_BLANK_LOCK_FD:   return 14;
+	default:                        return -1;
+	}
+}
+
+static long mock_read_text_with_offset(int fd, const char *src, char *buf, size_t length)
+{
+	int slot = mock_conf_fd_slot(fd);
+	size_t slen = strlen(src);
+	size_t off = 0u;
+	size_t rem;
+	size_t take;
+
+	if (slot >= 0 && slot < 32)
+		off = g_mock.mock_conf_read_off[slot];
+	if (off >= slen)
+		return 0;
+	rem = slen - off;
+	take = rem < length ? rem : length;
+	if (g_mock.mock_conf_short_read_chunk > 0u && take > g_mock.mock_conf_short_read_chunk)
+		take = g_mock.mock_conf_short_read_chunk;
+	if (take > 0u)
+		memcpy(buf, src + off, take);
+	if (slot >= 0 && slot < 32)
+		g_mock.mock_conf_read_off[slot] = off + take;
+	return (long)take;
+}
+
 int dijun_sys_open_ro(const char *path)
 {
 	int ret = -1;
@@ -714,6 +873,9 @@ int dijun_sys_open_ro(const char *path)
 	} else if (strcmp(path, MOCK_DP_EXT_CONF_PATH) == 0) {
 		if (g_mock.dp_extended_conf_present)
 			ret = MOCK_DP_EXT_CONF_FD;
+	} else if (strcmp(path, MOCK_DP_MIRROR_CONF_PATH) == 0) {
+		if (g_mock.dp_mirror_mode_conf_present)
+			ret = MOCK_DP_MIRROR_CONF_FD;
 	} else if (strcmp(path, MOCK_LTPO_MODES_CONF_PATH) == 0) {
 		if (g_mock.ltpo_modes_conf_eacces)
 			err_code = EACCES;
@@ -738,6 +900,11 @@ int dijun_sys_open_ro(const char *path)
 			g_mock.mock_boot_splash_read_off = 0u;
 			ret = MOCK_BOOT_SPLASH_RO_FD;
 		}
+	}
+	if (ret >= 0) {
+		int slot = mock_conf_fd_slot(ret);
+		if (slot >= 0 && slot < 32)
+			g_mock.mock_conf_read_off[slot] = 0u;
 	}
 	pthread_mutex_unlock(&g_mock_lock);
 	if (ret < 0)
@@ -768,7 +935,8 @@ int dijun_sys_close(int fd)
 	    fd == MOCK_MI_DISP_PARAM_FD ||
 	    fd == MOCK_OLED_BLANK_LOCK_FD ||
 	    fd == MOCK_OVERLAY_CONF_FD || fd == MOCK_NETLINK_FD ||
-	    fd == MOCK_DP_EXT_CONF_FD || fd == MOCK_MI_DISP_FEAT_FD ||
+	    fd == MOCK_DP_EXT_CONF_FD || fd == MOCK_DP_MIRROR_CONF_FD ||
+	    fd == MOCK_MI_DISP_FEAT_FD ||
 	    fd == MOCK_DP_AUDIO_STATE_FD || fd == MOCK_LTPO_MODES_CONF_FD ||
 	    fd == MOCK_LTPO_RO_MODES_CONF_FD || fd == MOCK_SMART_AOD_CONF_FD ||
 	    fd == MOCK_PERF_STATUS_FD || fd == MOCK_LTPO_STATE_FD ||
@@ -794,97 +962,131 @@ long dijun_sys_read(int fd, char *buf, size_t length)
 {
 	if (fd == MOCK_WAIT_STATE_FD) {
 		int streak;
+		char tmp[32];
+		long n;
 		pthread_mutex_lock(&g_mock_lock);
 		streak = g_mock.wait_streak;
+		snprintf(tmp, sizeof(tmp), "streak=%d\n", streak);
+		n = mock_read_text_with_offset(fd, tmp, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
-		return (long)snprintf(buf, length, "streak=%d\n", streak);
+		return n;
 	}
 	if (fd == MOCK_BL_MAX_FD) {
 		uint32_t m;
+		char tmp[32];
+		long n;
 		pthread_mutex_lock(&g_mock_lock);
 		m = g_mock.backlight_max;
+		snprintf(tmp, sizeof(tmp), "%u\n", m);
+		n = mock_read_text_with_offset(fd, tmp, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
-		return (long)snprintf(buf, length, "%u\n", m);
+		return n;
 	}
 	if (fd == MOCK_BL_CUR_FD) {
 		uint32_t hw;
+		char tmp[32];
+		long n;
 		pthread_mutex_lock(&g_mock_lock);
 		hw = g_mock.backlight_hw;
+		snprintf(tmp, sizeof(tmp), "%u\n", hw);
+		n = mock_read_text_with_offset(fd, tmp, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
-		return (long)snprintf(buf, length, "%u\n", hw);
+		return n;
 	}
 	if (fd == MOCK_BL_ACTUAL_FD) {
 		uint32_t act;
+		char tmp[32];
+		long n;
 		pthread_mutex_lock(&g_mock_lock);
 		act = g_mock.mock_actual_bl_hw;
+		snprintf(tmp, sizeof(tmp), "%u\n", act);
+		n = mock_read_text_with_offset(fd, tmp, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
-		return (long)snprintf(buf, length, "%u\n", act);
+		return n;
 	}
 	if (fd == MOCK_AOD_CONF_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.mock_aod_conf_text);
+		n = mock_read_text_with_offset(fd, g_mock.mock_aod_conf_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
 	if (fd == MOCK_MI_DOZE_FD) {
 		uint32_t m;
+		char tmp[32];
+		long n;
 		pthread_mutex_lock(&g_mock_lock);
 		m = g_mock.mock_mi_doze_mode;
+		snprintf(tmp, sizeof(tmp), "%u\n", m);
+		n = mock_read_text_with_offset(fd, tmp, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
-		return (long)snprintf(buf, length, "%u\n", m);
+		return n;
 	}
 	if (fd == MOCK_AOD_CTRL_FD) {
 		int en;
+		long n;
 		pthread_mutex_lock(&g_mock_lock);
 		en = g_mock.mock_aod_control_enabled;
+		n = mock_read_text_with_offset(fd, en ? "1\n" : "0\n", buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
-		return (long)snprintf(buf, length, "%s\n", en ? "1" : "0");
+		return n;
 	}
 	if (fd == MOCK_OVERLAY_CONF_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.overlay_conf_text);
+		n = mock_read_text_with_offset(fd, g_mock.overlay_conf_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
 	if (fd == MOCK_DP_EXT_CONF_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.dp_extended_conf_text);
+		n = mock_read_text_with_offset(fd, g_mock.dp_extended_conf_text, buf, length);
+		pthread_mutex_unlock(&g_mock_lock);
+		return n;
+	}
+	if (fd == MOCK_DP_MIRROR_CONF_FD) {
+		long n = 0;
+		pthread_mutex_lock(&g_mock_lock);
+		n = mock_read_text_with_offset(fd, g_mock.dp_mirror_mode_conf_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
 	if (fd == MOCK_LTPO_MODES_CONF_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.ltpo_modes_conf_text);
+		n = mock_read_text_with_offset(fd, g_mock.ltpo_modes_conf_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
 	if (fd == MOCK_LTPO_RO_MODES_CONF_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.ltpo_ro_modes_conf_text);
+		n = mock_read_text_with_offset(fd, g_mock.ltpo_ro_modes_conf_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
 	if (fd == MOCK_SMART_AOD_CONF_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.mock_smart_aod_conf_text);
+		n = mock_read_text_with_offset(fd, g_mock.mock_smart_aod_conf_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
 	if (fd == MOCK_PERF_STATUS_FD) {
 		long n = 0;
 		pthread_mutex_lock(&g_mock_lock);
-		n = (long)snprintf(buf, length, "%s", g_mock.perf_status_text);
+		n = mock_read_text_with_offset(fd, g_mock.perf_status_text, buf, length);
 		pthread_mutex_unlock(&g_mock_lock);
 		return n;
 	}
-	if (fd == MOCK_OLED_BLANK_LOCK_FD)
-		return (long)snprintf(buf, length, "1\n");
+	if (fd == MOCK_OLED_BLANK_LOCK_FD) {
+		long n = 0;
+		pthread_mutex_lock(&g_mock_lock);
+		n = mock_read_text_with_offset(fd, "1\n", buf, length);
+		pthread_mutex_unlock(&g_mock_lock);
+		return n;
+	}
 	if (fd == MOCK_BOOT_SPLASH_RO_FD || fd == MOCK_BOOT_SPLASH_DATA_FD) {
 		long chunk = 0;
 		pthread_mutex_lock(&g_mock_lock);
@@ -936,6 +1138,7 @@ long dijun_sys_write(int fd, const char *buf, size_t length)
 	}
 	if (fd == MOCK_BL_CUR_FD) {
 		unsigned int val = 0;
+		int sleep_ms = 0;
 		pthread_mutex_lock(&g_mock_lock);
 		if (g_mock.mock_panel_uninit_fail_bl_writes > 0) {
 			g_mock.mock_panel_uninit_fail_bl_writes--;
@@ -943,23 +1146,38 @@ long dijun_sys_write(int fd, const char *buf, size_t length)
 			errno = EIO;
 			return -1;
 		}
+		sleep_ms = g_mock.mock_backlight_write_sleep_ms;
 		pthread_mutex_unlock(&g_mock_lock);
 		if (sscanf(buf, "%u", &val) == 1) {
+			if (val > 0u && sleep_ms > 0) {
+				struct timespec ts;
+				ts.tv_sec = sleep_ms / 1000;
+				ts.tv_nsec = (long)(sleep_ms % 1000) * 1000000L;
+				(void)nanosleep(&ts, NULL);
+			}
 			pthread_mutex_lock(&g_mock_lock);
 			g_mock.backlight_hw = val;
 			g_mock.mock_actual_bl_hw = val;
 			g_mock.backlight_writes++;
+			if (val > 0u) {
+				g_mock.mock_backlight_nonzero_writes++;
+				g_mock.mock_backlight_last_nonzero_hw = val;
+			} else {
+				g_mock.mock_backlight_zero_writes++;
+			}
 			if (g_mock.primary_panel_powered_off)
 				g_mock.backlight_writes_while_panel_off++;
 			if (g_mock.mock_mi_hwc_doze_skip &&
 			    g_mock.last_dsi_power_mode == (int)DPU_POWER_MODE_DOZE) {
-				if (val == 0u)
-					g_mock.mock_mi_doze_mode = DIJUN_DOZE_BL_NORMAL;
-				else if (val <= 150u)
+				if (val == 0u) {
+					if (!g_mock.mock_o2s_doze_ro_latch)
+						g_mock.mock_mi_doze_mode = DIJUN_DOZE_BL_NORMAL;
+				} else if (val <= 150u) {
 					g_mock.mock_mi_doze_mode = DIJUN_DOZE_BL_LBM;
-				else
+				} else {
 					g_mock.mock_mi_doze_mode = DIJUN_DOZE_BL_HBM;
-			} else if (val == 0u && g_mock.mock_mi_hwc_doze_skip) {
+				}
+			} else if (val == 0u && g_mock.mock_mi_hwc_doze_skip && !g_mock.mock_o2s_doze_ro_latch) {
 				g_mock.mock_mi_doze_mode = DIJUN_DOZE_BL_NORMAL;
 			}
 			pthread_mutex_unlock(&g_mock_lock);
@@ -968,9 +1186,22 @@ long dijun_sys_write(int fd, const char *buf, size_t length)
 	}
 	if (fd == MOCK_MI_DOZE_FD) {
 		unsigned int val = 0;
+		int sleep_ms = 0;
+		pthread_mutex_lock(&g_mock_lock);
+		sleep_ms = g_mock.mock_mi_doze_write_sleep_ms;
+		pthread_mutex_unlock(&g_mock_lock);
+		if (sleep_ms > 0) {
+			struct timespec ts;
+			ts.tv_sec = sleep_ms / 1000;
+			ts.tv_nsec = (long)(sleep_ms % 1000) * 1000000L;
+			(void)nanosleep(&ts, NULL);
+		}
 		if (sscanf(buf, "%u", &val) == 1) {
 			pthread_mutex_lock(&g_mock_lock);
-			if (!g_mock.mock_mi_hwc_doze_skip || val == 0u)
+			if (val == 0u)
+				g_mock.mock_mi_doze_reset_bl_snapshot = g_mock.backlight_hw;
+			if (!g_mock.mock_mi_hwc_doze_skip ||
+			    (val == 0u && !g_mock.mock_o2s_doze_ro_latch))
 				g_mock.mock_mi_doze_mode = val;
 			g_mock.mock_mi_doze_writes++;
 			pthread_mutex_unlock(&g_mock_lock);
@@ -981,9 +1212,34 @@ long dijun_sys_write(int fd, const char *buf, size_t length)
 		size_t cap = sizeof(g_mock.mock_mi_disp_param_last) - 1u;
 		size_t n = length < cap ? length : cap;
 		pthread_mutex_lock(&g_mock_lock);
+		if (g_mock.mock_mi_disp_param_errno != 0) {
+			int err_save = g_mock.mock_mi_disp_param_errno;
+			pthread_mutex_unlock(&g_mock_lock);
+			errno = err_save;
+			return -1;
+		}
 		memcpy(g_mock.mock_mi_disp_param_last, buf, n);
 		g_mock.mock_mi_disp_param_last[n] = '\0';
 		g_mock.mock_mi_disp_param_writes++;
+		{
+			unsigned int fid = 0u;
+			unsigned int fval = 0u;
+			if (sscanf(g_mock.mock_mi_disp_param_last, "%u %u", &fid, &fval) == 2) {
+				if (fid == DIJUN_DISP_FEATURE_DC) {
+					g_mock.mock_mi_dc_writes++;
+					g_mock.mock_mi_dc_last = (int32_t)fval;
+				} else if (fid == DIJUN_DISP_FEATURE_DC_BACKLIGHT) {
+					g_mock.mock_mi_dc_bl_writes++;
+					g_mock.mock_mi_dc_bl_last = (int32_t)fval;
+				} else if (fid == DIJUN_DISP_FEATURE_GIR) {
+					g_mock.mock_mi_gir_writes++;
+					g_mock.mock_mi_gir_last = (int32_t)fval;
+				} else if (fid == DIJUN_DISP_FEATURE_DBI) {
+					g_mock.mock_mi_dbi_writes++;
+					g_mock.mock_mi_dbi_last = (int32_t)fval;
+				}
+			}
+		}
 		pthread_mutex_unlock(&g_mock_lock);
 		return (long)length;
 	}
@@ -1049,14 +1305,29 @@ int dijun_sys_eventfd(unsigned int initval, int flags)
 	return eventfd(initval, flags);
 }
 
+void mock_set_native_aod_disable(int present)
+{
+	pthread_mutex_lock(&g_mock_lock);
+	g_mock.mock_native_aod_disable_present = present ? 1 : 0;
+	pthread_mutex_unlock(&g_mock_lock);
+}
+
 int dijun_sys_access(const char *path, int mode)
 {
 	int ok = 0;
+	int dis = 0;
 
 	(void)mode;
+	if (path == NULL) {
+		errno = ENOENT;
+		return -1;
+	}
 	pthread_mutex_lock(&g_mock_lock);
 	ok = g_mock.backlight_present;
+	dis = g_mock.mock_native_aod_disable_present;
 	pthread_mutex_unlock(&g_mock_lock);
+	if (dis && strcmp(path, DIJUN_NATIVE_AOD_DISABLE_PATH) == 0)
+		return 0;
 	if (ok &&
 	    (strcmp(path, MOCK_BACKLIGHT_MAX_PATH) == 0 ||
 	     strcmp(path, MOCK_BACKLIGHT_CUR_PATH) == 0))
@@ -1168,14 +1439,63 @@ int dijun_sys_aod_service_active(int *out_active)
 {
 	int present;
 	int act;
+	int dis;
 
 	pthread_mutex_lock(&g_mock_lock);
 	present = g_mock.mock_aod_svc_param_present;
 	act = g_mock.mock_aod_svc_active;
+	dis = g_mock.mock_native_aod_disable_present;
+	pthread_mutex_unlock(&g_mock_lock);
+	if (dis) {
+		if (out_active != NULL)
+			*out_active = 0;
+		return 0;
+	}
+	if (out_active != NULL)
+		*out_active = act;
+	return present ? 0 : -ENOSYS;
+}
+
+int dijun_sys_unattended_mode_active(int *out_active)
+{
+	int present;
+	int act;
+
+	pthread_mutex_lock(&g_mock_lock);
+	present = g_mock.mock_unattended_param_present;
+	act = g_mock.mock_unattended_mode_active;
 	pthread_mutex_unlock(&g_mock_lock);
 	if (out_active != NULL)
 		*out_active = act;
 	return present ? 0 : -ENOSYS;
+}
+
+int dijun_sys_get_param(const char *key, const char *def, char *out_val, uint32_t out_cap)
+{
+	int rc = -ENOSYS;
+
+	if (key == NULL || key[0] == '\0' || out_val == NULL || out_cap < 2u)
+		return -EINVAL;
+	out_val[0] = '\0';
+	pthread_mutex_lock(&g_mock_lock);
+	if (strcmp(key, "persist.dijun.dp_mirror_mode") == 0 &&
+	    g_mock.mock_dp_mirror_param_present) {
+		int n = snprintf(out_val, out_cap, "%s", g_mock.mock_dp_mirror_param_val);
+		rc = n >= 0 ? n : 0;
+	} else if (strcmp(key, "persist.dijun.fp_theme") == 0 &&
+	    g_mock.mock_fp_theme_param_present) {
+		int n = snprintf(out_val, out_cap, "%s", g_mock.mock_fp_theme_param_val);
+		rc = n >= 0 ? n : 0;
+	} else if (strcmp(key, "persist.dijun.aod.enable") == 0 &&
+	    g_mock.mock_aod_enable_param_present) {
+		int n = snprintf(out_val, out_cap, "%s", g_mock.mock_aod_enable_param_val);
+		rc = n >= 0 ? n : 0;
+	} else if (def != NULL && def[0] != '\0') {
+		int n = snprintf(out_val, out_cap, "%s", def);
+		rc = n >= 0 ? n : 0;
+	}
+	pthread_mutex_unlock(&g_mock_lock);
+	return rc;
 }
 
 void mock_set_boot_splash_ro(const uint8_t *data, uint32_t len)
@@ -1827,6 +2147,10 @@ static const char *prop_name(unsigned int prop)
 	case 147: return "DPU_CRTC_POSTPQ_COLOR_MATRIX";
 	case 148: return "DPU_CRTC_POSTPQ_COLOR_MATRIX_EN";
 	case 149: return "release_fence_ptr";
+	case 150: return "PLANE_COLOR_LUT3D_EN";
+	case 151: return "PLANE_COLOR_LUT3D";
+	case 152: return "DPU_CRTC_POSTPQ_3DLUT";
+	case 153: return "DPU_CRTC_POSTPQ_3DLUT_EN";
 	default: return "";
 	}
 }
@@ -1887,6 +2211,10 @@ static int obj_props(unsigned int object, unsigned int *ids, unsigned int *count
 			if (g_mock.use_os4_618_d1p) {
 				ids[idx++] = 147;
 				ids[idx++] = 148;
+				if (!g_mock.mock_omit_post_3dlut_props) {
+					ids[idx++] = 152;
+					ids[idx++] = 153;
+				}
 			}
 			*count = idx;
 		}
@@ -1945,7 +2273,8 @@ static int obj_props(unsigned int object, unsigned int *ids, unsigned int *count
 					ids[idx++] = g_mock.mock_plane_rot_mask[p_idx] != 0u ?
 						(210u + (unsigned int)p_idx) : 114u;
 				}
-				if (!g_mock.mock_omit_plane_rch_id && !g_mock.use_os4_618_d1p)
+				if (!g_mock.mock_omit_plane_rch_id &&
+				    (!g_mock.use_os4_618_d1p || g_mock.mock_expose_open_source_rch_id))
 					ids[idx++] = 115;
 				ids[idx++] = 116;
 				ids[idx++] = 117;
@@ -1960,6 +2289,8 @@ static int obj_props(unsigned int object, unsigned int *ids, unsigned int *count
 					ids[idx++] = 144;
 					ids[idx++] = 145;
 					ids[idx++] = 146;
+					ids[idx++] = 150;
+					ids[idx++] = 151;
 				}
 				*count = idx;
 			}
@@ -2239,7 +2570,17 @@ static int do_atomic(struct drm_mode_atomic *atomic, int *out_sleep_ms)
 					record->color_matrix_blob = (unsigned int)value;
 				} else if (pid == 148)
 					record->color_matrix_enable = (unsigned int)value;
-				else if (pid == 126) {
+				else if (pid == 152) {
+					if (value == 0ull) {
+						g_mock.zero_blob_einvals++;
+						errno = EINVAL;
+						return -1;
+					}
+					record->post_3dlut_blob = (unsigned int)value;
+				} else if (pid == 153) {
+					record->post_3dlut_en_seen = 1;
+					record->post_3dlut_enable = (unsigned int)value;
+				} else if (pid == 126) {
 					if (value > 1ull) {
 						errno = ERANGE;
 						return -1;
@@ -2323,11 +2664,20 @@ static int do_atomic(struct drm_mode_atomic *atomic, int *out_sleep_ms)
 					record->plane_zpos[p_slot] = (unsigned int)value;
 					obj_zpos_seen = 1;
 					obj_zpos = (unsigned int)value;
+				} else if (pid == 112 && p_slot >= 0) {
+					record->plane_alpha_seen[p_slot] = 1;
+					record->plane_alpha[p_slot] = (unsigned int)value;
+				} else if (pid == 113 && p_slot >= 0) {
+					record->plane_blend_mode_seen[p_slot] = 1;
+					record->plane_blend_mode[p_slot] = (unsigned int)value;
 				} else if ((pid == 114 ||
 					  (pid >= 210 && pid < 210 + MOCK_W38_TOTAL_PLANES)) &&
 					 p_slot >= 0)
 					record->plane_rotations[p_slot] = (unsigned int)value;
-				else if (pid == 116 && p_slot >= 0) {
+				else if (pid == 115 && p_slot >= 0) {
+					record->plane_rch_id_seen[p_slot] = 1;
+					record->plane_rch_id_val[p_slot] = (uint32_t)value;
+				} else if (pid == 116 && p_slot >= 0) {
 					int64_t sfd = (int64_t)value;
 					if (sfd < -1 || sfd > 0x7fffffffll) {
 						errno = ERANGE;
@@ -2390,6 +2740,15 @@ static int do_atomic(struct drm_mode_atomic *atomic, int *out_sleep_ms)
 						return -1;
 					}
 					record->plane_tm_blob[p_slot] = (unsigned int)value;
+				} else if (pid == 150 && p_slot >= 0)
+					record->plane_lut3d_en[p_slot] = (unsigned int)value;
+				else if (pid == 151 && p_slot >= 0) {
+					if (value == 0ull) {
+						g_mock.zero_blob_einvals++;
+						errno = EINVAL;
+						return -1;
+					}
+					record->plane_lut3d_blob[p_slot] = (unsigned int)value;
 				}
 			}
 
@@ -2407,9 +2766,15 @@ static int do_atomic(struct drm_mode_atomic *atomic, int *out_sleep_ms)
 					}
 					plane_zpos_mask[pc] |= (1u << obj_zpos);
 				}
-				/* OS4 6.18 10-RCH 池与 0x18a Video RCH 能力校验 */
-				if (g_mock.use_os4_618_d1p && record->plane_cmdlist_seen[p_slot]) {
-					uint32_t rch = record->plane_cmdlist_rch[p_slot];
+				/* OS4 6.18 / 开源 6.18.32-4k 10-RCH 池与 0x18a Video RCH 能力校验 */
+				if (g_mock.use_os4_618_d1p &&
+				    (g_mock.mock_expose_open_source_rch_id ||
+				     record->plane_cmdlist_seen[p_slot])) {
+					uint32_t rch = g_mock.mock_expose_open_source_rch_id ?
+						(record->plane_rch_id_seen[p_slot] ?
+							record->plane_rch_id_val[p_slot] :
+							prop_value(obj, 115u)) :
+						record->plane_cmdlist_rch[p_slot];
 					uint32_t fb_fmt = (obj_fb < MOCK_MAX_TRACKED_FBS) ?
 						g_mock.fb_formats[obj_fb] : 0u;
 					int rot90 = (record->plane_rotations[p_slot] &
@@ -2438,6 +2803,12 @@ static int do_atomic(struct drm_mode_atomic *atomic, int *out_sleep_ms)
 					}
 					if ((fb_fmt_is_yuv(fb_fmt) || rot90 || scaled) &&
 					    ((DIJUN_DPU_VIDEO_RCH_MASK >> rch) & 1u) == 0u) {
+						g_mock.rch_cap_einvals++;
+						errno = EINVAL;
+						return -1;
+					}
+					/* 复刻内核 dpu_plane.c:187-190: RCH_V_0 (1) 缩放输入宽度上限 3000px */
+					if (scaled && rch == DIJUN_RCH_V_0 && eff_sw > 3000u) {
 						g_mock.rch_cap_einvals++;
 						errno = EINVAL;
 						return -1;
@@ -2564,9 +2935,10 @@ static int do_atomic(struct drm_mode_atomic *atomic, int *out_sleep_ms)
 			}
 			if (record->crtc_obj == 175u || record->conn_obj == 93u)
 				g_mock.last_wb_commit = *record;
-			else if (record->crtc_obj == 104u || record->conn_obj == 61u)
+			else if (record->crtc_obj == 104u || record->conn_obj == 61u) {
 				g_mock.last_dp_commit = *record;
-			else
+				g_mock.dp_commit_count++;
+			} else
 				g_mock.last_dsi_commit = *record;
 			g_mock.commit_count++;
 		}
@@ -2594,12 +2966,24 @@ int dijun_sys_ioctl(int fd, unsigned long request, void *arg)
 
 	pthread_mutex_lock(&g_mock_lock);
 
+	if (request == 0x40086200ul) { /* DMA_BUF_IOCTL_SYNC */
+		g_mock.dma_buf_sync_calls++;
+		if (arg != NULL)
+			memcpy(&g_mock.last_dma_buf_sync_flags, arg, sizeof(uint64_t));
+		pthread_mutex_unlock(&g_mock_lock);
+		return 0;
+	}
+
 	if (fd == MOCK_MI_DISP_FEAT_FD) {
 		if (request == DIJUN_MI_DISP_IOCTL_SET_FEATURE) {
 			const struct dijun_mi_disp_feature_req *req =
 				(const struct dijun_mi_disp_feature_req *)arg;
 			if (req == NULL) {
 				saved_err = EFAULT;
+				rc = -1;
+			} else if (g_mock.mi_disp_feat_errno != 0) {
+				g_mock.mi_disp_feat_calls++;
+				saved_err = g_mock.mi_disp_feat_errno;
 				rc = -1;
 			} else {
 				g_mock.mi_disp_feat_calls++;
@@ -2622,6 +3006,18 @@ int dijun_sys_ioctl(int fd, unsigned long request, void *arg)
 					    g_mock.backlight_hw == 0u) {
 						g_mock.spatial_dap_status_violation_on_bri0++;
 					}
+				} else if (req->feature_id == DIJUN_DISP_FEATURE_DC) {
+					g_mock.mock_mi_dc_writes++;
+					g_mock.mock_mi_dc_last = req->feature_val;
+				} else if (req->feature_id == DIJUN_DISP_FEATURE_DC_BACKLIGHT) {
+					g_mock.mock_mi_dc_bl_writes++;
+					g_mock.mock_mi_dc_bl_last = req->feature_val;
+				} else if (req->feature_id == DIJUN_DISP_FEATURE_GIR) {
+					g_mock.mock_mi_gir_writes++;
+					g_mock.mock_mi_gir_last = req->feature_val;
+				} else if (req->feature_id == DIJUN_DISP_FEATURE_DBI) {
+					g_mock.mock_mi_dbi_writes++;
+					g_mock.mock_mi_dbi_last = req->feature_val;
 				}
 			}
 		} else {
@@ -2721,10 +3117,34 @@ int dijun_sys_ioctl(int fd, unsigned long request, void *arg)
 			g_mock.y2r_blob_created_seen = 1;
 		} else if (blob->data != 0 &&
 			   blob->length == sizeof(struct dijun_dpu_2d_scaler_cfg)) {
+			memcpy(&g_mock.last_scaler_blob_data, (const void *)(uintptr_t)blob->data,
+				sizeof(g_mock.last_scaler_blob_data));
 			g_mock.scaler_blob_created_seen = 1;
 		} else if (blob->data != 0 &&
 			   blob->length == sizeof(struct dijun_dpu_tm_cfg)) {
 			g_mock.tm_blob_created_seen = 1;
+		} else if (blob->data != 0 &&
+			   blob->length == sizeof(struct dijun_dpu_lut_3d_cfg)) {
+			const struct dijun_dpu_lut_3d_cfg *lc3d =
+				(const struct dijun_dpu_lut_3d_cfg *)(uintptr_t)blob->data;
+			int bad_pad = 0;
+			for (uint32_t r = 0u; r < DIJUN_DPU_LUT_3D_ROWS; r++) {
+				const uint16_t *row = lc3d->lut_3d + r * DIJUN_DPU_LUT_3D_ROW_STRIDE;
+				if (row[51] != 0u || row[52] != 0u || row[53] != 0u) {
+					bad_pad = 1;
+					break;
+				}
+			}
+			if (bad_pad) {
+				g_mock.lut3d_blob_invalid_pad_einvals++;
+			}
+			g_mock.lut3d_blob_created_seen = 1;
+			g_mock.lut3d_blob_create_count++;
+			g_mock.last_lut3d_blob_len = blob->length;
+		} else if (blob->data != 0 &&
+			   blob->length >= 30000u && blob->length <= 32000u &&
+			   blob->length != sizeof(struct dijun_dpu_lut_3d_cfg)) {
+			g_mock.lut3d_blob_invalid_len_einvals++;
 		}
 		break;
 	}

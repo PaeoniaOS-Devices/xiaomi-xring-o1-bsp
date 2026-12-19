@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   hygiene:
-    uses: UniOHOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
+    uses: PaeoniaOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
 
   verify:
     runs-on: ubuntu-latest

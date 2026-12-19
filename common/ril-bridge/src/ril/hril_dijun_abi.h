@@ -553,6 +553,20 @@ DIJUN_STATIC_ASSERT(sizeof(HRilDataInfoWithApnTypes) == 72, "HRilDataInfoWithApn
 DIJUN_STATIC_ASSERT(offsetof(HRilDataInfoWithApnTypes, base) == 0x00, "HRilDataInfoWithApnTypes.base must be +0x00");
 DIJUN_STATIC_ASSERT(offsetof(HRilDataInfoWithApnTypes, supportedApnTypesBitmap) == 0x40, "HRilDataInfoWithApnTypes.supportedApnTypesBitmap must be +0x40");
 
+/* ActivatePdpContextWithApnTypesforSlice V1_4 input: 88 bytes */
+typedef struct {
+    HRilDataInfo base;                /* +0x00..+0x3f (64B) */
+    int32_t supportedApnTypesBitmap;  /* +0x40 */
+    int32_t pad2;                     /* +0x44 */
+    const char *sscMode;              /* +0x48 */
+    const char *snssai;               /* +0x50 */
+} HRilDataInfoWithApnTypesForSlice;
+DIJUN_STATIC_ASSERT(sizeof(HRilDataInfoWithApnTypesForSlice) == 88, "HRilDataInfoWithApnTypesForSlice must be 88 bytes");
+DIJUN_STATIC_ASSERT(offsetof(HRilDataInfoWithApnTypesForSlice, base) == 0x00, "HRilDataInfoWithApnTypesForSlice.base must be +0x00");
+DIJUN_STATIC_ASSERT(offsetof(HRilDataInfoWithApnTypesForSlice, supportedApnTypesBitmap) == 0x40, "HRilDataInfoWithApnTypesForSlice.supportedApnTypesBitmap must be +0x40");
+DIJUN_STATIC_ASSERT(offsetof(HRilDataInfoWithApnTypesForSlice, sscMode) == 0x48, "HRilDataInfoWithApnTypesForSlice.sscMode must be +0x48");
+DIJUN_STATIC_ASSERT(offsetof(HRilDataInfoWithApnTypesForSlice, snssai) == 0x50, "HRilDataInfoWithApnTypesForSlice.snssai must be +0x50");
+
 /* ActivatePdpContext / GetPdpContextList response item: 96 bytes (verified at libhril.z.so:0x5b6a0 0x60) */
 typedef struct {
     int32_t reason;          /* +0x00 (0 = NONE/OK) */
@@ -1083,7 +1097,7 @@ typedef struct {
     void (*SendImsRsdList)(const ReqDataInfo *requestInfo, const void *data);                                    /* [15] +0x78 */
     void (*GetNetworkSliceAllowedNssai)(const ReqDataInfo *requestInfo, const void *data);                       /* [16] +0x80 */
     void (*GetNetworkSliceEhplmn)(const ReqDataInfo *requestInfo);                                               /* [17] +0x88 */
-    void (*ActivatePdpContextWithApnTypesforSlice)(const ReqDataInfo *requestInfo, const void *data);              /* [18] +0x90 */
+    void (*ActivatePdpContextWithApnTypesforSlice)(const ReqDataInfo *requestInfo, const HRilDataInfoWithApnTypesForSlice *data); /* [18] +0x90 */
 } HRilDataOps;
 DIJUN_STATIC_ASSERT(sizeof(HRilDataOps) == 152, "HRilDataOps must be 152 bytes (19 slots)");
 DIJUN_STATIC_ASSERT(offsetof(HRilDataOps, GetLinkBandwidthInfo) == 0x20, "HRilDataOps.GetLinkBandwidthInfo must be +0x20");
@@ -1217,7 +1231,13 @@ DIJUN_STATIC_ASSERT(offsetof(HRilImsDial, isEncrypted) == 0x1c, "HRilImsDial.isE
 
 #define HRIL_IMS_CALL_DOMAIN_CS       1
 #define HRIL_IMS_CALL_DOMAIN_PS       2
-#define HRIL_IMS_DOMAIN_VOLTE_VONR    1
+/* Verified against HMOS 207.0.0.115 CallUI.hap (callui_modules.abc 0x23ded0..0x23df2a):
+ * IMS_DOMAIN_VOLTE=0, IMS_DOMAIN_VOWIFI=1, IMS_DOMAIN_VONR=2.
+ * HangUp routing to imsControl uses CallReportInfo.callType==1 (set from callDomain==2 PS),
+ * NOT imsDomain; hardcoding imsDomain=1 made CallUI display a false white VoWiFi pill. */
+#define HRIL_IMS_DOMAIN_VOLTE         0
+#define HRIL_IMS_DOMAIN_VOWIFI        1
+#define HRIL_IMS_DOMAIN_VONR          2
 
 /* GetCurrentImsCalls response item: 120 bytes (0x78), passed via `const HRilImsCallInfo * const *ptrs`
  * Byte-exact .115 layout verified across:
@@ -1245,7 +1265,7 @@ typedef struct {
     int32_t callDomain;          /* +0x38 (MUST be 2 = HRIL_IMS_CALL_DOMAIN_PS; 1=CS is ignored!) */
     int32_t isEConf;             /* +0x3c (0) */
     int32_t srvType;             /* +0x40 (0) */
-    int32_t imsDomain;           /* +0x44 (MUST be 1 = HRIL_IMS_DOMAIN_VOLTE_VONR -> imsControl!) */
+    int32_t imsDomain;           /* +0x44 (0=VoLTE, 1=VoWiFi [real ePDG only], 2=VoNR; CallUI.hap verified) */
     int32_t rttState;            /* +0x48 (0) */
     int32_t rttChannelId;        /* +0x4c (0) */
     int32_t rttMode;             /* +0x50 (0) */
@@ -1388,7 +1408,7 @@ typedef struct {
     void (*ImsSetDmSms)(const ReqDataInfo *requestInfo, const char *sms, size_t len);                  /* [63] +0x1f8 (verified libhril_ext.z.so:0x3a8f4) */
     void *reserved64[3];                                                                               /* [64..66] +0x200..+0x210 */
     void (*ImsSetVideoRingBackToneSwitch)(const ReqDataInfo *requestInfo, const int32_t *data, size_t dataLen); /* [67] +0x218 (verified libhril_ext.z.so:0x32c4c) */
-    void *reserved68;                                                                                  /* [68] +0x220 */
+    void (*ImsSetNewCallSwitch)(const ReqDataInfo *requestInfo, int32_t enable);                       /* [68] +0x220 (verified .115 libhril_ext.z.so:0x32df8, reqId=0xbff=3071 -> CommonResponse) */
     void (*GetImsCapabilities)(const ReqDataInfo *requestInfo);                                        /* [69] +0x228 */
     void (*ImsSetRttSwitch)(const ReqDataInfo *requestInfo, const int32_t *rttSwitch);                 /* [70] +0x230 (verified .115 libhril_ext.z.so:0x3b174) */
     void *reserved71;                                                                                  /* [71] +0x238 */
@@ -1423,6 +1443,7 @@ DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, Conference) == 0x100, "HRilImsReq.Confe
 DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, SetImsvtCapability) == 0x118, "HRilImsReq.SetImsvtCapability must be +0x118");
 DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, GetVolteDomain) == 0x138, "HRilImsReq.GetVolteDomain must be +0x138");
 DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, GetVolteImpi) == 0x140, "HRilImsReq.GetVolteImpi must be +0x140");
+DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, ImsSetNewCallSwitch) == 0x220, "HRilImsReq.ImsSetNewCallSwitch must be +0x220");
 DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, HangupForegroundResumeBackground) == 0x150, "HRilImsReq.HangupForegroundResumeBackground must be +0x150");
 DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, HangupWaitingOrBackground) == 0x158, "HRilImsReq.HangupWaitingOrBackground must be +0x158");
 DIJUN_STATIC_ASSERT(offsetof(HRilImsReq, RejCall) == 0x170, "HRilImsReq.RejCall must be +0x170");

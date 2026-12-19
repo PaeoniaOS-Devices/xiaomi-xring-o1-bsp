@@ -1,0 +1,14 @@
+{
+    global:
+        DijunSpatialDapAudioDecGetCaps;
+        DijunSpatialDapAudioDecSetSocketOverride;
+        DijunSpatialDapAudioDecProbeSidecar;
+        DijunSpatialDapAudioDecCreate;
+        DijunSpatialDapAudioDecConfigure;
+        DijunSpatialDapAudioDecProcess;
+        DijunSpatialDapAudioDecFlush;
+        DijunSpatialDapAudioDecDestroy;
+        __cfi_check;
+    local:
+        *;
+};

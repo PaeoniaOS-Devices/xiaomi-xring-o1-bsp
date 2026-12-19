@@ -105,6 +105,8 @@ enum dijun_ril_opcode {
     DIJUN_RIL_OP_IMS_SET_MUTE           = 0x0519,
     DIJUN_RIL_OP_IMS_CALL_FAIL_CAUSE    = 0x051A,
     DIJUN_RIL_OP_HOLD_SWITCH_CS         = 0x051B,
+    DIJUN_RIL_OP_IMS_GET_IMPU           = 0x051C,
+    DIJUN_RIL_OP_IMS_GET_IMPI           = 0x051D,
 
     /* SMS */
     DIJUN_RIL_OP_SEND_GSM_SMS           = 0x0600,
@@ -478,10 +480,18 @@ struct dijun_ril_oper_list_msg {
 
 struct dijun_ril_route_mode_anchor_noop;
 
+#define DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP 0x40000000
+
+/* OpenHarmony ImsRegTech wire convention (must NEVER be confused with AOSP 1=LTE, 2=NR!) */
+#define DIJUN_IMS_REG_TECH_NONE   0
+#define DIJUN_IMS_REG_TECH_LTE    1
+#define DIJUN_IMS_REG_TECH_IWLAN  2
+#define DIJUN_IMS_REG_TECH_NR     3
+
 struct dijun_ril_ims_reg_msg {
     struct dijun_ril_resp_base base;
     int32_t is_registered; /* 0 = unregistered, 1 = registered */
-    int32_t reg_tech;      /* 0=NONE, 1=LTE, 2=IWLAN, 3=NR */
+    int32_t reg_tech;      /* DIJUN_IMS_REG_TECH_*: 0=NONE, 1=LTE, 2=IWLAN, 3=NR */
     union {
         int32_t service_flags; /* bit0=voice, bit1=video, bit2=sms, bit3=ut */
         int32_t srv_status;

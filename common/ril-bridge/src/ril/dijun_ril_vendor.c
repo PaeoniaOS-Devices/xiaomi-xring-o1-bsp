@@ -24,11 +24,15 @@
 #include "ril_wire_protocol.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#if !defined(__clang__)
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +58,9 @@ struct pending_req_slot {
     int32_t ril_serial;
     int32_t ril_request;
     int32_t aux0;
+    uint16_t wire_opcode;
     uint32_t seq_id;
+    int64_t created_ms;
     ReqDataInfo *orig_req;
 };
 
@@ -72,11 +78,140 @@ static pthread_cond_t g_sync_query_cv = PTHREAD_COND_INITIALIZER;
 static struct HRilReport g_report;
 static _Atomic int g_has_report = 0;
 
-static int g_sock_fd = -1;
+struct ril_sock_handle {
+    int fd;
+    uint64_t conn_gen;
+    int refcnt;
+};
+
+struct ril_cancel_ctx {
+    int rfd;
+    int wfd;
+    uint64_t gen;
+    int refcnt;
+};
+
+static struct ril_sock_handle *g_sock_cur = NULL;
+static struct ril_cancel_ctx *g_cancel_cur = NULL;
+static uint64_t g_conn_gen = 0;
+static uint64_t g_cancel_gen = 1;
+static int g_active_io_ops = 0;
+static pthread_cond_t g_io_ops_cv = PTHREAD_COND_INITIALIZER;
+static int g_connect_timeout_ms = 2000;
+static int g_send_timeout_ms = 2000;
 static pthread_t g_rx_thread;
 static int g_rx_running = 0;
 static int g_stop_flag = 0;
 static uint32_t g_seq_gen = 1;
+
+static void ril_set_fd_cloexec_nonblock(int fd)
+{
+    if (fd < 0) {
+        return;
+    }
+    int fdf = fcntl(fd, F_GETFD, 0);
+    if (fdf >= 0) {
+        (void)fcntl(fd, F_SETFD, fdf | FD_CLOEXEC);
+    }
+    int flf = fcntl(fd, F_GETFL, 0);
+    if (flf >= 0) {
+        (void)fcntl(fd, F_SETFL, flf | O_NONBLOCK);
+    }
+}
+
+static struct ril_sock_handle *ril_sock_acquire_locked(void)
+{
+    if (!g_sock_cur) {
+        return NULL;
+    }
+    __atomic_fetch_add(&g_sock_cur->refcnt, 1, __ATOMIC_ACQ_REL);
+    return g_sock_cur;
+}
+
+static void ril_sock_release(struct ril_sock_handle *h)
+{
+    if (!h) {
+        return;
+    }
+    if (__atomic_fetch_sub(&h->refcnt, 1, __ATOMIC_ACQ_REL) == 1) {
+        if (h->fd >= 0) {
+            close(h->fd);
+            h->fd = -1;
+        }
+        free(h);
+    }
+}
+
+static struct ril_sock_handle *ril_sock_invalidate_locked(struct ril_sock_handle *target)
+{
+    if (!g_sock_cur) {
+        return NULL;
+    }
+    if (target != NULL && g_sock_cur != target) {
+        return NULL;
+    }
+    struct ril_sock_handle *old = g_sock_cur;
+    g_sock_cur = NULL;
+    if (old->fd >= 0) {
+        (void)shutdown(old->fd, SHUT_RDWR);
+    }
+    return old;
+}
+
+static struct ril_cancel_ctx *ril_cancel_acquire_locked(void)
+{
+    if (!g_cancel_cur) {
+        struct ril_cancel_ctx *c = (struct ril_cancel_ctx *)calloc(1, sizeof(*c));
+        if (!c) {
+            return NULL;
+        }
+        int pfds[2] = {-1, -1};
+        if (pipe(pfds) != 0) {
+            free(c);
+            return NULL;
+        }
+        ril_set_fd_cloexec_nonblock(pfds[0]);
+        ril_set_fd_cloexec_nonblock(pfds[1]);
+        c->rfd = pfds[0];
+        c->wfd = pfds[1];
+        c->gen = g_cancel_gen;
+        __atomic_store_n(&c->refcnt, 1, __ATOMIC_RELEASE);
+        g_cancel_cur = c;
+    }
+    __atomic_fetch_add(&g_cancel_cur->refcnt, 1, __ATOMIC_ACQ_REL);
+    return g_cancel_cur;
+}
+
+static void ril_cancel_release(struct ril_cancel_ctx *c)
+{
+    if (!c) {
+        return;
+    }
+    if (__atomic_fetch_sub(&c->refcnt, 1, __ATOMIC_ACQ_REL) == 1) {
+        if (c->rfd >= 0) {
+            close(c->rfd);
+            c->rfd = -1;
+        }
+        if (c->wfd >= 0) {
+            close(c->wfd);
+            c->wfd = -1;
+        }
+        free(c);
+    }
+}
+
+static struct ril_cancel_ctx *ril_cancel_trigger_locked(void)
+{
+    g_cancel_gen++;
+    struct ril_cancel_ctx *old = g_cancel_cur;
+    g_cancel_cur = NULL;
+    if (old && old->wfd >= 0) {
+        uint8_t b = 1;
+        ssize_t wr = write(old->wfd, &b, sizeof(b));
+        (void)wr;
+    }
+    return old;
+}
 
 static int g_at_mode = 0;
 static char g_at_dev_slot[HRIL_MAX_SLOTS][128];
@@ -130,8 +265,13 @@ static struct dijun_ril_phy_chnl_list_msg g_phy_chnl_cache[HRIL_MAX_SLOTS];
 static const uint8_t g_empty_cell_sentinel[64] = {0};
 static int g_ims_mute[HRIL_MAX_SLOTS] = {0, 0};
 static int g_ims_clir[HRIL_MAX_SLOTS] = {0, 0};
-/* Default 0 (NAS/SGs-first SMS) until IMS truly registers and OHOS enables SMS-over-IP */
-static _Atomic int g_ims_sms_cfg[HRIL_MAX_SLOTS] = {0, 0};
+/* Tri-state IMS SMS config:
+ *   -1 = unconfigured (default: enable IMS SMS when ims_is_enabled() && ims_reg == 1 && carrier cap allows)
+ *    0 = explicitly disabled by OHOS (keep IMS SMS inactive even when ims_reg == 1)
+ *    1 = explicitly enabled by OHOS
+ * Invariant: when ims_reg == 0, HRIL_IMS_CALL_TYPE_SMS is ALWAYS 0 (MT-SMS anti-stall). */
+static int g_ims_sms_cfg[HRIL_MAX_SLOTS] = {-1, -1}; /* tri-state atomic via __atomic_*: -1=unconfigured, 0=off, 1=on */
+static int g_ims_sms_cap_denied[HRIL_MAX_SLOTS] = {0, 0};
 
 /* True 5G-A (NR-CA) status publisher state -> system param "telephony.dijun.nr_ca" ("0,0".."1,1").
  * CoreService RAT strictly remains standard 12 (NR); 5G-A badge is decoupled via parameter.
@@ -149,10 +289,16 @@ static char g_nr_ca_last_published[16] = "";
 #ifdef DIJUN_RIL_UNIT_TEST
 static DijunSetParamFn g_test_set_param_fn = NULL;
 static int64_t (*g_test_clock_ms_fn)(void) = NULL;
+static int g_test_wifi_active_override = -1; /* -1=auto, 0=wifi_off, 1=wifi_on (accessed via __atomic_*) */
 #endif
+static HRilRegStatusInfo g_last_cs_reg[HRIL_MAX_SLOTS];
+static int g_last_cs_reg_valid[HRIL_MAX_SLOTS] = {0, 0};
+static HRilRegStatusInfo g_last_ps_reg[HRIL_MAX_SLOTS];
+static int g_last_ps_reg_valid[HRIL_MAX_SLOTS] = {0, 0};
 static int g_ims_service_for_sms[HRIL_MAX_SLOTS] = {1, 1};
 static char g_ims_dm_sms[HRIL_MAX_SLOTS][128];
 static int g_ims_vrbt_switch[HRIL_MAX_SLOTS] = {0, 0};
+static int g_ims_new_call_switch[HRIL_MAX_SLOTS] = {0, 0};
 static int g_ims_vt_cap[HRIL_MAX_SLOTS][2] = {{0, 0}, {0, 0}};
 static int32_t g_call_pref_mode[HRIL_MAX_SLOTS] = {3, 3}; /* 3 = IMS PS preferred */
 static int32_t g_ims_rtt_switch[HRIL_MAX_SLOTS] = {0, 0};
@@ -608,6 +754,15 @@ static void emit_phy_chnl_list_report(int slot, ReqDataInfo *req_ptr, int is_evt
         cnt = DIJUN_RIL_MAX_PHY_CHNL_ITEMS;
     }
 
+    /* .115 libtel_core_service.z.so::NetworkRegister::ProcessChannelConfigInfo (0xb4f68)
+     * rejects empty channelConfigs (itemNum == 0) with "data error slotId:%d".
+     * On RRC_IDLE / SIM_ABSENT / radio-off unsolicited updates, g_phy_chnl_cache and
+     * nr_ca_on_phy_chnl_update() are already updated before calling this helper;
+     * suppress only empty unsolicited HNOTI 1407 while ALWAYS answering solicited requests. */
+    if (is_evt && cnt == 0) {
+        return;
+    }
+
     for (int32_t i = 0; i < cnt; ++i) {
         const struct dijun_ril_phy_chnl_item_wire *src = &snap.items[i];
         cfgs[i].cellConnStatus           = src->cell_conn_status;
@@ -660,8 +815,26 @@ static void fail_report_ext_common(HRilReportExtCbFn cb, const ReqDataInfo *req,
     cb(raw_slot, &ri, NULL, 0);
 }
 
+static void fail_report_ims_int32(const ReqDataInfo *req, int32_t err, int32_t val);
+
+static int32_t effective_ims_sms_cfg(int32_t slot)
+{
+    int s = (slot >= 0 && slot < HRIL_MAX_SLOTS) ? (int)slot : 0;
+    if (!ims_is_enabled()) {
+        return 0;
+    }
+    int32_t raw = __atomic_load_n(&g_ims_sms_cfg[s], __ATOMIC_ACQUIRE);
+    return (raw != 0) ? 1 : 0;
+}
+
 static void fail_report_ims(const ReqDataInfo *req, int32_t err)
 {
+    /* Defense-in-depth: HREQ_IMS_GET_SMS_CONFIG MUST ALWAYS deliver a 4-byte int32_t
+     * payload; .115 libhril_ext.z.so:0x3c8f0 rejects NULL/0 BEFORE reportInfo.error. */
+    if (req && req->request == HREQ_IMS_GET_SMS_CONFIG) {
+        fail_report_ims_int32(req, err, effective_ims_sms_cfg(req->slotId));
+        return;
+    }
     fail_report_ext_common(g_report_ext.OnImsReport, req, err);
 }
 
@@ -702,6 +875,268 @@ static void bcd_iccid_hex_to_ascii(const char *hex, char *out, size_t cap)
 static int send_ril_req(const ReqDataInfo *req, uint16_t opcode, const void *payload, uint32_t payload_len);
 static struct dijun_ril_req_base fill_req_base(const ReqDataInfo *req, int32_t arg0);
 
+/* Read-only wlan0 liveness check for vendor defense-in-depth (avtab verified:
+ * riladapter_host -> sysfs_net:file open/read ALLOW, zero new SELinux rules).
+ * Returns 1 if wlan0 is UP+RUNNING (0x41) AND operstate=="up", else 0. */
+static int vendor_read_sysfs_small(const char *path, char *buf, size_t cap)
+{
+    if (!path || !buf || cap < 2u) {
+        return -1;
+    }
+    buf[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return -1;
+    }
+    ssize_t n = read(fd, buf, cap - 1u);
+    close(fd);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    return (int)n;
+}
+
+static int vendor_is_epdg_iwlan_ifname(const char *name)
+{
+    if (!name || !name[0]) {
+        return 0;
+    }
+    if (strncmp(name, "epdg", 4) == 0 &&
+        (name[4] == '\0' || isdigit((unsigned char)name[4]) || name[4] == '_' || name[4] == '-')) {
+        return 1;
+    }
+    if (strncmp(name, "iwlan", 5) == 0 &&
+        (name[5] == '\0' || isdigit((unsigned char)name[5]) || name[5] == '_' || name[5] == '-')) {
+        return 1;
+    }
+    if (strncmp(name, "rmnet_ims_wifi", 14) == 0 &&
+        (name[14] == '\0' || isdigit((unsigned char)name[14]) || name[14] == '_' || name[14] == '-')) {
+        return 1;
+    }
+    return 0;
+}
+
+static int vendor_sysfs_iface_flags_up(const char *net_dir, const char *ifname)
+{
+    char fpath[320];
+    char fbuf[32];
+    int fn = snprintf(fpath, sizeof(fpath), "%s/%s/flags", net_dir, ifname);
+    if (fn <= 0 || (size_t)fn >= sizeof(fpath)) {
+        return 0;
+    }
+    if (vendor_read_sysfs_small(fpath, fbuf, sizeof(fbuf)) <= 0) {
+        return 0;
+    }
+    unsigned long flags = strtoul(fbuf, NULL, 0);
+    /* IFF_UP (0x1) | IFF_RUNNING (0x40) */
+    return ((flags & 0x41UL) == 0x41UL) ? 1 : 0;
+}
+
+static int vendor_sysfs_tunnel_active(const char *net_dir, const char *ifname)
+{
+    if (!vendor_sysfs_iface_flags_up(net_dir, ifname)) {
+        return 0;
+    }
+    char cpath[320];
+    char cbuf[32];
+    int has_carrier = 0;
+    int carrier_val = -1;
+    int cn = snprintf(cpath, sizeof(cpath), "%s/%s/carrier", net_dir, ifname);
+    if (cn > 0 && (size_t)cn < sizeof(cpath) &&
+        vendor_read_sysfs_small(cpath, cbuf, sizeof(cbuf)) > 0) {
+        has_carrier = 1;
+        if (cbuf[0] == '0' && (cbuf[1] == '\0' || cbuf[1] == '\n' || cbuf[1] == '\r')) {
+            return 0;
+        }
+        if (cbuf[0] == '1' && (cbuf[1] == '\0' || cbuf[1] == '\n' || cbuf[1] == '\r')) {
+            carrier_val = 1;
+        }
+    }
+    char spath[320];
+    char sbuf[32];
+    int sn = snprintf(spath, sizeof(spath), "%s/%s/operstate", net_dir, ifname);
+    if (sn <= 0 || (size_t)sn >= sizeof(spath)) {
+        return 0;
+    }
+    if (vendor_read_sysfs_small(spath, sbuf, sizeof(sbuf)) <= 0) {
+        return (has_carrier && carrier_val == 1) ? 1 : 0;
+    }
+    if (sbuf[0] == 'u' && sbuf[1] == 'p' &&
+        (sbuf[2] == '\0' || sbuf[2] == '\n' || sbuf[2] == '\r')) {
+        return 1;
+    }
+    /* Virtual XFRM/IPsec ePDG/IWLAN netdevs frequently report operstate="unknown" with carrier=1. */
+    if (strncmp(sbuf, "unknown", 7) == 0 &&
+        (sbuf[7] == '\0' || sbuf[7] == '\n' || sbuf[7] == '\r')) {
+        return (has_carrier && carrier_val == 1) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int vendor_probe_epdg_iwlan_up_sysfs(const char *net_root)
+{
+    const char *root = (net_root && net_root[0]) ? net_root : "";
+    char net_dir[256];
+    int dn = snprintf(net_dir, sizeof(net_dir), "%s/sys/class/net", root);
+    if (dn <= 0 || (size_t)dn >= sizeof(net_dir)) {
+        return 0;
+    }
+    /* Require wlan0 UP+RUNNING+operstate=="up" first so Wi-Fi OFF always blocks IWLAN. */
+    if (!vendor_sysfs_iface_flags_up(net_dir, "wlan0")) {
+        return 0;
+    }
+    char wstate[320];
+    char sbuf[32];
+    int wn = snprintf(wstate, sizeof(wstate), "%s/wlan0/operstate", net_dir);
+    if (wn <= 0 || (size_t)wn >= sizeof(wstate) ||
+        vendor_read_sysfs_small(wstate, sbuf, sizeof(sbuf)) <= 0 ||
+        !(sbuf[0] == 'u' && sbuf[1] == 'p' &&
+          (sbuf[2] == '\0' || sbuf[2] == '\n' || sbuf[2] == '\r'))) {
+        return 0;
+    }
+    /* Require a genuine active ePDG / IWLAN tunnel netdev (epdg*, iwlan*, rmnet_ims_wifi*);
+     * NEVER allow IWLAN solely because wlan0 is connected to regular Wi-Fi. */
+    DIR *dir = opendir(net_dir);
+    if (!dir) {
+        return 0;
+    }
+    int found = 0;
+    struct dirent *de = NULL;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        if (vendor_is_epdg_iwlan_ifname(de->d_name) &&
+            vendor_sysfs_tunnel_active(net_dir, de->d_name)) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static int32_t vendor_sanitize_ims_tech(int32_t slot, int32_t reg_v, int32_t raw_tech)
+{
+    int32_t s = clamp_slot(slot);
+    if (!reg_v) {
+        return DIJUN_IMS_REG_TECH_NONE;
+    }
+    int32_t ps_rat = 0;
+    pthread_mutex_lock(&g_lock);
+    ps_rat = g_nr_ca_ps_rat[s];
+    pthread_mutex_unlock(&g_lock);
+    const int32_t cell_fallback =
+        (ps_rat == HRIL_TECH_NR) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE;
+
+    if (raw_tech == DIJUN_IMS_REG_TECH_IWLAN) {
+#ifdef DIJUN_RIL_UNIT_TEST
+        int ov = __atomic_load_n(&g_test_wifi_active_override, __ATOMIC_ACQUIRE);
+        if (ov == 0) {
+            return cell_fallback;
+        }
+        if (ov == 1) {
+            return DIJUN_IMS_REG_TECH_IWLAN;
+        }
+        const char *mock_root = getenv("DIJUN_RIL_MOCK_NET_ROOT");
+        if (mock_root && mock_root[0]) {
+            return vendor_probe_epdg_iwlan_up_sysfs(mock_root) ? DIJUN_IMS_REG_TECH_IWLAN : cell_fallback;
+        }
+        return cell_fallback;
+#else
+#ifdef __OHOS__
+        pthread_once(&g_param_fn_once, init_ohos_param_fn);
+        if (g_param_fn) {
+            char v[16] = {0};
+            if (g_param_fn("persist.dijun.wifi.active", "", v, sizeof(v)) > 0 && v[0] == '0' && v[1] == '\0') {
+                return cell_fallback;
+            }
+        }
+#endif
+        if (!vendor_probe_epdg_iwlan_up_sysfs("")) {
+            return cell_fallback;
+        }
+        return DIJUN_IMS_REG_TECH_IWLAN;
+#endif
+    }
+    if (raw_tech == DIJUN_IMS_REG_TECH_NR || raw_tech == DIJUN_IMS_REG_TECH_LTE) {
+        return raw_tech;
+    }
+    return cell_fallback;
+}
+
+static int32_t vendor_resolve_ims_call_domain(int32_t slot)
+{
+    int32_t s = clamp_slot(slot);
+    int32_t raw_tech = g_ims_reg_tech[s];
+    int32_t eff_tech = vendor_sanitize_ims_tech(s, 1, raw_tech);
+    if (eff_tech == DIJUN_IMS_REG_TECH_IWLAN) {
+        return HRIL_IMS_DOMAIN_VOWIFI; /* 1: genuine active ePDG/IWLAN only */
+    }
+    if (eff_tech == DIJUN_IMS_REG_TECH_NR) {
+        return HRIL_IMS_DOMAIN_VONR;   /* 2: 5G NR IMS voice */
+    }
+    return HRIL_IMS_DOMAIN_VOLTE;      /* 0: 4G LTE / cellular fallback */
+}
+
+static void emit_ims_srv_status_only(int32_t slot, int32_t reg_v, int32_t tech_v)
+{
+    int32_t s = clamp_slot(slot);
+    if (!ims_is_enabled() || !g_has_report_ext || !g_report_ext.OnImsReport) {
+        return;
+    }
+    int32_t vt_en = 0;
+    int32_t sms_cap_denied = 0;
+    int32_t sms_cfg = -1;
+    pthread_mutex_lock(&g_lock);
+    vt_en = g_ims_vt_cap[s][0];
+    sms_cap_denied = g_ims_sms_cap_denied[s];
+    sms_cfg = __atomic_load_n(&g_ims_sms_cfg[s], __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_lock);
+
+    /* Tri-state SMS domain readiness:
+     * - ims_reg == 0 => ALWAYS 0 (preserves MT-SMS anti-stall invariant)
+     * - ims_reg == 1 && sms_cfg == 0 => 0 (OHOS explicit opt-out)
+     * - ims_reg == 1 && sms_cfg == 1 => 1 (OHOS explicit opt-in)
+     * - ims_reg == 1 && sms_cfg < 0 (-1 unconfigured) => 1 unless carrier explicitly denied SMS cap */
+    const int32_t sms_ready = (reg_v && ((sms_cfg == 1) || (sms_cfg < 0 && !sms_cap_denied))) ? 1 : 0;
+
+    HRilImsSrvStatusList srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.validServiceNum = 4;
+    const int32_t net_mode = (tech_v == DIJUN_IMS_REG_TECH_NR)
+                                 ? 20 /* RADIO_TECHNOLOGY_NR */
+                                 : ((tech_v == DIJUN_IMS_REG_TECH_IWLAN)
+                                        ? 18 /* RADIO_TECHNOLOGY_IWLAN */
+                                        : 14 /* RADIO_TECHNOLOGY_LTE */);
+    const int32_t ready_flags[4] = {
+        reg_v,
+        (reg_v && vt_en) ? 1 : 0,
+        sms_ready,
+        reg_v,
+    };
+    static const int32_t kCallTypes[4] = {
+        HRIL_IMS_CALL_TYPE_VOICE,
+        HRIL_IMS_CALL_TYPE_VT_TX,
+        HRIL_IMS_CALL_TYPE_SMS,
+        HRIL_IMS_CALL_TYPE_UT,
+    };
+    for (int i = 0; i < 4; ++i) {
+        int32_t st = ready_flags[i] ? HRIL_IMS_SRV_FULL : HRIL_IMS_SRV_INACTIVE;
+        srv.items[i].currSrvStatus = st;
+        srv.items[i].callType = kCallTypes[i];
+        srv.items[i].network = net_mode;
+        srv.items[i].userdata = "";
+        srv.items[i].accTechNum = 1;
+        srv.items[i].accTech[0].networkMode = net_mode;
+        srv.items[i].accTech[0].status = st;
+        srv.items[i].accTech[0].regState = ready_flags[i];
+    }
+    ReportInfo ri_srv = make_noti_info(HNOTI_IMS_SRV_STATUS_UPDATE, HRIL_ERR_SUCCESS);
+    g_report_ext.OnImsReport(s, &ri_srv, (const uint8_t *)&srv, sizeof(srv));
+}
+
 static void emit_ims_reg_reports(int32_t slot, int32_t is_reg, int32_t tech, int32_t srv_status)
 {
     int32_t s = clamp_slot(slot);
@@ -709,58 +1144,75 @@ static void emit_ims_reg_reports(int32_t slot, int32_t is_reg, int32_t tech, int
         return;
     }
     int32_t reg_v = is_reg ? 1 : 0;
-    int32_t tech_v = (tech != 0) ? tech : 1;
-    int32_t vt_en = 0;
-    int32_t sms_cfg = 0;
+    /* OpenHarmony ImsRegTech: 0=NONE, 1=LTE, 2=IWLAN (VoWiFi only), 3=NR.
+     * Unregistered state must report 0 (NONE) rather than fabricating LTE/IWLAN. */
+    int32_t tech_v = vendor_sanitize_ims_tech(s, reg_v, tech);
     pthread_mutex_lock(&g_lock);
     g_ims_reg[s] = reg_v;
-    g_ims_reg_tech[s] = tech;
-    vt_en = g_ims_vt_cap[s][0];
-    sms_cfg = g_ims_sms_cfg[s];
+    g_ims_reg_tech[s] = tech_v;
+    if (!reg_v) {
+        g_ims_sms_cap_denied[s] = 0;
+    }
     pthread_mutex_unlock(&g_lock);
 
     int32_t pair[2] = {reg_v, tech_v};
     if (g_has_report_ext && g_report_ext.OnImsReport) {
         ReportInfo ri_net = make_noti_info(HNOTI_IMS_NETWORK_STATE_CHANGED, HRIL_ERR_SUCCESS);
         g_report_ext.OnImsReport(s, &ri_net, (const uint8_t *)pair, sizeof(pair));
-
         (void)srv_status;
-        HRilImsSrvStatusList srv;
-        memset(&srv, 0, sizeof(srv));
-        srv.validServiceNum = 4;
-        const int32_t net_mode = (tech == 2) ? 20 : 14; /* NR=20 / LTE=14 */
-        const int32_t ready_flags[4] = {
-            reg_v,
-            (reg_v && vt_en) ? 1 : 0,
-            (reg_v && sms_cfg) ? 1 : 0,
-            reg_v,
-        };
-        static const int32_t kCallTypes[4] = {
-            HRIL_IMS_CALL_TYPE_VOICE,
-            HRIL_IMS_CALL_TYPE_VT_TX,
-            HRIL_IMS_CALL_TYPE_SMS,
-            HRIL_IMS_CALL_TYPE_UT,
-        };
-        for (int i = 0; i < 4; ++i) {
-            int32_t st = ready_flags[i] ? HRIL_IMS_SRV_FULL : HRIL_IMS_SRV_INACTIVE;
-            srv.items[i].currSrvStatus = st;
-            srv.items[i].callType = kCallTypes[i];
-            srv.items[i].network = net_mode;
-            srv.items[i].userdata = "";
-            srv.items[i].accTechNum = 1;
-            srv.items[i].accTech[0].networkMode = net_mode;
-            srv.items[i].accTech[0].status = st;
-            srv.items[i].accTech[0].regState = ready_flags[i];
-        }
-        ReportInfo ri_srv = make_noti_info(HNOTI_IMS_SRV_STATUS_UPDATE, HRIL_ERR_SUCCESS);
-        g_report_ext.OnImsReport(s, &ri_srv, (const uint8_t *)&srv, sizeof(srv));
+        emit_ims_srv_status_only(s, reg_v, tech_v);
     }
     /* NOTE: .115 libhril.z.so HRilNetwork::AddNotificationToMap does NOT register 1405
      * (HNOTI_NETWORK_IMS_REG_STATUS_UPDATED); emitting 1405 triggers "can not find notification 1405".
      * IMS state is delivered cleanly via g_report_ext.OnImsReport (4001/4002) above. */
 }
 
-/* Re-broadcast cached IMS registration or pull Sidecar state after late OperatorConfig / RTT / Switch readiness */
+static void replay_cached_net_reg_if_valid(int32_t slot)
+{
+    int32_t s = clamp_slot(slot);
+    if (!g_report.OnNetworkReport) {
+        return;
+    }
+    HRilRegStatusInfo cs_copy;
+    HRilRegStatusInfo ps_copy;
+    int send_cs = 0;
+    int send_ps = 0;
+    memset(&cs_copy, 0, sizeof(cs_copy));
+    memset(&ps_copy, 0, sizeof(ps_copy));
+    pthread_mutex_lock(&g_lock);
+    if (g_last_cs_reg_valid[s] &&
+        (g_last_cs_reg[s].radioTechnology != 0 ||
+         g_last_cs_reg[s].regStatus == 1 || g_last_cs_reg[s].regStatus == 5)) {
+        cs_copy = g_last_cs_reg[s];
+        cs_copy.regType = 1;
+        send_cs = 1;
+    }
+    if (g_last_ps_reg_valid[s] &&
+        (g_last_ps_reg[s].radioTechnology != 0 ||
+         g_last_ps_reg[s].regStatus == 1 || g_last_ps_reg[s].regStatus == 5)) {
+        ps_copy = g_last_ps_reg[s];
+        ps_copy.regType = 2;
+        send_ps = 1;
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (send_cs) {
+        g_report.OnNetworkReport(
+            s,
+            make_noti_info(HNOTI_NETWORK_CS_REG_STATUS_UPDATED, HRIL_ERR_SUCCESS),
+            (const uint8_t *)&cs_copy,
+            sizeof(cs_copy));
+    }
+    if (send_ps) {
+        g_report.OnNetworkReport(
+            s,
+            make_noti_info(HNOTI_NETWORK_PS_REG_STATUS_UPDATED, HRIL_ERR_SUCCESS),
+            (const uint8_t *)&ps_copy,
+            sizeof(ps_copy));
+    }
+}
+
+/* Re-broadcast cached IMS registration & CS/PS state or pull Sidecar state after late
+ * telephony restart / OperatorConfig / RTT / Switch readiness. */
 static void trigger_ims_reg_resync(int32_t slot, int allow_pull)
 {
     int32_t s = clamp_slot(slot);
@@ -783,8 +1235,9 @@ static void trigger_ims_reg_resync(int32_t slot, int allow_pull)
     if (throttled) {
         return;
     }
+    replay_cached_net_reg_if_valid(s);
     if (reg) {
-        emit_ims_reg_reports(s, reg, (tech != 0) ? tech : 1, 1);
+        emit_ims_reg_reports(s, reg, tech, 1);
         return;
     }
     if (allow_pull && !g_at_mode) {
@@ -874,19 +1327,29 @@ static void emit_ims_call_list(int32_t slot, ReqDataInfo *req, int is_evt, int32
         items[out_n].name = names[out_n];
         items[out_n].namePresentation = 0;
         items[out_n].callType = m->items[i].call_type;
-        items[out_n].callDomain = HRIL_IMS_CALL_DOMAIN_PS;    /* +0x38 MUST be 2 (PS); 1 (CS) is ignored by libtel_ims! */
-        items[out_n].imsDomain = HRIL_IMS_DOMAIN_VOLTE_VONR;  /* +0x44 MUST be 1 -> routes HangUp via imsControl! */
+        items[out_n].callDomain = HRIL_IMS_CALL_DOMAIN_PS;        /* +0x38 MUST be 2 (PS); sets TYPE_IMS -> imsControl! */
+        items[out_n].imsDomain = vendor_resolve_ims_call_domain(s); /* +0x44: 0=VoLTE, 1=VoWiFi(real ePDG), 2=VoNR */
         items[out_n].extras = nums[out_n];
         ptrs[out_n] = &items[out_n];
         out_n++;
     }
-    g_ims_call_count[s] = (int)out_n;
+#if defined(__clang__)
+    int prev_cnt = __c11_atomic_exchange(&g_ims_call_count[s], (int)out_n, __ATOMIC_ACQ_REL);
+#else
+    int prev_cnt = atomic_exchange_explicit(&g_ims_call_count[s], (int)out_n, memory_order_acq_rel);
+#endif
     notify_audio_call_state(s, has_active, 1);
 
     if (!g_has_report_ext || !g_report_ext.OnImsReport) {
         return;
     }
     if (is_evt) {
+        /* Suppress redundant idle-to-idle empty HNOTI_IMS_CALL_STATE_CHANGED events
+         * so OHOS CellularCall does not spam "[slot0] ims_control is null" after hangup
+         * while preserving 100% of active->idle hangup transitions (prev_cnt > 0 -> 0). */
+        if (err == HRIL_ERR_SUCCESS && out_n == 0 && prev_cnt == 0) {
+            return;
+        }
         ReportInfo ri = make_noti_info(HNOTI_IMS_CALL_STATE_CHANGED, err);
         g_report_ext.OnImsReport(s, &ri, NULL, 0);
     } else if (req) {
@@ -916,8 +1379,86 @@ static int clamp_slot(int32_t slot_id)
     return (int)slot_id;
 }
 
-static void save_pending_req_seq_aux_locked(const ReqDataInfo *req, uint32_t seq_id, int32_t aux0)
+#define DIJUN_PENDING_IMS_SMS_CFG_TIMEOUT_MS 15000LL
+
+static int pending_entry_needs_scalar_completion(const struct pending_req_slot *ent)
 {
+    if (!ent || !ent->in_use) {
+        return 0;
+    }
+    if (ent->ril_request == HREQ_IMS_GET_SMS_CONFIG ||
+        ent->wire_opcode == DIJUN_RIL_OP_IMS_GET_SMS_CONFIG) {
+        return 1;
+    }
+    if (ent->wire_opcode == DIJUN_RIL_OP_GET_NR_OPTION_MODE) {
+        return 2;
+    }
+    return 0;
+}
+
+static void fail_pending_ims_sms_cfg_entry_unlocked(const struct pending_req_slot *ent, int32_t err)
+{
+    int kind = pending_entry_needs_scalar_completion(ent);
+    if (kind == 0) {
+        return;
+    }
+    int32_t s = clamp_slot(ent->slot_id);
+    ReqDataInfo stack_req;
+    stack_req.serial = ent->ril_serial;
+    stack_req.request = ent->ril_request;
+    stack_req.slotId = s;
+    stack_req.reserved = 0;
+    ReqDataInfo *req_ptr = ent->orig_req ? ent->orig_req : &stack_req;
+    if (kind == 1) {
+        if (!g_has_report_ext || !g_report_ext.OnImsReport) {
+            return;
+        }
+        int32_t cfg = effective_ims_sms_cfg(s);
+        ReportInfo ri = make_resp_info(req_ptr, err);
+        g_report_ext.OnImsReport(s, &ri, (const uint8_t *)&cfg, sizeof(cfg));
+    } else if (kind == 2) {
+        if (!g_has_report || !g_report.OnNetworkReport) {
+            return;
+        }
+        int32_t zero_mode = 0;
+        g_report.OnNetworkReport(s, make_resp_info(req_ptr, err),
+                                 (const uint8_t *)&zero_mode, sizeof(zero_mode));
+    }
+}
+
+static void fail_pending_ims_sms_cfg_reqs_at(int64_t now_ms, int force_all)
+{
+    struct pending_req_slot expired[PENDING_CAP];
+    size_t n_exp = 0;
+    pthread_mutex_lock(&g_lock);
+    for (size_t i = 0; i < PENDING_CAP; ++i) {
+        if (pending_entry_needs_scalar_completion(&g_pending[i]) == 0) {
+            continue;
+        }
+        int is_timed_out = (g_pending[i].created_ms > 0 && now_ms >= g_pending[i].created_ms &&
+                            (now_ms - g_pending[i].created_ms) >= DIJUN_PENDING_IMS_SMS_CFG_TIMEOUT_MS);
+        if (force_all || is_timed_out) {
+            expired[n_exp++] = g_pending[i];
+            g_pending[i].in_use = 0;
+            g_pending[i].wire_opcode = 0;
+            g_pending[i].seq_id = 0;
+            g_pending[i].created_ms = 0;
+            g_pending[i].orig_req = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    for (size_t i = 0; i < n_exp; ++i) {
+        fail_pending_ims_sms_cfg_entry_unlocked(&expired[i], HRIL_ERR_RADIO_NOT_AVAILABLE);
+    }
+}
+
+static void save_pending_req_seq_aux_locked(const ReqDataInfo *req, uint16_t wire_opcode,
+                                            uint32_t seq_id, int32_t aux0,
+                                            struct pending_req_slot *evicted_out)
+{
+    if (evicted_out) {
+        memset(evicted_out, 0, sizeof(*evicted_out));
+    }
     if (!req) {
         return;
     }
@@ -929,13 +1470,18 @@ static void save_pending_req_seq_aux_locked(const ReqDataInfo *req, uint32_t seq
             break;
         }
     }
+    if (evicted_out && pending_entry_needs_scalar_completion(&g_pending[victim]) != 0) {
+        *evicted_out = g_pending[victim];
+    }
     g_pending_cursor = (victim + 1) % PENDING_CAP;
     g_pending[victim].in_use = 1;
     g_pending[victim].slot_id = clamp_slot(req->slotId);
     g_pending[victim].ril_serial = req->serial;
     g_pending[victim].ril_request = req->request;
     g_pending[victim].aux0 = aux0;
+    g_pending[victim].wire_opcode = wire_opcode;
     g_pending[victim].seq_id = seq_id;
+    g_pending[victim].created_ms = monotonic_ms_vendor();
     g_pending[victim].orig_req = (ReqDataInfo *)req;
 }
 
@@ -945,7 +1491,9 @@ static void drop_pending_seq_locked(uint32_t seq_id)
     for (size_t i = 0; i < PENDING_CAP; ++i) {
         if (g_pending[i].in_use && g_pending[i].seq_id == seq_id) {
             g_pending[i].in_use = 0;
+            g_pending[i].wire_opcode = 0;
             g_pending[i].seq_id = 0;
+            g_pending[i].created_ms = 0;
             g_pending[i].orig_req = NULL;
             break;
         }
@@ -967,7 +1515,9 @@ static ReqDataInfo *take_pending_req_exact(int32_t slot_id, int32_t ril_serial, 
                 found = g_pending[i].orig_req;
                 aux0 = g_pending[i].aux0;
                 g_pending[i].in_use = 0;
+                g_pending[i].wire_opcode = 0;
                 g_pending[i].seq_id = 0;
+                g_pending[i].created_ms = 0;
                 g_pending[i].orig_req = NULL;
                 break;
             }
@@ -980,7 +1530,9 @@ static ReqDataInfo *take_pending_req_exact(int32_t slot_id, int32_t ril_serial, 
                 found = g_pending[i].orig_req;
                 aux0 = g_pending[i].aux0;
                 g_pending[i].in_use = 0;
+                g_pending[i].wire_opcode = 0;
                 g_pending[i].seq_id = 0;
+                g_pending[i].created_ms = 0;
                 g_pending[i].orig_req = NULL;
                 break;
             }
@@ -996,7 +1548,9 @@ static ReqDataInfo *take_pending_req_exact(int32_t slot_id, int32_t ril_serial, 
                 found = g_pending[i].orig_req;
                 aux0 = g_pending[i].aux0;
                 g_pending[i].in_use = 0;
+                g_pending[i].wire_opcode = 0;
                 g_pending[i].seq_id = 0;
+                g_pending[i].created_ms = 0;
                 g_pending[i].orig_req = NULL;
                 break;
             }
@@ -1061,7 +1615,7 @@ static void notify_audio_call_state(int32_t slot_id, int32_t in_call, int32_t vo
             hdr.opcode = DIJUN_AUDIO_OP_SET_VOICE_CALL_STATE;
             hdr.flags = DIJUN_SC_FLAG_EVT;
             hdr.payload_len = (uint32_t)sizeof(msg);
-            (void)dijun_sc_send(fd, &hdr, &msg, NULL, 0);
+            (void)dijun_sc_send_timed(fd, &hdr, &msg, NULL, 0, 200, -1);
         }
     }
     close(fd);
@@ -1282,6 +1836,21 @@ static int at_resp_indicates_no_sim(const char *resp)
 
 static const uint8_t g_empty_oper_sentinel[4] = {0};
 
+/* Exact .115 libhril.z.so (0x78a34/0x78d20/0x79fa8/0x7ab50) HRilRegStatusInfo ABI assertions */
+DIJUN_STATIC_ASSERT(sizeof(HRilRegStatusInfo) == 40, "HRilRegStatusInfo must be 40 bytes");
+DIJUN_STATIC_ASSERT(offsetof(HRilRegStatusInfo, notifyType) == 8, "notifyType offset");
+DIJUN_STATIC_ASSERT(offsetof(HRilRegStatusInfo, regStatus) == 12, "regStatus offset");
+DIJUN_STATIC_ASSERT(offsetof(HRilRegStatusInfo, radioTechnology) == 24, "radioTechnology offset");
+DIJUN_STATIC_ASSERT(offsetof(HRilRegStatusInfo, isNrAvailable) == 32, "isNrAvailable offset");
+DIJUN_STATIC_ASSERT(offsetof(HRilRegStatusInfo, isEnDcAvailable) == 36, "isEnDcAvailable offset");
+DIJUN_STATIC_ASSERT(HRIL_TECH_GSM == 1 && HRIL_TECH_LTE == 9 && HRIL_TECH_LTE_CA == 10 &&
+                    HRIL_TECH_IWLAN == 11 && HRIL_TECH_NR == 12, "HRilRadioTech enum alignment");
+
+static inline int32_t normalize_hril_radio_tech(int32_t tech)
+{
+    return (tech >= HRIL_TECH_UNKNOWN && tech <= HRIL_TECH_NR) ? tech : HRIL_TECH_UNKNOWN;
+}
+
 static const char *tech_name_cstr(int32_t tech)
 {
     switch (tech) {
@@ -1304,13 +1873,14 @@ static const char *tech_name_cstr(int32_t tech)
 static void fill_voice_radio_info(HRilVoiceRadioInfo *out, int32_t act)
 {
     memset(out, 0, sizeof(*out));
-    const char *name = tech_name_cstr(act);
-    out->srvStatus = (act > 0) ? 2 : 0;
-    out->srvDomain = (act > 0) ? 3 : 0;
+    int32_t norm_act = normalize_hril_radio_tech(act);
+    const char *name = tech_name_cstr(norm_act);
+    out->srvStatus = (norm_act > 0) ? 2 : 0;
+    out->srvDomain = (norm_act > 0) ? 3 : 0;
     out->simStatus = HRIL_SIM_READY;
-    out->sysMode = act;
+    out->sysMode = norm_act;
     out->sysModeName = (char *)name;
-    out->actType = act;
+    out->actType = norm_act;
     out->actName = (char *)name;
 }
 
@@ -1478,6 +2048,14 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 pthread_mutex_lock(&g_lock);
                 g_cached_iccid[slot][0] = '\0';
                 g_sim_radio_proto_sent[slot] = 0;
+                if (base.hril_error == 0) {
+                    g_ims_reg[slot] = 0;
+                    g_ims_reg_tech[slot] = 0;
+                    g_ims_sms_cap_denied[slot] = 0;
+                    g_last_ps_reg_valid[slot] = 0;
+                    g_last_cs_reg_valid[slot] = 0;
+                    __atomic_store_n(&g_ims_sms_cfg[slot], -1, __ATOMIC_RELEASE);
+                }
                 pthread_mutex_unlock(&g_lock);
             }
             if (base.hril_error == 0 && m.sim_state == HRIL_SIM_NOT_INSERTED) {
@@ -1677,13 +2255,26 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 reg.regStatus = m.reg_status;
                 reg.lacCode = (uint32_t)m.lac_code;
                 reg.cellId = (uint32_t)((uint64_t)m.cell_id & 0xFFFFFFFFULL);
-                reg.radioTechnology = m.radio_technology;
+                int32_t norm_tech = normalize_hril_radio_tech(m.radio_technology);
+                reg.radioTechnology = norm_tech;
                 reg.isDcNrRestricted = m.is_dc_nr_restricted;
                 reg.isNrAvailable = m.is_nr_available;
                 reg.isEnDcAvailable = m.is_endc_available;
                 if (is_ps || (is_evt && base.ril_request == 0)) {
-                    nr_ca_on_ps_reg_update(slot, m.reg_status, m.radio_technology);
+                    nr_ca_on_ps_reg_update(slot, m.reg_status, norm_tech);
                 }
+                pthread_mutex_lock(&g_lock);
+                if (is_ps || (is_evt && base.ril_request == 0)) {
+                    g_last_ps_reg[slot] = reg;
+                    g_last_ps_reg[slot].regType = 2;
+                    g_last_ps_reg_valid[slot] = 1;
+                }
+                if (!is_ps || (is_evt && base.ril_request == 0)) {
+                    g_last_cs_reg[slot] = reg;
+                    g_last_cs_reg[slot].regType = 1;
+                    g_last_cs_reg_valid[slot] = 1;
+                }
+                pthread_mutex_unlock(&g_lock);
             }
             /* .115 libhril.z.so:0x78a34 (PS) & 0x78d20 (CS) check response != NULL && len == 40 before error */
             if (is_evt) {
@@ -2588,6 +3179,9 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 struct dijun_ril_ims_reg_msg m;
                 memcpy(&m, buf, sizeof(m));
                 if (m.is_registered) {
+                    pthread_mutex_lock(&g_lock);
+                    g_ims_sms_cap_denied[slot] = ((m.error_code & DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP) != 0) ? 1 : 0;
+                    pthread_mutex_unlock(&g_lock);
                     emit_ims_reg_reports(slot, 1, m.reg_tech ? m.reg_tech : 1,
                                          m.srv_status ? m.srv_status : 1);
                 }
@@ -2595,16 +3189,18 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             break;
         }
         if (ims_is_enabled() && g_has_report_ext && g_report_ext.OnImsReport) {
-            int32_t pair[2] = {g_ims_reg[slot], g_ims_reg_tech[slot]};
+            int32_t pair[2] = {g_ims_reg[slot], vendor_sanitize_ims_tech(slot, g_ims_reg[slot], g_ims_reg_tech[slot])};
             int32_t err = base.hril_error;
             if (len >= sizeof(struct dijun_ril_ims_reg_msg) && err == 0) {
                 struct dijun_ril_ims_reg_msg m;
                 memcpy(&m, buf, sizeof(m));
                 pair[0] = m.is_registered ? 1 : 0;
-                pair[1] = m.reg_tech;
+                pair[1] = vendor_sanitize_ims_tech(slot, pair[0], m.reg_tech);
                 pthread_mutex_lock(&g_lock);
                 g_ims_reg[slot] = pair[0];
                 g_ims_reg_tech[slot] = pair[1];
+                g_ims_sms_cap_denied[slot] =
+                    (pair[0] && ((m.error_code & DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP) != 0)) ? 1 : 0;
                 pthread_mutex_unlock(&g_lock);
             } else if (err == HRIL_ERR_INVALID_PARAMETER) {
                 err = HRIL_ERR_SUCCESS;
@@ -2612,6 +3208,11 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
             ReportInfo ri = make_resp_info(req_ptr, err);
             g_report_ext.OnImsReport(
                 slot, &ri, err == 0 ? (const uint8_t *)pair : NULL, err == 0 ? sizeof(pair) : 0);
+            if (err == 0 && pair[0] == 1) {
+                /* Ensure late-binding VendorImsService immediately receives HNOTI 4002
+                 * (VOICE=FULL, SMS=FULL) after telephony restart queries GetImsRegStatus. */
+                emit_ims_srv_status_only(slot, pair[0], pair[1]);
+            }
         } else if (!is_evt) {
             fail_report_ims(req_ptr, HRIL_ERR_RADIO_NOT_AVAILABLE);
         }
@@ -2627,13 +3228,13 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
                 struct dijun_ril_ims_reg_msg m;
                 memcpy(&m, buf, sizeof(m));
                 cap.enable = m.is_registered ? 1 : 0;
-                cap.rat = m.reg_tech;
-                cap.status = m.srv_status;
+                cap.rat = vendor_sanitize_ims_tech(slot, cap.enable, m.reg_tech);
+                cap.status = cap.enable ? (m.srv_status ? m.srv_status : HRIL_IMS_SRV_FULL) : HRIL_IMS_SRV_INACTIVE;
             } else if (err == HRIL_ERR_INVALID_PARAMETER || err == 0) {
                 err = HRIL_ERR_SUCCESS;
                 cap.enable = g_ims_reg[slot];
-                cap.rat = g_ims_reg_tech[slot];
-                cap.status = g_ims_reg[slot] ? HRIL_IMS_SRV_FULL : HRIL_IMS_SRV_INACTIVE;
+                cap.rat = vendor_sanitize_ims_tech(slot, cap.enable, g_ims_reg_tech[slot]);
+                cap.status = cap.enable ? HRIL_IMS_SRV_FULL : HRIL_IMS_SRV_INACTIVE;
             }
             ReportInfo ri = make_resp_info(req_ptr, err);
             g_report_ext.OnImsReport(
@@ -2716,20 +3317,28 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
 
     case DIJUN_RIL_OP_IMS_GET_SMS_CONFIG:
         if (g_has_report_ext && g_report_ext.OnImsReport) {
-            int32_t cfg = ims_is_enabled() ? g_ims_sms_cfg[slot] : 0;
+            int32_t raw_cfg = ims_is_enabled() ? __atomic_load_n(&g_ims_sms_cfg[slot], __ATOMIC_ACQUIRE) : 0;
             int32_t err = ims_is_enabled() ? base.hril_error : HRIL_ERR_RADIO_NOT_AVAILABLE;
             if (ims_is_enabled() && len >= sizeof(struct dijun_ril_scalar_msg) && err == 0) {
                 struct dijun_ril_scalar_msg m;
                 memcpy(&m, buf, sizeof(m));
-                cfg = m.value0 ? 1 : 0;
-                g_ims_sms_cfg[slot] = cfg;
+                if (m.value0 == 0 || m.value0 == 1) {
+                    raw_cfg = m.value0;
+                    __atomic_store_n(&g_ims_sms_cfg[slot], raw_cfg, __ATOMIC_RELEASE);
+                } else {
+                    /* Bridge returned tri-state -1 (unconfigured): sync -1 locally so
+                     * bridge/SIM resets clear any stale opt-out, and report effective 1. */
+                    raw_cfg = -1;
+                    __atomic_store_n(&g_ims_sms_cfg[slot], -1, __ATOMIC_RELEASE);
+                }
             } else if (ims_is_enabled() && err == HRIL_ERR_INVALID_PARAMETER) {
                 err = HRIL_ERR_SUCCESS;
-                cfg = g_ims_sms_cfg[slot];
+                raw_cfg = __atomic_load_n(&g_ims_sms_cfg[slot], __ATOMIC_ACQUIRE);
             }
+            int32_t cfg = (ims_is_enabled() && raw_cfg != 0) ? 1 : 0;
             /* .115 libhril_ext.z.so:0x3c8f0 rejects NULL/len!=4 BEFORE reportInfo.error,
              * which leaves ImsSmsHandler::ImsGetSmsConfigResponse with nullptr RadioResponseInfo.
-             * Always deliver valid 4-byte int32_t payload alongside real err. */
+             * Always deliver valid 4-byte int32_t payload (0 or 1) alongside real err. */
             ReportInfo ri = make_resp_info(req_ptr, err);
             g_report_ext.OnImsReport(slot, &ri, (const uint8_t *)&cfg, sizeof(cfg));
         }
@@ -2749,6 +3358,10 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         if (ims_is_enabled() && len >= sizeof(struct dijun_ril_ims_reg_msg)) {
             struct dijun_ril_ims_reg_msg m;
             memcpy(&m, buf, sizeof(m));
+            pthread_mutex_lock(&g_lock);
+            g_ims_sms_cap_denied[slot] =
+                (m.is_registered && ((m.error_code & DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP) != 0)) ? 1 : 0;
+            pthread_mutex_unlock(&g_lock);
             emit_ims_reg_reports(slot, m.is_registered, m.reg_tech, m.srv_status);
         }
         break;
@@ -2911,6 +3524,31 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
         }
         break;
 
+    case DIJUN_RIL_OP_IMS_GET_IMPU:
+    case DIJUN_RIL_OP_IMS_GET_IMPI:
+        if (g_has_report_ext && g_report_ext.OnImsReport) {
+            char ident[128];
+            ident[0] = '\0';
+            int32_t eff_err = ims_is_enabled() ? base.hril_error : HRIL_ERR_RADIO_NOT_AVAILABLE;
+            if (eff_err == HRIL_ERR_SUCCESS && len >= sizeof(struct dijun_ril_string_msg)) {
+                struct dijun_ril_string_msg m;
+                memcpy(&m, buf, sizeof(m));
+                m.text[sizeof(m.text) - 1] = '\0';
+                copy_cstr(ident, sizeof(ident), m.text);
+            }
+            if (eff_err == HRIL_ERR_SUCCESS && ident[0] != '\0') {
+                ReportInfo ri = make_resp_info(req_ptr, HRIL_ERR_SUCCESS);
+                /* Match stock libbalong-ril.z.so (add x3, x0, #1): include trailing NUL in responseLen */
+                g_report_ext.OnImsReport(slot, &ri, (const uint8_t *)ident, strlen(ident) + 1u);
+            } else {
+                int32_t fail_err = (eff_err != HRIL_ERR_SUCCESS) ? eff_err : HRIL_ERR_RADIO_NOT_AVAILABLE;
+                ReportInfo ri = make_resp_info(req_ptr, fail_err);
+                g_report_ext.OnImsReport(slot, &ri, NULL, 0);
+            }
+            memset(ident, 0, sizeof(ident));
+        }
+        break;
+
     case DIJUN_RIL_EVT_IMS_RINGBACK_TONE:
         if (ims_is_enabled() && g_has_report_ext && g_report_ext.OnImsReport) {
             int32_t tone = 0;
@@ -2941,41 +3579,105 @@ static void dispatch_wire_message(const struct dijun_sc_hdr40 *hdr, const uint8_
     }
 }
 
-static int ensure_connected_locked(void)
+/* Unlocked timed connect with refcounted socket handle + cancel generation (P1-16). */
+static int ril_acquire_connected_sock(struct ril_sock_handle **out_h, uint64_t *out_cancel_gen)
 {
+    if (!out_h) {
+        return -EINVAL;
+    }
+    *out_h = NULL;
+
+    char path_buf[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    memset(path_buf, 0, sizeof(path_buf));
+    int timeout_ms = 2000;
+    struct ril_cancel_ctx *cctx = NULL;
+    uint64_t my_cancel_gen = 0;
+
+    pthread_mutex_lock(&g_lock);
     if (__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_lock);
         return -EPIPE;
     }
-    if (g_sock_fd >= 0) {
-        return g_sock_fd;
+    struct ril_sock_handle *existing = ril_sock_acquire_locked();
+    if (existing) {
+        my_cancel_gen = g_cancel_gen;
+        pthread_mutex_unlock(&g_lock);
+        *out_h = existing;
+        if (out_cancel_gen) {
+            *out_cancel_gen = my_cancel_gen;
+        }
+        return 0;
     }
     const char *sock_path = getenv("DIJUN_RIL_SOCKET");
     if (!sock_path || !sock_path[0]) {
         sock_path = DIJUN_RIL_SOCKET_PATH;
     }
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return -errno;
-    }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
-        close(fd);
+    if (strlen(sock_path) >= sizeof(path_buf)) {
+        pthread_mutex_unlock(&g_lock);
         return -ENAMETOOLONG;
     }
-    copy_cstr(addr.sun_path, sizeof(addr.sun_path), sock_path);
-    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int err = -errno;
+    copy_cstr(path_buf, sizeof(path_buf), sock_path);
+    timeout_ms = g_connect_timeout_ms;
+    cctx = ril_cancel_acquire_locked();
+    my_cancel_gen = cctx ? cctx->gen : g_cancel_gen;
+    g_active_io_ops++;
+    pthread_mutex_unlock(&g_lock);
+
+    int fd = -1;
+    int rc = dijun_sc_connect_timed(path_buf, timeout_ms, cctx ? cctx->rfd : -1, &fd);
+
+    pthread_mutex_lock(&g_lock);
+    g_active_io_ops--;
+    if (g_active_io_ops == 0) {
+        pthread_cond_broadcast(&g_io_ops_cv);
+    }
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_lock);
+        ril_cancel_release(cctx);
+        return rc;
+    }
+    if (__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE) || g_cancel_gen != my_cancel_gen) {
+        int err = __atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE) ? -EPIPE : -ECANCELED;
+        pthread_mutex_unlock(&g_lock);
         close(fd);
+        ril_cancel_release(cctx);
         return err;
     }
-    g_sock_fd = fd;
+    existing = ril_sock_acquire_locked();
+    if (existing) {
+        pthread_mutex_unlock(&g_lock);
+        close(fd);
+        ril_cancel_release(cctx);
+        *out_h = existing;
+        if (out_cancel_gen) {
+            *out_cancel_gen = my_cancel_gen;
+        }
+        return 0;
+    }
+    struct ril_sock_handle *nh = (struct ril_sock_handle *)calloc(1, sizeof(*nh));
+    if (!nh) {
+        pthread_mutex_unlock(&g_lock);
+        close(fd);
+        ril_cancel_release(cctx);
+        return -ENOMEM;
+    }
+    nh->fd = fd;
+    nh->conn_gen = ++g_conn_gen;
+    /* Refcount 2: one held by g_sock_cur, one returned to caller */
+    __atomic_store_n(&nh->refcnt, 2, __ATOMIC_RELEASE);
+    g_sock_cur = nh;
     g_last_noti_radio_valid[0] = 0;
     g_last_noti_radio_valid[1] = 0;
     g_last_noti_radio_state[0] = -1;
     g_last_noti_radio_state[1] = -1;
-    return g_sock_fd;
+    pthread_mutex_unlock(&g_lock);
+
+    ril_cancel_release(cctx);
+    *out_h = nh;
+    if (out_cancel_gen) {
+        *out_cancel_gen = my_cancel_gen;
+    }
+    return 0;
 }
 
 static void *ril_rx_loop(void *arg)
@@ -2983,58 +3685,97 @@ static void *ril_rx_loop(void *arg)
     (void)arg;
     uint8_t payload[8192];
     while (!__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
-        int fd = -1;
-        pthread_mutex_lock(&g_lock);
-        if (__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
-            pthread_mutex_unlock(&g_lock);
-            break;
-        }
-        fd = ensure_connected_locked();
-        pthread_mutex_unlock(&g_lock);
-
-        if (fd < 0) {
+        struct ril_sock_handle *sh = NULL;
+        int crc = ril_acquire_connected_sock(&sh, NULL);
+        if (crc < 0 || !sh) {
             nr_ca_tick_hysteresis();
-            usleep(20000);
-            continue;
-        }
-
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, 50);
-        if (pr <= 0) {
-            nr_ca_tick_hysteresis();
-            continue;
-        }
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            fail_pending_ims_sms_cfg_reqs_at(monotonic_ms_vendor(), 0);
+            if (__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            struct ril_cancel_ctx *wc = NULL;
             pthread_mutex_lock(&g_lock);
-            if (g_sock_fd == fd) {
-                close(g_sock_fd);
-                g_sock_fd = -1;
+            if (!__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
+                wc = ril_cancel_acquire_locked();
             }
             pthread_mutex_unlock(&g_lock);
+            if (wc && wc->rfd >= 0) {
+                struct pollfd wpfd;
+                wpfd.fd = wc->rfd;
+                wpfd.events = POLLIN;
+                wpfd.revents = 0;
+                (void)poll(&wpfd, 1, 20);
+            } else if (!__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
+                usleep(20000);
+            }
+            ril_cancel_release(wc);
             continue;
         }
-        if (pfd.revents & POLLIN) {
+
+        struct ril_cancel_ctx *cctx = NULL;
+        pthread_mutex_lock(&g_lock);
+        if (!__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
+            cctx = ril_cancel_acquire_locked();
+        }
+        pthread_mutex_unlock(&g_lock);
+
+        struct pollfd pfds[2];
+        nfds_t nf = 1u;
+        pfds[0].fd = sh->fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (cctx && cctx->rfd >= 0) {
+            pfds[1].fd = cctx->rfd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nf = 2u;
+        }
+        int pr = poll(pfds, nf, 50);
+        ril_cancel_release(cctx);
+
+        if (pr <= 0) {
+            ril_sock_release(sh);
+            nr_ca_tick_hysteresis();
+            fail_pending_ims_sms_cfg_reqs_at(monotonic_ms_vendor(), 0);
+            continue;
+        }
+        if (nf == 2u && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ril_sock_release(sh);
+            continue;
+        }
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            pthread_mutex_lock(&g_lock);
+            struct ril_sock_handle *old_sh = ril_sock_invalidate_locked(sh);
+            pthread_mutex_unlock(&g_lock);
+            ril_sock_release(old_sh);
+            ril_sock_release(sh);
+            fail_pending_ims_sms_cfg_reqs_at(monotonic_ms_vendor(), 1);
+            continue;
+        }
+        if (pfds[0].revents & POLLIN) {
             struct dijun_sc_hdr40 hdr;
             int fds[DIJUN_SC_MAX_FDS];
-            int rc = dijun_sc_recv(fd, &hdr, payload, sizeof(payload), fds, NULL);
+            int rc = dijun_sc_recv(sh->fd, &hdr, payload, sizeof(payload), fds, NULL);
             if (rc == 0) {
                 dijun_close_fds(fds, hdr.fd_count);
+                ril_sock_release(sh);
                 if (__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE)) {
                     break;
                 }
                 dispatch_wire_message(&hdr, payload, hdr.payload_len);
-            } else if (rc == -ECONNRESET || rc == -EPIPE || rc == -EBADF) {
+                continue;
+            }
+            if (rc == -ECONNRESET || rc == -EPIPE || rc == -EBADF) {
                 pthread_mutex_lock(&g_lock);
-                if (g_sock_fd == fd) {
-                    close(g_sock_fd);
-                    g_sock_fd = -1;
-                }
+                struct ril_sock_handle *old_sh = ril_sock_invalidate_locked(sh);
                 pthread_mutex_unlock(&g_lock);
+                ril_sock_release(old_sh);
+                ril_sock_release(sh);
+                fail_pending_ims_sms_cfg_reqs_at(monotonic_ms_vendor(), 1);
+                continue;
             }
         }
+        ril_sock_release(sh);
     }
     return NULL;
 }
@@ -3042,10 +3783,27 @@ static void *ril_rx_loop(void *arg)
 static int send_ril_req_seq_aux(const ReqDataInfo *req, uint16_t opcode, const void *payload,
                                 uint32_t payload_len, uint32_t *seq_out, int32_t aux0)
 {
+    struct ril_sock_handle *sh = NULL;
+    uint64_t conn_cancel_gen = 0;
+    int rc = ril_acquire_connected_sock(&sh, &conn_cancel_gen);
+    if (rc < 0 || !sh) {
+        return rc < 0 ? rc : -ENOTCONN;
+    }
+
+    struct pending_req_slot evicted;
+    memset(&evicted, 0, sizeof(evicted));
+    struct ril_cancel_ctx *cctx = NULL;
+    int send_timeout_ms = 2000;
+    uint32_t seq = 0;
+
     pthread_mutex_lock(&g_lock);
-    int fd = ensure_connected_locked();
-    int rc = fd;
-    uint32_t seq = __atomic_fetch_add(&g_seq_gen, 1u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE) || g_cancel_gen != conn_cancel_gen) {
+        int err = __atomic_load_n(&g_stop_flag, __ATOMIC_ACQUIRE) ? -EPIPE : -ECANCELED;
+        pthread_mutex_unlock(&g_lock);
+        ril_sock_release(sh);
+        return err;
+    }
+    seq = __atomic_fetch_add(&g_seq_gen, 1u, __ATOMIC_RELAXED);
     if (seq == 0) {
         seq = __atomic_fetch_add(&g_seq_gen, 1u, __ATOMIC_RELAXED);
     }
@@ -3053,26 +3811,44 @@ static int send_ril_req_seq_aux(const ReqDataInfo *req, uint16_t opcode, const v
         *seq_out = seq;
     }
     if (req) {
-        save_pending_req_seq_aux_locked(req, seq, aux0);
+        save_pending_req_seq_aux_locked(req, opcode, seq, aux0, &evicted);
     }
-    if (fd >= 0) {
-        struct dijun_sc_hdr40 hdr;
-        memset(&hdr, 0, sizeof(hdr));
-        hdr.subsys = DIJUN_SC_SUBSYS_RIL;
-        hdr.opcode = opcode;
-        hdr.flags = DIJUN_SC_FLAG_REQ;
-        hdr.seq_id = seq;
-        hdr.payload_len = payload_len;
-        rc = dijun_sc_send(fd, &hdr, payload, NULL, 0);
-        if (rc < 0) {
-            close(g_sock_fd);
-            g_sock_fd = -1;
+    send_timeout_ms = g_send_timeout_ms;
+    cctx = ril_cancel_acquire_locked();
+    g_active_io_ops++;
+    pthread_mutex_unlock(&g_lock);
+
+    if (evicted.in_use) {
+        fail_pending_ims_sms_cfg_entry_unlocked(&evicted, HRIL_ERR_RADIO_NOT_AVAILABLE);
+    }
+
+    struct dijun_sc_hdr40 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.subsys = DIJUN_SC_SUBSYS_RIL;
+    hdr.opcode = opcode;
+    hdr.flags = DIJUN_SC_FLAG_REQ;
+    hdr.seq_id = seq;
+    hdr.payload_len = payload_len;
+    rc = dijun_sc_send_timed(sh->fd, &hdr, payload, NULL, 0,
+                             send_timeout_ms, cctx ? cctx->rfd : -1);
+
+    struct ril_sock_handle *old_sh = NULL;
+    pthread_mutex_lock(&g_lock);
+    g_active_io_ops--;
+    if (g_active_io_ops == 0) {
+        pthread_cond_broadcast(&g_io_ops_cv);
+    }
+    if (rc < 0) {
+        if (req) {
             drop_pending_seq_locked(seq);
         }
-    } else if (req) {
-        drop_pending_seq_locked(seq);
+        old_sh = ril_sock_invalidate_locked(sh);
     }
     pthread_mutex_unlock(&g_lock);
+
+    ril_sock_release(old_sh);
+    ril_cancel_release(cctx);
+    ril_sock_release(sh);
     return rc;
 }
 
@@ -4780,6 +5556,13 @@ static void VendorActivatePdpContextWithApnTypes(
     activate_pdp_impl(req, data ? &data->base : NULL, data ? data->supportedApnTypesBitmap : 0);
 }
 
+static void VendorActivatePdpContextWithApnTypesforSlice(
+    const ReqDataInfo *req,
+    const HRilDataInfoWithApnTypesForSlice *data)
+{
+    activate_pdp_impl(req, data ? &data->base : NULL, data ? data->supportedApnTypesBitmap : 0);
+}
+
 static void VendorDeactivatePdpContext(const ReqDataInfo *req, const HRilDataInfo *data)
 {
     if (!req) return;
@@ -5429,7 +6212,7 @@ static void VendorImsGetRegStatus(const ReqDataInfo *req)
             g_ims_reg[s] = 1;
             g_ims_reg_tech[s] = 1;
         }
-        int32_t pair[2] = {g_ims_reg[s], g_ims_reg_tech[s]};
+        int32_t pair[2] = {g_ims_reg[s], vendor_sanitize_ims_tech(s, g_ims_reg[s], g_ims_reg_tech[s])};
         if (g_has_report_ext && g_report_ext.OnImsReport) {
             ReportInfo ri = make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS);
             g_report_ext.OnImsReport(s, &ri, (const uint8_t *)pair, sizeof(pair));
@@ -5438,7 +6221,7 @@ static void VendorImsGetRegStatus(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (send_ril_req(req, DIJUN_RIL_OP_IMS_GET_REG_STATUS, &m, sizeof(m)) < 0) {
-        int32_t pair[2] = {g_ims_reg[s], g_ims_reg_tech[s]};
+        int32_t pair[2] = {g_ims_reg[s], vendor_sanitize_ims_tech(s, g_ims_reg[s], g_ims_reg_tech[s])};
         ReqDataInfo *orig = take_pending_req(s, req->serial, (ReqDataInfo *)req);
         if (g_has_report_ext && g_report_ext.OnImsReport) {
             ReportInfo ri = make_resp_info(orig, HRIL_ERR_SUCCESS);
@@ -5820,7 +6603,12 @@ static void VendorImsSimpleScalarResp(const ReqDataInfo *req, int32_t val)
     }
 }
 
-static void VendorImsGetDomain(const ReqDataInfo *req) { VendorImsSimpleScalarResp(req, 1); }
+static void VendorImsGetDomain(const ReqDataInfo *req)
+{
+    if (!req) return;
+    if (!valid_slot(req->slotId)) { fail_report_ims(req, HRIL_ERR_INVALID_PARAMETER); return; }
+    VendorImsSimpleScalarResp(req, vendor_resolve_ims_call_domain(req->slotId));
+}
 static void VendorImsGetVolteDomain(const ReqDataInfo *req) { VendorImsSimpleScalarResp(req, 1); }
 static void VendorImsGetClir(const ReqDataInfo *req)
 {
@@ -5840,16 +6628,24 @@ static void VendorImsSetClir(const ReqDataInfo *req, int32_t action)
 }
 static void VendorImsGetImpu(const ReqDataInfo *req, int32_t type)
 {
-    (void)type;
     if (!req) return;
     if (!valid_slot(req->slotId)) { fail_report_ims(req, HRIL_ERR_INVALID_PARAMETER); return; }
-    static const char empty_impu[] = "";
-    if (g_has_report_ext && g_report_ext.OnImsReport) {
-        ReportInfo ri = make_resp_info((ReqDataInfo *)req, ims_is_enabled() ? HRIL_ERR_SUCCESS : HRIL_ERR_RADIO_NOT_AVAILABLE);
-        g_report_ext.OnImsReport(clamp_slot(req->slotId), &ri, ims_is_enabled() ? (const uint8_t *)empty_impu : NULL, 0);
+    if (!ims_is_enabled()) { fail_report_ims(req, HRIL_ERR_RADIO_NOT_AVAILABLE); return; }
+    struct dijun_ril_req_base m = fill_req_base(req, type);
+    if (g_at_mode || send_ril_req(req, DIJUN_RIL_OP_IMS_GET_IMPU, &m, sizeof(m)) < 0) {
+        fail_report_ims(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
     }
 }
-static void VendorImsGetVolteImpi(const ReqDataInfo *req) { VendorImsGetImpu(req, 0); }
+static void VendorImsGetVolteImpi(const ReqDataInfo *req)
+{
+    if (!req) return;
+    if (!valid_slot(req->slotId)) { fail_report_ims(req, HRIL_ERR_INVALID_PARAMETER); return; }
+    if (!ims_is_enabled()) { fail_report_ims(req, HRIL_ERR_RADIO_NOT_AVAILABLE); return; }
+    struct dijun_ril_req_base m = fill_req_base(req, 0);
+    if (g_at_mode || send_ril_req(req, DIJUN_RIL_OP_IMS_GET_IMPI, &m, sizeof(m)) < 0) {
+        fail_report_ims(req, HRIL_ERR_RADIO_NOT_AVAILABLE);
+    }
+}
 static void VendorImsNoopSuccess(const ReqDataInfo *req)
 {
     if (!req) return;
@@ -5877,8 +6673,8 @@ static void VendorImsGetCapabilities(const ReqDataInfo *req)
         memset(&cap, 0, sizeof(cap));
         cap.imsCapabilityType = 1;
         cap.enable = g_ims_reg[s];
-        cap.rat = g_ims_reg_tech[s];
-        cap.status = g_ims_reg[s] ? HRIL_IMS_SRV_FULL : HRIL_IMS_SRV_INACTIVE;
+        cap.rat = vendor_sanitize_ims_tech(s, cap.enable, g_ims_reg_tech[s]);
+        cap.status = cap.enable ? HRIL_IMS_SRV_FULL : HRIL_IMS_SRV_INACTIVE;
         ReqDataInfo *orig = g_at_mode ? (ReqDataInfo *)req : take_pending_req(s, req->serial, (ReqDataInfo *)req);
         if (g_has_report_ext && g_report_ext.OnImsReport) {
             ReportInfo ri = make_resp_info(orig, HRIL_ERR_SUCCESS);
@@ -5931,7 +6727,7 @@ static void VendorImsGetSmsConfig(const ReqDataInfo *req)
     }
     struct dijun_ril_req_base m = fill_req_base(req, 0);
     if (g_at_mode || send_ril_req(req, DIJUN_RIL_OP_IMS_GET_SMS_CONFIG, &m, sizeof(m)) < 0) {
-        int32_t v = g_ims_sms_cfg[s];
+        int32_t v = effective_ims_sms_cfg(s);
         ReqDataInfo *orig = g_at_mode ? (ReqDataInfo *)req : take_pending_req(s, req->serial, (ReqDataInfo *)req);
         if (g_has_report_ext && g_report_ext.OnImsReport) {
             ReportInfo ri = make_resp_info(orig, HRIL_ERR_SUCCESS);
@@ -5948,7 +6744,7 @@ static void VendorImsSetSmsConfig(const ReqDataInfo *req, int32_t enable)
     int s = clamp_slot(req->slotId);
     int32_t en = enable ? 1 : 0;
     pthread_mutex_lock(&g_lock);
-    g_ims_sms_cfg[s] = en;
+    __atomic_store_n(&g_ims_sms_cfg[s], en, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lock);
     struct dijun_ril_req_base m = fill_req_base(req, en);
     if (g_at_mode || send_ril_req(req, DIJUN_RIL_OP_SET_IMS_SMS_CONFIG, &m, sizeof(m)) < 0) {
@@ -6081,6 +6877,24 @@ static void VendorImsSetVideoRingBackToneSwitch(const ReqDataInfo *req, const in
             ReportInfo ri = make_resp_info(orig, HRIL_ERR_SUCCESS);
             g_report_ext.OnImsReport(s, &ri, NULL, 0);
         }
+    }
+}
+
+/* [68] +0x220: verified .115 libhril_ext.z.so::HRilIms::ImsSetNewCallSwitch (0x32df8, reqId=3071)
+ * -> AddImsResponseToMap (0x2fecc) maps 0xbff to HRilIms::CommonResponse (NULL, 0). */
+static void VendorImsSetNewCallSwitch(const ReqDataInfo *req, int32_t enable)
+{
+    if (!req) return;
+    if (!valid_slot(req->slotId)) { fail_report_ims(req, HRIL_ERR_INVALID_PARAMETER); return; }
+    if (!ims_is_enabled()) { fail_report_ims(req, HRIL_ERR_RADIO_NOT_AVAILABLE); return; }
+    int s = clamp_slot(req->slotId);
+    int32_t sw = enable ? 1 : 0;
+    pthread_mutex_lock(&g_lock);
+    g_ims_new_call_switch[s] = sw;
+    pthread_mutex_unlock(&g_lock);
+    if (g_has_report_ext && g_report_ext.OnImsReport) {
+        ReportInfo ri = make_resp_info((ReqDataInfo *)req, HRIL_ERR_SUCCESS);
+        g_report_ext.OnImsReport(s, &ri, NULL, 0);
     }
 }
 
@@ -7079,7 +7893,7 @@ static const HRilDataOps g_dijun_data_ops = {
     .SendImsRsdList                        = VendorDataSliceOkData,
     .GetNetworkSliceAllowedNssai           = VendorDataSliceOkData,
     .GetNetworkSliceEhplmn                 = VendorDataSliceOkReqOnly,
-    .ActivatePdpContextWithApnTypesforSlice = VendorDataSliceOkData,
+    .ActivatePdpContextWithApnTypesforSlice = VendorActivatePdpContextWithApnTypesforSlice,
 };
 
 static const HRilNetworkOps g_dijun_network_ops = {
@@ -7143,6 +7957,7 @@ static const HRilImsReq g_dijun_ims_ops = {
     .ImsGetDmSms                               = VendorImsGetDmSms,
     .ImsSetDmSms                               = VendorImsSetDmSms,
     .ImsSetVideoRingBackToneSwitch             = VendorImsSetVideoRingBackToneSwitch,
+    .ImsSetNewCallSwitch                       = VendorImsSetNewCallSwitch,
     .GetImsCapabilities                        = VendorImsGetCapabilities,
     .ImsSetRttSwitch                           = VendorImsSetRttSwitch,
     .ImsAnswerVideo                            = VendorImsAnswerVideo,
@@ -7327,9 +8142,8 @@ void DijunRilVendorShutdown(void)
     int need_join = 0;
 
     pthread_mutex_lock(&g_lock);
-    if (g_sock_fd >= 0) {
-        shutdown(g_sock_fd, SHUT_RDWR);
-    }
+    struct ril_cancel_ctx *old_cctx = ril_cancel_trigger_locked();
+    struct ril_sock_handle *old_sh = ril_sock_invalidate_locked(NULL);
     if (g_rx_running) {
         th = g_rx_thread;
         g_rx_running = 0;
@@ -7337,16 +8151,36 @@ void DijunRilVendorShutdown(void)
     }
     pthread_mutex_unlock(&g_lock);
 
+    ril_cancel_release(old_cctx);
+    ril_sock_release(old_sh);
+
     if (need_join) {
         (void)pthread_join(th, NULL);
     }
 
+    pthread_mutex_lock(&g_lock);
+    while (g_active_io_ops > 0) {
+        struct ril_cancel_ctx *more_cctx = ril_cancel_trigger_locked();
+        struct ril_sock_handle *more_sh = ril_sock_invalidate_locked(NULL);
+        if (more_cctx || more_sh) {
+            pthread_mutex_unlock(&g_lock);
+            ril_cancel_release(more_cctx);
+            ril_sock_release(more_sh);
+            pthread_mutex_lock(&g_lock);
+            continue;
+        }
+        (void)pthread_cond_wait(&g_io_ops_cv, &g_lock);
+    }
+    struct ril_cancel_ctx *rem_cctx = g_cancel_cur;
+    g_cancel_cur = NULL;
+    struct ril_sock_handle *rem_sh = ril_sock_invalidate_locked(NULL);
+    pthread_mutex_unlock(&g_lock);
+
+    ril_cancel_release(rem_cctx);
+    ril_sock_release(rem_sh);
+
     pthread_mutex_lock(&g_nr_ca_pub_lock);
     pthread_mutex_lock(&g_lock);
-    if (g_sock_fd >= 0) {
-        close(g_sock_fd);
-        g_sock_fd = -1;
-    }
     memset(g_pending, 0, sizeof(g_pending));
     memset(g_rrc_connected, 0, sizeof(g_rrc_connected));
     memset(g_cached_imei, 0, sizeof(g_cached_imei));
@@ -7368,14 +8202,24 @@ void DijunRilVendorShutdown(void)
     g_ims_reg[1] = 0;
     g_ims_reg_tech[0] = 0;
     g_ims_reg_tech[1] = 0;
+    memset(g_last_cs_reg, 0, sizeof(g_last_cs_reg));
+    memset(g_last_cs_reg_valid, 0, sizeof(g_last_cs_reg_valid));
+    memset(g_last_ps_reg, 0, sizeof(g_last_ps_reg));
+    memset(g_last_ps_reg_valid, 0, sizeof(g_last_ps_reg_valid));
+#ifdef DIJUN_RIL_UNIT_TEST
+    __atomic_store_n(&g_test_wifi_active_override, -1, __ATOMIC_RELEASE);
+#endif
     g_ims_call_count[0] = 0;
     g_ims_call_count[1] = 0;
     memset(g_last_ims_resync_ms, 0, sizeof(g_last_ims_resync_ms));
     g_primary_slot = 0;
     memset(g_ims_vrbt_switch, 0, sizeof(g_ims_vrbt_switch));
+    memset(g_ims_new_call_switch, 0, sizeof(g_ims_new_call_switch));
     memset(g_ims_vt_cap, 0, sizeof(g_ims_vt_cap));
-    g_ims_sms_cfg[0] = 0;
-    g_ims_sms_cfg[1] = 0;
+    __atomic_store_n(&g_ims_sms_cfg[0], -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ims_sms_cfg[1], -1, __ATOMIC_RELEASE);
+    g_ims_sms_cap_denied[0] = 0;
+    g_ims_sms_cap_denied[1] = 0;
     g_ims_service_for_sms[0] = 1;
     g_ims_service_for_sms[1] = 1;
     memset(g_ims_dm_sms, 0, sizeof(g_ims_dm_sms));
@@ -7438,5 +8282,94 @@ void dijun_ril_vendor_test_nr_ca_reset(void)
     g_last_noti_radio_state[1] = -1;
     pthread_mutex_unlock(&g_lock);
     pthread_mutex_unlock(&g_nr_ca_pub_lock);
+}
+
+int32_t dijun_ril_vendor_test_get_raw_sms_cfg(int32_t slot)
+{
+    int s = clamp_slot(slot);
+    return __atomic_load_n(&g_ims_sms_cfg[s], __ATOMIC_ACQUIRE);
+}
+
+void dijun_ril_vendor_test_set_raw_sms_cfg(int32_t slot, int32_t val)
+{
+    int s = clamp_slot(slot);
+    __atomic_store_n(&g_ims_sms_cfg[s], val, __ATOMIC_RELEASE);
+}
+
+void dijun_ril_vendor_test_inject_pending(const ReqDataInfo *req, uint32_t seq_id, int64_t created_ms)
+{
+    if (!req) return;
+    pthread_mutex_lock(&g_lock);
+    save_pending_req_seq_aux_locked(req, 0, seq_id, 0, NULL);
+    for (size_t i = 0; i < PENDING_CAP; ++i) {
+        if (g_pending[i].in_use && g_pending[i].seq_id == seq_id) {
+            g_pending[i].created_ms = created_ms;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void dijun_ril_vendor_test_inject_pending_op(const ReqDataInfo *req, uint16_t wire_opcode,
+                                             uint32_t seq_id, int64_t created_ms)
+{
+    if (!req) return;
+    pthread_mutex_lock(&g_lock);
+    save_pending_req_seq_aux_locked(req, wire_opcode, seq_id, 0, NULL);
+    for (size_t i = 0; i < PENDING_CAP; ++i) {
+        if (g_pending[i].in_use && g_pending[i].seq_id == seq_id) {
+            g_pending[i].created_ms = created_ms;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void dijun_ril_vendor_test_sweep_pending_ims_sms_cfg(int64_t now_ms, int force_all)
+{
+    fail_pending_ims_sms_cfg_reqs_at(now_ms, force_all);
+}
+
+void dijun_ril_vendor_test_set_wifi_active(int state)
+{
+    __atomic_store_n(&g_test_wifi_active_override, state, __ATOMIC_RELEASE);
+}
+
+void dijun_ril_vendor_test_trigger_ims_resync(int32_t slot, int allow_pull)
+{
+    trigger_ims_reg_resync(slot, allow_pull);
+}
+
+void dijun_ril_vendor_test_set_io_timeouts_ms(int connect_ms, int send_ms)
+{
+    pthread_mutex_lock(&g_lock);
+    g_connect_timeout_ms = (connect_ms > 0) ? connect_ms : 2000;
+    g_send_timeout_ms = (send_ms > 0) ? send_ms : 2000;
+    pthread_mutex_unlock(&g_lock);
+}
+
+uint64_t dijun_ril_vendor_test_cancel_io(void)
+{
+    pthread_mutex_lock(&g_lock);
+    struct ril_cancel_ctx *old_cctx = ril_cancel_trigger_locked();
+    struct ril_sock_handle *old_sh = ril_sock_invalidate_locked(NULL);
+    uint64_t gen = g_cancel_gen;
+    pthread_mutex_unlock(&g_lock);
+    ril_cancel_release(old_cctx);
+    ril_sock_release(old_sh);
+    return gen;
+}
+
+int dijun_ril_vendor_test_try_probe_lock(void)
+{
+    pthread_mutex_lock(&g_lock);
+    int ops = g_active_io_ops;
+    pthread_mutex_unlock(&g_lock);
+    return ops;
+}
+
+int dijun_ril_vendor_test_send_raw_req(uint16_t opcode, const void *payload, uint32_t payload_len)
+{
+    return send_ril_req(NULL, opcode, payload, payload_len);
 }
 #endif

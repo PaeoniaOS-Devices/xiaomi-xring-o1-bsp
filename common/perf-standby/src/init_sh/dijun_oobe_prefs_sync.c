@@ -9,7 +9,7 @@
  */
 #include "dijun_oobe_common.h"
 
-#define DIJ_PREFS_BUILD_ID "mod12p3-native-c-oobe-prefs-sync-20261206"
+#define DIJ_PREFS_BUILD_ID "r8r9-lane-a-native-c-oobe-prefs-sync-20261218"
 
 struct dij_prefs_opts {
     int dry_run;

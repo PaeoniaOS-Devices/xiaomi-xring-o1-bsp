@@ -11,6 +11,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -27,14 +28,66 @@
 
 __attribute__((used))
 static const char kDijunBridgeFullTag[] = "dijun-sec-fp-hw-unified-w43-fp-failclosed-20261126";
-#define MAX_BRIDGE_CLIENTS 64
+#define MAX_BRIDGE_CLIENTS              64
+#define WORKER_REQ_QUEUE_CAP            64u
+#define WORKER_RING_CAP                 (WORKER_REQ_QUEUE_CAP + (uint32_t)MAX_BRIDGE_CLIENTS)
+#define DIJUN_WDOG_INTERVAL_DEFAULT_MS  2000u
+#define DIJUN_WDOG_THRESHOLD_DEFAULT_MS 5000u
+
+enum bridge_worker_idx {
+    WIDX_KM    = 0,
+    WIDX_GK    = 1,
+    WIDX_FP    = 2,
+    WIDX_COUNT = 3,
+};
+
+enum client_slot_state {
+    CSLOT_FREE    = 0,
+    CSLOT_ACTIVE  = 1,
+    CSLOT_CLOSING = 2,
+};
+
+enum work_kind {
+    WORK_REQ        = 1,
+    WORK_REAP_CLOSE = 2,
+};
+
+struct work_item {
+    enum work_kind kind;
+    int            slot_idx;
+    int            fd;
+    uint8_t        subsys;
+    uint16_t       opcode;
+    uint32_t       peer_uid;
+    uint32_t       req_id;
+    uint32_t       payload_len;
+    uint8_t       *payload;
+};
+
+struct dijun_sec_bridge;
+
+struct subsys_worker {
+    struct dijun_sec_bridge *br;
+    uint8_t                  subsys;
+    pthread_t                tid;
+    bool                     tid_valid;
+    pthread_mutex_t          mu;
+    pthread_cond_t           cv;
+    bool                     sync_ready;
+    bool                     stop;
+    uint32_t                 head;
+    uint32_t                 tail;
+    uint32_t                 count;
+    uint32_t                 req_count;
+    struct work_item         ring[WORKER_RING_CAP];
+};
 
 struct client_slot {
-    bool     active;
-    int      fd;
-    uint8_t  subsys;
-    uint32_t peer_uid;
-    uint32_t peer_pid;
+    atomic_int state;
+    int        fd;
+    uint8_t    subsys;
+    uint32_t   peer_uid;
+    uint32_t   peer_pid;
 };
 
 struct dijun_sec_bridge {
@@ -49,6 +102,10 @@ struct dijun_sec_bridge {
     ino_t    ino_gk;
     ino_t    ino_fp;
     uint64_t start_ms;
+    uint32_t req_queue_cap;
+    uint32_t wdog_interval_ms;
+    uint32_t wdog_threshold_ms;
+    bool     workers_started;
     atomic_bool stop_flag;
 #ifdef DIJUN_HOST_TEST_BUILD
     bool     has_test_allow_uid;
@@ -58,8 +115,72 @@ struct dijun_sec_bridge {
     _Atomic uint64_t stat_rejected_uids;
     _Atomic uint64_t stat_total_requests;
     _Atomic uint64_t stat_reaped_sessions;
-    struct client_slot clients[MAX_BRIDGE_CLIENTS];
+    struct client_slot   clients[MAX_BRIDGE_CLIENTS];
+    struct subsys_worker workers[WIDX_COUNT];
+    pthread_t            wdog_tid;
+    bool                 wdog_tid_valid;
+    pthread_mutex_t      wdog_mu;
+    pthread_cond_t       wdog_cv;
+    bool                 wdog_sync_ready;
+    bool                 wdog_stop;
 };
+
+static uint32_t bridge_env_u32(const char *name, uint32_t def_v, uint32_t min_v, uint32_t max_v)
+{
+#ifdef DIJUN_HOST_TEST_BUILD
+    const char *ov = getenv(name);
+    if (ov && ov[0] != '\0') {
+        char *ep = NULL;
+        unsigned long v = strtoul(ov, &ep, 10);
+        if (ep != ov && *ep == '\0') {
+            if (v < (unsigned long)min_v) return min_v;
+            if (v > (unsigned long)max_v) return max_v;
+            return (uint32_t)v;
+        }
+    }
+#else
+    (void)name;
+    (void)min_v;
+    (void)max_v;
+#endif
+    return def_v;
+}
+
+static int subsys_to_widx(uint8_t subsys)
+{
+    if (subsys == DIJUN_SUBSYS_KM) return WIDX_KM;
+    if (subsys == DIJUN_SUBSYS_GK) return WIDX_GK;
+    if (subsys == DIJUN_SUBSYS_FP) return WIDX_FP;
+    return -1;
+}
+
+static bool bridge_cond_init_mono(pthread_cond_t *cv)
+{
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) {
+        return false;
+    }
+    bool ok = (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+               pthread_cond_init(cv, &attr) == 0);
+    (void)pthread_condattr_destroy(&attr);
+    return ok;
+}
+
+static bool bridge_make_mono_abs_ts(uint32_t timeout_ms, struct timespec *out)
+{
+    if (!out || clock_gettime(CLOCK_MONOTONIC, out) != 0 || out->tv_sec < 0) {
+        return false;
+    }
+    uint64_t add_sec = (uint64_t)(timeout_ms / 1000u);
+    uint64_t nsec = (uint64_t)out->tv_nsec + (uint64_t)(timeout_ms % 1000u) * 1000000ULL;
+    add_sec += nsec / 1000000000ULL;
+    nsec %= 1000000000ULL;
+    const uint64_t max_sec = (uint64_t)INT64_MAX - 1ULL;
+    uint64_t cur_sec = (uint64_t)out->tv_sec;
+    out->tv_sec = (cur_sec > max_sec - add_sec) ? (time_t)max_sec : (time_t)(cur_sec + add_sec);
+    out->tv_nsec = (long)nsec;
+    return true;
+}
 
 static uint64_t now_mono_ms(void)
 {
@@ -265,18 +386,130 @@ static int create_seqpacket_listener(const char *dir,
     return fd;
 }
 
-static void close_and_reap_client(struct dijun_sec_bridge *br, struct client_slot *cs)
+static void close_and_reap_client_sync(struct dijun_sec_bridge *br, struct client_slot *cs)
 {
-    if (!cs->active) {
+    if (atomic_load_explicit(&cs->state, memory_order_acquire) != CSLOT_ACTIVE) {
         return;
     }
-    epoll_ctl(br->epfd, EPOLL_CTL_DEL, cs->fd, NULL);
-    uint32_t r_km = dijun_km_reap_client_sessions(cs->fd);
-    uint32_t r_fp = dijun_fp_reap_client_ops(cs->fd);
-    atomic_fetch_add_explicit(&br->stat_reaped_sessions, (uint64_t)(r_km + r_fp), memory_order_release);
-    close(cs->fd);
-    memset(cs, 0, sizeof(*cs));
+    int fd = cs->fd;
+    uint8_t subsys = cs->subsys;
+    if (br->epfd >= 0) {
+        epoll_ctl(br->epfd, EPOLL_CTL_DEL, fd, NULL);
+    }
+    if (subsys == DIJUN_SUBSYS_KM) {
+        uint32_t r_km = dijun_km_reap_client_sessions(fd);
+        atomic_fetch_add_explicit(&br->stat_reaped_sessions, (uint64_t)r_km, memory_order_release);
+    } else if (subsys == DIJUN_SUBSYS_FP) {
+        uint32_t r_fp = dijun_fp_reap_client_ops(fd);
+        atomic_fetch_add_explicit(&br->stat_reaped_sessions, (uint64_t)r_fp, memory_order_release);
+    }
+    close(fd);
+    cs->fd = -1;
+    cs->subsys = 0u;
+    cs->peer_uid = 0u;
+    cs->peer_pid = 0u;
+    atomic_store_explicit(&cs->state, CSLOT_FREE, memory_order_release);
 }
+
+static bool worker_enqueue_reap(struct subsys_worker *w, int slot_idx, int fd, uint8_t subsys)
+{
+    pthread_mutex_lock(&w->mu);
+    if (w->count >= WORKER_RING_CAP) {
+        pthread_mutex_unlock(&w->mu);
+        return false;
+    }
+    struct work_item *dst = &w->ring[w->tail];
+    memset(dst, 0, sizeof(*dst));
+    dst->kind     = WORK_REAP_CLOSE;
+    dst->slot_idx = slot_idx;
+    dst->fd       = fd;
+    dst->subsys   = subsys;
+    w->tail = (w->tail + 1u) % WORKER_RING_CAP;
+    w->count++;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    return true;
+}
+
+static int worker_enqueue_req(struct subsys_worker *w, const struct work_item *src)
+{
+    pthread_mutex_lock(&w->mu);
+    if (w->stop || w->req_count >= w->br->req_queue_cap || w->count >= WORKER_RING_CAP) {
+        pthread_mutex_unlock(&w->mu);
+        return -EBUSY;
+    }
+    w->ring[w->tail] = *src;
+    w->tail = (w->tail + 1u) % WORKER_RING_CAP;
+    w->count++;
+    w->req_count++;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    return 0;
+}
+
+/* Route client teardown through the subsystem's FIFO worker so:
+ *  1) the epoll loop never blocks on g_km_mu when KM is stuck in KeyMint, and
+ *  2) fd stays open (and cannot be reused by accept4) until every previously
+ *     queued WORK_REQ on that fd completes and its sessions are reaped. */
+static void close_and_reap_client(struct dijun_sec_bridge *br, struct client_slot *cs)
+{
+    if (atomic_load_explicit(&cs->state, memory_order_acquire) != CSLOT_ACTIVE) {
+        return;
+    }
+    int widx = subsys_to_widx(cs->subsys);
+    if (!br->workers_started || widx < 0) {
+        close_and_reap_client_sync(br, cs);
+        return;
+    }
+    int slot_idx = (int)(cs - br->clients);
+    int fd = cs->fd;
+    uint8_t subsys = cs->subsys;
+    if (br->epfd >= 0) {
+        epoll_ctl(br->epfd, EPOLL_CTL_DEL, fd, NULL);
+    }
+    cs->fd = -1;
+    atomic_store_explicit(&cs->state, CSLOT_CLOSING, memory_order_release);
+    if (!worker_enqueue_reap(&br->workers[widx], slot_idx, fd, subsys)) {
+        cs->fd = fd;
+        atomic_store_explicit(&cs->state, CSLOT_ACTIVE, memory_order_release);
+        close_and_reap_client_sync(br, cs);
+    }
+}
+
+/* Map bridge-layer bare -errno codes into OHOS HKS_ERROR_* for DIJUN_SUBSYS_KM
+ * so clients never conflate -EBUSY(-16)/-ENOMEM(-12)/-ENOTSUP with unrelated HUKS codes.
+ * Only invoke on bridge-layer rejections, never on dijun_km_dispatch() return values. */
+static int32_t bridge_map_status(uint8_t subsys, int32_t rc)
+{
+    if (subsys == DIJUN_SUBSYS_KM) {
+        switch (rc) {
+        case -EBUSY:
+            return HKS_ERROR_SESSION_REACHED_LIMIT;
+        case -ENOMEM:
+            return HKS_ERROR_INSUFFICIENT_MEMORY;
+        case -ENOTSUP:
+            return HKS_ERROR_NOT_SUPPORTED;
+        case -EBADMSG:
+            return HKS_ERROR_INVALID_ARGUMENT;
+        case -EPROTO:
+            return HKS_ERROR_COMMUNICATION_FAILURE;
+        case -EACCES:
+            return HKS_ERROR_NO_PERMISSION;
+        case -EOVERFLOW:
+            return HKS_ERROR_BUFFER_TOO_SMALL;
+        default:
+            break;
+        }
+    }
+    return rc;
+}
+
+#ifdef DIJUN_HOST_TEST_BUILD
+int32_t dijun_sec_bridge_map_status_for_test(uint8_t subsys, int32_t rc)
+{
+    return bridge_map_status(subsys, rc);
+}
+#endif
 
 static void handle_accept(struct dijun_sec_bridge *br, int lfd, uint8_t subsys)
 {
@@ -303,13 +536,14 @@ static void handle_accept(struct dijun_sec_bridge *br, int lfd, uint8_t subsys)
 
         struct client_slot *slot = NULL;
         for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
-            if (!br->clients[i].active) {
+            if (atomic_load_explicit(&br->clients[i].state, memory_order_acquire) == CSLOT_FREE) {
                 slot = &br->clients[i];
                 break;
             }
         }
         if (!slot) {
-            send_frame(cfd, subsys, DIJUN_MSG_RESP, 0, 0, -EBUSY, NULL, 0);
+            send_frame(cfd, subsys, DIJUN_MSG_RESP, 0, 0,
+                       bridge_map_status(subsys, -EBUSY), NULL, 0);
             close(cfd);
             continue;
         }
@@ -322,11 +556,11 @@ static void handle_accept(struct dijun_sec_bridge *br, int lfd, uint8_t subsys)
             close(cfd);
             continue;
         }
-        slot->active   = true;
         slot->fd       = cfd;
         slot->subsys   = subsys;
         slot->peer_uid = cred.uid;
         slot->peer_pid = (uint32_t)cred.pid;
+        atomic_store_explicit(&slot->state, CSLOT_ACTIVE, memory_order_release);
         atomic_fetch_add_explicit(&br->stat_accepted_clients, 1u, memory_order_release);
     }
 }
@@ -375,7 +609,8 @@ static void handle_client_frame(struct dijun_sec_bridge *br, struct client_slot 
     size_t rx_wipe = ((size_t)n <= sizeof(rx_buf)) ? (size_t)n : sizeof(rx_buf);
 
     if ((size_t)n < sizeof(struct dijun_sc_hdr) || (msg.msg_flags & MSG_TRUNC)) {
-        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, 0, 0, -EBADMSG, NULL, 0);
+        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, 0, 0,
+                   bridge_map_status(cs->subsys, -EBADMSG), NULL, 0);
         bridge_secure_zero(rx_buf, rx_wipe);
         close_and_reap_client(br, cs);
         return;
@@ -386,7 +621,8 @@ static void handle_client_frame(struct dijun_sec_bridge *br, struct client_slot 
     if (hdr.magic != DIJUN_SC_MAGIC || hdr.version != DIJUN_SC_VERSION ||
         hdr.payload_len > DIJUN_SC_MAX_PAYLOAD ||
         sizeof(hdr) + hdr.payload_len != (size_t)n) {
-        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id, -EPROTO, NULL, 0);
+        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id,
+                   bridge_map_status(cs->subsys, -EPROTO), NULL, 0);
         bridge_secure_zero(rx_buf, rx_wipe);
         close_and_reap_client(br, cs);
         return;
@@ -400,7 +636,8 @@ static void handle_client_frame(struct dijun_sec_bridge *br, struct client_slot 
         pr.bridge_pid      = (uint32_t)getpid();
         pr.active_sessions = dijun_km_active_session_count() + dijun_fp_active_op_count();
         pr.reaped_sessions = (uint32_t)atomic_load_explicit(&br->stat_reaped_sessions, memory_order_relaxed);
-        pr.stage_mask      = (1u << DIJUN_SUBSYS_KM) | (1u << DIJUN_SUBSYS_GK) | (1u << DIJUN_SUBSYS_FP);
+        pr.stage_mask      = (1u << DIJUN_SUBSYS_KM) | (1u << DIJUN_SUBSYS_GK) |
+                             ((br->listen_fp >= 0) ? (1u << DIJUN_SUBSYS_FP) : 0u);
         pr.uptime_ms       = now_mono_ms() - br->start_ms;
         snprintf(pr.build_tag, sizeof(pr.build_tag), "dijun-sec-fp-w43-failclosed-20261126");
         send_frame(cs->fd, cs->subsys, DIJUN_MSG_PING_PONG, hdr.opcode, hdr.req_id, 0, &pr, sizeof(pr));
@@ -409,39 +646,294 @@ static void handle_client_frame(struct dijun_sec_bridge *br, struct client_slot 
     }
 
     if (hdr.subsys != cs->subsys) {
-        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id, -EACCES, NULL, 0);
+        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id,
+                   bridge_map_status(cs->subsys, -EACCES), NULL, 0);
         bridge_secure_zero(rx_buf, rx_wipe);
         return;
     }
 
-    uint8_t tx_payload[DIJUN_SC_MAX_PAYLOAD];
-    uint32_t tx_len = 0;
-    int32_t status = -ENOTSUP;
-    const uint8_t *req_p = rx_buf + sizeof(hdr);
-
-    if (cs->subsys == DIJUN_SUBSYS_KM) {
-        status = dijun_km_dispatch(cs->fd, cs->peer_uid, hdr.opcode,
-                                   req_p, hdr.payload_len,
-                                   tx_payload, sizeof(tx_payload), &tx_len);
-    } else if (cs->subsys == DIJUN_SUBSYS_GK) {
-        status = dijun_gk_dispatch(cs->peer_uid, hdr.opcode,
-                                   req_p, hdr.payload_len,
-                                   tx_payload, sizeof(tx_payload), &tx_len);
-    } else if (cs->subsys == DIJUN_SUBSYS_FP) {
-        status = dijun_fp_dispatch(cs->fd, cs->peer_uid, hdr.opcode,
-                                   req_p, hdr.payload_len,
-                                   tx_payload, sizeof(tx_payload), &tx_len,
-                                   bridge_send_async_evt);
+    int widx = subsys_to_widx(cs->subsys);
+    if (!br->workers_started || widx < 0) {
+        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id,
+                   bridge_map_status(cs->subsys, -ENOTSUP), NULL, 0);
+        bridge_secure_zero(rx_buf, rx_wipe);
+        return;
     }
 
-    if (tx_len > sizeof(tx_payload)) {
-        status = -EOVERFLOW;
-        tx_len = 0u;
+    uint8_t *copy = NULL;
+    if (hdr.payload_len > 0u) {
+        copy = (uint8_t *)malloc(hdr.payload_len);
+        if (!copy) {
+            send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id,
+                       bridge_map_status(cs->subsys, -ENOMEM), NULL, 0);
+            bridge_secure_zero(rx_buf, rx_wipe);
+            return;
+        }
+        memcpy(copy, rx_buf + sizeof(hdr), hdr.payload_len);
     }
-    send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id, status,
-               tx_len > 0u ? tx_payload : NULL, tx_len);
+
+    struct work_item item;
+    memset(&item, 0, sizeof(item));
+    item.kind        = WORK_REQ;
+    item.slot_idx    = (int)(cs - br->clients);
+    item.fd          = cs->fd;
+    item.subsys      = cs->subsys;
+    item.opcode      = hdr.opcode;
+    item.peer_uid    = cs->peer_uid;
+    item.req_id      = hdr.req_id;
+    item.payload_len = hdr.payload_len;
+    item.payload     = copy;
+
+    int qrc = worker_enqueue_req(&br->workers[widx], &item);
+    if (qrc != 0) {
+        if (copy) {
+            bridge_secure_zero(copy, hdr.payload_len);
+            free(copy);
+        }
+        send_frame(cs->fd, cs->subsys, DIJUN_MSG_RESP, hdr.opcode, hdr.req_id,
+                   bridge_map_status(cs->subsys, qrc), NULL, 0);
+    }
     bridge_secure_zero(rx_buf, rx_wipe);
-    bridge_secure_zero(tx_payload, sizeof(tx_payload));
+}
+
+static void *worker_thread_main(void *vp)
+{
+    struct subsys_worker *w = (struct subsys_worker *)vp;
+    struct dijun_sec_bridge *br = w->br;
+    uint8_t *tx_payload = (uint8_t *)malloc(DIJUN_SC_MAX_PAYLOAD);
+
+    for (;;) {
+        pthread_mutex_lock(&w->mu);
+        while (w->count == 0u && !w->stop) {
+            (void)pthread_cond_wait(&w->cv, &w->mu);
+        }
+        if (w->count == 0u && w->stop) {
+            pthread_mutex_unlock(&w->mu);
+            break;
+        }
+        struct work_item item = w->ring[w->head];
+        memset(&w->ring[w->head], 0, sizeof(w->ring[w->head]));
+        w->head = (w->head + 1u) % WORKER_RING_CAP;
+        w->count--;
+        if (item.kind == WORK_REQ && w->req_count > 0u) {
+            w->req_count--;
+        }
+        bool stopping = w->stop;
+        pthread_mutex_unlock(&w->mu);
+
+        if (item.kind == WORK_REQ) {
+            if (!stopping) {
+                uint32_t tx_len = 0u;
+                int32_t status = bridge_map_status(item.subsys, -ENOTSUP);
+                if (!tx_payload) {
+                    status = bridge_map_status(item.subsys, -ENOMEM);
+                } else if (item.subsys == DIJUN_SUBSYS_KM) {
+                    status = dijun_km_dispatch(item.fd, item.peer_uid, item.opcode,
+                                               item.payload, item.payload_len,
+                                               tx_payload, DIJUN_SC_MAX_PAYLOAD, &tx_len);
+                } else if (item.subsys == DIJUN_SUBSYS_GK) {
+                    status = dijun_gk_dispatch(item.peer_uid, item.opcode,
+                                               item.payload, item.payload_len,
+                                               tx_payload, DIJUN_SC_MAX_PAYLOAD, &tx_len);
+                } else if (item.subsys == DIJUN_SUBSYS_FP) {
+                    status = dijun_fp_dispatch(item.fd, item.peer_uid, item.opcode,
+                                               item.payload, item.payload_len,
+                                               tx_payload, DIJUN_SC_MAX_PAYLOAD, &tx_len,
+                                               bridge_send_async_evt);
+                }
+                if (tx_len > DIJUN_SC_MAX_PAYLOAD) {
+                    status = bridge_map_status(item.subsys, -EOVERFLOW);
+                    tx_len = 0u;
+                }
+                send_frame(item.fd, item.subsys, DIJUN_MSG_RESP, item.opcode, item.req_id, status,
+                           tx_len > 0u ? tx_payload : NULL, tx_len);
+                if (tx_payload) {
+                    bridge_secure_zero(tx_payload, DIJUN_SC_MAX_PAYLOAD);
+                }
+            }
+            if (item.payload) {
+                bridge_secure_zero(item.payload, item.payload_len);
+                free(item.payload);
+            }
+        } else if (item.kind == WORK_REAP_CLOSE) {
+            if (item.subsys == DIJUN_SUBSYS_KM) {
+                uint32_t r_km = dijun_km_reap_client_sessions(item.fd);
+                atomic_fetch_add_explicit(&br->stat_reaped_sessions, (uint64_t)r_km, memory_order_release);
+            } else if (item.subsys == DIJUN_SUBSYS_FP) {
+                uint32_t r_fp = dijun_fp_reap_client_ops(item.fd);
+                atomic_fetch_add_explicit(&br->stat_reaped_sessions, (uint64_t)r_fp, memory_order_release);
+            }
+            close(item.fd);
+            if (item.slot_idx >= 0 && item.slot_idx < MAX_BRIDGE_CLIENTS) {
+                atomic_store_explicit(&br->clients[item.slot_idx].state, CSLOT_FREE, memory_order_release);
+            }
+        }
+    }
+
+    if (tx_payload) {
+        bridge_secure_zero(tx_payload, DIJUN_SC_MAX_PAYLOAD);
+        free(tx_payload);
+    }
+    return NULL;
+}
+
+static void *wdog_thread_main(void *vp)
+{
+    struct dijun_sec_bridge *br = (struct dijun_sec_bridge *)vp;
+    uint32_t last_seq = 0u;
+    uint64_t next_log_ms = 0ULL;
+
+    for (;;) {
+        pthread_mutex_lock(&br->wdog_mu);
+        if (br->wdog_stop) {
+            pthread_mutex_unlock(&br->wdog_mu);
+            break;
+        }
+        struct timespec dl;
+        if (bridge_make_mono_abs_ts(br->wdog_interval_ms, &dl)) {
+            (void)pthread_cond_timedwait(&br->wdog_cv, &br->wdog_mu, &dl);
+        } else {
+            (void)pthread_cond_wait(&br->wdog_cv, &br->wdog_mu);
+        }
+        bool stopping = br->wdog_stop;
+        pthread_mutex_unlock(&br->wdog_mu);
+        if (stopping) {
+            break;
+        }
+
+        struct dijun_km_inflight_snap snap;
+        if (!dijun_km_get_inflight_snapshot(&snap) || !snap.active) {
+            last_seq = 0u;
+            next_log_ms = 0ULL;
+            continue;
+        }
+        uint64_t now = now_mono_ms();
+        uint64_t age = (now >= snap.start_mono_ms) ? (now - snap.start_mono_ms) : 0ULL;
+        if (age < (uint64_t)br->wdog_threshold_ms) {
+            continue;
+        }
+        if (snap.seq == last_seq && now < next_log_ms) {
+            continue;
+        }
+        last_seq = snap.seq;
+        next_log_ms = now + (uint64_t)br->wdog_threshold_ms;
+        uint32_t age32 = (age > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)age;
+        char det[32];
+        snprintf(det, sizeof(det), "uid=%u", snap.uid);
+        dijun_sec_diag_log_event_ex("wdog", "STALL", -110,
+                                    snap.seq, snap.op, snap.stage, age32, det,
+                                    true, true);
+    }
+    return NULL;
+}
+
+static void stop_and_join_workers(struct dijun_sec_bridge *br)
+{
+    if (br->wdog_sync_ready) {
+        pthread_mutex_lock(&br->wdog_mu);
+        br->wdog_stop = true;
+        pthread_cond_broadcast(&br->wdog_cv);
+        pthread_mutex_unlock(&br->wdog_mu);
+    }
+    if (br->wdog_tid_valid) {
+        (void)pthread_join(br->wdog_tid, NULL);
+        br->wdog_tid_valid = false;
+    }
+    if (br->wdog_sync_ready) {
+        (void)pthread_cond_destroy(&br->wdog_cv);
+        (void)pthread_mutex_destroy(&br->wdog_mu);
+        br->wdog_sync_ready = false;
+    }
+
+    for (int i = 0; i < WIDX_COUNT; ++i) {
+        struct subsys_worker *w = &br->workers[i];
+        if (w->sync_ready) {
+            pthread_mutex_lock(&w->mu);
+            w->stop = true;
+            pthread_cond_broadcast(&w->cv);
+            pthread_mutex_unlock(&w->mu);
+        }
+        if (w->tid_valid) {
+            (void)pthread_join(w->tid, NULL);
+            w->tid_valid = false;
+        }
+        /* Defensive drain if thread failed to spawn after enqueueing */
+        while (w->count > 0u) {
+            struct work_item *it = &w->ring[w->head];
+            if (it->kind == WORK_REQ && it->payload) {
+                bridge_secure_zero(it->payload, it->payload_len);
+                free(it->payload);
+                it->payload = NULL;
+            } else if (it->kind == WORK_REAP_CLOSE && it->fd >= 0) {
+                close(it->fd);
+                if (it->slot_idx >= 0 && it->slot_idx < MAX_BRIDGE_CLIENTS) {
+                    atomic_store_explicit(&br->clients[it->slot_idx].state, CSLOT_FREE, memory_order_release);
+                }
+            }
+            w->head = (w->head + 1u) % WORKER_RING_CAP;
+            w->count--;
+        }
+        w->req_count = 0u;
+        w->head = 0u;
+        w->tail = 0u;
+        w->stop = false;
+        if (w->sync_ready) {
+            (void)pthread_cond_destroy(&w->cv);
+            (void)pthread_mutex_destroy(&w->mu);
+            w->sync_ready = false;
+        }
+    }
+    br->wdog_stop = false;
+    br->workers_started = false;
+}
+
+static int start_workers_and_watchdog(struct dijun_sec_bridge *br)
+{
+    static const uint8_t k_subsys[WIDX_COUNT] = {
+        DIJUN_SUBSYS_KM, DIJUN_SUBSYS_GK, DIJUN_SUBSYS_FP
+    };
+    for (int i = 0; i < WIDX_COUNT; ++i) {
+        struct subsys_worker *w = &br->workers[i];
+        memset(w, 0, sizeof(*w));
+        w->br = br;
+        w->subsys = k_subsys[i];
+        if (pthread_mutex_init(&w->mu, NULL) != 0) {
+            stop_and_join_workers(br);
+            return -ENOMEM;
+        }
+        if (!bridge_cond_init_mono(&w->cv)) {
+            (void)pthread_mutex_destroy(&w->mu);
+            stop_and_join_workers(br);
+            return -ENOMEM;
+        }
+        w->sync_ready = true;
+        int prc = pthread_create(&w->tid, NULL, worker_thread_main, w);
+        if (prc != 0) {
+            stop_and_join_workers(br);
+            return -prc;
+        }
+        w->tid_valid = true;
+    }
+
+    br->wdog_stop = false;
+    if (pthread_mutex_init(&br->wdog_mu, NULL) != 0) {
+        stop_and_join_workers(br);
+        return -ENOMEM;
+    }
+    if (!bridge_cond_init_mono(&br->wdog_cv)) {
+        (void)pthread_mutex_destroy(&br->wdog_mu);
+        stop_and_join_workers(br);
+        return -ENOMEM;
+    }
+    br->wdog_sync_ready = true;
+    int wrc = pthread_create(&br->wdog_tid, NULL, wdog_thread_main, br);
+    if (wrc != 0) {
+        stop_and_join_workers(br);
+        return -wrc;
+    }
+    br->wdog_tid_valid = true;
+    br->workers_started = true;
+    return 0;
 }
 
 static void mkdir_p_dir(const char *path, mode_t mode)
@@ -497,8 +989,16 @@ int dijun_sec_bridge_create(const struct dijun_sec_bridge_cfg *cfg, struct dijun
     br->listen_km = -1;
     br->listen_gk = -1;
     br->listen_fp = -1;
-    br->start_ms  = now_mono_ms();
+    br->start_ms          = now_mono_ms();
+    br->req_queue_cap     = bridge_env_u32("DIJUN_BRIDGE_REQ_CAP", WORKER_REQ_QUEUE_CAP, 1u, WORKER_REQ_QUEUE_CAP);
+    br->wdog_interval_ms  = bridge_env_u32("DIJUN_WDOG_INTERVAL_MS", DIJUN_WDOG_INTERVAL_DEFAULT_MS, 10u, 60000u);
+    br->wdog_threshold_ms = bridge_env_u32("DIJUN_WDOG_THRESHOLD_MS", DIJUN_WDOG_THRESHOLD_DEFAULT_MS, 10u, 60000u);
+    br->workers_started   = false;
     atomic_init(&br->stop_flag, false);
+    for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
+        atomic_init(&br->clients[i].state, CSLOT_FREE);
+        br->clients[i].fd = -1;
+    }
 #ifdef DIJUN_HOST_TEST_BUILD
     br->has_test_allow_uid = cfg->has_test_allow_uid;
     br->test_allow_uid     = cfg->test_allow_uid;
@@ -546,19 +1046,27 @@ int dijun_sec_bridge_run(struct dijun_sec_bridge *br)
     if (!br) {
         return -EINVAL;
     }
+    int src = start_workers_and_watchdog(br);
+    if (src != 0) {
+        return src;
+    }
+    int ret = 0;
     struct epoll_event events[32];
     while (!atomic_load(&br->stop_flag)) {
         int n = epoll_wait(br->epfd, events, 32, 500);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return -errno;
+            ret = -errno;
+            break;
         }
+        bool saw_stop = false;
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
             if (fd == br->stop_efd) {
                 uint64_t val = 0;
                 (void)!read(br->stop_efd, &val, sizeof(val));
-                return 0;
+                saw_stop = true;
+                break;
             }
             if (fd == br->listen_km) {
                 handle_accept(br, br->listen_km, DIJUN_SUBSYS_KM);
@@ -569,7 +1077,8 @@ int dijun_sec_bridge_run(struct dijun_sec_bridge *br)
             } else {
                 struct client_slot *cs = NULL;
                 for (int k = 0; k < MAX_BRIDGE_CLIENTS; ++k) {
-                    if (br->clients[k].active && br->clients[k].fd == fd) {
+                    if (atomic_load_explicit(&br->clients[k].state, memory_order_relaxed) == CSLOT_ACTIVE &&
+                        br->clients[k].fd == fd) {
                         cs = &br->clients[k];
                         break;
                     }
@@ -578,13 +1087,18 @@ int dijun_sec_bridge_run(struct dijun_sec_bridge *br)
                 if (events[i].events & EPOLLIN) {
                     handle_client_frame(br, cs);
                 }
-                if (cs->active && (events[i].events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP))) {
+                if (atomic_load_explicit(&cs->state, memory_order_relaxed) == CSLOT_ACTIVE &&
+                    (events[i].events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP))) {
                     close_and_reap_client(br, cs);
                 }
             }
         }
+        if (saw_stop) {
+            break;
+        }
     }
-    return 0;
+    stop_and_join_workers(br);
+    return ret;
 }
 
 void dijun_sec_bridge_request_stop(struct dijun_sec_bridge *br)
@@ -610,9 +1124,12 @@ void dijun_sec_bridge_get_stats(struct dijun_sec_bridge *br, struct dijun_sec_br
 void dijun_sec_bridge_destroy(struct dijun_sec_bridge *br)
 {
     if (!br) return;
+    if (br->workers_started) {
+        stop_and_join_workers(br);
+    }
     for (int i = 0; i < MAX_BRIDGE_CLIENTS; ++i) {
-        if (br->clients[i].active) {
-            close_and_reap_client(br, &br->clients[i]);
+        if (atomic_load_explicit(&br->clients[i].state, memory_order_acquire) == CSLOT_ACTIVE) {
+            close_and_reap_client_sync(br, &br->clients[i]);
         }
     }
     char path[320];

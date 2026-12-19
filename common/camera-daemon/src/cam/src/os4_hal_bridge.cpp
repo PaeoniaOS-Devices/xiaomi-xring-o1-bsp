@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,6 +24,10 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -62,6 +67,12 @@ struct dijun_dma_buf_sync {
 #endif
 
 namespace {
+
+/* OHOS_OP_MODE_SLOW_MOTION(6) and OHOS_OP_MODE_HIGH_FRAME_RATE(13, camera v1_3/Types.idl:72) */
+constexpr bool is_slowmo_or_hfr_op(uint32_t op_mode) noexcept
+{
+    return op_mode == 6u || op_mode == 13u;
+}
 
 constexpr int32_t HAL_FMT_NV21           = 17;  /* 0x11 HAL_PIXEL_FORMAT_YCrCb_420_SP */
 constexpr int32_t HAL_FMT_RAW16          = 32;  /* 0x20 HAL_PIXEL_FORMAT_RAW16 (14-bit-in-16-bit LE Bayer) */
@@ -1537,6 +1548,15 @@ Os4HalBridge::Os4HalBridge()
       hw_last_awb_state_(0u),
       hw_last_ae_state_(2u),
       hw_meta_valid_(false),
+      hw_last_sensor_ts_ns_(0ULL),
+      hw_last_delivered_sensor_ts_ns_(0ULL),
+      shutter_ts_ring_{},
+      shutter_ts_pos_(0u),
+      stream_generation_(1u),
+      capture_cancel_seq_(0u),
+      night_capture_active_(0u),
+      night_cancel_requested_(0u),
+      night_cancelled_count_(0u),
       fps_update_hook_(nullptr),
       fps_update_hook_ctx_(nullptr),
       zoom_ois_update_hook_(nullptr),
@@ -1547,6 +1567,8 @@ Os4HalBridge::Os4HalBridge()
       hw_sensor_id_(0),
       hw_width_(0),
       hw_height_(0),
+      hw_req_w_(0),
+      hw_req_h_(0),
       hw_override_fmt_(0),
       hw_configured_req_fmt_(0),
       hw_open_cam_id_(-1),
@@ -1674,10 +1696,14 @@ Os4HalBridge::Os4HalBridge()
       flicker_cct_kelvin_(0u),
       front_video_op_fallback_(0u),
       rear_slowmo_op_fallback_(0u),
+      rear_sat_op_fallback_(0u),
       tof_evdev_active_(0u),
       configured_fps_max_(0),
       preflight_stage_cb_(nullptr),
-      preflight_stage_ctx_(nullptr)
+      preflight_stage_ctx_(nullptr),
+      configure_op_cb_(nullptr),
+      configure_op_ctx_(nullptr),
+      slowmo_hung_opmode_mask_(0u)
 {
     pthread_mutex_init(&hw_lock_, nullptr);
     pthread_mutex_init(&cb_lock_, nullptr);
@@ -2242,6 +2268,11 @@ void Os4HalBridge::StopStreamLocked()
     pthread_mutex_lock(&cb_lock_);
     hw_stopping_ = true;
     hbm_active_ = false;
+    (void)__atomic_add_fetch(&stream_generation_, 1u, __ATOMIC_ACQ_REL);
+    hw_last_sensor_ts_ns_ = 0ULL;
+    hw_last_delivered_sensor_ts_ns_ = 0ULL;
+    memset(shutter_ts_ring_, 0, sizeof(shutter_ts_ring_));
+    shutter_ts_pos_ = 0u;
     pthread_cond_broadcast(&cb_cond_);
     pthread_mutex_unlock(&cb_lock_);
 
@@ -2334,6 +2365,9 @@ void Os4HalBridge::StopStreamLocked()
                     s.imported_by_mapper = false;
                     s.req_frame_num = 0u;
                     s.done_frame_num = 0u;
+                    s.done_sensor_ts_ns = 0ULL;
+                    s.slot_generation = 0u;
+                    s.slot_sensor_id = 0u;
                     s.native_handle = nullptr;
                     s.dmabuf_fd = -1;
                     s.owns_memfd = false;
@@ -2589,7 +2623,7 @@ uint32_t Os4HalBridge::CountOpenXrispFdsForPid(int32_t target_pid, const char *c
                                 ? cfg_xrisp_override
                                 : "/dev/xrisp-manager";
     const char *env_lock = getenv("DIJUN_MOCK_XRISP_LOCK_FILE");
-    char resolved_cfg[256]{};
+    char resolved_cfg[PATH_MAX]{};
     const char *real_cfg = realpath(cfg_xrisp, resolved_cfg);
 
     struct dirent *ent = nullptr;
@@ -2645,7 +2679,7 @@ uint32_t Os4HalBridge::SweepAndCloseXrispFdsLocked() const
     const char *cfg_xrisp = (has_saved_probe_cfg_ && saved_xrisp_dev_[0])
                                 ? saved_xrisp_dev_
                                 : "/dev/xrisp-manager";
-    char resolved_cfg[256]{};
+    char resolved_cfg[PATH_MAX]{};
     const char *real_cfg = realpath(cfg_xrisp, resolved_cfg);
 
     struct dirent *ent = nullptr;
@@ -2857,7 +2891,7 @@ int Os4HalBridge::ProbeHardwareNodesStatic(const struct dijun_os4_probe_cfg *cfg
                               ? cfg->isp_fw_path
                               : "/vendor/firmware/isp_firmware";
 
-    char real_buf[256]{};
+    char real_buf[PATH_MAX]{};
     const char *resolved = realpath(xrisp_path, real_buf);
     struct stat xst{};
     bool xrisp_rw = dev_accessible(xrisp_path);
@@ -3315,6 +3349,29 @@ void Os4HalBridge::SetPreflightStageCallback(PreflightStageCb cb, void *ctx) noe
     preflight_stage_ctx_ = ctx;
 }
 
+void Os4HalBridge::SetConfigureOpCallback(ConfigureOpCb cb, void *ctx) noexcept
+{
+    pthread_mutex_lock(&hw_lock_);
+    configure_op_cb_ = cb;
+    configure_op_ctx_ = ctx;
+    pthread_mutex_unlock(&hw_lock_);
+}
+
+void Os4HalBridge::SetSlowmoHungOpModeMask(uint32_t mask) noexcept
+{
+    pthread_mutex_lock(&hw_lock_);
+    slowmo_hung_opmode_mask_ = (mask & kSlowmoHungMaskAll);
+    pthread_mutex_unlock(&hw_lock_);
+}
+
+uint32_t Os4HalBridge::slowmo_hung_opmode_mask() const noexcept
+{
+    pthread_mutex_lock(&hw_lock_);
+    const uint32_t m = slowmo_hung_opmode_mask_;
+    pthread_mutex_unlock(&hw_lock_);
+    return m;
+}
+
 namespace {
 uint32_t g_atomic_file_tmp_seq = 1u;
 
@@ -3641,6 +3698,16 @@ void Os4HalBridge::Init(const struct dijun_os4_probe_cfg *cfg)
             file_exists("/data/dijun-sidecar/vendor/lib64/camera/components/librcam.node.sat.so") ||
             file_exists("/data/dijun-sidecar/odm/lib64/camera/node/librcam.node.sat.so");
         sat_node_present_ = sat_ok ? 1u : 0u;
+    }
+    {
+        const char *env_hung = getenv("DIJUN_SLOWMO_HUNG_OPMODE_MASK");
+        if (env_hung && env_hung[0]) {
+            char *endp = nullptr;
+            unsigned long v = strtoul(env_hung, &endp, 0);
+            if (endp && endp != env_hung) {
+                slowmo_hung_opmode_mask_ |= (static_cast<uint32_t>(v) & kSlowmoHungMaskAll);
+            }
+        }
     }
     memset(&status_, 0, sizeof(status_));
     status_.backend = DIJUN_CAM_BACKEND_DEGRADED_SW;
@@ -4213,6 +4280,9 @@ int Os4HalBridge::AllocateSlotBufferLocked(
                 s.imported_by_mapper = imported_ok;
                 s.req_frame_num = 0u;
                 s.done_frame_num = 0u;
+                s.done_sensor_ts_ns = 0ULL;
+                s.slot_generation = __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE);
+                s.slot_sensor_id = hw_sensor_id_;
                 s.buffer_id = hw_next_buf_id_++;
                 s.native_handle = final_handle;
                 s.dmabuf_fd = final_ph->share_fd;
@@ -4264,6 +4334,9 @@ int Os4HalBridge::AllocateSlotBufferLocked(
     s.imported_by_mapper = false;
     s.req_frame_num = 0u;
     s.done_frame_num = 0u;
+    s.done_sensor_ts_ns = 0ULL;
+    s.slot_generation = __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE);
+    s.slot_sensor_id = hw_sensor_id_;
     s.buffer_id = hw_next_buf_id_++;
     s.native_handle = ph;
     s.dmabuf_fd = mfd;
@@ -4365,13 +4438,20 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
         return -ENOSYS;
     }
 
-    /* W42-P1: Single-stream CamX sessions have no ZSL input/reprocess stream; using
+    /* W42-P1 + R3.2-D: Single-stream CamX sessions have no ZSL input/reprocess stream; using
      * TEMPLATE_ZERO_SHUTTER_LAG(5) for QUICK_SHOT(16) triggers ERROR_REQUEST(2) bursts.
-     * Keep TEMPLATE_VIDEO_RECORD(3) for video and TEMPLATE_PREVIEW(1) for all photo modes. */
+     * Keep TEMPLATE_VIDEO_RECORD(3) for video AND SLOW-MO/HFR preview+record (required by OS4
+     * ConstrainedHighSpeed 0x0001 SingleHFRVideoMode) and TEMPLATE_PREVIEW(1) for photo modes. */
+    const uint32_t eff_req_w = hw_req_w_ ? hw_req_w_ : cfg_w;
+    const uint32_t eff_req_h = hw_req_h_ ? hw_req_h_ : cfg_h;
+    const bool is_slowmo_hfr_stream =
+        (!require_raw16 && is_slowmo_or_hfr_op(operation_mode_) &&
+         target_fps_max_ >= 100 && eff_req_w <= 1920u && eff_req_h <= 1080u);
     const int32_t req_tmpl =
         require_raw16 ? 2 /* CAMERA3_TEMPLATE_STILL_CAPTURE */
-                      : ((capture_intent_ == 3u) ? 3 /* CAMERA3_TEMPLATE_VIDEO_RECORD */
-                                                 : 1 /* CAMERA3_TEMPLATE_PREVIEW */);
+                      : ((capture_intent_ == 3u || is_slowmo_hfr_stream)
+                             ? 3 /* CAMERA3_TEMPLATE_VIDEO_RECORD */
+                             : 1 /* CAMERA3_TEMPLATE_PREVIEW */);
     active_req_template_ = static_cast<uint32_t>(req_tmpl);
 
     Os4SharedPtr session_params_sp{};
@@ -4402,13 +4482,13 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
     ProbeSip2326FlickerLocked();
     (void)EvaluateAndApplyAiAwbGuardLocked(nullptr);
 
-    /* W42-CAM Root-Cause Fix for Portrait (0x8002) 0-FPS Hang:
-     * Xiaomi OS4 CamX vendor operationModes (0x8002 Bokeh, 0x800A SuperNight, 0x800D HFR)
-     * require dual physical streams + 55 /odm/etc/camera (.minn) models. Passing 0x8002 to a
-     * single-stream configuration returns rc=0 in configureStreams() but stalls CHI Bokeh Graph
-     * at 0 FPS forever waiting for the missing depth/aux stream!
-     * Always configure single-stream CamX sessions with 0 (STREAM_CONFIG_MODE_NORMAL) while
-     * preserving all 20 OHOS modes via request template + MiMetadata 3A/NR/Edge/Tonemap/Zoom! */
+    /* W42-CAM + R3.2-D OS4 operationMode Contract (proven from librcam_rci_entry_utils.so &
+     * librcam.suitetopo.so::RciGetConfigSuiteTopology):
+     *   - 0x8002 Bokeh, 0x800A SuperNight, 0x800D MiuiSUPEREISVideo require multi-stream graphs;
+     *     passing 0x800D to single-stream SLOW-MO stalls at 0 FPS and wedges StopStreamLocked!
+     *   - 0x0001 (CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE) + HW_VIDEO_ENCODER
+     *     usage + VIDEO_STABILIZATION_MODE=0 selects RciVideoMode=5 (SingleHFRVideoMode) and
+     *     RciBasePolicy::GetSensorMode caps|=0x2 (HFR high-speed sensor mode). */
     const bool is_front_target = (target_cam_id == 1 || target_cam_id == 5);
     int32_t op_candidates[3] = {0, 0, 0};
     size_t n_op_cands = 1u;
@@ -4417,47 +4497,81 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
         const char *allow_vendor_op = getenv("DIJUN_ENABLE_VENDOR_HAL_OPMODE");
         const char *allow_sat_op = getenv("DIJUN_ENABLE_SAT_OPMODE");
         const char *front_force_norm = getenv("DIJUN_FRONT_VIDEO_OPMODE_NORMAL");
+        const char *try_legacy_hfr_env = getenv("DIJUN_SLOWMO_TRY_LEGACY_HFR_OPMODE");
+        /* R3.3-C (#394 silicon evidence: cam_host_summary.txt rpc_timeout_kills=2,
+         * slowmo_hung_opmode_mask=0x6 [0x4=0x0001 | 0x2=0x8004]):
+         * On XRING O1 single-stream sessions, BOTH 0x0001 (requires 2-stream ConstrainedHighSpeed
+         * batch requests) and 0x8004 (VIDEO_60FPS) hang 3.4..3.6s inside OS4 HAL for 120/240fps
+         * SLOW-MO/HFR before watchdog kills force opMode=0 (which immediately streams cleanly!).
+         * Default single-stream SLOW-MO/HFR directly to opMode=0 (keeping HW_VIDEO_ENCODER usage,
+         * TEMPLATE_VIDEO_RECORD(3), vstab=0, true [120,120]/[240,240] FPS & watchdog intact).
+         * Set DIJUN_SLOWMO_TRY_LEGACY_HFR_OPMODE=1 to opt back into 0x0001 -> 0x8004 -> 0 probing. */
+        const bool try_legacy_hfr_op = (try_legacy_hfr_env && try_legacy_hfr_env[0] == '1');
         const bool sat_forced_off =
             (sat_enable_hint_ == 2u) || (allow_sat_op && allow_sat_op[0] == '0');
         const bool rear_sat_capable =
             (target_cam_id == 0 || target_cam_id == 2 || target_cam_id == 3) &&
-            (sat_node_present_ != 0u || sat_enable_hint_ == 1u) && !sat_forced_off;
+            (sat_node_present_ != 0u || sat_enable_hint_ == 1u) &&
+            !sat_forced_off && rear_sat_op_fallback_ == 0u;
         const bool front_vid_or_slomo =
-            (capture_intent_ == 3u || operation_mode_ == 2u || operation_mode_ == 6u);
+            (capture_intent_ == 3u || operation_mode_ == 2u || is_slowmo_or_hfr_op(operation_mode_));
         if (is_front_target && front_vid_or_slomo &&
             front_video_op_fallback_ == 0u &&
             !(front_force_norm && front_force_norm[0] == '1')) {
-            /* MOD05 Front OV32B high-fps video opMode:
-             *   - SLOW-MO 120fps (<=1080p): try 0x800D HFR -> 0x8004 VIDEO_60FPS -> 0
-             *   - 1080p60 / 4K60 (>=50fps):  try 0x8004 VIDEO_60FPS -> 0 (auto-fallback on reject or -110 stall) */
-            if (operation_mode_ == 6u && target_fps_max_ >= 100 && cfg_w <= 1920u && cfg_h <= 1080u) {
-                op_candidates[0] = 0x800D;
-                op_candidates[1] = 0x8004;
-                op_candidates[2] = 0;
-                n_op_cands = 3u;
+            /* MOD05 + R3-I + R3.2-D + R3.3-C Front OV32B high-fps video opMode:
+             *   - SLOW-MO(6) / HIGH_FRAME_RATE(13) 120fps (<=1080p): default directly to opMode=0
+             *     to avoid 7s single-stream HFR hang (opt-in 0x0001 -> 0x8004 -> 0 via env)
+             *   - 1080p60 / 4K60 (>=50fps): try 0x8004 VIDEO_60FPS -> 0 (auto-fallback on reject or -110 stall) */
+            if (is_slowmo_hfr_stream) {
+                n_op_cands = 0u;
+                if (try_legacy_hfr_op) {
+                    if ((slowmo_hung_opmode_mask_ & kSlowmoHungBit0x0001) == 0u) {
+                        op_candidates[n_op_cands++] = 0x0001;
+                    }
+                    if ((slowmo_hung_opmode_mask_ & kSlowmoHungBit0x8004) == 0u) {
+                        op_candidates[n_op_cands++] = 0x8004;
+                    }
+                }
+                op_candidates[n_op_cands++] = 0;
+                if (slowmo_hung_opmode_mask_ != 0u || !try_legacy_hfr_op) {
+                    DiagLog("os4_slowmo_opmode_plan: cam=%d front=1 legacy=%d mask=0x%x first_op=0x%x n_cands=%zu",
+                            target_cam_id, try_legacy_hfr_op ? 1 : 0, slowmo_hung_opmode_mask_,
+                            static_cast<unsigned>(op_candidates[0]), n_op_cands);
+                }
             } else if (target_fps_max_ >= 50) {
                 op_candidates[0] = 0x8004;
                 op_candidates[1] = 0;
                 n_op_cands = 2u;
             }
-        } else if (!is_front_target && operation_mode_ == 6u &&
-                   target_fps_max_ >= 100 && cfg_w <= 1920u && cfg_h <= 1080u &&
+        } else if (!is_front_target && is_slowmo_hfr_stream &&
                    !(allow_vendor_op && allow_vendor_op[0] == '0')) {
             const char *rear_slomo_norm = getenv("DIJUN_REAR_SLOWMO_OPMODE_NORMAL");
-            if (!(rear_slomo_norm && rear_slomo_norm[0] == '1')) {
-                /* MOD05-CLOSURE Rear SLOW-MO HFR (120/240fps <=1080p):
-                 * Try 0x800D -> 0x8004 -> 0 before SAT 0x9002 (SAT does not run 240fps HFR).
-                 * Respect rear_slowmo_op_fallback_ after first-frame 0-FPS stall without falling through to SAT. */
-                if (rear_slowmo_op_fallback_ == 0u) {
-                    op_candidates[0] = 0x800D;
-                    op_candidates[1] = 0x8004;
-                    op_candidates[2] = 0;
-                    n_op_cands = 3u;
-                } else if (rear_slowmo_op_fallback_ == 1u) {
-                    op_candidates[0] = 0x8004;
-                    op_candidates[1] = 0;
-                    n_op_cands = 2u;
+            if (try_legacy_hfr_op && !(rear_slomo_norm && rear_slomo_norm[0] == '1')) {
+                /* Legacy opt-in: Try 0x0001 -> 0x8004 -> 0 combining first-frame stall ladder
+                 * (rear_slowmo_op_fallback_) AND cross-worker hard-hang mask (slowmo_hung_opmode_mask_). */
+                n_op_cands = 0u;
+                if (rear_slowmo_op_fallback_ == 0u &&
+                    (slowmo_hung_opmode_mask_ & kSlowmoHungBit0x0001) == 0u) {
+                    op_candidates[n_op_cands++] = 0x0001;
                 }
+                if (rear_slowmo_op_fallback_ <= 1u &&
+                    (slowmo_hung_opmode_mask_ & kSlowmoHungBit0x8004) == 0u) {
+                    op_candidates[n_op_cands++] = 0x8004;
+                }
+                op_candidates[n_op_cands++] = 0;
+                if (slowmo_hung_opmode_mask_ != 0u) {
+                    DiagLog("os4_slowmo_hung_mask_applied: cam=%d front=0 mask=0x%x fb=%u first_op=0x%x n_cands=%zu",
+                            target_cam_id, slowmo_hung_opmode_mask_,
+                            static_cast<unsigned>(rear_slowmo_op_fallback_),
+                            static_cast<unsigned>(op_candidates[0]), n_op_cands);
+                }
+            } else {
+                /* R3.3-C default: direct opMode=0 skips proven-hanging single-stream 0x0001/0x8004
+                 * (eliminates 7s double-watchdog stall) and avoids SAT 0x9002 for HFR 120/240fps. */
+                op_candidates[0] = 0;
+                n_op_cands = 1u;
+                DiagLog("os4_slowmo_opmode_plan: cam=%d front=0 legacy=0 mask=0x%x first_op=0x0 n_cands=1",
+                        target_cam_id, slowmo_hung_opmode_mask_);
             }
         } else if (rear_sat_capable && operation_mode_ != 11u && operation_mode_ != 12u && !raw_dng_requested_) {
             preferred_hal_op = 0x9002; /* STREAM_CONFIG_MODE_SAT (librcam.node.sat.so, auto-fallback to 0) */
@@ -4470,10 +4584,21 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
                 preferred_hal_op = 0x8003; /* Manual / Pro */
             } else if (operation_mode_ == 14u) {
                 preferred_hal_op = 0x8005; /* UltraHD HighRes */
-            } else if (operation_mode_ == 6u) {
-                preferred_hal_op = (target_fps_max_ >= 100 && cfg_w <= 1920u && cfg_h <= 1080u)
-                                       ? 0x800D /* SlowMotion HFR */
-                                       : ((target_fps_max_ >= 50) ? 0x8004 : 0);
+            } else if (is_slowmo_or_hfr_op(operation_mode_)) {
+                if (is_slowmo_hfr_stream) {
+                    if (try_legacy_hfr_op && (slowmo_hung_opmode_mask_ & kSlowmoHungBit0x0001) == 0u) {
+                        preferred_hal_op = 0x0001;
+                    } else if (try_legacy_hfr_op && (slowmo_hung_opmode_mask_ & kSlowmoHungBit0x8004) == 0u) {
+                        preferred_hal_op = 0x8004;
+                    } else {
+                        preferred_hal_op = 0;
+                    }
+                } else {
+                    preferred_hal_op = (target_fps_max_ >= 50 &&
+                                        (slowmo_hung_opmode_mask_ & kSlowmoHungBit0x8004) == 0u)
+                                           ? 0x8004
+                                           : 0;
+                }
             }
         }
         if (preferred_hal_op != 0 && n_op_cands == 1u) {
@@ -4521,7 +4646,8 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
                 sarr[0].dataSpace = 0; /* HAL_DATASPACE_ARBITRARY for RAW16 Bayer */
             } else {
                 sarr[0].usage = HAL_USAGE_HW_CAMERA_WRITE | HAL_USAGE_CPU_READ_OFTEN | HAL_USAGE_HW_TEXTURE;
-                if (capture_intent_ == 3u) {
+                if (capture_intent_ == 3u || is_slowmo_hfr_stream) {
+                    /* StreamBufferUtils::IsVideoStream checks usage & 0x10000 for SingleHFRVideoMode */
                     sarr[0].usage |= 0x00010000ULL; /* GRALLOC_USAGE_HW_VIDEO_ENCODER */
                 }
             }
@@ -4544,6 +4670,9 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
             DiagLog("os4_config_streams_enter: op=0x%x(ohos=%u) fmt=%d w=%u h=%u raw16=%u sarr=%p",
                     static_cast<unsigned>(cand_op_mode), operation_mode_,
                     candidate_fmts[fi], cfg_w, cfg_h, require_raw16 ? 1u : 0u, static_cast<void *>(sarr));
+            if (configure_op_cb_) {
+                configure_op_cb_(configure_op_ctx_, cand_op_mode);
+            }
             last_cfg_rc = reinterpret_cast<SessionConfigureStreamsFn>(svt[3])(session_ptr_, &scfg, &hal_out);
             DiagLog("os4_config_streams_raw_ret: op=0x%x fmt=%d rc=%d hal_begin=%p hal_end=%p",
                     static_cast<unsigned>(cand_op_mode), candidate_fmts[fi], last_cfg_rc,
@@ -4612,6 +4741,18 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
             : ((hw_configured_req_fmt_ == HAL_FMT_YCBCR_P010 || hw_configured_req_fmt_ == HAL_FMT_RAW16)
                    ? hw_configured_req_fmt_
                    : HAL_FMT_NV21);
+    /* OS4 librcam_buffermanager.so verified via disassembly:
+     *   - TranslateHalToRCamImageFormat (@ 0x3ff10, map 0x74d18 from .rodata 0x1d474):
+     *     maps HAL_FMT_YCBCR_420_888 (35) -> ImageBufferFormat 6 (not 5).
+     *   - TranslateRCamToHalPixelFormat (@ 0x400e0, maps 0x74cf0/0x74d40 from 0x1d324/0x1d4bc):
+     *     maps 6 -> HAL_PIXEL_FORMAT_YCrCb_420_SP (17, NV21), while 5 -> 34 (IMPL_DEF).
+     *   - OverrideUsageAndFormat (@ 0x40da0, guard 0x411c8..0x411f4) also preserves 6 (NV21)
+     *     and never demotes 6 to 5 (NV12) when usage bits 0x30 are absent.
+     * Both PHOTO/PORTRAIT/SNAPSHOT/NIGHT (usage=0x20033) and VIDEO (usage=0x20003) therefore
+     * receive NV21 (VU) chroma order from OS4 ISP when overrideFormat == 0. Keep
+     * slot_pixel_fmt aligned with alloc_fmt (HAL_FMT_NV21) so CopySlotToNv12 swaps VU->UV
+     * consistently across preview and video streams (prevents cyan/magenta tint in VIDEO). */
+    const int32_t slot_pixel_fmt = alloc_fmt;
     const uint64_t alloc_usage = hw_producer_usage_ | HAL_USAGE_CPU_READ_OFTEN;
     for (uint32_t bi = 0; bi < hw_max_buffers_; ++bi) {
         int arc = AllocateSlotBufferLocked(bi, cfg_w, cfg_h, alloc_fmt, alloc_usage);
@@ -4621,22 +4762,30 @@ int Os4HalBridge::TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t c
             StopStreamLocked();
             return arc;
         }
-        DiagLog("os4_alloc_dma: cam=%d slot=%u buf_id=%llu fd=%d bytes=%u stride=%u fmt=%d imported=%u uv_off=%u uv_s=%u",
+        hw_slots_[bi].format = slot_pixel_fmt;
+        DiagLog("os4_alloc_dma: cam=%d slot=%u buf_id=%llu fd=%d bytes=%u stride=%u fmt=%d pixel_fmt=%d imported=%u uv_off=%u uv_s=%u",
                 target_cam_id, bi, static_cast<unsigned long long>(hw_slots_[bi].buffer_id),
                 hw_slots_[bi].dmabuf_fd, hw_slots_[bi].alloc_bytes, hw_slots_[bi].stride, alloc_fmt,
+                slot_pixel_fmt,
                 hw_slots_[bi].imported_by_mapper ? 1u : 0u,
                 hw_slots_[bi].uv_offset, hw_slots_[bi].uv_stride);
     }
     return 0;
 }
 
-int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint32_t height)
+int Os4HalBridge::ConfigureStreamLocked(
+    uint32_t sensor_id,
+    uint32_t width,
+    uint32_t height,
+    bool is_internal_night_reconfig)
 {
     if (status_.backend != DIJUN_CAM_BACKEND_OS4_HW || !provider_inst_) {
         return -ENODEV;
     }
     uint32_t cfg_w = (width < 320u || height < 240u) ? 640u : width;
     uint32_t cfg_h = (width < 320u || height < 240u) ? 480u : height;
+    const uint32_t orig_req_w = cfg_w;
+    const uint32_t orig_req_h = cfg_h;
     const uint32_t route_sid = (sensor_id == 4u) ? 0u : ((sensor_id == 5u) ? 1u : sensor_id);
     /* S5KJN1 (cam=2) 4-in-1 物理尺寸上限 4080x3072 */
     if (route_sid == 2u && cfg_w > 4080u) {
@@ -4649,7 +4798,24 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
      * non-standard 20:9 preview widths (e.g. 2336x1080 / 2400x1080) map cleanly onto 1920x1080,
      * while >4K requests (e.g. 8K) clamp safely to 3840x2160 (video) or 3264x2448 (still). */
     if (route_sid == 1u || route_sid == 5u) {
-        const bool front_is_video = (capture_intent_ == 3u || operation_mode_ == 2u);
+        const bool front_ultrawide =
+            (static_cast<uint64_t>(cfg_w) * 10ULL > static_cast<uint64_t>(cfg_h) * 19ULL);
+        if (front_ultrawide) {
+            const uint32_t pre_w = cfg_w, pre_h = cfg_h;
+            if (cfg_h <= 720u) {
+                cfg_w = 1280u;
+                cfg_h = 720u;
+            } else if (cfg_h <= 1080u) {
+                cfg_w = 1920u;
+                cfg_h = 1080u;
+            } else {
+                cfg_w = 3840u;
+                cfg_h = 2160u;
+            }
+            DiagLog("os4_front_ultrawide_guard: cam=1 req=%ux%u -> hw=%ux%u", pre_w, pre_h, cfg_w, cfg_h);
+        }
+        const bool front_is_video =
+            (capture_intent_ == 3u || operation_mode_ == 2u || is_slowmo_or_hfr_op(operation_mode_));
         if (front_is_video) {
             if (cfg_w > 3840u || cfg_h > 2160u) {
                 const uint32_t orig_w = cfg_w, orig_h = cfg_h;
@@ -4685,6 +4851,35 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
                 cfg_h = 2448u;
             }
         }
+    } else {
+        /* Real-silicon xring_cam_host.log:2088-2092 proved configuring OS4 XRISP directly
+         * with ultra-wide full-screen aspect ratios (>19:10, e.g. 2336x1080 / 2400x1080)
+         * stalls callbacks (-110 got_frame=0) and triggers RCam::EdrImpl::EdrEventMpctlThread
+         * abort() (worker_unexpected_exit). Preserve standard 16:9 & DCI 4K (4096x2160 = 1.896:1),
+         * mapping >19:10 full-screen requests onto native 16:9 (1280x720 / 1920x1080 / 3840x2160)
+         * so CopySlotToNv12 delivers centered crop/scale safely. */
+        const bool rear_ultrawide =
+            (static_cast<uint64_t>(cfg_w) * 10ULL > static_cast<uint64_t>(cfg_h) * 19ULL);
+        if (rear_ultrawide) {
+            const uint32_t pre_w = cfg_w, pre_h = cfg_h;
+            if (cfg_h <= 720u) {
+                cfg_w = 1280u;
+                cfg_h = 720u;
+            } else if (cfg_h <= 1080u) {
+                cfg_w = 1920u;
+                cfg_h = 1080u;
+            } else if (cfg_h <= 2160u) {
+                cfg_w = 3840u;
+                cfg_h = 2160u;
+            } else {
+                cfg_w = 3840u;
+                cfg_h = 2160u;
+            }
+            if (cfg_w != pre_w || cfg_h != pre_h) {
+                DiagLog("os4_rear_aspect_guard: cam=%u req=%ux%u -> hw=%ux%u",
+                        route_sid, pre_w, pre_h, cfg_w, cfg_h);
+            }
+        }
     }
     const auto compute_eff_fps = [](bool is_front_s, uint32_t op_m, uint8_t intent_m,
                                     uint32_t w, uint32_t h, int32_t raw_fps) -> int32_t {
@@ -4699,7 +4894,7 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
             return (fmax > 60) ? 60 : fmax;
         }
         if (is_front_s) {
-            const bool front_hfr = (op_m == 6u && w <= 1920u && h <= 1080u);
+            const bool front_hfr = (is_slowmo_or_hfr_op(op_m) && w <= 1920u && h <= 1080u);
             if (front_hfr && fmax >= 100) return 120;
             if (fmax >= 50) return 60;
             return 30;
@@ -4707,7 +4902,7 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
         if (w >= 7680u || h >= 4320u) {
             return (fmax <= 25) ? 24 : 30;
         }
-        if (op_m == 6u && w <= 1920u && h <= 1080u && fmax >= 100) {
+        if (is_slowmo_or_hfr_op(op_m) && w <= 1920u && h <= 1080u && fmax >= 100) {
             return (fmax > 240) ? 240 : fmax;
         }
         if (fmax >= 50) return 60;
@@ -4716,21 +4911,26 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     };
     const uint32_t cur_route_sid = (hw_sensor_id_ == 4u) ? 0u : ((hw_sensor_id_ == 5u) ? 1u : hw_sensor_id_);
     const bool is_front_route = (route_sid == 1u || route_sid == 5u);
-    const bool cur_is_video = (configured_intent_ == 3u);
-    const bool req_is_video = (capture_intent_ == 3u);
+    const bool cur_is_slowmo_hfr =
+        (is_slowmo_or_hfr_op(configured_op_mode_) && configured_fps_max_ >= 100);
+    const bool req_is_slowmo_hfr =
+        (is_slowmo_or_hfr_op(operation_mode_) && orig_req_w <= 1920u && orig_req_h <= 1080u &&
+         target_fps_max_ >= 100);
+    const bool cur_is_video = (configured_intent_ == 3u || cur_is_slowmo_hfr);
+    const bool req_is_video = (capture_intent_ == 3u || req_is_slowmo_hfr);
     const char *allow_vop_env = getenv("DIJUN_ENABLE_VENDOR_HAL_OPMODE");
     const bool vendor_op_enabled = (allow_vop_env && allow_vop_env[0] == '1');
     const bool front_vid_or_slomo =
-        (capture_intent_ == 3u || operation_mode_ == 2u || operation_mode_ == 6u);
-    const uint8_t tier_intent = (is_front_route && front_vid_or_slomo) ? 3u : capture_intent_;
+        (capture_intent_ == 3u || operation_mode_ == 2u || is_slowmo_or_hfr_op(operation_mode_));
+    const uint8_t tier_intent = ((is_front_route && front_vid_or_slomo) || req_is_slowmo_hfr) ? 3u : capture_intent_;
     const int32_t req_eff_fps =
-        compute_eff_fps(is_front_route, operation_mode_, tier_intent, cfg_w, cfg_h, target_fps_max_);
+        compute_eff_fps(is_front_route, operation_mode_, tier_intent, orig_req_w, orig_req_h, target_fps_max_);
     const bool front_fps_tier_changed =
         (is_front_route && front_vid_or_slomo &&
          ((req_eff_fps >= 100) != (configured_fps_max_ >= 100) ||
           (req_eff_fps >= 50) != (configured_fps_max_ >= 50)));
     const bool rear_hfr_tier_changed =
-        (!is_front_route && (operation_mode_ == 6u || configured_op_mode_ == 6u) &&
+        (!is_front_route && (is_slowmo_or_hfr_op(operation_mode_) || is_slowmo_or_hfr_op(configured_op_mode_)) &&
          ((req_eff_fps >= 100) != (configured_fps_max_ >= 100) ||
           (req_eff_fps >= 180) != (configured_fps_max_ >= 180) ||
           (vendor_op_enabled && (req_eff_fps >= 50) != (configured_fps_max_ >= 50))));
@@ -4749,9 +4949,11 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
             (hw_sensor_id_ != sensor_id || configured_intent_ != capture_intent_ ||
              configured_op_mode_ != operation_mode_);
         const int32_t reuse_eff_fps =
-            compute_eff_fps(is_front_route, operation_mode_, tier_intent, hw_width_, hw_height_, target_fps_max_);
+            compute_eff_fps(is_front_route, operation_mode_, tier_intent, orig_req_w, orig_req_h, target_fps_max_);
         const bool fps_changed = (reuse_eff_fps != configured_fps_max_);
         hw_sensor_id_ = sensor_id;
+        hw_req_w_ = orig_req_w;
+        hw_req_h_ = orig_req_h;
         configured_intent_ = capture_intent_;
         configured_op_mode_ = operation_mode_;
         if (operation_mode_ != prev_op) {
@@ -4759,6 +4961,7 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
                 front_video_op_fallback_ = 0u;
             } else {
                 rear_slowmo_op_fallback_ = 0u;
+                rear_sat_op_fallback_ = 0u;
             }
         }
         if (mode_changed || fps_changed) {
@@ -4774,16 +4977,28 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     const bool physical_sensor_changed = (cur_route_sid != route_sid);
     const bool front_mode_switched = (is_front_route && operation_mode_ != configured_op_mode_);
     const bool rear_mode_switched = (!is_front_route && operation_mode_ != configured_op_mode_);
+    /* R4-A4: Cancel any in-flight multi-frame night capture before tearing down/reconfiguring
+     * stream on external switches. Internal night hires reconfig/restore preserves capture_cancel_seq_
+     * so concurrent external cancels arriving during reconfig remain detectable. */
+    if (!is_internal_night_reconfig) {
+        (void)CancelInFlightCaptureAndBumpGeneration();
+    }
     StopStreamLocked();
     if (front_mode_switched) {
         front_video_op_fallback_ = 0u;
     }
     if (rear_mode_switched) {
         rear_slowmo_op_fallback_ = 0u;
+        rear_sat_op_fallback_ = 0u;
+    }
+    if (configured_hdr_vivid_ != hdr_vivid_enable_) {
+        last_valid_w_ = 0u;
+        last_valid_h_ = 0u;
     }
     if (physical_sensor_changed) {
         front_video_op_fallback_ = 0u;
         rear_slowmo_op_fallback_ = 0u;
+        rear_sat_op_fallback_ = 0u;
         /* CAM-MODE-06: Preserve last_valid_nv12_ across rear physical lenses (0.6x <-> 1x <-> 5x)
          * to prevent Y=16 black flash during transient hold, while strictly clearing across front <-> rear! */
         const bool both_rear = (cur_route_sid != 1u && cur_route_sid != 5u && !is_front_route);
@@ -4803,6 +5018,8 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     hw_sensor_id_ = sensor_id;
     hw_width_ = cfg_w;
     hw_height_ = cfg_h;
+    hw_req_w_ = orig_req_w;
+    hw_req_h_ = orig_req_h;
 
     int32_t target_cam_id = static_cast<int32_t>(route_sid);
     bool matched = false;
@@ -4855,11 +5072,11 @@ int Os4HalBridge::ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint
     {
         const bool is_front_cfg = (hw_sensor_id_ == 1u || hw_sensor_id_ == 5u);
         const uint8_t cfg_tier_intent =
-            (is_front_cfg && (capture_intent_ == 3u || operation_mode_ == 2u || operation_mode_ == 6u))
+            (is_front_cfg && (capture_intent_ == 3u || operation_mode_ == 2u || is_slowmo_or_hfr_op(operation_mode_)))
                 ? 3u
                 : capture_intent_;
         configured_fps_max_ =
-            compute_eff_fps(is_front_cfg, operation_mode_, cfg_tier_intent, hw_width_, hw_height_, target_fps_max_);
+            compute_eff_fps(is_front_cfg, operation_mode_, cfg_tier_intent, orig_req_w, orig_req_h, target_fps_max_);
     }
     hw_stream_got_frame_ = false;
     hw_stream_broken_ = false;
@@ -5099,6 +5316,146 @@ void Os4HalBridge::ProbeVi530xTofLocked()
     DiagLog("os4_tof_probe: vi530x present=%u dist_mm=%u evdev=%u probes=%u (zero_miscdev_open=1)",
             tof_node_present_, static_cast<unsigned>(tof_distance_mm_),
             static_cast<unsigned>(tof_evdev_active_), tof_probe_count_);
+}
+
+namespace {
+pthread_mutex_t g_tof_cleanup_hook_mu = PTHREAD_MUTEX_INITIALIZER;
+Os4HalBridge::TofCleanupHookFn g_tof_cleanup_hook_fn = nullptr;
+void *g_tof_cleanup_hook_ctx = nullptr;
+uint32_t g_tof_idle_cleanup_count = 0u;
+} // namespace
+
+void Os4HalBridge::SetTofCleanupHookForTest(TofCleanupHookFn fn, void *ctx) noexcept
+{
+    pthread_mutex_lock(&g_tof_cleanup_hook_mu);
+    g_tof_cleanup_hook_fn = fn;
+    g_tof_cleanup_hook_ctx = ctx;
+    pthread_mutex_unlock(&g_tof_cleanup_hook_mu);
+}
+
+uint32_t Os4HalBridge::tof_idle_cleanup_count() noexcept
+{
+    return __atomic_load_n(&g_tof_idle_cleanup_count, __ATOMIC_ACQUIRE);
+}
+
+void Os4HalBridge::ResetTofIdleCleanupCountForTest() noexcept
+{
+    __atomic_store_n(&g_tof_idle_cleanup_count, 0u, __ATOMIC_RELEASE);
+}
+
+int Os4HalBridge::EnsureVi530xTofPoweredOffIdle(const char *reason) noexcept
+{
+    /* R3.1-F1 (#13-A): Strictly called ONLY when ALL camera sessions are closed (active == 0).
+     * Per kernel driver vi5301/xrisp_tof.c:948-969:
+     *   - tof_open() returns 0 without touching hardware.
+     *   - tof_release() checks `if (data->power_refs > 0)` and invokes `__power_off(data)`
+     *     (xshut_gpio=0, avdd regulator off, disable_irq(irq=250), cancel_work_sync, fw_loaded=false,
+     *     power_refs=0). When already powered off (`power_refs == 0`), release is a 100% no-op.
+     * SELinux contract (vendor_common.cil:6946): dijun_sidecar_cam (xring_cam_host) has
+     *   `(allow dijun_sidecar_cam dev_xring_dtof (chr_file (open read write getattr ioctl map)))`.
+     *   CameraDaemon (cameradaemon_40) never calls this helper. */
+    const char *env_dev = getenv("DIJUN_TOF_CLEANUP_DEV_PATH");
+    const char *dev_path = (env_dev && env_dev[0]) ? env_dev : "/dev/vi530x";
+    const char *rsn = (reason && reason[0]) ? reason : "idle";
+
+    TofCleanupHookFn hook_fn = nullptr;
+    void *hook_ctx = nullptr;
+    pthread_mutex_lock(&g_tof_cleanup_hook_mu);
+    hook_fn = g_tof_cleanup_hook_fn;
+    hook_ctx = g_tof_cleanup_hook_ctx;
+    pthread_mutex_unlock(&g_tof_cleanup_hook_mu);
+
+    const uint32_t cnt = __atomic_add_fetch(&g_tof_idle_cleanup_count, 1u, __ATOMIC_ACQ_REL);
+    if (hook_fn) {
+        hook_fn(hook_ctx, rsn, dev_path);
+    }
+
+    int dev_rc = 0;
+    struct stat lst{};
+    if (lstat(dev_path, &lst) != 0) {
+        dev_rc = -errno;
+    } else if (S_ISLNK(lst.st_mode)) {
+        dev_rc = -ELOOP;
+    } else if (!S_ISCHR(lst.st_mode)) {
+        dev_rc = -ENODEV;
+    } else {
+        int fd = open(dev_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            dev_rc = -errno;
+        } else {
+            struct stat fst{};
+            if (fstat(fd, &fst) != 0 || !S_ISCHR(fst.st_mode)) {
+                dev_rc = -ENODEV;
+            }
+            close(fd);
+        }
+    }
+
+    /* Optional sysfs chip_enable reset ONLY if chip_enable currently reads "1" (never blind-write
+     * when 0 or when node does not exist; skip host /sys scan if dev path was overridden without
+     * an explicit sysfs dir override in unit tests). */
+    uint32_t sysfs_reset = 0u;
+    const char *env_inp = getenv("DIJUN_TOF_INPUT_SYSFS_DIR");
+    const bool allow_sysfs_scan = (env_inp && env_inp[0]) || !(env_dev && env_dev[0]);
+    if (allow_sysfs_scan) {
+        const char *inp_dir = (env_inp && env_inp[0]) ? env_inp : "/sys/class/input";
+        DIR *dp = opendir(inp_dir);
+        if (dp) {
+            struct dirent *de = nullptr;
+            while ((de = readdir(dp)) != nullptr) {
+                if (strncmp(de->d_name, "input", 5u) != 0 || de->d_name[5] < '0' || de->d_name[5] > '9') {
+                    continue;
+                }
+                char name_path[256]{};
+                int nn = snprintf(name_path, sizeof(name_path), "%s/%s/name", inp_dir, de->d_name);
+                if (nn <= 0 || static_cast<size_t>(nn) >= sizeof(name_path)) continue;
+                int nfd = open(name_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                if (nfd < 0) continue;
+                char nbuf[32]{};
+                ssize_t nr = read(nfd, nbuf, sizeof(nbuf) - 1u);
+                close(nfd);
+                if (nr <= 0) continue;
+                nbuf[nr] = '\0';
+                while (nr > 0 && (nbuf[nr - 1] == '\n' || nbuf[nr - 1] == '\r' || nbuf[nr - 1] == ' ')) {
+                    nbuf[--nr] = '\0';
+                }
+                if (strcmp(nbuf, "vi530x") != 0) continue;
+
+                const char *ce_sub[2] = {"chip_enable", "device/chip_enable"};
+                for (int ci = 0; ci < 2; ++ci) {
+                    char ce_path[256]{};
+                    int cn = snprintf(ce_path, sizeof(ce_path), "%s/%s/%s", inp_dir, de->d_name, ce_sub[ci]);
+                    if (cn <= 0 || static_cast<size_t>(cn) >= sizeof(ce_path)) continue;
+                    struct stat cst{};
+                    if (lstat(ce_path, &cst) != 0 || !S_ISREG(cst.st_mode)) continue;
+                    int rfd = open(ce_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    if (rfd < 0) continue;
+                    char cbuf[16]{};
+                    ssize_t cr = read(rfd, cbuf, sizeof(cbuf) - 1u);
+                    close(rfd);
+                    if (cr > 0 && cbuf[0] == '1') {
+                        int wfd = open(ce_path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                        if (wfd >= 0) {
+                            struct stat wfst{};
+                            if (fstat(wfd, &wfst) == 0 && S_ISREG(wfst.st_mode)) {
+                                if (write(wfd, "0\n", 2u) == 2) {
+                                    sysfs_reset = 1u;
+                                }
+                            }
+                            close(wfd);
+                        }
+                    }
+                    break;
+                }
+                break;
+            }
+            closedir(dp);
+        }
+    }
+
+    WriteDiagLine("os4_tof_idle_cleanup: reason=%s dev=%s dev_rc=%d sysfs_reset=%u count=%u",
+                  rsn, dev_path, dev_rc, sysfs_reset, cnt);
+    return dev_rc;
 }
 
 bool Os4HalBridge::ParseFlickerHzText(
@@ -5424,16 +5781,26 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
     int32_t fmax = (target_fps_max_ >= fmin) ? target_fps_max_ : 30;
     const bool is_front_sensor = (hw_sensor_id_ == 1u || hw_sensor_id_ == 5u);
     const bool front_slowmo_120_ok =
-        is_front_sensor && (operation_mode_ == 6u /* SLOW_MOTION */) &&
-        (hw_width_ <= 1920u && hw_height_ <= 1080u);
+        is_front_sensor && is_slowmo_or_hfr_op(operation_mode_) &&
+        (hw_req_w_ ? hw_req_w_ : hw_width_) <= 1920u &&
+        (hw_req_h_ ? hw_req_h_ : hw_height_) <= 1080u;
     const int32_t front_fps_cap = front_slowmo_120_ok ? 120 : 60;
     if (is_front_sensor && fmax > front_fps_cap) {
         fmax = front_fps_cap;
         fmin = (fmin > front_fps_cap) ? (front_slowmo_120_ok ? 120 : 30) : fmin;
     }
 
+    const bool is_slowmo_hfr_meta =
+        is_slowmo_or_hfr_op(operation_mode_) &&
+        (hw_req_w_ ? hw_req_w_ : hw_width_) <= 1920u &&
+        (hw_req_h_ ? hw_req_h_ : hw_height_) <= 1080u &&
+        fmax >= 100;
     uint8_t intent = (capture_intent_ >= 1u && capture_intent_ <= 6u) ? capture_intent_ : 1u;
-    if (active_hal_op_mode_ == 0 && intent == 5u) {
+    if (is_slowmo_hfr_meta) {
+        /* R3.2-D: OS4 ConstrainedHighSpeed (0x0001) SingleHFRVideoMode requires VIDEO_RECORD intent (3)
+         * during both SLOW-MO live preview and recording! */
+        intent = 3u;
+    } else if (active_hal_op_mode_ == 0 && intent == 5u) {
         /* W42-P1: Keep PREVIEW(1) on single-stream CamX sessions to prevent ZSL ERROR_REQUEST(2) */
         intent = 1u;
     }
@@ -5473,7 +5840,10 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
                 frame_dur_ns = 33333333LL;
                 max_exp_ns = 33333333LL;
             }
-        } else if (operation_mode_ == 6u && hw_width_ <= 1920u && hw_height_ <= 1080u && fmax >= 100) {
+        } else if (is_slowmo_or_hfr_op(operation_mode_) &&
+                   (hw_req_w_ ? hw_req_w_ : hw_width_) <= 1920u &&
+                   (hw_req_h_ ? hw_req_h_ : hw_height_) <= 1080u &&
+                   fmax >= 100) {
             if (fmax > 240) {
                 fmax = 240;
             }
@@ -5589,10 +5959,17 @@ void Os4HalBridge::Apply3AToMetadataLocked(void *meta_ptr)
     const bool sensor_has_ois = (hw_sensor_id_ == 0u || hw_sensor_id_ == 3u || hw_sensor_id_ == 4u);
     const bool force_mode_ois =
         (operation_mode_ == 4u || operation_mode_ == 17u || operation_mode_ == 24u ||
-         operation_mode_ == 20u || (intent == 3u && fmax >= 50));
+         operation_mode_ == 20u || (intent == 3u && fmax >= 50 && !is_slowmo_hfr_meta));
     const uint8_t eff_ois = (sensor_has_ois && (hw_ois_enable_ != 0u || force_mode_ois)) ? 1u : 0u;
-    const uint8_t eff_vstab =
-        ((sensor_has_ois || is_front_sensor) && (hw_video_stab_mode_ != 0u || (intent == 3u && force_mode_ois))) ? 1u : 0u;
+    /* R3.2-D: librcam.suitetopo.so::RciGetConfigSuiteTopology requires GetStabilizationMode == 0
+     * alongside operationMode == 0x0001 + HW_VIDEO_ENCODER to enter SingleHFRVideoMode (RciVideoMode=5).
+     * Force eff_vstab=0 in SLOW-MO/HFR while keeping normal 60fps video stabilization intact! */
+    const uint8_t eff_vstab = is_slowmo_hfr_meta
+        ? 0u
+        : (((sensor_has_ois || is_front_sensor) &&
+            (hw_video_stab_mode_ != 0u || (intent == 3u && force_mode_ois)))
+               ? 1u
+               : 0u);
     ois_active_mode_ = eff_ois;
     if (eff_ois != 0u) {
         AcquireOisChannelLocked();
@@ -5770,14 +6147,20 @@ void Os4HalBridge::ApplyFpsToMetadataLocked()
     int32_t fmax = (target_fps_max_ >= fmin) ? target_fps_max_ : 30;
     const bool is_front_sensor = (hw_sensor_id_ == 1u || hw_sensor_id_ == 5u);
     const bool front_slowmo_120_ok =
-        is_front_sensor && (operation_mode_ == 6u /* SLOW_MOTION */) &&
-        (hw_width_ <= 1920u && hw_height_ <= 1080u);
+        is_front_sensor && is_slowmo_or_hfr_op(operation_mode_) &&
+        (hw_req_w_ ? hw_req_w_ : hw_width_) <= 1920u &&
+        (hw_req_h_ ? hw_req_h_ : hw_height_) <= 1080u;
     const int32_t front_fps_cap = front_slowmo_120_ok ? 120 : 60;
     if (is_front_sensor && fmax > front_fps_cap) {
         fmax = front_fps_cap;
         fmin = (fmin > front_fps_cap) ? (front_slowmo_120_ok ? 120 : 30) : fmin;
     }
-    if (capture_intent_ == 3u) {
+    const bool is_slowmo_hfr_fps =
+        is_slowmo_or_hfr_op(operation_mode_) &&
+        (hw_req_w_ ? hw_req_w_ : hw_width_) <= 1920u &&
+        (hw_req_h_ ? hw_req_h_ : hw_height_) <= 1080u &&
+        fmax >= 100;
+    if (capture_intent_ == 3u || is_slowmo_hfr_fps) {
         if (is_front_sensor) {
             if (front_slowmo_120_ok && fmax >= 100) {
                 fmin = 120;
@@ -5797,7 +6180,10 @@ void Os4HalBridge::ApplyFpsToMetadataLocked()
                 fmin = 30;
                 fmax = 30;
             }
-        } else if (operation_mode_ == 6u && hw_width_ <= 1920u && hw_height_ <= 1080u && fmax >= 100) {
+        } else if (is_slowmo_or_hfr_op(operation_mode_) &&
+                   (hw_req_w_ ? hw_req_w_ : hw_width_) <= 1920u &&
+                   (hw_req_h_ ? hw_req_h_ : hw_height_) <= 1080u &&
+                   fmax >= 100) {
             if (fmax > 240) {
                 fmax = 240;
             }
@@ -5892,11 +6278,26 @@ void Os4HalBridge::Update3ASettings(const struct dijun_cam_settings &s)
     aiawb_policy_ = s.aiawb_policy;
     sat_enable_hint_ = s.sat_enable_hint;
     hdr_vivid_enable_ = s.hdr_vivid_enable ? 1u : 0u;
+    /* R3.5.5 F3: During high-frequency zoom-drag / prepare-zoom ticks (zoom_only_fastpath=1),
+     * bypass heavy /sys/class/input scans, flicker sysfs reads, OIS file stat+DiagLog storms,
+     * and request template reconstruction; UpdateZoomAndOis already pushed the fresh zoom crop. */
+    if (s.zoom_only_fastpath != 0u) {
+        pthread_mutex_unlock(&hw_lock_);
+        return;
+    }
     ProbeVi530xTofLocked();
     ProbeSip2326FlickerLocked();
     ProbeAndUpdateOisTelemetryLocked();
 
-    const int32_t desired_tmpl = (capture_intent_ == 3u) ? 3 : 1;
+    const uint32_t eff_w = hw_req_w_ ? hw_req_w_ : hw_width_;
+    const uint32_t eff_h = hw_req_h_ ? hw_req_h_ : hw_height_;
+    const int32_t eff_fmax = (s.fps_max > 0) ? s.fps_max : target_fps_max_;
+    const bool is_slowmo_hfr_tmpl =
+        is_slowmo_or_hfr_op(operation_mode_) &&
+        eff_fmax >= 100 &&
+        (eff_w == 0u || eff_w <= 1920u) &&
+        (eff_h == 0u || eff_h <= 1080u);
+    const int32_t desired_tmpl = (capture_intent_ == 3u || is_slowmo_hfr_tmpl) ? 3 : 1;
     if (session_ptr_ && desired_tmpl != static_cast<int32_t>(active_req_template_)) {
         void **svt = *reinterpret_cast<void ***>(session_ptr_);
         if (svt && svt[2]) {
@@ -5932,6 +6333,8 @@ void Os4HalBridge::GetLatestHwMeta(struct dijun_hw_result_meta *out) const
     out->awb_state = hw_last_awb_state_;
     out->valid = hw_meta_valid_ ? 1u : 0u;
     out->ae_state = hw_last_ae_state_;
+    out->sensor_timestamp_ns =
+        (hw_last_delivered_sensor_ts_ns_ > 0ULL) ? hw_last_delivered_sensor_ts_ns_ : hw_last_sensor_ts_ns_;
     pthread_mutex_unlock(&cb_lock_);
 }
 
@@ -5993,6 +6396,115 @@ int Os4HalBridge::ConfigureStream(
     return (rc == 0) ? 0 : 0;
 }
 
+int Os4HalBridge::PrewarmFirstFrame(uint32_t max_wait_ms)
+{
+    if (__atomic_load_n(&init_in_progress_, __ATOMIC_ACQUIRE) != 0) {
+        return 0;
+    }
+    uint32_t wait_ms = (max_wait_ms == 0u) ? 150u : max_wait_ms;
+    if (wait_ms > 450u) {
+        wait_ms = 450u;
+    }
+
+    const int entry_cfd = __atomic_load_n(&active_client_fd_, __ATOMIC_ACQUIRE);
+    if (entry_cfd >= 0) {
+        struct pollfd epfd{};
+        epfd.fd = entry_cfd;
+        epfd.events = POLLIN | POLLHUP | POLLERR;
+        if (poll(&epfd, 1, 0) > 0 && (epfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            return -ECANCELED;
+        }
+    }
+
+    pthread_mutex_lock(&hw_lock_);
+    if (status_.backend != DIJUN_CAM_BACKEND_OS4_HW ||
+        !hw_configured_ || !session_ptr_ || hw_stream_broken_) {
+        pthread_mutex_unlock(&hw_lock_);
+        return 0;
+    }
+
+    const uint32_t cancel_token0 = __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&cb_lock_);
+    if (ready_count_ > 0u || hw_stopping_) {
+        pthread_mutex_unlock(&cb_lock_);
+        pthread_mutex_unlock(&hw_lock_);
+        return 0;
+    }
+    pthread_mutex_unlock(&cb_lock_);
+
+    const int prc = SubmitPipelineRequestsLocked(kTargetPipelineDepth);
+    if (prc != 0) {
+        pthread_mutex_lock(&cb_lock_);
+        const bool has_ready = (ready_count_ > 0u);
+        pthread_mutex_unlock(&cb_lock_);
+        pthread_mutex_unlock(&hw_lock_);
+        return has_ready ? 0 : prc;
+    }
+
+    struct timespec now_ts{};
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    const uint64_t t0_ns =
+        static_cast<uint64_t>(now_ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(now_ts.tv_nsec);
+    const uint64_t end_ns = t0_ns + static_cast<uint64_t>(wait_ms) * 1000000ULL;
+
+    bool got_first = false;
+    bool aborted = false;
+    int32_t n_err = 0;
+    pthread_mutex_lock(&cb_lock_);
+    while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_ && !hw_stream_broken_) {
+        if (__atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != cancel_token0) {
+            aborted = true;
+            break;
+        }
+        const int cfd = __atomic_load_n(&active_client_fd_, __ATOMIC_ACQUIRE);
+        if (cfd >= 0) {
+            struct pollfd cpfd{};
+            cpfd.fd = cfd;
+            cpfd.events = POLLIN | POLLHUP | POLLERR;
+            if (poll(&cpfd, 1, 0) > 0 && (cpfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                aborted = true;
+                break;
+            }
+        }
+        if (in_flight_reqs_ < kTargetPipelineDepth) {
+            pthread_mutex_unlock(&cb_lock_);
+            const int resub_rc = SubmitPipelineRequestsLocked(kTargetPipelineDepth);
+            pthread_mutex_lock(&cb_lock_);
+            if (ready_count_ > 0u || last_notify_err_ != 0 || hw_stopping_ || hw_stream_broken_) {
+                break;
+            }
+            if (resub_rc != 0 && in_flight_reqs_ == 0u) {
+                break;
+            }
+        }
+        struct timespec cur_ts{};
+        clock_gettime(CLOCK_MONOTONIC, &cur_ts);
+        const uint64_t cur_ns =
+            static_cast<uint64_t>(cur_ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(cur_ts.tv_nsec);
+        if (cur_ns >= end_ns) {
+            break;
+        }
+        const uint64_t rem_ns = end_ns - cur_ns;
+        const uint64_t slice_ns = (rem_ns > 8000000ULL) ? 8000000ULL : rem_ns;
+        const uint64_t dl_ns = cur_ns + slice_ns;
+        struct timespec dl{};
+        dl.tv_sec = static_cast<time_t>(dl_ns / 1000000000ULL);
+        dl.tv_nsec = static_cast<long>(dl_ns % 1000000000ULL);
+        (void)pthread_cond_timedwait(&cb_cond_, &cb_lock_, &dl);
+    }
+    got_first = (ready_count_ > 0u);
+    n_err = last_notify_err_;
+    pthread_mutex_unlock(&cb_lock_);
+    pthread_mutex_unlock(&hw_lock_);
+    if (got_first) {
+        return 0;
+    }
+    if (aborted || hw_stopping_) {
+        return -ECANCELED;
+    }
+    return n_err ? n_err : -ETIMEDOUT;
+}
+
 void Os4HalBridge::HandleCaptureResult(const void *vec_capture_result)
 {
     if (!vec_capture_result) return;
@@ -6037,7 +6549,14 @@ void Os4HalBridge::HandleCaptureResult(const void *vec_capture_result)
 
     static uint32_t s_cb_res_logs = 0u;
     for (const MicamCaptureResult *r = vec->begin; r < vec->end; ++r) {
+        uint64_t frame_sensor_ts_ns = 0ULL;
         if (r->result.ptr && find_fn) {
+            const Os4MiMetaRoEntry ts_e = find_fn(r->result.ptr, 0x000E0010u /* ANDROID_SENSOR_TIMESTAMP */);
+            if (ts_e.type == 3u && ts_e.count >= 1u && ts_e.data.i64 && ts_e.data.i64[0] > 0) {
+                frame_sensor_ts_ns = static_cast<uint64_t>(ts_e.data.i64[0]);
+                hw_last_sensor_ts_ns_ = frame_sensor_ts_ns;
+                hw_meta_valid_ = true;
+            }
             const Os4MiMetaRoEntry exp_e = find_fn(r->result.ptr, 0x000E0000u /* SENSOR_EXPOSURE_TIME */);
             if (exp_e.type == 3u && exp_e.count >= 1u && exp_e.data.i64 && exp_e.data.i64[0] > 0) {
                 uint64_t exp_us = static_cast<uint64_t>(exp_e.data.i64[0]) / 1000ULL;
@@ -6136,7 +6655,26 @@ void Os4HalBridge::HandleCaptureResult(const void *vec_capture_result)
                     hw_slots_[matched_si].req_attached = false;
                     hw_slots_[matched_si].hbm_assigned = false;
                     hw_slots_[matched_si].req_frame_num = 0u;
-                    if (ob->status == 0u && !hw_stopping_) {
+                    const uint32_t cur_gen = __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE);
+                    const bool gen_match =
+                        (hw_slots_[matched_si].slot_generation == 0u ||
+                         hw_slots_[matched_si].slot_generation == cur_gen);
+                    if (ob->status == 0u && !hw_stopping_ && gen_match) {
+                        uint64_t slot_ts = frame_sensor_ts_ns;
+                        if (slot_ts == 0ULL && r->frameNumber != 0u) {
+                            for (size_t ti = 0u; ti < kShutterTsRingSize; ++ti) {
+                                if (shutter_ts_ring_[ti].frame_number == r->frameNumber &&
+                                    shutter_ts_ring_[ti].timestamp_ns > 0ULL) {
+                                    slot_ts = shutter_ts_ring_[ti].timestamp_ns;
+                                    break;
+                                }
+                            }
+                        }
+                        if (slot_ts == 0ULL) {
+                            slot_ts = hw_last_sensor_ts_ns_;
+                        } else {
+                            hw_last_sensor_ts_ns_ = slot_ts;
+                        }
                         last_cb_frame_ = r->frameNumber;
                         last_cb_buf_id_ = ob->bufferId;
                         has_new_cb_frame_ = true;
@@ -6144,6 +6682,7 @@ void Os4HalBridge::HandleCaptureResult(const void *vec_capture_result)
                         hw_slots_[matched_si].done_exp_us = hw_last_exposure_us_;
                         hw_slots_[matched_si].done_iso_gain = hw_last_iso_gain_;
                         hw_slots_[matched_si].done_ae_state = hw_last_ae_state_;
+                        hw_slots_[matched_si].done_sensor_ts_ns = slot_ts;
                         if (!hw_slots_[matched_si].queued_ready && !hw_slots_[matched_si].reading) {
                             if (ready_count_ >= 2u) {
                                 const size_t drop_idx = ready_ring_[ready_head_];
@@ -6190,6 +6729,16 @@ void Os4HalBridge::HandleNotify(const void *vec_notify_msg)
 
     pthread_mutex_lock(&cb_lock_);
     for (const MicamNotifyMsg *m = vec->begin; m < vec->end; ++m) {
+        if (m->type == 2 /* SHUTTER */) {
+            if (!hw_stopping_ && m->arg0 > 0) {
+                const uint64_t sh_ts = static_cast<uint64_t>(m->arg0);
+                shutter_ts_ring_[shutter_ts_pos_ % kShutterTsRingSize].frame_number = m->frameNumber;
+                shutter_ts_ring_[shutter_ts_pos_ % kShutterTsRingSize].timestamp_ns = sh_ts;
+                ++shutter_ts_pos_;
+                hw_last_sensor_ts_ns_ = sh_ts;
+            }
+            continue;
+        }
         if (m->type == 1 /* ERROR */) {
             const int32_t ecode = static_cast<int32_t>(m->arg1 & 0xffffffffLL);
             const bool is_stopping = hw_stopping_;
@@ -7591,6 +8140,8 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
         const uint32_t cur_sid = hw_sensor_id_;
         const uint32_t prev_hw_w = hw_width_;
         const uint32_t prev_hw_h = hw_height_;
+        const uint32_t prev_req_w = hw_req_w_ ? hw_req_w_ : prev_hw_w;
+        const uint32_t prev_req_h = hw_req_h_ ? hw_req_h_ : prev_hw_h;
         const int32_t prev_hal_op = active_hal_op_mode_;
         SetDiagStageLocked("wait_capture_result", err);
         DiagLog("os4_callback: timeout/error=%d sensor=%u got_frame=%d hw=%ux%u op=0x%x",
@@ -7600,8 +8151,8 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
              * 彻底阻断僵死会话悬挂 ~28.8s 触发 libedr.so EdrEventMpctlThread SIGABRT。 */
             StopStreamLocked();
             if (cur_sid == 1u || cur_sid == 5u) {
-                /* MOD05 3-step self-healing ladder for Front OV32B (-110 / vendor opMode 0-FPS stall):
-                 *   Step 1: If configured with 0x8004/0x800D, retry SAME res & fps with opMode=0
+                /* MOD05 + R3.2-D 3-step self-healing ladder for Front OV32B (-110 / vendor opMode 0-FPS stall):
+                 *   Step 1: If configured with 0x0001/0x8004, retry SAME res & fps with opMode=0
                  *   Step 2: If 3840x2160 video timed out, retry OV32B native 3264x1836 keeping target fps (60fps!)
                  *   Step 3: Last-resort safe 1920x1080@[15,30] hang protection */
                 struct RetryStep {
@@ -7615,7 +8166,7 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
                 if (prev_hal_op != 0) {
                     steps[n_steps++] = {prev_hw_w, prev_hw_h, true, false, "op0_same_res"};
                 }
-                if ((capture_intent_ == 3u || operation_mode_ == 2u) &&
+                if ((capture_intent_ == 3u || operation_mode_ == 2u || is_slowmo_or_hfr_op(operation_mode_)) &&
                     prev_hw_w == 3840u && prev_hw_h == 2160u) {
                     steps[n_steps++] = {3264u, 1836u, true, false, "ov32b_native_3264x1836"};
                 }
@@ -7666,14 +8217,15 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
                         StopStreamLocked();
                     }
                 }
-            } else if (operation_mode_ == 6u &&
-                       (prev_hal_op == 0x800D || prev_hal_op == 0x8004) &&
+            } else if (is_slowmo_or_hfr_op(operation_mode_) &&
+                       (prev_hal_op == 0x0001 || prev_hal_op == 0x800D || prev_hal_op == 0x8004) &&
                        rear_slowmo_op_fallback_ < 2u) {
-                /* MOD05-CLOSURE 2-step self-healing ladder for Rear SLOW-MO vendor opMode 0-FPS stall:
-                 *   0x800D stalled -> retry SAME res & fps with 0x8004 (fallback=1)
+                /* MOD05-CLOSURE + R3.2-D 2-step self-healing ladder for Rear SLOW-MO HFR 0-FPS stall:
+                 *   0x0001 stalled -> retry SAME res & fps with 0x8004 (fallback=1)
                  *   0x8004 stalled -> retry SAME res & fps with opMode=0 (fallback=2)
-                 * Prevents infinite 0x800D hang on cam=0 and avoids prematurely blacklisting cam=2/3. */
-                const uint8_t start_fb = (prev_hal_op == 0x800D) ? 1u : 2u;
+                 * Bound per-step wait <=420ms so self-healing finishes well under 2800ms RENDER_FRAME budget! */
+                const uint8_t start_fb = (prev_hal_op == 0x0001 || prev_hal_op == 0x800D) ? 1u : 2u;
+                const long slowmo_retry_wait_ms = (first_wait_ms > 420L) ? 420L : first_wait_ms;
                 for (uint8_t fb = start_fb; fb <= 2u && !hw_stopping_; ++fb) {
                     rear_slowmo_op_fallback_ = fb;
                     DiagLog("os4_rear_slowmo_safe_retry: cam=%u fb=%u retry %ux%u@[%d,%d] after op=0x%x err=%d",
@@ -7684,8 +8236,8 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
                         if (SubmitPipelineRequestsLocked(kTargetPipelineDepth) == 0) {
                             struct timespec r_dl{};
                             clock_gettime(CLOCK_MONOTONIC, &r_dl);
-                            r_dl.tv_nsec += (first_wait_ms % 1000L) * 1000000L;
-                            r_dl.tv_sec += first_wait_ms / 1000L;
+                            r_dl.tv_nsec += (slowmo_retry_wait_ms % 1000L) * 1000000L;
+                            r_dl.tv_sec += slowmo_retry_wait_ms / 1000L;
                             if (r_dl.tv_nsec >= 1000000000L) {
                                 r_dl.tv_sec += 1;
                                 r_dl.tv_nsec -= 1000000000L;
@@ -7724,6 +8276,51 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
                             cur_sid);
                     return err;
                 }
+            } else if (prev_hal_op == 0x9002 && rear_sat_op_fallback_ == 0u) {
+                /* First-frame SAT 0x9002 stall self-healing: close 0x9002 and retry op=0
+                 * immediately BEFORE RCam::EdrImpl::EdrEventMpctlThread triggers abort(). */
+                rear_sat_op_fallback_ = 1u;
+                DiagLog("os4_rear_sat_safe_retry: cam=%u retry %ux%u@[%d,%d] op=0 after 0x9002 err=%d",
+                        cur_sid, prev_req_w, prev_req_h, target_fps_min_, target_fps_max_, err);
+                if (ConfigureStreamLocked(cur_sid, prev_req_w, prev_req_h) == 0 && session_ptr_ &&
+                    SubmitPipelineRequestsLocked(kTargetPipelineDepth) == 0) {
+                    struct timespec r_dl{};
+                    clock_gettime(CLOCK_MONOTONIC, &r_dl);
+                    r_dl.tv_nsec += (first_wait_ms % 1000L) * 1000000L;
+                    r_dl.tv_sec += first_wait_ms / 1000L;
+                    if (r_dl.tv_nsec >= 1000000000L) {
+                        r_dl.tv_sec += 1;
+                        r_dl.tv_nsec -= 1000000000L;
+                    }
+                    pthread_mutex_lock(&cb_lock_);
+                    while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_) {
+                        if (pthread_cond_timedwait(&cb_cond_, &cb_lock_, &r_dl) == ETIMEDOUT) {
+                            break;
+                        }
+                    }
+                    if (ready_count_ > 0u && !hw_stopping_) {
+                        ready_idx = ready_ring_[ready_head_];
+                        ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
+                        --ready_count_;
+                        if (ready_idx < kMaxHwBuffers) {
+                            hw_slots_[ready_idx].queued_ready = false;
+                            hw_slots_[ready_idx].reading = true;
+                            fnum = hw_slots_[ready_idx].done_frame_num;
+                        }
+                    }
+                    pthread_mutex_unlock(&cb_lock_);
+                    if (ready_idx < kMaxHwBuffers) {
+                        goto have_ready_hw_slot;
+                    }
+                    StopStreamLocked();
+                }
+                if (cur_sid >= 2u && cur_sid != 4u && cur_sid < 32u) {
+                    __atomic_fetch_or(&failed_cam_mask_, 1u << cur_sid, __ATOMIC_ACQ_REL);
+                    hw_stream_broken_ = true;
+                    DiagLog("os4_device_fallback: runtime_timeout cam=%u marked failed after sat->op0 retry -> next frame uses cam=0",
+                            cur_sid);
+                    return err;
+                }
             } else if (cur_sid >= 2u && cur_sid != 4u && cur_sid < 32u) {
                 __atomic_fetch_or(&failed_cam_mask_, 1u << cur_sid, __ATOMIC_ACQ_REL);
                 hw_stream_broken_ = true;
@@ -7741,6 +8338,24 @@ int Os4HalBridge::CaptureHardwareFrameLocked(
     }
 
 have_ready_hw_slot:
+    {
+        const uint32_t cur_gen = __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE);
+        uint32_t s_gen = 0u;
+        uint64_t s_ts = 0ULL;
+        pthread_mutex_lock(&cb_lock_);
+        s_gen = hw_slots_[ready_idx].slot_generation;
+        s_ts = hw_slots_[ready_idx].done_sensor_ts_ns;
+        if (s_gen != 0u && s_gen != cur_gen) {
+            hw_slots_[ready_idx].reading = false;
+            pthread_mutex_unlock(&cb_lock_);
+            return -ECANCELED;
+        }
+        if (s_ts > 0ULL) {
+            hw_last_sensor_ts_ns_ = s_ts;
+            hw_last_delivered_sensor_ts_ns_ = s_ts;
+        }
+        pthread_mutex_unlock(&cb_lock_);
+    }
 
     /* CAM-MODE-06 Cold-Switch AE/AWB Warmup Guard (all physical sensors 0/1/2/3):
      * Skip up to 3 unconverged warmup frames if ISP reports AWB INACTIVE(0)/SEARCHING(1)
@@ -7797,6 +8412,10 @@ have_ready_hw_slot:
                             hw_slots_[next_idx].reading = true;
                             fnum = hw_slots_[next_idx].done_frame_num;
                             cur_ae_st = hw_slots_[next_idx].done_ae_state;
+                            if (hw_slots_[next_idx].done_sensor_ts_ns > 0ULL) {
+                                hw_last_sensor_ts_ns_ = hw_slots_[next_idx].done_sensor_ts_ns;
+                                hw_last_delivered_sensor_ts_ns_ = hw_slots_[next_idx].done_sensor_ts_ns;
+                            }
                         }
                     }
                     cur_awb_st = hw_last_awb_state_;
@@ -8901,6 +9520,205 @@ bool Os4HalBridge::ApplyOvx9100AwbCastGuardNv12(
     return true;
 }
 
+uint32_t Os4HalBridge::CancelInFlightCaptureAndBumpGeneration() noexcept
+{
+    /* R4-A4: Bump capture_cancel_seq_ (NOT stream_generation_) so in-flight multi-frame Night
+     * capture cancels immediately without invalidating warm hardware stream slots. */
+    const uint32_t new_seq = __atomic_add_fetch(&capture_cancel_seq_, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&night_capture_active_, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&night_cancel_requested_, 1u, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_lock(&cb_lock_);
+    pthread_cond_broadcast(&cb_cond_);
+    pthread_mutex_unlock(&cb_lock_);
+    return new_seq;
+}
+
+bool Os4HalBridge::IsNightClientCancelPendingLocked() const noexcept
+{
+    const int cfd = __atomic_load_n(&active_client_fd_, __ATOMIC_ACQUIRE);
+    if (cfd < 0) {
+        return false;
+    }
+    struct pollfd pfd{};
+    pfd.fd = cfd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    if (poll(&pfd, 1, 0) <= 0) {
+        return false;
+    }
+    if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        return true;
+    }
+    if ((pfd.revents & POLLIN) != 0) {
+        struct dijun_sc_hdr24 peek_hdr{};
+        ssize_t pk = recv(cfd, &peek_hdr, sizeof(peek_hdr), MSG_PEEK | MSG_DONTWAIT);
+        if (pk >= static_cast<ssize_t>(sizeof(peek_hdr)) &&
+            peek_hdr.magic == DIJUN_SC_MAGIC &&
+            (peek_hdr.opcode == DIJUN_CAM_OP_UPDATE_SETTINGS ||
+             peek_hdr.opcode == DIJUN_CAM_OP_STOP_STREAM ||
+             peek_hdr.opcode == DIJUN_CAM_OP_RELEASE_SESSION ||
+             peek_hdr.opcode == DIJUN_CAM_OP_ACQUIRE_SESSION ||
+             peek_hdr.opcode == DIJUN_CAM_OP_QUEUE_FRAME ||
+             peek_hdr.opcode == 0xF01Eu /* DIJUN_ISP_WKR_EVT_CANCEL_NIGHT */)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int Os4HalBridge::FuseNightFramesNv12(
+    const uint8_t *const *frames,
+    uint32_t frame_count,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint8_t *out_nv12,
+    size_t out_bytes)
+{
+    if (!frames || frame_count == 0u || !out_nv12 || width < 2u || height < 2u) {
+        return -EINVAL;
+    }
+    const uint32_t eff_stride = (stride >= width) ? stride : width;
+    const size_t y_bytes = static_cast<size_t>(eff_stride) * static_cast<size_t>(height);
+    const size_t uv_h = static_cast<size_t>(height >> 1u);
+    const size_t need_bytes = y_bytes + static_cast<size_t>(eff_stride) * uv_h;
+    if (out_bytes < need_bytes) {
+        return -ENOSPC;
+    }
+
+    const uint8_t *valid[kNightMaxFramePool]{};
+    uint32_t n = 0u;
+    const uint32_t cap = (frame_count > kNightMaxFramePool) ? kNightMaxFramePool : frame_count;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        if (frames[i] != nullptr) {
+            valid[n++] = frames[i];
+        }
+    }
+    if (n == 0u) {
+        return -EINVAL;
+    }
+
+    const uint32_t even_w = width & ~1u;
+    const uint32_t even_h = height & ~1u;
+    if (n == 1u) {
+        const uint8_t *src = valid[0];
+        if (src != out_nv12) {
+            for (uint32_t y = 0u; y < height; ++y) {
+                memcpy(out_nv12 + static_cast<size_t>(y) * eff_stride,
+                       src + static_cast<size_t>(y) * eff_stride,
+                       width);
+            }
+            const uint8_t *src_uv = src + y_bytes;
+            uint8_t *dst_uv = out_nv12 + y_bytes;
+            for (size_t y = 0u; y < uv_h; ++y) {
+                memcpy(dst_uv + y * eff_stride, src_uv + y * eff_stride, even_w);
+            }
+        }
+        return 0;
+    }
+
+    /* Sample reference frame mean luma to calibrate conservative night shadow lift (0 lift on bright scenes). */
+    uint64_t luma_sum = 0ULL;
+    uint64_t luma_cnt = 0ULL;
+    const uint32_t step_y = (even_h >= 64u) ? (even_h / 32u) : 2u;
+    const uint32_t step_x = (even_w >= 64u) ? (even_w / 32u) : 2u;
+    for (uint32_t y = 0u; y < even_h; y += step_y) {
+        const uint8_t *row = valid[0] + static_cast<size_t>(y) * eff_stride;
+        for (uint32_t x = 0u; x < even_w; x += step_x) {
+            luma_sum += row[x];
+            ++luma_cnt;
+        }
+    }
+    const uint32_t ref_mean_y = (luma_cnt > 0ULL) ? static_cast<uint32_t>(luma_sum / luma_cnt) : 128u;
+
+    /* Smooth monotonic night tone LUT: preserves pure black (0->0) & highlights (>=220->identity),
+     * lifts dark midtones conservatively when ref_mean_y < 115. */
+    uint8_t night_y_lut[256];
+    const uint32_t lift_strength = (ref_mean_y < 115u) ? ((115u - ref_mean_y) * 2u) : 0u; /* 0..230 */
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t out_v = i;
+        if (lift_strength > 0u && i > 0u && i < 220u) {
+            /* Peak lift near y~70..110, capped <= +18 LSB, strictly monotonic */
+            const uint64_t num = static_cast<uint64_t>(i) * static_cast<uint64_t>(220u - i) *
+                                 static_cast<uint64_t>(lift_strength) * 18ULL;
+            uint32_t delta = static_cast<uint32_t>(num / (12100ULL * 230ULL));
+            if (delta > 18u) delta = 18u;
+            out_v = i + delta;
+            if (out_v > 255u) out_v = 255u;
+        }
+        night_y_lut[i] = static_cast<uint8_t>(out_v);
+    }
+
+    /* Motion-adaptive Y-plane fusion across valid[0..n-1] (strictly <= 6 frames, zero padding writes) */
+    for (uint32_t y = 0u; y < height; ++y) {
+        const size_t row_off = static_cast<size_t>(y) * eff_stride;
+        const uint8_t *ref_row = valid[0] + row_off;
+        uint8_t *dst_row = out_nv12 + row_off;
+        for (uint32_t x = 0u; x < width; ++x) {
+            const int32_t r0 = static_cast<int32_t>(ref_row[x]);
+            int32_t sum_v = r0 * 256;
+            int32_t sum_w = 256;
+            for (uint32_t k = 1u; k < n; ++k) {
+                const int32_t vk = static_cast<int32_t>(valid[k][row_off + x]);
+                const int32_t diff = (vk >= r0) ? (vk - r0) : (r0 - vk);
+                int32_t w = 0;
+                if (diff <= 14) {
+                    w = 256;
+                } else if (diff < 42) {
+                    w = (42 - diff) * 256 / 28;
+                }
+                if (w > 0) {
+                    sum_v += vk * w;
+                    sum_w += w;
+                }
+            }
+            int32_t merged = (sum_v + (sum_w >> 1)) / sum_w;
+            if (merged < 0) merged = 0;
+            else if (merged > 255) merged = 255;
+            dst_row[x] = night_y_lut[static_cast<uint32_t>(merged)];
+        }
+    }
+
+    /* Motion-adaptive UV-plane fusion (zero chroma ghosting, never touches [even_w..eff_stride)) */
+    for (size_t y = 0u; y < uv_h; ++y) {
+        const size_t row_off = y_bytes + y * eff_stride;
+        const uint8_t *ref_uv = valid[0] + row_off;
+        uint8_t *dst_uv = out_nv12 + row_off;
+        for (uint32_t x = 0u; x < even_w; x += 2u) {
+            const int32_t cb0 = static_cast<int32_t>(ref_uv[x]);
+            const int32_t cr0 = static_cast<int32_t>(ref_uv[x + 1u]);
+            int32_t sum_cb = cb0 * 256;
+            int32_t sum_cr = cr0 * 256;
+            int32_t sum_w = 256;
+            for (uint32_t k = 1u; k < n; ++k) {
+                const int32_t cbk = static_cast<int32_t>(valid[k][row_off + x]);
+                const int32_t crk = static_cast<int32_t>(valid[k][row_off + x + 1u]);
+                const int32_t dcb = (cbk >= cb0) ? (cbk - cb0) : (cb0 - cbk);
+                const int32_t dcr = (crk >= cr0) ? (crk - cr0) : (cr0 - crk);
+                const int32_t diff = dcb + dcr;
+                int32_t w = 0;
+                if (diff <= 18) {
+                    w = 256;
+                } else if (diff < 48) {
+                    w = (48 - diff) * 256 / 30;
+                }
+                if (w > 0) {
+                    sum_cb += cbk * w;
+                    sum_cr += crk * w;
+                    sum_w += w;
+                }
+            }
+            int32_t mcb = (sum_cb + (sum_w >> 1)) / sum_w;
+            int32_t mcr = (sum_cr + (sum_w >> 1)) / sum_w;
+            if (mcb < 0) mcb = 0; else if (mcb > 255) mcb = 255;
+            if (mcr < 0) mcr = 0; else if (mcr > 255) mcr = 255;
+            dst_uv[x] = static_cast<uint8_t>(mcb);
+            dst_uv[x + 1u] = static_cast<uint8_t>(mcr);
+        }
+    }
+    return 0;
+}
+
 int Os4HalBridge::CaptureStillConverged(
     const struct dijun_isp_render_params *params,
     uint8_t *nv12_buf,
@@ -8914,19 +9732,353 @@ int Os4HalBridge::CaptureStillConverged(
         return -EINVAL;
     }
 
+    const bool is_night_mode = (params->night_multiframe != 0u || operation_mode_ == 4u);
+    uint32_t night_budget = kNightMaxFramePool;
+    if (params->night_frame_budget > 0u) {
+        night_budget = params->night_frame_budget;
+    }
+    if (night_budget < kNightMinFramePool) night_budget = kNightMinFramePool;
+    if (night_budget > kNightMaxFramePool) night_budget = kNightMaxFramePool;
+
     long max_warmup_ms = 350L;
     if (const char *env_ms = getenv("DIJUN_CAM_STILL_WARMUP_MS")) {
         long v = strtol(env_ms, nullptr, 10);
         if (v >= 40L && v <= 1500L) max_warmup_ms = v;
     }
+    long night_timeout_ms = 3600L;
+    if (const char *env_nt = getenv("DIJUN_CAM_NIGHT_TIMEOUT_MS")) {
+        long v = strtol(env_nt, nullptr, 10);
+        if (v >= 40L && v <= 10000L) night_timeout_ms = v;
+    }
     const char *force_rec_env = getenv("DIJUN_CAM_STILL_FORCE_RECONFIG");
     const bool force_reconfig = (force_rec_env && force_rec_env[0] == '1');
+
+    const uint32_t entry_cancel_seq = __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE);
 
     if (__atomic_load_n(&init_in_progress_, __ATOMIC_ACQUIRE) == 0) {
         pthread_mutex_lock(&hw_lock_);
         const bool try_hw = (status_.backend == DIJUN_CAM_BACKEND_OS4_HW && provider_inst_ != nullptr);
         const uint32_t req_route = (params->sensor_id == 4u) ? 0u : params->sensor_id;
         const uint32_t cur_route = (hw_sensor_id_ == 4u) ? 0u : hw_sensor_id_;
+
+        /* R4-A4 Repair 3 & 4: Bounded <=6-frame Night capture & motion-adaptive fusion path.
+         * Never shortcuts via `if (already_warm) break;` single-frame preview steal, preserves
+         * requested resolution up to 4096x3072 (with safe warm-stream fallback on HW rejection
+         * and deterministic preview-resolution restore on exit), enforces <=96 MiB frame pool cap
+         * (zero OOM), and honors CancelInFlightCaptureAndBumpGeneration() + client cancel peek
+         * in <=20ms with -ECANCELED and 100% RAII cleanup! */
+        if (is_night_mode && try_hw) {
+            const uint32_t dst_st = params->stride ? params->stride : params->width;
+            const size_t frame_bytes =
+                static_cast<size_t>(dst_st) * static_cast<size_t>(params->height) * 3u / 2u;
+            if (frame_bytes == 0u || buf_bytes < frame_bytes) {
+                pthread_mutex_unlock(&hw_lock_);
+                return -ENOSPC;
+            }
+            if (__atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != entry_cancel_seq ||
+                IsNightClientCancelPendingLocked()) {
+                __atomic_add_fetch(&night_cancelled_count_, 1u, __ATOMIC_ACQ_REL);
+                if (out_stats) {
+                    out_stats->night_cancelled = 1u;
+                }
+                pthread_mutex_unlock(&hw_lock_);
+                return -ECANCELED;
+            }
+
+            /* Try native resolution (capped <=4096x3072) when higher than active preview, falling back
+             * cleanly to existing warm stream if sensor rejects high-res reconfigure. Snapshot prior
+             * preview stream dimensions so we ALWAYS restore preview resolution after night capture! */
+            uint32_t night_open_w = (params->width > 4096u) ? 4096u : params->width;
+            uint32_t night_open_h = (params->height > 3072u) ? 3072u : params->height;
+            bool stream_ok = false;
+            const bool have_warm_same_sensor =
+                (hw_configured_ && !hw_stream_broken_ && session_ptr_ != nullptr && cur_route == req_route);
+            const uint32_t prev_sid = hw_sensor_id_;
+            const uint32_t prev_hw_w = hw_width_;
+            const uint32_t prev_hw_h = hw_height_;
+            const uint32_t prev_req_w = hw_req_w_ ? hw_req_w_ : hw_width_;
+            const uint32_t prev_req_h = hw_req_h_ ? hw_req_h_ : hw_height_;
+            const bool need_hires_reconfig =
+                (!have_warm_same_sensor) || (night_open_w > hw_width_ || night_open_h > hw_height_);
+            if (need_hires_reconfig) {
+                if (ConfigureStreamLocked(params->sensor_id, night_open_w, night_open_h, true) == 0 &&
+                    session_ptr_ != nullptr) {
+                    stream_ok = true;
+                } else {
+                    const uint32_t fb_w = (night_open_w > 1920u) ? 1920u : night_open_w;
+                    const uint32_t fb_h = (night_open_h > 1440u) ? 1440u : night_open_h;
+                    if (ConfigureStreamLocked(params->sensor_id, fb_w, fb_h, true) == 0 &&
+                        session_ptr_ != nullptr) {
+                        stream_ok = true;
+                    }
+                }
+            } else {
+                stream_ok = true;
+            }
+            const bool did_hires_reconfig =
+                (need_hires_reconfig && have_warm_same_sensor && prev_hw_w > 0u && prev_hw_h > 0u &&
+                 (hw_width_ != prev_hw_w || hw_height_ != prev_hw_h));
+            auto restore_or_stop_hires_locked = [&](bool fast_stop_only) {
+                if (!did_hires_reconfig) {
+                    return;
+                }
+                /* StopStreamLocked() clears hw_configured_ first so ConfigureStreamLocked() cannot
+                 * early-reuse the oversized 4096x3072 stream when restoring smaller preview size. */
+                StopStreamLocked();
+                if (!fast_stop_only && !hw_stopping_ &&
+                    !IsNightClientCancelPendingLocked() &&
+                    __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) == entry_cancel_seq) {
+                    if (ConfigureStreamLocked(prev_sid, prev_hw_w, prev_hw_h, true) == 0) {
+                        hw_req_w_ = prev_req_w;
+                        hw_req_h_ = prev_req_h;
+                    }
+                }
+            };
+
+            if (stream_ok) {
+                const uint32_t start_stream_gen = __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&night_cancel_requested_, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&night_capture_active_, 1u, __ATOMIC_RELEASE);
+
+                /* Strictly bounded <=6-frame pool with 96 MiB total heap cap (never OOM). */
+                constexpr size_t kMaxNightPoolBytes = 96u * 1024u * 1024u;
+                uint32_t max_pool_frames = night_budget;
+                if (frame_bytes > 0u &&
+                    static_cast<uint64_t>(frame_bytes) * static_cast<uint64_t>(max_pool_frames) > kMaxNightPoolBytes) {
+                    max_pool_frames = static_cast<uint32_t>(kMaxNightPoolBytes / frame_bytes);
+                    if (max_pool_frames < 2u) max_pool_frames = 2u;
+                    if (max_pool_frames > kNightMaxFramePool) max_pool_frames = kNightMaxFramePool;
+                }
+
+                uint8_t *pool_bufs[kNightMaxFramePool]{};
+                uint32_t collected = 0u;
+                uint32_t final_exp = 0u;
+                uint32_t final_iso = 0u;
+                uint8_t final_ae = 2u;
+                bool cancelled =
+                    (hw_stopping_ ||
+                     __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != entry_cancel_seq ||
+                     __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE) != start_stream_gen ||
+                     IsNightClientCancelPendingLocked());
+                auto release_pool = [&]() {
+                    for (uint32_t pi = 0u; pi < kNightMaxFramePool; ++pi) {
+                        if (pool_bufs[pi]) {
+                            free(pool_bufs[pi]);
+                            pool_bufs[pi] = nullptr;
+                        }
+                    }
+                    __atomic_store_n(&night_capture_active_, 0u, __ATOMIC_RELEASE);
+                };
+
+                if (!cancelled) {
+                    /* Drain stale pre-shutter buffered frames so night burst captures fresh exposures */
+                    pthread_mutex_lock(&cb_lock_);
+                    while (ready_count_ > 0u) {
+                        const size_t drop_idx = ready_ring_[ready_head_];
+                        ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
+                        --ready_count_;
+                        if (drop_idx < kMaxHwBuffers) {
+                            hw_slots_[drop_idx].queued_ready = false;
+                        }
+                    }
+                    pthread_mutex_unlock(&cb_lock_);
+                    (void)SubmitPipelineRequestsLocked(kTargetPipelineDepth);
+                }
+
+                const uint64_t t_start = bridge_monotonic_ms();
+                for (uint32_t fi = 0u; !cancelled && fi < max_pool_frames; ++fi) {
+                    const uint64_t elapsed = bridge_monotonic_ms() - t_start;
+                    if (collected >= 2u && elapsed >= static_cast<uint64_t>(night_timeout_ms)) {
+                        break;
+                    }
+                    if (hw_stopping_ ||
+                        __atomic_load_n(&night_cancel_requested_, __ATOMIC_ACQUIRE) != 0u ||
+                        __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != entry_cancel_seq ||
+                        __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE) != start_stream_gen ||
+                        IsNightClientCancelPendingLocked()) {
+                        cancelled = true;
+                        break;
+                    }
+
+                    long rem_ms = night_timeout_ms - static_cast<long>(elapsed);
+                    if (rem_ms > 900L) rem_ms = 900L;
+                    if (rem_ms < 40L) rem_ms = 40L;
+                    struct timespec dl{};
+                    clock_gettime(CLOCK_MONOTONIC, &dl);
+                    dl.tv_nsec += (rem_ms % 1000L) * 1000000L;
+                    dl.tv_sec += rem_ms / 1000L;
+                    if (dl.tv_nsec >= 1000000000L) {
+                        dl.tv_sec += 1;
+                        dl.tv_nsec -= 1000000000L;
+                    }
+
+                    size_t ridx = kMaxHwBuffers;
+                    pthread_mutex_lock(&cb_lock_);
+                    while (ready_count_ == 0u && last_notify_err_ == 0 && !hw_stopping_ &&
+                           __atomic_load_n(&night_cancel_requested_, __ATOMIC_ACQUIRE) == 0u &&
+                           __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) == entry_cancel_seq &&
+                           __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE) == start_stream_gen) {
+                        if (IsNightClientCancelPendingLocked()) {
+                            cancelled = true;
+                            break;
+                        }
+                        if (in_flight_reqs_ < kTargetPipelineDepth) {
+                            pthread_mutex_unlock(&cb_lock_);
+                            (void)SubmitPipelineRequestsLocked(kTargetPipelineDepth);
+                            pthread_mutex_lock(&cb_lock_);
+                            if (ready_count_ > 0u || last_notify_err_ != 0 || hw_stopping_ ||
+                                __atomic_load_n(&night_cancel_requested_, __ATOMIC_ACQUIRE) != 0u ||
+                                __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != entry_cancel_seq ||
+                                __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE) != start_stream_gen ||
+                                IsNightClientCancelPendingLocked()) {
+                                break;
+                            }
+                        }
+                        struct timespec now_ts{};
+                        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                        if (now_ts.tv_sec > dl.tv_sec ||
+                            (now_ts.tv_sec == dl.tv_sec && now_ts.tv_nsec >= dl.tv_nsec)) {
+                            break;
+                        }
+                        struct timespec step_dl = now_ts;
+                        step_dl.tv_nsec += 20000000L; /* 20 ms cancel-poll slice */
+                        if (step_dl.tv_nsec >= 1000000000L) {
+                            step_dl.tv_sec += 1;
+                            step_dl.tv_nsec -= 1000000000L;
+                        }
+                        if (step_dl.tv_sec > dl.tv_sec ||
+                            (step_dl.tv_sec == dl.tv_sec && step_dl.tv_nsec > dl.tv_nsec)) {
+                            step_dl = dl;
+                        }
+                        (void)pthread_cond_timedwait(&cb_cond_, &cb_lock_, &step_dl);
+                    }
+                    if (cancelled || hw_stopping_ ||
+                        __atomic_load_n(&night_cancel_requested_, __ATOMIC_ACQUIRE) != 0u ||
+                        __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != entry_cancel_seq ||
+                        __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE) != start_stream_gen ||
+                        IsNightClientCancelPendingLocked()) {
+                        cancelled = true;
+                    } else if (ready_count_ > 0u) {
+                        ridx = ready_ring_[ready_head_];
+                        ready_head_ = (ready_head_ + 1u) % kMaxHwBuffers;
+                        --ready_count_;
+                        if (ridx < kMaxHwBuffers) {
+                            const uint32_t sgen = hw_slots_[ridx].slot_generation;
+                            if (sgen != 0u && sgen != start_stream_gen) {
+                                hw_slots_[ridx].queued_ready = false;
+                                ridx = kMaxHwBuffers;
+                                cancelled = true;
+                            } else {
+                                hw_slots_[ridx].queued_ready = false;
+                                hw_slots_[ridx].reading = true;
+                                final_exp = hw_slots_[ridx].done_exp_us ? hw_slots_[ridx].done_exp_us : hw_last_exposure_us_;
+                                final_iso = hw_slots_[ridx].done_iso_gain ? hw_slots_[ridx].done_iso_gain : hw_last_iso_gain_;
+                                final_ae = hw_slots_[ridx].done_ae_state;
+                            }
+                        }
+                    }
+                    pthread_mutex_unlock(&cb_lock_);
+
+                    if (cancelled) {
+                        break;
+                    }
+                    if (ridx >= kMaxHwBuffers) {
+                        break;
+                    }
+
+                    uint8_t *slot_copy = static_cast<uint8_t *>(malloc(frame_bytes));
+                    int copy_rc = -ENOMEM;
+                    if (slot_copy) {
+                        copy_rc = CopySlotToNv12(
+                            hw_slots_[ridx], slot_copy, frame_bytes,
+                            params->width, params->height, params->zoom_ratio_x100, dst_st);
+                    }
+                    pthread_mutex_lock(&cb_lock_);
+                    hw_slots_[ridx].reading = false;
+                    pthread_mutex_unlock(&cb_lock_);
+                    (void)SubmitPipelineRequestsLocked(kTargetPipelineDepth);
+
+                    if (copy_rc == 0 && slot_copy) {
+                        pool_bufs[collected++] = slot_copy;
+                        ++stream_frames_delivered_;
+                        hw_stream_got_frame_ = true;
+                    } else {
+                        free(slot_copy);
+                        break;
+                    }
+                }
+
+                if (cancelled) {
+                    release_pool();
+                    restore_or_stop_hires_locked(true);
+                    __atomic_add_fetch(&night_cancelled_count_, 1u, __ATOMIC_ACQ_REL);
+                    if (out_stats) {
+                        out_stats->night_cancelled = 1u;
+                    }
+                    DiagLog("os4_night_multiframe: CANCELLED mid-burst sensor=%u collected=%u",
+                            params->sensor_id, collected);
+                    pthread_mutex_unlock(&hw_lock_);
+                    return -ECANCELED;
+                }
+
+                if (collected >= 1u) {
+                    const uint8_t *const_ptrs[kNightMaxFramePool]{};
+                    for (uint32_t ci = 0u; ci < collected; ++ci) {
+                        const_ptrs[ci] = pool_bufs[ci];
+                    }
+                    const int fuse_rc = FuseNightFramesNv12(
+                        const_ptrs, collected, params->width, params->height, dst_st, nv12_buf, buf_bytes);
+                    release_pool();
+                    if (fuse_rc == 0) {
+                        const uint32_t night_hw_w = hw_width_;
+                        const uint32_t night_hw_h = hw_height_;
+                        float guard_du = 0.0f, guard_dv = 0.0f;
+                        const bool has_manual_wb =
+                            (pro_manual_flags_ & DIJUN_PRO_FLAG_MANUAL_WB) != 0u && manual_wb_kelvin_ >= 1800;
+                        const char *guard_env = getenv("DIJUN_CAM_AWB_GUARD");
+                        const bool guard_enabled = !(guard_env && guard_env[0] == '0');
+                        if (guard_enabled && req_route == 0u && !has_manual_wb &&
+                            (awb_mode_ == 0u || awb_mode_ == 1u)) {
+                            if (ApplyOvx9100AwbCastGuardNv12(
+                                    nv12_buf, params->width, params->height, dst_st,
+                                    &awb_guard_state_, &guard_du, &guard_dv)) {
+                                ++awb_guard_applied_frames_;
+                            }
+                        }
+                        ++hw_frames_delivered_;
+                        last_frame_source_ = 1u;
+                        struct dijun_nv12_zone_stats zs{};
+                        MeasureNv12ZoneStats(nv12_buf, params->width, params->height, dst_st, &zs);
+                        if (out_stats) {
+                            out_stats->converged_exposure_us = final_exp;
+                            out_stats->converged_iso_gain = final_iso;
+                            out_stats->post_flash_frames = collected;
+                            out_stats->mean_y = zs.mean_y;
+                            out_stats->clip245_pct = zs.clip245_pct;
+                            out_stats->ae_converged = (final_ae == 2u || collected >= 2u) ? 1u : 0u;
+                            out_stats->center_clip245_pct = zs.center_clip245_pct;
+                            out_stats->peak_zone_mean_y = zs.peak_zone_mean_y;
+                            out_stats->reused_active_stream = (!need_hires_reconfig) ? 1u : 0u;
+                            out_stats->merged_frames = static_cast<uint8_t>(collected);
+                            out_stats->night_fusion_applied = (collected >= 2u) ? 1u : 0u;
+                        }
+                        restore_or_stop_hires_locked(false);
+                        DiagLog("os4_night_multiframe: OK merged=%u/%u night_hw=%ux%u restored_hw=%ux%u out=%ux%u exp=%uus iso=%u mean_y=%u",
+                                collected, max_pool_frames, night_hw_w, night_hw_h, hw_width_, hw_height_,
+                                params->width, params->height, final_exp, final_iso, zs.mean_y);
+                        SetDiagStageLocked("hw_night_multiframe_ok", 0);
+                        pthread_mutex_unlock(&hw_lock_);
+                        return 0;
+                    }
+                } else {
+                    release_pool();
+                }
+            }
+            restore_or_stop_hires_locked(true);
+            pthread_mutex_unlock(&hw_lock_);
+            /* Fall through cleanly to bounded SW multi-frame Night fusion below */
+            goto night_sw_multiframe_fallback;
+        }
 
         /* W42-P1 P0 AWB & -110 Crash Fix: Never tear down a healthy converged preview stream on the
          * same physical sensor just to jump 1920x1440 -> 4096x3072! Reusing the warm stream eliminates
@@ -9100,6 +10252,7 @@ int Os4HalBridge::CaptureStillConverged(
                         out_stats->center_clip245_pct = zs.center_clip245_pct;
                         out_stats->peak_zone_mean_y = zs.peak_zone_mean_y;
                         out_stats->reused_active_stream = can_reuse_active_stream ? 1u : 0u;
+                        out_stats->merged_frames = 1u;
                     }
                     DiagLog("os4_still_converge: reuse=%u warm=%u pulled=%u drained=%u awb_st=%u ae_st=%u hw=%ux%u out=%ux%u exp=%uus iso=%u mean_y=%u guard=%u(du=%.1f,dv=%.1f)",
                             can_reuse_active_stream ? 1u : 0u, already_warm ? 1u : 0u, pulled, drained,
@@ -9115,6 +10268,89 @@ int Os4HalBridge::CaptureStillConverged(
         pthread_mutex_unlock(&hw_lock_);
     }
 
+night_sw_multiframe_fallback:
+    if (is_night_mode) {
+        const uint32_t dst_st = params->stride ? params->stride : params->width;
+        const size_t frame_bytes =
+            static_cast<size_t>(dst_st) * static_cast<size_t>(params->height) * 3u / 2u;
+        if (frame_bytes > 0u && buf_bytes >= frame_bytes) {
+            constexpr size_t kMaxNightPoolBytes = 96u * 1024u * 1024u;
+            uint32_t target_n = night_budget;
+            if (static_cast<uint64_t>(frame_bytes) * static_cast<uint64_t>(target_n) > kMaxNightPoolBytes) {
+                target_n = static_cast<uint32_t>(kMaxNightPoolBytes / frame_bytes);
+                if (target_n < 2u) target_n = 2u;
+                if (target_n > kNightMaxFramePool) target_n = kNightMaxFramePool;
+            }
+            __atomic_store_n(&night_cancel_requested_, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&night_capture_active_, 1u, __ATOMIC_RELEASE);
+            uint8_t *pool_bufs[kNightMaxFramePool]{};
+            uint32_t collected = 0u;
+            bool cancelled = false;
+            const uint64_t t_start = bridge_monotonic_ms();
+            for (uint32_t fi = 0u; fi < target_n; ++fi) {
+                if (__atomic_load_n(&night_cancel_requested_, __ATOMIC_ACQUIRE) != 0u ||
+                    __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE) != entry_cancel_seq ||
+                    IsNightClientCancelPendingLocked()) {
+                    cancelled = true;
+                    break;
+                }
+                if (collected >= 2u &&
+                    (bridge_monotonic_ms() - t_start) >= static_cast<uint64_t>(night_timeout_ms)) {
+                    break;
+                }
+                uint8_t *fb = static_cast<uint8_t *>(malloc(frame_bytes));
+                if (!fb) {
+                    break;
+                }
+                struct dijun_isp_render_params fp = *params;
+                fp.frame_number = params->frame_number + fi;
+                const int rc_fill = dijun_nv12_fill_isp_frame(fb, frame_bytes, &fp);
+                if (rc_fill != 0) {
+                    free(fb);
+                    break;
+                }
+                pool_bufs[collected++] = fb;
+            }
+            int fuse_rc = -EIO;
+            if (!cancelled && collected >= 1u) {
+                const uint8_t *const_ptrs[kNightMaxFramePool]{};
+                for (uint32_t ci = 0u; ci < collected; ++ci) {
+                    const_ptrs[ci] = pool_bufs[ci];
+                }
+                fuse_rc = FuseNightFramesNv12(
+                    const_ptrs, collected, params->width, params->height, dst_st, nv12_buf, buf_bytes);
+            }
+            for (uint32_t pi = 0u; pi < kNightMaxFramePool; ++pi) {
+                if (pool_bufs[pi]) {
+                    free(pool_bufs[pi]);
+                    pool_bufs[pi] = nullptr;
+                }
+            }
+            __atomic_store_n(&night_capture_active_, 0u, __ATOMIC_RELEASE);
+            if (cancelled) {
+                __atomic_add_fetch(&night_cancelled_count_, 1u, __ATOMIC_ACQ_REL);
+                if (out_stats) {
+                    out_stats->night_cancelled = 1u;
+                }
+                return -ECANCELED;
+            }
+            if (fuse_rc == 0) {
+                if (out_stats) {
+                    struct dijun_nv12_zone_stats zs{};
+                    MeasureNv12ZoneStats(nv12_buf, params->width, params->height, dst_st, &zs);
+                    out_stats->mean_y = zs.mean_y;
+                    out_stats->clip245_pct = zs.clip245_pct;
+                    out_stats->center_clip245_pct = zs.center_clip245_pct;
+                    out_stats->peak_zone_mean_y = zs.peak_zone_mean_y;
+                    out_stats->ae_converged = 1u;
+                    out_stats->merged_frames = static_cast<uint8_t>(collected);
+                    out_stats->night_fusion_applied = (collected >= 2u) ? 1u : 0u;
+                }
+                return 1; /* Positive = degraded SW multi-frame fusion success */
+            }
+        }
+    }
+
     int frc = RenderOrCaptureFrame(params, nv12_buf, buf_bytes, -1);
     if (frc >= 0 && out_stats) {
         struct dijun_nv12_zone_stats zs{};
@@ -9126,6 +10362,7 @@ int Os4HalBridge::CaptureStillConverged(
         out_stats->center_clip245_pct = zs.center_clip245_pct;
         out_stats->peak_zone_mean_y = zs.peak_zone_mean_y;
         out_stats->ae_converged = 1u;
+        out_stats->merged_frames = 1u;
     }
     return frc;
 }

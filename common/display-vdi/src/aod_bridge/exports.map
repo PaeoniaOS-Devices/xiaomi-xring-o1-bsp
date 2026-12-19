@@ -1,0 +1,17 @@
+{
+	global:
+		open;
+		openat;
+		__open_chk;
+		__openat_chk;
+		close;
+		ioctl;
+		DmabufHeapOpen;
+		DmabufHeapClose;
+		DmabufHeapBufferAlloc;
+		DmabufHeapBufferFree;
+		DmabufHeapBufferSyncStart;
+		DmabufHeapBufferSyncEnd;
+	local:
+		*;
+};

@@ -1,0 +1,125 @@
+{
+  "schema_version": "dijun-release-bundle-kit/v1",
+  "build_version": "MAINLINE-FINAL-R3P5P1-OS4050-ENFORCING-ANCO-OPT1-S1S4B-FASTDEV-20261208",
+  "generated_date": "2026-12-08",
+  "device_product": "dijun",
+  "device_model": "Xiaomi 15S Pro (XRING O1 / 25042PN24C)",
+  "required_base_rom": "HyperOS OS4.0.5.0.XODCNXM",
+  "slot_policy": {
+    "supported_slots": [
+      "a",
+      "b"
+    ],
+    "recommended_default_slot": "b",
+    "super_metadata_slots": 2,
+    "super_layout": "dual-ab",
+    "super_shared_physical_extents": true,
+    "userdata_default_policy": "preserve"
+  },
+  "flash_order_contract": {
+    "phase_1_pre_sentinels": [
+      "getvar product == dijun (twice)",
+      "getvar unlocked == yes",
+      "getvar is-userspace == no"
+    ],
+    "phase_2_small_physical_partitions": [
+      "boot_<slot>",
+      "vendor_boot_<slot>",
+      "init_boot_<slot>",
+      "recovery_<slot> (skippable via --skip-recovery)"
+    ],
+    "phase_3_dynamic_super": [
+      "super"
+    ],
+    "phase_4_post_super_sync": [
+      "reboot-bootloader",
+      "wait_bootloader_reconnect",
+      "getvar product == dijun (twice)",
+      "getvar unlocked == yes",
+      "getvar is-userspace == no"
+    ],
+    "phase_5_finalize": [
+      "erase userdata (ONLY on explicit --wipe-data with double confirmation)",
+      "set_active <slot>",
+      "reboot"
+    ],
+    "super_only_sequence": [
+      "phase_1_pre_sentinels",
+      "flash super",
+      "phase_4_post_super_sync",
+      "optional erase userdata (explicit --wipe-data with double confirmation)",
+      "optional set_active <slot> (only when --slot is explicitly provided)",
+      "reboot"
+    ],
+    "hardware_rationale": "XRING O1 bootloader firmware async UFS write queue silently drops small physical writes issued in the same session after flashing an 8 GiB sparse super image. Small partitions MUST be flashed before super, and super MUST be followed immediately by fastboot reboot-bootloader and dual sentinel verification."
+  },
+  "images": [
+    {
+      "role": "boot",
+      "order": 1,
+      "stage": "small_physical",
+      "partition_template": "boot_<slot>",
+      "optional_skip_flag": "",
+      "filename": "boot_b.img",
+      "kit_relpath": "../release-bundle/images/boot_b.img",
+      "workspace_relpath": "local-build/release-bundle/images/boot_b.img",
+      "bytes": 100663296,
+      "sha256": "2f1bb44a370d4e740b925f3e064d583b1f0062dc73925668c7b555ea53f26c8a",
+      "anchor": "#223 boot_b_v337_ts.img (Linux 6.18.32-4k opt4-v3.3.7, hdr_sz=1584)"
+    },
+    {
+      "role": "vendor_boot",
+      "order": 2,
+      "stage": "small_physical",
+      "partition_template": "vendor_boot_<slot>",
+      "optional_skip_flag": "",
+      "filename": "vendor_boot_b.img",
+      "kit_relpath": "../release-bundle/images/vendor_boot_b.img",
+      "workspace_relpath": "local-build/release-bundle/images/vendor_boot_b.img",
+      "bytes": 100663296,
+      "sha256": "e0bbd12eb42c0c87eae5b687c7b025bae51d175c6473863c9f6393bedbcd7caa",
+      "anchor": "#305 vendor_boot_b.img (hdr_sz=2128, dijun_hmos_ipc.ko r109, hmos-probe, wdt)"
+    },
+    {
+      "role": "init_boot",
+      "order": 3,
+      "stage": "small_physical",
+      "partition_template": "init_boot_<slot>",
+      "optional_skip_flag": "",
+      "filename": "init_boot_b.img",
+      "kit_relpath": "../release-bundle/images/init_boot_b.img",
+      "workspace_relpath": "local-build/release-bundle/images/init_boot_b.img",
+      "bytes": 16777216,
+      "sha256": "1cb6077c530149c37095506350576dee2ec282b9d75f5fd7d9be69d51c70ff81",
+      "anchor": "#305 init_boot_b.img (Stage-1 init and isolated dijun rescue serial gadget)"
+    },
+    {
+      "role": "recovery",
+      "order": 4,
+      "stage": "small_physical",
+      "partition_template": "recovery_<slot>",
+      "optional_skip_flag": "--skip-recovery",
+      "filename": "recovery_b.img",
+      "kit_relpath": "../release-bundle/images/recovery_b.img",
+      "workspace_relpath": "local-build/release-bundle/images/recovery_b.img",
+      "bytes": 104857600,
+      "sha256": "9c140e29c5f89446aee53fb156ee80fa8b4316a714113faefb70b920936e800e",
+      "anchor": "#390 UniOHOS Recovery (sbin/dijun-recovery 182c0372, static f2fs-tools 1.17.0, hdr_sz=1584)"
+    },
+    {
+      "role": "super",
+      "order": 5,
+      "stage": "dynamic_super",
+      "partition_template": "super",
+      "optional_skip_flag": "",
+      "filename": "super.img",
+      "kit_relpath": "../release-bundle/images/super.img",
+      "workspace_relpath": "local-build/release-bundle/images/super.img",
+      "bytes": 8152374708,
+      "raw_bytes": 11274289152,
+      "raw_sha256": "e1b3898d030acb8153b273b044b0a2d71da81b048de52d9c5d18b78d8f56e9bf",
+      "sha256": "abf89a4f020a2f8d65f84ef6c17354494434fa91fbfceb5440a5ba1fb11eb2c8",
+      "anchor": "#454 MAINLINE-FINAL-R3.5.1 dual-ab super (10 logical partitions, headroom 2956.20 MiB)"
+    }
+  ]
+}

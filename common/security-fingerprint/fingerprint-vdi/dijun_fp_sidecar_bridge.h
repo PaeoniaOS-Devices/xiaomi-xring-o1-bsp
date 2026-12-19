@@ -22,7 +22,9 @@
 extern "C" {
 #endif
 
-#define DIJUN_FP_BRIDGE_BUILD_TAG "r2-track3-fp-mfp-pid-hmi-guard-20261205"
+#define DIJUN_FP_BRIDGE_BUILD_TAG "r8r8-fp-20261217"
+/* Stage S4-W1: Single kernel boot_id pseudofile path (proc_boot_id:file ALLOW; zero /proc PID scan). */
+#define DIJUN_MPAY_PROC_BOOT_ID_PATH "/proc/sys/kernel/random/boot_id"
 
 struct dijun_fp_mode_state {
     int32_t configured_blind_unlock; /* 1 = screen-off blind unlock, 0 = power-save screen-on only */
@@ -49,6 +51,15 @@ struct dijun_fp_bridge_cfg {
     bool        allow_self_uid;
     bool        enable_long_press_wheel; /* Default false (ROADMAP v2.1 5.2 Suspended Pool 5) */
     const struct dijun_goodix_hal_test_ops *test_hal_ops;
+    uint32_t    post_enroll_settle_ms;    /* 0 = default 220ms after finger lift before revokeChallenge */
+    uint32_t    post_enroll_max_wait_ms;  /* 0 = default 800ms max wait if ptr_up lost after enroll */
+    uint32_t    auth_workmode_watchdog_ms;/* 0 = default 600ms (1000ms first auth post-enroll) for code=1021 */
+    /* Stage S4-W1: MiTEE payment preemption & PIN-unlock state paths (NULL -> canonical defaults) */
+    const char *mpay_state_dir;
+    const char *mpay_pin_state_dir;
+    const char *mpay_host_ctl_sock;
+    const char *mpay_proc_boot_id_path;  /* NULL -> DIJUN_MPAY_PROC_BOOT_ID_PATH (for deterministic unit tests) */
+    bool        allow_soter_zero_op_fallback;
 };
 
 struct dijun_fp_bridge;
@@ -71,6 +82,31 @@ int  dijun_fp_eval_mode_conf(const char *conf_path,
                              const char *bat_cap_path,
                              int32_t default_cutoff_pct,
                              struct dijun_fp_mode_state *out_state);
+
+/* Stage S4-W1 [Blocker-1]: 4-scenario exact preemption split helper:
+ * returns true iff this AUTHENTICATE (never 1:N IDENTIFY) belongs to an active container payment
+ * lease (must NOT emit HOST_PREEMPT_NOTIFY and must NOT set host_fp_busy=1). */
+bool dijun_fp_is_container_payment_session(bool host_unlocked,
+                                           int32_t screen_state,
+                                           bool anco_fg_active,
+                                           bool lease_active);
+
+#ifdef DIJUN_HOST_TEST_BUILD
+/* Test-only atomic clock offset (ms) for deterministic 30s lockout expiry & coldboot tests. */
+void dijun_fp_bridge_test_set_clock_offset_ms(uint64_t offset_ms);
+typedef void (*dijun_fp_state_io_hook_fn)(const char *phase, uint64_t gen, bool is_async, void *ctx);
+void dijun_fp_bridge_test_set_state_io_hook(dijun_fp_state_io_hook_fn fn, void *ctx);
+void dijun_fp_bridge_test_get_state_save_stats(struct dijun_fp_bridge *b,
+                                               uint64_t *out_writes,
+                                               uint64_t *out_skips_clean,
+                                               uint64_t *out_async_writes);
+bool dijun_fp_bridge_test_get_hal_ptr_down_sent(struct dijun_fp_bridge *b);
+uint64_t dijun_fp_bridge_test_get_op_gen(struct dijun_fp_bridge *b);
+void dijun_fp_bridge_test_inject_pending_q_cancel(struct dijun_fp_bridge *b,
+                                                  uint64_t op_gen,
+                                                  bool ptr_up,
+                                                  bool trigger_cleanup);
+#endif
 
 #ifdef __cplusplus
 }

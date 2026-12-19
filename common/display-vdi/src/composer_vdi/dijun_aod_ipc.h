@@ -44,7 +44,11 @@ enum dijun_aod_ipc_cmd {
 	DIJUN_AOD_CMD_TAP_WAKE     = 4u, /* Single-tap KEY_GOTO=354 wake into 1Hz GRAM AOD window */
 	DIJUN_AOD_CMD_DWELL_EXPIRE = 5u, /* Scheduled AOD dwell expired -> DPMS OFF + BRI=0 + doze=0 */
 	DIJUN_AOD_CMD_FORCE_OFF    = 6u, /* Hard force_aod_off=1 override -> DPMS OFF + BRI=0 */
-	DIJUN_AOD_CMD_TOUCH_BOOST  = 7u  /* Screen-ON touch boost -> immediate 120Hz LTPO ramp */
+	DIJUN_AOD_CMD_TOUCH_BOOST  = 7u, /* Screen-ON touch boost -> immediate 120Hz LTPO ramp */
+	DIJUN_AOD_CMD_FP_PRESS     = 8u, /* Off-screen / AOD / PRE_ON fingerprint press -> play res/black anim */
+	DIJUN_AOD_CMD_FP_RELEASE   = 9u, /* Fingerprint release / auth done -> clear anim overlay immediately */
+	DIJUN_AOD_CMD_NATIVE_FRAME = 10u, /* R4P10-W3: Native Huawei AOD frame published (preserves 8/9 FP ABI) */
+	DIJUN_AOD_CMD_COLOR_UPDATE = 11u  /* R8-R7: Reload /data/vendor/display/display_color.state */
 };
 
 struct dijun_aod_ipc_msg {

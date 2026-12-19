@@ -15,8 +15,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-WT_ROOT = Path("${HOME}/.cache/uniohos-tmp/wt-w49h-00c")
-PROD_ROOT = Path("${UNIOHOS_WORKSPACE:-.}/local-build/w49h-00c-clean-boot-cfg-20261130")
+WT_ROOT = Path("${HOME}/.cache/paeonia-tmp/wt-w49h-00c")
+PROD_ROOT = Path("${PAEONIA_WORKSPACE:-${UNIOHOS_WORKSPACE:-.}}/local-build/w49h-00c-clean-boot-cfg-20261130")
 HMOS_BASE = PROD_ROOT.parent
 OUT_DIR = PROD_ROOT / "out"
 OVL_DIR = OUT_DIR / "super_overlay"

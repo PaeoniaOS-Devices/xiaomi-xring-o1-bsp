@@ -215,6 +215,33 @@ static inline int dij_path_has_dotdot(const char *p)
     return 0;
 }
 
+static inline int dij_is_restricted_init_sh_domain(const char *data_root)
+{
+    const char *ctx_path = "/proc/self/attr/current";
+    if (data_root != NULL && strcmp(data_root, "/data") != 0) {
+        const char *ov = getenv("DIJUN_TEST_SELINUX_CTX_FILE");
+        if (ov != NULL && ov[0] != '\0' && !dij_path_has_dotdot(ov)) {
+            ctx_path = ov;
+        }
+    }
+    int fd = open(ctx_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[128];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1U);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    static const char k_dom[] = "u:r:dijun_init_sh:";
+    return (strncmp(buf, k_dom, sizeof(k_dom) - 1U) == 0) ? 1 : 0;
+}
+
 static inline int dij_is_safe_name(const char *name)
 {
     if (name == NULL || name[0] == '\0' || name[0] == '.') {
@@ -771,7 +798,9 @@ static inline int dij_atomic_write_file_at(int dir_fd, const char *filename,
     int rc = dij_write_all_fd(tfd, data, len);
     if (rc == 0 && do_chown && geteuid() == 0U &&
         uid != 0U && gid != 0U && uid != (uid_t)-1 && gid != (gid_t)-1) {
-        (void)fchown(tfd, uid, gid);
+        if (fchown(tfd, uid, gid) != 0) {
+            /* best effort */
+        }
     }
     if (close(tfd) != 0 && rc == 0) {
         rc = -errno;
@@ -854,7 +883,9 @@ static inline void dij_repair_sidecars_at(int dir_fd, const char *db_name,
                 struct stat fst;
                 if (fstat(sfd, &fst) == 0 && S_ISREG(fst.st_mode) &&
                     fst.st_nlink == 1 && fst.st_dev == sst.st_dev && fst.st_ino == sst.st_ino) {
-                    (void)fchown(sfd, orig_uid, orig_gid);
+                    if (fchown(sfd, orig_uid, orig_gid) != 0) {
+                        /* best effort */
+                    }
                 }
                 close(sfd);
             } else if (errno == ELOOP) {
@@ -889,14 +920,14 @@ static inline int dij_sql_vtable_open(struct dij_sql_vtable *vt)
     if (env_path != NULL && env_path[0] != '\0') {
         dl = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
     } else {
-#ifdef __OHOS__
+#if defined(__OHOS__)
         dl = dlopen("/system/lib64/platformsdk/libsqlite.z.so", RTLD_LAZY | RTLD_LOCAL);
 #else
         static const char *const k_host_libs[] = {
+            "/system/lib64/platformsdk/libsqlite.z.so",
             "/usr/lib/libsqlite3.so",
             "libsqlite3.so.0",
             "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
-            "/system/lib64/platformsdk/libsqlite.z.so",
         };
         for (size_t i = 0U; i < sizeof(k_host_libs) / sizeof(k_host_libs[0]); ++i) {
             dl = dlopen(k_host_libs[i], RTLD_LAZY | RTLD_LOCAL);
@@ -1181,7 +1212,9 @@ static inline int dij_sql_run_pinned_at(const struct dij_sql_vtable *vt,
     if (vfs_reg) {
         (void)vt->vfs_unregister(&rel_vfs);
     }
-    (void)fchdir(saved_cwd);
+    if (fchdir(saved_cwd) != 0) {
+        /* best effort restoring saved cwd */
+    }
     close(saved_cwd);
     pthread_mutex_unlock(&g_dij_cwd_sql_mu);
     return cb_rc;
@@ -1342,6 +1375,42 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
                 }
             }
             if (rc == 0) {
+                char jrn_name[DIJ_SH_NAME_CAP + 12];
+                snprintf(jrn_name, sizeof(jrn_name), "%s-journal", db_name);
+                struct stat jst;
+                if (fstatat(db_dir_fd, jrn_name, &jst, AT_SYMLINK_NOFOLLOW) != 0) {
+                    int jerr = errno;
+                    if (jerr != ENOENT) {
+                        rc = -jerr;
+                    }
+                } else if (S_ISLNK(jst.st_mode)) {
+                    if (sym_cnt != NULL) {
+                        (*sym_cnt)++;
+                    }
+                    rc = -ELOOP;
+                } else if (!S_ISREG(jst.st_mode)) {
+                    rc = -EINVAL;
+                } else if (jst.st_nlink != 1) {
+                    rc = -EMLINK;
+                } else {
+                    int jsym = 0;
+                    int jrc = dij_copy_reg_nofollow(db_dir_fd, jrn_name, sfd, "snap.db-journal", 0600, &jsym);
+                    if (jsym && sym_cnt != NULL) {
+                        (*sym_cnt)++;
+                    }
+                    if (jrc != 0) {
+                        if (jrc == -ENOENT) {
+                            /* Live SQLite commit removed -journal between fstatat and
+                             * openat; allow one transient retry. */
+                            rc = -EAGAIN;
+                            retryable = 1;
+                        } else {
+                            rc = jrc;
+                        }
+                    }
+                }
+            }
+            if (rc == 0) {
                 /* Open private temp snapshot RW so SQLite replays snap.db-wal cleanly
                  * without touching live directory sidecars or contending on locks. */
                 rc = dij_sql_run_pinned_at(vt, sfd, "snap.db", DIJ_SQLITE_OPEN_RW, 0, cb, ctx);
@@ -1477,6 +1546,61 @@ static inline int dij_sql_ro_snap_at(const struct dij_sql_vtable *vt,
             }
             has_shm = 1;
         }
+    }
+
+    int has_nonempty_jrn = 0;
+    {
+        char jrn_name[DIJ_SH_NAME_CAP + 12];
+        snprintf(jrn_name, sizeof(jrn_name), "%s-journal", db_name);
+        struct stat jst;
+        if (fstatat(db_dir_fd, jrn_name, &jst, AT_SYMLINK_NOFOLLOW) != 0) {
+            int jerr = errno;
+            if (jerr != ENOENT) {
+                return -jerr;
+            }
+        } else if (S_ISLNK(jst.st_mode)) {
+            if (sym_cnt != NULL) {
+                (*sym_cnt)++;
+            }
+            return -ELOOP;
+        } else if (!S_ISREG(jst.st_mode)) {
+            return -EINVAL;
+        } else if (jst.st_nlink != 1) {
+            return -EMLINK;
+        } else {
+            int jfd = openat(db_dir_fd, jrn_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (jfd < 0) {
+                int jerr = errno;
+                if (jerr == ELOOP && sym_cnt != NULL) {
+                    (*sym_cnt)++;
+                }
+                if (jerr != ENOENT) {
+                    return -jerr;
+                }
+            } else {
+                struct stat jfst;
+                if (fstat(jfd, &jfst) != 0) {
+                    int jerr = errno;
+                    close(jfd);
+                    return -jerr;
+                }
+                close(jfd);
+                if (!S_ISREG(jfst.st_mode)) {
+                    return -EINVAL;
+                }
+                if (jfst.st_nlink != 1) {
+                    return -EMLINK;
+                }
+                if (jfst.st_size > 0) {
+                    has_nonempty_jrn = 1;
+                }
+            }
+        }
+    }
+    if (has_nonempty_jrn) {
+        /* Non-empty rollback -journal in dry-run without external TMPDIR:
+         * never fall back to immutable=1 (which skips hot-journal rollback). */
+        return -EIO;
     }
 
     if (!has_nonempty_wal) {

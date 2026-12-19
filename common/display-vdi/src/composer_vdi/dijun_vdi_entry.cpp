@@ -64,11 +64,73 @@ enum : int32_t {
 constexpr uint32_t kMaxDisplays = 2; /* 0 = 内置 DSI-1, 1 = 外接 Type-C DP-1 */
 constexpr uint32_t kVirtualDisplayId = 100u; /* Stage D1+: CRTC-2 + WB1 硬件离线回写虚拟屏 */
 constexpr uint32_t kMaxLayers = 64;
+constexpr uint64_t kMaxConsecStaleMixedHolds = 2ULL;
 constexpr uint64_t kDpVblankCookieBit = (1ULL << 63);
+constexpr uint32_t kEdgeDiagMaxEntries = 8u;
+
+#ifndef BUS_VIRTUAL
+#define BUS_VIRTUAL 0x06
+#endif
+#ifndef INPUT_PROP_DIRECT
+#define INPUT_PROP_DIRECT 0x01
+#endif
+#ifndef INPUT_PROP_MAX
+#define INPUT_PROP_MAX 0x1f
+#endif
+#ifndef EVIOCGPROP
+#define EVIOCGPROP(len) _IOC(_IOC_READ, 'E', 0x09, len)
+#endif
+
+constexpr uint16_t kDijunVirtualVendorId = 0x2717u;
+constexpr uint16_t kXmKernelTouchBusType = 0x0000u;
+constexpr uint16_t kXmKernelTouchVendorId = 0x06C2u;
+constexpr uint16_t kXmKernelTouchProductId = 0x0040u;
+
+struct EdgeDiagEntry {
+	uint32_t devId;
+	int32_t dx;
+	int32_t dy;
+	int32_t dw;
+	int32_t dh;
+	int32_t format;
+	int32_t compType;
+	int32_t transform;
+};
+
+enum TouchEvdevRejectReason : int {
+	kTouchEvdevAccept = 0,
+	kTouchEvdevRejIoctlId = 1,
+	kTouchEvdevRejBusVirtual = 2,
+	kTouchEvdevRejVirtualVidPid = 3,
+	kTouchEvdevRejIoctlName = 4,
+	kTouchEvdevRejVirtualName = 5,
+	kTouchEvdevRejSysfsProbe = 6,
+	kTouchEvdevRejSysfsUinput = 7,
+	kTouchEvdevRejSysfsVirtual = 8,
+	kTouchEvdevRejNotMultitouch = 9,
+};
+
+struct TouchEvdevProbeOps {
+	int (*get_id)(int fd, struct input_id *out, void *user);
+	int (*get_name)(int fd, char *buf, size_t cap, void *user);
+	int (*get_phys)(int fd, char *buf, size_t cap, void *user);
+	int (*get_prop)(int fd, unsigned char *buf, size_t cap, void *user);
+	int (*get_abs_bits)(int fd, unsigned char *buf, size_t cap, void *user);
+	ssize_t (*readlink_fn)(const char *path, char *buf, size_t cap, void *user);
+	void *user;
+};
 
 std::atomic<int> g_maxHwPlanesOverride{-1};
 std::atomic<int> g_dpExtendedOverride{-1};
+std::atomic<int> g_dpMirrorModeOverride{-1};
 std::atomic<int> g_ltpoPollMsOverride{0};
+
+int CurrentDpMirrorMode(void)
+{
+	return dijun_vdi_read_dp_mirror_mode(
+		g_dpMirrorModeOverride.load(std::memory_order_relaxed),
+		g_dpExtendedOverride.load(std::memory_order_relaxed));
+}
 
 /*
  * SPEC §4.4: 从 BufferHandle::reserve[] 提取 64 位 DRM Format Modifier。
@@ -118,6 +180,118 @@ int32_t ReadLeI32(const uint8_t *p)
 	return static_cast<int32_t>(ReadLeU32(p));
 }
 
+constexpr uint32_t kDmtaFlagCachedHeap = 1u << 0;
+constexpr uint32_t kDmtaFlagHasModTrailer = 1u << 1;
+constexpr uint32_t kDmtaModTrailerMagic = 0x444D544Du; /* 'DMTM' */
+constexpr uint32_t kDmtaModTrailerVersion = 1u;
+constexpr size_t kDmtaModTrailerSize = 64u;
+constexpr size_t kDmtaModTrailerOffset = 4096u - kDmtaModTrailerSize;
+constexpr uint64_t kOhosUseCpuWriteMask = (1ULL << 1) | (1ULL << 17); /* CPU_WRITE | CPU_HW_BOTH */
+
+bool dijun_bh_has_djmd_tag(const BufferHandle &bh)
+{
+	return bh.reserveInts >= 3u && bh.reserveFds <= 16u && bh.reserveInts <= 64u &&
+		static_cast<uint32_t>(bh.reserve[bh.reserveFds]) == DIJUN_BH_RESERVE_MOD_MAGIC;
+}
+
+uint32_t DmtaCrc32Ieee(const uint8_t *data, size_t len)
+{
+	uint32_t crc = 0xFFFFFFFFu;
+	for (size_t i = 0; i < len; i++) {
+		crc ^= static_cast<uint32_t>(data[i]);
+		for (unsigned b = 0; b < 8u; b++) {
+			const uint32_t mask = (crc & 1u) ? 0xEDB88320u : 0u;
+			crc = (crc >> 1u) ^ mask;
+		}
+	}
+	return ~crc;
+}
+
+int32_t NormalizeComposerPixelFormat(int32_t fmt);
+
+struct DmtaTailProbeResult {
+	bool hasDmta;
+	bool cachedHeap;
+	bool hasModTrailer;
+	bool modTrailerValid;
+	uint64_t modifier;
+	uint64_t probeSize;
+};
+
+bool ParseDmtaModifierTrailer(const uint8_t *pageBytes, int32_t width, int32_t height,
+	int32_t stride, int32_t normFormat, uint64_t probeSize, uint64_t &outMod)
+{
+	outMod = DRM_FORMAT_MOD_LINEAR;
+	if (pageBytes == nullptr || width <= 0 || height <= 0 || stride <= 0 || probeSize < 8192ULL)
+		return false;
+	uint8_t raw[kDmtaModTrailerSize] = {};
+	const uint8_t *src = pageBytes + kDmtaModTrailerOffset;
+	for (size_t i = 0; i < kDmtaModTrailerSize; i++)
+		raw[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+	const uint32_t magic = ReadLeU32(raw + 0u);
+	const uint32_t ver = ReadLeU32(raw + 4u);
+	const uint32_t storedCrc = ReadLeU32(raw + 60u);
+	if (magic != kDmtaModTrailerMagic || ver != kDmtaModTrailerVersion ||
+	    DmtaCrc32Ieee(raw, kDmtaModTrailerSize - 4u) != storedCrc)
+		return false;
+	const uint32_t modLo = ReadLeU32(raw + 8u);
+	const uint32_t modHi = ReadLeU32(raw + 12u);
+	const uint32_t tw = ReadLeU32(raw + 20u);
+	const uint32_t th = ReadLeU32(raw + 24u);
+	const uint32_t ts = ReadLeU32(raw + 28u);
+	const int32_t tf = ReadLeI32(raw + 32u);
+	const uint32_t tsz = ReadLeU32(raw + 36u);
+	if (tw != static_cast<uint32_t>(width) || th != static_cast<uint32_t>(height) ||
+	    ts != static_cast<uint32_t>(stride) || NormalizeComposerPixelFormat(tf) != normFormat ||
+	    static_cast<uint64_t>(tsz) != probeSize)
+		return false;
+	const uint64_t cand = static_cast<uint64_t>(modLo) | (static_cast<uint64_t>(modHi) << 32u);
+	if (cand == DRM_FORMAT_MOD_LINEAR)
+		return false;
+	outMod = cand;
+	return true;
+}
+
+void ProbeDmtaTailPage(int fd, int32_t width, int32_t height, int32_t stride,
+	int32_t normFormat, int32_t declaredSize, DmtaTailProbeResult &out)
+{
+	std::memset(&out, 0, sizeof(out));
+	if (fd < 0 || width <= 0 || height <= 0 || stride <= 0 || declaredSize < 0)
+		return;
+	struct stat st;
+	if (::fstat(fd, &st) != 0 || st.st_size < 8192)
+		return;
+	const uint64_t statBytes = static_cast<uint64_t>(st.st_size);
+	const uint64_t probeSize = (declaredSize > 0) ?
+		static_cast<uint64_t>(declaredSize) : statBytes;
+	if (probeSize < 8192ULL || (probeSize & 4095ULL) != 0ULL || probeSize > statBytes)
+		return;
+	void *mp = ::mmap(nullptr, 4096u, PROT_READ, MAP_SHARED, fd,
+		static_cast<off_t>(probeSize - 4096ULL));
+	if (mp == MAP_FAILED)
+		return;
+	const auto *u32 = static_cast<const uint32_t *>(mp);
+	const uint32_t magic = __atomic_load_n(&u32[0], __ATOMIC_ACQUIRE);
+	const uint32_t ver = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
+	if (magic == 0x444D5441u && ver == 4u) {
+		const uint32_t res0 = __atomic_load_n(&u32[6], __ATOMIC_ACQUIRE);
+		out.hasDmta = true;
+		out.cachedHeap = (res0 & kDmtaFlagCachedHeap) != 0u;
+		out.probeSize = probeSize;
+		if ((res0 & kDmtaFlagHasModTrailer) != 0u) {
+			out.hasModTrailer = true;
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			uint64_t mod = DRM_FORMAT_MOD_LINEAR;
+			if (ParseDmtaModifierTrailer(static_cast<const uint8_t *>(mp),
+				    width, height, stride, normFormat, probeSize, mod)) {
+				out.modTrailerValid = true;
+				out.modifier = mod;
+			}
+		}
+	}
+	(void)::munmap(mp, 4096u);
+}
+
 int32_t NormalizeComposerPixelFormat(int32_t fmt)
 {
 	switch (fmt) {
@@ -136,6 +310,28 @@ int32_t NormalizeComposerPixelFormat(int32_t fmt)
 	default:
 		return fmt;
 	}
+}
+
+void vlog(const char *format, ...);
+
+uint64_t ResolveComposerBufferModifier(const BufferHandle &buffer, int fd, int32_t normFmt,
+	const char *caller, uint32_t devId)
+{
+	if (dijun_bh_has_djmd_tag(buffer))
+		return dijun_bh_extract_drm_modifier(buffer);
+	if (fd >= 0) {
+		DmtaTailProbeResult pr;
+		ProbeDmtaTailPage(fd, buffer.width, buffer.height, buffer.stride,
+			normFmt, buffer.size, pr);
+		if (pr.hasDmta && pr.hasModTrailer) {
+			if (pr.modTrailerValid)
+				return pr.modifier;
+			vlog("%s dev=%u dmta-mod-corrupt %dx%d stride=%d fmt=%d",
+				caller, devId, buffer.width, buffer.height, buffer.stride, normFmt);
+			return DRM_FORMAT_MOD_INVALID;
+		}
+	}
+	return DRM_FORMAT_MOD_LINEAR;
 }
 
 bool IsComposerP010Format(int32_t fmt)
@@ -175,6 +371,7 @@ struct VdiLayer {
 	bool visible;
 	bool preMulti;
 	bool explicitColorMeta;
+	uint64_t bufferSeq;
 	uint32_t layerId;
 	int32_t dupFd;
 	int32_t acquireFence;
@@ -207,7 +404,35 @@ struct VdiLayer {
 	uint32_t hasDmtaTail;
 	uint8_t requiresCb1GpuReshape;
 	uint32_t dyn_hdrProfile;
+	uint8_t hasDynHdrRpuMeta;
+	struct dijun_dyn_hdr_rpu_meta dyn_hdrRpuMeta;
+	uint8_t hasVisibleRegion;
+	uint8_t visibleRegionCount; /* 0=empty/occluded, 1=single rect in visibleRegionRect, 2=multi-rect */
+	IRect visibleRegionRect;
+	uint8_t dmabufSyncSkip;
+	uint8_t dmabufCpuWrite;
 };
+
+static bool LayerVisibleRegionRestrictsDst(const VdiLayer &L,
+	int32_t dstX, int32_t dstY, int32_t dstW, int32_t dstH)
+{
+	if (L.hasVisibleRegion == 0u)
+		return false;
+	if (L.visibleRegionCount == 0u || L.visibleRegionCount > 1u)
+		return true;
+	const IRect &vr = L.visibleRegionRect;
+	if (vr.w <= 0 || vr.h <= 0 || dstW <= 0 || dstH <= 0)
+		return true;
+	const int64_t vx1 = vr.x;
+	const int64_t vy1 = vr.y;
+	const int64_t vx2 = vx1 + vr.w;
+	const int64_t vy2 = vy1 + vr.h;
+	const int64_t dx1 = dstX;
+	const int64_t dy1 = dstY;
+	const int64_t dx2 = dx1 + dstW;
+	const int64_t dy2 = dy1 + dstH;
+	return (vx1 > dx1 || vy1 > dy1 || vx2 < dx2 || vy2 < dy2);
+}
 
 /* MOD11-W2 SpatialDap Vision Profile 5 (IPT-PQ-C2) & Profile 7 FEL Color-Space Hard Guard:
  * Independently classifies raw NAL_UNSPEC62 RPU payload bytes so Profile 5 (IPT-PQ-C2)
@@ -388,6 +613,30 @@ struct DisplaySlot {
 	uint64_t clientModifier;
 	int32_t clientAcquireFence;
 	bool clientBufferSet;
+	bool clientHasStatId;
+	uint64_t clientStatDev;
+	uint64_t clientStatIno;
+	int64_t clientStatSize;
+	uint32_t clientBufferSize;
+	uint32_t clientHasDmtaTail;
+	uint8_t clientDmabufSyncSkip;
+	uint8_t clientDmabufCpuWrite;
+	uint64_t clientBufferSeq;
+	uint64_t lastCommittedClientSeq;
+	uint8_t lastCommitMode; /* 0=none, 1=client, 2=overlay, 3=mixed */
+	uint32_t lastMixedDeviceCount;
+	uint32_t preparedActiveCount;
+	uint32_t lastMixedActiveCount;
+	uint64_t preparedClientTailSig;
+	uint64_t lastMixedClientTailSig;
+	uint64_t staleMixedHoldCount;
+	uint64_t staleMixedHoldTotal;
+	uint32_t preparedResolvedCount;
+	uint32_t preparedResolvedIds[kMaxLayers];
+	int32_t preparedResolvedTypes[kMaxLayers];
+	uint32_t lastMixedResolvedCount;
+	uint32_t lastMixedResolvedIds[kMaxLayers];
+	int32_t lastMixedResolvedTypes[kMaxLayers];
 	/* COMP-BUG-01: Dedicated VirtualDisplay WB1 output slot strictly isolated from client */
 	struct dijun_vdi_client_buffer wbOutput;
 	uint64_t wbOutputModifier;
@@ -395,6 +644,8 @@ struct DisplaySlot {
 	bool wbOutputBufferSet;
 	bool preparedOverlay;
 	bool preparedMixed;
+	bool lastPrepareHadZeroLayers;
+	uint64_t transientEmptyHoldCount;
 	uint32_t mixedDeviceCount;
 	int32_t mixedClientRchId;
 	uint32_t layerCount;
@@ -405,6 +656,8 @@ struct DisplaySlot {
 	std::vector<int32_t> pendingReleaseFences;
 	struct dijun_vdi_hdr_meta_input hdrInput;
 	bool hdrDirty;
+	uint32_t dpMirrorOkCount;
+	uint32_t dpMirrorErrCount;
 
 	void InitDefaults(bool isExternal)
 	{
@@ -416,6 +669,8 @@ struct DisplaySlot {
 		kms.fd = -1;
 		kms.shared_fd = isExternal ? 1 : 0;
 		kms.is_external = isExternal ? 1 : 0;
+		kms.entry_managed_layers = isExternal ? 0u : 1u;
+		kms.active_client_fd = -1;
 		kms.video_plane_idx = -1;
 		kms.last_client_rch_id = -1;
 		kms.handoff_extra_frames = isExternal ? 0 : 1;
@@ -425,17 +680,45 @@ struct DisplaySlot {
 		clientModifier = 0ULL;
 		clientAcquireFence = -1;
 		clientBufferSet = false;
+		clientHasStatId = false;
+		clientStatDev = 0ULL;
+		clientStatIno = 0ULL;
+		clientStatSize = 0;
+		clientBufferSize = 0u;
+		clientHasDmtaTail = 0u;
+		clientDmabufSyncSkip = 0u;
+		clientDmabufCpuWrite = 0u;
+		clientBufferSeq = 0ULL;
+		lastCommittedClientSeq = 0ULL;
+		lastCommitMode = 0u;
+		lastMixedDeviceCount = 0u;
+		preparedActiveCount = 0u;
+		lastMixedActiveCount = 0u;
+		preparedClientTailSig = 0ULL;
+		lastMixedClientTailSig = 0ULL;
+		staleMixedHoldCount = 0ULL;
+		staleMixedHoldTotal = 0ULL;
+		preparedResolvedCount = 0u;
+		lastMixedResolvedCount = 0u;
+		std::memset(preparedResolvedIds, 0, sizeof(preparedResolvedIds));
+		std::memset(preparedResolvedTypes, 0, sizeof(preparedResolvedTypes));
+		std::memset(lastMixedResolvedIds, 0, sizeof(lastMixedResolvedIds));
+		std::memset(lastMixedResolvedTypes, 0, sizeof(lastMixedResolvedTypes));
 		wbOutput = {-1, 0, 0, 0, 0};
 		wbOutputModifier = 0ULL;
 		wbOutputAcquireFence = -1;
 		wbOutputBufferSet = false;
 		preparedOverlay = false;
 		preparedMixed = false;
+		lastPrepareHadZeroLayers = false;
+		transientEmptyHoldCount = 0ULL;
 		mixedDeviceCount = 0u;
 		mixedClientRchId = -1;
 		layerCount = 0;
 		std::memset(&hdrInput, 0, sizeof(hdrInput));
 		hdrDirty = false;
+		dpMirrorOkCount = 0u;
+		dpMirrorErrCount = 0u;
 		for (uint32_t i = 0; i < kMaxLayers; i++) {
 			std::memset(&layers[i], 0, sizeof(layers[i]));
 			layers[i].dupFd = -1;
@@ -531,6 +814,15 @@ struct VdiState {
 	uint32_t asyncModeHead;
 	uint32_t asyncModeCount;
 	uint32_t asyncModeCbInFlight;
+	EdgeDiagEntry edgeDiag[kEdgeDiagMaxEntries];
+	uint32_t edgeDiagCount;
+	std::atomic<bool> fpAnimActiveFlag{false};
+	std::atomic<uint64_t> fpAnimStepStartMs{0ull};
+	std::atomic<uint32_t> powerUrgentWaiters{0u};
+	std::atomic<uint32_t> aodIpcCoalescedPairs{0u};
+	std::atomic<uint32_t> urgentWakeYields{0u};
+	std::atomic<uint32_t> asyncModeQueueFullRejects{0u};
+	std::mutex aodIpcDrainLock;
 
 	std::mutex lock;
 
@@ -551,12 +843,14 @@ struct VdiState {
 		  ltpoPendingResultValid(false), ltpoPendingSnapGen(0),
 		  ltpoStopEventFd(-1), ltpoWakeEventFd(-1),
 		  ltpoTimerFd(-1), aodIpcFd(-1), touchInputFd(-1),
-		  asyncModeHead(0u), asyncModeCount(0u), asyncModeCbInFlight(0u)
+		  asyncModeHead(0u), asyncModeCount(0u), asyncModeCbInFlight(0u),
+		  edgeDiagCount(0u)
 	{
 		std::memset(aodIpcBoundPath, 0, sizeof(aodIpcBoundPath));
 		std::memset(&ltpoPendingJob, 0, sizeof(ltpoPendingJob));
 		std::memset(&ltpoThread, 0, sizeof(ltpoThread));
 		std::memset(asyncModeQ, 0, sizeof(asyncModeQ));
+		std::memset(edgeDiag, 0, sizeof(edgeDiag));
 		displays[0].InitDefaults(false);
 		displays[1].InitDefaults(true);
 		virtWbSlot.InitDefaults(true);
@@ -731,6 +1025,31 @@ void vlog(const char *format, ...)
 	dijun_sys_log(message);
 }
 
+void MirrorHiLog(int slot, int level, uint32_t minIntervalMs, const char *format, ...)
+{
+	char message[384];
+	va_list args;
+
+	va_start(args, format);
+	(void)vsnprintf(message, sizeof(message), format, args);
+	va_end(args);
+	dijun_sys_hilog_mirror(slot, level, minIntervalMs, message);
+}
+
+const char *CommitModeName(uint8_t mode)
+{
+	switch (mode) {
+	case 1u:
+		return "client";
+	case 2u:
+		return "overlay";
+	case 3u:
+		return "mixed";
+	default:
+		return "none";
+	}
+}
+
 /* r124：统一的失败行。所有失败返回都带 stage= 与 errno=，便于判"进来后停在哪"。 */
 void fail_line(const char *entry, const char *stage, int err, int32_t rc)
 {
@@ -775,8 +1094,18 @@ void ClearPendingReleaseFences(DisplaySlot &disp)
 	disp.pendingReleaseFences.clear();
 }
 
+void RefreshSlotStreamStateLocked(DisplaySlot &disp)
+{
+	const uint8_t active = (!disp.isVirtualWb &&
+		(disp.layerCount > 0u || disp.clientBufferSet)) ? 1u : 0u;
+	disp.kms.active_stream_has_layers = active;
+	if (active == 0u)
+		disp.kms.frame_prepare_in_flight = 0u;
+}
+
 void ClearSlotBuffersAndFences(DisplaySlot &disp)
 {
+	dijun_vdi_invalidate_borrowed_fd(&disp.kms, disp.client.fd);
 	CloseFdSafe(disp.client.fd);
 	if (disp.clientAcquireFence >= 0) {
 		dijun_vdi_close_owned_fence(disp.clientAcquireFence);
@@ -788,6 +1117,18 @@ void ClearSlotBuffersAndFences(DisplaySlot &disp)
 	disp.client.format = 0;
 	disp.clientModifier = 0ULL;
 	disp.clientBufferSet = false;
+	disp.clientBufferSeq = 0ULL;
+	disp.lastCommittedClientSeq = 0ULL;
+	disp.lastCommitMode = 0u;
+	disp.lastMixedDeviceCount = 0u;
+	disp.preparedActiveCount = 0u;
+	disp.lastMixedActiveCount = 0u;
+	disp.preparedClientTailSig = 0ULL;
+	disp.lastMixedClientTailSig = 0ULL;
+	disp.staleMixedHoldCount = 0ULL;
+	disp.staleMixedHoldTotal = 0ULL;
+	disp.preparedResolvedCount = 0u;
+	disp.lastMixedResolvedCount = 0u;
 	CloseFdSafe(disp.wbOutput.fd);
 	if (disp.wbOutputAcquireFence >= 0) {
 		dijun_vdi_close_owned_fence(disp.wbOutputAcquireFence);
@@ -800,8 +1141,10 @@ void ClearSlotBuffersAndFences(DisplaySlot &disp)
 	disp.wbOutputModifier = 0ULL;
 	disp.wbOutputBufferSet = false;
 	for (uint32_t i = 0; i < kMaxLayers; i++) {
-		if (disp.layers[i].active)
+		if (disp.layers[i].active) {
+			dijun_vdi_invalidate_borrowed_fd(&disp.kms, disp.layers[i].dupFd);
 			ClearLayerSlot(disp.layers[i]);
+		}
 	}
 	disp.layerCount = 0;
 	disp.preparedOverlay = false;
@@ -811,6 +1154,7 @@ void ClearSlotBuffersAndFences(DisplaySlot &disp)
 	disp.compChangeLayers.clear();
 	disp.compChangeTypes.clear();
 	ClearPendingReleaseFences(disp);
+	RefreshSlotStreamStateLocked(disp);
 }
 
 void ClearAllBuffersAndFences(VdiState &state)
@@ -930,6 +1274,78 @@ uint32_t BlendToDrm(BlendType type, bool preMulti)
 	}
 }
 
+bool FormatHasPixelAlpha(int32_t ohosFormat)
+{
+	const uint32_t drmFmt = dijun_vdi_pixel_format_to_drm(ohosFormat, nullptr);
+	return drmFmt == DRM_FORMAT_ABGR8888 ||
+	       drmFmt == DRM_FORMAT_ARGB8888 ||
+	       drmFmt == DRM_FORMAT_ABGR2101010 ||
+	       drmFmt == DRM_FORMAT_ARGB2101010;
+}
+
+/* Work around XRING O1 dpu_hw_mixer_ops.c:259 choosing DPU_BLEND_CFG10
+ * instead of DPU_BLEND_CFG0 when !has_pixel_alpha && PREMULTI && alpha < 255. */
+uint32_t ResolveLayerDrmBlend(BlendType type, bool preMulti, int32_t ohosFormat, uint32_t alpha)
+{
+	const uint32_t mode = BlendToDrm(type, preMulti);
+	if (mode == DRM_MODE_BLEND_PREMULTI && alpha < 65535u && !FormatHasPixelAlpha(ohosFormat))
+		return DRM_MODE_BLEND_COVERAGE;
+	return mode;
+}
+
+uint64_t ComputeClientTailSig(VdiLayer *const *activeList, uint32_t pLen, uint32_t activeCount)
+{
+	uint64_t h = 14695981039346656037ULL;
+	auto mix = [&](uint64_t v) {
+		h ^= v;
+		h *= 1099511628211ULL;
+	};
+	mix(pLen);
+	mix(activeCount);
+	for (uint32_t k = pLen; k < activeCount; k++) {
+		const VdiLayer *L = activeList[k];
+		const IRect effSrc = ResolveEffectiveLayerSrcRect(*L);
+		mix(L->layerId);
+		mix(L->bufferSet ? 1ULL : 0ULL);
+		mix(L->bufferSeq);
+		mix(static_cast<uint32_t>(L->dupFd));
+		mix(static_cast<uint32_t>(L->format));
+		mix(static_cast<uint32_t>(L->width));
+		mix(static_cast<uint32_t>(L->height));
+		mix(static_cast<uint32_t>(L->stride));
+		mix(L->alpha);
+		mix(L->zorder);
+		mix(L->preMulti ? 1ULL : 0ULL);
+		mix(static_cast<uint32_t>(L->blendType));
+		mix(static_cast<uint32_t>(L->requestedCompType));
+		mix(static_cast<uint32_t>(L->resolvedCompType));
+		mix(static_cast<uint32_t>(L->srcRect.x));
+		mix(static_cast<uint32_t>(L->srcRect.y));
+		mix(static_cast<uint32_t>(L->srcRect.w));
+		mix(static_cast<uint32_t>(L->srcRect.h));
+		mix(static_cast<uint32_t>(effSrc.x));
+		mix(static_cast<uint32_t>(effSrc.y));
+		mix(static_cast<uint32_t>(effSrc.w));
+		mix(static_cast<uint32_t>(effSrc.h));
+		mix(static_cast<uint32_t>(L->dstRect.x));
+		mix(static_cast<uint32_t>(L->dstRect.y));
+		mix(static_cast<uint32_t>(L->dstRect.w));
+		mix(static_cast<uint32_t>(L->dstRect.h));
+		mix(static_cast<uint32_t>(L->transform));
+		mix(LayerColorToArgb8888(L->solidColor));
+		mix(static_cast<uint32_t>(L->colorSpace));
+		mix(L->visible ? 1ULL : 0ULL);
+		mix(L->hasVisibleRegion);
+		mix(L->visibleRegionCount);
+		mix(static_cast<uint32_t>(L->visibleRegionRect.x));
+		mix(static_cast<uint32_t>(L->visibleRegionRect.y));
+		mix(static_cast<uint32_t>(L->visibleRegionRect.w));
+		mix(static_cast<uint32_t>(L->visibleRegionRect.h));
+		mix(L->modifier);
+	}
+	return h;
+}
+
 /* r124：60 s 热插拔调用探针（只报告调用状态，不做任何 DRM 操作）。 */
 std::atomic<int> g_hotplug_calls(0);
 std::atomic<int> g_unloading(0);
@@ -990,6 +1406,11 @@ int StartWorker(pthread_t &thread, bool &joinable, void *(*entry)(void *))
 	return result;
 }
 
+void StopBacklightWorker(void);
+void EnsureBacklightWorkerLocked(VdiState &state);
+void SyncBacklightAsyncPolicyLocked(VdiState &state);
+void AcquireBacklightSyncBarrierLocked(VdiState &state);
+void ReleaseBacklightSyncBarrierLocked(VdiState &state);
 void StopVsyncWorker(void);
 void StopDpHpdWorker(void);
 void StopLtpoPhaseBWorker(void);
@@ -999,6 +1420,7 @@ void DrainLtpoInFlightLocked(VdiState &state, bool bumpGen);
 
 bool StopAndJoinWorkers(void)
 {
+	StopBacklightWorker();
 	StopLtpoPhaseBWorker();
 	StopVsyncWorker();
 	StopDpHpdWorker();
@@ -1078,7 +1500,8 @@ void OnKmsVblankGate(void *user, int inModeset, int poweredOnAfter)
 static inline uint64_t SafeVblankPeriodNs(const struct dijun_vdi &kms)
 {
 	uint64_t p = dijun_vdi_get_vblank_period_ns(&kms);
-	return p >= 1000000ULL ? p : 16666667ULL;
+	const uint64_t fallback = kms.is_external ? 16666667ULL : 8333333ULL;
+	return p >= 1000000ULL ? p : fallback;
 }
 
 static uint64_t ClampMonotonicTsNs(uint32_t d, uint64_t rawTs)
@@ -1139,6 +1562,16 @@ void SyncVsyncKmsSnapshotLocked(VdiState &state)
 	SignalEventFd(ctrlFd);
 }
 
+void NotifyModesetAppliedLocked(VdiState &state, uint32_t devId)
+{
+	if (devId < kMaxDisplays) {
+		std::lock_guard<std::mutex> vguard(state.vsyncLock);
+		state.vsyncModesetGen[devId]++;
+	}
+	SyncVsyncKmsSnapshotLocked(state);
+	SignalVsyncCtrl(state);
+}
+
 /* F1：新 RS 重连时复位前任遗留的 VSync 状态与回调指针，遵守 state.lock -> vsyncLock 锁序。 */
 int ResetVsyncForReconnectLocked(VdiState &state, PendingVBlankRelease outReleases[kMaxDisplays])
 {
@@ -1156,6 +1589,8 @@ int ResetVsyncForReconnectLocked(VdiState &state, PendingVBlankRelease outReleas
 		for (uint32_t d = 0; d < kMaxDisplays; d++) {
 			const DisplaySlot &slot = state.displays[d];
 			state.vsyncEnabled[d] = false;
+			__atomic_store_n(&state.displays[d].kms.hgm_owns_vsync, 0u,
+				__ATOMIC_RELEASE);
 			if (outReleases != nullptr) {
 				outReleases[d].refBase = state.vblankRefBase[d];
 				outReleases[d].data = state.vblankData[d];
@@ -1502,7 +1937,8 @@ void *VsyncLoop(void *)
 				std::lock_guard<std::mutex> vguard(state.vsyncLock);
 				if (!state.vsyncStopRequested && g_unloading.load() == 0) {
 					for (uint32_t d = 0; d < kMaxDisplays; d++) {
-						if (count > 0 && state.vsyncEnabled[d] && state.vblank[d] != nullptr) {
+						if (count > 0 && state.vsyncEnabled[d] && state.vblank[d] != nullptr &&
+							state.vsyncPoweredOn[d] && !state.vsyncPoweringDown[d]) {
 							cb[d] = state.vblank[d];
 							cbData[d] = state.vblankData[d];
 							deliver[d] = true;
@@ -1746,6 +2182,339 @@ bool UeventContainsHotplugToken(const char *buf, long len)
 	return sawHotplug;
 }
 
+static int32_t PickDpMirrorLayerIndex(const struct dijun_vdi_layer_commit *commits,
+	uint32_t hwOnlyCount, uint32_t hwLayerCount, bool usedClientPlane)
+{
+	if (usedClientPlane && hwOnlyCount < hwLayerCount &&
+	    commits[hwOnlyCount].prebuilt_fb_id == 0u && commits[hwOnlyCount].fd >= 0) {
+		return static_cast<int32_t>(hwOnlyCount);
+	}
+	int32_t bestIdx = -1;
+	int64_t bestArea = -1;
+	uint32_t bestZpos = 0u;
+	for (uint32_t i = 0; i < hwOnlyCount; i++) {
+		if (commits[i].prebuilt_fb_id != 0u || commits[i].fd < 0)
+			continue;
+		const int32_t dw = commits[i].dst_w > 0 ? commits[i].dst_w : commits[i].width;
+		const int32_t dh = commits[i].dst_h > 0 ? commits[i].dst_h : commits[i].height;
+		const int64_t area = static_cast<int64_t>(dw) * static_cast<int64_t>(dh);
+		if (bestIdx < 0 || area > bestArea ||
+		    (area == bestArea && commits[i].zpos >= bestZpos)) {
+			bestIdx = static_cast<int32_t>(i);
+			bestArea = area;
+			bestZpos = commits[i].zpos;
+		}
+	}
+	return bestIdx;
+}
+
+static bool CenterCropMirrorSrcForMaxDownscale(int32_t &srcX, int32_t &srcY,
+	int32_t &srcW, int32_t &srcH, int rot90, int32_t dpW, int32_t dpH)
+{
+	int32_t effInW = rot90 ? srcH : srcW;
+	int32_t effInH = rot90 ? srcW : srcH;
+	int32_t maxInW = (dpW & ~1) * 4;
+	int32_t maxInH = (dpH & ~1) * 4;
+	if (maxInW > 4096)
+		maxInW = 4096;
+	if (maxInH > 4096)
+		maxInH = 4096;
+	if (maxInW < 16 || maxInH < 16)
+		return false;
+
+	bool cropped = false;
+	if (effInW > maxInW) {
+		const int32_t cw = maxInW & ~1;
+		if (rot90) {
+			srcY += ((srcH - cw) / 2) & ~1;
+			srcH = cw;
+		} else {
+			srcX += ((srcW - cw) / 2) & ~1;
+			srcW = cw;
+		}
+		cropped = true;
+	}
+	if (effInH > maxInH) {
+		const int32_t ch = maxInH & ~1;
+		if (rot90) {
+			srcX += ((srcW - ch) / 2) & ~1;
+			srcW = ch;
+		} else {
+			srcY += ((srcH - ch) / 2) & ~1;
+			srcH = ch;
+		}
+		cropped = true;
+	}
+	return cropped && srcW >= 16 && srcH >= 16;
+}
+
+/* DP-1 镜像统一提交：走 dijun_vdi_commit_layers_fences 补齐 PrePQ 2D 缩放/Y2R/TM blob、
+ * 显式 alpha=0xffff / blend_mode=PIXEL_NONE、等比居中 Letterbox 与 dup(acquire_fence) 零泄漏。
+ * 调用方将 dupAcquireFence 所有权移交本函数，本函数在所有退出路径均无条件关闭它。 */
+static void CommitDpMirrorLocked(VdiState &state, const DisplaySlot &primary,
+	const struct dijun_vdi_layer_commit &srcLayer, int32_t dupAcquireFence)
+{
+	struct ScopedOwnedFence {
+		int32_t fd;
+		~ScopedOwnedFence()
+		{
+			if (fd >= 0) {
+				dijun_vdi_close_owned_fence(fd);
+				fd = -1;
+			}
+		}
+	};
+	ScopedOwnedFence acquireGuard{dupAcquireFence};
+
+	DisplaySlot &dpMirror = state.displays[1];
+	const int dpMode = CurrentDpMirrorMode();
+	if (dpMode == DIJUN_DP_MIRROR_RS_HOTPLUG)
+		return;
+	if (!dpMirror.hwConnected || dpMirror.connected || dpMirror.explicitPowerOff ||
+	    primary.kms.pre_on_active || primary.kms.aod_active)
+		return;
+	if (srcLayer.fd < 0 || srcLayer.prebuilt_fb_id != 0u ||
+	    srcLayer.width <= 0 || srcLayer.height <= 0 || srcLayer.stride <= 0)
+		return;
+
+	const uint16_t mirrorBusy = static_cast<uint16_t>(
+		primary.kms.active_rch_mask | state.wbEngine.active_rch_mask);
+	if (dpMirror.kms.powered_on == 0) {
+		if (dpMirror.kms.has_cmdlist_rch_pool) {
+			uint16_t fv = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
+			uint16_t fg = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
+			const int32_t w = dpMirror.kms.fb_width > 0 ?
+				static_cast<int32_t>(dpMirror.kms.fb_width) : 1920;
+			const int32_t h = dpMirror.kms.fb_height > 0 ?
+				static_cast<int32_t>(dpMirror.kms.fb_height) : 1080;
+			dpMirror.kms.last_client_rch_id = dijun_dpu_pick_rch_from_pool(
+				0, 0, 0, w, h, w, h, &fv, &fg);
+		}
+		dpMirror.kms.vblank_gate_cb = OnKmsVblankGate;
+		dpMirror.kms.vblank_gate_user =
+			reinterpret_cast<void *>(static_cast<uintptr_t>(1u));
+		const int ponRc = dijun_vdi_power_on(&dpMirror.kms);
+		if (ponRc != 0 || dpMirror.kms.powered_on == 0) {
+			dpMirror.dpMirrorErrCount++;
+			if (dpMirror.dpMirrorErrCount <= DIJUN_VDI_FRAME_LOG_BURST ||
+			    (dpMirror.dpMirrorErrCount % DIJUN_VDI_FRAME_LOG_PERIOD) == 0u) {
+				vlog("dp-mirror power-on failed mode=%s rc=%d err=%d count=%u",
+					dijun_vdi_dp_mirror_mode_name(dpMode),
+					ponRc, dpMirror.kms.fail_errno, dpMirror.dpMirrorErrCount);
+			}
+			return;
+		}
+	}
+
+	const int32_t dpW = static_cast<int32_t>(dpMirror.kms.fb_width);
+	const int32_t dpH = static_cast<int32_t>(dpMirror.kms.fb_height);
+	if (dpW < 4 || dpH < 4 || dpMirror.kms.hw_plane_count == 0u)
+		return;
+
+	int isYuv = 0;
+	const uint32_t drmFmt = dijun_vdi_pixel_format_to_drm(srcLayer.format, &isYuv);
+	if (drmFmt == 0u)
+		return;
+	if (srcLayer.modifier != 0ULL && !dijun_dpu_is_mod_supported_618(drmFmt, srcLayer.modifier)) {
+		dpMirror.dpMirrorErrCount++;
+		if (dpMirror.dpMirrorErrCount <= DIJUN_VDI_FRAME_LOG_BURST ||
+		    (dpMirror.dpMirrorErrCount % DIJUN_VDI_FRAME_LOG_PERIOD) == 0u) {
+			vlog("dp-mirror reject unsupported modifier=0x%llx fmt=%d drm=0x%x count=%u",
+				static_cast<unsigned long long>(srcLayer.modifier),
+				srcLayer.format, drmFmt, dpMirror.dpMirrorErrCount);
+		}
+		return;
+	}
+	const uint64_t effMod = srcLayer.modifier;
+	const bool isAfbc = ((effMod >> 52) ==
+		((DRM_FORMAT_MOD_VENDOR_ARM << 4) | DRM_FORMAT_MOD_ARM_TYPE_AFBC));
+
+	int32_t srcX = srcLayer.src_x >= 0 ? srcLayer.src_x : 0;
+	int32_t srcY = srcLayer.src_y >= 0 ? srcLayer.src_y : 0;
+	int32_t srcW = srcLayer.src_w > 0 ? srcLayer.src_w : srcLayer.width;
+	int32_t srcH = srcLayer.src_h > 0 ? srcLayer.src_h : srcLayer.height;
+	if (srcX >= srcLayer.width || srcY >= srcLayer.height)
+		return;
+	if (srcX + srcW > srcLayer.width)
+		srcW = srcLayer.width - srcX;
+	if (srcY + srcH > srcLayer.height)
+		srcH = srcLayer.height - srcY;
+	if (isAfbc || isYuv != 0) {
+		if ((srcX & 1) != 0 && srcW > 2) {
+			srcX += 1;
+			srcW -= 1;
+		}
+		if ((srcY & 1) != 0 && srcH > 2) {
+			srcY += 1;
+			srcH -= 1;
+		}
+		srcW &= ~1;
+		srcH &= ~1;
+	}
+	if (srcW <= 0 || srcH <= 0)
+		return;
+
+	uint32_t drmRot = srcLayer.rotation != 0u ? srcLayer.rotation : DRM_MODE_ROTATE_0;
+	bool forceNoScale = (dpMode == DIJUN_DP_MIRROR_VDI_NOSCALE_1TO1);
+	if (dpMode == DIJUN_DP_MIRROR_VDI_SCALER_LINEAR && isAfbc) {
+		dpMirror.kms.dp_mirror_afbc_scaler_skips++;
+		forceNoScale = true;
+	}
+
+	auto resolveGeomAndRch = [&](uint32_t tryRot,
+		int32_t &outSrcX, int32_t &outSrcY, int32_t &outSrcW, int32_t &outSrcH,
+		int32_t &outDstX, int32_t &outDstY, int32_t &outDstW, int32_t &outDstH,
+		int32_t &outRch) -> bool {
+		if (forceNoScale) {
+			if (tryRot != DRM_MODE_ROTATE_0)
+				return false;
+			int32_t copyW = (srcW < dpW ? srcW : dpW) & ~1;
+			int32_t copyH = (srcH < dpH ? srcH : dpH) & ~1;
+			if (copyW < 4 || copyH < 4)
+				return false;
+			outSrcX = (srcX + (srcW - copyW) / 2) & ~1;
+			outSrcY = (srcY + (srcH - copyH) / 2) & ~1;
+			outSrcW = copyW;
+			outSrcH = copyH;
+			outDstX = ((dpW - copyW) / 2) & ~1;
+			outDstY = ((dpH - copyH) / 2) & ~1;
+			outDstW = copyW;
+			outDstH = copyH;
+			const bool needVid = (isYuv != 0) ||
+				srcLayer.is_hdr_layer != 0 || srcLayer.hdr_headroom > 1.01f;
+			uint16_t freeVid = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
+			uint16_t freeGfx = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
+			outRch = dijun_dpu_pick_rch_from_pool(needVid ? 1 : 0, isYuv, 0,
+				outSrcW, outSrcH, outDstW, outDstH, &freeVid, &freeGfx);
+			return outRch >= 0;
+		}
+		outSrcX = srcX;
+		outSrcY = srcY;
+		outSrcW = srcW;
+		outSrcH = srcH;
+		const int rot90 = ((tryRot & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0u) ? 1 : 0;
+		if (rot90 && effMod == 0ULL)
+			return false;
+		int32_t effInW = rot90 ? outSrcH : outSrcW;
+		int32_t effInH = rot90 ? outSrcW : outSrcH;
+		int lbRc = dijun_vdi_compute_mirror_letterbox(effInW, effInH, dpW, dpH,
+			&outDstX, &outDstY, &outDstW, &outDstH);
+		if (lbRc == -ERANGE &&
+		    CenterCropMirrorSrcForMaxDownscale(outSrcX, outSrcY, outSrcW, outSrcH,
+			rot90, dpW, dpH)) {
+			effInW = rot90 ? outSrcH : outSrcW;
+			effInH = rot90 ? outSrcW : outSrcH;
+			lbRc = dijun_vdi_compute_mirror_letterbox(effInW, effInH, dpW, dpH,
+				&outDstX, &outDstY, &outDstW, &outDstH);
+		}
+		if (lbRc != 0)
+			return false;
+		const bool needScale = (effInW != outDstW || effInH != outDstH);
+		const bool needVid = needScale || isYuv != 0 || rot90 != 0 ||
+			srcLayer.is_hdr_layer != 0 || srcLayer.hdr_headroom > 1.01f;
+		uint16_t freeVid = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
+		uint16_t freeGfx = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
+		outRch = dijun_dpu_pick_rch_from_pool(needVid ? 1 : 0, isYuv, rot90,
+			effInW, effInH, outDstW, outDstH, &freeVid, &freeGfx);
+		if (outRch < 0)
+			return false;
+		if (tryRot != DRM_MODE_ROTATE_0 &&
+		    !dijun_vdi_rch_transform_supported(&dpMirror.kms, 0, outRch, tryRot, effMod,
+			isYuv, outSrcW, outSrcH, outDstW, outDstH)) {
+			return false;
+		}
+		return true;
+	};
+
+	if (forceNoScale)
+		drmRot = DRM_MODE_ROTATE_0;
+	int32_t mSrcX = 0, mSrcY = 0, mSrcW = 0, mSrcH = 0;
+	int32_t mDstX = 0, mDstY = 0, mDstW = 0, mDstH = 0;
+	int32_t mRch = -1;
+	bool ok = resolveGeomAndRch(drmRot, mSrcX, mSrcY, mSrcW, mSrcH,
+		mDstX, mDstY, mDstW, mDstH, mRch);
+	if (!ok && drmRot != DRM_MODE_ROTATE_0) {
+		drmRot = DRM_MODE_ROTATE_0;
+		ok = resolveGeomAndRch(drmRot, mSrcX, mSrcY, mSrcW, mSrcH,
+			mDstX, mDstY, mDstW, mDstH, mRch);
+	}
+	if (!ok) {
+		dpMirror.dpMirrorErrCount++;
+		if (dpMirror.dpMirrorErrCount <= DIJUN_VDI_FRAME_LOG_BURST ||
+		    (dpMirror.dpMirrorErrCount % DIJUN_VDI_FRAME_LOG_PERIOD) == 0u) {
+			vlog("dp-mirror skip no-rch/geom mode=%s src=%dx%d dp=%dx%d busy=0x%x err_count=%u",
+				dijun_vdi_dp_mirror_mode_name(dpMode),
+				srcW, srcH, dpW, dpH, static_cast<unsigned>(mirrorBusy),
+				dpMirror.dpMirrorErrCount);
+		}
+		return;
+	}
+
+	struct dijun_vdi_layer_commit mirrorLayer;
+	std::memset(&mirrorLayer, 0, sizeof(mirrorLayer));
+	mirrorLayer.plane_index = 0u;
+	mirrorLayer.layer_id = srcLayer.layer_id;
+	mirrorLayer.fd = srcLayer.fd;
+	mirrorLayer.acquire_fence_fd = acquireGuard.fd;
+	mirrorLayer.prebuilt_fb_id = 0u;
+	mirrorLayer.width = srcLayer.width;
+	mirrorLayer.height = srcLayer.height;
+	mirrorLayer.stride = srcLayer.stride;
+	mirrorLayer.format = srcLayer.format;
+	mirrorLayer.modifier = effMod;
+	mirrorLayer.slice_h = srcLayer.slice_h;
+	mirrorLayer.buffer_size = srcLayer.buffer_size;
+	mirrorLayer.has_dmta_tail = srcLayer.has_dmta_tail;
+	mirrorLayer.dmabuf_sync_skip = srcLayer.dmabuf_sync_skip;
+	mirrorLayer.dmabuf_cpu_write = srcLayer.dmabuf_cpu_write;
+	mirrorLayer.src_x = mSrcX;
+	mirrorLayer.src_y = mSrcY;
+	mirrorLayer.src_w = mSrcW;
+	mirrorLayer.src_h = mSrcH;
+	mirrorLayer.dst_x = mDstX;
+	mirrorLayer.dst_y = mDstY;
+	mirrorLayer.dst_w = mDstW;
+	mirrorLayer.dst_h = mDstH;
+	mirrorLayer.zpos = 0u;
+	mirrorLayer.alpha = 65535u;
+	mirrorLayer.blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
+	mirrorLayer.rotation = drmRot;
+	mirrorLayer.assigned_rch_id = mRch;
+	mirrorLayer.color_space = srcLayer.color_space;
+	mirrorLayer.is_hdr_layer = srcLayer.is_hdr_layer;
+	mirrorLayer.hdr_headroom = srcLayer.hdr_headroom;
+
+	int32_t mFence = -1;
+	const int mrc = dijun_vdi_commit_layers_fences(&dpMirror.kms, &mirrorLayer, 1u,
+		&mFence, nullptr);
+	dijun_vdi_close_owned_fence(mFence);
+	const int rot90Used = ((drmRot & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0u) ? 1 : 0;
+	const int scalerUsed = ((rot90Used ? mSrcH : mSrcW) != mDstW ||
+		(rot90Used ? mSrcW : mSrcH) != mDstH) ? 1 : 0;
+	if (mrc != 0) {
+		dpMirror.dpMirrorErrCount++;
+		dijun_vdi_dp_log_diag_snapshot(&dpMirror.kms, dpMode, mRch,
+			mSrcX, mSrcY, mSrcW, mSrcH, mDstX, mDstY, mDstW, mDstH,
+			effMod, scalerUsed, mrc, dpMirror.dpMirrorOkCount,
+			dpMirror.dpMirrorErrCount, dpMirror.dpMirrorErrCount <= DIJUN_VDI_FRAME_LOG_BURST ? 1 : 0);
+		return;
+	}
+	dpMirror.dpMirrorOkCount++;
+	dijun_vdi_dp_log_diag_snapshot(&dpMirror.kms, dpMode, mRch,
+		mSrcX, mSrcY, mSrcW, mSrcH, mDstX, mDstY, mDstW, mDstH,
+		effMod, scalerUsed, 0, dpMirror.dpMirrorOkCount,
+		dpMirror.dpMirrorErrCount, 0);
+	if (dpMirror.dpMirrorOkCount <= DIJUN_VDI_FRAME_LOG_BURST ||
+	    (dpMirror.dpMirrorOkCount % DIJUN_VDI_FRAME_LOG_PERIOD) == 0u) {
+		vlog("dp-mirror commit ok mode=%s seq=%u src=%dx%d@(%d,%d) dst=%dx%d@(%d,%d) "
+		     "dp=%dx%d rch=%d fmt=%d mod=0x%llx rot=0x%x fence=%d",
+			dijun_vdi_dp_mirror_mode_name(dpMode),
+			dpMirror.dpMirrorOkCount, mSrcW, mSrcH, mSrcX, mSrcY,
+			mDstW, mDstH, mDstX, mDstY, dpW, dpH, mRch, srcLayer.format,
+			static_cast<unsigned long long>(effMod), drmRot, acquireGuard.fd);
+	}
+}
+
 void SyncExternalDpLocked(VdiState &state, bool *outChanged, bool *outConnected,
 			  PendingVBlankRelease *outRelease = nullptr)
 {
@@ -1754,8 +2523,8 @@ void SyncExternalDpLocked(VdiState &state, bool *outChanged, bool *outConnected,
 	int extConnected = 0;
 	uint32_t extModes = 0;
 	DisplaySlot &dpSlot = state.displays[1];
-	const int wantExtended = dijun_vdi_read_dp_extended_mode(
-		g_dpExtendedOverride.load(std::memory_order_relaxed));
+	const int dpMode = CurrentDpMirrorMode();
+	const int wantExtended = (dpMode == DIJUN_DP_MIRROR_RS_HOTPLUG) ? 1 : 0;
 
 	if (outChanged != nullptr)
 		*outChanged = false;
@@ -1778,12 +2547,26 @@ void SyncExternalDpLocked(VdiState &state, bool *outChanged, bool *outConnected,
 				dpSlot.hwConnected = true;
 				dpSlot.explicitPowerOff = false;
 				(void)dijun_vdi_sync_dp_edid_audio(&dpSlot.kms);
-				vlog("dp-hpd plug dev=1 conn=%u type=%u crtc=%u modes=%u selected=%ux%u@%u extended=%d",
+				vlog("dp-hpd plug dev=1 conn=%u type=%u crtc=%u modes=%u selected=%ux%u@%u mode=%s(%d) extended=%d",
 					extConnId, extConnType, dpSlot.kms.crtc_id, dpSlot.kms.mode_count,
 					dpSlot.kms.modes[dpSlot.kms.selected_mode].width,
 					dpSlot.kms.modes[dpSlot.kms.selected_mode].height,
 					dpSlot.kms.modes[dpSlot.kms.selected_mode].refresh,
+					dijun_vdi_dp_mirror_mode_name(dpMode), dpMode,
 					wantExtended);
+				MirrorHiLog(DIJUN_HILOG_SLOT_DP_HPD, 4, 100u,
+					"dp-hpd plug dev=1 conn=%u type=%u crtc=%u modes=%u %ux%u@%u mode=%s(%d) ext=%d",
+					extConnId, extConnType, dpSlot.kms.crtc_id, dpSlot.kms.mode_count,
+					dpSlot.kms.modes[dpSlot.kms.selected_mode].width,
+					dpSlot.kms.modes[dpSlot.kms.selected_mode].height,
+					dpSlot.kms.modes[dpSlot.kms.selected_mode].refresh,
+					dijun_vdi_dp_mirror_mode_name(dpMode), dpMode,
+					wantExtended);
+				dijun_vdi_dp_log_diag_snapshot(&dpSlot.kms, dpMode, -1,
+					0, 0, 0, 0, 0, 0,
+					static_cast<int32_t>(dpSlot.kms.fb_width),
+					static_cast<int32_t>(dpSlot.kms.fb_height),
+					0ULL, 0, 0, dpSlot.dpMirrorOkCount, dpSlot.dpMirrorErrCount, 1);
 			}
 		}
 		if (dpSlot.hwConnected) {
@@ -1802,6 +2585,8 @@ void SyncExternalDpLocked(VdiState &state, bool *outChanged, bool *outConnected,
 					std::lock_guard<std::mutex> vguard(state.vsyncLock);
 					state.vsyncPoweringDown[1] = true;
 					state.vsyncEnabled[1] = false;
+					__atomic_store_n(&state.displays[1].kms.hgm_owns_vsync, 0u,
+						__ATOMIC_RELEASE);
 					state.vsyncReady[1] = false;
 					state.vsyncPoweredOn[1] = false;
 				}
@@ -1829,7 +2614,12 @@ void SyncExternalDpLocked(VdiState &state, bool *outChanged, bool *outConnected,
 					*outChanged = true;
 				if (outConnected != nullptr)
 					*outConnected = false;
-				vlog("dp-mode switch=mirror dev=1 card0_fd_kept=%d",
+				vlog("dp-mode switch=%s(%d) dev=1 card0_fd_kept=%d",
+					dijun_vdi_dp_mirror_mode_name(dpMode), dpMode,
+					state.displays[0].kms.fd);
+				MirrorHiLog(DIJUN_HILOG_SLOT_DP_HPD, 4, 100u,
+					"dp-mode switch=%s(%d) dev=1 card0_fd_kept=%d",
+					dijun_vdi_dp_mirror_mode_name(dpMode), dpMode,
 					state.displays[0].kms.fd);
 			}
 		}
@@ -1880,6 +2670,8 @@ void SyncExternalDpLocked(VdiState &state, bool *outChanged, bool *outConnected,
 				*outConnected = false;
 		}
 		vlog("dp-hpd unplug dev=1 conn=%u card0_fd_kept=%d", oldConn, state.displays[0].kms.fd);
+		MirrorHiLog(DIJUN_HILOG_SLOT_DP_HPD, 4, 100u,
+			"dp-hpd unplug dev=1 conn=%u card0_fd_kept=%d", oldConn, state.displays[0].kms.fd);
 	}
 }
 
@@ -1996,6 +2788,8 @@ void EnsureDpHpdWorkerLocked(VdiState &state)
 		if (pthread_create(&state.hpdThread, nullptr, DpHpdLoop, nullptr) == 0) {
 			state.hpdThreadStarted = true;
 			vlog("dp-hpd monitor started netlink_fd=%d", state.hpdNetlinkFd);
+			MirrorHiLog(DIJUN_HILOG_SLOT_DP_HPD, 4, 100u,
+				"dp-hpd monitor started netlink_fd=%d", state.hpdNetlinkFd);
 		}
 	}
 }
@@ -2025,6 +2819,27 @@ void StopDpHpdWorker(void)
 		CloseFdSafe(state.hpdWakeEventFd);
 		CloseFdSafe(state.hpdNetlinkFd);
 	}
+}
+
+void SignalDpHpdWake(VdiState &state)
+{
+	int wakeFd = -1;
+
+	{
+		std::lock_guard<std::mutex> hguard(state.hpdLock);
+		wakeFd = state.hpdWakeEventFd;
+	}
+	SignalEventFd(wakeFd);
+}
+
+void MaybeSyncDpModeSwitchLocked(VdiState &state)
+{
+	const DisplaySlot &dpSlot = state.displays[1];
+	if (!dpSlot.hwConnected)
+		return;
+	const bool wantRs = (CurrentDpMirrorMode() == DIJUN_DP_MIRROR_RS_HOTPLUG);
+	if (wantRs != dpSlot.connected)
+		SignalDpHpdWake(state);
 }
 
 /* ---------- LTPO Phase B 异步 DDIC 自刷新工作器与 32ms 熔断协同 ---------- */
@@ -2112,6 +2927,7 @@ bool RunLtpoPhaseBStep(VdiState &state)
 			return false;
 		AbsorbLtpoPendingResultLocked(state);
 		(void)dijun_vdi_flush_wake_backlight_if_ready(&state.displays[0].kms, 0);
+		SyncBacklightAsyncPolicyLocked(state);
 
 		const int dpActive = (state.displays[1].hwConnected || state.displays[1].connected) ? 1 : 0;
 		const int wbActive = (state.virtWbSlot.connected ||
@@ -2120,8 +2936,11 @@ bool RunLtpoPhaseBStep(VdiState &state)
 			dpActive, wbActive, &job);
 		if (action != DIJUN_PHASEB_ACTION_NONE) {
 			std::lock_guard<std::mutex> lguard(state.ltpoLock);
-			if (state.ltpoStopRequested || g_unloading.load() != 0)
+			if (state.ltpoStopRequested || g_unloading.load() != 0 ||
+			    state.ltpoIoctlInFlight || state.ltpoPendingResultValid) {
+				dijun_vdi_phaseb_release_job_fds(&job);
 				return false;
+			}
 			snapGen = state.ltpoActivityGen;
 			state.ltpoIoctlInFlight = true;
 		}
@@ -2145,6 +2964,7 @@ bool RunLtpoPhaseBStep(VdiState &state)
 	{
 		std::lock_guard<std::mutex> guard(state.lock);
 		AbsorbLtpoPendingResultLocked(state);
+		SyncBacklightAsyncPolicyLocked(state);
 		const struct dijun_vdi &p = state.displays[0].kms;
 		if (p.phase_b_active && p.phase_b_fused && !p.phase_b_need_sync_restore)
 			needImmediateRecheck = true;
@@ -2270,6 +3090,469 @@ int BindAodIpcSocketOne(const char *path, char *outBound, size_t outCap)
 	return sfd;
 }
 
+int TouchEvdevIoctlPtr(int fd, uint32_t req, void *arg)
+{
+#if defined(__GLIBC__)
+	return ::ioctl(fd, static_cast<unsigned long>(req), arg);
+#else
+	return ::ioctl(fd, static_cast<int>(req), arg);
+#endif
+}
+
+unsigned char TouchAsciiLower(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+}
+
+bool TouchStartsWithIcase(const char *s, const char *prefix)
+{
+	if (s == nullptr || prefix == nullptr)
+		return false;
+	while (*prefix != '\0') {
+		if (*s == '\0' ||
+		    TouchAsciiLower(static_cast<unsigned char>(*s)) !=
+			    TouchAsciiLower(static_cast<unsigned char>(*prefix)))
+			return false;
+		s++;
+		prefix++;
+	}
+	return true;
+}
+
+bool TouchEndsWithIcase(const char *s, const char *suffix)
+{
+	if (s == nullptr || suffix == nullptr)
+		return false;
+	const size_t slen = std::strlen(s);
+	const size_t xlen = std::strlen(suffix);
+	if (xlen == 0u || slen < xlen)
+		return false;
+	return TouchStartsWithIcase(s + (slen - xlen), suffix);
+}
+
+bool TouchContainsIcase(const char *hay, const char *needle)
+{
+	if (hay == nullptr || needle == nullptr || needle[0] == '\0')
+		return false;
+	const size_t nlen = std::strlen(needle);
+	for (const char *p = hay; *p != '\0'; ++p) {
+		size_t i = 0u;
+		while (i < nlen && p[i] != '\0' &&
+		       TouchAsciiLower(static_cast<unsigned char>(p[i])) ==
+			       TouchAsciiLower(static_cast<unsigned char>(needle[i]))) {
+			i++;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+bool TouchHasPrefixedDigits(const char *s, const char *prefix)
+{
+	if (s == nullptr || prefix == nullptr)
+		return false;
+	const size_t plen = std::strlen(prefix);
+	if (std::strncmp(s, prefix, plen) != 0)
+		return false;
+	if (s[plen] < '0' || s[plen] > '9')
+		return false;
+	for (size_t i = plen + 1u; s[i] != '\0'; ++i) {
+		if (s[i] < '0' || s[i] > '9')
+			return false;
+	}
+	return true;
+}
+
+bool TouchIsKnownVirtualVidPid(const struct input_id *id)
+{
+	if (id == nullptr)
+		return true;
+	if (id->vendor == kDijunVirtualVendorId &&
+	    (id->product == 0xD14Au || /* dijun_touch_wake_bridge */
+	     id->product == 0x5F0Du || /* dijun-fod-wakeup */
+	     id->product == 0x5B7Au || /* dijun-backtap-input */
+	     id->product == 0x4904u))  /* dijun-headset-media-key */
+		return true;
+	if (id->vendor == 0x18D1u && id->product == 0x4E45u)
+		return true; /* dijun_anco_touch_240hz */
+	return false;
+}
+
+bool TouchIsVirtualBridgeName(const char *name)
+{
+	if (name == nullptr || name[0] == '\0')
+		return true;
+	if (TouchStartsWithIcase(name, "dijun_") ||
+	    TouchStartsWithIcase(name, "dijun-") ||
+	    TouchStartsWithIcase(name, "uinput") ||
+	    TouchContainsIcase(name, "uinput"))
+		return true;
+	if (TouchEndsWithIcase(name, "_bridge") ||
+	    TouchEndsWithIcase(name, "-bridge"))
+		return true;
+	return false;
+}
+
+bool TouchPathHasSegment(const char *path, const char *seg)
+{
+	if (path == nullptr || seg == nullptr || seg[0] == '\0')
+		return false;
+	const size_t slen = std::strlen(seg);
+	const char *p = path;
+	while (*p != '\0') {
+		while (*p == '/')
+			p++;
+		if (*p == '\0')
+			break;
+		const char *start = p;
+		while (*p != '\0' && *p != '/')
+			p++;
+		if (static_cast<size_t>(p - start) == slen &&
+		    std::memcmp(start, seg, slen) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Match exact adjacent path segment pair: ".../<seg1>/<seg2>/..." (also at start/end). */
+bool TouchPathHasSegmentPair(const char *path, const char *seg1, const char *seg2,
+	const char **afterSeg2Out)
+{
+	if (afterSeg2Out != nullptr)
+		*afterSeg2Out = nullptr;
+	if (path == nullptr || seg1 == nullptr || seg2 == nullptr ||
+	    seg1[0] == '\0' || seg2[0] == '\0')
+		return false;
+	const size_t l1 = std::strlen(seg1);
+	const size_t l2 = std::strlen(seg2);
+	const char *prevStart = nullptr;
+	size_t prevLen = 0u;
+	const char *p = path;
+	while (*p != '\0') {
+		while (*p == '/')
+			p++;
+		if (*p == '\0')
+			break;
+		const char *start = p;
+		while (*p != '\0' && *p != '/')
+			p++;
+		const size_t curLen = static_cast<size_t>(p - start);
+		if (prevStart != nullptr && prevLen == l1 && curLen == l2 &&
+		    std::memcmp(prevStart, seg1, l1) == 0 &&
+		    std::memcmp(start, seg2, l2) == 0) {
+			if (afterSeg2Out != nullptr)
+				*afterSeg2Out = p;
+			return true;
+		}
+		prevStart = start;
+		prevLen = curLen;
+	}
+	return false;
+}
+
+bool TouchPathIsUinputOrNonInputVirtualSysfs(const char *target)
+{
+	if (target == nullptr || target[0] == '\0')
+		return false;
+	if (TouchPathHasSegment(target, "uinput") ||
+	    TouchPathHasSegment(target, "uhid"))
+		return true;
+	const char *afterVirt = nullptr;
+	if (TouchPathHasSegmentPair(target, "devices", "virtual", &afterVirt)) {
+		while (*afterVirt == '/')
+			afterVirt++;
+		if (*afterVirt == '\0')
+			return true;
+		const char *end = afterVirt;
+		while (*end != '\0' && *end != '/')
+			end++;
+		if (static_cast<size_t>(end - afterVirt) != 5u ||
+		    std::memcmp(afterVirt, "input", 5u) != 0)
+			return true; /* e.g. devices/virtual/misc/..., devices/virtual/hid/... */
+	}
+	return false;
+}
+
+bool TouchPathIsVirtualInputSysfs(const char *target)
+{
+	if (target == nullptr || target[0] == '\0')
+		return false;
+	return TouchPathHasSegmentPair(target, "virtual", "input", nullptr);
+}
+
+bool TouchExtractInputLeaf(const char *target, char *out, size_t cap)
+{
+	if (target == nullptr || out == nullptr || cap < 8u)
+		return false;
+	size_t len = std::strlen(target);
+	while (len > 0u && target[len - 1u] == '/')
+		len--;
+	if (len == 0u)
+		return false;
+	size_t start = len;
+	while (start > 0u && target[start - 1u] != '/')
+		start--;
+	const size_t leafLen = len - start;
+	if (leafLen == 0u || leafLen >= cap)
+		return false;
+	std::memcpy(out, target + start, leafLen);
+	out[leafLen] = '\0';
+	return TouchHasPrefixedDigits(out, "input");
+}
+
+ssize_t TouchDoReadlink(const char *path, char *buf, size_t cap,
+	const TouchEvdevProbeOps *ops)
+{
+	if (path == nullptr || buf == nullptr || cap < 2u)
+		return -1;
+	const ssize_t rl = (ops != nullptr && ops->readlink_fn != nullptr)
+		? ops->readlink_fn(path, buf, cap - 1u, ops->user)
+		: ::readlink(path, buf, cap - 1u);
+	if (rl <= 0) {
+		buf[0] = '\0';
+		return -1;
+	}
+	if (static_cast<size_t>(rl) >= (cap - 1u)) {
+		buf[0] = '\0';
+		return -2; /* Truncation -> immediate Fail-Closed */
+	}
+	buf[rl] = '\0';
+	return rl;
+}
+
+/* Classify <sysfsRoot>/class/input/<evName> via 2-hop readlink (zero /proc access).
+ * Returns: 1=physical, 0=virtual (/devices/virtual/input/), -3=explicit uinput (never whitelisted),
+ *          -1=probe failed / truncated (Fail-Closed). */
+int TouchProbeSysfsEvdevKind(const char *sysfsRoot, const char *evName,
+	const TouchEvdevProbeOps *ops)
+{
+	if (sysfsRoot == nullptr || sysfsRoot[0] == '\0' ||
+	    !TouchHasPrefixedDigits(evName, "event"))
+		return -1;
+
+	char pEv[512];
+	char pDev[512];
+	char pInp[512];
+	char lEv[512];
+	char lDev[512];
+	char lInp[512];
+	lEv[0] = '\0';
+	lDev[0] = '\0';
+	lInp[0] = '\0';
+
+	const int n1 = std::snprintf(pEv, sizeof(pEv), "%s/class/input/%s", sysfsRoot, evName);
+	const int n2 = std::snprintf(pDev, sizeof(pDev), "%s/class/input/%s/device", sysfsRoot, evName);
+	if (n1 <= 0 || static_cast<size_t>(n1) >= sizeof(pEv) ||
+	    n2 <= 0 || static_cast<size_t>(n2) >= sizeof(pDev))
+		return -1;
+
+	const ssize_t rEv = TouchDoReadlink(pEv, lEv, sizeof(lEv), ops);
+	if (rEv == -2)
+		return -1;
+	const ssize_t rDev = TouchDoReadlink(pDev, lDev, sizeof(lDev), ops);
+	if (rDev == -2)
+		return -1;
+	const bool gotEv = (rEv > 0);
+	const bool gotDev = (rDev > 0);
+	bool gotInp = false;
+
+	if (gotDev && !TouchPathHasSegment(lDev, "devices")) {
+		char inLeaf[64];
+		if (TouchExtractInputLeaf(lDev, inLeaf, sizeof(inLeaf))) {
+			const int n3 = std::snprintf(pInp, sizeof(pInp), "%s/class/input/%s",
+				sysfsRoot, inLeaf);
+			if (n3 <= 0 || static_cast<size_t>(n3) >= sizeof(pInp))
+				return -1; /* 2nd-hop path truncation -> immediate Fail-Closed */
+			const ssize_t rInp = TouchDoReadlink(pInp, lInp, sizeof(lInp), ops);
+			if (rInp == -2)
+				return -1;
+			gotInp = (rInp > 0);
+		}
+	}
+
+	if (!gotEv && !gotDev && !gotInp)
+		return -1;
+
+	if ((gotEv && TouchPathIsUinputOrNonInputVirtualSysfs(lEv)) ||
+	    (gotDev && TouchPathIsUinputOrNonInputVirtualSysfs(lDev)) ||
+	    (gotInp && TouchPathIsUinputOrNonInputVirtualSysfs(lInp)))
+		return -3;
+
+	if ((gotEv && TouchPathIsVirtualInputSysfs(lEv)) ||
+	    (gotDev && TouchPathIsVirtualInputSysfs(lDev)) ||
+	    (gotInp && TouchPathIsVirtualInputSysfs(lInp)))
+		return 0;
+
+	const bool hasDevices = (gotEv && TouchPathHasSegment(lEv, "devices")) ||
+		(gotDev && TouchPathHasSegment(lDev, "devices")) ||
+		(gotInp && TouchPathHasSegment(lInp, "devices"));
+	return hasDevices ? 1 : -1;
+}
+
+constexpr size_t kAbsBitBytes = (static_cast<size_t>(ABS_MAX) / 8u) + 1u;
+constexpr size_t kInputPropBitBytes = (static_cast<size_t>(INPUT_PROP_MAX) / 8u) + 1u;
+
+bool TouchHasAbsMtXY(const unsigned char absBits[kAbsBitBytes])
+{
+	const bool hasX = ((absBits[ABS_MT_POSITION_X / 8] &
+		(1u << (ABS_MT_POSITION_X % 8))) != 0u);
+	const bool hasY = ((absBits[ABS_MT_POSITION_Y / 8] &
+		(1u << (ABS_MT_POSITION_Y % 8))) != 0u);
+	return hasX && hasY;
+}
+
+/* Narrow 6-condition exception for Xiaomi 15S Pro xiaomi_touch_dijun.ko kernel touchscreen
+ * wrapper (aligned with #246): Bus=0x0000, Vendor=0x06C2, Product=0x0040, Version=0x0000,
+ * Name=Xiaomi_Touch_Input_<N>, Phys=Xiaomi_Touch_Device_<same N>, INPUT_PROP_DIRECT,
+ * and MT-B ABS_MT_POSITION_X & ABS_MT_POSITION_Y. Never called for explicit uinput/uhid
+ * or non-input virtual paths. */
+bool TouchIsXiaomiKernelTouchWrapper(int fd, const struct input_id *id, const char *name,
+	bool gotAbs, const unsigned char absBits[kAbsBitBytes],
+	const TouchEvdevProbeOps *ops)
+{
+	if (id == nullptr || name == nullptr || !gotAbs)
+		return false;
+	if (id->bustype != kXmKernelTouchBusType ||
+	    id->vendor != kXmKernelTouchVendorId ||
+	    id->product != kXmKernelTouchProductId ||
+	    id->version != 0x0000u)
+		return false;
+	if (!TouchHasPrefixedDigits(name, "Xiaomi_Touch_Input_"))
+		return false;
+	if (!TouchHasAbsMtXY(absBits))
+		return false;
+	char phys[256];
+	std::memset(phys, 0, sizeof(phys));
+	const int prc = (ops != nullptr && ops->get_phys != nullptr)
+		? ops->get_phys(fd, phys, sizeof(phys) - 1u, ops->user)
+		: TouchEvdevIoctlPtr(fd, static_cast<uint32_t>(EVIOCGPHYS(sizeof(phys) - 1u)), phys);
+	phys[sizeof(phys) - 1u] = '\0';
+	if (prc < 0 || static_cast<size_t>(prc) >= (sizeof(phys) - 1u) ||
+	    !TouchHasPrefixedDigits(phys, "Xiaomi_Touch_Device_"))
+		return false;
+	if (std::strcmp(name + 19, phys + 20) != 0)
+		return false;
+	unsigned char propBits[kInputPropBitBytes];
+	std::memset(propBits, 0, sizeof(propBits));
+	const int gprc = (ops != nullptr && ops->get_prop != nullptr)
+		? ops->get_prop(fd, propBits, sizeof(propBits), ops->user)
+		: TouchEvdevIoctlPtr(fd, static_cast<uint32_t>(EVIOCGPROP(sizeof(propBits))), propBits);
+	if (gprc < 0)
+		return false;
+	return ((propBits[INPUT_PROP_DIRECT / 8] &
+		(1u << (INPUT_PROP_DIRECT % 8))) != 0u);
+}
+
+bool TouchEvdevShouldAccept(int fd, const char *sysfsRoot, const char *evName,
+	const TouchEvdevProbeOps *ops, int *reasonOut)
+{
+	if (reasonOut != nullptr)
+		*reasonOut = kTouchEvdevRejIoctlId;
+
+	struct input_id id;
+	std::memset(&id, 0, sizeof(id));
+	const int irc = (ops != nullptr && ops->get_id != nullptr)
+		? ops->get_id(fd, &id, ops->user)
+		: TouchEvdevIoctlPtr(fd, static_cast<uint32_t>(EVIOCGID), &id);
+	if (irc < 0) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejIoctlId;
+		return false;
+	}
+	if (id.bustype == BUS_VIRTUAL) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejBusVirtual;
+		return false;
+	}
+	if (TouchIsKnownVirtualVidPid(&id)) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejVirtualVidPid;
+		return false;
+	}
+
+	char name[256];
+	std::memset(name, 0, sizeof(name));
+	const int nrc = (ops != nullptr && ops->get_name != nullptr)
+		? ops->get_name(fd, name, sizeof(name) - 1u, ops->user)
+		: TouchEvdevIoctlPtr(fd, static_cast<uint32_t>(EVIOCGNAME(sizeof(name) - 1u)), name);
+	name[sizeof(name) - 1u] = '\0';
+	if (nrc < 0 || static_cast<size_t>(nrc) >= (sizeof(name) - 1u) || name[0] == '\0') {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejIoctlName;
+		return false;
+	}
+	if (TouchIsVirtualBridgeName(name)) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejVirtualName;
+		return false;
+	}
+
+	const int skind = TouchProbeSysfsEvdevKind(sysfsRoot, evName, ops);
+	if (skind == -3) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejSysfsUinput;
+		return false;
+	}
+	if (skind < 0) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejSysfsProbe;
+		return false;
+	}
+
+	unsigned char absBits[kAbsBitBytes];
+	std::memset(absBits, 0, sizeof(absBits));
+	const bool gotAbs = ((ops != nullptr && ops->get_abs_bits != nullptr)
+		? ops->get_abs_bits(fd, absBits, sizeof(absBits), ops->user)
+		: TouchEvdevIoctlPtr(fd, static_cast<uint32_t>(EVIOCGBIT(EV_ABS, sizeof(absBits))), absBits)) >= 0;
+	if (!gotAbs || !TouchHasAbsMtXY(absBits)) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejNotMultitouch;
+		return false;
+	}
+	if (skind == 0 &&
+	    !TouchIsXiaomiKernelTouchWrapper(fd, &id, name, gotAbs, absBits, ops)) {
+		if (reasonOut != nullptr)
+			*reasonOut = kTouchEvdevRejSysfsVirtual;
+		return false;
+	}
+	if (reasonOut != nullptr)
+		*reasonOut = kTouchEvdevAccept;
+	return true;
+}
+
+int OpenTouchscreenInputFdFromRoots(const char *devDir, const char *sysfsRoot,
+	const TouchEvdevProbeOps *ops)
+{
+	if (devDir == nullptr || devDir[0] == '\0' ||
+	    sysfsRoot == nullptr || sysfsRoot[0] == '\0')
+		return -1;
+	for (int idx = 0; idx < 64; idx++) {
+		char evName[24];
+		char devPath[256];
+		const int ne = std::snprintf(evName, sizeof(evName), "event%d", idx);
+		if (ne <= 0 || static_cast<size_t>(ne) >= sizeof(evName) ||
+		    !TouchHasPrefixedDigits(evName, "event"))
+			continue;
+		const int np = std::snprintf(devPath, sizeof(devPath), "%s/%s", devDir, evName);
+		if (np <= 0 || static_cast<size_t>(np) >= sizeof(devPath))
+			continue;
+		const int fd = ::open(devPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+		if (fd < 0)
+			continue;
+		struct stat st;
+		if (::fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+			(void)::close(fd);
+			continue;
+		}
+		int reason = kTouchEvdevRejIoctlId;
+		if (TouchEvdevShouldAccept(fd, sysfsRoot, evName, ops, &reason))
+			return fd;
+		(void)::close(fd);
+	}
+	return -1;
+}
+
 int OpenTouchscreenInputFd(const char *explicitPath)
 {
 	if (explicitPath != nullptr && explicitPath[0] != '\0')
@@ -2277,25 +3560,62 @@ int OpenTouchscreenInputFd(const char *explicitPath)
 #ifdef DIJUN_HOST_TEST
 	return -1;
 #else
-	for (int idx = 0; idx < 16; idx++) {
-		char devPath[64];
-		(void)std::snprintf(devPath, sizeof(devPath), "/dev/input/event%d", idx);
-		int fd = ::open(devPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-		if (fd < 0)
-			continue;
-		unsigned long absBits[(ABS_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))];
-		std::memset(absBits, 0, sizeof(absBits));
-		if (::ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(absBits)), absBits) >= 0) {
-			const size_t word = static_cast<size_t>(ABS_MT_POSITION_X) / (8u * sizeof(unsigned long));
-			const unsigned long mask = 1UL << (static_cast<unsigned int>(ABS_MT_POSITION_X) %
-				(8u * sizeof(unsigned long)));
-			if ((absBits[word] & mask) != 0UL)
-				return fd;
-		}
-		(void)::close(fd);
-	}
-	return -1;
+	return OpenTouchscreenInputFdFromRoots("/dev/input", "/sys", nullptr);
 #endif
+}
+
+/* R3-H [3(c)] Low-frequency deduplicated read-only diagnostic (max 8 lines per process):
+ * distinguishes upper-layer near-fullscreen 1..2px offset overlays from GPU client-baked frames. */
+void RecordNearFullscreenEdgeDiagLocked(VdiState &state, uint32_t devId,
+	const DisplaySlot &disp, const VdiLayer &layer)
+{
+	if (state.edgeDiagCount >= kEdgeDiagMaxEntries)
+		return;
+	const int64_t crtcW = static_cast<int64_t>(disp.kms.fb_width);
+	const int64_t crtcH = static_cast<int64_t>(disp.kms.fb_height);
+	if (crtcW <= 0 || crtcH <= 0)
+		return;
+	const bool isSolid = IsSolidColorComp(layer.requestedCompType);
+	const int32_t dw = layer.dstRect.w > 0 ? layer.dstRect.w :
+		(isSolid ? static_cast<int32_t>(disp.kms.fb_width) : layer.width);
+	const int32_t dh = layer.dstRect.h > 0 ? layer.dstRect.h :
+		(isSolid ? static_cast<int32_t>(disp.kms.fb_height) : layer.height);
+	const int32_t dx = layer.dstRect.x;
+	const int32_t dy = layer.dstRect.y;
+	if (dw <= 0 || dh <= 0)
+		return;
+	const int64_t rightGap = crtcW - (static_cast<int64_t>(dx) + static_cast<int64_t>(dw));
+	const int64_t bottomGap = crtcH - (static_cast<int64_t>(dy) + static_cast<int64_t>(dh));
+	if (dx < -2 || dx > 2 || dy < -2 || dy > 2 ||
+	    rightGap < -2 || rightGap > 2 || bottomGap < -2 || bottomGap > 2)
+		return;
+	if (dx != 1 && dx != 2 && dy != 1 && dy != 2 &&
+	    rightGap != 1 && rightGap != 2 && bottomGap != 1 && bottomGap != 2)
+		return;
+	const int32_t compType = static_cast<int32_t>(layer.requestedCompType);
+	const int32_t transform = static_cast<int32_t>(layer.transform);
+	for (uint32_t i = 0u; i < state.edgeDiagCount; i++) {
+		const EdgeDiagEntry &e = state.edgeDiag[i];
+		if (e.devId == devId && e.dx == dx && e.dy == dy &&
+		    e.dw == dw && e.dh == dh && e.format == layer.format &&
+		    e.compType == compType && e.transform == transform)
+			return;
+	}
+	EdgeDiagEntry &slot = state.edgeDiag[state.edgeDiagCount++];
+	slot.devId = devId;
+	slot.dx = dx;
+	slot.dy = dy;
+	slot.dw = dw;
+	slot.dh = dh;
+	slot.format = layer.format;
+	slot.compType = compType;
+	slot.transform = transform;
+	vlog("edge-diag-near-fs dev=%u idx=%u/%u lid=%u dst=(%d,%d,%d,%d) crtc=(%lld,%lld) "
+	     "gap_rb=(%lld,%lld) fmt=%d comp=%d tf=%d",
+		devId, state.edgeDiagCount, kEdgeDiagMaxEntries, layer.layerId,
+		dx, dy, dw, dh, static_cast<long long>(crtcW), static_cast<long long>(crtcH),
+		static_cast<long long>(rightGap), static_cast<long long>(bottomGap),
+		layer.format, compType, transform);
 }
 
 void SignalLtpoFrameActivity(VdiState &state, uint32_t nextIdleMs = 1050u)
@@ -2307,6 +3627,15 @@ void SignalLtpoFrameActivity(VdiState &state, uint32_t nextIdleMs = 1050u)
 	}
 	if (tfd >= 0)
 		ArmLtpoIdleTimerFd(tfd, nextIdleMs);
+}
+
+bool ShouldArmPostpqFlushLocked(const struct dijun_vdi &kms)
+{
+	return !kms.is_external && kms.powered_on != 0 &&
+		kms.power_mode == DPU_POWER_MODE_ON &&
+		kms.aod_active == 0u && kms.fp_anim_active == 0u &&
+		(kms.color_transform_dirty != 0 || kms.post_3dlut_dirty != 0) &&
+		kms.postpq_flush_retries < 10u;
 }
 
 void DrainTouchInputAndBoost(VdiState &state, int touchFd)
@@ -2342,10 +3671,18 @@ void DrainTouchInputAndBoost(VdiState &state, int touchFd)
 		{
 			std::lock_guard<std::mutex> vguard(state.vsyncLock);
 			hgmOwnsVsync = state.vsyncEnabled[0];
+			__atomic_store_n(&kms.hgm_owns_vsync, hgmOwnsVsync ? 1u : 0u,
+				__ATOMIC_RELEASE);
 		}
 		dijun_vdi_ltpo_touch_boost(&kms, nowNs);
-		if (kms.powered_on && kms.power_mode == DPU_POWER_MODE_ON) {
+		if (kms.powered_on && kms.power_mode == DPU_POWER_MODE_ON && !kms.pre_on_active) {
 			const uint32_t prevHw = kms.hw_mode;
+			const uint32_t prevSel = kms.selected_mode;
+			const uint32_t prevExec = kms.modeset_exec_count;
+			const uint8_t prevDef = kms.deferred_modeset_pending;
+			const uint32_t prevDefId = kms.deferred_mode_id;
+			kms.vblank_gate_cb = OnKmsVblankGate;
+			kms.vblank_gate_user = reinterpret_cast<void *>(static_cast<uintptr_t>(0u));
 			if (kms.phase_b_active || kms.phase_b_need_sync_restore)
 				(void)dijun_vdi_phaseb_restore_normal(&kms, 1, "evdev-touch-boost");
 			/* DEF-15: When RenderService/HGM actively owns VSync sampling
@@ -2360,41 +3697,361 @@ void DrainTouchInputAndBoost(VdiState &state, int touchFd)
 					}
 				}
 			}
-			modeChanged = (kms.hw_mode != prevHw);
+			modeChanged = (kms.hw_mode != prevHw || kms.selected_mode != prevSel ||
+				kms.modeset_exec_count != prevExec ||
+				kms.deferred_modeset_pending != prevDef ||
+				kms.deferred_mode_id != prevDefId);
 			if (modeChanged)
-				SyncVsyncKmsSnapshotLocked(state);
+				NotifyModesetAppliedLocked(state, 0u);
 		}
 	}
-	if (modeChanged)
-		SignalVsyncCtrl(state);
 	SignalLtpoFrameActivity(state, 1550u);
+}
+
+int OnKmsUrgentWakePending(void *user)
+{
+	if (user == nullptr)
+		return 0;
+	const VdiState *st = static_cast<const VdiState *>(user);
+	return st->powerUrgentWaiters.load(std::memory_order_acquire) != 0u ? 1 : 0;
+}
+
+bool IsUrgentWakePending(const VdiState &state)
+{
+	return state.powerUrgentWaiters.load(std::memory_order_acquire) != 0u;
+}
+
+struct UrgentPowerWaiterGuard {
+	VdiState &st;
+	bool active;
+	UrgentPowerWaiterGuard(VdiState &s, bool enable) : st(s), active(enable)
+	{
+		if (active)
+			st.powerUrgentWaiters.fetch_add(1u, std::memory_order_acq_rel);
+	}
+	void Release()
+	{
+		if (active) {
+			st.powerUrgentWaiters.fetch_sub(1u, std::memory_order_acq_rel);
+			active = false;
+		}
+	}
+	~UrgentPowerWaiterGuard()
+	{
+		Release();
+	}
+};
+
+constexpr uint64_t kFpAnimTargetPeriodMs = 32ull;
+constexpr uint64_t kFpAnimStepThresholdMs = 28ull;
+
+size_t CoalesceAodIpcBatch(const struct dijun_aod_ipc_msg *in, size_t inCount,
+	struct dijun_aod_ipc_msg *out, bool initialFpActive, uint32_t *outCoalescedPairs)
+{
+	size_t outCount = 0u;
+	uint32_t coalesced = 0u;
+	bool priorFpActive = initialFpActive;
+
+	for (size_t i = 0u; i < inCount; i++) {
+		const struct dijun_aod_ipc_msg &m = in[i];
+		if (m.magic != DIJUN_AOD_IPC_MAGIC || m.version != DIJUN_AOD_IPC_VERSION)
+			continue;
+
+		if (m.cmd == DIJUN_AOD_CMD_FP_RELEASE && m.force_off == 0u) {
+			/* Tail-coalesce stale queued (FP_PRESS, FP_RELEASE) short-pulse pair.
+			 * If fp_anim was already active prior to this batch and nothing stopped it yet,
+			 * preserve a real FP_RELEASE instead of dropping both! */
+			if (outCount > 0u &&
+			    out[outCount - 1u].cmd == DIJUN_AOD_CMD_FP_PRESS &&
+			    out[outCount - 1u].force_off == 0u) {
+				if (priorFpActive) {
+					out[outCount - 1u] = m;
+					priorFpActive = false;
+				} else {
+					outCount--;
+				}
+				coalesced++;
+				continue;
+			}
+			if (outCount > 0u &&
+			    out[outCount - 1u].cmd == DIJUN_AOD_CMD_FP_RELEASE &&
+			    out[outCount - 1u].force_off == 0u) {
+				out[outCount - 1u] = m;
+				priorFpActive = false;
+				coalesced++;
+				continue;
+			}
+			priorFpActive = false;
+		} else if (m.cmd == DIJUN_AOD_CMD_FP_PRESS && m.force_off == 0u) {
+			if (outCount > 0u &&
+			    out[outCount - 1u].cmd == DIJUN_AOD_CMD_FP_PRESS &&
+			    out[outCount - 1u].force_off == 0u) {
+				out[outCount - 1u] = m;
+				coalesced++;
+				continue;
+			}
+		} else if (m.cmd == DIJUN_AOD_CMD_FORCE_OFF) {
+			/* Pop trailing FP_PRESS before FORCE_OFF(1) so [FORCE_OFF(0), FP_PRESS, FORCE_OFF(1)]
+			 * also collapses cleanly to [FORCE_OFF(1)]. */
+			if (m.force_off != 0u && outCount > 0u &&
+			    out[outCount - 1u].cmd == DIJUN_AOD_CMD_FP_PRESS) {
+				outCount--;
+				coalesced++;
+			}
+			/* Collapse redundant FORCE_OFF(0) immediately followed by FORCE_OFF(1)
+			 * after an intermediate (FP_PRESS, FP_RELEASE) blind-unlock pair cancelled out */
+			if (outCount > 0u && out[outCount - 1u].cmd == DIJUN_AOD_CMD_FORCE_OFF) {
+				out[outCount - 1u] = m;
+				if (m.force_off != 0u)
+					priorFpActive = false;
+				coalesced++;
+				continue;
+			}
+			if (m.force_off != 0u)
+				priorFpActive = false;
+		} else if (m.cmd == DIJUN_AOD_CMD_TOUCH_BOOST) {
+			if (outCount > 0u && out[outCount - 1u].cmd == DIJUN_AOD_CMD_TOUCH_BOOST) {
+				if (m.timestamp_ns >= out[outCount - 1u].timestamp_ns)
+					out[outCount - 1u] = m;
+				coalesced++;
+				continue;
+			}
+		} else if (m.cmd == DIJUN_AOD_CMD_ALS_PROX) {
+			if (outCount > 0u && out[outCount - 1u].cmd == DIJUN_AOD_CMD_ALS_PROX &&
+			    out[outCount - 1u].prox_near == m.prox_near &&
+			    out[outCount - 1u].force_off == m.force_off) {
+				out[outCount - 1u] = m;
+				coalesced++;
+				continue;
+			}
+		} else if (m.cmd == DIJUN_AOD_CMD_NATIVE_FRAME) {
+			if (outCount > 0u && out[outCount - 1u].cmd == DIJUN_AOD_CMD_NATIVE_FRAME &&
+			    out[outCount - 1u].force_off == m.force_off) {
+				out[outCount - 1u] = m;
+				coalesced++;
+				continue;
+			}
+		} else if (m.cmd == DIJUN_AOD_CMD_COLOR_UPDATE) {
+			bool merged = false;
+			for (size_t prev = outCount; prev > 0u; prev--) {
+				if (out[prev - 1u].cmd == DIJUN_AOD_CMD_COLOR_UPDATE) {
+					out[prev - 1u] = m;
+					coalesced++;
+					merged = true;
+					break;
+				}
+			}
+			if (merged)
+				continue;
+		} else if (m.cmd == DIJUN_AOD_CMD_POCKET || m.cmd == DIJUN_AOD_CMD_DWELL_EXPIRE ||
+		           m.force_off != 0u) {
+			priorFpActive = false;
+		}
+		out[outCount++] = m;
+	}
+	if (outCoalescedPairs != nullptr)
+		*outCoalescedPairs = coalesced;
+	return outCount;
 }
 
 void DrainAodIpcSocket(VdiState &state, int ipcFd)
 {
 	if (ipcFd < 0)
 		return;
-	struct dijun_aod_ipc_msg msg;
-	for (int iter = 0; iter < 16; iter++) {
-		std::memset(&msg, 0, sizeof(msg));
-		const ssize_t n = ::recv(ipcFd, &msg, sizeof(msg), MSG_DONTWAIT);
-		if (n < static_cast<ssize_t>(sizeof(msg))) {
-			if (n <= 0)
-				break;
-			continue;
+	/* Lock order: aodIpcDrainLock -> state.lock. SetDisplayPowerStatus NEVER acquires
+	 * aodIpcDrainLock, so urgent PRE_ON/ON preemption stays non-blocking while concurrent
+	 * callers of DrainAodIpcSocket stay strictly serialized and never return early before
+	 * an already-dequeued packet finishes applying. */
+	std::lock_guard<std::mutex> dguard(state.aodIpcDrainLock);
+	struct dijun_aod_ipc_msg rawBatch[64];
+	struct dijun_aod_ipc_msg batch[64];
+	size_t rawCount = 0u;
+
+	/* Drain queued datagrams OUTSIDE state.lock to eliminate lock starvation of PRE_ON/ON */
+	while (rawCount < 64u) {
+		struct dijun_aod_ipc_msg m;
+		std::memset(&m, 0, sizeof(m));
+		const ssize_t n = ::recv(ipcFd, &m, sizeof(m), MSG_DONTWAIT);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
 		}
+		if (n == 0)
+			break;
+		if (n == static_cast<ssize_t>(sizeof(m)))
+			rawBatch[rawCount++] = m;
+	}
+	if (rawCount == 0u)
+		return;
+
+	uint32_t coalescedPairs = 0u;
+	const bool initialFpActive = state.fpAnimActiveFlag.load(std::memory_order_acquire);
+	const size_t count = CoalesceAodIpcBatch(rawBatch, rawCount, batch, initialFpActive, &coalescedPairs);
+	if (coalescedPairs > 0u) {
+		state.aodIpcCoalescedPairs.fetch_add(coalescedPairs, std::memory_order_relaxed);
+		vlog("aod-ipc coalesced raw=%zu effective=%zu dropped=%u",
+			rawCount, count, coalescedPairs);
+	}
+
+	bool needTouchBoost = false;
+	bool needPostpqFlush = false;
+	for (size_t idx = 0u; idx < count; idx++) {
+		const struct dijun_aod_ipc_msg &msg = batch[idx];
+		if (IsUrgentWakePending(state)) {
+			/* Never silently drop FP_RELEASE during PRE_ON: PRE_ON preserves fp_anim_active=1
+			 * until lift or ON, so yield state.lock first then let FP_RELEASE clear fp_anim_active. */
+			const bool skippableOnWake = (msg.force_off == 0u &&
+				(msg.cmd == DIJUN_AOD_CMD_FP_PRESS ||
+				 msg.cmd == DIJUN_AOD_CMD_TAP_WAKE ||
+				 msg.cmd == DIJUN_AOD_CMD_MINUTE_TICK ||
+				 msg.cmd == DIJUN_AOD_CMD_DWELL_EXPIRE ||
+				 msg.cmd == DIJUN_AOD_CMD_ALS_PROX ||
+				 msg.cmd == DIJUN_AOD_CMD_NATIVE_FRAME));
+			if (skippableOnWake) {
+				state.urgentWakeYields.fetch_add(1u, std::memory_order_relaxed);
+				vlog("aod-ipc yield-for-urgent-wake skip cmd=%u rem=%zu",
+					static_cast<unsigned>(msg.cmd), count - idx);
+				(void)sched_yield();
+				/* Continue scanning batch so trailing safety/state cmds (FORCE_OFF/POCKET/FP_RELEASE/TOUCH_BOOST)
+				 * already dequeued from the socket are never silently dropped. */
+				continue;
+			}
+			(void)sched_yield();
+		}
+		/*
+		 * R4P10 P1-05: Perform 18MB native_aod_frame.bin read + IEEE CRC32 + OPR/FP
+		 * verification OUTSIDE state.lock, and defer synchronous status fsync+rename
+		 * until AFTER state.lock is released.
+		 */
+		struct dijun_native_aod_staged_frame staged{};
+		bool hasStaged = false;
+		if (msg.cmd == DIJUN_AOD_CMD_NATIVE_FRAME && msg.force_off == 0u &&
+		    !IsUrgentWakePending(state)) {
+			char framePath[256] = {};
+			uint32_t maxOpr = 0u;
+			uint64_t maxAge = 0ull;
+			bool shouldStage = false;
+			{
+				std::lock_guard<std::mutex> cfgGuard(state.lock);
+				const struct dijun_vdi &kmsCfg = state.displays[0].kms;
+				if (!kmsCfg.aod_force_off && !kmsCfg.aod_pocket_occluded &&
+				    !(kmsCfg.powered_on && kmsCfg.power_mode == DPU_POWER_MODE_ON)) {
+					dijun_vdi_native_aod_get_config(&kmsCfg,
+						framePath, sizeof(framePath),
+						nullptr, 0u, &maxOpr, &maxAge);
+					shouldStage = (framePath[0] == '/');
+				}
+			}
+			if (shouldStage && !IsUrgentWakePending(state)) {
+				(void)dijun_vdi_native_aod_stage_frame_unlocked(
+					framePath, maxOpr, maxAge, dijun_sys_now_ns(), &staged);
+				hasStaged = true;
+			}
+		}
+		bool statusDirty = false;
+		struct dijun_native_aod_status_snap pendingStatus{};
+		char pendingStatusPath[256] = {};
 		{
 			std::lock_guard<std::mutex> guard(state.lock);
+			if (IsUrgentWakePending(state) && msg.force_off == 0u &&
+			    (msg.cmd == DIJUN_AOD_CMD_FP_PRESS ||
+			     msg.cmd == DIJUN_AOD_CMD_DWELL_EXPIRE ||
+			     msg.cmd == DIJUN_AOD_CMD_TAP_WAKE ||
+			     msg.cmd == DIJUN_AOD_CMD_MINUTE_TICK ||
+			     msg.cmd == DIJUN_AOD_CMD_ALS_PROX ||
+			     msg.cmd == DIJUN_AOD_CMD_NATIVE_FRAME)) {
+				state.urgentWakeYields.fetch_add(1u, std::memory_order_relaxed);
+				dijun_vdi_native_aod_stage_free(&staged);
+				continue;
+			}
 			DrainLtpoInFlightLocked(state, true);
 			struct dijun_vdi &kms = state.displays[0].kms;
+			kms.urgent_wake_cb = OnKmsUrgentWakePending;
+			kms.urgent_wake_user = &state;
+			const bool isPowerOrBlankCmd = (msg.cmd == DIJUN_AOD_CMD_FORCE_OFF ||
+				msg.cmd == DIJUN_AOD_CMD_DWELL_EXPIRE ||
+				msg.cmd == DIJUN_AOD_CMD_POCKET ||
+				msg.cmd == DIJUN_AOD_CMD_ALS_PROX ||
+				msg.cmd == DIJUN_AOD_CMD_TAP_WAKE ||
+				msg.cmd == DIJUN_AOD_CMD_FP_PRESS ||
+				msg.cmd == DIJUN_AOD_CMD_FP_RELEASE ||
+				msg.cmd == DIJUN_AOD_CMD_NATIVE_FRAME ||
+				msg.force_off != 0u);
+			if (isPowerOrBlankCmd)
+				AcquireBacklightSyncBarrierLocked(state);
+			if (kms.has_cmdlist_rch_pool) {
+				const uint16_t otherMask = static_cast<uint16_t>(
+					((state.displays[1].hwConnected && state.displays[1].kms.powered_on) ?
+					 state.displays[1].kms.active_rch_mask : 0u) |
+					state.wbEngine.active_rch_mask);
+				uint16_t fv = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~otherMask);
+				uint16_t fg = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~otherMask);
+				const int32_t w = kms.fb_width > 0 ? static_cast<int32_t>(kms.fb_width) : 1440;
+				const int32_t h = kms.fb_height > 0 ? static_cast<int32_t>(kms.fb_height) : 3200;
+				int32_t picked = dijun_dpu_pick_rch_from_pool(0, 0, 0, w, h, w, h, &fv, &fg);
+				if (picked >= 0)
+					kms.last_client_rch_id = picked;
+			}
 			kms.vblank_gate_cb = OnKmsVblankGate;
 			kms.vblank_gate_user = reinterpret_cast<void *>(static_cast<uintptr_t>(0u));
+			{
+				/* R4P9 P1-03: Update hgm_owns_vsync synchronously inside vsyncLock */
+				std::lock_guard<std::mutex> vguard(state.vsyncLock);
+				__atomic_store_n(&kms.hgm_owns_vsync,
+					state.vsyncEnabled[0] ? 1u : 0u, __ATOMIC_RELEASE);
+			}
+			const uint32_t prevHw = kms.hw_mode;
+			const uint32_t prevSel = kms.selected_mode;
+			const uint32_t prevExec = kms.modeset_exec_count;
+			const uint8_t prevDef = kms.deferred_modeset_pending;
+			const uint32_t prevDefId = kms.deferred_mode_id;
+			const uint32_t prevPostpqDef = kms.postpq_deferred_count;
+			kms.native_aod_staged = hasStaged ? &staged : nullptr;
+			kms.native_aod_defer_status_write = 1u;
+			kms.native_aod_status_dirty = 0u;
 			(void)dijun_vdi_aod_apply_ipc(&kms, &msg);
-			SyncVsyncKmsSnapshotLocked(state);
+			if (kms.postpq_deferred_count != prevPostpqDef && ShouldArmPostpqFlushLocked(kms))
+				needPostpqFlush = true;
+			kms.native_aod_staged = nullptr;
+			if (kms.native_aod_status_dirty != 0u) {
+				statusDirty = true;
+				pendingStatus = kms.native_aod_pending_status;
+				std::snprintf(pendingStatusPath, sizeof(pendingStatusPath), "%s",
+					kms.native_aod_pending_status_path);
+				kms.native_aod_status_dirty = 0u;
+				kms.native_aod_deferred_status_flushes++;
+			}
+			kms.native_aod_defer_status_write = 0u;
+			state.fpAnimActiveFlag.store(kms.fp_anim_active != 0u, std::memory_order_release);
+			state.fpAnimStepStartMs.store(kms.fp_anim_step_start_ms, std::memory_order_release);
+			if (kms.power_mode == DPU_POWER_MODE_OFF)
+				ClearPendingReleaseFences(state.displays[0]);
+			if (kms.hw_mode != prevHw || kms.selected_mode != prevSel ||
+			    kms.modeset_exec_count != prevExec ||
+			    kms.deferred_modeset_pending != prevDef ||
+			    kms.deferred_mode_id != prevDefId) {
+				NotifyModesetAppliedLocked(state, 0u);
+			} else {
+				SyncVsyncKmsSnapshotLocked(state);
+			}
+			if (isPowerOrBlankCmd)
+				ReleaseBacklightSyncBarrierLocked(state);
+			if (msg.cmd == DIJUN_AOD_CMD_TOUCH_BOOST)
+				needTouchBoost = true;
+			if (msg.cmd == DIJUN_AOD_CMD_FP_PRESS && kms.fp_anim_active != 0u)
+				SignalLtpoWake(state);
 		}
-		if (msg.cmd == DIJUN_AOD_CMD_TOUCH_BOOST)
-			SignalLtpoFrameActivity(state, 1550u);
+		if (statusDirty)
+			dijun_vdi_native_aod_write_status_unlocked(pendingStatusPath, &pendingStatus);
+		dijun_vdi_native_aod_stage_free(&staged);
+		if (IsUrgentWakePending(state))
+			(void)sched_yield();
 	}
+	if (needPostpqFlush)
+		SignalLtpoFrameActivity(state, 64u);
+	else if (needTouchBoost)
+		SignalLtpoFrameActivity(state, 1550u);
 }
 
 /*
@@ -2405,12 +4062,100 @@ void DrainAodIpcSocket(VdiState &state, int ipcFd)
  */
 void RunLtpoDailyIdleStepdown(VdiState &state)
 {
+	if (IsUrgentWakePending(state)) {
+		state.urgentWakeYields.fetch_add(1u, std::memory_order_relaxed);
+		(void)sched_yield();
+		return;
+	}
+	bool armPostpqRetry = false;
 	{
 		std::lock_guard<std::mutex> guard(state.lock);
-		if (g_unloading.load() != 0)
+		if (g_unloading.load() != 0 || IsUrgentWakePending(state))
 			return;
-		(void)dijun_vdi_flush_wake_backlight_if_ready(&state.displays[0].kms, 0);
+		struct dijun_vdi &kms = state.displays[0].kms;
+		kms.urgent_wake_cb = OnKmsUrgentWakePending;
+		kms.urgent_wake_user = &state;
+		if (kms.fp_anim_active != 0u) {
+			const int rawNow = dijun_sys_now_ms();
+			const uint64_t nowMs = rawNow > 0 ? static_cast<uint64_t>(static_cast<uint32_t>(rawNow)) : 0ull;
+			const uint64_t refMs = kms.fp_anim_step_start_ms > 0ull ?
+				kms.fp_anim_step_start_ms : kms.fp_anim_last_step_ms;
+			if (refMs == 0ull || nowMs < refMs ||
+			    (nowMs - refMs) >= kFpAnimStepThresholdMs) {
+				AcquireBacklightSyncBarrierLocked(state);
+				DrainLtpoInFlightLocked(state, true);
+				kms.vblank_gate_cb = OnKmsVblankGate;
+				kms.vblank_gate_user = reinterpret_cast<void *>(static_cast<uintptr_t>(0u));
+				(void)dijun_vdi_fp_anim_step(&kms);
+				state.fpAnimActiveFlag.store(kms.fp_anim_active != 0u, std::memory_order_release);
+				state.fpAnimStepStartMs.store(kms.fp_anim_step_start_ms, std::memory_order_release);
+				if (kms.power_mode == DPU_POWER_MODE_OFF) {
+					ClearPendingReleaseFences(state.displays[0]);
+					SyncVsyncKmsSnapshotLocked(state);
+				}
+				ReleaseBacklightSyncBarrierLocked(state);
+			}
+			return;
+		}
+		if (kms.power_mode == DPU_POWER_MODE_DOZE ||
+		    kms.power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
+			AcquireBacklightSyncBarrierLocked(state);
+			DrainLtpoInFlightLocked(state, true);
+			kms.vblank_gate_cb = OnKmsVblankGate;
+			kms.vblank_gate_user = reinterpret_cast<void *>(static_cast<uintptr_t>(0u));
+			if (dijun_vdi_aod_tick_and_guard(&kms) != 0 &&
+			    kms.power_mode == DPU_POWER_MODE_OFF) {
+				ClearPendingReleaseFences(state.displays[0]);
+				SyncVsyncKmsSnapshotLocked(state);
+			}
+			ReleaseBacklightSyncBarrierLocked(state);
+			return;
+		}
+		MaybeSyncDpModeSwitchLocked(state);
+		if (kms.powered_on && kms.power_mode == DPU_POWER_MODE_ON &&
+		    !kms.aod_active && !kms.fp_anim_active) {
+			const uint64_t nowMs = dijun_sys_now_ns() / 1000000ULL;
+			if (kms.thermal_last_poll_ms == 0ULL || nowMs < kms.thermal_last_poll_ms ||
+			    (nowMs - kms.thermal_last_poll_ms) >= 250ULL) {
+				const uint32_t prevHw = kms.hw_mode;
+				const uint32_t prevSel = kms.selected_mode;
+				const uint32_t prevExec = kms.modeset_exec_count;
+				(void)dijun_vdi_refresh_thermal_scene_cap(&kms, nowMs);
+				if (kms.hw_mode != prevHw || kms.selected_mode != prevSel ||
+				    kms.modeset_exec_count != prevExec) {
+					NotifyModesetAppliedLocked(state, 0u);
+				}
+			}
+		}
+		(void)dijun_vdi_flush_wake_backlight_if_ready(&kms, 0);
+		SyncBacklightAsyncPolicyLocked(state);
+		/* R4P9 P1-04: Flush stale deferred modeset when no next frame arrives (>55ms) */
+		if (kms.powered_on && kms.power_mode == DPU_POWER_MODE_ON &&
+		    !kms.aod_active && !kms.fp_anim_active && kms.deferred_modeset_pending != 0u) {
+			DrainLtpoInFlightLocked(state, true);
+			const uint32_t prevHw = kms.hw_mode;
+			const uint32_t prevSel = kms.selected_mode;
+			const uint32_t prevExec = kms.modeset_exec_count;
+			const uint8_t prevDef = kms.deferred_modeset_pending;
+			const uint32_t prevDefId = kms.deferred_mode_id;
+			(void)dijun_vdi_flush_deferred_mode(&kms, 0);
+			if (kms.hw_mode != prevHw || kms.selected_mode != prevSel ||
+			    kms.modeset_exec_count != prevExec ||
+			    kms.deferred_modeset_pending != prevDef ||
+			    kms.deferred_mode_id != prevDefId) {
+				NotifyModesetAppliedLocked(state, 0u);
+			}
+		}
+		if (kms.powered_on && kms.power_mode == DPU_POWER_MODE_ON &&
+		    !kms.aod_active && !kms.fp_anim_active &&
+		    (kms.color_transform_dirty != 0 || kms.post_3dlut_dirty != 0)) {
+			(void)dijun_vdi_flush_deferred_postpq(&kms, 0);
+			if (ShouldArmPostpqFlushLocked(kms))
+				armPostpqRetry = true;
+		}
 	}
+	if (armPostpqRetry)
+		SignalLtpoFrameActivity(state, 64u);
 	struct dijun_vdi_phaseb_env env;
 	dijun_vdi_phaseb_sample_env(&env);
 	if (!env.conf.conf_present || env.conf.idle_stepdown == 0)
@@ -2431,7 +4176,8 @@ void RunLtpoDailyIdleStepdown(VdiState &state)
 		struct dijun_vdi &kms = state.displays[0].kms;
 		kms.ltpo_idle_stepdown_enabled = 1;
 		if (!kms.powered_on || kms.power_mode != DPU_POWER_MODE_ON ||
-		    kms.aod_active || kms.frame_commit_count == 0u || kms.phase_b_active)
+		    kms.aod_active || kms.pre_on_active ||
+		    kms.frame_commit_count == 0u || kms.phase_b_active)
 			return;
 		{
 			std::lock_guard<std::mutex> vguard(state.vsyncLock);
@@ -2494,29 +4240,34 @@ void RunLtpoDailyIdleStepdown(VdiState &state)
 			for (uint32_t m = 0; m < kms.mode_count; m++) {
 				if (kms.modes[m].refresh == targetHz) {
 					const uint32_t prevHw = kms.hw_mode;
+					const uint32_t prevSel = kms.selected_mode;
+					const uint32_t prevExec = kms.modeset_exec_count;
+					const uint8_t prevDef = kms.deferred_modeset_pending;
+					const uint32_t prevDefId = kms.deferred_mode_id;
 					kms.has_pending_mode = 0;
 					const uint32_t savedDebounce = kms.mode_down_debounce_ms;
 					const int savedCfg = kms.mode_down_debounce_configured;
+					const uint64_t savedPhaseBActMs = kms.phase_b_last_activity_ms;
 					kms.mode_down_debounce_ms = 0u;
 					kms.mode_down_debounce_configured = 1;
 					(void)dijun_vdi_set_mode(&kms, kms.modes[m].id);
 					kms.mode_down_debounce_ms = savedDebounce;
 					kms.mode_down_debounce_configured = savedCfg;
-					modeChanged = (kms.hw_mode != prevHw);
-					if (modeChanged) {
-						{
-							std::lock_guard<std::mutex> vguard(state.vsyncLock);
-							state.vsyncModesetGen[0]++;
-						}
-						SyncVsyncKmsSnapshotLocked(state);
-					}
+					if (!kms.phase_b_active && savedPhaseBActMs > 0ull)
+						kms.phase_b_last_activity_ms = savedPhaseBActMs;
+					modeChanged = (kms.hw_mode != prevHw || kms.selected_mode != prevSel ||
+						kms.modeset_exec_count != prevExec ||
+						kms.deferred_modeset_pending != prevDef ||
+						kms.deferred_mode_id != prevDefId);
+					if (modeChanged)
+						NotifyModesetAppliedLocked(state, 0u);
 					break;
 				}
 			}
 		}
 	}
-	if (modeChanged)
-		SignalVsyncCtrl(state);
+	if (armPostpqRetry && (nextTimerMs == 0u || nextTimerMs > 64u))
+		nextTimerMs = 64u;
 	if (nextTimerMs > 0u)
 		SignalLtpoFrameActivity(state, nextTimerMs);
 }
@@ -2648,6 +4399,24 @@ void *LtpoPhaseBLoop(void *)
 			int pollMs = g_ltpoPollMsOverride.load(std::memory_order_relaxed);
 			if (pollMs <= 0)
 				pollMs = static_cast<int>(DIJUN_LTPO_PHASEB_DEFAULT_POLL_MS);
+			if (state.fpAnimActiveFlag.load(std::memory_order_acquire)) {
+				const int rawNow = dijun_sys_now_ms();
+				const uint64_t nowMs = rawNow > 0 ?
+					static_cast<uint64_t>(static_cast<uint32_t>(rawNow)) : 0ull;
+				const uint64_t stepStart = state.fpAnimStepStartMs.load(std::memory_order_acquire);
+				int fpWaitMs = static_cast<int>(kFpAnimTargetPeriodMs);
+				if (stepStart > 0ull && nowMs >= stepStart) {
+					const uint64_t elapsed = nowMs - stepStart;
+					if (elapsed >= kFpAnimStepThresholdMs)
+						fpWaitMs = 1;
+					else
+						fpWaitMs = static_cast<int>(kFpAnimTargetPeriodMs - elapsed);
+				}
+				if (fpWaitMs < 1)
+					fpWaitMs = 1;
+				if (pollMs > fpWaitMs)
+					pollMs = fpWaitMs;
+			}
 
 			int prc = dijun_sys_poll(pfds, static_cast<unsigned long>(nfds), pollMs);
 			if (prc < 0) {
@@ -2776,6 +4545,208 @@ void StopLtpoPhaseBWorker(void)
 	}
 }
 
+/*
+ * Alpha R4-B1 (P0-1): Trivial-POD backlight async coordinator with static pthread primitives
+ * (zero C++ destructor -> immune to __cxa_atexit vs .fini_array destruction ordering on glibc/musl,
+ * zero extra FDs, strict lock order: state.lock -> g_bl_lock; blThread NEVER acquires state.lock).
+ */
+struct BacklightAsyncState {
+	pthread_t thread;
+	bool threadStarted;
+	bool stopRequested;
+	bool panelReadyForAsync;
+	bool syncBlocked;
+	bool writeInFlight;
+	bool pendingValid;
+	uint32_t pendingLevel;
+	uint32_t lastRequestedLevel;
+	uint64_t lastRequestedGen;
+	uint32_t lastWrittenLevel;
+	uint32_t lastWrittenHw;
+	int hbmHwState;
+	uint64_t barrierGen;
+	uint64_t lastWrittenGen;
+	uint64_t lastAsyncCommitSeq;
+	uint64_t syncedSeq;
+	uint32_t asyncEnqueuedCount;
+	uint32_t asyncCoalescedCount;
+	uint32_t asyncFlushedCount;
+	uint32_t directUnlockedCount;
+	uint32_t syncBarrierCount;
+	uint32_t thermalBlCapPct;
+};
+
+pthread_mutex_t g_bl_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_bl_cv = PTHREAD_COND_INITIALIZER;
+BacklightAsyncState g_bl{};
+
+void *BacklightWorkerLoop(void *)
+{
+	for (;;) {
+		uint32_t levelToWrite = 0u;
+		int localHbm = 0;
+		uint64_t startGen = 0ull;
+
+		pthread_mutex_lock(&g_bl_lock);
+		while (!g_bl.stopRequested && g_unloading.load() == 0 &&
+		       (!g_bl.pendingValid || g_bl.syncBlocked ||
+			!g_bl.panelReadyForAsync || g_bl.writeInFlight)) {
+			pthread_cond_wait(&g_bl_cv, &g_bl_lock);
+		}
+		if (g_bl.stopRequested || g_unloading.load() != 0) {
+			pthread_mutex_unlock(&g_bl_lock);
+			break;
+		}
+		levelToWrite = g_bl.pendingLevel;
+		const uint32_t effBlCapPct = g_bl.thermalBlCapPct;
+		g_bl.pendingValid = false;
+		g_bl.writeInFlight = true;
+		localHbm = g_bl.hbmHwState;
+		startGen = g_bl.barrierGen;
+		pthread_mutex_unlock(&g_bl_lock);
+
+		uint32_t writtenHw = 0u;
+		int wrc = 0;
+		if (levelToWrite > 0u) {
+			const uint32_t clampedLevel = dijun_vdi_thermal_clamp_level_pct(
+				levelToWrite, effBlCapPct);
+			wrc = dijun_vdi_backlight_write_nonzero_standalone(
+				clampedLevel, &localHbm, &writtenHw);
+		}
+
+		pthread_mutex_lock(&g_bl_lock);
+		g_bl.hbmHwState = localHbm;
+		if (wrc == 0 && levelToWrite > 0u) {
+			g_bl.lastWrittenLevel = levelToWrite;
+			g_bl.lastWrittenHw = writtenHw;
+			g_bl.lastWrittenGen = startGen;
+			g_bl.lastAsyncCommitSeq++;
+			g_bl.asyncFlushedCount++;
+		}
+		g_bl.writeInFlight = false;
+		pthread_cond_broadcast(&g_bl_cv);
+		pthread_mutex_unlock(&g_bl_lock);
+	}
+	return nullptr;
+}
+
+void EnsureBacklightWorkerLocked(VdiState &state)
+{
+	(void)state;
+	pthread_mutex_lock(&g_bl_lock);
+	if (!g_bl.stopRequested && g_unloading.load() == 0 && !g_bl.threadStarted) {
+		if (pthread_create(&g_bl.thread, nullptr, BacklightWorkerLoop, nullptr) == 0)
+			g_bl.threadStarted = true;
+	}
+	pthread_mutex_unlock(&g_bl_lock);
+}
+
+bool PanelReadyForAsyncBacklightLocked(const struct dijun_vdi &kms)
+{
+	return kms.init_state > 0 &&
+		kms.powered_on != 0 &&
+		kms.power_mode == DPU_POWER_MODE_ON &&
+		kms.pre_on_active == 0u &&
+		kms.fp_anim_active == 0u &&
+		kms.aod_active == 0u &&
+		kms.wake_bl_gate_armed == 0u &&
+		kms.bootanim_window_closed != 0 &&
+		kms.phase_b_active == 0;
+}
+
+void SyncBacklightAsyncPolicyLocked(VdiState &state)
+{
+	struct dijun_vdi &kms = state.displays[0].kms;
+	const bool ready = PanelReadyForAsyncBacklightLocked(kms);
+
+	pthread_mutex_lock(&g_bl_lock);
+	if (g_bl.lastAsyncCommitSeq != g_bl.syncedSeq) {
+		kms.mi_disp_hbm_enabled = g_bl.hbmHwState;
+		if (!g_bl.pendingValid && g_bl.lastWrittenLevel > 0u &&
+		    g_bl.lastWrittenGen == g_bl.barrierGen) {
+			kms.cur_backlight_level = g_bl.lastWrittenLevel;
+			kms.cur_backlight_known = 1;
+		}
+		g_bl.syncedSeq = g_bl.lastAsyncCommitSeq;
+	} else {
+		g_bl.hbmHwState = kms.mi_disp_hbm_enabled;
+	}
+	g_bl.panelReadyForAsync = ready && !g_bl.syncBlocked;
+	g_bl.thermalBlCapPct = dijun_vdi_thermal_effective_bl_cap_pct(&kms);
+	if (g_bl.panelReadyForAsync && g_bl.pendingValid && !g_bl.writeInFlight)
+		pthread_cond_signal(&g_bl_cv);
+	pthread_mutex_unlock(&g_bl_lock);
+}
+
+void AcquireBacklightSyncBarrierLocked(VdiState &state)
+{
+	pthread_mutex_lock(&g_bl_lock);
+	const uint32_t latestReq = (g_bl.lastRequestedGen == g_bl.barrierGen) ?
+		g_bl.lastRequestedLevel : 0u;
+	g_bl.syncBlocked = true;
+	g_bl.panelReadyForAsync = false;
+	g_bl.pendingValid = false;
+	g_bl.pendingLevel = 0u;
+	g_bl.lastRequestedLevel = 0u;
+	g_bl.barrierGen++;
+	g_bl.syncBarrierCount++;
+	while (g_bl.writeInFlight)
+		pthread_cond_wait(&g_bl_cv, &g_bl_lock);
+	struct dijun_vdi &kms = state.displays[0].kms;
+	if (g_bl.lastAsyncCommitSeq != g_bl.syncedSeq) {
+		kms.mi_disp_hbm_enabled = g_bl.hbmHwState;
+		if (latestReq > 0u) {
+			kms.cur_backlight_level = latestReq;
+			kms.cur_backlight_known = 1;
+		} else if (g_bl.lastWrittenLevel > 0u) {
+			kms.cur_backlight_level = g_bl.lastWrittenLevel;
+			kms.cur_backlight_known = 1;
+		}
+		g_bl.syncedSeq = g_bl.lastAsyncCommitSeq;
+	} else if (latestReq > 0u) {
+		kms.cur_backlight_level = latestReq;
+		kms.cur_backlight_known = 1;
+	}
+	pthread_mutex_unlock(&g_bl_lock);
+}
+
+void ReleaseBacklightSyncBarrierLocked(VdiState &state)
+{
+	const struct dijun_vdi &kms = state.displays[0].kms;
+	const bool ready = PanelReadyForAsyncBacklightLocked(kms);
+
+	pthread_mutex_lock(&g_bl_lock);
+	g_bl.syncBlocked = false;
+	g_bl.panelReadyForAsync = ready;
+	g_bl.thermalBlCapPct = dijun_vdi_thermal_effective_bl_cap_pct(&kms);
+	g_bl.hbmHwState = kms.mi_disp_hbm_enabled;
+	pthread_cond_broadcast(&g_bl_cv);
+	pthread_mutex_unlock(&g_bl_lock);
+}
+
+void StopBacklightWorker(void)
+{
+	pthread_t tid;
+	bool needJoin = false;
+
+	pthread_mutex_lock(&g_bl_lock);
+	g_bl.stopRequested = true;
+	g_bl.syncBlocked = true;
+	g_bl.panelReadyForAsync = false;
+	g_bl.pendingValid = false;
+	g_bl.pendingLevel = 0u;
+	tid = g_bl.thread;
+	needJoin = g_bl.threadStarted;
+	pthread_cond_broadcast(&g_bl_cv);
+	pthread_mutex_unlock(&g_bl_lock);
+	if (needJoin && !pthread_equal(pthread_self(), tid))
+		(void)pthread_join(tid, nullptr);
+	pthread_mutex_lock(&g_bl_lock);
+	g_bl.threadStarted = false;
+	g_bl.writeInFlight = false;
+	pthread_mutex_unlock(&g_bl_lock);
+}
+
 void *HotplugProbeThread(void *)
 {
 	const int window_ms = 60000;
@@ -2850,7 +4821,10 @@ int32_t InitLocked(VdiState &state)
 		return HDF_FAIL;
 	}
 	primary.connected = true;
+	(void)dijun_vdi_reload_color_effect_state(&primary.kms);
 	(void)dijun_vdi_wb_init(&state.wbEngine, primary.kms.fd);
+	EnsureBacklightWorkerLocked(state);
+	SyncBacklightAsyncPolicyLocked(state);
 	SyncVsyncKmsSnapshotLocked(state);
 	judge_ok("init_done", "stage=ok inline mode_count=%u", primary.kms.mode_count);
 	return HDF_OK;
@@ -3080,6 +5054,10 @@ const char *PowerStatusName(int32_t s)
 		return "SUSPEND(DOZE_SUSPEND)";
 	case 3:
 		return "OFF";
+	case 4:
+		return "OFF_FAKE";
+	case 5:
+		return "PRE_ON";
 	case 7:
 		return "DOZE";
 	case 8:
@@ -3353,6 +5331,69 @@ uint32_t dijun_vdi_transform_to_drm_for_test(int32_t ohosTransform)
 	return TransformToDrm(static_cast<TransformType>(ohosTransform));
 }
 
+int dijun_vdi_evdev_id_allowed_for_test(uint16_t bustype, uint16_t vendor,
+	uint16_t product, uint16_t version)
+{
+	struct input_id id{};
+	id.bustype = bustype;
+	id.vendor = vendor;
+	id.product = product;
+	id.version = version;
+	if (id.bustype == BUS_VIRTUAL)
+		return 0;
+	return TouchIsKnownVirtualVidPid(&id) ? 0 : 1;
+}
+
+int dijun_vdi_sysfs_evdev_kind_for_test(const char *sysfsRoot, const char *evName,
+	ssize_t (*readlinkFn)(const char *, char *, size_t, void *), void *user)
+{
+	TouchEvdevProbeOps ops{};
+	ops.readlink_fn = readlinkFn;
+	ops.user = user;
+	return TouchProbeSysfsEvdevKind(sysfsRoot, evName, readlinkFn != nullptr ? &ops : nullptr);
+}
+
+int dijun_vdi_touch_evdev_should_accept_for_test(int fd, const char *sysfsRoot,
+	const char *evName,
+	int (*getId)(int, struct input_id *, void *),
+	int (*getName)(int, char *, size_t, void *),
+	int (*getPhys)(int, char *, size_t, void *),
+	int (*getProp)(int, unsigned char *, size_t, void *),
+	int (*getAbsBits)(int, unsigned char *, size_t, void *),
+	ssize_t (*readlinkFn)(const char *, char *, size_t, void *),
+	void *user, int *reasonOut)
+{
+	TouchEvdevProbeOps ops{};
+	ops.get_id = getId;
+	ops.get_name = getName;
+	ops.get_phys = getPhys;
+	ops.get_prop = getProp;
+	ops.get_abs_bits = getAbsBits;
+	ops.readlink_fn = readlinkFn;
+	ops.user = user;
+	return TouchEvdevShouldAccept(fd, sysfsRoot, evName, &ops, reasonOut) ? 1 : 0;
+}
+
+int dijun_vdi_open_touch_evdev_from_roots_for_test(const char *devDir, const char *sysfsRoot)
+{
+	return OpenTouchscreenInputFdFromRoots(devDir, sysfsRoot, nullptr);
+}
+
+uint32_t dijun_vdi_get_edge_diag_count_for_test(void)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	return state.edgeDiagCount;
+}
+
+void dijun_vdi_reset_edge_diag_for_test(void)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	state.edgeDiagCount = 0u;
+	std::memset(state.edgeDiag, 0, sizeof(state.edgeDiag));
+}
+
 int dijun_vdi_rebind_aod_ipc_for_test(const char *sockPath, const char *touchPath)
 {
 	VdiState &state = State();
@@ -3535,6 +5576,227 @@ void dijun_vdi_set_dp_extended_override_for_test(int val)
 	g_dpExtendedOverride.store(val, std::memory_order_relaxed);
 }
 
+void dijun_vdi_set_dp_mirror_mode_override_for_test(int val)
+{
+	g_dpMirrorModeOverride.store(val, std::memory_order_relaxed);
+}
+
+void dijun_vdi_set_fp_anim_paths_for_test(const char *rootDir, const char *themeOverride)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	dijun_vdi_fp_anim_set_paths(&state.displays[0].kms, rootDir, themeOverride);
+}
+
+void dijun_vdi_set_native_aod_paths_for_test(const char *framePath, const char *statusPath,
+	uint32_t maxOprPpm, uint64_t maxAgeNs)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	struct dijun_vdi &kms = state.displays[0].kms;
+	dijun_vdi_native_aod_set_paths(&kms, framePath, statusPath);
+	kms.native_aod_max_opr_ppm = maxOprPpm;
+	kms.native_aod_max_age_ns = maxAgeNs;
+	kms.native_aod_frame_active = 0u;
+	kms.native_aod_last_used = 0u;
+	kms.native_aod_frame_seq = 0u;
+	kms.native_aod_latched_seq = 0u;
+	kms.native_aod_hit_count = 0u;
+	kms.native_aod_fallback_count = 0u;
+}
+
+void dijun_vdi_get_native_aod_stats_for_test(uint32_t *outActive, uint32_t *outLastUsed,
+	uint32_t *outLatchedSeq, uint32_t *outHitCount, uint32_t *outFallbackCount,
+	uint32_t *outPowerMode, uint32_t *outAodFbId, uint32_t *outOprPpm,
+	uint32_t *outCenterPixel, int32_t *outClkDx, int32_t *outClkDy)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	const struct dijun_vdi &kms = state.displays[0].kms;
+	if (outActive != nullptr)
+		*outActive = kms.native_aod_frame_active;
+	if (outLastUsed != nullptr)
+		*outLastUsed = kms.native_aod_last_used;
+	if (outLatchedSeq != nullptr)
+		*outLatchedSeq = kms.native_aod_latched_seq;
+	if (outHitCount != nullptr)
+		*outHitCount = kms.native_aod_hit_count;
+	if (outFallbackCount != nullptr)
+		*outFallbackCount = kms.native_aod_fallback_count;
+	if (outPowerMode != nullptr)
+		*outPowerMode = kms.power_mode;
+	if (outAodFbId != nullptr)
+		*outAodFbId = kms.aod_fb_id[kms.aod_front_idx & 1u];
+	if (outOprPpm != nullptr)
+		*outOprPpm = kms.aod_last_opr_ppm;
+	if (outCenterPixel != nullptr)
+		*outCenterPixel = kms.aod_last_stats.center_pixel;
+	if (outClkDx != nullptr)
+		*outClkDx = kms.aod_last_stats.clock_dx;
+	if (outClkDy != nullptr)
+		*outClkDy = kms.aod_last_stats.clock_dy;
+}
+
+void dijun_vdi_set_aod_shift_step_for_test(uint32_t step)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	state.displays[0].kms.aod_shift_step = step;
+}
+
+int dijun_vdi_fp_anim_step_for_test(void)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	struct dijun_vdi &kms = state.displays[0].kms;
+	kms.urgent_wake_cb = OnKmsUrgentWakePending;
+	kms.urgent_wake_user = &state;
+	kms.vblank_gate_cb = OnKmsVblankGate;
+	kms.vblank_gate_user = reinterpret_cast<void *>(static_cast<uintptr_t>(0u));
+	int rc = dijun_vdi_fp_anim_step(&kms);
+	state.fpAnimActiveFlag.store(kms.fp_anim_active != 0u, std::memory_order_release);
+	state.fpAnimStepStartMs.store(kms.fp_anim_step_start_ms, std::memory_order_release);
+	return rc;
+}
+
+void dijun_vdi_get_r4p8_d1_stats_for_test(uint32_t *outCoalescedPairs,
+	uint32_t *outUrgentYields, uint32_t *outHbmBoosts, uint32_t *outHbmRestores,
+	uint32_t *outPartialBlits, uint32_t *outDozeBlMode, uint32_t *outAodMaxDwellMs)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	const struct dijun_vdi &kms = state.displays[0].kms;
+	if (outCoalescedPairs != nullptr)
+		*outCoalescedPairs = state.aodIpcCoalescedPairs.load(std::memory_order_relaxed);
+	if (outUrgentYields != nullptr)
+		*outUrgentYields = state.urgentWakeYields.load(std::memory_order_relaxed) +
+			kms.post_off_preempt_yields;
+	if (outHbmBoosts != nullptr)
+		*outHbmBoosts = kms.fp_anim_hbm_boost_count;
+	if (outHbmRestores != nullptr)
+		*outHbmRestores = kms.fp_anim_hbm_restore_count;
+	if (outPartialBlits != nullptr)
+		*outPartialBlits = kms.fp_anim_partial_blits;
+	if (outDozeBlMode != nullptr)
+		*outDozeBlMode = kms.aod_doze_bl_mode;
+	if (outAodMaxDwellMs != nullptr)
+		*outAodMaxDwellMs = kms.aod_max_dwell_ms;
+}
+
+void dijun_vdi_reset_r4p8_d1_stats_for_test(void)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	state.aodIpcCoalescedPairs.store(0u, std::memory_order_relaxed);
+	state.urgentWakeYields.store(0u, std::memory_order_relaxed);
+	state.displays[0].kms.post_off_preempt_yields = 0u;
+	state.displays[0].kms.fp_anim_hbm_boost_count = 0u;
+	state.displays[0].kms.fp_anim_hbm_restore_count = 0u;
+	state.displays[0].kms.fp_anim_partial_blits = 0u;
+	state.displays[0].kms.aod_short_dwell_ignored = 0u;
+}
+
+void dijun_vdi_drain_aod_ipc_fd_for_test(int ipcFd)
+{
+	VdiState &state = State();
+	DrainAodIpcSocket(state, ipcFd);
+}
+
+void dijun_vdi_get_mode_state_for_test(uint32_t devId, uint32_t *outActiveMode,
+	uint32_t *outTargetMode, uint8_t *outDeferredPending,
+	uint32_t *outDeferredFailCount, uint32_t *outDeferredTimeoutFlushes,
+	uint32_t *outAsyncQueueFullRejects)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = GetDisplayLocked(state, devId);
+	if (disp == nullptr)
+		return;
+	(void)dijun_vdi_get_active_mode(&disp->kms, outActiveMode, outTargetMode, outDeferredPending);
+	if (outDeferredFailCount != nullptr)
+		*outDeferredFailCount = disp->kms.deferred_modeset_fail_count;
+	if (outDeferredTimeoutFlushes != nullptr)
+		*outDeferredTimeoutFlushes = disp->kms.deferred_modeset_timeout_flushes;
+	if (outAsyncQueueFullRejects != nullptr)
+		*outAsyncQueueFullRejects = state.asyncModeQueueFullRejects.load(std::memory_order_acquire);
+}
+
+void dijun_vdi_get_native_aod_p105_stats_for_test(uint32_t *outStagedHits,
+	uint32_t *outDeferredStatusFlushes)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	if (outStagedHits != nullptr)
+		*outStagedHits = state.displays[0].kms.native_aod_staged_hit_count;
+	if (outDeferredStatusFlushes != nullptr)
+		*outDeferredStatusFlushes = state.displays[0].kms.native_aod_deferred_status_flushes;
+}
+
+void dijun_vdi_get_fp_anim_stats_for_test(uint32_t *outActive, uint32_t *outFrameCount,
+	uint32_t *outFramesCommitted, int32_t *outCenterX, int32_t *outCenterY,
+	uint32_t *outHbmSpot, uint32_t *outStartCount, uint32_t *outStopCount)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	const struct dijun_vdi &kms = state.displays[0].kms;
+	if (outActive != nullptr)
+		*outActive = kms.fp_anim_active;
+	if (outFrameCount != nullptr)
+		*outFrameCount = kms.fp_anim_cache.frame_count;
+	if (outFramesCommitted != nullptr)
+		*outFramesCommitted = kms.fp_anim_frames_committed;
+	if (outCenterX != nullptr)
+		*outCenterX = kms.fp_anim_last_stats.center_x;
+	if (outCenterY != nullptr)
+		*outCenterY = kms.fp_anim_last_stats.center_y;
+	if (outHbmSpot != nullptr)
+		*outHbmSpot = kms.fp_anim_last_stats.oled_hbm_spot;
+	if (outStartCount != nullptr)
+		*outStartCount = kms.fp_anim_start_count;
+	if (outStopCount != nullptr)
+		*outStopCount = kms.fp_anim_stop_count;
+}
+
+void dijun_vdi_flush_backlight_worker_for_test(void)
+{
+	pthread_mutex_lock(&g_bl_lock);
+	while (g_bl.threadStarted && !g_bl.stopRequested &&
+	       (g_bl.writeInFlight ||
+		(g_bl.pendingValid && g_bl.panelReadyForAsync && !g_bl.syncBlocked))) {
+		pthread_cond_wait(&g_bl_cv, &g_bl_lock);
+	}
+	pthread_mutex_unlock(&g_bl_lock);
+}
+
+void dijun_vdi_get_p01_stats_for_test(uint32_t *outAsyncEnq, uint32_t *outAsyncCoalesced,
+	uint32_t *outAsyncFlushed, uint32_t *outDirectUnlocked, uint32_t *outSyncBarriers,
+	uint32_t *outTmCreates, uint32_t *outTmCacheHits,
+	uint32_t *outDpDiagSnapshots, uint32_t *outDpAfbcSkips)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	pthread_mutex_lock(&g_bl_lock);
+	if (outAsyncEnq != nullptr)
+		*outAsyncEnq = g_bl.asyncEnqueuedCount;
+	if (outAsyncCoalesced != nullptr)
+		*outAsyncCoalesced = g_bl.asyncCoalescedCount;
+	if (outAsyncFlushed != nullptr)
+		*outAsyncFlushed = g_bl.asyncFlushedCount;
+	if (outDirectUnlocked != nullptr)
+		*outDirectUnlocked = g_bl.directUnlockedCount;
+	if (outSyncBarriers != nullptr)
+		*outSyncBarriers = g_bl.syncBarrierCount;
+	pthread_mutex_unlock(&g_bl_lock);
+	if (outTmCreates != nullptr)
+		*outTmCreates = state.displays[0].kms.prepq_tm_blob_creates;
+	if (outTmCacheHits != nullptr)
+		*outTmCacheHits = state.displays[0].kms.prepq_tm_blob_cache_hits;
+	if (outDpDiagSnapshots != nullptr)
+		*outDpDiagSnapshots = state.displays[1].kms.dp_diag_snapshot_count;
+	if (outDpAfbcSkips != nullptr)
+		*outDpAfbcSkips = state.displays[1].kms.dp_mirror_afbc_scaler_skips;
+}
+
 void dijun_vdi_ltpo_phaseb_set_poll_ms_for_test(int pollMs)
 {
 	g_ltpoPollMsOverride.store(pollMs, std::memory_order_relaxed);
@@ -3551,9 +5813,22 @@ void dijun_vdi_ltpo_phaseb_tick_for_test(void)
 	{
 		std::lock_guard<std::mutex> guard(state.lock);
 		DrainLtpoInFlightLocked(state, false);
+		SyncBacklightAsyncPolicyLocked(state);
 	}
 	if (RunLtpoPhaseBStep(state))
 		(void)RunLtpoPhaseBStep(state);
+	{
+		std::lock_guard<std::mutex> guard(state.lock);
+		DrainLtpoInFlightLocked(state, false);
+		SyncBacklightAsyncPolicyLocked(state);
+	}
+	if (RunLtpoPhaseBStep(state))
+		(void)RunLtpoPhaseBStep(state);
+	{
+		std::lock_guard<std::mutex> guard(state.lock);
+		DrainLtpoInFlightLocked(state, false);
+		SyncBacklightAsyncPolicyLocked(state);
+	}
 }
 
 int32_t dijun_vdi_entry_set_color_transform(uint32_t devId, const float *matrix, uint32_t count)
@@ -3566,7 +5841,11 @@ int32_t dijun_vdi_entry_set_color_transform(uint32_t devId, const float *matrix,
 	DisplaySlot *disp = GetDisplayLocked(state, devId);
 	if (disp == nullptr || disp->isVirtualWb)
 		return HDF_INVALID;
+	const uint32_t prevPostpqDef = disp->kms.postpq_deferred_count;
 	int rc = dijun_vdi_set_color_transform(&disp->kms, matrix, count);
+	if (devId == 0u && disp->kms.postpq_deferred_count != prevPostpqDef &&
+	    ShouldArmPostpqFlushLocked(disp->kms))
+		SignalLtpoFrameActivity(state, 64u);
 	return rc == 0 ? HDF_OK : (rc == -EINVAL ? HDF_INVALID : HDF_FAIL);
 }
 
@@ -3584,10 +5863,11 @@ int32_t dijun_vdi_entry_arm_wb0_clone(const BufferHandle &buffer, int32_t *outWb
 	DisplaySlot &dpSlot = state.displays[1];
 	if (!dpSlot.hwConnected || dpSlot.kms.init_state <= 0)
 		return HDF_INVALID;
+	const int32_t normFmt = NormalizeComposerPixelFormat(buffer.format);
 	struct dijun_vdi_client_buffer wbBuf{
-		buffer.fd, buffer.width, buffer.height, buffer.stride, buffer.format
+		buffer.fd, buffer.width, buffer.height, buffer.stride, normFmt
 	};
-	const uint64_t mod = dijun_bh_extract_drm_modifier(buffer);
+	const uint64_t mod = ResolveComposerBufferModifier(buffer, buffer.fd, normFmt, "ArmWb0Clone", 1u);
 	int rc = dijun_vdi_wb0_arm_clone(&dpSlot.kms, &state.wbEngine, &wbBuf, mod, outWbFence);
 	if (rc == -ENOTSUP)
 		return HDF_NOT_SUPPORT;
@@ -3597,6 +5877,15 @@ int32_t dijun_vdi_entry_arm_wb0_clone(const BufferHandle &buffer, int32_t *outWb
 uint32_t dijun_vdi_get_vsync_einval_count_for_test(void)
 {
 	return State().vsyncEinvalCount.load(std::memory_order_relaxed);
+}
+
+uint64_t dijun_vdi_get_vsync_modeset_gen_for_test(uint32_t devId)
+{
+	VdiState &state = State();
+	if (devId >= kMaxDisplays)
+		return 0ULL;
+	std::lock_guard<std::mutex> vguard(state.vsyncLock);
+	return state.vsyncModesetGen[devId];
 }
 
 void dijun_vdi_flush_async_mode_cbs_for_test(void)
@@ -3946,16 +6235,13 @@ int32_t GetDisplayMode(uint32_t devId, uint32_t &modeId)
 	return HDF_OK;
 }
 
-int32_t SetDisplayMode(uint32_t devId, uint32_t modeId)
+static int32_t SetDisplayModeLocked(VdiState &state, uint32_t devId, uint32_t modeId,
+	bool *outArmDeferredFlush)
 {
-	static std::atomic<uint32_t> setModeEnterCount{0};
-	const uint32_t enterSeq = setModeEnterCount.fetch_add(1, std::memory_order_relaxed) + 1u;
-	if (enterSeq <= DIJUN_VDI_FRAME_LOG_BURST)
-		vlog("enter SetDisplayMode");
-	VdiState &state = State();
-	std::lock_guard<std::mutex> guard(state.lock);
 	int32_t rc;
 
+	if (outArmDeferredFlush != nullptr)
+		*outArmDeferredFlush = false;
 	if (!Ready(state) && InitLocked(state) != HDF_OK) {
 		fail_line("SetDisplayMode", "init", state.displays[0].kms.fail_errno, HDF_FAIL);
 		judge_line("set_mode", HDF_FAIL,
@@ -3969,11 +6255,19 @@ int32_t SetDisplayMode(uint32_t devId, uint32_t modeId)
 		judge_line("set_mode", HDF_INVALID, EINVAL, "step=arg-dev-id dev=%u", devId);
 		return HDF_INVALID;
 	}
-	if (devId == 0u)
+	if (devId == 0u) {
 		DrainLtpoInFlightLocked(state, true);
+		const uint64_t nowMs = dijun_sys_now_ns() / 1000000ULL;
+		if (disp->kms.thermal_last_poll_ms == 0ULL || nowMs < disp->kms.thermal_last_poll_ms ||
+		    (nowMs - disp->kms.thermal_last_poll_ms) >= 250ULL) {
+			(void)dijun_vdi_refresh_thermal_scene_cap(&disp->kms, nowMs);
+		}
+	}
 	const uint32_t prevHwMode = disp->kms.hw_mode;
 	const uint32_t prevSelMode = disp->kms.selected_mode;
 	const uint32_t prevExec = disp->kms.modeset_exec_count;
+	const uint8_t prevDef = disp->kms.deferred_modeset_pending;
+	const uint32_t prevDefId = disp->kms.deferred_mode_id;
 	rc = dijun_vdi_set_mode(&disp->kms, modeId);
 	if (rc != 0) {
 		int32_t out = modeId >= disp->kms.mode_count ? HDF_INVALID : HDF_FAIL;
@@ -3986,57 +6280,102 @@ int32_t SetDisplayMode(uint32_t devId, uint32_t modeId)
 		return out;
 	}
 	if (disp->kms.hw_mode != prevHwMode || disp->kms.selected_mode != prevSelMode ||
-	    disp->kms.modeset_exec_count != prevExec) {
-		if (devId < kMaxDisplays) {
-			std::lock_guard<std::mutex> vguard(state.vsyncLock);
-			state.vsyncModesetGen[devId]++;
-		}
-		SyncVsyncKmsSnapshotLocked(state);
+	    disp->kms.modeset_exec_count != prevExec ||
+	    disp->kms.deferred_modeset_pending != prevDef ||
+	    disp->kms.deferred_mode_id != prevDefId) {
+		NotifyModesetAppliedLocked(state, devId);
 		if (disp->kms.modeset_exec_count <= 10u ||
 		    (disp->kms.modeset_exec_count % 50u) == 0u)
 			judge_ok("set_mode", "dev=%u mode_id=%u exec=%u coalesced=%u",
 				devId, modeId, disp->kms.modeset_exec_count,
 				disp->kms.modeset_coalesced_count);
 	}
+	if (devId == 0u && disp->kms.deferred_modeset_pending != 0u && outArmDeferredFlush != nullptr)
+		*outArmDeferredFlush = true;
 	return HDF_OK;
+}
+
+int32_t SetDisplayMode(uint32_t devId, uint32_t modeId)
+{
+	static std::atomic<uint32_t> setModeEnterCount{0};
+	const uint32_t enterSeq = setModeEnterCount.fetch_add(1, std::memory_order_relaxed) + 1u;
+	if (enterSeq <= DIJUN_VDI_FRAME_LOG_BURST)
+		vlog("enter SetDisplayMode");
+	VdiState &state = State();
+	bool armDeferredFlush = false;
+	int32_t rc;
+	{
+		std::lock_guard<std::mutex> guard(state.lock);
+		rc = SetDisplayModeLocked(state, devId, modeId, &armDeferredFlush);
+	}
+	if (rc == HDF_OK && armDeferredFlush)
+		SignalLtpoFrameActivity(state, 64u);
+	return rc;
 }
 
 int32_t SetDisplayModeAsync(uint32_t devId, uint32_t modeId, ModeCallback cb, void *data)
 {
-	uint64_t period = 0;
-	int32_t rc = SetDisplayMode(devId, modeId);
-
-	if (rc != HDF_OK)
-		return rc;
-	if (cb == nullptr)
-		return HDF_OK;
-
 	VdiState &state = State();
+	uint64_t period = 0;
 	bool queuedAsync = false;
+	bool armDeferredFlush = false;
 	int wakeFd = -1;
+	int32_t rc = HDF_OK;
 	{
 		std::lock_guard<std::mutex> guard(state.lock);
-		DisplaySlot *disp = GetDisplayLocked(state, devId);
-		if (disp != nullptr)
-			period = dijun_vdi_get_mode_period_ns(&disp->kms, modeId);
-		EnsureLtpoPhaseBWorkerLocked(state);
-		{
+		if (cb != nullptr) {
+			EnsureLtpoPhaseBWorkerLocked(state);
 			std::lock_guard<std::mutex> lguard(state.ltpoLock);
 			if (state.ltpoThreadStarted && !state.ltpoStopRequested &&
-			    g_unloading.load() == 0) {
-				if (state.asyncModeCount >= kAsyncModeQueueCap) {
-					state.asyncModeHead = (state.asyncModeHead + 1u) % kAsyncModeQueueCap;
-					state.asyncModeCount--;
-				}
-				const uint32_t tail = (state.asyncModeHead + state.asyncModeCount) %
-					kAsyncModeQueueCap;
-				state.asyncModeQ[tail] = {cb, data, modeId, period};
-				state.asyncModeCount++;
+			    g_unloading.load() == 0 &&
+			    state.asyncModeCount >= kAsyncModeQueueCap) {
+				/*
+				 * R4P9 P1-04: Never silently overwrite/drop pending async ModeCallbacks.
+				 * Wake worker and reject explicitly BEFORE mutating mode state so logical
+				 * and physical refresh periods never desync.
+				 */
+				state.asyncModeQueueFullRejects.fetch_add(1u, std::memory_order_release);
 				wakeFd = state.ltpoWakeEventFd;
-				queuedAsync = true;
+				vlog("SetDisplayModeAsync rejected dev=%u mode=%u reason=queue-full cap=%u",
+					devId, modeId, kAsyncModeQueueCap);
+				rc = HDF_FAIL;
+			}
+		}
+		if (rc == HDF_OK) {
+			rc = SetDisplayModeLocked(state, devId, modeId, &armDeferredFlush);
+			if (rc == HDF_OK && cb != nullptr) {
+				DisplaySlot *disp = GetDisplayLocked(state, devId);
+				if (disp != nullptr)
+					period = dijun_vdi_get_mode_period_ns(&disp->kms, modeId);
+				std::lock_guard<std::mutex> lguard(state.ltpoLock);
+				if (state.ltpoThreadStarted && !state.ltpoStopRequested &&
+				    g_unloading.load() == 0) {
+					if (state.asyncModeCount >= kAsyncModeQueueCap) {
+						state.asyncModeQueueFullRejects.fetch_add(1u,
+							std::memory_order_release);
+						wakeFd = state.ltpoWakeEventFd;
+						rc = HDF_FAIL;
+					} else {
+						const uint32_t tail = (state.asyncModeHead + state.asyncModeCount) %
+							kAsyncModeQueueCap;
+						state.asyncModeQ[tail] = {cb, data, modeId, period};
+						state.asyncModeCount++;
+						wakeFd = state.ltpoWakeEventFd;
+						queuedAsync = true;
+					}
+				}
 			}
 		}
 	}
+	if (armDeferredFlush)
+		SignalLtpoFrameActivity(state, 64u);
+	if (rc != HDF_OK) {
+		if (wakeFd >= 0)
+			SignalEventFd(wakeFd);
+		return rc;
+	}
+	if (cb == nullptr)
+		return HDF_OK;
 	if (queuedAsync) {
 		SignalEventFd(wakeFd);
 		return HDF_OK;
@@ -4140,7 +6479,7 @@ int32_t GetPanelPowerStatus(uint32_t devId, V1_4::PanelPowerStatus &status)
 		(void)dijun_vdi_aod_tick_and_guard(&disp->kms);
 	if (dijun_vdi_get_power(&disp->kms, &value) != 0)
 		return HDF_FAIL;
-	status = (value == 0 || value == 1 || value == 7) ?
+	status = (value == 0 || value == 1 || value == 5 || value == 7) ?
 		V1_4::PANEL_POWER_STATUS_ON : V1_4::PANEL_POWER_STATUS_OFF;
 	return HDF_OK;
 }
@@ -4149,9 +6488,16 @@ int32_t SetDisplayPowerStatus(uint32_t devId, V1_0::DispPowerStatus status)
 {
 	vlog("enter SetDisplayPowerStatus");
 	VdiState &state = State();
-	std::lock_guard<std::mutex> guard(state.lock);
 	const int32_t rawStatus = static_cast<int32_t>(status);
+	UrgentPowerWaiterGuard urgentGuard(state, devId == 0u && (rawStatus == 0 || rawStatus == 5));
+	std::unique_lock<std::mutex> guard(state.lock);
+	urgentGuard.Release();
 	int rc;
+	bool flushNativeStatus = false;
+	struct dijun_native_aod_status_snap nativeStatusSnap;
+	char nativeStatusPath[256];
+	std::memset(&nativeStatusSnap, 0, sizeof(nativeStatusSnap));
+	nativeStatusPath[0] = '\0';
 
 	DisplaySlot *disp = GetDisplayLocked(state, devId);
 	if (disp == nullptr) {
@@ -4164,7 +6510,8 @@ int32_t SetDisplayPowerStatus(uint32_t devId, V1_0::DispPowerStatus status)
 		return HDF_NOT_SUPPORT;
 	}
 	if (rawStatus != 0 && rawStatus != 1 && rawStatus != 2 &&
-	    rawStatus != 3 && rawStatus != 7 && rawStatus != 8) {
+	    rawStatus != 3 && rawStatus != 4 && rawStatus != 5 &&
+	    rawStatus != 7 && rawStatus != 8) {
 		vlog("SetDisplayPowerStatus unsupported status=%d", rawStatus);
 		fail_line("SetDisplayPowerStatus", "arg-status", EINVAL, HDF_NOT_SUPPORT);
 		judge_line("set_power", HDF_NOT_SUPPORT, EINVAL, "step=arg-status status=%d",
@@ -4172,11 +6519,22 @@ int32_t SetDisplayPowerStatus(uint32_t devId, V1_0::DispPowerStatus status)
 		return HDF_NOT_SUPPORT;
 	}
 	vlog("SetDisplayPowerStatus dev=%u status=%s", devId, PowerStatusName(rawStatus));
-	if (devId == 0u)
+	disp->lastPrepareHadZeroLayers = false;
+	if (rawStatus == 2 || rawStatus == 3 || rawStatus == 4 || rawStatus == 8)
+		disp->kms.frame_prepare_in_flight = 0u;
+	const bool useBlBarrier = (devId == 0u);
+	if (useBlBarrier) {
+		EnsureBacklightWorkerLocked(state);
+		AcquireBacklightSyncBarrierLocked(state);
 		DrainLtpoInFlightLocked(state, true);
+	}
 	disp->kms.vblank_gate_cb = OnKmsVblankGate;
 	disp->kms.vblank_gate_user = reinterpret_cast<void *>(static_cast<uintptr_t>(devId));
-	if (rawStatus == 2 || rawStatus == 3 || rawStatus == 8) {
+	if (devId == 0u) {
+		disp->kms.urgent_wake_cb = OnKmsUrgentWakePending;
+		disp->kms.urgent_wake_user = &state;
+	}
+	if (rawStatus == 2 || rawStatus == 3 || rawStatus == 4 || rawStatus == 8) {
 		{
 			std::lock_guard<std::mutex> vguard(state.vsyncLock);
 			state.vsyncPoweringDown[devId] = true;
@@ -4184,15 +6542,15 @@ int32_t SetDisplayPowerStatus(uint32_t devId, V1_0::DispPowerStatus status)
 		OnKmsVblankGate(reinterpret_cast<void *>(static_cast<uintptr_t>(devId)), 1, 0);
 	}
 	if (devId == 1) {
-		if (rawStatus == 0)
+		if (rawStatus == 0 || rawStatus == 5)
 			disp->explicitPowerOff = false;
 		else
 			disp->explicitPowerOff = true;
 	}
-	if (devId == 1 && (rawStatus == 1 || rawStatus == 2 || rawStatus == 7 || rawStatus == 8)) {
+	if (devId == 1 && (rawStatus == 1 || rawStatus == 2 || rawStatus == 4 || rawStatus == 7 || rawStatus == 8)) {
 		rc = dijun_vdi_power_off(&disp->kms);
 	} else {
-		if (rawStatus == 0 && disp->kms.has_cmdlist_rch_pool) {
+		if ((devId == 0u || rawStatus == 0 || rawStatus == 5) && disp->kms.has_cmdlist_rch_pool) {
 			const uint16_t otherMask = static_cast<uint16_t>(((devId == 0u) ?
 				((state.displays[1].hwConnected && state.displays[1].kms.powered_on) ?
 				 state.displays[1].kms.active_rch_mask : 0u) :
@@ -4207,10 +6565,31 @@ int32_t SetDisplayPowerStatus(uint32_t devId, V1_0::DispPowerStatus status)
 			disp->kms.last_client_rch_id = dijun_dpu_pick_rch_from_pool(
 				0, 0, 0, w, h, w, h, &fv, &fg);
 		}
+		if (devId == 0u) {
+			disp->kms.native_aod_defer_status_write = 1u;
+			disp->kms.native_aod_status_dirty = 0u;
+		}
 		rc = dijun_vdi_set_power_status(&disp->kms, rawStatus);
+		if (devId == 0u) {
+			if (disp->kms.native_aod_status_dirty != 0u) {
+				nativeStatusSnap = disp->kms.native_aod_pending_status;
+				(void)snprintf(nativeStatusPath, sizeof(nativeStatusPath), "%s",
+					disp->kms.native_aod_pending_status_path);
+				disp->kms.native_aod_status_dirty = 0u;
+				disp->kms.native_aod_deferred_status_flushes++;
+				flushNativeStatus = true;
+			}
+			disp->kms.native_aod_defer_status_write = 0u;
+		}
+	}
+	if (devId == 0u) {
+		state.fpAnimActiveFlag.store(disp->kms.fp_anim_active != 0u, std::memory_order_release);
+		state.fpAnimStepStartMs.store(disp->kms.fp_anim_step_start_ms, std::memory_order_release);
 	}
 	if (rc != 0) {
 		SyncVsyncKmsSnapshotLocked(state);
+		if (useBlBarrier)
+			ReleaseBacklightSyncBarrierLocked(state);
 		int err = disp->kms.fail_errno != 0 ? disp->kms.fail_errno :
 			(rc < 0 ? -rc : EIO);
 		vlog("power dev=%u status=%d failed rc=%d stage=%s errno=%d", devId, rawStatus, rc,
@@ -4222,17 +6601,31 @@ int32_t SetDisplayPowerStatus(uint32_t devId, V1_0::DispPowerStatus status)
 			disp->kms.fb_id[0], disp->kms.fb_id[1]);
 		return HDF_FAIL;
 	}
-	if (rawStatus == 2 || rawStatus == 3 || rawStatus == 8)
+	disp->staleMixedHoldCount = 0ULL;
+	if (rawStatus == 2 || rawStatus == 3 || rawStatus == 4 || rawStatus == 8 ||
+	    disp->kms.power_mode == DPU_POWER_MODE_OFF) {
 		ClearPendingReleaseFences(*disp);
+		disp->lastCommitMode = 0u;
+		disp->lastMixedResolvedCount = 0u;
+	}
 	SyncVsyncKmsSnapshotLocked(state);
-	if (devId == 0u && rawStatus == 0) {
+	if (useBlBarrier)
+		ReleaseBacklightSyncBarrierLocked(state);
+	if (devId == 0u && (rawStatus == 0 || rawStatus == 5)) {
+		if (disp->kms.frame_commit_count > 0u)
+			disp->kms.ltpo_last_frame_ns = dijun_sys_now_ns();
 		SignalLtpoWake(state);
 		if (disp->kms.wake_bl_gate_armed)
-			SignalLtpoFrameActivity(state, 125u);
+			SignalLtpoFrameActivity(state, rawStatus == 5 ? 55u : 125u);
+		else if (rawStatus == 0 && ShouldArmPostpqFlushLocked(disp->kms))
+			SignalLtpoFrameActivity(state, 64u);
 	}
 	judge_ok("set_power", "dev=%u status=%s mode_count=%u fb0=%u fb1=%u",
 		devId, PowerStatusName(rawStatus), disp->kms.mode_count,
 		disp->kms.fb_id[0], disp->kms.fb_id[1]);
+	guard.unlock();
+	if (flushNativeStatus && nativeStatusPath[0] != '\0')
+		dijun_vdi_native_aod_write_status_unlocked(nativeStatusPath, &nativeStatusSnap);
 	return HDF_OK;
 }
 
@@ -4262,25 +6655,154 @@ int32_t GetDisplayBacklight(uint32_t devId, uint32_t &level)
 int32_t SetDisplayBacklight(uint32_t devId, uint32_t level)
 {
 	VdiState &state = State();
-	std::lock_guard<std::mutex> guard(state.lock);
-	int rc;
 
-	if (devId == 1)
+	if (devId == 1) {
+		std::lock_guard<std::mutex> guard(state.lock);
 		return GetDisplayLocked(state, devId) != nullptr ? HDF_NOT_SUPPORT : HDF_INVALID;
+	}
 	if (devId != 0)
 		return HDF_INVALID;
+	if (level > DIJUN_BL_INPUT_MAX)
+		return HDF_INVALID;
+
+	/*
+	 * Alpha R4-B1 (P0-1) OLED Sync Hard Redline:
+	 * BRI == 0 MUST unconditionally acquire the synchronous barrier (cancel any
+	 * queued BRI > 0 and wait for any in-flight write to complete) before writing 0.
+	 */
+	if (level == 0u) {
+		std::lock_guard<std::mutex> guard(state.lock);
+		AcquireBacklightSyncBarrierLocked(state);
+		DrainLtpoInFlightLocked(state, true);
+		(void)dijun_vdi_aod_tick_and_guard(&state.displays[0].kms);
+		const int rc = dijun_vdi_backlight_set_for_vdi(&state.displays[0].kms, 0u);
+		ReleaseBacklightSyncBarrierLocked(state);
+		if (rc != 0) {
+			vlog("SetDisplayBacklight level=0 unavailable rc=%d", rc);
+			return rc == -EINVAL ? HDF_INVALID : HDF_NOT_SUPPORT;
+		}
+		return HDF_OK;
+	}
+
+	/*
+	 * Alpha R4-B1 (P0-1) Contention-Free Non-Zero Dimming Path:
+	 * 1. If Commit() holds state.lock, coalesce latest BRI > 0 under leaf blLock and
+	 *    wake blThread (<0.05ms return, zero blocking on DRM_IOCTL_MODE_ATOMIC).
+	 * 2. If state.lock is free and panel is in steady ON state, update lightweight
+	 *    metadata, release state.lock immediately, and write sysfs outside state.lock
+	 *    so concurrent Commit() never stalls on backlight sysfs I/O.
+	 */
+	std::unique_lock<std::mutex> guard(state.lock, std::try_to_lock);
+	if (!guard.owns_lock()) {
+		bool enqueued = false;
+
+		pthread_mutex_lock(&g_bl_lock);
+		if (g_bl.panelReadyForAsync && !g_bl.syncBlocked &&
+		    g_bl.threadStarted && !g_bl.stopRequested) {
+			if (g_bl.pendingValid)
+				g_bl.asyncCoalescedCount++;
+			g_bl.pendingLevel = level;
+			g_bl.pendingValid = true;
+			g_bl.lastRequestedLevel = level;
+			g_bl.lastRequestedGen = g_bl.barrierGen;
+			g_bl.asyncEnqueuedCount++;
+			pthread_cond_signal(&g_bl_cv);
+			enqueued = true;
+		}
+		pthread_mutex_unlock(&g_bl_lock);
+		if (enqueued) {
+			SignalLtpoWake(state);
+			return HDF_OK;
+		}
+		guard.lock();
+	}
+
+	EnsureBacklightWorkerLocked(state);
+	struct dijun_vdi &kms = state.displays[0].kms;
+	if (PanelReadyForAsyncBacklightLocked(kms)) {
+		bool runDirectUnlocked = false;
+		bool coalescedToWorker = false;
+		int localHbm = 0;
+		uint64_t startGen = 0ull;
+		uint32_t effBlCapPct = dijun_vdi_thermal_effective_bl_cap_pct(&kms);
+
+		dijun_vdi_phaseb_note_activity(&kms);
+
+		pthread_mutex_lock(&g_bl_lock);
+		g_bl.panelReadyForAsync = !g_bl.syncBlocked;
+		g_bl.thermalBlCapPct = effBlCapPct;
+		if (!g_bl.syncBlocked && !g_bl.writeInFlight) {
+			g_bl.writeInFlight = true;
+			g_bl.pendingValid = false;
+			g_bl.lastRequestedLevel = level;
+			g_bl.lastRequestedGen = g_bl.barrierGen;
+			localHbm = g_bl.hbmHwState;
+			startGen = g_bl.barrierGen;
+			g_bl.directUnlockedCount++;
+			runDirectUnlocked = true;
+		} else if (!g_bl.syncBlocked && g_bl.threadStarted && !g_bl.stopRequested) {
+			if (g_bl.pendingValid)
+				g_bl.asyncCoalescedCount++;
+			g_bl.pendingLevel = level;
+			g_bl.pendingValid = true;
+			g_bl.lastRequestedLevel = level;
+			g_bl.lastRequestedGen = g_bl.barrierGen;
+			g_bl.asyncEnqueuedCount++;
+			pthread_cond_signal(&g_bl_cv);
+			coalescedToWorker = true;
+		}
+		pthread_mutex_unlock(&g_bl_lock);
+		if (coalescedToWorker) {
+			kms.cur_backlight_level = level;
+			kms.cur_backlight_known = 1;
+			kms.pending_backlight_restore = 0;
+			guard.unlock();
+			SignalLtpoWake(state);
+			return HDF_OK;
+		}
+		if (runDirectUnlocked) {
+			const uint32_t writeLevel = dijun_vdi_thermal_clamp_level_pct(level, effBlCapPct);
+			if (writeLevel < level)
+				kms.thermal_bl_clamp_count++;
+			guard.unlock();
+			uint32_t writtenHw = 0u;
+			const int wrc = dijun_vdi_backlight_write_nonzero_standalone(
+				writeLevel, &localHbm, &writtenHw);
+			pthread_mutex_lock(&g_bl_lock);
+			g_bl.hbmHwState = localHbm;
+			if (wrc == 0) {
+				g_bl.lastWrittenLevel = level;
+				g_bl.lastWrittenHw = writtenHw;
+				g_bl.lastWrittenGen = startGen;
+				g_bl.lastAsyncCommitSeq++;
+			} else if (g_bl.lastRequestedLevel == level &&
+				   g_bl.lastRequestedGen == startGen) {
+				g_bl.lastRequestedLevel = 0u;
+			}
+			g_bl.writeInFlight = false;
+			pthread_cond_broadcast(&g_bl_cv);
+			pthread_mutex_unlock(&g_bl_lock);
+			if (wrc != 0) {
+				vlog("SetDisplayBacklight level=%u unavailable rc=%d", level, wrc);
+				return wrc == -EINVAL ? HDF_INVALID : HDF_NOT_SUPPORT;
+			}
+			SignalLtpoWake(state);
+			return HDF_OK;
+		}
+	}
+
+	AcquireBacklightSyncBarrierLocked(state);
 	DrainLtpoInFlightLocked(state, true);
-	(void)dijun_vdi_aod_tick_and_guard(&state.displays[0].kms);
-	rc = dijun_vdi_backlight_set_for_vdi(&state.displays[0].kms, level);
+	(void)dijun_vdi_aod_tick_and_guard(&kms);
+	const int rc = dijun_vdi_backlight_set_for_vdi(&kms, level);
+	ReleaseBacklightSyncBarrierLocked(state);
 	if (rc != 0) {
 		vlog("SetDisplayBacklight level=%u unavailable rc=%d", level, rc);
 		return rc == -EINVAL ? HDF_INVALID : HDF_NOT_SUPPORT;
 	}
-	if (level > 0u) {
-		SignalLtpoWake(state);
-		if (state.displays[0].kms.wake_bl_gate_armed)
-			SignalLtpoFrameActivity(state, 125u);
-	}
+	SignalLtpoWake(state);
+	if (kms.wake_bl_gate_armed)
+		SignalLtpoFrameActivity(state, kms.pre_on_active ? 55u : 125u);
 	return HDF_OK;
 }
 
@@ -4388,6 +6910,9 @@ int32_t SetDisplayClientBuffer(uint32_t devId, const BufferHandle &buffer, int32
 		dijun_vdi_close_owned_fence(fence);
 		return HDF_INVALID;
 	}
+	if (devId == 0u)
+		DrainLtpoInFlightLocked(state, true);
+	dijun_vdi_invalidate_borrowed_fd(&disp->kms, disp->client.fd);
 	CloseFdSafe(disp->client.fd);
 	if (disp->clientAcquireFence >= 0) {
 		dijun_vdi_close_owned_fence(disp->clientAcquireFence);
@@ -4402,14 +6927,101 @@ int32_t SetDisplayClientBuffer(uint32_t devId, const BufferHandle &buffer, int32
 			return HDF_FAIL;
 		}
 	}
+	const bool prevSet = disp->clientBufferSet;
+	const bool prevHasStat = disp->clientHasStatId;
+	const uint64_t prevDev = disp->clientStatDev;
+	const uint64_t prevIno = disp->clientStatIno;
+	const int64_t prevStatSz = disp->clientStatSize;
+	const int32_t prevW = disp->client.width;
+	const int32_t prevH = disp->client.height;
+	const int32_t prevStride = disp->client.stride;
+	const int32_t prevFmt = disp->client.format;
+	const uint64_t prevMod = disp->clientModifier;
+	const uint32_t prevBufSz = disp->clientBufferSize;
+	const int32_t normFmt = NormalizeComposerPixelFormat(buffer.format);
+	const uint32_t newBufSz = buffer.size > 0 ? static_cast<uint32_t>(buffer.size) : 0u;
+	uint64_t newMod = dijun_bh_extract_drm_modifier(buffer);
+	uint32_t newHasDmta = 0u;
+	bool newCachedHeap = true;
+	int clientIsYuv = 0;
+	(void)dijun_vdi_pixel_format_to_drm(normFmt, &clientIsYuv);
+	const bool clientHasDjmd = dijun_bh_has_djmd_tag(buffer);
+	const bool clientExplicitCpuWrite = (buffer.usage & kOhosUseCpuWriteMask) != 0ULL;
+	bool curHasStat = false;
+	uint64_t curDev = 0ULL;
+	uint64_t curIno = 0ULL;
+	int64_t curStatSz = 0;
+	if (dupFd >= 0) {
+		struct stat cst;
+		if (::fstat(dupFd, &cst) == 0 && cst.st_size >= 4096) {
+			curHasStat = true;
+			curDev = static_cast<uint64_t>(cst.st_dev);
+			curIno = static_cast<uint64_t>(cst.st_ino);
+			curStatSz = static_cast<int64_t>(cst.st_size);
+		}
+		const bool needDmtaProbe = !clientHasDjmd ||
+			(newMod == DRM_FORMAT_MOD_LINEAR && clientIsYuv == 0 &&
+			 (buffer.usage == 0ULL || clientExplicitCpuWrite));
+		if (needDmtaProbe) {
+			DmtaTailProbeResult pr;
+			ProbeDmtaTailPage(dupFd, buffer.width, buffer.height, buffer.stride,
+				normFmt, buffer.size, pr);
+			if (pr.hasDmta) {
+				newHasDmta = 1u;
+				newCachedHeap = pr.cachedHeap;
+				if (!clientHasDjmd && pr.hasModTrailer) {
+					if (pr.modTrailerValid) {
+						newMod = pr.modifier;
+					} else {
+						vlog("SetDisplayClientBuffer dev=%u dmta-mod-corrupt %dx%d stride=%d fmt=%d",
+							devId, buffer.width, buffer.height, buffer.stride, normFmt);
+						newMod = DRM_FORMAT_MOD_INVALID;
+					}
+				}
+			}
+		}
+	}
+	const bool skipClientSync = (newMod != DRM_FORMAT_MOD_LINEAR) || (clientIsYuv != 0) ||
+		(newHasDmta != 0u && !newCachedHeap) ||
+		(buffer.usage != 0ULL && !clientExplicitCpuWrite);
 	disp->client.fd = dupFd;
 	disp->client.width = buffer.width;
 	disp->client.height = buffer.height;
 	disp->client.stride = buffer.stride;
-	disp->client.format = NormalizeComposerPixelFormat(buffer.format);
-	disp->clientModifier = dijun_bh_extract_drm_modifier(buffer);
+	disp->client.format = normFmt;
+	disp->clientModifier = newMod;
+	disp->clientBufferSize = newBufSz;
+	disp->clientHasDmtaTail = newHasDmta;
+	disp->clientDmabufSyncSkip = skipClientSync ? 1u : 0u;
+	disp->clientDmabufCpuWrite = (!skipClientSync && clientExplicitCpuWrite) ? 1u : 0u;
+	disp->clientHasStatId = curHasStat;
+	disp->clientStatDev = curDev;
+	disp->clientStatIno = curIno;
+	disp->clientStatSize = curStatSz;
 	disp->clientAcquireFence = fence;
 	disp->clientBufferSet = dupFd >= 0;
+	const bool isSmqReplay = (dupFd >= 0 && prevSet && prevHasStat && curHasStat && fence < 0 &&
+		prevDev == curDev && prevIno == curIno && prevStatSz == curStatSz &&
+		prevW == buffer.width && prevH == buffer.height && prevStride == buffer.stride &&
+		prevFmt == normFmt && prevMod == newMod && prevBufSz == newBufSz &&
+		disp->clientBufferSeq == disp->lastCommittedClientSeq && disp->clientBufferSeq != 0ULL);
+	if (dupFd >= 0) {
+		if (!isSmqReplay) {
+			disp->clientBufferSeq++;
+			if (disp->clientBufferSeq == 0ULL)
+				disp->clientBufferSeq = 1ULL;
+			disp->staleMixedHoldCount = 0ULL;
+		}
+	} else {
+		disp->clientBufferSeq = 0ULL;
+		disp->lastCommittedClientSeq = 0ULL;
+		disp->lastMixedResolvedCount = 0u;
+		disp->staleMixedHoldCount = 0ULL;
+	}
+	disp->lastPrepareHadZeroLayers = false;
+	if (!disp->isVirtualWb && !disp->kms.is_external && dupFd >= 0)
+		disp->kms.frame_prepare_in_flight = 1u;
+	RefreshSlotStreamStateLocked(*disp);
 	{
 		static uint32_t clientBufLogCount = 0;
 
@@ -4433,6 +7045,9 @@ int32_t ClearDisplayClientBuffer(uint32_t devId)
 	DisplaySlot *disp = GetDisplayLocked(state, devId);
 	if (disp == nullptr)
 		return HDF_INVALID;
+	if (devId == 0u)
+		DrainLtpoInFlightLocked(state, true);
+	dijun_vdi_invalidate_borrowed_fd(&disp->kms, disp->client.fd);
 	CloseFdSafe(disp->client.fd);
 	if (disp->clientAcquireFence >= 0) {
 		dijun_vdi_close_owned_fence(disp->clientAcquireFence);
@@ -4443,7 +7058,20 @@ int32_t ClearDisplayClientBuffer(uint32_t devId)
 	disp->client.stride = 0;
 	disp->client.format = 0;
 	disp->clientModifier = 0ULL;
+	disp->clientBufferSize = 0u;
+	disp->clientHasDmtaTail = 0u;
+	disp->clientDmabufSyncSkip = 0u;
+	disp->clientDmabufCpuWrite = 0u;
+	disp->clientHasStatId = false;
+	disp->clientStatDev = 0ULL;
+	disp->clientStatIno = 0ULL;
+	disp->clientStatSize = 0;
 	disp->clientBufferSet = false;
+	disp->clientBufferSeq = 0ULL;
+	disp->lastCommittedClientSeq = 0ULL;
+	disp->staleMixedHoldCount = 0ULL;
+	disp->lastMixedResolvedCount = 0u;
+	RefreshSlotStreamStateLocked(*disp);
 	return HDF_OK;
 }
 
@@ -4491,6 +7119,8 @@ int32_t SetDisplayVsyncEnabled(uint32_t devId, bool enabled)
 			}
 		}
 		state.vsyncEnabled[devId] = enabled;
+		__atomic_store_n(&state.displays[devId].kms.hgm_owns_vsync,
+			enabled ? 1u : 0u, __ATOMIC_RELEASE);
 		ctrlFd = state.ctrlEventFd;
 	}
 	SignalEventFd(ctrlFd);
@@ -4610,7 +7240,11 @@ int32_t SetDisplayColorGamut(uint32_t devId, ColorGamut gamut)
 	DisplaySlot *disp = GetDisplayLocked(state, devId);
 	if (disp == nullptr || disp->isVirtualWb)
 		return HDF_INVALID;
+	const uint32_t prevPostpqDef = disp->kms.postpq_deferred_count;
 	int rc = dijun_vdi_set_color_gamut(&disp->kms, static_cast<int32_t>(gamut));
+	if (devId == 0u && disp->kms.postpq_deferred_count != prevPostpqDef &&
+	    ShouldArmPostpqFlushLocked(disp->kms))
+		SignalLtpoFrameActivity(state, 64u);
 	if (rc == -ENOTSUP)
 		return HDF_NOT_SUPPORT;
 	if (rc == -EINVAL)
@@ -4721,7 +7355,11 @@ int32_t SetHdrMetaData(uint32_t devId, const std::vector<V1_0::HDRMetaData> &met
 			break;
 		}
 	}
+	const uint32_t prevPostpqDef = disp->kms.postpq_deferred_count;
 	int rc = dijun_vdi_set_hdr_metadata(&disp->kms, &in);
+	if (devId == 0u && disp->kms.postpq_deferred_count != prevPostpqDef &&
+	    ShouldArmPostpqFlushLocked(disp->kms))
+		SignalLtpoFrameActivity(state, 64u);
 	return rc == 0 ? HDF_OK : HDF_FAIL;
 }
 
@@ -4760,8 +7398,12 @@ int32_t SetLayerPerFrameParameter(uint32_t devId, uint32_t layerId,
 	VdiLayer *layer = FindActiveLayer(*disp, layerId);
 	if (layer == nullptr)
 		return HDF_INVALID;
+	const uint32_t prevPostpqDef = disp->kms.postpq_deferred_count;
 	if (!ParseLayerPerFrameParameterLocked(*disp, *layer, key, value))
 		return HDF_NOT_SUPPORT;
+	if (devId == 0u && disp->kms.postpq_deferred_count != prevPostpqDef &&
+	    ShouldArmPostpqFlushLocked(disp->kms))
+		SignalLtpoFrameActivity(state, 64u);
 	return HDF_OK;
 }
 
@@ -4776,8 +7418,12 @@ int32_t SetDisplayPerFrameParameter(uint32_t devId, const std::string &key,
 	DisplaySlot *disp = GetDisplayLocked(state, devId);
 	if (disp == nullptr)
 		return HDF_INVALID;
+	const uint32_t prevPostpqDef = disp->kms.postpq_deferred_count;
 	if (!ParsePerFrameHdrParameterLocked(*disp, key, value))
 		return HDF_NOT_SUPPORT;
+	if (devId == 0u && disp->kms.postpq_deferred_count != prevPostpqDef &&
+	    ShouldArmPostpqFlushLocked(disp->kms))
+		SignalLtpoFrameActivity(state, 64u);
 	return HDF_OK;
 }
 
@@ -4869,12 +7515,14 @@ int32_t SetVirtualDisplayBuffer(uint32_t devId, const BufferHandle &buffer,
 			return HDF_FAIL;
 		}
 	}
+	const int32_t normFmt = NormalizeComposerPixelFormat(buffer.format);
 	vslot.wbOutput.fd = dupFd;
 	vslot.wbOutput.width = buffer.width;
 	vslot.wbOutput.height = buffer.height;
 	vslot.wbOutput.stride = buffer.stride;
-	vslot.wbOutput.format = NormalizeComposerPixelFormat(buffer.format);
-	vslot.wbOutputModifier = dijun_bh_extract_drm_modifier(buffer);
+	vslot.wbOutput.format = normFmt;
+	vslot.wbOutputModifier = ResolveComposerBufferModifier(
+		buffer, dupFd, normFmt, "SetVirtualDisplayBuffer", devId);
 	vslot.wbOutputAcquireFence = fence;
 	vslot.wbOutputBufferSet = dupFd >= 0;
 	return HDF_OK;
@@ -4910,7 +7558,8 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 	if (cseq <= DIJUN_VDI_FRAME_LOG_BURST)
 		vlog("enter Commit");
 	VdiState &state = State();
-	std::lock_guard<std::mutex> guard(state.lock);
+	std::unique_lock<std::mutex> guard(state.lock);
+	bool requestRefreshAfterCommit = false;
 	int32_t out = -1;
 	int rc;
 
@@ -4921,8 +7570,14 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 		judge_line("commit", HDF_INVALID, EINVAL, "step=arg-dev-id dev=%u", devId);
 		return HDF_INVALID;
 	}
-	if (devId == 0u && !disp->isVirtualWb)
+	if (devId == 0u && !disp->isVirtualWb) {
 		DrainLtpoInFlightLocked(state, true);
+		if (disp->kms.fp_anim_active != 0u) {
+			(void)dijun_vdi_fp_anim_stop(&disp->kms, 0);
+			state.fpAnimActiveFlag.store(false, std::memory_order_release);
+			state.fpAnimStepStartMs.store(0ull, std::memory_order_release);
+		}
+	}
 	ClearPendingReleaseFences(*disp);
 
 	/* Stage D1+ & COMP-BUG-01: VirtualDisplay (CRTC-2 + WB1 离线硬件回写提交，严格分离 wbOutput 与 client) */
@@ -4970,6 +7625,8 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 				c.slice_h = L.dmtaSliceH;
 				c.buffer_size = L.bufferSize;
 				c.has_dmta_tail = L.hasDmtaTail;
+				c.dmabuf_sync_skip = L.dmabufSyncSkip;
+				c.dmabuf_cpu_write = L.dmabufCpuWrite;
 				c.src_x = effSrc.x;
 				c.src_y = effSrc.y;
 				c.src_w = effSrc.w;
@@ -4992,9 +7649,12 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 		if (wbCount == 0u && disp->clientBufferSet) {
 			/* RS Client 合成输入源 (disp->client) -> WB1 离线硬件回写至独立 disp->wbOutput */
 			const uint32_t cDrmFmt = dijun_vdi_pixel_format_to_drm(disp->client.format, nullptr);
-			const uint64_t effMod = (cDrmFmt != 0u &&
-				dijun_dpu_is_mod_supported_618(cDrmFmt, disp->clientModifier)) ?
-				disp->clientModifier : 0ULL;
+			if (disp->clientModifier != 0ULL &&
+			    (cDrmFmt == 0u || !dijun_dpu_is_mod_supported_618(cDrmFmt, disp->clientModifier))) {
+				vlog("wb-commit dev=%u reject unsupported client modifier=0x%llx fmt=%d",
+					devId, static_cast<unsigned long long>(disp->clientModifier),
+					disp->client.format);
+			} else {
 			struct dijun_vdi_layer_commit &c = wbCommits[0];
 			c.plane_index = 0u;
 			c.fd = disp->client.fd;
@@ -5003,7 +7663,11 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			c.height = disp->client.height;
 			c.stride = disp->client.stride;
 			c.format = disp->client.format;
-			c.modifier = effMod;
+			c.modifier = disp->clientModifier;
+			c.buffer_size = disp->clientBufferSize;
+			c.has_dmta_tail = disp->clientHasDmtaTail;
+			c.dmabuf_sync_skip = disp->clientDmabufSyncSkip;
+			c.dmabuf_cpu_write = disp->clientDmabufCpuWrite;
 			c.src_w = disp->client.width;
 			c.src_h = disp->client.height;
 			c.dst_w = disp->wbOutputBufferSet ? disp->wbOutput.width : disp->client.width;
@@ -5013,6 +7677,7 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			c.rotation = DRM_MODE_ROTATE_0;
 			c.assigned_rch_id = -1;
 			wbCount = 1u;
+			}
 		}
 		const uint16_t busyRch = static_cast<uint16_t>(
 			((state.displays[0].kms.powered_on ||
@@ -5130,10 +7795,80 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 		}
 		disp->preparedOverlay = false;
 		disp->preparedMixed = false;
+		disp->staleMixedHoldCount = 0ULL;
 		fence = -1;
 		if (cseq <= DIJUN_VDI_FRAME_LOG_BURST)
 			judge_ok("commit", "dev=%u step=skip-power-off power_mode=%u", devId, disp->kms.power_mode);
 		return HDF_OK;
+	}
+
+	if (disp->preparedMixed && disp->clientBufferSet &&
+	    devId == 0u && !disp->isVirtualWb && disp->kms.frame_commit_count > 0u) {
+		const bool clientFresh = (disp->clientBufferSeq != disp->lastCommittedClientSeq);
+		bool resolvedSeqSame = (disp->preparedResolvedCount == disp->lastMixedResolvedCount &&
+			disp->preparedResolvedCount == disp->preparedActiveCount);
+		for (uint32_t i = 0; resolvedSeqSame && i < disp->preparedResolvedCount; i++) {
+			if (disp->preparedResolvedIds[i] != disp->lastMixedResolvedIds[i] ||
+			    disp->preparedResolvedTypes[i] != disp->lastMixedResolvedTypes[i])
+				resolvedSeqSame = false;
+		}
+		const bool safeSteadyReuse = (!clientFresh &&
+			disp->lastCommitMode == 3u &&
+			disp->lastMixedDeviceCount == disp->mixedDeviceCount &&
+			disp->lastMixedActiveCount == disp->preparedActiveCount &&
+			disp->lastMixedClientTailSig == disp->preparedClientTailSig &&
+			resolvedSeqSame);
+		const bool wakeGateBypass = (disp->kms.wake_bl_gate_armed != 0u &&
+			disp->kms.powered_on != 0 &&
+			disp->kms.power_mode == DPU_POWER_MODE_ON);
+		const bool holdCapReached = (disp->staleMixedHoldCount >= kMaxConsecStaleMixedHolds);
+		if (!clientFresh && !safeSteadyReuse && !wakeGateBypass && !holdCapReached) {
+			/* Preserve clientAcquireFence & layer acquireFences while holding the retained
+			 * buffers so the bounded frame-3 release (or subsequent commit) never scans out
+			 * with a stripped fence (-1); fences are still closed on replacement/clear/power-off. */
+			disp->kms.frame_prepare_in_flight = 0u;
+			disp->staleMixedHoldCount++;
+			disp->staleMixedHoldTotal++;
+			const bool notifyNow = (disp->staleMixedHoldCount == 1ULL);
+			fence = -1;
+			if (disp->staleMixedHoldTotal <= 16ULL ||
+			    (disp->staleMixedHoldTotal % 100ULL) == 0ULL) {
+				vlog("commit dev=%u step=stale-mixed-client-hold last_mode=%s cseq=%llu pLen=%u active=%u consec=%llu total=%llu",
+					devId, CommitModeName(disp->lastCommitMode),
+					static_cast<unsigned long long>(disp->clientBufferSeq),
+					disp->mixedDeviceCount, disp->preparedActiveCount,
+					static_cast<unsigned long long>(disp->staleMixedHoldCount),
+					static_cast<unsigned long long>(disp->staleMixedHoldTotal));
+				MirrorHiLog(DIJUN_HILOG_SLOT_COMP_MODE, 4, 100u,
+					"stale-mixed-client-hold dev=%u last_mode=%s cseq=%llu pLen=%u active=%u consec=%llu total=%llu",
+					devId, CommitModeName(disp->lastCommitMode),
+					static_cast<unsigned long long>(disp->clientBufferSeq),
+					disp->mixedDeviceCount, disp->preparedActiveCount,
+					static_cast<unsigned long long>(disp->staleMixedHoldCount),
+					static_cast<unsigned long long>(disp->staleMixedHoldTotal));
+			}
+			if (notifyNow) {
+				guard.unlock();
+				NotifyRefreshCallback(devId);
+			}
+			return HDF_OK;
+		}
+		if (!clientFresh && !safeSteadyReuse && holdCapReached && !wakeGateBypass) {
+			requestRefreshAfterCommit = true;
+			vlog("commit dev=%u step=stale-mixed-client-release last_mode=%s cseq=%llu pLen=%u active=%u consec=%llu total=%llu",
+				devId, CommitModeName(disp->lastCommitMode),
+				static_cast<unsigned long long>(disp->clientBufferSeq),
+				disp->mixedDeviceCount, disp->preparedActiveCount,
+				static_cast<unsigned long long>(disp->staleMixedHoldCount),
+				static_cast<unsigned long long>(disp->staleMixedHoldTotal));
+			MirrorHiLog(DIJUN_HILOG_SLOT_COMP_MODE, 4, 100u,
+				"stale-mixed-client-release dev=%u last_mode=%s cseq=%llu pLen=%u active=%u consec=%llu total=%llu",
+				devId, CommitModeName(disp->lastCommitMode),
+				static_cast<unsigned long long>(disp->clientBufferSeq),
+				disp->mixedDeviceCount, disp->preparedActiveCount,
+				static_cast<unsigned long long>(disp->staleMixedHoldCount),
+				static_cast<unsigned long long>(disp->staleMixedHoldTotal));
+		}
 	}
 
 	if (disp->preparedOverlay || (disp->preparedMixed && disp->clientBufferSet)) {
@@ -5167,7 +7902,8 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			c.layer_id = L.layerId;
 			c.zpos = L.assignedZpos;
 			c.alpha = L.alpha;
-			c.blend_mode = BlendToDrm(L.blendType, L.preMulti);
+			c.blend_mode = ResolveLayerDrmBlend(L.blendType, L.preMulti,
+				L.prebuiltFbId != 0u ? 20 : L.format, L.alpha);
 			c.assigned_rch_id = L.assignedRchId;
 			c.color_space = L.colorSpace;
 			c.is_hdr_layer = L.isHdrLayer;
@@ -5217,6 +7953,8 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 				c.slice_h = L.dmtaSliceH;
 				c.buffer_size = L.bufferSize;
 				c.has_dmta_tail = L.hasDmtaTail;
+				c.dmabuf_sync_skip = L.dmabufSyncSkip;
+				c.dmabuf_cpu_write = L.dmabufCpuWrite;
 				c.src_x = effSrc.x;
 				c.src_y = effSrc.y;
 				c.src_w = effSrc.w;
@@ -5231,12 +7969,47 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 		uint32_t hwLayerCount = count;
 		if (disp->preparedMixed && disp->clientBufferSet && count > 0u &&
 		    count < DIJUN_VDI_MAX_PLANES && count < disp->kms.hw_plane_count) {
+			uint32_t clientPlaneIdx = count;
+			bool planeUsedByHw[DIJUN_VDI_MAX_PLANES] = {false};
+			for (uint32_t pi = 0; pi < count; pi++) {
+				if (commits[pi].plane_index < DIJUN_VDI_MAX_PLANES)
+					planeUsedByHw[commits[pi].plane_index] = true;
+			}
+			if (clientPlaneIdx >= disp->kms.hw_plane_count || planeUsedByHw[clientPlaneIdx]) {
+				clientPlaneIdx = DIJUN_VDI_MAX_PLANES;
+				for (uint32_t pi = 0; pi < disp->kms.hw_plane_count && pi < DIJUN_VDI_MAX_PLANES; pi++) {
+					if (!planeUsedByHw[pi]) {
+						clientPlaneIdx = pi;
+						break;
+					}
+				}
+			}
+			if (clientPlaneIdx < disp->kms.hw_plane_count) {
 			const uint32_t cDrmFmt = dijun_vdi_pixel_format_to_drm(disp->client.format, nullptr);
-			const uint64_t effClientMod = (cDrmFmt != 0u &&
-				dijun_dpu_is_mod_supported_618(cDrmFmt, disp->clientModifier)) ?
-				disp->clientModifier : 0ULL;
+			if (disp->clientModifier != 0ULL &&
+			    (cDrmFmt == 0u || !dijun_dpu_is_mod_supported_618(cDrmFmt, disp->clientModifier))) {
+				vlog("Commit dev=%u reject unsupported mixed client modifier=0x%llx fmt=%d",
+					devId, static_cast<unsigned long long>(disp->clientModifier),
+					disp->client.format);
+				for (uint32_t fi = 0; fi < kMaxLayers; fi++) {
+					if (disp->layers[fi].acquireFence >= 0) {
+						dijun_vdi_close_owned_fence(disp->layers[fi].acquireFence);
+						disp->layers[fi].acquireFence = -1;
+					}
+				}
+				if (disp->clientAcquireFence >= 0) {
+					dijun_vdi_close_owned_fence(disp->clientAcquireFence);
+					disp->clientAcquireFence = -1;
+				}
+				disp->preparedOverlay = false;
+				disp->preparedMixed = false;
+				disp->kms.frame_prepare_in_flight = 0u;
+				fail_line("Commit", "unsupported-mixed-client-mod", EINVAL, HDF_FAIL);
+				return HDF_FAIL;
+			}
+			const uint64_t effClientMod = disp->clientModifier;
 			struct dijun_vdi_layer_commit &mc = commits[count];
-			mc.plane_index = count;
+			mc.plane_index = clientPlaneIdx;
 			mc.layer_id = 0u;
 			mc.fd = disp->client.fd;
 			mc.acquire_fence_fd = disp->clientAcquireFence;
@@ -5246,6 +8019,10 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			mc.stride = disp->client.stride;
 			mc.format = disp->client.format;
 			mc.modifier = effClientMod;
+			mc.buffer_size = disp->clientBufferSize;
+			mc.has_dmta_tail = disp->clientHasDmtaTail;
+			mc.dmabuf_sync_skip = disp->clientDmabufSyncSkip;
+			mc.dmabuf_cpu_write = disp->clientDmabufCpuWrite;
 			mc.src_x = 0;
 			mc.src_y = 0;
 			mc.src_w = disp->client.width;
@@ -5261,6 +8038,7 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			mc.assigned_rch_id = disp->mixedClientRchId;
 			hwLayerCount = count + 1u;
 			usedClientPlane = true;
+			}
 		}
 		if (hwLayerCount > 0u) {
 			const uint64_t commitNowNs = dijun_sys_now_ns();
@@ -5360,11 +8138,62 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 					}
 				}
 			}
+			/* R4P10 P1-08 / P2-08: Explicit per-frame cleartext video RPU -> HW 3DLUT boundary.
+			 * Planes with valid cleartext Profile 8.1/8.4 RPU stage a fresh 31,216 B LUT;
+			 * planes without valid RPU MUST clear any previous frame's LUT (honest degradation). */
+			if (devId == 0u && !disp->isVirtualWb) {
+				bool planeHasRpu[DIJUN_VDI_MAX_PLANES] = {false};
+				for (uint32_t i = 0; i < count; i++) {
+					VdiLayer &L = *committed[i];
+					const uint32_t pidx = commits[i].plane_index;
+					if (pidx >= DIJUN_VDI_MAX_PLANES)
+						continue;
+					if (L.hasDynHdrRpuMeta != 0u && !L.requiresCb1GpuReshape) {
+						enum dijun_dyn_hdr_route dyn_hdrRoute = DIJUN_DYN_HDR_ROUTE_NONE;
+						if (dijun_vdi_apply_dyn_hdr_3dlut(&disp->kms, pidx,
+							&L.dyn_hdrRpuMeta, &dyn_hdrRoute) == 0 &&
+						    dyn_hdrRoute == DIJUN_DYN_HDR_ROUTE_HW_3DLUT) {
+							planeHasRpu[pidx] = true;
+						} else {
+							dijun_vdi_clear_plane_lut3d(&disp->kms, pidx);
+						}
+					} else {
+						dijun_vdi_clear_plane_lut3d(&disp->kms, pidx);
+					}
+				}
+				for (uint32_t pi = 0u; pi < disp->kms.hw_plane_count && pi < DIJUN_VDI_MAX_PLANES; pi++) {
+					if (!planeHasRpu[pi] && disp->kms.hw_planes[pi].staged_lut3d_active != 0u)
+						dijun_vdi_clear_plane_lut3d(&disp->kms, pi);
+				}
+			}
 			const uint32_t prevHwMode = disp->kms.hw_mode;
+			const uint32_t prevSelMode = disp->kms.selected_mode;
+			const uint32_t prevExec = disp->kms.modeset_exec_count;
+			const uint8_t prevDef = disp->kms.deferred_modeset_pending;
+			const uint32_t prevDefId = disp->kms.deferred_mode_id;
 			int32_t outRelease = -1;
 			rc = dijun_vdi_commit_layers_fences(&disp->kms, commits, hwLayerCount, &out, &outRelease);
-			if (disp->kms.hw_mode != prevHwMode)
-				SignalVsyncCtrl(state);
+			disp->kms.frame_prepare_in_flight = 0u;
+			if (disp->kms.hw_mode != prevHwMode ||
+			    disp->kms.selected_mode != prevSelMode ||
+			    disp->kms.modeset_exec_count != prevExec ||
+			    disp->kms.deferred_modeset_pending != prevDef ||
+			    disp->kms.deferred_mode_id != prevDefId)
+				NotifyModesetAppliedLocked(state, devId);
+			int32_t mirrorSrcIdx = -1;
+			int32_t mirrorAcquireFence = -1;
+			if (rc == 0 && devId == 0u && !disp->kms.pre_on_active && !disp->kms.aod_active &&
+			    state.displays[1].hwConnected &&
+			    !state.displays[1].connected && !state.displays[1].explicitPowerOff) {
+				mirrorSrcIdx = PickDpMirrorLayerIndex(commits, count, hwLayerCount,
+					usedClientPlane);
+				if (mirrorSrcIdx >= 0 && commits[mirrorSrcIdx].acquire_fence_fd >= 0) {
+					mirrorAcquireFence = dijun_sys_dup_cloexec(
+						commits[mirrorSrcIdx].acquire_fence_fd);
+					if (mirrorAcquireFence < 0)
+						mirrorAcquireFence = -1;
+				}
+			}
 			for (uint32_t i = 0; i < count; i++) {
 				if (committed[i]->acquireFence >= 0) {
 					dijun_vdi_close_owned_fence(committed[i]->acquireFence);
@@ -5376,6 +8205,10 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 				disp->clientAcquireFence = -1;
 			}
 			if (rc != 0) {
+				if (mirrorAcquireFence >= 0) {
+					dijun_vdi_close_owned_fence(mirrorAcquireFence);
+					mirrorAcquireFence = -1;
+				}
 				if (out >= 0) {
 					dijun_vdi_close_owned_fence(out);
 					out = -1;
@@ -5386,6 +8219,21 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 				}
 				int err = disp->kms.fail_errno != 0 ? disp->kms.fail_errno :
 					(rc < 0 ? -rc : EIO);
+				if (devId == 1u && count > 0u) {
+					dijun_vdi_dp_log_diag_snapshot(&disp->kms, CurrentDpMirrorMode(),
+						commits[0].assigned_rch_id,
+						commits[0].src_x, commits[0].src_y,
+						commits[0].src_w, commits[0].src_h,
+						commits[0].dst_x, commits[0].dst_y,
+						commits[0].dst_w, commits[0].dst_h,
+						commits[0].modifier,
+						(commits[0].src_w != commits[0].dst_w ||
+						 commits[0].src_h != commits[0].dst_h) ? 1 : 0,
+						rc, disp->kms.frame_commit_count,
+						disp->dpMirrorErrCount + 1u, 1);
+				}
+				if (devId == 0u && ShouldArmPostpqFlushLocked(disp->kms))
+					SignalLtpoFrameActivity(state, 64u);
 				fail_line("Commit", "commit-layers", err, HDF_FAIL);
 				judge_line("commit", HDF_FAIL, err,
 					"step=commit-layers dev=%u stage=%s rc_internal=%d count=%u",
@@ -5394,56 +8242,28 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			}
 			if (devId == 0u) {
 				(void)dijun_vdi_flush_wake_backlight_if_ready(&disp->kms, 1);
+				SyncBacklightAsyncPolicyLocked(state);
+				MaybeSyncDpModeSwitchLocked(state);
 				if (disp->kms.wake_bl_gate_armed)
-					SignalLtpoFrameActivity(state, 125u);
+					SignalLtpoFrameActivity(state, disp->kms.pre_on_active ? 55u : 125u);
+			} else if (devId == 1u) {
+				dijun_vdi_dp_log_diag_snapshot(&disp->kms, CurrentDpMirrorMode(),
+					commits[0].assigned_rch_id,
+					commits[0].src_x, commits[0].src_y,
+					commits[0].src_w, commits[0].src_h,
+					commits[0].dst_x, commits[0].dst_y,
+					commits[0].dst_w, commits[0].dst_h,
+					commits[0].modifier,
+					(commits[0].src_w != commits[0].dst_w ||
+					 commits[0].src_h != commits[0].dst_h) ? 1 : 0,
+					0, disp->kms.frame_commit_count, disp->dpMirrorErrCount, 0);
 			}
-			/* DP-1 镜像模式自动克隆主屏底层扫描缓冲至 CRTC-1 (mixer_type=2) */
-			if (devId == 0u && state.displays[1].hwConnected &&
-			    !state.displays[1].connected && !state.displays[1].explicitPowerOff &&
-			    count > 0u && committed[0]->dupFd >= 0) {
-				DisplaySlot &dpMirror = state.displays[1];
-				const uint16_t mirrorBusy = static_cast<uint16_t>(
-					disp->kms.active_rch_mask | state.wbEngine.active_rch_mask);
-				if (dpMirror.kms.powered_on == 0) {
-					if (dpMirror.kms.has_cmdlist_rch_pool) {
-						uint16_t fv = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
-						uint16_t fg = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
-						const int32_t w = dpMirror.kms.fb_width > 0 ?
-							static_cast<int32_t>(dpMirror.kms.fb_width) : 1920;
-						const int32_t h = dpMirror.kms.fb_height > 0 ?
-							static_cast<int32_t>(dpMirror.kms.fb_height) : 1080;
-						dpMirror.kms.last_client_rch_id = dijun_dpu_pick_rch_from_pool(
-							0, 0, 0, w, h, w, h, &fv, &fg);
-					}
-					dpMirror.kms.vblank_gate_cb = OnKmsVblankGate;
-					dpMirror.kms.vblank_gate_user =
-						reinterpret_cast<void *>(static_cast<uintptr_t>(1u));
-					(void)dijun_vdi_power_on(&dpMirror.kms);
-				}
-				if (dpMirror.kms.powered_on != 0) {
-					uint16_t freeVid = static_cast<uint16_t>(
-						DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
-					uint16_t freeGfx = static_cast<uint16_t>(
-						DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
-					const VdiLayer *mL = committed[0];
-					const bool needScale = (static_cast<uint32_t>(mL->width) != dpMirror.kms.fb_width) ||
-						(static_cast<uint32_t>(mL->height) != dpMirror.kms.fb_height);
-					int isYuv = 0;
-					(void)dijun_vdi_pixel_format_to_drm(mL->format, &isYuv);
-					int32_t mRch = dijun_dpu_pick_rch_from_pool(
-						needScale || isYuv, isYuv, 0,
-						mL->width, mL->height,
-						static_cast<int32_t>(dpMirror.kms.fb_width),
-						static_cast<int32_t>(dpMirror.kms.fb_height),
-						&freeVid, &freeGfx);
-					struct dijun_vdi_client_buffer mBuf{
-						mL->dupFd, mL->width, mL->height, mL->stride, mL->format
-					};
-					int32_t mFence = -1;
-					(void)dijun_vdi_commit_client_rch(&dpMirror.kms, &mBuf, -1,
-						mL->modifier, mRch, &mFence);
-					dijun_vdi_close_owned_fence(mFence);
-				}
+			/* DP-1 镜像模式自动克隆主屏合成画面至 CRTC-1 (mixer_type=2，带完整 PrePQ/Letterbox/fence) */
+			if (mirrorSrcIdx >= 0) {
+				CommitDpMirrorLocked(state, *disp, commits[mirrorSrcIdx],
+					mirrorAcquireFence);
+			} else if (mirrorAcquireFence >= 0) {
+				dijun_vdi_close_owned_fence(mirrorAcquireFence);
 			}
 			fence = out;
 			{
@@ -5490,8 +8310,66 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 					hwLayerCount, out, loggedRel, disp->kms.frame_commit_count,
 					disp->kms.modeset_exec_count, disp->kms.modeset_coalesced_count);
 			}
+			{
+				const uint8_t newMode = usedClientPlane ? 3u : 2u;
+				if (devId == 0u && newMode != disp->lastCommitMode) {
+					MirrorHiLog(DIJUN_HILOG_SLOT_COMP_MODE, 4, 200u,
+						"comp-mode dev=%u %s->%s count=%u pLen=%u cfresh=%d",
+						devId, CommitModeName(disp->lastCommitMode),
+						CommitModeName(newMode), hwLayerCount,
+						disp->mixedDeviceCount,
+						(disp->clientBufferSeq != disp->lastCommittedClientSeq) ? 1 : 0);
+				}
+				disp->lastCommitMode = newMode;
+				disp->staleMixedHoldCount = 0ULL;
+				if (usedClientPlane) {
+					disp->lastCommittedClientSeq = disp->clientBufferSeq;
+					disp->lastMixedDeviceCount = disp->mixedDeviceCount;
+					disp->lastMixedActiveCount = disp->preparedActiveCount;
+					disp->lastMixedClientTailSig = disp->preparedClientTailSig;
+					disp->lastMixedResolvedCount = disp->preparedResolvedCount;
+					if (disp->preparedResolvedCount > 0u) {
+						std::memcpy(disp->lastMixedResolvedIds,
+							disp->preparedResolvedIds,
+							disp->preparedResolvedCount * sizeof(uint32_t));
+						std::memcpy(disp->lastMixedResolvedTypes,
+							disp->preparedResolvedTypes,
+							disp->preparedResolvedCount * sizeof(int32_t));
+					}
+				} else {
+					disp->lastMixedResolvedCount = 0u;
+				}
+			}
+			disp->lastPrepareHadZeroLayers = false;
+			if (requestRefreshAfterCommit) {
+				guard.unlock();
+				NotifyRefreshCallback(devId);
+			}
 			return HDF_OK;
 		}
+	}
+
+	/* R3.3-C (Issue 3C): Hold last valid scanned-out frame across transient zero-layer frames
+	 * (e.g., totemweather MapRender EGL/Vulkan surface teardown/rebuild when PrepareDisplayLayers
+	 * observed activeCount == 0 and set needFlushFb = false). Avoids committing a stale/blank
+	 * client buffer while preserving explicit power-off (handled above) and fresh client submits. */
+	if (devId == 0u && !disp->isVirtualWb && disp->lastPrepareHadZeroLayers &&
+	    disp->kms.frame_commit_count > 0u) {
+		if (disp->clientAcquireFence >= 0) {
+			dijun_vdi_close_owned_fence(disp->clientAcquireFence);
+			disp->clientAcquireFence = -1;
+		}
+		disp->lastPrepareHadZeroLayers = false;
+		disp->kms.frame_prepare_in_flight = 0u;
+		disp->transientEmptyHoldCount++;
+		fence = -1;
+		if (disp->transientEmptyHoldCount <= 16ULL ||
+		    (disp->transientEmptyHoldCount % 100ULL) == 0ULL) {
+			judge_ok("commit", "dev=%u step=transient-empty-hold frames=%u holds=%llu",
+				devId, disp->kms.frame_commit_count,
+				static_cast<unsigned long long>(disp->transientEmptyHoldCount));
+		}
+		return HDF_OK;
 	}
 
 	if (!disp->clientBufferSet) {
@@ -5521,10 +8399,27 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 	int32_t outRelease = -1;
 	{
 		const uint32_t prevHwMode = disp->kms.hw_mode;
+		const uint32_t prevSelMode = disp->kms.selected_mode;
+		const uint32_t prevExec = disp->kms.modeset_exec_count;
+		const uint8_t prevDef = disp->kms.deferred_modeset_pending;
+		const uint32_t prevDefId = disp->kms.deferred_mode_id;
 		const uint32_t clientDrmFmt = dijun_vdi_pixel_format_to_drm(disp->client.format, nullptr);
-		const uint64_t effClientMod = (clientDrmFmt != 0u &&
-			dijun_dpu_is_mod_supported_618(clientDrmFmt, disp->clientModifier)) ?
-			disp->clientModifier : 0ULL;
+		if (disp->clientModifier != 0ULL &&
+		    (clientDrmFmt == 0u || !dijun_dpu_is_mod_supported_618(clientDrmFmt, disp->clientModifier))) {
+			vlog("Commit dev=%u reject unsupported client modifier=0x%llx fmt=%d",
+				devId, static_cast<unsigned long long>(disp->clientModifier),
+				disp->client.format);
+			if (disp->clientAcquireFence >= 0) {
+				dijun_vdi_close_owned_fence(disp->clientAcquireFence);
+				disp->clientAcquireFence = -1;
+			}
+			disp->preparedOverlay = false;
+			disp->preparedMixed = false;
+			disp->kms.frame_prepare_in_flight = 0u;
+			fail_line("Commit", "unsupported-client-mod", EINVAL, HDF_FAIL);
+			return HDF_FAIL;
+		}
+		const uint64_t effClientMod = disp->clientModifier;
 		int32_t clientRch = -1;
 		if (disp->kms.has_cmdlist_rch_pool) {
 			const uint16_t otherMask = static_cast<uint16_t>(((devId == 0u) ?
@@ -5538,57 +8433,92 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			uint16_t freeGfx = DIJUN_DPU_GRAPHIC_RCH_MASK & ~otherMask;
 			const bool needScale = (static_cast<uint32_t>(disp->client.width) != disp->kms.fb_width) ||
 				(static_cast<uint32_t>(disp->client.height) != disp->kms.fb_height);
+			int32_t pickSrcW = disp->client.width;
+			int32_t pickSrcH = disp->client.height;
+			int32_t pickDstW = static_cast<int32_t>(disp->kms.fb_width);
+			int32_t pickDstH = static_cast<int32_t>(disp->kms.fb_height);
+			if (disp->kms.is_external && needScale) {
+				int32_t dummyX = 0, dummyY = 0;
+				int lbRc = dijun_vdi_compute_mirror_letterbox(pickSrcW, pickSrcH,
+					pickDstW, pickDstH, &dummyX, &dummyY, &pickDstW, &pickDstH);
+				if (lbRc == -ERANGE) {
+					int32_t dummySx = 0, dummySy = 0;
+					if (CenterCropMirrorSrcForMaxDownscale(dummySx, dummySy,
+						pickSrcW, pickSrcH, 0,
+						static_cast<int32_t>(disp->kms.fb_width),
+						static_cast<int32_t>(disp->kms.fb_height))) {
+						(void)dijun_vdi_compute_mirror_letterbox(pickSrcW, pickSrcH,
+							static_cast<int32_t>(disp->kms.fb_width),
+							static_cast<int32_t>(disp->kms.fb_height),
+							&dummyX, &dummyY, &pickDstW, &pickDstH);
+					}
+				}
+			}
 			clientRch = dijun_dpu_pick_rch_from_pool(needScale ? 1 : 0, 0, 0,
-				disp->client.width, disp->client.height,
-				static_cast<int32_t>(disp->kms.fb_width),
-				static_cast<int32_t>(disp->kms.fb_height),
+				pickSrcW, pickSrcH, pickDstW, pickDstH,
 				&freeVid, &freeGfx);
 		}
+		disp->kms.client_dmabuf_sync_skip = disp->clientDmabufSyncSkip;
+		disp->kms.client_dmabuf_cpu_write = disp->clientDmabufCpuWrite;
 		rc = dijun_vdi_commit_client_rch_fences(&disp->kms, &disp->client,
 			disp->clientAcquireFence, effClientMod, clientRch, &out, &outRelease);
-		if (disp->kms.hw_mode != prevHwMode)
-			SignalVsyncCtrl(state);
+		disp->kms.frame_prepare_in_flight = 0u;
+		if (disp->kms.hw_mode != prevHwMode ||
+		    disp->kms.selected_mode != prevSelMode ||
+		    disp->kms.modeset_exec_count != prevExec ||
+		    disp->kms.deferred_modeset_pending != prevDef ||
+		    disp->kms.deferred_mode_id != prevDefId)
+			NotifyModesetAppliedLocked(state, devId);
 		if (rc == 0 && devId == 0u) {
 			(void)dijun_vdi_flush_wake_backlight_if_ready(&disp->kms, 1);
+			SyncBacklightAsyncPolicyLocked(state);
+			MaybeSyncDpModeSwitchLocked(state);
 			if (disp->kms.wake_bl_gate_armed)
-				SignalLtpoFrameActivity(state, 125u);
+				SignalLtpoFrameActivity(state, disp->kms.pre_on_active ? 55u : 125u);
+		} else if (devId == 1u) {
+			const int dpScaler = (static_cast<uint32_t>(disp->client.width) != disp->kms.fb_width ||
+				static_cast<uint32_t>(disp->client.height) != disp->kms.fb_height) ? 1 : 0;
+			dijun_vdi_dp_log_diag_snapshot(&disp->kms, CurrentDpMirrorMode(),
+				disp->kms.last_client_rch_id,
+				0, 0, disp->client.width, disp->client.height,
+				0, 0, static_cast<int32_t>(disp->kms.fb_width),
+				static_cast<int32_t>(disp->kms.fb_height),
+				effClientMod, dpScaler, rc,
+				disp->kms.frame_commit_count, disp->dpMirrorErrCount,
+				rc != 0 ? 1 : 0);
 		}
-		if (rc == 0 && devId == 0u && state.displays[1].hwConnected &&
+		if (rc == 0 && devId == 0u && !disp->kms.pre_on_active && !disp->kms.aod_active &&
+		    state.displays[1].hwConnected &&
 		    !state.displays[1].connected && !state.displays[1].explicitPowerOff) {
-			DisplaySlot &dpMirror = state.displays[1];
-			const uint16_t mirrorBusy = static_cast<uint16_t>(
-				disp->kms.active_rch_mask | state.wbEngine.active_rch_mask);
-			if (dpMirror.kms.powered_on == 0) {
-				if (dpMirror.kms.has_cmdlist_rch_pool) {
-					uint16_t fv = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
-					uint16_t fg = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
-					const int32_t w = dpMirror.kms.fb_width > 0 ?
-						static_cast<int32_t>(dpMirror.kms.fb_width) : 1920;
-					const int32_t h = dpMirror.kms.fb_height > 0 ?
-						static_cast<int32_t>(dpMirror.kms.fb_height) : 1080;
-					dpMirror.kms.last_client_rch_id = dijun_dpu_pick_rch_from_pool(
-						0, 0, 0, w, h, w, h, &fv, &fg);
-				}
-				dpMirror.kms.vblank_gate_cb = OnKmsVblankGate;
-				dpMirror.kms.vblank_gate_user =
-					reinterpret_cast<void *>(static_cast<uintptr_t>(1u));
-				(void)dijun_vdi_power_on(&dpMirror.kms);
-			}
-			if (dpMirror.kms.powered_on != 0) {
-				uint16_t freeVid = static_cast<uint16_t>(DIJUN_DPU_VIDEO_RCH_MASK & ~mirrorBusy);
-				uint16_t freeGfx = static_cast<uint16_t>(DIJUN_DPU_GRAPHIC_RCH_MASK & ~mirrorBusy);
-				const bool needScale = (static_cast<uint32_t>(disp->client.width) != dpMirror.kms.fb_width) ||
-					(static_cast<uint32_t>(disp->client.height) != dpMirror.kms.fb_height);
-				int32_t mRch = dijun_dpu_pick_rch_from_pool(needScale ? 1 : 0, 0, 0,
-					disp->client.width, disp->client.height,
-					static_cast<int32_t>(dpMirror.kms.fb_width),
-					static_cast<int32_t>(dpMirror.kms.fb_height),
-					&freeVid, &freeGfx);
-				int32_t mFence = -1;
-				(void)dijun_vdi_commit_client_rch(&dpMirror.kms, &disp->client,
-					-1, effClientMod, mRch, &mFence);
-				dijun_vdi_close_owned_fence(mFence);
-			}
+			struct dijun_vdi_layer_commit clientMirror;
+			std::memset(&clientMirror, 0, sizeof(clientMirror));
+			clientMirror.fd = disp->client.fd;
+			clientMirror.acquire_fence_fd = -1;
+			clientMirror.width = disp->client.width;
+			clientMirror.height = disp->client.height;
+			clientMirror.stride = disp->client.stride;
+			clientMirror.format = disp->client.format;
+			clientMirror.modifier = effClientMod;
+			clientMirror.buffer_size = disp->clientBufferSize;
+			clientMirror.has_dmta_tail = disp->clientHasDmtaTail;
+			clientMirror.dmabuf_sync_skip = disp->clientDmabufSyncSkip;
+			clientMirror.dmabuf_cpu_write = disp->clientDmabufCpuWrite;
+			clientMirror.src_x = 0;
+			clientMirror.src_y = 0;
+			clientMirror.src_w = disp->client.width;
+			clientMirror.src_h = disp->client.height;
+			clientMirror.dst_x = 0;
+			clientMirror.dst_y = 0;
+			clientMirror.dst_w = static_cast<int32_t>(disp->kms.fb_width);
+			clientMirror.dst_h = static_cast<int32_t>(disp->kms.fb_height);
+			clientMirror.alpha = 65535u;
+			clientMirror.blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
+			clientMirror.rotation = DRM_MODE_ROTATE_0;
+			int32_t mirrorAcquireFence = (disp->clientAcquireFence >= 0) ?
+				dijun_sys_dup_cloexec(disp->clientAcquireFence) : -1;
+			if (mirrorAcquireFence < 0)
+				mirrorAcquireFence = -1;
+			CommitDpMirrorLocked(state, *disp, clientMirror, mirrorAcquireFence);
 		}
 	}
 	if (disp->clientAcquireFence >= 0) {
@@ -5608,6 +8538,8 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			(rc < 0 ? -rc : EIO);
 		vlog("Commit dev=%u failed rc=%d stage=%s errno=%d", devId, rc,
 			dijun_vdi_stage_name(disp->kms.fail_stage), err);
+		if (devId == 0u && ShouldArmPostpqFlushLocked(disp->kms))
+			SignalLtpoFrameActivity(state, 64u);
 		fail_line("Commit", "commit-client", err, HDF_FAIL);
 		judge_line("commit", HDF_FAIL, err,
 			"step=commit-client dev=%u stage=%s rc_internal=%d",
@@ -5653,77 +8585,124 @@ int32_t Commit(uint32_t devId, int32_t &fence)
 			devId, out, loggedRel, disp->kms.frame_commit_count,
 			disp->kms.modeset_exec_count, disp->kms.modeset_coalesced_count);
 	}
+	if (devId == 0u && disp->lastCommitMode != 1u) {
+		MirrorHiLog(DIJUN_HILOG_SLOT_COMP_MODE, 4, 200u,
+			"comp-mode dev=%u %s->client count=1 pLen=0 cfresh=%d",
+			devId, CommitModeName(disp->lastCommitMode),
+			(disp->clientBufferSeq != disp->lastCommittedClientSeq) ? 1 : 0);
+	}
+	disp->lastCommitMode = 1u;
+	disp->lastCommittedClientSeq = disp->clientBufferSeq;
+	disp->staleMixedHoldCount = 0ULL;
+	disp->lastMixedResolvedCount = 0u;
+	if (requestRefreshAfterCommit) {
+		guard.unlock();
+		NotifyRefreshCallback(devId);
+	}
 	return HDF_OK;
 }
 
 int32_t CreateLayer(uint32_t devId, const LayerInfo &info, uint32_t &layerId)
 {
 	VdiState &state = State();
-	std::lock_guard<std::mutex> guard(state.lock);
+	bool notifyLtpo = false;
+	bool created = false;
+	{
+		std::lock_guard<std::mutex> guard(state.lock);
 
-	DisplaySlot *disp = GetDisplayLocked(state, devId);
-	if (disp == nullptr || info.width <= 0 || info.height <= 0 ||
-	    info.width > 16384 || info.height > 16384)
-		return HDF_INVALID;
-	if (disp->layerCount >= kMaxLayers)
-		return HDF_INVALID;
-	for (uint32_t i = 0; i < kMaxLayers; i++) {
-		if (!disp->layers[i].active) {
-			VdiLayer &slot = disp->layers[i];
+		DisplaySlot *disp = GetDisplayLocked(state, devId);
+		if (disp == nullptr || info.width <= 0 || info.height <= 0 ||
+		    info.width > 16384 || info.height > 16384)
+			return HDF_INVALID;
+		if (disp->layerCount >= kMaxLayers)
+			return HDF_INVALID;
+		for (uint32_t i = 0; i < kMaxLayers; i++) {
+			if (!disp->layers[i].active) {
+				VdiLayer &slot = disp->layers[i];
 
-			ClearLayerSlot(slot);
-			slot.active = true;
-			slot.visible = true;
-			slot.preMulti = true;
-			slot.layerId = i + 1;
-			slot.width = info.width;
-			slot.height = info.height;
-			slot.stride = info.width * 4;
-			slot.format = NormalizeComposerPixelFormat(static_cast<int32_t>(info.pixFormat));
-			if (IsComposerP010Format(slot.format)) {
-				slot.colorSpace = 2; /* BT.2020 HLG default (CAM-HDR-03) */
-				slot.isHdrLayer = 1;
+				ClearLayerSlot(slot);
+				slot.active = true;
+				slot.visible = true;
+				slot.preMulti = true;
+				slot.layerId = i + 1;
+				slot.width = info.width;
+				slot.height = info.height;
+				slot.stride = info.width * 4;
+				slot.format = NormalizeComposerPixelFormat(static_cast<int32_t>(info.pixFormat));
+				if (IsComposerP010Format(slot.format)) {
+					slot.colorSpace = 2; /* BT.2020 HLG default (CAM-HDR-03) */
+					slot.isHdrLayer = 1;
+				}
+				slot.srcRect = {0, 0, info.width, info.height};
+				slot.dstRect = {0, 0, info.width, info.height};
+				slot.zorder = i;
+				slot.alpha = 65535u;
+				slot.blendType = BLEND_SRCOVER;
+				slot.transform = ROTATE_NONE;
+				slot.requestedCompType = V1_0::COMPOSITION_DEVICE;
+				slot.resolvedCompType = V1_0::COMPOSITION_DEVICE;
+				disp->layerCount++;
+				layerId = slot.layerId;
+				created = true;
+				RefreshSlotStreamStateLocked(*disp);
+				if (devId == 0u && disp->kms.powered_on &&
+				    disp->kms.power_mode == DPU_POWER_MODE_ON && !disp->kms.aod_active) {
+					dijun_vdi_phaseb_note_activity(&disp->kms);
+					if (disp->kms.frame_commit_count > 0u)
+						disp->kms.ltpo_last_frame_ns = dijun_sys_now_ns();
+					notifyLtpo = true;
+				}
+				break;
 			}
-			slot.srcRect = {0, 0, info.width, info.height};
-			slot.dstRect = {0, 0, info.width, info.height};
-			slot.zorder = i;
-			slot.alpha = 65535u;
-			slot.blendType = BLEND_SRCOVER;
-			slot.transform = ROTATE_NONE;
-			slot.requestedCompType = V1_0::COMPOSITION_DEVICE;
-			slot.resolvedCompType = V1_0::COMPOSITION_DEVICE;
-			disp->layerCount++;
-			layerId = slot.layerId;
-			return HDF_OK;
 		}
 	}
-	return HDF_INVALID;
+	if (!created)
+		return HDF_INVALID;
+	if (notifyLtpo)
+		SignalLtpoFrameActivity(state);
+	return HDF_OK;
 }
 
 int32_t DestroyLayer(uint32_t devId, uint32_t layerId)
 {
 	VdiState &state = State();
-	std::lock_guard<std::mutex> guard(state.lock);
+	bool notifyLtpo = false;
+	{
+		std::lock_guard<std::mutex> guard(state.lock);
 
-	DisplaySlot *disp = GetDisplayLocked(state, devId);
-	if (disp == nullptr)
-		return HDF_INVALID;
-	VdiLayer *slot = FindActiveLayer(*disp, layerId);
-	if (slot == nullptr)
-		return HDF_INVALID;
-	ClearLayerSlot(*slot);
-	if (disp->layerCount > 0)
-		disp->layerCount--;
-	for (size_t i = 0; i < disp->pendingReleaseLayers.size();) {
-		if (disp->pendingReleaseLayers[i] == layerId) {
-			if (disp->pendingReleaseFences[i] >= 0)
-				(void)dijun_sys_close(disp->pendingReleaseFences[i]);
-			disp->pendingReleaseLayers.erase(disp->pendingReleaseLayers.begin() + i);
-			disp->pendingReleaseFences.erase(disp->pendingReleaseFences.begin() + i);
-		} else {
-			i++;
+		DisplaySlot *disp = GetDisplayLocked(state, devId);
+		if (disp == nullptr)
+			return HDF_INVALID;
+		VdiLayer *slot = FindActiveLayer(*disp, layerId);
+		if (slot == nullptr)
+			return HDF_INVALID;
+		if (devId == 0u && (slot->bufferSet || slot->dupFd >= 0))
+			DrainLtpoInFlightLocked(state, true);
+		dijun_vdi_invalidate_borrowed_fd(&disp->kms, slot->dupFd);
+		ClearLayerSlot(*slot);
+		if (disp->layerCount > 0)
+			disp->layerCount--;
+		RefreshSlotStreamStateLocked(*disp);
+		for (size_t i = 0; i < disp->pendingReleaseLayers.size();) {
+			if (disp->pendingReleaseLayers[i] == layerId) {
+				if (disp->pendingReleaseFences[i] >= 0)
+					(void)dijun_sys_close(disp->pendingReleaseFences[i]);
+				disp->pendingReleaseLayers.erase(disp->pendingReleaseLayers.begin() + i);
+				disp->pendingReleaseFences.erase(disp->pendingReleaseFences.begin() + i);
+			} else {
+				i++;
+			}
+		}
+		if (devId == 0u && disp->kms.powered_on &&
+		    disp->kms.power_mode == DPU_POWER_MODE_ON && !disp->kms.aod_active) {
+			dijun_vdi_phaseb_note_activity(&disp->kms);
+			if (disp->kms.frame_commit_count > 0u)
+				disp->kms.ltpo_last_frame_ns = dijun_sys_now_ns();
+			notifyLtpo = true;
 		}
 	}
+	if (notifyLtpo)
+		SignalLtpoFrameActivity(state);
 	return HDF_OK;
 }
 
@@ -5754,6 +8733,9 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 		disp->preparedMixed = false;
 		disp->mixedDeviceCount = 0u;
 		disp->mixedClientRchId = -1;
+		disp->preparedActiveCount = 0u;
+		disp->preparedClientTailSig = 0ULL;
+		disp->preparedResolvedCount = 0u;
 
 		VdiLayer *activeList[kMaxLayers];
 		uint32_t activeCount = 0;
@@ -5767,9 +8749,14 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 			}
 		}
 		if (activeCount == 0) {
+			disp->lastPrepareHadZeroLayers = true;
+			disp->kms.frame_prepare_in_flight = 0u;
 			needFlushFb = false;
 			return HDF_OK;
 		}
+		disp->lastPrepareHadZeroLayers = false;
+		if (!disp->isVirtualWb && !disp->kms.is_external)
+			disp->kms.frame_prepare_in_flight = 1u;
 		/* 按 (zorder, layerId) 稳定排序，确保每 CRTC zpos 严格单调唯一 */
 		for (uint32_t i = 1; i < activeCount; i++) {
 			VdiLayer *key = activeList[i];
@@ -5783,6 +8770,10 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 			}
 			activeList[j + 1] = key;
 		}
+
+		/* R3-H [3(c)] Record near-fullscreen 1..2px offset layers across all displays incl. WB1 screenrec */
+		for (uint32_t i = 0; i < activeCount; i++)
+			RecordNearFullscreenEdgeDiagLocked(state, devId, *disp, *activeList[i]);
 
 		const uint16_t busy0 = (state.displays[0].kms.powered_on ||
 			state.displays[0].kms.power_mode == DPU_POWER_MODE_DOZE) ?
@@ -5921,13 +8912,20 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 				continue;
 			if (BlendToDrm(L->blendType, L->preMulti) == 0xFFFFFFFFu)
 				continue;
+			{
+				const int32_t checkDstW = L->dstRect.w > 0 ? L->dstRect.w :
+					(IsSolidColorComp(L->requestedCompType) ?
+					 static_cast<int32_t>(disp->kms.fb_width) : L->width);
+				const int32_t checkDstH = L->dstRect.h > 0 ? L->dstRect.h :
+					(IsSolidColorComp(L->requestedCompType) ?
+					 static_cast<int32_t>(disp->kms.fb_height) : L->height);
+				if (LayerVisibleRegionRestrictsDst(*L, L->dstRect.x, L->dstRect.y,
+					    checkDstW, checkDstH))
+					continue;
+			}
 
 			if (IsSolidColorComp(L->requestedCompType)) {
 				if (solidUsed >= DIJUN_VDI_MAX_SOLID_FBS)
-					continue;
-				uint32_t sfb = 0u;
-				if (dijun_vdi_ensure_solid_color_fb(&disp->kms, solidUsed,
-					    LayerColorToArgb8888(L->solidColor), &sfb) != 0 || sfb == 0u)
 					continue;
 				const int32_t dw = L->dstRect.w > 0 ? L->dstRect.w :
 					static_cast<int32_t>(disp->kms.fb_width);
@@ -5959,6 +8957,18 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 				slc.dst_h = dh;
 				slc.rotation = DRM_MODE_ROTATE_0;
 				if (dijun_vdi_sanitize_layer_rects(&disp->kms, &slc) != 0)
+					continue;
+				/* Alpha R4-B1 (R4-07 W44-P1): Solid-color FBs (512x512) stretched to 4K60
+				 * must also fall back to RS GPU 1:1 ClientTarget in rs_hotplug mode so
+				 * CRTC-1 never activates hw_scaler on plane 105. */
+				if (disp->kms.is_external &&
+				    CurrentDpMirrorMode() == DIJUN_DP_MIRROR_RS_HOTPLUG &&
+				    (slc.src_w != slc.dst_w || slc.src_h != slc.dst_h)) {
+					continue;
+				}
+				uint32_t sfb = 0u;
+				if (dijun_vdi_ensure_solid_color_fb(&disp->kms, solidUsed,
+					    LayerColorToArgb8888(L->solidColor), &sfb) != 0 || sfb == 0u)
 					continue;
 				solidUsed++;
 				m.eligible = true;
@@ -6012,6 +9022,16 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 			if (dijun_vdi_sanitize_layer_rects(&disp->kms, &slc) != 0)
 				continue;
 
+			/* Alpha R4-B1 (R4-07 W44-P1): On external DP-1 in rs_hotplug mode, keep
+			 * direct scanout strictly 1:1 zero-scale (no CRTC-1 hw_scaler or rot90);
+			 * scaled/rotated layers fall back to RS GPU 1:1 ClientTarget safely. */
+			if (disp->kms.is_external &&
+			    CurrentDpMirrorMode() == DIJUN_DP_MIRROR_RS_HOTPLUG &&
+			    (slc.src_w != slc.dst_w || slc.src_h != slc.dst_h ||
+			     TransformNeeds90Or270(L->transform))) {
+				continue;
+			}
+
 			m.eligible = true;
 			m.isYuv = isYuv;
 			m.effFormat = L->format;
@@ -6034,7 +9054,8 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 			tc.layer_id = L->layerId;
 			tc.zpos = idx;
 			tc.alpha = L->alpha;
-			tc.blend_mode = BlendToDrm(L->blendType, L->preMulti);
+			tc.blend_mode = ResolveLayerDrmBlend(L->blendType, L->preMulti,
+				m.solidFbId != 0u ? 20 : L->format, L->alpha);
 			tc.assigned_rch_id = L->assignedRchId;
 			tc.color_space = L->colorSpace;
 			tc.is_hdr_layer = L->isHdrLayer;
@@ -6281,7 +9302,58 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 			std::memset(testCommits, 0, sizeof(testCommits));
 			for (uint32_t i = 0; i < countToAssign; i++)
 				fillTestCommit(i, activeList[i], meta[i], testCommits[i]);
-			if (dijun_vdi_test_layers(&disp->kms, testCommits, countToAssign) != 0) {
+			uint32_t testCount = countToAssign;
+			if (reserveClientSlot && disp->clientBufferSet && disp->client.fd >= 0) {
+				const uint32_t cDrmFmt = dijun_vdi_pixel_format_to_drm(disp->client.format, nullptr);
+				if (disp->clientModifier != 0ULL &&
+				    (cDrmFmt == 0u || !dijun_dpu_is_mod_supported_618(cDrmFmt, disp->clientModifier))) {
+					clearPrefixAssign(countToAssign);
+					return false;
+				}
+				if (countToAssign < DIJUN_VDI_MAX_PLANES && countToAssign < hwCount) {
+					uint32_t cPlane = countToAssign;
+					if (planeTaken[cPlane]) {
+						cPlane = DIJUN_VDI_MAX_PLANES;
+						for (uint32_t pi = 0; pi < hwCount && pi < DIJUN_VDI_MAX_PLANES; pi++) {
+							if (!planeTaken[pi]) {
+								cPlane = pi;
+								break;
+							}
+						}
+					}
+					if (cPlane < hwCount && cPlane < DIJUN_VDI_MAX_PLANES) {
+						struct dijun_vdi_layer_commit &tc = testCommits[countToAssign];
+						tc.plane_index = cPlane;
+						tc.layer_id = 0u;
+						tc.fd = disp->client.fd;
+						tc.acquire_fence_fd = -1;
+						tc.prebuilt_fb_id = 0u;
+						tc.width = disp->client.width;
+						tc.height = disp->client.height;
+						tc.stride = disp->client.stride;
+						tc.format = disp->client.format;
+						tc.modifier = disp->clientModifier;
+						tc.buffer_size = disp->clientBufferSize;
+						tc.has_dmta_tail = disp->clientHasDmtaTail;
+						tc.dmabuf_sync_skip = 1u;
+						tc.src_x = 0;
+						tc.src_y = 0;
+						tc.src_w = disp->client.width;
+						tc.src_h = disp->client.height;
+						tc.dst_x = 0;
+						tc.dst_y = 0;
+						tc.dst_w = static_cast<int32_t>(disp->kms.fb_width);
+						tc.dst_h = static_cast<int32_t>(disp->kms.fb_height);
+						tc.zpos = countToAssign;
+						tc.alpha = 65535u;
+						tc.blend_mode = DRM_MODE_BLEND_PREMULTI;
+						tc.rotation = DRM_MODE_ROTATE_0;
+						tc.assigned_rch_id = clientRch;
+						testCount = countToAssign + 1u;
+					}
+				}
+			}
+			if (dijun_vdi_test_layers(&disp->kms, testCommits, testCount) != 0) {
 				clearPrefixAssign(countToAssign);
 				return false;
 			}
@@ -6342,6 +9414,30 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 				}
 				if (!bottomHasVideoTunnelOrSolid && !tailHasExplicitClient)
 					continue;
+				/* Guard against promoting dynamically scaled/rotated plain-RGB UI app layers
+				 * underneath an explicit COMPOSITION_CLIENT blur/notification-shade plane
+				 * (avoids DPU 2D scaler toggle & scale mismatch against GPU ClientTarget).
+				 * Checked per-layer so a SOLID_COLOR backdrop at z=0 never bypasses the guard
+				 * for a scaled plain-RGB UI app at z=1, while scaled YUV video / tunnel / solid
+				 * layers remain eligible for Mixed Composition. */
+				{
+					bool hasScaledOrRotRgbUi = false;
+					for (uint32_t i = 0; i < pLen; i++) {
+						if (meta[i].isYuv != 0 ||
+						    IsTunnelComp(activeList[i]->requestedCompType) ||
+						    IsSolidColorComp(activeList[i]->requestedCompType)) {
+							continue;
+						}
+						if (meta[i].srcW != meta[i].dstW ||
+						    meta[i].srcH != meta[i].dstH ||
+						    TransformNeeds90Or270(activeList[i]->transform)) {
+							hasScaledOrRotRgbUi = true;
+							break;
+						}
+					}
+					if (hasScaledOrRotRgbUi)
+						continue;
+				}
 
 				int32_t mixedClientRch = -1;
 				if (tryAssignAndTestPrefix(pLen, true, &mixedClientRch)) {
@@ -6363,6 +9459,16 @@ int32_t PrepareDisplayLayers(uint32_t devId, bool &needFlushFb)
 					disp->preparedMixed = true;
 					disp->mixedDeviceCount = pLen;
 					disp->mixedClientRchId = mixedClientRch;
+					disp->preparedActiveCount = activeCount;
+					disp->preparedClientTailSig = ComputeClientTailSig(
+						activeList, pLen, activeCount);
+					disp->preparedResolvedCount = activeCount <= kMaxLayers ?
+						activeCount : kMaxLayers;
+					for (uint32_t i = 0; i < disp->preparedResolvedCount; i++) {
+						disp->preparedResolvedIds[i] = activeList[i]->layerId;
+						disp->preparedResolvedTypes[i] =
+							static_cast<int32_t>(activeList[i]->resolvedCompType);
+					}
 					needFlushFb = true;
 					return HDF_OK;
 				}
@@ -6492,13 +9598,26 @@ int32_t SetLayerDirtyRegion(uint32_t devId, uint32_t layerId,
 int32_t SetLayerVisibleRegion(uint32_t devId, uint32_t layerId,
 	std::vector<IRect> &rects)
 {
-	(void)rects;
 	VdiState &state = State();
 	std::lock_guard<std::mutex> guard(state.lock);
 
 	DisplaySlot *disp = GetDisplayLocked(state, devId);
-	if (disp == nullptr || FindActiveLayer(*disp, layerId) == nullptr)
+	if (disp == nullptr)
 		return HDF_INVALID;
+	VdiLayer *slot = FindActiveLayer(*disp, layerId);
+	if (slot == nullptr)
+		return HDF_INVALID;
+	slot->hasVisibleRegion = 1u;
+	if (rects.empty()) {
+		slot->visibleRegionCount = 0u;
+		slot->visibleRegionRect = {0, 0, 0, 0};
+	} else if (rects.size() == 1u) {
+		slot->visibleRegionCount = 1u;
+		slot->visibleRegionRect = rects[0];
+	} else {
+		slot->visibleRegionCount = 2u;
+		slot->visibleRegionRect = rects[0];
+	}
 	return HDF_OK;
 }
 
@@ -6518,6 +9637,9 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 		dijun_vdi_close_owned_fence(fence);
 		return HDF_INVALID;
 	}
+	if (devId == 0u)
+		DrainLtpoInFlightLocked(state, true);
+	dijun_vdi_invalidate_borrowed_fd(&disp->kms, slot->dupFd);
 	CloseFdSafe(slot->dupFd);
 	if (slot->acquireFence >= 0) {
 		dijun_vdi_close_owned_fence(slot->acquireFence);
@@ -6544,6 +9666,11 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 	slot->hasDmtaTail = 0u;
 	slot->requiresCb1GpuReshape = 0u;
 	slot->dyn_hdrProfile = 0u;
+	slot->hasDynHdrRpuMeta = 0u;
+	slot->modifier = dijun_bh_extract_drm_modifier(buffer);
+	slot->dmabufSyncSkip = 0u;
+	slot->dmabufCpuWrite = 0u;
+	std::memset(&slot->dyn_hdrRpuMeta, 0, sizeof(slot->dyn_hdrRpuMeta));
 	if (IsComposerP010Format(slot->format) && !slot->explicitColorMeta) {
 		slot->colorSpace = 2; /* BT.2020 HLG default (CAM-HDR-03) */
 		slot->isHdrLayer = 1;
@@ -6559,6 +9686,9 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 		int isYuvProbe = 0;
 		(void)dijun_vdi_pixel_format_to_drm(slot->format, &isYuvProbe);
 		const bool isVideoYuv = (isYuvProbe != 0 || IsComposerP010Format(slot->format));
+		const bool layerHasDjmd = dijun_bh_has_djmd_tag(buffer);
+		const bool layerExplicitCpuWrite = (buffer.usage & kOhosUseCpuWriteMask) != 0ULL;
+		bool layerCachedHeap = true;
 		if (dupFd >= 0 && isVideoYuv) {
 			struct stat st;
 			const bool statOk = (::fstat(dupFd, &st) == 0 && st.st_size >= 8192);
@@ -6585,14 +9715,33 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 					const uint32_t magic = __atomic_load_n(&u32[0], __ATOMIC_ACQUIRE);
 					const uint32_t ver = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
 					const uint32_t seq1 = __atomic_load_n(&u32[3], __ATOMIC_ACQUIRE);
-					if (magic == kDmtaMagic && ver == kDmtaVersion && (seq1 & 1u) == 0u) {
+					if (magic == kDmtaMagic && ver == kDmtaVersion) {
+						const uint32_t res0 = __atomic_load_n(&u32[6], __ATOMIC_ACQUIRE);
+						const size_t effArenaSize = ((res0 & kDmtaFlagHasModTrailer) != 0u) ?
+							(kDmtaArenaSize - kDmtaModTrailerSize) : kDmtaArenaSize;
 						slot->hasDmtaTail = 1u;
+						layerCachedHeap = (res0 & kDmtaFlagCachedHeap) != 0u;
 						if (slot->bufferSize == 0u && probeSize <= 0xFFFFFFFFULL)
 							slot->bufferSize = static_cast<uint32_t>(probeSize);
+						if (!layerHasDjmd && (res0 & kDmtaFlagHasModTrailer) != 0u) {
+							__atomic_thread_fence(__ATOMIC_ACQUIRE);
+							uint64_t dmtaMod = DRM_FORMAT_MOD_LINEAR;
+							if (ParseDmtaModifierTrailer(bytes, buffer.width, buffer.height,
+								    buffer.stride, slot->format, probeSize, dmtaMod)) {
+								slot->modifier = dmtaMod;
+							} else {
+								vlog("SetLayerBuffer dev=%u layer=%u dmta-mod-corrupt %dx%d stride=%d fmt=%d",
+									devId, layerId, buffer.width, buffer.height,
+									buffer.stride, slot->format);
+								slot->modifier = DRM_FORMAT_MOD_INVALID;
+							}
+						}
+					if ((seq1 & 1u) == 0u) {
 
 						bool parsedDynHdrDirect = false;
 						bool parsedRouteExplicitGpu = false;
 						bool parsedRpuNeedCb1Gpu = false;
+						bool parsedHasRealRpuMeta = false;
 						uint32_t parsedRouteProfile = 0u;
 						uint32_t parsedDynHdrProfile = 0u;
 						bool parsedHdrDyn = false;
@@ -6608,7 +9757,7 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 							const uint32_t eFlg = ent[2];
 							if (eFlg != 1u || eLen == 0u)
 								continue;
-							if (static_cast<size_t>(eOff) + static_cast<size_t>(eLen) > kDmtaArenaSize)
+							if (static_cast<size_t>(eOff) + static_cast<size_t>(eLen) > effArenaSize)
 								continue;
 							const uint8_t *valPtr = bytes + kDmtaArenaOffset + eOff;
 							if (eKey == kDmtaKeyDynHdrRoute && eLen >= 8u) {
@@ -6621,6 +9770,8 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 								} else if (rRoute == 1u && !parsedRouteExplicitGpu && !parsedRpuNeedCb1Gpu) {
 									parsedDynHdrDirect = true;
 									parsedDynHdrProfile = rProf;
+									if (rProf == 81u || rProf == 82u || rProf == 84u)
+										parsedHasRealRpuMeta = true;
 								}
 							} else if (eKey == kDmtaKeyDynHdrRpu && eLen >= 8u) {
 								uint32_t rpuProf = 0u;
@@ -6629,10 +9780,13 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 									parsedRpuNeedCb1Gpu = true;
 									parsedDynHdrDirect = false;
 									parsedDynHdrProfile = rpuProf;
+									parsedHasRealRpuMeta = false;
 								} else if (!parsedRouteExplicitGpu && !parsedRpuNeedCb1Gpu && rpuRoute == 1u) {
 									parsedDynHdrDirect = true;
 									if (parsedDynHdrProfile == 0u)
 										parsedDynHdrProfile = rpuProf;
+									if (rpuProf == 81u || rpuProf == 82u || rpuProf == 84u)
+										parsedHasRealRpuMeta = true;
 								}
 							} else if (eKey == kDmtaKeyHdrDynamic && eLen >= 4u) {
 								parsedHdrDyn = true;
@@ -6656,12 +9810,39 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 						__atomic_thread_fence(__ATOMIC_ACQUIRE);
 						const uint32_t seq2 = __atomic_load_n(&u32[3], __ATOMIC_ACQUIRE);
 						if (seq2 == seq1) {
+							const int prevDynHdr = disp->kms.spatial_dap_vision_active;
+							const int prevHdrVivid = disp->kms.hdr_vivid_active;
 							if (parsedRouteExplicitGpu || parsedRpuNeedCb1Gpu) {
 								/* Profile 5 (IPT-PQ-C2) & Profile 7 FEL MUST NEVER leak to BT.2020 PQ
 								 * DPU direct scanout, even when render_service sets explicitColorMeta=1. */
 								slot->dyn_hdrProfile = parsedRouteExplicitGpu ? parsedRouteProfile : parsedDynHdrProfile;
 								slot->requiresCb1GpuReshape = 1u;
 								slot->isHdrLayer = 0;
+								slot->hasDynHdrRpuMeta = 0u;
+							} else if (parsedDynHdrDirect && parsedHasRealRpuMeta &&
+								   (parsedDynHdrProfile == 81u || parsedDynHdrProfile == 82u ||
+								    parsedDynHdrProfile == 84u)) {
+								slot->hasDynHdrRpuMeta = 1u;
+								slot->dyn_hdrRpuMeta.profile = parsedDynHdrProfile;
+								slot->dyn_hdrRpuMeta.is_encrypted_drm = 0u;
+								slot->dyn_hdrRpuMeta.pic_mode = 0u;
+								slot->dyn_hdrRpuMeta.l1_min_pq = 12u;
+								slot->dyn_hdrRpuMeta.l1_max_pq = (parsedDynHdrProfile == 84u) ? 3079u : 3400u;
+								slot->dyn_hdrRpuMeta.l1_avg_pq = 1400u;
+								if (!slot->explicitColorMeta) {
+									slot->dyn_hdrProfile = parsedDynHdrProfile;
+									slot->colorSpace = (parsedDynHdrProfile == 84u) ? 2 : 3;
+									slot->isHdrLayer = 1;
+									if (slot->hdrHeadroom < 2.5f)
+										slot->hdrHeadroom = 2.5f;
+									disp->kms.spatial_dap_vision_active = 1;
+								}
+								if (parsedHdrDyn && !slot->explicitColorMeta) {
+									if (slot->colorSpace < 2)
+										slot->colorSpace = 2;
+									slot->isHdrLayer = 1;
+									disp->kms.hdr_vivid_active = 1;
+								}
 							} else if (!slot->explicitColorMeta) {
 								slot->dyn_hdrProfile = parsedDynHdrProfile;
 								if (parsedDynHdrDirect) {
@@ -6684,17 +9865,60 @@ int32_t SetLayerBuffer(uint32_t devId, uint32_t layerId, const BufferHandle &buf
 							}
 							if (parsedSliceH > 0u)
 								slot->dmtaSliceH = parsedSliceH;
+							if (disp->kms.spatial_dap_vision_active != prevDynHdr ||
+							    disp->kms.hdr_vivid_active != prevHdrVivid) {
+								const uint32_t prevPostpqDef = disp->kms.postpq_deferred_count;
+								(void)dijun_vdi_refresh_color_postpq(&disp->kms);
+								if (devId == 0u &&
+								    disp->kms.postpq_deferred_count != prevPostpqDef &&
+								    ShouldArmPostpqFlushLocked(disp->kms))
+									SignalLtpoFrameActivity(state, 64u);
+							}
 						}
+					}
 					}
 					(void)::munmap(mp, 4096u);
 				}
 			}
 			if (slot->dmtaSliceH == 0u)
 				slot->dmtaSliceH = dijun_bh_extract_slice_height(buffer);
+		} else if (dupFd >= 0 && !isVideoYuv) {
+			const bool needRgbDmtaProbe = !layerHasDjmd ||
+				(slot->modifier == DRM_FORMAT_MOD_LINEAR &&
+				 (buffer.usage == 0ULL || layerExplicitCpuWrite));
+			if (needRgbDmtaProbe) {
+				DmtaTailProbeResult pr;
+				ProbeDmtaTailPage(dupFd, buffer.width, buffer.height, buffer.stride,
+					slot->format, buffer.size, pr);
+				if (pr.hasDmta) {
+					slot->hasDmtaTail = 1u;
+					layerCachedHeap = pr.cachedHeap;
+					if (slot->bufferSize == 0u && pr.probeSize <= 0xFFFFFFFFULL)
+						slot->bufferSize = static_cast<uint32_t>(pr.probeSize);
+					if (!layerHasDjmd && pr.hasModTrailer) {
+						if (pr.modTrailerValid) {
+							slot->modifier = pr.modifier;
+						} else {
+							vlog("SetLayerBuffer dev=%u layer=%u dmta-mod-corrupt %dx%d stride=%d fmt=%d",
+								devId, layerId, buffer.width, buffer.height,
+								buffer.stride, slot->format);
+							slot->modifier = DRM_FORMAT_MOD_INVALID;
+						}
+					}
+				}
+			}
 		}
+		const bool skipLayerSync = (slot->modifier != DRM_FORMAT_MOD_LINEAR) || isVideoYuv ||
+			(slot->hasDmtaTail != 0u && !layerCachedHeap) ||
+			(buffer.usage != 0ULL && !layerExplicitCpuWrite);
+		slot->dmabufSyncSkip = skipLayerSync ? 1u : 0u;
+		slot->dmabufCpuWrite = (!skipLayerSync && layerExplicitCpuWrite) ? 1u : 0u;
 	}
-	slot->modifier = dijun_bh_extract_drm_modifier(buffer);
 	slot->bufferSet = dupFd >= 0;
+	slot->bufferSeq++;
+	if (!disp->isVirtualWb && !disp->kms.is_external && dupFd >= 0)
+		disp->kms.frame_prepare_in_flight = 1u;
+	RefreshSlotStreamStateLocked(*disp);
 	return HDF_OK;
 }
 
@@ -6709,6 +9933,9 @@ int32_t ClearLayerBuffer(uint32_t devId, uint32_t layerId)
 	VdiLayer *slot = FindActiveLayer(*disp, layerId);
 	if (slot == nullptr)
 		return HDF_INVALID;
+	if (devId == 0u)
+		DrainLtpoInFlightLocked(state, true);
+	dijun_vdi_invalidate_borrowed_fd(&disp->kms, slot->dupFd);
 	CloseFdSafe(slot->dupFd);
 	if (slot->acquireFence >= 0) {
 		dijun_vdi_close_owned_fence(slot->acquireFence);
@@ -6721,7 +9948,13 @@ int32_t ClearLayerBuffer(uint32_t devId, uint32_t layerId)
 	slot->hasDmtaTail = 0u;
 	slot->requiresCb1GpuReshape = 0u;
 	slot->dyn_hdrProfile = 0u;
+	slot->hasDynHdrRpuMeta = 0u;
+	slot->dmabufSyncSkip = 0u;
+	slot->dmabufCpuWrite = 0u;
+	std::memset(&slot->dyn_hdrRpuMeta, 0, sizeof(slot->dyn_hdrRpuMeta));
 	slot->bufferSet = false;
+	slot->bufferSeq++;
+	RefreshSlotStreamStateLocked(*disp);
 	return HDF_OK;
 }
 
@@ -6828,6 +10061,7 @@ __attribute__((destructor)) static void DijunVdiUnload(void)
 	VdiState &state = State();
 
 #if !DIJUN_PROBE_RETRY_JOIN
+	StopBacklightWorker();
 	StopLtpoPhaseBWorker();
 	g_unloading.store(1);
 	for (int i = 0; i < 30 && g_retry_alive.load() != 0; i++)
@@ -6875,3 +10109,107 @@ __attribute__((destructor)) static void DijunVdiUnload(void)
 	dijun_vdi_fini(&state.displays[0].kms);
 	judge_line("unload", 0, 0, "step=fini-done fd_closed=1");
 }
+
+#ifdef DIJUN_HOST_TEST
+extern "C" {
+
+uint64_t dijun_vdi_get_stale_mixed_hold_count_for_test(uint32_t devId)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = GetDisplayLocked(state, devId);
+	return disp != nullptr ? disp->staleMixedHoldCount : 0ULL;
+}
+
+uint64_t dijun_vdi_get_stale_mixed_hold_total_for_test(uint32_t devId)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = GetDisplayLocked(state, devId);
+	return disp != nullptr ? disp->staleMixedHoldTotal : 0ULL;
+}
+
+int dijun_vdi_set_layer_visible_for_test(uint32_t devId, uint32_t layerId, int visible)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = GetDisplayLocked(state, devId);
+	VdiLayer *slot = disp != nullptr ? FindActiveLayer(*disp, layerId) : nullptr;
+	if (slot == nullptr)
+		return -EINVAL;
+	slot->visible = (visible != 0);
+	return 0;
+}
+
+void dijun_vdi_set_color_state_path_for_test(uint32_t devId, const char *path)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = (devId < kMaxDisplays) ? &state.displays[devId] : nullptr;
+	if (disp != nullptr)
+		dijun_vdi_set_color_state_path(&disp->kms, path);
+}
+
+int dijun_vdi_get_color_effect_state_for_test(uint32_t devId, int *outActive,
+	int *outBypassed, uint32_t *outSeq, int32_t *outColorMode,
+	int32_t *outXccMode, int32_t outMat[9])
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = (devId < kMaxDisplays) ? &state.displays[devId] : nullptr;
+	if (disp == nullptr)
+		return -EINVAL;
+	if (outActive != nullptr)
+		*outActive = disp->kms.effect_matrix_active;
+	if (outBypassed != nullptr)
+		*outBypassed = disp->kms.effect_hdr_bypassed;
+	if (outSeq != nullptr)
+		*outSeq = disp->kms.effect_state_seq;
+	if (outColorMode != nullptr)
+		*outColorMode = disp->kms.effect_color_mode;
+	if (outXccMode != nullptr)
+		*outXccMode = disp->kms.effect_xcc_mode;
+	if (outMat != nullptr)
+		std::memcpy(outMat, disp->kms.effect_matrix_cfg.matrix, sizeof(int32_t) * 9u);
+	return 0;
+}
+
+int dijun_vdi_reload_color_effect_for_test(uint32_t devId)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	DisplaySlot *disp = (devId < kMaxDisplays) ? &state.displays[devId] : nullptr;
+	if (disp == nullptr)
+		return -EINVAL;
+	return dijun_vdi_reload_color_effect_state(&disp->kms);
+}
+
+struct dijun_vdi *dijun_vdi_get_kms_for_test(uint32_t devId)
+{
+	VdiState &state = State();
+	return (devId < kMaxDisplays) ? &state.displays[devId].kms : nullptr;
+}
+
+void dijun_vdi_run_ltpo_idle_stepdown_for_test(void)
+{
+	RunLtpoDailyIdleStepdown(State());
+}
+
+void dijun_vdi_get_postpq_stats_for_test(uint32_t devId, int *outDirty,
+	uint32_t *outDeferred, uint32_t *outFlushed)
+{
+	VdiState &state = State();
+	std::lock_guard<std::mutex> guard(state.lock);
+	if (devId >= kMaxDisplays)
+		return;
+	const struct dijun_vdi &kms = state.displays[devId].kms;
+	if (outDirty != nullptr)
+		*outDirty = kms.color_transform_dirty;
+	if (outDeferred != nullptr)
+		*outDeferred = kms.postpq_deferred_count;
+	if (outFlushed != nullptr)
+		*outFlushed = kms.postpq_flush_count;
+}
+
+} // extern "C"
+#endif

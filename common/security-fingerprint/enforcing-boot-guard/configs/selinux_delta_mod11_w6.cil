@@ -1,7 +1,7 @@
 ;; SPDX-License-Identifier: Apache-2.0
 ;; MOD11-W6 (#11.1) Least-Privilege SELinux CIL Delta:
 ;;   1. dijun_ctrl_agent + dijun_ctrl_socket (on-demand AF_UNIX SOCK_STREAM;
-;;      ONLY system_basic_hap_40 [com.dijun.control] allowed to connect;
+;;      ONLY system_basic_hap_40 [org.uniohos.device.services] allowed to connect;
 ;;      zero dac_override, zero AF_INET/tcp/udp/rawip/netlink sockets)
 ;;   2. dijun_pkg_direct + dijun_pkg_direct_exec (decoupled from retired
 ;;      dijun_sovereign_exec so retiring dijun_sovereign_daemon never breaks install)
@@ -61,7 +61,7 @@
 (allow dijun_ctrl_agent dev_parameters_file_40 (dir (getattr search)))
 (allow dijun_ctrl_agent dev_parameters_file_40 (file (getattr map open read)))
 
-;; Peer verification (/proc/<pid> of com.dijun.control)
+;; Peer verification (/proc/<pid> of org.uniohos.device.services)
 (allow dijun_ctrl_agent proc_file_40 (dir (getattr open read search)))
 (allow dijun_ctrl_agent proc_file_40 (file (getattr open read)))
 (allow dijun_ctrl_agent system_basic_hap_40 (dir (getattr open read search)))
@@ -75,11 +75,23 @@
 (allow dijun_ctrl_agent dijun_sidecar_data_file (file (create getattr open read rename setattr unlink write)))
 (allow dijun_ctrl_agent dijun_gpu_state_file (dir (add_name create getattr open read remove_name search write)))
 (allow dijun_ctrl_agent dijun_gpu_state_file (file (create getattr open read rename setattr unlink write)))
+;; F-2/F-3 allowlisted hald8_color_lut.conf dual-path mirror (/dev/unix/socket/dijun/hald8_color_lut.conf)
+;; Strictly regular files ONLY (ZERO sock_file access, ZERO connectto on Sidecar sockets!)
+;; file_contexts:898 labels /dev/unix/socket/dijun/hald8_color_lut.conf as dijun_cam_socket;
+;; typetransition guarantees atomic temp-file create + renameat preserves dijun_cam_socket!
+(allow dijun_ctrl_agent dijun_sidecar_socket (dir (add_name getattr open read remove_name search write)))
+(allow dijun_ctrl_agent dijun_cam_socket (file (create getattr open read rename unlink write)))
+(typetransition dijun_ctrl_agent dijun_sidecar_socket file dijun_cam_socket)
+(allow dijun_ctrl_agent dijun_sidecar_socket (file (getattr read unlink)))
+;; Allow init_40 restorecon /dev/unix/socket/dijun (created in pre-init as dev_unix_file) -> dijun_sidecar_socket
+(allow init_40 dev_unix_file_40 (dir (getattr relabelfrom)))
+(allow init_40 dijun_sidecar_socket (dir (getattr relabelto)))
 (allow dijun_ctrl_agent vendor_etc_file_40 (dir (getattr open read search)))
 (allow dijun_ctrl_agent vendor_etc_file_40 (file (getattr open read)))
 (allow dijun_ctrl_agent sys_file_40 (dir (getattr open read search)))
-(allow dijun_ctrl_agent sys_file_40 (file (getattr open read)))
+(allow dijun_ctrl_agent sys_file_40 (file (getattr open read write)))
 (allow dijun_ctrl_agent sys_file_40 (lnk_file (getattr read)))
+(allow dijun_ctrl_agent param_exec_40 (file (getattr open read execute execute_no_trans map)))
 
 ;; One-shot DJBC block path traversal (NOTE: system.cil:343 base_typeattr_270 &
 ;; system_common.cil:31977 base_typeattr_55 forbid vendor domains from blk_file write on
@@ -108,7 +120,7 @@
 (allow dijun_ctrl_agent fuse_40 (dir (getattr open read search)))
 (allow dijun_ctrl_agent fuse_40 (file (getattr open read)))
 
-;; Exclusive socket access: ONLY system_basic_hap_40 (com.dijun.control domain)
+;; Exclusive socket access: ONLY system_basic_hap_40 (org.uniohos.device.services domain)
 (allow system_basic_hap_40 dev_unix_socket_40 (dir (search getattr)))
 (allow system_basic_hap_40 dijun_ctrl_socket (sock_file (getattr write)))
 (allow system_basic_hap_40 init_40 (unix_stream_socket (connectto)))
@@ -289,3 +301,102 @@
 (allow dijun_rekernel_unfreeze data_file_40 (dir (getattr search)))
 (allow dijun_rekernel_unfreeze ohsw_file_40 (dir (add_name create getattr open read remove_name search write)))
 (allow dijun_rekernel_unfreeze ohsw_file_40 (file (create getattr open read rename unlink write)))
+
+;; ==================== 4. Oneshot Dual-Stack Privacy Apply (P1-18 / P1-19) ====================
+;; Least-privilege oneshot domain (ZERO dac_override, ZERO dac_read_search, ZERO sh_exec).
+;; Reconciles IPv4 + IPv6 DIJUN_PRIVACY_GUARD via atomic two-phase staging and .130 authoritative UIDs.
+(type dijun_privacy_apply)
+(type dijun_privacy_apply_exec)
+(roletype r dijun_privacy_apply)
+(roletype object_r dijun_privacy_apply_exec)
+
+(allow dijun_privacy_apply_exec labeledfs_40 (filesystem (associate)))
+(typeattributeset domain (dijun_privacy_apply))
+(typeattributeset native_chipset_domain (dijun_privacy_apply))
+(typeattributeset file_attr (dijun_privacy_apply_exec))
+(typeattributeset vendor_file_attr (dijun_privacy_apply_exec))
+(typeattributeset exec_attr (dijun_privacy_apply_exec))
+(typeattributeset mlstrustedsubject (dijun_privacy_apply))
+
+;; Domain transitions from init_40 (boot.completed oneshot), dijun_ctrl_agent (instant toggle), and sh_40 (diag)
+(allow init_40 dijun_privacy_apply_exec (file (read getattr map open execute)))
+(allow init_40 dijun_privacy_apply (process (transition siginh rlimitinh signal sigkill sigstop signull)))
+(typetransition init_40 dijun_privacy_apply_exec process dijun_privacy_apply)
+
+(allow dijun_ctrl_agent dijun_privacy_apply_exec (file (read getattr map open execute)))
+(allow dijun_ctrl_agent dijun_privacy_apply (process (transition siginh rlimitinh signal sigkill sigstop signull)))
+(typetransition dijun_ctrl_agent dijun_privacy_apply_exec process dijun_privacy_apply)
+
+(allow sh_40 dijun_privacy_apply_exec (file (read getattr map open execute)))
+(allow sh_40 dijun_privacy_apply (process (transition siginh rlimitinh signal sigkill sigstop signull)))
+(typetransition sh_40 dijun_privacy_apply_exec process dijun_privacy_apply)
+
+;; Minimal self permissions (net_admin + net_raw for netfilter tables; ZERO dac_override/sys_admin)
+(allow dijun_privacy_apply dijun_privacy_apply_exec (file (entrypoint read getattr map open execute execute_no_trans)))
+(allow dijun_privacy_apply dijun_privacy_apply (process (fork sigchld sigkill sigstop signull signal setpgid getpgid)))
+(allow dijun_privacy_apply dijun_privacy_apply (fd (use)))
+(allow dijun_privacy_apply dijun_privacy_apply (fifo_file (getattr ioctl open read write)))
+(allow dijun_privacy_apply dijun_privacy_apply (capability (net_admin net_raw)))
+(allow dijun_privacy_apply dijun_privacy_apply (rawip_socket (create getopt setopt)))
+(allow dijun_privacy_apply dijun_privacy_apply (netlink_route_socket (bind create getattr getopt read setopt write)))
+(allow dijun_privacy_apply dijun_privacy_apply (unix_dgram_socket (create connect write getopt setopt)))
+(allow dijun_privacy_apply dijun_privacy_apply (unix_stream_socket (create connect read write getattr getopt setopt shutdown)))
+
+;; Parent pipe/FD/SIGCHLD handoff
+(allow dijun_privacy_apply init_40 (fd (use)))
+(allow dijun_privacy_apply init_40 (process (sigchld)))
+(allow dijun_privacy_apply init_40 (unix_stream_socket (connectto)))
+(allow dijun_privacy_apply dijun_ctrl_agent (fd (use)))
+(allow dijun_privacy_apply dijun_ctrl_agent (fifo_file (getattr write)))
+(allow dijun_privacy_apply dijun_ctrl_agent (process (sigchld)))
+(allow dijun_privacy_apply sh_40 (fd (use)))
+(allow dijun_privacy_apply sh_40 (fifo_file (getattr write)))
+(allow dijun_privacy_apply sh_40 (process (sigchld)))
+
+;; Standard runtime loader, devices, and read-only rules / procfs
+(allow dijun_privacy_apply dev_null_file_40 (chr_file (getattr open read write)))
+(allow dijun_privacy_apply dev_random_file_40 (chr_file (getattr open read)))
+(allow dijun_privacy_apply rootfs_40 (dir (getattr search)))
+(allow dijun_privacy_apply tmpfs_40 (dir (getattr search)))
+(allow dijun_privacy_apply system_file_40 (dir (search)))
+(allow dijun_privacy_apply system_bin_file_40 (dir (search)))
+(allow dijun_privacy_apply iptables_exec (file (execute execute_no_trans getattr map open read)))
+(allow dijun_privacy_apply param_exec_40 (file (execute execute_no_trans getattr map open read)))
+(allow dijun_privacy_apply vendor_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply vendor_bin_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply vendor_etc_file_40 (dir (getattr open read search)))
+(allow dijun_privacy_apply vendor_etc_file_40 (file (getattr open read)))
+(allow dijun_privacy_apply system_lib_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply system_lib_file_40 (file (execute getattr map open read)))
+(allow dijun_privacy_apply vendor_lib_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply vendor_lib_file_40 (file (execute getattr map open read)))
+(allow dijun_privacy_apply dev_parameters_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply dev_parameters_file_40 (file (getattr map open read)))
+(allow dijun_privacy_apply dev_unix_socket_40 (dir (search getattr)))
+(allow dijun_privacy_apply paramservice_socket_40 (sock_file (write)))
+(allow dijun_privacy_apply proc_file_40 (dir (getattr open read search)))
+(allow dijun_privacy_apply proc_file_40 (file (getattr open read)))
+(allow dijun_privacy_apply proc_net_40 (dir (getattr open read search)))
+(allow dijun_privacy_apply proc_net_40 (file (getattr open read)))
+
+;; Privacy state read + cross-process flock (/data/vendor/dijun/privacy_apply.lock)
+(allow dijun_privacy_apply data_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply data_vendor_40 (dir (getattr search)))
+(allow dijun_privacy_apply dijun_sidecar_data_file (dir (add_name create getattr open read remove_name search write)))
+(allow dijun_privacy_apply dijun_sidecar_data_file (file (create getattr lock open read rename setattr unlink write)))
+
+;; Authoritative .130 package UID resolution (read-only metadata stat on /data/app/el2/100/base & BMS manifest)
+(allow dijun_privacy_apply data_app_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply data_app_el2_file_40 (dir (getattr open read search)))
+(allow dijun_privacy_apply system_basic_hap_data_file_40 (dir (getattr)))
+(allow dijun_privacy_apply system_core_hap_data_file_40 (dir (getattr)))
+(allow dijun_privacy_apply data_service_file_40 (dir (getattr search)))
+(allow dijun_privacy_apply data_service_el1_file_40 (dir (getattr open read search)))
+(allow dijun_privacy_apply bms_db_file (dir (getattr open read search)))
+(allow dijun_privacy_apply bms_db_file (file (getattr open read)))
+
+;; Allowlisted non-const privacy sysprops (ZERO const.* write)
+(allow dijun_privacy_apply dijun_m4_param (parameter_service (set)))
+(allow dijun_privacy_apply persist_param_40 (parameter_service (set)))
+(allow dijun_privacy_apply persist_sys_param_40 (parameter_service (set)))
+(allow dijun_privacy_apply hiviewdfx_hiview_param_40 (parameter_service (set)))

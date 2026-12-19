@@ -1,0 +1,7 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Optional Option-A Addon: kernel -> configfs:file {open read write}
+;; Enables Stage-1 hmos-probe acml_worker post-policy-load rescue self-heal on
+;; pre-labeled /config/usb_gadget/dijun/UDC (u:object_r:configfs:s0 on Linux 6.18).
+;; Requires pairing with patches/04-optionA-system-common-kernel-configfs.patch
+;; (1-line exemption of kernel from AnCo aoco_base_typeattr_346 at system_common.cil:172193).
+(allow kernel_40 configfs_40 (file (open read write)))

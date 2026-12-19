@@ -1,4 +1,22 @@
 {
+  "isMultiDisplay": false,
+  "isFoldStatusLisenerEnable": false,
+  "isCloseAmbientSensorInHalfFold": false,
+  "displayModeData": [
+    {
+      "displayMode": 0,
+      "displayId": 0,
+      "waitFirstLuxExtraTime": 0
+    }
+  ],
+  "dualScreenOnDislpayModeList": [],
+  "foldStatus": [
+    {
+      "foldStatus": 0,
+      "displayId": 0,
+      "waitFirstLuxExtraTime": 0
+    }
+  ],
   "isRebootAutoBrightness": false,
   "isFullAODScreenOnLuxValid": true,
   "isCoverModeEnable": false,
@@ -10,21 +28,21 @@
   "isTorchSupport": true,
   "normalMinBrightness": 1,
   "normalMaxBrightness": 223,
-  "highPrecisionMinBrightnessFac": 45,
-  "highPrecisionMinBrightness": 45,
+  "highPrecisionMinBrightnessFac": 10,
+  "highPrecisionMinBrightness": 10,
   "highPrecisionMaxBrightness": 65535,
-  "isDarkModeSupport": false,
+  "isDarkModeSupport": true,
   "initialLightSensorRate": 50,
   "isLightSensorRateDynamicEnable": true,
   "isAllowHbmInHdrMode": true,
   "hbmAlsLevel": 10000,
   "hbmAlsLevelInManual": 10000,
   "hbmAlsLevelInManualExit": 6000,
-  "chargeMinBrightness": 45,
+  "chargeMinBrightness": 10,
   "isChargeImproveBrightnessSupport": false,
   "dozeSupportSetBrightness": true,
   "skipFpPreBright": false,
-  "discountMinBrightness": 45,
+  "discountMinBrightness": 10,
   "hbmDiscountRecoveryCoeff": 1.0,
   "isAllowAodDimming": true,
   "isSummerCurveEnable": true,
@@ -40,7 +58,7 @@
   "enterDarkenSceneThresholdLux": 5,
   "exitDarkenSceneThresholdLux": 15,
   "ambientSensorIds": [5],
-  "darkModeMinBrightness": 45,
+  "darkModeMinBrightness": 10,
   "limitAutoModeBrightness": 65535,
   "isWalkingSetDarkenResponseTimeSupport": false,
   "longSleepMaxActiveTime": 60000,
@@ -58,8 +76,5 @@
   "isTofInterfSupport": false,
   "isSupportAplThermalCtrl": false,
   "isDemoHbmSupport": false,
-  "isManualDragUseHbm": true,
-  "isMultiDisplay": false,
-  "isFoldStatusLisenerEnable": false,
-  "isCloseAmbientSensorInHalfFold": false
+  "isManualDragUseHbm": true
 }

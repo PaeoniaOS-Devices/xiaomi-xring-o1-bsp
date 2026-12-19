@@ -8,8 +8,8 @@
  *   - Fixed ID 260/261 collision: PEDOMETER_DETECTION=265, PEDOMETER=266,
  *     MAGNETIC_FIELD_UNCALIBRATED=261 (ID 260 is never polluted).
  *   - Dynamic state-slot registration so any bridge-reported sensor ID is routable.
- *   - Capped 128 KiB diagnostic log at /data/vendor/sensor_vdi_diag.log (with fallback
- *     to /data/local/tmp/sensor_vdi_diag.log if /data/vendor is not writable).
+ *   - Capped 128 KiB diagnostic log at /data/vendor/sensor_vdi_diag.log (zero
+ *     /data/local/tmp fallback to keep sensor_host Enforcing=1 AVC-free).
  *   - Redlines enforced: zero abort/assert/exit, DT_NEEDED=[libc++.so, libc.so],
  *     exports ONLY hdfVdiDesc, strict 80B HdfSensorEventsVdi & 160B HdfSensorInformationVdi ABI.
  */
@@ -31,6 +31,7 @@ extern "C" __attribute__((visibility("hidden"), used, noreturn)) void abort(void
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <new>
 #include <poll.h>
@@ -56,9 +57,8 @@ using OHOS::HDI::Sensor::V1_1::ISensorInterfaceVdi;
 using OHOS::HDI::Sensor::V1_1::ISensorPlugCallbackVdi;
 using OHOS::HDI::Sensor::V1_1::SdcSensorInfoVdi;
 
-constexpr const char *kVdiBuildTag = "w49g-t1-sensor-vdi-20261130";
+constexpr const char *kVdiBuildTag = "r8-r9-lane-d-sensor-vdi-20261218";
 constexpr const char *kDefaultLogPath = "/data/vendor/sensor_vdi_diag.log";
-constexpr const char *kFallbackLogPath = "/data/local/tmp/sensor_vdi_diag.log";
 constexpr off_t kMaxLogBytes = 128 * 1024;
 constexpr size_t kCatalogCount = DIJUN_SENSOR_CATALOG_COUNT;
 constexpr size_t kMaxStates = DIJUN_SENSOR_MAX_CATALOG;
@@ -77,7 +77,7 @@ struct StaticSensorSpec {
     uint32_t fifo_max;
 };
 
-/* Hardware-accurate dijun (OS4.0.5.0 XRING SensorHub + .115 SensorTypeTag) catalog */
+/* Hardware-accurate dijun (OS4.0.5.0 XRING SensorHub + .130 SensorTypeTag) catalog (21 sensors; Hall removed in R4-A3) */
 constexpr StaticSensorSpec kDijunSensors[kCatalogCount] = {
     {"LSM6DSV320X Accelerometer", "STMicroelectronics", "1.0.4", "O1-LSM6DSV320X",
      DIJUN_OHOS_SENSOR_ACCELEROMETER, 156.9064f, 0.004788f, 0.19f, 2500000LL, 200000000LL, 4096U},
@@ -89,8 +89,6 @@ constexpr StaticSensorSpec kDijunSensors[kCatalogCount] = {
      DIJUN_OHOS_SENSOR_MAGNETIC_FIELD, 3000.0f, 0.15f, 0.25f, 20000000LL, 200000000LL, 512U},
     {"SPL07 Barometer", "Goertek", "1.0.1", "O1-SPL07",
      DIJUN_OHOS_SENSOR_BAROMETER, 1100.0f, 0.001f, 0.05f, 40000000LL, 1000000000LL, 256U},
-    {"SIP2326 Hall Sensor", "SiliconMit", "1.0.0", "O1-SIP2326",
-     DIJUN_OHOS_SENSOR_HALL, 1.0f, 1.0f, 0.01f, 0LL, 0LL, 0U},
     {"TCS3720 Proximity Sensor", "ams-OSRAM", "2.1.0", "O1-TCS3720-PROX",
      DIJUN_OHOS_SENSOR_PROXIMITY, 5.0f, 5.0f, 0.15f, 100000000LL, 1000000000LL, 0U},
     {"TCS3720 Color Sensor", "ams-OSRAM", "2.1.0", "O1-TCS3720-CCT",
@@ -124,13 +122,19 @@ constexpr StaticSensorSpec kDijunSensors[kCatalogCount] = {
     {"LSM6DSV320X Uncalibrated Accelerometer", "STMicroelectronics", "1.0.4", "O1-LSM6DSV320X",
      DIJUN_OHOS_SENSOR_ACCELEROMETER_UNCALIBRATED, 156.9064f, 0.004788f, 0.19f, 2500000LL, 200000000LL, 4096U},
 };
+static_assert(sizeof(kDijunSensors) / sizeof(kDijunSensors[0]) == 21U,
+              "dijun R4-A3 catalog must contain exactly 21 real sensors without fake Hall");
 
 struct CachedSensorState {
     int32_t sensor_id;
     bool valid;
     bool enabled;
+    bool batch_configured;
+    bool mode_configured;
+    bool option_configured;
     bool first_event_logged;
     bool als_nonzero_logged;
+    int32_t is_sa;
     int64_t sampling_ns;
     int64_t report_ns;
     int32_t mode;
@@ -139,18 +143,78 @@ struct CachedSensorState {
 
 pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_log_capped = false;
+bool g_log_disabled_perm = false;
+
+using VdiHiLogFn = int (*)(int, int, unsigned int, const char *, const char *, ...);
+VdiHiLogFn g_vdi_hilog_fn = nullptr;
+int g_vdi_hilog_probed = 0;
+uint64_t g_vdi_hilog_last_ns = 0ULL;
+uint32_t g_vdi_hilog_suppressed = 0U;
+
+void VdiHiLogWarn(const char *fmt, ...) noexcept
+{
+    if (fmt == nullptr) {
+        return;
+    }
+    const int saved_errno = errno;
+    if (__atomic_load_n(&g_vdi_hilog_probed, __ATOMIC_ACQUIRE) == 0) {
+        void *sym = ::dlsym(RTLD_DEFAULT, "HiLogPrint");
+        VdiHiLogFn resolved = nullptr;
+        if (sym != nullptr) {
+            ::memcpy(&resolved, &sym, sizeof(sym));
+        }
+        __atomic_store_n(&g_vdi_hilog_fn, resolved, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_vdi_hilog_probed, 1, __ATOMIC_RELEASE);
+    }
+    VdiHiLogFn fn = __atomic_load_n(&g_vdi_hilog_fn, __ATOMIC_RELAXED);
+    if (fn == nullptr) {
+        errno = saved_errno;
+        return;
+    }
+    struct timespec ts {};
+    uint64_t now_ns = 0ULL;
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        now_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+    const uint64_t prev_ns = __atomic_load_n(&g_vdi_hilog_last_ns, __ATOMIC_RELAXED);
+    if (now_ns != 0ULL && prev_ns != 0ULL && now_ns >= prev_ns && (now_ns - prev_ns) < 200000000ULL) {
+        (void)__atomic_fetch_add(&g_vdi_hilog_suppressed, 1U, __ATOMIC_RELAXED);
+        errno = saved_errno;
+        return;
+    }
+    if (now_ns != 0ULL) {
+        __atomic_store_n(&g_vdi_hilog_last_ns, now_ns, __ATOMIC_RELAXED);
+    }
+    char msg[320];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    const uint32_t sup = __atomic_exchange_n(&g_vdi_hilog_suppressed, 0U, __ATOMIC_RELAXED);
+    if (sup > 0U) {
+        char out[384];
+        (void)::snprintf(out, sizeof(out), "%s (suppressed=%u)", msg, static_cast<unsigned>(sup));
+        (void)fn(3, 5, 0xD002700U, "DIJUN_SENSOR_VDI", "%{public}s", out);
+    } else {
+        (void)fn(3, 5, 0xD002700U, "DIJUN_SENSOR_VDI", "%{public}s", msg);
+    }
+    errno = saved_errno;
+}
 
 int OpenDiagLogFd() noexcept
 {
     const char *env_path = ::getenv("DIJUN_SENSOR_VDI_LOG");
     if (env_path != nullptr && env_path[0] != '\0') {
-        return ::open(env_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        return ::open(env_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
     }
-    int fd = ::open(kDefaultLogPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        return fd;
+    if (g_log_disabled_perm) {
+        return -1;
     }
-    return ::open(kFallbackLogPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    int fd = ::open(kDefaultLogPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) {
+        g_log_disabled_perm = true;
+    }
+    return fd;
 }
 
 static inline bool IsFiniteFloatVdi(float v) noexcept
@@ -164,23 +228,16 @@ void RotateVdiDiagLogIfCapped() noexcept
 {
     ::pthread_mutex_lock(&g_log_mu);
     const char *env_path = ::getenv("DIJUN_SENSOR_VDI_LOG");
-    const char *cands[2] = {
-        (env_path != nullptr && env_path[0] != '\0') ? env_path : kDefaultLogPath,
-        (env_path != nullptr && env_path[0] != '\0') ? nullptr : kFallbackLogPath,
-    };
-    for (size_t i = 0U; i < 2U; ++i) {
-        if (cands[i] == nullptr) {
-            continue;
-        }
-        struct stat st {};
-        if (::stat(cands[i], &st) == 0 && st.st_size >= kMaxLogBytes) {
-            int fd = ::open(cands[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (fd >= 0) {
-                ::close(fd);
-            }
+    const char *cand = (env_path != nullptr && env_path[0] != '\0') ? env_path : kDefaultLogPath;
+    struct stat st {};
+    if (::lstat(cand, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= kMaxLogBytes) {
+        int fd = ::open(cand, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd >= 0) {
+            ::close(fd);
         }
     }
     g_log_capped = false;
+    g_log_disabled_perm = false;
     ::pthread_mutex_unlock(&g_log_mu);
 }
 
@@ -294,6 +351,13 @@ bool SendPacket(int fd, uint16_t opcode, uint16_t flags, uint32_t seq_id,
     return sent == expected;
 }
 
+int64_t MonoMs() noexcept
+{
+    struct timespec ts {};
+    (void)::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec / 1000000L);
+}
+
 bool RecvPacket(int fd, int timeout_ms, struct dijun_sc_hdr24 *out_hdr,
                 uint8_t *out_buf, size_t out_cap) noexcept
 {
@@ -304,13 +368,19 @@ bool RecvPacket(int fd, int timeout_ms, struct dijun_sc_hdr24 *out_hdr,
         struct pollfd pfd {};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        int prc = ::poll(&pfd, 1U, timeout_ms);
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1U, timeout_ms);
+        } while (prc < 0 && errno == EINTR);
         if (prc <= 0 || (pfd.revents & POLLIN) == 0) {
             return false;
         }
     }
     uint8_t frame[sizeof(struct dijun_sc_hdr24) + DIJUN_SENSOR_MAX_PAYLOAD];
-    ssize_t n = ::recv(fd, frame, sizeof(frame), 0);
+    ssize_t n = 0;
+    do {
+        n = ::recv(fd, frame, sizeof(frame), 0);
+    } while (n < 0 && errno == EINTR);
     if (n < static_cast<ssize_t>(sizeof(struct dijun_sc_hdr24))) {
         return false;
     }
@@ -328,6 +398,50 @@ bool RecvPacket(int fd, int timeout_ms, struct dijun_sc_hdr24 *out_hdr,
         ::memcpy(out_buf, frame + sizeof(*out_hdr), plen);
     }
     return true;
+}
+
+/* Receive an expected RPC response frame matching (DIJUN_SC_FLAG_RSP, opcode, seq_id) (P1-17). */
+bool RecvExpectedRsp(int fd, int timeout_ms, uint16_t expected_opcode, uint32_t expected_seq,
+                     struct dijun_sc_hdr24 *out_hdr, uint8_t *out_buf, size_t out_cap,
+                     bool skip_async_events) noexcept
+{
+    if (fd < 0 || out_hdr == nullptr) {
+        return false;
+    }
+    const int64_t deadline_ms = MonoMs() + (timeout_ms > 0 ? timeout_ms : 1);
+    uint8_t scratch[DIJUN_SENSOR_MAX_PAYLOAD];
+    for (int iter = 0; iter < 64; ++iter) {
+        int64_t rem = deadline_ms - MonoMs();
+        if (rem <= 0) {
+            return false;
+        }
+        struct dijun_sc_hdr24 hdr {};
+        uint8_t *dst = skip_async_events ? scratch : out_buf;
+        size_t cap = skip_async_events ? sizeof(scratch) : out_cap;
+        if (!RecvPacket(fd, static_cast<int>(rem), &hdr, dst, cap)) {
+            return false;
+        }
+        if (skip_async_events &&
+            (((hdr.flags & DIJUN_SC_FLAG_EVENT) != 0U) || hdr.opcode == DIJUN_SENSOR_OP_EVENT)) {
+            continue;
+        }
+        if ((hdr.flags & DIJUN_SC_FLAG_RSP) == 0U ||
+            hdr.opcode != expected_opcode ||
+            hdr.seq_id != expected_seq) {
+            VdiDiagLog("wire-rsp-mismatch exp_op=0x%x exp_seq=%u got_op=0x%x got_flags=0x%x got_seq=%u",
+                       expected_opcode, expected_seq, hdr.opcode, hdr.flags, hdr.seq_id);
+            return false;
+        }
+        if (hdr.payload_len > out_cap || (hdr.payload_len > 0U && out_buf == nullptr)) {
+            return false;
+        }
+        if (skip_async_events && hdr.payload_len > 0U) {
+            ::memcpy(out_buf, scratch, hdr.payload_len);
+        }
+        *out_hdr = hdr;
+        return true;
+    }
+    return false;
 }
 
 bool ReserveBytesNoThrow(std::vector<uint8_t> &vec, size_t len, const void *src) noexcept
@@ -348,14 +462,37 @@ int32_t GroupIdForSensor(int32_t sensor_id) noexcept
 }
 
 class DijunSensorVdiImpl final : public ISensorInterfaceVdi {
+private:
+    static constexpr size_t kMaxDispatchers = 32U;
+
+    struct ActiveDispatchEntry {
+        pthread_t tid;
+        ISensorCallbackVdi *ptr;
+        uint64_t gen;
+    };
+
+    struct ReaderCtx {
+        DijunSensorVdiImpl *owner;
+        uint64_t reader_gen;
+        int stop_efd;
+        int stream_fd;
+        uint64_t stream_gen;
+        int stop_flag;
+        pthread_t tid;
+        ReaderCtx *next;
+    };
+
 public:
     DijunSensorVdiImpl() noexcept
         : ctrl_fd_(-1),
-          stream_fd_(-1),
-          stop_efd_(-1),
           seq_id_(1U),
-          reader_started_(false),
-          stop_flag_(false),
+          service_gen_(1ULL),
+          ctrl_gen_(0ULL),
+          reader_gen_seq_(0ULL),
+          replay_needed_(false),
+          active_reader_(nullptr),
+          retired_readers_(nullptr),
+          joiners_inflight_(0),
           state_count_(0U),
           has_cached_front_als_(false),
           front_als_reported_in_session_(false),
@@ -364,9 +501,14 @@ public:
           cached_front_cct_(5200.0f)
     {
         ::pthread_mutex_init(&ctrl_mu_, nullptr);
+        ::pthread_cond_init(&joiners_cv_, nullptr);
         ::pthread_mutex_init(&cb_mu_, nullptr);
-        callbacks_[0] = nullptr;
-        callbacks_[1] = nullptr;
+        ::pthread_cond_init(&cb_drain_cv_, nullptr);
+        for (size_t g = 0U; g < 2U; ++g) {
+            callbacks_[g] = nullptr;
+            cb_gen_[g] = 1ULL;
+            cb_dispatch_cnt_[g] = 0U;
+        }
         for (size_t i = 0U; i < kMaxStates; ++i) {
             states_[i] = {};
         }
@@ -374,8 +516,12 @@ public:
             states_[i].sensor_id = kDijunSensors[i].sensor_id;
             states_[i].valid = true;
             states_[i].enabled = false;
+            states_[i].batch_configured = false;
+            states_[i].mode_configured = false;
+            states_[i].option_configured = false;
             states_[i].first_event_logged = false;
             states_[i].als_nonzero_logged = false;
+            states_[i].is_sa = 0;
             states_[i].sampling_ns = kDijunSensors[i].min_delay_ns > 0 ? kDijunSensors[i].min_delay_ns : 20000000LL;
             states_[i].report_ns = 0LL;
             states_[i].mode = DIJUN_SENSOR_MODE_REALTIME;
@@ -386,14 +532,25 @@ public:
 
     ~DijunSensorVdiImpl() override
     {
-        StopReaderThread();
+        ::pthread_mutex_lock(&cb_mu_);
+        for (size_t g = 0U; g < 2U; ++g) {
+            callbacks_[g] = nullptr;
+            ++cb_gen_[g];
+        }
+        ::pthread_mutex_unlock(&cb_mu_);
+        (void)ReconcileReaderState(false);
         ::pthread_mutex_lock(&ctrl_mu_);
+        while (joiners_inflight_ > 0) {
+            (void)::pthread_cond_wait(&joiners_cv_, &ctrl_mu_);
+        }
         if (ctrl_fd_ >= 0) {
             ::close(ctrl_fd_);
             ctrl_fd_ = -1;
         }
         ::pthread_mutex_unlock(&ctrl_mu_);
+        ::pthread_cond_destroy(&cb_drain_cv_);
         ::pthread_mutex_destroy(&cb_mu_);
+        ::pthread_cond_destroy(&joiners_cv_);
         ::pthread_mutex_destroy(&ctrl_mu_);
     }
 
@@ -404,9 +561,12 @@ public:
                    kVdiBuildTag, static_cast<int>(::getpid()),
                    static_cast<unsigned>(::getuid()), ResolveSocketPath(), kCatalogCount);
         ::pthread_mutex_lock(&ctrl_mu_);
-        bool connected = EnsureCtrlLocked();
+        bool connected = EnsureCtrlLocked(nullptr);
         ::pthread_mutex_unlock(&ctrl_mu_);
         VdiDiagLog("Init completed bridge_connected=%d", connected ? 1 : 0);
+        if (!connected) {
+            VdiHiLogWarn("Init bridge disconnected (offline_fallback)");
+        }
         return HDF_SUCCESS;
     }
 
@@ -422,6 +582,7 @@ public:
         if (st == nullptr) {
             ::pthread_mutex_unlock(&ctrl_mu_);
             VdiDiagLog("Enable rejected unknown sensorId=%d", sensorId);
+            VdiHiLogWarn("Enable rejected unknown sensorId=%d", sensorId);
             return HDF_ERR_INVALID_PARAM;
         }
         st->enabled = true;
@@ -494,6 +655,7 @@ public:
             return HDF_ERR_INVALID_PARAM;
         }
         st->mode = mode;
+        st->mode_configured = true;
         struct dijun_sensor_mode_req req { sensorId, mode };
         (void)CtrlRpcLocked(DIJUN_SENSOR_OP_SET_MODE, &req, sizeof(req), nullptr, 0U);
         ::pthread_mutex_unlock(&ctrl_mu_);
@@ -509,10 +671,35 @@ public:
             return HDF_ERR_INVALID_PARAM;
         }
         st->option = option;
+        st->option_configured = true;
         struct dijun_sensor_option_req req { sensorId, option };
         (void)CtrlRpcLocked(DIJUN_SENSOR_OP_SET_OPTION, &req, sizeof(req), nullptr, 0U);
         ::pthread_mutex_unlock(&ctrl_mu_);
         return HDF_SUCCESS;
+    }
+
+    void WaitDrainCallbackLocked(int32_t groupId, const ISensorCallbackVdi *target_ptr,
+                                 uint64_t target_gen, bool match_gen) noexcept
+    {
+        const pthread_t self = ::pthread_self();
+        for (;;) {
+            bool busy_other = false;
+            for (size_t i = 0U; i < cb_dispatch_cnt_[groupId]; ++i) {
+                const ActiveDispatchEntry &e = cb_dispatch_entries_[groupId][i];
+                if (::pthread_equal(e.tid, self) != 0) {
+                    continue;
+                }
+                if ((target_ptr != nullptr && e.ptr == target_ptr) ||
+                    (match_gen && e.gen == target_gen)) {
+                    busy_other = true;
+                    break;
+                }
+            }
+            if (!busy_other) {
+                break;
+            }
+            (void)::pthread_cond_wait(&cb_drain_cv_, &cb_mu_);
+        }
     }
 
     int32_t Register(int32_t groupId, const sptr<ISensorCallbackVdi> &callbackObj) override
@@ -520,31 +707,78 @@ public:
         if (groupId < 0 || groupId > 1 || callbackObj == nullptr) {
             return HDF_ERR_INVALID_PARAM;
         }
+        ISensorCallbackVdi *old_ptr = nullptr;
+        uint64_t old_gen = 0ULL;
+        uint64_t new_gen = 0ULL;
         ::pthread_mutex_lock(&cb_mu_);
-        callbacks_[groupId] = callbackObj.GetRefPtr();
+        old_ptr = callbacks_[groupId].GetRefPtr();
+        old_gen = cb_gen_[groupId];
+        if (old_ptr != callbackObj.GetRefPtr()) {
+            callbacks_[groupId] = callbackObj;
+            new_gen = ++cb_gen_[groupId];
+            if (old_ptr != nullptr) {
+                /* P1-18: Direct rebind drains any other-thread in-flight calls to old callback
+                 * without deadlocking self-reentrant rebinds or starving on new callback traffic. */
+                WaitDrainCallbackLocked(groupId, old_ptr, old_gen, true);
+            }
+        } else {
+            new_gen = old_gen;
+        }
         ::pthread_mutex_unlock(&cb_mu_);
-        if (!StartReaderThread()) {
+        if (!ReconcileReaderState(true)) {
+            ::pthread_mutex_lock(&cb_mu_);
+            if (callbacks_[groupId].GetRefPtr() == callbackObj.GetRefPtr() &&
+                cb_gen_[groupId] == new_gen) {
+                callbacks_[groupId] = nullptr;
+                ++cb_gen_[groupId];
+            }
+            ::pthread_mutex_unlock(&cb_mu_);
+            (void)ReconcileReaderState(false);
             return HDF_FAILURE;
         }
-        VdiDiagLog("Register groupId=%d ok", groupId);
+        VdiDiagLog("Register groupId=%d gen=%llu ok", groupId,
+                   static_cast<unsigned long long>(new_gen));
         return HDF_SUCCESS;
     }
 
     int32_t Unregister(int32_t groupId, const sptr<ISensorCallbackVdi> &callbackObj) override
     {
-        (void)callbackObj;
-        if (groupId < 0 || groupId > 1) {
+        if (groupId < 0 || groupId > 1 || callbackObj == nullptr) {
             return HDF_ERR_INVALID_PARAM;
         }
+        bool matched = false;
+        bool was_empty = false;
         bool any_left = false;
         ::pthread_mutex_lock(&cb_mu_);
-        callbacks_[groupId] = nullptr;
+        ISensorCallbackVdi *cur_ptr = callbacks_[groupId].GetRefPtr();
+        if (cur_ptr == nullptr) {
+            was_empty = true;
+            /* Ensure any lingering in-flight call on this target pointer from another thread finishes */
+            WaitDrainCallbackLocked(groupId, callbackObj.GetRefPtr(), 0ULL, false);
+        } else if (cur_ptr != callbackObj.GetRefPtr()) {
+            /* P1-18: Reject stale-object late Unregister so it can NEVER clear a newer callback.
+             * Still drain any lingering other-thread dispatch to the stale pointer for safe caller free. */
+            WaitDrainCallbackLocked(groupId, callbackObj.GetRefPtr(), 0ULL, false);
+        } else {
+            matched = true;
+            const uint64_t old_gen = cb_gen_[groupId];
+            callbacks_[groupId] = nullptr;
+            ++cb_gen_[groupId];
+            WaitDrainCallbackLocked(groupId, cur_ptr, old_gen, true);
+        }
         any_left = (callbacks_[0] != nullptr || callbacks_[1] != nullptr);
         ::pthread_mutex_unlock(&cb_mu_);
-        if (!any_left) {
-            StopReaderThread();
+
+        /* Always reconcile reader under unified ctrl_mu_ -> cb_mu_ lock: never stops reader if
+         * a concurrent Register() has already installed a new callback! */
+        (void)ReconcileReaderState(false);
+        if (!matched && !was_empty) {
+            VdiDiagLog("Unregister groupId=%d rejected stale callbackObj (any_left=%d)",
+                       groupId, any_left ? 1 : 0);
+            return HDF_ERR_INVALID_PARAM;
         }
-        VdiDiagLog("Unregister groupId=%d any_left=%d", groupId, any_left ? 1 : 0);
+        VdiDiagLog("Unregister groupId=%d matched=%d any_left=%d",
+                   groupId, matched ? 1 : 0, any_left ? 1 : 0);
         return HDF_SUCCESS;
     }
 
@@ -623,7 +857,7 @@ private:
 
     void EnsureStateRegisteredLocked(int32_t sensor_id, int64_t min_delay_ns) noexcept
     {
-        if (sensor_id <= 0 || FindStateLocked(sensor_id) != nullptr) {
+        if (sensor_id <= 0 || sensor_id == DIJUN_OHOS_SENSOR_HALL || FindStateLocked(sensor_id) != nullptr) {
             return;
         }
         if (state_count_ >= kMaxStates) {
@@ -651,6 +885,8 @@ private:
         int64_t req_ns = samplingInterval > 0 ? samplingInterval : 20000000LL;
         st->sampling_ns = req_ns;
         st->report_ns = reportInterval;
+        st->is_sa = is_sa;
+        st->batch_configured = true;
         struct dijun_sensor_batch_req req { sensorId, is_sa, req_ns, reportInterval };
         int32_t rc = CtrlRpcLocked(DIJUN_SENSOR_OP_SET_BATCH, &req, sizeof(req), nullptr, 0U);
         ::pthread_mutex_unlock(&ctrl_mu_);
@@ -658,6 +894,44 @@ private:
                    sensorId, static_cast<long long>(req_ns),
                    static_cast<long long>(reportInterval), is_sa, rc);
         return HDF_SUCCESS;
+    }
+
+    uint32_t NextSeqLocked() noexcept
+    {
+        uint32_t s = seq_id_++;
+        if (s == 0U) {
+            s = seq_id_++;
+        }
+        return s;
+    }
+
+    /* Unified service-generation invalidation (P1-17): invalidates BOTH ctrl and stream connections
+     * together so bridge restarts never leave a stale half-open control/data pair. */
+    void InvalidateBridgeConnectionsLocked(ReaderCtx *caller_reader) noexcept
+    {
+        ++service_gen_;
+        if (service_gen_ == 0ULL) {
+            service_gen_ = 1ULL;
+        }
+        replay_needed_ = true;
+        if (ctrl_fd_ >= 0) {
+            ::close(ctrl_fd_);
+            ctrl_fd_ = -1;
+        }
+        ctrl_gen_ = 0ULL;
+        if (caller_reader != nullptr) {
+            caller_reader->stream_gen = 0ULL;
+            if (caller_reader->stream_fd >= 0) {
+                ::close(caller_reader->stream_fd);
+                caller_reader->stream_fd = -1;
+            }
+        }
+        if (active_reader_ != nullptr && active_reader_ != caller_reader) {
+            active_reader_->stream_gen = 0ULL;
+            if (active_reader_->stream_fd >= 0) {
+                (void)::shutdown(active_reader_->stream_fd, SHUT_RDWR);
+            }
+        }
     }
 
     int32_t PopulateSensorInfo(int32_t dev_id, std::vector<HdfSensorInformationVdi> &info) noexcept
@@ -668,10 +942,14 @@ private:
 
         ::pthread_mutex_lock(&ctrl_mu_);
         struct dijun_sc_hdr24 rsp_hdr {};
-        if (EnsureCtrlLocked()) {
-            uint32_t sid = seq_id_++;
+        for (int attempt = 0; attempt < 2 && got_count == 0U; ++attempt) {
+            if (!EnsureCtrlLocked(nullptr)) {
+                break;
+            }
+            uint32_t sid = NextSeqLocked();
             if (SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_GET_SENSORS, DIJUN_SC_FLAG_REQ, sid, nullptr, 0U) &&
-                RecvPacket(ctrl_fd_, 300, &rsp_hdr, reinterpret_cast<uint8_t *>(wire_list), sizeof(wire_list)) &&
+                RecvExpectedRsp(ctrl_fd_, 300, DIJUN_SENSOR_OP_GET_SENSORS, sid, &rsp_hdr,
+                                reinterpret_cast<uint8_t *>(wire_list), sizeof(wire_list), false) &&
                 rsp_hdr.status == 0 &&
                 (rsp_hdr.payload_len % sizeof(struct dijun_sensor_meta_wire)) == 0U) {
                 got_count = rsp_hdr.payload_len / sizeof(struct dijun_sensor_meta_wire);
@@ -681,18 +959,19 @@ private:
                 for (size_t i = 0U; i < got_count; ++i) {
                     EnsureStateRegisteredLocked(wire_list[i].sensor_id, wire_list[i].min_delay_ns);
                 }
-            } else {
-                ::close(ctrl_fd_);
-                ctrl_fd_ = -1;
+                break;
             }
+            InvalidateBridgeConnectionsLocked(nullptr);
         }
         ::pthread_mutex_unlock(&ctrl_mu_);
 
         if (got_count > 0U) {
-            VdiDiagLog("GetAllSensorInfo source=bridge count=%zu", got_count);
             info.reserve(got_count);
             for (size_t i = 0U; i < got_count; ++i) {
                 const auto &w = wire_list[i];
+                if (w.sensor_id == DIJUN_OHOS_SENSOR_HALL || w.sensor_type_id == DIJUN_OHOS_SENSOR_HALL) {
+                    continue;
+                }
                 HdfSensorInformationVdi item {};
                 item.sensorName.assign(w.sensor_name);
                 item.vendorName.assign(w.vendor_name);
@@ -710,6 +989,7 @@ private:
                 item.isMockSensor = (w.is_mock != 0U);
                 info.push_back(item);
             }
+            VdiDiagLog("GetAllSensorInfo source=bridge count=%zu", info.size());
             return HDF_SUCCESS;
         }
 
@@ -738,169 +1018,284 @@ private:
         return HDF_SUCCESS;
     }
 
-    bool EnsureCtrlLocked() noexcept
+    bool EnsureCtrlLocked(ReaderCtx *caller_reader) noexcept
     {
-        if (ctrl_fd_ >= 0) {
+        if (ctrl_fd_ >= 0 && ctrl_gen_ == service_gen_ && !replay_needed_) {
             return true;
         }
-        ctrl_fd_ = ConnectSeqpacket();
-        if (ctrl_fd_ < 0) {
-            return false;
-        }
-        struct dijun_sc_hdr24 rsp_hdr {};
-        struct dijun_sensor_hello_rsp hello {};
-        uint32_t sid = seq_id_++;
-        if (!SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_HELLO, DIJUN_SC_FLAG_REQ, sid, nullptr, 0U) ||
-            !RecvPacket(ctrl_fd_, 300, &rsp_hdr, reinterpret_cast<uint8_t *>(&hello), sizeof(hello)) ||
-            rsp_hdr.status != 0) {
+        if (ctrl_fd_ >= 0 && ctrl_gen_ != service_gen_) {
             ::close(ctrl_fd_);
             ctrl_fd_ = -1;
-            return false;
+            ctrl_gen_ = 0ULL;
+            replay_needed_ = true;
         }
-        VdiDiagLog("Bridge HELLO backend=%u sensors=%u build=%.55s",
-                   hello.backend_kind, hello.sensor_count, hello.build_tag);
-        ReplayCachedStateLocked();
+        if (ctrl_fd_ < 0) {
+            ctrl_fd_ = ConnectSeqpacket();
+            if (ctrl_fd_ < 0) {
+                return false;
+            }
+            struct dijun_sc_hdr24 rsp_hdr {};
+            struct dijun_sensor_hello_rsp hello {};
+            uint32_t sid = NextSeqLocked();
+            if (!SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_HELLO, DIJUN_SC_FLAG_REQ, sid, nullptr, 0U) ||
+                !RecvExpectedRsp(ctrl_fd_, 300, DIJUN_SENSOR_OP_HELLO, sid, &rsp_hdr,
+                                 reinterpret_cast<uint8_t *>(&hello), sizeof(hello), false) ||
+                rsp_hdr.status != 0 ||
+                (rsp_hdr.payload_len != 0U && rsp_hdr.payload_len != sizeof(hello))) {
+                InvalidateBridgeConnectionsLocked(caller_reader);
+                return false;
+            }
+            ctrl_gen_ = service_gen_;
+            replay_needed_ = true;
+            VdiDiagLog("Bridge HELLO gen=%llu backend=%u sensors=%u build=%.55s",
+                       static_cast<unsigned long long>(service_gen_),
+                       hello.backend_kind, hello.sensor_count, hello.build_tag);
+        }
+        if (replay_needed_) {
+            if (!ReplayCachedStateLocked()) {
+                InvalidateBridgeConnectionsLocked(caller_reader);
+                return false;
+            }
+            replay_needed_ = false;
+        }
         return true;
     }
 
-    void ReplayCachedStateLocked() noexcept
+    bool ReplayOneCmdLocked(uint16_t opcode, const void *req, uint32_t req_len) noexcept
     {
         if (ctrl_fd_ < 0) {
-            return;
+            return false;
+        }
+        struct dijun_sc_hdr24 rsp {};
+        uint32_t sid = NextSeqLocked();
+        if (!SendPacket(ctrl_fd_, opcode, DIJUN_SC_FLAG_REQ, sid, req, req_len)) {
+            return false;
+        }
+        if (!RecvExpectedRsp(ctrl_fd_, 300, opcode, sid, &rsp, nullptr, 0U, false)) {
+            return false;
+        }
+        return rsp.status == 0;
+    }
+
+    bool ReplayCachedStateLocked() noexcept
+    {
+        if (ctrl_fd_ < 0) {
+            return false;
         }
         for (size_t i = 0U; i < state_count_; ++i) {
             const auto &st = states_[i];
-            if (st.valid && st.enabled) {
-                struct dijun_sc_hdr24 rsp {};
-                if (st.mode != DIJUN_SENSOR_MODE_REALTIME) {
-                    struct dijun_sensor_mode_req mreq { st.sensor_id, st.mode };
-                    if (SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_SET_MODE, DIJUN_SC_FLAG_REQ, seq_id_++, &mreq, sizeof(mreq))) {
-                        (void)RecvPacket(ctrl_fd_, 200, &rsp, nullptr, 0U);
-                    }
+            if (!st.valid) {
+                continue;
+            }
+            if (!st.enabled && !st.batch_configured && !st.mode_configured && !st.option_configured) {
+                continue;
+            }
+            if (st.mode_configured || st.mode != DIJUN_SENSOR_MODE_REALTIME) {
+                struct dijun_sensor_mode_req mreq { st.sensor_id, st.mode };
+                if (!ReplayOneCmdLocked(DIJUN_SENSOR_OP_SET_MODE, &mreq, sizeof(mreq))) {
+                    return false;
                 }
-                if (st.option != 0U) {
-                    struct dijun_sensor_option_req oreq { st.sensor_id, st.option };
-                    if (SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_SET_OPTION, DIJUN_SC_FLAG_REQ, seq_id_++, &oreq, sizeof(oreq))) {
-                        (void)RecvPacket(ctrl_fd_, 200, &rsp, nullptr, 0U);
-                    }
+            }
+            if (st.option_configured || st.option != 0U) {
+                struct dijun_sensor_option_req oreq { st.sensor_id, st.option };
+                if (!ReplayOneCmdLocked(DIJUN_SENSOR_OP_SET_OPTION, &oreq, sizeof(oreq))) {
+                    return false;
                 }
-                struct dijun_sensor_batch_req breq { st.sensor_id, 0, st.sampling_ns, st.report_ns };
-                if (SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_SET_BATCH, DIJUN_SC_FLAG_REQ, seq_id_++, &breq, sizeof(breq))) {
-                    (void)RecvPacket(ctrl_fd_, 200, &rsp, nullptr, 0U);
+            }
+            if (st.enabled || st.batch_configured) {
+                struct dijun_sensor_batch_req breq { st.sensor_id, st.is_sa, st.sampling_ns, st.report_ns };
+                if (!ReplayOneCmdLocked(DIJUN_SENSOR_OP_SET_BATCH, &breq, sizeof(breq))) {
+                    return false;
                 }
+            }
+            if (st.enabled) {
                 struct dijun_sensor_enable_req ereq { st.sensor_id, 1 };
-                if (SendPacket(ctrl_fd_, DIJUN_SENSOR_OP_ENABLE, DIJUN_SC_FLAG_REQ, seq_id_++, &ereq, sizeof(ereq))) {
-                    (void)RecvPacket(ctrl_fd_, 200, &rsp, nullptr, 0U);
+                if (!ReplayOneCmdLocked(DIJUN_SENSOR_OP_ENABLE, &ereq, sizeof(ereq))) {
+                    return false;
                 }
             }
         }
+        return true;
     }
 
     int32_t CtrlRpcLocked(uint16_t opcode, const void *req, uint32_t req_len,
                           void *rsp_payload, size_t rsp_cap) noexcept
     {
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!EnsureCtrlLocked()) {
+            if (!EnsureCtrlLocked(nullptr)) {
                 return HDF_FAILURE;
             }
-            uint32_t sid = seq_id_++;
+            uint32_t sid = NextSeqLocked();
             struct dijun_sc_hdr24 rsp_hdr {};
             if (SendPacket(ctrl_fd_, opcode, DIJUN_SC_FLAG_REQ, sid, req, req_len) &&
-                RecvPacket(ctrl_fd_, 300, &rsp_hdr, static_cast<uint8_t *>(rsp_payload), rsp_cap)) {
+                RecvExpectedRsp(ctrl_fd_, 300, opcode, sid, &rsp_hdr,
+                                static_cast<uint8_t *>(rsp_payload), rsp_cap, false)) {
                 return rsp_hdr.status == 0 ? HDF_SUCCESS : rsp_hdr.status;
             }
-            ::close(ctrl_fd_);
-            ctrl_fd_ = -1;
+            InvalidateBridgeConnectionsLocked(nullptr);
         }
         return HDF_FAILURE;
     }
 
-    bool StartReaderThread() noexcept
+    static void JoinAndDestroyReaders(ReaderCtx *list) noexcept
     {
-        ::pthread_mutex_lock(&ctrl_mu_);
-        if (reader_started_) {
-            ::pthread_mutex_unlock(&ctrl_mu_);
-            return true;
+        /* Exclusive ownership: every ReaderCtx in `list` was detached under ctrl_mu_ and signaled
+         * before unlock; only this single owner joins and closes its FDs after the thread exits. */
+        while (list != nullptr) {
+            ReaderCtx *cur = list;
+            list = cur->next;
+            (void)::pthread_join(cur->tid, nullptr);
+            if (cur->stream_fd >= 0) {
+                ::close(cur->stream_fd);
+                cur->stream_fd = -1;
+            }
+            if (cur->stop_efd >= 0) {
+                ::close(cur->stop_efd);
+                cur->stop_efd = -1;
+            }
+            delete cur;
         }
-        stop_efd_ = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (stop_efd_ < 0) {
-            ::pthread_mutex_unlock(&ctrl_mu_);
-            return false;
-        }
-        __atomic_store_n(&stop_flag_, false, __ATOMIC_RELEASE);
-        if (::pthread_create(&reader_tid_, nullptr, &DijunSensorVdiImpl::ReaderThreadEntry, this) != 0) {
-            ::close(stop_efd_);
-            stop_efd_ = -1;
-            ::pthread_mutex_unlock(&ctrl_mu_);
-            return false;
-        }
-        reader_started_ = true;
-        ::pthread_mutex_unlock(&ctrl_mu_);
-        return true;
     }
 
-    void StopReaderThread() noexcept
+    static void SignalReaderLocked(ReaderCtx *ctx) noexcept
     {
-        pthread_t tid {};
-        int efd = -1;
-        ::pthread_mutex_lock(&ctrl_mu_);
-        if (!reader_started_) {
-            ::pthread_mutex_unlock(&ctrl_mu_);
-            return;
+        /* Caller MUST hold ctrl_mu_; stop_efd is EFD_NONBLOCK and cannot be closed until after
+         * pthread_join by the unique owner that detaches ctx under ctrl_mu_. */
+        __atomic_store_n(&ctx->stop_flag, 1, __ATOMIC_RELEASE);
+        if (ctx->stream_fd >= 0) {
+            (void)::shutdown(ctx->stream_fd, SHUT_RDWR);
         }
-        __atomic_store_n(&stop_flag_, true, __ATOMIC_RELEASE);
-        tid = reader_tid_;
-        efd = stop_efd_;
-        reader_started_ = false;
-        ::pthread_mutex_unlock(&ctrl_mu_);
-
-        if (efd >= 0) {
+        if (ctx->stop_efd >= 0) {
             uint64_t one = 1U;
-            (void)::write(efd, &one, sizeof(one));
+            (void)::write(ctx->stop_efd, &one, sizeof(one));
         }
-        (void)::pthread_join(tid, nullptr);
+    }
+
+    bool ReconcileReaderState(bool allow_start) noexcept
+    {
+        const pthread_t self = ::pthread_self();
+        ReaderCtx *to_join = nullptr;
+        bool ok = true;
 
         ::pthread_mutex_lock(&ctrl_mu_);
-        if (stream_fd_ >= 0) {
-            ::close(stream_fd_);
-            stream_fd_ = -1;
+        ::pthread_mutex_lock(&cb_mu_);
+        const bool has_any_cb = (callbacks_[0] != nullptr || callbacks_[1] != nullptr);
+        ::pthread_mutex_unlock(&cb_mu_);
+
+        if (has_any_cb) {
+            if (active_reader_ == nullptr && allow_start) {
+                auto *ctx = new (std::nothrow) ReaderCtx {};
+                if (ctx == nullptr) {
+                    ok = false;
+                } else {
+                    ctx->owner = this;
+                    ctx->reader_gen = ++reader_gen_seq_;
+                    ctx->stop_efd = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
+                    ctx->stream_fd = -1;
+                    ctx->stream_gen = 0ULL;
+                    ctx->stop_flag = 0;
+                    ctx->next = nullptr;
+                    if (ctx->stop_efd < 0) {
+                        delete ctx;
+                        ok = false;
+                    } else if (::pthread_create(&ctx->tid, nullptr,
+                                                &DijunSensorVdiImpl::ReaderThreadEntry, ctx) != 0) {
+                        ::close(ctx->stop_efd);
+                        delete ctx;
+                        ok = false;
+                    } else {
+                        active_reader_ = ctx;
+                    }
+                }
+            }
+        } else if (active_reader_ != nullptr) {
+            ReaderCtx *ctx = active_reader_;
+            active_reader_ = nullptr;
+            const bool is_self = (::pthread_equal(self, ctx->tid) != 0);
+            if (!is_self) {
+                SignalReaderLocked(ctx);
+                ctx->next = to_join;
+                to_join = ctx;
+            } else {
+                __atomic_store_n(&ctx->stop_flag, 1, __ATOMIC_RELEASE);
+                ctx->next = retired_readers_;
+                retired_readers_ = ctx;
+            }
         }
-        if (stop_efd_ >= 0) {
-            ::close(stop_efd_);
-            stop_efd_ = -1;
+
+        ReaderCtx **pp = &retired_readers_;
+        while (*pp != nullptr) {
+            ReaderCtx *cur = *pp;
+            if (::pthread_equal(self, cur->tid) != 0) {
+                pp = &cur->next;
+                continue;
+            }
+            *pp = cur->next;
+            SignalReaderLocked(cur);
+            cur->next = to_join;
+            to_join = cur;
+        }
+        if (to_join != nullptr) {
+            ++joiners_inflight_;
         }
         ::pthread_mutex_unlock(&ctrl_mu_);
+
+        if (to_join != nullptr) {
+            JoinAndDestroyReaders(to_join);
+            ::pthread_mutex_lock(&ctrl_mu_);
+            --joiners_inflight_;
+            if (joiners_inflight_ == 0) {
+                ::pthread_cond_broadcast(&joiners_cv_);
+            }
+            ::pthread_mutex_unlock(&ctrl_mu_);
+        }
+        return ok;
     }
 
     static void *ReaderThreadEntry(void *arg) noexcept
     {
-        static_cast<DijunSensorVdiImpl *>(arg)->ReaderLoop();
+        auto *ctx = static_cast<ReaderCtx *>(arg);
+        ctx->owner->ReaderLoop(ctx);
         return nullptr;
     }
 
-    void ReaderLoop() noexcept
+    void ReaderLoop(ReaderCtx *ctx) noexcept
     {
         uint8_t payload_buf[DIJUN_SENSOR_MAX_PAYLOAD];
-        while (!__atomic_load_n(&stop_flag_, __ATOMIC_ACQUIRE)) {
+        const int efd = ctx->stop_efd;
+        while (__atomic_load_n(&ctx->stop_flag, __ATOMIC_ACQUIRE) == 0) {
             int sfd = -1;
-            int efd = -1;
             ::pthread_mutex_lock(&ctrl_mu_);
-            efd = stop_efd_;
-            if (stream_fd_ < 0) {
-                stream_fd_ = ConnectSeqpacket();
-                if (stream_fd_ >= 0) {
+            if (__atomic_load_n(&ctx->stop_flag, __ATOMIC_ACQUIRE) != 0) {
+                ::pthread_mutex_unlock(&ctrl_mu_);
+                break;
+            }
+            if (ctx->stream_fd >= 0 && ctx->stream_gen != service_gen_) {
+                ::close(ctx->stream_fd);
+                ctx->stream_fd = -1;
+                ctx->stream_gen = 0ULL;
+            }
+            if (ctx->stream_fd < 0) {
+                ctx->stream_fd = ConnectSeqpacket();
+                if (ctx->stream_fd >= 0) {
                     struct dijun_sensor_subscribe_req sreq { 1, 0 };
                     struct dijun_sc_hdr24 srsp {};
-                    if (!SendPacket(stream_fd_, DIJUN_SENSOR_OP_SUBSCRIBE, DIJUN_SC_FLAG_ASYNC, 1U, &sreq, sizeof(sreq)) ||
-                        !RecvPacket(stream_fd_, 300, &srsp, nullptr, 0U) || srsp.status != 0) {
-                        ::close(stream_fd_);
-                        stream_fd_ = -1;
+                    uint32_t sub_seq = NextSeqLocked();
+                    if (!SendPacket(ctx->stream_fd, DIJUN_SENSOR_OP_SUBSCRIBE, DIJUN_SC_FLAG_ASYNC,
+                                    sub_seq, &sreq, sizeof(sreq)) ||
+                        !RecvExpectedRsp(ctx->stream_fd, 300, DIJUN_SENSOR_OP_SUBSCRIBE, sub_seq,
+                                         &srsp, nullptr, 0U, true) ||
+                        srsp.status != 0) {
+                        InvalidateBridgeConnectionsLocked(ctx);
                     } else {
-                        (void)EnsureCtrlLocked();
+                        ctx->stream_gen = service_gen_;
+                        if (!EnsureCtrlLocked(ctx)) {
+                            InvalidateBridgeConnectionsLocked(ctx);
+                        }
                     }
                 }
             }
-            sfd = stream_fd_;
+            sfd = ctx->stream_fd;
             ::pthread_mutex_unlock(&ctrl_mu_);
 
             if (efd < 0) {
@@ -910,7 +1305,7 @@ private:
                 struct pollfd wait_stop {};
                 wait_stop.fd = efd;
                 wait_stop.events = POLLIN;
-                (void)::poll(&wait_stop, 1U, 100);
+                (void)::poll(&wait_stop, 1U, 50);
                 continue;
             }
 
@@ -924,33 +1319,29 @@ private:
             if (prc <= 0) {
                 continue;
             }
-            if ((pfds[0].revents & POLLIN) != 0) {
+            if ((pfds[0].revents & POLLIN) != 0 ||
+                __atomic_load_n(&ctx->stop_flag, __ATOMIC_ACQUIRE) != 0) {
                 break;
             }
             if ((pfds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 && (pfds[1].revents & POLLIN) == 0) {
                 ::pthread_mutex_lock(&ctrl_mu_);
-                if (stream_fd_ >= 0) {
-                    ::close(stream_fd_);
-                    stream_fd_ = -1;
-                }
+                InvalidateBridgeConnectionsLocked(ctx);
                 ::pthread_mutex_unlock(&ctrl_mu_);
                 continue;
             }
             if ((pfds[1].revents & POLLIN) != 0) {
-                for (int burst = 0; burst < 64 && !__atomic_load_n(&stop_flag_, __ATOMIC_ACQUIRE); ++burst) {
+                for (int burst = 0; burst < 64 && __atomic_load_n(&ctx->stop_flag, __ATOMIC_ACQUIRE) == 0; ++burst) {
                     struct dijun_sc_hdr24 hdr {};
-                    int tmo = (burst == 0) ? 0 : 0;
                     if (burst > 0) {
                         struct pollfd peek { sfd, POLLIN, 0 };
                         if (::poll(&peek, 1U, 0) <= 0 || (peek.revents & POLLIN) == 0) {
                             break;
                         }
                     }
-                    if (!RecvPacket(sfd, tmo, &hdr, payload_buf, sizeof(payload_buf))) {
+                    if (!RecvPacket(sfd, 0, &hdr, payload_buf, sizeof(payload_buf))) {
                         ::pthread_mutex_lock(&ctrl_mu_);
-                        if (stream_fd_ >= 0) {
-                            ::close(stream_fd_);
-                            stream_fd_ = -1;
+                        if (__atomic_load_n(&ctx->stop_flag, __ATOMIC_ACQUIRE) == 0) {
+                            InvalidateBridgeConnectionsLocked(ctx);
                         }
                         ::pthread_mutex_unlock(&ctrl_mu_);
                         break;
@@ -964,6 +1355,13 @@ private:
                 }
             }
         }
+        ::pthread_mutex_lock(&ctrl_mu_);
+        if (ctx->stream_fd >= 0) {
+            ::close(ctx->stream_fd);
+            ctx->stream_fd = -1;
+        }
+        ctx->stream_gen = 0ULL;
+        ::pthread_mutex_unlock(&ctrl_mu_);
     }
 
     void MaybeLogSampleEvent(const struct dijun_sensor_event_wire &w) noexcept
@@ -1001,6 +1399,9 @@ private:
 
     void DispatchSensorEvent(const struct dijun_sensor_event_wire &w) noexcept
     {
+        if (w.sensor_id == DIJUN_OHOS_SENSOR_HALL) {
+            return;
+        }
         struct dijun_sensor_event_wire norm = w;
         if (norm.sensor_id == DIJUN_OHOS_SENSOR_AMBIENT_LIGHT && norm.data_len >= sizeof(float)) {
             ::pthread_mutex_lock(&ctrl_mu_);
@@ -1053,27 +1454,68 @@ private:
         ev.dataLen = static_cast<uint32_t>(byte_len);
 
         const int32_t gid = GroupIdForSensor(norm.sensor_id);
+        int32_t slot = gid;
+        sptr<ISensorCallbackVdi> cb_snap;
+        uint64_t snap_gen = 0ULL;
+        const pthread_t self = ::pthread_self();
         ::pthread_mutex_lock(&cb_mu_);
-        ISensorCallbackVdi *cb = callbacks_[gid];
-        if (cb == nullptr && gid != 0) {
-            cb = callbacks_[0];
+        cb_snap = callbacks_[slot];
+        snap_gen = cb_gen_[slot];
+        if (cb_snap == nullptr && slot != 0) {
+            slot = 0;
+            cb_snap = callbacks_[0];
+            snap_gen = cb_gen_[0];
         }
-        if (cb != nullptr) {
-            (void)cb->OnDataEventVdi(ev);
+        bool tracked = false;
+        if (cb_snap != nullptr) {
+            if (cb_dispatch_cnt_[slot] < kMaxDispatchers) {
+                cb_dispatch_entries_[slot][cb_dispatch_cnt_[slot]++] = {
+                    self, cb_snap.GetRefPtr(), snap_gen
+                };
+                tracked = true;
+            } else {
+                /* Do not dispatch untracked bare pointer when table is saturated */
+                cb_snap = nullptr;
+            }
         }
         ::pthread_mutex_unlock(&cb_mu_);
+
+        if (cb_snap != nullptr && tracked) {
+            (void)cb_snap->OnDataEventVdi(ev);
+            ::pthread_mutex_lock(&cb_mu_);
+            for (size_t i = 0U; i < cb_dispatch_cnt_[slot]; ++i) {
+                const ActiveDispatchEntry &e = cb_dispatch_entries_[slot][i];
+                if (::pthread_equal(e.tid, self) != 0 &&
+                    e.ptr == cb_snap.GetRefPtr() &&
+                    e.gen == snap_gen) {
+                    cb_dispatch_entries_[slot][i] =
+                        cb_dispatch_entries_[slot][cb_dispatch_cnt_[slot] - 1U];
+                    --cb_dispatch_cnt_[slot];
+                    break;
+                }
+            }
+            ::pthread_cond_broadcast(&cb_drain_cv_);
+            ::pthread_mutex_unlock(&cb_mu_);
+        }
     }
 
     pthread_mutex_t ctrl_mu_;
+    pthread_cond_t joiners_cv_;
     pthread_mutex_t cb_mu_;
+    pthread_cond_t cb_drain_cv_;
     int ctrl_fd_;
-    int stream_fd_;
-    int stop_efd_;
     uint32_t seq_id_;
-    pthread_t reader_tid_ {};
-    bool reader_started_;
-    bool stop_flag_;
-    ISensorCallbackVdi *callbacks_[2] {};
+    uint64_t service_gen_;
+    uint64_t ctrl_gen_;
+    uint64_t reader_gen_seq_;
+    bool replay_needed_;
+    ReaderCtx *active_reader_;
+    ReaderCtx *retired_readers_;
+    int joiners_inflight_;
+    sptr<ISensorCallbackVdi> callbacks_[2] {};
+    uint64_t cb_gen_[2] {};
+    ActiveDispatchEntry cb_dispatch_entries_[2][kMaxDispatchers] {};
+    size_t cb_dispatch_cnt_[2] {};
     size_t state_count_;
     CachedSensorState states_[kMaxStates] {};
     bool has_cached_front_als_;
@@ -1136,4 +1578,6 @@ HdfSensorVdiWrapper g_sensor_vdi_wrapper = {
 
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) struct HdfVdiBase *hdfVdiDesc = &g_sensor_vdi_wrapper.base;
+extern "C" {
+__attribute__((visibility("default"))) struct HdfVdiBase *hdfVdiDesc = &g_sensor_vdi_wrapper.base;
+}

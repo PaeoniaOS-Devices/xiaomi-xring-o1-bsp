@@ -9,17 +9,21 @@
  *      zombie-free waitpid reaping, exponential backoff, and automatic mpe.conf (mpe_enable=0) +
  *      MNL_Config.xml / mnl.prop seeding.
  *   2. Speaks exact OS4.0.5.0 MTK abstract UDP protocol (\0mtk_hal2mnl / \0mtk_mnl2hal, addrlen=110),
- *      including SET_POSITION_MODE (108) prior to GPS_START (102), SET_GPS_MEASUREMENT (601),
- *      MNLD_REBOOT (301) transparent state replay, and AGPS commands (105, 106, 107, 302, 303).
+ *      including SET_POSITION_MODE (108: MS_BASED vs STANDALONE) prior to GPS_START (102),
+ *      SET_GPS_MEASUREMENT (601), MNLD_REBOOT (1) state replay, REQUEST_UTC_TIME (301) -> INJECT_TIME
+ *      (105, CLOCK_BOOTTIME), AGPS (105/106/107/301/302[5x32b]/303), and NET_STATE/AVAIL (501/502).
  *   3. Emits canonical dijun_gnss_proto.h frames (DijunGnssWireLocation, DijunGnssWireSvHdr+Items,
  *      DijunGnssWireNmeaHdr+bytes, DijunGnssWireStatus) to dijun_gnss_bridge.
  *   4. Writes bounded privacy-safe rotating logs (<= 64 KiB, zero raw coords/MACs) to
  *      <data_dir>/gnss_sidecar_runner.log.
  *   5. ZERO fchmod(), ZERO abort(), ZERO emutls.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -39,7 +43,7 @@
 
 #include "dijun_mtk_mnl_proto.h"
 
-#define RUNNER_BUILD_ID          "w49g-t1-gnss-sidecar-20261130"
+#define RUNNER_BUILD_ID          "fix-r3p1-h1-sidecar-20261207"
 #define RUNNER_DEFAULT_SOCK      DIJUN_GNSS_DEFAULT_SIDECAR_SOCK
 #define RUNNER_DEFAULT_GNSSD     "/vendor/bin/gnss_daemon"
 #define RUNNER_DEFAULT_AGNSS     "/vendor/bin/agnss_proxy"
@@ -67,6 +71,7 @@ typedef struct {
     int         allow_self_uid;
     int         max_restarts;
     int         base_backoff_ms;
+    int         offline_privacy_mode;
     int         show_version;
 } RunnerCfg;
 
@@ -95,6 +100,12 @@ static int    g_log_inited = 0;
 static uint64_t monotonic_ms(void)
 {
     struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0ULL;
     }
@@ -104,10 +115,26 @@ static uint64_t monotonic_ms(void)
 static int64_t monotonic_ns(void)
 {
     struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    }
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0LL;
     }
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int64_t realtime_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 1763942400000LL;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
 static void sig_handler(int sig)
@@ -348,18 +375,12 @@ static int send_hal2mnl_gps_start(const char *hal2mnl_name)
     return sendto_abstract_dgram(hal2mnl_name, pkt, off);
 }
 
-static int send_hal2mnl_set_pos_mode(const char *hal2mnl_name, int32_t min_interval_ms)
+static int send_hal2mnl_set_pos_mode(const char *hal2mnl_name, int32_t mode, int32_t min_interval_ms)
 {
     uint8_t pkt[64];
     size_t off = 0;
-    if (mtk_put_int(pkt, sizeof(pkt), &off, MTK_MNL_WIRE_VERSION) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, MTK_HAL2MNL_GPS_SET_POSITION_MODE) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, 0) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, 0) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, min_interval_ms) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, 0) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, 0) != 0 ||
-        mtk_put_byte(pkt, sizeof(pkt), &off, 0U) != 0) {
+    if (mtk_encode_set_pos_mode(pkt, sizeof(pkt), &off,
+                                mode, 0, min_interval_ms, 0, 0, 0u) != 0) {
         return -EINVAL;
     }
     return sendto_abstract_dgram(hal2mnl_name, pkt, off);
@@ -383,11 +404,8 @@ static int send_hal2mnl_inject_time(const char *hal2mnl_name, const DijunGnssWir
 {
     uint8_t pkt[48];
     size_t off = 0;
-    if (mtk_put_int(pkt, sizeof(pkt), &off, MTK_MNL_WIRE_VERSION) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, MTK_HAL2MNL_INJECT_TIME) != 0 ||
-        mtk_put_long(pkt, sizeof(pkt), &off, t->time_ms) != 0 ||
-        mtk_put_long(pkt, sizeof(pkt), &off, t->time_ref_ms) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, t->uncertainty_ms) != 0) {
+    if (mtk_encode_inject_time(pkt, sizeof(pkt), &off,
+                               t->time_ms, t->time_ref_ms, t->uncertainty_ms) != 0) {
         return -EINVAL;
     }
     return sendto_abstract_dgram(hal2mnl_name, pkt, off);
@@ -397,11 +415,8 @@ static int send_hal2mnl_inject_location(const char *hal2mnl_name, const DijunGns
 {
     uint8_t pkt[48];
     size_t off = 0;
-    if (mtk_put_int(pkt, sizeof(pkt), &off, MTK_MNL_WIRE_VERSION) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, MTK_HAL2MNL_INJECT_LOCATION) != 0 ||
-        mtk_put_double(pkt, sizeof(pkt), &off, l->latitude) != 0 ||
-        mtk_put_double(pkt, sizeof(pkt), &off, l->longitude) != 0 ||
-        mtk_put_float(pkt, sizeof(pkt), &off, l->accuracy_m) != 0) {
+    if (mtk_encode_inject_location(pkt, sizeof(pkt), &off,
+                                   l->latitude, l->longitude, l->accuracy_m) != 0) {
         return -EINVAL;
     }
     return sendto_abstract_dgram(hal2mnl_name, pkt, off);
@@ -426,11 +441,8 @@ static int send_hal2mnl_agps_server(const char *hal2mnl_name, const DijunGnssWir
     char host_safe[128];
     memcpy(host_safe, srv->host, sizeof(host_safe));
     host_safe[sizeof(host_safe) - 1U] = '\0';
-    if (mtk_put_int(pkt, sizeof(pkt), &off, MTK_MNL_WIRE_VERSION) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, MTK_HAL2MNL_AGPS_SET_SERVER) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, (int32_t)srv->agnss_type) != 0 ||
-        mtk_put_string(pkt, sizeof(pkt), &off, host_safe) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, srv->port) != 0) {
+    if (mtk_encode_set_server(pkt, sizeof(pkt), &off,
+                              (int32_t)srv->agnss_type, host_safe, srv->port) != 0) {
         return -EINVAL;
     }
     return sendto_abstract_dgram(hal2mnl_name, pkt, off);
@@ -440,13 +452,55 @@ static int send_hal2mnl_ref_loc(const char *hal2mnl_name, const DijunGnssWireRef
 {
     uint8_t pkt[48];
     size_t off = 0;
-    if (mtk_put_int(pkt, sizeof(pkt), &off, MTK_MNL_WIRE_VERSION) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, MTK_HAL2MNL_SET_REF_LOCATION) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, (int32_t)ref->cell_type) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, (int32_t)ref->mcc) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, (int32_t)ref->mnc) != 0 ||
-        mtk_put_int(pkt, sizeof(pkt), &off, (int32_t)ref->lac) != 0 ||
-        mtk_put_long(pkt, sizeof(pkt), &off, (int64_t)ref->cid) != 0) {
+    /* P0-C: OS4 gps.default.so @ 0xd358 strictly encodes 5 x 32-bit int (28 B total) */
+    if (mtk_encode_set_ref_location(pkt, sizeof(pkt), &off,
+                                    (int32_t)ref->cell_type,
+                                    (int32_t)ref->mcc,
+                                    (int32_t)ref->mnc,
+                                    (int32_t)ref->lac,
+                                    (int32_t)(ref->cid & 0xFFFFFFFFULL)) != 0) {
+        return -EINVAL;
+    }
+    return sendto_abstract_dgram(hal2mnl_name, pkt, off);
+}
+
+static int send_hal2mnl_set_id(const char *hal2mnl_name, const DijunGnssWireSetId *sid)
+{
+    uint8_t pkt[160];
+    size_t off = 0;
+    char id_safe[64];
+    memcpy(id_safe, sid->setid, sizeof(id_safe));
+    id_safe[sizeof(id_safe) - 1U] = '\0';
+    if (mtk_encode_set_id(pkt, sizeof(pkt), &off, (int32_t)sid->setid_type, id_safe) != 0) {
+        return -EINVAL;
+    }
+    return sendto_abstract_dgram(hal2mnl_name, pkt, off);
+}
+
+static int send_hal2mnl_update_net_state(const char *hal2mnl_name,
+                                         uint64_t net_handle,
+                                         uint8_t is_connected,
+                                         uint16_t caps,
+                                         const char *apn)
+{
+    uint8_t pkt[160];
+    size_t off = 0;
+    if (mtk_encode_update_network_state(pkt, sizeof(pkt), &off,
+                                        net_handle, is_connected, caps,
+                                        apn ? apn : "") != 0) {
+        return -EINVAL;
+    }
+    return sendto_abstract_dgram(hal2mnl_name, pkt, off);
+}
+
+static int send_hal2mnl_update_net_avail(const char *hal2mnl_name,
+                                         int32_t available,
+                                         const char *apn)
+{
+    uint8_t pkt[160];
+    size_t off = 0;
+    if (mtk_encode_update_network_avail(pkt, sizeof(pkt), &off,
+                                        available, apn ? apn : "") != 0) {
         return -EINVAL;
     }
     return sendto_abstract_dgram(hal2mnl_name, pkt, off);
@@ -471,11 +525,13 @@ static int create_ctrl_stream_socket(const char *ctrl_dir, const char *sock_name
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, (size_t)n + 1U);
-    if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+    mode_t old_mask = umask(0117);
+    int brc = bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+    (void)umask(old_mask);
+    if (brc != 0) {
         close(fd);
         return -1;
     }
-    (void)chmod(path, 0660);
     return fd;
 }
 
@@ -714,15 +770,14 @@ static int setup_stream_listener(const char *sock_path)
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, sock_path, plen + 1U);
 
-    mode_t old_mask = umask(0000);
+    mode_t old_mask = umask(0111);
     int brc = bind(lfd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
-    umask(old_mask);
+    (void)umask(old_mask);
     if (brc != 0) {
         int err = -errno;
         close(lfd);
         return err;
     }
-    (void)chmod(sock_path, 0666);
     if (listen(lfd, 4) != 0) {
         int err = -errno;
         close(lfd);
@@ -755,6 +810,12 @@ typedef struct {
     int               started;
     int               meas_enabled;
     int               need_sync_to_mnl;
+    int               offline_privacy_mode;
+    uint64_t          net_handle;
+    uint8_t           net_connected;
+    uint8_t           net_available;
+    uint16_t          net_caps;
+    char              net_apn[64];
     uint64_t          last_sync_try_ms;
 
     uint8_t           hdr_buf[sizeof(DijunGnssFrameHdr)];
@@ -769,27 +830,66 @@ typedef struct {
     uint64_t          rx_nmea_cnt;
     uint64_t          rx_status_cnt;
     uint64_t          tx_cmd_cnt;
+    uint32_t          mnl2hal_301_utc_req_cnt;
+    uint32_t          mnl2hal_1_reboot_cnt;
+    uint32_t          hal2mnl_501_502_cnt;
+    int32_t           last_pos_mode;
 } BridgeState;
+
+static void emit_sidecar_diag(BridgeState *bs)
+{
+    if (!bs || bs->client_fd < 0) return;
+    DijunGnssWireSidecarDiag dg;
+    memset(&dg, 0, sizeof(dg));
+    dg.mnl2hal_301_utc_req_cnt = bs->mnl2hal_301_utc_req_cnt;
+    dg.mnl2hal_1_reboot_cnt    = bs->mnl2hal_1_reboot_cnt;
+    dg.hal2mnl_501_502_cnt     = bs->hal2mnl_501_502_cnt;
+    dg.last_pos_mode           = (uint32_t)bs->last_pos_mode;
+    (void)send_wire_frame(bs->client_fd, DIJUN_GNSS_EVT_SIDECAR_DIAG, &dg, (uint32_t)sizeof(dg));
+}
+
+static int push_network_state_to_mnl(BridgeState *bs, const RunnerCfg *cfg)
+{
+    uint8_t conn  = bs->offline_privacy_mode ? 0u : (bs->net_connected ? 1u : 0u);
+    int32_t avail = bs->offline_privacy_mode ? 0 : (bs->net_available ? 1 : 0);
+    uint64_t nh   = (bs->net_handle != 0ULL) ? bs->net_handle : 1ULL;
+    uint16_t caps = (bs->net_caps != 0u) ? bs->net_caps
+                                         : (uint16_t)(MTK_NET_CAP_NOT_METERED | MTK_NET_CAP_NOT_ROAMING);
+    int rc501 = send_hal2mnl_update_net_state(cfg->hal2mnl_name, nh, conn, caps, bs->net_apn);
+    if (rc501 == 0) bs->hal2mnl_501_502_cnt++;
+    int rc502 = send_hal2mnl_update_net_avail(cfg->hal2mnl_name, avail, bs->net_apn);
+    if (rc502 == 0) bs->hal2mnl_501_502_cnt++;
+    rlog("hal2mnl net_state(501)=%d net_avail(502)=%d conn=%u avail=%d priv=%d cnt=%u",
+         rc501, rc502, (unsigned)conn, avail, bs->offline_privacy_mode, bs->hal2mnl_501_502_cnt);
+    return (rc501 == 0 && rc502 == 0) ? 0 : (rc501 != 0 ? rc501 : rc502);
+}
 
 static void sync_state_to_mnl(BridgeState *bs, const RunnerCfg *cfg)
 {
     int rc = 0;
     if (bs->enabled) {
         rc = send_hal2mnl_simple(cfg->hal2mnl_name, MTK_HAL2MNL_GPS_INIT);
+        if (rc == 0) {
+            (void)push_network_state_to_mnl(bs, cfg);
+        }
     }
     if (rc == 0 && bs->meas_enabled) {
         rc = send_hal2mnl_set_meas(cfg->hal2mnl_name, 1);
     }
     if (rc == 0 && bs->started) {
-        rc = send_hal2mnl_set_pos_mode(cfg->hal2mnl_name, 1000);
+        int32_t mode = bs->offline_privacy_mode ? MTK_GPS_POSITION_MODE_STANDALONE
+                                                : MTK_GPS_POSITION_MODE_MS_BASED;
+        bs->last_pos_mode = mode;
+        rc = send_hal2mnl_set_pos_mode(cfg->hal2mnl_name, mode, 1000);
         if (rc == 0) {
             rc = send_hal2mnl_gps_start(cfg->hal2mnl_name);
         }
     }
     if (rc == 0) {
         bs->need_sync_to_mnl = 0;
-        rlog("hal2mnl sync ok (enabled=%d started=%d meas=%d)",
-             bs->enabled, bs->started, bs->meas_enabled);
+        rlog("hal2mnl sync ok (enabled=%d started=%d meas=%d mode=%d)",
+             bs->enabled, bs->started, bs->meas_enabled, bs->last_pos_mode);
+        emit_sidecar_diag(bs);
     } else {
         bs->need_sync_to_mnl = 1;
     }
@@ -826,22 +926,36 @@ static void handle_client_cmd(BridgeState *bs, const RunnerCfg *cfg,
     if (msg_type == DIJUN_GNSS_CMD_ENABLE) {
         bs->enabled = 1;
         int rc = send_hal2mnl_simple(cfg->hal2mnl_name, MTK_HAL2MNL_GPS_INIT);
-        if (rc != 0) bs->need_sync_to_mnl = 1;
-        rlog("cmd=ENABLE hal2mnl_init_rc=%d", rc);
+        if (rc == 0) {
+            (void)push_network_state_to_mnl(bs, cfg);
+        } else {
+            bs->need_sync_to_mnl = 1;
+        }
+        rlog("cmd=ENABLE hal2mnl_init_rc=%d priv=%d", rc, bs->offline_privacy_mode);
+        emit_sidecar_diag(bs);
         DijunGnssWireStatus ws = { .status = OHOS_GNSS_STATUS_ENGINE_ON, .reserved = 0u };
         if (send_wire_frame(bs->client_fd, DIJUN_GNSS_EVT_STATUS, &ws, (uint32_t)sizeof(ws)) != 0) {
             close_client(bs, cfg->hal2mnl_name);
         }
     } else if (msg_type == DIJUN_GNSS_CMD_START) {
+        int rc_init = 0;
         if (!bs->enabled) {
             bs->enabled = 1;
-            (void)send_hal2mnl_simple(cfg->hal2mnl_name, MTK_HAL2MNL_GPS_INIT);
+            rc_init = send_hal2mnl_simple(cfg->hal2mnl_name, MTK_HAL2MNL_GPS_INIT);
+            if (rc_init == 0) {
+                (void)push_network_state_to_mnl(bs, cfg);
+            }
         }
         bs->started = 1;
-        int rc_pm = send_hal2mnl_set_pos_mode(cfg->hal2mnl_name, 1000);
-        int rc_st = send_hal2mnl_gps_start(cfg->hal2mnl_name);
-        bs->need_sync_to_mnl = (rc_pm != 0 || rc_st != 0) ? 1 : 0;
-        rlog("cmd=START set_pos_mode_rc=%d gps_start_rc=%d", rc_pm, rc_st);
+        int32_t mode = bs->offline_privacy_mode ? MTK_GPS_POSITION_MODE_STANDALONE
+                                                : MTK_GPS_POSITION_MODE_MS_BASED;
+        bs->last_pos_mode = mode;
+        int rc_pm = (rc_init == 0) ? send_hal2mnl_set_pos_mode(cfg->hal2mnl_name, mode, 1000) : rc_init;
+        int rc_st = (rc_pm == 0) ? send_hal2mnl_gps_start(cfg->hal2mnl_name) : rc_pm;
+        bs->need_sync_to_mnl = (rc_init != 0 || rc_pm != 0 || rc_st != 0) ? 1 : 0;
+        rlog("cmd=START mode=%d init_rc=%d set_pos_mode_rc=%d gps_start_rc=%d",
+             mode, rc_init, rc_pm, rc_st);
+        emit_sidecar_diag(bs);
         DijunGnssWireStatus ws = { .status = OHOS_GNSS_STATUS_SESSION_BEGIN, .reserved = 0u };
         if (send_wire_frame(bs->client_fd, DIJUN_GNSS_EVT_STATUS, &ws, (uint32_t)sizeof(ws)) != 0) {
             close_client(bs, cfg->hal2mnl_name);
@@ -901,6 +1015,43 @@ static void handle_client_cmd(BridgeState *bs, const RunnerCfg *cfg,
         memcpy(&ref, payload, sizeof(ref));
         int rc = send_hal2mnl_ref_loc(cfg->hal2mnl_name, &ref);
         rlog("cmd=SET_REF_LOCATION mcc=%u rc=%d", (unsigned)ref.mcc, rc);
+    } else if (msg_type == DIJUN_GNSS_CMD_SET_SET_ID && plen >= sizeof(DijunGnssWireSetId)) {
+        DijunGnssWireSetId sid;
+        memcpy(&sid, payload, sizeof(sid));
+        int rc = send_hal2mnl_set_id(cfg->hal2mnl_name, &sid);
+        rlog("cmd=SET_SET_ID type=%u rc=%d", (unsigned)sid.setid_type, rc);
+    } else if (msg_type == DIJUN_GNSS_CMD_SET_PRIVACY_MODE && plen >= sizeof(DijunGnssWirePrivacyMode)) {
+        DijunGnssWirePrivacyMode pm;
+        memcpy(&pm, payload, sizeof(pm));
+        int new_priv = pm.offline_privacy_mode ? 1 : 0;
+        int changed = (new_priv != bs->offline_privacy_mode) ? 1 : 0;
+        bs->offline_privacy_mode = new_priv;
+        /* R2-6: Preserve underlying bs->net_connected / bs->net_available across privacy toggles;
+         * push_network_state_to_mnl() masks them to 0 whenever offline_privacy_mode != 0. */
+        rlog("cmd=SET_PRIVACY_MODE offline=%d changed=%d", new_priv, changed);
+        if (changed) {
+            if (bs->enabled || bs->started) {
+                (void)push_network_state_to_mnl(bs, cfg);
+            }
+            if (bs->started) {
+                int32_t mode = new_priv ? MTK_GPS_POSITION_MODE_STANDALONE
+                                        : MTK_GPS_POSITION_MODE_MS_BASED;
+                bs->last_pos_mode = mode;
+                (void)send_hal2mnl_set_pos_mode(cfg->hal2mnl_name, mode, 1000);
+            }
+            emit_sidecar_diag(bs);
+        }
+    } else if (msg_type == DIJUN_GNSS_CMD_UPDATE_NET_STATE && plen >= sizeof(DijunGnssWireNetState)) {
+        DijunGnssWireNetState ns;
+        memcpy(&ns, payload, sizeof(ns));
+        bs->net_handle    = (ns.network_handle != 0ULL) ? ns.network_handle : 1ULL;
+        bs->net_connected = ns.is_connected ? 1u : 0u;
+        bs->net_available = ns.available ? 1u : 0u;
+        bs->net_caps      = ns.capabilities;
+        memcpy(bs->net_apn, ns.apn, sizeof(bs->net_apn));
+        bs->net_apn[sizeof(bs->net_apn) - 1U] = '\0';
+        (void)push_network_state_to_mnl(bs, cfg);
+        emit_sidecar_diag(bs);
     }
 }
 
@@ -1113,9 +1264,30 @@ static void handle_mnl2hal_dgram(BridgeState *bs, const RunnerCfg *cfg,
         break;
     }
     case MTK_MNL2HAL_MNLD_REBOOT: {
-        rlog("mnl2hal MNLD_REBOOT detected (enabled=%d started=%d meas=%d)",
-             bs->enabled, bs->started, bs->meas_enabled);
+        bs->mnl2hal_1_reboot_cnt++;
+        rlog("mnl2hal MNLD_REBOOT(1) detected cnt=%u (enabled=%d started=%d meas=%d)",
+             bs->mnl2hal_1_reboot_cnt, bs->enabled, bs->started, bs->meas_enabled);
         sync_state_to_mnl(bs, cfg);
+        /* R2-6: sync_state_to_mnl() already emits diag on success; emit once here only on failure. */
+        if (bs->need_sync_to_mnl) {
+            emit_sidecar_diag(bs);
+        }
+        break;
+    }
+    case MTK_MNL2HAL_REQUEST_UTC_TIME: {
+        /* P0-B: OS4 gps.default.so @ 0xefac confirms case 301 is REQUEST_UTC_TIME.
+         * NEVER call sync_state_to_mnl() here (that aborted acquisition in a loop!);
+         * immediately reply with hal2mnl 105 (INJECT_TIME) anchored on CLOCK_BOOTTIME. */
+        bs->mnl2hal_301_utc_req_cnt++;
+        DijunGnssWireAgpsTime itime;
+        itime.time_ms        = realtime_ms();
+        itime.time_ref_ms    = (int64_t)monotonic_ms();
+        itime.uncertainty_ms = 500;
+        itime.reserved       = 0u;
+        int rc = send_hal2mnl_inject_time(cfg->hal2mnl_name, &itime);
+        rlog("mnl2hal REQUEST_UTC_TIME(301) cnt=%u -> hal2mnl INJECT_TIME(105) rc=%d",
+             bs->mnl2hal_301_utc_req_cnt, rc);
+        emit_sidecar_diag(bs);
         break;
     }
     default:
@@ -1166,6 +1338,8 @@ static int parse_args(int argc, char **argv, RunnerCfg *cfg)
             cfg->ignore_dev_gate = 1;
         } else if (strcmp(argv[i], "--allow-self-uid") == 0) {
             cfg->allow_self_uid = 1;
+        } else if (strcmp(argv[i], "--offline-privacy") == 0) {
+            cfg->offline_privacy_mode = 1;
         } else if (strcmp(argv[i], "--max-restarts") == 0 && i + 1 < argc) {
             cfg->max_restarts = atoi(argv[++i]);
             if (cfg->max_restarts < 1) cfg->max_restarts = 1;
@@ -1181,6 +1355,46 @@ static int parse_args(int argc, char **argv, RunnerCfg *cfg)
         }
     }
     return 0;
+}
+
+static int merge_deadline_ms(int cur_timeout_ms, uint64_t now_ms, uint64_t deadline_ms)
+{
+    int rem_ms = 0;
+    if (deadline_ms > now_ms) {
+        uint64_t diff = deadline_ms - now_ms;
+        rem_ms = (diff > (uint64_t)INT_MAX) ? INT_MAX : (int)diff;
+    }
+    if (cur_timeout_ms < 0 || rem_ms < cur_timeout_ms) {
+        return rem_ms;
+    }
+    return cur_timeout_ms;
+}
+
+static int compute_runner_poll_timeout_ms(const RunnerCfg *cfg, const BridgeState *bs,
+                                          const ManagedChild *gnssd, const ManagedChild *agnss,
+                                          uint64_t now_ms)
+{
+    /* P1 (#10B): Default to -1 (0 Hz idle sleep); wake only for exact pending deadlines. */
+    int timeout_ms = -1;
+    if (bs->need_sync_to_mnl && (bs->enabled || bs->started)) {
+        timeout_ms = merge_deadline_ms(timeout_ms, now_ms, bs->last_sync_try_ms + 250ULL);
+    }
+    const ManagedChild *children[2] = { gnssd, agnss };
+    for (size_t i = 0; i < 2u; ++i) {
+        const ManagedChild *ch = children[i];
+        if (!ch || cfg->no_spawn || !ch->bin_path || !*ch->bin_path) continue;
+        if (ch->pid > 0 || ch->restarts >= ch->max_restarts || ch->missing_logged) continue;
+        if (child_dev_gate_ready(cfg, ch)) {
+            if (ch->next_allowed_ms > now_ms) {
+                timeout_ms = merge_deadline_ms(timeout_ms, now_ms, ch->next_allowed_ms);
+            } else {
+                timeout_ms = 0;
+            }
+        } else if (bs->enabled || bs->started) {
+            timeout_ms = merge_deadline_ms(timeout_ms, now_ms, now_ms + 5000ULL);
+        }
+    }
+    return timeout_ms;
 }
 
 int main(int argc, char **argv)
@@ -1258,16 +1472,27 @@ int main(int argc, char **argv)
 
     BridgeState bs;
     memset(&bs, 0, sizeof(bs));
-    bs.client_fd = -1;
-    bs.pay_buf   = pay_buf;
+    bs.client_fd            = -1;
+    bs.pay_buf              = pay_buf;
+    bs.offline_privacy_mode = cfg.offline_privacy_mode ? 1 : 0;
+    bs.net_handle           = 1ULL;
+    bs.net_connected        = 1u;
+    bs.net_available        = 1u;
+    bs.net_caps             = (uint16_t)(MTK_NET_CAP_NOT_METERED | MTK_NET_CAP_NOT_ROAMING);
+    bs.last_pos_mode        = bs.offline_privacy_mode ? MTK_GPS_POSITION_MODE_STANDALONE
+                                                      : MTK_GPS_POSITION_MODE_MS_BASED;
 
     uint64_t now_ms = monotonic_ms();
     maybe_spawn_child(&cfg, &gnssd, now_ms, "gnss_daemon", NULL);
     maybe_spawn_child(&cfg, &agnss, now_ms, "agpsd2", "agpsd3");
-    rlog("READY mnl2hal=@%s hal2mnl=@%s listen=%s gnssd_pid=%d agnss_pid=%d",
-         cfg.mnl2hal_name, cfg.hal2mnl_name, cfg.sock_path, (int)gnssd.pid, (int)agnss.pid);
+    rlog("READY mnl2hal=@%s hal2mnl=@%s listen=%s gnssd_pid=%d agnss_pid=%d priv=%d",
+         cfg.mnl2hal_name, cfg.hal2mnl_name, cfg.sock_path, (int)gnssd.pid, (int)agnss.pid,
+         bs.offline_privacy_mode);
 
     while (!g_stop) {
+        now_ms = monotonic_ms();
+        int poll_tmo = compute_runner_poll_timeout_ms(&cfg, &bs, &gnssd, &agnss, now_ms);
+
         struct pollfd pfds[4];
         nfds_t nfds = 3;
         pfds[0].fd = g_sig_pipe[0]; pfds[0].events = POLLIN; pfds[0].revents = 0;
@@ -1278,7 +1503,7 @@ int main(int argc, char **argv)
             nfds = 4;
         }
 
-        int pr = poll(pfds, nfds, 200);
+        int pr = poll(pfds, nfds, poll_tmo);
         if (pr < 0 && errno != EINTR) break;
 
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
@@ -1307,6 +1532,7 @@ int main(int argc, char **argv)
                     }
                     bs.client_fd = cfd;
                     rlog("accepted gnss.v1 client fd=%d", cfd);
+                    emit_sidecar_diag(&bs);
                 } else {
                     close(cfd);
                 }

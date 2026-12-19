@@ -16,6 +16,7 @@ extern "C" {
 
 #define DIJUN_GNSS_DEFAULT_INNER_SOCK   "/dev/unix/socket/dijun.gnss"
 #define DIJUN_GNSS_DEFAULT_SIDECAR_SOCK "/dev/unix/socket/dijun/gnss.v1"
+#define DIJUN_GNSS_DEFAULT_DNSPROXYD_SOCK "/dev/unix/socket/dijun/bionic_dnsproxyd"
 #define DIJUN_GNSS_PRIMARY_CCI_DEV      "/dev/wwanD0GCCI0"
 #define DIJUN_GNSS_SECONDARY_GNSS_DEV   "/dev/wwanD0GNSS"
 #define DIJUN_GNSS_FALLBACK_SCP_DEV     "/dev/gps2scp"
@@ -275,12 +276,15 @@ typedef enum {
     DIJUN_GNSS_CMD_STOP             = 0x04,
     DIJUN_GNSS_CMD_MEAS_ENABLE      = 0x05,
     DIJUN_GNSS_CMD_MEAS_DISABLE     = 0x06,
-    /* W38 AGPS injection extensions */
+    /* W38 AGPS injection extensions + R3.1-H1 S1 control-plane extensions */
     DIJUN_GNSS_CMD_INJECT_TIME      = 0x10,
     DIJUN_GNSS_CMD_INJECT_LOCATION  = 0x11,
     DIJUN_GNSS_CMD_SET_AGNSS_SERVER = 0x12,
     DIJUN_GNSS_CMD_SET_REF_LOCATION = 0x13,
     DIJUN_GNSS_CMD_DELETE_AIDING    = 0x14,
+    DIJUN_GNSS_CMD_SET_SET_ID       = 0x15,
+    DIJUN_GNSS_CMD_SET_PRIVACY_MODE = 0x16,
+    DIJUN_GNSS_CMD_UPDATE_NET_STATE = 0x17,
 
     DIJUN_GNSS_EVT_STATUS           = 0x81,
     DIJUN_GNSS_EVT_LOCATION         = 0x82,
@@ -288,6 +292,7 @@ typedef enum {
     DIJUN_GNSS_EVT_SV_STATUS        = 0x84,
     DIJUN_GNSS_EVT_MEASUREMENT      = 0x85,
     DIJUN_GNSS_EVT_AGPS_ACK         = 0x86,
+    DIJUN_GNSS_EVT_SIDECAR_DIAG     = 0x87,
 } DijunGnssWireMsgType;
 
 typedef struct __attribute__((packed)) {
@@ -382,12 +387,48 @@ typedef struct __attribute__((packed)) {
     uint32_t injected_count;
 } DijunGnssWireAgpsAck;
 
-/* MTK T800 HAL <-> gnss_daemon abstract UDP command IDs */
+typedef struct __attribute__((packed)) {
+    uint16_t setid_type;
+    uint16_t reserved;
+    char     setid[64];
+} DijunGnssWireSetId;
+
+typedef struct __attribute__((packed)) {
+    uint8_t offline_privacy_mode;
+    uint8_t reserved[3];
+} DijunGnssWirePrivacyMode;
+
+typedef struct __attribute__((packed)) {
+    uint64_t network_handle;
+    uint8_t  is_connected;
+    uint8_t  available;
+    uint16_t capabilities;
+    char     apn[64];
+} DijunGnssWireNetState;
+
+typedef struct __attribute__((packed)) {
+    uint32_t mnl2hal_301_utc_req_cnt;
+    uint32_t mnl2hal_1_reboot_cnt;
+    uint32_t hal2mnl_501_502_cnt;
+    uint32_t last_pos_mode;
+} DijunGnssWireSidecarDiag;
+
+/* MTK T800 HAL <-> gnss_daemon abstract UDP command IDs
+ * Byte-verified against OS4.0.5.0 vendor/lib64/hw/gps.default.so and vendor/bin/gnss_daemon. */
 #define MTK_MNL_HAL2MNL_SOCK_DEFAULT      "mtk_hal2mnl"
 #define MTK_MNL_MNL2HAL_SOCK_DEFAULT      "mtk_mnl2hal"
 #define MTK_MNL_WIRE_VERSION              1
 #define MTK_MNL_GPS_START_VER_FLOAT       1.4f
 #define MTK_MNL_MAX_SVS                   195U
+
+/* GnssPositionMode for hal2mnl 108 (gps.default.so @ 0xc8c8) */
+#define MTK_GPS_POSITION_MODE_STANDALONE  0
+#define MTK_GPS_POSITION_MODE_MS_BASED    1
+#define MTK_GPS_POSITION_MODE_MS_ASSISTED 2
+
+/* IAGnssRil::NetworkCapability bitmask for hal2mnl 501 (gps.default.so @ 0xd718) */
+#define MTK_NET_CAP_NOT_METERED           0x0001u
+#define MTK_NET_CAP_NOT_ROAMING           0x0002u
 
 #define MTK_HAL2MNL_HAL_REBOOT            0
 #define MTK_HAL2MNL_GPS_INIT              101
@@ -398,16 +439,20 @@ typedef struct __attribute__((packed)) {
 #define MTK_HAL2MNL_INJECT_LOCATION       106
 #define MTK_HAL2MNL_DELETE_AIDING         107
 #define MTK_HAL2MNL_GPS_SET_POSITION_MODE 108
-#define MTK_HAL2MNL_AGPS_SET_SERVER       302
-#define MTK_HAL2MNL_SET_REF_LOCATION      303
+#define MTK_HAL2MNL_AGPS_SET_SERVER       301
+#define MTK_HAL2MNL_SET_REF_LOCATION      302
+#define MTK_HAL2MNL_SET_ID                303
+#define MTK_HAL2MNL_UPDATE_NETWORK_STATE  501
+#define MTK_HAL2MNL_UPDATE_NETWORK_AVAIL  502
 #define MTK_HAL2MNL_SET_GPS_MEASUREMENT   601
 
+#define MTK_MNL2HAL_MNLD_REBOOT           1
 #define MTK_MNL2HAL_LOCATION              101
 #define MTK_MNL2HAL_GPS_STATUS            102
 #define MTK_MNL2HAL_GPS_SV                103
 #define MTK_MNL2HAL_NMEA                  104
 #define MTK_MNL2HAL_GPS_CAPABILITIES      105
-#define MTK_MNL2HAL_MNLD_REBOOT           301
+#define MTK_MNL2HAL_REQUEST_UTC_TIME      301
 
 typedef struct {
     uint32_t flags;

@@ -112,6 +112,23 @@ static int64_t nfc_boot_now_ms(void)
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+static void nfc_pending_rsp_purge_expired_locked(uint32_t *cnt, int64_t *ts, int64_t now_ms)
+{
+    if (*ts > 0LL && now_ms >= *ts && (now_ms - *ts) > NFC_PLL_PENDING_RSP_TTL_MS) {
+        *cnt = 0U;
+        *ts = 0LL;
+    }
+}
+
+static void nfc_pending_rsp_add_locked(uint32_t *cnt, int64_t *ts, int64_t now_ms)
+{
+    nfc_pending_rsp_purge_expired_locked(cnt, ts, now_ms);
+    if (*cnt < NFC_PLL_PENDING_RSP_MAX) {
+        (*cnt)++;
+        *ts = now_ms;
+    }
+}
+
 static bool nfc_path_is_canonical_safe(const char *path)
 {
     if (!path || path[0] != '/') return false;
@@ -670,6 +687,26 @@ struct nfc_hw_owner {
     uint32_t        rf_ntf_6121_count;
     uint32_t        pending_internal_set_cfg_rsp;
     int64_t         pending_rsp_set_ms;
+    int             managed_route_busy;
+    int             in_managed_route_cmd;
+    int             managed_rsp_ready;
+    uint8_t         managed_expect_h0;
+    uint8_t         managed_expect_h1;
+    uint8_t         managed_rsp_buf[64];
+    size_t          managed_rsp_len;
+    uint32_t        pending_internal_route_rsp;
+    int64_t         pending_route_rsp_set_ms;
+    uint32_t        pending_internal_deact_rsp;
+    int64_t         pending_deact_rsp_set_ms;
+    uint32_t        pending_internal_disc_rsp;
+    int64_t         pending_disc_rsp_set_ms;
+    uint32_t        managed_route_ok_count;
+    uint32_t        managed_route_shield_4101_count;
+    uint32_t        managed_route_shield_4106_count;
+    uint32_t        managed_route_shield_4103_count;
+    int             has_saved_discover_cmd;
+    uint16_t        saved_discover_len;
+    uint8_t         saved_discover_cmd[258];
     struct nfc_pll_guard_state pll_guard;
     uint32_t spurious_eof_count;
     struct dijun_nfc_hce_state hce;
@@ -839,6 +876,60 @@ static void *hw_rx_thread(void *arg)
                     pthread_mutex_unlock(&hw->post_init_mu);
                     continue;
                 }
+                if (hw->in_managed_route_cmd) {
+                    if (hw->managed_expect_h0 != 0U &&
+                        buf[0] == hw->managed_expect_h0 && buf[1] == hw->managed_expect_h1 &&
+                        !hw->managed_rsp_ready) {
+                        size_t cpy = (frame_len <= sizeof(hw->managed_rsp_buf))
+                                         ? frame_len : sizeof(hw->managed_rsp_buf);
+                        memcpy(hw->managed_rsp_buf, buf, cpy);
+                        hw->managed_rsp_len = cpy;
+                        hw->managed_rsp_ready = 1;
+                        pthread_cond_broadcast(&hw->post_init_cv);
+                        pthread_mutex_unlock(&hw->post_init_mu);
+                        continue;
+                    }
+                    if (buf[0] == 0x41U && buf[1] == 0x01U) {
+                        nfc_pending_rsp_purge_expired_locked(&hw->pending_internal_route_rsp,
+                                                             &hw->pending_route_rsp_set_ms, now_ms);
+                        if (hw->pending_internal_route_rsp > 0U) {
+                            hw->pending_internal_route_rsp--;
+                            if (hw->pending_internal_route_rsp == 0U) {
+                                hw->pending_route_rsp_set_ms = 0LL;
+                            }
+                        }
+                        __atomic_fetch_add(&hw->managed_route_shield_4101_count, 1U, __ATOMIC_RELAXED);
+                        pthread_mutex_unlock(&hw->post_init_mu);
+                        continue;
+                    }
+                }
+                if (buf[0] == 0x41U &&
+                    (buf[1] == 0x01U || buf[1] == 0x06U || buf[1] == 0x03U)) {
+                    uint32_t *pend_cnt = NULL;
+                    int64_t  *pend_ts  = NULL;
+                    uint32_t *shield_cnt = NULL;
+                    if (buf[1] == 0x01U) {
+                        pend_cnt = &hw->pending_internal_route_rsp;
+                        pend_ts  = &hw->pending_route_rsp_set_ms;
+                        shield_cnt = &hw->managed_route_shield_4101_count;
+                    } else if (buf[1] == 0x06U) {
+                        pend_cnt = &hw->pending_internal_deact_rsp;
+                        pend_ts  = &hw->pending_deact_rsp_set_ms;
+                        shield_cnt = &hw->managed_route_shield_4106_count;
+                    } else {
+                        pend_cnt = &hw->pending_internal_disc_rsp;
+                        pend_ts  = &hw->pending_disc_rsp_set_ms;
+                        shield_cnt = &hw->managed_route_shield_4103_count;
+                    }
+                    nfc_pending_rsp_purge_expired_locked(pend_cnt, pend_ts, now_ms);
+                    if (*pend_cnt > 0U) {
+                        (*pend_cnt)--;
+                        if (*pend_cnt == 0U) *pend_ts = 0LL;
+                        __atomic_fetch_add(shield_cnt, 1U, __ATOMIC_RELAXED);
+                        pthread_mutex_unlock(&hw->post_init_mu);
+                        continue;
+                    }
+                }
                 pthread_mutex_unlock(&hw->post_init_mu);
                 if (buf[0] == 0x40U && buf[1] == 0x02U) {
                     int64_t set_ms = __atomic_load_n(&hw->pending_rsp_set_ms, __ATOMIC_ACQUIRE);
@@ -996,6 +1087,20 @@ static void shutdown_hw_explicit_off(struct nfc_hw_owner *hw)
     }
     hw->ven_powered = 0;
     hw->hw_present = 0;
+    pthread_mutex_lock(&hw->state_lock);
+    hw->screen_off_lpm = 0;
+    hw->hce.discover_active = 0U;
+    hw->has_saved_discover_cmd = 0;
+    hw->saved_discover_len = 0U;
+    pthread_mutex_unlock(&hw->state_lock);
+    pthread_mutex_lock(&hw->post_init_mu);
+    hw->pending_internal_route_rsp = 0U;
+    hw->pending_route_rsp_set_ms = 0LL;
+    hw->pending_internal_deact_rsp = 0U;
+    hw->pending_deact_rsp_set_ms = 0LL;
+    hw->pending_internal_disc_rsp = 0U;
+    hw->pending_disc_rsp_set_ms = 0LL;
+    pthread_mutex_unlock(&hw->post_init_mu);
 }
 
 static int get_bridge_dev_wait_budget_ms(const char *dev_path)
@@ -1026,9 +1131,27 @@ static int get_bridge_dev_wait_budget_ms(const char *dev_path)
 static int ensure_hw_opened(struct nfc_hw_owner *hw, bool full_open)
 {
     if (hw->mock_mode) {
+        if (!hw->ven_powered) {
+            pthread_mutex_lock(&hw->state_lock);
+            hw->screen_off_lpm = 0;
+            hw->hce.discover_active = 0U;
+            hw->has_saved_discover_cmd = 0;
+            hw->saved_discover_len = 0U;
+            nfc_pll_guard_reset(&hw->pll_guard);
+            pthread_mutex_unlock(&hw->state_lock);
+            __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
+            pthread_mutex_lock(&hw->post_init_mu);
+            hw->pending_internal_route_rsp = 0U;
+            hw->pending_route_rsp_set_ms = 0LL;
+            hw->pending_internal_deact_rsp = 0U;
+            hw->pending_deact_rsp_set_ms = 0LL;
+            hw->pending_internal_disc_rsp = 0U;
+            hw->pending_disc_rsp_set_ms = 0LL;
+            pthread_mutex_unlock(&hw->post_init_mu);
+        }
         hw->hw_present = 1;
         hw->ven_powered = 1;
-        hw->screen_off_lpm = 0;
         return 0;
     }
     bool first_open = false;
@@ -1081,16 +1204,31 @@ static int ensure_hw_opened(struct nfc_hw_owner *hw, bool full_open)
         first_open = true;
     }
     hw->hw_present = 1;
-    if (first_open || !hw->ven_powered) {
+    bool did_reset = (first_open || !hw->ven_powered);
+    if (did_reset) {
         sn220u_power_reset(hw->dev_fd);
         hw->ven_powered = 1;
+        /* Only clear discovery cache / PLL guard / pending RSP quotas when the chip
+         * actually opened or power-reset back to RFST_IDLE; idempotent OPEN/MIN_OPEN
+         * while already powered must preserve live RFST_DISCOVERY state. */
+        pthread_mutex_lock(&hw->state_lock);
+        hw->screen_off_lpm = 0;
+        hw->hce.discover_active = 0U;
+        hw->has_saved_discover_cmd = 0;
+        hw->saved_discover_len = 0U;
+        nfc_pll_guard_reset(&hw->pll_guard);
+        pthread_mutex_unlock(&hw->state_lock);
+        __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&hw->post_init_mu);
+        hw->pending_internal_route_rsp = 0U;
+        hw->pending_route_rsp_set_ms = 0LL;
+        hw->pending_internal_deact_rsp = 0U;
+        hw->pending_deact_rsp_set_ms = 0LL;
+        hw->pending_internal_disc_rsp = 0U;
+        hw->pending_disc_rsp_set_ms = 0LL;
+        pthread_mutex_unlock(&hw->post_init_mu);
     }
-    pthread_mutex_lock(&hw->state_lock);
-    hw->screen_off_lpm = 0;
-    nfc_pll_guard_reset(&hw->pll_guard);
-    pthread_mutex_unlock(&hw->state_lock);
-    __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
-    __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
     if (full_open && !hw->rx_started) {
         __atomic_store_n(&hw->running, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&hw->rx_exited, 0, __ATOMIC_RELEASE);
@@ -1151,6 +1289,241 @@ static void apply_hce_prediscover_hw(struct nfc_hw_owner *hw)
     pthread_mutex_unlock(&hw->state_lock);
 }
 
+struct managed_mock_capture {
+    int     got_4101;
+    uint8_t rsp_4101[8];
+    size_t  rsp_4101_len;
+};
+
+static void managed_mock_capture_cb(void *ctx, const uint8_t *frame, uint32_t len)
+{
+    struct managed_mock_capture *cap = (struct managed_mock_capture *)ctx;
+    if (!cap || !frame || len < 3U) return;
+    if (frame[0] == 0x41U && frame[1] == 0x01U) {
+        size_t cpy = (len <= sizeof(cap->rsp_4101)) ? (size_t)len : sizeof(cap->rsp_4101);
+        memcpy(cap->rsp_4101, frame, cpy);
+        cap->rsp_4101_len = cpy;
+        cap->got_4101 = 1;
+    }
+}
+
+static int nfc_managed_tx_wait_rsp(struct nfc_hw_owner *hw,
+                                   const uint8_t *cmd, size_t cmd_len,
+                                   uint8_t exp_h0, uint8_t exp_h1, int wait_ms,
+                                   uint8_t *rsp_out, size_t rsp_cap, size_t *out_len)
+{
+    if (out_len) *out_len = 0U;
+    pthread_mutex_lock(&hw->post_init_mu);
+    hw->managed_expect_h0 = exp_h0;
+    hw->managed_expect_h1 = exp_h1;
+    hw->managed_rsp_ready = 0;
+    hw->managed_rsp_len = 0U;
+    pthread_mutex_unlock(&hw->post_init_mu);
+
+    int werr = 0;
+    ssize_t w = write_hw_nci_serialized(hw, hw->dev_fd, cmd, cmd_len, &werr);
+    if (w != (ssize_t)cmd_len) {
+        pthread_mutex_lock(&hw->post_init_mu);
+        hw->managed_expect_h0 = 0U;
+        hw->managed_expect_h1 = 0U;
+        pthread_mutex_unlock(&hw->post_init_mu);
+        return -EIO;
+    }
+
+    int got = 0;
+    pthread_mutex_lock(&hw->post_init_mu);
+    if (wait_ms > 0) {
+        struct timespec ts_dl;
+        clockid_t clk = hw->post_init_cv_mono ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+        (void)clock_gettime(clk, &ts_dl);
+        ts_dl.tv_sec += wait_ms / 1000;
+        ts_dl.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+        if (ts_dl.tv_nsec >= 1000000000L) {
+            ts_dl.tv_sec += 1;
+            ts_dl.tv_nsec -= 1000000000L;
+        }
+        while (!hw->managed_rsp_ready && !is_stopped() &&
+               __atomic_load_n(&hw->running, __ATOMIC_ACQUIRE)) {
+            if (pthread_cond_timedwait(&hw->post_init_cv, &hw->post_init_mu, &ts_dl) == ETIMEDOUT) {
+                break;
+            }
+        }
+    }
+    if (hw->managed_rsp_ready) {
+        size_t cpy = (hw->managed_rsp_len <= rsp_cap) ? hw->managed_rsp_len : rsp_cap;
+        if (rsp_out && cpy > 0U) {
+            memcpy(rsp_out, hw->managed_rsp_buf, cpy);
+        }
+        if (out_len) *out_len = hw->managed_rsp_len;
+        got = 1;
+    } else if (!is_stopped() && __atomic_load_n(&hw->running, __ATOMIC_ACQUIRE)) {
+        /* Stage 5A R5 [P1-4]: Register late-RSP shield quota atomically BEFORE
+         * unlocking post_init_mu, purging expired entries first so a stale lost
+         * frame can never be resurrected into a zombie quota. */
+        int64_t now_ms = nfc_boot_now_ms();
+        if (exp_h0 == 0x41U && exp_h1 == 0x06U) {
+            nfc_pending_rsp_add_locked(&hw->pending_internal_deact_rsp,
+                                       &hw->pending_deact_rsp_set_ms, now_ms);
+        } else if (exp_h0 == 0x41U && exp_h1 == 0x01U) {
+            nfc_pending_rsp_add_locked(&hw->pending_internal_route_rsp,
+                                       &hw->pending_route_rsp_set_ms, now_ms);
+        } else if (exp_h0 == 0x41U && exp_h1 == 0x03U) {
+            nfc_pending_rsp_add_locked(&hw->pending_internal_disc_rsp,
+                                       &hw->pending_disc_rsp_set_ms, now_ms);
+        }
+    }
+    hw->managed_expect_h0 = 0U;
+    hw->managed_expect_h1 = 0U;
+    hw->managed_rsp_ready = 0;
+    pthread_mutex_unlock(&hw->post_init_mu);
+    return got ? 0 : -ETIMEDOUT;
+}
+
+static int commit_managed_routing_hw(struct nfc_hw_owner *hw, const uint8_t *cmd, uint32_t len)
+{
+    static const uint8_t kDeactIdle[4] = { 0x21U, 0x06U, 0x01U, 0x00U };
+    static const uint8_t kListenOnlyDisc[10] = {
+        0x21U, 0x03U, 0x07U, 0x03U,
+        0x80U, 0x01U, /* NFC_A_PASSIVE_LISTEN */
+        0x81U, 0x01U, /* NFC_B_PASSIVE_LISTEN */
+        0x82U, 0x01U  /* NFC_F_PASSIVE_LISTEN */
+    };
+
+    if (!hw || !cmd || len < 5U || len > 258U ||
+        cmd[0] != 0x21U || cmd[1] != 0x01U || cmd[2] != (uint8_t)(len - 3U)) {
+        return -EINVAL;
+    }
+
+    uint8_t disc_cmd[258];
+    size_t disc_len = 0U;
+    int was_disc_active = 0;
+    pthread_mutex_lock(&hw->state_lock);
+    was_disc_active = (hw->hce.discover_active != 0U || hw->screen_off_lpm != 0);
+    if (hw->has_saved_discover_cmd && !hw->screen_off_lpm &&
+        hw->saved_discover_len >= 4U && hw->saved_discover_len <= sizeof(disc_cmd)) {
+        memcpy(disc_cmd, hw->saved_discover_cmd, hw->saved_discover_len);
+        disc_len = hw->saved_discover_len;
+    } else {
+        memcpy(disc_cmd, kListenOnlyDisc, sizeof(kListenOnlyDisc));
+        disc_len = sizeof(kListenOnlyDisc);
+    }
+    pthread_mutex_unlock(&hw->state_lock);
+
+    if (hw->mock_mode) {
+        struct managed_mock_capture cap;
+        memset(&cap, 0, sizeof(cap));
+        pthread_mutex_lock(&hw->state_lock);
+        if (was_disc_active) {
+            dijun_hce_mock_handle_tx(&hw->hce, kDeactIdle, (uint32_t)sizeof(kDeactIdle),
+                                     managed_mock_capture_cb, &cap);
+        }
+        dijun_hce_mock_handle_tx(&hw->hce, cmd, len, managed_mock_capture_cb, &cap);
+        int ok = (cap.got_4101 && cap.rsp_4101_len == 4U &&
+                  cap.rsp_4101[0] == 0x41U && cap.rsp_4101[1] == 0x01U &&
+                  cap.rsp_4101[2] == 0x01U && cap.rsp_4101[3] == 0x00U);
+        if (was_disc_active) {
+            dijun_hce_mock_handle_tx(&hw->hce, disc_cmd, (uint32_t)disc_len,
+                                     managed_mock_capture_cb, &cap);
+        }
+        pthread_mutex_unlock(&hw->state_lock);
+        if (ok) {
+            __atomic_fetch_add(&hw->managed_route_ok_count, 1U, __ATOMIC_RELAXED);
+        }
+        nfc_diag_log(hw->cfg, "managed_route_commit mock=1 len=%u ok=%d disc_restored=%d",
+                     len, ok, was_disc_active);
+        return ok ? 0 : -EIO;
+    }
+
+    if (hw->dev_fd < 0 || !hw->rx_started) {
+        return -EAGAIN;
+    }
+
+    int wait_ms = 150;
+    const char *env_ms = getenv("DIJUN_NFC_POSTINIT_TIMEOUT_MS");
+    if (env_ms && *env_ms) {
+        int v = atoi(env_ms);
+        if (v >= 10 && v <= 1000) wait_ms = v;
+    }
+
+    pthread_mutex_lock(&hw->post_init_mu);
+    if (hw->in_post_init || hw->managed_route_busy) {
+        pthread_mutex_unlock(&hw->post_init_mu);
+        return -EBUSY;
+    }
+    hw->managed_route_busy = 1;
+    hw->in_managed_route_cmd = 1;
+    hw->managed_expect_h0 = 0U;
+    hw->managed_expect_h1 = 0U;
+    hw->managed_rsp_ready = 0;
+    pthread_mutex_unlock(&hw->post_init_mu);
+
+    uint8_t rsp[64];
+    size_t rsp_len = 0U;
+    uint8_t deact_st = 0xFFU;
+    uint8_t rt_st = 0xFFU;
+    int rc = 0;
+    int disc_restored = 0;
+
+    /* Step 1: RF_DEACTIVATE(IDLE) only when discovery was active (matches mock mode) */
+    if (was_disc_active) {
+        int d_rc = nfc_managed_tx_wait_rsp(hw, kDeactIdle, sizeof(kDeactIdle),
+                                           0x41U, 0x06U, wait_ms, rsp, sizeof(rsp), &rsp_len);
+        if (d_rc == 0 && rsp_len >= 4U) {
+            deact_st = rsp[3];
+            if (deact_st == 0x00U) {
+                pthread_mutex_lock(&hw->state_lock);
+                dijun_hce_observe_tx(&hw->hce, kDeactIdle, (uint32_t)sizeof(kDeactIdle));
+                pthread_mutex_unlock(&hw->state_lock);
+            }
+        }
+    }
+
+    /* Step 2: RF_SET_LISTEN_MODE_ROUTING_CMD + strict 41 01 01 00 validation */
+    int r_rc = nfc_managed_tx_wait_rsp(hw, cmd, (size_t)len,
+                                       0x41U, 0x01U, wait_ms, rsp, sizeof(rsp), &rsp_len);
+    if (r_rc == 0 && rsp_len == 4U &&
+        rsp[0] == 0x41U && rsp[1] == 0x01U && rsp[2] == 0x01U && rsp[3] == 0x00U) {
+        rt_st = 0x00U;
+        pthread_mutex_lock(&hw->state_lock);
+        dijun_hce_observe_tx(&hw->hce, cmd, len);
+        pthread_mutex_unlock(&hw->state_lock);
+        __atomic_fetch_add(&hw->managed_route_ok_count, 1U, __ATOMIC_RELAXED);
+        rc = 0;
+    } else {
+        if (r_rc == -ETIMEDOUT) {
+            rc = -ETIMEDOUT;
+        } else {
+            if (rsp_len >= 4U) rt_st = rsp[3];
+            rc = -EIO;
+        }
+    }
+
+    /* Step 3: ALWAYS restore RF_DISCOVER_CMD when discovery was active so NFCC never stays stranded */
+    if (was_disc_active) {
+        size_t disc_rsp_len = 0U;
+        int disc_rc = nfc_managed_tx_wait_rsp(hw, disc_cmd, disc_len,
+                                              0x41U, 0x03U, wait_ms, rsp, sizeof(rsp), &disc_rsp_len);
+        if (disc_rc == 0 && disc_rsp_len >= 4U && rsp[3] == 0x00U) {
+            pthread_mutex_lock(&hw->state_lock);
+            dijun_hce_observe_tx(&hw->hce, disc_cmd, (uint32_t)disc_len);
+            pthread_mutex_unlock(&hw->state_lock);
+            disc_restored = 1;
+        }
+    }
+
+    pthread_mutex_lock(&hw->post_init_mu);
+    hw->in_managed_route_cmd = 0;
+    hw->managed_route_busy = 0;
+    hw->managed_expect_h0 = 0U;
+    hw->managed_expect_h1 = 0U;
+    hw->managed_rsp_ready = 0;
+    pthread_mutex_unlock(&hw->post_init_mu);
+
+    nfc_diag_log(hw->cfg, "managed_route_commit mock=0 len=%u rc=%d deact_st=0x%02x rt_st=0x%02x disc_restored=%d",
+                 len, rc, deact_st, rt_st, disc_restored);
+    return rc;
+}
+
 static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
 {
     struct dijun_nfc_hdr hdr;
@@ -1205,11 +1578,27 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
             (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, rc, hdr.seq, NULL, 0);
             if (rc == 0) {
                 pthread_mutex_lock(&hw->state_lock);
+                if (h0 == 0x21U && h1 == 0x03U && hdr.payload_len >= 4U &&
+                    hdr.payload_len <= sizeof(hw->saved_discover_cmd) &&
+                    payload[2] == (uint8_t)(hdr.payload_len - 3U)) {
+                    memcpy(hw->saved_discover_cmd, payload, hdr.payload_len);
+                    hw->saved_discover_len = (uint16_t)hdr.payload_len;
+                    hw->has_saved_discover_cmd = 1;
+                    hw->screen_off_lpm = 0;
+                }
                 dijun_hce_mock_handle_tx(&hw->hce, payload, hdr.payload_len, emit_async_nci_cb, hw);
                 pthread_mutex_unlock(&hw->state_lock);
             }
         } else if (hw->dev_fd >= 0 && hdr.payload_len > 0U) {
             pthread_mutex_lock(&hw->state_lock);
+            if (h0 == 0x21U && h1 == 0x03U && hdr.payload_len >= 4U &&
+                hdr.payload_len <= sizeof(hw->saved_discover_cmd) &&
+                payload[2] == (uint8_t)(hdr.payload_len - 3U)) {
+                memcpy(hw->saved_discover_cmd, payload, hdr.payload_len);
+                hw->saved_discover_len = (uint16_t)hdr.payload_len;
+                hw->has_saved_discover_cmd = 1;
+                hw->screen_off_lpm = 0;
+            }
             dijun_hce_observe_tx(&hw->hce, payload, hdr.payload_len);
             pthread_mutex_unlock(&hw->state_lock);
             int werr = 0;
@@ -1343,16 +1732,34 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         break;
     }
 
+    case DIJUN_NFC_MSG_COMMIT_MANAGED_ROUTE: {
+        rc = commit_managed_routing_hw(hw, payload, hdr.payload_len);
+        (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, rc, hdr.seq, NULL, 0);
+        break;
+    }
+
     case DIJUN_NFC_MSG_POWER_CYCLE:
         if (!hw->mock_mode && hw->dev_fd >= 0) {
             sn220u_power_reset(hw->dev_fd);
             hw->ven_powered = 1;
-            pthread_mutex_lock(&hw->state_lock);
-            nfc_pll_guard_reset(&hw->pll_guard);
-            pthread_mutex_unlock(&hw->state_lock);
-            __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
-            __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
         }
+        pthread_mutex_lock(&hw->state_lock);
+        hw->screen_off_lpm = 0;
+        hw->hce.discover_active = 0U;
+        hw->has_saved_discover_cmd = 0;
+        hw->saved_discover_len = 0U;
+        nfc_pll_guard_reset(&hw->pll_guard);
+        pthread_mutex_unlock(&hw->state_lock);
+        __atomic_store_n(&hw->pending_internal_set_cfg_rsp, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&hw->pending_rsp_set_ms, 0LL, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&hw->post_init_mu);
+        hw->pending_internal_route_rsp = 0U;
+        hw->pending_route_rsp_set_ms = 0LL;
+        hw->pending_internal_deact_rsp = 0U;
+        hw->pending_deact_rsp_set_ms = 0LL;
+        hw->pending_internal_disc_rsp = 0U;
+        hw->pending_disc_rsp_set_ms = 0LL;
+        pthread_mutex_unlock(&hw->post_init_mu);
         (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
         break;
 

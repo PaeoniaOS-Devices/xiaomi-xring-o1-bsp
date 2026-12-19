@@ -225,8 +225,8 @@ int main()
 		check(ctx.lastModeId.load() == static_cast<uint32_t>(mid) && ctx.lastPeriod.load() == wantNs,
 		      "W49G: ModeCallback delivered exact 8,276,224ns * (120 / hz) period");
 		if (i > 0) {
-			check(mock_get_nonblock_allow_modeset_calls() > nbBefore,
-			      "W49G: same-res refresh switch executed via NONBLOCK atomic commit");
+			check(mock_get_nonblock_allow_modeset_calls() == nbBefore,
+			      "W49G: same-res refresh switch never uses bare NONBLOCK | ALLOW_MODESET (0x600)");
 		}
 	}
 	check(SetDisplayMode(0u, static_cast<uint32_t>(FindModeByHz(modes, 120u))) == 0, "W49G: back to 120Hz");
@@ -253,25 +253,47 @@ int main()
 	for (const auto &dt : kDivTests) {
 		const int32_t mid = FindModeByHz(modes, dt.hz);
 		check(SetDisplayMode(0u, static_cast<uint32_t>(mid)) == 0, "W49G: switch to divided tier");
-		usleep(3000);
-		/* Anchor pulse on new tier, then clear & measure 4 full divided periods */
-		simTs += static_cast<int64_t>(kRealTeNs) * static_cast<int64_t>(dt.div);
-		mock_set_now_ns(static_cast<uint64_t>(simTs));
-		mock_emit_hw_vsync(simTs);
-		usleep(3000);
+		usleep(1000);
 		{
 			std::lock_guard<std::mutex> lk(g_vbMu);
 			g_vbTimestamps.clear();
 		}
-		/* Inject 5 * div raw 120Hz TE pulses (+15us jitter on odd pulses to stress former effNs/2 bug!) */
+		/* Anchor pulse on new tier: wait until delivered, then clear & measure 5 full divided periods */
+		simTs += static_cast<int64_t>(kRealTeNs) * static_cast<int64_t>(dt.div);
+		mock_set_now_ns(static_cast<uint64_t>(simTs));
+		mock_emit_hw_vsync(simTs);
+		for (int w = 0; w < 1000; ++w) {
+			{
+				std::lock_guard<std::mutex> lk(g_vbMu);
+				if (!g_vbTimestamps.empty())
+					break;
+			}
+			usleep(100);
+		}
+		{
+			std::lock_guard<std::mutex> lk(g_vbMu);
+			g_vbTimestamps.clear();
+		}
+		/* Inject 5 * div raw 120Hz TE pulses (+15us jitter on odd pulses) */
 		const int totalRawPulses = static_cast<int>(dt.div * 5u);
 		for (int p = 0; p < totalRawPulses; ++p) {
 			simTs += static_cast<int64_t>(kRealTeNs) + ((p & 1) ? 15000LL : -15000LL);
 			mock_set_now_ns(static_cast<uint64_t>(simTs));
 			mock_emit_hw_vsync(simTs);
-			usleep(1500);
+			if ((static_cast<uint32_t>(p + 1) % dt.div) == 0u) {
+				const size_t wantCount = static_cast<size_t>((p + 1) / static_cast<int>(dt.div));
+				for (int w = 0; w < 1500; ++w) {
+					{
+						std::lock_guard<std::mutex> lk(g_vbMu);
+						if (g_vbTimestamps.size() >= wantCount)
+							break;
+					}
+					usleep(100);
+				}
+			} else {
+				usleep(250);
+			}
 		}
-		usleep(6000);
 		std::vector<uint64_t> got;
 		{
 			std::lock_guard<std::mutex> lk(g_vbMu);
@@ -310,8 +332,8 @@ int main()
 	      g_mock.backlight_hw == DIJUN_AOD_DOZE_LBM_DBV,
 	      "W49G: o2s mi,hwc-set-doze-brightness latched DOZE_LBM(2) via panel0-backlight=35 DBV!");
 	check(g_mock.mock_mi_disp_param_writes >= 1 &&
-	      std::strcmp(g_mock.mock_mi_disp_param_last, "0x23 0\n") == 0,
-	      "W49G: disp_param reset fullscreen_aod_status via '0x23 0'");
+	      std::strcmp(g_mock.mock_mi_disp_param_last, "35 0\n") == 0,
+	      "W49G: disp_param reset fullscreen_aod_status via '35 0'");
 
 	/* Wake to ON, then simulate user turning AOD OFF in Settings (mock_aod_svc_active = 0) + BRI=0 */
 	check(SetDisplayPowerStatus(0u, V1_0::POWER_STATUS_ON) == 0, "W49G: wake to ON");

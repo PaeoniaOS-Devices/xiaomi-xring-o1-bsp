@@ -209,12 +209,35 @@ public:
         uint32_t hw_cams,
         uint64_t elapsed_ms,
         const char *reason);
+    using ConfigureOpCb = void (*)(void *ctx, int32_t hal_op_mode);
+    using TofCleanupHookFn = void (*)(void *ctx, const char *reason, const char *dev_path);
+
+    /* Boot-volatile runtime hung opMode bitmask for SLOW-MO(6) / HIGH_FRAME_RATE(13) self-healing:
+     * Fresh boot always attempts OS4 ConstrainedHighSpeed (0x0001 -> SingleHFRVideoMode) first;
+     * bits are set ONLY after rpc_timeout_watchdog proves a hard hang inside librcam CONFIGURE,
+     * RENDER_FRAME, UPDATE_SET, or STOP_STREAM and kills the wedged worker. */
+    static constexpr uint32_t kSlowmoHungBit0x800D = (1u << 0);
+    static constexpr uint32_t kSlowmoHungBit0x8004 = (1u << 1);
+    static constexpr uint32_t kSlowmoHungBit0x0001 = (1u << 2);
+    static constexpr uint32_t kSlowmoHungMaskAll   = (kSlowmoHungBit0x800D | kSlowmoHungBit0x8004 | kSlowmoHungBit0x0001);
 
     void Init(const struct dijun_os4_probe_cfg *cfg);
     void Shutdown();
     void SetFallbackTag(const char *tag);
     void SetActiveClientFd(int cfd) { __atomic_store_n(&active_client_fd_, cfd, __ATOMIC_RELEASE); }
     void SetPreflightStageCallback(PreflightStageCb cb, void *ctx) noexcept;
+    void SetConfigureOpCallback(ConfigureOpCb cb, void *ctx) noexcept;
+    void SetSlowmoHungOpModeMask(uint32_t mask) noexcept;
+    uint32_t slowmo_hung_opmode_mask() const noexcept;
+
+    /* Idle-only vi530x laser dToF hardware release guard (call ONLY when active camera sessions == 0):
+     * Per vi5301/xrisp_tof.c:948-969, tof_open() is a no-op and tof_release() invokes __power_off()
+     * (xshut=0, avdd off, disable_irq(250), fw_loaded=false) strictly when power_refs > 0 (idempotent
+     * no-op when already powered off). Rejects symlinks/FIFOs/non-char nodes via lstat+O_NOFOLLOW. */
+    static int EnsureVi530xTofPoweredOffIdle(const char *reason = nullptr) noexcept;
+    static void SetTofCleanupHookForTest(TofCleanupHookFn fn, void *ctx) noexcept;
+    static uint32_t tof_idle_cleanup_count() noexcept;
+    static void ResetTofIdleCleanupCountForTest() noexcept;
 
     /* 统一写入 /data/vendor/sidecar_diag.log（或 DIJUN_CAM_DIAG_LOG）及
        /data/vendor/xring_cam_host.log（或 DIJUN_CAM_HOST_LOG）的带单调毫秒时间戳遥测接口 */
@@ -257,6 +280,10 @@ public:
         uint32_t preview_h,
         uint32_t capture_w,
         uint32_t capture_h);
+    /* R4P8-C1: Pre-submit pipeline requests after ConfigureStream and wait boundedly until the
+     * new sensor produces its first ready frame in ready_ring_ WITHOUT dequeuing it, so handoff
+     * from smooth digital relay to the newly switched physical lens is instantaneous (0 black frame). */
+    int PrewarmFirstFrame(uint32_t max_wait_ms = 150u);
     void StopStream();
     void ClearLastValidFrame();
     /* Route B (<120ms) exclusive ISP handover:
@@ -281,6 +308,7 @@ public:
         uint8_t  awb_state;
         uint8_t  valid;
         uint8_t  ae_state; /* camera3 CONTROL_AE_STATE (2=CONVERGED, 4=FLASH_REQUIRED, 5=PRECAPTURE) */
+        uint64_t sensor_timestamp_ns; /* R4-A4: hardware SHUTTER / SENSOR_TIMESTAMP (ns, 0=unavailable) */
     };
     struct dijun_nv12_zone_stats {
         uint8_t mean_y;
@@ -303,6 +331,11 @@ public:
         uint8_t  center_clip245_pct;
         uint8_t  peak_zone_mean_y;
         uint8_t  reused_active_stream;
+        /* R4-A4 bounded <=6-frame Night fusion & cancellation telemetry appended at tail */
+        uint8_t  merged_frames;
+        uint8_t  night_fusion_applied;
+        uint8_t  night_cancelled;
+        uint8_t  reserved_night;
     };
     static void MeasureNv12ZoneStats(
         const uint8_t *nv12_buf,
@@ -355,6 +388,35 @@ public:
         uint8_t *nv12_buf,
         size_t buf_bytes,
         struct dijun_flash_converge_stats *out_stats);
+
+    /* R4-A4: Cancel any in-flight multi-frame night capture and bump capture cancel token
+     * BEFORE switching physical lens / reconfiguring stream (strict mutex + cancel-before-switch).
+     * Never invalidates warm stream slots (stream_generation_ is bumped strictly on teardown). */
+    uint32_t CancelInFlightCaptureAndBumpGeneration() noexcept;
+    uint32_t stream_generation() const noexcept
+    {
+        return __atomic_load_n(&stream_generation_, __ATOMIC_ACQUIRE);
+    }
+    uint32_t capture_cancel_seq() const noexcept
+    {
+        return __atomic_load_n(&capture_cancel_seq_, __ATOMIC_ACQUIRE);
+    }
+    uint32_t night_cancelled_count() const noexcept
+    {
+        return __atomic_load_n(&night_cancelled_count_, __ATOMIC_ACQUIRE);
+    }
+    /* Bounded <=6-frame motion-adaptive Night NV12 fusion helper (exposed for direct unit tests).
+     * Never writes outside active [0..width) x height and [0..width) x (height/2). */
+    static constexpr uint32_t kNightMaxFramePool = 6u;
+    static constexpr uint32_t kNightMinFramePool = 4u;
+    static int FuseNightFramesNv12(
+        const uint8_t *const *frames,
+        uint32_t frame_count,
+        uint32_t width,
+        uint32_t height,
+        uint32_t stride,
+        uint8_t *out_nv12,
+        size_t out_bytes);
     /* Authentic HAL_PIXEL_FORMAT_RAW16 (32) still capture (14-bit-in-16-bit LE Bayer).
      * Strictly Fail-Closed: returns negative errno (-ENODEV/-ENOTSUP/-ETIMEDOUT/-ERANGE)
      * if OS4 HAL is unavailable, rejects RAW16, or returns overrideFormat != 32.
@@ -430,6 +492,9 @@ private:
         uint32_t    done_exp_us;
         uint32_t    done_iso_gain;
         uint8_t     done_ae_state;
+        uint64_t    done_sensor_ts_ns;
+        uint32_t    slot_generation;
+        uint32_t    slot_sensor_id;
         uint64_t    buffer_id;
         void       *native_handle; /* private_handle_t* 或 fallback native_handle* */
         int         dmabuf_fd;     /* 不另 dup 时归属于 native_handle / own_fd */
@@ -446,7 +511,12 @@ private:
     void DiagLog(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     int ProbeHardwareNodes(const struct dijun_os4_probe_cfg *cfg, struct dijun_os4_hal_status *out_status);
     int TryOpenAndConfigureCamLocked(int32_t target_cam_id, uint32_t cfg_w, uint32_t cfg_h, bool require_raw16 = false);
-    int ConfigureStreamLocked(uint32_t sensor_id, uint32_t width, uint32_t height);
+    int ConfigureStreamLocked(
+        uint32_t sensor_id,
+        uint32_t width,
+        uint32_t height,
+        bool is_internal_night_reconfig = false);
+    bool IsNightClientCancelPendingLocked() const noexcept;
     int SubmitPipelineRequestsLocked(uint32_t target_depth);
     void StopStreamLocked();
     void FreeBufferSlotsLocked();
@@ -566,6 +636,20 @@ private:
     uint8_t  hw_last_awb_state_;
     uint8_t  hw_last_ae_state_;
     bool     hw_meta_valid_;
+    uint64_t hw_last_sensor_ts_ns_;
+    uint64_t hw_last_delivered_sensor_ts_ns_;
+    struct ShutterTsEntry {
+        uint32_t frame_number;
+        uint64_t timestamp_ns;
+    };
+    static constexpr size_t kShutterTsRingSize = 32u;
+    ShutterTsEntry shutter_ts_ring_[kShutterTsRingSize];
+    size_t   shutter_ts_pos_;
+    uint32_t stream_generation_;
+    uint32_t capture_cancel_seq_;
+    uint32_t night_capture_active_;
+    uint32_t night_cancel_requested_;
+    uint32_t night_cancelled_count_;
     void   (*fps_update_hook_)(void *ctx, uint32_t tag, int32_t fps_min, int32_t fps_max);
     void    *fps_update_hook_ctx_;
     void   (*zoom_ois_update_hook_)(void *ctx, uint32_t sensor_id, float zoom_ratio, uint8_t ois_mode, uint8_t vstab_mode);
@@ -576,6 +660,8 @@ private:
     uint32_t hw_sensor_id_;
     uint32_t hw_width_;
     uint32_t hw_height_;
+    uint32_t hw_req_w_;
+    uint32_t hw_req_h_;
     int32_t  hw_override_fmt_;
     int32_t  hw_configured_req_fmt_;
     int32_t  hw_open_cam_id_;
@@ -710,10 +796,14 @@ private:
     uint32_t flicker_cct_kelvin_;
     uint8_t  front_video_op_fallback_;
     uint8_t  rear_slowmo_op_fallback_;
+    uint8_t  rear_sat_op_fallback_;
     uint8_t  tof_evdev_active_;
     int32_t  configured_fps_max_;
     PreflightStageCb preflight_stage_cb_;
     void    *preflight_stage_ctx_;
+    ConfigureOpCb configure_op_cb_;
+    void    *configure_op_ctx_;
+    uint32_t slowmo_hung_opmode_mask_;
 };
 #endif
 

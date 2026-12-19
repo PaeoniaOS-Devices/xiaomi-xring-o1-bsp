@@ -82,6 +82,75 @@ static void *int_worker_thread(void *vp)
     return NULL;
 }
 
+typedef int (*bench_thread_create_fn)(pthread_t *thread, const pthread_attr_t *attr,
+                                      void *(*start_routine)(void *), void *arg);
+typedef int (*bench_thread_join_fn)(pthread_t thread, void **retval);
+
+static uint64_t bench_run_multicore_int_pool(int n_threads, unsigned int iters,
+                                             bool synthetic_mode,
+                                             bench_thread_create_fn create_fn,
+                                             bench_thread_join_fn join_fn,
+                                             int *out_spawned,
+                                             int *out_joined)
+{
+    pthread_t tids[10];
+    bool created[10];
+    int_worker_arg_t args[10];
+    int i;
+    int spawned = 0;
+    int joined = 0;
+    uint64_t total_sink = 0;
+
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > 10) n_threads = 10;
+    if (!create_fn) create_fn = pthread_create;
+    if (!join_fn) join_fn = pthread_join;
+
+    memset(tids, 0, sizeof(tids));
+    memset(created, 0, sizeof(created));
+    memset(args, 0, sizeof(args));
+
+    for (i = 0; i < n_threads; i++) {
+        args[i].iters = iters;
+        args[i].pin_cpu = synthetic_mode ? -1 : i;
+        args[i].sink = 0;
+        if (create_fn(&tids[i], NULL, int_worker_thread, &args[i]) == 0) {
+            created[i] = true;
+            spawned++;
+        } else {
+            created[i] = false;
+            args[i].sink = run_int_kernel(iters);
+        }
+    }
+    for (i = 0; i < n_threads; i++) {
+        if (created[i]) {
+            (void)join_fn(tids[i], NULL);
+            joined++;
+        }
+        total_sink ^= args[i].sink;
+    }
+    if (out_spawned) *out_spawned = spawned;
+    if (out_joined) *out_joined = joined;
+    return total_sink;
+}
+
+#ifdef DIJUN_BENCH_CPU_UNIT_TEST
+uint64_t dijun_bench_cpu_test_int_pool(int n_threads, unsigned int iters,
+                                       bench_thread_create_fn create_fn,
+                                       bench_thread_join_fn join_fn,
+                                       int *out_spawned, int *out_joined)
+{
+    return bench_run_multicore_int_pool(n_threads, iters, true,
+                                        create_fn, join_fn,
+                                        out_spawned, out_joined);
+}
+
+uint64_t dijun_bench_cpu_test_single_int(unsigned int iters)
+{
+    return run_int_kernel(iters);
+}
+#endif
+
 static double bench_neon_kernel(unsigned int iters, uint64_t *sink)
 {
     uint64_t t0, t1;
@@ -554,24 +623,9 @@ int bench_run_cpu_cache(const bench_config_t *cfg, bench_cpu_result_t *out)
         }
         out->bench_threads = n_threads;
 
-        pthread_t tids[10];
-        int_worker_arg_t args[10];
-        int launched = 0;
         t0 = bench_now_ns();
-        for (i = 0; i < n_threads; i++) {
-            args[i].iters = iters;
-            args[i].pin_cpu = cfg->synthetic_mode ? -1 : i;
-            args[i].sink = 0;
-            if (pthread_create(&tids[i], NULL, int_worker_thread, &args[i]) == 0) {
-                launched++;
-            } else {
-                args[i].sink = run_int_kernel(iters);
-            }
-        }
-        for (i = 0; i < launched; i++) {
-            (void)pthread_join(tids[i], NULL);
-            sink ^= args[i].sink;
-        }
+        sink ^= bench_run_multicore_int_pool(n_threads, iters, cfg->synthetic_mode,
+                                             pthread_create, pthread_join, NULL, NULL);
         t1 = bench_now_ns();
         secs = (double)(t1 > t0 ? (t1 - t0) : 1ULL) / 1e9;
         out->multi_int_mops = ((double)n_threads * (double)iters * 8.0) / (secs * 1e6);

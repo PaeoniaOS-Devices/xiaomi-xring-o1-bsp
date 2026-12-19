@@ -9,6 +9,20 @@
 #include "dijun_smart_aod_core.h"
 #include "../../../display-vdi/src/composer_vdi/dijun_aod_ipc.h"
 
+/* Wire-ABI fallback for standalone compilation without #565 dijun_aod_ipc.h enum update */
+#ifndef DIJUN_AOD_CMD_FP_PRESS
+#define DIJUN_AOD_CMD_FP_PRESS     8U
+#endif
+#ifndef DIJUN_AOD_CMD_FP_RELEASE
+#define DIJUN_AOD_CMD_FP_RELEASE   9U
+#endif
+_Static_assert(sizeof(struct dijun_aod_ipc_msg) == 32U,
+               "smart_aod_core requires 32-byte dijun_aod_ipc_msg ABI");
+_Static_assert((uint16_t)DIJUN_AOD_CMD_FP_PRESS == 8U,
+               "DIJUN_AOD_CMD_FP_PRESS must equal 8");
+_Static_assert((uint16_t)DIJUN_AOD_CMD_FP_RELEASE == 9U,
+               "DIJUN_AOD_CMD_FP_RELEASE must equal 9");
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +68,10 @@ typedef struct {
     uint32_t fuse_trips;
     float    pocket_lux_max;
     uint8_t  pocket_latched;
+    uint8_t  prev_locked_off_valid;
+    uint8_t  prev_locked_off;
+    uint8_t  nonui_pocket_mode;
+    uint8_t  fp_cleared_force_off;
 } smart_aod_ext_t;
 
 /* Fixed-size side-table preserves smart_aod_ctx_t binary layout in dijun_smart_aod_core.h.
@@ -74,6 +92,7 @@ static void ext_init_defaults(smart_aod_ext_t *e, const smart_aod_ctx_t *owner)
     e->hbm_dbv_level = SMART_AOD_DOZE_HBM_DBV_SAFE;
     e->doze_dbv_hw = SMART_AOD_DOZE_LBM_DBV;
     e->pocket_lux_max = SMART_AOD_DEFAULT_POCKET_LUX;
+    e->nonui_pocket_mode = 1U;
 }
 
 static smart_aod_ext_t ext_get_copy(const smart_aod_ctx_t *ctx)
@@ -217,9 +236,14 @@ static int read_small_file(const char *path, char *buf, size_t cap)
     close(dfd);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)cap) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
+        return -1;
+    }
+    if ((uint64_t)st.st_size >= (uint64_t)cap) {
+        close(fd);
+        (void)fprintf(stderr, "smart_aod: conf oversize/truncated path=%s size=%lld cap=%zu\n",
+                      path, (long long)st.st_size, cap - 1U);
         return -1;
     }
     size_t total = 0U;
@@ -235,7 +259,13 @@ static int read_small_file(const char *path, char *buf, size_t cap)
         total += (size_t)n;
     }
     close(fd);
-    if (total >= cap || (total > 0U && memchr(buf, '\0', total) != NULL)) {
+    if (total >= cap) {
+        buf[0] = '\0';
+        (void)fprintf(stderr, "smart_aod: conf truncated on read path=%s cap=%zu\n",
+                      path, cap - 1U);
+        return -1;
+    }
+    if (total > 0U && memchr(buf, '\0', total) != NULL) {
         buf[0] = '\0';
         return -1;
     }
@@ -269,7 +299,10 @@ static int write_text_inplace(const char *path, const char *text)
         }
         off += (size_t)w;
     }
-    (void)ftruncate(fd, (off_t)len);
+    if (ftruncate(fd, (off_t)len) != 0) {
+        close(fd);
+        return -EIO;
+    }
     close(fd);
     return 0;
 }
@@ -356,7 +389,9 @@ static int send_dgram_to_path(int sock_fd, const char *sock_path,
     return (n == (ssize_t)sizeof(*msg)) ? 0 : -1;
 }
 
-static void notify_composer_ipc_locked(smart_aod_ctx_t *ctx, uint16_t cmd)
+static int notify_composer_ipc_locked_opts(smart_aod_ctx_t *ctx, uint16_t cmd,
+                                           int force_off_override, int prox_near_override,
+                                           int zero_dwell)
 {
     struct dijun_aod_ipc_msg msg;
     memset(&msg, 0, sizeof(msg));
@@ -371,23 +406,47 @@ static void notify_composer_ipc_locked(smart_aod_ctx_t *ctx, uint16_t cmd)
         msg.ambient_lux = 0U;
     }
     smart_aod_ext_t ext_ipc = ext_get_copy(ctx);
-    msg.prox_near = (ctx->policy.pocket_guard && ext_ipc.pocket_latched) ? 1U : 0U;
-    msg.force_off = (ctx->policy.force_aod_off || !ctx->policy.aod_enabled) ? 1U : 0U;
+    if (prox_near_override >= 0) {
+        msg.prox_near = prox_near_override ? 1U : 0U;
+    } else {
+        msg.prox_near = (ctx->policy.pocket_guard && ext_ipc.pocket_latched) ? 1U : 0U;
+    }
+    if (force_off_override >= 0) {
+        msg.force_off = force_off_override ? 1U : 0U;
+    } else if (cmd == (uint16_t)DIJUN_AOD_CMD_FP_PRESS || cmd == (uint16_t)DIJUN_AOD_CMD_FP_RELEASE) {
+        /* Pure screen-off blind unlock works even when aod_enabled=0; only hard force_aod_off blanks. */
+        msg.force_off = ctx->policy.force_aod_off ? 1U : 0U;
+    } else {
+        msg.force_off = (ctx->policy.force_aod_off || !ctx->policy.aod_enabled) ? 1U : 0U;
+    }
+    if (zero_dwell != 0 ||
+        cmd == (uint16_t)DIJUN_AOD_CMD_FP_PRESS || cmd == (uint16_t)DIJUN_AOD_CMD_FP_RELEASE) {
+        msg.dwell_ms = 0U;
+    } else if (cmd == (uint16_t)DIJUN_AOD_CMD_TAP_WAKE ||
+               (cmd == (uint16_t)DIJUN_AOD_CMD_MINUTE_TICK &&
+                ctx->state == SMART_AOD_STATE_ACTIVE_1HZ)) {
+        /* Only short tap/raise preview sessions emit tap_dwell_ms (e.g. 5000ms) */
+        uint32_t eff_dwell = ext_ipc.tap_dwell_ms ? ext_ipc.tap_dwell_ms : ctx->policy.duration_ms;
+        if (ctx->state == SMART_AOD_STATE_ACTIVE_1HZ && ctx->aod_expire_ms > ctx->aod_start_ms) {
+            uint64_t span = ctx->aod_expire_ms - ctx->aod_start_ms;
+            if (span < (uint64_t)eff_dwell) {
+                eff_dwell = (uint32_t)span;
+            }
+        }
+        msg.dwell_ms = eff_dwell;
+    } else {
+        /* R4P8-D1: Non-tap IPC (ALS_PROX / POCKET / FORCE_OFF / DWELL_EXPIRE) MUST emit
+         * authoritative total AOD safety_fuse_ms (180000ms), NEVER legacy 5000ms tap dwell. */
+        msg.dwell_ms = ext_ipc.safety_fuse_ms ? ext_ipc.safety_fuse_ms
+                                              : SMART_AOD_SAFETY_FUSE_DEFAULT_MS;
+    }
     msg.battery_pct = (ctx->battery_pct <= 100U) ? (uint8_t)ctx->battery_pct : 0xFFU;
     msg.charging = 0xFFU;
-    uint32_t eff_dwell = ctx->policy.duration_ms;
-    if (ctx->state == SMART_AOD_STATE_ACTIVE_1HZ && ctx->aod_expire_ms > ctx->aod_start_ms) {
-        uint64_t span = ctx->aod_expire_ms - ctx->aod_start_ms;
-        if (span < (uint64_t)eff_dwell) {
-            eff_dwell = (uint32_t)span;
-        }
-    }
-    msg.dwell_ms = eff_dwell;
     msg.shift_step = ctx->aod_1hz_ticks;
     msg.timestamp_ns = mono_ns_now();
 
     int sfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (sfd < 0) return;
+    if (sfd < 0) return -errno;
 
     int delivered = 0;
     const char *env_sock = getenv(DIJUN_AOD_IPC_ENV_KEY);
@@ -411,6 +470,12 @@ static void notify_composer_ipc_locked(smart_aod_ctx_t *ctx, uint16_t cmd)
     if (delivered) {
         ctx->ipc_packets_sent++;
     }
+    return delivered;
+}
+
+static void notify_composer_ipc_locked(smart_aod_ctx_t *ctx, uint16_t cmd)
+{
+    (void)notify_composer_ipc_locked_opts(ctx, cmd, -1, -1, 0);
 }
 
 static uint32_t compute_doze_bl_hysteresis(uint32_t prev_mode, float lux)
@@ -809,7 +874,8 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
     if (!ctx) return -EINVAL;
     pthread_mutex_lock(&ctx->mu);
 
-    char p_smart[384], p_gest[384], p_default[384], p_legacy[384], p_ro[384], buf[1024];
+    char p_smart[384], p_gest[384], p_default[384], p_legacy[384], p_ro[384];
+    char buf[DIJUN_SMART_AOD_CONF_BUF_BYTES];
     snprintf(p_smart, sizeof(p_smart), "%s/smart_aod.conf", ctx->vendor_dir);
     snprintf(p_gest, sizeof(p_gest), "%s/aod_gesture.conf", ctx->vendor_dir);
     snprintf(p_default, sizeof(p_default), "%s/aod_default.conf", ctx->vendor_dir);
@@ -821,6 +887,9 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
     uint64_t saved_session_start = ext.session_start_ms;
     uint32_t saved_fuse_trips = ext.fuse_trips;
     uint8_t saved_pocket_latch = ext.pocket_latched;
+    uint8_t saved_locked_valid = ext.prev_locked_off_valid;
+    uint8_t saved_locked_off = ext.prev_locked_off;
+    uint8_t saved_fp_cleared = ext.fp_cleared_force_off;
 
     /* Reset defaults before layering configs */
     ctx->policy.aod_enabled = 1U;
@@ -838,11 +907,17 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
     ext.lbm_dbv_level = SMART_AOD_DOZE_LBM_DBV;
     ext.hbm_dbv_level = SMART_AOD_DOZE_HBM_DBV_SAFE;
     ext.pocket_lux_max = SMART_AOD_DEFAULT_POCKET_LUX;
+    ext.nonui_pocket_mode = 1U;
     ext.session_active = saved_session_active;
     ext.session_start_ms = saved_session_start;
     ext.fuse_trips = saved_fuse_trips;
     ext.pocket_latched = saved_pocket_latch;
+    ext.prev_locked_off_valid = saved_locked_valid;
+    ext.prev_locked_off = saved_locked_off;
+    ext.fp_cleared_force_off = saved_fp_cleared;
     bool explicit_hbm_dbv = false;
+    bool gest_disabled_aod = false;
+    bool gest_forced_off = false;
 
     const char *files[4] = { p_ro, p_default, p_gest, p_smart };
     for (int i = 0; i < 4; ++i) {
@@ -853,12 +928,19 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
                 parse_u32_kv(buf, "AOD", &v) == 0 ||
                 (i == 1 && parse_u32_kv(buf, "enable", &v) == 0)) {
                 ctx->policy.aod_enabled = v ? 1U : 0U;
+                if (i == 2 && v == 0U) gest_disabled_aod = true;
+            }
+            if ((i == 2 || i == 3) && parse_u32_kv(buf, "enable", &v) == 0 && v == 0U) {
+                ctx->policy.aod_enabled = 0U;
+                if (i == 2) gest_disabled_aod = true;
             }
             if (parse_u32_kv(buf, "force_aod_off", &v) == 0) {
                 ctx->policy.force_aod_off = v ? 1U : 0U;
+                if (i == 2 && v != 0U) gest_forced_off = true;
             }
             if (parse_u32_kv(buf, "force_off", &v) == 0 && v != 0U) {
                 ctx->policy.force_aod_off = 1U;
+                if (i == 2) gest_forced_off = true;
             }
             if (parse_u32_kv(buf, "raise_to_wake_aod", &v) == 0) {
                 ctx->policy.raise_to_wake_aod = v ? 1U : 0U;
@@ -869,13 +951,17 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
             if (parse_u32_kv(buf, "pocket_guard", &v) == 0) {
                 ctx->policy.pocket_guard = v ? 1U : 0U;
             }
+            if (parse_u32_kv(buf, "nonui_pocket_mode", &v) == 0) {
+                ext.nonui_pocket_mode = (v == 2U) ? 2U : 1U;
+            }
             if (parse_float_kv_aod(buf, "pocket_lux_max", &fv) == 0) {
                 if (fv > 100.0f) fv = 100.0f;
                 ext.pocket_lux_max = fv;
             }
             /* Strict 5000ms tap dwell vs 180000ms safety hard-fuse separation:
-             * Legacy smart_aod.conf.default writes aod_duration_ms=180000 for the hard fuse;
-             * values > 15000ms set safety_fuse_ms without clobbering 5000ms tap dwell! */
+             * - Legacy aod_gesture.conf (i==2) aod_duration_ms=5000 ONLY configures tap_dwell_ms,
+             *   NEVER clobbers safety_fuse_ms (180000ms authoritative in smart_aod.conf, i==3).
+             * - Values > 15000ms configure safety_fuse_ms without clobbering tap_dwell_ms. */
             if (parse_u32_kv(buf, "aod_duration_ms", &v) == 0 ||
                 parse_u32_kv(buf, "duration_ms", &v) == 0) {
                 if (v > DIJUN_SMART_AOD_MAX_DUR_MS) {
@@ -929,7 +1015,19 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
         }
     }
 
-    /* Legacy / seal-off burn-in shield: aod.conf enable=0 or force_off=1 unconditionally forces AOD=OFF */
+    /* Align with composer_vdi dijun_vdi_aod_is_enabled(): explicit hard-off in aod_gesture.conf
+     * must never be overwritten back to enabled by the default seeded smart_aod.conf. */
+    if (gest_disabled_aod) {
+        ctx->policy.aod_enabled = 0U;
+    }
+    if (gest_forced_off) {
+        ctx->policy.force_aod_off = 1U;
+    }
+
+    /* Legacy / seal-off burn-in shield:
+     * - force_off=1 / force_aod_off=1 unconditionally sets hard force_aod_off=1 (blocks AOD & FP_PRESS).
+     * - enable=0 / AOD=0 disables AOD softly (aod_enabled=0) while keeping blind-unlock FP_PRESS
+     *   usable via need_unseal_aod (parity with aod_gesture.conf & composer_vdi). */
     if (read_small_file(p_legacy, buf, sizeof(buf)) > 0) {
         uint32_t legacy_en = 1U;
         uint32_t legacy_foff = 0U;
@@ -941,10 +1039,27 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
             ext.safety_fuse_ms = legacy_fuse;
         }
         if ((parse_u32_kv(buf, "enable", &legacy_en) == 0 && legacy_en == 0U) ||
-            (parse_u32_kv(buf, "force_off", &legacy_foff) == 0 && legacy_foff != 0U) ||
-            (parse_u32_kv(buf, "force_aod_off", &legacy_foff) == 0 && legacy_foff != 0U) ||
             (parse_u32_kv(buf, "AOD", &legacy_en) == 0 && legacy_en == 0U)) {
+            ctx->policy.aod_enabled = 0U;
+        }
+        if ((parse_u32_kv(buf, "force_off", &legacy_foff) == 0 && legacy_foff != 0U) ||
+            (parse_u32_kv(buf, "force_aod_off", &legacy_foff) == 0 && legacy_foff != 0U)) {
             ctx->policy.force_aod_off = 1U;
+        }
+    }
+
+    /* Hard OLED burn-in red-line: unattended_mode=1 unconditionally forces AOD=OFF & BRI=0 */
+    {
+        char p_unatt[384], ubuf[256];
+        snprintf(p_unatt, sizeof(p_unatt), "%s/unattended_mode", ctx->vendor_dir);
+        if (read_small_file(p_unatt, ubuf, sizeof(ubuf)) > 0) {
+            const char *up = ubuf;
+            while (*up == ' ' || *up == '\t' || *up == '\r' || *up == '\n') up++;
+            if ((*up == '1' && (up[1] == '\0' || up[1] == '\n' || up[1] == '\r' || up[1] == ' ' || up[1] == '\t')) ||
+                (strncmp(up, "true", 4) == 0 && (up[4] == '\0' || up[4] == '\n' || up[4] == '\r' || up[4] == ' ' || up[4] == '\t')) ||
+                (strncmp(up, "enable", 6) == 0 && (up[6] == '\0' || up[6] == '\n' || up[6] == '\r' || up[6] == ' ' || up[6] == '\t'))) {
+                ctx->policy.force_aod_off = 1U;
+            }
         }
     }
 
@@ -957,17 +1072,35 @@ int smart_aod_reload_policy(smart_aod_ctx_t *ctx)
                             : SMART_AOD_DOZE_LBM_DBV;
     ext.doze_dbv_hw = doze_dbv_for_mode(&ext, ctx->doze_bl_target ? ctx->doze_bl_target : 2U);
     update_pocket_latch_locked(ctx, &ext);
+    uint8_t now_locked_off = (ctx->policy.force_aod_off || !ctx->policy.aod_enabled) ? 1U : 0U;
+    bool newly_locked_off = (now_locked_off != 0U) &&
+                            (!saved_locked_valid || saved_locked_off == 0U);
+    bool newly_unlocked = (now_locked_off == 0U) &&
+                          (saved_locked_valid != 0U && saved_locked_off != 0U);
+    ext.prev_locked_off_valid = 1U;
+    ext.prev_locked_off = now_locked_off;
+    if (now_locked_off && (ctx->state == SMART_AOD_STATE_ACTIVE_1HZ || newly_locked_off)) {
+        ext.fp_cleared_force_off = 0U;
+    }
     ext_put_copy(ctx, &ext);
 
-    if (ctx->policy.force_aod_off || !ctx->policy.aod_enabled) {
+    if (now_locked_off) {
         bool was_active = (ctx->state == SMART_AOD_STATE_ACTIVE_1HZ);
         if (was_active) {
             ctx->state = SMART_AOD_STATE_OFF;
         }
-        enforce_hw_blank_locked(ctx, was_active, DIJUN_AOD_CMD_FORCE_OFF);
-    } else if (saved_pocket_latch != ext.pocket_latched &&
-               ctx->state != SMART_AOD_STATE_SCREEN_ON) {
-        notify_composer_ipc_locked(ctx, DIJUN_AOD_CMD_POCKET);
+        /* Always send DIJUN_AOD_CMD_FORCE_OFF(force_off=1) on 0->1 disable transition even when
+         * hw_blank_applied was already set by a prior ALS_PROX sleep event, so composer_vdi exits
+         * hardware DOZE/GRAM cleanly instead of freezing the last frame on screen. */
+        enforce_hw_blank_locked(ctx, was_active || newly_locked_off, DIJUN_AOD_CMD_FORCE_OFF);
+    } else {
+        if (newly_unlocked) {
+            notify_composer_ipc_locked(ctx, DIJUN_AOD_CMD_FORCE_OFF);
+        }
+        if (saved_pocket_latch != ext.pocket_latched &&
+            ctx->state != SMART_AOD_STATE_SCREEN_ON) {
+            notify_composer_ipc_locked(ctx, DIJUN_AOD_CMD_POCKET);
+        }
     }
     (void)write_state_locked(ctx, 0ULL, false);
     pthread_mutex_unlock(&ctx->mu);
@@ -979,6 +1112,13 @@ int smart_aod_force_off(smart_aod_ctx_t *ctx, bool lock_off)
     if (!ctx) return -EINVAL;
     pthread_mutex_lock(&ctx->mu);
     ctx->policy.force_aod_off = lock_off ? 1U : 0U;
+    smart_aod_ext_t ext = ext_get_copy(ctx);
+    ext.prev_locked_off_valid = 1U;
+    ext.prev_locked_off = (ctx->policy.force_aod_off || !ctx->policy.aod_enabled) ? 1U : 0U;
+    if (lock_off) {
+        ext.fp_cleared_force_off = 0U;
+    }
+    ext_put_copy(ctx, &ext);
     if (lock_off) {
         if (ctx->state != SMART_AOD_STATE_SCREEN_ON) {
             ctx->state = SMART_AOD_STATE_OFF;
@@ -1028,8 +1168,11 @@ void smart_aod_update_env(smart_aod_ctx_t *ctx, uint8_t prox_near, float ambient
         ctx->fp_shift_dx = 0;
         ctx->fp_shift_dy = 0;
     } else if (ctx->state == SMART_AOD_STATE_SCREEN_ON) {
+        uint16_t off_cmd = (ctx->policy.force_aod_off || !ctx->policy.aod_enabled)
+                               ? DIJUN_AOD_CMD_FORCE_OFF
+                               : DIJUN_AOD_CMD_ALS_PROX;
         ctx->state = SMART_AOD_STATE_OFF;
-        enforce_hw_blank_locked(ctx, true, DIJUN_AOD_CMD_ALS_PROX);
+        enforce_hw_blank_locked(ctx, true, off_cmd);
     } else if (ctx->state == SMART_AOD_STATE_ACTIVE_1HZ && now_pocket) {
         ctx->pocket_blocks++;
         ctx->state = SMART_AOD_STATE_OFF;
@@ -1235,6 +1378,146 @@ int smart_aod_write_state(smart_aod_ctx_t *ctx, uint64_t now_ms)
     if (!ctx) return -EINVAL;
     pthread_mutex_lock(&ctx->mu);
     int rc = write_state_locked(ctx, now_ms, true);
+    pthread_mutex_unlock(&ctx->mu);
+    return rc;
+}
+
+bool smart_aod_is_fp_pocket_blocked(smart_aod_ctx_t *ctx)
+{
+    if (!ctx) return true;
+    pthread_mutex_lock(&ctx->mu);
+    smart_aod_ext_t ext = ext_get_copy(ctx);
+    bool blocked = (ctx->policy.pocket_guard && ext.pocket_latched != 0U) ||
+                   (ctx->prox_near != 0U && ext.nonui_pocket_mode == 2U);
+    pthread_mutex_unlock(&ctx->mu);
+    return blocked;
+}
+
+bool smart_aod_is_fp_pocket_blocked_live(smart_aod_ctx_t *ctx,
+                                         bool prox_valid, uint8_t live_prox_near,
+                                         bool lux_valid, float live_ambient_lux)
+{
+    if (!ctx) return true;
+    pthread_mutex_lock(&ctx->mu);
+    smart_aod_ext_t ext = ext_get_copy(ctx);
+    bool blocked = false;
+    if (!prox_valid) {
+        blocked = (ctx->policy.pocket_guard && ext.pocket_latched != 0U) ||
+                  (ctx->prox_near != 0U && ext.nonui_pocket_mode == 2U);
+    } else if (live_prox_near != 0U) {
+        float eff_lux = (lux_valid && isfinite(live_ambient_lux) && live_ambient_lux >= 0.0f)
+                            ? live_ambient_lux
+                            : ctx->ambient_lux;
+        float enter_max = (isfinite(ext.pocket_lux_max) && ext.pocket_lux_max >= 0.0f)
+                              ? ext.pocket_lux_max
+                              : SMART_AOD_DEFAULT_POCKET_LUX;
+        float exit_max = enter_max + SMART_AOD_POCKET_LUX_HYST_ADD;
+        if (ext.nonui_pocket_mode == 2U) {
+            blocked = true;
+        } else if (ctx->policy.pocket_guard && isfinite(eff_lux)) {
+            if (eff_lux <= enter_max) {
+                blocked = true;
+            } else if (ext.pocket_latched != 0U && eff_lux <= exit_max) {
+                blocked = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    return blocked;
+}
+
+uint8_t smart_aod_get_nonui_pocket_mode(smart_aod_ctx_t *ctx)
+{
+    if (!ctx) return 1U;
+    pthread_mutex_lock(&ctx->mu);
+    smart_aod_ext_t ext = ext_get_copy(ctx);
+    uint8_t mode = (ext.nonui_pocket_mode == 2U) ? 2U : 1U;
+    pthread_mutex_unlock(&ctx->mu);
+    return mode;
+}
+
+int smart_aod_clear_stale_fp_pocket(smart_aod_ctx_t *ctx,
+                                    bool prox_valid, uint8_t live_prox_near,
+                                    bool lux_valid, float live_ambient_lux)
+{
+    if (!ctx) return -EINVAL;
+    pthread_mutex_lock(&ctx->mu);
+    smart_aod_ext_t ext = ext_get_copy(ctx);
+    if (!ext.pocket_latched) {
+        pthread_mutex_unlock(&ctx->mu);
+        return 0;
+    }
+    if (!prox_valid) {
+        pthread_mutex_unlock(&ctx->mu);
+        return 0;
+    }
+    float enter_max = (isfinite(ext.pocket_lux_max) && ext.pocket_lux_max >= 0.0f)
+                          ? ext.pocket_lux_max
+                          : SMART_AOD_DEFAULT_POCKET_LUX;
+    float exit_max = enter_max + SMART_AOD_POCKET_LUX_HYST_ADD;
+    bool clear_now = (live_prox_near == 0U);
+    if (!clear_now && ext.nonui_pocket_mode != 2U &&
+        lux_valid && isfinite(live_ambient_lux) && live_ambient_lux > exit_max) {
+        clear_now = true;
+    }
+    if (!clear_now) {
+        pthread_mutex_unlock(&ctx->mu);
+        return 0;
+    }
+    ctx->prox_near = live_prox_near ? 1U : 0U;
+    if (lux_valid && isfinite(live_ambient_lux) && live_ambient_lux >= 0.0f) {
+        ctx->ambient_lux = (live_ambient_lux > SMART_AOD_MAX_LUX_CLAMP)
+                               ? SMART_AOD_MAX_LUX_CLAMP
+                               : live_ambient_lux;
+    }
+    ext.pocket_latched = 0U;
+    ext_put_copy(ctx, &ext);
+    /* Explicitly send force_off=0 & prox_near=0 so composer_vdi clears v->aod_pocket_occluded
+     * without aborting early on msg->force_off even when aod_enabled==0. */
+    int rc = notify_composer_ipc_locked_opts(ctx, DIJUN_AOD_CMD_POCKET, 0, 0, 1);
+    pthread_mutex_unlock(&ctx->mu);
+    return rc;
+}
+
+int smart_aod_send_fp_ipc(smart_aod_ctx_t *ctx, bool pressed)
+{
+    if (!ctx) return -EINVAL;
+    pthread_mutex_lock(&ctx->mu);
+    if (pressed && ctx->policy.force_aod_off != 0U) {
+        ctx->forced_off_blocks++;
+        pthread_mutex_unlock(&ctx->mu);
+        return -EPERM;
+    }
+    smart_aod_ext_t ext = ext_get_copy(ctx);
+    int rc = 0;
+    if (pressed) {
+        bool need_unseal_aod = (ctx->policy.aod_enabled == 0U && ctx->policy.force_aod_off == 0U);
+        int pre_rc = 0;
+        if (need_unseal_aod) {
+            /* Temporarily clear composer_vdi v->aod_force_off so blind-unlock FP_PRESS runs;
+             * composer_vdi aod_is_enabled_internal() still reads smart_aod.conf aod_enabled=0. */
+            pre_rc = notify_composer_ipc_locked_opts(ctx, DIJUN_AOD_CMD_FORCE_OFF, 0, -1, 1);
+        }
+        rc = notify_composer_ipc_locked_opts(ctx, (uint16_t)DIJUN_AOD_CMD_FP_PRESS, 0, 0, 1);
+        if (rc > 0 && need_unseal_aod) {
+            ext.fp_cleared_force_off = 1U;
+            ext_put_copy(ctx, &ext);
+        } else if (pre_rc > 0 && rc <= 0 && need_unseal_aod) {
+            /* Roll back unseal if FP_PRESS itself failed to deliver (e.g. transient EAGAIN) */
+            (void)notify_composer_ipc_locked_opts(ctx, DIJUN_AOD_CMD_FORCE_OFF, 1, -1, 1);
+        }
+    } else {
+        rc = notify_composer_ipc_locked_opts(ctx, (uint16_t)DIJUN_AOD_CMD_FP_RELEASE,
+                                             ctx->policy.force_aod_off ? 1 : 0, -1, 1);
+        if (ext.fp_cleared_force_off != 0U) {
+            ext.fp_cleared_force_off = 0U;
+            ext_put_copy(ctx, &ext);
+            if (ctx->policy.aod_enabled == 0U || ctx->policy.force_aod_off != 0U) {
+                /* Re-seal composer_vdi v->aod_force_off=1 after restoring OFF (harmless if ON). */
+                (void)notify_composer_ipc_locked_opts(ctx, DIJUN_AOD_CMD_FORCE_OFF, 1, -1, 1);
+            }
+        }
+    }
     pthread_mutex_unlock(&ctx->mu);
     return rc;
 }

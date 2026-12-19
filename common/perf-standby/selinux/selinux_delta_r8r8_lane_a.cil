@@ -1,0 +1,32 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r8 Lane A SELinux Delta (FIX-R8-R8-LANE-A-PERF-THERMAL-SHUB-20261217)
+;;
+;; Single-source-of-truth CIL delta layered on top of R8-r7 vendor_common.cil
+;; (SHA-256 c121178126327179ae59e4b28fa351b7670d4419558b6f295f9bdf4f3e43079e).
+;;
+;; Root cause (R8-r7 policy.31 avtab_query):
+;;   vendor_common.cil labels /devices/virtual/thermal(/.*)? as sysfs_pg.
+;;   dijun_early_hw_once.sh runs as u:r:chipset_init:s0 (uid=root, caps include
+;;   CHOWN/FOWNER/DAC_OVERRIDE). In R8-r7 policy.31:
+;;     - chipset_init -> sysfs_pg:dir  allowed {getattr search}, DENIED {open read}
+;;     - chipset_init -> sysfs_pg:file allowed {open read write create setattr}, DENIED {getattr}
+;;   POSIX shell `[ -r "${_tz}/type" ]` / `[ -f ... ]` / `[ -w ... ]` issue
+;;   stat()/faccessat() (file:getattr), causing every thermal_zone* and
+;;   cooling_device* iteration to be skipped, leaving shell-thermal (vsens3,
+;;   fixed 35000 mC) pinned at trip_point_0=25000 / trip_point_1=35000 and
+;;   cooling_device0..3 cur_state=2 at room temperature.
+;;
+;;   With these two minimal rules, dijun_early_hw_once.sh can enumerate
+;;   /sys/class/thermal, raise shell-thermal passive trips to 40000/45000 mC
+;;   (never touching trip_point_2 critical=110000 mC), clear cooling_device0..3,
+;;   and chown 0:1000 + chmod 0664 those nodes so dijun_xring_thermd (uid/gid
+;;   system=1000:1000, which already holds full sysfs_pg dir/file access) can
+;;   persistently guard them without granting CAP_DAC_OVERRIDE to thermd.
+;;
+;; Security invariants:
+;;   - Zero CAP_DAC_OVERRIDE added to dijun_xring_thermd.
+;;   - Zero new write/setattr/relabel permissions added (sysfs_pg:dir read-only,
+;;     sysfs_pg:file getattr only; write/setattr already existed on chipset_init).
+;;   - Retail & Developer strict NO-N neverallow/neverallowx delta: +0 / +0.
+(allow chipset_init_40 sysfs_pg (dir (open read)))
+(allow chipset_init_40 sysfs_pg (file (getattr)))

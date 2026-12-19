@@ -1,0 +1,34 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2024-2024. All rights reserved.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# dijun NFC host parameter configuration (target: /vendor/etc/param/nfc_host.para)
+# NOTE: OpenHarmony .para parser does NOT strip inline "//" comments after values.
+# Keep all comments on standalone "#" lines so values parse cleanly.
+
+# common
+persist.sys.nfc.rom.version=""
+# default: false disable
+persist.sys.nfc.cust.firmware.update="false"
+# default: 0 disable
+persist.sys.nfc.firmware.update="0"
+persist.sys.nfc.fwupdate_with_battery_state="0"
+persist.nfc.login_huawei_id="false"
+persist.sys.nfc.create_pipe_fail_flag="0"
+# dijun offline firmware guard
+persist.sys.nfc.first_time_fwupdate="0"
+persist.vendor.nfc.current.value="0"
+persist.vendor.nfc.freq.value="0"
+persist.vendor.nfc.antenna.state="0"
+# for watch
+persist.nfc.hascard.state="false"
+persist.nfc.watch.production.model="false"

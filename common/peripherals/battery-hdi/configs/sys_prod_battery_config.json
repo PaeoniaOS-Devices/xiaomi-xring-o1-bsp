@@ -1,0 +1,117 @@
+{
+    "light": {
+        "low": {
+            "soc": [
+                0,
+                10
+            ],
+            "rgb": [
+                255,
+                0,
+                0
+            ]
+        },
+        "normal": {
+            "soc": [
+                10,
+                90
+            ],
+            "rgb": [
+                255,
+                255,
+                0
+            ]
+        },
+        "high": {
+            "soc": [
+                90,
+                100
+            ],
+            "rgb": [
+                0,
+                255,
+                0
+            ]
+        }
+    },
+    "popup": {
+        "WIRELESS_TX_STATUS=19": [
+            {
+                "name": "wireless_reverse_charge_timeout_close",
+                "action": 0
+            }
+        ]
+    },
+    "notification": [
+        {
+            "name": "wireless_reverse_charge_timeout_close",
+            "icon": "/etc/battery/resourcesExt/battery_icon.png",
+            "title": "wireless_reverse_charge_timeout_close_title",
+            "text": "wireless_reverse_charge_timeout_close_text",
+            "button": [
+                {
+                    "name": "",
+                    "action": ""
+                },
+                {
+                    "name": "",
+                    "action": ""
+                }
+            ]
+        }
+    ],
+    "temperature": {
+        "high": 600,
+        "low": -200
+    },
+    "soc": {
+        "shutdown": 1,
+        "critical": 5,
+        "warning": 10,
+        "low": 15,
+        "normal": 90,
+        "high": 99,
+        "full": 100
+    },
+    "charger": {
+        "current_limit": {
+            "path": "/data/service/el0/battery/current_limit"
+        },
+        "voltage_limit": {
+            "path": "/data/service/el0/battery/voltage_limit"
+        },
+        "type": {
+            "path": "/data/service/el0/battery/charger_type"
+        }
+    },
+    "charge_scene": {
+        "wireless": {
+            "support": {
+                "path": "",
+                "type": "",
+                "expect_value": ""
+            },
+            "get": {
+                "path": ""
+            },
+            "set": {
+                "path": ""
+            }
+        }
+    },
+    "telemetry": {
+        "mode": "read_only",
+        "rated_capacity_uah": 6100000,
+        "fallback_usb_current_ua": 500000,
+        "fallback_usb_voltage_uv": 5000000,
+        "primary_supply": "/sys/class/power_supply/battery",
+        "fallback_supply": "/sys/class/power_supply/bms",
+        "usb_supply": "/sys/class/power_supply/usb",
+        "wireless_supply": "/sys/class/power_supply/wireless"
+    },
+    "uevent": {
+        "SUBSYSTEM=power_supply": {
+            "POWER_SUPPLY_STATUS=Full": "sendcommonevent"
+        }
+    }
+}

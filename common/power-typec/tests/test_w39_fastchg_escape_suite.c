@@ -53,7 +53,14 @@ static int remove_tree_recursive(const char *path)
 
 static int setup_mock_sysroot(char *out_dir, size_t out_sz)
 {
-    char tmpl[] = "/tmp/w39_sysroot_XXXXXX";
+    const char *base = getenv("DIJUN_TEST_TMPDIR");
+    if (!base || !base[0]) base = getenv("TMPDIR");
+    if (!base || !base[0]) base = ".";
+    char tmpl[W39_PATH_MAX];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s/w39_sysroot_XXXXXX", base);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmpl)) {
+        return -1;
+    }
     char *d = mkdtemp(tmpl);
     if (!d) {
         return -1;
@@ -104,6 +111,10 @@ static int setup_mock_sysroot(char *out_dir, size_t out_sz)
     (void)w39_write_rel_fmt(out_dir, "/sys/class/xm_power/charger/smart_charge/smart_chg",
                             "5242896\n");
     (void)w39_write_rel_fmt(out_dir, "/sys/class/xm_power/wireless/wireless_master/fod_status",
+                            "0\n");
+    (void)w39_write_rel_fmt(out_dir, "/sys/class/xm_power/hw_monitor/connector/ntc_alarm",
+                            "0\n");
+    (void)w39_write_rel_fmt(out_dir, "/sys/class/xm_power/hw_monitor/connector/reset_vsafe0V",
                             "0\n");
     (void)w39_write_rel_fmt(out_dir, "/sys/class/drm/card0-DP-1/status", "disconnected\n");
     (void)w39_write_rel_fmt(out_dir, "/sys/class/net/wlan0/operstate", "down\n");
@@ -395,13 +406,21 @@ static int test_s06_wireless_fod_emergency_stop(void)
     CHECK_OK(w39_guard_init(&ctx, &cfg) == W39_OK, "init s06");
     w39_guard_snapshot_t snap;
 
-    /* Stale non-existent kernel fod_status=1 MUST NOT trigger false FOD */
+    /* R4P10 P1-02: CLI revchg MUST respect wireless RX mutual exclusion (wireless/online==1 blocks TX) */
     (void)w39_write_rel_fmt(sr, "/sys/class/xm_power/wireless/wireless_master/fod_status", "1\n");
+    CHECK_OK(w39_guard_step(&ctx, 25000, 59500ULL, &snap) == W39_OK, "revchg blocked while wireless RX online");
+    CHECK_OK(snap.eff_revchg_mode == 0 && (snap.active_fuses & W39_FUSE_REVCHG_INTERLOCK_BLOCKED) != 0 &&
+             snap.fod_detected == 0,
+             "P1-02: CLI revchg blocked when wireless RX online & stale fod_status ignored");
+
+    /* Remove wireless RX pad -> 10W revchg starts cleanly */
+    (void)w39_write_rel_fmt(sr, "/sys/class/power_supply/wireless/online", "0\n");
     CHECK_OK(w39_guard_step(&ctx, 25000, 60000ULL, &snap) == W39_OK, "revchg normal start");
     CHECK_OK(snap.eff_revchg_mode == 1 && snap.eff_wls_rx_sleep == 0 && snap.fod_detected == 0,
-             "10W revchg enabled cleanly & stale fod_status ignored");
+             "10W revchg enabled cleanly when wireless RX offline & stale fod_status ignored");
 
-    /* Inject FOD via escape_hatch test hook */
+    /* Inject FOD via escape_hatch test hook while wireless RX pad appears */
+    (void)w39_write_rel_fmt(sr, "/sys/class/power_supply/wireless/online", "1\n");
     (void)w39_write_rel_fmt(sr, "/data/vendor/dijun/escape_hatch/wls_fod_fault", "1\n");
     CHECK_OK(w39_guard_step(&ctx, 26000, 61000ULL, &snap) == W39_OK, "step FOD fault");
     CHECK_OK((snap.active_fuses & W39_FUSE_WIRELESS_FOD_EMERG_STOP) != 0, "FOD fuse tripped");

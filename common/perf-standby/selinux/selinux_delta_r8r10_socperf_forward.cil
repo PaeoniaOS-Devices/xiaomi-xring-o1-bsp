@@ -1,0 +1,15 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R8-r10 Stage 3A (R10-P1-1): Minimal SELinux delta for SocPerf <inf> semantic forward plugin
+;;
+;; Deployment & existing permissions verified on R8-r9 policy.31:
+;;   - Plugin binary: /sys_prod/lib64/libdijun_socperf_forward.z.so
+;;     (inherits system_lib_file via system_file_contexts; in [systemscence] default musl lib.paths)
+;;   - Both resource_schedule_service (live SA 1906 host process on HMOS 7.0.0.130) and
+;;     socperf_service already have ALLOW for rootfs/sys_prod_file/system_lib_file dir search
+;;     and system_lib_file file { getattr open read map execute }, plus self unix_dgram_socket { create write }.
+;;   - dijun_xring_perf_daemon already has ALLOW for self unix_dgram_socket { create bind read setopt getattr getopt }.
+;;   - Only minimal abstract-UDS datagram sendto permissions from SA 1906 domains to
+;;     dijun_xring_perf_daemon are added below. Zero sysfs/cgroup/devfreq write grants.
+
+(allow resource_schedule_service_40 dijun_xring_perf_daemon (unix_dgram_socket (sendto)))
+(allow socperf_service_40 dijun_xring_perf_daemon (unix_dgram_socket (sendto)))

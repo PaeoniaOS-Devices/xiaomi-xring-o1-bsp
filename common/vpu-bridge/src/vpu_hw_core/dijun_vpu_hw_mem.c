@@ -567,7 +567,12 @@ int dijun_vpu_hw_mem_mark_iova_popped(struct dijun_vpu_hw_session *sess, uint64_
 
 int dijun_vpu_hw_mem_feed_registered_to_dec(struct dijun_vpu_hw_session *sess)
 {
-    if (!sess || !sess->ctx || !sess->hw_dec_inst || !sess->ctx->hw_ops.vcdec_add_buffer) {
+    /* Pre-header hard guard: NEVER invoke VCDecSetOutBufInfo/VCDecAddBuffer before
+     * HDRS_RDY + VCDecSetInfo have initialized dpb->storage in libvpudec.so
+     * (prevents HevcDecAddBuffer+0x114 -> HevcAddParasiticBuf+0x44 SIGSEGV at [NULL+0x7710]). */
+    if (!sess || !sess->ctx || !sess->hw_dec_inst ||
+        !sess->hw_dec_hdrs_ready || !sess->hw_dec_info_set ||
+        !sess->ctx->hw_ops.vcdec_add_buffer) {
         return 0;
     }
     int added = 0;
@@ -888,8 +893,8 @@ int dijun_vpu_hw_reg_out_buf(struct dijun_vpu_hw_session *sess,
      * post_reconfig size validation (eliminates rp8e/rp8f 2x feed -> 0x5f368 -1 poisoning).
      * Commit session pool metadata ONLY AFTER eager admission gates + VCDecAddBuffer succeed! */
     int defer_feed = (sess->pending_res_reconfig != 0 || sess->ext_defer_feed != 0u) ? 1 : 0;
-    if (!defer_feed && sess->hw_dec_info_set && sess->hw_dec_inst &&
-        sess->ctx->hw_ops.vcdec_add_buffer) {
+    if (!defer_feed && sess->hw_dec_hdrs_ready && sess->hw_dec_info_set &&
+        sess->hw_dec_inst && sess->ctx->hw_ops.vcdec_add_buffer) {
         const char *block_rsn = NULL;
         uint32_t blk_bid = 0u, blk_sz = 0u, blk_sb = 0u;
         uint64_t blk_iova = 0u;
@@ -1020,8 +1025,8 @@ int dijun_vpu_hw_return_out_buf(struct dijun_vpu_hw_session *sess,
                 sl->refcnt = 1u;
                 sl->consumed_called = 0;
                 if (sess->pending_res_reconfig == 0 && sess->ext_defer_feed == 0u &&
-                    sess->hw_dec_info_set && sess->hw_dec_inst &&
-                    sess->ctx->hw_ops.vcdec_add_buffer &&
+                    sess->hw_dec_hdrs_ready && sess->hw_dec_info_set &&
+                    sess->hw_dec_inst && sess->ctx->hw_ops.vcdec_add_buffer &&
                     sl->local_fd >= 0 && sl->iova != 0u) {
                     if (sl->in_hw_queue != 0u || iova_in_hw_queue_locked(sess, sl->iova)) {
                         readd_block_rsn = "readd_dup_iova";
@@ -1130,8 +1135,23 @@ int dijun_vpu_hw_unreg_out_pool(struct dijun_vpu_hw_session *sess, uint32_t pool
     pthread_mutex_lock(&sess->op_mu);
 
     if (sess->ext_fallback_active) {
+        if (pool_gen == 0xFFFFFFFFu &&
+            (sess->hw_dec_inst != NULL || sess->hw_dwl_inst != NULL)) {
+            dijun_vpu_hw_logf(sess->ctx,
+                              "unreg_out_pool fallback_full_teardown sid=%u -> release_before_unmap",
+                              sess->session_id);
+            dijun_vpu_hw_dec_release_session(sess->ctx, sess);
+            sess->hdr_sent_to_hw = 0;
+            sess->hw_dec_hdrs_ready = 0;
+            sess->hw_dec_in_flight = 0u;
+            sess->has_eos_peek_pic = 0;
+        }
         int unmapped_fb = 0;
         pthread_mutex_lock(&sess->buf_mu);
+        if (pool_gen == 0xFFFFFFFFu) {
+            flush_fd_mmap_cache_locked(sess);
+            flush_enc_cache_locked(sess);
+        }
         for (uint32_t i = 0u; i < DIJUN_VPU_MAX_EXT_OUT_BUFS; i++) {
             struct dijun_ext_out_slot *sl = &sess->ext_out_pool[i];
             if (sl->state != EXT_BUF_FREE &&
@@ -1184,7 +1204,8 @@ int dijun_vpu_hw_unreg_out_pool(struct dijun_vpu_hw_session *sess, uint32_t pool
     int reset_rc = 0;
     int reinit_rc = 0;
     int did_reinit = 0;
-    if (pool_gen == 0xFFFFFFFFu && sess->hw_dec_inst != NULL) {
+    if (pool_gen == 0xFFFFFFFFu &&
+        (sess->hw_dec_inst != NULL || sess->hw_dwl_inst != NULL)) {
         /* MOD04-R3: Full-pool teardown (e.g. OMX close_vpu_session_cli_locked calling
          * unreg_out_pool(0xFFFFFFFFu) right before destroy_session). OS4 libvpudec.so
          * VCDecGetBufferInfo does NOT release queued buffers when release_buffer == 0,
@@ -1257,6 +1278,11 @@ int dijun_vpu_hw_unreg_out_pool(struct dijun_vpu_hw_session *sess, uint32_t pool
     /* Step 4: Safe MEMUNMAP_IOVA -> close(local_fd) -> FREE under sess->buf_mu */
     int unmapped = 0;
     pthread_mutex_lock(&sess->buf_mu);
+    if (pool_gen == 0xFFFFFFFFu) {
+        /* Release cached input bitstream mmaps and IOVAs immediately on full teardown */
+        flush_fd_mmap_cache_locked(sess);
+        flush_enc_cache_locked(sess);
+    }
     for (uint32_t i = 0u; i < DIJUN_VPU_MAX_EXT_OUT_BUFS; i++) {
         struct dijun_ext_out_slot *sl = &sess->ext_out_pool[i];
         if (sl->state != EXT_BUF_FREE &&

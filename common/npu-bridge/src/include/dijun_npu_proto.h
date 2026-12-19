@@ -18,12 +18,14 @@
 #define DIJUN_NPU_PROTO_H
 
 #include <errno.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __cplusplus
@@ -419,21 +421,74 @@ static inline void dijun_npu_hdr_init(struct dijun_npu_hdr *h, uint8_t msg_type,
     h->status = status;
 }
 
-static inline int dijun_npu_send_msg(int sock_fd, const struct dijun_npu_hdr *hdr,
-                                     const void *payload, const int *fds, uint16_t nfds)
+static inline uint64_t dijun_npu_mono_ms(void)
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline int dijun_npu_poll_wait(int sock_fd, short events, int cancel_fd,
+                                      int has_deadline, uint64_t deadline_ms)
+{
+    for (;;) {
+        int wait_ms = -1;
+        if (has_deadline) {
+            uint64_t now = dijun_npu_mono_ms();
+            if (now >= deadline_ms) return -ETIMEDOUT;
+            uint64_t rem = deadline_ms - now;
+            wait_ms = (rem > 60000ULL) ? 60000 : (int)rem;
+        }
+        struct pollfd pfds[2];
+        nfds_t nf = 0u;
+        pfds[nf].fd = sock_fd;
+        pfds[nf].events = events;
+        pfds[nf].revents = 0;
+        nf++;
+        if (cancel_fd >= 0) {
+            pfds[nf].fd = cancel_fd;
+            pfds[nf].events = POLLIN;
+            pfds[nf].revents = 0;
+            nf++;
+        }
+        int pr = poll(pfds, nf, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (pr == 0) {
+            if (has_deadline && dijun_npu_mono_ms() >= deadline_ms) return -ETIMEDOUT;
+            continue;
+        }
+        if (cancel_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            return -ECANCELED;
+        }
+        if ((pfds[0].revents & (events | POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return 0;
+        }
+    }
+}
+
+static inline int dijun_npu_send_msg_timed(int sock_fd, const struct dijun_npu_hdr *hdr,
+                                           const void *payload, const int *fds, uint16_t nfds,
+                                           uint32_t timeout_ms, int cancel_fd)
 {
     if (sock_fd < 0 || !hdr || nfds > DIJUN_NPU_MAX_FDS ||
-        hdr->payload_len > DIJUN_NPU_MAX_PAYLOAD) {
+        hdr->payload_len > DIJUN_NPU_MAX_PAYLOAD ||
+        hdr->fd_count != nfds ||
+        (nfds > 0u && !fds) ||
+        (hdr->payload_len > 0u && !payload)) {
         return -EINVAL;
     }
     struct iovec iov[2];
-    size_t iov_cnt = 1;
+    size_t iov_cnt = 1u;
     iov[0].iov_base = (void *)(uintptr_t)hdr;
     iov[0].iov_len = sizeof(*hdr);
-    if (hdr->payload_len > 0 && payload) {
+    if (hdr->payload_len > 0u && payload) {
         iov[1].iov_base = (void *)(uintptr_t)payload;
         iov[1].iov_len = hdr->payload_len;
-        iov_cnt = 2;
+        iov_cnt = 2u;
     }
     uint8_t cbuf[CMSG_SPACE(sizeof(int) * DIJUN_NPU_MAX_FDS)];
     memset(cbuf, 0, sizeof(cbuf));
@@ -441,7 +496,7 @@ static inline int dijun_npu_send_msg(int sock_fd, const struct dijun_npu_hdr *hd
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = iov;
     msg.msg_iovlen = iov_cnt;
-    if (nfds > 0 && fds) {
+    if (nfds > 0u && fds) {
         msg.msg_control = cbuf;
         msg.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
         struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
@@ -450,95 +505,188 @@ static inline int dijun_npu_send_msg(int sock_fd, const struct dijun_npu_hdr *hd
         cm->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
         memcpy(CMSG_DATA(cm), fds, sizeof(int) * (size_t)nfds);
     }
+
+    int use_poll = (timeout_ms > 0u || cancel_fd >= 0) ? 1 : 0;
+    int has_deadline = (timeout_ms > 0u) ? 1 : 0;
+    uint64_t deadline_ms = has_deadline ? (dijun_npu_mono_ms() + (uint64_t)timeout_ms) : 0ULL;
+    int sflags = MSG_NOSIGNAL | (use_poll ? MSG_DONTWAIT : 0);
+
     ssize_t n;
-    do {
-        n = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) return -errno;
+    for (;;) {
+        if (use_poll) {
+            int prc = dijun_npu_poll_wait(sock_fd, POLLOUT, cancel_fd, has_deadline, deadline_ms);
+            if (prc != 0) return prc;
+        }
+        n = sendmsg(sock_fd, &msg, sflags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (use_poll && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            return -errno;
+        }
+        break;
+    }
     return ((size_t)n == sizeof(*hdr) + hdr->payload_len) ? 0 : -EIO;
 }
 
-static inline int dijun_npu_recv_msg(int sock_fd, struct dijun_npu_hdr *hdr,
-                                     void *payload, size_t payload_cap,
-                                     int *out_fds, uint16_t *out_nfds)
+static inline int dijun_npu_send_msg(int sock_fd, const struct dijun_npu_hdr *hdr,
+                                     const void *payload, const int *fds, uint16_t nfds)
+{
+    return dijun_npu_send_msg_timed(sock_fd, hdr, payload, fds, nfds, 0u, -1);
+}
+
+static inline int dijun_npu_recv_msg_timed_ex(int sock_fd, struct dijun_npu_hdr *hdr,
+                                              void *payload, size_t payload_cap,
+                                              int *out_fds, uint16_t *out_nfds,
+                                              uint32_t timeout_ms, int cancel_fd,
+                                              int match_req_id, uint32_t expected_req_id)
 {
     if (sock_fd < 0 || !hdr || !out_nfds) return -EINVAL;
-    *out_nfds = 0;
+    *out_nfds = 0u;
 
     uint8_t raw[sizeof(*hdr) + DIJUN_NPU_MAX_PAYLOAD];
     uint8_t cbuf[CMSG_SPACE(sizeof(int) * DIJUN_NPU_MAX_FDS)];
     struct iovec iov = { .iov_base = raw, .iov_len = sizeof(raw) };
     struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cbuf;
-    msg.msg_controllen = sizeof(cbuf);
+
+    int use_poll = (timeout_ms > 0u || cancel_fd >= 0) ? 1 : 0;
+    int has_deadline = (timeout_ms > 0u) ? 1 : 0;
+    uint64_t deadline_ms = has_deadline ? (dijun_npu_mono_ms() + (uint64_t)timeout_ms) : 0ULL;
+    int rflags = MSG_CMSG_CLOEXEC | (use_poll ? MSG_DONTWAIT : 0);
 
     ssize_t n;
-    do {
-        n = recvmsg(sock_fd, &msg, MSG_CMSG_CLOEXEC);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) return -errno;
-    if (n == 0) return -ECONNRESET;
-    if ((size_t)n < sizeof(*hdr)) return -EBADMSG;
+    for (;;) {
+        if (use_poll) {
+            int prc = dijun_npu_poll_wait(sock_fd, POLLIN, cancel_fd, has_deadline, deadline_ms);
+            if (prc != 0) return prc;
+        }
+        memset(&msg, 0, sizeof(msg));
+        memset(cbuf, 0, sizeof(cbuf));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1u;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
 
-    memcpy(hdr, raw, sizeof(*hdr));
+        n = recvmsg(sock_fd, &msg, rflags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (use_poll && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            return -errno;
+        }
+        break;
+    }
+
+    /* P1-13: Always take ownership of ALL received SCM_RIGHTS FDs FIRST before any
+     * length/header/truncation check so malformed or truncated frames never leak FDs. */
     int recv_fds[DIJUN_NPU_MAX_FDS];
-    uint16_t rf_cnt = 0;
+    uint16_t rf_cnt = 0u;
+    int fd_overflow = 0;
+    if (msg.msg_controllen > 0u) {
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-compare"
 #endif
-    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-            size_t bytes = cm->cmsg_len - CMSG_LEN(0);
-            size_t cnt = bytes / sizeof(int);
-            const int *src = (const int *)CMSG_DATA(cm);
-            for (size_t i = 0; i < cnt; i++) {
-                if (rf_cnt < DIJUN_NPU_MAX_FDS) {
-                    recv_fds[rf_cnt++] = src[i];
-                } else if (src[i] >= 0) {
-                    close(src[i]);
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                cm->cmsg_len >= CMSG_LEN(0)) {
+                size_t bytes = (size_t)cm->cmsg_len - (size_t)CMSG_LEN(0);
+                size_t cnt = bytes / sizeof(int);
+                const uint8_t *cdata = (const uint8_t *)CMSG_DATA(cm);
+                for (size_t i = 0u; i < cnt; i++) {
+                    int fd_val = -1;
+                    memcpy(&fd_val, cdata + i * sizeof(int), sizeof(int));
+                    if (rf_cnt < DIJUN_NPU_MAX_FDS) {
+                        recv_fds[rf_cnt++] = fd_val;
+                    } else {
+                        fd_overflow = 1;
+                        if (fd_val >= 0) close(fd_val);
+                    }
                 }
             }
         }
     }
 
     int err = 0;
-    if (hdr->magic != DIJUN_NPU_MAGIC ||
-        (hdr->version != DIJUN_NPU_PROTO_VER && hdr->version != DIJUN_NPU_PROTO_VER_V1) ||
-        hdr->subsys != DIJUN_SUBSYS_NPU) {
-        err = -EPROTO;
-    } else if (hdr->payload_len > payload_cap ||
-               sizeof(*hdr) + (size_t)hdr->payload_len != (size_t)n) {
-        err = -EMSGSIZE;
-    } else if (msg.msg_flags & MSG_CTRUNC) {
+    int stale_drained = 0;
+    if (n == 0) {
+        err = -ECONNRESET;
+    } else if ((msg.msg_flags & MSG_CTRUNC) != 0) {
         err = -ENOBUFS;
+    } else if ((msg.msg_flags & MSG_TRUNC) != 0 || fd_overflow) {
+        err = -EMSGSIZE;
+    } else if ((size_t)n < sizeof(*hdr)) {
+        err = -EBADMSG;
+    } else {
+        memcpy(hdr, raw, sizeof(*hdr));
+        if (hdr->magic != DIJUN_NPU_MAGIC ||
+            (hdr->version != DIJUN_NPU_PROTO_VER && hdr->version != DIJUN_NPU_PROTO_VER_V1) ||
+            hdr->subsys != DIJUN_SUBSYS_NPU) {
+            err = -EPROTO;
+        } else if (hdr->payload_len > DIJUN_NPU_MAX_PAYLOAD ||
+                   sizeof(*hdr) + (size_t)hdr->payload_len != (size_t)n) {
+            err = -EMSGSIZE;
+        } else if (hdr->fd_count != rf_cnt) {
+            err = -EPROTO;
+        } else if (match_req_id && hdr->req_id != expected_req_id) {
+            /* P1-12: Drain stale replies (req_id < expected_req_id) regardless of
+             * whether their payload exceeds current caller's payload_cap (e.g. 0B Ping). */
+            if ((int32_t)(hdr->req_id - expected_req_id) < 0) {
+                stale_drained = 1;
+            } else {
+                err = -EPROTO;
+            }
+        } else if (hdr->payload_len > payload_cap || (hdr->payload_len > 0u && !payload)) {
+            err = -EMSGSIZE;
+        }
+    }
+
+    if (stale_drained) {
+        for (uint16_t i = 0u; i < rf_cnt; i++) {
+            if (recv_fds[i] >= 0) close(recv_fds[i]);
+        }
+        return 1;
     }
 
     if (err != 0) {
-        for (uint16_t i = 0; i < rf_cnt; i++) {
+        for (uint16_t i = 0u; i < rf_cnt; i++) {
             if (recv_fds[i] >= 0) close(recv_fds[i]);
         }
+        memset(hdr, 0, sizeof(*hdr));
         return err;
     }
 
-    if (hdr->payload_len > 0 && payload) {
+    if (hdr->payload_len > 0u && payload) {
         memcpy(payload, raw + sizeof(*hdr), hdr->payload_len);
     }
     if (out_fds) {
-        for (uint16_t i = 0; i < rf_cnt; i++) out_fds[i] = recv_fds[i];
+        for (uint16_t i = 0u; i < rf_cnt; i++) out_fds[i] = recv_fds[i];
         *out_nfds = rf_cnt;
     } else {
-        for (uint16_t i = 0; i < rf_cnt; i++) {
+        for (uint16_t i = 0u; i < rf_cnt; i++) {
             if (recv_fds[i] >= 0) close(recv_fds[i]);
         }
     }
     return 0;
+}
+
+static inline int dijun_npu_recv_msg_timed(int sock_fd, struct dijun_npu_hdr *hdr,
+                                           void *payload, size_t payload_cap,
+                                           int *out_fds, uint16_t *out_nfds,
+                                           uint32_t timeout_ms, int cancel_fd)
+{
+    return dijun_npu_recv_msg_timed_ex(sock_fd, hdr, payload, payload_cap,
+                                       out_fds, out_nfds, timeout_ms, cancel_fd,
+                                       0, 0u);
+}
+
+static inline int dijun_npu_recv_msg(int sock_fd, struct dijun_npu_hdr *hdr,
+                                     void *payload, size_t payload_cap,
+                                     int *out_fds, uint16_t *out_nfds)
+{
+    return dijun_npu_recv_msg_timed(sock_fd, hdr, payload, payload_cap,
+                                    out_fds, out_nfds, 0u, -1);
 }
 
 #ifdef __cplusplus

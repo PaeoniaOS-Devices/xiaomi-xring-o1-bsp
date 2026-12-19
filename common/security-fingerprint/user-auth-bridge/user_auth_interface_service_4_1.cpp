@@ -425,10 +425,22 @@ void HmacSha256(const uint8_t key[32], const uint8_t *domain, size_t domain_len,
 bool EnsureDirectory(const std::string &dir)
 {
     struct stat st {};
-    if (::stat(dir.c_str(), &st) == 0) {
-        return S_ISDIR(st.st_mode);
+    if (::lstat(dir.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            return false;
+        }
+        /* Allow user_auth_host group (gid=1112) read-only traversal for hmac.key while keeping
+         * zero world access and preserving userauth_db.bin at strict 0600. */
+        if ((st.st_mode & 0777) != 0750 && st.st_uid == ::geteuid()) {
+            (void)::chmod(dir.c_str(), 0750);
+        }
+        return true;
     }
-    return (::mkdir(dir.c_str(), 0700) == 0) || (errno == EEXIST);
+    if (::mkdir(dir.c_str(), 0750) == 0) {
+        (void)::chmod(dir.c_str(), 0750);
+        return true;
+    }
+    return (errno == EEXIST);
 }
 
 bool ReadWholeFile(const std::string &path, std::vector<uint8_t> &out)
@@ -1117,19 +1129,36 @@ public:
         }
 
         UserRecord &user = GetOrCreateUserLocked(userId);
+        const std::vector<CredRecord> credsBackup = user.creds;
+        const int32_t prevPinSubType = user.pinSubType;
+        const uint64_t prevNextCredId = nextCredentialId_;
         if (user.secureUid == 0) {
             user.secureUid = RandomNonZero64();
         }
         if (sess.authType == V4_0::AuthType::PIN) {
             user.pinSubType = sess.authSubType;
+            /* Prune any stale previously-abandoned PIN from an earlier interrupted 2PC update. */
+            for (size_t i = user.creds.size(); i > 0; --i) {
+                if (user.creds[i - 1U].authType == V4_0::AuthType::PIN &&
+                    user.creds[i - 1U].isAbandoned != 0) {
+                    user.creds.erase(user.creds.begin() + static_cast<ptrdiff_t>(i - 1U));
+                }
+            }
         }
 
         if (sess.isUpdate && sess.authType == V4_0::AuthType::PIN) {
+            /* R3 Fix 4(b): OHOS AccountMgrService::UpdateCredential follows a 2-phase commit
+             * (account_iam_callback.cpp:586-611):
+             *   1) UpdateEnrollmentResult returns newCredId + oldInfo/oldRootSecret
+             *   2) storage_daemon::UpdateStorageUserAuth(oldSec, newSec)
+             *   3) Commit: DeleteCredential(uid, oldCredId, token) -> must find & erase old PIN (rc=0)
+             *      Rollback: DeleteCredential(uid, newCredId, token) -> restores old PIN
+             * Mark the active old PIN as isAbandoned=1 instead of erasing it immediately. */
             for (size_t i = 0; i < user.creds.size(); ++i) {
                 if (user.creds[i].authType == V4_0::AuthType::PIN && user.creds[i].isAbandoned == 0) {
                     info.oldInfo = ToHdiCredentialInfo(user.creds[i]);
                     info.oldRootSecret.assign(user.creds[i].rootSecret, user.creds[i].rootSecret + 32U);
-                    user.creds.erase(user.creds.begin() + static_cast<ptrdiff_t>(i));
+                    user.creds[i].isAbandoned = 1;
                     break;
                 }
             }
@@ -1154,9 +1183,16 @@ public:
 
         user.creds.push_back(cred);
         if (!SaveDbLocked()) {
-            // Keep service consistent even if disk fails; revert in-memory add on persistence failure
-            user.creds.pop_back();
+            // Keep service consistent even if disk fails; fully revert credentials & pinSubType
+            // and wipe any staged oldRootSecret / oldInfo before returning error.
+            user.creds = credsBackup;
+            user.pinSubType = prevPinSubType;
+            nextCredentialId_ = prevNextCredId;
             PruneEmptyUserLocked(userId);
+            if (!info.oldRootSecret.empty()) {
+                SecureZero(info.oldRootSecret.data(), info.oldRootSecret.size());
+            }
+            info = V4_0::EnrollResultInfo{};
             enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(matchedIdx));
             dijun_ua_diag::Log(kUaDiagRole, "UpdateEnrollmentResult uid=%d err=save_db_fail rc=%d",
                                userId, kResultGeneralError);
@@ -1168,6 +1204,9 @@ public:
             info.rootSecret.assign(cred.rootSecret, cred.rootSecret + 32U);
         }
         info.authToken = MintAuthTokenLocked(user, cred, tokChallenge, 40000U, 0, 0);
+        if (sess.isUpdate && cred.authType == V4_0::AuthType::PIN) {
+            InvalidateUserCacheLocked(userId);
+        }
         ResetFailureStateLocked(userId, cred.authType);
         enrollSessions_.erase(enrollSessions_.begin() + static_cast<ptrdiff_t>(matchedIdx));
         dijun_ua_diag::Log(kUaDiagRole,
@@ -1217,6 +1256,10 @@ public:
         V4_0::UserAuthTokenPlain plain {};
         std::vector<uint8_t> unusedSecret;
         int32_t vrc = VerifyAuthTokenLocked(authToken, kMaxTokenAllowableMs, plain, unusedSecret);
+        if (!unusedSecret.empty()) {
+            SecureZero(unusedSecret.data(), unusedSecret.size());
+            unusedSecret.clear();
+        }
         if (vrc != kResultSuccess) {
             dijun_ua_diag::Log(kUaDiagRole, "DeleteCredential uid=%d err=verify_token rc=%d", userId, vrc);
             return vrc;
@@ -1235,21 +1278,41 @@ public:
         }
         for (size_t i = 0; i < u->creds.size(); ++i) {
             if (u->creds[i].credentialId == credentialId) {
+                const UserRecord userBackup = *u;
                 operateResult.operateType = V4_0::CredentialOperateType::CREDENTIAL_DELETE;
                 operateResult.credentialInfos.push_back(ToHdiCredentialInfo(u->creds[i]));
                 CredRecord removed = u->creds[i];
                 u->creds.erase(u->creds.begin() + static_cast<ptrdiff_t>(i));
+
+                bool restoredOldPin = false;
+                if (removed.authType == V4_0::AuthType::PIN && removed.isAbandoned == 0) {
+                    bool hasActivePin = false;
+                    for (const auto &c : u->creds) {
+                        if (c.authType == V4_0::AuthType::PIN && c.isAbandoned == 0) {
+                            hasActivePin = true;
+                            break;
+                        }
+                    }
+                    if (!hasActivePin) {
+                        /* 2PC rollback: deleting the uncommitted new PIN restores the pending old PIN */
+                        for (size_t j = u->creds.size(); j > 0; --j) {
+                            if (u->creds[j - 1U].authType == V4_0::AuthType::PIN &&
+                                u->creds[j - 1U].isAbandoned != 0) {
+                                u->creds[j - 1U].isAbandoned = 0;
+                                u->pinSubType = u->creds[j - 1U].authSubType;
+                                restoredOldPin = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 bool pruned = PruneEmptyUserLocked(userId);
                 if (!SaveDbLocked()) {
-                    // Best-effort restore
                     if (pruned) {
-                        UserRecord restored {};
-                        restored.userId = userId;
-                        restored.secureUid = RandomNonZero64();
-                        restored.creds.push_back(removed);
-                        users_.push_back(restored);
-                    } else if (FindUserLocked(userId) != nullptr) {
-                        FindUserLocked(userId)->creds.push_back(removed);
+                        users_.push_back(userBackup);
+                    } else if (UserRecord *cur = FindUserLocked(userId); cur != nullptr) {
+                        *cur = userBackup;
                     }
                     operateResult = V4_0::CredentialOperateResult{};
                     dijun_ua_diag::Log(kUaDiagRole, "DeleteCredential uid=%d err=save_db rc=%d",
@@ -1258,8 +1321,10 @@ public:
                 }
                 InvalidateUserCacheLocked(userId);
                 PurgeUserTransientStatesLocked(userId);
-                dijun_ua_diag::Log(kUaDiagRole, "DeleteCredential uid=%d authType=%d pruned=%d rc=0",
-                                   userId, removed.authType, pruned ? 1 : 0);
+                dijun_ua_diag::Log(kUaDiagRole,
+                                   "DeleteCredential uid=%d authType=%d abandoned=%u rollback=%d pruned=%d rc=0",
+                                   userId, removed.authType, static_cast<unsigned>(removed.isAbandoned),
+                                   restoredOldPin ? 1 : 0, pruned ? 1 : 0);
                 return kResultSuccess;
             }
         }
@@ -1276,10 +1341,26 @@ public:
         if (u == nullptr) {
             return kResultSuccess;
         }
+        /* Align with OpenHarmony UserAuthInterfaceService::GetCredential contract:
+         * emit all active (isAbandoned == 0) credentials first, followed by at most
+         * one pending abandoned (isAbandoned != 0) credential at the tail. */
+        bool hasAbandoned = false;
+        V4_0::CredentialInfo abandonedInfo {};
         for (const auto &c : u->creds) {
-            if (authType == V4_0::AuthType::ALL || c.authType == authType) {
+            if (authType != V4_0::AuthType::ALL && c.authType != authType) {
+                continue;
+            }
+            if (c.isAbandoned != 0) {
+                if (!hasAbandoned) {
+                    abandonedInfo = ToHdiCredentialInfo(c);
+                    hasAbandoned = true;
+                }
+            } else {
                 infos.push_back(ToHdiCredentialInfo(c));
             }
+        }
+        if (hasAbandoned) {
+            infos.push_back(abandonedInfo);
         }
         return kResultSuccess;
     }
@@ -2118,11 +2199,19 @@ private:
 
     bool EnsureHmacKeyLocked()
     {
+        (void)EnsureDirectory(dbDir_);
         std::string keyPath = dbDir_ + "/hmac.key";
         std::vector<uint8_t> raw;
         if (ReadWholeFile(keyPath, raw) && raw.size() == 32U) {
             std::memcpy(hmacKey_, raw.data(), 32U);
             SecureZero(raw.data(), raw.size());
+            /* Self-heal legacy 0600 hmac.key -> 0640 (group-1112 RO for Sidecar HUKS verifier;
+             * zero world bits, userauth_db.bin stays 0600, never follows symlinks). */
+            struct stat kst {};
+            if (::lstat(keyPath.c_str(), &kst) == 0 && S_ISREG(kst.st_mode) &&
+                (kst.st_mode & 0777) != 0640 && kst.st_uid == ::geteuid()) {
+                (void)::chmod(keyPath.c_str(), 0640);
+            }
             return true;
         }
         size_t badSz = raw.size();
@@ -2132,7 +2221,7 @@ private:
         uint8_t newKey[32] {};
         FillRandomBytes(newKey, sizeof(newKey));
         std::memcpy(hmacKey_, newKey, sizeof(hmacKey_));
-        bool ok = WriteFileAtomic(dbDir_, "hmac.key", newKey, sizeof(newKey), 0600);
+        bool ok = WriteFileAtomic(dbDir_, "hmac.key", newKey, sizeof(newKey), 0640);
         int savedErrno = ok ? 0 : errno;
         SecureZero(newKey, sizeof(newKey));
         dijun_ua_diag::Log(kUaDiagRole, "EnsureHmacKey action=create prevSize=%zu ok=%d errno=%d",
@@ -2373,7 +2462,8 @@ private:
                 UserRecord backup = users_[i];
                 for (const auto &c : users_[i].creds) {
                     deletedInfos.push_back(ToHdiCredentialInfo(c));
-                    if (pinRootSecret != nullptr && c.authType == V4_0::AuthType::PIN) {
+                    if (pinRootSecret != nullptr && c.authType == V4_0::AuthType::PIN &&
+                        (c.isAbandoned == 0 || pinRootSecret->empty())) {
                         pinRootSecret->assign(c.rootSecret, c.rootSecret + 32U);
                     }
                 }
@@ -2899,7 +2989,7 @@ private:
         const UserRecord *u = FindUserConstLocked(tokenPlain.userId);
         if (u != nullptr) {
             for (const auto &c : u->creds) {
-                if (c.credentialId == tokenPlain.credentialId) {
+                if (c.isAbandoned == 0 && c.credentialId == tokenPlain.credentialId) {
                     if (c.authType == V4_0::AuthType::PIN) {
                         rootSecret.assign(c.rootSecret, c.rootSecret + 32U);
                     }

@@ -137,17 +137,16 @@ int xring_charger_poll_sysfs(const char *sys_root, rec_charger_telemetry_t *out)
         out->charger_online = (out->usb_online || out->wireless_online) ? 1 : 0;
     }
 
-    /* 2. Battery capacity (accepts any valid integer and clamps to [0, 100]) */
+    /* 2. Battery capacity: strictly validate raw [0, 100]; never mark out-of-range values valid */
     snprintf(p, sizeof(p), "%s/class/power_supply/battery/capacity", sroot);
-    if (read_sysfs_i64_strict(p, &v) != 0) {
+    int have_cap = (read_sysfs_i64_strict(p, &v) == 0);
+    if (!have_cap) {
         snprintf(p, sizeof(p), "%s/class/power_supply/bms/capacity", sroot);
-        if (read_sysfs_i64_strict(p, &v) == 0) {
-            out->capacity_valid = 1;
-            out->capacity_pct = (v < 0LL) ? 0 : ((v > 100LL) ? 100 : (int)v);
-        }
-    } else {
+        have_cap = (read_sysfs_i64_strict(p, &v) == 0);
+    }
+    if (have_cap && v >= 0LL && v <= 100LL) {
         out->capacity_valid = 1;
-        out->capacity_pct = (v < 0LL) ? 0 : ((v > 100LL) ? 100 : (int)v);
+        out->capacity_pct = (int)v;
     }
 
     /* 3. Battery status string */
@@ -224,19 +223,20 @@ int xring_charger_poll_sysfs(const char *sys_root, rec_charger_telemetry_t *out)
         out->power_valid = 0;
     }
 
-    /* 5. Battery temperature (0.1 deg C) */
+    /* 5. Battery temperature: Linux power_supply ABI is strictly 0.1 deg C.
+     * Validate raw reading directly against physical bounds [-200, 800] (-20.0C..+80.0C)
+     * with ZERO /100 heuristic that could turn sentinel 9999 into fake 9.9C! */
     snprintf(p, sizeof(p), "%s/class/power_supply/battery/temp", sroot);
     int have_temp = (read_sysfs_i64_strict(p, &v) == 0);
     if (!have_temp) {
         snprintf(p, sizeof(p), "%s/class/power_supply/bms/temp", sroot);
         have_temp = (read_sysfs_i64_strict(p, &v) == 0);
     }
-    if (have_temp) {
-        long long deci = (v > 1000LL || v < -1000LL) ? (v / 100LL) : v;
-        if (deci >= -400LL && deci <= 1000LL) {
-            out->batt_temp_deci_c = (int)deci;
-            out->temp_valid = 1;
-        }
+    if (have_temp &&
+        v >= (long long)REC_CHG_VALID_TEMP_MIN_DECI_C &&
+        v <= (long long)REC_CHG_VALID_TEMP_MAX_DECI_C) {
+        out->batt_temp_deci_c = (int)v;
+        out->temp_valid = 1;
     }
 
     /* 6. Fast-charge protocol hints from XRING `xm_power` / `subpmic-battery` / `power_supply/usb` */
@@ -419,14 +419,18 @@ int xring_charger_prepare_power_transition(const char *misc_path,
                                            xring_drm_ctx_t *drm,
                                            int clear_misc) {
     int cleared = 0;
-    if (clear_misc && misc_path && misc_path[0]) {
-        /* Clear BCB at misc+0x0000 and consume any one-shot DJBC at misc+0x1000,
-         * strictly leaving 0x0800 BCAB untouched! */
-        if (rec_bcb_clear(misc_path) == 0) {
-            cleared = 1;
+    if (clear_misc) {
+        if (!misc_path || !misc_path[0]) {
+            return -1;
         }
-        djbc_block_t tmp_djbc;
-        (void)djbc_consume_oneshot(misc_path, &tmp_djbc);
+        /* Clear BCB at misc+0x0000 and consume any one-shot DJBC at misc+0x1000 with full
+         * fsync + readback verification (strictly leaving 0x0800 BCAB untouched!).
+         * Fail closed BEFORE blanking OLED if misc cannot be cleared! */
+        if (xring_prepare_reboot_misc(XRING_PWR_CMD_REBOOT_SYSTEM, misc_path,
+                                      NULL, NULL, NULL, 0U, NULL, 0U) != 0) {
+            return -1;
+        }
+        cleared = 1;
     }
     if (drm) {
         (void)xring_drm_set_blanked(drm, 1);
@@ -575,7 +579,8 @@ int xring_charger_run_session(const rec_charger_config_t *cfg,
                 }
             }
             if (active_fds > 0) {
-                int prc = poll(pfds, npfds, (int)wait_ms);
+                int poll_to = (ops && ops->sleep_advance_cb) ? 0 : (int)wait_ms;
+                int prc = poll(pfds, npfds, poll_to);
                 now = chg_now_ms(ops);
                 if (prc > 0) {
                     for (nfds_t i = 0U; i < npfds; ++i) {
@@ -629,18 +634,64 @@ int xring_charger_run_session(const rec_charger_config_t *cfg,
         ev |= rec_charger_fsm_tick(&fsm, now);
 
         if (ev & REC_CHG_EV_ACTION_TRIGGERED) {
-            local_res.exit_action = fsm.pending_action;
             if (fsm.pending_action == REC_CHG_ACT_REBOOT_SYSTEM) {
-                if (fsm.screen_state == REC_CHG_SCR_AWAKE) {
-                    charger_render_and_present(&drm, &fsm, ops, now, drm.screen_blanked ? 1 : 0, &local_res);
-                    if (!headless && (!ops || !ops->sleep_advance_cb)) {
-                        chg_sleep_ms(150U);
+                /* Safety first: force a live sysfs re-poll & recheck right before committing OS reboot
+                 * so unplugging, overheating, or battery drop during the 3s hold cannot force-boot! */
+                rec_charger_telemetry_t fresh_tel;
+                (void)xring_charger_poll_sysfs(sys_root, &fresh_tel);
+                local_res.sysfs_polls++;
+                fsm.pending_action = REC_CHG_ACT_NONE;
+                (void)rec_charger_fsm_update_telemetry(&fsm, &fresh_tel, now);
+                if (fsm.pending_action == REC_CHG_ACT_POWER_OFF) {
+                    /* Unplug debounce completed during fresh poll -> fall through to safe poweroff */
+                } else {
+                    rec_chg_boot_block_reason_t blk = rec_charger_fsm_boot_block_reason(&fsm);
+                    if (blk != REC_CHG_BOOT_BLOCK_NONE) {
+                        fsm.last_boot_block_reason = blk;
+                        fsm.screen_awake_since_ms = now;
+                        local_res.exit_action = REC_CHG_ACT_NONE;
+                        if (ops && ops->log_cb) {
+                            ops->log_cb("charger: long-press boot blocked by live safety recheck",
+                                        ops->user_ctx);
+                        }
+                        if (fsm.screen_state == REC_CHG_SCR_AWAKE) {
+                            charger_render_and_present(&drm, &fsm, ops, now,
+                                                       drm.screen_blanked ? 1 : 0, &local_res);
+                        }
+                        continue;
                     }
+                    fsm.last_boot_block_reason = REC_CHG_BOOT_BLOCK_NONE;
+                    fsm.pending_action = REC_CHG_ACT_REBOOT_SYSTEM;
                 }
+            }
+
+            if (fsm.pending_action == REC_CHG_ACT_REBOOT_SYSTEM) {
+                int prep_rc = xring_charger_prepare_power_transition(misc_path, &drm, 1);
+                if (prep_rc != 1) {
+                    /* Fail closed: BCB/DJBC clear failed -> abort reboot and stay safely in charger UI */
+                    fsm.pending_action = REC_CHG_ACT_NONE;
+                    fsm.power_key_down = 0;
+                    fsm.power_started_awake = 0;
+                    fsm.last_boot_block_reason = REC_CHG_BOOT_BLOCK_MISC_CLEAR_FAIL;
+                    fsm.screen_state = REC_CHG_SCR_AWAKE;
+                    fsm.screen_awake_since_ms = now;
+                    local_res.misc_cleared = 0;
+                    local_res.misc_clear_failed = 1;
+                    local_res.exit_action = REC_CHG_ACT_NONE;
+                    if (ops && ops->log_cb) {
+                        ops->log_cb("charger: misc BCB/DJBC clear FAILED -> reboot aborted, staying safe",
+                                    ops->user_ctx);
+                    }
+                    charger_render_and_present(&drm, &fsm, ops, now, drm.screen_blanked ? 1 : 0, &local_res);
+                    continue;
+                }
+                local_res.misc_cleared = 1;
+                local_res.misc_clear_failed = 0;
+                local_res.exit_action = REC_CHG_ACT_REBOOT_SYSTEM;
                 if (ops && ops->log_cb) {
-                    ops->log_cb("charger: long-press >=3s -> clear misc + RB_AUTOBOOT", ops->user_ctx);
+                    ops->log_cb("charger: long-press >=3s -> misc cleared & verified, RB_AUTOBOOT",
+                                ops->user_ctx);
                 }
-                local_res.misc_cleared = xring_charger_prepare_power_transition(misc_path, &drm, 1);
                 if (ops && ops->backlight_trace_cb) {
                     ops->backlight_trace_cb(drm.current_brightness, drm.screen_blanked, ops->user_ctx);
                 }
@@ -653,6 +704,7 @@ int xring_charger_run_session(const rec_charger_config_t *cfg,
                 break;
             }
             if (fsm.pending_action == REC_CHG_ACT_POWER_OFF) {
+                local_res.exit_action = REC_CHG_ACT_POWER_OFF;
                 if (ops && ops->log_cb) {
                     ops->log_cb("charger: unplugged >=3s -> RB_POWER_OFF", ops->user_ctx);
                 }
@@ -701,5 +753,5 @@ int xring_charger_run_session(const rec_charger_config_t *cfg,
     xring_drm_destroy(&drm);
 
     if (out_res) *out_res = local_res;
-    return 0;
+    return (local_res.misc_clear_failed && local_res.exit_action == REC_CHG_ACT_NONE) ? -2 : 0;
 }

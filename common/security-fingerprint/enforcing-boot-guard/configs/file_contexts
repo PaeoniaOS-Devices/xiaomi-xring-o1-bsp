@@ -669,6 +669,11 @@
 /dev/xring_vpu_memmap                                  u:object_r:dev_dijun_vpu:s0
 /dev/memalloc                                          u:object_r:dev_dijun_vpu:s0
 /vendor/bin/dijun_vpu_bridge                           u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_sec_fp_bridge                        u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_suspend_stub                         u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_sensor_calib_runner                  u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_gnss_sidecar_runner                  u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_hw_probe                             u:object_r:dijun_sidecar_exec:s0
 /data/dijun-sidecar/bin/dijun_vpu_bridge               u:object_r:dijun_sidecar_exec:s0
 /data/dijun-sidecar/bin/dijun_sec_fp_bridge            u:object_r:dijun_sidecar_exec:s0
 /vendor/bin/vpu_codec_probe                            u:object_r:dijun_vpu_probe_exec:s0
@@ -738,6 +743,7 @@
 /vendor/bin/dijun-anco-ctl                     u:object_r:dijun_anco_ctl_exec:s0
 /vendor/bin/dijun_anco_ctl                     u:object_r:dijun_anco_ctl_exec:s0
 /vendor/bin/dijun-anco-apk-install             u:object_r:dijun_anco_ctl_exec:s0
+/vendor/bin/dijun_anco_opt1_pkg_ctl            u:object_r:dijun_anco_ctl_exec:s0
 /vendor/bin/dijun_anco_viewport_bridge         u:object_r:dijun_anco_ctl_exec:s0
 /vendor/etc/init/anco_r5_init\.cfg             u:object_r:vendor_etc_file:s0
 /vendor/bin/dijun-linux-ctl                    u:object_r:dijun_debian_ctl_exec:s0
@@ -945,8 +951,12 @@
 /vendor/bin/dijun_fod_touch_bridge                               u:object_r:dijun_fod_bridge_exec:s0
 /vendor/etc/display/ltpo_modes\.conf                             u:object_r:vendor_etc_file:s0
 /vendor/etc/init/init\.dijun\.audio_bt_dac\.cfg                  u:object_r:vendor_etc_file:s0
-/sys_prod/etc/bootanimation/uniohos-bootanim                     u:object_r:bootanimation_exec:s0
-/sys_prod/etc/bootanimation/bootanimation-real\.bak              u:object_r:bootanimation_exec:s0
+/sys_prod/etc/bootanimation/paeonia-bootanim                     u:object_r:bootanimation_exec:s0
+/sys_prod/etc/bootanimation/bootanim_theme\.conf                 u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation/hmos_v1_pure_ring_audio\.wav         u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation/hmos_v2_stardust_audio\.wav          u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation/bootanimation_custom_config\.json    u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation_themes(/.*)?                         u:object_r:sys_prod_file:s0
 # SettingsData el2 RDB seeder binary
 /vendor/bin/dijun_loc_el2_seed                                   u:object_r:vendor_bin_file:s0
 # converged scripts, stock WiFi HAL backup, and NFC param
@@ -1026,3 +1036,91 @@
 /vendor/etc/init/init\.dijun\.ctrl_agent\.cfg                    u:object_r:vendor_etc_file:s0
 /vendor/etc/init/init\.dijun\.rekernel_unfreeze\.cfg             u:object_r:vendor_etc_file:s0
 /data/virt_service/anco_thaw_until_ms\.state                     u:object_r:ohsw_file:s0
+
+# === R3 Day-0 Enforcing=1 Socket/Vendor/Device/Cal Relabel Parity ===
+/dev/unix/socket/dijun                                  u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/\.dijun_rild\.ready              u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/cam\.host\.status                u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ese\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/euicc\.v1                        u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fod_touch\.pid                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fp\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fp_sidecar_bridge\.pid           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gatekeeper\.v1                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gnss\.v1                         u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ir\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ir\.v1\.lock                     u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/keymint\.v1                      u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/km\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/hald8_color_lut_mode\.state            u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/mali_cl\.sock                    u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/mfp_daemon\.pid                  u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/nlp_assist\.v1                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/npu\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/openmipc\.sock                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/pd_jeita\.v1                     u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sec_fp_bridge\.pid               u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sensor\.v1                       u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sidecar_init\.pid                u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/tee_supplicant\.pid              u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/usb_udc_guard\.pid               u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/uwb\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/vpu\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/vpu\.v1\.lock                    u:object_r:dijun_sidecar_socket:s0
+/data/vendor/dijun                                      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit                        u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit/latest\.jsonl          u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/oobe_prefs_sync\.status              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/rtc0_alarm_exempt\.conf              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/charging_policy\.conf                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/unattended_mode                      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/usb_func_mode                        u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/cam_host_summary\.txt                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/usb_udc_guard\.lock                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/early_acm_retracted                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/\.typec_rescue_hold                  u:object_r:dijun_sidecar_data_file:s0
+/dev/conninfra_dev                                      u:object_r:dev_mt6639_wmt:s0
+/dev/block/bootdevice                                   u:object_r:dev_block_file:s0
+/mnt/vendor/persist                                     u:object_r:dijun_sidecar_file:s0
+/mnt/vendor/persist(/.*)?                               u:object_r:dijun_sidecar_file:s0
+/mnt/vendor/nvdata                                      u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvcfg                                       u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_f                                   u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_s                                   u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/firmware                                    u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/sap                                         u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/mdota                                       u:object_r:dijun_modem_fw_file:s0
+
+# === R3.3 Day-0 Enforcing=1 Camera xrisp/v4l2, Ready Barriers & Pidfile Labels ===
+/dev/xrisp-reg                                           u:object_r:dev_xrisp_mgr:s0
+/dev/xrisp-rproc                                         u:object_r:dev_xrisp_mgr:s0
+/dev/xrisp_ramlog                                        u:object_r:dev_xrisp_mgr:s0
+/dev/xrisp.*                                             u:object_r:dev_xrisp_mgr:s0
+/dev/xvp_queue                                           u:object_r:dev_xring_xvp:s0
+/dev/v4l-subdev[0-9]+                                    u:object_r:dev_video_file:s0
+/dev/\.dijun_tee\.ready                                  u:object_r:dijun_sidecar_data_file:s0
+/dev/\.dijun_sidecar\.ready                              u:object_r:dijun_sidecar_data_file:s0
+/dev/\.dijun_rild\.ready                                 u:object_r:dijun_sidecar_data_file:s0
+/dev/\.dijun_nfc\.ready                                  u:object_r:dijun_sidecar_data_file:s0
+/dev/dijun_sidecar_runtime(/.*)?                         u:object_r:dijun_sidecar_data_file:s0
+/dev/unix/socket/dijun/keymint\.pid                      u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gatekeeper\.pid                   u:object_r:dijun_sidecar_socket:s0
+
+# === Beta M4 Q0-A Day-0 Enforcing=1 Labels (M4-P0-4 ak3 LKG & M4-P0-6 LTPO state) ===
+/data/unencrypted/kernel-lkg(/.*)?                       u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/ltpo_phaseb\.state                    u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/dijun_sched_tune\.state               u:object_r:dijun_sidecar_data_file:s0
+
+# === R4P10-r2 Oneshot Dual-Stack Privacy Apply Labels (Zero-Neverallow Dedicated Dir) ===
+/vendor/bin/dijun_privacy_apply                          u:object_r:dijun_privacy_apply_exec:s0
+/vendor/etc/init/init\.dijun\.privacy_apply\.cfg         u:object_r:vendor_etc_file:s0
+/vendor/etc/dijun/privacy_rules_130\.conf                u:object_r:vendor_etc_file:s0
+/data/vendor/dijun_privacy(/.*)?                         u:object_r:dijun_privacy_data_file:s0
+/data/vendor/dijun/audio_backend_ack\.state              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/game_bridge\.state                    u:object_r:dijun_sidecar_data_file:s0
+
+# === Wave H1-B Native Hardware Power-Off Alarm Label ===
+/vendor/bin/dijun_power_off_alarm                        u:object_r:vendor_bin_file:s0
+
+# === Stage 5A R3 Wave H1-A Isolated S4B Broker Socket Label (parity with vendor_file_contexts:1260) ===
+/dev/unix/socket/dijun/anco_s4b_uwb_ese\.v1              u:object_r:dijun_s4b_uwb_ese_sock:s0

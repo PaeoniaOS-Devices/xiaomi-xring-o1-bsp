@@ -507,6 +507,125 @@ inline OfflineKeyStore &GlobalOfflineStore()
     return store;
 }
 
+/*
+ * Prev-2 P1-08: Intrusive atomic-refcounted session state shared as a pure DAG by
+ * ClearKeySessionImpl and ClearKeyDecryptModuleImpl (zero raw session pointer UAF,
+ * zero reference cycle, zero std::shared_ptr/RTTI/exception ABI dependency).
+ */
+struct ClearKeySessionState {
+    std::atomic<uint32_t> refs{1u};
+    std::mutex mu;
+    bool destroyed{false};
+    V1_0::MediaKeyType lastMediaKeyType{V1_0::MEDIA_KEY_TYPE_ONLINE};
+    std::vector<KeyPair128> keys;
+    std::atomic<uint64_t> decryptedBytes{0};
+
+    void IncRef() noexcept
+    {
+        refs.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void DecRef() noexcept
+    {
+        if (refs.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            delete this;
+        }
+    }
+
+    bool LookupKey(const std::vector<uint8_t> &kid, uint8_t outKey[16])
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (destroyed || kid.size() != 16u) {
+            return false;
+        }
+        for (const auto &kp : keys) {
+            if (std::memcmp(kp.kid, kid.data(), 16u) == 0) {
+                std::memcpy(outKey, kp.key, 16u);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void AddDecryptedBytes(uint64_t n) noexcept
+    {
+        decryptedBytes.fetch_add(n, std::memory_order_relaxed);
+    }
+
+    void MarkDestroyedAndWipeKeys()
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        destroyed = true;
+        for (auto &kp : keys) {
+            std::memset(&kp, 0, sizeof(kp));
+        }
+        keys.clear();
+    }
+};
+
+class ClearKeySessionStatePtr {
+public:
+    ClearKeySessionStatePtr() noexcept = default;
+    explicit ClearKeySessionStatePtr(ClearKeySessionState *raw, bool adopt = false) noexcept
+        : ptr_(raw)
+    {
+        if (ptr_ != nullptr && !adopt) {
+            ptr_->IncRef();
+        }
+    }
+    ClearKeySessionStatePtr(const ClearKeySessionStatePtr &o) noexcept : ptr_(o.ptr_)
+    {
+        if (ptr_ != nullptr) {
+            ptr_->IncRef();
+        }
+    }
+    ClearKeySessionStatePtr(ClearKeySessionStatePtr &&o) noexcept : ptr_(o.ptr_)
+    {
+        o.ptr_ = nullptr;
+    }
+    ~ClearKeySessionStatePtr()
+    {
+        Reset();
+    }
+    ClearKeySessionStatePtr &operator=(const ClearKeySessionStatePtr &o) noexcept
+    {
+        if (this != &o) {
+            if (o.ptr_ != nullptr) {
+                o.ptr_->IncRef();
+            }
+            if (ptr_ != nullptr) {
+                ptr_->DecRef();
+            }
+            ptr_ = o.ptr_;
+        }
+        return *this;
+    }
+    ClearKeySessionStatePtr &operator=(ClearKeySessionStatePtr &&o) noexcept
+    {
+        if (this != &o) {
+            if (ptr_ != nullptr) {
+                ptr_->DecRef();
+            }
+            ptr_ = o.ptr_;
+            o.ptr_ = nullptr;
+        }
+        return *this;
+    }
+    void Reset() noexcept
+    {
+        if (ptr_ != nullptr) {
+            ptr_->DecRef();
+            ptr_ = nullptr;
+        }
+    }
+    ClearKeySessionState *Get() const noexcept { return ptr_; }
+    ClearKeySessionState *operator->() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    ClearKeySessionState *ptr_{nullptr};
+};
+
 class ClearKeySessionImpl;
 
 /* ---- IMediaDecryptModule Implementation ---- */
@@ -514,8 +633,8 @@ class ClearKeySessionImpl;
 class __attribute__((visibility("default"))) ClearKeyDecryptModuleImpl final
     : public V1_0::IMediaDecryptModule {
 public:
-    explicit ClearKeyDecryptModuleImpl(ClearKeySessionImpl *session, bool closeFdsOnReturn = true) noexcept
-        : session_(session), closeFdsOnReturn_(closeFdsOnReturn)
+    explicit ClearKeyDecryptModuleImpl(ClearKeySessionStatePtr state, bool closeFdsOnReturn = true) noexcept
+        : state_(static_cast<ClearKeySessionStatePtr &&>(state)), closeFdsOnReturn_(closeFdsOnReturn)
     {
     }
 
@@ -526,20 +645,25 @@ public:
 
     int32_t Release() override
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        released_ = true;
-        session_ = nullptr;
+        ClearKeySessionStatePtr dropped;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            released_ = true;
+            dropped = static_cast<ClearKeySessionStatePtr &&>(state_);
+        }
+        dropped.Reset();
         return DRM_HDF_SUCCESS;
     }
 
     void SetCloseFdsOnReturnForTest(bool closeFds) noexcept
     {
+        std::lock_guard<std::mutex> lock(mu_);
         closeFdsOnReturn_ = closeFds;
     }
 
 private:
     std::mutex mu_;
-    ClearKeySessionImpl *session_{nullptr};
+    ClearKeySessionStatePtr state_;
     bool released_{false};
     bool closeFdsOnReturn_{true};
 };
@@ -550,7 +674,8 @@ class __attribute__((visibility("default"))) ClearKeySessionImpl final
     : public V1_0::IMediaKeySession {
 public:
     explicit ClearKeySessionImpl(V1_0::ContentProtectionLevel level, bool closeDecryptFds = true) noexcept
-        : level_(level == V1_0::CONTENT_PROTECTION_LEVEL_UNKNOWN ?
+        : state_(new (std::nothrow) ClearKeySessionState(), true),
+          level_(level == V1_0::CONTENT_PROTECTION_LEVEL_UNKNOWN ?
                  V1_0::CONTENT_PROTECTION_LEVEL_SW_CRYPTO : level),
           closeDecryptFds_(closeDecryptFds)
     {
@@ -563,31 +688,27 @@ public:
 
     bool LookupKey(const std::vector<uint8_t> &kid, uint8_t outKey[16])
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_ || kid.size() != 16u) {
+        if (!state_) {
             return false;
         }
-        for (const auto &kp : keys_) {
-            if (std::memcmp(kp.kid, kid.data(), 16u) == 0) {
-                std::memcpy(outKey, kp.key, 16u);
-                return true;
-            }
-        }
-        return false;
+        return state_->LookupKey(kid, outKey);
     }
 
     int32_t GenerateMediaKeyRequest(const V1_0::MediaKeyRequestInfo &info,
         V1_0::MediaKeyRequest &outReq) override
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_) {
+        if (!state_) {
+            return DRM_HDF_FAILURE;
+        }
+        std::lock_guard<std::mutex> lock(state_->mu);
+        if (state_->destroyed) {
             return DRM_HDF_FAILURE;
         }
         std::vector<std::string> b64Kids;
         if (!ExtractKidsFromInitData(info.mimeType, info.initData, b64Kids)) {
             return DRM_HDF_ERR_INVALID_PARAM;
         }
-        lastMediaKeyType_ = info.mediaKeyType;
+        state_->lastMediaKeyType = info.mediaKeyType;
         const char *licType = (info.mediaKeyType == V1_0::MEDIA_KEY_TYPE_OFFLINE)
             ? "persistent-license" : "temporary";
         std::string json = "{\"kids\":[";
@@ -603,7 +724,7 @@ public:
         json.append(licType);
         json.append("\"}");
 
-        outReq.requestType = keys_.empty()
+        outReq.requestType = state_->keys.empty()
             ? V1_0::MEDIA_KEY_REQUEST_TYPE_INITIAL
             : V1_0::MEDIA_KEY_REQUEST_TYPE_RENEWAL;
         outReq.data.assign(reinterpret_cast<const uint8_t *>(json.data()),
@@ -615,6 +736,9 @@ public:
     int32_t ProcessMediaKeyResponse(const std::vector<uint8_t> &response,
         std::vector<uint8_t> &mediaKeyId) override
     {
+        if (!state_) {
+            return DRM_HDF_FAILURE;
+        }
         std::vector<KeyPair128> parsed;
         if (!ParseClearKeyJwkResponse(response, parsed)) {
             return DRM_HDF_ERR_INVALID_PARAM;
@@ -623,13 +747,13 @@ public:
         OHOS::sptr<V1_0::IMediaKeySessionCallback> cb;
         std::map<std::vector<uint8_t>, V1_0::MediaKeySessionKeyStatus> statusMap;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (destroyed_) {
+            std::lock_guard<std::mutex> lock(state_->mu);
+            if (state_->destroyed) {
                 return DRM_HDF_FAILURE;
             }
             for (const auto &kp : parsed) {
                 bool updated = false;
-                for (auto &existing : keys_) {
+                for (auto &existing : state_->keys) {
                     if (std::memcmp(existing.kid, kp.kid, 16u) == 0) {
                         std::memcpy(existing.key, kp.key, 16u);
                         updated = true;
@@ -637,20 +761,20 @@ public:
                     }
                 }
                 if (!updated) {
-                    keys_.push_back(kp);
+                    state_->keys.push_back(kp);
                 }
                 std::vector<uint8_t> kidVec(kp.kid, kp.kid + 16u);
                 statusMap[kidVec] = V1_0::MEDIA_KEY_SESSION_KEY_STATUS_USABLE;
             }
 
             mediaKeyId.clear();
-            if (lastMediaKeyType_ == V1_0::MEDIA_KEY_TYPE_OFFLINE) {
+            if (state_->lastMediaKeyType == V1_0::MEDIA_KEY_TYPE_OFFLINE) {
                 auto &store = GlobalOfflineStore();
                 std::lock_guard<std::mutex> slk(store.mu);
                 std::string idStr = "ck-offline-" + std::to_string(store.nextSeq++);
                 mediaKeyId.assign(reinterpret_cast<const uint8_t *>(idStr.data()),
                     reinterpret_cast<const uint8_t *>(idStr.data()) + idStr.size());
-                store.records[mediaKeyId] = keys_;
+                store.records[mediaKeyId] = state_->keys;
             }
             cb = callback_;
         }
@@ -663,12 +787,15 @@ public:
 
     int32_t CheckMediaKeyStatus(std::map<std::string, std::string> &mediaKeyStatus) override
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        if (!state_) {
+            return DRM_HDF_FAILURE;
+        }
+        std::lock_guard<std::mutex> lock(state_->mu);
         mediaKeyStatus.clear();
         mediaKeyStatus["LicenseType"] =
-            (lastMediaKeyType_ == V1_0::MEDIA_KEY_TYPE_OFFLINE) ? "Offline" : "Online";
-        mediaKeyStatus["KeyCount"] = std::to_string(keys_.size());
-        for (const auto &kp : keys_) {
+            (state_->lastMediaKeyType == V1_0::MEDIA_KEY_TYPE_OFFLINE) ? "Offline" : "Online";
+        mediaKeyStatus["KeyCount"] = std::to_string(state_->keys.size());
+        for (const auto &kp : state_->keys) {
             mediaKeyStatus[Base64UrlEncode(kp.kid, 16u)] = "USABLE";
         }
         return DRM_HDF_SUCCESS;
@@ -676,11 +803,14 @@ public:
 
     int32_t ClearMediaKeys() override
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto &kp : keys_) {
+        if (!state_) {
+            return DRM_HDF_FAILURE;
+        }
+        std::lock_guard<std::mutex> lock(state_->mu);
+        for (auto &kp : state_->keys) {
             std::memset(&kp, 0, sizeof(kp));
         }
-        keys_.clear();
+        state_->keys.clear();
         return DRM_HDF_SUCCESS;
     }
 
@@ -720,6 +850,9 @@ public:
 
     int32_t RestoreOfflineMediaKeys(const std::vector<uint8_t> &mediaKeyId) override
     {
+        if (!state_) {
+            return DRM_HDF_FAILURE;
+        }
         std::vector<KeyPair128> saved;
         {
             auto &store = GlobalOfflineStore();
@@ -730,9 +863,12 @@ public:
             }
             saved = it->second;
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        keys_ = saved;
-        lastMediaKeyType_ = V1_0::MEDIA_KEY_TYPE_OFFLINE;
+        std::lock_guard<std::mutex> lock(state_->mu);
+        if (state_->destroyed) {
+            return DRM_HDF_FAILURE;
+        }
+        state_->keys = saved;
+        state_->lastMediaKeyType = V1_0::MEDIA_KEY_TYPE_OFFLINE;
         return DRM_HDF_SUCCESS;
     }
 
@@ -751,20 +887,27 @@ public:
 
     int32_t SetCallback(const OHOS::sptr<V1_0::IMediaKeySessionCallback> &sessionCallback) override
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        if (!state_) {
+            return DRM_HDF_FAILURE;
+        }
+        std::lock_guard<std::mutex> lock(state_->mu);
         callback_ = sessionCallback;
         return DRM_HDF_SUCCESS;
     }
 
     int32_t GetMediaDecryptModule(OHOS::sptr<V1_0::IMediaDecryptModule> &decryptModule) override
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (destroyed_) {
+        if (!state_) {
+            decryptModule = nullptr;
+            return DRM_HDF_FAILURE;
+        }
+        std::lock_guard<std::mutex> lock(state_->mu);
+        if (state_->destroyed) {
             decryptModule = nullptr;
             return DRM_HDF_FAILURE;
         }
         if (decryptModule_ == nullptr) {
-            decryptModule_ = new (std::nothrow) ClearKeyDecryptModuleImpl(this, closeDecryptFds_);
+            decryptModule_ = new (std::nothrow) ClearKeyDecryptModuleImpl(state_, closeDecryptFds_);
             if (decryptModule_ == nullptr) {
                 return DRM_HDF_FAILURE;
             }
@@ -775,17 +918,20 @@ public:
 
     int32_t Destroy() override
     {
+        if (!state_) {
+            return DRM_HDF_SUCCESS;
+        }
         OHOS::sptr<ClearKeyDecryptModuleImpl> dec;
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (destroyed_) {
+            std::lock_guard<std::mutex> lock(state_->mu);
+            if (state_->destroyed) {
                 return DRM_HDF_SUCCESS;
             }
-            destroyed_ = true;
-            for (auto &kp : keys_) {
+            state_->destroyed = true;
+            for (auto &kp : state_->keys) {
                 std::memset(&kp, 0, sizeof(kp));
             }
-            keys_.clear();
+            state_->keys.clear();
             callback_ = nullptr;
             dec = decryptModule_;
             decryptModule_ = nullptr;
@@ -798,24 +944,22 @@ public:
 
     uint64_t GetDecryptedBytes() const noexcept
     {
-        return decryptedBytes_.load(std::memory_order_relaxed);
+        return state_ ? state_->decryptedBytes.load(std::memory_order_relaxed) : 0ULL;
     }
 
     void AddDecryptedBytes(uint64_t n) noexcept
     {
-        decryptedBytes_.fetch_add(n, std::memory_order_relaxed);
+        if (state_) {
+            state_->AddDecryptedBytes(n);
+        }
     }
 
 private:
-    std::mutex mu_;
+    ClearKeySessionStatePtr state_;
     V1_0::ContentProtectionLevel level_;
     bool closeDecryptFds_{true};
-    bool destroyed_{false};
-    V1_0::MediaKeyType lastMediaKeyType_{V1_0::MEDIA_KEY_TYPE_ONLINE};
-    std::vector<KeyPair128> keys_;
     OHOS::sptr<V1_0::IMediaKeySessionCallback> callback_;
     OHOS::sptr<ClearKeyDecryptModuleImpl> decryptModule_;
-    std::atomic<uint64_t> decryptedBytes_{0};
 };
 
 inline void CloseDrmBufferFdsOnce(const V1_0::DrmBuffer &src, const V1_0::DrmBuffer &dst, bool enable) noexcept
@@ -836,15 +980,17 @@ inline int32_t ClearKeyDecryptModuleImpl::DecryptMediaData(bool secure,
     const V1_0::DrmBuffer &srcBuffer,
     const V1_0::DrmBuffer &destBuffer)
 {
-    ClearKeySessionImpl *sess = nullptr;
+    ClearKeySessionStatePtr sess;
     bool closeFds = true;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        sess = released_ ? nullptr : session_;
+        if (!released_) {
+            sess = state_;
+        }
         closeFds = closeFdsOnReturn_;
     }
 
-    if (sess == nullptr) {
+    if (!sess) {
         CloseDrmBufferFdsOnce(srcBuffer, destBuffer, closeFds);
         return DRM_HDF_FAILURE;
     }

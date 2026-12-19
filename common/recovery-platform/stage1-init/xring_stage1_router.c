@@ -248,10 +248,7 @@ static stage1_slot_t resolve_slot_suffix_span(const char *cmdline,
                                               int *out_fallback_warn) {
     if (out_fallback_warn) *out_fallback_warn = 0;
     if (out_suffix) {
-        out_suffix[0] = '_';
-        out_suffix[1] = 'b';
-        out_suffix[2] = '\0';
-        out_suffix[3] = '\0';
+        memset(out_suffix, 0, 4U);
     }
 
     int cmd_a = 0, cmd_b = 0, cmd_inv = 0;
@@ -263,11 +260,10 @@ static stage1_slot_t resolve_slot_suffix_span(const char *cmdline,
     int any_b = (cmd_b || bc_b) ? 1 : 0;
     int any_inv = (cmd_inv || bc_inv) ? 1 : 0;
 
-    /* Explicit split-brain between two valid opposite slots (intra-source or cross-source,
-     * even if an additional malformed slot token is also present) always fails closed. */
-    if (any_a && any_b) {
+    /* Explicit split-brain between opposite valid slots or valid + malformed slot -> CONFLICT */
+    if ((any_a && any_b) || ((any_a || any_b) && any_inv)) {
         if (out_fallback_warn) *out_fallback_warn = 1;
-        return STAGE1_SLOT_UNKNOWN;
+        return STAGE1_SLOT_CONFLICT;
     }
     if (!any_inv && (any_a || any_b)) {
         stage1_slot_t valid = any_a ? STAGE1_SLOT_A : STAGE1_SLOT_B;
@@ -279,24 +275,16 @@ static stage1_slot_t resolve_slot_suffix_span(const char *cmdline,
         }
         return valid;
     }
-    /* Missing or illegal slot_suffix: safe fallback to "_b" with warning */
+    /* Missing or unparseable slot_suffix: fail closed as UNKNOWN (never default to _b) */
     if (out_fallback_warn) *out_fallback_warn = 1;
-    return STAGE1_SLOT_B;
+    return STAGE1_SLOT_UNKNOWN;
 }
 
 stage1_slot_t stage1_detect_active_slot(const char *cmdline, const char *bootconfig) {
-    int cmd_a = 0, cmd_b = 0, cmd_inv = 0;
-    int bc_a = 0, bc_b = 0, bc_inv = 0;
-    parse_slot_in_text_span(cmdline, cmdline ? strlen(cmdline) : 0U, 0, &cmd_a, &cmd_b, &cmd_inv);
-    parse_slot_in_text_span(bootconfig, bootconfig ? strlen(bootconfig) : 0U, 1, &bc_a, &bc_b, &bc_inv);
-    int any_a = (cmd_a || bc_a) ? 1 : 0;
-    int any_b = (cmd_b || bc_b) ? 1 : 0;
-    if (cmd_inv || bc_inv || (any_a && any_b)) {
-        return STAGE1_SLOT_UNKNOWN;
-    }
-    if (any_a) return STAGE1_SLOT_A;
-    if (any_b) return STAGE1_SLOT_B;
-    return STAGE1_SLOT_UNKNOWN;
+    int warn = 0;
+    return resolve_slot_suffix_span(cmdline, cmdline ? strlen(cmdline) : 0U,
+                                    bootconfig, bootconfig ? strlen(bootconfig) : 0U,
+                                    NULL, &warn);
 }
 
 stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline,
@@ -306,6 +294,45 @@ stage1_slot_t stage1_resolve_slot_suffix(const char *cmdline,
     return resolve_slot_suffix_span(cmdline, cmdline ? strlen(cmdline) : 0U,
                                     bootconfig, bootconfig ? strlen(bootconfig) : 0U,
                                     out_suffix, out_fallback_warn);
+}
+
+stage1_slot_t stage1_resolve_slot_from_files(const char *cmdline_path,
+                                             const char *bootconfig_path,
+                                             char out_suffix[4],
+                                             int *out_truncated_warn) {
+    if (out_suffix) memset(out_suffix, 0, 4U);
+    if (out_truncated_warn) *out_truncated_warn = 0;
+
+    const char *cmdp = (cmdline_path && cmdline_path[0]) ? cmdline_path : "/proc/cmdline";
+    const char *bcp  = (bootconfig_path && bootconfig_path[0]) ? bootconfig_path : "/proc/bootconfig";
+
+    char *cmdline = (char *)malloc(STAGE1_CMDLINE_BUF_CAP);
+    char *bootconfig = (char *)malloc(STAGE1_BOOTCONFIG_BUF_CAP);
+    if (!cmdline || !bootconfig) {
+        free(bootconfig);
+        free(cmdline);
+        return STAGE1_SLOT_UNKNOWN;
+    }
+    cmdline[0] = '\0';
+    bootconfig[0] = '\0';
+
+    int cl_trunc = 0;
+    int bc_trunc = 0;
+    (void)stage1_read_proc_text(cmdp, cmdline, STAGE1_CMDLINE_BUF_CAP, NULL, &cl_trunc);
+    (void)stage1_read_proc_text(bcp, bootconfig, STAGE1_BOOTCONFIG_BUF_CAP, NULL, &bc_trunc);
+    if (bc_trunc) {
+        stage1_trim_truncated_bootconfig(bootconfig);
+    }
+    if (out_truncated_warn) *out_truncated_warn = (cl_trunc || bc_trunc) ? 1 : 0;
+
+    const char *eff_cmd = cl_trunc ? "" : cmdline;
+    int warn = 0;
+    stage1_slot_t slot = resolve_slot_suffix_span(eff_cmd, strlen(eff_cmd),
+                                                  bootconfig, strlen(bootconfig),
+                                                  out_suffix, &warn);
+    free(bootconfig);
+    free(cmdline);
+    return slot;
 }
 
 int stage1_format_slot_partition(const char *base_name,
@@ -642,9 +669,12 @@ int stage1_decide_route_full(const char *misc_path,
           (sig.bootconfig_valid && sig.has_recovery_binary))) ? 1 : 0;
     out_plan->signals = sig;
 
-    if (out_plan->active_slot == STAGE1_SLOT_UNKNOWN) {
+    if (out_plan->active_slot != STAGE1_SLOT_A && out_plan->active_slot != STAGE1_SLOT_B) {
         out_plan->route = STAGE1_ROUTE_FAIL_CLOSED_HOLD;
-        snprintf(out_plan->reason, sizeof(out_plan->reason), "slot_conflict_fail_closed");
+        snprintf(out_plan->reason, sizeof(out_plan->reason), "%s",
+                 out_plan->active_slot == STAGE1_SLOT_CONFLICT
+                     ? "slot_conflict_fail_closed"
+                     : "slot_unknown_fail_closed");
         return 0;
     }
     (void)stage1_format_slot_partition("recovery", out_plan->slot_suffix,

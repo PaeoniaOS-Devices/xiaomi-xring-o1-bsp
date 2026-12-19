@@ -253,8 +253,8 @@ class TestRelabelAndAuditNestedErofs(unittest.TestCase):
             se = emap[f"/bin/shared_{idx}"]
             self.assertEqual(se.selinux_ctx, "u:object_r:dijun_sidecar_exec:s0")
 
-    def test_05_versioned_so_retired_label_filetype_fc_binary_xattr_and_release_profile(self) -> None:
-        """Verify versioned *.so.15 (0755), retired probe stripping, file_contexts -d/--, binary xattr, FIFO, and --profile release."""
+    def test_05_versioned_so_retired_label_filetype_fc_binary_xattr_and_unified_profile(self) -> None:
+        """Verify versioned *.so.15 (0755), retired probe stripping, file_contexts -d/--, binary xattr, FIFO, and unified profile."""
         fc_tmp = self.work / "typed_fc.txt"
         fc_tmp.write_text(
             "/vendor/sidecar_npu/special -d u:object_r:vendor_etc_file:s0\n"
@@ -299,9 +299,9 @@ class TestRelabelAndAuditNestedErofs(unittest.TestCase):
 
         rk = ne.relabel_erofs_image(
             src_img, dst_img, typed_rules, self.work,
-            archive_name="npu_runtime.erofs", workers=4, profile="release", verify_r1_r2=True,
+            archive_name="npu_runtime.erofs", workers=4, verify_r1_r2=True,
         )
-        self.assertEqual(rk["profile"], "release")
+        self.assertEqual(rk["profile"], "unified")
         self.assertTrue(rk["r1_eq_r2"])
         self.assertTrue(rk["post_audit"]["audit_pass"])
         self.assertEqual(rk["post_audit"]["retired_label_count"], 0)

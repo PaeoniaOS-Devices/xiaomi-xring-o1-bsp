@@ -934,8 +934,8 @@ static int setup_gadget_common_skeleton(const xring_usb_ctrl_t *usb,
     snprintf(p, sizeof(p), "%s/bDeviceProtocol", g1); (void)write_text_file(p, "0x00\n");
 
     snprintf(p, sizeof(p), "%s/serialnumber", s409); (void)write_text_file(p, XRING_USB_GENERIC_SERIAL "\n");
-    snprintf(p, sizeof(p), "%s/manufacturer", s409); (void)write_text_file(p, "UniOHOS\n");
-    snprintf(p, sizeof(p), "%s/product", s409);      (void)write_text_file(p, "UniOHOS Recovery\n");
+    snprintf(p, sizeof(p), "%s/manufacturer", s409); (void)write_text_file(p, "PaeoniaOS\n");
+    snprintf(p, sizeof(p), "%s/product", s409);      (void)write_text_file(p, "PaeoniaOS Recovery\n");
 
     snprintf(p, sizeof(p), "%s/MaxPower", c_b1);      (void)write_text_file(p, "500\n");
     snprintf(p, sizeof(p), "%s/configuration", cs409); (void)write_text_file(p, cfg_name);
@@ -1202,7 +1202,7 @@ static void acm_rescue_supervisor_loop(const xring_usb_ctrl_t *usb) {
                 break;
             }
             static const char kPrompt[] =
-                "\r\n[UniOHOS Recovery] Enter 6-digit Recovery PIN to unlock USB Shell: ";
+                "\r\n[PaeoniaOS Recovery] Enter 6-digit Recovery PIN to unlock USB Shell: ";
             ssize_t wr = write(tfd, kPrompt, sizeof(kPrompt) - 1U);
             if (wr <= 0) break;
 
@@ -1242,7 +1242,7 @@ static void acm_rescue_supervisor_loop(const xring_usb_ctrl_t *usb) {
 
                 static const char kBanner[] =
                     "\r\n============================================================\r\n"
-                    " UniOHOS Recovery Emergency Root Console\r\n"
+                    " PaeoniaOS Recovery Emergency Root Console\r\n"
                     " Device: Xiaomi 15S Pro (XRING O1) | Zero-GPT-Write Safe Mode\r\n"
                     " Tools : /bin/sh, /bin/toybox, /bin/mkfs.f2fs, /bin/fsck.f2fs, /bin/export-fault-bundle\r\n"
                     "============================================================\r\n";

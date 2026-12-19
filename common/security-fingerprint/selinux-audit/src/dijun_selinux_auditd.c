@@ -66,6 +66,8 @@
 #define AUDITD_KMSG_BUF_SIZE                8192U
 #define AUDITD_MAX_READS_PER_TICK           4096U
 #define AUDITD_MAX_EPIPE_PER_TICK           16U
+#define AUDITD_EARLY_KMSG_MAX_RECORDS       4096U
+#define AUDITD_EARLY_KMSG_MAX_BYTES         (2U * 1024U * 1024U)
 
 /* OHOS 7.0 hilog / hilogd / libhilog_inner.so instruction-level server-side filter contract:
  *   1. OutputRqst (0x17a = 378 B) is sent to hilogd via LogIoctl::RequestOutput (libhilog_inner:0x28484);
@@ -206,7 +208,120 @@ struct auditd_run_opts {
     uint32_t *out_final_fail_streak;
     bool *out_used_bare_fallback;
     bool *out_last_spawn_used_filter;
+    bool force_early_kmsg_snapshot; /* unit-test hook to exercise pre-TSV kmsg snapshot on regular files */
+    uint64_t *out_early_snap_lines;
 };
+
+struct auditd_early_kmsg_snap {
+    char **lines;
+    size_t count;
+    size_t cap;
+    size_t total_bytes;
+};
+
+static void auditd_early_snap_free(struct auditd_early_kmsg_snap *snap)
+{
+    if (!snap) return;
+    for (size_t i = 0; i < snap->count; ++i) {
+        free(snap->lines[i]);
+    }
+    free(snap->lines);
+    memset(snap, 0, sizeof(*snap));
+}
+
+static bool auditd_early_snap_push(struct auditd_early_kmsg_snap *snap, const char *line, size_t len)
+{
+    if (!snap || !line) return false;
+    if (snap->count >= AUDITD_EARLY_KMSG_MAX_RECORDS) return false;
+    if (len + 1U > AUDITD_EARLY_KMSG_MAX_BYTES - snap->total_bytes) return false;
+    if (snap->count == snap->cap) {
+        size_t ncap = (snap->cap == 0U) ? 64U : (snap->cap * 2U);
+        if (ncap > AUDITD_EARLY_KMSG_MAX_RECORDS) ncap = AUDITD_EARLY_KMSG_MAX_RECORDS;
+        char **nl = (char **)realloc(snap->lines, ncap * sizeof(char *));
+        if (!nl) return false;
+        snap->lines = nl;
+        snap->cap = ncap;
+    }
+    char *copy = (char *)malloc(len + 1U);
+    if (!copy) return false;
+    memcpy(copy, line, len);
+    copy[len] = '\0';
+    snap->lines[snap->count++] = copy;
+    snap->total_bytes += len + 1U;
+    return true;
+}
+
+/* Pre-drain /dev/kmsg ring immediately at SEEK_SET 0 BEFORE spending time parsing
+ * multi-MB super_inode_map.tsv so ultra-early audit serials (e.g. serial 1..523 in
+ * 128 KiB CONFIG_LOG_BUF_SHIFT=17 ring) are locked in memory before ring wrap. */
+static void auditd_snapshot_early_kmsg_fd(int kfd,
+                                          bool is_chr,
+                                          bool force_reg_snap,
+                                          struct auditd_early_kmsg_snap *snap)
+{
+    if (kfd < 0 || !snap) return;
+    if (!is_chr && !force_reg_snap) return;
+    char rbuf[AUDITD_KMSG_BUF_SIZE];
+    if (is_chr) {
+        unsigned int epipe_cnt = 0U;
+        while (snap->count < AUDITD_EARLY_KMSG_MAX_RECORDS &&
+               snap->total_bytes < AUDITD_EARLY_KMSG_MAX_BYTES) {
+            ssize_t n = read(kfd, rbuf, sizeof(rbuf) - 1U);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EPIPE) {
+                    (void)lseek(kfd, 0, SEEK_SET);
+                    if (++epipe_cnt >= AUDITD_MAX_EPIPE_PER_TICK) break;
+                    continue;
+                }
+                if (errno == EINVAL) {
+                    (void)lseek(kfd, 0, SEEK_END);
+                }
+                break;
+            }
+            if (n == 0) break;
+            rbuf[n] = '\0';
+            char *nl = strchr(rbuf, '\n');
+            size_t len = nl ? (size_t)(nl - rbuf) : (size_t)n;
+            if (!auditd_early_snap_push(snap, rbuf, len)) break;
+        }
+        return;
+    }
+
+    /* Regular-file unit-test path (force_reg_snap=true) */
+    char acc[AUDITD_KMSG_BUF_SIZE];
+    size_t acc_len = 0U;
+    bool skip_long = false;
+    while (snap->count < AUDITD_EARLY_KMSG_MAX_RECORDS &&
+           snap->total_bytes < AUDITD_EARLY_KMSG_MAX_BYTES) {
+        ssize_t n = read(kfd, rbuf, sizeof(rbuf) - 1U);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; ++i) {
+            char ch = rbuf[i];
+            if (skip_long) {
+                if (ch == '\n') skip_long = false;
+                continue;
+            }
+            if (ch == '\n') {
+                (void)auditd_early_snap_push(snap, acc, acc_len);
+                acc_len = 0U;
+            } else if (acc_len + 1U < sizeof(acc)) {
+                acc[acc_len++] = ch;
+            } else {
+                (void)auditd_early_snap_push(snap, acc, acc_len);
+                acc_len = 0U;
+                skip_long = true;
+            }
+        }
+    }
+    if (acc_len > 0U) {
+        (void)auditd_early_snap_push(snap, acc, acc_len);
+    }
+}
 
 struct audit_dedup_ring {
     pthread_mutex_t mu;
@@ -2984,10 +3099,39 @@ static int auditd_run_ex(const char *sysroot,
     (void)unlink(latest_p);
     (void)symlink(ledger_base, latest_p);
 
+    /* Open and pre-snapshot /dev/kmsg BEFORE parsing super_inode_map.tsv / /sys/block
+     * so ultra-early kernel audit serials are captured before the 128 KiB kmsg ring wraps. */
+    int kfd = open(kmsg_p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (kfd >= 0) {
+        (void)lseek(kfd, 0, SEEK_SET);
+    }
+    struct stat kst;
+    bool have_kst = (kfd >= 0 && fstat(kfd, &kst) == 0);
+    bool kmsg_is_chr = (have_kst && S_ISCHR(kst.st_mode));
+    bool kmsg_is_reg = (have_kst && S_ISREG(kst.st_mode));
+    struct auditd_early_kmsg_snap early_snap;
+    memset(&early_snap, 0, sizeof(early_snap));
+    auditd_snapshot_early_kmsg_fd(kfd, kmsg_is_chr,
+                                  (opts != NULL && opts->force_early_kmsg_snapshot && kmsg_is_reg),
+                                  &early_snap);
+
     struct auditd_state st;
     auditd_state_init(&st);
     (void)auditd_load_inode_map(&st, map_p);
     auditd_scan_dm_names(&st, sysroot);
+
+    if (early_snap.count > 0U) {
+        uint64_t snap_ms = auditd_monotonic_ms();
+        for (size_t i = 0; i < early_snap.count; ++i) {
+            auditd_process_kmsg_line_at(&st, early_snap.lines[i], ledger_fp, snap_ms);
+        }
+        if (opts && opts->out_early_snap_lines) {
+            *opts->out_early_snap_lines = (uint64_t)early_snap.count;
+        }
+        auditd_early_snap_free(&early_snap);
+    } else if (opts && opts->out_early_snap_lines) {
+        *opts->out_early_snap_lines = 0ULL;
+    }
 
     struct audit_hilog_backoff hilog_bo;
     hilog_backoff_init(&hilog_bo);
@@ -3030,15 +3174,6 @@ static int auditd_run_ex(const char *sysroot,
     sigaddset(&stop_mask, SIGINT);
     bool masked_stop = (!once_mode && sigprocmask(SIG_BLOCK, &stop_mask, &orig_mask) == 0);
 
-    int kfd = open(kmsg_p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (kfd >= 0) {
-        (void)lseek(kfd, 0, SEEK_SET);
-    }
-
-    struct stat kst;
-    bool have_kst = (kfd >= 0 && fstat(kfd, &kst) == 0);
-    bool kmsg_is_chr = (have_kst && S_ISCHR(kst.st_mode));
-    bool kmsg_is_reg = (have_kst && S_ISREG(kst.st_mode));
     char line_acc[AUDITD_KMSG_BUF_SIZE];
     char rbuf[AUDITD_KMSG_BUF_SIZE];
     size_t acc_len = 0;

@@ -35,14 +35,48 @@ static int mock_stock_hisilicon_only_triple(uint8_t *out_flag) {
     return 0;
 }
 
+static uint32_t mock_stock_broken_feat_set(const char *ifname) {
+    (void)ifname;
+    return 0xDEAD0004U; /* Must be intercepted by shim slot 4 */
+}
+
+static int mock_stock_crashing_get_chip_caps(const char *ifname) {
+    (void)ifname;
+    /* Simulates stock HisiSendCmdIoctl("CMD_WIFI_CATEGORY") returning garbage/crash under AT_SECURE=1 */
+    return -999;
+}
+
+static int mock_stock_broken_get_pm(const char *ifname, int *mode) {
+    (void)ifname;
+    if (mode) *mode = -1;
+    return -3;
+}
+
+static int mock_stock_broken_set_pm(const char *ifname, int mode) {
+    (void)ifname;
+    (void)mode;
+    return -3;
+}
+
+static int mock_stock_broken_enable_pm(const char *ifname, int enable) {
+    (void)ifname;
+    (void)enable;
+    return -3;
+}
+
 __attribute__((visibility("default")))
 int InitWifiVendorHalFuncTable(void *fn_table) {
     if (!fn_table) return -4;
     void **slots = (void **)fn_table;
     slots[0] = (void *)&mock_stock_wifi_init;
     slots[1] = (void *)&mock_stock_wait_drv;
+    slots[4] = (void *)&mock_stock_broken_feat_set;
     slots[9] = (void *)&mock_stock_create_viface;
+    slots[12] = (void *)&mock_stock_crashing_get_chip_caps;
     slots[15] = (void *)&mock_stock_broken_set_cc;
+    slots[16] = (void *)&mock_stock_broken_get_pm;
+    slots[17] = (void *)&mock_stock_broken_set_pm;
     slots[18] = (void *)&mock_stock_hisilicon_only_triple;
+    slots[23] = (void *)&mock_stock_broken_enable_pm;
     return 0;
 }

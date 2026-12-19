@@ -14,11 +14,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -26,6 +29,9 @@
 #include <unistd.h>
 
 #include "dijun_sys.h"
+#include "dijun_color_state.h"
+#include "../../../include/dijun_r4p10_contracts.h"
+#include "../aod_bridge/dijun_native_aod_frame.h"
 #include "uapi/dijun_drm_uapi.h"
 
 #define DIJUN_MAX_OBJECTS 8
@@ -39,6 +45,18 @@ static void vdi_log(const char *format, ...)
 	(void)vsnprintf(message, sizeof(message), format, args);
 	va_end(args);
 	dijun_sys_log(message);
+}
+
+static void vdi_hilog_mirror(int slot, int level, uint32_t min_interval_ms,
+	const char *format, ...)
+{
+	char message[384];
+	va_list args;
+
+	va_start(args, format);
+	(void)vsnprintf(message, sizeof(message), format, args);
+	va_end(args);
+	dijun_sys_hilog_mirror(slot, level, min_interval_ms, message);
 }
 
 static int fail(struct dijun_vdi *v, int stage, int err)
@@ -57,25 +75,126 @@ static int fail(struct dijun_vdi *v, int stage, int err)
 #endif
 
 #define DIJUN_BOOT_ID_PATH "/proc/sys/kernel/random/boot_id"
+#define DIJUN_VDI_CONF_BUF_BYTES 4096u
+
+/* Full-file bounded read: fails closed (-1) on I/O error or overflow (>= cap). */
+static long dijun_read_conf_full(int fd, char *buf, size_t cap, const char *tag, int *out_truncated)
+{
+	size_t total = 0u;
+	int eintr_left = 8;
+
+	if (out_truncated != NULL)
+		*out_truncated = 0;
+	if (fd < 0 || buf == NULL || cap < 2u) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	while (total < cap - 1u) {
+		long n = dijun_sys_read(fd, buf + total, cap - 1u - total);
+		if (n < 0) {
+			int saved_err = errno;
+
+			if (saved_err == EINTR && eintr_left > 0) {
+				eintr_left--;
+				continue;
+			}
+			buf[0] = '\0';
+			errno = saved_err;
+			return -1;
+		}
+		if (n == 0)
+			break;
+		if ((size_t)n > (cap - 1u - total))
+			n = (long)(cap - 1u - total);
+		total += (size_t)n;
+	}
+	buf[total] = '\0';
+	if (total >= cap - 1u) {
+		char extra = '\0';
+		long more = -1;
+		int more_eintr = 4;
+		int saved_err = 0;
+
+		while (more_eintr > 0) {
+			more = dijun_sys_read(fd, &extra, 1u);
+			if (more < 0) {
+				saved_err = errno;
+				if (saved_err == EINTR) {
+					more_eintr--;
+					continue;
+				}
+			}
+			break;
+		}
+		if (more < 0) {
+			buf[0] = '\0';
+			errno = saved_err ? saved_err : EIO;
+			return -1; /* EOF unproven, never parse a partial number. */
+		}
+		if (more > 0) {
+			if (out_truncated != NULL)
+				*out_truncated = 1;
+			vdi_log("conf-truncated tag=%s cap=%zu",
+				tag != NULL ? tag : "unknown", cap - 1u);
+			buf[0] = '\0';
+			errno = EMSGSIZE;
+			return -1;
+		}
+	}
+	return (long)total;
+}
+
+/* Fixed-prefix read for inherently bounded tokens like /proc/.../boot_id. */
+static long dijun_read_conf_prefix(int fd, char *buf, size_t cap)
+{
+	size_t total = 0u;
+	int eintr_left = 8;
+
+	if (fd < 0 || buf == NULL || cap < 2u) {
+		errno = EINVAL;
+		return -1;
+	}
+	while (total < cap - 1u) {
+		long n = dijun_sys_read(fd, buf + total, cap - 1u - total);
+		if (n < 0) {
+			int saved_err = errno;
+
+			if (saved_err == EINTR && eintr_left > 0) {
+				eintr_left--;
+				continue;
+			}
+			buf[0] = '\0';
+			errno = saved_err;
+			return -1;
+		}
+		if (n == 0)
+			break;
+		if ((size_t)n > (cap - 1u - total))
+			n = (long)(cap - 1u - total);
+		total += (size_t)n;
+	}
+	buf[total] = '\0';
+	return (long)total;
+}
 
 static void read_boot_id(char *out, size_t size)
 {
 	int fd;
 	long n;
 
-	if (out == NULL || size == 0)
+	if (out == NULL || size < 2u)
 		return;
 	out[0] = '\0';
 	fd = dijun_sys_open_ro(DIJUN_BOOT_ID_PATH);
 	if (fd < 0)
 		return;
-	n = dijun_sys_read(fd, out, size - 1);
+	n = dijun_read_conf_prefix(fd, out, size);
 	(void)dijun_sys_close(fd);
 	if (n <= 0) {
 		out[0] = '\0';
 		return;
 	}
-	out[n] = '\0';
 	while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
 		out[--n] = '\0';
 }
@@ -444,7 +563,7 @@ static int parse_max_hw_planes_buf(const char *buf, long len, int *out_val)
 
 int dijun_vdi_read_max_hw_planes(int override_val)
 {
-	char buf[256];
+	char buf[DIJUN_VDI_CONF_BUF_BYTES];
 	int fd;
 	long n;
 	int val = DIJUN_VDI_MAX_PLANES;
@@ -459,11 +578,10 @@ int dijun_vdi_read_max_hw_planes(int override_val)
 		fd = dijun_sys_open_ro(DIJUN_OVERLAY_CONF_FALLBACK_PATH);
 	if (fd < 0)
 		return DIJUN_VDI_MAX_PLANES;
-	n = dijun_sys_read(fd, buf, sizeof(buf) - 1);
+	n = dijun_read_conf_full(fd, buf, sizeof(buf), "dpu_overlay.conf", NULL);
 	(void)dijun_sys_close(fd);
 	if (n <= 0)
 		return DIJUN_VDI_MAX_PLANES;
-	buf[n] = '\0';
 	if (parse_max_hw_planes_buf(buf, n, &val) == 0)
 		return val;
 	return DIJUN_VDI_MAX_PLANES;
@@ -518,7 +636,7 @@ static int allow_local_tmp_fallback(void)
 
 static int read_overlay_bool_flag(const char *key, int default_val)
 {
-	char buf[256];
+	char buf[DIJUN_VDI_CONF_BUF_BYTES];
 	int fd;
 	long n;
 	int val = default_val;
@@ -528,44 +646,87 @@ static int read_overlay_bool_flag(const char *key, int default_val)
 		fd = dijun_sys_open_ro(DIJUN_OVERLAY_CONF_FALLBACK_PATH);
 	if (fd < 0)
 		return default_val;
-	n = dijun_sys_read(fd, buf, sizeof(buf) - 1);
+	n = dijun_read_conf_full(fd, buf, sizeof(buf), "dpu_overlay.conf", NULL);
 	(void)dijun_sys_close(fd);
 	if (n <= 0)
 		return default_val;
-	buf[n] = '\0';
 	if (parse_overlay_bool_buf(buf, n, key, &val) == 0)
 		return val;
 	return default_val;
 }
 
 /*
- * 读取 /data/vendor/dijun/dp_extended.conf (或 fallback):
- *   返回值: 1 = 扩展桌面模式（默认兼容现役双屏独立队列）, 0 = 镜像模式（主屏自动克隆至 DP-1）
- *   支持键: extended=1|0 或 mode=extended|mirror
+ * Alpha R4-B1 (R4-07): 4-tier DP-1 mirror/hotplug mode parsing & 2s throttled diag snapshot.
+ * Default is DIJUN_DP_MIRROR_RS_HOTPLUG (0, W44-P1 1:1 zero-scale via RenderService).
  */
-int dijun_vdi_read_dp_extended_mode(int override_val)
+int dijun_vdi_parse_dp_mirror_mode(const char *val, int *out_mode)
 {
-	char buf[256];
-	int fd;
-	long n;
-	const char *p;
-	const char *end;
-	int extended = 1;
+	char tok[32];
+	size_t i = 0u;
+	size_t j = 0u;
 
-	if (override_val >= 0)
-		return override_val ? 1 : 0;
-	fd = dijun_sys_open_ro(DIJUN_DP_EXTENDED_CONF_PATH);
-	if (fd < 0 && allow_local_tmp_fallback())
-		fd = dijun_sys_open_ro(DIJUN_DP_EXTENDED_CONF_FALLBACK_PATH);
-	if (fd < 0)
-		return 1;
-	n = dijun_sys_read(fd, buf, sizeof(buf) - 1);
-	(void)dijun_sys_close(fd);
-	if (n <= 0)
-		return 1;
-	buf[n] = '\0';
-	p = buf;
-	end = buf + n;
+	if (val == NULL || out_mode == NULL)
+		return -EINVAL;
+	while (val[i] == ' ' || val[i] == '\t')
+		i++;
+	while (val[i] != '\0' && val[i] != '\n' && val[i] != '\r' &&
+	       val[i] != ' ' && val[i] != '\t' && val[i] != '#' &&
+	       j + 1u < sizeof(tok)) {
+		char c = val[i++];
+
+		if (c >= 'A' && c <= 'Z')
+			c = (char)(c - 'A' + 'a');
+		tok[j++] = c;
+	}
+	tok[j] = '\0';
+	if (j == 0u)
+		return -EINVAL;
+	if (strcmp(tok, "rs_hotplug") == 0 || strcmp(tok, "0") == 0 ||
+	    strcmp(tok, "extended") == 0) {
+		*out_mode = DIJUN_DP_MIRROR_RS_HOTPLUG;
+		return 0;
+	}
+	if (strcmp(tok, "vdi_noscale_1to1") == 0 || strcmp(tok, "1") == 0 ||
+	    strcmp(tok, "noscale") == 0 || strcmp(tok, "1to1") == 0) {
+		*out_mode = DIJUN_DP_MIRROR_VDI_NOSCALE_1TO1;
+		return 0;
+	}
+	if (strcmp(tok, "vdi_scaler_linear") == 0 || strcmp(tok, "2") == 0 ||
+	    strcmp(tok, "linear") == 0) {
+		*out_mode = DIJUN_DP_MIRROR_VDI_SCALER_LINEAR;
+		return 0;
+	}
+	if (strcmp(tok, "vdi_scaler_afbc") == 0 || strcmp(tok, "3") == 0 ||
+	    strcmp(tok, "afbc") == 0 || strcmp(tok, "mirror") == 0) {
+		*out_mode = DIJUN_DP_MIRROR_VDI_SCALER_AFBC;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+const char *dijun_vdi_dp_mirror_mode_name(int mode)
+{
+	switch (mode) {
+	case DIJUN_DP_MIRROR_RS_HOTPLUG:
+		return "rs_hotplug";
+	case DIJUN_DP_MIRROR_VDI_NOSCALE_1TO1:
+		return "vdi_noscale_1to1";
+	case DIJUN_DP_MIRROR_VDI_SCALER_LINEAR:
+		return "vdi_scaler_linear";
+	case DIJUN_DP_MIRROR_VDI_SCALER_AFBC:
+		return "vdi_scaler_afbc";
+	default:
+		return "unknown";
+	}
+}
+
+static int parse_dp_conf_buf(const char *buf, long n, int *out_explicit_mode, int *out_legacy_ext)
+{
+	const char *p = buf;
+	const char *end = buf + n;
+	int explicit_mode = -1;
+	int legacy_ext = -1;
+
 	while (p < end) {
 		const char *line_end = p;
 
@@ -575,20 +736,142 @@ int dijun_vdi_read_dp_extended_mode(int override_val)
 			p++;
 		if (p < line_end && *p != '#') {
 			size_t ll = (size_t)(line_end - p);
+			int parsed = -1;
 
-			if (ll >= 10u && strncmp(p, "extended=", 9) == 0) {
-				extended = (p[9] == '0') ? 0 : 1;
+			if (ll > 15u && strncmp(p, "dp_mirror_mode=", 15) == 0) {
+				if (dijun_vdi_parse_dp_mirror_mode(p + 15, &parsed) == 0)
+					explicit_mode = parsed;
+			} else if (ll >= 10u && strncmp(p, "extended=", 9) == 0) {
+				legacy_ext = (p[9] == '0') ? 0 : 1;
 			} else if (ll >= 11u && strncmp(p, "mode=mirror", 11) == 0) {
-				extended = 0;
+				legacy_ext = 0;
 			} else if (ll >= 13u && strncmp(p, "mode=extended", 13) == 0) {
-				extended = 1;
+				legacy_ext = 1;
+			} else if (ll > 5u && strncmp(p, "mode=", 5) == 0) {
+				if (dijun_vdi_parse_dp_mirror_mode(p + 5, &parsed) == 0)
+					explicit_mode = parsed;
+			} else if (dijun_vdi_parse_dp_mirror_mode(p, &parsed) == 0) {
+				explicit_mode = parsed;
 			}
 		}
 		p = line_end;
 		while (p < end && (*p == '\n' || *p == '\r'))
 			p++;
 	}
-	return extended;
+	if (out_explicit_mode != NULL)
+		*out_explicit_mode = explicit_mode;
+	if (out_legacy_ext != NULL)
+		*out_legacy_ext = legacy_ext;
+	return (explicit_mode >= 0 || legacy_ext >= 0) ? 0 : -ENOENT;
+}
+
+int dijun_vdi_read_dp_mirror_mode(int mode_override, int legacy_ext_override)
+{
+	char val[64];
+	char buf[DIJUN_VDI_CONF_BUF_BYTES];
+	int parsed = -1;
+	int explicit_mode = -1;
+	int legacy_ext = -1;
+	int fd;
+	long n;
+
+	if (mode_override >= DIJUN_DP_MIRROR_RS_HOTPLUG &&
+	    mode_override <= DIJUN_DP_MIRROR_VDI_SCALER_AFBC)
+		return mode_override;
+
+	val[0] = '\0';
+	if (dijun_sys_get_param(DIJUN_DP_MIRROR_MODE_PARAM, "", val,
+		(uint32_t)sizeof(val)) >= 0 &&
+	    val[0] != '\0' &&
+	    dijun_vdi_parse_dp_mirror_mode(val, &parsed) == 0)
+		return parsed;
+
+	fd = dijun_sys_open_ro(DIJUN_DP_MIRROR_MODE_CONF_PATH);
+	if (fd >= 0) {
+		n = dijun_read_conf_full(fd, buf, sizeof(buf), "dp_mirror_mode.conf", NULL);
+		(void)dijun_sys_close(fd);
+		if (n > 0) {
+			if (parse_dp_conf_buf(buf, n, &explicit_mode, &legacy_ext) == 0) {
+				if (explicit_mode >= 0)
+					return explicit_mode;
+				if (legacy_ext >= 0)
+					return legacy_ext ? DIJUN_DP_MIRROR_RS_HOTPLUG :
+						DIJUN_DP_MIRROR_VDI_SCALER_AFBC;
+			}
+		}
+	}
+
+	if (legacy_ext_override >= 0)
+		return legacy_ext_override ? DIJUN_DP_MIRROR_RS_HOTPLUG :
+			DIJUN_DP_MIRROR_VDI_SCALER_AFBC;
+
+	fd = dijun_sys_open_ro(DIJUN_DP_EXTENDED_CONF_PATH);
+	if (fd < 0 && allow_local_tmp_fallback())
+		fd = dijun_sys_open_ro(DIJUN_DP_EXTENDED_CONF_FALLBACK_PATH);
+	if (fd < 0)
+		return DIJUN_DP_MIRROR_RS_HOTPLUG;
+	n = dijun_read_conf_full(fd, buf, sizeof(buf), "dp_extended.conf", NULL);
+	(void)dijun_sys_close(fd);
+	if (n <= 0)
+		return DIJUN_DP_MIRROR_RS_HOTPLUG;
+	if (parse_dp_conf_buf(buf, n, &explicit_mode, &legacy_ext) == 0) {
+		if (explicit_mode >= 0)
+			return explicit_mode;
+		if (legacy_ext == 0)
+			return DIJUN_DP_MIRROR_VDI_SCALER_AFBC;
+	}
+	return DIJUN_DP_MIRROR_RS_HOTPLUG;
+}
+
+/*
+ * 读取 DP 模式（兼容旧调用方）：
+ *   1 = RS 原生热插拔 / W44-P1 1:1 零缩放默认路径 (DIJUN_DP_MIRROR_RS_HOTPLUG)
+ *   0 = VDI 内部镜像路径 (vdi_noscale_1to1 / vdi_scaler_linear / vdi_scaler_afbc)
+ */
+int dijun_vdi_read_dp_extended_mode(int override_val)
+{
+	return dijun_vdi_read_dp_mirror_mode(-1, override_val) == DIJUN_DP_MIRROR_RS_HOTPLUG ?
+		1 : 0;
+}
+
+void dijun_vdi_dp_log_diag_snapshot(struct dijun_vdi *dp, int mode, int32_t rch_id,
+	int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
+	int32_t dst_x, int32_t dst_y, int32_t dst_w, int32_t dst_h,
+	uint64_t modifier, int scaler_en, int commit_rc,
+	uint32_t ok_count, uint32_t err_count, int force)
+{
+	int raw_now;
+	uint64_t now_ms;
+	uint32_t hz = 0u;
+	uint32_t plane_id;
+
+	if (dp == NULL)
+		return;
+	raw_now = dijun_sys_now_ms();
+	now_ms = raw_now >= 0 ? ((uint64_t)(uint32_t)raw_now + 1ull) : 1ull;
+	if (!force && dp->dp_diag_last_log_ms != 0ull &&
+	    dp->dp_diag_last_mode == mode &&
+	    now_ms >= dp->dp_diag_last_log_ms &&
+	    (now_ms - dp->dp_diag_last_log_ms) < (uint64_t)DIJUN_DP_DIAG_THROTTLE_MS)
+		return;
+
+	dp->dp_diag_last_log_ms = now_ms;
+	dp->dp_diag_last_mode = mode;
+	dp->dp_diag_snapshot_count++;
+	if (dp->hw_mode < dp->mode_count)
+		hz = dp->modes[dp->hw_mode].refresh;
+	else if (dp->selected_mode < dp->mode_count)
+		hz = dp->modes[dp->selected_mode].refresh;
+	plane_id = dp->hw_plane_count > 0u ? dp->hw_planes[0].id : dp->plane_id;
+	vdi_log("dp-diag mode=%s(%d) crtc=%u conn=%u fb=%ux%u@%u plane=%u rch=%d "
+		"src=%dx%d@(%d,%d) dst=%dx%d@(%d,%d) mod=0x%llx scaler=%d rc=%d errno=%d ok=%u err=%u",
+		dijun_vdi_dp_mirror_mode_name(mode), mode,
+		dp->crtc_id, dp->connector_id,
+		dp->fb_width, dp->fb_height, hz, plane_id, rch_id,
+		src_w, src_h, src_x, src_y,
+		dst_w, dst_h, dst_x, dst_y,
+		(unsigned long long)modifier, scaler_en ? 1 : 0,
+		commit_rc, dp->fail_errno, ok_count, err_count);
 }
 
 static int drm_fmt_is_dpu_linear_supported(uint32_t drm_fmt)
@@ -954,8 +1237,12 @@ static int is_persistent_vdi_fb(const struct dijun_vdi *v, uint32_t fb_id)
 			return 1;
 	}
 	for (i = 0; i < DIJUN_VDI_MAX_SOLID_FBS; i++) {
-		if (v->solid_fb_id[i] == fb_id)
-			return 1;
+		uint32_t b;
+
+		for (b = 0; b < DIJUN_VDI_SOLID_RING; b++) {
+			if (v->solid_fb_id[i][b] == fb_id)
+				return 1;
+		}
 	}
 	for (i = 0; i < 2u; i++) {
 		if (v->splash_fb_id[i] == fb_id)
@@ -1022,8 +1309,12 @@ static uint32_t parse_u32_simple(const char *s, const char *end, int *ok)
 
 void dijun_vdi_ltpo_read_conf(struct dijun_vdi_ltpo_conf *out)
 {
-	char buf[512];
+	char buf[DIJUN_VDI_CONF_BUF_BYTES];
 	int fd;
+	int err1 = 0;
+	int err2 = 0;
+	int truncated = 0;
+	int read_err = 0;
 	long n;
 	long i = 0;
 
@@ -1040,18 +1331,50 @@ void dijun_vdi_ltpo_read_conf(struct dijun_vdi_ltpo_conf *out)
 	out->has_mode_down_debounce_ms = 0;
 	out->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
 	out->idle_stepdown = 1;
+	out->conf_error = DIJUN_LTPO_CONF_ERR_NONE;
+	out->conf_errno = 0;
 
+	errno = 0;
 	fd = dijun_sys_open_ro(DIJUN_LTPO_MODES_CONF_PATH);
-	if (fd < 0)
+	if (fd < 0) {
+		err1 = errno ? errno : ENOENT;
+		errno = 0;
 		fd = dijun_sys_open_ro(DIJUN_LTPO_MODES_RO_CONF_PATH);
-	if (fd < 0)
+		if (fd < 0)
+			err2 = errno ? errno : ENOENT;
+	}
+	if (fd < 0) {
+		if (err1 != ENOENT || err2 != ENOENT) {
+			out->conf_error = DIJUN_LTPO_CONF_ERR_OPEN;
+			out->conf_errno = (err2 != 0 && err2 != ENOENT) ? err2 : err1;
+			vdi_log("conf-open-error tag=ltpo_modes.conf errno=%d", out->conf_errno);
+		}
 		return;
-	n = dijun_sys_read(fd, buf, sizeof(buf) - 1u);
+	}
+	errno = 0;
+	n = dijun_read_conf_full(fd, buf, sizeof(buf), "ltpo_modes.conf", &truncated);
+	read_err = errno;
 	(void)dijun_sys_close(fd);
-	if (n <= 0)
+	if (truncated) {
+		out->conf_error = DIJUN_LTPO_CONF_ERR_TRUNCATED;
+		out->conf_errno = EMSGSIZE;
 		return;
-	buf[n] = '\0';
+	}
+	if (n < 0) {
+		out->conf_error = DIJUN_LTPO_CONF_ERR_IO;
+		out->conf_errno = read_err ? read_err : EIO;
+		vdi_log("conf-read-error tag=ltpo_modes.conf errno=%d", out->conf_errno);
+		return;
+	}
+	if (n == 0) {
+		out->conf_error = DIJUN_LTPO_CONF_ERR_EMPTY;
+		out->conf_errno = ENODATA;
+		vdi_log("conf-empty tag=ltpo_modes.conf");
+		return;
+	}
 	out->conf_present = 1;
+	out->conf_error = DIJUN_LTPO_CONF_ERR_NONE;
+	out->conf_errno = 0;
 
 	while (i < n) {
 		long ls = i;
@@ -1166,19 +1489,110 @@ void dijun_vdi_ltpo_read_conf(struct dijun_vdi_ltpo_conf *out)
 	}
 }
 
+void dijun_vdi_apply_ltpo_conf(struct dijun_vdi *v,
+	const struct dijun_vdi_ltpo_conf *cfg, int is_init)
+{
+	uint32_t eff_min_bl;
+	uint32_t eff_idle_ms;
+	uint32_t eff_fuse_ms;
+	uint32_t eff_max_err;
+
+	if (v == NULL || cfg == NULL)
+		return;
+
+	if (cfg->conf_error != DIJUN_LTPO_CONF_ERR_NONE) {
+		v->ltpo_conf_last_error = cfg->conf_error;
+		v->ltpo_conf_last_errno = cfg->conf_errno;
+		v->ltpo_conf_reload_errors++;
+		/* Explicit Fail-Closed fallback on hot-reload error/truncation. */
+		v->phase_b_conf_enabled = 0;
+		v->ltpo_idle_stepdown_enabled = 0;
+		if (is_init) {
+			v->ltpo_idle_stepdown_with_vsync = 0;
+			v->real_base_vblank_ns = 0u;
+		}
+		v->phase_b_idle_ms = DIJUN_LTPO_PHASEB_DEFAULT_IDLE_MS;
+		v->phase_b_min_bl_threshold = DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD;
+		v->phase_b_fuse_timeout_us = DIJUN_LTPO_PHASEB_DEFAULT_FUSE_MS * 1000u;
+		v->phase_b_max_consec_errors = DIJUN_LTPO_PHASEB_DEFAULT_MAX_ERRORS;
+		v->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
+		v->mode_down_debounce_configured = 0;
+		return;
+	}
+
+	v->ltpo_conf_last_error = DIJUN_LTPO_CONF_ERR_NONE;
+	v->ltpo_conf_last_errno = 0;
+
+	if (!cfg->conf_present) {
+		v->phase_b_conf_enabled = 0;
+		v->ltpo_idle_stepdown_enabled = 0;
+		if (is_init) {
+			v->ltpo_idle_stepdown_with_vsync = 0;
+			v->real_base_vblank_ns = 0u;
+		}
+		v->phase_b_idle_ms = DIJUN_LTPO_PHASEB_DEFAULT_IDLE_MS;
+		v->phase_b_min_bl_threshold = DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD;
+		v->phase_b_fuse_timeout_us = DIJUN_LTPO_PHASEB_DEFAULT_FUSE_MS * 1000u;
+		v->phase_b_max_consec_errors = DIJUN_LTPO_PHASEB_DEFAULT_MAX_ERRORS;
+		if (v->ltpo_conf_was_present || !v->mode_down_debounce_configured) {
+			v->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
+			v->mode_down_debounce_configured = 0;
+			v->ltpo_conf_was_present = 0;
+		}
+		return;
+	}
+
+	v->ltpo_conf_was_present = 1;
+	v->phase_b_conf_enabled = (cfg->phase_b_vrr != 0) ? 1 : 0;
+	v->ltpo_idle_stepdown_enabled = (cfg->idle_stepdown != 0) ? 1 : 0;
+	if (is_init) {
+		v->ltpo_idle_stepdown_with_vsync = cfg->idle_stepdown_with_vsync;
+		v->real_base_vblank_ns = cfg->real_vblank_ns;
+	}
+	eff_idle_ms = cfg->idle_ms > 0u ? cfg->idle_ms : DIJUN_LTPO_PHASEB_DEFAULT_IDLE_MS;
+	eff_min_bl = cfg->min_bl_threshold >= DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD ?
+		cfg->min_bl_threshold : DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD;
+	eff_fuse_ms = cfg->fuse_timeout_ms > 0u ? cfg->fuse_timeout_ms : DIJUN_LTPO_PHASEB_DEFAULT_FUSE_MS;
+	eff_max_err = cfg->max_consec_errors > 0u ? cfg->max_consec_errors : DIJUN_LTPO_PHASEB_DEFAULT_MAX_ERRORS;
+	v->phase_b_idle_ms = eff_idle_ms;
+	v->phase_b_min_bl_threshold = eff_min_bl;
+	v->phase_b_fuse_timeout_us = eff_fuse_ms * 1000u;
+	v->phase_b_max_consec_errors = eff_max_err;
+	if (cfg->has_mode_down_debounce_ms) {
+		v->mode_down_debounce_ms = cfg->mode_down_debounce_ms;
+		v->mode_down_debounce_configured = 1;
+	} else {
+		v->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
+		v->mode_down_debounce_configured = 0;
+	}
+}
+
 static int read_hw_backlight_raw(uint32_t *out_hw);
+static void write_phaseb_state_file(const struct dijun_vdi *v);
 
 static void phaseb_clear_active_fields(struct dijun_vdi *v)
 {
+	int was_dirty;
+
 	if (v == NULL)
 		return;
+	was_dirty = (v->phase_b_active != 0 ||
+		v->phase_b_need_sync_restore != 0 ||
+		v->phase_b_active_hskew != 0u ||
+		v->phase_b_active_ddic_hz != 0u ||
+		v->phase_b_active_blob != 0u) ? 1 : 0;
 	v->phase_b_active = 0;
 	v->phase_b_need_sync_restore = 0;
 	v->phase_b_active_ddic_idx = 0u;
 	v->phase_b_active_hskew = 0u;
 	v->phase_b_active_ddic_hz = 0u;
 	v->phase_b_active_blob = 0u;
+	v->phase_b_last_enter_ms = 0ull;
+	if (was_dirty && !v->is_external)
+		write_phaseb_state_file(v);
 }
+
+static void phaseb_record_leave_dwell(struct dijun_vdi *v);
 
 static int pick_mode(struct dijun_vdi *v, const struct drm_mode_modeinfo *modes,
 	uint32_t count)
@@ -1223,21 +1637,7 @@ static int pick_mode(struct dijun_vdi *v, const struct drm_mode_modeinfo *modes,
 		if (!v->is_external) {
 			dijun_vdi_ltpo_read_conf(&ltpo_cfg);
 			ltpo_extra_mask = ltpo_cfg.extra_modes_mask;
-			v->phase_b_conf_enabled = ltpo_cfg.phase_b_vrr;
-			v->ltpo_idle_stepdown_enabled = ltpo_cfg.conf_present ? ltpo_cfg.idle_stepdown : 0;
-			v->ltpo_idle_stepdown_with_vsync = ltpo_cfg.conf_present ?
-				ltpo_cfg.idle_stepdown_with_vsync : 0;
-			v->real_base_vblank_ns = ltpo_cfg.conf_present ? ltpo_cfg.real_vblank_ns : 0u;
-			v->phase_b_idle_ms = ltpo_cfg.idle_ms;
-			v->phase_b_min_bl_threshold = ltpo_cfg.min_bl_threshold;
-			v->phase_b_fuse_timeout_us = ltpo_cfg.fuse_timeout_ms * 1000u;
-			v->phase_b_max_consec_errors = ltpo_cfg.max_consec_errors;
-			if (ltpo_cfg.has_mode_down_debounce_ms) {
-				v->mode_down_debounce_ms = ltpo_cfg.mode_down_debounce_ms;
-				v->mode_down_debounce_configured = 1;
-			} else if (!v->mode_down_debounce_configured) {
-				v->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
-			}
+			dijun_vdi_apply_ltpo_conf(v, &ltpo_cfg, 1);
 		} else {
 			ltpo_extra_mask = 0u;
 		}
@@ -1487,11 +1887,10 @@ static int wait_state_read_streak(void)
 	fd = dijun_sys_open_ro(wait_path);
 	if (fd < 0)
 		return 0;
-	n = dijun_sys_read(fd, buffer, sizeof(buffer) - 1);
+	n = dijun_read_conf_full(fd, buffer, sizeof(buffer), "wait_state", NULL);
 	(void)dijun_sys_close(fd);
 	if (n <= 0)
 		return 0;
-	buffer[n] = '\0';
 	if (strncmp(buffer, "streak=", 7) != 0)
 		return 0;
 	value = strtol(buffer + 7, &end, 10);
@@ -2190,6 +2589,112 @@ static int rch_id_is_video(uint32_t rch_id)
 		((DIJUN_DPU_VIDEO_RCH_MASK >> rch_id) & 1u) != 0u;
 }
 
+static void plane_clear_resident_fd(struct dijun_vdi_plane *p)
+{
+	if (p == NULL)
+		return;
+	if (p->resident_fd_valid != 0u && p->resident_fd_owned != 0u && p->resident_fd >= 0)
+		(void)dijun_sys_close(p->resident_fd);
+	p->resident_fd = -1;
+	p->resident_fd_valid = 0u;
+	p->resident_fd_owned = 0u;
+}
+
+static void plane_set_resident_fd(const struct dijun_vdi *v,
+	struct dijun_vdi_plane *p, int32_t src_fd)
+{
+	if (p == NULL)
+		return;
+	if (v != NULL && !v->is_external && src_fd >= 0) {
+		if (v->entry_managed_layers != 0u) {
+			plane_clear_resident_fd(p);
+			p->resident_fd = src_fd;
+			p->resident_fd_valid = 1u;
+			p->resident_fd_owned = 0u;
+			return;
+		}
+		if (p->resident_fd_valid != 0u && p->resident_fd_owned != 0u &&
+		    p->resident_fd == src_fd)
+			return;
+		plane_clear_resident_fd(p);
+		{
+			int dup_fd = dijun_sys_dup_cloexec(src_fd);
+
+			if (dup_fd >= 0) {
+				p->resident_fd = dup_fd;
+				p->resident_fd_valid = 1u;
+				p->resident_fd_owned = 1u;
+			}
+		}
+		return;
+	}
+	plane_clear_resident_fd(p);
+}
+
+static void vdi_clear_active_client_fd(struct dijun_vdi *v)
+{
+	if (v == NULL)
+		return;
+	if (v->active_client_fd_valid != 0u && v->active_client_fd_owned != 0u &&
+	    v->active_client_fd >= 0)
+		(void)dijun_sys_close(v->active_client_fd);
+	v->active_client_fd = -1;
+	v->active_client_fd_valid = 0u;
+	v->active_client_fd_owned = 0u;
+}
+
+static void vdi_set_active_client_fd(struct dijun_vdi *v, int32_t src_fd)
+{
+	if (v == NULL)
+		return;
+	if (!v->is_external && src_fd >= 0) {
+		if (v->entry_managed_layers != 0u) {
+			vdi_clear_active_client_fd(v);
+			v->active_client_fd = src_fd;
+			v->active_client_fd_valid = 1u;
+			v->active_client_fd_owned = 0u;
+			return;
+		}
+		if (v->active_client_fd_valid != 0u && v->active_client_fd_owned != 0u &&
+		    v->active_client_fd == src_fd)
+			return;
+		vdi_clear_active_client_fd(v);
+		{
+			int dup_fd = dijun_sys_dup_cloexec(src_fd);
+
+			if (dup_fd >= 0) {
+				v->active_client_fd = dup_fd;
+				v->active_client_fd_valid = 1u;
+				v->active_client_fd_owned = 1u;
+			}
+		}
+		return;
+	}
+	vdi_clear_active_client_fd(v);
+}
+
+void dijun_vdi_invalidate_borrowed_fd(struct dijun_vdi *v, int32_t closing_fd)
+{
+	uint32_t i;
+
+	if (v == NULL || closing_fd < 0)
+		return;
+	if (v->active_client_fd_valid != 0u && v->active_client_fd_owned == 0u &&
+	    v->active_client_fd == closing_fd) {
+		v->active_client_fd = -1;
+		v->active_client_fd_valid = 0u;
+	}
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++) {
+		struct dijun_vdi_plane *p = &v->hw_planes[i];
+
+		if (p->resident_fd_valid != 0u && p->resident_fd_owned == 0u &&
+		    p->resident_fd == closing_fd) {
+			p->resident_fd = -1;
+			p->resident_fd_valid = 0u;
+		}
+	}
+}
+
 static int discover_plane(struct dijun_vdi *v)
 {
 	uint32_t planes[64];
@@ -2207,8 +2712,14 @@ static int discover_plane(struct dijun_vdi *v)
 		return fail(v, DIJUN_STAGE_GET_PLANE, -rc);
 
 	vdi_log("planes=%u (UNIVERSAL_PLANES 已置位后枚举)", count_planes);
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++)
+		plane_clear_resident_fd(&v->hw_planes[i]);
 	memset(candidates, 0, sizeof(candidates));
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++)
+		candidates[i].resident_fd = -1;
 	memset(v->hw_planes, 0, sizeof(v->hw_planes));
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++)
+		v->hw_planes[i].resident_fd = -1;
 	v->hw_plane_count = 0;
 	v->video_plane_idx = -1;
 	v->has_cmdlist_rch_pool = 0;
@@ -2254,9 +2765,10 @@ static int discover_plane(struct dijun_vdi *v)
 		slot->supports_yuv = (int)yuv;
 		slot->active_rch_id = -1;
 		if (object_prop_lookup(v->fd, planes[i], DRM_MODE_OBJECT_PLANE,
-				"rch_id", &rch_prop, &rch_value) == 0) {
+				"rch_id", &rch_prop, &rch_value) == 0 && rch_prop != 0u) {
 			slot->has_rch_id = 1;
 			slot->rch_id = (uint32_t)rch_value;
+			slot->rch_id_prop = rch_prop;
 		}
 		if (object_prop_id(v->fd, planes[i], DRM_MODE_OBJECT_PLANE,
 				"cmdlist_node_id", &cmdlist_prop) == 0 && cmdlist_prop != 0u) {
@@ -2266,9 +2778,10 @@ static int discover_plane(struct dijun_vdi *v)
 		}
 		slot->is_video = slot->has_cmdlist_node_id ||
 			(slot->has_rch_id && rch_id_is_video(slot->rch_id)) || yuv;
-		vdi_log("plane id=%u primary=%d possible_crtcs=0x%x xrgb=%d yuv=%d rch=%u cmdlist=%d formats=%u",
+		vdi_log("plane id=%u primary=%d possible_crtcs=0x%x xrgb=%d yuv=%d rch=%u rch_prop=%u cmdlist=%d formats=%u",
 			planes[i], primary, possible_crtcs, argb, yuv,
-			slot->has_rch_id ? slot->rch_id : 0u, slot->has_cmdlist_node_id, count_format);
+			slot->has_rch_id ? slot->rch_id : 0u, slot->rch_id_prop,
+			slot->has_cmdlist_node_id, count_format);
 		if (primary && primary_idx < 0)
 			primary_idx = (int)cand_count;
 		cand_count++;
@@ -2389,6 +2902,18 @@ static int discover_one_plane_props(struct dijun_vdi *v, struct dijun_vdi_plane 
 	if (object_prop_id(v->fd, p->id, DRM_MODE_OBJECT_PLANE, "sram",
 			&p->sram_prop) != 0)
 		p->sram_prop = 0;
+	{
+		uint64_t rch_val = 0;
+
+		if (object_prop_lookup(v->fd, p->id, DRM_MODE_OBJECT_PLANE, "rch_id",
+				&p->rch_id_prop, &rch_val) != 0 || p->rch_id_prop == 0u) {
+			p->rch_id_prop = 0u;
+			p->has_rch_id = 0;
+		} else {
+			p->has_rch_id = 1;
+			p->rch_id = (uint32_t)rch_val;
+		}
+	}
 	if (object_prop_id(v->fd, p->id, DRM_MODE_OBJECT_PLANE, "cmdlist_node_id",
 			&p->cmdlist_node_id_prop) != 0) {
 		p->cmdlist_node_id_prop = 0;
@@ -2414,6 +2939,12 @@ static int discover_one_plane_props(struct dijun_vdi *v, struct dijun_vdi_plane 
 	if (object_prop_id(v->fd, p->id, DRM_MODE_OBJECT_PLANE, "PLANE_COLOR_TM",
 			&p->prepq_tm_prop) != 0)
 		p->prepq_tm_prop = 0;
+	if (object_prop_id(v->fd, p->id, DRM_MODE_OBJECT_PLANE, "PLANE_COLOR_LUT3D_EN",
+			&p->prepq_lut3d_en_prop) != 0)
+		p->prepq_lut3d_en_prop = 0;
+	if (object_prop_id(v->fd, p->id, DRM_MODE_OBJECT_PLANE, "PLANE_COLOR_LUT3D",
+			&p->prepq_lut3d_prop) != 0)
+		p->prepq_lut3d_prop = 0;
 	return 0;
 }
 
@@ -2451,6 +2982,12 @@ static int discover_properties(struct dijun_vdi *v)
 	if (object_prop_id(v->fd, v->crtc_id, DRM_MODE_OBJECT_CRTC, "DPU_CRTC_POSTPQ_COLOR_MATRIX_EN",
 			&v->crtc_color_matrix_en_prop) != 0)
 		v->crtc_color_matrix_en_prop = 0;
+	if (object_prop_id(v->fd, v->crtc_id, DRM_MODE_OBJECT_CRTC, "DPU_CRTC_POSTPQ_3DLUT",
+			&v->crtc_post_3dlut_prop) != 0)
+		v->crtc_post_3dlut_prop = 0;
+	if (object_prop_id(v->fd, v->crtc_id, DRM_MODE_OBJECT_CRTC, "DPU_CRTC_POSTPQ_3DLUT_EN",
+			&v->crtc_post_3dlut_en_prop) != 0)
+		v->crtc_post_3dlut_en_prop = 0;
 	if (object_prop_id(v->fd, v->crtc_id, DRM_MODE_OBJECT_CRTC, "update_en",
 			&v->crtc_update_en_prop) != 0)
 		v->crtc_update_en_prop = 0;
@@ -2523,12 +3060,20 @@ static int discover_properties(struct dijun_vdi *v)
 		v->plane_sharefd_prop = v->hw_planes[0].sharefd_prop;
 	}
 	vdi_log("xring-props crtc[update_en=%u ext=%u frame_no=%u fence=%u rel_fence=%u] "
-		"conn[power_mode=%u] plane0[ext=%u sharefd=%u acq=%u]",
+		"conn[power_mode=%u] plane0[ext=%u sharefd=%u acq=%u rch=%u cmdlist=%u]",
 		v->crtc_update_en_prop, v->crtc_ext_state_prop, v->crtc_frame_no_prop,
 		v->crtc_present_fence_prop, v->crtc_release_fence_prop,
 		v->conn_power_mode_prop,
 		v->plane_ext_state_prop, v->plane_sharefd_prop,
-		v->hw_plane_count > 0 ? v->hw_planes[0].acquire_fence_fd_prop : 0u);
+		v->hw_plane_count > 0 ? v->hw_planes[0].acquire_fence_fd_prop : 0u,
+		v->hw_plane_count > 0 ? v->hw_planes[0].rch_id_prop : 0u,
+		v->hw_plane_count > 0 ? v->hw_planes[0].cmdlist_node_id_prop : 0u);
+	if (v->hw_plane_count > 0u && v->hw_planes[0].rch_id_prop == 0u &&
+	    !v->rch_id_prop_absent_logged) {
+		v->rch_id_prop_absent_logged = 1u;
+		vdi_log("plane-rch-id-prop absent (fail-soft skip rch_id write; cmdlist_pool=%d ext=%d)",
+			v->has_cmdlist_rch_pool, v->is_external);
+	}
 	return 0;
 }
 
@@ -2831,24 +3376,60 @@ static void destroy_aod_and_solid_fbs(struct dijun_vdi *v)
 		}
 		v->aod_pitch[i] = 0u;
 		v->aod_dumb_size[i] = 0ull;
+		v->fp_anim_base_valid[i] = 0u;
+		v->fp_anim_dirty_valid[i] = 0u;
 	}
 	for (i = 0; i < DIJUN_VDI_MAX_SOLID_FBS; i++) {
-		if (v->solid_fb_id[i] != 0u) {
-			rmfb_safe(v, v->solid_fb_id[i]);
-			v->solid_fb_id[i] = 0u;
-		}
-		if (v->solid_gem_handle[i] != 0u) {
-			struct drm_mode_destroy_dumb destroy;
+		uint32_t b;
 
-			memset(&destroy, 0, sizeof(destroy));
-			destroy.handle = v->solid_gem_handle[i];
-			(void)io(v->fd, DRM_IOCTL_MODE_DESTROYDUMB, &destroy, &err);
-			v->solid_gem_handle[i] = 0u;
+		for (b = 0; b < DIJUN_VDI_SOLID_RING; b++) {
+			if (v->solid_fb_id[i][b] != 0u) {
+				rmfb_safe(v, v->solid_fb_id[i][b]);
+				v->solid_fb_id[i][b] = 0u;
+			}
+			if (v->solid_gem_handle[i][b] != 0u) {
+				struct drm_mode_destroy_dumb destroy;
+
+				memset(&destroy, 0, sizeof(destroy));
+				destroy.handle = v->solid_gem_handle[i][b];
+				(void)io(v->fd, DRM_IOCTL_MODE_DESTROYDUMB, &destroy, &err);
+				v->solid_gem_handle[i][b] = 0u;
+			}
+			v->solid_pitch[i][b] = 0u;
+			v->solid_dumb_size[i][b] = 0ull;
+			v->solid_color_argb[i][b] = 0u;
+			v->solid_color_valid[i][b] = 0u;
 		}
-		v->solid_pitch[i] = 0u;
-		v->solid_dumb_size[i] = 0ull;
-		v->solid_color_argb[i] = 0u;
-		v->solid_color_valid[i] = 0u;
+		v->solid_active_idx[i] = 0u;
+		v->solid_last_committed_idx[i] = 0u;
+		v->solid_last_committed_valid[i] = 0u;
+	}
+}
+
+static void sync_solid_committed_slots(struct dijun_vdi *v)
+{
+	uint32_t s;
+	uint32_t b;
+	uint32_t p;
+
+	if (v == NULL)
+		return;
+	for (s = 0u; s < DIJUN_VDI_MAX_SOLID_FBS; s++) {
+		for (p = 0u; p < v->hw_plane_count && p < DIJUN_VDI_MAX_PLANES; p++) {
+			uint32_t afb = v->hw_planes[p].active_fb_id;
+
+			if (afb == 0u)
+				continue;
+			for (b = 0u; b < DIJUN_VDI_SOLID_RING; b++) {
+				if (v->solid_fb_id[s][b] != 0u && v->solid_fb_id[s][b] == afb) {
+					v->solid_last_committed_idx[s] = (uint8_t)b;
+					v->solid_last_committed_valid[s] = 1u;
+					v->solid_active_idx[s] = (uint8_t)b;
+					p = DIJUN_VDI_MAX_PLANES;
+					break;
+				}
+			}
+		}
 	}
 }
 
@@ -2859,6 +3440,9 @@ int dijun_vdi_ensure_solid_color_fb(struct dijun_vdi *v, uint32_t slot_idx,
 	struct drm_mode_map_dumb map;
 	struct drm_mode_fb_cmd2 fb;
 	void *base;
+	uint32_t cur;
+	uint32_t next;
+	uint32_t b;
 	uint32_t y;
 	uint32_t x;
 	int err = 0;
@@ -2868,15 +3452,29 @@ int dijun_vdi_ensure_solid_color_fb(struct dijun_vdi *v, uint32_t slot_idx,
 	if (v == NULL || v->fd < 0 || slot_idx >= DIJUN_VDI_MAX_SOLID_FBS)
 		return -EINVAL;
 
-	if (v->solid_fb_id[slot_idx] != 0u &&
-	    v->solid_color_valid[slot_idx] != 0u &&
-	    v->solid_color_argb[slot_idx] == argb8888) {
-		if (out_fb_id != NULL)
-			*out_fb_id = v->solid_fb_id[slot_idx];
-		return 0;
+	for (b = 0u; b < DIJUN_VDI_SOLID_RING; b++) {
+		if (v->solid_fb_id[slot_idx][b] != 0u &&
+		    v->solid_color_valid[slot_idx][b] != 0u &&
+		    v->solid_color_argb[slot_idx][b] == argb8888) {
+			if (v->solid_last_committed_valid[slot_idx] == 0u)
+				v->solid_active_idx[slot_idx] = (uint8_t)b;
+			if (out_fb_id != NULL)
+				*out_fb_id = v->solid_fb_id[slot_idx][b];
+			return 0;
+		}
 	}
 
-	if (v->solid_fb_id[slot_idx] == 0u) {
+	/* Ping-pong away from the last committed (scanning-out) dumb FB. */
+	if (v->solid_last_committed_valid[slot_idx] != 0u) {
+		cur = v->solid_last_committed_idx[slot_idx] % DIJUN_VDI_SOLID_RING;
+		next = (cur + 1u) % DIJUN_VDI_SOLID_RING;
+	} else {
+		cur = v->solid_active_idx[slot_idx] % DIJUN_VDI_SOLID_RING;
+		next = (v->solid_fb_id[slot_idx][cur] == 0u) ? cur :
+			((cur + 1u) % DIJUN_VDI_SOLID_RING);
+	}
+
+	if (v->solid_fb_id[slot_idx][next] == 0u) {
 		memset(&create, 0, sizeof(create));
 		create.width = DIJUN_VDI_SOLID_FB_DIM;
 		create.height = DIJUN_VDI_SOLID_FB_DIM;
@@ -2899,43 +3497,660 @@ int dijun_vdi_ensure_solid_color_fb(struct dijun_vdi *v, uint32_t slot_idx,
 			(void)io(v->fd, DRM_IOCTL_MODE_DESTROYDUMB, &destroy, &err);
 			return -(err ? err : EINVAL);
 		}
-		v->solid_gem_handle[slot_idx] = create.handle;
-		v->solid_pitch[slot_idx] = create.pitch;
-		v->solid_dumb_size[slot_idx] = create.size;
-		v->solid_fb_id[slot_idx] = fb.fb_id;
+		v->solid_gem_handle[slot_idx][next] = create.handle;
+		v->solid_pitch[slot_idx][next] = create.pitch;
+		v->solid_dumb_size[slot_idx][next] = create.size;
+		v->solid_fb_id[slot_idx][next] = fb.fb_id;
 	}
 
 	memset(&map, 0, sizeof(map));
-	map.handle = v->solid_gem_handle[slot_idx];
+	map.handle = v->solid_gem_handle[slot_idx][next];
 	if (io(v->fd, DRM_IOCTL_MODE_MAP_DUMB, &map, &err) != 0)
 		return -(err ? err : EIO);
-	base = dijun_sys_mmap(NULL, (size_t)v->solid_dumb_size[slot_idx],
+	base = dijun_sys_mmap(NULL, (size_t)v->solid_dumb_size[slot_idx][next],
 		PROT_READ | PROT_WRITE, MAP_SHARED, v->fd, (long)map.offset);
 	if (base == MAP_FAILED)
 		return -errno;
 	for (y = 0; y < DIJUN_VDI_SOLID_FB_DIM; y++) {
 		uint32_t *row = (uint32_t *)((uint8_t *)base +
-			(size_t)y * v->solid_pitch[slot_idx]);
-		uint32_t row_cap = v->solid_pitch[slot_idx] / 4u;
+			(size_t)y * v->solid_pitch[slot_idx][next]);
+		uint32_t row_cap = v->solid_pitch[slot_idx][next] / 4u;
 
 		for (x = 0; x < DIJUN_VDI_SOLID_FB_DIM && x < row_cap; x++)
 			row[x] = argb8888;
 	}
-	(void)dijun_sys_munmap(base, (size_t)v->solid_dumb_size[slot_idx]);
-	v->solid_color_argb[slot_idx] = argb8888;
-	v->solid_color_valid[slot_idx] = 1u;
+	(void)dijun_sys_munmap(base, (size_t)v->solid_dumb_size[slot_idx][next]);
+	v->solid_color_argb[slot_idx][next] = argb8888;
+	v->solid_color_valid[slot_idx][next] = 1u;
+	if (v->solid_last_committed_valid[slot_idx] == 0u)
+		v->solid_active_idx[slot_idx] = (uint8_t)next;
 	if (out_fb_id != NULL)
-		*out_fb_id = v->solid_fb_id[slot_idx];
+		*out_fb_id = v->solid_fb_id[slot_idx][next];
 	return 0;
 }
 
-static int ensure_aod_rendered_fb(struct dijun_vdi *v, uint32_t *out_fb_id)
+static const char *native_aod_frame_path(const struct dijun_vdi *v)
+{
+	const char *env;
+
+	if (v != NULL && v->native_aod_frame_path_override[0] != '\0')
+		return v->native_aod_frame_path_override;
+	env = getenv(DIJUN_NATIVE_AOD_FRAME_ENV);
+	if (env != NULL && env[0] == '/' && strstr(env, "..") == NULL)
+		return env;
+	return DIJUN_NATIVE_AOD_FRAME_PATH;
+}
+
+static const char *native_aod_status_path(const struct dijun_vdi *v)
+{
+	const char *env;
+
+	if (v != NULL && v->native_aod_status_path_override[0] != '\0')
+		return v->native_aod_status_path_override;
+	env = getenv(DIJUN_NATIVE_AOD_STATUS_ENV);
+	if (env != NULL && env[0] == '/' && strstr(env, "..") == NULL)
+		return env;
+	return DIJUN_NATIVE_AOD_STATUS_PATH;
+}
+
+void dijun_vdi_native_aod_set_paths(struct dijun_vdi *v, const char *frame_path,
+	const char *status_path)
+{
+	if (v == NULL)
+		return;
+	if (frame_path != NULL && frame_path[0] != '\0')
+		(void)snprintf(v->native_aod_frame_path_override,
+			sizeof(v->native_aod_frame_path_override), "%s", frame_path);
+	else
+		v->native_aod_frame_path_override[0] = '\0';
+	if (status_path != NULL && status_path[0] != '\0')
+		(void)snprintf(v->native_aod_status_path_override,
+			sizeof(v->native_aod_status_path_override), "%s", status_path);
+	else
+		v->native_aod_status_path_override[0] = '\0';
+}
+
+void dijun_vdi_native_aod_get_config(const struct dijun_vdi *v,
+	char *out_frame_path, size_t frame_cap,
+	char *out_status_path, size_t status_cap,
+	uint32_t *out_max_opr_ppm, uint64_t *out_max_age_ns)
+{
+	const char *fp = native_aod_frame_path(v);
+	const char *sp = native_aod_status_path(v);
+	uint32_t max_opr = (v != NULL && v->native_aod_max_opr_ppm > 0u) ?
+		v->native_aod_max_opr_ppm : DIJUN_NATIVE_AOD_OPR_MAX_PPM;
+	uint64_t max_age = (v != NULL && v->native_aod_max_age_ns > 0ull) ?
+		v->native_aod_max_age_ns : DIJUN_NATIVE_AOD_MAX_AGE_NS;
+
+	if (max_opr > DIJUN_NATIVE_AOD_OPR_HARD_PPM)
+		max_opr = DIJUN_NATIVE_AOD_OPR_HARD_PPM;
+	if (out_frame_path != NULL && frame_cap > 0u)
+		(void)snprintf(out_frame_path, frame_cap, "%s", fp != NULL ? fp : "");
+	if (out_status_path != NULL && status_cap > 0u)
+		(void)snprintf(out_status_path, status_cap, "%s", sp != NULL ? sp : "");
+	if (out_max_opr_ppm != NULL)
+		*out_max_opr_ppm = max_opr;
+	if (out_max_age_ns != NULL)
+		*out_max_age_ns = max_age;
+}
+
+void dijun_vdi_native_aod_stage_free(struct dijun_native_aod_staged_frame *staged)
+{
+	if (staged == NULL)
+		return;
+	if (staged->pixels != NULL) {
+		free(staged->pixels);
+		staged->pixels = NULL;
+	}
+	staged->valid = 0u;
+}
+
+int dijun_vdi_native_aod_stage_frame_unlocked(const char *frame_path,
+	uint32_t max_opr_ppm, uint64_t max_age_ns, uint64_t now_ns,
+	struct dijun_native_aod_staged_frame *out)
+{
+	struct stat st;
+	struct dijun_native_aod_file_hdr hdr;
+	void *mapped;
+	const uint32_t *src_pixels;
+	uint32_t *copy_pixels;
+	uint32_t max_opr;
+	uint64_t eff_age_ns;
+	uint64_t lit_pixels = 0ull;
+	uint64_t luma_sum = 0ull;
+	uint32_t actual_opr_ppm;
+	uint32_t i;
+	int fd;
+	int rc;
+
+	if (out == NULL)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (frame_path == NULL || frame_path[0] != '/') {
+		out->stage_rc = -EINVAL;
+		return -EINVAL;
+	}
+
+	fd = open(frame_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		out->stage_rc = -errno;
+		return out->stage_rc;
+	}
+	if (fstat(fd, &st) != 0) {
+		rc = -errno;
+		(void)close(fd);
+		out->stage_rc = rc;
+		return rc;
+	}
+	if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size != DIJUN_NATIVE_AOD_FILE_BYTES) {
+		(void)close(fd);
+		out->stage_rc = -EINVAL;
+		return -EINVAL;
+	}
+
+	mapped = mmap(NULL, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (mapped == MAP_FAILED) {
+		rc = -errno;
+		(void)close(fd);
+		out->stage_rc = rc;
+		return rc;
+	}
+	(void)close(fd);
+
+	memcpy(&hdr, mapped, sizeof(hdr));
+	if (hdr.magic != DIJUN_NATIVE_AOD_MAGIC ||
+	    hdr.version != DIJUN_NATIVE_AOD_VERSION ||
+	    hdr.width != DIJUN_NATIVE_AOD_WIDTH ||
+	    hdr.height != DIJUN_NATIVE_AOD_HEIGHT ||
+	    hdr.stride_bytes != DIJUN_NATIVE_AOD_STRIDE_BYTES ||
+	    dijun_native_aod_hdr_crc32(&hdr) != hdr.header_crc32) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -EBADMSG;
+		return -EBADMSG;
+	}
+	if ((hdr.flags & DIJUN_NATIVE_AOD_FLAG_PAUSED) != 0u ||
+	    hdr.lit_pixels == 0u ||
+	    hdr.fp_core_radius_px < DIJUN_NATIVE_AOD_FP_CORE_RADIUS) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -ENODATA;
+		return -ENODATA;
+	}
+
+	max_opr = max_opr_ppm > 0u ? max_opr_ppm : DIJUN_NATIVE_AOD_OPR_MAX_PPM;
+	if (max_opr > DIJUN_NATIVE_AOD_OPR_HARD_PPM)
+		max_opr = DIJUN_NATIVE_AOD_OPR_HARD_PPM;
+	if (hdr.opr_ppm == 0u || hdr.opr_ppm > max_opr) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -E2BIG;
+		return -E2BIG;
+	}
+
+	eff_age_ns = max_age_ns > 0ull ? max_age_ns : DIJUN_NATIVE_AOD_MAX_AGE_NS;
+	if (hdr.timestamp_ns > 0ull && now_ns > hdr.timestamp_ns &&
+	    (now_ns - hdr.timestamp_ns) > eff_age_ns) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -ETIMEDOUT;
+		return -ETIMEDOUT;
+	}
+
+	src_pixels = (const uint32_t *)((const uint8_t *)mapped + sizeof(hdr));
+	if (dijun_native_aod_crc32_update(0u, src_pixels, DIJUN_NATIVE_AOD_PIXEL_BYTES) !=
+	    hdr.pixel_crc32) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -EBADMSG;
+		return -EBADMSG;
+	}
+	if (!dijun_native_aod_verify_fp_core_black(src_pixels,
+	    DIJUN_NATIVE_AOD_WIDTH, DIJUN_NATIVE_AOD_HEIGHT,
+	    DIJUN_NATIVE_AOD_STRIDE_BYTES,
+	    DIJUN_NATIVE_AOD_FP_CX, DIJUN_NATIVE_AOD_FP_CY,
+	    DIJUN_NATIVE_AOD_FP_CORE_RADIUS)) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -EACCES;
+		return -EACCES;
+	}
+
+	for (i = 0u; i < DIJUN_NATIVE_AOD_PIXEL_COUNT; i++) {
+		uint32_t px = src_pixels[i] & 0x00FFFFFFu;
+		if (px != 0u) {
+			uint32_t r = (px >> 16) & 0xFFu;
+			uint32_t g = (px >> 8) & 0xFFu;
+			uint32_t b = px & 0xFFu;
+			uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
+			lit_pixels++;
+			luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+		}
+	}
+	if (lit_pixels == 0ull) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -ENODATA;
+		return -ENODATA;
+	}
+	actual_opr_ppm = (uint32_t)((luma_sum * 1000000ull) /
+		((uint64_t)DIJUN_NATIVE_AOD_PIXEL_COUNT * 255ull));
+	if (actual_opr_ppm == 0u)
+		actual_opr_ppm = 1u;
+	if (actual_opr_ppm > max_opr) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -E2BIG;
+		return -E2BIG;
+	}
+
+	copy_pixels = (uint32_t *)malloc(DIJUN_NATIVE_AOD_PIXEL_BYTES);
+	if (copy_pixels == NULL) {
+		(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+		out->stage_rc = -ENOMEM;
+		return -ENOMEM;
+	}
+	memcpy(copy_pixels, src_pixels, DIJUN_NATIVE_AOD_PIXEL_BYTES);
+	(void)munmap(mapped, (size_t)DIJUN_NATIVE_AOD_FILE_BYTES);
+
+	out->valid = 1u;
+	out->frame_seq = hdr.frame_seq;
+	out->opr_ppm = actual_opr_ppm;
+	out->lit_pixels = (uint32_t)lit_pixels;
+	out->timestamp_ns = hdr.timestamp_ns;
+	out->stage_rc = 0;
+	out->pixels = copy_pixels;
+	return 0;
+}
+
+void dijun_vdi_native_aod_write_status_unlocked(const char *dst_path,
+	const struct dijun_native_aod_status_snap *snap)
+{
+	const char *slash;
+	char dir_path[384];
+	char tmp_path[512];
+	size_t dir_len;
+	int fd;
+	size_t off = 0u;
+	int rc = 0;
+
+	if (dst_path == NULL || dst_path[0] != '/' || snap == NULL)
+		return;
+	slash = strrchr(dst_path, '/');
+	if (slash == NULL || slash == dst_path)
+		return;
+	dir_len = (size_t)(slash - dst_path);
+	if (dir_len >= sizeof(dir_path))
+		return;
+	memcpy(dir_path, dst_path, dir_len);
+	dir_path[dir_len] = '\0';
+
+	if (snprintf(tmp_path, sizeof(tmp_path), "%s/.native_aod_status.tmp.%ld.%u",
+	    dir_path, (long)getpid(), snap->latched_seq) >= (int)sizeof(tmp_path))
+		return;
+
+	(void)unlink(tmp_path);
+	fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	while (off < sizeof(*snap)) {
+		ssize_t n = write(fd, (const uint8_t *)snap + off, sizeof(*snap) - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			rc = -errno;
+			break;
+		}
+		if (n == 0) {
+			rc = -EIO;
+			break;
+		}
+		off += (size_t)n;
+	}
+	if (rc == 0 && fsync(fd) != 0)
+		rc = -errno;
+	(void)close(fd);
+	if (rc != 0 || rename(tmp_path, dst_path) != 0)
+		(void)unlink(tmp_path);
+}
+
+static void write_native_aod_status_snap(struct dijun_vdi *v)
+{
+	const char *dst_path;
+	struct dijun_native_aod_status_snap snap;
+
+	if (v == NULL || v->is_external)
+		return;
+	/* Zero disk side-effects unless native AOD has been activated or overridden */
+	if (v->native_aod_frame_active == 0u && v->native_aod_latched_seq == 0u &&
+	    v->native_aod_status_path_override[0] == '\0')
+		return;
+	dst_path = native_aod_status_path(v);
+	if (dst_path == NULL || dst_path[0] != '/')
+		return;
+
+	memset(&snap, 0, sizeof(snap));
+	snap.magic = DIJUN_NATIVE_AOD_STATUS_MAGIC;
+	snap.version = DIJUN_NATIVE_AOD_STATUS_VERSION;
+	snap.show_status = (v->aod_active &&
+		(v->power_mode == DPU_POWER_MODE_DOZE ||
+		 v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND)) ? 1u : 0u;
+	snap.doze_bl_mode = (v->aod_doze_bl_mode == DIJUN_DOZE_BL_HBM ||
+		v->aod_doze_bl_mode == DIJUN_DOZE_BL_LBM) ?
+		v->aod_doze_bl_mode : v->aod_pref_doze_bl_mode;
+	snap.clock_dx = v->aod_last_stats.clock_dx & ~1;
+	snap.clock_dy = v->aod_last_stats.clock_dy & ~1;
+	snap.shift_step = v->aod_shift_step;
+	snap.latched_seq = v->native_aod_latched_seq;
+	snap.opr_ppm = v->aod_last_opr_ppm;
+	snap.power_mode = v->power_mode;
+	snap.timestamp_ns = dijun_sys_now_ns();
+	snap.crc32 = dijun_native_aod_status_crc32(&snap);
+
+	if (v->native_aod_defer_status_write != 0u) {
+		/* R4P10 P1-05: Defer synchronous fsync+rename until after state.lock release */
+		v->native_aod_pending_status = snap;
+		(void)snprintf(v->native_aod_pending_status_path,
+			sizeof(v->native_aod_pending_status_path), "%s", dst_path);
+		v->native_aod_status_dirty = 1u;
+		return;
+	}
+	dijun_vdi_native_aod_write_status_unlocked(dst_path, &snap);
+}
+
+/*
+ * Self-contained even Lissajous & Goodix ultrasonic FP ring overlay helpers inside
+ * dijun_drm.c so standalone link targets (e.g. test_d1_r4_ltpo_and_isolation.c) that
+ * link dijun_drm.c without dijun_aod_renderer.c stay 100% link-compatible.
+ */
+static void native_aod_lissajous_offset(uint32_t step, int32_t *out_dx, int32_t *out_dy)
+{
+	static const int8_t k_liss_16[16][2] = {
+		{   0,   0 }, {   6,   8 }, {  12,  14 }, {  16,  16 },
+		{  14,  10 }, {   8,   2 }, {   0,  -6 }, {  -8, -14 },
+		{ -14, -16 }, { -16, -12 }, { -12,  -4 }, {  -6,   4 },
+		{   2,  12 }, {  10,  16 }, {  16,  10 }, {  10,   2 }
+	};
+	uint32_t idx = step & 15u;
+
+	if (out_dx != NULL)
+		*out_dx = (int32_t)k_liss_16[idx][0];
+	if (out_dy != NULL)
+		*out_dy = (int32_t)k_liss_16[idx][1];
+}
+
+static void native_aod_fp_micro_offset(uint32_t step, int32_t *out_dx, int32_t *out_dy)
+{
+	static const int8_t k_micro_8[8][2] = {
+		{  0,  0 }, {  2,  0 }, {  2,  2 }, {  0,  2 },
+		{ -2,  0 }, { -2, -2 }, {  0, -2 }, {  2, -2 }
+	};
+	uint32_t idx = step & 7u;
+
+	if (out_dx != NULL)
+		*out_dx = (int32_t)k_micro_8[idx][0];
+	if (out_dy != NULL)
+		*out_dy = (int32_t)k_micro_8[idx][1];
+}
+
+static int native_aod_overlay_ultrasonic_fp_ring(uint32_t *pixels, uint32_t width,
+	uint32_t height, uint32_t stride_bytes, uint32_t shift_step, int show_fp_ring,
+	struct dijun_aod_render_stats *out_stats)
+{
+	uint32_t row_elems;
+	int32_t clk_dx = 0, clk_dy = 0;
+	int32_t fp_dx = 0, fp_dy = 0;
+	int32_t fp_base_cx = DIJUN_AOD_FP_REF_CX;
+	int32_t fp_base_cy = DIJUN_AOD_FP_REF_CY;
+	int32_t fp_r = DIJUN_AOD_FP_REF_RADIUS;
+	int32_t fp_thick = 3;
+	int32_t fp_cx, fp_cy;
+	int32_t dy, dx;
+	uint32_t y, x;
+	uint64_t total_px;
+	uint64_t lit_px = 0ull;
+	uint64_t luma_sum = 0ull;
+
+	if (pixels == NULL || width != DIJUN_NATIVE_AOD_WIDTH ||
+	    height != DIJUN_NATIVE_AOD_HEIGHT ||
+	    stride_bytes < width * 4u || (stride_bytes & 3u) != 0u)
+		return -EINVAL;
+
+	row_elems = stride_bytes / 4u;
+	total_px = (uint64_t)width * (uint64_t)height;
+	native_aod_lissajous_offset(shift_step, &clk_dx, &clk_dy);
+	native_aod_fp_micro_offset(shift_step, &fp_dx, &fp_dy);
+	fp_cx = fp_base_cx + fp_dx;
+	fp_cy = fp_base_cy + fp_dy;
+
+	if (show_fp_ring) {
+		int32_t r_min = fp_r - fp_thick;
+		int32_t r_min_sq = r_min * r_min;
+		int32_t r_max_sq = fp_r * fp_r;
+		int32_t w1_r = (fp_r * 66) / 100;
+		int32_t w2_r = (fp_r * 42) / 100;
+		int32_t r_w1_min_sq = (w1_r - 1) * (w1_r - 1);
+		int32_t r_w1_max_sq = w1_r * w1_r;
+		int32_t r_w2_min_sq = (w2_r - 1) * (w2_r - 1);
+		int32_t r_w2_max_sq = w2_r * w2_r;
+		uint32_t phase = shift_step & 15u;
+
+		for (dy = -fp_r; dy <= fp_r; dy++) {
+			int32_t py = fp_cy + dy;
+			uint32_t *row;
+
+			if (py < 0 || (uint32_t)py >= height)
+				continue;
+			row = pixels + (size_t)(uint32_t)py * row_elems;
+			for (dx = -fp_r; dx <= fp_r; dx++) {
+				int32_t px = fp_cx + dx;
+				int32_t d2 = dx * dx + dy * dy;
+
+				if (px < 0 || (uint32_t)px >= width)
+					continue;
+				if (d2 >= r_min_sq && d2 <= r_max_sq) {
+					uint32_t adx = (uint32_t)(dx >= 0 ? dx : -dx);
+					uint32_t ady = (uint32_t)(dy >= 0 ? dy : -dy);
+					uint32_t oct;
+					uint32_t sub;
+					uint32_t sec;
+
+					if (dx >= 0 && dy >= 0)
+						oct = (adx >= ady) ? 0u : 1u;
+					else if (dx < 0 && dy >= 0)
+						oct = (ady >= adx) ? 2u : 3u;
+					else if (dx < 0 && dy < 0)
+						oct = (adx >= ady) ? 4u : 5u;
+					else
+						oct = (ady >= adx) ? 6u : 7u;
+					sub = ((adx + ady) >> 4) & 1u;
+					sec = ((oct * 2u + sub) + phase) & 3u;
+					if (sec != 3u &&
+					    (((uint32_t)(px + py + (int32_t)shift_step) & 1u) == 0u))
+						row[(uint32_t)px] = 0x0078B8DCu;
+				} else if (d2 >= r_w1_min_sq && d2 <= r_w1_max_sq) {
+					int32_t adx = dx >= 0 ? dx : -dx;
+					int32_t ady = dy >= 0 ? dy : -dy;
+					if (ady > adx &&
+					    (((uint32_t)(dx + dy + (int32_t)shift_step) & 1u) == 0u))
+						row[(uint32_t)px] = 0x00487898u;
+				} else if (d2 >= r_w2_min_sq && d2 <= r_w2_max_sq) {
+					int32_t adx = dx >= 0 ? dx : -dx;
+					int32_t ady = dy >= 0 ? dy : -dy;
+					if (ady > (adx * 3) / 2 &&
+					    (((uint32_t)(dx + dy + (int32_t)shift_step) & 1u) == 0u))
+						row[(uint32_t)px] = 0x00487898u;
+				}
+			}
+		}
+	}
+
+	/* Enforce pure black ultrasonic sensor core (720, 2502) r=24px (oled_hbm_spot == 0) */
+	dijun_native_aod_clamp_fp_core_black(pixels, width, height, stride_bytes,
+		fp_base_cx, fp_base_cy, DIJUN_NATIVE_AOD_FP_CORE_RADIUS);
+
+	if (out_stats != NULL) {
+		for (y = 0u; y < height; y++) {
+			const uint32_t *row = pixels + (size_t)y * row_elems;
+			for (x = 0u; x < width; x++) {
+				uint32_t p = row[x] & 0x00FFFFFFu;
+				if (p != 0u) {
+					uint32_t r = (p >> 16) & 0xFFu;
+					uint32_t g = (p >> 8) & 0xFFu;
+					uint32_t b = p & 0xFFu;
+					uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
+					lit_px++;
+					luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+				}
+			}
+		}
+		memset(out_stats, 0, sizeof(*out_stats));
+		out_stats->total_pixels = total_px;
+		out_stats->lit_pixels = lit_px;
+		out_stats->opr_ppm = lit_px > 0ull ?
+			(uint32_t)((luma_sum * 1000000ull) / (total_px * 255ull)) : 0u;
+		if (lit_px > 0ull && out_stats->opr_ppm == 0u)
+			out_stats->opr_ppm = 1u;
+		out_stats->clock_dx = clk_dx;
+		out_stats->clock_dy = clk_dy;
+		out_stats->fp_cx = fp_cx;
+		out_stats->fp_cy = fp_cy;
+		out_stats->fp_dx = fp_dx;
+		out_stats->fp_dy = fp_dy;
+		out_stats->fp_radius = fp_r;
+		out_stats->center_pixel =
+			pixels[(size_t)(uint32_t)fp_base_cy * row_elems + (uint32_t)fp_base_cx];
+	}
+	return 0;
+}
+
+static int try_render_native_aod_frame_to_fb(struct dijun_vdi *v, uint32_t *dst_pixels,
+	uint32_t stride_bytes, int show_fp_ring, struct dijun_aod_render_stats *out_stats)
+{
+	struct dijun_native_aod_staged_frame local_staged;
+	const struct dijun_native_aod_staged_frame *staged = NULL;
+	int owns_local = 0;
+	const uint32_t *src_pixels;
+	uint32_t max_opr;
+	uint32_t dst_row_elems;
+	int32_t clk_dx = 0, clk_dy = 0;
+	uint32_t y, x;
+	uint64_t lit_pixels = 0ull;
+	uint64_t luma_sum = 0ull;
+	uint32_t actual_opr_ppm;
+	int rc;
+
+	if (v == NULL || dst_pixels == NULL ||
+	    v->fb_width != DIJUN_NATIVE_AOD_WIDTH ||
+	    v->fb_height != DIJUN_NATIVE_AOD_HEIGHT ||
+	    stride_bytes < DIJUN_NATIVE_AOD_STRIDE_BYTES ||
+	    (stride_bytes & 3u) != 0u)
+		return -EINVAL;
+
+	max_opr = v->native_aod_max_opr_ppm > 0u ?
+		v->native_aod_max_opr_ppm : DIJUN_NATIVE_AOD_OPR_MAX_PPM;
+	if (max_opr > DIJUN_NATIVE_AOD_OPR_HARD_PPM)
+		max_opr = DIJUN_NATIVE_AOD_OPR_HARD_PPM;
+
+	if (v->native_aod_staged != NULL) {
+		/* R4P10 P1-05 fast path: 18MB read/CRC already verified outside state.lock */
+		staged = v->native_aod_staged;
+		if (!staged->valid || staged->pixels == NULL)
+			return staged->stage_rc != 0 ? staged->stage_rc : -ENOENT;
+		if (v->native_aod_frame_seq != 0u && staged->frame_seq < v->native_aod_frame_seq)
+			return -ESTALE;
+	} else {
+		uint64_t max_age_ns = v->native_aod_max_age_ns > 0ull ?
+			v->native_aod_max_age_ns : DIJUN_NATIVE_AOD_MAX_AGE_NS;
+		memset(&local_staged, 0, sizeof(local_staged));
+		rc = dijun_vdi_native_aod_stage_frame_unlocked(native_aod_frame_path(v),
+			max_opr, max_age_ns, dijun_sys_now_ns(), &local_staged);
+		if (rc != 0)
+			return rc;
+		staged = &local_staged;
+		owns_local = 1;
+	}
+
+	src_pixels = staged->pixels;
+
+	/* Blit with even-aligned Lissajous anti-burn-in offset and recompute real OPR */
+	native_aod_lissajous_offset(v->aod_shift_step, &clk_dx, &clk_dy);
+	clk_dx &= ~1;
+	clk_dy &= ~1;
+	dst_row_elems = stride_bytes / 4u;
+	for (y = 0u; y < DIJUN_NATIVE_AOD_HEIGHT; y++)
+		memset(dst_pixels + (size_t)y * dst_row_elems, 0,
+			(size_t)DIJUN_NATIVE_AOD_WIDTH * sizeof(uint32_t));
+
+	for (y = 0u; y < DIJUN_NATIVE_AOD_HEIGHT; y++) {
+		int32_t sy = (int32_t)y - clk_dy;
+		const uint32_t *srow;
+		uint32_t *drow;
+
+		if (sy < 0 || sy >= (int32_t)DIJUN_NATIVE_AOD_HEIGHT)
+			continue;
+		srow = src_pixels + (size_t)(uint32_t)sy * DIJUN_NATIVE_AOD_WIDTH;
+		drow = dst_pixels + (size_t)y * dst_row_elems;
+		for (x = 0u; x < DIJUN_NATIVE_AOD_WIDTH; x++) {
+			int32_t sx = (int32_t)x - clk_dx;
+			uint32_t px;
+
+			if (sx < 0 || sx >= (int32_t)DIJUN_NATIVE_AOD_WIDTH)
+				continue;
+			px = srow[(uint32_t)sx] & 0x00FFFFFFu;
+			if (px != 0u) {
+				uint32_t r = (px >> 16) & 0xFFu;
+				uint32_t g = (px >> 8) & 0xFFu;
+				uint32_t b = px & 0xFFu;
+				uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
+				drow[x] = px;
+				lit_pixels++;
+				luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+			}
+		}
+	}
+
+	/* Re-clamp Goodix ultrasonic FP center (720, 2502) r=24px after Lissajous shift */
+	dijun_native_aod_clamp_fp_core_black(dst_pixels,
+		DIJUN_NATIVE_AOD_WIDTH, DIJUN_NATIVE_AOD_HEIGHT, stride_bytes,
+		DIJUN_NATIVE_AOD_FP_CX, DIJUN_NATIVE_AOD_FP_CY,
+		DIJUN_NATIVE_AOD_FP_CORE_RADIUS);
+
+	if (lit_pixels == 0ull) {
+		if (owns_local)
+			dijun_vdi_native_aod_stage_free(&local_staged);
+		return -ENODATA;
+	}
+	actual_opr_ppm = (uint32_t)((luma_sum * 1000000ull) /
+		((uint64_t)DIJUN_NATIVE_AOD_PIXEL_COUNT * 255ull));
+	if (actual_opr_ppm == 0u)
+		actual_opr_ppm = 1u;
+	if (actual_opr_ppm > max_opr) {
+		if (owns_local)
+			dijun_vdi_native_aod_stage_free(&local_staged);
+		return -E2BIG;
+	}
+
+	rc = native_aod_overlay_ultrasonic_fp_ring(dst_pixels,
+		DIJUN_NATIVE_AOD_WIDTH, DIJUN_NATIVE_AOD_HEIGHT,
+		stride_bytes, v->aod_shift_step, show_fp_ring, out_stats);
+	if (rc != 0) {
+		if (owns_local)
+			dijun_vdi_native_aod_stage_free(&local_staged);
+		return rc;
+	}
+
+	v->native_aod_latched_seq = staged->frame_seq;
+	v->native_aod_last_used = 1u;
+	v->native_aod_hit_count++;
+	if (!owns_local)
+		v->native_aod_staged_hit_count++;
+	if (owns_local)
+		dijun_vdi_native_aod_stage_free(&local_staged);
+	return 0;
+}
+
+static int ensure_aod_rendered_fb_ex(struct dijun_vdi *v, int include_aod_base,
+	int include_fp_anim, uint32_t fp_frame_idx, uint32_t *out_fb_id)
 {
 	struct drm_mode_create_dumb create;
 	struct drm_mode_map_dumb map;
 	struct drm_mode_fb_cmd2 fb;
 	struct dijun_aod_frame_info info;
 	struct dijun_aod_render_stats stats;
+	struct dijun_aod_fp_anim_stats fp_stats;
 	uint32_t slot;
 	void *base;
 	int err = 0;
@@ -2974,6 +4189,8 @@ static int ensure_aod_rendered_fb(struct dijun_vdi *v, uint32_t *out_fb_id)
 		v->aod_pitch[slot] = create.pitch;
 		v->aod_dumb_size[slot] = create.size;
 		v->aod_fb_id[slot] = fb.fb_id;
+		v->fp_anim_base_valid[slot] = 0u;
+		v->fp_anim_dirty_valid[slot] = 0u;
 	}
 
 	memset(&map, 0, sizeof(map));
@@ -2985,26 +4202,206 @@ static int ensure_aod_rendered_fb(struct dijun_vdi *v, uint32_t *out_fb_id)
 	if (base == MAP_FAILED)
 		return -errno;
 
-	dijun_aod_sample_env_info(v->aod_shift_step, &info);
-	if (v->aod_battery_pct > 0u && v->aod_battery_pct <= 100u)
-		info.battery_pct = v->aod_battery_pct;
-	if (v->aod_charging <= 1u)
-		info.charging = v->aod_charging;
-	info.show_fp_ring = 1u;
-
+	memset(&info, 0, sizeof(info));
 	memset(&stats, 0, sizeof(stats));
-	rrc = dijun_aod_render_frame((uint32_t *)base, v->fb_width, v->fb_height,
-		v->aod_pitch[slot], &info, &stats);
+	memset(&fp_stats, 0, sizeof(fp_stats));
+	if (include_fp_anim) {
+		uint32_t env_key = 0u;
+		int can_partial = 0;
+		int32_t nx0 = 0, ny0 = 0, nx1 = 0, ny1 = 0;
+
+		if (include_aod_base) {
+			if (v->fp_anim_base_valid[slot] && v->aod_battery_pct > 0u &&
+			    v->aod_battery_pct <= 100u) {
+				time_t now_sec = time(NULL);
+				struct tm tm_val;
+
+				info.month = 1u;
+				info.mday = 1u;
+				info.battery_pct = v->aod_battery_pct;
+				info.charging = v->aod_charging <= 1u ? v->aod_charging : 0u;
+				info.show_fp_ring = 0u;
+				info.shift_step = v->aod_shift_step;
+				if (now_sec > 0 && localtime_r(&now_sec, &tm_val) != NULL) {
+					info.hour = (uint8_t)(tm_val.tm_hour >= 0 ? (tm_val.tm_hour % 24) : 0);
+					info.minute = (uint8_t)(tm_val.tm_min >= 0 ? (tm_val.tm_min % 60) : 0);
+					info.month = (uint8_t)((tm_val.tm_mon >= 0 && tm_val.tm_mon < 12) ? (tm_val.tm_mon + 1) : 1);
+					info.mday = (uint8_t)((tm_val.tm_mday >= 1 && tm_val.tm_mday <= 31) ? tm_val.tm_mday : 1);
+					info.wday = (uint8_t)((tm_val.tm_wday >= 0 && tm_val.tm_wday <= 6) ? tm_val.tm_wday : 0);
+				}
+			} else {
+				dijun_aod_sample_env_info(v->aod_shift_step, &info);
+				if (v->aod_battery_pct > 0u && v->aod_battery_pct <= 100u)
+					info.battery_pct = v->aod_battery_pct;
+				if (v->aod_charging <= 1u)
+					info.charging = v->aod_charging;
+				info.show_fp_ring = 0u;
+			}
+			env_key = ((uint32_t)info.hour << 24u) | ((uint32_t)info.minute << 16u) |
+				((uint32_t)info.battery_pct << 8u) |
+				(((uint32_t)(info.mday & 0x3Fu)) << 2u) |
+				((uint32_t)info.charging & 0x03u);
+		}
+		can_partial = (v->fp_anim_base_valid[slot] != 0u &&
+			v->fp_anim_dirty_valid[slot] != 0u &&
+			v->fp_anim_base_with_aod[slot] == (uint8_t)(include_aod_base ? 1u : 0u) &&
+			v->fp_anim_base_shift_step[slot] == v->aod_shift_step &&
+			v->fp_anim_base_width[slot] == v->fb_width &&
+			v->fp_anim_base_height[slot] == v->fb_height &&
+			v->fp_anim_base_native_seq[slot] ==
+				(v->native_aod_frame_active ? v->native_aod_frame_seq : 0u) &&
+			(!include_aod_base ||
+			 (v->fp_anim_base_env_key[slot] == env_key &&
+			  v->fp_anim_dirty_y0[slot] > (int32_t)((v->fb_height * 45u) / 100u)))) ? 1 : 0;
+		if (can_partial) {
+			rrc = dijun_aod_fp_anim_composite_dirty_xrgb8888(&v->fp_anim_cache,
+				fp_frame_idx, (uint32_t *)base, v->fb_width, v->fb_height,
+				v->aod_pitch[slot], 1,
+				v->fp_anim_dirty_x0[slot], v->fp_anim_dirty_y0[slot],
+				v->fp_anim_dirty_x1[slot], v->fp_anim_dirty_y1[slot],
+				&nx0, &ny0, &nx1, &ny1, &fp_stats);
+			if (rrc == 0) {
+				v->fp_anim_dirty_x0[slot] = nx0;
+				v->fp_anim_dirty_y0[slot] = ny0;
+				v->fp_anim_dirty_x1[slot] = nx1;
+				v->fp_anim_dirty_y1[slot] = ny1;
+				v->fp_anim_partial_blits++;
+				if (include_aod_base)
+					stats = v->aod_last_stats;
+			} else {
+				v->fp_anim_base_valid[slot] = 0u;
+				v->fp_anim_dirty_valid[slot] = 0u;
+			}
+		} else {
+			if (include_aod_base) {
+				info.show_fp_ring = 0u;
+				if (v->native_aod_frame_active != 0u) {
+					rrc = try_render_native_aod_frame_to_fb(v, (uint32_t *)base,
+						v->aod_pitch[slot], 0, &stats);
+					if (rrc != 0) {
+						v->native_aod_fallback_count++;
+						v->native_aod_last_used = 0u;
+						vdi_log("native-aod-fallback fp_anim=1 rc=%d -> pure-black-clock", rrc);
+						rrc = dijun_aod_render_frame((uint32_t *)base, v->fb_width, v->fb_height,
+							v->aod_pitch[slot], &info, &stats);
+					}
+				} else {
+					v->native_aod_last_used = 0u;
+					rrc = dijun_aod_render_frame((uint32_t *)base, v->fb_width, v->fb_height,
+						v->aod_pitch[slot], &info, &stats);
+				}
+			} else {
+				uint32_t y;
+				uint32_t row_elems = v->aod_pitch[slot] / 4u;
+				for (y = 0u; y < v->fb_height; y++)
+					memset((uint32_t *)base + (size_t)y * row_elems, 0,
+						(size_t)v->fb_width * sizeof(uint32_t));
+				rrc = 0;
+			}
+			if (rrc == 0) {
+				rrc = dijun_aod_fp_anim_composite_dirty_xrgb8888(&v->fp_anim_cache,
+					fp_frame_idx, (uint32_t *)base, v->fb_width, v->fb_height,
+					v->aod_pitch[slot], 0, 0, 0, 0, 0,
+					&nx0, &ny0, &nx1, &ny1, &fp_stats);
+			}
+			if (rrc == 0) {
+				v->fp_anim_base_valid[slot] = 1u;
+				v->fp_anim_base_with_aod[slot] = include_aod_base ? 1u : 0u;
+				v->fp_anim_base_shift_step[slot] = v->aod_shift_step;
+				v->fp_anim_base_width[slot] = v->fb_width;
+				v->fp_anim_base_height[slot] = v->fb_height;
+				v->fp_anim_base_env_key[slot] = env_key;
+				v->fp_anim_base_native_seq[slot] =
+					v->native_aod_frame_active ? v->native_aod_frame_seq : 0u;
+				v->fp_anim_dirty_valid[slot] = 1u;
+				v->fp_anim_dirty_x0[slot] = nx0;
+				v->fp_anim_dirty_y0[slot] = ny0;
+				v->fp_anim_dirty_x1[slot] = nx1;
+				v->fp_anim_dirty_y1[slot] = ny1;
+			} else {
+				v->fp_anim_base_valid[slot] = 0u;
+				v->fp_anim_dirty_valid[slot] = 0u;
+			}
+		}
+	} else {
+		v->fp_anim_base_valid[slot] = 0u;
+		v->fp_anim_dirty_valid[slot] = 0u;
+		v->fp_anim_base_native_seq[slot] = 0u;
+		if (v->native_aod_frame_active != 0u) {
+			rrc = try_render_native_aod_frame_to_fb(v, (uint32_t *)base,
+				v->aod_pitch[slot], 1, &stats);
+			if (rrc != 0) {
+				v->native_aod_fallback_count++;
+				v->native_aod_last_used = 0u;
+				vdi_log("native-aod-fallback fp_anim=0 rc=%d -> pure-black-clock", rrc);
+				dijun_aod_sample_env_info(v->aod_shift_step, &info);
+				if (v->aod_battery_pct > 0u && v->aod_battery_pct <= 100u)
+					info.battery_pct = v->aod_battery_pct;
+				if (v->aod_charging <= 1u)
+					info.charging = v->aod_charging;
+				info.show_fp_ring = 1u;
+				rrc = dijun_aod_render_frame((uint32_t *)base, v->fb_width, v->fb_height,
+					v->aod_pitch[slot], &info, &stats);
+			}
+		} else {
+			v->native_aod_last_used = 0u;
+			dijun_aod_sample_env_info(v->aod_shift_step, &info);
+			if (v->aod_battery_pct > 0u && v->aod_battery_pct <= 100u)
+				info.battery_pct = v->aod_battery_pct;
+			if (v->aod_charging <= 1u)
+				info.charging = v->aod_charging;
+			info.show_fp_ring = 1u;
+			rrc = dijun_aod_render_frame((uint32_t *)base, v->fb_width, v->fb_height,
+				v->aod_pitch[slot], &info, &stats);
+		}
+	}
+	/*
+	 * R4P10 P0-11: Final unconditional pre-commit ultrasonic FP core disc guard.
+	 * After ALL dynamic FP animations, dirty-rect composites, native AOD overlays,
+	 * and anti-burn-in shifts complete, enforce pure black 0x00000000 across the
+	 * entire r=24px disc at physical (720, 2502) before munmap & DRM atomic commit.
+	 */
+	if (rrc == 0) {
+		int32_t fcx = (v->fb_width == DIJUN_AOD_PANEL_REF_W &&
+			v->fb_height == DIJUN_AOD_PANEL_REF_H) ?
+			DIJUN_AOD_FP_REF_CX : (int32_t)(v->fb_width / 2u);
+		int32_t fcy = (v->fb_width == DIJUN_AOD_PANEL_REF_W &&
+			v->fb_height == DIJUN_AOD_PANEL_REF_H) ?
+			DIJUN_AOD_FP_REF_CY :
+			(int32_t)(((uint64_t)v->fb_height * DIJUN_AOD_FP_CENTER_Y_THOUSANDTH +
+				500ull) / 1000ull);
+		int32_t fcr = (v->fb_width == DIJUN_AOD_PANEL_REF_W &&
+			v->fb_height == DIJUN_AOD_PANEL_REF_H) ?
+			DIJUN_NATIVE_AOD_FP_CORE_RADIUS :
+			(int32_t)(((uint64_t)v->fb_width * (uint64_t)DIJUN_NATIVE_AOD_FP_CORE_RADIUS +
+				(uint64_t)(DIJUN_AOD_PANEL_REF_W / 2u)) /
+				(uint64_t)DIJUN_AOD_PANEL_REF_W);
+		if (fcr < 1)
+			fcr = 1;
+		dijun_native_aod_clamp_fp_core_black((uint32_t *)base,
+			v->fb_width, v->fb_height, v->aod_pitch[slot], fcx, fcy, fcr);
+		stats.center_pixel = 0u;
+		fp_stats.center_pixel = 0u;
+	}
 	(void)dijun_sys_munmap(base, (size_t)v->aod_dumb_size[slot]);
 	if (rrc != 0)
 		return rrc;
 
 	v->aod_front_idx = slot;
-	v->aod_last_stats = stats;
-	v->aod_last_opr_ppm = stats.opr_ppm;
+	if (!include_fp_anim || include_aod_base) {
+		v->aod_last_stats = stats;
+		v->aod_last_opr_ppm = stats.opr_ppm;
+	}
+	if (include_fp_anim)
+		v->fp_anim_last_stats = fp_stats;
 	if (out_fb_id != NULL)
 		*out_fb_id = v->aod_fb_id[slot];
 	return 0;
+}
+
+static int ensure_aod_rendered_fb(struct dijun_vdi *v, uint32_t *out_fb_id)
+{
+	return ensure_aod_rendered_fb_ex(v, 1, 0, 0u, out_fb_id);
 }
 
 /* ---------- atomic ---------- */
@@ -3054,6 +4451,316 @@ static int request_add(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 	return 0;
 }
 
+/* ---------- R4P10-W5 P2 / R4P10-S2 P1-16 & P2-04: 4 KiB Lockless Seqlock Frame Telemetry ---------- */
+
+#define DIJUN_FT_RETRY_COOLDOWN_NS 5000000000ULL /* 5s backoff if /data/vendor/dijun unavailable */
+#define DIJUN_FT_MIN_FRAME_NS 1000000ULL         /* 1 ms lower bound */
+#define DIJUN_FT_MAX_FRAME_NS 500000000ULL       /* 500 ms idle gap reset threshold */
+
+static pthread_mutex_t g_frame_telemetry_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_frame_telemetry_gen = 0u;
+static struct dijun_vdi *g_frame_telemetry_owner = NULL;
+static char g_frame_telemetry_owner_path[256] = {0};
+
+static const char *frame_telemetry_path_for(const struct dijun_vdi *v)
+{
+	if (v != NULL && v->frame_telemetry_path_override[0] != '\0')
+		return v->frame_telemetry_path_override;
+	return DIJUN_FRAME_TELEMETRY_PATH;
+}
+
+static uint32_t frame_telemetry_make_epoch_locked(void)
+{
+	uint32_t pid_part = ((uint32_t)getpid()) & 0xFFFFu;
+	uint32_t gen_part;
+
+	g_frame_telemetry_gen++;
+	gen_part = g_frame_telemetry_gen & 0xFFFFu;
+	if (gen_part == 0u) {
+		g_frame_telemetry_gen++;
+		gen_part = 1u;
+	}
+	return (pid_part << 16) | gen_part;
+}
+
+static void frame_telemetry_write_monotonic_locked(struct dijun_vdi *v,
+	struct dijun_frame_telemetry_page *page,
+	const struct dijun_frame_telemetry_sample *s)
+{
+	uint32_t cur_seq;
+	uint32_t base_seq;
+
+	if (v == NULL || page == NULL || s == NULL)
+		return;
+
+	cur_seq = __atomic_load_n(&page->seq, __ATOMIC_ACQUIRE);
+	base_seq = ((cur_seq & 1u) != 0u) ? (cur_seq + 1u) : cur_seq;
+	if (v->frame_telemetry_last_seq != 0u && base_seq < v->frame_telemetry_last_seq)
+		base_seq = v->frame_telemetry_last_seq;
+	if (base_seq >= 0xFFFFFFFCu)
+		base_seq = 0u;
+
+	__atomic_store_n(&page->seq, base_seq + 1u, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_ACQ_REL);
+
+	__atomic_store_n(&page->magic, DIJUN_FRAME_TELEMETRY_MAGIC, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->version, DIJUN_FRAME_TELEMETRY_VERSION, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->reserved0, v->frame_telemetry_writer_epoch, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->commit_ts_ns, s->commit_ts_ns, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->present_ts_ns, s->present_ts_ns, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->actual_frame_ns, s->actual_frame_ns, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->target_period_ns, s->target_period_ns, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->active_refresh_hz, s->active_refresh_hz, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->jank_streak, s->jank_streak, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->surface_layer_count, s->surface_layer_count, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->display_power_on, s->display_power_on, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->total_commits, s->total_commits, __ATOMIC_RELAXED);
+	__atomic_store_n(&page->total_janks, s->total_janks, __ATOMIC_RELAXED);
+
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	__atomic_store_n(&page->seq, base_seq + 2u, __ATOMIC_RELEASE);
+	v->frame_telemetry_last_seq = base_seq + 2u;
+}
+
+static void frame_telemetry_publish_power_off_locked(struct dijun_vdi *v)
+{
+	struct dijun_frame_telemetry_sample s;
+	uint64_t now_ns;
+
+	if (v == NULL || v->is_external || v->frame_telemetry_page == NULL)
+		return;
+	now_ns = dijun_sys_now_ns();
+	memset(&s, 0, sizeof(s));
+	s.commit_ts_ns = now_ns;
+	s.present_ts_ns = now_ns;
+	s.active_refresh_hz = 0u;
+	s.jank_streak = 0u;
+	s.surface_layer_count = 0u;
+	s.display_power_on = 0u;
+	s.total_commits = v->frame_telemetry_total_commits;
+	s.total_janks = v->frame_telemetry_total_janks;
+	v->frame_telemetry_jank_streak = 0u;
+	frame_telemetry_write_monotonic_locked(v, v->frame_telemetry_page, &s);
+}
+
+static void frame_telemetry_unmap(struct dijun_vdi *v)
+{
+	if (v == NULL)
+		return;
+	pthread_mutex_lock(&g_frame_telemetry_mu);
+	if (v->frame_telemetry_page != NULL) {
+		frame_telemetry_publish_power_off_locked(v);
+		(void)munmap(v->frame_telemetry_page, DIJUN_FRAME_TELEMETRY_PAGE_BYTES);
+		v->frame_telemetry_page = NULL;
+	}
+	if (g_frame_telemetry_owner == v) {
+		g_frame_telemetry_owner = NULL;
+		g_frame_telemetry_owner_path[0] = '\0';
+	}
+	v->frame_telemetry_last_try_ns = 0ULL;
+	v->frame_telemetry_last_present_ns = 0ULL;
+	v->frame_telemetry_total_commits = 0ULL;
+	v->frame_telemetry_total_janks = 0ULL;
+	v->frame_telemetry_jank_streak = 0u;
+	v->frame_telemetry_writer_epoch = 0u;
+	v->frame_telemetry_last_seq = 0u;
+	pthread_mutex_unlock(&g_frame_telemetry_mu);
+}
+
+void dijun_vdi_set_frame_telemetry_path(struct dijun_vdi *v, const char *path)
+{
+	if (v == NULL)
+		return;
+	frame_telemetry_unmap(v);
+	pthread_mutex_lock(&g_frame_telemetry_mu);
+	if (path != NULL && path[0] != '\0') {
+		(void)snprintf(v->frame_telemetry_path_override,
+			sizeof(v->frame_telemetry_path_override), "%s", path);
+	} else {
+		v->frame_telemetry_path_override[0] = '\0';
+	}
+	pthread_mutex_unlock(&g_frame_telemetry_mu);
+}
+
+static struct dijun_frame_telemetry_page *frame_telemetry_ensure_mapped_locked(
+	struct dijun_vdi *v, uint64_t now_ns)
+{
+	const char *path;
+	int fd;
+	struct stat st;
+	struct stat lst;
+	void *mapped;
+	struct dijun_frame_telemetry_page *page;
+	struct dijun_frame_telemetry_sample clean_reset;
+
+	if (v == NULL || v->is_external)
+		return NULL;
+	if (v->frame_telemetry_page != NULL)
+		return v->frame_telemetry_page;
+	if (v->frame_telemetry_last_try_ns != 0ULL &&
+	    now_ns >= v->frame_telemetry_last_try_ns &&
+	    (now_ns - v->frame_telemetry_last_try_ns) < DIJUN_FT_RETRY_COOLDOWN_NS) {
+		return NULL;
+	}
+	v->frame_telemetry_last_try_ns = now_ns > 0ULL ? now_ns : 1ULL;
+
+	path = frame_telemetry_path_for(v);
+	if (path == NULL || path[0] != '/')
+		return NULL;
+
+	/* R4P10 P1-16: Single-writer guard for the same telemetry path inside the process */
+	if (g_frame_telemetry_owner != NULL && g_frame_telemetry_owner != v &&
+	    strcmp(g_frame_telemetry_owner_path, path) == 0) {
+		v->frame_telemetry_write_errors++;
+		return NULL;
+	}
+
+	/* R4P10 P2-04: Never mutate process-global umask(); apply file-level 0640 after identity check */
+	fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
+	if (fd < 0) {
+		v->frame_telemetry_write_errors++;
+		return NULL;
+	}
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		(void)close(fd);
+		v->frame_telemetry_write_errors++;
+		return NULL;
+	}
+	if ((st.st_mode & 07777u) != 0640u) {
+		if (lstat(path, &lst) == 0 && !S_ISLNK(lst.st_mode) &&
+		    lst.st_dev == st.st_dev && lst.st_ino == st.st_ino) {
+			(void)chmod(path, 0640);
+		}
+	}
+	if ((uint64_t)st.st_size != DIJUN_FRAME_TELEMETRY_PAGE_BYTES) {
+		if (ftruncate(fd, (off_t)DIJUN_FRAME_TELEMETRY_PAGE_BYTES) != 0) {
+			(void)close(fd);
+			v->frame_telemetry_write_errors++;
+			return NULL;
+		}
+	}
+	mapped = mmap(NULL, DIJUN_FRAME_TELEMETRY_PAGE_BYTES,
+		PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	(void)close(fd);
+	if (mapped == MAP_FAILED) {
+		v->frame_telemetry_write_errors++;
+		return NULL;
+	}
+
+	page = (struct dijun_frame_telemetry_page *)mapped;
+	v->frame_telemetry_page = page;
+	v->frame_telemetry_writer_epoch = frame_telemetry_make_epoch_locked();
+	v->frame_telemetry_last_seq = 0u;
+	g_frame_telemetry_owner = v;
+	(void)snprintf(g_frame_telemetry_owner_path, sizeof(g_frame_telemetry_owner_path), "%s", path);
+
+	/* R4P10 P1-16: Startup reset clears any stale cross-boot telemetry payload while keeping
+	 * seqlock counter strictly monotonic (no regression and no residual odd torn state). */
+	memset(&clean_reset, 0, sizeof(clean_reset));
+	frame_telemetry_write_monotonic_locked(v, page, &clean_reset);
+	return page;
+}
+
+int dijun_vdi_publish_frame_telemetry_now(struct dijun_vdi *v,
+	uint64_t commit_ts_ns, uint64_t present_ts_ns,
+	uint32_t refresh_hz, uint32_t layer_count, uint32_t power_on)
+{
+	struct dijun_frame_telemetry_page *page;
+	struct dijun_frame_telemetry_sample s;
+	uint32_t hz = refresh_hz;
+	uint64_t target_ns;
+	uint64_t actual_ns;
+
+	if (v == NULL || v->is_external)
+		return 0;
+
+	pthread_mutex_lock(&g_frame_telemetry_mu);
+	page = frame_telemetry_ensure_mapped_locked(v, present_ts_ns);
+	if (page == NULL) {
+		pthread_mutex_unlock(&g_frame_telemetry_mu);
+		return -ENOENT;
+	}
+
+	if (power_on == 0u) {
+		memset(&s, 0, sizeof(s));
+		s.commit_ts_ns = commit_ts_ns;
+		s.present_ts_ns = present_ts_ns;
+		s.active_refresh_hz = 0u;
+		s.jank_streak = 0u;
+		s.surface_layer_count = 0u;
+		s.display_power_on = 0u;
+		s.total_commits = v->frame_telemetry_total_commits;
+		s.total_janks = v->frame_telemetry_total_janks;
+		v->frame_telemetry_jank_streak = 0u;
+		frame_telemetry_write_monotonic_locked(v, page, &s);
+		pthread_mutex_unlock(&g_frame_telemetry_mu);
+		return 0;
+	}
+
+	if (hz < 24u || hz > 144u)
+		hz = 60u;
+	target_ns = 1000000000ULL / (uint64_t)hz;
+
+	if (v->frame_telemetry_last_present_ns > 0ULL &&
+	    present_ts_ns > v->frame_telemetry_last_present_ns) {
+		uint64_t delta = present_ts_ns - v->frame_telemetry_last_present_ns;
+		if (delta > DIJUN_FT_MAX_FRAME_NS) {
+			actual_ns = target_ns;
+			v->frame_telemetry_jank_streak = 0u;
+		} else {
+			if (delta < DIJUN_FT_MIN_FRAME_NS)
+				delta = DIJUN_FT_MIN_FRAME_NS;
+			actual_ns = delta;
+		}
+	} else {
+		actual_ns = target_ns;
+		v->frame_telemetry_jank_streak = 0u;
+	}
+	v->frame_telemetry_last_present_ns = present_ts_ns;
+	v->frame_telemetry_total_commits++;
+
+	if (actual_ns > target_ns + (target_ns / 10ULL)) {
+		v->frame_telemetry_jank_streak++;
+		v->frame_telemetry_total_janks++;
+	} else {
+		v->frame_telemetry_jank_streak = 0u;
+	}
+
+	s.commit_ts_ns = commit_ts_ns;
+	s.present_ts_ns = present_ts_ns;
+	s.actual_frame_ns = actual_ns;
+	s.target_period_ns = target_ns;
+	s.active_refresh_hz = hz;
+	s.jank_streak = v->frame_telemetry_jank_streak;
+	s.surface_layer_count = layer_count;
+	s.display_power_on = 1u;
+	s.total_commits = v->frame_telemetry_total_commits;
+	s.total_janks = v->frame_telemetry_total_janks;
+	frame_telemetry_write_monotonic_locked(v, page, &s);
+	pthread_mutex_unlock(&g_frame_telemetry_mu);
+	return 0;
+}
+
+static void frame_telemetry_on_commit_ok(struct dijun_vdi *v, uint64_t commit_ts_ns)
+{
+	uint64_t present_ts_ns;
+	uint64_t period_ns;
+	uint32_t hz = 60u;
+	uint32_t layers;
+
+	if (v == NULL || v->is_external)
+		return;
+	present_ts_ns = dijun_sys_now_ns();
+	if (commit_ts_ns == 0ULL)
+		commit_ts_ns = present_ts_ns;
+	period_ns = dijun_vdi_get_vblank_period_ns(v);
+	if (period_ns >= 5000000ULL && period_ns <= 50000000ULL)
+		hz = (uint32_t)((1000000000ULL + (period_ns / 2ULL)) / period_ns);
+	layers = v->last_commit_was_layers ? v->last_layer_count : 1u;
+	(void)dijun_vdi_publish_frame_telemetry_now(v, commit_ts_ns, present_ts_ns,
+		hz, layers, (v->powered_on && !v->aod_active) ? 1u : 0u);
+}
+
 static int request_commit(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 	uint32_t flags, const char *tag)
 {
@@ -3061,6 +4768,7 @@ static int request_commit(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 	int err = 0;
 	int rc;
 	int before = (int)v->commit_count;
+	uint64_t commit_ts_ns = 0ULL;
 
 	memset(&atomic, 0, sizeof(atomic));
 	atomic.flags = flags;
@@ -3071,8 +4779,13 @@ static int request_commit(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 	atomic.prop_values_ptr = (uint64_t)(uintptr_t)req->values;
 	atomic.user_data = 0;
 
-	if ((flags & DRM_MODE_ATOMIC_TEST_ONLY) == 0)
+	if ((flags & DRM_MODE_ATOMIC_TEST_ONLY) == 0) {
 		v->commit_count = (uint32_t)before + 1;
+		if (!v->is_external &&
+		    (strcmp(tag, "overlay") == 0 || strcmp(tag, "client") == 0 ||
+		     strcmp(tag, "overlay-modeset") == 0 || strcmp(tag, "client-modeset") == 0))
+			commit_ts_ns = dijun_sys_now_ns();
+	}
 	rc = io(v->fd, DRM_IOCTL_MODE_ATOMIC, &atomic, &err);
 	if (rc != 0) {
 		v->commit_count = (uint32_t)before;
@@ -3098,8 +4811,10 @@ static int request_commit(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 			v->test_only_pass_count++;
 		return 0;
 	}
-	if (strcmp(tag, "overlay") == 0 || strcmp(tag, "client") == 0) {
+	if (strcmp(tag, "overlay") == 0 || strcmp(tag, "client") == 0 ||
+	    strcmp(tag, "overlay-modeset") == 0 || strcmp(tag, "client-modeset") == 0) {
 		v->frame_commit_count++;
+		frame_telemetry_on_commit_ok(v, commit_ts_ns);
 		if (v->frame_commit_count <= DIJUN_VDI_FRAME_LOG_BURST ||
 			(v->frame_commit_count % DIJUN_VDI_FRAME_LOG_PERIOD) == 0u) {
 			vdi_log("commit %s seq=%u frames=%u flags=0x%x ok objects=%d props=%d mode=%ux%u modesets=%u coalesced=%u",
@@ -3229,6 +4944,21 @@ static int add_xring_crtc_props_ex(struct dijun_vdi *v, struct dijun_vdi_atomic_
 		if (rc == 0 && v->crtc_color_matrix_en_prop != 0u)
 			rc = request_add(v, req, v->crtc_id, v->crtc_color_matrix_en_prop, 0ull);
 	}
+	if (rc == 0 && !v->is_external && width > 0 && height > 0 &&
+	    (v->post_3dlut_en || v->post_3dlut_dirty) &&
+	    v->crtc_post_3dlut_en_prop != 0u) {
+		int hdr_bypass = ((v->color_gamut >= 8 && v->color_gamut <= 10) ||
+			v->hdr_meta_active || v->spatial_dap_vision_active ||
+			v->hdr_vivid_active || v->peak_hdr_hw_enabled) ? 1 : 0;
+		uint64_t lut_en = (v->post_3dlut_en && v->post_3dlut_blob != 0u &&
+			v->crtc_post_3dlut_prop != 0u &&
+			!bypass_postpq_pos_offset && !hdr_bypass) ? 1ull : 0ull;
+
+		rc = request_add(v, req, v->crtc_id, v->crtc_post_3dlut_en_prop, lut_en);
+		if (rc == 0 && lut_en != 0ull)
+			rc = request_add(v, req, v->crtc_id, v->crtc_post_3dlut_prop,
+				(uint64_t)v->post_3dlut_blob);
+	}
 	if (rc == 0 && v->crtc_frame_no_prop != 0) {
 		v->xring_frame_no++;
 		rc = request_add(v, req, v->crtc_id, v->crtc_frame_no_prop,
@@ -3266,7 +4996,7 @@ static int add_hdr_connector_props(struct dijun_vdi *v, struct dijun_vdi_atomic_
 
 static int add_xring_plane_props_full(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 	uint32_t plane_idx, uint32_t plane_id, uint32_t ext_prop, uint32_t sharefd_prop,
-	uint32_t sram_prop, uint32_t cmdlist_prop, int32_t rch_id,
+	uint32_t sram_prop, uint32_t rch_id_prop, uint32_t cmdlist_prop, int32_t rch_id,
 	int is_linear_planar_yuv, int is_10bit, int32_t width, int32_t dma_fd)
 {
 	uint32_t slot = plane_idx < DIJUN_VDI_MAX_PLANES ? plane_idx : 0u;
@@ -3277,7 +5007,20 @@ static int add_xring_plane_props_full(struct dijun_vdi *v, struct dijun_vdi_atom
 	if (ext_prop != 0)
 		rc = request_add(v, req, plane_id, ext_prop,
 			(uint64_t)(uintptr_t)&v->plane_ext[slot]);
-	if (rc == 0 && cmdlist_prop != 0 && rch_id >= 0 && rch_id < (int32_t)DIJUN_RCH_COUNT)
+	if (rch_id >= (int32_t)DIJUN_RCH_COUNT) {
+		vdi_log("plane-rch-id out-of-range plane=%u rch=%d", plane_id, rch_id);
+		return -EINVAL;
+	}
+	if (rc == 0 && rch_id >= 0) {
+		if (rch_id_prop != 0u) {
+			rc = request_add(v, req, plane_id, rch_id_prop, (uint64_t)(uint32_t)rch_id);
+		} else if (!v->rch_id_prop_absent_logged) {
+			v->rch_id_prop_absent_logged = 1u;
+			vdi_log("plane-rch-id-prop absent on commit plane=%u rch=%d (fail-soft skip)",
+				plane_id, rch_id);
+		}
+	}
+	if (rc == 0 && cmdlist_prop != 0 && rch_id >= 0)
 		rc = request_add(v, req, plane_id, cmdlist_prop,
 			dijun_dpu_encode_rch_cmdlist_prop((uint8_t)rch_id));
 	if (rc == 0 && sharefd_prop != 0)
@@ -3296,25 +5039,11 @@ static int add_xring_plane_props_full(struct dijun_vdi *v, struct dijun_vdi_atom
 	return rc;
 }
 
-static int add_xring_plane_props_ex(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
-	uint32_t plane_idx, uint32_t plane_id, uint32_t ext_prop, uint32_t sharefd_prop,
-	uint32_t sram_prop, int is_linear_planar_yuv, int32_t dma_fd)
-{
-	uint32_t cmdlist_prop = (plane_idx < v->hw_plane_count) ?
-		v->hw_planes[plane_idx].cmdlist_node_id_prop : 0u;
-	int32_t default_rch = v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0;
-
-	if (plane_idx < v->hw_plane_count && v->hw_planes[plane_idx].active_rch_id >= 0)
-		default_rch = v->hw_planes[plane_idx].active_rch_id;
-	return add_xring_plane_props_full(v, req, plane_idx, plane_id, ext_prop, sharefd_prop,
-		sram_prop, cmdlist_prop, default_rch, is_linear_planar_yuv, 0,
-		(int32_t)v->fb_width, dma_fd);
-}
-
 static int build_plane_rects_rch(struct dijun_vdi *v, struct dijun_vdi_atomic_req *req,
 	uint32_t fb_id, int32_t dma_fd, int32_t rch_id, int is_10bit)
 {
 	int rc;
+	uint32_t rch_prop = v->hw_plane_count > 0 ? v->hw_planes[0].rch_id_prop : 0u;
 	uint32_t cmdlist_prop = v->hw_plane_count > 0 ? v->hw_planes[0].cmdlist_node_id_prop : 0u;
 	uint32_t sram_prop = v->hw_plane_count > 0 ? v->hw_planes[0].sram_prop : 0u;
 
@@ -3341,8 +5070,19 @@ static int build_plane_rects_rch(struct dijun_vdi *v, struct dijun_vdi_atomic_re
 		rc = request_add(v, req, v->plane_id, v->plane_crtc_h_prop, v->fb_height);
 	if (rc == 0)
 		rc = add_xring_plane_props_full(v, req, 0u, v->plane_id, v->plane_ext_state_prop,
-			v->plane_sharefd_prop, sram_prop, cmdlist_prop, rch_id,
+			v->plane_sharefd_prop, sram_prop, rch_prop, cmdlist_prop, rch_id,
 			0, is_10bit, (int32_t)v->fb_width, dma_fd);
+	if (rc == 0 && v->hw_plane_count > 0 && v->hw_planes[0].id == v->plane_id) {
+		const struct dijun_vdi_plane *p0 = &v->hw_planes[0];
+
+		if (p0->alpha_prop != 0)
+			rc = request_add(v, req, p0->id, p0->alpha_prop, 65535ull);
+		if (rc == 0 && p0->blend_mode_prop != 0)
+			rc = request_add(v, req, p0->id, p0->blend_mode_prop,
+				DRM_MODE_BLEND_PIXEL_NONE);
+		if (rc == 0 && p0->rotation_prop != 0)
+			rc = request_add(v, req, p0->id, p0->rotation_prop, DRM_MODE_ROTATE_0);
+	}
 	return rc;
 }
 
@@ -3350,7 +5090,9 @@ static int build_plane_rects_ex(struct dijun_vdi *v, struct dijun_vdi_atomic_req
 	uint32_t fb_id, int32_t dma_fd)
 {
 	int32_t def_rch = v->last_client_rch_id >= 0 ? v->last_client_rch_id :
-		(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0);
+		((v->hw_plane_count > 0u && !v->has_cmdlist_rch_pool && v->hw_planes[0].has_rch_id) ?
+			(int32_t)v->hw_planes[0].rch_id :
+			(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0));
 
 	return build_plane_rects_rch(v, req, fb_id, dma_fd, def_rch, 0);
 }
@@ -4016,9 +5758,18 @@ int dijun_vdi_init(struct dijun_vdi *v)
 	v->hw_mode = v->selected_mode;
 	v->hw_mode_blob = v->mode_blob;
 	v->has_pending_mode = 0;
+	v->deferred_modeset_pending = 0u;
+	v->deferred_mode_id = 0u;
+	v->deferred_mode_blob = 0u;
+	vdi_clear_active_client_fd(v);
 	if (!v->mode_down_debounce_configured && v->mode_down_debounce_ms == 0u)
 		v->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
 	v->hw_vsync_event_enabled = read_overlay_bool_flag("hw_vsync_event=", 1);
+	v->thermal_bl_cap_pct = 100u;
+	v->thermal_hz_cap = 0u;
+	v->thermal_cap_active = 0u;
+	v->thermal_unclamped_mode_valid = 0u;
+	v->mi_disp_unverified_hdr_feat_enabled = 0u;
 	v->init_state = 1;
 	vdi_log("init ok connector=%u crtc=%u plane=%u modes=%u selected=%ux%u@%u",
 		v->connector_id, v->crtc_id, v->plane_id, v->mode_count,
@@ -4052,6 +5803,9 @@ static int attach_resident_planes_for_modeset(struct dijun_vdi *v,
 			uint32_t fb_id;
 			uint32_t drm_fmt;
 			int is_linear_planar_yuv;
+			int is_10bit;
+			int32_t rch_id;
+			int32_t res_fd;
 
 			if (lc->plane_index >= v->hw_plane_count || plane_used[lc->plane_index])
 				continue;
@@ -4064,6 +5818,12 @@ static int attach_resident_planes_for_modeset(struct dijun_vdi *v,
 			drm_fmt = dijun_vdi_pixel_format_to_drm(lc->format, NULL);
 			is_linear_planar_yuv = (lc->modifier == 0ull) &&
 				format_is_planar_yuv_2plane(drm_fmt);
+			is_10bit = dijun_vdi_format_is_10bit(lc->format);
+			rch_id = p->active_rch_id >= 0 ? p->active_rch_id :
+				(p->has_rch_id ? (int32_t)p->rch_id :
+				 (v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0));
+			res_fd = (p->resident_fd_valid != 0u && p->resident_fd >= 0) ?
+				p->resident_fd : -1;
 
 			rc = request_add(v, req, p->id, p->fb_id_prop, fb_id);
 			if (rc == 0)
@@ -4095,17 +5855,52 @@ static int attach_resident_planes_for_modeset(struct dijun_vdi *v,
 			if (rc == 0 && p->acquire_fence_fd_prop != 0)
 				rc = request_add(v, req, p->id, p->acquire_fence_fd_prop,
 					(uint64_t)(int64_t)-1);
+			if (rc == 0 && p->prepq_y2r_en_prop != 0u) {
+				uint32_t y2r_blob = p->prepq_y2r_prop != 0u ? p->active_y2r_blob : 0u;
+
+				rc = request_add(v, req, p->id, p->prepq_y2r_en_prop,
+					y2r_blob ? 1ull : 0ull);
+				if (rc == 0 && y2r_blob != 0u)
+					rc = request_add(v, req, p->id, p->prepq_y2r_prop, y2r_blob);
+			}
+			if (rc == 0 && p->prepq_scaler_en_prop != 0u) {
+				uint32_t sc_blob = p->prepq_scaler_prop != 0u ?
+					p->active_scaler_blob : 0u;
+
+				rc = request_add(v, req, p->id, p->prepq_scaler_en_prop,
+					sc_blob ? 1ull : 0ull);
+				if (rc == 0 && sc_blob != 0u)
+					rc = request_add(v, req, p->id, p->prepq_scaler_prop, sc_blob);
+			}
+			if (rc == 0 && p->prepq_tm_en_prop != 0u) {
+				uint32_t tm_blob = p->prepq_tm_prop != 0u ? p->active_tm_blob : 0u;
+
+				rc = request_add(v, req, p->id, p->prepq_tm_en_prop,
+					tm_blob ? 1ull : 0ull);
+				if (rc == 0 && tm_blob != 0u)
+					rc = request_add(v, req, p->id, p->prepq_tm_prop, tm_blob);
+			}
 			if (rc == 0)
-				rc = add_xring_plane_props_ex(v, req, lc->plane_index, p->id,
+				rc = add_xring_plane_props_full(v, req, lc->plane_index, p->id,
 					p->ext_state_prop, p->sharefd_prop, p->sram_prop,
-					is_linear_planar_yuv, -1);
+					p->rch_id_prop, p->cmdlist_node_id_prop, rch_id,
+					is_linear_planar_yuv, is_10bit, lc->width, res_fd);
 		}
 		if (attached_any)
 			return rc;
 	}
 
 	if (v->active_client_fb != 0u) {
-		rc = build_plane_rects_ex(v, req, v->active_client_fb, -1);
+		int32_t res_fd = (v->active_client_fd_valid != 0u && v->active_client_fd >= 0) ?
+			v->active_client_fd : -1;
+		int is_10bit = dijun_vdi_format_is_10bit(v->last_client_format);
+		int32_t eff_rch = v->last_client_rch_id >= 0 ? v->last_client_rch_id :
+			((v->hw_plane_count > 0u && !v->has_cmdlist_rch_pool &&
+			  v->hw_planes[0].has_rch_id) ?
+				(int32_t)v->hw_planes[0].rch_id :
+				(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0));
+
+		rc = build_plane_rects_rch(v, req, v->active_client_fb, res_fd, eff_rch, is_10bit);
 		if (rc == 0 && v->hw_plane_count > 0u) {
 			const struct dijun_vdi_plane *p0 = &v->hw_planes[0];
 
@@ -4114,6 +5909,19 @@ static int attach_resident_planes_for_modeset(struct dijun_vdi *v,
 			if (rc == 0 && p0->acquire_fence_fd_prop != 0)
 				rc = request_add(v, req, p0->id, p0->acquire_fence_fd_prop,
 					(uint64_t)(int64_t)-1);
+			if (p0->prepq_y2r_en_prop != 0u && rc == 0)
+				rc = request_add(v, req, p0->id, p0->prepq_y2r_en_prop, 0ull);
+			if (rc == 0 && p0->prepq_scaler_en_prop != 0u) {
+				uint32_t sc_blob = p0->prepq_scaler_prop != 0u ?
+					p0->active_scaler_blob : 0u;
+
+				rc = request_add(v, req, p0->id, p0->prepq_scaler_en_prop,
+					sc_blob ? 1ull : 0ull);
+				if (rc == 0 && sc_blob != 0u)
+					rc = request_add(v, req, p0->id, p0->prepq_scaler_prop, sc_blob);
+			}
+			if (rc == 0 && p0->prepq_tm_en_prop != 0u)
+				rc = request_add(v, req, p0->id, p0->prepq_tm_en_prop, 0ull);
 		}
 		return rc;
 	}
@@ -4185,12 +5993,9 @@ static int apply_live_mode_commit(struct dijun_vdi *v, uint32_t mode_id)
 		rc = attach_resident_planes_for_modeset(v, &req);
 	const int is_ddic_hskew = (!v->is_external && same_res &&
 		v->modes[mode_id].ddic_mode != 0u) ? 1 : 0;
-	const int try_seamless_nb = (!v->is_external && same_res &&
-		(is_ddic_hskew || !v->seamless_nonblock_unsupported)) ? 1 : 0;
-	uint32_t commit_flags = DRM_MODE_ATOMIC_ALLOW_MODESET |
-		(try_seamless_nb ? DRM_MODE_ATOMIC_NONBLOCK : 0u);
+	uint32_t commit_flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
 
-	/* 仅分辨率变化时先跑 TEST_ONLY；同分辨率 VRR 面板自有模式直接单次原子提交，省去双倍 atomic_check */
+	/* 仅分辨率变化时先跑 TEST_ONLY；同分辨率切频统一同步阻塞提交并附带完整驻留平面状态 */
 	if (rc == 0 && !same_res)
 		rc = request_commit(v, &req,
 			DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
@@ -4199,12 +6004,6 @@ static int apply_live_mode_commit(struct dijun_vdi *v, uint32_t mode_id)
 		if (v->vblank_gate_cb != NULL)
 			v->vblank_gate_cb(v->vblank_gate_user, 1, 1);
 		rc = request_commit(v, &req, commit_flags, "mode-switch");
-		if (rc == -EINVAL && try_seamless_nb && !is_ddic_hskew) {
-			/* Legacy 2-plane/5-plane mock without seamless NONBLOCK VRR: remember & fallback cleanly */
-			v->seamless_nonblock_unsupported = 1u;
-			commit_flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
-			rc = request_commit(v, &req, commit_flags, "mode-switch");
-		}
 	}
 	if (rc != 0 && !created_blob && mode_id < DIJUN_VDI_MAX_MODES) {
 		int idx;
@@ -4253,6 +6052,10 @@ static int apply_live_mode_commit(struct dijun_vdi *v, uint32_t mode_id)
 	v->hw_mode = mode_id;
 	v->hw_mode_blob = new_blob;
 	v->mode_blob = new_blob;
+	v->deferred_modeset_pending = 0u;
+	v->deferred_mode_id = mode_id;
+	v->deferred_mode_blob = 0u;
+	v->deferred_modeset_set_ms = 0;
 	v->fb_width = new_w;
 	v->fb_height = new_h;
 	if (!v->is_external) {
@@ -4260,6 +6063,8 @@ static int apply_live_mode_commit(struct dijun_vdi *v, uint32_t mode_id)
 			v->phase_b_active_hskew = (uint16_t)v->modes[mode_id].ddic_mode;
 			v->phase_b_active_ddic_hz = new_hz;
 		} else {
+			if (v->phase_b_active)
+				phaseb_record_leave_dwell(v);
 			phaseb_clear_active_fields(v);
 		}
 		dijun_vdi_phaseb_note_activity(v);
@@ -4274,10 +6079,17 @@ static int apply_live_mode_commit(struct dijun_vdi *v, uint32_t mode_id)
 	return 0;
 }
 
+#define DIJUN_MODE_OSC_WINDOW_MS 2000
+#define DIJUN_MODE_OSC_THRESHOLD 2u
+#define DIJUN_MODE_OSC_DEBOUNCE_MS 400u
+
 int dijun_vdi_flush_pending_mode(struct dijun_vdi *v)
 {
 	int now_ms;
 	uint32_t target;
+	uint32_t prev_hz;
+	uint32_t next_hz;
+	int rc;
 
 	if (v == NULL || !v->powered_on || !v->has_pending_mode)
 		return 0;
@@ -4288,7 +6100,213 @@ int dijun_vdi_flush_pending_mode(struct dijun_vdi *v)
 	v->has_pending_mode = 0;
 	if (target >= v->mode_count || target == v->hw_mode)
 		return 0;
-	return apply_live_mode_commit(v, target);
+	prev_hz = v->hw_mode < v->mode_count ? v->modes[v->hw_mode].refresh : 60u;
+	next_hz = v->modes[target].refresh;
+	rc = apply_live_mode_commit(v, target);
+	if (rc == 0 && now_ms > 0 && next_hz != prev_hz) {
+		v->mode_last_dir = (next_hz > prev_hz) ? 1 : -1;
+		v->mode_last_change_ms = now_ms;
+	}
+	return rc;
+}
+
+static int is_active_frame_stream(const struct dijun_vdi *v, int now_ms)
+{
+	if (v == NULL || v->is_external || !v->powered_on ||
+	    v->power_mode != DPU_POWER_MODE_ON || v->aod_active || v->fp_anim_active)
+		return 0;
+	if (v->frame_prepare_in_flight != 0u)
+		return 1;
+	if (v->frame_commit_count > 0u &&
+	    (v->last_commit_was_layers != 0 || v->active_client_fb != 0u)) {
+		if (v->entry_managed_layers != 0u && v->active_stream_has_layers == 0u)
+			return 0;
+		if (now_ms > 0 && v->last_frame_commit_ms > 0 &&
+		    now_ms >= v->last_frame_commit_ms &&
+		    ((uint32_t)now_ms - (uint32_t)v->last_frame_commit_ms) <= 50u)
+			return 1;
+	}
+	return 0;
+}
+
+static int prepare_commit_mode_target(struct dijun_vdi *v, int *out_merge_modeset,
+	uint32_t *out_target_mode, uint32_t *out_mode_blob)
+{
+	int rc;
+
+	if (v == NULL || out_merge_modeset == NULL ||
+	    out_target_mode == NULL || out_mode_blob == NULL)
+		return -EINVAL;
+	if (v->powered_on && v->has_pending_mode) {
+		int now_ms = dijun_sys_now_ms();
+
+		if ((int32_t)(now_ms - v->pending_mode_due_ms) >= 0) {
+			uint32_t target = v->pending_mode_id;
+
+			v->has_pending_mode = 0;
+			if (!v->is_external && target < v->mode_count && target != v->hw_mode &&
+			    v->modes[target].width == v->fb_width &&
+			    v->modes[target].height == v->fb_height) {
+				v->deferred_modeset_pending = 1u;
+				v->deferred_mode_id = target;
+				v->deferred_modeset_set_ms = now_ms;
+			} else if (v->is_external && target < v->mode_count && target != v->hw_mode) {
+				(void)apply_live_mode_commit(v, target);
+			}
+		}
+	}
+	if (!v->is_external && v->powered_on && v->deferred_modeset_pending != 0u) {
+		uint32_t target = v->deferred_mode_id;
+
+		if (target < v->mode_count && target != v->hw_mode &&
+		    v->modes[target].width == v->fb_width &&
+		    v->modes[target].height == v->fb_height) {
+			rc = ensure_mode_blob_for_id(v, target, out_mode_blob);
+			if (rc != 0)
+				return rc;
+			v->deferred_mode_blob = *out_mode_blob;
+			*out_merge_modeset = 1;
+			*out_target_mode = target;
+			return 0;
+		}
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_blob = 0u;
+	}
+	*out_merge_modeset = 0;
+	*out_target_mode = v->hw_mode;
+	return ensure_hw_mode_blob(v, out_mode_blob);
+}
+
+static void finalize_merged_commit_modeset(struct dijun_vdi *v, uint32_t target_mode,
+	uint32_t target_blob)
+{
+	uint32_t prev_hz;
+	uint32_t new_w;
+	uint32_t new_h;
+	uint32_t new_hz;
+	uint32_t bw_hz;
+	int is_ddic_hskew;
+	int now_ms;
+
+	if (v == NULL || target_mode >= v->mode_count)
+		return;
+	prev_hz = v->hw_mode < v->mode_count ?
+		dijun_vdi_sanitize_refresh_hz(v, v->modes[v->hw_mode].refresh) : 120u;
+	new_w = v->modes[target_mode].width;
+	new_h = v->modes[target_mode].height;
+	new_hz = dijun_vdi_sanitize_refresh_hz(v, v->modes[target_mode].refresh);
+	bw_hz = v->modes[target_mode].vblank_hz > 0u ?
+		v->modes[target_mode].vblank_hz : new_hz;
+	is_ddic_hskew = (!v->is_external && v->modes[target_mode].ddic_mode != 0u) ? 1 : 0;
+
+	if (target_mode < DIJUN_VDI_MAX_MODES)
+		v->mode_blobs[target_mode] = target_blob;
+	v->hw_mode = target_mode;
+	v->hw_mode_blob = target_blob;
+	v->mode_blob = target_blob;
+	v->deferred_modeset_pending = 0u;
+	v->deferred_mode_id = target_mode;
+	v->deferred_mode_blob = 0u;
+	v->deferred_modeset_set_ms = 0;
+	v->fb_width = new_w;
+	v->fb_height = new_h;
+	if (!v->is_external) {
+		if (is_ddic_hskew) {
+			v->phase_b_active_hskew = (uint16_t)v->modes[target_mode].ddic_mode;
+			v->phase_b_active_ddic_hz = new_hz;
+		} else {
+			if (v->phase_b_active)
+				phaseb_record_leave_dwell(v);
+			phaseb_clear_active_fields(v);
+		}
+		dijun_vdi_phaseb_note_activity(v);
+	}
+	v->modeset_exec_count++;
+	now_ms = dijun_sys_now_ms();
+	if (now_ms > 0 && new_hz != prev_hz) {
+		v->mode_last_dir = (new_hz > prev_hz) ? 1 : -1;
+		v->mode_last_change_ms = now_ms;
+	}
+	if (v->modeset_exec_count <= 10u || (v->modeset_exec_count % 50u) == 0u) {
+		vdi_log("set-mode id=%u %ux%u@%u vblank_hz=%u (frame-merged-modeset ok exec=%u coalesced=%u)",
+			target_mode, new_w, new_h, new_hz, bw_hz,
+			v->modeset_exec_count, v->modeset_coalesced_count);
+	}
+}
+
+/*
+ * R4P9 P1-04: Roll back a failed deferred/merged modeset so logical target_mode
+ * (selected_mode) and physical active_mode (hw_mode) never remain permanently desynced.
+ */
+static void rollback_failed_deferred_modeset(struct dijun_vdi *v, int rc)
+{
+	if (v == NULL)
+		return;
+	v->deferred_modeset_pending = 0u;
+	v->deferred_mode_id = v->hw_mode;
+	v->deferred_mode_blob = 0u;
+	v->deferred_modeset_set_ms = 0;
+	v->selected_mode = v->hw_mode;
+	v->deferred_modeset_fail_count++;
+	vdi_log("set-mode deferred-rollback active_mode=%u rc=%d fail_count=%u",
+		v->hw_mode, rc, v->deferred_modeset_fail_count);
+}
+
+#define DIJUN_DEFERRED_MODESET_FLUSH_MS 55u
+
+int dijun_vdi_flush_deferred_mode(struct dijun_vdi *v, int force_now)
+{
+	uint32_t target;
+	int now_ms;
+	int rc;
+
+	if (v == NULL || v->is_external || !v->powered_on || !v->deferred_modeset_pending)
+		return 0;
+	if (v->power_mode != DPU_POWER_MODE_ON || v->aod_active || v->fp_anim_active)
+		return 0;
+	now_ms = dijun_sys_now_ms();
+	if (!force_now && v->deferred_modeset_set_ms > 0 && now_ms > 0 &&
+	    now_ms >= v->deferred_modeset_set_ms &&
+	    ((uint32_t)now_ms - (uint32_t)v->deferred_modeset_set_ms) < DIJUN_DEFERRED_MODESET_FLUSH_MS)
+		return 0;
+
+	target = v->deferred_mode_id;
+	if (target >= v->mode_count || target == v->hw_mode) {
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_id = v->hw_mode;
+		v->deferred_mode_blob = 0u;
+		v->deferred_modeset_set_ms = 0;
+		v->selected_mode = v->hw_mode;
+		return 0;
+	}
+	rc = apply_live_mode_commit(v, target);
+	if (rc == 0) {
+		v->selected_mode = target;
+		v->deferred_modeset_timeout_flushes++;
+		return 0;
+	}
+	rollback_failed_deferred_modeset(v, rc);
+	return rc;
+}
+
+int dijun_vdi_get_active_mode(const struct dijun_vdi *v, uint32_t *out_active_mode,
+	uint32_t *out_target_mode, uint8_t *out_deferred)
+{
+	if (v == NULL || v->init_state <= 0 || v->mode_count == 0u)
+		return -ENODEV;
+	if (out_active_mode != NULL)
+		*out_active_mode = v->hw_mode < v->mode_count ?
+			v->modes[v->hw_mode].id : v->modes[0].id;
+	if (out_target_mode != NULL) {
+		uint32_t tidx = (v->deferred_modeset_pending != 0u &&
+			v->deferred_mode_id < v->mode_count) ?
+			v->deferred_mode_id :
+			(v->selected_mode < v->mode_count ? v->selected_mode : v->hw_mode);
+		*out_target_mode = tidx < v->mode_count ? v->modes[tidx].id : v->modes[0].id;
+	}
+	if (out_deferred != NULL)
+		*out_deferred = v->deferred_modeset_pending;
+	return 0;
 }
 
 int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
@@ -4300,6 +6318,8 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 	uint32_t hw_hz;
 	int same_res;
 	int now_ms;
+	int req_dir;
+	uint32_t eff_debounce_ms;
 	int rc;
 
 	if (v == NULL)
@@ -4309,6 +6329,39 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 	if (mode_id >= v->mode_count)
 		return -EINVAL;
 
+	/* R4P10-S2 P1-21: Screen-ON thermal refresh-rate cap (exempt in OFF / AOD / FP_ANIM).
+	 * Always record user/HGM unclamped intent so refresh rate restores when cap clears. */
+	if (!v->is_external && v->powered_on && v->power_mode == DPU_POWER_MODE_ON &&
+	    !v->aod_active && !v->fp_anim_active) {
+		uint32_t hz_cap = dijun_vdi_thermal_effective_hz_cap(v);
+		uint32_t req_hz = dijun_vdi_sanitize_refresh_hz(v, v->modes[mode_id].refresh);
+
+		if (hz_cap == 0u || req_hz > hz_cap) {
+			v->thermal_unclamped_mode_id = mode_id;
+			v->thermal_unclamped_mode_valid = 1u;
+		}
+		if (hz_cap > 0u && req_hz > hz_cap) {
+			uint32_t best_id = mode_id;
+			uint32_t best_hz = 0u;
+			uint32_t req_w = v->modes[mode_id].width;
+			uint32_t req_h = v->modes[mode_id].height;
+			uint32_t m;
+
+			for (m = 0u; m < v->mode_count; m++) {
+				uint32_t mhz = dijun_vdi_sanitize_refresh_hz(v, v->modes[m].refresh);
+				if (v->modes[m].width == req_w && v->modes[m].height == req_h &&
+				    mhz <= hz_cap && mhz > best_hz) {
+					best_hz = mhz;
+					best_id = m;
+				}
+			}
+			if (best_hz > 0u && best_id != mode_id) {
+				v->thermal_hz_clamp_count++;
+				mode_id = best_id;
+			}
+		}
+	}
+
 	if (!v->powered_on) {
 		old_blob = v->mode_blob;
 		invalidate_and_destroy_mode_blob(v, old_blob);
@@ -4316,7 +6369,13 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 		v->hw_mode = mode_id;
 		v->hw_mode_blob = 0;
 		v->has_pending_mode = 0;
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_id = 0u;
+		v->deferred_mode_blob = 0u;
 		v->mode_blob = 0;
+		v->mode_last_dir = 0;
+		v->mode_last_change_ms = 0;
+		v->mode_flipflop_count = 0u;
 		vdi_log("set-mode id=%u %ux%u@%u (off)", mode_id, v->modes[mode_id].width,
 			v->modes[mode_id].height, v->modes[mode_id].refresh);
 		return 0;
@@ -4324,7 +6383,8 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 
 	/* 幂等无变更短路：已处于目标逻辑模式且无待决变更（若当前在 Phase B DDIC 自刷新态则先退回正常态） */
 	if (mode_id == v->selected_mode && v->hw_mode_blob != 0 &&
-		(!v->has_pending_mode || v->pending_mode_id == mode_id)) {
+		(!v->has_pending_mode || v->pending_mode_id == mode_id) &&
+		(!v->deferred_modeset_pending || v->deferred_mode_id == mode_id)) {
 		if (!v->is_external && (v->phase_b_active || v->phase_b_need_sync_restore)) {
 			(void)dijun_vdi_phaseb_restore_normal(v, 0, "set-mode-same");
 			dijun_vdi_phaseb_note_activity(v);
@@ -4337,9 +6397,19 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 		(mode_id == v->hw_mode ||
 		 memcmp(v->modes[mode_id].raw_bytes, v->modes[v->hw_mode].raw_bytes,
 			sizeof(struct drm_mode_modeinfo)) == 0)) {
-		if (v->has_pending_mode) {
+		if (v->has_pending_mode || v->deferred_modeset_pending) {
+			int cancel_now = dijun_sys_now_ms();
+
 			v->has_pending_mode = 0;
+			v->deferred_modeset_pending = 0u;
+			v->deferred_mode_id = v->hw_mode;
+			v->deferred_mode_blob = 0u;
+			v->deferred_modeset_set_ms = 0;
 			v->modeset_coalesced_count++;
+			/* R2-Kill #4B: refresh oscillation window timestamp on caught bounce-back
+			 * so sustained thrash storms cannot decay and leak raw flickers every 2s. */
+			if (cancel_now > 0)
+				v->mode_last_change_ms = cancel_now;
 		}
 		if (!v->is_external && (v->phase_b_active || v->phase_b_need_sync_restore)) {
 			(void)dijun_vdi_phaseb_restore_normal(v, 0, "set-mode-match");
@@ -4351,8 +6421,10 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 
 	new_w = v->modes[mode_id].width;
 	new_h = v->modes[mode_id].height;
-	new_hz = v->modes[mode_id].refresh;
-	hw_hz = v->hw_mode < v->mode_count ? v->modes[v->hw_mode].refresh : 60u;
+	new_hz = dijun_vdi_sanitize_refresh_hz(v, v->modes[mode_id].refresh);
+	hw_hz = v->hw_mode < v->mode_count ?
+		dijun_vdi_sanitize_refresh_hz(v, v->modes[v->hw_mode].refresh) :
+		(v->is_external ? 60u : 120u);
 	same_res = (new_w == v->fb_width && new_h == v->fb_height);
 	now_ms = dijun_sys_now_ms();
 
@@ -4397,26 +6469,95 @@ int dijun_vdi_set_mode(struct dijun_vdi *v, uint32_t mode_id)
 			if (v->phase_b_active || v->phase_b_need_sync_restore)
 				(void)dijun_vdi_phaseb_restore_normal(v, 0, "low-bl-24hz-guard");
 			v->selected_mode = safe_id;
-			if (!is_bri0 && safe_id != v->hw_mode)
+			if (!is_bri0 && safe_id != v->hw_mode) {
+				if (is_active_frame_stream(v, now_ms)) {
+					uint32_t dblob = 0u;
+					int drc = ensure_mode_blob_for_id(v, safe_id, &dblob);
+
+					if (drc != 0)
+						return drc;
+					v->has_pending_mode = 0;
+					v->deferred_modeset_pending = 1u;
+					v->deferred_mode_id = safe_id;
+					v->deferred_mode_blob = dblob;
+					v->deferred_modeset_set_ms = now_ms;
+					v->modeset_coalesced_count++;
+					return 0;
+				}
 				return apply_live_mode_commit(v, safe_id);
+			}
 			return 0;
 		}
 	}
 
-	/* 默认 mode_down_debounce_ms=1500ms 降频防抖（ltpo_modes.conf 可覆盖），升频即时零延迟且严禁改写 hw_mode / hw_mode_blob */
-	if (same_res && new_hz < hw_hz && now_ms > 0 && v->mode_down_debounce_ms > 0u) {
+	/* 默认 mode_down_debounce_ms=1500ms 降频防抖（ltpo_modes.conf 可覆盖），升频即时零延迟且严禁改写 hw_mode / hw_mode_blob；
+	 * 当 mode_down_debounce_ms=0 时，单调切换保持 0ms 即时响应，但若 2000ms 内连续发生 >=2 次高频
+	 * 升降频拉锯（如 totemweather 16ms BufferQueue 断流引起的 120<->60 抖动），动态启用 400ms 防闪降频防抖。 */
+	req_dir = (new_hz > hw_hz) ? 1 : ((new_hz < hw_hz) ? -1 : 0);
+	eff_debounce_ms = v->mode_down_debounce_ms;
+	if (same_res && now_ms > 0) {
+		if (v->mode_last_change_ms > 0 &&
+		    (now_ms < v->mode_last_change_ms ||
+		     ((uint32_t)now_ms - (uint32_t)v->mode_last_change_ms) > (uint32_t)DIJUN_MODE_OSC_WINDOW_MS)) {
+			v->mode_flipflop_count = 0u;
+			v->mode_last_dir = 0;
+		}
+		if (req_dir < 0 && eff_debounce_ms == 0u &&
+		    v->mode_flipflop_count >= DIJUN_MODE_OSC_THRESHOLD &&
+		    v->mode_last_dir > 0) {
+			eff_debounce_ms = DIJUN_MODE_OSC_DEBOUNCE_MS;
+			v->mode_osc_guard_blocks++;
+		}
+	}
+	if (same_res && new_hz < hw_hz && now_ms > 0 && eff_debounce_ms > 0u) {
 		v->selected_mode = mode_id;
 		v->pending_mode_id = mode_id;
 		v->has_pending_mode = 1;
-		v->pending_mode_due_ms = now_ms + (int)v->mode_down_debounce_ms;
+		v->pending_mode_due_ms = (int)((uint32_t)now_ms + eff_debounce_ms);
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_blob = 0u;
 		v->modeset_coalesced_count++;
 		return 0;
 	}
 
 	v->has_pending_mode = 0;
-	rc = apply_live_mode_commit(v, mode_id);
-	if (rc == 0)
+	if (same_res && !v->is_external && is_active_frame_stream(v, now_ms)) {
+		uint32_t dblob = 0u;
+
+		rc = ensure_mode_blob_for_id(v, mode_id, &dblob);
+		if (rc != 0)
+			return rc;
+		if (v->phase_b_active || v->phase_b_need_sync_restore) {
+			(void)dijun_vdi_phaseb_restore_normal(v, 0, "set-mode-defer");
+			dijun_vdi_phaseb_note_activity(v);
+		}
+		v->deferred_modeset_pending = 1u;
+		v->deferred_mode_id = mode_id;
+		v->deferred_mode_blob = dblob;
+		v->deferred_modeset_set_ms = now_ms;
 		v->selected_mode = mode_id;
+		v->modeset_coalesced_count++;
+		rc = 0;
+	} else {
+		rc = apply_live_mode_commit(v, mode_id);
+	}
+	if (rc == 0) {
+		v->selected_mode = mode_id;
+		if (same_res && req_dir != 0 && now_ms > 0) {
+			if (v->mode_last_dir != 0 && v->mode_last_dir != req_dir &&
+			    v->mode_last_change_ms > 0 && now_ms >= v->mode_last_change_ms &&
+			    ((uint32_t)now_ms - (uint32_t)v->mode_last_change_ms) <= (uint32_t)DIJUN_MODE_OSC_WINDOW_MS) {
+				if (v->mode_flipflop_count < 16u)
+					v->mode_flipflop_count++;
+			} else if (v->mode_last_change_ms == 0 ||
+				   now_ms < v->mode_last_change_ms ||
+				   ((uint32_t)now_ms - (uint32_t)v->mode_last_change_ms) > (uint32_t)DIJUN_MODE_OSC_WINDOW_MS) {
+				v->mode_flipflop_count = 0u;
+			}
+			v->mode_last_dir = req_dir;
+			v->mode_last_change_ms = now_ms;
+		}
+	}
 	return rc;
 }
 
@@ -4427,17 +6568,16 @@ static int read_hw_actual_or_cur_backlight(uint32_t *out_hw);
 
 static int is_oled_blank_locked(void)
 {
-	char buf[16];
+	char buf[64];
 	int fd = dijun_sys_open_ro(DIJUN_OLED_BLANK_LOCK_PATH);
 	long n;
 
 	if (fd < 0)
 		return 0;
-	n = dijun_sys_read(fd, buf, sizeof(buf) - 1u);
+	n = dijun_read_conf_full(fd, buf, sizeof(buf), "oled_blank.lock", NULL);
 	(void)dijun_sys_close(fd);
 	if (n <= 0)
 		return 1;
-	buf[n] = '\0';
 	return (buf[0] != '0') ? 1 : 0;
 }
 
@@ -4460,7 +6600,8 @@ void dijun_vdi_bootanim_backlight_tick(struct dijun_vdi *v, int from_commit)
 
 	if (v == NULL || v->is_external || v->bootanim_window_closed)
 		return;
-	if (!v->powered_on || v->power_mode != DPU_POWER_MODE_ON || v->aod_active)
+	if (!v->powered_on || v->power_mode != DPU_POWER_MODE_ON ||
+	    v->aod_active || v->pre_on_active)
 		return;
 	if (is_oled_blank_locked()) {
 		if (!from_commit && !v->coldboot_bl_applied) {
@@ -4579,27 +6720,62 @@ static uint64_t wake_gate_now_ms(void)
 }
 
 static void sync_mi_disp_flat_mode(struct dijun_vdi *v, int want_flat);
+static void sync_mi_disp_ctrl_all(struct dijun_vdi *v, uint32_t hw_bl, int force_off);
+static void als_roi_on_client_commit_ok(struct dijun_vdi *v,
+	const struct dijun_vdi_client_buffer *buffer, uint64_t modifier);
+static void als_roi_on_layers_commit_ok(struct dijun_vdi *v,
+	const struct dijun_vdi_layer_commit *layers, uint32_t count);
+static int write_hw_backlight(uint32_t hw_val);
+static int read_hw_backlight_raw(uint32_t *out_hw);
+static void destroy_plane_prepq_blobs(struct dijun_vdi *v, struct dijun_vdi_plane *p);
 
-int dijun_vdi_power_on(struct dijun_vdi *v)
+static int dijun_vdi_power_on_ex(struct dijun_vdi *v, int is_pre_on)
 {
 	uint32_t cur_hz;
 	uint32_t bw_hz;
+	uint32_t prev_doze_mode = DIJUN_DOZE_BL_NORMAL;
+	int from_aod_doze = 0;
 	int rc;
 
 	if (v == NULL)
 		return -EINVAL;
-	if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON)
+	if (!v->is_external && v->fp_anim_active) {
+		if (!is_pre_on) {
+			(void)dijun_vdi_fp_anim_stop(v, 0);
+		} else {
+			/* Framework now owns the panel in PRE_ON: never revert to OFF/AOD on FP_RELEASE */
+			v->fp_anim_restore_off_on_stop = 0u;
+			v->fp_anim_restore_aod_on_stop = 0u;
+			v->fp_anim_saved_doze_bl_valid = 0u;
+			v->fp_anim_boosted_hbm = 0u;
+		}
+	}
+	if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON) {
+		if (!is_pre_on) {
+			if (v->pre_on_active) {
+				v->pre_on_active = 0u;
+				v->pre_on_bl_fallback_applied = 0u;
+				vdi_log("power-on promote from pre-on ok commits=%u", v->commit_count);
+			}
+		} else if (!v->pre_on_active) {
+			vdi_log("power-pre-on noop already-on commits=%u", v->commit_count);
+		}
 		return 0;
+	}
 	rc = dijun_vdi_init(v);
 	if (rc != 0)
 		return rc;
-	/* W43 Addon #2: exit DOZE/DOZE_SUSPEND cleanly -> reset mi_disp doze_brightness=0 & restore pre-DOZE refresh rate */
-	if (!v->is_external &&
-	    (v->aod_doze_bl_mode != DIJUN_DOZE_BL_NORMAL ||
-	     v->power_mode == DPU_POWER_MODE_DOZE ||
-	     v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND)) {
+	prev_doze_mode = v->aod_doze_bl_mode;
+	from_aod_doze = (!v->is_external &&
+		(v->aod_doze_bl_mode != DIJUN_DOZE_BL_NORMAL ||
+		 v->power_mode == DPU_POWER_MODE_DOZE ||
+		 v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND ||
+		 v->aod_active != 0u)) ? 1 : 0;
+	/* W43 Addon #2: normal ON exits DOZE/DOZE_SUSPEND immediately; PRE_ON defers
+	 * doze_brightness reset until after commit_activate + transition DBV bridge so
+	 * AOD -> PRE_ON never dips through a 0-DBV black flash vacuum. */
+	if (from_aod_doze && !is_pre_on)
 		(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
-	}
 	if (v->aod_has_pre_doze_mode) {
 		if (v->aod_pre_doze_mode_id < v->mode_count)
 			v->selected_mode = v->aod_pre_doze_mode_id;
@@ -4638,11 +6814,21 @@ int dijun_vdi_power_on(struct dijun_vdi *v)
 	/* 已完成首轮 UEFI cont-display 交接后的灭屏重亮：单次完整 ALLOW_MODESET 点亮，不重复 5 帧空转 */
 	if (v->handoff_done) {
 		int32_t init_rch = v->last_client_rch_id >= 0 ? v->last_client_rch_id :
-			(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0);
+			((v->hw_plane_count > 0u && !v->has_cmdlist_rch_pool && v->hw_planes[0].has_rch_id) ?
+				(int32_t)v->hw_planes[0].rch_id :
+				(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0));
 
 		if (v->vblank_gate_cb != NULL)
 			v->vblank_gate_cb(v->vblank_gate_user, 1, 1);
-		rc = commit_activate(v, v->fb_id[0]);
+		{
+			uint32_t activate_fb = v->fb_id[0];
+
+			if (is_pre_on && !v->is_external && v->fp_anim_active &&
+			    v->aod_front_idx < 2u && v->aod_fb_id[v->aod_front_idx] != 0u) {
+				activate_fb = v->aod_fb_id[v->aod_front_idx];
+			}
+			rc = commit_activate(v, activate_fb);
+		}
 		if (rc != 0) {
 			if (v->vblank_gate_cb != NULL)
 				v->vblank_gate_cb(v->vblank_gate_user, 0, v->powered_on);
@@ -4650,9 +6836,15 @@ int dijun_vdi_power_on(struct dijun_vdi *v)
 		}
 		v->powered_on = 1;
 		v->power_mode = DPU_POWER_MODE_ON;
+		v->pre_on_active = is_pre_on ? 1u : 0u;
+		v->pre_on_bl_fallback_applied = 0u;
 		v->hw_mode = v->selected_mode;
 		v->hw_mode_blob = v->mode_blob;
 		v->has_pending_mode = 0;
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_id = 0u;
+		v->deferred_mode_blob = 0u;
+		vdi_clear_active_client_fd(v);
 		{
 			uint32_t k;
 
@@ -4664,18 +6856,8 @@ int dijun_vdi_power_on(struct dijun_vdi *v)
 					v->hw_planes[k].active_fb_id = 0;
 				}
 				v->hw_planes[k].active_rch_id = -1;
-				if (v->hw_planes[k].active_y2r_blob != 0u) {
-					destroy_blob_safe(v->fd, v->hw_planes[k].active_y2r_blob);
-					v->hw_planes[k].active_y2r_blob = 0u;
-				}
-				if (v->hw_planes[k].active_scaler_blob != 0u) {
-					destroy_blob_safe(v->fd, v->hw_planes[k].active_scaler_blob);
-					v->hw_planes[k].active_scaler_blob = 0u;
-				}
-				if (v->hw_planes[k].active_tm_blob != 0u) {
-					destroy_blob_safe(v->fd, v->hw_planes[k].active_tm_blob);
-					v->hw_planes[k].active_tm_blob = 0u;
-				}
+				plane_clear_resident_fd(&v->hw_planes[k]);
+				destroy_plane_prepq_blobs(v, &v->hw_planes[k]);
 			}
 		}
 		if (init_rch >= 0 && init_rch < (int32_t)DIJUN_RCH_COUNT)
@@ -4687,16 +6869,37 @@ int dijun_vdi_power_on(struct dijun_vdi *v)
 		if (!v->is_external) {
 			uint64_t now_ms = wake_gate_now_ms();
 
+			if (is_pre_on && from_aod_doze) {
+				/* Bridge AOD DBV before clearing doze_brightness=0 to avoid dark flash */
+				if (!is_oled_blank_locked()) {
+					uint32_t cur_hw = 0u;
+					uint32_t bridge_bl = (prev_doze_mode == DIJUN_DOZE_BL_HBM) ?
+						DIJUN_AOD_DOZE_HBM_DBV : DIJUN_AOD_DOZE_LBM_DBV;
+					if (read_hw_backlight_raw(&cur_hw) != 0 || cur_hw == 0u)
+						(void)write_hw_backlight(bridge_bl);
+				}
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+			}
+
 			/* OS4 mi_dsi_panel_disable (0x10a030) 清零 flat_mode (+0x734)，亮屏自动恢复校准色域 */
 			if (v->color_gamut != 0)
 				sync_mi_disp_flat_mode(v, 1);
+			{
+				uint32_t cur_hw = 0u;
+				if (read_hw_backlight_raw(&cur_hw) != 0)
+					cur_hw = 0u;
+				sync_mi_disp_ctrl_all(v, cur_hw, 0);
+			}
 
-			/* Module #02.5 wake_bl_gate: defer backlight until 2 primary commits
-			 * or 120ms deadline so stale pre-sleep desktop frames never flash. */
+			/* Module #02.5 wake_bl_gate: normal ON defers 2 commits / 120ms to hide
+			 * stale desktop frames; PRE_ON tightens to 1 commit / 50ms so FOD anim
+			 * appears immediately after the first rendered frame. */
 			v->wake_bl_gate_armed = 1u;
-			v->wake_bl_gate_commits_left = 2u;
-			v->wake_bl_gate_deadline_ms = now_ms + 120ULL;
-			vdi_log("wake-bl-gate armed commits=%u deadline_ms=%llu pending_bl=%d cur_bl=%u",
+			v->wake_bl_gate_commits_left = is_pre_on ? 1u : 2u;
+			v->wake_bl_gate_deadline_ms = now_ms +
+				(is_pre_on ? (uint64_t)DIJUN_PRE_ON_WAKE_GATE_MS : 120ULL);
+			vdi_log("wake-bl-gate armed pre_on=%d commits=%u deadline_ms=%llu pending_bl=%d cur_bl=%u",
+				is_pre_on,
 				(unsigned)v->wake_bl_gate_commits_left,
 				(unsigned long long)v->wake_bl_gate_deadline_ms,
 				v->pending_backlight_restore, v->cur_backlight_level);
@@ -4738,35 +6941,64 @@ int dijun_vdi_power_on(struct dijun_vdi *v)
 
 	v->powered_on = 1;
 	v->power_mode = DPU_POWER_MODE_ON;
+	v->pre_on_active = is_pre_on ? 1u : 0u;
+	v->pre_on_bl_fallback_applied = 0u;
 	v->handoff_done = 1;
 	v->hw_mode = v->selected_mode;
 	v->hw_mode_blob = v->mode_blob;
 	v->has_pending_mode = 0;
+	v->deferred_modeset_pending = 0u;
+	v->deferred_mode_id = 0u;
+	v->deferred_mode_blob = 0u;
 	{
 		int32_t init_rch = v->last_client_rch_id >= 0 ? v->last_client_rch_id :
-			(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0);
+			((v->hw_plane_count > 0u && !v->has_cmdlist_rch_pool && v->hw_planes[0].has_rch_id) ?
+				(int32_t)v->hw_planes[0].rch_id :
+				(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0));
 		if (init_rch >= 0 && init_rch < (int32_t)DIJUN_RCH_COUNT)
 			v->active_rch_mask = (uint16_t)(1u << (uint32_t)init_rch);
 	}
 	if (v->vblank_gate_cb != NULL)
 		v->vblank_gate_cb(v->vblank_gate_user, 0, 1);
+	write_native_aod_status_snap(v);
 	if (v->force_modeset)
 		vdi_log("force-modeset result=ok commits=%u seq=1..%u note=active-frame-accepted",
 			v->commit_count, v->commit_count);
 	vdi_log("handoff done commits=%u elapsed_ms=%u expect kmsg 'release cont display res' after seq=4",
 		v->commit_count,
 		(uint32_t)((uint32_t)dijun_sys_now_ms() - v->handoff_start_ms));
+	if (!v->is_external && is_pre_on && from_aod_doze) {
+		if (!is_oled_blank_locked()) {
+			uint32_t cur_hw = 0u;
+			uint32_t bridge_bl = (prev_doze_mode == DIJUN_DOZE_BL_HBM) ?
+				DIJUN_AOD_DOZE_HBM_DBV : DIJUN_AOD_DOZE_LBM_DBV;
+			if (read_hw_backlight_raw(&cur_hw) != 0 || cur_hw == 0u)
+				(void)write_hw_backlight(bridge_bl);
+		}
+		(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+	}
 	if (!v->is_external && v->color_gamut != 0)
 		sync_mi_disp_flat_mode(v, 1);
-	if (!v->is_external && v->pending_backlight_restore && v->cur_backlight_level > 0u) {
+	if (!v->is_external) {
+		uint32_t cur_hw = 0u;
+		if (read_hw_backlight_raw(&cur_hw) != 0)
+			cur_hw = 0u;
+		sync_mi_disp_ctrl_all(v, cur_hw, 0);
+	}
+	if (!v->is_external && !is_pre_on && v->pending_backlight_restore && v->cur_backlight_level > 0u) {
 		uint32_t restore_bl = v->cur_backlight_level;
 
 		v->pending_backlight_restore = 0;
 		(void)dijun_vdi_backlight_set_for_vdi(v, restore_bl);
-	} else if (!v->is_external && !v->bootanim_window_closed) {
+	} else if (!v->is_external && !is_pre_on && !v->bootanim_window_closed) {
 		dijun_vdi_bootanim_backlight_tick(v, 0);
 	}
 	return 0;
+}
+
+int dijun_vdi_power_on(struct dijun_vdi *v)
+{
+	return dijun_vdi_power_on_ex(v, 0);
 }
 
 static void sync_mi_disp_peak_hdr(struct dijun_vdi *v, int force_off);
@@ -4787,6 +7019,15 @@ static void destroy_plane_prepq_blobs(struct dijun_vdi *v, struct dijun_vdi_plan
 		destroy_blob_safe(v->fd, p->active_tm_blob);
 		p->active_tm_blob = 0u;
 	}
+	if (p->active_lut3d_blob != 0u) {
+		destroy_blob_safe(v->fd, p->active_lut3d_blob);
+		p->active_lut3d_blob = 0u;
+	}
+	p->cached_y2r_valid = 0u;
+	p->cached_scaler_valid = 0u;
+	p->cached_tm_valid = 0u;
+	p->cached_lut3d_valid = 0u;
+	p->cached_lut3d_hash = 0ULL;
 }
 
 static void release_active_plane_fbs(struct dijun_vdi *v)
@@ -4797,6 +7038,7 @@ static void release_active_plane_fbs(struct dijun_vdi *v)
 	v->last_commit_was_layers = 0;
 	v->last_layer_count = 0;
 	v->active_rch_mask = 0u;
+	vdi_clear_active_client_fd(v);
 	if (cfb != 0) {
 		rmfb_transient_safe(v, cfb);
 		v->active_client_fb = 0;
@@ -4807,14 +7049,21 @@ static void release_active_plane_fbs(struct dijun_vdi *v)
 	}
 	v->wb0_clone_pending = 0;
 	v->wb0_out_fence_ptr = NULL;
-	for (i = 0; i < v->hw_plane_count; i++) {
-		if (v->hw_planes[i].active_fb_id != 0) {
-			if (v->hw_planes[i].active_fb_id != cfb)
-				rmfb_transient_safe(v, v->hw_planes[i].active_fb_id);
-			v->hw_planes[i].active_fb_id = 0;
+	for (i = 0; i < DIJUN_VDI_MAX_SOLID_FBS; i++) {
+		v->solid_last_committed_idx[i] = 0u;
+		v->solid_last_committed_valid[i] = 0u;
+	}
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++) {
+		if (i < v->hw_plane_count) {
+			if (v->hw_planes[i].active_fb_id != 0) {
+				if (v->hw_planes[i].active_fb_id != cfb)
+					rmfb_transient_safe(v, v->hw_planes[i].active_fb_id);
+				v->hw_planes[i].active_fb_id = 0;
+			}
+			v->hw_planes[i].active_rch_id = -1;
+			destroy_plane_prepq_blobs(v, &v->hw_planes[i]);
 		}
-		v->hw_planes[i].active_rch_id = -1;
-		destroy_plane_prepq_blobs(v, &v->hw_planes[i]);
+		plane_clear_resident_fd(&v->hw_planes[i]);
 	}
 }
 
@@ -4842,11 +7091,17 @@ int dijun_vdi_power_off(struct dijun_vdi *v)
 	if (v == NULL)
 		return -EINVAL;
 	if (!v->is_external) {
+		if (v->fp_anim_active || v->fp_anim_cache.loaded)
+			(void)dijun_vdi_fp_anim_stop(v, 0);
 		had_hbm = v->mi_disp_hbm_enabled;
 		sync_mi_disp_peak_hdr(v, 1);
 		sync_mi_disp_hbm(v, 0u, 1);
+		sync_mi_disp_ctrl_all(v, 0u, 1);
+		dijun_als_roi_invalidate(&v->als_roi, dijun_sys_now_ns());
 	}
 	if (!v->powered_on && v->power_mode == DPU_POWER_MODE_OFF) {
+		v->pre_on_active = 0u;
+		v->pre_on_bl_fallback_applied = 0u;
 		v->wb0_clone_pending = 0;
 		v->wb0_out_fence_ptr = NULL;
 		if (!v->is_external) {
@@ -4921,7 +7176,13 @@ int dijun_vdi_power_off(struct dijun_vdi *v)
 		}
 		v->powered_on = 0;
 		v->power_mode = DPU_POWER_MODE_OFF;
+		v->pre_on_active = 0u;
+		v->pre_on_bl_fallback_applied = 0u;
 		v->has_pending_mode = 0;
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_id = 0u;
+		v->deferred_mode_blob = 0u;
+		v->frame_prepare_in_flight = 0u;
 		v->hw_mode = v->selected_mode;
 		v->mode_blob = v->selected_mode < DIJUN_VDI_MAX_MODES ?
 			v->mode_blobs[v->selected_mode] : 0u;
@@ -4942,6 +7203,12 @@ int dijun_vdi_power_off(struct dijun_vdi *v)
 		release_active_plane_fbs(v);
 		destroy_aod_and_solid_fbs(v);
 		vote_xring_bandwidth(v, 0u, 0u, 0u, 0);
+		write_native_aod_status_snap(v);
+		if (!v->is_external) {
+			pthread_mutex_lock(&g_frame_telemetry_mu);
+			frame_telemetry_publish_power_off_locked(v);
+			pthread_mutex_unlock(&g_frame_telemetry_mu);
+		}
 	} else if (!v->is_external) {
 		if (reset_doze_before_off)
 			(void)write_mi_doze_brightness(v, pre_off_doze_mode);
@@ -5043,7 +7310,11 @@ static int mi_disp_param_id_allowed(uint32_t feature_id)
 	case DIJUN_MI_DISP_PARAM_HBM:
 	case DIJUN_MI_DISP_PARAM_DOZE_BRIGHTNESS:
 	case DIJUN_MI_DISP_PARAM_FLAT_MODE:
+	case DIJUN_MI_DISP_PARAM_DC:
 	case DIJUN_MI_DISP_PARAM_SENSOR_LUX:
+	case DIJUN_MI_DISP_PARAM_DC_BACKLIGHT:
+	case DIJUN_MI_DISP_PARAM_GIR:
+	case DIJUN_MI_DISP_PARAM_DBI:
 	case DIJUN_MI_DISP_PARAM_FULLSCREEN_AOD_STATUS:
 		return 1;
 	default:
@@ -5067,6 +7338,12 @@ static int write_mi_disp_param_u32(struct dijun_vdi *v, uint32_t feature_id, uin
 	if (feature_id == DIJUN_MI_DISP_PARAM_DOZE_BRIGHTNESS &&
 	    feature_val != DIJUN_DOZE_BL_HBM && feature_val != DIJUN_DOZE_BL_LBM)
 		return -EINVAL; /* 绝不发出 "3 0\n" (防内核 xring-drm.ko::0x10acb0 误发 cmd 17) */
+	if ((feature_id == DIJUN_MI_DISP_PARAM_DC ||
+	     feature_id == DIJUN_MI_DISP_PARAM_DC_BACKLIGHT ||
+	     feature_id == DIJUN_MI_DISP_PARAM_GIR ||
+	     feature_id == DIJUN_MI_DISP_PARAM_DBI) &&
+	    dijun_mi_disp_ctrl_validate_param(feature_id, feature_val) != 0)
+		return -EINVAL;
 	n = (int)snprintf(cmd, sizeof(cmd), "%u %u\n", feature_id, feature_val);
 	if (n <= 0 || (size_t)n >= sizeof(cmd))
 		return -EINVAL;
@@ -5126,6 +7403,15 @@ static int read_mi_doze_brightness(uint32_t *out_mode)
 	return read_uint_file(DIJUN_MI_DISP_DOZE_BL_PATH, out_mode);
 }
 
+static int is_urgent_wake_pending(const struct dijun_vdi *v)
+{
+	if (v != NULL && v->urgent_wake_cb != NULL)
+		return v->urgent_wake_cb(v->urgent_wake_user) != 0 ? 1 : 0;
+	return 0;
+}
+
+static int is_unattended_mode_active(void);
+
 static void verify_post_off_backlight_zero(struct dijun_vdi *v, int force_write_once,
 	int force_doze_reset)
 {
@@ -5136,6 +7422,7 @@ static void verify_post_off_backlight_zero(struct dijun_vdi *v, int force_write_
 	int bl_bad;
 	int dz_bad;
 	int attempt;
+	int o2s_ro_doze_latched = 0;
 
 	if (v == NULL || v->is_external)
 		return;
@@ -5150,11 +7437,20 @@ static void verify_post_off_backlight_zero(struct dijun_vdi *v, int force_write_
 	bl_bad = (bl_rc == 0) ? (rb_bl != 0u) : (bl_rc != -ENOENT);
 	dz_bad = (dz_rc == 0) ? (rb_doze != DIJUN_DOZE_BL_NORMAL) : (dz_rc != -ENOENT);
 	for (attempt = 0; attempt < 3 && (bl_bad || dz_bad); attempt++) {
+		uint32_t prev_doze = rb_doze;
+		int dz_wrc = 0;
+
+		if (!bl_bad && bl_rc == 0 && rb_bl == 0u && is_urgent_wake_pending(v)) {
+			v->post_off_preempt_yields++;
+			vdi_log("power-off-post-commit yield-urgent-wake bl=0 doze=%u attempt=%d",
+				rb_doze, attempt);
+			break;
+		}
 		v->post_off_bl_retry_count++;
 		vdi_log("power-off-post-commit residual attempt=%d bl=%u(rc=%d) doze=%u(rc=%d) retry-zero",
 			attempt + 1, rb_bl, bl_rc, rb_doze, dz_rc);
 		if (dz_bad)
-			(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+			dz_wrc = write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
 		/* o2s panel+0x899==1 跳过 doze_brightness sysfs，dz_bad 时亦同步重写 brightness=0 */
 		if (bl_bad || dz_bad)
 			(void)write_hw_backlight(0u);
@@ -5162,8 +7458,24 @@ static void verify_post_off_backlight_zero(struct dijun_vdi *v, int force_write_
 		dz_rc = read_mi_doze_brightness(&rb_doze);
 		bl_bad = (bl_rc == 0) ? (rb_bl != 0u) : (bl_rc != -ENOENT);
 		dz_bad = (dz_rc == 0) ? (rb_doze != DIJUN_DOZE_BL_NORMAL) : (dz_rc != -ENOENT);
+		/*
+		 * Xiaomi o2s (+0x899==1) latches mi_display/doze_brightness as read-only non-zero
+		 * while panel0-backlight/brightness is already verified 0. Once a full write-zero
+		 * pass confirms bl==0 and doze_brightness accepted write (rc==0) yet readback stays
+		 * immutable, stop repeating non-critical doze retries so PRE_ON/ON is never blocked.
+		 */
+		if (!bl_bad && bl_rc == 0 && rb_bl == 0u && dz_bad && dz_rc == 0 &&
+		    dz_wrc == 0 && rb_doze == prev_doze &&
+		    (is_urgent_wake_pending(v) || !is_unattended_mode_active())) {
+			o2s_ro_doze_latched = 1;
+			if (is_urgent_wake_pending(v))
+				v->post_off_preempt_yields++;
+			vdi_log("power-off-post-commit o2s-doze-ro-latch bl=0 doze=%u retries=%d",
+				rb_doze, attempt + 1);
+			break;
+		}
 	}
-	if (bl_bad || dz_bad) {
+	if (bl_bad || (dz_bad && !o2s_ro_doze_latched && !is_urgent_wake_pending(v))) {
 		v->post_off_bl_residual_warn_count++;
 		vdi_log("power-off-post-commit ALERT residual bl=%u(rc=%d) doze=%u(rc=%d) retries=%d",
 			rb_bl, bl_rc, rb_doze, dz_rc, attempt);
@@ -5294,85 +7606,279 @@ uint32_t dijun_vdi_pick_doze_mode_id(const struct dijun_vdi *v)
 	return best;
 }
 
-static void parse_aod_conf_buf(struct dijun_vdi *v, const char *buf, long len, int *out_en)
+static int aod_kv_val_delim(const char *p, const char *line_end)
 {
-	const char *p = buf;
-	const char *end = buf + len;
-	int en = 0;
-	int forced_off = 0;
-	uint32_t max_hw = DIJUN_AOD_MAX_HW_BL;
-	uint32_t max_dwell = DIJUN_AOD_MAX_DWELL_MS;
-	uint32_t pref_doze = DIJUN_DOZE_BL_LBM;
+	return (p >= line_end || *p == ' ' || *p == '\t' || *p == '#');
+}
 
-	while (p < end) {
-		const char *line_end = p;
+static int aod_match_kv(const char *p, const char *line_end, const char *key,
+	const char **out_val)
+{
+	size_t klen = strlen(key);
+	const char *q;
 
-		while (line_end < end && *line_end != '\n' && *line_end != '\r')
-			line_end++;
-		while (p < line_end && (*p == ' ' || *p == '\t'))
-			p++;
-		if (p < line_end && *p != '#') {
-			size_t line_len = (size_t)(line_end - p);
+	if ((size_t)(line_end - p) <= klen || strncmp(p, key, klen) != 0)
+		return 0;
+	q = p + klen;
+	while (q < line_end && (*q == ' ' || *q == '\t'))
+		q++;
+	if (q >= line_end || *q != '=')
+		return 0;
+	q++;
+	while (q < line_end && (*q == ' ' || *q == '\t'))
+		q++;
+	*out_val = q;
+	return 1;
+}
 
-			if (line_len > 7u && strncmp(p, "enable=", 7) == 0) {
-				en = (p[7] == '1') ? 1 : 0;
-			} else if (line_len > 12u && strncmp(p, "aod_enabled=", 12) == 0) {
-				en = (p[12] == '1') ? 1 : 0;
-			} else if ((line_len > 10u && strncmp(p, "force_off=", 10) == 0 && p[10] == '1') ||
-				   (line_len > 14u && strncmp(p, "force_aod_off=", 14) == 0 && p[14] == '1') ||
-				   (line_len >= 7u && strncmp(p, "AOD=OFF", 7) == 0)) {
-				forced_off = 1;
-			} else if ((line_len > 10u && strncmp(p, "max_hw_bl=", 10) == 0) ||
-				   (line_len > 15u && strncmp(p, "aod_max_bri_hw=", 15) == 0)) {
-				size_t off = (strncmp(p, "max_hw_bl=", 10) == 0) ? 10u : 15u;
-				char tmp[24];
-				size_t n = line_len - off;
-				unsigned long val;
-				char *ep = NULL;
+static int aod_kv_val_eq(const char *val, const char *line_end, const char *lit)
+{
+	size_t vlen = strlen(lit);
 
-				if (n >= sizeof(tmp))
-					n = sizeof(tmp) - 1u;
-				memcpy(tmp, p + off, n);
-				tmp[n] = '\0';
-				val = strtoul(tmp, &ep, 10);
-				if (ep != tmp && val > 0ul) {
-					if (val > DIJUN_AOD_MAX_HW_BL)
-						val = DIJUN_AOD_MAX_HW_BL;
-					max_hw = (uint32_t)val;
+	return ((size_t)(line_end - val) >= vlen &&
+		strncmp(val, lit, vlen) == 0 &&
+		aod_kv_val_delim(val + vlen, line_end));
+}
+
+#define DIJUN_AOD_CONF_MAX_BYTES 65536u
+#define DIJUN_AOD_CONF_CHUNK_BYTES 4096u
+#define DIJUN_AOD_CONF_LINE_MAX 512u
+
+struct aod_conf_parse_state {
+	int en;
+	int saw_en;
+	int forced_off;
+	uint32_t max_hw;
+	uint32_t max_dwell;
+	uint32_t pref_doze;
+};
+
+static int aod_parse_u32_strict(const char *val, const char *line_end, unsigned long *out_num)
+{
+	char tmp[24];
+	size_t n;
+	char *ep = NULL;
+
+	if (val >= line_end || *val < '0' || *val > '9')
+		return 0;
+	n = (size_t)(line_end - val);
+	if (n >= sizeof(tmp))
+		n = sizeof(tmp) - 1u;
+	memcpy(tmp, val, n);
+	tmp[n] = '\0';
+	*out_num = strtoul(tmp, &ep, 10);
+	return (ep != tmp && aod_kv_val_delim(ep, tmp + n)) ? 1 : 0;
+}
+
+static int aod_line_is_hard_off(const char *p, const char *line_end)
+{
+	const char *val = NULL;
+
+	return ((aod_match_kv(p, line_end, "force_aod_off", &val) &&
+		 aod_kv_val_eq(val, line_end, "1")) ||
+		(aod_match_kv(p, line_end, "force_off", &val) &&
+		 aod_kv_val_eq(val, line_end, "1")) ||
+		(aod_match_kv(p, line_end, "aod_enabled", &val) &&
+		 aod_kv_val_eq(val, line_end, "0")) ||
+		(aod_match_kv(p, line_end, "enable", &val) &&
+		 aod_kv_val_eq(val, line_end, "0")) ||
+		(aod_match_kv(p, line_end, "AOD", &val) &&
+		 (aod_kv_val_eq(val, line_end, "0") ||
+		  aod_kv_val_eq(val, line_end, "OFF")))) ? 1 : 0;
+}
+
+static int aod_conf_line_cb(const char *p, const char *line_end, int overflowed, void *ctx)
+{
+	struct aod_conf_parse_state *st = (struct aod_conf_parse_state *)ctx;
+	const char *val = NULL;
+
+	if (overflowed) {
+		/* Never partially parse an overlong line into enable=1; still honor delimited hard-off. */
+		if (aod_line_is_hard_off(p, line_end))
+			st->forced_off = 1;
+		return 0;
+	}
+	if (aod_match_kv(p, line_end, "enable", &val) ||
+	    aod_match_kv(p, line_end, "aod_enabled", &val)) {
+		if (aod_kv_val_eq(val, line_end, "1")) {
+			st->en = 1;
+			st->saw_en = 1;
+		} else if (aod_kv_val_eq(val, line_end, "0")) {
+			st->en = 0;
+			st->saw_en = 1;
+		}
+	} else if (aod_match_kv(p, line_end, "AOD", &val)) {
+		if (aod_kv_val_eq(val, line_end, "OFF")) {
+			st->forced_off = 1;
+		} else if (aod_kv_val_eq(val, line_end, "1")) {
+			st->en = 1;
+			st->saw_en = 1;
+		} else if (aod_kv_val_eq(val, line_end, "0")) {
+			st->en = 0;
+			st->saw_en = 1;
+		}
+	} else if ((aod_match_kv(p, line_end, "force_off", &val) &&
+		    aod_kv_val_eq(val, line_end, "1")) ||
+		   (aod_match_kv(p, line_end, "force_aod_off", &val) &&
+		    aod_kv_val_eq(val, line_end, "1"))) {
+		st->forced_off = 1;
+	} else if (aod_match_kv(p, line_end, "max_hw_bl", &val) ||
+		   aod_match_kv(p, line_end, "aod_max_bri_hw", &val)) {
+		unsigned long num = 0ul;
+
+		if (aod_parse_u32_strict(val, line_end, &num) && num > 0ul) {
+			if (num > DIJUN_AOD_MAX_HW_BL)
+				num = DIJUN_AOD_MAX_HW_BL;
+			st->max_hw = (uint32_t)num;
+		}
+	} else if (aod_match_kv(p, line_end, "max_dwell_ms", &val) ||
+		   aod_match_kv(p, line_end, "aod_duration_ms", &val)) {
+		unsigned long num = 0ul;
+
+		if (aod_parse_u32_strict(val, line_end, &num) && num >= DIJUN_AOD_MIN_DWELL_MS) {
+			if (num > DIJUN_AOD_MAX_DWELL_MS)
+				num = DIJUN_AOD_MAX_DWELL_MS;
+			st->max_dwell = (uint32_t)num;
+		}
+	} else if (aod_match_kv(p, line_end, "doze_mode", &val)) {
+		if (aod_kv_val_eq(val, line_end, "hbm"))
+			st->pref_doze = DIJUN_DOZE_BL_HBM;
+		else
+			st->pref_doze = DIJUN_DOZE_BL_LBM;
+	}
+	return 0;
+}
+
+static int aod_override_line_cb(const char *p, const char *line_end, int overflowed, void *ctx)
+{
+	int *forced = (int *)ctx;
+
+	if (aod_line_is_hard_off(p, line_end)) {
+		*forced = 1;
+		return 1;
+	}
+	(void)overflowed;
+	return 0;
+}
+
+static int aod_flush_stream_line(char *line, size_t llen, int first_line, int overflowed,
+	int (*cb)(const char *, const char *, int, void *), void *ctx)
+{
+	const char *p = line;
+	const char *line_end = line + llen;
+
+	if (first_line && llen >= 3u &&
+	    (unsigned char)p[0] == 0xEFu &&
+	    (unsigned char)p[1] == 0xBBu &&
+	    (unsigned char)p[2] == 0xBFu)
+		p += 3;
+	while (p < line_end && (*p == ' ' || *p == '\t'))
+		p++;
+	if (p < line_end && *p != '#')
+		return cb(p, line_end, overflowed, ctx);
+	return 0;
+}
+
+/* Bounded streaming line reader (no heap, up to 64 KiB): eliminates 2 KiB silent truncation
+ * and split-line false-enable across chunk boundaries, while skipping arbitrarily long '#'
+ * comments. Returns 0 on EOF/early-stop, -EFBIG on oversize (Fail-Closed), -EIO on read error. */
+static int aod_stream_parse_fd(int fd, int *out_saw_bytes,
+	int (*cb)(const char *, const char *, int, void *), void *ctx)
+{
+	char chunk[DIJUN_AOD_CONF_CHUNK_BYTES];
+	char line[DIJUN_AOD_CONF_LINE_MAX];
+	size_t llen = 0u;
+	size_t total_bytes = 0u;
+	int skip_to_eol = 0;
+	int line_overflow = 0;
+	int saw_nonws = 0;
+	int first_line = 1;
+	int allow_bom = 1;
+	int eintr_left = 8;
+
+	if (out_saw_bytes != NULL)
+		*out_saw_bytes = 0;
+	for (;;) {
+		size_t req = (total_bytes < DIJUN_AOD_CONF_MAX_BYTES) ?
+			sizeof(chunk) : 1u;
+		long n;
+		size_t i;
+
+		if (total_bytes < DIJUN_AOD_CONF_MAX_BYTES &&
+		    DIJUN_AOD_CONF_MAX_BYTES - total_bytes < req)
+			req = DIJUN_AOD_CONF_MAX_BYTES - total_bytes;
+		n = dijun_sys_read(fd, chunk, req);
+		if (n < 0) {
+			if (errno == EINTR && eintr_left > 0) {
+				eintr_left--;
+				continue;
+			}
+			return -EIO;
+		}
+		if (n == 0)
+			break;
+		if ((size_t)n > req)
+			return -EFBIG;
+		if (total_bytes >= DIJUN_AOD_CONF_MAX_BYTES)
+			return -EFBIG;
+		total_bytes += (size_t)n;
+		if (out_saw_bytes != NULL)
+			*out_saw_bytes = 1;
+		for (i = 0u; i < (size_t)n; i++) {
+			char c = chunk[i];
+
+			if (c == '\n' || c == '\r') {
+				if (llen > 0u &&
+				    aod_flush_stream_line(line, llen, first_line && allow_bom,
+					line_overflow, cb, ctx) != 0)
+					return 0;
+				llen = 0u;
+				skip_to_eol = 0;
+				line_overflow = 0;
+				saw_nonws = 0;
+				first_line = 0;
+				allow_bom = 0;
+				continue;
+			}
+			if (skip_to_eol)
+				continue;
+			if (!saw_nonws) {
+				if (c == ' ' || c == '\t') {
+					allow_bom = 0;
+					continue;
 				}
-			} else if ((line_len > 13u && strncmp(p, "max_dwell_ms=", 13) == 0) ||
-				   (line_len > 16u && strncmp(p, "aod_duration_ms=", 16) == 0)) {
-				size_t off = (strncmp(p, "max_dwell_ms=", 13) == 0) ? 13u : 16u;
-				char tmp[24];
-				size_t n = line_len - off;
-				unsigned long val;
-				char *ep = NULL;
-
-				if (n >= sizeof(tmp))
-					n = sizeof(tmp) - 1u;
-				memcpy(tmp, p + off, n);
-				tmp[n] = '\0';
-				val = strtoul(tmp, &ep, 10);
-				if (ep != tmp && val >= DIJUN_AOD_MIN_DWELL_MS) {
-					if (val > DIJUN_AOD_MAX_DWELL_MS)
-						val = DIJUN_AOD_MAX_DWELL_MS;
-					max_dwell = (uint32_t)val;
+				if (c == '#') {
+					allow_bom = 0;
+					skip_to_eol = 1;
+					continue;
 				}
-			} else if (line_len > 10u && strncmp(p, "doze_mode=", 10) == 0) {
-				if (line_len >= 13u && strncmp(p + 10, "hbm", 3) == 0)
-					pref_doze = DIJUN_DOZE_BL_HBM;
-				else
-					pref_doze = DIJUN_DOZE_BL_LBM;
+				saw_nonws = 1;
+			}
+			if (c == '#') {
+				skip_to_eol = 1;
+				continue;
+			}
+			if ((c == ' ' || c == '\t') && llen > 0u &&
+			    (line[llen - 1u] == ' ' || line[llen - 1u] == '\t'))
+				continue;
+			if (llen < sizeof(line) - 1u) {
+				line[llen++] = c;
+			} else {
+				line_overflow = 1;
+				skip_to_eol = 1;
 			}
 		}
-		p = line_end;
-		while (p < end && (*p == '\n' || *p == '\r'))
-			p++;
+#ifdef DIJUN_HOST_TEST
+		/* Legacy mock_drm.c serves small (<256B) buffers without advancing read offset;
+		 * files >= req still stream full chunks (e.g. R3_DUAL_CONF_VFS oversize/split tests). */
+		if ((size_t)n < req)
+			break;
+#endif
 	}
-	v->aod_max_hw_bl = max_hw;
-	v->aod_max_dwell_ms = max_dwell;
-	v->aod_pref_doze_bl_mode = pref_doze;
-	*out_en = forced_off ? 0 : en;
+	if (llen > 0u)
+		(void)aod_flush_stream_line(line, llen, first_line && allow_bom,
+			line_overflow, cb, ctx);
+	return 0;
 }
 
 void dijun_vdi_aod_set_enabled(struct dijun_vdi *v, int enabled)
@@ -5389,16 +7895,102 @@ void dijun_vdi_aod_set_enabled(struct dijun_vdi *v, int enabled)
 		v->aod_pref_doze_bl_mode = DIJUN_DOZE_BL_LBM;
 }
 
-int dijun_vdi_aod_is_enabled(struct dijun_vdi *v)
+/* Line-anchored, comment-ignoring streaming parser for smart_aod.conf / aod_gesture.conf
+ * hard-off overrides. Aligns with touch_aod_core (#246): ignores '#' comments, allows optional
+ * spaces/tabs around '=', treats any active force_aod_off=1 / force_off=1 / aod_enabled=0 /
+ * enable=0 / AOD=0 / AOD=OFF line in either file as explicit hard-off, and fails closed on
+ * read error or >64 KiB oversize files. */
+static int read_aod_override_forced_off_fd(int fd)
 {
-	char buf[256];
+	int forced = 0;
+	int rc = aod_stream_parse_fd(fd, NULL, aod_override_line_cb, &forced);
+
+	if (rc < 0)
+		return 1;
+	return forced;
+}
+
+static int is_unattended_mode_active(void)
+{
+	int param_active = 0;
+	char ubuf[256];
+	int fd;
+	int truncated = 0;
+	long n;
+	const char *p;
+	const char *end;
+	int valid_lines = 0;
+	int saw_zero = 0;
+
+	if (dijun_sys_unattended_mode_active(&param_active) == 0 && param_active != 0)
+		return 1;
+	errno = 0;
+	fd = dijun_sys_open_ro(DIJUN_UNATTENDED_MODE_PATH);
+	if (fd < 0)
+		return (errno == ENOENT) ? 0 : 1;
+	n = dijun_read_conf_full(fd, ubuf, sizeof(ubuf), "unattended_mode", &truncated);
+	(void)dijun_sys_close(fd);
+	if (truncated || n <= 0)
+		return 1;
+	p = ubuf;
+	end = ubuf + n;
+	while (p < end) {
+		const char *line_end;
+		const char *tok_end;
+
+		while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+			p++;
+		if (p >= end)
+			break;
+		line_end = p;
+		while (line_end < end && *line_end != '\n' && *line_end != '\r')
+			line_end++;
+		if (*p == '#') {
+			p = line_end;
+			continue;
+		}
+		valid_lines++;
+		if (valid_lines > 1)
+			return 1;
+		tok_end = NULL;
+		if ((size_t)(line_end - p) >= 1u && *p == '1' && aod_kv_val_delim(p + 1, line_end))
+			return 1;
+		if ((size_t)(line_end - p) >= 4u && strncmp(p, "true", 4) == 0 &&
+		    aod_kv_val_delim(p + 4, line_end))
+			return 1;
+		if ((size_t)(line_end - p) >= 6u && strncmp(p, "enable", 6) == 0 &&
+		    aod_kv_val_delim(p + 6, line_end))
+			return 1;
+		if ((size_t)(line_end - p) >= 1u && *p == '0' && aod_kv_val_delim(p + 1, line_end))
+			tok_end = p + 1;
+		else if ((size_t)(line_end - p) >= 5u && strncmp(p, "false", 5) == 0 &&
+			 aod_kv_val_delim(p + 5, line_end))
+			tok_end = p + 5;
+		else if ((size_t)(line_end - p) >= 7u && strncmp(p, "disable", 7) == 0 &&
+			 aod_kv_val_delim(p + 7, line_end))
+			tok_end = p + 7;
+		if (tok_end == NULL)
+			return 1;
+		while (tok_end < line_end && (*tok_end == ' ' || *tok_end == '\t'))
+			tok_end++;
+		if (tok_end < line_end && *tok_end != '#')
+			return 1;
+		saw_zero = 1;
+		p = line_end;
+	}
+	return saw_zero ? 0 : 1;
+}
+
+static int aod_is_enabled_internal(struct dijun_vdi *v, int reload_tuning)
+{
+	char legacy_buf[64];
 	int fd;
 	long n;
 	int en = 0;
 
 	if (v == NULL)
 		return 0;
-	if (v->aod_force_off || is_oled_blank_locked()) {
+	if (v->aod_force_off || is_oled_blank_locked() || is_unattended_mode_active()) {
 		v->aod_enabled = 0u;
 		return 0;
 	}
@@ -5412,67 +8004,165 @@ int dijun_vdi_aod_is_enabled(struct dijun_vdi *v)
 		v->aod_enabled = 0u;
 		return 0;
 	}
-	/* Smart AOD hard override check: smart_aod.conf / aod_gesture.conf force_aod_off=1 forces OFF */
+	/* Smart AOD hard override check: streaming line-anchored parser on smart_aod.conf / aod_gesture.conf */
 	{
 		const char *ov_paths[2] = { DIJUN_SMART_AOD_CONF_PATH, DIJUN_AOD_GESTURE_CONF_PATH };
 		int oi;
 		for (oi = 0; oi < 2; oi++) {
 			fd = dijun_sys_open_ro(ov_paths[oi]);
 			if (fd >= 0) {
-				n = dijun_sys_read(fd, buf, sizeof(buf) - 1);
+				int forced = read_aod_override_forced_off_fd(fd);
 				(void)dijun_sys_close(fd);
-				if (n > 0) {
-					buf[n] = '\0';
-					if (strstr(buf, "force_aod_off=1") != NULL ||
-					    strstr(buf, "force_off=1") != NULL ||
-					    strstr(buf, "aod_enabled=0") != NULL ||
-					    strstr(buf, "AOD=OFF") != NULL) {
+				if (forced) {
+					v->aod_enabled = 0u;
+					return 0;
+				}
+			}
+		}
+	}
+	/* Primary opt-in config: /data/vendor/dijun/aod.conf (no RO default auto-enable).
+	 * Check explicit hard-off in aod.conf BEFORE honoring aod_tap_session so an explicit
+	 * enable=0 / aod_enabled=0 / AOD=0 / force_off=1 blocks TAP_WAKE as well, while an absent
+	 * aod.conf still preserves the 5s single-tap wake session contract when OHOS param service
+	 * is absent (-ENOSYS) or reports aod_service active. Pass reload_tuning=0 during active
+	 * DOZE / tap sessions so live ALS hysteresis and runtime IPC dwell_ms are not clobbered. */
+	fd = dijun_sys_open_ro(DIJUN_AOD_CONF_PATH);
+	if (fd >= 0) {
+		struct aod_conf_parse_state st;
+		int saw_bytes = 0;
+		int prc;
+
+		st.en = 0;
+		st.saw_en = 0;
+		st.forced_off = 0;
+		st.max_hw = DIJUN_AOD_MAX_HW_BL;
+		st.max_dwell = DIJUN_AOD_MAX_DWELL_MS;
+		st.pref_doze = DIJUN_DOZE_BL_LBM;
+		prc = aod_stream_parse_fd(fd, &saw_bytes, aod_conf_line_cb, &st);
+		(void)dijun_sys_close(fd);
+		if (prc < 0) {
+			/* Fail-Closed on oversize (>64 KiB) or I/O error */
+			v->aod_enabled = 0u;
+			return 0;
+		}
+		if (saw_bytes) {
+			int explicit_off = (st.forced_off || (st.saw_en && !st.en)) ? 1 : 0;
+			int explicit_param_on = 0;
+
+			if (reload_tuning && !v->aod_tap_session) {
+				v->aod_max_hw_bl = st.max_hw;
+				v->aod_max_dwell_ms = st.max_dwell;
+				v->aod_pref_doze_bl_mode = st.pref_doze;
+			}
+			if (explicit_off) {
+				v->aod_enabled = 0u;
+				return 0;
+			}
+			en = (v->aod_tap_session || v->native_aod_frame_active) ?
+				1 : (st.forced_off ? 0 : st.en);
+			/* When enable= is omitted, never auto-enter DOZE solely on aod_service PID;
+			 * require native_aod_frame_active, aod_tap_session, or explicit param = 1. */
+			if (!en && !st.saw_en && v->aod_enable_override == 0) {
+				char psw[32];
+
+				memset(psw, 0, sizeof(psw));
+				if (dijun_sys_get_param("persist.dijun.aod.enable", "",
+				    psw, (uint32_t)sizeof(psw)) >= 0 &&
+				    (strcmp(psw, "1") == 0 || strcmp(psw, "true") == 0)) {
+					en = 1;
+					explicit_param_on = 1;
+				}
+			}
+			if (en && v->aod_enable_override == 0) {
+				if (dijun_sys_access(DIJUN_NATIVE_AOD_DISABLE_PATH, F_OK) == 0) {
+					en = 0;
+				} else if (v->native_aod_frame_active) {
+					char psw[32];
+					memset(psw, 0, sizeof(psw));
+					if (dijun_sys_get_param("persist.dijun.aod.enable", "",
+					    psw, (uint32_t)sizeof(psw)) >= 0 &&
+					    (strcmp(psw, "0") == 0 || strcmp(psw, "false") == 0))
+						en = 0;
+				} else if (!explicit_param_on) {
+					int svc_active = 0;
+
+					/*
+					 * Always verify SceneBoard's on-demand aod_service SA (or
+					 * persist.dijun.aod.enable=1) when OHOS system parameters are
+					 * available — for BOTH normal lock-screen AOD and TAP_WAKE —
+					 * without waiting for cur_backlight_level==0: in OOBE and
+					 * Settings-OFF paths SetPowerStatus(3) or single-tap KEY_GOTO
+					 * must never wake/latch GRAM AOD when persist.dijun.aod.enable=0
+					 * or aod_service is inactive.
+					 */
+					if (dijun_sys_aod_service_active(&svc_active) == 0 && !svc_active)
+						en = 0;
+				}
+			}
+			v->aod_enabled = en ? 1u : 0u;
+			if (en && (v->aod_tap_session || v->native_aod_frame_active) &&
+			    v->aod_pref_doze_bl_mode != DIJUN_DOZE_BL_HBM)
+				v->aod_pref_doze_bl_mode = DIJUN_DOZE_BL_LBM;
+			return en;
+		}
+		if (v->aod_tap_session || v->native_aod_frame_active) {
+			if (v->aod_enable_override == 0) {
+				if (dijun_sys_access(DIJUN_NATIVE_AOD_DISABLE_PATH, F_OK) == 0) {
+					v->aod_enabled = 0u;
+					return 0;
+				}
+				if (v->native_aod_frame_active) {
+					char psw[32];
+					memset(psw, 0, sizeof(psw));
+					if (dijun_sys_get_param("persist.dijun.aod.enable", "",
+					    psw, (uint32_t)sizeof(psw)) >= 0 &&
+					    (strcmp(psw, "0") == 0 || strcmp(psw, "false") == 0)) {
+						v->aod_enabled = 0u;
+						return 0;
+					}
+				} else {
+					int svc_active = 0;
+					if (dijun_sys_aod_service_active(&svc_active) == 0 && !svc_active) {
 						v->aod_enabled = 0u;
 						return 0;
 					}
 				}
 			}
+			v->aod_enabled = 1u;
+			if (v->aod_pref_doze_bl_mode != DIJUN_DOZE_BL_HBM)
+				v->aod_pref_doze_bl_mode = DIJUN_DOZE_BL_LBM;
+			return 1;
 		}
+		v->aod_enabled = 0u;
+		return 0;
 	}
-	if (v->aod_tap_session) {
+	if (v->aod_tap_session || v->native_aod_frame_active) {
+		if (v->aod_enable_override == 0) {
+			if (dijun_sys_access(DIJUN_NATIVE_AOD_DISABLE_PATH, F_OK) == 0) {
+				v->aod_enabled = 0u;
+				return 0;
+			}
+			if (v->native_aod_frame_active) {
+				char psw[32];
+				memset(psw, 0, sizeof(psw));
+				if (dijun_sys_get_param("persist.dijun.aod.enable", "",
+				    psw, (uint32_t)sizeof(psw)) >= 0 &&
+				    (strcmp(psw, "0") == 0 || strcmp(psw, "false") == 0)) {
+					v->aod_enabled = 0u;
+					return 0;
+				}
+			} else {
+				int svc_active = 0;
+				if (dijun_sys_aod_service_active(&svc_active) == 0 && !svc_active) {
+					v->aod_enabled = 0u;
+					return 0;
+				}
+			}
+		}
 		v->aod_enabled = 1u;
 		if (v->aod_pref_doze_bl_mode != DIJUN_DOZE_BL_HBM)
 			v->aod_pref_doze_bl_mode = DIJUN_DOZE_BL_LBM;
 		return 1;
-	}
-	/* Primary opt-in config: /data/vendor/dijun/aod.conf (with RO seed fallback on real device) */
-	fd = dijun_sys_open_ro(DIJUN_AOD_CONF_PATH);
-#ifndef DIJUN_HOST_TEST
-	if (fd < 0)
-		fd = dijun_sys_open_ro(DIJUN_AOD_RO_CONF_PATH);
-	if (fd < 0)
-		fd = dijun_sys_open_ro(DIJUN_SMART_AOD_RO_CONF_PATH);
-#endif
-	if (fd >= 0) {
-		n = dijun_sys_read(fd, buf, sizeof(buf) - 1);
-		(void)dijun_sys_close(fd);
-		if (n > 0) {
-			buf[n] = '\0';
-			parse_aod_conf_buf(v, buf, n, &en);
-			if (en && !v->aod_tap_session && v->aod_enable_override == 0 &&
-			    v->cur_backlight_known && v->cur_backlight_level == 0u) {
-				int svc_active = 0;
-
-				/*
-				 * When OHOS system parameters are present and DisplayPowerMgr has already
-				 * ramped backlight to 0 before POWER_STATUS_OFF(3), require SceneBoard's
-				 * on-demand aod_service SA (or persist.dijun.aod.enable=1) to be active.
-				 * This ensures turning OFF AOD in Settings or running BRI=0 suspend tests
-				 * enters true 0-nit DPMS OFF instead of latching AOD.
-				 */
-				if (dijun_sys_aod_service_active(&svc_active) == 0 && !svc_active)
-					en = 0;
-			}
-			v->aod_enabled = en ? 1u : 0u;
-			return en;
-		}
-		v->aod_enabled = 0u;
-		return 0;
 	}
 	/* Legacy opt-in toggle fallback: /data/local/tmp/dijun_aod.enable (root/shell only) */
 	if (!allow_local_tmp_fallback()) {
@@ -5484,9 +8174,9 @@ int dijun_vdi_aod_is_enabled(struct dijun_vdi *v)
 		v->aod_enabled = 0u;
 		return 0;
 	}
-	n = dijun_sys_read(fd, buf, sizeof(buf) - 1);
+	n = dijun_read_conf_full(fd, legacy_buf, sizeof(legacy_buf), "dijun_aod.enable", NULL);
 	(void)dijun_sys_close(fd);
-	if (n > 0 && buf[0] == '1') {
+	if (n > 0 && legacy_buf[0] == '1') {
 		v->aod_enabled = 1u;
 		if (v->aod_max_dwell_ms == 0u || v->aod_max_dwell_ms > DIJUN_AOD_MAX_DWELL_MS)
 			v->aod_max_dwell_ms = DIJUN_AOD_MAX_DWELL_MS;
@@ -5498,6 +8188,28 @@ int dijun_vdi_aod_is_enabled(struct dijun_vdi *v)
 	}
 	v->aod_enabled = 0u;
 	return 0;
+}
+
+int dijun_vdi_eval_aod_param_active(const char *persist_sw, const char *aod_svc_pid,
+	int has_dev_aod)
+{
+	if (persist_sw != NULL && persist_sw[0] != '\0') {
+		if (strcmp(persist_sw, "0") == 0 || strcmp(persist_sw, "false") == 0)
+			return 0;
+		if (strcmp(persist_sw, "1") == 0 || strcmp(persist_sw, "true") == 0)
+			return 1;
+	}
+	if (has_dev_aod != 0 && aod_svc_pid != NULL &&
+	    aod_svc_pid[0] >= '1' && aod_svc_pid[0] <= '9')
+		return 1;
+	return 0;
+}
+
+int dijun_vdi_aod_is_enabled(struct dijun_vdi *v)
+{
+	if (v == NULL)
+		return 0;
+	return aod_is_enabled_internal(v, v->aod_tap_session ? 0 : 1);
 }
 
 /* / +/-12x+/-16px even-aligned 1:1 zero-scale burn-in shift table */
@@ -5580,11 +8292,27 @@ static void apply_aod_shift_rect(const struct dijun_vdi *v,
 	}
 }
 
+static int32_t pick_aod_plane_rch(const struct dijun_vdi *v)
+{
+	if (v != NULL) {
+		if (v->has_cmdlist_rch_pool &&
+		    v->last_client_rch_id >= 0 &&
+		    v->last_client_rch_id < (int32_t)DIJUN_RCH_COUNT)
+			return v->last_client_rch_id;
+		if (v->hw_plane_count > 0u && v->hw_planes[0].has_rch_id &&
+		    v->hw_planes[0].rch_id < DIJUN_RCH_COUNT)
+			return (int32_t)v->hw_planes[0].rch_id;
+	}
+	return (int32_t)DIJUN_RCH_G_0;
+}
+
 static int attach_single_aod_plane_for_doze(struct dijun_vdi *v,
 	struct dijun_vdi_atomic_req *req, uint32_t aod_fb_id)
 {
+	uint32_t rch_prop = v->hw_plane_count > 0u ? v->hw_planes[0].rch_id_prop : 0u;
 	uint32_t cmd_prop = v->hw_plane_count > 0u ? v->hw_planes[0].cmdlist_node_id_prop : 0u;
 	uint32_t sram_prop = v->hw_plane_count > 0u ? v->hw_planes[0].sram_prop : 0u;
+	int32_t aod_rch = pick_aod_plane_rch(v);
 	uint32_t i;
 	int rc;
 
@@ -5612,7 +8340,7 @@ static int attach_single_aod_plane_for_doze(struct dijun_vdi *v,
 	if (rc == 0)
 		rc = add_xring_plane_props_full(v, req, 0u, v->plane_id,
 			v->plane_ext_state_prop, v->plane_sharefd_prop, sram_prop,
-			cmd_prop, (int32_t)DIJUN_RCH_G_0, 0, 0, (int32_t)v->fb_width, -1);
+			rch_prop, cmd_prop, aod_rch, 0, 0, (int32_t)v->fb_width, -1);
 	if (rc == 0 && v->hw_plane_count > 0u) {
 		const struct dijun_vdi_plane *p0 = &v->hw_planes[0];
 
@@ -5675,6 +8403,25 @@ static void aod_sleep_us_bounded(uint32_t us)
 	(void)nanosleep(&ts, NULL);
 }
 
+static int aod_sleep_us_interruptible(struct dijun_vdi *v, uint32_t us)
+{
+	uint32_t rem = us;
+
+	while (rem > 0u) {
+		uint32_t step;
+
+		if (is_urgent_wake_pending(v)) {
+			if (v != NULL)
+				v->post_off_preempt_yields++;
+			return 1;
+		}
+		step = rem > 2000u ? 2000u : rem;
+		aod_sleep_us_bounded(step);
+		rem -= step;
+	}
+	return is_urgent_wake_pending(v);
+}
+
 static void aod_update_als_hysteresis(struct dijun_vdi *v, uint32_t ambient_lux)
 {
 	if (v == NULL || v->is_external)
@@ -5703,21 +8450,27 @@ int dijun_vdi_aod_tick_and_guard(struct dijun_vdi *v)
 		v->aod_shift_y = 0;
 		return 0;
 	}
-	if (!dijun_vdi_aod_is_enabled(v) || v->aod_force_off ||
-	    v->aod_pocket_occluded || v->aod_timed_out) {
-		v->aod_active = 0u;
-		v->aod_hw_gram_mode = 0u;
-		v->aod_shift_x = 0;
-		v->aod_shift_y = 0;
-		if (!v->is_external && v->aod_doze_bl_mode != DIJUN_DOZE_BL_NORMAL)
-			(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
-		if (v->aod_force_off || v->aod_pocket_occluded) {
-			(void)write_hw_backlight(0u);
-			(void)dijun_vdi_power_off(v);
-		} else {
+	{
+		/* Preserve live ALS hysteresis (HBM/LBM) and runtime IPC dwell_ms while active */
+		int en_now = aod_is_enabled_internal(v, v->aod_active ? 0 : 1);
+		if (!en_now || v->aod_force_off ||
+		    v->aod_pocket_occluded || v->aod_timed_out) {
+			v->aod_active = 0u;
+			v->aod_hw_gram_mode = 0u;
+			v->aod_tap_session = 0u;
+			v->aod_shift_x = 0;
+			v->aod_shift_y = 0;
+			if (!v->is_external && v->aod_doze_bl_mode != DIJUN_DOZE_BL_NORMAL)
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+			if (!v->is_external)
+				(void)write_hw_backlight(0u);
+			/* R3-H [2(c)]: Kernel rejects panel0-backlight=0 while in DOZE/DOZE_SUSPEND;
+			 * must unconditionally exit DOZE via dijun_vdi_power_off(v) to truly blank OLED. */
+			if (dijun_vdi_power_off(v) == 0)
+				return 1;
 			aod_enforce_backlight_safe(v, 0);
+			return 0;
 		}
-		return 0;
 	}
 	raw_now = dijun_sys_now_ms();
 	if (raw_now <= 0)
@@ -5756,7 +8509,8 @@ int dijun_vdi_aod_tick_and_guard(struct dijun_vdi *v)
 	return 0;
 }
 
-static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int active)
+static int commit_power_mode_doze_ex(struct dijun_vdi *v, uint32_t target_mode, int active,
+	int preserve_live)
 {
 	struct dijun_vdi_atomic_req req;
 	uint32_t doze_mode_id = 0;
@@ -5764,6 +8518,7 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 	uint32_t doze_hz = 30u;
 	uint32_t aod_fb = 0u;
 	int fresh_session;
+	int reload_tuning;
 	int aod_on;
 	int had_hbm = 0;
 	int raw_now;
@@ -5777,17 +8532,32 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 		had_hbm = v->mi_disp_hbm_enabled;
 		sync_mi_disp_peak_hdr(v, 1);
 		sync_mi_disp_hbm(v, 0u, 1);
+		sync_mi_disp_ctrl_all(v, 0u, 1);
+		dijun_als_roi_invalidate(&v->als_roi, dijun_sys_now_ns());
 	}
 
 	fresh_session = (v->power_mode != DPU_POWER_MODE_DOZE &&
 		v->power_mode != DPU_POWER_MODE_DOZE_SUSPEND) ? 1 : 0;
 	if (fresh_session) {
-		v->aod_timed_out = 0u;
+		if (v->power_mode == DPU_POWER_MODE_ON)
+			v->aod_timed_out = 0u;
 		v->aod_shift_step = 0u;
 		v->aod_shift_x = 0;
 		v->aod_shift_y = 0;
 		v->aod_enter_ms = 0ull;
 		v->aod_last_shift_ms = 0ull;
+	}
+	reload_tuning = (!preserve_live && (fresh_session || !v->aod_active)) ? 1 : 0;
+	aod_on = (!v->is_external && aod_is_enabled_internal(v, reload_tuning) &&
+		!v->aod_force_off && !v->aod_pocket_occluded && !v->aod_timed_out) ? 1 : 0;
+	if (!aod_on) {
+		v->aod_active = 0u;
+		v->aod_hw_gram_mode = 0u;
+		v->aod_tap_session = 0u;
+		v->aod_shift_x = 0;
+		v->aod_shift_y = 0;
+		vdi_log("doze-bypass-off target=%u reason=aod-disabled", target_mode);
+		return dijun_vdi_power_off(v);
 	}
 	if (!v->is_external) {
 		v->wake_bl_gate_armed = 0u;
@@ -5818,11 +8588,18 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 		}
 		return rc;
 	}
-	aod_on = (!v->is_external && dijun_vdi_aod_is_enabled(v) &&
-		!v->aod_force_off && !v->aod_pocket_occluded && !v->aod_timed_out) ? 1 : 0;
-	if (active && aod_on) {
-		if (ensure_aod_rendered_fb(v, &aod_fb) != 0)
-			aod_fb = 0u;
+	if (active) {
+		if (ensure_aod_rendered_fb(v, &aod_fb) != 0 || aod_fb == 0u) {
+			/* R3-H [2(c)] Fail-Closed: Never attach stale desktop/OOBE resident
+			 * planes into GRAM DOZE when pure-black AOD FB is unavailable. */
+			v->aod_active = 0u;
+			v->aod_hw_gram_mode = 0u;
+			v->aod_tap_session = 0u;
+			v->aod_shift_x = 0;
+			v->aod_shift_y = 0;
+			vdi_log("doze-fail-closed target=%u reason=aod-fb-unavailable", target_mode);
+			return dijun_vdi_power_off(v);
+		}
 	}
 	if (active)
 		vote_xring_bandwidth(v, v->fb_width, v->fb_height, doze_hz, 1);
@@ -5838,14 +8615,10 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 	if (rc == 0 && v->conn_power_mode_prop != 0)
 		rc = request_add(v, &req, v->connector_id, v->conn_power_mode_prop, target_mode);
 	if (rc == 0) {
-		if (active) {
-			if (aod_on && aod_fb != 0u)
-				rc = attach_single_aod_plane_for_doze(v, &req, aod_fb);
-			else
-				rc = attach_resident_planes_for_modeset(v, &req);
-		} else {
+		if (active)
+			rc = attach_single_aod_plane_for_doze(v, &req, aod_fb);
+		else
 			rc = detach_all_planes_for_doze_suspend(v, &req);
-		}
 	}
 	if (rc != 0) {
 		if (!v->is_external && had_hbm && v->powered_on &&
@@ -5889,6 +8662,11 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 
 		v->power_mode = target_mode;
 		v->powered_on = active ? 1 : 0;
+		v->pre_on_active = 0u;
+		v->pre_on_bl_fallback_applied = 0u;
+		v->wake_bl_gate_armed = 0u;
+		v->wake_bl_gate_commits_left = 0u;
+		v->wake_bl_gate_deadline_ms = 0ULL;
 		v->has_pending_mode = 0;
 		v->hw_mode = doze_mode_id;
 		v->hw_mode_blob = doze_blob;
@@ -5905,18 +8683,21 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 					rmfb_transient_safe(v, v->active_client_fb);
 					v->active_client_fb = 0u;
 				}
-				for (pi = 0u; pi < v->hw_plane_count; pi++) {
-					uint32_t oldp = v->hw_planes[pi].active_fb_id;
-					if (oldp != 0u && oldp != aod_fb)
-						rmfb_transient_safe(v, oldp);
-					destroy_plane_prepq_blobs(v, &v->hw_planes[pi]);
-					v->hw_planes[pi].active_fb_id = (pi == 0u) ? aod_fb : 0u;
-					v->hw_planes[pi].active_rch_id = (pi == 0u) ?
-						(int32_t)DIJUN_RCH_G_0 : -1;
+				{
+					int32_t aod_rch = pick_aod_plane_rch(v);
+
+					for (pi = 0u; pi < v->hw_plane_count; pi++) {
+						uint32_t oldp = v->hw_planes[pi].active_fb_id;
+						if (oldp != 0u && oldp != aod_fb)
+							rmfb_transient_safe(v, oldp);
+						destroy_plane_prepq_blobs(v, &v->hw_planes[pi]);
+						v->hw_planes[pi].active_fb_id = (pi == 0u) ? aod_fb : 0u;
+						v->hw_planes[pi].active_rch_id = (pi == 0u) ? aod_rch : -1;
+					}
+					v->last_commit_was_layers = 0;
+					v->last_layer_count = 0u;
+					v->active_rch_mask = (uint16_t)(1u << (uint32_t)aod_rch);
 				}
-				v->last_commit_was_layers = 0;
-				v->last_layer_count = 0u;
-				v->active_rch_mask = (uint16_t)(1u << DIJUN_RCH_G_0);
 			}
 		} else {
 			v->aod_doze_suspend_entries++;
@@ -5981,6 +8762,7 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 				target_mode == DPU_POWER_MODE_DOZE ? "doze" : "doze-suspend",
 				doze_hz, v->aod_doze_bl_mode, v->aod_hw_gram_mode,
 				v->aod_last_opr_ppm, v->aod_max_dwell_ms);
+			write_native_aod_status_snap(v);
 		} else {
 			v->aod_active = 0u;
 			v->aod_hw_gram_mode = 0u;
@@ -6013,29 +8795,433 @@ static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int
 	return rc;
 }
 
-int dijun_vdi_enter_hw_aod_gram(struct dijun_vdi *v)
+static int commit_power_mode_doze(struct dijun_vdi *v, uint32_t target_mode, int active)
+{
+	return commit_power_mode_doze_ex(v, target_mode, active, 0);
+}
+
+static int enter_hw_aod_gram_internal(struct dijun_vdi *v, int preserve_live)
 {
 	uint32_t settle_us;
 	int rc;
 
 	if (v == NULL || v->is_external)
 		return -EINVAL;
+	if (!aod_is_enabled_internal(v, preserve_live ? 0 : 1) || v->aod_force_off ||
+	    v->aod_pocket_occluded || v->aod_timed_out) {
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 500u,
+			"aod-gram-skip en=%u foff=%u pock=%u tout=%u nat=%u tap=%u",
+			(unsigned)v->aod_enabled, (unsigned)v->aod_force_off,
+			(unsigned)v->aod_pocket_occluded, (unsigned)v->aod_timed_out,
+			(unsigned)v->native_aod_frame_active, (unsigned)v->aod_tap_session);
+		v->aod_active = 0u;
+		v->aod_hw_gram_mode = 0u;
+		v->aod_tap_session = 0u;
+		v->aod_shift_x = 0;
+		v->aod_shift_y = 0;
+		return dijun_vdi_power_off(v);
+	}
 	v->aod_last_doze_bl_rc = 0;
 	/* Step 1-2: DOZE(1, 30Hz) + single-plane pure-black aod_fb_id + doze_brightness (LBM=2/HBM=1) */
-	rc = commit_power_mode_doze(v, DPU_POWER_MODE_DOZE, 1);
-	if (rc != 0)
+	rc = commit_power_mode_doze_ex(v, DPU_POWER_MODE_DOZE, 1, preserve_live);
+	if (rc != 0 || v->power_mode != DPU_POWER_MODE_DOZE) {
+		if (rc != 0) {
+			vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 200u,
+				"aod-gram-err stage=doze rc=%d pm=%u", rc, (unsigned)v->power_mode);
+		}
 		return rc;
+	}
 	if (v->aod_last_doze_bl_rc != 0) {
 		/* BUG-GFX-11: Never turn off CRTC_ACTIVE=0 when doze_brightness failed to latch! */
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 200u,
+			"aod-gram-err stage=doze-bl rc=%d pm=%u",
+			v->aod_last_doze_bl_rc, (unsigned)v->power_mode);
 		v->aod_hw_gram_mode = 0u;
 		return 0;
 	}
-	/* Step 3: Wait >= 1 VBlank at 30Hz (34ms default) so o2s DDIC latches GRAM frame */
+	/* Step 3: Wait >= 1 VBlank at 30Hz (34ms default) so o2s DDIC latches GRAM frame;
+	 * yield immediately if PRE_ON/ON is waiting on state.lock to avoid 170ms DOZE_SUSPEND lag. */
 	settle_us = v->aod_settle_us > 0u ? v->aod_settle_us :
 		(v->settle_ms == 0u ? 1000u : DIJUN_AOD_DEFAULT_SETTLE_US);
-	aod_sleep_us_bounded(settle_us);
+	if (aod_sleep_us_interruptible(v, settle_us)) {
+		vdi_log("aod-gram-enter yield-urgent-wake skip-doze-suspend");
+		return 0;
+	}
 	/* Step 4: DOZE_SUSPEND(2, CRTC_ACTIVE=0, planes=0, DDR BW=0), keeping DDIC 1Hz GRAM self-refresh */
-	return commit_power_mode_doze(v, DPU_POWER_MODE_DOZE_SUSPEND, 0);
+	return commit_power_mode_doze_ex(v, DPU_POWER_MODE_DOZE_SUSPEND, 0, 1);
+}
+
+int dijun_vdi_enter_hw_aod_gram(struct dijun_vdi *v)
+{
+	int preserve_live;
+
+	if (v == NULL || v->is_external)
+		return -EINVAL;
+	preserve_live = (v->aod_active &&
+		(v->power_mode == DPU_POWER_MODE_DOZE ||
+		 v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND)) ? 1 : 0;
+	return enter_hw_aod_gram_internal(v, preserve_live);
+}
+
+#define DIJUN_FP_ANIM_MAX_DURATION_MS 3000u
+
+void dijun_vdi_fp_anim_set_paths(struct dijun_vdi *v, const char *root_dir,
+	const char *theme_override)
+{
+	if (v == NULL)
+		return;
+	if (root_dir != NULL && root_dir[0] != '\0')
+		(void)snprintf(v->fp_anim_root_override, sizeof(v->fp_anim_root_override), "%s", root_dir);
+	else
+		v->fp_anim_root_override[0] = '\0';
+	if (theme_override != NULL && theme_override[0] != '\0')
+		(void)snprintf(v->fp_anim_theme_override, sizeof(v->fp_anim_theme_override), "%s", theme_override);
+	else
+		v->fp_anim_theme_override[0] = '\0';
+	dijun_aod_fp_anim_release(&v->fp_anim_cache);
+}
+
+static int commit_fp_anim_frame_internal(struct dijun_vdi *v, uint32_t frame_idx)
+{
+	struct dijun_vdi_atomic_req req;
+	uint32_t mode_id;
+	uint32_t mode_blob = 0u;
+	uint32_t aod_fb = 0u;
+	uint32_t target_power_mode;
+	uint32_t hz = 30u;
+	int include_aod_base;
+	int need_modeset;
+	int rc;
+	uint64_t step_start_ms = 0ull;
+
+	if (v == NULL || v->is_external)
+		return -EINVAL;
+	if (is_oled_blank_locked() || v->aod_force_off || v->aod_pocket_occluded)
+		return -EACCES;
+	{
+		int raw_start = dijun_sys_now_ms();
+		step_start_ms = raw_start > 0 ? (uint64_t)(uint32_t)raw_start : 0ull;
+	}
+	rc = dijun_vdi_init(v);
+	if (rc != 0)
+		return rc;
+	if (!v->handoff_done) {
+		rc = dijun_vdi_power_on_ex(v, 1);
+		if (rc != 0)
+			return rc;
+	}
+	if (!v->fp_anim_cache.loaded || v->fp_anim_cache.frame_count == 0u) {
+		const char *root = v->fp_anim_root_override[0] != '\0' ?
+			v->fp_anim_root_override : DIJUN_AOD_FP_THEMES_DEFAULT_ROOT;
+		const char *theme = v->fp_anim_theme_override[0] != '\0' ?
+			v->fp_anim_theme_override : NULL;
+
+		rc = dijun_aod_fp_anim_load(&v->fp_anim_cache, root, theme);
+		if (rc != 0 || v->fp_anim_cache.frame_count == 0u) {
+			vdi_log("fp-anim load failed root=%s rc=%d", root, rc);
+			return rc != 0 ? rc : -ENOENT;
+		}
+	}
+
+	frame_idx = frame_idx % v->fp_anim_cache.frame_count;
+	include_aod_base = (v->aod_active || v->fp_anim_restore_aod_on_stop) ? 1 : 0;
+	rc = ensure_aod_rendered_fb_ex(v, include_aod_base, 1, frame_idx, &aod_fb);
+	if (rc != 0 || aod_fb == 0u)
+		return rc != 0 ? rc : -EIO;
+
+	target_power_mode = (v->power_mode == DPU_POWER_MODE_ON && v->pre_on_active) ?
+		DPU_POWER_MODE_ON : DPU_POWER_MODE_DOZE;
+	mode_id = (target_power_mode == DPU_POWER_MODE_ON && v->hw_mode < v->mode_count) ?
+		v->hw_mode : dijun_vdi_pick_doze_mode_id(v);
+	if (mode_id < v->mode_count && v->modes[mode_id].refresh > 0u)
+		hz = v->modes[mode_id].refresh;
+	rc = ensure_mode_blob_for_id(v, mode_id, &mode_blob);
+	if (rc != 0 || mode_blob == 0u)
+		return rc != 0 ? rc : -EINVAL;
+
+	need_modeset = (!v->powered_on || v->power_mode == DPU_POWER_MODE_OFF ||
+		v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND ||
+		v->power_mode != target_power_mode ||
+		v->hw_mode_blob != mode_blob) ? 1 : 0;
+	vote_xring_bandwidth(v, v->fb_width, v->fb_height, hz, 1);
+
+	memset(&req, 0, sizeof(req));
+	rc = request_add(v, &req, v->crtc_id, v->crtc_active_prop, 1u);
+	if (rc == 0)
+		rc = request_add(v, &req, v->crtc_id, v->crtc_mode_id_prop, mode_blob);
+	if (rc == 0)
+		rc = add_xring_crtc_props_ex(v, &req, v->fb_width, v->fb_height, 1u,
+			target_power_mode == DPU_POWER_MODE_DOZE ? 1 : 0);
+	if (rc == 0)
+		rc = request_add(v, &req, v->connector_id, v->conn_crtc_id_prop, v->crtc_id);
+	if (rc == 0 && v->conn_power_mode_prop != 0u)
+		rc = request_add(v, &req, v->connector_id, v->conn_power_mode_prop,
+			target_power_mode);
+	if (rc == 0)
+		rc = attach_single_aod_plane_for_doze(v, &req, aod_fb);
+	if (rc != 0)
+		return rc;
+
+	if (need_modeset && v->vblank_gate_cb != NULL)
+		v->vblank_gate_cb(v->vblank_gate_user, 1, 1);
+	rc = request_commit(v, &req, need_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0u, "fp-anim");
+	if (need_modeset && v->vblank_gate_cb != NULL)
+		v->vblank_gate_cb(v->vblank_gate_user, 0, rc == 0 ? 1 : v->powered_on);
+	if (rc != 0)
+		return rc;
+
+	{
+		uint32_t pi;
+		int32_t aod_rch = pick_aod_plane_rch(v);
+
+		if (v->active_client_fb != 0u) {
+			rmfb_transient_safe(v, v->active_client_fb);
+			v->active_client_fb = 0u;
+		}
+		for (pi = 0u; pi < v->hw_plane_count; pi++) {
+			uint32_t oldp = v->hw_planes[pi].active_fb_id;
+			if (oldp != 0u && oldp != aod_fb)
+				rmfb_transient_safe(v, oldp);
+			destroy_plane_prepq_blobs(v, &v->hw_planes[pi]);
+			v->hw_planes[pi].active_fb_id = (pi == 0u) ? aod_fb : 0u;
+			v->hw_planes[pi].active_rch_id = (pi == 0u) ? aod_rch : -1;
+		}
+		v->last_commit_was_layers = 0;
+		v->last_layer_count = 0u;
+		v->active_rch_mask = (aod_rch >= 0 && aod_rch < (int32_t)DIJUN_RCH_COUNT) ?
+			(uint16_t)(1u << (uint32_t)aod_rch) : 0u;
+	}
+	v->powered_on = 1;
+	v->power_mode = target_power_mode;
+	if (target_power_mode == DPU_POWER_MODE_DOZE)
+		v->aod_hw_gram_mode = 0u;
+	v->hw_mode = mode_id;
+	v->hw_mode_blob = mode_blob;
+	v->mode_blob = mode_blob;
+	v->fp_anim_cur_frame = frame_idx;
+	v->fp_anim_frames_committed++;
+	v->fp_anim_step_start_ms = step_start_ms;
+	{
+		int raw_now = dijun_sys_now_ms();
+		v->fp_anim_last_step_ms = raw_now > 0 ? (uint64_t)(uint32_t)raw_now : 0ull;
+	}
+	if (!is_oled_blank_locked()) {
+		if (target_power_mode == DPU_POWER_MODE_DOZE) {
+			if (!v->fp_anim_boosted_hbm && v->aod_doze_bl_mode != DIJUN_DOZE_BL_HBM) {
+				/* R4P8-D1: Elevate both NORMAL(0) AND AOD LBM(2, dbv=35 ~1.5 nit)
+				 * to DOZE HBM (300 <= 327) so fingerprint ripple is clearly visible
+				 * while preserving oled_hbm_spot==0 and preventing >327 self-cancel. */
+				uint32_t cur_hw = 0u;
+				uint32_t hbm_floor = (v->aod_max_hw_bl > 0u &&
+					v->aod_max_hw_bl < DIJUN_PRE_ON_ANIM_HW_BL) ?
+					v->aod_max_hw_bl : DIJUN_PRE_ON_ANIM_HW_BL;
+				int hbm_rc = write_mi_doze_brightness(v, DIJUN_DOZE_BL_HBM);
+
+				if (hbm_rc != 0 ||
+				    read_hw_backlight_raw(&cur_hw) != 0 ||
+				    cur_hw < hbm_floor || cur_hw > DIJUN_AOD_MAX_HW_BL) {
+					(void)write_hw_backlight(hbm_floor);
+				}
+				v->fp_anim_boosted_hbm = 1u;
+				v->fp_anim_hbm_boost_count++;
+			} else if (frame_idx == 0u && !v->fp_anim_active) {
+				uint32_t cur_hw = 0u;
+				uint32_t hbm_floor = (v->aod_max_hw_bl > 0u &&
+					v->aod_max_hw_bl < DIJUN_PRE_ON_ANIM_HW_BL) ?
+					v->aod_max_hw_bl : DIJUN_PRE_ON_ANIM_HW_BL;
+
+				if (read_hw_backlight_raw(&cur_hw) != 0 ||
+				    cur_hw < hbm_floor || cur_hw > DIJUN_AOD_MAX_HW_BL) {
+					(void)write_hw_backlight(hbm_floor);
+				}
+			}
+		} else {
+			uint32_t cur_hw = 0u;
+
+			if (read_hw_backlight_raw(&cur_hw) != 0 || cur_hw == 0u)
+				(void)write_hw_backlight(DIJUN_PRE_ON_ANIM_HW_BL);
+		}
+	}
+	return 0;
+}
+
+int dijun_vdi_fp_anim_start(struct dijun_vdi *v)
+{
+	int rc;
+	int raw_now;
+
+	if (v == NULL || v->is_external)
+		return -EINVAL;
+	/* Normal full-ON desktop/lockscreen is owned by SceneBoard; only run during OFF/AOD/PRE_ON */
+	if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON &&
+	    !v->pre_on_active && !v->aod_active)
+		return 0;
+	if (is_oled_blank_locked() || v->aod_force_off || v->aod_pocket_occluded)
+		return 0;
+
+	if (!v->fp_anim_active) {
+		v->fp_anim_restore_aod_on_stop = (v->aod_active ||
+			v->power_mode == DPU_POWER_MODE_DOZE ||
+			v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) ? 1u : 0u;
+		v->fp_anim_restore_off_on_stop = (!v->fp_anim_restore_aod_on_stop &&
+			!v->powered_on && v->power_mode == DPU_POWER_MODE_OFF) ? 1u : 0u;
+		if (v->fp_anim_restore_aod_on_stop) {
+			uint32_t prev_bl = v->aod_doze_bl_mode;
+			if (prev_bl != DIJUN_DOZE_BL_HBM && prev_bl != DIJUN_DOZE_BL_LBM)
+				prev_bl = (v->aod_pref_doze_bl_mode == DIJUN_DOZE_BL_HBM) ?
+					DIJUN_DOZE_BL_HBM : DIJUN_DOZE_BL_LBM;
+			v->fp_anim_saved_doze_bl_valid = 1u;
+			v->fp_anim_saved_doze_bl_mode = (uint8_t)prev_bl;
+		} else {
+			v->fp_anim_saved_doze_bl_valid = 0u;
+			v->fp_anim_saved_doze_bl_mode = (uint8_t)DIJUN_DOZE_BL_NORMAL;
+		}
+		v->fp_anim_boosted_hbm = 0u;
+		v->fp_anim_base_valid[0] = 0u;
+		v->fp_anim_base_valid[1] = 0u;
+		v->fp_anim_dirty_valid[0] = 0u;
+		v->fp_anim_dirty_valid[1] = 0u;
+		raw_now = dijun_sys_now_ms();
+		v->fp_anim_start_ms = raw_now > 0 ? (uint64_t)(uint32_t)raw_now : 0ull;
+	}
+	rc = commit_fp_anim_frame_internal(v, 0u);
+	if (rc != 0) {
+		v->fp_anim_active = 0u;
+		v->fp_anim_restore_aod_on_stop = 0u;
+		v->fp_anim_restore_off_on_stop = 0u;
+		v->fp_anim_saved_doze_bl_valid = 0u;
+		v->fp_anim_boosted_hbm = 0u;
+		return rc;
+	}
+	v->fp_anim_active = 1u;
+	v->fp_anim_start_count++;
+	vdi_log("fp-anim start theme=%s frames=%u center=(%d,%d) hbm_spot=%u doze_bl=%u saved_bl=%u restore_aod=%u restore_off=%u",
+		v->fp_anim_cache.resolved_theme,
+		v->fp_anim_cache.frame_count,
+		v->fp_anim_last_stats.center_x,
+		v->fp_anim_last_stats.center_y,
+		v->fp_anim_last_stats.oled_hbm_spot,
+		v->aod_doze_bl_mode,
+		(unsigned)v->fp_anim_saved_doze_bl_mode,
+		(unsigned)v->fp_anim_restore_aod_on_stop,
+		(unsigned)v->fp_anim_restore_off_on_stop);
+	return 0;
+}
+
+int dijun_vdi_fp_anim_step(struct dijun_vdi *v)
+{
+	int raw_now;
+	uint64_t now_ms;
+	uint32_t next_frame;
+
+	if (v == NULL || v->is_external || !v->fp_anim_active)
+		return 0;
+	if (is_oled_blank_locked() || v->aod_force_off || v->aod_pocket_occluded)
+		return dijun_vdi_fp_anim_stop(v, 1);
+	if (v->fp_anim_cache.frame_count == 0u)
+		return dijun_vdi_fp_anim_stop(v, 1);
+	raw_now = dijun_sys_now_ms();
+	now_ms = raw_now > 0 ? (uint64_t)(uint32_t)raw_now : 0ull;
+	if (v->fp_anim_start_ms > 0ull && now_ms > v->fp_anim_start_ms &&
+	    (now_ms - v->fp_anim_start_ms) >= (uint64_t)DIJUN_FP_ANIM_MAX_DURATION_MS) {
+		vdi_log("fp-anim safety-timeout ms=%llu -> stop",
+			(unsigned long long)(now_ms - v->fp_anim_start_ms));
+		return dijun_vdi_fp_anim_stop(v, 1);
+	}
+	next_frame = (v->fp_anim_cur_frame + 1u) % v->fp_anim_cache.frame_count;
+	return commit_fp_anim_frame_internal(v, next_frame);
+}
+
+int dijun_vdi_fp_anim_stop(struct dijun_vdi *v, int restore_prev_state)
+{
+	uint8_t was_active;
+	uint8_t want_aod;
+	uint8_t want_off;
+	uint8_t saved_bl_valid;
+	uint8_t saved_bl_mode;
+	uint8_t was_boosted;
+
+	if (v == NULL)
+		return 0;
+	was_active = v->fp_anim_active;
+	want_aod = v->fp_anim_restore_aod_on_stop;
+	want_off = v->fp_anim_restore_off_on_stop;
+	saved_bl_valid = v->fp_anim_saved_doze_bl_valid;
+	saved_bl_mode = v->fp_anim_saved_doze_bl_mode;
+	was_boosted = v->fp_anim_boosted_hbm;
+	v->fp_anim_active = 0u;
+	v->fp_anim_restore_aod_on_stop = 0u;
+	v->fp_anim_restore_off_on_stop = 0u;
+	v->fp_anim_saved_doze_bl_valid = 0u;
+	v->fp_anim_saved_doze_bl_mode = (uint8_t)DIJUN_DOZE_BL_NORMAL;
+	v->fp_anim_boosted_hbm = 0u;
+	v->fp_anim_cur_frame = 0u;
+	v->fp_anim_start_ms = 0ull;
+	v->fp_anim_step_start_ms = 0ull;
+	v->fp_anim_last_step_ms = 0ull;
+	v->fp_anim_base_valid[0] = 0u;
+	v->fp_anim_base_valid[1] = 0u;
+	v->fp_anim_dirty_valid[0] = 0u;
+	v->fp_anim_dirty_valid[1] = 0u;
+	dijun_aod_fp_anim_release(&v->fp_anim_cache);
+	if (!was_active)
+		return 0;
+	v->fp_anim_stop_count++;
+	if (!restore_prev_state || v->is_external)
+		return 0;
+	if (is_urgent_wake_pending(v) && !is_oled_blank_locked() &&
+	    !v->aod_force_off && !is_unattended_mode_active()) {
+		v->post_off_preempt_yields++;
+		vdi_log("fp-anim stop -> yield-urgent-wake skip-restore want_off=%u want_aod=%u",
+			(unsigned)want_off, (unsigned)want_aod);
+		return 0;
+	}
+	if (want_off) {
+		vdi_log("fp-anim stop -> restore-off");
+		return dijun_vdi_power_off(v);
+	}
+	if (want_aod && !is_oled_blank_locked() && !v->aod_force_off &&
+	    !v->aod_pocket_occluded && !v->aod_timed_out) {
+		if (saved_bl_valid && was_boosted) {
+			uint32_t target_bl = (saved_bl_mode == DIJUN_DOZE_BL_HBM) ?
+				DIJUN_DOZE_BL_HBM : DIJUN_DOZE_BL_LBM;
+			/* Restore saved AOD doze_bl tier (e.g. LBM(2)/dbv=35) unless live ALS moved it */
+			if (v->aod_ambient_lux == 0u ||
+			    (target_bl == DIJUN_DOZE_BL_LBM &&
+			     v->aod_ambient_lux < DIJUN_AOD_ALS_HBM_ENTER_LUX)) {
+				v->aod_pref_doze_bl_mode = target_bl;
+			}
+			v->fp_anim_hbm_restore_count++;
+		}
+		vdi_log("fp-anim stop -> restore-aod target_doze_bl=%u",
+			v->aod_pref_doze_bl_mode);
+		return enter_hw_aod_gram_internal(v, 1);
+	}
+	return 0;
+}
+
+static int aod_apply_force_off_blank(struct dijun_vdi *v)
+{
+	(void)dijun_vdi_fp_anim_stop(v, 0);
+	v->aod_force_off = 1u;
+	v->aod_enabled = 0u;
+	v->aod_active = 0u;
+	v->aod_hw_gram_mode = 0u;
+	v->aod_tap_session = 0u;
+	v->aod_shift_x = 0;
+	v->aod_shift_y = 0;
+	if (v->power_mode == DPU_POWER_MODE_DOZE ||
+	    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
+		(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+		(void)write_hw_backlight(0u);
+		return dijun_vdi_power_off(v);
+	}
+	if (!v->powered_on) {
+		if (v->power_mode != DPU_POWER_MODE_OFF)
+			return dijun_vdi_power_off(v);
+		verify_post_off_backlight_zero(v, 0, 0);
+	}
+	return 0;
 }
 
 int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg *msg)
@@ -6051,8 +9237,21 @@ int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg 
 		v->aod_battery_pct = msg->battery_pct;
 	if (msg->charging <= 1u)
 		v->aod_charging = msg->charging;
-	if (msg->dwell_ms >= DIJUN_AOD_MIN_DWELL_MS && msg->dwell_ms <= DIJUN_AOD_MAX_DWELL_MS)
-		v->aod_max_dwell_ms = msg->dwell_ms;
+	if (msg->dwell_ms >= DIJUN_AOD_MIN_DWELL_MS && msg->dwell_ms <= DIJUN_AOD_MAX_DWELL_MS) {
+		uint32_t cur_eff_dwell = v->aod_max_dwell_ms > 0u ?
+			v->aod_max_dwell_ms : DIJUN_AOD_SMART_DEFAULT_DWELL_MS;
+		int is_non_tap_short = (msg->cmd != DIJUN_AOD_CMD_TAP_WAKE &&
+			!v->aod_tap_session &&
+			msg->dwell_ms <= 15000u &&
+			cur_eff_dwell > msg->dwell_ms) ? 1 : 0;
+		if (is_non_tap_short) {
+			v->aod_short_dwell_ignored++;
+			vdi_log("aod-ipc-ignore-short-dwell cmd=%u msg_dwell=%u keep=%u",
+				(unsigned)msg->cmd, msg->dwell_ms, cur_eff_dwell);
+		} else {
+			v->aod_max_dwell_ms = msg->dwell_ms;
+		}
+	}
 
 	switch (msg->cmd) {
 	case DIJUN_AOD_CMD_NOP:
@@ -6060,35 +9259,26 @@ int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg 
 
 	case DIJUN_AOD_CMD_TOUCH_BOOST:
 		dijun_vdi_ltpo_touch_boost(v, msg->timestamp_ns);
-		if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON) {
+		if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON && !v->pre_on_active) {
 			uint32_t m;
 			if (v->phase_b_active || v->phase_b_need_sync_restore)
 				(void)dijun_vdi_phaseb_restore_normal(v, 1, "ipc-touch-boost");
-			for (m = 0u; m < v->mode_count; m++) {
-				if (v->modes[m].refresh >= 120u) {
-					if (v->hw_mode != m || v->selected_mode != m)
-						(void)dijun_vdi_set_mode(v, v->modes[m].id);
-					break;
+			if (__atomic_load_n(&v->hgm_owns_vsync, __ATOMIC_ACQUIRE) == 0u) {
+				for (m = 0u; m < v->mode_count; m++) {
+					if (v->modes[m].refresh >= 120u) {
+						if (v->hw_mode != m || v->selected_mode != m)
+							(void)dijun_vdi_set_mode(v, v->modes[m].id);
+						break;
+					}
 				}
 			}
 		}
 		return 0;
 
 	case DIJUN_AOD_CMD_FORCE_OFF:
-		v->aod_force_off = msg->force_off ? 1u : 0u;
-		if (v->aod_force_off) {
-			v->aod_active = 0u;
-			v->aod_hw_gram_mode = 0u;
-			v->aod_tap_session = 0u;
-			if (v->power_mode == DPU_POWER_MODE_DOZE ||
-			    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND || !v->powered_on) {
-				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
-				(void)write_hw_backlight(0u);
-				if (v->power_mode != DPU_POWER_MODE_OFF)
-					return dijun_vdi_power_off(v);
-				verify_post_off_backlight_zero(v, 0, 0);
-			}
-		}
+		if (msg->force_off)
+			return aod_apply_force_off_blank(v);
+		v->aod_force_off = 0u;
 		return 0;
 
 	case DIJUN_AOD_CMD_DWELL_EXPIRE:
@@ -6098,6 +9288,8 @@ int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg 
 			v->aod_active = 0u;
 			v->aod_hw_gram_mode = 0u;
 			v->aod_tap_session = 0u;
+			v->aod_shift_x = 0;
+			v->aod_shift_y = 0;
 			v->aod_timeout_blanks++;
 			(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
 			(void)write_hw_backlight(0u);
@@ -6107,6 +9299,8 @@ int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg 
 
 	case DIJUN_AOD_CMD_ALS_PROX:
 	case DIJUN_AOD_CMD_POCKET:
+		if (msg->force_off)
+			return aod_apply_force_off_blank(v);
 		if (msg->cmd == DIJUN_AOD_CMD_ALS_PROX)
 			aod_update_als_hysteresis(v, msg->ambient_lux);
 		prev_occ = v->aod_pocket_occluded;
@@ -6116,15 +9310,34 @@ int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg 
 			    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
 				v->aod_active = 0u;
 				v->aod_hw_gram_mode = 0u;
+				v->aod_tap_session = 0u;
+				v->aod_shift_x = 0;
+				v->aod_shift_y = 0;
 				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
 				(void)write_hw_backlight(0u);
 				return dijun_vdi_power_off(v);
 			}
 			return 0;
 		}
+		if (v->power_mode == DPU_POWER_MODE_DOZE ||
+		    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
+			/* Preserve live ALS hysteresis (HBM/LBM) & IPC dwell_ms across config re-check */
+			int en_now = aod_is_enabled_internal(v, 0);
+			if (!en_now || v->aod_force_off || v->aod_timed_out) {
+				v->aod_active = 0u;
+				v->aod_hw_gram_mode = 0u;
+				v->aod_tap_session = 0u;
+				v->aod_shift_x = 0;
+				v->aod_shift_y = 0;
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+				(void)write_hw_backlight(0u);
+				return dijun_vdi_power_off(v);
+			}
+		}
 		if (prev_occ && !v->powered_on && v->power_mode == DPU_POWER_MODE_OFF &&
-		    !v->aod_force_off && !v->aod_timed_out && dijun_vdi_aod_is_enabled(v)) {
-			return dijun_vdi_enter_hw_aod_gram(v);
+		    !v->aod_force_off && !v->aod_timed_out && aod_is_enabled_internal(v, 0)) {
+			/* Preserve live ALS hysteresis & IPC dwell_ms when resuming after pocket occlusion */
+			return enter_hw_aod_gram_internal(v, 1);
 		}
 		if (v->aod_active &&
 		    (v->power_mode == DPU_POWER_MODE_DOZE ||
@@ -6134,81 +9347,254 @@ int dijun_vdi_aod_apply_ipc(struct dijun_vdi *v, const struct dijun_aod_ipc_msg 
 		}
 		return 0;
 
-	case DIJUN_AOD_CMD_TAP_WAKE:
+	case DIJUN_AOD_CMD_TAP_WAKE: {
+		uint8_t was_enabled;
+
+		if (msg->force_off)
+			return aod_apply_force_off_blank(v);
 		if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON) {
 			dijun_vdi_ltpo_touch_boost(v, msg->timestamp_ns);
 			return 0;
 		}
-		if (v->aod_force_off || v->aod_pocket_occluded)
+		if (v->aod_force_off || v->aod_pocket_occluded) {
+			v->aod_tap_session = 0u;
+			v->aod_active = 0u;
+			v->aod_hw_gram_mode = 0u;
+			v->aod_shift_x = 0;
+			v->aod_shift_y = 0;
+			if (v->power_mode == DPU_POWER_MODE_DOZE ||
+			    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+				(void)write_hw_backlight(0u);
+				return dijun_vdi_power_off(v);
+			}
 			return 0;
+		}
+		was_enabled = v->aod_enabled;
 		v->aod_tap_session = 1u;
+		if (!aod_is_enabled_internal(v, 0)) {
+			vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 4, 100u,
+				"aod-tap-wake denied en=0 force_off=%u pocket=%u pm=%u",
+				(unsigned)v->aod_force_off, (unsigned)v->aod_pocket_occluded,
+				(unsigned)v->power_mode);
+			v->aod_tap_session = 0u;
+			v->aod_active = 0u;
+			v->aod_hw_gram_mode = 0u;
+			v->aod_shift_x = 0;
+			v->aod_shift_y = 0;
+			if (v->power_mode == DPU_POWER_MODE_DOZE ||
+			    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+				(void)write_hw_backlight(0u);
+				return dijun_vdi_power_off(v);
+			}
+			return 0;
+		}
 		v->aod_timed_out = 0u;
 		v->aod_enter_ms = 0ull;
-		if (msg->dwell_ms == 0u && !v->aod_enabled)
+		if (msg->dwell_ms == 0u && !was_enabled)
 			v->aod_max_dwell_ms = DIJUN_AOD_SMART_DEFAULT_DWELL_MS;
 		v->aod_shift_step = (msg->shift_step != 0u) ?
 			(msg->shift_step & 15u) : ((v->aod_shift_step + 1u) & 15u);
-		return dijun_vdi_enter_hw_aod_gram(v);
+		return enter_hw_aod_gram_internal(v, 1);
+	}
 
 	case DIJUN_AOD_CMD_MINUTE_TICK:
-		if ((v->power_mode == DPU_POWER_MODE_DOZE ||
-		     v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) &&
-		    v->aod_active && !v->aod_force_off &&
-		    !v->aod_pocket_occluded && !v->aod_timed_out) {
-			v->aod_shift_step = (msg->shift_step != 0u) ?
-				(msg->shift_step & 15u) : ((v->aod_shift_step + 1u) & 15u);
-			return dijun_vdi_enter_hw_aod_gram(v);
+		if (msg->force_off)
+			return aod_apply_force_off_blank(v);
+		if (v->power_mode == DPU_POWER_MODE_DOZE ||
+		    v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) {
+			int en_now = aod_is_enabled_internal(v, 0);
+			if (!en_now || v->aod_force_off ||
+			    v->aod_pocket_occluded || v->aod_timed_out) {
+				v->aod_active = 0u;
+				v->aod_hw_gram_mode = 0u;
+				v->aod_tap_session = 0u;
+				v->aod_shift_x = 0;
+				v->aod_shift_y = 0;
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+				(void)write_hw_backlight(0u);
+				return dijun_vdi_power_off(v);
+			}
+			if (v->aod_active) {
+				v->aod_shift_step = (msg->shift_step != 0u) ?
+					(msg->shift_step & 15u) : ((v->aod_shift_step + 1u) & 15u);
+				return enter_hw_aod_gram_internal(v, 1);
+			}
 		}
 		return 0;
+
+	case DIJUN_AOD_CMD_FP_PRESS:
+		if (msg->force_off)
+			return aod_apply_force_off_blank(v);
+		return dijun_vdi_fp_anim_start(v);
+
+	case DIJUN_AOD_CMD_FP_RELEASE:
+		return dijun_vdi_fp_anim_stop(v, 1);
+
+	case DIJUN_AOD_CMD_NATIVE_FRAME: {
+		int nrc = 0;
+
+		if (msg->force_off != 0u) {
+			/* DoIoctlAodPause: disarm native frame without blocking 93ms urgent wake */
+			v->native_aod_frame_active = 0u;
+			v->native_aod_last_used = 0u;
+			if (!is_urgent_wake_pending(v) &&
+			    (v->power_mode == DPU_POWER_MODE_DOZE ||
+			     v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND) &&
+			    !aod_is_enabled_internal(v, 0)) {
+				v->aod_active = 0u;
+				v->aod_hw_gram_mode = 0u;
+				v->aod_tap_session = 0u;
+				v->aod_shift_x = 0;
+				v->aod_shift_y = 0;
+				(void)write_mi_doze_brightness(v, DIJUN_DOZE_BL_NORMAL);
+				(void)write_hw_backlight(0u);
+				nrc = dijun_vdi_power_off(v);
+			}
+			write_native_aod_status_snap(v);
+			vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 200u,
+				"aod-native-frame-pause rc=%d pm=%u", nrc, (unsigned)v->power_mode);
+			return nrc;
+		}
+		v->native_aod_frame_seq = msg->shift_step;
+		if (v->aod_force_off || v->aod_pocket_occluded) {
+			write_native_aod_status_snap(v);
+			vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 200u,
+				"aod-native-frame-drop seq=%u foff=%u pock=%u",
+				(unsigned)v->native_aod_frame_seq,
+				(unsigned)v->aod_force_off, (unsigned)v->aod_pocket_occluded);
+			return 0;
+		}
+		v->native_aod_frame_active = 1u;
+		v->aod_timed_out = 0u;
+		if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON) {
+			/* Latch metadata only; do not pull an active ON screen into DOZE */
+			write_native_aod_status_snap(v);
+			vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 200u,
+				"aod-native-frame-latch seq=%u pm=on",
+				(unsigned)v->native_aod_frame_seq);
+			return 0;
+		}
+		nrc = enter_hw_aod_gram_internal(v,
+			(v->aod_active &&
+			 (v->power_mode == DPU_POWER_MODE_DOZE ||
+			  v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND)) ? 1 : 0);
+		write_native_aod_status_snap(v);
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_AOD, 5, 100u,
+			"aod-native-frame seq=%u rc=%d pm=%u active=%u used=%u",
+			(unsigned)v->native_aod_frame_seq, nrc,
+			(unsigned)v->power_mode, (unsigned)v->aod_active,
+			(unsigned)v->native_aod_last_used);
+		return nrc;
+	}
+
+	case DIJUN_AOD_CMD_COLOR_UPDATE:
+		if (v->is_external)
+			return 0;
+		return dijun_vdi_reload_color_effect_state(v);
 
 	default:
 		return -ENOTSUP;
 	}
 }
 
-int dijun_vdi_set_power_status(struct dijun_vdi *v, int32_t ohos_status)
+int dijun_vdi_power_pre_on(struct dijun_vdi *v)
 {
-	int aod_on;
 	int rc;
 
 	if (v == NULL)
 		return -EINVAL;
-	aod_on = (!v->is_external && dijun_vdi_aod_is_enabled(v) &&
-		!v->aod_force_off && !v->aod_pocket_occluded && !v->aod_timed_out) ? 1 : 0;
+	if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON) {
+		if (!v->pre_on_active)
+			vdi_log("power-pre-on noop already-on commits=%u", v->commit_count);
+		return 0;
+	}
+	rc = dijun_vdi_power_on_ex(v, 1);
+	if (rc != 0)
+		return rc;
+	vdi_log("power-pre-on ok commits=%u mode=%ux%u wake_gate=%u commits_left=%u",
+		v->commit_count, v->fb_width, v->fb_height,
+		(unsigned)v->wake_bl_gate_armed,
+		(unsigned)v->wake_bl_gate_commits_left);
+	return 0;
+}
+
+int dijun_vdi_set_power_status(struct dijun_vdi *v, int32_t ohos_status)
+{
+	int in_active_doze;
+	int aod_want_before;
+	int aod_want;
+	int aod_on;
+
+	if (v == NULL)
+		return -EINVAL;
+	in_active_doze = (v->aod_active &&
+		(v->power_mode == DPU_POWER_MODE_DOZE ||
+		 v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND)) ? 1 : 0;
+	/* Capture prior AOD demand before aod_is_enabled_internal(), which clears
+	 * v->aod_enabled = 0 and returns 0 when v->aod_force_off is active (L7942). */
+	aod_want_before = (v->aod_enable_override != 1 &&
+		(v->aod_enabled != 0u || v->native_aod_frame_active != 0u ||
+		 v->aod_tap_session != 0u || v->aod_enable_override == 2)) ? 1 : 0;
+	aod_want = (!v->is_external &&
+		aod_is_enabled_internal(v, in_active_doze ? 0 : 1)) ? 1 : 0;
+	aod_on = (aod_want && !v->aod_force_off &&
+		!v->aod_pocket_occluded && !v->aod_timed_out) ? 1 : 0;
+	if (!v->is_external &&
+	    (ohos_status == 1 || ohos_status == 2 || ohos_status == 3 ||
+	     ohos_status == 7 || ohos_status == 8)) {
+		const int aod_blocked = (aod_on == 0 &&
+			(aod_want != 0 || (aod_want_before != 0 && v->aod_force_off != 0u))) ? 1 : 0;
+
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_POWER, aod_blocked ? 5 : 4,
+			aod_blocked ? 500u : 100u,
+			"set-power status=%d aod_on=%d en=%u native=%u tap=%u force_off=%u pocket=%u timeout=%u pm=%u",
+			(int)ohos_status, aod_on, (unsigned)v->aod_enabled,
+			(unsigned)v->native_aod_frame_active, (unsigned)v->aod_tap_session,
+			(unsigned)v->aod_force_off, (unsigned)v->aod_pocket_occluded,
+			(unsigned)v->aod_timed_out, (unsigned)v->power_mode);
+	}
 
 	switch (ohos_status) {
 	case 0: /* POWER_STATUS_ON */
 		return dijun_vdi_power_on(v);
+	case 5: /* POWER_STATUS_PRE_ON (OHOS display_composer v1_2 screen pre-on for FOD anim) */
+		return dijun_vdi_power_pre_on(v);
 	case 1: /* POWER_STATUS_STANDBY */
 	case 7: /* POWER_STATUS_DOZE */
+		if (!v->is_external && v->fp_anim_active)
+			(void)dijun_vdi_fp_anim_stop(v, 0);
+		if (!aod_on)
+			return dijun_vdi_power_off(v);
 		return commit_power_mode_doze(v, DPU_POWER_MODE_DOZE, 1);
 	case 2: /* POWER_STATUS_SUSPEND */
 	case 8: /* POWER_STATUS_DOZE_SUSPEND */
-		if (aod_on) {
-			if (v->power_mode == DPU_POWER_MODE_DOZE) {
-				uint32_t settle_us;
-				if (v->aod_last_doze_bl_rc != 0) {
-					v->aod_hw_gram_mode = 0u;
-					return 0;
-				}
-				settle_us = v->aod_settle_us > 0u ? v->aod_settle_us :
-					(v->settle_ms == 0u ? 1000u : DIJUN_AOD_DEFAULT_SETTLE_US);
-				aod_sleep_us_bounded(settle_us);
-				return commit_power_mode_doze(v, DPU_POWER_MODE_DOZE_SUSPEND, 0);
-			}
-			if (v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND &&
-			    v->aod_active && v->aod_hw_gram_mode)
+		if (!v->is_external && v->fp_anim_active)
+			(void)dijun_vdi_fp_anim_stop(v, 0);
+		if (!aod_on)
+			return dijun_vdi_power_off(v);
+		if (v->power_mode == DPU_POWER_MODE_DOZE) {
+			uint32_t settle_us;
+			if (v->aod_last_doze_bl_rc != 0) {
+				v->aod_hw_gram_mode = 0u;
 				return 0;
-			return dijun_vdi_enter_hw_aod_gram(v);
+			}
+			settle_us = v->aod_settle_us > 0u ? v->aod_settle_us :
+				(v->settle_ms == 0u ? 1000u : DIJUN_AOD_DEFAULT_SETTLE_US);
+			if (aod_sleep_us_interruptible(v, settle_us)) {
+				vdi_log("aod-doze-suspend yield-urgent-wake");
+				return 0;
+			}
+			return commit_power_mode_doze(v, DPU_POWER_MODE_DOZE_SUSPEND, 0);
 		}
-		/* XRing dsi_connector.c 禁止 ON/OFF 直接切 DOZE_SUSPEND，必须经 DOZE 过渡 */
-		if (v->power_mode == DPU_POWER_MODE_ON || v->power_mode == DPU_POWER_MODE_OFF) {
-			rc = commit_power_mode_doze(v, DPU_POWER_MODE_DOZE, 1);
-			if (rc != 0)
-				return rc;
-		}
-		return commit_power_mode_doze(v, DPU_POWER_MODE_DOZE_SUSPEND, 0);
-	case 3: /* POWER_STATUS_OFF (.115 PowerMgr lock-screen path: AOD-BUG-01) */
+		if (v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND &&
+		    v->aod_active && v->aod_hw_gram_mode)
+			return 0;
+		return dijun_vdi_enter_hw_aod_gram(v);
+	case 3: /* POWER_STATUS_OFF (.115/.130 PowerMgr lock-screen path: AOD-BUG-01) */
+		if (!v->is_external && v->fp_anim_active)
+			(void)dijun_vdi_fp_anim_stop(v, 0);
 		if (aod_on) {
 			/* Idempotent guard when aod_service fails /dev/aod ENOENT and re-sends OFF */
 			if ((v->power_mode == DPU_POWER_MODE_DOZE_SUSPEND &&
@@ -6219,6 +9605,8 @@ int dijun_vdi_set_power_status(struct dijun_vdi *v, int32_t ohos_status)
 			}
 			return dijun_vdi_enter_hw_aod_gram(v);
 		}
+		return dijun_vdi_power_off(v);
+	case 4: /* POWER_STATUS_OFF_FAKE (OHOS v1_1/v1_2 fake-off / INACTIVE blanking, strict BRI=0) */
 		return dijun_vdi_power_off(v);
 	default:
 		return -ENOTSUP;
@@ -6231,7 +9619,7 @@ int dijun_vdi_get_power(struct dijun_vdi *v, int32_t *status)
 		return -EINVAL;
 	switch (v->power_mode) {
 	case DPU_POWER_MODE_ON:
-		*status = 0; /* POWER_STATUS_ON */
+		*status = v->pre_on_active ? 5 : 0; /* POWER_STATUS_PRE_ON or POWER_STATUS_ON */
 		break;
 	case DPU_POWER_MODE_DOZE:
 		*status = 7; /* POWER_STATUS_DOZE */
@@ -6369,6 +9757,9 @@ int dijun_vdi_retry_once(struct dijun_vdi *v, struct dijun_vdi_probe *probe)
 		v->hw_mode = v->selected_mode;
 		v->hw_mode_blob = v->mode_blob;
 		v->has_pending_mode = 0;
+		v->deferred_modeset_pending = 0u;
+		v->deferred_mode_id = 0u;
+		v->deferred_mode_blob = 0u;
 		if (!v->mode_down_debounce_configured && v->mode_down_debounce_ms == 0u)
 			v->mode_down_debounce_ms = DIJUN_VDI_MODE_DOWN_COALESCE_MS;
 		v->hw_vsync_event_enabled = read_overlay_bool_flag("hw_vsync_event=", 1);
@@ -6394,6 +9785,125 @@ int dijun_vdi_retry_once(struct dijun_vdi *v, struct dijun_vdi_probe *probe)
 }
 
 /* ---------- 帧导入与零泄漏原子提交 ---------- */
+
+struct dijun_dma_buf_sync_arg {
+	uint64_t flags;
+};
+#define DIJUN_DMA_BUF_SYNC_WRITE (2ull << 0)
+#define DIJUN_DMA_BUF_SYNC_END   (1ull << 2)
+#define DIJUN_DMA_BUF_IOCTL_SYNC_CMD _IOW('b', 0, struct dijun_dma_buf_sync_arg)
+
+static void sync_linear_rgb_dmabuf_for_device(int dma_fd, int32_t ohos_format, uint64_t modifier,
+	int32_t acquire_fence, uint8_t sync_skip, uint8_t explicit_cpu_write)
+{
+	struct dijun_dma_buf_sync_arg sync_arg;
+	int is_yuv = 0;
+	int saved_errno;
+	int retries = 4;
+
+	if (dma_fd < 0 || modifier != 0ull)
+		return;
+	saved_errno = errno;
+	if (ohos_format != 0)
+		(void)dijun_vdi_pixel_format_to_drm(ohos_format, &is_yuv);
+	if (is_yuv != 0) {
+		if (sync_skip != 0u) {
+			/* Linear YUV (e.g. camera NV21/P010 or system-heap fallback VPU buffers) may live on
+			 * cached HEAP_SYSTEM even when the caller marks isVideoYuv sync_skip=1. Probe the
+			 * trailing 4KB DMTA v4 page and sync only when META_FLAG_CACHED_HEAP (bit 0) is set,
+			 * keeping uncached VPU buffers and headerless mock fds zero-cost. */
+			struct stat yst;
+			int yuv_cached = 0;
+
+			if (fstat(dma_fd, &yst) == 0 && yst.st_size >= 8192 &&
+			    ((uint64_t)yst.st_size & 4095ull) == 0ull) {
+				void *tail = mmap(NULL, 4096u, PROT_READ, MAP_SHARED,
+					dma_fd, (off_t)((uint64_t)yst.st_size - 4096ull));
+				if (tail != MAP_FAILED) {
+					const uint32_t *u32 = (const uint32_t *)tail;
+					uint32_t magic = __atomic_load_n(&u32[0], __ATOMIC_ACQUIRE);
+					uint32_t ver = __atomic_load_n(&u32[1], __ATOMIC_ACQUIRE);
+					uint32_t res0 = __atomic_load_n(&u32[6], __ATOMIC_ACQUIRE);
+
+					(void)munmap(tail, 4096u);
+					if (magic == 0x444D5441u && ver == 4u && (res0 & 1u) != 0u)
+						yuv_cached = 1;
+				}
+			}
+			if (!yuv_cached) {
+				errno = saved_errno;
+				return;
+			}
+		}
+	} else if (sync_skip != 0u) {
+		errno = saved_errno;
+		return;
+	}
+	if (acquire_fence >= 0) {
+		struct pollfd pfd;
+		int prc = 0;
+		int pretries = 4;
+
+		do {
+			pfd.fd = acquire_fence;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			prc = dijun_sys_poll(&pfd, 1u, 0);
+		} while (prc < 0 && errno == EINTR && pretries-- > 0);
+		if (prc == 0 && explicit_cpu_write != 0u) {
+			struct timespec ts_end;
+			int rem_ms = 200;
+
+			if (clock_gettime(CLOCK_MONOTONIC, &ts_end) == 0) {
+				ts_end.tv_nsec += 200L * 1000000L;
+				if (ts_end.tv_nsec >= 1000000000L) {
+					ts_end.tv_sec += 1;
+					ts_end.tv_nsec -= 1000000000L;
+				}
+				while (rem_ms > 0) {
+					struct timespec ts_now;
+					int64_t diff_ms;
+
+					pfd.fd = acquire_fence;
+					pfd.events = POLLIN;
+					pfd.revents = 0;
+					prc = dijun_sys_poll(&pfd, 1u, rem_ms);
+					if (prc > 0 || (prc < 0 && errno != EINTR))
+						break;
+					if (prc < 0) {
+						if (clock_gettime(CLOCK_MONOTONIC, &ts_now) != 0)
+							break;
+						diff_ms = ((int64_t)ts_end.tv_sec - (int64_t)ts_now.tv_sec) * 1000LL +
+							((int64_t)ts_end.tv_nsec - (int64_t)ts_now.tv_nsec) / 1000000LL;
+						rem_ms = (diff_ms > 0) ? (int)diff_ms : 0;
+						continue;
+					}
+					break;
+				}
+			} else {
+				pfd.fd = acquire_fence;
+				pfd.events = POLLIN;
+				pfd.revents = 0;
+				prc = dijun_sys_poll(&pfd, 1u, 200);
+			}
+		}
+		if (prc <= 0 || (pfd.revents & POLLIN) == 0) {
+			/* Do not issue DMA_BUF_SYNC_END|WRITE while producer fence is unsignaled or errored;
+			 * DPU waits via IN_FENCE_FD before scanout. */
+			errno = saved_errno;
+			return;
+		}
+	}
+	sync_arg.flags = DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE;
+	while (dijun_sys_ioctl(dma_fd, DIJUN_DMA_BUF_IOCTL_SYNC_CMD, &sync_arg) != 0) {
+		if (errno == EINTR && retries > 0) {
+			retries--;
+			continue;
+		}
+		break;
+	}
+	errno = saved_errno;
+}
 
 static int import_fb(struct dijun_vdi *v, int dma_fd, int32_t width, int32_t height,
 	int32_t stride, int32_t ohos_format, uint64_t modifier, uint32_t slice_h,
@@ -6423,8 +9933,13 @@ static int import_fb(struct dijun_vdi *v, int dma_fd, int32_t width, int32_t hei
 		if (drm_fmt == 0)
 			return -EINVAL;
 	}
-	if (!dijun_dpu_is_mod_supported_618(drm_fmt, modifier))
+	if (!dijun_dpu_is_mod_supported_618(drm_fmt, modifier)) {
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_OTHER, 5, 1000u,
+			"import-fb mod-reject ohos=%d drm=0x%08x mod=0x%llx %dx%d",
+			(int)ohos_format, drm_fmt, (unsigned long long)modifier,
+			(int)width, (int)height);
 		return -EINVAL;
+	}
 	if (is_yuv && (((width & 1) != 0) || ((height & 1) != 0)))
 		return -EINVAL;
 	if (modifier == 0ull) {
@@ -6471,6 +9986,9 @@ static int import_fb(struct dijun_vdi *v, int dma_fd, int32_t width, int32_t hei
 	rc = io(v->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime, &err);
 	if (rc != 0) {
 		vdi_log("commit client: prime import failed errno=%d (%s)", err, strerror(err));
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_OTHER, 5, 1000u,
+			"import-fb prime-fail err=%d ohos=%d drm=0x%08x %dx%d",
+			err, (int)ohos_format, drm_fmt, (int)width, (int)height);
 		return fail(v, DIJUN_STAGE_COMMIT, err);
 	}
 
@@ -6556,6 +10074,10 @@ static int import_fb(struct dijun_vdi *v, int dma_fd, int32_t width, int32_t hei
 	(void)io(v->fd, DRM_IOCTL_GEM_CLOSE, &gem, &close_err);
 	if (rc != 0) {
 		vdi_log("commit client: addfb2 failed errno=%d (%s)", err, strerror(err));
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_OTHER, 5, 1000u,
+			"import-fb addfb2-fail err=%d ohos=%d drm=0x%08x mod=0x%llx %dx%d stride=%d",
+			err, (int)ohos_format, drm_fmt, (unsigned long long)fb.modifier[0],
+			(int)width, (int)height, (int)stride);
 		return fail(v, DIJUN_STAGE_COMMIT, err);
 	}
 	*out_fb_id = fb.fb_id;
@@ -6593,12 +10115,23 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 	struct dijun_vdi_atomic_req req;
 	uint32_t new_fb_id = 0;
 	uint32_t new_wb0_fb = 0;
+	uint32_t client_scaler_blob = 0;
+	uint32_t client_src_w = 0;
+	uint32_t client_src_h = 0;
+	uint32_t client_dst_w = 0;
+	uint32_t client_dst_h = 0;
 	uint32_t old_fb_id;
 	uint32_t i;
 	int32_t present_fd = -1;
 	int32_t release_fd = -1;
 	int32_t wb0_fence = -1;
 	int32_t eff_rch;
+	int merge_modeset = 0;
+	uint32_t target_mode = 0u;
+	uint32_t commit_mode_blob = 0u;
+	uint32_t cur_bwhz = 60u;
+	uint32_t tgt_bwhz = 60u;
+	uint64_t saved_frame_no = 0ull;
 	int is_10bit;
 	int rc;
 
@@ -6609,6 +10142,8 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 	if (out_release_fence != NULL)
 		*out_release_fence = -1;
 	(void)dijun_vdi_aod_tick_and_guard(v);
+	if (!v->is_external && v->fp_anim_active)
+		(void)dijun_vdi_fp_anim_stop(v, 0);
 	if (v->powered_on == 0 && v->power_mode != DPU_POWER_MODE_DOZE)
 		return -ENODEV;
 	if (buffer->fd < 0 || buffer->width <= 0 || buffer->height <= 0 ||
@@ -6624,63 +10159,47 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 		}
 	}
 
-	(void)dijun_vdi_flush_pending_mode(v);
-	{
-		uint32_t active_blob = 0;
-
-		rc = ensure_hw_mode_blob(v, &active_blob);
-		if (rc != 0)
-			return rc;
-	}
-
-	rc = import_fb(v, buffer->fd, buffer->width, buffer->height, buffer->stride,
-		buffer->format, modifier, 0u, 0u, 0u, &new_fb_id);
+	rc = prepare_commit_mode_target(v, &merge_modeset, &target_mode, &commit_mode_blob);
 	if (rc != 0)
 		return rc;
 
 	{
-		uint32_t bwhz = 60u;
+		uint8_t c_sync_skip = v->client_dmabuf_sync_skip;
+		uint8_t c_cpu_write = v->client_dmabuf_cpu_write;
 
-		if (v->hw_mode < v->mode_count)
-			bwhz = v->modes[v->hw_mode].vblank_hz > 0u ?
-				v->modes[v->hw_mode].vblank_hz : v->modes[v->hw_mode].refresh;
-		vote_xring_bandwidth_layers(v, v->fb_width, v->fb_height, bwhz, 2u,
-			modifier == 0ull ? 1 : 0, 1, 1);
+		v->client_dmabuf_sync_skip = 0u;
+		v->client_dmabuf_cpu_write = 0u;
+		rc = import_fb(v, buffer->fd, buffer->width, buffer->height, buffer->stride,
+			buffer->format, modifier, 0u, 0u, 0u, &new_fb_id);
+		if (rc != 0)
+			return rc;
+		sync_linear_rgb_dmabuf_for_device(buffer->fd, buffer->format, modifier,
+			acquire_fence, c_sync_skip, c_cpu_write);
 	}
 
+	if (v->hw_mode < v->mode_count)
+		cur_bwhz = v->modes[v->hw_mode].vblank_hz > 0u ?
+			v->modes[v->hw_mode].vblank_hz : v->modes[v->hw_mode].refresh;
+	tgt_bwhz = (merge_modeset && target_mode < v->mode_count) ?
+		(v->modes[target_mode].vblank_hz > 0u ?
+			v->modes[target_mode].vblank_hz : v->modes[target_mode].refresh) :
+		cur_bwhz;
+	vote_xring_bandwidth_layers(v, v->fb_width, v->fb_height,
+		(merge_modeset && tgt_bwhz > cur_bwhz) ? tgt_bwhz : cur_bwhz,
+		2u, modifier == 0ull ? 1 : 0, 1, 1);
+
+	if (rch_id >= (int32_t)DIJUN_RCH_COUNT) {
+		v->wb0_clone_pending = 0;
+		v->wb0_out_fence_ptr = NULL;
+		rmfb_safe(v, new_fb_id);
+		return -EINVAL;
+	}
 	eff_rch = rch_id >= 0 ? rch_id :
-		(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0);
+		((v->hw_plane_count > 0u && !v->has_cmdlist_rch_pool && v->hw_planes[0].has_rch_id) ?
+			(int32_t)v->hw_planes[0].rch_id :
+			(v->is_external ? (int32_t)DIJUN_RCH_G_1 : (int32_t)DIJUN_RCH_G_0));
 	is_10bit = dijun_vdi_format_is_10bit(buffer->format);
-	/* 若目标分辨率与缓冲宽高不等：外接 DP-1 镜像缩放切 Video RCH；内屏横竖过渡帧（如 3200x1440 -> 1440x3200）做左上角 1:1 安全钳位防欠载撕裂 */
-	if (!v->is_external &&
-	    ((uint32_t)buffer->width > v->fb_width || (uint32_t)buffer->height > v->fb_height) &&
-	    ((uint32_t)buffer->width == v->fb_height && (uint32_t)buffer->height == v->fb_width)) {
-		/* Transposed transition frame: will clamp 1:1 below without scaling */
-	} else if (((uint32_t)buffer->width != v->fb_width ||
-		    (uint32_t)buffer->height != v->fb_height) &&
-		   !rch_id_is_video((uint32_t)eff_rch)) {
-		eff_rch = (int32_t)DIJUN_RCH_V_1;
-	}
-
-	memset(&req, 0, sizeof(req));
-	rc = request_add(v, &req, v->crtc_id, v->crtc_active_prop, 1);
-	if (rc == 0)
-		rc = request_add(v, &req, v->crtc_id, v->crtc_mode_id_prop, v->hw_mode_blob);
-	if (rc == 0)
-		rc = add_xring_crtc_props(v, &req, v->fb_width, v->fb_height, 1u);
-	if (rc == 0 && v->crtc_present_fence_prop != 0)
-		rc = request_add(v, &req, v->crtc_id, v->crtc_present_fence_prop,
-			out_present_fence != NULL ? (uint64_t)(uintptr_t)&present_fd : 0ull);
-	if (rc == 0 && v->crtc_release_fence_prop != 0)
-		rc = request_add(v, &req, v->crtc_id, v->crtc_release_fence_prop,
-			out_release_fence != NULL ? (uint64_t)(uintptr_t)&release_fd : 0ull);
-	if (rc == 0)
-		rc = request_add(v, &req, v->connector_id, v->conn_crtc_id_prop, v->crtc_id);
-	if (rc == 0)
-		rc = add_hdr_connector_props(v, &req);
-	if (rc == 0 && v->wb0_clone_pending)
-		rc = attach_wb0_clone_props(v, &req, &new_wb0_fb, &wb0_fence);
-	if (rc == 0) {
+	{
 		int32_t src_x = 0;
 		int32_t src_y = 0;
 		uint32_t src_w = (uint32_t)buffer->width;
@@ -6689,11 +10208,56 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 		int32_t dst_y = 0;
 		uint32_t dst_w = v->fb_width;
 		uint32_t dst_h = v->fb_height;
+		uint32_t rch_prop = v->hw_plane_count > 0 ?
+			v->hw_planes[0].rch_id_prop : 0u;
 		uint32_t cmdlist_prop = v->hw_plane_count > 0 ?
 			v->hw_planes[0].cmdlist_node_id_prop : 0u;
 		uint32_t sram_prop = v->hw_plane_count > 0 ? v->hw_planes[0].sram_prop : 0u;
 
-		if (!v->is_external &&
+		/* 外接 DP-1 尺寸不等时强制等比居中 Letterbox（含超 4x 缩小居中裁剪兜底）防非对称拉伸黑屏；
+		 * 内屏横竖过渡帧（如 3200x1440 -> 1440x3200）保持左上角 1:1 安全钳位防欠载撕裂。 */
+		if (v->is_external && (src_w != dst_w || src_h != dst_h)) {
+			int32_t lb_x = 0;
+			int32_t lb_y = 0;
+			int32_t lb_w = 0;
+			int32_t lb_h = 0;
+			int lb_rc = dijun_vdi_compute_mirror_letterbox((int32_t)src_w, (int32_t)src_h,
+				(int32_t)v->fb_width, (int32_t)v->fb_height,
+				&lb_x, &lb_y, &lb_w, &lb_h);
+
+			if (lb_rc == -ERANGE && v->fb_width >= 4u && v->fb_height >= 4u) {
+				int32_t max_in_w = (int32_t)((v->fb_width & ~1u) * 4u);
+				int32_t max_in_h = (int32_t)((v->fb_height & ~1u) * 4u);
+
+				if (max_in_w > 4096)
+					max_in_w = 4096;
+				if (max_in_h > 4096)
+					max_in_h = 4096;
+				if ((int32_t)src_w > max_in_w && max_in_w >= 16) {
+					int32_t cw = max_in_w & ~1;
+					src_x = (((int32_t)src_w - cw) / 2) & ~1;
+					src_w = (uint32_t)cw;
+				}
+				if ((int32_t)src_h > max_in_h && max_in_h >= 16) {
+					int32_t ch = max_in_h & ~1;
+					src_y = (((int32_t)src_h - ch) / 2) & ~1;
+					src_h = (uint32_t)ch;
+				}
+				lb_rc = dijun_vdi_compute_mirror_letterbox((int32_t)src_w, (int32_t)src_h,
+					(int32_t)v->fb_width, (int32_t)v->fb_height,
+					&lb_x, &lb_y, &lb_w, &lb_h);
+			}
+			if (lb_rc != 0) {
+				v->wb0_clone_pending = 0;
+				v->wb0_out_fence_ptr = NULL;
+				rmfb_safe(v, new_fb_id);
+				return lb_rc;
+			}
+			dst_x = lb_x;
+			dst_y = lb_y;
+			dst_w = (uint32_t)lb_w;
+			dst_h = (uint32_t)lb_h;
+		} else if (!v->is_external &&
 		    ((uint32_t)buffer->width == v->fb_height &&
 		     (uint32_t)buffer->height == v->fb_width)) {
 			uint32_t cw = src_w < dst_w ? src_w : dst_w;
@@ -6704,63 +10268,162 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 			dst_h = ch;
 		}
 
-		apply_aod_shift_rect(v, &src_x, &src_y, &src_w, &src_h,
-			&dst_x, &dst_y, &dst_w, &dst_h);
+		if ((src_w != dst_w || src_h != dst_h) &&
+		    (!rch_id_is_video((uint32_t)eff_rch) ||
+		     ((uint32_t)eff_rch == DIJUN_RCH_V_0 && src_w > 3000u))) {
+			uint16_t fv = DIJUN_DPU_VIDEO_RCH_MASK;
+			uint16_t fg = DIJUN_DPU_GRAPHIC_RCH_MASK;
+			int32_t picked = dijun_dpu_pick_rch_from_pool(1, 0, 0,
+				(int32_t)src_w, (int32_t)src_h, (int32_t)dst_w, (int32_t)dst_h,
+				&fv, &fg);
+			eff_rch = picked >= 0 ? picked : (int32_t)DIJUN_RCH_V_1;
+		}
 
-		rc = request_add(v, &req, v->plane_id, v->plane_fb_id_prop, new_fb_id);
+		saved_frame_no = v->xring_frame_no;
+
+		memset(&req, 0, sizeof(req));
+		rc = request_add(v, &req, v->crtc_id, v->crtc_active_prop, 1);
 		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_crtc_id_prop, v->crtc_id);
+			rc = request_add(v, &req, v->crtc_id, v->crtc_mode_id_prop,
+				commit_mode_blob);
 		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_src_x_prop,
-				((uint64_t)(uint32_t)src_x << 16));
+			rc = add_xring_crtc_props(v, &req, v->fb_width, v->fb_height, 1u);
+		if (rc == 0 && v->crtc_present_fence_prop != 0)
+			rc = request_add(v, &req, v->crtc_id, v->crtc_present_fence_prop,
+				out_present_fence != NULL ? (uint64_t)(uintptr_t)&present_fd : 0ull);
+		if (rc == 0 && v->crtc_release_fence_prop != 0)
+			rc = request_add(v, &req, v->crtc_id, v->crtc_release_fence_prop,
+				out_release_fence != NULL ? (uint64_t)(uintptr_t)&release_fd : 0ull);
 		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_src_y_prop,
-				((uint64_t)(uint32_t)src_y << 16));
+			rc = request_add(v, &req, v->connector_id, v->conn_crtc_id_prop, v->crtc_id);
 		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_src_w_prop,
-				((uint64_t)src_w << 16));
-		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_src_h_prop,
-				((uint64_t)src_h << 16));
-		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_crtc_x_prop,
-				(uint64_t)(uint32_t)dst_x);
-		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_crtc_y_prop,
-				(uint64_t)(uint32_t)dst_y);
-		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_crtc_w_prop, dst_w);
-		if (rc == 0)
-			rc = request_add(v, &req, v->plane_id, v->plane_crtc_h_prop, dst_h);
-		if (rc == 0)
-			rc = add_xring_plane_props_full(v, &req, 0u, v->plane_id,
-				v->plane_ext_state_prop, v->plane_sharefd_prop, sram_prop,
-				cmdlist_prop, eff_rch, 0, is_10bit, (int32_t)buffer->width, buffer->fd);
+			rc = add_hdr_connector_props(v, &req);
+		if (rc == 0 && v->wb0_clone_pending)
+			rc = attach_wb0_clone_props(v, &req, &new_wb0_fb, &wb0_fence);
+		if (rc == 0) {
+			apply_aod_shift_rect(v, &src_x, &src_y, &src_w, &src_h,
+				&dst_x, &dst_y, &dst_w, &dst_h);
+			client_src_w = src_w;
+			client_src_h = src_h;
+			client_dst_w = dst_w;
+			client_dst_h = dst_h;
+
+			rc = request_add(v, &req, v->plane_id, v->plane_fb_id_prop, new_fb_id);
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_crtc_id_prop, v->crtc_id);
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_src_x_prop,
+					((uint64_t)(uint32_t)src_x << 16));
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_src_y_prop,
+					((uint64_t)(uint32_t)src_y << 16));
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_src_w_prop,
+					((uint64_t)src_w << 16));
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_src_h_prop,
+					((uint64_t)src_h << 16));
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_crtc_x_prop,
+					(uint64_t)(uint32_t)dst_x);
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_crtc_y_prop,
+					(uint64_t)(uint32_t)dst_y);
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_crtc_w_prop, dst_w);
+			if (rc == 0)
+				rc = request_add(v, &req, v->plane_id, v->plane_crtc_h_prop, dst_h);
+			if (rc == 0)
+				rc = add_xring_plane_props_full(v, &req, 0u, v->plane_id,
+					v->plane_ext_state_prop, v->plane_sharefd_prop, sram_prop,
+					rch_prop, cmdlist_prop, eff_rch, 0, is_10bit,
+					(int32_t)buffer->width, buffer->fd);
+		}
 	}
 	if (rc == 0 && v->hw_plane_count > 0) {
 		const struct dijun_vdi_plane *p0 = &v->hw_planes[0];
 
 		if (p0->zpos_prop != 0)
 			rc = request_add(v, &req, p0->id, p0->zpos_prop, 0);
+		if (rc == 0 && p0->alpha_prop != 0)
+			rc = request_add(v, &req, p0->id, p0->alpha_prop, 65535ull);
+		if (rc == 0 && p0->blend_mode_prop != 0)
+			rc = request_add(v, &req, p0->id, p0->blend_mode_prop,
+				DRM_MODE_BLEND_PIXEL_NONE);
+		if (rc == 0 && p0->rotation_prop != 0)
+			rc = request_add(v, &req, p0->id, p0->rotation_prop, DRM_MODE_ROTATE_0);
 		if (rc == 0 && p0->acquire_fence_fd_prop != 0)
 			rc = request_add(v, &req, p0->id, p0->acquire_fence_fd_prop,
 				acquire_fence >= 0 ? (uint64_t)(int64_t)acquire_fence :
 				(uint64_t)(int64_t)-1);
 		if (rc == 0 && p0->prepq_y2r_en_prop != 0)
 			rc = request_add(v, &req, p0->id, p0->prepq_y2r_en_prop, 0);
-		if (rc == 0 && p0->prepq_scaler_en_prop != 0 &&
-		    (uint32_t)buffer->width == v->fb_width && (uint32_t)buffer->height == v->fb_height)
-			rc = request_add(v, &req, p0->id, p0->prepq_scaler_en_prop, 0);
+		if (rc == 0 && p0->prepq_scaler_en_prop != 0) {
+			int need_scaler = ((client_src_w != client_dst_w || client_src_h != client_dst_h) &&
+				client_src_w > 0u && client_src_h > 0u &&
+				client_dst_w > 0u && client_dst_h > 0u &&
+				rch_id_is_video((uint32_t)eff_rch) &&
+				p0->prepq_scaler_prop != 0u) ? 1 : 0;
+
+			if (need_scaler) {
+				struct dijun_dpu_2d_scaler_cfg sc;
+
+				memset(&sc, 0, sizeof(sc));
+				if (dijun_dpu_build_2d_scaler_cfg((int32_t)client_src_w,
+						(int32_t)client_src_h,
+						(int32_t)client_dst_w,
+						(int32_t)client_dst_h, &sc) == 0) {
+					if (p0->cached_scaler_valid && p0->active_scaler_blob != 0u &&
+					    memcmp(&p0->cached_scaler_cfg, &sc, sizeof(sc)) == 0) {
+						client_scaler_blob = p0->active_scaler_blob;
+						v->prepq_scaler_blob_cache_hits++;
+					} else {
+						struct drm_mode_create_blob blob;
+						int berr = 0;
+
+						memset(&blob, 0, sizeof(blob));
+						blob.data = (uint64_t)(uintptr_t)&sc;
+						blob.length = sizeof(sc);
+						if (io(v->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &berr) == 0) {
+							client_scaler_blob = blob.blob_id;
+							v->prepq_scaler_blob_creates++;
+						}
+					}
+				}
+			}
+			if (client_scaler_blob != 0u) {
+				rc = request_add(v, &req, p0->id, p0->prepq_scaler_en_prop, 1);
+				if (rc == 0)
+					rc = request_add(v, &req, p0->id, p0->prepq_scaler_prop,
+						client_scaler_blob);
+			} else {
+				rc = request_add(v, &req, p0->id, p0->prepq_scaler_en_prop, 0);
+			}
+		}
 		if (rc == 0 && p0->prepq_tm_en_prop != 0)
 			rc = request_add(v, &req, p0->id, p0->prepq_tm_en_prop, 0);
+		if (rc == 0 && p0->prepq_lut3d_en_prop != 0)
+			rc = request_add(v, &req, p0->id, p0->prepq_lut3d_en_prop, 0);
 	}
-	/* 关闭非主平面（从多平面回退到 client 路径时不能残留旧层） */
+	/* 关闭非主平面（从多平面回退到 client 路径时不能残留旧层与 PrePQ 使能态） */
 	for (i = 1; i < v->hw_plane_count && rc == 0; i++) {
 		if (v->hw_planes[i].active_fb_id != 0) {
 			rc = request_add(v, &req, v->hw_planes[i].id, v->hw_planes[i].fb_id_prop, 0);
 			if (rc == 0)
 				rc = request_add(v, &req, v->hw_planes[i].id,
 					v->hw_planes[i].crtc_id_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_y2r_en_prop != 0)
+				rc = request_add(v, &req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_y2r_en_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_scaler_en_prop != 0)
+				rc = request_add(v, &req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_scaler_en_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_tm_en_prop != 0)
+				rc = request_add(v, &req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_tm_en_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_lut3d_en_prop != 0)
+				rc = request_add(v, &req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_lut3d_en_prop, 0);
 		}
 	}
 	if (rc != 0) {
@@ -6772,13 +10435,52 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 			dijun_vdi_close_owned_fence(wb0_fence);
 		if (new_wb0_fb != 0)
 			rmfb_safe(v, new_wb0_fb);
+		if (client_scaler_blob != 0u &&
+		    !(v->hw_plane_count > 0u && client_scaler_blob == v->hw_planes[0].active_scaler_blob))
+			destroy_blob_safe(v->fd, client_scaler_blob);
 		v->wb0_clone_pending = 0;
 		v->wb0_out_fence_ptr = NULL;
 		rmfb_safe(v, new_fb_id);
 		return rc;
 	}
-	rc = request_commit(v, &req, 0, "client");
+	{
+		uint32_t commit_flags = merge_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0u;
+
+		if (merge_modeset && v->vblank_gate_cb != NULL)
+			v->vblank_gate_cb(v->vblank_gate_user, 1, 1);
+		rc = request_commit(v, &req, commit_flags,
+			merge_modeset ? "client-modeset" : "client");
+		if (rc == -EINVAL && merge_modeset && target_mode < DIJUN_VDI_MAX_MODES) {
+			int idx;
+			uint32_t rebuilt_blob = 0u;
+
+			v->mode_blobs[target_mode] = 0u;
+			if (v->hw_mode_blob == commit_mode_blob)
+				v->hw_mode_blob = 0u;
+			if (v->mode_blob == commit_mode_blob)
+				v->mode_blob = 0u;
+			v->xring_frame_no = saved_frame_no;
+			if (ensure_mode_blob_for_id(v, target_mode, &rebuilt_blob) == 0 &&
+			    rebuilt_blob != 0u) {
+				commit_mode_blob = rebuilt_blob;
+				for (idx = 0; idx < req.prop_count; idx++) {
+					if (req.props[idx] == v->crtc_mode_id_prop) {
+						req.values[idx] = commit_mode_blob;
+					} else if (v->crtc_frame_no_prop != 0 &&
+						   req.props[idx] == v->crtc_frame_no_prop) {
+						v->xring_frame_no = saved_frame_no + 1ull;
+						req.values[idx] = v->xring_frame_no;
+					}
+				}
+				rc = request_commit(v, &req, commit_flags, "client-modeset");
+			}
+		}
+		if (merge_modeset && v->vblank_gate_cb != NULL)
+			v->vblank_gate_cb(v->vblank_gate_user, 0, v->powered_on);
+	}
 	if (rc != 0) {
+		if (merge_modeset)
+			rollback_failed_deferred_modeset(v, rc);
 		if (present_fd >= 0)
 			dijun_vdi_close_owned_fence(present_fd);
 		if (release_fd >= 0)
@@ -6787,18 +10489,43 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 			dijun_vdi_close_owned_fence(wb0_fence);
 		if (new_wb0_fb != 0)
 			rmfb_safe(v, new_wb0_fb);
+		if (client_scaler_blob != 0u &&
+		    !(v->hw_plane_count > 0u && client_scaler_blob == v->hw_planes[0].active_scaler_blob))
+			destroy_blob_safe(v->fd, client_scaler_blob);
 		v->wb0_clone_pending = 0;
 		v->wb0_out_fence_ptr = NULL;
 		rmfb_safe(v, new_fb_id);
 		return rc;
 	}
 
-	/* 成功提交后释放上一帧 FB（per-frame RMFB，彻底消除 120Hz 内核对象泄漏） */
+	/* 成功提交后更新合流模式、驻留 FD 并释放上一帧 FB（per-frame RMFB，彻底消除 120Hz 内核对象泄漏） */
+	if (merge_modeset) {
+		finalize_merged_commit_modeset(v, target_mode, commit_mode_blob);
+		if (tgt_bwhz < cur_bwhz)
+			vote_xring_bandwidth_layers(v, v->fb_width, v->fb_height, tgt_bwhz,
+				2u, modifier == 0ull ? 1 : 0, 1, 1);
+	}
+	{
+		int commit_now_ms = dijun_sys_now_ms();
+
+		if (commit_now_ms > 0)
+			v->last_frame_commit_ms = commit_now_ms;
+		v->frame_prepare_in_flight = 0u;
+		if (!v->is_external && v->power_mode == DPU_POWER_MODE_ON &&
+		    v->fb_width > 0u && v->fb_height > 0u) {
+			v->color_transform_dirty = 0;
+			v->post_3dlut_dirty = 0;
+			v->postpq_deferred_set_ms = 0;
+			v->postpq_flush_retries = 0u;
+		}
+	}
 	old_fb_id = v->active_client_fb;
 	v->active_client_fb = new_fb_id;
 	v->last_commit_was_layers = 0;
 	v->last_layer_count = 0;
 	v->last_client_modifier = modifier;
+	v->last_client_format = buffer->format;
+	vdi_set_active_client_fd(v, buffer->fd);
 	v->last_client_rch_id = eff_rch;
 	v->active_rch_mask = (eff_rch >= 0 && eff_rch < (int32_t)DIJUN_RCH_COUNT) ?
 		(uint16_t)(1u << (uint32_t)eff_rch) : 0u;
@@ -6814,21 +10541,59 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 		v->wb0_out_fence_ptr = NULL;
 	}
 	if (v->hw_plane_count > 0) {
-		if (v->hw_planes[0].active_fb_id != 0 && v->hw_planes[0].active_fb_id != old_fb_id)
-			rmfb_transient_safe(v, v->hw_planes[0].active_fb_id);
-		v->hw_planes[0].active_fb_id = new_fb_id;
-		v->hw_planes[0].active_rch_id = eff_rch;
-		destroy_plane_prepq_blobs(v, &v->hw_planes[0]);
+		struct dijun_vdi_plane *p0 = &v->hw_planes[0];
+		int reused_scaler = (client_scaler_blob != 0u &&
+			client_scaler_blob == p0->active_scaler_blob) ? 1 : 0;
+
+		if (p0->active_fb_id != 0 && p0->active_fb_id != old_fb_id)
+			rmfb_transient_safe(v, p0->active_fb_id);
+		p0->active_fb_id = new_fb_id;
+		p0->active_rch_id = eff_rch;
+		if (p0->active_y2r_blob != 0u) {
+			destroy_blob_safe(v->fd, p0->active_y2r_blob);
+			p0->active_y2r_blob = 0u;
+		}
+		p0->cached_y2r_valid = 0u;
+		if (p0->active_tm_blob != 0u) {
+			destroy_blob_safe(v->fd, p0->active_tm_blob);
+			p0->active_tm_blob = 0u;
+		}
+		p0->cached_tm_valid = 0u;
+		if (p0->active_lut3d_blob != 0u) {
+			destroy_blob_safe(v->fd, p0->active_lut3d_blob);
+			p0->active_lut3d_blob = 0u;
+		}
+		p0->cached_lut3d_valid = 0u;
+		p0->cached_lut3d_hash = 0ULL;
+		dijun_vdi_clear_plane_lut3d(v, 0u);
+		if (!reused_scaler) {
+			if (p0->active_scaler_blob != 0u)
+				destroy_blob_safe(v->fd, p0->active_scaler_blob);
+			p0->active_scaler_blob = client_scaler_blob;
+			if (client_scaler_blob != 0u &&
+			    dijun_dpu_build_2d_scaler_cfg((int32_t)client_src_w,
+				(int32_t)client_src_h, (int32_t)client_dst_w,
+				(int32_t)client_dst_h, &p0->cached_scaler_cfg) == 0) {
+				p0->cached_scaler_valid = 1u;
+			} else {
+				p0->cached_scaler_valid = 0u;
+			}
+		}
+	} else if (client_scaler_blob != 0u) {
+		destroy_blob_safe(v->fd, client_scaler_blob);
 	}
 	if (old_fb_id != 0)
 		rmfb_transient_safe(v, old_fb_id);
-	for (i = 1; i < v->hw_plane_count; i++) {
-		if (v->hw_planes[i].active_fb_id != 0) {
-			rmfb_transient_safe(v, v->hw_planes[i].active_fb_id);
-			v->hw_planes[i].active_fb_id = 0;
+	for (i = 0; i < v->hw_plane_count; i++) {
+		if (i > 0u) {
+			if (v->hw_planes[i].active_fb_id != 0) {
+				rmfb_transient_safe(v, v->hw_planes[i].active_fb_id);
+				v->hw_planes[i].active_fb_id = 0;
+			}
+			v->hw_planes[i].active_rch_id = -1;
+			destroy_plane_prepq_blobs(v, &v->hw_planes[i]);
 		}
-		v->hw_planes[i].active_rch_id = -1;
-		destroy_plane_prepq_blobs(v, &v->hw_planes[i]);
+		plane_clear_resident_fd(&v->hw_planes[i]);
 	}
 	if (v->splash_gem_handle != 0u && v->frame_commit_count >= 2u)
 		destroy_splash_fb(v);
@@ -6842,6 +10607,8 @@ int dijun_vdi_commit_client_rch_fences(struct dijun_vdi *v,
 		dijun_vdi_close_owned_fence(release_fd);
 	if (!v->is_external && !v->bootanim_window_closed)
 		dijun_vdi_bootanim_backlight_tick(v, 1);
+	if (!v->is_external)
+		als_roi_on_client_commit_ok(v, buffer, modifier);
 	return 0;
 }
 
@@ -6971,22 +10738,53 @@ int dijun_vdi_sanitize_layer_rects(const struct dijun_vdi *v,
 			if (ndw <= 0 || ndh <= 0 || orig_dw <= 0 || orig_dh <= 0)
 				return -EINVAL;
 
-			if (!rot90) {
-				int64_t dsx = ((nx1 - orig_dx) * (int64_t)lc->src_w) / orig_dw;
-				int64_t dsy = ((ny1 - orig_dy) * (int64_t)lc->src_h) / orig_dh;
-				int64_t nsw = (ndw * (int64_t)lc->src_w) / orig_dw;
-				int64_t nsh = (ndh * (int64_t)lc->src_h) / orig_dh;
+			{
+				/*
+				 * Exact D4 dihedral inverse matching TransformToDrm() (COMP-BUG-05,
+				 * locked by test_w49b): CCW rotate first, then REFLECT_X / REFLECT_Y
+				 * in y-down screen coords (note: upstream drm_blend.c specifies
+				 * reflect-before-rotate for combined flip+90/270; XRING dpu_plane.c
+				 * forwards raw rot/flip register fields directly). Undo REFLECT_X/Y
+				 * on output clip margins before mapping back to source.
+				 */
+				int64_t clip_l = nx1 - orig_dx;
+				int64_t clip_r = (orig_dx + orig_dw) - nx2;
+				int64_t clip_t = ny1 - orig_dy;
+				int64_t clip_b = (orig_dy + orig_dh) - ny2;
+				int64_t dsx;
+				int64_t dsy;
+				int64_t nsw;
+				int64_t nsh;
 
-				lc->src_x = (dsx > (int64_t)(buf_w - lc->src_x)) ? buf_w : (lc->src_x + (int32_t)dsx);
-				lc->src_y = (dsy > (int64_t)(buf_h - lc->src_y)) ? buf_h : (lc->src_y + (int32_t)dsy);
-				lc->src_w = nsw > 0 ? (nsw > buf_w ? buf_w : (int32_t)nsw) : 1;
-				lc->src_h = nsh > 0 ? (nsh > buf_h ? buf_h : (int32_t)nsh) : 1;
-			} else {
-				/* 90/270 度下屏幕 X 对应源 Y，屏幕 Y 对应源 X */
-				int64_t dsy = ((nx1 - orig_dx) * (int64_t)lc->src_h) / orig_dw;
-				int64_t dsx = ((ny1 - orig_dy) * (int64_t)lc->src_w) / orig_dh;
-				int64_t nsh = (ndw * (int64_t)lc->src_h) / orig_dw;
-				int64_t nsw = (ndh * (int64_t)lc->src_w) / orig_dh;
+				if ((lc->rotation & DRM_MODE_REFLECT_X) != 0u) {
+					int64_t tmp = clip_l;
+					clip_l = clip_r;
+					clip_r = tmp;
+				}
+				if ((lc->rotation & DRM_MODE_REFLECT_Y) != 0u) {
+					int64_t tmp = clip_t;
+					clip_t = clip_b;
+					clip_b = tmp;
+				}
+				if (!rot90) {
+					int rot180 = ((lc->rotation & DRM_MODE_ROTATE_180) != 0u) ? 1 : 0;
+					dsx = ((rot180 ? clip_r : clip_l) * (int64_t)lc->src_w) / orig_dw;
+					dsy = ((rot180 ? clip_b : clip_t) * (int64_t)lc->src_h) / orig_dh;
+					nsw = (ndw * (int64_t)lc->src_w) / orig_dw;
+					nsh = (ndh * (int64_t)lc->src_h) / orig_dh;
+				} else if ((lc->rotation & DRM_MODE_ROTATE_90) != 0u) {
+					/* CCW 90: rx = sy, ry = 1 - sx */
+					dsx = (clip_b * (int64_t)lc->src_w) / orig_dh;
+					dsy = (clip_l * (int64_t)lc->src_h) / orig_dw;
+					nsw = (ndh * (int64_t)lc->src_w) / orig_dh;
+					nsh = (ndw * (int64_t)lc->src_h) / orig_dw;
+				} else {
+					/* CCW 270 (CW 90): rx = 1 - sy, ry = sx */
+					dsx = (clip_t * (int64_t)lc->src_w) / orig_dh;
+					dsy = (clip_r * (int64_t)lc->src_h) / orig_dw;
+					nsw = (ndh * (int64_t)lc->src_w) / orig_dh;
+					nsh = (ndw * (int64_t)lc->src_h) / orig_dw;
+				}
 
 				lc->src_x = (dsx > (int64_t)(buf_w - lc->src_x)) ? buf_w : (lc->src_x + (int32_t)dsx);
 				lc->src_y = (dsy > (int64_t)(buf_h - lc->src_y)) ? buf_h : (lc->src_y + (int32_t)dsy);
@@ -7026,15 +10824,19 @@ int dijun_vdi_sanitize_layer_rects(const struct dijun_vdi *v,
 		return -EINVAL;
 
 	/* 分屏/悬浮小窗 AFBC 边界守卫: 16x16 压缩超块拒绝 <16px 或奇数源裁剪，平滑回落 GPU 合成 */
-	if ((lc->modifier >> 52) == ((DRM_FORMAT_MOD_VENDOR_ARM << 4) | DRM_FORMAT_MOD_ARM_TYPE_AFBC)) {
-		if (lc->src_w < 16 || lc->src_h < 16 || lc->dst_w < 16 || lc->dst_h < 16)
-			return -EINVAL;
-		if ((lc->src_x & 1) != 0 || (lc->src_y & 1) != 0 ||
-		    (lc->src_w & 1) != 0 || (lc->src_h & 1) != 0)
-			return -EINVAL;
-	}
+	{
+		int is_afbc = ((lc->modifier >> 52) ==
+			((DRM_FORMAT_MOD_VENDOR_ARM << 4) | DRM_FORMAT_MOD_ARM_TYPE_AFBC)) ? 1 : 0;
 
-	if (is_yuv) {
+		if (is_afbc) {
+			if (lc->src_w < 16 || lc->src_h < 16 || lc->dst_w < 16 || lc->dst_h < 16)
+				return -EINVAL;
+			if ((lc->src_x & 1) != 0 || (lc->src_y & 1) != 0 ||
+			    (lc->src_w & 1) != 0 || (lc->src_h & 1) != 0)
+				return -EINVAL;
+		}
+
+		if (is_yuv) {
 		/* 强制 4:2:0 2x2 偶像素边界对齐，消除奇偶色度错位亮边 */
 		if ((lc->src_x & 1) != 0 && lc->src_w > 2) {
 			lc->src_x += 1;
@@ -7052,38 +10854,57 @@ int dijun_vdi_sanitize_layer_rects(const struct dijun_vdi *v,
 		eff_dw = rot90 ? lc->dst_h : lc->dst_w;
 		eff_dh = rot90 ? lc->dst_w : lc->dst_h;
 
-		/* 旋转 90/270 或缩放 YUV 图层：对紧贴边缘的轴向内缩 2px 避开 5-tap 滤波器溢出采样 */
-		if ((rot90 || lc->src_w != eff_dw || lc->src_h != eff_dh) &&
-		    lc->src_w >= 64 && lc->src_h >= 64) {
-			int64_t right_margin = (int64_t)buf_w - ((int64_t)lc->src_x + (int64_t)lc->src_w);
-			int64_t bottom_margin = (int64_t)buf_h - ((int64_t)lc->src_y + (int64_t)lc->src_h);
+		{
+			int scale_x = (lc->src_w != eff_dw) ? 1 : 0;
+			int scale_y = (lc->src_h != eff_dh) ? 1 : 0;
+			int any_downscale = (lc->src_w > eff_dw || lc->src_h > eff_dh) ? 1 : 0;
+			int inset_x = (scale_x || any_downscale) ? 1 : 0;
+			int inset_y = (scale_y || any_downscale) ? 1 : 0;
 
-			if (lc->src_x == 0 && right_margin < 2) {
-				lc->src_x += 2;
-				lc->src_w -= 4;
-			} else if (lc->src_x == 0) {
-				lc->src_x += 2;
-				lc->src_w -= 2;
-			} else if (right_margin < 2) {
-				lc->src_w -= 2;
-			}
+			/*
+			 * 缩放 YUV 图层：XRING RCH pre-scaler 对 X/Y 共用同一张 6-tap Lanczos3
+			 * LUT (d[0]=-2..d[5]=+3, Q10, stripe_init_phase=0u)。
+			 * - 真 1:1 未缩放（含 1:1 rot90）：SCL_EN=0，双轴均不内缩，避免无故微放大；
+			 * - 单轴纯放大（ratio==1.0, cutoff==1.0）：未缩放轴相位 0 为 [0,0,1024,0,0,0]
+			 *   单位脉冲，仅对放大轴内缩 2px；
+			 * - 任一轴缩小（ratio>1.0, cutoff<1.0）：共用带限低通核相位 0 仍有 5 个非零
+			 *   抽头（如 4:3 缩小时 [-68,192,776,192,-68,0]），双轴均须内缩 2px（偶数对齐
+			 *   4:2:0）以避开解码器 16px 对齐填充行（如 1080->1088）与边界旁瓣采样。
+			 */
+			if ((scale_x || scale_y) && lc->src_w >= 64 && lc->src_h >= 64) {
+				int64_t right_margin = (int64_t)buf_w - ((int64_t)lc->src_x + (int64_t)lc->src_w);
+				int64_t bottom_margin = (int64_t)buf_h - ((int64_t)lc->src_y + (int64_t)lc->src_h);
 
-			if (lc->src_y == 0 && bottom_margin <= 16) {
-				lc->src_y += 2;
-				lc->src_h -= 4;
-			} else if (lc->src_y == 0) {
-				lc->src_y += 2;
-				lc->src_h -= 2;
-			} else if (bottom_margin <= 16) {
-				lc->src_h -= 2;
+				if (inset_x) {
+					if (lc->src_x == 0 && right_margin < 2) {
+						lc->src_x += 2;
+						lc->src_w -= 4;
+					} else if (lc->src_x == 0) {
+						lc->src_x += 2;
+						lc->src_w -= 2;
+					} else if (right_margin < 2) {
+						lc->src_w -= 2;
+					}
+				}
+				if (inset_y) {
+					if (lc->src_y == 0 && bottom_margin <= 16) {
+						lc->src_y += 2;
+						lc->src_h -= 4;
+					} else if (lc->src_y == 0) {
+						lc->src_y += 2;
+						lc->src_h -= 2;
+					} else if (bottom_margin <= 16) {
+						lc->src_h -= 2;
+					}
+				}
 			}
 		}
 
 		if (rot90) {
-			if (lc->dst_w > 4 && (lc->dst_w & 1) != 0)
-				lc->dst_w &= ~1;
-			if (lc->dst_h > 4 && (lc->dst_h & 1) != 0)
-				lc->dst_h &= ~1;
+			/* 旋转 90/270 下 XRING DPU 要求偶像素输出；禁止 &= ~1 静默裁小 1px 留下漏边缝，
+			 * 奇数 dst 统一返回 -EINVAL 回退 GPU COMPOSITION_CLIENT 保持精确像素覆盖。 */
+			if ((lc->dst_w & 1) != 0 || (lc->dst_h & 1) != 0)
+				return -EINVAL;
 			if (lc->src_w < 16 || lc->src_h < 16 || lc->dst_w < 16 || lc->dst_h < 16)
 				return -EINVAL;
 		}
@@ -7095,6 +10916,59 @@ int dijun_vdi_sanitize_layer_rects(const struct dijun_vdi *v,
 		    (int64_t)lc->src_x + (int64_t)lc->src_w > (int64_t)buf_w ||
 		    (int64_t)lc->src_y + (int64_t)lc->src_h > (int64_t)buf_h)
 			return -EINVAL;
+		} else if (is_afbc) {
+			/*
+			 * 非超块对齐 RGB/RGBA AFBC 填充行采样防泄漏守卫（Issue 9）：
+			 * 对非 16px（或 32x8）超块对齐的 RGB/RGBA AFBC 图层（如 RosenWeb 1440x2740 -> 2752
+			 * 末尾 12 行填充行、SCBStatusBar 1440x232 -> 240、1920x1080 -> 1088），当启用硬件
+			 * 缩放（scale_x || scale_y）时，6-tap Lanczos3 滤波右/下抽头（+1, +2）会越过 buf_w/buf_h
+			 * 采样到 AFBC+YTR+scramble 未初始化填充超块，在画面边缘合成纯色蓝色/青色细线。
+			 * - 16 对齐全屏层（1440x3200、1440x112）与真 1:1 未缩放层（SCL_EN=0）完全不裁剪；
+			 * - 缩放且贴近尾部非对齐填充边时，大尺寸（>=64px）按偶像素内缩 2px 隔离滤波半径，
+			 *   小尺寸（<64px）返回 -EINVAL 回退 GPU 合成，避免过度裁剪与零/负宽高。
+			 */
+			uint64_t sb_mode = lc->modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_MASK;
+			int32_t sb_w = (sb_mode == AFBC_FORMAT_MOD_BLOCK_SIZE_32x8) ? 32 : 16;
+			int32_t sb_h = (sb_mode == AFBC_FORMAT_MOD_BLOCK_SIZE_32x8) ? 8 : 16;
+			int64_t src_x2 = (int64_t)lc->src_x + (int64_t)lc->src_w;
+			int64_t src_y2 = (int64_t)lc->src_y + (int64_t)lc->src_h;
+			int64_t right_margin = (int64_t)buf_w - src_x2;
+			int64_t bottom_margin = (int64_t)buf_h - src_y2;
+			int near_pad_x = (((buf_w % sb_w) != 0) && right_margin < 2) ||
+				(((buf_w % sb_w) == 0) && ((src_x2 % sb_w) != 0) &&
+				 right_margin > 0 && right_margin < (int64_t)sb_w);
+			int near_pad_y = (((buf_h % sb_h) != 0) && bottom_margin < 2) ||
+				(((buf_h % sb_h) == 0) && ((src_y2 % sb_h) != 0) &&
+				 bottom_margin > 0 && bottom_margin < (int64_t)sb_h);
+
+			eff_dw = rot90 ? lc->dst_h : lc->dst_w;
+			eff_dh = rot90 ? lc->dst_w : lc->dst_h;
+			{
+				int scale_x = (lc->src_w != eff_dw) ? 1 : 0;
+				int scale_y = (lc->src_h != eff_dh) ? 1 : 0;
+				int any_downscale = (lc->src_w > eff_dw || lc->src_h > eff_dh) ? 1 : 0;
+				int inset_x = (scale_x || any_downscale) ? 1 : 0;
+				int inset_y = (scale_y || any_downscale) ? 1 : 0;
+				int need_x = (scale_x || scale_y) && inset_x && near_pad_x;
+				int need_y = (scale_x || scale_y) && inset_y && near_pad_y;
+
+				if (need_x || need_y) {
+					if (lc->src_w < 64 || lc->src_h < 64)
+						return -EINVAL;
+					if (need_x)
+						lc->src_w -= 2;
+					if (need_y)
+						lc->src_h -= 2;
+				}
+			}
+
+			if (lc->src_w < 16 || lc->src_h < 16 ||
+			    (lc->src_x & 1) != 0 || (lc->src_y & 1) != 0 ||
+			    (lc->src_w & 1) != 0 || (lc->src_h & 1) != 0 ||
+			    (int64_t)lc->src_x + (int64_t)lc->src_w > (int64_t)buf_w ||
+			    (int64_t)lc->src_y + (int64_t)lc->src_h > (int64_t)buf_h)
+				return -EINVAL;
+		}
 	}
 
 	/* 对齐内核 dpu_plane_scale_size_check (dpu_plane.c:182-238):
@@ -7317,10 +11191,139 @@ int dijun_dpu_build_2d_scaler_cfg(int32_t scale_in_w, int32_t scale_in_h,
 	return 0;
 }
 
-static int create_prepq_blobs_for_layer(const struct dijun_vdi *v_ctx, int drm_fd,
+/*
+ * 通用外接显示等比居中 Letterbox 几何计算（符合 XRING O1 DPU pre-scaler 硬件边界）：
+ *   - 任意 CRTC 分辨率与任意主屏方向（竖屏/横屏）均保持宽高比一致，杜绝 X 放大 + Y 缩小非对称拉伸；
+ *   - 输出 dst_x / dst_y / dst_w / dst_h 严格偶像素对齐并落在 [0, crtc_w] x [0, crtc_h] 内；
+ *   - 若缩放超过 8x 放大上限，保持等比钳位至 8x 并居中；
+ *   - 若源尺寸需超过 4x 缩小上限或缩放输入 < 10px，返回 -ERANGE 由调用方居中裁剪后重试。
+ */
+int dijun_vdi_compute_mirror_letterbox(int32_t src_w, int32_t src_h,
+	int32_t crtc_w, int32_t crtc_h,
+	int32_t *out_dst_x, int32_t *out_dst_y,
+	int32_t *out_dst_w, int32_t *out_dst_h)
+{
+	int32_t max_w;
+	int32_t max_h;
+	int64_t dw;
+	int64_t dh;
+	int32_t dst_w;
+	int32_t dst_h;
+	int32_t dst_x;
+	int32_t dst_y;
+	int need_scale;
+
+	if (out_dst_x == NULL || out_dst_y == NULL ||
+	    out_dst_w == NULL || out_dst_h == NULL)
+		return -EINVAL;
+	if (src_w <= 0 || src_h <= 0 || src_w > 4096 || src_h > 4096)
+		return -EINVAL;
+	if (crtc_w < 4 || crtc_h < 4 || crtc_w > 4096 || crtc_h > 8192)
+		return -EINVAL;
+
+	if (src_w == crtc_w && src_h == crtc_h) {
+		*out_dst_x = 0;
+		*out_dst_y = 0;
+		*out_dst_w = crtc_w;
+		*out_dst_h = crtc_h;
+		return 0;
+	}
+
+	max_w = crtc_w & ~1;
+	max_h = crtc_h & ~1;
+	if (max_w < 4 || max_h < 4)
+		return -EINVAL;
+
+	/* 若超出 8x 放大上限，按等比收紧最大可用目标框至 <= 8 * src */
+	{
+		int64_t cap_w = (int64_t)src_w * 8ll;
+		int64_t cap_h = (int64_t)src_h * 8ll;
+
+		if (cap_w < (int64_t)max_w)
+			max_w = (int32_t)(cap_w & ~1ll);
+		if (cap_h < (int64_t)max_h)
+			max_h = (int32_t)(cap_h & ~1ll);
+		if (max_w < 4 || max_h < 4)
+			return -ERANGE;
+	}
+
+	if ((int64_t)src_w * (int64_t)max_h <= (int64_t)max_w * (int64_t)src_h) {
+		dh = (int64_t)max_h;
+		dw = ((int64_t)src_w * dh + ((int64_t)src_h / 2ll)) / (int64_t)src_h;
+	} else {
+		dw = (int64_t)max_w;
+		dh = ((int64_t)src_h * dw + ((int64_t)src_w / 2ll)) / (int64_t)src_w;
+	}
+
+	dst_w = (int32_t)(dw & ~1ll);
+	dst_h = (int32_t)(dh & ~1ll);
+	if (dst_w < 4)
+		dst_w = 4;
+	if (dst_h < 4)
+		dst_h = 4;
+	if (dst_w > max_w)
+		dst_w = max_w;
+	if (dst_h > max_h)
+		dst_h = max_h;
+
+	/* 修正偶像素向下取整在 4.0x / 8.0x 边界处导致的 1-2px 越限 */
+	if ((int64_t)src_w > (int64_t)dst_w * 4ll && dst_w + 2 <= max_w)
+		dst_w += 2;
+	if ((int64_t)src_h > (int64_t)dst_h * 4ll && dst_h + 2 <= max_h)
+		dst_h += 2;
+	if ((int64_t)dst_w > (int64_t)src_w * 8ll && dst_w >= 6)
+		dst_w -= 2;
+	if ((int64_t)dst_h > (int64_t)src_h * 8ll && dst_h >= 6)
+		dst_h -= 2;
+
+	need_scale = (src_w != dst_w || src_h != dst_h) ? 1 : 0;
+	if (need_scale) {
+		if (src_w < 10 || src_h < 10 || dst_w < 4 || dst_h < 4)
+			return -ERANGE;
+		if ((int64_t)src_w > (int64_t)dst_w * 4ll ||
+		    (int64_t)src_h > (int64_t)dst_h * 4ll)
+			return -ERANGE;
+		if ((int64_t)dst_w > (int64_t)src_w * 8ll ||
+		    (int64_t)dst_h > (int64_t)src_h * 8ll)
+			return -ERANGE;
+	}
+
+	dst_x = ((crtc_w - dst_w) / 2) & ~1;
+	dst_y = ((crtc_h - dst_h) / 2) & ~1;
+	if (dst_x < 0 || dst_y < 0 ||
+	    dst_x + dst_w > crtc_w || dst_y + dst_h > crtc_h)
+		return -ERANGE;
+
+	*out_dst_x = dst_x;
+	*out_dst_y = dst_y;
+	*out_dst_w = dst_w;
+	*out_dst_h = dst_h;
+	return 0;
+}
+
+struct dijun_prepq_blob_plan {
+	uint32_t y2r_blob;
+	uint32_t scaler_blob;
+	uint32_t tm_blob;
+	uint32_t lut3d_blob;
+	uint8_t y2r_reused;
+	uint8_t scaler_reused;
+	uint8_t tm_reused;
+	uint8_t lut3d_reused;
+	uint8_t y2r_valid;
+	uint8_t scaler_valid;
+	uint8_t tm_valid;
+	uint8_t lut3d_valid;
+	uint64_t lut3d_hash;
+	struct dijun_dpu_csc_matrix_cfg y2r_cfg;
+	struct dijun_dpu_2d_scaler_cfg scaler_cfg;
+	struct dijun_dpu_tm_cfg tm_cfg;
+};
+
+static int create_prepq_blobs_for_layer(struct dijun_vdi *v_ctx, int drm_fd,
 	const struct dijun_vdi_plane *p, const struct dijun_vdi_layer_commit *lc,
-	int is_yuv, int is_10bit, int32_t rch_id,
-	uint32_t *out_y2r_blob, uint32_t *out_scaler_blob, uint32_t *out_tm_blob)
+	int is_yuv, int is_10bit, int32_t rch_id, int allow_cache,
+	struct dijun_prepq_blob_plan *plan)
 {
 	int is_vid_rch;
 	int rot90;
@@ -7330,9 +11333,9 @@ static int create_prepq_blobs_for_layer(const struct dijun_vdi *v_ctx, int drm_f
 	int need_sdr_ui_guard;
 	int err = 0;
 
-	*out_y2r_blob = 0u;
-	*out_scaler_blob = 0u;
-	*out_tm_blob = 0u;
+	if (plan == NULL)
+		return -EINVAL;
+	memset(plan, 0, sizeof(*plan));
 	is_vid_rch = (rch_id >= 0) ? rch_id_is_video((uint32_t)rch_id) : p->is_video;
 	if (!is_vid_rch)
 		return 0;
@@ -7353,32 +11356,56 @@ static int create_prepq_blobs_for_layer(const struct dijun_vdi *v_ctx, int drm_f
 			1192, -192, -668,   88,
 			1192, 2195,    0, -293
 		};
-		struct dijun_dpu_csc_matrix_cfg y2r;
-		struct drm_mode_create_blob blob;
 
-		memset(&y2r, 0, sizeof(y2r));
-		memcpy(y2r.matrix, (lc->color_space >= 2 || is_10bit) ? kBt2020Y2r : kBt709Y2r,
+		memset(&plan->y2r_cfg, 0, sizeof(plan->y2r_cfg));
+		memcpy(plan->y2r_cfg.matrix, (lc->color_space >= 2 || is_10bit) ? kBt2020Y2r : kBt709Y2r,
 			sizeof(kBt709Y2r));
-		memset(&blob, 0, sizeof(blob));
-		blob.data = (uint64_t)(uintptr_t)&y2r;
-		blob.length = sizeof(y2r);
-		if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0)
-			*out_y2r_blob = blob.blob_id;
+		plan->y2r_valid = 1u;
+		if (allow_cache && p->cached_y2r_valid && p->active_y2r_blob != 0u &&
+		    memcmp(&p->cached_y2r_cfg, &plan->y2r_cfg, sizeof(plan->y2r_cfg)) == 0) {
+			plan->y2r_blob = p->active_y2r_blob;
+			plan->y2r_reused = 1u;
+			if (v_ctx != NULL)
+				v_ctx->prepq_y2r_blob_cache_hits++;
+		} else {
+			struct drm_mode_create_blob blob;
+
+			memset(&blob, 0, sizeof(blob));
+			blob.data = (uint64_t)(uintptr_t)&plan->y2r_cfg;
+			blob.length = sizeof(plan->y2r_cfg);
+			if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0) {
+				plan->y2r_blob = blob.blob_id;
+				if (v_ctx != NULL)
+					v_ctx->prepq_y2r_blob_creates++;
+			}
+		}
 	}
 
 	if ((scale_in_w != lc->dst_w || scale_in_h != lc->dst_h) &&
 	    lc->dst_w > 0 && lc->dst_h > 0 &&
 	    p->prepq_scaler_en_prop != 0u && p->prepq_scaler_prop != 0u) {
-		struct dijun_dpu_2d_scaler_cfg sc;
-		struct drm_mode_create_blob blob;
-
 		if (dijun_dpu_build_2d_scaler_cfg(scale_in_w, scale_in_h,
-				lc->dst_w, lc->dst_h, &sc) == 0) {
-			memset(&blob, 0, sizeof(blob));
-			blob.data = (uint64_t)(uintptr_t)&sc;
-			blob.length = sizeof(sc);
-			if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0)
-				*out_scaler_blob = blob.blob_id;
+				lc->dst_w, lc->dst_h, &plan->scaler_cfg) == 0) {
+			plan->scaler_valid = 1u;
+			if (allow_cache && p->cached_scaler_valid && p->active_scaler_blob != 0u &&
+			    memcmp(&p->cached_scaler_cfg, &plan->scaler_cfg,
+				sizeof(plan->scaler_cfg)) == 0) {
+				plan->scaler_blob = p->active_scaler_blob;
+				plan->scaler_reused = 1u;
+				if (v_ctx != NULL)
+					v_ctx->prepq_scaler_blob_cache_hits++;
+			} else {
+				struct drm_mode_create_blob blob;
+
+				memset(&blob, 0, sizeof(blob));
+				blob.data = (uint64_t)(uintptr_t)&plan->scaler_cfg;
+				blob.length = sizeof(plan->scaler_cfg);
+				if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0) {
+					plan->scaler_blob = blob.blob_id;
+					if (v_ctx != NULL)
+						v_ctx->prepq_scaler_blob_creates++;
+				}
+			}
 		}
 	}
 
@@ -7390,11 +11417,8 @@ static int create_prepq_blobs_for_layer(const struct dijun_vdi *v_ctx, int drm_f
 
 	if ((is_hdr_content || need_sdr_ui_guard) &&
 	    p->prepq_tm_en_prop != 0u && p->prepq_tm_prop != 0u) {
-		struct dijun_dpu_tm_cfg tm;
-		struct drm_mode_create_blob blob;
-
-		memset(&tm, 0, sizeof(tm));
-		tm.transfer_en = true;
+		memset(&plan->tm_cfg, 0, sizeof(plan->tm_cfg));
+		plan->tm_cfg.transfer_en = true;
 		if (is_hdr_content) {
 			if (lc->hdr_headroom > 1.01f && lc->color_space == 0) {
 				uint32_t gain = (uint32_t)(lc->hdr_headroom * 256.0f + 0.5f);
@@ -7402,26 +11426,64 @@ static int create_prepq_blobs_for_layer(const struct dijun_vdi *v_ctx, int drm_f
 					gain = 256u;
 				if (gain > 2048u)
 					gain = 2048u;
-				tm.transfer.eotf_mode = DIJUN_TM_SRGB;
-				tm.gain_to_full_en = true;
-				tm.gain_to_full = (uint16_t)gain;
+				plan->tm_cfg.transfer.eotf_mode = DIJUN_TM_SRGB;
+				plan->tm_cfg.gain_to_full_en = true;
+				plan->tm_cfg.gain_to_full = (uint16_t)gain;
 			} else {
-				tm.transfer.eotf_mode = (lc->color_space == 2) ?
+				plan->tm_cfg.transfer.eotf_mode = (lc->color_space == 2) ?
 					DIJUN_TM_HLG : DIJUN_TM_PQ;
 			}
-			tm.transfer.oetf_mode = DIJUN_TM_SRGB;
-			tm.transfer.oetf_max = 1023u;
+			plan->tm_cfg.transfer.oetf_mode = DIJUN_TM_SRGB;
+			plan->tm_cfg.transfer.oetf_max = 1023u;
 		} else {
 			/* Independent SDR UI / danmaku / subtitle gain cap during 3200 nits Peak HDR */
-			tm.transfer.eotf_mode = DIJUN_TM_SRGB;
-			tm.transfer.oetf_mode = DIJUN_TM_SRGB;
-			tm.transfer.oetf_max = v_ctx->sdr_ui_oetf_max;
+			plan->tm_cfg.transfer.eotf_mode = DIJUN_TM_SRGB;
+			plan->tm_cfg.transfer.oetf_mode = DIJUN_TM_SRGB;
+			plan->tm_cfg.transfer.oetf_max = v_ctx->sdr_ui_oetf_max;
 		}
-		memset(&blob, 0, sizeof(blob));
-		blob.data = (uint64_t)(uintptr_t)&tm;
-		blob.length = sizeof(tm);
-		if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0)
-			*out_tm_blob = blob.blob_id;
+		plan->tm_valid = 1u;
+		if (allow_cache && p->cached_tm_valid && p->active_tm_blob != 0u &&
+		    memcmp(&p->cached_tm_cfg, &plan->tm_cfg, sizeof(plan->tm_cfg)) == 0) {
+			plan->tm_blob = p->active_tm_blob;
+			plan->tm_reused = 1u;
+			if (v_ctx != NULL)
+				v_ctx->prepq_tm_blob_cache_hits++;
+		} else {
+			struct drm_mode_create_blob blob;
+
+			memset(&blob, 0, sizeof(blob));
+			blob.data = (uint64_t)(uintptr_t)&plan->tm_cfg;
+			blob.length = sizeof(plan->tm_cfg);
+			if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0) {
+				plan->tm_blob = blob.blob_id;
+				if (v_ctx != NULL)
+					v_ctx->prepq_tm_blob_creates++;
+			}
+		}
+	}
+
+	if (p->staged_lut3d_active && p->staged_lut3d_cfg != NULL &&
+	    p->prepq_lut3d_en_prop != 0u && p->prepq_lut3d_prop != 0u) {
+		plan->lut3d_valid = 1u;
+		plan->lut3d_hash = p->staged_lut3d_hash;
+		if (allow_cache && p->cached_lut3d_valid && p->active_lut3d_blob != 0u &&
+		    p->cached_lut3d_hash == p->staged_lut3d_hash) {
+			plan->lut3d_blob = p->active_lut3d_blob;
+			plan->lut3d_reused = 1u;
+			if (v_ctx != NULL)
+				v_ctx->prepq_lut3d_blob_cache_hits++;
+		} else {
+			struct drm_mode_create_blob blob;
+
+			memset(&blob, 0, sizeof(blob));
+			blob.data = (uint64_t)(uintptr_t)p->staged_lut3d_cfg;
+			blob.length = sizeof(*p->staged_lut3d_cfg);
+			if (io(drm_fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0) {
+				plan->lut3d_blob = blob.blob_id;
+				if (v_ctx != NULL)
+					v_ctx->prepq_lut3d_blob_creates++;
+			}
+		}
 	}
 	return 0;
 }
@@ -7430,7 +11492,7 @@ static int populate_layers_atomic_req(struct dijun_vdi *v, struct dijun_vdi_atom
 	uint32_t crtc_mode_blob,
 	const struct dijun_vdi_layer_commit *layers, uint32_t count,
 	const uint32_t *new_fbs, const int *plane_used,
-	uint32_t *out_y2r_blobs, uint32_t *out_scaler_blobs, uint32_t *out_tm_blobs,
+	struct dijun_prepq_blob_plan *out_plans,
 	uint32_t *out_wb0_fb, int32_t *wb0_fence_ptr,
 	int32_t *present_fd_ptr, int32_t *release_fd_ptr)
 {
@@ -7467,9 +11529,13 @@ static int populate_layers_atomic_req(struct dijun_vdi *v, struct dijun_vdi_atom
 		int32_t dst_x;
 		int32_t dst_y;
 		int32_t rch_id;
+		struct dijun_prepq_blob_plan local_plan;
+		struct dijun_prepq_blob_plan *plan = out_plans != NULL ?
+			&out_plans[lc->plane_index] : &local_plan;
 		uint32_t y2r_blob = 0u;
 		uint32_t sc_blob = 0u;
 		uint32_t tm_blob = 0u;
+		uint32_t lut3d_blob = 0u;
 
 		if (dijun_vdi_sanitize_layer_rects(v, &sanitized) != 0) {
 			rc = -EINVAL;
@@ -7509,13 +11575,11 @@ static int populate_layers_atomic_req(struct dijun_vdi *v, struct dijun_vdi_atom
 		}
 
 		(void)create_prepq_blobs_for_layer(v, v->fd, p, lc, is_yuv, is_10bit, rch_id,
-			&y2r_blob, &sc_blob, &tm_blob);
-		if (out_y2r_blobs != NULL)
-			out_y2r_blobs[lc->plane_index] = y2r_blob;
-		if (out_scaler_blobs != NULL)
-			out_scaler_blobs[lc->plane_index] = sc_blob;
-		if (out_tm_blobs != NULL)
-			out_tm_blobs[lc->plane_index] = tm_blob;
+			1, plan);
+		y2r_blob = plan->y2r_blob;
+		sc_blob = plan->scaler_blob;
+		tm_blob = plan->tm_blob;
+		lut3d_blob = plan->lut3d_blob;
 
 		rc = request_add(v, req, p->id, p->fb_id_prop, new_fbs[lc->plane_index]);
 		if (rc == 0)
@@ -7563,11 +11627,16 @@ static int populate_layers_atomic_req(struct dijun_vdi *v, struct dijun_vdi_atom
 			if (rc == 0 && tm_blob != 0u)
 				rc = request_add(v, req, p->id, p->prepq_tm_prop, tm_blob);
 		}
+		if (rc == 0 && p->prepq_lut3d_en_prop != 0 && p->prepq_lut3d_prop != 0) {
+			rc = request_add(v, req, p->id, p->prepq_lut3d_en_prop, lut3d_blob ? 1ull : 0ull);
+			if (rc == 0 && lut3d_blob != 0u)
+				rc = request_add(v, req, p->id, p->prepq_lut3d_prop, lut3d_blob);
+		}
 		if (rc == 0)
 			rc = add_xring_plane_props_full(v, req, lc->plane_index, p->id,
 				p->ext_state_prop, p->sharefd_prop, p->sram_prop,
-				p->cmdlist_node_id_prop, rch_id, is_linear_planar_yuv,
-				is_10bit, lc->width, lc->fd);
+				p->rch_id_prop, p->cmdlist_node_id_prop, rch_id,
+				is_linear_planar_yuv, is_10bit, lc->width, lc->fd);
 	}
 	for (i = 0; i < v->hw_plane_count && rc == 0; i++) {
 		if (!plane_used[i] && v->hw_planes[i].active_fb_id != 0) {
@@ -7575,6 +11644,18 @@ static int populate_layers_atomic_req(struct dijun_vdi *v, struct dijun_vdi_atom
 			if (rc == 0)
 				rc = request_add(v, req, v->hw_planes[i].id,
 					v->hw_planes[i].crtc_id_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_y2r_en_prop != 0)
+				rc = request_add(v, req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_y2r_en_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_scaler_en_prop != 0)
+				rc = request_add(v, req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_scaler_en_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_tm_en_prop != 0)
+				rc = request_add(v, req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_tm_en_prop, 0);
+			if (rc == 0 && v->hw_planes[i].prepq_lut3d_en_prop != 0)
+				rc = request_add(v, req, v->hw_planes[i].id,
+					v->hw_planes[i].prepq_lut3d_en_prop, 0);
 		}
 	}
 	return rc;
@@ -7585,9 +11666,7 @@ int dijun_vdi_test_layers(struct dijun_vdi *v,
 {
 	struct dijun_vdi_atomic_req req;
 	uint32_t temp_fbs[DIJUN_VDI_MAX_PLANES];
-	uint32_t temp_y2r[DIJUN_VDI_MAX_PLANES];
-	uint32_t temp_sc[DIJUN_VDI_MAX_PLANES];
-	uint32_t temp_tm[DIJUN_VDI_MAX_PLANES];
+	struct dijun_prepq_blob_plan temp_plans[DIJUN_VDI_MAX_PLANES];
 	int plane_used[DIJUN_VDI_MAX_PLANES];
 	uint32_t zpos_used_mask = 0;
 	uint32_t test_mode_blob = 0;
@@ -7607,10 +11686,16 @@ int dijun_vdi_test_layers(struct dijun_vdi *v,
 	saved_stage = v->fail_stage;
 	saved_errno = v->fail_errno;
 	is_live_crtc = (v->powered_on != 0 || v->power_mode == DPU_POWER_MODE_DOZE);
-	if (is_live_crtc)
-		rc = ensure_hw_mode_blob(v, &test_mode_blob);
-	else
+	if (is_live_crtc) {
+		if (!v->is_external && v->phase_b_active && v->phase_b_active_blob != 0u) {
+			test_mode_blob = v->phase_b_active_blob;
+			rc = 0;
+		} else {
+			rc = ensure_hw_mode_blob(v, &test_mode_blob);
+		}
+	} else {
 		rc = ensure_mode_blob_for_id(v, v->selected_mode, &test_mode_blob);
+	}
 	if (rc != 0) {
 		v->fail_stage = saved_stage;
 		v->fail_errno = saved_errno;
@@ -7618,9 +11703,7 @@ int dijun_vdi_test_layers(struct dijun_vdi *v,
 	}
 
 	memset(temp_fbs, 0, sizeof(temp_fbs));
-	memset(temp_y2r, 0, sizeof(temp_y2r));
-	memset(temp_sc, 0, sizeof(temp_sc));
-	memset(temp_tm, 0, sizeof(temp_tm));
+	memset(temp_plans, 0, sizeof(temp_plans));
 	memset(plane_used, 0, sizeof(plane_used));
 
 	for (i = 0; i < count; i++) {
@@ -7653,7 +11736,7 @@ int dijun_vdi_test_layers(struct dijun_vdi *v,
 
 	saved_frame_no = v->xring_frame_no;
 	rc = populate_layers_atomic_req(v, &req, test_mode_blob, layers, count, temp_fbs,
-		plane_used, temp_y2r, temp_sc, temp_tm, NULL, NULL, NULL, NULL);
+		plane_used, temp_plans, NULL, NULL, NULL, NULL);
 	if (rc == 0) {
 		flags = DRM_MODE_ATOMIC_TEST_ONLY |
 			(is_live_crtc ? 0u : DRM_MODE_ATOMIC_ALLOW_MODESET);
@@ -7665,12 +11748,14 @@ int dijun_vdi_test_layers(struct dijun_vdi *v,
 
 cleanup:
 	for (i = 0; i < v->hw_plane_count; i++) {
-		if (temp_y2r[i] != 0u)
-			destroy_blob_safe(v->fd, temp_y2r[i]);
-		if (temp_sc[i] != 0u)
-			destroy_blob_safe(v->fd, temp_sc[i]);
-		if (temp_tm[i] != 0u)
-			destroy_blob_safe(v->fd, temp_tm[i]);
+		if (temp_plans[i].y2r_blob != 0u && !temp_plans[i].y2r_reused)
+			destroy_blob_safe(v->fd, temp_plans[i].y2r_blob);
+		if (temp_plans[i].scaler_blob != 0u && !temp_plans[i].scaler_reused)
+			destroy_blob_safe(v->fd, temp_plans[i].scaler_blob);
+		if (temp_plans[i].tm_blob != 0u && !temp_plans[i].tm_reused)
+			destroy_blob_safe(v->fd, temp_plans[i].tm_blob);
+		if (temp_plans[i].lut3d_blob != 0u && !temp_plans[i].lut3d_reused)
+			destroy_blob_safe(v->fd, temp_plans[i].lut3d_blob);
 		if (temp_fbs[i] != 0)
 			rmfb_transient_safe(v, temp_fbs[i]);
 	}
@@ -7683,9 +11768,7 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 {
 	struct dijun_vdi_atomic_req req;
 	uint32_t new_fbs[DIJUN_VDI_MAX_PLANES];
-	uint32_t new_y2r[DIJUN_VDI_MAX_PLANES];
-	uint32_t new_sc[DIJUN_VDI_MAX_PLANES];
-	uint32_t new_tm[DIJUN_VDI_MAX_PLANES];
+	struct dijun_prepq_blob_plan new_plans[DIJUN_VDI_MAX_PLANES];
 	uint32_t new_wb0_fb = 0u;
 	int plane_used[DIJUN_VDI_MAX_PLANES];
 	uint32_t zpos_used_mask = 0;
@@ -7694,6 +11777,14 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 	int32_t present_fd = -1;
 	int32_t release_fd = -1;
 	int32_t wb0_fence = -1;
+	int merge_modeset = 0;
+	uint32_t target_mode = 0u;
+	uint32_t commit_mode_blob = 0u;
+	uint32_t cur_bwhz = 60u;
+	uint32_t tgt_bwhz = 60u;
+	uint32_t linear_layers = 0u;
+	int32_t plane_src_fds[DIJUN_VDI_MAX_PLANES];
+	uint64_t saved_frame_no;
 	int rc = 0;
 
 	if (v == NULL || layers == NULL || count == 0 || count > v->hw_plane_count)
@@ -7702,8 +11793,11 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		*out_present_fence = -1;
 	if (out_release_fence != NULL)
 		*out_release_fence = -1;
-	if (!v->is_external)
+	if (!v->is_external) {
 		(void)dijun_vdi_aod_tick_and_guard(v);
+		if (v->fp_anim_active)
+			(void)dijun_vdi_fp_anim_stop(v, 0);
+	}
 	if (v->powered_on == 0 && v->power_mode != DPU_POWER_MODE_DOZE)
 		return -ENODEV;
 
@@ -7716,20 +11810,15 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		}
 	}
 
-	(void)dijun_vdi_flush_pending_mode(v);
-	{
-		uint32_t active_blob = 0;
-
-		rc = ensure_hw_mode_blob(v, &active_blob);
-		if (rc != 0)
-			return rc;
-	}
+	rc = prepare_commit_mode_target(v, &merge_modeset, &target_mode, &commit_mode_blob);
+	if (rc != 0)
+		return rc;
 
 	memset(new_fbs, 0, sizeof(new_fbs));
-	memset(new_y2r, 0, sizeof(new_y2r));
-	memset(new_sc, 0, sizeof(new_sc));
-	memset(new_tm, 0, sizeof(new_tm));
+	memset(new_plans, 0, sizeof(new_plans));
 	memset(plane_used, 0, sizeof(plane_used));
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++)
+		plane_src_fds[i] = -1;
 
 	for (i = 0; i < count; i++) {
 		uint32_t pidx = layers[i].plane_index;
@@ -7744,6 +11833,7 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		}
 		zpos_used_mask |= (1u << layers[i].zpos);
 		plane_used[pidx] = 1;
+		plane_src_fds[pidx] = layers[i].fd;
 		if (layers[i].prebuilt_fb_id != 0u) {
 			new_fbs[pidx] = layers[i].prebuilt_fb_id;
 		} else {
@@ -7754,33 +11844,98 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 			if (rc != 0)
 				goto fail_import;
 		}
-	}
-
-	{
-		uint32_t bwhz = 60u;
-		uint32_t linear_layers = 0u;
-
-		for (i = 0; i < count; i++) {
-			if (layers[i].modifier == 0ull)
-				linear_layers++;
+		if (layers[i].fd >= 0) {
+			sync_linear_rgb_dmabuf_for_device(layers[i].fd, layers[i].format,
+				layers[i].modifier, layers[i].acquire_fence_fd,
+				layers[i].dmabuf_sync_skip, layers[i].dmabuf_cpu_write);
 		}
-		if (v->hw_mode < v->mode_count)
-			bwhz = v->modes[v->hw_mode].vblank_hz > 0u ?
-				v->modes[v->hw_mode].vblank_hz : v->modes[v->hw_mode].refresh;
-		vote_xring_bandwidth_layers(v, v->fb_width, v->fb_height, bwhz, count,
-			linear_layers > 0u ? 1 : 0, 1, 1);
 	}
 
-	rc = populate_layers_atomic_req(v, &req, v->hw_mode_blob, layers, count, new_fbs, plane_used,
-		new_y2r, new_sc, new_tm, &new_wb0_fb, &wb0_fence,
+	for (i = 0; i < count; i++) {
+		if (layers[i].modifier == 0ull)
+			linear_layers++;
+	}
+	if (v->hw_mode < v->mode_count)
+		cur_bwhz = v->modes[v->hw_mode].vblank_hz > 0u ?
+			v->modes[v->hw_mode].vblank_hz : v->modes[v->hw_mode].refresh;
+	tgt_bwhz = (merge_modeset && target_mode < v->mode_count) ?
+		(v->modes[target_mode].vblank_hz > 0u ?
+			v->modes[target_mode].vblank_hz : v->modes[target_mode].refresh) :
+		cur_bwhz;
+	vote_xring_bandwidth_layers(v, v->fb_width, v->fb_height,
+		(merge_modeset && tgt_bwhz > cur_bwhz) ? tgt_bwhz : cur_bwhz,
+		count, linear_layers > 0u ? 1 : 0, 1, 1);
+
+	saved_frame_no = v->xring_frame_no;
+	rc = populate_layers_atomic_req(v, &req, commit_mode_blob, layers, count, new_fbs,
+		plane_used, new_plans, &new_wb0_fb, &wb0_fence,
 		out_present_fence != NULL ? &present_fd : NULL,
 		out_release_fence != NULL ? &release_fd : NULL);
 	if (rc != 0)
 		goto fail_import;
 
-	rc = request_commit(v, &req, 0, "overlay");
-	if (rc != 0)
+	{
+		uint32_t commit_flags = merge_modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0u;
+
+		if (merge_modeset && v->vblank_gate_cb != NULL)
+			v->vblank_gate_cb(v->vblank_gate_user, 1, 1);
+		rc = request_commit(v, &req, commit_flags,
+			merge_modeset ? "overlay-modeset" : "overlay");
+		if (rc == -EINVAL && merge_modeset && target_mode < DIJUN_VDI_MAX_MODES) {
+			int idx;
+			uint32_t rebuilt_blob = 0u;
+
+			v->mode_blobs[target_mode] = 0u;
+			if (v->hw_mode_blob == commit_mode_blob)
+				v->hw_mode_blob = 0u;
+			if (v->mode_blob == commit_mode_blob)
+				v->mode_blob = 0u;
+			v->xring_frame_no = saved_frame_no;
+			if (ensure_mode_blob_for_id(v, target_mode, &rebuilt_blob) == 0 &&
+			    rebuilt_blob != 0u) {
+				commit_mode_blob = rebuilt_blob;
+				for (idx = 0; idx < req.prop_count; idx++) {
+					if (req.props[idx] == v->crtc_mode_id_prop) {
+						req.values[idx] = commit_mode_blob;
+					} else if (v->crtc_frame_no_prop != 0 &&
+						   req.props[idx] == v->crtc_frame_no_prop) {
+						v->xring_frame_no = saved_frame_no + 1ull;
+						req.values[idx] = v->xring_frame_no;
+					}
+				}
+				rc = request_commit(v, &req, commit_flags, "overlay-modeset");
+			}
+		}
+		if (merge_modeset && v->vblank_gate_cb != NULL)
+			v->vblank_gate_cb(v->vblank_gate_user, 0, v->powered_on);
+	}
+	if (rc != 0) {
+		if (merge_modeset)
+			rollback_failed_deferred_modeset(v, rc);
 		goto fail_import;
+	}
+
+	if (merge_modeset) {
+		finalize_merged_commit_modeset(v, target_mode, commit_mode_blob);
+		if (tgt_bwhz < cur_bwhz)
+			vote_xring_bandwidth_layers(v, v->fb_width, v->fb_height, tgt_bwhz,
+				count, linear_layers > 0u ? 1 : 0, 1, 1);
+	}
+	{
+		int commit_now_ms = dijun_sys_now_ms();
+
+		if (commit_now_ms > 0)
+			v->last_frame_commit_ms = commit_now_ms;
+		v->frame_prepare_in_flight = 0u;
+		if (!v->is_external && v->power_mode == DPU_POWER_MODE_ON &&
+		    v->fb_width > 0u && v->fb_height > 0u) {
+			v->color_transform_dirty = 0;
+			v->post_3dlut_dirty = 0;
+			v->postpq_deferred_set_ms = 0;
+			v->postpq_flush_retries = 0u;
+		}
+	}
+	vdi_clear_active_client_fd(v);
 
 	/* 记录当前驻留平面几何快照（含 assigned_rch_id），供静止态 timing_switch 重附带平面 */
 	v->last_commit_was_layers = 1;
@@ -7794,8 +11949,11 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		(void)dijun_vdi_sanitize_layer_rects(v, &v->last_layers[i]);
 		v->last_layers[i].fd = -1;
 		v->last_layers[i].acquire_fence_fd = -1;
-		if (layers[i].plane_index < v->hw_plane_count)
+		if (layers[i].plane_index < v->hw_plane_count) {
+			if (rch < 0 && v->hw_planes[layers[i].plane_index].has_rch_id)
+				rch = (int32_t)v->hw_planes[layers[i].plane_index].rch_id;
 			v->hw_planes[layers[i].plane_index].active_rch_id = rch;
+		}
 		if (rch >= 0 && rch < (int32_t)DIJUN_RCH_COUNT)
 			new_rch_mask |= (uint16_t)(1u << (uint32_t)rch);
 	}
@@ -7812,7 +11970,7 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		v->wb0_out_fence_ptr = NULL;
 	}
 
-	/* 提交成功：RMFB 释放每一路上帧旧 FB 与旧 PrePQ Blob */
+	/* 提交成功：RMFB 释放每一路上帧旧 FB，并按内容去重缓存更新/释放 PrePQ Blob */
 	if (v->active_client_fb != 0) {
 		uint32_t cfb = v->active_client_fb;
 		int still_active = 0;
@@ -7828,18 +11986,64 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		v->active_client_fb = 0;
 	}
 	for (i = 0; i < v->hw_plane_count; i++) {
-		uint32_t prev = v->hw_planes[i].active_fb_id;
+		struct dijun_vdi_plane *p = &v->hw_planes[i];
+		uint32_t prev = p->active_fb_id;
 
-		destroy_plane_prepq_blobs(v, &v->hw_planes[i]);
-		if (plane_used[i]) {
-			v->hw_planes[i].active_y2r_blob = new_y2r[i];
-			v->hw_planes[i].active_scaler_blob = new_sc[i];
-			v->hw_planes[i].active_tm_blob = new_tm[i];
+		if (!plane_used[i]) {
+			destroy_plane_prepq_blobs(v, p);
+		} else {
+			if (!new_plans[i].y2r_reused) {
+				if (p->active_y2r_blob != 0u)
+					destroy_blob_safe(v->fd, p->active_y2r_blob);
+				p->active_y2r_blob = new_plans[i].y2r_blob;
+				p->cached_y2r_valid = (new_plans[i].y2r_blob != 0u &&
+					new_plans[i].y2r_valid) ? 1u : 0u;
+				if (p->cached_y2r_valid)
+					memcpy(&p->cached_y2r_cfg, &new_plans[i].y2r_cfg,
+						sizeof(p->cached_y2r_cfg));
+			}
+			if (!new_plans[i].scaler_reused) {
+				if (p->active_scaler_blob != 0u)
+					destroy_blob_safe(v->fd, p->active_scaler_blob);
+				p->active_scaler_blob = new_plans[i].scaler_blob;
+				p->cached_scaler_valid = (new_plans[i].scaler_blob != 0u &&
+					new_plans[i].scaler_valid) ? 1u : 0u;
+				if (p->cached_scaler_valid)
+					memcpy(&p->cached_scaler_cfg, &new_plans[i].scaler_cfg,
+						sizeof(p->cached_scaler_cfg));
+			}
+			if (!new_plans[i].tm_reused) {
+				if (p->active_tm_blob != 0u)
+					destroy_blob_safe(v->fd, p->active_tm_blob);
+				p->active_tm_blob = new_plans[i].tm_blob;
+				p->cached_tm_valid = (new_plans[i].tm_blob != 0u &&
+					new_plans[i].tm_valid) ? 1u : 0u;
+				if (p->cached_tm_valid)
+					memcpy(&p->cached_tm_cfg, &new_plans[i].tm_cfg,
+						sizeof(p->cached_tm_cfg));
+			}
+			if (!new_plans[i].lut3d_reused) {
+				if (p->active_lut3d_blob != 0u)
+					destroy_blob_safe(v->fd, p->active_lut3d_blob);
+				p->active_lut3d_blob = new_plans[i].lut3d_blob;
+				p->cached_lut3d_valid = (new_plans[i].lut3d_blob != 0u &&
+					new_plans[i].lut3d_valid) ? 1u : 0u;
+				p->cached_lut3d_hash = p->cached_lut3d_valid ?
+					new_plans[i].lut3d_hash : 0ULL;
+			}
+			/* R4P10 P1-08: Increment dyn_hdr_hw_3dlut_applied_count ONLY after real atomic commit succeeds */
+			if (new_plans[i].lut3d_blob != 0u && new_plans[i].lut3d_valid)
+				v->dyn_hdr_hw_3dlut_applied_count++;
 		}
-		v->hw_planes[i].active_fb_id = plane_used[i] ? new_fbs[i] : 0;
-		if (prev != 0 && prev != v->hw_planes[i].active_fb_id)
+		p->active_fb_id = plane_used[i] ? new_fbs[i] : 0;
+		if (plane_used[i])
+			plane_set_resident_fd(v, p, plane_src_fds[i]);
+		else
+			plane_clear_resident_fd(p);
+		if (prev != 0 && prev != p->active_fb_id)
 			rmfb_transient_safe(v, prev);
 	}
+	sync_solid_committed_slots(v);
 	if (v->splash_gem_handle != 0u && v->frame_commit_count >= 2u)
 		destroy_splash_fb(v);
 	if (out_present_fence != NULL)
@@ -7852,6 +12056,8 @@ int dijun_vdi_commit_layers_fences(struct dijun_vdi *v,
 		dijun_vdi_close_owned_fence(release_fd);
 	if (!v->is_external && !v->bootanim_window_closed)
 		dijun_vdi_bootanim_backlight_tick(v, 1);
+	if (!v->is_external)
+		als_roi_on_layers_commit_ok(v, layers, count);
 	return 0;
 
 fail_import:
@@ -7866,12 +12072,19 @@ fail_import:
 	v->wb0_clone_pending = 0;
 	v->wb0_out_fence_ptr = NULL;
 	for (i = 0; i < v->hw_plane_count; i++) {
-		if (new_y2r[i] != 0u)
-			destroy_blob_safe(v->fd, new_y2r[i]);
-		if (new_sc[i] != 0u)
-			destroy_blob_safe(v->fd, new_sc[i]);
-		if (new_tm[i] != 0u)
-			destroy_blob_safe(v->fd, new_tm[i]);
+		if (new_plans[i].y2r_blob != 0u && !new_plans[i].y2r_reused)
+			destroy_blob_safe(v->fd, new_plans[i].y2r_blob);
+		if (new_plans[i].scaler_blob != 0u && !new_plans[i].scaler_reused)
+			destroy_blob_safe(v->fd, new_plans[i].scaler_blob);
+		if (new_plans[i].tm_blob != 0u && !new_plans[i].tm_reused)
+			destroy_blob_safe(v->fd, new_plans[i].tm_blob);
+		if (new_plans[i].lut3d_blob != 0u && !new_plans[i].lut3d_reused)
+			destroy_blob_safe(v->fd, new_plans[i].lut3d_blob);
+		if (new_plans[i].lut3d_valid) {
+			v->dyn_hdr_hw_3dlut_commit_fail_count++;
+			if (!new_plans[i].lut3d_reused)
+				dijun_vdi_clear_plane_lut3d(v, i);
+		}
 		if (new_fbs[i] != 0)
 			rmfb_transient_safe(v, new_fbs[i]);
 	}
@@ -7891,8 +12104,16 @@ void dijun_vdi_fini(struct dijun_vdi *v)
 
 	if (v == NULL)
 		return;
-	if (!v->is_external)
+	(void)dijun_vdi_fp_anim_stop(v, 0);
+	dijun_aod_fp_anim_release(&v->fp_anim_cache);
+	frame_telemetry_unmap(v);
+	dijun_als_roi_producer_fini(&v->als_roi, dijun_sys_now_ns());
+	v->pre_on_active = 0u;
+	v->pre_on_bl_fallback_applied = 0u;
+	if (!v->is_external) {
 		sync_mi_disp_peak_hdr(v, 1);
+		sync_mi_disp_ctrl_all(v, 0u, 1);
+	}
 	if (v->fd >= 0) {
 		int err = 0;
 
@@ -7945,6 +12166,10 @@ void dijun_vdi_fini(struct dijun_vdi *v)
 			destroy_blob_safe(v->fd, v->color_matrix_blob);
 			v->color_matrix_blob = 0;
 		}
+		if (v->post_3dlut_blob != 0) {
+			destroy_blob_safe(v->fd, v->post_3dlut_blob);
+			v->post_3dlut_blob = 0;
+		}
 		if (v->hdr_output_blob != 0) {
 			destroy_blob_safe(v->fd, v->hdr_output_blob);
 			v->hdr_output_blob = 0;
@@ -7955,17 +12180,50 @@ void dijun_vdi_fini(struct dijun_vdi *v)
 		}
 		v->fd = -1;
 	}
+	for (i = 0; i < DIJUN_VDI_MAX_PLANES; i++) {
+		if (v->hw_planes[i].staged_lut3d_cfg != NULL) {
+			free(v->hw_planes[i].staged_lut3d_cfg);
+			v->hw_planes[i].staged_lut3d_cfg = NULL;
+		}
+		v->hw_planes[i].staged_lut3d_active = 0u;
+		v->hw_planes[i].staged_lut3d_hash = 0ULL;
+		v->hw_planes[i].cached_lut3d_valid = 0u;
+		v->hw_planes[i].cached_lut3d_hash = 0ULL;
+		v->hw_planes[i].active_lut3d_blob = 0u;
+	}
+	v->mi_disp_feat_unsupported_mask = 0u;
+	v->dyn_hdr_lut_provider = NULL;
+	v->dyn_hdr_lut_provider_user = NULL;
+	v->dyn_hdr_lut_source_last = DIJUN_DYN_HDR_LUT_SRC_NONE;
 	v->hdr_meta_active = 0;
 	v->peak_hdr_mode = 0;
 	v->peak_hdr_hw_enabled = 0;
 	v->spatial_dap_status_hw_enabled = 0;
 	v->color_transform_en = 0;
 	v->color_transform_dirty = 0;
+	v->post_3dlut_en = 0;
+	v->post_3dlut_dirty = 0;
+	v->post_3dlut_hash = 0ULL;
+	v->post_3dlut_hdr_bypassed = 0;
+	v->cie2015_profile_active = DIJUN_CIE2015_PROFILE_NONE;
+	v->cie2015_last_status = DIJUN_CIE2015_STATUS_UNINIT;
+	memset(&v->mi_disp_ctrl, 0, sizeof(v->mi_disp_ctrl));
+	v->last_hw_bl_dbv = 0u;
+	v->postpq_deferred_set_ms = 0;
+	v->postpq_flush_retries = 0u;
 	memset(&v->color_transform_cfg, 0, sizeof(v->color_transform_cfg));
 	v->gamut_matrix_active = 0;
 	memset(&v->gamut_matrix_cfg, 0, sizeof(v->gamut_matrix_cfg));
 	v->transform_matrix_active = 0;
 	memset(&v->transform_matrix_cfg, 0, sizeof(v->transform_matrix_cfg));
+	v->effect_matrix_active = 0;
+	memset(&v->effect_matrix_cfg, 0, sizeof(v->effect_matrix_cfg));
+	v->effect_state_seq = 0u;
+	v->effect_color_mode = 0;
+	v->effect_xcc_mode = 0;
+	v->effect_flags = 0u;
+	v->effect_hdr_bypassed = 0;
+	v->gamut_hdr_bypassed = 0;
 	v->mi_disp_hbm_enabled = 0;
 	v->mi_disp_flat_mode = 0;
 	v->mi_disp_flat_mode_known = 0;
@@ -8014,6 +12272,16 @@ void dijun_vdi_fini(struct dijun_vdi *v)
 	v->phase_b_last_ioctl_us = 0ull;
 	v->phase_b_max_ioctl_us = 0ull;
 	v->phase_b_fuse_latency_us = 0ull;
+	v->dp_diag_last_log_ms = 0ull;
+	v->dp_diag_last_mode = 0;
+	v->dp_diag_snapshot_count = 0u;
+	v->dp_mirror_afbc_scaler_skips = 0u;
+	v->prepq_y2r_blob_creates = 0u;
+	v->prepq_y2r_blob_cache_hits = 0u;
+	v->prepq_scaler_blob_creates = 0u;
+	v->prepq_scaler_blob_cache_hits = 0u;
+	v->prepq_tm_blob_creates = 0u;
+	v->prepq_tm_blob_cache_hits = 0u;
 }
 
 int dijun_vdi_client_fence_owned(struct dijun_vdi *v, int32_t fd)
@@ -8205,9 +12473,33 @@ int dijun_vdi_read_vblank_events(struct dijun_vdi *v,
 	return dijun_vdi_read_vblank_events_fd(v->fd, out, max_events);
 }
 
-uint64_t dijun_vdi_get_vblank_period_ns(const struct dijun_vdi *v)
+uint32_t dijun_vdi_sanitize_refresh_hz(const struct dijun_vdi *v, uint32_t req_hz)
 {
-	uint32_t hz = 60u;
+	static uint32_t s_zero_fps_warn_count = 0u;
+	uint32_t fallback_hz = (v != NULL && v->is_external) ? 60u : 120u;
+
+	if (req_hz >= 1u && req_hz <= 240u)
+		return req_hz;
+	if (v != NULL && v->init_state > 0) {
+		uint32_t idx = v->hw_mode < v->mode_count ? v->hw_mode : v->selected_mode;
+		if (idx < v->mode_count) {
+			uint32_t active_hz = v->modes[idx].refresh > 0u ?
+				v->modes[idx].refresh : v->modes[idx].vblank_hz;
+			if (active_hz >= 1u && active_hz <= 240u)
+				fallback_hz = active_hz;
+		}
+	}
+	if (__atomic_load_n(&s_zero_fps_warn_count, __ATOMIC_RELAXED) < 16u &&
+	    __atomic_fetch_add(&s_zero_fps_warn_count, 1u, __ATOMIC_RELAXED) < 16u) {
+		vdi_log("invalid-refresh-guard req_hz=%u fallback_hz=%u external=%d",
+			req_hz, fallback_hz, (v != NULL && v->is_external) ? 1 : 0);
+	}
+	return fallback_hz;
+}
+
+uint64_t dijun_vdi_get_active_vblank_period_ns(const struct dijun_vdi *v)
+{
+	uint32_t hz = (v != NULL && v->is_external) ? 60u : 120u;
 
 	if (v != NULL && v->init_state > 0) {
 		uint32_t idx = v->hw_mode < v->mode_count ? v->hw_mode : v->selected_mode;
@@ -8215,8 +12507,28 @@ uint64_t dijun_vdi_get_vblank_period_ns(const struct dijun_vdi *v)
 		if (idx < v->mode_count) {
 			uint32_t ref = v->modes[idx].refresh > 0u ?
 				v->modes[idx].refresh : v->modes[idx].vblank_hz;
-			if (ref > 0u)
-				hz = ref;
+			hz = dijun_vdi_sanitize_refresh_hz(v, ref);
+		}
+		if (!v->is_external && v->real_base_vblank_ns > 0u)
+			return ((uint64_t)v->real_base_vblank_ns * 120ull) / hz;
+	}
+	return 1000000000ull / hz;
+}
+
+uint64_t dijun_vdi_get_vblank_period_ns(const struct dijun_vdi *v)
+{
+	uint32_t hz = (v != NULL && v->is_external) ? 60u : 120u;
+
+	if (v != NULL && v->init_state > 0) {
+		uint32_t idx = (!v->is_external && v->deferred_modeset_pending != 0u &&
+			v->deferred_mode_id < v->mode_count) ?
+			v->deferred_mode_id :
+			(v->hw_mode < v->mode_count ? v->hw_mode : v->selected_mode);
+
+		if (idx < v->mode_count) {
+			uint32_t ref = v->modes[idx].refresh > 0u ?
+				v->modes[idx].refresh : v->modes[idx].vblank_hz;
+			hz = dijun_vdi_sanitize_refresh_hz(v, ref);
 		}
 		if (!v->is_external && v->real_base_vblank_ns > 0u)
 			return ((uint64_t)v->real_base_vblank_ns * 120ull) / hz;
@@ -8229,11 +12541,10 @@ uint64_t dijun_vdi_get_mode_period_ns(const struct dijun_vdi *v, uint32_t mode_i
 	if (v != NULL && v->init_state > 0 && mode_id < v->mode_count) {
 		uint32_t ref = v->modes[mode_id].refresh > 0u ?
 			v->modes[mode_id].refresh : v->modes[mode_id].vblank_hz;
-		if (ref > 0u) {
-			if (!v->is_external && v->real_base_vblank_ns > 0u)
-				return ((uint64_t)v->real_base_vblank_ns * 120ull) / ref;
-			return 1000000000ull / ref;
-		}
+		ref = dijun_vdi_sanitize_refresh_hz(v, ref);
+		if (!v->is_external && v->real_base_vblank_ns > 0u)
+			return ((uint64_t)v->real_base_vblank_ns * 120ull) / ref;
+		return 1000000000ull / ref;
 	}
 	return dijun_vdi_get_vblank_period_ns(v);
 }
@@ -8391,6 +12702,7 @@ int dijun_vdi_init_external(struct dijun_vdi *dp, const struct dijun_vdi *primar
 
 	memset(dp, 0, sizeof(*dp));
 	dp->fd = primary->fd;
+	dp->active_client_fd = -1;
 	dp->vblank_gate_cb = primary->vblank_gate_cb;
 	dp->vblank_gate_user = (void *)(uintptr_t)1u;
 	dp->shared_fd = 1;
@@ -8408,21 +12720,25 @@ int dijun_vdi_init_external(struct dijun_vdi *dp, const struct dijun_vdi *primar
 		dp->reserved_plane_ids[i] = primary->hw_planes[i].id;
 
 	if (attach_connector(dp, ext_conn_id) != 0) {
+		vdi_log("dp-init fail step=attach_connector connector=%u errno=%d", ext_conn_id, dp->fail_errno);
 		dp->init_state = -1;
 		dp->fd = -1;
 		return -ENODEV;
 	}
 	if (discover_plane(dp) != 0) {
+		vdi_log("dp-init fail step=discover_plane connector=%u crtc=%u errno=%d", ext_conn_id, dp->crtc_id, dp->fail_errno);
 		dp->init_state = -1;
 		dp->fd = -1;
 		return -ENODEV;
 	}
 	if (discover_properties(dp) != 0) {
+		vdi_log("dp-init fail step=discover_properties connector=%u crtc=%u errno=%d", ext_conn_id, dp->crtc_id, dp->fail_errno);
 		dp->init_state = -1;
 		dp->fd = -1;
 		return -ENODEV;
 	}
 	if (ensure_mode_blob(dp) != 0) {
+		vdi_log("dp-init fail step=ensure_mode_blob connector=%u crtc=%u errno=%d", ext_conn_id, dp->crtc_id, dp->fail_errno);
 		dp->init_state = -1;
 		dp->fd = -1;
 		return -ENODEV;
@@ -8735,22 +13051,220 @@ int dijun_vdi_compose_postpq_matrix(
 
 static int apply_composed_postpq_matrix(struct dijun_vdi *v)
 {
+	struct dijun_dpu_post_matrix_3x4_cfg eg;
 	struct dijun_dpu_post_matrix_3x4_cfg total;
 	const struct dijun_dpu_post_matrix_3x4_cfg *t_ptr;
+	const struct dijun_dpu_post_matrix_3x4_cfg *e_ptr;
 	const struct dijun_dpu_post_matrix_3x4_cfg *g_ptr;
+	const struct dijun_dpu_post_matrix_3x4_cfg *eg_ptr;
+	int hdr_active;
 
 	if (v == NULL)
 		return -EINVAL;
 	if (v->is_external)
 		return 0;
+	hdr_active = ((v->color_gamut >= 8 && v->color_gamut <= 10) ||
+		v->hdr_meta_active || v->spatial_dap_vision_active ||
+		v->hdr_vivid_active || v->peak_hdr_hw_enabled) ? 1 : 0;
 	t_ptr = v->transform_matrix_active ? &v->transform_matrix_cfg : NULL;
-	g_ptr = v->gamut_matrix_active ? &v->gamut_matrix_cfg : NULL;
-	if (t_ptr == NULL && g_ptr == NULL)
+	e_ptr = (v->effect_matrix_active && !hdr_active) ? &v->effect_matrix_cfg : NULL;
+	/* When panel-verified CIE 2015 PostPQ 17x17x17 3DLUT is active, suppress the fallback
+	 * 3x4 gamut matrix so gamut mapping is not double-applied. Also bypass SDR sRGB/BT709
+	 * shrink gamut matrices whenever HDR is active so HDR bypass never turns on SDR gamut
+	 * compression, while preserving transform (color temp) and BT2020/BT2100 wide gamut. */
+	{
+		int sdr_gamut_hdr_bypass = (v->gamut_matrix_active && !v->post_3dlut_en && hdr_active &&
+			(v->color_gamut == 1 || v->color_gamut == 2 || v->color_gamut == 4)) ? 1 : 0;
+
+		g_ptr = (v->gamut_matrix_active && !v->post_3dlut_en && !sdr_gamut_hdr_bypass) ?
+			&v->gamut_matrix_cfg : NULL;
+		v->gamut_hdr_bypassed = sdr_gamut_hdr_bypass;
+	}
+	v->effect_hdr_bypassed = (v->effect_matrix_active && hdr_active) ? 1 : 0;
+	v->post_3dlut_hdr_bypassed = (v->post_3dlut_en && hdr_active) ? 1 : 0;
+	if (t_ptr == NULL && e_ptr == NULL && g_ptr == NULL)
 		return dijun_vdi_set_postpq_matrix(v, NULL, 0);
-	(void)dijun_vdi_compose_postpq_matrix(t_ptr, g_ptr, &total);
+	if (e_ptr != NULL && g_ptr != NULL) {
+		(void)dijun_vdi_compose_postpq_matrix(e_ptr, g_ptr, &eg);
+		eg_ptr = &eg;
+	} else {
+		eg_ptr = (e_ptr != NULL) ? e_ptr : g_ptr;
+	}
+	(void)dijun_vdi_compose_postpq_matrix(t_ptr, eg_ptr, &total);
 	if (postpq_is_identity(&total))
 		return dijun_vdi_set_postpq_matrix(v, NULL, 0);
 	return dijun_vdi_set_postpq_matrix(v, &total, 1);
+}
+
+int dijun_vdi_refresh_color_postpq(struct dijun_vdi *v)
+{
+	int hdr_active;
+	int need_matrix;
+	int need_lut3d;
+
+	if (v == NULL)
+		return -EINVAL;
+	if (v->is_external || v->init_state <= 0 || v->fd < 0)
+		return 0;
+	hdr_active = ((v->color_gamut >= 8 && v->color_gamut <= 10) ||
+		v->hdr_meta_active || v->spatial_dap_vision_active ||
+		v->hdr_vivid_active || v->peak_hdr_hw_enabled) ? 1 : 0;
+	{
+		int sdr_gamut_want_bypass = (v->gamut_matrix_active && !v->post_3dlut_en && hdr_active &&
+			(v->color_gamut == 1 || v->color_gamut == 2 || v->color_gamut == 4)) ? 1 : 0;
+
+		need_matrix = ((v->effect_matrix_active && v->effect_hdr_bypassed != hdr_active) ||
+			(v->gamut_hdr_bypassed != sdr_gamut_want_bypass)) ? 1 : 0;
+	}
+	need_lut3d = (v->post_3dlut_en && v->post_3dlut_hdr_bypassed != hdr_active) ? 1 : 0;
+	if (!need_matrix && !need_lut3d)
+		return 0;
+	if (need_lut3d) {
+		v->post_3dlut_hdr_bypassed = hdr_active;
+		v->post_3dlut_dirty = 1;
+	}
+	return apply_composed_postpq_matrix(v);
+}
+
+static const char *color_state_path_for(const struct dijun_vdi *v)
+{
+	const char *env;
+
+	if (v != NULL && v->color_state_path_override[0] == '/')
+		return v->color_state_path_override;
+	env = getenv(DIJUN_COLOR_STATE_ENV_KEY);
+	if (env != NULL && env[0] == '/' && strstr(env, "..") == NULL)
+		return env;
+	return DIJUN_COLOR_STATE_PATH;
+}
+
+void dijun_vdi_set_color_state_path(struct dijun_vdi *v, const char *path)
+{
+	if (v == NULL)
+		return;
+	if (path != NULL && path[0] == '/' && strstr(path, "..") == NULL) {
+		(void)snprintf(v->color_state_path_override,
+			sizeof(v->color_state_path_override), "%s", path);
+	} else {
+		v->color_state_path_override[0] = '\0';
+	}
+}
+
+int dijun_vdi_set_color_effect_matrix(struct dijun_vdi *v,
+	const struct dijun_dpu_post_matrix_3x4_cfg *cfg, int enable,
+	uint32_t seq, int32_t color_mode, int32_t xcc_mode, uint32_t flags)
+{
+	struct dijun_dpu_post_matrix_3x4_cfg prev_emat;
+	int prev_active;
+	uint32_t prev_seq;
+	int32_t prev_cmode;
+	int32_t prev_xmode;
+	uint32_t prev_flags;
+	int rc = 0;
+
+	if (v == NULL)
+		return -EINVAL;
+	if (enable && (cfg == NULL || !dijun_color_matrix_is_safe(cfg->matrix, cfg->offset_tbl)))
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+
+	prev_emat = v->effect_matrix_cfg;
+	prev_active = v->effect_matrix_active;
+	prev_seq = v->effect_state_seq;
+	prev_cmode = v->effect_color_mode;
+	prev_xmode = v->effect_xcc_mode;
+	prev_flags = v->effect_flags;
+
+	if (!enable || postpq_is_identity(cfg)) {
+		v->effect_matrix_active = 0;
+		postpq_set_identity(&v->effect_matrix_cfg);
+	} else {
+		v->effect_matrix_cfg = *cfg;
+		v->effect_matrix_active = 1;
+	}
+	v->effect_state_seq = seq;
+	v->effect_color_mode = color_mode;
+	v->effect_xcc_mode = xcc_mode;
+	v->effect_flags = flags;
+
+	if (v->init_state > 0 && v->fd >= 0) {
+		rc = apply_composed_postpq_matrix(v);
+		if (rc != 0) {
+			v->effect_matrix_cfg = prev_emat;
+			v->effect_matrix_active = prev_active;
+			v->effect_state_seq = prev_seq;
+			v->effect_color_mode = prev_cmode;
+			v->effect_xcc_mode = prev_xmode;
+			v->effect_flags = prev_flags;
+			return rc;
+		}
+	}
+	vdi_hilog_mirror(DIJUN_HILOG_SLOT_COLOR, 4, 100u,
+		"color-effect seq=%u active=%d bypass=%d cmode=%d xmode=%d flags=0x%x diag=[%d,%d,%d]",
+		(unsigned)v->effect_state_seq, v->effect_matrix_active,
+		v->effect_hdr_bypassed, (int)v->effect_color_mode,
+		(int)v->effect_xcc_mode, (unsigned)v->effect_flags,
+		(int)v->effect_matrix_cfg.matrix[0],
+		(int)v->effect_matrix_cfg.matrix[4],
+		(int)v->effect_matrix_cfg.matrix[8]);
+	return 0;
+}
+
+int dijun_vdi_reload_color_effect_state(struct dijun_vdi *v)
+{
+	struct dijun_color_effect_state st_bin;
+	struct dijun_dpu_post_matrix_3x4_cfg cfg;
+	struct stat fst;
+	const char *path;
+	size_t got = 0u;
+	int fd;
+	int i;
+
+	if (v == NULL)
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	path = color_state_path_for(v);
+	if (path == NULL || path[0] != '/')
+		return -EINVAL;
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return (errno == ENOENT) ? 0 : -errno;
+	if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+	    fst.st_size != (off_t)sizeof(st_bin)) {
+		(void)close(fd);
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_COLOR, 5, 200u,
+			"color-effect-reload bad-stat path=%s", path);
+		return -EBADMSG;
+	}
+	memset(&st_bin, 0, sizeof(st_bin));
+	while (got < sizeof(st_bin)) {
+		ssize_t n = read(fd, (uint8_t *)&st_bin + got, sizeof(st_bin) - got);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			(void)close(fd);
+			return -EIO;
+		}
+		if (n == 0)
+			break;
+		got += (size_t)n;
+	}
+	(void)close(fd);
+	if (got != sizeof(st_bin) || !dijun_color_state_is_valid(&st_bin)) {
+		vdi_hilog_mirror(DIJUN_HILOG_SLOT_COLOR, 5, 200u,
+			"color-effect-reload invalid-or-unsafe");
+		return -EBADMSG;
+	}
+	memset(&cfg, 0, sizeof(cfg));
+	for (i = 0; i < 9; i++)
+		cfg.matrix[i] = st_bin.matrix[i];
+	for (i = 0; i < 3; i++)
+		cfg.offset_tbl[i] = st_bin.offset[i];
+	return dijun_vdi_set_color_effect_matrix(v, &cfg,
+		(st_bin.flags & DIJUN_COLOR_FLAG_ACTIVE) != 0u ? 1 : 0,
+		st_bin.seq, st_bin.color_mode, st_bin.xcc_mode, st_bin.flags);
 }
 
 static void sync_mi_disp_flat_mode(struct dijun_vdi *v, int want_flat)
@@ -8770,6 +13284,9 @@ static void sync_mi_disp_flat_mode(struct dijun_vdi *v, int want_flat)
 		v->mi_disp_flat_mode_known = 1;
 	}
 }
+
+static int apply_cie2015_for_gamut_ex(struct dijun_vdi *v, int32_t gamut,
+	int prefer_d75, int commit_now);
 
 int dijun_vdi_set_color_gamut(struct dijun_vdi *v, int32_t gamut)
 {
@@ -8825,6 +13342,11 @@ int dijun_vdi_set_color_gamut(struct dijun_vdi *v, int32_t gamut)
 	v->gamut_matrix_cfg = gmat;
 	v->gamut_matrix_active = postpq_is_identity(&gmat) ? 0 : 1;
 
+	/* R8-r10 Stage 1D: Attempt panel-verified persist CIE 2015 17x17x17 3DLUT first.
+	 * Stage PostPQ 3DLUT blob without an intermediate commit (commit_now=0) so
+	 * apply_composed_postpq_matrix pushes MUL_MATRIX + POSTPQ_3DLUT in ONE atomic commit. */
+	(void)apply_cie2015_for_gamut_ex(v, gamut, v->cie2015_prefer_d75, 0);
+
 	/* F-06: 经由 apply_composed_postpq_matrix 持久使能 M_total = M_transform * M_gamut；
 	 * 若 CREATEPROPBLOB 失败则完整回滚缓存，保持与硬件活跃 blob 一致。 */
 	rc = apply_composed_postpq_matrix(v);
@@ -8832,13 +13354,37 @@ int dijun_vdi_set_color_gamut(struct dijun_vdi *v, int32_t gamut)
 		v->color_gamut = prev_gamut;
 		v->gamut_matrix_cfg = prev_gmat;
 		v->gamut_matrix_active = prev_active;
+		(void)apply_cie2015_for_gamut_ex(v, prev_gamut, v->cie2015_prefer_d75, 1);
 		return rc;
 	}
 	/* NATIVE(0) 关闭 flat_mode ("6 0")，标准校准色域开启 flat_mode ("6 1") */
 	sync_mi_disp_flat_mode(v, gamut != 0 ? 1 : 0);
-	vdi_log("set-color-gamut gamut=%d active=%d transform=%d ok",
-		gamut, v->gamut_matrix_active, v->transform_matrix_active);
+	vdi_log("set-color-gamut gamut=%d active=%d transform=%d post_3dlut=%d status=%d ok",
+		gamut, v->gamut_matrix_active, v->transform_matrix_active,
+		v->post_3dlut_en, v->cie2015_last_status);
 	return 0;
+}
+
+#define DIJUN_DEFERRED_POSTPQ_FLUSH_MS 55u
+
+static int commit_postpq_standalone(struct dijun_vdi *v, int is_off)
+{
+	struct dijun_vdi_atomic_req req;
+	const char *tag = is_off ? "postpq-off" : "postpq-matrix";
+	int rc;
+
+	if (v->fb_width == 0u || v->fb_height == 0u)
+		return -EAGAIN;
+	memset(&req, 0, sizeof(req));
+	rc = add_xring_crtc_props(v, &req, v->fb_width, v->fb_height, 1u);
+	if (rc != 0)
+		return rc;
+	if (req.prop_count <= 0)
+		return -EAGAIN;
+	rc = request_commit(v, &req, DRM_MODE_ATOMIC_NONBLOCK, tag);
+	if (rc == -EINVAL)
+		rc = request_commit(v, &req, 0, tag);
+	return rc;
 }
 
 int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,
@@ -8867,29 +13413,40 @@ int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,
 		}
 		v->color_transform_en = 0;
 		v->color_transform_dirty = 0;
+		v->postpq_deferred_set_ms = 0;
+		v->postpq_flush_retries = 0u;
 		return 0;
 	}
 
 	if (!enable || cfg == NULL) {
-		int need_commit = (v->color_transform_en != 0 || v->color_transform_dirty != 0 ||
+		int matrix_need = (v->color_transform_en != 0 || v->color_transform_dirty != 0 ||
 			v->matrix_blob != 0u || v->color_matrix_blob != 0u);
+		int need_commit = (matrix_need || v->post_3dlut_dirty != 0);
 		int committed_off = 0;
 
 		old_mul = v->matrix_blob;
 		old_cm = v->color_matrix_blob;
 		v->color_transform_en = 0;
-		v->color_transform_dirty = need_commit ? 1 : 0;
+		v->color_transform_dirty = matrix_need ? 1 : 0;
+		v->postpq_flush_retries = 0u;
 		memset(&v->color_transform_cfg, 0, sizeof(v->color_transform_cfg));
 		if (need_commit && v->powered_on &&
-		    (v->crtc_mul_matrix_en_prop != 0u || v->crtc_color_matrix_en_prop != 0u)) {
-			struct dijun_vdi_atomic_req req;
-			int rc = 0;
+		    (v->crtc_mul_matrix_en_prop != 0u || v->crtc_color_matrix_en_prop != 0u ||
+		     v->crtc_post_3dlut_en_prop != 0u)) {
+			int now_ms = dijun_sys_now_ms();
+			int is_off = (v->post_3dlut_en == 0) ? 1 : 0;
 
-			memset(&req, 0, sizeof(req));
-			rc = add_xring_crtc_props(v, &req, v->fb_width, v->fb_height, 1u);
-			if (rc == 0 && req.prop_count > 0 &&
-			    request_commit(v, &req, 0, "postpq-off") == 0)
+			if (is_active_frame_stream(v, now_ms)) {
+				v->postpq_deferred_set_ms = now_ms;
+				v->postpq_deferred_count++;
+			} else if (commit_postpq_standalone(v, is_off) == 0) {
 				committed_off = 1;
+			} else {
+				v->postpq_deferred_set_ms = now_ms;
+				v->postpq_deferred_count++;
+			}
+		} else {
+			v->postpq_deferred_set_ms = 0;
 		}
 		/* F-06: 先置 0 再销毁旧 blob，杜绝泄漏与重复 postpq-off double-destroy */
 		v->matrix_blob = 0u;
@@ -8898,8 +13455,13 @@ int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,
 			destroy_blob_safe(v->fd, old_mul);
 		if (old_cm != 0u)
 			destroy_blob_safe(v->fd, old_cm);
-		if (committed_off)
+		if (committed_off) {
 			v->color_transform_dirty = 0;
+			if (v->post_3dlut_en == 0 || v->power_mode == DPU_POWER_MODE_ON)
+				v->post_3dlut_dirty = 0;
+			v->postpq_deferred_set_ms = 0;
+			v->postpq_flush_retries = 0u;
+		}
 		return 0;
 	}
 
@@ -8910,7 +13472,8 @@ int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,
 		 * 要求 0x7c8 (1992B) blob 且 dpu_hw_color_matrix_set/enable (0x11f410/0x11f404)
 		 * 为 bti c; ret 空桩；MUL_MATRIX 缺失时绝不下发不兼容的 48B COLOR_MATRIX blob。 */
 		if (v->color_transform_en != 0 || v->matrix_blob != 0u ||
-		    v->color_matrix_blob != 0u || v->color_transform_dirty != 0)
+		    v->color_matrix_blob != 0u || v->color_transform_dirty != 0 ||
+		    v->post_3dlut_dirty != 0)
 			(void)dijun_vdi_set_postpq_matrix(v, NULL, 0);
 		v->color_transform_cfg = clamped;
 		v->color_transform_en = 0;
@@ -8932,21 +13495,84 @@ int dijun_vdi_set_postpq_matrix(struct dijun_vdi *v,
 	v->color_matrix_blob = 0u;
 	v->color_transform_en = 1;
 	v->color_transform_dirty = 1;
+	v->postpq_flush_retries = 0u;
 
 	if (v->powered_on) {
-		struct dijun_vdi_atomic_req req;
-		int rc;
+		int now_ms = dijun_sys_now_ms();
 
-		memset(&req, 0, sizeof(req));
-		rc = add_xring_crtc_props(v, &req, v->fb_width, v->fb_height, 1u);
-		if (rc == 0 && req.prop_count > 0)
-			(void)request_commit(v, &req, 0, "postpq-matrix");
+		if (is_active_frame_stream(v, now_ms)) {
+			v->postpq_deferred_set_ms = now_ms;
+			v->postpq_deferred_count++;
+		} else {
+			int crc = commit_postpq_standalone(v, 0);
+
+			if (crc == 0 && v->power_mode == DPU_POWER_MODE_ON) {
+				v->color_transform_dirty = 0;
+				v->post_3dlut_dirty = 0;
+				v->postpq_deferred_set_ms = 0;
+			} else if (crc == 0) {
+				if (v->post_3dlut_en == 0)
+					v->post_3dlut_dirty = 0;
+				v->postpq_deferred_set_ms = 0;
+			} else {
+				v->postpq_deferred_set_ms = now_ms;
+				v->postpq_deferred_count++;
+			}
+		}
+	} else {
+		v->postpq_deferred_set_ms = 0;
 	}
 	if (old_mul != 0u && old_mul != new_mul)
 		destroy_blob_safe(v->fd, old_mul);
 	if (old_cm != 0u)
 		destroy_blob_safe(v->fd, old_cm);
 	return 0;
+}
+
+int dijun_vdi_flush_deferred_postpq(struct dijun_vdi *v, int force_now)
+{
+	int now_ms;
+	int is_off;
+	int crc;
+
+	if (v == NULL || v->is_external || !v->powered_on ||
+	    v->init_state <= 0 || v->fd < 0 ||
+	    (!v->color_transform_dirty && !v->post_3dlut_dirty))
+		return 0;
+	if (v->power_mode != DPU_POWER_MODE_ON || v->aod_active || v->fp_anim_active)
+		return 0;
+	now_ms = dijun_sys_now_ms();
+	if (!force_now) {
+		if (is_active_frame_stream(v, now_ms))
+			return 0;
+		if (v->postpq_deferred_set_ms > 0 && now_ms > 0 &&
+		    now_ms >= v->postpq_deferred_set_ms &&
+		    ((uint32_t)now_ms - (uint32_t)v->postpq_deferred_set_ms) < DIJUN_DEFERRED_POSTPQ_FLUSH_MS)
+			return 0;
+	}
+	if (v->crtc_mul_matrix_en_prop == 0u && v->crtc_color_matrix_en_prop == 0u &&
+	    v->crtc_post_3dlut_en_prop == 0u) {
+		v->color_transform_dirty = 0;
+		v->post_3dlut_dirty = 0;
+		v->postpq_deferred_set_ms = 0;
+		v->postpq_flush_retries = 0u;
+		return 0;
+	}
+	is_off = (v->color_transform_en == 0 && v->post_3dlut_en == 0) ? 1 : 0;
+	crc = commit_postpq_standalone(v, is_off);
+	if (crc == 0) {
+		v->color_transform_dirty = 0;
+		v->post_3dlut_dirty = 0;
+		v->postpq_deferred_set_ms = 0;
+		v->postpq_flush_retries = 0u;
+		v->postpq_flush_count++;
+		return 0;
+	}
+	if (now_ms > 0)
+		v->postpq_deferred_set_ms = now_ms;
+	if (v->postpq_flush_retries < 255u)
+		v->postpq_flush_retries++;
+	return crc;
 }
 
 int dijun_vdi_set_color_transform(struct dijun_vdi *v, const float *matrix, uint32_t count)
@@ -9030,18 +13656,751 @@ int dijun_vdi_set_color_transform(struct dijun_vdi *v, const float *matrix, uint
 }
 
 /*
- * #09 F-05 硬实证: OS4.0.5.0 xring-drm.ko::mi_dsi_panel_set_disp_param (0x10a9d0) 中
- * feature 27 (peak_hdr_mode) 与 34 (spatial_dap_status) 均落入 0x10ad08 打印
- * "[E]invalid feature argument" 后静默返回 0 (而非 -EINVAL)。
- * 必须无条件停发，禁止任何“探测返 0 则启用”分支。
+ * R4P10-W2: Restore /dev/mi_display/disp_feature DISP_FEATURE_PEAK_HDR_MODE (27) and
+ * DISP_FEATURE_SPATIAL_DAP_STATUS (34) strictly gated on powered_on && DPU_POWER_MODE_ON && BRI > 0.
+ * Zero emission on BRI == 0 / DOZE / power_off; clean 0 reset on exit/clear/fini;
+ * -EINVAL / -EOPNOTSUPP / -ENOTTY latches unsupported bit once without log spam.
  */
+static int emit_mi_disp_feature_one(struct dijun_vdi *v, uint32_t feat_id,
+	int32_t val, uint32_t latch_bit)
+{
+	struct dijun_mi_disp_feature_req req;
+	int mfd;
+	int err = 0;
+	int rc;
+
+	if ((v->mi_disp_feat_unsupported_mask & latch_bit) != 0u)
+		return -EOPNOTSUPP;
+	mfd = dijun_sys_open(DIJUN_MI_DISP_DEV_PATH, O_RDWR | O_CLOEXEC);
+	if (mfd < 0)
+		return -ENOENT;
+	memset(&req, 0, sizeof(req));
+	req.base.flag = DIJUN_MI_DISP_FLAG_BLOCK;
+	req.base.disp_id = DIJUN_MI_DISP_PRIMARY;
+	req.feature_id = feat_id;
+	req.feature_val = val;
+	rc = io(mfd, DIJUN_MI_DISP_IOCTL_SET_FEATURE, &req, &err);
+	(void)dijun_sys_close(mfd);
+	if (rc != 0) {
+		if (err == EINVAL || err == EOPNOTSUPP || err == ENOTTY) {
+			v->mi_disp_feat_unsupported_mask |= latch_bit;
+			vdi_log("mi-disp-feat-latch feat=%u errno=%d", feat_id, err);
+		}
+		return -(err ? err : EIO);
+	}
+	return 0;
+}
+
 static void sync_mi_disp_peak_hdr(struct dijun_vdi *v, int force_off)
 {
-	(void)force_off;
+	int bri_nonzero = 0;
+	int want_peak = 0;
+	int want_spatial_dap = 0;
+	int prev_peak_hw;
+
+	if (v == NULL || v->is_external)
+		return;
+	prev_peak_hw = v->peak_hdr_hw_enabled;
+	/* R4P10 P1-09: Restore baseline default-disabled state for unverified mi_disp
+	 * commands 27 (PEAK_HDR_MODE) & 34 (SPATIAL_DAP_STATUS). Never emit any ioctl unless
+	 * explicitly opted-in (or tearing down previously enabled state). */
+	if (!v->mi_disp_unverified_hdr_feat_enabled) {
+		if (v->peak_hdr_hw_enabled == 0 && v->spatial_dap_status_hw_enabled == 0)
+			return;
+		force_off = 1;
+	}
+	/* R4P10 P1-09: Fail-closed whenever backlight is unknown or zero. */
+	if (!force_off && v->powered_on && v->power_mode == DPU_POWER_MODE_ON &&
+	    v->cur_backlight_known && v->cur_backlight_level > 0u) {
+		uint32_t hw_bl = 0u;
+		if (read_hw_backlight_raw(&hw_bl) == 0 && hw_bl > 0u)
+			bri_nonzero = 1;
+	}
+	want_peak = (bri_nonzero && v->peak_hdr_mode != 0u) ? 1 : 0;
+	want_spatial_dap = (bri_nonzero && v->spatial_dap_vision_active != 0) ? 1 : 0;
+
+	if (want_peak != v->peak_hdr_hw_enabled) {
+		if (emit_mi_disp_feature_one(v, DIJUN_DISP_FEATURE_PEAK_HDR_MODE,
+				want_peak, 1u << 0) == 0)
+			v->peak_hdr_hw_enabled = want_peak;
+		else if (want_peak == 0)
+			v->peak_hdr_hw_enabled = 0;
+	}
+	if (want_spatial_dap != v->spatial_dap_status_hw_enabled) {
+		if (emit_mi_disp_feature_one(v, DIJUN_DISP_FEATURE_SPATIAL_DAP_STATUS,
+				want_spatial_dap, 1u << 1) == 0)
+			v->spatial_dap_status_hw_enabled = want_spatial_dap;
+		else if (want_spatial_dap == 0)
+			v->spatial_dap_status_hw_enabled = 0;
+	}
+	if (v->peak_hdr_hw_enabled != prev_peak_hw)
+		(void)dijun_vdi_refresh_color_postpq(v);
+}
+
+void dijun_vdi_set_mi_disp_hdr_feat_optin(struct dijun_vdi *v, int enable)
+{
 	if (v == NULL)
 		return;
-	v->peak_hdr_hw_enabled = 0;
-	v->spatial_dap_status_hw_enabled = 0;
+	v->mi_disp_unverified_hdr_feat_enabled = enable ? 1u : 0u;
+	if (!v->is_external && !v->mi_disp_unverified_hdr_feat_enabled)
+		sync_mi_disp_peak_hdr(v, 1);
+}
+
+/* ---------- R8-r10 Stage 1D: CIE 2015 PostPQ 3DLUT, mi_disp GIR/DC/DBI, ALS ROI ---------- */
+
+void dijun_vdi_set_cie2015_paths(struct dijun_vdi *v, const char *persist_dir,
+	const char *wp_info_path)
+{
+	if (v == NULL)
+		return;
+	if (persist_dir != NULL && persist_dir[0] == '/' && strstr(persist_dir, "..") == NULL) {
+		(void)snprintf(v->cie2015_persist_dir_override,
+			sizeof(v->cie2015_persist_dir_override), "%s", persist_dir);
+	} else {
+		v->cie2015_persist_dir_override[0] = '\0';
+	}
+	if (wp_info_path != NULL && wp_info_path[0] == '/' && strstr(wp_info_path, "..") == NULL) {
+		(void)snprintf(v->cie2015_wp_info_path_override,
+			sizeof(v->cie2015_wp_info_path_override), "%s", wp_info_path);
+	} else {
+		v->cie2015_wp_info_path_override[0] = '\0';
+	}
+}
+
+static int set_postpq_3dlut_ex(struct dijun_vdi *v,
+	const struct dijun_dpu_lut_3d_cfg *cfg, int enable, int commit_now)
+{
+	struct drm_mode_create_blob blob;
+	uint64_t new_hash;
+	uint32_t old_blob;
+	uint32_t new_blob = 0u;
+	int err = 0;
+
+	if (v == NULL)
+		return -EINVAL;
+	if (v->init_state <= 0 || v->fd < 0)
+		return -ENODEV;
+	if (v->is_external) {
+		if (v->post_3dlut_blob != 0u) {
+			destroy_blob_safe(v->fd, v->post_3dlut_blob);
+			v->post_3dlut_blob = 0u;
+		}
+		v->post_3dlut_en = 0;
+		v->post_3dlut_dirty = 0;
+		v->post_3dlut_hash = 0ULL;
+		return 0;
+	}
+
+	if (!enable || cfg == NULL) {
+		int need_commit = (v->post_3dlut_en != 0 || v->post_3dlut_dirty != 0 ||
+			v->post_3dlut_blob != 0u);
+		int committed_off = 0;
+
+		if (!need_commit)
+			return 0;
+		old_blob = v->post_3dlut_blob;
+		v->post_3dlut_en = 0;
+		v->post_3dlut_hash = 0ULL;
+		v->post_3dlut_hdr_bypassed = 0;
+		v->post_3dlut_dirty = 1;
+		if (commit_now && v->powered_on && v->crtc_post_3dlut_en_prop != 0u) {
+			int now_ms = dijun_sys_now_ms();
+
+			if (is_active_frame_stream(v, now_ms)) {
+				v->postpq_deferred_set_ms = now_ms;
+				v->postpq_deferred_count++;
+			} else if (commit_postpq_standalone(v, 1) == 0) {
+				committed_off = 1;
+			} else {
+				v->postpq_deferred_set_ms = now_ms;
+				v->postpq_deferred_count++;
+			}
+		}
+		v->post_3dlut_blob = 0u;
+		if (old_blob != 0u)
+			destroy_blob_safe(v->fd, old_blob);
+		if (committed_off)
+			v->post_3dlut_dirty = 0;
+		return 0;
+	}
+
+	if (v->crtc_post_3dlut_prop == 0u || v->crtc_post_3dlut_en_prop == 0u) {
+		v->cie2015_last_status = DIJUN_CIE2015_STATUS_NO_DRM_PROP;
+		if (v->post_3dlut_en || v->post_3dlut_blob != 0u)
+			(void)set_postpq_3dlut_ex(v, NULL, 0, commit_now);
+		return -ENOTSUP;
+	}
+
+	new_hash = dijun_dyn_hdr_hash_lut3d(cfg);
+	if (v->post_3dlut_en && v->post_3dlut_blob != 0u && v->post_3dlut_hash == new_hash) {
+		v->post_3dlut_blob_cache_hits++;
+		return 0;
+	}
+
+	memset(&blob, 0, sizeof(blob));
+	blob.data = (uint64_t)(uintptr_t)cfg;
+	blob.length = sizeof(*cfg);
+	if (io(v->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) != 0)
+		return -(err != 0 ? err : EIO);
+	new_blob = blob.blob_id;
+	v->post_3dlut_blob_creates++;
+
+	old_blob = v->post_3dlut_blob;
+	v->post_3dlut_blob = new_blob;
+	v->post_3dlut_hash = new_hash;
+	v->post_3dlut_en = 1;
+	v->post_3dlut_dirty = 1;
+
+	if (commit_now && v->powered_on) {
+		int now_ms = dijun_sys_now_ms();
+
+		if (is_active_frame_stream(v, now_ms)) {
+			v->postpq_deferred_set_ms = now_ms;
+			v->postpq_deferred_count++;
+		} else if (commit_postpq_standalone(v, 0) == 0 &&
+			   v->power_mode == DPU_POWER_MODE_ON) {
+			v->post_3dlut_dirty = 0;
+		} else {
+			v->postpq_deferred_set_ms = now_ms;
+			v->postpq_deferred_count++;
+		}
+	}
+	if (old_blob != 0u && old_blob != new_blob)
+		destroy_blob_safe(v->fd, old_blob);
+	return 0;
+}
+
+int dijun_vdi_set_postpq_3dlut(struct dijun_vdi *v,
+	const struct dijun_dpu_lut_3d_cfg *cfg, int enable)
+{
+	return set_postpq_3dlut_ex(v, cfg, enable, 1);
+}
+
+static int apply_cie2015_for_gamut_ex(struct dijun_vdi *v, int32_t gamut,
+	int prefer_d75, int commit_now)
+{
+	struct dijun_dpu_lut_3d_cfg *hw_cfg;
+	uint64_t lut_hash = 0ULL;
+	int profile = DIJUN_CIE2015_PROFILE_NONE;
+	int status = DIJUN_CIE2015_STATUS_UNINIT;
+	int hdr_active;
+	int rc;
+
+	if (v == NULL)
+		return -EINVAL;
+	if (v->init_state <= 0 || v->fd < 0)
+		return -ENODEV;
+	if (v->is_external)
+		return 0;
+
+	v->cie2015_prefer_d75 = prefer_d75 ? 1 : 0;
+	hdr_active = ((gamut >= 8 && gamut <= 10) ||
+		v->hdr_meta_active || v->spatial_dap_vision_active ||
+		v->hdr_vivid_active || v->peak_hdr_hw_enabled) ? 1 : 0;
+	if (hdr_active) {
+		v->cie2015_profile_active = DIJUN_CIE2015_PROFILE_NONE;
+		v->cie2015_last_status = DIJUN_CIE2015_STATUS_BYPASSED_HDR;
+		(void)set_postpq_3dlut_ex(v, NULL, 0, commit_now);
+		return 0;
+	}
+	if (v->crtc_post_3dlut_prop == 0u || v->crtc_post_3dlut_en_prop == 0u) {
+		v->cie2015_profile_active = DIJUN_CIE2015_PROFILE_NONE;
+		v->cie2015_last_status = DIJUN_CIE2015_STATUS_NO_DRM_PROP;
+		(void)set_postpq_3dlut_ex(v, NULL, 0, commit_now);
+		return -ENOTSUP;
+	}
+	if (dijun_cie2015_profile_for_gamut(gamut, v->cie2015_prefer_d75) ==
+	    DIJUN_CIE2015_PROFILE_NONE) {
+		v->cie2015_profile_active = DIJUN_CIE2015_PROFILE_NONE;
+		v->cie2015_last_status = DIJUN_CIE2015_STATUS_BYPASSED_GAMUT;
+		(void)set_postpq_3dlut_ex(v, NULL, 0, commit_now);
+		return 0;
+	}
+
+	hw_cfg = (struct dijun_dpu_lut_3d_cfg *)malloc(sizeof(*hw_cfg));
+	if (hw_cfg == NULL)
+		return -ENOMEM;
+
+	rc = dijun_cie2015_load_for_gamut(
+		v->cie2015_persist_dir_override[0] ? v->cie2015_persist_dir_override : NULL,
+		v->cie2015_wp_info_path_override[0] ? v->cie2015_wp_info_path_override : NULL,
+		gamut, v->cie2015_prefer_d75, hw_cfg, &lut_hash, &profile, &status);
+	if (rc != 0) {
+		free(hw_cfg);
+		v->cie2015_profile_active = DIJUN_CIE2015_PROFILE_NONE;
+		v->cie2015_last_status = status;
+		v->cie2015_fallback_count++;
+		(void)set_postpq_3dlut_ex(v, NULL, 0, commit_now);
+		return rc;
+	}
+
+	rc = set_postpq_3dlut_ex(v, hw_cfg, 1, commit_now);
+	free(hw_cfg);
+	if (rc != 0) {
+		v->cie2015_profile_active = DIJUN_CIE2015_PROFILE_NONE;
+		v->cie2015_last_status = DIJUN_CIE2015_STATUS_NO_DRM_PROP;
+		v->cie2015_fallback_count++;
+		return rc;
+	}
+	v->cie2015_profile_active = profile;
+	v->cie2015_last_status = DIJUN_CIE2015_STATUS_ACTIVE;
+	vdi_log("cie2015-postpq-3dlut active gamut=%d profile=%d blob=%u hash=%016llx",
+		gamut, profile, v->post_3dlut_blob, (unsigned long long)lut_hash);
+	return 0;
+}
+
+int dijun_vdi_apply_cie2015_for_gamut(struct dijun_vdi *v, int32_t gamut, int prefer_d75)
+{
+	return apply_cie2015_for_gamut_ex(v, gamut, prefer_d75, 1);
+}
+
+static int emit_mi_disp_ctrl_feat(struct dijun_vdi *v, uint32_t feat_id,
+	uint32_t val, uint32_t latch_bit)
+{
+	int rc;
+
+	if (v == NULL || v->is_external)
+		return 0;
+	if ((v->mi_disp_feat_unsupported_mask & latch_bit) != 0u)
+		return -EOPNOTSUPP;
+	if (dijun_mi_disp_ctrl_validate_param(feat_id, val) != 0)
+		return -EINVAL;
+	rc = write_mi_disp_param_u32(v, feat_id, val);
+	if (rc == 0)
+		return 0;
+	if (rc == -ENOENT || rc == -EACCES)
+		return emit_mi_disp_feature_one(v, feat_id, (int32_t)val, latch_bit);
+	if (rc == -EINVAL || rc == -EOPNOTSUPP || rc == -ENOTTY) {
+		v->mi_disp_feat_unsupported_mask |= latch_bit;
+		vdi_log("mi-disp-ctrl-latch feat=%u rc=%d", feat_id, rc);
+	}
+	return rc;
+}
+
+static void sync_mi_disp_ctrl_all(struct dijun_vdi *v, uint32_t hw_bl, int force_off)
+{
+	struct dijun_mi_disp_ctrl_state *st;
+	int panel_on_active;
+	int bri_nonzero;
+	uint32_t want_dc;
+	uint32_t want_gir;
+	uint32_t want_dbi;
+	int rc;
+
+	if (v == NULL || v->is_external)
+		return;
+	st = &v->mi_disp_ctrl;
+	panel_on_active = (!force_off && v->powered_on &&
+		v->power_mode == DPU_POWER_MODE_ON) ? 1 : 0;
+	if (hw_bl == 0u && panel_on_active && v->cur_backlight_known && v->cur_backlight_level > 0u)
+		hw_bl = v->last_hw_bl_dbv;
+	bri_nonzero = (panel_on_active && hw_bl > 0u) ? 1 : 0;
+
+	/* 1. DISP_FEATURE_DC (8): gated on panel ON && BRI > 0 */
+	want_dc = (bri_nonzero && st->dc_desired != 0u) ? 1u : 0u;
+	if (want_dc != st->dc_hw_active || (want_dc != 0u && !st->dc_known)) {
+		rc = emit_mi_disp_ctrl_feat(v, DIJUN_DISP_FEATURE_DC,
+			want_dc, DIJUN_MI_DISP_LATCH_DC);
+		if (rc == 0) {
+			st->dc_hw_active = (uint8_t)want_dc;
+			st->dc_known = 1u;
+			st->dc_writes++;
+		} else if (want_dc == 0u) {
+			st->dc_hw_active = 0u;
+		}
+	}
+
+	/* 2. DISP_FEATURE_DC_BACKLIGHT (18): strictly gated on dc_hw_active && ON && BRI > 0 */
+	if (bri_nonzero && st->dc_hw_active != 0u) {
+		uint32_t target_dc_bl = st->dc_bl_desired > 0u ? st->dc_bl_desired : hw_bl;
+
+		if (target_dc_bl > DIJUN_BL_AUTO_MAX)
+			target_dc_bl = DIJUN_BL_AUTO_MAX;
+		if (!st->dc_bl_known || st->dc_bl_hw_last != target_dc_bl) {
+			rc = emit_mi_disp_ctrl_feat(v, DIJUN_DISP_FEATURE_DC_BACKLIGHT,
+				target_dc_bl, DIJUN_MI_DISP_LATCH_DC_BACKLIGHT);
+			if (rc == 0) {
+				st->dc_bl_hw_last = target_dc_bl;
+				st->dc_bl_known = 1u;
+				st->dc_bl_writes++;
+			}
+		}
+	} else if (st->dc_bl_known && st->dc_bl_hw_last != 0u) {
+		rc = emit_mi_disp_ctrl_feat(v, DIJUN_DISP_FEATURE_DC_BACKLIGHT,
+			0u, DIJUN_MI_DISP_LATCH_DC_BACKLIGHT);
+		if (rc == 0)
+			st->dc_bl_writes++;
+		st->dc_bl_hw_last = 0u;
+		st->dc_bl_known = 0u;
+	}
+
+	/* 3. DISP_FEATURE_GIR (19): gated on panel ON && BRI > 0 (explicit or low-BL auto) */
+	want_gir = dijun_mi_disp_ctrl_compute_gir(st->gir_policy, panel_on_active,
+		hw_bl, st->gir_hw_active);
+	if (want_gir != st->gir_hw_active || (want_gir != 0u && !st->gir_known)) {
+		rc = emit_mi_disp_ctrl_feat(v, DIJUN_DISP_FEATURE_GIR,
+			want_gir, DIJUN_MI_DISP_LATCH_GIR);
+		if (rc == 0) {
+			st->gir_hw_active = (uint8_t)want_gir;
+			st->gir_known = 1u;
+			st->gir_writes++;
+		} else if (want_gir == 0u) {
+			st->gir_hw_active = 0u;
+		}
+	}
+
+	/* 4. DISP_FEATURE_DBI (20): O2S_PANEL_PA thermal drift compensation, gated on panel ON */
+	want_dbi = (panel_on_active && st->dbi_enabled != 0u) ?
+		dijun_mi_disp_ctrl_dbi_val_for_band(st->dbi_band) : DIJUN_MI_DISP_DBI_OFF;
+	if (want_dbi != (uint32_t)st->dbi_hw_val || (want_dbi != 0u && !st->dbi_known)) {
+		rc = emit_mi_disp_ctrl_feat(v, DIJUN_DISP_FEATURE_DBI,
+			want_dbi, DIJUN_MI_DISP_LATCH_DBI);
+		if (rc == 0) {
+			st->dbi_hw_val = (uint16_t)want_dbi;
+			st->dbi_known = 1u;
+			st->dbi_writes++;
+		} else if (want_dbi == DIJUN_MI_DISP_DBI_OFF) {
+			st->dbi_hw_val = DIJUN_MI_DISP_DBI_OFF;
+		}
+	}
+}
+
+int dijun_vdi_set_mi_disp_dc(struct dijun_vdi *v, int enable)
+{
+	uint32_t hw_now = 0u;
+
+	if (v == NULL || (enable != 0 && enable != 1))
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	v->mi_disp_ctrl.dc_desired = (uint8_t)enable;
+	if (read_hw_backlight_raw(&hw_now) != 0)
+		hw_now = v->last_hw_bl_dbv;
+	sync_mi_disp_ctrl_all(v, hw_now, 0);
+	return 0;
+}
+
+int dijun_vdi_set_mi_disp_dc_backlight(struct dijun_vdi *v, uint32_t hw_bl)
+{
+	uint32_t hw_now = 0u;
+
+	if (v == NULL || hw_bl > DIJUN_BL_AUTO_MAX)
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	v->mi_disp_ctrl.dc_bl_desired = hw_bl;
+	if (read_hw_backlight_raw(&hw_now) != 0)
+		hw_now = v->last_hw_bl_dbv;
+	sync_mi_disp_ctrl_all(v, hw_now, 0);
+	return 0;
+}
+
+int dijun_vdi_set_mi_disp_gir_policy(struct dijun_vdi *v, uint32_t policy)
+{
+	uint32_t hw_now = 0u;
+
+	if (v == NULL || policy > DIJUN_MI_DISP_GIR_POLICY_AUTO_BL)
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	v->mi_disp_ctrl.gir_policy = (uint8_t)policy;
+	if (read_hw_backlight_raw(&hw_now) != 0)
+		hw_now = v->last_hw_bl_dbv;
+	sync_mi_disp_ctrl_all(v, hw_now, 0);
+	return 0;
+}
+
+int dijun_vdi_set_mi_disp_dbi_enable(struct dijun_vdi *v, int enable)
+{
+	uint32_t hw_now = 0u;
+
+	if (v == NULL || (enable != 0 && enable != 1))
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	v->mi_disp_ctrl.dbi_enabled = (uint8_t)enable;
+	if (!enable)
+		v->mi_disp_ctrl.dbi_band = DIJUN_MI_DISP_DBI_BAND_OFF;
+	if (read_hw_backlight_raw(&hw_now) != 0)
+		hw_now = v->last_hw_bl_dbv;
+	sync_mi_disp_ctrl_all(v, hw_now, 0);
+	return 0;
+}
+
+int dijun_vdi_update_mi_disp_dbi_temp(struct dijun_vdi *v, int32_t temp_c)
+{
+	uint32_t hw_now = 0u;
+
+	if (v == NULL || temp_c < -40 || temp_c > 120)
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	v->mi_disp_ctrl.dbi_last_temp_c = temp_c;
+	v->mi_disp_ctrl.dbi_band = dijun_mi_disp_ctrl_dbi_band_for_temp(
+		temp_c, v->mi_disp_ctrl.dbi_band);
+	if (read_hw_backlight_raw(&hw_now) != 0)
+		hw_now = v->last_hw_bl_dbv;
+	sync_mi_disp_ctrl_all(v, hw_now, 0);
+	return 0;
+}
+
+int dijun_vdi_set_mi_disp_dbi_raw(struct dijun_vdi *v, uint32_t raw_val)
+{
+	int rc;
+
+	if (v == NULL)
+		return -EINVAL;
+	if (v->is_external)
+		return 0;
+	if (dijun_mi_disp_ctrl_validate_param(DIJUN_DISP_FEATURE_DBI, raw_val) != 0)
+		return -EINVAL;
+	if (!v->powered_on || v->power_mode != DPU_POWER_MODE_ON) {
+		if (raw_val != DIJUN_MI_DISP_DBI_OFF)
+			return -EAGAIN;
+	}
+	rc = emit_mi_disp_ctrl_feat(v, DIJUN_DISP_FEATURE_DBI, raw_val, DIJUN_MI_DISP_LATCH_DBI);
+	if (rc == 0) {
+		v->mi_disp_ctrl.dbi_hw_val = (uint16_t)raw_val;
+		v->mi_disp_ctrl.dbi_known = 1u;
+		v->mi_disp_ctrl.dbi_writes++;
+	}
+	return rc;
+}
+
+void dijun_vdi_als_roi_set_paths(struct dijun_vdi *v, const char *shm_path,
+	const char *conf_path)
+{
+	if (v == NULL)
+		return;
+	if (v->als_roi.center_x == 0u)
+		v->als_roi.center_x = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
+	if (v->als_roi.center_y == 0u)
+		v->als_roi.center_y = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
+	if (v->als_roi.radius_px == 0u)
+		v->als_roi.radius_px = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+	if (v->als_roi.shm_page != NULL)
+		dijun_als_roi_producer_fini(&v->als_roi, dijun_sys_now_ns());
+	if (shm_path != NULL && shm_path[0] == '/' && strstr(shm_path, "..") == NULL) {
+		(void)snprintf(v->als_roi.shm_path_override,
+			sizeof(v->als_roi.shm_path_override), "%s", shm_path);
+	} else {
+		v->als_roi.shm_path_override[0] = '\0';
+	}
+	if (conf_path != NULL && conf_path[0] == '/' && strstr(conf_path, "..") == NULL) {
+		(void)snprintf(v->als_roi.conf_path_override,
+			sizeof(v->als_roi.conf_path_override), "%s", conf_path);
+	} else {
+		v->als_roi.conf_path_override[0] = '\0';
+	}
+	v->als_roi.last_conf_poll_ns = 0ULL;
+}
+
+void dijun_vdi_als_roi_set_enabled(struct dijun_vdi *v, int enable)
+{
+	if (v == NULL)
+		return;
+	if (v->als_roi.center_x == 0u)
+		v->als_roi.center_x = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
+	if (v->als_roi.center_y == 0u)
+		v->als_roi.center_y = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
+	if (v->als_roi.radius_px == 0u)
+		v->als_roi.radius_px = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+	v->als_roi.enabled_override_set = 1u;
+	v->als_roi.enabled_override_val = enable ? 1u : 0u;
+	if (!enable && v->als_roi.shm_page != NULL)
+		dijun_als_roi_invalidate(&v->als_roi, dijun_sys_now_ns());
+}
+
+void dijun_vdi_als_roi_set_wb_callback(struct dijun_vdi *v,
+	dijun_als_roi_wb_readback_fn cb, void *user)
+{
+	if (v == NULL)
+		return;
+	v->als_roi.wb_cb = cb;
+	v->als_roi.wb_user = user;
+}
+
+static uint32_t als_roi_cached_dbv_for(const struct dijun_vdi *v)
+{
+	if (v == NULL)
+		return 0u;
+	if (v->last_hw_bl_dbv > 0u)
+		return v->last_hw_bl_dbv > DIJUN_BL_AUTO_MAX ? DIJUN_BL_AUTO_MAX : v->last_hw_bl_dbv;
+	if (v->cur_backlight_known && v->cur_backlight_level > 0u)
+		return dijun_vdi_backlight_map_to_hw(v->cur_backlight_level, DIJUN_BL_AUTO_MAX);
+	return 0u;
+}
+
+static void als_roi_on_client_commit_ok(struct dijun_vdi *v,
+	const struct dijun_vdi_client_buffer *buffer, uint64_t modifier)
+{
+	uint64_t now_ns;
+	int screen_on_normal;
+	int hdr_active;
+	int high_load;
+	int is_yuv = 0;
+	uint32_t drm_fmt;
+
+	if (v == NULL || v->is_external || buffer == NULL)
+		return;
+	if (v->als_roi.center_x == 0u)
+		v->als_roi.center_x = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
+	if (v->als_roi.center_y == 0u)
+		v->als_roi.center_y = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
+	if (v->als_roi.radius_px == 0u)
+		v->als_roi.radius_px = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+	now_ns = dijun_sys_now_ns();
+	screen_on_normal = (v->powered_on && v->power_mode == DPU_POWER_MODE_ON && !v->aod_active) ? 1 : 0;
+	hdr_active = ((v->color_gamut >= 8 && v->color_gamut <= 10) ||
+		v->hdr_meta_active || v->spatial_dap_vision_active ||
+		v->hdr_vivid_active || v->peak_hdr_hw_enabled) ? 1 : 0;
+	high_load = (v->frame_telemetry_jank_streak >= DIJUN_ALS_CWB_MAX_JANK_STREAK) ? 1 : 0;
+	drm_fmt = dijun_vdi_pixel_format_to_drm(buffer->format, &is_yuv);
+	(void)dijun_als_roi_producer_on_frame(&v->als_roi, now_ns, screen_on_normal,
+		hdr_active, high_load, als_roi_cached_dbv_for(v),
+		buffer->fd, is_yuv ? DRM_FORMAT_MOD_INVALID : modifier, drm_fmt,
+		buffer->width > 0 ? (uint32_t)buffer->width : 0u,
+		buffer->height > 0 ? (uint32_t)buffer->height : 0u,
+		buffer->stride > 0 ? (uint32_t)buffer->stride : 0u);
+}
+
+static int drm_format_has_no_alpha(uint32_t drm_fmt)
+{
+	switch (drm_fmt) {
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_BGRX8888:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_XRGB2101010:
+	case DRM_FORMAT_RGB565:
+	case DRM_FORMAT_BGR565:
+	case DRM_FORMAT_RGB888:
+	case DRM_FORMAT_BGR888:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static void als_roi_on_layers_commit_ok(struct dijun_vdi *v,
+	const struct dijun_vdi_layer_commit *layers, uint32_t count)
+{
+	const struct dijun_vdi_layer_commit *top_opaque = NULL;
+	uint64_t now_ns;
+	int screen_on_normal;
+	int hdr_active;
+	int high_load;
+	uint32_t cx;
+	uint32_t cy;
+	uint32_t rad;
+	int64_t roi_x0;
+	int64_t roi_y0;
+	int64_t roi_x1;
+	int64_t roi_y1;
+	uint32_t i;
+	uint32_t max_translucent_zpos = 0u;
+	int has_translucent = 0;
+	int top_opaque_dup_zpos = 0;
+	int covered_translucent = 0;
+
+	if (v == NULL || v->is_external || layers == NULL || count == 0u)
+		return;
+	if (v->als_roi.center_x == 0u)
+		v->als_roi.center_x = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
+	if (v->als_roi.center_y == 0u)
+		v->als_roi.center_y = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
+	if (v->als_roi.radius_px == 0u)
+		v->als_roi.radius_px = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+	now_ns = dijun_sys_now_ns();
+	screen_on_normal = (v->powered_on && v->power_mode == DPU_POWER_MODE_ON && !v->aod_active) ? 1 : 0;
+	hdr_active = ((v->color_gamut >= 8 && v->color_gamut <= 10) ||
+		v->hdr_meta_active || v->spatial_dap_vision_active ||
+		v->hdr_vivid_active || v->peak_hdr_hw_enabled) ? 1 : 0;
+	high_load = (v->frame_telemetry_jank_streak >= DIJUN_ALS_CWB_MAX_JANK_STREAK) ? 1 : 0;
+	cx = v->als_roi.center_x;
+	cy = v->als_roi.center_y;
+	rad = v->als_roi.radius_px;
+	roi_x0 = (int64_t)(cx > rad ? cx - rad : 0u);
+	roi_y0 = (int64_t)(cy > rad ? cy - rad : 0u);
+	roi_x1 = (int64_t)cx + (int64_t)rad;
+	roi_y1 = (int64_t)cy + (int64_t)rad;
+
+	for (i = 0u; i < count; i++) {
+		const struct dijun_vdi_layer_commit *lc = &layers[i];
+		int64_t x0 = (int64_t)lc->dst_x;
+		int64_t y0 = (int64_t)lc->dst_y;
+		int64_t lw = (lc->dst_w != 0) ? (int64_t)lc->dst_w : (int64_t)lc->width;
+		int64_t lh = (lc->dst_h != 0) ? (int64_t)lc->dst_h : (int64_t)lc->height;
+		int64_t x1 = x0 + lw;
+		int64_t y1 = y0 + lh;
+		int non_empty = (lw > 0 && lh > 0) ? 1 : 0;
+		int overlaps_roi = (non_empty && x0 <= roi_x1 && x1 > roi_x0 &&
+			y0 <= roi_y1 && y1 > roi_y0) ? 1 : 0;
+		int covers_full_roi;
+		int is_yuv = 0;
+		uint32_t drm_fmt;
+		int opaque_blend;
+		int unrotated;
+
+		if (lc->is_hdr_layer)
+			hdr_active = 1;
+		if (!overlaps_roi)
+			continue;
+		drm_fmt = dijun_vdi_pixel_format_to_drm(lc->format, &is_yuv);
+		opaque_blend = (lc->blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
+			drm_format_has_no_alpha(drm_fmt)) ? 1 : 0;
+		covers_full_roi = (x0 <= roi_x0 && x1 > roi_x1 &&
+			y0 <= roi_y0 && y1 > roi_y1) ? 1 : 0;
+		unrotated = (lc->rotation == 0u || lc->rotation == DRM_MODE_ROTATE_0) ? 1 : 0;
+
+		/* Direct single-layer read requires 16-bit DRM alpha == 65535, no per-pixel alpha
+		 * blending (PIXEL_NONE or alpha-less pixel format), full ROI rect coverage, and
+		 * unrotated (0 or DRM_MODE_ROTATE_0) 1:1 non-scaled mapping. Any intersecting layer
+		 * failing these checks forces WB callback or Fail-Closed VALID clear so translucent
+		 * overlays (e.g. full-screen RGBA8888 PREMULTIPLIED statusbar/round-corner) are
+		 * never misread. */
+		if (lc->alpha >= 65535u && opaque_blend && covers_full_roi &&
+		    unrotated &&
+		    lc->dst_x == 0 && lc->dst_y == 0 &&
+		    lc->src_x == 0 && lc->src_y == 0 &&
+		    (lc->src_w <= 0 || lc->src_w == lc->width) &&
+		    (lc->src_h <= 0 || lc->src_h == lc->height) &&
+		    (lc->dst_w <= 0 || lc->dst_w == lc->width) &&
+		    (lc->dst_h <= 0 || lc->dst_h == lc->height) &&
+		    lc->prebuilt_fb_id == 0u) {
+			if (top_opaque == NULL || lc->zpos > top_opaque->zpos) {
+				top_opaque = lc;
+				top_opaque_dup_zpos = 0;
+			} else if (lc->zpos == top_opaque->zpos) {
+				top_opaque_dup_zpos = 1;
+			}
+		} else {
+			if (!has_translucent || lc->zpos > max_translucent_zpos)
+				max_translucent_zpos = lc->zpos;
+			has_translucent = 1;
+		}
+	}
+
+	covered_translucent = (top_opaque == NULL || top_opaque_dup_zpos ||
+		(has_translucent && max_translucent_zpos >= top_opaque->zpos)) ? 1 : 0;
+
+	if (top_opaque != NULL && !covered_translucent) {
+		int is_yuv = 0;
+		uint32_t drm_fmt = dijun_vdi_pixel_format_to_drm(top_opaque->format, &is_yuv);
+		(void)dijun_als_roi_producer_on_frame(&v->als_roi, now_ns, screen_on_normal,
+			hdr_active, high_load, als_roi_cached_dbv_for(v),
+			top_opaque->fd, is_yuv ? DRM_FORMAT_MOD_INVALID : top_opaque->modifier,
+			drm_fmt,
+			top_opaque->width > 0 ? (uint32_t)top_opaque->width : 0u,
+			top_opaque->height > 0 ? (uint32_t)top_opaque->height : 0u,
+			top_opaque->stride > 0 ? (uint32_t)top_opaque->stride : 0u);
+	} else {
+		/* Multi-layer blended / partial / scaled / rotated ROI: try WB callback else Fail-Closed */
+		(void)dijun_als_roi_producer_on_frame(&v->als_roi, now_ns, screen_on_normal,
+			hdr_active, high_load, als_roi_cached_dbv_for(v),
+			-1, DRM_FORMAT_MOD_INVALID, 0u, 0u, 0u, 0u);
+	}
 }
 
 static uint16_t encode_cta861_primary(float coord, uint16_t fallback)
@@ -9151,33 +14510,44 @@ int dijun_vdi_set_hdr_metadata(struct dijun_vdi *v, const struct dijun_vdi_hdr_m
 		v->dp_hdr_meta_pkt.size = sizeof(v->dp_static_hdr);
 	}
 
-	memset(&v->std_hdr_meta, 0, sizeof(v->std_hdr_meta));
-	v->std_hdr_meta.metadata_type = 0u;
-	v->std_hdr_meta.hdmi_metadata_type1.eotf = cta_eotf;
-	v->std_hdr_meta.hdmi_metadata_type1.metadata_type = 0u;
-	v->std_hdr_meta.hdmi_metadata_type1.display_primaries[0].x = rx;
-	v->std_hdr_meta.hdmi_metadata_type1.display_primaries[0].y = ry;
-	v->std_hdr_meta.hdmi_metadata_type1.display_primaries[1].x = gx;
-	v->std_hdr_meta.hdmi_metadata_type1.display_primaries[1].y = gy;
-	v->std_hdr_meta.hdmi_metadata_type1.display_primaries[2].x = bx;
-	v->std_hdr_meta.hdmi_metadata_type1.display_primaries[2].y = by;
-	v->std_hdr_meta.hdmi_metadata_type1.white_point.x = wx;
-	v->std_hdr_meta.hdmi_metadata_type1.white_point.y = wy;
-	v->std_hdr_meta.hdmi_metadata_type1.max_display_mastering_luminance = max_lum;
-	v->std_hdr_meta.hdmi_metadata_type1.min_display_mastering_luminance = min_lum;
-	v->std_hdr_meta.hdmi_metadata_type1.max_cll = max_cll;
-	v->std_hdr_meta.hdmi_metadata_type1.max_fall = max_fall;
+	{
+		struct hdr_output_metadata new_std_hdr;
+		int reuse_hdr_blob = 0;
 
-	if (v->conn_hdr_output_meta_prop != 0) {
-		struct drm_mode_create_blob blob;
+		memset(&new_std_hdr, 0, sizeof(new_std_hdr));
+		new_std_hdr.metadata_type = 0u;
+		new_std_hdr.hdmi_metadata_type1.eotf = cta_eotf;
+		new_std_hdr.hdmi_metadata_type1.metadata_type = 0u;
+		new_std_hdr.hdmi_metadata_type1.display_primaries[0].x = rx;
+		new_std_hdr.hdmi_metadata_type1.display_primaries[0].y = ry;
+		new_std_hdr.hdmi_metadata_type1.display_primaries[1].x = gx;
+		new_std_hdr.hdmi_metadata_type1.display_primaries[1].y = gy;
+		new_std_hdr.hdmi_metadata_type1.display_primaries[2].x = bx;
+		new_std_hdr.hdmi_metadata_type1.display_primaries[2].y = by;
+		new_std_hdr.hdmi_metadata_type1.white_point.x = wx;
+		new_std_hdr.hdmi_metadata_type1.white_point.y = wy;
+		new_std_hdr.hdmi_metadata_type1.max_display_mastering_luminance = max_lum;
+		new_std_hdr.hdmi_metadata_type1.min_display_mastering_luminance = min_lum;
+		new_std_hdr.hdmi_metadata_type1.max_cll = max_cll;
+		new_std_hdr.hdmi_metadata_type1.max_fall = max_fall;
 
-		memset(&blob, 0, sizeof(blob));
-		blob.data = (uint64_t)(uintptr_t)&v->std_hdr_meta;
-		blob.length = sizeof(v->std_hdr_meta);
-		if (io(v->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0) {
-			if (v->hdr_output_blob != 0u)
-				destroy_blob_safe(v->fd, v->hdr_output_blob);
-			v->hdr_output_blob = blob.blob_id;
+		if (v->hdr_meta_active && v->hdr_output_blob != 0u &&
+		    memcmp(&v->std_hdr_meta, &new_std_hdr, sizeof(new_std_hdr)) == 0) {
+			reuse_hdr_blob = 1;
+		}
+		memcpy(&v->std_hdr_meta, &new_std_hdr, sizeof(new_std_hdr));
+
+		if (v->conn_hdr_output_meta_prop != 0 && !reuse_hdr_blob) {
+			struct drm_mode_create_blob blob;
+
+			memset(&blob, 0, sizeof(blob));
+			blob.data = (uint64_t)(uintptr_t)&v->std_hdr_meta;
+			blob.length = sizeof(v->std_hdr_meta);
+			if (io(v->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) == 0) {
+				if (v->hdr_output_blob != 0u)
+					destroy_blob_safe(v->fd, v->hdr_output_blob);
+				v->hdr_output_blob = blob.blob_id;
+			}
 		}
 	}
 
@@ -9220,8 +14590,11 @@ int dijun_vdi_set_hdr_metadata(struct dijun_vdi *v, const struct dijun_vdi_hdr_m
 		v->sdr_ui_oetf_max = 1023u;
 	}
 	v->hdr_meta_active = 1;
-	if (!v->is_external)
+	if (!v->is_external) {
 		sync_mi_disp_peak_hdr(v, (v->peak_hdr_mode == 0u && !v->spatial_dap_vision_active) ? 1 : 0);
+		if (v->effect_matrix_active && v->init_state > 0 && v->fd >= 0)
+			(void)apply_composed_postpq_matrix(v);
+	}
 	return 0;
 }
 
@@ -9242,9 +14615,368 @@ void dijun_vdi_clear_hdr_metadata(struct dijun_vdi *v)
 	v->sdr_ui_oetf_max = 1023u;
 	v->dp_hdr_meta_pkt.buffer = NULL;
 	v->dp_hdr_meta_pkt.size = 0u;
+	if (!v->is_external && v->effect_matrix_active && v->init_state > 0 && v->fd >= 0)
+		(void)apply_composed_postpq_matrix(v);
 }
 
-/* ---------- OLED 安全分段背光 ---------- */
+int dijun_vdi_set_plane_lut3d(struct dijun_vdi *v, uint32_t plane_index,
+	const struct dijun_dpu_lut_3d_cfg *cfg)
+{
+	struct dijun_vdi_plane *p;
+
+	if (v == NULL || cfg == NULL || plane_index >= DIJUN_VDI_MAX_PLANES)
+		return -EINVAL;
+	if (v->init_state <= 0 || plane_index >= v->hw_plane_count)
+		return -ENODEV;
+	p = &v->hw_planes[plane_index];
+	if (p->staged_lut3d_cfg == NULL) {
+		p->staged_lut3d_cfg = (struct dijun_dpu_lut_3d_cfg *)calloc(1u, sizeof(*cfg));
+		if (p->staged_lut3d_cfg == NULL)
+			return -ENOMEM;
+	}
+	memcpy(p->staged_lut3d_cfg, cfg, sizeof(*cfg));
+	p->staged_lut3d_hash = dijun_dyn_hdr_hash_lut3d(p->staged_lut3d_cfg);
+	p->staged_lut3d_active = 1u;
+	return 0;
+}
+
+void dijun_vdi_clear_plane_lut3d(struct dijun_vdi *v, uint32_t plane_index)
+{
+	struct dijun_vdi_plane *p;
+
+	if (v == NULL || plane_index >= DIJUN_VDI_MAX_PLANES)
+		return;
+	p = &v->hw_planes[plane_index];
+	p->staged_lut3d_active = 0u;
+	p->staged_lut3d_hash = 0ULL;
+	if (p->staged_lut3d_cfg != NULL) {
+		free(p->staged_lut3d_cfg);
+		p->staged_lut3d_cfg = NULL;
+	}
+}
+
+void dijun_vdi_set_dyn_hdr_lut_provider(struct dijun_vdi *v,
+	dijun_dyn_hdr_lut_provider_fn fn, void *user)
+{
+	if (v == NULL)
+		return;
+	v->dyn_hdr_lut_provider = fn;
+	v->dyn_hdr_lut_provider_user = user;
+}
+
+int dijun_vdi_load_dyn_hdr_cfg(struct dijun_vdi *v, const char *cfg_path)
+{
+	char buf[8192];
+	long n;
+	int fd;
+
+	if (v == NULL)
+		return -EINVAL;
+	dijun_dyn_hdr_cfg_seed_defaults(&v->dyn_hdr_disp_cfg);
+	if (cfg_path == NULL || cfg_path[0] == '\0')
+		return -EINVAL;
+	fd = dijun_sys_open_ro(cfg_path);
+	if (fd < 0)
+		return -ENOENT;
+	n = dijun_sys_read(fd, buf, sizeof(buf) - 1u);
+	(void)dijun_sys_close(fd);
+	if (n <= 0)
+		return -EIO;
+	buf[(size_t)n] = '\0';
+	return dijun_dyn_hdr_parse_cfg_text(buf, (size_t)n, &v->dyn_hdr_disp_cfg);
+}
+
+int dijun_vdi_apply_dyn_hdr_3dlut(struct dijun_vdi *v, uint32_t plane_index,
+	const struct dijun_dyn_hdr_rpu_meta *rpu, enum dijun_dyn_hdr_route *out_route)
+{
+	struct dijun_dpu_lut_3d_cfg *hw_tmp;
+	uint64_t lut_hash = 0ULL;
+	enum dijun_dyn_hdr_route route = DIJUN_DYN_HDR_ROUTE_NONE;
+	enum dijun_dyn_hdr_lut_source src = DIJUN_DYN_HDR_LUT_SRC_NONE;
+	int rc;
+
+	if (out_route != NULL)
+		*out_route = DIJUN_DYN_HDR_ROUTE_NONE;
+	if (v == NULL || rpu == NULL || plane_index >= DIJUN_VDI_MAX_PLANES)
+		return -EINVAL;
+	if (v->init_state <= 0 || plane_index >= v->hw_plane_count)
+		return -ENODEV;
+	if (v->dyn_hdr_disp_cfg.tmax_nits <= 0.0f)
+		dijun_dyn_hdr_cfg_seed_defaults(&v->dyn_hdr_disp_cfg);
+
+	route = dijun_dyn_hdr_classify_route(rpu);
+	if (out_route != NULL)
+		*out_route = route;
+	if (route == DIJUN_DYN_HDR_ROUTE_REJECT_DRM) {
+		v->dyn_hdr_drm_rejected_count++;
+		dijun_vdi_clear_plane_lut3d(v, plane_index);
+		return -EACCES;
+	}
+	if (route == DIJUN_DYN_HDR_ROUTE_GPU_RESHAPE) {
+		v->dyn_hdr_gpu_reshape_count++;
+		dijun_vdi_clear_plane_lut3d(v, plane_index);
+		return -EOPNOTSUPP;
+	}
+	if (route != DIJUN_DYN_HDR_ROUTE_HW_3DLUT) {
+		dijun_vdi_clear_plane_lut3d(v, plane_index);
+		return -EINVAL;
+	}
+
+	hw_tmp = (struct dijun_dpu_lut_3d_cfg *)calloc(1u, sizeof(*hw_tmp));
+	if (hw_tmp == NULL) {
+		dijun_vdi_clear_plane_lut3d(v, plane_index);
+		return -ENOMEM;
+	}
+	rc = dijun_dyn_hdr_build_hw_lut3d(rpu, &v->dyn_hdr_disp_cfg,
+		v->dyn_hdr_lut_provider, v->dyn_hdr_lut_provider_user,
+		hw_tmp, &lut_hash, &route, &src);
+	if (rc == 0) {
+		rc = dijun_vdi_set_plane_lut3d(v, plane_index, hw_tmp);
+		if (rc == 0) {
+			v->dyn_hdr_lut_source_last = (uint32_t)src;
+			v->dyn_hdr_hw_3dlut_staged_count++;
+		}
+	}
+	if (rc != 0)
+		dijun_vdi_clear_plane_lut3d(v, plane_index);
+	free(hw_tmp);
+	return rc;
+}
+
+/* ---------- R4P10-S2 P1-21: thermal_scene.state v2 Display Policy Consumer ---------- */
+
+static const char *thermal_scene_path_for(const struct dijun_vdi *v)
+{
+	if (v != NULL && v->thermal_scene_path_override[0] != '\0')
+		return v->thermal_scene_path_override;
+	return DIJUN_R4P10_THERMAL_SCENE_PATH;
+}
+
+void dijun_vdi_set_thermal_scene_path(struct dijun_vdi *v, const char *path)
+{
+	if (v == NULL)
+		return;
+	if (path != NULL && path[0] != '\0') {
+		(void)snprintf(v->thermal_scene_path_override,
+			sizeof(v->thermal_scene_path_override), "%s", path);
+	} else {
+		v->thermal_scene_path_override[0] = '\0';
+	}
+	v->thermal_last_poll_ms = 0ULL;
+}
+
+uint32_t dijun_vdi_thermal_clamp_level_pct(uint32_t level, uint32_t bl_cap_pct)
+{
+	uint32_t cap_level;
+
+	if (level == 0u || bl_cap_pct == 0u || bl_cap_pct >= 100u)
+		return level;
+	if (bl_cap_pct < 20u)
+		bl_cap_pct = 20u;
+	cap_level = (uint32_t)(((uint64_t)DIJUN_BL_INPUT_MAX * (uint64_t)bl_cap_pct) / 100ULL);
+	if (cap_level == 0u)
+		cap_level = 1u;
+	return level > cap_level ? cap_level : level;
+}
+
+uint32_t dijun_vdi_thermal_effective_bl_cap_pct(const struct dijun_vdi *v)
+{
+	/* Strict Priority Order:
+	 *   1. OLED_BLANK / BRI=0 / OFF (handled upstream)
+	 *   2. AOD (DOZE/DOZE_SUSPEND/aod_active) & FP_ANIM -> STRICTLY EXEMPT (100%)
+	 *   3. Screen-ON thermal cap (when v2 valid & perf_hb_is_alive)
+	 *   4. User brightness request */
+	if (v == NULL || v->is_external || !v->powered_on ||
+	    v->power_mode != DPU_POWER_MODE_ON || v->aod_active || v->fp_anim_active ||
+	    !v->thermal_cap_active)
+		return 100u;
+	if (v->thermal_bl_cap_pct == 0u || v->thermal_bl_cap_pct >= 100u)
+		return 100u;
+	return v->thermal_bl_cap_pct < 20u ? 20u : v->thermal_bl_cap_pct;
+}
+
+uint32_t dijun_vdi_thermal_effective_hz_cap(const struct dijun_vdi *v)
+{
+	if (v == NULL || v->is_external || !v->powered_on ||
+	    v->power_mode != DPU_POWER_MODE_ON || v->aod_active || v->fp_anim_active ||
+	    !v->thermal_cap_active)
+		return 0u;
+	return v->thermal_hz_cap;
+}
+
+static uint64_t thermal_now_mono_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+	return (uint64_t)(uint32_t)dijun_sys_now_ms();
+}
+
+static int parse_u64_strict(const char *s, uint64_t *out)
+{
+	char *end = NULL;
+	unsigned long long v;
+
+	if (s == NULL || *s == '\0' || *s == '-' || out == NULL)
+		return -EINVAL;
+	errno = 0;
+	v = strtoull(s, &end, 10);
+	if (errno != 0 || end == s)
+		return -EINVAL;
+	while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')
+		end++;
+	if (*end != '\0')
+		return -EINVAL;
+	*out = (uint64_t)v;
+	return 0;
+}
+
+int dijun_vdi_refresh_thermal_scene_cap(struct dijun_vdi *v, uint64_t now_mono_ms)
+{
+	const char *path;
+	char buf[2048];
+	int fd;
+	struct stat st;
+	ssize_t n;
+	uint32_t eff_bl_before;
+	uint32_t eff_hz_before;
+	uint32_t eff_bl_after;
+	uint32_t eff_hz_after;
+	uint32_t parsed_ver = 0u;
+	uint64_t parsed_hb_ms = 0ULL;
+	uint32_t parsed_ttl_ms = 0u;
+	uint32_t parsed_bl_cap = 100u;
+	uint32_t parsed_hz_cap = 0u;
+	int have_ver = 0;
+	int have_hb = 0;
+	bool standby_or_aod;
+	bool hb_alive = false;
+	uint8_t new_active = 0u;
+	uint32_t new_bl_cap = 100u;
+	uint32_t new_hz_cap = 0u;
+
+	if (v == NULL || v->is_external)
+		return 0;
+	if (now_mono_ms == 0ULL)
+		now_mono_ms = thermal_now_mono_ms();
+	v->thermal_last_poll_ms = now_mono_ms;
+
+	eff_bl_before = dijun_vdi_thermal_effective_bl_cap_pct(v);
+	eff_hz_before = dijun_vdi_thermal_effective_hz_cap(v);
+	standby_or_aod = (!v->powered_on || v->power_mode != DPU_POWER_MODE_ON || v->aod_active != 0u);
+
+	path = thermal_scene_path_for(v);
+	fd = (path != NULL && path[0] == '/') ?
+		open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+	if (fd >= 0) {
+		if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+		    st.st_size > 0 && st.st_size < (off_t)sizeof(buf)) {
+			n = read(fd, buf, sizeof(buf) - 1u);
+			if (n > 0) {
+				char *p;
+
+				buf[(size_t)n] = '\0';
+				p = buf;
+				while (*p != '\0') {
+					char *nl = strchr(p, '\n');
+					char *eq;
+
+					if (nl != NULL)
+						*nl = '\0';
+					eq = strchr(p, '=');
+					if (eq != NULL) {
+						uint64_t val = 0ULL;
+
+						*eq = '\0';
+						if (parse_u64_strict(eq + 1, &val) == 0) {
+							if (strcmp(p, DIJUN_R4P10_TS_KEY_SCHEMA_VERSION) == 0 ||
+							    strcmp(p, "version") == 0) {
+								parsed_ver = (uint32_t)val;
+								have_ver = 1;
+							} else if (strcmp(p, DIJUN_R4P10_TS_KEY_PERF_HB_MONO_MS) == 0) {
+								parsed_hb_ms = val;
+								have_hb = 1;
+							} else if (strcmp(p, DIJUN_R4P10_TS_KEY_PERF_HB_TTL_MS) == 0) {
+								parsed_ttl_ms = val > 0xFFFFFFFFULL ?
+									0xFFFFFFFFu : (uint32_t)val;
+							} else if (strcmp(p, "disp_bl_cap_pct") == 0) {
+								parsed_bl_cap = val > 100ULL ? 100u : (uint32_t)val;
+							} else if (strcmp(p, "disp_hz_cap") == 0) {
+								parsed_hz_cap = val > 144ULL ? 0u : (uint32_t)val;
+							}
+						}
+					}
+					if (nl == NULL)
+						break;
+					p = nl + 1;
+				}
+			}
+		}
+		(void)close(fd);
+	}
+
+	if (have_ver && parsed_ver == DIJUN_R4P10_THERMAL_SCENE_SCHEMA_V2 && have_hb) {
+		hb_alive = dijun_r4p10_perf_hb_is_alive(
+			parsed_hb_ms, parsed_ttl_ms, standby_or_aod, now_mono_ms);
+		v->thermal_last_hb_ms = parsed_hb_ms;
+		v->thermal_last_ttl_ms = parsed_ttl_ms;
+	}
+
+	if (hb_alive) {
+		new_active = 1u;
+		new_bl_cap = (parsed_bl_cap == 0u || parsed_bl_cap >= 100u) ? 100u :
+			(parsed_bl_cap < 20u ? 20u : parsed_bl_cap);
+		new_hz_cap = (parsed_hz_cap == 0u) ? 0u :
+			(parsed_hz_cap < 30u ? 60u : parsed_hz_cap);
+	} else {
+		if (v->thermal_cap_active != 0u)
+			v->thermal_hb_expired_count++;
+		new_active = 0u;
+		new_bl_cap = 100u;
+		new_hz_cap = 0u;
+	}
+
+	v->thermal_cap_active = new_active;
+	v->thermal_bl_cap_pct = new_bl_cap;
+	v->thermal_hz_cap = new_hz_cap;
+
+	eff_bl_after = dijun_vdi_thermal_effective_bl_cap_pct(v);
+	eff_hz_after = dijun_vdi_thermal_effective_hz_cap(v);
+
+	/* Re-apply display caps/restores only in Screen-ON non-AOD non-FP state */
+	if (v->powered_on && v->power_mode == DPU_POWER_MODE_ON &&
+	    !v->aod_active && !v->fp_anim_active) {
+		if (eff_bl_after != eff_bl_before && v->cur_backlight_known &&
+		    v->cur_backlight_level > 0u && !is_oled_blank_locked()) {
+			(void)dijun_vdi_backlight_set_for_vdi(v, v->cur_backlight_level);
+		}
+		if (eff_hz_after != eff_hz_before && v->init_state > 0 && v->mode_count > 0u) {
+			uint32_t cur_hz = v->hw_mode < v->mode_count ?
+				dijun_vdi_sanitize_refresh_hz(v, v->modes[v->hw_mode].refresh) : 120u;
+			if (eff_hz_after > 0u && cur_hz > eff_hz_after) {
+				uint32_t base_id = v->thermal_unclamped_mode_valid &&
+					v->thermal_unclamped_mode_id < v->mode_count ?
+					v->thermal_unclamped_mode_id : v->hw_mode;
+				(void)dijun_vdi_set_mode(v, base_id);
+			} else if (v->thermal_unclamped_mode_valid &&
+				   v->thermal_unclamped_mode_id < v->mode_count) {
+				uint32_t want_id = v->thermal_unclamped_mode_id;
+				uint32_t want_hz = dijun_vdi_sanitize_refresh_hz(
+					v, v->modes[want_id].refresh);
+				if ((eff_hz_after == 0u || want_hz <= eff_hz_after) &&
+				    want_id != v->selected_mode) {
+					(void)dijun_vdi_set_mode(v, want_id);
+				}
+			}
+		}
+	}
+	return new_active ? 1 : 0;
+}
+
+/* ---------- OLED 安全分段背光 (o2s 41 点非线性校准 LUT) ---------- */
+
+#include "dijun_drm_o2s_bl_lut.h"
 
 static const char *const k_backlight_roots[] = {
 	"/sys/class/backlight/panel0-backlight",
@@ -9266,20 +14998,59 @@ uint32_t dijun_vdi_backlight_map_to_hw(uint32_t level, uint32_t hw_max)
 	normal_min = hw_max >= DIJUN_BL_NORMAL_MIN ? DIJUN_BL_NORMAL_MIN : 1u;
 	normal_max = hw_max >= DIJUN_BL_NORMAL_MAX ? DIJUN_BL_NORMAL_MAX : hw_max;
 	if (level <= DIJUN_BL_NORMAL_INPUT_MAX) {
-		uint64_t num = (uint64_t)(level - 1u) * (uint64_t)(normal_max - normal_min);
-		uint64_t den = (uint64_t)(DIJUN_BL_NORMAL_INPUT_MAX - 1u);
+		uint64_t num;
+		uint64_t den;
+		uint32_t target_mnit;
+		uint32_t dbv;
 
-		return normal_min + (uint32_t)((num + den / 2u) / den);
+		if (level == 1u)
+			return normal_min;
+		if (level == DIJUN_BL_NORMAL_INPUT_MAX)
+			return normal_max;
+		num = (uint64_t)(level - 1u) *
+			(uint64_t)(DIJUN_O2S_BL_NORM_MAX_MNIT - DIJUN_O2S_BL_MIN_NIT_MNIT);
+		den = (uint64_t)(DIJUN_BL_NORMAL_INPUT_MAX - 1u);
+		target_mnit = DIJUN_O2S_BL_MIN_NIT_MNIT + (uint32_t)((num + den / 2u) / den);
+		dbv = dijun_o2s_nit_to_dbv(target_mnit);
+		if (dbv < DIJUN_BL_NORMAL_MIN)
+			dbv = DIJUN_BL_NORMAL_MIN;
+		if (dbv > DIJUN_BL_NORMAL_MAX)
+			dbv = DIJUN_BL_NORMAL_MAX;
+		if (normal_min == DIJUN_BL_NORMAL_MIN && normal_max == DIJUN_BL_NORMAL_MAX)
+			return dbv;
+		{
+			uint64_t snum = (uint64_t)(dbv - DIJUN_BL_NORMAL_MIN) *
+				(uint64_t)(normal_max - normal_min);
+			uint64_t sden = (uint64_t)(DIJUN_BL_NORMAL_MAX - DIJUN_BL_NORMAL_MIN);
+
+			return normal_min + (uint32_t)((snum + sden / 2u) / sden);
+		}
 	}
 	if (hw_max <= normal_max)
 		return hw_max;
 	hbm_min = hw_max >= DIJUN_BL_HBM_MIN ? DIJUN_BL_HBM_MIN : (normal_max + 1u);
+	if (level == DIJUN_BL_NORMAL_INPUT_MAX + 1u)
+		return hbm_min;
+	if (level == DIJUN_BL_INPUT_MAX)
+		return hw_max;
 	{
-		uint64_t num = (uint64_t)(level - (DIJUN_BL_NORMAL_INPUT_MAX + 1u)) *
-			(uint64_t)(hw_max - hbm_min);
+		uint32_t max_mnit = dijun_o2s_dbv_to_nit(hw_max);
+		uint64_t num;
 		uint64_t den = (uint64_t)(DIJUN_BL_INPUT_MAX - (DIJUN_BL_NORMAL_INPUT_MAX + 1u));
+		uint32_t target_mnit;
+		uint32_t dbv;
 
-		return hbm_min + (uint32_t)((num + den / 2u) / den);
+		if (max_mnit <= DIJUN_O2S_BL_HBM_MIN_MNIT)
+			return hbm_min;
+		num = (uint64_t)(level - (DIJUN_BL_NORMAL_INPUT_MAX + 1u)) *
+			(uint64_t)(max_mnit - DIJUN_O2S_BL_HBM_MIN_MNIT);
+		target_mnit = DIJUN_O2S_BL_HBM_MIN_MNIT + (uint32_t)((num + den / 2u) / den);
+		dbv = dijun_o2s_nit_to_dbv(target_mnit);
+		if (dbv < hbm_min)
+			dbv = hbm_min;
+		if (dbv > hw_max)
+			dbv = hw_max;
+		return dbv;
 	}
 }
 
@@ -9298,12 +15069,33 @@ uint32_t dijun_vdi_backlight_map_from_hw(uint32_t hw, uint32_t hw_max)
 	if (hw <= normal_min)
 		return 1u;
 	if (hw <= normal_max) {
-		uint64_t num = (uint64_t)(hw - normal_min) *
-			(uint64_t)(DIJUN_BL_NORMAL_INPUT_MAX - 1u);
-		uint64_t den = (uint64_t)(normal_max - normal_min);
+		uint32_t dbv_eff = hw;
+		uint32_t nit_mnit;
+		uint64_t num;
+		uint64_t den = (uint64_t)(DIJUN_O2S_BL_NORM_MAX_MNIT - DIJUN_O2S_BL_MIN_NIT_MNIT);
+		uint32_t lvl;
 
-		return den == 0u ? DIJUN_BL_NORMAL_INPUT_MAX :
-			(1u + (uint32_t)((num + den / 2u) / den));
+		if (hw == normal_max)
+			return DIJUN_BL_NORMAL_INPUT_MAX;
+		if (normal_min != DIJUN_BL_NORMAL_MIN || normal_max != DIJUN_BL_NORMAL_MAX) {
+			uint64_t snum = (uint64_t)(hw - normal_min) *
+				(uint64_t)(DIJUN_BL_NORMAL_MAX - DIJUN_BL_NORMAL_MIN);
+			uint64_t sden = (uint64_t)(normal_max - normal_min);
+
+			dbv_eff = (sden == 0u) ? DIJUN_BL_NORMAL_MAX :
+				(DIJUN_BL_NORMAL_MIN + (uint32_t)((snum + sden / 2u) / sden));
+		}
+		nit_mnit = dijun_o2s_dbv_to_nit(dbv_eff);
+		if (nit_mnit <= DIJUN_O2S_BL_MIN_NIT_MNIT)
+			return 1u;
+		if (nit_mnit >= DIJUN_O2S_BL_NORM_MAX_MNIT)
+			return DIJUN_BL_NORMAL_INPUT_MAX;
+		num = (uint64_t)(nit_mnit - DIJUN_O2S_BL_MIN_NIT_MNIT) *
+			(uint64_t)(DIJUN_BL_NORMAL_INPUT_MAX - 1u);
+		lvl = 1u + (uint32_t)((num + den / 2u) / den);
+		if (lvl > DIJUN_BL_NORMAL_INPUT_MAX)
+			lvl = DIJUN_BL_NORMAL_INPUT_MAX;
+		return lvl;
 	}
 	if (hw >= hw_max)
 		return DIJUN_BL_INPUT_MAX;
@@ -9311,12 +15103,23 @@ uint32_t dijun_vdi_backlight_map_from_hw(uint32_t hw, uint32_t hw_max)
 	if (hw <= hbm_min)
 		return DIJUN_BL_NORMAL_INPUT_MAX + 1u;
 	{
-		uint64_t num = (uint64_t)(hw - hbm_min) *
-			(uint64_t)(DIJUN_BL_INPUT_MAX - (DIJUN_BL_NORMAL_INPUT_MAX + 1u));
-		uint64_t den = (uint64_t)(hw_max - hbm_min);
+		uint32_t max_mnit = dijun_o2s_dbv_to_nit(hw_max);
+		uint32_t nit_mnit = dijun_o2s_dbv_to_nit(hw);
+		uint64_t num;
+		uint64_t den;
+		uint32_t lvl;
 
-		return (DIJUN_BL_NORMAL_INPUT_MAX + 1u) +
-			(uint32_t)((num + den / 2u) / den);
+		if (max_mnit <= DIJUN_O2S_BL_HBM_MIN_MNIT || nit_mnit <= DIJUN_O2S_BL_HBM_MIN_MNIT)
+			return DIJUN_BL_NORMAL_INPUT_MAX + 1u;
+		if (nit_mnit >= max_mnit)
+			return DIJUN_BL_INPUT_MAX;
+		den = (uint64_t)(max_mnit - DIJUN_O2S_BL_HBM_MIN_MNIT);
+		num = (uint64_t)(nit_mnit - DIJUN_O2S_BL_HBM_MIN_MNIT) *
+			(uint64_t)(DIJUN_BL_INPUT_MAX - (DIJUN_BL_NORMAL_INPUT_MAX + 1u));
+		lvl = (DIJUN_BL_NORMAL_INPUT_MAX + 1u) + (uint32_t)((num + den / 2u) / den);
+		if (lvl > DIJUN_BL_INPUT_MAX)
+			lvl = DIJUN_BL_INPUT_MAX;
+		return lvl;
 	}
 }
 
@@ -9331,11 +15134,10 @@ static int read_uint_file(const char *path, uint32_t *value)
 	fd = dijun_sys_open_ro(path);
 	if (fd < 0)
 		return -errno;
-	n = dijun_sys_read(fd, buffer, sizeof(buffer) - 1);
+	n = dijun_read_conf_full(fd, buffer, sizeof(buffer), "sysfs_uint", NULL);
 	(void)dijun_sys_close(fd);
 	if (n <= 0)
 		return -EIO;
-	buffer[n] = '\0';
 	parsed = strtoul(buffer, &end, 10);
 	if (end == buffer)
 		return -EINVAL;
@@ -9429,6 +15231,59 @@ int dijun_vdi_backlight_set(uint32_t level)
 	return 0;
 }
 
+/*
+ * Alpha R4-B1 (P0-1): Lock-decoupled non-zero backlight writer (never touches struct dijun_vdi
+ * or static mutable globals, safe to run outside state.lock concurrently with Commit()).
+ * Strictly rejects level == 0 so BRI==0 ALWAYS traverses the synchronous OLED barrier.
+ */
+int dijun_vdi_backlight_write_nonzero_standalone(uint32_t level,
+	int *io_hbm_enabled, uint32_t *out_hw)
+{
+	char root[96];
+	char path[128];
+	char buffer[32];
+	uint32_t max = 0u;
+	uint32_t scaled;
+	int rc;
+	int fd;
+	int n;
+	int err = 0;
+
+	if (out_hw != NULL)
+		*out_hw = 0u;
+	if (level == 0u || level > DIJUN_BL_INPUT_MAX)
+		return -EINVAL;
+	if (find_backlight(root, sizeof(root)) != 0)
+		return -ENOENT;
+	(void)snprintf(path, sizeof(path), "%s/max_brightness", root);
+	rc = read_uint_file(path, &max);
+	if (rc != 0 || max == 0u)
+		return rc != 0 ? rc : -EINVAL;
+	scaled = dijun_vdi_backlight_map_to_hw(level, max);
+	(void)snprintf(path, sizeof(path), "%s/brightness", root);
+	fd = dijun_sys_open(path, O_WRONLY);
+	if (fd < 0)
+		return -errno;
+	n = (int)snprintf(buffer, sizeof(buffer), "%u\n", scaled);
+	if (dijun_sys_write(fd, buffer, (size_t)n) != n)
+		err = errno != 0 ? errno : EIO;
+	(void)dijun_sys_close(fd);
+	if (err != 0)
+		return -err;
+	if (io_hbm_enabled != NULL) {
+		int want_hbm = scaled > DIJUN_BL_NORMAL_MAX ? 1 : 0;
+
+		if (want_hbm != *io_hbm_enabled) {
+			if (write_mi_disp_param_u32(NULL, DIJUN_MI_DISP_PARAM_HBM,
+				want_hbm ? 1u : 0u) == 0)
+				*io_hbm_enabled = want_hbm;
+		}
+	}
+	if (out_hw != NULL)
+		*out_hw = scaled;
+	return 0;
+}
+
 uint32_t dijun_vdi_aod_clamp_backlight_level(const struct dijun_vdi *v, uint32_t level)
 {
 	if (v == NULL)
@@ -9488,8 +15343,10 @@ int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level)
 		v->cur_backlight_level = 0u;
 		v->cur_backlight_known = 1;
 		v->pending_backlight_restore = 0;
+		v->last_hw_bl_dbv = 0u;
 		sync_mi_disp_peak_hdr(v, 1);
 		sync_mi_disp_hbm(v, 0u, 1);
+		sync_mi_disp_ctrl_all(v, 0u, 1);
 		if (v->phase_b_active)
 			(void)dijun_vdi_phaseb_restore_normal(v, 0, "bri-zero");
 		{
@@ -9503,14 +15360,17 @@ int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level)
 		v->cur_backlight_level = 0u;
 		v->cur_backlight_known = 1;
 		v->pending_backlight_restore = 0;
+		v->pre_on_bl_fallback_applied = v->pre_on_active ? 2u : 0u;
 		v->wake_bl_gate_armed = 0u;
 		v->wake_bl_gate_commits_left = 0u;
 		v->wake_bl_gate_deadline_ms = 0ULL;
 		v->bootanim_window_closed = 1;
 		v->bootanim_clamped_user_bl = 0;
 		if (!v->is_external) {
+			v->last_hw_bl_dbv = 0u;
 			sync_mi_disp_peak_hdr(v, 1);
 			sync_mi_disp_hbm(v, 0u, 1);
+			sync_mi_disp_ctrl_all(v, 0u, 1);
 			if (v->phase_b_active)
 				(void)dijun_vdi_phaseb_restore_normal(v, 0, "bri-zero");
 		}
@@ -9524,6 +15384,8 @@ int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level)
 				v->cur_backlight_level = level;
 				v->cur_backlight_known = 1;
 				v->pending_backlight_restore = 1;
+				if (v->pre_on_active)
+					v->pre_on_bl_fallback_applied = 2u;
 				vdi_log("wake-bl-gate defer level=%u commits_left=%u rem_ms=%llu",
 					level, (unsigned)v->wake_bl_gate_commits_left,
 					(unsigned long long)(v->wake_bl_gate_deadline_ms - now_ms));
@@ -9584,11 +15446,20 @@ int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level)
 				}
 			}
 		}
-		rc = dijun_vdi_backlight_set(level);
+		{
+			uint32_t bl_cap_pct = (v != NULL && level > 0u) ?
+				dijun_vdi_thermal_effective_bl_cap_pct(v) : 100u;
+			uint32_t out_level = dijun_vdi_thermal_clamp_level_pct(level, bl_cap_pct);
+
+			if (v != NULL && out_level < level)
+				v->thermal_bl_clamp_count++;
+			rc = dijun_vdi_backlight_set(out_level);
+		}
 		if (rc == 0 && v != NULL && level > 0u) {
 			v->cur_backlight_level = level;
 			v->cur_backlight_known = 1;
 			v->pending_backlight_restore = 0;
+			v->pre_on_bl_fallback_applied = v->pre_on_active ? 2u : 0u;
 			if (!v->is_external) {
 				uint32_t hw_now = 0u;
 				int hw_ok = (read_hw_backlight_raw(&hw_now) == 0);
@@ -9596,8 +15467,11 @@ int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level)
 					v->phase_b_min_bl_threshold : DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD;
 
 				sync_mi_disp_peak_hdr(v, 0);
-				if (hw_ok)
+				if (hw_ok) {
+					v->last_hw_bl_dbv = hw_now;
 					sync_mi_disp_hbm(v, hw_now, 0);
+					sync_mi_disp_ctrl_all(v, hw_now, 0);
+				}
 				if (v->phase_b_active && (!hw_ok || hw_now < min_bl)) {
 					v->phase_b_low_bl_blocks++;
 					(void)dijun_vdi_phaseb_restore_normal(v, 0, "bri-below-411");
@@ -9621,6 +15495,7 @@ int dijun_vdi_backlight_set_for_vdi(struct dijun_vdi *v, uint32_t level)
 		v->pending_backlight_restore = (level > 0u) ? 1 : 0;
 		sync_mi_disp_peak_hdr(v, 1);
 		sync_mi_disp_hbm(v, 0u, 1);
+		sync_mi_disp_ctrl_all(v, 0u, 1);
 		return 0;
 	}
 	effective_level = dijun_vdi_aod_clamp_backlight_level(v, level);
@@ -9654,7 +15529,7 @@ int dijun_vdi_flush_wake_backlight_if_ready(struct dijun_vdi *v, int on_commit)
 	uint64_t now_ms;
 	int timed_out;
 
-	if (v == NULL || v->is_external || !v->wake_bl_gate_armed)
+	if (v == NULL || v->is_external)
 		return 0;
 	if (!v->powered_on || v->power_mode != DPU_POWER_MODE_ON) {
 		v->wake_bl_gate_armed = 0u;
@@ -9662,27 +15537,49 @@ int dijun_vdi_flush_wake_backlight_if_ready(struct dijun_vdi *v, int on_commit)
 		v->wake_bl_gate_deadline_ms = 0ULL;
 		return 0;
 	}
+	if (v->wake_bl_gate_armed) {
+		now_ms = wake_gate_now_ms();
+		timed_out = (now_ms >= v->wake_bl_gate_deadline_ms) ? 1 : 0;
 
-	now_ms = wake_gate_now_ms();
-	timed_out = (now_ms >= v->wake_bl_gate_deadline_ms) ? 1 : 0;
+		if (on_commit && v->wake_bl_gate_commits_left > 0u)
+			v->wake_bl_gate_commits_left--;
 
-	if (on_commit && v->wake_bl_gate_commits_left > 0u)
-		v->wake_bl_gate_commits_left--;
+		if (v->wake_bl_gate_commits_left > 0u && !timed_out)
+			return 0;
 
-	if (v->wake_bl_gate_commits_left > 0u && !timed_out)
-		return 0;
+		v->wake_bl_gate_armed = 0u;
+		v->wake_bl_gate_commits_left = 0u;
+		v->wake_bl_gate_deadline_ms = 0ULL;
+		vdi_log("wake-bl-gate release reason=%s pending=%d cur_bl=%u pre_on=%u",
+			timed_out ? "timeout" : "commit",
+			v->pending_backlight_restore, v->cur_backlight_level,
+			(unsigned)v->pre_on_active);
+		if (v->pending_backlight_restore && v->cur_backlight_level > 0u) {
+			uint32_t restore_bl = v->cur_backlight_level;
 
-	v->wake_bl_gate_armed = 0u;
-	v->wake_bl_gate_commits_left = 0u;
-	v->wake_bl_gate_deadline_ms = 0ULL;
-	vdi_log("wake-bl-gate release reason=%s pending=%d cur_bl=%u",
-		timed_out ? "timeout" : "commit",
-		v->pending_backlight_restore, v->cur_backlight_level);
-	if (v->pending_backlight_restore && v->cur_backlight_level > 0u) {
-		uint32_t restore_bl = v->cur_backlight_level;
+			v->pending_backlight_restore = 0;
+			return dijun_vdi_backlight_set_for_vdi(v, restore_bl);
+		}
+	}
+	/*
+	 * R3.5.7 P0-1: In PRE_ON (5), if the framework submits a real FOD animation
+	 * frame (on_commit != 0) before issuing SetDisplayBacklight, raise a bounded
+	 * visible DBV (DIJUN_PRE_ON_ANIM_HW_BL) unless oled_blank.lock is active.
+	 * Never light up on timeout-only (on_commit == 0) with zero frames submitted,
+	 * and never override an explicit framework SetDisplayBacklight (state == 2).
+	 */
+	if (on_commit && v->pre_on_active && v->pre_on_bl_fallback_applied == 0u &&
+	    !v->pending_backlight_restore && !is_oled_blank_locked()) {
+		uint32_t cur_hw = 0u;
 
-		v->pending_backlight_restore = 0;
-		return dijun_vdi_backlight_set_for_vdi(v, restore_bl);
+		if (read_hw_backlight_raw(&cur_hw) != 0 || cur_hw < DIJUN_PRE_ON_ANIM_HW_BL) {
+			if (write_hw_backlight(DIJUN_PRE_ON_ANIM_HW_BL) == 0) {
+				v->pre_on_bl_fallback_applied = 1u;
+				vdi_log("pre-on-anim-bl-fallback hw=%u", DIJUN_PRE_ON_ANIM_HW_BL);
+			}
+		} else {
+			v->pre_on_bl_fallback_applied = 1u;
+		}
 	}
 	return 0;
 }
@@ -9984,7 +15881,9 @@ int dijun_vdi_wb_init(struct dijun_wb_engine *wb, int drm_fd)
 			pslot->supports_yuv = (int)last_primary_yuv;
 			pslot->active_rch_id = -1;
 			if (discover_one_plane_props(&tmp, pslot) == 0) {
-				pslot->is_video = pslot->has_cmdlist_node_id || (int)last_primary_yuv;
+				pslot->is_video = pslot->has_cmdlist_node_id ||
+					(pslot->has_rch_id && rch_id_is_video(pslot->rch_id)) ||
+					(int)last_primary_yuv;
 				wb->hw_plane_count = 1u;
 			}
 		}
@@ -10017,7 +15916,9 @@ int dijun_vdi_wb_init(struct dijun_wb_engine *wb, int drm_fd)
 			pslot->supports_yuv = (int)yuv;
 			pslot->active_rch_id = -1;
 			if (discover_one_plane_props(&tmp, pslot) == 0) {
-				pslot->is_video = pslot->has_cmdlist_node_id || (int)yuv;
+				pslot->is_video = pslot->has_cmdlist_node_id ||
+					(pslot->has_rch_id && rch_id_is_video(pslot->rch_id)) ||
+					(int)yuv;
 				wb->hw_plane_count++;
 			}
 		}
@@ -10344,11 +16245,22 @@ int dijun_vdi_wb_commit_offline(struct dijun_wb_engine *wb,
 		}
 		if (rc != 0)
 			break;
+		if (lc.fd >= 0) {
+			sync_linear_rgb_dmabuf_for_device(lc.fd, lc.format, lc.modifier,
+				lc.acquire_fence_fd, lc.dmabuf_sync_skip, lc.dmabuf_cpu_write);
+		}
 		plane_used[pidx] = 1;
 		p = &wb->hw_planes[pidx];
 
-		(void)create_prepq_blobs_for_layer(fb_owner, fb_owner->fd, p, &lc, is_yuv, is_10bit,
-			rch_id, &in_y2r[pidx], &in_sc[pidx], &in_tm[pidx]);
+		{
+			struct dijun_prepq_blob_plan wb_plan;
+
+			(void)create_prepq_blobs_for_layer(fb_owner, fb_owner->fd, p, &lc, is_yuv,
+				is_10bit, rch_id, 0, &wb_plan);
+			in_y2r[pidx] = wb_plan.y2r_blob;
+			in_sc[pidx] = wb_plan.scaler_blob;
+			in_tm[pidx] = wb_plan.tm_blob;
+		}
 
 		rc = request_add(&wb_vdi_proxy, &req, p->id, p->fb_id_prop, in_fbs[pidx]);
 		if (rc == 0)
@@ -10408,7 +16320,18 @@ int dijun_vdi_wb_commit_offline(struct dijun_wb_engine *wb,
 			if (p->ext_state_prop != 0u)
 				rc = request_add(&wb_vdi_proxy, &req, p->id, p->ext_state_prop,
 					(uint64_t)(uintptr_t)&wb->plane_ext[pidx]);
-			if (rc == 0 && p->cmdlist_node_id_prop != 0u && rch_id >= 0)
+			if (rc == 0 && rch_id >= 0 && rch_id < (int32_t)DIJUN_RCH_COUNT) {
+				if (p->rch_id_prop != 0u) {
+					rc = request_add(&wb_vdi_proxy, &req, p->id, p->rch_id_prop,
+						(uint64_t)(uint32_t)rch_id);
+				} else if (!fb_owner->rch_id_prop_absent_logged) {
+					fb_owner->rch_id_prop_absent_logged = 1u;
+					vdi_log("plane-rch-id-prop absent on wb1 plane=%u rch=%d (fail-soft skip)",
+						p->id, rch_id);
+				}
+			}
+			if (rc == 0 && p->cmdlist_node_id_prop != 0u && rch_id >= 0 &&
+			    rch_id < (int32_t)DIJUN_RCH_COUNT)
 				rc = request_add(&wb_vdi_proxy, &req, p->id, p->cmdlist_node_id_prop,
 					dijun_dpu_encode_rch_cmdlist_prop((uint8_t)rch_id));
 			if (rc == 0 && p->sharefd_prop != 0u)
@@ -10564,14 +16487,13 @@ void dijun_vdi_phaseb_sample_env(struct dijun_vdi_phaseb_env *env)
 	fd = dijun_sys_open_ro(DIJUN_PERF_STATUS_PATH);
 	if (fd >= 0) {
 		uint64_t age_ms = 0ull;
-		char pbuf[2048];
+		char pbuf[DIJUN_VDI_CONF_BUF_BYTES];
 		long n = 0;
 
 		if (dijun_sys_file_age_ms(fd, &age_ms) == 0 &&
 		    age_ms <= (uint64_t)env->conf.perf_status_max_age_ms) {
-			n = dijun_sys_read(fd, pbuf, sizeof(pbuf) - 1u);
+			n = dijun_read_conf_full(fd, pbuf, sizeof(pbuf), "perf_daemon.status", NULL);
 			if (n > 0) {
-				pbuf[n] = '\0';
 				env->perf_status_fresh = 1;
 				env->perf_interactive_locked =
 					parse_perf_status_interactive(pbuf, n);
@@ -10739,15 +16661,19 @@ uint32_t dijun_vdi_ltpo_recommend_hz(struct dijun_vdi *v, uint64_t now_ns)
 	if (now_ns == 0ull)
 		now_ns = dijun_sys_now_ns();
 
-	/* 1. Touch boost < 1500ms -> immediate 120Hz */
+	/* 1. Touch boost < 1500ms -> immediate 120Hz (clamped by Screen-ON thermal Hz cap) */
 	if (v->ltpo_last_touch_ns != 0ull && now_ns >= v->ltpo_last_touch_ns &&
-	    (now_ns - v->ltpo_last_touch_ns) < 1500000000ull)
-		return 120u;
+	    (now_ns - v->ltpo_last_touch_ns) < 1500000000ull) {
+		uint32_t hz_cap = dijun_vdi_thermal_effective_hz_cap(v);
+		return (hz_cap > 0u && hz_cap < 120u) ? hz_cap : 120u;
+	}
 
 	/* 2. Active video playback (frame seen within last 250ms) -> locked integer-multiple Hz */
 	if (v->ltpo_last_video_pts_ns != 0ull && now_ns >= v->ltpo_last_video_pts_ns &&
-	    (now_ns - v->ltpo_last_video_pts_ns) <= 250000000ull && v->ltpo_locked_hz > 0u)
-		return v->ltpo_locked_hz;
+	    (now_ns - v->ltpo_last_video_pts_ns) <= 250000000ull && v->ltpo_locked_hz > 0u) {
+		uint32_t hz_cap = dijun_vdi_thermal_effective_hz_cap(v);
+		return (hz_cap > 0u && v->ltpo_locked_hz > hz_cap) ? hz_cap : v->ltpo_locked_hz;
+	}
 
 	/* 3. Static reading >= 3000ms -> smooth step into 10Hz -> 1Hz (when unfused & DBV safe) */
 	last_act_ns = v->ltpo_last_touch_ns > v->ltpo_last_video_pts_ns ?
@@ -10766,7 +16692,11 @@ uint32_t dijun_vdi_ltpo_recommend_hz(struct dijun_vdi *v, uint64_t now_ns)
 				return 10u;
 		}
 	}
-	return v->hw_mode < v->mode_count ? v->modes[v->hw_mode].refresh : 120u;
+	{
+		uint32_t rec_hz = v->hw_mode < v->mode_count ? v->modes[v->hw_mode].refresh : 120u;
+		uint32_t hz_cap = dijun_vdi_thermal_effective_hz_cap(v);
+		return (hz_cap > 0u && rec_hz > hz_cap) ? hz_cap : rec_hz;
+	}
 }
 
 uint64_t dijun_vdi_ltpo_pack_cadence_state(const struct dijun_vdi *v)
@@ -10822,7 +16752,9 @@ static void write_phaseb_state_file(const struct dijun_vdi *v)
 		"enter_count=%u\n"
 		"leave_count=%u\n"
 		"consec_errors=%u\n"
-		"ddic_modes_found=%u\n",
+		"ddic_modes_found=%u\n"
+		"thrash_level=%u\n"
+		"hysteresis_blocks=%u\n",
 		v->phase_b_conf_enabled ? 1 : 0,
 		v->phase_b_active ? 1 : 0,
 		v->phase_b_fused ? 1 : 0,
@@ -10836,7 +16768,9 @@ static void write_phaseb_state_file(const struct dijun_vdi *v)
 		v->phase_b_enter_count,
 		v->phase_b_leave_count,
 		v->phase_b_consec_errors,
-		v->ddic_mode_count);
+		v->ddic_mode_count,
+		v->phase_b_thrash_level,
+		v->phase_b_hysteresis_blocks);
 	if (n <= 0 || n >= (int)sizeof(text))
 		return;
 	fd = dijun_sys_open_create(DIJUN_LTPO_PHASEB_STATE_PATH,
@@ -10894,22 +16828,26 @@ static int phaseb_req_add(struct dijun_vdi_atomic_req *req,
 static int phaseb_add_plane_props_self(const struct dijun_vdi *v,
 	struct dijun_vdi_phaseb_job *job, uint32_t plane_idx, uint32_t plane_id,
 	uint32_t ext_prop, uint32_t sharefd_prop, uint32_t sram_prop,
-	uint32_t cmdlist_prop, int32_t rch_id, int is_linear_planar_yuv)
+	uint32_t rch_id_prop, uint32_t cmdlist_prop, int32_t rch_id,
+	int is_linear_planar_yuv, int is_10bit, int32_t width, int32_t dma_fd)
 {
 	uint32_t slot = plane_idx < DIJUN_VDI_MAX_PLANES ? plane_idx : 0u;
 	int rc = 0;
 
 	memset(&job->plane_ext[slot], 0, sizeof(job->plane_ext[slot]));
-	job->plane_ext[slot].axi_id = 0u;
+	job->plane_ext[slot].axi_id = (v->is_external || width >= 3840 || is_10bit) ? 1u : 0u;
 	if (ext_prop != 0u)
 		rc = phaseb_req_add(&job->req, plane_id, ext_prop,
 			(uint64_t)(uintptr_t)&job->plane_ext[slot]);
+	if (rc == 0 && rch_id_prop != 0u && rch_id >= 0 && rch_id < (int32_t)DIJUN_RCH_COUNT)
+		rc = phaseb_req_add(&job->req, plane_id, rch_id_prop,
+			(uint64_t)(uint32_t)rch_id);
 	if (rc == 0 && cmdlist_prop != 0u && rch_id >= 0 && rch_id < (int32_t)DIJUN_RCH_COUNT)
 		rc = phaseb_req_add(&job->req, plane_id, cmdlist_prop,
 			dijun_dpu_encode_rch_cmdlist_prop((uint8_t)rch_id));
 	if (rc == 0 && sharefd_prop != 0u)
 		rc = phaseb_req_add(&job->req, plane_id, sharefd_prop,
-			(uint64_t)(int64_t)-1);
+			dma_fd >= 0 ? (uint64_t)(int64_t)dma_fd : (uint64_t)(int64_t)-1);
 	if (rc == 0 && sram_prop != 0u) {
 		job->plane_sram[slot].total_sram_size = 4096u;
 		job->plane_sram[slot].left_sram_size = is_linear_planar_yuv ? 2048u : 4096u;
@@ -10919,8 +16857,42 @@ static int phaseb_add_plane_props_self(const struct dijun_vdi *v,
 		rc = phaseb_req_add(&job->req, plane_id, sram_prop,
 			(uint64_t)(uintptr_t)&job->plane_sram[slot]);
 	}
-	(void)v;
 	return rc;
+}
+
+void dijun_vdi_phaseb_release_job_fds(struct dijun_vdi_phaseb_job *job)
+{
+	uint32_t i;
+
+	if (job == NULL)
+		return;
+	for (i = 0u; i < job->owned_fd_count && i < DIJUN_VDI_MAX_PLANES; i++) {
+		if (job->owned_fds[i] >= 0) {
+			(void)dijun_sys_close(job->owned_fds[i]);
+			job->owned_fds[i] = -1;
+		}
+	}
+	job->owned_fd_count = 0u;
+}
+
+static int phaseb_dup_res_fd(struct dijun_vdi_phaseb_job *job, int32_t res_fd,
+	int32_t *out_fd)
+{
+	int32_t dup_fd;
+
+	if (out_fd == NULL)
+		return -EINVAL;
+	*out_fd = -1;
+	if (res_fd < 0)
+		return 0;
+	if (job == NULL || job->owned_fd_count >= DIJUN_VDI_MAX_PLANES)
+		return -EMFILE;
+	dup_fd = dijun_sys_dup_cloexec(res_fd);
+	if (dup_fd < 0)
+		return -(errno != 0 ? errno : EBADF);
+	job->owned_fds[job->owned_fd_count++] = dup_fd;
+	*out_fd = dup_fd;
+	return 0;
 }
 
 static int phaseb_build_atomic_req(const struct dijun_vdi *v,
@@ -10932,6 +16904,9 @@ static int phaseb_build_atomic_req(const struct dijun_vdi *v,
 
 	memset(&job->req, 0, sizeof(job->req));
 	memset(&job->crtc_ext, 0, sizeof(job->crtc_ext));
+	for (i = 0u; i < DIJUN_VDI_MAX_PLANES; i++)
+		job->owned_fds[i] = -1;
+	job->owned_fd_count = 0u;
 	job->crtc_ext.mixer_type = DPU_CRTC_NONE;
 	job->crtc_ext.lm_width = v->fb_width <= 4096u ? (uint16_t)v->fb_width : 4096u;
 	job->crtc_ext.lm_height = v->fb_height <= 4096u ? (uint16_t)v->fb_height : 4096u;
@@ -10970,7 +16945,9 @@ static int phaseb_build_atomic_req(const struct dijun_vdi *v,
 			uint32_t fb_id;
 			uint32_t drm_fmt;
 			int is_lin_yuv;
+			int is_10bit;
 			int32_t rch_id;
+			int32_t res_fd;
 
 			if (lc->plane_index >= v->hw_plane_count || plane_used[lc->plane_index])
 				continue;
@@ -10982,7 +16959,18 @@ static int phaseb_build_atomic_req(const struct dijun_vdi *v,
 			p = &v->hw_planes[lc->plane_index];
 			drm_fmt = dijun_vdi_pixel_format_to_drm(lc->format, NULL);
 			is_lin_yuv = (lc->modifier == 0ull) && format_is_planar_yuv_2plane(drm_fmt);
-			rch_id = p->active_rch_id >= 0 ? p->active_rch_id : (int32_t)DIJUN_RCH_G_0;
+			is_10bit = dijun_vdi_format_is_10bit(lc->format);
+			rch_id = p->active_rch_id >= 0 ? p->active_rch_id :
+				(p->has_rch_id ? (int32_t)p->rch_id : (int32_t)DIJUN_RCH_G_0);
+			res_fd = (p->resident_fd_valid != 0u && p->resident_fd >= 0) ?
+				p->resident_fd : -1;
+			{
+				int32_t dup_res_fd = -1;
+				rc = phaseb_dup_res_fd(job, res_fd, &dup_res_fd);
+				res_fd = dup_res_fd;
+			}
+			if (rc != 0)
+				break;
 
 			rc = phaseb_req_add(&job->req, p->id, p->fb_id_prop, fb_id);
 			if (rc == 0)
@@ -11024,10 +17012,41 @@ static int phaseb_build_atomic_req(const struct dijun_vdi *v,
 			if (rc == 0 && p->acquire_fence_fd_prop != 0u)
 				rc = phaseb_req_add(&job->req, p->id, p->acquire_fence_fd_prop,
 					(uint64_t)(int64_t)-1);
+			if (rc == 0 && p->prepq_y2r_en_prop != 0u) {
+				uint32_t y2r_blob = p->prepq_y2r_prop != 0u ?
+					p->active_y2r_blob : 0u;
+
+				rc = phaseb_req_add(&job->req, p->id, p->prepq_y2r_en_prop,
+					y2r_blob ? 1ull : 0ull);
+				if (rc == 0 && y2r_blob != 0u)
+					rc = phaseb_req_add(&job->req, p->id, p->prepq_y2r_prop,
+						y2r_blob);
+			}
+			if (rc == 0 && p->prepq_scaler_en_prop != 0u) {
+				uint32_t sc_blob = p->prepq_scaler_prop != 0u ?
+					p->active_scaler_blob : 0u;
+
+				rc = phaseb_req_add(&job->req, p->id, p->prepq_scaler_en_prop,
+					sc_blob ? 1ull : 0ull);
+				if (rc == 0 && sc_blob != 0u)
+					rc = phaseb_req_add(&job->req, p->id, p->prepq_scaler_prop,
+						sc_blob);
+			}
+			if (rc == 0 && p->prepq_tm_en_prop != 0u) {
+				uint32_t tm_blob = p->prepq_tm_prop != 0u ?
+					p->active_tm_blob : 0u;
+
+				rc = phaseb_req_add(&job->req, p->id, p->prepq_tm_en_prop,
+					tm_blob ? 1ull : 0ull);
+				if (rc == 0 && tm_blob != 0u)
+					rc = phaseb_req_add(&job->req, p->id, p->prepq_tm_prop,
+						tm_blob);
+			}
 			if (rc == 0)
 				rc = phaseb_add_plane_props_self(v, job, lc->plane_index, p->id,
 					p->ext_state_prop, p->sharefd_prop, p->sram_prop,
-					p->cmdlist_node_id_prop, rch_id, is_lin_yuv);
+					p->rch_id_prop, p->cmdlist_node_id_prop, rch_id,
+					is_lin_yuv, is_10bit, lc->width, res_fd);
 		}
 	}
 	if (!attached_any && rc == 0) {
@@ -11036,12 +17055,28 @@ static int phaseb_build_atomic_req(const struct dijun_vdi *v,
 				v->splash_fb_id[0] : v->fb_id[0]);
 
 		if (fb_id != 0u) {
+			uint32_t rch_prop = v->hw_plane_count > 0u ?
+				v->hw_planes[0].rch_id_prop : 0u;
 			uint32_t cmd_prop = v->hw_plane_count > 0u ?
 				v->hw_planes[0].cmdlist_node_id_prop : 0u;
 			uint32_t sram_prop = v->hw_plane_count > 0u ?
 				v->hw_planes[0].sram_prop : 0u;
 			int32_t def_rch = v->last_client_rch_id >= 0 ?
-				v->last_client_rch_id : (int32_t)DIJUN_RCH_G_0;
+				v->last_client_rch_id :
+				((v->hw_plane_count > 0u && !v->has_cmdlist_rch_pool &&
+				  v->hw_planes[0].has_rch_id) ?
+					(int32_t)v->hw_planes[0].rch_id :
+					(int32_t)DIJUN_RCH_G_0);
+			int32_t client_res_fd = (fb_id == v->active_client_fb &&
+				v->active_client_fd_valid != 0u && v->active_client_fd >= 0) ?
+				v->active_client_fd : -1;
+			{
+				int32_t dup_client_fd = -1;
+				rc = phaseb_dup_res_fd(job, client_res_fd, &dup_client_fd);
+				client_res_fd = dup_client_fd;
+			}
+			int client_10bit = (fb_id == v->active_client_fb) ?
+				dijun_vdi_format_is_10bit(v->last_client_format) : 0;
 
 			rc = phaseb_req_add(&job->req, v->plane_id, v->plane_fb_id_prop, fb_id);
 			if (rc == 0)
@@ -11068,20 +17103,42 @@ static int phaseb_build_atomic_req(const struct dijun_vdi *v,
 				rc = phaseb_req_add(&job->req, v->plane_id, v->plane_crtc_h_prop,
 					v->fb_height);
 			if (rc == 0 && v->hw_plane_count > 0u) {
-				if (v->hw_planes[0].zpos_prop != 0u)
+				const struct dijun_vdi_plane *p0 = &v->hw_planes[0];
+
+				if (p0->zpos_prop != 0u)
 					rc = phaseb_req_add(&job->req, v->plane_id,
-						v->hw_planes[0].zpos_prop, 0ull);
-				if (rc == 0 && v->hw_planes[0].acquire_fence_fd_prop != 0u)
+						p0->zpos_prop, 0ull);
+				if (rc == 0 && p0->acquire_fence_fd_prop != 0u)
 					rc = phaseb_req_add(&job->req, v->plane_id,
-						v->hw_planes[0].acquire_fence_fd_prop,
+						p0->acquire_fence_fd_prop,
 						(uint64_t)(int64_t)-1);
+				if (rc == 0 && p0->prepq_y2r_en_prop != 0u)
+					rc = phaseb_req_add(&job->req, v->plane_id,
+						p0->prepq_y2r_en_prop, 0ull);
+				if (rc == 0 && p0->prepq_scaler_en_prop != 0u) {
+					uint32_t sc_blob = (fb_id == v->active_client_fb &&
+						p0->prepq_scaler_prop != 0u) ?
+						p0->active_scaler_blob : 0u;
+
+					rc = phaseb_req_add(&job->req, v->plane_id,
+						p0->prepq_scaler_en_prop, sc_blob ? 1ull : 0ull);
+					if (rc == 0 && sc_blob != 0u)
+						rc = phaseb_req_add(&job->req, v->plane_id,
+							p0->prepq_scaler_prop, sc_blob);
+				}
+				if (rc == 0 && p0->prepq_tm_en_prop != 0u)
+					rc = phaseb_req_add(&job->req, v->plane_id,
+						p0->prepq_tm_en_prop, 0ull);
 			}
 			if (rc == 0)
 				rc = phaseb_add_plane_props_self(v, job, 0u, v->plane_id,
 					v->plane_ext_state_prop, v->plane_sharefd_prop,
-					sram_prop, cmd_prop, def_rch, 0);
+					sram_prop, rch_prop, cmd_prop, def_rch, 0,
+					client_10bit, (int32_t)v->fb_width, client_res_fd);
 		}
 	}
+	if (rc != 0)
+		dijun_vdi_phaseb_release_job_fds(job);
 	return rc;
 }
 
@@ -11148,6 +17205,40 @@ static void phaseb_trip_fuse_locked(struct dijun_vdi *v, uint32_t reason,
 	write_phaseb_state_file(v);
 }
 
+#define DIJUN_PHASEB_SHORT_DWELL_MS 3000ull
+#define DIJUN_PHASEB_THRASH_DECAY_MS 15000ull
+#define DIJUN_PHASEB_COOLDOWN_CAP_MS 10000ull
+#define DIJUN_PHASEB_MAX_THRASH_LEVEL 4u
+
+static uint64_t phaseb_now_ms_nonzero(void)
+{
+	int raw_now = dijun_sys_now_ms();
+
+	return raw_now >= 0 ? ((uint64_t)(uint32_t)raw_now + 1ull) : 0ull;
+}
+
+static void phaseb_record_leave_dwell(struct dijun_vdi *v)
+{
+	uint64_t now_ms = phaseb_now_ms_nonzero();
+
+	if (v == NULL || now_ms == 0ull)
+		return;
+	v->phase_b_last_leave_ms = now_ms;
+	if (v->phase_b_last_enter_ms > 0ull && now_ms >= v->phase_b_last_enter_ms) {
+		uint64_t dwell_ms = now_ms - v->phase_b_last_enter_ms;
+
+		if (dwell_ms < DIJUN_PHASEB_SHORT_DWELL_MS) {
+			if (v->phase_b_thrash_level < DIJUN_PHASEB_MAX_THRASH_LEVEL)
+				v->phase_b_thrash_level++;
+			v->phase_b_last_thrash_ms = now_ms;
+		} else {
+			v->phase_b_thrash_level = 0u;
+			v->phase_b_last_thrash_ms = 0ull;
+		}
+	}
+	v->phase_b_last_enter_ms = 0ull;
+}
+
 int dijun_vdi_phaseb_prepare_job(struct dijun_vdi *v,
 	const struct dijun_vdi_phaseb_env *env,
 	int dp_active, int wb_active,
@@ -11171,24 +17262,17 @@ int dijun_vdi_phaseb_prepare_job(struct dijun_vdi *v,
 		return DIJUN_PHASEB_ACTION_NONE;
 
 	/* Refresh runtime policy thresholds (preserving permanent phase_b_fused!) */
-	v->phase_b_conf_enabled = (env->conf.conf_present && env->conf.phase_b_vrr != 0) ? 1 : 0;
-	v->ltpo_idle_stepdown_enabled = (env->conf.conf_present && env->conf.idle_stepdown != 0) ? 1 : 0;
-	v->phase_b_idle_ms = env->conf.idle_ms;
-	eff_min_bl = env->conf.min_bl_threshold >= DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD ?
-		env->conf.min_bl_threshold : DIJUN_LTPO_IC_DIMMING_DBV_THRESHOLD;
-	v->phase_b_min_bl_threshold = eff_min_bl;
-	v->phase_b_fuse_timeout_us = env->conf.fuse_timeout_ms * 1000u;
-	v->phase_b_max_consec_errors = env->conf.max_consec_errors;
-	if (env->conf.has_mode_down_debounce_ms) {
-		v->mode_down_debounce_ms = env->conf.mode_down_debounce_ms;
-		v->mode_down_debounce_configured = 1;
-	}
+	dijun_vdi_apply_ltpo_conf(v, &env->conf, 0);
+	eff_min_bl = v->phase_b_min_bl_threshold;
 
-	/* Never touch DRM when panel is off, in DOZE/AOD, or handoff incomplete */
+	/* Never touch DRM when panel is off, in DOZE/AOD, PRE_ON, or handoff incomplete */
 	if (!v->powered_on || v->power_mode != DPU_POWER_MODE_ON ||
-	    v->aod_active || !v->handoff_done) {
+	    v->aod_active || v->pre_on_active || !v->handoff_done) {
 		if (v->phase_b_active)
 			phaseb_clear_active_fields(v);
+		v->phase_b_last_enter_ms = 0ull;
+		v->phase_b_thrash_level = 0u;
+		v->phase_b_last_thrash_ms = 0ull;
 		return DIJUN_PHASEB_ACTION_NONE;
 	}
 
@@ -11223,10 +17307,34 @@ int dijun_vdi_phaseb_prepare_job(struct dijun_vdi *v,
 			gates_ok = 0;
 			leave_reason = "active";
 		} else {
+			uint64_t eff_idle_ms = (uint64_t)env->conf.idle_ms;
+
+			if (v->phase_b_last_thrash_ms > 0ull &&
+			    (now_ms < v->phase_b_last_thrash_ms ||
+			     (now_ms - v->phase_b_last_thrash_ms) >= DIJUN_PHASEB_THRASH_DECAY_MS)) {
+				v->phase_b_thrash_level = 0u;
+				v->phase_b_last_thrash_ms = 0ull;
+			}
+			if (!v->phase_b_active && v->phase_b_thrash_level > 0u) {
+				uint64_t scaled = eff_idle_ms;
+
+				if (scaled < DIJUN_PHASEB_COOLDOWN_CAP_MS)
+					scaled = eff_idle_ms << v->phase_b_thrash_level;
+				if (scaled > DIJUN_PHASEB_COOLDOWN_CAP_MS)
+					scaled = DIJUN_PHASEB_COOLDOWN_CAP_MS;
+				if (scaled > eff_idle_ms)
+					eff_idle_ms = scaled;
+			}
 			idle_elapsed_ms = now_ms - v->phase_b_last_activity_ms;
-			if (idle_elapsed_ms < (uint64_t)env->conf.idle_ms) {
+			if (idle_elapsed_ms < eff_idle_ms) {
 				gates_ok = 0;
-				leave_reason = "not-idle";
+				if (!v->phase_b_active && v->phase_b_thrash_level > 0u &&
+				    idle_elapsed_ms >= (uint64_t)env->conf.idle_ms) {
+					leave_reason = "thrash-cooldown";
+					v->phase_b_hysteresis_blocks++;
+				} else {
+					leave_reason = "not-idle";
+				}
 			}
 		}
 	}
@@ -11287,8 +17395,10 @@ void dijun_vdi_phaseb_execute_job(struct dijun_vdi_phaseb_job *job)
 	uint64_t ms_us;
 	int err = 0;
 
-	if (job == NULL || job->action == DIJUN_PHASEB_ACTION_NONE || job->fd < 0)
+	if (job == NULL || job->action == DIJUN_PHASEB_ACTION_NONE || job->fd < 0) {
+		dijun_vdi_phaseb_release_job_fds(job);
 		return;
+	}
 
 	job->ioctl_rc = 0;
 	job->ioctl_errno = 0;
@@ -11306,6 +17416,7 @@ void dijun_vdi_phaseb_execute_job(struct dijun_vdi_phaseb_job *job)
 		if (io(job->fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob, &err) != 0) {
 			job->ioctl_rc = -err;
 			job->ioctl_errno = err;
+			dijun_vdi_phaseb_release_job_fds(job);
 			return;
 		}
 		job->created_blob_id = blob.blob_id;
@@ -11352,6 +17463,7 @@ void dijun_vdi_phaseb_execute_job(struct dijun_vdi_phaseb_job *job)
 	ns_us = (t1_ns >= t0_ns) ? ((t1_ns - t0_ns) / 1000ull) : 0ull;
 	ms_us = (t1_ms > t0_ms) ? ((uint64_t)(uint32_t)(t1_ms - t0_ms) * 1000ull) : 0ull;
 	job->elapsed_us = (ms_us > ns_us) ? ms_us : ns_us;
+	dijun_vdi_phaseb_release_job_fds(job);
 }
 
 int dijun_vdi_phaseb_complete_job(struct dijun_vdi *v,
@@ -11388,12 +17500,16 @@ int dijun_vdi_phaseb_complete_job(struct dijun_vdi *v,
 		if (job->committed_frame_no > v->xring_frame_no)
 			v->xring_frame_no = job->committed_frame_no;
 		if (job->action == DIJUN_PHASEB_ACTION_ENTER) {
+			int was_active = v->phase_b_active;
+
 			v->phase_b_active = 1;
 			v->phase_b_active_ddic_idx = job->target_ddic_idx;
 			v->phase_b_active_hskew = job->target_hskew;
 			v->phase_b_active_ddic_hz = job->target_ddic_hz;
 			v->phase_b_active_blob = job->target_blob_id;
 			v->phase_b_enter_count++;
+			if (!was_active)
+				v->phase_b_last_enter_ms = phaseb_now_ms_nonzero();
 			state_changed = 1;
 			if (v->phase_b_enter_count <= DIJUN_VDI_FRAME_LOG_BURST ||
 			    (v->phase_b_enter_count % 50u) == 0u) {
@@ -11402,8 +17518,9 @@ int dijun_vdi_phaseb_complete_job(struct dijun_vdi *v,
 					(unsigned long long)job->elapsed_us, job->reason);
 			}
 		} else if (job->action == DIJUN_PHASEB_ACTION_LEAVE) {
-			phaseb_clear_active_fields(v);
+			phaseb_record_leave_dwell(v);
 			v->phase_b_leave_count++;
+			phaseb_clear_active_fields(v);
 			state_changed = 1;
 			if (v->phase_b_leave_count <= DIJUN_VDI_FRAME_LOG_BURST ||
 			    (v->phase_b_leave_count % 50u) == 0u) {
@@ -11548,8 +17665,9 @@ int dijun_vdi_phaseb_restore_normal(struct dijun_vdi *v,
 		fuse_limit_us = v->phase_b_fuse_timeout_us > 0u ?
 			v->phase_b_fuse_timeout_us : (DIJUN_LTPO_PHASEB_DEFAULT_FUSE_MS * 1000u);
 		if (sync_rc == 0) {
-			phaseb_clear_active_fields(v);
+			phaseb_record_leave_dwell(v);
 			v->phase_b_leave_count++;
+			phaseb_clear_active_fields(v);
 		}
 		if (total_us > (uint64_t)fuse_limit_us) {
 			phaseb_trip_fuse_locked(v, DIJUN_PHASEB_FUSE_LATENCY, total_us,

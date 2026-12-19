@@ -348,7 +348,8 @@ void TestT2DispParamDecimalAndNoIoctl27_34()
 	      std::strstr(mock_logs(), "mi-disp-param-err") != nullptr,
 	      "T2: disp_param write failure checked, counted & logged");
 
-	/* Unconditional suppression of invalid OS4 ioctl 27 / 34 */
+	/* R4P10 P1-09: Unverified mi_disp cmd 27 (PEAK_HDR_MODE) stays default-disabled;
+	 * explicit opt-in enforces BRI>0 gate + clean 0 reset on clear_hdr_metadata. */
 	g_mock.mock_mi_disp_param_present = 1;
 	g_mock.mock_mi_doze_present = 1;
 	check(dijun_vdi_power_on(&v) == 0, "T2: re-power ON ok");
@@ -364,15 +365,20 @@ void TestT2DispParamDecimalAndNoIoctl27_34()
 	hdr.dyn_data[0] = 0x81u;
 	hdr.dyn_data[1] = 0x01u;
 	hdr.dyn_data[2] = 0x1Bu;
-	check(dijun_vdi_set_hdr_metadata(&v, &hdr) == 0, "T2: set_hdr_metadata ok");
-	check(g_mock.mi_disp_feat_calls == 0 &&
-	      g_mock.peak_hdr_ioctl_calls == 0 &&
-	      g_mock.spatial_dap_status_ioctl_calls == 0 &&
-	      v.peak_hdr_hw_enabled == 0 &&
+	check(dijun_vdi_set_hdr_metadata(&v, &hdr) == 0, "T2: set_hdr_metadata ok (default disabled)");
+	check(g_mock.peak_hdr_ioctl_calls == 0 && v.peak_hdr_hw_enabled == 0,
+	      "T2/P1-09: default-disabled state emits ZERO ioctl 27");
+	dijun_vdi_set_mi_disp_hdr_feat_optin(&v, 1);
+	check(dijun_vdi_set_hdr_metadata(&v, &hdr) == 0, "T2: set_hdr_metadata ok (explicit opt-in)");
+	check(g_mock.peak_hdr_ioctl_calls == 1 &&
+	      g_mock.peak_hdr_cur_val == 1 &&
+	      g_mock.peak_hdr_violation_on_bri0 == 0 &&
+	      v.peak_hdr_hw_enabled == 1 &&
 	      v.spatial_dap_status_hw_enabled == 0,
-	      "T2: invalid OS4 ioctl 27 & 34 unconditionally suppressed (0 calls)");
+	      "T2: opt-in BRI>0 Peak HDR activates ioctl 27=1 with zero BRI=0 violation");
 	dijun_vdi_clear_hdr_metadata(&v);
-	check(g_mock.mi_disp_feat_calls == 0, "T2: clear_hdr_metadata also emits 0 ioctl 27/34");
+	check(g_mock.peak_hdr_cur_val == 0 && v.peak_hdr_hw_enabled == 0,
+	      "T2: clear_hdr_metadata cleanly resets ioctl 27=0");
 
 	dijun_vdi_fini(&v);
 }
@@ -836,7 +842,7 @@ void TestT6LtpoConfAndDbv410_411Boundary()
 	const char *confPaths[] = {
 		"configs/ltpo_modes.conf",
 		"bsp/display-vdi/configs/ltpo_modes.conf",
-		"src/uniohos-bsp/bsp/display-vdi/configs/ltpo_modes.conf",
+		"src/paeoniaos-bsp/bsp/display-vdi/configs/ltpo_modes.conf",
 	};
 	bool foundConf = false;
 	for (const char *cp : confPaths) {
@@ -1214,8 +1220,10 @@ void TestT8AodIpcDacSymlinkAndTsan()
 	/* (e) Concurrent TSan stress: IPC sender thread vs main power/DOZE/gamut/transform calls */
 	check(dijun_vdi_rebind_aod_ipc_for_test(sockPath.c_str(), nullptr) == 0, "T8e: rebind ok");
 	std::atomic<bool> stop{false};
+	std::atomic<bool> senderStarted{false};
 	std::atomic<int> sentOk{0};
 	std::thread sender([&]() {
+		senderStarted.store(true, std::memory_order_release);
 		for (uint32_t i = 0; i < 16u && !stop.load(std::memory_order_relaxed); i++) {
 			struct dijun_aod_ipc_msg m{};
 			m.magic = DIJUN_AOD_IPC_MAGIC;
@@ -1228,6 +1236,8 @@ void TestT8AodIpcDacSymlinkAndTsan()
 			dijun_vdi_ltpo_daily_step_for_test();
 		}
 	});
+	while (!senderStarted.load(std::memory_order_acquire))
+		std::this_thread::yield();
 	const float warm[9] = {0.92f, 0.f, 0.f, 0.f, 0.88f, 0.f, 0.f, 0.f, 0.76f};
 	ReleaseWakeGate();
 	for (int i = 0; i < 8; i++) {
@@ -1239,6 +1249,8 @@ void TestT8AodIpcDacSymlinkAndTsan()
 			(void)SetDisplayPowerStatus(0, V1_0::POWER_STATUS_ON);
 		}
 	}
+	for (int spin = 0; spin < 200 && sentOk.load(std::memory_order_relaxed) == 0; spin++)
+		std::this_thread::yield();
 	stop.store(true, std::memory_order_relaxed);
 	sender.join();
 	check(sentOk.load() > 0, "T8e: concurrent AOD IPC sender delivered messages cleanly");

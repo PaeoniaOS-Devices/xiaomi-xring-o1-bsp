@@ -24,7 +24,7 @@ w49d_t2_coldboot_apply() {
     _w49d_aod_upgrade=0
     if [ ! -s "$W49D_AOD_CONF" ]; then
         _w49d_aod_upgrade=1
-    elif ! grep -qaE "(^|[[:space:]])(force_off=1|force_aod_off=1|AOD=OFF)([[:space:]]|$)" "$W49D_AOD_CONF" 2>/dev/null; then
+    elif ! grep -qaE "^[[:space:]]*(force_off=1|force_aod_off=1|AOD=OFF)([[:space:]]|$)" "$W49D_AOD_CONF" 2>/dev/null; then
         if grep -qaE "wave43_aod_default_off|baseline\.3 Addon #2" "$W49D_AOD_CONF" 2>/dev/null; then
             _w49d_aod_upgrade=1
         elif grep -qaE "^[[:space:]]*enabled=0[[:space:]]*$" "$W49D_AOD_CONF" 2>/dev/null; then
@@ -61,15 +61,16 @@ EOF
         fi
     done
 
-    # 3. DEF-15: Refresh stale mode_down_debounce_ms=1200 in /data/vendor/dijun/ltpo_modes.conf
-    #    in-place (without sed -i inode swap) so HGM single-point debounce takes effect immediately.
+    # 3. DEF-15 + R4P9 P1-01: Seed ltpo_modes.conf from synced default template if absent;
+    #    for existing files, defer field-level safe migration to dijun_data_seed (preserves user keys).
     W49D_LTPO_CONF="$W49D_VDI_DIR/ltpo_modes.conf"
-    W49D_LTPO_DEF="${W49D_T2_ROOT}/vendor/etc/display/ltpo_modes.conf"
-    if [ -r "$W49D_LTPO_DEF" ]; then
-        if [ ! -s "$W49D_LTPO_CONF" ] || grep -qaE "^mode_down_debounce_ms=1200$" "$W49D_LTPO_CONF" 2>/dev/null; then
-            cat "$W49D_LTPO_DEF" > "$W49D_LTPO_CONF" 2>/dev/null || true
-            chmod 0644 "$W49D_LTPO_CONF" 2>/dev/null || true
-        fi
+    W49D_LTPO_DEF="${W49D_T2_ROOT}/vendor/etc/dijun/ltpo_modes.conf.default"
+    if [ ! -r "$W49D_LTPO_DEF" ]; then
+        W49D_LTPO_DEF="${W49D_T2_ROOT}/vendor/etc/display/ltpo_modes.conf"
+    fi
+    if [ -r "$W49D_LTPO_DEF" ] && [ ! -s "$W49D_LTPO_CONF" ]; then
+        cat "$W49D_LTPO_DEF" > "$W49D_LTPO_CONF" 2>/dev/null || true
+        chmod 0644 "$W49D_LTPO_CONF" 2>/dev/null || true
     fi
 
     # 4. DEF-02: Unconditional post-boot enable_touch_raw=0 LBP activation guard

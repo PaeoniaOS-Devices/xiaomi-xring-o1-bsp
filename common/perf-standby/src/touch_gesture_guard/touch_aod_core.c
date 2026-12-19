@@ -61,6 +61,58 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
     return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
 }
 
+int touch_aod_rate_limiter_check(touch_rate_limiter_t *lim, uint64_t now_ms,
+                                 uint64_t cooldown_ms, uint64_t window_ms,
+                                 uint8_t max_in_window, uint64_t lockout_ms) {
+    if (!lim) return TOUCH_RATE_DROP_FUSE_LOCKED;
+    uint8_t cap = max_in_window;
+    if (cap == 0U || cap > TOUCH_WAKEUP_RATE_MAX_IN_WINDOW) {
+        cap = TOUCH_WAKEUP_RATE_MAX_IN_WINDOW;
+    }
+
+    /* Active protective fuse lockout (also holds Fail-Closed on backward clocks) */
+    if (lim->lockout_until_ms > 0ULL) {
+        if (now_ms < lim->lockout_until_ms) {
+            lim->fuse_drops++;
+            return TOUCH_RATE_DROP_FUSE_LOCKED;
+        }
+        lim->lockout_until_ms = 0ULL;
+    }
+
+    /* Minimum inter-event cooldown; non-monotonic timestamp is Fail-Closed rejected */
+    if (lim->has_last) {
+        if (now_ms < lim->last_ms || (now_ms - lim->last_ms) < cooldown_ms) {
+            lim->debounce_drops++;
+            return TOUCH_RATE_DROP_COOLDOWN;
+        }
+    }
+
+    /* Prune timestamps strictly outside the sliding window [now_ms - window_ms + 1 .. now_ms] */
+    uint8_t kept = 0U;
+    uint8_t cur_cnt = (lim->window_count <= TOUCH_WAKEUP_RATE_MAX_IN_WINDOW)
+                          ? lim->window_count
+                          : TOUCH_WAKEUP_RATE_MAX_IN_WINDOW;
+    for (uint8_t i = 0U; i < cur_cnt; ++i) {
+        uint64_t ts = lim->window_ts[i];
+        if (now_ms < ts || (now_ms - ts) < window_ms) {
+            lim->window_ts[kept++] = ts;
+        }
+    }
+    lim->window_count = kept;
+
+    if (kept >= cap) {
+        lim->lockout_until_ms = sat_add_u64(now_ms, lockout_ms);
+        lim->fuse_trips++;
+        lim->fuse_drops++;
+        return TOUCH_RATE_DROP_FUSE_TRIPPED;
+    }
+
+    lim->window_ts[lim->window_count++] = now_ms;
+    lim->last_ms = now_ms;
+    lim->has_last = 1U;
+    return TOUCH_RATE_ALLOW;
+}
+
 int touch_aod_is_valid_report_rate(int32_t hz) {
     return (hz == 60 || hz == 68 || hz == 120 ||
             hz == 135 || hz == 240 || hz == 300) ? 1 : 0;
@@ -318,7 +370,10 @@ static int write_inplace_file(const char *path, const char *body) {
         }
         off += (size_t)w;
     }
-    (void)ftruncate(fd, (off_t)len);
+    if (ftruncate(fd, (off_t)len) != 0) {
+        close(fd);
+        return -1;
+    }
     close(fd);
     return 0;
 }
@@ -515,10 +570,11 @@ static int send_xm_touch_mode(touch_aod_ctx_t *ctx, uint16_t mode, int32_t val) 
     return (saved_err > 0) ? -saved_err : -EIO;
 }
 
-static void emit_key(touch_aod_ctx_t *ctx, uint16_t key_code) {
+static int emit_key(touch_aod_ctx_t *ctx, uint16_t key_code) {
     if (ctx->key_hook) {
-        (void)ctx->key_hook(key_code, ctx->key_user);
+        return ctx->key_hook(key_code, ctx->key_user);
     }
+    return 0;
 }
 
 void touch_aod_init(touch_aod_ctx_t *ctx, const char *vendor_dir,
@@ -554,7 +610,7 @@ void touch_aod_init(touch_aod_ctx_t *ctx, const char *vendor_dir,
     ctx->policy.fastchg_antinoise_auto = 1U;
     ctx->policy.pocket_lux_max = AOD_DEFAULT_POCKET_LUX_MAX;
     ctx->policy.nonui_pocket_mode = 1U; /* Preserve FOD longpress by default */
-    ctx->policy.forward_wakeup_uinput = 1U;
+    ctx->policy.forward_wakeup_uinput = TOUCH_DEFAULT_FORWARD_WAKEUP;
     ctx->policy.normal_report_rate_hz = XM_TOUCH_DEFAULT_REPORT_RATE;
     ctx->policy.game_report_rate_hz = XM_TOUCH_GAME_REPORT_RATE;
     ctx->policy.extra_game_pkgs[0] = '\0';
@@ -596,7 +652,7 @@ int touch_aod_reload_policy(touch_aod_ctx_t *ctx) {
     ctx->policy.fastchg_antinoise_auto = 1U;
     ctx->policy.pocket_lux_max = AOD_DEFAULT_POCKET_LUX_MAX;
     ctx->policy.nonui_pocket_mode = 1U;
-    ctx->policy.forward_wakeup_uinput = 1U;
+    ctx->policy.forward_wakeup_uinput = TOUCH_DEFAULT_FORWARD_WAKEUP;
     ctx->policy.normal_report_rate_hz = XM_TOUCH_DEFAULT_REPORT_RATE;
     ctx->policy.game_report_rate_hz = XM_TOUCH_GAME_REPORT_RATE;
     ctx->policy.extra_game_pkgs[0] = '\0';
@@ -616,7 +672,8 @@ int touch_aod_reload_policy(touch_aod_ctx_t *ctx) {
         ctx->policy.pocket_lux_max = plux;
         uint32_t nonui = parse_u32_kv(buf, "nonui_pocket_mode", 1U);
         ctx->policy.nonui_pocket_mode = (nonui == 2U) ? 2U : 1U;
-        ctx->policy.forward_wakeup_uinput = parse_u32_kv(buf, "forward_wakeup_uinput", 1U) ? 1U : 0U;
+        ctx->policy.forward_wakeup_uinput =
+            parse_u32_kv(buf, "forward_wakeup_uinput", TOUCH_DEFAULT_FORWARD_WAKEUP) ? 1U : 0U;
         uint32_t dur = parse_u32_kv(buf, "aod_duration_ms", 5000U);
         if (dur < 1000U) dur = 1000U;
         if (dur > 15000U) dur = 15000U;
@@ -641,6 +698,21 @@ int touch_aod_reload_policy(touch_aod_ctx_t *ctx) {
         }
     }
 
+    /* Hard OLED burn-in red-line: unattended_mode=1 unconditionally disarms single-tap AOD */
+    {
+        char p_unatt[384], ubuf[64];
+        snprintf(p_unatt, sizeof(p_unatt), "%s/unattended_mode", ctx->vendor_dir);
+        if (read_small_file(p_unatt, ubuf, sizeof(ubuf)) > 0) {
+            const char *up = ubuf;
+            while (*up == ' ' || *up == '\t' || *up == '\r' || *up == '\n') up++;
+            if ((*up == '1' && (up[1] == '\0' || up[1] == '\n' || up[1] == '\r' || up[1] == ' ' || up[1] == '\t')) ||
+                (strncmp(up, "true", 4) == 0 && (up[4] == '\0' || up[4] == '\n' || up[4] == '\r' || up[4] == ' ' || up[4] == '\t')) ||
+                (strncmp(up, "enable", 6) == 0 && (up[6] == '\0' || up[6] == '\n' || up[6] == '\r' || up[6] == ' ' || up[6] == '\t'))) {
+                ctx->policy.force_aod_off = 1U;
+            }
+        }
+    }
+
     if (read_small_file(p_tp, buf, sizeof(buf)) > 0) {
         const char *vs = NULL;
         size_t vlen = 0U;
@@ -662,7 +734,7 @@ int touch_aod_reload_policy(touch_aod_ctx_t *ctx) {
             }
         }
         if (parse_kv_line_find(buf, "forward_wakeup_uinput", &vs, &vlen)) {
-            uint64_t fw = 1ULL;
+            uint64_t fw = TOUCH_DEFAULT_FORWARD_WAKEUP;
             if (parse_ascii_u64_strict(vs, vlen, &fw) == 0 && (fw == 0ULL || fw == 1ULL)) {
                 ctx->policy.forward_wakeup_uinput = (uint8_t)fw;
             }
@@ -843,6 +915,10 @@ int touch_aod_sync_hw_modes_at(touch_aod_ctx_t *ctx, int wired_online,
                          &ctx->applied_single_tap, NULL, &any_fail, &first_err);
     (void)apply_one_mode(ctx, XM_TOUCH_MODE_DOUBLE_TAP, want_dt,
                          &ctx->applied_double_tap, NULL, &any_fail, &first_err);
+    if (!ctx->sensorhub_nonui_disabled) {
+        /* Keep AP IRQ 223 + irq_wake alive across panel suspend when FOD/DT2W are armed. */
+        (void)touch_aod_disable_sensorhub_nonui(ctx);
+    }
     (void)apply_one_mode(ctx, XM_TOUCH_MODE_EDGE_FILTER, want_edge,
                          &ctx->applied_edge_level, NULL, &any_fail, &first_err);
     (void)apply_one_mode(ctx, XM_TOUCH_MODE_NONUI, want_nonui,
@@ -1228,12 +1304,35 @@ int touch_aod_handle_gesture_key(touch_aod_ctx_t *ctx, uint16_t key_code, uint64
 
     if (key_code == TOUCH_KEY_WAKEUP) {
         if (!ctx->policy.double_tap_wake) return 2;
+        int rrc = touch_aod_rate_limiter_check(&ctx->wakeup_limiter, now_ms,
+                                               TOUCH_WAKEUP_COOLDOWN_MS,
+                                               TOUCH_WAKEUP_RATE_WINDOW_MS,
+                                               TOUCH_WAKEUP_RATE_MAX_IN_WINDOW,
+                                               TOUCH_WAKEUP_FUSE_LOCKOUT_MS);
+        ctx->wakeup_debounce_drops = ctx->wakeup_limiter.debounce_drops;
+        ctx->wakeup_fuse_trips = ctx->wakeup_limiter.fuse_trips;
+        ctx->wakeup_fuse_drops = ctx->wakeup_limiter.fuse_drops;
+        if (rrc != TOUCH_RATE_ALLOW) {
+            return 3; /* Suppressed by 400ms cooldown or 8/10s sliding-window fuse */
+        }
+        if (ctx->policy.forward_wakeup_uinput) {
+            /* R3.2-A: HarmonyOS multimodalinput drops KEY_WAKEUP (143) as Unknown key code;
+             * emit KEY_POWER (116) BEFORE mutating disp_state/dt2w_wakeups so egress screen-ON,
+             * wake-settle, and rate-limiter refusals stay strictly atomic. */
+            int erc = emit_key(ctx, TOUCH_WAKEUP_EMIT_KEY_CODE);
+            if (erc == -EAGAIN) {
+                return 3;
+            }
+            if (erc == -EBUSY || erc == -EPERM) {
+                return 4;
+            }
+            if (erc != 0) {
+                return -1;
+            }
+        }
         ctx->disp_state = AOD_DISP_SCREEN_ON;
         ctx->applied_report_rate = -1;
         ctx->dt2w_wakeups++;
-        if (ctx->policy.forward_wakeup_uinput) {
-            emit_key(ctx, TOUCH_KEY_WAKEUP);
-        }
         return 0;
     }
     return -1;
@@ -1318,11 +1417,32 @@ static int write_sysfs_existing(const char *path, const char *val) {
     return (w == (ssize_t)len) ? 0 : (saved_err ? -saved_err : -EIO);
 }
 
+int touch_aod_disable_sensorhub_nonui(touch_aod_ctx_t *ctx) {
+    if (!ctx) return -EINVAL;
+    char doze_path[384];
+    /* Binary-verified in OS4 synaptics_tcm2.ko::syna_tcm_touch_doze_analysis (0xc428..0xc434):
+     * case 11 invokes ONLY xiaomi_set_sensorhub_nonui_enable(0), preventing
+     * xiaomi_touch_suspend_work -> xiaomi_notify_sensorhub_enable() from masking AP IRQ 223
+     * and disabling irq_wake when Touch_Fod_Enable=1 (which previously killed real-time DT2W & FOD). */
+    snprintf(doze_path, sizeof(doze_path), "%s/class/touch/touch_dev/touch_doze_analysis", ctx->sysfs_root);
+    int rc = write_sysfs_existing(doze_path, "11\n");
+    if (rc == -ENOENT) {
+        snprintf(doze_path, sizeof(doze_path), "%s/sys/class/touch/touch_dev/touch_doze_analysis", ctx->sysfs_root);
+        rc = write_sysfs_existing(doze_path, "11\n");
+    }
+    if (rc == 0) {
+        ctx->sensorhub_nonui_disabled = 1U;
+        ctx->sensorhub_nonui_disables++;
+    }
+    return rc;
+}
+
 int touch_aod_coldboot_health_sync(touch_aod_ctx_t *ctx, uint64_t now_ms) {
     if (!ctx) return -EINVAL;
     char raw_path[384];
     int raw_rc;
     int irq_rc;
+    int shub_rc;
 
     /* Step 1: Unconditionally write "0\n" to enable_touch_raw even if cached value reads 0,
      * forcing syna_tcm_enable_touch_raw(0) -> REPORT_THP=0 + REPORT_TOUCH=1 (LBP) after PWR_ON. */
@@ -1335,6 +1455,9 @@ int touch_aod_coldboot_health_sync(touch_aod_ctx_t *ctx, uint64_t now_ms) {
     if (raw_rc == 0) {
         ctx->touch_raw_resets++;
     }
+
+    /* Step 1b: Disable kernel sensorhub_nonui_enable so suspend leaves AP IRQ 223 + irq_wake live. */
+    shub_rc = touch_aod_disable_sensorhub_nonui(ctx);
 
     /* Step 2: Issue DATA_MODE_62 (1011) report_rate=240 via /dev/xiaomi-touch ioctl.
      * Verified in syna_xiaomi_driver.c:1581-1586: sends CMD_MultiFunction + calls ops_enable_irq(true)
@@ -1352,7 +1475,7 @@ int touch_aod_coldboot_health_sync(touch_aod_ctx_t *ctx, uint64_t now_ms) {
         ctx->coldboot_sync_attempts++;
     }
     ctx->coldboot_sync_done = 1U;
-    return (raw_rc == 0 || irq_rc == 0) ? 0 : -ENODEV;
+    return (raw_rc == 0 || shub_rc == 0 || irq_rc == 0) ? 0 : -ENODEV;
 }
 
 void touch_aod_note_touch_activity(touch_aod_ctx_t *ctx) {
@@ -1362,7 +1485,7 @@ void touch_aod_note_touch_activity(touch_aod_ctx_t *ctx) {
 
 int touch_aod_write_state_snapshot(touch_aod_ctx_t *ctx) {
     if (!ctx) return -1;
-    char path[384], body[1536];
+    char path[384], body[2048];
     snprintf(path, sizeof(path), "%s/touch_aod.state", ctx->vendor_dir);
     snprintf(body, sizeof(body),
              "disp_state=%u\n"
@@ -1404,13 +1527,24 @@ int touch_aod_write_state_snapshot(touch_aod_ctx_t *ctx) {
              "coldboot_sync_attempts=%u\n"
              "first_touch_seen=%u\n"
              "evdev_touch_fds=%u\n"
+             "evdev_virtual_rejected=%llu\n"
+             "evdev_probe_failed=%llu\n"
              "touch_raw_resets=%llu\n"
              "touch_irq_syncs=%llu\n"
+             "sensorhub_nonui_disabled=%u\n"
+             "sensorhub_nonui_disables=%llu\n"
              "pocket_blocks=%llu\n"
              "aod_activations=%llu\n"
              "aod_auto_sleeps=%llu\n"
              "dt2w_wakeups=%llu\n"
-             "dt2s_sleeps=%llu\n",
+             "dt2s_sleeps=%llu\n"
+             "wakeup_debounce_drops=%llu\n"
+             "wakeup_fuse_trips=%llu\n"
+             "wakeup_fuse_drops=%llu\n"
+             "uinput_egress_drops=%llu\n"
+             "power_on_guard_drops=%llu\n"
+             "phys_pwrkey_guard_drops=%llu\n"
+             "wakeup_key_code=%u\n",
              (unsigned)ctx->disp_state,
              (unsigned)ctx->policy.aod_enabled,
              (unsigned)ctx->policy.force_aod_off,
@@ -1449,13 +1583,24 @@ int touch_aod_write_state_snapshot(touch_aod_ctx_t *ctx) {
              (unsigned)ctx->coldboot_sync_attempts,
              (unsigned)ctx->first_touch_seen,
              (unsigned)ctx->evdev_touch_fds,
+             (unsigned long long)ctx->evdev_virtual_rejected,
+             (unsigned long long)ctx->evdev_probe_failed,
              (unsigned long long)ctx->touch_raw_resets,
              (unsigned long long)ctx->touch_irq_syncs,
+             (unsigned)ctx->sensorhub_nonui_disabled,
+             (unsigned long long)ctx->sensorhub_nonui_disables,
              (unsigned long long)ctx->pocket_blocks,
              (unsigned long long)ctx->aod_activations,
              (unsigned long long)ctx->aod_auto_sleeps,
              (unsigned long long)ctx->dt2w_wakeups,
-             (unsigned long long)ctx->dt2s_sleeps);
+             (unsigned long long)ctx->dt2s_sleeps,
+             (unsigned long long)ctx->wakeup_debounce_drops,
+             (unsigned long long)ctx->wakeup_fuse_trips,
+             (unsigned long long)ctx->wakeup_fuse_drops,
+             (unsigned long long)ctx->uinput_egress_drops,
+             (unsigned long long)ctx->power_on_guard_drops,
+             (unsigned long long)ctx->phys_pwrkey_guard_drops,
+             (unsigned)TOUCH_WAKEUP_EMIT_KEY_CODE);
     if (strcmp(ctx->last_snapshot_body, body) == 0) {
         return 0;
     }

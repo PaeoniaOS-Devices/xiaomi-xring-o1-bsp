@@ -1395,6 +1395,108 @@ static void *tsan_worker(void *p)
     return NULL;
 }
 
+static void test_m4_p0_7_restricted_init_sh_domain(const char *wd, struct dij_sql_vtable *vt)
+{
+    char ctx_p[640], root[512], dr[576];
+    char app_db_dir[704], app_db[768], svc_db_dir[704], svc_db[768], sb_pref_dir[704], sb_xml[768];
+    snprintf(ctx_p, sizeof(ctx_p), "%s/m4_p0_7_selinux_ctx", wd);
+    snprintf(root, sizeof(root), "%s/m4_p0_7_root", wd);
+    snprintf(dr, sizeof(dr), "%s/data", root);
+    snprintf(app_db_dir, sizeof(app_db_dir), "%s/app/el1/0/database/com.ohos.settingsdata/entry/rdb", dr);
+    snprintf(app_db, sizeof(app_db), "%s/settingsdata.db", app_db_dir);
+    snprintf(svc_db_dir, sizeof(svc_db_dir), "%s/service/el1/public/database/settingsdata/rdb", dr);
+    snprintf(svc_db, sizeof(svc_db), "%s/settingsdata.db", svc_db_dir);
+    snprintf(sb_pref_dir, sizeof(sb_pref_dir), "%s/app/el1/0/base/com.ohos.sceneboard/preferences", dr);
+    snprintf(sb_xml, sizeof(sb_xml), "%s/OobePreferences_OobeManager", sb_pref_dir);
+
+    static const char k_ctx[] = "u:r:dijun_init_sh:s0";
+    static const char k_xml[] =
+        "<?xml version=\"1.0\"?><preferences><string key=\"device_provisioned\">0</string></preferences>\n";
+    chk(mkdir_p_test(app_db_dir) == 0 && mkdir_p_test(svc_db_dir) == 0 && mkdir_p_test(sb_pref_dir) == 0,
+        "M4-P0-7 mkdir mock dirs");
+    chk(write_text_file(ctx_p, k_ctx, sizeof(k_ctx) - 1U) == 0, "M4-P0-7 write mock selinux ctx");
+    chk(write_text_file(sb_xml, k_xml, sizeof(k_xml) - 1U) == 0, "M4-P0-7 seed sceneboard xml");
+
+    /* Populate /app DB with OOBE=1 + aod_switch=1 (MUST BE SKIPPED under u:r:dijun_init_sh:s0) */
+    chk(host_sql_exec(vt, app_db,
+        "CREATE TABLE SETTINGSDATA (ID INTEGER PRIMARY KEY, KEYWORD TEXT, VALUE TEXT);"
+        "INSERT INTO SETTINGSDATA (KEYWORD, VALUE) VALUES ('device_provisioned', '1');"
+        "CREATE TABLE USER_SETTINGSDATA_SECURE_100 (ID INTEGER PRIMARY KEY, KEYWORD TEXT, VALUE TEXT);"
+        "INSERT INTO USER_SETTINGSDATA_SECURE_100 (KEYWORD, VALUE) VALUES ('user_setup_complete', '1');"
+        "INSERT INTO USER_SETTINGSDATA_SECURE_100 (KEYWORD, VALUE) VALUES ('aod_switch', '1');") == 0,
+        "M4-P0-7 create appdat mock DB");
+
+    /* Populate /service DB with aod_switch=1 (LEGAL under u:r:dijun_init_sh:s0) */
+    chk(host_sql_exec(vt, svc_db,
+        "CREATE TABLE SETTINGSDATA (ID INTEGER PRIMARY KEY, KEYWORD TEXT, VALUE TEXT);"
+        "INSERT INTO SETTINGSDATA (KEYWORD, VALUE) VALUES ('device_provisioned', '1');"
+        "CREATE TABLE USER_SETTINGSDATA_SECURE_100 (ID INTEGER PRIMARY KEY, KEYWORD TEXT, VALUE TEXT);"
+        "INSERT INTO USER_SETTINGSDATA_SECURE_100 (KEYWORD, VALUE) VALUES ('user_setup_complete', '1');"
+        "INSERT INTO USER_SETTINGSDATA_SECURE_100 (KEYWORD, VALUE) VALUES ('aod_switch', '1');") == 0,
+        "M4-P0-7 create service mock DB");
+
+    setenv("DIJUN_TEST_SELINUX_CTX_FILE", ctx_p, 1);
+
+    /* 1. dij_oobe_prefs_sync_run finds service DB (oobe_done=1) and skips sceneboard_hap_data_file (prefs_synced=0) */
+    struct dij_prefs_opts popts;
+    struct dij_prefs_stats pst;
+    memset(&popts, 0, sizeof(popts));
+    snprintf(popts.root_pfx, sizeof(popts.root_pfx), "%s", root);
+    chk(dij_oobe_prefs_sync_run(&popts, &pst) == 0 && pst.oobe_done_in_db == 1 && pst.prefs_synced == 0,
+        "M4-P0-7 oobe_prefs_sync skips sceneboard_hap_data_file under dijun_init_sh");
+
+    /* 2. dij_aod_run seeds legal /service DB (aod_switch->0) while leaving /app DB untouched (aod_switch==1) */
+    struct dij_aod_opts aopts;
+    struct dij_aod_stats ast;
+    memset(&aopts, 0, sizeof(aopts));
+    aopts.poll_ms = 50;
+    snprintf(aopts.root_pfx, sizeof(aopts.root_pfx), "%s", root);
+    chk(dij_aod_run(&aopts, &ast, NULL) == 0 && ast.tables_seeded == 1,
+        "M4-P0-7 onemirror_aod_seed seeds only legal service DB under dijun_init_sh");
+
+    char qbuf[64] = {0};
+    int has_row = 0;
+    chk(host_sql_query(vt, svc_db, "SELECT VALUE FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='aod_switch';",
+                       qbuf, sizeof(qbuf), &has_row) == 0 && has_row == 1 && strcmp(qbuf, "0") == 0,
+        "M4-P0-7 service DB aod_switch updated to 0");
+    memset(qbuf, 0, sizeof(qbuf));
+    has_row = 0;
+    chk(host_sql_query(vt, app_db, "SELECT VALUE FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='aod_switch';",
+                       qbuf, sizeof(qbuf), &has_row) == 0 && has_row == 1 && strcmp(qbuf, "1") == 0,
+        "M4-P0-7 appdat DB untouched under dijun_init_sh");
+
+    /* 3. Under .130 u:r:dijun_gnss_bridge:s0, appdat /app/el1/0/.../entry/rdb/settingsdata.db IS seeded once
+     *    and subsequent user explicit ON ('1') is preserved idempotently by sentinel! */
+    static const char k_gnss_ctx[] = "u:r:dijun_gnss_bridge:s0";
+    chk(write_text_file(ctx_p, k_gnss_ctx, sizeof(k_gnss_ctx) - 1U) == 0, "R4P9-P2 write gnss_bridge selinux ctx");
+    memset(&aopts, 0, sizeof(aopts));
+    memset(&ast, 0, sizeof(ast));
+    aopts.poll_ms = 50;
+    snprintf(aopts.root_pfx, sizeof(aopts.root_pfx), "%s", root);
+    chk(dij_aod_run(&aopts, &ast, NULL) == 0 && ast.domain_restricted == 0 && ast.tables_seeded == 1,
+        "R4P9-P2 onemirror_aod_seed seeds .130 appdat DB under dijun_gnss_bridge");
+    memset(qbuf, 0, sizeof(qbuf));
+    has_row = 0;
+    chk(host_sql_query(vt, app_db, "SELECT VALUE FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='aod_switch';",
+                       qbuf, sizeof(qbuf), &has_row) == 0 && has_row == 1 && strcmp(qbuf, "0") == 0,
+        "R4P9-P2 appdat DB aod_switch zeroed under dijun_gnss_bridge");
+
+    /* User explicitly re-enables aod_switch='1' -> second run must NOT overwrite */
+    chk(host_sql_exec(vt, app_db,
+        "UPDATE USER_SETTINGSDATA_SECURE_100 SET VALUE='1' WHERE KEYWORD='aod_switch';") == 0,
+        "R4P9-P2 simulate user opt-in aod_switch=1");
+    memset(&ast, 0, sizeof(ast));
+    chk(dij_aod_run(&aopts, &ast, NULL) == 0 && ast.tables_seeded == 0 && ast.tables_skipped_sentinel >= 2,
+        "R4P9-P2 sentinel skips appdat+service tables on second run");
+    memset(qbuf, 0, sizeof(qbuf));
+    has_row = 0;
+    chk(host_sql_query(vt, app_db, "SELECT VALUE FROM USER_SETTINGSDATA_SECURE_100 WHERE KEYWORD='aod_switch';",
+                       qbuf, sizeof(qbuf), &has_row) == 0 && has_row == 1 && strcmp(qbuf, "1") == 0,
+        "R4P9-P2 user opt-in aod_switch='1' preserved idempotently");
+
+    unsetenv("DIJUN_TEST_SELINUX_CTX_FILE");
+}
+
 int main(int argc, char **argv)
 {
     (void)umask(0002);
@@ -1415,6 +1517,7 @@ int main(int argc, char **argv)
     test_aod_seed_suite(wd, &vt);
     test_oobe_prefs_and_guard_suite(wd, &vt);
     test_snap_dir_and_wal_failclosed_suite(wd, &vt);
+    test_m4_p0_7_restricted_init_sh_domain(wd, &vt);
 
     /* Concurrent TSan stress across 4 threads */
     pthread_t th[4];

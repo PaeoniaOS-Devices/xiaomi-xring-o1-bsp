@@ -46,7 +46,7 @@ def _resolve_ws_root() -> Path:
 
 
 WS_ROOT = _resolve_ws_root()
-PORT_ROOT = WS_ROOT / "src/uniohos-bsp"
+PORT_ROOT = Path(__file__).resolve().parents[4]
 WIFI_CFG_DIR = PORT_ROOT / "bsp/peripherals/wifi6g-mt6639/configs"
 WIFI_TOOLS_DIR = PORT_ROOT / "bsp/peripherals/wifi6g-mt6639/tools"
 CFG00C_DIR = PORT_ROOT / "bsp/perf-standby/configs/00c"
@@ -58,20 +58,19 @@ W49F_T1_CIL = PORT_ROOT / "bsp/security-codesign/enforcing-boot-guard/configs/se
 DUMP_EROFS = WS_ROOT / "tools/erofs-utils-1.9.4/dump.erofs"
 SYS_IMG = WS_ROOT / "local-build/mod02-1to5-build-20261202/out/system_b_mod02_fit.img"
 VEN_IMG = WS_ROOT / "local-build/mod04-r4-build-20261204/pack/out/vendor_b_mod04_r4_fastdev.img"
-SECILC = Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
-SEPOL_INC = Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/libsepol-3.10/include"
-LIBSEPOL_A = Path.home() / ".cache/uniohos-tmp/secilc-work.4NhnJY/up/libsepol-3.10/src/libsepol.a"
+SECILC = Path.home() / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
+SEPOL_INC = Path.home() / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/libsepol-3.10/include"
+LIBSEPOL_A = Path.home() / ".cache/paeonia-tmp/secilc-work.4NhnJY/up/libsepol-3.10/src/libsepol.a"
 VERIFY_SEPOL_C = WS_ROOT / "local-build/w46-outer-converge-prep-20261127/tests/verify_w46_policy_sepol.c"
 
 LOCKED_00C_SHA256 = {
-    "init.dijun.security_fp.cfg": "78b6b2b68eac5ca916bb182788040591d1338f4e6c59ce182e680539d66d0c56",
-    "init.dijun.sidecar.cfg": "5e90e94ace1de7bad0aa187dbeaa55a264f6bec0395fb92923d76cb4f75749e1",
-    "init.dijun.power_perf.cfg": "9bf6a1ecd90abd569d0022299d04049db040ae0d8eacf87ec1200bc88f771091",
-    "init.O1_asic.cfg": "abcd76e1f07e468f98918a3bdb79a3cf09fc77b0f9827e22d7710be95604b0f1",
+    "init.dijun.security_fp.cfg": "876e036859362365b40bedd63545e73b1bfdf781845f96d9a8fa2f27425d4bc3",
+    "init.dijun.sidecar.cfg": "51baf5e68ac617ea59260bfd7a919c772c5b7046b0c389e1df0b8d253f372b79",
+    "init.dijun.power_perf.cfg": "c174cdb1dc03a2376912d23a6a87be29599d385f11f5fa1eaa1733cbb56b3eb6",
+    "init.O1_asic.cfg": "3b258e9dd16732c5a4a01c2ef033d81b439b98bcab571cd0b1a7a4ca3e61d751",
 }
 
 FORBIDDEN_DAEMONS = {
-    "dijun_smart_aod_daemon",
     "dijun_dp_workstation_daemon",
     "dijun_agentd",
     "dijun_sovereign_daemon",
@@ -399,9 +398,34 @@ def test_init_cfgs_and_build_00c(scratch: Path) -> None:
     ):
         assert f"setparam {k} US" not in kmod_cmds, f"Stale US on {k}"
         assert f"setparam {k} CN" in kmod_cmds, f"Missing CN on {k}"
-    assert "stop wifi_manager_service" in kmod_cmds, "R18 stop wifi_manager_service lost!"
+    assert "stop wifi_manager_service" not in kmod_cmds, (
+        "Stage 1C: duplicate stop wifi_manager_service must not remain in kmod.ready=1"
+    )
+    wmt_cmds = jobs["param:startup.service.ctl.dijun_wmt_init=5"]
+    assert "start wifi_host" in wmt_cmds and "start wpa_host" in wmt_cmds, (
+        "Stage 1C: wifi_host/wpa_host must start in dijun_wmt_init=5"
+    )
+    idx_wlan_rdy = wmt_cmds.index("setparam bootevent.dijun.wlan.ready true")
+    assert wmt_cmds.index("start wifi_host") < idx_wlan_rdy and wmt_cmds.index("start wpa_host") < idx_wlan_rdy, (
+        "Stage 1C: wifi_host/wpa_host must start strictly before bootevent.dijun.wlan.ready=true"
+    )
+    handoff_cmds = jobs["param:bootevent.dijun.wlan.ready=true && param:bootevent.huksService.ready=true"]
+    assert handoff_cmds == ["stop wifi_manager_service", "start dijun_wifi_post_start"], (
+        f"Stage 1C: unexpected wlan&&huks handoff cmds: {handoff_cmds}"
+    )
+    all_conn_cmds = [c for j in conn["jobs"] for c in j["cmds"]]
+    assert all_conn_cmds.count("stop wifi_manager_service") == 1, (
+        "Stage 1C: expected exactly 1 stop wifi_manager_service across init.dijun.connectivity.cfg"
+    )
+    assert jobs["param:startup.service.ctl.dijun_wifi_post_start=5"] == ["start wifi_manager_service"], (
+        "Stage 1C: dijun_wifi_post_start=5 must start wifi_manager_service"
+    )
     assert "dijun_wifi_post_start" in svcs, "R18 dijun_wifi_post_start service lost!"
-    assert "NET_RAW" in svcs["dijun_wmt_init"]["caps"], "R18 NET_RAW cap lost!"
+    assert {"DAC_OVERRIDE", "CHOWN", "DAC_READ_SEARCH", "NET_ADMIN"}.issubset(
+        set(svcs["dijun_wmt_init"]["caps"])
+    ), f"dijun_wmt_init required caps missing: {svcs['dijun_wmt_init']['caps']}"
+    assert svcs["dijun_wmt_init"]["gid"][0] == "wifi", "dijun_wmt_init primary gid must be wifi"
+    assert svcs["dijun_wifi_post_start"]["gid"][0] == "wifi", "dijun_wifi_post_start primary gid must be wifi"
 
     bt_path = svcs["dijun_bt_bridge"]["path"]
     assert "--open-retry-ms" in bt_path and "--vsc-timeout-ms" in bt_path
@@ -495,6 +519,7 @@ def test_init_cfgs_and_build_00c(scratch: Path) -> None:
     assert r1["init.dijun.connectivity.cfg"] == conn_p.read_bytes()
     assert r1["init.dijun.net.cfg"] == net_p.read_bytes()
     assert r1["init.dijun.security_fp.cfg"] == (CFG00C_DIR / "init.dijun.security_fp.cfg").read_bytes()
+    assert r1["init.O1_asic.cfg"] == (CFG00C_DIR / "init.O1_asic.cfg").read_bytes()
     for fn, exp_sha in LOCKED_00C_SHA256.items():
         got = sha256_file(CFG00C_DIR / fn)
         assert got == exp_sha, f"LOCK HASH MISMATCH on {fn}: got={got} want={exp_sha}"

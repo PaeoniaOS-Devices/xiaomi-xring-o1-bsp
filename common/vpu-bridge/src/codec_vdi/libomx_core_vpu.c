@@ -22,6 +22,7 @@
 #endif
 
 #include "dijun_vpu_codec_vdi.h"
+#include "dijun_vpu_annexb_split.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -57,6 +58,8 @@ struct omx_comp_desc {
 
 __attribute__((used))
 static const char g_dijun_omx_build_tag[] = "dijun-omx-core-r4p8-m1-r2-20261213";
+__attribute__((used, retain))
+static const char g_dijun_omx_r4p9_m1_next_tag[] = "dijun-omx-core-r4p9-m1-next-20261213";
 __attribute__((used, retain))
 static const char g_dijun_omx_r4p8_m1_tag[] = "dijun-omx-core-r4p8-m1-20261211";
 __attribute__((used, retain))
@@ -372,6 +375,8 @@ static void calc_surface_handle_layout(uint32_t raw_w, uint32_t raw_h, int32_t b
 #define DMTA_V4_VERSION         4u
 #define DMTA_V4_MAX_KEYS        32u
 #define DMTA_V4_ARENA_SIZE      3680u
+#define DMTA_V4_MOD_TRAILER_SZ  64u
+#define DMTA_V4_FLAG_HAS_MOD_TRAILER (1u << 1)
 #define DMTA_V4_MAX_VAL_SIZE    2048u
 #define DMTA_KEY_CS_INFO        1u
 #define DMTA_KEY_CS_TYPE        2u
@@ -403,52 +408,97 @@ struct omx_dmta_v4_page {
     uint8_t  arena[DMTA_V4_ARENA_SIZE];
 };
 
+static inline uint32_t dmta_v4_effective_arena_size(const struct omx_dmta_v4_page *pg)
+{
+    uint32_t r0 = pg ? __atomic_load_n(&pg->reserved0, __ATOMIC_ACQUIRE) : 0u;
+    return ((r0 & DMTA_V4_FLAG_HAS_MOD_TRAILER) != 0u)
+        ? (DMTA_V4_ARENA_SIZE - DMTA_V4_MOD_TRAILER_SZ)
+        : DMTA_V4_ARENA_SIZE;
+}
+
 static void dmta_v4_upsert_locked(struct omx_dmta_v4_page *pg, uint32_t key,
                                   const void *val, uint16_t len)
 {
     if (!pg || !val || len == 0u || len > DMTA_V4_MAX_VAL_SIZE) return;
+    const uint32_t arena_cap = dmta_v4_effective_arena_size(pg);
+    if ((uint32_t)len > arena_cap) return;
     uint32_t c = __atomic_load_n(&pg->count, __ATOMIC_RELAXED);
-    if (c > DMTA_V4_MAX_KEYS) c = 0u;
+    int count_corrupt = 0;
+    if (c > DMTA_V4_MAX_KEYS) {
+        c = 0u;
+        count_corrupt = 1;
+    }
     for (uint32_t i = 0u; i < c; i++) {
         if (pg->entries[i].flags == 1u && pg->entries[i].key == key &&
             pg->entries[i].length == len &&
-            (uint32_t)pg->entries[i].offset + len <= DMTA_V4_ARENA_SIZE) {
+            (uint32_t)pg->entries[i].offset <= arena_cap &&
+            (uint32_t)len <= arena_cap - (uint32_t)pg->entries[i].offset) {
             memcpy(pg->arena + pg->entries[i].offset, val, len);
+            for (uint32_t j = 0u; j < c; j++) {
+                if (j != i && pg->entries[j].key == key && pg->entries[j].flags != 0u) {
+                    pg->entries[j].flags = 0u;
+                    pg->entries[j].length = 0u;
+                }
+            }
             return;
         }
-        if (pg->entries[i].key == key) {
-            pg->entries[i].flags = 0u;
-            pg->entries[i].length = 0u;
-        }
     }
-    uint32_t used = __atomic_load_n(&pg->arena_used, __ATOMIC_RELAXED);
-    if (used + len > DMTA_V4_ARENA_SIZE) {
-        uint8_t scratch[DMTA_V4_ARENA_SIZE];
+    uint32_t used = count_corrupt ? 0u : __atomic_load_n(&pg->arena_used, __ATOMIC_RELAXED);
+    uint8_t scratch[DMTA_V4_ARENA_SIZE];
+    struct omx_dmta_v4_entry new_entries[DMTA_V4_MAX_KEYS];
+    int did_compact = 0;
+    if (used > arena_cap || (uint32_t)len > arena_cap - used) {
         uint32_t nused = 0u;
         for (uint32_t i = 0u; i < c; i++) {
-            if (pg->entries[i].flags == 1u && pg->entries[i].length > 0u &&
-                (uint32_t)pg->entries[i].offset + pg->entries[i].length <= DMTA_V4_ARENA_SIZE &&
-                nused + pg->entries[i].length <= DMTA_V4_ARENA_SIZE) {
-                memcpy(scratch + nused, pg->arena + pg->entries[i].offset, pg->entries[i].length);
-                pg->entries[i].offset = (uint16_t)nused;
-                nused += pg->entries[i].length;
+            new_entries[i] = pg->entries[i];
+            if (new_entries[i].key == key) {
+                new_entries[i].flags = 0u;
+                new_entries[i].length = 0u;
+                continue;
+            }
+            uint32_t eo = (uint32_t)new_entries[i].offset;
+            uint32_t el = (uint32_t)new_entries[i].length;
+            if (new_entries[i].flags == 1u && el > 0u &&
+                eo <= arena_cap && el <= arena_cap - eo &&
+                el <= arena_cap - nused) {
+                memcpy(scratch + nused, pg->arena + eo, el);
+                new_entries[i].offset = (uint16_t)nused;
+                nused += el;
             } else {
-                pg->entries[i].flags = 0u;
-                pg->entries[i].length = 0u;
+                new_entries[i].flags = 0u;
+                new_entries[i].length = 0u;
             }
         }
-        memcpy(pg->arena, scratch, nused);
+        if (nused > arena_cap || (uint32_t)len > arena_cap - nused) {
+            return;
+        }
         used = nused;
+        did_compact = 1;
     }
-    if (used + len > DMTA_V4_ARENA_SIZE) return;
+    if (used > arena_cap || (uint32_t)len > arena_cap - used) return;
+    if (!did_compact) {
+        for (uint32_t i = 0u; i < c; i++) {
+            new_entries[i] = pg->entries[i];
+            if (new_entries[i].key == key) {
+                new_entries[i].flags = 0u;
+                new_entries[i].length = 0u;
+            }
+        }
+    }
     uint32_t slot = c;
     for (uint32_t i = 0u; i < c; i++) {
-        if (pg->entries[i].flags == 0u) {
+        if (new_entries[i].flags == 0u) {
             slot = i;
             break;
         }
     }
     if (slot >= DMTA_V4_MAX_KEYS) return;
+    if (c > 0u) {
+        memcpy(pg->entries, new_entries, (size_t)c * sizeof(new_entries[0]));
+    }
+    if (did_compact && used > 0u) {
+        memcpy(pg->arena, scratch, used);
+    }
     if (slot == c) __atomic_store_n(&pg->count, c + 1u, __ATOMIC_RELAXED);
     memcpy(pg->arena + used, val, len);
     pg->entries[slot].key = key;
@@ -599,6 +649,7 @@ static int dmta_v4_read_cs_from_fd(int fd, uint32_t out_cs[4], uint32_t *out_hdr
     if (out_hdr_type) *out_hdr_type = 0u;
     if (__atomic_load_n(&pg->magic, __ATOMIC_ACQUIRE) == DMTA_V4_MAGIC &&
         __atomic_load_n(&pg->version, __ATOMIC_ACQUIRE) == DMTA_V4_VERSION) {
+        const uint32_t arena_cap = dmta_v4_effective_arena_size(pg);
         for (int retry = 0; retry < 16; retry++) {
             uint32_t s1 = __atomic_load_n(&pg->seq, __ATOMIC_ACQUIRE);
             if (s1 & 1u) continue;
@@ -611,7 +662,7 @@ static int dmta_v4_read_cs_from_fd(int fd, uint32_t out_cs[4], uint32_t *out_hdr
                 uint32_t ek = __atomic_load_n(&pg->entries[i].key, __ATOMIC_RELAXED);
                 uint16_t eo = __atomic_load_n(&pg->entries[i].offset, __ATOMIC_RELAXED);
                 uint16_t el = __atomic_load_n(&pg->entries[i].length, __ATOMIC_RELAXED);
-                if (ef != 1u || (uint32_t)eo + el > DMTA_V4_ARENA_SIZE) continue;
+                if (ef != 1u || (uint32_t)eo > arena_cap || (uint32_t)el > arena_cap - (uint32_t)eo) continue;
                 if (ek == DMTA_KEY_CS_INFO && el == 16u && out_cs) {
                     memcpy(out_cs, pg->arena + eo, 16u);
                     got_cs = 1;
@@ -980,6 +1031,7 @@ struct omx_vpu_priv {
     struct dijun_vpu_probe_resp_v2 bridge_caps;
 
     int      ext_pool_active;
+    int      ext_pool_dirty_unreg;
     int      want_afbc_out;
     int      session_afbc_active;
     uint32_t cur_pool_gen;
@@ -1006,9 +1058,23 @@ struct omx_vpu_priv {
     size_t   stage_in_cap;
     uint32_t vpu_session_id;
     uint32_t sw_frame_idx;
+    int      enc_codeccfg_emitted;
+    uint8_t *enc_pending_buf;
+    size_t   enc_pending_len;
+    size_t   enc_pending_cap;
+    int64_t  enc_pending_pts;
+    uint32_t enc_pending_flags;
+    int      enc_pending_valid;
     uint32_t target_bitrate;
     uint32_t target_fps;
     uint32_t control_rate;
+    uint32_t sqr_factor;
+    uint32_t sqr_max_bitrate;
+    uint32_t sqr_target_bitrate;
+    uint8_t  sqr_use_target_bitrate;
+    int      bitrate_explicit_set;
+    int      dec_budget_tracked;
+    OMX_U32  port1_last_get_cnt;
     uint32_t operating_rate;
     uint32_t gop_frames;
     uint32_t force_idr_pending;
@@ -1058,6 +1124,20 @@ struct omx_vpu_priv {
     int             deinit_started;
 };
 
+static void enc_clear_pending_locked(struct omx_vpu_priv *p, int free_buf)
+{
+    if (!p) return;
+    p->enc_pending_valid = 0;
+    p->enc_pending_len = 0u;
+    p->enc_pending_pts = 0;
+    p->enc_pending_flags = 0u;
+    if (free_buf && p->enc_pending_buf) {
+        free(p->enc_pending_buf);
+        p->enc_pending_buf = NULL;
+        p->enc_pending_cap = 0u;
+    }
+}
+
 static void prepare_flushed_slots_locked(struct omx_buf_slot **fl_in, size_t ni,
                                          struct omx_buf_slot **fl_out, size_t no,
                                          int clear_off_flags)
@@ -1094,6 +1174,29 @@ static void finish_flushed_slots_cb(struct omx_vpu_priv *p,
         if (fl_out[i]->cb_inflight > 0) fl_out[i]->cb_inflight--;
     }
     pthread_cond_broadcast(&p->free_cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+/* R8-r10 VPU-1: Pin popped buffer slots across unlocked worker processing and
+ * EmptyBufferDone/FillBufferDone callbacks so concurrent FreeBuffer waits on
+ * free_cv instead of unmapping/closing/clearing an active slot mid-flight. */
+static inline void slot_inflight_begin_locked(struct omx_buf_slot *sl)
+{
+    if (sl) sl->cb_inflight++;
+}
+
+static inline void slot_inflight_end_locked(struct omx_vpu_priv *p, struct omx_buf_slot *sl)
+{
+    if (!sl) return;
+    if (sl->cb_inflight > 0) sl->cb_inflight--;
+    if (sl->cb_inflight == 0) pthread_cond_broadcast(&p->free_cv);
+}
+
+static void slot_inflight_end(struct omx_vpu_priv *p, struct omx_buf_slot *sl)
+{
+    if (!sl) return;
+    pthread_mutex_lock(&p->mu);
+    slot_inflight_end_locked(p, sl);
     pthread_mutex_unlock(&p->mu);
 }
 
@@ -1250,6 +1353,12 @@ static void init_default_ports(struct omx_vpu_priv *p)
     p->target_bitrate = 8000000u;
     p->target_fps = 30u;
     p->control_rate = 1u;
+    p->sqr_factor = 28u;
+    p->sqr_max_bitrate = 0u;
+    p->sqr_target_bitrate = 0u;
+    p->sqr_use_target_bitrate = 0u;
+    p->bitrate_explicit_set = 0;
+    p->port1_last_get_cnt = 0u;
     p->operating_rate = (30u << 16);
     p->gop_frames = 30u;
     p->force_idr_pending = 0u;
@@ -1559,10 +1668,119 @@ static int vpu_rc_is_transport_err(int rc)
             rc == -EAGAIN || rc == -EWOULDBLOCK || rc == -ENOSPC) ? 1 : 0;
 }
 
+static uint32_t g_omx_active_dec_handles = 0u;
+
+/* Adaptive decoder Port 1 default buffer count:
+ *   - Single <=4K 8-bit: 16 slots (unchanged full headroom and test contract).
+ *   - 8K (>4096): 12 slots (unchanged).
+ *   - 4K+ 10-bit P010 (~24.88 MB/slot): 12 slots (saves 99.5 MB/session, 25% reduction,
+ *     still leaves 8..10 consumer headroom slots for req_bufs=2..4; high-ref expands on hdrs_rdy).
+ *   - Multi-instance concurrency (>=2 decoders): 4K (8/10-bit) and 1080p+ P010 converge to 12;
+ *     >=3 decoders: 1080p+ 8-bit also converges to 12. */
+static OMX_U32 omx_recommended_dec_out_bufs(uint32_t w, uint32_t h, OMX_U32 color_fmt,
+                                            int prof_10bit)
+{
+    uint32_t conc = __atomic_load_n(&g_omx_active_dec_handles, __ATOMIC_ACQUIRE);
+    uint64_t px = (uint64_t)w * (uint64_t)h;
+    int is_8k = (w > 4096u || h > 4096u || px > 4096ULL * 2304ULL) ? 1 : 0;
+    int is_4k = (w >= 3840u || h >= 3840u || px >= 3840ULL * 2160ULL) ? 1 : 0;
+    int is_1080p = (px >= 1920ULL * 1080ULL) ? 1 : 0;
+    int is_10bit = (is_p010_color(color_fmt) || prof_10bit) ? 1 : 0;
+
+    if (is_8k) return 12u;
+    if (is_4k && is_10bit) return 12u;
+    if (conc >= 2u && (is_4k || (is_1080p && is_10bit))) return 12u;
+    if (conc >= 3u && is_1080p) return 12u;
+    return 16u;
+}
+
+static int omx_dec_profile_is_10bit_locked(const struct omx_vpu_priv *p)
+{
+    return (p && !p->desc.is_encoder &&
+            p->desc.codec_type == DIJUN_VPU_CODEC_HEVC &&
+            is_hevc_10bit_profile(p->hevc_param.profile)) ? 1 : 0;
+}
+
+static void omx_refresh_dec_out_buf_count_locked(struct omx_vpu_priv *p)
+{
+    if (!p || p->desc.is_encoder || p->out_buf_cnt_user_set) return;
+    OMX_U32 rec = omx_recommended_dec_out_bufs(p->port[1].video.nFrameWidth,
+                                               p->port[1].video.nFrameHeight,
+                                               p->port[1].video.eColorFormat,
+                                               omx_dec_profile_is_10bit_locked(p));
+    if (rec < p->port[1].nBufferCountMin) rec = p->port[1].nBufferCountMin;
+    if (rec > DIJUN_VPU_MAX_EXT_OUT_BUFS) rec = DIJUN_VPU_MAX_EXT_OUT_BUFS;
+    p->port[1].nBufferCountActual = rec;
+}
+
+static uint32_t omx_effective_enc_bitrate_locked(const struct omx_vpu_priv *p, uint32_t eff_fps)
+{
+    if (!p) return 8000000u;
+    uint32_t w = p->port[0].video.nFrameWidth;
+    uint32_t h = p->port[0].video.nFrameHeight;
+    uint32_t max_dim = (w >= h) ? w : h;
+    uint32_t raw_br = p->target_bitrate ? p->target_bitrate : p->port[1].video.nBitrate;
+    /* If an encoder session at >=4K never received an explicit bitrate parameter
+     * (still at constructor placeholder 8 Mbps), use resolution/fps default instead of 8 Mbps. */
+    if (p->desc.is_encoder && !p->bitrate_explicit_set &&
+        raw_br == 8000000u && (max_dim >= 3840u || (uint64_t)w * (uint64_t)h >= 3840ULL * 2160ULL)) {
+        return dijun_vpu_clamp_bitrate_ex(0u, max_dim, eff_fps);
+    }
+    return dijun_vpu_clamp_bitrate_ex(raw_br, max_dim ? max_dim : w, eff_fps);
+}
+
+static OMX_U32 fill_sqr_param_locked(const struct omx_vpu_priv *p, OMX_EXT_VIDEO_PARAM_SQR *sq)
+{
+    if (!p || !sq || sq->nSize < sizeof(*sq) || sq->nPortIndex >= 2u) {
+        return OMX_ErrorBadParameter;
+    }
+    sq->sqrFactor = p->sqr_factor;
+    sq->maxBitrate = p->sqr_max_bitrate;
+    sq->targetBitrate = p->sqr_target_bitrate
+                            ? p->sqr_target_bitrate
+                            : (p->bitrate_explicit_set ? p->target_bitrate : 0u);
+    sq->useTargetBitrate = p->sqr_use_target_bitrate ? 1u : 0u;
+    sq->reserved[0] = 0u;
+    sq->reserved[1] = 0u;
+    sq->reserved[2] = 0u;
+    return OMX_ErrorNone;
+}
+
+static OMX_U32 apply_sqr_param_locked(struct omx_vpu_priv *p, const OMX_EXT_VIDEO_PARAM_SQR *sq)
+{
+    if (!p || !sq || sq->nSize < sizeof(*sq) || sq->nPortIndex >= 2u) {
+        return OMX_ErrorBadParameter;
+    }
+    uint8_t use_tgt = sq->useTargetBitrate ? 1u : 0u;
+    uint32_t req_br = 0u;
+    if (use_tgt != 0u) {
+        req_br = (sq->targetBitrate > 0u) ? sq->targetBitrate : sq->maxBitrate;
+    } else {
+        req_br = (sq->maxBitrate > 0u) ? sq->maxBitrate : sq->targetBitrate;
+    }
+    p->sqr_factor = (sq->sqrFactor <= 51u) ? sq->sqrFactor : 51u;
+    p->sqr_max_bitrate = sq->maxBitrate;
+    p->sqr_target_bitrate = sq->targetBitrate;
+    p->sqr_use_target_bitrate = use_tgt;
+    p->control_rate = 1u; /* SQR maps to VBR (DIJUN_VPU_FLAG_ENC_VBR, hrd=0) */
+    if (req_br > 0u) {
+        uint32_t w = p->port[0].video.nFrameWidth;
+        uint32_t h = p->port[0].video.nFrameHeight;
+        uint32_t max_dim = (w >= h) ? w : h;
+        OMX_U32 cbr = dijun_vpu_clamp_bitrate_ex(req_br, max_dim ? max_dim : w, p->target_fps);
+        p->target_bitrate = cbr;
+        p->port[0].video.nBitrate = cbr;
+        p->port[1].video.nBitrate = cbr;
+        p->bitrate_explicit_set = 1;
+    }
+    return OMX_ErrorNone;
+}
+
 static OMX_U32 map_vpu_rc_to_omx_err(int rc)
 {
     if (rc == 0) return OMX_ErrorNone;
     if (rc == -EOPNOTSUPP) return OMX_ErrorUnsupportedSetting;
+    if (rc == -EBUSY || rc == -ENOMEM) return OMX_ErrorInsufficientResources;
     if (vpu_rc_is_transport_err(rc)) return OMX_ErrorInsufficientResources;
     return OMX_ErrorHardware;
 }
@@ -1896,6 +2114,7 @@ static void extract_enc_vui_and_hdr_locked(const struct omx_vpu_priv *p, int in_
 
 static void reset_ext_pool_slot_flags_locked(struct omx_vpu_priv *p)
 {
+    p->ext_pool_dirty_unreg = 0;
     for (size_t i = 0u; i < MAX_OMX_BUFFERS; i++) {
         if (p->bufs[i].port_idx == 1u) {
             p->bufs[i].ext_registered = 0;
@@ -1983,8 +2202,7 @@ static OMX_U32 ensure_vpu_session_locked(struct omx_vpu_priv *p)
             eff_fps = p->port[0].video.xFramerate >> 16;
         }
         if (eff_fps < 1u || eff_fps > 240u) eff_fps = 30u;
-        uint32_t raw_br = p->target_bitrate ? p->target_bitrate : p->port[1].video.nBitrate;
-        uint32_t eff_br = dijun_vpu_clamp_bitrate_ex(raw_br, p->port[0].video.nFrameWidth, eff_fps);
+        uint32_t eff_br = omx_effective_enc_bitrate_locked(p, eff_fps);
         uint32_t eff_gop = p->gop_frames ? p->gop_frames : eff_fps;
         if (eff_gop > 300u) eff_gop = 300u;
         uint32_t raw_port_idx = p->desc.is_encoder ? 0u : 1u;
@@ -2483,6 +2701,156 @@ static int bs_has_vcl_unit(uint32_t codec_type, const uint8_t *bs, size_t bs_len
     return 0;
 }
 
+static int omx_write_enc_slot_bytes(struct omx_buf_slot *out_sl, int out_fd,
+                                    const uint8_t *buf, size_t len)
+{
+    if (!out_sl || !buf || len == 0u) return 0;
+    if (len > (size_t)out_sl->hdr.nAllocLen) return -ENOMEM;
+    if (!out_sl->is_fd && !out_sl->has_alloc_bh && out_sl->hdr.pBuffer) {
+        if (out_sl->hdr.pBuffer != buf) {
+            memcpy(out_sl->hdr.pBuffer, buf, len);
+        }
+        return 0;
+    }
+    if (out_fd >= 0 && map_slot_rw(out_sl, len) == 0 &&
+        out_sl->mapped && len <= out_sl->map_len) {
+        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
+        if (out_sl->mapped != buf) {
+            memcpy(out_sl->mapped, buf, len);
+        }
+        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+        return 0;
+    }
+    return -EINVAL;
+}
+
+static int omx_finalize_enc_output(struct omx_vpu_priv *p, struct omx_buf_slot *out_sl,
+                                   int out_fd, int sidecar_ok, int is_sync,
+                                   int sidecar_codeccfg_hint, int emit_eos,
+                                   int64_t frame_pts, uint32_t *io_written,
+                                   uint32_t *out_flags, int64_t *out_pts)
+{
+    uint32_t raw_len = io_written ? *io_written : 0u;
+    if (!p->desc.is_encoder || !out_sl || raw_len == 0u) {
+        if (out_pts) *out_pts = frame_pts;
+        if (out_flags) {
+            *out_flags = (is_sync ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
+                         (emit_eos ? OMX_BUFFERFLAG_EOS : 0u);
+        }
+        return 0;
+    }
+
+    const uint8_t *raw_ptr = NULL;
+    int synced_read = 0;
+    if (sidecar_ok) {
+        if (out_fd >= 0 && map_slot_rw(out_sl, raw_len) == 0 &&
+            out_sl->mapped && raw_len <= out_sl->map_len) {
+            dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
+            synced_read = 1;
+            raw_ptr = out_sl->mapped;
+        } else if (!out_sl->is_fd && !out_sl->has_alloc_bh && out_sl->hdr.pBuffer) {
+            raw_ptr = out_sl->hdr.pBuffer;
+        }
+    } else {
+        if (!out_sl->is_fd && !out_sl->has_alloc_bh && out_sl->hdr.pBuffer) {
+            raw_ptr = out_sl->hdr.pBuffer;
+        } else if (out_fd >= 0 && out_sl->mapped) {
+            raw_ptr = out_sl->mapped;
+        }
+    }
+
+    pthread_mutex_lock(&p->mu);
+    int already_emitted = p->enc_codeccfg_emitted;
+    pthread_mutex_unlock(&p->mu);
+
+    int is_avc_hevc = (p->desc.codec_type == DIJUN_VPU_CODEC_AVC ||
+                       p->desc.codec_type == DIJUN_VPU_CODEC_HEVC) ? 1 : 0;
+    if (is_avc_hevc && (!already_emitted || sidecar_codeccfg_hint) && raw_ptr != NULL) {
+        struct dijun_enc_annexb_split_info sinfo;
+        int s_rc = dijun_vpu_split_enc_annexb_codeccfg(
+            p->desc.codec_type, raw_ptr, (size_t)raw_len, NULL, 0u, NULL, 0u, &sinfo);
+        if (s_rc == 0 && sinfo.has_csd && sinfo.csd_len > 0u &&
+            (!already_emitted || !sinfo.has_vcl)) {
+            if (sinfo.csd_len > (size_t)out_sl->hdr.nAllocLen ||
+                sinfo.vcl_len > (size_t)DIJUN_VPU_MAX_PKT_BYTES_V2) {
+                if (synced_read) {
+                    dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+                }
+                return -ENOMEM;
+            }
+            uint8_t *csd_tmp = (uint8_t *)malloc(sinfo.csd_len);
+            uint8_t *vcl_tmp = (sinfo.vcl_len > 0u) ? (uint8_t *)malloc(sinfo.vcl_len) : NULL;
+            if (!csd_tmp || (sinfo.vcl_len > 0u && !vcl_tmp)) {
+                free(csd_tmp);
+                free(vcl_tmp);
+                if (synced_read) {
+                    dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+                }
+                return -ENOMEM;
+            }
+            struct dijun_enc_annexb_split_info sinfo2;
+            int s_rc2 = dijun_vpu_split_enc_annexb_codeccfg(
+                p->desc.codec_type, raw_ptr, (size_t)raw_len,
+                csd_tmp, sinfo.csd_len, vcl_tmp, sinfo.vcl_len, &sinfo2);
+            if (synced_read) {
+                dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+                synced_read = 0;
+            }
+            if (s_rc2 != 0) {
+                free(csd_tmp);
+                free(vcl_tmp);
+                return (s_rc2 == -ENOSPC) ? -ENOMEM : s_rc2;
+            }
+            int wrc = omx_write_enc_slot_bytes(out_sl, out_fd, csd_tmp, sinfo2.csd_len);
+            free(csd_tmp);
+            if (wrc != 0) {
+                free(vcl_tmp);
+                return wrc;
+            }
+            uint8_t *old_pend = NULL;
+            pthread_mutex_lock(&p->mu);
+            if (sinfo2.vcl_len > 0u || emit_eos) {
+                old_pend = p->enc_pending_buf;
+                p->enc_pending_buf = vcl_tmp;
+                p->enc_pending_cap = vcl_tmp ? sinfo2.vcl_len : 0u;
+                p->enc_pending_len = sinfo2.vcl_len;
+                p->enc_pending_pts = frame_pts;
+                p->enc_pending_flags = ((is_sync || sinfo2.has_idr) ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
+                                       (emit_eos ? OMX_BUFFERFLAG_EOS : 0u);
+                p->enc_pending_valid = 1;
+                vcl_tmp = NULL;
+            }
+            if (sinfo2.has_pps || sinfo2.has_vcl) {
+                p->enc_codeccfg_emitted = 1;
+            }
+            pthread_mutex_unlock(&p->mu);
+            free(old_pend);
+            free(vcl_tmp);
+
+            *io_written = (uint32_t)sinfo2.csd_len;
+            if (out_pts) *out_pts = 0;
+            if (out_flags) *out_flags = OMX_BUFFERFLAG_CODECCONFIG;
+            return 0;
+        }
+    }
+
+    if (sidecar_ok && !p->ext_pool_active && !out_sl->is_fd && !out_sl->has_alloc_bh &&
+        out_sl->hdr.pBuffer && out_fd >= 0 && out_sl->mapped != out_sl->hdr.pBuffer) {
+        if (raw_ptr != NULL && raw_len <= out_sl->hdr.nAllocLen) {
+            memcpy(out_sl->hdr.pBuffer, raw_ptr, raw_len);
+        }
+    }
+    if (synced_read) {
+        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+    }
+    if (out_pts) *out_pts = frame_pts;
+    if (out_flags) {
+        *out_flags = (is_sync ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
+                     (emit_eos ? OMX_BUFFERFLAG_EOS : 0u);
+    }
+    return 0;
+}
+
 static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in_sl,
                                  struct omx_buf_slot *out_sl, uint32_t w, uint32_t h,
                                  int use_sidecar, uint32_t sess_id, uint32_t fidx,
@@ -2599,7 +2967,8 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
                 *out_h = resp2.out_height ? resp2.out_height : h;
                 if (out_pts) *out_pts = resp2.timestamp_us;
                 if (out_ext_buf_id) *out_ext_buf_id = resp2.out_buf_id;
-                if (out_sl && !p->ext_pool_active && !out_sl->is_fd && !out_sl->has_alloc_bh &&
+                if (out_sl && !p->desc.is_encoder && !p->ext_pool_active &&
+                    !out_sl->is_fd && !out_sl->has_alloc_bh &&
                     out_sl->hdr.pBuffer && out_sl->mapped != out_sl->hdr.pBuffer) {
                     if (map_slot_rw(out_sl, *out_written) == 0 && *out_written <= out_sl->hdr.nAllocLen) {
                         dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
@@ -2615,14 +2984,14 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
                     *out_flags = (resp2.out_flags & DIJUN_VPU_FLAG_KEYFRAME) ? OMX_BUFFERFLAG_SYNCFRAME : 0u;
                     return 0;
                 }
-                if (resp2.out_flags & DIJUN_VPU_FLAG_MORE_OUTPUT) {
-                    if (out_more_output) *out_more_output = 1;
-                    *out_flags = (resp2.out_flags & DIJUN_VPU_FLAG_KEYFRAME) ? OMX_BUFFERFLAG_SYNCFRAME : 0u;
-                    return 0;
-                }
-                *out_flags = ((resp2.out_flags & DIJUN_VPU_FLAG_KEYFRAME) ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
-                             OMX_BUFFERFLAG_EOS;
-                return 0;
+                int eos_more = (resp2.out_flags & DIJUN_VPU_FLAG_MORE_OUTPUT) ? 1 : 0;
+                if (eos_more && out_more_output) *out_more_output = 1;
+                return omx_finalize_enc_output(
+                    p, out_sl, out_fd, 1,
+                    (resp2.out_flags & DIJUN_VPU_FLAG_KEYFRAME) ? 1 : 0,
+                    (resp2.out_flags & DIJUN_VPU_FLAG_CODECCFG) ? 1 : 0,
+                    eos_more ? 0 : 1,
+                    resp2.timestamp_us, out_written, out_flags, out_pts);
             }
         } else if (!p->desc.is_encoder) {
             return -ENOTCONN;
@@ -2928,6 +3297,79 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
         }
         pthread_mutex_unlock(&p->cli_mu);
 
+        /* Bounded interruptible transparent encoder reconnect on transient bridge disconnect
+         * (dijun_sidecar_init.c:2553 enforces 1s/2s/4s respawn backoff -> real silicon
+         * measured ~1.23s on 1st crash and ~2.24s on 2nd crash). Uses condvar timedwait
+         * under p->mu so Idle/Flush/FreeHandle interrupts recovery in <1 ms while covering
+         * up to 2.8s of bridge respawn with FORCE_IDR! */
+        if (p->desc.is_encoder && vpu_rc_is_transport_err(rc)) {
+            static const long k_retry_ms[12] = {
+                80L, 120L, 200L, 200L, 250L, 250L,
+                250L, 250L, 300L, 300L, 300L, 300L
+            };
+            for (int rtry = 0; rtry < 12; rtry++) {
+                pthread_mutex_lock(&p->mu);
+                int abort_retry = (p->stop_worker || p->state != OMX_StateExecuting ||
+                                   p->cmd_q_len > 0u) ? 1 : 0;
+                close_vpu_session_locked(p);
+                if (!abort_retry) {
+                    struct timespec dl;
+                    clock_gettime(CLOCK_REALTIME, &dl);
+                    long add_ns = k_retry_ms[rtry] * 1000000L;
+                    dl.tv_sec += add_ns / 1000000000L;
+                    dl.tv_nsec += add_ns % 1000000000L;
+                    if (dl.tv_nsec >= 1000000000L) {
+                        dl.tv_sec += 1;
+                        dl.tv_nsec -= 1000000000L;
+                    }
+                    while (!p->stop_worker && p->state == OMX_StateExecuting && p->cmd_q_len == 0u) {
+                        int wrc = pthread_cond_timedwait(&p->cv, &p->mu, &dl);
+                        if (wrc == ETIMEDOUT) break;
+                    }
+                    abort_retry = (p->stop_worker || p->state != OMX_StateExecuting ||
+                                   p->cmd_q_len > 0u) ? 1 : 0;
+                }
+                if (abort_retry) {
+                    pthread_mutex_unlock(&p->mu);
+                    break;
+                }
+                OMX_U32 rerr = ensure_vpu_session_locked(p);
+                uint32_t new_sid = p->vpu_session_id;
+                int new_v2 = p->bridge_v2_supported;
+                int re_conn = p->cli_connected;
+                pthread_mutex_unlock(&p->mu);
+
+                if (rerr == OMX_ErrorNone && re_conn && new_sid != 0u) {
+                    pr2.session_id = new_sid;
+                    pr2.flags |= DIJUN_VPU_FLAG_FORCE_IDR;
+                    memset(&resp2, 0, sizeof(resp2));
+                    pthread_mutex_lock(&p->cli_mu);
+                    if (new_v2) {
+                        rc = dijun_vpu_client_process_frame_v2(&p->cli, &pr2, rpc_in_fd, rpc_out_fd,
+                                                               &resp2, rpu_tmp, sizeof(rpu_tmp));
+                    } else {
+                        struct dijun_vpu_process_req pr1;
+                        memcpy(&pr1, &pr2, sizeof(pr1));
+                        struct dijun_vpu_process_resp resp1;
+                        rc = dijun_vpu_client_process_frame(&p->cli, &pr1, rpc_in_fd, rpc_out_fd, &resp1);
+                        if (rc == 0) memcpy(&resp2, &resp1, sizeof(resp1));
+                    }
+                    pthread_mutex_unlock(&p->cli_mu);
+                    if (rc == 0) {
+                        break;
+                    }
+                    if (!vpu_rc_is_transport_err(rc)) {
+                        break;
+                    }
+                }
+            }
+            if (vpu_rc_is_transport_err(rc)) {
+                pthread_mutex_lock(&p->mu);
+                close_vpu_session_locked(p);
+                pthread_mutex_unlock(&p->mu);
+            }
+        }
+
         pthread_mutex_lock(&p->mu);
         if (rc == 0) {
             p->last_frame_wire_flags = resp2.out_flags;
@@ -3041,10 +3483,16 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
                     if (out_more_output) *out_more_output = 1;
                 }
                 int is_sync = (resp2.out_flags & DIJUN_VPU_FLAG_KEYFRAME) ? 1 : 0;
-                int pure_codeccfg = (!is_sync && (resp2.out_flags & DIJUN_VPU_FLAG_CODECCFG) && fidx == 0u) ? 1 : 0;
-                *out_flags = (is_sync ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
-                             (pure_codeccfg ? OMX_BUFFERFLAG_CODECCONFIG : 0u) |
-                             (emit_eos ? OMX_BUFFERFLAG_EOS : 0u);
+                if (!p->desc.is_encoder) {
+                    *out_flags = (is_sync ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
+                                 (emit_eos ? OMX_BUFFERFLAG_EOS : 0u);
+                } else {
+                    rc = omx_finalize_enc_output(
+                        p, out_sl, out_fd, 1, is_sync,
+                        (resp2.out_flags & DIJUN_VPU_FLAG_CODECCFG) ? 1 : 0,
+                        emit_eos, resp2.timestamp_us, out_written, out_flags, out_pts);
+                    if (rc != 0) return rc;
+                }
             }
         }
     }
@@ -3209,13 +3657,15 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
             p->last_backend_used = DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
             pthread_mutex_unlock(&p->mu);
             *out_written = (uint32_t)written;
-            *out_flags = (is_idr ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
-                         ((!is_idr && fidx == 0u) ? OMX_BUFFERFLAG_CODECCONFIG : 0u) |
-                         (is_eos ? OMX_BUFFERFLAG_EOS : 0u);
+            rc = omx_finalize_enc_output(
+                p, out_sl, out_fd, 0, is_idr, (fidx == 0u) ? 1 : 0, is_eos,
+                in_sl->hdr.nTimeStamp, out_written, out_flags, out_pts);
+            if (rc != 0) return rc;
         }
     }
 
-    if (sidecar_ok && !p->ext_pool_active && out_sl && !out_sl->is_fd && !out_sl->has_alloc_bh &&
+    if (sidecar_ok && !p->desc.is_encoder && !p->ext_pool_active && out_sl &&
+        !out_sl->is_fd && !out_sl->has_alloc_bh &&
         out_sl->hdr.pBuffer && out_fd >= 0 && out_sl->mapped != out_sl->hdr.pBuffer) {
         if (map_slot_rw(out_sl, *out_written) == 0 && *out_written <= out_sl->hdr.nAllocLen) {
             memcpy(out_sl->hdr.pBuffer, out_sl->mapped, *out_written);
@@ -3304,8 +3754,9 @@ static void apply_res_chg_port1_hints_locked(struct omx_vpu_priv *p,
             p->port[1].nBufferSize = (OMX_U32)p1_need;
         }
     }
+    uint32_t sugg_bufs = 0u;
     if (r) {
-        uint32_t sugg_bufs = dijun_vpu_unpack_res_chg_min_bufs(r);
+        sugg_bufs = dijun_vpu_unpack_res_chg_min_bufs(r);
         if (sugg_bufs > 0u) {
             if (sugg_bufs > DIJUN_VPU_MAX_EXT_OUT_BUFS) sugg_bufs = DIJUN_VPU_MAX_EXT_OUT_BUFS;
             if (sugg_bufs > p->port[1].nBufferCountMin) {
@@ -3314,6 +3765,20 @@ static void apply_res_chg_port1_hints_locked(struct omx_vpu_priv *p,
             if (sugg_bufs > p->port[1].nBufferCountActual) {
                 p->port[1].nBufferCountActual = sugg_bufs;
             }
+        }
+    }
+    /* Even when sugg_bufs > 0 (e.g. NV12 16-slot -> P010 4K HDRS_RDY with req=2,
+     * sugg=10) or r == NULL (standalone CODECCONFIG dim change), still converge
+     * actual slot count down to rec=12 when safe. */
+    if (!p->desc.is_encoder && !p->out_buf_cnt_user_set) {
+        OMX_U32 rec = omx_recommended_dec_out_bufs(p->port[1].video.nFrameWidth,
+                                                   p->port[1].video.nFrameHeight,
+                                                   p->port[1].video.eColorFormat,
+                                                   omx_dec_profile_is_10bit_locked(p));
+        OMX_U32 floor_cnt = p->port[1].nBufferCountMin;
+        if (sugg_bufs > floor_cnt) floor_cnt = sugg_bufs;
+        if (rec >= floor_cnt && rec < p->port[1].nBufferCountActual) {
+            p->port[1].nBufferCountActual = rec;
         }
     }
 }
@@ -3354,9 +3819,10 @@ static void *omx_worker_main(void *arg)
                  (worker_priming_ready_locked(p) ||
                   worker_has_pending_ext_return_locked(p) ||
                   (p->port[1].bEnabled && !p->port1_reconfig_pending &&
-                   (p->draining_eos || p->poll_more_out) && p->out_q_len > 0u) ||
+                   (p->draining_eos || p->poll_more_out || p->enc_pending_valid) && p->out_q_len > 0u) ||
                   (p->port[1].bEnabled && !p->port1_reconfig_pending &&
-                   !p->ext_miss_wait && p->in_q_len > 0u && p->out_q_len > 0u) ||
+                   !p->ext_miss_wait && p->in_q_len > 0u && p->out_q_len > 0u &&
+                   !p->enc_pending_valid) ||
                   (!p->port1_reconfig_pending && !p->ext_miss_wait &&
                    worker_front_is_standalone_codeccfg_locked(p))))) {
             if (p->state == OMX_StateExecuting && p->hw_fatal_err == OMX_ErrorNone &&
@@ -3456,6 +3922,25 @@ static void *omx_worker_main(void *arg)
                     p->state = cmd.param1;
                 } else if (cmd.param1 == OMX_StateLoaded) {
                     p->state = cmd.param1;
+                    /* #7C-2: Drain and return any queued buffers before releasing session/pool
+                     * so rapid preview cancellation never strands Surface buffers (Surface has been connect). */
+                    struct omx_buf_slot *fl_in[MAX_OMX_BUFFERS];
+                    struct omx_buf_slot *fl_out[MAX_OMX_BUFFERS];
+                    size_t ni = p->in_q_len;
+                    size_t no = p->out_q_len;
+                    if (ni > 0u) {
+                        memcpy(fl_in, p->in_q, ni * sizeof(fl_in[0]));
+                        p->in_q_len = 0u;
+                        for (size_t i = 0u; i < ni; i++) {
+                            if (fl_in[i]->is_dyn_handle) {
+                                release_dyn_slot_fd_locked(fl_in[i]);
+                            }
+                        }
+                    }
+                    if (no > 0u) {
+                        memcpy(fl_out, p->out_q, no * sizeof(fl_out[0]));
+                        p->out_q_len = 0u;
+                    }
                     release_stage_bufs_locked(p);
                     p->draining_eos = 0;
                     p->poll_more_out = 0;
@@ -3470,9 +3955,34 @@ static void *omx_worker_main(void *arg)
                     p->hw_error_emitted = 0;
                     p->codec_cfg_len = 0u;
                     p->codec_cfg_pending = 0;
+                    p->sw_frame_idx = 0u;
+                    p->enc_codeccfg_emitted = 0;
+                    enc_clear_pending_locked(p, 1);
                     p->rpu_head = 0u;
                     p->rpu_count = 0u;
                     close_vpu_session_locked(p);
+                    if (ni > 0u || no > 0u) {
+                        OMX_CALLBACKTYPE cbs = p->cbs;
+                        OMX_PTR app = p->app_data;
+                        prepare_flushed_slots_locked(fl_in, ni, fl_out, no, 1);
+                        pthread_mutex_unlock(&p->mu);
+                        for (size_t i = 0u; i < ni; i++) {
+                            if (cbs.EmptyBufferDone) {
+                                cbs.EmptyBufferDone(&p->comp, app, &fl_in[i]->hdr);
+                            }
+                        }
+                        for (size_t i = 0u; i < no; i++) {
+                            if (cbs.FillBufferDone) {
+                                cbs.FillBufferDone(&p->comp, app, &fl_out[i]->hdr);
+                            }
+                        }
+                        finish_flushed_slots_cb(p, fl_in, ni, fl_out, no);
+                        if (cbs.EventHandler) {
+                            cbs.EventHandler(&p->comp, app, OMX_EventCmdComplete,
+                                             OMX_CommandStateSet, cmd.param1, NULL);
+                        }
+                        continue;
+                    }
                 } else {
                     OMX_U32 prev_state = p->state;
                     p->state = cmd.param1;
@@ -3487,6 +3997,10 @@ static void *omx_worker_main(void *arg)
                         p->port_enabling[0] = 0;
                         p->port_enabling[1] = 0;
                         if (prev_state == OMX_StateExecuting || prev_state == OMX_StatePause) {
+                            p->sw_frame_idx = 0u;
+                            p->enc_codeccfg_emitted = 0;
+                            enc_clear_pending_locked(p, 0);
+                            p->force_idr_pending = 1u;
                             struct omx_buf_slot *fl_in[MAX_OMX_BUFFERS];
                             struct omx_buf_slot *fl_out[MAX_OMX_BUFFERS];
                             size_t ni = p->in_q_len;
@@ -3576,6 +4090,8 @@ static void *omx_worker_main(void *arg)
                 p->local_sw_h264.has_ref = 0;
                 p->local_sw_h264.frame_num = 0u;
                 p->sw_frame_idx = 0u;
+                p->enc_codeccfg_emitted = 0;
+                if (flush_out) enc_clear_pending_locked(p, 0);
                 p->force_idr_pending = 1u;
                 p->draining_eos = 0;
                 p->poll_more_out = 0;
@@ -3592,7 +4108,9 @@ static void *omx_worker_main(void *arg)
                 p->rpu_head = 0u;
                 p->rpu_count = 0u;
                 p->codec_cfg_pending = (p->codec_cfg_len > 0u) ? 1 : 0;
-                if (p->cli_connected && p->vpu_session_id != 0u) {
+                /* #7C-2: Idempotent Flush in OMX_StateLoaded / OMX_StateIdle ("configured"):
+                 * only invoke IPC flush when a live session exists outside OMX_StateLoaded. */
+                if (p->state != OMX_StateLoaded && p->cli_connected && p->vpu_session_id != 0u) {
                     pthread_mutex_lock(&p->cli_mu);
                     (void)dijun_vpu_client_flush_session(&p->cli, p->vpu_session_id, cmd.param1);
                     pthread_mutex_unlock(&p->cli_mu);
@@ -3636,6 +4154,7 @@ static void *omx_worker_main(void *arg)
                     no = p->out_q_len;
                     memcpy(fl_out, p->out_q, no * sizeof(fl_out[0]));
                     p->out_q_len = 0u;
+                    enc_clear_pending_locked(p, 0);
                     p->port_enabling[1] = 0;
                     p->port1_reconfig_priming = 0;
                     p->poll_more_out = 0;
@@ -3768,12 +4287,14 @@ static void *omx_worker_main(void *arg)
             p->in_q_len--;
             if (in_sl->is_dyn_handle) release_dyn_slot_fd_locked(in_sl);
             in_sl->hdr.nFilledLen = 0u;
+            slot_inflight_begin_locked(in_sl);
             OMX_CALLBACKTYPE cbs = p->cbs;
             OMX_PTR app = p->app_data;
             pthread_mutex_unlock(&p->mu);
             if (cbs.EmptyBufferDone) {
                 cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
             }
+            slot_inflight_end(p, in_sl);
             continue;
         }
 
@@ -3795,6 +4316,7 @@ static void *omx_worker_main(void *arg)
             if (!has_vcl) {
                 memmove(&p->in_q[0], &p->in_q[1], (p->in_q_len - 1u) * sizeof(in_sl));
                 p->in_q_len--;
+                slot_inflight_begin_locked(in_sl);
                 uint32_t cur_w = p->port[1].video.nFrameWidth;
                 uint32_t cur_h = p->port[1].video.nFrameHeight;
                 uint32_t cur_fmt = omx_to_dijun_fmt(p->port[1].video.eColorFormat);
@@ -3939,6 +4461,7 @@ static void *omx_worker_main(void *arg)
                         if (cbs.EmptyBufferDone) {
                             cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
                         }
+                        slot_inflight_end(p, in_sl);
                         continue;
                     }
                 }
@@ -3952,6 +4475,7 @@ static void *omx_worker_main(void *arg)
                 if (cbs.EmptyBufferDone) {
                     cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
                 }
+                slot_inflight_end(p, in_sl);
                 continue;
             }
             if (p->out_q_len == 0u || !p->port[1].bEnabled) {
@@ -3993,10 +4517,90 @@ static void *omx_worker_main(void *arg)
             continue;
         }
 
+        /* Standalone pending VCL/IDR delivery after split CODECCONFIG emission */
+        if (p->state == OMX_StateExecuting && p->hw_fatal_err == OMX_ErrorNone &&
+            p->port[1].bEnabled && !p->port1_reconfig_pending &&
+            p->enc_pending_valid && p->out_q_len > 0u) {
+            struct omx_buf_slot *pend_sl = p->out_q[0];
+            size_t plen = p->enc_pending_len;
+            int64_t ppts = p->enc_pending_pts;
+            uint32_t pflags = p->enc_pending_flags;
+            if (plen > (size_t)pend_sl->hdr.nAllocLen) {
+                p->hw_fatal_err = OMX_ErrorInsufficientResources;
+                enc_clear_pending_locked(p, 0);
+                int emit_err = !p->hw_error_emitted;
+                p->hw_error_emitted = 1;
+                OMX_CALLBACKTYPE cbs = p->cbs;
+                OMX_PTR app = p->app_data;
+                pthread_mutex_unlock(&p->mu);
+                if (emit_err && cbs.EventHandler) {
+                    cbs.EventHandler(&p->comp, app, OMX_EventError,
+                                     OMX_ErrorInsufficientResources, 0u, NULL);
+                }
+                continue;
+            }
+            memmove(&p->out_q[0], &p->out_q[1], (p->out_q_len - 1u) * sizeof(pend_sl));
+            p->out_q_len--;
+            slot_inflight_begin_locked(pend_sl);
+            int copy_ok = 1;
+            if (plen > 0u && p->enc_pending_buf) {
+                if (!pend_sl->is_fd && !pend_sl->has_alloc_bh && pend_sl->hdr.pBuffer) {
+                    memcpy(pend_sl->hdr.pBuffer, p->enc_pending_buf, plen);
+                }
+                if (pend_sl->is_fd || pend_sl->has_alloc_bh || pend_sl->owned_fd >= 0) {
+                    if (pend_sl->owned_fd >= 0 && map_slot_rw(pend_sl, plen) == 0 &&
+                        pend_sl->mapped && plen <= pend_sl->map_len) {
+                        dijun_vpu_dmabuf_sync(pend_sl->owned_fd,
+                                              DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
+                        memcpy(pend_sl->mapped, p->enc_pending_buf, plen);
+                        dijun_vpu_dmabuf_sync(pend_sl->owned_fd,
+                                              DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+                    } else if (pend_sl->is_fd || pend_sl->has_alloc_bh) {
+                        copy_ok = 0;
+                    }
+                }
+            }
+            enc_clear_pending_locked(p, 0);
+            if (!copy_ok) {
+                p->hw_fatal_err = OMX_ErrorHardware;
+                int emit_err = !p->hw_error_emitted;
+                p->hw_error_emitted = 1;
+                pend_sl->hdr.nOffset = 0u;
+                pend_sl->hdr.nFilledLen = 0u;
+                pend_sl->hdr.nTimeStamp = ppts;
+                pend_sl->hdr.nFlags = 0u;
+                pend_sl->hdr.pAppPrivate = NULL;
+                OMX_CALLBACKTYPE cbs = p->cbs;
+                OMX_PTR app = p->app_data;
+                pthread_mutex_unlock(&p->mu);
+                if (emit_err && cbs.EventHandler) {
+                    cbs.EventHandler(&p->comp, app, OMX_EventError, OMX_ErrorHardware, 0u, NULL);
+                }
+                if (cbs.FillBufferDone) {
+                    cbs.FillBufferDone(&p->comp, app, &pend_sl->hdr);
+                }
+                slot_inflight_end(p, pend_sl);
+                continue;
+            }
+            pend_sl->hdr.nOffset = 0u;
+            pend_sl->hdr.nFilledLen = (OMX_U32)plen;
+            pend_sl->hdr.nTimeStamp = ppts;
+            pend_sl->hdr.nFlags = pflags;
+            pend_sl->hdr.pAppPrivate = NULL;
+            OMX_CALLBACKTYPE cbs = p->cbs;
+            OMX_PTR app = p->app_data;
+            pthread_mutex_unlock(&p->mu);
+            if (cbs.FillBufferDone) {
+                cbs.FillBufferDone(&p->comp, app, &pend_sl->hdr);
+            }
+            slot_inflight_end(p, pend_sl);
+            continue;
+        }
+
         /* Async buffered DPB drain / multi-output poll branch */
         if (p->state == OMX_StateExecuting && p->hw_fatal_err == OMX_ErrorNone &&
             p->port[1].bEnabled && !p->port1_reconfig_pending &&
-            (p->draining_eos || p->poll_more_out) && p->out_q_len > 0u) {
+            !p->enc_pending_valid && (p->draining_eos || p->poll_more_out) && p->out_q_len > 0u) {
             if (p->ext_pool_active) {
                 int s_rc = sync_ext_out_pool_locked(p);
                 if (s_rc != 0) {
@@ -4024,9 +4628,12 @@ static void *omx_worker_main(void *arg)
             uint32_t hint_stride = dijun_vpu_aligned_stride_bytes(cur_w, dij_fmt);
 
             struct omx_buf_slot *head_sl = p->out_q[0];
+            struct omx_buf_slot *pinned_head = NULL;
             if (!p->ext_pool_active) {
                 memmove(&p->out_q[0], &p->out_q[1], (p->out_q_len - 1u) * sizeof(head_sl));
                 p->out_q_len--;
+                pinned_head = head_sl;
+                slot_inflight_begin_locked(pinned_head);
                 if (head_sl->is_handle_buf) {
                     if (head_sl->bh_format == OHOS_PIXEL_FMT_YCBCR_420_SP) dij_fmt = DIJUN_VPU_FMT_NV12;
                     else if (head_sl->bh_format == OHOS_PIXEL_FMT_YCRCB_420_SP) dij_fmt = DIJUN_VPU_FMT_NV21;
@@ -4115,6 +4722,7 @@ static void *omx_worker_main(void *arg)
                     p->out_q[0] = head_sl;
                     p->out_q_len++;
                 }
+                slot_inflight_end_locked(p, pinned_head);
                 pthread_mutex_unlock(&p->mu);
                 if (emit_err && cbs.EventHandler) {
                     cbs.EventHandler(&p->comp, app, OMX_EventError, omx_err, 0u, NULL);
@@ -4127,6 +4735,9 @@ static void *omx_worker_main(void *arg)
                                                    ? pop_ext_slot_from_out_q_locked(p, dresp.out_buf_id)
                                                    : head_sl;
                 if (emit_sl) {
+                    if (emit_sl != pinned_head) {
+                        slot_inflight_begin_locked(emit_sl);
+                    }
                     if (dresp.out_slice_height < dresp.out_height &&
                         p->port[1].video.nSliceHeight >= dresp.out_height) {
                         dresp.out_slice_height = p->port[1].video.nSliceHeight;
@@ -4174,6 +4785,7 @@ static void *omx_worker_main(void *arg)
                     if (cbs.FillBufferDone) {
                         cbs.FillBufferDone(&p->comp, app, &emit_sl->hdr);
                     }
+                    slot_inflight_end(p, emit_sl);
                     continue;
                 } else if (p->ext_pool_active && dresp.out_buf_id != 0u) {
                     /* R3.3-G2: Never fabricate FillBufferDone on mismatched out_q[0]; return orphan HW slot! */
@@ -4189,6 +4801,7 @@ static void *omx_worker_main(void *arg)
                     } else {
                         p->poll_more_out = has_more;
                     }
+                    slot_inflight_end_locked(p, pinned_head);
                     pthread_mutex_unlock(&p->mu);
                     if (orphan_cli && orphan_sid != 0u) {
                         pthread_mutex_lock(&p->cli_mu);
@@ -4212,6 +4825,7 @@ static void *omx_worker_main(void *arg)
                     p->out_q[0] = head_sl;
                     p->out_q_len++;
                 }
+                slot_inflight_end_locked(p, pinned_head);
                 pthread_mutex_unlock(&p->mu);
                 if (cbs.EventHandler) {
                     cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
@@ -4224,12 +4838,16 @@ static void *omx_worker_main(void *arg)
                 struct omx_buf_slot *eos_sl = head_sl;
                 if (p->ext_pool_active) {
                     if (p->out_q_len == 0u) {
+                        slot_inflight_end_locked(p, pinned_head);
                         pthread_mutex_unlock(&p->mu);
                         continue;
                     }
                     eos_sl = p->out_q[0];
                     memmove(&p->out_q[0], &p->out_q[1], (p->out_q_len - 1u) * sizeof(eos_sl));
                     p->out_q_len--;
+                }
+                if (eos_sl != pinned_head) {
+                    slot_inflight_begin_locked(eos_sl);
                 }
                 p->draining_eos = 0;
                 p->poll_more_out = 0;
@@ -4242,6 +4860,7 @@ static void *omx_worker_main(void *arg)
                 if (cbs.FillBufferDone) {
                     cbs.FillBufferDone(&p->comp, app, &eos_sl->hdr);
                 }
+                slot_inflight_end(p, eos_sl);
                 continue;
             }
 
@@ -4251,13 +4870,14 @@ static void *omx_worker_main(void *arg)
                 p->out_q[0] = head_sl;
                 p->out_q_len++;
             }
+            slot_inflight_end_locked(p, pinned_head);
             pthread_mutex_unlock(&p->mu);
             continue;
         }
 
         if (p->state == OMX_StateExecuting && p->hw_fatal_err == OMX_ErrorNone &&
             p->port[1].bEnabled && !p->port1_reconfig_pending &&
-            !p->ext_miss_wait && p->in_q_len > 0u && p->out_q_len > 0u) {
+            !p->enc_pending_valid && !p->ext_miss_wait && p->in_q_len > 0u && p->out_q_len > 0u) {
             if (p->ext_pool_active) {
                 int s_rc = sync_ext_out_pool_locked(p);
                 if (s_rc != 0) {
@@ -4296,13 +4916,16 @@ static void *omx_worker_main(void *arg)
             struct omx_buf_slot *in_sl = p->in_q[0];
             memmove(&p->in_q[0], &p->in_q[1], (p->in_q_len - 1u) * sizeof(in_sl));
             p->in_q_len--;
+            slot_inflight_begin_locked(in_sl);
 
             struct omx_buf_slot *out_sl = NULL;
             if (!p->ext_pool_active) {
                 out_sl = p->out_q[0];
                 memmove(&p->out_q[0], &p->out_q[1], (p->out_q_len - 1u) * sizeof(out_sl));
                 p->out_q_len--;
+                slot_inflight_begin_locked(out_sl);
             }
+            int out_sl_pinned = (out_sl != NULL) ? 1 : 0;
 
             uint64_t ret_seq_before = p->ext_ret_seq;
             size_t out_q_len_before = p->out_q_len;
@@ -4314,7 +4937,7 @@ static void *omx_worker_main(void *arg)
             uint32_t sid = p->vpu_session_id;
             uint32_t fidx = p->sw_frame_idx++;
             uint32_t cfg_fps = p->target_fps ? p->target_fps : ((p->port[0].video.xFramerate >> 16) ? (p->port[0].video.xFramerate >> 16) : 30u);
-            uint32_t cfg_br = p->target_bitrate ? p->target_bitrate : (p->port[1].video.nBitrate ? p->port[1].video.nBitrate : 8000000u);
+            uint32_t cfg_br = omx_effective_enc_bitrate_locked(p, cfg_fps);
             uint32_t cfg_gop = p->gop_frames ? p->gop_frames : cfg_fps;
             int force_idr = p->force_idr_pending ? 1 : 0;
             int in_was_eos = (in_sl->hdr.nFlags & OMX_BUFFERFLAG_EOS) ? 1 : 0;
@@ -4335,8 +4958,10 @@ static void *omx_worker_main(void *arg)
 
             /* R3.3-G2: Deadlock-free EXT_BUF_MISS backpressure:
              * Do NOT emit EmptyBufferDone; re-queue in_sl at in_q[0] and wait for FillThisBuffer
-             * (or 5 ms timedwait fallback, immediately interrupted by any cmd_q / stop_worker). */
-            if (prc == 0 && ext_buf_miss) {
+             * (immediately interrupted by any cmd_q / stop_worker). If bridge also set
+             * NEED_MORE_INPUT (pre-header fault where owned==0 and FTB can never arrive),
+             * consume in_sl via the need_more_in branch instead of deadlocking on ext_miss_wait! */
+            if (prc == 0 && ext_buf_miss && !need_more_in) {
                 struct omx_buf_slot *emit_out = NULL;
                 uint32_t orphan_gen = 0u, orphan_sid = 0u;
                 int return_orphan = 0;
@@ -4347,9 +4972,11 @@ static void *omx_worker_main(void *arg)
                     p->in_q[0] = in_sl;
                     p->in_q_len++;
                 }
+                slot_inflight_end_locked(p, in_sl);
                 if (p->ext_pool_active && written > 0u && ext_bid != 0u) {
                     emit_out = pop_ext_slot_from_out_q_locked(p, ext_bid);
                     if (emit_out) {
+                        slot_inflight_begin_locked(emit_out);
                         struct dijun_vpu_process_resp_v2 tmp_r = p->last_dec_resp;
                         tmp_r.out_bytes_written = written;
                         tmp_r.out_width = ow;
@@ -4373,6 +5000,11 @@ static void *omx_worker_main(void *arg)
                             memcpy(emit_out->hdr.pBuffer, emit_out->mapped, written);
                             dijun_vpu_dmabuf_sync(emit_out->owned_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
                         }
+                        emit_out->hdr.nOffset = 0u;
+                        emit_out->hdr.nFilledLen = written;
+                        emit_out->hdr.nTimeStamp = out_pts;
+                        emit_out->hdr.nFlags = out_flags;
+                        emit_out->hdr.pAppPrivate = NULL;
                     } else {
                         orphan_gen = p->last_dec_resp.out_pool_gen;
                         orphan_sid = p->vpu_session_id;
@@ -4382,6 +5014,9 @@ static void *omx_worker_main(void *arg)
                     memmove(&p->out_q[1], &p->out_q[0], p->out_q_len * sizeof(out_sl));
                     p->out_q[0] = out_sl;
                     p->out_q_len++;
+                }
+                if (out_sl_pinned) {
+                    slot_inflight_end_locked(p, out_sl);
                 }
                 if (p->ext_pool_active && !p->desc.is_encoder) {
                     size_t miss_q_len = (p->ext_ret_seq == ret_seq_before)
@@ -4413,13 +5048,11 @@ static void *omx_worker_main(void *arg)
                     (void)dijun_vpu_client_return_out_buf(&p->cli, orphan_sid, orphan_gen, ext_bid);
                     pthread_mutex_unlock(&p->cli_mu);
                 }
-                if (emit_out && cbs.FillBufferDone) {
-                    emit_out->hdr.nOffset = 0u;
-                    emit_out->hdr.nFilledLen = written;
-                    emit_out->hdr.nTimeStamp = out_pts;
-                    emit_out->hdr.nFlags = out_flags;
-                    emit_out->hdr.pAppPrivate = NULL;
-                    cbs.FillBufferDone(&p->comp, app, &emit_out->hdr);
+                if (emit_out) {
+                    if (cbs.FillBufferDone) {
+                        cbs.FillBufferDone(&p->comp, app, &emit_out->hdr);
+                    }
+                    slot_inflight_end(p, emit_out);
                 }
                 continue;
             }
@@ -4451,6 +5084,9 @@ static void *omx_worker_main(void *arg)
                     p->out_q[0] = out_sl;
                     p->out_q_len++;
                 }
+                if (out_sl_pinned) {
+                    slot_inflight_end_locked(p, out_sl);
+                }
                 if (in_was_eos) {
                     p->eos_pending_ts = in_ts;
                     if (!res_changed) {
@@ -4467,21 +5103,27 @@ static void *omx_worker_main(void *arg)
                 if (cbs.EmptyBufferDone) {
                     cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
                 }
+                slot_inflight_end(p, in_sl);
                 continue;
             }
 
-            if (prc != 0 && (omx_strict_hw_required(p) || prc == -EOPNOTSUPP)) {
+            if (prc != 0 && (omx_strict_hw_required(p) || prc == -EOPNOTSUPP ||
+                             prc == -ENOMEM || prc == -EFBIG)) {
                 OMX_U32 omx_err = map_vpu_rc_to_omx_err(prc);
                 pthread_mutex_lock(&p->mu);
                 p->hw_fatal_err = omx_err;
                 p->draining_eos = 0;
                 p->poll_more_out = 0;
+                enc_clear_pending_locked(p, 0);
                 int emit_err = !p->hw_error_emitted;
                 p->hw_error_emitted = 1;
                 if (!p->ext_pool_active && out_sl && p->out_q_len < MAX_OMX_BUFFERS) {
                     memmove(&p->out_q[1], &p->out_q[0], p->out_q_len * sizeof(out_sl));
                     p->out_q[0] = out_sl;
                     p->out_q_len++;
+                }
+                if (out_sl_pinned) {
+                    slot_inflight_end_locked(p, out_sl);
                 }
                 pthread_mutex_unlock(&p->mu);
                 if (emit_err && cbs.EventHandler) {
@@ -4490,6 +5132,7 @@ static void *omx_worker_main(void *arg)
                 if (cbs.EmptyBufferDone) {
                     cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
                 }
+                slot_inflight_end(p, in_sl);
                 continue;
             }
 
@@ -4500,6 +5143,7 @@ static void *omx_worker_main(void *arg)
                 if (written > 0u && ext_bid != 0u) {
                     out_sl = pop_ext_slot_from_out_q_locked(p, ext_bid);
                     if (out_sl) {
+                        slot_inflight_begin_locked(out_sl);
                         struct dijun_vpu_process_resp_v2 tmp_r = p->last_dec_resp;
                         tmp_r.out_bytes_written = written;
                         tmp_r.out_width = ow;
@@ -4533,6 +5177,7 @@ static void *omx_worker_main(void *arg)
                     out_sl = p->out_q[0];
                     memmove(&p->out_q[0], &p->out_q[1], (p->out_q_len - 1u) * sizeof(out_sl));
                     p->out_q_len--;
+                    slot_inflight_begin_locked(out_sl);
                 }
                 pthread_mutex_unlock(&p->mu);
                 if (return_orphan) {
@@ -4561,13 +5206,17 @@ static void *omx_worker_main(void *arg)
             if (cbs.EmptyBufferDone) {
                 cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
             }
-            if (out_sl && cbs.FillBufferDone) {
+            slot_inflight_end(p, in_sl);
+            if (out_sl) {
                 out_sl->hdr.nOffset = 0u;
                 out_sl->hdr.nFilledLen = (prc == 0) ? written : 0u;
                 out_sl->hdr.nTimeStamp = (prc == 0) ? out_pts : in_ts;
                 out_sl->hdr.nFlags = (prc == 0) ? out_flags : 0u;
                 out_sl->hdr.pAppPrivate = NULL;
-                cbs.FillBufferDone(&p->comp, app, &out_sl->hdr);
+                if (cbs.FillBufferDone) {
+                    cbs.FillBufferDone(&p->comp, app, &out_sl->hdr);
+                }
+                slot_inflight_end(p, out_sl);
             }
             continue;
         }
@@ -4595,11 +5244,20 @@ static OMX_U32 comp_send_command(OMX_HANDLETYPE hComp, OMX_U32 Cmd, OMX_U32 nPar
     if (!p) return OMX_ErrorInvalidComponent;
 
     enum omx_task_kind k = TASK_NONE;
-    if (Cmd == OMX_CommandStateSet) k = TASK_CMD_STATE;
-    else if (Cmd == OMX_CommandFlush) k = TASK_CMD_FLUSH;
-    else if (Cmd == OMX_CommandPortDisable) k = TASK_CMD_PORT_DIS;
-    else if (Cmd == OMX_CommandPortEnable) k = TASK_CMD_PORT_EN;
-    else return OMX_ErrorBadParameter;
+    if (Cmd == OMX_CommandStateSet) {
+        k = TASK_CMD_STATE;
+    } else if (Cmd == OMX_CommandFlush) {
+        if (nParam1 != OMX_ALL && nParam1 >= 2u) return OMX_ErrorBadPortIndex;
+        k = TASK_CMD_FLUSH;
+    } else if (Cmd == OMX_CommandPortDisable) {
+        if (nParam1 != OMX_ALL && nParam1 >= 2u) return OMX_ErrorBadPortIndex;
+        k = TASK_CMD_PORT_DIS;
+    } else if (Cmd == OMX_CommandPortEnable) {
+        if (nParam1 != OMX_ALL && nParam1 >= 2u) return OMX_ErrorBadPortIndex;
+        k = TASK_CMD_PORT_EN;
+    } else {
+        return OMX_ErrorBadParameter;
+    }
 
     pthread_mutex_lock(&p->mu);
     if (Cmd == OMX_CommandPortDisable) {
@@ -4656,6 +5314,9 @@ static OMX_U32 comp_get_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
         OMX_U32 orig_sz = pd->nSize;
         memcpy(pd, &p->port[pd->nPortIndex], cpy);
         pd->nSize = orig_sz;
+        if (!p->desc.is_encoder && pd->nPortIndex == 1u) {
+            p->port1_last_get_cnt = p->port[1].nBufferCountActual;
+        }
         break;
     }
     case OMX_IndexParamVideoPortFormat: {
@@ -4694,6 +5355,10 @@ static OMX_U32 comp_get_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
         if (bt->nSize < sizeof(*bt)) { rc = OMX_ErrorBadParameter; break; }
         bt->eControlRate = p->control_rate ? p->control_rate : 1u;
         bt->nTargetBitrate = p->target_bitrate;
+        break;
+    }
+    case OMX_IndexParamControlRateSQR: {
+        rc = fill_sqr_param_locked(p, (OMX_EXT_VIDEO_PARAM_SQR *)pCompParam);
         break;
     }
     case OMX_IndexParamVideoAvc: {
@@ -4924,14 +5589,22 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
         OMX_U32 idx = pd->nPortIndex;
         OMX_U32 prev_port1_cnt = p->port[1].nBufferCountActual;
         if (!p->desc.is_encoder && idx == 1u) {
-            /* VPU-BUG-10: Clamp decoder Port 1 nBufferCountActual >= nBufferCountMin (12) */
+            /* VPU-BUG-10: Clamp decoder Port 1 nBufferCountActual >= nBufferCountMin (12).
+             * Do NOT treat an unchanged stale GetParameter(port=1) echo as an explicit
+             * caller override when an intervening port 0/format call auto-tuned port 1. */
             if (pd->nBufferCountActual > 0u) {
-                OMX_U32 req_cnt = pd->nBufferCountActual;
-                if (req_cnt < p->port[1].nBufferCountMin) req_cnt = p->port[1].nBufferCountMin;
-                if (req_cnt > DIJUN_VPU_MAX_EXT_OUT_BUFS) req_cnt = DIJUN_VPU_MAX_EXT_OUT_BUFS;
-                p->port[1].nBufferCountActual = req_cnt;
-                if (pd->nBufferCountActual != prev_port1_cnt) {
-                    p->out_buf_cnt_user_set = 1;
+                int stale_get_echo = (!p->out_buf_cnt_user_set &&
+                                      p->port1_last_get_cnt > 0u &&
+                                      pd->nBufferCountActual == p->port1_last_get_cnt &&
+                                      prev_port1_cnt != p->port1_last_get_cnt) ? 1 : 0;
+                if (!stale_get_echo) {
+                    OMX_U32 req_cnt = pd->nBufferCountActual;
+                    if (req_cnt < p->port[1].nBufferCountMin) req_cnt = p->port[1].nBufferCountMin;
+                    if (req_cnt > DIJUN_VPU_MAX_EXT_OUT_BUFS) req_cnt = DIJUN_VPU_MAX_EXT_OUT_BUFS;
+                    p->port[1].nBufferCountActual = req_cnt;
+                    if (pd->nBufferCountActual != prev_port1_cnt) {
+                        p->out_buf_cnt_user_set = 1;
+                    }
                 }
             }
         } else if (pd->nBufferCountActual >= p->port[idx].nBufferCountMin &&
@@ -4957,12 +5630,23 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
             }
         }
         if (pd->video.nBitrate > 0u) {
-            OMX_U32 cbr = dijun_vpu_clamp_bitrate_ex(pd->video.nBitrate,
-                                                     p->port[0].video.nFrameWidth,
-                                                     p->target_fps);
-            p->target_bitrate = cbr;
-            p->port[0].video.nBitrate = cbr;
-            p->port[1].video.nBitrate = cbr;
+            int stale_default_8m = (p->bitrate_explicit_set &&
+                                    p->target_bitrate != 8000000u &&
+                                    pd->video.nBitrate == 8000000u) ? 1 : 0;
+            if (!stale_default_8m) {
+                uint32_t pw = p->port[0].video.nFrameWidth;
+                uint32_t ph = p->port[0].video.nFrameHeight;
+                uint32_t pmd = (pw >= ph) ? pw : ph;
+                OMX_U32 cbr = dijun_vpu_clamp_bitrate_ex(pd->video.nBitrate,
+                                                         pmd ? pmd : pw,
+                                                         p->target_fps);
+                if (pd->video.nBitrate != 8000000u) {
+                    p->bitrate_explicit_set = 1;
+                }
+                p->target_bitrate = cbr;
+                p->port[0].video.nBitrate = cbr;
+                p->port[1].video.nBitrate = cbr;
+            }
         }
         int is_bs = (p->desc.is_encoder && idx == 1u) || (!p->desc.is_encoder && idx == 0u);
         if (!is_bs && pd->video.eColorFormat != 0u) {
@@ -4979,13 +5663,7 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
         }
         if (pd->nBufferSize > p->port[idx].nBufferSize) p->port[idx].nBufferSize = pd->nBufferSize;
         refresh_port_sizes(p);
-        if (!p->desc.is_encoder && !p->out_buf_cnt_user_set) {
-            uint32_t rw = p->port[1].video.nFrameWidth;
-            OMX_U32 rec = (rw > 4096u) ? 12u : 16u;
-            if (rec < p->port[1].nBufferCountMin) rec = p->port[1].nBufferCountMin;
-            if (rec > DIJUN_VPU_MAX_EXT_OUT_BUFS) rec = DIJUN_VPU_MAX_EXT_OUT_BUFS;
-            p->port[1].nBufferCountActual = rec;
-        }
+        omx_refresh_dec_out_buf_count_locked(p);
         if (pd->video.nStride != prev_stride &&
             pd->video.nStride > p->port[idx].video.nStride && pd->video.nStride <= 32768) {
             p->port[idx].video.nStride = pd->video.nStride;
@@ -5027,6 +5705,7 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
             p->port_pix_fmt[vf->nPortIndex] = gfmt;
             p->port[vf->nPortIndex].video.eColorFormat = (OMX_U32)gfmt;
             refresh_port_sizes(p);
+            omx_refresh_dec_out_buf_count_locked(p);
         }
         if (vf->xFramerate != 0u) {
             p->port[vf->nPortIndex].video.xFramerate = vf->xFramerate;
@@ -5042,17 +5721,27 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
     case OMX_IndexParamVideoBitrate: {
         const OMX_VIDEO_PARAM_BITRATETYPE *bt = (const OMX_VIDEO_PARAM_BITRATETYPE *)pCompParam;
         if (bt->nSize < sizeof(*bt)) { rc = OMX_ErrorBadParameter; break; }
-        if (bt->eControlRate == 1u || bt->eControlRate == 2u) {
-            p->control_rate = bt->eControlRate;
+        if (bt->eControlRate == 1u || bt->eControlRate == 3u) {
+            p->control_rate = 1u; /* VBR / VBR-skip */
+        } else if (bt->eControlRate == 2u || bt->eControlRate == 4u) {
+            p->control_rate = 2u; /* CBR / CBR-skip */
         }
         if (bt->nTargetBitrate > 0u) {
+            uint32_t pw = p->port[0].video.nFrameWidth;
+            uint32_t ph = p->port[0].video.nFrameHeight;
+            uint32_t pmd = (pw >= ph) ? pw : ph;
             OMX_U32 cbr = dijun_vpu_clamp_bitrate_ex(bt->nTargetBitrate,
-                                                     p->port[0].video.nFrameWidth,
+                                                     pmd ? pmd : pw,
                                                      p->target_fps);
             p->target_bitrate = cbr;
             p->port[0].video.nBitrate = cbr;
             p->port[1].video.nBitrate = cbr;
+            p->bitrate_explicit_set = 1;
         }
+        break;
+    }
+    case OMX_IndexParamControlRateSQR: {
+        rc = apply_sqr_param_locked(p, (const OMX_EXT_VIDEO_PARAM_SQR *)pCompParam);
         break;
     }
     case OMX_IndexParamVideoAvc: {
@@ -5077,6 +5766,8 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
             p->port_pix_fmt[0] = OHOS_PIXEL_FMT_YCBCR_P010;
             p->port[0].video.eColorFormat = (OMX_U32)OHOS_PIXEL_FMT_YCBCR_P010;
             refresh_port_sizes(p);
+        } else if (!p->desc.is_encoder) {
+            omx_refresh_dec_out_buf_count_locked(p);
         }
         break;
     }
@@ -5110,6 +5801,7 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
             p->port_pix_fmt[cf->nPortIndex] = gfmt;
             p->port[cf->nPortIndex].video.eColorFormat = (OMX_U32)gfmt;
             refresh_port_sizes(p);
+            omx_refresh_dec_out_buf_count_locked(p);
         }
         if (cf->xFramerate != 0u) {
             p->port[cf->nPortIndex].video.xFramerate = cf->xFramerate;
@@ -5162,6 +5854,10 @@ static OMX_U32 comp_get_config(OMX_HANDLETYPE hComp, OMX_U32 nIndex, OMX_PTR pCo
         OMX_VIDEO_CONFIG_BITRATETYPE *cb = (OMX_VIDEO_CONFIG_BITRATETYPE *)pCompConfig;
         if (cb->nSize < sizeof(*cb)) { rc = OMX_ErrorBadParameter; break; }
         cb->nEncodeBitrate = p->target_bitrate;
+        break;
+    }
+    case OMX_IndexParamControlRateSQR: {
+        rc = fill_sqr_param_locked(p, (OMX_EXT_VIDEO_PARAM_SQR *)pCompConfig);
         break;
     }
     case OMX_IndexConfigVideoFramerate: {
@@ -5246,13 +5942,21 @@ static OMX_U32 comp_set_config(OMX_HANDLETYPE hComp, OMX_U32 nIndex, OMX_PTR pCo
         const OMX_VIDEO_CONFIG_BITRATETYPE *cb = (const OMX_VIDEO_CONFIG_BITRATETYPE *)pCompConfig;
         if (cb->nSize < sizeof(*cb)) { rc = OMX_ErrorBadParameter; break; }
         if (cb->nEncodeBitrate > 0u) {
+            uint32_t pw = p->port[0].video.nFrameWidth;
+            uint32_t ph = p->port[0].video.nFrameHeight;
+            uint32_t pmd = (pw >= ph) ? pw : ph;
             OMX_U32 cbr = dijun_vpu_clamp_bitrate_ex(cb->nEncodeBitrate,
-                                                     p->port[0].video.nFrameWidth,
+                                                     pmd ? pmd : pw,
                                                      p->target_fps);
             p->target_bitrate = cbr;
             p->port[0].video.nBitrate = cbr;
             p->port[1].video.nBitrate = cbr;
+            p->bitrate_explicit_set = 1;
         }
+        break;
+    }
+    case OMX_IndexParamControlRateSQR: {
+        rc = apply_sqr_param_locked(p, (const OMX_EXT_VIDEO_PARAM_SQR *)pCompConfig);
         break;
     }
     case OMX_IndexConfigVideoFramerate: {
@@ -5298,6 +6002,7 @@ static OMX_U32 comp_get_ext_index(OMX_HANDLETYPE hComp, OMX_STRING cParameterNam
 {
     if (!hComp || !cParameterName || !pIndexType) return OMX_ErrorBadParameter;
     if (strcmp(cParameterName, g_dijun_omx_build_tag) == 0 ||
+        strcmp(cParameterName, g_dijun_omx_r4p9_m1_next_tag) == 0 ||
         strcmp(cParameterName, g_dijun_omx_r4p8_m1_tag) == 0 ||
         strcmp(cParameterName, g_dijun_omx_w44_tag) == 0 ||
         strcmp(cParameterName, g_dijun_omx_compat_tag) == 0 ||
@@ -5771,6 +6476,9 @@ static OMX_U32 comp_free_buffer(OMX_HANDLETYPE hComp, OMX_U32 nPortIndex, OMX_BU
         }
     }
     OMX_U32 freed_port = sl->port_idx;
+    if (freed_port == 1u && sl->ext_registered && sl->ext_pool_gen == p->cur_pool_gen) {
+        p->ext_pool_dirty_unreg = 1;
+    }
     if (sl->dmta_map) {
         munmap(sl->dmta_map, 4096u);
         sl->dmta_map = NULL;
@@ -5787,12 +6495,27 @@ static OMX_U32 comp_free_buffer(OMX_HANDLETYPE hComp, OMX_U32 nPortIndex, OMX_BU
     memset(sl, 0, sizeof(*sl));
     sl->owned_fd = -1;
     int emit_port_dis = 0;
+    int do_unreg_pool = 0;
+    uint32_t unreg_sid = 0u;
+    uint32_t unreg_gen = 0u;
     OMX_CALLBACKTYPE cbs = p->cbs;
     OMX_PTR app = p->app_data;
     if (freed_port < 2u) {
         uint32_t rem = count_port_bufs_locked(p, freed_port);
         if (rem == 0u) {
             p->port[freed_port].bPopulated = 0u;
+            /* R8-r10 VPU-3: If port 1 becomes completely unpopulated outside
+             * OMX_CommandPortDisable while an external output pool generation
+             * had registered slots, unregister that generation on sidecar so
+             * sidecar releases stale DMA-BUF slots cleanly. */
+            if (freed_port == 1u && p->ext_pool_active && p->ext_pool_dirty_unreg &&
+                p->cli_connected && p->vpu_session_id != 0u) {
+                unreg_sid = p->vpu_session_id;
+                unreg_gen = p->cur_pool_gen;
+                p->cur_pool_gen++;
+                reset_ext_pool_slot_flags_locked(p);
+                do_unreg_pool = 1;
+            }
             if (p->port_disabling[freed_port]) {
                 p->port_disabling[freed_port] = 0;
                 emit_port_dis = 1;
@@ -5800,6 +6523,20 @@ static OMX_U32 comp_free_buffer(OMX_HANDLETYPE hComp, OMX_U32 nPortIndex, OMX_BU
         }
     }
     pthread_mutex_unlock(&p->mu);
+    if (do_unreg_pool) {
+        struct dijun_vpu_unreg_pool_resp uresp;
+        memset(&uresp, 0, sizeof(uresp));
+        pthread_mutex_lock(&p->cli_mu);
+        int urc = dijun_vpu_client_unreg_out_pool(&p->cli, unreg_sid, unreg_gen, &uresp);
+        pthread_mutex_unlock(&p->cli_mu);
+        if (urc == 0) {
+            pthread_mutex_lock(&p->mu);
+            if (uresp.active_pool_gen > p->cur_pool_gen) {
+                p->cur_pool_gen = uresp.active_pool_gen;
+            }
+            pthread_mutex_unlock(&p->mu);
+        }
+    }
     if (emit_port_dis && cbs.EventHandler) {
         cbs.EventHandler(&p->comp, app, OMX_EventCmdComplete,
                          OMX_CommandPortDisable, freed_port, NULL);
@@ -5821,6 +6558,21 @@ static OMX_U32 comp_empty_this_buffer(OMX_HANDLETYPE hComp, OMX_BUFFERHEADERTYPE
     if (!sl || !sl->in_use || &sl->hdr != pBuffer || p->in_q_len >= MAX_OMX_BUFFERS) {
         pthread_mutex_unlock(&p->mu);
         return OMX_ErrorBadParameter;
+    }
+    /* R8-r10 VPU-2: Reject wrong-port, disabled/disabling-port, and duplicate enqueue. */
+    if (sl->port_idx != 0u) {
+        pthread_mutex_unlock(&p->mu);
+        return OMX_ErrorBadPortIndex;
+    }
+    if (!p->port[0].bEnabled || p->port_disabling[0]) {
+        pthread_mutex_unlock(&p->mu);
+        return OMX_ErrorInvalidState;
+    }
+    for (size_t i = 0u; i < p->in_q_len; i++) {
+        if (p->in_q[i] == sl) {
+            pthread_mutex_unlock(&p->mu);
+            return OMX_ErrorBadParameter;
+        }
     }
 
     int is_dyn_cand = (p->desc.is_encoder && sl->port_idx == 0u && !sl->own_alloc &&
@@ -5905,6 +6657,21 @@ static OMX_U32 comp_fill_this_buffer(OMX_HANDLETYPE hComp, OMX_BUFFERHEADERTYPE 
         pthread_mutex_unlock(&p->mu);
         return OMX_ErrorBadParameter;
     }
+    /* R8-r10 VPU-2: Reject wrong-port, disabled/disabling-port, and duplicate enqueue. */
+    if (sl->port_idx != 1u) {
+        pthread_mutex_unlock(&p->mu);
+        return OMX_ErrorBadPortIndex;
+    }
+    if (!p->port[1].bEnabled || p->port_disabling[1]) {
+        pthread_mutex_unlock(&p->mu);
+        return OMX_ErrorInvalidState;
+    }
+    for (size_t i = 0u; i < p->out_q_len; i++) {
+        if (p->out_q[i] == sl) {
+            pthread_mutex_unlock(&p->mu);
+            return OMX_ErrorBadParameter;
+        }
+    }
     p->out_q[p->out_q_len++] = sl;
     p->ext_ret_seq++;
     p->ext_miss_wait = 0;
@@ -5980,6 +6747,11 @@ static OMX_U32 comp_deinit(OMX_HANDLETYPE hComp)
         p->bufs[i].in_use = 0;
     }
     release_stage_bufs_locked(p);
+    enc_clear_pending_locked(p, 1);
+    if (p->dec_budget_tracked) {
+        p->dec_budget_tracked = 0;
+        __atomic_sub_fetch(&g_omx_active_dec_handles, 1u, __ATOMIC_ACQ_REL);
+    }
     p->priv_magic = 0u;
     pthread_mutex_unlock(&p->mu);
     pthread_cond_destroy(&p->free_cv);
@@ -6169,6 +6941,10 @@ OMX_U32 OMX_GetHandle(OMX_HANDLETYPE *pHandle, OMX_STRING cComponentName,
         return OMX_ErrorInsufficientResources;
     }
     p->worker_started = 1;
+    if (!p->desc.is_encoder) {
+        __atomic_add_fetch(&g_omx_active_dec_handles, 1u, __ATOMIC_ACQ_REL);
+        p->dec_budget_tracked = 1;
+    }
     pthread_mutex_unlock(&p->mu);
     pthread_attr_destroy(&attr);
 

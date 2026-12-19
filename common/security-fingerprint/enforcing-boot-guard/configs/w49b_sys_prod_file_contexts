@@ -1,6 +1,7 @@
-# sys_prod_b bootanimation file_contexts solidification
-/sys_prod/etc/bootanimation/uniohos-bootanim                     u:object_r:bootanimation_exec:s0
-/sys_prod/etc/bootanimation/bootanimation-real\.bak              u:object_r:bootanimation_exec:s0
-/sys_prod/etc/bootanimation/uniohos_wordmark\.sdf                u:object_r:sys_prod_file:s0
-/sys_prod/etc/bootanimation/cust_bootpic\.zip                    u:object_r:sys_prod_file:s0
+# / Option-C sys_prod_b bootanimation file_contexts solidification
+/sys_prod/etc/bootanimation/paeonia-bootanim                     u:object_r:bootanimation_exec:s0
+/sys_prod/etc/bootanimation/bootanim_theme\.conf                 u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation/hmos_v1_pure_ring_audio\.wav         u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation/hmos_v2_stardust_audio\.wav          u:object_r:sys_prod_file:s0
 /sys_prod/etc/bootanimation/bootanimation_custom_config\.json    u:object_r:sys_prod_file:s0
+/sys_prod/etc/bootanimation_themes(/.*)?                         u:object_r:sys_prod_file:s0

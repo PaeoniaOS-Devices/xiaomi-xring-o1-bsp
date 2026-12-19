@@ -24,10 +24,16 @@ typedef struct dijun_npu_client dijun_npu_client_t;
 /* Override default socket path (NULL restores /dev/unix/socket/dijun/npu.v1) */
 void dijun_npu_client_set_socket_override(const char *sock_path);
 
+/* Configure default connect deadline in ms (0 restores default 2000ms). */
+void dijun_npu_client_set_connect_timeout_ms(uint32_t timeout_ms);
+
+/* Configure per-client RPC deadline in ms (0 restores default 5000ms). */
+int dijun_npu_client_set_rpc_timeout_ms(dijun_npu_client_t *cli, uint32_t timeout_ms);
+
 /* Connect to dijun_npu_bridge v2 socket. If sock_path is NULL, uses override or default. */
 int dijun_npu_client_open(const char *sock_path, dijun_npu_client_t **out_cli);
 
-/* Close connection and release handle (safe on NULL). */
+/* Cancel in-flight RPCs (safe outside io_lock), wait for completion, close and free handle. */
 void dijun_npu_client_close(dijun_npu_client_t *cli);
 
 /* Lightweight PING_PONG liveness check. Returns 0 on success or negative errno. */

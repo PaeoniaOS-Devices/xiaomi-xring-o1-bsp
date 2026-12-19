@@ -1,0 +1,1688 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Configs>
+  <cmd id="4001" name="step_boost_1">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="2">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>2083200</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2592000</big_2_cpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <lit_cpu_max_freq>835200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1363200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1344000</big_cpu_max_freq>
+      <big_2_cpu_max_freq>1891200</big_2_cpu_max_freq>
+      <isolation_min_cpu_big_2>90</isolation_min_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="4002" name="SnapShotBoost_limit">
+    <Action thermalLvl="0">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="1">
+      <mid_cpu_min_freq>1536000</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_min_freq>1728000</big_cpu_min_freq>
+      <big_cpu_max_freq>1728000</big_cpu_max_freq>
+      <big_2_cpu_min_freq>1891200</big_2_cpu_min_freq>
+      <big_2_cpu_max_freq>2044800</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_min_freq>1900800</big_cpu_min_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="4003" name="MediaStage2Ive_limit">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>2083200</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2198400</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="1">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_min_freq>1536000</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_min_freq>1728000</big_cpu_min_freq>
+      <big_cpu_max_freq>1728000</big_cpu_max_freq>
+      <big_2_cpu_min_freq>1891200</big_2_cpu_min_freq>
+      <big_2_cpu_max_freq>2044800</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <lit_cpu_max_freq>835200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1363200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1344000</big_cpu_max_freq>
+      <big_2_cpu_max_freq>1891200</big_2_cpu_max_freq>
+      <isolation_min_cpu_big_2>90</isolation_min_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="4004" name="MediaStartCapture_limit">
+    <Action thermalLvl="0">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1900800</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="4005" name="MediaProcAttachBeginLimit">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="4006" name="MultiCameraSwtichLimit">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1900800</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="4007" name="camera_slowmotion_Limit">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_min_freq>1900800</big_cpu_min_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="4008" name="camera_supernight_Limit">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1900800</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="4009" name="step_boost_2">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="2">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_max_freq>1392000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <lit_cpu_max_freq>835200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1363200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1344000</big_cpu_max_freq>
+      <big_2_cpu_max_freq>1891200</big_2_cpu_max_freq>
+      <isolation_min_cpu_big_2>90</isolation_min_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="4010" name="BalanceModeMediaStage2Ive_limit">
+    <Action thermalLvl="0">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>2083200</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2198400</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="1">
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1536000</mid_cpu_max_freq>
+      <big_cpu_max_freq>1728000</big_cpu_max_freq>
+      <big_2_cpu_max_freq>1891200</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <lit_cpu_max_freq>835200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1363200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1344000</big_cpu_max_freq>
+      <big_2_cpu_max_freq>1891200</big_2_cpu_max_freq>
+      <isolation_min_cpu_big_2>90</isolation_min_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="4011" name="BalanceModeSnapShotBoost_limit">
+    <Action thermalLvl="0">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="1">
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>1728000</big_cpu_max_freq>
+      <big_2_cpu_max_freq>1891200</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+    <Action thermalLvl="3">
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_min_freq>1900800</big_cpu_min_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="10000" name="app_start">
+    <Action>
+      <duration>100</duration>
+      <global_boost>110</global_boost>
+    </Action>
+    <Action>
+      <duration>600</duration>
+      <top-app>50</top-app>
+    </Action>
+    <Action thermalCmdId="4009">
+      <duration>1000</duration>
+      <mips_freq_pid>112</mips_freq_pid>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <ipa_power>10000</ipa_power>
+    </Action>
+    <Action thermalCmdId="4009">
+      <duration>1500</duration>
+      <gpu_min_freq>208900000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app>30</top-app>
+      <foreground>30</foreground>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <boost>30</boost>
+      <cpu_hyper_boost>130</cpu_hyper_boost>
+    </Action>
+    <Action thermalCmdId="4009">
+      <duration>2500</duration>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <cpu_hyper_boost>120</cpu_hyper_boost>
+      <appstart_notify>110</appstart_notify>
+    </Action>
+    <Action thermalCmdId="4009">
+      <duration>4000</duration>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_thermal_exempt>110</mips_thermal_exempt>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gpu_fast_scaling>110</gpu_fast_scaling>
+    </Action>
+  </cmd>
+  <cmd id="10001" name="warm_start">
+    <Action thermalCmdId="4001">
+      <duration>400</duration>
+      <mips_lit_cpu_freq_governor>120</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>120</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>120</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>120</mips_big_2_cpu_freq_governor>
+      <gpu_min_freq>208900000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app>30</top-app>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>30</boost>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+      <gpu_fast_scaling>110</gpu_fast_scaling>
+      <appstart_notify>110</appstart_notify>
+    </Action>
+  </cmd>
+  <cmd id="10002" name="window_switch">
+    <Action thermalCmdId="4001">
+      <duration>400</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>3000</duration>
+      <gov_load_cpu_big_2>101</gov_load_cpu_big_2>
+      <gov_delay_down_cpu_lit>90</gov_delay_down_cpu_lit>
+    </Action>
+  </cmd>
+  <cmd id="10006" name="click_normal" mode="perfMode=30006">
+    <Action thermalCmdId="4001">
+      <duration>250</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>500</duration>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10007" name="push_page_start">
+    <Action thermalCmdId="4001">
+      <duration>300</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10008" name="list_fling" mode="perfMode=30008">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <top-app>40</top-app>
+      <foreground>20</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <graphic-high>40</graphic-high>
+    </Action>
+  </cmd>
+  <cmd id="10009" name="slide_normal">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <top-app>40</top-app>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <graphic-high>40</graphic-high>
+    </Action>
+  </cmd>
+  <cmd id="10010" name="touch_down_up">
+    <Action>
+      <duration>20</duration>
+      <top-app>50</top-app>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <graphic-high>40</graphic-high>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>80</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <self-render>30</self-render>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+    </Action>
+  </cmd>
+  <cmd id="10011" name="push_page_complete">
+    <Action thermalCmdId="4001">
+      <duration>350</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10012" name="web_gesture">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>120</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>120</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>120</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>120</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>20</graphic-normal>
+      <foreground>20</foreground>
+      <boost>40</boost>
+      <self-render>30</self-render>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10020" name="web_gesture_move">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>120</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>120</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>120</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>120</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <self-render>30</self-render>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10021" name="graphic_blur_low">
+    <Action>
+      <duration>500</duration>
+      <gpu_min_freq>208900000</gpu_min_freq>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+    </Action>
+  </cmd>
+  <cmd id="10022" name="graphic_blur_mid">
+    <Action>
+      <duration>500</duration>
+      <gpu_min_freq>334230000</gpu_min_freq>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+    </Action>
+  </cmd>
+  <cmd id="10023" name="graphic_blur_high">
+    <Action>
+      <duration>500</duration>
+      <gpu_min_freq>334230000</gpu_min_freq>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+    </Action>
+  </cmd>
+  <cmd id="10025" name="web_slide_normal">
+    <Action thermalCmdId="4001">
+      <duration>300</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>836000000</ddr_min_freq>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <self-render>30</self-render>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10026" name="multi-window">
+    <Action thermalCmdId="4001">
+      <duration>100</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10027" name="rotation">
+    <Action thermalCmdId="4001">
+      <duration>800</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>20</graphic-normal>
+      <foreground>20</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10028" name="screen_on" mode="perfMode=30028" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <root>0</root>
+      <foreground>0</foreground>
+      <background>0</background>
+      <top-app>0</top-app>
+      <system-background>0</system-background>
+      <key-background>0</key-background>
+      <graphic>0</graphic>
+      <graphic-high>0</graphic-high>
+      <graphic-normal>0</graphic-normal>
+      <boost>0</boost>
+    </Action>
+  </cmd>
+  <cmd id="10029" name="screen_off" mode="perfMode=30029" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <root>-10</root>
+      <foreground>-10</foreground>
+      <background>-10</background>
+      <top-app>-10</top-app>
+      <system-background>-10</system-background>
+      <key-background>-10</key-background>
+      <graphic>-10</graphic>
+      <graphic-high>-10</graphic-high>
+      <graphic-normal>-10</graphic-normal>
+      <boost>-10</boost>
+    </Action>
+  </cmd>
+  <cmd id="10030" name="animation_boost">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>40</graphic-normal>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10034" name="status_bar">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>40</graphic-normal>
+      <foreground>40</foreground>
+      <boost>40</boost>
+      <global_boost>110</global_boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10040" name="touch_up">
+    <Action>
+      <duration>20</duration>
+      <top-app>50</top-app>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>80</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <self-render>30</self-render>
+    </Action>
+  </cmd>
+  <cmd id="10200" name="recent_build">
+    <Action thermalCmdId="4001">
+      <duration>300</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mid_cpu_min_freq>1200000</mid_cpu_min_freq>
+      <big_cpu_min_freq>1344000</big_cpu_min_freq>
+      <gpu_min_freq>208900000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>30</top-app>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>30</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1000" name="rgm_start_cust">
+    <Action thermalCmdId="4001">
+      <duration>6000</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>1900800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2044800</big_2_cpu_min_freq>
+      <ddr_min_freq>2750000000</ddr_min_freq>
+      <foreground>40</foreground>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1001" name="window_switch_cust" mode="powerMode=1015">
+    <Action thermalCmdId="4001">
+      <duration>400</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app_cust>30</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>20</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+      <ipa_power>10000</ipa_power>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gov_delay_down_cpu_lit>90</gov_delay_down_cpu_lit>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>3000</duration>
+      <gov_load_cpu_big>105</gov_load_cpu_big>
+      <gov_delay_down_cpu_lit>90</gov_delay_down_cpu_lit>
+    </Action>
+  </cmd>
+  <cmd id="1002" name="app_start_cust" mode="powerMode=1016">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2236800</big_cpu_min_freq>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>1500</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <boost>40</boost>
+      <top-app>40</top-app>
+      <top-app_cust>40</top-app_cust>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>40</foreground>
+      <foreground_cust>40</foreground_cust>
+      <global_boost>110</global_boost>
+      <mips_freq_pid>120</mips_freq_pid>
+      <ipa_power>10000</ipa_power>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>4000</duration>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gov_delay_down_cpu_lit>110</gov_delay_down_cpu_lit>
+      <gov_fast_ramp_up_cpu_lit>110</gov_fast_ramp_up_cpu_lit>
+      <gov_fast_ramp_down_cpu_lit>110</gov_fast_ramp_down_cpu_lit>
+      <gov_top_task_stats_policy_cpu_lit>120</gov_top_task_stats_policy_cpu_lit>
+    </Action>
+  </cmd>
+  <cmd id="1003" name="rotation_cust">
+    <Action thermalCmdId="4001">
+      <duration>800</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <top-app_cust>20</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>20</graphic-normal>
+      <foreground_cust>20</foreground_cust>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1004" name="list_fling_cust" mode="powerMode=1017">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <top-app_cust>20</top-app_cust>
+      <foreground_cust>20</foreground_cust>
+      <ipa_power>10000</ipa_power>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <top-app>40</top-app>
+      <graphic-high>40</graphic-high>
+    </Action>
+  </cmd>
+  <cmd id="1005" name="app_warm_start_cust" mode="powerMode=1018">
+    <Action thermalCmdId="4001">
+      <duration>100</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2083200</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+    </Action>
+    <Action>
+      <duration>600</duration>
+      <lit_cpu_min_freq>1036800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <mips_freq_pid>120</mips_freq_pid>
+      <boost>40</boost>
+      <top-app>40</top-app>
+      <top-app_cust>40</top-app_cust>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <foreground_cust>30</foreground_cust>
+      <global_boost>110</global_boost>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gov_load_cpu_lit>110</gov_load_cpu_lit>
+      <gov_delay_down_cpu_lit>110</gov_delay_down_cpu_lit>
+      <gov_fast_ramp_up_cpu_lit>110</gov_fast_ramp_up_cpu_lit>
+      <gov_fast_ramp_down_cpu_lit>110</gov_fast_ramp_down_cpu_lit>
+      <gov_top_task_stats_policy_cpu_lit>120</gov_top_task_stats_policy_cpu_lit>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1006" name="touch_down_cust">
+    <Action>
+      <duration>20</duration>
+      <top-app_cust>50</top-app_cust>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <top-app>40</top-app>
+      <graphic-high>40</graphic-high>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>80</duration>
+      <top-app_cust>30</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <gov_load_cpu_big>110</gov_load_cpu_big>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <top-app>40</top-app>
+    </Action>
+  </cmd>
+  <cmd id="1007" name="touch_up_cust">
+    <Action>
+      <duration>20</duration>
+      <top-app_cust>50</top-app_cust>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>80</duration>
+      <top-app_cust>30</top-app_cust>
+    </Action>
+  </cmd>
+  <cmd id="1008" name="click_normal_cust" mode="powerMode=1019">
+    <Action thermalCmdId="4001">
+      <duration>250</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app_cust>30</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>20</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>500</duration>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1009" name="click_boost_cust">
+    <Action thermalCmdId="4001">
+      <duration>250</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app_cust>30</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>20</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>500</duration>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1010" name="slide_normal_cust" mode="powerMode=1020">
+    <Action thermalCmdId="4001">
+      <duration>250</duration>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <top-app_cust>20</top-app_cust>
+      <foreground_cust>20</foreground_cust>
+      <ipa_power>10000</ipa_power>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <top-app>40</top-app>
+      <graphic-high>40</graphic-high>
+    </Action>
+  </cmd>
+  <cmd id="1011" name="slide_boost_cust">
+    <Action thermalCmdId="4001">
+      <duration>250</duration>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <top-app_cust>20</top-app_cust>
+      <foreground_cust>20</foreground_cust>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1015" name="power_window_switch_cust">
+    <Action thermalCmdId="4001">
+      <duration>400</duration>
+      <lit_cpu_min_freq>1036800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>334230000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app_cust>40</top-app_cust>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+      <ipa_power>10000</ipa_power>
+    </Action>
+    <Action>
+      <duration>800</duration>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gov_delay_down_cpu_lit>90</gov_delay_down_cpu_lit>
+      <vip_cust>40</vip_cust>
+    </Action>
+  </cmd>
+  <cmd id="1016" name="power_app_start_cust">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>1500</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <vip_cust>40</vip_cust>
+      <top-app_cust>40</top-app_cust>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground_cust>40</foreground_cust>
+      <mips_freq_pid>120</mips_freq_pid>
+      <ipa_power>10000</ipa_power>
+    </Action>
+    <Action>
+      <duration>4000</duration>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gov_delay_down_cpu_lit>110</gov_delay_down_cpu_lit>
+      <gov_fast_ramp_up_cpu_lit>110</gov_fast_ramp_up_cpu_lit>
+      <gov_fast_ramp_down_cpu_lit>110</gov_fast_ramp_down_cpu_lit>
+      <gov_top_task_stats_policy_cpu_lit>120</gov_top_task_stats_policy_cpu_lit>
+    </Action>
+  </cmd>
+  <cmd id="1017" name="power_list_fling_cust">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1536000</mid_cpu_min_freq>
+      <vip_cust>30</vip_cust>
+      <top-app_cust>10</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>10</graphic-normal>
+      <foreground_cust>10</foreground_cust>
+      <gov_delay_up_cpu_lit>110</gov_delay_up_cpu_lit>
+      <gov_delay_up_cpu_mid>110</gov_delay_up_cpu_mid>
+      <gov_delay_up_cpu_big>110</gov_delay_up_cpu_big>
+      <gov_delay_up_cpu_big_2>110</gov_delay_up_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1018" name="power_app_warm_start_cust">
+    <Action thermalCmdId="4001">
+      <duration>100</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2083200</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>600</duration>
+      <lit_cpu_min_freq>1036800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <mips_freq_pid>120</mips_freq_pid>
+      <vip_cust>40</vip_cust>
+      <top-app_cust>40</top-app_cust>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gov_load_cpu_lit>110</gov_load_cpu_lit>
+      <gov_delay_down_cpu_lit>110</gov_delay_down_cpu_lit>
+      <gov_fast_ramp_up_cpu_lit>110</gov_fast_ramp_up_cpu_lit>
+      <gov_fast_ramp_down_cpu_lit>110</gov_fast_ramp_down_cpu_lit>
+      <gov_top_task_stats_policy_cpu_lit>120</gov_top_task_stats_policy_cpu_lit>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1019" name="power_click_normal_cust">
+    <Action thermalCmdId="4001">
+      <duration>200</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <gov_load_cpu_big>110</gov_load_cpu_big>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>800</duration>
+      <top-app_cust>40</top-app_cust>
+      <vip_cust>40</vip_cust>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="1020" name="power_slide_normal_cust">
+    <Action>
+      <duration>500</duration>
+      <gov_delay_up_cpu_lit>110</gov_delay_up_cpu_lit>
+      <gov_delay_up_cpu_mid>110</gov_delay_up_cpu_mid>
+      <gov_delay_up_cpu_big>110</gov_delay_up_cpu_big>
+      <gov_delay_up_cpu_big_2>110</gov_delay_up_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+    <Action thermalCmdId="4001">
+      <duration>250</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1536000</mid_cpu_min_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <gov_load_cpu_big>110</gov_load_cpu_big>
+      <vip_cust>30</vip_cust>
+      <top-app_cust>30</top-app_cust>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground_cust>30</foreground_cust>
+    </Action>
+  </cmd>
+  <cmd id="10035" name="finger_print">
+    <Action>
+      <duration>1000</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>1728000</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2044800</big_2_cpu_min_freq>
+      <gpu_min_freq>334230000</gpu_min_freq>
+      <ddr_min_freq>2133000000</ddr_min_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+      <top-app>30</top-app>
+      <graphic>30</graphic>
+      <graphic-high>30</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>40</foreground>
+    </Action>
+  </cmd>
+  <cmd id="10036" name="game_cold_start">
+    <Action thermalCmdId="4001">
+      <duration>25000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+    </Action>
+  </cmd>
+  <cmd id="10081" name="enter_large_model_scene" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <bmm_dev_event_level>110</bmm_dev_event_level>
+    </Action>
+  </cmd>
+  <cmd id="12361" name="isolate_cpu_b" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <isolation_min_cpu_big_2>90</isolation_min_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="12362" name="nonvip_cpu" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <nonvip_task>100</nonvip_task>
+    </Action>
+  </cmd>
+  <cmd id="9100" name="smartperf_lock">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <lit_cpu_min_freq>1603200</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>1900800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <gpu_min_freq>556800000</gpu_min_freq>
+      <ddr_min_freq>2133000000</ddr_min_freq>
+    </Action>
+  </cmd>
+  <cmd id="11112" name="MediaProcAttachBegin">
+    <Action thermalCmdId="4005">
+      <duration>1000</duration>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <big_cpu_min_freq>2083200</big_cpu_min_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <lit_cpu_min_freq>1795200</lit_cpu_min_freq>
+      <ddr_min_freq>3608000000</ddr_min_freq>
+      <ipa_power>10000</ipa_power>
+      <top-app>30</top-app>
+    </Action>
+  </cmd>
+  <cmd id="11113" name="MediaStartCapture">
+    <Action thermalCmdId="4004">
+      <duration>300</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <ipa_power>10000</ipa_power>
+      <top-app>30</top-app>
+    </Action>
+  </cmd>
+  <cmd id="11114" name="MultiCameraSwtich">
+    <Action thermalCmdId="4006">
+      <duration>150</duration>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+      <big_cpu_min_freq>2083200</big_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <ipa_power>10000</ipa_power>
+      <top-app>30</top-app>
+    </Action>
+  </cmd>
+  <cmd id="10111" name="camera_slowmotion_boost">
+    <Action thermalCmdId="4007">
+      <duration>10000</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2236800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+      <gpu_min_freq>556800000</gpu_min_freq>
+      <ddr_min_freq>2133000000</ddr_min_freq>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10112" name="camera_supernight_boost">
+    <Action thermalCmdId="4008">
+      <duration>4000</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2236800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2592000</big_2_cpu_min_freq>
+      <gpu_min_freq>672000000</gpu_min_freq>
+      <ddr_min_freq>4200000000</ddr_min_freq>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="11115" name="MediaStage2Ive">
+    <Action thermalCmdId="4003">
+      <duration>10000</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_min_freq>1900800</big_cpu_min_freq>
+      <big_cpu_max_freq>2083200</big_cpu_max_freq>
+      <big_2_cpu_min_freq>2044800</big_2_cpu_min_freq>
+      <big_2_cpu_max_freq>2198400</big_2_cpu_max_freq>
+      <gpu_min_freq>556800000</gpu_min_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+      <ddr_min_freq>2133000000</ddr_min_freq>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="11116" name="BalanceModeMediaStage2Ive">
+    <Action thermalCmdId="4010">
+      <duration>10000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>120</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gpu_min_freq>556800000</gpu_min_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+      <ddr_min_freq>2133000000</ddr_min_freq>
+      <top-app>30</top-app>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10100" name="SnapShot_boost">
+    <Action thermalCmdId="4002">
+      <duration>6000</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2236800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+      <big_2_cpu_max_freq>2400000</big_2_cpu_max_freq>
+      <gpu_min_freq>556800000</gpu_min_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+      <ddr_min_freq>3608000000</ddr_min_freq>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10102" name="PowerSaveMode_SnapShot_boost">
+    <Action thermalCmdId="4001">
+      <duration>6000</duration>
+      <ddr_min_freq>3608000000</ddr_min_freq>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="11117" name="BalanceModeSnapShot_boost">
+    <Action thermalCmdId="4011">
+      <duration>6000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>120</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <gpu_min_freq>556800000</gpu_min_freq>
+      <gpu_max_freq>672000000</gpu_max_freq>
+      <ddr_min_freq>3608000000</ddr_min_freq>
+      <top-app>30</top-app>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="11118" name="CameraSceneSwitch">
+    <Action thermalCmdId="4005">
+      <duration>1000</duration>
+      <top-app>30</top-app>
+    </Action>
+  </cmd>
+  <cmd id="9101" name="2gov_scene_level_120" mode="perfMode=39101">
+    <Action>
+      <thermal_soft_limit>105</thermal_soft_limit>
+      <gov_delay_up_cpu_lit>110</gov_delay_up_cpu_lit>
+      <gov_delay_up_cpu_mid>110</gov_delay_up_cpu_mid>
+      <gov_delay_up_cpu_big>110</gov_delay_up_cpu_big>
+      <gov_delay_up_cpu_big_2>110</gov_delay_up_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="9102" name="1gov_scene_level_120">
+    <Action>
+      <duration>0</duration>
+      <gov_delay_down_cpu_lit>90</gov_delay_down_cpu_lit>
+    </Action>
+  </cmd>
+  <cmd id="10085" name="game_click_event">
+    <Action>
+      <duration>80</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+    </Action>
+  </cmd>
+  <cmd id="10093" name="game_click_event_low">
+    <Action>
+      <duration>80</duration>
+      <lit_cpu_min_freq>1228800</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1536000</mid_cpu_min_freq>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+    </Action>
+  </cmd>
+  <cmd id="10244" name="game_mid_boost">
+    <Action>
+      <duration>30000</duration>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+    </Action>
+  </cmd>
+  <cmd id="10094" name="game_click_event_mid">
+    <Action>
+      <duration>80</duration>
+      <lit_cpu_min_freq>1411200</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+    </Action>
+  </cmd>
+  <cmd id="10095" name="game_click_event_high">
+    <Action>
+      <duration>80</duration>
+      <lit_cpu_min_freq>1603200</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2380800</big_cpu_min_freq>
+    </Action>
+  </cmd>
+  <cmd id="10092" name="slide_event_normal" mode="perfMode=30092">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <top-app>40</top-app>
+      <foreground>20</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10209" name="voip_start">
+    <Action>
+      <duration>1500</duration>
+      <mips_freq_pid>112</mips_freq_pid>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <ipa_power>10000</ipa_power>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <foreground>30</foreground>
+    </Action>
+    <Action>
+      <duration>5000</duration>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+    </Action>
+  </cmd>
+  <cmd id="10225" name="oobe_clone">
+    <Action>
+      <duration>70000</duration>
+      <root>0</root>
+      <foreground>0</foreground>
+      <background>0</background>
+      <top-app>0</top-app>
+      <system-background>0</system-background>
+      <key-background>0</key-background>
+      <graphic>0</graphic>
+      <graphic-high>0</graphic-high>
+      <graphic-normal>0</graphic-normal>
+      <boost>0</boost>
+    </Action>
+  </cmd>
+  <cmd id="10226" name="scene_game_cold_start">
+    <Action thermalCmdId="4001">
+      <duration>60000</duration>
+      <top-app>30</top-app>
+      <global_boost>110</global_boost>
+      <gpu_min_freq>1392000000</gpu_min_freq>
+      <ddr_min_freq>4200000000</ddr_min_freq>
+      <lit_cpu_min_freq>1795200</lit_cpu_min_freq>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>3398400</big_cpu_min_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_min_freq>3897600</big_2_cpu_min_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="9103" name="overlay_scene_suppression" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <drg3>90</drg3>
+    </Action>
+  </cmd>
+  <cmd id="30028" name="perf_screen_on" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <root>0</root>
+      <foreground>0</foreground>
+      <background>0</background>
+      <top-app>20</top-app>
+      <self-render>20</self-render>
+      <system-background>0</system-background>
+      <key-background>0</key-background>
+      <graphic>0</graphic>
+      <graphic-high>0</graphic-high>
+      <graphic-normal>0</graphic-normal>
+      <boost>0</boost>
+    </Action>
+  </cmd>
+  <cmd id="30029" name="perf_screen_off" interaction="0">
+    <Action>
+      <duration>0</duration>
+      <root>-10</root>
+      <foreground>-10</foreground>
+      <background>-10</background>
+      <top-app>0</top-app>
+      <system-background>-10</system-background>
+      <key-background>0</key-background>
+      <graphic>-10</graphic>
+      <graphic-high>-10</graphic-high>
+      <graphic-normal>-10</graphic-normal>
+      <boost>-10</boost>
+    </Action>
+  </cmd>
+  <cmd id="39101" name="perf_2gov_scene_level_120">
+    <Action>
+      <duration>0</duration>
+      <gov_delay_up_cpu_lit>110</gov_delay_up_cpu_lit>
+      <gov_delay_up_cpu_mid>110</gov_delay_up_cpu_mid>
+      <gov_delay_up_cpu_big>110</gov_delay_up_cpu_big>
+      <gov_delay_up_cpu_big_2>110</gov_delay_up_cpu_big_2>
+    </Action>
+  </cmd>
+  <cmd id="30006" name="perf_click_normal">
+    <Action thermalCmdId="4001">
+      <duration>1000</duration>
+      <lit_cpu_max_freq>1795200</lit_cpu_max_freq>
+      <mid_cpu_max_freq>1891200</mid_cpu_max_freq>
+      <big_cpu_max_freq>3398400</big_cpu_max_freq>
+      <big_2_cpu_max_freq>3897600</big_2_cpu_max_freq>
+      <gpu_min_freq>441600000</gpu_min_freq>
+      <ddr_min_freq>1672000000</ddr_min_freq>
+      <top-app>40</top-app>
+      <graphic>40</graphic>
+      <graphic-high>40</graphic-high>
+      <graphic-normal>30</graphic-normal>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <mips_lit_cpu_freq_governor>110</mips_lit_cpu_freq_governor>
+      <mips_mid_cpu_freq_governor>110</mips_mid_cpu_freq_governor>
+      <mips_big_cpu_freq_governor>110</mips_big_cpu_freq_governor>
+      <mips_big_2_cpu_freq_governor>110</mips_big_2_cpu_freq_governor>
+      <mips_freq_pid>110</mips_freq_pid>
+      <mips_thermal_control>110</mips_thermal_control>
+      <mips_pid_control_update>110</mips_pid_control_update>
+      <mips_cpu_report_size>110</mips_cpu_report_size>
+      <isolation_min_cpu_big_2>110</isolation_min_cpu_big_2>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="30008" name="perf_list_fling">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <top-app>40</top-app>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="30092" name="perf_slide_event_normal">
+    <Action thermalCmdId="4001">
+      <duration>5000</duration>
+      <top-app>40</top-app>
+      <foreground>30</foreground>
+      <boost>40</boost>
+      <ipa_power>10000</ipa_power>
+    </Action>
+  </cmd>
+  <cmd id="10087" name="file_copy_start">
+    <Action>
+      <duration>30000</duration>
+      <lit_cpu_min_freq>1603200</lit_cpu_min_freq>
+      <mid_cpu_min_freq>1891200</mid_cpu_min_freq>
+      <big_cpu_min_freq>2236800</big_cpu_min_freq>
+      <big_2_cpu_min_freq>2400000</big_2_cpu_min_freq>
+      <ddr_min_freq>2750000000</ddr_min_freq>
+      <top-app>40</top-app>
+      <foreground>40</foreground>
+      <global_boost>110</global_boost>
+    </Action>
+  </cmd>
+  <cmd id="10232" name="perf_hint_common" mode="perfMode=30232">
+    <Action>
+      <duration>60000</duration>
+      <top-app>20</top-app>
+    </Action>
+  </cmd>
+  <cmd id="30232" name="perf_hint_common_performance">
+    <Action>
+      <duration>60000</duration>
+      <top-app>30</top-app>
+    </Action>
+  </cmd>
+  <interaction>
+    <weak id="9102" delay="3000" type="1" />
+    <weak id="9101" delay="3000" type="0" />
+  </interaction>
+</Configs>

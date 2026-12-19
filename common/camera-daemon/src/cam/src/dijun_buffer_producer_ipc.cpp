@@ -133,6 +133,8 @@ constexpr uint32_t kDmtaMagic = 0x444D5441u; /* 'DMTA' */
 constexpr uint32_t kDmtaVersion = 4u;
 constexpr uint32_t kDmtaMaxKeys = 32u;
 constexpr size_t   kDmtaArenaSize = 4096u - (32u + kDmtaMaxKeys * 12u); /* 3680B */
+constexpr size_t   kDmtaModTrailerSize = 64u;
+constexpr uint32_t kDmtaFlagHasModTrailer = (1u << 1);
 
 struct DmtaEntry {
     uint32_t key;
@@ -165,12 +167,27 @@ bool HasDmtaTailHeader(const uint8_t *base, size_t total_sz)
            __atomic_load_n(&p->version, __ATOMIC_RELAXED) == kDmtaVersion;
 }
 
+size_t EffectiveDmtaArenaSize(const DmtaPage *page)
+{
+    if (!page) {
+        return 0u;
+    }
+    const uint32_t r0 = __atomic_load_n(&page->reserved0, __ATOMIC_ACQUIRE);
+    return ((r0 & kDmtaFlagHasModTrailer) != 0u)
+        ? (kDmtaArenaSize - kDmtaModTrailerSize)
+        : kDmtaArenaSize;
+}
+
 bool UpsertDmtaKey(DmtaPage *page, uint32_t key, const void *val, uint16_t len)
 {
-    if (!page || !val || len == 0u || len > kDmtaArenaSize) {
+    if (!page || !val || len == 0u) {
         return false;
     }
-    uint32_t c = page->count;
+    const size_t arena_cap = EffectiveDmtaArenaSize(page);
+    if (static_cast<size_t>(len) > arena_cap) {
+        return false;
+    }
+    uint32_t c = __atomic_load_n(&page->count, __ATOMIC_RELAXED);
     if (c > kDmtaMaxKeys) {
         return false;
     }
@@ -188,57 +205,76 @@ bool UpsertDmtaKey(DmtaPage *page, uint32_t key, const void *val, uint16_t len)
     }
 
     if (found >= 0 && len <= page->entries[found].length &&
-        static_cast<uint32_t>(page->entries[found].offset) + len <= kDmtaArenaSize) {
+        static_cast<size_t>(page->entries[found].offset) <= arena_cap &&
+        static_cast<size_t>(len) <= arena_cap - static_cast<size_t>(page->entries[found].offset)) {
         __atomic_store_n(&page->seq, s + 1u, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_ACQ_REL);
         memcpy(page->arena + page->entries[found].offset, val, len);
         page->entries[found].length = len;
+        for (uint32_t j = 0; j < c; ++j) {
+            if (j != static_cast<uint32_t>(found) && page->entries[j].key == key) {
+                page->entries[j].flags = 0u;
+                page->entries[j].offset = 0u;
+                page->entries[j].length = 0u;
+            }
+        }
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&page->seq, s + 2u, __ATOMIC_RELEASE);
         return true;
     }
 
-    if (found < 0 && c >= kDmtaMaxKeys) {
-        return false;
-    }
-
-    /* Compact active entries before appending updated value */
+    /* Compact active entries into local buffers before publishing under seqlock.
+     * Drops all duplicate entries of the target key (matching last-wins readers) and
+     * preserves immutable 64B 'DMTM' trailer at arena[3616..3679] when kDmtaFlagHasModTrailer is set. */
     uint8_t scratch[kDmtaArenaSize]{};
+    DmtaEntry new_entries[kDmtaMaxKeys]{};
     uint32_t used = 0u;
     for (uint32_t i = 0; i < c; ++i) {
-        DmtaEntry &e = page->entries[i];
-        if (static_cast<int>(i) == found || e.flags != 1u || e.length == 0u ||
-            static_cast<uint32_t>(e.offset) + e.length > kDmtaArenaSize ||
-            used + e.length > kDmtaArenaSize) {
-            if (static_cast<int>(i) != found) {
-                e.flags = 0u;
-                e.offset = 0u;
-                e.length = 0u;
-            }
+        const DmtaEntry &e = page->entries[i];
+        new_entries[i] = e;
+        if (static_cast<int>(i) == found || e.key == key || e.flags != 1u || e.length == 0u ||
+            static_cast<size_t>(e.offset) > arena_cap ||
+            static_cast<size_t>(e.length) > arena_cap - static_cast<size_t>(e.offset) ||
+            static_cast<size_t>(e.length) > arena_cap - static_cast<size_t>(used)) {
+            new_entries[i].flags = 0u;
+            new_entries[i].offset = 0u;
+            new_entries[i].length = 0u;
             continue;
         }
         memcpy(scratch + used, page->arena + e.offset, e.length);
-        e.offset = static_cast<uint16_t>(used);
+        new_entries[i].offset = static_cast<uint16_t>(used);
         used += e.length;
     }
-    if (used + len > kDmtaArenaSize) {
+    int dst_slot = found;
+    if (dst_slot < 0) {
+        for (uint32_t i = 0; i < c; ++i) {
+            if (new_entries[i].flags == 0u) {
+                dst_slot = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if ((dst_slot < 0 && c >= kDmtaMaxKeys) ||
+        static_cast<size_t>(used) > arena_cap ||
+        static_cast<size_t>(len) > arena_cap - static_cast<size_t>(used)) {
         return false;
     }
 
     __atomic_store_n(&page->seq, s + 1u, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_ACQ_REL);
-    memcpy(page->arena, scratch, kDmtaArenaSize);
+    if (c > 0u) {
+        memcpy(page->entries, new_entries, static_cast<size_t>(c) * sizeof(DmtaEntry));
+    }
+    if (arena_cap > 0u) {
+        memcpy(page->arena, scratch, arena_cap);
+    }
     memcpy(page->arena + used, val, len);
-    if (found >= 0) {
-        page->entries[found].key = key;
-        page->entries[found].offset = static_cast<uint16_t>(used);
-        page->entries[found].length = len;
-        page->entries[found].flags = 1u;
-    } else {
-        page->entries[c].key = key;
-        page->entries[c].offset = static_cast<uint16_t>(used);
-        page->entries[c].length = len;
-        page->entries[c].flags = 1u;
+    const uint32_t wr_slot = (dst_slot >= 0) ? static_cast<uint32_t>(dst_slot) : c;
+    page->entries[wr_slot].key = key;
+    page->entries[wr_slot].offset = static_cast<uint16_t>(used);
+    page->entries[wr_slot].length = len;
+    page->entries[wr_slot].flags = 1u;
+    if (dst_slot < 0) {
         page->count = c + 1u;
     }
     page->arenaUsed = used + len;
@@ -435,6 +471,7 @@ DijunBufferProducerClient::DijunBufferProducerClient()
       connected_(false),
       has_custom_ops_(false),
       closing_(0u),
+      attached_(0u),
       ops_{}
 {
     pthread_mutex_init(&lock_, nullptr);
@@ -496,6 +533,7 @@ void DijunBufferProducerClient::Reset(bool async_disconnect)
     owns_ohos_ref_ = false;
     connected_ = false;
     has_custom_ops_ = false;
+    __atomic_store_n(&attached_, 0u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock_);
 
     /* Execute DIJUN_BP_DISCONNECT IPC completely outside `lock_` so re-entrant
@@ -583,6 +621,10 @@ bool DijunBufferProducerClient::AttachFromSequenceable(OHOS::HDI::HdiBase *seq_o
     has_custom_ops_ = false;
     __atomic_store_n(&closing_, 0u, __ATOMIC_RELEASE);
     ops_ = kDefaultOhosParcelOps;
+    __atomic_store_n(&attached_,
+                     (remote_obj_ != nullptr && ops_.send_request != nullptr &&
+                      ops_.parcel_new != nullptr && ops_.parcel_del != nullptr) ? 1u : 0u,
+                     __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock_);
     return true;
 #endif
@@ -612,16 +654,17 @@ void DijunBufferProducerClient::AttachCustomTransport(void *remote_token, const 
         memset(&ops_, 0, sizeof(ops_));
 #endif
     }
+    __atomic_store_n(&attached_,
+                     (remote_obj_ != nullptr && ops_.send_request != nullptr &&
+                      ops_.parcel_new != nullptr && ops_.parcel_del != nullptr) ? 1u : 0u,
+                     __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock_);
 }
 
 bool DijunBufferProducerClient::IsAttached() const
 {
-    pthread_mutex_lock(&lock_);
-    bool ok = (remote_obj_ != nullptr && ops_.send_request != nullptr &&
-               ops_.parcel_new != nullptr && ops_.parcel_del != nullptr);
-    pthread_mutex_unlock(&lock_);
-    return ok;
+    return __atomic_load_n(&attached_, __ATOMIC_ACQUIRE) != 0u &&
+           __atomic_load_n(&closing_, __ATOMIC_ACQUIRE) == 0u;
 }
 
 size_t DijunBufferProducerClient::CachedSlotCount() const
@@ -997,7 +1040,8 @@ int32_t DijunBufferProducerClient::FlushBuffer(
                     : DijunAllocateUniquePhotoImageId(photo_meta->capture_id);
             /* MediaLibrary 与 CameraServerPhotoProxy::GetServerPhotoProxyInfo 需要唯一非零 i64 imageId */
             const int32_t img_count = (photo_meta->image_count > 0) ? photo_meta->image_count : 1;
-            ok = ops_.write_i32(data, 11) &&
+            const int32_t rot_val = ((photo_meta->data_rotation % 360) + 360) % 360;
+            ok = ops_.write_i32(data, 12) &&
                  ops_.write_str(data, "captureId") &&
                  ops_.write_i32(data, 0) &&
                  ops_.write_i32(data, photo_meta->capture_id) &&
@@ -1030,7 +1074,10 @@ int32_t DijunBufferProducerClient::FlushBuffer(
                  ops_.write_i32(data, photo_meta->deferred_image_format) &&
                  ops_.write_str(data, "imageCount") &&
                  ops_.write_i32(data, 0) &&
-                 ops_.write_i32(data, img_count);
+                 ops_.write_i32(data, img_count) &&
+                 ops_.write_str(data, "dataRotation") &&
+                 ops_.write_i32(data, 0) && /* ExtraDataType int32 */
+                 ops_.write_i32(data, rot_val);
         } else if (jpeg_data_size > 0) {
             ok = ops_.write_i32(data, 1) &&
                  ops_.write_str(data, "dataSize") &&
@@ -1226,7 +1273,7 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
     uint8_t *dst = static_cast<uint8_t *>(mapped);
     /* Preserve tail 4096B MetadataPage ('DMTA') so pixel writes can never clobber ColorSpace metadata */
     const size_t payload_limit = HasDmtaTailHeader(dst, map_sz) ? (map_sz - 4096u) : map_sz;
-    const int32_t fmt = (slot.format > 0) ? slot.format : override_format;
+    const int32_t fmt = NormalizeRequestPixelFormat((slot.format > 0) ? slot.format : override_format);
     const uint32_t dst_w = (slot.width > 0) ? static_cast<uint32_t>(slot.width) : src_w;
     const uint32_t dst_h = (slot.height > 0) ? static_cast<uint32_t>(slot.height) : src_h;
     const uint32_t copy_w = (dst_w < src_w) ? dst_w : src_w;
@@ -1945,8 +1992,9 @@ int32_t DijunBufferProducerClient::SubmitNv12Frame(
         }
     }
 
+    const int32_t eff_fmt = NormalizeRequestPixelFormat((slot.format > 0) ? slot.format : cfg.format);
     if (out_flush_format) {
-        *out_flush_format = (slot.format > 0) ? slot.format : cfg.format;
+        *out_flush_format = eff_fmt;
     }
 
     int wrc = WriteNv12FrameToSlot(slot, nv12_src, src_w, src_h, src_stride, cfg.format);
@@ -1959,7 +2007,6 @@ int32_t DijunBufferProducerClient::SubmitNv12Frame(
 
     const int32_t dw = (slot.width > 0) ? slot.width : static_cast<int32_t>(src_w);
     const int32_t dh = (slot.height > 0) ? slot.height : static_cast<int32_t>(src_h);
-    const int32_t eff_fmt = (slot.format > 0) ? slot.format : cfg.format;
     DijunPhotoExtraMeta eff_meta{};
     const DijunPhotoExtraMeta *flush_meta = nullptr;
     if (photo_meta && photo_meta->valid) {

@@ -26,10 +26,13 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -52,6 +55,57 @@
 #include <time.h>
 #include <unistd.h>
 
+static pthread_mutex_t g_ril_diag_log_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool dijun_ril_write_all_fd(int fd, const char *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) {
+            return false;
+        }
+        off += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static bool dijun_ril_diag_write_file(const char *path, const char *line, size_t wlen,
+                                      bool allow_rotate)
+{
+    if (!path || !path[0] || !line || wlen == 0) return false;
+    static constexpr off_t kDiagLogMaxBytes = 256 * 1024;
+    bool ok = false;
+    pthread_mutex_lock(&g_ril_diag_log_mu);
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        struct stat st {};
+        bool skip = false;
+        if (fstat(fd, &st) == 0 && st.st_size >= kDiagLogMaxBytes) {
+            if (allow_rotate) {
+                if (ftruncate(fd, 0) == 0) {
+                    static const char kWrap[] =
+                        "[dijun_ril_bridge] I: [LOG-ROTATE] wrapped at 256KiB\n";
+                    (void)dijun_ril_write_all_fd(fd, kWrap, sizeof(kWrap) - 1u);
+                }
+            } else {
+                /* Shared sidecar_diag.log is capped without truncating early boot logs. */
+                skip = true;
+            }
+        }
+        if (!skip) {
+            ok = dijun_ril_write_all_fd(fd, line, wlen);
+        }
+        close(fd);
+    }
+    pthread_mutex_unlock(&g_ril_diag_log_mu);
+    return ok;
+}
+
 #ifdef __ANDROID__
 #include <android/log.h>
 static void dijun_ril_diag_log(int prio, char lvl, const char *fmt, ...)
@@ -72,11 +126,17 @@ static void dijun_ril_diag_log(int prio, char lvl, const char *fmt, ...)
         size_t wlen = (static_cast<size_t>(n) < sizeof(line))
                           ? static_cast<size_t>(n)
                           : (sizeof(line) - 1u);
-        int fd = open("/data/vendor/sidecar_diag.log", O_WRONLY | O_APPEND | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t _w = write(fd, line, wlen);
-            (void)_w;
-            close(fd);
+        const char *env_log = getenv("DIJUN_RIL_DIAG_LOG");
+        if (env_log && env_log[0]) {
+            (void)dijun_ril_diag_write_file(env_log, line, wlen, true);
+        } else {
+            /* Primary rotating log inside shared host<->sidecar /data/vendor/dijun bind mount;
+             * secondary bounded non-truncating mirror to /data/vendor/sidecar_diag.log
+             * (host /data/dijun-sidecar/data_vendor/sidecar_diag.log). */
+            (void)dijun_ril_diag_write_file("/data/vendor/dijun/ril_bridge_diag.log",
+                                            line, wlen, true);
+            (void)dijun_ril_diag_write_file("/data/vendor/sidecar_diag.log",
+                                            line, wlen, false);
         }
     }
 }
@@ -84,9 +144,32 @@ static void dijun_ril_diag_log(int prio, char lvl, const char *fmt, ...)
 #define RIL_LOGW(fmt, ...) dijun_ril_diag_log(ANDROID_LOG_WARN, 'W', fmt, ##__VA_ARGS__)
 #define RIL_LOGE(fmt, ...) dijun_ril_diag_log(ANDROID_LOG_ERROR, 'E', fmt, ##__VA_ARGS__)
 #else
-#define RIL_LOGI(fmt, ...) fprintf(stderr, "[I/dijun_ril_bridge] " fmt "\n", ##__VA_ARGS__)
-#define RIL_LOGW(fmt, ...) fprintf(stderr, "[W/dijun_ril_bridge] " fmt "\n", ##__VA_ARGS__)
-#define RIL_LOGE(fmt, ...) fprintf(stderr, "[E/dijun_ril_bridge] " fmt "\n", ##__VA_ARGS__)
+static void dijun_ril_diag_log_host(char lvl, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void dijun_ril_diag_log_host(char lvl, const char *fmt, ...)
+{
+    char msg[320];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    msg[sizeof(msg) - 1] = '\0';
+    fprintf(stderr, "[%c/dijun_ril_bridge] %s\n", lvl, msg);
+    const char *env_log = getenv("DIJUN_RIL_DIAG_LOG");
+    if (env_log && env_log[0]) {
+        char line[384];
+        int n = snprintf(line, sizeof(line), "[dijun_ril_bridge] %c: %s\n", lvl, msg);
+        if (n > 0) {
+            size_t wlen = (static_cast<size_t>(n) < sizeof(line))
+                              ? static_cast<size_t>(n)
+                              : (sizeof(line) - 1u);
+            (void)dijun_ril_diag_write_file(env_log, line, wlen, true);
+        }
+    }
+}
+#define RIL_LOGI(fmt, ...) dijun_ril_diag_log_host('I', fmt, ##__VA_ARGS__)
+#define RIL_LOGW(fmt, ...) dijun_ril_diag_log_host('W', fmt, ##__VA_ARGS__)
+#define RIL_LOGE(fmt, ...) dijun_ril_diag_log_host('E', fmt, ##__VA_ARGS__)
 #endif
 
 #include "dijun_sidecar_wire.h"
@@ -98,7 +181,50 @@ static void dijun_ril_diag_log(int prio, char lvl, const char *fmt, ...)
 
 namespace {
 
-constexpr const char *kRilBridgeBuildId     = "mod10-wsa-ril-5g-erat-e5gopt-20261205";
+constexpr const char *kRilBridgeBuildId     = "fix-r4p8-r1-r2-gate-and-hotbind-20261213";
+/* Binary-verified libmtkmipc-ril.so:0x3a11e0 (handleSetFeatureValue @ 0x2345d8,
+ * triggerImsCfgCommand @ 0x232250, setVolteSettingStatus @ 0x22775c):
+ * feat[0] -> persist.vendor.mtk.volte.enable; feat[6] -> persist.vendor.mtk.vonr.enable.
+ * With OS4 vendor/build.prop mtk_dynamic_ims_switch=1 and sidecar missing libcarrierconfig.so,
+ * RtmImsConfigController::mFeatureResource is empty so isLast=1/-1 invokes
+ * triggerImsCfgCommand() -> AT+EIMSCFG=0,0,0,0,... (0xcf11) and latches volte_state=0,
+ * tearing down IMS + 5G NR in <1s; isLast=0 ONLY updates feature props safely.
+ * R4-A1 serial barrier: ALL 4 tx=41 (setImscfg) sites arm per-slot barrier state under mu_
+ * and return without concurrently firing tx=12. Only upon exact code=35 && serial==pending &&
+ * radio_err==0 (or bounded single-shot 3000ms timeout fallback) is IXmRadioM::sendRequestStrings
+ * (tx=12 -> RmmOemRequestHandler -> MIPC_SYS_AT_REQ) dispatched after unlocking mu_ to commit
+ * AT+EIMSCFG=3,0,0,0,<sms>,1, followed on code=7 OK by sequential readback AT+EIMSCFG? and
+ * AT+CEVDP? (with single-shot AT+CEVDP=4 elevation when <4 and circuit-breaker closed). */
+constexpr int32_t kMtkImsFeatureVolte       = 0;
+constexpr int32_t kMtkImsFeatureVonr        = 6;
+
+static bool bridge_vonr_oem_at_enabled()
+{
+    const char *env = getenv("DIJUN_RIL_VONR_OEM_AT");
+    if (!env || !env[0]) {
+        return true;
+    }
+    if (strcmp(env, "0") == 0 || strcasecmp(env, "false") == 0 || strcasecmp(env, "off") == 0) {
+        return false;
+    }
+    return true;
+}
+
+using DijunSysPropSetFn = int (*)(const char *key, const char *val);
+static pthread_once_t g_sys_prop_set_once = PTHREAD_ONCE_INIT;
+static DijunSysPropSetFn g_libc_sys_prop_set_fn = nullptr;
+
+static void resolve_libc_sys_prop_set_once()
+{
+    g_libc_sys_prop_set_fn = reinterpret_cast<DijunSysPropSetFn>(
+        dlsym(RTLD_DEFAULT, "__system_property_set"));
+}
+
+static DijunSysPropSetFn resolve_libc_sys_prop_set()
+{
+    (void)pthread_once(&g_sys_prop_set_once, resolve_libc_sys_prop_set_once);
+    return g_libc_sys_prop_set_fn;
+}
 static_assert(sizeof(struct dijun_ril_set_data_profile_req) <= DIJUN_SC_MAX_INLINE,
               "dijun_ril_set_data_profile_req exceeds DIJUN_SC_MAX_INLINE");
 static_assert(sizeof(struct dijun_ril_call_list_msg) <= DIJUN_SC_MAX_INLINE,
@@ -334,21 +460,22 @@ inline uint64_t hash_sms_tpdu_hex(const char *hex, bool skip_smsc)
 
 class SmsDedupRing {
 public:
-    bool ShouldDropDup(const char *hex, bool skip_smsc, int64_t now_ms)
+    bool ShouldDropDup(const char *hex, bool skip_smsc, int64_t now_ms, int slot = 0)
     {
         uint64_t h = hash_sms_tpdu_hex(hex, skip_smsc);
         if (h == 0) return false;
         bool dup = false;
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < kCap; ++i) {
-            if (entries_[i].hash == h && now_ms >= entries_[i].ts_ms &&
+            if (entries_[i].hash == h && entries_[i].slot == slot &&
+                now_ms >= entries_[i].ts_ms &&
                 (now_ms - entries_[i].ts_ms) < kWindowMs) {
                 dup = true;
                 break;
             }
         }
         if (!dup) {
-            entries_[next_] = {h, now_ms};
+            entries_[next_] = {h, now_ms, slot};
             next_ = (next_ + 1u) % kCap;
         }
         pthread_mutex_unlock(&mu_);
@@ -361,6 +488,7 @@ private:
     struct Entry {
         uint64_t hash;
         int64_t ts_ms;
+        int slot;
     };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     Entry entries_[kCap]{};
@@ -390,6 +518,79 @@ inline bool bridge_ims_is_enabled()
     return true;
 }
 
+enum class PdnProtoOverride : uint8_t {
+    kDualStack = 0, /* default: strict IPV4V6, NEVER silently downgrade */
+    kIpv4Only  = 1, /* explicit diagnostic A/B override via ril_pdn_proto.conf */
+    kIpv6Only  = 2, /* explicit diagnostic A/B override via ril_pdn_proto.conf */
+};
+
+inline PdnProtoOverride bridge_pdn_proto_override()
+{
+    const char *env = getenv("DIJUN_RIL_PDN_PROTO_CONF");
+#ifdef __ANDROID__
+    const char *path = (env && env[0]) ? env : "/data/vendor/dijun/ril_pdn_proto.conf";
+#else
+    if (!env || !env[0]) {
+        return PdnProtoOverride::kDualStack;
+    }
+    const char *path = env;
+#endif
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return PdnProtoOverride::kDualStack;
+    }
+    char buf[128]{};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return PdnProtoOverride::kDualStack;
+    }
+    buf[n] = '\0';
+    const char *p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        const char *eol = strpbrk(p, "\r\n");
+        size_t llen = eol ? static_cast<size_t>(eol - p) : strlen(p);
+        if (llen > 0 && p[0] != '#') {
+            char line[128]{};
+            size_t clen = (llen < sizeof(line) - 1u) ? llen : (sizeof(line) - 1u);
+            memcpy(line, p, clen);
+            line[clen] = '\0';
+            while (clen > 0 && (line[clen - 1] == ' ' || line[clen - 1] == '\t')) {
+                line[--clen] = '\0';
+            }
+            const char *val = line;
+            const char *eq = strchr(line, '=');
+            if (eq) {
+                val = eq + 1;
+                while (*val == ' ' || *val == '\t') ++val;
+            }
+            if (strcasecmp(val, "dual_stack") == 0 || strcasecmp(val, "ipv4v6") == 0) {
+                return PdnProtoOverride::kDualStack;
+            }
+            if (strcasecmp(val, "ipv4") == 0 || strcasecmp(val, "ip") == 0 || strcasecmp(val, "v4") == 0) {
+                return PdnProtoOverride::kIpv4Only;
+            }
+            if (strcasecmp(val, "ipv6") == 0 || strcasecmp(val, "v6") == 0) {
+                return PdnProtoOverride::kIpv6Only;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return PdnProtoOverride::kDualStack;
+}
+
+inline const char *pdn_proto_override_name(PdnProtoOverride m)
+{
+    switch (m) {
+    case PdnProtoOverride::kIpv4Only: return "ipv4";
+    case PdnProtoOverride::kIpv6Only: return "ipv6";
+    default: return "dual_stack";
+    }
+}
+
 constexpr int32_t kHrilErrSuccess            = 0;
 constexpr int32_t kHrilErrGenericFailure     = 1;
 constexpr int32_t kHrilErrInvalidParameter   = 2;
@@ -417,15 +618,40 @@ static_assert(kSimPin == 2, "kSimPin must be 2");
 static_assert(kSimPuk == 3, "kSimPuk must be 3");
 static_assert(kSimNetworkLock == 6, "kSimNetworkLock must be 6");
 
-/* OHOS HRilRadioTech values (aligned with hril_dijun_abi.h) */
+/* OHOS HRilRadioTech values (aligned with hril_dijun_abi.h; .115/.130 CoreService 18-entry LUT @0x427d0 maps 1..10 & 12 1:1, cellular reg maps 11/IWLAN to 0) */
 constexpr int32_t kTechUnknown               = 0;
 constexpr int32_t kTechGsm                   = 1;
+constexpr int32_t kTech1xRtt                 = 2;
 constexpr int32_t kTechWcdma                 = 3;
+constexpr int32_t kTechHspa                  = 4;
+constexpr int32_t kTechHspap                 = 5;
+constexpr int32_t kTechTdScdma               = 6;
+constexpr int32_t kTechEvdo                  = 7;
+constexpr int32_t kTechEhrpd                 = 8;
 constexpr int32_t kTechLte                   = 9;
 constexpr int32_t kTechLteCa                 = 10;
+constexpr int32_t kTechIwlan                 = 11;
 constexpr int32_t kTechNr                    = 12;
 
-static_assert(kTechLte == 9 && kTechLteCa == 10 && kTechNr == 12, "OHOS HRilRadioTech alignment");
+static_assert(kTechGsm == 1 && kTech1xRtt == 2 && kTechWcdma == 3 &&
+              kTechHspa == 4 && kTechHspap == 5 && kTechTdScdma == 6 &&
+              kTechEvdo == 7 && kTechEhrpd == 8 && kTechLte == 9 &&
+              kTechLteCa == 10 && kTechIwlan == 11 && kTechNr == 12,
+              "OHOS HRilRadioTech 1..12 alignment");
+
+/* MTK +CIREGU / imsRegInfoInd(info[2]) capability mask bits */
+constexpr int32_t kXmExtBitVoice             = 0x1;
+[[maybe_unused]] constexpr int32_t kXmExtBitVideo = 0x2;
+constexpr int32_t kXmExtBitSmsOverIp         = 0x4;
+constexpr int32_t kXmExtBitWfcIwlan          = 0x8;
+static_assert((kXmExtBitVoice | kXmExtBitVideo | kXmExtBitSmsOverIp | kXmExtBitWfcIwlan) == 0xf,
+              "MTK +CIREGU capability mask bits 0..3 must be disjoint");
+static_assert((kXmExtBitVoice | kXmExtBitSmsOverIp) == 0x5,
+              "MTK voice+SMS-over-IP must be 0x5");
+static_assert((kXmExtBitVoice | kXmExtBitWfcIwlan) == 0x9,
+              "MTK voice+WFC must be 0x9");
+static_assert(((kXmExtBitVoice | kXmExtBitWfcIwlan) & kXmExtBitSmsOverIp) == 0,
+              "0x9 WFC must NOT match SMS-over-IP bit 0x4");
 
 constexpr size_t  kMaxClients                = 32;
 constexpr int64_t kReprobeIntervalMs         = 2000;
@@ -612,7 +838,9 @@ public:
         pthread_mutex_init(&mu_, nullptr);
         for (size_t i = 0; i < kMaxClients; ++i) {
             clients_[i] = -1;
+            client_gens_[i] = 0;
         }
+        next_client_gen_ = 1ULL;
         last_in_call_[0] = -1;
         last_in_call_[1] = -1;
     }
@@ -635,7 +863,10 @@ public:
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < kMaxClients; ++i) {
             if (clients_[i] < 0) {
+                uint64_t gen = next_client_gen_++;
+                if (gen == 0) gen = next_client_gen_++;
                 clients_[i] = fd;
+                client_gens_[i] = gen;
                 ok = true;
                 break;
             }
@@ -644,12 +875,28 @@ public:
         return ok;
     }
 
+    uint64_t GetClientGen(int fd)
+    {
+        if (fd < 0) return 0;
+        uint64_t gen = 0;
+        pthread_mutex_lock(&mu_);
+        for (size_t i = 0; i < kMaxClients; ++i) {
+            if (clients_[i] == fd) {
+                gen = client_gens_[i];
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        return gen;
+    }
+
     void RemoveClient(int fd)
     {
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < kMaxClients; ++i) {
             if (clients_[i] == fd) {
                 clients_[i] = -1;
+                client_gens_[i] = 0;
             }
         }
         pthread_mutex_unlock(&mu_);
@@ -662,6 +909,7 @@ public:
             for (size_t i = 0; i < kMaxClients; ++i) {
                 if (clients_[i] == fd) {
                     clients_[i] = -1;
+                    client_gens_[i] = 0;
                 }
             }
             close(fd);
@@ -685,7 +933,7 @@ public:
     }
 
     int SendResp(int fd, uint32_t seq_id, uint16_t opcode, int32_t status,
-                 const void *payload, uint32_t len)
+                 const void *payload, uint32_t len, uint64_t expected_conn_gen = 0)
     {
         if (fd < 0) return -EBADF;
         struct dijun_sc_hdr40 rh {};
@@ -696,6 +944,19 @@ public:
         rh.payload_len = len;
         rh.status = status;
         pthread_mutex_lock(&mu_);
+        if (expected_conn_gen != 0) {
+            bool matched = false;
+            for (size_t i = 0; i < kMaxClients; ++i) {
+                if (clients_[i] == fd && client_gens_[i] == expected_conn_gen) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                pthread_mutex_unlock(&mu_);
+                return -ESTALE;
+            }
+        }
         int rc = dijun_sc_send(fd, &rh, payload, nullptr, 0);
         pthread_mutex_unlock(&mu_);
         return rc;
@@ -780,6 +1041,8 @@ public:
 private:
     pthread_mutex_t mu_;
     int clients_[kMaxClients];
+    uint64_t client_gens_[kMaxClients]{};
+    uint64_t next_client_gen_ = 1ULL;
     char audio_sock_[128] = DIJUN_AUDIO_SOCKET_PATH;
     int last_in_call_[2];
 };
@@ -1592,6 +1855,7 @@ bool read_nullable_parcelable_begin(const BinderNdkApi &api, const AParcel *p,
         return false;
     }
     if (non_null == 0) {
+        *out_end = api.getDataPos(p);
         return true;
     }
     int32_t start = api.getDataPos(p);
@@ -1680,8 +1944,52 @@ void export_nlp_cells_file(const struct dijun_ril_cell_info_msg cells[2])
     }
 }
 
-/* Non-blocking Wi-Fi 6GHz country=US / sae_pwe=2 regulatory config healer on Airplane-OFF:
- * never spawns subprocesses or uses sed -i; only checks existing wpa_supplicant.conf in-place. */
+static void read_target_wifi_regdom(char out[3])
+{
+    out[0] = 'C';
+    out[1] = 'N';
+    out[2] = '\0';
+    const char *env_r = getenv("DIJUN_WIFI_REGDOM_CONF_PATH");
+    const char *rpath = (env_r && env_r[0]) ? env_r : "/data/vendor/dijun/wifi_regdom.conf";
+    int fd = open(rpath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    char rbuf[256]{};
+    ssize_t rn = read(fd, rbuf, sizeof(rbuf) - 1);
+    close(fd);
+    if (rn <= 0) return;
+    rbuf[rn] = '\0';
+    const char *cur = rbuf;
+    while (*cur) {
+        while (*cur == ' ' || *cur == '\t' || *cur == '\r' || *cur == '\n') ++cur;
+        if (!*cur) break;
+        const char *eol = strchr(cur, '\n');
+        size_t l = eol ? static_cast<size_t>(eol - cur) : strlen(cur);
+        while (l > 0 && (cur[l - 1] == '\r' || cur[l - 1] == ' ' || cur[l - 1] == '\t')) --l;
+        if (l > 0 && cur[0] != '#') {
+            const char *val = cur;
+            size_t vlen = l;
+            if (vlen > 8 && strncmp(val, "country=", 8) == 0) {
+                val += 8;
+                vlen -= 8;
+            } else if (vlen > 7 && strncmp(val, "regdom=", 7) == 0) {
+                val += 7;
+                vlen -= 7;
+            }
+            if (vlen == 2 && val[0] >= 'A' && val[0] <= 'Z' && val[1] >= 'A' && val[1] <= 'Z') {
+                out[0] = val[0];
+                out[1] = val[1];
+                out[2] = '\0';
+                return;
+            }
+        }
+        if (!eol) break;
+        cur = eol + 1;
+    }
+}
+
+/* Non-blocking Wi-Fi regulatory config healer on Airplane-OFF (native CN default aligned
+ * with tri-band MT6639 gen4m + hostapd_coex.conf, honoring explicit wifi_regdom.conf override):
+ * never spawns subprocesses or uses sed -i; only updates existing wpa_supplicant.conf in-place. */
 void heal_wifi_country_us_nonblock()
 {
     const char *env_w = getenv("DIJUN_WPA_CONF_PATH");
@@ -1695,13 +2003,17 @@ void heal_wifi_country_us_nonblock()
     close(fd);
     if (n <= 0) return;
     buf[n] = '\0';
-    if (strstr(buf, "country=US") != nullptr && strstr(buf, "sae_pwe=2") != nullptr) {
+    char regdom[3]{};
+    read_target_wifi_regdom(regdom);
+    char target_line[16]{};
+    snprintf(target_line, sizeof(target_line), "country=%s", regdom);
+    if (strstr(buf, target_line) != nullptr && strstr(buf, "sae_pwe=2") != nullptr) {
         return;
     }
     char out[2304]{};
     int opos = 0;
     if (strstr(buf, "country=") == nullptr) {
-        opos += snprintf(out + opos, sizeof(out) - static_cast<size_t>(opos), "country=US\n");
+        opos += snprintf(out + opos, sizeof(out) - static_cast<size_t>(opos), "%s\n", target_line);
     }
     if (strstr(buf, "sae_pwe=") == nullptr) {
         opos += snprintf(out + opos, sizeof(out) - static_cast<size_t>(opos), "sae_pwe=2\n");
@@ -1710,8 +2022,8 @@ void heal_wifi_country_us_nonblock()
     while (*p && static_cast<size_t>(opos + 64) < sizeof(out)) {
         const char *eol = strchr(p, '\n');
         size_t l = eol ? static_cast<size_t>(eol - p + 1) : strlen(p);
-        if (strncmp(p, "country=", 8) == 0 && strncmp(p, "country=US", 10) != 0) {
-            opos += snprintf(out + opos, sizeof(out) - static_cast<size_t>(opos), "country=US\n");
+        if (strncmp(p, "country=", 8) == 0 && strncmp(p, target_line, 10) != 0) {
+            opos += snprintf(out + opos, sizeof(out) - static_cast<size_t>(opos), "%s\n", target_line);
         } else {
             if (static_cast<size_t>(opos) + l < sizeof(out)) {
                 memcpy(out + opos, p, l);
@@ -1970,17 +2282,32 @@ int32_t map_android_rat_to_hril(int32_t rat)
     case 2:  /* EDGE */
     case 16: /* GSM */
         return kTechGsm;
+    case 4:  /* IS95A */
+    case 5:  /* IS95B */
+    case 6:  /* ONE_X_RTT */
+        return kTech1xRtt;
     case 3:  /* UMTS */
     case 9:  /* HSDPA */
     case 10: /* HSUPA */
-    case 11: /* HSPA */
-    case 15: /* HSPAP */
-    case 17: /* TD_SCDMA */
         return kTechWcdma;
+    case 11: /* HSPA */
+        return kTechHspa;
+    case 15: /* HSPAP */
+        return kTechHspap;
+    case 17: /* TD_SCDMA */
+        return kTechTdScdma;
+    case 7:  /* EVDO_0 */
+    case 8:  /* EVDO_A */
+    case 12: /* EVDO_B */
+        return kTechEvdo;
+    case 13: /* EHRPD */
+        return kTechEhrpd;
     case 14: /* LTE */
         return kTechLte;
     case 19: /* LTE_CA */
         return kTechLteCa;
+    case 18: /* IWLAN */
+        return kTechIwlan;
     case 20: /* NR */
         return kTechNr;
     default:
@@ -2643,6 +2970,112 @@ struct CarrierApnBundle {
     char mms_pass[64]{};
 };
 
+bool extract_valid_plmn_code(const char *plmn_or_imsi, char *out, size_t cap)
+{
+    if (!out || cap < 7u) return false;
+    out[0] = '\0';
+    if (!plmn_or_imsi || !plmn_or_imsi[0]) return false;
+    char digits[20]{};
+    size_t di = 0;
+    for (size_t i = 0; plmn_or_imsi[i] != '\0' && di + 1u < sizeof(digits); ++i) {
+        unsigned char c = static_cast<unsigned char>(plmn_or_imsi[i]);
+        if (isdigit(c)) digits[di++] = static_cast<char>(c);
+    }
+    digits[di] = '\0';
+    if (di < 5u) return false;
+    /* Preserve exact 5-digit or 6-digit operator numeric; for 14-15 digit IMSI use 5-digit MCC+MNC prefix. */
+    size_t keep = (di == 6u) ? 6u : 5u;
+    memcpy(out, digits, keep);
+    out[keep] = '\0';
+    return true;
+}
+
+bool extract_valid_ims_uri(const char *raw, char *out, size_t cap)
+{
+    if (!out || cap < 16u) return false;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return false;
+    const char *best = nullptr;
+    size_t best_len = 0u;
+    int best_rank = 0;
+    const char *p = raw;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';' || *p == '<' || *p == '>') ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',' && *p != ';' && *p != '>' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            ++p;
+        }
+        size_t len = static_cast<size_t>(p - start);
+        int rank = 0;
+        if (len >= 5u && len < cap) {
+            if (strncasecmp(start, "sip:+", 5) == 0 || strncasecmp(start, "sips:+", 6) == 0) {
+                rank = 3; /* Real network MSISDN SIP public identity (preferred by libtel_ims) */
+            } else if (strncasecmp(start, "tel:+", 5) == 0) {
+                rank = 2; /* Real network E.164 tel URI */
+            } else if (strncasecmp(start, "sip:", 4) == 0 ||
+                       strncasecmp(start, "sips:", 5) == 0 ||
+                       strncasecmp(start, "tel:", 4) == 0) {
+                rank = 1;
+            }
+        }
+        if (rank > best_rank) {
+            bool safe = true;
+            for (size_t i = 0; i < len; ++i) {
+                unsigned char c = static_cast<unsigned char>(start[i]);
+                if (c < 0x21u || c > 0x7Eu) { safe = false; break; }
+            }
+            if (safe) {
+                best = start;
+                best_len = len;
+                best_rank = rank;
+                if (best_rank == 3) break;
+            }
+        }
+    }
+    if (!best || best_len == 0u) return false;
+    memcpy(out, best, best_len);
+    out[best_len] = '\0';
+    return true;
+}
+
+/* Standard 3GPP TS 23.003 Section 13.3/13.4 IMSI-derived IMS Private/Public identity
+ * (strictly derived from real SIM IMSI; never fabricates phone numbers). */
+bool format_3gpp_ims_identity_from_imsi(const char *imsi, const char *op_numeric,
+                                        bool want_impu, char *out, size_t cap)
+{
+    if (!out || cap < 64u) return false;
+    out[0] = '\0';
+    if (!imsi || !imsi[0]) return false;
+    size_t ilen = strlen(imsi);
+    if (ilen < 14u || ilen > 15u) return false;
+    for (size_t i = 0; i < ilen; ++i) {
+        if (!isdigit(static_cast<unsigned char>(imsi[i]))) return false;
+    }
+    char mcc[4] = {imsi[0], imsi[1], imsi[2], '\0'};
+    size_t mnc_digits = 2u;
+    if (op_numeric && strlen(op_numeric) == 6u && strncmp(op_numeric, mcc, 3) == 0) {
+        bool all_d = true;
+        for (size_t i = 0; i < 6u; ++i) {
+            if (!isdigit(static_cast<unsigned char>(op_numeric[i]))) { all_d = false; break; }
+        }
+        if (all_d) mnc_digits = 3u;
+    }
+    char mnc3[4]{};
+    if (mnc_digits == 3u) {
+        mnc3[0] = imsi[3]; mnc3[1] = imsi[4]; mnc3[2] = imsi[5]; mnc3[3] = '\0';
+    } else {
+        mnc3[0] = '0'; mnc3[1] = imsi[3]; mnc3[2] = imsi[4]; mnc3[3] = '\0';
+    }
+    int n = snprintf(out, cap, "%s%s@ims.mnc%s.mcc%s.3gppnetwork.org",
+                     want_impu ? "sip:" : "", imsi, mnc3, mcc);
+    if (n <= 0 || static_cast<size_t>(n) >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 void resolve_carrier_apn_bundle_for_plmn(const char *plmn_or_imsi, CarrierApnBundle *out)
 {
     if (!out) return;
@@ -2837,6 +3270,14 @@ bool is_valid_ipv6_gw_token(const char *tok, size_t tok_len)
         }
     }
     if (all_zero) return false;
+    bool is_loopback = true;
+    for (int i = 0; i < 15; ++i) {
+        if (a6.s6_addr[i] != 0) {
+            is_loopback = false;
+            break;
+        }
+    }
+    if (is_loopback && a6.s6_addr[15] == 1) return false; /* ::1 */
     if (a6.s6_addr[0] == 0xFF) return false;
     return true;
 }
@@ -2912,7 +3353,119 @@ struct KernelNetdevSnapshot {
     char v6_bares[2][64]{};
     size_t v6_count = 0;
     char v6_gateway[64]{};
+    bool v6_has_onlink_default = false;
 };
+
+static bool is_ipv6_link_local_addr(const struct in6_addr &a6)
+{
+    return a6.s6_addr[0] == 0xFEu && (a6.s6_addr[1] & 0xC0u) == 0x80u;
+}
+
+/* Query real kernel IPv6 default route gateway for `ifname` via read-only RTNETLINK
+ * (RTM_GETROUTE AF_INET6 dump across all tables, zero 4KiB /proc truncation).
+ * Priority: 3 = RTPROT_RA link-local fe80::/10, 2 = RTPROT_RA other valid, 1 = any valid gateway. */
+static bool probe_kernel_ipv6_default_gw_netlink(const char *ifname, char *out_gw, size_t out_cap,
+                                                 bool *out_has_onlink)
+{
+    if (out_gw && out_cap > 0) out_gw[0] = '\0';
+    if (out_has_onlink) *out_has_onlink = false;
+    if (!ifname || !ifname[0] || !out_gw || out_cap == 0) return false;
+
+    unsigned int target_oif = if_nametoindex(ifname);
+    if (target_oif == 0u) return false;
+
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (fd < 0) return false;
+
+    struct timeval tv {};
+    tv.tv_sec = 0;
+    tv.tv_usec = 200000; /* 200ms bounded receive timeout: never block RIL worker */
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct {
+        struct nlmsghdr nh;
+        struct rtmsg rt;
+    } req {};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+    req.nh.nlmsg_type = RTM_GETROUTE;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nh.nlmsg_seq = 1u;
+    req.rt.rtm_family = AF_INET6;
+
+    ssize_t snt = send(fd, &req, req.nh.nlmsg_len, 0);
+    if (snt < 0 || static_cast<size_t>(snt) != req.nh.nlmsg_len) {
+        close(fd);
+        return false;
+    }
+
+    int best_prio = 0;
+    char best_gw[INET6_ADDRSTRLEN]{};
+    bool found_onlink = false;
+    alignas(4) uint8_t buf[16384];
+    bool done = false;
+    for (int iter = 0; iter < 32 && !done; ++iter) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        const struct nlmsghdr *nh = reinterpret_cast<const struct nlmsghdr *>(buf);
+        while (n > 0 && NLMSG_OK(nh, static_cast<size_t>(n))) {
+            if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+                done = true;
+                break;
+            }
+            if (nh->nlmsg_type == RTM_NEWROUTE &&
+                nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg))) {
+                const auto *rtm = reinterpret_cast<const struct rtmsg *>(NLMSG_DATA(nh));
+                if (rtm->rtm_family == AF_INET6 && rtm->rtm_dst_len == 0u &&
+                    rtm->rtm_type == RTN_UNICAST) {
+                    int attr_len = static_cast<int>(RTM_PAYLOAD(nh));
+                    uint32_t oif = 0u;
+                    bool has_gw = false;
+                    struct in6_addr gw6 {};
+                    for (const struct rtattr *rta = RTM_RTA(rtm);
+                         attr_len > 0 && RTA_OK(rta, attr_len);
+                         rta = RTA_NEXT(rta, attr_len)) {
+                        if (rta->rta_type == RTA_OIF && RTA_PAYLOAD(rta) >= sizeof(uint32_t)) {
+                            memcpy(&oif, RTA_DATA(rta), sizeof(oif));
+                        } else if (rta->rta_type == RTA_GATEWAY && RTA_PAYLOAD(rta) >= sizeof(struct in6_addr)) {
+                            memcpy(&gw6, RTA_DATA(rta), sizeof(gw6));
+                            has_gw = true;
+                        }
+                    }
+                    if (oif == target_oif) {
+                        if (!has_gw) {
+                            found_onlink = true;
+                        } else {
+                            char gw_str[INET6_ADDRSTRLEN]{};
+                            if (inet_ntop(AF_INET6, &gw6, gw_str, sizeof(gw_str)) != nullptr &&
+                                is_valid_ipv6_gw_token(gw_str, strlen(gw_str))) {
+                                int prio = 1;
+                                if (rtm->rtm_protocol == RTPROT_RA) {
+                                    prio = is_ipv6_link_local_addr(gw6) ? 3 : 2;
+                                } else if (is_ipv6_link_local_addr(gw6)) {
+                                    prio = 2;
+                                }
+                                if (prio > best_prio) {
+                                    best_prio = prio;
+                                    copy_str(best_gw, sizeof(best_gw), gw_str);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (NLMSG_ALIGN(nh->nlmsg_len) > static_cast<size_t>(n)) break;
+            nh = NLMSG_NEXT(nh, n);
+        }
+    }
+    close(fd);
+    if (out_has_onlink) *out_has_onlink = found_onlink;
+    if (best_prio > 0 && best_gw[0]) {
+        copy_str(out_gw, out_cap, best_gw);
+        return true;
+    }
+    return false;
+}
 
 static bool is_cellular_netdev_name(const char *ifname)
 {
@@ -3042,33 +3595,76 @@ static KernelNetdevSnapshot probe_kernel_netdev(const char *ifname)
         }
     }
 
-    char rt6_buf[4096]{};
-    if (read_file_buf("%s/proc/net/ipv6_route", nullptr, rt6_buf, sizeof(rt6_buf)) > 0) {
-        const char *p = rt6_buf;
-        while (*p) {
-            const char *eol = strchr(p, '\n');
-            size_t llen = eol ? static_cast<size_t>(eol - p) : strlen(p);
-            char line[256]{};
-            if (llen > 0 && llen < sizeof(line)) {
-                memcpy(line, p, llen);
-                line[llen] = '\0';
-                char dst32[40]{}, src32[40]{}, nh32[40]{}, dev[32]{};
-                unsigned int dplen = 0, splen = 0, metric = 0, ref = 0, use = 0, flg = 0;
-                if (sscanf(line, "%39s %x %39s %x %39s %x %x %x %x %31s",
-                           dst32, &dplen, src32, &splen, nh32, &metric, &ref, &use, &flg, dev) == 10 &&
-                    strcmp(dev, ifname) == 0 && dplen == 0u && strlen(nh32) == 32u) {
-                    struct in6_addr nh6 {};
-                    char nh_str[INET6_ADDRSTRLEN]{};
-                    if (parse_hex_ip6_32(nh32, &nh6) &&
-                        inet_ntop(AF_INET6, &nh6, nh_str, sizeof(nh_str)) != nullptr &&
-                        is_valid_ipv6_gw_token(nh_str, strlen(nh_str))) {
-                        copy_str(snap.v6_gateway, sizeof(snap.v6_gateway), nh_str);
-                        break;
-                    }
+    if (!use_mock) {
+        (void)probe_kernel_ipv6_default_gw_netlink(
+            ifname, snap.v6_gateway, sizeof(snap.v6_gateway), &snap.v6_has_onlink_default);
+    }
+
+    if (!snap.v6_gateway[0]) {
+        /* Read up to 64 KiB of /proc/net/ipv6_route (4 KiB truncates multi-table wwan* RA entries). */
+        char rt6_path[256]{};
+        snprintf(rt6_path, sizeof(rt6_path), "%s/proc/net/ipv6_route", root);
+        int rfd = open(rt6_path, O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            constexpr size_t kMaxRt6Buf = 65536u;
+            char *rt6_buf = static_cast<char *>(malloc(kMaxRt6Buf));
+            if (rt6_buf) {
+                size_t total = 0;
+                while (total + 1u < kMaxRt6Buf) {
+                    ssize_t r = read(rfd, rt6_buf + total, kMaxRt6Buf - 1u - total);
+                    if (r <= 0) break;
+                    total += static_cast<size_t>(r);
                 }
+                rt6_buf[total] = '\0';
+                int best_prio = 0;
+                const char *p = rt6_buf;
+                while (*p) {
+                    const char *eol = strchr(p, '\n');
+                    size_t llen = eol ? static_cast<size_t>(eol - p) : strlen(p);
+                    char line[256]{};
+                    if (llen > 0 && llen < sizeof(line)) {
+                        memcpy(line, p, llen);
+                        line[llen] = '\0';
+                        char dst32[40]{}, src32[40]{}, nh32[40]{}, dev[32]{};
+                        unsigned int dplen = 0, splen = 0, metric = 0, ref = 0, use = 0, flg = 0;
+                        if (sscanf(line, "%39s %x %39s %x %39s %x %x %x %x %31s",
+                                   dst32, &dplen, src32, &splen, nh32, &metric, &ref, &use, &flg, dev) == 10 &&
+                            strcmp(dev, ifname) == 0 && dplen == 0u && strlen(nh32) == 32u &&
+                            (flg & 0x1u) != 0u /* RTF_UP */) {
+                            struct in6_addr nh6 {};
+                            char nh_str[INET6_ADDRSTRLEN]{};
+                            if (parse_hex_ip6_32(nh32, &nh6)) {
+                                bool all_zero = true;
+                                for (int zi = 0; zi < 16; ++zi) {
+                                    if (nh6.s6_addr[zi] != 0u) {
+                                        all_zero = false;
+                                        break;
+                                    }
+                                }
+                                if (all_zero) {
+                                    snap.v6_has_onlink_default = true;
+                                } else if (inet_ntop(AF_INET6, &nh6, nh_str, sizeof(nh_str)) != nullptr &&
+                                           is_valid_ipv6_gw_token(nh_str, strlen(nh_str))) {
+                                    int prio = 1;
+                                    if ((flg & 0x2u) != 0u /* RTF_GATEWAY */ && is_ipv6_link_local_addr(nh6)) {
+                                        prio = 3;
+                                    } else if (is_ipv6_link_local_addr(nh6)) {
+                                        prio = 2;
+                                    }
+                                    if (prio > best_prio) {
+                                        best_prio = prio;
+                                        copy_str(snap.v6_gateway, sizeof(snap.v6_gateway), nh_str);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!eol) break;
+                    p = eol + 1;
+                }
+                free(rt6_buf);
             }
-            if (!eol) break;
-            p = eol + 1;
+            close(rfd);
         }
     }
 
@@ -3114,7 +3710,9 @@ static void sanitize_dns_token_list(char *dns_buf, size_t cap)
         if (is_routable_ipv4_token(tok, len) || is_global_ipv6_token(tok, len)) {
             char bare[96]{};
             strip_ip_token_suffix(tok, len, bare, sizeof(bare), nullptr);
-            if (bare[0]) append_space_token(clean, sizeof(clean), bare);
+            if (bare[0] && !token_list_contains_bare_ip(clean, bare)) {
+                append_space_token(clean, sizeof(clean), bare);
+            }
         }
         return false;
     });
@@ -3200,10 +3798,12 @@ bool reconcile_pdp_item_with_kernel_netdev(const char *ifname_override,
             append_space_token(clean_gw, sizeof(clean_gw), first_v4);
         }
     }
-    if (v6 && !has_ipv6_gw_token(clean_gw) && ifname && strncmp(ifname, "wwan", 4) == 0) {
-        /* Raw-IP point-to-point wwan* bearer fallback link-local next-hop for NetConnManager */
-        append_space_token(clean_gw, sizeof(clean_gw), "fe80::1");
-    }
+    /* R3.1-D: NEVER fabricate nonexistent "fe80::1" for raw-IP NOARP wwan* bearers!
+     * Also NEVER inject "::" as IPv6 gateway: OHOS libnet_conn_manager.z.so:0x8254c forwards
+     * non-empty nextHop verbatim to libnetsys_native_manager.z.so:0x4a530 (RTA_GATEWAY=16x00),
+     * which Linux kernel RTNETLINK rejects with -EINVAL (-22).
+     * Instead: use real modem or kernel RA link-local gateway when available; otherwise leave
+     * IPv6 gateway empty (on-link) until SLAAC RA installs a real gateway in the kernel. */
     if (strcmp(item->gateway, clean_gw) != 0) {
         copy_str(item->gateway, sizeof(item->gateway), clean_gw);
         changed = true;
@@ -3293,6 +3893,98 @@ int ensure_netdev_up(const char *ifname)
 #endif
 }
 
+int ensure_netdev_down(const char *ifname)
+{
+    if (!ifname || !ifname[0]) {
+        return -EINVAL;
+    }
+    size_t len = strlen(ifname);
+    if (len >= IFNAMSIZ || !is_cellular_netdev_name(ifname)) {
+        return -EINVAL;
+    }
+    const char *mock_root = getenv("DIJUN_RIL_MOCK_NET_ROOT");
+    if (mock_root && mock_root[0]) {
+        write_ipv6_proc_knob(mock_root, ifname, "oper_down", "1\n");
+        return 0;
+    }
+#ifdef __ANDROID__
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        int err = errno ? errno : EIO;
+        RIL_LOGW("ensure_netdev_down if=%s socket rc=-1 errno=%d", ifname, err);
+        return -err;
+    }
+    struct ifreq ifr {};
+    memcpy(ifr.ifr_name, ifname, len);
+    int rc = ioctl(fd, SIOCGIFFLAGS, &ifr);
+    int err = 0;
+    unsigned int old_flags = 0;
+    unsigned int new_flags = 0;
+    if (rc == 0) {
+        old_flags = static_cast<unsigned short>(ifr.ifr_flags);
+        new_flags = old_flags;
+        if ((old_flags & IFF_UP) != 0u) {
+            new_flags = old_flags & ~static_cast<unsigned int>(IFF_UP);
+            ifr.ifr_flags = static_cast<short>(new_flags);
+            rc = ioctl(fd, SIOCSIFFLAGS, &ifr);
+            if (rc != 0) {
+                err = errno ? errno : EIO;
+            }
+        }
+    } else {
+        err = errno ? errno : EIO;
+    }
+    close(fd);
+    RIL_LOGI("ensure_netdev_down if=%s flags=0x%x->0x%x rc=%d errno=%d",
+             ifname, old_flags, new_flags, rc, err);
+    return (rc == 0) ? 0 : -err;
+#else
+    return 0;
+#endif
+}
+
+static bool pdp_items_semantically_equal(const struct dijun_ril_pdp_item_wire &a,
+                                         const struct dijun_ril_pdp_item_wire &b)
+{
+    return a.cid == b.cid &&
+           a.active == b.active &&
+           a.reason == b.reason &&
+           a.retry_time == b.retry_time &&
+           a.mtu == b.mtu &&
+           a.pdu_session_id == b.pdu_session_id &&
+           strcmp(a.type, b.type) == 0 &&
+           strcmp(a.net_port_name, b.net_port_name) == 0 &&
+           strcmp(a.address, b.address) == 0 &&
+           strcmp(a.gateway, b.gateway) == 0 &&
+           strcmp(a.dns, b.dns) == 0 &&
+           strcmp(a.dns_sec, b.dns_sec) == 0 &&
+           strcmp(a.pcscf_prim, b.pcscf_prim) == 0 &&
+           strcmp(a.pcscf_sec, b.pcscf_sec) == 0;
+}
+
+static bool pdp_lists_semantically_equal(const struct dijun_ril_pdp_list_msg &a,
+                                         const struct dijun_ril_pdp_list_msg &b)
+{
+    uint32_t na = (a.count <= DIJUN_RIL_MAX_PDP_ITEMS) ? a.count : DIJUN_RIL_MAX_PDP_ITEMS;
+    uint32_t nb = (b.count <= DIJUN_RIL_MAX_PDP_ITEMS) ? b.count : DIJUN_RIL_MAX_PDP_ITEMS;
+    if (na != nb) return false;
+    bool matched[DIJUN_RIL_MAX_PDP_ITEMS]{};
+    for (uint32_t i = 0; i < na; ++i) {
+        bool found = false;
+        for (uint32_t j = 0; j < nb; ++j) {
+            if (!matched[j] && pdp_items_semantically_equal(a.items[i], b.items[j])) {
+                matched[j] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
 class AidlRadioV3Client {
 public:
     static constexpr size_t kMaxPending = 64;
@@ -3366,6 +4058,7 @@ public:
         binder_status_t (*on_set_preferred_data_modem)(void *ctx, int8_t modem_id) = nullptr;
         binder_status_t (*on_set_data_profile)(void *ctx, int slot) = nullptr;
         int (*on_ensure_netdev_up)(void *ctx, const char *ifname) = nullptr;
+        int (*on_ensure_netdev_down)(void *ctx, const char *ifname) = nullptr;
     };
 
     static bool has_apn_token_ci(const char *apn, const char *tok)
@@ -3446,6 +4139,9 @@ public:
         case DIJUN_RIL_OP_GET_MUTE:
         case DIJUN_RIL_OP_GET_VONR_SWITCH:
         case DIJUN_RIL_OP_IMS_GET_CALL_LIST:
+        case DIJUN_RIL_OP_IMS_GET_SMS_CONFIG:
+        case DIJUN_RIL_OP_IMS_GET_IMPU:
+        case DIJUN_RIL_OP_IMS_GET_IMPI:
         case DIJUN_RIL_OP_SET_DEVICE_STATE:
             return true;
         default:
@@ -3556,18 +4252,87 @@ public:
         case DIJUN_RIL_OP_IMS_GET_SMS_CONFIG:
         case DIJUN_RIL_OP_IMS_SET_VIDEO_RBT_SWITCH:
         case DIJUN_RIL_OP_IMS_SET_VT_CAPABILITY:
+        case DIJUN_RIL_OP_IMS_GET_IMPU:
+        case DIJUN_RIL_OP_IMS_GET_IMPI:
             return true;
         default:
             return false;
         }
     }
 
+    enum class SmsOrigFamily : uint8_t {
+        kUnknown       = 0,
+        kGsm           = 1, /* DIJUN_RIL_OP_SEND_GSM_SMS */
+        kGsmExpectMore = 2, /* DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE */
+        kCdma          = 3, /* DIJUN_RIL_OP_SEND_CDMA_SMS */
+        kImsGsm        = 4, /* DIJUN_RIL_OP_SEND_IMS_SMS (tech != 2) */
+        kImsCdma       = 5, /* DIJUN_RIL_OP_SEND_IMS_SMS (tech == 2) */
+    };
+
+    static SmsOrigFamily classify_sms_orig_family(uint32_t opcode, int32_t sr_tech)
+    {
+        if (opcode == DIJUN_RIL_OP_SEND_IMS_SMS) {
+            return (sr_tech == 2) ? SmsOrigFamily::kImsCdma : SmsOrigFamily::kImsGsm;
+        }
+        if (opcode == DIJUN_RIL_OP_SEND_CDMA_SMS) {
+            return SmsOrigFamily::kCdma;
+        }
+        if (opcode == DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE) {
+            return SmsOrigFamily::kGsmExpectMore;
+        }
+        return SmsOrigFamily::kGsm;
+    }
+
+    static bool sms_family_is_cdma(SmsOrigFamily fam)
+    {
+        return fam == SmsOrigFamily::kCdma || fam == SmsOrigFamily::kImsCdma;
+    }
+
+    static bool sms_family_is_ims(SmsOrigFamily fam)
+    {
+        return fam == SmsOrigFamily::kImsGsm || fam == SmsOrigFamily::kImsCdma;
+    }
+
+    static bool sms_family_is_expect_more(SmsOrigFamily fam)
+    {
+        return fam == SmsOrigFamily::kGsmExpectMore;
+    }
+
+    static uint8_t sms_family_cs_fallback_route(SmsOrigFamily fam)
+    {
+        return sms_family_is_cdma(fam) ? 3u : 1u;
+    }
+
+    static bool is_at_sms_fallback_forbidden(uint16_t opcode, const uint8_t *payload,
+                                             uint32_t payload_len,
+                                             SmsOrigFamily known_fam = SmsOrigFamily::kUnknown)
+    {
+        if (opcode == DIJUN_RIL_OP_SEND_CDMA_SMS || opcode == DIJUN_RIL_OP_SEND_IMS_SMS) {
+            return true;
+        }
+        SmsOrigFamily fam = known_fam;
+        if (fam == SmsOrigFamily::kUnknown && is_sms_tx_op(opcode)) {
+            int32_t tech = 0;
+            if (payload && payload_len >= sizeof(struct dijun_ril_sms_req)) {
+                struct dijun_ril_sms_req sr {};
+                memcpy(&sr, payload, sizeof(sr));
+                tech = sr.tech;
+            }
+            fam = classify_sms_orig_family(opcode, tech);
+        }
+        return sms_family_is_cdma(fam) || sms_family_is_ims(fam);
+    }
+
     struct SmsTxQueuedItem {
         bool used = false;
         int client_fd = -1;
+        uint64_t client_conn_gen = 0;
         int32_t slot = 0;
         uint8_t route = 1;
         bool use_cdma_ims = false;
+        bool pre_retried = false;
+        SmsOrigFamily orig_family = SmsOrigFamily::kUnknown;
+        uint64_t slot_gen = 0;
         struct dijun_sc_hdr40 req_hdr {};
         struct dijun_ril_sms_req sms_req {};
     };
@@ -3594,14 +4359,46 @@ public:
                               uint32_t max_items, uint32_t *out_count) = nullptr;
     };
 
+    enum class SmsSubmitState : uint8_t {
+        kUnsubmitted = 0, /* Confirmed not submitted to Binder (eligible for policy-gated fallback) */
+        kInFlight    = 1, /* Binder SMS TX in flight / outcome unknown (MUST NOT AT+CMGS fallback) */
+        kSubmitted   = 2, /* Binder SMS TX returned success (MUST NOT AT+CMGS fallback) */
+    };
+
+    static bool is_sms_sync_unsubmitted_error(binder_status_t st)
+    {
+        /* Synchronous local/Binder errors where oneway SMS TX is confirmed not delivered */
+        switch (st) {
+        case -ENOMEM:
+        case -EINVAL:
+        case -ENODEV:
+        case -EPIPE:      /* STATUS_DEAD_OBJECT (-32) */
+        case -EPERM:
+        case -EACCES:
+        case -ENOENT:
+        case -ENOTCONN:
+        case -EBADF:
+        case -EFAULT:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     struct PendingSlot {
         bool used = false;
         bool internal_only = false;
         bool sms_retried = false;
+        bool sms_submitted = false;
+        SmsSubmitState sms_submit_state = SmsSubmitState::kUnsubmitted;
         bool is_ims_voice = false;
         bool is_mms_pdp = false;
+        bool ims_switch_enable = false;
         bool pdp_single_stack_retried = false;
-        uint8_t sms_route_used = 0; /* 0=none, 1=sendSms, 2=sendImsSms, 3=sendCdmaSms */
+        uint8_t sms_route_used = 0; /* 0=none, 1=sendSms, 2=sendImsSms, 3=sendCdmaSms, 4=sendImsSmsEx */
+        SmsOrigFamily sms_orig_family = SmsOrigFamily::kUnknown;
+        uint64_t sms_slot_gen = 0;
+        uint64_t client_conn_gen = 0;
         int16_t nr_txn_id = -1;     /* >=0 when paired in nr_opt_txns_[] */
         uint8_t nr_txn_leg = 0;     /* 1=DC (tx=27/15), 2=N1 (tx=44/43) */
         uint32_t nr_txn_gen = 0;    /* generation tag preventing ABA reuse */
@@ -3620,12 +4417,73 @@ public:
 
     struct ExpiredRequest {
         int client_fd = -1;
+        uint64_t client_conn_gen = 0;
         int32_t slot = 0;
         int32_t ril_request = 0;
         int32_t ril_serial = 0;
+        uint64_t sms_slot_gen = 0;
+        SmsOrigFamily sms_orig_family = SmsOrigFamily::kUnknown;
+        uint8_t sms_route_used = 0;
+        bool sms_retried = false;
+        bool sms_submitted = false;
+        SmsSubmitState sms_submit_state = SmsSubmitState::kUnsubmitted;
         struct dijun_sc_hdr40 req_hdr {};
         uint8_t payload[kFallbackPayloadCap]{};
         uint32_t payload_len = 0;
+    };
+
+    struct ActivePdpSetupTrack {
+        bool used = false;
+        bool in_flight = false;
+        int32_t inflight_serial = 0;
+        int64_t inflight_since_ms = 0;
+        int32_t last_cid = -1;
+        int64_t last_up_ms = 0;
+        char apn[64]{};
+        char last_ifname[IFNAMSIZ]{};
+        int32_t profile_id = 0;
+    };
+
+    static constexpr int32_t kPdpFailMultiConnNotAllowed = 55; /* 3GPP TS 24.008 #55 */
+    static constexpr int32_t kPdpDupRetryBackoffMs = 30000;
+
+    static struct dijun_ril_pdp_list_msg make_dup_pdn_reject_msg(int32_t slot, int32_t ril_serial,
+                                                                 int32_t ril_request)
+    {
+        struct dijun_ril_pdp_list_msg m {};
+        m.base = {slot, ril_serial, ril_request, kHrilErrSuccess};
+        m.count = 1;
+        m.items[0].reason = kPdpFailMultiConnNotAllowed;
+        m.items[0].retry_time = kPdpDupRetryBackoffMs;
+        m.items[0].cid = -1;
+        m.items[0].active = 0;
+        return m;
+    }
+
+    struct CoalescedPdpWaiter {
+        bool used = false;
+        int32_t target_serial = 0;
+        int client_fd = -1;
+        uint32_t seq_id = 0;
+        uint16_t opcode = 0;
+        int32_t slot = 0;
+        int32_t ril_serial = 0;
+        int32_t ril_request = 0;
+    };
+
+    struct DeferredNetdevDown {
+        bool used = false;
+        int32_t cid = 0;
+        char ifname[IFNAMSIZ]{};
+        int64_t armed_ms = 0;
+    };
+
+    struct DnsLogSnap {
+        bool valid = false;
+        int32_t cid = 0;
+        int32_t mtu = 0;
+        char type[16]{};
+        uint64_t sig_hash = 0;
     };
 
     struct CallbackCtx {
@@ -3698,6 +4556,9 @@ public:
     {
         pthread_mutex_init(&mu_, nullptr);
         pthread_mutex_init(&dds_mtx_, nullptr);
+        pthread_mutex_init(&status_write_mu_, nullptr);
+        pthread_mutex_init(&xm_sms_dom_mu_[0], nullptr);
+        pthread_mutex_init(&xm_sms_dom_mu_[1], nullptr);
         pthread_condattr_t cattr;
         pthread_condattr_init(&cattr);
 #if defined(CLOCK_MONOTONIC)
@@ -3719,10 +4580,14 @@ public:
 
     ~AidlRadioV3Client()
     {
+        memset(cache_ims_net_impu_, 0, sizeof(cache_ims_net_impu_));
         stop_clatd_for_slot(0);
         stop_clatd_for_slot(1);
         Shutdown();
         pthread_cond_destroy(&dds_cv_);
+        pthread_mutex_destroy(&xm_sms_dom_mu_[1]);
+        pthread_mutex_destroy(&xm_sms_dom_mu_[0]);
+        pthread_mutex_destroy(&status_write_mu_);
         pthread_mutex_destroy(&dds_mtx_);
         pthread_mutex_destroy(&mu_);
     }
@@ -3812,13 +4677,36 @@ public:
     }
 #endif
 
-    void OnClientDisconnect(int client_fd)
+    uint64_t GetSmsSlotGen(int slot)
+    {
+        int s = clamp_slot(slot);
+        pthread_mutex_lock(&mu_);
+        uint64_t g = sms_tx_slot_gen_[s];
+        pthread_mutex_unlock(&mu_);
+        return g;
+    }
+
+    void OnClientDisconnect(int client_fd, uint64_t client_conn_gen = 0)
     {
         if (client_fd < 0) return;
+        if (client_conn_gen == 0 && hub_) {
+            client_conn_gen = hub_->GetClientGen(client_fd);
+        }
+        auto match_conn = [client_fd, client_conn_gen](int fd, uint64_t gen) -> bool {
+            if (fd != client_fd) return false;
+            if (client_conn_gen != 0 && gen != 0 && gen != client_conn_gen) return false;
+            return true;
+        };
         struct ClosedCh { int slot; int32_t ch; };
         ClosedCh to_close[8]{};
         size_t n_close = 0;
+        uint8_t sms_advance_mask = 0;
         pthread_mutex_lock(&mu_);
+        for (size_t i = 0; i < kMaxCoalescedPdpWaiters; ++i) {
+            if (coalesced_pdp_waiters_[i].used && coalesced_pdp_waiters_[i].client_fd == client_fd) {
+                coalesced_pdp_waiters_[i] = CoalescedPdpWaiter{};
+            }
+        }
         for (int s = 0; s < 2; ++s) {
             for (size_t i = 0; i < kMaxLogicalChannelsPerSlot; ++i) {
                 if (logical_ch_[s][i].used && logical_ch_[s][i].owner_fd == client_fd) {
@@ -3829,10 +4717,52 @@ public:
                     logical_ch_reclaimed_count_++;
                 }
             }
+            if (sms_tx_q_count_[s] > 0) {
+                SmsTxQueuedItem kept[kSmsQueueCap]{};
+                size_t n_kept = 0;
+                size_t cur_cnt = sms_tx_q_count_[s];
+                for (size_t k = 0; k < cur_cnt; ++k) {
+                    size_t idx = (sms_tx_q_head_[s] + k) % kSmsQueueCap;
+                    const SmsTxQueuedItem &it = sms_tx_queue_[s][idx];
+                    if (it.used && !match_conn(it.client_fd, it.client_conn_gen)) {
+                        kept[n_kept++] = it;
+                    }
+                    sms_tx_queue_[s][idx].used = false;
+                }
+                sms_tx_q_head_[s] = 0;
+                sms_tx_q_tail_[s] = n_kept % kSmsQueueCap;
+                sms_tx_q_count_[s] = n_kept;
+                for (size_t k = 0; k < n_kept; ++k) {
+                    sms_tx_queue_[s][k] = kept[k];
+                }
+            }
+        }
+        for (size_t i = 0; i < kMaxPending; ++i) {
+            if (!pending_[i].used || pending_[i].internal_only) continue;
+            if (!match_conn(pending_[i].client_fd, pending_[i].client_conn_gen)) continue;
+            int s = clamp_slot(pending_[i].slot);
+            if (pending_[i].is_mms_pdp && mms_pending_setup_count_[s] > 0) {
+                mms_pending_setup_count_[s]--;
+            }
+            if (pending_[i].opcode == DIJUN_RIL_OP_ACTIVATE_PDP) {
+                clear_pdp_setup_inflight_locked(s, pending_[i].serial);
+            }
+            if (sms_tx_inflight_serial_[s] == pending_[i].serial &&
+                (pending_[i].sms_slot_gen == 0 || sms_tx_slot_gen_[s] == pending_[i].sms_slot_gen)) {
+                sms_tx_inflight_serial_[s] = 0;
+                sms_tx_inflight_multipart_[s] = false;
+                sms_advance_mask |= static_cast<uint8_t>(1u << s);
+            }
+            pending_[i].used = false;
         }
         pthread_mutex_unlock(&mu_);
         for (size_t i = 0; i < n_close; ++i) {
             (void)send_internal_close_logical_channel(to_close[i].slot, to_close[i].ch);
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (sms_advance_mask & static_cast<uint8_t>(1u << s)) {
+                drain_next_queued_sms(s);
+            }
         }
     }
 
@@ -3949,6 +4879,21 @@ public:
         if (!Init()) {
             return false;
         }
+        {
+            bool need_prop_init = false;
+            const int64_t now_prop_ms = monotonic_ms();
+            pthread_mutex_lock(&mu_);
+            if (sidecar_vonr_prop_val_ < 0 &&
+                (sidecar_vonr_prop_last_try_ms_ == 0 ||
+                 (now_prop_ms - sidecar_vonr_prop_last_try_ms_) >= 5000)) {
+                sidecar_vonr_prop_last_try_ms_ = now_prop_ms;
+                need_prop_init = true;
+            }
+            pthread_mutex_unlock(&mu_);
+            if (need_prop_init) {
+                ensure_sidecar_vonr_enable_prop(-1);
+            }
+        }
         bool any_ready = false;
         for (int s = 0; s < 2; ++s) {
             const char *sname = (s == 0) ? "slot1" : "slot2";
@@ -4009,15 +4954,49 @@ public:
                 sh.ims = api_.checkService(fq);
                 if (sh.ims) (void)api_.associateClass(sh.ims, cls_ims_);
             }
-            if (!sh.xm_ims && cls_xm_ims_) {
-                snprintf(fq, sizeof(fq), "vendor.xiaomi.hardware.radio.ims.IXmExtImsRadio/%s", sname);
-                sh.xm_ims = api_.checkService(fq);
-                if (sh.xm_ims) (void)api_.associateClass(sh.xm_ims, cls_xm_ims_);
+            {
+                bool need_xm_ims = false;
+                pthread_mutex_lock(&mu_);
+                need_xm_ims = (sh.xm_ims == nullptr);
+                pthread_mutex_unlock(&mu_);
+                if (need_xm_ims && cls_xm_ims_) {
+                    snprintf(fq, sizeof(fq), "vendor.xiaomi.hardware.radio.ims.IXmExtImsRadio/%s", sname);
+                    AIBinder *b = api_.checkService(fq);
+                    if (b) {
+                        (void)api_.associateClass(b, cls_xm_ims_);
+                        AIBinder *drop = nullptr;
+                        pthread_mutex_lock(&mu_);
+                        if (!sh.xm_ims) {
+                            sh.xm_ims = b;
+                        } else {
+                            drop = b;
+                        }
+                        pthread_mutex_unlock(&mu_);
+                        release_retained_binder(drop);
+                    }
+                }
             }
-            if (!sh.xm_mradio && cls_xm_mradio_) {
-                snprintf(fq, sizeof(fq), "vendor.xiaomi.hardware.radio.mradio.IXmRadioM/%s", sname);
-                sh.xm_mradio = api_.checkService(fq);
-                if (sh.xm_mradio) (void)api_.associateClass(sh.xm_mradio, cls_xm_mradio_);
+            {
+                bool need_xm_mradio = false;
+                pthread_mutex_lock(&mu_);
+                need_xm_mradio = (sh.xm_mradio == nullptr);
+                pthread_mutex_unlock(&mu_);
+                if (need_xm_mradio && cls_xm_mradio_) {
+                    snprintf(fq, sizeof(fq), "vendor.xiaomi.hardware.radio.mradio.IXmRadioM/%s", sname);
+                    AIBinder *b = api_.checkService(fq);
+                    if (b) {
+                        (void)api_.associateClass(b, cls_xm_mradio_);
+                        AIBinder *drop = nullptr;
+                        pthread_mutex_lock(&mu_);
+                        if (!sh.xm_mradio) {
+                            sh.xm_mradio = b;
+                        } else {
+                            drop = b;
+                        }
+                        pthread_mutex_unlock(&mu_);
+                        release_retained_binder(drop);
+                    }
+                }
             }
             register_callbacks(s);
             if (sh.modem && api_.isAlive(sh.modem)) {
@@ -4106,24 +5085,78 @@ public:
 
     void ReplayCachedIms(int client_fd)
     {
-        if (!bridge_ims_is_enabled() || client_fd < 0) return;
+        if (client_fd < 0) return;
+        bool wifi_probed = false;
+        bool wifi_active = false;
         for (int s = 0; s < 2; ++s) {
+            struct dijun_ril_reg_status_msg cs_ev {};
+            struct dijun_ril_reg_status_msg ps_ev {};
+            bool do_send_cs = false;
+            bool do_send_ps = false;
             struct dijun_ril_ims_reg_msg rm {};
             struct dijun_ril_call_list_msg cl {};
             bool do_send = false;
             bool do_send_calls = false;
-            pthread_mutex_lock(&mu_);
-            if (cache_ims_reg_[s]) {
-                do_send = true;
-                rm.base.slot_id = s;
-                rm.base.hril_error = kHrilErrSuccess;
-                rm.is_registered = 1;
-                rm.reg_tech = cache_ims_tech_[s] ? cache_ims_tech_[s] : 1;
-                rm.srv_status = 2; /* HRIL_IMS_SRV_FULL */
+            bool vowifi_filtered = false;
+            uint32_t filt_cnt = 0;
+            for (;;) {
+                do_send_cs = do_send_ps = do_send = do_send_calls = vowifi_filtered = false;
+                pthread_mutex_lock(&mu_);
+                if (bridge_ims_is_enabled() && cache_ims_reg_[s] &&
+                    cache_ims_tech_[s] == DIJUN_IMS_REG_TECH_IWLAN && !wifi_probed) {
+                    pthread_mutex_unlock(&mu_);
+                    wifi_active = probe_wifi_iwlan_active();
+                    wifi_probed = true;
+                    continue;
+                }
+                if (cache_cs_valid_[s] &&
+                    (cache_cs_reg_[s].radio_technology != kTechUnknown ||
+                     cache_cs_reg_[s].reg_status == 1 || cache_cs_reg_[s].reg_status == 5)) {
+                    cs_ev = cache_cs_reg_[s];
+                    cs_ev.base.slot_id = s;
+                    cs_ev.base.ril_request = 1; /* CS */
+                    cs_ev.base.hril_error = kHrilErrSuccess;
+                    do_send_cs = true;
+                }
+                if (cache_ps_valid_[s] &&
+                    (cache_ps_reg_[s].radio_technology != kTechUnknown ||
+                     cache_ps_reg_[s].reg_status == 1 || cache_ps_reg_[s].reg_status == 5)) {
+                    ps_ev = cache_ps_reg_[s];
+                    ps_ev.base.slot_id = s;
+                    ps_ev.base.ril_request = 2; /* PS */
+                    ps_ev.base.hril_error = kHrilErrSuccess;
+                    do_send_ps = true;
+                }
+                if (bridge_ims_is_enabled()) {
+                    if (cache_ims_reg_[s]) {
+                        int32_t clean_tech = sanitize_ohos_ims_reg_tech_locked(
+                            s, true, cache_ims_tech_[s], wifi_active, &vowifi_filtered);
+                        cache_ims_tech_[s] = clean_tech;
+                        filt_cnt = ims_vowifi_filtered_[s];
+                        do_send = true;
+                        rm.base.slot_id = s;
+                        rm.base.hril_error = kHrilErrSuccess;
+                        rm.is_registered = 1;
+                        rm.reg_tech = clean_tech;
+                        rm.srv_status = 2; /* HRIL_IMS_SRV_FULL */
+                        rm.error_code = ims_reg_sms_cap_denied_locked(s) ? DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP : 0;
+                    }
+                    snapshot_ims_call_list_locked(s, &cl);
+                    do_send_calls = (cl.count > 0);
+                }
+                pthread_mutex_unlock(&mu_);
+                break;
             }
-            snapshot_ims_call_list_locked(s, &cl);
-            do_send_calls = (cl.count > 0);
-            pthread_mutex_unlock(&mu_);
+            if (vowifi_filtered) {
+                RIL_LOGI("[IMS-TECH-GUARD] slot=%d ReplayCachedIms filtered stale IWLAN -> tech=%d (wifi_active=0, count=%u)",
+                         s, rm.reg_tech, filt_cnt);
+            }
+            if (do_send_cs) {
+                (void)hub_->SendEvent(client_fd, DIJUN_RIL_EVT_NET_REG_CHANGED, &cs_ev, sizeof(cs_ev));
+            }
+            if (do_send_ps) {
+                (void)hub_->SendEvent(client_fd, DIJUN_RIL_EVT_NET_REG_CHANGED, &ps_ev, sizeof(ps_ev));
+            }
             if (do_send) {
                 (void)hub_->SendEvent(client_fd, DIJUN_RIL_EVT_IMS_REG_CHANGED, &rm, sizeof(rm));
             }
@@ -4137,6 +5170,7 @@ public:
     {
         struct NonDegradingTimeout {
             int client_fd = -1;
+            uint64_t client_conn_gen = 0;
             uint32_t seq_id = 0;
             uint16_t opcode = 0;
             int32_t slot = 0;
@@ -4160,6 +5194,8 @@ public:
         };
         size_t n_nr_rb = 0;
         NrRollbackAction nr_rb[kMaxNrOptTxns]{};
+        CoalescedPdpWaiter exp_pdp_waiters[kMaxCoalescedPdpWaiters]{};
+        size_t n_exp_pdp_waiters = 0;
         bool triggered_degrade = false;
         int32_t fails_snapshot = 0;
         uint8_t sms_advance_mask = 0;
@@ -4177,6 +5213,17 @@ public:
             }
             if (now_ms >= pending_[i].created_ms &&
                 (now_ms - pending_[i].created_ms) >= limit_ms) {
+                const bool is_non_deg_or_internal =
+                    pending_[i].internal_only ||
+                    is_non_degrading_query_op(pending_[i].opcode) ||
+                    is_pdp_ctrl_op(pending_[i].opcode);
+                const bool needs_outer_delivery =
+                    !is_non_deg_or_internal && pending_[i].client_fd >= 0;
+                if (needs_outer_delivery && (!out_expired || n_exp >= max_out)) {
+                    /* P1-14 invariant: never clear pending_[i].used before confirming
+                     * output buffer capacity; retain entry for subsequent sweep pass. */
+                    continue;
+                }
                 PendingSlot ps = pending_[i];
                 pending_[i].used = false;
                 int s = clamp_slot(ps.slot);
@@ -4219,7 +5266,13 @@ public:
                 if (ps.is_mms_pdp && mms_pending_setup_count_[s] > 0) {
                     mms_pending_setup_count_[s]--;
                 }
-                if (sms_tx_inflight_serial_[s] == ps.serial) {
+                if (ps.opcode == DIJUN_RIL_OP_ACTIVATE_PDP) {
+                    clear_pdp_setup_inflight_locked(s, ps.serial);
+                    pop_coalesced_pdp_waiters_locked(ps.serial, exp_pdp_waiters,
+                                                     kMaxCoalescedPdpWaiters, &n_exp_pdp_waiters);
+                }
+                if (sms_tx_inflight_serial_[s] == ps.serial &&
+                    (ps.sms_slot_gen == 0 || sms_tx_slot_gen_[s] == ps.sms_slot_gen)) {
                     sms_tx_inflight_serial_[s] = 0;
                     sms_tx_inflight_multipart_[s] = false;
                     sms_advance_mask |= static_cast<uint8_t>(1u << s);
@@ -4228,6 +5281,7 @@ public:
                     if (!ps.internal_only && ps.client_fd >= 0 && n_non_deg < kMaxPending) {
                         NonDegradingTimeout &nd = non_deg[n_non_deg++];
                         nd.client_fd = ps.client_fd;
+                        nd.client_conn_gen = ps.client_conn_gen;
                         nd.seq_id = ps.seq_id;
                         nd.opcode = ps.opcode;
                         nd.slot = s;
@@ -4247,12 +5301,20 @@ public:
                     aidl_degraded_until_ms_ = now_ms + kDegradeBackoffMs;
                     triggered_degrade = true;
                 }
-                if (!ps.internal_only && ps.client_fd >= 0 && out_expired && n_exp < max_out) {
+                if (needs_outer_delivery) {
                     ExpiredRequest &er = out_expired[n_exp++];
+                    er = ExpiredRequest{};
                     er.client_fd = ps.client_fd;
+                    er.client_conn_gen = ps.client_conn_gen;
                     er.slot = ps.slot;
                     er.ril_request = ps.ril_request;
                     er.ril_serial = ps.ril_serial;
+                    er.sms_slot_gen = ps.sms_slot_gen;
+                    er.sms_orig_family = ps.sms_orig_family;
+                    er.sms_route_used = ps.sms_route_used;
+                    er.sms_retried = ps.sms_retried;
+                    er.sms_submitted = ps.sms_submitted;
+                    er.sms_submit_state = ps.sms_submit_state;
                     er.req_hdr = ps.req_hdr;
                     er.payload_len = ps.payload_len;
                     if (ps.payload_len > 0 && ps.payload_len <= kFallbackPayloadCap) {
@@ -4294,13 +5356,37 @@ public:
             if (nd.opcode == DIJUN_RIL_OP_GET_SIGNAL_STRENGTH && nd.has_sig) {
                 struct dijun_ril_signal_msg m = nd.sig;
                 m.base = {nd.slot, nd.ril_serial, nd.ril_request, kHrilErrSuccess};
-                (void)hub_->SendResp(nd.client_fd, nd.seq_id, nd.opcode, 0, &m, sizeof(m));
+                (void)hub_->SendResp(nd.client_fd, nd.seq_id, nd.opcode, 0, &m, sizeof(m), nd.client_conn_gen);
+            } else if (nd.opcode == DIJUN_RIL_OP_IMS_GET_SMS_CONFIG) {
+                struct dijun_ril_scalar_msg m {};
+                m.base = {nd.slot, nd.ril_serial, nd.ril_request, kHrilErrRadioNotAvailable};
+                pthread_mutex_lock(&mu_);
+                m.value0 = (nd.slot >= 0 && nd.slot <= 1 && bridge_ims_is_enabled())
+                               ? cache_ims_sms_cfg_[nd.slot] : 0;
+                pthread_mutex_unlock(&mu_);
+                (void)hub_->SendResp(nd.client_fd, nd.seq_id, nd.opcode, 0, &m, sizeof(m), nd.client_conn_gen);
+            } else if (nd.opcode == DIJUN_RIL_OP_GET_NR_OPTION_MODE) {
+                struct dijun_ril_scalar_msg m {};
+                m.base = {nd.slot, nd.ril_serial, nd.ril_request, kHrilErrRadioNotAvailable};
+                pthread_mutex_lock(&mu_);
+                m.value0 = (nd.slot >= 0 && nd.slot <= 1 && cache_nr_option_valid_[nd.slot])
+                               ? cache_nr_option_mode_[nd.slot] : 0;
+                pthread_mutex_unlock(&mu_);
+                (void)hub_->SendResp(nd.client_fd, nd.seq_id, nd.opcode, 0, &m, sizeof(m), nd.client_conn_gen);
             } else {
                 struct dijun_ril_resp_base eb {
                     nd.slot, nd.ril_serial, nd.ril_request, kHrilErrRadioNotAvailable
                 };
-                (void)hub_->SendResp(nd.client_fd, nd.seq_id, nd.opcode, 0, &eb, sizeof(eb));
+                (void)hub_->SendResp(nd.client_fd, nd.seq_id, nd.opcode, 0, &eb, sizeof(eb), nd.client_conn_gen);
             }
+        }
+
+        for (size_t wk = 0; wk < n_exp_pdp_waiters; ++wk) {
+            const CoalescedPdpWaiter &w = exp_pdp_waiters[wk];
+            if (w.client_fd < 0) continue;
+            struct dijun_ril_pdp_list_msg em {};
+            em.base = {w.slot, w.ril_serial, w.ril_request, kHrilErrRadioNotAvailable};
+            (void)hub_->SendResp(w.client_fd, w.seq_id, w.opcode, 0, &em, sizeof(em));
         }
 
         for (int s = 0; s < 2; ++s) {
@@ -4396,8 +5482,11 @@ public:
 
     void SchedulePostConnectSync(int64_t now_ms)
     {
+        /* 4-stage post-connect sync (+800ms, +2000ms, +3800ms, +6000ms) spans the full
+         * OHOS telephony service bind window (CoreService NetworkSearchManager +
+         * VendorImsService imsCoreServiceCallback_ ~3.5s after riladapter_host connect). */
         pthread_mutex_lock(&mu_);
-        post_connect_sync_remaining_ = 2;
+        post_connect_sync_remaining_ = 4;
         post_connect_sync_deadline_ms_ = now_ms + 800;
         pthread_mutex_unlock(&mu_);
     }
@@ -4525,6 +5614,41 @@ public:
         return false;
     }
 
+    bool heal_stale_iwlan_if_wifi_down(int s, const char *src)
+    {
+        if (s < 0 || s > 1) return false;
+        bool need_check = false;
+        pthread_mutex_lock(&mu_);
+        need_check = bridge_ims_is_enabled() && cache_ims_reg_[s] &&
+                     (cache_ims_tech_[s] == DIJUN_IMS_REG_TECH_IWLAN);
+        pthread_mutex_unlock(&mu_);
+        if (!need_check) {
+            return false;
+        }
+        if (probe_wifi_iwlan_active()) {
+            return false;
+        }
+        bool healed = false;
+        int32_t clean_tech = DIJUN_IMS_REG_TECH_LTE;
+        uint32_t filt_cnt = 0;
+        pthread_mutex_lock(&mu_);
+        if (bridge_ims_is_enabled() && cache_ims_reg_[s] &&
+            cache_ims_tech_[s] == DIJUN_IMS_REG_TECH_IWLAN) {
+            clean_tech = sanitize_ohos_ims_reg_tech_locked(
+                s, true, DIJUN_IMS_REG_TECH_IWLAN, false, &healed);
+            cache_ims_tech_[s] = clean_tech;
+            filt_cnt = ims_vowifi_filtered_[s];
+        }
+        pthread_mutex_unlock(&mu_);
+        if (healed) {
+            RIL_LOGI("[IMS-TECH-GUARD] slot=%d %s proactively healed stale IWLAN -> tech=%d (wifi_active=0, count=%u)",
+                     s, src ? src : "tick", clean_tech, filt_cnt);
+            /* Pure passive OHOS-side update: NEVER trigger Modem EIMSCFG/tx=39/tx=41 writes. */
+            broadcast_ims_reg_state(s, true, clean_tech, false);
+        }
+        return healed;
+    }
+
     void MaybePeriodicRegSync(int64_t now_ms)
     {
         if (!hub_ || !hub_->HasClients() || !IsRoutable(now_ms)) {
@@ -4539,16 +5663,43 @@ public:
         bool do_cell_file_refresh = false;
         bool check_slaac = false;
         bool sim1_ready = false;
+        bool sms_probe_expired[2] = {false, false};
+        int32_t sms_probe_tech[2] = {DIJUN_IMS_REG_TECH_LTE, DIJUN_IMS_REG_TECH_LTE};
 
         const int64_t cell_int_ms = cell_refresh_interval_ms();
         const int64_t slaac_int_ms = slaac_watch_interval_ms();
 
         pthread_mutex_lock(&mu_);
+        for (int s = 0; s < 2; ++s) {
+            if (xm_sms_probe_state_[s] == 1) {
+                if (!cache_ims_reg_[s] || (cache_xm_ext_info_[s] & kXmExtBitSmsOverIp) != 0) {
+                    xm_sms_probe_state_[s] = (cache_ims_reg_[s] && (cache_xm_ext_info_[s] & kXmExtBitSmsOverIp) != 0) ? 2 : 0;
+                    xm_sms_probe_ms_[s] = 0;
+                } else if (!(cache_ims_sms_cfg_[s] < 0 && is_5g_sa_without_cs_locked(s))) {
+                    /* Left 5G SA or OHOS explicitly configured sms_cfg: clear probe cleanly without false denial. */
+                    xm_sms_probe_state_[s] = 0;
+                    xm_sms_probe_ms_[s] = 0;
+                } else if (xm_sms_probe_ms_[s] > 0 && now_ms >= xm_sms_probe_ms_[s] &&
+                           (now_ms - xm_sms_probe_ms_[s]) >= kXmSmsProbeGraceMs) {
+                    xm_sms_probe_state_[s] = 3; /* Carrier genuinely lacks SMS-over-IP */
+                    sms_probe_expired[s] = true;
+                    sms_probe_tech[s] = cache_ims_tech_[s] ? cache_ims_tech_[s] : ps_ohos_ims_tech_locked(s);
+                }
+            }
+        }
         sim1_ready = (cache_sim_[1] == kSimReady);
         const bool idle_screen_off = (screen_off_ && !has_any_active_call_locked());
         if (post_connect_sync_remaining_ > 0 && now_ms >= post_connect_sync_deadline_ms_) {
             post_connect_sync_remaining_--;
-            post_connect_sync_deadline_ms_ = (post_connect_sync_remaining_ > 0) ? (now_ms + 1700) : 0;
+            int64_t next_delay_ms = 0;
+            if (post_connect_sync_remaining_ >= 3) {
+                next_delay_ms = 1200;
+            } else if (post_connect_sync_remaining_ == 2) {
+                next_delay_ms = 1800;
+            } else if (post_connect_sync_remaining_ == 1) {
+                next_delay_ms = 2200;
+            }
+            post_connect_sync_deadline_ms_ = (next_delay_ms > 0) ? (now_ms + next_delay_ms) : 0;
             run_post_connect = true;
         } else {
             const int64_t uncamped_poll_ms = idle_screen_off ? 60000 : 15000;
@@ -4611,20 +5762,53 @@ public:
         }
         pthread_mutex_unlock(&mu_);
 
+        for (int s = 0; s < 2; ++s) {
+            if (sms_probe_expired[s]) {
+                RIL_LOGI("[XM-IMS-SMS-DOM] slot=%d 5G SA SMS-over-IP probe expired (>%lldms without ext&0x4) -> honest voice-only revert",
+                         s, static_cast<long long>(kXmSmsProbeGraceMs));
+                broadcast_ims_reg_state(s, true, sms_probe_tech[s], true, true);
+            }
+        }
+
         if (run_post_connect) {
+            for (int s = 0; s < 2; ++s) {
+                (void)heal_stale_iwlan_if_wifi_down(s, "post_connect");
+            }
             BroadcastCachedRadioState(0);
             BroadcastCachedRadioState(1);
             const int64_t post_ns = monotonic_ns();
             for (int s = 0; s < 2; ++s) {
                 bool cached_reg = false;
-                int32_t cached_tech = 1;
+                int32_t cached_tech = DIJUN_IMS_REG_TECH_LTE;
+                bool has_cs = false;
+                bool has_ps = false;
                 bool has_cell = false;
                 bool has_phy = false;
+                struct dijun_ril_reg_status_msg post_cs {};
+                struct dijun_ril_reg_status_msg post_ps {};
                 struct dijun_ril_cell_info_msg post_cell {};
                 struct dijun_ril_phy_chnl_list_msg post_phy {};
                 pthread_mutex_lock(&mu_);
+                if (cache_cs_valid_[s] &&
+                    (cache_cs_reg_[s].radio_technology != kTechUnknown ||
+                     cache_cs_reg_[s].reg_status == 1 || cache_cs_reg_[s].reg_status == 5)) {
+                    post_cs = cache_cs_reg_[s];
+                    post_cs.base.slot_id = s;
+                    post_cs.base.ril_request = 1; /* CS */
+                    post_cs.base.hril_error = kHrilErrSuccess;
+                    has_cs = true;
+                }
+                if (cache_ps_valid_[s] &&
+                    (cache_ps_reg_[s].radio_technology != kTechUnknown ||
+                     cache_ps_reg_[s].reg_status == 1 || cache_ps_reg_[s].reg_status == 5)) {
+                    post_ps = cache_ps_reg_[s];
+                    post_ps.base.slot_id = s;
+                    post_ps.base.ril_request = 2; /* PS */
+                    post_ps.base.hril_error = kHrilErrSuccess;
+                    has_ps = true;
+                }
                 cached_reg = cache_ims_reg_[s];
-                cached_tech = cache_ims_tech_[s] ? cache_ims_tech_[s] : 1;
+                cached_tech = cache_ims_tech_[s] ? cache_ims_tech_[s] : ps_ohos_ims_tech_locked(s);
                 if (cache_cell_info_[s].valid) {
                     cache_cell_info_[s].cell_time_ns = post_ns;
                     post_cell = cache_cell_info_[s];
@@ -4639,8 +5823,14 @@ public:
                     has_phy = true;
                 }
                 pthread_mutex_unlock(&mu_);
+                if (has_cs) {
+                    hub_->BroadcastEvent(DIJUN_RIL_EVT_NET_REG_CHANGED, &post_cs, sizeof(post_cs));
+                }
+                if (has_ps) {
+                    hub_->BroadcastEvent(DIJUN_RIL_EVT_NET_REG_CHANGED, &post_ps, sizeof(post_ps));
+                }
                 if (cached_reg) {
-                    broadcast_ims_reg_state(s, true, cached_tech);
+                    broadcast_ims_reg_state(s, true, cached_tech, true, true);
                 }
                 if (has_cell) {
                     hub_->BroadcastEvent(DIJUN_RIL_EVT_CELL_INFO_CHANGED, &post_cell, sizeof(post_cell));
@@ -4653,6 +5843,7 @@ public:
             if (sim1_ready) {
                 send_internal_reg_status_poll(1);
             }
+            SweepXmTx41BarrierTimeouts(now_ms);
             return;
         }
         if (do_cell_file_refresh) {
@@ -4670,6 +5861,12 @@ public:
         if (check_slaac) {
             reconcile_cached_slaac_pdns();
         }
+        sweep_pending_ims_bearer_timeouts_at(now_ms);
+        sweep_deferred_netdev_down_at(now_ms);
+        SweepXmTx41BarrierTimeouts(now_ms);
+        for (int s = 0; s < 2; ++s) {
+            (void)heal_stale_iwlan_if_wifi_down(s, "periodic");
+        }
         for (int s = 0; s < 2; ++s) {
             if (need_poll_slot[s]) {
                 TriggerInitialRegSync(s);
@@ -4682,6 +5879,63 @@ public:
         maybe_check_nas_sms_auto(0, now_ms);
         if (sim1_ready) {
             maybe_check_nas_sms_auto(1, now_ms);
+        }
+        write_ril_status_snapshot(false);
+    }
+
+    /* Single-shot 3000ms timeout guard for missed tx=41 (code=35) callbacks.
+     * Clears pending barrier state unconditionally so it NEVER retries in a storm.
+     * MUST be called WITHOUT holding mu_. */
+    void SweepXmTx41BarrierTimeouts(int64_t now_ms)
+    {
+        struct TimeoutFallbackItem {
+            bool expired = false;
+            bool fire_tx12 = false;
+            bool sms_ip = false;
+            uint32_t stale_ser = 0u;
+            uint32_t gen = 0u;
+        };
+        TimeoutFallbackItem items[2]{};
+
+        pthread_mutex_lock(&mu_);
+        for (int s = 0; s < 2; ++s) {
+            XmTx41BarrierState &bar = xm_tx41_barrier_[s];
+            if (bar.in_flight && bar.deadline_ms > 0 && now_ms >= bar.deadline_ms) {
+                const bool was_stepdown = bar.is_stepdown;
+                items[s].expired = true;
+                items[s].stale_ser = bar.pending_tx41_serial;
+                items[s].gen = bar.gen;
+                items[s].sms_ip = bar.want_sms_ip;
+                items[s].fire_tx12 = (!bar.timeout_fallback_used && bar.want_vonr &&
+                                      cache_vonr_[s] && !xm_vonr_at_circuit_open_[s] &&
+                                      cache_sim_[s] == kSimReady && slots_[s].xm_mradio != nullptr &&
+                                      bridge_ims_is_enabled() && bridge_vonr_oem_at_enabled());
+                bar.in_flight = false;
+                bar.is_stepdown = false;
+                bar.pending_tx41_serial = 0u;
+                bar.armed_ms = 0;
+                bar.deadline_ms = 0;
+                bar.timeout_fallback_used = true;
+                xm_vonr_at_acked_[s] = false;
+                xm_vonr_readback_eimscfg_[s][0] = '\0';
+                if (was_stepdown && !cache_vonr_[s]) {
+                    /* Fail-safe: missed code=35 on step-down re-latches retry flag. */
+                    xm_vonr_at_need_stepdown_[s] = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        for (int s = 0; s < 2; ++s) {
+            if (!items[s].expired) continue;
+            RIL_LOGW("[XM-IMS-BARRIER] slot=%d tx=41 serial=%u gen=%u code=35 timeout (>%lldms) -> cleared pending; fallback_tx12=%d",
+                     s, items[s].stale_ser, items[s].gen,
+                     static_cast<long long>(kXmTx41BarrierTimeoutMs),
+                     items[s].fire_tx12 ? 1 : 0);
+            if (items[s].fire_tx12) {
+                (void)tx_xm_mradio_send_eimscfg_vonr(s, items[s].sms_ip, items[s].gen);
+            }
+            write_ril_status_snapshot(true);
         }
     }
 
@@ -4732,8 +5986,8 @@ public:
     bool HasPendingRequests()
     {
         pthread_mutex_lock(&mu_);
-        bool any = false;
-        for (size_t i = 0; i < kMaxPending; ++i) {
+        bool any = xm_tx41_barrier_[0].in_flight || xm_tx41_barrier_[1].in_flight;
+        for (size_t i = 0; !any && i < kMaxPending; ++i) {
             if (pending_[i].used) {
                 any = true;
                 break;
@@ -4747,11 +6001,16 @@ public:
     {
         bool send_ps_filter[2] = {false, false};
         bool send_act_filter[2] = {false, false};
+        int32_t act_filter_mask[2] = {kAidlIndFilterActive, kAidlIndFilterActive};
         bool do_wake_refresh = false;
         bool wake_poll[2] = {false, false};
+        bool wake_cs[2] = {false, false};
+        bool wake_ps[2] = {false, false};
         bool wake_cell[2] = {false, false};
         bool wake_sig[2] = {false, false};
         bool wake_phy[2] = {false, false};
+        struct dijun_ril_reg_status_msg cs_ev[2]{};
+        struct dijun_ril_reg_status_msg ps_ev[2]{};
         struct dijun_ril_cell_info_msg cell_ev[2]{};
         struct dijun_ril_cell_info_msg cells_snap[2]{};
         struct dijun_ril_signal_msg sig_ev[2]{};
@@ -4784,16 +6043,26 @@ public:
             screen_off_since_ms_ = 0;
             const int64_t fresh_ns = monotonic_ns();
             for (int s = 0; s < 2; ++s) {
-                bool had_ps = (fallback_power_save_applied_[s] || upper_set_power_save_[s] ||
+                bool had_fb = fallback_power_save_applied_[s];
+                bool had_ps = (had_fb || upper_set_power_save_[s] ||
                                last_ind_filter_[s] == kAidlIndFilterPowerSave);
+                fallback_power_save_applied_[s] = false;
                 if (was_off) {
                     upper_set_power_save_[s] = false;
-                    fallback_power_save_applied_[s] = false;
                 }
-                if (slots_[s].network && last_ind_filter_[s] != kAidlIndFilterActive &&
-                    ((was_off && had_ps) ||
-                     (!upper_set_power_save_[s] && last_ind_filter_[s] == kAidlIndFilterPowerSave))) {
-                    send_act_filter[s] = true;
+                if (slots_[s].network) {
+                    if (last_ind_filter_[s] != kAidlIndFilterActive &&
+                        ((was_off && had_ps) ||
+                         (!upper_set_power_save_[s] &&
+                          (had_fb || last_ind_filter_[s] == kAidlIndFilterPowerSave)))) {
+                        send_act_filter[s] = true;
+                        act_filter_mask[s] = kAidlIndFilterActive;
+                    } else if (!upper_set_power_save_[s] &&
+                               (last_ind_filter_valid_[s] || last_ind_filter_[s] != 0) &&
+                               (last_ind_filter_[s] & kAidlIndFilterPhyChnl) == 0) {
+                        send_act_filter[s] = true;
+                        act_filter_mask[s] = last_ind_filter_[s] | kAidlIndFilterPhyChnl;
+                    }
                 }
                 if (was_off) {
                     do_wake_refresh = true;
@@ -4819,6 +6088,20 @@ public:
                         phy_ev[s].base.hril_error = kHrilErrSuccess;
                         wake_phy[s] = true;
                     }
+                    if (cache_cs_valid_[s] && cache_cs_reg_[s].radio_technology != kTechUnknown) {
+                        cs_ev[s] = cache_cs_reg_[s];
+                        cs_ev[s].base.slot_id = s;
+                        cs_ev[s].base.ril_request = 1;
+                        cs_ev[s].base.hril_error = kHrilErrSuccess;
+                        wake_cs[s] = true;
+                    }
+                    if (cache_ps_valid_[s] && cache_ps_reg_[s].radio_technology != kTechUnknown) {
+                        ps_ev[s] = cache_ps_reg_[s];
+                        ps_ev[s].base.slot_id = s;
+                        ps_ev[s].base.ril_request = 2;
+                        ps_ev[s].base.hril_error = kHrilErrSuccess;
+                        wake_ps[s] = true;
+                    }
                     if (cache_sim_[s] == kSimReady && slots_[s].network && slots_[s].net_resp) {
                         wake_poll[s] = true;
                     }
@@ -4838,17 +6121,29 @@ public:
         for (int s = 0; s < 2; ++s) {
             if (send_ps_filter[s]) {
                 binder_status_t rc = send_indication_filter(s, kAidlIndFilterPowerSave);
+                bool need_undo_ps = false;
                 if (rc == 0) {
                     pthread_mutex_lock(&mu_);
-                    fallback_power_save_applied_[s] = true;
+                    if (screen_off_ && !has_any_active_call_slot_locked(s)) {
+                        fallback_power_save_applied_[s] = true;
+                    } else {
+                        fallback_power_save_applied_[s] = false;
+                        if (!upper_set_power_save_[s] || has_any_active_call_slot_locked(s)) {
+                            need_undo_ps = true;
+                        }
+                    }
                     pthread_mutex_unlock(&mu_);
                 }
-                RIL_LOGI("[POWER-SAVE] slot=%d screen_off fallback setIndicationFilter(0x%x) elapsed=%lldms rc=%d",
-                         s, kAidlIndFilterPowerSave, static_cast<long long>(ps_elapsed_ms), rc);
+                if (need_undo_ps) {
+                    (void)send_indication_filter(s, kAidlIndFilterActive);
+                }
+                RIL_LOGI("[POWER-SAVE] slot=%d screen_off fallback setIndicationFilter(0x%x) elapsed=%lldms rc=%d undo=%d",
+                         s, kAidlIndFilterPowerSave, static_cast<long long>(ps_elapsed_ms), rc,
+                         need_undo_ps ? 1 : 0);
             } else if (send_act_filter[s]) {
-                binder_status_t rc = send_indication_filter(s, kAidlIndFilterActive);
+                binder_status_t rc = send_indication_filter(s, act_filter_mask[s]);
                 RIL_LOGI("[POWER-SAVE] slot=%d screen_on restore setIndicationFilter(0x%x) rc=%d",
-                         s, kAidlIndFilterActive, rc);
+                         s, act_filter_mask[s], rc);
             }
         }
 
@@ -4865,6 +6160,12 @@ public:
                 }
                 if (wake_phy[s] && hub_) {
                     hub_->BroadcastEvent(DIJUN_RIL_EVT_PHY_CHNL_CFG_CHANGED, &phy_ev[s], sizeof(phy_ev[s]));
+                }
+                if (wake_cs[s] && hub_) {
+                    hub_->BroadcastEvent(DIJUN_RIL_EVT_NET_REG_CHANGED, &cs_ev[s], sizeof(cs_ev[s]));
+                }
+                if (wake_ps[s] && hub_) {
+                    hub_->BroadcastEvent(DIJUN_RIL_EVT_NET_REG_CHANGED, &ps_ev[s], sizeof(ps_ev[s]));
                 }
                 if (wake_poll[s]) {
                     send_internal_reg_status_poll(s);
@@ -4933,20 +6234,149 @@ public:
         return r;
     }
 
-    bool has_active_ims_pdn_locked(int s) const
+    bool should_request_ims_pdn_for_slot_locked(int s) const
     {
+        int sc = clamp_slot(s);
+        bool has_xm = (slots_[sc].xm_ims != nullptr);
+        char plmn[16]{};
+        get_slot_plmn_locked(sc, plmn, sizeof(plmn));
+        char valid_plmn[16]{};
+        bool has_plmn = extract_valid_plmn_code(plmn, valid_plmn, sizeof(valid_plmn));
+        bool cmcc = is_slot_china_mobile_locked(sc);
+        /* Always allow IMS PDN on generic HALs, CMCC, OR any real identified SIM PLMN
+         * (CUCC/CTCC/CBN/intl) when IMS is not yet registered, preventing CSFB dead-ends on 5G SA/4G-only. */
+        return (!has_xm || cmcc || has_plmn);
+    }
+
+    bool should_request_ims_pdn_for_slot(int s)
+    {
+        pthread_mutex_lock(&mu_);
+        bool r = should_request_ims_pdn_for_slot_locked(s);
+        pthread_mutex_unlock(&mu_);
+        return r;
+    }
+
+    bool has_active_ims_pdp_item_locked(int s, char *out_ifname = nullptr,
+                                        size_t out_if_cap = 0) const
+    {
+        if (out_ifname && out_if_cap > 0) out_ifname[0] = '\0';
         if (s < 0 || s > 1) return false;
-        if (cache_ims_pdn_up_[s]) return true;
         uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
                            ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
         for (uint32_t i = 0; i < cnt; ++i) {
             const struct dijun_ril_pdp_item_wire &it = cache_pdp_list_[s].items[i];
-            if (it.active == 2 && (it.cid == 2 || strcasestr(it.pcscf_prim, ":") != nullptr ||
-                                   strcasestr(it.pcscf_prim, ".") != nullptr)) {
+            if (it.active == 2 &&
+                (it.cid == 2 || is_pdp_item_ims_or_emergency_locked(s, it))) {
+                if (out_ifname && out_if_cap > 0 && it.net_port_name[0]) {
+                    copy_str(out_ifname, out_if_cap, it.net_port_name);
+                }
                 return true;
             }
         }
         return false;
+    }
+
+    bool has_active_ims_pdn_locked(int s) const
+    {
+        if (s < 0 || s > 1) return false;
+        if (cache_ims_pdn_up_[s]) return true;
+        return has_active_ims_pdp_item_locked(s);
+    }
+
+    int bring_up_netdev(const char *ifname)
+    {
+        DdsTestHooks hooks{};
+        pthread_mutex_lock(&mu_);
+        hooks = dds_hooks_;
+        pthread_mutex_unlock(&mu_);
+        return hooks.on_ensure_netdev_up
+                   ? hooks.on_ensure_netdev_up(hooks.ctx, ifname)
+                   : ensure_netdev_up(ifname);
+    }
+
+    void retire_ims_pdn_serial_locked(int s, int32_t ser)
+    {
+        if (s < 0 || s > 1 || ser == 0) return;
+        for (size_t i = 0; i < kRetiredImsPdnCap; ++i) {
+            if (retired_ims_pdn_serials_[s][i] == ser) return;
+        }
+        retired_ims_pdn_serials_[s][retired_ims_pdn_next_[s]] = ser;
+        retired_ims_pdn_next_[s] = (retired_ims_pdn_next_[s] + 1u) % kRetiredImsPdnCap;
+    }
+
+    bool consume_retired_ims_pdn_serial_locked(int s, int32_t ser)
+    {
+        if (s < 0 || s > 1 || ser == 0) return false;
+        for (size_t i = 0; i < kRetiredImsPdnCap; ++i) {
+            if (retired_ims_pdn_serials_[s][i] == ser) {
+                retired_ims_pdn_serials_[s][i] = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void clear_retired_ims_pdn_serials_locked(int s)
+    {
+        if (s < 0 || s > 1) return;
+        for (size_t i = 0; i < kRetiredImsPdnCap; ++i) {
+            retired_ims_pdn_serials_[s][i] = 0;
+        }
+        retired_ims_pdn_next_[s] = 0;
+    }
+
+    void evict_ims_pdns_locked(int s, char out_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ],
+                               size_t *out_cnt)
+    {
+        if (out_cnt) *out_cnt = 0;
+        if (s < 0 || s > 1) return;
+        char cand[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+        size_t cand_n = 0;
+        struct dijun_ril_pdp_list_msg &lst = cache_pdp_list_[s];
+        uint32_t cnt = (lst.count <= DIJUN_RIL_MAX_PDP_ITEMS) ? lst.count : DIJUN_RIL_MAX_PDP_ITEMS;
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const struct dijun_ril_pdp_item_wire it = lst.items[i];
+            bool is_ims = (it.cid == 2 || is_pdp_item_ims_or_emergency_locked(s, it));
+            if (is_ims) {
+                if (it.net_port_name[0] && is_cellular_netdev_name(it.net_port_name) &&
+                    cand_n < DIJUN_RIL_MAX_PDP_ITEMS) {
+                    bool dup = false;
+                    for (size_t k = 0; k < cand_n; ++k) {
+                        if (strcmp(cand[k], it.net_port_name) == 0) { dup = true; break; }
+                    }
+                    if (!dup) copy_str(cand[cand_n++], IFNAMSIZ, it.net_port_name);
+                }
+                if (it.cid > 0) remove_pdp_meta_locked(s, it.cid);
+            } else {
+                lst.items[keep++] = it;
+            }
+        }
+        for (uint32_t i = keep; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            memset(&lst.items[i], 0, sizeof(lst.items[i]));
+        }
+        lst.count = keep;
+        prune_stale_pdp_meta_locked(s);
+        if (!out_ifaces || !out_cnt) return;
+        for (size_t k = 0; k < cand_n && *out_cnt < DIJUN_RIL_MAX_PDP_ITEMS; ++k) {
+            bool still_used = false;
+            for (uint32_t i = 0; i < keep; ++i) {
+                if (lst.items[i].active != 0 &&
+                    strcmp(lst.items[i].net_port_name, cand[k]) == 0) {
+                    still_used = true;
+                    break;
+                }
+            }
+            if (!still_used && grace_mms_held_[s] &&
+                grace_mms_item_[s].net_port_name[0] &&
+                strcmp(grace_mms_item_[s].net_port_name, cand[k]) == 0) {
+                still_used = true;
+            }
+            if (!still_used) {
+                copy_str(out_ifaces[*out_cnt], IFNAMSIZ, cand[k]);
+                (*out_cnt)++;
+            }
+        }
     }
 
     bool is_slot_intl_roaming_locked(int s) const
@@ -5031,6 +6461,593 @@ public:
         return true;
     }
 
+    int64_t get_pdn_empty_guard_since_locked(int s, int32_t cid) const
+    {
+        if (s < 0 || s > 1 || cid <= 0) return 0;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (pdn_empty_guard_cid_[s][i] == cid && pdn_empty_guard_since_ms_[s][i] > 0) {
+                return pdn_empty_guard_since_ms_[s][i];
+            }
+        }
+        return 0;
+    }
+
+    static uint64_t fnv1a_update_cstr(uint64_t h, const char *s)
+    {
+        if (s) {
+            for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+                h ^= static_cast<uint64_t>(*p);
+                h *= 1099511628211ULL;
+            }
+        }
+        h ^= 0xFFu;
+        h *= 1099511628211ULL;
+        return h;
+    }
+
+    void clear_dns_log_snap_locked(int s, int32_t cid = -1)
+    {
+        if (s < 0 || s > 1) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (cid < 0 || (last_dns_log_[s][i].valid && last_dns_log_[s][i].cid == cid)) {
+                last_dns_log_[s][i] = DnsLogSnap{};
+            }
+        }
+    }
+
+    void clear_pdp_setup_tracks_for_slot_locked(int s)
+    {
+        if (s < 0 || s > 1) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            pdp_setup_tracks_[s][i] = ActivePdpSetupTrack{};
+        }
+        clear_dns_log_snap_locked(s, -1);
+    }
+
+    void clear_pdp_setup_inflight_locked(int s, int32_t serial)
+    {
+        if (s < 0 || s > 1 || serial <= 0) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (pdp_setup_tracks_[s][i].used && pdp_setup_tracks_[s][i].in_flight &&
+                pdp_setup_tracks_[s][i].inflight_serial == serial) {
+                pdp_setup_tracks_[s][i].in_flight = false;
+                pdp_setup_tracks_[s][i].inflight_serial = 0;
+                pdp_setup_tracks_[s][i].inflight_since_ms = 0;
+            }
+        }
+    }
+
+    void rebind_pdp_setup_serial_locked(int s, int32_t old_serial, int32_t new_serial)
+    {
+        if (s < 0 || s > 1 || old_serial <= 0 || new_serial <= 0) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (pdp_setup_tracks_[s][i].used && pdp_setup_tracks_[s][i].in_flight &&
+                pdp_setup_tracks_[s][i].inflight_serial == old_serial) {
+                pdp_setup_tracks_[s][i].inflight_serial = new_serial;
+            }
+        }
+        for (size_t i = 0; i < kMaxCoalescedPdpWaiters; ++i) {
+            if (coalesced_pdp_waiters_[i].used &&
+                coalesced_pdp_waiters_[i].target_serial == old_serial) {
+                coalesced_pdp_waiters_[i].target_serial = new_serial;
+            }
+        }
+    }
+
+    void invalidate_pdp_setup_recent_cid_locked(int s, int32_t cid)
+    {
+        if (s < 0 || s > 1 || cid <= 0) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (pdp_setup_tracks_[s][i].used && pdp_setup_tracks_[s][i].last_cid == cid) {
+                pdp_setup_tracks_[s][i].last_cid = -1;
+                pdp_setup_tracks_[s][i].last_up_ms = 0;
+                pdp_setup_tracks_[s][i].last_ifname[0] = '\0';
+            }
+        }
+        clear_dns_log_snap_locked(s, cid);
+    }
+
+    bool find_claimed_active_pdp_conflict_locked(int s, int32_t cid, const char *ifname,
+                                                 int32_t exp_cid, int32_t *out_cid,
+                                                 char *out_ifname, size_t out_ifcap) const
+    {
+        if (s < 0 || s > 1 || exp_cid == -2) return false;
+        uint32_t ccnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                            ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            const ActivePdpSetupTrack &tr = pdp_setup_tracks_[s][i];
+            if (!tr.used || tr.last_cid <= 0 || tr.last_cid == exp_cid) continue;
+            bool cid_match = (cid > 0 && tr.last_cid == cid);
+            bool if_match = (ifname && ifname[0] && tr.last_ifname[0] &&
+                             strcmp(tr.last_ifname, ifname) == 0);
+            if (!cid_match && !if_match) continue;
+            for (uint32_t ci = 0; ci < ccnt; ++ci) {
+                const auto &it = cache_pdp_list_[s].items[ci];
+                if (it.active == 2 && it.cid == tr.last_cid) {
+                    if (out_cid) *out_cid = it.cid;
+                    if (out_ifname && out_ifcap > 0) {
+                        copy_str(out_ifname, out_ifcap,
+                                 it.net_port_name[0] ? it.net_port_name : tr.last_ifname);
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void record_pdp_setup_inflight_locked(int s, const char *apn, int32_t profile_id,
+                                          int32_t serial, int64_t now_ms)
+    {
+        if (s < 0 || s > 1 || !apn || !apn[0] || serial <= 0) return;
+        size_t idx = DIJUN_RIL_MAX_PDP_ITEMS;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (pdp_setup_tracks_[s][i].used && strcasecmp(pdp_setup_tracks_[s][i].apn, apn) == 0) {
+                idx = i;
+                break;
+            }
+            if (!pdp_setup_tracks_[s][i].used && idx == DIJUN_RIL_MAX_PDP_ITEMS) {
+                idx = i;
+            }
+        }
+        if (idx == DIJUN_RIL_MAX_PDP_ITEMS) idx = 0u;
+        ActivePdpSetupTrack &tr = pdp_setup_tracks_[s][idx];
+        tr.used = true;
+        tr.in_flight = true;
+        tr.inflight_serial = serial;
+        tr.inflight_since_ms = now_ms;
+        tr.profile_id = profile_id;
+        copy_str(tr.apn, sizeof(tr.apn), apn);
+    }
+
+    void record_pdp_setup_success_locked(int s, int32_t serial, const char *apn,
+                                         int32_t profile_id, int32_t cid,
+                                         const char *ifname, int64_t now_ms)
+    {
+        if (s < 0 || s > 1 || cid <= 0) return;
+        size_t idx = DIJUN_RIL_MAX_PDP_ITEMS;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (pdp_setup_tracks_[s][i].used &&
+                ((serial > 0 && pdp_setup_tracks_[s][i].inflight_serial == serial) ||
+                 (apn && apn[0] && strcasecmp(pdp_setup_tracks_[s][i].apn, apn) == 0))) {
+                idx = i;
+                break;
+            }
+            if (!pdp_setup_tracks_[s][i].used && idx == DIJUN_RIL_MAX_PDP_ITEMS) {
+                idx = i;
+            }
+        }
+        if (idx == DIJUN_RIL_MAX_PDP_ITEMS) idx = 0u;
+        ActivePdpSetupTrack &tr = pdp_setup_tracks_[s][idx];
+        tr.used = true;
+        tr.in_flight = false;
+        tr.inflight_serial = 0;
+        tr.inflight_since_ms = 0;
+        tr.last_cid = cid;
+        tr.last_up_ms = now_ms;
+        if (apn && apn[0]) {
+            copy_str(tr.apn, sizeof(tr.apn), apn);
+        }
+        if (ifname && ifname[0]) {
+            copy_str(tr.last_ifname, sizeof(tr.last_ifname), ifname);
+        } else {
+            tr.last_ifname[0] = '\0';
+        }
+        tr.profile_id = profile_id;
+    }
+
+    bool push_coalesced_pdp_waiter_locked(int32_t target_serial, int client_fd, uint32_t seq_id,
+                                          uint16_t opcode, int32_t slot, int32_t ril_serial,
+                                          int32_t ril_request)
+    {
+        if (target_serial <= 0 || client_fd < 0) return false;
+        for (size_t i = 0; i < kMaxCoalescedPdpWaiters; ++i) {
+            if (!coalesced_pdp_waiters_[i].used) {
+                coalesced_pdp_waiters_[i] = {
+                    true, target_serial, client_fd, seq_id, opcode, slot, ril_serial, ril_request
+                };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void pop_coalesced_pdp_waiters_locked(int32_t target_serial, CoalescedPdpWaiter *out,
+                                          size_t max_out, size_t *out_cnt)
+    {
+        if (target_serial <= 0 || !out || !out_cnt) return;
+        for (size_t i = 0; i < kMaxCoalescedPdpWaiters; ++i) {
+            if (coalesced_pdp_waiters_[i].used &&
+                coalesced_pdp_waiters_[i].target_serial == target_serial) {
+                if (*out_cnt < max_out) {
+                    out[(*out_cnt)++] = coalesced_pdp_waiters_[i];
+                }
+                coalesced_pdp_waiters_[i] = CoalescedPdpWaiter{};
+            }
+        }
+    }
+
+    void pop_coalesced_pdp_waiters_for_slot_locked(int s, CoalescedPdpWaiter *out,
+                                                   size_t max_out, size_t *out_cnt)
+    {
+        if (s < 0 || s > 1 || !out || !out_cnt) return;
+        for (size_t i = 0; i < kMaxCoalescedPdpWaiters; ++i) {
+            if (coalesced_pdp_waiters_[i].used && coalesced_pdp_waiters_[i].slot == s) {
+                if (*out_cnt < max_out) {
+                    out[(*out_cnt)++] = coalesced_pdp_waiters_[i];
+                }
+                coalesced_pdp_waiters_[i] = CoalescedPdpWaiter{};
+            }
+        }
+    }
+
+    void cancel_deferred_netdev_down_locked(int s, const char *ifname)
+    {
+        if (s < 0 || s > 1 || !ifname || !ifname[0]) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (deferred_netdev_down_[s][i].used &&
+                strcmp(deferred_netdev_down_[s][i].ifname, ifname) == 0) {
+                deferred_netdev_down_[s][i] = DeferredNetdevDown{};
+            }
+        }
+    }
+
+    void arm_deferred_netdev_down_locked(int s, int32_t cid, const char *ifname, int64_t armed_ms)
+    {
+        if (s < 0 || s > 1 || !ifname || !ifname[0] || !is_cellular_netdev_name(ifname)) return;
+        if (armed_ms <= 0) armed_ms = 1;
+        size_t free_idx = DIJUN_RIL_MAX_PDP_ITEMS;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (deferred_netdev_down_[s][i].used &&
+                strcmp(deferred_netdev_down_[s][i].ifname, ifname) == 0) {
+                if (armed_ms < deferred_netdev_down_[s][i].armed_ms) {
+                    deferred_netdev_down_[s][i].armed_ms = armed_ms;
+                }
+                if (cid > 0) deferred_netdev_down_[s][i].cid = cid;
+                return;
+            }
+            if (!deferred_netdev_down_[s][i].used && free_idx == DIJUN_RIL_MAX_PDP_ITEMS) {
+                free_idx = i;
+            }
+        }
+        size_t idx = (free_idx < DIJUN_RIL_MAX_PDP_ITEMS) ? free_idx : 0u;
+        deferred_netdev_down_[s][idx].used = true;
+        deferred_netdev_down_[s][idx].cid = cid;
+        copy_str(deferred_netdev_down_[s][idx].ifname, IFNAMSIZ, ifname);
+        deferred_netdev_down_[s][idx].armed_ms = armed_ms;
+    }
+
+    bool is_deferred_netdev_down_expired_locked(int s, const char *ifname, int64_t now_ms,
+                                                int64_t *out_since_ms = nullptr) const
+    {
+        if (out_since_ms) *out_since_ms = 0;
+        if (s < 0 || s > 1 || !ifname || !ifname[0]) return false;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (deferred_netdev_down_[s][i].used &&
+                strcmp(deferred_netdev_down_[s][i].ifname, ifname) == 0 &&
+                deferred_netdev_down_[s][i].armed_ms > 0) {
+                if (out_since_ms) *out_since_ms = deferred_netdev_down_[s][i].armed_ms;
+                return now_ms >= deferred_netdev_down_[s][i].armed_ms &&
+                       (now_ms - deferred_netdev_down_[s][i].armed_ms) >= kMaxPdnEmptyGuardHoldMs;
+            }
+        }
+        return false;
+    }
+
+    void collect_and_clear_deferred_netdev_down_locked(int s, char out_ifaces[][IFNAMSIZ], size_t *out_cnt)
+    {
+        if (s < 0 || s > 1) return;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (deferred_netdev_down_[s][i].used && deferred_netdev_down_[s][i].ifname[0]) {
+                if (out_ifaces && out_cnt && *out_cnt < DIJUN_RIL_MAX_PDP_ITEMS) {
+                    bool dup = false;
+                    for (size_t k = 0; k < *out_cnt; ++k) {
+                        if (strcmp(out_ifaces[k], deferred_netdev_down_[s][i].ifname) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        copy_str(out_ifaces[(*out_cnt)++], IFNAMSIZ, deferred_netdev_down_[s][i].ifname);
+                    }
+                }
+            }
+            deferred_netdev_down_[s][i] = DeferredNetdevDown{};
+        }
+    }
+
+    void sweep_deferred_netdev_down_at(int64_t now_ms)
+    {
+        for (int s = 0; s < 2; ++s) {
+            char expired_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+            size_t expired_cnt = 0;
+            pthread_mutex_lock(&mu_);
+            uint32_t ccnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+            for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+                DeferredNetdevDown &dn = deferred_netdev_down_[s][i];
+                if (!dn.used || !dn.ifname[0]) continue;
+                bool active_now = false;
+                for (uint32_t ci = 0; ci < ccnt; ++ci) {
+                    if (cache_pdp_list_[s].items[ci].active != 0 &&
+                        strcmp(cache_pdp_list_[s].items[ci].net_port_name, dn.ifname) == 0) {
+                        active_now = true;
+                        break;
+                    }
+                }
+                if (!active_now && grace_mms_held_[s] && grace_mms_item_[s].net_port_name[0] &&
+                    strcmp(grace_mms_item_[s].net_port_name, dn.ifname) == 0) {
+                    active_now = true;
+                }
+                if (active_now) {
+                    dn = DeferredNetdevDown{};
+                    continue;
+                }
+                if (dn.armed_ms > 0 && now_ms >= dn.armed_ms &&
+                    (now_ms - dn.armed_ms) >= kMaxPdnEmptyGuardHoldMs) {
+                    if (expired_cnt < DIJUN_RIL_MAX_PDP_ITEMS) {
+                        copy_str(expired_ifaces[expired_cnt++], IFNAMSIZ, dn.ifname);
+                    }
+                    dn = DeferredNetdevDown{};
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+            if (expired_cnt > 0) {
+                RIL_LOGI("[MMS-PDN] deferred ensure_netdev_down expired >=12s slot=%d cnt=%zu first_if=%s",
+                         s, expired_cnt, expired_ifaces[0]);
+                teardown_slot_wwan_ifaces(s, expired_ifaces, expired_cnt);
+                write_ril_status_snapshot(false);
+            }
+        }
+    }
+
+    struct SmsDomainSnapshot {
+        bool valid_slot = false;
+        bool cs_valid = false;
+        int32_t cs_reg_status = 0;
+        int32_t cs_tech = 0;
+        bool ps_valid = false;
+        int32_t ps_reg_status = 0;
+        int32_t ps_tech = 0;
+        bool ims_reg = false;
+        int32_t ims_sms_cfg = -1;
+        int32_t xm_ext = 0;
+        uint8_t probe_state = 0;
+        int64_t probe_ms = 0;
+        int8_t xm_sms_sent = -1;
+        int8_t imscfg_sms_sent = -1;
+        bool has_xm_ims = false;
+        bool ims_enabled = false;
+        bool nas_sms_forced = false;
+
+        bool ps_nr_camped = false;
+        bool cs_camped_any = false;
+        bool cs_uncamped = false;
+        bool cs_camped_nr_only = false;
+        bool cs_camped_legacy = false;
+        bool is_5g_sa_without_cs = false;
+        bool no_legacy_cs = false;
+        bool ext_has_sms_over_ip = false;
+        bool ext_has_wfc = false;
+        bool xm_sms_ready = false;
+        bool allow_probe = false;
+        bool should_enable_ims_sms = false;
+        bool sms_cap_denied = false;
+    };
+
+    SmsDomainSnapshot capture_sms_domain_snapshot_locked(int s, int64_t now_ms = -1) const
+    {
+        SmsDomainSnapshot snap{};
+        if (s < 0 || s > 1) return snap;
+        snap.valid_slot = true;
+        snap.cs_valid = cache_cs_valid_[s];
+        snap.cs_reg_status = snap.cs_valid ? cache_cs_reg_[s].reg_status : 0;
+        snap.cs_tech = snap.cs_valid ? cache_cs_reg_[s].radio_technology : 0;
+        snap.ps_valid = cache_ps_valid_[s];
+        snap.ps_reg_status = snap.ps_valid ? cache_ps_reg_[s].reg_status : 0;
+        snap.ps_tech = snap.ps_valid ? cache_ps_reg_[s].radio_technology : 0;
+        snap.ims_reg = cache_ims_reg_[s];
+        snap.ims_sms_cfg = cache_ims_sms_cfg_[s];
+        snap.xm_ext = cache_xm_ext_info_[s];
+        snap.probe_state = xm_sms_probe_state_[s];
+        snap.probe_ms = xm_sms_probe_ms_[s];
+        snap.xm_sms_sent = xm_ims_sms_over_ip_sent_[s];
+        snap.imscfg_sms_sent = xm_imscfg_sms_sent_[s];
+        snap.has_xm_ims = (slots_[s].xm_ims != nullptr);
+        snap.ims_enabled = bridge_ims_is_enabled();
+        snap.nas_sms_forced = (bridge_nas_sms_mode() == NasSmsMode::kForce);
+
+        snap.ps_nr_camped = snap.ps_valid &&
+            (snap.ps_reg_status == 1 || snap.ps_reg_status == 5) &&
+            (snap.ps_tech == kTechNr);
+        snap.cs_camped_any = snap.cs_valid &&
+            (snap.cs_reg_status == 1 || snap.cs_reg_status == 5);
+        snap.cs_uncamped = snap.cs_valid && !snap.cs_camped_any;
+        snap.cs_camped_nr_only = snap.cs_camped_any && (snap.cs_tech == kTechNr);
+        snap.cs_camped_legacy = snap.cs_camped_any && (snap.cs_tech != kTechNr);
+        /* MTK T800 on 5G SA VoNR reports voice reg as cs=1/12 (or 5/12, radio_technology==kTechNr).
+         * Pure NR has no 2G/3G CS SMS domain, so NR-only CS reg MUST be treated as no legacy CS;
+         * 4G LTE/LTE-CA CSFB (kTechLte=9 / kTechLteCa=10) and 5G NSA with LTE CS anchor stay false. */
+        snap.is_5g_sa_without_cs = snap.ps_nr_camped && (snap.cs_uncamped || snap.cs_camped_nr_only);
+        snap.no_legacy_cs = snap.cs_uncamped || snap.is_5g_sa_without_cs;
+        snap.ext_has_sms_over_ip = ((snap.xm_ext & kXmExtBitSmsOverIp) != 0);
+        snap.ext_has_wfc = ((snap.xm_ext & kXmExtBitWfcIwlan) != 0);
+        snap.xm_sms_ready = (snap.xm_sms_sent == 1 && snap.imscfg_sms_sent == 1);
+
+        if (snap.is_5g_sa_without_cs) {
+            if (snap.probe_state == 0) {
+                /* Pre-reg activate() pushed sms_over_ip=0 / imscfg_sms=0, so initial ext=0x1
+                 * on 5G SA is our own pre-reg config echo rather than carrier SMS denial. */
+                snap.allow_probe = true;
+            } else if (snap.probe_state == 1) {
+                const int64_t eff_now = (now_ms >= 0) ? now_ms : monotonic_ms();
+                snap.allow_probe = (snap.probe_ms <= 0 || eff_now < snap.probe_ms ||
+                                    (eff_now - snap.probe_ms) < kXmSmsProbeGraceMs);
+            }
+        }
+        if (snap.ims_enabled && !snap.nas_sms_forced && snap.ims_reg && snap.ims_sms_cfg != 0) {
+            if (snap.ims_sms_cfg < 0 && snap.xm_ext != 0 && !snap.ext_has_sms_over_ip) {
+                snap.should_enable_ims_sms = snap.allow_probe;
+            } else {
+                snap.should_enable_ims_sms = true;
+            }
+        }
+        if (snap.nas_sms_forced) {
+            snap.sms_cap_denied = true;
+        } else if (snap.ims_sms_cfg < 0 && snap.xm_ext != 0 && !snap.ext_has_sms_over_ip) {
+            snap.sms_cap_denied = !(snap.ims_reg && snap.allow_probe &&
+                                    (!snap.has_xm_ims || snap.xm_sms_ready));
+        }
+        return snap;
+    }
+
+    static void select_sms_route_from_family_snapshot(const SmsDomainSnapshot &snap,
+                                                      SmsOrigFamily orig_fam,
+                                                      bool can_xm_ims,
+                                                      bool has_messaging,
+                                                      uint8_t *out_route,
+                                                      bool *out_use_cdma_ims,
+                                                      bool *out_pre_retried,
+                                                      bool *out_route_blocked)
+    {
+        const bool allow_xm_ims_route = can_xm_ims && snap.should_enable_ims_sms && snap.xm_sms_ready;
+        const bool allow_aosp_ims_route = !can_xm_ims && snap.should_enable_ims_sms;
+        const bool is_cdma = sms_family_is_cdma(orig_fam);
+        uint8_t route = is_cdma ? 3u : 1u; /* 1=sendSms(14)/ExpectMore(15) [CS/NAS], 2=sendImsSms(13), 3=sendCdmaSms(11), 4=IXmExtImsRadio::sendImsSmsEx(5) [IMS] */
+        bool pre_retried = false;
+        bool route_blocked = false;
+        if (sms_family_is_ims(orig_fam)) {
+            if (snap.nas_sms_forced && has_messaging) {
+                route = sms_family_cs_fallback_route(orig_fam); /* Forced 5G NAS SMS diagnostic mode */
+                pre_retried = true;
+            } else if (allow_xm_ims_route) {
+                route = 4;
+            } else if (has_messaging) {
+                route = sms_family_cs_fallback_route(orig_fam);
+                pre_retried = true;
+            } else if (allow_aosp_ims_route) {
+                route = 2;
+            } else {
+                route_blocked = true;
+            }
+        } else if (orig_fam == SmsOrigFamily::kCdma) {
+            if (snap.no_legacy_cs && (allow_xm_ims_route || allow_aosp_ims_route)) {
+                route = allow_xm_ims_route ? 4 : 2;
+            } else {
+                route = 3;
+            }
+        } else {
+            if (snap.no_legacy_cs && (allow_xm_ims_route || allow_aosp_ims_route)) {
+                route = allow_xm_ims_route ? 4 : 2; /* 5G SA (cs=0/0 or cs=1/12) IMS SMS-over-IP */
+            } else {
+                route = 1;
+            }
+        }
+        if (!route_blocked && route != 4 && !has_messaging) {
+            route_blocked = true;
+        }
+        *out_route = route;
+        *out_use_cdma_ims = is_cdma;
+        *out_pre_retried = pre_retried;
+        *out_route_blocked = route_blocked;
+    }
+
+    static void select_sms_route_from_snapshot(const SmsDomainSnapshot &snap, uint32_t opcode,
+                                               int32_t sr_tech, bool can_xm_ims,
+                                               bool has_messaging, uint8_t *out_route,
+                                               bool *out_use_cdma_ims, bool *out_pre_retried,
+                                               bool *out_route_blocked)
+    {
+        const SmsOrigFamily orig_fam = classify_sms_orig_family(opcode, sr_tech);
+        select_sms_route_from_family_snapshot(snap, orig_fam, can_xm_ims, has_messaging,
+                                              out_route, out_use_cdma_ims,
+                                              out_pre_retried, out_route_blocked);
+    }
+
+    bool is_5g_sa_without_cs_locked(int s) const
+    {
+        return capture_sms_domain_snapshot_locked(s).is_5g_sa_without_cs;
+    }
+
+    bool xm_sms_over_ip_confirmed_sent_locked(int s) const
+    {
+        return capture_sms_domain_snapshot_locked(s).xm_sms_ready;
+    }
+
+    bool allow_5g_sa_sms_over_ip_probe_locked(int s, int64_t now_ms) const
+    {
+        return capture_sms_domain_snapshot_locked(s, now_ms).allow_probe;
+    }
+
+    bool ims_reg_sms_cap_denied_locked(int s, int64_t now_ms = -1) const
+    {
+        return capture_sms_domain_snapshot_locked(s, now_ms).sms_cap_denied;
+    }
+
+    void settle_ims_bearer_on_reg_confirmed(int slot, const char *src)
+    {
+        int s = clamp_slot(slot);
+        bool did_settle = false;
+        int32_t settled_aid = -1;
+        int32_t settled_ser = 0;
+        pthread_mutex_lock(&mu_);
+        if (pending_ims_bearer_[s].pending && pending_ims_bearer_[s].action == 1) {
+            settled_aid = pending_ims_bearer_[s].aid;
+            pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+            cache_ims_pdn_up_[s] = true;
+            did_settle = true;
+        }
+        if (internal_ims_pdn_serial_[s] != 0) {
+            settled_ser = internal_ims_pdn_serial_[s];
+            retire_ims_pdn_serial_locked(s, settled_ser);
+            internal_ims_pdn_serial_[s] = 0;
+            internal_ims_pdn_since_ms_[s] = 0;
+            cache_ims_pdn_up_[s] = true;
+            did_settle = true;
+        }
+        pthread_mutex_unlock(&mu_);
+        if (did_settle) {
+            RIL_LOGI("[XM-IMS] slot=%d %s confirmed IMS reg -> settled pending_bearer(aid=%d) retired_pdn_ser=%d",
+                     s, src ? src : "imsReg", settled_aid, settled_ser);
+            write_ril_status_snapshot(true);
+        }
+    }
+
+    /* Strict whitelist for single controlled SMS fallback (ZERO double-send / duplicate billing):
+     * ONLY errors that unambiguously prove the SMS was NOT submitted to the SMSC may fall back.
+     * Any msg_ref > 0 or ambiguous transport/modem/memory/SM-RP failure MUST NOT retry! */
+    static bool is_sms_unsubmitted_fallback_eligible(int32_t radio_err, int32_t msg_ref,
+                                                     int32_t err_code, bool ims_reg_now)
+    {
+        if (radio_err == 0) return false;
+        if (msg_ref > 0) return false; /* TP-MR assigned -> possibly already submitted to SMSC */
+        switch (radio_err) {
+        case 1:  /* RADIO_NOT_AVAILABLE */
+        case 6:  /* REQUEST_NOT_SUPPORTED */
+        case 17: /* NO_SUCH_ELEMENT */
+        case 41: /* INVALID_STATE (IMS domain not ready) */
+        case 53: /* NETWORK_REJECT (IMS domain reject) */
+        case 54: /* OPERATION_NOT_ALLOWED (IMS SMS disallowed) */
+        case 60: /* NETWORK_NOT_READY */
+        case 61: /* NOT_PROVISIONED */
+        case 62: /* NO_SUBSCRIPTION */
+            return (err_code <= 0);
+        case 39: /* SYSTEM_ERR (local IMS stack error only when no SMSC err_code) */
+            return (err_code <= 0);
+        case 40: /* MODEM_ERR: ONLY 3GPP TS 27.005 CMS ERROR 331 ("No network service")
+                  * with msg_ref == 0 (verified libmtkmipc-ril.so:0x2bcdb8 local pre-air reject,
+                  * zero TP-MR allocated, never transmitted over air). Generic MODEM_ERR
+                  * (err_code <= 0 or != 331) stays strictly anti-dup blocked. */
+            return (err_code == 331);
+        case 2:  /* GENERIC_FAILURE: ONLY if IMS is locally unregistered and no SMSC err_code */
+            return (!ims_reg_now && err_code <= 0);
+        default:
+            /* Reject generic MODEM_ERR(40/65), NO_MEMORY(37), CANCELLED, INVALID_ARGUMENTS,
+             * FDN_CHECK_FAILURE, SMS_SEND_FAIL_RETRY with SMSC code, etc. */
+            return false;
+        }
+    }
+
     void stop_clatd_for_slot(int s)
     {
         int sc = clamp_slot(s);
@@ -5048,8 +7065,10 @@ public:
         hook_ctx = clat_spawn_ctx_;
         pthread_mutex_unlock(&mu_);
 
-        if (hook && old_if[0] != '\0') {
-            (void)hook(hook_ctx, sc, old_if, "", false);
+        if (hook) {
+            if (old_if[0] != '\0') {
+                (void)hook(hook_ctx, sc, old_if, "", false);
+            }
         } else if (pid_to_stop > 1) {
             (void)kill(pid_to_stop, SIGTERM);
             (void)waitpid(pid_to_stop, nullptr, WNOHANG);
@@ -5440,6 +7459,33 @@ public:
         pthread_mutex_unlock(&mu_);
     }
 
+    void TestSetSlotCsReg(int32_t slot, bool valid, int32_t reg_status, int32_t rat)
+    {
+        int s = clamp_slot(slot);
+        pthread_mutex_lock(&mu_);
+        cache_cs_valid_[s] = valid;
+        cache_cs_reg_[s].reg_status = reg_status;
+        cache_cs_reg_[s].radio_technology = rat;
+        pthread_mutex_unlock(&mu_);
+    }
+
+    void TestSetWifiActiveProbeHook(bool (*fn)(void *ctx), void *ctx)
+    {
+        pthread_mutex_lock(&mu_);
+        wifi_active_probe_hook_ = fn;
+        wifi_active_probe_ctx_ = ctx;
+        pthread_mutex_unlock(&mu_);
+    }
+
+    uint32_t TestGetVowifiFilteredCount(int32_t slot)
+    {
+        int s = clamp_slot(slot);
+        pthread_mutex_lock(&mu_);
+        uint32_t c = ims_vowifi_filtered_[s];
+        pthread_mutex_unlock(&mu_);
+        return c;
+    }
+
     void TestSetSlotOperatorAndImsi(int32_t slot, const char *numeric, const char *imsi)
     {
         int s = clamp_slot(slot);
@@ -5640,23 +7686,48 @@ public:
         if (req_hdr.payload_len < sizeof(struct dijun_ril_req_base)) {
             return -EINVAL;
         }
+        const uint64_t client_conn_gen =
+            (hub_ && client_fd >= 0) ? hub_->GetClientGen(client_fd) : 0ULL;
         struct dijun_ril_req_base rbase {};
         memcpy(&rbase, payload, sizeof(rbase));
         if (!is_valid_slot(rbase.slot_id)) {
             struct dijun_ril_resp_base eb {rbase.slot_id, rbase.ril_serial, rbase.ril_request, kHrilErrInvalidParameter};
-            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb), client_conn_gen);
         }
         int s = clamp_slot(rbase.slot_id);
         SlotHandle &sh = slots_[s];
-        if (!sh.modem || !api_.isAlive(sh.modem)) {
+        struct ScopedBinderRef {
+            AidlRadioV3Client *self;
+            AIBinder *b;
+            ~ScopedBinderRef() { if (b) self->release_retained_binder(b); }
+        };
+        pthread_mutex_lock(&mu_);
+        AIBinder *modem_b = retain_slot_modem_locked(s);
+        pthread_mutex_unlock(&mu_);
+        ScopedBinderRef modem_guard{this, modem_b};
+        if (!modem_b || !api_.isAlive(modem_b)) {
             if (out_should_fallback && !is_aidl_pinned_ims_op(req_hdr.opcode) &&
                 !is_non_degrading_query_op(req_hdr.opcode) &&
-                !is_pdp_ctrl_op(req_hdr.opcode)) {
+                !is_pdp_ctrl_op(req_hdr.opcode) &&
+                !is_at_sms_fallback_forbidden(req_hdr.opcode, payload, req_hdr.payload_len)) {
                 *out_should_fallback = true;
                 return -ENOTCONN;
             }
+            if (is_sms_tx_op(req_hdr.opcode)) {
+                struct dijun_ril_sms_resp_msg sm {};
+                sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
+                sm.err_code = kHrilErrRadioNotAvailable;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
+            }
+            if (req_hdr.opcode == DIJUN_RIL_OP_GET_NR_OPTION_MODE ||
+                req_hdr.opcode == DIJUN_RIL_OP_IMS_GET_SMS_CONFIG) {
+                struct dijun_ril_scalar_msg sm {};
+                sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
+                sm.value0 = (req_hdr.opcode == DIJUN_RIL_OP_IMS_GET_SMS_CONFIG) ? -1 : 0;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
+            }
             struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
-            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb), client_conn_gen);
         }
         if (req_hdr.opcode == DIJUN_RIL_OP_HELLO) {
             TriggerInitialRegSync(s);
@@ -5676,12 +7747,14 @@ public:
         }
 
         binder_status_t st = -1;
+        bool sms_binder_tx_attempted = false;
+        bool sms_sync_unsubmitted_confirmed = true;
         switch (req_hdr.opcode) {
         case DIJUN_RIL_OP_GET_BASEBAND_VERSION:
-            st = transact_serial_only(sh.modem, 2u, serial);
+            st = transact_serial_only(modem_b, 2u, serial);
             break;
         case DIJUN_RIL_OP_SHUTDOWN:
-            st = transact_serial_only(sh.modem, 12u, serial);
+            st = transact_serial_only(modem_b, 12u, serial);
             break;
         case DIJUN_RIL_OP_SET_RADIO_STATE: {
             bool on = rbase.arg0 ? true : false;
@@ -5705,12 +7778,12 @@ public:
                 return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
             }
             AParcel *in = nullptr;
-            if (api_.prepareTx(sh.modem, &in) == 0 && in) {
+            if (api_.prepareTx(modem_b, &in) == 0 && in) {
                 (void)api_.writeInt32(in, serial);
                 (void)api_.writeBool(in, on);
                 (void)api_.writeBool(in, false);
                 (void)api_.writeBool(in, false);
-                st = transact_oneway(sh.modem, 16u, &in);
+                st = transact_oneway(modem_b, 16u, &in);
                 if (in) api_.parcelDelete(in);
             }
             if (st == 0) {
@@ -5720,7 +7793,7 @@ public:
         }
         case DIJUN_RIL_OP_GET_IMEI:
         case DIJUN_RIL_OP_GET_IMEISV:
-            st = transact_serial_only(sh.modem, 18u, serial);
+            st = transact_serial_only(modem_b, 18u, serial);
             break;
         case DIJUN_RIL_OP_SET_DEVICE_STATE: {
             int32_t dev_type = rbase.arg0;
@@ -5814,11 +7887,11 @@ public:
                 (void)send_indication_filter(s, target_flt);
             }
             AParcel *in = nullptr;
-            if (api_.prepareTx(sh.modem, &in) == 0 && in) {
+            if (api_.prepareTx(modem_b, &in) == 0 && in) {
                 (void)api_.writeInt32(in, serial);
                 (void)api_.writeInt32(in, (dev_type >= 0 && dev_type <= 2) ? dev_type : 0);
                 (void)api_.writeBool(in, dev_on != 0);
-                st = transact_oneway(sh.modem, 14u, &in);
+                st = transact_oneway(modem_b, 14u, &in);
                 if (in) api_.parcelDelete(in);
             }
             break;
@@ -6373,21 +8446,27 @@ public:
             if (!begin_nr_opt_pair_txn(serial, false, 0, false, false,
                                        &n1_serial, &txn_id, &txn_gen)) {
                 drop_pending(serial);
-                struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrGenericFailure};
-                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+                struct dijun_ril_scalar_msg m {};
+                m.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrGenericFailure};
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
             }
             binder_status_t st_dc = transact_serial_only(sh.network, 15u, serial);
             if (st_dc != 0) {
-                (void)abort_nr_opt_pair_txn(txn_id, txn_gen, nullptr, nullptr, nullptr);
-                st = st_dc;
-                break;
+                bool owned = abort_nr_opt_pair_txn(txn_id, txn_gen, nullptr, nullptr, nullptr);
+                if (owned) {
+                    struct dijun_ril_scalar_msg m {};
+                    m.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
+                    return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+                }
+                return 0;
             }
             binder_status_t st_n1 = transact_serial_only(sh.network, 43u, n1_serial);
             if (st_n1 != 0) {
                 bool owned = abort_nr_opt_pair_txn(txn_id, txn_gen, nullptr, nullptr, nullptr);
                 if (owned) {
-                    struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
-                    return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+                    struct dijun_ril_scalar_msg m {};
+                    m.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
+                    return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
                 }
                 return 0;
             }
@@ -6405,9 +8484,15 @@ public:
         }
         case DIJUN_RIL_OP_SET_NOTIFICATION_FILTER: {
             if (!sh.network) break;
-            int32_t flt = (rbase.arg0 < 0) ? kAidlIndFilterActive : (rbase.arg0 & 0x3f);
+            int32_t req_flt = (rbase.arg0 < 0) ? kAidlIndFilterActive : (rbase.arg0 & 0x3f);
+            int32_t flt = req_flt;
             pthread_mutex_lock(&mu_);
-            last_ind_filter_[s] = flt;
+            bool must_keep_phy = (!screen_off_ && !upper_set_power_save_[s] &&
+                                  !fallback_power_save_applied_[s]) ||
+                                 has_any_active_call_slot_locked(s);
+            if (must_keep_phy) {
+                flt |= kAidlIndFilterPhyChnl;
+            }
             pthread_mutex_unlock(&mu_);
             /* IRadioNetwork::setIndicationFilter(serial, indicationFilter) tx=22u FLAG_ONEWAY
              * Verified OS4 android.hardware.radio.network-V3-ndk.so:0x2b8a8..0x2b9dc */
@@ -6417,6 +8502,28 @@ public:
                 (void)api_.writeInt32(in, flt);
                 st = transact_oneway(sh.network, 22u, &in);
                 if (in) api_.parcelDelete(in);
+            }
+            bool need_reassert_phy = false;
+            int32_t reassert_mask = kAidlIndFilterActive;
+            if (st == 0) {
+                pthread_mutex_lock(&mu_);
+                int32_t prev_flt = last_ind_filter_[s];
+                last_ind_filter_[s] = flt;
+                last_ind_filter_valid_[s] = true;
+                if ((flt & kAidlIndFilterPhyChnl) == 0 &&
+                    ((!screen_off_ && !upper_set_power_save_[s] && !fallback_power_save_applied_[s]) ||
+                     has_any_active_call_slot_locked(s))) {
+                    need_reassert_phy = true;
+                    reassert_mask = (kAidlIndFilterActive | prev_flt | flt) & 0x3f;
+                }
+                pthread_mutex_unlock(&mu_);
+            }
+            if (need_reassert_phy) {
+                (void)send_indication_filter(s, reassert_mask);
+            }
+            if (flt != req_flt || st != 0 || need_reassert_phy) {
+                RIL_LOGI("[PHY-CHNL] slot=%d SetNotificationFilter req=0x%x eff=0x%x st=%d reassert=%d mask=0x%x",
+                         s, req_flt, flt, st, need_reassert_phy ? 1 : 0, reassert_mask);
             }
             break;
         }
@@ -6484,6 +8591,15 @@ public:
             update_pending_payload(serial, &pr, sizeof(pr));
             bool is_ims_apn = (eff_profile_id == 2) || (pr.apn[0] && strcasecmp(pr.apn, "ims") == 0);
             bool is_mms_apn = is_mms_apn_name(pr.apn) || eff_profile_id == 1001;
+            const PdnProtoOverride diag_proto = bridge_pdn_proto_override();
+            if (!is_ims_apn && !is_mms_apn) {
+                if (diag_proto == PdnProtoOverride::kIpv4Only) {
+                    copy_str(pr.protocol, sizeof(pr.protocol), "IP");
+                } else if (diag_proto == PdnProtoOverride::kIpv6Only) {
+                    copy_str(pr.protocol, sizeof(pr.protocol), "IPV6");
+                }
+                /* Default PdnProtoOverride::kDualStack leaves pr.protocol (IPV4V6) untouched! */
+            }
             if (is_mms_apn) {
                 bool reuse_grace = false;
                 struct dijun_ril_pdp_item_wire restored {};
@@ -6509,11 +8625,107 @@ public:
                     m.count = 1;
                     m.items[0] = restored;
                     struct dijun_ril_pdp_list_msg ev = upsert_cached_pdp(s, restored);
+                    pthread_mutex_lock(&mu_);
+                    record_pdp_setup_success_locked(s, 0, pr.apn, eff_profile_id, restored.cid,
+                                                    restored.net_port_name, now_act_ms);
+                    pthread_mutex_unlock(&mu_);
                     RIL_LOGI("[MMS-PDN] grace-hit reuse slot=%d cid=%d apn=%s if=%s has_dns=%d",
                              s, restored.cid, pr.apn, restored.net_port_name,
                              restored.dns[0] ? 1 : 0);
                     hub_->BroadcastEvent(DIJUN_RIL_EVT_DATA_CALL_CHANGED, &ev, sizeof(ev));
                     return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+                }
+            }
+            if (!is_ims_apn && pr.apn[0]) {
+                bool reject_active_collision = false;
+                bool dedup_inflight = false;
+                int32_t inflight_ser = 0;
+                int64_t active_age_ms = 0;
+                int32_t active_cid = -1;
+                char active_if[IFNAMSIZ]{};
+                const int64_t now_dup_ms = monotonic_ms();
+                const int64_t pdp_to_ms = pdp_rpc_timeout_ms();
+                pthread_mutex_lock(&mu_);
+                const int32_t exp_cid = (now_dup_ms < explicit_deactivate_until_ms_[s])
+                                            ? explicit_deactivate_cid_[s] : -1;
+                for (size_t ti = 0; ti < DIJUN_RIL_MAX_PDP_ITEMS; ++ti) {
+                    const ActivePdpSetupTrack &tr = pdp_setup_tracks_[s][ti];
+                    if (!tr.used || strcasecmp(tr.apn, pr.apn) != 0) continue;
+                    /* Case 1 (R3.2-B): Active==2 bearer on the same (slot, apn) is ALREADY owned
+                     * by another OHOS NetId (e.g. DEFAULT NetId=101 on wwan2 when push_manager_service
+                     * triggers INTERNAL_DEFAULT NetId=102 for the same cmnet APN, at ANY age!).
+                     * Returning the same cid/wwan* causes PhysicalNetwork(102)::RemoveInterface("wwan2")
+                     * to call ClearRoutes(1000+ifIndex), wiping NetId=101 routes and looping ENETUNREACH.
+                     * Reject cleanly with 3GPP #55 (MULTIPLE_PDN_CONNECTIONS_NOT_ALLOWED) + 30s backoff! */
+                    if (tr.last_cid > 0 && tr.last_cid != exp_cid && exp_cid != -2) {
+                        uint32_t ccnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                            ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+                        for (uint32_t ci = 0; ci < ccnt; ++ci) {
+                            const auto &it = cache_pdp_list_[s].items[ci];
+                            if (it.cid == tr.last_cid && it.active == 2) {
+                                bool proto_ok = true;
+                                if (!is_mms_apn && diag_proto == PdnProtoOverride::kIpv4Only &&
+                                    has_ipv6_token(it.address)) {
+                                    proto_ok = false;
+                                } else if (!is_mms_apn && diag_proto == PdnProtoOverride::kIpv6Only &&
+                                           has_ipv4_token(it.address)) {
+                                    proto_ok = false;
+                                }
+                                if (proto_ok) {
+                                    active_cid = it.cid;
+                                    copy_str(active_if, sizeof(active_if),
+                                             it.net_port_name[0] ? it.net_port_name : tr.last_ifname);
+                                    reject_active_collision = true;
+                                    active_age_ms = (tr.last_up_ms > 0 && now_dup_ms >= tr.last_up_ms)
+                                                        ? (now_dup_ms - tr.last_up_ms) : 0;
+                                    setup_pdp_dedup_cnt_[s]++;
+                                    setup_pdp_collision_reject_cnt_[s]++;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    /* Case 2: identical slot+apn setupDataCall already in-flight -> coalesce waiter
+                     * (on primary success, waiter will receive reason=55 so only ONE NetId binds wwan*). */
+                    bool existing_inflight_active = false;
+                    if (!reject_active_collision && tr.in_flight && tr.inflight_serial > 0 &&
+                        tr.inflight_since_ms > 0 && now_dup_ms >= tr.inflight_since_ms &&
+                        (now_dup_ms - tr.inflight_since_ms) < pdp_to_ms) {
+                        existing_inflight_active = true;
+                        if (push_coalesced_pdp_waiter_locked(tr.inflight_serial, client_fd,
+                                                             req_hdr.seq_id, req_hdr.opcode,
+                                                             s, rbase.ril_serial, rbase.ril_request)) {
+                            dedup_inflight = true;
+                            inflight_ser = tr.inflight_serial;
+                            setup_pdp_dedup_cnt_[s]++;
+                        }
+                    }
+                    if (!reject_active_collision && !dedup_inflight && existing_inflight_active) {
+                        /* Waiter pool saturated: do not clobber existing inflight_serial tracking. */
+                        inflight_ser = -1;
+                    }
+                    break;
+                }
+                if (!reject_active_collision && !dedup_inflight && inflight_ser != -1) {
+                    record_pdp_setup_inflight_locked(s, pr.apn, eff_profile_id, serial, now_dup_ms);
+                }
+                pthread_mutex_unlock(&mu_);
+                if (reject_active_collision) {
+                    drop_pending(serial);
+                    struct dijun_ril_pdp_list_msg rej =
+                        make_dup_pdn_reject_msg(s, rbase.ril_serial, rbase.ril_request);
+                    RIL_LOGI("[MMS-PDN] setupDataCall collision-reject(active-apn) slot=%d apn=%s active_cid=%d active_if=%s age_ms=%lld -> reason=%d retry=%d",
+                             s, pr.apn, active_cid,
+                             active_if[0] ? active_if : "none",
+                             static_cast<long long>(active_age_ms),
+                             rej.items[0].reason, rej.items[0].retry_time);
+                    return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &rej, sizeof(rej));
+                }
+                if (dedup_inflight) {
+                    drop_pending(serial);
+                    RIL_LOGI("[MMS-PDN] setupDataCall dedup(in-flight) slot=%d apn=%s target_ser=%d",
+                             s, pr.apn, inflight_ser);
+                    return 0;
                 }
             }
             bool is_preferred = !is_ims_apn && !is_mms_apn && ((apn_bitmap & 1) != 0 || eff_profile_id == 0);
@@ -6550,12 +8762,23 @@ public:
                 st = transact_oneway(sh.data, 13u, &in);
                 if (in) api_.parcelDelete(in);
             }
-            if (st != 0 && is_mms_apn) {
+            if (st != 0) {
+                CoalescedPdpWaiter fail_waiters[kMaxCoalescedPdpWaiters]{};
+                size_t n_fail_waiters = 0;
                 pthread_mutex_lock(&mu_);
-                if (mms_pending_setup_count_[s] > 0) {
+                if (is_mms_apn && mms_pending_setup_count_[s] > 0) {
                     mms_pending_setup_count_[s]--;
                 }
+                clear_pdp_setup_inflight_locked(s, serial);
+                pop_coalesced_pdp_waiters_locked(serial, fail_waiters, kMaxCoalescedPdpWaiters, &n_fail_waiters);
                 pthread_mutex_unlock(&mu_);
+                for (size_t wk = 0; wk < n_fail_waiters; ++wk) {
+                    const CoalescedPdpWaiter &w = fail_waiters[wk];
+                    if (w.client_fd < 0) continue;
+                    struct dijun_ril_pdp_list_msg em {};
+                    em.base = {w.slot, w.ril_serial, w.ril_request, kHrilErrRadioNotAvailable};
+                    (void)hub_->SendResp(w.client_fd, w.seq_id, w.opcode, 0, &em, sizeof(em));
+                }
             }
             break;
         }
@@ -6595,97 +8818,163 @@ public:
 
             if (req_hdr.opcode == DIJUN_RIL_OP_SEND_IMS_SMS && !bridge_ims_is_enabled()) {
                 drop_pending(serial);
-                struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
-                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+                struct dijun_ril_sms_resp_msg sm {};
+                sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
+                sm.err_code = kHrilErrRadioNotAvailable;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
             }
-            bool can_xm_ims = (sh.xm_ims != nullptr && sh.xm_ims_resp != nullptr);
-            if (!sh.messaging && !(req_hdr.opcode == DIJUN_RIL_OP_SEND_IMS_SMS && can_xm_ims)) break;
-
-            bool cs_uncamped = false;
-            bool ims_ready = false;
-            int32_t ims_sms_cfg = 1;
+            AIBinder *msg_b_init = nullptr;
+            AIBinder *xm_b_init = nullptr;
+            bool can_xm_ims = false;
+            bool need_init_sync = false;
             pthread_mutex_lock(&mu_);
-            cs_uncamped = cache_cs_valid_[s] && cache_cs_reg_[s].reg_status != 1 && cache_cs_reg_[s].reg_status != 5;
-            ims_ready = cache_ims_reg_[s];
-            ims_sms_cfg = cache_ims_sms_cfg_[s];
+            msg_b_init = retain_binder_locked(sh.messaging);
+            xm_b_init = retain_binder_locked(sh.xm_ims);
+            can_xm_ims = (xm_b_init != nullptr && sh.xm_ims_resp != nullptr);
+            if (can_xm_ims &&
+                (xm_ims_sms_over_ip_sent_[s] < 0 || xm_imscfg_sms_sent_[s] < 0) &&
+                should_enable_xm_sms_over_ip_locked(s)) {
+                need_init_sync = true;
+            }
             pthread_mutex_unlock(&mu_);
-
-            uint8_t route = 1; /* 1=sendSms(14)/ExpectMore(15), 2=sendImsSms(13), 3=sendCdmaSms(11), 4=IXmExtImsRadio::sendImsSmsEx(5) */
-            bool use_cdma_ims = false;
-            if (req_hdr.opcode == DIJUN_RIL_OP_SEND_IMS_SMS) {
-                use_cdma_ims = (sr.tech == 2);
-                route = can_xm_ims ? 4 : 2;
-            } else if (req_hdr.opcode == DIJUN_RIL_OP_SEND_CDMA_SMS) {
-                if (cs_uncamped && ims_ready && ims_sms_cfg != 0 && bridge_ims_is_enabled()) {
-                    route = can_xm_ims ? 4 : 2;
-                    use_cdma_ims = true;
-                } else {
-                    route = 3;
-                }
-            } else if (req_hdr.opcode == DIJUN_RIL_OP_SEND_GSM_SMS) {
-                if (cs_uncamped && ims_ready && ims_sms_cfg != 0 && bridge_ims_is_enabled()) {
-                    route = can_xm_ims ? 4 : 2; /* Telecom 46011 CS_REG=0 IMS SMS-over-IP */
-                } else {
-                    route = 1;
-                }
-            } else {
-                route = 1; /* SEND_SMS_EXPECT_MORE */
+            ScopedBinderRef msg_init_guard{this, msg_b_init};
+            ScopedBinderRef xm_init_guard{this, xm_b_init};
+            if (!msg_b_init && !(req_hdr.opcode == DIJUN_RIL_OP_SEND_IMS_SMS && can_xm_ims)) break;
+            if (need_init_sync) {
+                sync_xm_ims_sms_domain(s, false);
             }
             if (!is_valid_hex_pdu(sr.pdu, sizeof(sr.pdu) - 1u) ||
                 !is_valid_hex_pdu(sr.smsc_pdu, sizeof(sr.smsc_pdu) - 1u)) {
                 drop_pending(serial);
-                struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrInvalidParameter};
-                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+                struct dijun_ril_sms_resp_msg sm {};
+                sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrInvalidParameter};
+                sm.err_code = kHrilErrInvalidParameter;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
             }
-            if (route != 4 && !sh.messaging) break;
+            /* Single atomic mu_ critical section: retain live binders, capture SMS domain snapshot,
+             * select route, and commit either queue push or inflight serial + pending route metadata. */
             const bool is_mp_seg = is_multipart_sms_segment(req_hdr.opcode, sr);
+            const SmsOrigFamily orig_fam = classify_sms_orig_family(req_hdr.opcode, sr.tech);
+            SmsDomainSnapshot snap{};
+            uint8_t route = 1;
+            bool use_cdma_ims = sms_family_is_cdma(orig_fam);
+            bool pre_retried = false;
+            bool route_blocked = false;
             bool enqueued = false;
             bool queue_full = false;
             size_t qlen = 0;
             int32_t active_ser = 0;
+            uint64_t slot_gen_snap = 0;
+            AIBinder *msg_b = nullptr;
+            AIBinder *xm_b = nullptr;
             pthread_mutex_lock(&mu_);
-            /* Serialize ALL SMS TX per slot so 4..8 part concatenated UCS2 bursts never collide */
-            if (sms_tx_inflight_serial_[s] != 0) {
-                if (sms_tx_q_count_[s] < kSmsQueueCap) {
-                    SmsTxQueuedItem &qi = sms_tx_queue_[s][sms_tx_q_tail_[s]];
-                    qi.used = true;
-                    qi.client_fd = client_fd;
-                    qi.slot = s;
-                    qi.route = route;
-                    qi.use_cdma_ims = use_cdma_ims;
-                    qi.req_hdr = req_hdr;
-                    qi.sms_req = sr;
-                    sms_tx_q_tail_[s] = (sms_tx_q_tail_[s] + 1) % kSmsQueueCap;
-                    sms_tx_q_count_[s]++;
-                    qlen = sms_tx_q_count_[s];
-                    active_ser = sms_tx_inflight_serial_[s];
-                    if (is_mp_seg) sms_tx_inflight_multipart_[s] = true;
-                    enqueued = true;
+            slot_gen_snap = sms_tx_slot_gen_[s];
+            msg_b = retain_binder_locked(sh.messaging);
+            xm_b = retain_binder_locked(sh.xm_ims);
+            can_xm_ims = (xm_b != nullptr && sh.xm_ims_resp != nullptr);
+            snap = capture_sms_domain_snapshot_locked(s);
+            select_sms_route_from_family_snapshot(snap, orig_fam, can_xm_ims,
+                                                  msg_b != nullptr, &route, &use_cdma_ims,
+                                                  &pre_retried, &route_blocked);
+            if (!route_blocked) {
+                /* Serialize ALL SMS TX per slot so 4..8 part concatenated UCS2 bursts never collide */
+                if (sms_tx_inflight_serial_[s] != 0) {
+                    if (sms_tx_q_count_[s] < kSmsQueueCap) {
+                        SmsTxQueuedItem &qi = sms_tx_queue_[s][sms_tx_q_tail_[s]];
+                        qi.used = true;
+                        qi.client_fd = client_fd;
+                        qi.client_conn_gen = client_conn_gen;
+                        qi.slot = s;
+                        qi.route = route;
+                        qi.use_cdma_ims = sms_family_is_cdma(orig_fam);
+                        qi.pre_retried = pre_retried;
+                        qi.orig_family = orig_fam;
+                        qi.slot_gen = slot_gen_snap;
+                        qi.req_hdr = req_hdr;
+                        qi.sms_req = sr;
+                        sms_tx_q_tail_[s] = (sms_tx_q_tail_[s] + 1) % kSmsQueueCap;
+                        sms_tx_q_count_[s]++;
+                        qlen = sms_tx_q_count_[s];
+                        active_ser = sms_tx_inflight_serial_[s];
+                        if (is_mp_seg) sms_tx_inflight_multipart_[s] = true;
+                        enqueued = true;
+                    } else {
+                        queue_full = true;
+                    }
                 } else {
-                    queue_full = true;
+                    sms_tx_inflight_serial_[s] = serial;
+                    sms_tx_inflight_multipart_[s] = is_mp_seg;
+                    set_pending_sms_meta_locked(serial, route, pre_retried, orig_fam, slot_gen_snap,
+                                                SmsSubmitState::kInFlight);
                 }
-            } else {
-                sms_tx_inflight_serial_[s] = serial;
-                sms_tx_inflight_multipart_[s] = is_mp_seg;
             }
             pthread_mutex_unlock(&mu_);
+            ScopedBinderRef msg_guard{this, msg_b};
+            ScopedBinderRef xm_guard{this, xm_b};
+            if (route_blocked) break;
             if (queue_full) {
                 drop_pending(serial);
-                struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrGenericFailure};
-                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+                struct dijun_ril_sms_resp_msg sm {};
+                sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrGenericFailure};
+                sm.err_code = kHrilErrGenericFailure;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
             }
             if (enqueued) {
                 drop_pending(serial);
-                RIL_LOGI("[SMS-Q] slot=%d queued op=0x%x route=%u qlen=%zu inflight_ser=%d",
-                         s, req_hdr.opcode, route, qlen, active_ser);
+                RIL_LOGI("[SMS-Q] slot=%d queued op=0x%x route=%u fam=%u gen=%llu qlen=%zu inflight_ser=%d",
+                         s, req_hdr.opcode, route, static_cast<unsigned>(orig_fam),
+                         static_cast<unsigned long long>(slot_gen_snap), qlen, active_ser);
                 return 0;
             }
-            set_pending_sms_meta(serial, route, false);
+            if (client_conn_gen != 0 && hub_ && hub_->GetClientGen(client_fd) != client_conn_gen) {
+                pthread_mutex_lock(&mu_);
+                (void)set_pending_sms_submit_state_locked(serial, SmsSubmitState::kUnsubmitted);
+                pthread_mutex_unlock(&mu_);
+                st = -ESTALE;
+                break;
+            }
+            RIL_LOGI("[SMS-TX] slot=%d op=0x%x route=%u fam=%u ims_reg=%d sms_cfg=%d xm_sms=%d imscfg_sms=%d ext=0x%x nas_force=%d ser=%d",
+                     s, req_hdr.opcode, route, static_cast<unsigned>(orig_fam), snap.ims_reg ? 1 : 0, snap.ims_sms_cfg,
+                     static_cast<int>(snap.xm_sms_sent), static_cast<int>(snap.imscfg_sms_sent),
+                     snap.xm_ext, snap.nas_sms_forced ? 1 : 0, serial);
+            sms_binder_tx_attempted = true;
             if (route == 4) {
-                st = send_xm_ims_sms_tx(sh.xm_ims, serial, sr, use_cdma_ims);
+                st = send_xm_ims_sms_tx(xm_b, serial, sr, sms_family_is_cdma(orig_fam));
+                if (st != 0 && is_sms_sync_unsubmitted_error(st) && !pre_retried && msg_b) {
+                    bool can_sync_fb = false;
+                    uint8_t fb_route = sms_family_cs_fallback_route(orig_fam);
+                    const bool conn_ok =
+                        (client_conn_gen == 0 || !hub_ || hub_->GetClientGen(client_fd) == client_conn_gen);
+                    pthread_mutex_lock(&mu_);
+                    if (conn_ok && sms_tx_slot_gen_[s] == slot_gen_snap &&
+                        has_pending_serial_locked(serial)) {
+                        set_pending_sms_meta_locked(serial, fb_route, true, orig_fam, slot_gen_snap,
+                                                    SmsSubmitState::kInFlight);
+                        can_sync_fb = true;
+                    }
+                    pthread_mutex_unlock(&mu_);
+                    if (can_sync_fb) {
+                        RIL_LOGW("[SMS-FB] slot=%d op=0x%x fam=%u sync xm_ims tx=5 st=%d -> single fallback route=%u ser=%d",
+                                 s, req_hdr.opcode, static_cast<unsigned>(orig_fam), st, fb_route, serial);
+                        st = send_aidl_sms_tx(msg_b, serial, fb_route, sr,
+                                              sms_family_is_expect_more(orig_fam),
+                                              sms_family_is_cdma(orig_fam));
+                    }
+                }
             } else {
-                st = send_aidl_sms_tx(sh.messaging, serial, route, sr,
-                                      req_hdr.opcode == DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE, use_cdma_ims);
+                st = send_aidl_sms_tx(msg_b, serial, route, sr,
+                                      sms_family_is_expect_more(orig_fam),
+                                      sms_family_is_cdma(orig_fam));
+            }
+            if (st == 0) {
+                (void)mark_pending_sms_submitted(serial);
+            } else {
+                sms_sync_unsubmitted_confirmed = is_sms_sync_unsubmitted_error(st);
+                if (sms_sync_unsubmitted_confirmed) {
+                    pthread_mutex_lock(&mu_);
+                    (void)set_pending_sms_submit_state_locked(serial, SmsSubmitState::kUnsubmitted);
+                    pthread_mutex_unlock(&mu_);
+                }
             }
             break;
         }
@@ -6748,6 +9037,14 @@ public:
                     if (in) api_.parcelDelete(in);
                 }
             }
+            pthread_mutex_lock(&mu_);
+            if (st == 0) {
+                sms_ack_ok_[s]++;
+            } else {
+                sms_ack_err_[s]++;
+            }
+            pthread_mutex_unlock(&mu_);
+            write_ril_status_snapshot(false);
             break;
         }
         case DIJUN_RIL_OP_SET_IMS_SMS_CONFIG: {
@@ -6761,6 +9058,8 @@ public:
             int32_t tech_now = 1;
             pthread_mutex_lock(&mu_);
             cache_ims_sms_cfg_[s] = en;
+            xm_sms_probe_state_[s] = 0;
+            xm_sms_probe_ms_[s] = 0;
             reg_now = cache_ims_reg_[s];
             tech_now = cache_ims_tech_[s];
             pthread_mutex_unlock(&mu_);
@@ -6768,7 +9067,7 @@ public:
             int rc = hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
             sync_xm_ims_sms_domain(s, false);
             if (reg_now) {
-                broadcast_ims_reg_state(s, true, tech_now);
+                broadcast_ims_reg_state(s, true, tech_now, true, true);
             }
             return rc;
         }
@@ -6970,7 +9269,20 @@ public:
             int64_t grace_ms = mms_grace_ms();
             bool enter_grace = false;
             struct dijun_ril_pdp_item_wire held_item {};
+            char deact_if[IFNAMSIZ]{};
+            int32_t exp_cid_log = -1;
             pthread_mutex_lock(&mu_);
+            {
+                uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                   ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    if (cache_pdp_list_[s].items[i].cid == rbase.arg0 &&
+                        cache_pdp_list_[s].items[i].net_port_name[0]) {
+                        copy_str(deact_if, sizeof(deact_if), cache_pdp_list_[s].items[i].net_port_name);
+                        break;
+                    }
+                }
+            }
             if (grace_ms > 0 && mms_cid_[s] > 0 && rbase.arg0 == mms_cid_[s]) {
                 uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
                                    ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
@@ -6990,13 +9302,36 @@ public:
                     grace_mms_held_[s] = true;
                     grace_mms_deadline_ms_[s] = monotonic_ms() + grace_ms;
                     grace_mms_item_[s] = held_item;
+                    invalidate_pdp_setup_recent_cid_locked(s, held_item.cid);
                 }
             }
+            char deferred_down_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+            size_t deferred_down_cnt = 0;
             if (!enter_grace) {
                 explicit_deactivate_cid_[s] = rbase.arg0;
                 explicit_deactivate_until_ms_[s] = monotonic_ms() + 15000;
+                invalidate_pdp_setup_recent_cid_locked(s, rbase.arg0);
+                for (size_t di = 0; di < DIJUN_RIL_MAX_PDP_ITEMS; ++di) {
+                    if (deferred_netdev_down_[s][di].used &&
+                        deferred_netdev_down_[s][di].cid == rbase.arg0 &&
+                        deferred_netdev_down_[s][di].ifname[0]) {
+                        if (!deact_if[0]) {
+                            copy_str(deact_if, sizeof(deact_if), deferred_netdev_down_[s][di].ifname);
+                        }
+                        if (deferred_down_cnt < DIJUN_RIL_MAX_PDP_ITEMS) {
+                            copy_str(deferred_down_ifaces[deferred_down_cnt++], IFNAMSIZ,
+                                     deferred_netdev_down_[s][di].ifname);
+                        }
+                        deferred_netdev_down_[s][di] = DeferredNetdevDown{};
+                    }
+                }
             }
+            exp_cid_log = explicit_deactivate_cid_[s];
             pthread_mutex_unlock(&mu_);
+            if (deferred_down_cnt > 0) {
+                teardown_slot_wwan_ifaces(s, deferred_down_ifaces, deferred_down_cnt);
+            }
+            const bool live_ip = deact_if[0] ? kernel_netdev_has_live_global_ip(deact_if) : false;
             if (enter_grace) {
                 drop_pending(serial);
                 struct dijun_ril_pdp_item_wire hidden_item {};
@@ -7004,8 +9339,9 @@ public:
                 hidden_item.active = 0;
                 struct dijun_ril_pdp_list_msg ev = upsert_cached_pdp(s, hidden_item);
                 struct dijun_ril_resp_base ok {s, rbase.ril_serial, rbase.ril_request, kHrilErrSuccess};
-                RIL_LOGI("[MMS-PDN] grace-hold cid=%d slot=%d for %lldms (deferred modem release)",
-                         held_item.cid, s, static_cast<long long>(grace_ms));
+                RIL_LOGI("[MMS-PDN] grace-hold cid=%d slot=%d if=%s live_ip=%d explicit_cid=%d for %lldms (deferred modem release)",
+                         held_item.cid, s, deact_if[0] ? deact_if : "none", live_ip ? 1 : 0,
+                         exp_cid_log, static_cast<long long>(grace_ms));
                 hub_->BroadcastEvent(DIJUN_RIL_EVT_DATA_CALL_CHANGED, &ev, sizeof(ev));
                 return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &ok, sizeof(ok));
             }
@@ -7017,6 +9353,9 @@ public:
                 st = transact_oneway(sh.data, 3u, &in);
                 if (in) api_.parcelDelete(in);
             }
+            RIL_LOGI("[MMS-PDN] deactivateDataCall slot=%d cid=%d reason=0 if=%s explicit_cid=%d live_ip=%d st=%d",
+                     s, rbase.arg0, deact_if[0] ? deact_if : "none", exp_cid_log,
+                     live_ip ? 1 : 0, st);
             break;
         }
         case DIJUN_RIL_OP_SET_DATA_PERMITTED: {
@@ -7331,10 +9670,104 @@ public:
             st = sh.voice ? transact_serial_only(sh.voice, 14u, serial) : -1;
             break;
         case DIJUN_RIL_OP_SET_VONR_SWITCH: {
-            if (!sh.voice) break;
             bool en = (rbase.arg0 != 0);
+            bool has_xm_ims = false;
+            pthread_mutex_lock(&mu_);
+            has_xm_ims = (slots_[s].xm_ims != nullptr);
+            pthread_mutex_unlock(&mu_);
+            if (has_xm_ims) {
+                /* Binary-verified libmtkmipc-ril.so:0x231308->0x232250 & 0x2347e0->0x232250:
+                 * BOTH IRadioVoice::setVoNrEnabled (tx=36) AND tx=39(..., isLast=1/-1) invoke
+                 * RtmImsConfigController::triggerImsCfgCommand(). NEVER emit tx=36 or isLast!=0.
+                 * R4-A1 serial barrier contract (site #4):
+                 * 1) Sync persist.vendor.mtk.vonr.enable via Sidecar prop + tx=39(feat=6, NR, en, isLast=0);
+                 * 2) en==false -> explicitly set barrier want_vonr=false, bump gen, cancel any in-flight/
+                 *    queued tx=12 & readbacks; if Modem was elevated, step down 3->1 via tx=41 tracked by
+                 *    barrier (want_vonr=false) so rapid 0->1 toggles still wait for code=35;
+                 * 3) en==true  -> if tx=41 is currently in-flight, arm barrier want_vonr=true to fire tx=12
+                 *    after code=35; otherwise directly elevate AT+EIMSCFG=3,0,0,0,<sms>,1 via tx=12. */
+                pthread_mutex_lock(&xm_sms_dom_mu_[s]);
+                bool cur_sms_ip = false;
+                bool was_vonr_at_active = false;
+                pthread_mutex_lock(&mu_);
+                cache_vonr_[s] = en;
+                xm_vonr_pushed_[s] = en ? 1 : 0;
+                cur_sms_ip = (xm_imscfg_sms_sent_[s] == 1);
+                was_vonr_at_active =
+                    xm_vonr_at_acked_[s] || (xm_vonr_at_pending_serial_[s] != 0) || xm_vonr_at_need_stepdown_[s];
+                if (!en) {
+                    /* Cancel any in-flight/queued tx=12 and readbacks immediately and bump generation. */
+                    xm_tx41_barrier_[s].want_vonr = false;
+                    (void)bump_xm_tx41_gen_locked(s);
+                    xm_vonr_at_pending_serial_[s] = 0;
+                    xm_vonr_at_pending_gen_[s] = 0;
+                    clear_xm_vonr_readback_inflight_locked(s);
+                    if (was_vonr_at_active) {
+                        xm_vonr_at_need_stepdown_[s] = true;
+                    }
+                } else {
+                    xm_vonr_at_need_stepdown_[s] = false;
+                }
+                pthread_mutex_unlock(&mu_);
+                ensure_sidecar_vonr_enable_prop(s);
+                binder_status_t r39 = tx_xm_set_ims_cfg_feature_value(
+                    s, kMtkImsFeatureVonr, 20 /* NR */, en ? 1 : 0, 0 /* isLast=0: NEVER triggerImsCfgCommand */);
+                if (r39 != 0) {
+                    pthread_mutex_lock(&mu_);
+                    xm_vonr_pushed_[s] = -1;
+                    pthread_mutex_unlock(&mu_);
+                }
+                if (en) {
+                    if (r39 == 0) {
+                        bool need_direct_tx12 = false;
+                        bool direct_sms_ip = false;
+                        uint32_t direct_gen = 0;
+                        pthread_mutex_lock(&mu_);
+                        const bool imscfg_ready_now = (xm_imscfg_sms_sent_[s] >= 0);
+                        direct_sms_ip = (xm_imscfg_sms_sent_[s] == 1);
+                        if (cache_vonr_[s]) {
+                            if (xm_tx41_barrier_[s].in_flight) {
+                                /* Wait for in-flight tx=41 code=35 instead of racing tx=12 ahead of it.
+                                 * Preserve the in-flight tx=41's own want_sms_ip so transient sms_sent=-1
+                                 * NEVER clobbers 5G SA SMS-over-IP. */
+                                xm_tx41_barrier_[s].want_vonr = true;
+                            } else if (imscfg_ready_now && !xm_vonr_at_circuit_open_[s]) {
+                                /* Always bump gen & clear stale in-flight readbacks on direct tx=12
+                                 * so each elevation runs an isolated readback/CEVDP cycle. */
+                                clear_xm_vonr_readback_inflight_locked(s);
+                                direct_gen = bump_xm_tx41_gen_locked(s);
+                                need_direct_tx12 = true;
+                            }
+                        }
+                        pthread_mutex_unlock(&mu_);
+                        if (need_direct_tx12) {
+                            (void)tx_xm_mradio_send_eimscfg_vonr(s, direct_sms_ip, direct_gen);
+                        }
+                    }
+                } else if (was_vonr_at_active) {
+                    /* Always attempt Modem step-down 3->1 regardless of r39 status; track via tx=41
+                     * barrier with allow_vonr_after=false, is_stepdown=true so BOTH transport failure
+                     * AND async code=35 radio_err!=0 re-latch xm_vonr_at_need_stepdown_. */
+                    uint32_t ser41_dn = 0u;
+                    binder_status_t r41_dn = tx_xm_set_imscfg_with_barrier(s, cur_sms_ip, false, &ser41_dn, true);
+                    if (r41_dn != 0) {
+                        pthread_mutex_lock(&mu_);
+                        xm_vonr_at_need_stepdown_[s] = true;
+                        pthread_mutex_unlock(&mu_);
+                    }
+                }
+                pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+                drop_pending(serial);
+                struct dijun_ril_resp_base eb {
+                    s, rbase.ril_serial, rbase.ril_request,
+                    (r39 == 0) ? kHrilErrSuccess : kHrilErrGenericFailure
+                };
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+            }
+            if (!sh.voice) break;
             pthread_mutex_lock(&mu_);
             cache_vonr_[s] = en;
+            xm_vonr_pushed_[s] = en ? 1 : 0;
             pthread_mutex_unlock(&mu_);
             AParcel *in = nullptr;
             if (api_.prepareTx(sh.voice, &in) == 0 && in) {
@@ -7343,9 +9776,25 @@ public:
                 st = transact_oneway(sh.voice, 36u, &in);
                 if (in) api_.parcelDelete(in);
             }
+            if (st != 0) {
+                pthread_mutex_lock(&mu_);
+                xm_vonr_pushed_[s] = -1;
+                pthread_mutex_unlock(&mu_);
+            }
             break;
         }
         case DIJUN_RIL_OP_GET_VONR_SWITCH: {
+            if (sh.xm_ims) {
+                /* Keep MTK T800 GetVoNrSwitch strictly aligned with cache_vonr_ / tx=39
+                 * rather than reading unset Android persist.vendor.mtk.vonr.enable via tx=21. */
+                drop_pending(serial);
+                struct dijun_ril_scalar_msg m {};
+                m.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrSuccess};
+                pthread_mutex_lock(&mu_);
+                m.value0 = cache_vonr_[s] ? 1 : 0;
+                pthread_mutex_unlock(&mu_);
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+            }
             if (!sh.voice) break;
             st = transact_serial_only(sh.voice, 21u, serial);
             break;
@@ -7387,40 +9836,115 @@ public:
                 memcpy(&sm, payload, sizeof(sm));
                 en = (sm.value0 != 0);
             }
+            bool wifi_probed = false;
+            bool wifi_active = false;
+            const int64_t now_sw = monotonic_ms();
             AtFallbackOps fb{};
-            int32_t rat = 1;
+            int32_t rat = DIJUN_IMS_REG_TECH_LTE;
             bool cached_reg = false;
-            int32_t cached_tech = 1;
-            pthread_mutex_lock(&mu_);
-            fb = at_fallback_;
-            rat = (cache_ps_valid_[s] && cache_ps_reg_[s].radio_technology == kTechNr) ? 2 : 1;
-            if (!en) {
-                cache_ims_reg_[s] = false;
-                cache_ims_pdn_up_[s] = false;
-            } else {
-                cached_reg = cache_ims_reg_[s];
-                if (cache_ims_tech_[s] > 0) cached_tech = cache_ims_tech_[s];
-                else cached_tech = rat;
-                cache_ims_tech_[s] = rat;
+            int32_t cached_tech = DIJUN_IMS_REG_TECH_LTE;
+            bool vowifi_filtered = false;
+            uint32_t filt_cnt = 0;
+            struct dijun_ril_reg_status_msg cs_ev {};
+            struct dijun_ril_reg_status_msg ps_ev {};
+            bool do_send_cs = false;
+            bool do_send_ps = false;
+            PendingImsBearerConfirm aborted_bearer{};
+            for (;;) {
+                do_send_cs = do_send_ps = vowifi_filtered = false;
+                pthread_mutex_lock(&mu_);
+                if (en && cache_ims_tech_[s] == DIJUN_IMS_REG_TECH_IWLAN && !wifi_probed) {
+                    pthread_mutex_unlock(&mu_);
+                    wifi_active = probe_wifi_iwlan_active();
+                    wifi_probed = true;
+                    continue;
+                }
+                fb = at_fallback_;
+                rat = ps_ohos_ims_tech_locked(s);
+                if (!en) {
+                    cache_ims_reg_[s] = false;
+                    cache_ims_pdn_up_[s] = false;
+                    xm_vonr_pushed_[s] = -1;
+                    if (pending_ims_bearer_[s].pending) {
+                        aborted_bearer = pending_ims_bearer_[s];
+                        pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+                        ims_bearer_cfm_err_[s]++;
+                    }
+                } else {
+                    cached_reg = cache_ims_reg_[s];
+                    int32_t raw_t = (cache_ims_tech_[s] > 0) ? cache_ims_tech_[s] : rat;
+                    cached_tech = sanitize_ohos_ims_reg_tech_locked(
+                        s, true, raw_t, wifi_active, &vowifi_filtered);
+                    cache_ims_tech_[s] = cached_tech;
+                    filt_cnt = ims_vowifi_filtered_[s];
+                    if (cache_cs_valid_[s] &&
+                        (cache_cs_reg_[s].radio_technology != kTechUnknown ||
+                         cache_cs_reg_[s].reg_status == 1 || cache_cs_reg_[s].reg_status == 5)) {
+                        cs_ev = cache_cs_reg_[s];
+                        cs_ev.base.slot_id = s;
+                        cs_ev.base.ril_request = 1;
+                        cs_ev.base.hril_error = kHrilErrSuccess;
+                        do_send_cs = true;
+                    }
+                    if (cache_ps_valid_[s] &&
+                        (cache_ps_reg_[s].radio_technology != kTechUnknown ||
+                         cache_ps_reg_[s].reg_status == 1 || cache_ps_reg_[s].reg_status == 5)) {
+                        ps_ev = cache_ps_reg_[s];
+                        ps_ev.base.slot_id = s;
+                        ps_ev.base.ril_request = 2;
+                        ps_ev.base.hril_error = kHrilErrSuccess;
+                        do_send_ps = true;
+                    }
+                    if (post_connect_sync_remaining_ == 0) {
+                        post_connect_sync_remaining_ = 2;
+                        post_connect_sync_deadline_ms_ = now_sw + 800;
+                    }
+                }
+                for (size_t pi = 0; pi < kMaxPending; ++pi) {
+                    if (pending_[pi].used && pending_[pi].serial == serial) {
+                        pending_[pi].ims_switch_enable = en;
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&mu_);
+                break;
             }
-            pthread_mutex_unlock(&mu_);
+
+            if (vowifi_filtered) {
+                RIL_LOGI("[IMS-TECH-GUARD] slot=%d SetImsSwitch filtered stale IWLAN -> tech=%d (wifi_active=0, count=%u)",
+                         s, cached_tech, filt_cnt);
+            }
+            if (aborted_bearer.pending) {
+                (void)tx_xm_ims_bearer_state_confirm(s, aborted_bearer.aid, aborted_bearer.action, 1);
+            }
+            if (!en) {
+                broadcast_ims_reg_state(s, false, 0);
+            }
 
             int eims_rc = -1, cireg_rc = -1;
             if (s == 0 && !sh.xm_ims && fb.ims_at_set_switch) {
                 (void)fb.ims_at_set_switch(fb.ctx, s, en, &eims_rc, &cireg_rc);
             }
-            RIL_LOGI("[IMS-LINK] slot=%d SetImsSwitch en=%d rat=%d has_ims=%d has_xm=%d cached_reg=%d eims_rc=%d",
-                     s, en ? 1 : 0, rat, sh.ims ? 1 : 0, sh.xm_ims ? 1 : 0, cached_reg ? 1 : 0, eims_rc);
+            RIL_LOGI("[IMS-LINK] slot=%d SetImsSwitch en=%d rat=%d tech=%d has_ims=%d has_xm=%d cached_reg=%d eims_rc=%d",
+                     s, en ? 1 : 0, rat, cached_tech, sh.ims ? 1 : 0, sh.xm_ims ? 1 : 0, cached_reg ? 1 : 0, eims_rc);
 
             if (bridge_ims_is_enabled()) {
+                if (en) {
+                    if (do_send_cs) {
+                        (void)hub_->SendEvent(client_fd, DIJUN_RIL_EVT_NET_REG_CHANGED, &cs_ev, sizeof(cs_ev));
+                    }
+                    if (do_send_ps) {
+                        (void)hub_->SendEvent(client_fd, DIJUN_RIL_EVT_NET_REG_CHANGED, &ps_ev, sizeof(ps_ev));
+                    }
+                }
                 if (en && cached_reg) {
                     broadcast_ims_reg_state(s, true, cached_tech);
                 }
-                if (en && sh.data && (!sh.xm_ims || is_slot_china_mobile(s)) && !cached_reg) {
+                if (en && sh.data && should_request_ims_pdn_for_slot(s) && !cached_reg) {
                     request_ims_pdn_if_needed(s, rat);
                 }
-                if (sh.ims) {
-                    st = send_update_ims_reg(sh.ims, serial, en, rat);
+                if (sh.ims && !sh.xm_ims) {
+                    st = send_update_ims_reg(sh.ims, serial, en, cached_tech);
                 } else {
                     drop_pending(serial);
                     struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrSuccess};
@@ -7441,29 +9965,51 @@ public:
                       bridge_ims_is_enabled() ? kHrilErrSuccess : kHrilErrRadioNotAvailable};
             if (bridge_ims_is_enabled()) {
                 bool reg = false;
-                int32_t tech = 1;
+                int32_t raw_tech = DIJUN_IMS_REG_TECH_LTE;
                 AtFallbackOps fb{};
-                int32_t ps_rat = 1;
+                int32_t ps_rat = DIJUN_IMS_REG_TECH_LTE;
                 pthread_mutex_lock(&mu_);
                 reg = cache_ims_reg_[s];
-                tech = cache_ims_tech_[s];
+                raw_tech = cache_ims_tech_[s];
                 fb = at_fallback_;
-                ps_rat = (cache_ps_valid_[s] && cache_ps_reg_[s].radio_technology == kTechNr) ? 2 : 1;
+                ps_rat = ps_ohos_ims_tech_locked(s);
                 pthread_mutex_unlock(&mu_);
                 if (!reg && !sh.xm_ims && s == 0 && fb.ims_at_query_reg) {
                     int32_t at_reg = 0, at_ext = 0;
                     if (fb.ims_at_query_reg(fb.ctx, s, &at_reg, &at_ext) && at_reg != 0) {
                         reg = true;
-                        tech = ps_rat;
+                        raw_tech = ps_rat;
                         pthread_mutex_lock(&mu_);
                         cache_ims_reg_[s] = true;
-                        cache_ims_tech_[s] = tech;
+                        cache_ims_tech_[s] = raw_tech;
                         pthread_mutex_unlock(&mu_);
                     }
                 }
+                const bool wifi_active =
+                    (reg && raw_tech == DIJUN_IMS_REG_TECH_IWLAN) ? probe_wifi_iwlan_active() : false;
+                bool vowifi_filtered = false;
+                uint32_t filt_cnt = 0;
+                int32_t out_tech = DIJUN_IMS_REG_TECH_NONE;
+                bool sms_denied = false;
+                pthread_mutex_lock(&mu_);
+                if (reg) {
+                    out_tech = sanitize_ohos_ims_reg_tech_locked(
+                        s, true, raw_tech, wifi_active, &vowifi_filtered);
+                    if (vowifi_filtered) {
+                        cache_ims_tech_[s] = out_tech;
+                        filt_cnt = ims_vowifi_filtered_[s];
+                    }
+                    sms_denied = ims_reg_sms_cap_denied_locked(s);
+                }
+                pthread_mutex_unlock(&mu_);
+                if (vowifi_filtered) {
+                    RIL_LOGI("[IMS-TECH-GUARD] slot=%d GetImsReg filtered stale IWLAN -> tech=%d (wifi_active=0, count=%u)",
+                             s, out_tech, filt_cnt);
+                }
                 m.is_registered = reg ? 1 : 0;
-                m.reg_tech = reg ? tech : 0;
+                m.reg_tech = out_tech;
                 m.srv_status = reg ? 2 : 0;
+                m.error_code = (reg && sms_denied) ? DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP : 0;
             }
             return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
         }
@@ -7517,7 +10063,10 @@ public:
                 memcpy(&dr, payload, sizeof(dr));
                 dr.address[sizeof(dr.address) - 1] = '\0';
             }
-            if (sh.ims) {
+            if (sh.ims && !sh.xm_ims) {
+                /* Skip AOSP IRadioIms::startImsTraffic on MTK T800 (has_xm=1): binary-verified
+                 * librilfusion.so::RadioIms::startImsTraffic unconditionally returns
+                 * RIL_E_REQUEST_NOT_SUPPORTED (41) without touching the modem. */
                 (void)send_start_ims_traffic(s, sh.ims, true);
             }
             AIBinder *vtarget = sh.ims_voice ? sh.ims_voice : sh.voice;
@@ -7658,6 +10207,34 @@ public:
             st = vtarget ? transact_serial_only(vtarget, 13u, serial) : -1;
             break;
         }
+        case DIJUN_RIL_OP_IMS_GET_IMPU:
+        case DIJUN_RIL_OP_IMS_GET_IMPI: {
+            drop_pending(serial);
+            struct dijun_ril_string_msg m {};
+            m.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
+            if (bridge_ims_is_enabled()) {
+                bool want_impu = (req_hdr.opcode == DIJUN_RIL_OP_IMS_GET_IMPU);
+                char net_impu[128]{};
+                char imsi[32]{};
+                char opnum[16]{};
+                pthread_mutex_lock(&mu_);
+                copy_str(net_impu, sizeof(net_impu), cache_ims_net_impu_[s]);
+                copy_str(imsi, sizeof(imsi), cache_imsi_[s]);
+                copy_str(opnum, sizeof(opnum), cache_op_numeric_[s]);
+                pthread_mutex_unlock(&mu_);
+                if (want_impu && net_impu[0] != '\0') {
+                    copy_str(m.text, sizeof(m.text), net_impu);
+                    m.base.hril_error = kHrilErrSuccess;
+                } else if (format_3gpp_ims_identity_from_imsi(imsi, opnum, want_impu, m.text, sizeof(m.text))) {
+                    m.base.hril_error = kHrilErrSuccess;
+                }
+                memset(net_impu, 0, sizeof(net_impu));
+                memset(imsi, 0, sizeof(imsi));
+            }
+            int rc = hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+            memset(&m, 0, sizeof(m));
+            return rc;
+        }
         default:
             drop_pending(serial);
             {
@@ -7667,7 +10244,12 @@ public:
         }
 
         if (st != 0) {
-            drop_pending(serial);
+            PendingSlot dropped_ps{};
+            const bool still_owned = take_pending(serial, &dropped_ps);
+            if (!still_owned && is_sms_tx_op(req_hdr.opcode)) {
+                /* Already swept by SweepTimeouts()/OnClientDisconnect() which owns terminal response. */
+                return 0;
+            }
             bool advance_sms_q = false;
             pthread_mutex_lock(&mu_);
             if (sms_tx_inflight_serial_[s] == serial) {
@@ -7698,18 +10280,36 @@ public:
                 struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrRadioNotAvailable};
                 return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
             }
+            const bool sms_fallback_blocked =
+                is_sms_tx_op(req_hdr.opcode) &&
+                (st == -ESTALE || dropped_ps.sms_retried ||
+                 (sms_binder_tx_attempted && !sms_sync_unsubmitted_confirmed));
             if (is_non_degrading_query_op(req_hdr.opcode) ||
                 is_aidl_pinned_ims_op(req_hdr.opcode) ||
-                is_pdp_ctrl_op(req_hdr.opcode)) {
+                is_pdp_ctrl_op(req_hdr.opcode) ||
+                is_at_sms_fallback_forbidden(req_hdr.opcode, payload, req_hdr.payload_len) ||
+                sms_fallback_blocked) {
+                if (is_sms_tx_op(req_hdr.opcode)) {
+                    struct dijun_ril_sms_resp_msg sm {};
+                    sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
+                    sm.err_code = kHrilErrCmdSendFailure;
+                    return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
+                }
                 struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
-                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb), client_conn_gen);
             }
             if (out_should_fallback) {
                 *out_should_fallback = true;
                 return -EIO;
             }
+            if (is_sms_tx_op(req_hdr.opcode)) {
+                struct dijun_ril_sms_resp_msg sm {};
+                sm.base = {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
+                sm.err_code = kHrilErrCmdSendFailure;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &sm, sizeof(sm), client_conn_gen);
+            }
             struct dijun_ril_resp_base eb {s, rbase.ril_serial, rbase.ril_request, kHrilErrCmdSendFailure};
-            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
+            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb), client_conn_gen);
         }
         return 0;
     }
@@ -8077,6 +10677,41 @@ private:
         }
     }
 
+    void send_internal_imsi_and_operator_poll(int s)
+    {
+        if (s < 0 || s > 1) return;
+        if (slots_[s].sim) {
+            char aid[64]{};
+            pthread_mutex_lock(&mu_);
+            copy_str(aid, sizeof(aid), cache_aid_[s]);
+            pthread_mutex_unlock(&mu_);
+            struct dijun_sc_hdr40 hdr_imsi {};
+            hdr_imsi.opcode = DIJUN_RIL_OP_GET_IMSI;
+            int32_t ser_imsi = alloc_pending(-1, hdr_imsi, nullptr, s, 0, 0, true);
+            if (ser_imsi >= 0) {
+                AParcel *in = nullptr;
+                binder_status_t rc = -EINVAL;
+                if (api_.prepareTx(slots_[s].sim, &in) == 0 && in) {
+                    (void)api_.writeInt32(in, ser_imsi);
+                    (void)api_.writeString(in, aid, static_cast<int32_t>(strlen(aid)));
+                    rc = transact_oneway(slots_[s].sim, 10u, &in);
+                    if (in) api_.parcelDelete(in);
+                }
+                if (rc != 0) drop_pending(ser_imsi);
+            }
+        }
+        if (slots_[s].network) {
+            struct dijun_sc_hdr40 hdr_op {};
+            hdr_op.opcode = DIJUN_RIL_OP_GET_OPERATOR_INFO;
+            int32_t ser_op = alloc_pending(-1, hdr_op, nullptr, s, 0, 0, true);
+            if (ser_op >= 0) {
+                if (transact_serial_only(slots_[s].network, 10u, ser_op) != 0) {
+                    drop_pending(ser_op);
+                }
+            }
+        }
+    }
+
     binder_status_t transact_oneway(AIBinder *b, transaction_code_t tx, AParcel **in)
     {
         AParcel *out = nullptr;
@@ -8123,6 +10758,7 @@ private:
         }
     }
 
+    static constexpr int32_t kAidlIndFilterPhyChnl   = 0x10; /* PHYSICAL_CHANNEL_CONFIG (NR/5G-A CA) */
     static constexpr int32_t kAidlIndFilterActive    = 0x1f; /* SIGNAL(1)|NET(2)|DORM(4)|LCE(8)|PHY_CHNL(0x10) */
     static constexpr int32_t kAidlIndFilterPowerSave = 0x06; /* NET(2)|DORM(4) during screen-off idle */
 
@@ -8145,6 +10781,7 @@ private:
         if (rc == 0) {
             pthread_mutex_lock(&mu_);
             last_ind_filter_[s] = filter_mask;
+            last_ind_filter_valid_[s] = true;
             pthread_mutex_unlock(&mu_);
         }
         RIL_LOGI("[PHY-CHNL] slot=%d IRadioNetwork::setIndicationFilter(0x%x) ser=%d rc=%d",
@@ -8160,7 +10797,9 @@ private:
         if (mark_cs_active) {
             cache_cs_call_active_[slot] = true;
         }
-        if (slots_[slot].network && last_ind_filter_[slot] == kAidlIndFilterPowerSave) {
+        if (slots_[slot].network &&
+            (last_ind_filter_[slot] == kAidlIndFilterPowerSave ||
+             (last_ind_filter_[slot] & kAidlIndFilterPhyChnl) == 0)) {
             restore_flt = true;
         }
         pthread_mutex_unlock(&mu_);
@@ -8273,11 +10912,13 @@ private:
             sh.net_probe_sent = true;
             send_internal_reg_status_poll(0);
         }
-        if (s == 0 && sh.data && sh.data_resp && !sh.data_profiles_pushed) {
-            sh.data_profiles_pushed = true;
-            sh.last_data_allowed = 1;
-            (void)send_data_allowed(0, true);
-            (void)send_data_profile(0);
+        if (s == 0 && sh.data && sh.data_resp) {
+            if (sh.last_data_allowed < 0) {
+                sh.last_data_allowed = 1;
+                (void)send_data_allowed(0, true);
+            }
+            /* Task 1A: Do NOT push fallback ctnet or lock data_profiles_pushed before valid PLMN/IMSI! */
+            (void)maybe_push_data_profile_for_plmn(0, false);
         }
         if (s == 0 && sh.xm_ims && sh.xm_ims_resp && !sh.xm_ims_activated && bridge_ims_is_enabled()) {
             sh.xm_ims_activated = true;
@@ -8289,26 +10930,62 @@ private:
     {
         if (!api_.ok) return;
         SlotHandle &sh = slots_[s];
-        auto dec = [this](AIBinder *&b) {
+        NrOptionTxn aborted_nr[kMaxNrOptTxns]{};
+        size_t n_aborted_nr = 0;
+        CoalescedPdpWaiter aborted_pdp_waiters[kMaxCoalescedPdpWaiters]{};
+        size_t n_aborted_pdp_waiters = 0;
+        SmsTxQueuedItem aborted_sms[kSmsQueueCap]{};
+        size_t n_aborted_sms = 0;
+        char stale_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+        size_t stale_iface_cnt = 0;
+        AIBinder *old_binders[40]{};
+        size_t n_old_binders = 0;
+        auto take_b = [&](AIBinder *&b) {
             if (b) {
-                api_.decStrong(b);
+                if (n_old_binders < 40u) {
+                    old_binders[n_old_binders++] = b;
+                }
                 b = nullptr;
             }
         };
-        dec(sh.sim);
-        dec(sh.data); dec(sh.voice); dec(sh.ims_voice); dec(sh.messaging);
-        dec(sh.ims); dec(sh.xm_ims); dec(sh.xm_voice); dec(sh.xm_mradio);
-        dec(sh.modem_ind);
-        dec(sh.sim_resp); dec(sh.sim_ind);
-        dec(sh.net_ind);
-        dec(sh.data_resp); dec(sh.data_ind);
-        dec(sh.voice_resp); dec(sh.voice_ind);
-        dec(sh.ims_voice_resp); dec(sh.ims_voice_ind);
-        dec(sh.msg_resp); dec(sh.msg_ind);
-        dec(sh.ims_resp); dec(sh.ims_ind);
-        dec(sh.xm_ims_resp); dec(sh.xm_ims_ind);
-        dec(sh.xm_voice_resp); dec(sh.xm_voice_ind);
-        dec(sh.xm_mradio_resp); dec(sh.xm_mradio_ind);
+
+        /* P1-14: Lock FIRST -> bump SMS/slot generation and detach queued SMS & slot binders
+         * atomically under mu_ BEFORE calling decStrong outside mu_. */
+        pthread_mutex_lock(&mu_);
+        detach_queued_sms_for_slot_locked(s, aborted_sms, kSmsQueueCap, &n_aborted_sms);
+        take_b(sh.modem);
+        take_b(sh.sim);
+        take_b(sh.network);
+        take_b(sh.data);
+        take_b(sh.voice);
+        take_b(sh.ims_voice);
+        take_b(sh.messaging);
+        take_b(sh.ims);
+        take_b(sh.xm_ims);
+        take_b(sh.xm_voice);
+        take_b(sh.xm_mradio);
+        take_b(sh.modem_resp);
+        take_b(sh.modem_ind);
+        take_b(sh.sim_resp);
+        take_b(sh.sim_ind);
+        take_b(sh.net_resp);
+        take_b(sh.net_ind);
+        take_b(sh.data_resp);
+        take_b(sh.data_ind);
+        take_b(sh.voice_resp);
+        take_b(sh.voice_ind);
+        take_b(sh.ims_voice_resp);
+        take_b(sh.ims_voice_ind);
+        take_b(sh.msg_resp);
+        take_b(sh.msg_ind);
+        take_b(sh.ims_resp);
+        take_b(sh.ims_ind);
+        take_b(sh.xm_ims_resp);
+        take_b(sh.xm_ims_ind);
+        take_b(sh.xm_voice_resp);
+        take_b(sh.xm_voice_ind);
+        take_b(sh.xm_mradio_resp);
+        take_b(sh.xm_mradio_ind);
         sh.registered = false;
         sh.initial_power_on_sent = false;
         sh.uicc_apps_enabled_sent = false;
@@ -8322,19 +10999,14 @@ private:
         if (s == 0) {
             initial_power_on_sent_ = false;
         }
-        NrOptionTxn aborted_nr[kMaxNrOptTxns]{};
-        size_t n_aborted_nr = 0;
-        pthread_mutex_lock(&mu_);
-        AIBinder *old_modem = sh.modem;
-        AIBinder *old_modem_resp = sh.modem_resp;
-        AIBinder *old_net_resp = sh.net_resp;
-        AIBinder *old_network = sh.network;
-        sh.modem = nullptr;
-        sh.modem_resp = nullptr;
-        sh.net_resp = nullptr;
-        sh.network = nullptr;
+        sim_swap_pending_ready_[s] = false;
         last_xm_activate_ms_[s] = 0;
         last_xm_activate_nas_[s] = false;
+        collect_slot_wwan_ifaces_locked(s, stale_ifaces, &stale_iface_cnt);
+        collect_and_clear_deferred_netdev_down_locked(s, stale_ifaces, &stale_iface_cnt);
+        clear_pdp_setup_tracks_for_slot_locked(s);
+        pop_coalesced_pdp_waiters_for_slot_locked(s, aborted_pdp_waiters,
+                                                  kMaxCoalescedPdpWaiters, &n_aborted_pdp_waiters);
         memset(&cache_pdp_list_[s], 0, sizeof(cache_pdp_list_[s]));
         for (size_t mi = 0; mi < DIJUN_RIL_MAX_PDP_ITEMS; ++mi) {
             pdp_meta_[s][mi] = PdpMetaEntry{};
@@ -8346,14 +11018,22 @@ private:
         cache_iccid_[s][0] = '\0';
         cache_op_numeric_[s][0] = '\0';
         cache_imsi_[s][0] = '\0';
+        pushed_plmn_[s][0] = '\0';
+        memset(cache_ims_net_impu_[s], 0, sizeof(cache_ims_net_impu_[s]));
         cache_app_type_[s] = 0;
         clear_all_pdn_empty_guards_locked(s);
         cache_ps_valid_[s] = false;
         cache_cs_valid_[s] = false;
         cache_ims_reg_[s] = false;
         cache_ims_pdn_up_[s] = false;
-        cache_ims_sms_cfg_[s] = 0;
-        xm_ims_sms_over_ip_sent_[s] = false;
+        pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+        cache_ims_sms_cfg_[s] = -1;
+        xm_ims_sms_over_ip_sent_[s] = -1;
+        xm_imscfg_sms_sent_[s] = -1;
+        xm_sms_probe_state_[s] = 0;
+        xm_sms_probe_ms_[s] = 0;
+        reset_xm_vonr_barrier_locked(s, true);
+        last_ims_reg_err_[s] = 0;
         cache_xm_ext_info_[s] = 0;
         last_rx_sms_is_cdma_[s] = false;
         last_rx_sms_via_xm_ims_[s] = false;
@@ -8361,6 +11041,8 @@ private:
         rx_sms_ack_q_count_[s] = 0;
         ims_try_start_ms_[s] = 0;
         internal_ims_pdn_serial_[s] = 0;
+        internal_ims_pdn_since_ms_[s] = 0;
+        clear_retired_ims_pdn_serials_locked(s);
         internal_ims_reg_serial_[s] = 0;
         cache_sim_probed_[s] = false;
         cache_signal_valid_[s] = false;
@@ -8385,25 +11067,26 @@ private:
             }
         }
         memset(&cache_signal_[s], 0, sizeof(cache_signal_[s]));
-        sms_tx_inflight_serial_[s] = 0;
-        sms_tx_inflight_multipart_[s] = false;
-        sms_tx_q_head_[s] = 0;
-        sms_tx_q_tail_[s] = 0;
-        sms_tx_q_count_[s] = 0;
-        for (size_t qi = 0; qi < kSmsQueueCap; ++qi) {
-            sms_tx_queue_[s][qi].used = false;
-        }
         memset(&cache_ps_reg_[s], 0, sizeof(cache_ps_reg_[s]));
         memset(&cache_cs_reg_[s], 0, sizeof(cache_cs_reg_[s]));
         reset_ims_calls_locked(s);
         pthread_mutex_unlock(&mu_);
-        if (old_modem) api_.decStrong(old_modem);
-        if (old_modem_resp) api_.decStrong(old_modem_resp);
-        if (old_net_resp) api_.decStrong(old_net_resp);
-        if (old_network) {
-            api_.decStrong(old_network);
+        for (size_t bi = 0; bi < n_old_binders; ++bi) {
+            if (old_binders[bi]) {
+                api_.decStrong(old_binders[bi]);
+            }
         }
+        stop_clatd_for_slot(s);
+        teardown_slot_wwan_ifaces(s, stale_ifaces, stale_iface_cnt);
         if (hub_) {
+            fail_detached_queued_sms_unlocked(aborted_sms, n_aborted_sms, kHrilErrRadioNotAvailable);
+            for (size_t wk = 0; wk < n_aborted_pdp_waiters; ++wk) {
+                const CoalescedPdpWaiter &w = aborted_pdp_waiters[wk];
+                if (w.client_fd < 0) continue;
+                struct dijun_ril_pdp_list_msg em {};
+                em.base = {w.slot, w.ril_serial, w.ril_request, kHrilErrRadioNotAvailable};
+                (void)hub_->SendResp(w.client_fd, w.seq_id, w.opcode, 0, &em, sizeof(em));
+            }
             for (size_t ai = 0; ai < n_aborted_nr; ++ai) {
                 const NrOptionTxn &ab = aborted_nr[ai];
                 if (ab.client_fd < 0) continue;
@@ -8439,10 +11122,28 @@ private:
         pthread_mutex_unlock(&mu_);
     }
 
+    AIBinder *retain_binder_locked(AIBinder *b)
+    {
+        if (b && api_.incStrong) {
+            api_.incStrong(b);
+        }
+        return b;
+    }
+
     AIBinder *retain_slot_network_locked(int s)
     {
         if (s < 0 || s > 1) return nullptr;
         AIBinder *b = slots_[s].network;
+        if (b && api_.incStrong) {
+            api_.incStrong(b);
+        }
+        return b;
+    }
+
+    AIBinder *retain_slot_modem_locked(int s)
+    {
+        if (s < 0 || s > 1) return nullptr;
+        AIBinder *b = slots_[s].modem;
         if (b && api_.incStrong) {
             api_.incStrong(b);
         }
@@ -8629,11 +11330,10 @@ private:
         return true;
     }
 
-    int32_t alloc_pending(int fd, const struct dijun_sc_hdr40 &req_hdr, const uint8_t *payload,
-                          int32_t slot, int32_t ril_req, int32_t ril_serial, bool internal_only)
+    int32_t alloc_pending_locked(int fd, const struct dijun_sc_hdr40 &req_hdr, const uint8_t *payload,
+                                 int32_t slot, int32_t ril_req, int32_t ril_serial, bool internal_only,
+                                 uint64_t client_conn_gen, int64_t now)
     {
-        int64_t now = monotonic_ms();
-        pthread_mutex_lock(&mu_);
         int32_t serial = -1;
         for (size_t i = 0; i < kMaxPending; ++i) {
             if (!pending_[i].used) {
@@ -8643,6 +11343,7 @@ private:
                 ps.used = true;
                 ps.internal_only = internal_only;
                 ps.client_fd = fd;
+                ps.client_conn_gen = client_conn_gen;
                 ps.serial = serial;
                 ps.seq_id = req_hdr.seq_id;
                 ps.opcode = req_hdr.opcode;
@@ -8661,6 +11362,20 @@ private:
                 break;
             }
         }
+        return serial;
+    }
+
+    int32_t alloc_pending(int fd, const struct dijun_sc_hdr40 &req_hdr, const uint8_t *payload,
+                          int32_t slot, int32_t ril_req, int32_t ril_serial, bool internal_only,
+                          uint64_t client_conn_gen = 0)
+    {
+        int64_t now = monotonic_ms();
+        if (client_conn_gen == 0 && !internal_only && fd >= 0 && hub_) {
+            client_conn_gen = hub_->GetClientGen(fd);
+        }
+        pthread_mutex_lock(&mu_);
+        int32_t serial = alloc_pending_locked(fd, req_hdr, payload, slot, ril_req, ril_serial,
+                                              internal_only, client_conn_gen, now);
         pthread_mutex_unlock(&mu_);
         return serial;
     }
@@ -8698,7 +11413,6 @@ private:
         sh.power_on_after_sim_ready_sent = false;
         sh.data_profiles_pushed = false;
         sh.xm_ims_activated = false;
-        sh.nas_sms_auto_applied = false;
         sh.ind_filter_sent = false;
         sh.last_data_allowed = -1;
 
@@ -8708,19 +11422,26 @@ private:
         bool had_phy = false;
         bool had_reg = false;
         bool had_pdp = false;
+        char stale_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+        size_t stale_iface_cnt = 0;
 
         pthread_mutex_lock(&mu_);
+        sh.nas_sms_auto_applied = false;
         had_ims = cache_ims_reg_[s];
         had_cell = (cache_cell_info_[s].valid != 0);
         had_phy = (cache_phy_chnl_[s].count > 0);
         had_reg = (cache_ps_valid_[s] || cache_cs_valid_[s]);
         had_pdp = (cache_pdp_list_[s].count > 0);
+        collect_slot_wwan_ifaces_locked(s, stale_ifaces, &stale_iface_cnt);
         last_ind_filter_[s] = 0;
+        last_ind_filter_valid_[s] = false;
 
         cache_aid_[s][0] = '\0';
         cache_iccid_[s][0] = '\0';
         cache_op_numeric_[s][0] = '\0';
         cache_imsi_[s][0] = '\0';
+        pushed_plmn_[s][0] = '\0';
+        memset(cache_ims_net_impu_[s], 0, sizeof(cache_ims_net_impu_[s]));
         cache_app_type_[s] = 0;
         clear_all_pdn_empty_guards_locked(s);
         cache_ps_valid_[s] = false;
@@ -8735,6 +11456,14 @@ private:
         for (size_t mi = 0; mi < DIJUN_RIL_MAX_PDP_ITEMS; ++mi) {
             pdp_meta_[s][mi] = PdpMetaEntry{};
         }
+        collect_and_clear_deferred_netdev_down_locked(s, stale_ifaces, &stale_iface_cnt);
+        clear_pdp_setup_tracks_for_slot_locked(s);
+        CoalescedPdpWaiter sim_aborted_waiters[kMaxCoalescedPdpWaiters]{};
+        size_t n_sim_aborted_waiters = 0;
+        pop_coalesced_pdp_waiters_for_slot_locked(s, sim_aborted_waiters,
+                                                  kMaxCoalescedPdpWaiters, &n_sim_aborted_waiters);
+        SmsTxQueuedItem sim_aborted_sms[kSmsQueueCap]{};
+        size_t n_sim_aborted_sms = 0;
         for (size_t li = 0; li < kMaxLogicalChannelsPerSlot; ++li) {
             logical_ch_[s][li] = LogicalChannelEntry{};
         }
@@ -8745,18 +11474,27 @@ private:
         mms_pending_setup_count_[s] = 0;
         cache_ims_reg_[s] = false;
         cache_ims_pdn_up_[s] = false;
+        pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+        cache_ims_sms_cfg_[s] = -1;
+        cache_xm_ext_info_[s] = 0;
+        internal_ims_pdn_serial_[s] = 0;
+        internal_ims_pdn_since_ms_[s] = 0;
+        clear_retired_ims_pdn_serials_locked(s);
+        last_ims_reg_err_[s] = 0;
+        xm_ims_sms_over_ip_sent_[s] = -1;
+        xm_imscfg_sms_sent_[s] = -1;
+        xm_sms_probe_state_[s] = 0;
+        xm_sms_probe_ms_[s] = 0;
+        reset_xm_vonr_barrier_locked(s, true);
         ims_try_start_ms_[s] = 0;
         last_ims_reg_try_ms_[s] = 0;
         last_xm_activate_ms_[s] = 0;
         last_xm_activate_nas_[s] = false;
-        sms_tx_inflight_serial_[s] = 0;
-        sms_tx_inflight_multipart_[s] = false;
-        sms_tx_q_head_[s] = 0;
-        sms_tx_q_tail_[s] = 0;
-        sms_tx_q_count_[s] = 0;
-        for (size_t qi = 0; qi < kSmsQueueCap; ++qi) {
-            sms_tx_queue_[s][qi].used = false;
-        }
+        last_rx_sms_is_cdma_[s] = false;
+        last_rx_sms_via_xm_ims_[s] = false;
+        rx_sms_ack_q_head_[s] = 0;
+        rx_sms_ack_q_count_[s] = 0;
+        detach_queued_sms_for_slot_locked(s, sim_aborted_sms, kSmsQueueCap, &n_sim_aborted_sms);
         reset_ims_calls_locked(s);
         cache_cs_call_active_[s] = false;
         cells_snap[0] = cache_cell_info_[0];
@@ -8764,8 +11502,20 @@ private:
         pthread_mutex_unlock(&mu_);
 
         stop_clatd_for_slot(s);
+        teardown_slot_wwan_ifaces(s, stale_ifaces, stale_iface_cnt);
+        if (hub_) {
+            fail_detached_queued_sms_unlocked(sim_aborted_sms, n_sim_aborted_sms, kHrilErrRadioNotAvailable);
+            for (size_t wk = 0; wk < n_sim_aborted_waiters; ++wk) {
+                const CoalescedPdpWaiter &w = sim_aborted_waiters[wk];
+                if (w.client_fd < 0) continue;
+                struct dijun_ril_pdp_list_msg em {};
+                em.base = {w.slot, w.ril_serial, w.ril_request, kHrilErrRadioNotAvailable};
+                (void)hub_->SendResp(w.client_fd, w.seq_id, w.opcode, 0, &em, sizeof(em));
+            }
+        }
         hub_->NotifyAudioCallMode(s, false);
         export_nlp_cells_file(cells_snap);
+        write_ril_status_snapshot(true);
 
         if (had_cell) {
             struct dijun_ril_cell_info_msg cev {};
@@ -8809,12 +11559,21 @@ private:
             bool had_reg = false;
             bool had_ims = false;
             bool had_pdp = false;
+            char stale_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+            size_t stale_iface_cnt = 0;
             pthread_mutex_lock(&mu_);
             had_cell = (cache_cell_info_[s].valid != 0);
             had_phy = (cache_phy_chnl_[s].count > 0);
             had_reg = (cache_ps_valid_[s] || cache_cs_valid_[s]);
             had_ims = cache_ims_reg_[s];
             had_pdp = (cache_pdp_list_[s].count > 0);
+            collect_slot_wwan_ifaces_locked(s, stale_ifaces, &stale_iface_cnt);
+            collect_and_clear_deferred_netdev_down_locked(s, stale_ifaces, &stale_iface_cnt);
+            clear_pdp_setup_tracks_for_slot_locked(s);
+            CoalescedPdpWaiter radio_aborted_waiters[kMaxCoalescedPdpWaiters]{};
+            size_t n_radio_aborted_waiters = 0;
+            pop_coalesced_pdp_waiters_for_slot_locked(s, radio_aborted_waiters,
+                                                      kMaxCoalescedPdpWaiters, &n_radio_aborted_waiters);
             cache_radio_[s] = 0;
             cache_radio_valid_[s] = true;
             cache_ps_valid_[s] = false;
@@ -8835,6 +11594,20 @@ private:
             mms_pending_setup_count_[s] = 0;
             cache_ims_reg_[s] = false;
             cache_ims_pdn_up_[s] = false;
+            cache_xm_ext_info_[s] = 0;
+            pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+            internal_ims_pdn_serial_[s] = 0;
+            internal_ims_pdn_since_ms_[s] = 0;
+            clear_retired_ims_pdn_serials_locked(s);
+            xm_ims_sms_over_ip_sent_[s] = -1;
+            xm_imscfg_sms_sent_[s] = -1;
+            xm_sms_probe_state_[s] = 0;
+            xm_sms_probe_ms_[s] = 0;
+            reset_xm_vonr_barrier_locked(s, true);
+            last_rx_sms_is_cdma_[s] = false;
+            last_rx_sms_via_xm_ims_[s] = false;
+            rx_sms_ack_q_head_[s] = 0;
+            rx_sms_ack_q_count_[s] = 0;
             ims_try_start_ms_[s] = 0;
             reset_ims_calls_locked(s);
             cache_cs_call_active_[s] = false;
@@ -8842,7 +11615,19 @@ private:
             cells_snap[1] = cache_cell_info_[1];
             pthread_mutex_unlock(&mu_);
 
+            stop_clatd_for_slot(s);
+            teardown_slot_wwan_ifaces(s, stale_ifaces, stale_iface_cnt);
+            if (hub_) {
+                for (size_t wk = 0; wk < n_radio_aborted_waiters; ++wk) {
+                    const CoalescedPdpWaiter &w = radio_aborted_waiters[wk];
+                    if (w.client_fd < 0) continue;
+                    struct dijun_ril_pdp_list_msg em {};
+                    em.base = {w.slot, w.ril_serial, w.ril_request, kHrilErrRadioNotAvailable};
+                    (void)hub_->SendResp(w.client_fd, w.seq_id, w.opcode, 0, &em, sizeof(em));
+                }
+            }
             hub_->NotifyAudioCallMode(s, false);
+            write_ril_status_snapshot(true);
             if (had_cell) {
                 export_nlp_cells_file(cells_snap);
                 struct dijun_ril_cell_info_msg cev {};
@@ -8890,10 +11675,8 @@ private:
                 sh.power_on_after_sim_ready_sent = true;
                 if (sh.data && sh.data_resp) {
                     (void)send_data_allowed(s, true);
-                    if (!sh.data_profiles_pushed) {
-                        sh.data_profiles_pushed = true;
-                        (void)send_data_profile(s);
-                    }
+                    send_internal_imsi_and_operator_poll(s);
+                    (void)maybe_push_data_profile_for_plmn(s, false);
                 }
                 if (bridge_ims_is_enabled()) {
                     ensure_ims_pdn_and_reg(s);
@@ -9051,6 +11834,7 @@ private:
                 cache_aid_[ps.slot][0] = '\0';
                 cache_iccid_[ps.slot][0] = '\0';
                 cache_app_type_[ps.slot] = 0;
+                sim_swap_pending_ready_[ps.slot] = false;
                 pthread_mutex_unlock(&mu_);
                 handle_slot_sim_absent_cleanup(ps.slot);
                 if (prev_sim != kSimNotInserted) {
@@ -9175,26 +11959,38 @@ private:
                     }
                     int32_t prev_sim = kSimNotInserted;
                     bool iccid_swapped = false;
+                    bool swap_ready_transition = false;
                     pthread_mutex_lock(&mu_);
                     prev_sim = cache_sim_[ps.slot];
                     if (card_state != 0 && is_valid_iccid_str(m.iccid) &&
                         last_seen_iccid_[ps.slot][0] != '\0' &&
                         strcmp(last_seen_iccid_[ps.slot], m.iccid) != 0) {
                         iccid_swapped = true;
+                        /* P1-14: Never overwrite last_seen_iccid_ before cleanup runs;
+                         * record pending ready transition even when new SIM is PIN/PUK/LOCKED. */
+                        sim_swap_pending_ready_[ps.slot] = true;
                     }
-                    cache_sim_[ps.slot] = m.sim_state;
-                    cache_sim_probed_[ps.slot] = true;
-                    cache_app_type_[ps.slot] = m.sim_type;
-                    if (card_state == 0) {
-                        cache_aid_[ps.slot][0] = '\0';
-                        cache_iccid_[ps.slot][0] = '\0';
-                    } else {
-                        if (sel_aid[0]) {
-                            copy_str(cache_aid_[ps.slot], sizeof(cache_aid_[ps.slot]), sel_aid);
-                        }
-                        if (is_valid_iccid_str(m.iccid)) {
-                            copy_str(cache_iccid_[ps.slot], sizeof(cache_iccid_[ps.slot]), m.iccid);
-                            copy_str(last_seen_iccid_[ps.slot], sizeof(last_seen_iccid_[ps.slot]), m.iccid);
+                    if (!iccid_swapped) {
+                        cache_sim_[ps.slot] = m.sim_state;
+                        cache_sim_probed_[ps.slot] = true;
+                        cache_app_type_[ps.slot] = m.sim_type;
+                        if (card_state == 0) {
+                            cache_aid_[ps.slot][0] = '\0';
+                            cache_iccid_[ps.slot][0] = '\0';
+                            sim_swap_pending_ready_[ps.slot] = false;
+                        } else {
+                            if (sel_aid[0]) {
+                                copy_str(cache_aid_[ps.slot], sizeof(cache_aid_[ps.slot]), sel_aid);
+                            }
+                            if (is_valid_iccid_str(m.iccid)) {
+                                copy_str(cache_iccid_[ps.slot], sizeof(cache_iccid_[ps.slot]), m.iccid);
+                                copy_str(last_seen_iccid_[ps.slot], sizeof(last_seen_iccid_[ps.slot]), m.iccid);
+                            }
+                            if (m.sim_state == kSimReady && sim_swap_pending_ready_[ps.slot]) {
+                                sim_swap_pending_ready_[ps.slot] = false;
+                                swap_ready_transition = true;
+                                sim_hotplug_recovery_count_[ps.slot]++;
+                            }
                         }
                     }
                     pthread_mutex_unlock(&mu_);
@@ -9204,22 +12000,33 @@ private:
                                  ps.slot, m.sim_state, m.sim_type, gsm_idx, strlen(sel_aid), iccid_swapped ? 1 : 0);
                     }
 
-                    /* SIM Hot-Plug Zero-Reboot Recovery:
-                     * If a different SIM card (new ICCID) is hot-swapped into the slot without
-                     * an intermediate SIM_ABSENT window, purge stale AID/IMSI/PDP/IMS state first. */
-                    if (iccid_swapped && m.sim_state == kSimReady) {
+                    /* + P1-14 SIM Hot-Plug Zero-Reboot Recovery:
+                     * On ANY ICCID change (PIN/PUK/NetworkLock/NotReady OR READY), immediately bump
+                     * slot SMS generation and purge stale AID/IMSI/PDP/IMS/SMS queue state before
+                     * committing the new SIM identity. */
+                    if (iccid_swapped) {
                         handle_slot_sim_absent_cleanup(ps.slot);
                         pthread_mutex_lock(&mu_);
-                        cache_sim_[ps.slot] = kSimReady;
+                        cache_sim_[ps.slot] = m.sim_state;
+                        cache_sim_probed_[ps.slot] = true;
                         cache_app_type_[ps.slot] = m.sim_type;
                         if (sel_aid[0]) copy_str(cache_aid_[ps.slot], sizeof(cache_aid_[ps.slot]), sel_aid);
                         if (is_valid_iccid_str(m.iccid)) {
                             copy_str(cache_iccid_[ps.slot], sizeof(cache_iccid_[ps.slot]), m.iccid);
                             copy_str(last_seen_iccid_[ps.slot], sizeof(last_seen_iccid_[ps.slot]), m.iccid);
                         }
-                        sim_hotplug_recovery_count_[ps.slot]++;
+                        if (m.sim_state == kSimReady) {
+                            sim_swap_pending_ready_[ps.slot] = false;
+                            swap_ready_transition = true;
+                            sim_hotplug_recovery_count_[ps.slot]++;
+                        }
                         pthread_mutex_unlock(&mu_);
+                        if (m.sim_state != kSimReady && m.sim_state != kSimNotInserted) {
+                            hub_->BroadcastEvent(DIJUN_RIL_EVT_SIM_STATUS_CHANGED, &m, sizeof(m));
+                        }
                     }
+
+                    const bool swapped_or_pending = iccid_swapped || swap_ready_transition;
 
                     /* Dual-SIM: Once SIM READY (OHOS 1) is confirmed on slot0 OR slot1,
                      * activate UICC applications, radio power, data profiles, reg poll, and IMS! */
@@ -9231,9 +12038,9 @@ private:
                     }
                     if (m.sim_state == kSimReady) {
                         SlotHandle &sh = slots_[ps.slot];
-                        bool do_uicc = !sh.uicc_apps_enabled_sent || iccid_swapped;
-                        bool do_pwr = !sh.power_on_after_sim_ready_sent || iccid_swapped;
-                        if (prev_sim == kSimNotInserted && !iccid_swapped) {
+                        bool do_uicc = !sh.uicc_apps_enabled_sent || swapped_or_pending;
+                        bool do_pwr = !sh.power_on_after_sim_ready_sent || swapped_or_pending;
+                        if (prev_sim == kSimNotInserted && !swapped_or_pending) {
                             pthread_mutex_lock(&mu_);
                             sim_hotplug_recovery_count_[ps.slot]++;
                             pthread_mutex_unlock(&mu_);
@@ -9246,15 +12053,17 @@ private:
                             sh.power_on_after_sim_ready_sent = true;
                             (void)send_radio_power(ps.slot, true);
                         }
-                        if (prev_sim != kSimReady || iccid_swapped) {
+                        if (prev_sim != kSimReady || swapped_or_pending) {
                             hub_->BroadcastEvent(DIJUN_RIL_EVT_SIM_STATUS_CHANGED, &m, sizeof(m));
                         }
-                        if (sh.data && sh.data_resp && (!sh.data_profiles_pushed || iccid_swapped)) {
-                            sh.data_profiles_pushed = true;
-                            sh.last_data_allowed = 1;
-                            (void)send_data_allowed(ps.slot, true);
-                            (void)send_data_profile(ps.slot);
+                        if (sh.data && sh.data_resp) {
+                            if (sh.last_data_allowed <= 0 || swapped_or_pending) {
+                                sh.last_data_allowed = 1;
+                                (void)send_data_allowed(ps.slot, true);
+                            }
+                            (void)maybe_push_data_profile_for_plmn(ps.slot, swapped_or_pending);
                         }
+                        send_internal_imsi_and_operator_poll(ps.slot);
                         send_internal_reg_status_poll(ps.slot);
                         if (bridge_ims_is_enabled()) {
                             ensure_ims_pdn_and_reg(ps.slot);
@@ -9266,7 +12075,6 @@ private:
                 hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &m, sizeof(m));
             }
         } else if (code == 11u) { /* getImsiForAppResponse */
-            if (ps.internal_only || ps.client_fd < 0) return 0;
             struct dijun_ril_string_msg m {};
             m.base = {ps.slot, ps.ril_serial, ps.ril_request, hril_err};
             if (hril_err == 0) {
@@ -9287,12 +12095,19 @@ private:
                              ps.slot, ri.error);
                 }
             }
-            if (hril_err == 0 && m.text[0]) {
+            if (m.base.hril_error == kHrilErrSuccess && m.text[0]) {
                 pthread_mutex_lock(&mu_);
                 copy_str(cache_imsi_[ps.slot], sizeof(cache_imsi_[ps.slot]), m.text);
                 pthread_mutex_unlock(&mu_);
+                (void)maybe_push_data_profile_for_plmn(ps.slot, false);
+                if (bridge_ims_is_enabled()) {
+                    ensure_ims_pdn_and_reg(ps.slot);
+                }
             }
-            hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &m, sizeof(m));
+            if (!ps.internal_only && ps.client_fd >= 0) {
+                hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &m, sizeof(m));
+            }
+            memset(&m, 0, sizeof(m));
         } else if (code == 15u) { /* iccIoForAppResponse (verified 0x2627c: mov w1,#0xf) */
             if (ps.internal_only || ps.client_fd < 0) return 0;
             struct dijun_ril_sim_io_resp m {};
@@ -9901,32 +12716,121 @@ private:
                 if (parse_reg_state_result(in, &ev, &cell_ev)) {
                     struct dijun_ril_cell_info_msg cells_snap[2]{};
                     bool emit_cell = false;
+                    bool ims_tech_sync = false;
+                    bool check_iwlan_heal = false;
+                    int32_t ims_tech_new = DIJUN_IMS_REG_TECH_LTE;
+                    const int rs = clamp_slot(ps.slot);
                     pthread_mutex_lock(&mu_);
+                    const bool was_5g_sa_no_cs = is_5g_sa_without_cs_locked(rs);
                     if (code == 8u) {
-                        cache_ps_reg_[ps.slot] = ev;
-                        cache_ps_valid_[ps.slot] = true;
+                        cache_ps_reg_[rs] = ev;
+                        cache_ps_valid_[rs] = true;
+                        if (cache_ims_reg_[rs] && (ev.reg_status == 1 || ev.reg_status == 5)) {
+                            if (cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_IWLAN) {
+                                check_iwlan_heal = true;
+                            } else if (cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_LTE ||
+                                       cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_NR) {
+                                int32_t mapped = ps_ohos_ims_tech_locked(rs);
+                                if (mapped != cache_ims_tech_[rs]) {
+                                    cache_ims_tech_[rs] = mapped;
+                                    ims_tech_new = mapped;
+                                    ims_tech_sync = true;
+                                }
+                            }
+                        }
                     } else {
-                        cache_cs_reg_[ps.slot] = ev;
-                        cache_cs_valid_[ps.slot] = true;
+                        cache_cs_reg_[rs] = ev;
+                        cache_cs_valid_[rs] = true;
+                    }
+                    {
+                        const SmsDomainSnapshot net_snap = capture_sms_domain_snapshot_locked(rs);
+                        const bool now_5g_sa_no_cs = net_snap.is_5g_sa_without_cs;
+                        if (!was_5g_sa_no_cs && now_5g_sa_no_cs && xm_sms_probe_state_[rs] == 2) {
+                            /* Cross-RAT return to 5G SA (e.g. post-EPSFB 4G -> 5G SA): allow fresh probe
+                             * without disturbing in-place 5G SA carrier revoke (was_5g_sa_no_cs == true). */
+                            xm_sms_probe_state_[rs] = 0;
+                            xm_sms_probe_ms_[rs] = 0;
+                        } else if (!now_5g_sa_no_cs && xm_sms_probe_state_[rs] == 1) {
+                            xm_sms_probe_state_[rs] = 0;
+                            xm_sms_probe_ms_[rs] = 0;
+                        }
+                        const SmsDomainSnapshot post_snap = capture_sms_domain_snapshot_locked(rs);
+                        if (!ims_tech_sync && post_snap.ims_reg) {
+                            if (post_snap.probe_state == 0 &&
+                                !post_snap.xm_sms_ready &&
+                                post_snap.should_enable_ims_sms) {
+                                ims_tech_new = cache_ims_tech_[rs]
+                                                   ? cache_ims_tech_[rs]
+                                                   : ps_ohos_ims_tech_locked(rs);
+                                ims_tech_sync = true;
+                            } else if (was_5g_sa_no_cs && !now_5g_sa_no_cs &&
+                                       (xm_ims_sms_over_ip_sent_[rs] == 1 ||
+                                        xm_imscfg_sms_sent_[rs] == 1) &&
+                                       !post_snap.should_enable_ims_sms) {
+                                /* Left 5G SA (4G LTE / LTE-CA / 5G NSA / 2G-3G CS): withdraw stale
+                                 * sms_over_ip=1 and refresh OHOS NO_SMS_CAP flag immediately. */
+                                ims_tech_new = cache_ims_tech_[rs]
+                                                   ? cache_ims_tech_[rs]
+                                                   : ps_ohos_ims_tech_locked(rs);
+                                ims_tech_sync = true;
+                            }
+                        }
                     }
                     if (cell_ev.valid) {
-                        if (cache_signal_valid_[ps.slot]) {
-                            cell_ev.rsrp = (cell_ev.rat_type == 6) ? cache_signal_[ps.slot].nr_rsrp
-                                                                   : cache_signal_[ps.slot].lte_rsrp;
-                            cell_ev.rsrq_or_sinr = (cell_ev.rat_type == 6) ? cache_signal_[ps.slot].nr_sinr
-                                                                           : cache_signal_[ps.slot].lte_rsrq;
+                        if (cache_signal_valid_[rs]) {
+                            cell_ev.rsrp = (cell_ev.rat_type == 6) ? cache_signal_[rs].nr_rsrp
+                                                                   : cache_signal_[rs].lte_rsrp;
+                            cell_ev.rsrq_or_sinr = (cell_ev.rat_type == 6) ? cache_signal_[rs].nr_sinr
+                                                                           : cache_signal_[rs].lte_rsrq;
                         }
-                        cache_cell_info_[ps.slot] = cell_ev;
+                        cache_cell_info_[rs] = cell_ev;
                         cells_snap[0] = cache_cell_info_[0];
                         cells_snap[1] = cache_cell_info_[1];
                         emit_cell = true;
                     }
                     pthread_mutex_unlock(&mu_);
+                    if (check_iwlan_heal && !probe_wifi_iwlan_active()) {
+                        bool healed = false;
+                        uint32_t filt_cnt = 0;
+                        pthread_mutex_lock(&mu_);
+                        if (cache_ims_reg_[rs] &&
+                            cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_IWLAN) {
+                            int32_t mapped = sanitize_ohos_ims_reg_tech_locked(
+                                rs, true, DIJUN_IMS_REG_TECH_IWLAN, false, &healed);
+                            cache_ims_tech_[rs] = mapped;
+                            ims_tech_new = mapped;
+                            ims_tech_sync = true;
+                            filt_cnt = ims_vowifi_filtered_[rs];
+                        }
+                        pthread_mutex_unlock(&mu_);
+                        if (healed) {
+                            RIL_LOGI("[IMS-TECH-GUARD] slot=%d PS poll healed stale IWLAN -> tech=%d (wifi_active=0, count=%u)",
+                                     rs, ims_tech_new, filt_cnt);
+                        }
+                    }
                     hub_->BroadcastEvent(DIJUN_RIL_EVT_NET_REG_CHANGED, &ev, sizeof(ev));
+                    if (ims_tech_sync) {
+                        broadcast_ims_reg_state(ps.slot, true, ims_tech_new, true, true);
+                    }
                     if (emit_cell) {
                         cell_ev.base.slot_id = ps.slot;
                         export_nlp_cells_file(cells_snap);
                         hub_->BroadcastEvent(DIJUN_RIL_EVT_CELL_INFO_CHANGED, &cell_ev, sizeof(cell_ev));
+                        (void)maybe_push_data_profile_for_plmn(ps.slot, false);
+                    }
+                }
+            } else if (code == 11u && hril_err == 0) { /* internal getOperatorResponse */
+                char op_long[64]{}, op_short[64]{}, op_num[16]{};
+                read_parcel_cstr(api_, in, op_long, sizeof(op_long));
+                read_parcel_cstr(api_, in, op_short, sizeof(op_short));
+                read_parcel_cstr(api_, in, op_num, sizeof(op_num));
+                if (op_num[0] != '\0') {
+                    pthread_mutex_lock(&mu_);
+                    copy_str(cache_op_numeric_[ps.slot], sizeof(cache_op_numeric_[ps.slot]), op_num);
+                    pthread_mutex_unlock(&mu_);
+                    (void)maybe_push_data_profile_for_plmn(ps.slot, false);
+                    if (bridge_ims_is_enabled()) {
+                        ensure_ims_pdn_and_reg(ps.slot);
                     }
                 }
             }
@@ -9961,32 +12865,44 @@ private:
             NrOptionTxn &tx = nr_opt_txns_[ps.nr_txn_id];
             if (tx.used && tx.gen == ps.nr_txn_gen && tx.slot == ps.slot &&
                 tx.is_set == !is_get) {
+                int32_t eff_radio_err = (code == expected_code && ps.slot == slot) ? ri.error : -1;
                 if (expected_dc) {
                     tx.dc_done = true;
                     tx.dc_err = leg_err;
+                    tx.dc_radio_err = eff_radio_err;
                     tx.dc_enabled = en;
                 } else {
                     tx.n1_done = true;
                     tx.n1_err = leg_err;
+                    tx.n1_radio_err = eff_radio_err;
                     tx.n1_enabled = en;
                 }
                 if (tx.dc_done && tx.n1_done) {
                     snap = tx;
                     tx.used = false;
                     emit = true;
-                    if (snap.dc_err == kHrilErrSuccess && snap.n1_err == kHrilErrSuccess) {
+                    bool dc_ok = (snap.dc_err == kHrilErrSuccess);
+                    bool n1_ok = (snap.n1_err == kHrilErrSuccess);
+                    bool dc_unsupp = (!dc_ok && snap.dc_radio_err == 6);
+                    bool n1_unsupp = (!n1_ok && snap.n1_radio_err == 6);
+                    if ((dc_ok && n1_ok) || (dc_ok && n1_unsupp) || (n1_ok && dc_unsupp)) {
                         if (is_get) {
-                            out_mode = (snap.dc_enabled && snap.n1_enabled) ? 3
-                                       : (snap.n1_enabled ? 2 : (snap.dc_enabled ? 1 : 0));
+                            bool eff_dc = dc_ok ? snap.dc_enabled : cache_dc_enabled_[snap.slot];
+                            bool eff_n1 = n1_ok ? snap.n1_enabled : cache_n1_enabled_[snap.slot];
+                            out_mode = (eff_dc && eff_n1) ? 3
+                                       : (eff_n1 ? 2 : (eff_dc ? 1 : 0));
                             cache_nr_option_mode_[snap.slot] = out_mode;
-                            cache_dc_enabled_[snap.slot] = snap.dc_enabled;
-                            cache_n1_enabled_[snap.slot] = snap.n1_enabled;
+                            if (dc_ok) cache_dc_enabled_[snap.slot] = snap.dc_enabled;
+                            if (n1_ok) cache_n1_enabled_[snap.slot] = snap.n1_enabled;
                             cache_nr_option_valid_[snap.slot] = true;
                             ++nr_opt_cache_gen_[snap.slot];
                         } else {
-                            cache_nr_option_mode_[snap.slot] = snap.target_mode;
-                            cache_dc_enabled_[snap.slot] = snap.want_nsa;
-                            cache_n1_enabled_[snap.slot] = snap.want_sa;
+                            bool eff_dc = dc_ok ? snap.want_nsa : cache_dc_enabled_[snap.slot];
+                            bool eff_n1 = n1_ok ? snap.want_sa : cache_n1_enabled_[snap.slot];
+                            cache_dc_enabled_[snap.slot] = eff_dc;
+                            cache_n1_enabled_[snap.slot] = eff_n1;
+                            cache_nr_option_mode_[snap.slot] =
+                                (eff_dc && eff_n1) ? 3 : (eff_n1 ? 2 : (eff_dc ? 1 : 0));
                             cache_nr_option_valid_[snap.slot] = true;
                             ++nr_opt_cache_gen_[snap.slot];
                         }
@@ -10045,6 +12961,22 @@ private:
             release_retained_binder(net_binder);
             if (emit) {
                 if (is_get) {
+                    bool log_nr = false;
+                    int ns = clamp_slot(snap.slot);
+                    pthread_mutex_lock(&mu_);
+                    if (!last_nr_opt_log_valid_[ns] || last_nr_opt_log_mode_[ns] != out_mode ||
+                        last_nr_opt_log_err_[ns] != out_err) {
+                        last_nr_opt_log_valid_[ns] = true;
+                        last_nr_opt_log_mode_[ns] = out_mode;
+                        last_nr_opt_log_err_[ns] = out_err;
+                        log_nr = true;
+                    }
+                    pthread_mutex_unlock(&mu_);
+                    if (log_nr) {
+                        RIL_LOGI("[NR-OPT] slot=%d GET dc_err=%d dc=%d n1_err=%d n1=%d -> out_mode=%d err=%d",
+                                 snap.slot, snap.dc_err, snap.dc_enabled ? 1 : 0,
+                                 snap.n1_err, snap.n1_enabled ? 1 : 0, out_mode, out_err);
+                    }
                     struct dijun_ril_scalar_msg m {};
                     m.base = {snap.slot, snap.ril_serial, snap.ril_request, out_err};
                     m.value0 = out_mode;
@@ -10114,31 +13046,102 @@ private:
             if (hril_err == 0 && parse_reg_state_result(in, &m, &cell_ev)) {
                 struct dijun_ril_cell_info_msg cells_snap[2]{};
                 bool emit_cell = false;
+                bool ims_tech_sync = false;
+                bool check_iwlan_heal = false;
+                int32_t ims_tech_new = DIJUN_IMS_REG_TECH_LTE;
+                const int rs = clamp_slot(ps.slot);
                 pthread_mutex_lock(&mu_);
+                const bool was_5g_sa_no_cs = is_5g_sa_without_cs_locked(rs);
                 if (code == 8u) {
-                    cache_ps_reg_[ps.slot] = m;
-                    cache_ps_valid_[ps.slot] = true;
+                    cache_ps_reg_[rs] = m;
+                    cache_ps_valid_[rs] = true;
+                    if (cache_ims_reg_[rs] && (m.reg_status == 1 || m.reg_status == 5)) {
+                        if (cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_IWLAN) {
+                            check_iwlan_heal = true;
+                        } else if (cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_LTE ||
+                                   cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_NR) {
+                            int32_t mapped = ps_ohos_ims_tech_locked(rs);
+                            if (mapped != cache_ims_tech_[rs]) {
+                                cache_ims_tech_[rs] = mapped;
+                                ims_tech_new = mapped;
+                                ims_tech_sync = true;
+                            }
+                        }
+                    }
                 } else {
-                    cache_cs_reg_[ps.slot] = m;
-                    cache_cs_valid_[ps.slot] = true;
+                    cache_cs_reg_[rs] = m;
+                    cache_cs_valid_[rs] = true;
+                }
+                {
+                    const SmsDomainSnapshot net_snap = capture_sms_domain_snapshot_locked(rs);
+                    const bool now_5g_sa_no_cs = net_snap.is_5g_sa_without_cs;
+                    if (!was_5g_sa_no_cs && now_5g_sa_no_cs && xm_sms_probe_state_[rs] == 2) {
+                        xm_sms_probe_state_[rs] = 0;
+                        xm_sms_probe_ms_[rs] = 0;
+                    } else if (!now_5g_sa_no_cs && xm_sms_probe_state_[rs] == 1) {
+                        xm_sms_probe_state_[rs] = 0;
+                        xm_sms_probe_ms_[rs] = 0;
+                    }
+                    const SmsDomainSnapshot post_snap = capture_sms_domain_snapshot_locked(rs);
+                    if (!ims_tech_sync && post_snap.ims_reg) {
+                        if (post_snap.probe_state == 0 &&
+                            !post_snap.xm_sms_ready &&
+                            post_snap.should_enable_ims_sms) {
+                            ims_tech_new = cache_ims_tech_[rs]
+                                               ? cache_ims_tech_[rs]
+                                               : ps_ohos_ims_tech_locked(rs);
+                            ims_tech_sync = true;
+                        } else if (was_5g_sa_no_cs && !now_5g_sa_no_cs &&
+                                   (xm_ims_sms_over_ip_sent_[rs] == 1 ||
+                                    xm_imscfg_sms_sent_[rs] == 1) &&
+                                   !post_snap.should_enable_ims_sms) {
+                            ims_tech_new = cache_ims_tech_[rs]
+                                               ? cache_ims_tech_[rs]
+                                               : ps_ohos_ims_tech_locked(rs);
+                            ims_tech_sync = true;
+                        }
+                    }
                 }
                 if (cell_ev.valid) {
-                    if (cache_signal_valid_[ps.slot]) {
-                        cell_ev.rsrp = (cell_ev.rat_type == 6) ? cache_signal_[ps.slot].nr_rsrp
-                                                               : cache_signal_[ps.slot].lte_rsrp;
-                        cell_ev.rsrq_or_sinr = (cell_ev.rat_type == 6) ? cache_signal_[ps.slot].nr_sinr
-                                                                       : cache_signal_[ps.slot].lte_rsrq;
+                    if (cache_signal_valid_[rs]) {
+                        cell_ev.rsrp = (cell_ev.rat_type == 6) ? cache_signal_[rs].nr_rsrp
+                                                               : cache_signal_[rs].lte_rsrp;
+                        cell_ev.rsrq_or_sinr = (cell_ev.rat_type == 6) ? cache_signal_[rs].nr_sinr
+                                                                       : cache_signal_[rs].lte_rsrq;
                     }
-                    cache_cell_info_[ps.slot] = cell_ev;
+                    cache_cell_info_[rs] = cell_ev;
                     cells_snap[0] = cache_cell_info_[0];
                     cells_snap[1] = cache_cell_info_[1];
                     emit_cell = true;
                 }
                 pthread_mutex_unlock(&mu_);
+                if (check_iwlan_heal && !probe_wifi_iwlan_active()) {
+                    bool healed = false;
+                    uint32_t filt_cnt = 0;
+                    pthread_mutex_lock(&mu_);
+                    if (cache_ims_reg_[rs] &&
+                        cache_ims_tech_[rs] == DIJUN_IMS_REG_TECH_IWLAN) {
+                        int32_t mapped = sanitize_ohos_ims_reg_tech_locked(
+                            rs, true, DIJUN_IMS_REG_TECH_IWLAN, false, &healed);
+                        cache_ims_tech_[rs] = mapped;
+                        ims_tech_new = mapped;
+                        ims_tech_sync = true;
+                        filt_cnt = ims_vowifi_filtered_[rs];
+                    }
+                    pthread_mutex_unlock(&mu_);
+                    if (healed) {
+                        RIL_LOGI("[IMS-TECH-GUARD] slot=%d PS resp healed stale IWLAN -> tech=%d (wifi_active=0, count=%u)",
+                                 rs, ims_tech_new, filt_cnt);
+                    }
+                }
+                if (ims_tech_sync) {
+                    broadcast_ims_reg_state(ps.slot, true, ims_tech_new, true, true);
+                }
                 if (emit_cell) {
                     cell_ev.base.slot_id = ps.slot;
                     export_nlp_cells_file(cells_snap);
                     hub_->BroadcastEvent(DIJUN_RIL_EVT_CELL_INFO_CHANGED, &cell_ev, sizeof(cell_ev));
+                    (void)maybe_push_data_profile_for_plmn(ps.slot, false);
                 }
             }
             hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &m, sizeof(m));
@@ -10161,6 +13164,10 @@ private:
                     pthread_mutex_lock(&mu_);
                     copy_str(cache_op_numeric_[ps.slot], sizeof(cache_op_numeric_[ps.slot]), m.numeric);
                     pthread_mutex_unlock(&mu_);
+                    (void)maybe_push_data_profile_for_plmn(ps.slot, false);
+                    if (bridge_ims_is_enabled()) {
+                        ensure_ims_pdn_and_reg(ps.slot);
+                    }
                 }
             }
             hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &m, sizeof(m));
@@ -10619,6 +13626,9 @@ private:
             }
             return false;
         }
+        pthread_mutex_lock(&mu_);
+        rebind_pdp_setup_serial_locked(ps.slot, ps.serial, new_serial);
+        pthread_mutex_unlock(&mu_);
         RIL_LOGW("[ROAM-PDN] slot=%d auto-retrying setupDataCall apn=%s single-stack proto=%s ser=%d",
                  ps.slot, pr.apn, exact_proto, new_serial);
         return true;
@@ -10816,15 +13826,79 @@ private:
             }
         } else {
             reconcile_clatd_for_pdp_item(s, *item, false);
-            if (!has_ipv4_token(item->dns)) {
+            /* R3.2-B: Mirror dual-stack carrier DNS preservation — when carrier already
+             * provides IPv4 DNS in item->dns (e.g. primary+secondary packed space-separated),
+             * NEVER inject foreign 223.5.5.5 into dns_sec! */
+            if (!cur_dns_v4) {
                 copy_str(item->dns, sizeof(item->dns), "114.114.114.114");
-            }
-            if (!has_ipv4_token(item->dns_sec) && !has_ipv6_token(item->dns_sec)) {
                 copy_str(item->dns_sec, sizeof(item->dns_sec), "223.5.5.5");
+            } else if (!has_ipv4_token(item->dns) && has_ipv4_token(item->dns_sec)) {
+                copy_str(item->dns, sizeof(item->dns), item->dns_sec);
+                item->dns_sec[0] = '\0';
             }
         }
-        RIL_LOGI("[MMS-PDN] dns/ipv6 reconcile slot=%d cid=%d type=%s has_v4=%d has_v6=%d dns=%s dns2=%s",
-                 s, item->cid, item->type, v4 ? 1 : 0, v6 ? 1 : 0, item->dns, item->dns_sec);
+        /* Deduplicate dns_sec against primary dns so dual-stack without IPv6 DNS stays clean. */
+        if (item->dns[0] && item->dns_sec[0]) {
+            char dedup_sec[sizeof(item->dns_sec)]{};
+            scan_ip_tokens(item->dns_sec, [&](const char *tok, size_t len) -> bool {
+                char bare[96]{};
+                strip_ip_token_suffix(tok, len, bare, sizeof(bare), nullptr);
+                if (bare[0] && !token_list_contains_bare_ip(item->dns, bare) &&
+                    !token_list_contains_bare_ip(dedup_sec, bare)) {
+                    append_space_token(dedup_sec, sizeof(dedup_sec), bare);
+                }
+                return false;
+            });
+            copy_str(item->dns_sec, sizeof(item->dns_sec), dedup_sec);
+        }
+        /* R3.1-D: Only log dns/ipv6 reconcile when effective PDN fields actually change,
+         * eliminating 1.5s SLAAC ticker log spam while keeping full observability. */
+        uint64_t sig = 14695981039346656037ULL;
+        sig = fnv1a_update_cstr(sig, item->type);
+        sig = fnv1a_update_cstr(sig, item->address);
+        sig = fnv1a_update_cstr(sig, item->gateway);
+        sig = fnv1a_update_cstr(sig, item->dns);
+        sig = fnv1a_update_cstr(sig, item->dns_sec);
+        sig = fnv1a_update_cstr(sig, item->net_port_name);
+        sig ^= static_cast<uint64_t>(static_cast<uint32_t>(item->mtu));
+        sig *= 1099511628211ULL;
+
+        bool log_changed = true;
+        pthread_mutex_lock(&mu_);
+        size_t lidx = DIJUN_RIL_MAX_PDP_ITEMS;
+        for (size_t i = 0; i < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            if (last_dns_log_[s][i].valid && last_dns_log_[s][i].cid == item->cid) {
+                lidx = i;
+                break;
+            }
+            if (!last_dns_log_[s][i].valid && lidx == DIJUN_RIL_MAX_PDP_ITEMS) {
+                lidx = i;
+            }
+        }
+        if (lidx == DIJUN_RIL_MAX_PDP_ITEMS) lidx = 0u;
+        DnsLogSnap &ls = last_dns_log_[s][lidx];
+        if (ls.valid && ls.cid == item->cid && ls.mtu == item->mtu &&
+            ls.sig_hash == sig && strcmp(ls.type, item->type) == 0) {
+            log_changed = false;
+        } else {
+            ls.valid = true;
+            ls.cid = item->cid;
+            ls.mtu = item->mtu;
+            ls.sig_hash = sig;
+            copy_str(ls.type, sizeof(ls.type), item->type);
+        }
+        pthread_mutex_unlock(&mu_);
+        if (log_changed) {
+            RIL_LOGI("[MMS-PDN] dns/ipv6 reconcile slot=%d cid=%d if=%s type=%s mtu=%d has_v4=%d has_v6=%d has_gw=%d has_v6_gw=%d has_dns=%d has_dns2=%d",
+                     s, item->cid,
+                     item->net_port_name[0] ? item->net_port_name : "none",
+                     item->type[0] ? item->type : "none",
+                     item->mtu, v4 ? 1 : 0, v6 ? 1 : 0,
+                     item->gateway[0] ? 1 : 0,
+                     has_ipv6_gw_token(item->gateway) ? 1 : 0,
+                     item->dns[0] ? 1 : 0,
+                     item->dns_sec[0] ? 1 : 0);
+        }
     }
 
     /* BUG-RIL-02: Guard against transient empty vendor.ril.data.pdn_info0= / dataCallListChanged(cnt=0)
@@ -11029,6 +14103,7 @@ private:
         int s = clamp_slot(slot);
         bool has_pure_v6 = false;
         pthread_mutex_lock(&mu_);
+        bool prev_had_ims_item = has_active_ims_pdp_item_locked(s);
         struct dijun_ril_pdp_list_msg &lst = cache_pdp_list_[s];
         memset(&lst, 0, sizeof(lst));
         lst.base = {s, 0, 0, kHrilErrSuccess};
@@ -11047,6 +14122,9 @@ private:
         }
         lst.count = out_n;
         prune_stale_pdp_meta_locked(s);
+        if (prev_had_ims_item && !has_active_ims_pdp_item_locked(s)) {
+            cache_ims_pdn_up_[s] = false;
+        }
         pthread_mutex_unlock(&mu_);
         if (!has_pure_v6) {
             stop_clatd_for_slot(s);
@@ -11063,45 +14141,80 @@ private:
         complete_dds_waiter(ri.serial, ri.error);
 
         bool is_internal_ims_pdn = false;
+        bool is_retired_ims_pdn = false;
+        bool sim_ready_snap = false;
+        PendingImsBearerConfirm pend_bearer{};
         pthread_mutex_lock(&mu_);
+        sim_ready_snap = (cache_sim_[slot] == kSimReady);
         if (ri.serial != 0 && ri.serial == internal_ims_pdn_serial_[slot]) {
             internal_ims_pdn_serial_[slot] = 0;
+            internal_ims_pdn_since_ms_[slot] = 0;
             is_internal_ims_pdn = true;
+            if (pending_ims_bearer_[slot].pending &&
+                (pending_ims_bearer_[slot].pdn_serial == 0 ||
+                 pending_ims_bearer_[slot].pdn_serial == ri.serial)) {
+                pend_bearer = pending_ims_bearer_[slot];
+                pending_ims_bearer_[slot] = PendingImsBearerConfirm{};
+            }
+        } else if (ri.serial != 0 && consume_retired_ims_pdn_serial_locked(slot, ri.serial)) {
+            is_internal_ims_pdn = true;
+            is_retired_ims_pdn = true;
         }
         pthread_mutex_unlock(&mu_);
         if (is_internal_ims_pdn) {
+            if (is_retired_ims_pdn && !sim_ready_snap) {
+                RIL_LOGI("[IMS-LINK] slot=%d dropped retired setupDataCall(ims) resp serial=%d (sim not ready)",
+                         slot, ri.serial);
+                return 0;
+            }
             int32_t hril_err = map_radio_error_to_hril(ri.error);
             struct dijun_ril_pdp_item_wire item {};
             bool parsed = (hril_err == 0 && code == 12u && parse_setup_data_call_result(in, &item));
-            if (parsed && item.active == 2 && item.net_port_name[0]) {
-                (void)ensure_netdev_up(item.net_port_name);
+            int up_rc = 0;
+            bool pdn_ok = (parsed && item.active == 2);
+            if (pdn_ok && item.net_port_name[0]) {
+                up_rc = bring_up_netdev(item.net_port_name);
+                if (up_rc != 0) {
+                    pdn_ok = false;
+                    RIL_LOGW("[IMS-LINK] slot=%d setupDataCall(ims) if=%s bring_up failed rc=%d -> Fail-Closed",
+                             slot, item.net_port_name, up_rc);
+                }
             }
-            if (parsed && item.active == 2) {
-                int32_t ps_rat = 1;
-                bool is_cmcc = false;
+            if (pdn_ok) {
                 pthread_mutex_lock(&mu_);
                 cache_ims_pdn_up_[slot] = true;
                 if (item.cid > 0) {
                     register_pdp_meta_locked(slot, item.cid, "ims", 0x40, 2);
                 }
-                ps_rat = (cache_ps_valid_[slot] && cache_ps_reg_[slot].radio_technology == kTechNr) ? 2 : 1;
-                is_cmcc = is_slot_china_mobile_locked(slot);
                 pthread_mutex_unlock(&mu_);
                 if (item.cid > 0) {
                     (void)upsert_cached_pdp(slot, item);
                 }
-                if (is_cmcc && bridge_ims_is_enabled()) {
-                    broadcast_ims_reg_state(slot, true, ps_rat);
-                }
-            } else {
-                /* Failed IMS PDN (e.g. cause=65535 before PS fully converged): shorten retry to 5s floor */
+            } else if (!is_retired_ims_pdn) {
+                /* Failed IMS PDN (e.g. cause=65535 before PS fully converged, or netdev bring-up err):
+                 * shorten retry to 5s floor without clobbering a newer active IMS PDN on retired resp. */
                 pthread_mutex_lock(&mu_);
+                cache_ims_pdn_up_[slot] = false;
                 last_ims_pdn_req_ms_[slot] = monotonic_ms() - 10000;
                 pthread_mutex_unlock(&mu_);
             }
-            RIL_LOGI("[IMS-LINK] slot=%d setupDataCall(ims) resp radio_err=%d parsed=%d cause=%d cid=%d active=%d if=%s",
-                     slot, ri.error, parsed ? 1 : 0, item.reason, item.cid, item.active,
-                     item.net_port_name[0] ? item.net_port_name : "none");
+            binder_status_t cfm_rc = 0;
+            if (pend_bearer.pending) {
+                int32_t cfm_status = pdn_ok ? 0 : 1;
+                cfm_rc = tx_xm_ims_bearer_state_confirm(slot, pend_bearer.aid, pend_bearer.action, cfm_status);
+                pthread_mutex_lock(&mu_);
+                if (pdn_ok && cfm_rc == 0) {
+                    ims_bearer_cfm_ok_[slot]++;
+                } else {
+                    ims_bearer_cfm_err_[slot]++;
+                }
+                pthread_mutex_unlock(&mu_);
+            }
+            RIL_LOGI("[IMS-LINK] slot=%d setupDataCall(ims) resp retired=%d radio_err=%d parsed=%d cause=%d cid=%d active=%d if=%s up_rc=%d cfm_pend=%d cfm_st=%d cfm_rc=%d",
+                     slot, is_retired_ims_pdn ? 1 : 0, ri.error, parsed ? 1 : 0, item.reason,
+                     item.cid, item.active, item.net_port_name[0] ? item.net_port_name : "none",
+                     up_rc, pend_bearer.pending ? 1 : 0, pdn_ok ? 0 : 1, cfm_rc);
+            write_ril_status_snapshot(true);
             return 0;
         }
 
@@ -11161,42 +14274,88 @@ private:
                 pthread_mutex_unlock(&mu_);
             }
             bool parsed_pdp = parse_setup_data_call_result(in, &m.items[0]);
+            CoalescedPdpWaiter waiters[kMaxCoalescedPdpWaiters]{};
+            size_t n_waiters = 0;
+            bool primary_succeeded = false;
             if (hril_err == 0 && parsed_pdp && m.items[0].active == 2) {
-                m.count = 1;
-                if (m.items[0].net_port_name[0]) {
-                    (void)ensure_netdev_up(m.items[0].net_port_name);
-                }
-                maybe_backfill_pdp_dns(ps.slot, &m.items[0]);
+                const int64_t up_now_ms = monotonic_ms();
+                bool claimed_conflict = false;
+                int32_t conflict_cid = -1;
+                char conflict_if[IFNAMSIZ]{};
                 pthread_mutex_lock(&mu_);
-                reset_pdn_empty_guard_locked(ps.slot, m.items[0].cid);
-                if (explicit_deactivate_cid_[ps.slot] == m.items[0].cid) {
-                    explicit_deactivate_cid_[ps.slot] = -1;
-                    explicit_deactivate_until_ms_[ps.slot] = 0;
-                }
-                if (ps.is_mms_pdp && m.items[0].cid > 0) {
-                    mms_cid_[ps.slot] = m.items[0].cid;
-                    grace_mms_held_[ps.slot] = false;
-                    grace_mms_deadline_ms_[ps.slot] = 0;
-                }
-                if (m.items[0].cid > 0 && ps.payload_len >= sizeof(struct dijun_ril_activate_pdp_req)) {
-                    struct dijun_ril_activate_pdp_req meta_pr {};
-                    memcpy(&meta_pr, ps.payload, sizeof(meta_pr));
-                    sanitize_pdp_req(&meta_pr);
-                    int32_t meta_bmp = infer_apn_types_bitmap(meta_pr.apn, meta_pr.base.arg0);
-                    int32_t meta_prof = resolve_mtk_data_profile_id(meta_pr.apn, meta_pr.cid, meta_bmp);
-                    register_pdp_meta_locked(ps.slot, m.items[0].cid, meta_pr.apn, meta_bmp, meta_prof);
+                const int32_t exp_cid = (up_now_ms < explicit_deactivate_until_ms_[ps.slot])
+                                            ? explicit_deactivate_cid_[ps.slot] : -1;
+                claimed_conflict = find_claimed_active_pdp_conflict_locked(
+                    ps.slot, m.items[0].cid, m.items[0].net_port_name, exp_cid,
+                    &conflict_cid, conflict_if, sizeof(conflict_if));
+                if (claimed_conflict) {
+                    clear_pdp_setup_inflight_locked(ps.slot, ps.serial);
+                    pop_coalesced_pdp_waiters_locked(ps.serial, waiters, kMaxCoalescedPdpWaiters, &n_waiters);
+                    setup_pdp_collision_reject_cnt_[ps.slot] += static_cast<uint32_t>(1u + n_waiters);
                 }
                 pthread_mutex_unlock(&mu_);
-                RIL_LOGI("[MMS-PDN] setupDataCallResponse slot=%d err=%d cause=%d cid=%d active=%d if=%s mtu=%d type=%s has_v4=%d has_v6=%d has_gw=%d has_dns=%d",
-                         ps.slot, hril_err, m.items[0].reason, m.items[0].cid,
-                         m.items[0].active, m.items[0].net_port_name, m.items[0].mtu,
-                         m.items[0].type,
-                         has_ipv4_token(m.items[0].address) ? 1 : 0,
-                         has_ipv6_token(m.items[0].address) ? 1 : 0,
-                         m.items[0].gateway[0] ? 1 : 0,
-                         m.items[0].dns[0] ? 1 : 0);
-                struct dijun_ril_pdp_list_msg ev = upsert_cached_pdp(ps.slot, m.items[0]);
-                hub_->BroadcastEvent(DIJUN_RIL_EVT_DATA_CALL_CHANGED, &ev, sizeof(ev));
+                if (claimed_conflict) {
+                    int32_t in_cid = m.items[0].cid;
+                    char in_if[IFNAMSIZ]{};
+                    copy_str(in_if, sizeof(in_if), m.items[0].net_port_name);
+                    m = make_dup_pdn_reject_msg(ps.slot, ps.ril_serial, ps.ril_request);
+                    RIL_LOGW("[MMS-PDN] setupDataCallResponse collision-reject(claimed-wwan) slot=%d in_cid=%d in_if=%s conflicts_with=%d/%s waiters=%zu -> reason=%d",
+                             ps.slot, in_cid, in_if[0] ? in_if : "none",
+                             conflict_cid, conflict_if[0] ? conflict_if : "none",
+                             n_waiters, m.items[0].reason);
+                } else {
+                    primary_succeeded = true;
+                    m.count = 1;
+                    if (m.items[0].net_port_name[0]) {
+                        (void)ensure_netdev_up(m.items[0].net_port_name);
+                    }
+                    maybe_backfill_pdp_dns(ps.slot, &m.items[0]);
+                    /* R2 fix: upsert cache_pdp_list_ BEFORE publishing last_cid in pdp_setup_tracks_
+                     * so concurrent setupDataCall collision guard never misses the newly active CID. */
+                    struct dijun_ril_pdp_list_msg ev = upsert_cached_pdp(ps.slot, m.items[0]);
+                    pthread_mutex_lock(&mu_);
+                    reset_pdn_empty_guard_locked(ps.slot, m.items[0].cid);
+                    cancel_deferred_netdev_down_locked(ps.slot, m.items[0].net_port_name);
+                    if (explicit_deactivate_cid_[ps.slot] == m.items[0].cid) {
+                        explicit_deactivate_cid_[ps.slot] = -1;
+                        explicit_deactivate_until_ms_[ps.slot] = 0;
+                    }
+                    if (ps.is_mms_pdp && m.items[0].cid > 0) {
+                        mms_cid_[ps.slot] = m.items[0].cid;
+                        grace_mms_held_[ps.slot] = false;
+                        grace_mms_deadline_ms_[ps.slot] = 0;
+                    }
+                    if (m.items[0].cid > 0 && ps.payload_len >= sizeof(struct dijun_ril_activate_pdp_req)) {
+                        struct dijun_ril_activate_pdp_req meta_pr {};
+                        memcpy(&meta_pr, ps.payload, sizeof(meta_pr));
+                        sanitize_pdp_req(&meta_pr);
+                        int32_t meta_bmp = infer_apn_types_bitmap(meta_pr.apn, meta_pr.base.arg0);
+                        int32_t meta_prof = resolve_mtk_data_profile_id(meta_pr.apn, meta_pr.cid, meta_bmp);
+                        register_pdp_meta_locked(ps.slot, m.items[0].cid, meta_pr.apn, meta_bmp, meta_prof);
+                        record_pdp_setup_success_locked(ps.slot, ps.serial, meta_pr.apn, meta_prof,
+                                                        m.items[0].cid, m.items[0].net_port_name, up_now_ms);
+                    } else if (m.items[0].cid > 0) {
+                        record_pdp_setup_success_locked(ps.slot, ps.serial, nullptr, 0,
+                                                        m.items[0].cid, m.items[0].net_port_name, up_now_ms);
+                    } else {
+                        clear_pdp_setup_inflight_locked(ps.slot, ps.serial);
+                    }
+                    pop_coalesced_pdp_waiters_locked(ps.serial, waiters, kMaxCoalescedPdpWaiters, &n_waiters);
+                    if (n_waiters > 0) {
+                        setup_pdp_collision_reject_cnt_[ps.slot] += static_cast<uint32_t>(n_waiters);
+                    }
+                    pthread_mutex_unlock(&mu_);
+                    RIL_LOGI("[MMS-PDN] setupDataCallResponse slot=%d err=%d cause=%d cid=%d active=%d if=%s mtu=%d type=%s has_v4=%d has_v6=%d has_gw=%d has_v6_gw=%d has_dns=%d waiters_rej=%zu",
+                             ps.slot, hril_err, m.items[0].reason, m.items[0].cid,
+                             m.items[0].active, m.items[0].net_port_name, m.items[0].mtu,
+                             m.items[0].type,
+                             has_ipv4_token(m.items[0].address) ? 1 : 0,
+                             has_ipv6_token(m.items[0].address) ? 1 : 0,
+                             m.items[0].gateway[0] ? 1 : 0,
+                             has_ipv6_gw_token(m.items[0].gateway) ? 1 : 0,
+                             m.items[0].dns[0] ? 1 : 0, n_waiters);
+                    hub_->BroadcastEvent(DIJUN_RIL_EVT_DATA_CALL_CHANGED, &ev, sizeof(ev));
+                }
             } else {
                 /* BUG-RIL-05: 3GPP #50 (IPv4 only) / #51 (IPv6 only) automatic single-stack retry */
                 char req_proto[16]{};
@@ -11214,13 +14373,27 @@ private:
                     retry_setup_data_call_single_stack(ps, retry_proto)) {
                     return 0;
                 }
+                pthread_mutex_lock(&mu_);
+                clear_pdp_setup_inflight_locked(ps.slot, ps.serial);
+                pop_coalesced_pdp_waiters_locked(ps.serial, waiters, kMaxCoalescedPdpWaiters, &n_waiters);
+                pthread_mutex_unlock(&mu_);
                 if (hril_err == 0 && parsed_pdp) {
                     m.count = 1;
                 }
-                RIL_LOGW("[MMS-PDN] setupDataCallResponse slot=%d radio_err=%d hril_err=%d cause=%d",
-                         ps.slot, ri.error, hril_err, parsed_pdp ? m.items[0].reason : -1);
+                RIL_LOGW("[MMS-PDN] setupDataCallResponse slot=%d radio_err=%d hril_err=%d cause=%d waiters=%zu",
+                         ps.slot, ri.error, hril_err, parsed_pdp ? m.items[0].reason : -1, n_waiters);
             }
             hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &m, sizeof(m));
+            for (size_t wk = 0; wk < n_waiters; ++wk) {
+                const CoalescedPdpWaiter &w = waiters[wk];
+                struct dijun_ril_pdp_list_msg wm = primary_succeeded
+                    ? make_dup_pdn_reject_msg(w.slot, w.ril_serial, w.ril_request)
+                    : m;
+                if (!primary_succeeded) {
+                    wm.base = {w.slot, w.ril_serial, w.ril_request, m.base.hril_error};
+                }
+                (void)hub_->SendResp(w.client_fd, w.seq_id, w.opcode, 0, &wm, sizeof(wm));
+            }
         } else {
             struct dijun_ril_resp_base eb {ps.slot, ps.ril_serial, ps.ril_request, hril_err};
             hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &eb, sizeof(eb));
@@ -11250,11 +14423,118 @@ private:
                     ev.count++;
                 }
             }
+            const uint32_t raw_cnt = ev.count;
             filter_grace_mms_from_list(slot, &ev);
             preserve_live_kernel_pdns(slot, &ev);
+            struct dijun_ril_pdp_list_msg prev_snap {};
+            pthread_mutex_lock(&mu_);
+            prev_snap = cache_pdp_list_[slot];
+            pthread_mutex_unlock(&mu_);
             replace_cached_pdp_list(slot, ev);
-            RIL_LOGI("[MMS-PDN] dataCallListChanged slot=%d cnt=%u", slot, ev.count);
+            struct dijun_ril_pdp_list_msg cur_snap {};
+            char dropped_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+            size_t dropped_iface_cnt = 0;
+            size_t deferred_iface_cnt = 0;
+            char probe_if[IFNAMSIZ]{};
+            int32_t log_exp_cid = -1;
+            int32_t log_radio = 0;
+            int32_t log_sim = 0;
+            const int64_t now_ind = monotonic_ms();
+            pthread_mutex_lock(&mu_);
+            cur_snap = cache_pdp_list_[slot];
+            log_radio = cache_radio_[slot];
+            log_sim = cache_sim_[slot];
+            const bool radio_off = (cache_radio_[slot] == 0);
+            const bool sim_absent = (cache_sim_[slot] != kSimReady);
+            log_exp_cid = (now_ind < explicit_deactivate_until_ms_[slot])
+                              ? explicit_deactivate_cid_[slot] : -1;
+            uint32_t ccnt = (cur_snap.count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                ? cur_snap.count : DIJUN_RIL_MAX_PDP_ITEMS;
+            for (uint32_t ci = 0; ci < ccnt; ++ci) {
+                if (cur_snap.items[ci].active != 0 && cur_snap.items[ci].net_port_name[0]) {
+                    cancel_deferred_netdev_down_locked(slot, cur_snap.items[ci].net_port_name);
+                    if (!probe_if[0]) {
+                        copy_str(probe_if, sizeof(probe_if), cur_snap.items[ci].net_port_name);
+                    }
+                }
+            }
+            bool unchanged = (prev_snap.count > 0 || cur_snap.count > 0) &&
+                             pdp_lists_semantically_equal(prev_snap, cur_snap);
+            if (unchanged) {
+                pdp_dup_suppressed_[slot]++;
+            } else {
+                uint32_t pcnt = (prev_snap.count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                    ? prev_snap.count : DIJUN_RIL_MAX_PDP_ITEMS;
+                for (uint32_t pi = 0; pi < pcnt && dropped_iface_cnt < DIJUN_RIL_MAX_PDP_ITEMS; ++pi) {
+                    const auto &pit = prev_snap.items[pi];
+                    if (pit.active == 0 || !pit.net_port_name[0] ||
+                        !is_cellular_netdev_name(pit.net_port_name)) {
+                        continue;
+                    }
+                    bool still_up = false;
+                    for (uint32_t ci = 0; ci < ccnt; ++ci) {
+                        if (cur_snap.items[ci].active != 0 &&
+                            strcmp(cur_snap.items[ci].net_port_name, pit.net_port_name) == 0) {
+                            still_up = true;
+                            break;
+                        }
+                    }
+                    if (!still_up && grace_mms_held_[slot] &&
+                        grace_mms_item_[slot].net_port_name[0] &&
+                        strcmp(grace_mms_item_[slot].net_port_name, pit.net_port_name) == 0) {
+                        still_up = true;
+                    }
+                    if (!still_up) {
+                        invalidate_pdp_setup_recent_cid_locked(slot, pit.cid);
+                        clear_dns_log_snap_locked(slot, pit.cid);
+                        if (!probe_if[0]) {
+                            copy_str(probe_if, sizeof(probe_if), pit.net_port_name);
+                        }
+                        bool explicit_deact = (log_exp_cid == -2) ||
+                                              (pit.cid > 0 && log_exp_cid == pit.cid);
+                        int64_t guard_since = get_pdn_empty_guard_since_locked(slot, pit.cid);
+                        bool guard_expired = (guard_since > 0 && now_ind >= guard_since &&
+                                              (now_ind - guard_since) >= kMaxPdnEmptyGuardHoldMs);
+                        bool deferred_expired =
+                            is_deferred_netdev_down_expired_locked(slot, pit.net_port_name, now_ind, nullptr);
+                        if (explicit_deact || radio_off || sim_absent || guard_expired || deferred_expired) {
+                            cancel_deferred_netdev_down_locked(slot, pit.net_port_name);
+                            bool dup = false;
+                            for (size_t dk = 0; dk < dropped_iface_cnt; ++dk) {
+                                if (strcmp(dropped_ifaces[dk], pit.net_port_name) == 0) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                copy_str(dropped_ifaces[dropped_iface_cnt++], IFNAMSIZ, pit.net_port_name);
+                            }
+                        } else {
+                            /* R3.1-D: Transient cnt=0 / drop MUST NOT immediately clear IFF_UP;
+                             * defer teardown until >= 12s grace expires or explicit/radio/SIM drop. */
+                            arm_deferred_netdev_down_locked(
+                                slot, pit.cid, pit.net_port_name,
+                                (guard_since > 0) ? guard_since : now_ind);
+                            deferred_iface_cnt++;
+                        }
+                    }
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+            const bool live_ip = probe_if[0] ? kernel_netdev_has_live_global_ip(probe_if) : false;
+            if (unchanged) {
+                RIL_LOGI("[MMS-PDN] dataCallListChanged slot=%d raw_cnt=%u cnt=%u exp_cid=%d live_ip=%d unchanged -> dedup suppressed",
+                         slot, raw_cnt, cur_snap.count, log_exp_cid, live_ip ? 1 : 0);
+                return 0;
+            }
+            if (dropped_iface_cnt > 0) {
+                teardown_slot_wwan_ifaces(slot, dropped_ifaces, dropped_iface_cnt);
+            }
+            RIL_LOGI("[MMS-PDN] dataCallListChanged slot=%d raw_cnt=%u cnt=%u exp_cid=%d radio=%d sim=%d drop_now=%zu deferred=%zu live_ip=%d",
+                     slot, raw_cnt, ev.count, log_exp_cid, log_radio, log_sim,
+                     dropped_iface_cnt, deferred_iface_cnt, live_ip ? 1 : 0);
             hub_->BroadcastEvent(DIJUN_RIL_EVT_DATA_CALL_CHANGED, &ev, sizeof(ev));
+            write_ril_status_snapshot(false);
         }
         return 0;
     }
@@ -11489,16 +14769,108 @@ private:
         return 0;
     }
 
-    void set_pending_sms_meta(int32_t serial, uint8_t route_used, bool retried)
+    void detach_queued_sms_for_slot_locked(int32_t s, SmsTxQueuedItem *out_items,
+                                           size_t cap, size_t *out_count)
+    {
+        if (out_count) *out_count = 0;
+        if (s < 0 || s > 1) return;
+        /* Bump slot SMS/SIM generation so any concurrent dequeue/retry from the old SIM fails closed. */
+        ++sms_tx_slot_gen_[s];
+        sms_tx_inflight_serial_[s] = 0;
+        sms_tx_inflight_multipart_[s] = false;
+        size_t n = 0;
+        while (sms_tx_q_count_[s] > 0) {
+            SmsTxQueuedItem &slot_item = sms_tx_queue_[s][sms_tx_q_head_[s]];
+            if (slot_item.used && out_items && n < cap) {
+                out_items[n++] = slot_item;
+            }
+            slot_item.used = false;
+            sms_tx_q_head_[s] = (sms_tx_q_head_[s] + 1) % kSmsQueueCap;
+            sms_tx_q_count_[s]--;
+        }
+        sms_tx_q_head_[s] = 0;
+        sms_tx_q_tail_[s] = 0;
+        sms_tx_q_count_[s] = 0;
+        for (size_t qi = 0; qi < kSmsQueueCap; ++qi) {
+            sms_tx_queue_[s][qi].used = false;
+        }
+        if (out_count) *out_count = n;
+    }
+
+    void fail_detached_queued_sms_unlocked(const SmsTxQueuedItem *items, size_t count, int32_t hril_err)
+    {
+        if (!hub_ || !items || count == 0) return;
+        for (size_t i = 0; i < count; ++i) {
+            const SmsTxQueuedItem &it = items[i];
+            if (!it.used || it.client_fd < 0) continue;
+            struct dijun_ril_sms_resp_msg rm {};
+            rm.base = {it.slot, it.sms_req.base.ril_serial, it.sms_req.base.ril_request, hril_err};
+            rm.msg_ref = 0;
+            rm.err_code = hril_err;
+            (void)hub_->SendResp(it.client_fd, it.req_hdr.seq_id, it.req_hdr.opcode, 0,
+                                 &rm, sizeof(rm), it.client_conn_gen);
+        }
+    }
+
+    bool has_pending_serial_locked(int32_t serial) const
+    {
+        for (size_t i = 0; i < kMaxPending; ++i) {
+            if (pending_[i].used && pending_[i].serial == serial) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool set_pending_sms_submit_state_locked(int32_t serial, SmsSubmitState state)
+    {
+        for (size_t i = 0; i < kMaxPending; ++i) {
+            if (pending_[i].used && pending_[i].serial == serial) {
+                pending_[i].sms_submit_state = state;
+                pending_[i].sms_submitted = (state == SmsSubmitState::kSubmitted);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool mark_pending_sms_submitted(int32_t serial)
     {
         pthread_mutex_lock(&mu_);
+        bool found = set_pending_sms_submit_state_locked(serial, SmsSubmitState::kSubmitted);
+        pthread_mutex_unlock(&mu_);
+        return found;
+    }
+
+    void set_pending_sms_meta_locked(int32_t serial, uint8_t route_used, bool retried,
+                                     SmsOrigFamily orig_family = SmsOrigFamily::kUnknown,
+                                     uint64_t slot_gen = 0,
+                                     SmsSubmitState submit_state = SmsSubmitState::kUnsubmitted)
+    {
         for (size_t i = 0; i < kMaxPending; ++i) {
             if (pending_[i].used && pending_[i].serial == serial) {
                 pending_[i].sms_route_used = route_used;
                 pending_[i].sms_retried = retried;
+                pending_[i].sms_submit_state = submit_state;
+                pending_[i].sms_submitted = (submit_state == SmsSubmitState::kSubmitted);
+                if (orig_family != SmsOrigFamily::kUnknown) {
+                    pending_[i].sms_orig_family = orig_family;
+                }
+                if (slot_gen != 0) {
+                    pending_[i].sms_slot_gen = slot_gen;
+                }
                 break;
             }
         }
+    }
+
+    void set_pending_sms_meta(int32_t serial, uint8_t route_used, bool retried,
+                              SmsOrigFamily orig_family = SmsOrigFamily::kUnknown,
+                              uint64_t slot_gen = 0,
+                              SmsSubmitState submit_state = SmsSubmitState::kUnsubmitted)
+    {
+        pthread_mutex_lock(&mu_);
+        set_pending_sms_meta_locked(serial, route_used, retried, orig_family, slot_gen, submit_state);
         pthread_mutex_unlock(&mu_);
     }
 
@@ -11530,6 +14902,11 @@ private:
     {
         int32_t serial = -1;
         pthread_mutex_lock(&mu_);
+        if (orig.slot >= 0 && orig.slot <= 1 &&
+            orig.sms_slot_gen != 0 && sms_tx_slot_gen_[orig.slot] != orig.sms_slot_gen) {
+            pthread_mutex_unlock(&mu_);
+            return -1;
+        }
         for (size_t i = 0; i < kMaxPending; ++i) {
             if (!pending_[i].used) {
                 serial = ++next_serial_;
@@ -11540,6 +14917,8 @@ private:
                 ps.created_ms = monotonic_ms();
                 ps.sms_route_used = new_route;
                 ps.sms_retried = retried;
+                ps.sms_submitted = false;
+                ps.sms_submit_state = SmsSubmitState::kInFlight;
                 if (orig.slot >= 0 && orig.slot <= 1 &&
                     sms_tx_inflight_serial_[orig.slot] == orig.serial) {
                     sms_tx_inflight_serial_[orig.slot] = serial;
@@ -11554,9 +14933,15 @@ private:
     void drain_next_queued_sms(int32_t s)
     {
         if (s < 0 || s > 1) return;
+        struct ScopedBinderRefLocal {
+            AidlRadioV3Client *self;
+            AIBinder *b;
+            ~ScopedBinderRefLocal() { if (b) self->release_retained_binder(b); }
+        };
         for (;;) {
             SmsTxQueuedItem item{};
             bool dequeued = false;
+            bool stale_gen = false;
             pthread_mutex_lock(&mu_);
             if (sms_tx_inflight_serial_[s] == 0 && sms_tx_q_count_[s] > 0) {
                 item = sms_tx_queue_[s][sms_tx_q_head_[s]];
@@ -11564,60 +14949,191 @@ private:
                 sms_tx_q_head_[s] = (sms_tx_q_head_[s] + 1) % kSmsQueueCap;
                 sms_tx_q_count_[s]--;
                 dequeued = true;
+                if (item.slot_gen != 0 && item.slot_gen != sms_tx_slot_gen_[s]) {
+                    stale_gen = true;
+                } else {
+                    /* Reserve slot serial sentinel (-1) while re-evaluating snapshot & pending slot */
+                    sms_tx_inflight_serial_[s] = -1;
+                }
             }
             pthread_mutex_unlock(&mu_);
             if (!dequeued || !item.used) return;
 
-            int32_t serial = alloc_pending(
-                item.client_fd, item.req_hdr,
-                reinterpret_cast<const uint8_t *>(&item.sms_req),
-                s, item.sms_req.base.ril_request, item.sms_req.base.ril_serial, false);
-            if (serial < 0) {
-                struct dijun_ril_resp_base eb {
-                    s, item.sms_req.base.ril_serial, item.sms_req.base.ril_request, kHrilErrGenericFailure
-                };
-                (void)hub_->SendResp(item.client_fd, item.req_hdr.seq_id, item.req_hdr.opcode, 0, &eb, sizeof(eb));
+            if (stale_gen) {
+                fail_detached_queued_sms_unlocked(&item, 1u, kHrilErrRadioNotAvailable);
                 continue;
             }
 
-            const SlotHandle &sh = slots_[s];
-            bool can_xm_ims = (sh.xm_ims != nullptr && sh.xm_ims_resp != nullptr);
-            uint8_t route = item.route;
-            if (route == 4 && !can_xm_ims) {
-                route = (item.req_hdr.opcode == DIJUN_RIL_OP_SEND_IMS_SMS) ? 2 : 1;
+            if (item.client_conn_gen != 0 && hub_ &&
+                hub_->GetClientGen(item.client_fd) != item.client_conn_gen) {
+                pthread_mutex_lock(&mu_);
+                if ((item.slot_gen == 0 || sms_tx_slot_gen_[s] == item.slot_gen) &&
+                    sms_tx_inflight_serial_[s] == -1) {
+                    sms_tx_inflight_serial_[s] = 0;
+                    sms_tx_inflight_multipart_[s] = false;
+                }
+                pthread_mutex_unlock(&mu_);
+                continue;
             }
-            set_pending_sms_meta(serial, route, false);
+
+            const SmsOrigFamily orig_fam = (item.orig_family != SmsOrigFamily::kUnknown)
+                ? item.orig_family
+                : classify_sms_orig_family(item.req_hdr.opcode, item.sms_req.tech);
+
+            const SlotHandle &sh = slots_[s];
+            uint8_t route = sms_family_cs_fallback_route(orig_fam);
+            bool use_cdma_ims = sms_family_is_cdma(orig_fam);
+            bool pre_retried_q = false;
+            bool route_blocked = false;
+            bool gen_changed = false;
+            bool can_xm_ims = false;
+            uint64_t active_gen = 0;
+            int32_t serial = -1;
+            AIBinder *msg_b = nullptr;
+            AIBinder *xm_b = nullptr;
+            const int64_t now_alloc = monotonic_ms();
+            uint64_t eff_conn_gen = item.client_conn_gen;
+            if (eff_conn_gen == 0 && item.client_fd >= 0 && hub_) {
+                eff_conn_gen = hub_->GetClientGen(item.client_fd);
+            }
             pthread_mutex_lock(&mu_);
-            sms_tx_inflight_serial_[s] = serial;
-            sms_tx_inflight_multipart_[s] = (sms_tx_q_count_[s] > 0) ||
-                                            is_multipart_sms_segment(item.req_hdr.opcode, item.sms_req);
+            active_gen = sms_tx_slot_gen_[s];
+            if ((item.slot_gen != 0 && active_gen != item.slot_gen) ||
+                sms_tx_inflight_serial_[s] != -1) {
+                gen_changed = true;
+            } else {
+                msg_b = retain_binder_locked(sh.messaging);
+                xm_b = retain_binder_locked(sh.xm_ims);
+                can_xm_ims = (xm_b != nullptr && sh.xm_ims_resp != nullptr);
+                /* P1-15: Uniformly route dequeued SMS through select_sms_route_from_family_snapshot() */
+                const SmsDomainSnapshot snap = capture_sms_domain_snapshot_locked(s);
+                select_sms_route_from_family_snapshot(snap, orig_fam, can_xm_ims,
+                                                      msg_b != nullptr, &route, &use_cdma_ims,
+                                                      &pre_retried_q, &route_blocked);
+                if (!route_blocked) {
+                    /* Allocate pending and mark kInFlight atomically under mu_ BEFORE any Binder TX,
+                     * preventing concurrent SweepTimeouts() from mistaking an in-flight submit as unsubmitted. */
+                    serial = alloc_pending_locked(
+                        item.client_fd, item.req_hdr,
+                        reinterpret_cast<const uint8_t *>(&item.sms_req),
+                        s, item.sms_req.base.ril_request, item.sms_req.base.ril_serial, false,
+                        eff_conn_gen, now_alloc);
+                    if (serial >= 0) {
+                        set_pending_sms_meta_locked(serial, route, pre_retried_q, orig_fam,
+                                                    active_gen, SmsSubmitState::kInFlight);
+                        sms_tx_inflight_serial_[s] = serial;
+                        sms_tx_inflight_multipart_[s] = (sms_tx_q_count_[s] > 0) ||
+                                                        is_multipart_sms_segment(item.req_hdr.opcode, item.sms_req);
+                    } else if (sms_tx_inflight_serial_[s] == -1) {
+                        sms_tx_inflight_serial_[s] = 0;
+                        sms_tx_inflight_multipart_[s] = false;
+                    }
+                } else if (sms_tx_inflight_serial_[s] == -1) {
+                    sms_tx_inflight_serial_[s] = 0;
+                    sms_tx_inflight_multipart_[s] = false;
+                }
+            }
             pthread_mutex_unlock(&mu_);
+            ScopedBinderRefLocal msg_guard{this, msg_b};
+            ScopedBinderRefLocal xm_guard{this, xm_b};
+
+            if (gen_changed) {
+                fail_detached_queued_sms_unlocked(&item, 1u, kHrilErrRadioNotAvailable);
+                return;
+            }
+            if (route_blocked) {
+                fail_detached_queued_sms_unlocked(&item, 1u, kHrilErrCmdSendFailure);
+                continue;
+            }
+            if (serial < 0) {
+                fail_detached_queued_sms_unlocked(&item, 1u, kHrilErrGenericFailure);
+                continue;
+            }
+
+            if (item.client_conn_gen != 0 && hub_ &&
+                hub_->GetClientGen(item.client_fd) != item.client_conn_gen) {
+                pthread_mutex_lock(&mu_);
+                for (size_t pi = 0; pi < kMaxPending; ++pi) {
+                    if (pending_[pi].used && pending_[pi].serial == serial) {
+                        pending_[pi].sms_submit_state = SmsSubmitState::kUnsubmitted;
+                        pending_[pi].sms_submitted = false;
+                        pending_[pi].used = false;
+                        break;
+                    }
+                }
+                if (sms_tx_slot_gen_[s] == active_gen && sms_tx_inflight_serial_[s] == serial) {
+                    sms_tx_inflight_serial_[s] = 0;
+                    sms_tx_inflight_multipart_[s] = false;
+                }
+                pthread_mutex_unlock(&mu_);
+                continue;
+            }
 
             binder_status_t st = -1;
             if (route == 4 && can_xm_ims) {
-                st = send_xm_ims_sms_tx(sh.xm_ims, serial, item.sms_req, item.use_cdma_ims);
-            } else if (sh.messaging) {
-                st = send_aidl_sms_tx(sh.messaging, serial, route, item.sms_req,
-                                      item.req_hdr.opcode == DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE,
-                                      item.use_cdma_ims);
+                st = send_xm_ims_sms_tx(xm_b, serial, item.sms_req, sms_family_is_cdma(orig_fam));
+                if (st != 0 && is_sms_sync_unsubmitted_error(st) && !pre_retried_q && msg_b) {
+                    bool can_sync_fb = false;
+                    uint8_t fb_route = sms_family_cs_fallback_route(orig_fam);
+                    const bool conn_ok =
+                        (item.client_conn_gen == 0 || !hub_ ||
+                         hub_->GetClientGen(item.client_fd) == item.client_conn_gen);
+                    pthread_mutex_lock(&mu_);
+                    if (conn_ok && sms_tx_slot_gen_[s] == active_gen &&
+                        has_pending_serial_locked(serial)) {
+                        set_pending_sms_meta_locked(serial, fb_route, true, orig_fam, active_gen,
+                                                    SmsSubmitState::kInFlight);
+                        can_sync_fb = true;
+                    }
+                    pthread_mutex_unlock(&mu_);
+                    if (can_sync_fb) {
+                        RIL_LOGW("[SMS-FB] slot=%d fam=%u queued sync xm_ims tx=5 st=%d -> single fallback route=%u ser=%d",
+                                 s, static_cast<unsigned>(orig_fam), st, fb_route, serial);
+                        st = send_aidl_sms_tx(msg_b, serial, fb_route, item.sms_req,
+                                              sms_family_is_expect_more(orig_fam),
+                                              sms_family_is_cdma(orig_fam));
+                    }
+                }
+            } else if (route != 4 && msg_b) {
+                st = send_aidl_sms_tx(msg_b, serial, route, item.sms_req,
+                                      sms_family_is_expect_more(orig_fam),
+                                      sms_family_is_cdma(orig_fam));
             }
             if (st == 0) {
-                RIL_LOGI("[SMS-Q] slot=%d dequeued op=0x%x route=%u ser=%d",
-                         s, item.req_hdr.opcode, route, serial);
+                if (!mark_pending_sms_submitted(serial)) {
+                    RIL_LOGW("[SMS-Q] slot=%d late binder submit return ignored after timeout/cancel ser=%d",
+                             s, serial);
+                    return;
+                }
+                RIL_LOGI("[SMS-Q] slot=%d dequeued op=0x%x fam=%u route=%u ser=%d",
+                         s, item.req_hdr.opcode, static_cast<unsigned>(orig_fam), route, serial);
                 return;
             }
 
-            drop_pending(serial);
+            bool still_owned = false;
             pthread_mutex_lock(&mu_);
-            if (sms_tx_inflight_serial_[s] == serial) {
+            for (size_t pi = 0; pi < kMaxPending; ++pi) {
+                if (pending_[pi].used && pending_[pi].serial == serial) {
+                    if (is_sms_sync_unsubmitted_error(st)) {
+                        pending_[pi].sms_submit_state = SmsSubmitState::kUnsubmitted;
+                        pending_[pi].sms_submitted = false;
+                    }
+                    pending_[pi].used = false;
+                    still_owned = true;
+                    break;
+                }
+            }
+            if (sms_tx_slot_gen_[s] == active_gen && sms_tx_inflight_serial_[s] == serial) {
                 sms_tx_inflight_serial_[s] = 0;
                 sms_tx_inflight_multipart_[s] = false;
             }
             pthread_mutex_unlock(&mu_);
-            struct dijun_ril_resp_base eb {
-                s, item.sms_req.base.ril_serial, item.sms_req.base.ril_request, kHrilErrCmdSendFailure
-            };
-            (void)hub_->SendResp(item.client_fd, item.req_hdr.seq_id, item.req_hdr.opcode, 0, &eb, sizeof(eb));
+            if (!still_owned) {
+                RIL_LOGW("[SMS-Q] slot=%d late binder fail st=%d ignored after timeout/cancel ser=%d",
+                         s, static_cast<int>(st), serial);
+                return;
+            }
+            fail_detached_queued_sms_unlocked(&item, 1u, kHrilErrCmdSendFailure);
         }
     }
 
@@ -11861,6 +15377,7 @@ private:
     binder_status_t complete_sms_send_resp(const PendingSlot &ps, const RadioRespInfo &ri,
                                            const AParcel *in)
     {
+        if (ps.slot < 0 || ps.slot > 1) return 0;
         int32_t hril_err = map_radio_error_to_hril(ri.error);
         struct dijun_ril_sms_resp_msg rm {};
         rm.base = {ps.slot, ps.ril_serial, ps.ril_request, hril_err};
@@ -11882,32 +15399,58 @@ private:
             sr.smsc_pdu[sizeof(sr.smsc_pdu) - 1] = '\0';
             sr.pdu[sizeof(sr.pdu) - 1] = '\0';
 
+            struct ScopedBinderRefResp {
+                AidlRadioV3Client *self;
+                AIBinder *b;
+                ~ScopedBinderRefResp() { if (b) self->release_retained_binder(b); }
+            };
             bool can_ims = false;
+            bool ims_reg_now = false;
+            bool xm_sms_ready = false;
             AtFallbackOps fb{};
-            AIBinder *msg_b = slots_[ps.slot].messaging;
-            AIBinder *xm_b = slots_[ps.slot].xm_ims;
-            bool xm_ready = (xm_b != nullptr && slots_[ps.slot].xm_ims_resp != nullptr);
+            AIBinder *msg_b = nullptr;
+            AIBinder *xm_b = nullptr;
+            bool xm_ready = false;
+            uint64_t cur_slot_gen = 0;
             pthread_mutex_lock(&mu_);
-            can_ims = cache_ims_reg_[ps.slot] && (cache_ims_sms_cfg_[ps.slot] != 0) && bridge_ims_is_enabled();
+            cur_slot_gen = sms_tx_slot_gen_[ps.slot];
+            msg_b = retain_binder_locked(slots_[ps.slot].messaging);
+            xm_b = retain_binder_locked(slots_[ps.slot].xm_ims);
+            xm_ready = (xm_b != nullptr && slots_[ps.slot].xm_ims_resp != nullptr);
+            ims_reg_now = cache_ims_reg_[ps.slot];
+            can_ims = should_enable_xm_sms_over_ip_locked(ps.slot);
+            xm_sms_ready = xm_sms_over_ip_confirmed_sent_locked(ps.slot);
             fb = at_fallback_;
             pthread_mutex_unlock(&mu_);
+            ScopedBinderRefResp msg_guard{this, msg_b};
+            ScopedBinderRefResp xm_guard{this, xm_b};
 
-            if (!ps.sms_retried && sr.pdu[0]) {
+            const bool same_sim_gen = (ps.sms_slot_gen == 0 || ps.sms_slot_gen == cur_slot_gen);
+            const bool conn_alive =
+                (ps.client_conn_gen == 0 || !hub_ || hub_->GetClientGen(ps.client_fd) == ps.client_conn_gen);
+            const SmsOrigFamily orig_fam = (ps.sms_orig_family != SmsOrigFamily::kUnknown)
+                ? ps.sms_orig_family
+                : classify_sms_orig_family(ps.opcode, sr.tech);
+            const bool orig_is_cdma = sms_family_is_cdma(orig_fam);
+            const bool allow_ims_fb = can_ims && (xm_ready ? xm_sms_ready : (msg_b != nullptr));
+            const bool fb_eligible = same_sim_gen && conn_alive && is_sms_unsubmitted_fallback_eligible(
+                ri.error, rm.msg_ref, rm.err_code, ims_reg_now);
+
+            bool retry_unknown_outcome = false;
+            if (!ps.sms_retried && fb_eligible && sr.pdu[0]) {
                 uint8_t retry_route = 0;
-                bool cdma_ims = false;
-                if (ps.sms_route_used == 4) {
-                    if (ps.opcode == DIJUN_RIL_OP_SEND_IMS_SMS && msg_b) {
-                        retry_route = 2;
-                        cdma_ims = (sr.tech == 2);
-                    } else if (msg_b) {
-                        retry_route = (ps.opcode == DIJUN_RIL_OP_SEND_CDMA_SMS) ? 3 : 1;
+                bool cdma_ims = orig_is_cdma;
+                if (ps.sms_route_used == 4 || ps.sms_route_used == 2) {
+                    /* R3.1-D / R3.5.7-B / P1-15: Controlled single fallback from IMS SMS strictly
+                     * following immutable original message family (GSM -> 1, CDMA -> 3). */
+                    if (msg_b) {
+                        retry_route = sms_family_cs_fallback_route(orig_fam);
                     }
-                } else if (ps.sms_route_used == 2 && msg_b) {
-                    retry_route = (ps.opcode == DIJUN_RIL_OP_SEND_CDMA_SMS) ? 3 : 1;
-                } else if (ps.sms_route_used == 1 && can_ims && ps.opcode == DIJUN_RIL_OP_SEND_GSM_SMS) {
-                    retry_route = xm_ready ? 4 : (msg_b ? 2 : 0);
-                } else if (ps.sms_route_used == 3 && can_ims) {
-                    retry_route = xm_ready ? 4 : (msg_b ? 2 : 0);
+                } else if (ps.sms_route_used == 1 && allow_ims_fb && !orig_is_cdma) {
+                    retry_route = xm_ready ? 4 : 2;
+                    cdma_ims = false;
+                } else if (ps.sms_route_used == 3 && allow_ims_fb && orig_is_cdma) {
+                    retry_route = xm_ready ? 4 : 2;
                     cdma_ims = true;
                 }
                 if (retry_route != 0) {
@@ -11921,34 +15464,57 @@ private:
                     int32_t rser = clone_pending_for_retry(ps, retry_route, true);
                     if (rser >= 0) {
                         update_pending_payload(rser, &sr, sizeof(sr));
-                        RIL_LOGW("[SMS-FB] slot=%d op=0x%x route=%u err=%d -> retry route=%u ser=%d mr=%d",
-                                 ps.slot, ps.opcode, ps.sms_route_used, ri.error, retry_route, rser, sr.msg_ref);
+                        RIL_LOGW("[SMS-FB] slot=%d op=0x%x fam=%u route=%u err=%d mr=%d err_code=%d -> single fallback route=%u ser=%d retry_mr=%d",
+                                 ps.slot, ps.opcode, static_cast<unsigned>(orig_fam), ps.sms_route_used,
+                                 ri.error, rm.msg_ref, rm.err_code, retry_route, rser, sr.msg_ref);
                         binder_status_t rst = (retry_route == 4)
                             ? send_xm_ims_sms_tx(xm_b, rser, sr, cdma_ims)
                             : send_aidl_sms_tx(msg_b, rser, retry_route, sr,
-                                               ps.opcode == DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE, cdma_ims);
+                                               sms_family_is_expect_more(orig_fam), cdma_ims);
                         if (rst == 0) {
+                            (void)mark_pending_sms_submitted(rser);
                             return 0;
                         }
-                        drop_pending(rser);
+                        bool retry_still_owned = false;
                         pthread_mutex_lock(&mu_);
-                        if (ps.slot >= 0 && ps.slot <= 1 &&
+                        for (size_t pi = 0; pi < kMaxPending; ++pi) {
+                            if (pending_[pi].used && pending_[pi].serial == rser) {
+                                if (is_sms_sync_unsubmitted_error(rst)) {
+                                    pending_[pi].sms_submit_state = SmsSubmitState::kUnsubmitted;
+                                    pending_[pi].sms_submitted = false;
+                                }
+                                pending_[pi].used = false;
+                                retry_still_owned = true;
+                                break;
+                            }
+                        }
+                        if (retry_still_owned && ps.slot >= 0 && ps.slot <= 1 &&
+                            (ps.sms_slot_gen == 0 || sms_tx_slot_gen_[ps.slot] == ps.sms_slot_gen) &&
                             sms_tx_inflight_serial_[ps.slot] == rser) {
                             sms_tx_inflight_serial_[ps.slot] = ps.serial;
                         }
                         pthread_mutex_unlock(&mu_);
+                        if (!retry_still_owned) {
+                            return 0;
+                        }
+                        if (!is_sms_sync_unsubmitted_error(rst)) {
+                            retry_unknown_outcome = true;
+                        }
                     }
                 }
+            } else if (!ps.sms_retried && !fb_eligible && sr.pdu[0]) {
+                RIL_LOGW("[SMS-FB] slot=%d op=0x%x route=%u radio_err=%d mr=%d err_code=%d -> fallback blocked (anti-dup)",
+                         ps.slot, ps.opcode, ps.sms_route_used, ri.error, rm.msg_ref, rm.err_code);
             }
 
-            /* Final AT+CMGS fallback on slot0 if AIDL path failed and PDU is non-empty
-             * (pinned SEND_IMS_SMS & CDMA SMS MUST NEVER divert into AT+CMGS). */
-            if (ps.slot == 0 && fb.send_sms && sr.pdu[0] &&
-                ps.opcode != DIJUN_RIL_OP_SEND_CDMA_SMS &&
-                ps.opcode != DIJUN_RIL_OP_SEND_IMS_SMS) {
+            /* Final AT+CMGS fallback on slot0 if AIDL path failed with unsubmitted error and PDU is non-empty
+             * (pinned SEND_IMS_SMS & CDMA SMS & already-retried SMS MUST NEVER divert into AT+CMGS). */
+            if (ps.slot == 0 && !ps.sms_retried && !retry_unknown_outcome &&
+                fb.send_sms && fb_eligible && sr.pdu[0] &&
+                !orig_is_cdma && !sms_family_is_ims(orig_fam)) {
                 int32_t at_mr = 0, at_err = 0;
                 if (fb.send_sms(fb.ctx, ps.slot, sr.smsc_pdu, sr.pdu,
-                                ps.opcode == DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE, &at_mr, &at_err)) {
+                                sms_family_is_expect_more(orig_fam), &at_mr, &at_err)) {
                     rm.base.hril_error = kHrilErrSuccess;
                     rm.msg_ref = at_mr;
                     rm.err_code = at_err;
@@ -11963,10 +15529,12 @@ private:
             rm.msg_ref = sms_tx_msg_ref_[ps.slot];
             pthread_mutex_unlock(&mu_);
         }
-        hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &rm, sizeof(rm));
+        hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &rm, sizeof(rm), ps.client_conn_gen);
         bool advance_q = false;
         pthread_mutex_lock(&mu_);
-        if (ps.slot >= 0 && ps.slot <= 1 && sms_tx_inflight_serial_[ps.slot] == ps.serial) {
+        if (ps.slot >= 0 && ps.slot <= 1 &&
+            (ps.sms_slot_gen == 0 || sms_tx_slot_gen_[ps.slot] == ps.sms_slot_gen) &&
+            sms_tx_inflight_serial_[ps.slot] == ps.serial) {
             sms_tx_inflight_serial_[ps.slot] = 0;
             sms_tx_inflight_multipart_[ps.slot] = false;
             advance_q = true;
@@ -12004,7 +15572,7 @@ private:
         RIL_LOGI("[SMS-ACK] bridge complete slot=%d op=0x%x ser=%d hril_err=%d at_fb=%d",
                  ps.slot, ps.opcode, ps.serial, hril_err, used_at_fb ? 1 : 0);
         struct dijun_ril_resp_base eb {ps.slot, ps.ril_serial, ps.ril_request, hril_err};
-        hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &eb, sizeof(eb));
+        hub_->SendResp(ps.client_fd, ps.seq_id, ps.opcode, 0, &eb, sizeof(eb), ps.client_conn_gen);
     }
 
     binder_status_t handle_msg_resp(int32_t slot, transaction_code_t code, const AParcel *in)
@@ -12200,19 +15768,22 @@ private:
                 ev.base.hril_error = kHrilErrSuccess;
                 ev.sms_type = (code == 6u) ? 2 : 0;
                 hex_encode_upper(pdu_bytes, pdu_len, ev.text, sizeof(ev.text));
-                if (code == 4u && g_sms_dedup.ShouldDropDup(ev.text, true, monotonic_ms())) {
-                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IRadioMessaging newSms", slot);
+                if (code == 4u && g_sms_dedup.ShouldDropDup(ev.text, true, monotonic_ms(), slot)) {
+                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IRadioMessaging newSms -> auto RP-ACK", slot);
+                    send_internal_sms_dup_ack(slot, false, false);
                     return 0;
                 }
                 if (code == 4u) {
                     pthread_mutex_lock(&mu_);
                     push_rx_sms_ack_route_locked(slot, false, false, monotonic_ms());
+                    sms_rx_gsm_[slot]++;
                     pthread_mutex_unlock(&mu_);
                 }
                 RIL_LOGI("[SMS-IND] slot=%d code=%u bytes=%zu", slot, code, pdu_len);
                 hub_->BroadcastEvent(
                     (code == 6u) ? DIJUN_RIL_EVT_SMS_STATUS_REPORT : DIJUN_RIL_EVT_NEW_SMS,
                     &ev, sizeof(ev));
+                write_ril_status_snapshot(false);
             }
         } else if (code == 1u) {
             /* 1=cdmaNewSms(indType, CdmaSmsMessage) */
@@ -12223,16 +15794,19 @@ private:
                 ev.base.hril_error = kHrilErrSuccess;
                 ev.sms_type = 1;
                 encode_cdma_pdu_hex(cm, ev.text, sizeof(ev.text));
-                if (g_sms_dedup.ShouldDropDup(ev.text, false, monotonic_ms())) {
-                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IRadioMessaging cdmaNewSms", slot);
+                if (g_sms_dedup.ShouldDropDup(ev.text, false, monotonic_ms(), slot)) {
+                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IRadioMessaging cdmaNewSms -> auto RP-ACK", slot);
+                    send_internal_sms_dup_ack(slot, true, false);
                     return 0;
                 }
                 pthread_mutex_lock(&mu_);
                 push_rx_sms_ack_route_locked(slot, true, false, monotonic_ms());
+                sms_rx_gsm_[slot]++;
                 pthread_mutex_unlock(&mu_);
                 RIL_LOGI("[SMS-IND] slot=%d cdmaNewSms teleservice=%d bearer_len=%zu",
                          slot, cm.teleservice_id, cm.bearer_len);
                 hub_->BroadcastEvent(DIJUN_RIL_EVT_NEW_CDMA_SMS, &ev, sizeof(ev));
+                write_ril_status_snapshot(false);
             }
         } else if (code == 5u) {
             /* 5=newSmsOnSim(indType, int32 recordNumber) */
@@ -12264,21 +15838,24 @@ private:
         (void)api_.setDataPos(in, pend);
     }
 
-    int send_update_ims_reg(AIBinder *ims_binder, int32_t serial, bool reg_en, int32_t rat)
+    int send_update_ims_reg(AIBinder *ims_binder, int32_t serial, bool reg_en, int32_t ohos_tech)
     {
         if (!ims_binder) return -1;
         AParcel *in = nullptr;
         int st = -1;
+        const bool is_nr = (ohos_tech == DIJUN_IMS_REG_TECH_NR);
+        const bool is_iwlan = (ohos_tech == DIJUN_IMS_REG_TECH_IWLAN);
         if (api_.prepareTx(ims_binder, &in) == 0 && in) {
             /* IRadioIms::updateImsRegistrationInfo tx=2:
-             *   serial, non_null(1), size, regState(1=REG,0=UNREG), regTech(1=LTE,2=NR), accessNet(3=EUTRAN,6=NGRAN), suggestedAction(0) */
+             *   Map OHOS ImsRegTech (3=NR, 2=IWLAN, 1=LTE) locally to AOSP IRadioIms enum
+             *   (2=NR, 1=LTE/IWLAN) and AccessNetwork (6=NGRAN, 5=IWLAN, 3=EUTRAN). */
             (void)api_.writeInt32(in, serial);
             (void)api_.writeInt32(in, 1);
             int32_t pstart = api_.getDataPos(in);
             (void)api_.writeInt32(in, 0);
             (void)api_.writeInt32(in, reg_en ? 1 : 0);
-            (void)api_.writeInt32(in, (rat == 2) ? 2 : 1);
-            (void)api_.writeInt32(in, (rat == 2) ? 6 : 3);
+            (void)api_.writeInt32(in, is_nr ? 2 : 1);
+            (void)api_.writeInt32(in, is_nr ? 6 : (is_iwlan ? 5 : 3));
             (void)api_.writeInt32(in, 0);
             int32_t pend = api_.getDataPos(in);
             (void)api_.setDataPos(in, pstart);
@@ -12318,23 +15895,88 @@ private:
         return st;
     }
 
-    void broadcast_ims_reg_state(int slot, bool reg, int32_t tech)
+    void broadcast_ims_reg_state(int slot, bool reg, int32_t tech, bool sync_modem = true,
+                                 bool require_still_registered = false,
+                                 bool update_xm_ext = false, int32_t xm_ext_val = 0,
+                                 bool xm_ext_only_nonzero = false)
     {
         int s = clamp_slot(slot);
-        pthread_mutex_lock(&mu_);
-        cache_ims_reg_[s] = reg;
-        if (reg && tech > 0) {
-            cache_ims_tech_[s] = tech;
+        bool wifi_probed = false;
+        bool wifi_active = false;
+        bool sms_cap_denied = false;
+        bool vowifi_filtered = false;
+        uint32_t filt_cnt = 0;
+        int32_t out_tech = DIJUN_IMS_REG_TECH_NONE;
+        for (;;) {
+            vowifi_filtered = false;
+            pthread_mutex_lock(&mu_);
+            if (require_still_registered && !cache_ims_reg_[s]) {
+                /* Non-authoritative refresh MUST NEVER resurrect a concurrently deregistered IMS slot. */
+                pthread_mutex_unlock(&mu_);
+                return;
+            }
+            int32_t req_tech = (tech > 0) ? tech : cache_ims_tech_[s];
+            if (reg && req_tech == DIJUN_IMS_REG_TECH_IWLAN && !wifi_probed) {
+                pthread_mutex_unlock(&mu_);
+                wifi_active = probe_wifi_iwlan_active();
+                wifi_probed = true;
+                continue;
+            }
+            if (!require_still_registered) {
+                cache_ims_reg_[s] = reg;
+            }
+            const bool eff_reg_now = cache_ims_reg_[s];
+            out_tech = sanitize_ohos_ims_reg_tech_locked(
+                s, eff_reg_now, req_tech, wifi_active, &vowifi_filtered);
+            if (eff_reg_now) {
+                cache_ims_tech_[s] = out_tech;
+                if (update_xm_ext && (!xm_ext_only_nonzero || xm_ext_val != 0)) {
+                    cache_xm_ext_info_[s] = xm_ext_val;
+                    if ((xm_ext_val & kXmExtBitSmsOverIp) != 0) {
+                        xm_sms_probe_state_[s] = 2; /* Carrier confirmed SMS-over-IP */
+                        xm_sms_probe_ms_[s] = 0;
+                    }
+                }
+            }
+            if (!eff_reg_now) {
+                cache_xm_ext_info_[s] = 0;
+                xm_sms_probe_state_[s] = 0;
+                xm_sms_probe_ms_[s] = 0;
+            }
+            filt_cnt = ims_vowifi_filtered_[s];
+            pthread_mutex_unlock(&mu_);
+            break;
         }
-        int32_t out_tech = reg ? cache_ims_tech_[s] : 0;
+        if (vowifi_filtered) {
+            RIL_LOGI("[IMS-TECH-GUARD] slot=%d filtered stale IWLAN(2) -> cellular tech=%d (wifi_active=0, count=%u)",
+                     s, out_tech, filt_cnt);
+        }
+        if (sync_modem) {
+            sync_xm_ims_sms_domain(s, false);
+        }
+        bool eff_reg = reg;
+        int32_t eff_tech = DIJUN_IMS_REG_TECH_NONE;
+        pthread_mutex_lock(&mu_);
+        eff_reg = cache_ims_reg_[s];
+        if (require_still_registered && !eff_reg) {
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        if (eff_reg) {
+            eff_tech = cache_ims_tech_[s] ? cache_ims_tech_[s] : ps_ohos_ims_tech_locked(s);
+            if (eff_tech == DIJUN_IMS_REG_TECH_NONE) {
+                eff_tech = ps_ohos_ims_tech_locked(s);
+            }
+        }
+        sms_cap_denied = eff_reg && ims_reg_sms_cap_denied_locked(s);
         pthread_mutex_unlock(&mu_);
-        sync_xm_ims_sms_domain(s, false);
         if (!bridge_ims_is_enabled()) return;
         struct dijun_ril_ims_reg_msg rm {};
         rm.base = {s, 0, 0, kHrilErrSuccess};
-        rm.is_registered = reg ? 1 : 0;
-        rm.reg_tech = out_tech;
-        rm.srv_status = reg ? 2 : 0;
+        rm.is_registered = eff_reg ? 1 : 0;
+        rm.reg_tech = eff_tech;
+        rm.srv_status = eff_reg ? 2 : 0;
+        rm.error_code = sms_cap_denied ? DIJUN_RIL_IMS_REG_FLAG_NO_SMS_CAP : 0;
         hub_->BroadcastEvent(DIJUN_RIL_EVT_IMS_REG_CHANGED, &rm, sizeof(rm));
     }
 
@@ -12647,11 +16289,13 @@ private:
         int old_slot = 0;
         int32_t saved_primary = 0;
         bool saved_temp = false;
+        int32_t saved_new_data_allowed = -1;
         DdsTestHooks hooks{};
         pthread_mutex_lock(&mu_);
         old_slot = active_dds_slot_;
         saved_primary = primary_dds_slot_;
         saved_temp = temp_call_dds_active_;
+        saved_new_data_allowed = slots_[new_slot].last_data_allowed;
         hooks = dds_hooks_;
         pthread_mutex_unlock(&mu_);
 
@@ -12675,24 +16319,32 @@ private:
         } else if (radio_config_ && api_.isAlive(radio_config_)) {
             pref_rc = send_set_preferred_data_modem_sync(static_cast<int8_t>(new_slot), &pref_radio_err);
         }
+        /* Task 1C: On same-slot activation (single-SIM or already-active DDS slot),
+         * mtkfusionrild can reply REQUEST_NOT_SUPPORTED (6) or INVALID_STATE (41) to a
+         * redundant setPreferredDataModem call; treat idempotently so data stays enabled! */
+        if (old_slot == new_slot && pref_rc != 0 &&
+            (pref_radio_err == 6 || pref_radio_err == 41)) {
+            RIL_LOGW("[DUALSIM-DDS] same-slot %d setPreferredDataModem radio_err=%d tolerated idempotently",
+                     new_slot, pref_radio_err);
+            pref_rc = 0;
+        }
 
         int32_t allow_radio_err = 0;
         binder_status_t allow_rc = 0;
         if (pref_rc == 0) {
-            bool need_push_profile = false;
-            pthread_mutex_lock(&mu_);
-            if (!slots_[new_slot].data_profiles_pushed &&
-                (hooks.on_set_data_profile || slots_[new_slot].data != nullptr)) {
-                slots_[new_slot].data_profiles_pushed = true;
-                need_push_profile = true;
-            }
-            pthread_mutex_unlock(&mu_);
-            if (need_push_profile) {
-                if (hooks.on_set_data_profile) {
-                    (void)hooks.on_set_data_profile(hooks.ctx, new_slot);
-                } else {
-                    (void)send_data_profile(new_slot);
+            if (hooks.on_set_data_profile) {
+                bool need_push_profile = false;
+                pthread_mutex_lock(&mu_);
+                if (!slots_[new_slot].data_profiles_pushed) {
+                    slots_[new_slot].data_profiles_pushed = true;
+                    need_push_profile = true;
                 }
+                pthread_mutex_unlock(&mu_);
+                if (need_push_profile) {
+                    (void)hooks.on_set_data_profile(hooks.ctx, new_slot);
+                }
+            } else if (slots_[new_slot].data != nullptr) {
+                (void)maybe_push_data_profile_for_plmn(new_slot, false);
             }
             /* Always execute setDataAllowed(new_slot, true) INSIDE dds_mtx_ so modem RadioError
              * triggers full transaction rollback before active_dds_slot_ is committed! */
@@ -12708,7 +16360,11 @@ private:
             RIL_LOGW("[DUALSIM-DDS] switch %d->%d failed (pref_rc=%d pref_err=%d allow_rc=%d allow_err=%d) -> rolling back to slot=%d",
                      old_slot, new_slot, pref_rc, pref_radio_err, allow_rc, allow_radio_err, old_slot);
             pthread_mutex_lock(&mu_);
-            slots_[new_slot].last_data_allowed = 0;
+            if (old_slot == new_slot && saved_new_data_allowed == 1) {
+                slots_[new_slot].last_data_allowed = 1;
+            } else {
+                slots_[new_slot].last_data_allowed = 0;
+            }
             pthread_mutex_unlock(&mu_);
             if (disabled_old && old_slot != new_slot) {
                 if (hooks.on_set_preferred_data_modem) {
@@ -12863,8 +16519,9 @@ private:
         if (api_.prepareTx(slots_[s].data, &in) == 0 && in) {
             (void)api_.writeInt32(in, ser);
             (void)api_.writeInt32(in, 3); /* DataProfileInfo[3]: default + carrier MMS + ims */
+            /* DEFAULT (0x0001) | SUPL (0x0004) | HIPRI (0x0010) = 0x0015; MMS stays on profileId=1001. */
             write_data_profile_info(in, 0, bundle.default_apn, "IPV4V6", bundle.default_auth,
-                                    bundle.default_user, bundle.default_pass, 0x1017, true, false, intl_roam);
+                                    bundle.default_user, bundle.default_pass, 0x0015, true, false, intl_roam);
             write_data_profile_info(in, 1001, bundle.mms_apn, "IPV4V6", bundle.mms_auth,
                                     bundle.mms_user, bundle.mms_pass, 0x06, false, false, intl_roam);
             write_data_profile_info(in, 2, "ims", "IPV4V6", 0,
@@ -12877,12 +16534,100 @@ private:
         return rc;
     }
 
-    binder_status_t tx_xm_ims_bearer_state_confirm(int s, int32_t aid, int32_t action, int32_t status)
+    binder_status_t send_initial_attach_apn(int s)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return -ENODEV;
+        if (s < 0 || s > 1 || !slots_[s].data) return -ENODEV;
+        CarrierApnBundle bundle = get_slot_carrier_apn_bundle(s);
+        bool intl_roam = is_slot_intl_roaming(s);
+        int32_t ser = next_internal_serial();
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
+        if (api_.prepareTx(slots_[s].data, &in) == 0 && in) {
+            (void)api_.writeInt32(in, ser);
+            /* DEFAULT (0x0001) | SUPL (0x0004) | HIPRI (0x0010) | IA (0x0100) = 0x0115.
+             * Avoid polluting IA profile with VSIM (0x1000) or MMS (0x0002, profileId=1001). */
+            write_data_profile_info(in, 0, bundle.default_apn, "IPV4V6", bundle.default_auth,
+                                    bundle.default_user, bundle.default_pass, 0x0115, true, false, intl_roam);
+            rc = transact_oneway(slots_[s].data, 11u, &in);
+            if (in) api_.parcelDelete(in);
+        }
+        if (rc == 0) {
+            pthread_mutex_lock(&mu_);
+            ia_apn_pushed_[s]++;
+            pthread_mutex_unlock(&mu_);
+        }
+        RIL_LOGI("[MMS-PDN] slot=%d setInitialAttachApn(%s auth=%d bmp=0x115) serial=%d rc=%d",
+                 s, bundle.default_apn, bundle.default_auth, ser, rc);
+        return rc;
+    }
+
+    bool has_active_non_ims_pdp_locked(int s) const
+    {
+        if (s < 0 || s > 1) return false;
+        uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                           ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const struct dijun_ril_pdp_item_wire &it = cache_pdp_list_[s].items[i];
+            if (it.active == 2 && !is_pdp_item_ims_or_emergency_locked(s, it)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool maybe_push_data_profile_for_plmn(int s, bool force)
+    {
+        if (s < 0 || s > 1 || !slots_[s].data) return false;
+        char raw_plmn[16]{};
+        char eff_plmn[16]{};
+        bool already_pushed = false;
+        bool active_data = false;
+        pthread_mutex_lock(&mu_);
+        get_slot_plmn_locked(s, raw_plmn, sizeof(raw_plmn));
+        bool has_valid = extract_valid_plmn_code(raw_plmn, eff_plmn, sizeof(eff_plmn));
+        if (has_valid && !force && slots_[s].data_profiles_pushed &&
+            strcmp(pushed_plmn_[s], eff_plmn) == 0) {
+            already_pushed = true;
+        }
+        active_data = has_active_non_ims_pdp_locked(s);
+        pthread_mutex_unlock(&mu_);
+        if (!has_valid || already_pushed) {
+            return false;
+        }
+        binder_status_t dp_rc = send_data_profile(s);
+        binder_status_t ia_rc = 0;
+        bool skipped_ia = (!force && active_data);
+        if (skipped_ia) {
+            pthread_mutex_lock(&mu_);
+            ia_apn_skipped_active_[s]++;
+            pthread_mutex_unlock(&mu_);
+            RIL_LOGI("[CARRIER-APN] slot=%d PLMN=%s skip mid-session setInitialAttachApn (active PDN present)",
+                     s, eff_plmn);
+        } else {
+            ia_rc = send_initial_attach_apn(s);
+        }
+        if (dp_rc == 0 && ia_rc == 0) {
+            pthread_mutex_lock(&mu_);
+            copy_str(pushed_plmn_[s], sizeof(pushed_plmn_[s]), eff_plmn);
+            slots_[s].data_profiles_pushed = true;
+            pthread_mutex_unlock(&mu_);
+            RIL_LOGI("[CARRIER-APN] slot=%d synced PLMN=%s dp_rc=%d attach_rc=%d skipped_ia=%d",
+                     s, eff_plmn, dp_rc, ia_rc, skipped_ia ? 1 : 0);
+            return true;
+        }
+        RIL_LOGW("[CARRIER-APN] slot=%d deferred PLMN=%s dp_rc=%d attach_rc=%d (will retry)",
+                 s, eff_plmn, dp_rc, ia_rc);
+        return false;
+    }
+
+    binder_status_t tx_xm_ims_bearer_state_confirm(int s, int32_t aid, int32_t action, int32_t status)
+    {
+        if (s < 0 || s > 1) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
+        AParcel *in = nullptr;
+        binder_status_t rc = -EINVAL;
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
             /* Verified byte-exact against xm_ims_ndk.so:0x3f620 & librilfusion.so:0xa8054:
              * IXmExtImsRadio::imsBearerStateConfirm (tx=1u, FLAG_ONEWAY):
              * (int32 serial, int32 aid, int32 action, int32 status=0, int32 clientId=1) */
@@ -12891,68 +16636,188 @@ private:
             (void)api_.writeInt32(in, action);
             (void)api_.writeInt32(in, status);
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 1u, &in);
+            rc = transact_oneway(xm_ims_b, 1u, &in);
             if (in) api_.parcelDelete(in);
         }
+        release_retained_binder(xm_ims_b);
         return rc;
     }
 
     binder_status_t tx_xm_set_ims_bearer_notification(int s, int32_t enable)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return -ENODEV;
+        if (s < 0 || s > 1) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
             (void)api_.writeInt32(in, next_internal_serial());
             (void)api_.writeInt32(in, enable);
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 2u, &in);
+            rc = transact_oneway(xm_ims_b, 2u, &in);
             if (in) api_.parcelDelete(in);
         }
+        release_retained_binder(xm_ims_b);
         return rc;
     }
 
     binder_status_t tx_xm_set_ims_reg_report(int s)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return -ENODEV;
+        if (s < 0 || s > 1) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
             (void)api_.writeInt32(in, next_internal_serial());
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 12u, &in);
+            rc = transact_oneway(xm_ims_b, 12u, &in);
             if (in) api_.parcelDelete(in);
         }
+        release_retained_binder(xm_ims_b);
         return rc;
     }
 
     binder_status_t tx_xm_set_ims_cfg_feature_value(int s, int32_t feature_id, int32_t net,
                                                     int32_t val, int32_t is_last)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return -ENODEV;
+        if (s < 0 || s > 1) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
+        /* Defense-in-depth hard clamp (libmtkmipc-ril.so:0x2347e0->0x232250):
+         * In Sidecar (mtk_dynamic_ims_switch=1, empty mFeatureResource), ANY non-zero
+         * is_last (1 or -1) unconditionally invokes triggerImsCfgCommand(), emitting
+         * 0xcf11 AT+EIMSCFG=0,0,0,0,... and latching volte_state=0 (destroying IMS + 5G NR).
+         * Force is_last=0 so handleSetFeatureValue() ONLY updates properties safely. */
+        int32_t safe_is_last = 0;
+        if (is_last != 0) {
+            RIL_LOGW("[XM-IMS] slot=%d clamped destructive tx=39(feat=%d,net=%d,val=%d,isLast=%d) -> isLast=0",
+                     s, feature_id, net, val, is_last);
+        }
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
             (void)api_.writeInt32(in, next_internal_serial());
             (void)api_.writeInt32(in, feature_id);
             (void)api_.writeInt32(in, net);
             (void)api_.writeInt32(in, val);
-            (void)api_.writeInt32(in, is_last);
+            (void)api_.writeInt32(in, safe_is_last);
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 39u, &in);
+            rc = transact_oneway(xm_ims_b, 39u, &in);
             if (in) api_.parcelDelete(in);
         }
+        release_retained_binder(xm_ims_b);
         return rc;
     }
 
-    binder_status_t tx_xm_set_imscfg(int s, bool volte, bool vilte, bool vowifi, bool viwifi,
-                                     bool sms, bool eims)
+    AIBinder *retain_xm_ims_binder(int s)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return -ENODEV;
+        if (s < 0 || s > 1) return nullptr;
+        AIBinder *b = nullptr;
+        pthread_mutex_lock(&mu_);
+        b = slots_[s].xm_ims;
+        if (b && api_.incStrong && api_.decStrong) {
+            api_.incStrong(b);
+        }
+        pthread_mutex_unlock(&mu_);
+        return b;
+    }
+
+    uint32_t bump_xm_tx41_gen_locked(int s)
+    {
+        if (s < 0 || s > 1) return 1u;
+        uint32_t g = xm_tx41_barrier_[s].gen + 1u;
+        if (g == 0u) g = 1u;
+        xm_tx41_barrier_[s].gen = g;
+        return g;
+    }
+
+    void clear_xm_vonr_readback_inflight_locked(int s)
+    {
+        if (s < 0 || s > 1) return;
+        xm_vonr_q_eimscfg_serial_[s] = 0;
+        xm_vonr_q_eimscfg_gen_[s] = 0u;
+        xm_vonr_q_cevdp_serial_[s] = 0;
+        xm_vonr_q_cevdp_gen_[s] = 0u;
+        xm_vonr_set_cevdp_serial_[s] = 0;
+        xm_vonr_set_cevdp_gen_[s] = 0u;
+    }
+
+    void reset_xm_vonr_barrier_locked(int s, bool reset_circuit_breaker)
+    {
+        if (s < 0 || s > 1) return;
+        (void)bump_xm_tx41_gen_locked(s);
+        xm_tx41_barrier_[s].pending_tx41_serial = 0u;
+        xm_tx41_barrier_[s].want_vonr = false;
+        xm_tx41_barrier_[s].want_sms_ip = false;
+        xm_tx41_barrier_[s].armed_ms = 0;
+        xm_tx41_barrier_[s].deadline_ms = 0;
+        xm_tx41_barrier_[s].in_flight = false;
+        xm_tx41_barrier_[s].is_stepdown = false;
+        xm_tx41_barrier_[s].timeout_fallback_used = false;
+        xm_vonr_at_pending_serial_[s] = 0;
+        xm_vonr_at_pending_gen_[s] = 0u;
+        xm_vonr_at_acked_[s] = false;
+        if (reset_circuit_breaker) {
+            xm_vonr_at_circuit_open_[s] = false;
+        }
+        xm_vonr_at_need_stepdown_[s] = false;
+        clear_xm_vonr_readback_inflight_locked(s);
+        xm_vonr_cevdp_boost_gen_[s] = 0u;
+        xm_vonr_readback_eimscfg_[s][0] = '\0';
+        xm_vonr_readback_cevdp_[s] = -1;
+        xm_vonr_cevdp_set_state_[s] = 0;
+    }
+
+    /* Set Sidecar Bionic system property persist.vendor.mtk.vonr.enable via libc
+     * __system_property_set (resolved outside mu_ via pthread_once+dlsym to stay clean
+     * on host glibc with zero SELinux CIL / zero cross-workstation sidecar-init edits).
+     * Binary-verified OS4 libmtkmipc-ril.so::ImsConfigUtils::getFeaturePropValue (0x237434)
+     * & setFeaturePropValue (0x237a04): value is a per-slot bitmask (1 << slotId):
+     *   - single-SIM slot0 ON -> "1" (bit0=1), OFF -> "0";
+     *   - dual-SIM slot0+slot1 ON -> "3" (bit0|bit1), only slot0 -> "1", only slot1 -> "2".
+     * MUST be called WITHOUT holding mu_. */
+    void ensure_sidecar_vonr_enable_prop(int trigger_slot = -1)
+    {
+        DijunSysPropSetFn fn = nullptr;
+        int want_mask = 0;
+        pthread_mutex_lock(&mu_);
+        fn = sys_prop_set_hook_;
+        const int b0 = cache_vonr_[0] ? 1 : 0;
+        const bool slot1_active = (cache_sim_[1] == kSimReady || trigger_slot == 1);
+        const int b1 = (slot1_active && cache_vonr_[1]) ? 2 : 0;
+        want_mask = b0 | b1;
+        pthread_mutex_unlock(&mu_);
+
+        if (!fn) {
+            fn = resolve_libc_sys_prop_set();
+        }
+
+        char val[8]{};
+        snprintf(val, sizeof(val), "%d", want_mask);
+        int rc = -ENOSYS;
+        if (fn) {
+            rc = fn("persist.vendor.mtk.vonr.enable", val);
+        }
+        pthread_mutex_lock(&mu_);
+        if (rc == 0) {
+            sidecar_vonr_prop_val_ = want_mask;
+        }
+        sidecar_vonr_prop_set_cnt_++;
+        pthread_mutex_unlock(&mu_);
+        RIL_LOGI("[XM-VONR-PROP] persist.vendor.mtk.vonr.enable=%s (slot=%d) rc=%d",
+                 val, trigger_slot, rc);
+    }
+
+    binder_status_t tx_xm_set_imscfg_parcel(AIBinder *xm_ims_b, int32_t ser, bool volte, bool vilte,
+                                            bool vowifi, bool viwifi, bool sms, bool eims)
+    {
+        if (!xm_ims_b) return -ENODEV;
+        if (api_.isAlive && !api_.isAlive(xm_ims_b)) return -ENODEV;
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
-            (void)api_.writeInt32(in, next_internal_serial());
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
+            (void)api_.writeInt32(in, ser);
             (void)api_.writeBool(in, volte);
             (void)api_.writeBool(in, vilte);
             (void)api_.writeBool(in, vowifi);
@@ -12960,42 +16825,695 @@ private:
             (void)api_.writeBool(in, sms);
             (void)api_.writeBool(in, eims);
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 41u, &in);
+            rc = transact_oneway(xm_ims_b, 41u, &in);
             if (in) api_.parcelDelete(in);
         }
+        return rc;
+    }
+
+    binder_status_t tx_xm_set_imscfg(int s, bool volte, bool vilte, bool vowifi, bool viwifi,
+                                     bool sms, bool eims, uint32_t *out_serial = nullptr)
+    {
+        if (out_serial) *out_serial = 0u;
+        if (s < 0 || s > 1) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
+        int32_t ser = next_internal_serial();
+        binder_status_t rc = tx_xm_set_imscfg_parcel(xm_ims_b, ser, volte, vilte, vowifi, viwifi, sms, eims);
+        release_retained_binder(xm_ims_b);
+        if (rc == 0 && out_serial && ser > 0) {
+            *out_serial = static_cast<uint32_t>(ser);
+        }
+        return rc;
+    }
+
+    /* R4-A1 serial barrier wrapper for ALL 4 tx=41 (setImscfg) call sites.
+     * Pre-arms barrier state under mu_ BEFORE transact_oneway so even an instant zero-latency
+     * code=35 callback on another Binder thread matches pending_tx41_serial without racing.
+     * On transport failure (rc!=0), rolls back cleanly to prior barrier snapshot.
+     * NEVER concurrently emits tx=12; tx=12 is dispatched ONLY after code=35 or 3000ms timeout. */
+    binder_status_t tx_xm_set_imscfg_with_barrier(int s, bool sms_over_ip, bool allow_vonr_after,
+                                                  uint32_t *out_serial = nullptr, bool is_stepdown = false)
+    {
+        if (out_serial) *out_serial = 0u;
+        if (s < 0 || s > 1) return -ENODEV;
+
+        AIBinder *xm_ims_b = nullptr;
+        int32_t ser = 0;
+        uint32_t ser_u = 0u;
+        uint32_t new_gen = 0u;
+        XmTx41BarrierState prev_bar{};
+        const int64_t now_ms = monotonic_ms();
+
+        pthread_mutex_lock(&mu_);
+        xm_ims_b = slots_[s].xm_ims;
+        if (xm_ims_b) {
+            if (api_.incStrong && api_.decStrong) {
+                api_.incStrong(xm_ims_b);
+            }
+            ser = next_serial_locked();
+            ser_u = (ser > 0) ? static_cast<uint32_t>(ser) : 0u;
+            prev_bar = xm_tx41_barrier_[s];
+            new_gen = bump_xm_tx41_gen_locked(s);
+            xm_tx41_barrier_[s].pending_tx41_serial = ser_u;
+            xm_tx41_barrier_[s].want_vonr = (allow_vonr_after && cache_vonr_[s]);
+            xm_tx41_barrier_[s].want_sms_ip = sms_over_ip;
+            xm_tx41_barrier_[s].armed_ms = now_ms;
+            xm_tx41_barrier_[s].deadline_ms = now_ms + kXmTx41BarrierTimeoutMs;
+            xm_tx41_barrier_[s].in_flight = (ser_u != 0u);
+            xm_tx41_barrier_[s].is_stepdown = is_stepdown;
+            xm_tx41_barrier_[s].timeout_fallback_used = false;
+        }
+        pthread_mutex_unlock(&mu_);
+
+        if (!xm_ims_b) return -ENODEV;
+
+        binder_status_t rc = tx_xm_set_imscfg_parcel(xm_ims_b, ser, true, false, false, false, sms_over_ip, true);
+        release_retained_binder(xm_ims_b);
+
+        pthread_mutex_lock(&mu_);
+        XmTx41BarrierState &bar = xm_tx41_barrier_[s];
+        if (rc == 0) {
+            if (out_serial) *out_serial = ser_u;
+            /* Only clear stale VoNR/pending state if code=35 has not already completed this gen. */
+            if (bar.gen == new_gen && bar.in_flight && bar.pending_tx41_serial == ser_u) {
+                xm_vonr_at_acked_[s] = false;
+                xm_vonr_at_pending_serial_[s] = 0;
+                xm_vonr_at_pending_gen_[s] = 0u;
+                xm_vonr_at_need_stepdown_[s] = false;
+                xm_vonr_readback_eimscfg_[s][0] = '\0';
+                xm_vonr_cevdp_set_state_[s] = 0;
+                clear_xm_vonr_readback_inflight_locked(s);
+            }
+        } else if (bar.gen == new_gen && bar.in_flight && bar.pending_tx41_serial == ser_u) {
+            /* Transport failed before reaching modem: restore prior barrier & generation cleanly
+             * so any legitimately in-flight tx=12 / readback is NOT falsely killed as stale_gen. */
+            bar.gen = prev_bar.gen;
+            if (prev_bar.in_flight && prev_bar.pending_tx41_serial != 0u) {
+                bar.pending_tx41_serial = prev_bar.pending_tx41_serial;
+                bar.want_vonr = (prev_bar.want_vonr && cache_vonr_[s]);
+                bar.want_sms_ip = prev_bar.want_sms_ip;
+                bar.armed_ms = prev_bar.armed_ms;
+                bar.deadline_ms = prev_bar.deadline_ms;
+                bar.in_flight = true;
+                bar.is_stepdown = prev_bar.is_stepdown;
+                bar.timeout_fallback_used = prev_bar.timeout_fallback_used;
+            } else {
+                bar.pending_tx41_serial = 0u;
+                bar.want_vonr = false;
+                bar.armed_ms = 0;
+                bar.deadline_ms = 0;
+                bar.in_flight = false;
+                bar.is_stepdown = false;
+                bar.timeout_fallback_used = false;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        RIL_LOGI("[XM-IMS-BARRIER] slot=%d armed tx=41 serial=%u gen=%u sms=%d allow_vonr=%d rc=%d",
+                 s, ser_u, new_gen, sms_over_ip ? 1 : 0, allow_vonr_after ? 1 : 0, rc);
         return rc;
     }
 
     binder_status_t tx_xm_set_voice_domain_pref(int s, int32_t vdp)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return -ENODEV;
+        if (s < 0 || s > 1) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
             (void)api_.writeInt32(in, next_internal_serial());
             (void)api_.writeInt32(in, vdp);
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 42u, &in);
+            rc = transact_oneway(xm_ims_b, 42u, &in);
             if (in) api_.parcelDelete(in);
         }
+        release_retained_binder(xm_ims_b);
+        return rc;
+    }
+
+    int32_t ps_ohos_ims_tech_locked(int s) const
+    {
+        if (s < 0 || s > 1) return DIJUN_IMS_REG_TECH_LTE;
+        return (cache_ps_valid_[s] && cache_ps_reg_[s].radio_technology == kTechNr)
+                   ? DIJUN_IMS_REG_TECH_NR
+                   : DIJUN_IMS_REG_TECH_LTE;
+    }
+
+    /* Probe whether BOTH Wi-Fi (wlan0) has L3 IP connectivity AND a genuine active
+     * ePDG/IWLAN tunnel netdev (epdg*, iwlan*, rmnet_ims_wifi*) exists.
+     * NEVER permit IWLAN/VoWiFi solely from regular wlan0 Wi-Fi connectivity.
+     * MUST be called WITHOUT holding mu_. Zero new SELinux AVCs. */
+    bool probe_wifi_iwlan_active()
+    {
+        bool (*hook_fn)(void *) = nullptr;
+        void *hook_ctx = nullptr;
+        pthread_mutex_lock(&mu_);
+        hook_fn = wifi_active_probe_hook_;
+        hook_ctx = wifi_active_probe_ctx_;
+        pthread_mutex_unlock(&mu_);
+        if (hook_fn) {
+            return hook_fn(hook_ctx);
+        }
+
+        const char *mock_env = getenv("DIJUN_RIL_MOCK_NET_ROOT");
+        const bool use_mock = (mock_env && mock_env[0] != '\0');
+        const char *root = use_mock ? mock_env : "";
+
+        auto read_small_file = [&](const char *path, char *buf, size_t cap) -> ssize_t {
+            if (!path || !buf || cap == 0) return -1;
+            buf[0] = '\0';
+            int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if (fd < 0) return -1;
+            ssize_t n = read(fd, buf, cap - 1u);
+            close(fd);
+            if (n > 0) buf[n] = '\0';
+            return n;
+        };
+
+        auto is_epdg_iwlan_ifname = [](const char *name) -> bool {
+            if (!name || !name[0]) return false;
+            if (strncmp(name, "epdg", 4) == 0 &&
+                (name[4] == '\0' || isdigit(static_cast<unsigned char>(name[4])) ||
+                 name[4] == '_' || name[4] == '-')) {
+                return true;
+            }
+            if (strncmp(name, "iwlan", 5) == 0 &&
+                (name[5] == '\0' || isdigit(static_cast<unsigned char>(name[5])) ||
+                 name[5] == '_' || name[5] == '-')) {
+                return true;
+            }
+            if (strncmp(name, "rmnet_ims_wifi", 14) == 0 &&
+                (name[14] == '\0' || isdigit(static_cast<unsigned char>(name[14])) ||
+                 name[14] == '_' || name[14] == '-')) {
+                return true;
+            }
+            return false;
+        };
+
+        auto has_active_epdg_tunnel = [&]() -> bool {
+            char net_dir[256]{};
+            int dn = snprintf(net_dir, sizeof(net_dir), "%s/sys/class/net", root);
+            if (dn <= 0 || static_cast<size_t>(dn) >= sizeof(net_dir)) return false;
+            DIR *dir = opendir(net_dir);
+            if (!dir) return false;
+            bool found = false;
+            struct dirent *de = nullptr;
+            while ((de = readdir(dir)) != nullptr) {
+                if (de->d_name[0] == '.' || !is_epdg_iwlan_ifname(de->d_name)) continue;
+                char pbuf[320]{};
+                char fbuf[64]{};
+                int fn = snprintf(pbuf, sizeof(pbuf), "%s/%s/flags", net_dir, de->d_name);
+                if (fn <= 0 || static_cast<size_t>(fn) >= sizeof(pbuf)) continue;
+                if (read_small_file(pbuf, fbuf, sizeof(fbuf)) <= 0) continue;
+                unsigned long fl = strtoul(fbuf, nullptr, 0);
+                if ((fl & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+
+                bool has_carrier = false;
+                bool carrier_one = false;
+                int cn = snprintf(pbuf, sizeof(pbuf), "%s/%s/carrier", net_dir, de->d_name);
+                if (cn > 0 && static_cast<size_t>(cn) < sizeof(pbuf) &&
+                    read_small_file(pbuf, fbuf, sizeof(fbuf)) > 0) {
+                    has_carrier = true;
+                    if (fbuf[0] == '0' && (fbuf[1] == '\0' || fbuf[1] == '\n' || fbuf[1] == '\r')) {
+                        continue;
+                    }
+                    if (fbuf[0] == '1' && (fbuf[1] == '\0' || fbuf[1] == '\n' || fbuf[1] == '\r')) {
+                        carrier_one = true;
+                    }
+                }
+                int sn = snprintf(pbuf, sizeof(pbuf), "%s/%s/operstate", net_dir, de->d_name);
+                if (sn <= 0 || static_cast<size_t>(sn) >= sizeof(pbuf)) continue;
+                if (read_small_file(pbuf, fbuf, sizeof(fbuf)) <= 0) {
+                    if (has_carrier && carrier_one) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (fbuf[0] == 'u' && fbuf[1] == 'p' &&
+                    (fbuf[2] == '\0' || fbuf[2] == '\n' || fbuf[2] == '\r')) {
+                    found = true;
+                    break;
+                }
+                if (strncmp(fbuf, "unknown", 7) == 0 &&
+                    (fbuf[7] == '\0' || fbuf[7] == '\n' || fbuf[7] == '\r') &&
+                    has_carrier && carrier_one) {
+                    found = true;
+                    break;
+                }
+            }
+            closedir(dir);
+            return found;
+        };
+
+        auto has_wlan0_global_v6 = [&]() -> bool {
+            char p6[256]{};
+            snprintf(p6, sizeof(p6), "%s/proc/net/if_inet6", root);
+            char inet6_buf[4096]{};
+            if (read_small_file(p6, inet6_buf, sizeof(inet6_buf)) <= 0) return false;
+            const char *p = inet6_buf;
+            while (*p) {
+                const char *eol = strchr(p, '\n');
+                size_t llen = eol ? static_cast<size_t>(eol - p) : strlen(p);
+                char line[192]{};
+                if (llen > 0 && llen < sizeof(line)) {
+                    memcpy(line, p, llen);
+                    line[llen] = '\0';
+                    char hex32[40]{}, dev[32]{};
+                    unsigned int ifidx = 0, plen = 64, scope = 0xff, dad = 0;
+                    if (sscanf(line, "%39s %x %x %x %x %31s", hex32, &ifidx, &plen, &scope, &dad, dev) == 6 &&
+                        strcmp(dev, "wlan0") == 0 && strlen(hex32) == 32u &&
+                        scope == 0x00u && (dad & 0x80u) == 0u) {
+                        struct in6_addr a6 {};
+                        char bare6[INET6_ADDRSTRLEN]{};
+                        if (parse_hex_ip6_32(hex32, &a6) &&
+                            inet_ntop(AF_INET6, &a6, bare6, sizeof(bare6)) != nullptr &&
+                            is_global_ipv6_token(bare6, strlen(bare6))) {
+                            return true;
+                        }
+                    }
+                }
+                if (!eol) break;
+                p = eol + 1;
+            }
+            return false;
+        };
+
+        if (use_mock) {
+            char pbuf[256]{};
+            char fbuf[64]{};
+            snprintf(pbuf, sizeof(pbuf), "%s/sys/class/net/wlan0/flags", root);
+            if (read_small_file(pbuf, fbuf, sizeof(fbuf)) <= 0) return false;
+            unsigned long fl = strtoul(fbuf, nullptr, 0);
+            if ((fl & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) return false;
+
+            snprintf(pbuf, sizeof(pbuf), "%s/sys/class/net/wlan0/operstate", root);
+            if (read_small_file(pbuf, fbuf, sizeof(fbuf)) > 0) {
+                if (!(fbuf[0] == 'u' && fbuf[1] == 'p' &&
+                      (fbuf[2] == '\0' || fbuf[2] == '\n' || fbuf[2] == '\r'))) {
+                    return false;
+                }
+            }
+
+            bool has_l3 = false;
+            snprintf(pbuf, sizeof(pbuf), "%s/sys/class/net/wlan0/ipv4_addr", root);
+            if (read_small_file(pbuf, fbuf, sizeof(fbuf)) > 0) {
+                fbuf[strcspn(fbuf, " \t\r\n")] = '\0';
+                if (is_routable_ipv4_token(fbuf, strlen(fbuf))) has_l3 = true;
+            }
+            if (!has_l3) {
+                has_l3 = has_wlan0_global_v6();
+            }
+            if (!has_l3) return false;
+            return has_active_epdg_tunnel();
+        }
+
+        int sfd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (sfd < 0) return false;
+        struct ifreq ifr {};
+        copy_str(ifr.ifr_name, sizeof(ifr.ifr_name), "wlan0");
+        bool link_up = false;
+        bool has_v4 = false;
+        if (ioctl(sfd, SIOCGIFFLAGS, &ifr) == 0) {
+            const unsigned short want = static_cast<unsigned short>(IFF_UP | IFF_RUNNING);
+            link_up = ((static_cast<unsigned short>(ifr.ifr_flags) & want) == want);
+        }
+        if (link_up) {
+            memset(&ifr, 0, sizeof(ifr));
+            copy_str(ifr.ifr_name, sizeof(ifr.ifr_name), "wlan0");
+            ifr.ifr_addr.sa_family = AF_INET;
+            if (ioctl(sfd, SIOCGIFADDR, &ifr) == 0) {
+                const auto *sin = reinterpret_cast<const struct sockaddr_in *>(&ifr.ifr_addr);
+                char tmp4[INET_ADDRSTRLEN]{};
+                if (inet_ntop(AF_INET, &sin->sin_addr, tmp4, sizeof(tmp4)) != nullptr &&
+                    is_routable_ipv4_token(tmp4, strlen(tmp4))) {
+                    has_v4 = true;
+                }
+            }
+        }
+        close(sfd);
+        if (!link_up || !(has_v4 || has_wlan0_global_v6())) return false;
+        return has_active_epdg_tunnel();
+    }
+
+    /* Sanitize OHOS-bound IMS registration tech (0=NONE, 1=LTE, 2=IWLAN, 3=NR).
+     * Blocks false VoWiFi/IWLAN display whenever Wi-Fi (wlan0) is inactive while
+     * preserving genuine VoWiFi when Wi-Fi is active and NEVER disturbing IMS reg. */
+    int32_t sanitize_ohos_ims_reg_tech_locked(int s, bool reg, int32_t raw_tech,
+                                              bool wifi_active, bool *out_filtered = nullptr)
+    {
+        if (out_filtered) *out_filtered = false;
+        if (!reg || s < 0 || s > 1) return DIJUN_IMS_REG_TECH_NONE;
+        if (raw_tech == DIJUN_IMS_REG_TECH_IWLAN) {
+            if (wifi_active) {
+                return DIJUN_IMS_REG_TECH_IWLAN;
+            }
+            ims_vowifi_filtered_[s]++;
+            if (out_filtered) *out_filtered = true;
+            return ps_ohos_ims_tech_locked(s);
+        }
+        if (raw_tech == DIJUN_IMS_REG_TECH_NR || raw_tech == DIJUN_IMS_REG_TECH_LTE) {
+            return raw_tech;
+        }
+        return ps_ohos_ims_tech_locked(s);
+    }
+
+    binder_status_t tx_voice_set_vonr_enabled(int s, bool en)
+    {
+        if (s < 0 || s > 1) return -ENODEV;
+        pthread_mutex_lock(&mu_);
+        AIBinder *voice_b = slots_[s].voice;
+        bool has_xm_ims = (slots_[s].xm_ims != nullptr);
+        pthread_mutex_unlock(&mu_);
+        if (has_xm_ims) {
+            /* Defense-in-depth hard block: on MTK T800 (xm_ims != null), IRadioVoice::setVoNrEnabled
+             * (tx=36) invokes triggerImsCfgCommand() with unset persist.vendor.mtk.volte.enable=0,
+             * overwriting IXmExtImsRadio::setImscfg(tx=41) with volte=0/sms=0 and kicking 5G NR -> 4G. */
+            RIL_LOGW("[XM-IMS] slot=%d blocked destructive tx=36 setVoNrEnabled(en=%d) while xm_ims active",
+                     s, en ? 1 : 0);
+            return 0;
+        }
+        if (!voice_b) return -ENODEV;
+        AParcel *in = nullptr;
+        binder_status_t rc = -EINVAL;
+        if (api_.prepareTx(voice_b, &in) == 0 && in) {
+            /* Non-MTK generic IRadioVoice::setVoNrEnabled(int32 serial, bool enabled) tx=36u */
+            (void)api_.writeInt32(in, next_internal_serial());
+            (void)api_.writeBool(in, en);
+            rc = transact_oneway(voice_b, 36u, &in);
+            if (in) api_.parcelDelete(in);
+        }
+        pthread_mutex_lock(&mu_);
+        if (rc == 0) {
+            vonr_enable_tx_ok_[s]++;
+        } else {
+            vonr_enable_tx_err_[s]++;
+        }
+        pthread_mutex_unlock(&mu_);
         return rc;
     }
 
     binder_status_t tx_xm_set_modem_ims_cfg(int s, const char *keys, const char *vals, int32_t cfg_type)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims || !keys || !vals) return -ENODEV;
+        if (s < 0 || s > 1 || !keys || !vals) return -ENODEV;
+        AIBinder *xm_ims_b = retain_xm_ims_binder(s);
+        if (!xm_ims_b) return -ENODEV;
         AParcel *in = nullptr;
         binder_status_t rc = -EINVAL;
-        if (api_.prepareTx(slots_[s].xm_ims, &in) == 0 && in) {
+        if (api_.prepareTx(xm_ims_b, &in) == 0 && in) {
             (void)api_.writeInt32(in, next_internal_serial());
             (void)api_.writeString(in, keys, static_cast<int32_t>(strlen(keys)));
             (void)api_.writeString(in, vals, static_cast<int32_t>(strlen(vals)));
             (void)api_.writeInt32(in, cfg_type);
             (void)api_.writeInt32(in, 1); /* clientId = 1 */
-            rc = transact_oneway(slots_[s].xm_ims, 44u, &in);
+            rc = transact_oneway(xm_ims_b, 44u, &in);
             if (in) api_.parcelDelete(in);
         }
+        release_retained_binder(xm_ims_b);
         return rc;
+    }
+
+    AIBinder *retain_xm_mradio_binder(int s)
+    {
+        if (s < 0 || s > 1) return nullptr;
+        AIBinder *b = nullptr;
+        pthread_mutex_lock(&mu_);
+        b = slots_[s].xm_mradio;
+        if (b && api_.incStrong && api_.decStrong) {
+            api_.incStrong(b);
+        }
+        pthread_mutex_unlock(&mu_);
+        return b;
+    }
+
+    static void sanitize_at_readback_token(const char *src, char *dst, size_t cap)
+    {
+        if (!dst || cap == 0) return;
+        dst[0] = '\0';
+        if (!src) return;
+        size_t out = 0;
+        for (const char *p = src; *p && out + 1u < cap; ++p) {
+            unsigned char c = static_cast<unsigned char>(*p);
+            if (c == '\r' || c == '\n') break;
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                c == ',' || c == '-' || c == '_' || c == '.' || c == ':') {
+                dst[out++] = static_cast<char>(c);
+            }
+        }
+        dst[out] = '\0';
+    }
+
+    static void append_sanitized_diag_line(char *dst, size_t cap, const char *line)
+    {
+        if (!dst || cap == 0 || !line || !line[0]) return;
+        size_t pos = strlen(dst);
+        if (pos + 1u >= cap) return;
+        if (pos > 0 && pos + 2u < cap) {
+            dst[pos++] = ';';
+        }
+        for (const char *p = line; *p && pos + 1u < cap; ++p) {
+            unsigned char c = static_cast<unsigned char>(*p);
+            if (c == '\r' || c == '\n') {
+                dst[pos++] = ' ';
+            } else if (c >= 0x20u && c < 0x7fu) {
+                dst[pos++] = static_cast<char>(c);
+            }
+        }
+        dst[pos] = '\0';
+    }
+
+    static const char *find_at_tag_icase(const char *hay, const char *tag)
+    {
+        if (!hay || !tag || !tag[0]) return nullptr;
+        const size_t tlen = strlen(tag);
+        for (const char *p = hay; *p; ++p) {
+            if (strncasecmp(p, tag, tlen) == 0) {
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool parse_eimscfg_readback_lines(const char lines[][128], int cnt, char *out, size_t cap)
+    {
+        if (!out || cap == 0) return false;
+        out[0] = '\0';
+        for (int i = 0; i < cnt; ++i) {
+            const char *tag = find_at_tag_icase(lines[i], "+EIMSCFG:");
+            if (tag) {
+                const char *p = tag + 9;
+                while (*p == ' ' || *p == '\t') ++p;
+                sanitize_at_readback_token(p, out, cap);
+                bool has_digit = false;
+                for (const char *q = out; *q; ++q) {
+                    if (*q >= '0' && *q <= '9') {
+                        has_digit = true;
+                        break;
+                    }
+                }
+                if (has_digit) return true;
+                out[0] = '\0';
+            }
+        }
+        /* Fallback: only accept bare numeric CSV tuple (e.g. "3,0,0,0,1,1"); reject "OK"/"ERROR"/"AT+...". */
+        for (int i = 0; i < cnt; ++i) {
+            const char *p = lines[i];
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!(*p >= '0' && *p <= '9')) continue;
+            bool ok = true;
+            bool has_comma = false;
+            for (const char *q = p; *q && *q != '\r' && *q != '\n'; ++q) {
+                if (*q == ',') {
+                    has_comma = true;
+                } else if (!((*q >= '0' && *q <= '9') || *q == ' ' || *q == '\t')) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && has_comma) {
+                sanitize_at_readback_token(p, out, cap);
+                if (out[0] != '\0') return true;
+            }
+        }
+        return false;
+    }
+
+    static bool parse_cevdp_readback_lines(const char lines[][128], int cnt, int32_t *out_vdp)
+    {
+        if (out_vdp) *out_vdp = -1;
+        auto try_parse_num = [&](const char *p) -> bool {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!(*p >= '0' && *p <= '9')) return false;
+            char *endp = nullptr;
+            long v = strtol(p, &endp, 10);
+            if (endp == p || v < 0 || v > 4) return false;
+            while (*endp == ' ' || *endp == '\t') ++endp;
+            if (*endp != '\0' && *endp != '\r' && *endp != '\n') return false;
+            if (out_vdp) *out_vdp = static_cast<int32_t>(v);
+            return true;
+        };
+        for (int i = 0; i < cnt; ++i) {
+            const char *tag = find_at_tag_icase(lines[i], "+CEVDP:");
+            if (tag && try_parse_num(tag + 7)) {
+                return true;
+            }
+        }
+        for (int i = 0; i < cnt; ++i) {
+            if (try_parse_num(lines[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    enum class XmMradioAtKind : uint8_t {
+        kVonrSetEimscfg = 0,
+        kQueryEimscfg = 1,
+        kQueryCevdp = 2,
+        kSetCevdp4 = 3,
+    };
+
+    /* Binary-verified IXmRadioM::sendRequestStrings (tx=12, mradio-V1-ndk.so:0x29388, clientId=0)
+     * -> RmmOemRequestHandler::requestOemHookStrings (libmtkmipc-ril.so:0x269260..0x2696b8):
+     *   - resp_prefix == "" -> atSendCommand(at_cmd) for set commands (AT+EIMSCFG=3..., AT+CEVDP=4);
+     *   - resp_prefix non-empty -> atSendCommandMultiline(at_cmd, resp_prefix) returning matching
+     *     response lines in IXmRadioMResponse::sendRequestStringsResponse (code=7) string[].
+     * MUST be called WITHOUT holding mu_. */
+    binder_status_t tx_xm_mradio_send_at_strings(int s, const char *at_cmd, const char *resp_prefix,
+                                                 XmMradioAtKind kind, uint32_t expected_gen)
+    {
+        if (s < 0 || s > 1 || !at_cmd || !at_cmd[0] || !bridge_ims_is_enabled() ||
+            !bridge_vonr_oem_at_enabled()) {
+            return -ENODEV;
+        }
+        const char *pfx = resp_prefix ? resp_prefix : "";
+        AIBinder *mradio_b = nullptr;
+        int32_t ser = 0;
+        uint32_t eff_gen = 0u;
+        bool busy_on_barrier = false;
+
+        pthread_mutex_lock(&mu_);
+        const XmTx41BarrierState &bar = xm_tx41_barrier_[s];
+        if (bar.in_flight) {
+            busy_on_barrier = true;
+        } else if (expected_gen != 0u && bar.gen != expected_gen) {
+            /* Stale generation (canceled by SET_VONR_SWITCH(0) or superseded by a newer tx=41). */
+            busy_on_barrier = true;
+        } else if (slots_[s].xm_ims != nullptr && slots_[s].xm_mradio != nullptr &&
+                   cache_sim_[s] == kSimReady && cache_vonr_[s] && !xm_vonr_at_circuit_open_[s]) {
+            mradio_b = slots_[s].xm_mradio;
+            if (api_.incStrong && api_.decStrong) {
+                api_.incStrong(mradio_b);
+            }
+            ser = next_serial_locked();
+            eff_gen = bar.gen;
+            switch (kind) {
+            case XmMradioAtKind::kVonrSetEimscfg:
+                xm_vonr_at_pending_serial_[s] = ser;
+                xm_vonr_at_pending_gen_[s] = eff_gen;
+                break;
+            case XmMradioAtKind::kQueryEimscfg:
+                xm_vonr_q_eimscfg_serial_[s] = ser;
+                xm_vonr_q_eimscfg_gen_[s] = eff_gen;
+                break;
+            case XmMradioAtKind::kQueryCevdp:
+                xm_vonr_q_cevdp_serial_[s] = ser;
+                xm_vonr_q_cevdp_gen_[s] = eff_gen;
+                break;
+            case XmMradioAtKind::kSetCevdp4:
+                xm_vonr_set_cevdp_serial_[s] = ser;
+                xm_vonr_set_cevdp_gen_[s] = eff_gen;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        if (busy_on_barrier) {
+            return -EBUSY;
+        }
+        if (!mradio_b) {
+            return -ENODEV;
+        }
+
+        auto rollback_pending = [&](bool count_err) {
+            pthread_mutex_lock(&mu_);
+            switch (kind) {
+            case XmMradioAtKind::kVonrSetEimscfg:
+                if (xm_vonr_at_pending_serial_[s] == ser) {
+                    xm_vonr_at_pending_serial_[s] = 0;
+                    xm_vonr_at_pending_gen_[s] = 0u;
+                    xm_vonr_at_acked_[s] = false;
+                }
+                if (count_err) vonr_enable_tx_err_[s]++;
+                break;
+            case XmMradioAtKind::kQueryEimscfg:
+                if (xm_vonr_q_eimscfg_serial_[s] == ser) {
+                    xm_vonr_q_eimscfg_serial_[s] = 0;
+                    xm_vonr_q_eimscfg_gen_[s] = 0u;
+                }
+                if (count_err) vonr_readback_err_[s]++;
+                break;
+            case XmMradioAtKind::kQueryCevdp:
+                if (xm_vonr_q_cevdp_serial_[s] == ser) {
+                    xm_vonr_q_cevdp_serial_[s] = 0;
+                    xm_vonr_q_cevdp_gen_[s] = 0u;
+                }
+                if (count_err) vonr_readback_err_[s]++;
+                break;
+            case XmMradioAtKind::kSetCevdp4:
+                if (xm_vonr_set_cevdp_serial_[s] == ser) {
+                    xm_vonr_set_cevdp_serial_[s] = 0;
+                    xm_vonr_set_cevdp_gen_[s] = 0u;
+                    if (count_err) {
+                        xm_vonr_cevdp_set_state_[s] = -1;
+                    }
+                }
+                if (count_err) vonr_readback_err_[s]++;
+                break;
+            }
+            pthread_mutex_unlock(&mu_);
+        };
+
+        if (api_.isAlive && !api_.isAlive(mradio_b)) {
+            rollback_pending(false);
+            release_retained_binder(mradio_b);
+            return -ENODEV;
+        }
+
+        AParcel *in = nullptr;
+        binder_status_t rc = -EINVAL;
+        if (api_.prepareTx(mradio_b, &in) == 0 && in) {
+            /* Wire layout verified against BpXmRadioM::sendRequestStrings (0x29388) +
+             * AParcel_writeStringArray (libbinder_ndk.so:0x177a0):
+             * int32 serial, int32 count(2), string[0]=at_cmd, string[1]=pfx, int32 clientId(0). */
+            (void)api_.writeInt32(in, ser);
+            (void)api_.writeInt32(in, 2);
+            (void)api_.writeString(in, at_cmd, static_cast<int32_t>(strlen(at_cmd)));
+            (void)api_.writeString(in, pfx, static_cast<int32_t>(strlen(pfx)));
+            (void)api_.writeInt32(in, 0); /* clientId = 0 -> slotId + 0 */
+            rc = transact_oneway(mradio_b, 12u, &in);
+            if (in) api_.parcelDelete(in);
+        }
+        release_retained_binder(mradio_b);
+        if (rc != 0) {
+            rollback_pending(true);
+        }
+        RIL_LOGI("[XM-MRADIO-VONR] slot=%d tx=12 cmd=%s pfx=%s serial=%d gen=%u rc=%d",
+                 s, at_cmd, pfx[0] ? pfx : "none", ser, eff_gen, rc);
+        return rc;
+    }
+
+    /* Binary-verified safe VoNR bit-1 commit path (R3.5.7-F + R4-A1 serial barrier):
+     * Strictly invoked AFTER tx=41 code=35 completion (or single-shot 3000ms barrier timeout),
+     * with generation check, single-shot circuit-breaker, and AT+EIMSCFG?/AT+CEVDP? readback.
+     * MUST be called WITHOUT holding mu_. */
+    binder_status_t tx_xm_mradio_send_eimscfg_vonr(int s, bool sms_over_ip, uint32_t expected_gen = 0u)
+    {
+        char at_cmd[48]{};
+        snprintf(at_cmd, sizeof(at_cmd), "AT+EIMSCFG=3,0,0,0,%d,1", sms_over_ip ? 1 : 0);
+        return tx_xm_mradio_send_at_strings(s, at_cmd, "", XmMradioAtKind::kVonrSetEimscfg, expected_gen);
     }
 
     void push_rx_sms_ack_route_locked(int s, bool is_cdma, bool via_xm_ims, int64_t now_ms)
@@ -13032,52 +17550,154 @@ private:
         return true;
     }
 
-    bool should_enable_xm_sms_over_ip_locked(int s) const
+    bool should_enable_xm_sms_over_ip_locked(int s, int64_t now_ms = -1) const
     {
-        if (s < 0 || s > 1) return false;
-        if (!bridge_ims_is_enabled()) return false;
-        if (bridge_nas_sms_mode() == NasSmsMode::kForce) return false;
-        /* Never enable sms_over_ip=1 before true IMS registration AND OHOS explicit opt-in;
-         * premature sms_over_ip=1 causes 5G MT-SMS to stall ~56s on unregistered IMS before NAS fallback. */
-        return cache_ims_reg_[s] && (cache_ims_sms_cfg_[s] != 0);
+        return capture_sms_domain_snapshot_locked(s, now_ms).should_enable_ims_sms;
     }
 
     void sync_xm_ims_sms_domain(int s, bool force)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return;
-        bool want_ip = false;
-        bool need_send = false;
-        bool reg_snap = false;
-        int32_t cfg_snap = 0;
-        pthread_mutex_lock(&mu_);
-        want_ip = should_enable_xm_sms_over_ip_locked(s);
-        reg_snap = cache_ims_reg_[s];
-        cfg_snap = cache_ims_sms_cfg_[s];
-        if (force || xm_ims_sms_over_ip_sent_[s] != want_ip) {
-            xm_ims_sms_over_ip_sent_[s] = want_ip;
-            need_send = true;
+        if (s < 0 || s > 1) return;
+        /* Strict lock ordering: ALWAYS xm_sms_dom_mu_[s] -> mu_ (never while holding mu_).
+         * Serializes per-slot tx=44/tx=41 IPCs and commits sent flags ONLY after IPC rc==0.
+         * Bounded 2-pass convergence re-syncs Modem if state flipped during unlocked IPC. */
+        pthread_mutex_lock(&xm_sms_dom_mu_[s]);
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool eff_force = (pass == 0) ? force : false;
+            bool has_xm_ims = false;
+            bool want_ip = false;
+            int8_t want_v = 0;
+            bool need_send_cfg = false;
+            bool need_send_imscfg = false;
+            bool starting_probe = false;
+            bool armed_noop_probe = false;
+            bool reg_snap = false;
+            int32_t cfg_snap = 0;
+            int32_t ext_snap = 0;
+            uint8_t probe_snap = 0;
+            const int64_t now_ms = monotonic_ms();
+            pthread_mutex_lock(&mu_);
+            has_xm_ims = (slots_[s].xm_ims != nullptr);
+            if (!has_xm_ims) {
+                pthread_mutex_unlock(&mu_);
+                pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+                return;
+            }
+            if (xm_sms_probe_state_[s] == 1) {
+                if (!cache_ims_reg_[s] || (cache_xm_ext_info_[s] & kXmExtBitSmsOverIp) != 0) {
+                    xm_sms_probe_state_[s] =
+                        (cache_ims_reg_[s] && (cache_xm_ext_info_[s] & kXmExtBitSmsOverIp) != 0) ? 2 : 0;
+                    xm_sms_probe_ms_[s] = 0;
+                } else if (!(cache_ims_sms_cfg_[s] < 0 && is_5g_sa_without_cs_locked(s))) {
+                    xm_sms_probe_state_[s] = 0;
+                    xm_sms_probe_ms_[s] = 0;
+                } else if (xm_sms_probe_ms_[s] > 0 && now_ms >= xm_sms_probe_ms_[s] &&
+                           (now_ms - xm_sms_probe_ms_[s]) >= kXmSmsProbeGraceMs) {
+                    xm_sms_probe_state_[s] = 3;
+                }
+            }
+            const SmsDomainSnapshot snap = capture_sms_domain_snapshot_locked(s, now_ms);
+            want_ip = snap.should_enable_ims_sms;
+            want_v = want_ip ? 1 : 0;
+            reg_snap = snap.ims_reg;
+            cfg_snap = snap.ims_sms_cfg;
+            ext_snap = snap.xm_ext;
+            if (want_ip && cfg_snap < 0 && snap.is_5g_sa_without_cs &&
+                ext_snap != 0 && !snap.ext_has_sms_over_ip && snap.probe_state == 0) {
+                starting_probe = true;
+            }
+            need_send_cfg = eff_force || (xm_ims_sms_over_ip_sent_[s] != want_v);
+            need_send_imscfg = eff_force || (xm_imscfg_sms_sent_[s] != want_v);
+            if (!need_send_cfg && !need_send_imscfg) {
+                if (starting_probe && snap.ims_reg && snap.probe_state == 0 && snap.xm_sms_ready) {
+                    /* code=17 arrived before code=18(ext=0x1): sms_over_ip=1 already pushed; arm 8s probe now! */
+                    xm_sms_probe_state_[s] = 1;
+                    xm_sms_probe_ms_[s] = now_ms;
+                    armed_noop_probe = true;
+                }
+                probe_snap = xm_sms_probe_state_[s];
+                pthread_mutex_unlock(&mu_);
+                pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+                if (armed_noop_probe) {
+                    RIL_LOGI("[XM-IMS-SMS-DOM] slot=%d armed 5G SA SMS-over-IP probe on existing sms_over_ip=1 ext=0x%x probe=%u",
+                             s, ext_snap, static_cast<unsigned>(probe_snap));
+                }
+                return;
+            }
+            pthread_mutex_unlock(&mu_);
+
+            binder_status_t rc44 = 0;
+            binder_status_t rc41 = 0;
+            if (need_send_cfg) {
+                rc44 = tx_xm_set_modem_ims_cfg(
+                    s, "sms_over_ip,sms_over_sgs", want_ip ? "1,1" : "0,1", 0);
+            }
+            if (need_send_imscfg) {
+                /* Keep AT+EIMSCFG (tx=41, verified libmtkmipc-ril.so:0x2d36f4) 5th sms bit
+                 * strictly aligned with sms_over_ip so CMCC IP-SM-GW never stalls ~15s/seg
+                 * trying SIP MESSAGE on unregistered IMS before SGs/NAS fallback.
+                 * R4-A1 serial barrier (site #1): arm barrier and return WITHOUT concurrently
+                 * emitting tx=12; handle_xm_ims_resp(code=35) dispatches tx=12 after tx=41 finishes.
+                 * NEVER follow tx=41 with tx=36 or tx=39(..., isLast=1). */
+                uint32_t ser41 = 0u;
+                rc41 = tx_xm_set_imscfg_with_barrier(s, want_ip, true, &ser41);
+            }
+            const int64_t now_after = monotonic_ms();
+            bool need_reconverge = false;
+            pthread_mutex_lock(&mu_);
+            if (need_send_cfg) {
+                xm_ims_sms_over_ip_sent_[s] = (rc44 == 0) ? want_v : -1;
+            }
+            if (need_send_imscfg) {
+                xm_imscfg_sms_sent_[s] = (rc41 == 0) ? want_v : -1;
+            }
+            const SmsDomainSnapshot snap_after = capture_sms_domain_snapshot_locked(s, now_after);
+            if (starting_probe && (!need_send_cfg || rc44 == 0) && (!need_send_imscfg || rc41 == 0) &&
+                snap_after.ims_reg && snap_after.ims_sms_cfg < 0 && snap_after.is_5g_sa_without_cs &&
+                snap_after.xm_ext != 0 && !snap_after.ext_has_sms_over_ip &&
+                snap_after.probe_state == 0 && snap_after.xm_sms_ready) {
+                xm_sms_probe_state_[s] = 1;
+                xm_sms_probe_ms_[s] = now_after;
+            }
+            probe_snap = xm_sms_probe_state_[s];
+            reg_snap = snap_after.ims_reg;
+            cfg_snap = snap_after.ims_sms_cfg;
+            ext_snap = snap_after.xm_ext;
+            if (pass == 0 && (!need_send_cfg || rc44 == 0) && (!need_send_imscfg || rc41 == 0) &&
+                snap_after.should_enable_ims_sms != want_ip) {
+                need_reconverge = true;
+            }
+            pthread_mutex_unlock(&mu_);
+            RIL_LOGI("[XM-IMS-SMS-DOM] slot=%d sms_over_ip=%d sms_over_sgs=1 imscfg_sms=%d ims_reg=%d sms_cfg=%d ext=0x%x probe=%u rc44=%d rc41=%d",
+                     s, want_ip ? 1 : 0, want_ip ? 1 : 0, reg_snap ? 1 : 0, cfg_snap,
+                     ext_snap, static_cast<unsigned>(probe_snap), rc44, rc41);
+            if (!need_reconverge) {
+                break;
+            }
         }
-        pthread_mutex_unlock(&mu_);
-        if (!need_send) return;
-        binder_status_t rc = tx_xm_set_modem_ims_cfg(
-            s, "sms_over_ip,sms_over_sgs", want_ip ? "1,1" : "0,1", 0);
-        RIL_LOGI("[XM-IMS-SMS-DOM] slot=%d sms_over_ip=%d sms_over_sgs=1 ims_reg=%d sms_cfg=%d rc=%d",
-                 s, want_ip ? 1 : 0, reg_snap ? 1 : 0, cfg_snap, rc);
+        pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
     }
 
     void activate_xm_ims_slot(int s, bool nas_sms_fallback)
     {
-        if (s < 0 || s > 1 || !slots_[s].xm_ims) return;
+        if (s < 0 || s > 1) return;
+        pthread_mutex_lock(&xm_sms_dom_mu_[s]);
         int32_t sim_state = kSimNotInserted;
+        bool skip_no_xm_ims = false;
         bool skip_empty = false;
         bool skip_dup = false;
         bool want_sms_over_ip = false;
+        bool starting_probe = false;
+        bool want_vonr = true;
+        int8_t want_v = 0;
         int64_t now = monotonic_ms();
         pthread_mutex_lock(&mu_);
         sim_state = cache_sim_[s];
         /* Require SIM_READY for ALL slots (including slot 0) so early-boot calls before modem/SIM ready
          * never burn the 15s cooldown with RADIO_NOT_AVAILABLE. */
-        if (sim_state != kSimReady) {
+        if (!slots_[s].xm_ims) {
+            skip_no_xm_ims = true;
+        } else if (sim_state != kSimReady) {
             skip_empty = true;
         } else if (last_xm_activate_ms_[s] > 0 &&
                    (now - last_xm_activate_ms_[s]) < 15000 &&
@@ -13086,15 +17706,27 @@ private:
         } else {
             last_xm_activate_ms_[s] = now;
             last_xm_activate_nas_[s] = nas_sms_fallback;
-            want_sms_over_ip = should_enable_xm_sms_over_ip_locked(s);
-            xm_ims_sms_over_ip_sent_[s] = want_sms_over_ip;
+            const SmsDomainSnapshot snap = capture_sms_domain_snapshot_locked(s, now);
+            want_sms_over_ip = snap.should_enable_ims_sms;
+            if (want_sms_over_ip && snap.ims_sms_cfg < 0 && snap.is_5g_sa_without_cs &&
+                snap.xm_ext != 0 && !snap.ext_has_sms_over_ip && snap.probe_state == 0) {
+                starting_probe = true;
+            }
+            want_vonr = cache_vonr_[s];
+            want_v = want_sms_over_ip ? 1 : 0;
         }
         pthread_mutex_unlock(&mu_);
+        if (skip_no_xm_ims) {
+            pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+            return;
+        }
         if (skip_empty) {
+            pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
             RIL_LOGI("[XM-IMS] slot=%d skip activate (sim_state=%d not ready)", s, sim_state);
             return;
         }
         if (skip_dup) {
+            pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
             RIL_LOGI("[XM-IMS] slot=%d skip duplicate activate (cooldown nas=%d)",
                      s, nas_sms_fallback ? 1 : 0);
             return;
@@ -13108,11 +17740,35 @@ private:
                                    ? (want_sms_over_ip ? "1,1,1" : "0,1,1")
                                    : (want_sms_over_ip ? "1,1" : "0,1");
         binder_status_t r44 = tx_xm_set_modem_ims_cfg(s, cfg_keys, cfg_vals, 0);
-        (void)tx_xm_set_ims_cfg_feature_value(s, 0, 13 /* LTE */, 1, 0);
-        (void)tx_xm_set_ims_cfg_feature_value(s, 0, 20 /* NR */, 1, 1);
-        binder_status_t r41 = tx_xm_set_imscfg(s, true, false, false, false, true, true);
-        RIL_LOGI("[XM-IMS] slot=%d activate tx2=%d tx12=%d tx42=%d tx44=%d tx41=%d nas=%d sms_over_ip=%d",
-                 s, r2, r12, r42, r44, r41, nas_sms_fallback ? 1 : 0, want_sms_over_ip ? 1 : 0);
+        /* Restore proven R3.5.4 ordering with hardened isLast=0:
+         * 1) Update feature props via tx=39(..., isLast=0) so triggerImsCfgCommand() is NEVER invoked;
+         * 2) Always finish with tx=41 (AT+EIMSCFG=1,0,0,0,<sms>,1) as the final authoritative Modem cfg. */
+        ensure_sidecar_vonr_enable_prop(s);
+        binder_status_t r39_lte = tx_xm_set_ims_cfg_feature_value(
+            s, kMtkImsFeatureVolte, 13 /* LTE */, 1, 0);
+        binder_status_t r39_nr = tx_xm_set_ims_cfg_feature_value(
+            s, kMtkImsFeatureVonr, 20 /* NR */, want_vonr ? 1 : 0, 0);
+        /* R4-A1 serial barrier (site #2): arm barrier and wait for exact code=35 before tx=12. */
+        uint32_t ser41 = 0u;
+        binder_status_t r41 = tx_xm_set_imscfg_with_barrier(s, want_sms_over_ip, want_vonr, &ser41);
+        const int64_t now_after = monotonic_ms();
+        pthread_mutex_lock(&mu_);
+        xm_ims_sms_over_ip_sent_[s] = (r44 == 0) ? want_v : -1;
+        xm_imscfg_sms_sent_[s] = (r41 == 0) ? want_v : -1;
+        xm_vonr_pushed_[s] = (r39_lte == 0 && r39_nr == 0) ? (want_vonr ? 1 : 0) : -1;
+        const SmsDomainSnapshot snap_after = capture_sms_domain_snapshot_locked(s, now_after);
+        if (starting_probe && r44 == 0 && r41 == 0 && snap_after.ims_reg &&
+            snap_after.ims_sms_cfg < 0 && snap_after.is_5g_sa_without_cs &&
+            snap_after.xm_ext != 0 && !snap_after.ext_has_sms_over_ip &&
+            snap_after.probe_state == 0 && snap_after.xm_sms_ready) {
+            xm_sms_probe_state_[s] = 1;
+            xm_sms_probe_ms_[s] = now_after;
+        }
+        pthread_mutex_unlock(&mu_);
+        pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+        RIL_LOGI("[XM-IMS] slot=%d activate tx2=%d tx12=%d tx42=%d tx44=%d tx39l=%d tx39nr=%d tx41=%d nas=%d sms_over_ip=%d vonr=%d",
+                 s, r2, r12, r42, r44, r39_lte, r39_nr, r41, nas_sms_fallback ? 1 : 0,
+                 want_sms_over_ip ? 1 : 0, want_vonr ? 1 : 0);
     }
 
     void request_ims_pdn_if_needed(int s, int32_t rat)
@@ -13126,7 +17782,7 @@ private:
         bool ps_attached = (cache_sim_[sc] == kSimReady) && cache_ps_valid_[sc] &&
                            (cache_ps_reg_[sc].reg_status == 1 || cache_ps_reg_[sc].reg_status == 5);
         if (ps_attached) {
-            eff_rat = (cache_ps_reg_[sc].radio_technology == kTechNr) ? 2 : 1;
+            eff_rat = ps_ohos_ims_tech_locked(sc);
         }
         if (ps_attached && !has_active_ims_pdn_locked(sc) && internal_ims_pdn_serial_[sc] == 0 &&
             (last_ims_pdn_req_ms_[sc] == 0 || (now - last_ims_pdn_req_ms_[sc]) >= 15000)) {
@@ -13139,20 +17795,50 @@ private:
         }
     }
 
-    void send_internal_ims_pdn(int s, int32_t rat)
+    bool send_internal_ims_pdn(int s, int32_t rat, int32_t *out_serial = nullptr)
     {
+        if (out_serial) *out_serial = 0;
         SlotHandle &sh = slots_[s];
-        if (!sh.data) return;
+        if (!sh.data) return false;
+        const int64_t now = monotonic_ms();
         int32_t ser = 0;
         pthread_mutex_lock(&mu_);
+        if (internal_ims_pdn_serial_[s] != 0 &&
+            internal_ims_pdn_since_ms_[s] > 0 &&
+            (now - internal_ims_pdn_since_ms_[s]) < 20000) {
+            int32_t cur_ser = internal_ims_pdn_serial_[s];
+            if (pending_ims_bearer_[s].pending && pending_ims_bearer_[s].pdn_serial == 0) {
+                pending_ims_bearer_[s].pdn_serial = cur_ser;
+            }
+            if (out_serial) *out_serial = cur_ser;
+            pthread_mutex_unlock(&mu_);
+            RIL_LOGI("[IMS-LINK] slot=%d setupDataCall(ims) already in-flight ser=%d -> coalesced",
+                     s, cur_ser);
+            return true;
+        }
+        if (has_active_ims_pdn_locked(s) && !pending_ims_bearer_[s].pending) {
+            pthread_mutex_unlock(&mu_);
+            RIL_LOGI("[IMS-LINK] slot=%d setupDataCall(ims) already active (completed concurrently)", s);
+            return true;
+        }
+        if (internal_ims_pdn_serial_[s] != 0) {
+            retire_ims_pdn_serial_locked(s, internal_ims_pdn_serial_[s]);
+            internal_ims_pdn_serial_[s] = 0;
+            internal_ims_pdn_since_ms_[s] = 0;
+        }
         ser = ++next_serial_;
         internal_ims_pdn_serial_[s] = ser;
+        internal_ims_pdn_since_ms_[s] = now;
+        if (pending_ims_bearer_[s].pending && pending_ims_bearer_[s].pdn_serial == 0) {
+            pending_ims_bearer_[s].pdn_serial = ser;
+        }
+        if (out_serial) *out_serial = ser;
         pthread_mutex_unlock(&mu_);
         binder_status_t pdn_rc = -EINVAL;
         AParcel *in = nullptr;
         if (api_.prepareTx(sh.data, &in) == 0 && in) {
             (void)api_.writeInt32(in, ser);
-            (void)api_.writeInt32(in, (rat == 2) ? 6 : 3);
+            (void)api_.writeInt32(in, (rat == DIJUN_IMS_REG_TECH_NR) ? 6 : 3);
             write_data_profile_info(in, 2, "ims", "IPV4V6", 0, "", "", 64 /* APN_TYPE_IMS */, false, true);
             (void)api_.writeBool(in, true);
             (void)api_.writeInt32(in, 1);
@@ -13166,10 +17852,262 @@ private:
         }
         if (pdn_rc != 0) {
             pthread_mutex_lock(&mu_);
-            if (internal_ims_pdn_serial_[s] == ser) internal_ims_pdn_serial_[s] = 0;
+            if (internal_ims_pdn_serial_[s] == ser) {
+                internal_ims_pdn_serial_[s] = 0;
+                internal_ims_pdn_since_ms_[s] = 0;
+            }
             pthread_mutex_unlock(&mu_);
         }
         RIL_LOGI("[IMS-LINK] slot=%d setupDataCall(ims) serial=%d rat=%d rc=%d", s, ser, rat, pdn_rc);
+        return pdn_rc == 0;
+    }
+
+    void sweep_pending_ims_bearer_timeouts_at(int64_t now_ms)
+    {
+        for (int s = 0; s < 2; ++s) {
+            PendingImsBearerConfirm expired{};
+            bool expired_orphan = false;
+            bool cleared_pdn = false;
+            int32_t stale_ser = 0;
+            pthread_mutex_lock(&mu_);
+            if (pending_ims_bearer_[s].pending &&
+                pending_ims_bearer_[s].armed_ms > 0 &&
+                (now_ms - pending_ims_bearer_[s].armed_ms) >= 12000) {
+                expired = pending_ims_bearer_[s];
+                pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+                ims_bearer_cfm_err_[s]++;
+            }
+            if (internal_ims_pdn_serial_[s] != 0 &&
+                internal_ims_pdn_since_ms_[s] > 0 &&
+                (now_ms - internal_ims_pdn_since_ms_[s]) >= 20000) {
+                stale_ser = internal_ims_pdn_serial_[s];
+                retire_ims_pdn_serial_locked(s, stale_ser);
+                internal_ims_pdn_serial_[s] = 0;
+                internal_ims_pdn_since_ms_[s] = 0;
+                cleared_pdn = true;
+                if (!expired.pending && pending_ims_bearer_[s].pending &&
+                    (pending_ims_bearer_[s].pdn_serial == 0 ||
+                     pending_ims_bearer_[s].pdn_serial == stale_ser)) {
+                    expired = pending_ims_bearer_[s];
+                    pending_ims_bearer_[s] = PendingImsBearerConfirm{};
+                    ims_bearer_cfm_err_[s]++;
+                    expired_orphan = true;
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+            if (expired.pending) {
+                binder_status_t rc = tx_xm_ims_bearer_state_confirm(s, expired.aid, expired.action, 1);
+                RIL_LOGW("[XM-IMS] slot=%d pending imsBearerStateConfirm aid=%d action=%d %s -> fail cfm(1) rc=%d",
+                         s, expired.aid, expired.action,
+                         expired_orphan ? "orphaned by 20s pdn sweep" : "timed out >=12s", rc);
+            }
+            if (cleared_pdn) {
+                RIL_LOGW("[IMS-LINK] slot=%d stale internal_ims_pdn_serial=%d retired after >=20s",
+                         s, stale_ser);
+            }
+        }
+    }
+
+    void send_internal_sms_dup_ack(int slot, bool use_cdma, bool via_xm_ims)
+    {
+        if (slot < 0 || slot > 1) return;
+        int32_t ser = next_internal_serial();
+        binder_status_t rc = -ENODEV;
+        if (via_xm_ims && slots_[slot].xm_ims) {
+            rc = send_xm_ims_sms_ack_tx(slots_[slot].xm_ims, ser, use_cdma, true, 0);
+        } else if (slots_[slot].messaging) {
+            AParcel *in = nullptr;
+            if (api_.prepareTx(slots_[slot].messaging, &in) == 0 && in) {
+                (void)api_.writeInt32(in, ser);
+                if (use_cdma) {
+                    write_cdma_sms_ack_parcel(in, false, 0);
+                    rc = transact_oneway(slots_[slot].messaging, 2u, &in);
+                } else {
+                    (void)api_.writeBool(in, true);
+                    (void)api_.writeInt32(in, 0);
+                    rc = transact_oneway(slots_[slot].messaging, 3u, &in);
+                }
+                if (in) api_.parcelDelete(in);
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        sms_dup_auto_ack_[slot]++;
+        if (rc == 0) {
+            sms_ack_ok_[slot]++;
+        } else {
+            sms_ack_err_[slot]++;
+        }
+        pthread_mutex_unlock(&mu_);
+        RIL_LOGI("[SMS-DEDUP-ACK] slot=%d via=%s cdma=%d ser=%d rc=%d",
+                 slot, via_xm_ims ? "xm-ims" : "aidl-msg", use_cdma ? 1 : 0, ser, rc);
+    }
+
+    void collect_slot_wwan_ifaces_locked(int s, char out_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ],
+                                         size_t *out_cnt) const
+    {
+        if (!out_cnt) return;
+        *out_cnt = 0;
+        if (s < 0 || s > 1) return;
+        uint32_t cnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                           ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+        for (uint32_t i = 0; i < cnt && *out_cnt < DIJUN_RIL_MAX_PDP_ITEMS; ++i) {
+            const char *ifn = cache_pdp_list_[s].items[i].net_port_name;
+            if (!ifn[0] || !is_cellular_netdev_name(ifn)) continue;
+            bool dup = false;
+            for (size_t k = 0; k < *out_cnt; ++k) {
+                if (strcmp(out_ifaces[k], ifn) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                copy_str(out_ifaces[*out_cnt], IFNAMSIZ, ifn);
+                (*out_cnt)++;
+            }
+        }
+    }
+
+    void teardown_slot_wwan_ifaces(int s, const char ifaces[][IFNAMSIZ], size_t cnt)
+    {
+        if (s < 0 || s > 1 || cnt == 0) return;
+        const int peer = 1 - s;
+        for (size_t i = 0; i < cnt; ++i) {
+            if (!ifaces[i][0] || !is_cellular_netdev_name(ifaces[i])) continue;
+            bool used_by_peer = false;
+            DdsTestHooks hooks{};
+            pthread_mutex_lock(&mu_);
+            hooks = dds_hooks_;
+            uint32_t pcnt = (cache_pdp_list_[peer].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                ? cache_pdp_list_[peer].count : DIJUN_RIL_MAX_PDP_ITEMS;
+            for (uint32_t j = 0; j < pcnt; ++j) {
+                if (cache_pdp_list_[peer].items[j].active != 0 &&
+                    strcmp(cache_pdp_list_[peer].items[j].net_port_name, ifaces[i]) == 0) {
+                    used_by_peer = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+            if (used_by_peer) continue;
+            int rc = hooks.on_ensure_netdev_down
+                         ? hooks.on_ensure_netdev_down(hooks.ctx, ifaces[i])
+                         : ensure_netdev_down(ifaces[i]);
+            if (rc == 0) {
+                pthread_mutex_lock(&mu_);
+                wwan_down_cnt_[s]++;
+                pthread_mutex_unlock(&mu_);
+            }
+        }
+    }
+
+    /* Strictly PII-free atomic telemetry snapshot (ZERO IMSI/ICCID/IMEI/phone/cellId/IP!). */
+    void write_ril_status_snapshot(bool force)
+    {
+        const char *env_p = getenv("DIJUN_RIL_STATUS_PATH");
+#ifdef __ANDROID__
+        const char *target = (env_p && env_p[0]) ? env_p : "/data/vendor/dijun/ril_bridge.status";
+#else
+        if (!env_p || !env_p[0]) return;
+        const char *target = env_p;
+#endif
+        /* Strict lock ordering invariant: ALWAYS acquire status_write_mu_ -> mu_ (never while holding mu_). */
+        pthread_mutex_lock(&status_write_mu_);
+        const int64_t now = monotonic_ms();
+        const PdnProtoOverride diag_proto_snap = bridge_pdn_proto_override();
+        char body[2048]{};
+        int pos = 0;
+
+        pthread_mutex_lock(&mu_);
+        if (!force && last_status_write_ms_ > 0 && (now - last_status_write_ms_) < 1000) {
+            pthread_mutex_unlock(&mu_);
+            pthread_mutex_unlock(&status_write_mu_);
+            return;
+        }
+        last_status_write_ms_ = now;
+        int n = snprintf(body + pos, sizeof(body) - static_cast<size_t>(pos),
+                         "build_id=%s\nmono_ms=%lld\nims_enable=%d\npdn_proto=%s\n",
+                         kRilBridgeBuildId, static_cast<long long>(now),
+                         bridge_ims_is_enabled() ? 1 : 0,
+                         pdn_proto_override_name(diag_proto_snap));
+        if (n > 0 && static_cast<size_t>(pos + n) < sizeof(body)) pos += n;
+        for (int s = 0; s < 2; ++s) {
+            char raw_plmn[16]{};
+            char plmn[16]{};
+            get_slot_plmn_locked(s, raw_plmn, sizeof(raw_plmn));
+            bool ok_plmn = extract_valid_plmn_code(raw_plmn, plmn, sizeof(plmn));
+            uint32_t pcnt = (cache_pdp_list_[s].count <= DIJUN_RIL_MAX_PDP_ITEMS)
+                                ? cache_pdp_list_[s].count : DIJUN_RIL_MAX_PDP_ITEMS;
+            const SmsDomainSnapshot snap = capture_sms_domain_snapshot_locked(s, now);
+            const int sa_no_cs_flag = snap.is_5g_sa_without_cs ? 1 : 0;
+            const int sms_gate_flag = (snap.should_enable_ims_sms && snap.xm_sms_ready &&
+                                       snap.ext_has_sms_over_ip) ? 1 : 0;
+            n = snprintf(body + pos, sizeof(body) - static_cast<size_t>(pos),
+                         "slot%d_sim=%d radio=%d plmn=%s cs=%d/%d ps=%d/%d phy=%d/%d/%d "
+                         "pdp_cnt=%u ims_reg=%d ims_tech=%d ims_pdn=%d ims_pend_aid=%d "
+                         "ims_cfm_ok=%u ims_cfm_err=%u ims_err=%d "
+                         "vonr=%d/%d vonr_tx=%u/%u vowifi_filt=%u vonr_at=%d "
+                         "sms_cfg=%d sms_ip=%d xm_sms=%d sms_probe=%u xm_ext=0x%x sms_rx_gsm=%u sms_rx_xm=%u "
+                         "sms_dup_ack=%u sms_ack_ok=%u sms_ack_err=%u "
+                         "ia_push=%u ia_skip=%u pdp_dedup=%u setup_dedup=%u wwan_down=%u "
+                         "vonr_bar=%d/%u eimscfg_rb=%s cevdp_rb=%d cevdp_set=%d vonr_prop=%d "
+                         "sa_no_cs=%d sms_gate=%d\n",
+                         s, cache_sim_[s], cache_radio_[s], ok_plmn ? plmn : "none",
+                         cache_cs_valid_[s] ? cache_cs_reg_[s].reg_status : -1,
+                         cache_cs_valid_[s] ? cache_cs_reg_[s].radio_technology : 0,
+                         cache_ps_valid_[s] ? cache_ps_reg_[s].reg_status : -1,
+                         cache_ps_valid_[s] ? cache_ps_reg_[s].radio_technology : 0,
+                         cache_phy_chnl_[s].count, cache_phy_chnl_[s].nr_cc_count,
+                         cache_phy_chnl_[s].total_nr_dl_bw_khz,
+                         pcnt, cache_ims_reg_[s] ? 1 : 0, cache_ims_tech_[s],
+                         cache_ims_pdn_up_[s] ? 1 : 0,
+                         pending_ims_bearer_[s].pending ? pending_ims_bearer_[s].aid : -1,
+                         ims_bearer_cfm_ok_[s], ims_bearer_cfm_err_[s], last_ims_reg_err_[s],
+                         cache_vonr_[s] ? 1 : 0, static_cast<int>(xm_vonr_pushed_[s]),
+                         vonr_enable_tx_ok_[s], vonr_enable_tx_err_[s], ims_vowifi_filtered_[s],
+                         xm_vonr_at_acked_[s] ? 1 : (xm_vonr_at_circuit_open_[s] ? -1 : 0),
+                         cache_ims_sms_cfg_[s], static_cast<int>(xm_ims_sms_over_ip_sent_[s]),
+                         static_cast<int>(xm_imscfg_sms_sent_[s]),
+                         static_cast<unsigned>(xm_sms_probe_state_[s]), cache_xm_ext_info_[s],
+                         sms_rx_gsm_[s], sms_rx_xm_[s], sms_dup_auto_ack_[s],
+                         sms_ack_ok_[s], sms_ack_err_[s],
+                         ia_apn_pushed_[s], ia_apn_skipped_active_[s],
+                         pdp_dup_suppressed_[s], setup_pdp_dedup_cnt_[s], wwan_down_cnt_[s],
+                         xm_tx41_barrier_[s].in_flight ? 1 : 0, xm_tx41_barrier_[s].gen,
+                         xm_vonr_readback_eimscfg_[s][0] ? xm_vonr_readback_eimscfg_[s] : "none",
+                         xm_vonr_readback_cevdp_[s], xm_vonr_cevdp_set_state_[s],
+                         sidecar_vonr_prop_val_,
+                         sa_no_cs_flag, sms_gate_flag);
+            if (n > 0 && static_cast<size_t>(pos + n) < sizeof(body)) pos += n;
+            for (uint32_t i = 0; i < pcnt; ++i) {
+                const struct dijun_ril_pdp_item_wire &it = cache_pdp_list_[s].items[i];
+                n = snprintf(body + pos, sizeof(body) - static_cast<size_t>(pos),
+                             "slot%d_pdp%u=cid:%d,act:%d,if:%s,type:%s,mtu:%d,v4:%d,v6:%d,gw:%d,dns:%d,pcscf:%d\n",
+                             s, i, it.cid, it.active,
+                             it.net_port_name[0] ? it.net_port_name : "none",
+                             it.type[0] ? it.type : "none", it.mtu,
+                             has_ipv4_token(it.address) ? 1 : 0,
+                             has_ipv6_token(it.address) ? 1 : 0,
+                             it.gateway[0] ? 1 : 0,
+                             (it.dns[0] || it.dns_sec[0]) ? 1 : 0,
+                             (it.pcscf_prim[0] || it.pcscf_sec[0]) ? 1 : 0);
+                if (n > 0 && static_cast<size_t>(pos + n) < sizeof(body)) pos += n;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        char tmp_p[512]{};
+        int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d", target, static_cast<int>(getpid()));
+        if (tn > 0 && static_cast<size_t>(tn) < sizeof(tmp_p)) {
+            int fd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                bool write_ok = (pos > 0) &&
+                                dijun_ril_write_all_fd(fd, body, static_cast<size_t>(pos));
+                int close_rc = close(fd);
+                if (!write_ok || close_rc != 0 || rename(tmp_p, target) != 0) {
+                    (void)unlink(tmp_p);
+                }
+            }
+        }
+        pthread_mutex_unlock(&status_write_mu_);
     }
 
     void maybe_check_nas_sms_auto(int slot, int64_t now_ms)
@@ -13178,32 +18116,95 @@ private:
         NasSmsMode nmode = bridge_nas_sms_mode();
         if (nmode == NasSmsMode::kOff || !bridge_ims_is_enabled()) return;
         SlotHandle &sh = slots_[s];
-        if (sh.nas_sms_auto_applied) return;
-
         bool trigger = false;
+        bool has_xm_ims = false;
         AtFallbackOps fb{};
         pthread_mutex_lock(&mu_);
-        bool ims_reg = cache_ims_reg_[s];
-        bool cs_camped = cache_cs_valid_[s] &&
-                         (cache_cs_reg_[s].reg_status == 1 || cache_cs_reg_[s].reg_status == 5);
-        int64_t t0 = ims_try_start_ms_[s];
+        if (sh.nas_sms_auto_applied) {
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        const SmsDomainSnapshot snap = capture_sms_domain_snapshot_locked(s, now_ms);
+        const int64_t t0 = ims_try_start_ms_[s];
         if (nmode == NasSmsMode::kForce) {
             trigger = true;
-        } else if (!ims_reg && !cs_camped && t0 > 0 && (now_ms - t0) >= 15000) {
+        } else if (!snap.ims_reg && !snap.cs_camped_legacy &&
+                   t0 > 0 && now_ms >= t0 && (now_ms - t0) >= 15000) {
             trigger = true;
         }
-        fb = at_fallback_;
+        if (trigger) {
+            sh.nas_sms_auto_applied = true;
+            has_xm_ims = snap.has_xm_ims;
+            fb = at_fallback_;
+        }
         pthread_mutex_unlock(&mu_);
         if (!trigger) return;
 
-        sh.nas_sms_auto_applied = true;
-        RIL_LOGI("[NAS-SMS] slot=%d enabling LTE SMS-over-NAS mode=%d",
-                 s, static_cast<int>(nmode));
-        if (sh.xm_ims) {
-            (void)tx_xm_set_modem_ims_cfg(s, "sms_over_sgs,mtk_ct_volte_support", "1,1", 0);
+#ifdef DIJUN_RIL_UNIT_TEST
+        if (test_nas_sms_pre_dom_lock_hook_) {
+            test_nas_sms_pre_dom_lock_hook_(this, s);
         }
-        if (s == 0 && !sh.xm_ims && fb.exec_modem_ims_cfg_at) {
-            (void)fb.exec_modem_ims_cfg_at(fb.ctx, s, true, true);
+#endif
+
+        if (has_xm_ims) {
+            pthread_mutex_lock(&xm_sms_dom_mu_[s]);
+            bool clear_imscfg_sms = false;
+            bool still_has_xm_ims = false;
+            bool abort_due_to_race = false;
+            pthread_mutex_lock(&mu_);
+            still_has_xm_ims = (slots_[s].xm_ims != nullptr);
+            const SmsDomainSnapshot snap2 = capture_sms_domain_snapshot_locked(s, now_ms);
+            if (!still_has_xm_ims ||
+                (nmode != NasSmsMode::kForce && (snap2.ims_reg || snap2.cs_camped_legacy))) {
+                abort_due_to_race = true;
+                sh.nas_sms_auto_applied = false;
+            } else {
+                xm_sms_probe_state_[s] = 0;
+                xm_sms_probe_ms_[s] = 0;
+                clear_imscfg_sms = (xm_imscfg_sms_sent_[s] != 0);
+            }
+            pthread_mutex_unlock(&mu_);
+            if (abort_due_to_race) {
+                pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+                RIL_LOGI("[NAS-SMS] slot=%d aborted stale trigger after recheck (has_xm=%d ims_reg=%d cs_legacy=%d)",
+                         s, still_has_xm_ims ? 1 : 0, snap2.ims_reg ? 1 : 0, snap2.cs_camped_legacy ? 1 : 0);
+                return;
+            }
+            RIL_LOGI("[NAS-SMS] slot=%d enabling LTE SMS-over-NAS mode=%d",
+                     s, static_cast<int>(nmode));
+            binder_status_t r44 = tx_xm_set_modem_ims_cfg(
+                s, "sms_over_ip,sms_over_sgs,mtk_ct_volte_support", "0,1,1", 0);
+            binder_status_t r41 = 0;
+            if (clear_imscfg_sms) {
+                /* R4-A1 serial barrier (site #3): wait for exact code=35 before re-asserting VoNR tx=12. */
+                uint32_t ser41 = 0u;
+                r41 = tx_xm_set_imscfg_with_barrier(s, false, true, &ser41);
+            }
+            pthread_mutex_lock(&mu_);
+            xm_ims_sms_over_ip_sent_[s] = (r44 == 0) ? 0 : -1;
+            if (clear_imscfg_sms) {
+                xm_imscfg_sms_sent_[s] = (r41 == 0) ? 0 : -1;
+            }
+            if (r44 != 0 || (clear_imscfg_sms && r41 != 0)) {
+                sh.nas_sms_auto_applied = false;
+            }
+            pthread_mutex_unlock(&mu_);
+            pthread_mutex_unlock(&xm_sms_dom_mu_[s]);
+        }
+        if (s == 0 && !has_xm_ims && fb.exec_modem_ims_cfg_at) {
+            bool at_abort = false;
+            pthread_mutex_lock(&mu_);
+            const SmsDomainSnapshot snap_at = capture_sms_domain_snapshot_locked(s, now_ms);
+            if (nmode != NasSmsMode::kForce && (snap_at.ims_reg || snap_at.cs_camped_legacy)) {
+                at_abort = true;
+                sh.nas_sms_auto_applied = false;
+            }
+            pthread_mutex_unlock(&mu_);
+            if (!at_abort) {
+                RIL_LOGI("[NAS-SMS] slot=%d enabling LTE SMS-over-NAS (AT fallback) mode=%d",
+                         s, static_cast<int>(nmode));
+                (void)fb.exec_modem_ims_cfg_at(fb.ctx, s, true, true);
+            }
         }
     }
 
@@ -13215,6 +18216,7 @@ private:
         int32_t rat = 1;
         AtFallbackOps fb{};
         bool need_try = false;
+        bool nas_auto_snap = false;
         pthread_mutex_lock(&mu_);
         if (ims_try_start_ms_[s] == 0) {
             ims_try_start_ms_[s] = now;
@@ -13222,9 +18224,10 @@ private:
         if (!cache_ims_reg_[s] && (last_ims_reg_try_ms_[s] == 0 || (now - last_ims_reg_try_ms_[s]) >= 5000)) {
             last_ims_reg_try_ms_[s] = now;
             need_try = true;
-            rat = (cache_ps_valid_[s] && cache_ps_reg_[s].radio_technology == kTechNr) ? 2 : 1;
+            rat = ps_ohos_ims_tech_locked(s);
             cache_ims_tech_[s] = rat;
             fb = at_fallback_;
+            nas_auto_snap = slots_[s].nas_sms_auto_applied;
         }
         pthread_mutex_unlock(&mu_);
         if (!need_try) {
@@ -13233,7 +18236,7 @@ private:
         }
 
         SlotHandle &sh = slots_[s];
-        bool nas_force = (bridge_nas_sms_mode() == NasSmsMode::kForce) || sh.nas_sms_auto_applied;
+        bool nas_force = (bridge_nas_sms_mode() == NasSmsMode::kForce) || nas_auto_snap;
         RIL_LOGI("[IMS-LINK] slot=%d ensure_ims_pdn_and_reg rat=%d has_data=%d has_ims=%d has_xm=%d has_at=%d",
                  s, rat, sh.data ? 1 : 0, sh.ims ? 1 : 0, sh.xm_ims ? 1 : 0,
                  (s == 0 && fb.ims_at_set_switch) ? 1 : 0);
@@ -13258,18 +18261,15 @@ private:
         }
 
         if (sh.data) {
-            if (!sh.data_profiles_pushed) {
-                sh.data_profiles_pushed = true;
-                (void)send_data_allowed(s, true);
-                (void)send_data_profile(s);
-            }
-            /* Establish/bind dedicated ims PDN on generic AOSP HALs OR China Mobile PLMNs
-             * (46000/46002/46004/46007/46008/46013) where modem waits for host ims PDN. */
-            if (!sh.xm_ims || is_slot_china_mobile(s)) {
+            (void)maybe_push_data_profile_for_plmn(s, false);
+            /* Establish/bind dedicated ims PDN when IMS is unregistered (all carriers once real PLMN is known). */
+            if (should_request_ims_pdn_for_slot(s)) {
                 request_ims_pdn_if_needed(s, rat);
             }
         }
-        if (sh.ims) {
+        /* When IXmExtImsRadio is active (MTK T800), modem owns SIP registration; do NOT
+         * push AP-side IRadioIms::updateImsRegistrationInfo(REGISTERED) before SIP 200 OK. */
+        if (sh.ims && !sh.xm_ims) {
             int32_t ser = 0;
             pthread_mutex_lock(&mu_);
             ser = ++next_serial_;
@@ -13324,14 +18324,19 @@ private:
         cached_reg = cache_ims_reg_[slot];
         if (cached_reg && cache_ims_tech_[slot] > 0) cached_tech = cache_ims_tech_[slot];
         fb = at_fallback_;
-        ps_rat = (cache_ps_valid_[slot] && cache_ps_reg_[slot].radio_technology == kTechNr) ? 2 : 1;
+        ps_rat = ps_ohos_ims_tech_locked(slot);
         pthread_mutex_unlock(&mu_);
-        RIL_LOGI("[IMS-LINK] slot=%d IRadioIms resp code=%u serial=%d radio_err=%d internal=%d has_xm=%d cached_reg=%d",
-                 slot, code, ri.serial, ri.error, is_internal ? 1 : 0, has_xm ? 1 : 0, cached_reg ? 1 : 0);
+        if (code == 3u && ri.error == 41) {
+            RIL_LOGI("[IMS-LINK] slot=%d IRadioIms startImsTraffic unsupported vendor stub (err=41) serial=%d has_xm=%d",
+                     slot, ri.serial, has_xm ? 1 : 0);
+        } else {
+            RIL_LOGI("[IMS-LINK] slot=%d IRadioIms resp code=%u serial=%d radio_err=%d internal=%d has_xm=%d cached_reg=%d",
+                     slot, code, ri.serial, ri.error, is_internal ? 1 : 0, has_xm ? 1 : 0, cached_reg ? 1 : 0);
+        }
 
         if (is_internal) {
             if (code == 2u && bridge_ims_is_enabled()) {
-                bool reg_ok = (ri.error == 0);
+                bool reg_ok = (!has_xm && ri.error == 0);
                 int32_t emit_tech = ps_rat;
                 if (!reg_ok && cached_reg) {
                     reg_ok = true;
@@ -13354,27 +18359,27 @@ private:
         if (ps.internal_only || ps.client_fd < 0) return 0;
         int32_t hril_err = map_radio_error_to_hril(ri.error);
         if (code == 2u) { /* updateImsRegistrationInfoResponse */
-            if (hril_err == 0 && bridge_ims_is_enabled()) {
-                broadcast_ims_reg_state(ps.slot, true, ps_rat);
-            } else {
-                if (bridge_ims_is_enabled()) {
-                    bool ps_cached_reg = false;
-                    int32_t ps_cached_tech = ps_rat;
-                    bool ps_has_xm = false;
-                    pthread_mutex_lock(&mu_);
-                    ps_cached_reg = cache_ims_reg_[ps.slot];
-                    if (ps_cached_reg && cache_ims_tech_[ps.slot] > 0) ps_cached_tech = cache_ims_tech_[ps.slot];
-                    ps_has_xm = (slots_[ps.slot].xm_ims != nullptr);
-                    pthread_mutex_unlock(&mu_);
-                    if (ps_cached_reg) {
-                        broadcast_ims_reg_state(ps.slot, true, ps_cached_tech);
-                    } else if (!ps_has_xm && ps.slot == 0 && fb.ims_at_query_reg) {
-                        int32_t at_reg = 0, at_ext = 0;
-                        if (fb.ims_at_query_reg(fb.ctx, ps.slot, &at_reg, &at_ext) && at_reg != 0) {
-                            broadcast_ims_reg_state(ps.slot, true, ps_rat);
-                        }
+            bool ps_cached_reg = false;
+            int32_t ps_cached_tech = ps_rat;
+            bool ps_has_xm = false;
+            pthread_mutex_lock(&mu_);
+            ps_cached_reg = cache_ims_reg_[ps.slot];
+            if (ps_cached_reg && cache_ims_tech_[ps.slot] > 0) ps_cached_tech = cache_ims_tech_[ps.slot];
+            ps_has_xm = (slots_[ps.slot].xm_ims != nullptr);
+            pthread_mutex_unlock(&mu_);
+            if (ps.ims_switch_enable && bridge_ims_is_enabled()) {
+                if (hril_err == 0 && !ps_has_xm) {
+                    broadcast_ims_reg_state(ps.slot, true, ps_rat);
+                } else if (ps_cached_reg) {
+                    broadcast_ims_reg_state(ps.slot, true, ps_cached_tech);
+                } else if (!ps_has_xm && ps.slot == 0 && fb.ims_at_query_reg) {
+                    int32_t at_reg = 0, at_ext = 0;
+                    if (fb.ims_at_query_reg(fb.ctx, ps.slot, &at_reg, &at_ext) && at_reg != 0) {
+                        broadcast_ims_reg_state(ps.slot, true, ps_rat);
                     }
                 }
+            }
+            if (hril_err != 0) {
                 hril_err = kHrilErrSuccess; /* clean completion on stubbed/optional AIDL IMS */
             }
         }
@@ -13391,9 +18396,9 @@ private:
         if (ind_type == 1) send_ack(slots_[slot].xm_ims, 57u); /* responseAcknowledgementMtk */
         note_aidl_success();
 
-        int32_t ps_rat = 1;
+        int32_t ps_rat = DIJUN_IMS_REG_TECH_LTE;
         pthread_mutex_lock(&mu_);
-        ps_rat = (cache_ps_valid_[slot] && cache_ps_reg_[slot].radio_technology == kTechNr) ? 2 : 1;
+        ps_rat = ps_ohos_ims_tech_locked(slot);
         pthread_mutex_unlock(&mu_);
 
         if (code == 1u) { /* imsBearerStateNotify(indType, i32 aid, i32 action, str cap) */
@@ -13403,45 +18408,142 @@ private:
             (void)api_.readInt32(in, &action);
             (void)read_parcel_cstr(api_, in, cap, sizeof(cap));
             const bool is_ims_cap = (cap[0] == '\0' || strcasestr(cap, "ims") != nullptr);
-            bool is_cmcc = false;
+            bool allow_ims_pdn = false;
             bool need_ims_pdn = false;
+            bool already_up = false;
+            char already_up_if[IFNAMSIZ]{};
+            char ims_down_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+            size_t ims_down_cnt = 0;
+            PendingImsBearerConfirm superseded{};
+            const int64_t now_b = monotonic_ms();
             pthread_mutex_lock(&mu_);
-            is_cmcc = is_slot_china_mobile_locked(slot);
+            allow_ims_pdn = should_request_ims_pdn_for_slot_locked(slot);
             if (is_ims_cap) {
                 if (action == 1) {
-                    need_ims_pdn = is_cmcc && !has_active_ims_pdn_locked(slot);
-                    cache_ims_pdn_up_[slot] = true;
+                    already_up = has_active_ims_pdp_item_locked(slot, already_up_if, sizeof(already_up_if)) ||
+                                 cache_ims_pdn_up_[slot];
+                    need_ims_pdn = (!already_up && allow_ims_pdn && slots_[slot].data != nullptr);
+                    if (already_up) {
+                        cache_ims_pdn_up_[slot] = true;
+                    } else if (need_ims_pdn) {
+                        if (pending_ims_bearer_[slot].pending && pending_ims_bearer_[slot].aid != aid) {
+                            superseded = pending_ims_bearer_[slot];
+                        }
+                        pending_ims_bearer_[slot] = {true, aid, action, now_b, 0};
+                    }
                 } else if (action == 0) {
                     cache_ims_pdn_up_[slot] = false;
+                    if (pending_ims_bearer_[slot].pending && pending_ims_bearer_[slot].aid != aid) {
+                        superseded = pending_ims_bearer_[slot];
+                    }
+                    pending_ims_bearer_[slot] = PendingImsBearerConfirm{};
+                    if (internal_ims_pdn_serial_[slot] != 0) {
+                        retire_ims_pdn_serial_locked(slot, internal_ims_pdn_serial_[slot]);
+                        internal_ims_pdn_serial_[slot] = 0;
+                        internal_ims_pdn_since_ms_[slot] = 0;
+                    }
+                    evict_ims_pdns_locked(slot, ims_down_ifaces, &ims_down_cnt);
                 }
             }
             pthread_mutex_unlock(&mu_);
 
-            binder_status_t cfm_rc = tx_xm_ims_bearer_state_confirm(slot, aid, action, 0);
-            if (action == 1 && is_ims_cap) {
-                if (need_ims_pdn && slots_[slot].data) {
-                    if (!slots_[slot].data_profiles_pushed) {
-                        slots_[slot].data_profiles_pushed = true;
-                        (void)send_data_allowed(slot, true);
-                        (void)send_data_profile(slot);
-                    }
-                    send_internal_ims_pdn(slot, ps_rat);
-                }
-                if (bridge_ims_is_enabled()) {
-                    broadcast_ims_reg_state(slot, true, ps_rat);
-                }
+            if (ims_down_cnt > 0) {
+                teardown_slot_wwan_ifaces(slot, ims_down_ifaces, ims_down_cnt);
             }
-            RIL_LOGI("[XM-IMS] slot=%d imsBearerStateNotify aid=%d action=%d cap=%s cmcc=%d cfm_tx1_rc=%d auto_pdn=%d",
-                     slot, aid, action, cap[0] ? cap : "ims", is_cmcc ? 1 : 0, cfm_rc, need_ims_pdn ? 1 : 0);
+            if (superseded.pending) {
+                (void)tx_xm_ims_bearer_state_confirm(slot, superseded.aid, superseded.action, 1);
+                pthread_mutex_lock(&mu_);
+                ims_bearer_cfm_err_[slot]++;
+                pthread_mutex_unlock(&mu_);
+            }
+
+            binder_status_t cfm_rc = 0;
+            bool deferred_cfm = false;
+            if (action == 1 && is_ims_cap) {
+                if (already_up) {
+                    int up_rc = already_up_if[0] ? bring_up_netdev(already_up_if) : 0;
+                    int32_t cfm_st = (up_rc == 0) ? 0 : 1;
+                    if (up_rc != 0) {
+                        pthread_mutex_lock(&mu_);
+                        cache_ims_pdn_up_[slot] = false;
+                        pthread_mutex_unlock(&mu_);
+                        RIL_LOGW("[XM-IMS] slot=%d already-up if=%s bring_up failed rc=%d -> cfm(1)",
+                                 slot, already_up_if, up_rc);
+                    }
+                    cfm_rc = tx_xm_ims_bearer_state_confirm(slot, aid, action, cfm_st);
+                    pthread_mutex_lock(&mu_);
+                    if (cfm_st == 0 && cfm_rc == 0) ims_bearer_cfm_ok_[slot]++; else ims_bearer_cfm_err_[slot]++;
+                    pthread_mutex_unlock(&mu_);
+                } else if (need_ims_pdn) {
+                    /* Strict OS4 MtkImsService contract: establish ims PDN & bring up wwan*
+                     * BEFORE confirming imsBearerStateConfirm(status=0); never confirm early
+                     * and never fabricate ims_reg=true prior to modem SIP registration ind. */
+                    (void)maybe_push_data_profile_for_plmn(slot, false);
+                    bool sent_ok = send_internal_ims_pdn(slot, ps_rat);
+                    if (sent_ok) {
+                        deferred_cfm = true;
+                    } else {
+                        PendingImsBearerConfirm fail_b{};
+                        pthread_mutex_lock(&mu_);
+                        if (pending_ims_bearer_[slot].pending && pending_ims_bearer_[slot].aid == aid) {
+                            fail_b = pending_ims_bearer_[slot];
+                            pending_ims_bearer_[slot] = PendingImsBearerConfirm{};
+                        }
+                        ims_bearer_cfm_err_[slot]++;
+                        pthread_mutex_unlock(&mu_);
+                        if (fail_b.pending) {
+                            cfm_rc = tx_xm_ims_bearer_state_confirm(slot, aid, action, 1);
+                        }
+                    }
+                } else {
+                    /* Fail-Closed: no data binder or IMS PDN disallowed -> report status=1 */
+                    cfm_rc = tx_xm_ims_bearer_state_confirm(slot, aid, action, 1);
+                    pthread_mutex_lock(&mu_);
+                    ims_bearer_cfm_err_[slot]++;
+                    pthread_mutex_unlock(&mu_);
+                }
+            } else {
+                cfm_rc = tx_xm_ims_bearer_state_confirm(slot, aid, action, 0);
+                pthread_mutex_lock(&mu_);
+                if (cfm_rc == 0) ims_bearer_cfm_ok_[slot]++; else ims_bearer_cfm_err_[slot]++;
+                pthread_mutex_unlock(&mu_);
+            }
+            RIL_LOGI("[XM-IMS] slot=%d imsBearerStateNotify aid=%d action=%d cap=%s allow_pdn=%d up=%d defer_cfm=%d cfm_tx1_rc=%d",
+                     slot, aid, action, cap[0] ? cap : "ims", allow_ims_pdn ? 1 : 0,
+                     already_up ? 1 : 0, deferred_cfm ? 1 : 0, cfm_rc);
+            write_ril_status_snapshot(true);
         } else if (code == 2u) { /* imsBearerInit(indType) */
             bool allow_rearm = false;
+            char init_down_ifaces[DIJUN_RIL_MAX_PDP_ITEMS][IFNAMSIZ]{};
+            size_t init_down_cnt = 0;
             pthread_mutex_lock(&mu_);
-            allow_rearm = (slot == 0) || (cache_sim_[slot] == kSimReady);
-            pthread_mutex_unlock(&mu_);
-            RIL_LOGI("[XM-IMS] slot=%d imsBearerInit -> allow=%d", slot, allow_rearm ? 1 : 0);
-            if (allow_rearm && bridge_ims_is_enabled()) {
-                activate_xm_ims_slot(slot, bridge_nas_sms_mode() == NasSmsMode::kForce || slots_[slot].nas_sms_auto_applied);
+            pending_ims_bearer_[slot] = PendingImsBearerConfirm{};
+            cache_ims_pdn_up_[slot] = false;
+            if (internal_ims_pdn_serial_[slot] != 0) {
+                retire_ims_pdn_serial_locked(slot, internal_ims_pdn_serial_[slot]);
+                internal_ims_pdn_serial_[slot] = 0;
+                internal_ims_pdn_since_ms_[slot] = 0;
             }
+            evict_ims_pdns_locked(slot, init_down_ifaces, &init_down_cnt);
+            cache_xm_ext_info_[slot] = 0;
+            xm_ims_sms_over_ip_sent_[slot] = -1;
+            xm_imscfg_sms_sent_[slot] = -1;
+            xm_sms_probe_state_[slot] = 0;
+            xm_sms_probe_ms_[slot] = 0;
+            xm_vonr_pushed_[slot] = -1;
+            reset_xm_vonr_barrier_locked(slot, false);
+            allow_rearm = (slot == 0) || (cache_sim_[slot] == kSimReady);
+            const bool nas_auto_snap = slots_[slot].nas_sms_auto_applied;
+            pthread_mutex_unlock(&mu_);
+            if (init_down_cnt > 0) {
+                teardown_slot_wwan_ifaces(slot, init_down_ifaces, init_down_cnt);
+            }
+            RIL_LOGI("[XM-IMS] slot=%d imsBearerInit -> allow=%d down=%zu",
+                     slot, allow_rearm ? 1 : 0, init_down_cnt);
+            if (allow_rearm && bridge_ims_is_enabled()) {
+                activate_xm_ims_slot(slot, bridge_nas_sms_mode() == NasSmsMode::kForce || nas_auto_snap);
+            }
+            write_ril_status_snapshot(true);
         } else if (code == 4u) { /* cdmaNewSmsEx(indType, nullable CdmaSmsMessage) */
             CdmaSmsParsed cm{};
             if (read_cdma_sms_parcel(in, &cm)) {
@@ -13450,16 +18552,19 @@ private:
                 ev.base.hril_error = kHrilErrSuccess;
                 ev.sms_type = 1;
                 encode_cdma_pdu_hex(cm, ev.text, sizeof(ev.text));
-                if (g_sms_dedup.ShouldDropDup(ev.text, false, monotonic_ms())) {
-                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IXmExtImsRadio cdmaNewSmsEx", slot);
+                if (g_sms_dedup.ShouldDropDup(ev.text, false, monotonic_ms(), slot)) {
+                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IXmExtImsRadio cdmaNewSmsEx -> auto RP-ACK", slot);
+                    send_internal_sms_dup_ack(slot, true, true);
                     return 0;
                 }
                 pthread_mutex_lock(&mu_);
                 push_rx_sms_ack_route_locked(slot, true, true, monotonic_ms());
+                sms_rx_xm_[slot]++;
                 pthread_mutex_unlock(&mu_);
                 RIL_LOGI("[XM-IMS-SMS] slot=%d cdmaNewSmsEx teleservice=%d bearer_len=%zu",
                          slot, cm.teleservice_id, cm.bearer_len);
                 hub_->BroadcastEvent(DIJUN_RIL_EVT_NEW_CDMA_SMS, &ev, sizeof(ev));
+                write_ril_status_snapshot(false);
             }
         } else if (code == 5u || code == 6u) { /* newSmsStatusReportEx(5) / newSmsEx(6) */
             uint8_t pdu_bytes[272]{};
@@ -13470,19 +18575,22 @@ private:
                 ev.base.hril_error = kHrilErrSuccess;
                 ev.sms_type = (code == 5u) ? 2 : 0;
                 hex_encode_upper(pdu_bytes, pdu_len, ev.text, sizeof(ev.text));
-                if (code == 6u && g_sms_dedup.ShouldDropDup(ev.text, true, monotonic_ms())) {
-                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IXmExtImsRadio newSmsEx", slot);
+                if (code == 6u && g_sms_dedup.ShouldDropDup(ev.text, true, monotonic_ms(), slot)) {
+                    RIL_LOGI("[SMS-DEDUP] slot=%d dropped duplicate IXmExtImsRadio newSmsEx -> auto RP-ACK", slot);
+                    send_internal_sms_dup_ack(slot, false, true);
                     return 0;
                 }
                 if (code == 6u) {
                     pthread_mutex_lock(&mu_);
                     push_rx_sms_ack_route_locked(slot, false, true, monotonic_ms());
+                    sms_rx_xm_[slot]++;
                     pthread_mutex_unlock(&mu_);
                 }
                 RIL_LOGI("[XM-IMS-SMS] slot=%d code=%u bytes=%zu", slot, code, pdu_len);
                 hub_->BroadcastEvent(
                     (code == 5u) ? DIJUN_RIL_EVT_SMS_STATUS_REPORT : DIJUN_RIL_EVT_NEW_SMS,
                     &ev, sizeof(ev));
+                write_ril_status_snapshot(false);
             }
         } else if (code == 12u) { /* sendVopsIndication */
             int32_t vops = 0;
@@ -13499,8 +18607,8 @@ private:
                     ps_tech = cache_ps_reg_[slot].radio_technology;
                 }
                 pthread_mutex_unlock(&mu_);
-                if (!ims_reg && (!has_xm || is_slot_china_mobile(slot))) {
-                    request_ims_pdn_if_needed(slot, (ps_tech == kTechNr) ? 2 : 1);
+                if (!ims_reg && (!has_xm || should_request_ims_pdn_for_slot(slot))) {
+                    request_ims_pdn_if_needed(slot, (ps_tech == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE);
                 }
             }
         } else if (code == 14u) { /* imsRegistrationInfo(indType, i32 status, i32 cap) */
@@ -13508,7 +18616,16 @@ private:
             (void)api_.readInt32(in, &status);
             (void)api_.readInt32(in, &cap);
             RIL_LOGI("[XM-IMS] slot=%d imsRegistrationInfo status=%d cap=0x%x", slot, status, cap);
-            broadcast_ims_reg_state(slot, status == 1, ps_rat);
+            int32_t cand_tech = ps_rat;
+            if (status == 1 && (cap & kXmExtBitWfcIwlan) != 0) {
+                /* Bit 3 (0x8) in +CIREGU ext_info indicates WFC/VoWiFi; broadcast_ims_reg_state
+                 * verifies live wlan0 connectivity and filters false VoWiFi to cellular ps_rat. */
+                cand_tech = DIJUN_IMS_REG_TECH_IWLAN;
+            }
+            if (status == 1) {
+                settle_ims_bearer_on_reg_confirmed(slot, "imsRegistrationInfo");
+            }
+            broadcast_ims_reg_state(slot, status == 1, cand_tech, true, false, true, cap, true);
         } else if (code == 17u) { /* imsRegStatusReport(indType, nullable ImsRegStatusInfoExt) */
             bool present = false;
             int32_t end = 0;
@@ -13521,16 +18638,37 @@ private:
                 if (api_.getDataPos(in) < end) (void)api_.readInt32(in, &expire);
                 if (api_.getDataPos(in) < end) (void)api_.readInt32(in, &ecode);
                 if (api_.getDataPos(in) < end) (void)read_parcel_cstr(api_, in, uri_discard, sizeof(uri_discard));
-                bool has_uri = (uri_discard[0] != '\0');
-                memset(uri_discard, 0, sizeof(uri_discard)); /* never retain or log PII URI */
+                char clean_uri[128]{};
+                bool has_uri = extract_valid_ims_uri(uri_discard, clean_uri, sizeof(clean_uri));
+                memset(uri_discard, 0, sizeof(uri_discard)); /* never log PII URI */
                 if (api_.getDataPos(in) < end) (void)read_parcel_cstr(api_, in, emsg, sizeof(emsg));
                 (void)api_.setDataPos(in, end);
+                if (rtype == 1 && has_uri) {
+                    pthread_mutex_lock(&mu_);
+                    copy_str(cache_ims_net_impu_[slot], sizeof(cache_ims_net_impu_[slot]), clean_uri);
+                    pthread_mutex_unlock(&mu_);
+                } else if (rtype == 2) {
+                    pthread_mutex_lock(&mu_);
+                    memset(cache_ims_net_impu_[slot], 0, sizeof(cache_ims_net_impu_[slot]));
+                    pthread_mutex_unlock(&mu_);
+                }
+                memset(clean_uri, 0, sizeof(clean_uri));
                 RIL_LOGI("[XM-IMS] slot=%d imsRegStatusReport type=%d acct=%d exp=%d err=%d has_uri=%d msg=%s",
                          slot, rtype, acct, expire, ecode, has_uri ? 1 : 0, emsg[0] ? emsg : "none");
                 if (rtype == 1) {
-                    broadcast_ims_reg_state(slot, true, ps_rat);
+                    int32_t cand_tech = (acct == 18) ? DIJUN_IMS_REG_TECH_IWLAN : ps_rat;
+                    pthread_mutex_lock(&mu_);
+                    last_ims_reg_err_[slot] = 0;
+                    pthread_mutex_unlock(&mu_);
+                    settle_ims_bearer_on_reg_confirmed(slot, "imsRegStatusReport");
+                    broadcast_ims_reg_state(slot, true, cand_tech);
+                    write_ril_status_snapshot(true);
                 } else if (rtype == 2) {
+                    pthread_mutex_lock(&mu_);
+                    last_ims_reg_err_[slot] = ecode;
+                    pthread_mutex_unlock(&mu_);
                     broadcast_ims_reg_state(slot, false, ps_rat);
+                    write_ril_status_snapshot(true);
                 }
             }
         } else if (code == 18u) { /* imsRegInfoInd(indType, int[7] info) */
@@ -13544,10 +18682,14 @@ private:
             }
             RIL_LOGI("[XM-IMS] slot=%d imsRegInfoInd cnt=%d info0=%d info1=%d ext=0x%x",
                      slot, cnt, info[0], info[1], info[2]);
-            pthread_mutex_lock(&mu_);
-            cache_xm_ext_info_[slot] = info[2];
-            pthread_mutex_unlock(&mu_);
-            broadcast_ims_reg_state(slot, info[0] == 1, ps_rat);
+            int32_t cand_tech = ps_rat;
+            if (info[0] == 1 && (info[1] == 18 || (info[2] & kXmExtBitWfcIwlan) != 0)) {
+                cand_tech = DIJUN_IMS_REG_TECH_IWLAN;
+            }
+            if (info[0] == 1) {
+                settle_ims_bearer_on_reg_confirmed(slot, "imsRegInfoInd");
+            }
+            broadcast_ims_reg_state(slot, info[0] == 1, cand_tech, true, false, true, info[2], false);
         } else if (code == 29u) { /* callInfoIndication(indType, String[] result) -- MTK +ECPI */
             int32_t vec_len = 0;
             char vec[10][128]{};
@@ -13910,7 +19052,9 @@ private:
         }
         bool do_ring = (last_mt_ring_cid_[sl] != call_id);
         last_mt_ring_cid_[sl] = call_id;
-        bool restore_flt = (slots_[sl].network && last_ind_filter_[sl] == kAidlIndFilterPowerSave);
+        bool restore_flt = (slots_[sl].network &&
+                            (last_ind_filter_[sl] == kAidlIndFilterPowerSave ||
+                             (last_ind_filter_[sl] & kAidlIndFilterPhyChnl) == 0));
         if (out_cl) {
             snapshot_ims_call_list_locked(sl, out_cl);
         }
@@ -14524,7 +19668,13 @@ private:
         if (slot < 0 || slot > 1) return 0;
         RadioRespInfo ri{};
         if (!read_radio_resp_info(api_, in, &ri)) return 0;
-        if (ri.type == 1) send_ack(slots_[slot].xm_ims, 57u); /* responseAcknowledgementMtk */
+        if (ri.type == 1) {
+            AIBinder *xm_ims_b = retain_xm_ims_binder(slot);
+            if (xm_ims_b) {
+                send_ack(xm_ims_b, 57u); /* responseAcknowledgementMtk */
+                release_retained_binder(xm_ims_b);
+            }
+        }
         note_aidl_success();
 
         if (ri.error != 0 &&
@@ -14534,6 +19684,79 @@ private:
             pthread_mutex_lock(&mu_);
             last_xm_activate_ms_[slot] = 0;
             pthread_mutex_unlock(&mu_);
+        }
+        if (code == 35u) { /* setImscfgResponse (tx=41 completion barrier) */
+            bool matched_barrier = false;
+            bool stale_mismatch = false;
+            bool dispatch_vonr_tx12 = false;
+            bool dispatch_sms_ip = false;
+            bool need_status_flush = false;
+            uint32_t dispatch_gen = 0u;
+            uint32_t exp_ser = 0u;
+
+            pthread_mutex_lock(&mu_);
+            XmTx41BarrierState &bar = xm_tx41_barrier_[slot];
+            const uint32_t resp_ser = (ri.serial > 0) ? static_cast<uint32_t>(ri.serial) : 0u;
+            if (bar.in_flight && bar.pending_tx41_serial != 0u && resp_ser == bar.pending_tx41_serial) {
+                matched_barrier = true;
+                exp_ser = bar.pending_tx41_serial;
+                dispatch_gen = bar.gen;
+                const bool was_stepdown = bar.is_stepdown;
+                bar.in_flight = false;
+                bar.is_stepdown = false;
+                bar.pending_tx41_serial = 0u;
+                bar.armed_ms = 0;
+                bar.deadline_ms = 0;
+                if (ri.error == 0) {
+                    xm_vonr_at_acked_[slot] = false;
+                    xm_vonr_at_pending_serial_[slot] = 0;
+                    xm_vonr_at_pending_gen_[slot] = 0u;
+                    xm_vonr_at_need_stepdown_[slot] = false;
+                    xm_vonr_readback_eimscfg_[slot][0] = '\0';
+                    xm_vonr_cevdp_set_state_[slot] = 0;
+                    clear_xm_vonr_readback_inflight_locked(slot);
+                    need_status_flush = true;
+                    if (bar.want_vonr && cache_vonr_[slot] && !xm_vonr_at_circuit_open_[slot] &&
+                        cache_sim_[slot] == kSimReady && slots_[slot].xm_mradio != nullptr &&
+                        bridge_ims_is_enabled() && bridge_vonr_oem_at_enabled()) {
+                        dispatch_vonr_tx12 = true;
+                        dispatch_sms_ip = bar.want_sms_ip;
+                        dispatch_gen = bar.gen;
+                    }
+                } else {
+                    bar.want_vonr = false;
+                    xm_imscfg_sms_sent_[slot] = -1;
+                    if (was_stepdown && !cache_vonr_[slot]) {
+                        /* Baseband rejected step-down tx=41 asynchronously: re-latch retry flag. */
+                        xm_vonr_at_need_stepdown_[slot] = true;
+                    }
+                }
+            } else if (bar.in_flight || bar.pending_tx41_serial != 0u) {
+                stale_mismatch = true;
+                exp_ser = bar.pending_tx41_serial;
+            }
+            pthread_mutex_unlock(&mu_);
+
+            if (matched_barrier) {
+                RIL_LOGI("[XM-IMS-BARRIER] slot=%d code=35 matched serial=%u gen=%u radio_err=%d -> dispatch_tx12=%d sms=%d",
+                         slot, exp_ser, dispatch_gen, ri.error,
+                         dispatch_vonr_tx12 ? 1 : 0, dispatch_sms_ip ? 1 : 0);
+                if (dispatch_vonr_tx12) {
+                    binder_status_t trc = tx_xm_mradio_send_eimscfg_vonr(slot, dispatch_sms_ip, dispatch_gen);
+                    if (trc != 0) {
+                        write_ril_status_snapshot(true);
+                    }
+                } else if (need_status_flush) {
+                    write_ril_status_snapshot(true);
+                }
+            } else if (stale_mismatch) {
+                RIL_LOGW("[XM-IMS-BARRIER] slot=%d ignore stale/mismatched code=35 serial=%d (expected=%u) radio_err=%d",
+                         slot, ri.serial, exp_ser, ri.error);
+            } else {
+                RIL_LOGI("[XM-IMS] slot=%d resp code=35 serial=%d radio_err=%d (no active barrier)",
+                         slot, ri.serial, ri.error);
+            }
+            return 0;
         }
         if (code == 36u) { /* setModemImsCfgResponse */
             char res_str[128]{};
@@ -14659,10 +19882,215 @@ private:
         if (slot < 0 || slot > 1) return 0;
         RadioRespInfo ri{};
         if (!read_radio_resp_info(api_, in, &ri)) return 0;
-        if (ri.type == 1 && slots_[slot].xm_mradio) {
-            send_ack(slots_[slot].xm_mradio, 26u); /* IXmRadioM::responseAcknowledgementXm */
+        if (ri.type == 1) {
+            AIBinder *mradio_b = retain_xm_mradio_binder(slot);
+            if (mradio_b) {
+                send_ack(mradio_b, 26u); /* IXmRadioM::responseAcknowledgementXm */
+                release_retained_binder(mradio_b);
+            }
         }
         note_aidl_success();
+        if (code == 7u) { /* IXmRadioMResponse::sendRequestStringsResponse (mradio-V1-ndk.so:0x32d10..0x32e70) */
+            /* Parse optional trailing AParcel_writeStringArray (int32 count, count * string).
+             * Gracefully tolerates legacy/empty parcels that stop right after RadioResponseInfo. */
+            char resp_lines[16][128]{};
+            char resp_joined[256]{};
+            int resp_line_cnt = 0;
+            {
+                int32_t arr_cnt = -1;
+                if (api_.readInt32(in, &arr_cnt) == 0 && arr_cnt > 0) {
+                    int32_t cap_cnt = (arr_cnt > 16) ? 16 : arr_cnt;
+                    for (int32_t i = 0; i < cap_cnt; ++i) {
+                        char line[128]{};
+                        if (!read_parcel_cstr(api_, in, line, sizeof(line))) break;
+                        if (resp_line_cnt < 16) {
+                            copy_str(resp_lines[resp_line_cnt++], sizeof(resp_lines[0]), line);
+                        }
+                        append_sanitized_diag_line(resp_joined, sizeof(resp_joined), line);
+                    }
+                }
+            }
+
+            enum class MatchedKind : uint8_t {
+                kNone = 0,
+                kVonrSetEimscfg = 1,
+                kQueryEimscfg = 2,
+                kQueryCevdp = 3,
+                kSetCevdp4 = 4,
+            };
+            MatchedKind mk = MatchedKind::kNone;
+            bool stale_gen = false;
+            bool dispatch_query_eimscfg = false;
+            bool dispatch_query_cevdp = false;
+            bool dispatch_set_cevdp4 = false;
+            uint32_t next_gen = 0u;
+            char parsed_eimscfg[48]{};
+            int32_t parsed_cevdp = -1;
+
+            pthread_mutex_lock(&mu_);
+            const uint32_t cur_gen = xm_tx41_barrier_[slot].gen;
+            const bool barrier_busy = xm_tx41_barrier_[slot].in_flight;
+            if (xm_vonr_at_pending_serial_[slot] != 0 &&
+                ri.serial == xm_vonr_at_pending_serial_[slot]) {
+                mk = MatchedKind::kVonrSetEimscfg;
+                const uint32_t pgen = xm_vonr_at_pending_gen_[slot];
+                xm_vonr_at_pending_serial_[slot] = 0;
+                xm_vonr_at_pending_gen_[slot] = 0u;
+                if ((pgen != 0u && pgen != cur_gen) || barrier_busy || !cache_vonr_[slot]) {
+                    stale_gen = true;
+                } else if (ri.error == 0) {
+                    vonr_enable_tx_ok_[slot]++;
+                    xm_vonr_at_acked_[slot] = true;
+                    xm_vonr_at_circuit_open_[slot] = false;
+                    xm_vonr_cevdp_set_state_[slot] = 0;
+                    if (slots_[slot].xm_mradio != nullptr && cache_sim_[slot] == kSimReady) {
+                        dispatch_query_eimscfg = true;
+                        next_gen = cur_gen;
+                    }
+                } else {
+                    vonr_enable_tx_err_[slot]++;
+                    xm_vonr_at_acked_[slot] = false;
+                    xm_vonr_at_circuit_open_[slot] = true;
+                }
+            } else if (xm_vonr_q_eimscfg_serial_[slot] != 0 &&
+                       ri.serial == xm_vonr_q_eimscfg_serial_[slot]) {
+                mk = MatchedKind::kQueryEimscfg;
+                const uint32_t qgen = xm_vonr_q_eimscfg_gen_[slot];
+                xm_vonr_q_eimscfg_serial_[slot] = 0;
+                xm_vonr_q_eimscfg_gen_[slot] = 0u;
+                if ((qgen != 0u && qgen != cur_gen) || barrier_busy || !cache_vonr_[slot]) {
+                    stale_gen = true;
+                } else {
+                    if (ri.error == 0) {
+                        vonr_readback_ok_[slot]++;
+                        if (parse_eimscfg_readback_lines(resp_lines, resp_line_cnt, parsed_eimscfg,
+                                                         sizeof(parsed_eimscfg))) {
+                            copy_str(xm_vonr_readback_eimscfg_[slot], sizeof(xm_vonr_readback_eimscfg_[slot]),
+                                     parsed_eimscfg);
+                        } else {
+                            copy_str(xm_vonr_readback_eimscfg_[slot], sizeof(xm_vonr_readback_eimscfg_[slot]),
+                                     "empty");
+                        }
+                    } else {
+                        vonr_readback_err_[slot]++;
+                        snprintf(xm_vonr_readback_eimscfg_[slot], sizeof(xm_vonr_readback_eimscfg_[slot]),
+                                 "err_%d", ri.error);
+                    }
+                    copy_str(parsed_eimscfg, sizeof(parsed_eimscfg), xm_vonr_readback_eimscfg_[slot]);
+                    if (!xm_vonr_at_circuit_open_[slot] && slots_[slot].xm_mradio != nullptr &&
+                        cache_sim_[slot] == kSimReady) {
+                        dispatch_query_cevdp = true;
+                        next_gen = cur_gen;
+                    }
+                }
+            } else if (xm_vonr_q_cevdp_serial_[slot] != 0 &&
+                       ri.serial == xm_vonr_q_cevdp_serial_[slot]) {
+                mk = MatchedKind::kQueryCevdp;
+                const uint32_t qgen = xm_vonr_q_cevdp_gen_[slot];
+                xm_vonr_q_cevdp_serial_[slot] = 0;
+                xm_vonr_q_cevdp_gen_[slot] = 0u;
+                if ((qgen != 0u && qgen != cur_gen) || barrier_busy || !cache_vonr_[slot]) {
+                    stale_gen = true;
+                } else if (ri.error == 0) {
+                    vonr_readback_ok_[slot]++;
+                    if (parse_cevdp_readback_lines(resp_lines, resp_line_cnt, &parsed_cevdp)) {
+                        xm_vonr_readback_cevdp_[slot] = parsed_cevdp;
+                        if (parsed_cevdp >= 0 && parsed_cevdp < 4 && !xm_vonr_at_circuit_open_[slot] &&
+                            xm_vonr_cevdp_boost_gen_[slot] != (cur_gen ? cur_gen : 1u) &&
+                            slots_[slot].xm_mradio != nullptr && cache_sim_[slot] == kSimReady) {
+                            xm_vonr_cevdp_boost_gen_[slot] = cur_gen ? cur_gen : 1u;
+                            dispatch_set_cevdp4 = true;
+                            next_gen = cur_gen;
+                        }
+                    } else {
+                        xm_vonr_readback_cevdp_[slot] = -1;
+                        parsed_cevdp = -1;
+                    }
+                } else {
+                    vonr_readback_err_[slot]++;
+                    xm_vonr_readback_cevdp_[slot] = -2;
+                    parsed_cevdp = -2;
+                }
+            } else if (xm_vonr_set_cevdp_serial_[slot] != 0 &&
+                       ri.serial == xm_vonr_set_cevdp_serial_[slot]) {
+                mk = MatchedKind::kSetCevdp4;
+                const uint32_t sgen = xm_vonr_set_cevdp_gen_[slot];
+                xm_vonr_set_cevdp_serial_[slot] = 0;
+                xm_vonr_set_cevdp_gen_[slot] = 0u;
+                if ((sgen != 0u && sgen != cur_gen) || barrier_busy || !cache_vonr_[slot]) {
+                    stale_gen = true;
+                } else if (ri.error == 0) {
+                    vonr_readback_ok_[slot]++;
+                    xm_vonr_cevdp_set_state_[slot] = 1;
+                } else {
+                    vonr_readback_err_[slot]++;
+                    xm_vonr_cevdp_set_state_[slot] = -1;
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+
+            if (mk == MatchedKind::kVonrSetEimscfg) {
+                if (stale_gen) {
+                    RIL_LOGI("[XM-MRADIO-VONR] slot=%d ignore stale AT+EIMSCFG=3 resp (serial=%d err=%d)",
+                             slot, ri.serial, ri.error);
+                    return 0;
+                }
+                if (ri.error == 0) {
+                    RIL_LOGI("[XM-MRADIO-VONR] slot=%d AT+EIMSCFG=3 OK (serial=%d)", slot, ri.serial);
+                } else {
+                    RIL_LOGW("[XM-MRADIO-VONR] slot=%d AT+EIMSCFG=3 rejected radio_err=%d (serial=%d, circuit-breaker open, keeping tx=41 VoLTE baseline)",
+                             slot, ri.error, ri.serial);
+                }
+                write_ril_status_snapshot(true);
+                if (dispatch_query_eimscfg) {
+                    (void)tx_xm_mradio_send_at_strings(slot, "AT+EIMSCFG?", "+EIMSCFG:",
+                                                       XmMradioAtKind::kQueryEimscfg, next_gen);
+                }
+                return 0;
+            }
+            if (mk == MatchedKind::kQueryEimscfg) {
+                if (!stale_gen) {
+                    RIL_LOGI("[XM-MRADIO-VONR] slot=%d readback AT+EIMSCFG? err=%d val=%s raw=%s (serial=%d)",
+                             slot, ri.error, parsed_eimscfg[0] ? parsed_eimscfg : "none",
+                             resp_joined[0] ? resp_joined : "none", ri.serial);
+                    write_ril_status_snapshot(true);
+                    if (dispatch_query_cevdp) {
+                        (void)tx_xm_mradio_send_at_strings(slot, "AT+CEVDP?", "+CEVDP:",
+                                                           XmMradioAtKind::kQueryCevdp, next_gen);
+                    }
+                }
+                return 0;
+            }
+            if (mk == MatchedKind::kQueryCevdp) {
+                if (!stale_gen) {
+                    RIL_LOGI("[XM-MRADIO-VONR] slot=%d readback AT+CEVDP? err=%d vdp=%d raw=%s elevate4=%d (serial=%d)",
+                             slot, ri.error, parsed_cevdp,
+                             resp_joined[0] ? resp_joined : "none",
+                             dispatch_set_cevdp4 ? 1 : 0, ri.serial);
+                    write_ril_status_snapshot(true);
+                    if (dispatch_set_cevdp4) {
+                        binder_status_t trc = tx_xm_mradio_send_at_strings(
+                            slot, "AT+CEVDP=4", "", XmMradioAtKind::kSetCevdp4, next_gen);
+                        if (trc != 0) {
+                            write_ril_status_snapshot(true);
+                        }
+                    }
+                }
+                return 0;
+            }
+            if (mk == MatchedKind::kSetCevdp4) {
+                if (!stale_gen) {
+                    if (ri.error == 0) {
+                        RIL_LOGI("[XM-MRADIO-VONR] slot=%d AT+CEVDP=4 OK (serial=%d)", slot, ri.serial);
+                    } else {
+                        RIL_LOGW("[XM-MRADIO-VONR] slot=%d AT+CEVDP=4 rejected radio_err=%d (serial=%d)",
+                                 slot, ri.error, ri.serial);
+                    }
+                    write_ril_status_snapshot(true);
+                }
+                return 0;
+            }
+        }
         RIL_LOGI("[XM-MRADIO] slot=%d resp code=%u serial=%d radio_err=%d",
                  slot, code, ri.serial, ri.error);
         return 0;
@@ -14673,8 +20101,12 @@ private:
         if (slot < 0 || slot > 1) return 0;
         int32_t ind_type = 0;
         if (api_.readInt32(in, &ind_type) != 0) return 0;
-        if (ind_type == 1 && slots_[slot].xm_mradio) {
-            send_ack(slots_[slot].xm_mradio, 26u); /* IXmRadioM::responseAcknowledgementXm */
+        if (ind_type == 1) {
+            AIBinder *mradio_b = retain_xm_mradio_binder(slot);
+            if (mradio_b) {
+                send_ack(mradio_b, 26u); /* IXmRadioM::responseAcknowledgementXm */
+                release_retained_binder(mradio_b);
+            }
         }
         note_aidl_success();
         RIL_LOGI("[XM-MRADIO] slot=%d ind code=%u type=%d", slot, code, ind_type);
@@ -14714,6 +20146,7 @@ private:
     struct dijun_ril_cell_info_msg cache_cell_info_[2]{};
     struct dijun_ril_phy_chnl_list_msg cache_phy_chnl_[2]{};
     int32_t last_ind_filter_[2]{};
+    bool last_ind_filter_valid_[2] = {false, false};
     int32_t cache_cs_fail_cause_[2] = {16, 16};
     int32_t cache_ims_fail_cause_[2] = {16, 16};
     char cache_cs_vendor_cause_[2][96]{};
@@ -14777,6 +20210,8 @@ private:
         bool n1_done = false;
         int32_t dc_err = kHrilErrSuccess;
         int32_t n1_err = kHrilErrSuccess;
+        int32_t dc_radio_err = 0;
+        int32_t n1_radio_err = 0;
         bool dc_enabled = false;
         bool n1_enabled = false;
         bool want_nsa = false;
@@ -14795,22 +20230,103 @@ private:
     int32_t ims_traffic_token_ = 1;
     int32_t internal_ims_reg_serial_[2]{};
     int32_t internal_ims_pdn_serial_[2]{};
+    int64_t internal_ims_pdn_since_ms_[2]{};
+    static constexpr size_t kRetiredImsPdnCap = 4;
+    int32_t retired_ims_pdn_serials_[2][kRetiredImsPdnCap]{};
+    size_t retired_ims_pdn_next_[2]{};
     int64_t last_ims_pdn_req_ms_[2]{};
     bool cache_ims_pdn_up_[2]{};
+    struct PendingImsBearerConfirm {
+        bool pending = false;
+        int32_t aid = 0;
+        int32_t action = 0;
+        int64_t armed_ms = 0;
+        int32_t pdn_serial = 0;
+    };
+    PendingImsBearerConfirm pending_ims_bearer_[2]{};
+    uint32_t ims_bearer_cfm_ok_[2]{};
+    uint32_t ims_bearer_cfm_err_[2]{};
+    int32_t last_ims_reg_err_[2]{};
     int64_t last_xm_activate_ms_[2]{};
     bool last_xm_activate_nas_[2]{};
     bool cache_vonr_[2] = {true, true};
     char cache_iccid_[2][32]{};
     char cache_op_numeric_[2][16]{};
     char cache_imsi_[2][32]{};
+    char pushed_plmn_[2][16]{};
+    char cache_ims_net_impu_[2][128]{};
     int32_t pdn_empty_guard_cid_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
     int64_t pdn_empty_guard_since_ms_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
     pid_t clat_pid_[2] = {-1, -1};
     char clat_ifname_[2][IFNAMSIZ]{};
     int (*clat_spawn_hook_)(void *ctx, int slot, const char *ifname, const char *dns64, bool start) = nullptr;
     void *clat_spawn_ctx_ = nullptr;
-    int32_t cache_ims_sms_cfg_[2] = {0, 0};
-    bool xm_ims_sms_over_ip_sent_[2] = {false, false};
+    bool (*wifi_active_probe_hook_)(void *ctx) = nullptr;
+    void *wifi_active_probe_ctx_ = nullptr;
+    int32_t cache_ims_sms_cfg_[2] = {-1, -1}; /* tri-state: -1=unconfigured, 0=explicit off, 1=explicit on */
+    int8_t xm_ims_sms_over_ip_sent_[2] = {-1, -1}; /* -1=unknown, 0=off, 1=on */
+    int8_t xm_imscfg_sms_sent_[2] = {-1, -1};      /* -1=unknown, 0=off, 1=on */
+    uint8_t xm_sms_probe_state_[2] = {0, 0};       /* 0=none, 1=probing, 2=confirmed, 3=denied */
+    int64_t xm_sms_probe_ms_[2] = {0, 0};
+    static constexpr int64_t kXmSmsProbeGraceMs = 8000;
+    int8_t xm_vonr_pushed_[2] = {-1, -1};          /* -1=unknown, 0=off, 1=on (tx=39 NR=20 prop sync, isLast=0) */
+    static constexpr int64_t kXmTx41BarrierTimeoutMs = 3000;
+    struct XmTx41BarrierState {
+        uint32_t pending_tx41_serial = 0u;
+        uint32_t gen = 0u;
+        bool want_vonr = false;
+        bool want_sms_ip = false;
+        int64_t armed_ms = 0;
+        int64_t deadline_ms = 0;
+        bool in_flight = false;
+        bool is_stepdown = false;
+        bool timeout_fallback_used = false;
+    };
+    XmTx41BarrierState xm_tx41_barrier_[2]{};
+    int32_t xm_vonr_at_pending_serial_[2] = {0, 0};
+    uint32_t xm_vonr_at_pending_gen_[2] = {0u, 0u};
+    bool xm_vonr_at_acked_[2] = {false, false};
+    bool xm_vonr_at_circuit_open_[2] = {false, false};
+    bool xm_vonr_at_need_stepdown_[2] = {false, false};
+    int32_t xm_vonr_q_eimscfg_serial_[2] = {0, 0};
+    uint32_t xm_vonr_q_eimscfg_gen_[2] = {0u, 0u};
+    int32_t xm_vonr_q_cevdp_serial_[2] = {0, 0};
+    uint32_t xm_vonr_q_cevdp_gen_[2] = {0u, 0u};
+    int32_t xm_vonr_set_cevdp_serial_[2] = {0, 0};
+    uint32_t xm_vonr_set_cevdp_gen_[2] = {0u, 0u};
+    uint32_t xm_vonr_cevdp_boost_gen_[2] = {0u, 0u};
+    char xm_vonr_readback_eimscfg_[2][48]{};
+    int32_t xm_vonr_readback_cevdp_[2] = {-1, -1};
+    int32_t xm_vonr_cevdp_set_state_[2] = {0, 0};
+    uint32_t vonr_readback_ok_[2]{};
+    uint32_t vonr_readback_err_[2]{};
+    DijunSysPropSetFn sys_prop_set_hook_ = nullptr;
+    int64_t sidecar_vonr_prop_last_try_ms_ = 0;
+    int32_t sidecar_vonr_prop_val_ = -1;
+    uint32_t sidecar_vonr_prop_set_cnt_ = 0u;
+    uint32_t vonr_enable_tx_ok_[2]{};
+    uint32_t vonr_enable_tx_err_[2]{};
+    uint32_t ims_vowifi_filtered_[2]{};
+    uint32_t sms_rx_gsm_[2]{};
+    uint32_t sms_rx_xm_[2]{};
+    uint32_t sms_dup_auto_ack_[2]{};
+    uint32_t sms_ack_ok_[2]{};
+    uint32_t sms_ack_err_[2]{};
+    uint32_t ia_apn_pushed_[2]{};
+    uint32_t ia_apn_skipped_active_[2]{};
+    uint32_t pdp_dup_suppressed_[2]{};
+    uint32_t setup_pdp_dedup_cnt_[2]{};
+    uint32_t setup_pdp_collision_reject_cnt_[2]{};
+    uint32_t wwan_down_cnt_[2]{};
+    bool last_nr_opt_log_valid_[2]{};
+    int32_t last_nr_opt_log_mode_[2]{};
+    int32_t last_nr_opt_log_err_[2]{};
+    ActivePdpSetupTrack pdp_setup_tracks_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
+    static constexpr size_t kMaxCoalescedPdpWaiters = 16;
+    CoalescedPdpWaiter coalesced_pdp_waiters_[kMaxCoalescedPdpWaiters]{};
+    DeferredNetdevDown deferred_netdev_down_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
+    DnsLogSnap last_dns_log_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
+    int64_t last_status_write_ms_ = 0;
     int32_t cache_vrbt_switch_[2] = {0, 0};
     int32_t cache_imsvt_cap_[2][2]{};
     int32_t cache_xm_ext_info_[2]{};
@@ -14835,6 +20351,7 @@ private:
     bool cache_signal_valid_[2]{};
     int32_t sms_tx_inflight_serial_[2]{};
     bool sms_tx_inflight_multipart_[2]{};
+    uint64_t sms_tx_slot_gen_[2] = {1ULL, 1ULL};
     int32_t sms_tx_msg_ref_[2]{};
     SmsTxQueuedItem sms_tx_queue_[2][kSmsQueueCap]{};
     size_t sms_tx_q_head_[2]{};
@@ -14857,6 +20374,7 @@ private:
     int32_t last_recamp_ms_ = 0;
     int32_t deadzone_backoff_sec_ = 0;
     int32_t sim_hotplug_recovery_count_[2] = {0, 0};
+    bool sim_swap_pending_ready_[2] = {false, false};
     char last_seen_iccid_[2][32]{};
     PdpMetaEntry pdp_meta_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
     static constexpr size_t kMaxLogicalChannelsPerSlot = 4;
@@ -14864,6 +20382,8 @@ private:
     LogicalChannelEntry logical_ch_[2][kMaxLogicalChannelsPerSlot]{};
     uint32_t logical_ch_reclaimed_count_ = 0;
     pthread_mutex_t dds_mtx_;
+    pthread_mutex_t status_write_mu_;
+    pthread_mutex_t xm_sms_dom_mu_[2];
     pthread_cond_t dds_cv_;
     static constexpr size_t kMaxDdsWaiters = DIJUN_RIL_MAX_PDP_ITEMS + 2;
     int32_t dds_wait_serials_[kMaxDdsWaiters]{};
@@ -14871,6 +20391,9 @@ private:
     int32_t dds_wait_err_[kMaxDdsWaiters]{};
     size_t dds_wait_count_ = 0;
     DdsTestHooks dds_hooks_{};
+#ifdef DIJUN_RIL_UNIT_TEST
+    void (*test_nas_sms_pre_dom_lock_hook_)(AidlRadioV3Client *, int) = nullptr;
+#endif
     static BinderNdkApi *g_api_ptr;
 };
 
@@ -15085,7 +20608,7 @@ public:
                 rm.base.slot_id = s;
                 rm.base.hril_error = kHrilErrSuccess;
                 rm.is_registered = 1;
-                rm.reg_tech = (reg_tech_[s] == kTechNr) ? 2 : 1;
+                rm.reg_tech = (reg_tech_[s] == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE;
                 rm.srv_status = 2;
             }
             pthread_mutex_unlock(&io_mu_);
@@ -16973,7 +22496,7 @@ public:
             pthread_mutex_lock(&io_mu_);
             ims_switch_[s] = (sw != 0);
             ims_registered_[s] = (sw != 0 && sim_state_[s] == kSimReady && (at_reg != 0 || eims_rc == 0));
-            int32_t tech = ims_registered_[s] ? ((reg_tech_[s] == kTechNr) ? 2 : 1) : 0;
+            int32_t tech = ims_registered_[s] ? ((reg_tech_[s] == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE) : DIJUN_IMS_REG_TECH_NONE;
             pthread_mutex_unlock(&io_mu_);
             struct dijun_ril_ims_reg_msg rm {};
             rm.base.slot_id = s;
@@ -16996,7 +22519,7 @@ public:
             (void)ExecImsAtQueryReg(s, &at_reg, &at_ext);
             pthread_mutex_lock(&io_mu_);
             bool reg = ims_registered_[s] && (sim_state_[s] == kSimReady);
-            int32_t tech = reg ? ((reg_tech_[s] == kTechNr) ? 2 : 1) : 0;
+            int32_t tech = reg ? ((reg_tech_[s] == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE) : DIJUN_IMS_REG_TECH_NONE;
             pthread_mutex_unlock(&io_mu_);
             m.is_registered = reg ? 1 : 0;
             m.reg_tech = tech;
@@ -17021,7 +22544,7 @@ public:
             pthread_mutex_lock(&io_mu_);
             ims_sms_cfg_[s] = rbase.arg0 ? 1 : 0;
             bool reg = ims_registered_[s];
-            int32_t tech = reg ? ((reg_tech_[s] == kTechNr) ? 2 : 1) : 0;
+            int32_t tech = reg ? ((reg_tech_[s] == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE) : DIJUN_IMS_REG_TECH_NONE;
             pthread_mutex_unlock(&io_mu_);
             int rc = hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &ok_base, sizeof(ok_base));
             if (reg) {
@@ -17220,6 +22743,33 @@ public:
         case DIJUN_RIL_OP_IMS_SET_MUTE:
             return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &ok_base, sizeof(ok_base));
 
+        case DIJUN_RIL_OP_IMS_GET_IMPU:
+        case DIJUN_RIL_OP_IMS_GET_IMPI: {
+            struct dijun_ril_string_msg m {};
+            m.base = ok_base;
+            m.base.hril_error = kHrilErrRadioNotAvailable;
+            if (bridge_ims_is_enabled()) {
+                char imsi[32]{};
+                char opnum[16]{};
+                pthread_mutex_lock(&io_mu_);
+                copy_str(imsi, sizeof(imsi), imsi_[s]);
+                copy_str(opnum, sizeof(opnum), op_num_[s]);
+                pthread_mutex_unlock(&io_mu_);
+                if (!imsi[0] && s == 0) {
+                    (void)ExecGetImsi(s, imsi, sizeof(imsi));
+                }
+                if (format_3gpp_ims_identity_from_imsi(imsi, opnum,
+                                                       req_hdr.opcode == DIJUN_RIL_OP_IMS_GET_IMPU,
+                                                       m.text, sizeof(m.text))) {
+                    m.base.hril_error = kHrilErrSuccess;
+                }
+                memset(imsi, 0, sizeof(imsi));
+            }
+            int rc = hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+            memset(&m, 0, sizeof(m));
+            return rc;
+        }
+
         case DIJUN_RIL_OP_GET_SMSC_ADDR: {
             struct dijun_ril_smsc_msg m {};
             m.base = ok_base;
@@ -17317,10 +22867,6 @@ public:
         case DIJUN_RIL_OP_SEND_SMS_EXPECT_MORE:
         case DIJUN_RIL_OP_SEND_IMS_SMS:
         case DIJUN_RIL_OP_SEND_CDMA_SMS: {
-            if (req_hdr.opcode == DIJUN_RIL_OP_SEND_IMS_SMS && !bridge_ims_is_enabled()) {
-                ok_base.hril_error = kHrilErrRadioNotAvailable;
-                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &ok_base, sizeof(ok_base));
-            }
             struct dijun_ril_sms_req sr {};
             if (req_hdr.payload_len >= sizeof(sr)) {
                 memcpy(&sr, payload, sizeof(sr));
@@ -17331,6 +22877,12 @@ public:
             sr.pdu[sizeof(sr.pdu) - 1] = '\0';
             struct dijun_ril_sms_resp_msg m {};
             m.base = ok_base;
+            /* P1-15: AT+CMGS is strictly GSM CS only; NEVER send CDMA or IMS SMS over AT+CMGS. */
+            if (AidlRadioV3Client::is_at_sms_fallback_forbidden(req_hdr.opcode, payload, req_hdr.payload_len)) {
+                m.base.hril_error = kHrilErrRadioNotAvailable;
+                m.err_code = kHrilErrRadioNotAvailable;
+                return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+            }
             if (!sr.pdu[0]) {
                 m.base.hril_error = kHrilErrInvalidParameter;
                 return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
@@ -17772,7 +23324,7 @@ private:
                 (void)parse_cireg_line(line, &reg, &ext);
                 pthread_mutex_lock(&io_mu_);
                 ims_registered_[0] = (reg != 0);
-                int32_t tech = (reg != 0) ? ((reg_tech_[0] == kTechNr) ? 2 : 1) : 0;
+                int32_t tech = (reg != 0) ? ((reg_tech_[0] == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE) : DIJUN_IMS_REG_TECH_NONE;
                 pthread_mutex_unlock(&io_mu_);
                 RIL_LOGI("[IMS-AT] URC slot=0 %s -> reg=%d ext=%d tech=%d",
                          line, reg, ext, tech);
@@ -17829,7 +23381,7 @@ private:
                 ev.sms_type = (kind == 2) ? 2 : 0;
                 copy_str(ev.text, sizeof(ev.text), pdu_hex);
                 if (kind == 1) {
-                    if (g_sms_dedup.ShouldDropDup(ev.text, true, monotonic_ms())) {
+                    if (g_sms_dedup.ShouldDropDup(ev.text, true, monotonic_ms(), 0)) {
                         RIL_LOGI("[SMS-DEDUP] slot=0 dropped duplicate AT +CMT");
                     } else {
                         pthread_mutex_lock(&io_mu_);
@@ -18169,7 +23721,7 @@ private:
     int32_t nr_option_mode_[2] = {3, 3};
     bool ims_switch_[2] = {true, true};
     bool ims_registered_[2]{};
-    int32_t ims_sms_cfg_[2] = {1, 1};
+    int32_t ims_sms_cfg_[2] = {-1, -1};
     int32_t ims_vrbt_switch_[2] = {0, 0};
     int32_t ims_vt_cap_[2][2]{};
     bool ims_call_active_[2]{};
@@ -18257,7 +23809,7 @@ public:
                 rm.base.slot_id = s;
                 rm.base.hril_error = kHrilErrSuccess;
                 rm.is_registered = 1;
-                rm.reg_tech = (slots_[s].radio_tech == kTechNr) ? 2 : 1;
+                rm.reg_tech = (slots_[s].radio_tech == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE;
                 rm.srv_status = 1;
                 (void)hub_->SendEvent(client_fd, DIJUN_RIL_EVT_IMS_REG_CHANGED, &rm, sizeof(rm));
             }
@@ -18314,7 +23866,7 @@ public:
                         mock_seed_default_pdp(s);
                     }
                     st.ims_registered = bridge_ims_is_enabled();
-                    st.ims_reg_tech = 2;
+                    st.ims_reg_tech = DIJUN_IMS_REG_TECH_NR;
                 }
             }
             sync_mock_nlp_cells();
@@ -18978,7 +24530,7 @@ public:
                 struct dijun_ril_ims_reg_msg rm {};
                 rm.base.slot_id = s;
                 rm.is_registered = 1;
-                rm.reg_tech = (st.radio_tech == kTechNr) ? 2 : 1;
+                rm.reg_tech = (st.radio_tech == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE;
                 rm.srv_status = 2;
                 hub_->BroadcastEvent(DIJUN_RIL_EVT_IMS_REG_CHANGED, &rm, sizeof(rm));
             }
@@ -19084,7 +24636,7 @@ public:
                         mock_seed_default_pdp(s);
                     }
                     st.ims_registered = bridge_ims_is_enabled();
-                    st.ims_reg_tech = 2;
+                    st.ims_reg_tech = DIJUN_IMS_REG_TECH_NR;
                 } else {
                     st.reg_status = 0;
                     mock_clear_all_pdps(s);
@@ -19259,7 +24811,7 @@ public:
             case DIJUN_RIL_EVT_IMS_REG_CHANGED: {
                 if (bridge_ims_is_enabled()) {
                     st.ims_registered = (st.sim_state == kSimReady);
-                    st.ims_reg_tech = (st.radio_tech == kTechNr) ? 2 : 1;
+                    st.ims_reg_tech = (st.radio_tech == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE;
                     struct dijun_ril_ims_reg_msg rm {};
                     rm.base.slot_id = s;
                     rm.is_registered = st.ims_registered ? 1 : 0;
@@ -19447,7 +24999,7 @@ public:
             }
             st.ims_switch = sw ? 1 : 0;
             st.ims_registered = (st.ims_switch != 0 && st.sim_state == kSimReady);
-            st.ims_reg_tech = st.ims_registered ? ((st.radio_tech == kTechNr) ? 2 : 1) : 0;
+            st.ims_reg_tech = st.ims_registered ? ((st.radio_tech == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE) : DIJUN_IMS_REG_TECH_NONE;
             struct dijun_ril_ims_reg_msg rm {};
             rm.base.slot_id = s;
             rm.is_registered = st.ims_registered ? 1 : 0;
@@ -19466,7 +25018,7 @@ public:
             } else {
                 bool reg = st.ims_registered && (st.sim_state == kSimReady) && (st.radio_state != 0);
                 m.is_registered = reg ? 1 : 0;
-                m.reg_tech = reg ? ((st.radio_tech == kTechNr) ? 2 : 1) : 0;
+                m.reg_tech = reg ? ((st.radio_tech == kTechNr) ? DIJUN_IMS_REG_TECH_NR : DIJUN_IMS_REG_TECH_LTE) : DIJUN_IMS_REG_TECH_NONE;
                 m.srv_status = reg ? 2 : 0;
             }
             return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
@@ -19588,6 +25140,20 @@ public:
             return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
         }
 
+        case DIJUN_RIL_OP_IMS_GET_IMPU:
+        case DIJUN_RIL_OP_IMS_GET_IMPI: {
+            struct dijun_ril_string_msg m {};
+            m.base = ok_base;
+            m.base.hril_error = kHrilErrRadioNotAvailable;
+            if (bridge_ims_is_enabled() && st.sim_state == kSimReady &&
+                format_3gpp_ims_identity_from_imsi(st.imsi, st.op_num,
+                                                   req_hdr.opcode == DIJUN_RIL_OP_IMS_GET_IMPU,
+                                                   m.text, sizeof(m.text))) {
+                m.base.hril_error = kHrilErrSuccess;
+            }
+            return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
+        }
+
         default: {
             struct dijun_ril_resp_base eb {s, req_base.ril_serial, req_base.ril_request, kHrilErrInvalidParameter};
             return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &eb, sizeof(eb));
@@ -19637,8 +25203,8 @@ private:
         int32_t nr_option_mode = 3;
         int32_t ims_switch = 1;
         bool ims_registered = true;
-        int32_t ims_reg_tech = 2;
-        int32_t ims_sms_cfg = 1;
+        int32_t ims_reg_tech = DIJUN_IMS_REG_TECH_NR;
+        int32_t ims_sms_cfg = -1;
         int32_t ims_vrbt_switch = 0;
         int32_t ims_vt_cap[2]{};
         bool ims_call_active = false;
@@ -20024,7 +25590,7 @@ private:
         slots_[s].nr_rsrq = rsrq;
         slots_[s].nr_sinr = sinr;
         slots_[s].ims_registered = bridge_ims_is_enabled();
-        slots_[s].ims_reg_tech = 2;
+        slots_[s].ims_reg_tech = DIJUN_IMS_REG_TECH_NR;
         slots_[s].smsc_tosca = 145;
         copy_str(slots_[s].smsc_addr, sizeof(slots_[s].smsc_addr), "+00000000000");
     }
@@ -20369,20 +25935,167 @@ BridgeRouteDecision select_bridge_route(const BridgeConfig &cfg,
     }
     if (!cfg.no_aidl && aidl.IsReady()) {
         if (AidlRadioV3Client::is_aidl_pinned_ims_op(opcode) ||
-            AidlRadioV3Client::is_pdp_ctrl_op(opcode)) {
+            AidlRadioV3Client::is_pdp_ctrl_op(opcode) ||
+            opcode == DIJUN_RIL_OP_SEND_CDMA_SMS) {
             return BridgeRouteDecision::kAidl;
         }
         if (AidlRadioV3Client::is_sms_or_ack_op(opcode) && !at.IsResponsive(now_ms)) {
             return BridgeRouteDecision::kAidl;
         }
     }
-    if (!cfg.no_aidl && opcode == DIJUN_RIL_OP_SEND_IMS_SMS) {
+    /* P1-15: AT direct (AT+CMGS) is GSM-only; NEVER route CDMA or IMS SMS into kAtDirect. */
+    if (opcode == DIJUN_RIL_OP_SEND_IMS_SMS || opcode == DIJUN_RIL_OP_SEND_CDMA_SMS) {
         return BridgeRouteDecision::kUnavailable;
     }
     if (at.CheckDeviceFresh() && at.IsReady() && at.IsResponsive(now_ms)) {
         return BridgeRouteDecision::kAtDirect;
     }
     return BridgeRouteDecision::kUnavailable;
+}
+
+static void handle_bridge_expired_request(const BridgeConfig &cfg, BridgeHub &hub,
+                                          AidlRadioV3Client &aidl, AtChannelEngine &at,
+                                          const AidlRadioV3Client::ExpiredRequest &er,
+                                          int64_t now)
+{
+    if (er.client_conn_gen != 0 && hub.GetClientGen(er.client_fd) != er.client_conn_gen) {
+        return;
+    }
+    if (AidlRadioV3Client::is_aidl_pinned_ims_op(er.req_hdr.opcode) ||
+        AidlRadioV3Client::is_pdp_ctrl_op(er.req_hdr.opcode)) {
+        if (AidlRadioV3Client::is_sms_tx_op(er.req_hdr.opcode)) {
+            struct dijun_ril_sms_resp_msg rm {};
+            rm.base = {er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable};
+            rm.err_code = kHrilErrRadioNotAvailable;
+            (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0,
+                               &rm, sizeof(rm), er.client_conn_gen);
+            return;
+        }
+        struct dijun_ril_resp_base eb {
+            er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable
+        };
+        (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0,
+                           &eb, sizeof(eb), er.client_conn_gen);
+        return;
+    }
+    if (AidlRadioV3Client::is_sms_tx_op(er.req_hdr.opcode)) {
+        const bool fam_forbidden = AidlRadioV3Client::is_at_sms_fallback_forbidden(
+            er.req_hdr.opcode, er.payload, er.payload_len, er.sms_orig_family);
+        const bool submit_blocks_fallback =
+            (er.sms_submit_state != AidlRadioV3Client::SmsSubmitState::kUnsubmitted) ||
+            er.sms_submitted || er.sms_retried;
+        const bool slot_gen_stale =
+            (er.sms_slot_gen != 0 && aidl.GetSmsSlotGen(er.slot) != er.sms_slot_gen);
+        if (fam_forbidden || submit_blocks_fallback || slot_gen_stale) {
+            RIL_LOGW("AIDL SMS timeout op=0x%x slot=%d -> AT fallback blocked (fam=%d st=%u sub=%d retried=%d stale=%d)",
+                     er.req_hdr.opcode, er.slot, fam_forbidden ? 1 : 0,
+                     static_cast<unsigned>(er.sms_submit_state),
+                     er.sms_submitted ? 1 : 0, er.sms_retried ? 1 : 0, slot_gen_stale ? 1 : 0);
+            struct dijun_ril_sms_resp_msg rm {};
+            rm.base = {er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable};
+            rm.err_code = kHrilErrRadioNotAvailable;
+            (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0,
+                               &rm, sizeof(rm), er.client_conn_gen);
+            return;
+        }
+    }
+    if ((!at.CheckDeviceFresh() || !at.IsReady()) && !at.IsCircuitTripped(now)) {
+        (void)at.TryOpen(cfg.at_dev);
+    }
+    if (at.IsResponsive(now)) {
+        if (er.client_conn_gen != 0 && hub.GetClientGen(er.client_fd) != er.client_conn_gen) {
+            return;
+        }
+        RIL_LOGW("AIDL RPC timeout op=0x%x slot=%d -> transparent AT fallback",
+                 er.req_hdr.opcode, er.slot);
+        (void)at.Dispatch(er.client_fd, er.req_hdr, er.payload);
+    } else if (AidlRadioV3Client::is_sms_tx_op(er.req_hdr.opcode)) {
+        struct dijun_ril_sms_resp_msg rm {};
+        rm.base = {er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable};
+        rm.err_code = kHrilErrRadioNotAvailable;
+        (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0,
+                           &rm, sizeof(rm), er.client_conn_gen);
+    } else {
+        struct dijun_ril_resp_base eb {
+            er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable
+        };
+        (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0,
+                           &eb, sizeof(eb), er.client_conn_gen);
+    }
+}
+
+static void dispatch_bridge_client_request(const BridgeConfig &cfg, BridgeHub &hub,
+                                           AidlRadioV3Client &aidl, AtChannelEngine &at,
+                                           MockSimEngine &mock, int cfd,
+                                           const struct dijun_sc_hdr40 &hdr,
+                                           const uint8_t *payload, int64_t now)
+{
+    const uint64_t conn_gen = hub.GetClientGen(cfd);
+    switch (select_bridge_route(cfg, aidl, at, hdr.opcode, now)) {
+    case BridgeRouteDecision::kMock:
+        (void)mock.Dispatch(cfd, hdr, payload);
+        break;
+    case BridgeRouteDecision::kRawAt:
+        (void)at.Dispatch(cfd, hdr, payload);
+        break;
+    case BridgeRouteDecision::kAidl: {
+        bool should_fallback = false;
+        (void)aidl.Dispatch(cfd, hdr, payload, &should_fallback);
+        if (should_fallback) {
+            if (!AidlRadioV3Client::is_aidl_pinned_ims_op(hdr.opcode) &&
+                !AidlRadioV3Client::is_non_degrading_query_op(hdr.opcode) &&
+                !AidlRadioV3Client::is_pdp_ctrl_op(hdr.opcode) &&
+                !AidlRadioV3Client::is_at_sms_fallback_forbidden(hdr.opcode, payload, hdr.payload_len)) {
+                if ((!at.CheckDeviceFresh() || !at.IsReady()) && !at.IsCircuitTripped(now)) {
+                    (void)at.TryOpen(cfg.at_dev);
+                }
+                if (at.IsResponsive(now)) {
+                    (void)at.Dispatch(cfd, hdr, payload);
+                    break;
+                }
+            }
+            struct dijun_ril_req_base rb {};
+            if (hdr.payload_len >= sizeof(rb)) memcpy(&rb, payload, sizeof(rb));
+            if (AidlRadioV3Client::is_sms_tx_op(hdr.opcode)) {
+                struct dijun_ril_sms_resp_msg sm {};
+                sm.base = {clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrCmdSendFailure};
+                sm.err_code = kHrilErrCmdSendFailure;
+                (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &sm, sizeof(sm), conn_gen);
+            } else {
+                struct dijun_ril_resp_base eb {
+                    clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrCmdSendFailure
+                };
+                (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &eb, sizeof(eb), conn_gen);
+            }
+        }
+        break;
+    }
+    case BridgeRouteDecision::kAtDirect:
+        (void)at.Dispatch(cfd, hdr, payload);
+        break;
+    case BridgeRouteDecision::kUnavailable: {
+        struct dijun_ril_req_base rb {};
+        if (hdr.payload_len >= sizeof(rb)) memcpy(&rb, payload, sizeof(rb));
+        if (hdr.opcode == DIJUN_RIL_OP_HELLO) {
+            struct dijun_ril_scalar_msg m {};
+            m.base = {clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrSuccess};
+            m.value0 = 1;
+            m.value1 = DIJUN_BACKEND_UNAVAILABLE;
+            (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &m, sizeof(m), conn_gen);
+        } else if (AidlRadioV3Client::is_sms_tx_op(hdr.opcode)) {
+            struct dijun_ril_sms_resp_msg sm {};
+            sm.base = {clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrRadioNotAvailable};
+            sm.err_code = kHrilErrRadioNotAvailable;
+            (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &sm, sizeof(sm), conn_gen);
+        } else {
+            struct dijun_ril_resp_base eb {
+                clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrRadioNotAvailable
+            };
+            (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &eb, sizeof(eb), conn_gen);
+        }
+        break;
+    }
+    }
 }
 
 int run_bridge(const BridgeConfig &cfg)
@@ -20695,31 +26408,10 @@ int run_bridge(const BridgeConfig &cfg)
 
         int64_t now = monotonic_ms();
         if (!cfg.mock_mode && !cfg.mock_absent) {
-            AidlRadioV3Client::ExpiredRequest expired[8];
-            size_t n_exp = aidl.SweepTimeouts(now, expired, 8);
+            AidlRadioV3Client::ExpiredRequest expired[AidlRadioV3Client::kMaxPending];
+            size_t n_exp = aidl.SweepTimeouts(now, expired, AidlRadioV3Client::kMaxPending);
             for (size_t ei = 0; ei < n_exp; ++ei) {
-                const auto &er = expired[ei];
-                if (AidlRadioV3Client::is_aidl_pinned_ims_op(er.req_hdr.opcode) ||
-                    AidlRadioV3Client::is_pdp_ctrl_op(er.req_hdr.opcode)) {
-                    struct dijun_ril_resp_base eb {
-                        er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable
-                    };
-                    (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0, &eb, sizeof(eb));
-                    continue;
-                }
-                if ((!at.CheckDeviceFresh() || !at.IsReady()) && !at.IsCircuitTripped(now)) {
-                    (void)at.TryOpen(cfg.at_dev);
-                }
-                if (at.IsResponsive(now)) {
-                    RIL_LOGW("AIDL RPC timeout op=0x%x slot=%d -> transparent AT fallback",
-                             er.req_hdr.opcode, er.slot);
-                    (void)at.Dispatch(er.client_fd, er.req_hdr, er.payload);
-                } else {
-                    struct dijun_ril_resp_base eb {
-                        er.slot, er.ril_serial, er.ril_request, kHrilErrRadioNotAvailable
-                    };
-                    (void)hub.SendResp(er.client_fd, er.req_hdr.seq_id, er.req_hdr.opcode, 0, &eb, sizeof(eb));
-                }
+                handle_bridge_expired_request(cfg, hub, aidl, at, expired[ei], now);
             }
             if (!cfg.no_aidl && !rild_ready_emitted &&
                 (now - last_rild_probe_ms) >= kRildFastProbeIntervalMs) {
@@ -20773,6 +26465,7 @@ int run_bridge(const BridgeConfig &cfg)
                 }
             }
             aidl.MaybePeriodicRegSync(now);
+            aidl.SweepXmTx41BarrierTimeouts(now);
             aidl.SweepIdleLogicalChannels(now);
             at.ProcessPendingCmti();
         }
@@ -20825,7 +26518,9 @@ int run_bridge(const BridgeConfig &cfg)
                 if (fds[k] >= 0) close(fds[k]);
             }
             if (rc != 0 || (pfds[pi].revents & (POLLHUP | POLLERR))) {
-                aidl.OnClientDisconnect(cfd);
+                uint64_t disc_gen = hub.GetClientGen(cfd);
+                hub.RemoveClient(cfd);
+                aidl.OnClientDisconnect(cfd, disc_gen);
                 mock.OnClientDisconnect(cfd);
                 for (size_t i = 0; i < kMaxClients; ++i) {
                     if (clients[i] == cfd) clients[i] = -1;
@@ -20855,58 +26550,7 @@ int run_bridge(const BridgeConfig &cfg)
                 continue;
             }
 
-            switch (select_bridge_route(cfg, aidl, at, hdr.opcode, now)) {
-            case BridgeRouteDecision::kMock:
-                (void)mock.Dispatch(cfd, hdr, payload);
-                break;
-            case BridgeRouteDecision::kRawAt:
-                (void)at.Dispatch(cfd, hdr, payload);
-                break;
-            case BridgeRouteDecision::kAidl: {
-                bool should_fallback = false;
-                (void)aidl.Dispatch(cfd, hdr, payload, &should_fallback);
-                if (should_fallback) {
-                    if (!AidlRadioV3Client::is_aidl_pinned_ims_op(hdr.opcode) &&
-                        !AidlRadioV3Client::is_non_degrading_query_op(hdr.opcode) &&
-                        !AidlRadioV3Client::is_pdp_ctrl_op(hdr.opcode)) {
-                        if ((!at.CheckDeviceFresh() || !at.IsReady()) && !at.IsCircuitTripped(now)) {
-                            (void)at.TryOpen(cfg.at_dev);
-                        }
-                        if (at.IsResponsive(now)) {
-                            (void)at.Dispatch(cfd, hdr, payload);
-                            break;
-                        }
-                    }
-                    struct dijun_ril_req_base rb {};
-                    if (hdr.payload_len >= sizeof(rb)) memcpy(&rb, payload, sizeof(rb));
-                    struct dijun_ril_resp_base eb {
-                        clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrCmdSendFailure
-                    };
-                    (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &eb, sizeof(eb));
-                }
-                break;
-            }
-            case BridgeRouteDecision::kAtDirect:
-                (void)at.Dispatch(cfd, hdr, payload);
-                break;
-            case BridgeRouteDecision::kUnavailable: {
-                struct dijun_ril_req_base rb {};
-                if (hdr.payload_len >= sizeof(rb)) memcpy(&rb, payload, sizeof(rb));
-                if (hdr.opcode == DIJUN_RIL_OP_HELLO) {
-                    struct dijun_ril_scalar_msg m {};
-                    m.base = {clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrSuccess};
-                    m.value0 = 1;
-                    m.value1 = DIJUN_BACKEND_UNAVAILABLE;
-                    (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &m, sizeof(m));
-                } else {
-                    struct dijun_ril_resp_base eb {
-                        clamp_slot(rb.slot_id), rb.ril_serial, rb.ril_request, kHrilErrRadioNotAvailable
-                    };
-                    (void)hub.SendResp(cfd, hdr.seq_id, hdr.opcode, 0, &eb, sizeof(eb));
-                }
-                break;
-            }
-            }
+            dispatch_bridge_client_request(cfg, hub, aidl, at, mock, cfd, hdr, payload, now);
         }
     }
 
@@ -20938,7 +26582,15 @@ int main(int argc, char **argv)
 {
     BridgeConfig cfg{};
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("dijun_ril_bridge build=%s\n"
+                   "Usage: dijun_ril_bridge [--sock PATH] [--audio-sock PATH] [--at-dev PATH] "
+                   "[--rild-ready-file PATH] [--screen-status-path PATH] [--screen-debounce-ms MS] "
+                   "[--mock] [--mock-absent] [--no-aidl] [--spawn-mtkfusionrild] "
+                   "[--allow-self-uid] [--deny-all-uids-test]\n",
+                   kRilBridgeBuildId);
+            return 0;
+        } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
             cfg.sock_path = argv[++i];
         } else if (strcmp(argv[i], "--audio-sock") == 0 && i + 1 < argc) {
             cfg.audio_sock = argv[++i];

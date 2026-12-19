@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# R3.3 Day-0 Enforcing=1 file_contexts delta (xrisp/v4l2/xvp camera nodes,
+# Sidecar ready barriers, and deterministic pidfile dirs)
+/dev/xrisp-reg                                           u:object_r:dev_xrisp_mgr:s0
+/dev/xrisp-rproc                                         u:object_r:dev_xrisp_mgr:s0
+/dev/xrisp_ramlog                                        u:object_r:dev_xrisp_mgr:s0
+/dev/xrisp.*                                             u:object_r:dev_xrisp_mgr:s0
+/dev/xvp_queue                                           u:object_r:dev_xring_xvp:s0
+/dev/v4l-subdev[0-9]+                                    u:object_r:dev_video_file:s0
+/dev/\.dijun_tee\.ready                                  u:object_r:dijun_sidecar_data_file:s0
+/dev/\.dijun_sidecar\.ready                              u:object_r:dijun_sidecar_data_file:s0
+/dev/\.dijun_rild\.ready                                 u:object_r:dijun_sidecar_data_file:s0
+/dev/\.dijun_nfc\.ready                                  u:object_r:dijun_sidecar_data_file:s0
+/dev/dijun_sidecar_runtime(/.*)?                         u:object_r:dijun_sidecar_data_file:s0
+/dev/unix/socket/dijun/keymint\.pid                      u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gatekeeper\.pid                   u:object_r:dijun_sidecar_socket:s0

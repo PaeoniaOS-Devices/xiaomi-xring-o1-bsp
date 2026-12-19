@@ -177,12 +177,16 @@ enum dijun_fp_screen_cmd_id {
 #define OS4_FP_CB_TX_AUTH_FAILED           7u
 #define OS4_FP_CB_TX_LOCKOUT_TIMED         8u
 #define OS4_FP_CB_TX_LOCKOUT_PERMANENT     9u
-#define OS4_FP_CB_TX_INTERACTION_DETECTED  10u
-#define OS4_FP_CB_TX_ENROLLMENTS_ENUM      11u
-#define OS4_FP_CB_TX_ENROLLMENTS_REMOVED   12u
-#define OS4_FP_CB_TX_AUTH_ID_RETRIEVED     13u
-#define OS4_FP_CB_TX_AUTH_ID_INVALIDATED   14u
-#define OS4_FP_CB_TX_SESSION_CLOSED        15u
+/* Verified against OS4.0.5.0 android.hardware.biometrics.fingerprint-V4-ndk.so
+ * BpSessionCallback transaction codes (tx=10 is onLockoutCleared; prior map
+ * skipped tx=10, shifting onEnrollmentsEnumerated(12) onto REMOVED(12)!). */
+#define OS4_FP_CB_TX_LOCKOUT_CLEARED       10u
+#define OS4_FP_CB_TX_INTERACTION_DETECTED  11u
+#define OS4_FP_CB_TX_ENROLLMENTS_ENUM      12u
+#define OS4_FP_CB_TX_ENROLLMENTS_REMOVED   13u
+#define OS4_FP_CB_TX_AUTH_ID_RETRIEVED     14u
+#define OS4_FP_CB_TX_AUTH_ID_INVALIDATED   15u
+#define OS4_FP_CB_TX_SESSION_CLOSED        16u
 
 /* Verified OS4.0.5.0 vendor.xiaomi.hardware.fingerprintextension-V1-ndk.so (0x4bcc) &
  * mfp-daemon FodEngineCore::checkFodTouchStatus (0x1cc78):
@@ -226,8 +230,10 @@ enum dijun_fp_screen_cmd_id {
 #define DIJUN_FP_LOW_BAT_CUTOFF_PCT           15
 #define DIJUN_FP_HAPTIC_DEFAULT_MS            12
 #define DIJUN_FP_HAPTIC_ON_ENROLL_DEFAULT     0
-#define DIJUN_FP_FINGERDOWN_DELAY_DEFAULT_MS  20
-#define DIJUN_FP_FINGERDOWN_DELAY_MAX_MS      200
+#define DIJUN_FP_FINGERDOWN_DELAY_DEFAULT_MS       20
+#define DIJUN_FP_FINGERDOWN_DELAY_MAX_MS           200
+#define DIJUN_FP_WAKEUP_FALLBACK_DELAY_DEFAULT_MS  600
+#define DIJUN_FP_WAKEUP_FALLBACK_DELAY_MAX_MS      2000
 #define DIJUN_FP_ENROLL_ACTIVE_FILE_NAME      "fp_enroll_active"
 #define DIJUN_FP_ENROLL_ACTIVE_TIMEOUT_MS     120000ULL
 

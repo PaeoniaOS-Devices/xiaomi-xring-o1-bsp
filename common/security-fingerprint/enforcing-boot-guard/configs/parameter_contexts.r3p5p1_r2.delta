@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# MAINLINE-FINAL-R3.5.1 R2 P0-1 & P0-3 parameter_contexts closure (5 keys -> dijun_m4_param)
+persist.dijun.anco_mitee_pay.enable              u:object_r:dijun_m4_param:s0
+dijun.anco_s4b_cpa_plane.probe                   u:object_r:dijun_m4_param:s0
+dijun.anco_s4b_cpa_plane.apply_off               u:object_r:dijun_m4_param:s0
+dijun.anco_native.restart_req                    u:object_r:dijun_m4_param:s0
+dijun.anco_native.restart_phase                  u:object_r:dijun_m4_param:s0

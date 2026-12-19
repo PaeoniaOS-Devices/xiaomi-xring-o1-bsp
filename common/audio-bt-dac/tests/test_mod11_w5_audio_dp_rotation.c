@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_mod11_w5_audio_dp_rotation.c - MOD11-W5 3-mode host verification suite
  * Covers:
- *   1. FK_XR_MI2S0_RX ALSA mixer kcontrol programming (long[4] LP64 ABI, 32B) strictly
+ *   1. XR_MI2S0_RX (with legacy FK_XR_MI2S0_RX fallback) ALSA mixer kcontrol programming (long[4] LP64 ABI, 32B) strictly
  *      BEFORE pcm_open & pcm_prepare; bit_width <= 24 kernel invariant (32->24, never 32);
  *      EDID SAD clamping from DIJUN_DP_AUDIO_STATE_PATH.
  *   2. DP-1 MI2S0 bit-exact 8ch s24le 192kHz & 8ch s32le 96kHz 1024-frame burst (>8192B raw_stage)
@@ -92,6 +92,7 @@ struct mock_hw_state {
     int last_pcm_open_seq;
     int last_pcm_prepare_seq;
     int mi2s0_set_cnt;
+    char mi2s0_last_name[32];
     long mi2s0_vals[4];
     size_t mi2s0_count;
     int b_amp_enable;
@@ -121,6 +122,7 @@ static void mock_hw_reset(void) {
     g_hw.last_pcm_open_seq = 0;
     g_hw.last_pcm_prepare_seq = 0;
     g_hw.mi2s0_set_cnt = 0;
+    g_hw.mi2s0_last_name[0] = '\0';
     memset(g_hw.mi2s0_vals, 0, sizeof(g_hw.mi2s0_vals));
     g_hw.mi2s0_count = 0;
     g_hw.b_amp_enable = -1;
@@ -142,7 +144,12 @@ static void mock_mixer_close(void *m) { (void)m; }
 static void *mock_mixer_get_ctl_by_name(void *m, const char *name) {
     (void)m;
     if (!name) return NULL;
-    if (strcmp(name, "FK_XR_MI2S0_RX") == 0) return &g_dummy_ctl_mi2s0;
+    if (strcmp(name, "XR_MI2S0_RX") == 0 || strcmp(name, "FK_XR_MI2S0_RX") == 0) {
+        pthread_mutex_lock(&g_hw.mu);
+        snprintf(g_hw.mi2s0_last_name, sizeof(g_hw.mi2s0_last_name), "%s", name);
+        pthread_mutex_unlock(&g_hw.mu);
+        return &g_dummy_ctl_mi2s0;
+    }
     if (strcmp(name, "B AMP Enable Switch") == 0) return &g_dummy_ctl_b_amp;
     if (strcmp(name, "T AMP Enable Switch") == 0) return &g_dummy_ctl_t_amp;
     return &g_dummy_ctl_other;
@@ -260,7 +267,9 @@ static void test_dp_mi2s0_be_and_passthrough(const char *tmpdir) {
     int sfd = -1, efd = -1;
     CHECK(xr_audio_open_stream(&ctx, false, &oreq, &oresp, &sfd, &efd) == 0, "Case1a: open 8ch s24le 192k");
     CHECK(sfd >= 0 && efd >= 0, "Case1a: valid shm/evt fds");
-    CHECK(g_hw.mi2s0_set_cnt >= 1, "Case1a: FK_XR_MI2S0_RX written");
+    CHECK(g_hw.mi2s0_set_cnt >= 1, "Case1a: XR_MI2S0_RX written");
+    CHECK(strcmp(g_hw.mi2s0_last_name, "XR_MI2S0_RX") == 0,
+          "Case1a: prefers OS4 XR_MI2S0_RX over legacy FK_XR_MI2S0_RX");
     CHECK(g_hw.last_mi2s0_seq > 0 && g_hw.last_pcm_open_seq > g_hw.last_mi2s0_seq,
           "Case1a: FK_XR_MI2S0_RX programmed STRICTLY before pcm_open");
     CHECK(g_hw.mi2s0_count == 4u &&

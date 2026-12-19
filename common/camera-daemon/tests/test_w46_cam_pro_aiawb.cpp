@@ -689,7 +689,7 @@ void test_t1_metadata_dng_8k_4k60_and_front_guard()
                     int32_t max_fps = fev[idx + 5u];
                     assert(fmt != OHOS_META_CAMERA_FORMAT_DNG);
                     const bool is_slomo_1080 =
-                        (mode_val == static_cast<int32_t>(OHOS_OP_MODE_SLOW_MOTION) &&
+                        (IsSlowMoOrHfrOpMode(static_cast<uint32_t>(mode_val)) &&
                          w <= 1920 && h <= 1080);
                     if (is_slomo_1080) {
                         assert(max_fps <= 120);

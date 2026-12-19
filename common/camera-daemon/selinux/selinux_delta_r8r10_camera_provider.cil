@@ -1,0 +1,79 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; CAM-S1 (R10-P1-6) Minimal Least-Privilege SELinux CIL Delta
+;; Isolated Camera binderfs + Layer-4 On-Demand Stock OS4 AIDL Provider
+;; (`vendor.xring.camera.provider-service` + embedded/optional `aidlbgservice` & `postprocservice`)
+;;
+;; Architecture & Zero-Redline Design:
+;;   1. Isolated binderfs (/dev/cam_binderfs):
+;;      - R8-r9 baseline already maps genfscon binder "/" -> dijun_sidecar_binder_dev,
+;;        grants dijun_sidecar_init dijun_sidecar_tmpfs:dir:mounton (for /dev/cam_binderfs
+;;        mountpoint creation), dijun_sidecar_binder_dev:filesystem:{getattr mount unmount},
+;;        and dijun_sidecar_domain (incl. dijun_sidecar_init, dijun_sidecar_sm,
+;;        dijun_sidecar_cam) dijun_sidecar_binder_dev:chr_file:{open read write getattr
+;;        setattr ioctl map} + binder:{call transfer}. Kernel BINDER_CTL_ADD ioctl on
+;;        binder-control allocates binder/hwbinder/vndbinder nodes without needing VFS
+;;        dir:add_name/chr_file:unlink (avoiding unnecessary domain.te:158/174 hits).
+;;   2. Dedicated isolated Layer-4 control socket type `dijun_cam_provider_socket`
+;;      (/dev/unix/socket/dijun/cam_provider.v1, 0660 root:3028 camera_host):
+;;      - Owned & listened strictly by dijun_sidecar_init (single-instance .lock + bind/listen).
+;;      - Prevents normal_hap, system_basic_hap, sh, hdcd, audio_host, riladapter_host,
+;;        and dijun_anco_container from connecting to or tampering with the camera provider
+;;        lifecycle control channel.
+;;      - Grants ONLY cameradaemon_40, camera_host_40, camera_service_40, and client-only
+;;        dijun_sidecar_cam connectto/IO to dijun_sidecar_init (dijun_sidecar_cam NEVER gets
+;;        sock_file:create/unlink, file:create/lock, or unix_stream_socket:accept).
+;;   3. Read-only configuration access for dijun_sidecar_cam (/vendor/etc/dijun/camera_provider.conf):
+;;      - Grants vendor_etc_file_40 dir/file read/getattr/map ONLY (zero write/create/unlink).
+;;      - dijun_sidecar_init already inherits vendor_etc_file_40, dijun_sidecar_data_file,
+;;        and data_vendor_40 read/search/getattr from R8-r9 baseline (verified via AVTAB).
+;;
+;; Hard Security Invariants Preserved (verified via secilc35 NO-N + AVTAB):
+;;   - ZERO dontaudit, ZERO typepermissive, ZERO wildcards.
+;;   - dijun_sidecar_cam NEVER receives CAP_DAC_OVERRIDE, dev_rpmb_file, dijun_xiaomi_fp_dev,
+;;     dijun_sidecar_binder_dev filesystem:mount, or write access to vendor_etc_file_40 /
+;;     dijun_cam_asset_file / dijun_sidecar_file.
+;;   - normal_hap, system_basic_hap, sh, hdcd, audio_host, riladapter_host, and
+;;     dijun_anco_container are strictly DENIED on dijun_cam_provider_socket.
+
+;; 1. Dedicated isolated Layer-4 camera provider control socket (/dev/unix/socket/dijun/cam_provider.v1)
+(type dijun_cam_provider_socket)
+(roletype object_r dijun_cam_provider_socket)
+(typeattributeset dev_attr (dijun_cam_provider_socket))
+(typeattributeset file_attr (dijun_cam_provider_socket))
+(typeattributeset mlstrustedobject (dijun_cam_provider_socket))
+(allow dijun_cam_provider_socket tmpfs_40 (filesystem (associate)))
+
+(typetransition dijun_sidecar_init dijun_sidecar_socket sock_file "cam_provider.v1" dijun_cam_provider_socket)
+(typetransition dijun_sidecar_init dijun_sidecar_socket file "cam_provider.v1.lock" dijun_cam_provider_socket)
+
+(allow dijun_sidecar_init dijun_cam_provider_socket (sock_file (create open read write getattr setattr unlink)))
+(allow dijun_sidecar_init dijun_cam_provider_socket (file (create open read write getattr setattr lock unlink)))
+(allow init_40 dijun_cam_provider_socket (sock_file (getattr relabelfrom relabelto setattr unlink)))
+(allow chipset_init_40 dijun_cam_provider_socket (sock_file (getattr relabelfrom relabelto setattr unlink)))
+
+;; 2. Least-privilege Layer-4 socket activation & control channel IPC (client-only for camera domains)
+(allow cameradaemon_40 dijun_cam_provider_socket (sock_file (write open getattr)))
+(allow camera_host_40 dijun_cam_provider_socket (sock_file (write open getattr)))
+(allow camera_service_40 dijun_cam_provider_socket (sock_file (write open getattr)))
+(allow dijun_sidecar_cam dijun_cam_provider_socket (sock_file (write open getattr)))
+
+(allow cameradaemon_40 dijun_sidecar_init (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow camera_host_40 dijun_sidecar_init (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow camera_service_40 dijun_sidecar_init (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow dijun_sidecar_cam dijun_sidecar_init (unix_stream_socket (connectto read write getattr getopt setopt)))
+
+;; 3. Read-only access to /vendor/etc/dijun/camera_provider.conf for dijun_sidecar_cam
+(allow dijun_sidecar_cam vendor_etc_file_40 (dir (search getattr open read)))
+(allow dijun_sidecar_cam vendor_etc_file_40 (file (open read getattr map)))
+
+;; 4. Cross-UID Layer-4 idle reclaim & rollback signal delivery:
+;;    dijun_sidecar_init (uid=0) terminates isolated cam_servicemanager (uid=1000) and
+;;    vendor.xring.camera.provider-service (uid=1047); Linux kernel kill_ok_by_cred()
+;;    requires CAP_KILL for uid=0 -> non-zero uid kill()/kill(-pgid) under Enforcing=1.
+(allow dijun_sidecar_init self (capability (kill)))
+
+;; Note on private mount-ns isolation (CLONE_NEWNS + MS_SLAVE):
+;;   dijun_sidecar_init detaches Sidecar's main /dev/binderfs via umount2(..., MNT_DETACH)
+;;   (baseline dijun_sidecar_binder_dev:filesystem:unmount), exposing the underlying
+;;   dijun_sidecar_tmpfs directory (baseline dijun_sidecar_tmpfs:dir:mounton), then
+;;   bind-mounts /dev/cam_binderfs onto /dev/binderfs with ZERO neverallow hits.

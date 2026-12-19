@@ -280,6 +280,9 @@ int32_t g_mod05_last_pixel_mode = -1;
 int g_mock_scene_bright_atomic = 0;
 uint32_t g_mock_reject_op_mask_atomic = 0u;
 uint32_t g_mock_stall_op_mask_atomic = 0u;
+uint64_t g_r3p2_last_cfg_usage = 0ULL;
+uint8_t  g_r3p2_last_session_vstab = 0xFFu;
+uint8_t  g_r3p2_last_req_vstab = 0xFFu;
 
 struct MockRUtilsCtrlMem {
     alignas(16) uint8_t buf[0xcc0];
@@ -553,6 +556,7 @@ struct MockSession {
     uint32_t height;
     int32_t req_fmt;
     int32_t override_fmt;
+    bool real_usage_nv21;
     bool closed;
     int closing;
     pthread_mutex_t q_lock;
@@ -651,7 +655,8 @@ void write_hw_pattern_to_handle(
     uint32_t frame_num,
     int32_t cam_id,
     bool write_zero_only,
-    const PendingMockReq *sim_req = nullptr)
+    const PendingMockReq *sim_req = nullptr,
+    bool force_nv12_order = false)
 {
     if (!ph || ph->share_fd < 0 || ph->width < 4u || ph->height < 4u) return;
     size_t sz = ph->size ? ph->size : (static_cast<size_t>(ph->width) * ph->height * 3u / 2u);
@@ -797,7 +802,7 @@ void write_hw_pattern_to_handle(
         for (uint32_t y = 0; y < h / 2u; ++y) {
             uint8_t *row = uv + static_cast<size_t>(y) * stride;
             for (uint32_t x = 0; x + 1u < w; x += 2u) {
-                if (ph->format == 17 /* NV21 */) {
+                if (ph->format == 17 /* NV21 */ && !force_nv12_order) {
                     row[x] = cust_v;
                     row[x + 1u] = cust_u;
                 } else {
@@ -911,6 +916,9 @@ int32_t sess_configure_streams(void *self, const MicamStreamConfiguration *cfg, 
     g_stats.config_streams_calls++;
     if (cfg) {
         g_w38r4_stats.last_cfg_op_mode = cfg->operationMode;
+        if (cfg->streams.begin && cfg->streams.end > cfg->streams.begin) {
+            g_r3p2_last_cfg_usage = cfg->streams.begin[0].usage;
+        }
     }
     if (cfg && cfg->sessionParams.ptr) {
         auto *sp_meta = static_cast<MockMiMeta *>(cfg->sessionParams.ptr);
@@ -923,6 +931,7 @@ int32_t sess_configure_streams(void *self, const MicamStreamConfiguration *cfg, 
             if (const auto *e = find_mock_meta_locked(sp_meta, 0x00010007u)) g_meta_stats.last_meta_af_mode = e->val.u8[0];
             if (const auto *e = find_mock_meta_locked(sp_meta, 0x00100000u)) g_meta_stats.last_meta_shading_mode = e->val.u8[0];
             if (const auto *e = find_mock_meta_locked(sp_meta, 0x0001000Du)) g_meta_stats.last_meta_capture_intent = e->val.u8[0];
+            if (const auto *e = find_mock_meta_locked(sp_meta, 0x00010012u)) g_r3p2_last_session_vstab = e->val.u8[0];
             if (const auto *e = find_mock_meta_locked(sp_meta, 0x00010005u)) {
                 g_meta_stats.last_fps_min = e->val.i32[0];
                 g_meta_stats.last_fps_max = e->val.i32[1];
@@ -937,21 +946,66 @@ int32_t sess_configure_streams(void *self, const MicamStreamConfiguration *cfg, 
     if (!s || !cfg || !out || !cfg->streams.begin || cfg->streams.end <= cfg->streams.begin) {
         return -EINVAL;
     }
+    if (const char *op_log_path = getenv("DIJUN_MOCK_CFG_OP_LOG_PATH"); op_log_path && op_log_path[0]) {
+        int lfd = open(op_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (lfd >= 0) {
+            char line[96]{};
+            int n = snprintf(line, sizeof(line), "%d 0x%x %d\n",
+                             static_cast<int>(getpid()),
+                             static_cast<unsigned>(cfg->operationMode),
+                             s->cam_id);
+            if (n > 0) {
+                (void)write(lfd, line, static_cast<size_t>(n));
+            }
+            close(lfd);
+        }
+    }
+    if (const char *hang_env = getenv("DIJUN_MOCK_HANG_CFG_OP_MASK"); hang_env && hang_env[0]) {
+        const unsigned long hmask = strtoul(hang_env, nullptr, 0);
+        const bool match_hang =
+            ((hmask & 0x1UL) && (cfg->operationMode == 0x0001 || cfg->operationMode == 0x800D)) ||
+            ((hmask & 0x2UL) && cfg->operationMode == 0x8004) ||
+            ((hmask & 0x4UL) && cfg->operationMode == 0) ||
+            ((hmask & 0x8UL) != 0UL) ||
+            ((hmask & 0x10UL) && cfg->operationMode == 0x0001);
+        if (match_hang) {
+            long hang_ms = 5000L;
+            if (const char *hms_env = getenv("DIJUN_MOCK_HANG_CFG_MS"); hms_env && hms_env[0]) {
+                const long v = strtol(hms_env, nullptr, 10);
+                if (v >= 50L && v <= 20000L) hang_ms = v;
+            }
+            for (long rem = hang_ms; rem > 0L; rem -= 20L) {
+                usleep(static_cast<useconds_t>((rem > 20L ? 20L : rem) * 1000L));
+            }
+            return -ETIMEDOUT;
+        }
+    }
+    if (const char *cfg_delay_env = getenv("DIJUN_MOCK_CONFIGURE_DELAY_MS"); cfg_delay_env && cfg_delay_env[0]) {
+        const long dms = strtol(cfg_delay_env, nullptr, 10);
+        if (dms > 0L) {
+            const long clamped = (dms > 5000L) ? 5000L : dms;
+            for (long rem = clamped; rem > 0L; rem -= 10L) {
+                usleep(static_cast<useconds_t>((rem > 10L ? 10L : rem) * 1000L));
+            }
+        }
+    }
     if (const char *fc = getenv("DIJUN_MOCK_FAIL_CAM_ID"); fc && fc[0]) {
         if (s->cam_id == atoi(fc)) {
             return -ENODEV;
         }
     }
-    if (s->cam_id == 1 && cfg->operationMode == 0x800D) {
+    if (s->cam_id == 1 && (cfg->operationMode == 0x0001 || cfg->operationMode == 0x800D)) {
         const char *r8d = getenv("DIJUN_MOCK_REJECT_FRONT_OP_0x800D");
-        if (r8d && strcmp(r8d, "1") == 0) {
+        const char *r01 = getenv("DIJUN_MOCK_REJECT_FRONT_OP_0x0001");
+        if ((r8d && strcmp(r8d, "1") == 0) || (r01 && strcmp(r01, "1") == 0)) {
             return -EINVAL;
         }
     }
     {
         const uint32_t rmask = __atomic_load_n(&g_mock_reject_op_mask_atomic, __ATOMIC_ACQUIRE);
-        if (((rmask & 0x1u) && cfg->operationMode == 0x800D) ||
-            ((rmask & 0x2u) && cfg->operationMode == 0x8004)) {
+        if (((rmask & 0x1u) && (cfg->operationMode == 0x0001 || cfg->operationMode == 0x800D)) ||
+            ((rmask & 0x2u) && cfg->operationMode == 0x8004) ||
+            ((rmask & 0x10u) && cfg->operationMode == 0x0001)) {
             return -EINVAL;
         }
     }
@@ -975,6 +1029,11 @@ int32_t sess_configure_streams(void *self, const MicamStreamConfiguration *cfg, 
 
     s->width = static_cast<uint32_t>(cfg->streams.begin[0].width);
     s->height = static_cast<uint32_t>(cfg->streams.begin[0].height);
+    const char *rej_uw = getenv("DIJUN_MOCK_REJECT_ULTRAWIDE");
+    if (rej_uw && strcmp(rej_uw, "1") == 0 &&
+        static_cast<uint64_t>(s->width) * 10ULL > static_cast<uint64_t>(s->height) * 19ULL) {
+        return -EINVAL;
+    }
     const char *fov = getenv("DIJUN_MOCK_FORCE_HAL_SIZE");
     if (fov && strcmp(fov, "1440x1080") == 0) {
         s->width = 1440u;
@@ -1015,7 +1074,17 @@ int32_t sess_configure_streams(void *self, const MicamStreamConfiguration *cfg, 
             s->override_fmt = 54;
         }
     } else {
-        s->override_fmt = 17; /* HAL_FMT_NV21 to exercise NV21->NV12 conversion too */
+        const char *real_uf = getenv("DIJUN_MOCK_OS4_REAL_USAGE_FMT");
+        if (real_uf && strcmp(real_uf, "1") == 0 && req_fmt == 35) {
+            /* Verified OS4 librcam_buffermanager contract:
+             * OverrideUsageAndFormat leaves overrideFormat=0; TranslateHalToRCamImageFormat(35)
+             * maps 35 -> 6 -> HAL 17 (NV21) for both VIDEO (usage=0x20003) and PHOTO (0x20033). */
+            s->override_fmt = 0;
+            s->real_usage_nv21 = ((cfg->streams.begin[0].usage & 0x10000ULL) == 0ULL);
+        } else {
+            s->override_fmt = 17; /* HAL_FMT_NV21 to exercise NV21->NV12 conversion too */
+            s->real_usage_nv21 = true;
+        }
     }
 
     pthread_mutex_lock(&g_stat_lock);
@@ -1030,7 +1099,14 @@ int32_t sess_configure_streams(void *self, const MicamStreamConfiguration *cfg, 
     memset(hs, 0, sizeof(MicamHalStream));
     hs[0].id = cfg->streams.begin[0].id;
     hs[0].overrideFormat = s->override_fmt;
-    hs[0].producerUsage = (1ULL << 17) | 0x3ULL;
+    {
+        const char *real_uf = getenv("DIJUN_MOCK_OS4_REAL_USAGE_FMT");
+        if (real_uf && strcmp(real_uf, "1") == 0 && req_fmt == 35) {
+            hs[0].producerUsage = s->real_usage_nv21 ? 0x20033ULL : 0x20003ULL;
+        } else {
+            hs[0].producerUsage = (1ULL << 17) | 0x3ULL;
+        }
+    }
     hs[0].consumerUsage = 0x33ULL;
     hs[0].maxBuffers = 3;
     hs[0].physicalCameraId = -1;
@@ -1101,7 +1177,10 @@ void dispatch_single_mock_result(
         ++g_w49b_warmup_skipped_count;
         pthread_mutex_unlock(&g_stat_lock);
     } else {
-        write_hw_pattern_to_handle(item.ph, item.frame_num, s->cam_id, item.write_zero_only, &item);
+        /* Real OS4 ISP outputs NV21 (ImageBufferFormat 6) for both 0x20033 and 0x20003
+         * when req_fmt == 35 and overrideFormat == 0. */
+        const bool force_nv12 = false;
+        write_hw_pattern_to_handle(item.ph, item.frame_num, s->cam_id, item.write_zero_only, &item, force_nv12);
     }
 
     const void *local_ph_ptr = item.ph;
@@ -1264,9 +1343,11 @@ int32_t sess_process_capture_req(
                 const auto *e_ccm = find_mock_meta_locked(rm, 0x00000000u);
                 const auto *e_shm = find_mock_meta_locked(rm, 0x00100000u);
                 const auto *e_scm = find_mock_meta_locked(rm, 0x00010010u);
+                const auto *e_vst = find_mock_meta_locked(rm, 0x00010012u);
                 const uint32_t ccm_v = e_ccm ? e_ccm->val.u8[0] : 0u;
                 const uint32_t shm_v = e_shm ? e_shm->val.u8[0] : 0u;
                 const uint32_t scm_v = e_scm ? e_scm->val.u8[0] : 0xFFu;
+                const uint8_t  vst_v = e_vst ? e_vst->val.u8[0] : 0xFFu;
                 const uint32_t awb_v = e_awb ? e_awb->val.u8[0] : 0u;
                 const uint32_t af_v = e_af ? e_af->val.u8[0] : 0u;
                 const uint32_t trig_v = e_trig ? e_trig->val.u8[0] : 0u;
@@ -1300,6 +1381,9 @@ int32_t sess_process_capture_req(
                 }
                 if (e_scm) {
                     g_w42p1_last_req_scene_mode = scm_v;
+                }
+                if (e_vst) {
+                    g_r3p2_last_req_vstab = vst_v;
                 }
                 if (e_awb) {
                     g_meta_stats.last_meta_awb_mode = awb_v;
@@ -1367,9 +1451,11 @@ int32_t sess_process_capture_req(
         const uint32_t smask = __atomic_load_n(&g_mock_stall_op_mask_atomic, __ATOMIC_ACQUIRE);
         const int32_t cur_op = g_w38r4_stats.last_cfg_op_mode;
         const bool masked_stall =
-            ((smask & 0x1u) != 0u && cur_op == 0x800D) ||
+            ((smask & 0x1u) != 0u && (cur_op == 0x0001 || cur_op == 0x800D)) ||
             ((smask & 0x2u) != 0u && cur_op == 0x8004) ||
-            ((smask & 0x4u) != 0u && cur_op == 0);
+            ((smask & 0x4u) != 0u && cur_op == 0) ||
+            ((smask & 0x8u) != 0u && cur_op == 0x9002) ||
+            ((smask & 0x10u) != 0u && cur_op == 0x0001);
         const bool is_allowed_sat_op = (cur_op == 0x9002);
         if (masked_stall || (g_w42_stall_vendor_op != 0 && cur_op != 0 && !is_allowed_sat_op)) {
             do_stall_vop = true;
@@ -2291,6 +2377,9 @@ void dijun_mock_rcam_reset_stats(void)
     g_w49b_last_cfg_dataspace = 0;
     g_w49b_last_cfg_hdr_profile = 0;
     g_w49b_warmup_skipped_count = 0u;
+    g_r3p2_last_cfg_usage = 0ULL;
+    g_r3p2_last_session_vstab = 0xFFu;
+    g_r3p2_last_req_vstab = 0xFFu;
     pthread_mutex_unlock(&g_stat_lock);
     __atomic_store_n(&g_import_buf_calls, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_free_buf_calls, 0u, __ATOMIC_RELAXED);
@@ -2329,6 +2418,26 @@ void dijun_mock_rcam_get_meta_stats(MockMetaStats *out)
     if (!out) return;
     pthread_mutex_lock(&g_stat_lock);
     *out = g_meta_stats;
+    pthread_mutex_unlock(&g_stat_lock);
+}
+
+void dijun_mock_rcam_get_r3p2_hfr_stats(
+    uint64_t *out_cfg_usage,
+    int32_t *out_cfg_op,
+    uint8_t *out_session_vstab,
+    uint8_t *out_req_vstab,
+    int32_t *out_tmpl,
+    int32_t *out_fps_min,
+    int32_t *out_fps_max)
+{
+    pthread_mutex_lock(&g_stat_lock);
+    if (out_cfg_usage) *out_cfg_usage = g_r3p2_last_cfg_usage;
+    if (out_cfg_op) *out_cfg_op = g_w38r4_stats.last_cfg_op_mode;
+    if (out_session_vstab) *out_session_vstab = g_r3p2_last_session_vstab;
+    if (out_req_vstab) *out_req_vstab = g_r3p2_last_req_vstab;
+    if (out_tmpl) *out_tmpl = g_w38r4_stats.last_construct_template;
+    if (out_fps_min) *out_fps_min = g_meta_stats.last_fps_min;
+    if (out_fps_max) *out_fps_max = g_meta_stats.last_fps_max;
     pthread_mutex_unlock(&g_stat_lock);
 }
 

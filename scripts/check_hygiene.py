@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: Apache-2.0
-"""UniOHOS public repository hygiene, zero-blob, secret, and DCO 1.1 gate."""
+"""PaeoniaOS public repository hygiene, zero-blob, secret, and DCO 1.1 gate."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ FORBIDDEN_PATTERNS = [
     (
         "host_user_home",
         re.compile(
-            r"(?<![A-Za-z0-9_./-])/" + "home" + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/"
+            r"(?<![A-Za-z0-9_./-])/" + "home" + r"/(?!runner\b|ubuntu\b|user\b|debian\b|paeonia\b|paeoniaos\b|uniohos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/"
         ),
     ),
     (
@@ -212,13 +212,13 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
         for item in failures[:30]:
             print(f"  FAIL: {item}", file=sys.stderr)
         return 1
-    print("UNIOHOS_HYGIENE_GATE=PASS")
+    print("PAEONIA_HYGIENE_GATE=PASS")
     return 0
 
 
 def main() -> int:
     default_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    ap = argparse.ArgumentParser(description="UniOHOS public repository hygiene gate")
+    ap = argparse.ArgumentParser(description="PaeoniaOS public repository hygiene gate")
     ap.add_argument("--root", default=default_root, help="Repository root directory")
     ap.add_argument("--no-dco", action="store_true", help="Skip Git DCO commit check")
     ap.add_argument("--all-commits", action="store_true", help="Check DCO across full Git history")

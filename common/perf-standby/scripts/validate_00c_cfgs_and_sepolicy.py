@@ -12,7 +12,7 @@ from pathlib import Path
 
 _SCRIPT_REPO_ROOT = str(Path(__file__).resolve().parents[3])
 WT_ROOT = os.environ.get("DIJUN_00C_REPO_ROOT", _SCRIPT_REPO_ROOT)
-PROD_ROOT = "${UNIOHOS_WORKSPACE:-.}/local-build/w49h-00c-clean-boot-cfg-20261130"
+PROD_ROOT = "${PAEONIA_WORKSPACE:-${UNIOHOS_WORKSPACE:-.}}/local-build/w49h-00c-clean-boot-cfg-20261130"
 BT_DIR = os.path.join(PROD_ROOT, ".build_tmp")
 OUT_DIR = os.path.join(PROD_ROOT, "out")
 OVL_DIR = os.path.join(OUT_DIR, "super_overlay")

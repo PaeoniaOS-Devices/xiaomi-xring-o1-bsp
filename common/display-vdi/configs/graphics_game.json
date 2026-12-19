@@ -1,7 +1,14 @@
 {
-  "enableAppMode": false,
-  "appMode": {
-    "enableDefaultAppMode": false,
-    "default": []
+  "HOOK_LAYER": {
+    "enableAppMode": false,
+    "appMode": {
+      "enableDefaultAppMode": false,
+      "default": [],
+      "bootanimation": [],
+      "paeonia-bootanim": [],
+      "paeonia-bootani": [],
+      "/sys_prod/etc/bootanimation/paeonia-bootanim": [],
+      "/system/bin/bootanimation": []
+    }
   }
 }

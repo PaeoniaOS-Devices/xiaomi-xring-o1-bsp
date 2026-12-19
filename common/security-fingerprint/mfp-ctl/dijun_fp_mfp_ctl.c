@@ -46,6 +46,9 @@
 #ifndef CGROUP2_SUPER_MAGIC
 #define CGROUP2_SUPER_MAGIC 0x63677270u
 #endif
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
 
 #define MFP_DAEMON_EXACT_PATH          "/vendor/bin/hw/mfp-daemon"
 #define FP_BRIDGE_IN_SIDECAR           "/vendor/bin/dijun_fp_sidecar_bridge"
@@ -70,7 +73,8 @@
 #define PROP_SOCK_STD_IN_SIDECAR       "/dev/socket/property_service"
 #define PROP_SOCK_SYS_IN_SIDECAR       "/dev/socket/property_service_for_system"
 #define PROP_AREA_DIR_IN_SIDECAR       "/dev/__properties__"
-#define TEMP_CG2_MNT                   "/data/local/tmp/.cg2_w44_fp"
+#define TEMP_CG2_MNT_PRIMARY           "/data/vendor/dijun/.cg2_w44_fp"
+#define TEMP_CG2_MNT_FALLBACK          "/data/local/tmp/.cg2_w44_fp"
 
 #define SECON_SIDECAR_FP               "u:r:dijun_sidecar_fp:s0"
 #define SECON_SIDECAR_BRIDGE           "u:r:dijun_sidecar_bridge:s0"
@@ -91,7 +95,7 @@ static const struct dijun_fp_prop_kv k_props_minimal[] = {
     { "ro.hardware.fp.fod",                          "true" },
     { "ro.hardware.fp.fod.c",                        "true" },
     { "ro.hardware.fp.mievent",                      "false" },
-    { "ro.hardware.fp.anti_auth_inpocket",           "true" },
+    { "ro.hardware.fp.anti_auth_inpocket",           "false" },
     { "persist.vendor.sys.fp.us.location.X_Y",       "628,2410" },
     { "persist.vendor.sys.fp.us.size.width_height",  "184,184" },
     { "persist.vendor.sys.fp.fod.location.X_Y",      "628,2410" },
@@ -108,7 +112,7 @@ static const struct dijun_fp_prop_kv k_props_full[] = {
     { "ro.hardware.fp.fod",                          "true" },
     { "ro.hardware.fp.fod.c",                        "true" },
     { "ro.hardware.fp.mievent",                      "false" },
-    { "ro.hardware.fp.anti_auth_inpocket",           "true" },
+    { "ro.hardware.fp.anti_auth_inpocket",           "false" },
     { "persist.vendor.sys.fp.us.location.X_Y",       "628,2410" },
     { "persist.vendor.sys.fp.us.size.width_height",  "184,184" },
     { "persist.vendor.sys.fp.fod.location.X_Y",      "628,2410" },
@@ -179,10 +183,10 @@ static void best_effort_owner_mode_path(const char *path, uid_t uid, gid_t gid,
 {
     if (!path) return;
     if (is_symlink) {
-        (void)lchown(path, uid, gid);
+        if (lchown(path, uid, gid) != 0) {}
     } else {
-        (void)chown(path, uid, gid);
-        (void)chmod(path, mode & 07777);
+        if (chown(path, uid, gid) != 0) {}
+        if (chmod(path, mode & 07777) != 0) {}
     }
 }
 
@@ -271,11 +275,11 @@ static int cow_seed_one_file(const char *src, const char *dst, const char *dst_d
     best_effort_owner_mode_path(tmp_path, 1000u, 1000u, 0660, false);
     best_effort_label_path(tmp_path, SECON_SIDECAR_DATA_FILE);
 
-    /* Atomic non-overwriting publish via link() + unlink():
-     * If another thread or daemon created dst concurrently, link() fails with EEXIST
-     * and preserves the existing destination file 100% untouched! */
-    if (link(tmp_path, dst) == 0) {
-        (void)unlink(tmp_path);
+    /* Atomic non-overwriting publish via renameat2(RENAME_NOREPLACE):
+     * If another thread or daemon created dst concurrently, renameat2 fails with EEXIST
+     * and preserves the existing destination file 100% untouched, using only SELinux
+     * file { rename } + dir { add_name remove_name } (zero file { link }). */
+    if (syscall(SYS_renameat2, AT_FDCWD, tmp_path, AT_FDCWD, dst, (unsigned int)RENAME_NOREPLACE) == 0) {
         *rem_bytes -= copied;
         if (stats) {
             stats->copied_files++;
@@ -440,7 +444,7 @@ int dijun_fp_eval_ufs_ro_mounts(const char *host_mounts_text,
     }
     memset(out_rep, 0, sizeof(*out_rep));
 
-    /* 1. Host /proc/1/mounts check: zero rw mounts on the 8 protected UFS partitions */
+    /* 1. Host /proc/self/mounts check: zero rw mounts on the 8 protected UFS partitions */
     const char *p = host_mounts_text;
     while (*p) {
         const char *eol = strchr(p, '\n');
@@ -773,7 +777,7 @@ int dijun_fp_write_pidfile_atomic(const char *pid_path,
         }
     }
     if (rc == 0 && (uid != (uid_t)-1 || gid != (gid_t)-1)) {
-        (void)fchown(fd, uid, gid);
+        if (fchown(fd, uid, gid) != 0) {}
     }
     if (rc == 0 && fsync(fd) != 0 && errno != EINVAL) {
         rc = -errno;
@@ -923,11 +927,14 @@ static int mkdir_p_labeled(const char *path, mode_t mode, uid_t uid, gid_t gid, 
     for (char *p = tmp + 1; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, mode) == 0) {
-                best_effort_owner_mode_path(tmp, uid, gid, mode, false);
-                if (secon) best_effort_label_path(tmp, secon);
-            } else if (errno != EEXIST) {
-                return -errno;
+            struct stat st;
+            if (!(stat(tmp, &st) == 0 && S_ISDIR(st.st_mode))) {
+                if (mkdir(tmp, mode) == 0) {
+                    best_effort_owner_mode_path(tmp, uid, gid, mode, false);
+                    if (secon) best_effort_label_path(tmp, secon);
+                } else if (errno != EEXIST) {
+                    return -errno;
+                }
             }
             *p = '/';
         }
@@ -962,7 +969,7 @@ static pid_t lookup_first_verified_pidfile(const char *const *paths, size_t coun
 }
 
 static int find_or_mount_cg2(char *cg2_root, size_t cap, bool *mounted_temp);
-static void cleanup_temp_cg2(bool mounted_temp);
+static void cleanup_temp_cg2(const char *cg2_root, bool mounted_temp);
 
 static void fill_sidecar_procs_from_cg(const char *cg_path, struct sidecar_proc_map *out)
 {
@@ -1073,7 +1080,7 @@ static void resolve_sidecar_procs(struct sidecar_proc_map *out, bool allow_temp_
                     fill_sidecar_procs_from_cg(probe, out);
                 }
             }
-            cleanup_temp_cg2(mounted_temp);
+            cleanup_temp_cg2(cg2_root, mounted_temp);
         }
     }
 }
@@ -1093,24 +1100,45 @@ static int find_or_mount_cg2(char *cg2_root, size_t cap, bool *mounted_temp)
             }
         }
     }
-    if (mkdir_p_labeled(TEMP_CG2_MNT, 0755, 0u, 0u, NULL) != 0) {
-        return -errno;
+    static const char *const temp_cands[] = { TEMP_CG2_MNT_PRIMARY, TEMP_CG2_MNT_FALLBACK };
+    int last_err = -EACCES;
+    for (size_t i = 0; i < 2u; ++i) {
+        const char *mp = temp_cands[i];
+        struct statfs sfs;
+        if (statfs(mp, &sfs) == 0 && (uint32_t)sfs.f_type == CGROUP2_SUPER_MAGIC) {
+            char probe[256];
+            if (snprintf(probe, sizeof(probe), "%s/dijun_sidecar/cgroup.procs", mp) < (int)sizeof(probe) &&
+                access(probe, F_OK) == 0) {
+                snprintf(cg2_root, cap, "%s", mp);
+                return 0;
+            }
+        }
+        int mkrc = mkdir_p_labeled(mp, 0755, 0u, 0u, NULL);
+        if (mkrc != 0) {
+            last_err = mkrc;
+            continue;
+        }
+        if (mount("cgroup2", mp, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0) {
+            *mounted_temp = true;
+            snprintf(cg2_root, cap, "%s", mp);
+            return 0;
+        }
+        int e = errno ? errno : EIO;
+        if (e == EBUSY && statfs(mp, &sfs) == 0 && (uint32_t)sfs.f_type == CGROUP2_SUPER_MAGIC) {
+            snprintf(cg2_root, cap, "%s", mp);
+            return 0;
+        }
+        (void)rmdir(mp);
+        last_err = -e;
     }
-    if (mount("cgroup2", TEMP_CG2_MNT, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0) {
-        int e = -errno;
-        (void)rmdir(TEMP_CG2_MNT);
-        return e;
-    }
-    *mounted_temp = true;
-    snprintf(cg2_root, cap, "%s", TEMP_CG2_MNT);
-    return 0;
+    return last_err;
 }
 
-static void cleanup_temp_cg2(bool mounted_temp)
+static void cleanup_temp_cg2(const char *cg2_root, bool mounted_temp)
 {
-    if (mounted_temp) {
-        (void)umount2(TEMP_CG2_MNT, MNT_DETACH);
-        (void)rmdir(TEMP_CG2_MNT);
+    if (mounted_temp && cg2_root && cg2_root[0]) {
+        (void)umount2(cg2_root, MNT_DETACH);
+        (void)rmdir(cg2_root);
     }
 }
 
@@ -1142,8 +1170,8 @@ static int enroll_strict_sidecar_cg(const struct sidecar_cg_fds *cg, pid_t pid)
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%d\n", (int)pid);
     if (n <= 0) return -EINVAL;
-    if (cg->frz_fd >= 0)  (void)write(cg->frz_fd, buf, (size_t)n);
-    if (cg->pids_fd >= 0) (void)write(cg->pids_fd, buf, (size_t)n);
+    if (cg->frz_fd >= 0 && write(cg->frz_fd, buf, (size_t)n) < 0) {}
+    if (cg->pids_fd >= 0 && write(cg->pids_fd, buf, (size_t)n) < 0) {}
     if (cg->cg2_fd < 0) return -EBADF;
     ssize_t w = write(cg->cg2_fd, buf, (size_t)n);
     return (w == (ssize_t)n) ? 0 : -EIO;
@@ -1158,7 +1186,7 @@ static void close_sidecar_cg_fds(struct sidecar_cg_fds *cg)
 
 static int enter_sidecar_mnt_ns(pid_t scp_pid)
 {
-    (void)chdir("/");
+    if (chdir("/") != 0) {}
     char nspath[96];
     snprintf(nspath, sizeof(nspath), "/proc/%d/ns/mnt", (int)scp_pid);
     int fd = open(nspath, O_RDONLY | O_CLOEXEC);
@@ -1498,7 +1526,7 @@ static void set_secon_exec(const char *secon, const char *fallback)
         if (w < 0 && fallback) {
             fd = open("/proc/thread-self/attr/exec", O_WRONLY | O_CLOEXEC);
             if (fd >= 0) {
-                (void)write(fd, fallback, strlen(fallback));
+                if (write(fd, fallback, strlen(fallback)) < 0) {}
                 close(fd);
             }
         }
@@ -1645,8 +1673,8 @@ static pid_t spawn_fp_sidecar_bridge(const struct sidecar_cg_fds *cg)
 
         (void)setsid();
         static const gid_t gids[] = { 1000u, 1001u, 1005u, 1006u, 1041u, 6696u, 3070u, 3090u, 3011u, 3010u };
-        (void)setgroups(sizeof(gids) / sizeof(gids[0]), gids);
-        (void)setgid(1000u);
+        if (setgroups(sizeof(gids) / sizeof(gids[0]), gids) != 0) {}
+        if (setgid(1000u) != 0) {}
         set_secon_exec(SECON_SIDECAR_FP, SECON_SIDECAR_BRIDGE);
 
         int nfd = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -1789,7 +1817,9 @@ static int verify_live_ufs_ro_8of8(pid_t scp_pid, struct dijun_fp_ufs_ro_report 
         free(sc_buf);
         return -ENOMEM;
     }
-    int r1 = read_file_bounded("/proc/1/mounts", host_buf, 65536u);
+    /* Read host mount table via /proc/self/mounts (caller runs in host mntns);
+     * avoids /proc/1/mounts init:file {open} denial under Day-0 Enforcing=1. */
+    int r1 = read_file_bounded("/proc/self/mounts", host_buf, 65536u);
     char sc_mp[64];
     snprintf(sc_mp, sizeof(sc_mp), "/proc/%d/mounts", (int)scp_pid);
     int r2 = read_file_bounded(sc_mp, sc_buf, 65536u);
@@ -1922,7 +1952,7 @@ static int run_start(const struct ctl_opts *opt)
     }
     struct sidecar_cg_fds cg;
     int cgrc = open_strict_sidecar_cg_fds(cg2_root, &cg);
-    cleanup_temp_cg2(mounted_temp);
+    cleanup_temp_cg2(cg2_root, mounted_temp);
     if (cgrc != 0) {
         fprintf(stderr, "ERROR: open_strict_sidecar_cg_fds failed rc=%d\n", cgrc);
         return 4;
@@ -2001,7 +2031,7 @@ static int run_start(const struct ctl_opts *opt)
         struct stat dst;
         bool is_reg = (fstat(dfd, &dst) == 0 && S_ISREG(dst.st_mode));
         if (is_reg) {
-            (void)fchown(dfd, 0u, 1000u);
+            if (fchown(dfd, 0u, 1000u) != 0) {}
         }
         close(dfd);
         if (is_reg) {
@@ -2195,7 +2225,7 @@ static int run_stop_or_rollback(const struct ctl_opts *opt, bool do_rollback)
     struct sidecar_cg_fds cg = { -1, -1, -1 };
     if (opt->restore_fp_bridge && find_or_mount_cg2(cg2_root, sizeof(cg2_root), &mounted_temp) == 0) {
         (void)open_strict_sidecar_cg_fds(cg2_root, &cg);
-        cleanup_temp_cg2(mounted_temp);
+        cleanup_temp_cg2(cg2_root, mounted_temp);
     }
 
     if (enter_sidecar_mnt_ns(pm.scp_pid) != 0) {

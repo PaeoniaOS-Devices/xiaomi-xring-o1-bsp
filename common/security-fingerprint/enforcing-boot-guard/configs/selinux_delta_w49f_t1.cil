@@ -53,6 +53,16 @@
 (allow battery_extra_host_40 data_vendor_40 (dir (getattr search)))
 (allow battery_extra_host_40 dijun_sidecar_data_file (dir (getattr search)))
 (allow battery_extra_host_40 dijun_sidecar_data_file (file (getattr open read)))
+;; Dedicated 2-member client attribute for /dev/unix/socket/dijun/pd_jeita.v1.
+;; Consolidates the R3 #298 R3-N standalone power_host_40 rules with battery_extra_host_40
+;; directly in repository CIL so strict secilc35 -v -O verbose_allow_hits stays at +0/+0
+;; without broadening access or relying on build-script string templates.
+;; (battery_extra_host_40 -> dev_unix_file_40:dir search is already ALLOW in baseline.)
+(typeattribute dijun_pd_jeita_client)
+(typeattributeset dijun_pd_jeita_client (power_host_40 battery_extra_host_40))
+(allow dijun_pd_jeita_client dijun_sidecar_socket (dir (getattr search)))
+(allow dijun_pd_jeita_client dijun_sidecar_socket (sock_file (getattr write)))
+(allow dijun_pd_jeita_client dijun_pd_jeita_guard (unix_stream_socket (connectto getattr getopt read setopt write)))
 
 ;; 1g. ArkWeb isolated_gpu / nwebspawn chip_prod & vendor_lib mounton + data_vendor search
 (allow nwebspawn_40 chip_prod_file_40 (dir (getattr mounton search)))

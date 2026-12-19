@@ -1,0 +1,67 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R3.2 Day-0 Enforcing=1 Boot 1/2 Real-Silicon Minimal Closure Delta
+;; Baseline: MAINLINE-FINAL-R3P1-OS4050-ENFORCING-FASTDEV-20261208 (#368)
+;; Strict redlines:
+;;   - ZERO dijun_sidecar_domain, ZERO dev_attr, ZERO hap_domain, ZERO *_hap,
+;;     ZERO typeattributeset, ZERO overlap with #349/#354/#362/#365, ZERO redundant AV/AX.
+;;   - Stock neverallow exclusions (intentionally NOT added; documented in REPORT.md):
+;;       * native_chipset_domain/hdfdomain -> system_usr_file_40 (chipset_domain.te:56;
+;;         harmless ld-musl /usr fallback probe; target binaries contain 0 /usr refs)
+;;       * dijun_wlan_init -> self:capability {chown net_admin} (system.cil:346,652,1654,1813;
+;;         wlan0 materialization uses /dev/wmtWifi ALLOW; wifi_host holds whitelisted net_admin)
+;;       * aod_service -> vendor_etc_file_40:dir {search} (system.cil:409 sadomain neverallow)
+;;   - Verified Retail neverallow 379/27 (+0/+0) and Developer 653/36 (+0/+0).
+
+;; 1. ueventd_40 /dev (tmpfs) node creation for xr_isp (Boot 2 xrisp=0 blocker)
+;;    and sibling XRING O1 hardware nodes + tmpfs filesystem associate for NFC/IR
+(allow ueventd_40 dev_xrisp_mgr (chr_file (create getattr setattr unlink relabelfrom)))
+(allow ueventd_40 dev_media_file_40 (chr_file (create relabelfrom)))
+(allow ueventd_40 dev_video_file_40 (chr_file (create relabelfrom)))
+(allow ueventd_40 dev_xring_dtof (chr_file (create getattr setattr unlink relabelfrom)))
+(allow ueventd_40 dev_xring_xvp (chr_file (create getattr setattr unlink relabelfrom)))
+(allow ueventd_40 dev_ois (chr_file (create getattr setattr unlink relabelfrom)))
+(allow ueventd_40 dijun_rekernel_device (chr_file (create getattr setattr unlink relabelfrom)))
+(allow dev_dijun_nfc tmpfs_40 (filesystem (associate)))
+(allow dev_dijun_ir_spi tmpfs_40 (filesystem (associate)))
+
+;; 2. dijun_sidecar_ril (gnss_daemon / agnss_proxy QEPO/AGPS TCP client)
+(allow dijun_sidecar_ril self (tcp_socket (connect create getattr getopt read setopt shutdown write)))
+(allow dijun_sidecar_ril port_40 (tcp_socket (name_connect)))
+
+;; 3. aod_service (non-hap_domain sadomain: sys_prod_file themes/AOD symlink + 0xf207 ioctl + cpu sysfs)
+(allow aod_service sys_prod_file_40 (lnk_file (getattr read)))
+(allow aod_service sys_prod_file_40 (file (ioctl)))
+(allowx aod_service sys_prod_file_40 (ioctl file (0xf207)))
+(allow aod_service sysfs_devices_system_cpu_40 (dir (open read)))
+
+;; 4. dijun_gnss_bridge (dijun_loc_el2_seed fscrypt EL2 key search)
+(allow dijun_gnss_bridge kernel_40 (key (search)))
+(allow dijun_gnss_bridge storage_daemon_40 (key (search)))
+
+;; 5. #376 Boot 2 Enforcing=1 Sidecar child domain entrypoint & TEE bringup closure
+;;    Root cause: binaries inside sidecar_m4_unified.erofs carry dijun_sidecar_file
+;;    (and un-relabeled host /vendor/bin/* helpers carry vendor_bin_file_40), causing
+;;    execve() to fail EACCES on domain transition for ALL non-FP Sidecar child domains,
+;;    blocking servicemanager, tee-supplicant, dijun_sec_fp_bridge, keymint@3.0, and
+;;    gatekeeper from ever starting under Day-0 Enforcing=1.
+;;    Strictly enumerated per concrete child domain (ZERO dijun_sidecar_domain; ZERO dev_rpmb_file).
+(allow dijun_sidecar_bridge dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_bridge vendor_bin_file_40 (file (entrypoint read open getattr map execute)))
+(allow dijun_sidecar_tee dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_sm dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_bsec dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_audio dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_ril dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_ril vendor_bin_file_40 (file (entrypoint)))
+(allow dijun_ril_bridge dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_cam dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_thermal dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_nfc dijun_sidecar_file (file (entrypoint)))
+(allow dijun_sidecar_init dijun_sidecar_tmpfs (chr_file (mounton)))
+(allow dijun_sidecar_init dijun_sec_state_file (dir (mounton)))
+(allow dijun_sidecar_tee dijun_sidecar_tmpfs (chr_file (getattr open read write ioctl)))
+(allow dijun_sidecar_tee data_vendor_40 (dir (getattr open read search write add_name remove_name create setattr)))
+(allow dijun_sidecar_tee data_vendor_40 (file (getattr open read write create append setattr unlink rename lock)))
+(allow dijun_sidecar_tee dijun_sidecar_tee (capability (chown fowner fsetid dac_override)))
+(allow dijun_sidecar_bridge dijun_sidecar_tee (unix_stream_socket (connectto)))
+(allow dijun_sidecar_tee dijun_sidecar_bridge (unix_stream_socket (connectto)))

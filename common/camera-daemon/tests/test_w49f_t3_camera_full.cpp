@@ -329,12 +329,12 @@ const OHOS::Camera::DijunParcelOps g_w49f_parcel_ops = {
 /* Exact `.115` `ConvertMetaToFwkMode` check (@ 0x17cda0 in `libcamera_framework.z.so`) */
 bool is_valid_dot115_op_mode(int32_t op_mode)
 {
-    static const int32_t kValid20[] = {
-        0, 1, 2, 3, 4, 6, 8, 9, 11, 12,
+    static const int32_t kValid21[] = {
+        0, 1, 2, 3, 4, 6, 8, 9, 11, 12, 13,
         14, 15, 16, 17, 18, 19, 20, 21, 23, 24,
     };
-    for (size_t i = 0; i < sizeof(kValid20) / sizeof(kValid20[0]); ++i) {
-        if (kValid20[i] == op_mode) return true;
+    for (size_t i = 0; i < sizeof(kValid21) / sizeof(kValid21[0]); ++i) {
+        if (kValid21[i] == op_mode) return true;
     }
     return false;
 }
@@ -515,7 +515,7 @@ void test_w49f_t1_ability_96kb_budget_and_full_specs(
         std::vector<int32_t> ext_v(ext->count);
         memcpy(ext_v.data(), ext->raw.data(), ext->count * 4u);
         ParsedExtendSummary ps = simulate_dot115_parse_extend_capability(ext_v.data(), ext_v.size());
-        assert(ps.mode_blocks == 20u);
+        assert(ps.mode_blocks == 21u);
         assert(ps.invalid_mode_blocks == 0u);
 
         const bool is_front = (cam_ids[i] == "device/1" || cam_ids[i] == "device/5");

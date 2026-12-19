@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# [vendor/etc/selinux/targeted/contexts/file_contexts]
+# === R3 Day-0 Enforcing=1 Exact Literal & Shadow-Fix file_contexts Delta ===
+# Root cause: OpenHarmony selinux_adapter gives system file_contexts regexes
+#   (/dev/unix(/.*)? line 36, /data/vendor/(.*)? line 266, /dev(/.*)? line 16)
+#   precedence over vendor regexes, while exact literals (hasMetaChars=0) win.
+# Apply to BOTH vendor/etc/selinux/targeted/contexts/file_contexts AND
+#   system/etc/selinux/targeted/contexts/file_contexts to guarantee zero shadowing.
+#
+# 1. /dev/unix/socket/dijun directory + all 35 exact socket/lock/state literals
+/dev/unix/socket/dijun                                  u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/\.dijun_rild\.ready              u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/audio\.v1                        u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/cam\.host\.status                u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ese\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/euicc\.v1                        u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fod_touch\.pid                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fp\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fp_sidecar_bridge\.pid           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gatekeeper\.v1                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gnss\.v1                         u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ir\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ir\.v1\.lock                     u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/keymint\.v1                      u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/km\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/hald8_color_lut_mode\.state            u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/mali_cl\.sock                    u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/mfp_daemon\.pid                  u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/nfc\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/nlp_assist\.v1                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/npu\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/openmipc\.sock                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/pd_jeita\.v1                     u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ril\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sec_fp_bridge\.pid               u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sensor\.v1                       u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sidecar_init\.pid                u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/tee_supplicant\.pid              u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/usb_udc_guard\.pid               u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/uwb\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/vpu\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/vpu\.v1\.lock                    u:object_r:dijun_sidecar_socket:s0
+# Camera-isolated sockets (preserve dijun_cam_socket restriction!)
+/dev/unix/socket/dijun/cam\.v1                          u:object_r:dijun_cam_socket:s0
+/dev/unix/socket/dijun/cam\.v1\.lock                    u:object_r:dijun_cam_socket:s0
+/dev/unix/socket/dijun/camera_borrow\.sock              u:object_r:dijun_cam_socket:s0
+/dev/unix/socket/dijun/hald8_color_lut\.conf                  u:object_r:dijun_cam_socket:s0
+#
+# 2. /data/vendor/dijun & selinux_audit subtree
+/data/vendor/dijun                                      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit                        u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit/latest\.jsonl          u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/oobe_prefs_sync\.status              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/rtc0_alarm_exempt\.conf              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/charging_policy\.conf                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/unattended_mode                      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/usb_func_mode                        u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/cam_host_summary\.txt                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/usb_udc_guard\.lock                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/early_acm_retracted                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/\.typec_rescue_hold                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/gpu_engine\.conf                      u:object_r:dijun_sidecar_data_file:s0
+#
+# 3. Device nodes shadowed by system /dev(/.*)? (OHOS type dev_block_file, NOT Android block_device)
+/dev/conninfra_dev                                      u:object_r:dev_mt6639_wmt:s0
+/dev/block/bootdevice                                   u:object_r:dev_block_file:s0
+#
+# 4. Calibration & baseband read-only mountpoints
+/mnt/vendor/persist                                     u:object_r:dijun_sidecar_file:s0
+/mnt/vendor/persist(/.*)?                               u:object_r:dijun_sidecar_file:s0
+/mnt/vendor/nvdata                                      u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvdata(/.*)?                                u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvcfg                                       u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvcfg(/.*)?                                 u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_f                                   u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_f(/.*)?                             u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_s                                   u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_s(/.*)?                             u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/firmware                                    u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/firmware(/.*)?                              u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/sap                                         u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/sap(/.*)?                                   u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/mdota                                       u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/mdota(/.*)?                                 u:object_r:dijun_modem_fw_file:s0
+
+# [system/etc/selinux/targeted/contexts/file_contexts]
+# Regex rules required in system/etc/selinux/targeted/contexts/file_contexts
+# (beats sb_fc:16 /dev(/.*)?, sb_fc:36 /dev/unix(/.*)?, sb_fc:266 /data/vendor/(.*)?)
+/dev/unix/socket/dijun(/.*)?                            u:object_r:dijun_sidecar_socket:s0
+/data/vendor/dijun(/.*)?                                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit(/.*)?                  u:object_r:dijun_sidecar_data_file:s0
+# Preserve more-specific vendor_b sub-regexes under /data/vendor/dijun so the
+# broad system regex above NEVER shadows their dedicated security types!
+/data/vendor/dijun/mali_hybris/lib64(/.*)?              u:object_r:vendor_lib_file:s0
+/data/vendor/dijun/mali_hybris/os4_lib64(/.*)?          u:object_r:vendor_lib_file:s0
+/data/vendor/dijun/mali_hybris/fallback(/.*)?           u:object_r:vendor_lib_file:s0
+/data/vendor/dijun/mali_hybris/scripts(/.*)?            u:object_r:dijun_hw_diag_exec:s0
+/data/vendor/dijun/gpu_sentinels(/.*)?                  u:object_r:dijun_gpu_state_file:s0
+/data/vendor/dijun/log_agent_state(/.*)?                u:object_r:dijun_log_agent_state_file:s0
+/data/vendor/dijun/gpu_auto_fallback\.list              u:object_r:dijun_gpu_state_file:s0
+/dev/memcg(/.*)?                                        u:object_r:cgroup:s0
+/dev/wwanD0.*                                           u:object_r:dijun_wwan_dev:s0
+/dev/wwan0.*                                            u:object_r:dijun_wwan_dev:s0
+/dev/unix/socket/dijun                                  u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/\.dijun_rild\.ready              u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/audio\.v1                        u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/cam\.host\.status                u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ese\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/euicc\.v1                        u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fod_touch\.pid                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fp\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/fp_sidecar_bridge\.pid           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gatekeeper\.v1                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/gnss\.v1                         u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ir\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ir\.v1\.lock                     u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/keymint\.v1                      u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/km\.v1                           u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/hald8_color_lut_mode\.state            u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/mali_cl\.sock                    u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/mfp_daemon\.pid                  u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/nfc\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/nlp_assist\.v1                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/npu\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/openmipc\.sock                   u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/pd_jeita\.v1                     u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/ril\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sec_fp_bridge\.pid               u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sensor\.v1                       u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/sidecar_init\.pid                u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/tee_supplicant\.pid              u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/usb_udc_guard\.pid               u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/uwb\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/vpu\.v1                          u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/vpu\.v1\.lock                    u:object_r:dijun_sidecar_socket:s0
+/dev/unix/socket/dijun/cam\.v1                          u:object_r:dijun_cam_socket:s0
+/dev/unix/socket/dijun/cam\.v1\.lock                    u:object_r:dijun_cam_socket:s0
+/dev/unix/socket/dijun/camera_borrow\.sock              u:object_r:dijun_cam_socket:s0
+/dev/unix/socket/dijun/hald8_color_lut\.conf                  u:object_r:dijun_cam_socket:s0
+/data/vendor/dijun                                      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit                        u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/selinux_audit/latest\.jsonl          u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/oobe_prefs_sync\.status              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/rtc0_alarm_exempt\.conf              u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/charging_policy\.conf                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/unattended_mode                      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/usb_func_mode                        u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/cam_host_summary\.txt                u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/usb_udc_guard\.lock                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/early_acm_retracted                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/\.typec_rescue_hold                  u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/gpu_engine\.conf                      u:object_r:dijun_sidecar_data_file:s0
+/dev/conninfra_dev                                      u:object_r:dev_mt6639_wmt:s0
+/dev/block/bootdevice                                   u:object_r:dev_block_file:s0
+/mnt/vendor/persist                                     u:object_r:dijun_sidecar_file:s0
+/mnt/vendor/persist(/.*)?                               u:object_r:dijun_sidecar_file:s0
+/mnt/vendor/nvdata                                      u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvdata(/.*)?                                u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvcfg                                       u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/nvcfg(/.*)?                                 u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_f                                   u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_f(/.*)?                             u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_s                                   u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/protect_s(/.*)?                             u:object_r:dijun_nvdata_file:s0
+/mnt/vendor/firmware                                    u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/firmware(/.*)?                              u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/sap                                         u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/sap(/.*)?                                   u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/mdota                                       u:object_r:dijun_modem_fw_file:s0
+/mnt/vendor/mdota(/.*)?                                 u:object_r:dijun_modem_fw_file:s0

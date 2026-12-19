@@ -17,13 +17,13 @@ BASE_OUT="$WS_ROOT/local-build"
 DONOR_LIB="${DIJUN_DONOR_MUSL_DIR:-$BASE_OUT/vblank-source-closure/local-byof-sysroot}"
 
 NDK_CLANG="${DIJUN_NDK_CLANG:-${HOME}/.local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang}"
-CLANG_BIN="${DIJUN_UNIOHOS_LLVM_BIN:-${HOME}/uniohos-toolchains/llvm/bin}"
+CLANG_BIN="${DIJUN_UNIOHOS_LLVM_BIN:-${HOME}/paeonia-toolchains/llvm/bin}"
 OHOS_CC="$CLANG_BIN/clang"
 LLVM_STRIP="$CLANG_BIN/llvm-strip"
 
 MUSL_INC="${UNIOHOS_MUSL_INC:-${HOME}/uniohos-sysroot/aarch64-linux-musl/include}"
-CLANG_INC="${DIJUN_CLANG_INC:-${HOME}/uniohos-toolchains/llvm/lib/clang/18/include}"
-BUILTINS="${DIJUN_BUILTINS:-${HOME}/uniohos-toolchains/llvm/lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
+CLANG_INC="${DIJUN_CLANG_INC:-${HOME}/paeonia-toolchains/llvm/lib/clang/18/include}"
+BUILTINS="${DIJUN_BUILTINS:-${HOME}/paeonia-toolchains/llvm/lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
 HOST_CC="${DIJUN_HOST_CC:-/usr/bin/clang}"
 
 for _req in "$NDK_CLANG" "$OHOS_CC" "$LLVM_STRIP" "$DONOR_LIB/ld-musl-aarch64.so.1" "$BUILTINS" "$HOST_CC"; do
@@ -73,6 +73,8 @@ build_round() {
     _p1=$!
 
     # 2. Static Bionic AArch64 executable: dijun_bt_bridge (matches in-slot vendor_b:/bin/dijun_bt_bridge)
+    _lhdc_dir="$SCRIPT_DIR/../../audio-bt-dac/src/lhdcv5_avdtp_proxy"
+    _sc_inc="$SCRIPT_DIR/../../sidecar-init/include"
     "$NDK_CLANG" -std=c11 -O2 -Wall -Wextra -Werror \
         -mbranch-protection=standard -fno-common -fdata-sections -ffunction-sections -fno-ident \
         -ffile-prefix-map="$SCRIPT_DIR=." -ffile-prefix-map="$WORK_DIR=." \
@@ -83,14 +85,22 @@ build_round() {
     "$NDK_CLANG" -std=c11 -O2 -Wall -Wextra -Werror \
         -mbranch-protection=standard -fno-common -fdata-sections -ffunction-sections -fno-ident \
         -ffile-prefix-map="$SCRIPT_DIR=." -ffile-prefix-map="$WORK_DIR=." \
-        -I"$SCRIPT_DIR" \
+        -I"$SCRIPT_DIR" -I"$_lhdc_dir/include" -I"$_sc_inc" \
         -c "$SCRIPT_DIR/dijun_bt_bridge.c" -o "$_obj/dijun_bt_bridge.o" &
     _p3=$!
+
+    "$NDK_CLANG" -std=c11 -O2 -Wall -Wextra -Werror \
+        -mbranch-protection=standard -fno-common -fdata-sections -ffunction-sections -fno-ident \
+        -ffile-prefix-map="$_lhdc_dir=." -ffile-prefix-map="$WORK_DIR=." \
+        -I"$_lhdc_dir/include" -I"$_sc_inc" \
+        -c "$_lhdc_dir/dijun_lhdcv5_avdtp_proxy.c" -o "$_obj/dijun_lhdcv5_avdtp_proxy.o" &
+    _p4=$!
 
     _rc=0
     wait "$_p1" || _rc=$?
     wait "$_p2" || _rc=$?
     wait "$_p3" || _rc=$?
+    wait "$_p4" || _rc=$?
     if [ "$_rc" -ne 0 ]; then
         return "$_rc"
     fi
@@ -106,7 +116,7 @@ build_round() {
 
     "$NDK_CLANG" -std=c11 -O2 -static -mbranch-protection=standard \
         -Wl,--gc-sections -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--build-id=sha1 \
-        "$_obj/dijun_bt_core.o" "$_obj/dijun_bt_bridge.o" \
+        "$_obj/dijun_bt_core.o" "$_obj/dijun_bt_bridge.o" "$_obj/dijun_lhdcv5_avdtp_proxy.o" \
         -o "$_out/dijun_bt_bridge" &
     _l2=$!
 
@@ -160,7 +170,10 @@ build_host_mode() {
         -o "$_dir/libbt_vendor.host.so" >> "$_log" 2>&1
     # shellcheck disable=SC2086
     "$HOST_CC" $_flags -I"$SCRIPT_DIR" \
-        "$SCRIPT_DIR/dijun_bt_core.c" "$SCRIPT_DIR/dijun_bt_bridge.c" -pthread \
+        -I"$SCRIPT_DIR/../../audio-bt-dac/src/lhdcv5_avdtp_proxy/include" \
+        -I"$SCRIPT_DIR/../../sidecar-init/include" \
+        "$SCRIPT_DIR/dijun_bt_core.c" "$SCRIPT_DIR/dijun_bt_bridge.c" \
+        "$SCRIPT_DIR/../../audio-bt-dac/src/lhdcv5_avdtp_proxy/dijun_lhdcv5_avdtp_proxy.c" -pthread \
         -o "$_dir/dijun_bt_bridge.host" >> "$_log" 2>&1
     # shellcheck disable=SC2086
     "$HOST_CC" $_flags -I"$SCRIPT_DIR" \

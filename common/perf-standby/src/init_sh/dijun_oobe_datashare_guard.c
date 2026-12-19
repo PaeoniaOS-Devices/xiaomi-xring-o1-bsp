@@ -16,12 +16,14 @@
  */
 #include "dijun_oobe_common.h"
 
-#define DIJ_GUARD_BUILD_ID "mod12p3-native-c-oobe-datashare-guard-20261206"
+#define DIJ_GUARD_BUILD_ID "r8r9-lane-a-native-c-oobe-datashare-guard-20261218"
 
 enum {
     DIJ_GUARD_MAX_PROC_SCAN        = 4096,
     DIJ_GUARD_MAX_WATCH_TICKS      = 600,
     DIJ_GUARD_MIN_TICKS_EMPTY_META = 5,
+    DIJ_GUARD_MAX_POLL_BACKOFF_MS  = 10000,
+    DIJ_GUARD_PROC_MISS_BACKOFF_MS = 10000,
 };
 
 struct dij_guard_opts {
@@ -49,6 +51,7 @@ struct dij_guard_stats {
     int restarts_sent;
     int last_killed_pid;
     int ticks;
+    int proc_scans;
     int symlinks_rejected;
     int access_denied;
     int snap_error;
@@ -333,9 +336,56 @@ static pid_t guard_find_pid_by_exact_argv0(const char *proc_root, const char *wa
     return found;
 }
 
+static int guard_verify_pid_argv0(const char *proc_root, pid_t pid, const char *want)
+{
+    if (proc_root == NULL || pid <= 1 || want == NULL || want[0] == '\0') {
+        return 0;
+    }
+    /* Verify directly via openat(/proc/<pid>/cmdline, O_NOFOLLOW) without kill(pid, 0)
+     * to avoid emitting unauthorized cross-domain SELinux process { signull } AVCs. */
+    int pfd = dij_open_root_dir_checked(proc_root, O_RDONLY, NULL);
+    if (pfd < 0) {
+        return 0;
+    }
+    char pid_str[32];
+    int pn = snprintf(pid_str, sizeof(pid_str), "%ld", (long)pid);
+    if (pn <= 0 || (size_t)pn >= sizeof(pid_str)) {
+        close(pfd);
+        return 0;
+    }
+    int entry_fd = openat(pfd, pid_str, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(pfd);
+    if (entry_fd < 0) {
+        return 0;
+    }
+    int cmd_fd = openat(entry_fd, "cmdline", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(entry_fd);
+    if (cmd_fd < 0) {
+        return 0;
+    }
+    char cmdbuf[256];
+    ssize_t n = -1;
+    do {
+        n = read(cmd_fd, cmdbuf, sizeof(cmdbuf) - 1U);
+    } while (n < 0 && errno == EINTR);
+    close(cmd_fd);
+    size_t want_len = strlen(want);
+    if (n <= 0 || want_len >= sizeof(cmdbuf)) {
+        return 0;
+    }
+    if ((size_t)n >= want_len && memcmp(cmdbuf, want, want_len) == 0) {
+        if ((size_t)n == want_len || cmdbuf[want_len] == '\0' || cmdbuf[want_len] == '\n') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int guard_try_bounded_restart(const struct dij_guard_opts *opts,
                                      struct dij_guard_stats *st,
-                                     int64_t *last_restart_ms)
+                                     int64_t *last_restart_ms,
+                                     pid_t *cached_pid,
+                                     int64_t *last_proc_miss_ms)
 {
     snprintf(st->meta_state, sizeof(st->meta_state), "missing_settingsdata_meta");
     if (st->restarts_sent >= opts->max_restarts) {
@@ -347,20 +397,42 @@ static int guard_try_bounded_restart(const struct dij_guard_opts *opts,
         (now_ms - *last_restart_ms) < cooldown_ms) {
         return 0;
     }
-    int perr = 0;
-    pid_t pid = guard_find_pid_by_exact_argv0(opts->proc_root, "com.ohos.settingsdata", &perr);
-    if (pid <= 1) {
-        if (perr == EACCES || perr == EPERM) {
-            st->access_denied++;
-            snprintf(st->meta_state, sizeof(st->meta_state), "access_denied_proc");
-            return -perr;
+    pid_t pid = -1;
+    if (cached_pid != NULL && *cached_pid > 1 &&
+        guard_verify_pid_argv0(opts->proc_root, *cached_pid, "com.ohos.settingsdata")) {
+        pid = *cached_pid;
+    } else {
+        if (cached_pid != NULL) {
+            *cached_pid = -1;
         }
-        return 0;
+        int64_t miss_backoff_ms = (cooldown_ms > (int64_t)DIJ_GUARD_PROC_MISS_BACKOFF_MS)
+                                      ? cooldown_ms
+                                      : (int64_t)DIJ_GUARD_PROC_MISS_BACKOFF_MS;
+        if (opts->watch_sec > 0 && last_proc_miss_ms != NULL && *last_proc_miss_ms >= 0 &&
+            now_ms >= *last_proc_miss_ms && (now_ms - *last_proc_miss_ms) < miss_backoff_ms) {
+            return 0;
+        }
+        st->proc_scans++;
+        int perr = 0;
+        pid = guard_find_pid_by_exact_argv0(opts->proc_root, "com.ohos.settingsdata", &perr);
+        if (pid > 1) {
+            if (cached_pid != NULL) *cached_pid = pid;
+            if (last_proc_miss_ms != NULL) *last_proc_miss_ms = -1;
+        } else {
+            if (last_proc_miss_ms != NULL) *last_proc_miss_ms = now_ms;
+            if (perr == EACCES || perr == EPERM) {
+                st->access_denied++;
+                snprintf(st->meta_state, sizeof(st->meta_state), "access_denied_proc");
+                return -perr;
+            }
+            return 0;
+        }
     }
     if (opts->dry_run || opts->no_real_kill) {
         st->restarts_sent++;
         st->last_killed_pid = (int)pid;
         *last_restart_ms = now_ms;
+        if (cached_pid != NULL) *cached_pid = -1;
         snprintf(st->meta_state, sizeof(st->meta_state), "restarted_settingsdata");
         return 0;
     }
@@ -368,8 +440,11 @@ static int guard_try_bounded_restart(const struct dij_guard_opts *opts,
         st->restarts_sent++;
         st->last_killed_pid = (int)pid;
         *last_restart_ms = now_ms;
+        if (cached_pid != NULL) *cached_pid = -1;
         snprintf(st->meta_state, sizeof(st->meta_state), "restarted_settingsdata");
         return 0;
+    } else if (errno == ESRCH && cached_pid != NULL) {
+        *cached_pid = -1;
     }
     int kerr = errno;
     if (kerr == EPERM || kerr == EACCES) {
@@ -517,8 +592,15 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
     uint64_t deadline_ms = start_ms + (uint64_t)opts.watch_sec * 1000ULL;
     int64_t no_sdb_heal_ms = (int64_t)opts.no_sdb_heal_sec * 1000LL;
     int64_t last_restart_ms = -1;
+    int64_t last_proc_miss_ms = -1;
     int64_t mdb_no_sdb_since_ms = -1;
     int err_rc = 0;
+    pid_t cached_sd_pid = -1;
+    int synced_any_boot = 0;
+    int cur_poll_ms = (opts.poll_ms >= 100) ? opts.poll_ms : 2000;
+    int max_poll_ms = (cur_poll_ms > DIJ_GUARD_MAX_POLL_BACKOFF_MS)
+                          ? cur_poll_ms
+                          : DIJ_GUARD_MAX_POLL_BACKOFF_MS;
 
     int max_ticks = 1;
     if (opts.watch_sec > 0) {
@@ -543,6 +625,7 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
             break;
         }
         int has_sdb = (sdb_rc > 0) ? 1 : 0;
+        int tick_prefs_synced = 0;
         if (has_sdb) {
             int done_rc = dij_oobe_check_done_in_sdb(&vt, opts.data_root, opts.dry_run,
                                                      &sdb, &st.symlinks_rejected);
@@ -561,9 +644,14 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
             }
             if (done_rc > 0) {
                 st.oobe_done_in_db = 1;
+                int before_synced = st.prefs_synced;
                 int prc = dij_oobe_sync_all_sceneboard_prefs(opts.data_root, opts.dry_run,
                                                              &st.prefs_synced, &st.prefs_unchanged,
                                                              &st.symlinks_rejected);
+                tick_prefs_synced = st.prefs_synced - before_synced;
+                if (tick_prefs_synced > 0) {
+                    synced_any_boot = 1;
+                }
                 if (dij_is_perm_err(prc)) {
                     st.access_denied++;
                     err_rc = prc;
@@ -614,7 +702,8 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
                         mdb_no_sdb_since_ms = now_ms;
                     }
                     if ((now_ms - mdb_no_sdb_since_ms) >= no_sdb_heal_ms) {
-                        int krc = guard_try_bounded_restart(&opts, &st, &last_restart_ms);
+                        int krc = guard_try_bounded_restart(&opts, &st, &last_restart_ms,
+                                                            &cached_sd_pid, &last_proc_miss_ms);
                         if (dij_is_perm_err(krc)) {
                             err_rc = krc;
                             done = 1;
@@ -650,9 +739,15 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
                 snprintf(st.meta_state, sizeof(st.meta_state), "%s",
                          (st.restarts_sent > 0) ? "healed" : "healthy");
                 done = 1;
+            } else if (opts.watch_sec > 0 && st.oobe_done_in_db == 1 && !synced_any_boot) {
+                /* OOBE already provisioned and SceneBoard prefs already synced on a prior boot:
+                 * record state without launching a 90s /proc scan or killing settingsdata. */
+                snprintf(st.meta_state, sizeof(st.meta_state), "missing_settingsdata_meta");
+                done = 1;
             } else if (ev.meta_any >= 1 || st.ticks >= DIJ_GUARD_MIN_TICKS_EMPTY_META ||
                        opts.watch_sec == 0) {
-                int krc = guard_try_bounded_restart(&opts, &st, &last_restart_ms);
+                int krc = guard_try_bounded_restart(&opts, &st, &last_restart_ms,
+                                                    &cached_sd_pid, &last_proc_miss_ms);
                 if (dij_is_perm_err(krc)) {
                     err_rc = krc;
                     done = 1;
@@ -665,13 +760,42 @@ static int dij_oobe_guard_run(const struct dij_guard_opts *in_opts,
             close(mdb.dir_fd);
         }
 
+        /* Once OOBE is already complete (device_provisioned=1):
+         *  - if prefs were already synced on a prior boot (!synced_any_boot), exit immediately
+         *    (1 tick, 0 /proc scans) instead of spinning for 90s;
+         *  - if prefs were JUST synced on this boot (synced_any_boot), allow bounded warmup
+         *    ticks when meta DB is still empty/initializing, then exit as soon as healthy/healed
+         *    or 1 bounded settingsdata restart has been issued. */
+        if (opts.watch_sec > 0 && st.oobe_done_in_db == 1 &&
+            (!synced_any_boot || st.restarts_sent >= 1 || opts.max_restarts <= 0)) {
+            done = 1;
+        }
+        /* Also exit once restart budget is exhausted and one post-cooldown recheck elapsed */
+        if (!done && opts.watch_sec > 0 && opts.max_restarts > 0 &&
+            st.restarts_sent >= opts.max_restarts && last_restart_ms >= 0) {
+            int64_t now_chk = (int64_t)dij_monotonic_ms();
+            int64_t cd_ms = (int64_t)opts.cooldown_sec * 1000LL;
+            if (now_chk >= last_restart_ms && (now_chk - last_restart_ms) >= cd_ms) {
+                done = 1;
+            }
+        }
+
         if (done || opts.watch_sec == 0 || st.ticks >= max_ticks) {
             break;
         }
-        if (dij_monotonic_ms() >= deadline_ms) {
+        uint64_t now_loop = dij_monotonic_ms();
+        if (now_loop >= deadline_ms) {
             break;
         }
-        dij_sleep_ms(opts.poll_ms, stop_flag);
+        uint64_t rem_ms = deadline_ms - now_loop;
+        int slp = (rem_ms < (uint64_t)cur_poll_ms) ? (int)rem_ms : cur_poll_ms;
+        if (slp > 0) {
+            dij_sleep_ms(slp, stop_flag);
+        }
+        if (cur_poll_ms < max_poll_ms) {
+            int doubled = (cur_poll_ms <= max_poll_ms / 2) ? (cur_poll_ms * 2) : max_poll_ms;
+            cur_poll_ms = doubled;
+        }
     }
 
     dij_sql_vtable_close(&vt);

@@ -14,4 +14,3 @@
 (allow sh_40 dev_auth_ctrl_40 (chr_file (getattr ioctl open read write)))
 (allow sh_40 aoco_workingset_device_40 (chr_file (getattr ioctl open read write)))
 (allow sh_40 dev_dec_40 (chr_file (getattr ioctl open read write)))
-(allow sh_40 dijun_npu_device (chr_file (getattr ioctl open read write)))

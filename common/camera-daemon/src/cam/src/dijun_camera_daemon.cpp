@@ -18,6 +18,7 @@
 
 #include "cam_client_session.h"
 #include "dijun_buffer_producer_ipc.h"
+#include "dijun_cam_compat_dispatch.h"
 #ifndef DIJUN_HOST_UNITTEST
 #include "dijun_hdf_devmgr_reg.h"
 #include "ohos_ipc_min.h"
@@ -33,6 +34,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include "jpeg_encoder.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,10 +77,37 @@ static inline void dijun_cam_hilog(int level, const char *func, const char *fmt,
     (void)HiLogPrint(3, level, 0xD002B01u, "DijunCamDaemon", "%{public}s: %{public}s", func, msg);
 }
 #define CAM_LOGI(fmt, ...) dijun_cam_hilog(4, __func__, fmt, ##__VA_ARGS__)
+#define CAM_LOGW(fmt, ...) dijun_cam_hilog(5, __func__, fmt, ##__VA_ARGS__)
 #define CAM_LOGE(fmt, ...) dijun_cam_hilog(6, __func__, fmt, ##__VA_ARGS__)
 
+static inline uint64_t dijun_cam_early_mono_ns(void)
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+#define CAM_LOGW_RL(last_ns_var, interval_ns, fmt, ...)                                      \
+    do {                                                                                     \
+        if (dijun_cam_compat::RateLimitAllow(&(last_ns_var), dijun_cam_early_mono_ns(),      \
+                                             (interval_ns))) {                               \
+            CAM_LOGW(fmt, ##__VA_ARGS__);                                                    \
+        }                                                                                    \
+    } while (0)
+
+#define CAM_LOGE_RL(last_ns_var, interval_ns, fmt, ...)                                      \
+    do {                                                                                     \
+        if (dijun_cam_compat::RateLimitAllow(&(last_ns_var), dijun_cam_early_mono_ns(),      \
+                                             (interval_ns))) {                               \
+            CAM_LOGE(fmt, ##__VA_ARGS__);                                                    \
+        }                                                                                    \
+    } while (0)
+
 /* Strong anchors into `.115` `libcamera_stub_1.0..1.8.z.so` so `ld.lld` binds
-   all stub DSOs and executes every `ObjectDelegator` `.init_array` constructor */
+   all stub DSOs and executes every `ObjectDelegator` `.init_array` constructor.
+   Slot 7 anchors `V1_7::CameraHostStub::CameraHostStubGetVersion` instead of
+   `OnRemoteRequest` because `dijun_camera_daemon` interposes `OnRemoteRequest`
+   to serve `.130` `GetAccessoryInfo` (cmd 32). */
 extern "C" {
 void _ZN4OHOS3HDI6Camera4V1_014CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
 void _ZN4OHOS3HDI6Camera4V1_114CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
@@ -87,7 +116,7 @@ void _ZN4OHOS3HDI6Camera4V1_314CameraHostStub15OnRemoteRequestEjRNS_13MessagePar
 void _ZN4OHOS3HDI6Camera4V1_414CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
 void _ZN4OHOS3HDI6Camera4V1_514CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
 void _ZN4OHOS3HDI6Camera4V1_614CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
-void _ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
+void _ZN4OHOS3HDI6Camera4V1_714CameraHostStub24CameraHostStubGetVersionERNS_13MessageParcelES5_RNS_13MessageOptionE(void);
 void _ZN4OHOS3HDI6Camera4V1_823ImageProcessServiceStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
 void _ZN4OHOS3HDI6Camera4V1_716CameraDeviceStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
 void _ZN4OHOS3HDI6Camera4V1_518StreamOperatorStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(void);
@@ -103,16 +132,94 @@ static void (*const g_anchor_camera_stubs[12])(void) = {
     _ZN4OHOS3HDI6Camera4V1_414CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
     _ZN4OHOS3HDI6Camera4V1_514CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
     _ZN4OHOS3HDI6Camera4V1_614CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
-    _ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
+    _ZN4OHOS3HDI6Camera4V1_714CameraHostStub24CameraHostStubGetVersionERNS_13MessageParcelES5_RNS_13MessageOptionE,
     _ZN4OHOS3HDI6Camera4V1_823ImageProcessServiceStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
     _ZN4OHOS3HDI6Camera4V1_716CameraDeviceStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
     _ZN4OHOS3HDI6Camera4V1_518StreamOperatorStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
     _ZN4OHOS3HDI6Camera4V1_823ImageProcessSessionStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE,
 };
+
+/* Direct symbol bindings into platform libipc_single.z.so (@@1.0) & libutils.z.so
+ * (OHOS::Parcel sits at offset 0 inside OHOS::MessageParcel; verified stub_1.7 @ 0x23490). */
+static_assert(sizeof(std::u16string) == 24u, "libc++ ABI v1 u16string must be 24 bytes");
+std::u16string DijunMsgParcelReadInterfaceToken(void *parcel)
+    __asm__("_ZN4OHOS13MessageParcel18ReadInterfaceTokenEv");
+bool DijunParcelReadBool(void *parcel, bool *out_val)
+    __asm__("_ZN4OHOS6Parcel8ReadBoolERb");
+bool DijunParcelWriteUint32(void *parcel, uint32_t value)
+    __asm__("_ZN4OHOS6Parcel11WriteUint32Ej");
+
+static bool dijun_v17_read_token(void *data, char16_t *buf, size_t cap, size_t *out_len)
+{
+    if (data == nullptr || buf == nullptr || out_len == nullptr) {
+        return false;
+    }
+    std::u16string tok = DijunMsgParcelReadInterfaceToken(data);
+    *out_len = tok.size();
+    if (tok.size() != dijun_cam_compat::kCameraHostV17TokenLen || tok.size() > cap) {
+        return false;
+    }
+    memcpy(buf, tok.data(), tok.size() * sizeof(char16_t));
+    return true;
+}
+
+static uintptr_t dijun_v17_lookup_next(void *)
+{
+    static constexpr const char kSym[] =
+        "_ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE";
+    void *sym = dlsym(RTLD_NEXT, kSym);
+    return reinterpret_cast<uintptr_t>(sym);
+}
+
+static uintptr_t g_v17_host_on_remote_next = 0u;
+static uint64_t g_v17_cmd32_ok_log_ns = 0ULL;
+static uint64_t g_v17_cmd32_err_log_ns = 0ULL;
+static uint64_t g_v17_next_miss_log_ns = 0ULL;
+
+extern "C" __attribute__((visibility("default"), used, noinline))
+int32_t _ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE(
+    void *self, uint32_t code, void *data, void *reply, void *option)
+{
+    static const dijun_cam_compat::ParcelOps kOps = {
+        dijun_v17_read_token,
+        DijunParcelReadBool,
+        DijunParcelWriteUint32,
+    };
+    const auto self_fn =
+        &_ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE;
+    dijun_cam_compat::OnRemoteRequestFn next_fn = nullptr;
+    if (code != dijun_cam_compat::kCameraHostV17CmdGetAccessoryInfo) {
+        const uintptr_t addr = dijun_cam_compat::ResolveNextSymPtr(
+            &g_v17_host_on_remote_next,
+            reinterpret_cast<uintptr_t>(self_fn),
+            dijun_v17_lookup_next,
+            nullptr);
+        if (addr != 0u) {
+            next_fn = reinterpret_cast<dijun_cam_compat::OnRemoteRequestFn>(addr);
+        }
+    }
+    bool missing_next = false;
+    const int32_t rc = dijun_cam_compat::DispatchCameraHostV17OnRemoteRequest(
+        self, code, data, reply, option, &kOps, self_fn, next_fn, &missing_next);
+    if (code == dijun_cam_compat::kCameraHostV17CmdGetAccessoryInfo) {
+        if (rc == dijun_cam_compat::kHdfSuccess) {
+            CAM_LOGW_RL(g_v17_cmd32_ok_log_ns, 60000000000ULL,
+                        "GetAccessoryInfo(cmd=32) handled count=0 (V1_7 compat)");
+        } else {
+            CAM_LOGW_RL(g_v17_cmd32_err_log_ns, 5000000000ULL,
+                        "GetAccessoryInfo(cmd=32) rejected rc=%d", rc);
+        }
+    } else if (missing_next) {
+        CAM_LOGE_RL(g_v17_next_miss_log_ns, 5000000000ULL,
+                    "V1_7::CameraHostStub::OnRemoteRequest next unavailable cmd=%u", code);
+    }
+    return rc;
+}
 #else
 template <typename... Args>
 static inline void dijun_host_sink_log(const char *, const Args &...) {}
 #define CAM_LOGI(fmt, ...) dijun_host_sink_log(fmt, ##__VA_ARGS__)
+#define CAM_LOGW(fmt, ...) dijun_host_sink_log(fmt, ##__VA_ARGS__)
 #define CAM_LOGE(fmt, ...) dijun_host_sink_log(fmt, ##__VA_ARGS__)
 namespace OHOS {
 class HostRefBase {
@@ -275,6 +382,10 @@ struct ActiveStreamState {
     int32_t rawDataspace;
     sptr<HdiBase> rawBufferQueue;
     std::shared_ptr<OHOS::Camera::DijunBufferProducerClient> rawProducerClient;
+    bool hasPendingReqFps;
+    int32_t pendingReqFpsMin;
+    int32_t pendingReqFpsMax;
+    uint64_t pendingReqFpsGen;
 };
 
 typedef char check_streaminfo_1_0_[(sizeof(StreamInfoLite) == 0x30) ? 1 : -1];
@@ -668,7 +779,7 @@ int32_t NormalizeStreamingSurfaceFormat(const ActiveStreamState *st)
 
 static inline bool IsFrontSlowMo120Allowed(uint32_t op_mode, uint32_t max_w, uint32_t max_h)
 {
-    return (op_mode == OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION) && (max_w <= 1920u) && (max_h <= 1080u);
+    return OHOS::Camera::IsSlowMoOrHfrOpMode(op_mode) && (max_w <= 1920u) && (max_h <= 1080u);
 }
 
 static inline int32_t FrontMaxAllowedFps(uint32_t op_mode, uint32_t max_w, uint32_t max_h)
@@ -689,7 +800,7 @@ static inline int32_t RearMaxAllowedFps(uint32_t op_mode, uint8_t intent, uint32
     if (max_w >= 7680u || max_h >= 4320u) {
         return 30;
     }
-    if (op_mode == OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION &&
+    if (OHOS::Camera::IsSlowMoOrHfrOpMode(op_mode) &&
         max_w <= 1920u && max_h <= 1080u) {
         return 240;
     }
@@ -719,13 +830,13 @@ void ApplyControlSettingsBlob(
     if (cur.fps_min > cur.fps_max && cur.fps_min > 0) {
         cur.fps_max = cur.fps_min;
     }
-    /* MOD05: Front ov32b (sensor=1/5) supports up to 60fps normally (incl. 4K60) and 120fps in SLOW_MOTION <=1080p */
+    /* MOD05 + R3-I: Front ov32b (sensor=1/5) supports up to 60fps normally (incl. 4K60) and 120fps in SLOW_MOTION(6)/HIGH_FRAME_RATE(13) <=1080p */
     const bool is_front_sid = (sensor_id == 1u || sensor_id == 5u);
     const uint32_t eff_op = (override_op_mode >= 0) ? static_cast<uint32_t>(override_op_mode) : cur.operation_mode;
     const int32_t front_fps_cap =
         (max_stream_w > 0u || max_stream_h > 0u)
             ? FrontMaxAllowedFps(eff_op, max_stream_w, max_stream_h)
-            : ((eff_op == OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION) ? 120 : 60);
+            : (OHOS::Camera::IsSlowMoOrHfrOpMode(eff_op) ? 120 : 60);
     if (is_front_sid && cur.fps_max > front_fps_cap) {
         cur.fps_max = front_fps_cap;
         if (cur.fps_min > front_fps_cap || cur.fps_min <= 0) {
@@ -755,6 +866,12 @@ void ApplyControlSettingsBlob(
     uint32_t z = prev_z;
     bool zoom_decoded = OHOS::Camera::OhosMetadataCodec::DecodeZoomRatioSetting(blob, z);
     if (zoom_decoded) {
+        float smin = 1.0f, smax = 10.0f;
+        OHOS::Camera::OhosMetadataCodec::ResolveSensorZoomRange(sensor_id, smin, smax);
+        const uint32_t min_z100 = static_cast<uint32_t>(smin * 100.0f + 0.5f);
+        const uint32_t max_z100 = static_cast<uint32_t>(smax * 100.0f + 0.5f);
+        if (z < min_z100) z = min_z100;
+        if (z > max_z100) z = max_z100;
         if (zoom_atomic) {
             __atomic_store_n(zoom_atomic, z, __ATOMIC_RELEASE);
         }
@@ -2408,6 +2525,22 @@ public:
         }
     }
 
+    void EnrichRearFrameMetaCachedOnly(uint32_t sensor_id, struct dijun_cam_frame_meta &meta)
+    {
+        if (!DijunInCamFlashController::IsRearFlashSensor(sensor_id)) {
+            return;
+        }
+        pthread_mutex_lock(&mu_);
+        const Sample s = cached_;
+        pthread_mutex_unlock(&mu_);
+        if (s.ioctl_ok) {
+            meta.tof_available = 1u;
+            if (s.distance_mm > 0u || meta.tof_distance_mm == 0u) {
+                meta.tof_distance_mm = s.distance_mm;
+            }
+        }
+    }
+
     void ResetCache()
     {
         pthread_mutex_lock(&mu_);
@@ -2484,7 +2617,8 @@ public:
         pthread_mutex_t *shared_settings_lock = nullptr,
         std::shared_ptr<void> owner_lifetime_pin = nullptr,
         uint32_t *shared_committed_w = nullptr,
-        uint32_t *shared_committed_h = nullptr)
+        uint32_t *shared_committed_h = nullptr,
+        uint64_t *shared_explicit_fps_gen = nullptr)
         : owner_lifetime_pin_(std::move(owner_lifetime_pin)),
           cam_client_(cam_client),
           sensor_id_(sensor_id),
@@ -2499,6 +2633,7 @@ public:
           shared_settings_lock_(shared_settings_lock),
           shared_committed_w_(shared_committed_w),
           shared_committed_h_(shared_committed_h),
+          shared_explicit_fps_gen_(shared_explicit_fps_gen),
           frame_seq_(1u),
           producer_thread_(0),
           producer_started_(false),
@@ -2583,6 +2718,16 @@ public:
                 m.crop_w = ssnap.crop_w;
                 m.crop_h = ssnap.crop_h;
             }
+            if (m.applied_filter_type == 0u && ssnap.filter_type != 0u) {
+                m.applied_filter_type = ssnap.filter_type;
+            }
+            if (m.applied_xmage_effect == 0u && ssnap.xmage_color_effect != 0u) {
+                m.applied_xmage_effect = ssnap.xmage_color_effect;
+            }
+            if (m.applied_color_style_valid == 0u && ssnap.color_style_active != 0u) {
+                m.applied_color_style_valid = 1u;
+                memcpy(m.applied_color_style, ssnap.color_style_params, sizeof(m.applied_color_style));
+            }
         }
         if (m.light_status == 0u) {
             const uint8_t low = __atomic_load_n(&ambient_low_light_, __ATOMIC_ACQUIRE);
@@ -2592,16 +2737,74 @@ public:
                                       ? __atomic_load_n(shared_zoom_x100_, __ATOMIC_ACQUIRE)
                                       : 100u;
         const uint8_t cur_vstab = has_s ? ssnap.video_stab_mode : 0u;
+        if (m.current_fps == 0u) {
+            const int32_t fmax = has_s ? ssnap.fps_max : 30;
+            m.current_fps = (fmax >= 15 && fmax <= 240) ? static_cast<uint32_t>(fmax) : 30u;
+        }
+        float z_min = 1.0f, z_max = 10.0f;
+        OHOS::Camera::OhosMetadataCodec::ResolveSensorZoomRange(sensor_id_, z_min, z_max);
         std::vector<uint8_t> res_blob;
-        OHOS::Camera::OhosMetadataCodec::BuildCaptureResult(m, res_blob, cur_z100, cur_vstab);
+        OHOS::Camera::OhosMetadataCodec::BuildCaptureResult(m, res_blob, cur_z100, cur_vstab, z_min, z_max);
         EmitDeviceResult(dev_cb_, ts_ns, res_blob);
         pthread_mutex_unlock(rlk);
+    }
+
+    void SetSharedTelemetryPtrs(uint32_t *exp_p, uint32_t *iso_p, const uint64_t *owned_sid_p = nullptr)
+    {
+        shared_last_exp_us_ = exp_p;
+        shared_last_iso_gain_ = iso_p;
+        owned_session_id_ptr_ = owned_sid_p;
+    }
+
+    void NotifyServerStreamsStopped(uint32_t reason = DIJUN_CAM_STOP_REASON_KEEP_WARM_HW)
+    {
+        if (!cam_client_ || !cam_client_->is_connected()) {
+            return;
+        }
+        if (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        const uint64_t cur_sid = cam_client_->session_id();
+        if (cur_sid == 0ULL) {
+            return;
+        }
+        if (owned_session_id_ptr_) {
+            const uint64_t owner_sid = __atomic_load_n(owned_session_id_ptr_, __ATOMIC_ACQUIRE);
+            if (owner_sid != 0ULL && owner_sid != cur_sid) {
+                return;
+            }
+        }
+        (void)cam_client_->StopStream(reason);
+    }
+
+    bool CancelInFlightNightStillForLensSwitch()
+    {
+        bool canceled_night = false;
+        pthread_mutex_lock(&still_lock_);
+        if (inflight_still_cap_id_ >= 0 && inflight_still_is_night_) {
+            inflight_still_cancelled_ = true;
+            canceled_night = true;
+            pthread_cond_broadcast(&still_cv_);
+        }
+        pthread_mutex_unlock(&still_lock_);
+        if (canceled_night && cam_client_) {
+            /* Wake StillWorkerThread's WaitMatchingReply(CAPTURE_STILL) immediately so io_lock_
+             * is released and Binder UpdateSettings() reaches Sidecar without waiting 3.6..10.5s. */
+            cam_client_->SetAbortStillWait(true);
+        }
+        return canceled_night;
     }
 
     void UpdateAmbientMeteringFromFrame(const struct dijun_cam_frame_meta &meta)
     {
         __atomic_store_n(&last_exp_us_, meta.exposure_us, __ATOMIC_RELEASE);
         __atomic_store_n(&last_iso_gain_, meta.analog_gain_iso, __ATOMIC_RELEASE);
+        if (shared_last_exp_us_) {
+            __atomic_store_n(shared_last_exp_us_, meta.exposure_us, __ATOMIC_RELEASE);
+        }
+        if (shared_last_iso_gain_) {
+            __atomic_store_n(shared_last_iso_gain_, meta.analog_gain_iso, __ATOMIC_RELEASE);
+        }
         /* Only update ambient scene brightness when LED is NOT illuminating the scene */
         if (!DijunInCamFlashController::Instance().IsLit()) {
             const uint8_t low = OHOS::Camera::OhosMetadataCodec::IsLowLightAmbient(
@@ -2619,11 +2822,24 @@ public:
 
     int64_t AllocMonotonicPtsNs(int64_t raw_candidate_ns, int64_t min_delta_ns = 1000000LL)
     {
-        int64_t wall = static_cast<int64_t>(daemon_monotonic_ns());
-        int64_t cand = (raw_candidate_ns > wall) ? raw_candidate_ns : wall;
+        const int64_t wall = static_cast<int64_t>(daemon_monotonic_ns());
+        const int64_t eff_min = (min_delta_ns > 0LL) ? min_delta_ns : 500000LL;
         pthread_mutex_lock(&state_lock_);
-        if (cand < last_pts_ns_ + min_delta_ns) {
-            cand = last_pts_ns_ + min_delta_ns;
+        int64_t cand = wall;
+        if (raw_candidate_ns > 0LL) {
+            const int64_t wall_diff = (raw_candidate_ns >= wall) ? (raw_candidate_ns - wall) : (wall - raw_candidate_ns);
+            /* Prefer authentic hardware shutter timestamp when within +-500ms of monotonic wall */
+            if (wall_diff <= 500000000LL) {
+                cand = raw_candidate_ns;
+            }
+        }
+        if (last_pts_ns_ > 0LL) {
+            if (cand < last_pts_ns_ + eff_min) {
+                cand = last_pts_ns_ + eff_min;
+            } else if (cand > last_pts_ns_ + 500000000LL && wall <= last_pts_ns_ + 500000000LL) {
+                /* Guard encoder PTS against sudden anomalous positive timestamp jumps */
+                cand = (wall >= last_pts_ns_ + eff_min) ? wall : (last_pts_ns_ + eff_min);
+            }
         }
         last_pts_ns_ = cand;
         pthread_mutex_unlock(&state_lock_);
@@ -2731,6 +2947,7 @@ public:
     void ClearStreams()
     {
         pthread_mutex_lock(&state_lock_);
+        const bool had_streams = !streams_.empty();
         MarkAllStreamProducersClosingLocked();
         pthread_mutex_unlock(&state_lock_);
 
@@ -2740,6 +2957,8 @@ public:
         std::vector<std::shared_ptr<ActiveStreamState>> detached;
         pthread_mutex_lock(&state_lock_);
         detached.swap(streams_);
+        const bool was_committed = stream_committed_to_server_;
+        stream_committed_to_server_ = false;
         pthread_mutex_unlock(&state_lock_);
         SyncCommittedStreamDims(0u, 0u);
 
@@ -2753,6 +2972,10 @@ public:
         thumb_cache_w_ = 0u;
         thumb_cache_h_ = 0u;
         pthread_mutex_unlock(&thumb_cache_lock_);
+
+        if (had_streams || was_committed) {
+            NotifyServerStreamsStopped(DIJUN_CAM_STOP_REASON_KEEP_WARM_HW);
+        }
     }
 
     void EnsureSessionActive(bool force_reconnect = false)
@@ -2782,6 +3005,102 @@ public:
         bool shutter_emitted;
         bool is_video_sub;
     };
+
+    static bool HasAnyAttachedSubStream(const std::vector<StreamSubscription> &subs)
+    {
+        for (size_t si = 0; si < subs.size(); ++si) {
+            for (size_t j = 0; j < subs[si].streams.size(); ++j) {
+                const auto &st = subs[si].streams[j];
+                if (st && st->producerClient && st->producerClient->IsAttached()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool WaitForAnyAttachedStreamUs(uint64_t wait_us)
+    {
+        if (wait_us == 0ULL) {
+            return false;
+        }
+        const uint64_t now_ns = daemon_monotonic_ns();
+        const uint64_t max_wait_us = (UINT64_MAX - now_ns) / 1000ULL;
+        const uint64_t clamped_us = (wait_us > max_wait_us) ? max_wait_us : wait_us;
+        const uint64_t target_ns = now_ns + clamped_us * 1000ULL;
+        struct timespec dl{};
+        dl.tv_sec = static_cast<time_t>(target_ns / 1000000000ULL);
+        dl.tv_nsec = static_cast<long>(target_ns % 1000000000ULL);
+        if (dl.tv_sec < 0) {
+            dl.tv_sec = static_cast<time_t>(INT64_MAX);
+            dl.tv_nsec = 999999999L;
+        }
+        auto is_ready_or_stopped_locked = [this]() -> bool {
+            return __atomic_load_n(&producer_stop_, __ATOMIC_ACQUIRE) != 0 ||
+                   (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE)) ||
+                   (cam_client_ && cam_client_->was_preempted()) ||
+                   subs_.empty() ||
+                   HasAnyAttachedSubStream(subs_);
+        };
+        bool ready_or_stopped = false;
+        pthread_mutex_lock(&state_lock_);
+        for (;;) {
+            if (is_ready_or_stopped_locked()) {
+                ready_or_stopped = true;
+                break;
+            }
+            if (daemon_monotonic_ns() >= target_ns) {
+                break;
+            }
+            const int tw = pthread_cond_timedwait(&prod_cv_, &state_lock_, &dl);
+            if (tw != 0 && tw != EINTR) {
+                ready_or_stopped = is_ready_or_stopped_locked();
+                break;
+            }
+        }
+        pthread_mutex_unlock(&state_lock_);
+        return ready_or_stopped;
+    }
+
+#if defined(DIJUN_HOST_UNITTEST)
+    void SetTestSubForWait(const std::shared_ptr<ActiveStreamState> &st, int32_t capture_id)
+    {
+        pthread_mutex_lock(&state_lock_);
+        streams_.clear();
+        subs_.clear();
+        if (st) {
+            streams_.push_back(st);
+            StreamSubscription sub{};
+            sub.captureId = capture_id;
+            sub.streamIds.push_back(st->streamId);
+            sub.streams.push_back(st);
+            sub.frame_counts.push_back(0);
+            subs_.push_back(std::move(sub));
+        }
+        pthread_cond_broadcast(&prod_cv_);
+        pthread_mutex_unlock(&state_lock_);
+    }
+    void ClearTestSubsForWait()
+    {
+        pthread_mutex_lock(&state_lock_);
+        subs_.clear();
+        pthread_cond_broadcast(&prod_cv_);
+        pthread_mutex_unlock(&state_lock_);
+    }
+    void NotifyProducerCvForTest()
+    {
+        pthread_mutex_lock(&state_lock_);
+        pthread_cond_broadcast(&prod_cv_);
+        pthread_mutex_unlock(&state_lock_);
+    }
+    void MarkClosedAndNotifyForTest(bool *closed_ptr)
+    {
+        pthread_mutex_lock(&state_lock_);
+        if (closed_ptr) __atomic_store_n(closed_ptr, true, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&prod_cv_);
+        pthread_mutex_unlock(&state_lock_);
+    }
+#endif
 
     void EmitSubEnded(const StreamSubscription &sub) const
     {
@@ -2880,6 +3199,7 @@ public:
         __atomic_store_n(&still_worker_stop_, 0, __ATOMIC_RELEASE);
         inflight_still_cap_id_ = -1;
         inflight_still_cancelled_ = false;
+        inflight_still_is_night_ = false;
         inflight_still_streams_.clear();
         pthread_mutex_unlock(&still_lock_);
     }
@@ -3006,13 +3326,14 @@ public:
         const bool is_video_op_mode =
             (operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_VIDEO) ||
              operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION) ||
+             operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_HIGH_FRAME_RATE) ||
              operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_VIDEO_MACRO) ||
              operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_PROFESSIONAL_VIDEO) ||
              operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_APERTURE_VIDEO) ||
              operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_CINEMA_VIDEO));
 
         const bool is_slow_mo_mode =
-            (operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION));
+            OHOS::Camera::IsSlowMoOrHfrOpMode(static_cast<uint32_t>(operationMode));
         if (is_front) {
             const int32_t max_front_mode_fps = is_slow_mo_mode ? 120 : 60;
             if (has_raw_ext || req_fps_max > max_front_mode_fps) {
@@ -3062,8 +3383,7 @@ public:
                     return 0;
                 }
             } else {
-                const bool is_rear_slow_mo =
-                    (operationMode == static_cast<int32_t>(OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION));
+                const bool is_rear_slow_mo = is_slow_mo_mode;
                 if (req_fps_max > 240) {
                     supportType = 2; /* NOT_SUPPORTED: strip fake >240fps (e.g. 960fps AI interpolation) */
                     CAM_LOGI("IsStreamsSupported rear fps guard reject >240 %dx%d@%d sensor=%u opMode=%d",
@@ -3137,6 +3457,7 @@ public:
         std::vector<std::shared_ptr<ActiveStreamState>> released;
         released.reserve(streamIds.size());
         uint32_t rem_max_w = 0u, rem_max_h = 0u;
+        bool became_empty = false;
         pthread_mutex_lock(&state_lock_);
         for (size_t i = 0; i < streamIds.size(); ++i) {
             for (size_t j = 0; j < streams_.size();) {
@@ -3155,12 +3476,19 @@ public:
             if (st->width > 0 && static_cast<uint32_t>(st->width) > rem_max_w) rem_max_w = static_cast<uint32_t>(st->width);
             if (st->height > 0 && static_cast<uint32_t>(st->height) > rem_max_h) rem_max_h = static_cast<uint32_t>(st->height);
         }
+        became_empty = streams_.empty();
+        if (became_empty) {
+            stream_committed_to_server_ = false;
+        }
         pthread_mutex_unlock(&state_lock_);
         SyncCommittedStreamDims(rem_max_w, rem_max_h);
 
         /* Reset producer clients and release BufferQueue sptrs strictly OUTSIDE state_lock_ */
         for (size_t i = 0; i < released.size(); ++i) {
             ResetDetachedStreamProducers(released[i]);
+        }
+        if (became_empty && !released.empty()) {
+            NotifyServerStreamsStopped(DIJUN_CAM_STOP_REASON_KEEP_WARM_HW);
         }
         return 0;
     }
@@ -3170,7 +3498,29 @@ public:
     {
         EnsureSessionActive();
         const uint32_t eff_op_mode = (mode >= 0) ? static_cast<uint32_t>(mode) : 0u;
+        __atomic_store_n(&last_supported_op_mode_, (mode >= 0) ? mode : -1, __ATOMIC_RELEASE);
         bool need_settings_sync = true;
+        int32_t mode_req_fmin = 0, mode_req_fmax = 0;
+        const bool mode_has_explicit_fps =
+            (!modeSetting.empty() &&
+             OHOS::Camera::OhosMetadataCodec::ExtractControlFpsRange(modeSetting, mode_req_fmin, mode_req_fmax));
+        if (shared_settings_) {
+            pthread_mutex_t *slk = SettingsLockPtr();
+            pthread_mutex_lock(slk);
+            if (shared_settings_->operation_mode != eff_op_mode) {
+                /* Clear stale ColorStyle when switching operation_mode (e.g. PHOTO ->
+                 * VIDEO/SNAPSHOT/NIGHT where .130 skips SetColorStyleSetting) before
+                 * applying any explicit modeSetting for the new session. */
+                static constexpr float kNeutralColorStyle[7] = {
+                    0.0f, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f
+                };
+                shared_settings_->color_style_active = 0u;
+                shared_settings_->color_style_type = 0u;
+                shared_settings_->color_style_stride = 0u;
+                memcpy(shared_settings_->color_style_params, kNeutralColorStyle, sizeof(kNeutralColorStyle));
+            }
+            pthread_mutex_unlock(slk);
+        }
         if (shared_settings_ && !modeSetting.empty()) {
             ApplyControlSettingsBlob(modeSetting, sensor_id_, shared_settings_, shared_zoom_x100_, SettingsLockPtr(), mode);
         }
@@ -3179,13 +3529,48 @@ public:
         bool has_video_stream = false;
         bool has_raw_dng_stream = false;
         bool has_p010_stream = false;
+        bool has_vid_pending_fps = false;
+        int32_t vid_pending_fmin = 0, vid_pending_fmax = 0;
+        bool has_prev_pending_fps = false;
+        int32_t prev_pending_fmin = 0, prev_pending_fmax = 0;
         size_t scount = 0;
         uint32_t max_ns_w = 0u, max_ns_h = 0u;
+        uint64_t cur_fps_gen = 0ULL;
+        if (shared_explicit_fps_gen_) {
+            pthread_mutex_t *slk = SettingsLockPtr();
+            pthread_mutex_lock(slk);
+            if (mode_has_explicit_fps) {
+                ++(*shared_explicit_fps_gen_);
+            }
+            cur_fps_gen = *shared_explicit_fps_gen_;
+            pthread_mutex_unlock(slk);
+        }
         pthread_mutex_lock(&state_lock_);
         scount = streams_.size();
         for (size_t i = 0; i < streams_.size(); ++i) {
             const auto &st = streams_[i];
             if (!st) continue;
+            if (st->hasPendingReqFps) {
+                if (!stream_is_still_capture(st.get()) && st->pendingReqFpsGen == cur_fps_gen) {
+                    int32_t pfmin = st->pendingReqFpsMin;
+                    int32_t pfmax = (st->pendingReqFpsMax >= pfmin) ? st->pendingReqFpsMax : pfmin;
+                    if (st->intent == DIJUN_STREAM_INTENT_VIDEO) {
+                        if (!has_vid_pending_fps || pfmax > vid_pending_fmax) {
+                            has_vid_pending_fps = true;
+                            vid_pending_fmin = pfmin;
+                            vid_pending_fmax = pfmax;
+                        }
+                    } else if (!has_prev_pending_fps || pfmax > prev_pending_fmax) {
+                        has_prev_pending_fps = true;
+                        prev_pending_fmin = pfmin;
+                        prev_pending_fmax = pfmax;
+                    }
+                }
+                st->hasPendingReqFps = false;
+                st->pendingReqFpsMin = 0;
+                st->pendingReqFpsMax = 0;
+                st->pendingReqFpsGen = 0ULL;
+            }
             if (stream_is_dng_capture(st.get()) || st->hasRawStream) {
                 has_raw_dng_stream = true;
             }
@@ -3215,8 +3600,17 @@ public:
         }
         pthread_mutex_unlock(&state_lock_);
 
+        const bool is_video_op_mode =
+            (eff_op_mode == OHOS::Camera::OHOS_OP_MODE_VIDEO ||
+             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION ||
+             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_HIGH_FRAME_RATE ||
+             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_VIDEO_MACRO ||
+             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_PROFESSIONAL_VIDEO ||
+             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_APERTURE_VIDEO ||
+             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_CINEMA_VIDEO);
+
         const bool is_front = (sensor_id_ == 1u || sensor_id_ == 5u);
-        if (is_front && (has_video_stream || eff_op_mode == OHOS::Camera::OHOS_OP_MODE_VIDEO) &&
+        if (is_front && (has_video_stream || is_video_op_mode) &&
             (pw > 3840u || ph > 2160u)) {
             pw = 3840u;
             ph = 2160u;
@@ -3225,20 +3619,24 @@ public:
         const uint32_t guard_h = (max_ns_h > 0u) ? max_ns_h : ph;
         SyncCommittedStreamDims(max_ns_w > 0u ? guard_w : 0u, max_ns_h > 0u ? guard_h : 0u);
 
-        const bool is_video_op_mode =
-            (eff_op_mode == OHOS::Camera::OHOS_OP_MODE_VIDEO ||
-             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION ||
-             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_VIDEO_MACRO ||
-             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_PROFESSIONAL_VIDEO ||
-             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_APERTURE_VIDEO ||
-             eff_op_mode == OHOS::Camera::OHOS_OP_MODE_CINEMA_VIDEO);
-
         uint8_t logged_intent = 1u;
+        int32_t logged_fps_min = 0;
+        int32_t logged_fps_max = 0;
         if (shared_settings_) {
             struct dijun_cam_settings ssnap{};
             pthread_mutex_t *slk = SettingsLockPtr();
             pthread_mutex_lock(slk);
             shared_settings_->operation_mode = eff_op_mode;
+            if (!mode_has_explicit_fps && (has_vid_pending_fps || has_prev_pending_fps)) {
+                int32_t sfmin = has_vid_pending_fps ? vid_pending_fmin : prev_pending_fmin;
+                int32_t sfmax = has_vid_pending_fps ? vid_pending_fmax : prev_pending_fmax;
+                if (sfmax > 240) {
+                    sfmax = 240;
+                    if (sfmin > 240) sfmin = 240;
+                }
+                shared_settings_->fps_min = sfmin;
+                shared_settings_->fps_max = sfmax;
+            }
             shared_settings_->raw_dng_requested = (!is_front && has_raw_dng_stream) ? 1u : 0u;
             shared_settings_->hdr_vivid_enable = (!is_front && has_p010_stream) ? 1u : 0u;
             uint8_t desired_intent = 1u;
@@ -3271,7 +3669,7 @@ public:
                     }
                     shared_settings_->fps_min = shared_settings_->fps_max;
                 } else {
-                    if (!is_front && eff_op_mode == OHOS::Camera::OHOS_OP_MODE_SLOW_MOTION) {
+                    if (!is_front && OHOS::Camera::IsSlowMoOrHfrOpMode(eff_op_mode)) {
                         const int32_t rear_sm_cap = (guard_w <= 1920u && guard_h <= 1080u) ? 240 : 60;
                         if (shared_settings_->fps_max > rear_sm_cap) {
                             shared_settings_->fps_max = rear_sm_cap;
@@ -3320,6 +3718,8 @@ public:
                 shared_settings_->af_trigger = 0u;
             }
             logged_intent = ssnap.capture_intent;
+            logged_fps_min = ssnap.fps_min;
+            logged_fps_max = ssnap.fps_max;
             pthread_mutex_unlock(slk);
 
             if (!DijunInCamFlashController::IsRearFlashSensor(sensor_id_)) {
@@ -3337,20 +3737,42 @@ public:
             cam_client_->SetAbortFrameWait(false);
         }
         int rc = cam_client_ ? cam_client_->ConfigureStreams(pw, ph, cw, ch, true, wire_fmt) : 0;
+        if (rc == 0) {
+            pthread_mutex_lock(&state_lock_);
+            stream_committed_to_server_ = true;
+            pthread_mutex_unlock(&state_lock_);
+        }
         if (rc != 0 && cam_client_ && !cam_client_->was_preempted() &&
             !(device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
-            CAM_LOGE("CommitStreams transient err=%d -> auto-reconnect & retry once", rc);
-            EnsureSessionActive(true);
-            if (cam_client_->session_id() != 0ULL) {
-                struct dijun_cam_settings rsnap{};
-                if (SnapshotSharedSettings(&rsnap)) {
-                    (void)cam_client_->UpdateSettings(rsnap);
+            const bool is_transport_err =
+                (rc == -ECONNRESET || rc == -EPIPE || rc == -ENOTCONN || rc == -EBADF);
+            const int max_tries = is_transport_err ? 25 : 1;
+            CAM_LOGE("CommitStreams transient err=%d -> auto-reconnect retry (max=%d)", rc, max_tries);
+            for (int rtry = 0; rtry < max_tries && rc != 0; ++rtry) {
+                if (cam_client_->was_preempted() ||
+                    (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                    break;
                 }
-                rc = cam_client_->ConfigureStreams(pw, ph, cw, ch, true, wire_fmt);
+                if (rtry > 0) {
+                    usleep(100000);
+                    if (cam_client_->was_preempted() ||
+                        (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                        break;
+                    }
+                }
+                EnsureSessionActive(true);
+                if (cam_client_->session_id() != 0ULL) {
+                    struct dijun_cam_settings rsnap{};
+                    if (SnapshotSharedSettings(&rsnap)) {
+                        (void)cam_client_->UpdateSettings(rsnap);
+                    }
+                    rc = cam_client_->ConfigureStreams(pw, ph, cw, ch, true, wire_fmt);
+                }
             }
         }
-        CAM_LOGI("CommitStreams sensor=%u mode=%d streams=%zu prev=%ux%u cap=%ux%u p010=%d intent=%u rc=%d",
-                 sensor_id_, mode, scount, pw, ph, cw, ch, (!is_front && has_p010_stream) ? 1 : 0, logged_intent, rc);
+        CAM_LOGW("CommitStreams sensor=%u mode=%d streams=%zu prev=%ux%u cap=%ux%u p010=%d intent=%u fps=[%d,%d] rc=%d",
+                 sensor_id_, mode, scount, pw, ph, cw, ch, (!is_front && has_p010_stream) ? 1 : 0,
+                 logged_intent, logged_fps_min, logged_fps_max, rc);
         return rc;
     }
 
@@ -3454,16 +3876,20 @@ public:
 
         if (isStreaming) {
             uint32_t pre_max_w = 0u, pre_max_h = 0u;
+            bool cap_targets_video = false;
+            bool has_other_video_sub = false;
             pthread_mutex_lock(&state_lock_);
             for (size_t i = 0; i < info.streamIds_.size(); ++i) {
                 auto st = FindStreamLocked(info.streamIds_[i]);
                 if (st && !stream_is_still_capture(st.get())) {
                     if (st->width > 0 && static_cast<uint32_t>(st->width) > pre_max_w) pre_max_w = static_cast<uint32_t>(st->width);
                     if (st->height > 0 && static_cast<uint32_t>(st->height) > pre_max_h) pre_max_h = static_cast<uint32_t>(st->height);
+                    if (st->intent == DIJUN_STREAM_INTENT_VIDEO) cap_targets_video = true;
                 }
             }
             for (size_t si = 0; si < subs_.size(); ++si) {
                 if (subs_[si].captureId == captureId) continue;
+                if (subs_[si].is_video_sub) has_other_video_sub = true;
                 for (size_t j = 0; j < subs_[si].streams.size(); ++j) {
                     const auto &st = subs_[si].streams[j];
                     if (st && !stream_is_still_capture(st.get())) {
@@ -3481,6 +3907,21 @@ public:
                 pthread_mutex_unlock(slk);
             }
             if (shared_settings_ && !info.captureSetting_.empty()) {
+                int32_t c_fmin = 0, c_fmax = 0;
+                const bool has_cfps = OHOS::Camera::OhosMetadataCodec::ExtractControlFpsRange(
+                    info.captureSetting_, c_fmin, c_fmax);
+                bool preserve_hfr_fps = false;
+                int32_t saved_fmin = 0, saved_fmax = 0;
+                if (has_cfps && !cap_targets_video && has_other_video_sub) {
+                    struct dijun_cam_settings pre_s{};
+                    if (SnapshotSharedSettings(&pre_s) &&
+                        OHOS::Camera::IsSlowMoOrHfrOpMode(pre_s.operation_mode) &&
+                        pre_s.fps_max >= 100 && c_fmax < pre_s.fps_max) {
+                        preserve_hfr_fps = true;
+                        saved_fmin = pre_s.fps_min;
+                        saved_fmax = pre_s.fps_max;
+                    }
+                }
                 ApplyControlSettingsBlob(
                     info.captureSetting_, sensor_id_, shared_settings_, shared_zoom_x100_,
                     SettingsLockPtr(), -1, pre_max_w, pre_max_h);
@@ -3488,6 +3929,14 @@ public:
                 struct dijun_cam_settings ssnap{};
                 pthread_mutex_t *slk = SettingsLockPtr();
                 pthread_mutex_lock(slk);
+                if (preserve_hfr_fps &&
+                    OHOS::Camera::IsSlowMoOrHfrOpMode(shared_settings_->operation_mode) &&
+                    shared_settings_->fps_max < saved_fmax) {
+                    shared_settings_->fps_min = saved_fmin;
+                    shared_settings_->fps_max = saved_fmax;
+                } else if (has_cfps && !preserve_hfr_fps && shared_explicit_fps_gen_) {
+                    ++(*shared_explicit_fps_gen_);
+                }
                 ssnap = *shared_settings_;
                 shared_settings_->af_trigger = 0u;
                 pthread_mutex_unlock(slk);
@@ -3611,7 +4060,7 @@ public:
                 }
                 EmitStreamStarted(op_cb_, captureId, info.streamIds_);
             }
-            CAM_LOGI("Capture streaming subscribed cap=%d sensor=%u streams=%zu is_vid=%d total_subs=%zu prc=%d",
+            CAM_LOGW("Capture streaming subscribed cap=%d sensor=%u streams=%zu is_vid=%d total_subs=%zu prc=%d",
                      captureId, sensor_id_, targets.size(), is_vid ? 1 : 0, total_subs_snap, prc);
             return (prc == 0) ? 0 : -EAGAIN;
         }
@@ -3685,6 +4134,13 @@ public:
         return 0;
     }
 
+    void NotifyProducerWake()
+    {
+        pthread_mutex_lock(&state_lock_);
+        pthread_cond_broadcast(&prod_cv_);
+        pthread_mutex_unlock(&state_lock_);
+    }
+
     /* [slot 10: +0x050] V1_0::CancelCapture */
     virtual int32_t CancelCapture(int32_t captureId)
     {
@@ -3698,6 +4154,9 @@ public:
                 removed = subs_[i];
                 subs_.erase(subs_.begin() + static_cast<ptrdiff_t>(i));
                 found = true;
+                if (subs_.empty()) {
+                    pthread_cond_broadcast(&prod_cv_);
+                }
                 break;
             }
         }
@@ -3906,10 +4365,31 @@ public:
     virtual int32_t CreateStreams_V1_5(const std::vector<StreamInfoV1_5Lite> &infos)
     {
         for (size_t i = 0; i < infos.size(); ++i) {
-            UpsertStream(infos[i].v1_1.base, &infos[i].v1_1.extendedStreamInfos_);
+            const StreamInfoLite &base = infos[i].v1_1.base;
+            const bool is_ns = (base.intent_ != DIJUN_STREAM_INTENT_STILL_CAPTURE &&
+                                base.encodeType_ != 1 && base.encodeType_ != 5 && base.encodeType_ != 6);
+            int32_t rfps[2] = {0, 0};
+            const bool has_rfps =
+                (is_ns && !infos[i].settings_.empty() &&
+                 OHOS::Camera::OhosMetadataCodec::ExtractControlFpsRange(infos[i].settings_, rfps[0], rfps[1]));
             if (shared_settings_ && !infos[i].settings_.empty()) {
-                ApplyControlSettingsBlob(infos[i].settings_, sensor_id_, shared_settings_, shared_zoom_x100_, SettingsLockPtr());
+                /* Clamp immediate shared_settings_ strictly to the CURRENT active operation_mode
+                 * (zero pre-CommitStreams elevation window), while UpsertStream preserves the
+                 * stream's explicit requested FPS for CommitStreams(SLOW_MOTION=6/HFR=13) even when
+                 * `.115` libcamera_service.z.so skips IsStreamsSupported(). */
+                const uint32_t sw = (is_ns && base.width_ > 0) ? static_cast<uint32_t>(base.width_) : 0u;
+                const uint32_t sh = (is_ns && base.height_ > 0) ? static_cast<uint32_t>(base.height_) : 0u;
+                ApplyControlSettingsBlob(infos[i].settings_, sensor_id_, shared_settings_, shared_zoom_x100_,
+                                         SettingsLockPtr(), -1, sw, sh);
             }
+            uint64_t req_fps_gen = 0ULL;
+            if (has_rfps && shared_explicit_fps_gen_) {
+                pthread_mutex_t *slk = SettingsLockPtr();
+                pthread_mutex_lock(slk);
+                req_fps_gen = *shared_explicit_fps_gen_;
+                pthread_mutex_unlock(slk);
+            }
+            UpsertStream(base, &infos[i].v1_1.extendedStreamInfos_, has_rfps ? rfps : nullptr, req_fps_gen);
         }
         return 0;
     }
@@ -3985,13 +4465,14 @@ public:
         int32_t captureId,
         int64_t shot_image_id,
         uint32_t main_w,
-        uint32_t main_h)
+        uint32_t main_h,
+        int32_t data_rotation_deg = 0)
     {
         std::shared_ptr<ActiveStreamState> st;
         pthread_mutex_lock(&state_lock_);
         st = FindStreamLocked(streamId);
         pthread_mutex_unlock(&state_lock_);
-        return DeliverQuickThumbnailForStill(st, captureId, shot_image_id, main_w, main_h);
+        return DeliverQuickThumbnailForStill(st, captureId, shot_image_id, main_w, main_h, data_rotation_deg);
     }
 #endif
 
@@ -4131,7 +4612,8 @@ private:
         int32_t captureId,
         int64_t shot_image_id,
         uint32_t main_w,
-        uint32_t main_h)
+        uint32_t main_h,
+        int32_t data_rotation_deg = 0)
     {
         if (!st || !st->hasThumbnailStream || !st->thumbnailProducerClient ||
             !st->thumbnailProducerClient->IsAttached()) {
@@ -4215,6 +4697,7 @@ private:
         tmeta.deferred_image_format = 3; /* YUV quick thumbnail */
         tmeta.image_count = 1;
         tmeta.color_space_dataspace = ds_hint;
+        tmeta.data_rotation = data_rotation_deg;
 
         int32_t surf_fmt = tcfg.format;
         int32_t frc = st->thumbnailProducerClient->SubmitNv12Frame(
@@ -4344,11 +4827,14 @@ private:
 
                 /* Unique monotonic photoId shared by quick thumbnail and full photo */
                 const int64_t shot_image_id = OHOS::Camera::DijunAllocateUniquePhotoImageId(job.captureId);
+                const int32_t shot_rotation_deg =
+                    job.has_settings_snap ? job.settings_snap.jpeg_orientation : 0;
 
                 /* W43-CAM: Deliver quick thumbnail immediately (<100ms << 1000ms timeout) if attached! */
                 if (!IsCurrentStillAborted() && st->hasThumbnailStream &&
                     st->thumbnailProducerClient && st->thumbnailProducerClient->IsAttached()) {
-                    (void)DeliverQuickThumbnailForStill(st, job.captureId, shot_image_id, w, h);
+                    (void)DeliverQuickThumbnailForStill(
+                        st, job.captureId, shot_image_id, w, h, shot_rotation_deg);
                 }
 
                 if (flash_guard.active || is_torch_fill) {
@@ -4372,18 +4858,34 @@ private:
                 const bool want_dng = (!is_front_still) && stream_is_dng_capture(st.get());
                 if (want_dng) {
                     still_flags |= DIJUN_STILL_FLAG_FORMAT_DNG;
+                } else if (job.has_settings_snap && job.settings_snap.operation_mode == 4u &&
+                           !flash_guard.active && !is_torch_fill) {
+                    still_flags |= DIJUN_STILL_FLAG_NIGHT_MULTIFRAME;
                 }
+
+                struct DaemonScopedFd {
+                    int fd = -1;
+                    explicit DaemonScopedFd(int f = -1) : fd(f) {}
+                    ~DaemonScopedFd() { Reset(); }
+                    void Reset(int nf = -1)
+                    {
+                        if (fd >= 0 && fd != nf) close(fd);
+                        fd = nf;
+                    }
+                };
 
                 const bool want_blob = want_dng || (st->encodeType == 3) ||
                                        (st->format == OHOS::Camera::DIJUN_PIXEL_FMT_BLOB);
                 if (want_blob) {
-                    int jpeg_fd = -1;
+                    DaemonScopedFd jpeg_fd_guard;
                     struct dijun_cam_still_resp sresp{};
                     const uint32_t qual = (job.has_settings_snap && job.settings_snap.jpeg_quality > 0u)
                                               ? job.settings_snap.jpeg_quality
                                               : 90u;
                     if (!IsCurrentStillAborted()) {
-                        rc = cam_client_->CaptureStill(seq, w, h, qual, true, nullptr, &jpeg_fd, &sresp, still_flags);
+                        int raw_jfd = -1;
+                        rc = cam_client_->CaptureStill(seq, w, h, qual, true, nullptr, &raw_jfd, &sresp, still_flags);
+                        jpeg_fd_guard.Reset(raw_jfd);
                     } else {
                         rc = -ECANCELED;
                     }
@@ -4412,9 +4914,9 @@ private:
                         shutter_emitted_early = true;
                     }
 
-                    if (!IsCurrentStillAborted() && rc == 0 && jpeg_fd >= 0 && sresp.jpeg_bytes > 0u &&
+                    if (!IsCurrentStillAborted() && rc == 0 && jpeg_fd_guard.fd >= 0 && sresp.jpeg_bytes > 0u &&
                         st->producerClient && st->producerClient->IsAttached()) {
-                        void *jp = mmap(nullptr, sresp.jpeg_bytes, PROT_READ, MAP_SHARED, jpeg_fd, 0);
+                        void *jp = mmap(nullptr, sresp.jpeg_bytes, PROT_READ, MAP_SHARED, jpeg_fd_guard.fd, 0);
                         if (jp != MAP_FAILED) {
                             int32_t ds_hint = 0x00230201;
                             const int32_t blob_cap = OHOS::Camera::DijunComputeBlobCapacityBytes(
@@ -4440,6 +4942,7 @@ private:
                             pmeta.deferred_image_format = want_dng ? 4 : 1; /* 4=DNG, 1=JPG */
                             pmeta.image_count = 1;
                             pmeta.color_space_dataspace = ds_hint;
+                            pmeta.data_rotation = shot_rotation_deg;
                             int32_t flush_rc = st->producerClient->SubmitBlobBytes(
                                 cfg,
                                 static_cast<const uint8_t *>(jp),
@@ -4447,38 +4950,45 @@ private:
                                 static_cast<int64_t>(daemon_monotonic_ns()),
                                 &pmeta);
                             munmap(jp, sresp.jpeg_bytes);
-                            CAM_LOGI("StillCapture cap=%d imgId=%lld stream=%d %s %ux%u req=%dx1 bytes=%u exp=%uus iso=%u mean_y=%u drained=%u flush_rc=%d path=%s",
+                            CAM_LOGI("StillCapture cap=%d imgId=%lld stream=%d %s %ux%u req=%dx1 bytes=%u exp=%uus iso=%u mean_y=%u night_n=%u flush_rc=%d path=%s",
                                      job.captureId, static_cast<long long>(shot_image_id),
                                      st->streamId, want_dng ? "DNG" : "BLOB", w, h, cfg.width, sresp.jpeg_bytes,
                                      sresp.converged_exposure_us, sresp.converged_iso,
-                                     sresp.converged_mean_y, sresp.drained_stale_frames,
+                                     sresp.converged_mean_y, static_cast<unsigned>(sresp.night_merged_frames),
                                      flush_rc, sresp.saved_path);
+                            CAM_LOGW("StillCapture done cap=%d stream=%d %s %ux%u bytes=%u flush_rc=%d",
+                                     job.captureId, st->streamId, want_dng ? "DNG" : "BLOB",
+                                     w, h, sresp.jpeg_bytes, flush_rc);
                             rc = flush_rc;
                         } else {
                             CAM_LOGE("StillCapture mmap jpeg_fd failed errno=%d", errno);
                         }
                     } else {
+                        CAM_LOGW("StillCapture skipped cap=%d stream=%d rc=%d bytes=%u has_bq=%d",
+                                 job.captureId, st->streamId, rc, sresp.jpeg_bytes,
+                                 (st->producerClient && st->producerClient->IsAttached()) ? 1 : 0);
                         CAM_LOGI("StillCapture cap=%d stream=%d rc=%d bytes=%u has_bq=%d path=%s",
                                  job.captureId, st->streamId, rc, sresp.jpeg_bytes,
                                  (st->producerClient && st->producerClient->IsAttached()) ? 1 : 0,
                                  sresp.saved_path);
                     }
-                    if (jpeg_fd >= 0) {
-                        close(jpeg_fd);
-                    }
+                    jpeg_fd_guard.Reset();
 
                     /* W46-CAM: Paired RAW DNG delivery when ExtendedStreamInfo type_=2 (RAW) is attached */
                     if (!want_dng && !is_front_still && !IsCurrentStillAborted() && rc == 0 &&
                         st->hasRawStream && st->rawProducerClient && st->rawProducerClient->IsAttached()) {
                         const uint32_t rw = (st->rawWidth >= 64) ? static_cast<uint32_t>(st->rawWidth) : w;
                         const uint32_t rh = (st->rawHeight >= 64) ? static_cast<uint32_t>(st->rawHeight) : h;
-                        int raw_fd = -1;
+                        DaemonScopedFd raw_fd_guard;
                         struct dijun_cam_still_resp rresp{};
+                        int raw_rfd = -1;
                         int rrc = cam_client_->CaptureStill(
-                            seq, rw, rh, 100u, true, nullptr, &raw_fd, &rresp,
-                            (still_flags & ~DIJUN_STILL_FLAG_FLASH_AE_CONVERGE) | DIJUN_STILL_FLAG_FORMAT_DNG);
-                        if (rrc == 0 && raw_fd >= 0 && rresp.jpeg_bytes > 0u) {
-                            void *rp = mmap(nullptr, rresp.jpeg_bytes, PROT_READ, MAP_SHARED, raw_fd, 0);
+                            seq, rw, rh, 100u, true, nullptr, &raw_rfd, &rresp,
+                            (still_flags & ~(DIJUN_STILL_FLAG_FLASH_AE_CONVERGE | DIJUN_STILL_FLAG_NIGHT_MULTIFRAME)) |
+                                DIJUN_STILL_FLAG_FORMAT_DNG);
+                        raw_fd_guard.Reset(raw_rfd);
+                        if (rrc == 0 && raw_fd_guard.fd >= 0 && rresp.jpeg_bytes > 0u) {
+                            void *rp = mmap(nullptr, rresp.jpeg_bytes, PROT_READ, MAP_SHARED, raw_fd_guard.fd, 0);
                             if (rp != MAP_FAILED) {
                                 int32_t rds_hint = 0x00230201;
                                 const int32_t rcap = OHOS::Camera::DijunComputeBlobCapacityBytes(
@@ -4504,6 +5014,7 @@ private:
                                 rmeta.deferred_image_format = 4; /* DNG */
                                 rmeta.image_count = 1;
                                 rmeta.color_space_dataspace = rds_hint;
+                                rmeta.data_rotation = shot_rotation_deg;
                                 int32_t rfrc = st->rawProducerClient->SubmitBlobBytes(
                                     rcfg,
                                     static_cast<const uint8_t *>(rp),
@@ -4516,14 +5027,12 @@ private:
                                          st->streamId, rw, rh, rresp.jpeg_bytes, rfrc, rresp.saved_path);
                             }
                         }
-                        if (raw_fd >= 0) {
-                            close(raw_fd);
-                        }
                     }
                 } else {
                     const bool had_flash_pulse = flash_guard.active;
                     if (!IsCurrentStillAborted()) {
-                        rc = DeliverOneNv12Frame(st, seq, true, job.captureId, shot_image_id);
+                        rc = DeliverOneNv12Frame(
+                            st, seq, true, job.captureId, shot_image_id, 0, shot_rotation_deg);
                     } else {
                         rc = -ECANCELED;
                     }
@@ -4595,6 +5104,7 @@ private:
             still_queue_.pop_front();
             inflight_still_cap_id_ = job.captureId;
             inflight_still_cancelled_ = false;
+            inflight_still_is_night_ = (job.has_settings_snap && job.settings_snap.operation_mode == 4u);
             inflight_still_streams_ = job.streamIds;
             pthread_mutex_unlock(&still_lock_);
 
@@ -4603,6 +5113,7 @@ private:
             pthread_mutex_lock(&still_lock_);
             inflight_still_cap_id_ = -1;
             inflight_still_cancelled_ = false;
+            inflight_still_is_night_ = false;
             inflight_still_streams_.clear();
             pthread_cond_broadcast(&still_cv_);
             pthread_mutex_unlock(&still_lock_);
@@ -4630,6 +5141,41 @@ private:
         uint32_t stage_cap = 0u;
         int stage_efd = eventfd(1u, EFD_CLOEXEC | EFD_NONBLOCK);
         uint32_t loop_idx = 0u;
+        uint32_t consec_canceled = 0u;
+        struct StreamLogState {
+            int32_t stream_id = -1;
+            int32_t last_flush_err = 0;
+            uint32_t consec_flush_err = 0u;
+            uint32_t unattached_skip_cnt = 0u;
+            bool first_attached_logged = false;
+        };
+        std::vector<StreamLogState> stream_logs;
+        auto get_stream_log = [&stream_logs](int32_t sid) -> StreamLogState & {
+            for (size_t i = 0; i < stream_logs.size(); ++i) {
+                if (stream_logs[i].stream_id == sid) {
+                    return stream_logs[i];
+                }
+            }
+            if (stream_logs.size() >= 16u) {
+                stream_logs.erase(stream_logs.begin());
+            }
+            StreamLogState st{};
+            st.stream_id = sid;
+            stream_logs.push_back(st);
+            return stream_logs.back();
+        };
+        uint64_t attach_wait_sig = 0ULL;
+        bool attach_wait_done = false;
+        uint64_t attach_wait_us = 500000ULL;
+#if defined(DIJUN_HOST_UNITTEST)
+        if (const char *aw = getenv("DIJUN_CAM_ATTACH_WAIT_MS")) {
+            char *ep = nullptr;
+            unsigned long v = strtoul(aw, &ep, 10);
+            if (ep != aw && *ep == '\0' && v <= 5000UL) {
+                attach_wait_us = static_cast<uint64_t>(v) * 1000ULL;
+            }
+        }
+#endif
         std::vector<uint8_t> scaled_buf;
         std::vector<uint8_t> nv12_downshift_buf;
 
@@ -4667,6 +5213,11 @@ private:
             pthread_mutex_unlock(&state_lock_);
 
             if (snap_subs.empty() || __atomic_load_n(&still_capture_active_, __ATOMIC_ACQUIRE) > 0) {
+                if (snap_subs.empty()) {
+                    attach_wait_sig = 0ULL;
+                    attach_wait_done = false;
+                    stream_logs.clear();
+                }
                 WaitProducerPacingUs(4000ULL);
                 continue;
             }
@@ -4740,12 +5291,55 @@ private:
             bool all_backpressure = true;
             bool had_attached_stream = false;
 
+            /* R4P8-C1: ServerCore already drops genuinely cross-generation stale frames (-ECANCELED)
+             * and serves smooth digital relay frames during physical lens transitions (qrc == 0).
+             * Never discard valid completed frames on the client side, preventing Bufferqueue starvation. */
+
             if (qrc == 0) {
+                consec_canceled = 0u;
                 any_ok = true;
                 UpdateAmbientMeteringFromFrame(meta);
-                const int64_t frame_pts_ns = AllocMonotonicPtsNs(static_cast<int64_t>(meta.sensor_timestamp_ns));
+                /* Wait for initial BufferProducer attach AFTER QueueFrameZeroCopy so ISP/sensor
+                 * cold-start warm-up (~200-270 ms) overlaps with AttachBufferQueue instead of
+                 * delaying the first preview frame. */
+                {
+                    uint64_t sig = 1469598103934665603ULL ^ static_cast<uint64_t>(snap_subs.size());
+                    for (size_t si = 0; si < snap_subs.size(); ++si) {
+                        sig = (sig ^ static_cast<uint32_t>(snap_subs[si].captureId)) * 1099511628211ULL;
+                        for (size_t j = 0; j < snap_subs[si].streams.size(); ++j) {
+                            const int32_t sid = snap_subs[si].streams[j] ? snap_subs[si].streams[j]->streamId : -1;
+                            sig = (sig ^ static_cast<uint32_t>(sid)) * 1099511628211ULL;
+                        }
+                    }
+                    if (sig == 0ULL) {
+                        sig = 1ULL;
+                    }
+                    if (sig != attach_wait_sig) {
+                        attach_wait_sig = sig;
+                        attach_wait_done = false;
+                    }
+                    if (!attach_wait_done && !HasAnyAttachedSubStream(snap_subs)) {
+                        const bool woke = (attach_wait_us > 0ULL) && WaitForAnyAttachedStreamUs(attach_wait_us);
+                        attach_wait_done = true;
+                        if (woke) {
+                            if (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE)) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if (attach_wait_us > 0ULL) {
+                            CAM_LOGW("ProducerLoop initial attach wait timed out wait_ms=%u cap=%d subs=%zu",
+                                     static_cast<unsigned>(attach_wait_us / 1000ULL),
+                                     snap_subs[0].captureId, snap_subs.size());
+                        }
+                    }
+                }
+                const int64_t pts_min_delta = (cfg_fps_max >= 100) ? 500000LL : 1000000LL;
+                const int64_t frame_pts_ns =
+                    AllocMonotonicPtsNs(static_cast<int64_t>(meta.sensor_timestamp_ns), pts_min_delta);
                 const uint8_t *src_px = static_cast<const uint8_t *>(stage_map);
-                if (loop_idx == 0u || (loop_idx & 1u) == 0u) {
+                const uint32_t thumb_mask = (cfg_fps_max >= 100) ? 15u : 1u;
+                if (loop_idx == 0u || (loop_idx & thumb_mask) == 0u) {
                     if (master_is_p010) {
                         UpdatePreviewThumbCacheFromP010(src_px, max_w, max_h, stage_stride);
                     } else {
@@ -4767,6 +5361,17 @@ private:
                         const uint32_t height = (st->height > 0) ? static_cast<uint32_t>(st->height) : max_h;
                         int32_t flush_rc = -ENODEV;
                         const int32_t req_fmt = NormalizeStreamingSurfaceFormat(st.get());
+                        const bool st_attached = (st->producerClient && st->producerClient->IsAttached());
+                        StreamLogState &slog = get_stream_log(st->streamId);
+                        if (!st_attached) {
+                            ++slog.unattached_skip_cnt;
+                            if (slog.unattached_skip_cnt == 1u || (slog.unattached_skip_cnt % 120u) == 0u) {
+                                CAM_LOGW("StreamFrame defer-unattached cap=%d id=%d seq=%u %ux%u eff_fmt=%d skip=%u backend=%u",
+                                         sub.captureId, st->streamId, seq, width, height, req_fmt,
+                                         slog.unattached_skip_cnt, meta.hal_backend);
+                            }
+                            continue;
+                        }
                         const bool is_st_p010 =
                             (req_fmt == OHOS::Camera::DIJUN_PIXEL_FMT_YCBCR_P010 ||
                              req_fmt == OHOS::Camera::DIJUN_PIXEL_FMT_YCRCB_P010);
@@ -4805,51 +5410,76 @@ private:
                         }
 
                         int32_t surf_fmt = req_fmt;
-                        if (st->producerClient && st->producerClient->IsAttached()) {
-                            had_attached_stream = true;
-                            const int32_t eff_ds =
-                                (downshift_p010_to_nv12 && IsHdrVividDataspace(st->dataspace))
-                                    ? 0
-                                    : st->dataspace;
-                            OHOS::Camera::DijunSurfaceRequestCfg cfg{};
-                            cfg.width = static_cast<int32_t>(width);
-                            cfg.height = static_cast<int32_t>(height);
-                            cfg.stride_alignment = 256;
-                            cfg.format = req_fmt;
-                            cfg.usage = kOhosSurfaceUsageDefault;
-                            cfg.timeout_ms = 0;
-                            cfg.color_gamut = ColorGamutFromDataspace(eff_ds, nullptr, is_st_p010);
-                            if (!conv_ok) {
-                                flush_rc = -EINVAL;
-                            } else if (master_is_p010 && is_st_p010) {
-                                flush_rc = st->producerClient->SubmitP010Frame(
-                                    cfg,
-                                    deliver_px,
-                                    width,
-                                    height,
-                                    deliver_stride,
-                                    frame_pts_ns,
-                                    &surf_fmt,
-                                    false,
-                                    nullptr);
-                            } else {
-                                flush_rc = st->producerClient->SubmitNv12Frame(
-                                    cfg,
-                                    deliver_px,
-                                    width,
-                                    height,
-                                    deliver_stride,
-                                    frame_pts_ns,
-                                    &surf_fmt);
-                            }
-                            if (flush_rc != 40601000 && flush_rc != -EAGAIN) {
-                                all_backpressure = false;
-                            }
-                            if (flush_rc == 0) {
-                                sub_delivered_any = true;
-                            }
+                        had_attached_stream = true;
+                        const int32_t eff_ds =
+                            (downshift_p010_to_nv12 && IsHdrVividDataspace(st->dataspace))
+                                ? 0
+                                : st->dataspace;
+                        OHOS::Camera::DijunSurfaceRequestCfg cfg{};
+                        cfg.width = static_cast<int32_t>(width);
+                        cfg.height = static_cast<int32_t>(height);
+                        cfg.stride_alignment = 256;
+                        cfg.format = req_fmt;
+                        cfg.usage = kOhosSurfaceUsageDefault;
+                        cfg.timeout_ms = 0;
+                        cfg.color_gamut = ColorGamutFromDataspace(eff_ds, nullptr, is_st_p010);
+                        if (!conv_ok) {
+                            flush_rc = -EINVAL;
+                        } else if (master_is_p010 && is_st_p010) {
+                            flush_rc = st->producerClient->SubmitP010Frame(
+                                cfg,
+                                deliver_px,
+                                width,
+                                height,
+                                deliver_stride,
+                                frame_pts_ns,
+                                &surf_fmt,
+                                false,
+                                nullptr);
+                        } else {
+                            flush_rc = st->producerClient->SubmitNv12Frame(
+                                cfg,
+                                deliver_px,
+                                width,
+                                height,
+                                deliver_stride,
+                                frame_pts_ns,
+                                &surf_fmt);
                         }
-                        if (loop_idx == 0u || (loop_idx % 60u) == 0u || (flush_rc != 0 && loop_idx < 5u)) {
+                        if (flush_rc != 40601000 && flush_rc != -EAGAIN) {
+                            all_backpressure = false;
+                        }
+                        if (flush_rc == 0) {
+                            sub_delivered_any = true;
+                        }
+                        bool logged_first_now = false;
+                        if (!slog.first_attached_logged) {
+                            slog.first_attached_logged = true;
+                            logged_first_now = true;
+                            CAM_LOGW("StreamFrame first cap=%d id=%d seq=%u %ux%u eff_fmt=%d surf_fmt=%d p010=%d bq_rc=%d backend=%u",
+                                     sub.captureId, st->streamId, seq, width, height, req_fmt, surf_fmt,
+                                     master_is_p010 ? 1 : 0, flush_rc, meta.hal_backend);
+                        }
+                        if (flush_rc == 0) {
+                            if (slog.consec_flush_err > 0u) {
+                                CAM_LOGW("StreamFrame recovered cap=%d id=%d seq=%u after_errs=%u last_rc=%d",
+                                         sub.captureId, st->streamId, seq, slog.consec_flush_err, slog.last_flush_err);
+                                slog.consec_flush_err = 0u;
+                                slog.last_flush_err = 0;
+                            }
+                        } else {
+                            ++slog.consec_flush_err;
+                            if (!logged_first_now &&
+                                (slog.consec_flush_err <= 3u || flush_rc != slog.last_flush_err ||
+                                 (slog.consec_flush_err % 30u) == 0u)) {
+                                CAM_LOGW("StreamFrame flush-err cap=%d id=%d seq=%u %ux%u eff_fmt=%d surf_fmt=%d p010=%d bq_rc=%d streak=%u backend=%u",
+                                         sub.captureId, st->streamId, seq, width, height, req_fmt, surf_fmt,
+                                         master_is_p010 ? 1 : 0, flush_rc, slog.consec_flush_err, meta.hal_backend);
+                            }
+                            slog.last_flush_err = flush_rc;
+                        }
+                        if (logged_first_now || (loop_idx % 60u) == 0u ||
+                            (flush_rc != 0 && (slog.consec_flush_err <= 5u || (slog.consec_flush_err % 30u) == 0u))) {
                             CAM_LOGI("StreamFrame cap=%d id=%d seq=%u %ux%u raw_fmt=%d eff_fmt=%d surf_fmt=%d p010=%d p010_ds=%d pts=%lld bq_rc=%d backend=%u csum=0x%08x",
                                      sub.captureId, st->streamId, seq, width, height, st->format, req_fmt, surf_fmt,
                                      master_is_p010 ? 1 : 0, downshift_p010_to_nv12 ? 1 : 0,
@@ -4857,10 +5487,10 @@ private:
                         }
                     }
 
-                    if (sub.enableShutter && !sub.shutter_emitted) {
-                        shutter_caps.push_back(sub.captureId);
-                    }
                     if (sub_delivered_any) {
+                        if (sub.enableShutter && !sub.shutter_emitted) {
+                            shutter_caps.push_back(sub.captureId);
+                        }
                         pthread_mutex_lock(&state_lock_);
                         for (size_t k = 0; k < subs_.size(); ++k) {
                             if (subs_[k].captureId == sub.captureId) {
@@ -4897,14 +5527,75 @@ private:
                 EmitResultBlobSerialized(static_cast<uint64_t>(frame_pts_ns), meta);
             } else {
                 all_backpressure = false;
+                if (qrc == -ECANCELED) {
+                    /* R3.3-C (#394 Issue 4B): -ECANCELED (-125) is expected during graceful stop,
+                     * CancelCapture, ReleaseStreams, or rapid mode/240fps consumer surface switch.
+                     * Never spam CAM_LOGE or abort an active session; exit silently if stopping,
+                     * or clear stale soft-abort & seamlessly resync the stream on consecutive cancels! */
+                    if (__atomic_load_n(&producer_stop_, __ATOMIC_ACQUIRE) != 0 ||
+                        cam_client_->was_preempted() ||
+                        (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                        break;
+                    }
+                    ++consec_canceled;
+                    if (consec_canceled == 1u || (consec_canceled % 30u) == 0u) {
+                        CAM_LOGI("QueueFrameZeroCopy transient cancel qrc=-125 streak=%u (resyncing)", consec_canceled);
+                    }
+                    if (cam_client_->session_id() == 0ULL) {
+                        EnsureSessionActive(true);
+                    }
+                    const bool should_resync =
+                        (consec_canceled == 3u) ||
+                        (consec_canceled > 3u && (consec_canceled % 15u) == 0u);
+                    if (should_resync && cam_client_->session_id() != 0ULL &&
+                        __atomic_load_n(&producer_stop_, __ATOMIC_ACQUIRE) == 0 &&
+                        !cam_client_->was_preempted() &&
+                        !(device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                        cam_client_->SetAbortFrameWait(false, false);
+                        struct dijun_cam_settings rsnap{};
+                        if (SnapshotSharedSettings(&rsnap)) {
+                            (void)cam_client_->UpdateSettings(rsnap);
+                        }
+                        const uint32_t rec_wire_fmt =
+                            master_is_p010 ? DIJUN_CAM_WIRE_FMT_P010 : DIJUN_CAM_WIRE_FMT_NV12;
+                        if (cam_client_->ConfigureStreams(max_w, max_h, 4096u, 3072u, true, rec_wire_fmt) == 0) {
+                            CAM_LOGI("ProducerLoop resynced after -ECANCELED streak=%u %ux%u",
+                                     consec_canceled, max_w, max_h);
+                            consec_canceled = 0u;
+                        }
+                    }
+                    WaitProducerPacingUs(consec_canceled >= 3u ? 20000ULL : 4000ULL);
+                    continue;
+                }
+                consec_canceled = 0u;
                 if (loop_idx < 5u || (loop_idx % 60u) == 0u) {
                     CAM_LOGE("QueueFrameZeroCopy failed qrc=%d", qrc);
                 }
+                if (qrc == -ETIMEDOUT) {
+                    /* R3.2-D: Transient worker watchdog recycle must not tear down preview
+                     * producer loop; pace briefly and retry on freshly spawned worker! */
+                    WaitProducerPacingUs(20000ULL);
+                    continue;
+                }
                 if (qrc == -ECONNRESET || qrc == -EPIPE || qrc == -ENOTCONN || qrc == -EBADF || qrc == -EACCES) {
                     DijunInCamFlashController::Instance().ForceOff("cam_ipc_disconnect");
-                    if (!cam_client_->was_preempted() &&
-                        __atomic_load_n(&producer_stop_, __ATOMIC_ACQUIRE) == 0 &&
-                        !(device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                    bool recovered = false;
+                    /* Cover dijun_sidecar_init.c:2488 xring_cam_host respawn backoff (2s / 4s)
+                     * via interruptible 100ms pacing steps (aborts in <1ms on stop/close). */
+                    for (int rtry = 0; rtry < 50 && !recovered; ++rtry) {
+                        if (cam_client_->was_preempted() ||
+                            __atomic_load_n(&producer_stop_, __ATOMIC_ACQUIRE) != 0 ||
+                            (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                            break;
+                        }
+                        if (rtry > 0) {
+                            WaitProducerPacingUs(100000ULL);
+                            if (cam_client_->was_preempted() ||
+                                __atomic_load_n(&producer_stop_, __ATOMIC_ACQUIRE) != 0 ||
+                                (device_closed_ && __atomic_load_n(device_closed_, __ATOMIC_ACQUIRE))) {
+                                break;
+                            }
+                        }
                         EnsureSessionActive(true);
                         if (cam_client_->session_id() != 0ULL) {
                             struct dijun_cam_settings rsnap{};
@@ -4913,12 +5604,15 @@ private:
                             }
                             const uint32_t rec_wire_fmt = master_is_p010 ? DIJUN_CAM_WIRE_FMT_P010 : DIJUN_CAM_WIRE_FMT_NV12;
                             if (cam_client_->ConfigureStreams(max_w, max_h, 4096u, 3072u, true, rec_wire_fmt) == 0) {
-                                CAM_LOGI("ProducerLoop auto-recovered IPC session=0x%llx",
-                                         (unsigned long long)cam_client_->session_id());
-                                WaitProducerPacingUs(10000ULL);
-                                continue;
+                                CAM_LOGI("ProducerLoop auto-recovered IPC session=0x%llx attempt=%d",
+                                         (unsigned long long)cam_client_->session_id(), rtry + 1);
+                                recovered = true;
                             }
                         }
+                    }
+                    if (recovered) {
+                        WaitProducerPacingUs(10000ULL);
+                        continue;
                     }
                     break;
                 }
@@ -4948,7 +5642,7 @@ private:
         if (stage_map && stage_cap > 0u) munmap(stage_map, stage_cap);
         if (stage_mfd >= 0) close(stage_mfd);
         if (stage_efd >= 0) close(stage_efd);
-        CAM_LOGI("SingleProducerStopped loops=%u preempted=%d",
+        CAM_LOGW("SingleProducerStopped loops=%u preempted=%d",
                  loop_idx, cam_client_ && cam_client_->was_preempted() ? 1 : 0);
     }
 
@@ -4958,7 +5652,8 @@ private:
         bool emit_meta,
         int32_t capture_id = -1,
         int64_t shared_image_id = 0,
-        int64_t forced_pts_ns = 0)
+        int64_t forced_pts_ns = 0,
+        int32_t data_rotation_deg = 0)
     {
         const uint32_t w = (st && st->width > 0) ? static_cast<uint32_t>(st->width) : 1920u;
         const uint32_t h = (st && st->height > 0) ? static_cast<uint32_t>(st->height) : 1080u;
@@ -4970,30 +5665,40 @@ private:
         const uint32_t w_stride = dijun_cam_align256(want_p010 ? (w * 2u) : w);
         const uint32_t sz = (w_stride * h * 3u) / 2u;
 
-        int mfd = static_cast<int>(syscall(SYS_memfd_create, "dijun_hdi_frame", MFD_CLOEXEC));
-        int efd = eventfd(1u, EFD_CLOEXEC | EFD_NONBLOCK);
-        if (mfd < 0 || efd < 0 || ftruncate(mfd, static_cast<off_t>(sz)) != 0) {
-            if (mfd >= 0) close(mfd);
-            if (efd >= 0) close(efd);
+        struct LocalScopedFd {
+            int fd = -1;
+            explicit LocalScopedFd(int f = -1) : fd(f) {}
+            ~LocalScopedFd() { Reset(); }
+            void Reset(int nf = -1)
+            {
+                if (fd >= 0 && fd != nf) close(fd);
+                fd = nf;
+            }
+        };
+        LocalScopedFd mfd_guard(static_cast<int>(syscall(SYS_memfd_create, "dijun_hdi_frame", MFD_CLOEXEC)));
+        LocalScopedFd efd_guard(eventfd(1u, EFD_CLOEXEC | EFD_NONBLOCK));
+        if (mfd_guard.fd < 0 || efd_guard.fd < 0 || ftruncate(mfd_guard.fd, static_cast<off_t>(sz)) != 0) {
             return -errno;
         }
 
-        int out_dmabuf = -1, out_fence = -1;
+        int raw_out_dmabuf = -1, out_fence = -1;
         struct dijun_cam_frame_meta meta{};
-        int rc = cam_client_->QueueFrameZeroCopy(seq, w, h, sz, mfd, efd, &out_dmabuf, &out_fence, &meta, w_stride);
+        int rc = cam_client_->QueueFrameZeroCopy(
+            seq, w, h, sz, mfd_guard.fd, efd_guard.fd, &raw_out_dmabuf, &out_fence, &meta, w_stride);
+        LocalScopedFd out_dmabuf_guard(raw_out_dmabuf);
         daemon_wait_close_fence(out_fence);
-        close(mfd);
-        close(efd);
+        mfd_guard.Reset();
+        efd_guard.Reset();
 
         const int64_t deliver_ts_ns =
             (forced_pts_ns > 0)
                 ? forced_pts_ns
                 : AllocMonotonicPtsNs(static_cast<int64_t>(meta.sensor_timestamp_ns));
 
-        if (rc == 0 && out_dmabuf >= 0) {
+        if (rc == 0 && out_dmabuf_guard.fd >= 0) {
             UpdateAmbientMeteringFromFrame(meta);
             if (st && st->producerClient && st->producerClient->IsAttached()) {
-                void *src_px = mmap(nullptr, sz, PROT_READ, MAP_SHARED, out_dmabuf, 0);
+                void *src_px = mmap(nullptr, sz, PROT_READ, MAP_SHARED, out_dmabuf_guard.fd, 0);
                 if (src_px != MAP_FAILED) {
                     const bool single_downshift_p010 = (!want_p010 && meta.hdr_vivid_p010 != 0u && w_stride >= w * 2u);
                     std::vector<uint8_t> single_nv12;
@@ -5041,6 +5746,7 @@ private:
                                 : 3; /* PhotoFormat::YUV for non-BLOB NV12/NV21 */
                         pmeta.image_count = 1;
                         pmeta.color_space_dataspace = ds_hint;
+                        pmeta.data_rotation = data_rotation_deg;
                         pmeta_ptr = &pmeta;
                     }
                     int32_t surf_fmt = cfg.format;
@@ -5084,9 +5790,6 @@ private:
                 meta.exposure_state = 2u; /* CONVERGED */
                 EmitResultBlobSerialized(static_cast<uint64_t>(deliver_ts_ns), meta);
             }
-        }
-        if (out_dmabuf >= 0) {
-            close(out_dmabuf);
         }
         return rc;
     }
@@ -5144,7 +5847,9 @@ private:
 
     void UpsertStream(
         const StreamInfoLite &si,
-        const std::vector<ExtendedStreamInfoLite> *ext_infos = nullptr)
+        const std::vector<ExtendedStreamInfoLite> *ext_infos = nullptr,
+        const int32_t *req_fps_pair = nullptr,
+        uint64_t req_fps_gen = 0ULL)
     {
         const ExtendedStreamInfoLite *thumb_ext = nullptr;
         const ExtendedStreamInfoLite *raw_ext = nullptr;
@@ -5183,6 +5888,10 @@ private:
             st->rawHeight = 0;
             st->rawFormat = 0;
             st->rawDataspace = 0;
+            st->hasPendingReqFps = false;
+            st->pendingReqFpsMin = 0;
+            st->pendingReqFpsMax = 0;
+            st->pendingReqFpsGen = 0ULL;
             streams_.push_back(st);
             is_new = true;
         }
@@ -5200,6 +5909,17 @@ private:
         st->dataspace = si.dataspace_;
         st->intent = si.intent_;
         st->encodeType = si.encodeType_;
+        if (req_fps_pair) {
+            st->hasPendingReqFps = true;
+            st->pendingReqFpsMin = req_fps_pair[0];
+            st->pendingReqFpsMax = req_fps_pair[1];
+            st->pendingReqFpsGen = req_fps_gen;
+        } else {
+            st->hasPendingReqFps = false;
+            st->pendingReqFpsMin = 0;
+            st->pendingReqFpsMax = 0;
+            st->pendingReqFpsGen = 0ULL;
+        }
         if (si.bufferQueue_.GetRefPtr()) {
             st->bufferQueue = si.bufferQueue_;
         }
@@ -5266,10 +5986,16 @@ private:
         } else if (st->producerClient) {
             attached = st->producerClient->IsAttached();
         }
-        CAM_LOGI("CreateStream(%s) id=%d %dx%d fmt=%d ds=%d intent=%d enc=%d has_bq=%d attached=%d conn_rc=%d",
-                 is_new ? "new" : "upd", si.streamId_, si.width_, si.height_, si.format_, si.dataspace_,
-                 si.intent_, si.encodeType_, si.bufferQueue_.GetRefPtr() ? 1 : 0,
-                 attached ? 1 : 0, conn_rc);
+        struct dijun_cam_settings dsnap{};
+        const bool has_dsnap = SnapshotSharedSettings(&dsnap);
+        const int32_t sup_op = __atomic_load_n(&last_supported_op_mode_, __ATOMIC_ACQUIRE);
+        const int32_t log_fmin = req_fps_pair ? req_fps_pair[0] : (has_dsnap ? dsnap.fps_min : 0);
+        const int32_t log_fmax = req_fps_pair ? req_fps_pair[1] : (has_dsnap ? dsnap.fps_max : 0);
+        CAM_LOGI("CreateStream(%s) sensor=%u id=%d %dx%d fmt=%d ds=%d intent=%d enc=%d mode=%u sup_mode=%d fps=[%d,%d] has_bq=%d attached=%d conn_rc=%d",
+                 is_new ? "new" : "upd", sensor_id_, si.streamId_, si.width_, si.height_, si.format_, si.dataspace_,
+                 si.intent_, si.encodeType_, has_dsnap ? dsnap.operation_mode : 0u, sup_op,
+                 log_fmin, log_fmax,
+                 si.bufferQueue_.GetRefPtr() ? 1 : 0, attached ? 1 : 0, conn_rc);
 
         if (thumb_ext) {
             bool t_attached = false;
@@ -5341,6 +6067,11 @@ private:
     pthread_mutex_t *shared_settings_lock_;
     uint32_t *shared_committed_w_;
     uint32_t *shared_committed_h_;
+    uint64_t *shared_explicit_fps_gen_;
+    uint32_t *shared_last_exp_us_ = nullptr;
+    uint32_t *shared_last_iso_gain_ = nullptr;
+    const uint64_t *owned_session_id_ptr_ = nullptr;
+    bool stream_committed_to_server_ = false;
     uint32_t frame_seq_;
     pthread_mutex_t state_lock_;
     pthread_mutex_t own_result_lock_;
@@ -5363,6 +6094,7 @@ private:
     volatile int still_worker_stop_;
     int32_t inflight_still_cap_id_;
     bool inflight_still_cancelled_;
+    bool inflight_still_is_night_ = false;
     std::vector<int32_t> inflight_still_streams_;
     std::vector<uint8_t> thumb_cache_nv12_;
     uint32_t thumb_cache_w_;
@@ -5386,6 +6118,11 @@ public:
         uint32_t zoom_ratio_x100 = 100u;
         uint32_t committed_stream_w = 0u;
         uint32_t committed_stream_h = 0u;
+        uint64_t explicit_fps_gen = 0ULL;
+        uint64_t last_zoom_emit_ns = 0ULL;
+        uint32_t last_exp_us = 0u;
+        uint32_t last_iso_gain = 0u;
+        uint32_t active_phys_lens = 0u;
         uint8_t ambient_low_light = 0u;
         bool closed = false;
         pthread_mutex_t result_emit_lock{};
@@ -5446,6 +6183,15 @@ public:
     {
         __atomic_store_n(&superseded_, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&shared_->closed, true, __ATOMIC_RELEASE);
+        DijunStreamOperatorImpl *cur_op = nullptr;
+        sptr<HdiBase> cur_keep;
+        pthread_mutex_lock(&shared_->settings_lock);
+        cur_op = last_op_;
+        cur_keep = last_op_holder_;
+        pthread_mutex_unlock(&shared_->settings_lock);
+        if (cur_op) {
+            cur_op->NotifyProducerWake();
+        }
     }
 
     void SetInitialOperationMode(uint32_t op_mode)
@@ -5466,10 +6212,14 @@ public:
         shared_->settings.fps_min = 15;
         shared_->settings.fps_max = 30;
         shared_->settings.jpeg_quality = 90u;
+        shared_->settings.capture_intent = 1u;
+        shared_->settings.zoom_ratio_x100 = 100u;
         shared_->committed_stream_w = 0u;
         shared_->committed_stream_h = 0u;
+        shared_->active_phys_lens = sensor_id_;
         pthread_mutex_unlock(&shared_->settings_lock);
         __atomic_store_n(&shared_->zoom_ratio_x100, 100u, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared_->last_zoom_emit_ns, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&shared_->ambient_low_light, 0u, __ATOMIC_RELEASE);
         enabled_results_.clear();
     }
@@ -5494,11 +6244,25 @@ public:
 
     void StopActiveStreams()
     {
-        if (last_op_) {
-            last_op_->ClearStreams();
-            last_op_ = nullptr;
-        }
+        DijunStreamOperatorImpl *old_op = nullptr;
+        sptr<HdiBase> old_holder;
+        pthread_mutex_lock(&shared_->settings_lock);
+        old_op = last_op_;
+        old_holder = last_op_holder_;
+        last_op_ = nullptr;
         last_op_holder_ = nullptr;
+        pthread_mutex_unlock(&shared_->settings_lock);
+        if (old_op) {
+            old_op->ClearStreams();
+        } else if (__atomic_load_n(&superseded_, __ATOMIC_ACQUIRE) == 0 &&
+                   !__atomic_load_n(&shared_->closed, __ATOMIC_ACQUIRE) &&
+                   cam_client_ && cam_client_->is_connected()) {
+            const uint64_t sid = __atomic_load_n(&owned_session_id_, __ATOMIC_ACQUIRE);
+            const uint64_t cur_sid = cam_client_->session_id();
+            if (cur_sid != 0ULL && (sid == 0ULL || sid == cur_sid)) {
+                (void)cam_client_->StopStream(DIJUN_CAM_STOP_REASON_KEEP_WARM_HW);
+            }
+        }
     }
 
     /* [slot 2: +0x010] V1_0::GetStreamOperator */
@@ -5510,30 +6274,118 @@ public:
     /* [slot 3: +0x018] V1_0::UpdateSettings */
     virtual int32_t UpdateSettings(const std::vector<uint8_t> &settings)
     {
+        bool zoom_only_has_zoom = false;
+        bool zoom_only_has_prepare = false;
+        uint8_t zoom_only_prepare_val = 0u;
+        const bool is_zoom_only = OHOS::Camera::OhosMetadataCodec::IsZoomOnlyControlBlob(
+            settings, &zoom_only_has_zoom, &zoom_only_has_prepare, &zoom_only_prepare_val);
+
         pthread_mutex_lock(&shared_->settings_lock);
         const uint8_t prev_flash = shared_->settings.flash_mode;
         const uint8_t prev_light_ctrl = shared_->settings.light_status_ctrl;
+        const uint8_t prev_prepare_zoom = shared_->settings.zoom_prepare_state;
+        const uint8_t prev_filter_type = shared_->settings.filter_type;
+        const uint8_t prev_xmage_effect = shared_->settings.xmage_color_effect;
+        const uint8_t prev_cs_active = shared_->settings.color_style_active;
+        const uint8_t prev_cs_type = shared_->settings.color_style_type;
+        float prev_cs_params[7]{};
+        memcpy(prev_cs_params, shared_->settings.color_style_params, sizeof(prev_cs_params));
+        const uint32_t prev_zoom_x100 = __atomic_load_n(&shared_->zoom_ratio_x100, __ATOMIC_ACQUIRE);
         const uint32_t comm_w = shared_->committed_stream_w;
         const uint32_t comm_h = shared_->committed_stream_h;
+        if (is_zoom_only && !zoom_only_has_zoom && zoom_only_has_prepare &&
+            zoom_only_prepare_val == prev_prepare_zoom) {
+            /* Deduplicate repeated OHOS_CAMERA_ZOOMSMOOTH_PREPARE_ENABLE/DISABLE bursts atomically */
+            pthread_mutex_unlock(&shared_->settings_lock);
+            return 0;
+        }
         pthread_mutex_unlock(&shared_->settings_lock);
 
+        int32_t ufmin = 0, ufmax = 0;
+        const bool upd_has_fps =
+            (!is_zoom_only && !settings.empty() &&
+             OHOS::Camera::OhosMetadataCodec::ExtractControlFpsRange(settings, ufmin, ufmax));
         const bool prev_lit = DijunInCamFlashController::Instance().IsLit();
         ApplyControlSettingsBlob(
             settings, sensor_id_, &shared_->settings, &shared_->zoom_ratio_x100,
             &shared_->settings_lock, -1, comm_w, comm_h);
         EnsureSessionActive();
 
+        const uint32_t new_zoom_x100 = __atomic_load_n(&shared_->zoom_ratio_x100, __ATOMIC_ACQUIRE);
         struct dijun_cam_settings ssnap{};
+        bool phys_lens_changed = false;
         pthread_mutex_lock(&shared_->settings_lock);
+        if (upd_has_fps) {
+            ++shared_->explicit_fps_gen;
+        }
         ssnap = shared_->settings;
+        ssnap.zoom_only_fastpath = is_zoom_only ? 1u : 0u;
         shared_->settings.af_trigger = 0u;
+        /* R4P8-C1 R2: Hysteresis physical lens routing strictly matching ServerCore
+         * RouteZoomAndConfigureLocked (UW <95 / >=98, Tele >=480 / <460). During active
+         * smooth-zoom drag (zoom_prepare_state != 0), do NOT overwrite active_phys_lens early
+         * and do NOT abort in-flight Night still until drag settles or commits. */
+        uint32_t old_phys_lens = shared_->active_phys_lens;
+        uint32_t new_phys_lens = sensor_id_;
+        if (sensor_id_ == 0u) {
+            const uint32_t uw_exit_thresh = (old_phys_lens == 2u) ? 98u : 95u;
+            const uint32_t tele_enter_thresh = (old_phys_lens == 3u) ? 460u : 480u;
+            if (new_zoom_x100 < uw_exit_thresh) {
+                new_phys_lens = 2u;
+            } else if (new_zoom_x100 >= tele_enter_thresh) {
+                new_phys_lens = 3u;
+            } else {
+                new_phys_lens = 0u;
+            }
+        }
+        const bool is_zoom_drag_defer = (ssnap.zoom_prepare_state != 0u);
+        if (!is_zoom_drag_defer && new_phys_lens != old_phys_lens) {
+            shared_->active_phys_lens = new_phys_lens;
+            phys_lens_changed = true;
+        }
+        DijunStreamOperatorImpl *op_snap = last_op_;
+        sptr<HdiBase> op_keep = last_op_holder_;
         pthread_mutex_unlock(&shared_->settings_lock);
 
+        /* Cancel in-flight night multi-frame still BEFORE dispatching UpdateSettings to Sidecar
+         * so Binder thread never blocks on Night io_lock_. */
+        if (phys_lens_changed) {
+            if (op_snap) {
+                (void)op_snap->CancelInFlightNightStillForLensSwitch();
+            }
+        }
+
         int32_t rc = cam_client_ ? cam_client_->UpdateSettings(ssnap) : 0;
+        if (rc == -ETIMEDOUT || rc == -ECONNRESET || rc == -EPIPE || rc == -ENOTCONN) {
+            /* R3.2-D: shared_->settings is already atomically latched and re-synced on worker
+             * recovery / next ConfigureStreams. Never propagate raw -ETIMEDOUT (-110) back to
+             * OHOS camera_service (which drops hdiCameraDevice_ and triggers 7400201 fatal error). */
+            CAM_LOGE("UpdateSettings transient worker recovery rc=%d (sensor=%u op=%u fps=[%d,%d]) -> returning 0",
+                     rc, sensor_id_, ssnap.operation_mode, ssnap.fps_min, ssnap.fps_max);
+            rc = 0;
+        }
+        const uint32_t z100 = new_zoom_x100;
+        const uint64_t now_ns = daemon_monotonic_ns();
+        const bool zoom_changed = (z100 != prev_zoom_x100);
+        const bool zoom_settled = (ssnap.zoom_prepare_state == 0u && prev_prepare_zoom != 0u);
         const bool now_lit = DijunInCamFlashController::Instance().IsLit();
+        const bool color_meta_changed =
+            (ssnap.filter_type != prev_filter_type) ||
+            (ssnap.xmage_color_effect != prev_xmage_effect) ||
+            (ssnap.color_style_active != prev_cs_active) ||
+            (ssnap.color_style_type != prev_cs_type) ||
+            (memcmp(ssnap.color_style_params, prev_cs_params, sizeof(prev_cs_params)) != 0);
+        bool emit_zoom_now = false;
+        if (zoom_changed || zoom_settled) {
+            const uint32_t zdiff = (z100 >= prev_zoom_x100) ? (z100 - prev_zoom_x100) : (prev_zoom_x100 - z100);
+            const uint64_t prev_emit = __atomic_load_n(&shared_->last_zoom_emit_ns, __ATOMIC_ACQUIRE);
+            if (zoom_settled || zdiff >= 10u || now_ns < prev_emit || (now_ns - prev_emit) >= 16000000ULL) {
+                emit_zoom_now = true;
+            }
+        }
         if (dev_cb_.GetRefPtr() &&
             (ssnap.flash_mode != prev_flash || now_lit != prev_lit ||
-             ssnap.light_status_ctrl != prev_light_ctrl)) {
+             ssnap.light_status_ctrl != prev_light_ctrl || color_meta_changed || emit_zoom_now)) {
             pthread_mutex_lock(&shared_->result_emit_lock);
             struct dijun_cam_frame_meta smeta{};
             smeta.ae_mode = ssnap.ae_mode;
@@ -5549,11 +6401,30 @@ public:
             smeta.crop_y = ssnap.crop_y;
             smeta.crop_w = ssnap.crop_w;
             smeta.crop_h = ssnap.crop_h;
-            DijunVi530xEvdevReader::Instance().EnrichRearFrameMeta(sensor_id_, smeta);
-            const uint32_t z100 = __atomic_load_n(&shared_->zoom_ratio_x100, __ATOMIC_ACQUIRE);
+            smeta.current_fps = (ssnap.fps_max >= 15 && ssnap.fps_max <= 240)
+                                    ? static_cast<uint32_t>(ssnap.fps_max)
+                                    : 30u;
+            smeta.exposure_us = __atomic_load_n(&shared_->last_exp_us, __ATOMIC_ACQUIRE);
+            smeta.analog_gain_iso = __atomic_load_n(&shared_->last_iso_gain, __ATOMIC_ACQUIRE);
+            smeta.applied_filter_type = ssnap.filter_type;
+            smeta.applied_xmage_effect = ssnap.xmage_color_effect;
+            smeta.applied_color_style_valid = ssnap.color_style_active;
+            if (ssnap.color_style_active != 0u) {
+                memcpy(smeta.applied_color_style, ssnap.color_style_params, sizeof(smeta.applied_color_style));
+            }
+            if (!is_zoom_only) {
+                DijunVi530xEvdevReader::Instance().EnrichRearFrameMeta(sensor_id_, smeta);
+            } else {
+                DijunVi530xEvdevReader::Instance().EnrichRearFrameMetaCachedOnly(sensor_id_, smeta);
+            }
+            float z_min = 1.0f, z_max = 10.0f;
+            OhosMetadataCodec::ResolveSensorZoomRange(sensor_id_, z_min, z_max);
             std::vector<uint8_t> res_blob;
-            OhosMetadataCodec::BuildCaptureResult(smeta, res_blob, z100, ssnap.video_stab_mode);
-            EmitDeviceResult(dev_cb_, daemon_monotonic_ns(), res_blob);
+            OhosMetadataCodec::BuildCaptureResult(smeta, res_blob, z100, ssnap.video_stab_mode, z_min, z_max);
+            EmitDeviceResult(dev_cb_, now_ns, res_blob);
+            if (emit_zoom_now) {
+                __atomic_store_n(&shared_->last_zoom_emit_ns, now_ns, __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&shared_->result_emit_lock);
         }
         return rc;
@@ -5620,7 +6491,7 @@ public:
     virtual int32_t Close()
     {
         const bool is_superseded = (__atomic_load_n(&superseded_, __ATOMIC_ACQUIRE) != 0);
-        CAM_LOGI("Close camera sensor=%u superseded=%d", sensor_id_, is_superseded ? 1 : 0);
+        CAM_LOGW("Close camera sensor=%u superseded=%d", sensor_id_, is_superseded ? 1 : 0);
         bool was_closed = __atomic_exchange_n(&shared_->closed, true, __ATOMIC_ACQ_REL);
         StopActiveStreams();
         if (is_superseded) {
@@ -5712,10 +6583,20 @@ public:
         meta.focus_distance_diopters = ((ssnap.pro_manual_flags & DIJUN_PRO_FLAG_MANUAL_FOCUS) != 0u)
                                            ? ssnap.manual_focus_distance
                                            : 1.0f;
-        DijunVi530xEvdevReader::Instance().EnrichRearFrameMeta(sensor_id_, meta);
-        /* P0-2: Include 0x10050005 (OHOS_STATUS_CAMERA_CURRENT_ZOOM_RATIO, UINT32, 100=1.0x) */
+        if (ssnap.zoom_prepare_state != 0u) {
+            DijunVi530xEvdevReader::Instance().EnrichRearFrameMetaCachedOnly(sensor_id_, meta);
+        } else {
+            DijunVi530xEvdevReader::Instance().EnrichRearFrameMeta(sensor_id_, meta);
+        }
+        meta.current_fps = (ssnap.fps_max >= 15 && ssnap.fps_max <= 240)
+                               ? static_cast<uint32_t>(ssnap.fps_max)
+                               : 30u;
+        /* P0-2 + R3.5.5 F3: Include 0x10050005 (currentZoom), 0x10000021 (currentFps),
+         * 0x10010003 (exMode), and full sensor zoom range [z_min, z_max]. */
         const uint32_t cur_zoom_x100 = __atomic_load_n(&shared_->zoom_ratio_x100, __ATOMIC_ACQUIRE);
-        OhosMetadataCodec::BuildDeviceStatus(meta, cur_zoom_x100, metaOut, ssnap.video_stab_mode);
+        float z_min = 1.0f, z_max = 10.0f;
+        OhosMetadataCodec::ResolveSensorZoomRange(sensor_id_, z_min, z_max);
+        OhosMetadataCodec::BuildDeviceStatus(meta, cur_zoom_x100, metaOut, ssnap.video_stab_mode, z_min, z_max);
         return 0;
     }
 
@@ -5729,8 +6610,23 @@ public:
         CAM_LOGI("Reset camera sensor=%u (preserving session=0x%llx)",
                  sensor_id_,
                  cam_client_ ? (unsigned long long)cam_client_->session_id() : 0ULL);
-        if (last_op_) {
-            last_op_->ClearStreams();
+        {
+            DijunStreamOperatorImpl *cur_op = nullptr;
+            sptr<HdiBase> cur_keep;
+            pthread_mutex_lock(&shared_->settings_lock);
+            cur_op = last_op_;
+            cur_keep = last_op_holder_;
+            pthread_mutex_unlock(&shared_->settings_lock);
+            if (cur_op) {
+                cur_op->ClearStreams();
+            } else if (!__atomic_load_n(&shared_->closed, __ATOMIC_ACQUIRE) &&
+                       cam_client_ && cam_client_->is_connected()) {
+                const uint64_t sid = __atomic_load_n(&owned_session_id_, __ATOMIC_ACQUIRE);
+                const uint64_t cur_sid = cam_client_->session_id();
+                if (cur_sid != 0ULL && (sid == 0ULL || sid == cur_sid)) {
+                    (void)cam_client_->StopStream(DIJUN_CAM_STOP_REASON_KEEP_WARM_HW);
+                }
+            }
         }
         DijunInCamFlashController::Instance().ForceOff("device_reset");
         ResetDefaultSettings();
@@ -5790,6 +6686,22 @@ public:
         }
         return rc;
     }
+#if defined(DIJUN_HOST_UNITTEST)
+    uint32_t TestActivePhysLens() const noexcept
+    {
+        pthread_mutex_lock(&shared_->settings_lock);
+        const uint32_t v = shared_->active_phys_lens;
+        pthread_mutex_unlock(&shared_->settings_lock);
+        return v;
+    }
+    uint32_t TestSettingsZoomX100() const noexcept
+    {
+        pthread_mutex_lock(&shared_->settings_lock);
+        const uint32_t v = shared_->settings.zoom_ratio_x100;
+        pthread_mutex_unlock(&shared_->settings_lock);
+        return v;
+    }
+#endif
 
 private:
     int32_t GetStreamOperatorImpl(const sptr<HdiBase> &cb, sptr<HdiBase> &streamOperator, uint32_t minor_ver)
@@ -5798,10 +6710,15 @@ private:
         auto *op = new DijunStreamOperatorImpl(
             cam_client_, sensor_id_, dev_cb_, cb, &shared_->settings, &shared_->zoom_ratio_x100,
             &shared_->closed, minor_ver, &shared_->result_emit_lock, &shared_->ambient_low_light,
-            &shared_->settings_lock, shared_, &shared_->committed_stream_w, &shared_->committed_stream_h);
+            &shared_->settings_lock, shared_, &shared_->committed_stream_w, &shared_->committed_stream_h,
+            &shared_->explicit_fps_gen);
+        op->SetSharedTelemetryPtrs(&shared_->last_exp_us, &shared_->last_iso_gain, &owned_session_id_);
+        sptr<HdiBase> new_holder(op);
+        pthread_mutex_lock(&shared_->settings_lock);
         last_op_ = op;
-        last_op_holder_ = sptr<HdiBase>(op);
-        streamOperator = last_op_holder_;
+        last_op_holder_ = new_holder;
+        pthread_mutex_unlock(&shared_->settings_lock);
+        streamOperator = new_holder;
         CAM_LOGI("GetStreamOperator_V1_%u sensor=%u has_op=%d has_cb=%d",
                  minor_ver, sensor_id_, op ? 1 : 0, cb.GetRefPtr() ? 1 : 0);
         return 0;
@@ -6496,7 +7413,7 @@ private:
         active_dev_ = dev;
         active_dev_holder_ = sptr<HdiBase>(dev);
         device = active_dev_holder_;
-        CAM_LOGI("OpenCamera(%s) acquired session=0x%llx sensors=0x%x backend=%u",
+        CAM_LOGW("OpenCamera(%s) acquired session=0x%llx sensors=0x%x backend=%u",
                  cameraId.c_str(), (unsigned long long)resp.session_id, resp.sensor_mask, resp.reserved);
         return 0;
     }
@@ -6765,7 +7682,8 @@ int main(int argc, char **argv, char **)
         }
     }
 
-    CAM_LOGI("dijun_camera_daemon (M5) starting (argc=%d, board=%s)", argc, (argc > 1) ? argv[1] : "dijun");
+    CAM_LOGW("dijun_camera_daemon (M5) starting (argc=%d, board=%s, exp_tag=%s)",
+             argc, (argc > 1) ? argv[1] : "dijun", dijun_cam_build_tag());
 
     DijunCamClientSession cam_client;
     cam_client.SetPreemptCallback(OnRouteAPreempted, nullptr);
@@ -6784,7 +7702,7 @@ int main(int argc, char **argv, char **)
     int r1 = RegisterServiceWithHdfDevmgr("camera_service", DIJUN_DEVICE_CLASS_CAMERA, cam_host_stub);
     int r2 = RegisterServiceWithHdfDevmgr(
         "camera_image_process_service", DIJUN_DEVICE_CLASS_DEFAULT, img_proc_stub);
-    CAM_LOGI("Registered camera_service(rc=%d) and camera_image_process_service(rc=%d)", r1, r2);
+    CAM_LOGW("Registered camera_service(rc=%d) and camera_image_process_service(rc=%d)", r1, r2);
 
     OHOS::IPCSkeleton::SetMaxWorkThreadNum(8);
     OHOS::IPCSkeleton::JoinWorkThread();

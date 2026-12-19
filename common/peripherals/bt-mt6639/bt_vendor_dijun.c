@@ -36,6 +36,7 @@
 #include "dijun_bt_proto.h"
 
 #define BT_VENDOR_BUILD_TAG "mod06-wsb-bt-vendor-20261205"
+#define BT_VENDOR_SEC2_TAG  "r3p1-sec2-eof-guard-20261207"
 
 static pthread_mutex_t g_bt_lock = PTHREAD_MUTEX_INITIALIZER;
 static DijunBtVendorCallbacksT g_cbs;
@@ -320,6 +321,106 @@ static int connect_bt_bridge_with_retry(int check_gen, uint64_t expected_gen)
     return last_err;
 }
 
+static int perform_bridge_handshake(int fd, uint64_t deadline_ms,
+                                    uint64_t expected_gen, int *bridge_err_out)
+{
+    static const uint8_t req[DIJUN_BT_HS_LEN] = {
+        DIJUN_BT_HS_REQ_0, DIJUN_BT_HS_REQ_1, DIJUN_BT_HS_REQ_2, DIJUN_BT_HS_REQ_3
+    };
+    if (bridge_err_out) {
+        *bridge_err_out = 0;
+    }
+
+    size_t sent = 0U;
+    while (sent < sizeof(req)) {
+        if (open_cancelled(1, expected_gen)) {
+            return -ECANCELED;
+        }
+        ssize_t n = send(fd, req + sent, sizeof(req) - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                uint64_t now_ms = vendor_mono_ms();
+                if (now_ms >= deadline_ms) {
+                    return -ETIMEDOUT;
+                }
+                uint64_t rem = deadline_ms - now_ms;
+                struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+                int prc = poll(&pfd, 1, rem > 50ULL ? 50 : (int)rem);
+                if (prc < 0 && errno != EINTR) {
+                    return -errno;
+                }
+                if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    return -EPIPE;
+                }
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return -EPIPE;
+        }
+        sent += (size_t)n;
+    }
+
+    uint8_t rsp[DIJUN_BT_HS_LEN];
+    size_t got = 0U;
+    while (got < sizeof(rsp)) {
+        if (open_cancelled(1, expected_gen)) {
+            return -ECANCELED;
+        }
+        uint64_t now_ms = vendor_mono_ms();
+        if (now_ms >= deadline_ms) {
+            return -ETIMEDOUT;
+        }
+        uint64_t rem = deadline_ms - now_ms;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int prc = poll(&pfd, 1, rem > 50ULL ? 50 : (int)rem);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (prc == 0) {
+            continue;
+        }
+        if (pfd.revents & POLLNVAL) {
+            return -EBADF;
+        }
+        ssize_t n = recv(fd, rsp + got, sizeof(rsp) - got, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (pfd.revents & (POLLHUP | POLLERR)) {
+                    return -ECONNRESET;
+                }
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return -ECONNRESET;
+        }
+        got += (size_t)n;
+    }
+
+    if (rsp[0] == DIJUN_BT_HS_OK_0 && rsp[1] == DIJUN_BT_HS_OK_1 &&
+        rsp[2] == DIJUN_BT_HS_OK_2 && rsp[3] == DIJUN_BT_HS_OK_3) {
+        return 0;
+    }
+    if (rsp[0] == DIJUN_BT_HS_ERR_0 && rsp[1] == DIJUN_BT_HS_ERR_1 &&
+        rsp[2] == DIJUN_BT_HS_ERR_2) {
+        int berr = (rsp[3] != 0U) ? (int)rsp[3] : EIO;
+        if (bridge_err_out) {
+            *bridge_err_out = berr;
+        }
+        return -berr;
+    }
+    return -EPROTO;
+}
+
 static void close_locked_channel(void)
 {
     if (g_channel_fd >= 0) {
@@ -347,8 +448,9 @@ static int bt_vendor_init(const DijunBtVendorCallbacksT *p_cb, unsigned char *lo
         memset(g_bdaddr, 0, sizeof(g_bdaddr));
     }
     pthread_mutex_unlock(&g_bt_lock);
-    bt_log_line("vdi-build=%s init ok uid=%u lpm_ms=%u\n",
-                BT_VENDOR_BUILD_TAG, (unsigned)getuid(), DIJUN_BT_LPM_IDLE_TIMEOUT_MS);
+    bt_log_line("vdi-build=%s sec2=%s init ok uid=%u lpm_ms=%u\n",
+                BT_VENDOR_BUILD_TAG, BT_VENDOR_SEC2_TAG,
+                (unsigned)getuid(), DIJUN_BT_LPM_IDLE_TIMEOUT_MS);
     return 0;
 }
 
@@ -384,13 +486,38 @@ static int bt_vendor_op(DijunBtOpcodeT opcode, void *param)
             ((int *)param)[0] = -1;
             pthread_mutex_lock(&g_bt_lock);
             int initialized = g_has_cbs;
-            uint64_t open_gen = g_lifecycle_gen;
-            pthread_mutex_unlock(&g_bt_lock);
             if (!initialized) {
+                pthread_mutex_unlock(&g_bt_lock);
                 return -1;
             }
+            /* Release any active channel before handshaking so single-session bridge is never starved;
+             * do NOT bump g_lifecycle_gen here so concurrent OPEN calls do not self-livelock
+             * (only init / POWER_OFF / HCI_CHANNEL_CLOSE / cleanup cancel in-flight OPENs). */
+            close_locked_channel();
+            uint64_t open_gen = g_lifecycle_gen;
+            pthread_mutex_unlock(&g_bt_lock);
+
+            unsigned int budget_ms = get_retry_budget_ms();
+            /* Allow 500ms headroom above default 2500ms backend open_retry_ms, still <= 4000ms (< 4500ms startup_timer) */
+            unsigned int hs_cap_ms = (budget_ms == DIJUN_BT_OPEN_RETRY_DEFAULT_MS) ? 3000U : budget_ms;
+            if (hs_cap_ms > DIJUN_BT_OPEN_RETRY_MAX_MS) {
+                hs_cap_ms = DIJUN_BT_OPEN_RETRY_MAX_MS;
+            }
+            uint64_t hs_deadline_ms = vendor_mono_ms() + (uint64_t)hs_cap_ms;
+
             int fd = connect_bt_bridge_with_retry(1, open_gen);
             if (fd < 0) {
+                return -1;
+            }
+            int bridge_err = 0;
+            int hrc = perform_bridge_handshake(fd, hs_deadline_ms, open_gen, &bridge_err);
+            if (hrc != 0) {
+                (void)shutdown(fd, SHUT_RDWR);
+                close(fd);
+                if (hrc != -ECANCELED) {
+                    bt_log_line("vdi-build=%s HCI_CHANNEL_OPEN handshake_fail rc=%d backend_err=%d\n",
+                                BT_VENDOR_BUILD_TAG, hrc, bridge_err);
+                }
                 return -1;
             }
             drain_stale_rx(fd);

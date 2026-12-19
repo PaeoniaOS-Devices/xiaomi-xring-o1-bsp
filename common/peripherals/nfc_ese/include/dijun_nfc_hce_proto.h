@@ -152,6 +152,8 @@ enum dijun_nfc_msg_type {
     DIJUN_NFC_MSG_SELECT_ACCESS_CARD = 18,
     DIJUN_NFC_MSG_LOAD_DUAL_ROUTE    = 19,
     DIJUN_NFC_MSG_GET_ACCESS_VAULT   = 20,
+    /* Stage 5A Managed RFST_DISCOVERY route commit (deactivate -> set routing -> restore discover) */
+    DIJUN_NFC_MSG_COMMIT_MANAGED_ROUTE = 21,
 
     DIJUN_NFC_MSG_REPLY              = 0x80,
     DIJUN_NFC_MSG_ASYNC_EVENT        = 0x81,

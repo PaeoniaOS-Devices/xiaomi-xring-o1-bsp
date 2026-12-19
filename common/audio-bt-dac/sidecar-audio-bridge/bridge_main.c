@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--mock-audio") == 0) {
             cfg.mock_audio = true;
         } else if (strcmp(argv[i], "--version") == 0) {
-            printf("dijun_sidecar_bridge-20261118-u6 (audio_only=%d)\n", (int)cfg.audio_only);
+            printf("dijun_sidecar_bridge-%s (audio_only=%d)\n", XR_AUDIO_BRIDGE_BUILD_TAG, (int)cfg.audio_only);
             return 0;
         }
     }
@@ -59,6 +59,10 @@ int main(int argc, char **argv) {
         (void)dijun_bridge_poll_once(&srv, 500);
     }
 
-    dijun_bridge_shutdown(&srv);
+    bool worker_stuck = dijun_bridge_shutdown(&srv);
+    if (worker_stuck) {
+        fflush(NULL);
+        _exit(0);
+    }
     return 0;
 }

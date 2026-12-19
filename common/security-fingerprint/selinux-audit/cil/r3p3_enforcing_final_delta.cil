@@ -1,0 +1,98 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R3.3 Day-0 Enforcing=1 Boot 1/2 Real-Silicon Final Minimal Closure Delta
+;; Baseline: MAINLINE-FINAL-R3P2-OS4050-ENFORCING-FASTDEV-20261208 (#380 / #391 forensics)
+;; Strict redlines:
+;;   - ZERO dijun_sidecar_domain, ZERO dev_attr, ZERO hap_domain, ZERO *_hap,
+;;     ZERO dev_rpmb_file, ZERO typeattributeset, ZERO cgroup/cgroup2 create/setattr.
+;;   - Stock neverallow exclusions (intentionally NOT added; resolved in code or documented):
+;;       * chipset_init_40 -> dev_file_40:file {getattr} (domain.te:220 NA=+2):
+;;         solved via dijun_sidecar_init self:process {setfscreate} + atomic fscreate
+;;         u:object_r:dijun_sidecar_data_file:s0 on /dev/.dijun_*.ready (chipset_init
+;;         already ALLOW on dijun_sidecar_data_file:file {getattr}).
+;;       * dijun_wlan_init -> self:capability {chown net_admin} (system.cil:346,652,1654,1813):
+;;         solved in dijun_wmt_init.c by skipping redundant chown/regdom under dijun_wlan_init.
+;;       * chipset_init_40 -> dijun_{anco_rootfs,debian_ws}_file:dir {setattr} (domain.te:286 NA=+2).
+;;       * dijun_init_sh -> appdat_40 (system.cil:103-104 NA=+4).
+;;       * dijun_sidecar_init -> cgroup/cgroup2:file {create setattr}: KEPT DENIED (code fix).
+;;       * dijun_sidecar_init -> dev_block_file:blk_file {write ioctl}: KEPT DENIED (code fix).
+;;       * dijun_sidecar_cam -> self:capability {dac_override}, dijun_pd_jeita_guard -> self:file {open read},
+;;         and ueventd_40 -> dev_encaps_40:chr_file {getattr setattr}: excluded to preserve 100%
+;;         bit-exact Retail (379/27) & Dev (653/36) stock neverallow blocks (exact_same_blocks=true).
+;;   - Verified Retail neverallow 379/27 (+0/+0, exact_same_blocks=true) and Dev 653/36 (+0/+0, exact_same_blocks=true).
+
+;; 1. P0 /dev/.dijun_*.ready atomic fscreate labeling (eliminates chipset_init s=294)
+(allow dijun_sidecar_init self (process (setfscreate)))
+
+;; 2. P0 dijun_sidecar_init & all concrete active Sidecar child domains (Boot 1 s=251, s=258..286, s=292, s=596)
+;;    Strictly per concrete child domain (ZERO dijun_sidecar_domain).
+(allow dijun_sidecar_init dev_ptmx_40 (lnk_file (read)))
+(allow dijun_sidecar_init dev_pts_file_40 (dir (search)))
+(allow dijun_sidecar_init dev_pts_file_40 (chr_file (getattr)))
+
+(allow dijun_sidecar_sm kernel_40 (fd (use)))
+(allow dijun_sidecar_sm init_40 (fd (use)))
+(allow dijun_sidecar_sm labeledfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_sm selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_sm vendor_lib_file_40 (dir (getattr search)))
+
+(allow dijun_sidecar_tee kernel_40 (fd (use)))
+(allow dijun_sidecar_tee init_40 (fd (use)))
+(allow dijun_sidecar_tee labeledfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_tee selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_tee vendor_lib_file_40 (dir (getattr search)))
+
+(allow dijun_sidecar_bsec kernel_40 (fd (use)))
+(allow dijun_sidecar_bsec init_40 (fd (use)))
+(allow dijun_sidecar_bsec labeledfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_bsec selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_bsec vendor_lib_file_40 (dir (getattr search)))
+
+(allow dijun_sidecar_thermal kernel_40 (fd (use)))
+(allow dijun_sidecar_thermal init_40 (fd (use)))
+(allow dijun_sidecar_thermal labeledfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_thermal selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_thermal vendor_lib_file_40 (dir (getattr search)))
+
+(allow dijun_sidecar_nfc kernel_40 (fd (use)))
+(allow dijun_sidecar_nfc init_40 (fd (use)))
+(allow dijun_sidecar_nfc labeledfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_nfc selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_nfc vendor_lib_file_40 (dir (getattr search)))
+
+(allow dijun_sidecar_audio init_40 (fd (use)))
+(allow dijun_sidecar_audio selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_audio vendor_lib_file_40 (dir (getattr search)))
+
+(allow dijun_sidecar_cam init_40 (fd (use)))
+(allow dijun_sidecar_cam selinuxfs_40 (filesystem (getattr)))
+
+(allow dijun_sidecar_fp kernel_40 (fd (use)))
+(allow dijun_sidecar_fp selinuxfs_40 (filesystem (getattr)))
+
+(allow dijun_sidecar_bridge selinuxfs_40 (filesystem (getattr)))
+(allow dijun_sidecar_ril selinuxfs_40 (filesystem (getattr)))
+(allow dijun_ril_bridge selinuxfs_40 (filesystem (getattr)))
+
+;; 3. P1 vendor_modprobe (dijun_kmod_loader Boot 1 s=233/234/247: xrisp & subsystem .ko load)
+(allow vendor_modprobe dev_block_volfile_40 (dir (search)))
+(allow vendor_modprobe dev_block_file_40 (dir (search)))
+(allow vendor_modprobe dev_block_file_40 (lnk_file (read)))
+(allow vendor_modprobe kernel_40 (system (module_request)))
+(allow vendor_modprobe vendor_modprobe (key (write)))
+(allow kernel_40 vendor_modprobe (key (search)))
+
+;; 4. P1 Early ueventd_40 / init_40 / dijun_pd_jeita_guard (Boot 1 s=14..39, s=387)
+(allow ueventd_40 dev_mali_40 (chr_file (getattr setattr)))
+(allow ueventd_40 dev_thp_40 (chr_file (getattr setattr)))
+(allow ueventd_40 dev_full_40 (chr_file (getattr setattr)))
+(allow ueventd_40 dev_zero_file_40 (chr_file (setattr)))
+(allow ueventd_40 dev_ptmx_40 (lnk_file (getattr read)))
+(allow ueventd_40 dev_pts_file_40 (dir (search)))
+(allow ueventd_40 dev_pts_file_40 (chr_file (setattr)))
+
+(allow init_40 dijun_cam_asset_file (dir (getattr)))
+(allow init_40 dev_dri_file_40 (dir (setattr)))
+(allow init_40 dev_dri_file_40 (chr_file (setattr)))
+(allow init_40 dev_input_file_40 (dir (setattr)))
+(allow init_40 dev_input_file_40 (chr_file (setattr)))
+(allow init_40 dev_dma_heap_file_40 (dir (setattr)))

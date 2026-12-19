@@ -7,11 +7,13 @@
 #include "dijun_fp_sock_client.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <time.h>
@@ -53,6 +55,90 @@ static const char *resolve_sock_dir(void)
     return DIJUN_SC_SOCK_DIR;
 }
 
+static int poll_fd_bounded(int fd, short events, int timeout_ms, short *out_revents)
+{
+    uint64_t t0 = (timeout_ms > 0) ? fp_sock_mono_ms() : 0ULL;
+    int remain = timeout_ms;
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd      = fd;
+        pfd.events  = events;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, remain);
+        if (prc < 0 && errno == EINTR) {
+            if (timeout_ms < 0) {
+                continue;
+            }
+            if (timeout_ms == 0) {
+                if (out_revents) *out_revents = 0;
+                return 0;
+            }
+            uint64_t now = fp_sock_mono_ms();
+            uint64_t elapsed = (now >= t0) ? (now - t0) : 0ULL;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                if (out_revents) *out_revents = 0;
+                return 0;
+            }
+            remain = timeout_ms - (int)elapsed;
+            continue;
+        }
+        if (out_revents) *out_revents = pfd.revents;
+        return prc;
+    }
+}
+
+static int poll_out_bounded(int fd, int timeout_ms, short *out_revents)
+{
+    return poll_fd_bounded(fd, POLLOUT, timeout_ms, out_revents);
+}
+
+static int connect_nonblock_bounded(const struct sockaddr_un *addr, int wait_ms)
+{
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    int crc = connect(fd, (const struct sockaddr *)addr, sizeof(*addr));
+    if (crc != 0) {
+        int e = errno;
+        if (e == EINPROGRESS && wait_ms > 0) {
+            int prc = poll_out_bounded(fd, wait_ms, NULL);
+            if (prc == 0) {
+                close(fd);
+                return -EAGAIN;
+            }
+            if (prc < 0) {
+                int pe = -errno;
+                close(fd);
+                return pe;
+            }
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
+                int ge = -errno;
+                close(fd);
+                return ge;
+            }
+            if (so_err != 0) {
+                close(fd);
+                return -so_err;
+            }
+        } else {
+            close(fd);
+            return -((e == EINPROGRESS) ? EAGAIN : e);
+        }
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK) != 0) {
+        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
+    struct timeval tv;
+    tv.tv_sec  = 2;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
 int dijun_fp_sock_connect(const char *sock_name)
 {
     if (!sock_name || !sock_name[0]) {
@@ -65,17 +151,9 @@ int dijun_fp_sock_connect(const char *sock_name)
     if (n <= 0 || (size_t)n >= sizeof(addr.sun_path)) {
         return -ENAMETOOLONG;
     }
-
-    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return -errno;
-    }
-    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int err = -errno;
-        close(fd);
-        return err;
-    }
-    return fd;
+    /* Non-blocking AF_UNIX SEQPACKET connect returns -EAGAIN immediately if the server's
+     * listen() backlog is full, preventing unbounded unix_wait_for_peer() hangs in IPC pools. */
+    return connect_nonblock_bounded(&addr, 0);
 }
 
 int dijun_fp_sock_connect_retry(const char *sock_name, int max_wait_ms)
@@ -91,7 +169,8 @@ int dijun_fp_sock_connect_retry(const char *sock_name, int max_wait_ms)
     uint64_t t0 = fp_sock_mono_ms();
     int backoff_ms = 10;
     for (;;) {
-        uint64_t elapsed = fp_sock_mono_ms() - t0;
+        uint64_t now_c = fp_sock_mono_ms();
+        uint64_t elapsed = (now_c >= t0) ? (now_c - t0) : 0ULL;
         if (elapsed >= (uint64_t)cap_ms) {
             break;
         }
@@ -152,10 +231,52 @@ int dijun_fp_sock_send(int fd,
     msg.msg_iov    = iov;
     msg.msg_iovlen = iovcnt;
 
-    ssize_t w;
-    do {
-        w = sendmsg(fd, &msg, MSG_NOSIGNAL);
-    } while (w < 0 && errno == EINTR);
+    int send_timeout_ms = 2000;
+#ifdef DIJUN_HOST_TEST_BUILD
+    {
+        const char *ov = getenv("DIJUN_FP_SEND_TIMEOUT_MS");
+        if (ov && ov[0] != '\0') {
+            char *ep = NULL;
+            long v = strtol(ov, &ep, 10);
+            if (ep != ov && *ep == '\0') {
+                if (v < 20L) v = 20L;
+                if (v > 15000L) v = 15000L;
+                send_timeout_ms = (int)v;
+            }
+        }
+    }
+#endif
+    uint64_t deadline = fp_sock_mono_ms() + (uint64_t)send_timeout_ms;
+    ssize_t w = -1;
+    int first = 1;
+    for (;;) {
+        uint64_t now = fp_sock_mono_ms();
+        int remain = first ? send_timeout_ms : ((now < deadline) ? (int)(deadline - now) : 0);
+        if (!first && remain <= 0) {
+            return -ETIMEDOUT;
+        }
+        first = 0;
+        short revents = 0;
+        int prc = poll_out_bounded(fd, remain, &revents);
+        if (prc == 0) {
+            return -ETIMEDOUT;
+        }
+        if (prc < 0) {
+            return -errno;
+        }
+        if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (revents & POLLOUT) == 0) {
+            return -EPIPE;
+        }
+
+        w = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (fp_sock_mono_ms() >= deadline) {
+                return -ETIMEDOUT;
+            }
+            continue;
+        }
+        break;
+    }
 
     if (w < 0) {
         return -errno;
@@ -175,26 +296,6 @@ int dijun_fp_sock_recv(int fd,
     if (fd < 0 || !out_hdr) {
         return -EINVAL;
     }
-    struct pollfd pfd;
-    pfd.fd      = fd;
-    pfd.events  = POLLIN;
-    pfd.revents = 0;
-
-    int prc;
-    do {
-        prc = poll(&pfd, 1, timeout_ms);
-    } while (prc < 0 && errno == EINTR);
-
-    if (prc == 0) {
-        return -ETIMEDOUT;
-    }
-    if (prc < 0) {
-        return -errno;
-    }
-    if ((pfd.revents & POLLIN) == 0) {
-        return -ECONNRESET;
-    }
-
     uint8_t scratch[64];
     struct iovec iov[2];
     iov[0].iov_base = out_hdr;
@@ -207,10 +308,56 @@ int dijun_fp_sock_recv(int fd,
     msg.msg_iov    = iov;
     msg.msg_iovlen = 2;
 
-    ssize_t r;
-    do {
-        r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
-    } while (r < 0 && errno == EINTR);
+    ssize_t r = -1;
+    if (timeout_ms >= 0) {
+        uint64_t deadline = fp_sock_mono_ms() + (uint64_t)timeout_ms;
+        int first = 1;
+        for (;;) {
+            uint64_t now = fp_sock_mono_ms();
+            int remain = first ? timeout_ms : ((now < deadline) ? (int)(deadline - now) : 0);
+            if (!first && remain <= 0) {
+                return -ETIMEDOUT;
+            }
+            first = 0;
+            short revents = 0;
+            int prc = poll_fd_bounded(fd, POLLIN, remain, &revents);
+            if (prc == 0) {
+                return -ETIMEDOUT;
+            }
+            if (prc < 0) {
+                return -errno;
+            }
+            if ((revents & POLLIN) == 0) {
+                return -ECONNRESET;
+            }
+            msg.msg_flags = 0;
+            r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+            if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (timeout_ms == 0 || fp_sock_mono_ms() >= deadline) {
+                    return -ETIMEDOUT;
+                }
+                continue;
+            }
+            break;
+        }
+    } else {
+        for (;;) {
+            short revents = 0;
+            int prc = poll_fd_bounded(fd, POLLIN, -1, &revents);
+            if (prc < 0) {
+                return -errno;
+            }
+            if ((revents & POLLIN) == 0) {
+                return -ECONNRESET;
+            }
+            msg.msg_flags = 0;
+            r = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC);
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
 
     if (r == 0) {
         return -ECONNRESET;
@@ -258,8 +405,30 @@ int32_t dijun_fp_sock_rpc_retry(const char *sock_name,
         return rc;
     }
 
+    uint64_t total_budget_ms = 5000ULL;
+#ifdef DIJUN_HOST_TEST_BUILD
+    {
+        const char *tenv = getenv("DIJUN_FP_RPC_TOTAL_TIMEOUT_MS");
+        if (tenv && tenv[0] != '\0') {
+            char *endp = NULL;
+            long tv = strtol(tenv, &endp, 10);
+            if (endp != tenv && tv >= 10L && tv <= 300000L) {
+                total_budget_ms = (uint64_t)tv;
+            }
+        }
+    }
+#endif
+    uint64_t rpc_t0 = fp_sock_mono_ms();
     uint8_t rx_buf[1024];
     for (int iter = 0; iter < 64; ++iter) {
+        uint64_t now_r = fp_sock_mono_ms();
+        uint64_t elapsed_r = (now_r >= rpc_t0) ? (now_r - rpc_t0) : 0ULL;
+        if (elapsed_r >= total_budget_ms) {
+            close(fd);
+            return -ETIMEDOUT;
+        }
+        uint64_t rem_r = total_budget_ms - elapsed_r;
+        int step_ms = (rem_r > 0x7fffffffULL) ? 0x7fffffff : (int)rem_r;
         struct dijun_sc_hdr rhdr;
         memset(&rhdr, 0, sizeof(rhdr));
         uint8_t *dst = rx_buf;
@@ -268,7 +437,7 @@ int32_t dijun_fp_sock_rpc_retry(const char *sock_name,
             dst = resp_payload;
             cap = resp_cap;
         }
-        rc = dijun_fp_sock_recv(fd, &rhdr, dst, cap, 5000);
+        rc = dijun_fp_sock_recv(fd, &rhdr, dst, cap, step_ms);
         if (rc != 0) {
             close(fd);
             return rc;

@@ -115,9 +115,13 @@ struct dijun_cam_release_req {
     uint32_t reserved;
 };
 
+#define DIJUN_CAM_STOP_REASON_MODE_RESET   0u
+#define DIJUN_CAM_STOP_REASON_IDLE_STOP    1u
+#define DIJUN_CAM_STOP_REASON_KEEP_WARM_HW 2u /* Soft stop: cancel pending zoom/relay & zero dims, keep warm HW stream */
+
 struct dijun_cam_stop_stream_req {
     uint64_t session_id;
-    uint32_t reason; /* 0 = mode_reset, 1 = idle_stop */
+    uint32_t reason; /* 0 = mode_reset, 1 = idle_stop, 2 = keep_warm_hw */
     uint32_t reserved;
 };
 
@@ -192,6 +196,14 @@ struct dijun_cam_frame_meta {
     uint8_t  hdr_vivid_p010;       /* 1 when 10-bit P010 HDR Vivid active */
     int16_t  parallax_comp_dx;     /* Sub-ROI optical-axis parallax X compensation (px) */
     int16_t  parallax_comp_dy;     /* Sub-ROI optical-axis parallax Y compensation (px) */
+    /* R3.5.5 F3 smooth zoom live FPS telemetry appended at tail */
+    uint32_t current_fps;          /* Live preview/record FPS (0 -> default 30) */
+    /* R4-A4 Filter / XMAGE / ColorStyle 7-float telemetry appended at tail */
+    uint8_t  applied_filter_type;       /* OHOS 0x20000001 filterType (0..8) */
+    uint8_t  applied_xmage_effect;      /* OHOS 0x50000002 cameraXmageControlMode (0..3) */
+    uint8_t  applied_color_style_valid; /* 1 -> emit 0x50000006 colorStyleSettingStatus FLOAT[7] */
+    uint8_t  reserved_r4a4_meta;
+    float    applied_color_style[7];    /* [type, hue, saturation, tone, vignette, noise, lambency] */
 };
 
 #define DIJUN_CAM_MAX_SENSORS 5u
@@ -275,6 +287,21 @@ struct dijun_cam_settings {
     uint8_t  antibanding_mode_set;   /* 1 when explicitly requested via OHOS metadata */
     uint8_t  raw_dng_requested;      /* 1 when active session includes DNG/RAW capture stream */
     uint8_t  aiawb_policy;           /* 0=auto_failsafe, 1=force_off, 2=prefer_on */
+    /* R3.5.5 F3 smooth zoom prepare / fastpath state appended at tail */
+    uint8_t  zoom_prepare_state;     /* OHOS 0x10050009 controlPreZoom (0=disabled, 1=enabled) */
+    uint8_t  zoom_direction;         /* OHOS 0x10050010 controlZoomDirection (0=none, 1=in, 2=out) */
+    uint8_t  zoom_only_fastpath;     /* 1=pure zoom/prepare tick; skip heavy sysfs/3A re-probes */
+    uint8_t  reserved_f3;
+    /* R4-A4 XMAGE / Filter / ColorStyle 7-float contract appended at tail */
+    uint8_t  filter_type;            /* OHOS 0x20000001 filterType (0=NONE, 1..8=active filter) */
+    uint8_t  filter_type_set;        /* 1 when filter_type explicitly set */
+    uint8_t  xmage_color_effect;     /* OHOS 0x50000002 cameraXmageControlMode (0..3) */
+    uint8_t  xmage_color_effect_set; /* 1 when 0x50000002 explicitly set */
+    uint8_t  color_style_active;     /* 1 when 0x50000005 colorStyleSetting active */
+    uint8_t  color_style_type;       /* f0 rounded uint8 (0..10) */
+    uint8_t  color_style_stride;     /* 4 (legacy compat) or 7 (.130 full layout) */
+    uint8_t  reserved_r4a4;
+    float    color_style_params[7];  /* [type, hue, saturation, tone, vignette, noise, lambency] */
 };
 
 enum dijun_pro_manual_flags {
@@ -290,6 +317,7 @@ enum dijun_cam_still_flags {
     DIJUN_STILL_FLAG_FLASH_TORCH_FILL  = 1u << 2, /* Continuous ALWAYS_OPEN torch fill active */
     DIJUN_STILL_FLAG_FORMAT_DNG        = 1u << 3, /* Encode real Bayer TIFF/EP DNG instead of JPEG (rear only) */
     DIJUN_STILL_FLAG_DEFERRED_STAGE1   = 1u << 4, /* Enqueue background MIVI DPS job alongside fast shot */
+    DIJUN_STILL_FLAG_NIGHT_MULTIFRAME  = 1u << 5, /* Bounded <=6-frame Night multi-frame capture & fusion */
 };
 
 struct dijun_cam_still_req {
@@ -325,6 +353,11 @@ struct dijun_cam_still_resp {
     uint8_t  bayer_cfa_pattern;    /* 3=RGGB */
     uint8_t  applied_hald8_color_style;  /* 0..4 or 0xFF=bypass */
     uint8_t  isz_mode_used;        /* enum dijun_cam_isz_mode */
+    /* R4-A4 multi-frame night & color style telemetry appended at tail */
+    uint8_t  night_merged_frames;      /* 1=single, 2..6=bounded multi-frame night fusion */
+    uint8_t  applied_filter_type;      /* OHOS 0x20000001 (0..8) */
+    uint8_t  applied_color_style_type; /* OHOS 0x50000005 f0 (0..10) */
+    uint8_t  night_fusion_mode;        /* 0=none, 1=hw_multi_frame, 2=sw_multi_frame */
 };
 
 struct dijun_cam_preempt_evt {

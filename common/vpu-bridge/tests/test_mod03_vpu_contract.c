@@ -745,7 +745,8 @@ static void test_omx_venc_dyn_handle_empty_eos(const char *omx_so)
         uintptr_t bh_ptr = (uintptr_t)&dyn_bh;
         memcpy(dyn_meta + 8u, &bh_ptr, sizeof(bh_ptr));
 
-        /* Frame 0: inline parameter sets + IDR VCL -> SYNCFRAME set, CODECCONFIG MUST NOT be set */
+        /* Frame 0: inline Annex-B parameter sets + IDR VCL -> BOTH SYNCFRAME and CODECCONFIG MUST be set
+         * (OHOS Mpeg4Muxer HevcParser::WriteFrame 0x4de94 rejects Annex-B frame 0 without CODEC_DATA). */
         out_hdr[0]->nOffset = 0u;
         out_hdr[0]->nFilledLen = 0u;
         in_hdr->nOffset = 0u;
@@ -760,7 +761,7 @@ static void test_omx_venc_dyn_handle_empty_eos(const char *omx_so)
         assert(w.err_count == 0u);
         assert(w.fbd_lens[0] > 4u);
         assert((w.fbd_flags[0] & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
-        assert((w.fbd_flags[0] & OMX_BUFFERFLAG_CODECCONFIG) == 0u);
+        assert((w.fbd_flags[0] & OMX_BUFFERFLAG_CODECCONFIG) != 0u);
         pthread_mutex_unlock(&w.mu);
 
         /* Frame 1 */

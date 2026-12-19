@@ -1,0 +1,42 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Wave H1-B (HMOS Native Hardware 4-Piece Suite) Minimal Enforcing SELinux Delta CIL
+;;
+;; Scope:
+;;   1. Hardware RTC power-off alarm (/dev/rtc0 + /data/vendor/dijun/power_off_alarm.state):
+;;      - time_service_40 & chipset_init_40 RTC ioctl parity (RTC_AIE_ON/OFF, RTC_RD_TIME,
+;;        RTC_WKALM_SET, RTC_WKALM_RD).
+;;      - Redundant init_40 rules removed: dijun_power_off_alarm.cfg runs strictly under
+;;        u:r:chipset_init:s0, and adding allowx on init_40/dev_rtc_file_40 risks narrowing
+;;        unrestricted ioctl permissions into a policy v31 allowlist.
+;;   2. CS40L26 stock odm:/firmware/*_RTP.bin read-only waveform loading by vibrator_host_40.
+;;   3. HMOS Settings.hap wireless_tx_status & Type-C LPD/antiburn single-writer IPC parity
+;;      for bms_host_40 <-> dijun_pd_jeita_guard.
+;;
+;; Hard Invariants:
+;;   - Zero new domains / zero new type declarations (new_domains == 0)
+;;   - Retail & Developer secilc35 (NO -N) neverallow delta strictly +0/+0
+;;   - Zero avtab/xperms permission regressions vs R8-r9 baseline (strict superset)
+;;   - Zero write/execute permissions granted to read-only HDI hosts on firmware or /sys/class/xm_power
+
+;; 1. Hardware RTC power-off alarm (time_service_40 & chipset_init_40 only)
+;;    Note: chipset_init_40 already holds dijun_sidecar_data_file, sysfs_rtc_40, persist_param,
+;;    bootevent_param, and vendor_bin_file_40 execute_no_trans in R8-r9 baseline, but stock
+;;    chipset_init_40 only allows entrypoint on sh_exec; grant vendor_bin_file_40 entrypoint so
+;;    dijun_power_off_alarm_shutdown can exec /vendor/bin/dijun_power_off_alarm directly without sh.
+;;    time_service_40 baseline ioctls (0x5413, 0x700a RTC_SET_TIME) union cleanly with allowx below.
+(allow time_service_40 dev_rtc_file_40 (chr_file (getattr ioctl open read write)))
+(allowx time_service_40 dev_rtc_file_40 (ioctl chr_file (0x7001 0x7002 0x7009 0x700f 0x7010)))
+(allow chipset_init_40 dev_rtc_file_40 (chr_file (getattr ioctl open read write)))
+(allowx chipset_init_40 dev_rtc_file_40 (ioctl chr_file (0x7001 0x7002 0x7009 0x700f 0x7010)))
+(allow chipset_init_40 vendor_bin_file_40 (file (entrypoint)))
+
+;; 2. CS40L26 RTP library read-only waveform loading under /vendor/firmware/haptics_rtp or /odm/firmware
+(allow vibrator_host_40 vendor_file_40 (dir (getattr open read search)))
+(allow vibrator_host_40 vendor_file_40 (file (getattr open read)))
+
+;; 3. BMS HIDL host pd_jeita.v1 single-writer IPC for wireless_tx_status
+;;    Note: bms_host_40 already holds read-only dijun_sidecar_data_file dir/file perms in R8-r9 baseline;
+;;    joining existing attribute dijun_pd_jeita_client grants dijun_sidecar_socket + dijun_pd_jeita_guard
+;;    connectto/rw with zero duplicate statements and zero verbose allow-at neverallow hits.
+(typeattributeset dijun_pd_jeita_client (bms_host_40))
+(allow bms_host_40 self (unix_stream_socket (connect create getattr getopt read setopt shutdown write)))

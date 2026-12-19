@@ -14,4 +14,4 @@ permissions:
 
 jobs:
   pr-assistant:
-    uses: UniOHOS/.github/.github/workflows/reusable-pr-assistant.yml@main
+    uses: PaeoniaOS/.github/.github/workflows/reusable-pr-assistant.yml@main

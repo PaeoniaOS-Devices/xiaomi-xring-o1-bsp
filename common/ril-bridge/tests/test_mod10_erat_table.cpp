@@ -130,7 +130,7 @@ bool make_work_dir(char *out, size_t cap)
 {
     const char *base = getenv("MOD10_TEST_TMP");
     if (!base || !base[0]) {
-        base = "${UNIOHOS_WORKSPACE:-.}/.build_tmp/mod10_wsa";
+        base = "${PAEONIA_WORKSPACE:-${UNIOHOS_WORKSPACE:-.}}/.build_tmp/mod10_wsa";
     }
     (void)mkdir(base, 0700);
     snprintf(out, cap, "%s/uXXXXXX", base);

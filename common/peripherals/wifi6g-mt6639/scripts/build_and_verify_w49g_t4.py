@@ -15,10 +15,10 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MOD_DIR = os.path.dirname(SCRIPT_DIR)  # bsp/peripherals/wifi6g-mt6639
 
-OHOS_LLVM = "${HOME}/.cache/uniohos-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/llvm/bin"
-AOSP_LLVM = "${HOME}/uniohos-toolchains/llvm/bin"
+OHOS_LLVM = "${HOME}/.cache/paeonia-tmp/r206-sdk/command-line-tools/sdk/default/openharmony/native/llvm/bin"
+AOSP_LLVM = "${HOME}/paeonia-toolchains/llvm/bin"
 OHOS_SYSROOT = "${HOME}/uniohos-sdk/openharmony/native/sysroot"
-SECILC = "${HOME}/.cache/uniohos-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
+SECILC = "${HOME}/.cache/paeonia-tmp/secilc-work.4NhnJY/up/secilc-build/secilc35"
 
 CLANG_OHOS = os.path.join(OHOS_LLVM, "clang") if os.path.exists(os.path.join(OHOS_LLVM, "clang")) else os.path.join(AOSP_LLVM, "clang")
 CLANG_HOST = os.path.join(AOSP_LLVM, "clang")
@@ -59,7 +59,9 @@ def build_ohos_hal_once(out_so: str):
         "-fno-emulated-tls",
         f"-ffile-prefix-map={MOD_DIR}=.",
         f"-I{os.path.join(MOD_DIR, 'wifi-hal/include')}",
+        f"-I{os.path.join(MOD_DIR, 'wifi-hal/src')}",
         os.path.join(MOD_DIR, "wifi-hal/src/dijun_wifi_regdom.c"),
+        os.path.join(MOD_DIR, "wifi-hal/src/wifi_caps_v134.c"),
         os.path.join(MOD_DIR, "wifi-hal/src/libwifi_hal_hw_shim.c"),
         f"-L{ohos_libdir}",
         "-Wl,-soname,libwifi_hal_hw.z.so",
@@ -186,7 +188,9 @@ def run_host_3mode_tests(build_dir: str):
                 "-Werror",
                 *san_flags,
                 f"-I{os.path.join(MOD_DIR, 'wifi-hal/include')}",
+                f"-I{os.path.join(MOD_DIR, 'wifi-hal/src')}",
                 os.path.join(MOD_DIR, "wifi-hal/src/dijun_wifi_regdom.c"),
+                os.path.join(MOD_DIR, "wifi-hal/src/wifi_caps_v134.c"),
                 os.path.join(MOD_DIR, "wifi-hal/src/libwifi_hal_hw_shim.c"),
                 os.path.join(MOD_DIR, "wifi-hal/tests/test_wifi_hal_w49g.c"),
                 "-lpthread",

@@ -316,16 +316,43 @@ static bool read_proc_cmdline_arg0_verified(const char *proc_root, pid_t pid, ui
     return true;
 }
 
+static bool euicc_suffix_matches_exact_or_inst_digits(const char *sfx, size_t slen,
+                                                       const char *prefix)
+{
+    size_t plen = strlen(prefix);
+    if (slen < plen || memcmp(sfx, prefix, plen) != 0) return false;
+    if (slen == plen) return true;
+    if (sfx[plen] != ':') return false;
+    size_t dlen = slen - (plen + 1u);
+    if (dlen == 0u || dlen > 6u) return false;
+    for (size_t i = 0u; i < dlen; ++i) {
+        if (sfx[plen + 1u + i] < '0' || sfx[plen + 1u + i] > '9') return false;
+    }
+    return true;
+}
+
 static bool is_allowed_app_cmdline(const char *arg0)
 {
     static const char *const kAllowedApps[] = {
         "com.dijun.euicclpa",
-        "com.dijun.control",
+        "org.uniohos.device.services",
         "com.ohos.telephonydataability",
     };
     if (!arg0 || arg0[0] == '\0') return false;
     for (size_t i = 0u; i < sizeof(kAllowedApps) / sizeof(kAllowedApps[0]); ++i) {
         if (strcmp(arg0, kAllowedApps[i]) == 0) return true;
+    }
+    /* Allow least-privilege Settings UIExtension / tile processes of org.uniohos.device.services */
+    static const char kDevSvcPrefix[] = "org.uniohos.device.services:";
+    size_t pfx_len = sizeof(kDevSvcPrefix) - 1u;
+    if (strncmp(arg0, kDevSvcPrefix, pfx_len) == 0) {
+        const char *sfx = arg0 + pfx_len;
+        size_t slen = strlen(sfx);
+        if (euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "sys/commonUI") ||
+            euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "SettingsMenuExtAbility") ||
+            euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "QuickControlTileExtAbility")) {
+            return true;
+        }
     }
     return false;
 }

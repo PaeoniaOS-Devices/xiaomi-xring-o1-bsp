@@ -12,6 +12,7 @@
  * ============================================================================ */
 
 #include "cam_server_core.h"
+#include "jpeg_encoder.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -92,8 +93,8 @@ int main(int argc, char **argv)
 
     Os4HalBridge::InstallHostCrashLogger();
     Os4HalBridge::WriteDiagLine(
-        "startup: build=postw48-r2-isolated-isp-worker s5_diag=sig_dladdr_rpc_host_crash sock=%s enable_hw=%u preflight_timeout_ms=%u default_timeout_ms=%u",
-        sock_path, cfg.enable_hw_probe, cfg.preflight_timeout_ms, DIJUN_DEFAULT_PREFLIGHT_TIMEOUT_MS);
+        "startup: build=postw48-r2-isolated-isp-worker exp_tag=%s s5_diag=sig_dladdr_rpc_host_crash sock=%s enable_hw=%u preflight_timeout_ms=%u default_timeout_ms=%u",
+        dijun_cam_build_tag(), sock_path, cfg.enable_hw_probe, cfg.preflight_timeout_ms, DIJUN_DEFAULT_PREFLIGHT_TIMEOUT_MS);
 
     DijunCamServerCore core;
     if (probe_only) {

@@ -20,7 +20,7 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 PKG_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ROOT="${UNIOHOS_WORKSPACE:-$(CDPATH='' cd -- "$PKG_ROOT/../.." && pwd)}"
 HARNESS_SH="$PROJECT_ROOT/tools/hmos-workflow/hotbind_test_harness.sh"
-PROBE_RW_DIR="${UNIOHOS_PROBE_RW_DIR:-$PROJECT_ROOT/tools/oled-guard}"
+PROBE_RW_DIR="${PAEONIA_PROBE_RW_DIR:-${UNIOHOS_PROBE_RW_DIR:-$PROJECT_ROOT/tools/oled-guard}}"
 
 LOCAL_OUT_DIR="${DIJUN_OUT_DIR:-$PKG_ROOT/out}"
 LOCAL_COMP_SO="$LOCAL_OUT_DIR/libdisplay_composer_vdi_impl.z.so"

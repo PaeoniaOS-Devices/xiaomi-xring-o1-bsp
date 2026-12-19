@@ -36,10 +36,23 @@ class sptr {
 public:
     sptr() noexcept : refs_(nullptr) {}
     explicit sptr(T *p) noexcept : refs_(p) {}
+    sptr(const sptr &other) noexcept : refs_(other.refs_) {}
+    sptr &operator=(const sptr &other) noexcept
+    {
+        refs_ = other.refs_;
+        return *this;
+    }
+    sptr &operator=(std::nullptr_t) noexcept
+    {
+        refs_ = nullptr;
+        return *this;
+    }
     T *GetRefPtr() const noexcept { return refs_; }
     T *operator->() const noexcept { return refs_; }
     bool operator==(std::nullptr_t) const noexcept { return refs_ == nullptr; }
     bool operator!=(std::nullptr_t) const noexcept { return refs_ != nullptr; }
+    bool operator==(const sptr &other) const noexcept { return refs_ == other.refs_; }
+    bool operator!=(const sptr &other) const noexcept { return refs_ != other.refs_; }
 private:
     T *refs_;
 };

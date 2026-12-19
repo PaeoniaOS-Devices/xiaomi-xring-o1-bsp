@@ -166,7 +166,7 @@ static std::string make_isolated_mock_net_root(const char *prefix)
 {
     const char *home = getenv("HOME");
     std::string base_dir = (home && home[0])
-                               ? (std::string(home) + "/.cache/uniohos-tmp")
+                               ? (std::string(home) + "/.cache/paeonia-tmp")
                                : std::string(".");
     if (home && home[0]) {
         std::string cache_dir = std::string(home) + "/.cache";
@@ -1686,7 +1686,7 @@ int main()
     AidlRadioV3Client::TestResetClatOsKillCalls();
     bool iso_ok = setup_isolated_mock_net_root_checked("dijun_v6dns_netroot", &g_default_mock_net_root);
     CHECK(iso_ok && is_mock_net_root_active_and_exact(g_default_mock_net_root),
-          "main: created and verified isolated DIJUN_RIL_MOCK_NET_ROOT under ~/.cache/uniohos-tmp");
+          "main: created and verified isolated DIJUN_RIL_MOCK_NET_ROOT under ~/.cache/paeonia-tmp");
     if (!iso_ok || !is_mock_net_root_active_and_exact(g_default_mock_net_root)) {
         if (!g_default_mock_net_root.empty()) {
             (void)remove_tree_safe(g_default_mock_net_root);

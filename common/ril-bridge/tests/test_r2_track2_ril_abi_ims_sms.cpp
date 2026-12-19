@@ -352,13 +352,22 @@ static void test_vendor_abi_and_errors(void)
           "ActivatePdpContext early-boot err: len=%zu cid=%d reason=%d",
           g_cap.last_resp_len, g_cap.last_pdp_cid, g_cap.last_pdp_reason);
 
-    /* 1b. ImsGetSmsConfig: default MUST be 0 (NAS/SGs-first), invalid slot STILL passes 4B non-NULL */
+    /* 1b. ImsGetSmsConfig: tri-state default (-1 unconfigured -> effective 1 when IMS enabled),
+     *     explicit SetImsSmsConfig(0) -> 0, invalid slot STILL passes 4B non-NULL */
+    g_cap.Reset();
+    ops_ext->imsOps->GetImsSmsConfig(&r0);
+    CHECK(g_cap.ims_calls == 1 && g_cap.last_err == HRIL_ERR_SUCCESS &&
+          g_cap.last_resp_non_null && g_cap.last_resp_len == 4u && g_cap.last_ims_int == 1,
+          "ImsGetSmsConfig default(-1)->effective 1: calls=%d len=%zu val=%d",
+          g_cap.ims_calls, g_cap.last_resp_len, g_cap.last_ims_int);
+
+    g_cap.Reset();
+    ops_ext->imsOps->SetImsSmsConfig(&r0, 0);
     g_cap.Reset();
     ops_ext->imsOps->GetImsSmsConfig(&r0);
     CHECK(g_cap.ims_calls == 1 && g_cap.last_err == HRIL_ERR_SUCCESS &&
           g_cap.last_resp_non_null && g_cap.last_resp_len == 4u && g_cap.last_ims_int == 0,
-          "ImsGetSmsConfig default=0: calls=%d len=%zu val=%d",
-          g_cap.ims_calls, g_cap.last_resp_len, g_cap.last_ims_int);
+          "ImsGetSmsConfig after explicit SetImsSmsConfig(0) == 0: val=%d", g_cap.last_ims_int);
 
     g_cap.Reset();
     ops_ext->imsOps->GetImsSmsConfig(&r_bad);
@@ -603,6 +612,10 @@ static binder_status_t m_transact(AIBinder *binder, transaction_code_t code,
                     r.str1[vl] = '\0';
                     b->pos += vl + 1;
                 }
+            } else if (static_cast<const void *>(binder) == g_fake_xm_ims_binder && code == 41u && b->size >= 24) {
+                /* tx41 (setImscfg): (serial, volte, vilte, vowifi, viwifi, sms, eims, clientId) -> capture sms @ +20 */
+                b->pos = 20;
+                (void)m_read_i32(reinterpret_cast<AParcel *>(b), &r.i32_1);
             } else if (b->size >= 8) {
                 (void)m_read_i32(reinterpret_cast<AParcel *>(b), &r.i32_1);
             }
@@ -646,9 +659,9 @@ static void test_bridge_ims_sms_domain_and_pdn(void)
     AidlRadioV3Client cli(&hub);
     setup_mock_bridge_client(cli, &hub);
 
-    /* 2a. Default cache_ims_sms_cfg_ MUST be 0 (NAS/SGs-first) */
-    CHECK(cli.cache_ims_sms_cfg_[0] == 0 && cli.cache_ims_sms_cfg_[1] == 0,
-          "bridge default cache_ims_sms_cfg_ == 0");
+    /* 2a. Default cache_ims_sms_cfg_ MUST be -1 (tri-state unconfigured: off while ims_reg==0, on once ims_reg==1) */
+    CHECK(cli.cache_ims_sms_cfg_[0] == -1 && cli.cache_ims_sms_cfg_[1] == -1,
+          "bridge default cache_ims_sms_cfg_ == -1");
 
     /* 2b. Early-boot activate_xm_ims_slot(0) BEFORE SIM_READY MUST skip & NOT burn cooldown */
     g_rec.Reset();
@@ -689,24 +702,45 @@ static void test_bridge_ims_sms_domain_and_pdn(void)
         CHECK(cli.last_xm_activate_ms_[0] == 0, "handle_xm_ims_resp err=1 clears cooldown");
     }
 
-    /* 2e. IMS reg alone (with sms_cfg=0) keeps sms_over_ip=0; enabling sms_cfg=1 promotes to 1,1;
-     *     IMS deregistration immediately reverts to 0,1! */
+    /* 2e. Tri-state sms_cfg: explicit sms_cfg=0 keeps sms_over_ip=0 even when ims_reg=1;
+     *     default (-1) or explicit sms_cfg=1 promotes tx44(1,1) + tx41(sms=1) once ims_reg=1;
+     *     IMS deregistration immediately reverts BOTH to 0! */
     g_rec.Reset();
+    cli.cache_ims_sms_cfg_[0] = 0;
     cli.broadcast_ims_reg_state(0, true, 2);
-    CHECK(g_rec.count == 0, "ims_reg=1 with sms_cfg=0 does NOT send sms_over_ip=1 (tx=%zu)", g_rec.count);
+    CHECK(g_rec.count == 0, "ims_reg=1 with explicit sms_cfg=0 does NOT send sms_over_ip=1 (tx=%zu)", g_rec.count);
 
     g_rec.Reset();
-    cli.cache_ims_sms_cfg_[0] = 1;
+    cli.cache_ims_sms_cfg_[0] = -1;
     cli.sync_xm_ims_sms_domain(0, false);
-    CHECK(g_rec.count == 1 && g_rec.txs[0].code == 44u &&
-          strcmp(g_rec.txs[0].str1, "1,1") == 0,
-          "ims_reg=1 + sms_cfg=1 promotes to sms_over_ip=1,sms_over_sgs=1 (got %s)", g_rec.txs[0].str1);
+    CHECK(g_rec.count == 2 && g_rec.txs[0].code == 44u &&
+          strcmp(g_rec.txs[0].str1, "1,1") == 0 &&
+          g_rec.txs[1].code == 41u && g_rec.txs[1].i32_1 == 1,
+          "ims_reg=1 + default sms_cfg=-1 promotes tx44(1,1) AND tx41(sms=1) (cnt=%zu s1=%s sms=%d)",
+          g_rec.count, g_rec.txs[0].str1, g_rec.count > 1 ? g_rec.txs[1].i32_1 : -1);
 
     g_rec.Reset();
     cli.broadcast_ims_reg_state(0, false, 0);
-    CHECK(g_rec.count == 1 && g_rec.txs[0].code == 44u &&
-          strcmp(g_rec.txs[0].str1, "0,1") == 0,
-          "ims dereg immediately reverts to sms_over_ip=0,sms_over_sgs=1 (got %s)", g_rec.txs[0].str1);
+    CHECK(g_rec.count == 2 && g_rec.txs[0].code == 44u &&
+          strcmp(g_rec.txs[0].str1, "0,1") == 0 &&
+          g_rec.txs[1].code == 41u && g_rec.txs[1].i32_1 == 0,
+          "ims dereg immediately reverts tx44(0,1) AND tx41(sms=0) (cnt=%zu s1=%s sms=%d)",
+          g_rec.count, g_rec.txs[0].str1, g_rec.count > 1 ? g_rec.txs[1].i32_1 : -1);
+
+    g_rec.Reset();
+    cli.cache_ims_sms_cfg_[0] = 1;
+    cli.broadcast_ims_reg_state(0, true, 2);
+    CHECK(g_rec.count == 2 && g_rec.txs[0].code == 44u &&
+          strcmp(g_rec.txs[0].str1, "1,1") == 0 &&
+          g_rec.txs[1].code == 41u && g_rec.txs[1].i32_1 == 1,
+          "ims_reg=1 + explicit sms_cfg=1 promotes tx44(1,1) AND tx41(sms=1)");
+
+    g_rec.Reset();
+    cli.broadcast_ims_reg_state(0, false, 0);
+    CHECK(g_rec.count == 2 && g_rec.txs[0].code == 44u &&
+          strcmp(g_rec.txs[0].str1, "0,1") == 0 &&
+          g_rec.txs[1].code == 41u && g_rec.txs[1].i32_1 == 0,
+          "ims dereg after explicit sms_cfg=1 reverts tx44(0,1) AND tx41(sms=0)");
 
     /* 2f. request_ims_pdn_if_needed gated on SIM_READY + PS_ATTACHED, uses NR rat=2 -> accessNet=6 */
     g_rec.Reset();

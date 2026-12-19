@@ -96,6 +96,7 @@ struct DijunPhotoExtraMeta {
     int32_t deferred_image_format = 0;
     int32_t image_count = 1;
     int32_t color_space_dataspace = 2294273; /* CM_SRGB_FULL {1,2,3,1} */
+    int32_t data_rotation = 0;               /* Clockwise degrees (0/90/180/270) */
 };
 
 /* 分配严格递增、非零且跨进程重启不碰撞的 MediaLibrary photoId/imageId (int64) */
@@ -283,6 +284,7 @@ private:
     bool connected_;
     bool has_custom_ops_;
     uint8_t closing_;
+    uint8_t attached_;
     struct DijunParcelOps ops_;
     std::vector<DijunSurfaceBufferSlot> slots_;
 };

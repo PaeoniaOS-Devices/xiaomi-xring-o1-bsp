@@ -370,13 +370,10 @@ inline void ReadBootIdPrefix(char *out, size_t outSize)
     }
 }
 
-inline void LogMessage(const char *format, ...)
+inline void LogMessageWithLevel(int hilogLevel, const char *format, va_list args)
 {
     char message[512];
-    va_list args;
-    va_start(args, format);
     vsnprintf(message, sizeof(message), format, args);
-    va_end(args);
 
     LockLog();
     const int kmsgFd = EnsureKmsgFdLocked();
@@ -394,9 +391,27 @@ inline void LogMessage(const char *format, ...)
     using DijunHiLogPrint = void (*)(int, int, unsigned int, const char *, const char *, ...);
     static auto print = reinterpret_cast<DijunHiLogPrint>(dlsym(RTLD_DEFAULT, "HiLogPrint"));
     if (print) {
-        print(0, 4, 0xD002515, "DIJUN_BUFFER_VDI", "%{public}s", message);
+        print(0, hilogLevel, 0xD002515, "DIJUN_BUFFER_VDI", "%{public}s", message);
     }
+#else
+    (void)hilogLevel;
 #endif
+}
+
+inline void LogMessage(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    LogMessageWithLevel(4, format, args);
+    va_end(args);
+}
+
+inline void LogWarnMessage(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    LogMessageWithLevel(5, format, args);
+    va_end(args);
 }
 
 inline void EmitIdentityOnce(const char *stage)
@@ -423,3 +438,4 @@ inline void EmitIdentityOnce(const char *stage)
 } // namespace dijun_buf_log
 
 #define DijunLog(...) ::dijun_buf_log::LogMessage(__VA_ARGS__)
+#define DijunLogWarn(...) ::dijun_buf_log::LogWarnMessage(__VA_ARGS__)

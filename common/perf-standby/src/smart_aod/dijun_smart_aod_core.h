@@ -32,10 +32,23 @@ extern "C" {
 #define DIJUN_SMART_AOD_TICK_MS         1000U   /* Strict 1Hz LTPO AOD cadence */
 #define DIJUN_SMART_AOD_MAX_HW_BL       327U    /* ~15 nits ceiling on 16383-step panel */
 #define DIJUN_SMART_AOD_SHIFT_BOUND_PX  8       /* +/-8px anti-burn-in orbit */
-#define DIJUN_SMART_AOD_FP_X_PERMIL     500U    /* Goodix 3D ultrasonic X anchor (720 px) */
-#define DIJUN_SMART_AOD_FP_Y_PERMIL     782U    /* Goodix 3D ultrasonic Y anchor (2502 px) */
-#define DIJUN_SMART_AOD_FP_RADIUS_PX    92U
-#define DIJUN_SMART_AOD_KEY_SINGLE_TAP  354U    /* KEY_GOTO (0x162) from xiaomi-touch */
+#define DIJUN_SMART_AOD_FP_X_PERMIL      500U    /* Goodix 3D ultrasonic X anchor (720 px) */
+#define DIJUN_SMART_AOD_FP_Y_PERMIL      782U    /* Goodix 3D ultrasonic Y anchor (2502 px) */
+#define DIJUN_SMART_AOD_FP_RADIUS_PX     92U
+#define DIJUN_SMART_AOD_KEY_SINGLE_TAP   354U    /* KEY_GOTO (0x162) from xiaomi-touch */
+#define DIJUN_SMART_AOD_KEY_FP_BTN_INFO  0x152U  /* 338: THP screen-off/AOD FOD gesture key */
+#define DIJUN_SMART_AOD_FP_CX_PX         720     /* Physical ultrasonic center X (1440w) */
+#define DIJUN_SMART_AOD_FP_CY_PX         2502    /* Physical ultrasonic center Y (y=782 permil) */
+#define DIJUN_SMART_AOD_FP_HIT_RADIUS_PX 110     /* FOD animation trigger radius in pixels */
+#define DIJUN_SMART_AOD_FP_BOX_LEFT_PX   616     /* ODM us.target left X */
+#define DIJUN_SMART_AOD_FP_BOX_TOP_PX    2388    /* ODM us.target top Y */
+#define DIJUN_SMART_AOD_FP_BOX_RIGHT_PX  824     /* ODM us.target right X */
+#define DIJUN_SMART_AOD_FP_BOX_BOTTOM_PX 2616    /* ODM us.target bottom Y */
+#define DIJUN_SMART_AOD_FP_WATCHDOG_MS   3000U   /* Client anti-burn-in release watchdog */
+#define DIJUN_SMART_AOD_FP_LOW_BAT_DEF   15      /* Default low-battery cutoff (%) */
+#define DIJUN_SMART_AOD_FP_RELEASE_DEBOUNCE_MS     100U  /* Min dwell / bounce absorption (80..120ms) */
+#define DIJUN_SMART_AOD_FP_RELEASE_DEBOUNCE_MAX_MS 300U
+#define DIJUN_SMART_AOD_CONF_BUF_BYTES             4096U
 
 typedef enum {
     SMART_AOD_STATE_OFF        = 0,
@@ -149,6 +162,30 @@ int  smart_aod_tick(smart_aod_ctx_t *ctx, uint64_t now_ms);
 
 /* Export atomic in-place state file to <vendor_dir>/smart_aod.state */
 int  smart_aod_write_state(smart_aod_ctx_t *ctx, uint64_t now_ms);
+
+/* Query effective pocket occlusion for FOD animation (smart_aod latch OR prox_near && nonui==2) */
+bool smart_aod_is_fp_pocket_blocked(smart_aod_ctx_t *ctx);
+
+/* Live read-only pocket check without mutating ctx->state or emitting spurious IPC */
+bool smart_aod_is_fp_pocket_blocked_live(smart_aod_ctx_t *ctx,
+                                         bool prox_valid, uint8_t live_prox_near,
+                                         bool lux_valid, float live_ambient_lux);
+
+/* Query configured nonui_pocket_mode (1=preserve FOD default, 2=strict proximity block) */
+uint8_t smart_aod_get_nonui_pocket_mode(smart_aod_ctx_t *ctx);
+
+/* Synchronously clear a stale pocket_latched + composer_vdi aod_pocket_occluded state when
+ * live proximity/ALS confirms clear before emitting FP_PRESS.
+ * Returns 1 if stale pocket was cleared and IPC delivered, 0 if already clear/no peer, <0 on error. */
+int  smart_aod_clear_stale_fp_pocket(smart_aod_ctx_t *ctx,
+                                     bool prox_valid, uint8_t live_prox_near,
+                                     bool lux_valid, float live_ambient_lux);
+
+/* Send 32B aod_ipc.sock DIJUN_AOD_CMD_FP_PRESS(8) or DIJUN_AOD_CMD_FP_RELEASE(9).
+ * When aod_enabled=0 && force_aod_off=0, temporarily unseals composer_vdi v->aod_force_off
+ * with FORCE_OFF(0) before FP_PRESS and re-seals FORCE_OFF(1) after FP_RELEASE.
+ * Returns 1 if delivered to >=1 peer socket, 0 if peer absent/EAGAIN, <0 on invalid arg or blocked. */
+int  smart_aod_send_fp_ipc(smart_aod_ctx_t *ctx, bool pressed);
 
 #ifdef __cplusplus
 }

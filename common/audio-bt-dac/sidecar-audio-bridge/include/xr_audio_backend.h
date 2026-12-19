@@ -29,16 +29,44 @@ extern "C" {
 
 #define XR_AUDIO_ROUTE_XML_ODM          "/odm/etc/audio/sku_xring/audio_route_config.xml"
 #define XR_AUDIO_ROUTE_XML_VENDOR       "/vendor/etc/audio/phone/audio_route_config.xml"
-#define XR_AUDIO_BRIDGE_BUILD_TAG       "mod11-w5-audio-dp-mi2s0-20261206"
+#define XR_AUDIO_BRIDGE_BUILD_TAG       "r8r6-audio-r2-20261217"
+#define XR_AUDIO_BACKEND_REV            "r8r7-audio-20261217"
+#define XR_AUDIO_SPK_SOFT_SETTLE_MS     10u
+#define XR_AUDIO_SPK_SOFT_RAMP_STEPS    8u
+#define XR_AUDIO_SET_ROUTE_WAIT_MS      25u
 #define XR_AUDIO_DIAG_LOG_DEFAULT       "/data/vendor/audio_vdi_diag.log"
 #define XR_DP_AUDIO_POLICY_DEFAULT      "/data/vendor/dijun/dp_audio_policy.conf"
 #define XR_DP_AUDIO_STATE_DEFAULT       "/data/vendor/dijun/dp_audio.state"
 #define XR_AUDIO_DP_MAX_CH              8u
 #define XR_AUDIO_PROFILE_CONF_DEFAULT   "/data/vendor/dijun/audio_profile.conf"
+#define XR_AUDIO_EFFECTS_CONF_DEFAULT   "/data/vendor/dijun/audio_effects.conf"
+#define XR_AUDIO_SEED_VERSION_DEFAULT   "/data/vendor/dijun/audio_seed.version"
+#define XR_AUDIO_SEED_VERSION           2u
 #define XR_AUDIO_RUNTIME_STATE_DEFAULT  "/data/vendor/dijun/audio_runtime.state"
+#define XR_AUDIO_PNP_STATE_DEFAULT      "/data/vendor/dijun/audio_pnp.state"
 #define XR_AUDIO_DIAG_CAP_BYTES         (256u * 1024u)
 #define XR_AUDIO_PCM_DEV_INCALL_REC     15u /* audio_resource_config.xml:33 <device name="record incall" id="15"/> */
 #define XR_AUDIO_PCM_DEV_USB_DAC_BASE   0x100u
+#define XR_AUDIO_USB_PCM_PERIOD_COUNT   6u  /* R4-A2: 6 periods (120ms @ 20ms) steady-state USB jitter cushion */
+
+/* OS4 libtinyalsav2.so mixer_ctl_get_type() enum ABI (verified via disassembly: kernel type - 1) */
+#define XR_MIXER_CTL_TYPE_BOOL          0
+#define XR_MIXER_CTL_TYPE_INT           1
+#define XR_MIXER_CTL_TYPE_ENUM          2
+#define XR_MIXER_CTL_TYPE_BYTE          3
+#define XR_MIXER_CTL_TYPE_IEC958        4
+#define XR_MIXER_CTL_TYPE_INT64         5
+#define XR_MIXER_CTL_TYPE_UNKNOWN       6
+
+/* R3.5.7-C pop-free Type-C switching & latency tuning (3a/3b):
+ * - zero pre-roll lets CS35L43 SmartPA (speaker/earpiece, 40ms) or a freshly powered USB DAC
+ *   charge pump (30ms) reach steady state before the first non-zero sample;
+ * - fade-in is a linear 0.0 -> 1.0 ramp (>=30ms) applied after SpatialDap + speaker DSP;
+ * - deferred USB attach throttle compressed from 35ms -> 10ms. */
+#define XR_AUDIO_POP_GUARD_PREROLL_SPK_MS        40u
+#define XR_AUDIO_POP_GUARD_PREROLL_USB_MS        30u
+#define XR_AUDIO_POP_GUARD_FADE_MS               30u
+#define XR_AUDIO_USB_DEFERRED_ATTACH_THROTTLE_MS 10ull
 
 /* baseline-T4: Stock Xiaomi OS4.0.5.0 dual CS35L43 hardware gains (18 / 18 dB, 409 / 409 == 0.00 dB),
  * unlocked STRICTLY AND ONLY when BOTH real factory persist CAL_R ([6500..14000] from
@@ -131,6 +159,20 @@ struct xr_audio_stream {
     uint32_t dp_be_ch;            /* Negotiated FK_XR_MI2S0_RX BE channels (1..8) */
     uint32_t dp_be_pcm_fmt;       /* Negotiated FK_XR_MI2S0_RX enum pcm_format (0/1/3/4) */
     bool     uses_shared_cap;     /* true iff multiplexed over ctx->shared_cap_pcm (pcmC0D2c) */
+    bool     cap_needs_prepare;   /* true only after STOP_CAPTURE so fresh opens keep R2 first-read prepare */
+    bool     cap_inflight;        /* R3.5.7-H: true while pull_capture holds hardware outside stream_lock */
+    bool     render_inflight;     /* R8-r5: true while commit_render runs blocking HW write outside stream_lock */
+    bool     render_needs_prepare;/* R8-r5: deferred pcm_prepare/DROP from FLUSH/START while render_inflight */
+    bool     render_io_pcm_close_pending; /* true iff tinyalsa_pcm was detached while render_inflight */
+    bool     render_io_usb_fd_close_pending; /* true iff usb_dac_fd was detached while render_inflight */
+    uint32_t render_epoch;        /* R8-r5: incremented on route/handle/stop/flush/close to fence stale writes */
+    void    *render_io_pcm;       /* pinned tinyalsa handle during unlocked write (closed on return if detached) */
+    int      render_io_usb_fd;    /* pinned usb_dac_fd during unlocked write (-1 if none) */
+    bool     render_io_is_card0;  /* R8-r6: true while render_io_pcm occupies a card0 playback FE (until close done) */
+    uint32_t render_io_card0_dev; /* R8-r6: card0 playback FE device id pinned by render_io_pcm */
+    uint32_t render_io_pin_cnt;   /* R8-r6: protects render_io_pcm/usb_fd during concurrent interrupt_render_io */
+    bool     render_io_abort;     /* R8-r6: atomic abort flag for in-flight shutdown interrupt */
+    bool     bp_preroute_drain_pending; /* R8-r6: emit 1-period zero drain once pre-route fade completes */
     bool     running;
     bool     paused;
     bool     muted;
@@ -151,7 +193,9 @@ struct xr_audio_stream {
     int32_t  usb_dac_card_idx;    /* >= 1 when routed directly to external USB DAC card */
     int      usb_dac_fd;          /* direct /dev/snd/pcmC<N>D0p fd when opened via ioctl */
     uint32_t usb_dac_alsa_fmt;    /* DIJUN_ALSA_FMT_* */
+    uint32_t ring_sample_fmt;     /* immutable SHM ring container format (DIJUN_ALSA_FMT_*) */
     uint32_t dop_dsd_rate;        /* 0=PCM, 64=DSD64 DoP, 128=DSD128 DoP, 256=Native DSD */
+    uint64_t usb_migrate_last_try_ms; /* rate-limiter for deferred USB card1+ attach */
     int32_t  usb_adc_card_idx;    /* >= 1 when capturing from external USB headset mic pcmC<N>D0c */
     int      usb_adc_fd;          /* direct /dev/snd/pcmC<N>D0c fd */
     uint32_t usb_adc_hw_rate;     /* USB mic hardware capture rate (48000 / 44100 / 16000) */
@@ -164,9 +208,38 @@ struct xr_audio_stream {
     bool     first_write_logged;
     uint32_t write_err_log_count;
     int32_t  last_write_err;
+    uint32_t cap_err_streak;
+    uint32_t cap_epoch;           /* R4P8-A1 R2: incremented on START/STOP/CLOSE to fence stale pulls */
+    uint32_t cap_period_frames;   /* opened ALSA period_size for bounded single-period pcm_readi */
+    uint64_t cap_last_err_log_ms;
+    uint64_t cap_last_reopen_ms;
     float    limiter_env_gain;    /* per-stream smooth peak envelope gain [0.0..1.0] */
     struct dijun_spk_dsp_state spk_dsp;
     struct dijun_src48_state   src48;
+    /* R3.5.7-C unified pop guard: pending digital-zero pre-roll frames on the active output
+     * handle + lookahead sync hold so the first emerging non-zero sample ramps cleanly from 0. */
+    uint32_t pop_guard_preroll_frames;
+    uint32_t pop_guard_ramp_hold_frames;
+    uint32_t pop_guard_fade_ms;
+    uint32_t pop_guard_last_preroll_ms;
+    uint64_t pop_guard_arms;
+    uint64_t pop_guard_preroll_emitted;
+    uint64_t pop_guard_dropped_frames;
+};
+
+struct xr_audio_ctx;
+
+/* Optional telephony AIDL transport hooks (NULL in production -> built-in libbinder_ndk;
+ * injectable in offline host tests to reproduce slow 150ms+ Binder RPCs under TSan). */
+struct xr_bndk_ops {
+    void *user_ctx;
+    bool (*ensure_ready)(struct xr_audio_ctx *ctx, void *user_ctx);
+    int  (*set_telephony_patch)(struct xr_audio_ctx *ctx, uint32_t route_id, void *user_ctx);
+    int  (*reset_telephony_patch)(struct xr_audio_ctx *ctx, void *user_ctx);
+    int  (*switch_audio_mode)(struct xr_audio_ctx *ctx, int32_t mode, void *user_ctx);
+    int  (*set_voice_volume)(struct xr_audio_ctx *ctx, float vol, void *user_ctx);
+    int  (*set_mic_mute)(struct xr_audio_ctx *ctx, bool muted, void *user_ctx);
+    void (*release)(struct xr_audio_ctx *ctx, void *user_ctx);
 };
 
 struct xr_audio_ctx {
@@ -216,6 +289,41 @@ struct xr_audio_ctx {
     int32_t  cfg_bt_sco;
     int32_t  active_tel_patch_id;
 
+    /* R3.5.7-H async telephony AIDL worker: runs slow Binder RPCs holding ZERO locks so
+     * COMMIT_RENDER / SET_ROUTE / SET_CALL_MODE never stall on 150-200ms Binder IPC.
+     * Strict global lock order:
+     *   stream_lock -> profile_lock -> cap_hw_lock -> bt_*.lock -> bndk_lock -> g_dsp_reprobe_mu -> g_br_diag_mu */
+    const struct xr_bndk_ops *bndk_ops;
+    pthread_mutex_t bndk_lock;
+    pthread_cond_t  bndk_cv;
+    pthread_cond_t  bndk_idle_cv;
+    pthread_t       bndk_tid;
+    bool            bndk_worker_started;
+    bool            bndk_stop;
+    bool            bndk_busy;
+    bool            bndk_incall_pending;      /* atomic: async IN_CALL setup in flight */
+    bool            bndk_stopping;            /* atomic: set in deinit prior to worker join */
+    bool            bndk_lib_missing;         /* atomic: true ONLY when libbinder_ndk.so / symbols absent */
+    bool            alsa_fallback_active;     /* atomic: true while ALSA dev=6 incall handles/routes active */
+    bool            bndk_worker_in_call;      /* worker-private */
+    bool            bndk_worker_patch_active; /* worker-private */
+    bool            bndk_worker_ready_once;   /* worker-private */
+    uint64_t        bndk_last_probe_fail_ms;  /* worker-private: bounded retry backoff for checkService */
+    uint32_t        bndk_worker_applied_mode; /* worker-private */
+    uint32_t        bndk_worker_applied_route;/* worker-private */
+    uint32_t        bndk_dirty_flags;         /* protected by bndk_lock */
+    uint64_t        bndk_desired_gen;         /* protected by bndk_lock */
+    uint64_t        bndk_applied_gen;         /* protected by bndk_lock */
+    uint32_t        bndk_desired_mode;        /* protected by bndk_lock */
+    uint32_t        bndk_desired_route;       /* protected by bndk_lock */
+    uint32_t        bndk_desired_voice_vol_q20; /* protected by bndk_lock */
+    bool            bndk_desired_mic_muted;   /* protected by bndk_lock */
+    uint32_t        bndk_applied_mode;        /* protected by bndk_lock (read/write under bndk_lock) */
+    uint32_t        bndk_applied_route;       /* protected by bndk_lock (read/write under bndk_lock) */
+    int32_t         bndk_applied_sink_cfg;    /* worker-private */
+    uint32_t        bndk_applied_voice_vol_q20; /* worker-private */
+    bool            bndk_applied_mic_muted;   /* worker-private */
+
     /* Function pointers from libtinyalsav2.so, libaudioroute.so & libbinder_ndk.so */
     void *(*fn_chk_svc)(const char *instance);
     void *(*fn_pcm_open)(unsigned int card, unsigned int device, unsigned int flags, const void *cfg);
@@ -225,10 +333,22 @@ struct xr_audio_ctx {
     int   (*fn_pcm_readi)(void *pcm, void *data, unsigned int frame_count);
     const char *(*fn_pcm_get_error)(const void *pcm);
     int   (*fn_pcm_prepare)(void *pcm);
+    int   (*fn_pcm_state)(void *pcm);
+    int   (*fn_pcm_start)(void *pcm);
+    int   (*fn_pcm_stop)(void *pcm);
+    int   (*fn_pcm_wait)(void *pcm, int timeout_ms);
 
     void *(*fn_mixer_open)(unsigned int card);
     void  (*fn_mixer_close)(void *mixer);
     void *(*fn_mixer_get_ctl_by_name)(void *mixer, const char *name);
+    unsigned int (*fn_mixer_get_num_ctls)(const void *mixer);
+    void *(*fn_mixer_get_ctl)(void *mixer, unsigned int id);
+    const char *(*fn_mixer_ctl_get_name)(const void *ctl);
+    int   (*fn_mixer_ctl_get_type)(const void *ctl);
+    unsigned int (*fn_mixer_ctl_get_num_values)(const void *ctl);
+    int   (*fn_mixer_ctl_get_range_min)(const void *ctl);
+    int   (*fn_mixer_ctl_get_range_max)(const void *ctl);
+    int   (*fn_mixer_ctl_set_percent)(void *ctl, unsigned int id, int percent);
     int   (*fn_mixer_ctl_get_value)(void *ctl, unsigned int id);
     int   (*fn_mixer_ctl_set_value)(void *ctl, unsigned int id, int value);
     int   (*fn_mixer_ctl_set_array)(void *ctl, const void *array, size_t count);
@@ -240,7 +360,18 @@ struct xr_audio_ctx {
     void  (*fn_ar_free)(void *ar);
     int   (*fn_ar_apply_and_update)(void *ar, const char *name);
     int   (*fn_ar_reset_and_update)(void *ar, const char *name);
+    int   (*fn_usb_ioctl)(int fd, unsigned long req, void *arg);
+    int   (*fn_usb_poll)(int fd, short events, int timeout_ms, short *out_revents);
 
+    /* Top-level serialization lock for ctx->streams[], active routes, and USB/card0 handles.
+     * Strict global lock order:
+     *   stream_lock -> profile_lock -> cap_hw_lock -> bt_*.lock -> bndk_lock -> g_dsp_reprobe_mu -> g_br_diag_mu */
+    pthread_mutex_t stream_lock;
+    pthread_cond_t  cap_inflight_cv;    /* paired with stream_lock */
+    pthread_cond_t  render_inflight_cv; /* paired with stream_lock (CLOCK_MONOTONIC) */
+    bool            render_io_abort_all;/* R8-r6: atomic shutdown abort latch checked under stream_lock */
+    bool            spk_amp_soft_pending; /* R8-r5: CS35L43 enabled muted; ramp to target after 1st zero period */
+    uint64_t        spk_amp_soft_armed_ms; /* R8-r7: monotonic ms when CS35L43 was enabled muted for settle guard */
     struct xr_audio_stream streams[XR_MAX_AUDIO_STREAMS];
 
     /* Diagnostic & verification counters */
@@ -248,6 +379,26 @@ struct xr_audio_ctx {
     uint64_t stat_captured_frames;
     uint64_t stat_incall_rec_frames;
     uint64_t stat_bit_perfect_frames;
+    uint64_t stat_usb_inline_fallbacks;
+    uint64_t stat_usb_hot_migrations;
+    uint64_t stat_pop_guard_arms;
+    uint64_t stat_pop_guard_preroll_frames;
+    uint64_t stat_pop_guard_dropped_frames;
+    uint64_t stat_pop_guard_spatial_dap_resets;
+    uint64_t stat_bndk_enqueued;
+    uint64_t stat_bndk_coalesced;
+    uint64_t stat_bndk_executed;
+    uint64_t stat_bndk_dedup_skips;
+    uint64_t stat_bndk_max_rpc_ms;
+    uint64_t stat_card0_call_eio_recovers;
+    uint64_t stat_usb_mixer_inits;
+    uint64_t stat_usb_mixer_muted_ctls;
+    uint64_t stat_usb_mixer_norm_ctls;
+    uint64_t stat_usb_eagain_retries;
+    uint64_t stat_usb_poll_hup_aborts;
+    int32_t  usb_mixer_logged_card;
+    uint32_t audio_seed_version;
+    uint32_t route_switch_waiters; /* atomic: preempts -EAGAIN poll so SET_ROUTE/CLOSE never stalls */
     uint64_t stat_clipped_samples;
     uint64_t stat_soft_limited_samples;
     uint32_t stat_max_speaker_peak;
@@ -305,6 +456,25 @@ struct xr_audio_ctx {
     uint32_t                       shared_cap_rate;
     uint32_t                       shared_cap_ch;
     uint32_t                       shared_cap_refs;
+    uint32_t                       shared_cap_period_frames;
+    uint32_t                       shared_cap_err_streak;
+    uint64_t                       shared_cap_last_err_log_ms;
+    uint64_t                       shared_cap_last_reopen_ms;
+
+    /* R4P8-A1 R2: Persistent card0 mixer cache, input ctl skip/diff, fixed-rate cache & epoch stats */
+    pthread_mutex_t                card0_mixer_lock; /* lock order: cap_hw_lock -> bt_*.lock -> card0_mixer_lock -> bndk_lock */
+    void                          *card0_mixer;
+    void                        *(*card0_mixer_opened_by)(unsigned int);
+    void                         (*card0_mixer_closer)(void *);
+    bool                           in_ctl_synced;
+    bool                           in_ctl_force_resync;
+    uint32_t                       in_ctl_route;
+    uint32_t                       in_ctl_dev;
+    uint32_t                       cap_hw_rate_cached[4];
+    uint64_t                       stat_card0_mixer_opens;
+    uint64_t                       stat_in_ctl_skips;
+    uint64_t                       stat_cap_epoch_drops;
+    uint64_t                       stat_cap_peer_epoch_drops;
 
     /* W47 BT Audio Offload + LHDC V5 Grand Slam contexts */
     struct xr_btaudio_offload_ctx   bt_offload;
@@ -312,6 +482,11 @@ struct xr_audio_ctx {
     bool                            bt_offload_suspended_by_call;
     bool                            bt_lhdcv5_suspended_by_call;
     struct dijun_bt_lhdcv5_open_req saved_lhdcv5_open_req;
+
+    /* R4P10-W6 / S2: Single authoritative BT Spatializer <-> DAX3 mutex state (connection token + epoch) */
+    struct dijun_audio_spatial_mutex_cfg spatial_mutex;
+    uint64_t                             spatial_mutex_owner_token;
+    uint32_t                             spatial_mutex_epoch;
 };
 
 uint32_t xr_audio_select_pcm_device(bool is_capture, uint32_t stream_flags, uint32_t call_mode);
@@ -337,6 +512,9 @@ int  xr_audio_configure_dp_mi2s0_be(struct xr_audio_ctx *ctx,
                                     uint32_t *out_ch, uint32_t *out_pcm_fmt);
 void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force);
 void xr_audio_write_runtime_state(struct xr_audio_ctx *ctx);
+int  xr_audio_migrate_legacy_confs_once(const char *profile_path,
+                                        const char *effects_path,
+                                        const char *marker_path);
 
 int  xr_audio_init(struct xr_audio_ctx *ctx, bool mock_mode);
 void xr_audio_deinit(struct xr_audio_ctx *ctx);
@@ -356,13 +534,40 @@ int  xr_audio_commit_render(struct xr_audio_ctx *ctx, uint32_t stream_id,
 int  xr_audio_pull_capture(struct xr_audio_ctx *ctx, uint32_t stream_id,
                            uint32_t req_frames, struct dijun_audio_xfer_resp *resp);
 int  xr_audio_set_route(struct xr_audio_ctx *ctx, uint32_t route_id);
+int  xr_audio_set_route_ex(struct xr_audio_ctx *ctx, uint32_t route_id, uint32_t wait_inflight_ms);
+bool xr_audio_has_render_inflight(struct xr_audio_ctx *ctx);
+void xr_audio_preempt_render_for_route(struct xr_audio_ctx *ctx);
+bool xr_audio_has_bp_preroute_drain(struct xr_audio_ctx *ctx);
+void xr_audio_drain_bp_preroute_silence(struct xr_audio_ctx *ctx);
+void xr_audio_interrupt_render_io(struct xr_audio_ctx *ctx);
 int  xr_audio_set_call_mode(struct xr_audio_ctx *ctx, uint32_t call_mode);
+int  xr_audio_set_call_mode_with_route(struct xr_audio_ctx *ctx, uint32_t call_mode, uint32_t route_id);
+void xr_audio_set_bndk_ops(struct xr_audio_ctx *ctx, const struct xr_bndk_ops *ops);
+int  xr_audio_wait_bndk_idle(struct xr_audio_ctx *ctx, uint32_t timeout_ms);
 
 /* Post-W48 Audio Profile, Anti-Pop Pre-Route Mute & USB DAC Bit-Perfect APIs */
 int  xr_audio_set_profile(struct xr_audio_ctx *ctx, const struct dijun_audio_profile_cfg *cfg);
 void xr_audio_get_profile(struct xr_audio_ctx *ctx, struct dijun_audio_profile_cfg *out);
 int  xr_audio_pre_route_mute(struct xr_audio_ctx *ctx, const struct dijun_audio_preroute_mute_req *req);
+int  xr_audio_pre_route_mute_ex(struct xr_audio_ctx *ctx,
+                                const struct dijun_audio_preroute_mute_req *req,
+                                uint32_t *out_drain_ms);
 int  xr_audio_get_usb_dac_state(struct xr_audio_ctx *ctx, struct dijun_usb_dac_state_resp *out);
+
+/* R4P10-W6 / S2: Single authoritative BT Spatializer <-> DAX3 acoustic mutex */
+int  xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
+                                      const struct dijun_audio_spatial_mutex_cfg *req,
+                                      uint32_t peer_pid,
+                                      uint64_t owner_token,
+                                      struct dijun_audio_spatial_mutex_cfg *out);
+int  xr_audio_set_spatial_mutex(struct xr_audio_ctx *ctx,
+                                const struct dijun_audio_spatial_mutex_cfg *req,
+                                uint32_t peer_pid,
+                                struct dijun_audio_spatial_mutex_cfg *out);
+void xr_audio_get_spatial_mutex(struct xr_audio_ctx *ctx,
+                                struct dijun_audio_spatial_mutex_cfg *out);
+void xr_audio_release_spatial_mutex_by_token(struct xr_audio_ctx *ctx, uint64_t owner_token);
+void xr_audio_release_spatial_mutex_on_reap(struct xr_audio_ctx *ctx, uint32_t peer_pid);
 
 #ifdef __cplusplus
 }

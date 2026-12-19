@@ -52,7 +52,7 @@ P3_INC = HMOS_BASE / "phase3-m6-modem-20261119/include"
 OS4_ODM_IMG = WORKSPACE / "local-byof/vendor-ota/partitions-4.0.5.0/odm.img"
 
 # Toolchains
-CLANG_BIN = Path(os.environ.get("UNIOHOS_LLVM_BIN", str(HOME / "uniohos-toolchains/llvm/bin")))
+CLANG_BIN = Path(os.environ.get("UNIOHOS_LLVM_BIN", str(HOME / "paeonia-toolchains/llvm/bin")))
 LLVM_STRIP = CLANG_BIN / "llvm-strip"
 LLVM_READELF = CLANG_BIN / "llvm-readelf"
 LLVM_OBJDUMP = CLANG_BIN / "llvm-objdump"
@@ -67,7 +67,7 @@ NDK_CXX = NDK_BIN / "aarch64-linux-android35-clang++"
 
 # Prefer erofs-utils 1.9.4 (same as npu_runtime.erofs), fallback to workspace toolchain 1.8.5
 def pick_erofs_bin(name: str, sub: str) -> Path:
-    env_dir = os.environ.get("UNIOHOS_EROFS_BIN", "")
+    env_dir = os.environ.get("PAEONIA_EROFS_BIN", "").strip() or os.environ.get("UNIOHOS_EROFS_BIN", "").strip()
     if env_dir:
         for cand in (Path(env_dir) / name, Path(env_dir) / sub / name):
             if cand.is_file() and os.access(cand, os.X_OK):

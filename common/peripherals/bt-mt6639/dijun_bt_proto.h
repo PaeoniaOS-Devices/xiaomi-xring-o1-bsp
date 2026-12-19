@@ -49,12 +49,42 @@ extern "C" {
 #define HCI_PKT_ISO     0x05U
 
 /* Common HCI Event / Opcode / Status constants */
-#define HCI_EVT_CMD_COMPLETE   0x0eU
-#define HCI_EVT_CMD_STATUS     0x0fU
-#define HCI_ERR_SUCCESS        0x00U
-#define HCI_ERR_UNKNOWN_CMD    0x01U
-#define HCI_OP_NOP             0x0000U
-#define HCI_OP_RESET           0x0c03U
+#define HCI_EVT_CMD_COMPLETE     0x0eU
+#define HCI_EVT_CMD_STATUS       0x0fU
+#define HCI_EVT_HARDWARE_ERROR   0x10U
+#define HCI_ERR_SUCCESS          0x00U
+#define HCI_ERR_UNKNOWN_CMD      0x01U
+#define HCI_ERR_HARDWARE_FAILURE 0x03U
+#define HCI_OP_NOP               0x0000U
+#define HCI_OP_RESET             0x0c03U
+
+/*
+ * SEC-2 synchronous backend-open handshake (pre-H4 stream on dijun.bt.h4).
+ * Lead byte 0x44 ('D') is strictly disjoint from valid H4 indicators (0x01..0x05),
+ * preserving 100% compatibility with 0-byte POWER_ON probes and raw H4 clients.
+ *   Request : "DBH1" (0x44 0x42 0x48 0x31)
+ *   Success : "DBOK" (0x44 0x42 0x4f 0x4b) -> socket transitions to raw H4 stream
+ *   Failure : "DBE" <errno_u8>             -> backend open failed; client closes cleanly
+ */
+#define DIJUN_BT_HS_LEN               4U
+#define DIJUN_BT_HS_REQ_0             0x44U /* 'D' */
+#define DIJUN_BT_HS_REQ_1             0x42U /* 'B' */
+#define DIJUN_BT_HS_REQ_2             0x48U /* 'H' */
+#define DIJUN_BT_HS_REQ_3             0x31U /* '1' */
+#define DIJUN_BT_HS_OK_0              0x44U /* 'D' */
+#define DIJUN_BT_HS_OK_1              0x42U /* 'B' */
+#define DIJUN_BT_HS_OK_2              0x4fU /* 'O' */
+#define DIJUN_BT_HS_OK_3              0x4bU /* 'K' */
+#define DIJUN_BT_HS_ERR_0             0x44U /* 'D' */
+#define DIJUN_BT_HS_ERR_1             0x42U /* 'B' */
+#define DIJUN_BT_HS_ERR_2             0x45U /* 'E' */
+#define DIJUN_BT_HS_TIMEOUT_MS        1000U
+#define DIJUN_BT_FAULT_HOLD_DEFAULT_MS 0U   /* 0 = hold until peer close, new peer, or signal */
+#define DIJUN_BT_FAULT_HOLD_MAX_MS    600000U
+
+#define DIJUN_BT_HW_ERR_BACKEND_IO    0x01U
+#define DIJUN_BT_HW_ERR_OPEN_FAIL     0x02U
+#define DIJUN_BT_HW_ERR_TX_TIMEOUT    0x03U
 
 /*
  * Exact .115 libhci_interface_service_1.0.z.so <-> libbt_vendor.z.so ABI
@@ -140,6 +170,25 @@ static inline void dijun_bt_build_fc72_frame(uint8_t out[DIJUN_BT_FC72_H4_LEN]) 
     out[5] = 0x00U;
     out[6] = 0x80U;
     out[7] = 0x00U;
+}
+
+/* Writes standard Bluetooth Core HCI Hardware Error event (Vol 4 Part E s7.7.16). */
+static inline void dijun_bt_build_hw_error(uint8_t hw_code, uint8_t out[4]) {
+    out[0] = HCI_PKT_EVENT;
+    out[1] = HCI_EVT_HARDWARE_ERROR;
+    out[2] = 0x01U;
+    out[3] = hw_code;
+}
+
+/* Writes standard 7-byte HCI Command Complete event with explicit status code. */
+static inline void dijun_bt_build_cc_status(uint16_t opcode, uint8_t status, uint8_t out[7]) {
+    out[0] = HCI_PKT_EVENT;
+    out[1] = HCI_EVT_CMD_COMPLETE;
+    out[2] = 0x04U;
+    out[3] = 0x01U;
+    out[4] = (uint8_t)(opcode & 0xffU);
+    out[5] = (uint8_t)(opcode >> 8);
+    out[6] = status;
 }
 
 #ifdef __cplusplus

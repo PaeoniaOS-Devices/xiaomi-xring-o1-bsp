@@ -53,6 +53,9 @@ struct mock_commit {
 	unsigned int mul_matrix_enable;
 	unsigned int color_matrix_blob;
 	unsigned int color_matrix_enable;
+	unsigned int post_3dlut_blob;
+	unsigned int post_3dlut_enable;
+	int post_3dlut_en_seen;
 	int update_en_seen;
 	unsigned int update_en;
 	int crtc_ext_seen;
@@ -66,6 +69,10 @@ struct mock_commit {
 	int plane_sharefd_seen[MOCK_MAX_PLANES];
 	int32_t plane_sharefds[MOCK_MAX_PLANES];
 	unsigned int plane_rotations[MOCK_MAX_PLANES];
+	int plane_alpha_seen[MOCK_MAX_PLANES];
+	unsigned int plane_alpha[MOCK_MAX_PLANES];
+	int plane_blend_mode_seen[MOCK_MAX_PLANES];
+	unsigned int plane_blend_mode[MOCK_MAX_PLANES];
 	uint32_t plane_src_x[MOCK_MAX_PLANES];
 	uint32_t plane_src_y[MOCK_MAX_PLANES];
 	uint32_t plane_src_w[MOCK_MAX_PLANES];
@@ -74,6 +81,8 @@ struct mock_commit {
 	int32_t plane_dst_y[MOCK_MAX_PLANES];
 	uint32_t plane_dst_w[MOCK_MAX_PLANES];
 	uint32_t plane_dst_h[MOCK_MAX_PLANES];
+	int plane_rch_id_seen[MOCK_MAX_PLANES];
+	uint32_t plane_rch_id_val[MOCK_MAX_PLANES];
 	int plane_cmdlist_seen[MOCK_MAX_PLANES];
 	uint32_t plane_cmdlist_rch[MOCK_MAX_PLANES];
 	unsigned int plane_y2r_en[MOCK_MAX_PLANES];
@@ -82,6 +91,8 @@ struct mock_commit {
 	unsigned int plane_scaler_blob[MOCK_MAX_PLANES];
 	unsigned int plane_tm_en[MOCK_MAX_PLANES];
 	unsigned int plane_tm_blob[MOCK_MAX_PLANES];
+	unsigned int plane_lut3d_en[MOCK_MAX_PLANES];
+	unsigned int plane_lut3d_blob[MOCK_MAX_PLANES];
 	unsigned int wb_conn_obj;
 	unsigned int wb_crtc_id;
 	unsigned int wb_fb_id;
@@ -157,28 +168,46 @@ struct mock_state {
 	int netlink_pipe_wr;
 	int netlink_open_calls;
 	int dp_extended_conf_present;
-	char dp_extended_conf_text[128];
+	char dp_extended_conf_text[4096];
+	int dp_mirror_mode_conf_present;
+	char dp_mirror_mode_conf_text[4096];
+	int mock_dp_mirror_param_present;
+	char mock_dp_mirror_param_val[64];
+	int mock_fp_theme_param_present;
+	char mock_fp_theme_param_val[64];
+	int mock_aod_enable_param_present;
+	char mock_aod_enable_param_val[64];
+	int mock_native_aod_disable_present;
+	int mock_backlight_write_sleep_ms;
+	int mock_backlight_nonzero_writes;
+	int mock_backlight_zero_writes;
+	uint32_t mock_backlight_last_nonzero_hw;
 	int dp_edid_has_cea_audio;
 	int dp_audio_writes;
+	unsigned int dp_commit_count;
 	char dp_audio_state_text[256];
 
 	/* Overlay policy file (/data/vendor/dijun/dpu_overlay.conf) mock */
 	int overlay_conf_present;
-	char overlay_conf_text[128];
+	char overlay_conf_text[4096];
 
 	/* LTPO optional modes config (/data/vendor/dijun/ltpo_modes.conf & /vendor/etc/display/ltpo_modes.conf) mock */
 	int ltpo_modes_conf_present;
-	char ltpo_modes_conf_text[512];
+	char ltpo_modes_conf_text[8192];
 	int ltpo_ro_modes_conf_present;
-	char ltpo_ro_modes_conf_text[512];
+	char ltpo_ro_modes_conf_text[8192];
 	int ltpo_modes_conf_eacces;
 	int mock_smart_aod_conf_present;
-	char mock_smart_aod_conf_text[256];
+	char mock_smart_aod_conf_text[4096];
 
 	/* LTPO Phase B: perf_daemon.status + ltpo_phaseb.state + NONBLOCK fault injection */
 	int perf_status_present;
 	uint64_t perf_status_age_ms;
-	char perf_status_text[512];
+	char perf_status_text[4096];
+	size_t mock_conf_read_off[32];
+	size_t mock_conf_short_read_chunk;
+	int mock_o2s_doze_ro_latch;
+	int mock_mi_doze_write_sleep_ms;
 	int ltpo_phaseb_state_writes;
 	char ltpo_phaseb_state_text[512];
 	int allow_seamless_vrr_nonblock;
@@ -205,8 +234,15 @@ struct mock_state {
 	int matrix_blob_created_seen;
 	struct dijun_dpu_csc_matrix_cfg last_y2r_blob_data;
 	int y2r_blob_created_seen;
+	struct dijun_dpu_2d_scaler_cfg last_scaler_blob_data;
 	int scaler_blob_created_seen;
 	int tm_blob_created_seen;
+	int lut3d_blob_created_seen;
+	int lut3d_blob_create_count;
+	uint32_t last_lut3d_blob_len;
+	int lut3d_blob_invalid_len_einvals;
+	int lut3d_blob_invalid_pad_einvals;
+	int mi_disp_feat_errno;
 
 	/* /dev/mi_display/disp_feature Peak HDR (feat 27) & SpatialDap Status (feat 34) mock */
 	int mi_disp_feat_present;
@@ -220,6 +256,11 @@ struct mock_state {
 	int spatial_dap_status_ioctl_calls;
 	int32_t spatial_dap_status_cur_val;
 	int spatial_dap_status_violation_on_bri0;
+	unsigned int dma_buf_sync_calls;
+	uint64_t last_dma_buf_sync_flags;
+	unsigned int hilog_mirror_calls;
+	unsigned int hilog_mirror_slot_calls[8];
+	char last_hilog_mirror[448];
 
 	/* VBlank mock */
 	int vblank_queue_calls;
@@ -270,6 +311,7 @@ struct mock_state {
 	int mock_omit_plane_rotation[MOCK_W38_TOTAL_PLANES];
 	uint32_t mock_plane_rot_mask[MOCK_W38_TOTAL_PLANES];
 	int mock_omit_plane_rch_id;
+	int mock_expose_open_source_rch_id;
 	int mock_omit_release_fence_prop;
 	int mock_aod_control_present;
 	int mock_aod_control_enabled;
@@ -278,6 +320,7 @@ struct mock_state {
 	int mock_mi_doze_present;
 	uint32_t mock_mi_doze_mode;
 	int mock_mi_doze_writes;
+	uint32_t mock_mi_doze_reset_bl_snapshot;
 
 	/* 内核 blob 生命周期、CRTC 状态、ADDFB2 与 10-RCH 门禁计数 */
 	uint8_t blob_state[MOCK_MAX_TRACKED_BLOBS]; /* 0=unused, 1=live, 2=destroyed */
@@ -316,10 +359,22 @@ struct mock_state {
 	/* W49G-T2: aod_service param & o2s mi,hwc-set-doze-brightness & disp_param mock */
 	int mock_aod_svc_param_present;
 	int mock_aod_svc_active;
+	int mock_unattended_param_present;
+	int mock_unattended_mode_active;
 	int mock_mi_hwc_doze_skip;
 	int mock_mi_disp_param_present;
 	int mock_mi_disp_param_writes;
+	int mock_mi_disp_param_errno;
 	char mock_mi_disp_param_last[64];
+	int mock_omit_post_3dlut_props;
+	int mock_mi_dc_writes;
+	int32_t mock_mi_dc_last;
+	int mock_mi_dc_bl_writes;
+	int32_t mock_mi_dc_bl_last;
+	int mock_mi_gir_writes;
+	int32_t mock_mi_gir_last;
+	int mock_mi_dbi_writes;
+	int32_t mock_mi_dbi_last;
 	int last_dsi_power_mode;
 
 	/* W49H cold-boot splash UOB1 & dumb FB mmap inspection mock */
@@ -350,9 +405,16 @@ void mock_enable_w38_dpu_dp(void);
 void mock_enable_os4_618_d1p(void);
 void mock_set_overlay_conf(const char *content);
 void mock_set_dp_extended_conf(const char *content);
+void mock_set_dp_mirror_mode_conf(const char *content);
+void mock_set_dp_mirror_param(const char *val);
+void mock_set_fp_theme_param(const char *val);
+void mock_set_backlight_write_sleep_ms(int ms);
+uint32_t mock_get_backlight_hw_tsan(void);
+int mock_get_backlight_writes_tsan(void);
 void mock_set_ltpo_modes_conf(const char *content);
 void mock_set_ltpo_ro_modes_conf(const char *content);
 void mock_set_smart_aod_conf(const char *content);
+void mock_set_native_aod_disable(int present);
 void mock_set_perf_status(const char *content, uint64_t age_ms);
 int mock_get_ltpo_phaseb_state(char *out, size_t cap);
 uint16_t mock_get_last_dsi_mode_hskew(void);

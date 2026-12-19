@@ -114,9 +114,39 @@ public:
     bool is_connected() const { return __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) >= 0; }
     bool was_preempted() const { return __atomic_load_n(&preempted_flag_, __ATOMIC_ACQUIRE) != 0; }
     void SetAbortFrameWait(bool abort, bool drop_socket = false);
+    /* R4-A4: Soft-abort ONLY an in-flight CAPTURE_STILL wait (e.g. Night multi-frame interrupted
+     * by physical lens switch) without closing sock_fd_ or disrupting QueueFrameZeroCopy. */
+    void SetAbortStillWait(bool abort);
+#if defined(DIJUN_HOST_UNITTEST)
+    bool TestAbortStillWait() const noexcept
+    {
+        return __atomic_load_n(&abort_still_wait_, __ATOMIC_ACQUIRE) != 0;
+    }
+#endif
 
 private:
+    struct PendingWaiter;
+
     int ConnectLocked(const char *socket_path);
+    void CloseSocketLocked(bool keep_last_aborted_sid, int wake_err = -ENOTCONN);
+    void UnlinkWaiterLocked(PendingWaiter *w);
+    int WaitRegisteredLocked(PendingWaiter *w, int timeout_ms);
+    int SendAndWaitRpc(
+        bool require_session,
+        uint16_t opcode,
+        const void *req_payload,
+        uint32_t req_len,
+        const int *tx_fds,
+        uint8_t tx_fd_count,
+        const uint8_t *tx_fd_roles,
+        uint16_t expected_op1,
+        uint16_t expected_op2,
+        struct dijun_sc_hdr40 *rhdr_out,
+        void *resp_payload,
+        size_t resp_cap,
+        int *rx_fds_out,
+        int timeout_ms,
+        uint64_t *sid_field_patch = nullptr);
 
     int WaitMatchingReply(
         uint16_t expected_op1,
@@ -128,8 +158,6 @@ private:
         int timeout_ms,
         uint32_t expected_seq = 0u);
 
-    void HandlePreemptEventLocked(const struct dijun_cam_preempt_evt &evt);
-
     int sock_fd_;
     int abort_efd_;
     uint64_t session_id_;
@@ -138,14 +166,23 @@ private:
     uint32_t seq_gen_;
     int preempted_flag_;
     int abort_frame_wait_;
+    int abort_still_wait_;
     int soft_aborted_inflight_;
+    bool reader_active_;
+    bool closing_;
+    int active_io_users_;
+    PendingWaiter *waiters_head_;
+    PendingWaiter *waiters_tail_;
     DijunCamPreemptCallback preempt_cb_;
     void *preempt_ctx_;
     DijunCamAvailableCallback avail_cb_;
     void *avail_ctx_;
     uint32_t last_synced_hald8_color_hash_;
     char last_sock_path_[108];
+    pthread_mutex_t tx_lock_;
     pthread_mutex_t io_lock_;
+    pthread_cond_t demux_cv_;
+    pthread_cond_t io_done_cv_;
 };
 
 #endif /* CAM_CLIENT_SESSION_H */

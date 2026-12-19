@@ -158,7 +158,7 @@ void TestColdBootSplashHandoffReclaimAndDailyWakeClean()
 	check(g_mock.last_dsi_commit.plane_fb == v.splash_fb_id[0],
 	      "S1: pre-client modeset preserves splash_fb_id[0] without black flash");
 
-	/* Frame 1 from RenderService / uniohos-bootanim: splash kept until 2nd frame latches */
+	/* Frame 1 from RenderService / paeonia-bootanim: splash kept until 2nd frame latches */
 	struct dijun_vdi_client_buffer cb{};
 	cb.fd = 99;
 	cb.width = 1440;

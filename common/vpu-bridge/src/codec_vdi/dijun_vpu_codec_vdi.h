@@ -110,6 +110,7 @@ _Static_assert(OMX_EventPortSettingsChanged == 3u,
 #define OMX_IndexExtCodecVideoHevc              0x6FA00007u
 #define OMX_IndexExtVideoColorspace             0x6FA00008u
 #define OMX_IndexExtOperatingRate               0x6FA00010u
+#define OMX_IndexParamControlRateSQR            0x6FA00024u /* libhcodec HEncoder::SetSQRMode / SetSqrParam */
 #define OMX_IndexExtGetChannelId                0x6FA0002Au
 /* .130 libhcodec.z.so HDecoder HDR static metadata indices (verified via llvm-objdump):
  * 0x6FA00031 MUST NOT alias OMX_IndexExtCodecVideoPortFormat, otherwise HDR10/HDR Vivid
@@ -235,6 +236,21 @@ typedef struct OMX_VIDEO_PARAM_BITRATETYPE {
     OMX_U32 eControlRate;
     OMX_U32 nTargetBitrate;
 } OMX_VIDEO_PARAM_BITRATETYPE;
+
+/* OpenHarmony HCodec SQR rate-control payload (0x6FA00024, 28 bytes).
+ * Layout verified against libhcodec.z.so HEncoder::SetSQRMode & SetSqrParam:
+ *   +0x0c sqrFactor, +0x10 maxBitrate (bps), +0x14 targetBitrate (bps),
+ *   +0x18 useTargetBitrate (bool: 0=maxBitrate, 1=targetBitrate). */
+typedef struct OMX_EXT_VIDEO_PARAM_SQR {
+    OMX_U32 nSize;
+    OMX_U32 nVersion;
+    OMX_U32 nPortIndex;
+    OMX_U32 sqrFactor;
+    OMX_U32 maxBitrate;
+    OMX_U32 targetBitrate;
+    OMX_U8  useTargetBitrate;
+    OMX_U8  reserved[3];
+} OMX_EXT_VIDEO_PARAM_SQR;
 
 typedef struct OMX_VIDEO_PARAM_AVCTYPE {
     OMX_U32 nSize;
@@ -444,6 +460,11 @@ _Static_assert(offsetof(OMX_BUFFERHEADERTYPE, pAppPrivate)== 0x20u, "pAppPrivate
 _Static_assert(offsetof(OMX_BUFFERHEADERTYPE, nTimeStamp) == 0x58u, "nTimeStamp @ +0x58");
 _Static_assert(offsetof(OMX_BUFFERHEADERTYPE, nFlags)     == 0x60u, "nFlags @ +0x60");
 _Static_assert(sizeof(OMX_VIDEO_PARAM_BITRATETYPE) == 20u, "BITRATETYPE == 20B");
+_Static_assert(sizeof(OMX_EXT_VIDEO_PARAM_SQR) == 28u, "PARAM_SQR == 28B");
+_Static_assert(offsetof(OMX_EXT_VIDEO_PARAM_SQR, sqrFactor) == 0x0cu, "sqrFactor @ +0x0c");
+_Static_assert(offsetof(OMX_EXT_VIDEO_PARAM_SQR, maxBitrate) == 0x10u, "maxBitrate @ +0x10");
+_Static_assert(offsetof(OMX_EXT_VIDEO_PARAM_SQR, targetBitrate) == 0x14u, "targetBitrate @ +0x14");
+_Static_assert(offsetof(OMX_EXT_VIDEO_PARAM_SQR, useTargetBitrate) == 0x18u, "useTargetBitrate @ +0x18");
 _Static_assert(sizeof(OMX_VIDEO_PARAM_AVCTYPE) == 108u, "AVCTYPE == 108B");
 _Static_assert(sizeof(OMX_VIDEO_CONFIG_BITRATETYPE) == 16u, "CONFIG_BITRATE == 16B");
 _Static_assert(sizeof(OMX_CONFIG_FRAMERATETYPE) == 16u, "CONFIG_FRAMERATE == 16B");

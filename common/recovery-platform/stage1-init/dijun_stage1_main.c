@@ -99,7 +99,7 @@ static void hold_watchdog_forever(const char *dev_dir, const char *reason) {
 
 int main(int argc, char **argv, char **envp) {
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
-        printf("dijun-stage1-init 1.0.0-uniohos (UFS by-name linker + BCB/DJBC 4-way router)\n");
+        printf("dijun-stage1-init 1.0.0-paeoniaos (UFS by-name linker + BCB/DJBC 4-way router)\n");
         return 0;
     }
     if (getpid() != 1) {
@@ -124,32 +124,16 @@ int main(int argc, char **argv, char **envp) {
     }
     const char *route_cmdline = cl_truncated ? "" : cmdline;
 
-    char slot_suffix[4] = "_b";
+    char slot_suffix[4] = "";
     int slot_fallback_warn = 0;
     stage1_slot_t slot = stage1_resolve_slot_suffix(route_cmdline, bootconfig,
                                                     slot_suffix, &slot_fallback_warn);
 
     /* Bug-Hunt & /lib/modules cnt==1 contract:
-     * When vendor_boot `/dijun-compat-v1/hmos-probe` is present on EITHER Slot A or Slot B,
-     * hand off immediately with ZERO preloaded .ko modules (including on
-     * `fastboot reboot recovery` / `bootmode=recovery` / `force_normal_boot=0`)!
-     * `hmos-probe` carries the full 147-module UFS+clock+reset+regulator closure,
-     * resolves `<part><slot_suffix>` dynamically, and pivots straight into
-     * `UniOHOS Recovery` without poisoning `g_acml_loaded == 23`. */
+     * Hand off to `/dijun-compat-v1/hmos-probe` ONLY when slot is explicitly verified
+     * as `_a` or `_b` (never on UNKNOWN or CONFLICT)! */
     int has_hmos_probe = (access("/dijun-compat-v1/hmos-probe", X_OK) == 0);
-    if ((slot == STAGE1_SLOT_A || slot == STAGE1_SLOT_B) && has_hmos_probe) {
-        if (slot_fallback_warn) {
-            if (access("/dev/kmsg", W_OK) == 0) {
-                kmsg_log("/dev", "WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
-            } else {
-                (void)mkdir(STAGE1_PRIV_DEV, 0755);
-                if (mount("tmpfs", STAGE1_PRIV_DEV, "tmpfs", MS_NOSUID, "size=4M,mode=0755") == 0) {
-                    (void)xring_populate_sysfs_dev_nodes("/sys", STAGE1_PRIV_DEV);
-                    kmsg_log(STAGE1_PRIV_DEV, "WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
-                    (void)umount2(STAGE1_PRIV_DEV, MNT_DETACH);
-                }
-            }
-        }
+    if ((slot == STAGE1_SLOT_A || slot == STAGE1_SLOT_B) && !slot_fallback_warn && has_hmos_probe) {
         (void)umount2("/sys", MNT_DETACH);
         (void)umount2("/proc", MNT_DETACH);
         char *hargv[] = { "/dijun-compat-v1/hmos-probe", NULL };
@@ -162,11 +146,11 @@ int main(int argc, char **argv, char **envp) {
     (void)mount("tmpfs", STAGE1_PRIV_DEV, "tmpfs", MS_NOSUID, "size=16M,mode=0755");
     (void)xring_populate_sysfs_dev_nodes("/sys", STAGE1_PRIV_DEV);
 
-    if (slot == STAGE1_SLOT_UNKNOWN) {
+    if (slot == STAGE1_SLOT_CONFLICT) {
         hold_watchdog_forever(STAGE1_PRIV_DEV, "FAIL_CLOSED: conflicting cmdline/bootconfig slot_suffix");
     }
-    if (slot_fallback_warn) {
-        kmsg_log(STAGE1_PRIV_DEV, "WARN: missing/invalid androidboot.slot_suffix, safe fallback to _b");
+    if (slot != STAGE1_SLOT_A && slot != STAGE1_SLOT_B) {
+        hold_watchdog_forever(STAGE1_PRIV_DEV, "FAIL_CLOSED: missing or invalid androidboot.slot_suffix");
     }
 
     /* Load 20-module UFS + Clock (xr-clk) + Watchdog PM Guard closure from isolated /stage1_modules */
@@ -211,11 +195,11 @@ int main(int argc, char **argv, char **envp) {
         (void)chmod("/newroot_rec", 0755);
         (void)mount("tmpfs", "/newroot_rec", "tmpfs", 0, "size=256M,mode=0755");
 
-        char rec_part[32] = "recovery_b";
+        char rec_part[32] = "";
         char rec_dev[160];
         if (stage1_format_slot_partition("recovery", plan.slot_suffix,
                                          rec_part, sizeof(rec_part)) != 0) {
-            snprintf(rec_part, sizeof(rec_part), "recovery_b");
+            hold_watchdog_forever(STAGE1_PRIV_DEV, "FAIL_CLOSED: cannot format recovery_<slot>");
         }
         snprintf(rec_dev, sizeof(rec_dev), STAGE1_PRIV_DEV "/block/by-name/%s", rec_part);
 

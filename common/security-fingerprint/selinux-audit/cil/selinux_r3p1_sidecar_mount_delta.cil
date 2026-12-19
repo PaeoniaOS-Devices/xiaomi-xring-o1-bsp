@@ -1,0 +1,242 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; R3.1 Minimal Retail & Developer CIL Delta: dijun_sidecar_init Day-0 Enforcing=1 Mount & Runtime Closure
+;;
+;; Root Cause (#337 real-silicon forensics on MAINLINE-FINAL-R3 clean /data boot):
+;;   dijun_sidecar_init crashed 172/172 times at dijun_sidecar_init.c:244:
+;;     mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) -> EACCES (errno=13)
+;;   Per Linux 6.18.32 fs/namespace.c:3983 -> security/selinux/hooks.c:2775-2788 (selinux_mount),
+;;   non-MS_REMOUNT mount() (including MS_REC|MS_SLAVE propagation change) checks FILE__MOUNTON
+;;   on the target inode before dispatching to do_change_type(). Post-switch_root "/" is system_b
+;;   EROFS root inode (NID 37, security.selinux=u:object_r:rootfs:s0, sb=labeledfs).
+;;
+;; Why #257 missed early fs-stage denials (zero dontaudit, da=0):
+;;   init.dijun.sidecar.cfg starts dijun_sidecar_init in "fs" stage, whereas
+;;   init.dijun.selinux_audit.cfg starts dijun_selinux_auditd in "post-fs-data" stage.
+;;   Early audit serials were dropped before ledger capture (R2 boot_1 started at serial 792,
+;;   R2 boot_2 started at serial 816, R3 Phase-1 boot_1 started at serial 497).
+;;
+;; Scope & Invariants (hardened in R2 adversarial revision):
+;;   - Appended strictly to vendor_common.cil (ZERO modifications to system*.cil; system*.cil.sha256 unchanged).
+;;   - ZERO use of broad dijun_sidecar_domain attribute (which expands to 34 domains including 22 unrelated
+;;     host/W40/W41r5/P3-container domains); every child rule explicitly targets ONLY the 11 Sidecar child domains.
+;;   - ZERO redundant permission bits relative to #305 R3 baseline (both Normal and Developer policies).
+;;   - ZERO typeattributeset mutations (preserves system.cil:63 hap_domain sock_file neverallow).
+;;   - Strict secilc35 neverallow parity: Normal NA=379 / NAX=27 (+0/+0), Dev NA=653 / NAX=36 (+0/+0).
+;;   - Strict xallow bucket parity: +0 (allowx entries extend existing 0xf5 / 0x54 driver buckets at VC:14757-14758).
+;;   - Security redlines preserved: dev_dri_file, dev_rpmb_file, dev_block_file:blk_file write/ioctl,
+;;     dev_block_volfile:blk_file, unlabeled, system_file:dir mounton, rootfs:dir write, data_parameters write,
+;;     and all 22 non-Sidecar W40/W41r5/thermd/hap_installd domains remain strictly contained.
+
+;; ============================================================================
+;; Section 1: Step 1..Step 6 Mount, Propagation, Virtual FS, Loop Transition & context= Closure
+;; ============================================================================
+;; dijun_sidecar_init.c:244 mount(NULL, "/", NULL, MS_REC|MS_SLAVE, NULL) -> rootfs:dir mounton
+(allow dijun_sidecar_init rootfs_40 (dir (mounton)))
+;; dijun_sidecar_init.c:547,901-967,1304-1319,1538-1540,1621-1629,1786-1787 (tmpfs root dirs)
+(allow dijun_sidecar_init tmpfs_40 (dir (add_name create mounton remove_name rmdir setattr write)))
+;; dijun_sidecar_init.c:1314 mount("proc", R/proc, "proc", ...)
+(allow dijun_sidecar_init proc_file_40 (filesystem (getattr mount unmount)))
+;; dijun_sidecar_init.c:1625 mount("devpts", R/dev/pts, "devpts", ...) (getattr already allowed in #305)
+(allow dijun_sidecar_init devpts_40 (filesystem (mount unmount)))
+;; dijun_sidecar_init.c:1888 mount("binder", R/dev/binderfs, "binder", 0, "stats=global")
+(allow dijun_sidecar_init dijun_sidecar_binder_dev (filesystem (getattr mount unmount)))
+;; Defensive self-associate for genfscon binder "/" (matches dijun_nsfs_file precedent)
+(allow dijun_sidecar_binder_dev self (filesystem (associate)))
+;; dijun_sidecar_init.c:548, sc_hw_ctl.c:139-140, dijun_fp_mfp_ctl.c:1086-1087 statfs() probes
+(allow dijun_sidecar_init cgroup2 (filesystem (getattr)))
+(allow dijun_sidecar_init cgroup_40 (filesystem (getattr)))
+(allow dijun_sidecar_init device_40 (filesystem (getattr)))
+;; dijun_sidecar_init.c:653,1812 private loop block node on tmpfs (fallback RO erofs / isolated cal)
+(allow dijun_sidecar_loop_dev tmpfs_40 (filesystem (associate)))
+;; dijun_sidecar_init.c:1812 mknod(plat_dst, S_IFBLK) under dijun_sidecar_tmpfs parent dir
+;; (Linux 6.18.32 hooks.c:1807-1810 selinux_determine_inode_label uses parent dsec->sid, not sbsec->sid)
+(typetransition dijun_sidecar_init dijun_sidecar_tmpfs blk_file dijun_sidecar_loop_dev)
+;; Linux 6.18.32 hooks.c:826-854 selinux_set_mnt_opts() for context=X without fscontext=:
+;;   may_context_mount_sb_relabel() sets sbsec->sid = X (L832), then
+;;   may_context_mount_inode_relabel() checks (sc, X, filesystem, relabelfrom) (L847->L460).
+;; dijun_sidecar_init.c:1490-1557 (persist, sap, modem, mcf_ota, nvdata, nvcfg, protect_f, protect_s RO mounts)
+(allow dijun_sidecar_init dijun_sidecar_file (filesystem (relabelfrom)))
+(allow dijun_sidecar_init dijun_modem_fw_file (filesystem (relabelfrom)))
+(allow dijun_sidecar_init dijun_nvdata_file (filesystem (relabelfrom)))
+;; init.O1_asic.cfg:96 mount_fstab /vendor/etc/fstab.O1_asic.cal context= RO mounts by PID 1 init
+(allow init_40 dijun_sidecar_file (filesystem (relabelfrom)))
+(allow init_40 dijun_modem_fw_file (filesystem (relabelfrom)))
+(allow init_40 dijun_nvdata_file (filesystem (relabelfrom)))
+
+;; ============================================================================
+;; Section 2: Single-File/Dir MS_BIND, IPC Socket Dir, Camera Captures, RPMB/Loop Relabel & UFS Lookup
+;; ============================================================================
+;; dijun_sidecar_init.c:1560 dijun_copy_tree_bounded() reading symlinks inside RO nvdata/nvcfg/protect_{f,s}
+(allow dijun_sidecar_init dijun_nvdata_file (lnk_file (getattr read)))
+;; dijun_sidecar_init.c:1647 MS_BIND /dev/unix/socket/dijun into R/dev/unix/socket/dijun
+(allow dijun_sidecar_init dijun_sidecar_socket (dir (mounton)))
+;; dijun_sidecar_init.c:1228,1295 single-file RO MS_BIND onto dijun_sidecar_file target
+(allow dijun_sidecar_init dijun_sidecar_file (file (mounton)))
+;; dijun_sidecar_init.c:1237-1288 & dijun_fp_mfp_ctl.c:1961,2235 (execute_no_trans in dijun_sidecar_init)
+(allow dijun_sidecar_init dijun_sidecar_exec (file (mounton)))
+;; dijun_sidecar_init.c:1407-1416 mkdir_p/chown/chmod/MS_BIND /data/hmos_cam/captures
+(allow dijun_sidecar_init dijun_cam_still_file (dir (add_name create getattr open read search setattr write)))
+;; dijun_sidecar_init.c:1632-1634 mkdir_p/chmod /dev/unix/socket/dijun
+(allow dijun_sidecar_init dev_unix_file_40 (dir (add_name create write)))
+(allow dijun_sidecar_init dev_unix_socket_40 (dir (add_name create getattr open read remove_name setattr write)))
+;; sc_hw_ctl.c:600-611 fs-stage first-boot mknod("/dev/rpmb0") creates dijun_sidecar_tmpfs:chr_file (VC:5975)
+;; and relabels it to dev_file:chr_file for tee-supplicant (dijun_sidecar_tee); dev_file relabelto is at VC:13726.
+;; Without relabelfrom on dijun_sidecar_tmpfs:chr_file, MiTEE RPMB & KeyMint SFS fail closed on clean boot.
+(allow dijun_sidecar_init dijun_sidecar_tmpfs (chr_file (relabelfrom)))
+;; dijun_sidecar_init.c:821,1815 label_sidecar_loop_node_best_effort() on private tmpfs loop node
+(allow dijun_sidecar_init dijun_sidecar_loop_dev (blk_file (relabelfrom relabelto)))
+;; dijun_sidecar_init.c:263-279 resolve_sidecar_ro_block_dev() traverses /dev/block (labeled dev_block_volfile
+;; by stock file_contexts:414 "/dev/block(/^vol.*)?"). Strictly dir/lnk_file lookup only; NO blk_file grant.
+(allow dijun_sidecar_init dev_block_volfile_40 (dir (getattr search)))
+(allow dijun_sidecar_init dev_block_volfile_40 (lnk_file (getattr read)))
+
+;; ============================================================================
+;; Section 3: Whitelisted Host /dev/* & /vendor/* Read-Only Probes
+;; (dev_dri_file and dev_rpmb_file remain STRICTLY DENIED)
+;; ============================================================================
+;; dijun_sidecar_init.c:1670 /dev/snd 5s poll & node bind
+(allow dijun_sidecar_init dev_snd_file_40 (dir (getattr open read search)))
+;; dijun_sidecar_mounts.c:128 /dev/dma_heap/*
+(allow dijun_sidecar_init dev_dma_heap_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_init dev_dma_heap_file_40 (chr_file (getattr)))
+;; dijun_sidecar_mounts.c:127 /dev/graphics/dpu_iommu
+(allow dijun_sidecar_init dev_graphics_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_init dev_graphics_file_40 (chr_file (getattr)))
+;; dijun_sidecar_init.c:1650-1883 & dijun_sidecar_mounts.c:100-134 stat() prior to bind_dev_node_if_safe()
+(allow dijun_sidecar_init dev_mali_40 (chr_file (getattr)))
+(allow dijun_sidecar_init dev_dijun_vpu (chr_file (getattr)))
+(allow dijun_sidecar_init dev_dijun_nfc (chr_file (getattr)))
+(allow dijun_sidecar_init dev_uhid_file_40 (chr_file (getattr)))
+(allow dijun_sidecar_init dev_uinput_40 (chr_file (getattr)))
+(allow dijun_sidecar_init dev_v_file_40 (chr_file (getattr)))
+(allow dijun_sidecar_init tty_device_40 (chr_file (getattr)))
+(allow dijun_sidecar_init dev_bsg (dir (getattr open read search)))
+(allow dijun_sidecar_init dev_bsg (chr_file (getattr)))
+;; dijun_sidecar_init.c:1103-1134,1611 host /vendor/{bin,etc,lib64/mali_hybris} RO probes (search already in #305)
+(allow dijun_sidecar_init vendor_lib_file_40 (dir (getattr open read)))
+(allow dijun_sidecar_init vendor_bin_file_40 (dir (getattr)))
+(allow dijun_sidecar_init vendor_etc_file_40 (dir (getattr)))
+;; dijun_sidecar_init RO symlink read inside nested EROFS (dir/file RO already in #305)
+(allow dijun_sidecar_init vendor_file_40 (lnk_file (getattr read)))
+
+;; ============================================================================
+;; Section 4: Process Caps, /proc/1/ns, dijun_sidecar_wait & dijun_data_seed
+;; (dijun_sidecar_wait and dijun_data_seed execute in dijun_sidecar_init domain)
+;; ============================================================================
+;; spawn_sidecar_daemon() SYS_capset for non-root daemons (sm, audio, ril, netdagent, md_rfs, allocator-V2, thermal)
+(allow dijun_sidecar_init self (process (getcap setcap)))
+;; dijun_sidecar_init.c:193 verify_shared_init_namespaces(): /proc/1/ns/{user,net,pid}
+;; Linux 6.18.32 fs/proc/namespaces.c:58 proc_ns_get_link -> ptrace_may_access(PTRACE_MODE_READ_FSCREDS)
+;; -> security/selinux/hooks.c:2117-2119 checks (sc, init, file, read).
+(allow dijun_sidecar_init init_40 (dir (getattr search)))
+(allow dijun_sidecar_init init_40 (file (read)))
+(allow dijun_sidecar_init init_40 (lnk_file (getattr read)))
+;; dijun_sidecar_wait.c:382,611 /dev/.dijun_{tee,sidecar,rild,nfc}.ready stale-file unlink & stat
+(allow dijun_sidecar_init dev_file_40 (file (getattr read unlink)))
+;; dijun_sidecar_wait.c readiness probe connect() strictly to the 9 missing Sidecar child domains
+;; (dijun_sidecar_bridge & dijun_sidecar_cam already allowed in #305; zero leak to 22 non-Sidecar domains)
+(allow dijun_sidecar_init dijun_sidecar_sm (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_tee (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_bsec (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_audio (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_ril (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_ril_bridge (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_fp (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_thermal (unix_stream_socket (connectto)))
+(allow dijun_sidecar_init dijun_sidecar_nfc (unix_stream_socket (connectto)))
+;; dijun_data_seed.c:1596 /data/service/el1/public/dijun_store_helper/catalog dir creation
+(allow dijun_sidecar_init dijun_hap_installd_data_file (dir (create getattr)))
+
+;; ============================================================================
+;; Section 5: 11 Sidecar Child Domains IPC, Nested EROFS RO, Dynamic /dev & Real-Silicon R3 Phase-1 Closures
+;; (Explicitly enumerated; ZERO use of broad 34-domain dijun_sidecar_domain attribute)
+;; ============================================================================
+;; /dev/socket/property_service connectto for the 6 missing Sidecar child domains
+;; (sm, audio, ril, fp, cam already allowed in #305; zero leak to 21 non-Sidecar domains)
+(allow dijun_sidecar_bridge dijun_sidecar_init (unix_stream_socket (connectto)))
+(allow dijun_sidecar_tee dijun_sidecar_init (unix_stream_socket (connectto)))
+(allow dijun_sidecar_bsec dijun_sidecar_init (unix_stream_socket (connectto)))
+(allow dijun_ril_bridge dijun_sidecar_init (unix_stream_socket (connectto)))
+(allow dijun_sidecar_thermal dijun_sidecar_init (unix_stream_socket (connectto)))
+(allow dijun_sidecar_nfc dijun_sidecar_init (unix_stream_socket (connectto)))
+;; dijun_sidecar_init.c:3328-3348 ANDROID_SOCKET_vibrator_audio_socket_0 (SOCK_SEQPACKET -> unix_stream_socket)
+(allow dijun_sidecar_audio dijun_sidecar_init (unix_stream_socket (accept getopt read setopt shutdown write)))
+
+;; Nested camera_os4050_assets.erofs / npu_runtime.erofs / uwb_fw.erofs RO vendor_file entries (no write, no exec)
+;; (tee, ril, dijun_ril_bridge already hold vendor_file:file RO in #305)
+(allow dijun_sidecar_sm vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_sm vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_sm vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_bridge vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_bridge vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_bridge vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_tee vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_tee vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_bsec vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_bsec vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_bsec vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_audio vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_audio vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_audio vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_ril vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_ril vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_ril_bridge vendor_file_40 (dir (getattr open read search)))
+(allow dijun_ril_bridge vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_fp vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_fp vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_fp vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_cam vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_cam vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_cam vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_thermal vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_thermal vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_thermal vendor_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_nfc vendor_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_nfc vendor_file_40 (file (getattr map open read)))
+(allow dijun_sidecar_nfc vendor_file_40 (lnk_file (getattr read)))
+
+;; Dynamic hot-synced /dev/* mknod char nodes (dijun_sidecar_init.c:732,2334,2416,2423; matches audio/ril at VC:7248-7250)
+(allow dijun_sidecar_bridge dijun_sidecar_tmpfs (chr_file (getattr ioctl map open read write)))
+(allow dijun_sidecar_cam dijun_sidecar_tmpfs (chr_file (getattr ioctl map open read write)))
+;; dijun_sidecar_fp already has getattr/ioctl/open/read/write at VC:12611
+(allow dijun_sidecar_fp dijun_sidecar_tmpfs (chr_file (map)))
+
+;; RO bind /vendor/lib64/mali_hybris symlinks & camera_os4050_assets.erofs:/vendor/lib64/ (361 vendor_lib_file .so)
+(allow dijun_sidecar_bridge vendor_lib_file_40 (lnk_file (getattr read)))
+(allow dijun_sidecar_cam vendor_lib_file_40 (dir (getattr open read)))
+(allow dijun_sidecar_cam vendor_lib_file_40 (lnk_file (getattr read)))
+
+;; PID/lock file chmod under /dev/unix/socket/dijun
+(allow dijun_sidecar_bridge dijun_sidecar_socket (file (setattr)))
+
+;; dijun_fp_sidecar_bridge sec_bridge dir setattr, RO DJTK userauth key read & R3 Phase-1 serial 497 fsetid
+(allow dijun_sidecar_fp dijun_sec_state_file (dir (setattr)))
+(allow dijun_sidecar_fp dijun_userauth_data_file (dir (getattr search)))
+(allow dijun_sidecar_fp dijun_userauth_data_file (file (getattr open read)))
+(allow dijun_sidecar_fp self (capability (fsetid)))
+
+;; Isolated /mnt/vendor/{nvdata,nvcfg,protect_f,protect_s} tmpfs root dir writes for nvram_daemon/md_rfs
+(allow dijun_sidecar_ril tmpfs_40 (dir (add_name create remove_name rmdir setattr write)))
+
+;; context= RO filesystem statfs() (closes real-silicon R3 Phase-1 dijun_sensor_calib_runner sdd2 DENY & sibling statfs)
+(allow dijun_sidecar_sm dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_bridge dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_tee dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_bsec dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_audio dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_ril dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_ril_bridge dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_fp dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_cam dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_thermal dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_nfc dijun_sidecar_file (filesystem (getattr)))
+(allow dijun_sidecar_ril dijun_nvdata_file (filesystem (getattr)))
+(allow dijun_sidecar_ril dijun_modem_fw_file (filesystem (getattr)))
+(allow dijun_ril_bridge dijun_nvdata_file (filesystem (getattr)))
+(allow dijun_ril_bridge dijun_modem_fw_file (filesystem (getattr)))
+
+;; Real-silicon R3 Phase-1 avc_ledger allowx closures (reuse existing driver buckets at VC:14757-14758 -> xallow +0)
+;; SQLite F2FS_IOC_START/COMMIT_ATOMIC_WRITE on /data/vendor/audio/audio.db (VC:14757 has 0xf50c)
+(allowx dijun_sidecar_audio dijun_sidecar_data_file (ioctl file (0xf501 0xf502)))
+;; netdagent TIOCGPTN on /dev/ptmx (VC:14758 has 0x5431 TIOCSPTLCK)
+(allowx dijun_sidecar_ril dev_pts_file_40 (ioctl chr_file (0x5430)))

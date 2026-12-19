@@ -2,7 +2,7 @@
 
 # `common/peripherals/bt-mt6639` Module Documentation
 
-Hardware adaptation component under `UniOHOS-Devices/xiaomi-xring-o1-bsp/common/peripherals/bt-mt6639`.
+Hardware adaptation component under `PaeoniaOS-Devices/xiaomi-xring-o1-bsp/common/peripherals/bt-mt6639`.
 
 - For detailed subsystem design notes, build commands, and ABI checklists, see the Chinese companion document [`README.zh-CN.md`](README.zh-CN.md).
 - All sources in this directory are licensed under `Apache-2.0`.

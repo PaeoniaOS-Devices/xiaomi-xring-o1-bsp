@@ -12,6 +12,15 @@
 
 set -eu
 
+TB="${DIJUN_TOYBOX_BIN:-/system/bin/toybox}"
+_tb() {
+    if [ -x "$TB" ]; then
+        "$TB" "$@"
+    else
+        "$@"
+    fi
+}
+
 SYS_ROOT="${DIJUN_TORCH_ROOT:-}"
 while :; do
     case "$SYS_ROOT" in
@@ -47,16 +56,10 @@ else
     CTL_BIN="/vendor/bin/dijun-torch-ctl"
 fi
 
-if [ -n "${DIJUN_RESTORECON_BIN:-}" ]; then
-    RESTORECON_BIN="$DIJUN_RESTORECON_BIN"
-elif [ -n "$SYS_ROOT" ]; then
-    RESTORECON_BIN=""
-else
-    RESTORECON_BIN="restorecon"
-fi
+# M4-P0-5 Gate L: restorecon moved to init.dijun.sidecar.cfg post-fs-data (zero bare /system/bin/restorecon).
 
 if [ "$DRY_RUN" = "1" ]; then
-    sh -n "$0"
+    _sh_bin="${DIJUN_SH_BIN:-/system/bin/sh}"; [ -x "$_sh_bin" ] || _sh_bin="/bin/sh"; "$_sh_bin" -n "$0"
     echo "[w43-torch-fix] DRY_RUN_PASS torch_dir=$TORCH_DIR flash_dir=$FLASH_DIR restorecon_mode=no_dash_R flash_leds_mode=0664"
     exit 0
 fi
@@ -87,9 +90,9 @@ is_safe_writable_reg() {
 
 log_msg() {
     if data_vendor_is_safe && is_safe_writable_reg "$LOG"; then
-        printf "%s\n" "$1" >> "$LOG" 2>/dev/null || true
+        _tb printf "%s\n" "$1" >> "$LOG" 2>/dev/null || true
     fi
-    printf "%s\n" "$1"
+    _tb printf "%s\n" "$1"
 }
 
 flash_dir_has_symlink() {
@@ -105,7 +108,7 @@ flash_dir_is_safe() {
 }
 
 if ! sys_root_is_symlink && [ ! -L "$DATA_DIR" ] && [ ! -L "$DATA_VENDOR_DIR" ]; then
-    mkdir -p "$DATA_VENDOR_DIR" 2>/dev/null || true
+    _tb mkdir -p "$DATA_VENDOR_DIR" 2>/dev/null || true
 fi
 if data_vendor_is_safe && is_safe_writable_reg "$LOG"; then
     : > "$LOG" 2>/dev/null || true
@@ -114,26 +117,19 @@ log_msg "[w42-torch-fix] start"
 
 # Step 1: Create /data/service/el1/public/dijun_torch so appspawn never hits errno:2
 if torch_dir_ancestors_safe; then
-    mkdir -p "$DATA_PUB_DIR" 2>/dev/null || true
-    mkdir -p "$TORCH_DIR" 2>/dev/null || true
+    _tb mkdir -p "$DATA_PUB_DIR" 2>/dev/null || true
+    _tb mkdir -p "$TORCH_DIR" 2>/dev/null || true
     if torch_dir_ancestors_safe && [ -d "$TORCH_DIR" ]; then
-        chown -h system:system "$TORCH_DIR" 2>/dev/null || true
-        chmod 0777 "$TORCH_DIR" 2>/dev/null || true
+        _tb chown -h system:system "$TORCH_DIR" 2>/dev/null || true
+        _tb chmod 0777 "$TORCH_DIR" 2>/dev/null || true
         _gear_state="$TORCH_DIR/torch_gear_state"
         if [ ! -L "$_gear_state" ] && [ ! -e "$_gear_state" ]; then
-            printf "0\n" > "$_gear_state" 2>/dev/null || true
+            _tb printf "0\n" > "$_gear_state" 2>/dev/null || true
         fi
         if [ ! -L "$_gear_state" ] && [ -f "$_gear_state" ] && [ ! -p "$_gear_state" ]; then
-            chmod 0666 "$_gear_state" 2>/dev/null || true
+            _tb chmod 0666 "$_gear_state" 2>/dev/null || true
         fi
-        # HMOS .115 /system/bin/restorecon does NOT accept -R (prints "invalid args!").
-        # Relabel directory and state file individually without -R.
-        if [ -n "$RESTORECON_BIN" ] && command -v "$RESTORECON_BIN" >/dev/null 2>&1; then
-            "$RESTORECON_BIN" "$TORCH_DIR" >/dev/null 2>&1 || true
-            if [ ! -L "$_gear_state" ] && [ -f "$_gear_state" ]; then
-                "$RESTORECON_BIN" "$_gear_state" >/dev/null 2>&1 || true
-            fi
-        fi
+        # Relabeling handled by init builtin restorecon in init.dijun.sidecar.cfg (zero chipset_init exec).
     fi
 fi
 
@@ -153,23 +149,15 @@ if data_vendor_is_safe; then
             : > "$f" 2>/dev/null || true
         fi
         if [ ! -L "$f" ] && [ -f "$f" ] && [ ! -p "$f" ]; then
-            chmod 0666 "$f" 2>/dev/null || true
+            _tb chmod 0666 "$f" 2>/dev/null || true
         fi
     done
 fi
 
-# Step 3: Ensure xr_isp.ko is loaded before exposing xrisp_flash sysfs nodes
-if [ -z "$SYS_ROOT" ] && ! flash_dir_has_symlink && [ ! -L "$FLASH_DIR/xrisp_flash_torch_en" ] && [ ! -e "$FLASH_DIR/xrisp_flash_torch_en" ]; then
-    if [ -f /proc/modules ]; then
-        if ! grep -qaE "^xr_isp " /proc/modules 2>/dev/null; then
-            for _ko in /vendor_dlkm/lib/modules/xr_isp.ko /vendor/lib/modules/xr_isp.ko; do
-                if [ ! -L "$_ko" ] && [ -f "$_ko" ]; then
-                    insmod "$_ko" 2>/dev/null || true
-                    log_msg "[w42-torch-fix] insmod $_ko attempted"
-                    break
-                fi
-            done
-        fi
+# Step 3: Read-only check for xr_isp.ko (M4-P0-5 Gate L: zero insmod under chipset_init; loaded by vendor_modprobe)
+if [ -z "$SYS_ROOT" ] && ! flash_dir_has_symlink && [ -r /proc/modules ]; then
+    if ! _tb grep -qaE "^xr_isp " /proc/modules 2>/dev/null; then
+        log_msg "[w42-torch-fix] xr_isp_not_loaded_yet_waiting_vendor_modprobe"
     fi
 fi
 
@@ -194,7 +182,7 @@ while [ "$wait_i" -lt "$max_wait" ]; do
     fi
     wait_i=$((wait_i + 1))
     if [ "$wait_i" -lt "$max_wait" ]; then
-        sleep 0.5 2>/dev/null || sleep 1
+        _tb sleep 0.5 2>/dev/null || _tb sleep 1
     fi
 done
 
@@ -222,7 +210,7 @@ if flash_dir_is_safe; then
         fi
         leds_wait_i=$((leds_wait_i + 1))
         if [ "$leds_wait_i" -lt "$leds_max_wait" ]; then
-            sleep 0.5 2>/dev/null || sleep 1
+            _tb sleep 0.5 2>/dev/null || _tb sleep 1
         fi
     done
 fi
@@ -234,11 +222,11 @@ flash_leds_skip=0
 flash_leds_chown_fail=0
 flash_leds_chmod_fail=0
 if flash_dir_is_safe; then
-    chmod 0755 "$FLASH_DIR" 2>/dev/null || true
+    _tb chmod 0755 "$FLASH_DIR" 2>/dev/null || true
     for node in xrisp_flash_power xrisp_flash_torch_en xrisp_flash_torch_curr; do
         if [ ! -L "$FLASH_DIR/$node" ] && [ -f "$FLASH_DIR/$node" ] && [ ! -p "$FLASH_DIR/$node" ]; then
-            chown -h system:camera_host "$FLASH_DIR/$node" 2>/dev/null || true
-            chmod 0666 "$FLASH_DIR/$node" 2>/dev/null || true
+            _tb chown -h system:camera_host "$FLASH_DIR/$node" 2>/dev/null || true
+            _tb chmod 0666 "$FLASH_DIR/$node" 2>/dev/null || true
         fi
     done
     for node in xrisp_flash_leds_en xrisp_flash_leds_curr xrisp_flash_timeout; do
@@ -247,12 +235,12 @@ if flash_dir_is_safe; then
         elif [ -f "$FLASH_DIR/$node" ] && [ ! -p "$FLASH_DIR/$node" ]; then
             _chown_ok=0
             _chmod_ok=0
-            if chown -h system:camera_host "$FLASH_DIR/$node" 2>/dev/null; then
+            if _tb chown -h system:camera_host "$FLASH_DIR/$node" 2>/dev/null; then
                 _chown_ok=1
             else
                 flash_leds_chown_fail=$((flash_leds_chown_fail + 1))
             fi
-            if chmod 0664 "$FLASH_DIR/$node" 2>/dev/null; then
+            if _tb chmod 0664 "$FLASH_DIR/$node" 2>/dev/null; then
                 _chmod_ok=1
             else
                 flash_leds_chmod_fail=$((flash_leds_chmod_fail + 1))

@@ -415,7 +415,7 @@ int dijun_audio_pnp_parse_state_file(const char *path, struct dijun_pnp_parsed_s
         return -EINVAL;
     }
 
-    char buf[512];
+    char buf[1024];
     size_t got = 0u;
     int err = 0;
     while (got + 1u < sizeof(buf)) {

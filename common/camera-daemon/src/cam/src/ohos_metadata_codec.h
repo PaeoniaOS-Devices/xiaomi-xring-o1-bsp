@@ -42,7 +42,9 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_ABILITY_FLASH_AVAILABLE                   = 0x00000005u, /* u8 */
     OHOS_ABILITY_PRELAUNCH_AVAILABLE               = 0x00000007u, /* u8: 1=prelaunch supported (IsPrelaunchSupported @ 0x1d9f18) */
     OHOS_ABILITY_CAMERA_IS_RETRACTABLE             = 0x00000007u, /* legacy alias kept for source compat */
-    OHOS_ABILITY_CAMERA_MODES                      = 0x00000009u, /* u8[]: 20 .115 OperationModes -> SceneModes 0..19 */
+    OHOS_ABILITY_CAMERA_MODES                      = 0x00000009u, /* u8[]: 21 .115 OperationModes (incl. HIGH_FRAME_RATE=13) */
+    OHOS_ABILITY_SKETCH_ENABLE_RATIO               = 0x0000000Au, /* f32[]: sketchEnableRatio (.130 libmetadata=FLOAT; {-1,-1}=unsupported) */
+    OHOS_ABILITY_SKETCH_REFERENCE_FOV_RATIO        = 0x0000000Bu, /* f32[]: sketchReferenceFovRatio (.130 libmetadata=FLOAT; {-1,-1}=unsupported) */
     OHOS_ABILITY_CAMERA_FOLDSCREEN_TYPE            = 0x0000000Du, /* u8: 0=non-fold */
     OHOS_ABILITY_AVAILABLE_COLOR_SPACES            = 0x0000000Eu, /* i32[]: [mode, cm_cs..., -1, -1, ...] */
     OHOS_ABILITY_NIGHT_MODE_SUPPORTED_EXPOSURE_TIME = 0x0000000Fu, /* i32[]: nightModeSupportedExposureTime (ms, flat array) */
@@ -58,9 +60,10 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_ABILITY_AUTO_EXTENDED_GAINMAP_DELIVERY    = 0x00000043u, /* u8[]: abilityAutoExtendedGainmapDelivery (PhotoOutput @ 0x1f2a80) */
     OHOS_ABILITY_CAMERA_SPECTRUM_AVAILABLE         = 0x00000046u, /* u8[1]: sip2326 flicker/spectrum sensor available */
     OHOS_STATUS_CAMERA_SPECTRUM_INFO               = 0x00000047u, /* f32[]: [flicker_hz, cct_kelvin] */
-    OHOS_CONTROL_CAMERA_TARGET_ZOOM                = 0x00000049u, /* f32[1]: target zoom ratio */
+    OHOS_CONTROL_CAMERA_TARGET_ZOOM                = 0x00000049u, /* u32[1]: .115 cameraTargetzoom smooth zoom mode (compat f32 fallback) */
     OHOS_CONTROL_SENSOR_EXPOSURE_TIME              = 0x00020000u, /* i64[1]: sensorExposureTime (ns) */
     OHOS_SENSOR_ORIENTATION                        = 0x00020002u, /* i32 */
+    OHOS_ABILITY_MUTE_MODES                        = 0x00020003u, /* u8[]: muteAvailableModes ({0=OFF}) */
     OHOS_CONTROL_SENSOR_SENSITIVITY                = 0x00020004u, /* i32[1]: sensorSensitivity (ISO) */
     OHOS_CONTROL_VARIABLE_ORIENTATION              = 0x00020006u, /* i32[1]: sensorOrientationVariable (.115 libmetadata=INT32, InitVariableOrientation @ 0x16cd78) */
     OHOS_SENSOR_INFO_ACTIVE_ARRAY_SIZE             = 0x00030000u, /* i32[4] */
@@ -72,7 +75,8 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_CONTROL_AE_EXPOSURE_COMPENSATION          = 0x10000001u, /* i32[1]: aeExposureCompensation */
     OHOS_CONTROL_AE_LOCK                           = 0x10000002u, /* u8[1]: aeLock (0=OFF, 1=ON) */
     OHOS_CONTROL_AE_MODE                           = 0x10000003u, /* u8 */
-    OHOS_CONTROL_AE_TARGET_FPS_RANGE               = 0x10000005u, /* i32[2] */
+    OHOS_CONTROL_AE_TARGET_FPS_RANGE               = 0x10000005u, /* i32[2]: aeTargetFpsRange (legacy/compat) */
+    OHOS_CONTROL_FPS_RANGES                        = 0x10000006u, /* i32[2]: fpsRange (.115 HStreamRepeat::SetFrameRate / CaptureSession::SetFrameRateRange) */
     OHOS_CONTROL_AF_MODE                           = 0x10000007u, /* u8 */
     OHOS_CONTROL_AF_REGIONS                        = 0x10000008u, /* f32[2] normalized {x, y} */
     OHOS_CONTROL_AF_TRIGGER                        = 0x10000009u, /* u8: 0=IDLE, 1=START, 2=CANCEL */
@@ -80,6 +84,8 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_CONTROL_AWB_MODE                          = 0x1000000Du, /* u8 */
     OHOS_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES    = 0x1000000Fu, /* u8[]: {0=OFF, 1=50HZ, 2=60HZ, 3=AUTO} */
     OHOS_CONTROL_AE_AVAILABLE_MODES                = 0x10000010u, /* u8[] */
+    OHOS_ABILITY_AE_COMPENSATION_RANGE             = 0x10000012u, /* i32[2]: abilityAeCompensationRange [-12, 12] */
+    OHOS_ABILITY_AE_COMPENSATION_STEP              = 0x10000013u, /* rational[1]: abilityAeCompensationStep {1, 3} */
     OHOS_CONTROL_AF_AVAILABLE_MODES                = 0x10000016u, /* u8[] */
     OHOS_CONTROL_AWB_AVAILABLE_MODES               = 0x10000017u, /* u8[] */
     OHOS_CONTROL_CAPTURE_MIRROR_SUPPORTED          = 0x10000018u, /* u8[]: captureMirrorSupported ({0, 1}) */
@@ -87,6 +93,7 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_CONTROL_FOCUS_STATE                       = 0x1000001Au, /* u8: 0=SCAN, 1=FOCUSED, 2=UNFOCUSED */
     OHOS_CONTROL_EXPOSURE_STATE                    = 0x1000001Du, /* u8[1]: exposureState (0=SCAN, 1=CONVERGED) */
     OHOS_CONTROL_EXPOSURE_TIME                     = 0x10000020u, /* u32[1]: exposureTime (us) */
+    OHOS_STATUS_CAMERA_CURRENT_FPS                 = 0x10000021u, /* u32[1]: currentFps (HCaptureSession::QueryFpsAndZoomRatio) */
     OHOS_ABILITY_ISO_VALUES                        = 0x10000022u, /* i32[]: supported ISO ladder */
     OHOS_CONTROL_ISO_VALUE                         = 0x10000023u, /* i32[1]: manual ISO value (0=auto) */
     OHOS_STATUS_ISO_VALUE                          = 0x10000024u, /* i32[1]: live ISO value */
@@ -127,14 +134,20 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_STATUS_CAMERA_CURRENT_ZOOM_RATIO          = 0x10050005u, /* u32[1]: currentStatusZoomRatio (val / 100.0f; 100 = 1.0x) */
     OHOS_CONTROL_SMOOTH_ZOOM_RATIOS                = 0x10050006u, /* u32[]: controlZoomRatios smooth zoom pairs [(zoom_x100, wait_ms), ...] */
     OHOS_CONTROL_ZOOM_RATIOS                       = 0x10050006u, /* legacy alias for OHOS_CONTROL_SMOOTH_ZOOM_RATIOS */
-    OHOS_CONTROL_TARGET_ZOOM_RATIOS                = 0x10050007u, /* u32[]: target smooth zoom pairs */
-    OHOS_ABILITY_CAMERA_NEED_SET_SMOOTH            = 0x10050008u, /* u32[1]: 1 -> smooth bezier zoom supported */
+    OHOS_CONTROL_TARGET_ZOOM_RATIOS                = 0x10050007u, /* f32[1]: .115 controlTargetZoomRatios (compat u32 fallback) */
+    OHOS_ABILITY_CAMERA_NEED_SET_SMOOTH            = 0x10050008u, /* u32[1]: 1 -> smooth bezier/HAL zoom supported */
+    OHOS_CONTROL_PREPARE_ZOOM                      = 0x10050009u, /* u8[1]: .115 controlPreZoom (0=PREPARE_DISABLE, 1=PREPARE_ENABLE) */
+    OHOS_STATUS_CAMERA_ZOOM_PERFORMANCE            = 0x1005000Bu, /* u32[]: .115 statusZoomPerformance */
     OHOS_ABILITY_ZOOM_BEZIER_CURVE_POINT           = 0x1005000Cu, /* f32[5]: bezier curve control points */
+    OHOS_STATUS_CAMERA_ZOOM_INFO                   = 0x1005000Du, /* f32[2]: [minZoom, maxZoom] (VideoSessionForSys/SlowMotionSession::ProcessZoomInfoChange @ 0xaf644/0x9ab64) */
+    OHOS_CONTROL_ZOOM_DIRECTION                    = 0x10050010u, /* u8[1]: .115 controlZoomDirection */
     OHOS_ABILITY_LIGHT_STATUS_SUPPORTED            = 0x10060000u, /* u8[1]: cameraLightStatusSupported */
     OHOS_CONTROL_LIGHT_STATUS                      = 0x10060001u, /* u8[1]: cameraLightStatusControl */
     OHOS_STATUS_LIGHT_STATUS                       = 0x10060002u, /* u8[1]: cameraLightStatus (0=NORMAL, 1=INSUFFICIENT) */
     OHOS_ABILITY_AUTO_BOKEH_DATA_DELIVERY          = 0x10070002u, /* u8[]: autoBokehDataDelivery ({0, 1}) */
     OHOS_CONTROL_AUTO_BOKEH_DATA_DELIVERY          = 0x10070003u, /* u8[1]: autoBokehDataDelivery switch */
+    OHOS_ABILITY_SCENE_AVAILABLE_FILTER_TYPES      = 0x20000000u, /* u8[]: sceneAvailableFilterTypes ({0..8}) */
+    OHOS_CONTROL_FILTER_TYPE                       = 0x20000001u, /* u8[1]: filterType (0=NONE, 1..8=active) */
     OHOS_ABILITY_SCENE_AVAILABLE_PORTRAIT_TYPES    = 0x20000002u, /* u8[]: sceneAvailablePortraitTypes ({0, 1}) */
     OHOS_CONTROL_PORTRAIT_TYPE                     = 0x20000003u, /* u8[1]: portraitType */
     OHOS_ABILITY_SCENE_AVAILABLE_BEAUTY_TYPES      = 0x20000004u, /* u8[]: sceneAvailableBeautyTypes */
@@ -144,6 +157,8 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_ABILITY_VIRTUAL_APERTURES                 = 0x2000001Eu, /* f32[]: virtualApertures */
     OHOS_CONTROL_VIRTUAL_APERTURE_VALUE            = 0x2000001Fu, /* f32[1]: virtualApertureValue */
     OHOS_ABILITY_LENS_APERTURES                    = 0x20000020u, /* f32[]: cameraPhysicalApertureRange (GetSupportedPhysicalApertures @ 0x27c128) */
+    OHOS_STATUS_SLOW_MOTION_DETECTION              = 0x20000026u, /* u8[1]: superSlowMotionStatus (0=DISABLED; SlowMotionSession::OnSlowMotionStateChange @ 0x9a754) */
+    OHOS_ABILITY_MOTION_DETECTION_SUPPORT          = 0x20000027u, /* u8[1]: motionDetectionSupportValue (0=unsupported; SlowMotionSession::IsSlowMotionDetectionSupported @ 0x9b3e8) */
     OHOS_ABILITY_NIGHT_SUB_MODES                   = 0x20000033u, /* i32[]: supportedNightSubModes [mode=4, spec=0, 0,1,2, -1,-1] */
     OHOS_CONTROL_NIGHT_SUB_MODE                    = 0x20000034u, /* u8[1]: controlNightSubMode (NightSession::SetNightSubModeType @ 0x89424) */
     OHOS_ABILITY_AVAILABLE_PROFILE_LEVEL           = 0x2000003Eu, /* i32[]: availableProfileLevel (mode, spec, type, (fmt,w,h,fixed,min,max,-1)+, -1, -1, -1) */
@@ -167,21 +182,27 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_JPEG_ORIENTATION                          = 0x30020003u, /* i32 */
     OHOS_ABILITY_VIDEO_STABILIZATION_MODES         = 0x30030000u, /* u8[]: CaptureSession::GetSupportedStabilizationMode (0=OFF) */
     OHOS_CONTROL_VIDEO_STABILIZATION_MODE          = 0x30030001u, /* u8[1]: video stabilization control mode (0=OFF) */
-    OHOS_ABILITY_CUSTOM_COLOR_STYLES               = 0x50000000u, /* i32[]: cameraXmageSupportMode (.115 libmetadata=INT32) */
-    OHOS_ABILITY_SCENE_COLOR_STYLES                = 0x50000001u, /* i32[]: sceneXmageSupportMode [mode, spec=0, 0..3, -1,-1] (FillColorEffects @ 0x15beb4) */
+    OHOS_ABILITY_CUSTOM_COLOR_STYLES               = 0x50000000u, /* i32[]: cameraXmageSupportMode (.130 libmetadata=INT32) */
+    OHOS_ABILITY_SCENE_COLOR_STYLES                = 0x50000001u, /* i32[]: sceneXmageSupportMode [mode, spec=0, 0..3, -1,-1] */
+    OHOS_CONTROL_COLOR_EFFECT                      = 0x50000002u, /* u8[1]: cameraXmageControlMode (.130 libmetadata=BYTE) */
     OHOS_ABILITY_COLOR_STYLE_AVAILABLE             = 0x50000003u, /* u8[1]: colorStyleAvailable (0=unsupported, 1=supported) */
-    OHOS_CONTROL_COLOR_STYLE_SETTING               = 0x50000004u, /* u8/i32/f32[]: Hald8Color 3D LUT style (0..3, 0xFF=bypass) */
-    OHOS_STATUS_COLOR_STYLE_APPLIED                = 0x50000005u, /* u8[1]: active Hald8Color 3D LUT style */
+    OHOS_ABILITY_COLOR_STYLE_DEFAULT_SETTINGS      = 0x50000004u, /* f32[N*7]: colorStyleDefaultSettings (.130 libmetadata=FLOAT) */
+    OHOS_CONTROL_COLOR_STYLE_SETTING               = 0x50000004u, /* legacy alias kept for older unit tests */
+    OHOS_CONTROL_COLOR_STYLE_PARAMS                = 0x50000005u, /* f32[7|4]: colorStyleSetting [type,hue,sat,tone,vignette,noise,lambency] */
+    OHOS_STATUS_COLOR_STYLE_APPLIED                = 0x50000005u, /* legacy alias kept for older unit tests (never emitted in result!) */
+    OHOS_STATUS_COLOR_STYLE_SETTING_STATUS         = 0x50000006u, /* f32[7]: colorStyleSettingStatus (.130 libmetadata=FLOAT) */
+    OHOS_ABILITY_COLOR_STYLE_SUPPORT_PHOTO_TYPE    = 0x50000007u, /* u8[1]: colorStyleSupportPhotoType (.130 libmetadata=BYTE) */
+    OHOS_ABILITY_COLOR_STYLE_SETTING_STRIDE        = 0x5000000Eu, /* u8[1]: colorStyleSettingStride=7 (.130 libmetadata=BYTE; 0x50000004+0xa) */
 };
 
 /* Verified `.115` `g_metaColorSpaceMap_` @ 0xdb9fc (`libcamera_framework.z.so`):
  *   2294278 (0x00230206) -> FW 3  (DISPLAY_P3)
  *   2294273 (0x00230201) -> FW 4  (SRGB)
  *   2162945 (0x00210101) -> FW 6  (BT709)
- *   4391430 (0x00430206) -> FW 12 (DISPLAY_P3_LIMIT)
- *   4391425 (0x00430201) -> FW 14 (SRGB_LIMIT)
- *   4260097 (0x00410101) -> FW 15 (BT709_LIMIT, required by Video/Cinema/SlowMo!)
- *   4457732 (0x00440504) -> FW 16 (BT2020_HLG_LIMIT)
+ *   4391430 (0x00430206) -> FW 14 (DISPLAY_P3_LIMIT)
+ *   4391425 (0x00430201) -> FW 15 (SRGB_LIMIT)
+ *   4260097 (0x00410101) -> FW 16 (BT709_LIMIT, required by Video/Cinema/SlowMo!)
+ *   4457732 (0x00440504) -> FW 19 (BT2020_HLG_LIMIT)
  */
 enum DijunOhosMetaColorSpace : int32_t {
     OHOS_META_COLOR_SPACE_DISPLAY_P3       = 2294278, /* -> FW 3 */
@@ -193,10 +214,13 @@ enum DijunOhosMetaColorSpace : int32_t {
     OHOS_META_COLOR_SPACE_BT2020_HLG_LIMIT = 4457732, /* -> FW 16 */
 };
 
-/* Verified `.115` `g_metaToFwSupportedMode_` @ 0xdbb6c (`libcamera_framework.z.so`) and
- * `CameraManagerForSys::CreateCaptureSessionForSysImpl` jump table @ 0x401f8 (`libcamera_framework_ex.z.so`):
- * `.115` uses identity mapping `OperationMode == SceneMode` for all 20 active modes
- * (unused switch slots {5, 7, 10, 13, 22} branch to default 0x6db04).
+/* Verified `.115` `g_metaToFwSupportedMode_` @ 0xdbb6c (`libcamera_framework.z.so`, 22 entries:
+ * 0,1,2,3,4,6,7,8,9,11,12,13,14,15,16,17,18,19,20,21,23,24) and OHOS camera v1_3/Types.idl:72.
+ * `.115` uses identity mapping `OperationMode == SceneMode` for all 21 emitted modes:
+ * `HIGH_FRAME_RATE(13)` is entered dynamically from `VIDEO(2)` by `CaptureSession::AdaptOutputVideoHighFrameRate`
+ * (@ 0x239014) when a 120/240fps video output is added (`SetFeatureMode(13)` + `SetMode(13)`), even though
+ * `CreateCaptureSessionForSysImpl` (@ 0x401f8) switches on `{5,7,10,13,22}` to default.
+ * `SCAN(7)` remains deferred (DOCUMENT_SCAN is gated out in CameraProfiles.json).
  */
 enum DijunOhosOperationMode : uint32_t {
     OHOS_OP_MODE_NORMAL             = 0u,
@@ -209,6 +233,7 @@ enum DijunOhosOperationMode : uint32_t {
     OHOS_OP_MODE_VIDEO_MACRO        = 9u,
     OHOS_OP_MODE_PROFESSIONAL_PHOTO = 11u,
     OHOS_OP_MODE_PROFESSIONAL_VIDEO = 12u,
+    OHOS_OP_MODE_HIGH_FRAME_RATE    = 13u,
     OHOS_OP_MODE_HIGH_RES_PHOTO     = 14u,
     OHOS_OP_MODE_SECURE             = 15u,
     OHOS_OP_MODE_QUICK_SHOT_PHOTO   = 16u,
@@ -220,6 +245,11 @@ enum DijunOhosOperationMode : uint32_t {
     OHOS_OP_MODE_STITCHING_PHOTO    = 23u,
     OHOS_OP_MODE_CINEMA_VIDEO       = 24u,
 };
+
+static inline bool IsSlowMoOrHfrOpMode(uint32_t op_mode)
+{
+    return op_mode == OHOS_OP_MODE_SLOW_MOTION || op_mode == OHOS_OP_MODE_HIGH_FRAME_RATE;
+}
 
 /* Verified `.115` metadata enum values from `libcamera_framework.z.so` `.rodata`:
  *   metaToFwCameraType_   @ 0xdbc74: 0->1(WIDE), 1->2(UW), 2->3(TELE), 3->4(DEPTH), 4->-1, 5->0(DEFAULT)
@@ -343,7 +373,17 @@ public:
     static void BuildCameraAbility(const struct dijun_cam_sensor_desc &desc, std::vector<uint8_t> &out);
     static void BuildDefaultSettings(const struct dijun_cam_sensor_desc &desc, std::vector<uint8_t> &out);
     static bool DecodeControlSettings(const std::vector<uint8_t> &blob, struct dijun_cam_settings &io_settings);
+    /* Extract an explicit positive FPS range from control metadata blob.
+     * Prefers `.115` OHOS_CONTROL_FPS_RANGES (0x10000006) over legacy OHOS_CONTROL_AE_TARGET_FPS_RANGE
+     * (0x10000005) regardless of entry ordering, and ignores unset [0,0] or negative sentinels. */
+    static bool ExtractControlFpsRange(const std::vector<uint8_t> &blob, int32_t &out_min, int32_t &out_max, bool *out_from_fps_ranges_tag = nullptr);
     static bool DecodeZoomRatioSetting(const std::vector<uint8_t> &blob, uint32_t &io_zoom_x100);
+    static void ResolveSensorZoomRange(uint32_t sensor_id, float &out_min, float &out_max);
+    static bool IsZoomOnlyControlBlob(
+        const std::vector<uint8_t> &blob,
+        bool *out_has_zoom = nullptr,
+        bool *out_has_prepare = nullptr,
+        uint8_t *out_prepare_val = nullptr);
     static bool IsLowLightAmbient(
         uint32_t exposure_us,
         uint32_t iso_gain,
@@ -353,12 +393,16 @@ public:
         const struct dijun_cam_frame_meta &meta,
         std::vector<uint8_t> &out,
         uint32_t current_zoom_x100 = 100u,
-        uint8_t video_stab_mode = 0u);
+        uint8_t video_stab_mode = 0u,
+        float zoom_range_min = 1.0f,
+        float zoom_range_max = 10.0f);
     static void BuildDeviceStatus(
         const struct dijun_cam_frame_meta &meta,
         uint32_t current_zoom_x100,
         std::vector<uint8_t> &out,
-        uint8_t video_stab_mode = 0u);
+        uint8_t video_stab_mode = 0u,
+        float zoom_range_min = 1.0f,
+        float zoom_range_max = 10.0f);
 };
 
 } // namespace Camera

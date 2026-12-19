@@ -22,7 +22,7 @@ def _resolve_ws_root() -> Path:
 
 
 WS_ROOT = _resolve_ws_root()
-PORT_ROOT = WS_ROOT / "src/uniohos-bsp"
+PORT_ROOT = Path(__file__).resolve().parents[3]
 CFG00C = PORT_ROOT / "bsp/perf-standby/configs/00c"
 BUILD_00C = PORT_ROOT / "bsp/perf-standby/scripts/build_00c_configs_and_overlay.py"
 PROV_JSON = PORT_ROOT / "bsp/MODULE-PROVENANCE.json"
@@ -32,18 +32,17 @@ EROFS_LINK_DIR = WS_ROOT / "tools/erofs-utils-1.9.4"
 KDT_ROOT = Path(
     os.environ.get(
         "DIJUN_KDT_ROOT",
-        str(Path.home() / ".cache/uniohos-tmp/xiaomi-dijun-devicetree"),
+        str(Path.home() / ".cache/paeonia-tmp/xiaomi-dijun-devicetree"),
     )
 )
 
-EXPECTED_SIDECAR_SHA256 = "5e90e94ace1de7bad0aa187dbeaa55a264f6bec0395fb92923d76cb4f75749e1"
+EXPECTED_SIDECAR_SHA256 = "5a79a71fa85290bf7311e636b21905a74328b53450558bc70f01e0893b7b8a55"
 EXPECTED_MALI_FW_SHA256 = "30f1a912a6bc507b1e562e91755aeffd1184a7cb73793dc5b9e24edfbe08b181"
 EXPECTED_SYN_FW_SHA256 = "edaa698e65a41d165d87ceec13559f41232c0d9c42ce09e326fe2a5678928fee"
 EXPECTED_R19_SHA256 = "3c952fb64887f6742a38e34c041af32d2372cdffb37cb08f1f53b6330828b61d"
 EXPECTED_XHCI_SHA256 = "d2b35b5fe2217692fc694e8aaf3a40610020b03692932f125f6be810eaf72bfe"
 
 FORBIDDEN_VENDOR_DAEMONS = {
-    "dijun_smart_aod_daemon",
     "dijun_dp_workstation_daemon",
     "dijun_agentd",
     "dijun_sovereign_daemon",
@@ -59,6 +58,7 @@ REQUIRED_BOOT_SERVICES = {
         "dijun_pd_jeita_guard",
         "dijun_typec_audio_router",
         "dijun_touch_gesture_guard",
+        "dijun_smart_aod_daemon",
         "dijun_usb_udc_guard",
         "dijun_opt4_boot_tune",
     },
@@ -66,7 +66,7 @@ REQUIRED_BOOT_SERVICES = {
         "dijun_fod_touch_bridge",
         "pin_auth_host",
         "fingerprint_auth_host",
-        "user_auth_host",
+        "face_auth_host",
         "useriam",
     },
     "init.dijun.kmod.cfg": {
@@ -121,7 +121,7 @@ def test_gate_b_and_e_cfgs() -> None:
     o1 = parsed["init.O1_asic.cfg"]
     assert "import" not in o1, f"init.O1_asic.cfg still has import key: {o1.get('import')}"
     o1_jobs = {j["name"] for j in o1["jobs"]}
-    assert o1_jobs == {"pre-init", "init", "fs", "late-fs", "post-fs-data"}
+    assert o1_jobs == {"pre-init", "init", "fs", "post-fs", "late-fs", "post-fs-data"}
     ok("Gate B: init.O1_asic.cfg 0 redundant /vendor/etc/init/*.cfg imports; all 11 cfgs valid JSON")
 
     # Gate E: forbidden vendor daemons must never be started by any job, and remain disabled=1 condition
@@ -153,7 +153,7 @@ def test_gate_b_and_e_cfgs() -> None:
     for fn, req in REQUIRED_BOOT_SERVICES.items():
         missing = sorted(req - started_by_file[fn])
         assert not missing, f"Core service accidentally stopped in {fn}: {missing}"
-    ok("Gate E: 5/5 vendor_b forbidden daemons disabled (incl. ring0_audio_arbiter); all core services kept")
+    ok("Gate E: 4/4 vendor_b forbidden daemons disabled (incl. ring0_audio_arbiter); all core services kept")
 
     # P0-4 kmod cfg check
     kmod_cmds = [c for j in parsed["init.dijun.kmod.cfg"]["jobs"] for c in j["cmds"]]
@@ -221,7 +221,10 @@ def test_build_00c_sandbox(scratch: Path) -> None:
     mod.CFG00C_DIR = str(sb_cfg)
     cfgs = mod.build_init_configs()
     assert "import" not in cfgs["init.O1_asic.cfg"]
-    assert cfgs["init.dijun.kmod.cfg"]["jobs"][0]["cmds"] == ["start dijun_kmod_loader"]
+    assert cfgs["init.dijun.kmod.cfg"]["jobs"][0]["cmds"] == [
+        "insmod /vendor_dlkm/lib/modules/peri-dvfs.ko",
+        "start dijun_kmod_loader",
+    ]
     gen_sec = (sb_cfg / "init.dijun.security_fp.cfg").read_bytes()
     assert gen_sec == (CFG00C / "init.dijun.security_fp.cfg").read_bytes(), (
         "Sandbox-generated init.dijun.security_fp.cfg differs from configs/00c/"

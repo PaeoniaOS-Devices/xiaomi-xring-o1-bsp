@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_LLVM_READELF = Path("${HOME}/uniohos-toolchains/llvm/bin/llvm-readelf")
+DEFAULT_LLVM_READELF = Path("${HOME}/paeonia-toolchains/llvm/bin/llvm-readelf")
 
 BANNED_DYN_SYMS = {
     "abort",

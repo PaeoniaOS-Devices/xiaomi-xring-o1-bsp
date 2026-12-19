@@ -2,5 +2,17 @@
     global:
         CreateDisplayBufferVdi;
         DestroyDisplayBufferVdi;
+        _ZN7gralloc20GrallocAttrBufferMgr15AllocAttrBufferERNS_10PrivHandleE;
+        _ZN7gralloc20GrallocAttrBufferMgr14FreeAttrBufferERNS_10PrivHandleE;
+        _ZN7gralloc20GrallocAttrBufferMgr11SetMetadataERNS_10PrivHandleEjRKNSt3__h6vectorIhNS3_9allocatorIhEEEE;
+        _ZN7gralloc20GrallocAttrBufferMgr11GetMetadataERNS_10PrivHandleEjRNSt3__h6vectorIhNS3_9allocatorIhEEEE;
+        _ZN7gralloc20GrallocAttrBufferMgr16ListMetadataKeysERNS_10PrivHandleERNSt3__h6vectorIjNS3_9allocatorIjEEEE;
+        _ZN7gralloc20GrallocAttrBufferMgr16EraseMetadataKeyERNS_10PrivHandleEj;
+        _ZN7gralloc21GrallocCompressionMgrC1Ev;
+        _ZN7gralloc21GrallocCompressionMgrD1Ev;
+        _ZN7gralloc21GrallocCompressionMgr21DetermineCompressTypeERKNS_11GrAllocInfoE;
+        _ZN7gralloc17GrallocMemInfoMgrC1Ev;
+        _ZN7gralloc17GrallocMemInfoMgrD1Ev;
+        _ZN7gralloc17GrallocMemInfoMgr10GetMemInfoERKNS_11GrAllocInfoERNS_7MemInfoE;
     local: *;
 };
