@@ -6,7 +6,7 @@
 
 为避免对启用了 Clang CFI 的闭源蓝牙库做二进制硬改，`common/audio-bt-dac/` 采用干净的纯 C 插件适配层（`libdijun_btaudio_offload_shim.z.so` 配合 `sidecar-audio-bridge`）：
 
-1. **多编解码器协同与自动回退（`libdijun_btaudio_offload_shim.z.so`）**：
+1. **多编解码器协商与自动回退（`libdijun_btaudio_offload_shim.z.so`）**：
    - 支持 `LHDC V5`、`L2HC`、`LDAC`、`LC3`、`AAC` 与 `SBC` 协商；当外部可选编码库不存在或进入通话抢占状态（`IN_CALL`）时，自动无损回退至 `LDAC / AAC / SBC`。
 2. **OpenHarmony `bluetooth_service` 纯 C 适配入口（`src/ohos_bt_lhdcv5_plugin/`）**：
    - 导出 `ohos_a2dp_lhdcv5_init`、`ohos_a2dp_lhdcv5_get_local_ie`、`ohos_a2dp_lhdcv5_is_peer_ie_compatible`、`ohos_a2dp_lhdcv5_negotiate_and_open`、`ohos_a2dp_lhdcv5_encode_to_rtp`、`ohos_a2dp_lhdcv5_update_abr` 与 `ohos_a2dp_lhdcv5_close`。

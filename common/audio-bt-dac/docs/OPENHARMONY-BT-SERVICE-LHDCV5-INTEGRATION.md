@@ -15,5 +15,5 @@ OpenHarmony's `libbt_bluetooth.z.so` is compiled with Clang Control-Flow Integri
 
 1. Register an A2DP Source SEP (`A2DP_CODEC_INDEX_SOURCE_LHDCV5`) advertising the capability IE from `ohos_a2dp_lhdcv5_get_local_ie()`.
 2. Validate peer AVDTP vendor IEs via `ohos_a2dp_lhdcv5_is_peer_ie_compatible()`.
-3. Invoke `ohos_a2dp_lhdcv5_negotiate_and_open()` on `OnAudioStart()`, falling back cleanly on non-zero return.
+3. Invoke `ohos_a2dp_lhdcv5_negotiate_and_open()` on `OnAudioStart()`, falling back on non-zero return.
 4. Pump PCM frames through `ohos_a2dp_lhdcv5_encode_to_rtp()` and link `libbt_bluetooth.z.so` against `libdijun_btaudio_offload_shim.z.so`.
