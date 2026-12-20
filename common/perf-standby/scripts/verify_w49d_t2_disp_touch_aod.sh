@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # Track B On-Device Automated Gate Verification Script
-# Verifies DEF-01 (UniOHOS bootanim visibility), DEF-02 (coldboot touch health),
+# Verifies DEF-01 (PaeoniaOS bootanim visibility), DEF-02 (coldboot touch health),
 # DEF-15 (HGM LTPO 1-120Hz + zero VHDR_TAG width=0), and DEF-17 (Real Hardware 1Hz GRAM AOD
 # vs zero FAKE_AOD), then enforces mandatory post-test BRI=0 / DOZE=0 / DPMS=Off / AOD=OFF seal.
 # Toybox-safe: strictly grep -qaE (ERE), zero sed -i on watched configs, zero U+00B7.
@@ -76,7 +76,7 @@ if [ "${1:-}" = "--seal-off-only" ]; then
     exit "$FAILS"
 fi
 
-# ---- 1. DEF-01: Coldboot UniOHOS bootanimation & startup backlight ----
+# ---- 1. DEF-01: Coldboot PaeoniaOS bootanimation & startup backlight ----
 BOOT_READY=$(param get bootevent.bootanimation.ready 2>/dev/null || echo "")
 if [ "$BOOT_READY" = "true" ]; then
     pass_chk "DEF-01: bootevent.bootanimation.ready=true"
