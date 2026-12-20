@@ -9,6 +9,6 @@ Board-specific overlay profile consuming shared `XRING O1` hardware adapters in 
 - **Board Parameters**: [`board.conf`](board.conf)
 - **Board Storage & Mount Scripts**: [`fs/`](fs/) (external EROFS / F2FS / ZRAM mount scripts)
 - **Board Android Container Properties**: [`android-container/`](android-container/) (`build.prop`, `default.prop`, `prop.default`)
+- **Dual-Slot Bootloader Flasher**: [`flasher/`](flasher/) (`_a`/`_b`, `--skip-recovery`, `flash_mainline_final_r3p5p1.sh` & pure-ASCII CRLF `.bat`)
 
 To add a sibling `XRING O1` device, create `profiles/<vendor>/<codename>/` alongside this directory instead of branching this repository.
-- `flasher/`: Dual-slot (`_a`/`_b`, `--skip-recovery`) Bootloader flashing scripts (`flash_mainline_final_r3p5p1.sh` & pure-ASCII CRLF `.bat`).

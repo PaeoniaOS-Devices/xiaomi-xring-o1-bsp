@@ -104,7 +104,7 @@
       "workspace_relpath": "local-build/release-bundle/images/recovery_b.img",
       "bytes": 104857600,
       "sha256": "9c140e29c5f89446aee53fb156ee80fa8b4316a714113faefb70b920936e800e",
-      "anchor": "#390 UniOHOS Recovery (sbin/dijun-recovery 182c0372, static f2fs-tools 1.17.0, hdr_sz=1584)"
+      "anchor": "#390 PaeoniaOS Recovery (sbin/dijun-recovery 182c0372, static f2fs-tools 1.17.0, hdr_sz=1584)"
     },
     {
       "role": "super",
