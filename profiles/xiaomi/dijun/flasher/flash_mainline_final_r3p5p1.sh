@@ -706,7 +706,7 @@ if [[ ${DRY_RUN} -ne 1 && ${AUTO_YES} -ne 1 ]]; then
   if [[ ${WIPE_DATA} -eq 1 ]]; then
     echo ""
     echo "[WARNING] 你已启用 --wipe-data: 将清空手机 /data 全部用户数据!"
-    echo "[WARNING] 本脚本绝不擦除 metadata 或任何校准分区; 清空后建议进入自研 UniOHOS Recovery 执行「清除数据 -> 格式化 /data (输入 yes)」生成 UFS 几何对齐零压缩 F2FS。"
+    echo "[WARNING] 本脚本绝不擦除 metadata 或任何校准分区; 清空后建议进入 PaeoniaOS Recovery 执行「清除数据 -> 格式化 /data (输入 yes)」生成 UFS 几何对齐零压缩 F2FS。"
     printf "二次确认擦除 userdata, 请输入 WIPE_DATA [其他任意输入立即取消]: "
     read -r wipe_ack || wipe_ack=""
     [[ "${wipe_ack}" == "WIPE_DATA" ]] || die "用户已取消 --wipe-data (未输入 WIPE_DATA)"
@@ -752,7 +752,7 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
   echo "  6. flash super ${SUPER_PATH}"
   echo "  7. reboot-bootloader + wait reconnect + post-super dual sentinel check (product == dijun x2, unlocked == yes, is-userspace == no)"
   if [[ ${WIPE_DATA} -eq 1 ]]; then
-    echo "  8. erase userdata (--wipe-data confirmed; metadata untouched; format /data in UniOHOS Recovery recommended)"
+    echo "  8. erase userdata (--wipe-data confirmed; metadata untouched; format /data in PaeoniaOS Recovery recommended)"
   else
     echo "  8. [KEEP] userdata (preserved)"
   fi
@@ -1000,7 +1000,7 @@ echo "[STEP 6] 执行收尾步骤 (可选擦除 userdata / 切换槽位 / 重启
 if [[ ${WIPE_DATA} -eq 1 ]]; then
   echo "  [WIPE] 正在擦除 userdata (绝不触碰 metadata 与校准分区) ..."
   fb_erase_guarded userdata
-  echo "  [TIP] 建议首次开机前进入自研 UniOHOS Recovery 执行「清除数据 -> 格式化 /data (输入 yes)」生成 UFS 几何对齐零压缩 F2FS。"
+  echo "  [TIP] 建议首次开机前进入 PaeoniaOS Recovery 执行「清除数据 -> 格式化 /data (输入 yes)」生成 UFS 几何对齐零压缩 F2FS。"
 fi
 
 if [[ -n "${SLOT}" ]]; then

@@ -5441,7 +5441,7 @@ static int ensure_coldboot_splash_fb(struct dijun_vdi *v)
 		v->splash_done = 1u;
 		return -EPERM;
 	}
-	/* Default OFF for pure UniOHOS cold-boot (black handoff straight into UniOHOS);
+	/* Default OFF for pure PaeoniaOS cold-boot (black handoff straight into PaeoniaOS);
 	 * explicit boot_splash=1 in overlay.conf opts back into 15th Anniversary Frame-90 splash. */
 	if (read_overlay_bool_flag("boot_splash=", 0) == 0) {
 		v->splash_done = 1u;

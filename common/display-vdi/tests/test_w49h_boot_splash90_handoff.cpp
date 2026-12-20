@@ -253,7 +253,7 @@ void TestExternalDpPostBootOledLockAndCorruptInputs()
 		dijun_vdi_fini(&v);
 	}
 
-	/* Default (no boot_splash=1 in overlay.conf): pure black handoff straight into pure UniOHOS */
+	/* Default (no boot_splash=1 in overlay.conf): pure black handoff straight into pure PaeoniaOS */
 	InitMockForSplash();
 	mock_set_overlay_conf("");
 	mock_set_boot_splash_ro(uobp.data(), static_cast<uint32_t>(uobp.size()));
