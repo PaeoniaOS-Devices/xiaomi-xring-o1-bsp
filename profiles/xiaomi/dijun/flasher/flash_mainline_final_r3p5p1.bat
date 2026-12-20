@@ -612,7 +612,7 @@ if not "!DRY_RUN!"=="1" if not "!AUTO_YES!"=="1" (
         echo.
         echo [WARNING] --wipe-data is enabled: ALL /data user files will be erased.
         echo [WARNING] metadata and calibration partitions are NOT touched.
-        echo [WARNING] After flashing, format /data inside UniOHOS Recovery for UFS geometry-aligned F2FS.
+        echo [WARNING] After flashing, format /data inside PaeoniaOS Recovery for UFS geometry-aligned F2FS.
         set "WIPE_ACK="
         set /p "WIPE_ACK=Type WIPE_DATA to confirm erasing userdata [anything else aborts]: "
         if defined WIPE_ACK set WIPE_ACK=!WIPE_ACK:"=_!
@@ -782,7 +782,7 @@ if "!WIPE_DATA!"=="1" (
     echo   [WIPE] Erasing userdata [metadata and calibration partitions untouched] ...
     call :fb_erase_guarded userdata
     if not "!ERRORLEVEL!"=="0" (set "RC=1" & goto finish)
-    echo   [TIP] Before first boot, enter UniOHOS Recovery and run Wipe -^> Format /data [type yes] for UFS geometry-aligned F2FS.
+    echo   [TIP] Before first boot, enter PaeoniaOS Recovery and run Wipe -^> Format /data [type yes] for UFS geometry-aligned F2FS.
 )
 
 if defined SLOT (
@@ -849,7 +849,7 @@ exit /b 1
 
 :menu_full_opts
 set "MENU_REC="
-set /p "MENU_REC=Flash UniOHOS Recovery to recovery_!SLOT!? [Y/n, default Y]: "
+set /p "MENU_REC=Flash PaeoniaOS Recovery to recovery_!SLOT!? [Y/n, default Y]: "
 if defined MENU_REC set MENU_REC=!MENU_REC:"=_!
 if "!MENU_REC!"=="" (
     set "SKIP_RECOVERY=0"
