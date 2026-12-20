@@ -51,11 +51,10 @@ Build scripts read the following portable environment variables:
 ## 3. Quick Start (Host Verification)
 
 ```bash
-python3 scripts/check_hygiene.py
-make check
+make host-tests
 ```
 
-(`make check` runs `scripts/check_hygiene.py`, script syntax checks, and host C unit tests.)
+(`make host-tests` compiles and runs the host C unit tests.)
 
 ---
 
@@ -72,5 +71,5 @@ make check
 ## 5. License & Compliance
 
 - Licensed under the [Apache License, Version 2.0](LICENSE) (selected auxiliary modules/scripts carry `MIT` headers; see [`NOTICE`](NOTICE), [`LICENSE-MIT`](LICENSE-MIT), and [`CREDITS.md`](CREDITS.md)).
-- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`); run `make check` (hygiene gate, script syntax checks, and host C unit tests) before opening a PR. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
 - **Non-Affiliation**: PaeoniaOS is not a standalone operating system; it is an independent open-source project porting HarmonyOS & OpenHarmony to non-native hardware, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.

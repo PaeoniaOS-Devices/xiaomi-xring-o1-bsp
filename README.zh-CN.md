@@ -51,11 +51,10 @@
 ## 3. 快速上手（宿主机静态与单测校验）
 
 ```bash
-python3 scripts/check_hygiene.py
-make check
+make host-tests
 ```
 
-（`make check` 自动执行合规自检、脚本语法检查与宿主机 C 单测。）
+（`make host-tests` 编译并运行宿主机 C 单测。）
 
 ---
 
@@ -72,5 +71,5 @@ make check
 ## 5. 开源许可证与合规
 
 - 采用 [Apache License, Version 2.0](LICENSE) 开源发布（部分外设驱动与脚本采用兼容的 `MIT` 协议，详见 [`NOTICE`](NOTICE)、[`LICENSE-MIT`](LICENSE-MIT) 与 [`CREDITS.zh-CN.md`](CREDITS.zh-CN.md)）。
-- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），提交 PR 前可运行 `make check`（含合规自检、脚本语法检查与宿主机 C 单测）自检，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
 - **项目定位与非官方声明**：PaeoniaOS 并非独立操作系统，而是将 HarmonyOS 与 OpenHarmony 移植到非原生硬件的独立开源项目，与各芯片及终端厂商无隶属或背书关系，文中品牌名称仅用于硬件兼容说明。
