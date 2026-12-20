@@ -9,6 +9,6 @@
 - **板级参数表**：[`board.conf`](board.conf)
 - **板级存储与挂载脚本**：[`fs/`](fs/)（外置 EROFS / F2FS / ZRAM 挂载脚本）
 - **板级安卓方案（安卓容器方案）属性配置**：[`android-container/`](android-container/)（`build.prop`、`default.prop`、`prop.default`）
+- **双槽 Bootloader 线刷脚本套件**：[`flasher/`](flasher/)（`_a`/`_b`、`--skip-recovery`、`.sh` 与纯 ASCII CRLF `.bat`）
 
 未来接入同为玄戒 `XRING O1` 的兄弟机型时，只需在 `profiles/<厂商>/<代号>/` 新增同级目录，无需为机型切分 Git 分支。
-- `flasher/`：双槽（`_a`/`_b`、`--skip-recovery`）Bootloader 线刷脚本套件（`.sh` 与纯 ASCII CRLF `.bat`）。
