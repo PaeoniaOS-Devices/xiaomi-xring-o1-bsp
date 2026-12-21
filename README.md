@@ -2,11 +2,11 @@
 
 # PaeoniaOS-Devices/xiaomi-xring-o1-bsp
 
-[![CI](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-bsp?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-bsp?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp/releases) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/devices/xiaomi-dijun)
 
 **OpenHarmony / HarmonyOS Hardware Adaptation Layer (BSP) for Xiaomi `XRING O1` Silicon**
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Porting Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Porting Guide — PaeoniaOS Docs Portal](https://paeoniaos.com/devices/xiaomi-dijun)  
 > **Project Scope & Compliance**: **Bringing HarmonyOS to more devices.** PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ---
@@ -60,7 +60,7 @@ make host-tests
 
 ## 4. Upstream & Downstream Ecosystem
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun`) Porting Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun`) Porting Guide](https://paeoniaos.com/devices/xiaomi-dijun)
 - **Kernel & DeviceTree (`GPL-2.0-only`)**: [`PaeoniaOS-Devices/xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)
 - **Porting Core, Tooling & Device Manifest**: [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core), [`PaeoniaOS/recovery`](https://github.com/PaeoniaOS/recovery), [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder), [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
 - **Optional Dynamic HDR Plugin (`GPL-2.0-or-later`)**: [`PaeoniaOS/plugin`](https://github.com/PaeoniaOS/plugin/tree/main/plugins/cb1-hdr) (`plugins/cb1-hdr`, deployed as `/vendor/lib64/libuniohos_cb1_hdr.so`)
