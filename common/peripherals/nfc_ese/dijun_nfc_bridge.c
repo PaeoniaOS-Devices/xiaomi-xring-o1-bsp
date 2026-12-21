@@ -38,7 +38,7 @@
 #include <unistd.h>
 
 #include "dijun_nfc_hce_proto.h"
-#include "dijun_sn220u_rf_cfg.h"
+#include "dijun_sn220u_rf_cfg_byof.h"
 #include "nfc_hce_engine.h"
 
 #define UID_ROOT                0U
@@ -969,6 +969,7 @@ static void *hw_rx_thread(void *arg)
                     pthread_mutex_unlock(&hw->state_lock);
                 }
                 if (do_rearm) {
+#if DIJUN_SN220U_RF_CFG_BYOF_PRESENT
                     uint32_t prev_p = __atomic_load_n(&hw->pending_internal_set_cfg_rsp, __ATOMIC_ACQUIRE);
                     bool tracked = false;
                     while (prev_p < NFC_PLL_PENDING_RSP_MAX) {
@@ -991,6 +992,12 @@ static void *hw_rx_thread(void *arg)
                     nfc_diag_log(hw->cfg, "rearmed_sn220u_38m4_pll after 6121 len=%zu win=%u next_bo_ms=%lld ok=%d",
                                  frame_len, win_rearms, (long long)next_bo,
                                  (rw == (ssize_t)sizeof(kSn220u_NXP_SYS_CLK_PLL_38P4MHZ)) ? 1 : 0);
+#else
+                    (void)frame_len;
+                    (void)win_rearms;
+                    (void)next_bo;
+                    nfc_diag_log(hw->cfg, "byof_missing: dijun_sn220u_rf_cfg.h not generated; skipping 38.4MHz PLL rearm");
+#endif
                 } else if (just_opened) {
                     nfc_diag_log(hw->cfg, "pll_rearm_circuit_open count=%u max_per_60s=%u (sleep_safe)",
                                  cnt, NFC_PLL_REARM_WINDOW_MAX);
@@ -1788,7 +1795,11 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
         if (hw->mock_mode) {
             hw->post_init_applied_count = (uint32_t)DIJUN_SN220U_POST_INIT_CMD_COUNT;
             rsp_ok = hw->post_init_applied_count;
+#if !DIJUN_SN220U_RF_CFG_BYOF_PRESENT
+            nfc_diag_log(hw->cfg, "byof_missing: dijun_sn220u_rf_cfg.h not generated; mock post_init skipped");
+#endif
         } else if (hw->dev_fd >= 0) {
+#if DIJUN_SN220U_RF_CFG_BYOF_PRESENT
             int wait_ms = 80;
             const char *env_ms = getenv("DIJUN_NFC_POSTINIT_TIMEOUT_MS");
             if (env_ms && *env_ms) {
@@ -1836,6 +1847,10 @@ static bool handle_one_client_packet(struct nfc_hw_owner *hw, int cli_fd)
             pthread_mutex_unlock(&hw->state_lock);
             nfc_diag_log(hw->cfg, "sn220u_post_init cmds=%zu sent=%u rsp_ok=%u clk=38.4MHz_PLL",
                          DIJUN_SN220U_POST_INIT_CMD_COUNT, hw->post_init_applied_count, rsp_ok);
+#else
+            (void)rsp_ok;
+            nfc_diag_log(hw->cfg, "byof_missing: dijun_sn220u_rf_cfg.h not generated; generate via tools/byof/generate_byof_configs.py nfc");
+#endif
         }
         (void)send_pkt_fd(tx_mu, cli_fd, DIJUN_NFC_MSG_REPLY, 0, hdr.seq, NULL, 0);
         break;

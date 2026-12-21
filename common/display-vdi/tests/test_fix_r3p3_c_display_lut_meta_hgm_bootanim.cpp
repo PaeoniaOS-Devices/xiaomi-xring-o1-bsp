@@ -125,7 +125,13 @@ std::string ExtractParamInner(const std::string &src, const std::string &name, s
 /* T1: Verify engine_brightness_mapping_lut.xml against all 4 CheckBrightnessLut invariants */
 void RunT1BrightnessLutXml(const std::string &cfg_dir)
 {
-	const std::string xml = ReadFileAll(cfg_dir + "/engine_brightness_mapping_lut.xml");
+	const std::string lut_path = cfg_dir + "/engine_brightness_mapping_lut.xml";
+	if (access(lut_path.c_str(), F_OK) != 0) {
+		std::printf("[SKIP-BYOF] %s absent; generate locally via tools/byof/generate_byof_configs.py display-lut\n",
+			    lut_path.c_str());
+		return;
+	}
+	const std::string xml = ReadFileAll(lut_path);
 	Check(!xml.empty() && xml.size() > 500000u, "T1.1: engine_brightness_mapping_lut.xml readable & non-empty");
 	if (xml.empty()) return;
 

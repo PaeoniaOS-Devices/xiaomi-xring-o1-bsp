@@ -33,7 +33,7 @@
 #include <unistd.h>
 
 #include "dijun_nfc_hce_proto.h"
-#include "dijun_sn220u_rf_cfg.h"
+#include "dijun_sn220u_rf_cfg_byof.h"
 
 #define NFC_HDI_TAG         "w49g-t5-nfc-sn220u-pll38m4-20261130"
 #define NFC_HDI_LOG_CAP     (64 * 1024)

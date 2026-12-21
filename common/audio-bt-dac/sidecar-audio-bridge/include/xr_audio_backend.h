@@ -483,7 +483,7 @@ struct xr_audio_ctx {
     bool                            bt_lhdcv5_suspended_by_call;
     struct dijun_bt_lhdcv5_open_req saved_lhdcv5_open_req;
 
-    /* R4P10-W6 / S2: Single authoritative BT Spatializer <-> DAX3 mutex state (connection token + epoch) */
+    /* R4P10-W6 / S2: Single authoritative BT Spatializer <-> spatial audio effect mutex state (connection token + epoch) */
     struct dijun_audio_spatial_mutex_cfg spatial_mutex;
     uint64_t                             spatial_mutex_owner_token;
     uint32_t                             spatial_mutex_epoch;
@@ -554,7 +554,7 @@ int  xr_audio_pre_route_mute_ex(struct xr_audio_ctx *ctx,
                                 uint32_t *out_drain_ms);
 int  xr_audio_get_usb_dac_state(struct xr_audio_ctx *ctx, struct dijun_usb_dac_state_resp *out);
 
-/* R4P10-W6 / S2: Single authoritative BT Spatializer <-> DAX3 acoustic mutex */
+/* R4P10-W6 / S2: Single authoritative BT Spatializer <-> spatial audio effect mutex */
 int  xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
                                       const struct dijun_audio_spatial_mutex_cfg *req,
                                       uint32_t peer_pid,

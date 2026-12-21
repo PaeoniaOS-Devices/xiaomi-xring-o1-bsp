@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * test_r4p10_w2_dax3_qemu_e2e.c - Real ARM64 Bionic Sidecar / QEMU end-to-end harness
  * exercising production xr_spatial_dap_dap.c directly against Xiaomi OS4.0.5.0 libswdapaidl.so
- * (DAX3_3.12.0.8_r1 / MOBILE v2.5.0) and OS4.0.5.0 odm.img:/etc/spatial_dap/dax-default.xml (62,733 B).
+ * (spatial audio effect CPDP) and OS4.0.5.0 odm.img:/etc/spatial_dap/dax-default.xml (62,733 B).
  */
 #define _GNU_SOURCE
 #include "xr_spatial_dap_dap.h"
@@ -102,7 +102,7 @@ int main(int argc, char **argv)
     CHECK(ctx.xml_cfg.hw_tuning[XR_SPATIAL_DAP_ENDPOINT_SPEAKER].audio_optimizer_enable == 1,
           "XML speaker hw tuning audio_optimizer_enable == 1");
 
-    CHECK(xr_spatial_dap_set_mode(&ctx, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "enable SpatialDap DAX3 mode");
+    CHECK(xr_spatial_dap_set_mode(&ctx, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "enable SpatialDap mode");
     CHECK(xr_spatial_dap_get_engine_state(&ctx) == XR_SPATIAL_DAP_ENGINE_LIBSWDAPAIDL,
           "real OS4 libswdapaidl.so active (not fallback)");
     CHECK(strstr(ctx.dap_version, "MOBILE") != NULL, "dap_cpdp_get_version reports MOBILE v2.5.0");
@@ -117,7 +117,7 @@ int main(int argc, char **argv)
 
     for (uint32_t prof = 0u; prof < XR_SPATIAL_DAP_PROFILE_COUNT; prof++) {
         CHECK(xr_spatial_dap_set_profile(&ctx, prof) == 0, "set profile");
-        /* Prime 2 blocks for DAX3 internal filter settling, then measure 2048 frames */
+        /* Prime 2 blocks for SpatialDap internal filter settling, then measure 2048 frames */
         memcpy(buf, orig, sizeof(orig));
         xr_spatial_dap_process_s16(&ctx, buf, 512u, 48000u, 2u, false);
         memcpy(buf, orig, sizeof(orig));
@@ -128,14 +128,14 @@ int main(int argc, char **argv)
         double mag_1200_out = calc_dft_mag(buf, 2048u, 48000u, 1200.0);
         printf("QEMU_DAX3_PROFILE id=%u rms_in=%.2f rms_out=%.2f diff_rms=%.2f dft180=%.1f->%.1f dft1200=%.1f->%.1f\n",
                prof, rms_in, rms_out, diff_rms, mag_180_in, mag_180_out, mag_1200_in, mag_1200_out);
-        CHECK(rms_out > 1000.0 && diff_rms > 500.0, "real DAX3 produces measurable PCM energy/spectral transform");
+        CHECK(rms_out > 1000.0 && diff_rms > 500.0, "real SpatialDap produces measurable PCM energy/spectral transform");
     }
 
     /* 2. Headphone endpoint switch */
     CHECK(xr_spatial_dap_set_endpoint(&ctx, XR_SPATIAL_DAP_ENDPOINT_HEADPHONE) == 0, "switch endpoint headphone");
     memcpy(buf, orig, sizeof(orig));
     xr_spatial_dap_process_s16(&ctx, buf, 1024u, 48000u, 2u, false);
-    CHECK(calc_diff_rms(orig, buf, 1024u * 2u) > 300.0, "headphone DAX3 virtualizer transforms PCM");
+    CHECK(calc_diff_rms(orig, buf, 1024u * 2u) > 300.0, "headphone SpatialDap virtualizer transforms PCM");
 
     /* 3. Arbitrary ALSA periods (480f x 10 & 960f x 6) continuous phase & zero boundary jump */
     xr_spatial_dap_reset_filters(&ctx, 48000u);
@@ -213,7 +213,7 @@ int main(int argc, char **argv)
            (unsigned long long)st.fallback_count,
            st.xml_loaded ? 1u : 0u);
     CHECK(st.cpdp_errors == 0u && st.fallback_count == 0u && st.frames_processed_spatial_dap > 10000u,
-          "zero cpdp errors & zero fallbacks across full real DAX3 run");
+          "zero cpdp errors & zero fallbacks across full real SpatialDap run");
 
     xr_spatial_dap_deinit(&ctx);
     int fd_after_c1 = count_fds();
@@ -224,7 +224,7 @@ int main(int argc, char **argv)
     CHECK(xr_spatial_dap_set_mode(&ctx2, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "cycle2 enable SpatialDap");
     memcpy(buf, orig, 512u * 2u * sizeof(int16_t));
     xr_spatial_dap_process_s16(&ctx2, buf, 512u, 48000u, 2u, false);
-    CHECK(calc_diff_rms(orig, buf, 512u * 2u) > 300.0, "cycle2 real DAX3 transforms PCM");
+    CHECK(calc_diff_rms(orig, buf, 512u * 2u) > 300.0, "cycle2 real SpatialDap transforms PCM");
     xr_spatial_dap_deinit(&ctx2);
     int fd_after_c2 = count_fds();
     CHECK(fd0 >= 0 && fd_after_c1 >= fd0 && (fd_after_c1 - fd0) <= 1,

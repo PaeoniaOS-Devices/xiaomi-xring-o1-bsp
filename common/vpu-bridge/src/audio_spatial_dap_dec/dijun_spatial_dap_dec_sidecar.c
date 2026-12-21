@@ -51,7 +51,7 @@ struct os4_ddpdec_io_params {
     int32_t        joc_enable;        /* 0x58: 1 = enable JOC / UDC */
     int32_t        joc_force_downmix; /* 0x5c: 1 = force downmix to requested channels */
     int32_t        is_eac3;           /* 0x60: 1 = E-AC-3/DDP, 0 = AC-3 */
-    int32_t        atmos_flag;        /* 0x64: init -1; 1 if Atmos/JOC detected */
+    int32_t        atmos_flag;        /* 0x64: init -1; 1 if JOC spatial audio detected */
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

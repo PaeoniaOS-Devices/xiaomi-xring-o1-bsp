@@ -13,14 +13,17 @@ BENCH_SRCS := \
 	$(BENCH_DIR)/src/dijun_bench_gfx.c \
 	$(BENCH_DIR)/src/dijun_bench_selftest.c
 
-.PHONY: all check hygiene host-tests clean
+.PHONY: all check hygiene host-tests byof-tests clean
 
 all: host-tests
 
 hygiene:
 	python3 scripts/check_hygiene.py
 
-host-tests:
+byof-tests:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/byof/tests -v
+
+host-tests: byof-tests
 	mkdir -p $(BUILD_DIR)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-result $(WARN_EXTRA) -D_GNU_SOURCE -pthread \
 		-I$(BENCH_DIR)/src $(BENCH_SRCS) $(BENCH_DIR)/tests/test_bench_suite.c \

@@ -1,6 +1,24 @@
 <?xml version="1.0" encoding="utf-8" ?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Copyright (C) 2021 Huawei Device Co., Ltd.
-     dijun (XRING O1 VC8000D/E) Mod #03 aligned codec capabilities:
+     Licensed under the Apache License, Version 2.0 (the "License");
+     you may not use this file except in compliance with the License.
+     You may obtain a copy of the License at
+
+         http://www.apache.org/licenses/LICENSE-2.0
+
+     Unless required by applicable law or agreed to in writing, software
+     distributed under the License is distributed on an "AS IS" BASIS,
+     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+     See the License for the specific language governing permissions and
+     limitations under the License.
+
+     Upstream provenance: OpenHarmony multimedia_player_framework (3.2)
+     (foundation/multimedia/player_framework, services/etc/codec_caps.xml;
+     superseded in newer OpenHarmony releases by multimedia_av_codec
+     services/etc/avcodec_caps.xml).
+
+     Modified for dijun (XRING O1 VC8000D/E) Mod #03 aligned codec capabilities:
      8192x8192 240Mbps 7864320 MB/s H.264/HEVC HW decode & encode (10-bit P010, no B-frame),
      VP9 7680x7680 120Mbps & AV1 (video/av1) 8192x8192 120Mbps HW decode,
      2x2 portrait zero-copy alignment, and 80Mbps software fallback ceiling. -->

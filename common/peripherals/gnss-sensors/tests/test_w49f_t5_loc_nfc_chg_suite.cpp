@@ -17,7 +17,7 @@
 extern "C" {
 #include "dijun_gnss_proto.h"
 #include "dijun_nfc_hce_proto.h"
-#include "dijun_sn220u_rf_cfg.h"
+#include "dijun_sn220u_rf_cfg_byof.h"
 #include "dijun_battery_ro.h"
 #include "dijun_w39_guard.h"
 #include "dijun_sensor_wire.h"
@@ -246,7 +246,8 @@ void *Sn220PtyWorker(void *raw)
                             m->set_cfg_38m4_cnt++;
                         }
                     }
-                    /* Verify exact byte-for-byte arrival of all 13 NXP_RF_CONF_BLK_1..13 frames */
+#if DIJUN_SN220U_RF_CFG_BYOF_PRESENT
+                    /* Verify exact byte-for-byte arrival of all NXP_RF_CONF_BLK_* frames */
                     for (size_t b = 5U; b < DIJUN_SN220U_POST_INIT_CMD_COUNT; ++b) {
                         if (pkt.size() == kDijunSn220uPostInitCmds[b].len &&
                             std::memcmp(pkt.data(), kDijunSn220uPostInitCmds[b].bytes, pkt.size()) == 0) {
@@ -254,6 +255,7 @@ void *Sn220PtyWorker(void *raw)
                             break;
                         }
                     }
+#endif
                 }
                 const uint8_t rsp[] = {0x40, 0x02, 0x02, 0x00, 0x00};
                 (void)::write(m->master_fd, rsp, sizeof(rsp));
@@ -509,7 +511,8 @@ int main(int argc, char **argv)
      * Pillar 2: NXP SN220U 38.4MHz RF PLL Lock + Kirin SN110 Block + 0x21 Guard
      * ========================================================================= */
     {
-        /* Verify 18 verbatim Xiaomi 15S Pro OS4 blobs (zero self-trigger on SN110 detector) */
+#if DIJUN_SN220U_RF_CFG_BYOF_PRESENT
+        /* Verify verbatim Xiaomi 15S Pro OS4 blobs (zero self-trigger on SN110 detector) */
         const size_t kBlobCnt = sizeof(kDijunSn220uPostInitCmds) / sizeof(kDijunSn220uPostInitCmds[0]);
         CHECK(kBlobCnt == 18U, "18 SN220U post-init NCI blobs");
         size_t total_nci_bytes = 0U;
@@ -520,6 +523,9 @@ int main(int argc, char **argv)
                   "Xiaomi SN220U blob never misclassified as Kirin SN110");
         }
         CHECK(total_nci_bytes == 3035U, "Exact 3035 bytes of OS4 SN220U RF/clock/core config");
+#else
+        std::printf("[SKIP-BYOF] dijun_sn220u_rf_cfg.h not present; skipping OEM RF blob checks\n");
+#endif
 
         /* Verify Kirin SN110 RF signature is caught while standard OHOS CORE_SET_CONFIG passes */
         const uint8_t kirin_rf[] = {
@@ -608,12 +614,14 @@ int main(int argc, char **argv)
 
         CHECK(nfc_rpc(DIJUN_NFC_MSG_OPEN, nullptr, 0, nullptr) == 0, "NFC OPEN");
         CHECK(nfc_rpc(DIJUN_NFC_MSG_CORE_INITIALIZED, nullptr, 0, nullptr) == 0,
-              "DIJUN_NFC_MSG_CORE_INITIALIZED applied Xiaomi 15S Pro SN220U 38.4MHz PLL + 13 RF blocks");
+              "DIJUN_NFC_MSG_CORE_INITIALIZED completed cleanly");
+#if DIJUN_SN220U_RF_CFG_BYOF_PRESENT
         {
             std::lock_guard<std::mutex> lk(mpty.mu);
             CHECK(mpty.prop_act_cnt >= 1 && mpty.set_cfg_38m4_cnt >= 1 && mpty.rf_blk_cnt >= 13,
                   "PTY verified NXP_ACT_PROP_EXTN + 38.4MHz PLL + all 13 NXP_RF_CONF_BLK frames");
         }
+#endif
 
         /* Send Kirin SN110 RF config over WRITE -> bridge must block it from reaching SN220U & synthesize 40 02 02 00 00! */
         std::vector<uint8_t> synth_rsp;
@@ -631,6 +639,7 @@ int main(int argc, char **argv)
             CHECK(mpty.kirin_sn110_leaked == 0, "Zero Kirin SN110 RF bytes leaked to /dev/nxp-nci");
         }
 
+#if DIJUN_SN220U_RF_CFG_BYOF_PRESENT
         /* Inject unexpected 61 21 01 00 (RF_PLL_UNLOCKED_NTF) from chip -> bridge absorbs & auto-rearms 38.4MHz PLL! */
         const uint8_t pll_ntf[] = {0x61, 0x21, 0x01, 0x00};
         CHECK(::write(pty_master, pll_ntf, sizeof(pll_ntf)) == static_cast<ssize_t>(sizeof(pll_ntf)),
@@ -644,6 +653,9 @@ int main(int argc, char **argv)
             std::lock_guard<std::mutex> lk(mpty.mu);
             CHECK(mpty.set_cfg_38m4_cnt >= 2, "Bridge absorbed 61 21 00 and automatically re-armed 38.4MHz PLL");
         }
+#else
+        std::printf("[SKIP-BYOF] skipping 61 21 PLL rearm PTY assertion without generated RF header\n");
+#endif
 
         (void)nfc_rpc(DIJUN_NFC_MSG_CLOSE, nullptr, 0, nullptr);
         ::close(cfd);

@@ -11,3 +11,33 @@ Selected standalone peripheral drivers and board helper scripts (including
 
 Zero proprietary firmware blobs, closed-source `.so`/`.ko` binaries, or device
 identifiers are stored in this repository.
+
+Vendor-specific display brightness LUT XMLs, NXP SN220U RF tuning headers and
+middleware configs, and unverified proprietary game scheduler XMLs are excluded
+from this repository under a Bring-Your-Own-Files (BYOF) policy. Users generate
+them locally from files extracted from their own devices via
+`tools/byof/generate_byof_configs.py`.
+
+Third-Party Open-Source Attributions:
+
+1. OpenHarmony / Huawei Device Co., Ltd. (Apache-2.0)
+   - HDI / VDI interface headers (`common/audio-bt-dac/src/audio_vdi/include/`),
+     object lifecycle compatibility headers (`refbase.h`, `nocopyable.h`),
+     `common/audio-bt-dac/configs/audio_policy_config.xml`,
+     `common/vpu-bridge/configs/codec_caps.xml` (derived from OpenHarmony
+     `multimedia_player_framework` 3.2 `services/etc/codec_caps.xml`; moved to
+     `multimedia_av_codec` `services/etc/avcodec_caps.xml` in later releases),
+     `common/peripherals/gnss-sensors/configs/location.para`, and
+     `common/peripherals/wifi6g-mt6639/configs/wifi.para`.
+
+2. Huawei Technologies Co., Ltd. (Apache-2.0)
+   - `common/peripherals/nfc_ese/configs/nfc_host.para` header attribution.
+
+3. Linux Kernel & Android Open Source Project (AOSP) UAPI
+   (`GPL-2.0-only WITH Linux-syscall-note` / `Apache-2.0`)
+   - Standard user-space ABI constants for DRM/KMS Atomic, DMA-BUF heaps, V4L2,
+     ALSA/TinyALSA, ConfigFS, nl80211, and Binder/netlink interfaces.
+
+4. Khronos Group (Apache-2.0 / MIT)
+   - OpenCL 3.0, EGL, OpenGL ES, and Vulkan standard headers and constants
+     referenced under `common/gpu-hdr-opencl/opencl-runtime/`.

@@ -10621,7 +10621,7 @@ int xr_audio_pre_route_mute(struct xr_audio_ctx *ctx, const struct dijun_audio_p
     return xr_audio_pre_route_mute_ex(ctx, req, NULL);
 }
 
-/* ---------------- R4P10-W6: Cross-Process BT Spatializer <-> DAX3 Acoustic Mutex ---------------- */
+/* ---------------- R4P10-W6: Cross-Process BT Spatializer <-> SpatialDap Acoustic Mutex ---------------- */
 
 int xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
                                      const struct dijun_audio_spatial_mutex_cfg *req,
@@ -10638,7 +10638,7 @@ int xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
                                 (cur_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
                                 (cur_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
     if (want_bypass && !route_allows_spatial) {
-        /* Fail-Closed: never engage DAX3 bypass on non-BT routes or during active voice/VoIP call */
+        /* Fail-Closed: never engage spatial audio bypass on non-BT routes or during active voice/VoIP call */
         want_bypass = false;
     }
 

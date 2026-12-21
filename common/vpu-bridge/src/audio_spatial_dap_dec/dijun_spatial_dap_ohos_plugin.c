@@ -2,7 +2,7 @@
  * dijun_spatial_dap_ohos_plugin.c - OHOS musl av_codec SpatialDap Audio Decoder Bridge Plugin
  * (libmedia_plugin_DijunSpatialDapAudioDecoders.z.so).
  * Connects over UNIX SOCK_SEQPACKET to Bionic Sidecar dijun_spatial_dap_dec_worker so
- * HarmonyOS apps can decode E-AC-3 JOC (16ch Atmos) and AC-4 (21ch) seamlessly,
+ * HarmonyOS apps can decode E-AC-3 JOC (16ch spatial audio) and AC-4 (21ch) seamlessly,
  * while standard AC-3 / E-AC-3 also works directly through .130 built-in FFmpeg.
  */
 #ifndef _GNU_SOURCE

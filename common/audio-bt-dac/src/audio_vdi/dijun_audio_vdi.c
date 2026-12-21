@@ -2726,7 +2726,7 @@ static bool handle_hvs_effect_param_locked(struct vdi_adapter *a,
                      (strstr(value, "sws_volume=") != NULL);
     if (!is_effect) return false;
 
-    /* R4P10-W2 / S2: Mutual exclusion between Sidecar SpatialDap Atmos DAX3 and .130 histen/hvs.
+    /* R4P10-W2 / S2: Mutual exclusion between Sidecar SpatialDap / spatial audio effect backend and .130 histen/hvs.
      * Preserve pre-SpatialDap hvs_bypass state when caller explicitly toggles hvs_bypass=0/1. */
     int32_t explicit_hvs_bp = -1;
     if (parse_int_after_token(value, "hvs_bypass=", &explicit_hvs_bp)) {
@@ -2930,7 +2930,7 @@ static int handle_dijun_profile_extra_locked(struct vdi_adapter *a, const char *
         }
     }
     if (want_bt_cfg) {
-        /* Single authoritative DAX3 mutex owner: configure isolated spatializer.v1 worker first,
+        /* Single authoritative spatial audio effect mutex owner: configure isolated spatializer.v1 worker first,
          * then read back authoritative mutex state from audio.v1 BEFORE publishing UI state. */
         struct dijun_spat_cfg_req scfg;
         memset(&scfg, 0, sizeof(scfg));
@@ -2988,7 +2988,7 @@ static int handle_dijun_profile_extra_locked(struct vdi_adapter *a, const char *
         }
     }
 
-    /* 2. Contract B SpatialDap Atmos DAX3 5-profile control (0=OFF, 1..4=DYNAMIC..VOICE -> dsp 0..3) */
+    /* 2. Contract B SpatialDap / spatial audio effect backend 5-profile control (0=OFF, 1..4=DYNAMIC..VOICE -> dsp 0..3) */
     bool want_mode_change = false;
     bool want_profile_rpc = false;
     uint32_t want_sound_mode = a->spatial_dap_dax3_active ? DIJUN_SOUND_MODE_SPATIAL_DAP : DIJUN_SOUND_MODE_ORIGINAL;
