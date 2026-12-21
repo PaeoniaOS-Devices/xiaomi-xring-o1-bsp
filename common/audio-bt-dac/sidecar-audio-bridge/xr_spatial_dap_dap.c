@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * xr_spatial_dap_dap.c - Real SpatialDap Atmos DAX3 (DAX3_3.12.0.8_r1 / MOBILE v2.5.0) Engine.
+ * xr_spatial_dap_dap.c - SpatialDap / spatial audio effect backend engine.
  * Dynamically loads OS4.0.5.0 /vendor/lib64/soundfx/libswdapaidl.so (zero MiTEE/Keybox/DMS),
  * parses /odm/etc/spatial_dap/dax-default.xml (62,733 B) tuning parameters, and invokes exact verified
  * dap_cpdp_query_memory / dap_cpdp_query_scratch / dap_cpdp_init / dap_cpdp_prepare /

@@ -771,7 +771,7 @@ static void activate_spatial_dap_fixture_if_configured(struct xr_audio_ctx *ctx)
     if (lib && lib[0] && strcmp(lib, "NONE") != 0) {
         /* xr_audio_init(&ctx, true) skips mobile libtinyalsav2/libaudioroute dlopen
          * on host, which also puts ctx.spatial_dap in mock_mode=true. Re-init ctx.spatial_dap
-         * with mock_mode=false so real DAX3 CPDP (mock_swdap.so + dax-default.xml)
+         * with mock_mode=false so real SpatialDap CPDP (mock_swdap.so + dax-default.xml)
          * runs identically to production while keeping mock ALSA ops intact. */
         xr_spatial_dap_deinit(&ctx->spatial_dap);
         CHECK_A(xr_spatial_dap_init(&ctx->spatial_dap, false) == 0,
@@ -887,7 +887,7 @@ static void test_a1_unconditional_headset_spatial_dap_bypass(const char *work) {
     ctx.profile.sound_mode = DIJUN_SOUND_MODE_SPATIAL_DAP;
     xr_spatial_dap_set_mode(&ctx.spatial_dap, DIJUN_SOUND_MODE_SPATIAL_DAP);
     CHECK_A(xr_spatial_dap_get_engine_state(&ctx.spatial_dap) == XR_SPATIAL_DAP_ENGINE_LIBSWDAPAIDL,
-            "A1 speaker: SpatialDap DAX3 CPDP engine active (state=%u)",
+            "A1 speaker: SpatialDap CPDP engine active (state=%u)",
             xr_spatial_dap_get_engine_state(&ctx.spatial_dap));
     ctx.spatial_dap.frames_processed_spatial_dap = 0u;
     CHECK_A(xr_audio_set_route(&ctx, DIJUN_AUDIO_ROUTE_SPEAKER) == 0, "A1 route speaker");

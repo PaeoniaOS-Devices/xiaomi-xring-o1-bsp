@@ -10,10 +10,10 @@
  *      headset unplug Fail-Closed (OHOS SENSOR_TYPE_ID_HEADPOSTURE = 268 returns -ENODEV).
  *   3. Full Cross-Process/UDS Acoustic Mutex E2E:
  *      dijun_ht_daemon -> dijun_spatializer_worker -> dijun_sidecar_bridge (audio.v1) + xr_spatial_dap_dap:
- *      - DAX3 active transforms PCM;
- *      - BT Spatializer ON sets dax3_spatial_bypass=1 -> DAX3 becomes bit-exact pass-through;
+ *      - SpatialDap active transforms PCM;
+ *      - BT Spatializer ON sets dax3_spatial_bypass=1 -> SpatialDap becomes bit-exact pass-through;
  *      - Head pose feeds binaural delta & OHOS posture 268;
- *      - Headset disconnect clears dax3_spatial_bypass=0 -> DAX3 resumes seamlessly;
+ *      - Headset disconnect clears dax3_spatial_bypass=0 -> SpatialDap resumes seamlessly;
  *      - Unexpected worker crash/disconnect -> SessionReaper clears dax3_spatial_bypass=0;
  *      - Route switch BT_A2DP -> SPEAKER clears dax3_spatial_bypass=0.
  *   4. dijun_audio_vdi.c SetExtraParams / GetExtraParams / UpdateAudioRoute integration (LDAC & LHDC V5).
@@ -363,7 +363,7 @@ static void test_head_tracker_fusion_and_failclosed(void)
     xr_ht_deinit(&ht);
 }
 
-/* --- Test 3: Full Cross-Process UDS Mutex Chain (HT -> Spatializer -> Audio.v1 DAX3) --- */
+/* --- Test 3: Full Cross-Process UDS Mutex Chain (HT -> Spatializer -> Audio.v1 SpatialDap) --- */
 struct bridge_thr_ctx {
     struct dijun_bridge_server *srv;
     volatile int stop;
@@ -581,19 +581,19 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
     bcfg.deny_endpoint_subsys = -1;
     CHECK(dijun_bridge_init(srv, &bcfg) == 0, "dijun_bridge_init(audio.v1)");
 
-    /* Activate BT A2DP route + SpatialDap DAX3 inside audio.v1 */
+    /* Activate BT A2DP route + SpatialDap inside audio.v1 */
     CHECK(xr_audio_set_route(&srv->audio, DIJUN_AUDIO_ROUTE_BT_A2DP) == 0, "audio route BT_A2DP");
-    CHECK(xr_spatial_dap_set_mode(&srv->audio.spatial_dap, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "audio DAX3 ON");
+    CHECK(xr_spatial_dap_set_mode(&srv->audio.spatial_dap, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "audio SpatialDap ON");
     CHECK(xr_spatial_dap_get_engine_state(&srv->audio.spatial_dap) == XR_SPATIAL_DAP_ENGINE_LIBSWDAPAIDL,
-          "DAX3 loaded mock_swdap.so");
+          "SpatialDap loaded mock_swdap.so");
 
-    /* Confirm DAX3 currently transforms PCM */
+    /* Confirm SpatialDap currently transforms PCM */
     int16_t ref_pcm[512u * 2u], work_pcm[512u * 2u];
     fill_stereo_tone(ref_pcm, 512u, 48000u);
     memcpy(work_pcm, ref_pcm, sizeof(ref_pcm));
     xr_spatial_dap_process_s16(&srv->audio.spatial_dap, work_pcm, 512u, 48000u, 2u, false);
     double d_pre = rms_diff_s16(ref_pcm, work_pcm, 512u * 2u);
-    CHECK(d_pre > 200.0, "DAX3 transforms PCM before BT spatializer activates");
+    CHECK(d_pre > 200.0, "SpatialDap transforms PCM before BT spatializer activates");
 
     struct bridge_thr_ctx bthr = { .srv = srv, .stop = 0 };
     pthread_t btid;
@@ -618,7 +618,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
     pthread_t htid;
     CHECK(pthread_create(&htid, NULL, ht_thr_fn, &hthr) == 0, "start ht daemon thread");
 
-    /* 4. Connect LHDC V5 headset via dijun_ht_daemon -> automatically activates spatializer & sets DAX3 bypass */
+    /* 4. Connect LHDC V5 headset via dijun_ht_daemon -> automatically activates spatializer & sets SpatialDap bypass */
     struct dijun_ht_connect_req creq = {
         .source_kind    = XR_HT_SRC_ANDROID_HID_GATT,
         .bt_codec_type  = DIJUN_BT_CODEC_LHDC_V5,
@@ -628,7 +628,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
     CHECK(ht_rpc(ht_sock, DIJUN_HT_OP_CONNECT, &creq, sizeof(creq), NULL, 0u, NULL) == 0,
           "HT CONNECT LHDC V5 -> Spatializer -> Audio.v1 mutex");
 
-    /* Verify DAX3 spatial bypass is now ON via audio.v1 GET_SPATIAL_MUTEX */
+    /* Verify SpatialDap spatial bypass is now ON via audio.v1 GET_SPATIAL_MUTEX */
     int afd = uds_connect_seqpacket(audio_sock);
     CHECK(afd >= 0, "connect audio.v1 for mutex inspection");
     struct dijun_sc_hdr ghdr;
@@ -646,11 +646,11 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
           mcfg.bt_codec_type == DIJUN_BT_CODEC_LHDC_V5,
           "audio.v1 confirms dax3_spatial_bypass=1 + LHDC V5 + HT active");
 
-    /* Confirm DAX3 is now bit-exact pass-through (zero double virtualization!) */
+    /* Confirm SpatialDap is now bit-exact pass-through (zero double virtualization!) */
     memcpy(work_pcm, ref_pcm, sizeof(ref_pcm));
     xr_spatial_dap_process_s16(&srv->audio.spatial_dap, work_pcm, 512u, 48000u, 2u, false);
     CHECK(memcmp(ref_pcm, work_pcm, sizeof(ref_pcm)) == 0,
-          "DAX3 is bit-exact pass-through while BT spatializer holds mutex");
+          "SpatialDap is bit-exact pass-through while BT spatializer holds mutex");
 
     /* 5. Feed rotated quaternion through HT daemon -> Spatializer worker renders rotated 5.1 PCM */
     struct dijun_ht_quat_req qreq = {
@@ -691,7 +691,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
           "spatializer.v1 IPC rendered rotated binaural ILD with live Q7 yaw");
     close(sfd);
 
-    /* 6. Headset disconnect via HT daemon -> clears dax3_spatial_bypass=0 & restores DAX3 */
+    /* 6. Headset disconnect via HT daemon -> clears dax3_spatial_bypass=0 & restores SpatialDap */
     CHECK(ht_rpc(ht_sock, DIJUN_HT_OP_DISCONNECT, NULL, 0u, NULL, 0u, NULL) == 0, "HT DISCONNECT");
     ghdr.req_id = 11u;
     CHECK(dijun_sc_send_frame(afd, &ghdr, NULL, NULL, 0u) == 0, "send GET_SPATIAL_MUTEX after unplug");
@@ -702,7 +702,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
     memcpy(work_pcm, ref_pcm, sizeof(ref_pcm));
     xr_spatial_dap_process_s16(&srv->audio.spatial_dap, work_pcm, 512u, 48000u, 2u, false);
     CHECK(rms_diff_s16(ref_pcm, work_pcm, 512u * 2u) > 200.0,
-          "DAX3 seamlessly resumed after BT spatializer turned off");
+          "SpatialDap seamlessly resumed after BT spatializer turned off");
 
     /* 7. Simulate spatializer worker crash/disconnect + W6 P1-04 dual same-PID conn_token isolation */
     int crash_fd = uds_connect_seqpacket(audio_sock);
@@ -763,7 +763,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
           dijun_sc_recv_frame(afd, &grh, NULL, 0u, NULL, 0u, &out_fc) == 0 && grh.status == 0,
           "restore NORMAL BT_A2DP mode");
 
-    /* 7c. W6 P1-03: Worker in PASSTHROUGH_FALLBACK (missing .so) MUST NEVER hold DAX3 bypass */
+    /* 7c. W6 P1-03: Worker in PASSTHROUGH_FALLBACK (missing .so) MUST NEVER hold SpatialDap bypass */
     {
         char fb_sock[220];
         snprintf(fb_sock, sizeof(fb_sock), "%s/spat_fb.v1", sock_dir);
@@ -784,7 +784,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
         uint32_t flen = 0u;
         (void)spat_rpc(ffd, DIJUN_SPAT_OP_CONFIGURE, &fcreq, sizeof(fcreq), &fst, sizeof(fst), &flen);
         CHECK(xr_spatial_dap_get_spatial_bypass(&srv->audio.spatial_dap) == false,
-              "W6 P1-03: worker in PASSTHROUGH_FALLBACK never acquires DAX3 bypass");
+              "W6 P1-03: worker in PASSTHROUGH_FALLBACK never acquires SpatialDap bypass");
         close(ffd);
         __atomic_store_n(&fbthr.stop, 1, __ATOMIC_RELEASE);
         dijun_spat_worker_request_stop(fbw);
@@ -849,7 +849,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
         close(sub_fd);
     }
 
-    /* 7e (R4P10-r2 W6 P1-03/04): Truncated DAX3 mutex reply rejected Fail-Closed (-EPROTO)
+    /* 7e (R4P10-r2 W6 P1-03/04): Truncated SpatialDap mutex reply rejected Fail-Closed (-EPROTO)
      *    and peer audio.v1 disconnect detected via poll() clears dax3_mutex_held immediately */
     {
         char fake_asock[220], fake_ssock[220];
@@ -918,7 +918,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
             memcpy(&crst, crbuf + sizeof(crh), sizeof(crst));
         }
         CHECK(crh.status == -EPROTO && crst.dax3_mutex_held == 0u && crst.active == 0u,
-              "W6 R2 P1-03: truncated DAX3 mutex reply rejected (-EPROTO), dax3_mutex_held=0 & spatializer disabled");
+              "W6 R2 P1-03: truncated SpatialDap mutex reply rejected (-EPROTO), dax3_mutex_held=0 & spatializer disabled");
 
         /* Now test peer HUP/EOF detection in poll(): reply valid full mutex, then close acfd -> worker detects HUP! */
         CHECK(send(tfd, csbuf, sizeof(csbuf), MSG_NOSIGNAL) == (ssize_t)sizeof(csbuf), "W6 R2: send CONFIGURE #2");
@@ -945,7 +945,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
             memcpy(&crst, crbuf + sizeof(crh), sizeof(crst));
         }
         CHECK(crh.status == 0 && crst.dax3_mutex_held == 1u && crst.active == 1u,
-              "W6 R2 P1-04: valid full DAX3 mutex reply acquires dax3_mutex_held=1");
+              "W6 R2 P1-04: valid full SpatialDap mutex reply acquires dax3_mutex_held=1");
         /* Drop audio.v1 server completely (close listening + peer fd) -> worker poll() MUST detect HUP & clear mutex! */
         if (acfd >= 0) close(acfd);
         close(alfd);
@@ -973,7 +973,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
         (void)unlink(fake_ssock);
     }
 
-    /* 7f (R4P10-r3 P1-1): Disabling spatializer (SET_BYPASS=1 & CONFIGURE enable=0) when DAX3
+    /* 7f (R4P10-r3 P1-1): Disabling spatializer (SET_BYPASS=1 & CONFIGURE enable=0) when SpatialDap
      *    mutex release fails MUST keep spatializer safely disabled (active==0) & return error! */
     {
         char rel_asock[220], rel_ssock[220];
@@ -1003,7 +1003,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
         int rfd = uds_connect_seqpacket(rel_ssock);
         CHECK(rfd >= 0, "W6 R3 P1-1: connect spatializer client");
 
-        /* Step 1: Enable spatializer & acquire DAX3 mutex cleanly */
+        /* Step 1: Enable spatializer & acquire SpatialDap mutex cleanly */
         struct dijun_spat_cfg_req e_req = {
             .sample_rate_hz = 48000u, .input_channels = 2u, .bt_codec_type = DIJUN_BT_CODEC_LDAC,
             .enable_spatial = 1u, .enable_head_track = 0u, .flags = 0u
@@ -1041,7 +1041,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
             memcpy(&crst, crbuf + sizeof(crh), sizeof(crst));
         }
         CHECK(crh.status == 0 && crst.active == 1u && crst.dax3_mutex_held == 1u,
-              "W6 R3 P1-1: spatializer enabled & DAX3 mutex acquired");
+              "W6 R3 P1-1: spatializer enabled & SpatialDap mutex acquired");
 
         /* Step 2: Send SET_BYPASS(1) (disable spatializer), mock audio refuses release (-EIO)! */
         uint32_t bypass_on = 1u;
@@ -1065,7 +1065,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
         }
         memset(&crh, 0, sizeof(crh));
         CHECK(recv(rfd, &crh, sizeof(crh), 0) == (ssize_t)sizeof(crh) && crh.status == -EIO,
-              "W6 R3 P1-1: SET_BYPASS(1) propagates -EIO on DAX3 release failure");
+              "W6 R3 P1-1: SET_BYPASS(1) propagates -EIO on SpatialDap release failure");
         uint32_t gl = 0u;
         memset(&crst, 0, sizeof(crst));
         CHECK(spat_rpc(rfd, DIJUN_SPAT_OP_GET_STATE, NULL, 0u, &crst, sizeof(crst), &gl) == 0 &&
@@ -1100,7 +1100,7 @@ static void test_cross_process_uds_dax3_mutex_chain(void)
             memcpy(&crst, crbuf + sizeof(crh), sizeof(crst));
         }
         CHECK(crh.status == -EBUSY && crst.active == 0u,
-              "W6 R3 P1-1: CONFIGURE(enable=0) propagates -EBUSY when DAX3 bypass stays stuck & keeps active==0");
+              "W6 R3 P1-1: CONFIGURE(enable=0) propagates -EBUSY when SpatialDap bypass stays stuck & keeps active==0");
 
         close(rfd);
         close(ralfd);

@@ -203,14 +203,17 @@ def test_mod10s_userspace_fixes() -> None:
     assert "simple_ondemand" not in pd_code, "Forbidden simple_ondemand remains in dijun_xring_perf_daemon.c"
     assert 'const char *gov = "powersave";' in pd_code
 
-    # 2. Zero bare ddrfreq path typos
-    for p in (
-        GAMESCHED_XML,
+    # 2. Zero bare ddrfreq path typos (gamesched_config.xml is BYOF; validate when present)
+    if not GAMESCHED_XML.exists():
+        print("[SKIP-BYOF] gamesched_config.xml absent; normalize locally via tools/byof/generate_byof_configs.py gamesched")
+    ddrfreq_targets = (
+        *((GAMESCHED_XML,) if GAMESCHED_XML.exists() else ()),
         FILE_CONTEXTS,
         CFG00C / "init.dijun.power_perf.cfg",
         BSP_ROOT / "bsp/perf-standby/configs/init.dijun.m4.cfg",
         BUILD_00C,
-    ):
+    )
+    for p in ddrfreq_targets:
         txt = p.read_text(encoding="utf-8")
         assert "\u00b7" not in txt, f"U+00B7 in {p}"
         assert "/devfreq/ddrfreq/" not in txt, f"Stale /devfreq/ddrfreq/ typo in {p}"

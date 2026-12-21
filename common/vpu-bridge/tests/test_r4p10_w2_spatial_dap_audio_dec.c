@@ -7,7 +7,7 @@
  *   3. Sidecar ddpdec (16ch JOC) + read-only Arxan-guarded ac4dec (21ch) probe, symlink rejection,
  *      and missing-.so fail-closed fallback
  *   4. End-to-end OHOS av_codec plugin <-> UNIX SOCK_SEQPACKET <-> Sidecar worker decode for
- *      AC-3 6ch, E-AC-3 JOC 16ch Atmos, and AC-4 21ch + flush + error paths
+ *      AC-3 6ch, E-AC-3 JOC 16ch spatial audio, and AC-4 21ch + flush + error paths
  *   5. 8-thread TSan concurrent decode stress + strict fd_delta == 0
  */
 #define _GNU_SOURCE
@@ -108,7 +108,7 @@ static void test_codec_caps_xml(const char *xml_path)
     CHECK(strstr(buf, "OH.Media.Codec.Decoder.Audio.SpatialDap.EAC3.JOC") != NULL &&
           strstr(buf, "audio/eac3-joc") != NULL &&
           strstr(buf, "channels=\"1-16\"") != NULL,
-          "codec_caps.xml declares Sidecar 16ch E-AC-3 JOC Atmos decoder");
+          "codec_caps.xml declares Sidecar 16ch E-AC-3 JOC spatial audio decoder");
     CHECK(strstr(buf, "OH.Media.Codec.Decoder.Audio.SpatialDap.AC4") != NULL &&
           strstr(buf, "audio/ac4") != NULL &&
           strstr(buf, "channels=\"1-21\"") != NULL,
@@ -139,7 +139,7 @@ static void test_bitstream_parsers(void)
     CHECK(dijun_spatial_dap_parse_frame_header(buf, joc_n, &info) == 0 &&
           info.codec_id == DIJUN_SPATIAL_DAP_CODEC_EAC3_JOC &&
           info.has_joc_hint && info.channels == 16u && info.frame_samples == 1536u,
-          "parse valid E-AC-3 JOC 16ch Atmos frame");
+          "parse valid E-AC-3 JOC 16ch spatial audio frame");
 
     size_t ac4_n = build_ac4_frame(buf, sizeof(buf), true);
     CHECK(dijun_spatial_dap_parse_frame_header(buf, ac4_n, &info) == 0 &&
@@ -270,7 +270,7 @@ static void test_e2e_ipc_and_tsan(const char *tmpdir, const char *ddp_lib, const
     uint8_t in_buf[128];
     struct dijun_spatial_dap_dec_frame_resp meta;
 
-    /* 1. E-AC-3 JOC 16-channel Atmos decode */
+    /* 1. E-AC-3 JOC 16-channel spatial audio decode */
     struct dijun_spatial_dap_ohos_dec *joc_dec = DijunSpatialDapAudioDecCreate("audio/eac3-joc");
     CHECK(joc_dec != NULL, "create audio/eac3-joc decoder");
     CHECK(DijunSpatialDapAudioDecConfigure(joc_dec, 48000u, 16u, true) == 0, "configure 16ch JOC");
@@ -279,7 +279,7 @@ static void test_e2e_ipc_and_tsan(const char *tmpdir, const char *ddp_lib, const
           "decode E-AC-3 JOC 16ch frame");
     CHECK(meta.out_frames == 1536u && meta.out_channels == 16u && meta.is_atmos_joc == 1u &&
           meta.pts_us == 100000LL && meta.pcm_bytes == 1536u * 16u * 2u,
-          "E-AC-3 JOC decoded 1536 frames x 16ch Atmos PCM");
+          "E-AC-3 JOC decoded 1536 frames x 16ch spatial audio PCM");
     /* Verify malformed packet returns -EBADMSG cleanly without crashing session */
     uint8_t garbage[32] = { 0xFF, 0x00, 0x11, 0x22 };
     CHECK(DijunSpatialDapAudioDecProcess(joc_dec, garbage, sizeof(garbage), 200000LL, pcm, pcm_cap, &meta) == -EBADMSG,

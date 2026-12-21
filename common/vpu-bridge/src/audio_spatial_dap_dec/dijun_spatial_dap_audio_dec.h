@@ -2,7 +2,7 @@
  * dijun_spatial_dap_audio_dec.h - R4P10-W2 SpatialDap Audio Bitstream Decoder Bridge Protocol & ABI.
  * Connects OHOS av_codec decoder plugin (libmedia_plugin_DijunSpatialDapAudioDecoders.z.so)
  * to Bionic Sidecar worker loading Xiaomi OS4.0.5.0:
- *   - libcodec2_soft_ddpdec.so (AC-3 6ch / E-AC-3 8ch / E-AC-3 JOC 16ch Atmos, ddpi_udc_*)
+ *   - libcodec2_soft_ddpdec.so (AC-3 6ch / E-AC-3 8ch / E-AC-3 JOC 16ch spatial audio, ddpi_udc_*)
  *   - libcodec2_soft_ac4dec.so (AC-4 21ch, dlb_ac4dec_v2_*, strictly read-only unmodified
  *     to preserve Arxan anti-tamper self-check)
  */
@@ -79,7 +79,7 @@ struct dijun_spatial_dap_dec_open_req {
     uint32_t codec_id;
     uint32_t sample_rate;
     uint32_t out_channels;   /* 2=stereo downmix, 6=5.1, 8=7.1, 16=JOC, 21=AC4 max */
-    uint32_t joc_enable;     /* 1=request 16ch JOC Atmos objects if present */
+    uint32_t joc_enable;     /* 1=request 16ch JOC spatial audio objects if present */
 };
 
 struct dijun_spatial_dap_dec_open_resp {
@@ -155,7 +155,7 @@ static inline int dijun_spatial_dap_parse_frame_header(const uint8_t *buf, size_
             return 0;
         }
         if (bsid >= 11u && bsid <= 16u) {
-            /* E-AC-3 (DD+) and E-AC-3 JOC (Atmos) */
+            /* E-AC-3 (DD+) and E-AC-3 JOC (spatial audio) */
             uint32_t frmsiz = (((uint32_t)(buf[2] & 0x07u) << 8) | (uint32_t)buf[3]) + 1u;
             uint32_t frame_bytes = frmsiz * 2u;
             if (frame_bytes < 8u || frame_bytes > DIJUN_SPATIAL_DAP_DEC_MAX_IN_BYTES) return -1;

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * mock_swdap.c - Host test mock matching the EXACT verified OS4.0.5.0 libswdapaidl.so
- * (DAX3_3.12.0.8_r1 / MOBILE v2.5.0) pure-C dap_cpdp_* ABI:
+ * (spatial audio effect CPDP) pure-C dap_cpdp_* ABI:
  *   - 1-arg size_t dap_cpdp_query_memory/scratch(const struct xr_dap_cpdp_init_info *)
  *   - void *dap_cpdp_init(const struct xr_dap_cpdp_init_info *, void *mem)
  *   - 4-arg dap_cpdp_output_mode_set(state, output_mode, nb_ch, mix_matrix)

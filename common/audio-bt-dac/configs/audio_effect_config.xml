@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- dijun R4P10-W2 / R8-r10 Audio Effect Configuration (sys_prod:/etc/audio/audio_effect_config.xml)
      Establishes clean mutual exclusion between HarmonyOS .130 histen chain and
-     Sidecar SpatialDap Atmos DAX3 (libswdapaidl.so + dax-default.xml), with zero 200% speaker boost.
+     Sidecar SpatialDap / spatial audio effect backend (libswdapaidl.so + user-supplied tuning XML), with zero 200% speaker boost.
      XRING O1 has no Kirin HiFi DSP so the Kirin HVS DSP plugin is omitted; EFFECTCHAIN_BT_MUSIC
      retains label="PERSONALIZED_SPATIALIZATION_AND_HEADTRACKING" for audio_policy_service while
      Sidecar spatializer.v1 + headtracker.v1 provide real BT spatial audio and head tracking. -->
@@ -21,7 +21,7 @@
       <apply effect="histen"/>
     </effectChain>
     <effectChain name="EFFECTCHAIN_BT_MUSIC" label="PERSONALIZED_SPATIALIZATION_AND_HEADTRACKING"/>
-    <effectChain name="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH" label="DIJUN_DAX3_MUTEX"/>
+    <effectChain name="EFFECTCHAIN_SPATIAL_DAP_PASSTHROUGH" label="DIJUN_SPATIAL_DAP_MUTEX"/>
     <effectChain name="EFFECTCHAIN_COLLABORATIVE_RECORD" label="">
       <apply effect="collaboration"/>
     </effectChain>

@@ -14974,7 +14974,7 @@ int dijun_vdi_refresh_thermal_scene_cap(struct dijun_vdi *v, uint64_t now_mono_m
 	return new_active ? 1 : 0;
 }
 
-/* ---------- OLED 安全分段背光 (o2s 41 点非线性校准 LUT) ---------- */
+/* ---------- OLED 安全分段背光 (BYOF / 通用分段背光 LUT) ---------- */
 
 #include "dijun_drm_o2s_bl_lut.h"
 

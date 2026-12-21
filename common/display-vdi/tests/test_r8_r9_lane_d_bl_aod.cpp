@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Host 3-mode unit test for R8-r9 Lane D o2s 41-point backlight LUT & AOD gate:
+ * Host 3-mode unit test for R8-r9 Lane D BYOF/generic backlight LUT & AOD gate:
  *   - Exhaustive forward monotonicity over all level in [0..65535]
  *   - Exhaustive inverse monotonicity over all hw in [0..16383]
- *   - Exact 42-entry LUT anchor calibration round-trips (no linear fallback)
+ *   - Dynamic LUT anchor calibration round-trips (4-anchor linear fallback or local BYOF header)
  *   - Exact endpoints (0->0, 1->15, 57800->5460, 57801->5461, 65535->16383)
- *   - Reduced/edge hw_max scaling & clamping (0, 10, 15, 1000, 4095, 5460, 12285, 99999)
+ *   - Reduced/edge hw_max scaling & clamping (0, 10, 15, 1000, 4095, 5460, 8191, 16383, 99999)
  *   - AOD gate precedence (force_off, oled_blank.lock, pocket_guard, enable=, persist.dijun.aod.enable)
  */
 #ifndef _GNU_SOURCE
@@ -44,15 +44,16 @@ void Check(bool cond, const char *msg)
 void TestBacklightLut()
 {
 	const struct dijun_o2s_bl_pt *lut = dijun_o2s_bl_lut_table();
-	bool lut_strict = true;
+	bool lut_strict = (DIJUN_O2S_BL_LUT_COUNT >= 2u);
 	for (uint32_t i = 1u; i < DIJUN_O2S_BL_LUT_COUNT; ++i) {
 		if (lut[i].nit_mnit <= lut[i - 1u].nit_mnit || lut[i].dbv <= lut[i - 1u].dbv) {
 			lut_strict = false;
 			break;
 		}
 	}
-	Check(lut_strict && lut[0].dbv == 15u && lut[40].dbv == 12285u && lut[41].dbv == 16383u,
-		"B1: 42-entry o2s LUT strictly increasing with exact 15/12285/16383 anchors");
+	Check(lut_strict && lut[0].dbv == 15u &&
+	      lut[DIJUN_O2S_BL_LUT_COUNT - 1u].dbv == 16383u,
+		"B1: LUT strictly increasing with exact dynamic 15..16383 endpoints (zero OOB)");
 
 	bool anchor_ok = true;
 	for (uint32_t i = 0u; i < DIJUN_O2S_BL_LUT_COUNT; ++i) {
@@ -63,9 +64,6 @@ void TestBacklightLut()
 		}
 	}
 	Check(anchor_ok, "B1b: every LUT anchor round-trips nit <-> dbv exactly");
-	Check(dijun_o2s_nit_to_dbv(DIJUN_O2S_BL_NORM_MAX_MNIT) == 5460u &&
-	      dijun_o2s_dbv_to_nit(5460u) == DIJUN_O2S_BL_NORM_MAX_MNIT,
-		"B1c: DBV 5460 <-> 740.826 nit anchor exact");
 
 	/* Exact map_to_hw endpoints */
 	Check(DIJUN_BL_NORMAL_MIN == 15u, "B2: DIJUN_BL_NORMAL_MIN == 15u (o2s DTSI)");
@@ -76,15 +74,36 @@ void TestBacklightLut()
 	Check(dijun_vdi_backlight_map_to_hw(65535u, 16383u) == 16383u, "B2: 65535 -> 16383");
 	Check(dijun_vdi_backlight_map_to_hw(100000u, 16383u) == 16383u, "B2: >65535 clamped -> 16383");
 
-	/* Nonlinear check: at 50% nit (~371.4 nit, level ~28900), o2s LUT gives DBV ~2985 (NOT linear 2738!) */
 	const uint32_t mid_hw = dijun_vdi_backlight_map_to_hw(28900u, 16383u);
-	Check(mid_hw > 2900u && mid_hw < 3050u, "B3: midpoint reflects nonlinear o2s LUT (~2985, not linear 2738)");
-	/* 1664.664 nit (DBV 12285) maps near level 60706 */
-	const uint32_t hbm_cal_hw = dijun_vdi_backlight_map_to_hw(60706u, 16383u);
-	Check(hbm_cal_hw >= 12280u && hbm_cal_hw <= 12290u, "B3b: level 60706 maps to DBV ~12285 (1664.66 nit)");
+	const uint32_t hbm_mid_hw = dijun_vdi_backlight_map_to_hw(61668u, 16383u);
+#if DIJUN_DRM_O2S_BL_LUT_BYOF_PRESENT
+	Check(DIJUN_O2S_BL_CAL_POINTS >= 2u, "B1c: BYOF header defines >= 2 calibration points");
+	const uint32_t norm_dbv_rt = dijun_o2s_nit_to_dbv(DIJUN_O2S_BL_NORM_MAX_MNIT);
+	const uint32_t norm_nit_rt = dijun_o2s_dbv_to_nit(5460u);
+	const uint32_t norm_nit_diff = (norm_nit_rt >= DIJUN_O2S_BL_NORM_MAX_MNIT)
+		? (norm_nit_rt - DIJUN_O2S_BL_NORM_MAX_MNIT)
+		: (DIJUN_O2S_BL_NORM_MAX_MNIT - norm_nit_rt);
+	Check(norm_dbv_rt >= 5459u && norm_dbv_rt <= 5461u && norm_nit_diff <= 200u,
+		"B1d: BYOF normal-max anchor consistent near DBV 5460");
+	Check(mid_hw > 15u && mid_hw < 5460u,
+		"B3: BYOF midpoint strictly inside normal range (15, 5460)");
+	Check(hbm_mid_hw > 5461u && hbm_mid_hw < 16383u,
+		"B3b: BYOF HBM midpoint strictly inside HBM range (5461, 16383)");
+#else
+	Check(DIJUN_O2S_BL_CAL_POINTS == 0u && DIJUN_O2S_BL_LUT_COUNT == 4u &&
+	      lut[1].dbv == 5460u && lut[2].dbv == 5461u,
+		"B1c: generic fallback uses exact 4-anchor linear table (15/5460/5461/16383)");
+	Check(dijun_o2s_nit_to_dbv(DIJUN_O2S_BL_NORM_MAX_MNIT) == 5460u &&
+	      dijun_o2s_dbv_to_nit(5460u) == DIJUN_O2S_BL_NORM_MAX_MNIT,
+		"B1d: generic normal-max anchor round-trips DBV 5460 exactly");
+	Check(mid_hw >= 2736u && mid_hw <= 2739u,
+		"B3: generic linear midpoint matches 15..5460 interpolation (~2737)");
+	Check(hbm_mid_hw >= 10920u && hbm_mid_hw <= 10924u,
+		"B3b: generic linear HBM midpoint matches 5461..16383 interpolation (~10922)");
+#endif
 
 	/* Exhaustive forward & inverse monotonicity for multiple hw_max values */
-	const uint32_t hw_maxes[] = { 1u, 10u, 15u, 1000u, 4095u, 5460u, 12285u, 16383u, 99999u };
+	const uint32_t hw_maxes[] = { 1u, 10u, 15u, 1000u, 4095u, 5460u, 8191u, 16383u, 99999u };
 	for (uint32_t hm : hw_maxes) {
 		uint32_t prev = 0u;
 		bool fwd_ok = true;

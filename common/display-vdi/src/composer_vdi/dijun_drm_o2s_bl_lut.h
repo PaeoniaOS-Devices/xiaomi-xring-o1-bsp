@@ -1,16 +1,19 @@
 /*
  * SPDX-License-Identifier: Apache-2.0
  *
- * Pure-integer piecewise-linear backlight calibration LUT for Xiaomi 15S Pro
- * (dijun / XRING O1 / o2s_42_02_0a_cmd_mode_dsc_dsi_panel).
+ * BYOF (Bring-Your-Own-Files) wrapper for integer piecewise-linear display
+ * backlight calibration LUT.
  *
- * Grounded in OS4.0.5.0 odm/etc/display/xiaomi_o2s_42_02_0a_cmd_mode_dsc_dsi_panel_bl.json
- * (41 measured TargetNit <-> PanelBrCl points, 15..12285; note upstream Xiaomi JSON carries
- *  "product":"xuanyuan" template metadata while residing inside stock dijun odm.img) and
- * display_id_0.xml screenBrightnessMap (16383 -> 3200.0 nit APL peak), plus kernel DTSI
- * dsi-panel-brightness-min-level = <15> (dsi_display.c clamps nonzero 1..14 to 15).
+ * No measured OEM panel calibration table is stored in this public repository.
+ * Generate `dijun_drm_o2s_bl_lut_byof.h` locally from your own device's panel
+ * calibration JSON:
  *
- * Units: nit_mnit = milli-nits (0.001 nit). Zero floating point, zero libm dependency.
+ *   python3 tools/byof/generate_byof_configs.py bl-lut-header \
+ *       --panel-json /path/to/panel_bl.json \
+ *       --out-header common/display-vdi/src/composer_vdi/dijun_drm_o2s_bl_lut_byof.h
+ *
+ * When absent, this header falls back cleanly to a generic 4-anchor linear
+ * range table (zero floating point, zero libm dependency, zero OEM data).
  */
 #ifndef DIJUN_DRM_O2S_BL_LUT_H
 #define DIJUN_DRM_O2S_BL_LUT_H
@@ -21,68 +24,41 @@
 extern "C" {
 #endif
 
+#ifndef DIJUN_O2S_BL_PT_DEFINED
+#define DIJUN_O2S_BL_PT_DEFINED
 struct dijun_o2s_bl_pt {
 	uint32_t nit_mnit;
 	uint32_t dbv;
 };
+#endif
 
-/* 41 calibrated points from odm_o2s_bl.json (indices 0..40) + 16383 APL peak anchor (index 41) */
-#define DIJUN_O2S_BL_CAL_POINTS       41u
-#define DIJUN_O2S_BL_LUT_COUNT        42u
-#define DIJUN_O2S_BL_MIN_NIT_MNIT     2000u    /* DBV 15 */
-#define DIJUN_O2S_BL_NORM_MAX_MNIT    740826u  /* DBV 5460 (interpolated between 4779 and 5461) */
-#define DIJUN_O2S_BL_HBM_MIN_MNIT     740965u  /* DBV 5461 */
-#define DIJUN_O2S_BL_CAL_MAX_MNIT     1664664u /* DBV 12285 */
-#define DIJUN_O2S_BL_PEAK_MAX_MNIT    3200000u /* DBV 16383 */
+#if defined(__has_include) && __has_include("dijun_drm_o2s_bl_lut_byof.h")
+#include "dijun_drm_o2s_bl_lut_byof.h"
+#ifndef DIJUN_DRM_O2S_BL_LUT_BYOF_PRESENT
+#define DIJUN_DRM_O2S_BL_LUT_BYOF_PRESENT 1
+#endif
+#else
+#define DIJUN_DRM_O2S_BL_LUT_BYOF_PRESENT 0
+
+#define DIJUN_O2S_BL_CAL_POINTS       0u
+#define DIJUN_O2S_BL_LUT_COUNT        4u
+#define DIJUN_O2S_BL_MIN_NIT_MNIT     2000u    /* Generic 2.0 nit floor */
+#define DIJUN_O2S_BL_NORM_MAX_MNIT    750000u  /* Generic 750.0 nit SDR ceiling */
+#define DIJUN_O2S_BL_HBM_MIN_MNIT     750100u  /* Generic HBM start */
+#define DIJUN_O2S_BL_CAL_MAX_MNIT     3200000u
+#define DIJUN_O2S_BL_PEAK_MAX_MNIT    3200000u /* Generic 3200.0 nit peak ceiling */
 
 static inline const struct dijun_o2s_bl_pt *dijun_o2s_bl_lut_table(void)
 {
-	static const struct dijun_o2s_bl_pt k_lut[DIJUN_O2S_BL_LUT_COUNT] = {
-		{    2000u,    15u },
-		{    3238u,    26u },
-		{    3756u,    29u },
-		{    6566u,    49u },
-		{   11322u,    83u },
-		{   14816u,   115u },
-		{   18573u,   144u },
-		{   28453u,   206u },
-		{   41869u,   311u },
-		{   48879u,   360u },
-		{   56552u,   411u },
-		{   68758u,   548u },
-		{   72298u,   600u },
-		{   81262u,   685u },
-		{   96804u,   821u },
-		{  115691u,   958u },
-		{  136153u,  1094u },
-		{  160044u,  1231u },
-		{  185974u,  1367u },
-		{  210259u,  1640u },
-		{  237818u,  1913u },
-		{  267306u,  2186u },
-		{  300856u,  2459u },
-		{  336586u,  2732u },
-		{  374205u,  3005u },
-		{  416138u,  3278u },
-		{  459825u,  3551u },
-		{  508977u,  3824u },
-		{  561212u,  4095u },
-		{  646503u,  4779u },
-		{  740965u,  5461u },
-		{  814434u,  6144u },
-		{  889758u,  6826u },
-		{  974762u,  7508u },
-		{ 1059521u,  8191u },
-		{ 1149301u,  8873u },
-		{ 1248830u,  9556u },
-		{ 1344864u, 10238u },
-		{ 1446793u, 10920u },
-		{ 1548454u, 11603u },
-		{ 1664664u, 12285u },
-		{ 3200000u, 16383u },
+	static const struct dijun_o2s_bl_pt k_generic_lut[DIJUN_O2S_BL_LUT_COUNT] = {
+		{ DIJUN_O2S_BL_MIN_NIT_MNIT,     15u },
+		{ DIJUN_O2S_BL_NORM_MAX_MNIT,  5460u },
+		{ DIJUN_O2S_BL_HBM_MIN_MNIT,   5461u },
+		{ DIJUN_O2S_BL_PEAK_MAX_MNIT, 16383u },
 	};
-	return k_lut;
+	return k_generic_lut;
 }
+#endif /* __has_include("dijun_drm_o2s_bl_lut_byof.h") */
 
 static inline uint32_t dijun_o2s_nit_to_dbv(uint32_t nit_mnit)
 {

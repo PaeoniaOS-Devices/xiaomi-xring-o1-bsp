@@ -10,14 +10,14 @@
  *   invokes Kirin-only GetDspItef() and emits 354+ "soc hifi is not available" /
  *   "Set bypass fail" / "SendCommand failed, ret=-1" errors per boot because XRING O1
  *   implements BT spatial audio & head-tracking in userspace Sidecar (spatializer.v1 +
- *   headtracker.v1) and speaker SmartPA + SpatialDap DAX3 on separate libraries
+ *   headtracker.v1) and speaker SmartPA + SpatialDap on separate libraries
  *   (libspeaker_processing_dsp.z.so / libswdapaidl.so).
  *
  * This independent C11 plugin implements the exact OpenHarmony EffectFactory /
  * EffectController C ABI (verified against libeffect_model_service_1.0.z.so,
  * libmock_effect_lib.z.so, and stock libspatialization_processing_dsp.z.so),
  * accepts HDI state commands cleanly with HDF_SUCCESS (0), zero Kirin DSP calls,
- * zero HiLog spam, and zero impact on SmartPA, SpatialDap DAX3, or BT spatial/head-tracking.
+ * zero HiLog spam, and zero impact on SmartPA, SpatialDap, or BT spatial/head-tracking.
  */
 #include <stddef.h>
 #include <stdint.h>

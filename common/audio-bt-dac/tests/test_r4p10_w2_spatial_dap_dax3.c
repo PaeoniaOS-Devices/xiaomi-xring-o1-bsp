@@ -108,7 +108,7 @@ static void test_cpdp_abi_and_processing(void)
     xr_spatial_dap_process_s16(&ctx, buf, 512u, 48000u, 2u, false);
     CHECK(memcmp(buf, orig, sizeof(orig)) == 0, "original mode bit-exact pass-through");
 
-    CHECK(xr_spatial_dap_set_mode(&ctx, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "switch to SpatialDap DAX3 mode");
+    CHECK(xr_spatial_dap_set_mode(&ctx, DIJUN_SOUND_MODE_SPATIAL_DAP) == 0, "switch to SpatialDap mode");
     CHECK(xr_spatial_dap_get_engine_state(&ctx) == XR_SPATIAL_DAP_ENGINE_LIBSWDAPAIDL, "libswdapaidl CPDP active");
     CHECK(ctx.dap_state != NULL && ctx.dap_raw_mem != NULL && ctx.dap_state != ctx.dap_raw_mem,
           "aligned dap_state handle tracked independently from dap_raw_mem");
@@ -117,7 +117,7 @@ static void test_cpdp_abi_and_processing(void)
     xr_spatial_dap_process_s16(&ctx, buf, 512u, 48000u, 2u, false);
     double diff_dyn = rms_diff_s16(orig, buf, 512u * 2u);
     CHECK(diff_dyn > 500.0 && rms_s16(buf, 512u * 2u) > 1000.0,
-          "DAX3 CPDP Dynamic profile produces measurable PCM transformation");
+          "SpatialDap CPDP Dynamic profile produces measurable PCM transformation");
 
     /* Switch profile to Voice & Headphone endpoint and confirm output changes deterministically */
     CHECK(xr_spatial_dap_set_profile(&ctx, XR_SPATIAL_DAP_PROFILE_VOICE) == 0, "switch profile to Voice");
@@ -544,7 +544,7 @@ static void test_audio_effect_config_xml(const char *cfg_path)
           "audio_effect_config.xml declares no forced speaker volume boost effect");
     /* R8-r10 Stage 3D: XRING O1 has no Kirin HiFi DSP; omit hvs library/apply to stop
      * 354x audio_host/integration_hvs_dsp_process errors while preserving BT spatialization
-     * + headtracking advertisement and speaker/SpatialDap DAX3 chains intact. */
+     * + headtracking advertisement and speaker/SpatialDap chains intact. */
     CHECK(strstr(buf, "libaudio_integration_hvs.z.so") == NULL &&
           strstr(buf, "<apply effect=\"hvs\"/>") == NULL &&
           strstr(buf, "<effect name=\"hvs\"") == NULL,
