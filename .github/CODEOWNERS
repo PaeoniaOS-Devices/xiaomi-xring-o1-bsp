@@ -1,2 +1,5 @@
-# Default code owners for Xiaomi XRING O1 repositories
-* @PaeoniaOS-Devices/team-xiaomi-xring-o1
+# Default code owner (team-xiaomi-xring-o1 keeps maintain permissions; single-user routing avoids email spam)
+* @Hi-Jiajun
+/profiles/xiaomi/dijun/ @Hi-Jiajun
+/profiles/xiaomi/jinghu/ @wfqefwqf
+/profiles/xiaomi/violin/ @ChaYeWuu
