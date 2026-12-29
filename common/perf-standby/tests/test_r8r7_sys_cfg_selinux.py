@@ -134,7 +134,7 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
         doc = _load_json_nodup(CFG00C_DIR / "init.O1_asic.cfg")
         self.assertNotIn("import", doc)
         names = [j["name"] for j in doc["jobs"]]
-        self.assertEqual(names, ["pre-init", "init", "fs", "post-fs", "late-fs", "post-fs-data"])
+        self.assertEqual(names, ["pre-init", "init", "fs", "post-fs", "late-fs", "post-fs-data", "param:bootevent.dijun.wifi_hdi.ready=true"])
         pfd = next(j for j in doc["jobs"] if j["name"] == "post-fs-data")["cmds"]
         self.assertIn("write /proc/data-ready 1", pfd)
         ready_idx = pfd.index("write /proc/data-ready 1")
@@ -147,9 +147,9 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
             "restorecon /data/vendor/gnss",
             "mkdir /data/dijun-sidecar 0771 root root",
             "mkdir /data/dijun-sidecar/data_vendor 0775 root system",
-            "mkdir /data/dijun-sidecar/data_vendor/gnss 0770 location_host gps",
+            "mkdir /data/dijun-sidecar/data_vendor/gnss 02770 location_host gps",
             "chown location_host gps /data/dijun-sidecar/data_vendor/gnss",
-            "chmod 0770 /data/dijun-sidecar/data_vendor/gnss",
+            "chmod 02770 /data/dijun-sidecar/data_vendor/gnss",
             "restorecon /data/dijun-sidecar/data_vendor/gnss",
             "mkdir /data/vendor/dijun 0775 root system",
             "chown root system /data/vendor/dijun",
@@ -186,6 +186,10 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
             "restorecon /data/local/shader_cache",
             "restorecon /data/app/el1/public/shader_cache",
             "restorecon /data/service/el1/public/shader_cache",
+            "syncexec /system/bin/toybox touch /data/vendor/dijun_torch.lock",
+            "chown root camera_host /data/vendor/dijun_torch.lock",
+            "chmod 0664 /data/vendor/dijun_torch.lock",
+            "restorecon /data/vendor/dijun_torch.lock",
         ]
         prev = -1
         for cmd in required_cmds:
@@ -227,7 +231,7 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
 
         sc = _load_json_nodup(CFG00C_DIR / "init.dijun.sidecar.cfg")
         sc_fs = next(j for j in sc["jobs"] if j["name"] == "fs")["cmds"]
-        self.assertIn("mkdir /data/dijun-sidecar/data_vendor/gnss 0770 location_host gps", sc_fs)
+        self.assertIn("mkdir /data/dijun-sidecar/data_vendor/gnss 02770 location_host gps", sc_fs)
         self.assertIn("mkdir /data/vendor/gnss 0770 location_host gps", sc_fs)
         sc_pfd = next(j for j in sc["jobs"] if j["name"] == "post-fs-data")["cmds"]
         self.assertIn("mkdir /data/vendor/display 0770 composer_host graphics", sc_pfd)
@@ -240,10 +244,22 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
         for forbidden in ("hdc_keys", "auth_bypass", "auth_result:1", "auth_result:2", "persist.hdc.mode.usb disable"):
             self.assertNotIn(forbidden, raw)
 
-        # Verify all 3 retrigger jobs exist with valid command lengths
+        # Verify all 3 retrigger jobs exist with valid command lengths and b000044 runtime-ready trigger
+        self.assertNotIn("auth_result_none", raw)
         post_fs = next(j for j in usb["jobs"] if j["name"] == "post-fs")["cmds"]
+        self.assertIn("setparam sys.usb.ffs.ready 0", post_fs)
+        self.assertIn("setparam sys.usb.ffs.ready.hdc 0", post_fs)
         self.assertIn("setparam dijun.hdc.retrig 0", post_fs)
         self.assertIn("setparam dijun.hdc.retrig_arm 0", post_fs)
+        retrig_job = next(
+            j for j in usb["jobs"]
+            if "bootevent.boot.completed=true" in j.get("condition", "")
+            and "sys.usb.ffs.ready.hdc=0" in j.get("condition", "")
+        )
+        self.assertLess(
+            retrig_job["cmds"].index("setparam sys.usb.config hdc"),
+            retrig_job["cmds"].index("reset hdcd"),
+        )
         for j in usb["jobs"]:
             self.assertLess(len(j["name"]), 256)
             if "condition" in j:
@@ -251,8 +267,19 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
 
         for rev in (False, True):
             with self.subTest(reverse_job_order=rev):
-                # 1. Early boot USB plugged in, systemdialog not ready -> auth_result_none -> boot.completed -> reset hdcd once
-                base = {"persist.hdc.mode.usb": "enable", "sys.usb.config": "hdc", "sys.usb.configfs": "1"}
+                # 1. Already-authorized PC (auth_result_ok) + mode.usb=enable + hdcd not started (ffs.ready.hdc=0)
+                #    -> boot.completed -> reset hdcd once and set sys.usb.config=hdc
+                base = {"persist.hdc.mode.usb": "enable", "sys.usb.config": "none", "sys.usb.configfs": "1"}
+                p, acts, _ = _sim_usb_retrigger(
+                    usb, base,
+                    [("persist.hdc.daemon.auth_result", "auth_result_ok"), ("bootevent.boot.completed", "true")],
+                    reverse_job_order=rev,
+                )
+                self.assertEqual(acts.count("reset hdcd"), 1)
+                self.assertEqual(p["sys.usb.config"], "hdc")
+                self.assertEqual(p["dijun.hdc.retrig"], "1")
+
+                # 2. First boot / auth_result_none + ffs.ready.hdc=0 -> reset hdcd once
                 p, acts, _ = _sim_usb_retrigger(
                     usb, base,
                     [("persist.hdc.daemon.auth_result", "auth_result_none"), ("bootevent.boot.completed", "true")],
@@ -261,49 +288,52 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
                 self.assertEqual(acts.count("reset hdcd"), 1)
                 self.assertEqual(p["dijun.hdc.retrig"], "1")
 
-                # 2. Boot unplugged (no auth_result yet), then plug new PC 5 min later -> NO spurious reset hdcd
+                # 3. Already connected (ffs.ready.hdc=1) with auth_result:2 -> NO reset hdcd
+                base_conn = {"persist.hdc.mode.usb": "enable", "sys.usb.config": "hdc", "sys.usb.configfs": "1"}
                 p, acts, _ = _sim_usb_retrigger(
-                    usb, base,
-                    [("bootevent.boot.completed", "true"), ("persist.hdc.daemon.auth_result", "auth_result_none")],
+                    usb, base_conn,
+                    [
+                        ("sys.usb.ffs.ready.hdc", "1"),
+                        ("persist.hdc.daemon.auth_result", "auth_result:2"),
+                        ("bootevent.boot.completed", "true"),
+                    ],
                     reverse_job_order=rev,
                 )
                 self.assertEqual(acts.count("reset hdcd"), 0)
                 self.assertEqual(p["dijun.hdc.retrig"], "1")
 
-                # 3. Already authorized host (auth_result:2) -> NO reset hdcd
-                base_auth = dict(base, **{"persist.hdc.daemon.auth_result": "auth_result:2"})
+                # 4. Already ready (ffs.ready.hdc=1) with auth_result_cancel -> NO reset hdcd
                 p, acts, _ = _sim_usb_retrigger(
-                    usb, base_auth, [("bootevent.boot.completed", "true")], reverse_job_order=rev,
+                    usb, base_conn,
+                    [
+                        ("sys.usb.ffs.ready.hdc", "1"),
+                        ("persist.hdc.daemon.auth_result", "auth_result_cancel"),
+                        ("bootevent.boot.completed", "true"),
+                    ],
+                    reverse_job_order=rev,
                 )
                 self.assertEqual(acts.count("reset hdcd"), 0)
                 self.assertEqual(p["dijun.hdc.retrig"], "1")
 
-                # 4. User previously refused/canceled (auth_result_cancel) -> NO reset hdcd
-                base_ref = dict(base, **{"persist.hdc.daemon.auth_result": "auth_result_cancel"})
-                p, acts, _ = _sim_usb_retrigger(
-                    usb, base_ref, [("bootevent.boot.completed", "true")], reverse_job_order=rev,
-                )
-                self.assertEqual(acts.count("reset hdcd"), 0)
-                self.assertEqual(p["dijun.hdc.retrig"], "1")
-
-                # 5. USB debugging disabled -> NO reset hdcd even if auth_result_none
+                # 5. USB debugging disabled -> NO reset hdcd even if ffs.ready.hdc=0 and auth_result_ok
                 base_off = {"persist.hdc.mode.usb": "disable", "sys.usb.config": "none", "sys.usb.configfs": "1"}
                 p, acts, _ = _sim_usb_retrigger(
                     usb, base_off,
-                    [("persist.hdc.daemon.auth_result", "auth_result_none"), ("bootevent.boot.completed", "true")],
+                    [("persist.hdc.daemon.auth_result", "auth_result_ok"), ("bootevent.boot.completed", "true")],
                     reverse_job_order=rev,
                 )
                 self.assertEqual(acts.count("reset hdcd"), 0)
                 self.assertEqual(p["dijun.hdc.retrig"], "1")
 
-                # 6. After reset hdcd fires, restarted hdcd writes auth_result_none again -> STILL only 1 reset (no loop)
+                # 6. After reset hdcd fires, subsequent ffs.ready.hdc & auth_result flips -> STILL only 1 reset (no loop)
                 p, acts, _ = _sim_usb_retrigger(
                     usb, base,
                     [
-                        ("persist.hdc.daemon.auth_result", "auth_result_none"),
+                        ("persist.hdc.daemon.auth_result", "auth_result_ok"),
                         ("bootevent.boot.completed", "true"),
+                        ("sys.usb.ffs.ready.hdc", "1"),
+                        ("sys.usb.ffs.ready.hdc", "0"),
                         ("persist.hdc.daemon.auth_result", "auth_result:0"),
-                        ("persist.hdc.daemon.auth_result", "auth_result_none"),
                     ],
                     reverse_job_order=rev,
                 )
@@ -400,6 +430,66 @@ class TestR8R7SysCfgSelinux(unittest.TestCase):
             b = p.read_bytes()
             self.assertNotIn(b"\xc2\xb7", b, f"U+00B7 in {p}")
             self.assertNotIn(b"\xe3\x83\xbb", b, f"U+30FB in {p}")
+
+    def test_07_thermd_data_dir_restorecon_and_file_contexts_consistency(self) -> None:
+        mkdir_cmd = "mkdir /data/vendor/thermal 0775 system system"
+        restore_cmd = "restorecon /data/vendor/thermal"
+        sidecar_p = CFG00C_DIR / "init.dijun.sidecar.cfg"
+        m4_p = BSP_ROOT / "bsp/perf-standby/configs/init.dijun.m4.cfg"
+        fc_p = BSP_ROOT / "bsp/security-codesign/enforcing-boot-guard/configs/file_contexts"
+
+        # 1. init.dijun.sidecar.cfg post-fs-data must restorecon right after mkdir (exactly once)
+        sc = _load_json_nodup(sidecar_p)
+        sc_pfd = next(j for j in sc["jobs"] if j["name"] == "post-fs-data")["cmds"]
+        self.assertEqual(sc_pfd.count(mkdir_cmd), 1)
+        self.assertEqual(sc_pfd.count(restore_cmd), 1)
+        self.assertEqual(sc_pfd.index(restore_cmd), sc_pfd.index(mkdir_cmd) + 1)
+
+        # 2. Match legacy init.dijun.m4.cfg post-fs-data job strictly (no cross-job flattening)
+        m4 = _load_json_nodup(m4_p)
+        m4_pfd = next(j for j in m4["jobs"] if j["name"] == "post-fs-data")["cmds"]
+        self.assertEqual(m4_pfd.count(mkdir_cmd), 1)
+        self.assertEqual(m4_pfd.count(restore_cmd), 1)
+        self.assertEqual(m4_pfd.index(restore_cmd), m4_pfd.index(mkdir_cmd) + 1)
+
+        # 3. build_00c_configs_and_overlay.py source & idempotent generation match repo
+        gen_raw = BUILD_00C_PY.read_text(encoding="utf-8")
+        self.assertNotIn("\u00b7", gen_raw)
+        self.assertNotIn("\u30fb", gen_raw)
+        mod = _import_module("_build_00c_thermd_test", BUILD_00C_PY)
+        orig_cfg, orig_prod, orig_out, orig_ovl = mod.CFG00C_DIR, mod.PROD_ROOT, mod.OUT_DIR, mod.OVL_DIR
+        nvme_base = BSP_ROOT.parent.parent / ".build_tmp"
+        if not nvme_base.is_dir():
+            nvme_base = Path.home() / ".cache/paeonia-tmp"
+            nvme_base.mkdir(parents=True, exist_ok=True)
+        sb = Path(tempfile.mkdtemp(prefix="thermd_00c_sb_", dir=str(nvme_base)))
+        try:
+            r1 = sb / "r1"
+            r2 = sb / "r2"
+            for d in (r1, r2):
+                d.mkdir()
+                mod.CFG00C_DIR = str(d)
+                mod.PROD_ROOT = str(sb / "unused_prod")
+                mod.OUT_DIR = str(sb / "unused_out")
+                mod.OVL_DIR = str(sb / "unused_ovl")
+                mod.build_init_configs()
+            b1 = (r1 / "init.dijun.sidecar.cfg").read_bytes()
+            b2 = (r2 / "init.dijun.sidecar.cfg").read_bytes()
+            br = sidecar_p.read_bytes()
+            self.assertEqual(b1, b2, "build_00c init.dijun.sidecar.cfg non-deterministic")
+            self.assertEqual(b1, br, "Repo init.dijun.sidecar.cfg drifted from generator")
+        finally:
+            mod.CFG00C_DIR, mod.PROD_ROOT, mod.OUT_DIR, mod.OVL_DIR = orig_cfg, orig_prod, orig_out, orig_ovl
+            shutil.rmtree(sb, ignore_errors=True)
+
+        # 4. file_contexts must map /data/vendor/thermal(/.*)? -> dijun_thermd_data_file
+        fc_matches = [
+            ln.strip()
+            for ln in fc_p.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and ln.split()[0] == "/data/vendor/thermal(/.*)?"
+        ]
+        self.assertEqual(len(fc_matches), 1, f"Expected 1 file_contexts entry, got {fc_matches}")
+        self.assertEqual(fc_matches[0].split()[1], "u:object_r:dijun_thermd_data_file:s0")
 
 
 if __name__ == "__main__":

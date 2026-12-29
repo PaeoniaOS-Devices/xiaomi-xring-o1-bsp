@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -312,7 +313,19 @@ inline void EnsureFileLogLocked(int kmsgFd)
 
     int fd = OpenLogPath(primaryPath, primaryErr, existingBytes);
     if (fd < 0) {
+#ifndef DIJUN_HOST_TEST
+        /* Service domains (e.g. face_auth_host uid=1114) MUST NOT probe /data/local/tmp
+         * (triggers data_local dir search AVC under SELinux Enforcing=1). Only allow
+         * fallback probing for root(0) or shell(2000) diagnostic sessions. */
+        const uid_t euid = geteuid();
+        if (euid == 0U || euid == 2000U) {
+            fd = OpenLogPath(fallbackPath, fallbackErr, existingBytes);
+        } else {
+            fallbackErr = EACCES;
+        }
+#else
         fd = OpenLogPath(fallbackPath, fallbackErr, existingBytes);
+#endif
         if (fd >= 0) {
             isFallback = true;
             chosenPath = fallbackPath;
@@ -352,22 +365,31 @@ inline void ReadBootIdPrefix(char *out, size_t outSize)
     if (!out || outSize == 0) {
         return;
     }
-    snprintf(out, outSize, "unknown");
-    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return;
+    /* Zero-AVC process instance tag via kernel getrandom() (avoids reading
+     * /proc/sys/kernel/random/boot_id which triggers proc_boot_id AVC in
+     * restricted HDI service domains like face_auth_host under Enforcing=1). */
+    uint8_t raw[4]{};
+    bool ok = false;
+#ifdef SYS_getrandom
+    long gr = syscall(SYS_getrandom, raw, sizeof(raw), 1U /* GRND_NONBLOCK */);
+    if (gr == static_cast<long>(sizeof(raw))) {
+        ok = true;
     }
-    char buf[64]{};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n >= 8) {
-        size_t copyLen = outSize - 1;
-        if (copyLen > 8) {
-            copyLen = 8;
-        }
-        memcpy(out, buf, copyLen);
-        out[copyLen] = '\0';
+#endif
+    if (!ok) {
+        struct timespec ts {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint32_t mix = static_cast<uint32_t>(ts.tv_nsec) ^
+                       (static_cast<uint32_t>(ts.tv_sec) * 2654435761U) ^
+                       (static_cast<uint32_t>(getpid()) << 16U);
+        raw[0] = static_cast<uint8_t>((mix >> 24U) & 0xFFU);
+        raw[1] = static_cast<uint8_t>((mix >> 16U) & 0xFFU);
+        raw[2] = static_cast<uint8_t>((mix >> 8U) & 0xFFU);
+        raw[3] = static_cast<uint8_t>(mix & 0xFFU);
     }
+    snprintf(out, outSize, "%02x%02x%02x%02x",
+             static_cast<unsigned>(raw[0]), static_cast<unsigned>(raw[1]),
+             static_cast<unsigned>(raw[2]), static_cast<unsigned>(raw[3]));
 }
 
 inline void LogMessageWithLevel(int hilogLevel, const char *format, va_list args)

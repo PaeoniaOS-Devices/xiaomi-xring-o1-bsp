@@ -104,7 +104,7 @@
 ;; Section C: Cross-Module eUICC (euicc.v1 on dijun_sidecar_ril) Enforcing Parity
 ;;   dijun_euicc_bridge runs in dijun_sidecar_ril inside Sidecar; Wave B R3 already
 ;;   grants telephony_sa_40 & riladapter_host_40 connectto, while se_service_40 (3064),
-;;   secure_element_host_40 (3047), and system_basic_hap_40 (org.uniohos.device.services) need
+;;   secure_element_host_40 (3047), and system_basic_hap_40 (org.paeoniaos.device.services) need
 ;;   minimal connectto + dijun_sidecar_socket access (peer ACL enforced via SO_PEERCRED).
 ;; ============================================================================
 (allow se_service_40 dijun_sidecar_socket (dir (getattr search)))

@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,8 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+static pthread_mutex_t g_ir_umask_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int set_sock_timeouts(int fd, int timeout_ms)
 {
@@ -108,10 +111,12 @@ int dijun_ir_v1_listen_open(const char *sock_path)
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
 
-    /* Use umask around bind() instead of chmod/fchmod so socket DAC is 0666 cleanly */
+    /* Serialize process-global umask around bind() instead of chmod/fchmod so socket DAC is 0666 cleanly */
+    pthread_mutex_lock(&g_ir_umask_mu);
     mode_t old_um = umask(0111);
     int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
     (void)umask(old_um);
+    pthread_mutex_unlock(&g_ir_umask_mu);
     if (brc != 0) {
         int err = -errno;
         close(fd);
@@ -230,6 +235,70 @@ int dijun_ir_v1_handle_client_fd(int client_fd)
             return write_exact(client_fd, &st, sizeof(st));
         }
 
+        case DIJUN_IR_OP_GET_CAPABILITIES: {
+            struct dijun_ir_capabilities caps;
+            int crc = dijun_ir_get_capabilities(&caps);
+            resp.status = crc;
+            if (crc != 0) {
+                return write_exact(client_fd, &resp, sizeof(resp));
+            }
+            resp.payload_bytes = (uint32_t)sizeof(caps);
+            int wrc = write_exact(client_fd, &resp, sizeof(resp));
+            if (wrc != 0) {
+                return wrc;
+            }
+            return write_exact(client_fd, &caps, sizeof(caps));
+        }
+
+        case DIJUN_IR_OP_TRANSMIT_EX: {
+            if (req.pattern_count == 0U || req.pattern_count > DIJUN_IR_MAX_PATTERN_LEN) {
+                resp.status = -EINVAL;
+                return write_exact(client_fd, &resp, sizeof(resp));
+            }
+            struct dijun_ir_v1_tx_ext ext;
+            memset(&ext, 0, sizeof(ext));
+            int erc = read_exact(client_fd, &ext, sizeof(ext));
+            if (erc != 0) {
+                return erc;
+            }
+            size_t pbytes = (size_t)req.pattern_count * sizeof(int32_t);
+            int32_t *pat = (int32_t *)malloc(pbytes);
+            if (pat == NULL) {
+                resp.status = -ENOMEM;
+                return write_exact(client_fd, &resp, sizeof(resp));
+            }
+            int prc = read_exact(client_fd, pat, pbytes);
+            if (prc != 0) {
+                free(pat);
+                return prc;
+            }
+            if (ext.emitter_id >= (uint16_t)DIJUN_IR_EMITTER_MAX ||
+                ext.timeout_ms > DIJUN_IR_MAX_TIMEOUT_MS) {
+                free(pat);
+                resp.status = -EINVAL;
+                return write_exact(client_fd, &resp, sizeof(resp));
+            }
+            {
+                uint32_t eff_ms = (ext.timeout_ms > 0U) ? ext.timeout_ms : DIJUN_IR_DEFAULT_TIMEOUT_MS;
+                set_sock_timeouts(client_fd, (int)(eff_ms + 1000U));
+            }
+            enum dijun_ir_channel chan = (req.channel <= (uint32_t)DIJUN_IR_CHAN_CLI)
+                                             ? (enum dijun_ir_channel)req.channel
+                                             : DIJUN_IR_CHAN_ANCO_CONT;
+            struct dijun_ir_tx_params params;
+            params.emitter = (enum dijun_ir_emitter_id)ext.emitter_id;
+            params.duty_pct = (uint32_t)ext.duty_pct;
+            params.timeout_ms = ext.timeout_ms;
+            struct dijun_ir_encode_meta meta;
+            memset(&meta, 0, sizeof(meta));
+            int trc = dijun_ir_transmit_ex((int)req.carrier_hz, pat,
+                                           (int)req.pattern_count, chan, &params, &meta);
+            free(pat);
+            resp.status = trc;
+            resp.spi_bytes = (trc == 0) ? meta.byte_len : 0U;
+            return write_exact(client_fd, &resp, sizeof(resp));
+        }
+
         default: {
             resp.status = -ENOSYS;
             return write_exact(client_fd, &resp, sizeof(resp));
@@ -289,7 +358,7 @@ int dijun_ir_v1_serve_loop(int listen_fd, volatile int *stop_flag)
     return 0;
 }
 
-static int connect_v1_socket(const char *sock_path)
+static int connect_v1_socket_timeout(const char *sock_path, int timeout_ms)
 {
     const char *candidates[3];
     size_t ncand = 0U;
@@ -304,6 +373,11 @@ static int connect_v1_socket(const char *sock_path)
         candidates[ncand++] = DIJUN_IR_V1_SOCK_CONT;
     }
 
+    int eff_ms = (timeout_ms > 0) ? timeout_ms : DIJUN_IR_V1_TIMEOUT_MS;
+    if (eff_ms > (int)(DIJUN_IR_MAX_TIMEOUT_MS + 2000U)) {
+        eff_ms = (int)(DIJUN_IR_MAX_TIMEOUT_MS + 2000U);
+    }
+
     int last_err = -ENOENT;
     for (size_t i = 0U; i < ncand; ++i) {
         struct sockaddr_un addr;
@@ -316,7 +390,7 @@ static int connect_v1_socket(const char *sock_path)
         if (fd < 0) {
             return -errno;
         }
-        set_sock_timeouts(fd, DIJUN_IR_V1_TIMEOUT_MS);
+        set_sock_timeouts(fd, eff_ms);
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", candidates[i]);
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
@@ -326,6 +400,11 @@ static int connect_v1_socket(const char *sock_path)
         close(fd);
     }
     return last_err;
+}
+
+static int connect_v1_socket(const char *sock_path)
+{
+    return connect_v1_socket_timeout(sock_path, DIJUN_IR_V1_TIMEOUT_MS);
 }
 
 static uint32_t next_seq_id(void)
@@ -517,4 +596,106 @@ int dijun_ir_v1_client_get_stats(const char *sock_path, struct dijun_ir_stats *o
     rc = read_exact(fd, out_stats, sizeof(*out_stats));
     close(fd);
     return rc;
+}
+
+int dijun_ir_v1_client_get_capabilities(const char *sock_path,
+                                        struct dijun_ir_capabilities *out_caps)
+{
+    if (out_caps == NULL) {
+        return -EINVAL;
+    }
+    int fd = connect_v1_socket(sock_path);
+    if (fd < 0) {
+        return fd;
+    }
+    struct dijun_ir_v1_req_hdr req;
+    memset(&req, 0, sizeof(req));
+    req.magic = DIJUN_IR_V1_MAGIC;
+    req.version = DIJUN_IR_V1_VERSION;
+    req.opcode = DIJUN_IR_OP_GET_CAPABILITIES;
+    req.seq_id = next_seq_id();
+
+    int rc = write_exact(fd, &req, sizeof(req));
+    struct dijun_ir_v1_resp_hdr resp;
+    memset(&resp, 0, sizeof(resp));
+    if (rc == 0) {
+        rc = read_exact(fd, &resp, sizeof(resp));
+    }
+    if (rc != 0) {
+        close(fd);
+        return rc;
+    }
+    if (resp.magic != DIJUN_IR_V1_MAGIC || resp.seq_id != req.seq_id ||
+        resp.status != 0 || resp.payload_bytes != sizeof(*out_caps)) {
+        close(fd);
+        return (resp.status != 0) ? resp.status : -EPROTO;
+    }
+    rc = read_exact(fd, out_caps, sizeof(*out_caps));
+    close(fd);
+    return rc;
+}
+
+int dijun_ir_v1_client_transmit_ex(const char *sock_path, int carrier_hz,
+                                   const int32_t *pattern, int pattern_len,
+                                   enum dijun_ir_channel chan,
+                                   const struct dijun_ir_tx_params *params,
+                                   uint32_t *out_spi_bytes)
+{
+    uint32_t duty_pct = (params != NULL) ? params->duty_pct : 0U;
+    uint32_t timeout_ms = (params != NULL) ? params->timeout_ms : 0U;
+    enum dijun_ir_emitter_id emitter = (params != NULL) ? params->emitter : DIJUN_IR_EMITTER_AUTO;
+    if (emitter >= DIJUN_IR_EMITTER_MAX || timeout_ms > DIJUN_IR_MAX_TIMEOUT_MS) {
+        return -EINVAL;
+    }
+    if (dijun_ir_validate_duty_pct(duty_pct) != 0) {
+        return -EINVAL;
+    }
+    int vrc = dijun_ir_validate_request(carrier_hz, pattern, pattern_len);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    int sock_timeout_ms = (int)((timeout_ms > 0U ? timeout_ms : DIJUN_IR_DEFAULT_TIMEOUT_MS) + 1000U);
+    int fd = connect_v1_socket_timeout(sock_path, sock_timeout_ms);
+    if (fd < 0) {
+        return fd;
+    }
+    struct dijun_ir_v1_req_hdr req;
+    memset(&req, 0, sizeof(req));
+    req.magic = DIJUN_IR_V1_MAGIC;
+    req.version = DIJUN_IR_V1_VERSION;
+    req.opcode = DIJUN_IR_OP_TRANSMIT_EX;
+    req.seq_id = next_seq_id();
+    req.carrier_hz = (uint32_t)carrier_hz;
+    req.pattern_count = (uint32_t)pattern_len;
+    req.channel = (uint32_t)chan;
+
+    struct dijun_ir_v1_tx_ext ext;
+    ext.emitter_id = (uint16_t)emitter;
+    ext.duty_pct = (uint16_t)duty_pct;
+    ext.timeout_ms = timeout_ms;
+
+    int rc = write_exact(fd, &req, sizeof(req));
+    if (rc == 0) {
+        rc = write_exact(fd, &ext, sizeof(ext));
+    }
+    if (rc == 0) {
+        rc = write_exact(fd, pattern, (size_t)pattern_len * sizeof(int32_t));
+    }
+    struct dijun_ir_v1_resp_hdr resp;
+    memset(&resp, 0, sizeof(resp));
+    if (rc == 0) {
+        rc = read_exact(fd, &resp, sizeof(resp));
+    }
+    close(fd);
+    if (rc != 0) {
+        return rc;
+    }
+    if (resp.magic != DIJUN_IR_V1_MAGIC || resp.seq_id != req.seq_id) {
+        return -EPROTO;
+    }
+    if (resp.status == 0 && out_spi_bytes != NULL) {
+        *out_spi_bytes = resp.spi_bytes;
+    }
+    return resp.status;
 }

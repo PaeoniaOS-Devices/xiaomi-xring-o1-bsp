@@ -1,0 +1,22 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000046_r5_esim_ril_connectto_min1.cil
+;; Track 3B (NEW-AR): Minimal 1-rule pure allow delta for eSIM / eUICC bridge.
+;;
+;; Forensics (b000046-r4 live dmesg_post.txt):
+;;   15x avc: denied { connectto } pid=790 comm="dijun_euicc_bri"
+;;       path="/dev/unix/socket/dijun/ril.v1"
+;;       scontext=u:r:dijun_sidecar_ril:s0
+;;       tcontext=u:r:dijun_ril_bridge:s0
+;;       tclass=unix_stream_socket permissive=0
+;;
+;; Least-privilege audit (dijun_euicc_bridge.c + dijun_ril_bridge.cpp + avtab_query):
+;;   - dijun_euicc_bridge runs in u:r:dijun_sidecar_ril:s0 (uid=0, gid=1001).
+;;   - Client self unix_stream_socket (create connect read write getattr getopt
+;;     setopt shutdown), dijun_sidecar_socket (dir search/getattr, sock_file
+;;     write/getattr/open), dev_unix_socket (dir search), and server
+;;     dijun_ril_bridge self unix_stream_socket (accept read write getopt setopt)
+;;     are ALL already ALLOW in Retail & Dev baseline policies.
+;;   - Zero companion rules required; zero neverallow violations; zero
+;;     data_service_el1_file_40 widening; zero dontaudit/permissive/capability.
+
+(allow dijun_sidecar_ril dijun_ril_bridge (unix_stream_socket (connectto)))

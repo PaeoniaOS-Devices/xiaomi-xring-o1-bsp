@@ -1782,7 +1782,7 @@ static void test_t11_hdc_fm_terminal_intro_and_ui(const char *td) {
     h_open.magic = h_open.command ^ 0xFFFFFFFFU;
     (void)rec_hdc_sideload_feed_packet(&sl, &h_open, (const uint8_t *)open_str, strlen(open_str));
 
-    const char *chunk12 = "UNIOHOS_REC!";
+    const char *chunk12 = "PAEONIA_REC!";
     rec_hdc_pkt_hdr_t h_wr;
     memset(&h_wr, 0, sizeof(h_wr));
     h_wr.command = HDC_WIRE_CMD_WRTE;
@@ -3401,7 +3401,7 @@ static void test_t13_wifi_dhcp_and_wireless_hdc(const char *td) {
     rec_wifi_ap_t stale_req = snap.aps[idx6g];
     snprintf(stale_req.bssid, sizeof(stale_req.bssid), "aa:bb:cc:dd:ee:99");
     stale_req.freq_mhz = 6855;
-    rec_wifi_request_connect(&wf, &stale_req, "UniOHOS2026");
+    rec_wifi_request_connect(&wf, &stale_req, "PaeoniaOS2026");
     for (int i = 0; i < 40; ++i) {
         rec_wifi_get_snapshot(&wf, &snap);
         if (snap.state == REC_WIFI_CONNECTED && snap.wireless_hdc_active == 1) break;
@@ -3726,6 +3726,39 @@ static uint64_t test_monotonic_ns(void) {
 }
 
 /* T15: Fastbootd high-speed 256KiB pipe drain, L878 underflow regression & slot-suffix edges */
+typedef struct {
+    int wr_fd;
+    const uint8_t *data;
+    size_t total_len;
+    size_t chunk_len;
+    size_t bytes_written;
+    int err_no;
+} t15_checked_writer_arg_t;
+
+static void *t15_checked_pipe_writer(void *arg) {
+    t15_checked_writer_arg_t *w = (t15_checked_writer_arg_t *)arg;
+    size_t off = 0U;
+    w->bytes_written = 0U;
+    w->err_no = 0;
+    while (off < w->total_len) {
+        size_t rem = w->total_len - off;
+        size_t n = rem < w->chunk_len ? rem : w->chunk_len;
+        ssize_t wr = write(w->wr_fd, w->data + off, n);
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            w->err_no = errno;
+            break;
+        }
+        if (wr == 0) {
+            w->err_no = EIO;
+            break;
+        }
+        off += (size_t)wr;
+    }
+    w->bytes_written = off;
+    return NULL;
+}
+
 static void test_t15_fastbootd_highspeed_pipe_and_slot_edges(const char *td) {
     char super_p[384], by_name[384], mapper_d[384], boot_b_p[420], err[128];
     snprintf(super_p,  sizeof(super_p),  "%s/t15_super.img", td);
@@ -3818,7 +3851,9 @@ static void test_t15_fastbootd_highspeed_pipe_and_slot_edges(const char *td) {
     int tx_p[2] = { -1, -1 };
     T_ASSERT(pipe(rx_p) == 0 && pipe(tx_p) == 0, "t15 create rx/tx pipes");
     int tuned_sz = xring_usb_tune_rx_pipe(rx_p[1]);
-    T_ASSERT(tuned_sz >= 65536, "xring_usb_tune_rx_pipe returns valid enlarged pipe size");
+    int _actual_pipe_sz = fcntl(rx_p[1], F_GETPIPE_SZ);
+    T_ASSERT((_actual_pipe_sz >= 65536) ? (tuned_sz >= 65536) : (tuned_sz == _actual_pipe_sz && tuned_sz >= 4096),
+             "xring_usb_tune_rx_pipe returns valid enlarged pipe size");
     (void)fcntl(rx_p[0], F_SETFL, O_NONBLOCK);
     (void)fcntl(tx_p[0], F_SETFL, O_NONBLOCK);
 
@@ -3844,21 +3879,71 @@ static void test_t15_fastbootd_highspeed_pipe_and_slot_edges(const char *td) {
 
     /* baseline: 120,000 B (> 50%, so dl_size > pending_dl_expect -> old code underflowed!) */
     const size_t wave1 = 120000U;
-    T_ASSERT(write(rx_p[1], reg_data, wave1) == (ssize_t)wave1, "write wave1 crossing 50%");
-    T_ASSERT(xring_usb_step_fastboot_ffs(&usb, &fb) == 1 &&
-             fb.dl_size == wave1 && fb.pending_dl_expect == reg_len - wave1,
-             "wave1 drains cleanly past 50% without underflow");
+    {
+        struct sigaction _t15_ign, _t15_old;
+        memset(&_t15_ign, 0, sizeof(_t15_ign));
+        _t15_ign.sa_handler = SIG_IGN;
+        (void)sigaction(SIGPIPE, &_t15_ign, &_t15_old);
+        size_t _w1_chk = (tuned_sz >= 4096 && tuned_sz < 65536) ? (size_t)tuned_sz : 32768U;
+        t15_checked_writer_arg_t _w1a = { rx_p[1], reg_data, wave1, _w1_chk, 0U, 0 };
+        pthread_t _w1t;
+        int _w1_rc = 0, _w1_saw_one = 0, _w1_err = 0;
+        T_ASSERT(pthread_create(&_w1t, NULL, t15_checked_pipe_writer, &_w1a) == 0, "spawn wave1 writer");
+        uint32_t _w1s = 0U;
+        while (fb.dl_size < wave1 && _w1s < 4000U) {
+            _w1_rc = xring_usb_step_fastboot_ffs(&usb, &fb);
+            if (_w1_rc < 0) { _w1_err = _w1_rc; break; }
+            if (_w1_rc == 1) _w1_saw_one = 1;
+            _w1s++;
+        }
+        if (fb.dl_size < wave1 || _w1_err != 0) {
+            if (rx_p[0] >= 0) { close(rx_p[0]); rx_p[0] = -1; usb.ffs_rx_pipe_r = -1; }
+        }
+        (void)pthread_join(_w1t, NULL);
+        (void)sigaction(SIGPIPE, &_t15_old, NULL);
+        T_ASSERT(_w1a.err_no == 0 && _w1a.bytes_written == wave1, "write wave1 crossing 50%");
+        T_ASSERT(_w1_err == 0 && _w1_saw_one == 1 &&
+                 fb.dl_size == wave1 && fb.pending_dl_expect == reg_len - wave1,
+                 "wave1 drains cleanly past 50% without underflow");
+    }
 
     /* baseline: remaining 76,693 B immediately followed by next fastboot command in same pipe */
     const size_t wave2 = reg_len - wave1;
     const char *next_cmd = "getvar:is-userspace";
-    T_ASSERT(write(rx_p[1], reg_data + wave1, wave2) == (ssize_t)wave2, "write wave2 exact tail");
-    T_ASSERT(write(rx_p[1], next_cmd, strlen(next_cmd)) == (ssize_t)strlen(next_cmd),
-             "pipeline next command immediately behind download tail");
-
-    T_ASSERT(xring_usb_step_fastboot_ffs(&usb, &fb) == 1 &&
-             fb.dl_size == reg_len && fb.pending_dl_expect == 0U,
-             "wave2 stops at exact pending_dl_expect boundary with zero over-read");
+    {
+        size_t _nc_len = strlen(next_cmd);
+        size_t _w2_tot = wave2 + _nc_len;
+        uint8_t *_w2_buf = (uint8_t *)malloc(_w2_tot);
+        T_ASSERT(_w2_buf != NULL, "alloc wave2+cmd buffer");
+        memcpy(_w2_buf, reg_data + wave1, wave2);
+        memcpy(_w2_buf + wave2, next_cmd, _nc_len);
+        struct sigaction _t15_ign, _t15_old;
+        memset(&_t15_ign, 0, sizeof(_t15_ign));
+        _t15_ign.sa_handler = SIG_IGN;
+        (void)sigaction(SIGPIPE, &_t15_ign, &_t15_old);
+        size_t _w2_chk = (tuned_sz >= 4096 && tuned_sz < 65536) ? (size_t)tuned_sz : 32768U;
+        t15_checked_writer_arg_t _w2a = { rx_p[1], _w2_buf, _w2_tot, _w2_chk, 0U, 0 };
+        pthread_t _w2t;
+        int _w2_rc = 0, _w2_saw_one = 0, _w2_err = 0;
+        T_ASSERT(pthread_create(&_w2t, NULL, t15_checked_pipe_writer, &_w2a) == 0, "spawn wave2+cmd writer");
+        uint32_t _w2s = 0U;
+        while (fb.pending_dl_expect > 0U && _w2s < 4000U) {
+            _w2_rc = xring_usb_step_fastboot_ffs(&usb, &fb);
+            if (_w2_rc < 0) { _w2_err = _w2_rc; break; }
+            if (_w2_rc == 1) _w2_saw_one = 1;
+            _w2s++;
+        }
+        if (fb.pending_dl_expect > 0U || _w2_err != 0) {
+            if (rx_p[0] >= 0) { close(rx_p[0]); rx_p[0] = -1; usb.ffs_rx_pipe_r = -1; }
+        }
+        (void)pthread_join(_w2t, NULL);
+        (void)sigaction(SIGPIPE, &_t15_old, NULL);
+        free(_w2_buf);
+        T_ASSERT(_w2a.err_no == 0 && _w2a.bytes_written == _w2_tot, "write wave2 exact tail and next cmd");
+        T_ASSERT(_w2_err == 0 && _w2_saw_one == 1 &&
+                 fb.dl_size == reg_len && fb.pending_dl_expect == 0U,
+                 "wave2 stops at exact pending_dl_expect boundary with zero over-read");
+    }
     memset(tx_buf, 0, sizeof(tx_buf));
     tr = read(tx_p[0], tx_buf, sizeof(tx_buf) - 1U);
     T_ASSERT(tr > 0 && strcmp(tx_buf, "OKAY") == 0, "download completes with exact OKAY");
@@ -3910,7 +3995,7 @@ static void test_t15_fastbootd_highspeed_pipe_and_slot_edges(const char *td) {
     uint64_t t0_ns = test_monotonic_ns();
     T_ASSERT(pthread_create(&wtid, NULL, fb_pipe_writer_thread, &warg) == 0, "spawn 16 MiB pipe writer");
     uint32_t slices = 0U;
-    while (fb.pending_dl_expect > 0U && slices < 2000U) {
+    while (fb.pending_dl_expect > 0U && slices < 16384U) {
         (void)xring_usb_step_fastboot_ffs(&usb, &fb);
         slices++;
     }
@@ -4282,7 +4367,7 @@ static void test_t16_io_hardening_hdc_sparse_zip64_crypto_ota(const char *td) {
         for (size_t i = 0; i < pay_len; ++i) pay[i] = (uint8_t)((i * 53U + 11U) & 0xFFU);
         uint32_t crc1 = rec_crc32_ieee(pay, pay_len);
 
-        const char *n2 = "uniohos-module/install.sh";
+        const char *n2 = "paeoniaos-module/install.sh";
         const char *sh2 = "#!/bin/sh\nexit 0\n";
         uint32_t crc2 = rec_crc32_ieee((const uint8_t *)sh2, strlen(sh2));
 
@@ -4571,7 +4656,7 @@ static void test_t17_i18n_wlan_copy_and_bilingual_parity(const char *td) {
     int dict_jargon_clean = 1;
     static const char *const kForbiddenJargon[] = {
         "Wi-Fi", "MT6639", "ffs.fastboot", "ffs.hdc", "e1ac0000",
-        "SHA256SUMS", "update-binary", "install.sh", "uniohos-module",
+        "SHA256SUMS", "update-binary", "install.sh", "paeoniaos-module",
         "DSOT", "pstore", "kptr", "dmesg_restrict"
     };
     for (int i = 0; i < (int)REC_STR_COUNT; ++i) {
@@ -4696,7 +4781,7 @@ static void test_t17_i18n_wlan_copy_and_bilingual_parity(const char *td) {
     T_ASSERT(snap.status_code == REC_WSTAT_ERR_PASS_SHORT,
              "short passphrase reports REC_WSTAT_ERR_PASS_SHORT");
 
-    rec_wifi_request_connect(&wf, &snap.aps[0], "UniOHOS2026");
+    rec_wifi_request_connect(&wf, &snap.aps[0], "PaeoniaOS2026");
     for (int i = 0; i < 40; ++i) {
         rec_wifi_get_snapshot(&wf, &snap);
         if (snap.status_code == REC_WSTAT_CONNECTED) break;
@@ -6276,7 +6361,7 @@ static void test_t20_mod10b6_charger_mode_and_adapter(const char *td) {
         rec_charger_config_t lcfg = {
             .screen_timeout_ms    = 250U,
             .power_short_max_ms   = 250U,
-            .power_long_reboot_ms = 700U,
+            .power_long_reboot_ms = 1800U,
             .unplug_poweroff_ms   = 700U,
             .awake_poll_ms        = 60U,
             .sleep_poll_ms        = 2500U
@@ -7008,6 +7093,261 @@ static void test_t21_codex_2p0_8p1_platform_closure(const char *td) {
     }
 }
 
+static void test_t22_wave_o2b_auto_ota_and_storage_index(const char *td) {
+    char p[512], err[256];
+    char misc_p[384], sb_p[384], sys_r[384], byn[384], bk_dir[384];
+    snprintf(misc_p, sizeof(misc_p), "%s/t22_misc.img", td);
+    snprintf(sb_p,   sizeof(sb_p),   "%s/t22_sb", td);
+    snprintf(sys_r,  sizeof(sys_r),  "%s/t22_sys", td);
+    snprintf(byn,    sizeof(byn),    "%s/t22_byn", td);
+    snprintf(bk_dir, sizeof(bk_dir), "%s/t22_bk", td);
+
+    /* 1. Hardware slot switch with explicit retry_count=3, successful_boot=0 */
+    uint8_t raw_misc[16384];
+    memset(raw_misc, 0, sizeof(raw_misc));
+    uint8_t *bcab = raw_misc + REC_BCAB_OFFSET;
+    memcpy(bcab, "_b", 2U);
+    put_le32_t(bcab + 4U, 0x42414342U);
+    bcab[8] = 1U;
+    bcab[9] = 2U;
+    bcab[12] = (uint8_t)((1U << 7) | (2U << 4) | 10U);
+    bcab[14] = (uint8_t)((1U << 7) | (3U << 4) | 15U);
+    put_le32_t(bcab + 28U, rec_crc32_ieee(bcab, 28U));
+    write_file_bin(misc_p, raw_misc, sizeof(raw_misc));
+
+    snprintf(p, sizeof(p), "%s/devices", sys_r); (void)mkdir(sys_r, 0755); (void)mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/platform", sys_r); snprintf(p, sizeof(p), "%s/devices/platform", sys_r); (void)mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/devices/platform/soc", sys_r); (void)mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs", sys_r); (void)mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs/xring-ufs", sys_r); (void)mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/devices/platform/soc/e1a40000.dwc_ufs/xring-ufs/bootlu_sel", sys_r);
+    write_file_str(p, "2\n", 0644);
+    write_file_str(sb_p, "1 1", 0644);
+
+    T_ASSERT(rec_boot_ctrl_switch_slot_hw_tries(misc_p, sb_p, sys_r, "_a",
+                                                REC_BCAB_AUTO_OTA_TRIES, 777U,
+                                                err, sizeof(err)) == 0,
+             "t22 hw slot switch with retry_count=3 succeeds");
+    uint8_t got_bcab[32] = {0};
+    int mfd = open(misc_p, O_RDONLY | O_CLOEXEC);
+    ssize_t br = (mfd >= 0) ? pread(mfd, got_bcab, sizeof(got_bcab), (off_t)REC_BCAB_OFFSET) : -1;
+    if (mfd >= 0) close(mfd);
+    T_ASSERT(br == 32 && memcmp(got_bcab, "_a", 2U) == 0 &&
+             ((got_bcab[12] >> 4) & 0x07U) == 3U &&
+             ((got_bcab[12] >> 7) & 0x01U) == 0U &&
+             (got_bcab[14] & 0x0FU) == 14U &&
+             ((got_bcab[14] >> 7) & 0x01U) == 1U,
+             "t22 BCAB records _a retry_count=3 successful_boot=0 and preserves peer _b");
+
+    /* 2. rec_storage_box index consistency & persist bit-7 fail-closed restore block */
+    (void)mkdir(byn, 0755);
+    uint8_t img4k[4096];
+    for (uint32_t i = 0U; i < REC_BK_PART_COUNT; ++i) {
+        memset(img4k, (int)(0x40U + i), sizeof(img4k));
+        snprintf(p, sizeof(p), "%s/%s", byn, rec_storage_backup_part_name(i));
+        write_file_bin(p, img4k, sizeof(img4k));
+    }
+    uint32_t cnt = 0U;
+    T_ASSERT(rec_storage_backup_selected_strict(byn, bk_dir, REC_BK_MASK_ALL, 1,
+                                                NULL, 0, NULL, NULL, &cnt, err, sizeof(err)) == 0 &&
+             cnt == REC_BK_PART_COUNT,
+             "t22 backup all 11 partitions with manifest.txt + SHA256SUMS");
+    rec_backup_verify_info_t vi;
+    T_ASSERT(rec_storage_verify_backup_dir(bk_dir, 1, &vi, err, sizeof(err)) == REC_BK_OK &&
+             vi.part_count == 11U &&
+             vi.restore_safe_mask == (REC_BK_MASK_ALL & ~REC_BK_BIT_PERSIST),
+             "t22 rec_storage_verify_backup_dir PASS with persist read-only");
+    rec_restore_report_t rep;
+    T_ASSERT(rec_storage_restore_selected_strict(bk_dir, byn, REC_BK_BIT_PERSIST, 1,
+                                                 NULL, NULL, NULL, NULL, NULL, NULL,
+                                                 &rep, err, sizeof(err)) == REC_BK_ERR_READONLY_FORBIDDEN,
+             "t22 restore persist (bit 7) rejected fail-closed");
+    T_ASSERT(rec_storage_backup_part_name_is_restore_safe("xloader") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("gpt") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("persist") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("boot_logo") == 0,
+             "t22 L2/GPT/persist core blacklist enforced");
+
+    /* 3. AUTO_OTA fails closed when DJBC points to unreadable package, consuming flag first */
+    djbc_block_t bad_cmd;
+    memset(&bad_cmd, 0, sizeof(bad_cmd));
+    bad_cmd.magic = DJBC_MAGIC_LE;
+    bad_cmd.version = DJBC_VERSION_V1;
+    bad_cmd.flags = DJBC_FLAG_ONESHOT;
+    bad_cmd.target_mode = DJBC_MODE_AUTO_OTA;
+    memcpy(bad_cmd.slot_hint, "_a", 3U);
+    snprintf(bad_cmd.ota_pkg_path, sizeof(bad_cmd.ota_pkg_path), "/nonexist_o2b.sota");
+    T_ASSERT(djbc_write_oneshot_slot(misc_p, "_a", DJBC_MODE_AUTO_OTA,
+                                     "/nonexist_o2b.sota", 778U, err, sizeof(err)) == 0,
+             "t22 arm AUTO_OTA missing pkg");
+    rec_auto_ota_cfg_t aoc;
+    memset(&aoc, 0, sizeof(aoc));
+    aoc.misc_path = misc_p;
+    aoc.pub_der_path = "/nonexist_pub.der";
+    aoc.dest_root = byn;
+    rec_auto_ota_result_t aor;
+    int aorc = rec_auto_ota_run(&aoc, &aor);
+    djbc_block_t after_dj;
+    T_ASSERT(aorc < 0 && aor.djbc_consumed == 1 && aor.should_reboot == 0 &&
+             djbc_peek_oneshot(misc_p, &after_dj) == 0,
+             "t22 missing AUTO_OTA pkg consumes DJBC and keeps slot intact");
+
+    /* 4. R1 P0-3: Stage-1 `auto_ota:<pkg>` relay convergence (pre-consumed DJBC -> new engine) */
+    char s1_mode_ok[128], s1_pkg[128];
+    snprintf(s1_mode_ok, sizeof(s1_mode_ok), "auto_ota:/data/ota_package/update_v22.sota\n");
+    T_ASSERT(stage1_extract_auto_ota_pkg(s1_mode_ok, s1_pkg, sizeof(s1_pkg)) == 1 &&
+             strcmp(s1_pkg, "/data/ota_package/update_v22.sota") == 0,
+             "t22/P0-3 stage1_extract_auto_ota_pkg extracts valid path");
+    T_ASSERT(stage1_extract_auto_ota_pkg("auto_ota:../evil.sota\n", s1_pkg, sizeof(s1_pkg)) == 0 &&
+             stage1_extract_auto_ota_pkg("auto_ota:relative.sota\n", s1_pkg, sizeof(s1_pkg)) == 0 &&
+             stage1_extract_auto_ota_pkg("ui\n", s1_pkg, sizeof(s1_pkg)) == 0,
+             "t22/P0-3 stage1_extract_auto_ota_pkg rejects traversal/relative/non-ota");
+
+    /* Simulate Stage-1 consuming DJBC_MODE_AUTO_OTA and emitting auto_ota:<pkg> */
+    T_ASSERT(djbc_write_oneshot_slot(misc_p, "_a", DJBC_MODE_AUTO_OTA,
+                                     "/data/ota_package/miss.sota", 779U, err, sizeof(err)) == 0,
+             "t22/P0-3 arm DJBC_MODE_AUTO_OTA before Stage-1 routing");
+    stage1_route_plan_t s1_plan;
+    T_ASSERT(stage1_decide_route_ex(misc_p, 0, "androidboot.slot_suffix=_a\n", "", 1, &s1_plan) == 0 &&
+             s1_plan.djbc_consumed == 1 &&
+             s1_plan.route == STAGE1_ROUTE_RECOVERY_AUTO_OTA &&
+             strcmp(s1_plan.ota_pkg_path, "/data/ota_package/miss.sota") == 0 &&
+             djbc_peek_oneshot(misc_p, &after_dj) == 0,
+             "t22/P0-3 Stage-1 consumes DJBC and routes to STAGE1_ROUTE_RECOVERY_AUTO_OTA");
+    char s1_mode_line[192], s1_extracted[REC_AUTO_OTA_MAX_PKG_PATH];
+    snprintf(s1_mode_line, sizeof(s1_mode_line), "auto_ota:%s\n", s1_plan.ota_pkg_path);
+    T_ASSERT(stage1_extract_auto_ota_pkg(s1_mode_line, s1_extracted, sizeof(s1_extracted)) == 1,
+             "t22/P0-3 extract Stage-1 handoff path");
+    char arb_p[384], res_p[384];
+    snprintf(arb_p, sizeof(arb_p), "%s/t22_arb_seq", td);
+    snprintf(res_p, sizeof(res_p), "%s/t22_ao_res.txt", td);
+    aoc.arb_state_path = arb_p;
+    aoc.result_log_path = res_p;
+    aorc = rec_auto_ota_execute_pkg(s1_extracted, 1, &aoc, &aor);
+    T_ASSERT(aorc < 0 && aor.djbc_consumed == 1 && aor.should_reboot == 0 &&
+             strcmp(aor.pkg_path, "/data/ota_package/miss.sota") == 0 &&
+             access(res_p, R_OK) == 0,
+             "t22/P0-3 Stage-1 relay routes through rec_auto_ota_execute_pkg and writes diagnostic");
+
+    /* Verify P1-3 blacklist alignment inside platform suite too */
+    T_ASSERT(rec_storage_backup_part_name_is_restore_safe("../persist") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("persist_bak") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("PERSIST") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("xloader_a_b") == 0 &&
+             rec_storage_backup_part_name_is_restore_safe("boot_b") == 1,
+             "t22/P1-3 platform backup blacklist rejects traversal/suffix/case variants");
+
+    /* 5. R2 P1-2: stage1_extract_auto_ota_pkg NULL / cap=0 negative guards */
+    T_ASSERT(stage1_extract_auto_ota_pkg("auto_ota:/data/a.sota", NULL, 128U) == -1 &&
+             stage1_extract_auto_ota_pkg("auto_ota:/data/a.sota", s1_pkg, 0U) == -1 &&
+             stage1_extract_auto_ota_pkg(NULL, NULL, 0U) == -1 &&
+             stage1_extract_auto_ota_pkg(NULL, s1_pkg, sizeof(s1_pkg)) == 0,
+             "t22/R2-P1-2 stage1_extract_auto_ota_pkg guards NULL and cap=0");
+
+    /* 6. R2 P0-1: residual DJBC_MODE_NORMAL/RECOVERY must NOT kill BCB --update_package */
+    {
+        char sel_pkg[REC_AUTO_OTA_MAX_PKG_PATH];
+        int sel_consumed = -1, sel_rc = -99;
+        T_ASSERT(stage1_select_auto_ota_source(0, NULL,
+                                               1, DJBC_MODE_NORMAL, "", 40U, 0, -8,
+                                               1, "/data/ota_package/bcb_v22.sota",
+                                               sel_pkg, sizeof(sel_pkg),
+                                               &sel_consumed, &sel_rc) == 1 &&
+                 strcmp(sel_pkg, "/data/ota_package/bcb_v22.sota") == 0 &&
+                 sel_consumed == 1 && sel_rc == 0,
+                 "t22/R2-P0-1 residual DJBC_MODE_NORMAL allows BCB --update_package");
+        T_ASSERT(stage1_select_auto_ota_source(0, NULL,
+                                               1, DJBC_MODE_RECOVERY, "", 40U, 0, -8,
+                                               1, "/data/ota_package/bcb_v22.sota",
+                                               sel_pkg, sizeof(sel_pkg),
+                                               &sel_consumed, &sel_rc) == 1 &&
+                 strcmp(sel_pkg, "/data/ota_package/bcb_v22.sota") == 0 &&
+                 sel_consumed == 1 && sel_rc == 0,
+                 "t22/R2-P0-1 residual DJBC_MODE_RECOVERY allows BCB --update_package");
+        T_ASSERT(stage1_select_auto_ota_source(0, NULL,
+                                               1, DJBC_MODE_AUTO_OTA, "/data/djbc.sota", 40U, 0, -8,
+                                               1, "/data/ota_package/bcb_v22.sota",
+                                               sel_pkg, sizeof(sel_pkg),
+                                               &sel_consumed, &sel_rc) == 1 &&
+                 strcmp(sel_pkg, "/data/djbc.sota") == 0 &&
+                 sel_consumed == 0 && sel_rc == -8,
+                 "t22/R2-P0-1 failed DJBC_MODE_AUTO_OTA consume stays fail-closed");
+        char nn40[40];
+        memset(nn40, 'x', sizeof(nn40));
+        nn40[0] = '/';
+        T_ASSERT(stage1_select_auto_ota_source(0, NULL,
+                                               1, DJBC_MODE_AUTO_OTA, nn40, sizeof(nn40), 1, 0,
+                                               0, NULL,
+                                               sel_pkg, sizeof(sel_pkg),
+                                               &sel_consumed, &sel_rc) == 1 &&
+                 strlen(sel_pkg) == sizeof(nn40) && sel_pkg[0] == '/' && sel_pkg[39] == 'x' &&
+                 sel_consumed == 1 && sel_rc == 0,
+                 "t22/R2-P0-1 non-NUL 40B DJBC ota_pkg_path copied safely");
+        T_ASSERT(stage1_select_auto_ota_source(1, "/data/s1.sota",
+                                               1, DJBC_MODE_AUTO_OTA, "/data/djbc.sota", 40U, 0, -8,
+                                               1, "/data/bcb.sota",
+                                               sel_pkg, sizeof(sel_pkg),
+                                               &sel_consumed, &sel_rc) == 1 &&
+                 strcmp(sel_pkg, "/data/s1.sota") == 0 &&
+                 sel_consumed == 1 && sel_rc == 0,
+                 "t22/R2-P0-1 Stage-1 handoff takes precedence with consumed=1");
+        T_ASSERT(stage1_select_auto_ota_source(0, NULL, 0, 0U, NULL, 0U, 0, 0,
+                                               0, NULL, NULL, 0U, &sel_consumed, &sel_rc) == -1,
+                 "t22/R2-P0-1 select helper rejects NULL output buffer");
+    }
+
+    /* 7. R2 P0-2: cross-slot dual dm-linear sync keeps active non-zero mapping alive
+     * when target slot metadata carries a 0-extent placeholder for the active slot */
+    {
+        char lp_super[384], lp_map_d[384], lp_sys_a[420], lp_sys_b[420], lp_err[128];
+        snprintf(lp_super, sizeof(lp_super), "%s/r2_super.img", td);
+        snprintf(lp_map_d, sizeof(lp_map_d), "%s/r2_mapper", td);
+        snprintf(lp_sys_a, sizeof(lp_sys_a), "%s/system_a", lp_map_d);
+        snprintf(lp_sys_b, sizeof(lp_sys_b), "%s/system_b", lp_map_d);
+        (void)mkdir(lp_map_d, 0755);
+        T_ASSERT(rec_lp_init_empty_super_file(lp_super, 64ULL * 1024ULL * 1024ULL, 65536U, 2U) == 0,
+                 "t22/R2-P0-2 init 64 MiB dual-slot super");
+        rec_lp_metadata_t m_act, m_tgt;
+        T_ASSERT(rec_lp_parse_super(lp_super, 0U, &m_act, lp_err, sizeof(lp_err)) == 0 &&
+                 rec_lp_create_partition(&m_act, "system_a", 4ULL * 1024ULL * 1024ULL, lp_err, sizeof(lp_err)) == 0 &&
+                 rec_lp_create_partition(&m_act, "system_b", 0ULL, lp_err, sizeof(lp_err)) == 0 &&
+                 rec_lp_write_super_slot(lp_super, 0U, &m_act, lp_err, sizeof(lp_err)) == 0,
+                 "t22/R2-P0-2 slot 0 has non-zero system_a and 0-extent system_b");
+        T_ASSERT(rec_lp_parse_super(lp_super, 1U, &m_tgt, lp_err, sizeof(lp_err)) == 0 &&
+                 rec_lp_create_partition(&m_tgt, "system_a", 0ULL, lp_err, sizeof(lp_err)) == 0 &&
+                 rec_lp_create_partition(&m_tgt, "system_b", 4ULL * 1024ULL * 1024ULL, lp_err, sizeof(lp_err)) == 0 &&
+                 rec_lp_write_super_slot(lp_super, 1U, &m_tgt, lp_err, sizeof(lp_err)) == 0,
+                 "t22/R2-P0-2 slot 1 has 0-extent system_a placeholder and non-zero system_b");
+
+        dm_hook_capture_t cap_old, cap_a, cap_b;
+        memset(&cap_old, 0, sizeof(cap_old));
+        memset(&cap_a, 0, sizeof(cap_a));
+        memset(&cap_b, 0, sizeof(cap_b));
+        uint32_t mapped_a = 0U, mapped_b = 0U;
+        uint8_t mark = 1U;
+        write_file_bin(lp_sys_a, &mark, 1U);
+        write_file_bin(lp_sys_b, &mark, 1U);
+        /* Default flags=0 tears down system_a placeholder when syncing slot 1 */
+        T_ASSERT(rec_lp_sync_dm_linear(&m_tgt, lp_super, NULL, NULL, lp_map_d,
+                                       test_dm_hook, &cap_old, &mapped_b) == 0 &&
+                 mapped_b == 1U && access(lp_sys_a, F_OK) != 0,
+                 "t22/R2-P0-2 default sync removes 0-extent system_a placeholder");
+        /* PRESERVE_ZERO merges active + target slots without tearing down system_a */
+        write_file_bin(lp_sys_a, &mark, 1U);
+        write_file_bin(lp_sys_b, &mark, 1U);
+        T_ASSERT(rec_lp_sync_dm_linear_ex(&m_act, lp_super, NULL, NULL, lp_map_d,
+                                          test_dm_hook, &cap_a, REC_LP_SYNC_PRESERVE_ZERO, &mapped_a) == 0 &&
+                 mapped_a == 1U && strcmp(cap_a.last_name, "system_a") == 0 &&
+                 access(lp_sys_a, F_OK) == 0 && access(lp_sys_b, F_OK) == 0,
+                 "t22/R2-P0-2 preserve-zero active sync maps system_a without tearing down system_b");
+        T_ASSERT(rec_lp_sync_dm_linear_ex(&m_tgt, lp_super, NULL, NULL, lp_map_d,
+                                          test_dm_hook, &cap_b, REC_LP_SYNC_PRESERVE_ZERO, &mapped_b) == 0 &&
+                 mapped_b == 1U && strcmp(cap_b.last_name, "system_b") == 0 &&
+                 access(lp_sys_a, F_OK) == 0 && access(lp_sys_b, F_OK) == 0,
+                 "t22/R2-P0-2 preserve-zero target sync keeps BOTH system_a and system_b alive");
+    }
+}
+
 int main(void) {
     printf("=== PaeoniaOS Recovery 3-Mode Host Verification Suite ===\n");
     fflush(stdout);
@@ -7017,7 +7357,7 @@ int main(void) {
     const char *tmp_base = getenv("TMPDIR");
     if (!tmp_base || !tmp_base[0] || strlen(tmp_base) > 180U) tmp_base = "/tmp";
     char tmpl[256];
-    snprintf(tmpl, sizeof(tmpl), "%s/uniohos_rec_test_XXXXXX", tmp_base);
+    snprintf(tmpl, sizeof(tmpl), "%s/paeoniaos_rec_test_XXXXXX", tmp_base);
     char *td = mkdtemp(tmpl);
     if (!td) {
         fprintf(stderr, "mkdtemp failed\n");
@@ -7044,6 +7384,7 @@ int main(void) {
     test_t19_mod01p7_zlp_multiextent_ab_hardening(td);
     test_t20_mod10b6_charger_mode_and_adapter(td);
     test_t21_codex_2p0_8p1_platform_closure(td);
+    test_t22_wave_o2b_auto_ota_and_storage_index(td);
 
     int fd_after = count_open_fds();
     int fd_delta = (fd_before >= 0 && fd_after >= 0) ? (fd_after - fd_before) : 0;

@@ -227,6 +227,109 @@ PATCHED_CONFIGURED_WORDS: tuple[int, ...] = (
     0xB4FFEEC8,  # 133f0: cbz  x8, 0x131c8
 )
 
+# NEW-K 2C-2: vendor_b:/lib64/passthrough/indirect/libusb_ddk_device.z.so
+# UsbFnAdapterOpenFn (0x9d64..0x9e28) opens Huawei's out-of-tree "/dev/usbfn" 30x with
+# 100ms usleep (3,004ms block per USB toggle on Linux 6.18.67 where /dev/usbfn returns ENOENT).
+# Patch 0x9d94..0x9dd4 in-place (zero trampolines, zero size change):
+#   - open() >= 0 -> fdsan tag + return fd (unchanged)
+#   - open() < 0 && errno == ENOENT (2) -> immediate jump to HiLog + return -1 (<0.1ms)
+#   - open() < 0 && errno != ENOENT -> preserve bounded 30x retry with 50ms usleep
+DDK_VA_OPENFN_HEAD = 0x9D78
+DDK_VA_OPENFN_BODY = 0x9D94
+DDK_VA_OPENFN_TAIL = 0x9DD8
+DDK_VA_OPEN_PLT = 0x14DD0
+DDK_VA_USLEEP_PLT = 0x14E00
+DDK_VA_ERRNO_PLT = 0x14E50
+DDK_VA_HILOG_PLT = 0x14D20
+
+DDK_ANCHOR_OPEN_PLT_WORDS: tuple[int, ...] = (
+    0xD0000010,  # 14dd0: adrp x16, 0x16000
+    0xF9425211,  # 14dd4: ldr  x17, [x16, #0x4a0]
+    0x91128210,  # 14dd8: add  x16, x16, #0x4a0
+    0xD61F0220,  # 14ddc: br   x17
+)
+
+DDK_ANCHOR_USLEEP_PLT_WORDS: tuple[int, ...] = (
+    0xD0000010,  # 14e00: adrp x16, 0x16000
+    0xF9425E11,  # 14e04: ldr  x17, [x16, #0x4b8]
+    0x9112E210,  # 14e08: add  x16, x16, #0x4b8
+    0xD61F0220,  # 14e0c: br   x17
+)
+
+DDK_ANCHOR_ERRNO_PLT_WORDS: tuple[int, ...] = (
+    0xD0000010,  # 14e50: adrp x16, 0x16000
+    0xF9427211,  # 14e54: ldr  x17, [x16, #0x4e0]
+    0x91138210,  # 14e58: add  x16, x16, #0x4e0
+    0xD61F0220,  # 14e5c: br   x17
+)
+
+DDK_ANCHOR_HILOG_PLT_WORDS: tuple[int, ...] = (
+    0xD0000010,  # 14d20: adrp x16, 0x16000
+    0xF9422611,  # 14d24: ldr  x17, [x16, #0x448]
+    0x91112210,  # 14d28: add  x16, x16, #0x448
+    0xD61F0220,  # 14d2c: br   x17
+)
+
+DDK_ANCHOR_OPENFN_HEAD_WORDS: tuple[int, ...] = (
+    0x528003D5,  # 9d78: mov  w21, #0x1e (30)
+    0xD0FFFFD4,  # 9d7c: adrp x20, 0x3000
+    0x91372E94,  # 9d80: add  x20, x20, #0xdcb ("/dev/usbfn")
+    0xAA1403E0,  # 9d84: mov  x0, x20
+    0x52800041,  # 9d88: mov  w1, #0x2 (O_RDWR)
+    0x94002C11,  # 9d8c: bl   0x14dd0 <open@plt>
+    0x2A0003F3,  # 9d90: mov  w19, w0
+)
+
+DDK_ANCHOR_OPENFN_TAIL_WORDS: tuple[int, ...] = (
+    0x52800060,  # 9dd8: mov  w0, #0x3
+    0x528000C1,  # 9ddc: mov  w1, #0x6
+    0x72A1A002,  # 9de0: movk w2, #0xd00, lsl #16
+    0xB9401104,  # 9de4: ldr  w4, [x8, #0x10]
+    0x4B0900C5,  # 9de8: sub  w5, w6, w9
+    0x94002BCD,  # 9dec: bl   0x14d20 <HiLogPrintDictNew@plt>
+    0x14000009,  # 9df0: b    0x9e14
+)
+
+DDK_ORIG_OPENFN_BODY_WORDS: tuple[int, ...] = (
+    0x7100041F,  # 9d94: cmp  w0, #0x1
+    0x540002EA,  # 9d98: b.ge 0x9df4
+    0x5290D400,  # 9d9c: mov  w0, #0x86a0
+    0x72A00020,  # 9da0: movk w0, #0x1, lsl #16 (100000 us)
+    0x94002C17,  # 9da4: bl   0x14e00 <usleep@plt>
+    0x710006B5,  # 9da8: subs w21, w21, #0x1
+    0x54FFFEC1,  # 9dac: b.ne 0x9d84
+    0x36F80333,  # 9db0: tbz  w19, #0x1f, 0x9e14
+    0xB0000068,  # 9db4: adrp x8, 0x16000
+    0xB0000069,  # 9db8: adrp x9, 0x16000
+    0x90FFFFC6,  # 9dbc: adrp x6, 0x1000
+    0x911954C6,  # 9dc0: add  x6, x6, #0x655 ("func not alloc")
+    0x5284A302,  # 9dc4: mov  w2, #0x2518
+    0xD503201F,  # 9dc8: nop
+    0x70FD0A23,  # 9dcc: adr  x3, 0x3f13 ("adapter_if")
+    0xF941FD08,  # 9dd0: ldr  x8, [x8, #0x3f8]
+    0xF9420129,  # 9dd4: ldr  x9, [x9, #0x400]
+)
+
+DDK_PATCHED_OPENFN_BODY_WORDS: tuple[int, ...] = (
+    0x7100001F,  # 9d94: cmp  w0, #0x0  (fd >= 0 success -> 0x9df4)
+    0x540002EA,  # 9d98: b.ge 0x9df4
+    0x94002C2D,  # 9d9c: bl   0x14e50 <__errno_location@plt>
+    0xB9400008,  # 9da0: ldr  w8, [x0]
+    0x7100091F,  # 9da4: cmp  w8, #0x2  (ENOENT == 2 on Linux/OHOS AArch64)
+    0x540000A0,  # 9da8: b.eq 0x9dbc    (fast-fail on absent /dev/usbfn in <0.1ms)
+    0x52986A00,  # 9dac: mov  w0, #0xc350 (50000 us for non-ENOENT transient retry)
+    0x94002C14,  # 9db0: bl   0x14e00 <usleep@plt>
+    0x710006B5,  # 9db4: subs w21, w21, #0x1
+    0x54FFFE61,  # 9db8: b.ne 0x9d84
+    0xB0000068,  # 9dbc: adrp x8, 0x16000
+    0x90FFFFC6,  # 9dc0: adrp x6, 0x1000
+    0x911954C6,  # 9dc4: add  x6, x6, #0x655 ("func not alloc")
+    0x5284A302,  # 9dc8: mov  w2, #0x2518
+    0x70FD0A23,  # 9dcc: adr  x3, 0x3f13 ("adapter_if", unchanged PC)
+    0xF9420109,  # 9dd0: ldr  x9, [x8, #0x400]
+    0xF941FD08,  # 9dd4: ldr  x8, [x8, #0x3f8]
+)
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -369,6 +472,99 @@ def patch_libusb_pnp_manager_bytes(data: bytes) -> tuple[bytes, dict[str, Any]]:
     }
 
 
+def patch_libusb_ddk_device_bytes(data: bytes) -> tuple[bytes, dict[str, Any]]:
+    delta = _elf64_text_va_to_off_delta(data)
+    off_body = DDK_VA_OPENFN_BODY - delta
+
+    for va, expected, label in (
+        (DDK_VA_OPEN_PLT, DDK_ANCHOR_OPEN_PLT_WORDS, "open@plt"),
+        (DDK_VA_USLEEP_PLT, DDK_ANCHOR_USLEEP_PLT_WORDS, "usleep@plt"),
+        (DDK_VA_ERRNO_PLT, DDK_ANCHOR_ERRNO_PLT_WORDS, "__errno_location@plt"),
+        (DDK_VA_HILOG_PLT, DDK_ANCHOR_HILOG_PLT_WORDS, "HiLogPrintDictNew@plt"),
+        (DDK_VA_OPENFN_HEAD, DDK_ANCHOR_OPENFN_HEAD_WORDS, "UsbFnAdapterOpenFn head"),
+        (DDK_VA_OPENFN_TAIL, DDK_ANCHOR_OPENFN_TAIL_WORDS, "UsbFnAdapterOpenFn tail"),
+    ):
+        got = _read_words_checked(data, va, delta, len(expected), f"libusb_ddk_device {label}")
+        if got != expected:
+            raise ValueError(f"libusb_ddk_device.z.so {label} anchor mismatch at 0x{va:x}")
+
+    got_body = _read_words_checked(
+        data, DDK_VA_OPENFN_BODY, delta, len(DDK_ORIG_OPENFN_BODY_WORDS), "UsbFnAdapterOpenFn body"
+    )
+    if got_body == DDK_PATCHED_OPENFN_BODY_WORDS:
+        status = "already_patched"
+        out = bytes(data)
+    elif got_body == DDK_ORIG_OPENFN_BODY_WORDS:
+        buf = bytearray(data)
+        struct.pack_into(
+            f"<{len(DDK_PATCHED_OPENFN_BODY_WORDS)}I",
+            buf,
+            off_body,
+            *DDK_PATCHED_OPENFN_BODY_WORDS,
+        )
+        out = bytes(buf)
+        status = "patched"
+    else:
+        raise ValueError(
+            f"libusb_ddk_device.z.so UsbFnAdapterOpenFn body mismatch at 0x{DDK_VA_OPENFN_BODY:x}: "
+            f"{[hex(w) for w in got_body[:6]]}"
+        )
+
+    assert struct.unpack_from(f"<{len(DDK_PATCHED_OPENFN_BODY_WORDS)}I", out, off_body) == DDK_PATCHED_OPENFN_BODY_WORDS
+    return out, {
+        "status": status,
+        "patch_revision": "v1",
+        "text_va_minus_off": delta,
+        "input_sha256": sha256_bytes(data),
+        "output_sha256": sha256_bytes(out),
+        "bytes": len(out),
+        "va_openfn_body": hex(DDK_VA_OPENFN_BODY),
+        "contract": "open('/dev/usbfn') ENOENT -> fast-fail <0.1ms; non-ENOENT -> bounded 30x50ms retry",
+    }
+
+
+def _find_child_node_opt(parent: dict[str, Any], name: str) -> dict[str, Any] | None:
+    for it in parent["items"]:
+        if it[0] == "node" and it[1]["name"] == name:
+            return it[1]
+    return None
+
+
+def _patch_usbfn_ssp_desc_list(usbfn: dict[str, Any]) -> dict[str, list[str]]:
+    changes: dict[str, list[str]] = {}
+    usb_cfgs = _find_child_node_opt(usbfn, "UsbConfigs")
+    if usb_cfgs is None:
+        return changes
+    cfg_list = _get_attr(usb_cfgs, "configList")
+    if cfg_list is not None and cfg_list[0] == "arr":
+        cfg_names = [e[1] for e in cfg_list[1] if e[0] == "str"]
+    else:
+        cfg_names = [it[1]["name"] for it in usb_cfgs["items"] if it[0] == "node"]
+    for cfg_name in cfg_names:
+        cfg_node = _find_child_node_opt(usb_cfgs, cfg_name)
+        if cfg_node is None:
+            continue
+        fn_list = _get_attr(cfg_node, "functionList")
+        if fn_list is not None and fn_list[0] == "arr":
+            fn_names = [e[1] for e in fn_list[1] if e[0] == "str"]
+        else:
+            fn_names = [it[1]["name"] for it in cfg_node["items"] if it[0] == "node"]
+        for fn_name in fn_names:
+            fn_node = _find_child_node_opt(cfg_node, fn_name)
+            if fn_node is None or _get_attr(fn_node, "sspDescList") is not None:
+                continue
+            ss_attr = _get_attr(fn_node, "ssDescList")
+            if ss_attr is None or ss_attr[0] != "arr" or not ss_attr[1]:
+                continue
+            elems = list(ss_attr[1])
+            for e in elems:
+                if e[0] != "str" or _find_child_node_opt(fn_node, e[1]) is None:
+                    raise ValueError(f"Invalid ssDescList ref {e!r} under {cfg_name}/{fn_name}")
+            fn_node["items"].append(("attr", "sspDescList", ("arr", elems)))
+            changes[f"{cfg_name}/{fn_name}"] = [e[1] for e in elems]
+    return changes
+
+
 def _find_child_node(parent: dict[str, Any], name: str) -> dict[str, Any]:
     for it in parent["items"]:
         if it[0] == "node" and it[1]["name"] == name:
@@ -394,7 +590,7 @@ def _get_attr(node: dict[str, Any], attr_name: str) -> Any:
     return None
 
 
-def patch_hdf_default_hcb_usb_bytes(data: bytes) -> tuple[bytes, dict[str, Any]]:
+def patch_hdf_default_hcb_usb_bytes(data: bytes, *, fix_ssp_desc: bool = True) -> tuple[bytes, dict[str, Any]]:
     codec = _load_hcb_codec()
     header, root = codec.parse_hcb(data)
     if codec._has_refs(root):
@@ -415,6 +611,7 @@ def patch_hdf_default_hcb_usb_bytes(data: bytes) -> tuple[bytes, dict[str, Any]]
         ),
         "udc_name": _set_or_append_str_attr(usbfn, "udc_name", UDC_NAME_DIJUN),
     }
+    ssp_desc_changes = _patch_usbfn_ssp_desc_list(usbfn) if fix_ssp_desc else {}
 
     out = codec.encode_hcb(header, root)
 
@@ -426,6 +623,12 @@ def patch_hdf_default_hcb_usb_bytes(data: bytes) -> tuple[bytes, dict[str, Any]]
     assert _get_attr(pnp2, "gadget_uevent_path") == ("str", GADGET_UEVENT_PATH_DIJUN)
     assert _get_attr(pnp2, "usb_accessory_uevent_path") == ("str", USB_ACCESSORY_UEVENT_PATH_DIJUN)
     assert _get_attr(usbfn2, "udc_name") == ("str", UDC_NAME_DIJUN)
+    if ssp_desc_changes:
+        cfgs2 = _find_child_node(usbfn2, "UsbConfigs")
+        for key, expected_list in ssp_desc_changes.items():
+            cfg_name, fn_name = key.split("/", 1)
+            fn2 = _find_child_node(_find_child_node(cfgs2, cfg_name), fn_name)
+            assert _get_attr(fn2, "sspDescList") == ("arr", [("str", x) for x in expected_list])
 
     # Verify required dijun preloads (audio_device=2, audio_pnp_device=2, consumerir=0) stayed intact
     for path_tuple, expect_preload in codec.REQUIRED_DIJUN_DEVICE_PRELOADS:
@@ -456,6 +659,7 @@ def patch_hdf_default_hcb_usb_bytes(data: bytes) -> tuple[bytes, dict[str, Any]]
             "usb_accessory_uevent_path": USB_ACCESSORY_UEVENT_PATH_DIJUN,
             "udc_name": UDC_NAME_DIJUN,
         },
+        "ssp_desc_changes": ssp_desc_changes,
         "unrelated_nodes_preserved": len(orig_top) - 2,
     }
 
@@ -466,10 +670,18 @@ def main() -> int:
     ap.add_argument("--hcb-out", required=True, type=Path)
     ap.add_argument("--pnp-in", required=True, type=Path)
     ap.add_argument("--pnp-out", required=True, type=Path)
+    ap.add_argument("--ddk-in", type=Path, default=None)
+    ap.add_argument("--ddk-out", type=Path, default=None)
+    ap.add_argument("--no-fix-ssp-desc", action="store_true")
     ap.add_argument("--report-json", type=Path, default=None)
     args = ap.parse_args()
 
-    hcb_out, hcb_meta = patch_hdf_default_hcb_usb_bytes(args.hcb_in.read_bytes())
+    if (args.ddk_in is None) != (args.ddk_out is None):
+        ap.error("--ddk-in and --ddk-out must be provided together")
+
+    hcb_out, hcb_meta = patch_hdf_default_hcb_usb_bytes(
+        args.hcb_in.read_bytes(), fix_ssp_desc=not args.no_fix_ssp_desc
+    )
     args.hcb_out.parent.mkdir(parents=True, exist_ok=True)
     args.hcb_out.write_bytes(hcb_out)
     args.hcb_out.chmod(0o644)
@@ -479,7 +691,14 @@ def main() -> int:
     args.pnp_out.write_bytes(pnp_out)
     args.pnp_out.chmod(0o644)
 
-    rep = {"hdf_default_hcb": hcb_meta, "libusb_pnp_manager": pnp_meta}
+    rep: dict[str, Any] = {"hdf_default_hcb": hcb_meta, "libusb_pnp_manager": pnp_meta}
+    if args.ddk_in is not None and args.ddk_out is not None:
+        ddk_out, ddk_meta = patch_libusb_ddk_device_bytes(args.ddk_in.read_bytes())
+        args.ddk_out.parent.mkdir(parents=True, exist_ok=True)
+        args.ddk_out.write_bytes(ddk_out)
+        args.ddk_out.chmod(0o644)
+        rep["libusb_ddk_device"] = ddk_meta
+
     if args.report_json:
         args.report_json.parent.mkdir(parents=True, exist_ok=True)
         args.report_json.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")

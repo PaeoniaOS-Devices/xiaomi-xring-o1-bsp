@@ -261,6 +261,81 @@ def test_v2_encodings_and_synthetic_matrix(mod) -> None:
     print("PASS: T1b v2 ARM64 encodings, ENOENT fail-closed semantics & synthetic v0/v1/v2 + negative matrix")
 
 
+def _enc_bne(pc: int, target: int) -> int:
+    imm19 = (target - pc) >> 2
+    assert -(1 << 18) <= imm19 < (1 << 18)
+    return 0x54000001 | ((imm19 & 0x7FFFF) << 5)
+
+
+def _build_synthetic_ddk_elf(mod, *, patched: bool) -> bytes:
+    delta = 0x1000
+    text_va = 0x7000
+    text_off = text_va - delta
+    text_sz = 0xF000  # covers up to VA 0x16000
+    shstr = b"\x00.shstrtab\x00.text\x00"
+    shstr_off = text_off + text_sz
+    shoff = (shstr_off + len(shstr) + 7) & ~7
+    total = shoff + 3 * 64
+    buf = bytearray(total)
+    buf[0:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", buf, 16, 3, 183, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 1)
+    buf[shstr_off : shstr_off + len(shstr)] = shstr
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 64, 1, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 128, 11, 1, 6, text_va, text_off, text_sz, 0, 0, 4096, 0)
+
+    def put(va: int, words: tuple[int, ...]) -> None:
+        struct.pack_into(f"<{len(words)}I", buf, va - delta, *words)
+
+    put(mod.DDK_VA_OPEN_PLT, mod.DDK_ANCHOR_OPEN_PLT_WORDS)
+    put(mod.DDK_VA_USLEEP_PLT, mod.DDK_ANCHOR_USLEEP_PLT_WORDS)
+    put(mod.DDK_VA_ERRNO_PLT, mod.DDK_ANCHOR_ERRNO_PLT_WORDS)
+    put(mod.DDK_VA_HILOG_PLT, mod.DDK_ANCHOR_HILOG_PLT_WORDS)
+    put(mod.DDK_VA_OPENFN_HEAD, mod.DDK_ANCHOR_OPENFN_HEAD_WORDS)
+    put(mod.DDK_VA_OPENFN_TAIL, mod.DDK_ANCHOR_OPENFN_TAIL_WORDS)
+    put(
+        mod.DDK_VA_OPENFN_BODY,
+        mod.DDK_PATCHED_OPENFN_BODY_WORDS if patched else mod.DDK_ORIG_OPENFN_BODY_WORDS,
+    )
+    return bytes(buf)
+
+
+def test_ddk_openfn_encodings_and_synthetic_matrix(mod) -> None:
+    w = mod.DDK_PATCHED_OPENFN_BODY_WORDS
+    assert w[0] == 0x7100001F  # cmp w0, #0
+    assert w[1] == 0x540002EA  # b.ge 0x9df4
+    assert w[2] == _enc_bl(0x9D9C, mod.DDK_VA_ERRNO_PLT)
+    assert w[3] == 0xB9400008  # ldr w8, [x0]
+    assert w[4] == 0x7100091F  # cmp w8, #2 (ENOENT)
+    assert w[5] == _enc_beq(0x9DA8, 0x9DBC)
+    assert w[6] == 0x52986A00  # mov w0, #0xc350 (50000 us)
+    assert w[7] == _enc_bl(0x9DB0, mod.DDK_VA_USLEEP_PLT)
+    assert w[8] == 0x710006B5  # subs w21, w21, #1
+    assert w[9] == _enc_bne(0x9DB8, 0x9D84)
+    assert w[14] == mod.DDK_ORIG_OPENFN_BODY_WORDS[14]  # adr x3, 0x3f13 at unchanged PC 0x9dcc
+
+    elf_orig = _build_synthetic_ddk_elf(mod, patched=False)
+    out1, m1 = mod.patch_libusb_ddk_device_bytes(elf_orig)
+    out2, _ = mod.patch_libusb_ddk_device_bytes(elf_orig)
+    out3, m3 = mod.patch_libusb_ddk_device_bytes(out1)
+    assert out1 == out2 == out3 == _build_synthetic_ddk_elf(mod, patched=True)
+    assert m1["status"] == "patched" and m3["status"] == "already_patched"
+
+    for va in (
+        mod.DDK_VA_OPEN_PLT,
+        mod.DDK_VA_USLEEP_PLT,
+        mod.DDK_VA_ERRNO_PLT,
+        mod.DDK_VA_HILOG_PLT,
+        mod.DDK_VA_OPENFN_HEAD,
+        mod.DDK_VA_OPENFN_BODY,
+        mod.DDK_VA_OPENFN_TAIL,
+    ):
+        bad = bytearray(elf_orig)
+        struct.pack_into("<I", bad, va - 0x1000, 0xD503201F)
+        _expect_value_error(lambda b=bytes(bad): mod.patch_libusb_ddk_device_bytes(b), f"ddk tampered 0x{va:x}")
+
+    print("PASS: T1c libusb_ddk_device UsbFnAdapterOpenFn ENOENT fast-fail encodings & synthetic matrix")
+
+
 def test_real_vendor_hcb_and_pnp(mod) -> None:
     env_hcb = os.environ.get("DIJUN_TEST_HDF_HCB")
     env_pnp = os.environ.get("DIJUN_TEST_PNP_SO")
@@ -283,8 +358,16 @@ def test_real_vendor_hcb_and_pnp(mod) -> None:
     assert hmeta1["patched"]["gadget_state_path"] == "/sys/class/udc/e1ac0000.dwc3/state"
     assert hmeta1["patched"]["gadget_uevent_path"] == "/devices/virtual/android_usb/android"
     assert hmeta1["patched"]["usb_accessory_uevent_path"] == "/devices/virtual/misc/usb_accessory"
-    hcb3, _ = mod.patch_hdf_default_hcb_usb_bytes(hcb1)
+    hcb3, hmeta3 = mod.patch_hdf_default_hcb_usb_bytes(hcb1)
     assert hcb3 == hcb1
+    assert hmeta3["ssp_desc_changes"] == {}
+    if hmeta1["ssp_desc_changes"]:
+        assert set(hmeta1["ssp_desc_changes"].keys()) == {
+            "config_1/func_ecm",
+            "config_1/func_acm",
+            "config_1/func_mtp",
+            "config_1/func_ptp",
+        }
 
     # Negative: corrupted HCB magic rejected
     try:
@@ -375,15 +458,56 @@ def test_real_vendor_hcb_and_pnp(mod) -> None:
             shutil.rmtree(td, ignore_errors=True)
 
     print(
-        f"PASS: T2 real hdf_default.hcb ({hmeta1['unrelated_nodes_preserved']} unrelated nodes preserved) "
+        f"PASS: T2 real hdf_default.hcb ({hmeta1['unrelated_nodes_preserved']} unrelated nodes preserved, "
+        f"ssp_desc_added={len(hmeta1['ssp_desc_changes'])}) "
         f"& libusb_pnp_manager.z.so R1==R2 + llvm-objdump verified"
     )
+
+    env_ddk = os.environ.get("DIJUN_TEST_DDK_SO")
+    ddk_raw = None
+    if env_ddk and Path(env_ddk).is_file():
+        ddk_raw = Path(env_ddk).read_bytes()
+    elif VENDOR_IMG.is_file() and DUMP_EROFS.is_file():
+        ddk_raw = subprocess.check_output(
+            [str(DUMP_EROFS), "--cat", "--path=/lib64/passthrough/indirect/libusb_ddk_device.z.so", str(VENDOR_IMG)]
+        )
+    if ddk_raw is not None:
+        ddk1, dm1 = mod.patch_libusb_ddk_device_bytes(ddk_raw)
+        ddk2, _ = mod.patch_libusb_ddk_device_bytes(ddk_raw)
+        ddk3, dm3 = mod.patch_libusb_ddk_device_bytes(ddk1)
+        assert ddk1 == ddk2 == ddk3
+        assert len(ddk1) == len(ddk_raw)
+        assert dm1["status"] in ("patched", "already_patched")
+        assert dm3["status"] == "already_patched"
+        if LLVM_OBJDUMP.is_file():
+            td = Path(tempfile.mkdtemp(prefix="test_usbddk_", dir=str(_tmp_parent())))
+            try:
+                so_p = td / "libusb_ddk_device.z.so"
+                so_p.write_bytes(ddk1)
+                dis = subprocess.check_output(
+                    [str(LLVM_OBJDUMP), "-d", "--start-address=0x9d90", "--stop-address=0x9df4", str(so_p)],
+                    text=True,
+                )
+                assert "cmp\tw0, #0x0" in dis
+                assert "bl\t0x14e50 <__errno_location@plt>" in dis
+                assert "cmp\tw8, #0x2" in dis
+                assert "b.eq\t0x9dbc" in dis
+                assert "mov\tw0, #0xc350" in dis
+                assert "bl\t0x14e00 <usleep@plt>" in dis
+                assert "adr\tx3, 0x3f13" in dis
+                assert "ldr\tx9, [x8, #0x400]" in dis
+                assert "ldr\tx8, [x8, #0x3f8]" in dis
+                assert "bl\t0x14d20 <HiLogPrintDictNew@plt>" in dis
+            finally:
+                shutil.rmtree(td, ignore_errors=True)
+        print("PASS: T3 real libusb_ddk_device.z.so R1==R2 + idempotent + llvm-objdump verified")
 
 
 def main() -> int:
     mod = load_tool()
     test_instruction_semantics()
     test_v2_encodings_and_synthetic_matrix(mod)
+    test_ddk_openfn_encodings_and_synthetic_matrix(mod)
     test_real_vendor_hcb_and_pnp(mod)
     print("TEST_PATCH_USB_HOST_PNP_AND_HCB=PASS")
     return 0

@@ -1,0 +1,26 @@
+{
+  "enabled": false,
+  "forbid_anco": true,
+  "forbid_persist_frp": true,
+  "unlocked_bl_fail_closed": true,
+  "rotation_period_sec": 900,
+  "tx_power_dbm": -4,
+  "adv_interval_ms": 2000,
+  "battery_reserve_pct": 3,
+  "max_armed_duration_sec": 86400,
+  "allowed_uids": [0, 1000],
+  "hci_profile": {
+    "verified_from_binary": true,
+    "transport_mode": "mt6639_stpbt_ioctl",
+    "opcode": "0xFD64",
+    "adv_disable_opcode": "0x2039",
+    "subcmd_set_params": 4,
+    "subcmd_load_eid": 5,
+    "subcmd_set_header": 6,
+    "subcmd_commit": 1,
+    "subcmd_clear": 0,
+    "subcmd_query": 0,
+    "adv_header_hex": "0201061816aafe40",
+    "provenance": "VERIFIED_OS4_libbluetooth_mtk_b8934b82+btmtk_uart_unify_020efaab"
+  }
+}

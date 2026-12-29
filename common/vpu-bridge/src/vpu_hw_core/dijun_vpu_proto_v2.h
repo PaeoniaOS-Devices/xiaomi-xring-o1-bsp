@@ -52,6 +52,8 @@ extern "C" {
 #define DIJUN_VPU_OP_RETURN_OUT_BUF   9u  /* Client finished rendering -> VCDecPictureConsumed */
 #define DIJUN_VPU_OP_UNREG_OUT_POOL  10u  /* Drain & retire old pool_gen after PortDisable */
 #define DIJUN_VPU_OP_QUERY_CAPS      11u  /* Full dynamic HW fuse capabilities (8K/P010/AV1/AFBC) */
+#define DIJUN_VPU_OP_SET_DYN_HDR_RPU    12u  /* Stage validated SpatialDap Vision NAL_UNSPEC62 RPU for next AU */
+#define DIJUN_VPU_OP_QUERY_THERMAL   13u  /* Query live dijun_xring_thermd DTPC-v1 action & ceilings */
 
 #define DIJUN_VPU_MAX_FDS           4u
 #define DIJUN_VPU_MAX_RPU_BYTES     4096u
@@ -76,8 +78,10 @@ extern "C" {
 
 /* Wire Frame & Pool Flags */
 #define DIJUN_VPU_FLAG_EOS             0x00000001u
+#define DIJUN_VPU_FLAG_THERMAL_STOP    0x00000004u /* Graceful stop signal from dijun_xring_thermd L4/critical overheat */
 #define DIJUN_VPU_FLAG_FORCE_IDR       0x00000008u
 #define DIJUN_VPU_FLAG_KEYFRAME        0x00000010u
+#define DIJUN_VPU_FLAG_THERMAL_THROTTLED 0x00000040u /* Bitrate/fps capped by dijun_xring_thermd L2/L3 ceiling */
 #define DIJUN_VPU_FLAG_CODECCFG        0x00000080u
 #define DIJUN_VPU_FLAG_ZEROCOPY_IOVA   0x00000400u
 #define DIJUN_VPU_FLAG_HDRS_ONLY       0x00000800u
@@ -128,6 +132,12 @@ extern "C" {
 #define DIJUN_VPU_MIN_BITRATE_BPS      100000u
 #define DIJUN_VPU_MAX_BITRATE_BPS_V2   240000000u
 #define DIJUN_VPU_MAX_BITRATE_BPS      DIJUN_VPU_MAX_BITRATE_BPS_V2
+#define DIJUN_VPU_ENC_MAX_WIDTH        8192u
+#define DIJUN_VPU_ENC_MAX_HEIGHT       4320u
+#define DIJUN_VPU_ENC_MAX_FPS          240u
+#define DIJUN_VPU_ENC_MAX_MB_PER_FRAME 138240u   /* 8192*4320 / 256 */
+#define DIJUN_VPU_ENC_MAX_MB_PER_SEC   7864320ULL /* Aligned with OS4.0.5.0 media_codecs_c2.xml */
+#define DIJUN_VPU_ENC_MAX_FRAME_BYTES  (128u * 1024u * 1024u) /* Matches dma_heap alloc cap */
 #define DIJUN_VPU_MAX_PKT_BYTES_V2     2883584u
 #define DIJUN_VPU_MAX_PKT_BYTES        DIJUN_VPU_MAX_PKT_BYTES_V2
 #define DIJUN_VPU_MAX_DEC_BS_BYTES_8K  4194304u
@@ -135,6 +145,7 @@ extern "C" {
 #define DIJUN_VPU_BACKEND_NONE          0u
 #define DIJUN_VPU_BACKEND_OS4_HW        1u
 #define DIJUN_VPU_BACKEND_VCMD_SW_CODEC 2u
+#define DIJUN_VPU_BACKEND_OSS_VCMD      3u
 
 /* ---- Verified Kernel VCMD & Memmap IOCTL constants ---- */
 #define DIJUN_HANTROENC_IOX_ASIC_ID         0x80086b03u
@@ -573,6 +584,26 @@ struct dijun_vpu_alloc_req {
     uint32_t reserved;
 };
 
+/* P0-3-C (R2): Backing heap classification returned in dijun_vpu_alloc_resp.heap_used
+ * and dijun_vpu_alloc_dmabuf_with_ops(..., out_heap_used).
+ * Wire-compatible uint32_t values (fail-closed backward compatibility):
+ *   0 = NONE / unknown (fail-safe cached for DMA_BUF_IOCTL_SYNC)
+ *   1 = LEGACY_DMA_HEAP (pre-P0-3-C servers returned 1u for both system-uncached and
+ *       cached /dev/dma_heap/system fallback; MUST fail-safe treat as cached = 1)
+ *   2 = memfd_create fallback (cached page-cache; META_FLAG_CACHED_HEAP = 1)
+ *   3 = /dev/dma_heap/system (cached DMA-BUF heap; META_FLAG_CACHED_HEAP = 1)
+ *   4 = /dev/dma_heap/system-uncached (explicit uncached DMA-BUF; META_FLAG_CACHED_HEAP = 0) */
+#define DIJUN_VPU_HEAP_NONE             0u
+#define DIJUN_VPU_HEAP_LEGACY_DMA_HEAP  1u
+#define DIJUN_VPU_HEAP_MEMFD            2u
+#define DIJUN_VPU_HEAP_SYSTEM_CACHED    3u
+#define DIJUN_VPU_HEAP_SYSTEM_UNCACHED  4u
+
+static inline int dijun_vpu_heap_is_cached(uint32_t heap_used)
+{
+    return (heap_used == DIJUN_VPU_HEAP_SYSTEM_UNCACHED) ? 0 : 1;
+}
+
 struct dijun_vpu_alloc_resp {
     uint32_t size;
     uint32_t heap_used;
@@ -746,6 +777,33 @@ struct dijun_vpu_flush_resp {
     uint32_t reserved;
 };
 
+struct dijun_vpu_set_dyn_hdr_rpu_req {
+    uint32_t session_id;
+    uint32_t profile;     /* 0 (match session), 81 (P8.1 PQ), or 84 (P8.4 HLG) */
+    uint32_t verify_crc;  /* 1 = strict CRC32/MPEG-2 + 0x80 terminator check */
+    uint32_t rpu_len;     /* Bytes immediately following this header (1..DIJUN_VPU_MAX_RPU_BYTES) */
+};
+
+struct dijun_vpu_set_dyn_hdr_rpu_resp {
+    uint32_t accepted;
+    uint32_t profile;
+    uint32_t rpu_len;
+    uint32_t reserved;
+};
+
+struct dijun_vpu_thermal_state_resp {
+    uint32_t action;          /* enum dijun_vpu_thermal_action */
+    uint32_t valid;
+    uint32_t thermd_alive;
+    int32_t  overall_level;
+    int32_t  soc_temp_mc;
+    int32_t  skin_temp_mc;
+    int32_t  batt_temp_mc;
+    uint32_t eff_bitrate_bps;
+    uint32_t eff_fps;
+    uint32_t flags;           /* DIJUN_VPU_FLAG_THERMAL_THROTTLED / DIJUN_VPU_FLAG_THERMAL_STOP */
+};
+
 struct dijun_vpu_sys_ops {
     int (*open_fn)(const char *path, int flags, ...);
     int (*ioctl_fn)(int fd, unsigned long req, void *arg);
@@ -788,6 +846,9 @@ _Static_assert(sizeof(struct dijun_vpu_return_buf_req) == 16u, "return_buf_req =
 _Static_assert(sizeof(struct dijun_vpu_unreg_pool_req) == 8u, "unreg_pool_req == 8B");
 _Static_assert(sizeof(struct dijun_vpu_process_resp) == 32u, "process_resp == 32B");
 _Static_assert(sizeof(struct dijun_vpu_process_resp_v2) == 72u, "process_resp_v2 == 72B");
+_Static_assert(sizeof(struct dijun_vpu_set_dyn_hdr_rpu_req) == 16u, "set_dyn_hdr_rpu_req == 16B");
+_Static_assert(sizeof(struct dijun_vpu_set_dyn_hdr_rpu_resp) == 16u, "set_dyn_hdr_rpu_resp == 16B");
+_Static_assert(sizeof(struct dijun_vpu_thermal_state_resp) == 40u, "thermal_state_resp == 40B");
 _Static_assert(offsetof(struct dijun_vpu_process_resp_v2, out_pool_gen) == 0x20u, "out_pool_gen @ +0x20");
 _Static_assert(offsetof(struct dijun_vpu_process_resp_v2, rpu_len) == 0x44u, "rpu_len @ +0x44");
 _Static_assert(DIJUN_VCDEC_DEC_CFG_OFFSET + DIJUN_VCDEC_SET_OFF_PPU0_TILED_MODE == 0x26cu,
@@ -802,6 +863,20 @@ _Static_assert(DIJUN_VCDEC_EMPTY_ERROR == -26, "DEC_EMPTY_ERROR == -26");
 _Static_assert(DIJUN_VCDEC_STREAM_PROFILE_NOT_SUPPORTED == -27, "DEC_STREAM_PROFILE_NOT_SUPPORTED == -27");
 _Static_assert((DIJUN_VPU_FLAG_CLIENT_BACKPRESSURE & DIJUN_VPU_FLAG_HDR_PQ) == 0u,
                "CLIENT_BACKPRESSURE must not collide with HDR_PQ");
+_Static_assert((DIJUN_VPU_FLAG_THERMAL_STOP &
+                (DIJUN_VPU_FLAG_EOS | DIJUN_VPU_FLAG_FORCE_IDR | DIJUN_VPU_FLAG_KEYFRAME |
+                 DIJUN_VPU_FLAG_THERMAL_THROTTLED | DIJUN_VPU_FLAG_CODECCFG |
+                 DIJUN_VPU_FLAG_RPU_ATTACHED | DIJUN_VPU_FLAG_HDR_PQ |
+                 DIJUN_VPU_FLAG_HDR_HLG | DIJUN_VPU_FLAG_HDR_VIVID |
+                 DIJUN_VPU_FLAG_CLIENT_BACKPRESSURE)) == 0u,
+               "THERMAL_STOP must not collide with existing wire flags");
+_Static_assert((DIJUN_VPU_FLAG_THERMAL_THROTTLED &
+                (DIJUN_VPU_FLAG_EOS | DIJUN_VPU_FLAG_FORCE_IDR | DIJUN_VPU_FLAG_KEYFRAME |
+                 DIJUN_VPU_FLAG_THERMAL_STOP | DIJUN_VPU_FLAG_CODECCFG |
+                 DIJUN_VPU_FLAG_RPU_ATTACHED | DIJUN_VPU_FLAG_HDR_PQ |
+                 DIJUN_VPU_FLAG_HDR_HLG | DIJUN_VPU_FLAG_HDR_VIVID |
+                 DIJUN_VPU_FLAG_CLIENT_BACKPRESSURE)) == 0u,
+               "THERMAL_THROTTLED must not collide with existing wire flags");
 #endif
 
 /* Zero-breaking RES_CHANGED min-buffer hint packed in process_resp_v2.out_buf_id
@@ -873,13 +948,18 @@ static inline uint32_t dijun_vpu_fmt_is_p010(uint32_t fmt)
     return (fmt == DIJUN_VPU_FMT_P010 || fmt == DIJUN_VPU_FMT_P010_VU) ? 1u : 0u;
 }
 
-/* Zero-breaking explicit VUI + HDR Vivid packing inside create_req_v2.reserved_v2 (48B preserved):
- *   bit 31     : 1 = explicit VUI packed
- *   bits [7:0] : colour_primaries (ITU-T H.273, e.g. 1=BT.709, 9=BT.2020)
- *   bits [15:8]: transfer_characteristics (e.g. 1=BT.709, 16=PQ, 18=HLG)
+/* Zero-breaking explicit VUI + HDR Vivid + SpatialDap Vision profile packing in reserved_v2 (48B preserved):
+ *   bit 31      : 1 = explicit VUI packed
+ *   bits [7:0]  : colour_primaries (ITU-T H.273, e.g. 1=BT.709, 9=BT.2020)
+ *   bits [15:8] : transfer_characteristics (e.g. 1=BT.709, 16=PQ, 18=HLG)
  *   bits [23:16]: matrix_coeffs (e.g. 1=BT.709, 9=BT.2020_NCL)
- *   bit 24     : video_full_range_flag (0=limited, 1=full)
- *   bits [26:25]: hdr_vivid_mode (0=none, 1=HDR10, 2=CUVA_HDR_VIVID) */
+ *   bit 24      : video_full_range_flag (0=limited, 1=full)
+ *   bits [26:25]: hdr_vivid_mode (0=none, 1=HDR10, 2=CUVA_HDR_VIVID)
+ *   bits [28:27]: dyn_hdr_enc_profile_code (0=none, 1=Profile 8.4 HLG, 2=Profile 8.1 PQ, 3=invalid) */
+#define DIJUN_DYN_HDR_ENC_PROFILE_NONE 0u
+#define DIJUN_DYN_HDR_ENC_PROFILE_8_1  81u
+#define DIJUN_DYN_HDR_ENC_PROFILE_8_4  84u
+
 static inline uint32_t dijun_vpu_pack_vui_u32(uint8_t primaries, uint8_t transfer,
                                               uint8_t matrix, uint8_t full_range,
                                               uint8_t hdr_mode)
@@ -890,6 +970,27 @@ static inline uint32_t dijun_vpu_pack_vui_u32(uint8_t primaries, uint8_t transfe
            (((uint32_t)matrix) << 16) |
            (((uint32_t)(full_range ? 1u : 0u)) << 24) |
            (((uint32_t)(hdr_mode & 0x3u)) << 25);
+}
+
+static inline uint32_t dijun_vpu_pack_vui_dyn_hdr_u32(uint8_t primaries, uint8_t transfer,
+                                                   uint8_t matrix, uint8_t full_range,
+                                                   uint8_t hdr_mode, uint8_t dyn_hdr_profile)
+{
+    uint32_t code = (dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_4) ? 1u
+                    : ((dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_1) ? 2u
+                    : ((dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_NONE) ? 0u : 3u));
+    return dijun_vpu_pack_vui_u32(primaries, transfer, matrix, full_range, hdr_mode) |
+           (code << 27);
+}
+
+static inline uint8_t dijun_vpu_unpack_dyn_hdr_profile_u32(uint32_t packed)
+{
+    if ((packed & 0x80000000u) == 0u) return DIJUN_DYN_HDR_ENC_PROFILE_NONE;
+    uint32_t code = (packed >> 27) & 0x3u;
+    if (code == 1u) return DIJUN_DYN_HDR_ENC_PROFILE_8_4;
+    if (code == 2u) return DIJUN_DYN_HDR_ENC_PROFILE_8_1;
+    if (code == 3u) return 0xFFu;
+    return DIJUN_DYN_HDR_ENC_PROFILE_NONE;
 }
 
 static inline int dijun_vpu_unpack_vui_u32(uint32_t packed,

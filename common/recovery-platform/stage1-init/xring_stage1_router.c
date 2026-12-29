@@ -1027,6 +1027,80 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
     return 0;
 }
 
+int stage1_extract_auto_ota_pkg(const char *stage1_mode,
+                                char *out_pkg_path, size_t out_cap) {
+    if (!out_pkg_path || out_cap == 0U) return -1;
+    if (!stage1_mode || strncmp(stage1_mode, "auto_ota:", 9U) != 0) return 0;
+    const char *pkg = stage1_mode + 9U;
+    if (pkg[0] != '/' || strstr(pkg, "..") != NULL) return 0;
+    size_t len = strlen(pkg);
+    while (len > 0U && (pkg[len - 1U] == '\r' || pkg[len - 1U] == '\n')) len--;
+    if (len == 0U || len >= out_cap) return 0;
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)pkg[i];
+        if (c < 0x20U || c == 0x7FU || c == '\\') return 0;
+    }
+    memcpy(out_pkg_path, pkg, len);
+    out_pkg_path[len] = '\0';
+    return 1;
+}
+
+int stage1_select_auto_ota_source(int have_s1_auto_ota,
+                                  const char *s1_auto_ota_pkg,
+                                  int have_djbc,
+                                  uint32_t djbc_target_mode,
+                                  const char *djbc_ota_pkg_path,
+                                  size_t djbc_ota_pkg_cap,
+                                  int djbc_auto_ota_consumed,
+                                  int djbc_auto_ota_consume_rc,
+                                  int bcb_is_update_pkg,
+                                  const char *bcb_update_pkg_path,
+                                  char *out_pkg_path,
+                                  size_t out_pkg_cap,
+                                  int *out_consumed_flag,
+                                  int *out_consume_rc) {
+    if (!out_pkg_path || out_pkg_cap == 0U || !out_consumed_flag || !out_consume_rc) {
+        return -1;
+    }
+    out_pkg_path[0] = '\0';
+    *out_consumed_flag = 1;
+    *out_consume_rc = 0;
+
+    if (have_s1_auto_ota && s1_auto_ota_pkg && s1_auto_ota_pkg[0] != '\0') {
+        int w = snprintf(out_pkg_path, out_pkg_cap, "%s", s1_auto_ota_pkg);
+        if (w < 0 || (size_t)w >= out_pkg_cap) {
+            out_pkg_path[0] = '\0';
+            return -1;
+        }
+        return 1;
+    }
+    if (have_djbc && djbc_target_mode == DJBC_MODE_AUTO_OTA &&
+        djbc_ota_pkg_path && djbc_ota_pkg_cap > 0U && djbc_ota_pkg_path[0] != '\0') {
+        size_t n = 0U;
+        while (n < djbc_ota_pkg_cap && djbc_ota_pkg_path[n] != '\0') {
+            n++;
+        }
+        if (n >= out_pkg_cap) {
+            out_pkg_path[0] = '\0';
+            return -1;
+        }
+        memcpy(out_pkg_path, djbc_ota_pkg_path, n);
+        out_pkg_path[n] = '\0';
+        *out_consumed_flag = djbc_auto_ota_consumed;
+        *out_consume_rc = djbc_auto_ota_consume_rc;
+        return 1;
+    }
+    if (bcb_is_update_pkg && bcb_update_pkg_path && bcb_update_pkg_path[0] != '\0') {
+        int w = snprintf(out_pkg_path, out_pkg_cap, "%s", bcb_update_pkg_path);
+        if (w < 0 || (size_t)w >= out_pkg_cap) {
+            out_pkg_path[0] = '\0';
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
                                         const char *dest_root_dir,
                                         stage1_route_plan_t *io_plan,

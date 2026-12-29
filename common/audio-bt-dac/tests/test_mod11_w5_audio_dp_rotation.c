@@ -390,7 +390,73 @@ static void test_dp_mi2s0_be_and_passthrough(const char *tmpdir) {
         CHECK(xr_audio_close_stream(&ctx, sresp.stream_id) == 0, "Case2a-bis: close SRC");
     }
 
-    /* Non-bit-exact 48kHz/16b/2ch DP stream after 192kHz/24b/8ch MUST reset FK_XR_MI2S0_RX to [48000,16,2,S16]! */
+        /* Case 2a-ter (b000029 T3 P0-2): Non-bit-exact DP_AUX stereo full-scale balance check.
+         * External DP sinks have NO CS35L43 DSP1 (+5 dB) boost, so reusing the speaker's
+         * asymmetric -8.5/-6.0 dBFS limiter would attenuate DP audio and skew L/R by 2.5 dB. */
+        {
+            const uint32_t rates[2] = { 48000u, 44100u };
+            for (int ri = 0; ri < 2; ri++) {
+                mock_hw_reset();
+                struct dijun_audio_open_req dreq = {
+                    .sample_rate = rates[ri],
+                    .channels = 2u,
+                    .bit_width = 16u,
+                    .stream_flags = DIJUN_AUDIO_FLAG_PRIMARY, /* non-bit-exact DP */
+                    .initial_route = DIJUN_AUDIO_ROUTE_DP_AUX,
+                    .ring_frames = 4096u,
+                };
+                struct dijun_audio_open_resp dresp = {0};
+                int dsfd = -1, defd = -1;
+                CHECK(xr_audio_open_stream(&ctx, false, &dreq, &dresp, &dsfd, &defd) == 0,
+                      "Case2a-ter: open non-bit-exact DP stereo");
+                CHECK((dresp.stream_flags & DIJUN_AUDIO_FLAG_DP_BIT_EXACT) == 0u,
+                      "Case2a-ter: non-bit-exact DP_BIT_EXACT==0");
+                CHECK(xr_audio_stream_ctl(&ctx, DIJUN_AUDIO_OP_START_RENDER, dresp.stream_id, 0u) == 0,
+                      "Case2a-ter: start non-bit-exact DP stereo");
+                struct dijun_audio_shm_ring *dr = mmap(NULL, dresp.ring_bytes,
+                                                       PROT_READ | PROT_WRITE, MAP_SHARED, dsfd, 0);
+                CHECK(dr != MAP_FAILED, "Case2a-ter: mmap ring");
+                int16_t *pcm = (int16_t *)((uint8_t *)dr + DIJUN_AUDIO_SHM_HEADER_BYTES);
+                const uint32_t nf = 2048u;
+                for (uint32_t i = 0; i < nf; i++) {
+                    int16_t v = (int16_t)(32000.0 * sin(2.0 * 3.14159265358979323846 * 1000.0 * (double)i / (double)rates[ri]));
+                    pcm[i * 2u]      = v;
+                    pcm[i * 2u + 1u] = v;
+                }
+                __atomic_store_n(&dr->write_frames, nf, __ATOMIC_RELEASE);
+                uint64_t sl_before = ctx.stat_soft_limited_samples;
+                struct dijun_audio_xfer_resp dx = {0};
+                CHECK(xr_audio_commit_render(&ctx, dresp.stream_id, nf, &dx) == 0 && dx.processed_frames == nf,
+                      "Case2a-ter: commit full-scale non-bit-exact DP stereo");
+                CHECK(ctx.stat_soft_limited_samples == sl_before,
+                      "Case2a-ter: non-bit-exact DP bypasses speaker soft limiter (0 hits)");
+
+                const int16_t *cap = (const int16_t *)g_hw.captured;
+                size_t cap_frames = g_hw.captured_bytes / 4u;
+                CHECK(cap_frames >= 1024u, "Case2a-ter: captured >= 1024 stereo frames");
+                double e0 = 0.0, e1 = 0.0;
+                int32_t pk0 = 0, pk1 = 0;
+                for (size_t i = 256u; i < cap_frames; i++) {
+                    int32_t a0 = cap[i * 2u];
+                    int32_t a1 = cap[i * 2u + 1u];
+                    e0 += (double)a0 * (double)a0;
+                    e1 += (double)a1 * (double)a1;
+                    if (abs(a0) > pk0) pk0 = abs(a0);
+                    if (abs(a1) > pk1) pk1 = abs(a1);
+                }
+                double rms_diff_db = (e0 > 0.0 && e1 > 0.0) ? fabs(10.0 * log10(e0 / e1)) : 99.0;
+                CHECK(rms_diff_db < 0.01, "Case2a-ter: DP non-bit-exact L/R RMS imbalance < 0.01 dB (no 2.5 dB skew)");
+                CHECK(pk0 >= 30000 && pk1 >= 30000,
+                      "Case2a-ter: DP non-bit-exact preserves near-0 dBFS peak (no -8.5/-6.0 dBFS cut)");
+
+                munmap(dr, dresp.ring_bytes);
+                close(dsfd);
+                close(defd);
+                CHECK(xr_audio_close_stream(&ctx, dresp.stream_id) == 0, "Case2a-ter: close");
+            }
+        }
+
+        /* Non-bit-exact 48kHz/16b/2ch DP stream after 192kHz/24b/8ch MUST reset FK_XR_MI2S0_RX to [48000,16,2,S16]! */
     unlink(edid_path);
     {
         mock_hw_reset();

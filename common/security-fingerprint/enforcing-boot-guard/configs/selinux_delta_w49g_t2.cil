@@ -14,6 +14,27 @@
 (allow render_service_40 sys_prod_file_40 (file (getattr map open read)))
 (allow sceneboard_hap_40 sys_prod_file_40 (dir (getattr open read search)))
 (allow sceneboard_hap_40 sys_prod_file_40 (file (getattr map open read)))
+;; 3. b000028 Track 6 (zero-neverallow TRIZ fix for /sys_prod/resource/themes symlink):
+;;    Stock public.cil:18 / system.cil:22 / system_developer.cil:23 hard-forbid
+;;    hap_domain -> sys_prod_file:lnk_file via neverallow, whereas etc_file_40 is
+;;    explicitly exempt and already grants lnk_file:read to HAP/theme domains.
+;;    Pairing /sys_prod/resource/themes -> u:object_r:etc_file:s0 with minimal
+;;    lnk_file:getattr preserves strict no-N parity (+0/+0 neverallow on Retail & Dev).
+(allow sceneboard_hap_40 etc_file_40 (lnk_file (getattr)))
+(allow system_core_hap_40 etc_file_40 (lnk_file (getattr)))
+(allow system_basic_hap_40 etc_file_40 (lnk_file (getattr)))
+(allow theme_manager_service etc_file_40 (lnk_file (getattr)))
+(allow foundation_40 etc_file_40 (lnk_file (getattr)))
+(allow wallpaper_service_40 etc_file_40 (lnk_file (getattr)))
+(allow aod_service etc_file_40 (lnk_file (getattr)))
+(allow bootanimation_40 etc_file_40 (lnk_file (getattr)))
+(allow composer_host_40 etc_file_40 (lnk_file (getattr)))
+;; 4. b000028 Track 6 (Track-3 aligned hot-apply for /data/vendor/display/mi_disp_policy.conf):
+;;    Allow dijun_ctrl_agent to send 32B DIJUN_AOD_CMD_COLOR_UPDATE datagrams to
+;;    composer_host_40 over /data/vendor/display/aod_ipc.sock (non-blocking SOCK_DGRAM).
+(allow dijun_ctrl_agent dijun_ctrl_agent (unix_dgram_socket (create getattr setopt write)))
+(allow dijun_ctrl_agent data_vendor_40 (sock_file (getattr write)))
+(allow dijun_ctrl_agent composer_host_40 (unix_dgram_socket (sendto)))
 (allow system_core_hap_40 sys_prod_file_40 (dir (getattr open read search)))
 (allow system_core_hap_40 sys_prod_file_40 (file (getattr map open read)))
 (allow system_basic_hap_40 sys_prod_file_40 (dir (getattr open read search)))

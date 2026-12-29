@@ -70,6 +70,53 @@ struct dijun_hpc_tsens_info {
 #define DIJUN_HPC_IOCTL_QUERY_BOOT_STATUS 0x00005801u /* _IO('X', 1) */
 #define DIJUN_HPC_IOCTL_QUERY_TEMP        0xc0085802u /* _IOWR('X', 2, struct dijun_hpc_tsens_info) */
 
+/* P1-1 (66d0252e) aligned /dev/hpc-rpmsg & /dev/ocm-buf UAPI contract */
+#define DIJUN_NPU_BACKEND_PARAM_NAME      "persist.dijun.npu.backend"
+#define DIJUN_NPU_OCM_TOTAL_BYTES         0x00440000u /* 4.25 MiB physical window */
+#define DIJUN_NPU_OCM_DPU_CARVEOUT_BYTES  0x00400000u /* 4.00 MiB reserved for DPU */
+#define DIJUN_NPU_OCM_USABLE_PAGE_BYTES   0x0003F000u /* 63 * 4 KiB = 252 KiB NPU pool */
+#define DIJUN_NPU_OCM_PAGE_SIZE           4096u
+#define DIJUN_NPU_OCM_IDR_MIN             1
+#define DIJUN_NPU_OCM_IDR_MAX_EXCL        16
+
+#define DIJUN_HPC_MEM_BUF_DMA             0u
+#define DIJUN_HPC_MEM_BUF_OCM             1u
+#define DIJUN_HPC_IOCTL_DMA_BUFF_MAP      0xC03C5800u /* _IOWR('X', 0, 60B) */
+#define DIJUN_HPC_IOCTL_DMA_BUFF_UNMAP    0xC03C5801u /* _IOWR('X', 1, 60B) */
+#define DIJUN_OCM_IOCTL_ALLOC             0xC0084F01u /* _IOWR('O', 1, 8B) */
+#define DIJUN_OCM_IOCTL_FREQ              0xC0044F02u /* _IOWR('O', 2, 4B) */
+
+enum dijun_npu_route_mode {
+    DIJUN_NPU_ROUTE_MODE_STOCK        = 0u,
+    DIJUN_NPU_ROUTE_MODE_OSS          = 1u,
+    DIJUN_NPU_ROUTE_MODE_OSS_FALLBACK = 2u
+};
+
+struct dijun_ocm_buf_info {
+    int32_t  fd;
+    uint32_t size;
+};
+
+struct dijun_hpc_rpmsg_mem_map_info {
+    uint8_t  flag;
+    uint8_t  flag4k;
+    uint8_t  pad[2];
+    int32_t  prot;
+    int32_t  sid;
+    int32_t  ssid;
+    uint32_t da;
+};
+
+struct dijun_hpc_rpmsg_mem_info {
+    int32_t  heap_status;
+    int32_t  fd;
+    uint32_t size;
+    uint32_t type; /* DIJUN_HPC_MEM_BUF_DMA(0) or DIJUN_HPC_MEM_BUF_OCM(1) */
+    int32_t  idr;
+    struct dijun_hpc_rpmsg_mem_map_info mcu;
+    struct dijun_hpc_rpmsg_mem_map_info vip;
+};
+
 /* Verified Linux UAPI <linux/dma-heap.h> & libNBGlinker.so::0x1c36c..0x1c390 */
 #define DIJUN_DMA_HEAP_SYSTEM_PATH        "/dev/dma_heap/system"
 #define DIJUN_DMA_HEAP_IOCTL_ALLOC        0xc0184800u /* _IOWR('H', 0x0, struct dijun_dma_heap_allocation_data) */
@@ -402,6 +449,10 @@ _Static_assert(sizeof(struct dijun_npu_infer_v2_req) == 152u, "v2 infer_req == 1
 _Static_assert(sizeof(struct dijun_npu_infer_v2_resp) == 64u, "v2 infer_resp == 64B");
 _Static_assert(sizeof(struct dijun_npu_freq_req) == 16u, "freq_req == 16B");
 _Static_assert(sizeof(struct dijun_npu_freq_resp) == 16u, "freq_resp == 16B");
+_Static_assert(sizeof(struct dijun_ocm_buf_info) == 8u, "ocm_buf_info == 8B");
+_Static_assert(sizeof(struct dijun_hpc_rpmsg_mem_map_info) == 20u, "mem_map_info == 20B");
+_Static_assert(sizeof(struct dijun_hpc_rpmsg_mem_info) == 60u, "mem_info == 60B");
+_Static_assert(offsetof(struct dijun_hpc_rpmsg_mem_info, type) == 0x0Cu, "mem_info.type == 0x0C");
 #endif
 
 static inline void dijun_npu_hdr_init(struct dijun_npu_hdr *h, uint8_t msg_type,

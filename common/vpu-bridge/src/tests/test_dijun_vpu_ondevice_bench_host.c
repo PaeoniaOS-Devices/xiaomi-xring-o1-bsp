@@ -2907,9 +2907,11 @@ static void test_r3p7_one_res_pos_and_neg(const char *tag,
 
 static void test_r3p7_realplayer_non128_stride_suite(const char *rp_streams_dir)
 {
-    /* Positive + 64B-skew negative tests for BOTH 1440x810 (AiMax) and 1080x1920 (Portrait) */
+    /* Positive + 64B-skew negative tests for 1440x810, 1080x1920, 3360x1440, 1680x720 */
     test_r3p7_one_res_pos_and_neg("rp8a_aimax",    1440u,  810u, 1536u, 1472u,  816u);
     test_r3p7_one_res_pos_and_neg("rp8b_portrait", 1080u, 1920u, 1152u, 1088u, 1920u);
+    test_r3p7_one_res_pos_and_neg("rp9a_lolm_uw",  3360u, 1440u, 3456u, 3392u, 1440u);
+    test_r3p7_one_res_pos_and_neg("rp9b_lolm_uw",  1680u,  720u, 1792u, 1728u,  720u);
 
     /* Validate embedded H.264 Annex-B streams parse cleanly and stay compact */
     {
@@ -2972,6 +2974,30 @@ static void test_r3p7_realplayer_non128_stride_suite(const char *rp_streams_dir)
                   rb.width == 1080u && rb.height == 1920u && rb.total_frames == 10u,
                   "R3.7 on-disk rp8b 1080x1920 .ref loads cleanly");
             dijun_bench_free_ref_file(&rb);
+        }
+        snprintf(path, sizeof(path), "%s/rp9a_lolm_3360x1440_h264.h264", rp_streams_dir);
+        if (access(path, R_OK) == 0) {
+            uint8_t *bs = NULL; size_t blen = 0u;
+            struct dijun_bitstream_au_list aus9a;
+            memset(&aus9a, 0, sizeof(aus9a));
+            CHECK(dijun_bench_read_entire_file(path, &bs, &blen) == 0 &&
+                  dijun_bench_parse_annexb(bs, blen, DIJUN_BENCH_CODEC_AVC, 30u, &aus9a) == 0 &&
+                  aus9a.count == 10u && aus9a.items[0].is_keyframe == 1 && aus9a.codec_cfg_len > 0u,
+                  "NEW-P on-disk rp9a 3360x1440 .h264 parses 10 Annex-B AUs");
+            dijun_bench_free_au_list(&aus9a);
+            free(bs);
+        }
+        snprintf(path, sizeof(path), "%s/rp9b_lolm_1680x720_h264.h264", rp_streams_dir);
+        if (access(path, R_OK) == 0) {
+            uint8_t *bs = NULL; size_t blen = 0u;
+            struct dijun_bitstream_au_list aus9b;
+            memset(&aus9b, 0, sizeof(aus9b));
+            CHECK(dijun_bench_read_entire_file(path, &bs, &blen) == 0 &&
+                  dijun_bench_parse_annexb(bs, blen, DIJUN_BENCH_CODEC_AVC, 30u, &aus9b) == 0 &&
+                  aus9b.count == 10u && aus9b.items[0].is_keyframe == 1 && aus9b.codec_cfg_len > 0u,
+                  "NEW-P on-disk rp9b 1680x720 .h264 parses 10 Annex-B AUs");
+            dijun_bench_free_au_list(&aus9b);
+            free(bs);
         }
     }
 }

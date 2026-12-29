@@ -207,7 +207,7 @@ static inline int dijun_vpu_alloc_dmabuf_with_ops(const struct dijun_vpu_sys_ops
 {
     if (!out_fd || size == 0 || size > (128u * 1024u * 1024u)) return -EINVAL;
     *out_fd = -1;
-    if (out_heap_used) *out_heap_used = 0;
+    if (out_heap_used) *out_heap_used = DIJUN_VPU_HEAP_NONE;
 
     struct dijun_vpu_sys_ops ops;
     if (ops_in && ops_in->open_fn && ops_in->ioctl_fn && ops_in->close_fn) {
@@ -217,14 +217,18 @@ static inline int dijun_vpu_alloc_dmabuf_with_ops(const struct dijun_vpu_sys_ops
     }
 
     uint32_t aligned = (size + 4095u) & ~4095u;
-    /* R3.1-F2: Prefer uncached DMA-BUF heap (matching OS4 libvpucommon.so::DmabufAlloc)
-     * with seamless fallback to cached /dev/dma_heap/system on ENOENT/EACCES. */
-    static const char *const k_dma_heaps[2] = {
-        "/dev/dma_heap/system-uncached",
-        "/dev/dma_heap/system",
+    /* R3.1-F2 / P0-3-C: Prefer uncached DMA-BUF heap (matching OS4 libvpucommon.so::DmabufAlloc)
+     * with seamless fallback to cached /dev/dma_heap/system on ENOENT/EACCES, reporting the
+     * exact backing heap enum so downstream DMTA v4 META_FLAG_CACHED_HEAP is accurate. */
+    static const struct {
+        const char *path;
+        uint32_t    kind;
+    } k_dma_heaps[2] = {
+        { "/dev/dma_heap/system-uncached", DIJUN_VPU_HEAP_SYSTEM_UNCACHED },
+        { "/dev/dma_heap/system",          DIJUN_VPU_HEAP_SYSTEM_CACHED   },
     };
     for (size_t hi = 0u; hi < 2u; hi++) {
-        int heap_fd = ops.open_fn(k_dma_heaps[hi], O_RDONLY | O_CLOEXEC);
+        int heap_fd = ops.open_fn(k_dma_heaps[hi].path, O_RDONLY | O_CLOEXEC);
         if (heap_fd < 0) continue;
         struct dijun_dma_heap_allocation_data alloc;
         memset(&alloc, 0, sizeof(alloc));
@@ -234,7 +238,7 @@ static inline int dijun_vpu_alloc_dmabuf_with_ops(const struct dijun_vpu_sys_ops
             (int)alloc.fd >= 0) {
             ops.close_fn(heap_fd);
             *out_fd = (int)alloc.fd;
-            if (out_heap_used) *out_heap_used = 1u;
+            if (out_heap_used) *out_heap_used = k_dma_heaps[hi].kind;
             return 0;
         }
         ops.close_fn(heap_fd);
@@ -248,7 +252,7 @@ static inline int dijun_vpu_alloc_dmabuf_with_ops(const struct dijun_vpu_sys_ops
     if (mfd >= 0) {
         if (ftruncate(mfd, (off_t)aligned) == 0) {
             *out_fd = mfd;
-            if (out_heap_used) *out_heap_used = 2u;
+            if (out_heap_used) *out_heap_used = DIJUN_VPU_HEAP_MEMFD;
             return 0;
         }
         close(mfd);
@@ -346,6 +350,73 @@ static inline int dijun_vpu_normalize_p010_ex(const uint8_t *src, size_t avail_b
     return 0;
 }
 
+/* Convert P010 / P010_VU (16-bit LE per sample, 10-bit MSB in [15:6]) to tight 16-bit P010LE (low 6 bits cleared) */
+static inline int dijun_vpu_normalize_p010_to_p010(const uint8_t *src, size_t avail_bytes,
+                                                   uint32_t width, uint32_t height,
+                                                   uint32_t hint_stride_bytes, uint32_t hint_slice_h,
+                                                   int is_vu,
+                                                   uint8_t *dst_p010, uint32_t *out_stride_bytes)
+{
+    if (!src || !dst_p010 || width < 16u || height < 16u ||
+        width > 8192u || height > 8192u || (width & 1u) || (height & 1u)) {
+        return -EINVAL;
+    }
+    if (dijun_vpu_has_dmta_tail(src, avail_bytes)) {
+        avail_bytes -= 4096u;
+    }
+    uint64_t min_row_bytes64 = (uint64_t)width * 2ULL;
+    uint64_t min_need64 = min_row_bytes64 * (uint64_t)height * 3ULL / 2ULL;
+    if ((uint64_t)avail_bytes < min_need64) return -EINVAL;
+
+    uint32_t min_row_bytes = (uint32_t)min_row_bytes64;
+    uint32_t stride_b = min_row_bytes;
+    if (hint_stride_bytes >= min_row_bytes &&
+        (hint_stride_bytes & 1u) == 0u &&
+        (uint64_t)hint_stride_bytes * (uint64_t)height * 3ULL / 2ULL <= (uint64_t)avail_bytes) {
+        stride_b = hint_stride_bytes;
+    }
+    uint32_t plane_h = height;
+    if (hint_slice_h > height &&
+        (uint64_t)stride_b * ((uint64_t)hint_slice_h + (uint64_t)(height / 2u)) <= (uint64_t)avail_bytes) {
+        plane_h = hint_slice_h;
+    }
+    if (out_stride_bytes) *out_stride_bytes = stride_b;
+
+    const uint8_t *sy = src;
+    const uint8_t *suv = src + (size_t)stride_b * (size_t)plane_h;
+    uint8_t *dy = dst_p010;
+    uint8_t *duv = dst_p010 + (size_t)min_row_bytes * (size_t)height;
+
+    for (uint32_t y = 0u; y < height; y++) {
+        const uint8_t *srow = sy + (size_t)y * (size_t)stride_b;
+        uint8_t *drow = dy + (size_t)y * (size_t)min_row_bytes;
+        for (uint32_t x = 0u; x < width; x++) {
+            uint16_t w16 = (uint16_t)((uint16_t)srow[x * 2u] | ((uint16_t)srow[x * 2u + 1u] << 8));
+            w16 &= 0xFFC0u;
+            drow[x * 2u]      = (uint8_t)(w16 & 0xFFu);
+            drow[x * 2u + 1u] = (uint8_t)(w16 >> 8);
+        }
+    }
+    uint32_t uv_h = height / 2u;
+    for (uint32_t y = 0u; y < uv_h; y++) {
+        const uint8_t *srow = suv + (size_t)y * (size_t)stride_b;
+        uint8_t *drow = duv + (size_t)y * (size_t)min_row_bytes;
+        for (uint32_t x = 0u; x + 1u < width; x += 2u) {
+            uint16_t c0 = (uint16_t)((uint16_t)srow[x * 2u] | ((uint16_t)srow[x * 2u + 1u] << 8));
+            uint16_t c1 = (uint16_t)((uint16_t)srow[(x + 1u) * 2u] | ((uint16_t)srow[(x + 1u) * 2u + 1u] << 8));
+            c0 &= 0xFFC0u;
+            c1 &= 0xFFC0u;
+            uint16_t u = is_vu ? c1 : c0;
+            uint16_t v = is_vu ? c0 : c1;
+            drow[x * 2u]            = (uint8_t)(u & 0xFFu);
+            drow[x * 2u + 1u]       = (uint8_t)(u >> 8);
+            drow[(x + 1u) * 2u]     = (uint8_t)(v & 0xFFu);
+            drow[(x + 1u) * 2u + 1u]= (uint8_t)(v >> 8);
+        }
+    }
+    return 0;
+}
+
 static inline int dijun_vpu_normalize_p010_to_nv12(const uint8_t *src, size_t avail_bytes,
                                                    uint32_t width, uint32_t height,
                                                    uint32_t hint_stride_bytes, uint32_t hint_slice_h,
@@ -362,7 +433,8 @@ static inline int dijun_vpu_normalize_yuv420sp(const uint8_t *src, size_t avail_
                                                int is_nv21, uint8_t *dst_nv12,
                                                uint32_t *out_detected_stride)
 {
-    if (!src || !dst_nv12 || width < 16u || height < 16u || (width & 1u) || (height & 1u)) {
+    if (!src || !dst_nv12 || width < 16u || height < 16u ||
+        width > 8192u || height > 8192u || (width & 1u) || (height & 1u)) {
         return -EINVAL;
     }
     if (dijun_vpu_has_dmta_tail(src, avail_bytes)) {
@@ -2266,6 +2338,47 @@ static inline int32_t br_get_se(struct dijun_br *br)
     return (c & 1u) ? (int32_t)((c + 1u) >> 1) : -(int32_t)(c >> 1);
 }
 
+static inline uint32_t br_get_bit_chk(struct dijun_br *br, int *ok)
+{
+    if (!br || br->byte_pos >= br->len) {
+        if (ok) *ok = 0;
+        return 0u;
+    }
+    return br_get_bit(br);
+}
+
+static inline uint32_t br_get_bits_chk(struct dijun_br *br, int n, int *ok)
+{
+    uint32_t v = 0u;
+    for (int i = 0; i < n; i++) v = (v << 1) | br_get_bit_chk(br, ok);
+    return v;
+}
+
+static inline uint32_t br_get_ue_chk(struct dijun_br *br, int *ok)
+{
+    int zeros = 0;
+    while (zeros < 31) {
+        if (!br || br->byte_pos >= br->len) {
+            if (ok) *ok = 0;
+            return 0u;
+        }
+        if (br_get_bit(br) != 0u) break;
+        zeros++;
+    }
+    if (zeros == 31) {
+        if (ok) *ok = 0;
+        return 0u;
+    }
+    if (zeros == 0) return 0u;
+    return ((1u << zeros) | br_get_bits_chk(br, zeros, ok)) - 1u;
+}
+
+static inline int32_t br_get_se_chk(struct dijun_br *br, int *ok)
+{
+    uint32_t c = br_get_ue_chk(br, ok);
+    return (c & 1u) ? (int32_t)((c + 1u) >> 1) : -(int32_t)(c >> 1);
+}
+
 static inline uint32_t br_peek_bits(const struct dijun_br *br, int n)
 {
     if (n <= 0 || n > 24) return 0u;
@@ -3246,49 +3359,97 @@ static inline int dijun_sw_decode_annexb_ctx(struct dijun_vpu_sw_dec_ctx *user_c
             uint8_t nalu = bs[nal_start] & 0x1fu;
             if (nalu == 7u) {
                 has_param_set = 1;
-                uint8_t rbsp[128];
+                uint8_t rbsp[513];
                 size_t rlen = dijun_strip_emulation(bs + nal_start + 1u, nal_len - 1u, rbsp, sizeof(rbsp));
-                if (rlen >= 5u) {
+                if (rlen >= 5u && rlen <= 512u) {
                     struct dijun_br br = { rbsp, rlen, 0, 0 };
-                    uint32_t prof = br_get_bits(&br, 8);
-                    (void)br_get_bits(&br, 16);
-                    (void)br_get_ue(&br);
+                    int sps_ok = 1;
+                    uint32_t prof = br_get_bits_chk(&br, 8, &sps_ok);
+                    (void)br_get_bits_chk(&br, 16, &sps_ok);
+                    (void)br_get_ue_chk(&br, &sps_ok);
                     uint32_t bdl = 8u;
-                    if (prof == 100 || prof == 110 || prof == 122 || prof == 244 || prof == 44) {
-                        uint32_t cfmt = br_get_ue(&br);
-                        if (cfmt == 3u) (void)br_get_bit(&br);
-                        bdl = br_get_ue(&br) + 8u;
-                        (void)br_get_ue(&br);
-                        (void)br_get_bit(&br);
-                        (void)br_get_bit(&br);
+                    uint32_t cfmt = 1u;
+                    uint32_t sep_cp = 0u;
+                    if (prof == 100 || prof == 110 || prof == 122 || prof == 244 ||
+                        prof == 44 || prof == 83 || prof == 86 || prof == 118 ||
+                        prof == 128 || prof == 138 || prof == 139 || prof == 134) {
+                        cfmt = br_get_ue_chk(&br, &sps_ok);
+                        if (cfmt > 3u) sps_ok = 0;
+                        if (sps_ok && cfmt == 3u) sep_cp = br_get_bit_chk(&br, &sps_ok);
+                        bdl = br_get_ue_chk(&br, &sps_ok) + 8u;
+                        (void)br_get_ue_chk(&br, &sps_ok);
+                        (void)br_get_bit_chk(&br, &sps_ok);
+                        if (sps_ok && br_get_bit_chk(&br, &sps_ok)) {
+                            uint32_t sl_cnt = (cfmt != 3u) ? 8u : 12u;
+                            for (uint32_t si = 0u; si < sl_cnt && sps_ok; si++) {
+                                if (br_get_bit_chk(&br, &sps_ok)) {
+                                    uint32_t sl_sz = (si < 6u) ? 16u : 64u;
+                                    uint32_t last_sc = 8u, next_sc = 8u;
+                                    for (uint32_t sj = 0u; sj < sl_sz && sps_ok; sj++) {
+                                        if (next_sc != 0u) {
+                                            int32_t dsc = br_get_se_chk(&br, &sps_ok);
+                                            next_sc = (last_sc + (uint32_t)dsc) & 0xFFu;
+                                        }
+                                        last_sc = (next_sc == 0u) ? last_sc : next_sc;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    uint32_t log2_mfn = br_get_ue(&br) + 4u;
-                    uint32_t poc_type = br_get_ue(&br);
+                    uint32_t log2_mfn = br_get_ue_chk(&br, &sps_ok) + 4u;
+                    uint32_t poc_type = br_get_ue_chk(&br, &sps_ok);
                     uint32_t log2_poc = 4u;
-                    if (poc_type == 0u) log2_poc = br_get_ue(&br) + 4u;
-                    else if (poc_type == 1u) {
-                        (void)br_get_bit(&br); (void)br_get_se(&br); (void)br_get_se(&br);
-                        uint32_t n = br_get_ue(&br);
-                        for (uint32_t k = 0; k < n && k < 16u; k++) (void)br_get_se(&br);
+                    if (poc_type == 0u) {
+                        log2_poc = br_get_ue_chk(&br, &sps_ok) + 4u;
+                    } else if (poc_type == 1u) {
+                        (void)br_get_bit_chk(&br, &sps_ok);
+                        (void)br_get_se_chk(&br, &sps_ok);
+                        (void)br_get_se_chk(&br, &sps_ok);
+                        uint32_t n = br_get_ue_chk(&br, &sps_ok);
+                        if (n >= 256u) {
+                            sps_ok = 0;
+                        } else {
+                            for (uint32_t k = 0; k < n && sps_ok; k++) (void)br_get_se_chk(&br, &sps_ok);
+                        }
+                    } else if (poc_type > 2u) {
+                        sps_ok = 0;
                     }
-                    (void)br_get_ue(&br);
-                    (void)br_get_bit(&br);
-                    uint32_t mb_w = br_get_ue(&br) + 1u;
-                    uint32_t mb_h = br_get_ue(&br) + 1u;
-                    uint32_t frame_mbs = br_get_bit(&br);
-                    if (!frame_mbs) (void)br_get_bit(&br);
-                    (void)br_get_bit(&br);
-                    uint32_t cw = mb_w * 16u;
-                    uint32_t ch = mb_h * 16u * (frame_mbs ? 1u : 2u);
-                    if (br_get_bit(&br)) {
-                        uint32_t cl = br_get_ue(&br), cr = br_get_ue(&br);
-                        uint32_t ct = br_get_ue(&br), cb = br_get_ue(&br);
-                        if ((cl + cr) * 2u < cw) cw -= (cl + cr) * 2u;
-                        if ((ct + cb) * 2u < ch) ch -= (ct + cb) * 2u;
+                    (void)br_get_ue_chk(&br, &sps_ok);
+                    (void)br_get_bit_chk(&br, &sps_ok);
+                    uint64_t mb_w = (uint64_t)br_get_ue_chk(&br, &sps_ok) + 1ULL;
+                    uint64_t mb_h = (uint64_t)br_get_ue_chk(&br, &sps_ok) + 1ULL;
+                    uint32_t frame_mbs = br_get_bit_chk(&br, &sps_ok);
+                    if (!frame_mbs) (void)br_get_bit_chk(&br, &sps_ok);
+                    (void)br_get_bit_chk(&br, &sps_ok);
+                    uint64_t cw64 = (mb_w <= 1024ULL) ? (mb_w * 16ULL) : 0ULL;
+                    uint64_t ch64 = (mb_h <= 1024ULL) ? (mb_h * 16ULL * (frame_mbs ? 1ULL : 2ULL)) : 0ULL;
+                    if (cw64 == 0ULL || ch64 == 0ULL) sps_ok = 0;
+                    if (sps_ok && br_get_bit_chk(&br, &sps_ok)) {
+                        uint64_t cl = (uint64_t)br_get_ue_chk(&br, &sps_ok);
+                        uint64_t cr = (uint64_t)br_get_ue_chk(&br, &sps_ok);
+                        uint64_t ct = (uint64_t)br_get_ue_chk(&br, &sps_ok);
+                        uint64_t cb = (uint64_t)br_get_ue_chk(&br, &sps_ok);
+                        uint64_t cat = sep_cp ? 0ULL : (uint64_t)cfmt;
+                        uint64_t ux = (cat == 1ULL || cat == 2ULL) ? 2ULL : 1ULL;
+                        uint64_t uy = ((cat == 1ULL) ? 2ULL : 1ULL) * (frame_mbs ? 1ULL : 2ULL);
+                        uint64_t sum_x = cl + cr;
+                        uint64_t sum_y = ct + cb;
+                        uint64_t dx = sum_x * ux;
+                        uint64_t dy = sum_y * uy;
+                        if (!sps_ok || sum_x < cl || sum_y < ct ||
+                            dx / ux != sum_x || dy / uy != sum_y ||
+                            dx >= cw64 || dy >= ch64) {
+                            sps_ok = 0;
+                        } else {
+                            cw64 -= dx;
+                            ch64 -= dy;
+                        }
                     }
-                    if (cw >= 16u && cw <= 8192u && ch >= 16u && ch <= 8192u && (uint64_t)cw * (uint64_t)ch <= 8192ULL * 4320ULL) {
-                        w = cw;
-                        h = ch;
+                    if (sps_ok && cw64 >= 16ULL && cw64 <= 8192ULL &&
+                        ch64 >= 16ULL && ch64 <= 8192ULL &&
+                        cw64 * ch64 <= 8192ULL * 4320ULL) {
+                        w = (uint32_t)cw64;
+                        h = (uint32_t)ch64;
                         if (dijun_vpu_sw_dec_ensure_bufs(ctx, w, h) == 0) {
                             ctx->log2_max_frame_num = log2_mfn;
                             ctx->poc_type = poc_type;

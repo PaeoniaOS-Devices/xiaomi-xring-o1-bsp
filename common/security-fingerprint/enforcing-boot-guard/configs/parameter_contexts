@@ -260,4 +260,6 @@ dijun.anco_s4b_cpa_plane.apply_off               u:object_r:dijun_m4_param:s0
 dijun.anco_native.restart_req                    u:object_r:dijun_m4_param:s0
 dijun.anco_native.restart_phase                  u:object_r:dijun_m4_param:s0
 persist.dijun.npu.backend                        u:object_r:dijun_m4_param:s0
+persist.dijun.fastcharge.auth_mode                u:object_r:dijun_m4_param:s0
 dijun.idle_maint.trigger                         u:object_r:dijun_m4_param:s0
+dijun.privacy_apply.trigger                      u:object_r:dijun_m4_param:s0

@@ -80,6 +80,38 @@ HW_CORE_SRCS = [
     "dijun_vpu_hw_dec.c",
 ]
 
+OSS_BRIDGE_C = SRC_DIR / "vpu_oss_bridge/dijun_vpu_oss_bridge.c"
+
+
+def resolve_xring_vpu_inc() -> Path | None:
+    env_inc = os.environ.get("DIJUN_XRING_VPU_INC")
+    if env_inc:
+        p = Path(env_inc).resolve()
+        if (p / "xring_vpu_enc_session.h").is_file():
+            return p
+    cands = [
+        BASE / "src/xiaomi-xring-o1-user-drivers/vpu-stateless/include",
+        PKG_ROOT.parents[4] / "dijun/src/xiaomi-xring-o1-user-drivers/vpu-stateless/include"
+        if len(PKG_ROOT.parents) > 4 else Path("/nonexistent"),
+        PKG_ROOT.parents[5] / "dijun/src/xiaomi-xring-o1-user-drivers/vpu-stateless/include"
+        if len(PKG_ROOT.parents) > 5 else Path("/nonexistent"),
+    ]
+    for p in cands:
+        if (p / "xring_vpu_enc_session.h").is_file():
+            return p.resolve()
+    return None
+
+
+XRING_VPU_INC = resolve_xring_vpu_inc()
+OSS_HDR_FLAGS = (
+    [
+        "-DDIJUN_VPU_WITH_XRING_HEADERS=1",
+        "-I", str(XRING_VPU_INC),
+        f"-ffile-prefix-map={XRING_VPU_INC}=/xring_vpu_inc",
+    ]
+    if XRING_VPU_INC else []
+)
+
 REQUIRED_OMX_EXPORTS = {
     "OMX_Init",
     "OMX_Deinit",
@@ -118,6 +150,12 @@ REQUIRED_VDI_EXPORTS = REQUIRED_OMX_EXPORTS | {
     "dijun_vpu_client_process_frame_v2",
     "dijun_vpu_client_drain_eos_v2",
     "dijun_vpu_unpack_p010_msb_to_u16",
+    "dijun_vpu_vdi_get_engine_status",
+    "dijun_vpu_vdi_still_jpeg_decode",
+    "dijun_vpu_vdi_still_jpeg_encode",
+    "dijun_vpu_vdi_still_heif_decode",
+    "dijun_vpu_vdi_still_heif_encode",
+    "dijun_vpu_vdi_still_free",
 }
 
 FORBIDDEN_IPC_SYMS = {
@@ -202,9 +240,10 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
     hw_core_cflags = [
         "-mbranch-protection=standard",
         "-I", str(SRC_DIR / "vpu_hw_core"),
+        "-I", str(SRC_DIR / "vpu_oss_bridge"),
         "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         "-fno-emulated-tls", "-fPIC", "-ffunction-sections", "-fdata-sections",
-    ] + prefix_flags
+    ] + OSS_HDR_FLAGS + prefix_flags
 
     hw_objs: list[Path] = []
     for fn in HW_CORE_SRCS:
@@ -213,6 +252,11 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
         run_cmd([str(BIONIC_CC)] + hw_core_cflags + ["-c", str(src), "-o", str(obj)], log_lines)
         audit_tu_clean(obj, f"vpu_hw_core/{fn}", allow_exit=False, check_zero_socket=True, log_lines=log_lines)
         hw_objs.append(obj)
+
+    o_oss_bionic = obj_dir / "dijun_vpu_oss_bridge_bionic.o"
+    run_cmd([str(BIONIC_CC)] + hw_core_cflags + ["-c", str(OSS_BRIDGE_C), "-o", str(o_oss_bionic)], log_lines)
+    audit_tu_clean(o_oss_bionic, "vpu_oss_bridge/dijun_vpu_oss_bridge.c", allow_exit=False, check_zero_socket=True, log_lines=log_lines)
+    hw_objs.append(o_oss_bionic)
 
     ar_hw_core = out_dir / "libdijun_vpu_hw_core.a"
     run_cmd([str(LLVM_AR), "rcsD", str(ar_hw_core)] + [str(o) for o in hw_objs], log_lines)
@@ -252,6 +296,7 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
     # 3. Layer C: OHOS Musl ARM64 `libOMX_Core.z.so`, `libdijun_vpu_codec_vdi.z.so`, `vpu_codec_probe`
     ohos_vpu_cflags = [
         "--target=aarch64-linux-ohos",
+        "-D__OHOS__=1",
         "-mbranch-protection=pac-ret+b-key+bti",
         "-nostdinc",
         "-isystem", str(MUSL_INC),
@@ -259,9 +304,10 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
         "-I", str(SRC_DIR / "vpu_hw_core"),
         "-I", str(SRC_DIR / "vpu_ipc"),
         "-I", str(SRC_DIR / "codec_vdi"),
+        "-I", str(SRC_DIR / "vpu_oss_bridge"),
         "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         "-fno-emulated-tls", "-fPIC", "-ffunction-sections", "-fdata-sections",
-    ] + prefix_flags
+    ] + OSS_HDR_FLAGS + prefix_flags
 
     ohos_ldflags = [
         "--target=aarch64-linux-ohos",
@@ -278,18 +324,20 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
     vdi_c = SRC_DIR / "codec_vdi/dijun_vpu_codec_vdi.c"
     omx_c = SRC_DIR / "codec_vdi/libomx_core_vpu.c"
     prb_c = SRC_DIR / "codec_vdi/vpu_codec_probe.c"
-    crt_c = SRC_DIR / "codec_vdi/ohos_crt_start.c"
+    crt_c = PKG_ROOT.parent / "common/ohos_crt_start.c"
 
     o_vdi = obj_dir / "dijun_vpu_codec_vdi.o"
     o_omx = obj_dir / "libomx_core_vpu.o"
     o_prb = obj_dir / "vpu_codec_probe.o"
     o_crt = obj_dir / "ohos_crt_start.o"
+    o_oss = obj_dir / "dijun_vpu_oss_bridge_ohos.o"
 
     for s, o, allow_ex in [
         (vdi_c, o_vdi, False),
         (omx_c, o_omx, False),
         (prb_c, o_prb, False),
         (crt_c, o_crt, True),
+        (OSS_BRIDGE_C, o_oss, False),
     ]:
         run_cmd([str(OHOS_CC)] + ohos_vpu_cflags + ["-c", str(s), "-o", str(o)], log_lines)
         audit_tu_clean(o, f"codec_vdi/{s.name}", allow_exit=allow_ex, check_zero_socket=False, log_lines=log_lines)
@@ -300,7 +348,7 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
             "-shared",
             "-Wl,-soname,libdijun_vpu_codec_vdi.z.so",
             f"-Wl,--version-script={SRC_DIR / 'codec_vdi/vpu_codec_vdi.map'}",
-            str(o_vdi), str(o_omx), str(HMOS_MUSL_SO), str(OHOS_BUILTINS),
+            str(o_vdi), str(o_omx), str(o_oss), str(HMOS_MUSL_SO), str(OHOS_BUILTINS),
             "-o", str(so_vdi),
         ],
         log_lines,
@@ -312,7 +360,7 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
             "-shared",
             "-Wl,-soname,libOMX_Core.z.so",
             f"-Wl,--version-script={SRC_DIR / 'codec_vdi/omx_core.map'}",
-            str(o_vdi), str(o_omx), str(HMOS_MUSL_SO), str(OHOS_BUILTINS),
+            str(o_vdi), str(o_omx), str(o_oss), str(HMOS_MUSL_SO), str(OHOS_BUILTINS),
             "-o", str(so_omx),
         ],
         log_lines,
@@ -324,7 +372,7 @@ def build_round(round_tag: str, log_lines: list[str]) -> tuple[Path, dict[str, P
             "-pie",
             "-Wl,-e,_start",
             "-Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1",
-            str(o_crt), str(o_vdi), str(o_prb), str(HMOS_MUSL_SO), str(OHOS_BUILTINS),
+            str(o_crt), str(o_vdi), str(o_prb), str(o_oss), str(HMOS_MUSL_SO), str(OHOS_BUILTINS),
             "-o", str(bin_prb),
         ],
         log_lines,
@@ -578,7 +626,7 @@ def run_probe_against_mock_server(
 def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
     tdir = Path(tempfile.mkdtemp(prefix="w44_vpu_v2_host_san_"))
     try:
-        hw_c_files = [str(SRC_DIR / "vpu_hw_core" / fn) for fn in HW_CORE_SRCS]
+        hw_c_files = [str(SRC_DIR / "vpu_hw_core" / fn) for fn in HW_CORE_SRCS] + [str(OSS_BRIDGE_C)]
         ipc_c = str(SRC_DIR / "vpu_ipc/dijun_vpu_ipc_server.c")
         vdi_c = str(SRC_DIR / "codec_vdi/dijun_vpu_codec_vdi.c")
         omx_c = str(SRC_DIR / "codec_vdi/libomx_core_vpu.c")
@@ -587,6 +635,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         vc8000e_c = str(PKG_ROOT / "tests/test_postw48_vc8000e_4scenarios.c")
         w49b_c = str(PKG_ROOT / "tests/test_w49b_t2_vpu_hdr_suite.c")
         mod03_c = str(PKG_ROOT / "tests/test_mod03_vpu_contract.c")
+        t6_c = str(PKG_ROOT / "tests/test_b000041_t6_vpu_bili_reschg_and_avc.c")
         wd_test_c = str(PKG_ROOT / "tests/test_w44_sidecar_vpu_watchdog.c")
         sc_src = Path(os.environ.get("PAEONIA_CORE_DIR", "").strip() or os.environ.get("UNIOHOS_CORE_DIR", "").strip() or str(PKG_ROOT.parents[3] / "PaeoniaOS/core")) / "sidecar-runtime"
 
@@ -594,33 +643,37 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
             "-I", str(SRC_DIR / "vpu_hw_core"),
             "-I", str(SRC_DIR / "vpu_ipc"),
             "-I", str(SRC_DIR / "codec_vdi"),
+            "-I", str(SRC_DIR / "vpu_oss_bridge"),
             "-std=c11", "-O1", "-g", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror", "-pthread",
-        ]
+        ] + OSS_HDR_FLAGS
 
         # ---- 0. Normal (-O2 unsanitized) Host Suite + Probe + Watchdog ----
         norm_inc = [
             "-I", str(SRC_DIR / "vpu_hw_core"),
             "-I", str(SRC_DIR / "vpu_ipc"),
             "-I", str(SRC_DIR / "codec_vdi"),
+            "-I", str(SRC_DIR / "vpu_oss_bridge"),
             "-std=c11", "-O2",
             "-Wall", "-Wextra", "-Werror", "-pthread",
-        ]
+        ] + OSS_HDR_FLAGS
         norm_so = str(tdir / "libOMX_Core_norm.so")
         norm_suite = str(tdir / "test_w44_vpu_v2_suite_norm")
         norm_vc8000e = str(tdir / "test_postw48_vc8000e_4scenarios_norm")
         norm_w49b = str(tdir / "test_w49b_t2_vpu_hdr_suite_norm")
         norm_mod03 = str(tdir / "test_mod03_vpu_contract_norm")
+        norm_t6 = str(tdir / "test_b000041_t6_vpu_bili_reschg_and_avc_norm")
         norm_prb = str(tdir / "vpu_codec_probe_norm")
         norm_wd = str(tdir / "test_w44_sidecar_vpu_watchdog_norm")
         host_br = str(tdir / "dijun_vpu_bridge_host")
 
-        run_cmd([HOST_CC] + norm_inc + ["-fPIC", "-shared", vdi_c, omx_c, "-o", norm_so], asan_log)
+        run_cmd([HOST_CC] + norm_inc + ["-fPIC", "-shared", vdi_c, omx_c, str(OSS_BRIDGE_C), "-ldl", "-o", norm_so], asan_log)
         run_cmd([HOST_CC] + norm_inc + hw_c_files + [vdi_c, suite_c, "-ldl", "-lm", "-o", norm_suite], asan_log)
         run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, vc8000e_c, "-ldl", "-lm", "-o", norm_vc8000e], asan_log)
         run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, w49b_c, "-ldl", "-lm", "-o", norm_w49b], asan_log)
         run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, mod03_c, "-ldl", "-lm", "-o", norm_mod03], asan_log)
-        run_cmd([HOST_CC] + norm_inc + [vdi_c, prb_c, "-ldl", "-lm", "-o", norm_prb], asan_log)
+        run_cmd([HOST_CC] + norm_inc + ["-Wno-unused-function"] + hw_c_files + [vdi_c, t6_c, "-ldl", "-lm", "-o", norm_t6], asan_log)
+        run_cmd([HOST_CC] + norm_inc + [vdi_c, prb_c, str(OSS_BRIDGE_C), "-ldl", "-lm", "-o", norm_prb], asan_log)
         run_cmd([HOST_CC] + vpu_inc + hw_c_files + [ipc_c, "-ldl", "-o", host_br], asan_log)
         run_cmd(
             [
@@ -635,6 +688,7 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         run_cmd([norm_vc8000e, norm_so], asan_log, env=DET_ENV)
         run_cmd([norm_w49b, norm_so], asan_log, env=DET_ENV)
         run_cmd([norm_mod03, norm_so], asan_log, env=DET_ENV)
+        run_cmd([norm_t6, norm_so], asan_log, env=DET_ENV)
         run_probe_against_mock_server(
             norm_suite, norm_prb, norm_so,
             ["probe", "disconnected_fallback", "surface_alloc_preset", "zerocopy_dec", "venc_4k60", "av1_dec", "dec_8k", "cb1_rpu", "all"],
@@ -654,20 +708,23 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         asan_vc8000e = str(tdir / "test_postw48_vc8000e_4scenarios_asan")
         asan_w49b = str(tdir / "test_w49b_t2_vpu_hdr_suite_asan")
         asan_mod03 = str(tdir / "test_mod03_vpu_contract_asan")
+        asan_t6 = str(tdir / "test_b000041_t6_vpu_bili_reschg_and_avc_asan")
         asan_prb = str(tdir / "vpu_codec_probe_asan")
 
-        run_cmd([HOST_CC] + vpu_inc + ["-fPIC", "-shared", "-fsanitize=address,undefined", vdi_c, omx_c, "-o", asan_so], asan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-fPIC", "-shared", "-fsanitize=address,undefined", vdi_c, omx_c, str(OSS_BRIDGE_C), "-ldl", "-o", asan_so], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, suite_c, "-ldl", "-lm", "-o", asan_suite], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, vc8000e_c, "-ldl", "-lm", "-o", asan_vc8000e], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, w49b_c, "-ldl", "-lm", "-o", asan_w49b], asan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, mod03_c, "-ldl", "-lm", "-o", asan_mod03], asan_log)
-        run_cmd([HOST_CC] + vpu_inc + ["-fsanitize=address,undefined,leak", vdi_c, prb_c, "-ldl", "-lm", "-o", asan_prb], asan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fsanitize=address,undefined,leak"] + hw_c_files + [vdi_c, t6_c, "-ldl", "-lm", "-o", asan_t6], asan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-fsanitize=address,undefined,leak", vdi_c, prb_c, str(OSS_BRIDGE_C), "-ldl", "-lm", "-o", asan_prb], asan_log)
 
         # 1a. Full W44 VPU V2 + Post-W48 VC8000E 4-Scenario + W49B-T2 HDR + MOD03 ASan+UBSan+LSan suites
         run_cmd([asan_suite, asan_so], asan_log, env=env_a)
         run_cmd([asan_vc8000e, asan_so], asan_log, env=env_a)
         run_cmd([asan_w49b, asan_so], asan_log, env=env_a)
         run_cmd([asan_mod03, asan_so], asan_log, env=env_a)
+        run_cmd([asan_t6, asan_so], asan_log, env=env_a)
 
         # 1b. Offline probe checks (disconnected_fallback 7/7 PASS; av1_dec offline MUST FAIL with 0x80001000; invalid_mode rc=2)
         out_disc = run_cmd([asan_prb, "--mode=disconnected_fallback", f"--omx-so={asan_so}"], asan_log, env=env_a)
@@ -745,19 +802,22 @@ def run_host_sanitizers(asan_log: list[str], tsan_log: list[str]) -> None:
         tsan_vc8000e = str(tdir / "test_postw48_vc8000e_4scenarios_tsan")
         tsan_w49b = str(tdir / "test_w49b_t2_vpu_hdr_suite_tsan")
         tsan_mod03 = str(tdir / "test_mod03_vpu_contract_tsan")
+        tsan_t6 = str(tdir / "test_b000041_t6_vpu_bili_reschg_and_avc_tsan")
         tsan_prb = str(tdir / "vpu_codec_probe_tsan")
 
-        run_cmd([HOST_CC] + vpu_inc + ["-fPIC", "-shared", "-fsanitize=thread", vdi_c, omx_c, "-o", tsan_so], tsan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-fPIC", "-shared", "-fsanitize=thread", vdi_c, omx_c, str(OSS_BRIDGE_C), "-ldl", "-o", tsan_so], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, suite_c, "-ldl", "-lm", "-o", tsan_suite], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, vc8000e_c, "-ldl", "-lm", "-o", tsan_vc8000e], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, w49b_c, "-ldl", "-lm", "-o", tsan_w49b], tsan_log)
         run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, mod03_c, "-ldl", "-lm", "-o", tsan_mod03], tsan_log)
-        run_cmd([HOST_CC] + vpu_inc + ["-fPIE", "-pie", "-fsanitize=thread", vdi_c, prb_c, "-ldl", "-lm", "-o", tsan_prb], tsan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-Wno-unused-function", "-fPIE", "-pie", "-fsanitize=thread"] + hw_c_files + [vdi_c, t6_c, "-ldl", "-lm", "-o", tsan_t6], tsan_log)
+        run_cmd([HOST_CC] + vpu_inc + ["-fPIE", "-pie", "-fsanitize=thread", vdi_c, prb_c, str(OSS_BRIDGE_C), "-ldl", "-lm", "-o", tsan_prb], tsan_log)
 
         run_cmd([tsan_suite, tsan_so], tsan_log, env=env_t)
         run_cmd([tsan_vc8000e, tsan_so], tsan_log, env=env_t)
         run_cmd([tsan_w49b, tsan_so], tsan_log, env=env_t)
         run_cmd([tsan_mod03, tsan_so], tsan_log, env=env_t)
+        run_cmd([tsan_t6, tsan_so], tsan_log, env=env_t)
         run_probe_against_mock_server(
             tsan_suite, tsan_prb, tsan_so,
             ["probe", "disconnected_fallback", "zerocopy_dec", "venc_4k60", "av1_dec", "cb1_rpu"],

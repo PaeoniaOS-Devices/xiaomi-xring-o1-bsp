@@ -467,6 +467,100 @@ static int ro_read_first_positive_i64(const char *const *rels, size_t count, int
     return -ENOENT;
 }
 
+static int ro_read_first_nonneg_i64(const char *const *rels, size_t count, int64_t *out)
+{
+    for (size_t i = 0; i < count; i++) {
+        int64_t tmp = 0;
+        if (rels[i] && ro_read_rel_i64(rels[i], &tmp) == 0 && tmp >= 0) {
+            *out = tmp;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+/* Strictly parse first unsigned decimal percentage (1..100) from a regular sysfs node
+ * (O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC + S_ISREG; rejects truncation, NUL, signs). */
+static int ro_read_first_pct_strict(const char *rel_under_sys, int32_t *out_pct)
+{
+    if (!rel_under_sys || !out_pct || !is_safe_subpath(rel_under_sys))
+        return -EINVAL;
+
+    char root_copy[PATH_MAX];
+    pthread_mutex_lock(&g_cfg_mtx);
+    snprintf(root_copy, sizeof(root_copy), "%s", g_sysroot);
+    pthread_mutex_unlock(&g_cfg_mtx);
+
+    char path[PATH_MAX];
+    size_t rlen = strlen(root_copy);
+    size_t ulen = strlen(rel_under_sys);
+    if (rlen == 0) {
+        if (5U + ulen >= sizeof(path))
+            return -ENAMETOOLONG;
+        memcpy(path, "/sys/", 5U);
+        memcpy(path + 5U, rel_under_sys, ulen + 1U);
+    } else {
+        if (rlen + 5U + ulen >= sizeof(path))
+            return -ENAMETOOLONG;
+        memcpy(path, root_copy, rlen);
+        memcpy(path + rlen, "/sys/", 5U);
+        memcpy(path + rlen + 5U, rel_under_sys, ulen + 1U);
+    }
+
+#ifdef DIJUN_HOST_TEST
+    ro_notify_open_hook(rel_under_sys);
+#endif
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
+
+    char buf[128];
+    size_t got = 0;
+    int truncated = 0;
+    for (;;) {
+        if (got >= sizeof(buf)) {
+            truncated = 1;
+            break;
+        }
+        ssize_t r = read(fd, buf + got, sizeof(buf) - got);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -errno;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (truncated || got == 0 || memchr(buf, '\0', got) != NULL)
+        return -EINVAL;
+
+    char zbuf[129];
+    memcpy(zbuf, buf, got);
+    zbuf[got] = '\0';
+    const char *p = zbuf;
+    while (*p == ' ' || *p == '\t')
+        ++p;
+    if (!isdigit((unsigned char)*p))
+        return -EINVAL;
+    char *endp = NULL;
+    errno = 0;
+    unsigned long v = strtoul(p, &endp, 10);
+    if (errno != 0 || endp == p || (*endp != '\0' && !isspace((unsigned char)*endp)) ||
+        v < 1UL || v > 100UL)
+        return -ERANGE;
+    *out_pct = (int32_t)v;
+    return 0;
+}
+
 static int32_t clamp_i32(int64_t v)
 {
     if (v > INT32_MAX) return INT32_MAX;
@@ -973,7 +1067,7 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
 
     char c_cap[300] = {0}, c_volt[300] = {0}, c_temp[300] = {0}, c_hlth[300] = {0};
     char c_stat[300] = {0}, c_pres[300] = {0}, c_tech[300] = {0};
-    char c_cnt[300] = {0}, c_full[300] = {0}, c_des[300] = {0};
+    char c_cnt[300] = {0}, c_full[300] = {0}, c_des[300] = {0}, c_cyc[300] = {0};
     char c_cavg[300] = {0}, c_cnow[300] = {0};
     char c_socdec[300] = {0}, c_capraw[300] = {0};
 
@@ -988,6 +1082,7 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
         snprintf(c_cnt,  sizeof(c_cnt),  "%s/charge_counter", custom_dir);
         snprintf(c_full, sizeof(c_full), "%s/charge_full", custom_dir);
         snprintf(c_des,  sizeof(c_des),  "%s/charge_full_design", custom_dir);
+        snprintf(c_cyc,  sizeof(c_cyc),  "%s/cycle_count", custom_dir);
         snprintf(c_cavg, sizeof(c_cavg), "%s/current_avg", custom_dir);
         snprintf(c_cnow, sizeof(c_cnow), "%s/current_now", custom_dir);
         snprintf(c_socdec, sizeof(c_socdec), "%s/soc_decimal", custom_dir);
@@ -1639,32 +1734,51 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
         pthread_mutex_unlock(&g_cfg_mtx);
     }
 
-    /* Energy / Charge Counter / Real Battery Health normalization (uAh -> mAh & %) */
+    /* Energy / Charge Counter / Real Battery Health + Cycle Count normalization
+     * Aligned with Xiaomi BMS fg_master (ui_soh + +10% raw soh guardrail, never soh_new)
+     * so Battery HDI and libbms_hidl_interface.so report identical SOH/FCC/cycles. */
     const char *design_only_paths[] = {
         c_des[0] ? c_des : NULL,
         "class/power_supply/battery/charge_full_design",
         "class/power_supply/bms/charge_full_design",
+        "class/xm_power/fg_master/charge_full_design",
+        "class/xm_power/fuelgauge/strategy_fg/charge_full_design",
     };
     const char *full_only_paths[] = {
         c_full[0] ? c_full : NULL,
         "class/power_supply/battery/charge_full",
         "class/power_supply/bms/charge_full",
+        "class/xm_power/fg_master/charge_full",
+        "class/xm_power/fuelgauge/strategy_fg/charge_full",
+    };
+    const char *cycle_paths[] = {
+        c_cyc[0] ? c_cyc : NULL,
+        "class/power_supply/battery/cycle_count",
+        "class/power_supply/bms/cycle_count",
+        "class/xm_power/fg_master/cycle_count",
+        "class/xm_power/fuelgauge/strategy_fg/cycle_count",
     };
     int64_t design_uah = DIJUN_BATT_RATED_UAH;
     int64_t full_uah = 0;
-    if (ro_read_first_positive_i64(design_only_paths, 3, &val) == 0) {
+    if (ro_read_first_positive_i64(design_only_paths, 5, &val) == 0) {
         if (val < 20000) val *= 1000;
         design_uah = val;
     }
-    if (ro_read_first_positive_i64(full_only_paths, 3, &val) == 0) {
+    if (ro_read_first_positive_i64(full_only_paths, 5, &val) == 0) {
         if (val < 20000) val *= 1000;
         full_uah = val;
     } else {
         full_uah = design_uah;
     }
+    if (ro_read_first_nonneg_i64(cycle_paths, 5, &val) == 0) {
+        out->cycle_count = clamp_i32(val);
+    } else {
+        out->cycle_count = 0;
+    }
     out->total_energy_uah = clamp_i32(design_uah);
     out->charge_design_mah = clamp_i32(design_uah / 1000LL);
     out->charge_full_mah = clamp_i32(full_uah / 1000LL);
+    int32_t fcc_hpct = 100;
     if (design_uah > 0 && full_uah > 0) {
         uint64_t f = (uint64_t)full_uah;
         uint64_t d = (uint64_t)design_uah;
@@ -1681,9 +1795,43 @@ int dijun_battery_ro_sample(DijunBatteryRoSnapshot *out)
         }
         if (hpct < 1U) hpct = 1U;
         if (hpct > 100U) hpct = 100U;
-        out->battery_health_pct = (int32_t)hpct;
-    } else {
-        out->battery_health_pct = 100;
+        fcc_hpct = (int32_t)hpct;
+    }
+    out->battery_health_pct = fcc_hpct;
+
+    /* Align with Xiaomi BMS fuelgauge SOH (fg_master/ui_soh[0] capped at +10% above raw soh) */
+    {
+        static const char *const kRawSohPaths[3] = {
+            "class/xm_power/fg_master/soh",
+            "class/power_supply/bms/soh",
+            "class/power_supply/battery/soh",
+        };
+        int32_t ui_soh = 0;
+        int has_ui = (ro_read_first_pct_strict("class/xm_power/fg_master/ui_soh", &ui_soh) == 0);
+        int32_t raw_soh = 0;
+        int has_raw = 0;
+        for (size_t si = 0; si < 3; ++si) {
+            if (ro_read_first_pct_strict(kRawSohPaths[si], &raw_soh) == 0) {
+                has_raw = 1;
+                break;
+            }
+        }
+        int32_t gauge_soh = 0;
+        int has_gauge_soh = 0;
+        if (has_ui) {
+            gauge_soh = (has_raw && ui_soh > raw_soh + 10) ? (raw_soh + 10) : ui_soh;
+            has_gauge_soh = 1;
+        } else if (has_raw) {
+            gauge_soh = raw_soh;
+            has_gauge_soh = 1;
+        }
+        if (has_gauge_soh && gauge_soh >= 1 && gauge_soh <= 100) {
+            out->battery_health_pct = gauge_soh;
+            if (out->charge_design_mah > 0 && gauge_soh != fcc_hpct) {
+                out->charge_full_mah = (int32_t)(((int64_t)out->charge_design_mah *
+                                                  (int64_t)gauge_soh + 50LL) / 100LL);
+            }
+        }
     }
 
     const char *cnt_paths[] = {

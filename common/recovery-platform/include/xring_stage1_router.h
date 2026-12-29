@@ -113,6 +113,32 @@ int stage1_unpack_recovery_bootimg(const char *recovery_img_path,
                                    uint32_t *out_files_unpacked,
                                    char *err_buf, size_t err_cap);
 
+/* Extract validated AUTO_OTA package path from `/run/dijun_recovery_mode` text
+ * written by Stage-1 (`auto_ota:<abs_path>`). Returns 1 if matched, 0 otherwise,
+ * or -1 on invalid output buffer (`out_pkg_path == NULL || out_cap == 0`). */
+int stage1_extract_auto_ota_pkg(const char *stage1_mode,
+                                char *out_pkg_path, size_t out_cap);
+
+/* Select pending AUTO_OTA source and DJBC consume status (R2 P0-1):
+ * Only bind djbc_auto_ota_consumed / djbc_auto_ota_consume_rc when the selected
+ * source is literally DJBC_MODE_AUTO_OTA with a non-empty ota_pkg_path.
+ * Residual DJBC_MODE_NORMAL/RECOVERY blocks never suppress BCB --update_package.
+ * Returns 1 when an AUTO_OTA source is selected, 0 when none pending, or -1 on error. */
+int stage1_select_auto_ota_source(int have_s1_auto_ota,
+                                  const char *s1_auto_ota_pkg,
+                                  int have_djbc,
+                                  uint32_t djbc_target_mode,
+                                  const char *djbc_ota_pkg_path,
+                                  size_t djbc_ota_pkg_cap,
+                                  int djbc_auto_ota_consumed,
+                                  int djbc_auto_ota_consume_rc,
+                                  int bcb_is_update_pkg,
+                                  const char *bcb_update_pkg_path,
+                                  char *out_pkg_path,
+                                  size_t out_pkg_cap,
+                                  int *out_consumed_flag,
+                                  int *out_consume_rc);
+
 int stage1_prepare_recovery_or_fallback(const char *recovery_img_path,
                                         const char *dest_root_dir,
                                         stage1_route_plan_t *io_plan,

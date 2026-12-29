@@ -441,8 +441,12 @@ static void test_t2_live_e2e_slot9_cleanup(const std::string &fod_bin, const std
     for (int w = 0; w < 80 && read_text_d(ready).find("ready=1") == std::string::npos; ++w) sleep_ms_d(20);
     CHECK_D(read_text_d(ready).find("ready=1") != std::string::npos, "T2: live daemon ready");
 
-    /* 2a: Screen-OFF LPWG slot 9 unlock + syna_dev_resume skips slot 9 UP -> op_end MUST emit 0x81 */
+    /* 2a (b000040 Q2): Screen-OFF LPWG slot 9 unlock + syna_dev_resume skips slot 9 UP ->
+     * op_end MUST defer 0x81 (no eager chop), then emit 0x81 via lpwg_orphan_timeout once
+     * the bounded >=500ms screen-on grace window expires. */
     size_t rel_base = count_substr(read_text_d(diag), "slot9_release=1");
+    size_t defer_base = count_substr(read_text_d(diag), "fod_slot9_up_deferred_lpwg_held=1 reason=op_end");
+    size_t orphan_base = count_substr(read_text_d(diag), "slot9_release=1 reason=lpwg_orphan_timeout");
     CHECK_D(rpc_start_auth(cfd, 9101ULL, 10u), "T2a: start auth");
     sleep_ms_d(120);
     emit_slot_down(fifo_rw, 9, 9, 720, 2502);
@@ -452,11 +456,18 @@ static void test_t2_live_e2e_slot9_cleanup(const std::string &fod_bin, const std
     /* Screen turns ON and auth finishes without kernel emitting slot 9 UP */
     setup_sysfs_d(sys, true);
     CHECK_D(rpc_cancel_auth(cfd, 9101ULL, 11u), "T2a: finish auth (active_op 1->0)");
-    for (int w = 0; w < 60 && count_substr(read_text_d(diag), "slot9_release=1") <= rel_base; ++w) sleep_ms_d(25);
-    CHECK_D(count_substr(read_text_d(diag), "slot9_release=1") > rel_base &&
-            read_text_d(diag).find("slot9_release=1 reason=op_end") != std::string::npos &&
+    for (int w = 0; w < 50 && count_substr(read_text_d(diag), "fod_slot9_up_deferred_lpwg_held=1 reason=op_end") <= defer_base; ++w) sleep_ms_d(10);
+    bool t2a_deferred = count_substr(read_text_d(diag), "fod_slot9_up_deferred_lpwg_held=1 reason=op_end") > defer_base;
+    sleep_ms_d(100);
+    bool t2a_no_eager_81 = (count_substr(read_text_d(diag), "slot9_release=1") == rel_base);
+    for (int w = 0; w < 60 && count_substr(read_text_d(diag), "slot9_release=1 reason=lpwg_orphan_timeout") <= orphan_base; ++w) sleep_ms_d(25);
+    std::string d_2a = read_text_d(diag);
+    CHECK_D(t2a_deferred && t2a_no_eager_81 &&
+            count_substr(d_2a, "slot9_release=1 reason=lpwg_orphan_timeout") > orphan_base &&
+            count_substr(d_2a, "slot9_release=1") > rel_base &&
+            read_text_d(xm).find("Fod_Press=0x81") != std::string::npos &&
             mh.downs.load() == mh.ups.load(),
-            "T2a: LPWG slot 9 unlock emitted Fod_Press=0x81 on op_end (even with host_armed=false) & balanced UP");
+            "T2a: LPWG slot 9 op_end deferred 0x81, then emitted Fod_Press=0x81 via lpwg_orphan_timeout & balanced UP");
     write_text_d(fpsys, "0\n");
 
     /* 2b: Screen-ON unlock + Sidecar latched fod_press_status='1' (934ms plugin timeout) ->
@@ -537,9 +548,10 @@ static void test_t2_live_e2e_slot9_cleanup(const std::string &fod_bin, const std
     }
     CHECK_D(mh.downs.load() == mh.ups.load(), "T2e: all 5 consecutive unlocks balanced downs == ups");
 
-    /* 2f (R2 P1-3): Screen-OFF auth failure while finger stays held (slot 9 + BTN_INFO=1):
-     * op_end emits 0x81, yet wait_lift_before_rearm MUST stay latched so repeated SYN_REPORT /
-     * LPWG slot 9 re-emissions while finger has NOT lifted NEVER trigger duplicate FOD DOWN! */
+    /* 2f (R2 P1-3 + b000040 Q2): Screen-OFF auth failure while finger stays held (slot 9 + BTN_INFO=1):
+     * op_end MUST defer 0x81 while LPWG slot 9 remains held (zero ghost re-fire), and
+     * wait_lift_before_rearm MUST stay latched so repeated SYN_REPORT / LPWG slot 9 re-emissions
+     * NEVER trigger duplicate FOD DOWN; genuine slot 9 lift releases 0x81 cleanly. */
     sleep_ms_d(180);
     setup_sysfs_d(sys, false); /* Screen OFF */
     write_text_d(fpsys, "1\n");
@@ -559,13 +571,21 @@ static void test_t2_live_e2e_slot9_cleanup(const std::string &fod_bin, const std
     for (int w = 0; w < 50 && mh.downs.load() <= d_before_2f; ++w) sleep_ms_d(20);
     CHECK_D(mh.downs.load() == d_before_2f + 1, "T2f: initial screen-off FOD DOWN delivered");
     size_t rel_2f = count_substr(read_text_d(diag), "slot9_release=1");
+    size_t defer_2f = count_substr(read_text_d(diag), "fod_slot9_up_deferred_lpwg_held=1 reason=op_end");
     CHECK_D(rpc_cancel_auth(cfd, 9301ULL, 51u), "T2f: auth failed/ended while screen still OFF");
-    for (int w = 0; w < 50 && count_substr(read_text_d(diag), "slot9_release=1") <= rel_2f; ++w) sleep_ms_d(20);
-    CHECK_D(count_substr(read_text_d(diag), "slot9_release=1") > rel_2f, "T2f: op_end emitted 0x81");
+    for (int w = 0; w < 25 && count_substr(read_text_d(diag), "fod_slot9_up_deferred_lpwg_held=1 reason=op_end") <= defer_2f; ++w) sleep_ms_d(20);
+    bool t2f_deferred = count_substr(read_text_d(diag), "fod_slot9_up_deferred_lpwg_held=1 reason=op_end") > defer_2f;
+    sleep_ms_d(120);
+    CHECK_D(t2f_deferred && count_substr(read_text_d(diag), "slot9_release=1") == rel_2f,
+            "T2f: op_end deferred 0x81 while screen-off LPWG slot 9 stayed held");
     /* Finger is STILL held while screen stays OFF (BTN_INFO=1 + IC re-emits LPWG slot 9) */
+    size_t xm81_2f_base = count_substr(read_text_d(xm), "Fod_Press=0x81");
     int d_after_end = mh.downs.load();
     CHECK_D(rpc_start_auth(cfd, 9302ULL, 52u), "T2f: restart auth while finger still held");
-    sleep_ms_d(120);
+    sleep_ms_d(180);
+    CHECK_D(count_substr(read_text_d(diag), "slot9_release=1") == rel_2f &&
+            count_substr(read_text_d(xm), "Fod_Press=0x81") == xm81_2f_base,
+            "T2f: ZERO 0x81 emitted immediately after restarting screen-off auth with held slot 9");
     for (int r = 0; r < 3; ++r) {
         std::vector<struct input_event> v;
         push_ev(v, EV_ABS, ABS_MT_SLOT, 9);
@@ -574,11 +594,15 @@ static void test_t2_live_e2e_slot9_cleanup(const std::string &fod_bin, const std
         push_ev(v, EV_ABS, ABS_MT_POSITION_Y, 2502);
         push_ev(v, EV_SYN, SYN_REPORT, 0);
         CHECK_D(write_ev_frame(fifo_rw, v), "T2f: re-emit held LPWG slot9");
-        sleep_ms_d(50);
+        sleep_ms_d(60);
     }
+    sleep_ms_d(120);
     CHECK_D(mh.downs.load() == d_after_end,
             "T2f: ZERO duplicate FOD DOWN while screen-off finger stays held");
-    /* Now user genuinely lifts finger (BTN_INFO=0 + slot 9 UP) -> fresh press MUST work! */
+    CHECK_D(count_substr(read_text_d(diag), "slot9_release=1") == rel_2f &&
+            count_substr(read_text_d(xm), "Fod_Press=0x81") == xm81_2f_base,
+            "T2f: ZERO 0x81 across op_end -> restart auth -> re-emitted held LPWG slot 9");
+    /* Now user genuinely lifts finger (BTN_INFO=0 + slot 9 UP) -> 0x81 released and fresh press MUST work! */
     {
         std::vector<struct input_event> v;
         push_ev(v, EV_KEY, 0x152, 0);
@@ -587,10 +611,13 @@ static void test_t2_live_e2e_slot9_cleanup(const std::string &fod_bin, const std
         push_ev(v, EV_SYN, SYN_REPORT, 0);
         CHECK_D(write_ev_frame(fifo_rw, v), "T2f: genuine lift BTN_INFO=0 + slot9 UP");
     }
+    for (int w = 0; w < 50 && count_substr(read_text_d(diag), "slot9_release=1") <= rel_2f; ++w) sleep_ms_d(20);
+    bool t2f_lift_rel = (count_substr(read_text_d(diag), "slot9_release=1") == rel_2f + 1u) &&
+                        (count_substr(read_text_d(xm), "Fod_Press=0x81") == xm81_2f_base + 1u);
     sleep_ms_d(80);
     emit_slot_down(fifo_rw, 9, 310, 720, 2502);
     for (int w = 0; w < 50 && mh.downs.load() <= d_after_end; ++w) sleep_ms_d(20);
-    CHECK_D(mh.downs.load() == d_after_end + 1, "T2f: fresh press after genuine lift succeeds");
+    CHECK_D(t2f_lift_rel && mh.downs.load() == d_after_end + 1, "T2f: genuine lift released 0x81 and fresh press succeeds");
     size_t rel_2f_end = count_substr(read_text_d(diag), "slot9_release=1");
     CHECK_D(rpc_cancel_auth(cfd, 9302ULL, 53u), "T2f: finish auth");
     emit_slot_up(fifo_rw, 9);

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# b000029 Track-5 parameter_contexts delta (maps privacy_apply trigger to existing dijun_m4_param; new_domains=0)
+# Required because dijun.* defaults to persist_param, which caps=[] dijun_ctrl_agent is denied under Enforcing=1.
+# Step-4 merge: append this single line to bsp/security-codesign/enforcing-boot-guard/configs/parameter_contexts.
+dijun.privacy_apply.trigger                      u:object_r:dijun_m4_param:s0

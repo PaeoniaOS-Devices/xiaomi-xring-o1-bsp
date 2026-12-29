@@ -34,7 +34,8 @@ typedef struct DijunBatteryRoSnapshot {
     int8_t  typec_antiburn_active; /* 1 when Type-C connector anti-burn alarm is active */
     uint64_t typec_alert_seq;    /* monotonic Type-C safety transition counter */
     int8_t  fg_unready;          /* 1 when fuelgauge published unready low-capacity transient */
-    int32_t battery_health_pct;  /* 1..100 % real health = charge_full / charge_full_design */
+    int32_t battery_health_pct;  /* 1..100 % real health (aligned with Xiaomi BMS ui_soh/soh) */
+    int32_t cycle_count;         /* >=0 charge cycles from battery/bms/fg_master */
     int32_t charge_full_mah;     /* real full capacity in mAh */
     int32_t charge_design_mah;   /* rated design capacity in mAh (6100) */
     int32_t charged_mah;         /* current charged capacity in mAh */

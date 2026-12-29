@@ -989,10 +989,32 @@ static int TestMod03R2LinearImportAndUsageGate(IDisplayBufferVdi *vdi)
         protH.size = 3117056;
         protH.format = 24;
         protH.usage = 0x18409ULL | kProtected;
-        CHECK(vdi->RegisterBuffer(protH) == -3);
-        CHECK(vdi->Mmap(protH) == nullptr);
+        errno = 0;
+        CHECK(vdi->RegisterBuffer(protH) == -EPERM && errno == EPERM);
+        errno = 0;
+        CHECK(vdi->Mmap(protH) == nullptr && errno == EPERM);
+        errno = 0;
+        CHECK(vdi->Unmap(protH) == -EPERM && errno == EPERM);
+        const uint64_t syncBefore = GetMock().syncCount.load(std::memory_order_relaxed);
+        errno = 0;
+        CHECK(vdi->FlushCache(protH) == -EPERM && errno == EPERM);
+        errno = 0;
+        CHECK(vdi->InvalidateCache(protH) == -EPERM && errno == EPERM);
+        CHECK(GetMock().syncCount.load(std::memory_order_relaxed) == syncBefore);
         std::vector<uint8_t> meta;
-        CHECK(vdi->GetMetadata(protH, 1U, meta) == -5);
+        errno = 0;
+        CHECK(vdi->GetMetadata(protH, 1U, meta) == -EPERM && errno == EPERM);
+        const std::vector<uint8_t> setVal = {1U, 0U, 0U, 0U};
+        errno = 0;
+        CHECK(vdi->SetMetadata(protH, 1U, setVal) == -EPERM && errno == EPERM);
+        std::vector<uint32_t> keys;
+        errno = 0;
+        CHECK(vdi->ListMetadataKeys(protH, keys) == -EPERM && errno == EPERM);
+        errno = 0;
+        CHECK(vdi->EraseMetadataKey(protH, 1U) == -EPERM && errno == EPERM);
+        OHOS::HDI::Display::Buffer::V1_2::ImageLayout protLay{};
+        errno = 0;
+        CHECK(vdi->GetImageLayout(protH, protLay) == -EPERM && errno == EPERM);
         close(protFd);
     }
 

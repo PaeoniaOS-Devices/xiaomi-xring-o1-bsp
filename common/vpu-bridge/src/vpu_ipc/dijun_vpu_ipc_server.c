@@ -112,6 +112,8 @@ enum vpu_job_kind {
     VPU_JOB_REG_OUT_BUF     = 6,
     VPU_JOB_RETURN_OUT_BUF  = 7,
     VPU_JOB_UNREG_OUT_POOL  = 8,
+    VPU_JOB_SET_DYN_HDR_RPU    = 9,
+    VPU_JOB_QUERY_THERMAL   = 10,
 };
 
 struct vpu_work_job {
@@ -144,7 +146,13 @@ struct vpu_work_job {
     int                              fd0;
     int                              fd1;
     uint32_t                         rpu_copied;
+    uint32_t                         rpu_profile;
+    uint32_t                         rpu_verify_crc;
+    uint32_t                         rpu_in_len;
+    uint32_t                         rpu_out_profile;
+    uint32_t                         rpu_out_len;
     uint8_t                          rpu_buf[DIJUN_VPU_MAX_RPU_BYTES];
+    struct dijun_vpu_thermal_state_resp thermal_resp;
 };
 
 struct vpu_affinity_worker {
@@ -764,6 +772,21 @@ static void execute_worker_job(struct vpu_work_job *job)
     case VPU_JOB_UNREG_OUT_POOL:
         job->rc = dijun_vpu_hw_unreg_out_pool(job->sess, job->pool_gen);
         break;
+    case VPU_JOB_SET_DYN_HDR_RPU:
+        job->rc = dijun_vpu_hw_enc_set_dyn_hdr_rpu(job->sess, (uint8_t)job->rpu_profile,
+                                                job->rpu_buf, job->rpu_in_len,
+                                                job->rpu_verify_crc ? 1 : 0);
+        if (job->rc == 0 && job->sess) {
+            /* Capture under worker/op_mu before releasing back to IPC thread (zero race). */
+            pthread_mutex_lock(&job->sess->op_mu);
+            job->rpu_out_profile = job->sess->hw_dyn_hdr_profile;
+            job->rpu_out_len = job->sess->hw_dyn_hdr_pending_rpu_len;
+            pthread_mutex_unlock(&job->sess->op_mu);
+        }
+        break;
+    case VPU_JOB_QUERY_THERMAL:
+        job->rc = dijun_vpu_hw_thermal_query(job->hw, job->sess, &job->thermal_resp);
+        break;
     }
 }
 
@@ -1048,6 +1071,9 @@ static int submit_job_timed(struct dijun_vpu_server_state *srv, uint32_t worker_
     job_in->out_sess = job->out_sess;
     job_in->create_resp = job->create_resp;
     job_in->proc_resp = job->proc_resp;
+    job_in->thermal_resp = job->thermal_resp;
+    job_in->rpu_out_profile = job->rpu_out_profile;
+    job_in->rpu_out_len = job->rpu_out_len;
     job_in->rpu_copied = job->rpu_copied;
     if (job->rpu_copied > 0u) {
         uint32_t cn = (job->rpu_copied > DIJUN_VPU_MAX_RPU_BYTES)
@@ -2452,7 +2478,7 @@ static int handle_alloc_dmabuf(struct dijun_vpu_server_state *srv,
     memcpy(&ar, payload, sizeof(ar));
 
     int out_fd = -1;
-    uint32_t heap_used = 0u;
+    uint32_t heap_used = DIJUN_VPU_HEAP_NONE;
     int rc = dijun_vpu_alloc_dmabuf_with_ops(&srv->hw.sys_ops, ar.size, &out_fd, &heap_used);
     if (rc != 0 || out_fd < 0) {
         dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
@@ -2463,6 +2489,7 @@ static int handle_alloc_dmabuf(struct dijun_vpu_server_state *srv,
     struct dijun_vpu_alloc_resp resp;
     memset(&resp, 0, sizeof(resp));
     resp.size = (ar.size + 4095u) & ~4095u;
+    /* P0-3-C (R2): Forward exact DIJUN_VPU_HEAP_* enum (4=system-uncached, 3=system-cached, 2=memfd; 1=legacy-cached). */
     resp.heap_used = heap_used;
     pthread_mutex_lock(&srv->mu);
     resp.handle_id = srv->next_buf_id++;
@@ -3105,6 +3132,18 @@ static int handle_process_frame(struct dijun_vpu_server_state *srv,
     }
 
     if (rc != 0) {
+        if (rc == -ESHUTDOWN || (job.proc_resp.out_flags & DIJUN_VPU_FLAG_THERMAL_STOP) != 0u) {
+            if (is_v2_req) {
+                dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                                       req->req_id, 0u, (uint32_t)sizeof(job.proc_resp), rc);
+                return dijun_vpu_send_msg(cfd, &rh, &job.proc_resp, NULL, 0u);
+            }
+            struct dijun_vpu_process_resp v1_err;
+            memcpy(&v1_err, &job.proc_resp, sizeof(v1_err));
+            dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                                   req->req_id, 0u, (uint32_t)sizeof(v1_err), rc);
+            return dijun_vpu_send_msg(cfd, &rh, &v1_err, NULL, 0u);
+        }
         dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
                                req->req_id, 0u, 0u, rc);
         return dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
@@ -3563,6 +3602,99 @@ static int handle_destroy_session(struct dijun_vpu_server_state *srv,
     return dijun_vpu_send_msg(cfd, &rh, &resp, NULL, 0u);
 }
 
+static int handle_set_dyn_hdr_rpu(struct dijun_vpu_server_state *srv,
+                               const struct dijun_vpu_hdr *req,
+                               const uint8_t *payload, int cfd)
+{
+    struct dijun_vpu_hdr rh;
+    if (req->payload_len < sizeof(struct dijun_vpu_set_dyn_hdr_rpu_req)) {
+        dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                               req->req_id, 0u, 0u, -EINVAL);
+        return dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+    }
+    struct dijun_vpu_set_dyn_hdr_rpu_req sr;
+    memcpy(&sr, payload, sizeof(sr));
+    if (sr.rpu_len == 0u || sr.rpu_len > DIJUN_VPU_MAX_RPU_BYTES ||
+        req->payload_len != sizeof(sr) + sr.rpu_len) {
+        dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                               req->req_id, 0u, 0u, -EINVAL);
+        return dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+    }
+    struct dijun_vpu_hw_session *hw_sess = NULL;
+    uint32_t widx = 0u;
+    struct vpu_ipc_session_slot *slot = acquire_session_slot(srv, sr.session_id, &hw_sess, &widx);
+    if (!slot) {
+        dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                               req->req_id, 0u, 0u, -ENOENT);
+        return dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+    }
+    struct vpu_work_job job;
+    memset(&job, 0, sizeof(job));
+    job.kind = VPU_JOB_SET_DYN_HDR_RPU;
+    job.hw = &srv->hw;
+    job.sess = hw_sess;
+    job.rpu_profile = sr.profile;
+    job.rpu_verify_crc = sr.verify_crc;
+    job.rpu_in_len = sr.rpu_len;
+    memcpy(job.rpu_buf, payload + sizeof(sr), sr.rpu_len);
+    int rc = submit_job_sync(srv, widx, &job);
+    vpu_note_slot_job_result(srv, slot, widx, rc);
+    struct dijun_vpu_set_dyn_hdr_rpu_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    if (rc == 0) {
+        resp.accepted = 1u;
+        resp.profile = job.rpu_out_profile;
+        resp.rpu_len = job.rpu_out_len;
+    }
+    release_session_slot(srv, slot);
+    dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                           req->req_id, 0u, (rc == 0) ? sizeof(resp) : 0u, rc);
+    return dijun_vpu_send_msg(cfd, &rh, (rc == 0) ? &resp : NULL, NULL, 0u);
+}
+
+static int handle_query_thermal(struct dijun_vpu_server_state *srv,
+                                const struct dijun_vpu_hdr *req,
+                                const uint8_t *payload, int cfd)
+{
+    struct dijun_vpu_hdr rh;
+    uint32_t sid = 0u;
+    if (req->payload_len == sizeof(uint32_t)) {
+        memcpy(&sid, payload, sizeof(sid));
+    } else if (req->payload_len != 0u) {
+        dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                               req->req_id, 0u, 0u, -EINVAL);
+        return dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+    }
+
+    struct dijun_vpu_thermal_state_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    int rc = 0;
+    if (sid != 0u) {
+        struct dijun_vpu_hw_session *hw_sess = NULL;
+        uint32_t widx = 0u;
+        struct vpu_ipc_session_slot *slot = acquire_session_slot(srv, sid, &hw_sess, &widx);
+        if (!slot) {
+            dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                                   req->req_id, 0u, 0u, -ENOENT);
+            return dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+        }
+        struct vpu_work_job job;
+        memset(&job, 0, sizeof(job));
+        job.kind = VPU_JOB_QUERY_THERMAL;
+        job.hw = &srv->hw;
+        job.sess = hw_sess;
+        rc = submit_job_sync(srv, widx, &job);
+        vpu_note_slot_job_result(srv, slot, widx, rc);
+        if (rc == 0) resp = job.thermal_resp;
+        release_session_slot(srv, slot);
+    } else {
+        rc = dijun_vpu_hw_thermal_query(&srv->hw, NULL, &resp);
+    }
+    dijun_vpu_hdr_init_ver(&rh, req->version, DIJUN_VPU_MSG_RESP, req->opcode,
+                           req->req_id, 0u, (rc == 0) ? sizeof(resp) : 0u, rc);
+    return dijun_vpu_send_msg(cfd, &rh, (rc == 0) ? &resp : NULL, NULL, 0u);
+}
+
 static int vpu_dispatch_client_once(struct dijun_vpu_server_state *srv, int cfd)
 {
     struct dijun_vpu_hdr req;
@@ -3612,6 +3744,12 @@ static int vpu_dispatch_client_once(struct dijun_vpu_server_state *srv, int cfd)
             break;
         case DIJUN_VPU_OP_UNREG_OUT_POOL:
             send_rc = handle_unreg_out_pool(srv, &req, payload, cfd);
+            break;
+        case DIJUN_VPU_OP_SET_DYN_HDR_RPU:
+            send_rc = handle_set_dyn_hdr_rpu(srv, &req, payload, cfd);
+            break;
+        case DIJUN_VPU_OP_QUERY_THERMAL:
+            send_rc = handle_query_thermal(srv, &req, payload, cfd);
             break;
         default: {
             struct dijun_vpu_hdr rh;

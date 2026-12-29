@@ -18,6 +18,7 @@
     dijun_vpu_client_close;
     dijun_vpu_client_probe;
     dijun_vpu_client_alloc_dmabuf;
+    dijun_vpu_client_alloc_dmabuf_ex;
     dijun_vpu_client_create_session;
     dijun_vpu_client_process_frame;
     dijun_vpu_client_flush_session;
@@ -31,9 +32,17 @@
     dijun_vpu_client_unreg_out_pool;
     dijun_vpu_client_process_frame_v2;
     dijun_vpu_client_drain_eos_v2;
+    dijun_vpu_client_set_dyn_hdr_rpu;
+    dijun_vpu_client_query_thermal;
     dijun_vpu_omx_pop_rpu;
     dijun_vpu_omx_classify_rpu_route;
     dijun_vpu_unpack_p010_msb_to_u16;
+    dijun_vpu_vdi_get_engine_status;
+    dijun_vpu_vdi_still_jpeg_decode;
+    dijun_vpu_vdi_still_jpeg_encode;
+    dijun_vpu_vdi_still_heif_decode;
+    dijun_vpu_vdi_still_heif_encode;
+    dijun_vpu_vdi_still_free;
     __cfi_check;
   local:
     *;

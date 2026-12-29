@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "track": "b000043-B43-1-P0-2",
+  "release_tier": "Alpha 1",
+  "new_cil_rules": 0,
+  "ssot_targets": [
+    {
+      "id": "thermal_service_config",
+      "policy": "MUST_REPLACE",
+      "repo_relpath": "bsp/perf-standby/configs/thermal_service_config.xml",
+      "partition": "sys_prod_b",
+      "target_path": "/etc/thermal_config/thermal_service_config.xml",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "bytes": 2753,
+      "sha256": "a80530f8b5fa8f939b2e2261bc61cc2b47194348bc66fce7d657d49d2e305c82",
+      "rationale": "Replace stale W47 9-action config (soc 80C -> L4 + 7 socperf caps) with R4P10-W5/B43-1 anti-fight SSOT; keep temperature_query_enum count <= 10 to fix InitSensorTypeMap invalid sensor type:2."
+    },
+    {
+      "id": "thermal_hdi_config_sys_prod",
+      "policy": "MUST_REPLACE",
+      "repo_relpath": "bsp/perf-standby/configs/thermal_hdi_config.xml",
+      "partition": "sys_prod_b",
+      "target_path": "/etc/thermal_config/thermal_hdi_config.xml",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "bytes": 3123,
+      "sha256": "ad62b472b1c6d0e0d530b38c02ab52981c186410b61779de2e48331f4916b600",
+      "rationale": "Override stale sys_prod interval=2000 config via GetOneCfgFile priority; dual-map quiet_therm to shell and shell_frame for ThermalAware and GameServicePerf(519)."
+    },
+    {
+      "id": "thermal_hdi_config_vendor",
+      "policy": "MUST_REPLACE",
+      "repo_relpath": "bsp/perf-standby/configs/thermal_hdi_config.xml",
+      "partition": "vendor_b",
+      "target_path": "/etc/thermal_config/thermal_hdi_config.xml",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "bytes": 3123,
+      "sha256": "ad62b472b1c6d0e0d530b38c02ab52981c186410b61779de2e48331f4916b600",
+      "rationale": "Keep vendor_b fallback byte-identical to sys_prod_b SSOT."
+    },
+    {
+      "id": "thermal_aware_xring_o1",
+      "policy": "OPT_IN_CLUSTER_OVERLAY",
+      "repo_relpath": "bsp/perf-standby/configs/thermal_aware_xring_o1.xml",
+      "partition": "sys_prod_b",
+      "target_path": "/etc/thermal_config/thermal_aware_config.xml",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "bytes": 1404,
+      "sha256": "6d6bbd4ed733ceabf1275c8c5bbc5d6bff9cb4c2ce4c9b8d1a1b94661f82f5fb",
+      "rationale": "Plaintext XML accepted by libsuspend_manager_service.z.so GetExtConfig(4) (0x20ba08). Provides XRING O1 2+4+2+2 blueair clusters and thermal_info=5,6000,25000. Opt-in only: do not blindly overwrite 16,977 B encrypted donor file before confirming no donor-only section is required."
+    }
+  ],
+  "thermal_aware_opt_in": {
+    "default_enabled": false,
+    "opt_in_env": "DIJUN_THERMAL_AWARE_OPT_IN",
+    "opt_in_cli_flag": "--require-thermal-aware",
+    "runtime_conf_path": "/data/vendor/dijun/thermal_aware.optin",
+    "rollback_policy": "remove_overlay_restore_donor_and_clear_optin",
+    "single_hw_writer_owners": [
+      "dijun_xring_perf_daemon",
+      "dijun_xring_thermd"
+    ],
+    "emerg_wall_bypass_allowed": false
+  },
+  "readonly_anchors": [
+    {
+      "partition": "sys_prod_b",
+      "target_path": "/etc/ressched/res_sched_config.xml",
+      "note": "Already contains XRING O1 clusterTopology: little=0-1(policy0), middle=2-5(policy2), big=6-7(policy4), prime=8-9(policy8)."
+    }
+  ],
+  "forbidden_thermal_service_actions": [
+    "cpu_p0",
+    "cpu_p2",
+    "cpu_p4",
+    "cpu_p8",
+    "gpu_cap",
+    "npu_cap",
+    "ddr_cap",
+    "cpu_big",
+    "cpu_med",
+    "cpu_lit",
+    "gpu",
+    "reboot"
+  ],
+  "out_of_scope_followup": [
+    "audio_server/HallCoverStateSupervisor and hiview/XPerf read /sys/class/hw_thermal/temp/shell_frame/temp (kernel sysfs node outside bsp/perf-standby/ write scope)."
+  ]
+}

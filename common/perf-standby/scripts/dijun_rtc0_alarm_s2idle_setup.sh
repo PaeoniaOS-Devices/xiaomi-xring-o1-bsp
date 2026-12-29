@@ -85,6 +85,35 @@ apply_rtc0_s2idle() {
         ar_wakealarm_ok=1
     fi
 
+    ar_pmic_en="unknown"
+    if [ -r "$ar_pmic_wakeup" ]; then
+        read -r ar_pmic_en < "$ar_pmic_wakeup" || ar_pmic_en="unknown"
+    fi
+
+    # Read-only power-off alarm bridge telemetry (never clobbers wakealarm or /dev/rtc0)
+    ar_poa_bin=0
+    if [ -x "$ar_root/vendor/bin/dijun_power_off_alarm" ]; then
+        ar_poa_bin=1
+    fi
+    ar_poa_armed=0
+    ar_poa_wake=0
+    ar_poa_state="$ar_vendor_dir/power_off_alarm.state"
+    if [ -r "$ar_poa_state" ]; then
+        while IFS='=' read -r ar_k ar_v; do
+            case "$ar_k" in
+                armed)
+                    [ "$ar_v" = "1" ] && ar_poa_armed=1
+                    ;;
+                wake_epoch)
+                    case "$ar_v" in
+                        ''|*[!0-9]*) ;;
+                        *) ar_poa_wake="$ar_v" ;;
+                    esac
+                    ;;
+            esac
+        done < "$ar_poa_state"
+    fi
+
     # Exempt exact-alarm critical processes from cgroup.freeze=1 deep sleep freeze
     write_inplace "$ar_vendor_dir/rtc0_alarm_exempt.conf" \
 "exempt_sa=time_service
@@ -96,6 +125,10 @@ s2idle_rtc_irq_wakeup=1"
 "rtc0_wakeup_nodes=$ar_found
 rtc0_hctosys=$ar_hctosys
 rtc0_wakealarm_present=$ar_wakealarm_ok
+pmic_rtc_wakeup_enabled=$ar_pmic_en
+poa_bin_present=$ar_poa_bin
+poa_state_armed=$ar_poa_armed
+poa_wake_epoch=$ar_poa_wake
 extra_keepalive_daemon=0"
 
     echo "[rtc0-setup] PASS wakeup_nodes=$ar_found hctosys=$ar_hctosys wakealarm=$ar_wakealarm_ok"
@@ -115,18 +148,28 @@ run_self_test() {
     _tb printf 'disabled\n' > "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power/wakeup"
     _tb printf 'disabled\n' > "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power/wakeup"
     _tb printf '1\n' > "$st_dir/sys/class/rtc/rtc0/hctosys"
-    _tb printf '0\n' > "$st_dir/sys/class/rtc/rtc0/wakealarm"
+    _tb printf '1797603540\n' > "$st_dir/sys/class/rtc/rtc0/wakealarm"
+    _tb printf 'armed=1\ntarget_epoch=1797603600\nwake_epoch=1797603540\nboot_lead=60\nupdated_rtc=1797600000\n' > "$st_dir/data/vendor/dijun/power_off_alarm.state"
 
     DRY_RUN=0
     apply_rtc0_s2idle "$st_dir"
 
     read -r st_w1 < "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power/wakeup"
     read -r st_w2 < "$st_dir/sys/class/rtc/rtc0/device/power/wakeup"
-    if [ "$st_w1" != "enabled" ] || [ "$st_w2" != "enabled" ]; then
-        echo "[rtc0-setup] FAIL wakeup state: $st_w1 / $st_w2" >&2
+    read -r st_w3 < "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power/wakeup"
+    read -r st_wa < "$st_dir/sys/class/rtc/rtc0/wakealarm"
+    if [ "$st_w1" != "enabled" ] || [ "$st_w2" != "enabled" ] || [ "$st_w3" != "enabled" ]; then
+        echo "[rtc0-setup] FAIL wakeup state: $st_w1 / $st_w2 / $st_w3" >&2
+        exit 1
+    fi
+    if [ "$st_wa" != "1797603540" ]; then
+        echo "[rtc0-setup] FAIL wakealarm clobbered: $st_wa" >&2
         exit 1
     fi
     _tb grep -qE "com\.huawei\.hmos\.clock|time_service" "$st_dir/data/vendor/dijun/rtc0_alarm_exempt.conf"
+    _tb grep -qE "^pmic_rtc_wakeup_enabled=enabled$" "$st_dir/data/vendor/dijun/rtc0_s2idle.status"
+    _tb grep -qE "^poa_state_armed=1$" "$st_dir/data/vendor/dijun/rtc0_s2idle.status"
+    _tb grep -qE "^poa_wake_epoch=1797603540$" "$st_dir/data/vendor/dijun/rtc0_s2idle.status"
 
     # Explicit safe cleanup without recursive-remove
     _tb rm -f "$st_dir/sys/class/rtc/rtc0/device/power/wakeup" \
@@ -134,6 +177,7 @@ run_self_test() {
           "$st_dir/sys/class/rtc/rtc0/wakealarm" \
           "$st_dir/sys/devices/platform/soc/e0008000.dw_apb_rtc/power/wakeup" \
           "$st_dir/sys/devices/platform/soc/spmi_pmic_rtc/power/wakeup" \
+          "$st_dir/data/vendor/dijun/power_off_alarm.state" \
           "$st_dir/data/vendor/dijun/rtc0_alarm_exempt.conf" \
           "$st_dir/data/vendor/dijun/rtc0_s2idle.status"
     _tb rmdir "$st_dir/sys/class/rtc/rtc0/device/power" \

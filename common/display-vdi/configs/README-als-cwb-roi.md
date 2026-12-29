@@ -6,8 +6,8 @@
 
 - Read-only default template path: `/vendor/etc/dijun/als_cwb_roi.conf` (`0644 root:root`, size strictly `<= 511 B` per `dijun_als_roi_parse_conf_file`).
 - Runtime override path: `/data/vendor/dijun/als_cwb_roi.conf` (`0644`, optional; takes precedence over `/vendor/etc/dijun/als_cwb_roi.conf`).
-- Default is `enable=0` (Fail-Closed opt-in). Set `enable=1` once on-device ALS ROI baseline verification is ready.
-- Geometry keys for Xiaomi 15S Pro (`dijun`) under-display TCS3720: `center_x=821`, `center_y=230`, `radius_px=30`.
+- Default template sets `enable=1` with Xiaomi 15S Pro (`dijun`) TCS3720 geometry `center_x=821`, `center_y=230`, `radius_px=30`. Setting `enable=0` in `/data/vendor/dijun/als_cwb_roi.conf` immediately reverts to Fail-Closed bypass.
+- Low-DBV anti-black-crush & 4ch (C/R/G/B) spectral crosstalk compensation reversible switches (`anti_crush=1`, `low_dbv_knee=512`, `leak_cap_permille=850`, `low_dbv_ema_num=3`, `matrix_comp=1`): rolls off OLED leakage subtraction smoothly below DBV 512 and caps subtraction at <=85% with a >=1 count ambient floor to avoid dim-scene dead-black lockup. High-DBV (`>= low_dbv_knee`) linear ROI averages remain bit-exact.
 
 ## 2. Shared Page Cross-Namespace Path & DAC Requirements (P0-1)
 

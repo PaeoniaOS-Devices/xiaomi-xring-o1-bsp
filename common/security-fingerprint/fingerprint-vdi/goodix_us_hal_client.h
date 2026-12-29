@@ -21,6 +21,12 @@
 extern "C" {
 #endif
 
+/* Internal Sidecar Binder broker hosted by dijun_sec_fp_bridge for zero-ENROLL
+ * hardware MiTEE Gatekeeper HAT minting (replaces legacy uid=990199 direct ENROLL). */
+#define DIJUN_GK_HAT_BROKER_DESC     "dijun.internal.IGkHatBroker"
+#define DIJUN_GK_HAT_BROKER_INSTANCE "dijun.internal.IGkHatBroker/default"
+#define DIJUN_GK_HAT_BROKER_TX_MINT  1u
+
 enum dijun_goodix_hal_evt_type {
     DIJUN_GHAL_EVT_ACQUIRED          = 1,
     DIJUN_GHAL_EVT_ENROLL_PROGRESS   = 2,
@@ -163,6 +169,8 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
                             const uint8_t bridge_key[32]);
 int dijun_goodix_hal_revoke_challenge(struct dijun_goodix_hal *h);
 int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint64_t operation_id);
+int dijun_goodix_hal_authenticate_ex(struct dijun_goodix_hal *h, uint32_t uid, uint64_t operation_id,
+                                     bool from_lpwg);
 int dijun_goodix_hal_cancel(struct dijun_goodix_hal *h);
 int dijun_goodix_hal_enumerate(struct dijun_goodix_hal *h);
 int dijun_goodix_hal_remove(struct dijun_goodix_hal *h, const uint32_t *fids, uint32_t count);
@@ -170,6 +178,11 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
                                    const uint8_t bridge_key[32]);
 int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t y,
                                   uint32_t minor, uint32_t major);
+int dijun_goodix_hal_pointer_down_ex(struct dijun_goodix_hal *h, int32_t x, int32_t y,
+                                     uint32_t minor, uint32_t major, bool from_lpwg);
+int dijun_goodix_hal_pointer_down_restart(struct dijun_goodix_hal *h, int32_t x, int32_t y,
+                                          uint32_t minor, uint32_t major,
+                                          bool from_lpwg, bool force_restart_capture);
 int dijun_goodix_hal_pointer_up(struct dijun_goodix_hal *h);
 void dijun_goodix_hal_notify_screen_state(struct dijun_goodix_hal *h, bool screen_on);
 

@@ -1,0 +1,75 @@
+{
+    "schema_version": 1,
+    "purpose": "NEW-H (13s SUSPEND_MSG freeze / AppMS TerminateApplication race) cgroup freezer probe policy whitelist and H1/H2 diagnostic contract.",
+    "runtime_enforcement_status": "PROBE_CONSUMED_CONTRACT_PENDING_DAEMON_WIRING",
+    "active_consumers": [
+        "/vendor/bin/probe_new_h_cgroup_freeze.sh"
+    ],
+    "pending_runtime_wiring": [
+        "resource_schedule_service",
+        "dijun_rekernel_unfreeze (after live H1 vs H2 probe confirmation)"
+    ],
+    "target_device": "dijun",
+    "deploy_path": "/vendor/etc/dijun/freezer_whitelist.json",
+    "forensic_evidence": {
+        "b000026_hits": 23,
+        "observed_pattern": "SUSPEND_MSG LifecycleDetectTimeoutProc status:8-8 try to freeze -> det+8.00s HALF -> det+13.00s TIMEOUT -> +21..60ms exit(0)",
+        "rekernel_oneway_finding": "bsp/perf-standby/src/dijun_rekernel_unfreeze.c:967 drops async oneway Binder transactions when cfg->thaw_async_oneway==0 (AppMS TerminateApplication / ScheduleTerminate may be oneway).",
+        "cgroup_v1_root": "/dev/frz",
+        "cgroup_v1_frozen_dirs": [
+            "/dev/frz/Frozen",
+            "/dev/frz/DeepFrozen",
+            "/dev/frz/DeepFrozenTemporary"
+        ],
+        "cgroup_v1_thawed_dir": "/dev/frz/Thawed",
+        "cgroup_v2_roots": [
+            "/sys/fs/cgroup/unified",
+            "/sys/fs/cgroup"
+        ]
+    },
+    "diagnostic_criteria": {
+        "H1_STUCK_FROZEN": "Target PID remains frozen at timeout (cgroup v2 cgroup.freeze==1 or cgroup.events frozen 1, OR listed under /dev/frz/Frozen|DeepFrozen* with freezer.state==FROZEN|FREEZING).",
+        "H2_THAWED_IPC_RACE": "Target PID is already thawed across all active freezer hierarchies (cgroup v2 cgroup.freeze==0 & frozen 0, AND not in any FROZEN v1 group) while 13s LifecycleDetectTimeoutProc fired (userspace AppMS/SUSPEND_MSG IPC race).",
+        "INCONCLUSIVE": "Fail-closed verdict when neither live target PIDs nor hilog timeout records can be resolved."
+    },
+    "protected_extension_services_b000026_16": [
+        "com.huawei.hmos.hiviewcare",
+        "com.huawei.hmos.clock",
+        "com.huawei.hmos.applock",
+        "com.huawei.hmos.ailifesvc",
+        "com.huawei.hmos.accountcontactsservice",
+        "com.huawei.hmos.ecaengine",
+        "com.huawei.hmos.spamshield",
+        "com.huawei.hmos.meetimeservice",
+        "com.huawei.hmos.parentcontrol",
+        "com.huawei.hmos.mms",
+        "com.huawei.hmos.cellbroadcast",
+        "com.huawei.hmos.screenshot",
+        "com.huawei.hmos.intelligent",
+        "com.huawei.hmos.thememanager",
+        "com.huawei.hmos.trustedring",
+        "com.huawei.hmos.screenrecorder"
+    ],
+    "protected_core_daemons": [
+        "foundation",
+        "samgr",
+        "render_service",
+        "huks_service",
+        "batterycare_service",
+        "dha_service",
+        "resource_schedule_service",
+        "dijun_pd_jeita_guard",
+        "dijun_xring_thermd",
+        "dijun_xring_perf_daemon",
+        "dijun_usb_udc_guard",
+        "dijun_rekernel_unfreeze",
+        "dijun_smart_aod_daemon",
+        "dijun_touch_gesture_guard",
+        "dijun_typec_audio_router"
+    ],
+    "guard_actions": {
+        "deny_freeze_during_terminate_window_ms": 15000,
+        "require_thaw_before_terminate_ipc": true,
+        "recommended_rekernel_thaw_async_oneway_for_whitelisted": true
+    }
+}

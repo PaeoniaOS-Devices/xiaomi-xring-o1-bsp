@@ -393,12 +393,19 @@ int main()
 		nullptr, 0u, &st, &changed) == 1 &&
 		(st.flags & DIJUN_COLOR_FLAG_HAS_GMP) == 0u,
 		"W2: GMP 0x4a disables eye protect enabled via 0x00200049");
-	/* 0x00400047 -> 0x48 and 0x00200001 reset */
+	/* 0x00400047 -> 0x48: b000028 T3 routes Natural Tone to real-time CCT (strictly identity here, zero static yellow) */
 	Check(dijun_color_pipeline_apply(&pipe, DIJUN_DE_FEATURE_GMP, 0x00400047,
-		nullptr, 0u, &st, &changed) == 1 && st.matrix[8] == 3686 &&
+		nullptr, 0u, &st, &changed) == 1 &&
+		changed == 1 &&
+		(st.flags & DIJUN_COLOR_FLAG_NATURAL_TONE) != 0u &&
+		(st.flags & DIJUN_COLOR_FLAG_HAS_GMP) == 0u &&
+		st.matrix[0] == 4096 && st.matrix[4] == 4096 && st.matrix[8] == 4096 &&
 		dijun_color_pipeline_apply(&pipe, DIJUN_DE_FEATURE_GMP, DIJUN_DE_MODE_NATURAL_TONE_DISABLE,
-		nullptr, 0u, &st, &changed) == 1 && (st.flags & DIJUN_COLOR_FLAG_HAS_GMP) == 0u,
-		"W2: GMP 0x00400047 enables natural tone and 0x48 disables it");
+		nullptr, 0u, &st, &changed) == 1 &&
+		changed == 1 &&
+		(st.flags & DIJUN_COLOR_FLAG_NATURAL_TONE) == 0u &&
+		(st.flags & DIJUN_COLOR_FLAG_HAS_GMP) == 0u,
+		"W2: GMP 0x00400047 flags NATURAL_TONE with identity matrix (zero static yellow) and 0x48 clears it");
 	Check(dijun_color_pipeline_apply(&pipe, DIJUN_DE_FEATURE_GMP, 0x00200049,
 		nullptr, 0u, &st, &changed) == 1 &&
 		dijun_color_pipeline_apply(&pipe, DIJUN_DE_FEATURE_GMP, 0x00200001,

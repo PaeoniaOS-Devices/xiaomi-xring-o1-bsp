@@ -8,7 +8,7 @@ OUT_DIR  ?= build
 XRING_NPU_NNRT_DIR ?=
 
 BASE_CFLAGS := -std=c11 -O2 -fno-builtin-bcmp -Wall -Wextra -Werror -pthread -Iinclude
-LIB_SRCS := src/dijun_npu_oss_backend.c src/dijun_npu_oss_xring_binding.c src/dijun_npu_dual_server.c src/dijun_npu_stock_proxy.c
+LIB_SRCS := src/dijun_npu_oss_backend.c src/dijun_npu_oss_xring_binding.c src/dijun_npu_dual_server.c src/dijun_npu_stock_proxy.c src/dijun_npu_ocm.c src/dijun_vdsp_pil.c
 MAIN_SRC := src/dijun_npu_bridge_dual_main.c
 TEST_SRC := tests/test_npu_oss_dual_adapter.c
 

@@ -33,10 +33,13 @@ extern "C" {
 #define DIJUN_COLOR_MAX_ROW_SUM    8192  /*  2.00 per channel */
 #define DIJUN_COLOR_MIN_LUMA_SUM   1024  /* ~0.25 BT.601 luma */
 
-#define DIJUN_COLOR_FLAG_ACTIVE    (1u << 0)
-#define DIJUN_COLOR_FLAG_HAS_XCC   (1u << 1)
-#define DIJUN_COLOR_FLAG_HAS_GMP   (1u << 2)
-#define DIJUN_COLOR_FLAG_EBOOK     (1u << 3)
+#define DIJUN_COLOR_FLAG_ACTIVE        (1u << 0)
+#define DIJUN_COLOR_FLAG_HAS_XCC       (1u << 1)
+#define DIJUN_COLOR_FLAG_HAS_GMP       (1u << 2)
+#define DIJUN_COLOR_FLAG_EBOOK           (1u << 3)
+#define DIJUN_COLOR_FLAG_NATURAL_TONE    (1u << 4)
+#define DIJUN_COLOR_FLAG_RHYTHM_EYECARE  (1u << 5)
+#define DIJUN_COLOR_FLAG_QINGSHAN_3DLUT  (1u << 6)
 
 struct dijun_color_effect_state {
 	uint32_t magic;      /* DIJUN_COLOR_STATE_MAGIC */

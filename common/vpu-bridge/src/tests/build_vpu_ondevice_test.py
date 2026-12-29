@@ -143,6 +143,7 @@ def build_arm64_round(round_tag: str, log_lines: list[str]) -> tuple[Path, Path]
     ]
     ohos_cflags = [
         "--target=aarch64-linux-ohos",
+        "-D__OHOS__=1",
         "-mbranch-protection=pac-ret+b-key+bti",
         "-nostdinc",
         "-isystem", str(MUSL_INC),
@@ -155,7 +156,7 @@ def build_arm64_round(round_tag: str, log_lines: list[str]) -> tuple[Path, Path]
     ] + prefix_flags
 
     srcs = [
-        (SRC_DIR / "codec_vdi/ohos_crt_start.c", obj_dir / "ohos_crt_start.o", True),
+        (PKG_ROOT.parent / "common/ohos_crt_start.c", obj_dir / "ohos_crt_start.o", True),
         (TESTS_DIR / "dijun_vpu_ondevice_bench_utils.c", obj_dir / "dijun_vpu_ondevice_bench_utils.o", False),
         (TESTS_DIR / "dijun_vpu_realplayer_core.c", obj_dir / "dijun_vpu_realplayer_core.o", False),
         (TESTS_DIR / "dijun_vpu_realplayer_test.c", obj_dir / "dijun_vpu_realplayer_test.o", False),
@@ -248,8 +249,9 @@ def audit_arm64_elf(bin_path: Path, musl_exports: set[str], log_lines: list[str]
     assert abort_refs == 0, f"Forbidden abort symbol refs in final ELF: {abort_refs}"
     assert emutls_refs == 0, f"Forbidden __emutls symbol refs in final ELF: {emutls_refs}"
 
+    rel_path = str(bin_path.relative_to(BASE)) if bin_path.is_relative_to(BASE) else str(bin_path.name)
     return {
-        "path": str(bin_path.relative_to(BASE)),
+        "path": rel_path,
         "size_bytes": bin_path.stat().st_size,
         "sha256": sha256_file(bin_path),
         "pt_interp": interp,
@@ -397,11 +399,12 @@ def run_host_3mode_tests(log_lines: list[str]) -> dict:
         assert "Unknown option" not in rp_p.stdout, f"CLI rejected --real-player: {rp_p.stdout}"
         rp_parsed = json.loads(rp_cli_json.read_text(encoding="utf-8"))
         assert rp_parsed["real_player_mode"] is True
-        assert len(rp_parsed["cases"]) == 9, f"Expected 9 real-player cases, got {len(rp_parsed['cases'])}"
+        assert len(rp_parsed["cases"]) == 10, f"Expected 10 real-player cases, got {len(rp_parsed['cases'])}"
         rp_ids = [c["case_id"] for c in rp_parsed["cases"]]
         assert "rp6_seek_flush_h264_annexb_held_surf" in rp_ids
         assert "rp7_seek_flush_hevc_10bit_hvcc_and_8bit_536" in rp_ids
         assert "rp8_non128_stride_mali_oes" in rp_ids
+        assert "rp9_ultrawide_lolm_3360x1440_1680x720" in rp_ids
         results["host_cli_help_smoke"] = {
             "passed": True,
             "afbc_cli_json_smoke": True,
@@ -411,6 +414,16 @@ def run_host_3mode_tests(log_lines: list[str]) -> dict:
     finally:
         clean_dir_tree(tdir)
     return results
+
+
+def rel_no_host_path(target: Path, anchor: Path) -> str:
+    if target.is_relative_to(anchor):
+        return str(target.relative_to(anchor))
+    rel = os.path.relpath(str(target), str(anchor))
+    host_prefixes = ("/" + "home/", "/" + "Users/")
+    if any(rel.startswith(hp) for hp in host_prefixes):
+        return target.name
+    return rel
 
 
 def audit_hygiene() -> dict:
@@ -428,26 +441,36 @@ def audit_hygiene() -> dict:
         TESTS_DIR / "dijun_vpu_realplayer_gles_avp.c",
         TESTS_DIR / "dijun_vpu_ondevice_test.c",
         TESTS_DIR / "test_dijun_vpu_ondevice_bench_host.c",
+        TESTS_DIR / "test_new_p_ultrawide_vpu_omx.c",
         TESTS_DIR / "generate_vpu_bench_streams.py",
         TESTS_DIR / "generate_vpu_realplayer_streams.py",
         TESTS_DIR / "build_vpu_ondevice_test.py",
+        SRC_DIR / "vpu_hw_core" / "dijun_vpu_hw_dec.c",
+        SRC_DIR / "vpu_hw_core" / "dijun_vpu_codec_sw.h",
+        SRC_DIR / "codec_vdi" / "libomx_core_vpu.c",
     ]
+    host_markers = ("/" + "home/", "/" + "Users/")
     bad_middot = []
     bad_rmrf = []
+    bad_host_paths = []
     for p in owned_files:
         txt = p.read_text(encoding="utf-8")
-        if "\u00b7" in txt:
+        if "\u00b7" in txt or "\u30fb" in txt:
             bad_middot.append(str(p.name))
         if ("rm " + "-rf") in txt:
             bad_rmrf.append(str(p.name))
+        if any(m in txt for m in host_markers):
+            bad_host_paths.append(str(p.name))
     pyc_files = [str(p) for p in TESTS_DIR.rglob("*.pyc")] + [str(p) for p in OUT_ROOT.rglob("*.pyc")]
-    assert not bad_middot, f"Forbidden U+00B7 in: {bad_middot}"
+    assert not bad_middot, f"Forbidden middot U+00B7/U+30FB in: {bad_middot}"
     assert not bad_rmrf, f"Forbidden destructive recursive delete in: {bad_rmrf}"
+    assert not bad_host_paths, f"Forbidden host path leak in: {bad_host_paths}"
     assert not pyc_files, f"Forbidden .pyc files: {pyc_files}"
     return {
         "checked_files": len(owned_files),
         "u00b7_violations": 0,
         "rm_rf_violations": 0,
+        "host_path_violations": 0,
         "pyc_count": 0,
     }
 
@@ -530,19 +553,18 @@ def main() -> int:
         "reproducible_r1_eq_r2": True,
         "r1_sha256": h1,
         "r2_sha256": h2,
-        "reused_streams_dir": str(STREAMS_DIR.relative_to(BASE)),
+        "reused_streams_dir": rel_no_host_path(STREAMS_DIR, BASE),
         "elf_gate": elf_res,
         "host_3mode_tests": host_res,
         "hygiene": hygiene_res,
         "sha256sums_entries": len(sum_entries),
         "sha256sums_verified": True,
     }
-    (LOG_DIR / "gate_summary.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    (OUT_ROOT / "VERIFY-REPORT.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    report_json = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
+    for m in ("/" + "home/", "/" + "Users/"):
+        assert m not in report_json, f"Forbidden host path leak in VERIFY-REPORT.json: {m}"
+    (LOG_DIR / "gate_summary.json").write_text(report_json, encoding="utf-8")
+    (OUT_ROOT / "VERIFY-REPORT.json").write_text(report_json, encoding="utf-8")
     print(f"[DONE] All {args.task_id} gates PASSED!")
     return 0
 

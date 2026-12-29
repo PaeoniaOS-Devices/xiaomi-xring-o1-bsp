@@ -187,8 +187,8 @@ void TestSuiteACie2015Parser(const std::string &dir)
 	Check(dijun_cie2015_check_panel_match(pdir.c_str(), wp_ok.c_str(), matched, sizeof(matched)) == 0 &&
 	      std::strcmp(matched, "a1b2c3d4e5f60718") == 0,
 		"A2: case-insensitive panel match succeeds");
-	Check(dijun_cie2015_check_panel_match(pdir.c_str(), wp_bad.c_str(), nullptr, 0u) == -EACCES,
-		"A2b: mismatched wp_info fails closed with -EACCES");
+	Check(dijun_cie2015_check_panel_match(pdir.c_str(), wp_bad.c_str(), nullptr, 0u) == -EPROTO,
+		"A2b: mismatched wp_info fails closed with -EPROTO (distinct from real -EACCES)");
 	Check(dijun_cie2015_check_panel_match(pdir.c_str(), wp_zero.c_str(), nullptr, 0u) == -EBADMSG,
 		"A2c: all-zero 00000000 sentinel fails closed");
 	Check(dijun_cie2015_check_panel_match((dir + "/no_such_dir").c_str(), wp_ok.c_str(), nullptr, 0u) == -ENOENT,
@@ -514,7 +514,8 @@ void TestSuiteCMiDispCtrl()
 	      v.mi_disp_ctrl.gir_hw_active == 1u && g_mock.mock_mi_gir_last == 1,
 		"C3b: low DBV (<=411) turns GIR(19) ON");
 	/* Raise into hysteresis band (~435, between 411 and 460) -> must stay ON */
-	Check(dijun_vdi_backlight_set_for_vdi(&v, 4550u) == 0 &&
+	const uint32_t hyst_level = dijun_vdi_backlight_map_from_hw(435u, DIJUN_BL_AUTO_MAX);
+	Check(dijun_vdi_backlight_set_for_vdi(&v, hyst_level) == 0 &&
 	      g_mock.backlight_hw > 411u && g_mock.backlight_hw <= 460u &&
 	      v.mi_disp_ctrl.gir_hw_active == 1u,
 		"C3c: rising inside 411..460 hysteresis band holds GIR ON");
@@ -524,7 +525,7 @@ void TestSuiteCMiDispCtrl()
 	      v.mi_disp_ctrl.gir_hw_active == 0u && g_mock.mock_mi_gir_last == 0,
 		"C3d: high DBV (>460) turns GIR(19) OFF");
 	/* Drop back into 411..460 -> stays OFF (hysteresis prevents chatter) */
-	Check(dijun_vdi_backlight_set_for_vdi(&v, 4550u) == 0 &&
+	Check(dijun_vdi_backlight_set_for_vdi(&v, hyst_level) == 0 &&
 	      v.mi_disp_ctrl.gir_hw_active == 0u,
 		"C3e: falling inside 411..460 hysteresis band holds GIR OFF");
 
@@ -614,8 +615,8 @@ void TestSuiteDAlsRoiProducerAndTsan(const std::string &dir)
 			uint16_t cx = 0u, cy = 0u, rad = 0u;
 			Check(tst.st_size > 0 && tst.st_size <= 511 &&
 			      dijun_als_roi_parse_conf_file(abs_tmpl, &en, &cx, &cy, &rad) == 0 &&
-			      en == 0u && cx == 821u && cy == 230u && rad == 30u,
-				"D0-R2 (P2-7): checked-in als_cwb_roi.conf parses cleanly (<=511B, enable=0, 821,230,r30)");
+			      en == 1u && cx == 821u && cy == 230u && rad == 30u,
+				"D0-R2 (P2-7 + b000028 T3): checked-in als_cwb_roi.conf parses cleanly (<=511B, enable=1, 821,230,r30)");
 		}
 	}
 
@@ -756,8 +757,11 @@ void TestSuiteDAlsRoiProducerAndTsan(const std::string &dir)
 			lc.zpos = zpos;
 			lc.alpha = alpha;
 			lc.blend_mode = blend;
+			static const int32_t kRchByPlane[4] = {
+				DIJUN_RCH_V_1, DIJUN_RCH_G_0, DIJUN_RCH_G_2, DIJUN_RCH_V_2
+			};
 			lc.rotation = rot;
-			lc.assigned_rch_id = -1;
+			lc.assigned_rch_id = kRchByPlane[plane_idx % 4u];
 			return lc;
 		};
 		int32_t lpf = -1;

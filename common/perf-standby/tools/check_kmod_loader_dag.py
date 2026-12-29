@@ -490,12 +490,31 @@ def parse_stage1_vb_src(vb_src: Path) -> dict[str, list[str]]:
     wdt_blk = extract_c_initializer_block(wdt_code, "dijun_wdt_decls")
     wdt_mods = [norm_mod(m.group(1)) for m in re.finditer(r'\{\s*"([^"]+)"', wdt_blk)]
 
-    return {
+    # Determine real boot call order of shub_stage0_auto_stage() vs gpu_stage0_auto_stage()
+    # from dijun_init.c (default canonical order: shub_stage0_auto before gpu_stage0_auto).
+    shub_before_gpu = True
+    init_c = vb_src.parent / "dijun_init.c"
+    if init_c.is_file():
+        init_code = strip_c_comments(init_c.read_text(encoding="utf-8"))
+        tp_pos = init_code.find("touch_probe_stage();")
+        if tp_pos >= 0:
+            tail = init_code[tp_pos:]
+            p_shub = tail.find("shub_stage0_auto_stage();")
+            p_gpu = tail.find("gpu_stage0_auto_stage();")
+            if p_shub >= 0 and p_gpu >= 0:
+                shub_before_gpu = p_shub < p_gpu
+
+    tables: dict[str, list[str]] = {
         "wdt_decls": wdt_mods,
         "touch_probe": _extract_first_str(tt_p, "k_tt_plan"),
-        "gpu_stage0_auto": _extract_first_str(gpu_p, "k_gpu_auto_plan"),
-        "shub_stage0_auto": _extract_first_str(shub_p, "k_shub_auto_plan"),
     }
+    if shub_before_gpu:
+        tables["shub_stage0_auto"] = _extract_first_str(shub_p, "k_shub_auto_plan")
+        tables["gpu_stage0_auto"] = _extract_first_str(gpu_p, "k_gpu_auto_plan")
+    else:
+        tables["gpu_stage0_auto"] = _extract_first_str(gpu_p, "k_gpu_auto_plan")
+        tables["shub_stage0_auto"] = _extract_first_str(shub_p, "k_shub_auto_plan")
+    return tables
 
 
 def parse_ko_elf(data: bytes, label: str, parse_syms: bool = False) -> dict[str, Any]:
@@ -715,11 +734,24 @@ def _find_fsck_erofs(override: Path | None) -> Path:
     raise ParseError("fsck.erofs not found (pass --fsck-erofs <path>)")
 
 
+def _stage1_ordered_keys(stage1_tables: dict[str, list[str]]) -> list[str]:
+    """Preserve real Stage-1 table execution order (falling back to canonical order)."""
+    if not stage1_tables:
+        return []
+    canonical = ("wdt_decls", "touch_probe", "shub_stage0_auto", "gpu_stage0_auto")
+    # Preserve explicit dict insertion order when caller supplies custom/parsed order
+    keys = [k for k in stage1_tables.keys() if k in canonical]
+    for k in stage1_tables.keys():
+        if k not in keys:
+            keys.append(k)
+    return keys
+
+
 def _stage1_order_info(stage1_tables: dict[str, list[str]], parent: str, child: str) -> tuple[bool, dict[str, Any] | None]:
     """Return (satisfied, detail) using real Stage-1 sequential boot order across all 4 tables."""
     seq: list[tuple[str, str]] = []
     pos_by_mod: dict[str, tuple[int, str]] = {}
-    for key in ("wdt_decls", "touch_probe", "gpu_stage0_auto", "shub_stage0_auto"):
+    for key in _stage1_ordered_keys(stage1_tables):
         for m in stage1_tables.get(key, []):
             if m not in pos_by_mod:
                 pos_by_mod[m] = (len(seq), key)
@@ -942,6 +974,8 @@ def run_audit(
                 structural_errors.append(f"Hard-blacklisted module in k_stage2_mods[]: {row['mod_name']}")
             if mn == "xring_xhci_hcd" or kf == "xring_xhci_hcd":
                 structural_errors.append("xring_xhci_hcd forbidden in k_stage2_mods[] (must stay in --late-otg)")
+            if mn == "xhee2kvm" or kf == "xhee2kvm":
+                structural_errors.append("xhee2kvm forbidden in k_stage2_mods[] (AUTOLOAD=0 on-demand only)")
             wmap[mn] = w
             wmap[kf] = w
 
@@ -971,6 +1005,8 @@ def run_audit(
             late_seen_kos[kf] = lw
             if mn in HARD_BLACKLIST or kf in HARD_BLACKLIST:
                 structural_errors.append(f"Hard-blacklisted module in k_late_otg_mods[]: {row['mod_name']}")
+            if mn == "xhee2kvm" or kf == "xhee2kvm":
+                structural_errors.append("xhee2kvm forbidden in k_late_otg_mods[] (AUTOLOAD=0 on-demand only)")
             late_wmap[mn] = lw
             late_wmap[kf] = lw
         if "xring_xhci_hcd" not in late_wmap:
@@ -1258,6 +1294,30 @@ def run_audit(
                     "stage1_detail": s1_detail,
                 })
 
+        stage1_hard_inv: list[dict[str, Any]] = []
+        if stage1_tables and hard_edges_all:
+            s1_pos: dict[str, tuple[int, str]] = {}
+            s1_idx = 0
+            for key in _stage1_ordered_keys(stage1_tables):
+                for m in stage1_tables.get(key, []):
+                    if m not in s1_pos:
+                        s1_pos[m] = (s1_idx, key)
+                        s1_idx += 1
+            for p, c in sorted(hard_edges_all):
+                if c in s1_pos and p in s1_pos:
+                    p_idx, p_tbl = s1_pos[p]
+                    c_idx, c_tbl = s1_pos[c]
+                    if p_idx > c_idx:
+                        stage1_hard_inv.append({
+                            "child": c,
+                            "child_table": c_tbl,
+                            "child_seq_idx": c_idx,
+                            "parent": p,
+                            "parent_table": p_tbl,
+                            "parent_seq_idx": p_idx,
+                            "origins": sorted(hard_edge_origins[(p, c)]),
+                        })
+
         hard_inv_runtime = [x for x in hard_inv_strict if not x["satisfied_by_stage1"]]
         hard_same_runtime = [x for x in hard_same_strict if not x["satisfied_by_stage1"]]
         soft_pre_runtime = [x for x in soft_pre_strict if not x["satisfied_by_stage1"]]
@@ -1283,6 +1343,7 @@ def run_audit(
             and not active_soft_pre
             and not active_missing
             and not active_soft_post
+            and not stage1_hard_inv
         )
 
         # Deduplicate unresolved and unloaded-in-pool softdep pre reports.
@@ -1308,6 +1369,7 @@ def run_audit(
             "hard_cycles": hard_cycles,
             "combined_cycles": combined_cycles,
             "missing_deps": missing_deps,
+            "stage1_hard_inversions": stage1_hard_inv,
             "hard_inversions_strict": hard_inv_strict,
             "hard_inversions_runtime": hard_inv_runtime,
             "hard_same_wave_strict": hard_same_strict,
@@ -1393,6 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
         f"KMOD_DAG_GATE={status} mode={rep['mode']} stage2={rep['stage2_count']} "
         f"pool={rep['pool_size']} s1={rep['stage1_preloaded_count']} "
         f"struct_err={len(rep['structural_errors'])} bad_elf={len(rep['bad_elf_files'])} "
+        f"s1_inv={len(rep['stage1_hard_inversions'])} "
         f"hard_inv={len(rep['hard_inversions_strict'])}/{len(rep['hard_inversions_runtime'])} "
         f"hard_same={len(rep['hard_same_wave_strict'])}/{len(rep['hard_same_wave_runtime'])} "
         f"soft_pre={len(rep['soft_pre_violations_strict'])}/{len(rep['soft_pre_violations_runtime'])} "
@@ -1404,6 +1467,7 @@ def main(argv: list[str] | None = None) -> int:
         err_keys = [
             "bad_elf_files",
             "structural_errors",
+            "stage1_hard_inversions",
             "hard_cycles",
             "combined_cycles",
             f"hard_inversions_{suffix}",

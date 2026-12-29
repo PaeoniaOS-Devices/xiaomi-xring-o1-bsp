@@ -677,8 +677,9 @@ int test_at_channel_engine_e2e()
     BridgeHub hub;
     AtChannelEngine at(&hub);
     at.SetSkipImsAtInit(true);
-    TEST_ASSERT(at.pref_net_[0] == 40 && at.pref_net_[1] == 40,
-                "initial pref_net_ must be 40 (not 11!), got %d/%d", at.pref_net_[0], at.pref_net_[1]);
+    TEST_ASSERT(at.pref_net_[0] == 34 && at.pref_net_[1] == 34,
+                "initial pref_net_ must be 34 (canonical T800 0x1bce0e readback), got %d/%d",
+                at.pref_net_[0], at.pref_net_[1]);
     TEST_ASSERT(at.TryOpen(modem.slave_path), "AtChannelEngine::TryOpen");
 
     struct dijun_sc_hdr40 rh {};
@@ -797,10 +798,11 @@ int test_at_channel_engine_e2e()
     {
         struct GetCase { const char *reply; int32_t err; int32_t val; };
         const GetCase gcs[] = {
-            {"+ERAT: 6,2,22,128\r\nOK\r\n", 0, 40},
+            {"+ERAT: 6,2,22,128\r\nOK\r\n", 0, 34},
             {"+ERAT: 6,2,30,128\r\nOK\r\n", 0, 41},
             {"+ERAT: 2,2,14,4\r\nOK\r\n",   0, 22},
-            {"+ERAT: 2,2,6,4\r\nOK\r\n",    0, 20},
+            {"+ERAT: 2,2,6,4\r\nOK\r\n",    0, 5},
+            {"+ERAT: 2,2,2,0\r\nOK\r\n",    0, 6},
             {"+ERAT: 2,2,11,4\r\nOK\r\n",   0, 11},
             {"+ERAT: 0,1,0,0\r\nOK\r\n",    0, 1},
             {"+ERAT: 0,0,7,32\r\nOK\r\n",   0, 7},
@@ -982,7 +984,9 @@ int test_aidl_v3_state_machine()
     /* 6b. GET_PREFERRED_NETWORK tx=1 -> code=2 (no collision, no fake success) */
     const struct { int32_t r_err; int32_t raf; bool trunc; int32_t h_err; int32_t val; } gp_cases[] = {
         {0, 0x1bfffe, false, 0, 41},
-        {0, 0x1bce0e, false, 0, 40},
+        {0, 0x1bce0e, false, 0, 34},
+        {0, 0x0bce0e, false, 0, 5},
+        {0, 0x038e0e, false, 0, 6},
         {0, 0x19fffe, false, 0, 36},
         {0, 0x0871f0, false, 0, 11},
         {0, 2,        false, 0, 1}, /* GPRS single-bit RAF != mode 2 */
@@ -1773,7 +1777,7 @@ int test_mock_and_u4_contract()
     struct dijun_sc_hdr40 rh {};
     uint8_t rbuf[DIJUN_SC_MAX_INLINE]{};
 
-    /* Initial pref_net == 40 on both slots */
+    /* Initial pref_net == 34 on both slots (canonical T800 0x1bce0e readback) */
     for (int32_t sl : {0, 1}) {
         struct dijun_ril_req_base req {sl, 1, 410, 0};
         auto hdr = make_ril_hdr(DIJUN_RIL_OP_GET_PREFERRED_NETWORK, sizeof(req), static_cast<uint32_t>(1 + sl));
@@ -1781,7 +1785,7 @@ int test_mock_and_u4_contract()
         TEST_ASSERT(recv_wire_pkt(sv[1], &rh, rbuf, sizeof(rbuf)), "recv mock get");
         struct dijun_ril_scalar_msg sm {};
         memcpy(&sm, rbuf, sizeof(sm));
-        TEST_ASSERT(sm.base.hril_error == 0 && sm.value0 == 40, "mock init pref_net=%d", sm.value0);
+        TEST_ASSERT(sm.base.hril_error == 0 && sm.value0 == 34, "mock init pref_net=%d", sm.value0);
     }
     /* Slot isolation & invalid rejection */
     {
@@ -1796,7 +1800,7 @@ int test_mock_and_u4_contract()
         struct dijun_ril_resp_base rb {};
         memcpy(&rb, rbuf, sizeof(rb));
         TEST_ASSERT(rb.hril_error == kHrilErrInvalidParameter, "mock accepted gap mode 25");
-        TEST_ASSERT(mock.slots_[0].pref_net == 20 && mock.slots_[1].pref_net == 40, "mock slot isolation");
+        TEST_ASSERT(mock.slots_[0].pref_net == 20 && mock.slots_[1].pref_net == 34, "mock slot isolation");
 
         struct dijun_ril_req_base nreq {1, 3, 430, 0};
         hdr = make_ril_hdr(DIJUN_RIL_OP_SET_NR_OPTION_MODE, sizeof(nreq), 12);

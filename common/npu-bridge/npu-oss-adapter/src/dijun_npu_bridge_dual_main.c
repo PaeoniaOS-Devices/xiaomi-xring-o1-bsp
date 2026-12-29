@@ -10,6 +10,8 @@
 #define _GNU_SOURCE
 #include "dijun_npu_dual_server.h"
 #include "dijun_npu_oss_backend.h"
+#include "dijun_npu_ocm.h"
+#include "dijun_vdsp_pil.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -23,7 +25,7 @@
 #include <unistd.h>
 
 static const char g_dual_build_tag[] __attribute__((used)) =
-    "dijun-npu-bridge-dual-u3b2-v1.0.0";
+    "dijun-npu-bridge-dual-p2-2-v1.1.0";
 
 /* Async-signal-safe termination primitives (zero pointer dereference in handler). */
 static atomic_int g_sig_wake_fd = -1;
@@ -49,13 +51,16 @@ static void print_usage(FILE *fp)
             "Usage: dijun_npu_bridge_dual [options]\n"
             "  --version                   Print version and exit\n"
             "  --help | -h                 Print this usage\n"
-            "  --mode stock|oss-strict|oss-fallback\n"
+            "  --mode stock|oss|oss-strict|oss-fallback\n"
             "                              Select initial mode (default: stock)\n"
             "  --switch-file PATH          Load controlled read-only switch config\n"
             "  --socket PATH               Unix SEQPACKET path (default: %s)\n"
             "  --stock-socket PATH         Upstream stock dijun_npu_bridge socket for stock/fallback\n"
             "  --model-root DIR            NBG model directory (default: /vendor/etc/npu)\n"
             "  --dev-root DIR              Device root for OSS engine (default: /dev)\n"
+            "  --ocm-dev PATH              OCM device node (default: /dev/ocm-buf)\n"
+            "  --vdsp-dev PATH             VDSP XRP device node (default: /dev/xvp_queue)\n"
+            "  --vdsp-plugin-dir DIR       Allowlisted VDSP PIL plugin dir\n"
             "  --sysfs-devfreq DIR         NPU devfreq sysfs path\n"
             "  --mock                      Use built-in virtual /dev/hpc-* mock backend\n"
             "  --probe-once                Probe dual backend state and exit\n"
@@ -66,20 +71,7 @@ static void print_usage(FILE *fp)
 
 static int parse_mode_arg(const char *s, enum dijun_npu_backend_mode *out_mode)
 {
-    if (!s || !out_mode) return -EINVAL;
-    if (strcmp(s, "stock") == 0) {
-        *out_mode = DIJUN_NPU_MODE_STOCK_ONLY;
-        return 0;
-    }
-    if (strcmp(s, "oss-strict") == 0) {
-        *out_mode = DIJUN_NPU_MODE_OSS_STRICT;
-        return 0;
-    }
-    if (strcmp(s, "oss-fallback") == 0) {
-        *out_mode = DIJUN_NPU_MODE_OSS_WITH_FALLBACK;
-        return 0;
-    }
-    return -EINVAL;
+    return dijun_npu_switch_parse_mode_str(s, out_mode);
 }
 
 static int run_builtin_selftest(bool use_mock, bool json_out)
@@ -147,6 +139,27 @@ static int run_builtin_selftest(bool use_mock, bool json_out)
         fails++;
     }
 
+    /* 5b. P2-2: 3-state mode aliases, OCM type-aware UNMAP, and VDSP IOVA/guard invariants. */
+    checks++;
+    {
+        enum dijun_npu_backend_mode pm = DIJUN_NPU_MODE_STOCK_ONLY;
+        struct dijun_ocm_uapi_mem_info umi;
+        uint32_t guarded = 0u;
+        if (dijun_npu_switch_parse_mode_str("oss", &pm) != 0 ||
+            pm != DIJUN_NPU_MODE_OSS_STRICT ||
+            dijun_npu_hpc_fill_unmap_info(DIJUN_OCM_BUF_TYPE_OCM, 3, 4096u, 1, &umi) != 0 ||
+            umi.type != DIJUN_OCM_BUF_TYPE_OCM ||
+            dijun_npu_hpc_fill_unmap_info(DIJUN_OCM_BUF_TYPE_OCM, 3, 1000u, 1, &umi) == 0 ||
+            dijun_vdsp_pil_iova_safe(0x10000000u, 4096u) ||
+            dijun_vdsp_pil_iova_safe(0u, 0xFFFFFFFFu) ||
+            !dijun_vdsp_pil_iova_safe(0x20000000u, 4096u) ||
+            sizeof(struct dijun_npu_dual_stats) != 64u ||
+            dijun_vdsp_pil_guarded_size(4096u, &guarded) != 0 ||
+            guarded != 8192u) {
+            fails++;
+        }
+    }
+
     /* 6. Optional mock OSS session bind & probe. */
     if (use_mock) {
         struct dijun_npu_dual_cfg dcfg;
@@ -202,6 +215,9 @@ int main(int argc, char **argv)
     const char *stock_sock_path = NULL;
     const char *model_root = "/vendor/etc/npu";
     const char *dev_root = "/dev";
+    const char *ocm_dev = DIJUN_OCM_DEV_PATH;
+    const char *vdsp_dev = DIJUN_VDSP_DEV_PATH;
+    const char *vdsp_plugin_dir = DIJUN_VDSP_DEFAULT_PLUGIN_DIR;
     const char *sysfs_devfreq = "/sys/class/devfreq/npu_freq";
     const char *switch_file = NULL;
     enum dijun_npu_backend_mode init_mode = DIJUN_NPU_MODE_STOCK_ONLY;
@@ -212,6 +228,8 @@ int main(int argc, char **argv)
     bool json_out = false;
     struct dijun_npu_dual_cfg dcfg;
     struct dijun_npu_xring_bind_cfg bcfg;
+    struct dijun_npu_ocm_pool *ocm_pool = NULL;
+    struct dijun_vdsp_pil_ctx *vdsp_pil = NULL;
     struct dijun_npu_dual_ctx *dual = NULL;
     struct dijun_npu_dual_server *srv = NULL;
     int rc;
@@ -258,6 +276,24 @@ int main(int argc, char **argv)
             dev_root = argv[++i];
             if (dev_root[0] == '\0') {
                 fprintf(stderr, "ERR: empty --dev-root\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--ocm-dev") == 0 && i + 1 < argc) {
+            ocm_dev = argv[++i];
+            if (ocm_dev[0] == '\0') {
+                fprintf(stderr, "ERR: empty --ocm-dev\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--vdsp-dev") == 0 && i + 1 < argc) {
+            vdsp_dev = argv[++i];
+            if (vdsp_dev[0] == '\0') {
+                fprintf(stderr, "ERR: empty --vdsp-dev\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--vdsp-plugin-dir") == 0 && i + 1 < argc) {
+            vdsp_plugin_dir = argv[++i];
+            if (vdsp_plugin_dir[0] == '\0') {
+                fprintf(stderr, "ERR: empty --vdsp-plugin-dir\n");
                 return 2;
             }
         } else if (strcmp(argv[i], "--sysfs-devfreq") == 0 && i + 1 < argc) {
@@ -334,39 +370,69 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    if (dijun_npu_ocm_pool_create(ocm_dev, NULL, &ocm_pool) == 0 && ocm_pool) {
+        dcfg.ocm_pool = ocm_pool;
+    }
+    {
+        struct dijun_vdsp_pil_cfg vcfg;
+        memset(&vcfg, 0, sizeof(vcfg));
+        vcfg.dev_path = vdsp_dev;
+        vcfg.plugin_root_dir = vdsp_plugin_dir;
+        vcfg.ocm_pool = ocm_pool;
+        if (dijun_vdsp_pil_create(&vcfg, &vdsp_pil) == 0 && vdsp_pil) {
+            dcfg.vdsp_pil = vdsp_pil;
+        }
+    }
+
     rc = dijun_npu_dual_create(&dcfg, &dual);
     if (rc != 0 || !dual) {
         fprintf(stderr, "ERR: dual adapter init failed (%d)\n", rc);
+        dijun_vdsp_pil_destroy(vdsp_pil);
+        dijun_npu_ocm_pool_destroy(ocm_pool);
         return 1;
     }
 
     if (probe_once) {
         struct dijun_npu_dual_probe_resp pr;
         struct dijun_npu_dual_nnrt_caps caps;
+        struct dijun_npu_dual_stats st;
+        bool vdsp_node_ok = (access(vdsp_dev, R_OK) == 0);
         memset(&pr, 0, sizeof(pr));
         memset(&caps, 0, sizeof(caps));
+        memset(&st, 0, sizeof(st));
         rc = dijun_npu_dual_probe(dual, &pr);
         (void)dijun_npu_dual_nnrt_query_caps(dual, &caps);
+        (void)dijun_npu_dual_get_stats(dual, &st);
         if (json_out) {
             printf("{\"rc\":%d,\"mode\":\"%s\",\"oss_backend\":%u,\"fallback_stock\":%u,"
                    "\"oss_ready\":%u,\"stock_ready\":%u,\"dev_mask\":\"0x%x\","
                    "\"boot\":%d,\"temp_mc\":%d,\"cores\":%u,\"max_freq_mhz\":%u,"
-                   "\"nnrt_hdi\":\"%u.%u\",\"nnrt_ops\":%u,\"wakelock\":%s}\n",
+                   "\"nnrt_hdi\":\"%u.%u\",\"nnrt_ops\":%u,\"wakelock\":%s,"
+                   "\"ocm_usable_bytes\":%u,\"vdsp_pil_node\":%s,\"idle_clean\":%s}\n",
                    rc, dijun_npu_mode_name(pr.active_mode),
                    pr.oss_backend_enabled, pr.fallback_stock_enabled,
                    pr.oss_engine_ready, pr.stock_engine_ready, pr.dev_open_mask,
                    pr.hpc_boot_status, pr.npu_temp_mc, pr.core_count, pr.max_freq_mhz,
                    caps.hdi_major, caps.hdi_minor, caps.total_op_count,
-                   pr.wakelock_held ? "true" : "false");
+                   pr.wakelock_held ? "true" : "false",
+                   DIJUN_OCM_USABLE_PAGE_BYTES,
+                   vdsp_node_ok ? "true" : "false",
+                   dijun_npu_dual_is_idle_clean(dual) ? "true" : "false");
         } else {
             printf("PROBE rc=%d mode=%s oss_backend=%u fallback_stock=%u oss_ready=%u "
-                   "stock_ready=%u dev_mask=0x%x boot=%d temp_mc=%d cores=%u max_mhz=%u\n",
+                   "stock_ready=%u dev_mask=0x%x boot=%d temp_mc=%d cores=%u max_mhz=%u "
+                   "ocm_usable=%u vdsp_node=%d idle_clean=%d\n",
                    rc, dijun_npu_mode_name(pr.active_mode),
                    pr.oss_backend_enabled, pr.fallback_stock_enabled,
                    pr.oss_engine_ready, pr.stock_engine_ready, pr.dev_open_mask,
-                   pr.hpc_boot_status, pr.npu_temp_mc, pr.core_count, pr.max_freq_mhz);
+                   pr.hpc_boot_status, pr.npu_temp_mc, pr.core_count, pr.max_freq_mhz,
+                   DIJUN_OCM_USABLE_PAGE_BYTES,
+                   vdsp_node_ok ? 1 : 0,
+                   dijun_npu_dual_is_idle_clean(dual) ? 1 : 0);
         }
         dijun_npu_dual_destroy(dual);
+        dijun_vdsp_pil_destroy(vdsp_pil);
+        dijun_npu_ocm_pool_destroy(ocm_pool);
         return (rc == 0) ? 0 : 1;
     }
 
@@ -375,6 +441,8 @@ int main(int argc, char **argv)
     if (rc != 0 || !srv) {
         fprintf(stderr, "ERR: server bind failed (%d)\n", rc);
         dijun_npu_dual_destroy(dual);
+        dijun_vdsp_pil_destroy(vdsp_pil);
+        dijun_npu_ocm_pool_destroy(ocm_pool);
         return 1;
     }
 
@@ -404,5 +472,7 @@ int main(int argc, char **argv)
     }
     dijun_npu_dual_server_destroy(srv);
     dijun_npu_dual_destroy(dual);
+    dijun_vdsp_pil_destroy(vdsp_pil);
+    dijun_npu_ocm_pool_destroy(ocm_pool);
     return (rc == 0) ? 0 : 1;
 }

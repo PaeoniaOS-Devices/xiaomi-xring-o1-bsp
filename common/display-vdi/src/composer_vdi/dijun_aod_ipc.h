@@ -48,7 +48,8 @@ enum dijun_aod_ipc_cmd {
 	DIJUN_AOD_CMD_FP_PRESS     = 8u, /* Off-screen / AOD / PRE_ON fingerprint press -> play res/black anim */
 	DIJUN_AOD_CMD_FP_RELEASE   = 9u, /* Fingerprint release / auth done -> clear anim overlay immediately */
 	DIJUN_AOD_CMD_NATIVE_FRAME = 10u, /* R4P10-W3: Native Huawei AOD frame published (preserves 8/9 FP ABI) */
-	DIJUN_AOD_CMD_COLOR_UPDATE = 11u  /* R8-R7: Reload /data/vendor/display/display_color.state */
+	DIJUN_AOD_CMD_COLOR_UPDATE = 11u, /* R8-R7: Reload /data/vendor/display/display_color.state & mi_disp_policy.conf */
+	DIJUN_AOD_CMD_AMBIENT_CCT  = 12u  /* b000028 T3: Real ambient CCT sample (ambient_lux=lux, dwell_ms=cct_k) */
 };
 
 struct dijun_aod_ipc_msg {

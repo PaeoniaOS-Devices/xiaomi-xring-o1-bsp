@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -159,6 +160,18 @@ def scan_repo(root: str, check_dco: bool = True, all_commits: bool = False) -> i
                 failures.append(f"non_utf8_file:{rel}")
                 continue
             checked_files += 1
+            if rel not in ("scripts/check_hygiene.py", "scripts/check_repo_hygiene.py") and re.search(r"paeoniaos\.github" + r"\.io/docs(?![A-Za-z0-9_-])", txt, re.I):
+                failures.append(f"legacy_github_io_docs_url:{rel}")
+            if rel not in ("scripts/check_hygiene.py", "scripts/check_repo_hygiene.py") and re.search(r"dl\.ever" + r"beam\.cn|8620" + r"21495|" + "付费" + "买包|" + "付费" + "下载|" + "付费" + "获取|" + r"\b(?:paid\s+rom|paid\s+download|paid\s+firmware)\b", txt, re.I):
+                failures.append(f"private_domain_or_paid_rom_leak:{rel}")
+            if rel not in ("scripts/check_hygiene.py", "scripts/check_repo_hygiene.py", ".github/workflows/reusable-hygiene-gate.yml"):
+                _unisu_slug = "Hi-Jiajun/" + "uni" + "su"
+                if re.search(r"(?:https?://(?:www\.)?|//)?(?:github\.com|raw\.githubusercontent\.com|api\.github\.com/repos|img\.shields\.io/[^\s\"'<>)]*)/" + re.escape(_unisu_slug) + r"(?![A-Za-z0-9_-])|git@github\.com:" + re.escape(_unisu_slug) + r"(?![A-Za-z0-9_-])|remains\s+`?" + re.escape(_unisu_slug) + r"`?|保持\s+`?" + re.escape(_unisu_slug) + r"`?", txt, re.I):
+                    failures.append(f"archived_unisu_url_regression:{rel}")
+                elif rel not in ("docs/community/changelog.md", "docs/zh/community/changelog.md", "CHANGELOG.md", "CHANGELOG.zh-CN.md", "NOTICE") and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(_unisu_slug) + r"(?![A-Za-z0-9_-])", txt, re.I):
+                    failures.append(f"archived_unisu_slug_regression:{rel}")
+            if rel not in ("scripts/check_hygiene.py", "scripts/check_repo_hygiene.py", ".github/workflows/reusable-hygiene-gate.yml") and re.search(r"Hi-Jiajun/Hi-Jiajun/(?:(?:blob|raw|tree|blame)/)?[^\s\"'<>)]*" + r"SPONSOR(?:\.zh-CN)?\.md(?![A-Za-z0-9_-])", txt, re.I):
+                failures.append(f"dead_sponsor_md_link:{rel}")
             for label, rx in FORBIDDEN_PATTERNS:
                 if rx.search(txt):
                     failures.append(f"{label}:{rel}")

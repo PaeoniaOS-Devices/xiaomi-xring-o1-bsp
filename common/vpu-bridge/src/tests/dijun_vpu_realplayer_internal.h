@@ -225,6 +225,9 @@ void rp_run_case_7_seek_flush_hevc10_and_536(const struct dijun_rp_run_opts *opt
 void rp_run_case_8_non128_stride_mali_oes(const struct dijun_rp_run_opts *opts,
                                           const struct dijun_ohos_media_api *oh,
                                           struct rp_case_result *r);
+void rp_run_case_9_ultrawide_lolm(const struct dijun_rp_run_opts *opts,
+                                  const struct dijun_ohos_media_api *oh,
+                                  struct rp_case_result *r);
 
 #ifdef __cplusplus
 }

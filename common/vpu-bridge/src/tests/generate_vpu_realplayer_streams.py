@@ -961,10 +961,22 @@ def generate_rp8_non128_stride_one(
     frames: int,
     expected_bh_stride: int,
     wrong_align64_stride: int,
+    *,
+    max_bytes: int = 256 * 1024,
+    bframes: int = 0,
+    refs: int = 0,
+    cqm_jvt: bool = False,
+    min_std_y_thresh: float = 40.0,
 ) -> tuple[dict, bytes]:
     h264_path = out_dir / f"{sid}.h264"
     pts_path = out_dir / f"{sid}.pts"
     ref_path = out_dir / f"{sid}.ref"
+
+    x264_parts = ["threads=1", "annexb=1", "repeat-headers=1", "aud=0", "scenecut=0"]
+    if refs > 0:
+        x264_parts.append(f"ref={refs}")
+    if cqm_jvt:
+        x264_parts.append("cqm=jvt")
 
     # Pipe deterministic RGB24 frames straight into ffmpeg libx264 (zero huge temp files)
     cmd = [
@@ -974,8 +986,8 @@ def generate_rp8_non128_stride_one(
         "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
         "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
         "-pix_fmt", "yuv420p", "-g", str(frames), "-keyint_min", str(frames),
-        "-bf", "0", "-crf", "14",
-        "-x264-params", "threads=1:annexb=1:repeat-headers=1:aud=0:scenecut=0",
+        "-bf", str(bframes), "-crf", "14",
+        "-x264-params", ":".join(x264_parts),
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-colorspace", "bt709", "-color_range", "tv",
         "-f", "h264", str(h264_path),
@@ -994,8 +1006,8 @@ def generate_rp8_non128_stride_one(
         raise RuntimeError(f"{sid}: ffmpeg libx264 encode failed ({rc}): {out_txt}")
 
     raw_bytes = h264_path.read_bytes()
-    assert 4096 <= len(raw_bytes) <= 256 * 1024, (
-        f"{sid}: unexpected bitstream size {len(raw_bytes)}B (want 4KiB..256KiB)"
+    assert 4096 <= len(raw_bytes) <= max_bytes, (
+        f"{sid}: unexpected bitstream size {len(raw_bytes)}B (want 4KiB..{max_bytes}B)"
     )
 
     # Verify dimensions & frame count via ffprobe
@@ -1107,7 +1119,7 @@ def generate_rp8_non128_stride_one(
         rc2 = dec_p.wait()
     assert rc2 == 0 and decoded_frames == frames
     assert max_bot15_zero_pct == 0.0, f"{sid}: bottom15 has zero pixels ({max_bot15_zero_pct:.3f}%)"
-    assert min_std_y >= 40.0, f"{sid}: min_std_y {min_std_y:.2f} < 40.0"
+    assert min_std_y >= min_std_y_thresh, f"{sid}: min_std_y {min_std_y:.2f} < {min_std_y_thresh:.1f}"
 
     with ref_path.open("wb") as rf:
         rf.write(struct.pack(
@@ -1122,7 +1134,8 @@ def generate_rp8_non128_stride_one(
 
     rec = {
         "id": sid, "width": w, "height": h, "fps": fps, "frames": frames,
-        "codec": "h264", "bit_depth": 8, "bframes": False,
+        "codec": "h264", "bit_depth": 8, "bframes": (bframes > 0),
+        "cqm_jvt": cqm_jvt,
         "expected_bh_stride": expected_bh_stride,
         "wrong_align64_stride": wrong_align64_stride,
         "files": {
@@ -1187,14 +1200,50 @@ def emit_rp8_embedded_header(header_path: Path, rp8a_bytes: bytes, rp8b_bytes: b
           flush=True)
 
 
+def generate_rp9_ultrawide_lolm_streams(out_dir: Path) -> list[dict]:
+    """Generate NEW-P ultrawide landscape (3360x1440 / 1680x720), non-16/64 cropped
+    ultrawide (3352x1432 / 1672x712), and standard 1080p / 4K H.264 test streams."""
+    specs = [
+        ("rp9a_lolm_3360x1440_h264",            3360, 1440, 30, 10, 3456, 3392, 1024 * 1024, 0, 0, False),
+        ("rp9b_lolm_1680x720_h264",             1680,  720, 30, 10, 1792, 1728,  512 * 1024, 0, 0, False),
+        ("rp9c_lolm_3360x1440_bframe_cqm_h264", 3360, 1440, 30, 12, 3456, 3392, 1024 * 1024, 2, 4, True),
+        ("rp9d_lolm_1680x720_bframe_cqm_h264",  1680,  720, 30, 12, 1792, 1728,  512 * 1024, 2, 5, True),
+        ("rp9e_crop_3352x1432_h264",            3352, 1432, 30,  8, 3456, 3392, 1024 * 1024, 0, 0, False),
+        ("rp9f_crop_1672x712_h264",             1672,  712, 30,  8, 1792, 1728,  512 * 1024, 0, 0, False),
+        ("rp9g_std_1920x1080_h264",             1920, 1080, 30, 10, 1920, 1856,  768 * 1024, 2, 4, False),
+        ("rp9h_std_3840x2160_h264",             3840, 2160, 30,  8, 3840, 3776, 2048 * 1024, 2, 4, False),
+    ]
+    out_recs: list[dict] = []
+    for sid, w, h, fps, frames, sb, bad64, max_b, bf, refs, cqm in specs:
+        rec, _ = generate_rp8_non128_stride_one(
+            out_dir, sid, w, h, fps, frames, sb, bad64,
+            max_bytes=max_b, bframes=bf, refs=refs, cqm_jvt=cqm,
+            min_std_y_thresh=25.0 if w > 1920 else 40.0,
+        )
+        out_recs.append(rec)
+    return out_recs
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate real-player VPU acceptance test streams")
     ap.add_argument("--out-dir", required=True, help="Output streams directory")
     ap.add_argument("--emit-rp8-header", default="", help="Optional C header output path for embedded rp8a/rp8b H.264 streams")
+    ap.add_argument("--only-rp9", action="store_true", help="Generate only NEW-P rp9 ultrawide/1080p/4K streams without touching rp1..rp8")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.only_rp9:
+        r9_recs = generate_rp9_ultrawide_lolm_streams(out_dir)
+        mpath = out_dir / "rp9_ultrawide_manifest.json"
+        mpath.write_text(json.dumps({
+            "schema_version": 1,
+            "task_id": "NEW-P-ULTRAWIDE-LOLM-VPU-OMX",
+            "streams": r9_recs,
+        }, indent=2) + "\n", encoding="utf-8")
+        print(f"REALPLAYER_RP9_STREAMS_READY dir={out_dir} count={len(r9_recs)}", flush=True)
+        return 0
+
     threads = max(4, os.cpu_count() or 8)
 
     r1, v1 = generate_rp1_imgo_720p(out_dir, threads)
@@ -1206,6 +1255,7 @@ def main() -> int:
     r8b, rp8b_bytes = generate_rp8_non128_stride_one(
         out_dir, "rp8b_portrait_1080x1920_h264", 1080, 1920, 25, 10, 1152, 1088,
     )
+    r9_recs = generate_rp9_ultrawide_lolm_streams(out_dir)
 
     if args.emit_rp8_header:
         emit_rp8_embedded_header(Path(args.emit_rp8_header).resolve(), rp8a_bytes, rp8b_bytes)
@@ -1216,8 +1266,8 @@ def main() -> int:
     manifest = {
         "schema_version": 2,
         "task_id": "MOD03-VPU-R3P7-REALPLAYER-STRIDE-SUITE",
-        "source_generator": "ffmpeg testsrc2 + smptebars + deterministic rp8 stride geometric pattern (zero copyright / zero PII)",
-        "streams": [r1, r2, r3, r8a, r8b],
+        "source_generator": "ffmpeg testsrc2 + smptebars + deterministic rp8/rp9 stride geometric pattern (zero copyright / zero PII)",
+        "streams": [r1, r2, r3, r8a, r8b] + r9_recs,
         "visual_refs_file": vis_path.name,
         "visual_refs_sha256": sha256_file(vis_path),
         "visual_refs": [v1, v2, v3],

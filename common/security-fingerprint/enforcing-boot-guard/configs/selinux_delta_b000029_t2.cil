@@ -1,0 +1,39 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; b000029 Track 2 (P0 Dual-Chain Location: NLP + Hardware GNSS AGPS/EPO)
+;; Formally registered in enforcing-boot-guard/configs/DELTA_CILS.json (b000029 27-CIL).
+;;
+;; Root causes closed:
+;;   1. init.dijun.location_engine.cfg creates ondemand socket
+;;      /dev/unix/socket/dijun_location_engine inside init (init_40 / chipset_init_40).
+;;      Connecting clients need unix_stream_socket connectto on the socket owner
+;;      domain; dijun_gnss_bridge previously only had connectto to itself and was
+;;      DENIED connecting to init_40 / chipset_init_40 under Enforcing=1.
+;;   2. init creates symlink /dev/unix/socket/dijun_location_engine.v1 under
+;;      dev_unix_socket_40 before restorecon relabels it to tmpfs_40. Native
+;;      daemons (dijun_gnss_bridge, locationhub, dijun_ctrl_agent) need
+;;      dev_unix_socket_40 lnk_file (getattr read), and dijun_ctrl_agent also
+;;      lacked tmpfs_40 lnk_file getattr.
+;;
+;; Note on hap_domain (system_basic_hap / system_core_hap):
+;;   Upstream public.cil / system.cil enforces neverallow hap_domain on
+;;   dev_unix_socket lnk_file. HAP clients reach .v1 via tmpfs_40 lnk_file
+;;   (already ALLOW post-restorecon) and automatically fall back in
+;;   libdijunlocationnapi.so directly to /dev/unix/socket/dijun_location_engine
+;;   (dijun_sidecar_socket + init_40 connectto already ALLOW for system_basic_hap)
+;;   on ENOENT/EACCES, guaranteeing zero neverallow additions (+0/+0).
+;;
+;; Security invariants:
+;;   - Zero new domains/types, zero dontaudit/typepermissive/dac_override/wildcards.
+;;   - Least-privilege: hap_domain / sh / aoco_untrusted_app remain strictly DENIED
+;;     on dev_unix_socket lnk_file and normal_hap/sh/aoco_untrusted_app remain
+;;     DENIED on init/chipset_init unix_stream_socket connectto.
+;;   - 100% Pre-23 DENY -> Post-24 ALLOW (9 AV bits across 6 statements).
+;; ============================================================================
+
+(allow dijun_gnss_bridge init_40 (unix_stream_socket (connectto)))
+(allow dijun_gnss_bridge chipset_init_40 (unix_stream_socket (connectto)))
+(allow dijun_gnss_bridge dev_unix_socket_40 (lnk_file (getattr read)))
+(allow locationhub_40 dev_unix_socket_40 (lnk_file (getattr read)))
+(allow dijun_ctrl_agent dev_unix_socket_40 (lnk_file (getattr read)))
+(allow dijun_ctrl_agent tmpfs_40 (lnk_file (getattr)))

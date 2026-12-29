@@ -45,6 +45,12 @@ int dijun_vdi_eval_aod_param_active(const char *persist_sw, const char *aod_svc_
 int dijun_sys_unattended_mode_active(int *out_active);
 int dijun_sys_get_param(const char *key, const char *def, char *val, uint32_t cap);
 
+/* b000028 T3: Real-time OHOS SENSOR_TYPE_ID_COLOR (14) ambient CCT sensor hook. */
+typedef void (*dijun_ambient_cct_cb_fn)(void *user, uint32_t cct_kelvin,
+	uint32_t lux, uint64_t timestamp_ns);
+int dijun_sys_ambient_cct_subscribe(dijun_ambient_cct_cb_fn cb, void *user);
+void dijun_sys_ambient_cct_unsubscribe(void);
+
 enum dijun_hilog_slot {
 	DIJUN_HILOG_SLOT_DP_HPD    = 0,
 	DIJUN_HILOG_SLOT_COMP_MODE = 1,

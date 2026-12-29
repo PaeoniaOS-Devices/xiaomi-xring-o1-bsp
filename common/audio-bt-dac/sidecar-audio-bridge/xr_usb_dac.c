@@ -165,7 +165,7 @@ static void parse_stream0_caps(const char *txt, struct xr_usb_dac_caps *caps)
     }
 
     if ((caps->supported_fmt_mask & (DIJUN_DAC_FMT_S24_3LE | DIJUN_DAC_FMT_S24_LE | DIJUN_DAC_FMT_S32_LE)) != 0u &&
-        (caps->supported_rate_mask & (DIJUN_DAC_RATE_176400 | DIJUN_DAC_RATE_352800)) != 0u) {
+        (caps->supported_rate_mask & (DIJUN_DAC_RATE_176400 | DIJUN_DAC_RATE_352800 | DIJUN_DAC_RATE_705600)) != 0u) {
         caps->supported_fmt_mask |= DIJUN_DAC_FMT_DOP_DSD;
     }
 }
@@ -366,11 +366,11 @@ int xr_usb_dac_plan_hw_params(const struct xr_usb_dac_caps *caps,
     } else {
         /* Pick nearest supported rate in same clock family (44.1k vs 48k) to avoid non-integer SRC */
         bool fam44 = (req_rate_hz % 44100u == 0u);
-        static const uint32_t k_f44[4] = { 352800u, 176400u, 88200u, 44100u };
-        static const uint32_t k_f48[4] = { 384000u, 192000u, 96000u, 48000u };
+        static const uint32_t k_f44[5] = { 705600u, 352800u, 176400u, 88200u, 44100u };
+        static const uint32_t k_f48[5] = { 768000u, 384000u, 192000u, 96000u, 48000u };
         const uint32_t *fam = fam44 ? k_f44 : k_f48;
         uint32_t picked = 0u;
-        for (size_t i = 0; i < 4u; i++) {
+        for (size_t i = 0; i < 5u; i++) {
             if ((caps->supported_rate_mask & xr_usb_dac_rate_to_mask(fam[i])) != 0u) {
                 picked = fam[i];
                 if (fam[i] <= req_rate_hz) break;
@@ -395,6 +395,11 @@ int xr_usb_dac_plan_hw_params(const struct xr_usb_dac_caps *caps,
             out_plan->bytes_per_frame = req_channels * 3u;
             out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_3LE;
             out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_3LE;
+        } else if (caps->supported_fmt_mask & DIJUN_DAC_FMT_S24_LE) {
+            out_plan->bit_width = 24u;
+            out_plan->bytes_per_frame = req_channels * 4u;
+            out_plan->alsa_fmt = DIJUN_ALSA_FMT_S24_LE;
+            out_plan->tinyalsa_fmt = TINYALSA_PCM_FORMAT_S24_LE;
         } else {
             out_plan->bit_width = 16u;
             out_plan->bytes_per_frame = req_channels * 2u;
@@ -443,8 +448,9 @@ int xr_usb_dac_plan_hw_params(const struct xr_usb_dac_caps *caps,
     }
 
     if (want_dop_dsd && out_plan->bit_width >= 24u &&
-        (out_plan->rate_hz == 176400u || out_plan->rate_hz == 352800u)) {
-        out_plan->dop_dsd_rate = (out_plan->rate_hz == 352800u) ? 128u : 64u;
+        (out_plan->rate_hz == 176400u || out_plan->rate_hz == 352800u || out_plan->rate_hz == 705600u)) {
+        out_plan->dop_dsd_rate = (out_plan->rate_hz == 705600u) ? 256u :
+                                 (out_plan->rate_hz == 352800u) ? 128u : 64u;
     }
     return 0;
 }
@@ -489,23 +495,63 @@ int xr_usb_dac_plan_native_dsd_hw_params(const struct xr_usb_dac_caps *caps,
     return 0;
 }
 
-uint32_t xr_usb_dac_detect_dop_marker(const uint8_t *pcm_bytes,
-                                      size_t byte_len,
-                                      uint32_t sample_rate_hz,
-                                      uint32_t bit_width,
-                                      uint32_t channels)
+void xr_usb_dac_pack_s32_to_s24_le(const uint8_t *src_s32, uint8_t *dst_s24, size_t n_samples)
+{
+    if (!src_s32 || !dst_s24) return;
+    for (size_t i = 0u; i < n_samples; i++) {
+        const uint8_t *ps = src_s32 + i * 4u;
+        uint8_t *pd = dst_s24 + i * 4u;
+        uint32_t u32 = (uint32_t)ps[0] | ((uint32_t)ps[1] << 8u) |
+                       ((uint32_t)ps[2] << 16u) | ((uint32_t)ps[3] << 24u);
+        int32_t s32 = 0;
+        memcpy(&s32, &u32, sizeof(s32));
+        int32_t s24 = (s32 < 0)
+                          ? (int32_t)(~((~(uint32_t)s32) >> 8u))
+                          : (int32_t)((uint32_t)s32 >> 8u);
+        uint32_t out_u = 0u;
+        memcpy(&out_u, &s24, sizeof(out_u));
+        pd[0] = (uint8_t)(out_u & 0xFFu);
+        pd[1] = (uint8_t)((out_u >> 8u) & 0xFFu);
+        pd[2] = (uint8_t)((out_u >> 16u) & 0xFFu);
+        pd[3] = (uint8_t)((out_u >> 24u) & 0xFFu);
+    }
+}
+
+uint32_t xr_usb_dac_detect_dop_marker_fmt(const uint8_t *pcm_bytes,
+                                          size_t byte_len,
+                                          uint32_t sample_rate_hz,
+                                          uint32_t bit_width,
+                                          uint32_t channels,
+                                          uint32_t sample_fmt)
 {
     if (!pcm_bytes || channels != 2u || (bit_width != 24u && bit_width != 32u)) return 0u;
-    if (sample_rate_hz != 176400u && sample_rate_hz != 352800u) return 0u;
+    if (sample_rate_hz != 176400u && sample_rate_hz != 352800u && sample_rate_hz != 705600u) return 0u;
 
-    uint32_t sb = (bit_width == 24u) ? 3u : 4u;
+    uint32_t sb = 0u;
+    uint32_t msb_off = 0u;
+    switch (sample_fmt) {
+    case DIJUN_ALSA_FMT_S24_3LE:
+        sb = 3u;
+        msb_off = 2u;
+        break;
+    case DIJUN_ALSA_FMT_S24_LE:
+        sb = 4u;
+        msb_off = 2u; /* right-aligned 24-bit in 32-bit slot: [LSB, MID, MSB, sign-ext] */
+        break;
+    case DIJUN_ALSA_FMT_S32_LE:
+        sb = 4u;
+        msb_off = 3u; /* left-aligned 24/32-bit in 32-bit slot: [0, LSB, MID, MSB] */
+        break;
+    default:
+        return 0u;
+    }
+
     uint32_t bpf = sb * channels;
     size_t n_frames = byte_len / bpf;
     if (n_frames < 8u) return 0u;
     if (n_frames > 32u) n_frames = 32u;
 
     /* DoP v1.1 spec: MSB byte of each 24-bit sample alternates 0x05, 0xFA on every consecutive frame */
-    uint32_t msb_off = (bit_width == 24u) ? 2u : 3u;
     uint8_t first_m = pcm_bytes[msb_off];
     if (first_m != 0x05u && first_m != 0xFAu) return 0u;
 
@@ -515,7 +561,20 @@ uint32_t xr_usb_dac_detect_dop_marker(const uint8_t *pcm_bytes,
         uint8_t mr = pcm_bytes[f * bpf + sb + msb_off];
         if (ml != expect || mr != expect) return 0u;
     }
-    return (sample_rate_hz == 352800u) ? 128u : 64u;
+    return (sample_rate_hz == 705600u) ? 256u :
+           (sample_rate_hz == 352800u) ? 128u : 64u;
+}
+
+uint32_t xr_usb_dac_detect_dop_marker(const uint8_t *pcm_bytes,
+                                      size_t byte_len,
+                                      uint32_t sample_rate_hz,
+                                      uint32_t bit_width,
+                                      uint32_t channels)
+{
+    uint32_t fmt = (bit_width == 24u) ? DIJUN_ALSA_FMT_S24_3LE :
+                   (bit_width == 32u) ? DIJUN_ALSA_FMT_S32_LE : 0u;
+    return xr_usb_dac_detect_dop_marker_fmt(pcm_bytes, byte_len, sample_rate_hz,
+                                            bit_width, channels, fmt);
 }
 
 #ifdef __linux__

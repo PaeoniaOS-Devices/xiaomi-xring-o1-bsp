@@ -1,0 +1,30 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Wave P4-A B-13 Plan 1 Offline OCR minimal SELinux CIL delta (R3 Layer-4 ocr.v1).
+;;
+;; Audited on active dijun .130 SP10 b000045 (post_b45) vendor_common.cil:
+;;   - dijun_sidecar_init ALREADY holds:
+;;       * dijun_sidecar_socket (dir/sock_file create/bind/listen/unlink) -> /dev/unix/socket/dijun/ocr.v1
+;;       * dijun_sidecar_domain (process transition) & vendor_bin_file_40 (file execute)
+;;   - dijun_sidecar_bridge (member of dijun_sidecar_domain) ALREADY holds:
+;;       * dijun_sidecar_init (fd (use)) & (unix_stream_socket (accept read write getattr getopt setopt shutdown))
+;;       * dijun_hmos_fd_peer <-> dijun_sidecar_domain (fd (use)) -> SCM_RIGHTS memfd (camera_service/cameradaemon/image_process_host)
+;;       * tmpfs_40 (file (create open read write getattr map unlink)) -> memfd mmap
+;;       * dijun_npu_device:chr_file (getattr ioctl map open read write) -> /dev/hpc-cdev, /dev/hpc-heap, /dev/hpc-rpmsg, /dev/ocm-buf
+;;       * dev_xr_dmabuf & dev_dma_heap_file_40 -> DMA-BUF
+;;       * dijun_sidecar_file (dir/file/lnk_file/execute) -> /odm/lib64/libocr_api.so & /odm/etc/camera/ocr_aio
+;;       * dijun_sidecar_data_file & data_vendor_40 -> /data/vendor/dijun/ocr_cache & shared models
+;;       * vendor_bin_file_40 (entrypoint read open getattr map execute) -> /vendor/bin/dijun_ocr_bionic_worker
+;;   - cameradaemon_40, camera_host_40, camera_service_40 ALREADY hold:
+;;       * dijun_sidecar_init (unix_stream_socket (connectto read write getattr getopt setopt))
+;;   - Minimal net-new gaps (pure allow only; 0 new domains, 0 base_typeattr_, 0 sh_40 widening):
+;;       1. dijun_sidecar_bridge -> vendor_etc_file_40 (RO dir/file for SEEDED /vendor/etc/dijun_ocr/models/ocr_aio)
+;;       2. image_process_host_40 -> dijun_sidecar_init (Layer-4 ocr.v1 SOCK_SEQPACKET connectto)
+;;       3. dijun_sidecar_bridge <-> camera_host_40 (SCM_RIGHTS memfd fd:use)
+;;   - Verified on active .130 b000045 (post_b45) 4-variant strict secilc35 -v -O (no -N):
+;;       * neverallow delta == +0/+0/+0/+0, headers_sha256 unchanged, avtab POS/NEG 100% PASS.
+
+(allow dijun_sidecar_bridge vendor_etc_file_40 (dir (getattr open read search)))
+(allow dijun_sidecar_bridge vendor_etc_file_40 (file (getattr map open read)))
+(allow image_process_host_40 dijun_sidecar_init (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow dijun_sidecar_bridge camera_host_40 (fd (use)))
+(allow camera_host_40 dijun_sidecar_bridge (fd (use)))

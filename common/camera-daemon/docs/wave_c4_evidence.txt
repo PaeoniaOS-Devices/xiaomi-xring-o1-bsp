@@ -1,0 +1,328 @@
+================================================================================
+Wave C4 (Decision 3B + R1 Red-Team Audit Remediation P0-1, P1-1..P1-4)
+Full 4-Wave Joint Offline Verification Evidence (offline, Alpha 1)
+Branch: kettu/wave-c4-neon-xhigh-os4-hal-bridge-cpu-xr
+Base: Wave C1 (78f6409c) + Wave C2 (d6db03d9) + Wave C3 (5f3b0e28) + Wave C4 R1 (4293e50ba60b)
+Status: PATCHED_OFFLINE / PACKED != LIVE_ACCEPTED (zero live ADB/HDC executed)
+================================================================================
+
+[1] CAM-S1 Gate (3-Mode Provider Ctrl + Sidecar Hook + 4 Sidecar ASan + 2 ARM64 R1==R2)
+--------------------------------------------------------------------------------
+[PASS] cam_s1_provider_ctrl (normal): TEST_R8_R10_CAM_S1_PROVIDER_CTRL pass=503 fail=0 fd_delta=0
+[PASS] cam_s1_provider_ctrl (asan_ubsan_lsan): TEST_R8_R10_CAM_S1_PROVIDER_CTRL pass=503 fail=0 fd_delta=0
+[PASS] cam_s1_provider_ctrl (tsan): TEST_R8_R10_CAM_S1_PROVIDER_CTRL pass=503 fail=0 fd_delta=0
+[PASS] cam_s1_sidecar_hook (normal): TEST_R8_R10_CAM_PROVIDER_SIDECAR_HOOK pass=119 fail=0 fd_delta=0
+[PASS] cam_s1_sidecar_hook (asan_ubsan_lsan): TEST_R8_R10_CAM_PROVIDER_SIDECAR_HOOK pass=119 fail=0 fd_delta=0
+[PASS] cam_s1_sidecar_hook (tsan): TEST_R8_R10_CAM_PROVIDER_SIDECAR_HOOK pass=119 fail=0 fd_delta=0
+[PASS] b000028_t2_sidecar_pipe_and_vndsm (normal): TEST_B000028_T2_SIDECAR_PIPE_AND_VNDSM pass=19 fail=0 fd_delta=0
+[PASS] b000028_t2_sidecar_pipe_and_vndsm (asan_ubsan_lsan): TEST_B000028_T2_SIDECAR_PIPE_AND_VNDSM pass=19 fail=0 fd_delta=0
+[PASS] b000028_t2_sidecar_pipe_and_vndsm (tsan): TEST_B000028_T2_SIDECAR_PIPE_AND_VNDSM pass=19 fail=0 fd_delta=0
+[PASS] sidecar regression ASan (test_r8r8_lane_f_misa_spawn): TEST_R8R8_LANE_F_MISA_SPAWN pass=70 fail=0 fd_delta=0
+[PASS] sidecar regression ASan (test_r5_day0_sidecar_fastpath): TEST_R5_DAY0_SIDECAR_FASTPATH pass=17 fail=0 fd_delta=0
+[PASS] sidecar regression ASan (test_r4p10_s2_sidecar_p1_and_runtime): TEST_R4P10_S2_SIDECAR_P1_RUNTIME pass=23 fail=0 fd_delta=0
+[PASS] sidecar regression ASan (test_sensor_bridge_supervisor): test_sensor_bridge_supervisor: pass=56 fail=0 fd_delta=0
+[PASS] ARM64 dijun_cam_provider_ctl R1==R2 sha256=a2b07f5c30e865f3... size=65528 BTI=1 PAC=1 musl_missing=0
+[PASS] ARM64 dijun_sidecar_init R1==R2 sha256=212b690b2da641e2... size=456560 BTI=1 PAC=1 HOME_LEAK=0
+CAM_S1_BUILD_AND_3MODE_GATE=PASS
+
+[2] CAM-S2 Gate (6 Suites x 3-Mode incl. Wave C1, Wave C4 T1..T6, Restored T5 & R8-R7 + 3 ARM64 R1==R2)
+--------------------------------------------------------------------------------
+[PASS] cam_s1_s2_aidl_backend (normal): TEST_B000027_T2_CAM_S1_S2: pass=631 fail=0 fd_delta=0
+[PASS] b000028_t2_camera_torch_deadlock (normal): TEST_B000028_T2_CAMERA_TORCH_DEADLOCK pass=252 fail=0 fd_delta=0
+[PASS] cam_wave_c1_full_engine (normal): WAVE_C1_FULL_ENGINE_SUMMARY pass=286 fail=0 fd_delta=0
+[PASS] cam_wave_c4_legacy_purge_and_reap (normal): test_cam_wave_c4_legacy_purge_and_reap: pass=174 fail=0 fd_delta=0
+[PASS] b000026_t5_camera_fps_torch_ipc_exif (normal): B000026_T5_CAMERA_ALL_PASS (fds=3->3 fd_delta=0)
+[PASS] fix_r8_r7_cam_color_video_thumb (normal): FIX_R8_R7_CAM_COLOR_VIDEO_THUMB_ALL_PASS tag=r8r8-cam-20261217 fd_start=3 fd_end=3 fd_delta=0
+[PASS] cam_s1_s2_aidl_backend (asan_ubsan_lsan): TEST_B000027_T2_CAM_S1_S2: pass=631 fail=0 fd_delta=0
+[PASS] b000028_t2_camera_torch_deadlock (asan_ubsan_lsan): TEST_B000028_T2_CAMERA_TORCH_DEADLOCK pass=252 fail=0 fd_delta=0
+[PASS] cam_wave_c1_full_engine (asan_ubsan_lsan): WAVE_C1_FULL_ENGINE_SUMMARY pass=286 fail=0 fd_delta=0
+[PASS] cam_wave_c4_legacy_purge_and_reap (asan_ubsan_lsan): test_cam_wave_c4_legacy_purge_and_reap: pass=174 fail=0 fd_delta=0
+[PASS] b000026_t5_camera_fps_torch_ipc_exif (asan_ubsan_lsan): B000026_T5_CAMERA_ALL_PASS (fds=3->3 fd_delta=0)
+[PASS] fix_r8_r7_cam_color_video_thumb (asan_ubsan_lsan): FIX_R8_R7_CAM_COLOR_VIDEO_THUMB_ALL_PASS tag=r8r8-cam-20261217 fd_start=3 fd_end=3 fd_delta=0
+[PASS] cam_s1_s2_aidl_backend (tsan): TEST_B000027_T2_CAM_S1_S2: pass=631 fail=0 fd_delta=0
+[PASS] b000028_t2_camera_torch_deadlock (tsan): TEST_B000028_T2_CAMERA_TORCH_DEADLOCK pass=252 fail=0 fd_delta=0
+[PASS] cam_wave_c1_full_engine (tsan): WAVE_C1_FULL_ENGINE_SUMMARY pass=286 fail=0 fd_delta=0
+[PASS] cam_wave_c4_legacy_purge_and_reap (tsan): test_cam_wave_c4_legacy_purge_and_reap: pass=174 fail=0 fd_delta=0
+[PASS] b000026_t5_camera_fps_torch_ipc_exif (tsan): B000026_T5_CAMERA_ALL_PASS (fds=3->3 fd_delta=0)
+[PASS] fix_r8_r7_cam_color_video_thumb (tsan): FIX_R8_R7_CAM_COLOR_VIDEO_THUMB_ALL_PASS tag=r8r8-cam-20261217 fd_start=3 fd_end=3 fd_delta=0
+[PASS] ARM64 dijun_camera_daemon R1==R2 sha256=7c79a7f09c656bb1... size=352720 BTI=1 PAC=1 test_exports=0 legacy_refs=0
+[PASS] ARM64 xring_cam_arbiter_stub R1==R2 sha256=786847cfdd42ef58... size=110064 BTI=1 PAC=1 test_exports=0 legacy_refs=0
+[PASS] ARM64 xring_cam_host R1==R2 sha256=bd27e1436352c602... size=361824 BTI=1 PAC=1 test_exports=0 legacy_refs=0
+CAM_S2_BUILD_AND_3MODE_GATE=PASS
+
+[3] Remaining 14 Active C/C++ Suites x 3-Mode (42/42 PASS -> Total 25/25 Camera Test Files Covered)
+--------------------------------------------------------------------------------
+[PASS] test_b000034_d1_cam_frame_fix (normal): TEST_B000034_D1_CAM_FRAME_FIX: pass=344 fail=0 fd_delta=0
+[PASS] test_b000035_d1_cam_preview_0x22_and_ctrl_mode (normal): TEST_B000035_D1_CAM_PREVIEW_0X22_AND_CTRL_MODE: pass=210 fail=0 fd_delta=0
+[PASS] test_b000036_a_cam_p0_p1_pipeline (normal): TEST_B000036_A_CAM_P0_P1_PIPELINE: pass=558 fail=0 fd_delta=0
+[PASS] test_b000037_b_cam_video_mode (normal): TEST_B000037_B_CAM_VIDEO_MODE: pass=2473 fail=0 fd_delta=0
+[PASS] test_b000043_b43_3_camera_4fixes (normal): RESULT: pass=169 fail=0 fd_delta=0
+[PASS] test_b000044_b44_2_camera_3fixes (normal): TEST_B000044_B44_2_CAMERA_3FIXES: pass=116 fail=0 fd_delta=0
+[PASS] test_b000044_r6_1_camera_3fixes (normal): TEST_B000044_R6_1_CAMERA_3FIXES: pass=74 fail=0 fd_delta=0
+[PASS] test_fix_r8_r8_lane_d_camera_venc_20261217 (normal): FIX_R8_R8_LANE_D_CAMERA_VENC_ALL_PASS tag=r8r8-cam-20261217
+[PASS] test_histfix_p1_11_cam_reap (normal): test_histfix_p1_11_cam_reap: pass=40 fail=0 fd_delta=0
+[PASS] test_mod05_daemon_flash_scan (normal): MOD05_WS_B_DAEMON_FLASH_SCAN_ALL_PASS fd_start=4 fd_end=4 fd_delta=0
+[PASS] test_mod11p4_hald8_color_bridge (normal): MOD11P4_HALD8_COLOR_BRIDGE_C_TESTS_ALL_PASS fd_delta=0 failures=0
+[PASS] test_new_b_torch_lock_fallback (normal): NEW_B_TORCH_LOCK_FALLBACK_PASS fd_delta=0
+[PASS] test_r8_r9_lane_c_cam_dmta (normal): TEST_R8_R9_LANE_C_CAM_DMTA=PASS
+[PASS] test_r8_r9_lane_c_cam_dmta_attach (normal): TEST_R8_R9_LANE_C_CAM_DMTA_ATTACH=PASS
+[PASS] test_b000034_d1_cam_frame_fix (asan_ubsan_lsan): TEST_B000034_D1_CAM_FRAME_FIX: pass=344 fail=0 fd_delta=0
+[PASS] test_b000035_d1_cam_preview_0x22_and_ctrl_mode (asan_ubsan_lsan): TEST_B000035_D1_CAM_PREVIEW_0X22_AND_CTRL_MODE: pass=210 fail=0 fd_delta=0
+[PASS] test_b000036_a_cam_p0_p1_pipeline (asan_ubsan_lsan): TEST_B000036_A_CAM_P0_P1_PIPELINE: pass=558 fail=0 fd_delta=0
+[PASS] test_b000037_b_cam_video_mode (asan_ubsan_lsan): TEST_B000037_B_CAM_VIDEO_MODE: pass=2473 fail=0 fd_delta=0
+[PASS] test_b000043_b43_3_camera_4fixes (asan_ubsan_lsan): RESULT: pass=169 fail=0 fd_delta=0
+[PASS] test_b000044_b44_2_camera_3fixes (asan_ubsan_lsan): TEST_B000044_B44_2_CAMERA_3FIXES: pass=116 fail=0 fd_delta=0
+[PASS] test_b000044_r6_1_camera_3fixes (asan_ubsan_lsan): TEST_B000044_R6_1_CAMERA_3FIXES: pass=74 fail=0 fd_delta=0
+[PASS] test_fix_r8_r8_lane_d_camera_venc_20261217 (asan_ubsan_lsan): FIX_R8_R8_LANE_D_CAMERA_VENC_ALL_PASS tag=r8r8-cam-20261217
+[PASS] test_histfix_p1_11_cam_reap (asan_ubsan_lsan): test_histfix_p1_11_cam_reap: pass=40 fail=0 fd_delta=0
+[PASS] test_mod05_daemon_flash_scan (asan_ubsan_lsan): MOD05_WS_B_DAEMON_FLASH_SCAN_ALL_PASS fd_start=4 fd_end=4 fd_delta=0
+[PASS] test_mod11p4_hald8_color_bridge (asan_ubsan_lsan): MOD11P4_HALD8_COLOR_BRIDGE_C_TESTS_ALL_PASS fd_delta=0 failures=0
+[PASS] test_new_b_torch_lock_fallback (asan_ubsan_lsan): NEW_B_TORCH_LOCK_FALLBACK_PASS fd_delta=0
+[PASS] test_r8_r9_lane_c_cam_dmta (asan_ubsan_lsan): TEST_R8_R9_LANE_C_CAM_DMTA=PASS
+[PASS] test_r8_r9_lane_c_cam_dmta_attach (asan_ubsan_lsan): TEST_R8_R9_LANE_C_CAM_DMTA_ATTACH=PASS
+[PASS] test_b000034_d1_cam_frame_fix (tsan): TEST_B000034_D1_CAM_FRAME_FIX: pass=344 fail=0 fd_delta=0
+[PASS] test_b000035_d1_cam_preview_0x22_and_ctrl_mode (tsan): TEST_B000035_D1_CAM_PREVIEW_0X22_AND_CTRL_MODE: pass=210 fail=0 fd_delta=0
+[PASS] test_b000036_a_cam_p0_p1_pipeline (tsan): TEST_B000036_A_CAM_P0_P1_PIPELINE: pass=558 fail=0 fd_delta=0
+[PASS] test_b000037_b_cam_video_mode (tsan): TEST_B000037_B_CAM_VIDEO_MODE: pass=2473 fail=0 fd_delta=0
+[PASS] test_b000043_b43_3_camera_4fixes (tsan): RESULT: pass=169 fail=0 fd_delta=0
+[PASS] test_b000044_b44_2_camera_3fixes (tsan): TEST_B000044_B44_2_CAMERA_3FIXES: pass=116 fail=0 fd_delta=0
+[PASS] test_b000044_r6_1_camera_3fixes (tsan): TEST_B000044_R6_1_CAMERA_3FIXES: pass=74 fail=0 fd_delta=0
+[PASS] test_fix_r8_r8_lane_d_camera_venc_20261217 (tsan): FIX_R8_R8_LANE_D_CAMERA_VENC_ALL_PASS tag=r8r8-cam-20261217
+[PASS] test_histfix_p1_11_cam_reap (tsan): test_histfix_p1_11_cam_reap: pass=40 fail=0 fd_delta=0
+[PASS] test_mod05_daemon_flash_scan (tsan): MOD05_WS_B_DAEMON_FLASH_SCAN_ALL_PASS fd_start=4 fd_end=4 fd_delta=0
+[PASS] test_mod11p4_hald8_color_bridge (tsan): MOD11P4_HALD8_COLOR_BRIDGE_C_TESTS_ALL_PASS fd_delta=0 failures=0
+[PASS] test_new_b_torch_lock_fallback (tsan): NEW_B_TORCH_LOCK_FALLBACK_PASS fd_delta=0
+[PASS] test_r8_r9_lane_c_cam_dmta (tsan): TEST_R8_R9_LANE_C_CAM_DMTA=PASS
+[PASS] test_r8_r9_lane_c_cam_dmta_attach (tsan): TEST_R8_R9_LANE_C_CAM_DMTA_ATTACH=PASS
+EXTRA_14_SUITES_3MODE_GATE=PASS total_runs=42
+
+[4] 5 ARM64 Binaries Deep Audit (SHA-256, BTI/PAC, llvm-nm & strings Legacy=0, HomePath=0)
+--------------------------------------------------------------------------------
+dijun_cam_provider_ctl   size=  65528 sha256=a2b07f5c30e865f32eec50d37303d83b4ce0faea8b1385ad0d27a1a5eda624ab BTI=1 PAC=1 nm_legacy=0 str_legacy=0 home_leak=0
+dijun_sidecar_init       size= 456560 sha256=212b690b2da641e24a3ffc4c8ef470cb615a22841b93c4953551a0a182e0b0dd BTI=1 PAC=1 nm_legacy=0 str_legacy=0 home_leak=0
+dijun_camera_daemon      size= 352720 sha256=7c79a7f09c656bb141314075c24873653113b0dfe971b241c243322527b2f96a BTI=1 PAC=1 nm_legacy=0 str_legacy=0 home_leak=0
+xring_cam_host           size= 361824 sha256=bd27e1436352c602a509cb4280cd776285161bc770e54f8009ca56aba2e71100 BTI=1 PAC=1 nm_legacy=0 str_legacy=0 home_leak=0
+xring_cam_arbiter_stub   size= 110064 sha256=786847cfdd42ef58e4f049f828e475ac6c74b19af694c498f88ac8e0974b86d4 BTI=1 PAC=1 nm_legacy=0 str_legacy=0 home_leak=0
+ARM64_5BIN_AUDIT=PASS
+
+[5] Python Closure & Launcher Suites (incl. T17 6-Negative Mode/Symlink/Real-EROFS ft!=1 Guard)
+--------------------------------------------------------------------------------
+--- test_r8_r10_cam_s1_mivi_closure_gate.py ---
+test_01_recursive_dt_needed_positive_and_drop_one_negative (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_01_recursive_dt_needed_positive_and_drop_one_negative) ... ok
+test_02_sidecar_camera_subdirs_excluded_from_runtime_fallback (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_02_sidecar_camera_subdirs_excluded_from_runtime_fallback)
+Prove that camera libs left in sidecar/odm/lib64/camera do NOT mask missing libs in cam_root. ... ok
+test_03_super_headroom_gate_positive_and_negative (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_03_super_headroom_gate_positive_and_negative) ... ok
+test_04_nvme_and_git_repo_isolation_guards (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_04_nvme_and_git_repo_isolation_guards) ... ok
+test_05_canonical_lists_integrity (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_05_canonical_lists_integrity) ... ok
+test_06_bionic_ld_config_namespace_visibility_positive_and_negative (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_06_bionic_ld_config_namespace_visibility_positive_and_negative) ... ok
+test_07_rcam_aiawb_guard_and_erofs_symlink_chase (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_07_rcam_aiawb_guard_and_erofs_symlink_chase) ... ok
+test_08_bionic_symbol_abi_mismatch_intercepted (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_08_bionic_symbol_abi_mismatch_intercepted)
+Regression test for b000027 root cause: SDK 37 /system/lib64 caller must resolve ... ok
+test_09_runtime_dlopen_rodata_and_config_closure_positive_and_negative (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_09_runtime_dlopen_rodata_and_config_closure_positive_and_negative)
+Regression test for b000028-r2 boot_dmesg[136.037s] root cause: ... ok
+test_10_audited_dlopen_allowlist_and_canonical_mandatory_integrity (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_10_audited_dlopen_allowlist_and_canonical_mandatory_integrity) ... ok
+test_11_bionic_symbol_closure_covers_dlopen_and_plugin_seeds (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_11_bionic_symbol_closure_covers_dlopen_and_plugin_seeds)
+Verify verify_bionic_symbol_closure audits MIVI plugins and CANONICAL_VENDOR_DLOPEN_MANDATORY seeds. ... ok
+test_12_safe_clean_dir_handles_unix_socket_and_fifo (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_12_safe_clean_dir_handles_unix_socket_and_fifo)
+Verify safe_clean_dir cleans Unix domain sockets and FIFOs (e.g. ec_op_server_socket). ... ok
+test_13_work_dir_cache_sha256_invalidation_reunpack (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_13_work_dir_cache_sha256_invalidation_reunpack)
+P1-1: Verify ensure_unpacked_erofs_cache validates source SHA-256 and wipes stale cache on mismatch. ... ok
+test_14_b000039_a2_full_rcam_aisfnr_models_and_heic_gate (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_14_b000039_a2_full_rcam_aisfnr_models_and_heic_gate) ... ok
+test_14_dlopen_exact_abs_path_and_wrong_domain_intercepted (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_14_dlopen_exact_abs_path_and_wrong_domain_intercepted)
+P1-4: Verify BOTH: ... ok
+test_15_b000028_headroom_three_conventions_exact_math (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_15_b000028_headroom_three_conventions_exact_math)
+P1-3: Verify exact byte/MiB alignment across Gate-V5, -8MiB LP align, and -8-64MiB conventions. ... ok
+test_15_b000040_q3_swjpeg_and_q4_raw_sr_closure_guards (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_15_b000040_q3_swjpeg_and_q4_raw_sr_closure_guards)
+b000040 Q3+Q4: Closure gate MUST enforce zero residual yuv2jpeg nodes, ... ok
+test_16_b000041_t4_sdsr_version_and_thermal_meta_guard (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_16_b000041_t4_sdsr_version_and_thermal_meta_guard)
+b000041 Track T4: Verify odm/etc/camera/{sdsr_version.txt,sdsr_params.json,thermalConfig.json} ... ok
+test_16_gcb_service_binary_vintf_and_libgcbcore_closure (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_16_gcb_service_binary_vintf_and_libgcbcore_closure)
+b000033 D1: Verify GCB binary, gcb.xml VINTF manifest, and libgcbcore.so closure + negative drops. ... ok
+test_17_wave_c4_xr_tuning_consolidation_guard (test_r8_r10_cam_s1_mivi_closure_gate.TestCamS1MiviClosureGate.test_17_wave_c4_xr_tuning_consolidation_guard)
+Wave C4 Decision 3B: Verify all 6 canonical xr_tuning/*.bin consolidation positive ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 0.818s
+
+OK
+
+--- test_b000034_d1_xiaomi_json_closure.py ---
+test_01_clone_stock_ecovendor_and_generate_sensorpolicy_jsons (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_01_clone_stock_ecovendor_and_generate_sensorpolicy_jsons) ... ok
+test_02_minimal_fallback_when_ecovendor_absent (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_02_minimal_fallback_when_ecovendor_absent) ... ok
+test_03_refuse_symlink_and_host_path_escape (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_03_refuse_symlink_and_host_path_escape) ... ok
+test_04_idempotent_rerun_preserves_existing_valid_files (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_04_idempotent_rerun_preserves_existing_valid_files) ... ok
+test_05_overridesettings_jsonc_block_and_line_comments_and_heic_patch (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_05_overridesettings_jsonc_block_and_line_comments_and_heic_patch) ... ok
+test_06_rcam_control_settings_aisfnr_guard_and_budget_check (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_06_rcam_control_settings_aisfnr_guard_and_budget_check) ... ok
+test_07_q3_swjpeg_pipeline_rewrite_and_idempotency (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_07_q3_swjpeg_pipeline_rewrite_and_idempotency)
+b000040 Q3: Rewrite all com.xiaomi.plugin.yuv2jpeg nodes to com.xiaomi.plugin.swjpegencode ... ok
+test_08_r4_overridesettings_raw_sr_restored_on_preserves_heic_off_and_mfnr (test_b000034_d1_xiaomi_json_closure.TestB000034XiaomiJsonClosure.test_08_r4_overridesettings_raw_sr_restored_on_preserves_heic_off_and_mfnr)
+b000040 R4: overridesettings.json restores the 4 OS4.0.5.0 stock RawSR/HDSR keys ON ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.011s
+
+OK
+
+--- test_launch_hald8_color_camera.py ---
+test_adversarial_injection_symlink_0666_and_timeout_fail_closed (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_adversarial_injection_symlink_0666_and_timeout_fail_closed) ... ok
+test_child_sigkill_triggers_provider_stop_umount_and_resume (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_child_sigkill_triggers_provider_stop_umount_and_resume) ... ok
+test_dry_run_under_poisoned_path (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_dry_run_under_poisoned_path) ... ok
+test_e2e_start_sync_status_stop_under_poisoned_path (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_e2e_start_sync_status_stop_under_poisoned_path) ... ok
+test_emergency_stop_never_short_circuits_umount_or_resume (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_emergency_stop_never_short_circuits_umount_or_resume)
+Regression B4: even if dijun-anco-ctl crashes on --stop, umount and RESUME_NATIVE MUST still run. ... ok
+test_launcher_sigterm_forwards_to_arbiter_and_reclaims (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_launcher_sigterm_forwards_to_arbiter_and_reclaims) ... ok
+test_static_toybox_hygiene_and_syntax (test_launch_hald8_color_camera.TestLaunchHald8ColorCameraSh.test_static_toybox_hygiene_and_syntax) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 1.361s
+
+OK
+
+[6] Real EROFS xr_tuning/*.bin Byte-Exact Consolidation Audit (odm.img vs camera_os4050_assets.erofs vs sidecar_m4_unified.erofs, ft==1)
+--------------------------------------------------------------------------------
+{
+  "schema": "dijun.cam_wave_c4.xr_tuning_erofs_audit.v1",
+  "pass": true,
+  "odm_img": "odm.img",
+  "cam_erofs": "camera_os4050_assets.erofs",
+  "sidecar_erofs": "sidecar_m4_unified.erofs",
+  "file_count": 6,
+  "sha256_matched_count": 6,
+  "total_raw_bytes": 16175160,
+  "total_raw_mib": 15.43,
+  "expected_total_bytes": 16175160,
+  "sidecar_residual_xr_tuning_count": 0,
+  "sidecar_residual_xr_tuning_files": [],
+  "sidecar_non_camera_intact_probe": [
+    "/vendor/lib64:237_entries",
+    "/vendor/etc:40_entries"
+  ],
+  "errors": [],
+  "files": [
+    {
+      "name": "xr_default.bin",
+      "relpath": "odm/etc/camera/xr_tuning/xr_default.bin",
+      "size_bytes": 203416,
+      "odm_ft": 1,
+      "cam_ft": 1,
+      "odm_sha256": "98eb0ec16bb0e0f2be7b21711e14d65cb2db3f1e378b0ad8c0b0e292ec63f798",
+      "cam_erofs_sha256": "98eb0ec16bb0e0f2be7b21711e14d65cb2db3f1e378b0ad8c0b0e292ec63f798",
+      "byte_identical": true
+    },
+    {
+      "name": "xr_dijun_ofilm_imx858_tele.bin",
+      "relpath": "odm/etc/camera/xr_tuning/xr_dijun_ofilm_imx858_tele.bin",
+      "size_bytes": 233371,
+      "odm_ft": 1,
+      "cam_ft": 1,
+      "odm_sha256": "8d38b7759a37bf3457ebb91cb760f92104e81fa893ffa3e21d0b1b0a87edd72b",
+      "cam_erofs_sha256": "8d38b7759a37bf3457ebb91cb760f92104e81fa893ffa3e21d0b1b0a87edd72b",
+      "byte_identical": true
+    },
+    {
+      "name": "xr_dijun_ofilm_ovx9100_wide.bin",
+      "relpath": "odm/etc/camera/xr_tuning/xr_dijun_ofilm_ovx9100_wide.bin",
+      "size_bytes": 6985044,
+      "odm_ft": 1,
+      "cam_ft": 1,
+      "odm_sha256": "71bfcb4c10c96b6b6e6f52ed56fd6c11756d7d0a8d35aaffe665c958e6fde033",
+      "cam_erofs_sha256": "71bfcb4c10c96b6b6e6f52ed56fd6c11756d7d0a8d35aaffe665c958e6fde033",
+      "byte_identical": true
+    },
+    {
+      "name": "xr_dijun_ofilm_s5kjn1_ultra_wide.bin",
+      "relpath": "odm/etc/camera/xr_tuning/xr_dijun_ofilm_s5kjn1_ultra_wide.bin",
+      "size_bytes": 3901020,
+      "odm_ft": 1,
+      "cam_ft": 1,
+      "odm_sha256": "8ca06d54550d37a86b8f65e2c753f85ec2bf94aac400a8aafd6571defa154d6a",
+      "cam_erofs_sha256": "8ca06d54550d37a86b8f65e2c753f85ec2bf94aac400a8aafd6571defa154d6a",
+      "byte_identical": true
+    },
+    {
+      "name": "xr_dijun_semco_imx858_tele.bin",
+      "relpath": "odm/etc/camera/xr_tuning/xr_dijun_semco_imx858_tele.bin",
+      "size_bytes": 3483695,
+      "odm_ft": 1,
+      "cam_ft": 1,
+      "odm_sha256": "04519ddd41386485628247573f3a1792c8bb50b40e3635ac3e94a04e653fcf3c",
+      "cam_erofs_sha256": "04519ddd41386485628247573f3a1792c8bb50b40e3635ac3e94a04e653fcf3c",
+      "byte_identical": true
+    },
+    {
+      "name": "xr_dijun_sunny_ov32b_front.bin",
+      "relpath": "odm/etc/camera/xr_tuning/xr_dijun_sunny_ov32b_front.bin",
+      "size_bytes": 1368614,
+      "odm_ft": 1,
+      "cam_ft": 1,
+      "odm_sha256": "c8faaa1918915cf04c5e40095a630709f91cc7214d2716940738fcf46ad98f1d",
+      "cam_erofs_sha256": "c8faaa1918915cf04c5e40095a630709f91cc7214d2716940738fcf46ad98f1d",
+      "byte_identical": true
+    }
+  ]
+}
+
+[7] SELinux 18-CIL (incl. selinux_delta_wave_c1_cam_ext_ctrl.cil) Strict NO-N & 4-Variant Gate
+--------------------------------------------------------------------------------
+[PASS] Static CIL hygiene (0 dontaudit, 0 typepermissive, 0 wildcard, 0 dac_override): selinux_delta_r8r10_camera_provider.cil
+[PASS] Static CIL hygiene (0 dontaudit, 0 typepermissive, 0 wildcard, 0 dac_override): selinux_delta_wave_c1_cam_ext_ctrl.cil
+[INFO] Aligned to b000026 17-CIL joint stack (16 repo CILs + bootanim_audio_delta = 17 deltas)
+[PASS] Strict NO-N 17-CIL Retail: base=371/27 -> pre16=371/27 -> post17=371/27 (+0/+0, headers_sha256 equal)
+[PASS] Strict NO-N 17-CIL Dev:    base=645/37 -> pre16=645/37 -> post17=645/37 (+0/+0, headers_sha256 equal)
+[PASS] 17-CIL 4-Variant Compile (R1==R2 & split==merged):
+  policy.31                   : a8301bba4d04befee9cf63656a3b2facc444ba662222ecb3f8065723240ef030 (3404954 B)
+  policy.31.nodontaudit       : afc30e4417683d522d6ec454a9fb0fb8df518015a213c121258cd5c7713e0e23 (3389432 B)
+  developer_policy            : 55c68119010f245f6fe57f9ce6c5f7376eb237f98e3c0b6cb881c86628f3bfa4 (3690003 B)
+  developer_policy.nodontaudit: 54a16b1f65e102a86bc5bea3de9d4ee9e738ee28e726875ae27730b58d7c6f2c (3674097 B)
+[PASS] AVTAB 17-CIL (policy.31): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+[PASS] AVTAB 17-CIL (policy.31.nodontaudit): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+[PASS] AVTAB 17-CIL (developer_policy): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+[PASS] AVTAB 17-CIL (developer_policy.nodontaudit): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+CAM_S1_SELINUX_17CIL_4VARIANT_GATE=PASS
+
+[8] Wave C3 Joint Regression (Camera.hap E2E 6/6 + 5-Mode Native 163/163 + ARM64 R1==R2)
+--------------------------------------------------------------------------------
+test_01_gate1_panda_version_and_negative (test_cam_hap_mod_e2e_gates.TestWaveC3CameraHapMod.test_01_gate1_panda_version_and_negative) ... ok
+test_02_gate2_ark_disasm_zero_residue_and_negative (test_cam_hap_mod_e2e_gates.TestWaveC3CameraHapMod.test_02_gate2_ark_disasm_zero_residue_and_negative) ... ok
+test_03_gate3_and_4_v32_44perms_4k_r1_eq_r2_and_tamper (test_cam_hap_mod_e2e_gates.TestWaveC3CameraHapMod.test_03_gate3_and_4_v32_44perms_4k_r1_eq_r2_and_tamper) ... ok
+test_04_restool_dump_and_install_list_integrity (test_cam_hap_mod_e2e_gates.TestWaveC3CameraHapMod.test_04_restool_dump_and_install_list_integrity) ... ok
+test_05_wave_c1_and_c2_cross_protocol_alignment (test_cam_hap_mod_e2e_gates.TestWaveC3CameraHapMod.test_05_wave_c1_and_c2_cross_protocol_alignment) ... ok
+test_06_camera_profiles_json_quad_cam_alignment (test_cam_hap_mod_e2e_gates.TestWaveC3CameraHapMod.test_06_camera_profiles_json_quad_cam_alignment) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 40.669s
+
+OK
+
+[PASS] test_cam_hap_mod_native (normal): WAVE_C3_NATIVE_TEST_SUMMARY pass=163 fail=0 fd_delta=0
+[PASS] test_cam_hap_mod_native (asan_ubsan_lsan): WAVE_C3_NATIVE_TEST_SUMMARY pass=163 fail=0 fd_delta=0
+[PASS] test_cam_hap_mod_native (tsan): WAVE_C3_NATIVE_TEST_SUMMARY pass=163 fail=0 fd_delta=0
+[PASS] test_cam_hap_mod_native (clang_fortify3): WAVE_C3_NATIVE_TEST_SUMMARY pass=163 fail=0 fd_delta=0
+[PASS] test_cam_hap_mod_native (gcc_fortify3): WAVE_C3_NATIVE_TEST_SUMMARY pass=163 fail=0 fd_delta=0
+[PASS] OHOS ARM64 libdijun_cam_ext_napi.so R1==R2 sha256=6ab11a9e24172bcd... size=30512 BTI=1 PAC=1 PAC_PLT=0 autia1716=0 miss_sdk=0 miss_donor=0
+WAVE_C3_NATIVE_3MODE_AND_ARM64_GATE=PASS
+
+[9] Wave C2 Joint Regression (VPU Encoder/SpatialDap 243/243 + OMX IPC 42/42 + Caps Honesty 26/26 x 3-Mode)
+--------------------------------------------------------------------------------
+[PASS] test_cam_wave_c2_vpu_enc_spatial_dap (normal): SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=243 fail=0 fd_delta=0
+[PASS] test_cam_wave_c2_omx_ipc_e2e (normal): SUMMARY_WAVE_C2_OMX_IPC_E2E pass=42 fail=0
+[PASS] test_r4p10_s2_codec_caps_honesty (normal): SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+[PASS] test_cam_wave_c2_vpu_enc_spatial_dap (asan_ubsan_lsan): SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=243 fail=0 fd_delta=0
+[PASS] test_cam_wave_c2_omx_ipc_e2e (asan_ubsan_lsan): SUMMARY_WAVE_C2_OMX_IPC_E2E pass=42 fail=0
+[PASS] test_r4p10_s2_codec_caps_honesty (asan_ubsan_lsan): SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+[PASS] test_cam_wave_c2_vpu_enc_spatial_dap (tsan): SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=243 fail=0 fd_delta=0
+[PASS] test_cam_wave_c2_omx_ipc_e2e (tsan): SUMMARY_WAVE_C2_OMX_IPC_E2E pass=42 fail=0
+[PASS] test_r4p10_s2_codec_caps_honesty (tsan): SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+WAVE_C2_JOINT_3MODE=PASS
+
+[10] Repository Anti-Drift Gate (research/ledger/run_anti_drift_gate.py)
+--------------------------------------------------------------------------------
+[ANTI_DRIFT_GATE_PASS] rc=0
+  drift_check: rc=0 status=PASS violations=0 warnings=5 errors=0
+  render_and_validate: rc=0 [CHECK_OK] schema=dijun-issue-ledger/v1 active_build=b000044 issues=79 (OPEN=13, LIVE_REPRODUCED=23, ROOT_CAUSED=10, PACKED=23, LIVE_ACCEPTED=9, REVOKED=1)
+[CHECK_RENDERED_OK] ISSUES-SUMMARY.md matches deterministic render
+  [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): src/xiaomi-dijun-bsp: doc_sha=0c95d79f -> real_head=e3a28535 (ahead 25)
+  [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): src/omnisu: doc_sha=147ded3f -> real_head=e83b75f (ahead 2)
+  [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): src/xiaomi-xring-o1-kernel-modules: doc_sha=76ffc015 -> real_head=1cc83ef (ahead 7)
+  [WARN] BKY_LOCK_STATE_MISMATCH (bky-w20n/.agents/ROADMAP.md): SESSION-REGISTRY lock state is 'BUSY' while ROADMAP states 'IDLE'
+  [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): paeonia-store: doc_sha=fe8696ba -> real_head=6450834 (ahead 11)

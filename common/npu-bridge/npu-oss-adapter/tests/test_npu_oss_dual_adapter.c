@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #include "dijun_npu_dual_server.h"
 #include "dijun_npu_oss_backend.h"
+#include "dijun_npu_ocm.h"
+#include "dijun_vdsp_pil.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1087,6 +1089,40 @@ static void test_wire_server_and_ondemand_adopt(void)
         close(out_fd);
     }
 
+    /* Test OP_GET_STATS (64B legacy wire compat) and OP_GET_DUAL_EXT_STATS (216B ext) - P1-5 */
+    {
+        struct dijun_npu_dual_wire_hdr h, rh;
+        struct dijun_npu_dual_stats lst;
+        struct dijun_npu_dual_ext_stats ext;
+        uint16_t nf = 0u;
+        CHECK(sizeof(struct dijun_npu_dual_stats) == 64u);
+        CHECK(sizeof(struct dijun_npu_dual_ext_stats) == 216u);
+
+        memset(&h, 0, sizeof(h));
+        h.magic = DIJUN_NPU_DUAL_PROTO_MAGIC;
+        h.version = DIJUN_NPU_DUAL_PROTO_VER_V2;
+        h.subsys = DIJUN_NPU_DUAL_SUBSYS_NPU;
+        h.msg_type = DIJUN_NPU_DUAL_MSG_REQ;
+        h.opcode = DIJUN_NPU_DUAL_OP_GET_STATS;
+        h.req_id = 6u;
+        CHECK(dijun_npu_dual_wire_send(cfd, &h, NULL, NULL, 0u) == 0);
+        CHECK(dijun_npu_dual_wire_recv(cfd, &rh, &lst, sizeof(lst), NULL, &nf) == 0);
+        CHECK(rh.status == 0 && rh.payload_len == 64u && lst.oss_calls == 1u);
+
+        memset(&h, 0, sizeof(h));
+        h.magic = DIJUN_NPU_DUAL_PROTO_MAGIC;
+        h.version = DIJUN_NPU_DUAL_PROTO_VER_V2;
+        h.subsys = DIJUN_NPU_DUAL_SUBSYS_NPU;
+        h.msg_type = DIJUN_NPU_DUAL_MSG_REQ;
+        h.opcode = DIJUN_NPU_DUAL_OP_GET_DUAL_EXT_STATS;
+        h.req_id = 7u;
+        CHECK(dijun_npu_dual_wire_send(cfd, &h, NULL, NULL, 0u) == 0);
+        CHECK(dijun_npu_dual_wire_recv(cfd, &rh, &ext, sizeof(ext), NULL, &nf) == 0);
+        CHECK(rh.status == 0 && rh.payload_len == 216u &&
+              ext.struct_version == DIJUN_NPU_DUAL_EXT_STATS_VERSION &&
+              ext.struct_size == 216u);
+    }
+
     close(cfd);
     dijun_npu_dual_server_request_stop(srv);
     CHECK(pthread_join(sth, NULL) == 0);
@@ -1472,6 +1508,8 @@ static void test_r2_adversarial_security_proxy_and_idle_grace(void)
 #endif
 }
 
+static void test_p2_2_three_state_ocm_and_vdsp_pil(void);
+
 int main(void)
 {
     /* Warm up TSan lazy internal FD allocation before measuring fd_delta == 0. */
@@ -1492,6 +1530,7 @@ int main(void)
     test_multithreaded_concurrency();
     test_wire_server_and_ondemand_adopt();
     test_r2_adversarial_security_proxy_and_idle_grace();
+    test_p2_2_three_state_ocm_and_vdsp_pil();
 
     int fds_after = count_open_fds();
     int fd_delta = (fds_before >= 0 && fds_after >= 0) ? (fds_after - fds_before) : -1;
@@ -1502,4 +1541,1292 @@ int main(void)
     printf("NPU_OSS_DUAL_TEST_RESULT=%s checks=%d fails=%d fd_delta=%d\n",
            fails == 0 ? "PASS" : "FAIL", checks, fails, fd_delta);
     return (fails == 0) ? 0 : 1;
+}
+
+/* ---------------- P2-2: 3-state routing, OCM P1-1, VDSP F-2 PIL ---------------- */
+
+/* Real xring_ocm.c-faithful mock: NO OCM_FREE ioctl; attr_clr NEVER frees IDR/pages.
+ * Unclaimed (!ever_mapped) allocations are reclaimed ONLY when their owning ocm_fd closes.
+ * Mapped (ever_mapped) allocations are reclaimed ONLY on final HDEV_DMA_BUFF_UNMAP(type=1). */
+struct p22_ocm_file_obj {
+    bool     open;
+    uint32_t owned_idr_mask;
+};
+
+struct p22_ocm_mock {
+    pthread_mutex_t       lock;
+    int                   next_idr;
+    uint32_t              used_idrs;
+    uint32_t              pool_used_bytes;
+    uint32_t              idr_size[16];
+    bool                  idr_ever_mapped[16];
+    bool                  idr_mapped[16];
+    struct p22_ocm_file_obj files[64];
+    bool                  inject_zero_fd;
+    bool                  inject_unmap_fail;
+    int                   inject_alloc_err;
+    int                   inject_map_err;
+    uint32_t              attr_set_cnt;
+    uint32_t              attr_clr_cnt;
+    uint32_t              map_cnt;
+    uint32_t              unmap_cnt;
+    uint32_t              last_unmap_type;
+    int32_t               last_unmap_fd;
+    uint32_t              last_unmap_size;
+    int                   open_fds;
+    int                   last_open_flags;
+    uint32_t              next_iova;
+};
+
+static int p22_ocm_live_idrs_locked(const struct p22_ocm_mock *m)
+{
+    int cnt = 0;
+    for (int i = 1; i < 16; i++) {
+        if ((m->used_idrs & (1u << i)) != 0u) cnt++;
+    }
+    return cnt;
+}
+
+static int p22_ocm_open(void *raw, const char *path, int flags)
+{
+    struct p22_ocm_mock *m = (struct p22_ocm_mock *)raw;
+    (void)path;
+    pthread_mutex_lock(&m->lock);
+    m->last_open_flags = flags;
+    /* Mirror OS4 ueventd 0444 /dev/ocm-buf DAC: reject O_RDWR/O_WRONLY. */
+    if ((flags & O_ACCMODE) != O_RDONLY) {
+        pthread_mutex_unlock(&m->lock);
+        return -EACCES;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (!m->files[i].open) {
+            m->files[i].open = true;
+            m->files[i].owned_idr_mask = 0u;
+            m->open_fds++;
+            pthread_mutex_unlock(&m->lock);
+            return 500 + i;
+        }
+    }
+    pthread_mutex_unlock(&m->lock);
+    return -EMFILE;
+}
+
+static int p22_ocm_close(void *raw, int fd)
+{
+    struct p22_ocm_mock *m = (struct p22_ocm_mock *)raw;
+    pthread_mutex_lock(&m->lock);
+    if (fd >= 500 && fd < 564 && m->files[fd - 500].open) {
+        struct p22_ocm_file_obj *fo = &m->files[fd - 500];
+        /* Mirror xring_ocm.c ocm_release(): reclaim ONLY !ever_mapped IDRs. */
+        for (int idr = 1; idr < 16; idr++) {
+            if ((fo->owned_idr_mask & (1u << idr)) != 0u && !m->idr_ever_mapped[idr]) {
+                if ((m->used_idrs & (1u << idr)) != 0u) {
+                    m->used_idrs &= ~(1u << idr);
+                    if (m->pool_used_bytes >= m->idr_size[idr]) {
+                        m->pool_used_bytes -= m->idr_size[idr];
+                    } else {
+                        m->pool_used_bytes = 0u;
+                    }
+                    m->idr_size[idr] = 0u;
+                }
+            }
+        }
+        fo->owned_idr_mask = 0u;
+        fo->open = false;
+        if (m->open_fds > 0) m->open_fds--;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int p22_ocm_ioctl(void *raw, int fd, uint32_t req, void *arg)
+{
+    struct p22_ocm_mock *m = (struct p22_ocm_mock *)raw;
+    pthread_mutex_lock(&m->lock);
+    if (req == DIJUN_OCM_IOCTL_ALLOC) {
+        struct dijun_ocm_uapi_buf_info *oi = (struct dijun_ocm_uapi_buf_info *)arg;
+        if (fd < 500 || fd >= 564 || !m->files[fd - 500].open) {
+            pthread_mutex_unlock(&m->lock);
+            return -EBADF;
+        }
+        if (m->inject_alloc_err != 0) {
+            int e = m->inject_alloc_err;
+            pthread_mutex_unlock(&m->lock);
+            return e;
+        }
+        if (m->inject_zero_fd) {
+            oi->fd = 0;
+            pthread_mutex_unlock(&m->lock);
+            return 0;
+        }
+        if (m->pool_used_bytes + oi->size > DIJUN_OCM_USABLE_PAGE_BYTES) {
+            pthread_mutex_unlock(&m->lock);
+            return -ENOMEM;
+        }
+        for (int k = 1; k < 16; k++) {
+            int cand = ((m->next_idr - 1 + k - 1) % 15) + 1;
+            if ((m->used_idrs & (1u << cand)) == 0u) {
+                m->used_idrs |= (1u << cand);
+                m->idr_size[cand] = oi->size;
+                m->idr_ever_mapped[cand] = false;
+                m->idr_mapped[cand] = false;
+                m->pool_used_bytes += oi->size;
+                m->files[fd - 500].owned_idr_mask |= (1u << cand);
+                m->next_idr = (cand % 15) + 1;
+                oi->fd = cand;
+                pthread_mutex_unlock(&m->lock);
+                return 0;
+            }
+        }
+        pthread_mutex_unlock(&m->lock);
+        return -ENOSPC;
+    }
+    if (req == DIJUN_OCM_HPC_IOCTL_BUFF_MAP) {
+        struct dijun_ocm_uapi_mem_info *mi = (struct dijun_ocm_uapi_mem_info *)arg;
+        if (mi->type != DIJUN_OCM_BUF_TYPE_OCM || mi->fd < 1 || mi->fd >= 16 ||
+            (m->used_idrs & (1u << mi->fd)) == 0u) {
+            pthread_mutex_unlock(&m->lock);
+            return -EINVAL;
+        }
+        if (m->inject_map_err != 0) {
+            int e = m->inject_map_err;
+            pthread_mutex_unlock(&m->lock);
+            return e;
+        }
+        m->idr_ever_mapped[mi->fd] = true;
+        m->idr_mapped[mi->fd] = true;
+        m->map_cnt++;
+        mi->vip.da = m->next_iova;
+        m->next_iova += 0x10000u;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    if (req == DIJUN_OCM_HPC_IOCTL_BUFF_UNMAP) {
+        struct dijun_ocm_uapi_mem_info *mi = (struct dijun_ocm_uapi_mem_info *)arg;
+        m->unmap_cnt++;
+        m->last_unmap_type = mi->type;
+        m->last_unmap_fd = mi->fd;
+        m->last_unmap_size = mi->size;
+        if (m->inject_unmap_fail) {
+            pthread_mutex_unlock(&m->lock);
+            return -EIO;
+        }
+        if (mi->type == DIJUN_OCM_BUF_TYPE_OCM && mi->fd >= 1 && mi->fd < 16 &&
+            (m->used_idrs & (1u << mi->fd)) != 0u) {
+            m->idr_mapped[mi->fd] = false;
+            m->idr_ever_mapped[mi->fd] = false;
+            m->used_idrs &= ~(1u << mi->fd);
+            if (m->pool_used_bytes >= m->idr_size[mi->fd]) {
+                m->pool_used_bytes -= m->idr_size[mi->fd];
+            } else {
+                m->pool_used_bytes = 0u;
+            }
+            m->idr_size[mi->fd] = 0u;
+        }
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return -ENOTTY;
+}
+
+static int p22_ocm_attr_set(void *raw, int32_t idr, uint32_t size)
+{
+    struct p22_ocm_mock *m = (struct p22_ocm_mock *)raw;
+    (void)idr; (void)size;
+    pthread_mutex_lock(&m->lock);
+    m->attr_set_cnt++;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+/* P0-5: attr_clr NEVER frees kernel IDR/gen_pool (mirrors real hardware)! */
+static int p22_ocm_attr_clr(void *raw, int32_t idr, uint32_t size)
+{
+    struct p22_ocm_mock *m = (struct p22_ocm_mock *)raw;
+    (void)idr; (void)size;
+    pthread_mutex_lock(&m->lock);
+    m->attr_clr_cnt++;
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+struct p22_ocm_mt_arg {
+    struct dijun_npu_ocm_pool *pool;
+    int                        tid;
+};
+
+static void *p22_ocm_mt_worker(void *raw)
+{
+    struct p22_ocm_mt_arg *a = (struct p22_ocm_mt_arg *)raw;
+    uint64_t owner = (uint64_t)(a->tid + 1) * 100u;
+    for (int i = 0; i < 40; i++) {
+        struct dijun_npu_ocm_lease ls;
+        int rc = dijun_npu_ocm_alloc(a->pool, 4096u, owner, -1, 0, 0, &ls);
+        if (rc == 0) {
+            /* P1-1: forged caller_id MUST fail with -EPERM under contention too. */
+            if ((i % 8) == 0) {
+                CHECK(dijun_npu_ocm_borrow(a->pool, &ls, owner + 1u) == -EPERM);
+                CHECK(dijun_npu_ocm_return(a->pool, &ls, owner + 1u, -1) == -EPERM);
+            }
+            CHECK(dijun_npu_ocm_borrow(a->pool, &ls, owner) == 0);
+            CHECK(dijun_npu_ocm_borrow(a->pool, &ls, owner) == 0);
+            CHECK(dijun_npu_ocm_return(a->pool, &ls, owner, -1) == 0);
+            CHECK(dijun_npu_ocm_return(a->pool, &ls, owner, -1) == 0);
+            CHECK(dijun_npu_ocm_return(a->pool, &ls, owner, -1) == 0);
+        }
+    }
+    return NULL;
+}
+
+struct p22_oss_ocm_ctx {
+    struct fake_oss_ctx base;
+    int32_t             rpmsg_fd;
+    int32_t             heap_idr;
+    int32_t             iommu_prot;
+    uint32_t            ocm_exec_cnt;
+    uint32_t            last_vip_da;
+};
+
+static int fake_oss_get_ocm_ctx(void *raw, int32_t *out_rfd, int32_t *out_hidr, int32_t *out_prot)
+{
+    struct p22_oss_ocm_ctx *c = (struct p22_oss_ocm_ctx *)raw;
+    *out_rfd = c->rpmsg_fd;
+    *out_hidr = c->heap_idr;
+    *out_prot = c->iommu_prot;
+    return 0;
+}
+
+static int fake_oss_exec_ocm(void *raw, const uint8_t *nbg, size_t len,
+                             enum dijun_npu_oss_perf_level perf, uint32_t prio, uint32_t ddr_mhz,
+                             uint32_t num_in, const struct dijun_npu_oss_io_slice *in,
+                             uint32_t num_out, const struct dijun_npu_oss_out_slice *out,
+                             int32_t rpmsg_fd, const struct dijun_npu_ocm_lease *ocm_lease,
+                             struct dijun_npu_oss_exec_res *res)
+{
+    struct p22_oss_ocm_ctx *c = (struct p22_oss_ocm_ctx *)raw;
+    if (rpmsg_fd < 0 || !ocm_lease || ocm_lease->vip_da < 0x20000000u) return -EINVAL;
+    pthread_mutex_lock(&c->base.lock);
+    c->ocm_exec_cnt++;
+    c->last_vip_da = ocm_lease->vip_da;
+    pthread_mutex_unlock(&c->base.lock);
+    return fake_oss_exec(&c->base, nbg, len, perf, prio, ddr_mhz, num_in, in, num_out, out, res);
+}
+
+static int fake_oss_check_enodev(void *raw, const uint8_t *nbg, size_t len,
+                                 struct dijun_npu_oss_model_meta *meta)
+{
+    (void)raw; (void)nbg; (void)len; (void)meta;
+    return -ENODEV;
+}
+
+struct p22_vdsp_mock {
+    pthread_mutex_t lock;
+    int             open_xvp;
+    int             open_heap;
+    int             open_dmabufs;
+    int             active_maps;
+    int             loaded_pils;
+    uint32_t        next_iova;
+    uint32_t        next_func_id;
+    uint32_t        last_msg_id;
+    uint32_t        last_cmd_type;
+    uint32_t        handshake_cnt;
+    uint32_t        reg_cnt;
+    uint32_t        exec_cnt;
+    uint32_t        unload_cnt;
+    uint32_t        cancel_cnt;
+    uint32_t        last_0x31_buf0_sz;
+    uint32_t        last_0x31_in_sz;
+    uint32_t        last_0x31_out_sz;
+    uint32_t        last_0x41_out_sz;
+    uint32_t        last_0x51_bufnum;
+    bool            sync_start_before_write;
+    bool            sync_end_after_write;
+    bool            sync_order_err;
+    bool            buf_sync_started[64];
+    bool            buf_dirty_at_sync_start[64];
+    int             inject_sync_err;
+    int             inject_hs_err;
+    uint32_t        inject_func_id_override;
+    bool            inject_reg_timeout;
+    bool            inject_cancel_enoent;
+    uint32_t        inject_unload_fw_status;
+    bool            inject_exec_timeout;
+    bool            inject_cancel_busy;
+    bool            inject_bad_iova;
+    bool            tail_nonzero_seen;
+    bool            unmap_while_pil_seen;
+    bool            xvp_closed_before_unmap;
+    uint32_t        pil_iova_active[8];
+    int32_t         pil_fd_active[8];
+    uint32_t        buf_iova[64];
+    uint8_t        *bufs[64];
+    size_t          buf_sz[64];
+};
+
+static int p22_vdsp_open(void *raw, const char *path, int flags)
+{
+    struct p22_vdsp_mock *m = (struct p22_vdsp_mock *)raw;
+    (void)flags;
+    pthread_mutex_lock(&m->lock);
+    if (strstr(path, "dma_heap") != NULL) {
+        m->open_heap++;
+        pthread_mutex_unlock(&m->lock);
+        return 301;
+    }
+    m->open_xvp++;
+    pthread_mutex_unlock(&m->lock);
+    return 300;
+}
+
+static int p22_vdsp_close(void *raw, int fd)
+{
+    struct p22_vdsp_mock *m = (struct p22_vdsp_mock *)raw;
+    pthread_mutex_lock(&m->lock);
+    if (fd == 300) {
+        if (m->open_xvp > 0) m->open_xvp--;
+        if (m->active_maps > 0) {
+            m->xvp_closed_before_unmap = true;
+            m->active_maps = 0;
+        }
+        m->loaded_pils = 0;
+        for (int k = 0; k < 8; k++) {
+            m->pil_fd_active[k] = -1;
+            m->pil_iova_active[k] = 0u;
+        }
+    } else if (fd == 301) {
+        if (m->open_heap > 0) m->open_heap--;
+    } else if (fd >= 400 && fd < 464) {
+        int idx = fd - 400;
+        free(m->bufs[idx]);
+        m->bufs[idx] = NULL;
+        m->buf_sz[idx] = 0u;
+        m->buf_iova[idx] = 0u;
+        m->buf_sync_started[idx] = false;
+        m->buf_dirty_at_sync_start[idx] = false;
+        if (m->open_dmabufs > 0) m->open_dmabufs--;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return 0;
+}
+
+static int p22_vdsp_mmap(void *raw, int fd, size_t len, void **out_addr)
+{
+    struct p22_vdsp_mock *m = (struct p22_vdsp_mock *)raw;
+    pthread_mutex_lock(&m->lock);
+    if (fd >= 400 && fd < 464 && m->bufs[fd - 400] && m->buf_sz[fd - 400] == len) {
+        *out_addr = m->bufs[fd - 400];
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return -EINVAL;
+}
+
+static int p22_vdsp_munmap(void *raw, void *addr, size_t len)
+{
+    (void)raw; (void)addr; (void)len;
+    return 0;
+}
+
+static int p22_vdsp_ioctl(void *raw, int fd, uint32_t req, void *arg)
+{
+    struct p22_vdsp_mock *m = (struct p22_vdsp_mock *)raw;
+    pthread_mutex_lock(&m->lock);
+    if (req == DIJUN_VDSP_DMA_HEAP_IOC_ALLOC) {
+        struct dijun_vdsp_dma_heap_alloc *ha = (struct dijun_vdsp_dma_heap_alloc *)arg;
+        for (int i = 0; i < 64; i++) {
+            if (!m->bufs[i]) {
+                m->bufs[i] = (uint8_t *)malloc((size_t)ha->len);
+                if (!m->bufs[i]) { pthread_mutex_unlock(&m->lock); return -ENOMEM; }
+                memset(m->bufs[i], 0xCC, (size_t)ha->len);
+                m->buf_sz[i] = (size_t)ha->len;
+                m->buf_sync_started[i] = false;
+                m->buf_dirty_at_sync_start[i] = false;
+                ha->fd = (uint32_t)(400 + i);
+                m->open_dmabufs++;
+                pthread_mutex_unlock(&m->lock);
+                return 0;
+            }
+        }
+        pthread_mutex_unlock(&m->lock);
+        return -ENOMEM;
+    }
+    if (req == DIJUN_VDSP_DMA_BUF_IOC_SYNC) {
+        uint64_t flags = *(uint64_t *)arg;
+        if (m->inject_sync_err != 0) {
+            int e = m->inject_sync_err;
+            pthread_mutex_unlock(&m->lock);
+            return e;
+        }
+        if (fd >= 400 && fd < 464 && m->bufs[fd - 400]) {
+            int idx = fd - 400;
+            bool is_write = ((flags & DIJUN_VDSP_DMA_BUF_SYNC_WRITE) != 0u);
+            bool is_end = ((flags & DIJUN_VDSP_DMA_BUF_SYNC_END) != 0u);
+            if (is_write && !is_end) {
+                m->buf_sync_started[idx] = true;
+                m->buf_dirty_at_sync_start[idx] = (m->bufs[idx][0] == 0xCCu);
+                if (m->buf_dirty_at_sync_start[idx]) {
+                    m->sync_start_before_write = true;
+                } else {
+                    m->sync_order_err = true;
+                }
+            } else if (is_write && is_end) {
+                if (m->buf_sync_started[idx] && m->bufs[idx][0] != 0xCCu) {
+                    m->sync_end_after_write = true;
+                } else {
+                    m->sync_order_err = true;
+                }
+                m->buf_sync_started[idx] = false;
+            }
+        }
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    if (req == DIJUN_VDSP_IOC_MAP) {
+        struct dijun_vdsp_memmap_info *mi = (struct dijun_vdsp_memmap_info *)arg;
+        if (mi->type != DIJUN_VDSP_MEM_TYPE_GENERIC) {
+            pthread_mutex_unlock(&m->lock);
+            return -EINVAL;
+        }
+        if (m->inject_bad_iova) {
+            mi->da = 0x10000000u;
+        } else {
+            mi->da = m->next_iova;
+            m->next_iova += 0x00100000u;
+        }
+        if (mi->fd >= 400 && mi->fd < 464) {
+            m->buf_iova[mi->fd - 400] = mi->da;
+        }
+        m->active_maps++;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    if (req == DIJUN_VDSP_IOC_UNMAP) {
+        struct dijun_vdsp_memmap_info *mi = (struct dijun_vdsp_memmap_info *)arg;
+        for (int k = 0; k < 8; k++) {
+            if (m->pil_fd_active[k] >= 0 && mi->fd == m->pil_fd_active[k]) {
+                m->unmap_while_pil_seen = true;
+            }
+        }
+        if (m->active_maps > 0) m->active_maps--;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    if (req == DIJUN_VDSP_IOC_ENQUEUE) {
+        struct dijun_vdsp_task_info *t = (struct dijun_vdsp_task_info *)arg;
+        m->last_msg_id = t->msg_id;
+        m->last_cmd_type = t->cmds.cmd_type;
+        if (t->cmds.cmd_type == DIJUN_VDSP_CMD_PIL_REGISTER) {
+            m->last_0x31_buf0_sz = t->cmds.dsp_cmds[0].buffer[0].size;
+            m->last_0x31_in_sz = t->cmds.dsp_cmds[0].in_data_size;
+            m->last_0x31_out_sz = t->cmds.dsp_cmds[0].out_data_size;
+            /* Record active PIL fd right at ENQUEUE so 0x31 timeout unmap is caught too. */
+            for (int k = 0; k < 64; k++) {
+                if (m->bufs[k] && m->buf_iova[k] == t->cmds.dsp_cmds[0].buffer[0].addr) {
+                    for (int s = 0; s < 8; s++) {
+                        if (m->pil_fd_active[s] < 0) {
+                            m->pil_fd_active[s] = 400 + k;
+                            m->pil_iova_active[s] = m->buf_iova[k];
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if (t->cmds.cmd_type == DIJUN_VDSP_CMD_RUN_OPS) {
+            m->last_0x41_out_sz = t->cmds.dsp_cmds[0].out_data_size;
+        } else if (t->cmds.cmd_type == DIJUN_VDSP_CMD_PIL_UNLOAD) {
+            m->last_0x51_bufnum = t->cmds.dsp_cmds[0].buffer_num;
+        }
+        /* Verify 256B tail prefetch guard zeroing on 0x31/0x41 buffers by exact IOVA lookup. */
+        if (t->cmds.cmd_type == DIJUN_VDSP_CMD_PIL_REGISTER ||
+            t->cmds.cmd_type == DIJUN_VDSP_CMD_RUN_OPS) {
+            for (uint32_t b = 0u; b < t->cmds.dsp_cmds[0].buffer_num; b++) {
+                uint32_t sz = t->cmds.dsp_cmds[0].buffer[b].size;
+                uint32_t addr = t->cmds.dsp_cmds[0].buffer[b].addr;
+                for (int k = 0; k < 64; k++) {
+                    if (m->bufs[k] && m->buf_iova[k] == addr &&
+                        m->buf_sz[k] >= (size_t)sz + 256u) {
+                        for (size_t z = sz; z < (size_t)sz + 256u; z++) {
+                            if (m->bufs[k][z] != 0u) {
+                                m->tail_nonzero_seen = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        (void)fd;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    if (req == DIJUN_VDSP_IOC_WAIT) {
+        struct dijun_vdsp_task_info *t = (struct dijun_vdsp_task_info *)arg;
+        if (t->cmds.cmd_type == DIJUN_VDSP_CMD_HANDSHAKE_REQ) {
+            if (m->inject_hs_err != 0) {
+                int e = m->inject_hs_err;
+                pthread_mutex_unlock(&m->lock);
+                return e;
+            }
+            t->cmds.cmd_type = DIJUN_VDSP_CMD_HANDSHAKE_RESP;
+            m->handshake_cnt++;
+            pthread_mutex_unlock(&m->lock);
+            return 0;
+        }
+        if (t->cmds.cmd_type == DIJUN_VDSP_CMD_PIL_REGISTER) {
+            if (m->inject_reg_timeout) {
+                pthread_mutex_unlock(&m->lock);
+                return -ETIMEDOUT;
+            }
+            uint32_t fid = m->inject_func_id_override ? m->inject_func_id_override : m->next_func_id++;
+            m->loaded_pils++;
+            m->reg_cnt++;
+            t->cmds.dsp_cmds[0].status = 0u;
+            write_le32(t->cmds.dsp_cmds[0].out_data, fid);
+            t->cmds.dsp_cmds[0].out_data_size = 4u;
+            pthread_mutex_unlock(&m->lock);
+            return 0;
+        }
+        if (t->cmds.cmd_type == DIJUN_VDSP_CMD_RUN_OPS) {
+            if (m->inject_exec_timeout) {
+                pthread_mutex_unlock(&m->lock);
+                return -ETIMEDOUT;
+            }
+            m->exec_cnt++;
+            t->cmds.dsp_cmds[0].status = 0u;
+            t->total_cycle = 12345u;
+            write_le32(t->cmds.dsp_cmds[0].out_data, 0x58565053u);
+            t->cmds.dsp_cmds[0].out_data_size = 4u;
+            if (t->cmds.dsp_cmds[0].buffer_num >= 2u) {
+                uint32_t oaddr = t->cmds.dsp_cmds[0].buffer[1].addr;
+                uint32_t osz = t->cmds.dsp_cmds[0].buffer[1].size;
+                for (int k = 0; k < 64; k++) {
+                    if (m->bufs[k] && m->buf_iova[k] == oaddr && osz <= m->buf_sz[k]) {
+                        memset(m->bufs[k], 0x7Au, osz);
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&m->lock);
+            return 0;
+        }
+        if (t->cmds.cmd_type == DIJUN_VDSP_CMD_PIL_UNLOAD) {
+            m->unload_cnt++;
+            if (m->inject_unload_fw_status != 0u) {
+                t->cmds.dsp_cmds[0].status = m->inject_unload_fw_status;
+                pthread_mutex_unlock(&m->lock);
+                return 0;
+            }
+            if (m->loaded_pils > 0) m->loaded_pils--;
+            if (m->loaded_pils == 0) {
+                for (int k = 0; k < 8; k++) {
+                    m->pil_fd_active[k] = -1;
+                    m->pil_iova_active[k] = 0u;
+                }
+            }
+            t->cmds.dsp_cmds[0].status = 0u;
+            pthread_mutex_unlock(&m->lock);
+            return 0;
+        }
+        pthread_mutex_unlock(&m->lock);
+        return -EINVAL;
+    }
+    if (req == DIJUN_VDSP_IOC_CANCEL) {
+        struct dijun_vdsp_task_cancel *c = (struct dijun_vdsp_task_cancel *)arg;
+        m->cancel_cnt++;
+        if (m->inject_cancel_busy) {
+            c->status = 1u;
+            pthread_mutex_unlock(&m->lock);
+            return -EBUSY;
+        }
+        if (m->inject_cancel_enoent) {
+            c->status = 2u;
+            pthread_mutex_unlock(&m->lock);
+            return -ENOENT;
+        }
+        c->status = 0u;
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&m->lock);
+    return -ENOTTY;
+}
+
+/* Legacy 1-PHDR ET_DYN ELF (MUST be rejected by sram.bin 4-PHDR check). */
+static void make_synth_legacy_etdyn_elf32(uint8_t *buf, size_t len, uint16_t machine, uint32_t vaddr)
+{
+    memset(buf, 0, len);
+    buf[0] = 0x7fu; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+    buf[4] = 1u; buf[5] = 1u; buf[6] = 1u;
+    buf[16] = 3u; buf[17] = 0u; /* ET_DYN */
+    buf[18] = (uint8_t)(machine & 0xffu); buf[19] = (uint8_t)(machine >> 8);
+    write_le32(buf + 20u, 1u);
+    write_le32(buf + 28u, 52u);
+    buf[40] = 52u;
+    buf[42] = 32u;
+    buf[44] = 1u;
+    write_le32(buf + 52u, 1u);
+    write_le32(buf + 56u, 128u);
+    write_le32(buf + 60u, vaddr);
+    write_le32(buf + 64u, vaddr);
+    write_le32(buf + 68u, 64u);
+    write_le32(buf + 72u, 64u);
+    write_le32(buf + 76u, 5u);
+}
+
+/* Compliant 4-PHDR ET_EXEC EM_XTENSA splitload ELF (min length 512 B). */
+static void make_synth_xtensa_splitload_elf32(uint8_t *buf, size_t len,
+                                              uint16_t machine,
+                                              uint32_t ph1_vaddr,
+                                              uint32_t ph1_memsz)
+{
+    memset(buf, 0, len);
+    buf[0] = 0x7fu; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+    buf[4] = 1u; buf[5] = 1u; buf[6] = 1u; /* ELFCLASS32, LE, EV_CURRENT */
+    buf[16] = 2u; buf[17] = 0u; /* ET_EXEC */
+    buf[18] = (uint8_t)(machine & 0xffu); buf[19] = (uint8_t)(machine >> 8);
+    write_le32(buf + 20u, 1u);          /* e_version */
+    write_le32(buf + 24u, 0x01000000u); /* e_entry */
+    write_le32(buf + 28u, 52u);         /* e_phoff */
+    write_le32(buf + 32u, 0u);          /* e_shoff */
+    buf[40] = 52u;                      /* e_ehsize */
+    buf[42] = 32u;                      /* e_phentsize */
+    buf[44] = 4u;                       /* e_phnum */
+
+    /* PH[0]: PT_LOAD RX code at 0x01000000, off=256, sz=64 */
+    write_le32(buf + 52u + 0u,  1u);
+    write_le32(buf + 52u + 4u,  256u);
+    write_le32(buf + 52u + 8u,  0x01000000u);
+    write_le32(buf + 52u + 12u, 0x01000000u);
+    write_le32(buf + 52u + 16u, 64u);
+    write_le32(buf + 52u + 20u, 64u);
+    write_le32(buf + 52u + 24u, 5u); /* PF_R | PF_X */
+    write_le32(buf + 52u + 28u, 16u);
+
+    /* PH[1]: PT_LOAD RWX data at ph1_vaddr, off=320, filesz=64, memsz=ph1_memsz */
+    write_le32(buf + 84u + 0u,  1u);
+    write_le32(buf + 84u + 4u,  320u);
+    write_le32(buf + 84u + 8u,  ph1_vaddr);
+    write_le32(buf + 84u + 12u, ph1_vaddr);
+    write_le32(buf + 84u + 16u, 64u);
+    write_le32(buf + 84u + 20u, ph1_memsz);
+    write_le32(buf + 84u + 24u, 7u); /* PF_R | PF_W | PF_X */
+    write_le32(buf + 84u + 28u, 16u);
+
+    /* PH[2]: PT_LOAD WX dynamic container at 0x03000000, off=384, sz=128 */
+    write_le32(buf + 116u + 0u,  1u);
+    write_le32(buf + 116u + 4u,  384u);
+    write_le32(buf + 116u + 8u,  0x03000000u);
+    write_le32(buf + 116u + 12u, 0x03000000u);
+    write_le32(buf + 116u + 16u, 128u);
+    write_le32(buf + 116u + 20u, 128u);
+    write_le32(buf + 116u + 24u, 3u); /* PF_W | PF_X */
+    write_le32(buf + 116u + 28u, 16u);
+
+    /* PH[3]: PT_DYNAMIC RW inside PH[2], off=384, sz=64 */
+    write_le32(buf + 148u + 0u,  2u);
+    write_le32(buf + 148u + 4u,  384u);
+    write_le32(buf + 148u + 8u,  0x03000000u);
+    write_le32(buf + 148u + 12u, 0x03000000u);
+    write_le32(buf + 148u + 16u, 64u);
+    write_le32(buf + 148u + 20u, 64u);
+    write_le32(buf + 148u + 24u, 6u); /* PF_R | PF_W */
+    write_le32(buf + 148u + 28u, 4u);
+
+    /* Xtensa entry opcode 0x36 at e_entry, DT_INIT, DT_FINI */
+    buf[256u + 0u] = 0x36u;
+    buf[256u + 16u] = 0x36u;
+    buf[256u + 32u] = 0x36u;
+
+    /* Dynamic entries (8 * 8B = 64B) at offset 384 */
+    write_le32(buf + 384u + 0u,  12u);         write_le32(buf + 384u + 4u,  0x01000010u); /* DT_INIT */
+    write_le32(buf + 384u + 8u,  13u);         write_le32(buf + 384u + 12u, 0x01000020u); /* DT_FINI */
+    write_le32(buf + 384u + 16u, 7u);          write_le32(buf + 384u + 20u, 0x03000040u); /* DT_RELA */
+    write_le32(buf + 384u + 24u, 8u);          write_le32(buf + 384u + 28u, 12u);         /* DT_RELASZ */
+    write_le32(buf + 384u + 32u, 9u);          write_le32(buf + 384u + 36u, 12u);         /* DT_RELAENT */
+    write_le32(buf + 384u + 40u, 0x70000000u); write_le32(buf + 384u + 44u, 0x03000050u); /* GOT_LOC_OFF */
+    write_le32(buf + 384u + 48u, 0x70000001u); write_le32(buf + 384u + 52u, 8u);          /* GOT_LOC_SZ */
+    write_le32(buf + 384u + 56u, 0u);          write_le32(buf + 384u + 60u, 0u);          /* DT_NULL */
+}
+
+static void test_p2_2_three_state_ocm_and_vdsp_pil(void)
+{
+    /* 1. 3-state routing (stock|oss|oss-fallback) + property resolution + conflict reject */
+    {
+        struct dijun_npu_switch_cfg sw;
+        enum dijun_npu_backend_mode m = DIJUN_NPU_MODE_STOCK_ONLY;
+        const char *m_oss = "mode=oss\n";
+        const char *m_fb = "mode=oss-fallback\n";
+        const char *m_conflict = "mode=stock\noss_backend=1\n";
+        CHECK(dijun_npu_switch_parse_mode_str("oss", &m) == 0 && m == DIJUN_NPU_MODE_OSS_STRICT);
+        CHECK(dijun_npu_switch_parse_mode_str("stock", &m) == 0 && m == DIJUN_NPU_MODE_STOCK_ONLY);
+        CHECK(dijun_npu_switch_parse_mode_str("oss-fallback", &m) == 0 && m == DIJUN_NPU_MODE_OSS_WITH_FALLBACK);
+        CHECK(dijun_npu_switch_parse_mode_str("invalid", &m) == -EINVAL);
+        CHECK(dijun_npu_switch_parse_buffer(m_oss, strlen(m_oss), &sw) == 0 &&
+              dijun_npu_switch_to_mode(sw) == DIJUN_NPU_MODE_OSS_STRICT);
+        CHECK(dijun_npu_switch_parse_buffer(m_fb, strlen(m_fb), &sw) == 0 &&
+              dijun_npu_switch_to_mode(sw) == DIJUN_NPU_MODE_OSS_WITH_FALLBACK);
+        CHECK(dijun_npu_switch_parse_buffer(m_conflict, strlen(m_conflict), &sw) == -EINVAL);
+        CHECK(dijun_npu_switch_resolve(NULL, "oss", &sw) == 0 &&
+              dijun_npu_switch_to_mode(sw) == DIJUN_NPU_MODE_OSS_STRICT);
+        CHECK(dijun_npu_switch_resolve(NULL, "", &sw) == 0 &&
+              dijun_npu_switch_to_mode(sw) == DIJUN_NPU_MODE_STOCK_ONLY);
+    }
+
+    /* 2. OCM P1-1 (66d0252e) real xring_ocm.c semantics + PROBE1..4 + TSan MT stress */
+    {
+        struct p22_ocm_mock om;
+        struct dijun_npu_ocm_sys_ops oops;
+        struct dijun_npu_ocm_pool *pool = NULL;
+        struct dijun_npu_ocm_lease ls, ls_a, ls_b, ls2;
+        struct dijun_npu_ocm_stats os;
+        struct dijun_ocm_uapi_mem_info umi;
+
+        memset(&om, 0, sizeof(om));
+        pthread_mutex_init(&om.lock, NULL);
+        om.next_idr = 1;
+        om.next_iova = 0x20000000u;
+        memset(&oops, 0, sizeof(oops));
+        oops.ctx = &om;
+        oops.open_fn = p22_ocm_open;
+        oops.close_fn = p22_ocm_close;
+        oops.ioctl_fn = p22_ocm_ioctl;
+        oops.attr_set_fn = p22_ocm_attr_set;
+        oops.attr_clr_fn = p22_ocm_attr_clr;
+
+        CHECK(dijun_npu_ocm_pool_create("/dev/ocm-buf", &oops, &pool) == 0 && pool);
+        /* !PAGE_ALIGNED rejected */
+        CHECK(dijun_npu_ocm_alloc(pool, 4097u, 10u, -1, 0, 0, &ls) == -EINVAL);
+        CHECK(dijun_npu_ocm_alloc(pool, 0u, 10u, -1, 0, 0, &ls) == -EINVAL);
+        CHECK(dijun_npu_ocm_alloc(pool, DIJUN_OCM_USABLE_PAGE_BYTES + 4096u, 10u, -1, 0, 0, &ls) == -ENOMEM);
+
+        /* Swallowed fd==0 OCM_ALLOC error -> -ENOMEM & O_RDONLY verified */
+        om.inject_zero_fd = true;
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 10u, -1, 0, 0, &ls) == -ENOMEM);
+        CHECK((om.last_open_flags & O_ACCMODE) == O_RDONLY);
+        om.inject_zero_fd = false;
+
+        /* PROBE1 (P0-5): Keep lease A open, loop 20 alloc/return cycles of lease B without OCM_FREE */
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 111u, -1, 0, 0, &ls_a) == 0);
+        for (int it = 0; it < 20; it++) {
+            CHECK(dijun_npu_ocm_alloc(pool, 4096u, 222u, -1, 0, 0, &ls_b) == 0);
+            CHECK(dijun_npu_ocm_return(pool, &ls_b, 222u, -1) == 0);
+            CHECK(p22_ocm_live_idrs_locked(&om) == 1 && om.pool_used_bytes == 4096u && om.open_fds == 1);
+        }
+        CHECK(dijun_npu_ocm_return(pool, &ls_a, 111u, -1) == 0);
+        CHECK(p22_ocm_live_idrs_locked(&om) == 0 && om.pool_used_bytes == 0u && om.open_fds == 0);
+
+        /* PROBE3 (P0-5): HDEV_DMA_BUFF_MAP failure closes lease B ocm_fd & reclaims IDR/bytes immediately */
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 111u, -1, 0, 0, &ls_a) == 0);
+        om.inject_map_err = -ENOMEM;
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 222u, 99, 1, 0x7, &ls_b) == -ENOMEM);
+        om.inject_map_err = 0;
+        CHECK(p22_ocm_live_idrs_locked(&om) == 1 && om.pool_used_bytes == 4096u && om.open_fds == 1);
+        CHECK(dijun_npu_ocm_return(pool, &ls_a, 111u, -1) == 0);
+        CHECK(p22_ocm_live_idrs_locked(&om) == 0 && om.open_fds == 0);
+
+        /* PROBE2 (P0-6): Return mapped lease with rpmsg_fd=-1 MUST fail -EINVAL and keep mapping live */
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 333u, 99, 1, 0x7, &ls) == 0);
+        uint32_t unmap_before = om.unmap_cnt;
+        CHECK(dijun_npu_ocm_return(pool, &ls, 333u, -1) == -EINVAL);
+        CHECK(om.unmap_cnt == unmap_before && om.open_fds == 1 && om.idr_mapped[ls.ocm_idr]);
+        CHECK(dijun_npu_ocm_get_stats(pool, &os) == 0 && os.active_leases == 1u && os.open_ocm_fds == 1u);
+        CHECK(dijun_npu_ocm_return(pool, &ls, 333u, 99) == 0);
+        CHECK(om.unmap_cnt == unmap_before + 1u && om.open_fds == 0 && p22_ocm_live_idrs_locked(&om) == 0);
+
+        /* PROBE4 (P1-1): Forged caller_id MUST fail -EPERM even with unmodified lease copy */
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 100u, -1, 0, 0, &ls) == 0);
+        CHECK(dijun_npu_ocm_borrow(pool, &ls, 999u) == -EPERM);
+        CHECK(dijun_npu_ocm_return(pool, &ls, 999u, -1) == -EPERM);
+        CHECK(dijun_npu_ocm_get_stats(pool, &os) == 0 && os.active_leases == 1u && os.total_ref_count == 1);
+        CHECK(dijun_npu_ocm_return(pool, &ls, 100u, -1) == 0);
+
+        /* Type-aware HDEV_DMA_BUFF_UNMAP fills info.type */
+        CHECK(dijun_npu_hpc_fill_unmap_info(DIJUN_OCM_BUF_TYPE_OCM, 5, 8192u, 1, &umi) == 0);
+        CHECK(umi.type == DIJUN_OCM_BUF_TYPE_OCM && umi.fd == 5 && umi.size == 8192u);
+        CHECK(dijun_npu_hpc_fill_unmap_info(DIJUN_OCM_BUF_TYPE_DMA, 5, 8192u, 1, &umi) == 0);
+        CHECK(umi.type == DIJUN_OCM_BUF_TYPE_DMA);
+        CHECK(dijun_npu_hpc_fill_unmap_info(9u, 5, 8192u, 1, &umi) == -EINVAL);
+
+        /* Valid alloc + cross-type DMA collision guard + ABA rejection + single BL31 attr clear */
+        om.attr_set_cnt = 0u;
+        om.attr_clr_cnt = 0u;
+        om.unmap_cnt = 0u;
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 100u, 99, 1, 0x7, &ls) == 0);
+        CHECK(dijun_npu_ocm_register_dma_ref(pool, ls.ocm_idr, ls.size) == -EEXIST);
+        CHECK(dijun_npu_ocm_unregister_dma_ref(pool, ls.ocm_idr, ls.size) == -ENOENT);
+        ls2 = ls;
+        ls2.alloc_gen = ls.alloc_gen + 99u;
+        CHECK(dijun_npu_ocm_borrow(pool, &ls2, 100u) == -ENOENT);
+        CHECK(dijun_npu_ocm_borrow(pool, &ls, 100u) == 0);
+        CHECK(dijun_npu_ocm_return(pool, &ls, 100u, 99) == 0);
+        CHECK(om.attr_clr_cnt == 0u);
+        CHECK(dijun_npu_ocm_return(pool, &ls, 100u, 99) == 0);
+        CHECK(om.attr_set_cnt == 1u && om.attr_clr_cnt == 1u);
+        CHECK(om.last_unmap_type == DIJUN_OCM_BUF_TYPE_OCM && om.unmap_cnt == 1u);
+
+        /* Unclaimed owner reclaim closes per-lease ocm_fd */
+        CHECK(dijun_npu_ocm_alloc(pool, 8192u, 777u, -1, 0, 0, &ls) == 0);
+        CHECK(dijun_npu_ocm_reclaim_unclaimed_owner(pool, 777u) == 1);
+        CHECK(p22_ocm_live_idrs_locked(&om) == 0 && om.open_fds == 0);
+
+        /* UNMAP failure quarantine keeps slot & ocm_fd alive until retry succeeds */
+        CHECK(dijun_npu_ocm_alloc(pool, 4096u, 555u, 99, 1, 0x7, &ls) == 0);
+        om.inject_unmap_fail = true;
+        CHECK(dijun_npu_ocm_return(pool, &ls, 555u, 99) == -EIO);
+        CHECK(dijun_npu_ocm_get_stats(pool, &os) == 0 && os.quarantined_leases == 1u && os.open_ocm_fds == 1u);
+        om.inject_unmap_fail = false;
+        CHECK(dijun_npu_ocm_return(pool, &ls, 555u, 99) == 0);
+
+        /* 8-thread concurrent OCM stress under TSan (real per-fd close reclamation) */
+        {
+            pthread_t ths[8];
+            struct p22_ocm_mt_arg args[8];
+            for (int t = 0; t < 8; t++) {
+                args[t].pool = pool;
+                args[t].tid = t;
+                CHECK(pthread_create(&ths[t], NULL, p22_ocm_mt_worker, &args[t]) == 0);
+            }
+            for (int t = 0; t < 8; t++) CHECK(pthread_join(ths[t], NULL) == 0);
+        }
+
+        CHECK(dijun_npu_ocm_get_stats(pool, &os) == 0);
+        CHECK(os.total_bytes == 0x00440000u && os.dpu_carveout_bytes == 0x00400000u &&
+              os.usable_bytes == 0x0003F000u);
+        CHECK(os.active_leases == 0u && os.used_bytes == 0u &&
+              os.power_vote_count == 0u && os.open_ocm_fds == 0u);
+        CHECK(om.open_fds == 0 && p22_ocm_live_idrs_locked(&om) == 0 && om.pool_used_bytes == 0u);
+
+        /* 3. PROBE10 (NPU P1-4) & PROBE11 (P0-7) & dual ext stats */
+        {
+            struct mock_stock_ctx ms;
+            struct p22_oss_ocm_ctx fo;
+            struct dijun_npu_dual_cfg dcfg;
+            struct dijun_npu_dual_ctx *dctx = NULL;
+            struct dijun_npu_dual_load_resp lr;
+            struct dijun_npu_dual_infer_req ir;
+            struct dijun_npu_dual_infer_resp iresp;
+            struct dijun_npu_dual_ext_stats ext;
+            uint8_t nbg_ok[256], nbg_old[256], in_b[2048], out_b[2048];
+            int ifd, ofd;
+
+            mock_stock_init(&ms);
+            memset(&fo, 0, sizeof(fo));
+            pthread_mutex_init(&fo.base.lock, NULL);
+            fo.rpmsg_fd = 99;
+            fo.heap_idr = 1;
+            fo.iommu_prot = 0x7;
+
+            make_synth_vpmn(nbg_ok, sizeof(nbg_ok), 0x00010021u, DIJUN_NPU_OSS_HW_TARGET_O1);
+            make_synth_vpmn(nbg_old, sizeof(nbg_old), 0x0001001Eu, DIJUN_NPU_OSS_HW_TARGET_O1);
+            memset(in_b, 0x33, sizeof(in_b));
+            ifd = make_temp_backing_fd(in_b, sizeof(in_b));
+            ofd = make_temp_backing_fd(NULL, sizeof(out_b));
+
+            /* 3a. PROBE10 (NPU P1-4): OSS_STRICT rejects USE_OCM when no data-plane hook bound */
+            memset(&dcfg, 0, sizeof(dcfg));
+            dcfg.has_explicit_switch = true;
+            dcfg.initial_switch = dijun_npu_mode_to_switch(DIJUN_NPU_MODE_OSS_STRICT);
+            dcfg.oss_ops = make_fake_oss_ops(&fo.base);
+            dcfg.stock_ops = make_mock_stock_ops(&ms);
+            dcfg.ocm_pool = pool;
+            CHECK(dijun_npu_dual_create(&dcfg, &dctx) == 0);
+            CHECK(dijun_npu_dual_load_model(dctx, nbg_ok, sizeof(nbg_ok), 0u, &lr) == 0);
+            memset(&ir, 0, sizeof(ir));
+            ir.model_handle = lr.model_handle;
+            ir.num_inputs = 1u; ir.num_outputs = 1u;
+            ir.perf_level = DIJUN_NPU_OSS_PERF_HIGH;
+            ir.flags = DIJUN_NPU_INFER_F_USE_OCM;
+            ir.inputs[0].bytes = sizeof(in_b);
+            ir.outputs[0].bytes = sizeof(out_b);
+            {
+                struct dijun_npu_ocm_stats os_pre, os_post;
+                CHECK(dijun_npu_ocm_get_stats(pool, &os_pre) == 0);
+                CHECK(dijun_npu_dual_infer_dmabuf(dctx, &ir, &ifd, &ofd, &iresp) == -ENOTSUP);
+                CHECK(dijun_npu_ocm_get_stats(pool, &os_post) == 0);
+                CHECK(os_post.alloc_calls == os_pre.alloc_calls);
+            }
+            dijun_npu_dual_destroy(dctx);
+
+            /* 3b. Real rpmsg_fd >= 0 NPU OCM data-plane + fallback reason */
+            memset(&dcfg, 0, sizeof(dcfg));
+            dcfg.has_explicit_switch = true;
+            dcfg.initial_switch = dijun_npu_mode_to_switch(DIJUN_NPU_MODE_OSS_WITH_FALLBACK);
+            dcfg.oss_ops = make_fake_oss_ops(&fo.base);
+            dcfg.oss_ops.get_ocm_ctx_fn = fake_oss_get_ocm_ctx;
+            dcfg.oss_ops.exec_nbg_ocm_fn = fake_oss_exec_ocm;
+            dcfg.stock_ops = make_mock_stock_ops(&ms);
+            dcfg.ocm_pool = pool;
+            CHECK(dijun_npu_dual_create(&dcfg, &dctx) == 0);
+
+            CHECK(dijun_npu_dual_load_model(dctx, nbg_ok, sizeof(nbg_ok), 0u, &lr) == 0);
+            ir.model_handle = lr.model_handle;
+            CHECK(dijun_npu_dual_infer_dmabuf(dctx, &ir, &ifd, &ofd, &iresp) == 0);
+            CHECK(iresp.route == DIJUN_NPU_ROUTE_OSS_DIRECT && iresp.ocm_idr_used >= 1u);
+            CHECK(fo.ocm_exec_cnt == 1u && fo.last_vip_da >= 0x20000000u);
+            CHECK(dijun_npu_dual_unload_model(dctx, lr.model_handle) == 0);
+
+            CHECK(dijun_npu_dual_load_model(dctx, nbg_old, sizeof(nbg_old), 0u, &lr) == 0);
+            CHECK(lr.fallback_reason == DIJUN_NPU_FB_UNSUPPORTED_OP);
+            ir.model_handle = lr.model_handle;
+            CHECK(dijun_npu_dual_infer_dmabuf(dctx, &ir, &ifd, &ofd, &iresp) == 0);
+            CHECK(iresp.route == DIJUN_NPU_ROUTE_OSS_FALLBACK_STOCK);
+            CHECK(iresp.fallback_reason == DIJUN_NPU_FB_UNSUPPORTED_OP);
+            CHECK(dijun_npu_dual_unload_model(dctx, lr.model_handle) == 0);
+
+            CHECK(dijun_npu_dual_release_idle(dctx, true, NULL) == 0);
+            CHECK(dijun_npu_dual_get_ext_stats(dctx, &ext) == 0);
+            CHECK(ext.last_fallback_reason_code == DIJUN_NPU_FB_UNSUPPORTED_OP);
+            CHECK(strstr(ext.last_fallback_reason, "/home/") == NULL);
+            CHECK(ext.ocm_active_leases == 0u && ext.ocm_used_bytes == 0u &&
+                  ext.ocm_power_votes == 0u && ext.ocm_open_fds == 0u);
+            CHECK(dijun_npu_dual_is_idle_clean(dctx));
+            dijun_npu_dual_destroy(dctx);
+
+            /* 3c. PROBE11 (P0-7): OSS_WITH_FALLBACK uncompiled engine & -ENODEV fallback cleanly */
+            memset(&dcfg, 0, sizeof(dcfg));
+            dcfg.has_explicit_switch = true;
+            dcfg.initial_switch = dijun_npu_mode_to_switch(DIJUN_NPU_MODE_OSS_WITH_FALLBACK);
+            dcfg.stock_ops = make_mock_stock_ops(&ms);
+            CHECK(dijun_npu_dual_create(&dcfg, &dctx) == 0);
+            CHECK(dijun_npu_dual_load_model(dctx, nbg_ok, sizeof(nbg_ok), 0u, &lr) == 0);
+            CHECK(lr.fallback_reason == DIJUN_NPU_FB_ENGINE_UNCOMPILED);
+            ir.model_handle = lr.model_handle;
+            ir.flags = 0u;
+            CHECK(dijun_npu_dual_infer_dmabuf(dctx, &ir, &ifd, &ofd, &iresp) == 0);
+            CHECK(iresp.route == DIJUN_NPU_ROUTE_OSS_FALLBACK_STOCK &&
+                  iresp.fallback_reason == DIJUN_NPU_FB_ENGINE_UNCOMPILED);
+            dijun_npu_dual_destroy(dctx);
+
+            memset(&dcfg, 0, sizeof(dcfg));
+            dcfg.has_explicit_switch = true;
+            dcfg.initial_switch = dijun_npu_mode_to_switch(DIJUN_NPU_MODE_OSS_WITH_FALLBACK);
+            dcfg.oss_ops = make_fake_oss_ops(&fo.base);
+            dcfg.oss_ops.check_model_fn = fake_oss_check_enodev;
+            dcfg.stock_ops = make_mock_stock_ops(&ms);
+            CHECK(dijun_npu_dual_create(&dcfg, &dctx) == 0);
+            CHECK(dijun_npu_dual_load_model(dctx, nbg_ok, sizeof(nbg_ok), 0u, &lr) == 0);
+            CHECK(lr.fallback_reason == DIJUN_NPU_FB_DEV_NODE_UNAVAILABLE);
+            ir.model_handle = lr.model_handle;
+            CHECK(dijun_npu_dual_infer_dmabuf(dctx, &ir, &ifd, &ofd, &iresp) == 0);
+            CHECK(iresp.route == DIJUN_NPU_ROUTE_OSS_FALLBACK_STOCK &&
+                  iresp.fallback_reason == DIJUN_NPU_FB_DEV_NODE_UNAVAILABLE);
+            dijun_npu_dual_destroy(dctx);
+
+            close(ifd);
+            close(ofd);
+            mock_stock_destroy(&ms);
+            pthread_mutex_destroy(&fo.base.lock);
+        }
+
+        /* 4. VDSP F-2 PIL: PROBE5..10 + P1-3 idle linkage */
+        {
+            struct p22_vdsp_mock vm;
+            struct dijun_vdsp_pil_ops vops;
+            struct dijun_vdsp_pil_cfg vcfg;
+            struct dijun_vdsp_pil_ctx *vctx = NULL;
+            struct dijun_vdsp_pil_stats vs;
+            struct dijun_vdsp_xtlib_info xti;
+            char dir_tmpl[96], elf_p[128], sym_p[128], bad_p[128], dyn_p[128];
+            uint8_t elf[512], bad_elf[512], v0_huge[512], v0_small[512], dyn_elf[256];
+            uint32_t ph = 0u, fid = 0u, ph_a = 0u, fid_a = 0u, ph_b = 0u, fid_b = 0u;
+
+            memset(&vm, 0, sizeof(vm));
+            pthread_mutex_init(&vm.lock, NULL);
+            vm.next_iova = 0x20000000u;
+            vm.next_func_id = 1000u;
+            for (int k = 0; k < 8; k++) vm.pil_fd_active[k] = -1;
+            memset(&vops, 0, sizeof(vops));
+            vops.ctx = &vm;
+            vops.open_fn = p22_vdsp_open;
+            vops.close_fn = p22_vdsp_close;
+            vops.ioctl_fn = p22_vdsp_ioctl;
+            vops.mmap_fn = p22_vdsp_mmap;
+            vops.munmap_fn = p22_vdsp_munmap;
+
+            snprintf(dir_tmpl, sizeof(dir_tmpl), "%s/dijun_vdsp_XXXXXX", get_test_tmpdir());
+            CHECK(mkdtemp(dir_tmpl) != NULL);
+            snprintf(elf_p, sizeof(elf_p), "%s/smoke.elf", dir_tmpl);
+            snprintf(sym_p, sizeof(sym_p), "%s/evil.elf", dir_tmpl);
+            snprintf(bad_p, sizeof(bad_p), "%s/wrong_arch.elf", dir_tmpl);
+            snprintf(dyn_p, sizeof(dyn_p), "%s/legacy_dyn.elf", dir_tmpl);
+
+            make_synth_xtensa_splitload_elf32(elf, sizeof(elf), DIJUN_VDSP_EM_XTENSA, 0x02000000u, 64u);
+            make_synth_xtensa_splitload_elf32(bad_elf, sizeof(bad_elf), 183u, 0x02000000u, 64u);
+            make_synth_xtensa_splitload_elf32(v0_huge, sizeof(v0_huge), DIJUN_VDSP_EM_XTENSA, 0u, 0xFFFFFFFFu);
+            make_synth_xtensa_splitload_elf32(v0_small, sizeof(v0_small), DIJUN_VDSP_EM_XTENSA, 0u, 64u);
+            make_synth_legacy_etdyn_elf32(dyn_elf, sizeof(dyn_elf), DIJUN_VDSP_EM_XTENSA, 0x20000000u);
+
+            CHECK(dijun_vdsp_pil_check_xtlib(elf, sizeof(elf), &xti) == 0 &&
+                  xti.compat_ok && xti.min_pil_buf_bytes >= 2u * sizeof(elf));
+            /* PROBE5: legacy 1-PHDR ET_DYN rejected */
+            CHECK(dijun_vdsp_pil_validate_elf32(dyn_elf, sizeof(dyn_elf)) < 0);
+            /* PROBE6 (P0-2): p_vaddr=0 wrap / null-page bypass rejected */
+            CHECK(dijun_vdsp_pil_validate_elf32(v0_huge, sizeof(v0_huge)) < 0);
+            CHECK(dijun_vdsp_pil_validate_elf32(v0_small, sizeof(v0_small)) < 0);
+            CHECK(!dijun_vdsp_pil_iova_safe(0u, 0xFFFFFFFFu));
+
+            int fd = open(elf_p, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+            CHECK(fd >= 0 && write(fd, elf, sizeof(elf)) == (ssize_t)sizeof(elf));
+            close(fd);
+            fd = open(bad_p, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+            CHECK(fd >= 0 && write(fd, bad_elf, sizeof(bad_elf)) == (ssize_t)sizeof(bad_elf));
+            close(fd);
+            fd = open(dyn_p, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+            CHECK(fd >= 0 && write(fd, dyn_elf, sizeof(dyn_elf)) == (ssize_t)sizeof(dyn_elf));
+            close(fd);
+            CHECK(symlink(elf_p, sym_p) == 0);
+
+            memset(&vcfg, 0, sizeof(vcfg));
+            vcfg.dev_path = "/dev/xvp_queue";
+            vcfg.plugin_root_dir = dir_tmpl;
+            vcfg.ocm_pool = pool;
+            vcfg.ops = &vops;
+            CHECK(dijun_vdsp_pil_create(&vcfg, &vctx) == 0 && vctx);
+
+            /* Path traversal & symlink & wrong-arch & ET_DYN rejected */
+            CHECK(dijun_vdsp_pil_load(vctx, "../etc/passwd", "p1", 0u, 1000u, &ph, &fid) == -EPERM);
+            CHECK(dijun_vdsp_pil_load(vctx, "/etc/passwd", "p1", 0u, 1000u, &ph, &fid) == -EPERM);
+            CHECK(dijun_vdsp_pil_load(vctx, "a//smoke.elf", "p1", 0u, 1000u, &ph, &fid) == -EINVAL);
+            CHECK(dijun_vdsp_pil_load(vctx, "evil.elf", "p1", 0u, 1000u, &ph, &fid) == -ELOOP);
+            CHECK(dijun_vdsp_pil_load(vctx, "wrong_arch.elf", "p1", 0u, 1000u, &ph, &fid) == -EPROTONOSUPPORT);
+            CHECK(dijun_vdsp_pil_load(vctx, "legacy_dyn.elf", "p1", 0u, 1000u, &ph, &fid) == -EPROTO);
+            CHECK(!dijun_vdsp_pil_iova_safe(0x10000000u, 4096u));
+            CHECK(!dijun_vdsp_pil_iova_safe(0x50000000u, 4096u));
+            CHECK(!dijun_vdsp_pil_iova_safe(0xE9200000u, 4096u));
+
+            /* PROBE9 (P1-2): failed handshake closes xvp_fd immediately */
+            vm.inject_hs_err = -EPROTO;
+            CHECK(dijun_vdsp_pil_handshake(vctx, 0u, 1000u) == -EPROTO);
+            CHECK(vm.open_xvp == 0);
+            vm.inject_hs_err = 0;
+
+            /* PROBE9 (P1-2): func_id < 1000 closes xvp_fd immediately & frees pil_map */
+            vm.inject_func_id_override = 42u;
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -EPROTO);
+            CHECK(vm.open_xvp == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+            vm.inject_func_id_override = 0u;
+            vm.xvp_closed_before_unmap = false;
+            vm.unmap_while_pil_seen = false;
+
+            /* PROBE5 (P0-1): DMA_BUF_IOC_SYNC error rolls back cleanly */
+            vm.inject_sync_err = -EIO;
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -EIO);
+            CHECK(vm.open_xvp == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+            vm.inject_sync_err = 0;
+
+            /* PROBE5 (P0-1) + PROBE10 (VDSP P1-4): full 0x21->0x31->0x41->0x51 wire check */
+            CHECK(dijun_vdsp_pil_handshake(vctx, 0u, 1000u) == 0);
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == 0);
+            CHECK(ph == 1u && fid >= 1000u);
+            CHECK(vm.last_0x31_buf0_sz == xti.min_pil_buf_bytes &&
+                  vm.last_0x31_buf0_sz >= 2u * sizeof(elf));
+            CHECK(vm.last_0x31_in_sz == strlen("open_pil_smoke"));
+            CHECK(vm.last_0x31_out_sz == 4u);
+            CHECK(vm.sync_start_before_write && vm.sync_end_after_write && !vm.sync_order_err);
+            {
+                struct dijun_vdsp_pil_exec_req er;
+                struct dijun_vdsp_pil_exec_resp eresp;
+                struct dijun_npu_ocm_stats os_pre, os_post;
+                uint8_t ib[1024], ob[1024];
+                memset(ib, 0x11, sizeof(ib));
+                memset(ob, 0, sizeof(ob));
+                /* PROBE10: VDSP rejects use_ocm_scratch (-ENOTSUP) with zero OCM churn */
+                memset(&er, 0, sizeof(er));
+                er.plugin_handle = ph;
+                er.in_data = ib; er.in_len = sizeof(ib);
+                er.out_data = ob; er.out_cap = sizeof(ob);
+                er.use_ocm_scratch = true;
+                er.ocm_bytes = 4096u;
+                CHECK(dijun_npu_ocm_get_stats(pool, &os_pre) == 0);
+                CHECK(dijun_vdsp_pil_exec(vctx, &er, &eresp) == -ENOTSUP);
+                CHECK(dijun_npu_ocm_get_stats(pool, &os_post) == 0);
+                CHECK(os_post.alloc_calls == os_pre.alloc_calls);
+
+                /* Real DMA-BUF execution without cross-domain OCM */
+                er.use_ocm_scratch = false;
+                CHECK(dijun_vdsp_pil_exec(vctx, &er, &eresp) == 0);
+                CHECK(eresp.func_id == fid && eresp.out_bytes == sizeof(ob) && ob[0] == 0x7Au);
+                CHECK(vm.last_0x41_out_sz == 16u);
+            }
+            CHECK(dijun_vdsp_pil_unload(vctx, ph) == 0);
+            CHECK(vm.last_0x51_bufnum == 0u);
+            CHECK(!vm.unmap_while_pil_seen);
+            CHECK(!vm.tail_nonzero_seen);
+            /* PROBE9 (P1-2) already triggered 1 rejected 0x31 load (func_id=42). */
+            CHECK(vm.handshake_cnt == 1u && vm.reg_cnt == 2u && vm.exec_cnt == 1u && vm.unload_cnt == 1u);
+            CHECK(vm.open_xvp == 0 && vm.open_heap == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+
+            /* World-writable plugin rejected */
+            CHECK(chmod(elf_p, 0666) == 0);
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -EPERM);
+            CHECK(chmod(elf_p, 0644) == 0);
+
+            /* Timeout on 0x41 triggers CANCEL + forced auto 0x51 unload + zero leaks */
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == 0);
+            vm.inject_exec_timeout = true;
+            {
+                struct dijun_vdsp_pil_exec_req er;
+                struct dijun_vdsp_pil_exec_resp eresp;
+                memset(&er, 0, sizeof(er));
+                er.plugin_handle = ph;
+                CHECK(dijun_vdsp_pil_exec(vctx, &er, &eresp) == -ETIMEDOUT);
+                CHECK(eresp.auto_unloaded);
+            }
+            vm.inject_exec_timeout = false;
+            CHECK(vm.cancel_cnt >= 1u && vm.open_xvp == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+
+            /* PROBE8 (P0-4): Multi-plugin A+B, CANCEL==-EBUSY on B closes xvp_fd FIRST & retires sibling A */
+            vm.xvp_closed_before_unmap = false;
+            vm.unmap_while_pil_seen = false;
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "plugin_a", 0u, 1000u, &ph_a, &fid_a) == 0);
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "plugin_b", 0u, 1000u, &ph_b, &fid_b) == 0);
+            vm.inject_exec_timeout = true;
+            vm.inject_cancel_busy = true;
+            {
+                struct dijun_vdsp_pil_exec_req er;
+                struct dijun_vdsp_pil_exec_resp eresp;
+                memset(&er, 0, sizeof(er));
+                er.plugin_handle = ph_b;
+                CHECK(dijun_vdsp_pil_exec(vctx, &er, &eresp) == -ETIMEDOUT);
+                CHECK(eresp.quarantined && eresp.auto_unloaded);
+            }
+            vm.inject_exec_timeout = false;
+            vm.inject_cancel_busy = false;
+            CHECK(vm.xvp_closed_before_unmap && !vm.unmap_while_pil_seen);
+            CHECK(vm.open_xvp == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+            CHECK(dijun_vdsp_pil_get_stats(vctx, &vs) == 0);
+            CHECK(vs.active_plugins == 0u && vs.active_maps == 0u &&
+                  !vs.xvp_fd_open && vs.siblings_retired_on_close >= 1u);
+            CHECK(dijun_vdsp_pil_unload(vctx, ph_a) == -ENOENT);
+
+            /* PROBE7a (P0-3): 0x51 firmware status != 0 returns -EIO, quarantines & NEVER unmaps live PIL */
+            vm.xvp_closed_before_unmap = false;
+            vm.unmap_while_pil_seen = false;
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == 0);
+            vm.inject_unload_fw_status = 1u;
+            CHECK(dijun_vdsp_pil_unload(vctx, ph) == -EIO);
+            CHECK(!vm.unmap_while_pil_seen && vm.open_xvp == 1);
+            CHECK(dijun_vdsp_pil_get_stats(vctx, &vs) == 0 && vs.quarantined_slots == 1u);
+            vm.inject_unload_fw_status = 0u;
+            dijun_vdsp_pil_destroy(vctx);
+            vctx = NULL;
+            CHECK(vm.xvp_closed_before_unmap && !vm.unmap_while_pil_seen);
+            CHECK(vm.open_xvp == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+
+            /* Recreate for PROBE7b, bad IOVA, SHA-256, and P1-3 idle linkage */
+            CHECK(dijun_vdsp_pil_create(&vcfg, &vctx) == 0 && vctx);
+
+            /* PROBE7b (P0-3): 0x31 timeout + CANCEL == -ENOENT closes xvp_fd FIRST without unmapping live PIL */
+            vm.xvp_closed_before_unmap = false;
+            vm.unmap_while_pil_seen = false;
+            vm.inject_reg_timeout = true;
+            vm.inject_cancel_enoent = true;
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -ETIMEDOUT);
+            vm.inject_reg_timeout = false;
+            vm.inject_cancel_enoent = false;
+            CHECK(vm.xvp_closed_before_unmap && !vm.unmap_while_pil_seen);
+            CHECK(vm.open_xvp == 0 && vm.open_dmabufs == 0 && vm.active_maps == 0);
+
+            /* Forbidden IOVA from MAP rejected immediately */
+            vm.inject_bad_iova = true;
+            CHECK(dijun_vdsp_pil_load(vctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -EFAULT);
+            vm.inject_bad_iova = false;
+
+            /* P1-3: dual unload_model & idle_grace_timeout_ms call vdsp_pil_release_idle */
+            {
+                struct mock_stock_ctx ms;
+                struct fake_oss_ctx fo;
+                struct dijun_npu_dual_cfg dcfg;
+                struct dijun_npu_dual_ctx *dctx = NULL;
+                struct dijun_npu_dual_load_resp lr;
+                struct dijun_npu_dual_infer_req ir;
+                struct dijun_npu_dual_infer_resp iresp;
+                uint8_t nbg[256], in_b[2048];
+                int ifd, ofd;
+
+                mock_stock_init(&ms);
+                memset(&fo, 0, sizeof(fo));
+                pthread_mutex_init(&fo.lock, NULL);
+                memset(&dcfg, 0, sizeof(dcfg));
+                dcfg.has_explicit_switch = true;
+                dcfg.initial_switch = dijun_npu_mode_to_switch(DIJUN_NPU_MODE_OSS_STRICT);
+                dcfg.oss_ops = make_fake_oss_ops(&fo);
+                dcfg.stock_ops = make_mock_stock_ops(&ms);
+                dcfg.ocm_pool = pool;
+                dcfg.vdsp_pil = vctx;
+                dcfg.idle_grace_ms = 30u;
+                CHECK(dijun_npu_dual_create(&dcfg, &dctx) == 0);
+
+                make_synth_vpmn(nbg, sizeof(nbg), 0x00010021u, DIJUN_NPU_OSS_HW_TARGET_O1);
+                memset(in_b, 0x22, sizeof(in_b));
+                ifd = make_temp_backing_fd(in_b, sizeof(in_b));
+                ofd = make_temp_backing_fd(NULL, 2048u);
+
+                /* unload_model releases idle xvp_fd */
+                CHECK(dijun_vdsp_pil_handshake(vctx, 0u, 1000u) == 0 && vm.open_xvp == 1);
+                CHECK(dijun_npu_dual_load_model(dctx, nbg, sizeof(nbg), 0u, &lr) == 0);
+                CHECK(dijun_npu_dual_unload_model(dctx, lr.model_handle) == 0);
+                CHECK(vm.open_xvp == 0);
+
+                /* idle_grace_timeout_ms releases idle xvp_fd after grace expires */
+                CHECK(dijun_npu_dual_load_model(dctx, nbg, sizeof(nbg), 0u, &lr) == 0);
+                memset(&ir, 0, sizeof(ir));
+                ir.model_handle = lr.model_handle;
+                ir.num_inputs = 1u; ir.num_outputs = 1u;
+                ir.perf_level = DIJUN_NPU_OSS_PERF_LOW;
+                ir.inputs[0].bytes = sizeof(in_b);
+                ir.outputs[0].bytes = 2048u;
+                CHECK(dijun_npu_dual_infer_dmabuf(dctx, &ir, &ifd, &ofd, &iresp) == 0);
+                CHECK(dijun_npu_dual_unload_model(dctx, lr.model_handle) == 0);
+                CHECK(dijun_vdsp_pil_handshake(vctx, 0u, 1000u) == 0 && vm.open_xvp == 1);
+                {
+                    struct timespec ts = { .tv_sec = 0, .tv_nsec = 60000000L };
+                    (void)nanosleep(&ts, NULL);
+                }
+                CHECK(dijun_npu_dual_idle_grace_timeout_ms(dctx) == -1);
+                CHECK(vm.open_xvp == 0 && dijun_npu_dual_is_idle_clean(dctx));
+
+                close(ifd);
+                close(ofd);
+                dijun_npu_dual_destroy(dctx);
+                mock_stock_destroy(&ms);
+                pthread_mutex_destroy(&fo.lock);
+            }
+
+            /* SHA-256 allowlist enforcement: missing/mismatch denied */
+            {
+                struct dijun_vdsp_pil_cfg scfg = vcfg;
+                struct dijun_vdsp_pil_ctx *sctx = NULL;
+                const char bad_sha[65] = "0000000000000000000000000000000000000000000000000000000000000000";
+                scfg.require_sha256_allowlist = true;
+                CHECK(dijun_vdsp_pil_create(&scfg, &sctx) == 0 && sctx);
+                CHECK(dijun_vdsp_pil_load(sctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -EACCES);
+                CHECK(dijun_vdsp_pil_allow_sha256(sctx, "../smoke.elf", bad_sha) == -EPERM);
+                CHECK(dijun_vdsp_pil_allow_sha256(sctx, "smoke.elf", bad_sha) == 0);
+                CHECK(dijun_vdsp_pil_load(sctx, "smoke.elf", "open_pil_smoke", 0u, 1000u, &ph, &fid) == -EACCES);
+                dijun_vdsp_pil_destroy(sctx);
+            }
+
+            CHECK(dijun_vdsp_pil_get_stats(vctx, &vs) == 0);
+            CHECK(vs.active_plugins == 0u && vs.active_maps == 0u &&
+                  vs.active_ocm_leases == 0u && vs.quarantined_slots == 0u && !vs.xvp_fd_open);
+            CHECK(vs.iova_rejects >= 1u);
+
+            dijun_vdsp_pil_destroy(vctx);
+            (void)unlink(sym_p);
+            (void)unlink(dyn_p);
+            (void)unlink(bad_p);
+            (void)unlink(elf_p);
+            (void)rmdir(dir_tmpl);
+            pthread_mutex_destroy(&vm.lock);
+        }
+
+        dijun_npu_ocm_pool_destroy(pool);
+        pthread_mutex_destroy(&om.lock);
+    }
 }

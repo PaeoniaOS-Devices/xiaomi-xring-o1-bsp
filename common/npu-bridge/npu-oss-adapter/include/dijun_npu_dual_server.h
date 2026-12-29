@@ -38,7 +38,8 @@ extern "C" {
 /* Extension opcodes (>= 0x100) for controlled reversible mode switch & telemetry */
 #define DIJUN_NPU_DUAL_OP_GET_MODE        0x0101u
 #define DIJUN_NPU_DUAL_OP_SET_MODE        0x0102u
-#define DIJUN_NPU_DUAL_OP_GET_STATS       0x0103u
+#define DIJUN_NPU_DUAL_OP_GET_STATS          0x0103u
+#define DIJUN_NPU_DUAL_OP_GET_DUAL_EXT_STATS 0x0104u
 
 #define DIJUN_NPU_DUAL_ABI_NONE           0u
 #define DIJUN_NPU_DUAL_ABI_STOCK_C        1u
@@ -179,6 +180,8 @@ _Static_assert(sizeof(struct dijun_npu_dual_wire_infer_v2_resp) == 64u, "infer_v
 _Static_assert(sizeof(struct dijun_npu_dual_wire_freq_req) == 16u, "freq_req == 16B");
 _Static_assert(sizeof(struct dijun_npu_dual_wire_freq_resp) == 16u, "freq_resp == 16B");
 _Static_assert(sizeof(struct dijun_npu_dual_wire_mode_msg) == 16u, "mode_msg == 16B");
+_Static_assert(sizeof(struct dijun_npu_dual_stats) == 64u, "wire_dual_stats == 64B");
+_Static_assert(sizeof(struct dijun_npu_dual_ext_stats) == 216u, "wire_dual_ext_stats == 216B");
 #endif
 
 struct dijun_npu_dual_server;

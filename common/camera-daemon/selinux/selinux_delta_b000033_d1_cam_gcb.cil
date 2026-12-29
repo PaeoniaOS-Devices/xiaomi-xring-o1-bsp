@@ -1,0 +1,20 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000033 Track-1 (D1 Camera Last-Mile VEU/GCB) Standalone Least-Privilege SELinux CIL Delta
+;;
+;; Scope & Merge Registration Note:
+;;   - Standalone drop-in CIL to avoid write conflict with parallel Track-2 (U-1) on
+;;     bsp/security-codesign/enforcing-boot-guard/configs/DELTA_CILS.json.
+;;   - Register in DELTA_CILS.json during b000033 merge/seal as delta #30.
+;;   - Verified across all 4 policy variants (Retail/Dev x normal/-D) with strict NO-N
+;;     secilc35 (+0/+0 neverallow/neverallowx delta, headers_sha256 unchanged) and
+;;     MUST_DENY_87 348/348 (4 x 87/87) + AVTAB positive/negative boundary checks.
+;;
+;; Hardware VEU/GCB Device Access for vendor.xring.graphics.gcb-service-default (dijun_sidecar_cam):
+;;   - libgcbcore.so opens /dev/graphics/{gcb_wb,cmdlist,dpu_iommu} and invokes ioctl/mmap
+;;     on /dev/graphics/cmdlist. On HMOS /dev/graphics/* nodes carry dev_graphics_file_40.
+;;   - dijun_sidecar_cam NEVER receives /dev/dri/card0, /dev/rpmb0, CAP_DAC_OVERRIDE,
+;;     or write access to /vendor/etc/*.
+;;   - ZERO dontaudit, ZERO typepermissive, ZERO wildcards.
+
+(allow dijun_sidecar_cam dev_graphics_file_40 (dir (search getattr open read)))
+(allow dijun_sidecar_cam dev_graphics_file_40 (chr_file (open read write getattr ioctl map)))

@@ -37,6 +37,34 @@ extern "C" {
 #define DIJUN_MI_DISP_LATCH_DC_BACKLIGHT  (1u << 3)
 #define DIJUN_MI_DISP_LATCH_GIR           (1u << 4)
 #define DIJUN_MI_DISP_LATCH_DBI           (1u << 5)
+#define DIJUN_MI_DISP_LATCH_APL_DIMMING   (1u << 6)
+#define DIJUN_MI_DISP_LATCH_HBM           (1u << 7)
+#define DIJUN_MI_DISP_LATCH_FLAT_MODE     (1u << 8)
+
+/* o2s board_sensor_temp hysteresis & APL_DIMMING(36) 16ms stepping constants */
+#define DIJUN_MI_DISP_BOARD_TEMP_THRESH_MC 25000
+#define DIJUN_MI_DISP_BOARD_TEMP_HYST_MC   251
+#define DIJUN_MI_DISP_BOARD_DBI_COLD_VAL   20u
+#define DIJUN_MI_DISP_BOARD_DBI_WARM_VAL   25u
+#define DIJUN_MI_DISP_APL_STEP_MS          16u
+#define DIJUN_MI_DISP_APL_MIN              0u
+#define DIJUN_MI_DISP_APL_MAX              254u
+
+/* Explicit caller override bits so runtime boot defaults never clobber explicit setter calls */
+#define DIJUN_MI_DISP_OVERRIDE_DC         (1u << 0)
+#define DIJUN_MI_DISP_OVERRIDE_DC_BL      (1u << 1)
+#define DIJUN_MI_DISP_OVERRIDE_GIR        (1u << 2)
+#define DIJUN_MI_DISP_OVERRIDE_DBI        (1u << 3)
+
+#define DIJUN_MI_DISP_POLICY_PATH_DEFAULT "/data/vendor/display/mi_disp_policy.conf"
+#define DIJUN_MI_DISP_POLICY_ENV_KEY      "DIJUN_MI_DISP_POLICY_PATH"
+#define DIJUN_MI_DISP_THERMAL_ENV_KEY     "DIJUN_MI_DISP_THERMAL_PATH"
+#define DIJUN_MI_DISP_BOARD_TEMP_ENV_KEY  "DIJUN_MI_DISP_BOARD_TEMP_PATH"
+#define DIJUN_MI_DISP_BOARD_TEMP_PATH_DEF "/sys/class/thermal/thermal_message/board_sensor_temp"
+#define DIJUN_MI_DISP_THERMAL_CLASS_DIR   "/sys/class/thermal"
+#define DIJUN_MI_DISP_THERMAL_TARGET_TYPE "shell-thermal"
+#define DIJUN_MI_DISP_THERMAL_MAX_ZONES   96u
+#define DIJUN_MI_DISP_THERMAL_POLL_MS     5000ULL
 
 /* GIR low-brightness auto hysteresis thresholds (anchored at o2s IC dimming DBV 411) */
 #define DIJUN_MI_DISP_GIR_LOW_BL_ON_DBV   411u
@@ -76,12 +104,65 @@ struct dijun_mi_disp_ctrl_state {
 	uint32_t dc_bl_writes;
 	uint32_t gir_writes;
 	uint32_t dbi_writes;
+	uint8_t override_mask;       /* DIJUN_MI_DISP_OVERRIDE_* explicit caller overrides */
+	uint8_t prod_policy_applied; /* 1 once production defaults/policy loaded on boot/power_on */
+	uint8_t dbi_temp_valid;      /* 1 once a real thermal sensor reading has been observed */
+	uint8_t dc_auto_low_bl;      /* 1 = default auto low-DBV (<=411/460) DC dimming when no override */
+	uint64_t dbi_last_poll_ms;
+	uint32_t prod_sync_calls;
+	uint32_t dc_setter_calls;
+	uint32_t dc_bl_setter_calls;
+	uint32_t gir_setter_calls;
+	uint32_t dbi_en_setter_calls;
+	uint32_t dbi_raw_setter_calls;
+	uint8_t dbi_thermal_zone_cached; /* 0 = uncached; 1..96 = matched shell-thermal zone + 1 */
+	uint8_t sync_in_progress;        /* Re-entrancy guard for sync_all / setter dispatch */
+	uint16_t dbi_raw_override_val;   /* 0 = auto thermal band; 20..52 = explicit manual raw override */
+	uint32_t dedup_skips;            /* Idempotent identical-state setter/sync skips */
+	uint32_t reentrant_skips;        /* Blocked re-entrant sync/setter attempts */
+	uint32_t error_degradations;     /* Non-fatal hardware emit failures degraded safely */
+	/* Wave H2 B-6 o2s board_sensor_temp (25000mC/251mC) & APL_DIMMING(36) 16ms state */
+	int32_t  board_temp_mc;
+	uint8_t  board_temp_valid;
+	uint8_t  board_dbi_warm;
+	uint8_t  apl_initialized;
+	uint8_t  apl_cur_val;            /* 0=ON .. 254=OFF */
+	uint8_t  apl_target_val;
+	uint8_t  apl_stepped;
+	uint8_t  b6_pad[2];
+	uint64_t apl_last_step_ms;
+	uint32_t apl_writes;
+	uint32_t silent_unhandled_skips;
 };
+
+enum dijun_mi_disp_setter_op {
+	DIJUN_MI_DISP_SETTER_DC           = 1u, /* DISP_FEATURE_DC (8) */
+	DIJUN_MI_DISP_SETTER_DC_BACKLIGHT = 2u, /* DISP_FEATURE_DC_BACKLIGHT (18) */
+	DIJUN_MI_DISP_SETTER_GIR_POLICY   = 3u, /* DISP_FEATURE_GIR (19) */
+	DIJUN_MI_DISP_SETTER_DBI_ENABLE   = 4u, /* DISP_FEATURE_DBI (20) auto enable */
+	DIJUN_MI_DISP_SETTER_DBI_RAW      = 5u, /* DISP_FEATURE_DBI (20) manual raw value */
+};
+
+struct dijun_mi_disp_ctrl_ops {
+	int (*emit_feat)(void *user, uint32_t feat_id, uint32_t val, uint32_t latch_bit);
+	void (*on_hw_changed)(void *user, const struct dijun_mi_disp_ctrl_state *st, uint32_t hw_bl);
+};
+
+/* Kernel-unhandled notification features (GAMUT=32, COLORMODE_NOTIFY=33, SPATIAL_DAP_STATUS=34):
+ * keep silent / single-latched with zero false error logs. */
+static inline int dijun_mi_disp_is_unhandled_kernel_feat(uint32_t feature_id)
+{
+	return (feature_id == DIJUN_DISP_FEATURE_GAMUT ||
+		feature_id == DIJUN_DISP_FEATURE_COLORMODE_NOTIFY ||
+		feature_id == DIJUN_DISP_FEATURE_SPATIAL_DAP_STATUS) ? 1 : 0;
+}
 
 /* Strict per-feature value validator shared by disp_param sysfs & ioctl paths */
 static inline int dijun_mi_disp_ctrl_validate_param(uint32_t feature_id, uint32_t val)
 {
 	switch (feature_id) {
+	case DIJUN_DISP_FEATURE_HBM:
+	case DIJUN_DISP_FEATURE_FLAT_MODE:
 	case DIJUN_DISP_FEATURE_DC:
 		return (val == 0u || val == 1u) ? 0 : -EINVAL;
 	case DIJUN_DISP_FEATURE_DC_BACKLIGHT:
@@ -93,9 +174,24 @@ static inline int dijun_mi_disp_ctrl_validate_param(uint32_t feature_id, uint32_
 			return 0;
 		return (val >= DIJUN_MI_DISP_DBI_TEMP_MIN && val <= DIJUN_MI_DISP_DBI_TEMP_MAX) ?
 			0 : -EINVAL;
+	case DIJUN_DISP_FEATURE_APL_DIMMING:
+		return (val <= DIJUN_MI_DISP_APL_MAX) ? 0 : -EINVAL;
 	default:
 		return -EINVAL;
 	}
+}
+
+/* Compute auto low-brightness DC dimming state (0|1) anchored at o2s DBV 411/460 hysteresis */
+static inline uint32_t dijun_mi_disp_ctrl_compute_dc_auto(int panel_on_active,
+	uint32_t hw_bl, uint8_t cur_hw_dc)
+{
+	if (!panel_on_active || hw_bl == 0u)
+		return 0u;
+	if (hw_bl <= DIJUN_MI_DISP_GIR_LOW_BL_ON_DBV)
+		return 1u;
+	if (hw_bl > DIJUN_MI_DISP_GIR_LOW_BL_OFF_DBV)
+		return 0u;
+	return cur_hw_dc ? 1u : 0u;
 }
 
 /* Compute target GIR hardware state (0|1) given policy, panel ON+BRI>0, and hw_bl */
@@ -166,8 +262,24 @@ static inline uint32_t dijun_mi_disp_ctrl_dbi_val_for_band(uint8_t band)
 	}
 }
 
-/* Standalone compilation unit anchor exported from dijun_mi_disp_ctrl.c */
+/* Standalone compilation unit & production dispatcher exported from dijun_mi_disp_ctrl.c */
 const char *dijun_mi_disp_ctrl_module_tag(void);
+int dijun_mi_disp_ctrl_sync_all(struct dijun_mi_disp_ctrl_state *st,
+	int panel_on_active, uint32_t hw_bl, uint32_t bl_max,
+	const struct dijun_mi_disp_ctrl_ops *ops, void *user);
+int dijun_mi_disp_ctrl_dispatch_setter(struct dijun_mi_disp_ctrl_state *st,
+	enum dijun_mi_disp_setter_op op, uint32_t val,
+	int panel_on_active, uint32_t hw_bl, uint32_t bl_max,
+	const struct dijun_mi_disp_ctrl_ops *ops, void *user);
+
+/* Wave H2 B-6 o2s board_sensor_temp (25000 mC / 251 mC deadband) -> DBI(20) 20/25
+ * and 16ms single-step APL_DIMMING(36) [0..254] state machine. */
+int dijun_mi_disp_ctrl_update_board_temp_mc(struct dijun_mi_disp_ctrl_state *st,
+	int32_t temp_mc, int panel_on_active,
+	const struct dijun_mi_disp_ctrl_ops *ops, void *user);
+int dijun_mi_disp_ctrl_step_apl_dimming(struct dijun_mi_disp_ctrl_state *st,
+	uint64_t now_ms, int panel_on_active,
+	const struct dijun_mi_disp_ctrl_ops *ops, void *user);
 
 #ifdef __cplusplus
 }

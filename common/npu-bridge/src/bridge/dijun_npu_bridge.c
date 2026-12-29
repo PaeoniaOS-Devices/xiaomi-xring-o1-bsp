@@ -74,6 +74,11 @@ _Static_assert(DIJUN_DMA_HEAP_IOCTL_ALLOC == 0xc0184800u, "U-3b DMA_HEAP_IOCTL_A
 _Static_assert(DIJUN_NPU_MEM_MAP_ALL == 0x7u, "U-3b mem map flag mask mismatch");
 _Static_assert(DIJUN_NPU_OPP_MAX_MHZ == 1200u, "U-3b max OPP MHz mismatch");
 _Static_assert(sizeof(struct dijun_hpc_tsens_info) == 8u, "U-3b tsens_info size mismatch");
+_Static_assert(DIJUN_HPC_IOCTL_DMA_BUFF_MAP == 0xC03C5800u, "P1-1 HDEV_DMA_BUFF_MAP mismatch");
+_Static_assert(DIJUN_HPC_IOCTL_DMA_BUFF_UNMAP == 0xC03C5801u, "P1-1 HDEV_DMA_BUFF_UNMAP mismatch");
+_Static_assert(DIJUN_OCM_IOCTL_ALLOC == 0xC0084F01u, "P1-1 OCM_ALLOC mismatch");
+_Static_assert(DIJUN_NPU_OCM_USABLE_PAGE_BYTES == 0x0003F000u, "P1-1 OCM usable pool mismatch");
+_Static_assert(sizeof(struct dijun_hpc_rpmsg_mem_info) == 60u, "P1-1 mem_info size mismatch");
 
 /* ---- Verified OS4 libNPURuntime_wrapper.so (C) & libNPURuntime.so (C++) signatures ---- */
 typedef int (*fn_umd_dev_get_t)(void **out_dev, uint32_t id, void *dev_cfg);
@@ -1204,7 +1209,9 @@ static int npu_vote_freq_Locked(struct dijun_npu_state *st, uint32_t req_mhz)
 static int npu_acquire_hpc_fd_Locked(struct dijun_npu_state *st)
 {
     if (st->hpc_fd < 0) {
-        st->hpc_fd = npu_sys_open(&st->ops, "/dev/hpc-cdev", O_RDWR | O_CLOEXEC);
+        /* b000041 Track T4: Align with stock OS4.0.5.0 libNPURuntime.so (0xf734: mov w1, wzr -> O_RDONLY),
+         * kernel hpc_cdev.c (ioctl-only fops, zero FMODE_WRITE check), and ueventd 0444 system:system. */
+        st->hpc_fd = npu_sys_open(&st->ops, "/dev/hpc-cdev", O_RDONLY | O_CLOEXEC);
         if (st->hpc_fd < 0) {
             return -ENODEV;
         }
@@ -1634,9 +1641,10 @@ static void npu_probe_Locked(struct dijun_npu_state *st, int force_reprobe,
     resp.npu_temp_mc = -1;
     resp.hw_target_pid = DIJUN_NBG_HW_TARGET;
 
-    /* ---- FIX 1: Open /dev/hpc-cdev and ioctl(HDEV_BOOT=0x5800) STRICTLY BEFORE /dev/hpc-rpmsg ---- */
+    /* ---- FIX 1: Open /dev/hpc-cdev (O_RDONLY matching 0444 DAC & libNPURuntime.so) and
+     *      ioctl(HDEV_BOOT=0x5800) STRICTLY BEFORE /dev/hpc-rpmsg ---- */
     if (st->hpc_fd < 0) {
-        int cfd = npu_sys_open(&st->ops, "/dev/hpc-cdev", O_RDWR | O_CLOEXEC);
+        int cfd = npu_sys_open(&st->ops, "/dev/hpc-cdev", O_RDONLY | O_CLOEXEC);
         if (cfd >= 0) {
             st->hpc_fd = cfd;
         }
@@ -1705,23 +1713,27 @@ static void npu_probe_Locked(struct dijun_npu_state *st, int force_reprobe,
         resp.rpmsg_open_errno = ENODEV;
     }
 
-    /* Probe remaining real OS4.0.5.0 NPU/DMA devices (/dev/hpc-mdr intentionally removed) */
+    /* Probe remaining real OS4.0.5.0 NPU/DMA devices (/dev/hpc-mdr intentionally removed).
+     * Per-device open flags strictly match kernel file_operations and stock OS4.0.5.0 ueventd DAC:
+     *   - /dev/hpc-heap, /dev/ocm-buf, /dev/dma_heap/system, /dev/xr_dmabuf_helper: ioctl-only (O_RDONLY, 0444/0666)
+     *   - /dev/npu_freq_qos_min: read+write frequency QoS voting (O_RDWR, 0666) */
     static const struct {
         const char *path;
         uint32_t    bit;
+        int         open_flags;
     } rest_devs[] = {
-        { "/dev/hpc-heap",         DIJUN_NPU_DEV_HPC_HEAP      },
-        { "/dev/ocm-buf",          DIJUN_NPU_DEV_OCM_BUF       },
-        { "/dev/npu_freq_qos_min", DIJUN_NPU_DEV_FREQ_QOS      },
-        { "/dev/dma_heap/system",  DIJUN_NPU_DEV_DMA_HEAP      },
-        { "/dev/xr_dmabuf_helper", DIJUN_NPU_DEV_DMABUF_HELPER },
+        { "/dev/hpc-heap",         DIJUN_NPU_DEV_HPC_HEAP,      O_RDONLY | O_CLOEXEC },
+        { "/dev/ocm-buf",          DIJUN_NPU_DEV_OCM_BUF,       O_RDONLY | O_CLOEXEC },
+        { "/dev/npu_freq_qos_min", DIJUN_NPU_DEV_FREQ_QOS,      O_RDWR   | O_CLOEXEC },
+        { "/dev/dma_heap/system",  DIJUN_NPU_DEV_DMA_HEAP,      O_RDONLY | O_CLOEXEC },
+        { "/dev/xr_dmabuf_helper", DIJUN_NPU_DEV_DMABUF_HELPER, O_RDONLY | O_CLOEXEC },
     };
     for (size_t i = 0; i < sizeof(rest_devs) / sizeof(rest_devs[0]); i++) {
         if (rest_devs[i].bit == DIJUN_NPU_DEV_FREQ_QOS && st->freq_qos_fd >= 0) {
             resp.dev_open_mask |= DIJUN_NPU_DEV_FREQ_QOS;
             continue;
         }
-        int fd = npu_sys_open(&st->ops, rest_devs[i].path, O_RDWR | O_CLOEXEC);
+        int fd = npu_sys_open(&st->ops, rest_devs[i].path, rest_devs[i].open_flags);
         if (fd >= 0) {
             resp.dev_open_mask |= rest_devs[i].bit;
             npu_sys_close(&st->ops, fd);

@@ -489,7 +489,7 @@ ensure_kmod_safe() {
 }
 
 # Ensure M5 Camera/ISP, M6 T800 Modem, and M7 VPU kmods (skip already live; strict 4-blacklist guard)
-ensure_kmod_safe "hwid" "hwid.ko" "hwid_value=0x90000 project=0x1"
+ensure_kmod_safe "hwid" "hwid.ko" "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun"
 ensure_kmod_safe "xrisp_wl28681c" "xrisp_wl28681c.ko" ""
 ensure_kmod_safe "xrisp_wl28661d" "xrisp_wl28661d.ko" ""
 ensure_kmod_safe "xring_ocm" "xring-ocm.ko" ""
@@ -1592,11 +1592,12 @@ fi
 
 # 7h. baseline-4.1 Ordered Sovereign Services & Idempotent On-Demand Companion HAP Seeding (zero /data wipe)
 # Suspended Pool 5 enforcement: dijun_perks_daemon & DijunHyperPerks.hap decommissioned (zero extra perks daemon)
-for _w40_svc in dijun_agentd dijun_ring0_audio_arbiter dijun_dp_workstation_daemon; do
+# dijun_dp_workstation_daemon is strictly HPD on-demand (param:dijun.dp.hpd_connected=1, once=1)
+for _w40_svc in dijun_ring0_audio_arbiter; do
     param set ohos.ctl.start "$_w40_svc" 2>/dev/null || true
 done
 if [ -d /vendor/etc/dijun-apps ] && [ -d /data/service/el1/public/dijun_hap_installd/inbox ]; then
-    for _pair in         "com.dijun.euicclpa:DijunEuiccLpa.hap"         "com.dijun.agent:DijunAgent.hap"         "com.dijun.sideloadstore:DijunSideloadStore.hap"         "com.dijun.linux.viewport:DijunLinuxViewport.hap" \
+    for _pair in         "com.dijun.euicclpa:DijunEuiccLpa.hap"         "com.dijun.sideloadstore:DijunSideloadStore.hap"         "com.dijun.linux.viewport:DijunLinuxViewport.hap" \
         "com.dijun.torchpanel:DijunTorchPanel.hap"; do
         _pkg="${_pair%%:*}"
         _hap="${_pair#*:}"

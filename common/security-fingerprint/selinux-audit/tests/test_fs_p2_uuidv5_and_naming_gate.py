@@ -155,7 +155,7 @@ class TestFsP2Uuidv5AndNamingGate(unittest.TestCase):
             "kernel/arch/arm64/boot/dts/xring/O1_asic.dts",
             "bsp/display-vdi/xring-o1/dpu.cpp",
             "bsp/stage1-boot/dijun-stage1-boot.c",
-            "src/uniohos-recovery/ui/main.c",
+            "src/paeoniaos-recovery/ui/main.c",
         ):
             self.assertEqual(fsp2.validate_four_layer_identity(ok_path), [], f"False positive on {ok_path}")
 

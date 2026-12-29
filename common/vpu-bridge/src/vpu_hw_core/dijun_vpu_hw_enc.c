@@ -2028,14 +2028,658 @@ int dijun_vpu_hw_enc_smoke_once(const struct dijun_vpu_hw_ops *hw)
     return dijun_vpu_hw_enc_smoke_once_diag(hw, NULL);
 }
 
+/* ============================================================================
+ * Wave C2 (CAM-S4): High-Spec Spec/Budget Guard, dijun_xring_thermd (DTPC-v1)
+ * Hard Thermal Protection, and SpatialDap Vision RPU Encoder Injection Helpers.
+ *
+ * Pure POSIX file I/O (open/fstat/read/close with O_NOFOLLOW) — zero sockets,
+ * zero IPC, zero abort/assert/exit/chmod/emutls, zero env-var thermal bypass.
+ * ============================================================================ */
+
+static int enc_parse_u64_strict(const char *s, size_t n, uint64_t *out)
+{
+    if (!s || n == 0u || !out) return -EINVAL;
+    uint64_t val = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return -EINVAL;
+        uint64_t d = (uint64_t)(c - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return -EOVERFLOW;
+        val = val * 10ULL + d;
+    }
+    *out = val;
+    return 0;
+}
+
+static int enc_parse_i32_strict(const char *s, size_t n, int32_t *out)
+{
+    if (!s || n == 0u || !out) return -EINVAL;
+    size_t i = 0u;
+    int neg = 0;
+    if (s[0] == '-') {
+        neg = 1;
+        i = 1u;
+    } else if (s[0] == '+') {
+        i = 1u;
+    }
+    if (i >= n) return -EINVAL;
+    uint64_t mag = 0u;
+    if (enc_parse_u64_strict(s + i, n - i, &mag) != 0) return -EINVAL;
+    if (neg) {
+        if (mag > 2147483648ULL) return -EOVERFLOW;
+        *out = (mag == 2147483648ULL) ? INT32_MIN : -(int32_t)mag;
+    } else {
+        if (mag > 2147483647ULL) return -EOVERFLOW;
+        *out = (int32_t)mag;
+    }
+    return 0;
+}
+
+int dijun_vpu_enc_validate_spec_and_budget(uint32_t width, uint32_t height,
+                                           uint32_t fps, uint32_t bitrate_bps,
+                                           uint32_t color_fmt, uint32_t stride_bytes,
+                                           uint32_t slice_height,
+                                           uint64_t *out_frame_bytes)
+{
+    if (out_frame_bytes) *out_frame_bytes = 0u;
+    int is_rgb32 = (int)dijun_vpu_fmt_is_rgb32(color_fmt);
+    uint32_t max_dim = (width >= height) ? width : height;
+    uint32_t min_dim = (width <= height) ? width : height;
+    if (width < 16u || height < 16u ||
+        max_dim > DIJUN_VPU_ENC_MAX_WIDTH || min_dim > DIJUN_VPU_ENC_MAX_HEIGHT) {
+        return -EINVAL;
+    }
+    if (!is_rgb32 && ((width & 1u) != 0u || (height & 1u) != 0u)) {
+        return -EINVAL;
+    }
+    if (fps == 0u || fps > DIJUN_VPU_ENC_MAX_FPS) {
+        return -EINVAL;
+    }
+    if (bitrate_bps > DIJUN_VPU_MAX_BITRATE_BPS_V2) {
+        return -EINVAL;
+    }
+    uint64_t mb_w = ((uint64_t)width + 15ULL) / 16ULL;
+    uint64_t mb_h = ((uint64_t)height + 15ULL) / 16ULL;
+    uint64_t mbpf = mb_w * mb_h;
+    uint64_t mbps = mbpf * (uint64_t)fps;
+    if (mbpf > (uint64_t)DIJUN_VPU_ENC_MAX_MB_PER_FRAME ||
+        mbps > (uint64_t)DIJUN_VPU_ENC_MAX_MB_PER_SEC) {
+        return -ERANGE;
+    }
+    uint64_t bpp = is_rgb32 ? 4ULL : (dijun_vpu_fmt_is_p010(color_fmt) ? 2ULL : 1ULL);
+    uint64_t min_row = (uint64_t)width * bpp;
+    uint64_t eff_stride = stride_bytes
+                              ? (uint64_t)stride_bytes
+                              : (uint64_t)dijun_vpu_aligned_stride_bytes(width, color_fmt);
+    uint64_t eff_slice = slice_height
+                             ? (uint64_t)slice_height
+                             : (uint64_t)((height + 15u) & ~15u);
+    if (eff_stride < min_row || eff_slice < (uint64_t)height) {
+        return -EINVAL;
+    }
+    if (eff_slice > UINT64_MAX / eff_stride) {
+        return -EOVERFLOW;
+    }
+    uint64_t y_bytes = eff_stride * eff_slice;
+    uint64_t frame_bytes = y_bytes;
+    if (!is_rgb32) {
+        if (y_bytes > UINT64_MAX / 3ULL) {
+            return -EOVERFLOW;
+        }
+        frame_bytes = (y_bytes * 3ULL) / 2ULL;
+    }
+    if (frame_bytes > (uint64_t)DIJUN_VPU_ENC_MAX_FRAME_BYTES) {
+        return -ERANGE;
+    }
+    if (out_frame_bytes) *out_frame_bytes = frame_bytes;
+    return 0;
+}
+
+static uint64_t thermal_mono_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+int dijun_vpu_hw_thermal_set_path(struct dijun_vpu_hw_ctx *ctx, const char *path)
+{
+    if (!ctx) return -EINVAL;
+    /* Production lock: arbitrary path redirection is restricted to in-process preflight/tests. */
+    if (!ctx->in_process_preflight) return -EPERM;
+    if (path && path[0] != '\0') {
+        if (path[0] != '/' || strlen(path) >= sizeof(ctx->thermal_ceiling_path) ||
+            strstr(path, "..") != NULL ||
+            strncmp(path, "/dev/", 5u) == 0 ||
+            strncmp(path, "/proc/", 6u) == 0) {
+            return -EINVAL;
+        }
+    }
+    pthread_mutex_lock(&ctx->thermal_mu);
+    if (path && path[0] != '\0') {
+        snprintf(ctx->thermal_ceiling_path, sizeof(ctx->thermal_ceiling_path), "%s", path);
+    } else {
+        snprintf(ctx->thermal_ceiling_path, sizeof(ctx->thermal_ceiling_path), "%s",
+                 DIJUN_VPU_THERMAL_CEILING_DEFAULT);
+    }
+    /* Path switch starts from a clean snapshot (no cross-file L4 bleed in tests). */
+    ctx->thermal_has_injected = 0;
+    memset(&ctx->thermal_snap, 0, sizeof(ctx->thermal_snap));
+    ctx->thermal_last_mtime_sec = 0;
+    ctx->thermal_last_mtime_nsec = 0;
+    ctx->thermal_last_ino = 0u;
+    ctx->thermal_last_size = 0u;
+    ctx->thermal_last_check_ns = 0u;
+    ctx->thermal_last_enoent = 0;
+    pthread_mutex_unlock(&ctx->thermal_mu);
+    return 0;
+}
+
+int dijun_vpu_hw_thermal_set_snapshot(struct dijun_vpu_hw_ctx *ctx,
+                                      const struct dijun_vpu_thermal_snapshot *snap)
+{
+    if (!ctx || !snap) return -EINVAL;
+    /* Production lock: synthetic snapshot injection is restricted to in-process preflight/tests. */
+    if (!ctx->in_process_preflight) return -EPERM;
+    if (snap->proto_version != 1u || snap->overall_level < 0 || snap->overall_level > 4) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&ctx->thermal_mu);
+    ctx->thermal_snap = *snap;
+    ctx->thermal_snap.valid = 1u;
+    ctx->thermal_has_injected = 1;
+    pthread_mutex_unlock(&ctx->thermal_mu);
+    return 0;
+}
+
+void dijun_vpu_hw_thermal_clear_snapshot(struct dijun_vpu_hw_ctx *ctx)
+{
+    if (!ctx || !ctx->in_process_preflight) return;
+    pthread_mutex_lock(&ctx->thermal_mu);
+    ctx->thermal_has_injected = 0;
+    memset(&ctx->thermal_snap, 0, sizeof(ctx->thermal_snap));
+    ctx->thermal_last_mtime_sec = 0;
+    ctx->thermal_last_mtime_nsec = 0;
+    ctx->thermal_last_ino = 0u;
+    ctx->thermal_last_size = 0u;
+    ctx->thermal_last_check_ns = 0u;
+    ctx->thermal_last_enoent = 0;
+    pthread_mutex_unlock(&ctx->thermal_mu);
+}
+
+int dijun_vpu_hw_thermal_parse_text(const char *text, size_t len,
+                                    struct dijun_vpu_thermal_snapshot *out)
+{
+    if (!text || len == 0u || len > 8192u || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    int saw_proto = 0;
+    int saw_alive = 0;
+    int saw_level = 0;
+    size_t pos = 0u;
+
+    while (pos < len) {
+        size_t eol = pos;
+        while (eol < len && text[eol] != '\n') {
+            if (text[eol] == '\0') return -EPROTO;
+            eol++;
+        }
+        size_t llen = eol - pos;
+        if (llen > 0u && text[pos + llen - 1u] == '\r') llen--;
+        if (llen > 0u && llen < 256u) {
+            const char *line = text + pos;
+            if (line[0] != '#') {
+                const char *eq = (const char *)memchr(line, '=', llen);
+                if (!eq) return -EPROTO;
+                size_t klen = (size_t)(eq - line);
+                const char *val = eq + 1;
+                size_t vlen = llen - klen - 1u;
+                uint64_t uval = 0u;
+                int32_t ival = 0;
+                if (klen == 13u && memcmp(line, "proto_version", 13u) == 0) {
+                    if (enc_parse_u64_strict(val, vlen, &uval) != 0 || uval != 1ULL) {
+                        return -EPROTO;
+                    }
+                    out->proto_version = 1u;
+                    saw_proto = 1;
+                } else if (klen == 12u && memcmp(line, "thermd_alive", 12u) == 0) {
+                    if (enc_parse_u64_strict(val, vlen, &uval) != 0 || uval > 1ULL) {
+                        return -EPROTO;
+                    }
+                    out->thermd_alive = (uint8_t)uval;
+                    saw_alive = 1;
+                } else if (klen == 13u && memcmp(line, "overall_level", 13u) == 0) {
+                    if (enc_parse_i32_strict(val, vlen, &ival) != 0 || ival < 0 || ival > 4) {
+                        return -EPROTO;
+                    }
+                    out->overall_level = (int)ival;
+                    saw_level = 1;
+                } else if (klen == 11u && memcmp(line, "soc_temp_mc", 11u) == 0) {
+                    if (enc_parse_i32_strict(val, vlen, &ival) != 0 ||
+                        ival < -50000 || ival > 200000) {
+                        return -EPROTO;
+                    }
+                    out->soc_temp_mc = ival;
+                } else if (klen == 12u && memcmp(line, "skin_temp_mc", 12u) == 0) {
+                    if (enc_parse_i32_strict(val, vlen, &ival) != 0 ||
+                        ival < -50000 || ival > 200000) {
+                        return -EPROTO;
+                    }
+                    out->skin_temp_mc = ival;
+                } else if (klen == 12u && memcmp(line, "batt_temp_mc", 12u) == 0) {
+                    if (enc_parse_i32_strict(val, vlen, &ival) != 0 ||
+                        ival < -50000 || ival > 200000) {
+                        return -EPROTO;
+                    }
+                    out->batt_temp_mc = ival;
+                } else if (klen == 3u && memcmp(line, "seq", 3u) == 0) {
+                    if (enc_parse_u64_strict(val, vlen, &uval) != 0) return -EPROTO;
+                    out->seq = uval;
+                } else if (klen == 12u && memcmp(line, "timestamp_ms", 12u) == 0) {
+                    if (enc_parse_u64_strict(val, vlen, &uval) != 0) return -EPROTO;
+                    out->timestamp_ms = uval;
+                }
+            }
+        }
+        pos = (eol < len) ? (eol + 1u) : len;
+    }
+
+    if (!saw_proto || !saw_alive || !saw_level) {
+        return -EPROTO;
+    }
+    out->valid = 1u;
+    return 0;
+}
+
+static void thermal_refresh_from_disk_locked(struct dijun_vpu_hw_ctx *ctx, int force_refresh)
+{
+    if (!ctx || ctx->thermal_has_injected || ctx->thermal_ceiling_path[0] == '\0') {
+        return;
+    }
+    uint64_t now_ns = thermal_mono_ns();
+    if (!force_refresh && ctx->thermal_last_enoent &&
+        now_ns >= ctx->thermal_last_check_ns &&
+        (now_ns - ctx->thermal_last_check_ns) < 50000000ULL) {
+        /* 50ms ENOENT retry throttle avoids per-frame open/stat syscalls when thermd is absent. */
+        return;
+    }
+
+    const char *use_path = ctx->thermal_ceiling_path;
+    struct stat st;
+    if (stat(use_path, &st) != 0) {
+        if (errno == ENOENT && strcmp(use_path, DIJUN_VPU_THERMAL_CEILING_DEFAULT) == 0) {
+            use_path = DIJUN_VPU_THERMAL_CEILING_MIRROR;
+            if (stat(use_path, &st) != 0) {
+                if (errno == ENOENT) {
+                    ctx->thermal_last_enoent = 1;
+                    ctx->thermal_last_check_ns = now_ns;
+                }
+                return;
+            }
+        } else {
+            if (errno == ENOENT) {
+                ctx->thermal_last_enoent = 1;
+                ctx->thermal_last_check_ns = now_ns;
+            }
+            return;
+        }
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 8192) {
+        return;
+    }
+    if (!force_refresh && ctx->thermal_snap.valid && !ctx->thermal_last_enoent &&
+        (uint64_t)st.st_ino == ctx->thermal_last_ino &&
+        (int64_t)st.st_mtim.tv_sec == ctx->thermal_last_mtime_sec &&
+        (int64_t)st.st_mtim.tv_nsec == ctx->thermal_last_mtime_nsec &&
+        (uint64_t)st.st_size == ctx->thermal_last_size) {
+        ctx->thermal_last_check_ns = now_ns;
+        return;
+    }
+
+    int fd = open(use_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            ctx->thermal_last_enoent = 1;
+            ctx->thermal_last_check_ns = now_ns;
+        }
+        /* Fail-closed: keep prior valid snapshot on transient open error. */
+        return;
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 || fst.st_size > 8192) {
+        close(fd);
+        return;
+    }
+    char buf[8192];
+    size_t want = (size_t)fst.st_size;
+    size_t got = 0u;
+    while (got < want) {
+        ssize_t n = read(fd, buf + got, want - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got == 0u) return;
+
+    ctx->thermal_disk_reads++;
+    ctx->thermal_last_check_ns = now_ns;
+    ctx->thermal_last_enoent = 0;
+
+    struct dijun_vpu_thermal_snapshot parsed;
+    if (dijun_vpu_hw_thermal_parse_text(buf, got, &parsed) == 0) {
+        ctx->thermal_snap = parsed;
+        ctx->thermal_last_ino = (uint64_t)fst.st_ino;
+        ctx->thermal_last_mtime_sec = (int64_t)fst.st_mtim.tv_sec;
+        ctx->thermal_last_mtime_nsec = (int64_t)fst.st_mtim.tv_nsec;
+        ctx->thermal_last_size = (uint64_t)fst.st_size;
+    }
+    /* Torn/corrupt payload keeps prior valid snapshot intact (fail-closed). */
+}
+
+static enum dijun_vpu_thermal_action thermal_eval_locked(
+    struct dijun_vpu_hw_ctx *ctx,
+    uint32_t width, uint32_t height,
+    uint32_t req_fps, uint32_t req_bitrate_bps,
+    int force_refresh,
+    uint32_t *out_eff_fps, uint32_t *out_eff_bitrate_bps)
+{
+    uint32_t eff_fps = req_fps ? req_fps : 30u;
+    uint32_t eff_br = req_bitrate_bps;
+    thermal_refresh_from_disk_locked(ctx, force_refresh);
+    const struct dijun_vpu_thermal_snapshot s = ctx->thermal_snap;
+    enum dijun_vpu_thermal_action act = DIJUN_VPU_THERM_ACTION_NONE;
+
+    if (s.valid && s.thermd_alive) {
+        uint32_t max_dim = (width >= height) ? width : height;
+        uint32_t min_dim = (width <= height) ? width : height;
+        uint64_t px = (uint64_t)width * (uint64_t)height;
+        int is_8k = (max_dim > 4096u || min_dim > 2304u || px > 4096ULL * 2304ULL) ? 1 : 0;
+        int is_4k = (!is_8k && (max_dim >= 3840u || min_dim >= 2160u || px >= 3840ULL * 2160ULL)) ? 1 : 0;
+
+        if (s.overall_level >= 4 || s.soc_temp_mc >= 90000 ||
+            s.skin_temp_mc >= 48000 || s.batt_temp_mc >= 48000) {
+            act = DIJUN_VPU_THERM_ACTION_STOP_RECORDING;
+            eff_fps = 0u;
+            eff_br = 0u;
+            ctx->thermal_stops++;
+        } else if (s.overall_level >= 3 || s.soc_temp_mc >= 82000 ||
+                   s.skin_temp_mc >= 45000) {
+            act = DIJUN_VPU_THERM_ACTION_THROTTLE_FPS;
+            uint32_t br_cap = 60000000u;
+            uint32_t fps_cap = is_8k ? 24u : (is_4k ? 60u : 120u);
+            if (eff_br == 0u || eff_br > br_cap) eff_br = br_cap;
+            if (eff_fps > fps_cap) eff_fps = fps_cap;
+            ctx->thermal_throttles++;
+        } else if (s.overall_level >= 2 || s.soc_temp_mc >= 75000 ||
+                   s.skin_temp_mc >= 43000) {
+            act = DIJUN_VPU_THERM_ACTION_CLAMP_BITRATE;
+            uint32_t br_cap = 120000000u;
+            if (eff_br == 0u || eff_br > br_cap) eff_br = br_cap;
+            ctx->thermal_clamps++;
+        }
+    }
+
+    ctx->thermal_last_action = (uint32_t)act;
+    ctx->thermal_last_eff_bitrate = eff_br;
+    ctx->thermal_last_eff_fps = eff_fps;
+    if (out_eff_fps) *out_eff_fps = eff_fps;
+    if (out_eff_bitrate_bps) *out_eff_bitrate_bps = eff_br;
+    return act;
+}
+
+enum dijun_vpu_thermal_action dijun_vpu_hw_thermal_eval(
+    struct dijun_vpu_hw_ctx *ctx,
+    uint32_t width, uint32_t height,
+    uint32_t req_fps, uint32_t req_bitrate_bps,
+    uint32_t *out_eff_fps, uint32_t *out_eff_bitrate_bps)
+{
+    uint32_t eff_fps = req_fps ? req_fps : 30u;
+    uint32_t eff_br = req_bitrate_bps;
+    if (out_eff_fps) *out_eff_fps = eff_fps;
+    if (out_eff_bitrate_bps) *out_eff_bitrate_bps = eff_br;
+    if (!ctx) return DIJUN_VPU_THERM_ACTION_NONE;
+
+    pthread_mutex_lock(&ctx->thermal_mu);
+    enum dijun_vpu_thermal_action act = thermal_eval_locked(
+        ctx, width, height, req_fps, req_bitrate_bps, 0, out_eff_fps, out_eff_bitrate_bps);
+    pthread_mutex_unlock(&ctx->thermal_mu);
+    return act;
+}
+
+int dijun_vpu_hw_thermal_query(struct dijun_vpu_hw_ctx *ctx,
+                               struct dijun_vpu_hw_session *sess,
+                               struct dijun_vpu_thermal_state_resp *out)
+{
+    if (!ctx || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    uint32_t q_w = sess ? sess->width : 3840u;
+    uint32_t q_h = sess ? sess->height : 2160u;
+    uint32_t q_fps = sess ? (sess->target_req_fps ? sess->target_req_fps : (sess->fps ? sess->fps : 30u)) : 60u;
+    uint32_t q_br = sess ? (sess->target_req_bitrate ? sess->target_req_bitrate : sess->bitrate) : 120000000u;
+
+    uint32_t eff_fps = q_fps;
+    uint32_t eff_br = q_br;
+    pthread_mutex_lock(&ctx->thermal_mu);
+    enum dijun_vpu_thermal_action act = thermal_eval_locked(
+        ctx, q_w, q_h, q_fps, q_br, 1, &eff_fps, &eff_br);
+    const struct dijun_vpu_thermal_snapshot s = ctx->thermal_snap;
+    pthread_mutex_unlock(&ctx->thermal_mu);
+
+    out->action = (uint32_t)act;
+    out->valid = s.valid;
+    out->thermd_alive = s.thermd_alive;
+    out->overall_level = s.overall_level;
+    out->soc_temp_mc = s.soc_temp_mc;
+    out->skin_temp_mc = s.skin_temp_mc;
+    out->batt_temp_mc = s.batt_temp_mc;
+    out->eff_bitrate_bps = eff_br;
+    out->eff_fps = eff_fps;
+    if (act == DIJUN_VPU_THERM_ACTION_STOP_RECORDING) {
+        out->flags = DIJUN_VPU_FLAG_EOS | DIJUN_VPU_FLAG_THERMAL_STOP;
+    } else if (act == DIJUN_VPU_THERM_ACTION_CLAMP_BITRATE ||
+               act == DIJUN_VPU_THERM_ACTION_THROTTLE_FPS) {
+        out->flags = DIJUN_VPU_FLAG_THERMAL_THROTTLED;
+    }
+    return 0;
+}
+
+int dijun_vpu_hw_enc_set_dyn_hdr_rpu(struct dijun_vpu_hw_session *sess,
+                                  uint8_t profile,
+                                  const uint8_t *rpu_buf, size_t rpu_len,
+                                  int verify_crc)
+{
+    if (!sess || !rpu_buf || rpu_len == 0u) return -EINVAL;
+    if (!sess->is_encoder || sess->codec_type != DIJUN_VPU_CODEC_HEVC) {
+        return -ENOTSUP;
+    }
+    pthread_mutex_lock(&sess->op_mu);
+    if (sess->hw_dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_NONE ||
+        sess->hw_dyn_hdr_profile == 0xFFu) {
+        pthread_mutex_unlock(&sess->op_mu);
+        return -ENOTSUP;
+    }
+    if (profile != 0u && profile != sess->hw_dyn_hdr_profile) {
+        pthread_mutex_unlock(&sess->op_mu);
+        return -EPROTO;
+    }
+    uint8_t tmp[DIJUN_VPU_MAX_RPU_BYTES];
+    size_t enc_len = 0u;
+    int rc = dijun_vpu_rpu_encapsulate_nal62(rpu_buf, rpu_len, sess->hw_dyn_hdr_profile,
+                                             verify_crc, tmp, sizeof(tmp), &enc_len);
+    if (rc == 0) {
+        memcpy(sess->hw_dyn_hdr_pending_rpu, tmp, enc_len);
+        sess->hw_dyn_hdr_pending_rpu_len = (uint32_t)enc_len;
+        sess->hw_dyn_hdr_has_pending_rpu = 1u;
+    } else {
+        /* Never leave stale RPU armed after a failed stage/validation call. */
+        sess->hw_dyn_hdr_has_pending_rpu = 0u;
+        sess->hw_dyn_hdr_pending_rpu_len = 0u;
+    }
+    pthread_mutex_unlock(&sess->op_mu);
+    return rc;
+}
+
+static int try_init_oss_enc_session(struct dijun_vpu_hw_ctx *ctx,
+                                    struct dijun_vpu_hw_session *sess,
+                                    int *out_attempted)
+{
+    *out_attempted = 0;
+    if (!ctx || !sess || !ctx->oss_ctx) return -ENOSYS;
+    struct dijun_vpu_engine_config ecfg;
+    if (dijun_vpu_oss_ctx_get_config(ctx->oss_ctx, &ecfg) != 0) return -EINVAL;
+    if (dijun_vpu_oss_select_enc_route(&ecfg) != DIJUN_VPU_ROUTE_OSS) return 0;
+
+    *out_attempted = 1;
+    enum dijun_vpu_route_decision neg_route = DIJUN_VPU_ROUTE_STOCK;
+    char neg_reason[DIJUN_VPU_OSS_REASON_MAX];
+    memset(neg_reason, 0, sizeof(neg_reason));
+    int neg_rc = dijun_vpu_oss_enc_negotiate_caps(
+        &ecfg, sess->codec_type, sess->width, sess->height,
+        sess->fps ? sess->fps : 30u, sess->bitrate, sess->hw_dyn_hdr_profile,
+        &neg_route, neg_reason, sizeof(neg_reason));
+    if (neg_rc < 0) {
+        dijun_vpu_oss_ctx_record_reject(ctx->oss_ctx, neg_reason[0] ? neg_reason : "enc_oss_reject");
+        dijun_vpu_hw_logf(ctx, "enc_oss_negotiate_reject: %ux%u@%u br=%u dyn_hdr=%u rc=%d reason=%s",
+                          sess->width, sess->height, sess->fps, sess->bitrate,
+                          (unsigned)sess->hw_dyn_hdr_profile, neg_rc, neg_reason);
+        return neg_rc;
+    }
+    if (neg_route == DIJUN_VPU_ROUTE_FALLBACK_STK) {
+        dijun_vpu_oss_ctx_record_fallback(ctx->oss_ctx, neg_reason[0] ? neg_reason : "enc_oss_fallback_stock");
+        dijun_vpu_hw_logf(ctx, "enc_oss_fallback_stock: %ux%u@%u br=%u dyn_hdr=%u reason=%s",
+                          sess->width, sess->height, sess->fps, sess->bitrate,
+                          (unsigned)sess->hw_dyn_hdr_profile, neg_reason);
+        return 1;
+    }
+
+    struct dijun_vpu_oss_enc_cfg ocfg;
+    memset(&ocfg, 0, sizeof(ocfg));
+    ocfg.codec_type = sess->codec_type;
+    /* Single-owner rule: SW normalizer converts NV21->NV12 & P010_VU->P010 once;
+     * OSS encoder always receives canonical NV12 / P010 (prevents double UV swap
+     * on HEVC and H.264+NV21 -EINVAL hard-fail). */
+    ocfg.pix_fmt = (sess->bit_depth == 10u) ? DIJUN_VPU_OSS_FMT_P010 : DIJUN_VPU_OSS_FMT_NV12;
+    uint8_t hmode_stock = (sess->create_flags & DIJUN_VPU_FLAG_HDR_HLG) ? 2u :
+                          ((sess->create_flags & DIJUN_VPU_FLAG_HDR_PQ) ? 1u : 0u);
+    if (sess->hw_vui_present) {
+        if (sess->hw_vui_transfer == 18u) hmode_stock = 2u;
+        else if (sess->hw_vui_transfer == 16u) hmode_stock = 1u;
+    }
+    uint8_t vivid = ((sess->create_flags & DIJUN_VPU_FLAG_HDR_VIVID) || sess->hw_hdr_vivid) ? 1u : 0u;
+    if (sess->codec_type == DIJUN_VPU_CODEC_HEVC) {
+        if (hmode_stock == 2u) {
+            ocfg.hdr_mode = vivid ? DIJUN_VPU_OSS_HDR_VIVID_HLG : DIJUN_VPU_OSS_HDR_HLG;
+        } else if (hmode_stock == 1u) {
+            ocfg.hdr_mode = vivid ? DIJUN_VPU_OSS_HDR_VIVID_PQ : DIJUN_VPU_OSS_HDR_HDR10_PQ;
+        } else {
+            ocfg.hdr_mode = DIJUN_VPU_OSS_HDR_SDR_BT709;
+            vivid = 0u;
+        }
+    } else {
+        ocfg.hdr_mode = DIJUN_VPU_OSS_HDR_SDR_BT709;
+        hmode_stock = 0u;
+        vivid = 0u;
+    }
+    ocfg.width = sess->width;
+    ocfg.height = sess->height;
+    ocfg.target_bitrate_bps = sess->bitrate;
+    ocfg.fps_num = sess->fps ? sess->fps : 30u;
+    ocfg.fps_den = 1u;
+    ocfg.gop_size = sess->gop ? sess->gop : 30u;
+    ocfg.rc_mode = (sess->create_flags & DIJUN_VPU_FLAG_ENC_VBR)
+                       ? DIJUN_VPU_OSS_RC_VBR
+                       : ecfg.enc_rc_mode;
+    ocfg.qp_min = ecfg.enc_qp_min;
+    ocfg.qp_max = ecfg.enc_qp_max;
+    ocfg.init_qp = 0xFFu;
+    ocfg.low_latency = (ocfg.rc_mode == DIJUN_VPU_OSS_RC_LOW_LATENCY);
+    ocfg.mock_mode = (ctx->in_process_preflight != 0);
+    ocfg.dyn_hdr_profile = sess->hw_dyn_hdr_profile;
+    ocfg.require_spatial_dap_rpu = (sess->hw_dyn_hdr_profile != DIJUN_DYN_HDR_ENC_PROFILE_NONE);
+
+    dijun_vpu_oss_enc_session_t *os = NULL;
+    int rc = dijun_vpu_oss_enc_open(ctx->oss_ctx, &ocfg, &os);
+    if (rc == 0 && os) {
+        sess->oss_enc = os;
+        sess->enc_engine = DIJUN_ENC_ENGINE_OSS_VCMD;
+        sess->hw_vbr_enabled = (ocfg.rc_mode == DIJUN_VPU_OSS_RC_VBR) ? 1 : 0;
+        sess->hw_hdr_mode = hmode_stock;
+        sess->hw_hdr_vivid = vivid;
+        sess->hw_force_next_idr = 0;
+        return 0;
+    }
+    if (ecfg.fallback_stock != 0u && dijun_vpu_oss_is_fallback_eligible(rc)) {
+        dijun_vpu_oss_ctx_record_fallback(ctx->oss_ctx, "enc_oss_fallback_stock");
+        dijun_vpu_hw_logf(ctx, "enc_oss_fallback_stock: %ux%u@%u rc=%d reason=enc_oss_fallback_stock",
+                          sess->width, sess->height, sess->fps, rc);
+        return 1; /* Signal clean fallback to stock VC8000E */
+    }
+    return (rc < 0) ? rc : -EIO;
+}
+
 int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu_hw_session *sess)
 {
-    if (!ctx || !sess || !ctx->hw_venc_usable ||
-        !ctx->hw_ops.vcenc_init || !ctx->hw_ops.ewl_malloc_linear) {
-        return -ENODEV;
-    }
+    if (!ctx || !sess) return -EINVAL;
     if (sess->codec_type != DIJUN_VPU_CODEC_AVC && sess->codec_type != DIJUN_VPU_CODEC_HEVC) {
         return -EINVAL;
+    }
+    uint64_t budget_bytes = 0u;
+    int spec_rc = dijun_vpu_enc_validate_spec_and_budget(
+        sess->width, sess->height, sess->fps ? sess->fps : 30u, sess->bitrate,
+        sess->color_format, sess->stride_bytes, sess->slice_height, &budget_bytes);
+    if (spec_rc != 0) {
+        dijun_vpu_hw_logf(ctx, "enc_spec_reject: %ux%u@%u br=%u fmt=%u rc=%d",
+                          sess->width, sess->height, sess->fps, sess->bitrate,
+                          sess->color_format, spec_rc);
+        return spec_rc;
+    }
+    if (sess->hw_dyn_hdr_profile != DIJUN_DYN_HDR_ENC_PROFILE_NONE) {
+        int dyn_hdr_rc = dijun_vpu_dyn_hdr_validate_enc_cfg(
+            sess->codec_type, sess->color_format, sess->bit_depth,
+            sess->width, sess->height, sess->hw_dyn_hdr_profile,
+            sess->hw_vui_primaries, sess->hw_vui_transfer,
+            sess->hw_vui_matrix, sess->hw_vui_full_range);
+        if (dyn_hdr_rc != 0) {
+            dijun_vpu_hw_logf(ctx, "enc_dyn_hdr_reject: profile=%u codec=%u fmt=%u bd=%u %ux%u vui=%u/%u/%u/%u rc=%d",
+                              (unsigned)sess->hw_dyn_hdr_profile, sess->codec_type,
+                              sess->color_format, sess->bit_depth, sess->width, sess->height,
+                              (unsigned)sess->hw_vui_primaries, (unsigned)sess->hw_vui_transfer,
+                              (unsigned)sess->hw_vui_matrix, (unsigned)sess->hw_vui_full_range,
+                              dyn_hdr_rc);
+            return dyn_hdr_rc;
+        }
+    }
+    uint32_t th_fps = sess->target_req_fps ? sess->target_req_fps : (sess->fps ? sess->fps : 30u);
+    uint32_t th_br = sess->target_req_bitrate ? sess->target_req_bitrate : sess->bitrate;
+    pthread_mutex_lock(&ctx->thermal_mu);
+    enum dijun_vpu_thermal_action th_act = thermal_eval_locked(
+        ctx, sess->width, sess->height, th_fps, th_br, 1, &th_fps, &th_br);
+    pthread_mutex_unlock(&ctx->thermal_mu);
+    if (th_act == DIJUN_VPU_THERM_ACTION_STOP_RECORDING) {
+        dijun_vpu_hw_logf(ctx, "enc_thermal_init_stop: %ux%u@%u br=%u",
+                          sess->width, sess->height, sess->fps, sess->bitrate);
+        return -ESHUTDOWN;
+    }
+    if (th_act == DIJUN_VPU_THERM_ACTION_CLAMP_BITRATE ||
+        th_act == DIJUN_VPU_THERM_ACTION_THROTTLE_FPS) {
+        sess->fps = th_fps;
+        sess->bitrate = th_br;
+        dijun_vpu_hw_logf(ctx, "enc_thermal_init_clamp: act=%u %ux%u eff_fps=%u eff_br=%u",
+                          (unsigned)th_act, sess->width, sess->height, th_fps, th_br);
+    }
+    int oss_attempted = 0;
+    int oss_rc = try_init_oss_enc_session(ctx, sess, &oss_attempted);
+    if (oss_attempted) {
+        if (oss_rc == 0) return 0;
+        if (oss_rc < 0) return oss_rc;
+    }
+    if (!ctx->hw_venc_usable ||
+        !ctx->hw_ops.vcenc_init || !ctx->hw_ops.ewl_malloc_linear) {
+        return -ENODEV;
     }
 
     uint32_t vc_codec = (sess->codec_type == DIJUN_VPU_CODEC_HEVC)
@@ -2093,7 +2737,7 @@ int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
     uint64_t yuv_bytes64 = (uint64_t)hw_stride_b * (uint64_t)sess->slice_height * 3ULL / 2ULL;
     sess->hw_bs_mem.mem_type = DIJUN_EWL_MEM_TYPE_OUT_STRM;
     sess->hw_yuv_mem.mem_type = DIJUN_EWL_MEM_TYPE_IN_SURFACE;
-    if (ewl && yuv_bytes64 <= 0x10000000ULL &&
+    if (ewl && yuv_bytes64 <= (uint64_t)DIJUN_VPU_ENC_MAX_FRAME_BYTES &&
         setup_gop_config_v2(&ctx->hw_ops, vc_codec, hw_id, sess->gop,
                             &sess->hw_gop_pic_cfg, &sess->hw_gop_special_cfg,
                             &sess->hw_gop_cfg_offset, sess->hw_gop_cfg_blob) == 0 &&
@@ -2159,6 +2803,12 @@ int dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
 void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu_hw_session *sess)
 {
     if (!ctx || !sess) return;
+    if (sess->oss_enc) {
+        dijun_vpu_oss_enc_close(sess->oss_enc);
+        sess->oss_enc = NULL;
+        sess->enc_engine = DIJUN_ENC_ENGINE_SW_CAVLC;
+        return;
+    }
     if (sess->hw_vc_inst && sess->hw_strm_started && ctx->hw_ops.vcenc_strm_end) {
         uint8_t *dummy_in  = sess->hw_enc_in_buf ? sess->hw_enc_in_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_IN_ALLOC_BYTES);
         uint8_t *dummy_out = sess->hw_enc_out_buf ? sess->hw_enc_out_buf : (uint8_t *)calloc(1u, DIJUN_VCENC_OUT_ALLOC_BYTES);
@@ -2241,11 +2891,19 @@ void dijun_vpu_hw_enc_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun
 void dijun_vpu_hw_enc_flush(struct dijun_vpu_hw_session *sess)
 {
     if (!sess) return;
+    if (sess->oss_enc) {
+        (void)dijun_vpu_oss_enc_reset(sess->oss_enc);
+        sess->frame_index = 0u;
+        sess->hw_force_next_idr = 1;
+        return;
+    }
     sess->sw_h264.has_ref = 0;
     sess->sw_h264.frame_num = 0u;
     sess->frame_index = 0u;
     sess->hw_frames_since_idr = 0u;
     sess->hw_force_next_idr = 1;
+    sess->hw_dyn_hdr_has_pending_rpu = 0u;
+    sess->hw_dyn_hdr_pending_rpu_len = 0u;
     dijun_vpu_hw_mem_flush_enc_cache(sess);
 }
 
@@ -2289,10 +2947,12 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                                 uint32_t stride_bytes, uint32_t slice_h,
                                 uint32_t fidx, int force_idr,
                                 uint8_t *out_map, size_t eff_cap,
-                                size_t *out_written, int *out_is_idr, int *out_zc_iova)
+                                size_t *out_written, int *out_is_idr, int *out_zc_iova,
+                                int *out_rpu_injected)
 {
     *out_written = 0u;
     *out_zc_iova = 0;
+    if (out_rpu_injected) *out_rpu_injected = 0;
     struct dijun_vpu_hw_ctx *ctx = sess->ctx;
     if (!ctx || sess->enc_engine != DIJUN_ENC_ENGINE_HW_VC8000E ||
         !sess->hw_vc_inst || !sess->hw_bs_mem.virtualAddress ||
@@ -2438,6 +3098,9 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
     } else {
         uint32_t dst_stride_b = dijun_vpu_aligned_stride_bytes(width, hw_fmt);
         size_t need_yuv_mem = (size_t)dst_stride_b * (size_t)sess->slice_height * 3u / 2u;
+        if (need_yuv_mem > (size_t)DIJUN_VPU_ENC_MAX_FRAME_BYTES) {
+            return -ERANGE;
+        }
         /* CAM-HDR-03 defense-in-depth: Reallocate hw_yuv_mem if undersized before ANY memset! */
         if ((!sess->hw_yuv_mem.virtualAddress || sess->hw_yuv_mem.size < need_yuv_mem) &&
             sess->hw_ewl_inst && ctx->hw_ops.ewl_malloc_linear && ctx->hw_ops.ewl_free_linear) {
@@ -2687,6 +3350,30 @@ static int encode_frame_vc8000e(struct dijun_vpu_hw_session *sess,
                         }
                     }
                 }
+                /* Wave C2: Append SpatialDap Vision Profile 8.4/8.1 NAL_UNSPEC62 RPU as suffix NAL
+                 * (preserves VPS/SPS/PPS at offset 0 for OHOS Mpeg4Muxer). Never claim RPU_ATTACHED
+                 * unless bytes were actually appended. */
+                if (out_map && sess->hw_dyn_hdr_profile != DIJUN_DYN_HDR_ENC_PROFILE_NONE &&
+                    sess->hw_dyn_hdr_has_pending_rpu && sess->hw_dyn_hdr_pending_rpu_len > 0u) {
+                    size_t new_au_len = total_au;
+                    int rpu_rc = dijun_vpu_rpu_inject_into_hevc_au(
+                        out_map, total_au, eff_cap,
+                        sess->hw_dyn_hdr_pending_rpu, sess->hw_dyn_hdr_pending_rpu_len,
+                        &new_au_len);
+                    if (rpu_rc != 0) {
+                        sess->hw_dyn_hdr_has_pending_rpu = 0u;
+                        sess->hw_dyn_hdr_pending_rpu_len = 0u;
+                        sess->hw_force_next_idr = 1;
+                        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+                        if (free_enc_out) free(enc_out);
+                        if (free_enc_in)  free(enc_in);
+                        return rpu_rc;
+                    }
+                    total_au = new_au_len;
+                    sess->hw_dyn_hdr_has_pending_rpu = 0u;
+                    sess->hw_dyn_hdr_pending_rpu_len = 0u;
+                    if (out_rpu_injected) *out_rpu_injected = 1;
+                }
                 if (out_map) {
                     dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
                 }
@@ -2724,12 +3411,50 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
 
     if (is_eos && pr->in_bytes_used == 0u) {
         resp->out_flags = DIJUN_VPU_FLAG_EOS;
-        resp->backend_used = (sess->enc_engine == DIJUN_ENC_ENGINE_HW_VC8000E)
-                                 ? DIJUN_VPU_BACKEND_OS4_HW
-                                 : DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
+        if (sess->enc_engine == DIJUN_ENC_ENGINE_OSS_VCMD) {
+            resp->backend_used = DIJUN_VPU_BACKEND_OSS_VCMD;
+        } else if (sess->enc_engine == DIJUN_ENC_ENGINE_HW_VC8000E) {
+            resp->backend_used = DIJUN_VPU_BACKEND_OS4_HW;
+        } else {
+            resp->backend_used = DIJUN_VPU_BACKEND_VCMD_SW_CODEC;
+        }
         return 0;
     }
     if (in_fd < 0 || out_fd < 0) return -EINVAL;
+
+    if (pr->target_fps > DIJUN_VPU_ENC_MAX_FPS ||
+        pr->target_bitrate > DIJUN_VPU_MAX_BITRATE_BPS_V2 ||
+        (pr->target_bitrate > 0u && pr->target_bitrate < DIJUN_VPU_MIN_BITRATE_BPS)) {
+        return -EINVAL;
+    }
+    if (pr->target_fps >= 1u) sess->target_req_fps = pr->target_fps;
+    if (pr->target_bitrate > 0u) sess->target_req_bitrate = pr->target_bitrate;
+
+    struct dijun_vpu_process_req_v2 eff_pr = *pr;
+    uint32_t th_req_fps = sess->target_req_fps ? sess->target_req_fps : (sess->fps ? sess->fps : 30u);
+    uint32_t th_req_br = sess->target_req_bitrate ? sess->target_req_bitrate : sess->bitrate;
+    uint32_t th_eff_fps = th_req_fps;
+    uint32_t th_eff_br = th_req_br;
+    enum dijun_vpu_thermal_action th_act = dijun_vpu_hw_thermal_eval(
+        sess->ctx, width, height, th_req_fps, th_req_br, &th_eff_fps, &th_eff_br);
+    if (th_act == DIJUN_VPU_THERM_ACTION_STOP_RECORDING) {
+        resp->out_flags |= DIJUN_VPU_FLAG_EOS | DIJUN_VPU_FLAG_THERMAL_STOP;
+        resp->backend_used = DIJUN_VPU_BACKEND_NONE;
+        dijun_vpu_hw_logf(sess->ctx, "enc_thermal_stop: sid=%u %ux%u@%u",
+                          sess->session_id, width, height, th_req_fps);
+        return -ESHUTDOWN;
+    }
+    if (th_act == DIJUN_VPU_THERM_ACTION_CLAMP_BITRATE ||
+        th_act == DIJUN_VPU_THERM_ACTION_THROTTLE_FPS) {
+        eff_pr.target_bitrate = th_eff_br;
+        eff_pr.target_fps = th_eff_fps;
+        resp->out_flags |= DIJUN_VPU_FLAG_THERMAL_THROTTLED;
+    } else if (sess->bitrate != th_eff_br || sess->fps != th_eff_fps) {
+        /* Thermal cooldown: restore effective RC targets back to caller target_req_*. */
+        eff_pr.target_bitrate = th_eff_br;
+        eff_pr.target_fps = th_eff_fps;
+    }
+    pr = &eff_pr;
 
     uint32_t hint_fmt = sess->color_format;
     uint32_t hint_stride_b = sess->stride_bytes;
@@ -2757,6 +3482,7 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
     size_t written = 0u;
     int is_idr = 1;
     int zc_iova = 0;
+    int rpu_injected = 0;
     int force_idr = (pr->flags & DIJUN_VPU_FLAG_FORCE_IDR) ? 1 : 0;
     uint32_t eff_slice_h = ((pr->flags & DIJUN_VPU_FLAG_TIGHT_PLANE_H) != 0u)
                                ? height
@@ -2764,11 +3490,154 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
                                       ? sess->slice_height
                                       : ((height + 15u) & ~15u));
 
+    if (sess->enc_engine == DIJUN_ENC_ENGINE_OSS_VCMD && sess->oss_enc) {
+        if (sess->width > DIJUN_VPU_OSS_ENC_MAX_DIM || sess->height > DIJUN_VPU_OSS_ENC_MAX_DIM) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -ENOTSUP;
+        }
+        if ((pr->width != 0u && pr->width != sess->width) ||
+            (pr->height != 0u && pr->height != sess->height) ||
+            sess->width < 16u || sess->height < 16u ||
+            (sess->width & 1u) != 0u || (sess->height & 1u) != 0u) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        if (hint_fmt == DIJUN_VPU_FMT_I420 || dijun_vpu_fmt_is_rgb32(hint_fmt)) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -ENOTSUP;
+        }
+        int fmt_is_p010 = (hint_fmt == DIJUN_VPU_FMT_P010 || hint_fmt == DIJUN_VPU_FMT_P010_VU) ? 1 : 0;
+        int fmt_is_sp8 = (hint_fmt == DIJUN_VPU_FMT_NV12 || hint_fmt == DIJUN_VPU_FMT_NV21) ? 1 : 0;
+        if ((!fmt_is_p010 && !fmt_is_sp8) ||
+            (sess->bit_depth == 10u && !fmt_is_p010) ||
+            (sess->bit_depth != 10u && !fmt_is_sp8)) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        size_t bpp = fmt_is_p010 ? 2u : 1u;
+        uint64_t row_b = (uint64_t)width * (uint64_t)bpp;
+        if (row_b == 0u || (uint64_t)height > (uint64_t)SIZE_MAX / row_b) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        uint64_t y_bytes = row_b * (uint64_t)height;
+        uint64_t uv_bytes = y_bytes / 2u;
+        if (uv_bytes > (uint64_t)SIZE_MAX - y_bytes) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        size_t tight_sz = (size_t)(y_bytes + uv_bytes);
+        if ((size_t)pr->in_offset > SIZE_MAX - tight_sz) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        size_t need_in = (size_t)pr->in_offset + tight_sz;
+        void *in_map = NULL;
+        size_t in_map_sz = 0u;
+        int in_owned_map = 0;
+        rc = map_fd_sess(sess, in_fd, need_in, PROT_READ, &in_map, &in_map_sz, &in_owned_map);
+        if (rc != 0) {
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return rc;
+        }
+        if (in_map_sz < need_in) {
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        size_t avail = in_map_sz - (size_t)pr->in_offset;
+        if (pr->in_bytes_used > 0u && (size_t)pr->in_bytes_used < tight_sz) {
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+            return -EINVAL;
+        }
+        size_t eff_len = (pr->in_bytes_used > 0u && (size_t)pr->in_bytes_used < avail)
+                             ? (size_t)pr->in_bytes_used
+                             : avail;
+        dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
+        if (pr->target_bitrate > 0u || pr->target_fps > 0u) {
+            struct dijun_vpu_engine_config ecfg;
+            if (dijun_vpu_oss_ctx_get_config(sess->ctx->oss_ctx, &ecfg) == 0) {
+                struct dijun_vpu_oss_enc_rc_update upd;
+                memset(&upd, 0, sizeof(upd));
+                upd.rc_mode = (pr->flags & DIJUN_VPU_FLAG_ENC_VBR)
+                                  ? DIJUN_VPU_OSS_RC_VBR
+                                  : ecfg.enc_rc_mode;
+                upd.qp_min = ecfg.enc_qp_min;
+                upd.qp_max = ecfg.enc_qp_max;
+                upd.init_qp = 0xFFu;
+                upd.target_bitrate_bps = pr->target_bitrate ? pr->target_bitrate : sess->bitrate;
+                upd.fps_num = pr->target_fps ? pr->target_fps : sess->fps;
+                upd.fps_den = 1u;
+                if (dijun_vpu_oss_enc_reconfigure_rc(sess->oss_enc, &upd) == 0) {
+                    if (pr->target_bitrate > 0u) sess->bitrate = pr->target_bitrate;
+                    if (pr->target_fps > 0u) sess->fps = pr->target_fps;
+                    sess->hw_vbr_enabled = (upd.rc_mode == DIJUN_VPU_OSS_RC_VBR) ? 1 : 0;
+                }
+            }
+        }
+        uint8_t *norm_yuv = (uint8_t *)malloc(tight_sz);
+        if (!norm_yuv) {
+            rc = -ENOMEM;
+        } else {
+            const uint8_t *in_ptr = (const uint8_t *)in_map + pr->in_offset;
+            if (fmt_is_p010) {
+                rc = dijun_vpu_normalize_p010_to_p010(in_ptr, eff_len, width, height,
+                                                      hint_stride_b, eff_slice_h,
+                                                      (hint_fmt == DIJUN_VPU_FMT_P010_VU) ? 1 : 0,
+                                                      norm_yuv, NULL);
+            } else {
+                rc = dijun_vpu_normalize_yuv420sp(in_ptr, eff_len, width, height,
+                                                  hint_stride_b, eff_slice_h,
+                                                  (hint_fmt == DIJUN_VPU_FMT_NV21) ? 1 : 0,
+                                                  norm_yuv, NULL);
+            }
+            if (rc == 0) {
+                int eff_force_idr = (force_idr || sess->hw_force_next_idr) ? 1 : 0;
+                struct dijun_vpu_oss_enc_pkt pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                rc = dijun_vpu_oss_enc_encode(sess->oss_enc, norm_yuv, tight_sz,
+                                              (uint64_t)(pr->timestamp_us >= 0 ? pr->timestamp_us : 0),
+                                              eff_force_idr != 0, 0u, &pkt);
+                if (rc == 0) {
+                    if (pkt.len > eff_cap) {
+                        rc = -ENOSPC;
+                    } else if (!pkt.skipped && pkt.len > 0u) {
+                        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
+                        memcpy(out_map, pkt.data, pkt.len);
+                        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+                        written = pkt.len;
+                        is_idr = pkt.is_idr ? 1 : 0;
+                        if (is_idr) sess->hw_force_next_idr = 0;
+                    }
+                    dijun_vpu_oss_enc_pkt_free_ctx(sess->ctx->oss_ctx, &pkt);
+                }
+            }
+            free(norm_yuv);
+        }
+        dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+        unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+        unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+        if (rc == 0) {
+            if (written > 0u) sess->frame_index++;
+            resp->backend_used = DIJUN_VPU_BACKEND_OSS_VCMD;
+            resp->out_bytes_written = (uint32_t)written;
+            resp->out_color_format = hint_fmt;
+            resp->out_flags |= (is_idr ? DIJUN_VPU_FLAG_KEYFRAME : 0u) |
+                               ((fidx == 0u && written > 0u) ? DIJUN_VPU_FLAG_CODECCFG : 0u) |
+                               (sess->hw_hdr_vivid ? DIJUN_VPU_FLAG_HDR_VIVID : 0u) |
+                               ((sess->hw_hdr_mode == 2u) ? DIJUN_VPU_FLAG_HDR_HLG : 0u) |
+                               ((sess->hw_hdr_mode == 1u) ? DIJUN_VPU_FLAG_HDR_PQ : 0u) |
+                               (is_eos ? DIJUN_VPU_FLAG_EOS : 0u);
+        }
+        return rc;
+    }
+
     /* Runs concurrently across sessions (only sess->op_mu held, ZERO global hw_mu!) */
     int hw_rc = encode_frame_vc8000e(sess, in_fd, out_fd, pr,
                                      width, height, hint_fmt, hint_stride_b, eff_slice_h,
                                      fidx, force_idr, (uint8_t *)out_map, eff_cap,
-                                     &written, &is_idr, &zc_iova);
+                                     &written, &is_idr, &zc_iova, &rpu_injected);
     if (hw_rc == 0) {
         resp->backend_used = DIJUN_VPU_BACKEND_OS4_HW;
         if (zc_iova) {
@@ -2867,6 +3736,11 @@ int dijun_vpu_hw_enc_process_frame(struct dijun_vpu_hw_session *sess,
                            (sess->hw_hdr_vivid ? DIJUN_VPU_FLAG_HDR_VIVID : 0u) |
                            ((sess->hw_hdr_mode == 2u) ? DIJUN_VPU_FLAG_HDR_HLG : 0u) |
                            ((sess->hw_hdr_mode == 1u) ? DIJUN_VPU_FLAG_HDR_PQ : 0u) |
+                           (rpu_injected ? (DIJUN_VPU_FLAG_RPU_ATTACHED | DIJUN_VPU_FLAG_BT2020 |
+                                            ((sess->hw_dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_4)
+                                                 ? DIJUN_VPU_FLAG_HDR_HLG
+                                                 : DIJUN_VPU_FLAG_HDR_PQ))
+                                         : 0u) |
                            (is_eos ? DIJUN_VPU_FLAG_EOS : 0u);
     }
     return rc;
@@ -2885,6 +3759,10 @@ int dijun_vpu_hw_enc_drain_eos(struct dijun_vpu_hw_session *sess,
     resp->out_height = sess->height;
     resp->out_color_format = sess->color_format;
     resp->out_flags = DIJUN_VPU_FLAG_EOS;
+    if (sess->enc_engine == DIJUN_ENC_ENGINE_OSS_VCMD && sess->oss_enc) {
+        resp->backend_used = DIJUN_VPU_BACKEND_OSS_VCMD;
+        return 0;
+    }
     if (sess->enc_engine != DIJUN_ENC_ENGINE_HW_VC8000E && dijun_vpu_strict_hw_enc_enabled()) {
         resp->backend_used = DIJUN_VPU_BACKEND_NONE;
         return -ENODEV;

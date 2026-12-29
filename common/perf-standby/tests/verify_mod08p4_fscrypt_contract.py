@@ -21,7 +21,7 @@ SIDECAR_WAIT_C = BSP_ROOT / "bsp/perf-standby/src/dijun_sidecar_wait.c"
 DATA_SEED_C = BSP_ROOT / "bsp/perf-standby/src/dijun_data_seed.c"
 PERF_DAEMON_C = BSP_ROOT / "bsp/perf-standby/src/perf/dijun_xring_perf_daemon.c"
 SC_INIT_1 = BSP_ROOT / "bsp/sidecar-init/dijun_sidecar_init.c"
-SC_INIT_2 = BSP_ROOT / "bsp/vpu-bridge/src/sidecar_init/dijun_sidecar_init.c"
+SC_INIT_2_REMOVED = BSP_ROOT / "bsp/vpu-bridge/src/sidecar_init/dijun_sidecar_init.c"
 
 checks = 0
 
@@ -203,17 +203,14 @@ def test_mod10s_userspace_fixes() -> None:
     assert "simple_ondemand" not in pd_code, "Forbidden simple_ondemand remains in dijun_xring_perf_daemon.c"
     assert 'const char *gov = "powersave";' in pd_code
 
-    # 2. Zero bare ddrfreq path typos (gamesched_config.xml is BYOF; validate when present)
-    if not GAMESCHED_XML.exists():
-        print("[SKIP-BYOF] gamesched_config.xml absent; normalize locally via tools/byof/generate_byof_configs.py gamesched")
-    ddrfreq_targets = (
-        *((GAMESCHED_XML,) if GAMESCHED_XML.exists() else ()),
+    # 2. Zero bare ddrfreq path typos
+    for p in (
+        GAMESCHED_XML,
         FILE_CONTEXTS,
         CFG00C / "init.dijun.power_perf.cfg",
         BSP_ROOT / "bsp/perf-standby/configs/init.dijun.m4.cfg",
         BUILD_00C,
-    )
-    for p in ddrfreq_targets:
+    ):
         txt = p.read_text(encoding="utf-8")
         assert "\u00b7" not in txt, f"U+00B7 in {p}"
         assert "/devfreq/ddrfreq/" not in txt, f"Stale /devfreq/ddrfreq/ typo in {p}"
@@ -229,14 +226,13 @@ def test_mod10s_userspace_fixes() -> None:
     ):
         assert empty_cfg in b00_txt, f"Missing empty cfg cleanup entry: {empty_cfg}"
 
-    # 4. dijun_sidecar_init.c dual copies identical + restricted sec sockets preserved + mali_cl accessible
-    b1 = SC_INIT_1.read_bytes()
-    b2 = SC_INIT_2.read_bytes()
-    assert b1 == b2, "dijun_sidecar_init.c dual copies diverged!"
-    t1 = b1.decode("utf-8")
+    # 4. dijun_sidecar_init.c single-source canonical (stale vpu-bridge copy removed) + restricted sec sockets
+    assert SC_INIT_1.is_file(), "Missing canonical bsp/sidecar-init/dijun_sidecar_init.c"
+    assert not SC_INIT_2_REMOVED.exists(), "Stale vpu-bridge/src/sidecar_init/dijun_sidecar_init.c regressed!"
+    t1 = SC_INIT_1.read_text(encoding="utf-8")
     assert "is_restricted_sec_socket_name" in t1
     assert '"keymint.v1"' in t1 and '"gatekeeper.v1"' in t1 and '"fp.v1"' in t1
-    ok("#10S zero simple_ondemand, zero ddrfreq typos, 4/4 empty cfgs in remove manifest, sidecar_init parity PASS")
+    ok("#10S zero simple_ondemand, zero ddrfreq typos, 4/4 empty cfgs in remove manifest, sidecar_init single-source PASS")
 
 
 def main() -> int:

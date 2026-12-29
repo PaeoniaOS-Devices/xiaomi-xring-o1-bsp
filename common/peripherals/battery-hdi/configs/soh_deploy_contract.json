@@ -1,0 +1,89 @@
+{
+    "schema_version": 1,
+    "purpose": "Deployment contract for P1-2 batterycare_service SOH persistence and parameter seeding (replaces removed chipset_init cfg).",
+    "owner_domain": "u:r:init:s0",
+    "init_host_file": "bsp/perf-standby/configs/00c/init.O1_asic.cfg",
+    "forbidden_chipset_init_cfg": "init.dijun.batterycare_soh.cfg",
+    "seed_source": {
+        "repo_path": "bsp/peripherals/battery-hdi/configs/soh_shared_preferences.json.default",
+        "device_path": "/vendor/etc/battery/soh_shared_preferences.json.default",
+        "mode": "0644",
+        "owner": "root:root",
+        "selinux_label": "u:object_r:vendor_etc_file:s0"
+    },
+    "param_file": {
+        "repo_path": "bsp/peripherals/battery-hdi/configs/dijun_batterycare_cust.para",
+        "device_path": "/vendor/etc/param/dijun_batterycare_cust.para",
+        "donor_conflict_avoided": "/system/etc/param/batterycare_service.para",
+        "mode": "0644",
+        "owner": "root:root",
+        "effective_label": "u:object_r:default_param:s0",
+        "gate_8_7_baseline_sync_required": true
+    },
+    "runtime_targets": [
+        {
+            "storage_type": 0,
+            "path": "/data/service/el1/public/batterycare_service/shared_preferences.json",
+            "dir_mode": "0770",
+            "dir_owner": "batterycare_service:batterycare_service",
+            "file_mode": "0660",
+            "file_owner": "batterycare_service:system",
+            "selinux_label": "u:object_r:data_service_el1_file:s0",
+            "persistence": "f2fs_userdata",
+            "seed_cmd": "syncexec /system/bin/toybox cp -n /vendor/etc/battery/soh_shared_preferences.json.default /data/service/el1/public/batterycare_service/shared_preferences.json"
+        },
+        {
+            "storage_type": 1,
+            "persistent_backing_path": "/data/service/el1/public/batterycare_service/log_soh/shared_preferences.json",
+            "mountpoint_path": "/log/soh",
+            "runtime_path": "/log/soh/shared_preferences.json",
+            "dir_mode": "0770",
+            "dir_owner": "system:system",
+            "file_mode": "0660",
+            "file_owner": "system:system",
+            "backing_selinux_label": "u:object_r:data_service_el1_file:s0",
+            "mountpoint_selinux_label": "u:object_r:log_file:s0",
+            "persistence": "bind_mount_to_f2fs_userdata",
+            "seed_cmd": "syncexec /system/bin/toybox cp -n /vendor/etc/battery/soh_shared_preferences.json.default /data/service/el1/public/batterycare_service/log_soh/shared_preferences.json",
+            "mount_cmd": "syncexec /system/bin/toybox mount -o bind /data/service/el1/public/batterycare_service/log_soh /log/soh"
+        }
+    ],
+    "stage1_timing_evidence": {
+        "stage1_source": "bsp/typec-charging/src/vb/vb_src/dijun_init.c",
+        "volatile_mnt_lines": "6904-6909 (k_volatile_mnt[] mounts /log tmpfs mode=0755,size=64m MS_NOSUID|MS_NODEV)",
+        "mount_exec_lines": "7270-7307 (root_prepare_at executes strictly before pivot_root and exec /bin/init)",
+        "donor_init_cfg_check": "system_b:/system/etc/init.cfg does not remount or touch /log; /log tmpfs is strictly ready before init.O1_asic.cfg post-fs-data"
+    },
+    "selinux_libsepol_evidence": {
+        "policy_baseline": "b000021 policy.31 & developer_policy (zero retail/dev AV delta)",
+        "file_contexts": "/log(/.*)? -> u:object_r:log_file:s0; /system/bin/toybox -> u:object_r:toybox_exec:s0",
+        "init_toybox_transition": "NONE (stays in u:r:init:s0 via execute_no_trans ALLOW; self capability sys_admin ALLOW)",
+        "init_mounton": "init -> tmpfs:dir {create write add_name search getattr setattr relabelfrom mounton} ALLOW; init -> log_file:dir {create search getattr setattr relabelfrom relabelto mounton} ALLOW; init -> data_service_el1_file:dir {search getattr} ALLOW",
+        "batterycare_service_av": "batterycare_service -> tmpfs/log_file:dir {search getattr} ALLOW; batterycare_service -> data_service_el1_file:dir {search getattr open read write add_name remove_name} & file {create open read write getattr ioctl lock unlink} ALLOW; log_file:lnk_file read DENY (bind mount avoids symlink DENY)"
+    },
+    "donor_cust_hw_cn_evidence": {
+        "cust_image_checked": "donor .130 cust_b.img (dump.erofs)",
+        "upper_cust_hw_CN_exists": false,
+        "lower_cust_hw_cn_exists": true,
+        "lower_cust_hw_cn_contents": [
+            "/hw/cn/etc/param/hw_defaults.para (const.cust.cversion=C91)"
+        ],
+        "batterycare_configs_in_cust": 0,
+        "baselayer_cfg_behavior": "system_b:/system/etc/cust/baselayer.cfg expands /cust/hw/${const.cust.region} to /cust/hw/CN; EROFS is case-sensitive and /cust/hw/CN is absent, so baselayer.cfg skips it safely without pulling hw_defaults.para while ConfigUtils::MatchCountryCfg (0xa29e8, toupper at 0xa2c2c) matches uppercase CN"
+    },
+    "donor_evidence": {
+        "binary": "libbatterycare_base.z.so (.130)",
+        "SharedStorageWrapper_GetPath": "0x710c4 (0=/data/service/el1/public/batterycare_service, 1=/log/soh)",
+        "SharedStorage_ReadPreferences": "0x72628",
+        "SharedStorage_JValueToMap": "0x72898",
+        "Context_SaveFile": "0x6fdf4 (realpath + fopen direct write, zero rename import)",
+        "ConfigUtils_MatchCountryCfg": "0xa29e8",
+        "HdiParam_GetNdcVStep": "0x6cdf4",
+        "donor_bcs_gid": [
+            "batterycare_service",
+            "system",
+            "oeminfo_nvme_server",
+            "update"
+        ]
+    }
+}

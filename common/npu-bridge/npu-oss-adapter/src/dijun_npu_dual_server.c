@@ -748,6 +748,15 @@ static void handle_client_connection(struct dijun_npu_dual_server *srv, int cfd)
             }
             break;
         }
+        case DIJUN_NPU_DUAL_OP_GET_DUAL_EXT_STATS: {
+            struct dijun_npu_dual_ext_stats ext;
+            status = dijun_npu_dual_get_ext_stats(srv->dual, &ext);
+            if (status == 0) {
+                memcpy(resp_buf, &ext, sizeof(ext));
+                resp_len = (uint32_t)sizeof(ext);
+            }
+            break;
+        }
         default:
             status = -ENOSYS;
             break;

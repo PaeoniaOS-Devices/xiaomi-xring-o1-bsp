@@ -194,6 +194,175 @@ class TestKb5NormalOsModuleClosure(unittest.TestCase):
         self.assertEqual(i_p + 1, i_pa)
         self.assertEqual(entries[i_p][1], "extra/xring-modules/drivers/clk/peri-dvfs.ko")
 
+    def _make_clean_61870_fixture(self, include_xhee2kvm: bool = True):
+        vm = self.mod.EXPECTED_VERMAGIC_61870
+        vb: dict[str, bytes] = {}
+        vd: dict[str, bytes] = {}
+        vn: dict[str, bytes] = {}
+
+        blobs: dict[str, bytes] = {}
+        for m in self.mod.ACTIVE_216_BASELINE_61870:
+            deps = "peri-dvfs" if m == "perf_actuator" else ""
+            blobs[m] = _make_fake_ko(vm, depends=deps, salt=m.encode("ascii"))
+        blobs["peri_dvfs"] = _make_fake_ko(vm, depends="xr-clk,xr_vote_mng", salt=b"peri_dvfs")
+        blobs["rust_binder"] = _make_fake_ko(vm, salt=b"rust_binder")
+        blobs["xhee2kvm"] = _make_fake_ko(vm, salt=b"xhee2kvm_61870")
+
+        vb["lib/modules/6.18.70-4k/extra/xring-modules/drivers/clk/peri-dvfs.ko"] = blobs["peri_dvfs"]
+        vb["lib/modules/6.18.70-4k/extra/xring-modules/drivers/perf/perf_actuator/perf-actuator.ko"] = blobs["perf_actuator"]
+        vb["lib/dijun_hmos_ipc.ko"] = blobs["dijun_hmos_ipc"]
+        vb["lib/dijun_hmos_syscompat.ko"] = blobs["dijun_hmos_syscompat"]
+        vb["lib/dijun_wdt_pm_guard.ko"] = blobs["dijun_wdt_pm_guard"]
+
+        for rel in self.mod.VENDOR_13_KO_RELPATHS:
+            nm = self.mod.norm_mod(rel)
+            vn[rel] = blobs[nm]
+
+        for m in self.mod.ACTIVE_216_BASELINE_61870:
+            fn = "perf-actuator.ko" if m == "perf_actuator" else ("xring-xhci-hcd.ko" if m == "xring_xhci_hcd" else f"{m}.ko")
+            vd[f"lib/modules/{fn}"] = blobs[m]
+        vd["lib/modules/peri-dvfs.ko"] = blobs["peri_dvfs"]
+        vd["lib/modules/rust_binder.ko"] = blobs["rust_binder"]
+        if include_xhee2kvm:
+            vd["lib/modules/xhee2kvm.ko"] = blobs["xhee2kvm"]
+        return vb, vd, vn
+
+    def test_09_profile_61870_clean_216_and_ondemand_xhee2kvm_passes(self) -> None:
+        vb, vd, vn = self._make_clean_61870_fixture(include_xhee2kvm=True)
+        res = self.mod.inspect_closure(
+            vboot_kos=vb,
+            vdlkm_kos=vd,
+            vendor_kos=vn,
+            profile="6.18.70",
+            require_ondemand_xhee2kvm=True,
+        )
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["profile"], "6.18.70")
+        self.assertEqual(res["counts"]["active_baseline_total"], 216)
+        self.assertEqual(res["counts"]["active_baseline_covered"], 216)
+        self.assertEqual(res["counts"]["active_baseline_gaps"], 0)
+        self.assertEqual(res["blocker_checks"]["HMK1130_hmos_3ko_covered"], 3)
+        self.assertTrue(res["blocker_checks"]["HMK1130_xhee2kvm_in_vdlkm_exact"])
+        self.assertEqual(res["blocker_checks"]["HMK1130_xhee2kvm_wrong_partition_hits"], 0)
+        self.assertEqual(res["blocker_checks"]["HMK1130_xhee2kvm_autoload_violations"], 0)
+
+    def test_10_profile_61870_missing_new_hmos_3ko_rejected(self) -> None:
+        for mod_name in ("dijun_hmos_code_decrypt", "dijun_hmos_ucollection", "dijun_hmos_dubai"):
+            with self.subTest(missing=mod_name):
+                vb, vd, vn = self._make_clean_61870_fixture(include_xhee2kvm=False)
+                del vd[f"lib/modules/{mod_name}.ko"]
+                res = self.mod.inspect_closure(
+                    vboot_kos=vb, vdlkm_kos=vd, vendor_kos=vn, profile="6.18.70"
+                )
+                self.assertFalse(res["passed"])
+                self.assertIn("ACTIVE_213_GAP", {v["rule"] for v in res["violations"]})
+                gap = next(v for v in res["violations"] if v["rule"] == "ACTIVE_213_GAP")
+                self.assertIn(mod_name, gap["missing"])
+
+    def test_11_profile_61870_stale_61867_remnant_rejected(self) -> None:
+        vb, vd, vn = self._make_clean_61870_fixture(include_xhee2kvm=True)
+        vd["lib/modules/dijun_hmos_dubai.ko"] = _make_fake_ko(
+            self.mod.EXPECTED_VERMAGIC_DEFAULT, salt=b"stale_61867"
+        )
+        res = self.mod.inspect_closure(
+            vboot_kos=vb, vdlkm_kos=vd, vendor_kos=vn, profile="6.18.70", require_ondemand_xhee2kvm=True
+        )
+        self.assertFalse(res["passed"])
+        rules = {v["rule"] for v in res["violations"]}
+        self.assertIn("KB5-P0-BLK3_LEGACY", rules)
+        self.assertIn("VERMAGIC_MISMATCH", rules)
+
+    def test_12_xhee2kvm_missing_wrong_partition_and_autoload_rejected(self) -> None:
+        import tempfile
+
+        # 1. Missing xhee2kvm.ko when --require-ondemand-xhee2kvm is enabled
+        vb, vd, vn = self._make_clean_61870_fixture(include_xhee2kvm=False)
+        res_miss = self.mod.inspect_closure(
+            vboot_kos=vb, vdlkm_kos=vd, vendor_kos=vn, profile="6.18.70", require_ondemand_xhee2kvm=True
+        )
+        self.assertFalse(res_miss["passed"])
+        self.assertIn("HMK1130_XHEE2KVM_MISSING", {v["rule"] for v in res_miss["violations"]})
+
+        # 2. xhee2kvm.ko placed in vendor_boot or vendor or wrong vendor_dlkm subpath
+        for bad_part, bad_rel in (
+            ("vendor_boot", "lib/modules/xhee2kvm.ko"),
+            ("vendor", "lib/modules/dijun/xhee2kvm.ko"),
+            ("vendor_dlkm", "lib/modules/extra/xhee2kvm.ko"),
+        ):
+            with self.subTest(bad_part=bad_part, bad_rel=bad_rel):
+                vb2, vd2, vn2 = self._make_clean_61870_fixture(include_xhee2kvm=False)
+                blob = _make_fake_ko(self.mod.EXPECTED_VERMAGIC_61870, salt=b"xhee_bad")
+                if bad_part == "vendor_boot":
+                    vb2[bad_rel] = blob
+                elif bad_part == "vendor":
+                    vn2[bad_rel] = blob
+                else:
+                    vd2[bad_rel] = blob
+                res_bad = self.mod.inspect_closure(
+                    vboot_kos=vb2, vdlkm_kos=vd2, vendor_kos=vn2, profile="6.18.70"
+                )
+                self.assertFalse(res_bad["passed"])
+                self.assertIn("HMK1130_XHEE2KVM_WRONG_PARTITION", {v["rule"] for v in res_bad["violations"]})
+
+        # 3. Synthetic dijun_kmod_loader.c with xhee2kvm in k_stage2_mods[] or k_late_otg_mods[]
+        nvme_base = Path.home() / ".cache/paeonia-tmp/hmk1130-b1-build"
+        nvme_base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="kb5_xhee_aut_", dir=str(nvme_base)) as td:
+            for label, body in (
+                (
+                    "stage2",
+                    'static const struct kmod_spec k_stage2_mods[] = { { 0, "xhee2kvm", "xhee2kvm.ko", "", 0 }, };\n'
+                    'static const struct kmod_spec k_late_otg_mods[] = { { 11, "xring_xhci_hcd", "xring-xhci-hcd.ko", "", 0 }, };\n',
+                ),
+                (
+                    "late_otg",
+                    'static const struct kmod_spec k_stage2_mods[] = { { 0, "dse", "dse.ko", "", 0 }, };\n'
+                    'static const struct kmod_spec k_late_otg_mods[] = { { 11, "xhee2kvm", "xhee2kvm.ko", "", 0 }, };\n',
+                ),
+            ):
+                fake_c = Path(td) / f"bad_{label}.c"
+                fake_c.write_text(body, encoding="utf-8")
+                vb3, vd3, vn3 = self._make_clean_61870_fixture(include_xhee2kvm=True)
+                res_aut = self.mod.inspect_closure(
+                    vboot_kos=vb3, vdlkm_kos=vd3, vendor_kos=vn3,
+                    profile="6.18.70", require_ondemand_xhee2kvm=True, kmod_loader_c=fake_c,
+                )
+                self.assertFalse(res_aut["passed"])
+                self.assertIn("HMK1130_XHEE2KVM_AUTOLOAD_VIOLATION", {v["rule"] for v in res_aut["violations"]})
+
+        # 4. xhee2kvm injected into active_baseline must be rejected
+        vb4, vd4, vn4 = self._make_clean_61870_fixture(include_xhee2kvm=True)
+        res_bl = self.mod.inspect_closure(
+            vboot_kos=vb4, vdlkm_kos=vd4, vendor_kos=vn4,
+            profile="6.18.70",
+            active_baseline=self.mod.ACTIVE_216_BASELINE_61870 + ("xhee2kvm",),
+        )
+        self.assertFalse(res_bl["passed"])
+        self.assertIn("HMK1130_XHEE2KVM_IN_ACTIVE_BASELINE", {v["rule"] for v in res_bl["violations"]})
+
+
+        # 6. P2-1: Fail-Closed when --require-ondemand-xhee2kvm cannot locate kmod_loader_c
+        vb6, vd6, vn6 = self._make_clean_61870_fixture(include_xhee2kvm=True)
+        missing_c = Path("/nonexistent_hmk1130_path/dijun_kmod_loader.c")
+        res6 = self.mod.inspect_closure(
+            vboot_kos=vb6, vdlkm_kos=vd6, vendor_kos=vn6, profile="6.18.70",
+            require_ondemand_xhee2kvm=True, kmod_loader_c=missing_c,
+        )
+        self.assertFalse(res6["passed"])
+        self.assertIn("HMK1130_XHEE2KVM_AUTOLOAD_VIOLATION", {v["rule"] for v in res6["violations"]})
+
+        orig_def = self.mod.DEFAULT_KMOD_LOADER_C
+        try:
+            self.mod.DEFAULT_KMOD_LOADER_C = missing_c
+            res7 = self.mod.inspect_closure(
+                vboot_kos=vb6, vdlkm_kos=vd6, vendor_kos=vn6, profile="6.18.70",
+                require_ondemand_xhee2kvm=True, kmod_loader_c=None,
+            )
+        finally:
+            self.mod.DEFAULT_KMOD_LOADER_C = orig_def
+        self.assertFalse(res7["passed"])
+        self.assertIn("HMK1130_XHEE2KVM_AUTOLOAD_VIOLATION", {v["rule"] for v in res7["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

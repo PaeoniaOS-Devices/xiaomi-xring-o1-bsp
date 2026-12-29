@@ -1,0 +1,7 @@
+# dijun Single Centered Punch-Hole Cutout & SmartEdge Immersive Fullscreen Parameters
+# B43-4: const.window.device.compatible_landscape MUST be numeric "1" (NOT "true")
+# to satisfy donor .130 SCBRotationConfig::isDeviceCompatibleLandscape strict === "1".
+persist.systemui.hole_count=1
+const.window.screen_shape=0
+const.window.is_waterfall_display=false
+const.window.device.compatible_landscape=1

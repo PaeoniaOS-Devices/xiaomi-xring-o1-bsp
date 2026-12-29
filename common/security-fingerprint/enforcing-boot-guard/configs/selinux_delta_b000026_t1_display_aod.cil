@@ -1,0 +1,12 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000026 Track-1 Minimal Display/AOD Read-Only SELinux CIL Delta
+;; Scope strictly limited to:
+;;   1) composer_host_40 reading /sys_prod/resource/fpthemes/ glow frames (sys_prod_file_40)
+;;   2) aod_service_40 reading /data/vendor/dijun/{native_aod.disable,aod.conf} (dijun_sidecar_data_file)
+;; Zero write/create/unlink/execute, zero dac_override, zero neverallow delta (+0/+0).
+
+(allow composer_host_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow composer_host_40 sys_prod_file_40 (file (getattr map open read)))
+(allow composer_host_40 sys_prod_file_40 (lnk_file (getattr read)))
+(allow aod_service dijun_sidecar_data_file (dir (getattr search)))
+(allow aod_service dijun_sidecar_data_file (file (getattr open read)))

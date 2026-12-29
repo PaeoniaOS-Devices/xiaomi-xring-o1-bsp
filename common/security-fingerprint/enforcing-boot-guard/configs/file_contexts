@@ -711,7 +711,6 @@
 /data/vendor/dijun(/.*)?                       u:object_r:dijun_sidecar_data_file:s0
 /data/dijun-ext(/.*)?                          u:object_r:dijun_sidecar_data_file:s0
 # baseline-4.1 Outer-Loop Vendor Additions
-/vendor/bin/dijun-agentd                       u:object_r:dijun_agentd_exec:s0
 /vendor/bin/dijun_perks_daemon                 u:object_r:dijun_perks_exec:s0
 /vendor/bin/dijun_anco_freezer_daemon          u:object_r:dijun_anco_freezer_exec:s0
 /vendor/bin/dijun_ring0_audio_arbiter          u:object_r:dijun_ring0_audio_exec:s0
@@ -730,7 +729,6 @@
 /data/vendor/dijun/dijun_als_backtap_daemon u:object_r:dijun_als_backtap_exec:s0
 /data/vendor/dijun/dijun_euicc_bridge u:object_r:dijun_euicc_exec:s0
 /data/vendor/dijun/dijun_ota_ctl u:object_r:dijun_ota_exec:s0
-/data/vendor/dijun/dijun-agentd u:object_r:dijun_agentd_exec:s0
 /data/vendor/dijun/dijun_perks_daemon u:object_r:dijun_perks_exec:s0
 /data/vendor/dijun/dijun_anco_freezer_daemon u:object_r:dijun_anco_freezer_exec:s0
 /data/vendor/dijun/dijun_ring0_audio_arbiter u:object_r:dijun_ring0_audio_exec:s0
@@ -859,6 +857,7 @@
 /vendor/bin/dijun_standby_burner_guard\.sh                       u:object_r:dijun_hw_diag_exec:s0
 /vendor/bin/audit_standby_unplugged_w46\.sh                      u:object_r:dijun_hw_diag_exec:s0
 /vendor/lib64/libsceneboard_optional_sa_dijun\.so                u:object_r:vendor_lib_file:s0
+# P1-10: read directly by sceneboard_hap via sceneboard_optional_sa_dijun.cpp:46 (vendor_etc_file blocked +5 Retail neverallow)
 /vendor/etc/dijun/sceneboard_optional_sa\.list                   u:object_r:dijun_gpu_state_file:s0
 /vendor/etc/dijun/wifi_ps_policy\.conf\.default                  u:object_r:vendor_etc_file:s0
 /vendor/etc/dijun/standby_burner_throttle\.conf                  u:object_r:vendor_etc_file:s0
@@ -880,10 +879,13 @@
 /vendor/bin/dijun_hw_doctor_runner\.sh                          u:object_r:dijun_hw_diag_exec:s0
 /vendor/bin/dijun_w42_wifi6g_auth_fp_coldboot_hook\.sh          u:object_r:dijun_hw_diag_exec:s0
 /vendor/etc/param/dijun_usb_hdc\.para                           u:object_r:vendor_etc_file:s0
+# P1-10: read directly by HAPs via dijun_gpu_router.c:527; must remain dijun_gpu_state_file (b000021 vendor_b.img drifted to vendor_etc_file)
 /vendor/etc/dijun/gpu_engine\.conf                               u:object_r:dijun_gpu_state_file:s0
 /vendor/etc/dijun/ltpo_modes\.conf\.default                     u:object_r:vendor_etc_file:s0
+# P1-10: read directly by HAPs via dijun_bionic_libc_bridge.c:2363 & dijun_buffer_vdi.cpp:85 (twin dpu_afbc.conf.default stays vendor_etc_file)
 /vendor/etc/dijun/dpu_afbc_default\.conf                         u:object_r:dijun_gpu_state_file:s0
-/vendor/etc/dijun/dpu_overlay\.conf                              u:object_r:dijun_gpu_state_file:s0
+# P1-10: zero HAP readers (only dijun_data_seed/dijun_sidecar_init & composer_host); safe as vendor_etc_file
+/vendor/etc/dijun/dpu_overlay\.conf                              u:object_r:vendor_etc_file:s0
 # Security & Fingerprint Closure (R2)
 /vendor/bin/postw48_enforcing_15min_gauntlet\.sh                 u:object_r:dijun_hw_diag_exec:s0
 /vendor/bin/enforcing_coldboot_switch\.sh                       u:object_r:dijun_hw_diag_exec:s0
@@ -932,7 +934,8 @@
 /vendor/etc/dijun/privacy_state\.conf\.default                   u:object_r:vendor_etc_file:s0
 /vendor/etc/dijun/fuse_passthrough\.conf\.default                u:object_r:vendor_etc_file:s0
 /vendor/etc/dijun/touch_boost_profile\.conf\.default             u:object_r:vendor_etc_file:s0
-/vendor/etc/dijun/hald8_color_lut\.conf\.default                       u:object_r:dijun_gpu_state_file:s0
+# P1-10: zero HAP readers (only dijun_data_seed/dijun_sidecar_init, cameradaemon & dijun_ctrl_agent); safe as vendor_etc_file
+/vendor/etc/dijun/hald8_color_lut\.conf\.default                       u:object_r:vendor_etc_file:s0
 /vendor/etc/dijun/npu_aiawb_gate\.state\.default                 u:object_r:vendor_etc_file:s0
 /data/dijun-ext/uwb_fw\.erofs                                    u:object_r:dijun_sidecar_data_file:s0
 /data/dijun-ext/anco_os4_gms_rootfs\.erofs                       u:object_r:dijun_sidecar_data_file:s0
@@ -1124,3 +1127,23 @@
 
 # === Stage 5A R3 Wave H1-A Isolated S4B Broker Socket Label (parity with vendor_file_contexts:1260) ===
 /dev/unix/socket/dijun/anco_s4b_uwb_ese\.v1              u:object_r:dijun_s4b_uwb_ese_sock:s0
+
+# === b000029 Track-3 Built-in Static tinymix Read-Only Diagnostic Tool ===
+/vendor/bin/tinymix                                      u:object_r:dijun_hw_diag_exec:s0
+
+# === b000030 Track-2 (D5 Xiaomi Multi-Panel Same-Color) OS4 o2s_42_02_0a Display LUT Assets ===
+/vendor/etc/display/o2s_42_02_0a(/.*)?                   u:object_r:vendor_etc_file:s0
+
+# === b000032 U-1 open-batterysecret Reversible Grayscale Switch Labels (new_domains == 0) ===
+/vendor/bin/open-batterysecret                           u:object_r:dijun_pd_jeita_guard_exec:s0
+/vendor/bin/open_batterysecret_launcher                  u:object_r:dijun_pd_jeita_guard_exec:s0
+/vendor/etc/init/init\.dijun\.open_batterysecret\.cfg    u:object_r:vendor_etc_file:s0
+/vendor/etc/dijun/batterysecret\.keys                    u:object_r:dijun_sec_state_file:s0
+/data/vendor/dijun/uf_gray/open_batterysecret(/.*)?      u:object_r:dijun_sidecar_data_file:s0
+/data/vendor/dijun/uf_gray/open_batterysecret/local\.keys u:object_r:dijun_sec_state_file:s0
+
+# === b000046 P1-2 Wave O2-A dijun_ota_daemon Labels (data_ota_package kept untouched; real sock_file, zero symlink; restricted OTA block targets) ===
+/vendor/bin/dijun_ota_daemon                             u:object_r:dijun_ota_daemon_exec:s0
+/dev/unix/socket/dijun/ota\.v1                           u:object_r:dijun_ota_socket:s0
+/data/vendor/dijun_ota(/.*)?                             u:object_r:dijun_ota_data_file:s0
+/dev/block/by-name/(boot_[ab]|init_boot_[ab]|vendor_boot_[ab]|recovery_[ab]|dtbo_[ab]|vbmeta_[ab]|vbmeta_system_[ab]|super) u:object_r:dijun_ota_block_device:s0

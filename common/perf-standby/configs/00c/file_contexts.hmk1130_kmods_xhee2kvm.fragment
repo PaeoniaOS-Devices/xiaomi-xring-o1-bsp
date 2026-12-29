@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# HMK1130-B1 file_contexts fragment (appended to vendor_b file_contexts)
+# Stock .130 already labels /dev/code_decrypt (dev_code_decrypt_file),
+# /dev/ucollection (dev_ucollection), /dev/dubai (dev_dubai),
+# /dev/dma_reclaim (dma_reclaim_device), /dev/binder_info (hm_binder_info),
+# and /sys/kernel/hungtask/userlist (genfscon sysfs_hungtask_userlist).
+/dev/xhee_kvm                                         u:object_r:dev_xhee_kvm_file:s0
+/vendor_dlkm/lib/modules/xhee2kvm\.ko                 u:object_r:vendor_lib_file:s0
+/vendor_dlkm/lib/modules/dijun_hmos_code_decrypt\.ko  u:object_r:vendor_lib_file:s0
+/vendor_dlkm/lib/modules/dijun_hmos_ucollection\.ko   u:object_r:vendor_lib_file:s0
+/vendor_dlkm/lib/modules/dijun_hmos_dubai\.ko         u:object_r:vendor_lib_file:s0

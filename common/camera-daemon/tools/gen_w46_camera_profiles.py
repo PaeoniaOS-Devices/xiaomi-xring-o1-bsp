@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Generate deterministic CameraProfiles.json for Xiaomi 15S Pro (dijun / XRING O1):
-- Unconditionally enables rear true 10-bit P010 HDR Vivid (`["YUV_420_SP", "YCBCR_P010", "YCRCB_P010"]`)
+- Unconditionally enables rear true 10-bit P010 HDR Vivid (`["YUV_420_SP", "YCBCR_P010"]`)
   on 4K60 / 2.7K / 1080p60 / 720p60 alongside 8-bit SDR (`CAM-HDR-01`).
 - Calibrates multi-sensor SAT + ISZ zoom (`[0.6, 1, 2, 5, 10]`), 5x Portrait (`[1, 1.5, 2, 5]`),
   `ZoomCycleClickData` (`1.5x` & `5x -> 10x`), and removes unsupported donor `STAGE` / `TELE_CONVERTER` (`CAM-MODE-07`).
@@ -39,6 +39,9 @@ def resolve_orig_json() -> Path:
 ORIG_JSON = resolve_orig_json()
 DEFAULT_CONFIG_OUT = CAM_ROOT / "configs/CameraProfiles.json"
 DEFAULT_OUT = CAM_ROOT / "out/CameraProfiles.json"
+# b000038 Track-B P0-2 Phase 1: keep all rear/front video modes on SDR 8-bit YUV_420_SP
+# until 0x8004 + 10-bit P010 HDR Vivid is silicon-verified end-to-end.
+PHASE1_ENABLE_HDR_VIVID_P010 = False
 
 REAR_8K_VIDEO_PROFILE = {
     "ratio": "8K",
@@ -263,7 +266,7 @@ def fix_mode_specific_profiles(mode_data: dict[str, Any], is_front: bool, mode_n
                 ]
 
     # MOD05-CLOSURE SLOW-MO: Explicitly declare SDR-only videoPreviewProfiles so rear SLOW-MO
-    # never inherits defaultData.videoPreviewProfiles (which carries YCBCR_P010/YCRCB_P010)
+    # never inherits defaultData.videoPreviewProfiles (which carries YCBCR_P010)
     # and triggers CaptureSession::ValidateOutputProfile fail when HDR Vivid is enabled.
     if m_upper in ("SLOW-MO", "SLOW_MO", "SUPER_SLOW_MO"):
         slowmo_prev = [
@@ -339,8 +342,8 @@ def sanitize_mode_data(mode_data: Any, is_front: bool, mode_name: str = "") -> d
             )
             if key == "photoProfiles":
                 target_fmt = ["DNG"] if is_raw_mode else ["JPEG"]
-            elif key in ("videoProfiles", "videoPreviewProfiles") and (not is_front) and (not is_8k_item) and (not is_slow_mo):
-                target_fmt = ["YUV_420_SP", "YCBCR_P010", "YCRCB_P010"]
+            elif PHASE1_ENABLE_HDR_VIVID_P010 and key in ("videoProfiles", "videoPreviewProfiles") and (not is_front) and (not is_8k_item) and (not is_slow_mo):
+                target_fmt = ["YUV_420_SP", "YCBCR_P010"]
             else:
                 target_fmt = ["YUV_420_SP"]
 
@@ -700,9 +703,10 @@ def transform_profiles(prof: dict[str, Any]) -> dict[str, int]:
     meta = prof.get("metadata")
     if isinstance(meta, dict):
         overrides = {
-            "isSupportHDRVividFunction": True,
-            "is60fpsSupportHdrVivid": True,
-            "isSupportedStabilizationWithHDRVivid": True,
+            "isSupportHDRVividFunction": PHASE1_ENABLE_HDR_VIVID_P010,
+            "is60fpsSupportHdrVivid": PHASE1_ENABLE_HDR_VIVID_P010,
+            "isSupportedStabilizationWithHDRVivid": PHASE1_ENABLE_HDR_VIVID_P010,
+            "isSupportedHDRBrightness": PHASE1_ENABLE_HDR_VIVID_P010,
             "isSupportedXmageFunction": True,
             "isSupportedClassicXmageFunction": True,
             "isSupportedNewXmage": True,
@@ -765,6 +769,9 @@ def transform_profiles(prof: dict[str, Any]) -> dict[str, int]:
 
 def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
     p010_hits = out_text.count("P010")
+    ycbcr_p010_hits = out_text.count("YCBCR_P010")
+    ycrcb_p010_hits = out_text.count("YCRCB_P010")
+    fmt_2002_hits = out_text.count("2002")
     heic_hits = out_text.count('"HEIC"')
     xdraw_hits = out_text.count('"XDRAW"')
     stage_hits = out_text.count('"STAGE"')
@@ -893,7 +900,11 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
                             vp.get("profileWidth") == 3840
                             and vp.get("profileHeight") == 2160
                             and 60 in (vp.get("frameRateArray") or [])
-                            and "YCBCR_P010" in (vp.get("format") or [])
+                            and (
+                                ("YCBCR_P010" in (vp.get("format") or []))
+                                if PHASE1_ENABLE_HDR_VIVID_P010
+                                else (vp.get("format") == ["YUV_420_SP"])
+                            )
                         ):
                             rear_4k60_ok = True
                 elif ct == 2:
@@ -942,16 +953,21 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
         meta.get("isSupportedProRaw") is True
         and meta.get("isSupportedProMaxRaw") is True
         and meta.get("isSupportedStabilization") is True
-        and meta.get("isSupportHDRVividFunction") is True
-        and meta.get("is60fpsSupportHdrVivid") is True
+        and meta.get("isSupportHDRVividFunction") is PHASE1_ENABLE_HDR_VIVID_P010
+        and meta.get("is60fpsSupportHdrVivid") is PHASE1_ENABLE_HDR_VIVID_P010
+        and meta.get("isSupportedStabilizationWithHDRVivid") is PHASE1_ENABLE_HDR_VIVID_P010
+        and meta.get("isSupportedHDRBrightness") is PHASE1_ENABLE_HDR_VIVID_P010
         and meta.get("supportedXmageStylesNum") == 4
         and meta.get("isSupportedHeifPhotoFormat") is False
         and meta.get("superSlowMoFrameRate") == 240
         and meta.get("isSupportStageVideo") is False
     )
 
+    p010_ok = (p010_hits > 0 and ycbcr_p010_hits > 0) if PHASE1_ENABLE_HDR_VIVID_P010 else (p010_hits == 0 and ycbcr_p010_hits == 0)
     ok = (
-        p010_hits > 0
+        p010_ok
+        and ycrcb_p010_hits == 0
+        and fmt_2002_hits == 0
         and heic_hits == 0
         and xdraw_hits == 0
         and stage_hits == 0
@@ -991,6 +1007,9 @@ def verify_profiles(prof: dict[str, Any], out_text: str) -> dict[str, Any]:
     return {
         "ok": ok,
         "p010_hits": p010_hits,
+        "ycbcr_p010_hits": ycbcr_p010_hits,
+        "ycrcb_p010_hits": ycrcb_p010_hits,
+        "fmt_2002_hits": fmt_2002_hits,
         "heic_hits": heic_hits,
         "xdraw_hits": xdraw_hits,
         "stage_hits": stage_hits,

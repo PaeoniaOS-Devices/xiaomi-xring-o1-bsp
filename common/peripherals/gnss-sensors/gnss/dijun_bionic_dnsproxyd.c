@@ -43,6 +43,11 @@
 #define DNSPROXY_UID_GPS           1021u
 #define DNSPROXY_UID_LOCATION_HOST 1022u
 #define DNSPROXY_UID_NETD          1051u
+#define DNSPROXY_LISTEN_BACKLOG    128
+#define DNSPROXY_LINGER_MAX        64u
+#define DNSPROXY_LINGER_TIMEOUT_MS 250
+#define DNSPROXY_WORKER_DRAIN_MS   100
+#define DNSPROXY_DRAIN_MAX_BYTES   8192u
 
 static int dnsproxy_path_has_dotdot(const char *p)
 {
@@ -573,6 +578,8 @@ struct DijunBionicDnsProxy {
     uint32_t               max_workers;
     DijunDnsOfflineCheckFn is_offline_fn;
     void                  *is_offline_user;
+    DijunDnsOfflineCheckFn is_net_down_fn;
+    void                  *is_net_down_user;
     DijunDnsResolveFn      resolve_fn;
     void                  *resolve_user;
 
@@ -586,6 +593,7 @@ struct DijunBionicDnsProxy {
     atomic_uint_fast64_t   total_queries;
     atomic_uint_fast64_t   ok_queries;
     atomic_uint_fast64_t   privacy_blocked;
+    atomic_uint_fast64_t   net_down_blocked;
     atomic_uint_fast64_t   err_queries;
     atomic_uint_fast64_t   rejected_peers;
     atomic_uint_fast64_t   dropped_busy;
@@ -617,15 +625,25 @@ static void handle_client_fd(DijunBionicDnsProxy *p, int cfd)
         return;
     }
 
-    atomic_fetch_add(&p->total_queries, 1u);
-
     /* Hard privacy gate: 0 B outbound when offline_privacy_mode=1 */
     if (p->is_offline_fn && p->is_offline_fn(p->is_offline_user) != 0) {
+        atomic_fetch_add(&p->total_queries, 1u);
         atomic_fetch_add(&p->privacy_blocked, 1u);
         (void)dijun_dnsproxy_encode_error_reply(DIJUN_BIONIC_EAI_FAIL, err_reply);
         (void)send_all_timeout(cfd, err_reply, sizeof(err_reply), tmo);
         return;
     }
+
+    /* No-network gate: short-circuit before getaddrinfo() and before total_queries
+     * so offline cold-start Q-EPO DNS queries stay strictly 0 with zero blocking. */
+    if (p->is_net_down_fn && p->is_net_down_fn(p->is_net_down_user) != 0) {
+        atomic_fetch_add(&p->net_down_blocked, 1u);
+        (void)dijun_dnsproxy_encode_error_reply(DIJUN_BIONIC_EAI_FAIL, err_reply);
+        (void)send_all_timeout(cfd, err_reply, sizeof(err_reply), tmo);
+        return;
+    }
+
+    atomic_fetch_add(&p->total_queries, 1u);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -687,6 +705,34 @@ static void handle_client_fd(DijunBionicDnsProxy *p, int cfd)
     free(reply_buf);
 }
 
+static void dnsproxy_graceful_drain_and_close(int cfd, int timeout_ms)
+{
+    if (cfd < 0) return;
+    (void)shutdown(cfd, SHUT_WR);
+    uint8_t discard[256];
+    size_t drained = 0u;
+    uint64_t deadline = dnsproxy_boottime_ms() +
+                        (uint64_t)(timeout_ms > 0 ? timeout_ms : DNSPROXY_WORKER_DRAIN_MS);
+    while (drained < DNSPROXY_DRAIN_MAX_BYTES) {
+        ssize_t n = recv(cfd, discard, sizeof(discard), MSG_DONTWAIT);
+        if (n > 0) {
+            drained += (size_t)n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+        uint64_t now = dnsproxy_boottime_ms();
+        if (now >= deadline) break;
+        int rem = (int)(deadline - now);
+        struct pollfd pfd = { .fd = cfd, .events = POLLIN, .revents = 0 };
+        int prc = poll(&pfd, 1, rem);
+        if (prc <= 0) break;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) break;
+    }
+    close(cfd);
+}
+
 static void *dnsproxy_worker_main(void *arg)
 {
     DnsWorkerSlot *slot = (DnsWorkerSlot *)arg;
@@ -694,7 +740,9 @@ static void *dnsproxy_worker_main(void *arg)
     int cfd = slot->cfd;
 
     handle_client_fd(p, cfd);
-    close(cfd);
+    /* Gracefully half-close write side and drain remaining client bytes so
+     * AF_UNIX SOCK_STREAM never raises EPIPE/ECONNRESET on early 401 or normal replies. */
+    dnsproxy_graceful_drain_and_close(cfd, DNSPROXY_WORKER_DRAIN_MS);
 
     pthread_mutex_lock(&p->slot_mu);
     slot->cfd   = -1;
@@ -709,6 +757,105 @@ static void *dnsproxy_worker_main(void *arg)
         (void)wr;
     }
     return NULL;
+}
+
+typedef struct {
+    int      fd;
+    uint8_t  reply[8];
+    size_t   tx_off;
+    int      wr_shut;
+    size_t   rx_drained;
+    uint64_t deadline_ms;
+} DnsLingerSlot;
+
+static void linger_close_slot(DnsLingerSlot *s)
+{
+    if (s->fd >= 0) {
+        close(s->fd);
+        s->fd = -1;
+    }
+    s->tx_off      = 0u;
+    s->wr_shut     = 0;
+    s->rx_drained  = 0u;
+    s->deadline_ms = 0ULL;
+}
+
+/* Advance a non-blocking lingering early-reply slot; returns 1 when closed/finished. */
+static int linger_step_slot(DnsLingerSlot *s)
+{
+    if (s->fd < 0) return 1;
+    while (s->tx_off < sizeof(s->reply)) {
+        ssize_t sn = send(s->fd, s->reply + s->tx_off, sizeof(s->reply) - s->tx_off,
+                          MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (sn > 0) {
+            s->tx_off += (size_t)sn;
+            continue;
+        }
+        if (sn < 0 && errno == EINTR) continue;
+        if (sn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        linger_close_slot(s);
+        return 1;
+    }
+    if (s->tx_off == sizeof(s->reply) && !s->wr_shut) {
+        (void)shutdown(s->fd, SHUT_WR);
+        s->wr_shut = 1;
+    }
+    uint8_t discard[256];
+    while (s->rx_drained < DNSPROXY_DRAIN_MAX_BYTES) {
+        ssize_t rn = recv(s->fd, discard, sizeof(discard), MSG_DONTWAIT);
+        if (rn > 0) {
+            s->rx_drained += (size_t)rn;
+            continue;
+        }
+        if (rn == 0) {
+            /* Peer closed cleanly; finish immediately if reply has been flushed. */
+            if (s->tx_off == sizeof(s->reply)) {
+                linger_close_slot(s);
+                return 1;
+            }
+            break;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        linger_close_slot(s);
+        return 1;
+    }
+    if (s->rx_drained >= DNSPROXY_DRAIN_MAX_BYTES && s->tx_off == sizeof(s->reply)) {
+        linger_close_slot(s);
+        return 1;
+    }
+    if (dnsproxy_boottime_ms() >= s->deadline_ms) {
+        linger_close_slot(s);
+        return 1;
+    }
+    return 0;
+}
+
+static void linger_enqueue_early_reply(DnsLingerSlot *slots, int cfd, int32_t bionic_eai)
+{
+    DnsLingerSlot tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.fd          = cfd;
+    tmp.deadline_ms = dnsproxy_boottime_ms() + (uint64_t)DNSPROXY_LINGER_TIMEOUT_MS;
+    (void)dijun_dnsproxy_encode_error_reply(bionic_eai, tmp.reply);
+    if (linger_step_slot(&tmp)) return;
+
+    int chosen = -1;
+    int oldest = 0;
+    for (size_t i = 0u; i < DNSPROXY_LINGER_MAX; ++i) {
+        if (slots[i].fd < 0) {
+            chosen = (int)i;
+            break;
+        }
+        if (slots[i].deadline_ms < slots[oldest].deadline_ms) {
+            oldest = (int)i;
+        }
+    }
+    if (chosen < 0) {
+        linger_close_slot(&slots[oldest]);
+        chosen = oldest;
+    }
+    slots[chosen] = tmp;
 }
 
 static void reap_finished_slots(DijunBionicDnsProxy *p)
@@ -732,16 +879,53 @@ static void reap_finished_slots(DijunBionicDnsProxy *p)
 static void *dnsproxy_accept_main(void *arg)
 {
     DijunBionicDnsProxy *p = (DijunBionicDnsProxy *)arg;
+    DnsLingerSlot linger[DNSPROXY_LINGER_MAX];
+    for (size_t i = 0u; i < DNSPROXY_LINGER_MAX; ++i) {
+        memset(&linger[i], 0, sizeof(linger[i]));
+        linger[i].fd = -1;
+    }
+
     while (!atomic_load(&p->stop_flag)) {
-        struct pollfd pfds[2];
+        struct pollfd pfds[2u + DNSPROXY_LINGER_MAX];
+        size_t lmap[DNSPROXY_LINGER_MAX];
         pfds[0].fd = p->listen_fd;    pfds[0].events = POLLIN; pfds[0].revents = 0;
         pfds[1].fd = p->wake_pipe[0]; pfds[1].events = POLLIN; pfds[1].revents = 0;
+        nfds_t nfds = 2u;
+        int poll_tmo = -1; /* Strictly 0 Hz wakeups when idle & no pending linger closes */
+        uint64_t now = dnsproxy_boottime_ms();
+        for (size_t i = 0u; i < DNSPROXY_LINGER_MAX; ++i) {
+            if (linger[i].fd < 0) continue;
+            if (now >= linger[i].deadline_ms) {
+                linger_close_slot(&linger[i]);
+                continue;
+            }
+            int rem = (int)(linger[i].deadline_ms - now);
+            if (rem < 1) rem = 1;
+            if (poll_tmo < 0 || rem < poll_tmo) poll_tmo = rem;
+            lmap[nfds - 2u] = i;
+            pfds[nfds].fd = linger[i].fd;
+            pfds[nfds].events = (linger[i].tx_off < sizeof(linger[i].reply)) ? (POLLOUT | POLLIN) : POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
 
-        /* Strictly event-driven infinite sleep when idle (0 Hz wakeups) */
-        int prc = poll(pfds, 2, -1);
+        int prc = poll(pfds, nfds, poll_tmo);
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        /* Step active non-blocking lingering early-reply slots before accepting new bursts */
+        for (nfds_t k = 2u; k < nfds; ++k) {
+            size_t idx = lmap[k - 2u];
+            if (linger[idx].fd < 0) continue;
+            if (pfds[k].revents != 0 || dnsproxy_boottime_ms() >= linger[idx].deadline_ms) {
+                (void)linger_step_slot(&linger[idx]);
+            }
+        }
+        for (size_t i = 0u; i < DNSPROXY_LINGER_MAX; ++i) {
+            if (linger[i].fd >= 0 && dnsproxy_boottime_ms() >= linger[i].deadline_ms) {
+                linger_close_slot(&linger[i]);
+            }
         }
         if ((pfds[1].revents & POLLIN) != 0) {
             uint8_t drain[32];
@@ -751,7 +935,7 @@ static void *dnsproxy_accept_main(void *arg)
         }
         if ((pfds[0].revents & POLLIN) == 0) continue;
 
-        for (int burst = 0; burst < 16 && !atomic_load(&p->stop_flag); ++burst) {
+        for (int burst = 0; burst < 64 && !atomic_load(&p->stop_flag); ++burst) {
             int cfd = accept4(p->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cfd < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
@@ -779,13 +963,10 @@ static void *dnsproxy_accept_main(void *arg)
             pthread_mutex_unlock(&p->slot_mu);
 
             if (slot_idx < 0) {
-                /* R2-2: Strictly non-blocking 1-shot busy reply so slow peers never stall accept thread. */
+                /* Non-blocking 401 reply + SHUT_WR + lingering request drain so slow
+                 * peers never stall accept and concurrent AF_UNIX clients never hit EPIPE/ECONNRESET. */
                 atomic_fetch_add(&p->dropped_busy, 1u);
-                uint8_t err_reply[8];
-                (void)dijun_dnsproxy_encode_error_reply(DIJUN_BIONIC_EAI_AGAIN, err_reply);
-                ssize_t ignored = send(cfd, err_reply, sizeof(err_reply), MSG_NOSIGNAL | MSG_DONTWAIT);
-                (void)ignored;
-                close(cfd);
+                linger_enqueue_early_reply(linger, cfd, DIJUN_BIONIC_EAI_AGAIN);
                 continue;
             }
 
@@ -796,9 +977,13 @@ static void *dnsproxy_accept_main(void *arg)
                 p->slots[slot_idx].state = 0;
                 pthread_mutex_unlock(&p->slot_mu);
                 atomic_fetch_add(&p->dropped_busy, 1u);
-                close(cfd);
+                linger_enqueue_early_reply(linger, cfd, DIJUN_BIONIC_EAI_AGAIN);
             }
         }
+    }
+
+    for (size_t i = 0u; i < DNSPROXY_LINGER_MAX; ++i) {
+        linger_close_slot(&linger[i]);
     }
 
     /* Join every remaining active/finished worker before accept thread exits */
@@ -841,10 +1026,12 @@ DijunBionicDnsProxy *dijun_bionic_dnsproxyd_start(const DijunDnsProxyCfg *cfg)
     p->max_workers    = (cfg->max_workers > 0u && cfg->max_workers <= DIJUN_DNSPROXY_MAX_WORKERS)
                             ? cfg->max_workers
                             : DIJUN_DNSPROXY_MAX_WORKERS;
-    p->is_offline_fn   = cfg->is_offline_fn;
-    p->is_offline_user = cfg->is_offline_user;
-    p->resolve_fn      = cfg->resolve_fn;
-    p->resolve_user    = cfg->resolve_user;
+    p->is_offline_fn    = cfg->is_offline_fn;
+    p->is_offline_user  = cfg->is_offline_user;
+    p->is_net_down_fn   = cfg->is_net_down_fn;
+    p->is_net_down_user = cfg->is_net_down_user;
+    p->resolve_fn       = cfg->resolve_fn;
+    p->resolve_user     = cfg->resolve_user;
     memcpy(p->sock_path, cfg->sock_path, plen + 1u);
     for (uint32_t i = 0u; i < DIJUN_DNSPROXY_MAX_WORKERS; ++i) {
         p->slots[i].cfd = -1;
@@ -889,7 +1076,7 @@ DijunBionicDnsProxy *dijun_bionic_dnsproxyd_start(const DijunDnsProxyCfg *cfg)
     mode_t old_mask = umask(0111);
     int brc = bind(lfd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
     (void)umask(old_mask);
-    if (brc != 0 || listen(lfd, 16) != 0) {
+    if (brc != 0 || listen(lfd, DNSPROXY_LISTEN_BACKLOG) != 0) {
         close(lfd);
         (void)unlink(p->sock_path);
         close(p->wake_pipe[0]);
@@ -947,10 +1134,11 @@ void dijun_bionic_dnsproxyd_get_stats(const DijunBionicDnsProxy *p, DijunDnsProx
     if (!out_stats) return;
     memset(out_stats, 0, sizeof(*out_stats));
     if (!p) return;
-    out_stats->total_queries   = atomic_load(&p->total_queries);
-    out_stats->ok_queries      = atomic_load(&p->ok_queries);
-    out_stats->privacy_blocked = atomic_load(&p->privacy_blocked);
-    out_stats->err_queries     = atomic_load(&p->err_queries);
+    out_stats->total_queries    = atomic_load(&p->total_queries);
+    out_stats->ok_queries       = atomic_load(&p->ok_queries);
+    out_stats->privacy_blocked  = atomic_load(&p->privacy_blocked);
+    out_stats->net_down_blocked = atomic_load(&p->net_down_blocked);
+    out_stats->err_queries      = atomic_load(&p->err_queries);
     out_stats->rejected_peers  = atomic_load(&p->rejected_peers);
     out_stats->dropped_busy    = atomic_load(&p->dropped_busy);
 }

@@ -240,17 +240,17 @@ void TestT2DispParamDecimalAndNoIoctl27_34()
 	check(dijun_vdi_backlight_map_to_hw(65535u, 32768u) == DIJUN_BL_AUTO_MAX &&
 	      dijun_vdi_backlight_map_from_hw(DIJUN_BL_AUTO_MAX, 32768u) == 65535u,
 	      "T2: backlight_map_to_hw & from_hw symmetrically clamp hw_max to 16383");
-	check(dijun_vdi_backlight_map_to_hw(57800u, 16383u) == 5460u &&
-	      dijun_vdi_backlight_map_to_hw(57801u, 16383u) == 5461u,
-	      "T2: normal/HBM boundary 57800->5460, 57801->5461");
+	check(dijun_vdi_backlight_map_to_hw(57800u, 16383u) == 8191u &&
+	      dijun_vdi_backlight_map_to_hw(57801u, 16383u) == 8192u,
+	      "T2: normal/HBM boundary 57800->8191, 57801->8192");
 
 	/* HBM decimal disp_param "1 1\n" / "1 0\n" */
 	check(dijun_vdi_backlight_set_for_vdi(&v, 57800u) == 0 &&
 	      g_mock.mock_mi_disp_param_writes == 0,
-	      "T2: normal max DBV=5460 does not trigger HBM disp_param");
+	      "T2: normal max DBV=8191 does not trigger HBM disp_param");
 	check(dijun_vdi_backlight_set_for_vdi(&v, 57801u) == 0 &&
 	      std::strcmp(g_mock.mock_mi_disp_param_last, "1 1\n") == 0,
-	      "T2: DBV=5461 (>5460) emits decimal disp_param '1 1'");
+	      "T2: DBV=8192 (>8191) emits decimal disp_param '1 1'");
 	AssertNoHexDispParam(g_mock.mock_mi_disp_param_last, "T2: HBM on has zero 0x");
 	const int wAfterHbmOn = g_mock.mock_mi_disp_param_writes;
 	check(dijun_vdi_backlight_set_for_vdi(&v, 65535u) == 0 &&
@@ -259,7 +259,7 @@ void TestT2DispParamDecimalAndNoIoctl27_34()
 	      "T2: staying in HBM (16383) skips redundant '1 1'");
 	check(dijun_vdi_backlight_set_for_vdi(&v, 57800u) == 0 &&
 	      std::strcmp(g_mock.mock_mi_disp_param_last, "1 0\n") == 0,
-	      "T2: dropping back to DBV=5460 emits decimal disp_param '1 0'");
+	      "T2: dropping back to DBV=8191 emits decimal disp_param '1 0'");
 
 	/* sensor_lux decimal disp_param "10 <lux>\n" + dedup + clamp */
 	check(dijun_vdi_sync_sensor_lux(&v, 3321u) == 0 &&
@@ -303,12 +303,14 @@ void TestT2DispParamDecimalAndNoIoctl27_34()
 	      std::strcmp(g_mock.mock_mi_disp_param_last, "3 1\n") == 0,
 	      "T2: DOZE HBM Path 2 failure triggers decimal '3 1' backup");
 
-	alsMsg.ambient_lux = 200u; /* -> LBM=2 */
+	alsMsg.ambient_lux = 200u; /* -> LBM=2 when explicit lbm_force enabled */
+	v.aod_explicit_lbm_force = 1u;
 	g_mock.mock_mi_doze_mode = DIJUN_DOZE_BL_HBM;
 	g_mock.mock_panel_uninit_fail_bl_writes = 1;
 	check(dijun_vdi_aod_apply_ipc(&v, &alsMsg) == 0 &&
 	      std::strcmp(g_mock.mock_mi_disp_param_last, "3 2\n") == 0,
 	      "T2: DOZE LBM Path 2 failure triggers decimal '3 2' backup");
+	v.aod_explicit_lbm_force = 0u;
 
 	/* Low aod_max_hw_bl cap (<=150) must NOT bypass cap by escalating to Path 3 '3 1' (HBM 412 DBV) */
 	const uint32_t savedAodCap = v.aod_max_hw_bl;
@@ -702,8 +704,8 @@ void TestT4PostPqTripleFixAndMath()
 	      v.color_transform_en == 1 && v.matrix_blob != 0u,
 	      "T4d: DOZE bypasses positive offset_tbl (OLED black-floor safe) while retaining cached blob");
 	check(dijun_vdi_set_color_transform(&v, warm, 9u) == 0 &&
-	      g_mock.last_dsi_commit.mul_matrix_enable == 1u,
-	      "T4d: zero-offset linear matrix stays active during DOZE");
+	      g_mock.last_dsi_commit.mul_matrix_enable == 0u,
+	      "T4d: DOZE unconditionally bypasses linear MUL_MATRIX too (neutral #FFAFAFAF 1:1:1)");
 	check(dijun_vdi_set_color_transform(&v, nightPosOff, 16u) == 0 &&
 	      g_mock.last_dsi_commit.mul_matrix_enable == 0u,
 	      "T4d: applying positive offset_tbl inside DOZE keeps hardware bypassed");

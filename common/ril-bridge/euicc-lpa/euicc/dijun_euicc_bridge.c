@@ -46,6 +46,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef SO_PEERSEC
+#define SO_PEERSEC 31
+#endif
+
 static volatile sig_atomic_t g_euicc_stop = 0;
 
 static void on_sig(int sig)
@@ -229,90 +233,672 @@ static size_t hex_to_bytes_buf(const char *hex, uint8_t *out, size_t cap)
     return n;
 }
 
-/* ================= Peer Access Control (SO_PEERCRED + pinned /proc/<pid> dirfd) ================= */
-static bool verify_proc_status_uid_at(int pdir_fd, uid_t expected_uid, bool is_real_proc)
+/* ================= Peer Access Control (SO_PEERCRED + SO_PEERSEC + pinned /proc/<pid>) ================= */
+#define EUICC_PROC_CMDLINE_MAX_TOTAL   4096u
+#define EUICC_PROC_MOUNTINFO_MAX_BYTES (1024u * 1024u)
+#define EUICC_PROC_MOUNTINFO_LINE_MAX  8192u
+#define EUICC_PEERSEC_MAX_BYTES        512u
+#define EUICC_PEER_LOG_TOKEN_MAX       48u
+#define EUICC_ALLOWED_APP_BUNDLE       "org.paeoniaos.device.services"
+
+typedef int (*euicc_peersec_fetch_fn)(int cfd, char *sec_out, size_t sec_cap, void *ctx);
+
+struct euicc_peer_auth_hooks {
+    euicc_peersec_fetch_fn peersec_fn;
+    void                  *peersec_ctx;
+    bool                   skip_peercred_recheck;
+};
+
+static void sanitize_peer_log_token(const char *src, size_t src_len, char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    if (!src || src_len == 0u) {
+        snprintf(out, cap, "<empty>");
+        return;
+    }
+    size_t lim = EUICC_PEER_LOG_TOKEN_MAX;
+    if (cap <= 4u) {
+        out[0] = '\0';
+        return;
+    }
+    if (lim > cap - 4u) lim = cap - 4u;
+    size_t copy_n = (src_len < lim) ? src_len : lim;
+    for (size_t i = 0u; i < copy_n; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                  c == ':' || c == '/' || c == '-';
+        out[i] = ok ? (char)c : '?';
+    }
+    if (src_len > lim) {
+        out[copy_n++] = '.';
+        out[copy_n++] = '.';
+        out[copy_n++] = '.';
+    }
+    out[copy_n] = '\0';
+}
+
+static bool euicc_parse_mls_cat_token(const char **pp, char *prefix_out, unsigned long *num_out)
+{
+    const char *p = *pp;
+    if (*p != 'c' && *p != 'x') return false;
+    char pfx = *p++;
+    if (!(*p >= '0' && *p <= '9')) return false;
+    unsigned long v = 0ul;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10ul + (unsigned long)(*p - '0');
+        digits++;
+        if (digits > 6) return false;
+        p++;
+    }
+    *pp = p;
+    if (prefix_out) *prefix_out = pfx;
+    if (num_out) *num_out = v;
+    return true;
+}
+
+/* Matches concrete OHOS 7.0 system_basic_hap SELinux context returned by kernel SO_PEERSEC:
+ *   u:r:system_basic_hap:s0  or  o:r:system_basic_hap:s0[:c<n>/x<n>[,...]]
+ * Rejects normal_hap, debug_hap, system_core_hap, sh, unlabeled, versioned *_40 attrs,
+ * reversed/malformed MLS ranges, empty, control chars, or truncated SO_PEERSEC buffers. */
+static bool euicc_peersec_is_system_basic_hap(const char *sec)
+{
+    static const char kRoleType[] = "system_basic_hap:s0";
+    if (!sec) return false;
+    if (!((sec[0] == 'u' || sec[0] == 'o') && sec[1] == ':' && sec[2] == 'r' && sec[3] == ':')) {
+        return false;
+    }
+    const char *rest = sec + 4;
+    size_t blen = sizeof(kRoleType) - 1u;
+    size_t slen = strlen(rest);
+    if (slen < blen || memcmp(rest, kRoleType, blen) != 0) return false;
+    if (slen == blen) return true;
+    if (rest[blen] != ':' || blen + 2u >= slen) return false;
+
+    const char *p = rest + blen + 1u;
+    while (*p != '\0') {
+        char p1 = 0;
+        unsigned long n1 = 0ul;
+        if (!euicc_parse_mls_cat_token(&p, &p1, &n1)) return false;
+        if (*p == '.') {
+            p++;
+            char p2 = 0;
+            unsigned long n2 = 0ul;
+            if (!euicc_parse_mls_cat_token(&p, &p2, &n2)) return false;
+            if (p2 != p1 || n2 < n1) return false;
+        }
+        if (*p == ',') {
+            p++;
+            if (*p == '\0') return false;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool fetch_peersec_raw(int cfd, const struct euicc_peer_auth_hooks *hooks,
+                              char *sec_out, size_t sec_cap)
+{
+    if (!sec_out || sec_cap < 8u) return false;
+    sec_out[0] = '\0';
+    size_t raw_len = 0u;
+    if (hooks && hooks->peersec_fn) {
+        if (hooks->peersec_fn(cfd, sec_out, sec_cap, hooks->peersec_ctx) != 0) {
+            sec_out[0] = '\0';
+            return false;
+        }
+        sec_out[sec_cap - 1u] = '\0';
+        raw_len = strlen(sec_out);
+    } else {
+        if (cfd < 0) return false;
+        socklen_t slen = (socklen_t)(sec_cap - 1u);
+        memset(sec_out, 0, sec_cap);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERSEC, sec_out, &slen) != 0) {
+            sec_out[0] = '\0';
+            return false;
+        }
+        raw_len = (size_t)slen;
+    }
+    /* Fail-closed on empty or possibly truncated (filled cap - 1) SO_PEERSEC value */
+    if (raw_len == 0u || raw_len >= sec_cap - 1u) {
+        sec_out[0] = '\0';
+        return false;
+    }
+    sec_out[raw_len] = '\0';
+    size_t real_len = raw_len;
+    while (real_len > 0u && sec_out[real_len - 1u] == '\0') real_len--;
+    if (real_len == 0u) {
+        sec_out[0] = '\0';
+        return false;
+    }
+    for (size_t i = 0u; i < real_len; ++i) {
+        unsigned char c = (unsigned char)sec_out[i];
+        if (c < 0x21u || c > 0x7Eu) {
+            sec_out[0] = '\0';
+            return false;
+        }
+    }
+    sec_out[real_len] = '\0';
+    return true;
+}
+
+static bool read_proc_stat_starttime_at(int pdir_fd, uint64_t *start_out)
+{
+    if (!start_out) return false;
+    *start_out = 0u;
+    int sfd = openat(pdir_fd, "stat", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (sfd < 0) return false;
+    char buf[1024];
+    size_t got = 0u;
+    while (got < sizeof(buf) - 1u) {
+        ssize_t n = read(sfd, buf + got, sizeof(buf) - 1u - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            close(sfd);
+            return false;
+        }
+    }
+    close(sfd);
+    if (got == 0u) return false;
+    buf[got] = '\0';
+
+    const char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') return false;
+    const char *p = rp + 2;
+    int field = 3;
+    while (*p != '\0' && field < 22) {
+        while (*p != '\0' && *p != ' ') p++;
+        while (*p == ' ') p++;
+        field++;
+    }
+    if (field != 22 || !(*p >= '0' && *p <= '9')) return false;
+    char *endp = NULL;
+    unsigned long long v = strtoull(p, &endp, 10);
+    if (!endp || endp == p) return false;
+    *start_out = (uint64_t)v;
+    return true;
+}
+
+static bool verify_proc_status_ids_at(int pdir_fd, uid_t expected_uid, gid_t expected_gid,
+                                      bool is_real_proc)
 {
     int sfd = openat(pdir_fd, "status", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (sfd < 0) {
-        /* On production /proc, missing status MUST fail closed; in unit mock dirs without
-         * a status file, allow legacy cmdline-only fixtures while still enforcing when present. */
-        return !is_real_proc && errno == ENOENT;
+        return false;
     }
-    char buf[2048];
-    ssize_t n = read(sfd, buf, sizeof(buf) - 1u);
+    char buf[4096];
+    size_t got = 0u;
+    while (got < sizeof(buf) - 1u) {
+        ssize_t n = read(sfd, buf + got, sizeof(buf) - 1u - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            close(sfd);
+            return false;
+        }
+    }
     close(sfd);
-    if (n <= 0) return false;
-    buf[n] = '\0';
+    if (got == 0u) return false;
+    buf[got] = '\0';
 
+    bool uid_ok = false;
+    bool gid_seen = false;
+    bool gid_ok = false;
     const char *p = buf;
     while (*p != '\0') {
         if (strncmp(p, "Uid:", 4u) == 0) {
-            unsigned long ruid = 0ul, euid = 0ul;
-            if (sscanf(p + 4, "%lu %lu", &ruid, &euid) != 2) return false;
-            return ((uid_t)ruid == expected_uid && (uid_t)euid == expected_uid);
+            unsigned long ruid = 0ul, euid = 0ul, suid = 0ul, fsuid = 0ul;
+            int cnt = sscanf(p + 4, "%lu %lu %lu %lu", &ruid, &euid, &suid, &fsuid);
+            if (cnt == 4) {
+                uid_ok = ((uid_t)ruid == expected_uid && (uid_t)euid == expected_uid &&
+                          (uid_t)suid == expected_uid && (uid_t)fsuid == expected_uid);
+            } else if (cnt >= 2) {
+                uid_ok = ((uid_t)ruid == expected_uid && (uid_t)euid == expected_uid);
+            } else {
+                return false;
+            }
+        } else if (strncmp(p, "Gid:", 4u) == 0) {
+            gid_seen = true;
+            unsigned long rgid = 0ul, egid = 0ul, sgid = 0ul, fsgid = 0ul;
+            int cnt = sscanf(p + 4, "%lu %lu %lu %lu", &rgid, &egid, &sgid, &fsgid);
+            if (cnt >= 2) {
+                gid_ok = ((gid_t)rgid == expected_gid && (gid_t)egid == expected_gid);
+            } else {
+                return false;
+            }
         }
         const char *nl = strchr(p, '\n');
         if (!nl) break;
         p = nl + 1;
     }
-    return false;
+    if (!uid_ok) return false;
+    if (gid_seen && !gid_ok) return false;
+    if (is_real_proc && !gid_ok) return false;
+    return true;
 }
 
-static bool read_proc_cmdline_arg0_verified(const char *proc_root, pid_t pid, uid_t expected_uid,
-                                            char *out, size_t cap)
+static bool euicc_valid_bundle_token(const char *s, size_t len)
 {
-    if (!out || cap == 0u || pid <= 0) return false;
-    out[0] = '\0';
-    const char *root = (proc_root && proc_root[0]) ? proc_root : "/proc";
-    bool is_real_proc = (strcmp(root, "/proc") == 0);
-    char dir_path[256];
-    int dn = snprintf(dir_path, sizeof(dir_path), "%s/%d", root, (int)pid);
-    if (dn <= 0 || (size_t)dn >= sizeof(dir_path)) return false;
+    if (!s || len == 0u || len >= 128u) return false;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && i + 1u < len && s[i + 1u] == '.') return false;
+    }
+    return true;
+}
 
-    int pdir = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (pdir < 0) return false;
+static bool euicc_parse_canonical_u32(const char *s, size_t len, uint32_t *out)
+{
+    if (!s || len == 0u || len > 10u || !out) return false;
+    if (len > 1u && s[0] == '0') return false;
+    uint64_t v = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10u + (uint64_t)(s[i] - '0');
+        if (v > UINT32_MAX) return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
 
-    if (!verify_proc_status_uid_at(pdir, expected_uid, is_real_proc)) {
-        close(pdir);
+static bool euicc_is_persistent_app_fstype(const char *fs, size_t len)
+{
+    if (!fs || len == 0u) return false;
+    return (len == 4u && memcmp(fs, "f2fs", 4u) == 0) ||
+           (len == 4u && memcmp(fs, "ext4", 4u) == 0) ||
+           (len == 4u && memcmp(fs, "hmfs", 4u) == 0) ||
+           (len == 5u && memcmp(fs, "erofs", 5u) == 0) ||
+           (len == 5u && memcmp(fs, "btrfs", 5u) == 0) ||
+           (len == 3u && memcmp(fs, "xfs", 3u) == 0);
+}
+
+static bool euicc_extract_el1_bundle_root(const char *root, size_t rlen,
+                                          char *bundle_out, size_t bundle_cap)
+{
+    static const char kPfx1[] = "/app/el1/bundle/public/";
+    static const char kPfx2[] = "/data/app/el1/bundle/public/";
+    const char *rest = NULL;
+    size_t rest_len = 0u;
+    if (rlen > sizeof(kPfx1) - 1u && memcmp(root, kPfx1, sizeof(kPfx1) - 1u) == 0) {
+        rest = root + (sizeof(kPfx1) - 1u);
+        rest_len = rlen - (sizeof(kPfx1) - 1u);
+    } else if (rlen > sizeof(kPfx2) - 1u && memcmp(root, kPfx2, sizeof(kPfx2) - 1u) == 0) {
+        rest = root + (sizeof(kPfx2) - 1u);
+        rest_len = rlen - (sizeof(kPfx2) - 1u);
+    } else {
         return false;
     }
-
-    int fd = openat(pdir, "cmdline", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        close(pdir);
+    if (!euicc_valid_bundle_token(rest, rest_len) || rest_len + 1u > bundle_cap) {
         return false;
     }
-    char buf[256];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    close(fd);
+    memcpy(bundle_out, rest, rest_len);
+    bundle_out[rest_len] = '\0';
+    return true;
+}
 
-    /* Re-verify status Uid while pdir is still pinned to defend against concurrent exec/PID reuse */
-    if (!verify_proc_status_uid_at(pdir, expected_uid, is_real_proc)) {
-        close(pdir);
+static bool euicc_extract_el_base_root(const char *root, size_t rlen, const char *el_tag,
+                                       uint32_t *user_id_out, char *bundle_out, size_t bundle_cap)
+{
+    char pfx1[24], pfx2[32];
+    int n1 = snprintf(pfx1, sizeof(pfx1), "/app/%s/", el_tag);
+    int n2 = snprintf(pfx2, sizeof(pfx2), "/data/app/%s/", el_tag);
+    if (n1 <= 0 || n2 <= 0) return false;
+    const char *rest = NULL;
+    size_t rest_len = 0u;
+    if (rlen > (size_t)n1 && memcmp(root, pfx1, (size_t)n1) == 0) {
+        rest = root + n1;
+        rest_len = rlen - (size_t)n1;
+    } else if (rlen > (size_t)n2 && memcmp(root, pfx2, (size_t)n2) == 0) {
+        rest = root + n2;
+        rest_len = rlen - (size_t)n2;
+    } else {
         return false;
     }
-    close(pdir);
-
-    /* Reject empty or overlong/truncated (>= 255B) cmdlines fail-closed */
-    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
-    size_t n_sz = (size_t)n;
-
-    /* Find first NUL (or end); reject any non-NUL trailing arguments (multi-arg spoofing) */
-    size_t len = 0u;
-    while (len < n_sz && buf[len] != '\0') {
-        len++;
+    const char *slash = (const char *)memchr(rest, '/', rest_len);
+    if (!slash) return false;
+    size_t ulen = (size_t)(slash - rest);
+    if (!euicc_parse_canonical_u32(rest, ulen, user_id_out)) return false;
+    static const char kBaseMid[] = "/base/";
+    size_t after_u_len = rest_len - ulen;
+    if (after_u_len <= sizeof(kBaseMid) - 1u ||
+        memcmp(slash, kBaseMid, sizeof(kBaseMid) - 1u) != 0) {
+        return false;
     }
-    for (size_t k = len; k < n_sz; ++k) {
-        if (buf[k] != '\0' && buf[k] != '\n' && buf[k] != '\r') {
-            return false;
+    const char *b = slash + (sizeof(kBaseMid) - 1u);
+    size_t blen = after_u_len - (sizeof(kBaseMid) - 1u);
+    if (!euicc_valid_bundle_token(b, blen) || blen + 1u > bundle_cap) return false;
+    memcpy(bundle_out, b, blen);
+    bundle_out[blen] = '\0';
+    return true;
+}
+
+struct euicc_mountinfo_state {
+    uint32_t expected_user_id;
+    bool     seen_el1_bundle;
+    bool     seen_el1_base;
+    bool     seen_el2_base;
+    char     bundle_el1[128];
+    char     bundle_el1_base[128];
+    char     bundle_el2_base[128];
+    const char *fail_reason;
+};
+
+static bool euicc_process_mountinfo_line(const char *line, size_t len,
+                                         struct euicc_mountinfo_state *st)
+{
+    if (len == 0u) return true;
+    /* Parse standard Linux mountinfo fields:
+     *   0:mnt_id 1:parent_id 2:maj:min 3:mnt_root 4:mount_point 5:opts [opt...] - fs_type source ... */
+    const char *p = line;
+    const char *end = line + len;
+    const char *toks[5];
+    size_t tlens[5];
+    for (int i = 0; i < 5; ++i) {
+        while (p < end && *p == ' ') p++;
+        if (p >= end) return true;
+        const char *ts = p;
+        while (p < end && *p != ' ') p++;
+        toks[i] = ts;
+        tlens[i] = (size_t)(p - ts);
+    }
+
+    const char *mnt_root = toks[3];
+    size_t mnt_root_len = tlens[3];
+    const char *mp = toks[4];
+    size_t mp_len = tlens[4];
+
+    int kind = 0; /* 1 = el1/bundle, 2 = el1/base, 3 = el2/base */
+    if (mp_len == 24u && memcmp(mp, "/data/storage/el1/bundle", 24u) == 0) {
+        kind = 1;
+    } else if (mp_len == 22u && memcmp(mp, "/data/storage/el1/base", 22u) == 0) {
+        kind = 2;
+    } else if (mp_len == 22u && memcmp(mp, "/data/storage/el2/base", 22u) == 0) {
+        kind = 3;
+    } else {
+        return true;
+    }
+
+    /* Locate standalone "-" separator and immediately following fs_type token */
+    const char *fs_tok = NULL;
+    size_t fs_len = 0u;
+    while (p < end) {
+        while (p < end && *p == ' ') p++;
+        if (p >= end) break;
+        const char *ts = p;
+        while (p < end && *p != ' ') p++;
+        size_t tl = (size_t)(p - ts);
+        if (tl == 1u && ts[0] == '-') {
+            while (p < end && *p == ' ') p++;
+            if (p < end) {
+                fs_tok = p;
+                while (p < end && *p != ' ') p++;
+                fs_len = (size_t)(p - fs_tok);
+            }
+            break;
         }
     }
-    while (len > 0u && (buf[len - 1u] == '\n' || buf[len - 1u] == '\r')) {
-        len--;
+    if (!fs_tok || fs_len == 0u) {
+        st->fail_reason = "mountinfo_malformed";
+        return false;
     }
-    if (len == 0u || len >= cap) return false;
-    memcpy(out, buf, len);
+
+    bool persist_fs = euicc_is_persistent_app_fstype(fs_tok, fs_len);
+
+    if (kind == 1) {
+        if (!persist_fs) {
+            st->fail_reason = "mountinfo_bad_fstype";
+            return false;
+        }
+        char b[128];
+        if (!euicc_extract_el1_bundle_root(mnt_root, mnt_root_len, b, sizeof(b))) {
+            st->fail_reason = "mountinfo_bad_root";
+            return false;
+        }
+        if (st->seen_el1_bundle && strcmp(st->bundle_el1, b) != 0) {
+            st->fail_reason = "mountinfo_bundle_conflict";
+            return false;
+        }
+        snprintf(st->bundle_el1, sizeof(st->bundle_el1), "%s", b);
+        st->seen_el1_bundle = true;
+    } else if (kind == 2) {
+        if (!persist_fs) {
+            st->fail_reason = "mountinfo_bad_fstype";
+            return false;
+        }
+        uint32_t mnt_uid = 0u;
+        char b[128];
+        if (!euicc_extract_el_base_root(mnt_root, mnt_root_len, "el1", &mnt_uid, b, sizeof(b))) {
+            st->fail_reason = "mountinfo_bad_root";
+            return false;
+        }
+        if (mnt_uid != st->expected_user_id) {
+            st->fail_reason = "mountinfo_uid_user_mismatch";
+            return false;
+        }
+        if (st->seen_el1_base && strcmp(st->bundle_el1_base, b) != 0) {
+            st->fail_reason = "mountinfo_bundle_conflict";
+            return false;
+        }
+        snprintf(st->bundle_el1_base, sizeof(st->bundle_el1_base), "%s", b);
+        st->seen_el1_base = true;
+    } else if (kind == 3 && persist_fs) {
+        /* When el2/base is mounted from persistent userdata (post-unlock), enforce exact binding */
+        uint32_t mnt_uid = 0u;
+        char b[128];
+        if (!euicc_extract_el_base_root(mnt_root, mnt_root_len, "el2", &mnt_uid, b, sizeof(b))) {
+            st->fail_reason = "mountinfo_el2_mismatch";
+            return false;
+        }
+        if (mnt_uid != st->expected_user_id) {
+            st->fail_reason = "mountinfo_uid_user_mismatch";
+            return false;
+        }
+        if (st->seen_el2_base && strcmp(st->bundle_el2_base, b) != 0) {
+            st->fail_reason = "mountinfo_el2_mismatch";
+            return false;
+        }
+        snprintf(st->bundle_el2_base, sizeof(st->bundle_el2_base), "%s", b);
+        st->seen_el2_base = true;
+    }
+    return true;
+}
+
+/* Reads kernel-authoritative /proc/<pid>/mountinfo (0444, ZERO ptrace, ZERO new SELinux CIL:
+ * dijun_sidecar_ril already holds dir:search + file:{open read} on system_basic_hap, while
+ * system_basic_hap holds sys_admin=DENY, sys_chroot=DENY, user_namespace:create=DENY) to
+ * unforgeably bind the peer process and userId to its exact appspawn bundle sandbox. */
+static bool verify_proc_mountinfo_bundle_at(int pdir_fd, uid_t peer_uid,
+                                            char *bundle_out, size_t bundle_cap,
+                                            const char **reason_out, int *err_out)
+{
+    if (bundle_out && bundle_cap > 0u) bundle_out[0] = '\0';
+    if (reason_out) *reason_out = "ok";
+    if (err_out) *err_out = 0;
+
+    int mfd = openat(pdir_fd, "mountinfo", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (mfd < 0) {
+        if (err_out) *err_out = errno;
+        if (reason_out) *reason_out = "mountinfo_open_failed";
+        return false;
+    }
+
+    struct euicc_mountinfo_state st;
+    memset(&st, 0, sizeof(st));
+    st.expected_user_id = (uint32_t)peer_uid / 200000u;
+
+    char line_buf[EUICC_PROC_MOUNTINFO_LINE_MAX];
+    size_t line_len = 0u;
+    size_t total_read = 0u;
+    char chunk[4096];
+    const char *fail_reason = NULL;
+    int fail_errno = 0;
+
+    for (;;) {
+        ssize_t n = read(mfd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fail_errno = errno;
+            fail_reason = "mountinfo_read_failed";
+            break;
+        }
+        if (n == 0) break;
+        if (total_read + (size_t)n > EUICC_PROC_MOUNTINFO_MAX_BYTES) {
+            fail_reason = "mountinfo_oversize";
+            break;
+        }
+        total_read += (size_t)n;
+        for (ssize_t i = 0; i < n; ++i) {
+            char ch = chunk[i];
+            if (ch == '\0') {
+                fail_reason = "mountinfo_nul_byte";
+                break;
+            }
+            if (ch == '\n') {
+                if (!euicc_process_mountinfo_line(line_buf, line_len, &st)) {
+                    fail_reason = st.fail_reason ? st.fail_reason : "mountinfo_invalid";
+                    break;
+                }
+                line_len = 0u;
+            } else {
+                if (line_len + 1u >= sizeof(line_buf)) {
+                    fail_reason = "mountinfo_line_oversize";
+                    break;
+                }
+                line_buf[line_len++] = ch;
+            }
+        }
+        if (fail_reason) break;
+    }
+    close(mfd);
+
+    if (!fail_reason && line_len > 0u) {
+        if (!euicc_process_mountinfo_line(line_buf, line_len, &st)) {
+            fail_reason = st.fail_reason ? st.fail_reason : "mountinfo_invalid";
+        }
+    }
+    if (fail_reason) {
+        if (err_out) *err_out = fail_errno;
+        if (reason_out) *reason_out = fail_reason;
+        return false;
+    }
+    if (!st.seen_el1_bundle || !st.seen_el1_base) {
+        if (reason_out) *reason_out = "mountinfo_incomplete";
+        return false;
+    }
+    if (strcmp(st.bundle_el1, st.bundle_el1_base) != 0) {
+        if (reason_out) *reason_out = "mountinfo_bundle_conflict";
+        return false;
+    }
+    if (st.seen_el2_base && strcmp(st.bundle_el1, st.bundle_el2_base) != 0) {
+        if (reason_out) *reason_out = "mountinfo_el2_mismatch";
+        return false;
+    }
+    if (bundle_out && bundle_cap > 0u) {
+        snprintf(bundle_out, bundle_cap, "%s", st.bundle_el1);
+    }
+    if (strcmp(st.bundle_el1, EUICC_ALLOWED_APP_BUNDLE) != 0) {
+        if (reason_out) *reason_out = "mountinfo_bundle_denied";
+        return false;
+    }
+    return true;
+}
+
+static bool read_proc_cmdline_arg0_at(int pdir_fd, char *out, size_t cap,
+                                      const char **reason_out, int *err_out)
+{
+    if (reason_out) *reason_out = "ok";
+    if (err_out) *err_out = 0;
+    if (!out || cap < 2u) {
+        if (reason_out) *reason_out = "invalid_arg";
+        return false;
+    }
+    out[0] = '\0';
+
+    int fd = openat(pdir_fd, "cmdline", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (err_out) *err_out = errno;
+        if (reason_out) *reason_out = "cmdline_open_failed";
+        return false;
+    }
+
+    /* Stream-read up to 4096 B so OHOS 7.0 appspawn NUL-padded 275B..320B cmdline buffers
+     * are accepted cleanly while strictly rejecting any non-NUL argv[1] injection. */
+    size_t len = 0u;
+    size_t total_read = 0u;
+    int trail_mode = 0; /* 0 = arg0, 1 = CR/LF EOL, 2 = NUL padding */
+    char chunk[512];
+    const char *fail_reason = NULL;
+    int fail_errno = 0;
+
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fail_errno = errno;
+            fail_reason = "cmdline_read_failed";
+            break;
+        }
+        if (n == 0) break;
+        if (total_read + (size_t)n > EUICC_PROC_CMDLINE_MAX_TOTAL) {
+            fail_reason = "cmdline_oversize";
+            break;
+        }
+        total_read += (size_t)n;
+        for (ssize_t i = 0; i < n; ++i) {
+            char ch = chunk[i];
+            if (trail_mode == 0) {
+                if (ch == '\0') {
+                    trail_mode = 2;
+                } else if (ch == '\n' || ch == '\r') {
+                    trail_mode = 1;
+                } else {
+                    if (len + 1u >= cap) {
+                        out[len] = '\0';
+                        fail_reason = "cmdline_argv0_oversize";
+                        break;
+                    }
+                    out[len++] = ch;
+                }
+            } else if (trail_mode == 2) {
+                if (ch != '\0' && ch != '\n' && ch != '\r') {
+                    fail_reason = "cmdline_multi_arg";
+                    break;
+                }
+            } else {
+                if (ch != '\n' && ch != '\r') {
+                    fail_reason = "cmdline_multi_arg";
+                    break;
+                }
+            }
+        }
+        if (fail_reason) break;
+    }
+    close(fd);
     out[len] = '\0';
+
+    if (fail_reason) {
+        if (err_out) *err_out = fail_errno;
+        if (reason_out) *reason_out = fail_reason;
+        return false;
+    }
+    if (total_read == 0u || len == 0u) {
+        if (reason_out) *reason_out = "cmdline_empty";
+        return false;
+    }
     return true;
 }
 
@@ -331,55 +917,200 @@ static bool euicc_suffix_matches_exact_or_inst_digits(const char *sfx, size_t sl
     return true;
 }
 
+static bool is_ohos_app_uid_euicc(uid_t uid)
+{
+    uint32_t u = (uint32_t)uid;
+    uint32_t user_id = u / 200000u;
+    uint32_t app_part = u % 200000u;
+    if (user_id == 0u) {
+        return (u >= 20000u && u <= 65535u);
+    }
+    if (user_id < 100u) return false;
+    return (app_part >= 10000u && app_part <= 65535u);
+}
+
+/* Auxiliary extension-process filter: MUST ONLY be relied upon AFTER SO_PEERSEC + kernel
+ * /proc/<pid>/mountinfo have authoritatively bound the peer to org.paeoniaos.device.services. */
 static bool is_allowed_app_cmdline(const char *arg0)
 {
-    static const char *const kAllowedApps[] = {
-        "com.dijun.euicclpa",
-        "org.uniohos.device.services",
-        "com.ohos.telephonydataability",
-    };
     if (!arg0 || arg0[0] == '\0') return false;
-    for (size_t i = 0u; i < sizeof(kAllowedApps) / sizeof(kAllowedApps[0]); ++i) {
-        if (strcmp(arg0, kAllowedApps[i]) == 0) return true;
-    }
-    /* Allow least-privilege Settings UIExtension / tile processes of org.uniohos.device.services */
-    static const char kDevSvcPrefix[] = "org.uniohos.device.services:";
+    if (strcmp(arg0, EUICC_ALLOWED_APP_BUNDLE) == 0) return true;
+    /* Allow least-privilege Settings UIExtension / tile processes of org.paeoniaos.device.services */
+    static const char kDevSvcPrefix[] = EUICC_ALLOWED_APP_BUNDLE ":";
     size_t pfx_len = sizeof(kDevSvcPrefix) - 1u;
     if (strncmp(arg0, kDevSvcPrefix, pfx_len) == 0) {
         const char *sfx = arg0 + pfx_len;
         size_t slen = strlen(sfx);
         if (euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "sys/commonUI") ||
+            euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "ui") ||
             euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "SettingsMenuExtAbility") ||
-            euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "QuickControlTileExtAbility")) {
+            euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "QuickControlTileExtAbility") ||
+            euicc_suffix_matches_exact_or_inst_digits(sfx, slen, "EuiccManagerUIExtension")) {
             return true;
         }
     }
     return false;
 }
 
-static bool is_peer_authorized(const struct ucred *cred, bool allow_self_uid, const char *proc_root)
+static bool is_peer_authorized_with_hooks(int cfd, const struct ucred *cred, bool allow_self_uid,
+                                          const char *proc_root,
+                                          const struct euicc_peer_auth_hooks *hooks,
+                                          char *reason_buf, size_t reason_cap,
+                                          char *peersec_buf, size_t peersec_cap,
+                                          char *prefix_buf, size_t prefix_cap)
 {
-    if (!cred) return false;
+    if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "denied");
+    if (peersec_buf && peersec_cap > 0u) snprintf(peersec_buf, peersec_cap, "unavail");
+    if (prefix_buf && prefix_cap > 0u) snprintf(prefix_buf, prefix_cap, "<none>");
+    if (!cred) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "null_cred");
+        return false;
+    }
+
     /* System telephony/OMAPI privileged daemons (verified R3 /system/etc/passwd:
      * root=0, radio/telephony_sa=1001, shell=2000, riladapter_host=3032,
-     * secure_element_host=3047, se_service=3064) */
+     * secure_element_host=3047, se_service=3064; SELinux connectto gated in policy.31) */
     if (cred->uid == 0u || cred->uid == 1001u || cred->uid == 2000u ||
         cred->uid == 3032u || cred->uid == 3047u || cred->uid == 3064u) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "ok_sys_uid");
         return true;
     }
     if (allow_self_uid && cred->uid == geteuid()) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "ok_self_uid");
         return true;
     }
-    /* OHOS sandboxed app UIDs (>= 20010000): MUST match pinned /proc/<pid> status Uid +
-     * single-arg NUL-terminated cmdline allowlist! Closes arbitrary 3rd-party app access. */
-    if (cred->uid >= 20010000u && cred->pid > 0) {
-        char arg0[160];
-        if (read_proc_cmdline_arg0_verified(proc_root, cred->pid, cred->uid, arg0, sizeof(arg0)) &&
-            is_allowed_app_cmdline(arg0)) {
-            return true;
+
+    /* Capture SO_PEERSEC upfront for both enforcement (app UIDs) and sanitized diagnostics */
+    char raw_sec[EUICC_PEERSEC_MAX_BYTES];
+    bool got_sec = fetch_peersec_raw(cfd, hooks, raw_sec, sizeof(raw_sec));
+    if (got_sec && peersec_buf && peersec_cap > 0u) {
+        sanitize_peer_log_token(raw_sec, strlen(raw_sec), peersec_buf, peersec_cap);
+    }
+
+    if (!is_ohos_app_uid_euicc(cred->uid) || cred->pid <= 0) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "uid_range_denied");
+        return false;
+    }
+
+    /* 1. Mandatory SO_PEERSEC enforcement: app peers MUST match concrete system_basic_hap:s0 */
+    if (!got_sec) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "peersec_unavailable");
+        return false;
+    }
+    if (!euicc_peersec_is_system_basic_hap(raw_sec)) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "peersec_denied");
+        return false;
+    }
+
+    /* 2. Pin /proc/<pid> with O_PATH|O_DIRECTORY|O_NOFOLLOW (dir:search only, zero dir:read) */
+    const char *root = (proc_root && proc_root[0]) ? proc_root : "/proc";
+    bool is_real_proc = (strcmp(root, "/proc") == 0);
+    char dir_path[256];
+    int dn = snprintf(dir_path, sizeof(dir_path), "%s/%d", root, (int)cred->pid);
+    if (dn <= 0 || (size_t)dn >= sizeof(dir_path)) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "proc_path_overflow");
+        return false;
+    }
+    int pdir = open(dir_path, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (pdir < 0) {
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "proc_open_failed(e=%d)", errno);
+        return false;
+    }
+
+    /* 3. Pre-check stat starttime + status Uid/Gid (anti-PID-reuse & anti-setuid) */
+    uint64_t st1 = 0u, st2 = 0u;
+    if (!read_proc_stat_starttime_at(pdir, &st1)) {
+        close(pdir);
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "stat_invalid");
+        return false;
+    }
+    if (!verify_proc_status_ids_at(pdir, cred->uid, cred->gid, is_real_proc)) {
+        close(pdir);
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "status_uid_mismatch");
+        return false;
+    }
+
+    /* 4. Unforgeable kernel sandbox binding via /proc/<pid>/mountinfo (binds userId + bundle) */
+    char mnt_bundle[128];
+    const char *mi_reason = "mountinfo_denied";
+    int mi_err = 0;
+    if (!verify_proc_mountinfo_bundle_at(pdir, cred->uid, mnt_bundle, sizeof(mnt_bundle),
+                                         &mi_reason, &mi_err)) {
+        if (mnt_bundle[0] != '\0' && prefix_buf && prefix_cap > 0u) {
+            sanitize_peer_log_token(mnt_bundle, strlen(mnt_bundle), prefix_buf, prefix_cap);
+        }
+        close(pdir);
+        if (reason_buf && reason_cap > 0u) {
+            if (mi_err > 0) snprintf(reason_buf, reason_cap, "%s(e=%d)", mi_reason, mi_err);
+            else snprintf(reason_buf, reason_cap, "%s", mi_reason);
+        }
+        return false;
+    }
+
+    /* 5. Auxiliary single-arg cmdline extension check (supports 275B..320B appspawn NUL padding) */
+    char arg0[256];
+    const char *cmd_reason = "cmdline_denied";
+    int cmd_err = 0;
+    bool ok_cmd = read_proc_cmdline_arg0_at(pdir, arg0, sizeof(arg0), &cmd_reason, &cmd_err);
+    if (prefix_buf && prefix_cap > 0u) {
+        sanitize_peer_log_token(arg0, strlen(arg0), prefix_buf, prefix_cap);
+    }
+    if (!ok_cmd || !is_allowed_app_cmdline(arg0)) {
+        close(pdir);
+        if (reason_buf && reason_cap > 0u) {
+            if (ok_cmd) snprintf(reason_buf, reason_cap, "cmdline_not_allowlisted");
+            else if (cmd_err > 0) snprintf(reason_buf, reason_cap, "%s(e=%d)", cmd_reason, cmd_err);
+            else snprintf(reason_buf, reason_cap, "%s", cmd_reason);
+        }
+        return false;
+    }
+
+    /* 6. Post-recheck status + stat starttime while pdir remains pinned + SO_PEERCRED recheck */
+    if (!verify_proc_status_ids_at(pdir, cred->uid, cred->gid, is_real_proc)) {
+        close(pdir);
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "status_uid_recheck_mismatch");
+        return false;
+    }
+    if (!read_proc_stat_starttime_at(pdir, &st2) || st2 != st1) {
+        close(pdir);
+        if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "stat_starttime_changed");
+        return false;
+    }
+    close(pdir);
+
+    if (cfd >= 0 && !(hooks && hooks->skip_peercred_recheck)) {
+        struct ucred c2;
+        memset(&c2, 0, sizeof(c2));
+        socklen_t clen2 = (socklen_t)sizeof(c2);
+        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &c2, &clen2) != 0 ||
+            clen2 != (socklen_t)sizeof(c2) ||
+            c2.pid != cred->pid || c2.uid != cred->uid || c2.gid != cred->gid) {
+            if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "peercred_changed");
+            return false;
         }
     }
-    return false;
+
+    if (reason_buf && reason_cap > 0u) snprintf(reason_buf, reason_cap, "ok_app_verified");
+    return true;
+}
+
+static bool is_peer_authorized_ex(int cfd, const struct ucred *cred, bool allow_self_uid,
+                                  const char *proc_root,
+                                  char *reason_buf, size_t reason_cap,
+                                  char *peersec_buf, size_t peersec_cap,
+                                  char *prefix_buf, size_t prefix_cap)
+{
+    return is_peer_authorized_with_hooks(cfd, cred, allow_self_uid, proc_root, NULL,
+                                         reason_buf, reason_cap,
+                                         peersec_buf, peersec_cap,
+                                         prefix_buf, prefix_cap);
+}
+
+__attribute__((unused))
+static bool is_peer_authorized(const struct ucred *cred, bool allow_self_uid, const char *proc_root)
+{
+    return is_peer_authorized_ex(-1, cred, allow_self_uid, proc_root,
+                                 NULL, 0u, NULL, 0u, NULL, 0u);
 }
 
 /* ================= Zero-Polling Idle Timeout Computation ================= */
@@ -1427,11 +2158,22 @@ int main(int argc, char **argv)
 
         struct ucred cred;
         socklen_t clen = sizeof(cred);
-        if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
-            !is_peer_authorized(&cred, allow_self_uid, st->proc_root)) {
+        char rej_reason[64] = "peercred_failed";
+        char rej_label[64] = "unavail";
+        char rej_prefix[64] = "<none>";
+        int got_cred = (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0);
+        if (!got_cred ||
+            !is_peer_authorized_ex(cfd, &cred, allow_self_uid, st->proc_root,
+                                   rej_reason, sizeof(rej_reason),
+                                   rej_label, sizeof(rej_label),
+                                   rej_prefix, sizeof(rej_prefix))) {
             pthread_mutex_lock(&st->mu);
             st->unauthorized_rejects++;
             pthread_mutex_unlock(&st->mu);
+            fprintf(stderr, "dijun_euicc_bridge: peer_reject uid=%u reason=%s peersec=%s prefix=%s\n",
+                    got_cred ? (unsigned)cred.uid : 0xffffffffu,
+                    rej_reason, rej_label, rej_prefix);
+            fflush(stderr);
             close(cfd);
             continue;
         }

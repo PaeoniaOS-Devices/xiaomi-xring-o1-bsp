@@ -2881,6 +2881,23 @@ int32_t ohos_pref_mode_to_android_raf(int32_t mode)
     return 0; /* Invalid/unsupported OHOS mode: NEVER silently force 4G or 5G */
 }
 
+/* T800 MTK adjustRaf() rule 2 (libmtkmipc-ril.so @ 0x2f5070..0x2f50e8) unconditionally
+ * merges WCDMA and TD-SCDMA into kRaf3gMask (0x028e08). When OHOS / CallSetting requests
+ * standard 4-tier modes (34=NR_LTE_WCDMA_GSM, 5=LTE_WCDMA_GSM, 6=WCDMA_GSM), modem
+ * readback always carries TD-SCDMA (0x1bce0e, 0x0bce0e, 0x038e0e) and decodes to
+ * (40, 20, 16) in the exact 33-entry core_service bijection. Normalize those MTK-collapsed
+ * readback modes back to (34, 5, 6) at the GetPreferredNetwork response boundary while
+ * preserving the raw 33-entry bijection and keeping GSM(1)/CDMA modes (41,36,22,11) intact. */
+constexpr int32_t normalize_t800_ohos_pref_mode_readback(int32_t mode)
+{
+    switch (mode) {
+    case 40: return 34; /* NR_LTE_TDSCDMA_WCDMA_GSM -> NR_LTE_WCDMA_GSM */
+    case 20: return 5;  /* LTE_TDSCDMA_WCDMA_GSM    -> LTE_WCDMA_GSM    */
+    case 16: return 6;  /* TDSCDMA_WCDMA_GSM        -> WCDMA_GSM        */
+    default: return mode;
+    }
+}
+
 void extract_ims_party_number(const char *raw_num, const char *raw_pau, int32_t in_toa,
                               char *out_num, size_t out_cap, int32_t *out_toa)
 {
@@ -12860,6 +12877,7 @@ private:
             NrOptionTxn snap{};
             int32_t out_mode = 0;
             int32_t out_err = kHrilErrSuccess;
+            bool out_degraded = false;
 
             pthread_mutex_lock(&mu_);
             NrOptionTxn &tx = nr_opt_txns_[ps.nr_txn_id];
@@ -12885,17 +12903,32 @@ private:
                     bool n1_ok = (snap.n1_err == kHrilErrSuccess);
                     bool dc_unsupp = (!dc_ok && snap.dc_radio_err == 6);
                     bool n1_unsupp = (!n1_ok && snap.n1_radio_err == 6);
-                    if ((dc_ok && n1_ok) || (dc_ok && n1_unsupp) || (n1_ok && dc_unsupp)) {
+                    bool dc_rnav_get = (is_get && !dc_ok && snap.dc_radio_err == 1 && n1_ok);
+                    bool n1_rnav_get = (is_get && !n1_ok && snap.n1_radio_err == 1 && dc_ok);
+                    if ((dc_ok && n1_ok) || (dc_ok && n1_unsupp) || (n1_ok && dc_unsupp) ||
+                        dc_rnav_get || n1_rnav_get) {
                         if (is_get) {
-                            bool eff_dc = dc_ok ? snap.dc_enabled : cache_dc_enabled_[snap.slot];
-                            bool eff_n1 = n1_ok ? snap.n1_enabled : cache_n1_enabled_[snap.slot];
-                            out_mode = (eff_dc && eff_n1) ? 3
-                                       : (eff_n1 ? 2 : (eff_dc ? 1 : 0));
-                            cache_nr_option_mode_[snap.slot] = out_mode;
-                            if (dc_ok) cache_dc_enabled_[snap.slot] = snap.dc_enabled;
-                            if (n1_ok) cache_n1_enabled_[snap.slot] = snap.n1_enabled;
-                            cache_nr_option_valid_[snap.slot] = true;
-                            ++nr_opt_cache_gen_[snap.slot];
+                            if (dc_rnav_get || n1_rnav_get) {
+                                /* Single-leg RADIO_NOT_AVAILABLE during GET (e.g., secondary slot1
+                                 * standby/radio-off where EN-DC returns err=1/hril=10 while N1
+                                 * succeeds): report verified live leg without fabricating the
+                                 * unavailable leg and without poisoning NR option cache. */
+                                bool eff_dc = dc_ok ? snap.dc_enabled : false;
+                                bool eff_n1 = n1_ok ? snap.n1_enabled : false;
+                                out_mode = (eff_dc && eff_n1) ? 3
+                                           : (eff_n1 ? 2 : (eff_dc ? 1 : 0));
+                                out_degraded = true;
+                            } else {
+                                bool eff_dc = dc_ok ? snap.dc_enabled : cache_dc_enabled_[snap.slot];
+                                bool eff_n1 = n1_ok ? snap.n1_enabled : cache_n1_enabled_[snap.slot];
+                                out_mode = (eff_dc && eff_n1) ? 3
+                                           : (eff_n1 ? 2 : (eff_dc ? 1 : 0));
+                                cache_nr_option_mode_[snap.slot] = out_mode;
+                                if (dc_ok) cache_dc_enabled_[snap.slot] = snap.dc_enabled;
+                                if (n1_ok) cache_n1_enabled_[snap.slot] = snap.n1_enabled;
+                                cache_nr_option_valid_[snap.slot] = true;
+                                ++nr_opt_cache_gen_[snap.slot];
+                            }
                         } else {
                             bool eff_dc = dc_ok ? snap.want_nsa : cache_dc_enabled_[snap.slot];
                             bool eff_n1 = n1_ok ? snap.want_sa : cache_n1_enabled_[snap.slot];
@@ -12965,17 +12998,25 @@ private:
                     int ns = clamp_slot(snap.slot);
                     pthread_mutex_lock(&mu_);
                     if (!last_nr_opt_log_valid_[ns] || last_nr_opt_log_mode_[ns] != out_mode ||
-                        last_nr_opt_log_err_[ns] != out_err) {
+                        last_nr_opt_log_err_[ns] != out_err ||
+                        last_nr_opt_log_degraded_[ns] != out_degraded) {
                         last_nr_opt_log_valid_[ns] = true;
                         last_nr_opt_log_mode_[ns] = out_mode;
                         last_nr_opt_log_err_[ns] = out_err;
+                        last_nr_opt_log_degraded_[ns] = out_degraded;
                         log_nr = true;
                     }
                     pthread_mutex_unlock(&mu_);
                     if (log_nr) {
-                        RIL_LOGI("[NR-OPT] slot=%d GET dc_err=%d dc=%d n1_err=%d n1=%d -> out_mode=%d err=%d",
-                                 snap.slot, snap.dc_err, snap.dc_enabled ? 1 : 0,
-                                 snap.n1_err, snap.n1_enabled ? 1 : 0, out_mode, out_err);
+                        if (out_degraded) {
+                            RIL_LOGI("[NR-OPT] slot=%d GET dc_err=%d dc=%d n1_err=%d n1=%d -> out_mode=%d err=%d degraded=1",
+                                     snap.slot, snap.dc_err, snap.dc_enabled ? 1 : 0,
+                                     snap.n1_err, snap.n1_enabled ? 1 : 0, out_mode, out_err);
+                        } else {
+                            RIL_LOGI("[NR-OPT] slot=%d GET dc_err=%d dc=%d n1_err=%d n1=%d -> out_mode=%d err=%d",
+                                     snap.slot, snap.dc_err, snap.dc_enabled ? 1 : 0,
+                                     snap.n1_err, snap.n1_enabled ? 1 : 0, out_mode, out_err);
+                        }
                     }
                     struct dijun_ril_scalar_msg m {};
                     m.base = {snap.slot, snap.ril_serial, snap.ril_request, out_err};
@@ -12996,15 +13037,23 @@ private:
             m.base = {ps.slot, ps.ril_serial, ps.ril_request, eff_err};
             int32_t raw_raf = 0;
             if (eff_err == 0 && api_.readInt32(in, &raw_raf) == 0) {
-                int32_t mode = android_raf_to_ohos_pref_mode(raw_raf);
-                if (mode < 0) {
+                int32_t raw_mode = android_raf_to_ohos_pref_mode(raw_raf);
+                if (raw_mode < 0) {
                     m.base.hril_error = kHrilErrInvalidResponse;
                     m.value0 = 0;
+                    RIL_LOGI("slot%d getAllowedNetworkTypesBitmap raw_raf=0x%x(%d) -> ohos_mode=0 err=%d",
+                             ps.slot, raw_raf, raw_raf, m.base.hril_error);
                 } else {
+                    int32_t mode = normalize_t800_ohos_pref_mode_readback(raw_mode);
                     m.value0 = mode;
+                    if (mode != raw_mode) {
+                        RIL_LOGI("slot%d getAllowedNetworkTypesBitmap raw_raf=0x%x(%d) -> raw_mode=%d ohos_mode=%d err=%d",
+                                 ps.slot, raw_raf, raw_raf, raw_mode, m.value0, m.base.hril_error);
+                    } else {
+                        RIL_LOGI("slot%d getAllowedNetworkTypesBitmap raw_raf=0x%x(%d) -> ohos_mode=%d err=%d",
+                                 ps.slot, raw_raf, raw_raf, m.value0, m.base.hril_error);
+                    }
                 }
-                RIL_LOGI("slot%d getAllowedNetworkTypesBitmap raw_raf=0x%x(%d) -> ohos_mode=%d err=%d",
-                         ps.slot, raw_raf, raw_raf, m.value0, m.base.hril_error);
             } else if (eff_err == 0) {
                 m.base.hril_error = kHrilErrInvalidResponse;
             }
@@ -20319,6 +20368,7 @@ private:
     uint32_t setup_pdp_collision_reject_cnt_[2]{};
     uint32_t wwan_down_cnt_[2]{};
     bool last_nr_opt_log_valid_[2]{};
+    bool last_nr_opt_log_degraded_[2]{};
     int32_t last_nr_opt_log_mode_[2]{};
     int32_t last_nr_opt_log_err_[2]{};
     ActivePdpSetupTrack pdp_setup_tracks_[2][DIJUN_RIL_MAX_PDP_ITEMS]{};
@@ -20416,7 +20466,7 @@ public:
         for (int s = 0; s < 2; ++s) {
             radio_state_[s] = 1;
             sim_state_[s] = kSimNotInserted;
-            pref_net_[s] = 40; /* NR_LTE_TDSCDMA_WCDMA_GSM (0x1bce0e, core_service @ 0x42938) */
+            pref_net_[s] = 34; /* NR_LTE_WCDMA_GSM (canonical readback of T800 0x1bce0e) */
             nr_rsrp_[s] = 0;
             nr_rsrq_[s] = 0;
             nr_sinr_[s] = 0;
@@ -21798,11 +21848,12 @@ public:
                 m.base.hril_error = kHrilErrInvalidResponse;
                 return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
             }
-            int32_t ohos_mode = android_raf_to_ohos_pref_mode(raf);
-            if (ohos_mode < 0) {
+            int32_t raw_mode = android_raf_to_ohos_pref_mode(raf);
+            if (raw_mode < 0) {
                 m.base.hril_error = kHrilErrInvalidResponse;
                 return hub_->SendResp(client_fd, req_hdr.seq_id, req_hdr.opcode, 0, &m, sizeof(m));
             }
+            int32_t ohos_mode = normalize_t800_ohos_pref_mode_readback(raw_mode);
             pthread_mutex_lock(&io_mu_);
             pref_net_[s] = ohos_mode;
             pthread_mutex_unlock(&io_mu_);
@@ -25195,7 +25246,7 @@ private:
         int32_t radio_state = 1;
         int32_t sim_state = kSimReady;
         int32_t sim_type = 2;
-        int32_t pref_net = 40; /* NR_LTE_TDSCDMA_WCDMA_GSM (0x1bce0e) */
+        int32_t pref_net = 34; /* NR_LTE_WCDMA_GSM (canonical readback of T800 0x1bce0e) */
         int32_t reg_status = 1;
         int32_t radio_tech = kTechNr;
         int32_t muted = 0;

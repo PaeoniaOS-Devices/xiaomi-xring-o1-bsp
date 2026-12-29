@@ -1,0 +1,4 @@
+# b000030 Track-2 (D5 Xiaomi Multi-Panel Same-Color) vendor_b display LUT assets
+# Read-only stock OS4 17x17x17 3DLUTs + 101-level CCT PCC fallback under /vendor/etc/display/o2s_42_02_0a
+# Strictly u:object_r:vendor_etc_file:s0 (already readable by composer_host_40 in baseline; zero new SELinux rules).
+/vendor/etc/display/o2s_42_02_0a(/.*)?                           u:object_r:vendor_etc_file:s0

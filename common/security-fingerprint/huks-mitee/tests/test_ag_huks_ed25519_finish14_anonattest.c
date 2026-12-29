@@ -7,10 +7,11 @@
  *   T2: huawei_id_svc JWT HksUpdate -> HksFinish buffer reuse (out0->size preserved on
  *       non-cipher Update; huks_ca_hdi.c out0->size < l0 -> -7 before !out0->data -> -14;
  *       AES cipher buffered & streaming Update unchanged).
- *   T3: Anonymous attestation DcmBlob wire format matching dcm_service ParseAppIdAndCert
- *       (0x96200..0x96464: [u32 appIdLen][appId + 4B zero pad][u32 certLen][cert DER]),
+ *   T3: Anonymous attestation DcmBlob wire format matching 7.0 dcm_service
+ *       ParseAppIdAndCert + CertChainParser::Parse(cert, 3) (total <= 8192:
+ *       [u32 appIdLen][appId + 4B zero pad][u32 cert_size][u32 3][3 x (len+der+pad4)]),
  *       appIdLen 1/2/3/4/5/15/64/512/513/omitted, cache isolation between Normal 4-cert
- *       chain and Anonymous DcmBlob, oversized cert atomic failure.
+ *       chain and Anonymous 3-cert DcmBlob, oversized cert atomic failure.
  *   T4: 4-thread TSan concurrency stress & strict fd_delta == 0.
  */
 #ifndef _GNU_SOURCE
@@ -1144,12 +1145,15 @@ static void test_t2_huawei_id_finish14_and_boundaries(struct IHuks *h)
  * T3: Anonymous Attestation DcmBlob Wire Format & 4-Cert Chain Non-Regression
  * ============================================================================ */
 
-/* Exact C replica of libdevice_cert_mgr_service.z.so ParseAppIdAndCert (0x96200..0x96464) */
+/* Exact C replica of HarmonyOS 7.0 libdevice_cert_mgr_service.z.so:
+ *   HandleAnonymousAttestRemoteRequest (1 <= total <= 8192)
+ *   + ParseAppIdAndCert (0x945d4..0x94814 / 0x96200..0x96464)
+ *   + CertChainParser::Parse(certBlob, 3) (0x83284 -> 0x8339c: strict off == cert_size) */
 static bool dcm_parse_app_id_and_cert(const uint8_t *blob, uint32_t blob_len,
                                       const uint8_t **out_appid, uint32_t *out_appid_len,
                                       const uint8_t **out_cert, uint32_t *out_cert_len)
 {
-    if (!blob || blob_len < 4U) return false;
+    if (!blob || blob_len < 16U || blob_len > 8192U) return false;
     uint32_t app_len = 0;
     memcpy(&app_len, blob, 4U);
     if (app_len == 0U || app_len > 512U) return false;
@@ -1161,24 +1165,49 @@ static bool dcm_parse_app_id_and_cert(const uint8_t *blob, uint32_t blob_len,
     }
     uint64_t cert_len_off = 4ULL + (uint64_t)aligned_app;
     if (cert_len_off + 4ULL > (uint64_t)blob_len) return false;
-    uint32_t cert_len = 0;
-    memcpy(&cert_len, blob + cert_len_off, 4U);
-    if (cert_len == 0U || cert_len > 8192U) return false;
+    uint32_t cert_size = 0;
+    memcpy(&cert_size, blob + cert_len_off, 4U);
+    if (cert_size <= 8U || cert_size > 8192U) return false;
     uint64_t cert_off = cert_len_off + 4ULL;
-    if (cert_off + (uint64_t)cert_len != (uint64_t)blob_len) return false;
+    if (cert_off + (uint64_t)cert_size != (uint64_t)blob_len) return false;
 
-    /* Must be a real parseable X.509 DER certificate (never garbage) */
-    const unsigned char *p = blob + cert_off;
-    X509 *x = d2i_X509(NULL, &p, (long)cert_len);
-    if (!x) return false;
-    bool exact_der = (p == blob + cert_off + cert_len);
-    X509_free(x);
-    if (!exact_der) return false;
+    /* Inner 3-cert container: [u32 3][u32 len0][der0][pad4][u32 len1][der1][pad4][u32 len2][der2][pad4] */
+    const uint8_t *inner = blob + cert_off;
+    uint32_t cnt = 0U;
+    memcpy(&cnt, inner, 4U);
+    if (cnt != 3U) return false;
+    uint32_t off = 4U;
+    const uint8_t *c0_ptr = NULL;
+    uint32_t c0_len = 0U;
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        if (off + 4U >= cert_size) return false;
+        uint32_t clen = 0U;
+        memcpy(&clen, inner + off, 4U);
+        off += 4U;
+        if (clen == 0U || clen > 8192U) return false;
+        uint32_t aligned_c = (clen + 3U) & ~3U;
+        if ((uint64_t)off + (uint64_t)aligned_c > (uint64_t)cert_size) return false;
+        for (uint32_t pzi = clen; pzi < aligned_c; ++pzi) {
+            if (inner[off + pzi] != 0U) return false;
+        }
+        const unsigned char *p = inner + off;
+        X509 *x = d2i_X509(NULL, &p, (long)clen);
+        if (!x) return false;
+        bool exact_der = (p == inner + off + clen);
+        X509_free(x);
+        if (!exact_der) return false;
+        if (i == 0U) {
+            c0_ptr = inner + off;
+            c0_len = clen;
+        }
+        off += aligned_c;
+    }
+    if (off != cert_size) return false;
 
     if (out_appid) *out_appid = blob + 4U;
     if (out_appid_len) *out_appid_len = app_len;
-    if (out_cert) *out_cert = blob + cert_off;
-    if (out_cert_len) *out_cert_len = cert_len;
+    if (out_cert) *out_cert = c0_ptr;
+    if (out_cert_len) *out_cert_len = c0_len;
     return true;
 }
 

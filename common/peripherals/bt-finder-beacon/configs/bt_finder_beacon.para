@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Target deployment: /vendor/etc/param/bt_finder_beacon.para
+# Contract: LOAD_PARAM_ONLY_ADD (zero conflict with donor parameters).
+# Default: strictly disabled (zero resident background power overhead).
+# Unlocked-BL invariant: never writes persist/frp activation locks; never placed in AnCo.
+persist.dijun.bt_finder.enabled=false
+persist.dijun.bt_finder.rotation_period_sec=900
+persist.dijun.bt_finder.battery_reserve_pct=3
+persist.dijun.bt_finder.max_armed_sec=86400
+const.dijun.bt_finder.backend_profile_verified=true

@@ -2,10 +2,11 @@
 /* ============================================================================
  * dijun `CameraSessionArbiter` Protocol Server (`xring_cam_arbiter_stub`)
  *
- * Pure OHOS musl fallback server sharing `DijunCamServerCore` with Bionic
- * `xring_cam_host`. Endpoint: `/dev/unix/socket/dijun/cam.v1`.
+ * Pure OHOS musl standby arbiter server sharing `DijunCamServerCore` with
+ * Bionic `xring_cam_host`. Endpoint: `/dev/unix/socket/dijun/cam.v1`.
  * ============================================================================ */
 
+#include "cam_hal_types.h"
 #include "cam_server_core.h"
 #include "jpeg_encoder.h"
 
@@ -49,12 +50,8 @@ int main(int argc, char **argv, char **)
         }
     }
 
-    struct dijun_os4_probe_cfg cfg{};
-    cfg.enable_hw_probe = 0; /* OHOS musl arbiter operates in safe SW/arbiter mode */
-    cfg.require_xrisp_dev = 0;
-
-    Os4HalBridge::WriteDiagLine("arbiter_stub: startup exp_tag=%s sock=%s", dijun_cam_build_tag(), sock_path);
+    dijun_cam_write_diag_line("arbiter_stub: startup exp_tag=%s sock=%s", dijun_cam_build_tag(), sock_path);
     DijunCamServerCore core;
-    core.Init(&cfg, jpeg_dir);
+    core.InitStandbyNoHardware(jpeg_dir);
     return core.RunLoop(sock_path, allow_self_uid, &g_stop);
 }

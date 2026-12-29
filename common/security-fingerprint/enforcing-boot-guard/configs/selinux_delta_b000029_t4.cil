@@ -1,0 +1,54 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; b000029 Track 4 (P1) Standalone SELinux CIL Delta (OOBE Guard chipset_init Closure)
+;; File: bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000029_t4.cil
+;;
+;; Root cause verified on live b000028-r2 boot_dmesg.log (41.687s & 49.965s):
+;;   - /vendor/etc/init/init.dijun.power_perf.cfg:514 (dijun_oobe_datashare_guard)
+;;     and :491 (dijun_oobe_prefs_sync) are declared in vendor init cfg, so OHOS
+;;     init SetSubInitContext transitions the forked child to u:r:chipset_init:s0
+;;     before setexeccon(secon) + execv().
+;;   - Base vendor_common.cil Section 10 granted init_40 -> dijun_oobe_guard /
+;;     dijun_oobe_prefs execute/transition, but omitted chipset_init_40 ->
+;;     dijun_oobe_guard / dijun_oobe_prefs, causing execv() EACCES (errno 13,
+;;     child exit code 23) on both boot triggers.
+;;
+;; Hard invariants:
+;;   - Zero new domains, zero new types, zero typealias, zero typepermissive
+;;   - Zero appdat write permissions, zero unlabeled, zero sh_exec
+;;   - Strict NO-N neverallow parity: Retail 371/27 (+0/+0), Dev 645/37 (+0/+0)
+;;   - MUST_DENY_87: 348/348 DENY/XDENY across all 4 variants
+;; ============================================================================
+
+;; 1. chipset_init_40 -> dijun_oobe_guard (init.dijun.power_perf.cfg:514)
+(allow chipset_init_40 dijun_oobe_guard_exec (file (execute getattr map open read)))
+(allow chipset_init_40 dijun_oobe_guard (process (noatsecure rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition chipset_init_40 dijun_oobe_guard_exec process dijun_oobe_guard)
+(allow dijun_oobe_guard chipset_init_40 (fd (use)))
+(allow dijun_oobe_guard chipset_init_40 (process (sigchld)))
+(allow dijun_oobe_guard vendor_bin_file_40 (dir (getattr search)))
+(allow dijun_oobe_guard dev_file_40 (dir (getattr search)))
+
+;; 2. chipset_init_40 -> dijun_oobe_prefs (init.dijun.power_perf.cfg:491)
+(allow chipset_init_40 dijun_oobe_prefs_exec (file (execute getattr map open read)))
+(allow chipset_init_40 dijun_oobe_prefs (process (noatsecure rlimitinh siginh sigkill signal signull sigstop transition)))
+(typetransition chipset_init_40 dijun_oobe_prefs_exec process dijun_oobe_prefs)
+(allow dijun_oobe_prefs chipset_init_40 (fd (use)))
+(allow dijun_oobe_prefs chipset_init_40 (process (sigchld)))
+(allow dijun_oobe_prefs vendor_bin_file_40 (dir (getattr search)))
+(allow dijun_oobe_prefs dev_file_40 (dir (getattr search)))
+
+;; 3. dijun_sidecar_bridge, cameradaemon_40 & dijun_ctrl_agent -> /proc/sys/kernel/random/boot_id
+;;    Verified genfscon in .130 system_common.cil:
+;;      /                          -> proc_file_40  (system_common.cil:635)
+;;      /sys/kernel/random         -> proc_random_40 (system_common.cil:513)
+;;      /sys/kernel/random/boot_id -> proc_boot_id_40 (system_common.cil:465)
+;;    Enables cross-reboot stale boot_id rejection for torch_ext_power.state & torch_hw.state.
+;;    (Sidecar chroot dijun_sidecar_init.c:1887-1981 mounts tmpfs at /data and bind-mounts
+;;     host /data/vendor/dijun onto /data/vendor/dijun; dijun_sidecar_bridge already holds
+;;     rootfs/tmpfs/dijun_sidecar_tmpfs/data_vendor/dijun_sidecar_data_file and proc_file.)
+(allow dijun_sidecar_bridge proc_random_40 (dir (getattr search)))
+(allow dijun_sidecar_bridge proc_boot_id_40 (file (getattr open read)))
+(allow cameradaemon_40 proc_random_40 (dir (getattr search)))
+(allow cameradaemon_40 proc_boot_id_40 (file (getattr open read)))
+(allow dijun_ctrl_agent proc_boot_id_40 (file (getattr)))

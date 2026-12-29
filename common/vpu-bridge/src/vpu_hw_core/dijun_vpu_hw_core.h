@@ -16,6 +16,7 @@
 #define DIJUN_VPU_HW_CORE_H
 
 #include "dijun_vpu_codec_sw.h"
+#include "../vpu_oss_bridge/dijun_vpu_oss_bridge.h"
 
 #include <pthread.h>
 
@@ -32,11 +33,13 @@ extern "C" {
 enum dijun_vpu_enc_engine {
     DIJUN_ENC_ENGINE_SW_CAVLC   = 0,
     DIJUN_ENC_ENGINE_HW_VC8000E = 1,
+    DIJUN_ENC_ENGINE_OSS_VCMD   = 2,
 };
 
 enum dijun_vpu_dec_engine {
     DIJUN_DEC_ENGINE_NONE       = 0,
     DIJUN_DEC_ENGINE_HW_VC8000D = 1,
+    DIJUN_DEC_ENGINE_OSS_VCMD   = 2,
 };
 
 enum dijun_ext_buf_state {
@@ -213,10 +216,48 @@ struct dijun_vpu_hw_ops {
 
 typedef void (*dijun_vpu_log_fn)(const char *msg);
 
+enum dijun_vpu_thermal_action {
+    DIJUN_VPU_THERM_ACTION_NONE           = 0,
+    DIJUN_VPU_THERM_ACTION_CLAMP_BITRATE  = 1, /* L2: cap high-spec bitrate <= 120 Mbps */
+    DIJUN_VPU_THERM_ACTION_THROTTLE_FPS   = 2, /* L3: cap bitrate <= 60 Mbps & step down fps */
+    DIJUN_VPU_THERM_ACTION_STOP_RECORDING = 3, /* L4 / critical overheat: graceful stop (-ESHUTDOWN) */
+};
+
+struct dijun_vpu_thermal_snapshot {
+    uint32_t proto_version;
+    uint8_t  valid;
+    uint8_t  thermd_alive;
+    int      overall_level;
+    int32_t  soc_temp_mc;
+    int32_t  skin_temp_mc;
+    int32_t  batt_temp_mc;
+    uint64_t seq;
+    uint64_t timestamp_ms;
+};
+
+struct dijun_vpu_dyn_hdr_rpu_info {
+    uint8_t  valid;
+    uint8_t  has_start_code;
+    uint8_t  has_nal_hdr;
+    uint8_t  crc_checked;
+    uint8_t  crc_ok;
+    uint8_t  rpu_prefix;
+    uint8_t  rpu_type;
+    uint16_t rpu_format;
+    uint8_t  vdr_rpu_profile;
+    uint8_t  ext_mapping_idc_0_4;
+    uint8_t  disable_residual_flag;
+    uint8_t  detected_profile; /* 5, 70 (7 MEL), 71 (7 FEL), 81 (8.1), 84 (8.4), or 0 unknown */
+    uint32_t rbsp_len;
+    uint32_t crc32_expected;
+    uint32_t crc32_actual;
+};
+
 struct dijun_vpu_hw_ctx {
     /* Level 3a & Level 3b fine-grained lifecycle locks (ZERO global hw_mu!) */
     pthread_mutex_t vdec_lifecycle_mu;
     pthread_mutex_t venc_lifecycle_mu;
+    pthread_mutex_t thermal_mu;
 
     struct dijun_vpu_sys_ops sys_ops;
     struct dijun_vpu_hw_ops  hw_ops;
@@ -230,6 +271,24 @@ struct dijun_vpu_hw_ctx {
 
     struct dijun_vpu_probe_resp_v2 cached_caps;
 
+    /* Wave C2: dijun_xring_thermd DTPC-v1 hard thermal protection state */
+    char     thermal_ceiling_path[256];
+    int      thermal_has_injected;
+    struct dijun_vpu_thermal_snapshot thermal_snap;
+    int64_t  thermal_last_mtime_sec;
+    int64_t  thermal_last_mtime_nsec;
+    uint64_t thermal_last_ino;
+    uint64_t thermal_last_size;
+    uint64_t thermal_last_check_ns;
+    int      thermal_last_enoent;
+    uint64_t thermal_disk_reads;
+    uint64_t thermal_clamps;
+    uint64_t thermal_throttles;
+    uint64_t thermal_stops;
+    uint32_t thermal_last_action;
+    uint32_t thermal_last_eff_bitrate;
+    uint32_t thermal_last_eff_fps;
+
     uint64_t zerocopy_enc_frames;
     uint64_t zerocopy_dec_frames;
     uint64_t repack_dec_frames;
@@ -240,6 +299,8 @@ struct dijun_vpu_hw_ctx {
     void    *dl_dec;
     void    *dl_enc;
     void    *dl_sdk;
+
+    dijun_vpu_oss_ctx_t *oss_ctx;
 };
 
 struct dijun_vpu_hw_session {
@@ -261,6 +322,8 @@ struct dijun_vpu_hw_session {
     uint32_t bit_depth;
     uint32_t fps;
     uint32_t bitrate;
+    uint32_t target_req_fps;     /* Unthrottled caller target fps (restored after thermal cooldown) */
+    uint32_t target_req_bitrate; /* Unthrottled caller target bps (restored after thermal cooldown) */
     uint32_t gop;
     uint32_t create_flags;
     uint32_t frame_index;
@@ -272,6 +335,10 @@ struct dijun_vpu_hw_session {
 
     int      enc_engine;
     int      dec_engine;
+
+    dijun_vpu_oss_enc_session_t *oss_enc;
+    dijun_vpu_oss_dec_session_t *oss_dec;
+    uint32_t                     oss_drc_switches;
 
     struct dijun_h264_sw_ctx    sw_h264;
     struct dijun_vpu_sw_dec_ctx sw_dec;
@@ -304,6 +371,10 @@ struct dijun_vpu_hw_session {
     uint8_t  hw_vui_matrix;
     uint8_t  hw_vui_full_range;
     uint8_t  hw_hdr_vivid;
+    uint8_t  hw_dyn_hdr_profile; /* 0=off, 81=Profile 8.1 (PQ), 84=Profile 8.4 (HLG) */
+    uint8_t  hw_dyn_hdr_has_pending_rpu;
+    uint32_t hw_dyn_hdr_pending_rpu_len;
+    uint8_t  hw_dyn_hdr_pending_rpu[DIJUN_VPU_MAX_RPU_BYTES];
     uint8_t  hw_stream_hdr[512];
     uint32_t hw_stream_hdr_len;
     uint8_t *hw_gop_pic_cfg;                  /* 4608 B (0x1200) */
@@ -541,8 +612,50 @@ void dijun_vpu_rpu_ring_put(struct dijun_vpu_hw_session *sess, uint32_t pic_id, 
                             const uint8_t *rpu, uint32_t rpu_len);
 uint32_t dijun_vpu_rpu_ring_take(struct dijun_vpu_hw_session *sess, uint32_t pic_id,
                                  uint8_t *dst, uint32_t cap);
+uint32_t dijun_vpu_rpu_crc32_mpeg2(const uint8_t *data, size_t len);
+int  dijun_vpu_dyn_hdr_validate_enc_cfg(uint32_t codec_type, uint32_t color_fmt,
+                                     uint32_t bit_depth, uint32_t width, uint32_t height,
+                                     uint8_t dyn_hdr_profile,
+                                     uint8_t primaries, uint8_t transfer,
+                                     uint8_t matrix, uint8_t full_range);
+int  dijun_vpu_rpu_validate_and_parse(const uint8_t *in_buf, size_t in_len,
+                                      int verify_crc,
+                                      struct dijun_vpu_dyn_hdr_rpu_info *out_info);
+int  dijun_vpu_rpu_encapsulate_nal62(const uint8_t *in_buf, size_t in_len,
+                                     uint8_t expected_profile, int verify_crc,
+                                     uint8_t *out_nal, size_t out_cap,
+                                     size_t *out_len);
+int  dijun_vpu_rpu_build_profile8_passthrough_nal(uint8_t profile,
+                                                  uint8_t *out_nal, size_t out_cap,
+                                                  size_t *out_len);
+int  dijun_vpu_rpu_inject_into_hevc_au(uint8_t *au_buf, size_t au_len, size_t au_cap,
+                                       const uint8_t *rpu_nal62, size_t rpu_len,
+                                       size_t *out_new_len);
 
 /* dijun_vpu_hw_enc.c */
+int  dijun_vpu_enc_validate_spec_and_budget(uint32_t width, uint32_t height,
+                                            uint32_t fps, uint32_t bitrate_bps,
+                                            uint32_t color_fmt, uint32_t stride_bytes,
+                                            uint32_t slice_height,
+                                            uint64_t *out_frame_bytes);
+int  dijun_vpu_hw_thermal_set_path(struct dijun_vpu_hw_ctx *ctx, const char *path);
+int  dijun_vpu_hw_thermal_set_snapshot(struct dijun_vpu_hw_ctx *ctx,
+                                       const struct dijun_vpu_thermal_snapshot *snap);
+void dijun_vpu_hw_thermal_clear_snapshot(struct dijun_vpu_hw_ctx *ctx);
+int  dijun_vpu_hw_thermal_parse_text(const char *text, size_t len,
+                                     struct dijun_vpu_thermal_snapshot *out);
+enum dijun_vpu_thermal_action dijun_vpu_hw_thermal_eval(
+    struct dijun_vpu_hw_ctx *ctx,
+    uint32_t width, uint32_t height,
+    uint32_t req_fps, uint32_t req_bitrate_bps,
+    uint32_t *out_eff_fps, uint32_t *out_eff_bitrate_bps);
+int  dijun_vpu_hw_thermal_query(struct dijun_vpu_hw_ctx *ctx,
+                                struct dijun_vpu_hw_session *sess,
+                                struct dijun_vpu_thermal_state_resp *out);
+int  dijun_vpu_hw_enc_set_dyn_hdr_rpu(struct dijun_vpu_hw_session *sess,
+                                   uint8_t profile,
+                                   const uint8_t *rpu_buf, size_t rpu_len,
+                                   int verify_crc);
 int  dijun_vpu_hw_enc_smoke_once_diag(const struct dijun_vpu_hw_ops *hw, dijun_vpu_log_fn log_fn);
 int  dijun_vpu_hw_enc_smoke_once(const struct dijun_vpu_hw_ops *hw);
 int  dijun_vpu_hw_enc_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu_hw_session *sess);

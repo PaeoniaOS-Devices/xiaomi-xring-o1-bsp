@@ -169,22 +169,23 @@ void ApplyOhosTransformRef(int32_t t, int x, int y, int &ox, int &oy)
 	}
 }
 
-/* Reference Linux DRM plane rotation on unit square [0,1]^2 (y-down screen coords):
- * Apply CCW rotation first, then REFLECT_X / REFLECT_Y.
+/* Reference XRING O1 DPU plane rotation on unit square [0,1]^2 (y-down screen coords):
+ * Per dpu_plane.c:461-497 + veu_wdma.c:110-143 + real-silicon IMG_0325 vs VID_024:
+ * Apply CW rotation first (ROT_90 = CW 90, ROT_270 = CW 270 == CCW 90), then REFLECT_X / REFLECT_Y.
  */
 void ApplyLinuxDrmTransformRef(uint32_t drmMask, int x, int y, int &ox, int &oy)
 {
 	int rx = x;
 	int ry = y;
-	if ((drmMask & DRM_MODE_ROTATE_90) != 0u) {        /* CCW 90 */
-		rx = y;
-		ry = 1 - x;
+	if ((drmMask & DRM_MODE_ROTATE_90) != 0u) {        /* XRING DPU CW 90 */
+		rx = 1 - y;
+		ry = x;
 	} else if ((drmMask & DRM_MODE_ROTATE_180) != 0u) { /* 180 */
 		rx = 1 - x;
 		ry = 1 - y;
-	} else if ((drmMask & DRM_MODE_ROTATE_270) != 0u) { /* CCW 270 == CW 90 */
-		rx = 1 - y;
-		ry = x;
+	} else if ((drmMask & DRM_MODE_ROTATE_270) != 0u) { /* XRING DPU CW 270 == CCW 90 */
+		rx = y;
+		ry = 1 - x;
 	}
 	if ((drmMask & DRM_MODE_REFLECT_X) != 0u)
 		rx = 1 - rx;
@@ -355,7 +356,7 @@ int main()
 
 		g_mock.mock_aod_conf_present = 1;
 		std::snprintf(g_mock.mock_aod_conf_text, sizeof(g_mock.mock_aod_conf_text),
-			      "enable=1\nmax_dwell_ms=120000\ndoze_mode=lbm\n");
+			      "enable=1\nmax_dwell_ms=120000\ndoze_mode=lbm_force\n");
 		mock_set_now_ms(50000);
 		const int blWritesBeforeLock = g_mock.backlight_writes;
 		const uint32_t commitsBeforeLock = g_mock.commit_count;

@@ -1,0 +1,28 @@
+{
+  global:
+    dijun_ocr_abi_version;
+    dijun_ocr_err_name;
+    dijun_ocr_fmt_name;
+    dijun_ocr_fmt_parse;
+    dijun_ocr_sha256_bytes;
+    dijun_ocr_sha256_hex;
+    dijun_ocr_path_is_safe;
+    dijun_ocr_validate_image_view;
+    dijun_ocr_decode_pnm;
+    dijun_ocr_read_file_safe;
+    dijun_ocr_probe_elf_buf;
+    dijun_ocr_probe_elf;
+    dijun_ocr_peer_uid_allowed;
+    dijun_ocr_engine_create;
+    dijun_ocr_engine_destroy;
+    dijun_ocr_recognize_buffer;
+    dijun_ocr_recognize_file;
+    dijun_ocr_idle_tick;
+    dijun_ocr_force_unload;
+    dijun_ocr_get_status;
+    dijun_ocr_serve_ondemand;
+    dijun_ocr_result_to_json;
+    dijun_ocr_result_free;
+  local:
+    *;
+};

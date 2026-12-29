@@ -50,6 +50,7 @@ extern "C" int32_t dijun_vdi_entry_set_color_transform(uint32_t devId, const flo
 extern "C" int32_t dijun_vdi_entry_arm_wb0_clone(const BufferHandle &buffer, int32_t *outWbFence);
 extern "C" int dijun_vdi_uevent_is_hotplug_for_test(const char *buf, long len);
 extern "C" int dijun_vdi_get_virt_wb_cmdlist_pool_for_test(void);
+extern "C" struct dijun_vdi *dijun_vdi_get_kms_for_test(uint32_t devId);
 extern "C" uint32_t dijun_vdi_get_wb_plane_count_for_test(void);
 extern "C" void dijun_vdi_get_wb_plane_cmdlist_for_test(uint32_t idx, int *outHas, uint32_t *outProp);
 extern "C" void dijun_vdi_set_wb_plane_cmdlist_for_test(uint32_t idx, int hasNodeId, uint32_t propId);
@@ -286,7 +287,7 @@ int main()
 			if ((g_mock.last_dsi_commit.plane_rotations[p] &
 			     (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) != 0u) {
 				rot1920GotRch1 = (g_mock.last_dsi_commit.plane_cmdlist_rch[p] == DIJUN_RCH_V_0) &&
-					(g_mock.last_dsi_commit.plane_rotations[p] == DRM_MODE_ROTATE_270);
+					(g_mock.last_dsi_commit.plane_rotations[p] == DRM_MODE_ROTATE_90);
 			}
 		}
 		check(seenMask == 0x03FFu, "10-plane scene utilizes all 10 RCH channels (mask=0x03FF)");
@@ -439,8 +440,8 @@ int main()
 		      g_mock.last_matrix_blob_data.offset_tbl[0] == 82,
 		      "PostPQ 48B 3x4 matrix Q12 coefficients & offsets encoded accurately");
 		check(g_mock.last_dsi_commit.mul_matrix_enable == 1u &&
-		      g_mock.last_dsi_commit.color_matrix_enable == 1u,
-		      "PostPQ MUL_MATRIX & COLOR_MATRIX enabled on CRTC-0");
+		      g_mock.last_dsi_commit.color_matrix_enable == 0u,
+		      "PostPQ MUL_MATRIX enabled with COLOR_MATRIX=0 (single-stage anti-squaring) on CRTC-0");
 
 		const float ident3x3[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
 		check(dijun_vdi_entry_set_color_transform(0, ident3x3, 9) == 0 &&
@@ -451,13 +452,21 @@ int main()
 		mock_set_now_ms(dijun_sys_now_ms() + 130);
 		dijun_vdi_ltpo_phaseb_tick_for_test();
 
-		/* Peak HDR feat 27 + BRI=0 guard */
+		/* Peak HDR feat 27: R4P10 P1-09 default-disabled, explicit opt-in + BRI=0 guard */
 		std::vector<HDRMetaData> hdrMeta = {
 			{V1_0::MATAKEY_MAX_LUMINANCE, 1600.0f},
 			{V1_0::MATAKEY_MAX_CONTENT_LIGHT_LEVEL, 1200.0f},
 		};
+		struct dijun_vdi *kms0 = dijun_vdi_get_kms_for_test(0u);
+		const int peakCallsDefault = g_mock.peak_hdr_ioctl_calls;
+		check(kms0 != nullptr && kms0->mi_disp_unverified_hdr_feat_enabled == 0u &&
+		      SetHdrMetaData(0, hdrMeta) == 0 &&
+		      g_mock.peak_hdr_ioctl_calls == peakCallsDefault &&
+		      g_mock.peak_hdr_cur_val == 0,
+		      "R4P10 P1-09: SetHdrMetaData(>1000 nits) emits ZERO feat 27 ioctl by default");
+		dijun_vdi_set_mi_disp_hdr_feat_optin(kms0, 1);
 		check(SetHdrMetaData(0, hdrMeta) == 0 && g_mock.peak_hdr_cur_val == 1,
-		      "SetHdrMetaData(>1000 nits) enables mi_disp Peak HDR (feat 27 = 1) when BRI>0");
+		      "SetHdrMetaData(>1000 nits) enables mi_disp Peak HDR (feat 27 = 1) with opt-in when BRI>0");
 		check(SetDisplayBacklight(0, 0) == 0 && g_mock.peak_hdr_cur_val == 0 &&
 		      g_mock.peak_hdr_violation_on_bri0 == 0,
 		      "BRI=0 immediately forces Peak HDR feat 27 -> 0 (zero violation)");
@@ -478,6 +487,7 @@ int main()
 		      "Returning to POWER_STATUS_ON + BRI=180 restores Peak HDR once wake_bl_gate releases");
 		check(SetHdrMetaData(0, {}) == 0 && g_mock.peak_hdr_cur_val == 0,
 		      "Empty SetHdrMetaData({}) resets Peak HDR feat 27 -> 0");
+		dijun_vdi_set_mi_disp_hdr_feat_optin(kms0, 0);
 	}
 
 	/* 5. DP-1 HPD, CEA-861 EDID Audio (MI2S0), 24B hdr_metadata, Extended<->Mirror, WB0 Clone & WB1 VirtualDisplay */

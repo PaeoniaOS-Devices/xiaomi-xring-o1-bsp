@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Target deployment: /vendor/etc/param/dijun_batterycare_cust.para
+# DO NOT name this file batterycare_service.para: donor /system/etc/param/batterycare_service.para
+# already defines vendor.bcs.{sohUxEnable,sohUxTitle,sohUxCmt,batt_status} and must stay intact.
+#
+# China SKU (25042PN24C) region/country parameters for batterycare_service
+# ConfigUtils::MatchCountryCfg (0xa29e8) and MatchPropRegexCfg.
+# SELinux label: neither key matches an explicit prefix in parameter_contexts, so both fall back
+# to u:object_r:default_param:s0 (verified ALLOW read/open/map for batterycare_service in b000021).
+# Intentionally omits const.runmode (avoiding hdcd.cfg:43 const.hdc.secure side effect),
+# const.cust.vendor, and vendor.hw_mc.bms.hw_power_ctrl (no fabricated vendor values).
+# Packing note: staging this file requires updating the Gate 8.7 frozen parameter baseline snapshot.
+const.cust.region=CN
+const.cust.country=CN

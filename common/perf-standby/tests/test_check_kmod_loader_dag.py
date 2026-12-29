@@ -149,7 +149,7 @@ class TestCheckKmodLoaderDag(unittest.TestCase):
         real_c = TESTS_DIR.parent / "src/dijun_kmod_loader.c"
         rep = gate.run_audit(kmod_c=real_c)
         self.assertTrue(rep["pass"], rep)
-        self.assertEqual(rep["stage2_count"], 201)
+        self.assertEqual(rep["stage2_count"], 204)
         self.assertEqual(rep["late_otg_count"], 1)
         self.assertEqual(rep["mod10s_first_wave"], 13)
 
@@ -671,6 +671,79 @@ class TestCheckKmodLoaderDag(unittest.TestCase):
         ]))
         rep_good = gate.run_audit(kmod_c=cp_good, ko_dirs=[self.td / "t"], dep_files=[dep], check_elf_syms=True, check_required_edges=False)
         self.assertTrue(rep_good["pass"], rep_good)
+
+    def test_25_stage1_mali_kbase_depends_on_xring_noc_caught_and_repo_order_valid(self) -> None:
+        # 1. Synthetic b000044 Stage-1 inversion: gpu_stage0_auto before shub_stage0_auto MUST fail!
+        self._write_bytes("s1/dmd.ko", _build_minimal_ko_elf64(["name=dmd", "depends="]))
+        self._write_bytes("s1/xring-noc.ko", _build_minimal_ko_elf64(
+            ["name=xring_noc", "depends=dmd"], exports=["noc_register_exception"],
+        ))
+        self._write_bytes("s1/mali_kbase.ko", _build_minimal_ko_elf64(
+            ["name=mali_kbase", "depends=xring-noc"], undefs=["noc_register_exception"],
+        ))
+        cp = self._write("s1_loader.c", _make_kmod_c([(0, "dmd", "dmd.ko", "", "KMOD_F_NONE")]))
+        s1_inverted = {
+            "gpu_stage0_auto": ["mali_kbase"],
+            "shub_stage0_auto": ["dmd", "xring_noc"],
+        }
+        rep_bad = gate.run_audit(
+            kmod_c=cp, ko_dirs=[self.td / "s1"], stage1_preloaded_override=s1_inverted,
+            check_elf_syms=True, check_required_edges=False,
+        )
+        self.assertFalse(rep_bad["pass"])
+        self.assertEqual(len(rep_bad["stage1_hard_inversions"]), 1)
+        self.assertEqual(rep_bad["stage1_hard_inversions"][0]["child"], "mali_kbase")
+        self.assertEqual(rep_bad["stage1_hard_inversions"][0]["parent"], "xring_noc")
+
+        # 2. Fixed Stage-1 order (shub_stage0_auto before gpu_stage0_auto) MUST pass!
+        s1_fixed = {
+            "shub_stage0_auto": ["dmd", "xring_noc"],
+            "gpu_stage0_auto": ["mali_kbase"],
+        }
+        rep_ok = gate.run_audit(
+            kmod_c=cp, ko_dirs=[self.td / "s1"], stage1_preloaded_override=s1_fixed,
+            check_elf_syms=True, check_required_edges=False,
+        )
+        self.assertTrue(rep_ok["pass"], rep_ok)
+        self.assertEqual(rep_ok["stage1_hard_inversions"], [])
+
+        # 3. Verify real repo dijun_init.c invokes shub_stage0_auto before gpu_stage0_auto
+        real_s1 = gate.parse_stage1_vb_src(gate.DEFAULT_VB_SRC)
+        s1_keys = list(real_s1.keys())
+        self.assertLess(s1_keys.index("shub_stage0_auto"), s1_keys.index("gpu_stage0_auto"))
+        ok_order, _ = gate._stage1_order_info(real_s1, "xring_noc", "mali_kbase")
+        self.assertTrue(ok_order)
+
+    def test_26_xhee2kvm_forbidden_in_stage2_and_late_otg_and_hmos_3ko_wave0(self) -> None:
+        real_c = TESTS_DIR.parent / "src/dijun_kmod_loader.c"
+        parsed = gate.parse_kmod_loader_c(real_c)
+        s2_map = {r["norm_name"]: r["wave"] for r in parsed["stage2"]}
+        for m in ("dijun_hmos_code_decrypt", "dijun_hmos_ucollection", "dijun_hmos_dubai"):
+            self.assertEqual(s2_map.get(m), 0, f"{m} must reside in the reference baseline")
+        self.assertNotIn("xhee2kvm", s2_map)
+        self.assertNotIn("xhee2kvm", {r["norm_name"] for r in parsed["late_otg"]})
+
+        cp_s2 = self._write(
+            "bad_xhee_s2.c",
+            _make_kmod_c([(0, "xhee2kvm", "xhee2kvm.ko", "", "KMOD_F_NONE")]),
+        )
+        rep_s2 = gate.run_audit(kmod_c=cp_s2, check_required_edges=False)
+        self.assertFalse(rep_s2["pass"])
+        self.assertIn("xhee2kvm forbidden in k_stage2_mods[]", "\n".join(rep_s2["structural_errors"]))
+
+        cp_late = self._write(
+            "bad_xhee_late.c",
+            _make_kmod_c(
+                [(0, "alpha", "alpha.ko", "", "KMOD_F_NONE")],
+                late_rows=[
+                    (11, "xring_xhci_hcd", "xring-xhci-hcd.ko", "", "KMOD_F_NONE"),
+                    (11, "xhee2kvm", "xhee2kvm.ko", "", "KMOD_F_NONE"),
+                ],
+            ),
+        )
+        rep_late = gate.run_audit(kmod_c=cp_late, check_required_edges=False)
+        self.assertFalse(rep_late["pass"])
+        self.assertIn("xhee2kvm forbidden in k_late_otg_mods[]", "\n".join(rep_late["structural_errors"]))
 
 
 if __name__ == "__main__":

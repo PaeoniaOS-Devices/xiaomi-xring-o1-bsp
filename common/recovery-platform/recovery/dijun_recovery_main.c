@@ -63,12 +63,12 @@
 #define REC_ARB_SEQ_FILE         "/data/vendor/dijun/ota_arb_seq"
 #define REC_RUNTIME_CFG_CACHE    "/tmp/dijun_boot_cfg"
 #define REC_RUNTIME_PIN_CACHE    "/tmp/dijun_boot_cfg/recovery_pin.hash"
-#define REC_BK_PARENT_INTERNAL   "/data/media/0/UniOHOS/Backups"
-#define REC_BK_PARENT_OTG        "/mnt/otg/UniOHOS/Backups"
-#define REC_LOG_EXPORT_INTERNAL  "/data/media/0/UniOHOS/Logs"
-#define REC_LOG_EXPORT_OTG       "/mnt/otg/UniOHOS/Logs"
-#define REC_BUNDLE_INTERNAL      "/data/media/0/UniOHOS/RescueBundle"
-#define REC_BUNDLE_OTG           "/mnt/otg/UniOHOS/RescueBundle"
+#define REC_BK_PARENT_INTERNAL   "/data/media/0/PaeoniaOS/Backups"
+#define REC_BK_PARENT_OTG        "/mnt/otg/PaeoniaOS/Backups"
+#define REC_LOG_EXPORT_INTERNAL  "/data/media/0/PaeoniaOS/Logs"
+#define REC_LOG_EXPORT_OTG       "/mnt/otg/PaeoniaOS/Logs"
+#define REC_BUNDLE_INTERNAL      "/data/media/0/PaeoniaOS/RescueBundle"
+#define REC_BUNDLE_OTG           "/mnt/otg/PaeoniaOS/RescueBundle"
 
 typedef struct {
     xring_drm_ctx_t drm;
@@ -126,7 +126,7 @@ static void rec_logf(const char *fmt, ...) {
     int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (kfd >= 0) {
         char kline[640];
-        int kn = snprintf(kline, sizeof(kline), "<6>uniohos-recovery: %s", line);
+        int kn = snprintf(kline, sizeof(kline), "<6>paeoniaos-recovery: %s", line);
         if (kn > 0) {
             ssize_t wr = write(kfd, kline, (size_t)kn);
             (void)wr;
@@ -194,7 +194,7 @@ static void mount_early_filesystems(void) {
     {
         int kfd = open("/dev/kmsg", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
         if (kfd >= 0) {
-            static const char kColdEnter[] = "<6>UNIOHOS_COLD_INIT_ENTER\n";
+            static const char kColdEnter[] = "<6>PAEONIAOS_COLD_INIT_ENTER\n";
             ssize_t wr = write(kfd, kColdEnter, sizeof(kColdEnter) - 1U);
             (void)wr;
             close(kfd);
@@ -499,22 +499,34 @@ static int is_running_slot_confirmed(const rec_runtime_t *rt) {
     return 0;
 }
 
+static int ensure_logical_mapper_ready_slot_ex(const rec_runtime_t *rt,
+                                               uint32_t lp_slot,
+                                               uint32_t sync_flags) {
+    if (!rt) return -1;
+    rec_lp_metadata_t lp;
+    char lperr[80];
+    if (rec_lp_parse_super("/dev/block/by-name/super", lp_slot, &lp, lperr, sizeof(lperr)) == 0) {
+        uint32_t mapped = 0U;
+        return rec_lp_sync_dm_linear_ex(&lp, "/dev/block/by-name/super",
+                                        "/dev/mapper/control", "/dev",
+                                        "/dev/block/mapper", NULL, NULL,
+                                        sync_flags, &mapped);
+    }
+    return -2;
+}
+
+static int ensure_logical_mapper_ready_slot(const rec_runtime_t *rt, uint32_t lp_slot) {
+    return ensure_logical_mapper_ready_slot_ex(rt, lp_slot, 0U);
+}
+
 static int ensure_logical_mapper_ready(const rec_runtime_t *rt) {
     if (!is_running_slot_confirmed(rt)) {
         rec_logf("BLOCKED: ensure_logical_mapper_ready refused on unconfirmed slot '%s'",
                  rt ? rt->running_slot : "NULL");
         return -1;
     }
-    rec_lp_metadata_t lp;
-    char lperr[80];
     uint32_t lp_slot = (rt->running_slot_state == (int)STAGE1_SLOT_A) ? 0U : 1U;
-    if (rec_lp_parse_super("/dev/block/by-name/super", lp_slot, &lp, lperr, sizeof(lperr)) == 0) {
-        uint32_t mapped = 0U;
-        return rec_lp_sync_dm_linear(&lp, "/dev/block/by-name/super",
-                                     "/dev/mapper/control", "/dev",
-                                     "/dev/block/mapper", NULL, NULL, &mapped);
-    }
-    return -2;
+    return ensure_logical_mapper_ready_slot(rt, lp_slot);
 }
 
 static int is_usb_pc_connected(const rec_runtime_t *rt) {
@@ -1198,6 +1210,133 @@ static int run_ui_power_transition(rec_runtime_t *rt, xring_pwr_cmd_t cmd,
         rec_ui_set_status(&rt->ui, rec_tr(rt->ui.lang, REC_STR_MSG_REBOOT_MISC_FAIL));
     }
     return rc;
+}
+
+static void fail_auto_ota_stay_in_ui(rec_runtime_t *rt, const char *diag) {
+    const char *msg = (diag && diag[0]) ? diag : "AUTO_OTA failed; old active slot kept";
+    rec_logf("%s", msg);
+    /* Always clear BCB on failure so rebooting never traps the device in a Recovery loop */
+    (void)rec_bcb_clear("/dev/block/by-name/misc");
+    rec_ui_show_view(&rt->ui, REC_VIEW_TASK_PROGRESS);
+    rec_ui_update_task_progress(&rt->ui, 0, 1, rt->ui.task_pct, msg, msg);
+}
+
+static void run_auto_ota_relay(rec_runtime_t *rt,
+                               const char *pkg_path,
+                               int djbc_already_consumed,
+                               int consume_rc) {
+    char ao_msg[256] = {0};
+    if (!djbc_already_consumed) {
+        snprintf(ao_msg, sizeof(ao_msg),
+                 "AUTO_OTA aborted: failed atomic DJBC consume (rc=%d), old slot kept",
+                 consume_rc);
+        fail_auto_ota_stay_in_ui(rt, ao_msg);
+        return;
+    }
+    if (!pkg_path || pkg_path[0] != '/') {
+        fail_auto_ota_stay_in_ui(rt, "AUTO_OTA aborted: invalid package path, old slot kept");
+        return;
+    }
+    if (check_write_power_safe(rt, ao_msg, sizeof(ao_msg)) != 0) {
+        char pmsg[300];
+        snprintf(pmsg, sizeof(pmsg), "AUTO_OTA blocked by live power gate (old slot kept): %s", ao_msg);
+        fail_auto_ota_stay_in_ui(rt, pmsg);
+        return;
+    }
+    if (!is_running_slot_confirmed(rt)) {
+        fail_auto_ota_stay_in_ui(rt, rec_tr(rt->ui.lang, REC_STR_MSG_SLOT_UNKNOWN_BLOCK));
+        return;
+    }
+
+    (void)try_mount_userdata_rw(rt);
+
+    /* Ensure UI displays progress view for both success and error feedback */
+    rec_ui_show_view(&rt->ui, REC_VIEW_TASK_PROGRESS);
+    rec_ui_update_task_progress(&rt->ui, 1, 0, 5U, "AUTO_OTA DSOT v2.2 preflight", pkg_path);
+
+    const char *cur_suf = (rt->running_slot_state == (int)STAGE1_SLOT_A) ? "_a" : "_b";
+    uint32_t act_lp_slot = (rt->running_slot_state == (int)STAGE1_SLOT_A) ? 0U : 1U;
+    uint32_t tgt_lp_slot = 1U - act_lp_slot;
+
+    /* P1-1: Preflight verify package FIRST to distinguish SUPER_RAW vs SUPER_LOGICAL
+     * before tearing down or creating dm-linear mappings! */
+    sota_policy_v22_t pre_pol;
+    memset(&pre_pol, 0, sizeof(pre_pol));
+    pre_pol.active_slot = (cur_suf[1] == 'a') ? OTA_SLOT_A : OTA_SLOT_B;
+    pre_pol.enforce_inactive_slot = 1;
+    pre_pol.require_v22 = 1;
+    sota_verify_summary_t pre_sum;
+    char pre_err[192] = {0};
+    int pre_rc = sota_verify_package_v22(pkg_path, REC_DEFAULT_PUB_DER, &pre_pol,
+                                         NULL, REC_LOG_FILE_PATH,
+                                         NULL, NULL, &pre_sum,
+                                         pre_err, sizeof(pre_err));
+    if (pre_rc != 0) {
+        char fmsg[280];
+        snprintf(fmsg, sizeof(fmsg), "AUTO_OTA preflight failed (rc=%d): %s",
+                 pre_rc, pre_err[0] ? pre_err : "rejected");
+        fail_auto_ota_stay_in_ui(rt, fmsg);
+        return;
+    }
+
+    int has_super_raw = ((pre_sum.target_role_mask & DSOT_ROLE_SUPER) != 0U) ? 1 : 0;
+    int has_super_log = ((pre_sum.target_role_mask & DSOT_ROLE_SUPER_LOGICAL) != 0U) ? 1 : 0;
+    for (uint32_t ti = 0U; ti < pre_sum.num_targets; ++ti) {
+        if (pre_sum.targets[ti].kind == DSOT_KIND_SUPER_RAW) has_super_raw = 1;
+        if (pre_sum.targets[ti].kind == DSOT_KIND_SUPER_LOGICAL) has_super_log = 1;
+    }
+
+    if (has_super_raw) {
+        /* Tear down ALL dm-linear mappings occupying `/dev/block/by-name/super` so O_EXCL succeeds */
+        if (unmount_logical_partitions_strict(rt) != 0 ||
+            rec_lp_teardown_dm_devices(NULL, "/dev/mapper/control",
+                                       "/dev/block/mapper", NULL, NULL, NULL) != 0) {
+            fail_auto_ota_stay_in_ui(rt, "AUTO_OTA aborted: failed tearing down dm-linear on super");
+            return;
+        }
+    } else if (has_super_log) {
+        /* R2 P0-2: Preserve 0-extent placeholders while merging active + inactive slots so
+         * COPY_BASE cross-slot deltas keep BOTH slots' non-zero dm-linear mappings alive! */
+        (void)ensure_logical_mapper_ready_slot_ex(rt, act_lp_slot, REC_LP_SYNC_PRESERVE_ZERO);
+        if (ensure_logical_mapper_ready_slot_ex(rt, tgt_lp_slot, REC_LP_SYNC_PRESERVE_ZERO) != 0) {
+            fail_auto_ota_stay_in_ui(rt, "AUTO_OTA aborted: failed mapping inactive logical slot");
+            return;
+        }
+    }
+
+    rec_auto_ota_cfg_t ao_cfg;
+    memset(&ao_cfg, 0, sizeof(ao_cfg));
+    ao_cfg.misc_path = "/dev/block/by-name/misc";
+    ao_cfg.slot_bootable_dev = "/dev/slot_bootable";
+    ao_cfg.sys_root = "/sys";
+    ao_cfg.pub_der_path = REC_DEFAULT_PUB_DER;
+    ao_cfg.dest_root = "/"; /* P0-2: real device root (never "/dev/block/by-name") */
+    ao_cfg.arb_state_path = REC_ARB_SEQ_FILE; /* P1-1: persist anti-rollback sequence */
+    ao_cfg.audit_log_path = REC_LOG_FILE_PATH;
+    ao_cfg.result_log_path = REC_AUTO_OTA_DEFAULT_RESULT_LOG;
+    ao_cfg.active_slot_override = cur_suf;
+    ao_cfg.force_inplace_block_mode = 1;
+    ao_cfg.nonce = (uint32_t)monotonic_ms();
+    ao_cfg.progress_cb = task_progress_bridge;
+    ao_cfg.user_ctx = rt;
+
+    rec_auto_ota_result_t ao_res;
+    int ao_rc = rec_auto_ota_execute_pkg(pkg_path, 1, &ao_cfg, &ao_res);
+    rec_logf("AUTO_OTA result rc=%d old=%s target=%s retry=%u reboot=%d diag=%s",
+             ao_rc, ao_res.old_active_slot, ao_res.target_slot,
+             (unsigned)ao_res.retry_count, ao_res.should_reboot, ao_res.diagnostic);
+    if (ao_rc == 0 && ao_res.should_reboot && ao_res.slot_switched) {
+        (void)rec_bcb_clear("/dev/block/by-name/misc");
+        snprintf(rt->next_boot_slot, sizeof(rt->next_boot_slot), "%s",
+                 ao_res.target_slot[1] == 'a' ? "A" : "B");
+        rec_ui_update_task_progress(&rt->ui, 0, 0, 100U, ao_res.diagnostic, ao_res.diagnostic);
+        (void)run_ui_power_transition(rt, XRING_PWR_CMD_REBOOT_SYSTEM, ao_res.target_slot);
+    } else {
+        if (has_super_raw) {
+            (void)ensure_logical_mapper_ready(rt);
+        }
+        fail_auto_ota_stay_in_ui(rt, ao_res.diagnostic[0] ? ao_res.diagnostic : "AUTO_OTA failed");
+    }
 }
 
 static void handle_ui_action(rec_runtime_t *rt, rec_ui_action_t act) {
@@ -2076,16 +2215,38 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (strcmp(argv[1], "--verify-dsot") == 0 && argc >= 4) {
+            sota_policy_v22_t pol;
+            memset(&pol, 0, sizeof(pol));
+            if (argc >= 5) {
+                pol.active_slot = ota_normalize_target_slot(argv[4]);
+                pol.enforce_inactive_slot = (pol.active_slot != OTA_SLOT_INVALID) ? 1 : 0;
+            }
             sota_verify_summary_t sum;
             char err[192] = {0};
-            int rc = sota_verify_package_v21(argv[2], argv[3], 0U, NULL, NULL,
+            int rc = sota_verify_package_v22(argv[2], argv[3], &pol, NULL, NULL,
                                              NULL, NULL, &sum, err, sizeof(err));
             if (rc != 0) {
                 fprintf(stderr, "DSOT_VERIFY_FAIL rc=%d err=%s\n", rc, err);
                 return 1;
             }
-            printf("DSOT_VERIFY_PASS targets=%u arb=%u slot=%s\n",
-                   sum.num_targets, sum.anti_rollback_seq, sum.target_slot);
+            printf("DSOT_VERIFY_PASS ver=%u mode=%u targets=%u arb=%u slot=%s key_fp=%s cross_key=%d\n",
+                   sum.version, sum.pkg_mode, sum.num_targets,
+                   sum.anti_rollback_seq, sum.target_slot,
+                   sum.signing_key_fp[0] ? sum.signing_key_fp : "-",
+                   sum.is_cross_key);
+            return 0;
+        }
+        if (strcmp(argv[1], "--verify-backup-dir") == 0 && argc >= 3) {
+            rec_backup_verify_info_t bi;
+            char err[192] = {0};
+            int rc = rec_storage_verify_backup_dir(argv[2], 1, &bi, err, sizeof(err));
+            if (rc != 0) {
+                fprintf(stderr, "BACKUP_VERIFY_FAIL rc=%d err=%s\n", rc, err);
+                return 1;
+            }
+            printf("BACKUP_VERIFY_PASS format=%s count=%u mask=0x%03X safe_mask=0x%03X bytes=%llu companion=%d\n",
+                   bi.format, bi.part_count, bi.part_mask, bi.restore_safe_mask,
+                   (unsigned long long)bi.total_bytes, bi.companion_verified);
             return 0;
         }
         for (int i = 1; i < argc; ++i) {
@@ -2225,8 +2386,23 @@ int main(int argc, char **argv) {
                     (bcb_parsed.action == REC_BCB_ACTION_WIPE_DATA) ||
                     (have_djbc && djbc_cmd.target_mode == DJBC_MODE_WIPE_DATA);
 
+    int auto_ota_consumed = 0;
+    int auto_ota_consume_rc = 0;
     if (!auto_wipe && have_djbc) {
-        (void)djbc_consume_oneshot("/dev/block/by-name/misc", &djbc_cmd);
+        if (djbc_cmd.target_mode == DJBC_MODE_AUTO_OTA) {
+            djbc_block_t consumed_cmd;
+            memset(&consumed_cmd, 0, sizeof(consumed_cmd));
+            auto_ota_consume_rc = djbc_consume_oneshot("/dev/block/by-name/misc", &consumed_cmd);
+            if (auto_ota_consume_rc == 1 && consumed_cmd.target_mode == DJBC_MODE_AUTO_OTA) {
+                djbc_cmd = consumed_cmd;
+                auto_ota_consumed = 1;
+            }
+            rec_logf("DJBC_MODE_AUTO_OTA one-shot consume rc=%d consumed=%d pkg=%.*s",
+                     auto_ota_consume_rc, auto_ota_consumed,
+                     (int)sizeof(djbc_cmd.ota_pkg_path), djbc_cmd.ota_pkg_path);
+        } else {
+            (void)djbc_consume_oneshot("/dev/block/by-name/misc", &djbc_cmd);
+        }
     }
 
     (void)unlink(XRING_PIN_UNLOCK_STAMP);
@@ -2362,21 +2538,34 @@ int main(int argc, char **argv) {
                  rt->drm.last_commit_errno, rt->drm.current_brightness);
     }
 
+    char s1_auto_ota_pkg[REC_AUTO_OTA_MAX_PKG_PATH] = {0};
+    int have_s1_auto_ota = (stage1_extract_auto_ota_pkg(stage1_mode, s1_auto_ota_pkg,
+                                                        sizeof(s1_auto_ota_pkg)) == 1) ? 1 : 0;
+    char ota_pkg[REC_AUTO_OTA_MAX_PKG_PATH] = {0};
+    int consumed_flag = 1;
+    int consume_err = 0;
+    int sel_rc = stage1_select_auto_ota_source(have_s1_auto_ota, s1_auto_ota_pkg,
+                                               have_djbc, djbc_cmd.target_mode,
+                                               djbc_cmd.ota_pkg_path, sizeof(djbc_cmd.ota_pkg_path),
+                                               auto_ota_consumed, auto_ota_consume_rc,
+                                               (bcb_parsed.action == REC_BCB_ACTION_UPDATE_PKG) ? 1 : 0,
+                                               bcb_parsed.update_pkg_path,
+                                               ota_pkg, sizeof(ota_pkg),
+                                               &consumed_flag, &consume_err);
+    int pending_auto_ota = (sel_rc == 1) ? 1 : 0;
+
     if (direct_fastbootd) {
         (void)rec_bcb_clear("/dev/block/by-name/misc");
         (void)activate_fastbootd_mode(rt);
-    } else if (!rt->ui.pin_gate_locked && strncmp(stage1_mode, "auto_ota:", 9) == 0) {
-        rec_ui_select_flash_file(&rt->ui, stage1_mode + 9, "auto_ota.sota", 0ULL, 1);
-        rt->ui.pending_task_kind = REC_TASK_FLASH_ZIP;
-        execute_confirmed_task(rt);
-    } else if (!rt->ui.pin_gate_locked && bcb_parsed.action == REC_BCB_ACTION_UPDATE_PKG && bcb_parsed.update_pkg_path[0]) {
-        rec_ui_select_flash_file(&rt->ui, bcb_parsed.update_pkg_path, "update_pkg", 0ULL, 1);
-        rt->ui.pending_task_kind = REC_TASK_FLASH_ZIP;
-        execute_confirmed_task(rt);
-    } else if (!rt->ui.pin_gate_locked && have_djbc && djbc_cmd.target_mode == DJBC_MODE_AUTO_OTA && djbc_cmd.ota_pkg_path[0]) {
-        rec_ui_select_flash_file(&rt->ui, djbc_cmd.ota_pkg_path, "djbc_ota.sota", 0ULL, 1);
-        rt->ui.pending_task_kind = REC_TASK_FLASH_ZIP;
-        execute_confirmed_task(rt);
+    } else if (pending_auto_ota) {
+        if (rt->ui.pin_gate_locked) {
+            /* P1-1: clear BCB when PIN-locked so device doesn't loop forever into Recovery */
+            (void)rec_bcb_clear("/dev/block/by-name/misc");
+            rec_logf("AUTO_OTA deferred/aborted: PIN gate locked (BCB cleared), pkg=%s", ota_pkg);
+            rec_ui_set_status(&rt->ui, "AUTO_OTA blocked while PIN locked (BCB cleared)");
+        } else {
+            run_auto_ota_relay(rt, ota_pkg, consumed_flag, consume_err);
+        }
     } else if (bcb_parsed.action == REC_BCB_ACTION_RECOVERY_UI) {
         (void)rec_bcb_clear("/dev/block/by-name/misc");
     }

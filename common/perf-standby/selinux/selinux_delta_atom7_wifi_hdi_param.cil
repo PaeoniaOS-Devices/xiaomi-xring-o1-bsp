@@ -1,0 +1,18 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Atom-7 P1-15: Minimal Enforcing=1 paramservice rules for dijun_wlan_init
+;;
+;; Scope (3 rules, strict NO-N secilc35 +0/+0 neverallow on Retail policy.31 & Dev developer_policy):
+;;   - Allows dijun_wifi_post_start (u:r:dijun_wlan_init:s0) to emit volatile
+;;     bootevent.dijun.wifi_hdi.ready=true via /dev/unix/socket/paramservice ONLY after
+;;     zero-CAP_SYS_PTRACE readiness (wlan0 phy80211 + wifi_host/wpa_host OS_IPC_* threads
+;;     + zero zombie wifi_manager_se + post-IPC settle re-verify) succeeds.
+;;   - bootevent_param:parameter_service(set) is already granted via native_chipset_domain,
+;;     and bootevent.dijun. DAC (root:system:0775) is already declared in dijun_core.para.dac.
+;;   - b000021 live kmsg evidence: paramservice listening socket peer runs in kernel/init
+;;     domain (matching selinux_delta_r8r10_idle_maint.cil).
+;;   - Mirrors Section 1 of configs/00c/selinux_delta_00c_services.cil for incremental
+;;     DELTA_CILS stacking onto frozen r8r9 vendor_common.cil.
+
+(allow dijun_wlan_init paramservice_socket_40 (sock_file (write)))
+(allow dijun_wlan_init init_40 (unix_stream_socket (connectto)))
+(allow dijun_wlan_init kernel_40 (unix_stream_socket (connectto)))

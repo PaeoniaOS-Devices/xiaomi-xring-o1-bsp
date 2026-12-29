@@ -37,6 +37,7 @@ extern "C" {
 #define DIJUN_NLP_URL_MAX            256
 #define DIJUN_NLP_TIER2_MIN_MS     15000u
 #define DIJUN_NLP_QEPO_DEFAULT_MS  21600000u /* 6 hours */
+#define DIJUN_NLP_EPO_OFFLINE_MAX_AGE_S (7LL * 86400LL) /* 7-day offline cache window */
 #define DIJUN_NLP_EPO_RECORD_BYTES   72u
 #define DIJUN_NLP_NL_MIN_CAP       4096u
 #define DIJUN_NLP_NL_MAX_CAP       (1024u * 1024u) /* 1 MiB dynamic netlink OOM guard */
@@ -47,18 +48,26 @@ extern "C" {
 #define DIJUN_NLP_PRIVACY_DEFAULT_CONF "/data/vendor/dijun/nlp_privacy.conf"
 #define DIJUN_NLP_EPO_DEFAULT_PATH     "/data/vendor/gnss/EPO.DAT"
 #define DIJUN_NLP_EPO_MIRROR_PATH      "/data/dijun-sidecar/data_vendor/gnss/EPO.DAT"
-#define DIJUN_NLP_QEPO_PRIMARY_URL     "https://epodownload.mediatek.com/EPO.DAT"
-#define DIJUN_NLP_QEPO_FALLBACK_URL    "https://epodownload.mediatek.com/EPO.DAT"
+#define DIJUN_NLP_EPO_GPS_PATH         "/data/vendor/gps/EPO.DAT"
+#define DIJUN_NLP_EPO_GPS_MIRROR_PATH  "/data/dijun-sidecar/data_vendor/gps/EPO.DAT"
+#define DIJUN_NLP_QEPO_PRIMARY_URL     "https://tgepodownload.mediatek.com/QG_R.DAT?retryCount=0"
+#define DIJUN_NLP_QEPO_FALLBACK_URL    "https://tepodownload.mediatek.com/QG_R.DAT?retryCount=2"
 #define DIJUN_NLP_COARSE_ACC_M         500.0f
 #define DIJUN_NLP_AGPS_INJECT_MAX_ACC_M 1000.0f
 #define DIJUN_NLP_IP_MIN_ACC_M         5000.0f
 #define DIJUN_NLP_IP_DEFAULT_ACC_M     15000.0f
 #define DIJUN_NLP_IP_MAX_ACC_M         25000.0f
 #define DIJUN_NLP_IP_CLAMP_ACC_M       DIJUN_NLP_IP_DEFAULT_ACC_M
-#define DIJUN_NLP_HW_LEARN_MAX_ACC_M   30.0f
+#define DIJUN_NLP_HW_LEARN_MAX_ACC_M   10.0f
+#define DIJUN_NLP_HW_LEARN_MIN_SV_USED 8u
+#define DIJUN_NLP_HW_LEARN_MIN_TOP4_CN0 38.0f
+#define DIJUN_NLP_HW_LEARN_MIN_AVG_CN0 32.0f
+#define DIJUN_NLP_HW_LEARN_MIN_RSSI_DBM (-72)
+#define DIJUN_NLP_WIFI_L1_MIN_ACC_M    45.0f
 #define DIJUN_NLP_SOFT_CONSISTENCY_KM  300.0
 #define DIJUN_NLP_ACTIVE_SCAN_MIN_MS   60000u
 #define DIJUN_NLP_ACTIVE_SCAN_WAIT_MS  1200u
+#define DIJUN_NLP_WIFI_SCAN_TTL_S      60u
 #define DIJUN_NLP_API_MEM_CACHE_TTL_MS 600000LL /* 10m in-memory only (never persisted to L1) */
 #define DIJUN_NLP_BACKLIGHT_DEFAULT_PATH "/sys/class/backlight/panel0-backlight/brightness"
 #define DIJUN_NLP_CACHE_ORIGIN_UNKNOWN 0u
@@ -141,14 +150,23 @@ typedef int (*DijunNlpHttpTransportFn)(const char *url,
 /* Optional cooperative cancellation callback (returns non-zero to abort in-flight HTTP/EPO) */
 typedef int (*DijunNlpCancelFn)(void *user);
 
+/* Optional callback invoked when a controlled TRIGGER_SCAN harvests >=1 APs (act_rc <= 0). */
+typedef void (*DijunNlpActiveScanMirrorFn)(const char *wifi_scan_path,
+                                           const DijunNlpWifiAp *aps,
+                                           uint32_t ap_cnt,
+                                           int act_rc,
+                                           int64_t now_utc_ms,
+                                           void *user);
+
 typedef struct {
     int      enabled;
     int      offline_privacy_mode;      /* 1 = HARD-BLOCK all outbound queries + QEPO (0 B) */
     int      allow_container_assist;    /* DEFAULT 0 (false): zero Android container dependency */
     int      allow_public_api;          /* 1 = enable Dual-Stack TLS :443 online geolocation */
     int      inject_agps_ref_loc;       /* 1 = inject fix into Sidecar MNL AGPS */
+    int      emit_hw_location;          /* DEFAULT 0: never spoof NLP as HW GNSS EVT_LOCATION */
     int      qepo_enabled;              /* 1 = periodic 6h MediaTek HTTPS QEPO/EPO.DAT fetch */
-    uint32_t fallback_delay_ms;         /* <= 150ms fast NLP callback */
+    uint32_t fallback_delay_ms;         /* Hardware-first window before optional NLP fallback */
     uint32_t tier2_min_interval_ms;     /* >= 15000 ms */
     uint32_t tier2_timeout_ms;
     uint32_t min_query_interval_ms;
@@ -186,6 +204,7 @@ typedef struct {
     char     qepo_fallback_url[DIJUN_NLP_URL_MAX];
     char     epo_output_path[DIJUN_NLP_PATH_MAX];
     char     epo_mirror_path[DIJUN_NLP_PATH_MAX];
+    char     epo_gps_mirror_path[DIJUN_NLP_PATH_MAX];
 } DijunNlpConfig;
 
 typedef struct {
@@ -223,6 +242,7 @@ typedef struct {
     uint64_t                last_resolve_mono_ms;
     uint64_t                last_qepo_attempt_mono_ms;
     uint64_t                last_qepo_ok_utc_ms;
+    uint64_t                dns_offline_until_mono_ms;
     uint32_t                tier2_seq;
     uint64_t                tier1_hits;
     uint64_t                tier2_hits;
@@ -238,10 +258,14 @@ typedef struct {
     int                     privacy_conf_present;
     DijunNlpFix             last_fix;
     int                     has_last_fix;
+    DijunNlpWifiAp          last_fix_aps[DIJUN_NLP_MAX_WIFI_APS];
+    uint32_t                last_fix_ap_count;
     DijunNlpHttpTransportFn http_transport_hook;
     void                   *http_transport_user;
     DijunNlpCancelFn        cancel_fn;
     void                   *cancel_user;
+    DijunNlpActiveScanMirrorFn active_scan_mirror_fn;
+    void                   *active_scan_mirror_user;
     /* Privacy-safe diagnostic telemetry (zero coordinates/MACs/IPs) */
     int                     last_curl_rc;
     int                     last_http_code;
@@ -267,6 +291,7 @@ typedef struct {
     double                  trusted_ref_lon;
     int64_t                 trusted_ref_utc_ms;
     uint64_t                ip_soft_demoted_cnt;
+    uint64_t                last_vault_retry_mono_ms;
 } DijunNlpResolver;
 
 void dijun_nlp_config_defaults(DijunNlpConfig *cfg);
@@ -293,6 +318,8 @@ const char *dijun_nlp_classify_err_stage(const char *detail_stage,
                                          int fix_ok);
 void dijun_nlp_learn_from_hw_fix(DijunNlpResolver *res, double lat, double lon,
                                  double alt, float accuracy_m, int64_t now_utc_ms);
+int  dijun_nlp_read_baro_altitude_m_fresh(const DijunNlpResolver *res, int64_t now_mono_s,
+                                          int64_t max_age_s, double *out_alt_m);
 int  dijun_nlp_resolve_local(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms,
                              DijunNlpFix *out_fix);
 int  dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms,
@@ -303,6 +330,8 @@ int  dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_
 int  dijun_nlp_source_may_cache(const DijunNlpFix *fix);
 int  dijun_nlp_source_may_inject_agps(const DijunNlpFix *fix);
 int  dijun_nlp_hw_may_learn_l1(double lat, double lon, float acc_m);
+int  dijun_nlp_hw_may_learn_l1_ex(double lat, double lon, float acc_m,
+                                  uint32_t sv_used, float top4_cn0, float avg_cn0);
 float dijun_nlp_clamp_ip_accuracy(float acc_m);
 double dijun_nlp_haversine_km(double lat1, double lon1, double lat2, double lon2);
 const char *dijun_nlp_curl_lib_name(void);
@@ -323,6 +352,8 @@ int  dijun_nlp_build_tencent_network_body(const char *api_key,
 /* Controlled multi-AP active scan context & policy gate */
 void dijun_nlp_set_active_scan_context(DijunNlpResolver *res, int active_loc_req,
                                        int screen_on_override);
+void dijun_nlp_set_active_scan_mirror(DijunNlpResolver *res,
+                                      DijunNlpActiveScanMirrorFn fn, void *user);
 int  dijun_nlp_probe_screen_on(const DijunNlpResolver *res);
 int  dijun_nlp_should_trigger_active_scan(const DijunNlpResolver *res,
                                           uint32_t cached_ap_cnt,
@@ -344,6 +375,11 @@ int  dijun_nlp_http_exchange_dualstack(const char *host, uint16_t port,
                                        int *out_addr_family);
 
 /* MediaTek 6h HTTPS :443 QEPO/EPO.DAT ephemeris updater (atomic write to /data/vendor/gnss/EPO.DAT) */
+#define DIJUN_NLP_EPO_RETRY_MAX_MS 300000u
+uint64_t dijun_nlp_compute_epo_backoff_ms(int fail_streak, uint32_t base_ms, uint32_t max_ms);
+void dijun_nlp_reset_net_backoff(DijunNlpResolver *res);
+int  dijun_nlp_maybe_refresh_epo_ex(DijunNlpResolver *res, uint64_t now_mono_ms,
+                                    int64_t now_utc_ms, int bypass_backoff);
 int  dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms);
 
 uint64_t dijun_nlp_fnv1a64(const void *data, size_t len);

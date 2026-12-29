@@ -503,9 +503,16 @@ DpuAfbcConfig ReadDpuAfbcConfig()
     }
 #endif
     if (!loaded) {
+#ifdef DIJUN_HOST_TEST
+        const char *fallbackCand = DPU_AFBC_CONF_FALLBACK;
+#else
+        /* Service domains MUST NOT probe /data/local/tmp (triggers data_local AVC under Enforcing=1). */
+        const uid_t euid = geteuid();
+        const char *fallbackCand = (euid == 0U || euid == 2000U) ? DPU_AFBC_CONF_FALLBACK : nullptr;
+#endif
         const char *cands[4] = {
             DPU_AFBC_CONF_PRIMARY,
-            DPU_AFBC_CONF_FALLBACK,
+            fallbackCand,
 #ifdef DIJUN_HOST_TEST
             getenv("DIJUN_DPU_AFBC_VENDOR_DEFAULT_PATH"),
             getenv("DIJUN_DPU_AFBC_VENDOR_ALT_DEFAULT_PATH"),
@@ -702,6 +709,9 @@ bool HasDjmdReserveTag(const BufferHandle &h)
 bool ResolveHandleModifier(const BufferHandle &h, uint64_t &outMod)
 {
     outMod = DIJUN_MOD_LINEAR;
+    if ((h.usage & USE_PROTECTED) != 0ULL) {
+        return false;
+    }
     if (HasDjmdReserveTag(h)) {
         const uint32_t base = h.reserveFds;
         const uint64_t lo = static_cast<uint32_t>(h.reserve[base + 1U]);
@@ -966,6 +976,9 @@ bool ValidWithModifier(const BufferHandle &h, uint64_t &outMod,
     if (outHeaderBytes) {
         *outHeaderBytes = 0;
     }
+    if ((h.usage & USE_PROTECTED) != 0ULL) {
+        return false;
+    }
     if (h.fd < 0 || h.reserveFds != 0 || h.reserveInts > MAX_RESERVE_INTS ||
         (h.reserveInts != 0U && h.reserveInts < 3U) ||
         h.width <= 0 || h.height <= 0 || h.stride <= 0 || h.size <= 0) {
@@ -1196,6 +1209,10 @@ int32_t SyncFd(int fd, uint64_t flags)
 
 int32_t Sync(const BufferHandle &h, uint64_t flags)
 {
+    if ((h.usage & USE_PROTECTED) != 0ULL) {
+        errno = EPERM;
+        return -EPERM;
+    }
     if (!Valid(h)) {
         return INVALID;
     }
@@ -1481,6 +1498,9 @@ bool ValidMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_
 
 bool HasTailMetadataPage(const BufferHandle &h)
 {
+    if ((h.usage & USE_PROTECTED) != 0ULL) {
+        return false;
+    }
     uint64_t mod = DIJUN_MOD_LINEAR;
     uint64_t pixels = 0;
     uint32_t headerBytes = 0;
@@ -1996,6 +2016,10 @@ public:
     void *Mmap(const BufferHandle &handle) const override
     {
         BucketLockGuard guard(HandleBucketLock(handle));
+        if ((handle.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return nullptr;
+        }
         if (!Valid(handle)) {
             return nullptr;
         }
@@ -2048,6 +2072,10 @@ public:
     int32_t Unmap(const BufferHandle &handle) const override
     {
         BucketLockGuard guard(HandleBucketLock(handle));
+        if ((handle.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         if (!Valid(handle) || !handle.virAddr || handle.virAddr == MAP_FAILED) {
             return INVALID;
         }
@@ -2081,6 +2109,10 @@ public:
     int32_t FlushCache(const BufferHandle &h) const override
     {
         dijun_buf_log::EmitIdentityOnce("FlushCache");
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         const int32_t rc = Sync(h, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
         const int err = (rc != OK) ? errno : 0;
         if (ShouldLogDiag(gFlushLogCount, rc != OK)) {
@@ -2094,6 +2126,10 @@ public:
     int32_t InvalidateCache(const BufferHandle &h) const override
     {
         dijun_buf_log::EmitIdentityOnce("InvalidateCache");
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         const int32_t rc = Sync(h, DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
         const int err = (rc != OK) ? errno : 0;
         if (ShouldLogDiag(gInvalidateLogCount, rc != OK)) {
@@ -2123,12 +2159,20 @@ public:
 
     int32_t RegisterBuffer(const BufferHandle &h) override
     {
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         return Valid(h) && fcntl(h.fd, F_GETFD) >= 0 ? OK : INVALID;
     }
 
     int32_t SetMetadata(const BufferHandle &h, uint32_t key, const std::vector<uint8_t> &value) override
     {
         dijun_buf_log::EmitIdentityOnce("SetMetadata");
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         auto logSetFail = [&](int32_t rc) {
             if (ShouldLogDiag(gMetaLogCount, true)) {
                 DijunLogWarn("SetMetadata w=%d h=%d format=%d stride=%d size=%d usage=0x%llx key=%u len=%zu rc=%d",
@@ -2281,6 +2325,10 @@ public:
     int32_t GetMetadata(const BufferHandle &h, uint32_t key, std::vector<uint8_t> &value) override
     {
         dijun_buf_log::EmitIdentityOnce("GetMetadata");
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         auto logMeta = [&](int32_t rc, size_t valLen) {
             const bool severe = (rc != OK && rc != UNSUPPORTED);
             if (ShouldLogDiag(gMetaLogCount, severe)) {
@@ -2371,6 +2419,10 @@ public:
 
     int32_t ListMetadataKeys(const BufferHandle &h, std::vector<uint32_t> &keys) override
     {
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         TailPageMapping m(h, false);
         if (!m.HeaderValid()) {
             return UNSUPPORTED;
@@ -2415,6 +2467,10 @@ public:
 
     int32_t EraseMetadataKey(const BufferHandle &h, uint32_t key) override
     {
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         if (!KnownMetadata(key)) {
             return UNSUPPORTED;
         }
@@ -2513,6 +2569,10 @@ public:
 
     int32_t GetImageLayout(const BufferHandle &h, V1_2::ImageLayout &layout) const override
     {
+        if ((h.usage & USE_PROTECTED) != 0ULL) {
+            errno = EPERM;
+            return -EPERM;
+        }
         uint64_t mod = DIJUN_MOD_LINEAR;
         if (!ValidWithModifier(h, mod)) {
             return INVALID;

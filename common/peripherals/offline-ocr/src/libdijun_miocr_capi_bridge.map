@@ -1,0 +1,8 @@
+{
+  global:
+    dijun_ocr_plugin_get_api_v1;
+    dijun_ocr_plugin_configure_v1;
+    dijun_ocr_plugin_get_caps_v1;
+  local:
+    *;
+};

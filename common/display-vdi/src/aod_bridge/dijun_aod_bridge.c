@@ -191,6 +191,11 @@ struct aod_bridge_state {
 	uint8_t  has_published_frame;
 
 	uint32_t *staging_pixels; /* Heap-allocated 1440x3200x4, freed in destructor */
+	uint8_t  staging_dirty_valid;
+	uint32_t staging_dirty_x0;
+	uint32_t staging_dirty_y0;
+	uint32_t staging_dirty_x1;
+	uint32_t staging_dirty_y1;
 
 	/* Diagnostics */
 	uint32_t open_aod_hits;
@@ -214,6 +219,9 @@ struct aod_bridge_state {
 	uint32_t last_publish_event; /* 0=none, 1=start, 2=resume, 3=end_update, 4=pause */
 	uint32_t diag_writes;
 	uint64_t last_diag_write_ns;
+	uint32_t last_fb_fmt;
+	uint32_t last_layer_fmt;
+	uint32_t last_resolved_fmt;
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -875,11 +883,11 @@ static int atomic_publish_frame(const struct dijun_native_aod_file_hdr *hdr,
 	if (fd < 0)
 		return -errno;
 
+	/* Volatile runtime frame regenerated on every AOD tick: atomic O_EXCL+rename
+	 * without blocking UFS fsync barrier eliminates ~500ms minute-jump stall. */
 	rc = write_all_fd(fd, hdr, sizeof(*hdr));
 	if (rc == 0)
 		rc = write_all_fd(fd, pixels, pixel_bytes);
-	if (rc == 0 && fsync(fd) != 0)
-		rc = -errno;
 	(void)raw_close_call(fd);
 
 	if (rc != 0) {
@@ -951,6 +959,9 @@ static void write_bridge_diag_locked(int force)
 		"raw_opr_ppm=%u\n"
 		"autodim_scale_permil=%u\n"
 		"aod_type=%u\n"
+		"last_fb_fmt=%u\n"
+		"last_layer_fmt=%u\n"
+		"last_resolved_fmt=%u\n"
 		"ipc_sent_ok=%u\n"
 		"ipc_sent_err=%u\n",
 		evt,
@@ -976,6 +987,9 @@ static void write_bridge_diag_locked(int force)
 		(unsigned)g_st.last_raw_opr_ppm,
 		(unsigned)g_st.last_autodim_scale_permil,
 		(unsigned)g_st.last_aod_type,
+		(unsigned)g_st.last_fb_fmt,
+		(unsigned)g_st.last_layer_fmt,
+		(unsigned)g_st.last_resolved_fmt,
 		(unsigned)g_st.ipc_sent_ok,
 		(unsigned)g_st.ipc_sent_err);
 	if (n <= 0 || n >= (int)sizeof(buf))
@@ -1046,25 +1060,32 @@ static uint32_t infer_pixel_format(uint32_t hint_layer_fmt, uint32_t hint_fb_fmt
 {
 	uint64_t px_cnt = (uint64_t)w * (uint64_t)h;
 
+	/*
+	 * Explicit unambiguous format hints take precedence.
+	 * Huawei /dev/aod value 1 (DIJUN_AOD_FMT_HUAWEI_DEFAULT) is emitted
+	 * unconditionally by .130 libaod_service.z.so::AddDynamicFB (0x363a4)
+	 * for both 4 B/px RGBA_8888 and 2 B/px ConvertRGBA8888ToRGBA4444 layers
+	 * and MUST NOT be interpreted as ARGB_8888 (which swapped A=255 into B=255).
+	 */
 	if (hint_layer_fmt == DIJUN_AOD_FMT_RGBA_8888 ||
 	    hint_layer_fmt == DIJUN_AOD_FMT_RGBA_4444 ||
 	    hint_layer_fmt == DIJUN_AOD_FMT_RGBA_565 ||
 	    hint_layer_fmt == DIJUN_AOD_FMT_BGRA_8888 ||
-	    hint_layer_fmt == DIJUN_AOD_FMT_ARGB_8888)
+	    hint_layer_fmt == DIJUN_AOD_FMT_EXPLICIT_ARGB_8888)
 		return hint_layer_fmt;
 
 	if (hint_fb_fmt == DIJUN_AOD_FMT_RGBA_8888 ||
 	    hint_fb_fmt == DIJUN_AOD_FMT_RGBA_4444 ||
 	    hint_fb_fmt == DIJUN_AOD_FMT_RGBA_565 ||
 	    hint_fb_fmt == DIJUN_AOD_FMT_BGRA_8888 ||
-	    hint_fb_fmt == DIJUN_AOD_FMT_ARGB_8888)
+	    hint_fb_fmt == DIJUN_AOD_FMT_EXPLICIT_ARGB_8888)
 		return hint_fb_fmt;
 
-	if (px_cnt > 0ull) {
+	if (px_cnt > 0ull && buf_size > 0u) {
 		if ((uint64_t)buf_size >= px_cnt * 4ull)
 			return DIJUN_AOD_FMT_RGBA_8888;
 		if ((uint64_t)buf_size >= px_cnt * 2ull)
-			return DIJUN_AOD_FMT_RGBA_565;
+			return DIJUN_AOD_FMT_RGBA_4444;
 	}
 	return DIJUN_AOD_FMT_RGBA_8888;
 }
@@ -1077,7 +1098,7 @@ static uint32_t bytes_per_pixel_for_fmt(uint32_t fmt)
 		return 2u;
 	case DIJUN_AOD_FMT_RGBA_8888:
 	case DIJUN_AOD_FMT_BGRA_8888:
-	case DIJUN_AOD_FMT_ARGB_8888:
+	case DIJUN_AOD_FMT_EXPLICIT_ARGB_8888:
 	default:
 		return 4u;
 	}
@@ -1110,10 +1131,11 @@ static inline uint32_t blend_src_over_xrgb8888(uint32_t dst_xrgb,
 	return (rr << 16) | (rg << 8) | rb;
 }
 
-static void blit_fb_to_canvas(uint32_t *canvas,
+static int blit_fb_to_canvas(uint32_t *canvas,
 	const struct dijun_aod_dynamic_fb_entry *fb,
 	uint32_t dst_x, uint32_t dst_y, uint32_t dst_w, uint32_t dst_h,
-	uint32_t fmt)
+	uint32_t fmt, uint32_t *out_x0, uint32_t *out_y0,
+	uint32_t *out_x1, uint32_t *out_y1)
 {
 	struct stat st;
 	uint32_t src_w, src_h, bpp, copy_w, copy_h, x, y;
@@ -1123,35 +1145,35 @@ static void blit_fb_to_canvas(uint32_t *canvas,
 	const uint8_t *src_base;
 
 	if (canvas == NULL || fb == NULL || fb->ion_buf_fd < 0)
-		return;
+		return 0;
 	src_w = fb->src_xres > 0u ? fb->src_xres : dst_w;
 	src_h = fb->src_yres > 0u ? fb->src_yres : dst_h;
 	if (src_w == 0u || src_h == 0u ||
 	    src_w > DIJUN_NATIVE_AOD_WIDTH || src_h > DIJUN_NATIVE_AOD_HEIGHT)
-		return;
+		return 0;
 	if (dst_x >= DIJUN_NATIVE_AOD_WIDTH || dst_y >= DIJUN_NATIVE_AOD_HEIGHT)
-		return;
+		return 0;
 
 	bpp = bytes_per_pixel_for_fmt(fmt);
 	needed_bytes = (uint64_t)src_w * (uint64_t)src_h * (uint64_t)bpp;
 	if (needed_bytes == 0ull || needed_bytes > (uint64_t)DIJUN_AOD_MAX_ALLOC_BYTES)
-		return;
+		return 0;
 	if (fb->buf_size > 0u && needed_bytes > (uint64_t)fb->buf_size)
-		return;
+		return 0;
 
 	if (fstat(fb->ion_buf_fd, &st) != 0 || st.st_size <= 0)
-		return;
+		return 0;
 	if ((uint64_t)fb->offset > (uint64_t)st.st_size ||
 	    needed_bytes > (uint64_t)st.st_size - (uint64_t)fb->offset)
-		return;
+		return 0;
 
 	map_len = (uint64_t)fb->offset + needed_bytes;
 	if (map_len > (uint64_t)DIJUN_AOD_MAX_ALLOC_BYTES)
-		return;
+		return 0;
 
 	mapped = mmap(NULL, (size_t)map_len, PROT_READ, MAP_SHARED, fb->ion_buf_fd, 0);
 	if (mapped == MAP_FAILED)
-		return;
+		return 0;
 
 	src_base = (const uint8_t *)mapped + fb->offset;
 	copy_w = dst_w > 0u && dst_w < src_w ? dst_w : src_w;
@@ -1160,6 +1182,10 @@ static void blit_fb_to_canvas(uint32_t *canvas,
 		copy_w = DIJUN_NATIVE_AOD_WIDTH - dst_x;
 	if (copy_h > DIJUN_NATIVE_AOD_HEIGHT - dst_y)
 		copy_h = DIJUN_NATIVE_AOD_HEIGHT - dst_y;
+	if (copy_w == 0u || copy_h == 0u) {
+		(void)munmap(mapped, (size_t)map_len);
+		return 0;
+	}
 
 	for (y = 0u; y < copy_h; y++) {
 		const uint8_t *srow = src_base + (size_t)y * (size_t)src_w * (size_t)bpp;
@@ -1175,7 +1201,7 @@ static void blit_fb_to_canvas(uint32_t *canvas,
 				const uint8_t *px = srow + (size_t)x * 4u;
 				drow[x] = blend_src_over_xrgb8888(drow[x], px[2], px[1], px[0], px[3]);
 			}
-		} else if (fmt == DIJUN_AOD_FMT_ARGB_8888) {
+		} else if (fmt == DIJUN_AOD_FMT_EXPLICIT_ARGB_8888) {
 			for (x = 0u; x < copy_w; x++) {
 				const uint8_t *px = srow + (size_t)x * 4u;
 				drow[x] = blend_src_over_xrgb8888(drow[x], px[1], px[2], px[3], px[0]);
@@ -1213,6 +1239,37 @@ static void blit_fb_to_canvas(uint32_t *canvas,
 		}
 	}
 	(void)munmap(mapped, (size_t)map_len);
+	if (out_x0 != NULL)
+		*out_x0 = dst_x;
+	if (out_y0 != NULL)
+		*out_y0 = dst_y;
+	if (out_x1 != NULL)
+		*out_x1 = dst_x + copy_w;
+	if (out_y1 != NULL)
+		*out_y1 = dst_y + copy_h;
+	return 1;
+}
+
+static void clear_staging_rect(uint32_t *canvas, uint32_t x0, uint32_t y0,
+	uint32_t x1, uint32_t y1)
+{
+	uint32_t y;
+	size_t row_bytes;
+
+	if (canvas == NULL || x0 >= x1 || y0 >= y1)
+		return;
+	if (x1 > DIJUN_NATIVE_AOD_WIDTH)
+		x1 = DIJUN_NATIVE_AOD_WIDTH;
+	if (y1 > DIJUN_NATIVE_AOD_HEIGHT)
+		y1 = DIJUN_NATIVE_AOD_HEIGHT;
+	if (x0 == 0u && x1 == DIJUN_NATIVE_AOD_WIDTH) {
+		memset(canvas + (size_t)y0 * DIJUN_NATIVE_AOD_WIDTH, 0,
+			(size_t)(y1 - y0) * DIJUN_NATIVE_AOD_WIDTH * sizeof(uint32_t));
+		return;
+	}
+	row_bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
+	for (y = y0; y < y1; y++)
+		memset(canvas + (size_t)y * DIJUN_NATIVE_AOD_WIDTH + x0, 0, row_bytes);
 }
 
 static int composite_and_publish_locked(uint32_t extra_flags)
@@ -1220,6 +1277,10 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 	struct dijun_native_aod_file_hdr hdr;
 	uint32_t order[DIJUN_AOD_MAX_LAYERS];
 	uint32_t i, j;
+	uint32_t cur_x0 = DIJUN_NATIVE_AOD_WIDTH;
+	uint32_t cur_y0 = DIJUN_NATIVE_AOD_HEIGHT;
+	uint32_t cur_x1 = 0u;
+	uint32_t cur_y1 = 0u;
 	uint64_t lit_pixels = 0ull;
 	uint64_t luma_sum = 0ull;
 	uint32_t opr_ppm;
@@ -1233,11 +1294,18 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 	g_st.last_frame_autodimmed = 0u;
 
 	if (g_st.staging_pixels == NULL) {
-		g_st.staging_pixels = (uint32_t *)malloc(DIJUN_NATIVE_AOD_PIXEL_BYTES);
+		g_st.staging_pixels = (uint32_t *)calloc(DIJUN_NATIVE_AOD_PIXEL_COUNT, sizeof(uint32_t));
 		if (g_st.staging_pixels == NULL)
 			return -ENOMEM;
+		g_st.staging_dirty_valid = 0u;
+	} else if (g_st.staging_dirty_valid) {
+		clear_staging_rect(g_st.staging_pixels,
+			g_st.staging_dirty_x0, g_st.staging_dirty_y0,
+			g_st.staging_dirty_x1, g_st.staging_dirty_y1);
+		g_st.staging_dirty_valid = 0u;
+	} else {
+		memset(g_st.staging_pixels, 0, DIJUN_NATIVE_AOD_PIXEL_BYTES);
 	}
-	memset(g_st.staging_pixels, 0, DIJUN_NATIVE_AOD_PIXEL_BYTES);
 
 	if (g_st.layer_count > 0u && g_st.dyn_fb_count > 0u) {
 		uint32_t n = g_st.layer_count;
@@ -1261,6 +1329,7 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 			const struct resolved_layer *ly = &g_st.layers[order[i]];
 			const struct dijun_aod_dynamic_fb_entry *fb;
 			uint32_t fmt;
+			uint32_t bx0 = 0u, by0 = 0u, bx1 = 0u, by1 = 0u;
 
 			if (ly->explicit_vis && !ly->visible)
 				continue;
@@ -1279,8 +1348,16 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 				fb->src_xres > 0u ? fb->src_xres : ly->w,
 				fb->src_yres > 0u ? fb->src_yres : ly->h,
 				fb->buf_size);
-			blit_fb_to_canvas(g_st.staging_pixels, fb,
-				ly->x, ly->y, ly->w, ly->h, fmt);
+			g_st.last_fb_fmt = fb->pixel_format;
+			g_st.last_layer_fmt = ly->pixel_format;
+			g_st.last_resolved_fmt = fmt;
+			if (blit_fb_to_canvas(g_st.staging_pixels, fb,
+				ly->x, ly->y, ly->w, ly->h, fmt, &bx0, &by0, &bx1, &by1)) {
+				if (bx0 < cur_x0) cur_x0 = bx0;
+				if (by0 < cur_y0) cur_y0 = by0;
+				if (bx1 > cur_x1) cur_x1 = bx1;
+				if (by1 > cur_y1) cur_y1 = by1;
+			}
 		}
 	} else if (g_st.dyn_fb_count > 0u) {
 		/* Fallback when GeneralCommonInfo was not sent: draw registered DynamicFBs in order */
@@ -1289,6 +1366,11 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 			uint32_t w = fb->src_xres;
 			uint32_t h = fb->src_yres;
 			uint32_t fmt = infer_pixel_format(0u, fb->pixel_format, w, h, fb->buf_size);
+			uint32_t bx0 = 0u, by0 = 0u, bx1 = 0u, by1 = 0u;
+
+			g_st.last_fb_fmt = fb->pixel_format;
+			g_st.last_layer_fmt = 0u;
+			g_st.last_resolved_fmt = fmt;
 
 			if (g_st.dyn_fb_id_valid[i] &&
 			    !fd_matches_id(fb->ion_buf_fd, &g_st.dyn_fb_ids[i])) {
@@ -1297,11 +1379,27 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 				g_st.stale_fd_evictions++;
 				continue;
 			}
-			blit_fb_to_canvas(g_st.staging_pixels, fb,
-				g_st.start_x, g_st.start_y, w, h, fmt);
+			if (blit_fb_to_canvas(g_st.staging_pixels, fb,
+				g_st.start_x, g_st.start_y, w, h, fmt, &bx0, &by0, &bx1, &by1)) {
+				if (bx0 < cur_x0) cur_x0 = bx0;
+				if (by0 < cur_y0) cur_y0 = by0;
+				if (bx1 > cur_x1) cur_x1 = bx1;
+				if (by1 > cur_y1) cur_y1 = by1;
+			}
 		}
 	} else {
 		/* No DynamicFB layers registered -> Fail-Closed empty frame */
+		g_st.frames_rejected_empty++;
+		return -ENODATA;
+	}
+
+	if (cur_x0 < cur_x1 && cur_y0 < cur_y1) {
+		g_st.staging_dirty_valid = 1u;
+		g_st.staging_dirty_x0 = cur_x0;
+		g_st.staging_dirty_y0 = cur_y0;
+		g_st.staging_dirty_x1 = cur_x1;
+		g_st.staging_dirty_y1 = cur_y1;
+	} else {
 		g_st.frames_rejected_empty++;
 		return -ENODATA;
 	}
@@ -1316,16 +1414,37 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 		DIJUN_NATIVE_AOD_FP_CX, DIJUN_NATIVE_AOD_FP_CY,
 		DIJUN_NATIVE_AOD_FP_CORE_RADIUS);
 
-	/* Compute lit pixels & luminance-weighted OPR */
-	for (i = 0u; i < DIJUN_NATIVE_AOD_PIXEL_COUNT; i++) {
-		uint32_t px = g_st.staging_pixels[i] & 0x00FFFFFFu;
-		if (px != 0u) {
-			uint32_t r = (px >> 16) & 0xFFu;
-			uint32_t g = (px >> 8) & 0xFFu;
-			uint32_t b = px & 0xFFu;
-			uint32_t luma = (r * 77u + g * 150u + b * 29u) >> 8;
-			lit_pixels++;
-			luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+	/* Compute lit pixels & luminance-weighted OPR strictly over dirty bbox */
+	for (uint32_t y = cur_y0; y < cur_y1; y++) {
+		const uint32_t *row = g_st.staging_pixels + (size_t)y * DIJUN_NATIVE_AOD_WIDTH;
+		uint32_t x = cur_x0;
+		while (x + 1u < cur_x1) {
+			uint32_t p0 = row[x] & 0x00FFFFFFu;
+			uint32_t p1 = row[x + 1u] & 0x00FFFFFFu;
+			if ((p0 | p1) != 0u) {
+				if (p0 != 0u) {
+					uint32_t luma = (((p0 >> 16) & 0xFFu) * 77u +
+						((p0 >> 8) & 0xFFu) * 150u + (p0 & 0xFFu) * 29u) >> 8;
+					lit_pixels++;
+					luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+				}
+				if (p1 != 0u) {
+					uint32_t luma = (((p1 >> 16) & 0xFFu) * 77u +
+						((p1 >> 8) & 0xFFu) * 150u + (p1 & 0xFFu) * 29u) >> 8;
+					lit_pixels++;
+					luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+				}
+			}
+			x += 2u;
+		}
+		if (x < cur_x1) {
+			uint32_t px = row[x] & 0x00FFFFFFu;
+			if (px != 0u) {
+				uint32_t luma = (((px >> 16) & 0xFFu) * 77u +
+					((px >> 8) & 0xFFu) * 150u + (px & 0xFFu) * 29u) >> 8;
+				lit_pixels++;
+				luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+			}
 		}
 	}
 	if (lit_pixels == 0ull) {
@@ -1360,33 +1479,36 @@ static int composite_and_publish_locked(uint32_t extra_flags)
 					step_q16 = 49152u;
 				lit_pixels = 0ull;
 				luma_sum = 0ull;
-				for (i = 0u; i < DIJUN_NATIVE_AOD_PIXEL_COUNT; i++) {
-					uint32_t raw = g_st.staging_pixels[i];
-					uint32_t px = raw & 0x00FFFFFFu;
+				for (uint32_t y = cur_y0; y < cur_y1; y++) {
+					uint32_t *row = g_st.staging_pixels + (size_t)y * DIJUN_NATIVE_AOD_WIDTH;
+					for (uint32_t x = cur_x0; x < cur_x1; x++) {
+						uint32_t raw = row[x];
+						uint32_t px = raw & 0x00FFFFFFu;
 
-					if (px != 0u) {
-						uint32_t r = (((px >> 16) & 0xFFu) * step_q16 + round_bias) >> 16;
-						uint32_t g = (((px >> 8) & 0xFFu) * step_q16 + round_bias) >> 16;
-						uint32_t b = ((px & 0xFFu) * step_q16 + round_bias) >> 16;
-						uint32_t luma;
-						uint32_t npx;
+						if (px != 0u) {
+							uint32_t r = (((px >> 16) & 0xFFu) * step_q16 + round_bias) >> 16;
+							uint32_t g = (((px >> 8) & 0xFFu) * step_q16 + round_bias) >> 16;
+							uint32_t b = ((px & 0xFFu) * step_q16 + round_bias) >> 16;
+							uint32_t luma;
+							uint32_t npx;
 
-						if (r > 255u) r = 255u;
-						if (g > 255u) g = 255u;
-						if (b > 255u) b = 255u;
-						luma = (r * 77u + g * 150u + b * 29u) >> 8;
-						if (pass >= 2u && luma <= (pass - 2u)) {
-							r = 0u;
-							g = 0u;
-							b = 0u;
-						}
-						npx = (r << 16) | (g << 8) | b;
-						if (npx != 0u) {
-							g_st.staging_pixels[i] = (raw & 0xFF000000u) | npx;
-							lit_pixels++;
-							luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
-						} else {
-							g_st.staging_pixels[i] = 0x00000000u;
+							if (r > 255u) r = 255u;
+							if (g > 255u) g = 255u;
+							if (b > 255u) b = 255u;
+							luma = (r * 77u + g * 150u + b * 29u) >> 8;
+							if (pass >= 2u && luma <= (pass - 2u)) {
+								r = 0u;
+								g = 0u;
+								b = 0u;
+							}
+							npx = (r << 16) | (g << 8) | b;
+							if (npx != 0u) {
+								row[x] = (raw & 0xFF000000u) | npx;
+								lit_pixels++;
+								luma_sum += (uint64_t)(luma > 0u ? luma : 1u);
+							} else {
+								row[x] = 0x00000000u;
+							}
 						}
 					}
 				}
@@ -1598,13 +1720,15 @@ static int handle_aod_ioctl_locked(uint32_t req, void *arg, char *hilog_buf, siz
 		write_bridge_diag_locked(1);
 		if (hilog_buf != NULL && hilog_cap > 0u) {
 			(void)snprintf(hilog_buf, hilog_cap,
-				"aod-start rc=%d ipc_rc=%d dynfb=%u layers=%u pub=%u dim=%u empty=%u opr_rej=%u opr=%u raw_opr=%u scale=%u type=%u",
+				"aod-start rc=%d ipc_rc=%d dynfb=%u layers=%u pub=%u dim=%u empty=%u opr_rej=%u opr=%u raw_opr=%u scale=%u type=%u fmt=%u/%u->%u",
 				(int)g_st.last_publish_rc, (int)g_st.last_ipc_rc,
 				(unsigned)g_st.dyn_fb_count, (unsigned)g_st.layer_count,
 				(unsigned)g_st.frames_published, (unsigned)g_st.frames_autodimmed,
 				(unsigned)g_st.frames_rejected_empty, (unsigned)g_st.frames_rejected_opr,
 				(unsigned)g_st.last_published_opr_ppm, (unsigned)g_st.last_raw_opr_ppm,
-				(unsigned)g_st.last_autodim_scale_permil, (unsigned)g_st.last_aod_type);
+				(unsigned)g_st.last_autodim_scale_permil, (unsigned)g_st.last_aod_type,
+				(unsigned)g_st.last_fb_fmt, (unsigned)g_st.last_layer_fmt,
+				(unsigned)g_st.last_resolved_fmt);
 		}
 		if (out_hilog_level != NULL)
 			*out_hilog_level = 5;
@@ -1663,7 +1787,7 @@ static int handle_aod_ioctl_locked(uint32_t req, void *arg, char *hilog_buf, siz
 	case DIJUN_AOD_NR_GET_BACKLIGHT: { /* #04 0x4008b21d / 0x8008b21d (20 B, cmd_type=52) */
 		struct dijun_native_aod_status_snap snap;
 		uint32_t res_ok = 0u;
-		uint32_t bl_val = 2u; /* Default LBM=2 */
+		uint32_t bl_val = 1u; /* Default HBM=1 (60 nit) */
 		uint32_t aux_val = g_st.started && !g_st.paused ? 1u : 0u;
 
 		if (hdr.size < 20u) {
@@ -1672,7 +1796,7 @@ static int handle_aod_ioctl_locked(uint32_t req, void *arg, char *hilog_buf, siz
 		}
 		if (read_composer_status_snap(&snap) == 0) {
 			bl_val = (snap.doze_bl_mode == 1u || snap.doze_bl_mode == 2u) ?
-				snap.doze_bl_mode : 2u;
+				snap.doze_bl_mode : 1u;
 			aux_val = snap.show_status;
 		}
 		/* Binary-verified 0x1c8ec: [arg+8]==0 means OK, [arg+12] is backlight value */
@@ -1703,11 +1827,13 @@ static int handle_aod_ioctl_locked(uint32_t req, void *arg, char *hilog_buf, siz
 			write_bridge_diag_locked(1);
 			if (hilog_buf != NULL && hilog_cap > 0u) {
 				(void)snprintf(hilog_buf, hilog_cap,
-					"aod-end-update rc=%d ipc_rc=%d dynfb=%u layers=%u pub=%u dim=%u opr=%u raw_opr=%u",
+					"aod-end-update rc=%d ipc_rc=%d dynfb=%u layers=%u pub=%u dim=%u opr=%u raw_opr=%u fmt=%u/%u->%u",
 					(int)g_st.last_publish_rc, (int)g_st.last_ipc_rc,
 					(unsigned)g_st.dyn_fb_count, (unsigned)g_st.layer_count,
 					(unsigned)g_st.frames_published, (unsigned)g_st.frames_autodimmed,
-					(unsigned)g_st.last_published_opr_ppm, (unsigned)g_st.last_raw_opr_ppm);
+					(unsigned)g_st.last_published_opr_ppm, (unsigned)g_st.last_raw_opr_ppm,
+					(unsigned)g_st.last_fb_fmt, (unsigned)g_st.last_layer_fmt,
+					(unsigned)g_st.last_resolved_fmt);
 			}
 			if (out_hilog_level != NULL)
 				*out_hilog_level = 5;
@@ -2456,6 +2582,9 @@ DIJUN_BRIDGE_EXPORT void dijun_aod_bridge_test_get_stats(struct dijun_aod_bridge
 	out->frames_autodimmed = g_st.frames_autodimmed;
 	out->last_raw_opr_ppm = g_st.last_raw_opr_ppm;
 	out->last_autodim_scale_permil = g_st.last_autodim_scale_permil;
+	out->last_fb_fmt = g_st.last_fb_fmt;
+	out->last_layer_fmt = g_st.last_layer_fmt;
+	out->last_resolved_fmt = g_st.last_resolved_fmt;
 	pthread_mutex_unlock(&g_lock);
 }
 #endif

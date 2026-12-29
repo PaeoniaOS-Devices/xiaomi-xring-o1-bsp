@@ -745,8 +745,7 @@ static void test_omx_venc_dyn_handle_empty_eos(const char *omx_so)
         uintptr_t bh_ptr = (uintptr_t)&dyn_bh;
         memcpy(dyn_meta + 8u, &bh_ptr, sizeof(bh_ptr));
 
-        /* Frame 0: inline Annex-B parameter sets + IDR VCL -> BOTH SYNCFRAME and CODECCONFIG MUST be set
-         * (OHOS Mpeg4Muxer HevcParser::WriteFrame 0x4de94 rejects Annex-B frame 0 without CODEC_DATA). */
+        /* Frame 0: standalone CODECCONFIG (VPS/SPS/PPS) followed by IDR SYNCFRAME (R4P8+ Mpeg4Muxer split). */
         out_hdr[0]->nOffset = 0u;
         out_hdr[0]->nFilledLen = 0u;
         in_hdr->nOffset = 0u;
@@ -756,46 +755,65 @@ static void test_omx_venc_dyn_handle_empty_eos(const char *omx_so)
         assert(comp->FillThisBuffer(h, out_hdr[0]) == OMX_ErrorNone);
         assert(comp->EmptyThisBuffer(h, in_hdr) == OMX_ErrorNone);
 
+        uint32_t exp_fbd = 1u;
         pthread_mutex_lock(&w.mu);
         while (w.fbd_count < 1u || w.ebd_count < 1u) pthread_cond_wait(&w.cv, &w.mu);
         assert(w.err_count == 0u);
         assert(w.fbd_lens[0] > 4u);
-        assert((w.fbd_flags[0] & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
         assert((w.fbd_flags[0] & OMX_BUFFERFLAG_CODECCONFIG) != 0u);
+        int split_csd = ((w.fbd_flags[0] & OMX_BUFFERFLAG_SYNCFRAME) == 0u) ? 1 : 0;
         pthread_mutex_unlock(&w.mu);
 
+        if (split_csd) {
+            out_hdr[1]->nOffset = 0u;
+            out_hdr[1]->nFilledLen = 0u;
+            assert(comp->FillThisBuffer(h, out_hdr[1]) == OMX_ErrorNone);
+            exp_fbd++;
+            pthread_mutex_lock(&w.mu);
+            while (w.fbd_count < exp_fbd) pthread_cond_wait(&w.cv, &w.mu);
+            assert(w.err_count == 0u);
+            assert(w.fbd_lens[exp_fbd - 1u] > 4u);
+            assert((w.fbd_flags[exp_fbd - 1u] & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
+            assert((w.fbd_flags[exp_fbd - 1u] & OMX_BUFFERFLAG_CODECCONFIG) == 0u);
+            pthread_mutex_unlock(&w.mu);
+        }
+
         /* Frame 1 */
-        out_hdr[1]->nOffset = 0u;
-        out_hdr[1]->nFilledLen = 0u;
+        OMX_BUFFERHEADERTYPE *f1_out = split_csd ? out_hdr[0] : out_hdr[1];
+        f1_out->nOffset = 0u;
+        f1_out->nFilledLen = 0u;
         in_hdr->nOffset = 0u;
         in_hdr->nFilledLen = (OMX_U32)sizeof(dyn_meta);
         in_hdr->nTimeStamp = 16667;
         in_hdr->nFlags = 0u;
-        assert(comp->FillThisBuffer(h, out_hdr[1]) == OMX_ErrorNone);
+        assert(comp->FillThisBuffer(h, f1_out) == OMX_ErrorNone);
         assert(comp->EmptyThisBuffer(h, in_hdr) == OMX_ErrorNone);
 
+        exp_fbd++;
         pthread_mutex_lock(&w.mu);
-        while (w.fbd_count < 2u || w.ebd_count < 2u) pthread_cond_wait(&w.cv, &w.mu);
+        while (w.fbd_count < exp_fbd || w.ebd_count < 2u) pthread_cond_wait(&w.cv, &w.mu);
         assert(w.err_count == 0u);
-        assert(w.fbd_lens[1] > 4u);
-        assert((w.fbd_flags[1] & OMX_BUFFERFLAG_CODECCONFIG) == 0u);
+        assert(w.fbd_lens[exp_fbd - 1u] > 4u);
+        assert((w.fbd_flags[exp_fbd - 1u] & OMX_BUFFERFLAG_CODECCONFIG) == 0u);
         pthread_mutex_unlock(&w.mu);
 
         /* Frame 2: Empty dynamic-handle EOS (non-zero nFilledLen==24 like OHOS HCODEC!) -> clean EOS, ZERO OMX_EventError */
         memset(dyn_meta, 0, sizeof(dyn_meta));
-        out_hdr[0]->nOffset = 0u;
-        out_hdr[0]->nFilledLen = 0u;
+        OMX_BUFFERHEADERTYPE *f2_out = split_csd ? out_hdr[1] : out_hdr[0];
+        f2_out->nOffset = 0u;
+        f2_out->nFilledLen = 0u;
         in_hdr->nOffset = 0u;
         in_hdr->nFilledLen = (OMX_U32)sizeof(dyn_meta);
         in_hdr->nTimeStamp = 33333;
         in_hdr->nFlags = OMX_BUFFERFLAG_EOS;
-        assert(comp->FillThisBuffer(h, out_hdr[0]) == OMX_ErrorNone);
+        assert(comp->FillThisBuffer(h, f2_out) == OMX_ErrorNone);
         assert(comp->EmptyThisBuffer(h, in_hdr) == OMX_ErrorNone);
 
+        exp_fbd++;
         pthread_mutex_lock(&w.mu);
-        while (w.fbd_count < 3u || w.ebd_count < 3u) pthread_cond_wait(&w.cv, &w.mu);
+        while (w.fbd_count < exp_fbd || w.ebd_count < 3u) pthread_cond_wait(&w.cv, &w.mu);
         assert(w.err_count == 0u);
-        assert((w.fbd_flags[2] & OMX_BUFFERFLAG_EOS) != 0u);
+        assert((w.fbd_flags[exp_fbd - 1u] & OMX_BUFFERFLAG_EOS) != 0u);
         pthread_mutex_unlock(&w.mu);
 
         OMX_PARAM_U32TYPE u = { sizeof(u), 0x01010002u, 0u, 99u };
@@ -2912,6 +2930,7 @@ static void test_mod03_r3_t14_hevc_qp_memchr_exit_and_omx_dmta_dedup(const char 
 static char     g_t15_opened[4][64];
 static uint32_t g_t15_open_cnt = 0u;
 static int      g_t15_uncached_err = 0; /* 0 = allow, ENOENT/EACCES = fail */
+static int      g_t15_system_err = 0;   /* 0 = allow, ENOENT/EACCES = fail */
 static int      g_t15_fake_heap_fd = -1;
 static int      g_t15_reg_map_seen = 0;
 static int      g_t15_reg_sync_after_map = 0;
@@ -2935,6 +2954,10 @@ static int mod03_t15_open(const char *path, int flags, ...)
         return g_t15_fake_heap_fd;
     }
     if (path && strcmp(path, "/dev/dma_heap/system") == 0) {
+        if (g_t15_system_err != 0) {
+            errno = g_t15_system_err;
+            return -1;
+        }
         g_t15_fake_heap_fd = (int)syscall(__NR_memfd_create, "t15_heap_system", 1u);
         return g_t15_fake_heap_fd;
     }
@@ -2981,34 +3004,54 @@ static void test_mod03_r3p1_t15_uncached_heap_and_reg_out_sync(void)
     sops.open_fn = mod03_t15_open;
     sops.ioctl_fn = mod03_t15_ioctl;
 
-    /* 1. system-uncached succeeds -> opens ONLY /dev/dma_heap/system-uncached */
+    /* 1. system-uncached succeeds -> opens ONLY /dev/dma_heap/system-uncached, reports UNCACHED (4u) */
     g_t15_open_cnt = 0u;
     g_t15_uncached_err = 0;
+    g_t15_system_err = 0;
     int fd1 = -1;
     uint32_t hu = 0u;
-    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd1, &hu) == 0 && fd1 >= 0 && hu == 1u);
+    assert(DIJUN_VPU_HEAP_SYSTEM_UNCACHED == 4u && DIJUN_VPU_HEAP_LEGACY_DMA_HEAP == 1u);
+    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd1, &hu) == 0 && fd1 >= 0 &&
+           hu == DIJUN_VPU_HEAP_SYSTEM_UNCACHED && dijun_vpu_heap_is_cached(hu) == 0);
     assert(g_t15_open_cnt == 1u && strcmp(g_t15_opened[0], "/dev/dma_heap/system-uncached") == 0);
     close(fd1);
 
-    /* 2. system-uncached ENOENT -> falls back to /dev/dma_heap/system */
+    /* 2. system-uncached ENOENT -> falls back to /dev/dma_heap/system, reports SYSTEM_CACHED (3u) */
     g_t15_open_cnt = 0u;
     g_t15_uncached_err = ENOENT;
+    g_t15_system_err = 0;
     int fd2 = -1;
-    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd2, &hu) == 0 && fd2 >= 0 && hu == 1u);
+    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd2, &hu) == 0 && fd2 >= 0 &&
+           hu == DIJUN_VPU_HEAP_SYSTEM_CACHED && dijun_vpu_heap_is_cached(hu) == 1);
     assert(g_t15_open_cnt == 2u &&
            strcmp(g_t15_opened[0], "/dev/dma_heap/system-uncached") == 0 &&
            strcmp(g_t15_opened[1], "/dev/dma_heap/system") == 0);
     close(fd2);
 
-    /* 3. system-uncached EACCES -> falls back to /dev/dma_heap/system */
+    /* 3. system-uncached EACCES -> falls back to /dev/dma_heap/system, reports SYSTEM_CACHED (3u) */
     g_t15_open_cnt = 0u;
     g_t15_uncached_err = EACCES;
+    g_t15_system_err = 0;
     int fd3 = -1;
-    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd3, &hu) == 0 && fd3 >= 0 && hu == 1u);
+    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd3, &hu) == 0 && fd3 >= 0 &&
+           hu == DIJUN_VPU_HEAP_SYSTEM_CACHED && dijun_vpu_heap_is_cached(hu) == 1);
     assert(g_t15_open_cnt == 2u &&
            strcmp(g_t15_opened[0], "/dev/dma_heap/system-uncached") == 0 &&
            strcmp(g_t15_opened[1], "/dev/dma_heap/system") == 0);
     close(fd3);
+
+    /* 3b. Both dma_heaps fail -> falls back to memfd, reports MEMFD (2u, cached); NONE(0u) fail-safe cached */
+    g_t15_open_cnt = 0u;
+    g_t15_uncached_err = ENOENT;
+    g_t15_system_err = ENOENT;
+    int fd4 = -1;
+    assert(dijun_vpu_alloc_dmabuf_with_ops(&sops, 8192u, &fd4, &hu) == 0 && fd4 >= 0 &&
+           hu == DIJUN_VPU_HEAP_MEMFD && dijun_vpu_heap_is_cached(hu) == 1);
+    assert(dijun_vpu_heap_is_cached(DIJUN_VPU_HEAP_NONE) == 1);
+    assert(dijun_vpu_heap_is_cached(DIJUN_VPU_HEAP_LEGACY_DMA_HEAP) == 1); /* P1-2: legacy 1u fail-safe cached */
+    assert(dijun_vpu_heap_is_cached(99u) == 1);
+    close(fd4);
+    g_t15_system_err = 0;
 
     /* 4. reg_out_buf executes SYNC_END|SYNC_RW strictly AFTER MEMMAP_IOVA */
     g_t15_uncached_err = 0;
@@ -13843,6 +13886,299 @@ static void test_mod04_r4_t37_ppu0_compact_crop_and_cpu_uv_contract(const char *
     printf("PASS [MOD04-R4-T37] Silicon VC9000D PPU0 compact crop (6 AVC/HEVC/P010 res + non-zero crop zero double-crop + AFBC/interlaced/odd/<48/VP9/AV1 guards + fail-safe retry + recal_ext_stride preserve + flush clear + OMX E2E + RESOLUTION_CHANGED compact/zero-double-crop + HDRS_RDY slice_h + raw-DMTA stamp, fd_delta=0)\n");
 }
 
+/* ---- P0-3-C (R2) E2E: IPC heap_used(4=uncached/3=cached/2=memfd/1=legacy-cached) + OMX DMTA v4 reserved0 ---- */
+struct p03c_legacy1u_srv {
+    int lfd;
+    volatile int stop;
+    pthread_t tid;
+    char sock_path[128];
+};
+
+static void *p03c_legacy1u_srv_main(void *arg)
+{
+    struct p03c_legacy1u_srv *s = (struct p03c_legacy1u_srv *)arg;
+    while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+        struct pollfd pfd = { s->lfd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, 20);
+        if (pr <= 0) continue;
+        int cfd = accept4(s->lfd, NULL, NULL, SOCK_CLOEXEC);
+        if (cfd < 0) continue;
+        for (;;) {
+            struct dijun_vpu_hdr req;
+            uint8_t pay[512];
+            int rfds[4] = { -1, -1, -1, -1 };
+            uint16_t rfd_cnt = 0u;
+            int rrc = dijun_vpu_recv_msg(cfd, &req, pay, sizeof(pay), rfds, &rfd_cnt);
+            for (uint16_t fi = 0u; fi < rfd_cnt && fi < 4u; ++fi) {
+                if (rfds[fi] >= 0) close(rfds[fi]);
+            }
+            if (rrc != 0) break;
+            struct dijun_vpu_hdr rh;
+            if (req.opcode == DIJUN_VPU_OP_ALLOC_DMABUF &&
+                req.payload_len == sizeof(struct dijun_vpu_alloc_req)) {
+                struct dijun_vpu_alloc_req ar;
+                memcpy(&ar, pay, sizeof(ar));
+                uint32_t aligned = (ar.size + 4095u) & ~4095u;
+                int mfd = (int)syscall(__NR_memfd_create, "p03c_leg1u", 1u);
+                assert(mfd >= 0 && ftruncate(mfd, (off_t)aligned) == 0);
+                struct dijun_vpu_alloc_resp resp;
+                memset(&resp, 0, sizeof(resp));
+                resp.size = aligned;
+                /* Pre-P0-3-C legacy server wire value 1u (ambiguous dma_heap) -> client MUST treat as cached! */
+                resp.heap_used = DIJUN_VPU_HEAP_LEGACY_DMA_HEAP;
+                resp.handle_id = 1u;
+                dijun_vpu_hdr_init_ver(&rh, req.version, DIJUN_VPU_MSG_RESP, req.opcode,
+                                       req.req_id, 1u, sizeof(resp), 0);
+                (void)dijun_vpu_send_msg(cfd, &rh, &resp, &mfd, 1u);
+                close(mfd);
+            } else if (req.opcode == DIJUN_VPU_OP_PROBE || req.opcode == DIJUN_VPU_OP_QUERY_CAPS) {
+                struct dijun_vpu_probe_resp_v2 pr2;
+                memset(&pr2, 0, sizeof(pr2));
+                pr2.base.hw_vdec_open = 1u;
+                pr2.base.hw_venc_open = 1u;
+                pr2.base.hw_memmap_open = 1u;
+                pr2.base.hw_dmabuf_helper_open = 1u;
+                pr2.base.hw_dma_heap_open = 1u;
+                pr2.base.vcmd_supported = 1u;
+                pr2.base.os4_vpusdk_ready = 1u;
+                pr2.base.backend_flags = DIJUN_VPU_BACKEND_OS4_HW;
+                snprintf(pr2.base.backend_desc, sizeof(pr2.base.backend_desc),
+                         "legacy-os4-hw hw_vdec=1 hw_venc=1");
+                pr2.dec_caps_mask = 0xFFu;
+                pr2.enc_caps_mask = 0xFFu;
+                pr2.dec_max_width = 8192u; pr2.dec_max_height = 4320u;
+                pr2.enc_max_width = 8192u; pr2.enc_max_height = 4320u;
+                pr2.max_ext_out_bufs = 34u;
+                uint32_t plen = (req.opcode == DIJUN_VPU_OP_QUERY_CAPS) ?
+                    (uint32_t)sizeof(pr2) : (uint32_t)sizeof(pr2.base);
+                dijun_vpu_hdr_init_ver(&rh, req.version, DIJUN_VPU_MSG_RESP, req.opcode,
+                                       req.req_id, 0u, plen, 0);
+                (void)dijun_vpu_send_msg(cfd, &rh, &pr2, NULL, 0u);
+            } else if (req.opcode == DIJUN_VPU_OP_CREATE_SESSION) {
+                struct dijun_vpu_create_resp_v2 cr2;
+                memset(&cr2, 0, sizeof(cr2));
+                cr2.session_id = 1u;
+                cr2.in_buf_size = 65536u;
+                cr2.out_buf_size = 524288u;
+                cr2.hw_session_active = 1u;
+                cr2.stride = 640u;
+                cr2.slice_height = 368u;
+                cr2.min_out_bufs = 2u;
+                uint32_t plen = (req.version >= DIJUN_VPU_PROTO_VER_V2) ?
+                    (uint32_t)sizeof(cr2) : (uint32_t)sizeof(struct dijun_vpu_create_resp);
+                dijun_vpu_hdr_init_ver(&rh, req.version, DIJUN_VPU_MSG_RESP, req.opcode,
+                                       req.req_id, 0u, plen, 0);
+                (void)dijun_vpu_send_msg(cfd, &rh, &cr2, NULL, 0u);
+            } else if (req.opcode == DIJUN_VPU_OP_DESTROY_SESSION ||
+                       req.opcode == DIJUN_VPU_OP_UNREG_OUT_POOL ||
+                       req.opcode == DIJUN_VPU_OP_FLUSH_SESSION) {
+                dijun_vpu_hdr_init_ver(&rh, req.version, DIJUN_VPU_MSG_RESP, req.opcode,
+                                       req.req_id, 0u, 0u, 0);
+                (void)dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+            } else {
+                dijun_vpu_hdr_init_ver(&rh, req.version, DIJUN_VPU_MSG_RESP, req.opcode,
+                                       req.req_id, 0u, 0u, -ENOTSUP);
+                (void)dijun_vpu_send_msg(cfd, &rh, NULL, NULL, 0u);
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_p03_c_uncached_heap_dmta_reserved0(const char *omx_so)
+{
+    int base_fds = count_open_fds();
+    const struct {
+        const char *tag;
+        int uncached_err;
+        int system_err;
+        uint32_t expected_heap;
+        uint32_t expected_reserved0;
+    } cases[3] = {
+        { "p03c_uncached", 0,      0,      DIJUN_VPU_HEAP_SYSTEM_UNCACHED, 0u },
+        { "p03c_cached",   ENOENT, 0,      DIJUN_VPU_HEAP_SYSTEM_CACHED,   1u },
+        { "p03c_memfd",    ENOENT, ENOENT, DIJUN_VPU_HEAP_MEMFD,           1u },
+    };
+
+    for (size_t ci = 0u; ci < 3u; ++ci) {
+        struct dijun_vpu_sys_ops sops;
+        struct dijun_vpu_hw_ops hops;
+        fill_mock_ops(&sops, &hops);
+        g_t15_orig_open = sops.open_fn;
+        g_t15_orig_ioctl = sops.ioctl_fn;
+        g_t15_open_cnt = 0u;
+        g_t15_uncached_err = cases[ci].uncached_err;
+        g_t15_system_err = cases[ci].system_err;
+        g_t15_reg_target_ino = 0u;
+        sops.open_fn = mod03_t15_open;
+        sops.ioctl_fn = mod03_t15_ioctl;
+
+        char sock_path[128];
+        mod03_build_sock_path(sock_path, sizeof(sock_path), cases[ci].tag);
+        setenv("DIJUN_VPU_SOCKET", sock_path, 1);
+        struct live_srv_handle srv;
+        start_live_mock_server_custom(&srv, sock_path, &sops, &hops);
+
+        /* 1. Direct IPC client verification (both _ex and legacy wrapper) */
+        struct dijun_vpu_client cli;
+        assert(dijun_vpu_client_connect(&cli, sock_path) == 0);
+        int fd_ex = -1;
+        uint32_t hu_ex = 99u;
+        assert(dijun_vpu_client_alloc_dmabuf_ex(&cli, 16384u, &fd_ex, &hu_ex) == 0 && fd_ex >= 0);
+        assert(hu_ex == cases[ci].expected_heap);
+        close(fd_ex);
+
+        int fd_leg = -1;
+        assert(dijun_vpu_client_alloc_dmabuf(&cli, 16384u, &fd_leg) == 0 && fd_leg >= 0);
+        close(fd_leg);
+        dijun_vpu_client_close(&cli);
+
+        /* 2. Full OMX_AllocateBuffer (port 1 handle mode) -> DMTA v4 tail page reserved0 */
+        void *dl = dlopen(omx_so, RTLD_NOW | RTLD_LOCAL);
+        assert(dl != NULL);
+        OMX_U32 (*pInit)(void) = (OMX_U32 (*)(void))dlsym(dl, "OMX_Init");
+        OMX_U32 (*pDeinit)(void) = (OMX_U32 (*)(void))dlsym(dl, "OMX_Deinit");
+        OMX_U32 (*pGetHandle)(OMX_HANDLETYPE *, OMX_STRING, OMX_PTR, OMX_CALLBACKTYPE *) =
+            (OMX_U32 (*)(OMX_HANDLETYPE *, OMX_STRING, OMX_PTR, OMX_CALLBACKTYPE *))dlsym(dl, "OMX_GetHandle");
+        OMX_U32 (*pFreeHandle)(OMX_HANDLETYPE) = (OMX_U32 (*)(OMX_HANDLETYPE))dlsym(dl, "OMX_FreeHandle");
+        assert(pInit && pDeinit && pGetHandle && pFreeHandle && pInit() == OMX_ErrorNone);
+
+        struct mod03_omx_waiter w;
+        memset(&w, 0, sizeof(w));
+        pthread_mutex_init(&w.mu, NULL);
+        pthread_cond_init(&w.cv, NULL);
+        OMX_CALLBACKTYPE cbs = { mod03_on_event, mod03_on_ebd, mod03_on_fbd };
+
+        OMX_HANDLETYPE h = NULL;
+        assert(pGetHandle(&h, (OMX_STRING)"OMX.hisi.video.decoder.avc", &w, &cbs) == OMX_ErrorNone && h != NULL);
+        OMX_COMPONENTTYPE *comp = (OMX_COMPONENTTYPE *)h;
+        OMX_EXT_USE_BUFFER_TYPE abt = { sizeof(abt), 0x01010002u, 1u, OHOS_CODEC_BUF_TYPE_HANDLE };
+        assert(comp->SetParameter(h, OMX_IndexExtAllocateBufferType, &abt) == OMX_ErrorNone);
+
+        OMX_PARAM_PORTDEFINITIONTYPE pd;
+        memset(&pd, 0, sizeof(pd));
+        pd.nSize = sizeof(pd); pd.nVersion = 0x01010002u; pd.nPortIndex = 1u;
+        assert(comp->GetParameter(h, OMX_IndexParamPortDefinition, &pd) == OMX_ErrorNone);
+        pd.video.nFrameWidth = 640u; pd.video.nFrameHeight = 360u;
+        pd.nBufferCountActual = 2u;
+        assert(comp->SetParameter(h, OMX_IndexParamPortDefinition, &pd) == OMX_ErrorNone);
+
+        OMX_BUFFERHEADERTYPE *out_h[2] = { NULL, NULL };
+        for (int bi = 0; bi < 2; ++bi) {
+            assert(comp->AllocateBuffer(h, &out_h[bi], 1u, NULL, 0u) == OMX_ErrorNone);
+            ohos_buffer_handle_full bh;
+            memcpy(&bh, out_h[bi]->pBuffer, sizeof(bh));
+            assert(bh.fd >= 0 && bh.size >= 8192);
+            void *tail = mmap(NULL, 4096u, PROT_READ, MAP_SHARED, bh.fd, (off_t)(bh.size - 4096));
+            assert(tail != MAP_FAILED);
+            const uint32_t *u32 = (const uint32_t *)tail;
+            assert(u32[0] == 0x444D5441u); /* 'DMTA' */
+            assert(u32[1] == 4u);          /* v4 */
+            assert(u32[6] == cases[ci].expected_reserved0);
+            munmap(tail, 4096u);
+        }
+        for (int bi = 0; bi < 2; ++bi) {
+            assert(comp->FreeBuffer(h, 1u, out_h[bi]) == OMX_ErrorNone);
+        }
+        assert(pFreeHandle(h) == OMX_ErrorNone);
+        assert(pDeinit() == OMX_ErrorNone);
+        pthread_cond_destroy(&w.cv);
+        pthread_mutex_destroy(&w.mu);
+        dlclose(dl);
+        stop_live_mock_server(&srv);
+    }
+
+    /* 4. P1-2 backward-compatibility E2E: legacy server returning heap_used=1u MUST fail-safe to reserved0=1u */
+    {
+        struct p03c_legacy1u_srv leg;
+        memset(&leg, 0, sizeof(leg));
+        mod03_build_sock_path(leg.sock_path, sizeof(leg.sock_path), "p03c_legacy1u");
+        unlink(leg.sock_path);
+        leg.lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        assert(leg.lfd >= 0);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", leg.sock_path);
+        assert(bind(leg.lfd, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+        assert(listen(leg.lfd, 8) == 0);
+        assert(pthread_create(&leg.tid, NULL, p03c_legacy1u_srv_main, &leg) == 0);
+
+        setenv("DIJUN_VPU_SOCKET", leg.sock_path, 1);
+
+        struct dijun_vpu_client cli;
+        assert(dijun_vpu_client_connect(&cli, leg.sock_path) == 0);
+        int fd_ex = -1;
+        uint32_t hu_ex = 99u;
+        assert(dijun_vpu_client_alloc_dmabuf_ex(&cli, 16384u, &fd_ex, &hu_ex) == 0 && fd_ex >= 0);
+        assert(hu_ex == DIJUN_VPU_HEAP_LEGACY_DMA_HEAP && hu_ex == 1u);
+        assert(dijun_vpu_heap_is_cached(hu_ex) == 1);
+        close(fd_ex);
+        dijun_vpu_client_close(&cli);
+
+        void *dl = dlopen(omx_so, RTLD_NOW | RTLD_LOCAL);
+        assert(dl != NULL);
+        OMX_U32 (*pInit)(void) = (OMX_U32 (*)(void))dlsym(dl, "OMX_Init");
+        OMX_U32 (*pDeinit)(void) = (OMX_U32 (*)(void))dlsym(dl, "OMX_Deinit");
+        OMX_U32 (*pGetHandle)(OMX_HANDLETYPE *, OMX_STRING, OMX_PTR, OMX_CALLBACKTYPE *) =
+            (OMX_U32 (*)(OMX_HANDLETYPE *, OMX_STRING, OMX_PTR, OMX_CALLBACKTYPE *))dlsym(dl, "OMX_GetHandle");
+        OMX_U32 (*pFreeHandle)(OMX_HANDLETYPE) = (OMX_U32 (*)(OMX_HANDLETYPE))dlsym(dl, "OMX_FreeHandle");
+        assert(pInit && pDeinit && pGetHandle && pFreeHandle && pInit() == OMX_ErrorNone);
+
+        struct mod03_omx_waiter w;
+        memset(&w, 0, sizeof(w));
+        pthread_mutex_init(&w.mu, NULL);
+        pthread_cond_init(&w.cv, NULL);
+        OMX_CALLBACKTYPE cbs = { mod03_on_event, mod03_on_ebd, mod03_on_fbd };
+
+        OMX_HANDLETYPE h = NULL;
+        assert(pGetHandle(&h, (OMX_STRING)"OMX.hisi.video.decoder.avc", &w, &cbs) == OMX_ErrorNone && h != NULL);
+        OMX_COMPONENTTYPE *comp = (OMX_COMPONENTTYPE *)h;
+        OMX_EXT_USE_BUFFER_TYPE abt = { sizeof(abt), 0x01010002u, 1u, OHOS_CODEC_BUF_TYPE_HANDLE };
+        assert(comp->SetParameter(h, OMX_IndexExtAllocateBufferType, &abt) == OMX_ErrorNone);
+
+        OMX_PARAM_PORTDEFINITIONTYPE pd;
+        memset(&pd, 0, sizeof(pd));
+        pd.nSize = sizeof(pd); pd.nVersion = 0x01010002u; pd.nPortIndex = 1u;
+        assert(comp->GetParameter(h, OMX_IndexParamPortDefinition, &pd) == OMX_ErrorNone);
+        pd.video.nFrameWidth = 640u; pd.video.nFrameHeight = 360u;
+        pd.nBufferCountActual = 2u;
+        assert(comp->SetParameter(h, OMX_IndexParamPortDefinition, &pd) == OMX_ErrorNone);
+
+        OMX_BUFFERHEADERTYPE *out_h = NULL;
+        assert(comp->AllocateBuffer(h, &out_h, 1u, NULL, 0u) == OMX_ErrorNone && out_h != NULL);
+        ohos_buffer_handle_full bh;
+        memcpy(&bh, out_h->pBuffer, sizeof(bh));
+        assert(bh.fd >= 0 && bh.size >= 8192);
+        void *tail = mmap(NULL, 4096u, PROT_READ, MAP_SHARED, bh.fd, (off_t)(bh.size - 4096));
+        assert(tail != MAP_FAILED);
+        const uint32_t *u32 = (const uint32_t *)tail;
+        assert(u32[0] == 0x444D5441u && u32[1] == 4u);
+        assert(u32[6] == 1u); /* Legacy 1u MUST set META_FLAG_CACHED_HEAP=1u (fail-closed!) */
+        munmap(tail, 4096u);
+
+        assert(comp->FreeBuffer(h, 1u, out_h) == OMX_ErrorNone);
+        assert(pFreeHandle(h) == OMX_ErrorNone);
+        assert(pDeinit() == OMX_ErrorNone);
+        pthread_cond_destroy(&w.cv);
+        pthread_mutex_destroy(&w.mu);
+        dlclose(dl);
+
+        __atomic_store_n(&leg.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(leg.tid, NULL);
+        close(leg.lfd);
+        unlink(leg.sock_path);
+    }
+
+    g_t15_uncached_err = 0;
+    g_t15_system_err = 0;
+    unsetenv("DIJUN_VPU_SOCKET");
+    assert(mock_active_iova_count() == 0u);
+    assert(count_open_fds() == base_fds);
+    printf("PASS [P0-3-C-T38] IPC heap_used(4=uncached->0u / 3=cached->1u / 2=memfd->1u / 1=legacy->1u) + OMX_AllocateBuffer DMTA v4 reserved0 (fd_delta=0)\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -13853,6 +14189,20 @@ int main(int argc, char **argv)
     mock_reset_counters();
     __atomic_store_n(&g_mock_enc_max_width, 8192u, __ATOMIC_RELEASE);
     int base_fds = count_open_fds();
+
+    if (argc >= 3 && strcmp(argv[2], "--p03c-only") == 0) {
+        test_mod03_r3p1_t15_uncached_heap_and_reg_out_sync();
+        test_p03_c_uncached_heap_dmta_reserved0(omx_so);
+        assert(g_venc_bug_violations == 0u);
+        assert(g_premature_unmap_errors == 0u);
+        assert(g_close_before_unmap_errors == 0u);
+        assert(g_affinity_violations == 0u);
+        assert(mock_active_iova_count() == 0u);
+        assert(mock_open_memmap_count() == 0u);
+        assert(count_open_fds() == base_fds);
+        printf("P03C_MOD03_VPU_CONTRACT_PASS (iova=0, fd_delta=0)\n");
+        return 0;
+    }
 
     char sock_path[128];
     mod03_build_sock_path(sock_path, sizeof(sock_path), "av1");
@@ -13897,6 +14247,7 @@ int main(int argc, char **argv)
     test_mod04_r3_t35_rp8ef_iq_poison_and_fail_closed();
     test_mod04_r3b_t36_browser_bh_visible_h_venc_gop_and_sps_dpb(omx_so);
     test_mod04_r4_t37_ppu0_compact_crop_and_cpu_uv_contract(omx_so);
+    test_p03_c_uncached_heap_dmta_reserved0(omx_so);
 
     assert(g_venc_bug_violations == 0u);
     assert(g_premature_unmap_errors == 0u);

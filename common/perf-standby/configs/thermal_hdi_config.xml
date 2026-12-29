@@ -10,6 +10,7 @@
             <thermal_zone type="battery"/>
             <thermal_zone type="charger_therm" replace="charger"/>
             <thermal_zone type="quiet_therm" replace="shell"/>
+            <thermal_zone type="quiet_therm" replace="shell_frame"/>
             <thermal_zone type="soc-thermal" replace="soc"/>
             <thermal_zone type="cpu_therm" replace="cpu"/>
             <thermal_zone type="conn_therm" replace="ap"/>

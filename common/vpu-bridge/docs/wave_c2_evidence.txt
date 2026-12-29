@@ -1,0 +1,270 @@
+================================================================================
+Wave C2 (CAM-S4) High-Spec Encode, SpatialDap Vision RPU, Dual-Engine & Thermal Evidence
+Branch: kettu/wave-c2-helium-xhigh
+Base HEAD: 816b47a50416f409e2a10c2fb1648464fee532d5
+Mode: Offline offline (zero live device ADB/HDC executed)
+================================================================================
+
+[1] OS4.0.5.0 Stock SpatialDap Vision Encoder Byte-Level Evidence
+--------------------------------------------------------------------------------
+vendor.img:/etc/media_codecs_c2.xml (c2.xring.spatial_dap.encoder):
+  <MediaCodec name="c2.xring.spatial_dap.encoder" type="video/spatial_dap-vision" >
+      <Limit name="size" min="144x144" max="8192x8192" />
+      <Limit name="alignment" value="2x2" />
+      <Limit name="block-size" value="16x16" />
+      <Limit name="blocks-per-second" range="81-7864320" />
+      <Limit name="block-count" range="81-262144" />
+      <Limit name="bitrate" range="1-240000000" />
+      <Limit name="frame-rate" range="1-720" />
+      <Limit name="concurrent-instances" max="16" />
+      <Limit name="performance-point-7680x4320" value="24" />
+      <Limit name="performance-point-3840x2160" value="60" />
+      <Limit name="performance-point-1920x1080" value="240" />
+      <Feature name="bitrate-modes" value="VBR,CBR,CQ" />
+      <Feature name="qp-bounds" />
+  </MediaCodec>
+
+vendor vs odm media_codecs_c2.xml diff (only AV1 decoder perf points differ):
+  - performance-point-3840x2160: 120 (vendor) vs 60 (odm)
+  - performance-point-1920x1080: 240 (vendor) vs 120 (odm)
+
+OS4.0.5.0 SpatialDap Encoder Library SHA-256:
+  vendor.img:/lib64/libcodec2_x_venc.so             74a379c2755e9bcee3d93f8e4f14547b4795d31deb285ae6f19b91a210cd8f7f
+  odm.img:/lib64/libcodec2_vpp_dyn_hdr_enc_plugin.so   fe080a967ed470b06150274b4247f5876cd5938bb1d1c0156022943eeab99516
+  odm.img:/lib64/libspatial_dapencoderprocessor.so        d031036cd45e93876cd915a66b69e21d6bedc0fc4ca1c8a59d963f5e8ada87aa
+
+Closed-Source Inventory Camera SpatialDap Control SO:
+  vendor/lib64/libspatial_dapottcameracontrol.so (5,534,056 B)
+  sha256=2be85a00241afbfafcb14d01af142fac74f1a4f55f0859dfe610fa29038c8652
+  0x1ad73a: 00 00 00 01 7c 01 19 6d   (Annex-B 4B + HEVC NAL_UNSPEC62 + 0x19 RPU prefix)
+  0x1b7713: 00 00 00 01 7c 01 4e 34   (Annex-B 4B + HEVC NAL_UNSPEC62)
+  0x1791af: "RPU Initializing for Profile 8.4"
+  0x18304f: "Unknown RPU Profile: Defaulting to Profile 8.4"
+  0x174652: "output: YUV_2020_NARROW_HLG"
+  0x19313b: "SMPTE_ST2084"
+  0x1712d8: "BT2020"
+
+Key Symbols / Strings:
+  libcodec2_x_venc.so: CreateCodec2SpatialDapFactory, DestroyCodec2SpatialDapFactory,
+    libcodec2_vpp_dyn_hdr_enc_plugin.so, "VencSpatialDapSetter: me.spatial_dapOn %d",
+    "VencSpatialDapScenModeSetter value[%d]", "vpp spatial_dap finishwork copy meta to ves"
+  libcodec2_vpp_dyn_hdr_enc_plugin.so: openPlugin, initPlugin, applyVpp, deQueueMetaData
+  libspatial_dapencoderprocessor.so: IDVisEncoderFilter, dv-inp-profile,
+    RGB2YCC_REC2020, YCC2RGB_REC2020
+
+[2] Config SHA-256 & codec_caps.xml Diff
+--------------------------------------------------------------------------------
+88790734cc00d2a9ee94457f8d2d8baf7ad93e08c2ab5812c7c777506ed87312  bsp/vpu-bridge/configs/codec_caps.xml
+c7d0cf7ce5d2c17851eb29a676a6fada790fc1c48f1127cbcaccf8e131f216f9  bsp/vpu-bridge/configs/vpu_engine.conf
+27f8b0a162a9b1578e118f9e7bf673beaf5e1d156e250f1004ce36d9ee908200  bsp/vpu-bridge/configs/codec.para
+
+XML syntax check:
+  XML_OK root=Codecs encs=4 decs=14
+
+All 4 HW <VideoEncoder> blocks updated identically (OMX.{hisi,xring}.video.encoder.{avc,hevc}):
+  bitrate:           100000-120000000 -> 100000-240000000
+  frameRate:         1-120            -> 1-240
+  blockPerSecond:    1-8294400        -> 1-7864320
+  measuredFrameRate: 1920x1080@1-120,3840x2160@1-60,7680x4320@1-30
+                  -> 1280x720@1-240,1920x1080@1-240,3840x2160@1-120,7680x4320@1-30
+All audio and video decoder entries preserved untouched.
+vpu_engine.conf active defaults preserved: ENC=stock, DEC=stock, STILL=stock, FALLBACK_STOCK=1.
+
+[3] 3-Mode Host Test Results (Normal / ASan+UBSan+LSan / TSan)
+--------------------------------------------------------------------------------
+Wave C2 Suite (with real libxring_vpu_vcmd_{normal,asan_ubsan_lsan,tsan}.so):
+  [normal]          SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=186 fail=0 fd_delta=0
+  [asan_ubsan_lsan] SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=186 fail=0 fd_delta=0
+  [tsan]            SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=186 fail=0 fd_delta=0
+
+P1-12 Codec Caps Honesty Suite:
+  [normal]          SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [asan_ubsan_lsan] SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [tsan]            SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+
+P3-1B OSS Bridge Gate (build_and_verify_p3_1b.py):
+  [normal]          SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  [asan_ubsan_lsan] SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  [tsan]            SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  FINAL: ALL_P3_1B_VPU_BRIDGE_GATES_PASS
+
+W44 / PostW48 VC8000E / W49B HDR / MOD03 / T6 / Watchdog Gate (build_and_gate_w44_vpu_v2.py):
+  Normal, ASan+UBSan+LSan, TSan ALL PASS:
+    ALL_W44_VPU_V2_SUITE_TESTS_PASS (520f overlap: norm/asan=98.2%-99.4%, tsan=91.0%)
+    ALL_POSTW48_VC8000E_4SCENARIOS_PASS (venc_bugs=0, iova=0, fd_delta=0)
+    ALL_W49B_T2_VPU_HDR_SUITE_PASS (venc_bugs=0, iova=0, fd_delta=0)
+    ALL_MOD03_VPU_CONTRACT_TESTS_PASS (venc_bugs=0, iova=0, fd_delta=0)
+    ALL_B000041_T6_VPU_BILI_RESCHG_AND_AVC_TESTS_PASS
+    ALL_W48_P2_VPU_HEVC_BUILD_ELF_SCRIPT_AND_SANITIZER_GATES_PASS
+
+[4] Non-Wave-C2 Pre-Existing Findings Observed (NOT modified, out of scope)
+--------------------------------------------------------------------------------
+1. tests/test_w44_vpu_v2_suite.c r6_fbd EOS overwrite race (lines 4373/4378/4639):
+   Standalone 5-run check passed 4/5; 1/5 hit worker emitting trailing 0-byte EOS FBD
+   before main thread woke from frame FBD #1. Clean final full gate run passed 100%.
+2. tests/test_fix_camera_video_vpu_20261206.c line 379 (not in build_and_gate_w44_vpu_v2.py):
+   ci=0 (HEVC) fbd_flags[1]=0x80 (CODECCONFIG only, missing SYNCFRAME), len=24B
+   (standalone VPS+SPS+PPS header split at libomx_core_vpu.c:2874, last touched in
+   pre-existing commit b4d63127). Untouched by Wave C2.
+
+[5] OHOS ARM64 & Bionic ARM64 Deterministic R1==R2 Build & ELF Security Audit
+--------------------------------------------------------------------------------
+R1_EQ_R2_PASS dijun_sidecar_init         size=1093656 sha256=8c905384f187a2256754c42b1c66786835967f7dce9f80a86d96b8bde1f5d3b2
+R1_EQ_R2_PASS dijun_vpu_bridge           size=392600  sha256=08efee822ab91fa60f62384ab038ac8216b3f527e3d2224b4c95fc66540f43fb
+R1_EQ_R2_PASS libOMX_Core.z.so           size=203544  sha256=0252e9ce746f0a4ce7e9cb6ea986aa0b82ebba681095268113c9a291f8747f8b
+R1_EQ_R2_PASS libdijun_vpu_codec_vdi.z.so size=231768 sha256=3339633ad03fca6949d7368c49be4b8f02d8bb542fd2d8049522bf676656a91a
+R1_EQ_R2_PASS libdijun_vpu_hw_core.a     size=475214  sha256=86b93aa69f153d3f4107aa53f8c6ef6df51ab628a6420273619a9c0214f6e440
+R1_EQ_R2_PASS vpu_codec_probe            size=70152   sha256=347fb37ec3fda672ea12e02be95e7e296b37b42f999c8d845018eb803d573dea
+
+ELF Security Invariants (verified by build_and_gate_w44_vpu_v2.py & build_and_verify_p3_1b.py):
+  libOMX_Core.z.so:            DT_NEEDED=[libc.so], bti=139, pac=86,  pac_plt=0, autia1716=0, tprel=0, tlsdesc=0, abort=0, fchmod=0, emutls=0, dri=0, cfi=0x8000, home_hits=0
+  libdijun_vpu_codec_vdi.z.so: DT_NEEDED=[libc.so], bti=168, pac=113, pac_plt=0, autia1716=0, tprel=0, tlsdesc=0, abort=0, fchmod=0, emutls=0, dri=0, cfi=0xa000, home_hits=0
+  vpu_codec_probe:             DT_NEEDED=[libc.so], bti=16,  pac=20,  pac_plt=0, autia1716=0, tprel=0, tlsdesc=0, abort=0, fchmod=0, emutls=0, dri=0, home_hits=0
+  dijun_vpu_bridge:            DT_NEEDED=[libc.so,libdl.so], api=35, bti=74, pac=200, pac_plt=0, autia1716=0, tprel=0, tlsdesc=0, abort=0, fchmod=0, emutls=0, dri=0, home_hits=0
+  libdijun_vpu_hw_core.a:      bti=80, pac=184, socket_ipc_symbols=0, abort_assert_exit=0, fchmod_chmod=0, emutls=0, dri_refs=0, tprel=0, tlsdesc=0, home_hits=0
+
+Hygiene Gate:
+  pyc=0, middot=0, pii=0, keys=0, rm_rf=0
+
+Script Gates:
+  SCRIPT_GATE_PASS tools/hotbind_verify_w44_vpu_v2.sh sha256=07e3432a85d3c5f07d9c52332bc493f05eb016c1411cd819dd5a6d03fd1d8c53
+  SCRIPT_GATE_PASS tools/dijun_vpu_watchdog.sh        sha256=199da64ffc4d25d429ba11a1996555033df2982eb326663e5436782db02c2f83
+  HCB_PATCHER_SYNTHETIC_SELF_TEST=PASS
+
+[6] Git Diff Stat (modified tracked files, prior to adding test + docs)
+--------------------------------------------------------------------------------
+ bsp/vpu-bridge/configs/codec_caps.xml              |  38 +-
+ bsp/vpu-bridge/configs/vpu_engine.conf             |  11 +
+ bsp/vpu-bridge/src/codec_vdi/dijun_vpu_codec_vdi.h |   3 +
+ bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_core.h |  95 ++++
+ bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_enc.c  | 510 ++++++++++++++++++++-
+ bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_probe.c|  31 ++
+ bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_rpu.c  | 408 +++++++++++++++++
+ bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_proto_v2.h|  60 ++-
+ bsp/vpu-bridge/src/vpu_oss_bridge/dijun_vpu_oss_bridge.c | 92 ++++
+ bsp/vpu-bridge/src/vpu_oss_bridge/dijun_vpu_oss_bridge.h | 15 +
+ 10 files changed, 1235 insertions(+), 28 deletions(-)
+
+New files added:
+  bsp/vpu-bridge/tests/test_cam_wave_c2_vpu_enc_spatial_dap.c
+  bsp/vpu-bridge/docs/WAVE_C2_REPORT.md
+  bsp/vpu-bridge/docs/wave_c2_evidence.txt
+
+================================================================================
+[7] R1 Red-Team Audit Remediation (4 P0 + 3 P1) Verification Evidence
+Parent commit (R1): a7407026459e12eed556acc2402e16a65a79ad4 (preserved, no amend)
+Scope: bsp/vpu-bridge/ only (dijun_vpu_hw_dec.c untouched)
+================================================================================
+
+New VDI Exports (libdijun_vpu_codec_vdi.z.so, llvm-nm -D --defined-only):
+  00000000000092b0 T dijun_vpu_client_query_thermal
+  00000000000091c4 T dijun_vpu_client_set_dyn_hdr_rpu
+
+Additional Bug Caught by New E2E Test & Fixed Before Delivery:
+  src/vpu_ipc/dijun_vpu_ipc_server.c submit_job_timed():
+  Missing copy-back `job_in->thermal_resp = job->thermal_resp;` caused sid!=0
+  OP_QUERY_THERMAL responses to return zeroed structs (sid==0 worked).
+  Fixed and re-verified across 3-mode E2E + full W44/MOD03/T6/R1==R2 gate.
+
+Updated 3-Mode Host Test Results:
+  XML check: XML_OK encs=4 decs=14
+  [normal]          SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=232 fail=0 fd_delta=0
+  [asan_ubsan_lsan] SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=232 fail=0 fd_delta=0
+  [tsan]            SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=232 fail=0 fd_delta=0
+  [normal]          SUMMARY_WAVE_C2_OMX_IPC_E2E pass=39 fail=0
+  [asan_ubsan_lsan] SUMMARY_WAVE_C2_OMX_IPC_E2E pass=39 fail=0
+  [tsan]            SUMMARY_WAVE_C2_OMX_IPC_E2E pass=39 fail=0
+  [normal]          SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [asan_ubsan_lsan] SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [tsan]            SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [normal]          SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  [asan_ubsan_lsan] SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  [tsan]            SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+
+Full W44 / PostW48 / W49B / MOD03 / T6 / Watchdog + R1==R2 Gate (w44_r2c.log):
+  W44_GATE_RC=0
+  ALL_W48_P2_VPU_HEVC_BUILD_ELF_SCRIPT_AND_SANITIZER_GATES_PASS
+
+Pre-Existing test_fix_camera_video_vpu_20261206 Check (unmodified):
+  test_fix_camera_video_vpu_20261206.c:379 Assertion
+  `sim_ohos_mpeg4_muxer_accept_frame0(w.fbd_flags[1], w.fbd_head[1], w.fbd_lens[1], k_cases[ci].is_hevc) == 0`
+  failed (FIX_CAM_RC=134), matching pre-existing commit b4d63127 CSD split.
+
+Updated OHOS ARM64 & Bionic ARM64 R1==R2 Build Hashes & ELF Metrics:
+  dijun_sidecar_init          1093656 B sha256=8c905384f187a2256754c42b1c66786835967f7dce9f80a86d96b8bde1f5d3b2 bti=1694 pac=1922 pac_plt=0 autia=0_in_user_TUs emutls=0 abort=0 dt=[]
+  dijun_vpu_bridge            403344  B sha256=5a5ae0e9d4794964b0a543e8316c3ef8baa78939773e30c286e0df04358ce98a bti=90   pac=207  pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so,libdl.so]
+  libOMX_Core.z.so            205352  B sha256=c1f90548d5147e31bcff8045bd73a2165cb61f6e9cec705ad48ebc7a9ba2bc0c bti=146  pac=88   pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so] cfi=0x8000
+  libdijun_vpu_codec_vdi.z.so 233864  B sha256=1885d3b14bf26757a81bd6ab4850360a2470d6d5bdcbabb7aa108582a7cb35d1 bti=175  pac=115  pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so] cfi=0xa000
+  libdijun_vpu_hw_core.a      483348  B sha256=484cff7724b5cbb8846263f5e6bc0884e6d7e59cc5c940117859bdd176cb5415 bti=79   pac=187  emutls=0 abort=0 fchmod=0 dri=0 socket_ipc_symbols=0
+  vpu_codec_probe             70264   B sha256=5eee4f3faea2009ff762f14df03b1152ba35803398e9411ad05a15924a92d66f bti=16   pac=20   pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so]
+  codec.para                            sha256=27f8b0a162a9b1578e118f9e7bf673beaf5e1d156e250f1004ce36d9ee908200
+  hygiene={pyc:0, middot:0, pii:0, keys:0, rm_rf:0}
+  HYGIENE_SCAN bad_middot=0 bad_home=0
+
+Git Diff Stat vs a7407026459e (code + tests):
+  bsp/vpu-bridge/src/codec_vdi/dijun_vpu_codec_vdi.c       |  57 ++++-
+  bsp/vpu-bridge/src/codec_vdi/dijun_vpu_codec_vdi.h       |  28 +++
+  bsp/vpu-bridge/src/codec_vdi/libomx_core_vpu.c           | 197 ++++++++++++++-
+  bsp/vpu-bridge/src/codec_vdi/vpu_codec_vdi.map           |   2 +
+  bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_core.h       |   9 +
+  bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_enc.c        | 199 ++++++++++++---
+  bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_probe.c      |  32 ++-
+  bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_rpu.c        |  77 +++++-
+  bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_proto_v2.h      |  32 +++
+  bsp/vpu-bridge/src/vpu_ipc/dijun_vpu_ipc_server.c        | 126 ++++++++++
+  bsp/vpu-bridge/src/vpu_oss_bridge/dijun_vpu_oss_bridge.c |  23 ++
+  bsp/vpu-bridge/tests/test_cam_wave_c2_vpu_enc_spatial_dap.c    | 280 +++++++++++++++++++--
+  bsp/vpu-bridge/tests/test_w44_vpu_v2_suite.c             |   4 +-
+  New test: bsp/vpu-bridge/tests/test_cam_wave_c2_omx_ipc_e2e.c
+
+================================================================================
+[8] R2 Red-Team Audit Remediation (1 P0 + 2 P1) Verification Evidence
+Parent commit (R2): a0f60485d9d066b8dabbd9f96884f5294cf9e328 (preserved, no amend)
+Scope: bsp/vpu-bridge/ only (dijun_vpu_hw_dec.c untouched)
+================================================================================
+
+ETSI GS CCM 001 rpu_data_mapping() Bidirectional Cross-Verification (dyn_hdr_tool 2.3.4):
+  Outbound: cross_id.bin parsed via `dyn_hdr_tool info -f 0` -> RC=0 (dyn_hdr_profile=8, vdr_rpu_profile=1, el_bit_depth_minus8=2, disable_residual_flag=true, rpu_data_mapping present)
+  Inbound vectors in tests/test_cam_wave_c2_vpu_enc_spatial_dap.c:
+    k_dyn_hdr_tool_ref_p84_nal62[378]        (P8.4 HLG, poly order2 + 2x MMR order3, CRC32=0x425f2689) -> 0
+    k_dyn_hdr_tool_ref_p81_nal62[143]        (P8.1 PQ, identity linear mapping, CRC32=0xa3c503f3) -> 0
+    k_dyn_12b_denom16_poly2_mmr_nal62[73] (dynamic 12-bit, denom=16, poly order2 + MMR) -> 0
+    k_dyn_float_rpu_nal62[56]             (coefficient_data_type=1 float) -> 0
+    k_bad_interleaved_rpu_nal62[51]       (valid CRC, interleaved layout) -> -EPROTO
+    k_bad_lin_interp_nal62[51]            (valid CRC, linear_interp_flag!=0) -> -EPROTO
+    k_bad_multipart_nal62[54]             (valid CRC, multi-partition) -> -ENOTSUP
+
+Updated 3-Mode Host Test Results (r3_tests.log, R3_TESTS_FAIL=0):
+  [normal]          SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=243 fail=0 fd_delta=0
+  [asan_ubsan_lsan] SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=243 fail=0 fd_delta=0
+  [tsan]            SUMMARY_WAVE_C2_VPU_ENC_SPATIAL_DAP pass=243 fail=0 fd_delta=0
+  [normal]          SUMMARY_WAVE_C2_OMX_IPC_E2E pass=42 fail=0
+  [asan_ubsan_lsan] SUMMARY_WAVE_C2_OMX_IPC_E2E pass=42 fail=0
+  [tsan]            SUMMARY_WAVE_C2_OMX_IPC_E2E pass=42 fail=0
+  [normal]          SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [asan_ubsan_lsan] SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+  [tsan]            SUMMARY_P1_12_CODEC_CAPS_HONESTY pass=26 fail=0 fd_delta=0
+
+Full P3-1B + W44 / PostW48 / W49B / MOD03 / T6 / Watchdog + R1==R2 Gate (p3_1b_r3.log):
+  [normal]          SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  [asan_ubsan_lsan] SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  [tsan]            SUMMARY_P3_1B_VPU_OSS_BRIDGE pass=438 fail=0
+  ALL_W48_P2_VPU_HEVC_BUILD_ELF_SCRIPT_AND_SANITIZER_GATES_PASS
+  ALL_P3_1B_VPU_BRIDGE_GATES_PASS
+
+Updated OHOS ARM64 & Bionic ARM64 R1==R2 Build Hashes & ELF Metrics (elf_gate_summary.json):
+  dijun_sidecar_init          1093656 B sha256=8c905384f187a2256754c42b1c66786835967f7dce9f80a86d96b8bde1f5d3b2 bti=1694 pac=1922 pac_plt=0 autia=0_in_user_TUs emutls=0 abort=0 dt=[]
+  dijun_vpu_bridge            404112  B sha256=b0ef814e68d58c48676cd4edb3ed2d0e9b9cbb07e189581744334818cfdbe778 bti=91   pac=207  pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so,libdl.so]
+  libOMX_Core.z.so            205352  B sha256=c1f90548d5147e31bcff8045bd73a2165cb61f6e9cec705ad48ebc7a9ba2bc0c bti=146  pac=88   pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so] cfi=0x8000
+  libdijun_vpu_codec_vdi.z.so 233864  B sha256=1885d3b14bf26757a81bd6ab4850360a2470d6d5bdcbabb7aa108582a7cb35d1 bti=175  pac=115  pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so] cfi=0xa000
+  libdijun_vpu_hw_core.a      484604  B sha256=f601fcdb205ef326b3392fe7239e48d2bf6d02b3205128784cf768f7696e39ba bti=80   pac=187  emutls=0 abort=0 fchmod=0 dri=0 socket_ipc_symbols=0
+  vpu_codec_probe             70264   B sha256=5eee4f3faea2009ff762f14df03b1152ba35803398e9411ad05a15924a92d66f bti=16   pac=20   pac_plt=0 autia=0 emutls=0 abort=0 fchmod=0 dri=0 dt=[libc.so]
+  codec.para                            sha256=27f8b0a162a9b1578e118f9e7bf673beaf5e1d156e250f1004ce36d9ee908200
+  hygiene={pyc:0, middot:0, pii:0, keys:0, rm_rf:0}
+
+Git Diff Stat vs a0f60485d9d0 (code + tests):
+  bsp/vpu-bridge/src/vpu_hw_core/dijun_vpu_hw_rpu.c        | 128 ++++++++++++++++----
+  bsp/vpu-bridge/src/vpu_ipc/dijun_vpu_ipc_server.c        |  15 ++-
+  bsp/vpu-bridge/src/vpu_oss_bridge/dijun_vpu_oss_bridge.c |  10 +-
+  bsp/vpu-bridge/tests/test_cam_wave_c2_omx_ipc_e2e.c      |  24 ++++
+  bsp/vpu-bridge/tests/test_cam_wave_c2_vpu_enc_spatial_dap.c    | 130 +++++++++++++++++++++

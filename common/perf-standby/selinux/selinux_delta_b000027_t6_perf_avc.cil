@@ -1,0 +1,34 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000027 Track-6 (P1-12 / P0-3): Minimal Enforcing=1 SELinux delta for
+;; dijun_xring_perf_daemon /proc/<pid> scheduling visibility and noise reduction.
+;;
+;; Strictly adheres to NEW-C 7-neverallow hard boundary:
+;;   - Zero vendor_etc_file_40:dir search / vendor_etc_file_violator_dir_search
+;;   - Zero capability / dac_read_search / dac_override grants
+;;   - Zero composer_host / dijun_oled_guard / data_file / setattr / hap_data_file grants
+;;   - Zero omnisu_root reference (kept isolated and never readable by perf daemon)
+;;
+;; Scope (7 minimal read-only allow pairs + 2 zero-privilege dontaudit rules):
+;;   1. Core scheduling / input / memory / audio / sensor system services:
+;;      minimal dir {getattr search} (stat /proc/<pid> UID check) and
+;;      file {open read} for /proc/<pid>/comm discovery.
+;;   2. Unrelated bare system_common domains (no _40 compat attribute):
+;;      dontaudit dir {getattr search} only (zero privilege grant).
+
+(allow dijun_xring_perf_daemon audio_server_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon audio_server_40 (file (open read)))
+(allow dijun_xring_perf_daemon concurrent_task_service_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon concurrent_task_service_40 (file (open read)))
+(allow dijun_xring_perf_daemon memmgrservice_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon memmgrservice_40 (file (open read)))
+(allow dijun_xring_perf_daemon multimodalinput_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon multimodalinput_40 (file (open read)))
+(allow dijun_xring_perf_daemon resource_schedule_service_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon resource_schedule_service_40 (file (open read)))
+(allow dijun_xring_perf_daemon resource_schedule_executor_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon resource_schedule_executor_40 (file (open read)))
+(allow dijun_xring_perf_daemon sensor_host_40 (dir (getattr search)))
+(allow dijun_xring_perf_daemon sensor_host_40 (file (open read)))
+
+(dontaudit dijun_xring_perf_daemon healthsport (dir (getattr search)))
+(dontaudit dijun_xring_perf_daemon wireless_hid_accessory_manager_ability (dir (getattr search)))

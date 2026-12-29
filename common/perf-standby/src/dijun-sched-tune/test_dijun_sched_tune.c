@@ -173,6 +173,41 @@ int main(int argc, char **argv)
     /* 4. --status succeeds */
     assert(run_exe(bin, "--sysroot", tdir, "--status", NULL, NULL) == 0);
 
+    /* 5. P0-C DAC ownership regression: default --apply MUST use uid=1096 (ressched) gid=1000 (system)
+     * so dijun_xring_thermd (uid=1000 gid=1000) keeps group-write on policy{0,2,4,8}! */
+    {
+        int pfd[2];
+        assert(pipe(pfd) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(pfd[0]);
+            (void)dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+            const char *av[6] = { bin, "--sysroot", tdir, "--dry-run", "--apply", NULL };
+            execv(bin, (char *const *)av);
+            _exit(127);
+        }
+        close(pfd[1]);
+        char outbuf[32768];
+        size_t total = 0;
+        char sink[1024];
+        ssize_t r;
+        while ((r = read(pfd[0], sink, sizeof(sink))) > 0) {
+            size_t avail = sizeof(outbuf) - 1 - total;
+            if (avail > 0) {
+                size_t copy_n = ((size_t)r < avail) ? (size_t)r : avail;
+                memcpy(outbuf + total, sink, copy_n);
+                total += copy_n;
+            }
+        }
+        outbuf[total] = '\0';
+        close(pfd[0]);
+        int st_out = 0;
+        assert(waitpid(pid, &st_out, 0) == pid && WIFEXITED(st_out) && WEXITSTATUS(st_out) == 0);
+        assert(strstr(outbuf, "uid=1096 gid=1000") != NULL);
+    }
+
     rm_tree(tdir);
     printf("M4_P0_4_SCHED_TUNE_HOST_TEST=PASS\n");
     return 0;

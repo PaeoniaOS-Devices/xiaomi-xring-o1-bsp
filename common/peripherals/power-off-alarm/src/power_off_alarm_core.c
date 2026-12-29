@@ -157,7 +157,8 @@ static int poa_rtc_tm_to_epoch(const struct rtc_time *rtm, int64_t *out_sec)
     }
     struct tm t;
     memset(&t, 0, sizeof(t));
-    t.tm_sec = rtm->tm_sec;
+    int chk_sec = (rtm->tm_sec == 60) ? 59 : rtm->tm_sec;
+    t.tm_sec = chk_sec;
     t.tm_min = rtm->tm_min;
     t.tm_hour = rtm->tm_hour;
     t.tm_mday = rtm->tm_mday;
@@ -167,7 +168,20 @@ static int poa_rtc_tm_to_epoch(const struct rtc_time *rtm, int64_t *out_sec)
     if (ep < 0) {
         return DIJUN_POA_ERR_RANGE;
     }
-    *out_sec = (int64_t)ep;
+    /* Reject impossible calendar dates (e.g. 2026-02-30 or 2026-02-30 00:00:60)
+     * silently normalized by timegm(); validate leap seconds (tm_sec == 60) via tm_sec = 59. */
+    struct tm chk;
+    memset(&chk, 0, sizeof(chk));
+    if (gmtime_r(&ep, &chk) == NULL ||
+        chk.tm_year != rtm->tm_year ||
+        chk.tm_mon != rtm->tm_mon ||
+        chk.tm_mday != rtm->tm_mday ||
+        chk.tm_hour != rtm->tm_hour ||
+        chk.tm_min != rtm->tm_min ||
+        chk.tm_sec != chk_sec) {
+        return DIJUN_POA_ERR_RANGE;
+    }
+    *out_sec = (int64_t)ep + ((rtm->tm_sec == 60) ? 1LL : 0LL);
     return DIJUN_POA_OK;
 }
 
@@ -777,17 +791,27 @@ int dijun_poa_clear(const dijun_poa_config_t *cfg)
     if (cfg->use_timerfd12 && cfg->ops.timerfd12_arm != NULL) {
         (void)poa_hw_timerfd12_arm(cfg, 0);
     }
+    if (rc1 != DIJUN_POA_OK || rc2 != DIJUN_POA_OK) {
+        poa_txn_end(&txn);
+        /* Keep armed=1 persisted until hardware disable succeeds so sync_shutdown retries. */
+        return (rc1 != DIJUN_POA_OK) ? rc1 : rc2;
+    }
+    dijun_poa_hw_alarm_t rd;
+    memset(&rd, 0, sizeof(rd));
+    int rc_rd = poa_txn_read_wkalrm(&txn, &rd);
     poa_txn_end(&txn);
+    if (rc_rd != DIJUN_POA_OK) {
+        return rc_rd;
+    }
+    if (rd.enabled) {
+        return DIJUN_POA_ERR_VERIFY;
+    }
 
     dijun_poa_state_t st;
     memset(&st, 0, sizeof(st));
     st.armed = false;
     st.updated_rtc_sec = rtc_now;
-    int rc3 = dijun_poa_save_state(cfg, &st);
-
-    if (rc1 != DIJUN_POA_OK) return rc1;
-    if (rc2 != DIJUN_POA_OK) return rc2;
-    return rc3;
+    return dijun_poa_save_state(cfg, &st);
 }
 
 int dijun_poa_get_status(const dijun_poa_config_t *cfg, dijun_poa_status_t *out_status)

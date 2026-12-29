@@ -264,7 +264,7 @@ int main()
 		      g_mock.last_dsi_commit.plane_src_h[0] == 1076u,
 		      "T1: explicitColorMeta=1 still applies DMTA key=7 crop (h<=1080, 1076 after 5-tap inset)");
 		check(g_mock.last_dsi_commit.plane_tm_en[0] == 0u && g_mock.tm_blob_created_seen == 0 &&
-		      g_mock.last_y2r_blob_data.matrix[2] == 1836,
+		      g_mock.last_y2r_blob_data.matrix[2] == 7364,
 		      "T1: explicitColorMeta=1 preserves BT.709 SDR and blocks DMTA key 5/6 overwrite");
 		check(DestroyLayer(0u, lid) == 0, "T1: DestroyLayer explicitColorMeta=1");
 
@@ -277,7 +277,7 @@ int main()
 		g_mock.tm_blob_created_seen = 0;
 		check(PrepareAndCommitSingleLayer(0u), "T1-ctrl: Commit explicitColorMeta=0 layer");
 		check(g_mock.last_dsi_commit.plane_tm_en[0] == 1u && g_mock.tm_blob_created_seen == 1 &&
-		      g_mock.last_y2r_blob_data.matrix[2] == 1718,
+		      g_mock.last_y2r_blob_data.matrix[2] == 6896,
 		      "T1-ctrl: explicitColorMeta=0 still backfills DynHdr RPU BT.2020 PQ + PrePQ TM");
 		check(g_mock.last_dsi_commit.plane_src_h[0] == 1076u,
 		      "T1-ctrl: explicitColorMeta=0 also applies DMTA key=7 crop");

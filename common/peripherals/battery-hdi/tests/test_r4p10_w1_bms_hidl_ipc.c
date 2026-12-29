@@ -211,6 +211,8 @@ int main(int argc, char **argv)
     BCHECK(set_fn("soc_control", "1 75 80 1") == 1, "no-sock soc_control Fail-Closed");
     BCHECK(set_fn("vterm_dec", "50") == 1, "no-sock vterm_dec Fail-Closed");
     BCHECK(set_fn("vterm_dec", "lvc 30") == 1, "no-sock vterm_dec mode Fail-Closed");
+    BCHECK(set_fn("dc_vterm_dec", "35") == 1, "no-sock dc_vterm_dec Fail-Closed");
+    BCHECK(set_fn("dc_vterm_dec", "4sc 45") == 1, "no-sock dc_vterm_dec mode Fail-Closed");
     BCHECK(set_fn("nondc_vterm_dec", "sc 20") == 1, "no-sock nondc_vterm_dec Fail-Closed");
     BCHECK(set_fn("cccv_ichg_ratio", "0@100,1@100") == 1, "no-sock cccv_ichg_ratio Fail-Closed");
     BCHECK(set_fn("chrg_enable", "0") == 1, "no-sock chrg_enable Fail-Closed");
@@ -528,6 +530,19 @@ int main(int argc, char **argv)
     (void)unlink(p_soh);
     (void)w39_write_rel_fmt(sr, "/sys/class/xm_power/fg_master/ui_soh", "95 252\n");
     BCHECK(get_fn("batt_info", out) == 0 && strcmp(out, "95") == 0, "missing raw_soh keeps ui_soh=95");
+    /* P1-2 Xiaomi BMS fg_master/cycle_count fallback when battery/bms cycle_count absent */
+    {
+        char p_bcyc[W39_PATH_MAX], p_fcyc[W39_PATH_MAX];
+        snprintf(p_bcyc, sizeof(p_bcyc), "%s/sys/class/power_supply/battery/cycle_count", sr);
+        snprintf(p_fcyc, sizeof(p_fcyc), "%s/sys/class/xm_power/fg_master/cycle_count", sr);
+        (void)unlink(p_bcyc);
+        (void)w39_write_rel_fmt(sr, "/sys/class/xm_power/fg_master/cycle_count", "137\n");
+        BCHECK(get_fn("batt_cycle", out) == 0 && strcmp(out, "137") == 0, "fg_master cycle_count fallback == 137");
+        BCHECK(get_fn("batt_info cycle", out) == 0 && strcmp(out, "137") == 0, "batt_info cycle fg_master == 137");
+        BCHECK(bi_fn(3, out, 256) == 0 && strcmp(out, "137") == 0, "GetBatteryInfo(3) fg_master == 137");
+        (void)unlink(p_fcyc);
+        (void)w39_write_rel_fmt(sr, "/sys/class/power_supply/battery/cycle_count", "42\n");
+    }
     (void)unlink(p_ui);
     (void)unlink(p_soh_new);
     (void)w39_write_rel_fmt(sr, "/sys/class/power_supply/battery/charge_full", "5978000\n");
@@ -600,6 +615,37 @@ int main(int argc, char **argv)
     BCHECK(set_fn("vterm_dec", "99999999999999999999999") == 1, "vterm_dec bare overflow rejected");
     BCHECK(set_fn("vterm_dec", "4sc 99999999999999999999999") == 1, "vterm_dec mode overflow rejected");
     BCHECK(set_fn("vterm_dec", "1234567890123456a 15") == 1, "vterm_dec 17-char mode rejected");
+
+    /* Atom-7 P1-2: ndc_vstep/basp_ndc_vstep (1 mV smart_fv granularity) & 3-way vterm_dec isolation */
+    BCHECK(get_fn("ndc_vstep", out) == 0 && strcmp(out, "1") == 0,
+           "ndc_vstep returns exact 1 mV smart_fv step");
+    BCHECK(get_fn("basp_ndc_vstep", out) == 0 && strcmp(out, "1") == 0,
+           "basp_ndc_vstep returns exact 1 mV smart_fv step");
+    BCHECK(set_fn("dc_vterm_dec", "35") == 0 && get_fn("dc_vterm_dec", out) == 0 &&
+           strcmp(out, "35") == 0 && get_fn("vterm_dec", out) == 0 && strcmp(out, "35") == 0,
+           "dc_vterm_dec GET/SET roundtrip -> 35");
+    BCHECK(set_fn("dc_vterm_dec", "201") == 1, "dc_vterm_dec >200 rejected");
+    BCHECK(set_fn("dc_vterm_dec", "4sc 45") == 0 && get_fn("dc_vterm_dec", out) == 0 &&
+           strcmp(out, "45") == 0, "dc_vterm_dec mode '4sc 45' accepted");
+    /* Alternating clear isolation across dc_vterm_dec ('d:'), nondc_vterm_dec ('n:'), vterm_dec ('') */
+    BCHECK(set_fn("vterm_dec", "60") == 0 && set_fn("dc_vterm_dec", "0") == 0 &&
+           get_fn("smart_fv", out) == 0 && strcmp(out, "60") == 0,
+           "clearing dc_vterm_dec bare preserves vterm_dec bare 60");
+    BCHECK(set_fn("dc_vterm_dec", "4sc 0") == 0 &&
+           get_fn("smart_fv", out) == 0 && strcmp(out, "60") == 0,
+           "clearing dc_vterm_dec 4sc preserves vterm_dec bare 60");
+    BCHECK(set_fn("dc_vterm_dec", "4sc 50") == 0 && set_fn("vterm_dec", "4sc 80") == 0 &&
+           set_fn("nondc_vterm_dec", "4sc 70") == 0 &&
+           set_fn("dc_vterm_dec", "4sc 0") == 0 && get_fn("smart_fv", out) == 0 &&
+           strcmp(out, "80") == 0,
+           "clearing dc_vterm_dec 4sc preserves vterm_dec/nondc_vterm_dec 4sc");
+    BCHECK(set_fn("vterm_dec", "4sc 0") == 0 && get_fn("smart_fv", out) == 0 &&
+           strcmp(out, "70") == 0,
+           "clearing vterm_dec 4sc preserves nondc_vterm_dec 4sc 70");
+    BCHECK(set_fn("nondc_vterm_dec", "4sc 0") == 0 && set_fn("vterm_dec", "0") == 0 &&
+           get_fn("dc_vterm_dec", out) == 0 && strcmp(out, "0") == 0,
+           "all 3 namespaces cleared independently -> 0");
+    BCHECK(set_fn("dc_vterm_dec", "4sc 999") == 1, "dc_vterm_dec mode >200 rejected");
 
     /* GetSingleBatteryCurrCC: cc_since_boot stays honest Fail-Closed (no fabricated coulomb count) */
     BCHECK(get_fn("psy battery_gauge cc_since_boot", out) == 1 && strcmp(out, "fail;") == 0,

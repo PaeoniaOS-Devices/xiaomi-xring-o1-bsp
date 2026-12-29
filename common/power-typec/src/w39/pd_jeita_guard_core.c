@@ -1541,6 +1541,45 @@ const char *w39_typec_safety_reason_name(bool lpd_active, bool antiburn_active)
     return "none";
 }
 
+const char *w39_typec_safety_alert_token(bool lpd_active, bool antiburn_active)
+{
+    if (lpd_active && antiburn_active) {
+        return "LPD_ANTIBURN";
+    }
+    if (lpd_active) {
+        return "LPD";
+    }
+    if (antiburn_active) {
+        return "ANTIBURN";
+    }
+    return "CLEAR";
+}
+
+const char *w39_typec_safety_action_name(bool lpd_active, bool antiburn_active)
+{
+    if (lpd_active && antiburn_active) {
+        return "unplug_dry_and_cool";
+    }
+    if (lpd_active) {
+        return "unplug_and_dry";
+    }
+    if (antiburn_active) {
+        return "unplug_and_cool";
+    }
+    return "none";
+}
+
+const char *w39_wls_tx_status_name(int status)
+{
+    switch (status) {
+    case W39_WLS_TX_STATUS_STANDBY:        return "standby";
+    case W39_WLS_TX_STATUS_TRANSFERRING:   return "transferring";
+    case W39_WLS_TX_STATUS_TIMEOUT_CLOSED: return "timeout_closed";
+    case W39_WLS_TX_STATUS_OFF:
+    default:                               return "off";
+    }
+}
+
 bool w39_guard_ingest_uevent(w39_guard_ctx_t *ctx, const char *buf, size_t len,
                              uint64_t now_mono_ms)
 {
@@ -1797,12 +1836,26 @@ static void publish_typec_safety_alert_locked(w39_guard_ctx_t *ctx, uint64_t eff
     w39_guard_snapshot_t *s = &ctx->snap;
     bool alert_active = (s->typec_lpd_active || s->typec_antiburn_active);
     int reason_code = (s->typec_lpd_active ? 1 : 0) | (s->typec_antiburn_active ? 2 : 0);
+    bool cutoff_confirmed = (ctx->chg_en_written_once && ctx->last_chg_en == 0 &&
+                             ctx->inp_susp_written_once && ctx->last_inp_susp == 1);
+    /* R1 P0-2: Gate alert_active publication and alert_seq bump behind confirmed charging cutoff
+     * (charge_enable=0 AND input_suspend=1 both written OK). Keep fault latch & retry_pending
+     * active so the alert publishes immediately once cutoff writes succeed. */
+    if (alert_active && !cutoff_confirmed) {
+        ctx->typec_alert_retry_pending = true;
+        s->typec_alert_seq = ctx->typec_alert_seq;
+        return;
+    }
+    bool revchg_blocked = (s->eff_revchg_mode == 0);
     bool transition = (!ctx->typec_alert_written_once && alert_active) ||
                       (ctx->typec_alert_written_once &&
                        (alert_active != ctx->last_typec_alert_active ||
                         reason_code != ctx->last_typec_alert_reason_code));
+    bool cutoff_changed = (ctx->typec_alert_written_once && alert_active &&
+                           cutoff_confirmed != ctx->last_typec_alert_cutoff_confirmed);
     if (ctx->typec_alert_written_once &&
         !ctx->typec_alert_retry_pending &&
+        !cutoff_changed &&
         alert_active == ctx->last_typec_alert_active &&
         reason_code == ctx->last_typec_alert_reason_code) {
         s->typec_alert_seq = ctx->typec_alert_seq;
@@ -1811,21 +1864,29 @@ static void publish_typec_safety_alert_locked(w39_guard_ctx_t *ctx, uint64_t eff
 
     uint64_t target_seq = transition ? (ctx->typec_alert_seq + 1ULL) : ctx->typec_alert_seq;
     const char *reason = w39_typec_safety_reason_name(s->typec_lpd_active, s->typec_antiburn_active);
+    const char *token = w39_typec_safety_alert_token(s->typec_lpd_active, s->typec_antiburn_active);
+    const char *action = w39_typec_safety_action_name(s->typec_lpd_active, s->typec_antiburn_active);
     const char *sev = alert_active ? "critical" : "none";
+    bool dismiss = (ctx->typec_alert_written_once && !alert_active);
 
     bool state_ok = false;
     bool json_ok = false;
     char spath[W39_PATH_MAX];
     if (w39_join_root(spath, sizeof(spath), ctx->cfg.sysroot,
                       "/data/vendor/dijun/typec_safety_alert.state") == W39_OK) {
-        char sbuf[512];
+        char sbuf[768];
         int sn = snprintf(sbuf, sizeof(sbuf),
                           "alert_active=%d\nseverity=%s\nreason=%s\n"
+                          "alert_token=%s\npopup_event=TYPEC_SAFETY_ALERT=%s$sendcommonevent\n"
+                          "action=%s\ndismiss=%d\ncutoff_confirmed=%d\nrevchg_blocked=%d\n"
                           "lpd_active=%d\nlpd_status=%d\nantiburn_active=%d\n"
                           "ntc_alarm=%d\nreset_vsafe0v=%d\nconn_temp_dc=%d\n"
                           "sbu1=%d\nsbu2=%d\ncc1=%d\ncc2=%d\n"
                           "alert_seq=%llu\nts_ms=%llu\n",
                           alert_active ? 1 : 0, sev, reason,
+                          token, token, action, dismiss ? 1 : 0,
+                          (alert_active && cutoff_confirmed) ? 1 : 0,
+                          revchg_blocked ? 1 : 0,
                           s->typec_lpd_active ? 1 : 0, s->typec_lpd_status,
                           s->typec_antiburn_active ? 1 : 0,
                           s->typec_ntc_alarm, s->typec_reset_vsafe0v, s->conn_temp_dc,
@@ -1842,14 +1903,19 @@ static void publish_typec_safety_alert_locked(w39_guard_ctx_t *ctx, uint64_t eff
     char jpath[W39_PATH_MAX];
     if (w39_join_root(jpath, sizeof(jpath), ctx->cfg.sysroot,
                       "/data/vendor/dijun/typec_safety_alert.json") == W39_OK) {
-        char jbuf[640];
+        char jbuf[1024];
         int jn = snprintf(jbuf, sizeof(jbuf),
                           "{\"alert_active\":%s,\"severity\":\"%s\",\"reason\":\"%s\","
+                          "\"alert_token\":\"%s\",\"popup_event\":\"TYPEC_SAFETY_ALERT=%s$sendcommonevent\","
+                          "\"action\":\"%s\",\"dismiss\":%s,\"cutoff_confirmed\":%s,\"revchg_blocked\":%s,"
                           "\"lpd_active\":%s,\"lpd_status\":%d,\"antiburn_active\":%s,"
                           "\"ntc_alarm\":%d,\"reset_vsafe0v\":%d,\"conn_temp_dc\":%d,"
                           "\"pins\":{\"sbu1\":%d,\"sbu2\":%d,\"cc1\":%d,\"cc2\":%d},"
                           "\"alert_seq\":%llu,\"ts_ms\":%llu}\n",
                           alert_active ? "true" : "false", sev, reason,
+                          token, token, action, dismiss ? "true" : "false",
+                          (alert_active && cutoff_confirmed) ? "true" : "false",
+                          revchg_blocked ? "true" : "false",
                           s->typec_lpd_active ? "true" : "false", s->typec_lpd_status,
                           s->typec_antiburn_active ? "true" : "false",
                           s->typec_ntc_alarm, s->typec_reset_vsafe0v, s->conn_temp_dc,
@@ -1868,6 +1934,7 @@ static void publish_typec_safety_alert_locked(w39_guard_ctx_t *ctx, uint64_t eff
         ctx->typec_alert_seq = target_seq;
         ctx->last_typec_alert_active = alert_active;
         ctx->last_typec_alert_reason_code = reason_code;
+        ctx->last_typec_alert_cutoff_confirmed = cutoff_confirmed;
         ctx->typec_alert_written_once = true;
         ctx->typec_alert_retry_pending = false;
     } else {
@@ -2150,6 +2217,10 @@ static void publish_charge_policy_state_locked(w39_guard_ctx_t *ctx)
         return;
     }
     const w39_guard_snapshot_t *s = &ctx->snap;
+    bool cutoff_confirmed = (ctx->chg_en_written_once && ctx->last_chg_en == 0 &&
+                             ctx->inp_susp_written_once && ctx->last_inp_susp == 1);
+    bool pub_lpd = (s->typec_lpd_active && cutoff_confirmed && !ctx->typec_alert_retry_pending);
+    bool pub_ab = (s->typec_antiburn_active && cutoff_confirmed && !ctx->typec_alert_retry_pending);
     char buf[1536];
     int n = snprintf(buf, sizeof(buf),
                      "cap_pct=%d\nui_normalize=%d\nbypass_armed=%d\nbypass_active=%d\n"
@@ -2163,7 +2234,8 @@ static void publish_charge_policy_state_locked(w39_guard_ctx_t *ctx)
                      "quick_charge_type=%d\npd_verified=%d\nfg_authentic=%d\nreal_type=%s\n"
                      "usb_online_state=%d\nwls_online_state=%d\npps_txn_state=%d\npps_demote_failed=%d\n"
                      "shutdown_clamp_write_failed=%d\n"
-                     "cc_toggle_mode=%d\ncc_toggle_cur=%d\ncc_toggle_host=%d\ncc_toggle_writes=%llu\n",
+                     "cc_toggle_mode=%d\ncc_toggle_cur=%d\ncc_toggle_host=%d\ncc_toggle_writes=%llu\n"
+                     "reverse10w=%d\nreverse10w_state=%s\nreverse10w_available=%d\nreverse10w_reason=%s\n",
                      s->eff_cap_pct,
                      s->eff_ui_normalize ? 1 : 0,
                      s->eff_bypass_armed ? 1 : 0,
@@ -2174,8 +2246,8 @@ static void publish_charge_policy_state_locked(w39_guard_ctx_t *ctx)
                      s->charge_temp_limit_active ? 1 : 0,
                      s->bypass_ctrl_active ? 1 : 0,
                      s->pps_div4_unlock_active ? 1 : 0,
-                     s->typec_lpd_active ? 1 : 0,
-                     s->typec_antiburn_active ? 1 : 0,
+                     pub_lpd ? 1 : 0,
+                     pub_ab ? 1 : 0,
                      (unsigned long long)s->typec_alert_seq,
                      s->eff_smart_fv_mv,
                      s->eff_power_tier_w,
@@ -2201,7 +2273,12 @@ static void publish_charge_policy_state_locked(w39_guard_ctx_t *ctx)
                      s->cc_toggle_mode,
                      s->cc_toggle_cur,
                      s->cc_toggle_host_active,
-                     (unsigned long long)s->cc_toggle_writes);
+                     (unsigned long long)s->cc_toggle_writes,
+                     (s->wireless_tx_status == W39_WLS_TX_STATUS_STANDBY ||
+                      s->wireless_tx_status == W39_WLS_TX_STATUS_TRANSFERRING) ? 1 : 0,
+                     w39_wls_tx_status_name(s->wireless_tx_status),
+                     s->reverse10w_available ? 1 : 0,
+                     s->reverse10w_reason[0] ? s->reverse10w_reason : "none");
     if (n > 0 && (size_t)n < sizeof(buf)) {
         w39_guard_perf_cache_t *pc = guard_cache_acquire(ctx, false);
         guard_cache_reset_for_sysroot(pc, ctx, ctx->cfg.sysroot);
@@ -2232,7 +2309,9 @@ static void persist_guard_status_locked(w39_guard_ctx_t *ctx)
         "{\"ok\":true,\"active_fuses\":%u,\"port_mode\":\"%s\",\"xr_force_role\":%d,"
         "\"iin_ma\":%d,\"ichg_ma\":%d,\"wired_chg_ua\":%d,\"wired_ctrl_lvl\":%d,"
         "\"wls_ctrl_lvl\":%d,\"charge_enable\":%d,\"input_suspend\":%d,"
-        "\"revchg_mode\":%d,\"wireless_tx_status\":%d,\"usb_not_charging\":\"%s\","
+        "\"revchg_mode\":%d,\"wireless_tx_status\":%d,"
+        "\"reverse10w\":%s,\"reverse10w_state\":\"%s\",\"reverse10w_available\":%s,\"reverse10w_reason\":\"%s\","
+        "\"usb_not_charging\":\"%s\","
         "\"charge_temp_limit\":%d,\"bypass_ctrl\":%d,\"pps_div4_active\":%d,"
         "\"typec_lpd_active\":%d,\"typec_antiburn_active\":%d,\"typec_alert_seq\":%llu,"
         "\"wls_rx_sleep\":%d,\"smart_chg_hex\":\"0x%08x\","
@@ -2245,11 +2324,17 @@ static void persist_guard_status_locked(w39_guard_ctx_t *ctx)
         "\"overtemp_43c_trips\":%llu,\"wdt_pets\":%llu,\"card0_fd_violations\":%u,"
         "\"cc_toggle_mode\":%d,\"cc_toggle_cur\":%d,\"cc_toggle_host\":%d,"
         "\"cc_toggle_audio_acc\":%d,\"cc_toggle_usb_audio\":%d,\"cc_toggle_writes\":%llu,"
-        "\"pps_txn_state\":%d,\"pps_demote_failed\":%d,\"shutdown_clamp_write_failed\":%d}\n",
+        "\"pps_txn_state\":%d,\"pps_demote_failed\":%d,\"shutdown_clamp_write_failed\":%d,"
+        "\"typec_cutoff_confirmed\":%d}\n",
         s->active_fuses, w39_port_mode_name(s->port_mode), s->xr_force_role,
         s->eff_iin_ma, s->eff_ichg_ma, s->eff_wired_chg_ua, s->eff_wired_ctrl_lvl,
         s->eff_wls_ctrl_lvl, s->eff_charge_enable, s->eff_input_suspend,
         s->eff_revchg_mode, s->wireless_tx_status,
+        (s->wireless_tx_status == W39_WLS_TX_STATUS_STANDBY ||
+         s->wireless_tx_status == W39_WLS_TX_STATUS_TRANSFERRING) ? "true" : "false",
+        w39_wls_tx_status_name(s->wireless_tx_status),
+        s->reverse10w_available ? "true" : "false",
+        s->reverse10w_reason[0] ? s->reverse10w_reason : "none",
         s->usb_not_charging_active ? "STOP_SINK" : "START_SINK",
         s->charge_temp_limit_active ? 1 : 0,
         s->bypass_ctrl_active ? 1 : 0,
@@ -2274,7 +2359,9 @@ static void persist_guard_status_locked(w39_guard_ctx_t *ctx)
         s->cc_toggle_audio_acc, s->cc_toggle_usb_audio,
         (unsigned long long)s->cc_toggle_writes,
         (int)s->pps_txn_state, s->pps_demote_failed ? 1 : 0,
-        s->shutdown_clamp_write_failed ? 1 : 0);
+        s->shutdown_clamp_write_failed ? 1 : 0,
+        (ctx->chg_en_written_once && ctx->last_chg_en == 0 &&
+         ctx->inp_susp_written_once && ctx->last_inp_susp == 1) ? 1 : 0);
     if (n > 0 && (size_t)n < sizeof(json)) {
         w39_guard_perf_cache_t *pc = guard_cache_acquire(ctx, false);
         guard_cache_reset_for_sysroot(pc, ctx, ctx->cfg.sysroot);
@@ -3444,11 +3531,13 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
         ctx->revchg_timeout_blocks_non_ipc = false;
     }
     int rev_en = 0;
+    bool wls_rev_hw_present = w39_rel_exists(
+        sysroot, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode");
     bool rev_suppressed_by_timeout = (rev_req == 1 && ctx->revchg_timeout_blocks_non_ipc);
     if (rev_req == 1 && !rev_suppressed_by_timeout) {
-        /* R4P10 P1-02 + R4P10-r2 P0-05: Strict Fail-Closed mutual exclusion on UNKNOWN online too */
+        /* R4P10 P1-02 + R4P10-r2 P0-05 + Wave P1 B-1: Fail-Closed when hw node absent or UNKNOWN online */
         bool wls_rx_conflict = (wls_online_tri != W39_ONLINE_OFFLINE);
-        if (force_periph_fallback ||
+        if (!wls_rev_hw_present || force_periph_fallback ||
             ctx->fod_fault_latched || rev_fod_blocks_tx || ctx->jeita_cutoff_latched || ctx->charger_therm_hot_latched ||
             ctx->lpd_active_latched || ctx->conn_antiburn_latched ||
             !btemp_ok || !cap_ok ||
@@ -3468,9 +3557,12 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
     if (rev_en == 1) {
         int hw_rev_state = W39_MCA_REV_STATE_WAITPING;
         int hw_rev_mode = 1;
-        bool rev_already_armed = (ctx->revchg_written_once && ctx->last_revchg == 1);
-        (void)guard_read_int_rel_safe(sysroot, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state",
-                                      false, &hw_rev_state);
+        /* Wave P1 B-1: ignore stale pre-enable TIMEOUT/ENDTRANS/FORWARD/mode=0 until
+         * reverse_chg_mode=1 is actually committed for the fresh re-arm request. */
+        bool rev_already_armed = (!ctx->rev_rearm_pending && ctx->revchg_written_once && ctx->last_revchg == 1);
+        bool has_hw_rev_state = (guard_read_int_rel_safe(
+            sysroot, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state",
+            false, &hw_rev_state) == W39_OK);
         bool has_hw_rev_mode = (guard_read_int_rel_safe(
             sysroot, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode",
             false, &hw_rev_mode) == W39_OK);
@@ -3480,25 +3572,31 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
             rev_already_armed) {
             hw_rev_mode = ctx->uev_rev_mode_hint;
         }
-        if (ctx->uev_rev_state_seen && eff_now >= ctx->uev_rev_state_ts_ms &&
-            (eff_now - ctx->uev_rev_state_ts_ms) <= W39_REVCHG_UEVENT_TTL_MS &&
+        bool uev_rev_state_fresh = (ctx->uev_rev_state_seen && eff_now >= ctx->uev_rev_state_ts_ms &&
+                                    (eff_now - ctx->uev_rev_state_ts_ms) <= W39_REVCHG_UEVENT_TTL_MS);
+        if (uev_rev_state_fresh && rev_already_armed &&
             (ctx->uev_rev_state_hint == W39_MCA_REV_STATE_TIMEOUT ||
              ctx->uev_rev_state_hint == W39_MCA_REV_STATE_ENDTRANS ||
-             ctx->uev_rev_state_hint == W39_MCA_REV_STATE_FORWARD) &&
-            rev_already_armed) {
+             ctx->uev_rev_state_hint == W39_MCA_REV_STATE_FORWARD)) {
             hw_rev_state = ctx->uev_rev_state_hint;
+        } else if (uev_rev_state_fresh && rev_already_armed &&
+                   ctx->uev_rev_state_hint == W39_MCA_REV_STATE_TRANSFER &&
+                   (!has_hw_rev_state ||
+                    hw_rev_state == W39_MCA_REV_STATE_OPEN ||
+                    hw_rev_state == W39_MCA_REV_STATE_WAITPING)) {
+            hw_rev_state = W39_MCA_REV_STATE_TRANSFER;
         }
         bool hw_async_closed = rev_already_armed &&
                                (hw_rev_mode == 0 ||
                                 hw_rev_state == W39_MCA_REV_STATE_ENDTRANS ||
                                 hw_rev_state == W39_MCA_REV_STATE_FORWARD);
-        if (hw_rev_state == W39_MCA_REV_STATE_TRANSFER && hw_rev_mode != 0) {
+        if (rev_already_armed && hw_rev_state == W39_MCA_REV_STATE_TRANSFER && hw_rev_mode != 0) {
             ctx->revchg_transfer_seen = true;
             ctx->revchg_enabled_since_ms = 0ULL; /* reset idle timer while actively transferring */
             ctx->revchg_timeout_latched = false;
             ctx->revchg_timeout_blocks_non_ipc = false;
             wls_tx_status = W39_WLS_TX_STATUS_TRANSFERRING;
-        } else if (hw_rev_state == W39_MCA_REV_STATE_TIMEOUT) {
+        } else if (rev_already_armed && hw_rev_state == W39_MCA_REV_STATE_TIMEOUT) {
             rev_en = 0;
             ctx->revchg_enabled_since_ms = 0ULL;
             ctx->revchg_transfer_seen = false;
@@ -3860,8 +3958,10 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
         }
     }
     bool revchg_disable_write_failed = false;
+    bool revchg_enable_write_failed = false;
     if (!ctx->revchg_written_once || rev_en != ctx->last_revchg ||
-        ctx->revchg_disable_retry_pending || (rev_en == 0 && ctx->rev_fod_clear_pending)) {
+        ctx->revchg_disable_retry_pending || (rev_en == 0 && ctx->rev_fod_clear_pending) ||
+        (rev_en == 1 && ctx->rev_rearm_pending)) {
         bool skip_rev_write = false;
         if (rev_en == 0 &&
             (!ctx->revchg_written_once || ctx->fod_fault_latched || ctx->rev_fod_latched) &&
@@ -3904,6 +4004,8 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
             } else if (rev_en == 1) {
                 /* Fail-Closed: never report or cache revchg_mode=1 if kernel sysfs write failed */
                 rev_en = 0;
+                revchg_enable_write_failed = true;
+                wls_tx_status = W39_WLS_TX_STATUS_OFF;
                 fuses |= W39_FUSE_REVCHG_INTERLOCK_BLOCKED;
             } else {
                 /* R4P10 P1-02: if closing an active reverse TX (last_revchg==1 or retry/clear pending),
@@ -3922,6 +4024,8 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
             }
         }
     }
+    ctx->rev_rearm_pending = false;
+    ctx->revchg_enable_write_failed = revchg_enable_write_failed;
     if (ctx->lpd_active_latched &&
         (!ctx->lpd_charging_written_once || ctx->last_lpd_charging != 1) &&
         w39_rel_exists(sysroot, "/sys/class/xm_power/hw_monitor/lpd/lpd_charging")) {
@@ -4055,6 +4159,49 @@ static int w39_guard_step_locked(w39_guard_ctx_t *ctx, int64_t override_uptime_m
                                        : ((rev_en == 0 && wls_tx_status != W39_WLS_TX_STATUS_TIMEOUT_CLOSED)
                                               ? W39_WLS_TX_STATUS_OFF
                                               : wls_tx_status);
+    {
+        const char *r10w_reason = "none";
+        if (!wls_rev_hw_present) {
+            r10w_reason = "hw_missing";
+        } else if (force_periph_fallback) {
+            r10w_reason = "rescue";
+        } else if (ctx->fod_fault_latched) {
+            r10w_reason = "fod";
+        } else if (rev_fod_in_cooldown) {
+            r10w_reason = "fod_cooldown";
+        } else if (rev_fod_blocks_tx) {
+            r10w_reason = "fod";
+        } else if (ctx->lpd_active_latched) {
+            r10w_reason = "lpd";
+        } else if (ctx->conn_antiburn_latched) {
+            r10w_reason = "antiburn";
+        } else if (ctx->jeita_cutoff_latched || ctx->charger_therm_hot_latched) {
+            r10w_reason = "jeita";
+        } else if (!btemp_ok || btemp_dc >= W39_TEMP_REVCHG_HOT_DC || skin_temp_dc >= W39_TEMP_REVCHG_HOT_DC) {
+            r10w_reason = "overtemp";
+        } else if (!cap_ok || cap < W39_REVCHG_MIN_SOC) {
+            r10w_reason = "low_soc";
+        } else if (usb_online_tri != W39_ONLINE_OFFLINE) {
+            r10w_reason = "usb_online";
+        } else if (wls_online_tri != W39_ONLINE_OFFLINE) {
+            r10w_reason = "wls_rx_online";
+        } else if (revchg_enable_write_failed || revchg_disable_write_failed) {
+            r10w_reason = "write_failed";
+        } else if (ctx->revchg_timeout_latched || ctx->revchg_timeout_blocks_non_ipc) {
+            r10w_reason = "timeout";
+        }
+        bool avail = (wls_rev_hw_present && !force_periph_fallback &&
+                      !ctx->fod_fault_latched && !rev_fod_blocks_tx &&
+                      !ctx->lpd_active_latched && !ctx->conn_antiburn_latched &&
+                      !ctx->jeita_cutoff_latched && !ctx->charger_therm_hot_latched &&
+                      btemp_ok && btemp_dc < W39_TEMP_REVCHG_HOT_DC &&
+                      skin_temp_dc < W39_TEMP_REVCHG_HOT_DC &&
+                      cap_ok && cap >= W39_REVCHG_MIN_SOC &&
+                      usb_online_tri == W39_ONLINE_OFFLINE &&
+                      wls_online_tri == W39_ONLINE_OFFLINE);
+        ctx->snap.reverse10w_available = avail;
+        snprintf(ctx->snap.reverse10w_reason, sizeof(ctx->snap.reverse10w_reason), "%s", r10w_reason);
+    }
     ctx->snap.usb_not_charging_active = ctx->usb_not_charging_stopsink;
     ctx->snap.charge_temp_limit_active = eff_charge_temp_limit;
     ctx->snap.bypass_ctrl_active = eff_bypass_ctrl;
@@ -4788,6 +4935,21 @@ int w39_pd_jeita_ipc_handle_line(w39_guard_ctx_t *ctx, int64_t override_uptime_m
         return W39_OK;
     }
 
+    if (strcmp(req_line, "GET reverse10w") == 0) {
+        int active = (ctx->snap.wireless_tx_status == W39_WLS_TX_STATUS_STANDBY ||
+                      ctx->snap.wireless_tx_status == W39_WLS_TX_STATUS_TRANSFERRING) ? 1 : 0;
+        snprintf(resp_buf, resp_cap,
+                 "OK %d status=%d state=%s available=%d reason=%s fuses=0x%x\n",
+                 active,
+                 ctx->snap.wireless_tx_status,
+                 w39_wls_tx_status_name(ctx->snap.wireless_tx_status),
+                 ctx->snap.reverse10w_available ? 1 : 0,
+                 ctx->snap.reverse10w_reason[0] ? ctx->snap.reverse10w_reason : "none",
+                 ctx->snap.active_fuses);
+        pthread_mutex_unlock(&ctx->lock);
+        return W39_OK;
+    }
+
     if (strcmp(req_line, "GET status") == 0) {
         snprintf(resp_buf, resp_cap,
                  "OK cap=%d revchg=%d wls_tx_status=%d bypass=%d unattended=%d "
@@ -5149,7 +5311,8 @@ int w39_pd_jeita_ipc_handle_line(w39_guard_ctx_t *ctx, int64_t override_uptime_m
     }
 
     if (strcmp(req_line, "SET wireless_tx 1") == 0 ||
-        strcmp(req_line, "SET wireless_tx_status 1") == 0) {
+        strcmp(req_line, "SET wireless_tx_status 1") == 0 ||
+        strcmp(req_line, "SET reverse10w 1") == 0) {
         /* Clear any latched timeout/state uevents on fresh explicit user request */
         ctx->revchg_timeout_latched = false;
         ctx->revchg_timeout_blocks_non_ipc = false;
@@ -5200,9 +5363,11 @@ int w39_pd_jeita_ipc_handle_line(w39_guard_ctx_t *ctx, int64_t override_uptime_m
         ctx->has_ipc_revchg_req = true;
         ctx->ipc_revchg_req = 1;
         ctx->rev_fod_allow_rearm = allow_fod_rearm;
+        ctx->rev_rearm_pending = true;
         w39_guard_snapshot_t snap;
         (void)w39_guard_step_locked(ctx, override_uptime_ms, eff_now, &snap);
         ctx->rev_fod_allow_rearm = false;
+        ctx->rev_rearm_pending = false;
 
         if (snap.eff_revchg_mode == 1 &&
             (snap.active_fuses & W39_FUSE_REVCHG_INTERLOCK_BLOCKED) == 0U) {
@@ -5233,9 +5398,11 @@ int w39_pd_jeita_ipc_handle_line(w39_guard_ctx_t *ctx, int64_t override_uptime_m
     }
 
     if (strcmp(req_line, "SET wireless_tx 0") == 0 ||
-        strcmp(req_line, "SET wireless_tx_status 0") == 0) {
+        strcmp(req_line, "SET wireless_tx_status 0") == 0 ||
+        strcmp(req_line, "SET reverse10w 0") == 0) {
         ctx->revchg_timeout_latched = false;
         ctx->revchg_timeout_blocks_non_ipc = false;
+        ctx->rev_rearm_pending = false;
         ctx->uev_rev_fod_hint = false;
         ctx->uev_rev_fod_seen = false;
         ctx->uev_rev_state_seen = false;

@@ -29,6 +29,7 @@
 #endif
 #include "dijun_fp_sidecar_bridge.h"
 #include "dijun_fp_crypto.h"
+#include "../../display-vdi/src/composer_vdi/dijun_fod_early_preon.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -151,6 +152,8 @@ struct deferred_hal_call {
     bool     pre_revoke_chal;
     bool     screen_on;
     bool     ptr_down_prewarm;
+    bool     from_lpwg;
+    bool     early_1022_restart;
     uint32_t uid;
     uint32_t tcnt;
     uint64_t chal_or_op;
@@ -255,6 +258,7 @@ struct dijun_fp_bridge {
     int32_t  last_touch_y;
     uint32_t last_touch_minor;
     uint32_t last_touch_major;
+    bool     last_touch_from_lpwg;
     uint64_t last_matched_tid;
     uint32_t long_press_threshold_ms;
     uint32_t wheel_trigger_count;
@@ -316,6 +320,9 @@ struct dijun_fp_bridge {
     bool     auth_press_1022_active;
     bool     auth_workmode_press_deferred;
     uint64_t auth_press_1022_ms;
+    /* b000041 P2-1: Track pre-auth LPWG hal_acquired(1022) arrival for replay=1 stale-capture recovery */
+    bool     early_1022_seen;
+    uint64_t early_1022_ms;
     pthread_t wd_th;
     bool     wd_th_exists;
     bool     wd_recovering;
@@ -351,6 +358,13 @@ struct dijun_fp_bridge {
     uint64_t last_consumed_pin_unlock_ms;
     bool     pending_pin_reset_lockout;
     uint32_t pending_pin_reset_uid;
+
+    /* R11: Zero-AVC shared-page futex publisher for auth_succeeded -> early PRE_ON */
+    struct dijun_fod_early_preon_page *early_preon_page;
+    uint32_t early_preon_published_cnt;
+    bool     early_preon_spec_active;
+    uint64_t early_preon_spec_op_gen;
+    uint64_t early_preon_spec_sched_id;
 
     /* Root Cause A: Fail-Closed authoritative template reconciliation */
     bool     state_clean_or_loaded;
@@ -430,7 +444,7 @@ int dijun_fp_eval_mode_conf(const char *conf_path,
     }
     memset(out_state, 0, sizeof(*out_state));
     out_state->configured_blind_unlock = 1;
-    out_state->low_bat_cutoff_pct      = (default_cutoff_pct > 0 && default_cutoff_pct <= 80)
+    out_state->low_bat_cutoff_pct      = (default_cutoff_pct >= 0 && default_cutoff_pct <= 80)
                                          ? default_cutoff_pct
                                          : DIJUN_FP_LOW_BAT_CUTOFF_PCT;
     out_state->haptic_ms               = DIJUN_FP_HAPTIC_DEFAULT_MS;
@@ -476,7 +490,7 @@ int dijun_fp_eval_mode_conf(const char *conf_path,
                         } else if (strncmp(s, "low_bat_cutoff_pct=", 19) == 0) {
                             char *ep = NULL; errno = 0;
                             long c = strtol(s + 19, &ep, 10);
-                            if (errno != ERANGE && ep != s + 19 && c >= 1L && c <= 80L) {
+                            if (errno != ERANGE && ep != s + 19 && c >= 0L && c <= 80L) {
                                 out_state->low_bat_cutoff_pct = (int32_t)c;
                             }
                         } else if (strncmp(s, "haptic_ms=", 10) == 0) {
@@ -501,7 +515,8 @@ int dijun_fp_eval_mode_conf(const char *conf_path,
         }
     }
 
-    bool soc_ok = (out_state->battery_soc_pct < 0) ||
+    bool soc_ok = (out_state->low_bat_cutoff_pct <= 0) ||
+                  (out_state->battery_soc_pct < 0) ||
                   (out_state->battery_soc_pct >= out_state->low_bat_cutoff_pct);
     out_state->effective_blind_unlock = (out_state->configured_blind_unlock != 0) && soc_ok;
     return 0;
@@ -518,7 +533,9 @@ static bool is_blind_unlock_effective_locked(const struct dijun_fp_bridge *b,
         st.effective_blind_unlock  = false;
     } else if (b->blind_mode_override == 1) {
         st.configured_blind_unlock = 1;
-        bool soc_ok = (st.battery_soc_pct < 0) || (st.battery_soc_pct >= st.low_bat_cutoff_pct);
+        bool soc_ok = (st.low_bat_cutoff_pct <= 0) ||
+                      (st.battery_soc_pct < 0) ||
+                      (st.battery_soc_pct >= st.low_bat_cutoff_pct);
         st.effective_blind_unlock = soc_ok;
     }
     if (out_st) {
@@ -573,6 +590,31 @@ static bool has_nonzero_bytes(const uint8_t *p, size_t n)
 
 static pthread_mutex_t g_fp_diag_rot_mu   = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_fp_sock_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* R11: Open/create /data/vendor/dijun/fod_early_preon.mmap strictly under
+ * g_fp_sock_umask_mu + umask(0022) (obeys lock DAG: b->mu -> g_fp_sock_umask_mu)
+ * so concurrent umask(0077)/umask(0007) socket binds NEVER create a 0600/0640 file
+ * that permanently locks out non-root composer_host with EACCES. */
+static struct dijun_fod_early_preon_page *fp_bridge_open_early_preon_page(void)
+{
+    const char *epath = dijun_fod_early_preon_resolve_path(
+        NULL,
+#ifdef DIJUN_HOST_TEST_BUILD
+        0
+#else
+        1
+#endif
+    );
+    if (epath == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_fp_sock_umask_mu);
+    mode_t old_um = umask(0022);
+    struct dijun_fod_early_preon_page *page = dijun_fod_early_preon_open_rw(epath);
+    (void)umask(old_um);
+    pthread_mutex_unlock(&g_fp_sock_umask_mu);
+    return page;
+}
 
 static int diag_open_with_umask(const char *path, mode_t file_mode, mode_t temp_umask)
 {
@@ -1500,9 +1542,58 @@ static void wake_bridge_loop_locked(struct dijun_fp_bridge *b)
     }
 }
 
+/* b000042 P1-2: Lower replay=1 pre-auth early-1022 floor from 120ms to 0ms.
+ * Live b000041 op_gen=4 proved a pre-auth (!b->op.active) LPWG 1022 arriving 89ms before
+ * AUTH_START (replay=1) already finished before authenticate(), stalling unlock when gated
+ * at 120ms. Live active captures remain 100% protected by:
+ *   1) b->early_1022_seen is only latched when !b->op.active (normal post-AUTH 1022 never sets it),
+ *   2) DEF_HAL_AUTH cancels restart if 1021/1/8 arrives during authenticate() (!b->auth_workmode_seen),
+ *   3) 1023/1/1000/TOUCH_UP/non-LPWG/>1500ms all clear or bypass restart. */
+#define DIJUN_FP_EARLY_1022_MIN_AGE_MS    0ULL
+#define DIJUN_FP_EARLY_1022_MAX_AGE_MS 1500ULL
+
+static bool consume_early_1022_restart_locked(struct dijun_fp_bridge *b,
+                                              bool replay_ptr_down,
+                                              bool from_lpwg,
+                                              uint64_t now_ms)
+{
+    bool need_restart = false;
+    if (b->early_1022_seen) {
+        if (replay_ptr_down && from_lpwg && b->finger_down && now_ms >= b->early_1022_ms) {
+            uint64_t age_ms = now_ms - b->early_1022_ms;
+            if (age_ms >= DIJUN_FP_EARLY_1022_MIN_AGE_MS &&
+                age_ms <= DIJUN_FP_EARLY_1022_MAX_AGE_MS) {
+                need_restart = true;
+            }
+        }
+        if (replay_ptr_down || now_ms < b->early_1022_ms ||
+            (now_ms - b->early_1022_ms) > DIJUN_FP_EARLY_1022_MAX_AGE_MS) {
+            b->early_1022_seen = false;
+            b->early_1022_ms   = 0ULL;
+        }
+    }
+    return need_restart;
+}
+
+static void fp_spec_preon_cancel_locked(struct dijun_fp_bridge *b, const char *reason)
+{
+    if (!b || !b->early_preon_spec_active) return;
+    uint64_t sched = b->early_preon_spec_sched_id;
+    b->early_preon_spec_active = false;
+    b->early_preon_spec_op_gen = 0ULL;
+    b->early_preon_spec_sched_id = 0ULL;
+    if (b->early_preon_page != NULL &&
+        dijun_fod_early_preon_publish_ex(b->early_preon_page, sched, 0ULL,
+                                         DIJUN_FOD_EARLY_PREON_FLAG_CANCEL) == 0) {
+        bridge_diag_log(b, "early_preon_speculative_cancel reason=%s sched=%llu",
+                        reason, (unsigned long long)sched);
+    }
+}
+
 static void clear_active_op_locked(struct dijun_fp_bridge *b)
 {
     if (!b) return;
+    fp_spec_preon_cancel_locked(b, "op_end");
     memset(&(b->op), 0, sizeof(struct fp_active_op));
     b->wd_suppress_cancel_err = false;
     b->wd_suppress_until_ms   = 0ULL;
@@ -2560,6 +2651,85 @@ static bool seal_verified_hw_token(struct dijun_fp_bridge *b,
     return true;
 }
 
+#define DIJUN_SMART_AOD_STATE_PATH_DEFAULT "/data/vendor/dijun/smart_aod.state"
+#define DIJUN_SMART_AOD_STATE_ENV_PATH     "DIJUN_SMART_AOD_STATE_PATH"
+
+bool dijun_fp_read_prox_occluded(const char *smart_aod_state_path)
+{
+    const char *p = (smart_aod_state_path && smart_aod_state_path[0] == '/')
+                        ? smart_aod_state_path : getenv(DIJUN_SMART_AOD_STATE_ENV_PATH);
+#ifndef DIJUN_HOST_TEST_BUILD
+    if (!p || p[0] != '/') p = DIJUN_SMART_AOD_STATE_PATH_DEFAULT;
+#else
+    if (!p || p[0] != '/') return false;
+#endif
+    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat sb;
+    char buf[2048];
+    size_t off = 0u;
+    bool ok = (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode));
+    while (ok && off < sizeof(buf) - 1u) {
+        ssize_t n = read(fd, buf + off, sizeof(buf) - 1u - off);
+        if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (!ok || off == 0u || memchr(buf, '\0', off) != NULL) return false;
+    buf[off] = '\0';
+    for (const char *cur = buf; *cur; ) {
+        const char *eol = strchr(cur, '\n');
+        size_t len = eol ? (size_t)(eol - cur) : strlen(cur);
+        while (len > 0u && (*cur == ' ' || *cur == '\t')) { cur++; len--; }
+        if (len > 16u && strncmp(cur, "pocket_occluded=", 16u) == 0) {
+            char *ep = NULL;
+            long v = strtol(cur + 16u, &ep, 10);
+            return (ep != cur + 16u && v != 0L);
+        }
+        if (!eol) break;
+        cur = eol + 1;
+    }
+    return false;
+}
+
+bool dijun_fp_should_publish_speculative_early_preon(uint32_t enrolled_cnt, bool active_op,
+                                                     uint16_t op_kind, bool locked_out,
+                                                     int32_t screen_state,
+                                                     bool blind_unlock_effective, bool prox_occluded)
+{
+    if (enrolled_cnt == 0u || !active_op || locked_out || prox_occluded) return false;
+    if (op_kind != DIJUN_FP_OP_AUTHENTICATE && op_kind != DIJUN_FP_OP_IDENTIFY) return false;
+    if (screen_state == 0 && !blind_unlock_effective) return false;
+    return true;
+}
+
+static void fp_spec_preon_pub_locked(struct dijun_fp_bridge *b, const char *src)
+{
+    if (!b || !b->op.active || (b->early_preon_spec_active && b->early_preon_spec_op_gen == b->op_gen)) return;
+    uint32_t enrolled_cnt = 0u;
+    for (int i = 0; i < DIJUN_MAX_FP_TEMPLATES; ++i) { if (b->tmpls[i].valid) enrolled_cnt++; }
+    refresh_lockout_locked(b);
+    bool locked_out = (b->templates_locked != 0u || b->remain_attempts <= 0 || b->lockout_ms > 0);
+    bool blind_ok = (b->screen_state == 0) ? is_blind_unlock_effective_locked(b, NULL) : true;
+    bool prox = dijun_fp_read_prox_occluded(NULL);
+    if (!dijun_fp_should_publish_speculative_early_preon(enrolled_cnt, b->op.active, b->op.op_kind,
+                                                         locked_out, b->screen_state, blind_ok, prox)) {
+        if (prox) bridge_diag_log(b, "early_preon_speculative_blocked reason=prox_occluded src=%s", src);
+        return;
+    }
+    if (b->early_preon_page == NULL) b->early_preon_page = fp_bridge_open_early_preon_page();
+    if (b->early_preon_page != NULL &&
+        dijun_fod_early_preon_publish_ex(b->early_preon_page, b->op.schedule_id, 0ULL,
+                                         DIJUN_FOD_EARLY_PREON_FLAG_SPECULATIVE) == 0) {
+        b->early_preon_spec_active   = true;
+        b->early_preon_spec_op_gen   = b->op_gen;
+        b->early_preon_spec_sched_id = b->op.schedule_id;
+        bridge_diag_log(b, "early_preon_speculative_pub src=%s sched=%llu",
+                        src, (unsigned long long)b->op.schedule_id);
+    }
+}
+
 /* Asynchronous callback invoked by goodix_us_hal_client (NEVER holds hal->mu) */
 static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_evt *gev)
 {
@@ -2600,6 +2770,15 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         }
         bridge_diag_log(b, "hal_acquired op=0x%04x active=%d code=%d kind=%s",
                         (unsigned)b->op.op_kind, b->op.active ? 1 : 0, gev->code, acq_kind);
+        if (!b->op.active) {
+            if (gev->code == 1022) {
+                b->early_1022_seen = true;
+                b->early_1022_ms   = mono_ms_now();
+            } else if (gev->code == 1023 || gev->code == 1 || gev->code == 1000) {
+                b->early_1022_seen = false;
+                b->early_1022_ms   = 0ULL;
+            }
+        }
         if (b->op.active &&
             (b->op.op_kind == DIJUN_FP_OP_AUTHENTICATE || b->op.op_kind == DIJUN_FP_OP_IDENTIFY)) {
             if (gev->code == 1021 || gev->code == 1 || gev->code == 8) {
@@ -2613,12 +2792,21 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
             } else if (gev->code == 1022) {
                 b->auth_press_1022_active = true;
                 b->auth_press_1022_ms     = mono_ms_now();
+                fp_spec_preon_pub_locked(b, "acq_1022");
             } else if (gev->code == 1023) {
                 bool was_deferred = b->auth_workmode_press_deferred;
                 b->auth_press_1022_active = false;
+                /* R12-P1: NEVER cancel speculative early_pre_on on acq_1023 lift;
+                 * quick-tap ultrasonic unlock lifts right after capture while TEE
+                 * matching is still in flight (covered by BRI==0 + 450ms hard TTL). */
                 if (was_deferred && b->auth_workmode_wd_armed) {
                     wake_bridge_loop_locked(b);
                 }
+            } else if (gev->code == 6 || gev->code == 2 || gev->code == 3 ||
+                       gev->code == 4 || gev->code == 5 || gev->code == 9 ||
+                       gev->code == 10 || gev->code == 11) {
+                /* R12-P1: Capture aborted / too_fast before TEE match -> revoke immediately */
+                fp_spec_preon_cancel_locked(b, acq_kind);
             }
             if (gev->code == 1000 && b->mfp_aidl_ready != 0u && b->auth_hal_idle_rearms < 2u) {
                 b->auth_hal_idle_rearms++;
@@ -3017,12 +3205,27 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         uint16_t auth_op_kind = b->op.op_kind;
         uint64_t auth_sched = b->op.schedule_id;
         need_disarm_fod = true;
+        b->early_preon_spec_active = false;
+        b->early_preon_spec_op_gen = 0ULL;
+        b->early_preon_spec_sched_id = 0ULL;
         clear_active_op_locked(b);
         int send_rc = send_frame_fd(auth_owner_fd, DIJUN_MSG_ASYNC_EVT, auth_op_kind, 0u, 0, &res, sizeof(res));
         wipe_bytes(&res, sizeof(res));
         if (send_rc != 0) {
             bridge_diag_log(b, "auth_succeeded_send_err sched=%llu rc=%d",
                             (unsigned long long)auth_sched, send_rc);
+        }
+
+        /* R11: Verified auth_succeeded -> non-blocking zero-AVC early PRE_ON wake signal
+         * so composer_host can start OLED DDIC power-up (strictly BRI=0) in parallel with
+         * useriam/Keyguard/PowerManager IPC. Never fires on reject/enroll/cancel. */
+        if (b->early_preon_page == NULL) {
+            b->early_preon_page = fp_bridge_open_early_preon_page();
+        }
+        if (b->early_preon_page != NULL) {
+            if (dijun_fod_early_preon_publish(b->early_preon_page, auth_sched, 0ULL) == 0) {
+                b->early_preon_published_cnt++;
+            }
         }
 
         if (need_mpay_sync || need_state_save) {
@@ -3066,7 +3269,10 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
          * explicitly cancel the HAL session outside b->mu so retry never races ERROR_BUSY/CANCELED. */
         need_cancel_hal = (b->mfp_aidl_ready != 0u);
         need_disarm_fod = true;
+        fp_spec_preon_cancel_locked(b, "auth_failed");
         clear_active_op_locked(b);
+        b->early_1022_seen = false;
+        b->early_1022_ms   = 0ULL;
         bridge_diag_log(b, "auth_failed sched=%llu uid=%u reason=hw_sensor_mismatch",
                         (unsigned long long)sched_id, op_uid);
         emit_auth_reject_locked(b, owner_fd, op_kind, sched_id, op_uid, true, "hw_sensor_mismatch");
@@ -3135,6 +3341,8 @@ static void bridge_on_hal_event(void *user_ctx, const struct dijun_goodix_hal_ev
         bridge_diag_log(b, "hal_error op=0x%04x sched=%llu code=%d",
                         (unsigned)err_op_kind, (unsigned long long)err_sched, gev->code);
         clear_active_op_locked(b);
+        b->early_1022_seen = false;
+        b->early_1022_ms   = 0ULL;
         if (gev->code == 5) {
             /* FINGERPRINT_ERROR_CANCELED */
             struct dijun_fp_async_evt ev;
@@ -3559,6 +3767,7 @@ static bool wd_try_replay_pointer_down(struct dijun_fp_bridge *b,
                                        uint64_t op_gen)
 {
     bool replay_down = false;
+    bool replay_from_lpwg = false;
     int32_t rx = 0, ry = 0;
     uint32_t rmin = 64u, rmaj = 64u;
     pthread_mutex_lock(&b->mu);
@@ -3567,6 +3776,7 @@ static bool wd_try_replay_pointer_down(struct dijun_fp_bridge *b,
         /* R2-K1: Re-check finger_down AFTER authenticate() completes so a finger lift
          * during cancel/reset_session/authenticate can never emit a stale orphan pointer_down. */
         replay_down = true;
+        replay_from_lpwg = b->last_touch_from_lpwg;
         rx   = b->last_touch_x;
         ry   = b->last_touch_y;
         rmin = b->last_touch_minor ? b->last_touch_minor : 64u;
@@ -3575,7 +3785,7 @@ static bool wd_try_replay_pointer_down(struct dijun_fp_bridge *b,
     }
     pthread_mutex_unlock(&b->mu);
     if (replay_down) {
-        int prc = dijun_goodix_hal_pointer_down(hal, rx, ry, rmin, rmaj);
+        int prc = dijun_goodix_hal_pointer_down_ex(hal, rx, ry, rmin, rmaj, replay_from_lpwg);
         pthread_mutex_lock(&b->mu);
         if (prc == 0 && b->hal == hal) {
             b->hal_ptr_down_hw_active = true;
@@ -3642,7 +3852,11 @@ static void *auth_workmode_wd_thread(void *raw)
                 return NULL;
             }
             if (crc == 0) {
-                reauth_rc = dijun_goodix_hal_authenticate(hal, j.uid, j.chal);
+                bool retry_lpwg = false;
+                pthread_mutex_lock(&b->mu);
+                retry_lpwg = (b->finger_down && b->last_touch_from_lpwg);
+                pthread_mutex_unlock(&b->mu);
+                reauth_rc = dijun_goodix_hal_authenticate_ex(hal, j.uid, j.chal, retry_lpwg);
                 if (reauth_rc == 0) {
                     pthread_mutex_lock(&b->mu);
                     bool post_valid = (!b->stop_flag && b->op.active && b->op_gen == j.op_gen &&
@@ -3725,7 +3939,11 @@ static void *auth_workmode_wd_thread(void *raw)
         pthread_mutex_unlock(&b->mu);
 
         if (rrc == 0 && still_valid) {
-            reauth_rc = dijun_goodix_hal_authenticate(hal, j.uid, j.chal);
+            bool retry_lpwg = false;
+            pthread_mutex_lock(&b->mu);
+            retry_lpwg = (b->finger_down && b->last_touch_from_lpwg);
+            pthread_mutex_unlock(&b->mu);
+            reauth_rc = dijun_goodix_hal_authenticate_ex(hal, j.uid, j.chal, retry_lpwg);
             if (reauth_rc != 0) {
                 pthread_mutex_lock(&b->mu);
                 b->mfp_aidl_ready    = 0u;
@@ -4317,6 +4535,8 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
         return;
     }
     bool do_replay_ptr_down = d->replay_ptr_down;
+    bool do_early_1022_restart = d->early_1022_restart;
+    bool replay_from_lpwg = d->from_lpwg;
     bool do_auto_reset_lockout = d->auto_reset_lockout;
     if (d->act == DEF_HAL_AUTH || d->act == DEF_HAL_ENROLL) {
         if (!b->op.active || b->op_gen != d->op_gen || b->op.schedule_id != d->sched_id) {
@@ -4405,6 +4625,9 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
                 if (!b->hal_ptr_down_sent && b->finger_down && now_auth_ms >= b->press_down_ms &&
                     (now_auth_ms - b->press_down_ms) <= 1500ULL) {
                     do_replay_ptr_down   = true;
+                    replay_from_lpwg     = b->last_touch_from_lpwg;
+                    do_early_1022_restart = consume_early_1022_restart_locked(
+                        b, true, replay_from_lpwg, now_auth_ms);
                     b->hal_ptr_down_sent = true;
                 }
             }
@@ -4540,13 +4763,20 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
         }
         /* FP-BUG-02: When 30s timed lockout has expired locally, clear hardware TA lockout via resetLockout(hat) */
         if (do_auto_reset_lockout) {
-            if (dijun_goodix_hal_reset_lockout(hal, d->uid, d->key) == 0) {
+            int lrc = dijun_goodix_hal_reset_lockout(hal, d->uid, d->key);
+            if (lrc == 0) {
                 pthread_mutex_lock(&b->mu);
                 b->hw_lockout_dirty = false;
                 pthread_mutex_unlock(&b->mu);
+            } else {
+                bridge_diag_log(b, "auto_reset_lockout_deferred uid=%u rc=%d", d->uid, lrc);
             }
         }
-        int hrc = dijun_goodix_hal_authenticate(hal, d->uid, d->chal_or_op);
+        bool auth_from_lpwg = false;
+        pthread_mutex_lock(&b->mu);
+        auth_from_lpwg = d->from_lpwg || (b->finger_down && b->last_touch_from_lpwg);
+        pthread_mutex_unlock(&b->mu);
+        int hrc = dijun_goodix_hal_authenticate_ex(hal, d->uid, d->chal_or_op, auth_from_lpwg);
         char ad[224];
         ad[0] = '\0';
         (void)dijun_goodix_hal_copy_auth_diag(hal, ad, sizeof(ad));
@@ -4607,18 +4837,24 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
                 /* R3.3-A + R2-K1: Re-check finger_down & op_gen AFTER authenticate() finishes
                  * so a finger lift during Binder authenticate() never emits an orphan pointer_down! */
                 bool do_replay = false;
+                bool do_restart = false;
                 pthread_mutex_lock(&b->mu);
                 if (!b->stop_flag && b->op.active && b->op_gen == d->op_gen &&
                     b->hal == hal && b->finger_down) {
                     do_replay = true;
+                    replay_from_lpwg = b->last_touch_from_lpwg;
+                    /* Only force restart if no fresh 1021/1/8 arrived during authenticate(). */
+                    do_restart = do_early_1022_restart && !b->auth_workmode_seen;
                 } else if (b->op.active && b->op_gen == d->op_gen) {
                     b->hal_ptr_down_sent = false;
                 }
                 pthread_mutex_unlock(&b->mu);
                 if (do_replay) {
-                    /* FP-BUG-03: Screen-off blind press arrived shortly before SceneBoard scheduled Authenticate;
-                     * immediately replay onPointerDown so a single press wakes and unlocks seamlessly. */
-                    int prc = dijun_goodix_hal_pointer_down(hal, d->px, d->py, d->minor, d->major);
+                    /* FP-BUG-03 / b000041 P2-1: Screen-off blind press arrived shortly before SceneBoard
+                     * scheduled Authenticate; replay onPointerDown and restart stale pre-auth 1022 capture
+                     * so a single press unlocks seamlessly without lifting. */
+                    int prc = dijun_goodix_hal_pointer_down_restart(
+                        hal, d->px, d->py, d->minor, d->major, replay_from_lpwg, do_restart);
                     char pd[192];
                     pd[0] = '\0';
                     (void)dijun_goodix_hal_copy_ptr_diag(hal, pd, sizeof(pd));
@@ -4629,8 +4865,9 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
                         b->hal_ptr_down_sent = false;
                     }
                     int scr_on = b->screen_state ? 1 : 0;
-                    bridge_diag_log(b, "ptr_down scr_on=%d replay=1 rc=%d %s",
-                                    scr_on, prc, pd[0] ? pd : "active_op=1");
+                    bridge_diag_log(b, "ptr_down scr_on=%d lpwg=%d replay=1 early1022_restart=%d rc=%d %s",
+                                    scr_on, replay_from_lpwg ? 1 : 0, do_restart ? 1 : 0,
+                                    prc, pd[0] ? pd : "active_op=1");
                     pthread_mutex_unlock(&b->mu);
                 }
             }
@@ -4664,15 +4901,19 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
     case DEF_HAL_REMOVE:
         (void)dijun_goodix_hal_remove(hal, d->fids, d->fid_cnt);
         break;
-    case DEF_HAL_RESET_LOCKOUT:
-        if (dijun_goodix_hal_reset_lockout(hal, d->uid, d->key) == 0) {
+    case DEF_HAL_RESET_LOCKOUT: {
+        int lrc = dijun_goodix_hal_reset_lockout(hal, d->uid, d->key);
+        if (lrc == 0) {
             pthread_mutex_lock(&b->mu);
             b->hw_lockout_dirty = false;
             pthread_mutex_unlock(&b->mu);
+        } else {
+            bridge_diag_log(b, "hal_reset_lockout_deferred uid=%u rc=%d", d->uid, lrc);
         }
         break;
+    }
     case DEF_HAL_PTR_DOWN: {
-        int prc = dijun_goodix_hal_pointer_down(hal, d->px, d->py, d->minor, d->major);
+        int prc = dijun_goodix_hal_pointer_down_ex(hal, d->px, d->py, d->minor, d->major, d->from_lpwg);
         int fprc = dijun_goodix_hal_last_fod_press_rc(hal);
         char pd[192];
         pd[0] = '\0';
@@ -4683,8 +4924,8 @@ static void execute_deferred_hal(struct dijun_fp_bridge *b, const struct deferre
         } else if (prc != 0 && b->op.active && b->op_gen == d->op_gen) {
             b->hal_ptr_down_sent = false;
         }
-        bridge_diag_log(b, "ptr_down scr_on=%d %s",
-                        b->screen_state ? 1 : 0, pd[0] ? pd : "detail=none");
+        bridge_diag_log(b, "ptr_down scr_on=%d lpwg=%d %s",
+                        b->screen_state ? 1 : 0, d->from_lpwg ? 1 : 0, pd[0] ? pd : "detail=none");
         if (fprc != 0) {
             bridge_diag_log(b, "hal_fod_press_err down=1 rc=%d xy=(%d,%d)", fprc, d->px, d->py);
         }
@@ -5317,6 +5558,8 @@ static int32_t handle_client_req(struct dijun_fp_bridge *b, int cfd,
         b->pending_post_enroll_cleanup = false;
         b->auth_workmode_wd_armed      = false;
         b->auth_workmode_seen          = false;
+        b->early_1022_seen             = false;
+        b->early_1022_ms               = 0ULL;
         b->wd_suppress_cancel_err      = false;
         b->wd_suppress_until_ms        = 0ULL;
         b->op_gen++;
@@ -5464,14 +5707,20 @@ static int32_t handle_client_req(struct dijun_fp_bridge *b, int cfd,
             uint64_t now_auth_ms = mono_ms_now();
             if (b->finger_down && now_auth_ms >= b->press_down_ms &&
                 (now_auth_ms - b->press_down_ms) <= 1500ULL) {
-                def.replay_ptr_down  = true;
-                b->hal_ptr_down_sent = true;
+                def.replay_ptr_down    = true;
+                def.from_lpwg          = b->last_touch_from_lpwg;
+                def.early_1022_restart = consume_early_1022_restart_locked(
+                    b, true, def.from_lpwg, now_auth_ms);
+                b->hal_ptr_down_sent   = true;
+            } else {
+                (void)consume_early_1022_restart_locked(b, false, false, now_auth_ms);
             }
         }
-        bridge_diag_log(b, "AUTH_START sched=%llu uid=%u tcnt=%u mfp_ready=0x%x op_gen=%llu kind=0x%04x replay=%d",
+        bridge_diag_log(b, "AUTH_START sched=%llu uid=%u tcnt=%u mfp_ready=0x%x op_gen=%llu kind=0x%04x replay=%d early1022_restart=%d",
                         (unsigned long long)ar.schedule_id, b->op.user_id, b->op.template_count,
                         b->mfp_aidl_ready, (unsigned long long)b->op_gen,
-                        (unsigned)hdr->opcode, def.replay_ptr_down ? 1 : 0);
+                        (unsigned)hdr->opcode, def.replay_ptr_down ? 1 : 0,
+                        def.early_1022_restart ? 1 : 0);
         /* Note: if mfp_aidl_ready == 0, op stays armed silently until either Cancel() arrives
          * (e.g., user enters 6-digit PIN!) OR a touch arrives (which triggers Fail-Closed reject). */
         break;
@@ -5757,6 +6006,7 @@ static int32_t handle_client_req(struct dijun_fp_bridge *b, int cfd,
         }
         struct dijun_fp_touch_req tr;
         memcpy(&tr, req, sizeof(tr));
+        bool from_lpwg = ((tr.reserved & DIJUN_FP_TOUCH_FLAG_FROM_LPWG) != 0u);
         uint64_t ts = tr.event_mono_ms ? tr.event_mono_ms : mono_ms_now();
 
         struct dijun_fp_touch_resp tresp;
@@ -5798,6 +6048,7 @@ static int32_t handle_client_req(struct dijun_fp_bridge *b, int cfd,
             b->last_touch_y            = tr.pos_y;
             b->last_touch_minor        = tr.minor_axis ? tr.minor_axis : 64u;
             b->last_touch_major        = tr.major_axis ? tr.major_axis : 64u;
+            b->last_touch_from_lpwg    = from_lpwg;
             tresp.finger_is_down       = 1u;
 
             if (tr.finger_sample_id != 0ULL) {
@@ -5828,14 +6079,16 @@ static int32_t handle_client_req(struct dijun_fp_bridge *b, int cfd,
                         def.act              = DEF_HAL_PTR_DOWN;
                         def.op_gen           = b->op_gen;
                         def.ptr_down_prewarm = !b->op.active;
+                        def.from_lpwg        = from_lpwg;
                         def.px               = tr.pos_x;
                         def.py               = tr.pos_y;
                         def.minor            = tr.minor_axis;
                         def.major            = tr.major_axis;
                         b->hal_ptr_down_sent = true;
+                        fp_spec_preon_pub_locked(b, "touch_down");
                     } else {
-                        bridge_diag_log(b, "ptr_down active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
-                                        b->screen_state ? 1 : 0);
+                        bridge_diag_log(b, "ptr_down active_op=0 scr_on=%d lpwg=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                                        b->screen_state ? 1 : 0, from_lpwg ? 1 : 0);
                     }
                 } else if (b->op.active) {
                     /* W43 FAIL-CLOSED: Real Goodix HAL is offline -> NEVER fake match on 0ULL!
@@ -5863,10 +6116,15 @@ static int32_t handle_client_req(struct dijun_fp_bridge *b, int cfd,
                 emit_long_press_wheel_locked(b, cfd, dur);
                 tresp.long_press_triggered = 1u;
             }
-            b->finger_down        = false;
-            b->long_press_emitted = false;
-            tresp.finger_is_down  = 0u;
+            b->finger_down          = false;
+            b->last_touch_from_lpwg = false;
+            b->long_press_emitted   = false;
+            tresp.finger_is_down    = 0u;
             b->auth_press_1022_active = false;
+            b->early_1022_seen        = false;
+            b->early_1022_ms          = 0ULL;
+            /* R12-P1: Keep speculative early_pre_on alive across normal quick-tap touch_up
+             * while TEE match is pending; cancel only on AUTH_FAILED / too_fast / op_end. */
             if (b->auth_workmode_wd_armed && b->auth_workmode_press_deferred) {
                 wake_bridge_loop_locked(b);
             }
@@ -6024,6 +6282,8 @@ static void poll_sysfs_fingerdown_locked(struct dijun_fp_bridge *b)
             }
             b->finger_down        = false;
             b->long_press_emitted = false;
+            b->early_1022_seen    = false;
+            b->early_1022_ms      = 0ULL;
         }
     }
 }
@@ -6359,7 +6619,7 @@ struct dijun_fp_bridge *dijun_fp_bridge_create(const struct dijun_fp_bridge_cfg 
              (cfg->battery_cap_path && cfg->battery_cap_path[0])
                  ? cfg->battery_cap_path
                  : DIJUN_FP_BAT_CAPACITY_DEFAULT);
-    b->low_bat_cutoff_pct = (cfg->low_bat_cutoff_pct > 0 && cfg->low_bat_cutoff_pct <= 80)
+    b->low_bat_cutoff_pct = (cfg->low_bat_cutoff_pct >= 0 && cfg->low_bat_cutoff_pct <= 80)
                             ? cfg->low_bat_cutoff_pct
                             : DIJUN_FP_LOW_BAT_CUTOFF_PCT;
     b->blind_mode_override = -1;
@@ -6518,6 +6778,10 @@ int dijun_fp_bridge_start(struct dijun_fp_bridge *b)
     b->bound_sock_ino = bound_ino;
     b->last_sock_perm_check_ms = mono_ms_now();
 
+    if (b->early_preon_page == NULL) {
+        b->early_preon_page = fp_bridge_open_early_preon_page();
+    }
+
     pthread_mutex_lock(&b->mu);
     b->stop_flag = false;
     b->running   = true;
@@ -6656,6 +6920,10 @@ void dijun_fp_bridge_destroy(struct dijun_fp_bridge *b)
     if (b->fp_dev_fd >= 0) { close(b->fp_dev_fd); b->fp_dev_fd = -1; }
     if (b->nl_fd >= 0) { close(b->nl_fd); b->nl_fd = -1; }
     if (b->pending_close_nl_fd >= 0) { close(b->pending_close_nl_fd); b->pending_close_nl_fd = -1; }
+    if (b->early_preon_page != NULL) {
+        dijun_fod_early_preon_close(b->early_preon_page);
+        b->early_preon_page = NULL;
+    }
     wipe_bytes(b->hal_q, sizeof(b->hal_q));
     wipe_bytes(b->hmac_key, sizeof(b->hmac_key));
     pthread_cond_destroy(&b->hal_work_cv);

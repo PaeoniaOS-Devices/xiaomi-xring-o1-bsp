@@ -306,7 +306,7 @@ int main()
 			layers[i].dst_h = 3200;
 			layers[i].acquire_fence_fd = -1;
 			layers[i].alpha = 255u;
-			layers[i].assigned_rch_id = -1;
+			layers[i].assigned_rch_id = (i == 0) ? DIJUN_RCH_G_0 : DIJUN_RCH_G_2;
 		}
 
 		TraceReset();
@@ -366,7 +366,7 @@ int main()
 		layers[0].width = 1440; layers[0].height = 3200; layers[0].stride = 1440 * 4;
 		layers[0].format = 12; /* RGBA_8888 */
 		layers[0].src_w = 1440; layers[0].src_h = 3200; layers[0].dst_w = 1440; layers[0].dst_h = 3200;
-		layers[0].acquire_fence_fd = -1; layers[0].alpha = 255u; layers[0].assigned_rch_id = -1;
+		layers[0].acquire_fence_fd = -1; layers[0].alpha = 255u; layers[0].assigned_rch_id = DIJUN_RCH_G_0;
 		layers[0].dmabuf_sync_skip = 0u;
 
 		layers[1].plane_index = 1u;
@@ -376,7 +376,7 @@ int main()
 		layers[1].width = 640; layers[1].height = 480; layers[1].stride = 640;
 		layers[1].format = 24; /* OHOS_PIXEL_FMT_YCBCR_420_SP (NV12) */
 		layers[1].src_w = 640; layers[1].src_h = 480; layers[1].dst_w = 640; layers[1].dst_h = 480;
-		layers[1].acquire_fence_fd = -1; layers[1].alpha = 255u; layers[1].assigned_rch_id = -1;
+		layers[1].acquire_fence_fd = -1; layers[1].alpha = 255u; layers[1].assigned_rch_id = DIJUN_RCH_V_0;
 		layers[1].dmabuf_sync_skip = 1u; /* video YUV path -> DMTA cached-heap probe must still sync! */
 
 		TraceReset();
@@ -403,6 +403,7 @@ int main()
 		skips[0].fd = -1; /* solid-color prebuilt FB */
 		skips[1] = layers[0];
 		skips[1].plane_index = 1u; skips[1].zpos = 1u;
+		skips[1].assigned_rch_id = DIJUN_RCH_G_2;
 		skips[1].fd = fdAfbc; skips[1].prebuilt_fb_id = fbAfbc; skips[1].modifier = kAfbcMod;
 		skips[2] = layers[1];
 		skips[2].plane_index = 2u; skips[2].zpos = 2u;
@@ -421,6 +422,42 @@ int main()
 		Check(rc == 0, "T4b: prebuilt skip layers commit ok");
 		Check(CountReq(ev, kCmdDmaBufSync) == 0,
 		      "T4b: solid-color(fd=-1), AFBC, and uncached YUV execute ZERO DMA_BUF_IOCTL_SYNC");
+
+		/* 4c (P0-3-C): fresh (non-prebuilt) linear NV12 with sync_skip=1:
+		 * system-uncached (DMTA reserved0 == 0u) MUST execute ZERO DMA_BUF_IOCTL_SYNC;
+		 * cached system/memfd fallback (DMTA reserved0 == 1u) MUST execute 1 DMA_BUF_IOCTL_SYNC
+		 * strictly AFTER ADDFB2 and BEFORE ATOMIC. */
+		struct dijun_vdi_layer_commit freshYuv[2];
+		std::memset(freshYuv, 0, sizeof(freshYuv));
+		freshYuv[0] = layers[1];
+		freshYuv[0].plane_index = 0u; freshYuv[0].zpos = 0u;
+		freshYuv[0].fd = fdUncYuv; freshYuv[0].prebuilt_fb_id = 0u;
+		freshYuv[0].dmabuf_sync_skip = 1u;
+		freshYuv[1] = layers[1];
+		freshYuv[1].plane_index = 1u; freshYuv[1].zpos = 1u;
+		freshYuv[1].assigned_rch_id = DIJUN_RCH_V_1;
+		freshYuv[1].fd = fdCacYuv; freshYuv[1].prebuilt_fb_id = 0u;
+		freshYuv[1].dmabuf_sync_skip = 1u;
+
+		TraceReset();
+		g_trace_enabled.store(1, std::memory_order_release);
+		pf = -1;
+		int32_t rf2[2] = {-1, -1};
+		rc = dijun_vdi_commit_layers_fences(&v, freshYuv, 2u, &pf, rf2);
+		g_trace_enabled.store(0, std::memory_order_release);
+		if (pf >= 0) close(pf);
+		for (int i = 0; i < 2; ++i) if (rf2[i] >= 0) close(rf2[i]);
+
+		ev = TraceSnapshot();
+		int iAddFresh = FirstIdx(ev, DRM_IOCTL_MODE_ADDFB2);
+		int iSyncFreshCac = FirstIdx(ev, kCmdDmaBufSync, fdCacYuv);
+		int iAtomFresh = FirstIdx(ev, DRM_IOCTL_MODE_ATOMIC);
+		Check(rc == 0, "T4c: fresh uncached + cached linear NV12 commit ok");
+		Check(CountReq(ev, kCmdDmaBufSync, fdUncYuv) == 0,
+		      "T4c: system-uncached NV12 (reserved0=0, sync_skip=1) executes ZERO DMA_BUF_IOCTL_SYNC");
+		Check(CountReq(ev, kCmdDmaBufSync, fdCacYuv) == 1 &&
+		      iAddFresh >= 0 && iSyncFreshCac > iAddFresh && iAtomFresh > iSyncFreshCac,
+		      "T4c: cached NV12 fallback (reserved0=1, sync_skip=1) executes 1 DMA_BUF_IOCTL_SYNC after ADDFB2 before ATOMIC");
 
 		/* Flush plane references by committing a fresh non-prebuilt buffer before destroying prebuilt FBs */
 		int fdFlush = MakeMemfd(kTinySz, true, false);
@@ -548,7 +585,7 @@ int main()
 			lc.acquire_fence_fd = -1; lc.alpha = 65535u;
 			lc.blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
 			lc.rotation = DRM_MODE_ROTATE_0;
-			lc.assigned_rch_id = 1; /* Dedicated Video RCH 1 disjoint from primary Graphic RCH 0 */
+			lc.assigned_rch_id = DIJUN_RCH_V_1; /* RCH 3 (Pair 1: 2,3), SRAM-pair-disjoint from DSI Pair 0 (0,1) */
 			struct dijun_vdi_client_buffer outBuf{fdDst, 1920, 1080, 1920 * 4, 12};
 			for (int k = 0; k < 20; ++k) {
 				int32_t of = -1;

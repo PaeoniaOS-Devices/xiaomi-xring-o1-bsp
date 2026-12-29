@@ -359,6 +359,8 @@ typedef struct {
     uint64_t cc_toggle_writes;
     /* R4P10-W1 control plane, PPS unlock & Type-C LPD/antiburn telemetry */
     int wireless_tx_status;    /* 0=off, 1=standby, 2=transferring, 19=timeout_closed */
+    bool reverse10w_available; /* Wave P1 B-1: true iff hw node present & no active interlock */
+    char reverse10w_reason[32];/* Wave P1 B-1: "none" or deterministic block/unavailable reason */
     bool usb_not_charging_active;
     bool charge_temp_limit_active;
     bool bypass_ctrl_active;
@@ -503,6 +505,7 @@ typedef struct {
     uint64_t typec_alert_seq;
     bool last_typec_alert_active;
     int last_typec_alert_reason_code;
+    bool last_typec_alert_cutoff_confirmed;
     bool typec_alert_written_once;
     bool thermal_game_bypass_latched;
     /* R4P10 Stage 2 boot_id, PPS transactional FSM, tri-state TTL & retry tracking */
@@ -537,6 +540,8 @@ typedef struct {
     uint64_t rev_fod_ts_ms;
     bool rev_fod_clear_pending;
     bool rev_fod_allow_rearm;
+    bool rev_rearm_pending;
+    bool revchg_enable_write_failed;
     bool typec_alert_retry_pending;
     bool revchg_disable_retry_pending;
     bool revchg_timeout_blocks_non_ipc;
@@ -605,6 +610,9 @@ int w39_guard_compute_poll_interval_ms(const w39_guard_ctx_t *ctx,
 bool w39_guard_ingest_uevent(w39_guard_ctx_t *ctx, const char *buf, size_t len,
                              uint64_t now_mono_ms);
 const char *w39_typec_safety_reason_name(bool lpd_active, bool antiburn_active);
+const char *w39_typec_safety_alert_token(bool lpd_active, bool antiburn_active);
+const char *w39_typec_safety_action_name(bool lpd_active, bool antiburn_active);
+const char *w39_wls_tx_status_name(int status);
 
 /* Component 2b: pd_jeita.v1 single-writer AF_UNIX control plane (SO_PEERCRED gated) */
 bool w39_pd_jeita_path_is_safe(const char *path);

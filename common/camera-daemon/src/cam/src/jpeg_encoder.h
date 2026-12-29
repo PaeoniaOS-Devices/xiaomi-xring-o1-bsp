@@ -50,6 +50,8 @@ struct dijun_jpeg_exif_info {
     uint16_t subsec_ms;         /* Sub-second milliseconds (0..999) */
     int64_t  timestamp_sec;     /* POSIX epoch seconds (0 -> 2026-11-22 12:00:00+08:00) */
     uint32_t sensor_id;         /* 0..4 */
+    uint8_t  white_balance_mode;/* EXIF 0xA403: 0=Auto WB, 1=Manual WB */
+    uint8_t  reserved_wb[3];
 };
 
 /* Populate an NV12 buffer (`Y[stride * height]` followed by `UV[stride * (height / 2)]`)
@@ -82,6 +84,92 @@ int dijun_nv12_encode_jpeg_with_exif(
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_len);
+
+/* Extract and double-validate a JPEG payload from an Android/MIVI HAL_PIXEL_FORMAT_BLOB (0x21)
+ * 1D linear buffer: parses camera3_jpeg_blob_t trailer (jpeg_blob_id == 0x00FF + jpeg_size)
+ * and verifies SOI (0xFFD8), EOI (0xFFD9), SOF0/SOF2 dimensions, and size sanity.
+ * Fail-closed: returns -EBADMSG on truncated/corrupt/garbage buffers. */
+int dijun_jpeg_extract_blob_payload(
+    const uint8_t *blob_buf,
+    size_t blob_cap,
+    size_t *out_offset,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h);
+
+/* Inspect APP1 Exif segment of a JPEG bitstream for key EXIF tags:
+ * Orientation (0x0112), FocalLength (0x920A), FocalLengthIn35mmFilm (0xA405). */
+int dijun_jpeg_inspect_exif(
+    const uint8_t *jpeg,
+    size_t len,
+    uint8_t *out_has_orientation,
+    uint8_t *out_has_focal_length,
+    uint8_t *out_has_focal_35mm);
+
+/* Inspect APP1 Exif SubIFD for timezone offset tags:
+ * OffsetTime (0x9010), OffsetTimeOriginal (0x9011), OffsetTimeDigitized (0x9012).
+ * Supports both Little-Endian (II) and Big-Endian (MM) TIFF payloads. */
+int dijun_jpeg_inspect_exif_offset_time(
+    const uint8_t *jpeg,
+    size_t len,
+    uint8_t *out_has_offset,
+    uint8_t *out_has_offset_orig,
+    uint8_t *out_has_offset_digit);
+
+/* Safely and idempotently ensure EXIF OffsetTime (0x9010), OffsetTimeOriginal (0x9011),
+ * and OffsetTimeDigitized (0x9012) exist in an existing JPEG APP1 Exif segment (e.g. rear
+ * HAL 0x21 BLOB output) without modifying existing MakerNote/IFD0/thumbnail offsets or
+ * compressed DCT scan bytes. If all three tags are already present, returns 0 with exact
+ * byte-for-byte copy. Fails safely on malformed/truncated JPEGs or insufficient capacity. */
+int dijun_jpeg_ensure_exif_offset_time(
+    const uint8_t *src_jpeg,
+    size_t src_len,
+    const char *offset_str,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len);
+
+/* Losslessly inject or replace APP1 EXIF segment without decoding or re-encoding
+ * compressed DCT scan bytes (preserves exact entropy-coded image stream). */
+int dijun_jpeg_inject_exif_lossless(
+    const uint8_t *src_jpeg,
+    size_t src_len,
+    uint32_t width,
+    uint32_t height,
+    const struct dijun_jpeg_exif_info *exif,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len);
+
+/* Decode a baseline JPEG (SOF0 8-bit YCbCr 4:2:0/4:2:2/4:4:4 or Grayscale) directly into
+ * an 8-bit NV12 buffer aligned to dst_stride (>= width). Pure C/C++ (-nostdlib++ safe). */
+int dijun_jpeg_decode_baseline_to_nv12(
+    const uint8_t *jpeg,
+    size_t len,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint8_t *out_nv12,
+    size_t nv12_cap,
+    uint32_t dst_stride);
+
+/* Guardrail for 0x23 YUV still path: verifies bounds, non-blank signal, and detects
+ * row-stride wrap corruption (such as 1920->4096 dst[r,x]=src[r*preview_w+x] tearing
+ * or y>=preview_h zero truncation). Returns 0 if healthy, -EBADMSG if corrupted. */
+int dijun_nv12_check_stride_integrity(
+    const uint8_t *nv12_buf,
+    size_t buf_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint32_t preview_w,
+    uint32_t preview_h);
+
+/* Horizontally mirror an 8-bit NV12 image in-place (preserves UV pair ordering). */
+int dijun_nv12_mirror_horizontal(
+    uint8_t *nv12_buf,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride);
 
 struct dijun_dng_meta_info {
     struct dijun_jpeg_exif_info exif;

@@ -49,6 +49,8 @@ typedef struct {
     int64_t last_timerfd12_epoch;
     bool    inject_readback_corrupt;
     bool    inject_set_fail;
+    bool    inject_aie_off_fail;
+    bool    inject_readback_stuck_enabled;
 } mock_rtc_t;
 
 static int mock_read_rtc(void *u, int64_t *out)
@@ -64,7 +66,7 @@ static int mock_read_wkalrm(void *u, dijun_poa_hw_alarm_t *out)
 {
     mock_rtc_t *m = (mock_rtc_t *)u;
     pthread_mutex_lock(&m->mu);
-    out->enabled = m->alarm_enabled;
+    out->enabled = m->inject_readback_stuck_enabled ? true : m->alarm_enabled;
     out->pending = false;
     out->epoch_sec = m->inject_readback_corrupt ? (m->alarm_epoch + 999) : m->alarm_epoch;
     pthread_mutex_unlock(&m->mu);
@@ -91,6 +93,10 @@ static int mock_aie_off(void *u)
     mock_rtc_t *m = (mock_rtc_t *)u;
     pthread_mutex_lock(&m->mu);
     m->aie_off_calls++;
+    if (m->inject_aie_off_fail) {
+        pthread_mutex_unlock(&m->mu);
+        return DIJUN_POA_ERR_IO;
+    }
     m->alarm_enabled = false;
     pthread_mutex_unlock(&m->mu);
     return DIJUN_POA_OK;
@@ -425,6 +431,181 @@ static void test_single_fd_txn_and_ebusy_retry(const char *sr)
     dijun_poa_set_test_fd_hooks(NULL);
 }
 
+static int g_bad_date_mode = 0;
+
+static int fake_rtc_ioctl_bad_date(int fd, unsigned long req, void *arg)
+{
+    if (fd == 77 && req == (unsigned long)RTC_RD_TIME) {
+        struct rtc_time *rtm = (struct rtc_time *)arg;
+        memset(rtm, 0, sizeof(*rtm));
+        if (g_bad_date_mode == 1) {
+            /* R1 P1-5: impossible date with tm_sec == 60 must be rejected */
+            rtm->tm_year = 126; /* 2026 */
+            rtm->tm_mon = 1;    /* Feb */
+            rtm->tm_mday = 30;  /* impossible date */
+            rtm->tm_hour = 0;
+            rtm->tm_min = 0;
+            rtm->tm_sec = 60;
+        } else if (g_bad_date_mode == 2) {
+            /* Non-leap year Feb 29 23:59:60 must be rejected */
+            rtm->tm_year = 126; /* 2026 */
+            rtm->tm_mon = 1;    /* Feb */
+            rtm->tm_mday = 29;
+            rtm->tm_hour = 23;
+            rtm->tm_min = 59;
+            rtm->tm_sec = 60;
+        } else if (g_bad_date_mode == 3) {
+            /* Real UTC leap second 2016-12-31 23:59:60 must be accepted */
+            rtm->tm_year = 116; /* 2016 */
+            rtm->tm_mon = 11;   /* Dec */
+            rtm->tm_mday = 31;
+            rtm->tm_hour = 23;
+            rtm->tm_min = 59;
+            rtm->tm_sec = 60;
+        } else {
+            rtm->tm_year = 126; /* 2026 */
+            rtm->tm_mon = 1;    /* Feb */
+            rtm->tm_mday = 30;  /* impossible date */
+            rtm->tm_hour = 8;
+        }
+        return 0;
+    }
+    return fake_rtc_ioctl(fd, req, arg);
+}
+
+static void test_tz_switch_invalid_date_and_cancel_rollback(const char *sr)
+{
+    /* 1. Timezone switch invariance (UTC <-> Asia/Shanghai <-> America/New_York across DST) */
+    const char *orig_tz = getenv("TZ");
+    char saved_tz[128];
+    saved_tz[0] = '\0';
+    bool had_tz = (orig_tz != NULL);
+    if (had_tz) {
+        snprintf(saved_tz, sizeof(saved_tz), "%s", orig_tz);
+    }
+
+    mock_rtc_t m;
+    memset(&m, 0, sizeof(m));
+    pthread_mutex_init(&m.mu, NULL);
+    m.rtc_now = 1793494800LL; /* 2026-11-01 01:00:00 UTC (US DST fall-back day) */
+    dijun_poa_config_t cfg;
+    init_mock_cfg(&cfg, &m, sr);
+    cfg.boot_lead_sec = 60LL;
+
+    setenv("TZ", "Asia/Shanghai", 1);
+    tzset();
+    dijun_poa_state_t st1;
+    const int64_t target = m.rtc_now + 7200LL;
+    PCHECK(dijun_poa_set(&cfg, target, &st1) == DIJUN_POA_OK &&
+           st1.wake_epoch_sec == target - 60LL && m.alarm_epoch == target - 60LL,
+           "B-4 arm under TZ=Asia/Shanghai stores exact UTC wake epoch");
+
+    setenv("TZ", "America/New_York", 1);
+    tzset();
+    dijun_poa_status_t q_ny;
+    PCHECK(dijun_poa_get_status(&cfg, &q_ny) == DIJUN_POA_OK &&
+           q_ny.hw_alarm.enabled && q_ny.hw_alarm.epoch_sec == target - 60LL &&
+           q_ny.state.wake_epoch_sec == target - 60LL,
+           "B-4 TZ switch to America/New_York (DST boundary) has zero epoch drift");
+
+    setenv("TZ", "UTC", 1);
+    tzset();
+    bool s_armed = false;
+    int64_t s_wake = 0;
+    PCHECK(dijun_poa_sync_shutdown(&cfg, &s_armed, &s_wake) == DIJUN_POA_OK &&
+           s_armed && s_wake == target - 60LL,
+           "B-4 sync-shutdown under TZ=UTC preserves exact wake epoch");
+
+    /* 2. R1 P0-3: Cancel/clear MUST keep armed=1 until BOTH disables succeed & readback confirms off */
+    dijun_poa_state_t chk_st;
+    m.inject_set_fail = true;
+    PCHECK(dijun_poa_clear(&cfg) == DIJUN_POA_ERR_IO && !m.alarm_enabled,
+           "B-4 clear propagates ERR_IO on set_wkalrm failure while still issuing aie_off");
+    PCHECK(dijun_poa_load_state(&cfg, &chk_st) == DIJUN_POA_OK && chk_st.armed &&
+           chk_st.wake_epoch_sec == target - 60LL,
+           "R1 P0-3 set_wkalrm fail preserves persisted armed=1 so sync_shutdown retries");
+    m.inject_set_fail = false;
+
+    m.alarm_enabled = true;
+    m.alarm_epoch = target - 60LL;
+    m.inject_aie_off_fail = true;
+    PCHECK(dijun_poa_clear(&cfg) == DIJUN_POA_ERR_IO,
+           "R1 P0-3 clear propagates ERR_IO on aie_off failure");
+    PCHECK(dijun_poa_load_state(&cfg, &chk_st) == DIJUN_POA_OK && chk_st.armed &&
+           chk_st.wake_epoch_sec == target - 60LL,
+           "R1 P0-3 aie_off fail preserves persisted armed=1");
+    m.inject_aie_off_fail = false;
+
+    m.alarm_enabled = true;
+    m.alarm_epoch = target - 60LL;
+    m.inject_readback_stuck_enabled = true;
+    PCHECK(dijun_poa_clear(&cfg) == DIJUN_POA_ERR_VERIFY,
+           "R1 P0-3 clear fails closed with ERR_VERIFY when readback still reports enabled=1");
+    PCHECK(dijun_poa_load_state(&cfg, &chk_st) == DIJUN_POA_OK && chk_st.armed,
+           "R1 P0-3 readback still enabled preserves persisted armed=1");
+    m.inject_readback_stuck_enabled = false;
+
+    /* With armed=1 preserved and alarm expired at shutdown, sync_shutdown cleans up HW & clears state */
+    m.rtc_now = target + 120LL;
+    m.alarm_enabled = true;
+    m.alarm_epoch = target - 60LL;
+    PCHECK(dijun_poa_sync_shutdown(&cfg, &s_armed, &s_wake) == DIJUN_POA_OK &&
+           !s_armed && !m.alarm_enabled,
+           "R1 P0-3 preserved armed=1 lets sync_shutdown disarm stale HW alarm on shutdown");
+    PCHECK(dijun_poa_load_state(&cfg, &chk_st) == DIJUN_POA_OK && !chk_st.armed,
+           "R1 P0-3 sync_shutdown resets persisted armed=0 after disarming expired alarm");
+
+    /* Re-arm & confirm clean clear persists armed=0 only after readback confirms disabled */
+    m.rtc_now = 1793494800LL;
+    PCHECK(dijun_poa_set(&cfg, target, &st1) == DIJUN_POA_OK && st1.armed,
+           "R1 P0-3 re-arm before verified clear");
+    PCHECK(dijun_poa_clear(&cfg) == DIJUN_POA_OK && !m.alarm_enabled,
+           "B-4 retry clear succeeds cleanly");
+    PCHECK(dijun_poa_load_state(&cfg, &chk_st) == DIJUN_POA_OK && !chk_st.armed,
+           "R1 P0-3 verified clear persists armed=0");
+
+    /* 3. Impossible RTC calendar dates (incl. tm_sec==60 leap-second bypass) rejected with ERR_RANGE */
+    dijun_poa_test_fd_hooks_t bad_hooks = {
+        .open_fn = fake_rtc_open,
+        .ioctl_fn = fake_rtc_ioctl_bad_date,
+        .close_fn = fake_rtc_close,
+        .sleep_ns_fn = fake_rtc_sleep_ns,
+    };
+    memset(&g_fd_fake, 0, sizeof(g_fd_fake));
+    dijun_poa_set_test_fd_hooks(&bad_hooks);
+    dijun_poa_config_t dcfg;
+    dijun_poa_config_init_default(&dcfg);
+    snprintf(dcfg.sysroot, sizeof(dcfg.sysroot), "%s", sr);
+    int64_t bad_now = 0;
+    g_bad_date_mode = 0;
+    PCHECK(dijun_poa_read_rtc_time(&dcfg, &bad_now) == DIJUN_POA_ERR_RANGE &&
+           g_fd_fake.active_fds == 0,
+           "B-4 corrupted RTC calendar date 2026-02-30 rejected with ERR_RANGE (0 FD leak)");
+    g_bad_date_mode = 1;
+    PCHECK(dijun_poa_read_rtc_time(&dcfg, &bad_now) == DIJUN_POA_ERR_RANGE &&
+           g_fd_fake.active_fds == 0,
+           "R1 P1-5 impossible date 2026-02-30 00:00:60 rejected with ERR_RANGE");
+    g_bad_date_mode = 2;
+    PCHECK(dijun_poa_read_rtc_time(&dcfg, &bad_now) == DIJUN_POA_ERR_RANGE &&
+           g_fd_fake.active_fds == 0,
+           "R1 P1-5 non-leap date 2026-02-29 23:59:60 rejected with ERR_RANGE");
+    g_bad_date_mode = 3;
+    int64_t leap_now = 0;
+    PCHECK(dijun_poa_read_rtc_time(&dcfg, &leap_now) == DIJUN_POA_OK &&
+           leap_now == 1483228800LL && g_fd_fake.active_fds == 0,
+           "R1 P1-5 genuine leap second 2016-12-31 23:59:60 accepted as 1483228800");
+    g_bad_date_mode = 0;
+    dijun_poa_set_test_fd_hooks(NULL);
+
+    if (had_tz) {
+        setenv("TZ", saved_tz, 1);
+    } else {
+        unsetenv("TZ");
+    }
+    tzset();
+    pthread_mutex_destroy(&m.mu);
+}
+
 int main(void)
 {
     const char *base = getenv("DIJUN_TEST_TMPDIR");
@@ -720,6 +901,9 @@ int main(void)
 
     /* 9. [P2-1] Single-fd /dev/rtc0 transaction, -EBUSY backoff retry & no short-lived timerfd12 */
     test_single_fd_txn_and_ebusy_retry(sr);
+
+    /* 10. [Wave P1 B-4] Timezone switch invariance, invalid RTC date rejection & clear error rollback */
+    test_tz_switch_invalid_date_and_cancel_rollback(sr);
 
     int fd1 = count_fds();
     PCHECK(fd1 == fd0, "zero FD leak");

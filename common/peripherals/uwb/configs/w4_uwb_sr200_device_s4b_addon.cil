@@ -1,0 +1,7 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Wave A W4 companion delta requiring S4B base type dijun_uwb_sr200_device
+;; (defined in bsp/anco-opt1-s4b-uwb-ese/configs/anco_opt1_s4b_uwb_ese_selinux_delta.cil).
+;; Grants native Sidecar dijun_sidecar_bridge direct chr_file access to /dev/sr200
+;; under Day-0 Enforcing=1 without touching AnCo S4B broker boundaries.
+;; Invariants: new_domains = 0, new_types = 0, Retail/Dev neverallow +0/+0.
+(allow dijun_sidecar_bridge dijun_uwb_sr200_device (chr_file (getattr open read write ioctl)))

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# HMK1130-B1 parameter_contexts fragment (appended to vendor_b parameter_contexts)
+vendor.dijun.xhee2kvm.enable                     u:object_r:dijun_xhee2kvm_ctrl_param:s0
+vendor.dijun.xhee2kvm.state                      u:object_r:dijun_xhee2kvm_state_param:s0
+vendor.dijun.xhee2kvm.op_rc                      u:object_r:dijun_xhee2kvm_state_param:s0

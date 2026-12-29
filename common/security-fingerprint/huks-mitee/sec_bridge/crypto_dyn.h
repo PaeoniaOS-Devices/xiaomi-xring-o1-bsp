@@ -127,6 +127,8 @@ void dijun_crypto_test_set_fsync_dir_hook(dijun_fsync_dir_hook_fn fn);
 void dijun_crypto_test_set_rename_hook(dijun_rename_hook_fn fn);
 void dijun_crypto_test_set_hw_wait_hooks(unsigned max_wait_ms, dijun_hw_wait_sleep_fn sleep_fn);
 void dijun_crypto_test_reset_hw_wait_hooks(void);
+void dijun_crypto_test_set_aes192_ecb_ctr_enabled(bool enable_ecb, bool enable_ctr);
+void dijun_crypto_test_set_p224_enabled(bool enable_p224);
 int  dijun_crypto_test_write_create_new_atomic_0600(const char *path, const uint8_t *data, size_t len);
 #endif
 

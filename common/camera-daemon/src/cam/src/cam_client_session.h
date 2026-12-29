@@ -16,10 +16,19 @@ public:
     ~DijunCamClientSession();
 
     int Connect(const char *socket_path = nullptr);
+    void SetSocketPath(const char *socket_path);
     void Disconnect();
+    /* Wave C4 R1 P0-1/P1-1: O(1) non-blocking idle UDS disconnect — closes sock_fd_
+     * ONLY when session_id_ == 0, inflight_rpcs_ == 0, active_io_users_ == 0,
+     * no pending waiters/reader, and zero unexpired client-side Stage-2 DPS jobs. */
+    bool DisconnectIfIdle();
+    uint32_t ActivePendingDpsCount();
+    uint64_t NextPendingDpsDeadlineMs();
 
     void SetPreemptCallback(DijunCamPreemptCallback cb, void *user_ctx);
     void SetAvailableCallback(DijunCamAvailableCallback cb, void *user_ctx);
+
+    static int ResolveAcquireTimeoutMs(uint32_t route) noexcept;
 
     int AcquireSession(
         uint32_t route,
@@ -55,6 +64,7 @@ public:
     int SetColorCube(int cube_fd, uint32_t byte_size, bool enable);
     int SyncHald8ColorConfig(uint8_t global_enabled, uint8_t default_style, bool persist_shared = true);
     int SyncHostHald8ColorConfIfChanged(const char *host_conf_path = nullptr);
+    int PrelaunchWarmup(uint32_t sensor_id = 0u, uint32_t operation_mode = 0u, uint32_t ttl_ms = 0u);
     int BorrowSharedFrame(
         uint32_t sensor_id,
         uint32_t width,
@@ -126,8 +136,18 @@ public:
 
 private:
     struct PendingWaiter;
+    static constexpr size_t kMaxClientPendingDps = 16u;
+    struct ClientPendingDps {
+        bool active = false;
+        char image_id[64]{};
+        uint64_t deadline_ms = 0ULL;
+    };
 
     int ConnectLocked(const char *socket_path);
+    uint32_t ReapAndCountPendingDpsLocked();
+    void RegisterPendingDpsLocked(const char *image_id);
+    void CompletePendingDpsLocked(const char *image_id);
+    void ClearAllPendingDpsLocked();
     void CloseSocketLocked(bool keep_last_aborted_sid, int wake_err = -ENOTCONN);
     void UnlinkWaiterLocked(PendingWaiter *w);
     int WaitRegisteredLocked(PendingWaiter *w, int timeout_ms);
@@ -146,7 +166,8 @@ private:
         size_t resp_cap,
         int *rx_fds_out,
         int timeout_ms,
-        uint64_t *sid_field_patch = nullptr);
+        uint64_t *sid_field_patch = nullptr,
+        bool auto_connect = false);
 
     int WaitMatchingReply(
         uint16_t expected_op1,
@@ -170,7 +191,9 @@ private:
     int soft_aborted_inflight_;
     bool reader_active_;
     bool closing_;
+    int inflight_rpcs_;
     int active_io_users_;
+    ClientPendingDps pending_dps_[kMaxClientPendingDps];
     PendingWaiter *waiters_head_;
     PendingWaiter *waiters_tail_;
     DijunCamPreemptCallback preempt_cb_;

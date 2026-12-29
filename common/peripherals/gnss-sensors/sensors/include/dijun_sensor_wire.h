@@ -14,6 +14,7 @@
 #ifndef DIJUN_SENSOR_WIRE_H
 #define DIJUN_SENSOR_WIRE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -62,10 +63,17 @@ enum dijun_sensor_opcode {
     DIJUN_SENSOR_OP_ENABLE       = 0x0004u,
     DIJUN_SENSOR_OP_SET_MODE     = 0x0005u,
     DIJUN_SENSOR_OP_SET_OPTION   = 0x0006u,
-    DIJUN_SENSOR_OP_SUBSCRIBE    = 0x0007u,
-    DIJUN_SENSOR_OP_INJECT_EVENT = 0x0008u,
-    DIJUN_SENSOR_OP_EVENT        = 0x0080u,
+    DIJUN_SENSOR_OP_SUBSCRIBE        = 0x0007u,
+    DIJUN_SENSOR_OP_INJECT_EVENT     = 0x0008u,
+    DIJUN_SENSOR_OP_SUBSCRIBE_PICKUP = 0x0009u,
+    DIJUN_SENSOR_OP_EVENT            = 0x0080u,
+    DIJUN_SENSOR_OP_PICKUP_EVENT     = 0x0081u,
 };
+
+/* Flags in dijun_pickup_event_wire.flags (0x0081 cross-track SHUB HW pickup contract) */
+#define DIJUN_PICKUP_FLAG_HW_SHUB_WAKEUP       (1u << 0)
+#define DIJUN_PICKUP_FLAG_SCREEN_OFF_CONFIRMED (1u << 1)
+#define DIJUN_PICKUP_FLAG_PROX_CLEAR_CONFIRMED (1u << 2)
 
 /*
  * OpenHarmony SensorTypeTag IDs — verified verbatim from disassembly of
@@ -186,6 +194,43 @@ struct dijun_sensor_event_wire {
 static_assert(sizeof(struct dijun_sensor_event_wire) == 96, "dijun_sensor_event_wire size");
 #else
 _Static_assert(sizeof(struct dijun_sensor_event_wire) == 96, "dijun_sensor_event_wire size");
+#endif
+
+/* Cross-track SHUB hardware Wakeup pickup prewarm/wake subscription & event payloads */
+struct dijun_pickup_subscribe_req {
+    uint32_t enable; /* 1 = subscribe, 0 = unsubscribe */
+};
+
+struct dijun_pickup_subscribe_rsp {
+    uint32_t hw_pickup_available; /* 1 = matched real SHUB HW Wakeup pickup, 0 = unavailable */
+};
+
+struct dijun_pickup_event_wire {
+    uint64_t monotonic_ns; /* +0x00: CLOCK_MONOTONIC */
+    uint32_t flags;        /* +0x08: bit0=hw_shub_wakeup, bit1=screen_off_confirmed, bit2=prox_clear_confirmed */
+    uint32_t source_atype; /* +0x0C: triggering SHUB Android/Xiaomi sensor type */
+    uint32_t cooldown_ms;  /* +0x10: 0 or remaining cooldown ms */
+    uint32_t reserved;     /* +0x14: 0 */
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct dijun_pickup_subscribe_req) == 4, "dijun_pickup_subscribe_req size");
+static_assert(sizeof(struct dijun_pickup_subscribe_rsp) == 4, "dijun_pickup_subscribe_rsp size");
+static_assert(sizeof(struct dijun_pickup_event_wire) == 24, "dijun_pickup_event_wire size");
+static_assert(offsetof(struct dijun_pickup_event_wire, monotonic_ns) == 0x00, "monotonic_ns offset");
+static_assert(offsetof(struct dijun_pickup_event_wire, flags) == 0x08, "flags offset");
+static_assert(offsetof(struct dijun_pickup_event_wire, source_atype) == 0x0C, "source_atype offset");
+static_assert(offsetof(struct dijun_pickup_event_wire, cooldown_ms) == 0x10, "cooldown_ms offset");
+static_assert(offsetof(struct dijun_pickup_event_wire, reserved) == 0x14, "reserved offset");
+#else
+_Static_assert(sizeof(struct dijun_pickup_subscribe_req) == 4, "dijun_pickup_subscribe_req size");
+_Static_assert(sizeof(struct dijun_pickup_subscribe_rsp) == 4, "dijun_pickup_subscribe_rsp size");
+_Static_assert(sizeof(struct dijun_pickup_event_wire) == 24, "dijun_pickup_event_wire size");
+_Static_assert(offsetof(struct dijun_pickup_event_wire, monotonic_ns) == 0x00, "monotonic_ns offset");
+_Static_assert(offsetof(struct dijun_pickup_event_wire, flags) == 0x08, "flags offset");
+_Static_assert(offsetof(struct dijun_pickup_event_wire, source_atype) == 0x0C, "source_atype offset");
+_Static_assert(offsetof(struct dijun_pickup_event_wire, cooldown_ms) == 0x10, "cooldown_ms offset");
+_Static_assert(offsetof(struct dijun_pickup_event_wire, reserved) == 0x14, "reserved offset");
 #endif
 
 #ifdef __cplusplus

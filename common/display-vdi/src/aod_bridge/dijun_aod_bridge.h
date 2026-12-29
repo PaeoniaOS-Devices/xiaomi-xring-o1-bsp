@@ -94,14 +94,20 @@ extern "C" {
 #define DIJUN_AOD_CMDTYPE_SET_MAP_DATA         66u /* 0x42 */
 #define DIJUN_AOD_CMDTYPE_PCM_DATA             67u /* 0x43 */
 
-/* Pixel format constants matching OHOS::Media::PixelFormat + AOD RGBA_4444 */
+/*
+ * Pixel format constants matching Huawei /dev/aod ABI + OHOS::Media::PixelFormat + RGBA_4444.
+ * Binary-verified against .130 SP10 libaod_service.z.so (AddDynamicFB @ 0x363a4):
+ * libaod_service ALWAYS sets DynamicFB.pixel_format = 1 for both 4 B/px RGBA_8888 and
+ * 2 B/px ConvertRGBA8888ToRGBA4444 buffers (never OHOS ARGB_8888).
+ */
 enum dijun_aod_pixel_format {
-	DIJUN_AOD_FMT_AUTO      = 0u,   /* Infer from buf_size / (w * h) */
-	DIJUN_AOD_FMT_ARGB_8888 = 1u,
-	DIJUN_AOD_FMT_RGBA_565  = 2u,   /* RGB_565 / RGBA_565 (2 B/px) */
-	DIJUN_AOD_FMT_RGBA_8888 = 3u,   /* Primary SceneBoard PixelMap (4 B/px) */
-	DIJUN_AOD_FMT_BGRA_8888 = 4u,
-	DIJUN_AOD_FMT_RGBA_4444 = 101u  /* Huawei libaod_common ConvertRGBA8888ToRGBA4444 (2 B/px) */
+	DIJUN_AOD_FMT_AUTO               = 0u,   /* Infer from buf_size / (w * h) */
+	DIJUN_AOD_FMT_HUAWEI_DEFAULT     = 1u,   /* Huawei /dev/aod default (=1): infer RGBA_8888 (4 B/px) vs RGBA_4444 (2 B/px) */
+	DIJUN_AOD_FMT_RGBA_565           = 2u,   /* RGB_565 / RGBA_565 (2 B/px) */
+	DIJUN_AOD_FMT_RGBA_8888          = 3u,   /* Primary SceneBoard PixelMap (4 B/px) */
+	DIJUN_AOD_FMT_BGRA_8888          = 4u,
+	DIJUN_AOD_FMT_RGBA_4444          = 101u, /* Huawei libaod_common ConvertRGBA8888ToRGBA4444 (2 B/px) */
+	DIJUN_AOD_FMT_EXPLICIT_ARGB_8888 = 102u  /* Explicit ARGB_8888 (disjoint from Huawei /dev/aod value 1) */
 };
 
 /* Binary-verified libdmabufheap.z.so DmabufHeapBuffer layout (24 B on LP64) */
@@ -220,6 +226,9 @@ struct dijun_aod_bridge_stats {
 	uint32_t frames_autodimmed;
 	uint32_t last_raw_opr_ppm;
 	uint32_t last_autodim_scale_permil;
+	uint32_t last_fb_fmt;
+	uint32_t last_layer_fmt;
+	uint32_t last_resolved_fmt;
 };
 
 DIJUN_BRIDGE_EXPORT void dijun_aod_bridge_test_reset(void);

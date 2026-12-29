@@ -162,7 +162,11 @@ def build_arm64_round(round_out: Path, obj_dir: Path, work_root: Path) -> Path:
         f"-I{src_dir}", "-fPIE", *pmaps,
     ]
     objs: list[Path] = []
-    for fn in ("ohos_crt_start.c", *C_CORE_SRCS, C_MAIN_SRC):
+    common_crt = DELIV.parent / "common/ohos_crt_start.c"
+    crt_obj = obj_dir / "ohos_crt_start.o"
+    run_cmd([*c_flags, "-c", common_crt, "-o", crt_obj], env=env)
+    objs.append(crt_obj)
+    for fn in (*C_CORE_SRCS, C_MAIN_SRC):
         o = obj_dir / f"{Path(fn).stem}.o"
         run_cmd([*c_flags, "-c", src_dir / fn, "-o", o], env=env)
         objs.append(o)
@@ -410,8 +414,9 @@ def verify_delivery_hygiene(log_dir: Path) -> None:
 
 
 def check_inputs() -> None:
-    sources = ("ohos_crt_start.c", *C_CORE_SRCS, C_MAIN_SRC, "dijun_bench_common.h")
+    sources = (*C_CORE_SRCS, C_MAIN_SRC, "dijun_bench_common.h")
     required = [f"src/{name}" for name in sources]
+    required.append("../common/ohos_crt_start.c")
     required.extend(("tests/test_bench_suite.c", "scripts/run_dijun_12topics_bughunt.sh"))
     for rel in required:
         if not (DELIV / rel).is_file():

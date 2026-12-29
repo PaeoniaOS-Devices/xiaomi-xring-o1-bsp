@@ -1,0 +1,185 @@
+========================================================================
+DIJUN CAMERA FINAL WAVE C1 (CAM-S2 DEEP ENGINE) VERBATIM EVIDENCE LOG
+Date: 2026-12-25 CST | Branch: kettu/wave-c1-neon-xhigh | Revision: R1-Fix
+========================================================================
+
+## [SECTION 1] STOCK OS4.0.5.0 BINARY OFFSET & SYMBOL VERIFICATION
+=== 1. librcam_metadata.so (OS4.0.5.0) 1319-Entry Table Excerpt ===
+Total vendor entries extracted (VA 0x5b480..0x66d5f, stride 0x30): 986
+Standard Android entries (VA 0x58078..0x5b47f, stride 0x28): 333 (Total = 333 + 986 = 1319)
+Key Wave C1 VendorTag binary offsets & types (verified verbatim):
+  440	0x60700	0x805a0007	0	BYTE	1	1	1	com.xiaomi.sessionparams	stylizationType	com.xiaomi.sessionparams.stylizationType
+  362	0x5f860	0x803f001a	1	INT32	4	1	1	com.xiaomi.mivi2	filterId	com.xiaomi.mivi2.filterId
+  410	0x60160	0x804f0004	2	FLOAT	4	1	1	com.xiaomi.sensor.info	focalLength35mm	com.xiaomi.sensor.info.focalLength35mm
+  442	0x60760	0x805a0009	0	BYTE	1	1	1	com.xiaomi.sessionparams	BokehMode	com.xiaomi.sessionparams.BokehMode
+  438	0x606a0	0x805a0005	1	INT32	4	1	1	com.xiaomi.sessionparams	EnableVideoHDR	com.xiaomi.sessionparams.EnableVideoHDR
+  321	0x5f0b0	0x80370000	1	INT32	4	1	1	com.xiaomi.miCam.sessionParameters	hdrVideoMode	com.xiaomi.miCam.sessionParameters.hdrVideoMode
+  484	0x60f40	0x80670001	1	INT32	4	20	1	com.xiaomi.HDRVideoDisplayMode	allLensSpatialDapConfig	com.xiaomi.HDRVideoDisplayMode.allLensSpatialDapConfig
+  0	0x5b480	0x80000000	0	BYTE	130	1	0	vendor.rcam	hfrTimeStamp	vendor.rcam.hfrTimeStamp
+  14	0x5b720	0x8000000e	1	INT32	4	300	1	vendor.rcam	customHFpsTable	vendor.rcam.customHFpsTable
+  324	0x5f140	0x80390000	1	INT32	4	300	1	com.xiaomi.miCam.customHfrFps.info	customHfrFpsTable	com.xiaomi.miCam.customHfrFps.info.customHfrFpsTable
+  259	0x5e510	0x80230033	0	BYTE	1	1	1	com.xiaomi.camera.supportedfeatures	ultraRawSupported	com.xiaomi.camera.supportedfeatures.ultraRawSupported
+  260	0x5e540	0x80230034	0	BYTE	1	1	1	com.xiaomi.camera.supportedfeatures	hdRawSupported	com.xiaomi.camera.supportedfeatures.hdRawSupported
+  261	0x5e570	0x80230035	1	INT32	4	1	1	com.xiaomi.camera.supportedfeatures	UltraRawFeatureMask	com.xiaomi.camera.supportedfeatures.UltraRawFeatureMask
+  874	0x65860	0x80cc0000	0	BYTE	1	1	1	xiaomi.raw14unpacked	enabled	xiaomi.raw14unpacked.enabled
+  378	0x5fb60	0x80480000	0	BYTE	1	1	1	com.xiaomi.dng	postprocsupported	com.xiaomi.dng.postprocsupported
+  332	0x5f2c0	0x803d0000	1	INT32	4	1	1	com.xiaomi.stableDiffusionSR	mode	com.xiaomi.stableDiffusionSR.mode
+  818	0x64de0	0x80ab000c	0	BYTE	1	1	1	xiaomi.snapshot	stableDiffusionSREnable	xiaomi.snapshot.stableDiffusionSREnable
+  809	0x64c30	0x80ab0003	0	BYTE	1	1	1	xiaomi.snapshot	isParallelSnapshot	xiaomi.snapshot.isParallelSnapshot
+  345	0x5f530	0x803f0009	1	INT32	4	1	1	com.xiaomi.mivi2	sessionId	com.xiaomi.mivi2.sessionId
+  338	0x5f3e0	0x803f0002	0	BYTE	1	128	1	com.xiaomi.mivi2	postSessionSig	com.xiaomi.mivi2.postSessionSig
+
+=== 2. Stock /vendor/lib64/libxnn.so Pure C API Disassembly Verification (P0-3) ===
+Source unit: vendor/xring/ai/mnne/xnn/c_api/XnnPredictor.cc (OS4.0.5.0 userspace inventory)
+Exported C ABI symbols (llvm-nm -D & llvm-objdump -d):
+  0x0013c228 T XNNPredictor_create(void **out_predictor, const struct dijun_xnn_c_config *cfg) -> int32_t (0=ok)
+  0x0013d434 T XNNPredictor_getInput(void *predictor, uint32_t index) -> void* (XNNTensor*)
+  0x0013d4cc T XNNPredictor_getOutput(void *predictor, uint32_t index) -> void* (XNNTensor*)
+  0x0013df1c T XNNPredictor_getInputCount(void *predictor) -> int32_t
+  0x0013e018 T XNNPredictor_getOutputCount(void *predictor) -> int32_t
+  0x0013d564 T XNNPredictor_run(void *predictor) -> int32_t (0=ok)
+  0x0013e3ac T XNNPredictor_free(void *predictor) -> int32_t (0=ok)
+  0x0013f840 T XNNTensor_mutableData(void *tensor, int32_t precision) -> void*
+  0x0013f900 T XNNTensor_mutableDataWithSize(void *tensor, size_t size) -> void*
+  0x0013f998 T XNNTensor_getAddr(void *tensor) -> void*
+Binary-verified XnnCConfig struct layout (from XNNPredictor_create @ 0x13c260..0x13c974):
+  +0x000 int32_t     power_mode        (2 = high perf)
+  +0x004 int32_t     target_type       (5 = NPU, 6 = GPU)
+  +0x008 int32_t     threads           (1..3)
+  +0x00c int32_t     precision         (1 = FP16/INT8; NPU validates (prec|4)==5)
+  +0x010 char        model_file[256]
+  +0x110 const char *model_buffer
+  +0x118 uint32_t    model_buffer_size
+  +0x11c int32_t     log_level
+  +0x120 int32_t     extra_mode
+  +0x124 uint8_t     flag
+  +0x128 int32_t     reserved
+  +0x130 const char *dmabuf_name       (nullable; default "XNN_MODEL")
+
+=== 3. Stock xmi_slmt_4x_{1080p,720p}.dlc & AIDL Binary Audit Excerpt ===
+xmi_slmt_4x_1080p.dlc: 5,616,060 B, Magic="NNiM" v1.1, inputs=[input_y, input_uv], outputs=[out_y_relu, out_uv_relu]
+xmi_slmt_4x_720p.dlc : 5,077,772 B, Magic="NNiM" v1.1, inputs=[input_y, input_uv], outputs=[out_y_relu, out_uv_relu]
+vendor/lib64/libcom.xiaomi.pluginutils.so:
+  putils.tag: com.xiaomi.plugin.capbokeh.so
+  putils.tag: vendor.debug.cam.mivi.draw.size
+  putils.tag: vendor.debug.cam.mivi.draw.x
+  putils.tag: vendor.debug.cam.mivi.draw.y
+vendor/lib64/librcam_utils.so UltraRaw/SpatialDap/SlowMo strings:
+  rutils.str: SupportedBPP / UltraRawFeatureMask / allLensSpatialDapConfig / allLensSpatialDapSupport
+  rutils.str: isHdRawSupported / isUltraRawSupported / isstableDiffusionSRSupported / whichCamSupportedSlowMotion
+vendor/lib64/vendor.xiaomi.hardware.postprocservice-V1-ndk.so:
+  Descriptor: vendor.xiaomi.hardware.postprocservice.IPostProcService
+  Hash      : 1099e5955deeaf6e5cfdb7ca38b64d16fef7cbcc (v1), tx=1 configureSurface, tx=2 close
+vendor/lib64/vendor.xiaomi.hardware.aidlbgservice-V1-ndk.so:
+  Descriptor: vendor.xiaomi.hardware.aidlbgservice.IBGService
+  Hash      : 47adb550fc6511f9d2e7e89d485edf4b45f48fae (v1), tx=1..8, IEventCallback tx=1..5
+
+## [SECTION 2] VENDOR TAG TRUTH DICTIONARY EXPANSION (32 -> 126, +94)
+file: bsp/camera-daemon/configs/camera_vendor_tags_truth.conf
+sha256: 0b5a71b1622bfc6ad1f46098e285492c0a7ac56bfa7d1e55a6316d7ca2d0c5d3
+active_entries: 126 (baseline 32 + 94 new Wave C1 entries, 0 hardcoded numeric IDs)
+
+## [SECTION 3] HOST 3-MODE (NORMAL / ASAN+UBSAN+LSAN / TSAN) & ARM64 R1==R2 GATE (POST R1-FIX)
+[PASS] cam_s1_s2_aidl_backend (normal): TEST_B000027_T2_CAM_S1_S2: pass=631 fail=0 fd_delta=0
+[PASS] b000028_t2_camera_torch_deadlock (normal): TEST_B000028_T2_CAMERA_TORCH_DEADLOCK pass=252 fail=0 fd_delta=0
+[PASS] cam_wave_c1_full_engine (normal): WAVE_C1_FULL_ENGINE_SUMMARY pass=285 fail=0 fd_delta=0
+[PASS] cam_s1_s2_aidl_backend (asan_ubsan_lsan): TEST_B000027_T2_CAM_S1_S2: pass=631 fail=0 fd_delta=0
+[PASS] b000028_t2_camera_torch_deadlock (asan_ubsan_lsan): TEST_B000028_T2_CAMERA_TORCH_DEADLOCK pass=252 fail=0 fd_delta=0
+[PASS] cam_wave_c1_full_engine (asan_ubsan_lsan): WAVE_C1_FULL_ENGINE_SUMMARY pass=285 fail=0 fd_delta=0
+[PASS] cam_s1_s2_aidl_backend (tsan): TEST_B000027_T2_CAM_S1_S2: pass=631 fail=0 fd_delta=0
+[PASS] b000028_t2_camera_torch_deadlock (tsan): TEST_B000028_T2_CAMERA_TORCH_DEADLOCK pass=252 fail=0 fd_delta=0
+[PASS] cam_wave_c1_full_engine (tsan): WAVE_C1_FULL_ENGINE_SUMMARY pass=285 fail=0 fd_delta=0
+[PASS] ARM64 dijun_camera_daemon R1==R2 sha256=7a9abfd53257c029... size=342968 BTI=1 PAC=1 test_exports=0
+[PASS] ARM64 xring_cam_arbiter_stub R1==R2 sha256=d44cc40ff58c1782... size=366000 BTI=1 PAC=1 test_exports=0
+[PASS] ARM64 xring_cam_host R1==R2 sha256=552bf18209f65c6a... size=607264 BTI=1 PAC=1 test_exports=0
+CAM_S2_BUILD_AND_3MODE_GATE=PASS
+
+### Extra Existing Regression Suites (b000043 + b000044) 3-Mode Post R1-Fix Re-Run:
+[PASS] b000043_b43_3 (normal): RESULT: pass=169 fail=0 fd_delta=0
+[PASS] b000043_b43_3 (asan): RESULT: pass=169 fail=0 fd_delta=0
+[PASS] b000043_b43_3 (tsan): RESULT: pass=169 fail=0 fd_delta=0
+[PASS] b000044_b44_2 (normal): TEST_B000044_B44_2_CAMERA_3FIXES: pass=116 fail=0 fd_delta=0
+[PASS] b000044_b44_2 (asan): TEST_B000044_B44_2_CAMERA_3FIXES: pass=116 fail=0 fd_delta=0
+[PASS] b000044_b44_2 (tsan): TEST_B000044_B44_2_CAMERA_3FIXES: pass=116 fail=0 fd_delta=0
+EXTRA_REG_FINAL_3MODE=PASS
+
+## [SECTION 4] ARM64 R1==R2 FULL SHA256 & HARDENING SUMMARY
+7a9abfd53257c02936315163be13e35cf601fed03ccd415b19eaf1b5f76e4702  dijun_camera_daemon (342968 B, ohos_musl_pie, BTI=1, PAC=1, RWX=0, HOME_LEAK=0, TEST_EXPORTS=0, R1==R2)
+d44cc40ff58c17824abae0575ddfe3e21f4284a71471b434f1b81978dd3a307a  xring_cam_arbiter_stub (366000 B, ohos_musl_pie, BTI=1, PAC=1, RWX=0, HOME_LEAK=0, TEST_EXPORTS=0, R1==R2)
+552bf18209f65c6a90f481f67409038947280ce12fb58c7b22cbf1a166adce3f  xring_cam_host (607264 B, bionic_pie, BTI=1, PAC=1, RWX=0, HOME_LEAK=0, TEST_EXPORTS=0, R1==R2)
+
+## [SECTION 5] SELINUX 18-CIL STRICT NO-N 4-VARIANT & AVTAB GATE (neverallow +0, camera_service connectto ALLOW)
+wave_c1_cil: bsp/camera-daemon/selinux/selinux_delta_wave_c1_cam_ext_ctrl.cil (sha256=052d54233a308c8029a97e72010e61c7ab1535f168a98a9a0014bb316b855b4c)
+[PASS] Static CIL hygiene (0 dontaudit, 0 typepermissive, 0 wildcard, 0 dac_override): selinux_delta_r8r10_camera_provider.cil
+[PASS] Static CIL hygiene (0 dontaudit, 0 typepermissive, 0 wildcard, 0 dac_override): selinux_delta_wave_c1_cam_ext_ctrl.cil
+[INFO] Aligned to b000026 17-CIL joint stack (16 repo CILs + bootanim_audio_delta = 17 deltas)
+[PASS] Strict NO-N 17-CIL Retail: base=371/27 -> pre16=371/27 -> post17=371/27 (+0/+0, headers_sha256 equal)
+[PASS] Strict NO-N 17-CIL Dev:    base=645/37 -> pre16=645/37 -> post17=645/37 (+0/+0, headers_sha256 equal)
+[PASS] 17-CIL 4-Variant Compile (R1==R2 & split==merged):
+  policy.31                   : 2bb418fb544dc372e13bfa61cd55a83fd8cab3860c1f99d93a29bd3b10deee96 (3404930 B)
+  policy.31.nodontaudit       : f27b4644233a76b51dada190d8af38a4b73b4ccec49c4f5f4c620b444e4acc94 (3389408 B)
+  developer_policy            : 340a0816a31dd78864dc8de839ab3d35f6007ba142ba5c95d55b3d185e14a7da (3689979 B)
+  developer_policy.nodontaudit: bff6382bdf1fe509d98b66def6387366d94a98feaff497eb3c7f817d4a224999 (3674073 B)
+[PASS] AVTAB 17-CIL (policy.31): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+[PASS] AVTAB 17-CIL (policy.31.nodontaudit): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+[PASS] AVTAB 17-CIL (developer_policy): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+[PASS] AVTAB 17-CIL (developer_policy.nodontaudit): POS=107/107 ALLOW, NEG=32/32 DENY, MUST_DENY=87/87 DENY
+CAM_S1_SELINUX_17CIL_4VARIANT_GATE=PASS
+
+### Verbatim AVTAB Policy.31 Wave C1 Socket Tuples (including camera_service connectto):
+=== VARIANT: policy.31 (3404930 B, sha256=2bb418fb544dc372e13bfa61cd55a83fd8cab3860c1f99d93a29bd3b10deee96) ===
+[POS] Q cameradaemon dijun_cam_ext_ctrl_socket sock_file create - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q cameradaemon dijun_cam_ext_ctrl_socket sock_file unlink - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q cameradaemon dijun_cam_ext_ctrl_socket sock_file write - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q cameradaemon dijun_cam_ext_ctrl_socket sock_file setattr - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_service dijun_cam_ext_ctrl_socket sock_file write - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_service dijun_cam_ext_ctrl_socket sock_file open - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_host dijun_cam_ext_ctrl_socket sock_file write - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q dijun_sidecar_cam dijun_cam_ext_ctrl_socket sock_file write - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_service cameradaemon unix_stream_socket connectto - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_service cameradaemon unix_stream_socket read - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_service cameradaemon unix_stream_socket write - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q camera_host cameradaemon unix_stream_socket connectto - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[POS] Q dijun_sidecar_cam cameradaemon unix_stream_socket connectto - -> ALLOW av=1 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q normal_hap dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q system_basic_hap dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q sh dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q hdcd dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q audio_host dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q riladapter_host dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q dijun_anco_container dijun_cam_ext_ctrl_socket sock_file write - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q normal_hap cameradaemon unix_stream_socket connectto - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q sh cameradaemon unix_stream_socket connectto - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+[NEG] Q dijun_anco_container cameradaemon unix_stream_socket connectto - -> DENY av=0 has_x=0 xhit=0 da=0 xda=0
+
+## [SECTION 6] ANTI-DRIFT GATE (P0-4) VERBATIM OUTPUT
+$ PYTHONDONTWRITEBYTECODE=1 python3 -B research/ledger/run_anti_drift_gate.py
+[ANTI_DRIFT_GATE_PASS] rc=0
+  drift_check: rc=0 status=PASS violations=0 warnings=0 errors=0
+  render_and_validate: rc=0 [CHECK_OK] schema=dijun-issue-ledger/v1 active_build=b000044 issues=77 (OPEN=12, LIVE_REPRODUCED=23, ROOT_CAUSED=9, PACKED=23, LIVE_ACCEPTED=9, REVOKED=1)
+[CHECK_RENDERED_OK] ISSUES-SUMMARY.md matches deterministic render
+
+## [SECTION 7] R1-FIX GIT DIFF STAT, HYGIENE & R6 TRACK-1 ANTI-CONFLICT PROOF
+bsp/camera-daemon/scripts/build_and_gate_cam_s2_arm64.py         |   7 +-
+bsp/camera-daemon/scripts/verify_cam_s1_selinux_gate.py          |   5 +-
+bsp/camera-daemon/selinux/selinux_delta_wave_c1_cam_ext_ctrl.cil |   2 +
+bsp/camera-daemon/src/cam/src/cam_backend_router.cpp             |  74 +-
+bsp/camera-daemon/src/cam/src/cam_backend_router.h               |  15 +
+bsp/camera-daemon/src/cam/src/cam_ext_ctrl_uds.cpp               |  91 ++-
+bsp/camera-daemon/src/cam/src/cam_ext_ctrl_uds.h                 |   6 +
+bsp/camera-daemon/src/cam/src/cam_hfr_slmt_pipeline.cpp          | 200 ++++-
+bsp/camera-daemon/src/cam/src/cam_hfr_slmt_pipeline.h            |  75 ++
+bsp/camera-daemon/src/cam/src/cam_server_core.cpp                |  19 +-
+bsp/camera-daemon/src/cam/src/dijun_camera_daemon.cpp            | 784 +++++++++++++++----
+bsp/camera-daemon/src/cam/src/os4_aidl_hal_backend.cpp           | 221 +++++-
+bsp/camera-daemon/src/cam/src/os4_aidl_hal_backend.h             |  21 +-
+bsp/camera-daemon/tests/test_cam_wave_c1_full_engine.cpp         | 869 +++++++++++++++++++--
+(+ docs/WAVE_C1_REPORT.md, docs/wave_c1_evidence.txt refreshed)
+
+R6 Track-1 anti-conflict checks:
+  jpeg_encoder.cpp diff lines: 0
+  os4_aidl_hal_backend.cpp ResolveVideoStabilizationSessionMode (1080p60) overlap: 0
+  os4_aidl_hal_backend.cpp 50MP 64MiB BLOB block overlap: 0
+Hygiene checks across ALL Wave C1 touched files:
+  host_home_path_hits: 0
+  middle_dot_u00b7_u30fb_hits: 0

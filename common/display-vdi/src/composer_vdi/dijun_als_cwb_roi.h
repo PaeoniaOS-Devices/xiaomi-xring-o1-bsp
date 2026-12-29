@@ -37,9 +37,10 @@ extern "C" {
 
 #define DIJUN_ALS_CWB_MAGIC             0x43574231u /* 'CWB1' */
 #define DIJUN_ALS_CWB_VERSION           1u
-#define DIJUN_ALS_CWB_FLAG_VALID        (1u << 0)
-#define DIJUN_ALS_CWB_FLAG_SRC_LINEAR   (1u << 1)
-#define DIJUN_ALS_CWB_FLAG_SRC_WB       (1u << 2)
+#define DIJUN_ALS_CWB_FLAG_VALID          (1u << 0)
+#define DIJUN_ALS_CWB_FLAG_SRC_LINEAR     (1u << 1)
+#define DIJUN_ALS_CWB_FLAG_SRC_WB         (1u << 2)
+#define DIJUN_ALS_CWB_FLAG_LOW_DBV_SCALED (1u << 3)
 
 #define DIJUN_ALS_CWB_ROI_PATH          "/data/vendor/dijun/als_cwb_roi.bin"
 #define DIJUN_ALS_CWB_ROI_ENV_PATH      "DIJUN_ALS_CWB_ROI_PATH"
@@ -55,11 +56,24 @@ extern "C" {
 #define DIJUN_ALS_CWB_RADIUS_MAX        128u
 #define DIJUN_ALS_CWB_DBV_MAX           16383u
 #define DIJUN_ALS_CWB_Q16_ONE           65536u
+#define DIJUN_ALS_CWB_Q12_ONE           4096
 #define DIJUN_ALS_CWB_PAGE_BYTES        4096u
 #define DIJUN_ALS_CWB_MIN_INTERVAL_NS   100000000ULL /* 100 ms -> <= 10 Hz */
 #define DIJUN_ALS_CWB_STALE_TIMEOUT_NS  500000000ULL /* 500 ms */
 #define DIJUN_ALS_CWB_RETRY_COOLDOWN_NS 2000000000ULL
 #define DIJUN_ALS_CWB_MAX_JANK_STREAK   2u
+
+/* P1-10 low-DBV anti-black-crush & 4ch OLED crosstalk compensation parameters */
+#define DIJUN_ALS_CWB_LOW_DBV_KNEE_DEFAULT      512u  /* ~3.1% of 16383 DBV */
+#define DIJUN_ALS_CWB_LOW_DBV_KNEE_MIN          64u
+#define DIJUN_ALS_CWB_LOW_DBV_KNEE_MAX          4096u
+#define DIJUN_ALS_CWB_LOW_DBV_MIN_GAIN_Q16      4096u /* 1/16 floor at DBV=1 */
+#define DIJUN_ALS_CWB_LEAK_CAP_PM_DEFAULT       850u  /* <= 85.0% max subtraction ratio */
+#define DIJUN_ALS_CWB_LEAK_CAP_PM_MIN           100u
+#define DIJUN_ALS_CWB_LEAK_CAP_PM_MAX           950u
+#define DIJUN_ALS_CWB_EMA_NUM_DEFAULT           3u    /* 3/4 current + 1/4 prev in low-DBV */
+#define DIJUN_ALS_CWB_EMA_DEN                   4u
+#define DIJUN_ALS_CWB_MIN_AMBIENT_FLOOR_DEFAULT 1u    /* >= 1 count residual ambient floor */
 
 #define DIJUN_ALS_CWB_DMABUF_SYNC_IOCTL 0x40086200ul
 #define DIJUN_ALS_CWB_DMABUF_SYNC_READ  (1ULL << 0)
@@ -102,6 +116,46 @@ struct dijun_als_roi_rgb_sample {
 	uint16_t pad;
 };
 
+struct dijun_als_roi_conf_v1 {
+	uint8_t enable;
+	uint8_t anti_crush;
+	uint8_t matrix_comp;
+	uint8_t low_dbv_ema_num;
+	uint16_t center_x;
+	uint16_t center_y;
+	uint16_t radius_px;
+	uint16_t low_dbv_knee;
+	uint16_t leak_cap_permille;
+	uint16_t pad;
+};
+
+struct dijun_als_4ch_raw {
+	uint32_t c;
+	uint32_t r;
+	uint32_t g;
+	uint32_t b;
+};
+
+struct dijun_als_4ch_matrix_q12 {
+	/* Row 0=C, 1=R, 2=G, 3=B; Col 0=OLED_R, 1=OLED_G, 2=OLED_B in Q12 counts @ full white DBV_MAX */
+	int32_t coeff[4][3];
+	uint16_t leak_cap_permille;
+	uint16_t low_dbv_knee;
+	uint32_t min_ambient_floor;
+	uint8_t anti_crush_en;
+	uint8_t matrix_comp_en;
+	uint16_t pad;
+};
+
+struct dijun_als_4ch_comp_out {
+	struct dijun_als_4ch_raw comp;
+	struct dijun_als_4ch_raw est_leak;
+	uint32_t low_dbv_gain_q16;
+	uint8_t applied;
+	uint8_t clamped_mask; /* bit0=C, bit1=R, bit2=G, bit3=B anti-black-crush engaged */
+	uint16_t pad;
+};
+
 /* Optional WB/readback fallback callback for AFBC or multi-layer GPU-composed frames */
 typedef int (*dijun_als_roi_wb_readback_fn)(void *user,
 	uint32_t center_x, uint32_t center_y, uint32_t radius_px,
@@ -118,7 +172,16 @@ struct dijun_als_roi_producer {
 	uint16_t center_x;
 	uint16_t center_y;
 	uint16_t radius_px;
-	uint16_t pad0;
+	uint16_t low_dbv_knee;
+	uint16_t leak_cap_permille;
+	uint8_t anti_crush_en;
+	uint8_t matrix_comp_en;
+	uint8_t low_dbv_ema_num;
+	uint8_t has_prev_low_dbv;
+	uint16_t pad1;
+	uint32_t prev_lin_r_q16;
+	uint32_t prev_lin_g_q16;
+	uint32_t prev_lin_b_q16;
 	uint64_t last_sample_ns;
 	uint64_t last_open_try_ns;
 	uint64_t last_conf_poll_ns;
@@ -128,6 +191,7 @@ struct dijun_als_roi_producer {
 	uint32_t afbc_failclosed_count;
 	uint32_t wb_fallback_count;
 	uint32_t open_error_count;
+	uint32_t low_dbv_damped_count;
 	dijun_als_roi_wb_readback_fn wb_cb;
 	void *wb_user;
 };
@@ -558,6 +622,191 @@ static inline int dijun_als_roi_sample_dmabuf_fd(int dmabuf_fd, uint64_t modifie
 	return rc;
 }
 
+static inline void dijun_als_roi_conf_init_default(struct dijun_als_roi_conf_v1 *cfg)
+{
+	if (cfg == NULL)
+		return;
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->enable = 0u;
+	cfg->anti_crush = 1u;
+	cfg->matrix_comp = 1u;
+	cfg->low_dbv_ema_num = DIJUN_ALS_CWB_EMA_NUM_DEFAULT;
+	cfg->center_x = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
+	cfg->center_y = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
+	cfg->radius_px = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+	cfg->low_dbv_knee = DIJUN_ALS_CWB_LOW_DBV_KNEE_DEFAULT;
+	cfg->leak_cap_permille = DIJUN_ALS_CWB_LEAK_CAP_PM_DEFAULT;
+}
+
+/* Pure-integer C1 smoothstep low-DBV leakage roll-off curve in Q16 [0..65536].
+ * High/normal DBV (>= low_dbv_knee) or anti_crush_en==0 returns exact 65536 (1.0x).
+ * Dark screen (dbv_raw==0) returns 0. Low-DBV (0 < dbv < knee) rolls smoothly from
+ * DIJUN_ALS_CWB_LOW_DBV_MIN_GAIN_Q16 up to 65536 to prevent dark-scene over-subtraction. */
+static inline uint32_t dijun_als_low_dbv_gain_q16(uint32_t dbv_raw,
+	uint32_t low_dbv_knee, int anti_crush_en)
+{
+	uint64_t t_q16;
+	uint64_t t2_q16;
+	uint64_t smooth_q16;
+	uint64_t span_q16;
+	uint64_t gain;
+
+	if (dbv_raw == 0u)
+		return 0u;
+	if (!anti_crush_en || low_dbv_knee == 0u || dbv_raw >= low_dbv_knee)
+		return DIJUN_ALS_CWB_Q16_ONE;
+	t_q16 = ((uint64_t)dbv_raw << 16) / (uint64_t)low_dbv_knee;
+	if (t_q16 > DIJUN_ALS_CWB_Q16_ONE)
+		t_q16 = DIJUN_ALS_CWB_Q16_ONE;
+	t2_q16 = (t_q16 * t_q16) >> 16;
+	smooth_q16 = (t2_q16 * ((3ULL * (uint64_t)DIJUN_ALS_CWB_Q16_ONE) - (2ULL * t_q16))) >> 16;
+	if (smooth_q16 > DIJUN_ALS_CWB_Q16_ONE)
+		smooth_q16 = DIJUN_ALS_CWB_Q16_ONE;
+	span_q16 = (uint64_t)(DIJUN_ALS_CWB_Q16_ONE - DIJUN_ALS_CWB_LOW_DBV_MIN_GAIN_Q16);
+	gain = (uint64_t)DIJUN_ALS_CWB_LOW_DBV_MIN_GAIN_Q16 +
+	       ((span_q16 * smooth_q16 + 32768ULL) >> 16);
+	if (gain > DIJUN_ALS_CWB_Q16_ONE)
+		gain = DIJUN_ALS_CWB_Q16_ONE;
+	return (uint32_t)gain;
+}
+
+/* Default dijun TCS3720 under-display 4ch (C/R/G/B) spectral crosstalk matrix (Q12 counts @ DBV_MAX).
+ * Diagonal terms dominate R/G/B while bounded off-diagonal terms model narrow-band OLED bleed. */
+static inline void dijun_als_4ch_matrix_init_dijun_default(struct dijun_als_4ch_matrix_q12 *mat)
+{
+	if (mat == NULL)
+		return;
+	memset(mat, 0, sizeof(*mat));
+	/* Clear channel receives broadband weighted R+G+B OLED leakage */
+	mat->coeff[0][0] = 1126 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[0][1] = 2867 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[0][2] =  614 * DIJUN_ALS_CWB_Q12_ONE;
+	/* Red channel: dominant R + slight G spectral skirt + minor B tail */
+	mat->coeff[1][0] = 1480 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[1][1] =  192 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[1][2] =   24 * DIJUN_ALS_CWB_Q12_ONE;
+	/* Green channel: slight R skirt + dominant G + moderate B overlap */
+	mat->coeff[2][0] =  144 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[2][1] = 2240 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[2][2] =  224 * DIJUN_ALS_CWB_Q12_ONE;
+	/* Blue channel: minor R tail + moderate G overlap + dominant B */
+	mat->coeff[3][0] =   16 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[3][1] =  256 * DIJUN_ALS_CWB_Q12_ONE;
+	mat->coeff[3][2] = 1024 * DIJUN_ALS_CWB_Q12_ONE;
+
+	mat->leak_cap_permille = DIJUN_ALS_CWB_LEAK_CAP_PM_DEFAULT;
+	mat->low_dbv_knee = DIJUN_ALS_CWB_LOW_DBV_KNEE_DEFAULT;
+	mat->min_ambient_floor = DIJUN_ALS_CWB_MIN_AMBIENT_FLOOR_DEFAULT;
+	mat->anti_crush_en = 1u;
+	mat->matrix_comp_en = 1u;
+}
+
+/* Pure-integer 4ch (C/R/G/B) OLED crosstalk subtraction with low-DBV anti-black-crush clamp.
+ * Fail-Closed: invalid/stale ROI or matrix_comp_en==0 returns raw counts unchanged (applied=0). */
+static inline int dijun_als_4ch_compensate(const struct dijun_als_4ch_raw *raw,
+	const struct dijun_als_cwb_roi_v1 *roi,
+	const struct dijun_als_4ch_matrix_q12 *mat,
+	struct dijun_als_4ch_comp_out *out)
+{
+	uint32_t raw_arr[4];
+	uint32_t comp_arr[4];
+	uint32_t leak_arr[4];
+	uint64_t dbv_q16;
+	uint32_t low_gain_q16;
+	uint64_t eff_scale_q16;
+	uint32_t cap_pm;
+	int ch;
+
+	if (raw == NULL || out == NULL)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	out->comp = *raw;
+	out->low_dbv_gain_q16 = DIJUN_ALS_CWB_Q16_ONE;
+
+	if (roi == NULL || mat == NULL || mat->matrix_comp_en == 0u)
+		return 0;
+	if (!dijun_als_cwb_record_struct_valid(roi) ||
+	    (roi->flags & DIJUN_ALS_CWB_FLAG_VALID) == 0u)
+		return 0;
+
+	raw_arr[0] = raw->c;
+	raw_arr[1] = raw->r;
+	raw_arr[2] = raw->g;
+	raw_arr[3] = raw->b;
+
+	dbv_q16 = ((uint64_t)roi->dbv_raw << 16) / (uint64_t)DIJUN_ALS_CWB_DBV_MAX;
+	if (dbv_q16 > DIJUN_ALS_CWB_Q16_ONE)
+		dbv_q16 = DIJUN_ALS_CWB_Q16_ONE;
+	if ((roi->flags & DIJUN_ALS_CWB_FLAG_LOW_DBV_SCALED) != 0u) {
+		/* Producer already applied low-DBV gain scaling; prevent gain^2 attenuation. */
+		low_gain_q16 = DIJUN_ALS_CWB_Q16_ONE;
+	} else {
+		low_gain_q16 = dijun_als_low_dbv_gain_q16(roi->dbv_raw, mat->low_dbv_knee,
+			mat->anti_crush_en != 0u ? 1 : 0);
+	}
+	out->low_dbv_gain_q16 = low_gain_q16;
+	eff_scale_q16 = (dbv_q16 * (uint64_t)low_gain_q16 + 32768ULL) >> 16;
+
+	cap_pm = mat->leak_cap_permille;
+	if (cap_pm < DIJUN_ALS_CWB_LEAK_CAP_PM_MIN)
+		cap_pm = DIJUN_ALS_CWB_LEAK_CAP_PM_MIN;
+	if (cap_pm > DIJUN_ALS_CWB_LEAK_CAP_PM_MAX)
+		cap_pm = DIJUN_ALS_CWB_LEAK_CAP_PM_MAX;
+
+	for (ch = 0; ch < 4; ch++) {
+		int64_t acc_q28 =
+			(int64_t)mat->coeff[ch][0] * (int64_t)roi->lin_r_q16 +
+			(int64_t)mat->coeff[ch][1] * (int64_t)roi->lin_g_q16 +
+			(int64_t)mat->coeff[ch][2] * (int64_t)roi->lin_b_q16;
+		uint64_t full_dbv_leak;
+		uint64_t est_leak;
+		uint64_t sub;
+
+		if (acc_q28 <= 0) {
+			full_dbv_leak = 0ULL;
+		} else {
+			/* Shift right by 28 (Q12 coeff * Q16 linear RGB) with rounding */
+			full_dbv_leak = ((uint64_t)acc_q28 + (1ULL << 27)) >> 28;
+		}
+		est_leak = (full_dbv_leak * eff_scale_q16 + 32768ULL) >> 16;
+		if (est_leak > 0xFFFFFFFFULL)
+			est_leak = 0xFFFFFFFFULL;
+		leak_arr[ch] = (uint32_t)est_leak;
+
+		sub = est_leak;
+		if (mat->anti_crush_en != 0u) {
+			uint64_t max_sub = ((uint64_t)raw_arr[ch] * (uint64_t)cap_pm) / 1000ULL;
+			if (sub > max_sub) {
+				sub = max_sub;
+				out->clamped_mask |= (uint8_t)(1u << ch);
+			}
+			if (raw_arr[ch] > 0u && mat->min_ambient_floor > 0u) {
+				uint32_t floor_v = (raw_arr[ch] > mat->min_ambient_floor) ?
+					mat->min_ambient_floor : raw_arr[ch];
+				uint64_t floor_cap = (uint64_t)(raw_arr[ch] - floor_v);
+				if (sub > floor_cap) {
+					sub = floor_cap;
+					out->clamped_mask |= (uint8_t)(1u << ch);
+				}
+			}
+		} else if (sub > (uint64_t)raw_arr[ch]) {
+			sub = (uint64_t)raw_arr[ch];
+		}
+		comp_arr[ch] = (uint32_t)((uint64_t)raw_arr[ch] - sub);
+	}
+
+	out->comp.c = comp_arr[0];
+	out->comp.r = comp_arr[1];
+	out->comp.g = comp_arr[2];
+	out->comp.b = comp_arr[3];
+	out->est_leak.c = leak_arr[0];
+	out->est_leak.r = leak_arr[1];
+	out->est_leak.g = leak_arr[2];
+	out->est_leak.b = leak_arr[3];
+	out->applied = 1u;
+	return 0;
+}
+
 static inline void dijun_als_roi_producer_init(struct dijun_als_roi_producer *p)
 {
 	if (p == NULL)
@@ -566,6 +815,11 @@ static inline void dijun_als_roi_producer_init(struct dijun_als_roi_producer *p)
 	p->center_x = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
 	p->center_y = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
 	p->radius_px = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+	p->low_dbv_knee = DIJUN_ALS_CWB_LOW_DBV_KNEE_DEFAULT;
+	p->leak_cap_permille = DIJUN_ALS_CWB_LEAK_CAP_PM_DEFAULT;
+	p->anti_crush_en = 1u;
+	p->matrix_comp_en = 1u;
+	p->low_dbv_ema_num = DIJUN_ALS_CWB_EMA_NUM_DEFAULT;
 }
 
 static inline const char *dijun_als_roi_resolve_shm_path(const struct dijun_als_roi_producer *p)
@@ -580,8 +834,8 @@ static inline const char *dijun_als_roi_resolve_shm_path(const struct dijun_als_
 	return DIJUN_ALS_CWB_ROI_PATH;
 }
 
-static inline int dijun_als_roi_parse_conf_file(const char *path, uint8_t *out_enable,
-	uint16_t *io_cx, uint16_t *io_cy, uint16_t *io_radius)
+static inline int dijun_als_roi_parse_conf_file_ex(const char *path,
+	struct dijun_als_roi_conf_v1 *io_cfg)
 {
 	char buf[512];
 	struct stat st;
@@ -589,7 +843,7 @@ static inline int dijun_als_roi_parse_conf_file(const char *path, uint8_t *out_e
 	int fd;
 	char *line;
 
-	if (path == NULL || path[0] != '/')
+	if (path == NULL || path[0] != '/' || io_cfg == NULL)
 		return -EINVAL;
 	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0)
@@ -612,26 +866,74 @@ static inline int dijun_als_roi_parse_conf_file(const char *path, uint8_t *out_e
 		while (*line == ' ' || *line == '\t' || *line == '\r')
 			line++;
 		if (*line != '\0' && *line != '#') {
-			if (strncmp(line, "enable=", 7u) == 0 && out_enable != NULL) {
-				*out_enable = (line[7] == '1') ? 1u : 0u;
-			} else if (strncmp(line, "center_x=", 9u) == 0 && io_cx != NULL) {
+			if (strncmp(line, "enable=", 7u) == 0) {
+				io_cfg->enable = (line[7] == '1') ? 1u : 0u;
+			} else if (strncmp(line, "center_x=", 9u) == 0) {
 				unsigned long v = strtoul(line + 9, NULL, 10);
 				if (v > 0ul && v < 4096ul)
-					*io_cx = (uint16_t)v;
-			} else if (strncmp(line, "center_y=", 9u) == 0 && io_cy != NULL) {
+					io_cfg->center_x = (uint16_t)v;
+			} else if (strncmp(line, "center_y=", 9u) == 0) {
 				unsigned long v = strtoul(line + 9, NULL, 10);
 				if (v > 0ul && v < 8192ul)
-					*io_cy = (uint16_t)v;
-			} else if (strncmp(line, "radius_px=", 10u) == 0 && io_radius != NULL) {
+					io_cfg->center_y = (uint16_t)v;
+			} else if (strncmp(line, "radius_px=", 10u) == 0) {
 				unsigned long v = strtoul(line + 10, NULL, 10);
 				if (v >= DIJUN_ALS_CWB_RADIUS_MIN && v <= DIJUN_ALS_CWB_RADIUS_MAX)
-					*io_radius = (uint16_t)v;
+					io_cfg->radius_px = (uint16_t)v;
+			} else if (strncmp(line, "anti_crush=", 11u) == 0) {
+				io_cfg->anti_crush = (line[11] == '1') ? 1u : 0u;
+			} else if (strncmp(line, "matrix_comp=", 12u) == 0) {
+				io_cfg->matrix_comp = (line[12] == '1') ? 1u : 0u;
+			} else if (strncmp(line, "low_dbv_knee=", 13u) == 0) {
+				unsigned long v = strtoul(line + 13, NULL, 10);
+				if (v >= DIJUN_ALS_CWB_LOW_DBV_KNEE_MIN &&
+				    v <= DIJUN_ALS_CWB_LOW_DBV_KNEE_MAX)
+					io_cfg->low_dbv_knee = (uint16_t)v;
+			} else if (strncmp(line, "leak_cap_permille=", 18u) == 0) {
+				unsigned long v = strtoul(line + 18, NULL, 10);
+				if (v >= DIJUN_ALS_CWB_LEAK_CAP_PM_MIN &&
+				    v <= DIJUN_ALS_CWB_LEAK_CAP_PM_MAX)
+					io_cfg->leak_cap_permille = (uint16_t)v;
+			} else if (strncmp(line, "low_dbv_ema_num=", 16u) == 0) {
+				unsigned long v = strtoul(line + 16, NULL, 10);
+				if (v >= 1ul && v <= (unsigned long)DIJUN_ALS_CWB_EMA_DEN)
+					io_cfg->low_dbv_ema_num = (uint8_t)v;
 			}
 		}
 		if (eol == NULL)
 			break;
 		line = eol;
 	}
+	return 0;
+}
+
+static inline int dijun_als_roi_parse_conf_file(const char *path, uint8_t *out_enable,
+	uint16_t *io_cx, uint16_t *io_cy, uint16_t *io_radius)
+{
+	struct dijun_als_roi_conf_v1 cfg;
+	int rc;
+
+	dijun_als_roi_conf_init_default(&cfg);
+	if (out_enable != NULL)
+		cfg.enable = *out_enable;
+	if (io_cx != NULL && *io_cx > 0u)
+		cfg.center_x = *io_cx;
+	if (io_cy != NULL && *io_cy > 0u)
+		cfg.center_y = *io_cy;
+	if (io_radius != NULL && *io_radius > 0u)
+		cfg.radius_px = *io_radius;
+
+	rc = dijun_als_roi_parse_conf_file_ex(path, &cfg);
+	if (rc != 0)
+		return rc;
+	if (out_enable != NULL)
+		*out_enable = cfg.enable;
+	if (io_cx != NULL)
+		*io_cx = cfg.center_x;
+	if (io_cy != NULL)
+		*io_cy = cfg.center_y;
+	if (io_radius != NULL)
+		*io_radius = cfg.radius_px;
 	return 0;
 }
 
@@ -649,21 +951,24 @@ static inline int dijun_als_roi_is_enabled(struct dijun_als_roi_producer *p, uin
 	if (p->last_conf_poll_ns == 0ULL ||
 	    (now_ns >= p->last_conf_poll_ns &&
 	     (now_ns - p->last_conf_poll_ns) >= DIJUN_ALS_CWB_RETRY_COOLDOWN_NS)) {
-		uint8_t en = 0u;
-		uint16_t cx = DIJUN_ALS_CWB_CENTER_X_DEFAULT;
-		uint16_t cy = DIJUN_ALS_CWB_CENTER_Y_DEFAULT;
-		uint16_t rad = DIJUN_ALS_CWB_RADIUS_DEFAULT;
+		struct dijun_als_roi_conf_v1 cfg;
 
+		dijun_als_roi_conf_init_default(&cfg);
 		p->last_conf_poll_ns = now_ns > 0ULL ? now_ns : 1ULL;
 		if (p->conf_path_override[0] == '/') {
-			(void)dijun_als_roi_parse_conf_file(p->conf_path_override, &en, &cx, &cy, &rad);
-		} else if (dijun_als_roi_parse_conf_file(DIJUN_ALS_CWB_ROI_CONF_PATH, &en, &cx, &cy, &rad) != 0) {
-			(void)dijun_als_roi_parse_conf_file(DIJUN_ALS_CWB_ROI_RO_CONF_PATH, &en, &cx, &cy, &rad);
+			(void)dijun_als_roi_parse_conf_file_ex(p->conf_path_override, &cfg);
+		} else if (dijun_als_roi_parse_conf_file_ex(DIJUN_ALS_CWB_ROI_CONF_PATH, &cfg) != 0) {
+			(void)dijun_als_roi_parse_conf_file_ex(DIJUN_ALS_CWB_ROI_RO_CONF_PATH, &cfg);
 		}
-		p->conf_enabled = en;
-		p->center_x = cx;
-		p->center_y = cy;
-		p->radius_px = rad;
+		p->conf_enabled = cfg.enable;
+		p->center_x = cfg.center_x;
+		p->center_y = cfg.center_y;
+		p->radius_px = cfg.radius_px;
+		p->anti_crush_en = cfg.anti_crush;
+		p->matrix_comp_en = cfg.matrix_comp;
+		p->low_dbv_knee = cfg.low_dbv_knee;
+		p->leak_cap_permille = cfg.leak_cap_permille;
+		p->low_dbv_ema_num = cfg.low_dbv_ema_num;
 	}
 	return p->conf_enabled != 0u ? 1 : 0;
 }
@@ -734,6 +1039,7 @@ static inline void dijun_als_roi_invalidate(struct dijun_als_roi_producer *p, ui
 	rec.mono_ts_ns = now_ns;
 	dijun_als_cwb_write_seqlock(p->shm_page, &rec);
 	p->last_valid = 0u;
+	p->has_prev_low_dbv = 0u;
 	p->invalidate_count++;
 }
 
@@ -747,6 +1053,7 @@ static inline void dijun_als_roi_producer_fini(struct dijun_als_roi_producer *p,
 		p->shm_page = NULL;
 	}
 	p->last_valid = 0u;
+	p->has_prev_low_dbv = 0u;
 	p->last_sample_ns = 0ULL;
 	p->last_open_try_ns = 0ULL;
 }
@@ -809,9 +1116,50 @@ static inline int dijun_als_roi_producer_on_frame(struct dijun_als_roi_producer 
 	rec.radius_px = p->radius_px;
 	rec.dbv_raw = (uint16_t)(dbv_raw > DIJUN_ALS_CWB_DBV_MAX ? DIJUN_ALS_CWB_DBV_MAX : dbv_raw);
 	rec.mono_ts_ns = now_ns;
-	rec.lin_r_q16 = smp.lin_r_q16;
-	rec.lin_g_q16 = smp.lin_g_q16;
-	rec.lin_b_q16 = smp.lin_b_q16;
+	{
+		uint32_t out_r = smp.lin_r_q16;
+		uint32_t out_g = smp.lin_g_q16;
+		uint32_t out_b = smp.lin_b_q16;
+		uint32_t knee = (p->low_dbv_knee >= DIJUN_ALS_CWB_LOW_DBV_KNEE_MIN) ?
+			p->low_dbv_knee : DIJUN_ALS_CWB_LOW_DBV_KNEE_DEFAULT;
+
+		if (p->anti_crush_en != 0u && rec.dbv_raw > 0u && rec.dbv_raw < knee) {
+			uint32_t gain = dijun_als_low_dbv_gain_q16(rec.dbv_raw, knee, 1);
+			uint32_t ema_n = p->low_dbv_ema_num;
+
+			out_r = (uint32_t)(((uint64_t)out_r * (uint64_t)gain + 32768ULL) >> 16);
+			out_g = (uint32_t)(((uint64_t)out_g * (uint64_t)gain + 32768ULL) >> 16);
+			out_b = (uint32_t)(((uint64_t)out_b * (uint64_t)gain + 32768ULL) >> 16);
+			if (ema_n < 1u || ema_n > DIJUN_ALS_CWB_EMA_DEN)
+				ema_n = DIJUN_ALS_CWB_EMA_NUM_DEFAULT;
+			if (p->has_prev_low_dbv != 0u && ema_n < DIJUN_ALS_CWB_EMA_DEN) {
+				uint32_t inv_n = DIJUN_ALS_CWB_EMA_DEN - ema_n;
+				out_r = (uint32_t)(((uint64_t)out_r * ema_n +
+					(uint64_t)p->prev_lin_r_q16 * inv_n +
+					(DIJUN_ALS_CWB_EMA_DEN / 2u)) / DIJUN_ALS_CWB_EMA_DEN);
+				out_g = (uint32_t)(((uint64_t)out_g * ema_n +
+					(uint64_t)p->prev_lin_g_q16 * inv_n +
+					(DIJUN_ALS_CWB_EMA_DEN / 2u)) / DIJUN_ALS_CWB_EMA_DEN);
+				out_b = (uint32_t)(((uint64_t)out_b * ema_n +
+					(uint64_t)p->prev_lin_b_q16 * inv_n +
+					(DIJUN_ALS_CWB_EMA_DEN / 2u)) / DIJUN_ALS_CWB_EMA_DEN);
+			}
+			if (out_r > DIJUN_ALS_CWB_Q16_ONE) out_r = DIJUN_ALS_CWB_Q16_ONE;
+			if (out_g > DIJUN_ALS_CWB_Q16_ONE) out_g = DIJUN_ALS_CWB_Q16_ONE;
+			if (out_b > DIJUN_ALS_CWB_Q16_ONE) out_b = DIJUN_ALS_CWB_Q16_ONE;
+			p->prev_lin_r_q16 = out_r;
+			p->prev_lin_g_q16 = out_g;
+			p->prev_lin_b_q16 = out_b;
+			p->has_prev_low_dbv = 1u;
+			p->low_dbv_damped_count++;
+			rec.flags = (uint16_t)(rec.flags | DIJUN_ALS_CWB_FLAG_LOW_DBV_SCALED);
+		} else {
+			p->has_prev_low_dbv = 0u;
+		}
+		rec.lin_r_q16 = out_r;
+		rec.lin_g_q16 = out_g;
+		rec.lin_b_q16 = out_b;
+	}
 	rec.apl_q16 = smp.apl_q16;
 	dijun_als_cwb_write_seqlock(page, &rec);
 	p->last_valid = 1u;

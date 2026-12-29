@@ -1605,10 +1605,12 @@ static void check_spk_soft_ramp_order(const char *tag) {
           "%s mute < AMP enable (v0=%u g0=%u en1=%u)", tag, s_bv0, s_bg0, s_ben1);
     CHECK(s_c0_zero > s_ten1, "%s AMP enable < card0 zero preroll (en1=%u z=%u)", tag, s_ten1, s_c0_zero);
     CHECK(s_first_ramp > s_c0_zero, "%s card0 zero preroll < ramp (z=%u r=%u)", tag, s_c0_zero, s_first_ramp);
-    CHECK(v_steps == XR_AUDIO_SPK_SOFT_RAMP_STEPS && prev_v == 409 &&
-          g_steps == XR_AUDIO_SPK_SOFT_RAMP_STEPS && prev_g == 18,
-          "%s %u-step ramp to 409/18 (v=%d/%d g=%d/%d)",
-          tag, XR_AUDIO_SPK_SOFT_RAMP_STEPS, v_steps, prev_v, g_steps, prev_g);
+    CHECK(v_steps == XR_AUDIO_SPK_SOFT_RAMP_STEPS && prev_v == XR_SPEAKER_B_DIG_VOL_PROTECTED &&
+          g_steps == XR_AUDIO_SPK_SOFT_RAMP_STEPS && prev_g == XR_SPEAKER_B_AMP_GAIN_PROTECTED,
+          "%s %u-step ramp to %d/%d (v=%d/%d g=%d/%d)",
+          tag, XR_AUDIO_SPK_SOFT_RAMP_STEPS,
+          XR_SPEAKER_B_DIG_VOL_PROTECTED, XR_SPEAKER_B_AMP_GAIN_PROTECTED,
+          v_steps, prev_v, g_steps, prev_g);
 }
 
 static void test_t6_usb_unplug_speaker_soft_ramp(const char *sysroot) {
@@ -1676,13 +1678,16 @@ static void test_t6_usb_unplug_speaker_soft_ramp(const char *sysroot) {
     CHECK(xr_audio_set_route(&ctx, DIJUN_AUDIO_ROUTE_SPEAKER) == 0, "T6c route SPK idle");
     struct mock_ctl *bv = (struct mock_ctl *)m_mix_get_by_name(&g_hw.c0_mix, "B Digital PCM Volume");
     struct mock_ctl *bg = (struct mock_ctl *)m_mix_get_by_name(&g_hw.c0_mix, "B Amp Gain");
-    CHECK(bv && bv->val[0] == 409 && bg && bg->val[0] == 18 && !ctx.spk_amp_soft_pending,
-          "T6c idle switch ramped to 409/18 (v=%d g=%d pend=%d)",
+    CHECK(bv && bv->val[0] == XR_SPEAKER_B_DIG_VOL_PROTECTED &&
+          bg && bg->val[0] == XR_SPEAKER_B_AMP_GAIN_PROTECTED && !ctx.spk_amp_soft_pending,
+          "T6c idle switch ramped to %d/%d (v=%d g=%d pend=%d)",
+          XR_SPEAKER_B_DIG_VOL_PROTECTED, XR_SPEAKER_B_AMP_GAIN_PROTECTED,
           bv ? bv->val[0] : -1, bg ? bg->val[0] : -1, (int)ctx.spk_amp_soft_pending);
 
     xr_audio_deinit(&ctx);
     CHECK(g_hw.live_pcm == 0, "T6 live_pcm == 0");
-    printf("[T6+T7] PASS sync+inline speaker soft ramp 409/18 + idle ramp + single fallback\n");
+    printf("[T6+T7] PASS sync+inline speaker soft ramp %d/%d + idle ramp + single fallback\n",
+           XR_SPEAKER_B_DIG_VOL_PROTECTED, XR_SPEAKER_B_AMP_GAIN_PROTECTED);
 }
 
 /* ---------------- T8: Non-call card0 -EIO bounded single retry ---------------- */

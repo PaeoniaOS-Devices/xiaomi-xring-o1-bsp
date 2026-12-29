@@ -77,3 +77,11 @@
 ;;   (baseline dijun_sidecar_binder_dev:filesystem:unmount), exposing the underlying
 ;;   dijun_sidecar_tmpfs directory (baseline dijun_sidecar_tmpfs:dir:mounton), then
 ;;   bind-mounts /dev/cam_binderfs onto /dev/binderfs with ZERO neverallow hits.
+
+;; 5. b000030 D1: Stock OS4 ExtCameraMonitor::HotplugThread /dev/ watch closure
+;;    Prevents inotify_add_watch("/dev/", IN_CREATE) -EACCES -> leaked fd x128 ->
+;;    uid=1047 max_user_instances EMFILE spin-loop without disabling UVC ext-camera.
+(allow dijun_sidecar_cam inotify_40 (dir (ioctl open read)))
+(allow dijun_sidecar_cam tmpfs_40 (dir (watch)))
+(allow dijun_sidecar_cam dijun_sidecar_tmpfs (dir (watch)))
+(allow dijun_sidecar_cam dev_file_40 (dir (watch)))

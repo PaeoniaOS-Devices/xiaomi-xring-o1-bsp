@@ -235,6 +235,39 @@ int main(void)
         check_trailer_sentinel(&pg, 0x6Du);
     }
 
+    /* T8 (P0-3-C): init_surface_dmta_v4_buffer sets META_FLAG_CACHED_HEAP strictly by heap_used */
+    {
+        const uint32_t aligned_px = 4096u;
+        const uint32_t total_sz = 8192u;
+        uint8_t *buf = (uint8_t *)calloc(1u, total_sz);
+        assert(buf != NULL);
+        struct omx_dmta_v4_page *tail = (struct omx_dmta_v4_page *)(void *)(buf + aligned_px);
+
+        assert(DIJUN_VPU_HEAP_SYSTEM_UNCACHED == 4u && DIJUN_VPU_HEAP_LEGACY_DMA_HEAP == 1u);
+        init_surface_dmta_v4_buffer(-1, buf, aligned_px, total_sz, 64u, 32u, 64u, 32u,
+                                    OHOS_PIXEL_FMT_YCBCR_420_SP, DIJUN_VPU_HEAP_SYSTEM_UNCACHED);
+        assert(tail->magic == DMTA_V4_MAGIC && tail->version == DMTA_V4_VERSION);
+        assert(tail->reserved0 == 0u);
+
+        init_surface_dmta_v4_buffer(-1, buf, aligned_px, total_sz, 64u, 32u, 64u, 32u,
+                                    OHOS_PIXEL_FMT_YCBCR_420_SP, DIJUN_VPU_HEAP_LEGACY_DMA_HEAP);
+        assert(tail->reserved0 == DMTA_V4_FLAG_CACHED_HEAP);
+
+        init_surface_dmta_v4_buffer(-1, buf, aligned_px, total_sz, 64u, 32u, 64u, 32u,
+                                    OHOS_PIXEL_FMT_YCBCR_420_SP, DIJUN_VPU_HEAP_SYSTEM_CACHED);
+        assert(tail->reserved0 == DMTA_V4_FLAG_CACHED_HEAP);
+
+        init_surface_dmta_v4_buffer(-1, buf, aligned_px, total_sz, 64u, 32u, 64u, 32u,
+                                    OHOS_PIXEL_FMT_YCBCR_420_SP, DIJUN_VPU_HEAP_MEMFD);
+        assert(tail->reserved0 == DMTA_V4_FLAG_CACHED_HEAP);
+
+        init_surface_dmta_v4_buffer(-1, buf, aligned_px, total_sz, 64u, 32u, 64u, 32u,
+                                    OHOS_PIXEL_FMT_YCBCR_420_SP, DIJUN_VPU_HEAP_NONE);
+        assert(tail->reserved0 == DMTA_V4_FLAG_CACHED_HEAP);
+
+        free(buf);
+    }
+
     printf("TEST_R8_R9_LANE_C_OMX_DMTA=PASS\n");
     return 0;
 }

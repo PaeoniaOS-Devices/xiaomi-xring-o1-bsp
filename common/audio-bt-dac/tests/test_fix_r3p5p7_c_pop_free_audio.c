@@ -1426,7 +1426,7 @@ static void test_w5_ring3_vdi_reopen(const char *dac_root, const char *pnp_path)
             ws_after.first_nonzero_abs > 0 && ws_after.first_nonzero_abs <= 40,
             "W5 Ring 3 post-reopen zero-jump fade (z=%u first_nz=%d)",
             ws_after.leading_zero_frames, ws_after.first_nonzero_abs);
-    CHECK_W(ws_after.early_10ms_peak < ws_after.late_steady_peak / 2 && ws_after.late_steady_peak >= 8000,
+    CHECK_W(ws_after.early_10ms_peak < ws_after.late_steady_peak / 2 && ws_after.late_steady_peak >= 4500,
             "W5 Ring 3 30ms fade-in verified (early=%d steady=%d)",
             ws_after.early_10ms_peak, ws_after.late_steady_peak);
 

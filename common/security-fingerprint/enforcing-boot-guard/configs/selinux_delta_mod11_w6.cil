@@ -1,7 +1,7 @@
 ;; SPDX-License-Identifier: Apache-2.0
 ;; MOD11-W6 (#11.1) Least-Privilege SELinux CIL Delta:
 ;;   1. dijun_ctrl_agent + dijun_ctrl_socket (on-demand AF_UNIX SOCK_STREAM;
-;;      ONLY system_basic_hap_40 [org.uniohos.device.services] allowed to connect;
+;;      ONLY system_basic_hap_40 [org.paeoniaos.device.services] allowed to connect;
 ;;      zero dac_override, zero AF_INET/tcp/udp/rawip/netlink sockets)
 ;;   2. dijun_pkg_direct + dijun_pkg_direct_exec (decoupled from retired
 ;;      dijun_sovereign_exec so retiring dijun_sovereign_daemon never breaks install)
@@ -61,7 +61,7 @@
 (allow dijun_ctrl_agent dev_parameters_file_40 (dir (getattr search)))
 (allow dijun_ctrl_agent dev_parameters_file_40 (file (getattr map open read)))
 
-;; Peer verification (/proc/<pid> of org.uniohos.device.services)
+;; Peer verification (/proc/<pid> of org.paeoniaos.device.services)
 (allow dijun_ctrl_agent proc_file_40 (dir (getattr open read search)))
 (allow dijun_ctrl_agent proc_file_40 (file (getattr open read)))
 (allow dijun_ctrl_agent system_basic_hap_40 (dir (getattr open read search)))
@@ -91,6 +91,10 @@
 (allow dijun_ctrl_agent sys_file_40 (dir (getattr open read search)))
 (allow dijun_ctrl_agent sys_file_40 (file (getattr open read write)))
 (allow dijun_ctrl_agent sys_file_40 (lnk_file (getattr read)))
+;; Read-only thermal_zone access (/sys/devices/virtual/thermal -> sysfs_pg) for flash_therm derating
+(allow dijun_ctrl_agent sysfs_pg (dir (getattr open read search)))
+(allow dijun_ctrl_agent sysfs_pg (file (getattr open read)))
+(allow dijun_ctrl_agent sysfs_pg (lnk_file (getattr read)))
 (allow dijun_ctrl_agent param_exec_40 (file (getattr open read execute execute_no_trans map)))
 
 ;; One-shot DJBC block path traversal (NOTE: system.cil:343 base_typeattr_270 &
@@ -120,7 +124,7 @@
 (allow dijun_ctrl_agent fuse_40 (dir (getattr open read search)))
 (allow dijun_ctrl_agent fuse_40 (file (getattr open read)))
 
-;; Exclusive socket access: ONLY system_basic_hap_40 (org.uniohos.device.services domain)
+;; Exclusive socket access: ONLY system_basic_hap_40 (org.paeoniaos.device.services domain)
 (allow system_basic_hap_40 dev_unix_socket_40 (dir (search getattr)))
 (allow system_basic_hap_40 dijun_ctrl_socket (sock_file (getattr write)))
 (allow system_basic_hap_40 init_40 (unix_stream_socket (connectto)))
@@ -400,3 +404,12 @@
 (allow dijun_privacy_apply persist_param_40 (parameter_service (set)))
 (allow dijun_privacy_apply persist_sys_param_40 (parameter_service (set)))
 (allow dijun_privacy_apply hiviewdfx_hiview_param_40 (parameter_service (set)))
+
+;; ==================== 5. b000026 Track-1 Display/AOD Minimal Read-Only Rules ====================
+;; Strictly read-only access for composer_host reading /sys_prod/resource/fpthemes/ glow frames
+;; and aod_service reading /data/vendor/dijun/{native_aod.disable,aod.conf} config flags.
+(allow composer_host_40 sys_prod_file_40 (dir (getattr open read search)))
+(allow composer_host_40 sys_prod_file_40 (file (getattr map open read)))
+(allow composer_host_40 sys_prod_file_40 (lnk_file (getattr read)))
+(allow aod_service dijun_sidecar_data_file (dir (getattr search)))
+(allow aod_service dijun_sidecar_data_file (file (getattr open read)))

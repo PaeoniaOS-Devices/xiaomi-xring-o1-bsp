@@ -2254,7 +2254,8 @@ static void rp_warmup_process_singletons(const struct dijun_rp_run_opts *opts,
     /* 2. If rp4 or rp8 is selected, warm up /dev/mali0 and EGL process singletons without
      *    leaking any user surface or context. */
     if (rp_case_matches(opts, "rp4_hw_gles_oes_visual_readback") ||
-        rp_case_matches(opts, "rp8_non128_stride_mali_oes")) {
+        rp_case_matches(opts, "rp8_non128_stride_mali_oes") ||
+        rp_case_matches(opts, "rp9_ultrawide_lolm_3360x1440_1680x720")) {
         struct rp_egl_gles_api wg;
         if (rp_load_egl_gles_api(oh, &wg) == 0) {
             RP_EGLDisplay wdpy = wg.eglGetDisplay(RP_EGL_DEFAULT_DISPLAY);
@@ -2338,6 +2339,9 @@ int dijun_rp_run_suite(const struct dijun_rp_run_opts *opts)
     }
     if (rp_case_matches(opts, "rp8_non128_stride_mali_oes")) {
         rp_run_case_8_non128_stride_mali_oes(opts, oh_ok ? &oh : NULL, &rep->cases[rep->case_count++]);
+    }
+    if (rp_case_matches(opts, "rp9_ultrawide_lolm_3360x1440_1680x720")) {
+        rp_run_case_9_ultrawide_lolm(opts, oh_ok ? &oh : NULL, &rep->cases[rep->case_count++]);
     }
 
     if (oh_ok) dijun_ohos_media_api_unload(&oh);

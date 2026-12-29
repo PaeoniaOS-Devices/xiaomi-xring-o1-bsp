@@ -2,15 +2,16 @@
 /* ============================================================================
  * Bionic Sidecar Multi-Camera Host (`xring_cam_host`)
  *
+ * Wave C4 (Decision 3B) Single-Engine Architecture:
  * Runs inside the Android Bionic Sidecar namespace (`/vendor/bin/xring_cam_host`)
- * with OS4.0.5.0 camera assets mounted. Attempts live OS4 HAL initialization
- * (`librcam_rci_provider_wrapper.so` + `mapper.xring.so` + `/dev/xrisp-manager`),
- * cleanly engages DEGRADED_SW fallback when hardware/dev nodes are absent, and
- * serves `/dev/unix/socket/dijun/cam.v1` (`id=0 ovx9100`, `id=1 ov32b`, `id=2`,
- * `id=3`, DMA-BUF/fence zero-copy preview, baseline JPEG still capture, Route B
- * preemption). Zero `abort`/`assert`/`exit` imports.
+ * with OS4.0.5.0 camera assets mounted. Routes exclusively through
+ * `CamBackendRouter` -> `Os4AidlHalBackend` (stock OS4 AIDL V2 provider over
+ * isolated `/dev/cam_binderfs` with Layer-4 on-demand activation and 0-resident
+ * idle reclaim). Zero `abort`/`assert`/`exit` imports.
  * ============================================================================ */
 
+#include "cam_backend_router.h"
+#include "cam_hal_types.h"
 #include "cam_server_core.h"
 #include "jpeg_encoder.h"
 
@@ -18,10 +19,43 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 namespace {
 
 volatile sig_atomic_t g_stop = 0;
+
+bool probe_highres_opencl_upscale_support()
+{
+    /* b000046-r4 P0-2 (NEW-AG): Strictly Fail-Closed by default. Static access(R_OK)
+     * on /vendor/lib64/libOpenCL.so + libGLES_mali.so + /dev/mali0 is NEVER sufficient
+     * to permit 8192x6144 GPM upscale (b000046-r3 live silicon proved static access()
+     * falsely disarmed hr_gpm_guard and triggered XrCamProvider SIGABRT).
+     * Without explicit DIJUN_CAM_ALLOW_50MP_GPM_UPSCALE=1, return false immediately so
+     * the first 50MP shutter hits ShouldUseHighResGpmSafeFallback() -> safe 4096x3072
+     * HW JPEG. With opt-in=1, delegate to the isolated child-process OpenCL probe
+     * (dlopen + clGetPlatformIDs + clGetDeviceIDs + clCreateContext). */
+    const char *env_override = getenv("DIJUN_CAM_ALLOW_50MP_GPM_UPSCALE");
+    if (!env_override || env_override[0] != '1' || env_override[1] != '\0') {
+        return false;
+    }
+    return Os4AidlHalBackend::ProbeHighResOpenClUpscaleSupport(
+        "/vendor/lib64/libOpenCL.so",
+        "/vendor/lib64/egl/libGLES_mali.so",
+        "/vendor/lib64/mali_hybris/libGLES_mali.so",
+        "/dev/mali0",
+        env_override);
+}
+
+void ensure_local_exif_tz()
+{
+    const char *cur = getenv("TZ");
+    if (!cur || !cur[0]) {
+        (void)setenv("TZ", "CST-8", 0);
+    }
+    tzset();
+}
 
 void handle_sig(int)
 {
@@ -33,12 +67,10 @@ void handle_sig(int)
 
 int main(int argc, char **argv)
 {
-    if (DijunCamServerCore::IsIspWorkerArgv(argc, argv)) {
-        return DijunCamServerCore::RunIspWorkerMain(argc, argv);
-    }
+    ensure_local_exif_tz();
 
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_DFL); /* Ensure waitpid() always reaps & observes preflight child SIGABRT */
+    signal(SIGCHLD, SIG_DFL);
     struct sigaction sa{};
     sa.sa_handler = handle_sig;
     sigemptyset(&sa.sa_mask);
@@ -49,72 +81,79 @@ int main(int argc, char **argv)
 
     const char *sock_path = DIJUN_CAM_SOCKET_PATH;
     const char *jpeg_dir = "/data/local/tmp";
-    const char *provider_so = nullptr;
-    const char *mapper_so = nullptr;
-    const char *xrisp_dev = nullptr;
-    uint32_t preflight_timeout_ms = 0u;
+    const char *provider_conf = nullptr;
+    const char *truth_dict = nullptr;
     bool allow_self_uid = false;
     bool probe_only = false;
-    bool enable_hw = true;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (strcmp(argv[i], "--jpeg-dir") == 0 && i + 1 < argc) {
             jpeg_dir = argv[++i];
-        } else if (strcmp(argv[i], "--provider-so") == 0 && i + 1 < argc) {
-            provider_so = argv[++i];
-        } else if (strcmp(argv[i], "--mapper-so") == 0 && i + 1 < argc) {
-            mapper_so = argv[++i];
-        } else if (strcmp(argv[i], "--xrisp-dev") == 0 && i + 1 < argc) {
-            xrisp_dev = argv[++i];
-        } else if (strcmp(argv[i], "--preflight-timeout-ms") == 0 && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], nullptr, 10);
-            if (v >= 50UL && v <= 30000UL) {
-                preflight_timeout_ms = static_cast<uint32_t>(v);
-            }
+        } else if (strcmp(argv[i], "--provider-conf") == 0 && i + 1 < argc) {
+            provider_conf = argv[++i];
+        } else if (strcmp(argv[i], "--truth-dict") == 0 && i + 1 < argc) {
+            truth_dict = argv[++i];
         } else if (strcmp(argv[i], "--allow-self-uid") == 0) {
             allow_self_uid = true;
         } else if (strcmp(argv[i], "--probe-hal-only") == 0) {
             probe_only = true;
-        } else if (strcmp(argv[i], "--no-hw-probe") == 0) {
-            enable_hw = false;
         }
     }
 
-    struct dijun_os4_probe_cfg cfg{};
-    cfg.provider_so_path = provider_so;
-    cfg.mapper_so_path = mapper_so;
-    cfg.xrisp_dev_path = xrisp_dev;
-    cfg.enable_hw_probe = enable_hw ? 1 : 0;
-    cfg.require_xrisp_dev = 1;
-    cfg.skip_fork_preflight = 0;
-    cfg.preflight_timeout_ms = preflight_timeout_ms;
+    dijun_cam_install_host_crash_logger();
+    dijun_cam_write_diag_line(
+        "startup: build=wave-c4-aidl-single-engine exp_tag=%s sock=%s probe_only=%u",
+        dijun_cam_build_tag(), sock_path, probe_only ? 1u : 0u);
 
-    Os4HalBridge::InstallHostCrashLogger();
-    Os4HalBridge::WriteDiagLine(
-        "startup: build=postw48-r2-isolated-isp-worker exp_tag=%s s5_diag=sig_dladdr_rpc_host_crash sock=%s enable_hw=%u preflight_timeout_ms=%u default_timeout_ms=%u",
-        dijun_cam_build_tag(), sock_path, cfg.enable_hw_probe, cfg.preflight_timeout_ms, DIJUN_DEFAULT_PREFLIGHT_TIMEOUT_MS);
+    CamBackendRouter router;
+    if (provider_conf && provider_conf[0]) {
+        (void)router.LoadConfigFile(provider_conf);
+    } else {
+        (void)router.LoadConfig(DIJUN_CAM_PROV_CONF_OVERRIDE, DIJUN_CAM_PROV_CONF_DEFAULT);
+    }
+    if (truth_dict && truth_dict[0]) {
+        router.SetTruthDictPaths(truth_dict, DIJUN_AIDL_DEFAULT_TRUTH_CONF);
+    }
+    const char *gpm_env = getenv("DIJUN_CAM_ALLOW_50MP_GPM_UPSCALE");
+    const bool gpm_opt_in = (gpm_env && gpm_env[0] == '1' && gpm_env[1] == '\0');
+    const bool gpm_opencl_ok = probe_highres_opencl_upscale_support();
+    router.SetHighResGpmUpscaleSupported(gpm_opencl_ok);
+    dijun_cam_write_diag_line("highres_opencl_preflight: gpm_upscale_supported=%u opt_in=%u",
+                              gpm_opencl_ok ? 1u : 0u, gpm_opt_in ? 1u : 0u);
 
+    /* Single-Engine Cutover: unconditionally route through Os4AidlHalBackend.
+     * Boot daemon enters 0-resident lazy standby (`eager_init = probe_only`);
+     * any invalid config or provider failure latches Fail-Closed diagnostics. */
     DijunCamServerCore core;
+    int arc = core.InitAidlBackend(CamBackendRouter::ServerOps(), &router, jpeg_dir, probe_only);
+    struct dijun_cam_router_status rst{};
+    router.GetStatus(&rst);
+    dijun_cam_write_diag_line(
+        "cam_s1_s2_router: decision=%s mode=%s enable=%u aidl_state=%s stage=%s cams=%u phys=%u sat9002=%u vtags=%u rc=%d reason=%s",
+        CamBackendRouter::DecisionName(rst.decision),
+        CamBackendRouter::ConfModeName(rst.config_backend_mode),
+        rst.config_enable ? 1u : 0u,
+        dijun_aidl_state_name(rst.aidl_diag.state),
+        dijun_aidl_stage_name(rst.aidl_diag.fail_stage),
+        rst.aidl_diag.discovered_camera_count,
+        rst.aidl_diag.physical_camera_count,
+        rst.aidl_diag.sat_0x9002_enabled ? 1u : 0u,
+        rst.aidl_diag.vendor_tag_count,
+        arc,
+        rst.reason);
     if (probe_only) {
-        core.Init(&cfg, jpeg_dir);
-        const auto st = core.hal_status();
-        printf("backend=%u reason=%s xrisp=%u isp_fw=%u provider=%u mapper=%u hw_cams=%u\n",
-               st.backend,
-               st.reason,
-               st.xrisp_present,
-               st.isp_fw_present,
-               st.provider_loaded,
-               st.mapper_loaded,
-               st.hw_camera_count);
-        return 0;
+        char txt[2048];
+        size_t len = router.FormatStatusText(txt, sizeof(txt));
+        if (len > 0u) {
+            fwrite(txt, 1u, len, stdout);
+        }
+        router.Shutdown();
+        return (arc == 0) ? 0 : 1;
     }
 
-    /* R2 P0 Root-Cause Fix:
-     * Main arbiter parent NEVER dlopens librcam_rci_provider_wrapper.so;
-     * all OS4 RCI HAL + /dev/xrisp-manager (/dev/video0) singletons live inside an
-     * isolated xring_isp_worker subprocess terminated in <60ms on Route B preemption! */
-    core.InitIsolatedWorker(&cfg, jpeg_dir, "/proc/self/exe");
-    return core.RunLoop(sock_path, allow_self_uid, &g_stop);
+    int rc = core.RunLoop(sock_path, allow_self_uid, &g_stop);
+    router.Shutdown();
+    return rc;
 }

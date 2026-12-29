@@ -1,23 +1,24 @@
 /* SPDX-License-Identifier: Apache-2.0
- * dijun_speaker_dsp.h - Pure IEEE-754 zero-libm full-power dual-speaker conditioner for
+ * dijun_speaker_dsp.h - Pure IEEE-754 zero-libm dual-speaker conditioner for
  * Xiaomi 15S Pro (Top micro-cavity RCV-Speaker T @ Slot 0 / Ch0 + Bottom main Speaker B @ Slot 1 / Ch1).
  *
- * Full-Power Acoustics Upgrade:
- *   1. Removes 3-layer redundant attenuation (when CS35L43 Actisonic DSP + CAL_R active):
- *      - Hardware mixer restored in xr_audio_backend.c to stock OS4.0.5.0 18 dB / 409 (0.00 dB).
- *      - Top extra -1.50 dB pre-trim removed (DIJUN_SPK_TOP_PRETRIM_GAIN = 1.0f).
- *      - Bottom main speaker soft-limiter ceiling released to 28000 (-1.36 dBFS).
- *      - Top micro-speaker soft-limiter ceiling released to 18860 (-4.80 dBFS).
- *      - Single-layer 1.0 ms lookahead soft-limiter + high-level dynamic narrowband resonance
- *        suppression guarantees ~+9 dB SPL gain vs with 0 flat-top clipped samples.
- *   2. Landscape 180-degree Pre-Crossover L/R Auto-Swap:
- *      - Executed strictly BEFORE physical HPF crossover and asymmetric ceiling limiting,
- *        keeping 220 Hz LR4 HPF + 18860 ceiling locked to physical Top Ch0 and 115 Hz BW2
- *        HPF + 28000 ceiling locked to physical Bottom Ch1, with 32-sample click-free crossfade.
- *   3. 200% Outdoor Vocal Boost Mode (800 Hz ~ 3.5 kHz dynamic loudness lift):
- *      - Pure IEEE-754 fixed-pole vocal presence bands (1100 Hz Q=1.1 + 2600 Hz Q=1.2) +
- *        smooth upward vocal energy lift before physical crossover & soft-limiter protection.
- *   4. Calibrated HarmonyOS 15-Step Logarithmic Volume Curve + 15 ms Zero-Pop Mute Ramp.
+ * b000029 Track-3: Pre-DSP1 Headroom & Zero-Clipping Dual-Speaker Refactor:
+ *   cs35l43.c:2413 confirms CS35L43 "Digital PCM Volume" (0.25 dB/step, 409 = 0.00 dB)
+ *   sits AFTER DSP1. Stock OS4 .bin embeds ~+5.0 dB internal Actisonic/PEQ boost (relying on
+ *   stock SpatialDap -16 dB headroom). Removing pre-DSP1 trim/PEQ/limiter in b000028 let full-scale
+ *   PCM slam DSP1 directly and hard-clip above ~73% volume.
+ *   1. Restore single-layer volume control (audio_volume_config.xml owns perceptual dB curve;
+ *      dijun_spk_calibrate_volume_q20() stays identity pass-through — no double -42 dB cut).
+ *   2. Restore linear Pre-DSP1 headroom trim: Bottom -4.50 dB (0.595662f), Top -6.00 dB (0.501187f).
+ *   3. Restore Dynamic Peaking EQ (870 Hz Q=4.5, 2550 Hz Q=3.5): Bottom -2.00 dB, Top -3.00 dB,
+ *      active above -7.51 dBFS pre-trim reference so mid/low levels remain uncolored.
+ *   4. Restore dual-speaker 1.0 ms lookahead soft-knee limiter relative to trimmed 0 dBFS:
+ *      - Bottom: -1.50 dB rel (-6.00 dBFS abs = 16422; post-DSP1 +5 dB = 29203 / -1.00 dBFS).
+ *      - Top:    -2.50 dB rel (-8.50 dBFS abs = 12317; post-DSP1 +5 dB = 21903 / -3.50 dBFS).
+ *   5. Restore post-DSP1 CS35L43 Digital PCM Volume to Bottom 409 (0.00 dB) / Top 401 (-2.00 dB),
+ *      synced with xr_audio_backend.h:79-80 while preserving OS4 .wmfw/.bin & CAL_R protection.
+ *   6. Landscape 180-degree Pre-Crossover L/R Auto-Swap + 200% Outdoor Vocal Boost +
+ *      physical speaker HPFs (Top 220 Hz LR4 / Bottom 115 Hz BW2) + 15 ms Zero-Pop Mute Ramp.
  */
 #ifndef DIJUN_SPEAKER_DSP_H
 #define DIJUN_SPEAKER_DSP_H
@@ -33,17 +34,62 @@ extern "C" {
 #define DIJUN_SPK_TOP_HPF_HZ          220.0
 #define DIJUN_SPK_BOT_HPF_HZ          115.0
 #define DIJUN_SPK_MONO_HPF_HZ         150.0
-/* (DEF-16): Restore Top -1.50 dB pre-trim because OS4 T-cs35l43 .bin
- * adds +4.5..+5.0 dB internal PEQ/Actisonic gain with Limiter/DRC/NLC bypassed. */
-#define DIJUN_SPK_TOP_PRETRIM_GAIN    0.841395f   /* -1.50 dB calibrated micro-speaker trim */
+/* b000030 T3: Linear Pre-DSP1 headroom staging paired with post-DSP1 Digital PCM Volume
+ * (cs35l43.c:2413; 0.25 dB/step, 409 = 0.00 dB) and permanent physical cavity anti-resonance EQ
+ * (derived from OS4 dax-default.xml speaker notches; active regardless of sound_mode):
+ *   - Bottom main speaker: pre-trim -4.50 dB (0.595662f), permanent 2-band cavity EQ
+ *     (550 Hz Q=1.5 -5.5 dB, 850 Hz Q=2.2 -2.5 dB), hw Digital PCM Vol 397 (-3.00 dB).
+ *   - Top micro-speaker:   pre-trim -6.00 dB (0.501187f), permanent 3-band cavity EQ
+ *     (520 Hz Q=1.8 -3.5 dB, 950 Hz Q=1.4 -5.5 dB, 3000 Hz Q=1.6 -5.0 dB), hw Vol 389 (-5.00 dB).
+ * Declarative target constants synced with xr_audio_backend.h. */
+#define DIJUN_SPK_HW_DIG_VOL_BASE_0DB    409u      /*  0.00 dB CS35L43 reference */
+#define DIJUN_SPK_HW_DIG_VOL_BOT_TARGET  397u      /* -3.00 dB Bottom post-DSP1 target */
+#define DIJUN_SPK_HW_DIG_VOL_TOP_TARGET  389u      /* -5.00 dB Top post-DSP1 target */
+#define DIJUN_SPK_BOT_PRETRIM_GAIN       0.595662f /* -4.50 dB linear Pre-DSP1 headroom */
+#define DIJUN_SPK_TOP_PRETRIM_GAIN       0.501187f /* -6.00 dB linear Pre-DSP1 headroom */
 
-/* High-level Dynamic Peaking EQ parameters (active above -7.5 dBFS == 13800 S16) */
-#define DIJUN_SPK_DYN_EQ_THRESH_S16   13800.0f    /* -7.51 dBFS: engages smoothly before 85%-100% overload */
-#define DIJUN_SPK_DYN_EQ_FULL_S16     32767.0f    /*  0.0 dBFS: reaches full narrowband suppression */
+/* Permanent physical cavity anti-resonance 2nd-order Peaking EQ (independent of sound_mode;
+ * NEVER bypassed in sound_mode=original). A = 10^(gain_dB / 40) precomputed for zero-libm. */
+#define DIJUN_SPK_TOP_CAV1_HZ            520.0
+#define DIJUN_SPK_TOP_CAV1_Q             1.80
+#define DIJUN_SPK_TOP_CAV1_DB            (-3.50)
+#define DIJUN_SPK_TOP_CAV1_A             0.8175230379436499 /* 10^(-3.50/40) */
+
+#define DIJUN_SPK_TOP_CAV2_HZ            950.0
+#define DIJUN_SPK_TOP_CAV2_Q             1.40
+#define DIJUN_SPK_TOP_CAV2_DB            (-5.50)
+#define DIJUN_SPK_TOP_CAV2_A             0.7286183735205218 /* 10^(-5.50/40) */
+
+#define DIJUN_SPK_TOP_CAV3_HZ            3000.0
+#define DIJUN_SPK_TOP_CAV3_Q             1.60
+#define DIJUN_SPK_TOP_CAV3_DB            (-5.00)
+#define DIJUN_SPK_TOP_CAV3_A             0.7498942093324559 /* 10^(-5.00/40) */
+
+#define DIJUN_SPK_BOT_CAV1_HZ            550.0
+#define DIJUN_SPK_BOT_CAV1_Q             1.50
+#define DIJUN_SPK_BOT_CAV1_DB            (-5.50)
+#define DIJUN_SPK_BOT_CAV1_A             0.7286183735205218 /* 10^(-5.50/40) */
+
+#define DIJUN_SPK_BOT_CAV2_HZ            850.0
+#define DIJUN_SPK_BOT_CAV2_Q             2.20
+#define DIJUN_SPK_BOT_CAV2_DB            (-2.50)
+#define DIJUN_SPK_BOT_CAV2_A             0.8659643233600654 /* 10^(-2.50/40) */
+
+/* Dynamic Peaking EQ parameters (active above -12.00 dBFS pre-trim reference so 73%/80%+
+ * high-energy passages stay actively guarded rather than dormant).
+ * Per-channel Pre-DSP1-scaled thresholds normalize Bottom (-4.50 dB) and Top (-6.00 dB):
+ *   - Bottom: -2.00 dB (KMAX = 1 - 10^(-2/20) = 0.205672) at 870 Hz & 2550 Hz.
+ *   - Top:    -3.00 dB (KMAX = 1 - 10^(-3/20) = 0.292054) at 870 Hz & 2550 Hz. */
+#define DIJUN_SPK_DYN_EQ_THRESH_S16      8230.0f   /* -12.00 dBFS pre-trim reference */
+#define DIJUN_SPK_DYN_EQ_FULL_S16        32767.0f  /*   0.00 dBFS pre-trim reference */
+#define DIJUN_SPK_BOT_DYN_EQ_THRESH_S16  (DIJUN_SPK_DYN_EQ_THRESH_S16 * DIJUN_SPK_BOT_PRETRIM_GAIN)
+#define DIJUN_SPK_BOT_DYN_EQ_FULL_S16    (DIJUN_SPK_DYN_EQ_FULL_S16 * DIJUN_SPK_BOT_PRETRIM_GAIN)
+#define DIJUN_SPK_TOP_DYN_EQ_THRESH_S16  (DIJUN_SPK_DYN_EQ_THRESH_S16 * DIJUN_SPK_TOP_PRETRIM_GAIN)
+#define DIJUN_SPK_TOP_DYN_EQ_FULL_S16    (DIJUN_SPK_DYN_EQ_FULL_S16 * DIJUN_SPK_TOP_PRETRIM_GAIN)
 
 #define DIJUN_SPK_TOP_PEQ1_HZ         870.0       /* 866~882 Hz cavity overload resonance */
 #define DIJUN_SPK_TOP_PEQ1_Q          4.50
-#define DIJUN_SPK_TOP_PEQ1_KMAX       0.323917    /* -3.40 dB cut at 0 dBFS */
+#define DIJUN_SPK_TOP_PEQ1_KMAX       0.292054    /* -3.00 dB cut at 0 dBFS */
 
 #define DIJUN_SPK_TOP_PEQ2_HZ         2550.0      /* 2475~2725 Hz upper-mid overload peak */
 #define DIJUN_SPK_TOP_PEQ2_Q          3.50
@@ -55,7 +101,7 @@ extern "C" {
 
 #define DIJUN_SPK_BOT_PEQ2_HZ         2550.0      /* 2475~2725 Hz upper-mid peak */
 #define DIJUN_SPK_BOT_PEQ2_Q          3.50
-#define DIJUN_SPK_BOT_PEQ2_KMAX       0.223755    /* -2.20 dB cut at 0 dBFS */
+#define DIJUN_SPK_BOT_PEQ2_KMAX       0.205672    /* -2.00 dB cut at 0 dBFS */
 
 /* Outdoor 200% Vocal Presence Bands (800 Hz ~ 3.5 kHz) */
 #define DIJUN_SPK_VOCAL_BP1_HZ        1150.0
@@ -64,65 +110,48 @@ extern "C" {
 #define DIJUN_SPK_VOCAL_BP2_Q         1.15
 #define DIJUN_SPK_VOCAL_BOOST_GAIN    0.85        /* +5.3 dB band lift + upward comp -> ~200% perceived */
 
-/* Single-layer 1.0 ms lookahead envelope + asymmetric C1 hyperbolic soft-knee ceiling.
- * (DEF-16) OS4 benchmark-calibrated ceilings:
- *   OS4 stock {B,T}-cs35l43 .bin embeds +4.5..+5.0 dB internal PEQ/Actisonic gain while
- *   hardware Limiter is bypassed; Bottom CEIL = 18400 (-5.01 dBFS -> 32720 < 32767 after +5 dB)
- *   and Top CEIL = 15200 (-6.67 dBFS, compensating bypassed DRC/NLC on micro-speaker)
- *   guarantee zero digital overflow and zero electro-acoustic clipping at 85%-100% volume.
- *   Bluetooth / USB-C / wired headset paths completely bypass this conditioner (0.0 dB linear). */
+/* b000030 T3: Dual-Speaker 1.0 ms Lookahead Soft-Knee Limiter (pre-DSP1 protection):
+ *   - Stage-1 lookahead gentle compressor wakes above -12.00 dBFS pre-trim equivalent
+ *     (Bottom 4902 / Top 4125 post-trim) with gentle 0.720 slope so 73%/80%+ passages stay
+ *     actively guarded (zero dormancy) while <=66% stays 0-LSB bit-transparent.
+ *   - Bottom main speaker (Ch1, -4.50 dB pre-trim): knee -9.00 dBFS (11626), ceiling -7.50 dBFS
+ *     (13819), lookahead target 12000 (-8.72 dBFS; post-knee 11946 -> +8.0 dB worst-case DSP1
+ *     peak = 30006 < 32767, 0 clipping, 100% sine THD < 0.5%).
+ *   - Top micro-speaker (Ch0, -6.00 dB pre-trim, OS4 DRC/NLC bypassed): knee -11.50 dBFS (8719),
+ *     ceiling -10.00 dBFS (10362), lookahead target 9000 (-11.22 dBFS; post-knee 8959 -> +8.0 dB
+ *     worst-case DSP1 peak = 22504 < 32767, 0 clipping, 100% sine THD < 0.5%).
+ *   Bluetooth / USB-C / DP-AUX / wired headset paths completely bypass this conditioner (0.0 dB). */
 #define DIJUN_SPK_LOOKAHEAD_MAX       48u         /* 1.00 ms @ 48 kHz stereo-aligned delay line */
 #define DIJUN_SPK_RESET_FADE_SAMPLES  32u         /* 0.67 ms smooth fade-in on SR/route switch */
 #define DIJUN_SPK_SWAP_XFADE_SAMPLES  32u         /* 0.67 ms click-free L/R rotation crossfade */
-#define DIJUN_SPK_COMP_THRESH_S16     14800.0f    /* -6.90 dBFS: linear below ~75% vol, smooth above */
-#define DIJUN_SPK_COMP_SLOPE          0.320f
-#define DIJUN_SPK_SOFT_KNEE_S16       16400
-#define DIJUN_SPK_SOFT_CEIL_S16       18400       /* -5.01 dBFS Bottom main speaker zero-clip ceiling */
-#define DIJUN_SPK_TOP_SOFT_KNEE_S16   13600
-#define DIJUN_SPK_TOP_SOFT_CEIL_S16   15200       /* -6.67 dBFS Top micro-speaker zero-clip ceiling */
-#define DIJUN_SPK_LA_BOT_TARGET_S16   17800.0f    /* Lookahead brickwall pre-knee target (Bottom) */
-#define DIJUN_SPK_LA_TOP_TARGET_S16   14600.0f    /* Lookahead brickwall pre-knee target (Top) */
+#define DIJUN_SPK_COMP_THRESH_S16     8230.0f     /* -12.00 dBFS pre-trim reference */
+#define DIJUN_SPK_BOT_COMP_THRESH_S16 (DIJUN_SPK_COMP_THRESH_S16 * DIJUN_SPK_BOT_PRETRIM_GAIN)
+#define DIJUN_SPK_TOP_COMP_THRESH_S16 (DIJUN_SPK_COMP_THRESH_S16 * DIJUN_SPK_TOP_PRETRIM_GAIN)
+#define DIJUN_SPK_COMP_SLOPE          0.720f
+#define DIJUN_SPK_SOFT_KNEE_S16       11626       /*  -9.00 dBFS Bottom soft knee */
+#define DIJUN_SPK_SOFT_CEIL_S16       13819       /*  -7.50 dBFS Bottom ceiling */
+#define DIJUN_SPK_TOP_SOFT_KNEE_S16   8719        /* -11.50 dBFS Top soft knee */
+#define DIJUN_SPK_TOP_SOFT_CEIL_S16   10362       /* -10.00 dBFS Top ceiling */
+#define DIJUN_SPK_LA_BOT_TARGET_S16   12000.0f    /*  -8.72 dBFS Bottom lookahead pre-knee target */
+#define DIJUN_SPK_LA_TOP_TARGET_S16   9000.0f     /* -11.22 dBFS Top lookahead pre-knee target */
 
-/* HarmonyOS 15-Step Calibrated Logarithmic Volume Curve (Q20: 0..1000000).
- * Monotonic perceptual dB ramp: Step 0 = mute, Step 1 = -42 dB, ..., Step 15 = 0.00 dB (unity). */
+/* b000028 Track-4: Single-layer linear volume control (Q20: 0..1000000).
+ * Perceptual dB scaling lives solely in audio_volume_config.xml (-45 dB..0 dB).
+ * Removing the secondary -42 dB VDI LUT prevents double attenuation at low/mid steps. */
 #define DIJUN_SPK_VOL_STEPS 15u
 
 static inline uint32_t dijun_spk_volume_step_to_q20(uint32_t step)
 {
-    static const uint32_t k_vol_lut_q20[DIJUN_SPK_VOL_STEPS + 1u] = {
-        0u,        /*  0: mute */
-        7943u,     /*  1: -42.0 dB */
-        13335u,    /*  2: -37.5 dB */
-        21135u,    /*  3: -33.5 dB */
-        33497u,    /*  4: -29.5 dB */
-        50119u,    /*  5: -26.0 dB */
-        74989u,    /*  6: -22.5 dB */
-        112202u,   /*  7: -19.0 dB */
-        167880u,   /*  8: -15.5 dB */
-        237137u,   /*  9: -12.5 dB */
-        334965u,   /* 10:  -9.5 dB */
-        446684u,   /* 11:  -7.0 dB */
-        562341u,   /* 12:  -5.0 dB */
-        707946u,   /* 13:  -3.0 dB */
-        841395u,   /* 14:  -1.5 dB */
-        1000000u,  /* 15:   0.0 dB (full-power unity) */
-    };
-    if (step > DIJUN_SPK_VOL_STEPS) step = DIJUN_SPK_VOL_STEPS;
-    return k_vol_lut_q20[step];
+    if (step == 0u) return 0u;
+    if (step >= DIJUN_SPK_VOL_STEPS) return 1000000u;
+    return (uint32_t)(((uint64_t)step * 1000000ull + (uint64_t)(DIJUN_SPK_VOL_STEPS / 2u)) /
+                      (uint64_t)DIJUN_SPK_VOL_STEPS);
 }
 
-/* Smoothly map continuous normalized linear volume [0..1000000] onto the calibrated 15-step curve */
+/* Identity pass-through for system-scaled normalized linear volume [0..1000000]. */
 static inline uint32_t dijun_spk_calibrate_volume_q20(uint32_t raw_q20)
 {
-    if (raw_q20 == 0u) return 0u;
-    if (raw_q20 >= 1000000u) return 1000000u;
-    uint64_t scaled = (uint64_t)raw_q20 * (uint64_t)DIJUN_SPK_VOL_STEPS;
-    uint32_t idx = (uint32_t)(scaled / 1000000ull);
-    uint32_t frac = (uint32_t)(scaled % 1000000ull);
-    if (idx >= DIJUN_SPK_VOL_STEPS) return 1000000u;
-    uint32_t v0 = dijun_spk_volume_step_to_q20(idx);
-    uint32_t v1 = dijun_spk_volume_step_to_q20(idx + 1u);
-    return v0 + (uint32_t)(((uint64_t)(v1 - v0) * (uint64_t)frac) / 1000000ull);
+    return (raw_q20 > 1000000u) ? 1000000u : raw_q20;
 }
 
 struct dijun_biquad_coeff {
@@ -175,6 +204,19 @@ struct dijun_spk_dsp_state {
     double z2_s1[2];
     double z1_s2_ch0;
     double z2_s2_ch0;
+    /* Permanent physical cavity anti-resonance 2nd-order Peaking EQ (always on, independent of sound_mode):
+     * Top Ch0: 520 Hz (Q=1.8, -3.5 dB), 950 Hz (Q=1.4, -5.5 dB), 3000 Hz (Q=1.6, -5.0 dB)
+     * Bottom Ch1 / Mono: 550 Hz (Q=1.5, -5.5 dB), 850 Hz (Q=2.2, -2.5 dB) */
+    struct dijun_biquad_coeff cav_t1;
+    struct dijun_biquad_coeff cav_t2;
+    struct dijun_biquad_coeff cav_t3;
+    struct dijun_biquad_coeff cav_b1;
+    struct dijun_biquad_coeff cav_b2;
+    double z1_cav_t1, z2_cav_t1;
+    double z1_cav_t2, z2_cav_t2;
+    double z1_cav_t3, z2_cav_t3;
+    double z1_cav_b1, z2_cav_b1;
+    double z1_cav_b2, z2_cav_b2;
     /* Fixed-pole constant-0dB-peak bandpass resonators for Dynamic Peaking EQ Cut */
     struct dijun_biquad_coeff bp_t1;
     struct dijun_biquad_coeff bp_t2;
@@ -451,6 +493,41 @@ static inline void dijun_biquad_calc_bp2(double f0_hz, double q, uint32_t fs_hz,
     out->a2 = (1.0 - alpha) * norm;
 }
 
+/* RBJ Audio EQ Cookbook 2nd-order Peaking EQ (pure IEEE-754 zero-libm).
+ * gain_sqrt_a = 10^(gain_dB / 40); falls back to unity pass-through if f0 >= 0.45 * fs. */
+static inline void dijun_biquad_calc_peaking(double f0_hz, double q, double gain_sqrt_a,
+                                             uint32_t fs_hz,
+                                             struct dijun_biquad_coeff *out)
+{
+    if (!out) return;
+    if (fs_hz < 8000u || fs_hz > 192000u) fs_hz = 48000u;
+    if (!dijun_dsp_isfinite_d(q) || q < 0.25) q = 0.25;
+    if (!dijun_dsp_isfinite_d(gain_sqrt_a) || gain_sqrt_a <= 0.05 || gain_sqrt_a > 4.0) {
+        gain_sqrt_a = 1.0;
+    }
+    const double pi2 = 6.28318530717958647692;
+    double nyq_safe = 0.45 * (double)fs_hz;
+    if (!dijun_dsp_isfinite_d(f0_hz) || f0_hz <= 0.0 || f0_hz >= nyq_safe) {
+        out->b0 = 1.0;
+        out->b1 = 0.0;
+        out->b2 = 0.0;
+        out->a1 = 0.0;
+        out->a2 = 0.0;
+        return;
+    }
+    double w0 = (pi2 * f0_hz) / (double)fs_hz;
+    double sn = 0.0, cs = 1.0;
+    dijun_sincos_rad(w0, &sn, &cs);
+    double alpha = sn / (2.0 * q);
+    double a0 = 1.0 + (alpha / gain_sqrt_a);
+    double inv_a0 = 1.0 / a0;
+    out->b0 = (1.0 + alpha * gain_sqrt_a) * inv_a0;
+    out->b1 = (-2.0 * cs) * inv_a0;
+    out->b2 = (1.0 - alpha * gain_sqrt_a) * inv_a0;
+    out->a1 = (-2.0 * cs) * inv_a0;
+    out->a2 = (1.0 - (alpha / gain_sqrt_a)) * inv_a0;
+}
+
 static inline void dijun_mute_ramp_init(struct dijun_mute_ramp_state *mr)
 {
     if (!mr) return;
@@ -562,6 +639,11 @@ static inline void dijun_spk_dsp_reset(struct dijun_spk_dsp_state *st,
     st->z2_s1[1] = 0.0;
     st->z1_s2_ch0 = 0.0;
     st->z2_s2_ch0 = 0.0;
+    st->z1_cav_t1 = 0.0; st->z2_cav_t1 = 0.0;
+    st->z1_cav_t2 = 0.0; st->z2_cav_t2 = 0.0;
+    st->z1_cav_t3 = 0.0; st->z2_cav_t3 = 0.0;
+    st->z1_cav_b1 = 0.0; st->z2_cav_b1 = 0.0;
+    st->z1_cav_b2 = 0.0; st->z2_cav_b2 = 0.0;
     st->z1_bp_t1 = 0.0; st->z2_bp_t1 = 0.0;
     st->z1_bp_t2 = 0.0; st->z2_bp_t2 = 0.0;
     st->z1_bp_b1 = 0.0; st->z2_bp_b1 = 0.0;
@@ -574,6 +656,16 @@ static inline void dijun_spk_dsp_reset(struct dijun_spk_dsp_state *st,
         dijun_biquad_calc_bw2_hpf(DIJUN_SPK_MONO_HPF_HZ, sample_rate, &st->c_ch0);
         st->c_ch1 = st->c_ch0;
     }
+    dijun_biquad_calc_peaking(DIJUN_SPK_TOP_CAV1_HZ, DIJUN_SPK_TOP_CAV1_Q, DIJUN_SPK_TOP_CAV1_A,
+                              sample_rate, &st->cav_t1);
+    dijun_biquad_calc_peaking(DIJUN_SPK_TOP_CAV2_HZ, DIJUN_SPK_TOP_CAV2_Q, DIJUN_SPK_TOP_CAV2_A,
+                              sample_rate, &st->cav_t2);
+    dijun_biquad_calc_peaking(DIJUN_SPK_TOP_CAV3_HZ, DIJUN_SPK_TOP_CAV3_Q, DIJUN_SPK_TOP_CAV3_A,
+                              sample_rate, &st->cav_t3);
+    dijun_biquad_calc_peaking(DIJUN_SPK_BOT_CAV1_HZ, DIJUN_SPK_BOT_CAV1_Q, DIJUN_SPK_BOT_CAV1_A,
+                              sample_rate, &st->cav_b1);
+    dijun_biquad_calc_peaking(DIJUN_SPK_BOT_CAV2_HZ, DIJUN_SPK_BOT_CAV2_Q, DIJUN_SPK_BOT_CAV2_A,
+                              sample_rate, &st->cav_b2);
     dijun_biquad_calc_bp2(DIJUN_SPK_TOP_PEQ1_HZ, DIJUN_SPK_TOP_PEQ1_Q, sample_rate, &st->bp_t1);
     dijun_biquad_calc_bp2(DIJUN_SPK_TOP_PEQ2_HZ, DIJUN_SPK_TOP_PEQ2_Q, sample_rate, &st->bp_t2);
     dijun_biquad_calc_bp2(DIJUN_SPK_BOT_PEQ1_HZ, DIJUN_SPK_BOT_PEQ1_Q, sample_rate, &st->bp_b1);
@@ -596,6 +688,11 @@ static inline bool dijun_spk_dsp_state_finite(const struct dijun_spk_dsp_state *
            dijun_dsp_isfinite_d(st->z1_s1[0]) && dijun_dsp_isfinite_d(st->z2_s1[0]) &&
            dijun_dsp_isfinite_d(st->z1_s1[1]) && dijun_dsp_isfinite_d(st->z2_s1[1]) &&
            dijun_dsp_isfinite_d(st->z1_s2_ch0) && dijun_dsp_isfinite_d(st->z2_s2_ch0) &&
+           dijun_dsp_isfinite_d(st->z1_cav_t1) && dijun_dsp_isfinite_d(st->z2_cav_t1) &&
+           dijun_dsp_isfinite_d(st->z1_cav_t2) && dijun_dsp_isfinite_d(st->z2_cav_t2) &&
+           dijun_dsp_isfinite_d(st->z1_cav_t3) && dijun_dsp_isfinite_d(st->z2_cav_t3) &&
+           dijun_dsp_isfinite_d(st->z1_cav_b1) && dijun_dsp_isfinite_d(st->z2_cav_b1) &&
+           dijun_dsp_isfinite_d(st->z1_cav_b2) && dijun_dsp_isfinite_d(st->z2_cav_b2) &&
            dijun_dsp_isfinite_d(st->z1_bp_t1) && dijun_dsp_isfinite_d(st->z2_bp_t1) &&
            dijun_dsp_isfinite_d(st->z1_bp_t2) && dijun_dsp_isfinite_d(st->z2_bp_t2) &&
            dijun_dsp_isfinite_d(st->z1_bp_b1) && dijun_dsp_isfinite_d(st->z2_bp_b1) &&
@@ -730,8 +827,13 @@ static inline void dijun_spk_apply_outdoor_vocal_boost_s16(struct dijun_spk_dsp_
     st->voc_env = dijun_dsp_ftz_f(env);
 }
 
-/* Linear physical speaker HPF crossover: 220 Hz LR4 on Ch0 (physical Top T),
- * 115 Hz BW2 on Ch1 (physical Bottom B), with 0.00 dB pre-trim (full power). */
+/* Linear physical speaker HPF crossover + Pre-DSP1 headroom trim + permanent physical
+ * cavity anti-resonance Peaking EQ (always active regardless of sound_mode):
+ *   - Ch0 (physical Top T): 220 Hz LR4 + -6.00 dB + 520 Hz (-3.5 dB, Q=1.8) +
+ *     950 Hz (-5.5 dB, Q=1.4) + 3000 Hz (-5.0 dB, Q=1.6).
+ *   - Ch1 (physical Bottom B): 115 Hz BW2 + -4.50 dB + 550 Hz (-5.5 dB, Q=1.5) +
+ *     850 Hz (-2.5 dB, Q=2.2).
+ *   - Mono: 150 Hz BW2 + -4.50 dB + Bottom 2-band cavity EQ. */
 static inline void dijun_spk_apply_hpf_and_trim_s16(struct dijun_spk_dsp_state *st,
                                                     int16_t *samples,
                                                     size_t frames,
@@ -742,13 +844,24 @@ static inline void dijun_spk_apply_hpf_and_trim_s16(struct dijun_spk_dsp_state *
     dijun_spk_dsp_ensure_init(st, sample_rate, channels);
 
     const struct dijun_biquad_coeff c0 = st->c_ch0;
+    const struct dijun_biquad_coeff cb1 = st->cav_b1;
+    const struct dijun_biquad_coeff cb2 = st->cav_b2;
     double z1_0 = st->z1_s1[0], z2_0 = st->z2_s1[0];
     double z1_0b = st->z1_s2_ch0, z2_0b = st->z2_s2_ch0;
+    double z1_cb1 = st->z1_cav_b1, z2_cb1 = st->z2_cav_b1;
+    double z1_cb2 = st->z1_cav_b2, z2_cb2 = st->z2_cav_b2;
 
     if (channels == 2u) {
         const struct dijun_biquad_coeff c1 = st->c_ch1;
+        const struct dijun_biquad_coeff ct1 = st->cav_t1;
+        const struct dijun_biquad_coeff ct2 = st->cav_t2;
+        const struct dijun_biquad_coeff ct3 = st->cav_t3;
         double z1_1 = st->z1_s1[1], z2_1 = st->z2_s1[1];
+        double z1_ct1 = st->z1_cav_t1, z2_ct1 = st->z2_cav_t1;
+        double z1_ct2 = st->z1_cav_t2, z2_ct2 = st->z2_cav_t2;
+        double z1_ct3 = st->z1_cav_t3, z2_ct3 = st->z2_cav_t3;
         const double top_trim = (double)DIJUN_SPK_TOP_PRETRIM_GAIN;
+        const double bot_trim = (double)DIJUN_SPK_BOT_PRETRIM_GAIN;
 
         for (size_t f = 0; f < frames; f++) {
             double x0 = (double)samples[f * 2u];
@@ -760,33 +873,78 @@ static inline void dijun_spk_apply_hpf_and_trim_s16(struct dijun_spk_dsp_state *
             z1_0b = dijun_dsp_ftz_d(c0.b1 * y0a - c0.a1 * y0b + z2_0b);
             z2_0b = dijun_dsp_ftz_d(c0.b2 * y0a - c0.a2 * y0b);
 
-            samples[f * 2u] = dijun_spk_round_clamp_s16(y0b * top_trim);
+            double t0 = y0b * top_trim;
+            double t1 = ct1.b0 * t0 + z1_ct1;
+            z1_ct1 = dijun_dsp_ftz_d(ct1.b1 * t0 - ct1.a1 * t1 + z2_ct1);
+            z2_ct1 = dijun_dsp_ftz_d(ct1.b2 * t0 - ct1.a2 * t1);
+
+            double t2 = ct2.b0 * t1 + z1_ct2;
+            z1_ct2 = dijun_dsp_ftz_d(ct2.b1 * t1 - ct2.a1 * t2 + z2_ct2);
+            z2_ct2 = dijun_dsp_ftz_d(ct2.b2 * t1 - ct2.a2 * t2);
+
+            double t3 = ct3.b0 * t2 + z1_ct3;
+            z1_ct3 = dijun_dsp_ftz_d(ct3.b1 * t2 - ct3.a1 * t3 + z2_ct3);
+            z2_ct3 = dijun_dsp_ftz_d(ct3.b2 * t2 - ct3.a2 * t3);
+
+            samples[f * 2u] = dijun_spk_round_clamp_s16(t3);
 
             double x1 = (double)samples[f * 2u + 1u];
             double y1 = c1.b0 * x1 + z1_1;
             z1_1 = dijun_dsp_ftz_d(c1.b1 * x1 - c1.a1 * y1 + z2_1);
             z2_1 = dijun_dsp_ftz_d(c1.b2 * x1 - c1.a2 * y1);
 
-            samples[f * 2u + 1u] = dijun_spk_round_clamp_s16(y1);
+            double b0 = y1 * bot_trim;
+            double b1 = cb1.b0 * b0 + z1_cb1;
+            z1_cb1 = dijun_dsp_ftz_d(cb1.b1 * b0 - cb1.a1 * b1 + z2_cb1);
+            z2_cb1 = dijun_dsp_ftz_d(cb1.b2 * b0 - cb1.a2 * b1);
+
+            double b2 = cb2.b0 * b1 + z1_cb2;
+            z1_cb2 = dijun_dsp_ftz_d(cb2.b1 * b1 - cb2.a1 * b2 + z2_cb2);
+            z2_cb2 = dijun_dsp_ftz_d(cb2.b2 * b1 - cb2.a2 * b2);
+
+            samples[f * 2u + 1u] = dijun_spk_round_clamp_s16(b2);
         }
         st->z1_s1[1] = dijun_dsp_ftz_d(z1_1);
         st->z2_s1[1] = dijun_dsp_ftz_d(z2_1);
+        st->z1_cav_t1 = dijun_dsp_ftz_d(z1_ct1);
+        st->z2_cav_t1 = dijun_dsp_ftz_d(z2_ct1);
+        st->z1_cav_t2 = dijun_dsp_ftz_d(z1_ct2);
+        st->z2_cav_t2 = dijun_dsp_ftz_d(z2_ct2);
+        st->z1_cav_t3 = dijun_dsp_ftz_d(z1_ct3);
+        st->z2_cav_t3 = dijun_dsp_ftz_d(z2_ct3);
     } else {
+        const double mono_trim = (double)DIJUN_SPK_BOT_PRETRIM_GAIN;
         for (size_t f = 0; f < frames; f++) {
             double x0 = (double)samples[f];
             double y0 = c0.b0 * x0 + z1_0;
             z1_0 = dijun_dsp_ftz_d(c0.b1 * x0 - c0.a1 * y0 + z2_0);
             z2_0 = dijun_dsp_ftz_d(c0.b2 * x0 - c0.a2 * y0);
-            samples[f] = dijun_spk_round_clamp_s16(y0);
+
+            double b0 = y0 * mono_trim;
+            double b1 = cb1.b0 * b0 + z1_cb1;
+            z1_cb1 = dijun_dsp_ftz_d(cb1.b1 * b0 - cb1.a1 * b1 + z2_cb1);
+            z2_cb1 = dijun_dsp_ftz_d(cb1.b2 * b0 - cb1.a2 * b1);
+
+            double b2 = cb2.b0 * b1 + z1_cb2;
+            z1_cb2 = dijun_dsp_ftz_d(cb2.b1 * b1 - cb2.a1 * b2 + z2_cb2);
+            z2_cb2 = dijun_dsp_ftz_d(cb2.b2 * b1 - cb2.a2 * b2);
+
+            samples[f] = dijun_spk_round_clamp_s16(b2);
         }
     }
     st->z1_s1[0] = dijun_dsp_ftz_d(z1_0);
     st->z2_s1[0] = dijun_dsp_ftz_d(z2_0);
     st->z1_s2_ch0 = dijun_dsp_ftz_d(z1_0b);
     st->z2_s2_ch0 = dijun_dsp_ftz_d(z2_0b);
+    st->z1_cav_b1 = dijun_dsp_ftz_d(z1_cb1);
+    st->z2_cav_b1 = dijun_dsp_ftz_d(z2_cb1);
+    st->z1_cav_b2 = dijun_dsp_ftz_d(z1_cb2);
+    st->z2_cav_b2 = dijun_dsp_ftz_d(z2_cb2);
 }
 
-/* High-level Dynamic Peaking EQ Cut (bypassed below -3.5 dBFS / 21900 S16) */
+/* High-level Dynamic Peaking EQ Cut (active above -12.00 dBFS pre-trim equivalent;
+ * normalized per physical channel to compensate Top -6.00 dB / Bottom -4.50 dB Pre-DSP1 trim:
+ * Top -3.00 dB, Bottom -2.00 dB at 870 Hz & 2550 Hz). */
 static inline void dijun_spk_apply_dyn_peq_s16(struct dijun_spk_dsp_state *st,
                                                int16_t *samples,
                                                size_t frames,
@@ -796,11 +954,13 @@ static inline void dijun_spk_apply_dyn_peq_s16(struct dijun_spk_dsp_state *st,
     if (!st || !samples || frames == 0u || channels == 0u) return;
     dijun_spk_dsp_ensure_init(st, sample_rate, channels);
 
-    const float thresh     = DIJUN_SPK_DYN_EQ_THRESH_S16;
-    const float inv_span   = 1.0f / (DIJUN_SPK_DYN_EQ_FULL_S16 - DIJUN_SPK_DYN_EQ_THRESH_S16);
-    const float env_rel_k  = 0.00018f;
-    const float dep_atk_k  = 0.008f;
-    const float dep_rel_k  = 0.00025f;
+    const float thresh       = DIJUN_SPK_DYN_EQ_THRESH_S16;
+    const float inv_span     = 1.0f / (DIJUN_SPK_DYN_EQ_FULL_S16 - DIJUN_SPK_DYN_EQ_THRESH_S16);
+    const float inv_top_trim = 1.0f / DIJUN_SPK_TOP_PRETRIM_GAIN;
+    const float inv_bot_trim = 1.0f / DIJUN_SPK_BOT_PRETRIM_GAIN;
+    const float env_rel_k    = 0.00018f;
+    const float dep_atk_k    = 0.008f;
+    const float dep_rel_k    = 0.00025f;
 
     float env   = st->dyn_eq_env;
     float depth = st->dyn_eq_depth;
@@ -820,10 +980,18 @@ static inline void dijun_spk_apply_dyn_peq_s16(struct dijun_spk_dsp_state *st,
     for (size_t f = 0; f < frames; f++) {
         int16_t *fr = samples + f * channels;
         float f_peak = 0.0f;
-        for (uint32_t c = 0; c < channels; c++) {
-            int32_t v = (int32_t)fr[c];
-            float av = (float)(v < 0 ? -v : v);
-            if (av > f_peak) f_peak = av;
+        if (channels == 2u) {
+            int32_t v0 = (int32_t)fr[0];
+            int32_t v1 = (int32_t)fr[1];
+            float av0 = (float)(v0 < 0 ? -v0 : v0) * inv_top_trim;
+            float av1 = (float)(v1 < 0 ? -v1 : v1) * inv_bot_trim;
+            f_peak = (av0 >= av1) ? av0 : av1;
+        } else {
+            for (uint32_t c = 0; c < channels; c++) {
+                int32_t v = (int32_t)fr[c];
+                float av = (float)(v < 0 ? -v : v) * inv_bot_trim;
+                if (av > f_peak) f_peak = av;
+            }
         }
 
         if (f_peak >= env) {
@@ -925,15 +1093,16 @@ static inline uint64_t dijun_spk_apply_limiter_dual_s16(float io_env_ch[2],
         hold[0] = io_hold_ch[0];
         hold[1] = io_hold_ch[1];
     }
-    const uint32_t hold_len = (hold_samples > 0u) ? hold_samples : 600u;
-    const float comp_thresh = DIJUN_SPK_COMP_THRESH_S16;
-    const float comp_slope  = DIJUN_SPK_COMP_SLOPE;
-    const float bot_knee    = (float)DIJUN_SPK_SOFT_KNEE_S16;
-    const float bot_span    = (float)(DIJUN_SPK_SOFT_CEIL_S16 - DIJUN_SPK_SOFT_KNEE_S16);
-    const float top_knee    = (float)DIJUN_SPK_TOP_SOFT_KNEE_S16;
-    const float top_span    = (float)(DIJUN_SPK_TOP_SOFT_CEIL_S16 - DIJUN_SPK_TOP_SOFT_KNEE_S16);
-    const float attack_k    = 0.30f;
-    const float release_k   = 0.0012f;
+    const uint32_t hold_len     = (hold_samples > 0u) ? hold_samples : 600u;
+    const float comp_thresh_bot = DIJUN_SPK_BOT_COMP_THRESH_S16;
+    const float comp_thresh_top = DIJUN_SPK_TOP_COMP_THRESH_S16;
+    const float comp_slope      = DIJUN_SPK_COMP_SLOPE;
+    const float bot_knee        = (float)DIJUN_SPK_SOFT_KNEE_S16;
+    const float bot_span        = (float)(DIJUN_SPK_SOFT_CEIL_S16 - DIJUN_SPK_SOFT_KNEE_S16);
+    const float top_knee        = (float)DIJUN_SPK_TOP_SOFT_KNEE_S16;
+    const float top_span        = (float)(DIJUN_SPK_TOP_SOFT_CEIL_S16 - DIJUN_SPK_TOP_SOFT_KNEE_S16);
+    const float attack_k        = 0.30f;
+    const float release_k       = 0.0012f;
 
     uint64_t limited_cnt = 0u;
     uint32_t max_abs = 0u;
@@ -945,6 +1114,8 @@ static inline uint64_t dijun_spk_apply_limiter_dual_s16(float io_env_ch[2],
             const bool is_top = (channels == 2u && c == 0u);
             const float knee = is_top ? top_knee : bot_knee;
             const float span = is_top ? top_span : bot_span;
+            const float ch_thresh = is_top ? comp_thresh_top : comp_thresh_bot;
+            const float ch_target = is_top ? DIJUN_SPK_LA_TOP_TARGET_S16 : DIJUN_SPK_LA_BOT_TARGET_S16;
             const int32_t ceil_s16 = is_top ? DIJUN_SPK_TOP_SOFT_CEIL_S16 : DIJUN_SPK_SOFT_CEIL_S16;
 
             int32_t raw_v = (int32_t)fr[c];
@@ -953,8 +1124,6 @@ static inline uint64_t dijun_spk_apply_limiter_dual_s16(float io_env_ch[2],
             float g = 1.0f;
             if (run_envelope) {
                 float target_g = 1.0f;
-                float ch_thresh = is_top ? (float)DIJUN_SPK_TOP_SOFT_KNEE_S16 : comp_thresh;
-                float ch_target = is_top ? DIJUN_SPK_LA_TOP_TARGET_S16 : DIJUN_SPK_LA_BOT_TARGET_S16;
                 if (av > ch_thresh) {
                     float comp_peak = ch_thresh + (av - ch_thresh) * comp_slope;
                     if (comp_peak > ch_target) comp_peak = ch_target;
@@ -976,6 +1145,12 @@ static inline uint64_t dijun_spk_apply_limiter_dual_s16(float io_env_ch[2],
                 env_active = (env[ci] < 0.998f);
             }
 
+            if (!env_active && av <= knee) {
+                uint32_t uabs = (uint32_t)(raw_v < 0 ? -raw_v : raw_v);
+                if (uabs > max_abs) max_abs = uabs;
+                continue;
+            }
+
             float x = (float)raw_v * g;
             float ax = x < 0.0f ? -x : x;
             bool knee_hit = false;
@@ -995,7 +1170,7 @@ static inline uint64_t dijun_spk_apply_limiter_dual_s16(float io_env_ch[2],
 
             uint32_t uabs = (uint32_t)(yi < 0 ? -yi : yi);
             if (uabs > max_abs) max_abs = uabs;
-            if (knee_hit || (env_active && av > (is_top ? top_knee : comp_thresh))) {
+            if (knee_hit || (env_active && av > ch_thresh)) {
                 limited_cnt++;
             }
         }
@@ -1013,7 +1188,11 @@ static inline uint64_t dijun_spk_apply_limiter_dual_s16(float io_env_ch[2],
     return limited_cnt;
 }
 
-/* Single-layer 1.0 ms Lookahead Soft-Knee Limiter (Bottom <= 28000 / Top <= 18860, 0 hard clips) */
+/* b000029 Track-3: Dual-Speaker 1.0 ms Lookahead Soft-Knee Limiter (pre-DSP1 headroom):
+ *   - Bottom Ch1 & mono: bit-exact delay-aligned below knee; strictly <= 16422 (-6.00 dBFS,
+ *     -1.50 dB rel to -4.50 dB trim => <= 29203 / -1.00 dBFS after DSP1 +5.0 dB boost).
+ *   - Top Ch0 (DRC/NLC bypassed): bit-exact delay-aligned below knee; strictly <= 12317
+ *     (-8.50 dBFS, -2.50 dB rel to -6.00 dB trim => <= 21903 / -3.50 dBFS after DSP1 +5.0 dB). */
 static inline uint64_t dijun_spk_apply_lookahead_limiter_s16(struct dijun_spk_dsp_state *st,
                                                              int16_t *samples,
                                                              size_t frames,
@@ -1046,14 +1225,14 @@ static inline uint64_t dijun_spk_apply_lookahead_limiter_s16(struct dijun_spk_ds
     };
     uint32_t hold[2] = { st->env_hold_ch[0], st->env_hold_ch[1] };
 
-    const float comp_thresh_bot = DIJUN_SPK_COMP_THRESH_S16;
-    const float comp_thresh_top = (float)DIJUN_SPK_TOP_SOFT_KNEE_S16;
+    const float comp_thresh_bot = DIJUN_SPK_BOT_COMP_THRESH_S16;
+    const float comp_thresh_top = DIJUN_SPK_TOP_COMP_THRESH_S16;
     const float comp_slope      = DIJUN_SPK_COMP_SLOPE;
     const float bot_knee        = (float)DIJUN_SPK_SOFT_KNEE_S16;
     const float bot_span        = (float)(DIJUN_SPK_SOFT_CEIL_S16 - DIJUN_SPK_SOFT_KNEE_S16);
     const float top_knee        = (float)DIJUN_SPK_TOP_SOFT_KNEE_S16;
     const float top_span        = (float)(DIJUN_SPK_TOP_SOFT_CEIL_S16 - DIJUN_SPK_TOP_SOFT_KNEE_S16);
-    const float attack_k        = 0.14f;
+    const float attack_k        = 0.28f;
     const float release_k       = 0.0012f;
 
     uint64_t limited_cnt = 0u;
@@ -1061,8 +1240,9 @@ static inline uint64_t dijun_spk_apply_lookahead_limiter_s16(struct dijun_spk_ds
 
     for (size_t f = 0; f < frames; f++) {
         int16_t *fr = samples + f * channels;
+        bool fading = (fade_rem > 0u);
         float fade_scale = 1.0f;
-        if (fade_rem > 0u) {
+        if (fading) {
             uint32_t step = DIJUN_SPK_RESET_FADE_SAMPLES - fade_rem + 1u;
             fade_scale = (float)step / (float)DIJUN_SPK_RESET_FADE_SAMPLES;
             fade_rem--;
@@ -1111,6 +1291,14 @@ static inline uint64_t dijun_spk_apply_lookahead_limiter_s16(struct dijun_spk_ds
             }
             if (!dijun_dsp_isfinite_f(env[ci]) || env[ci] < 0.05f || env[ci] > 1.0f) {
                 env[ci] = 1.0f;
+            }
+
+            int32_t del_i32 = (int32_t)del_s16;
+            uint32_t del_abs = (uint32_t)(del_i32 < 0 ? -del_i32 : del_i32);
+            if (!fading && env[ci] >= 1.0f && del_abs <= (uint32_t)ceil_s16 && (float)del_abs <= knee) {
+                fr[c] = del_s16;
+                if (del_abs > max_abs) max_abs = del_abs;
+                continue;
             }
 
             float x = (float)del_s16 * env[ci] * fade_scale;

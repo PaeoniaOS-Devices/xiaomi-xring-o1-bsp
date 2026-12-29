@@ -298,6 +298,22 @@ int main(int argc, char **argv)
         RCHECK(verified_ok == 195U && verified_placeholder == 10U,
                "ALL 195/195 real stock odm.img RTP waveforms transcode & pass Layer-2 CS40L26 safety guard");
 
+        /* 3b. Exhaustive 10/10 zero-byte placeholder verification (11..20_ringTone4_RTP.bin) */
+        size_t ph_exact_ok = 0U;
+        for (int32_t pid = 11; pid <= 20; ++pid) {
+            const RtpCatalogEntry *pent = real_lib.FindById(pid);
+            size_t plen = 99U;
+            uint32_t psr = 0U;
+            bool read_res = real_lib.ReadPcmBounded(pid, pcm_buf.data(), pcm_buf.size(), plen, psr);
+            if (pent != nullptr && pent->is_placeholder && pent->byte_size == 0U &&
+                pent->duration_ms == 0U && !read_res && plen == 0U) {
+                ++ph_exact_ok;
+            } else {
+                std::fprintf(stderr, "[RTP_FAIL] placeholder id=%d contract violated\n", pid);
+            }
+        }
+        RCHECK(ph_exact_ok == 10U, "ALL 10/10 stock 0-byte placeholders (id=11..20) safely flagged and skipped");
+
         /* 4. Live Cs40l26EvdevEngine empty-dir retry recovery + GetEffectInfo (mounted & unmounted
          * OHOS scene parity + STYLE_HALD8_COLOR_SHUTTER override) + TSan concurrent query */
         char prof_tmpl[256];

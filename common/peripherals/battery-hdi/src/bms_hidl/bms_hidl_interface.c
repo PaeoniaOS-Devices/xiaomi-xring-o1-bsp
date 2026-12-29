@@ -379,12 +379,17 @@ static int map_donor_charger_type_code(const DijunBatteryRoSnapshot *snap)
 
 static int32_t read_cycle_count_ro(void)
 {
+    static const char *const kCyclePaths[4] = {
+        "class/power_supply/battery/cycle_count",
+        "class/power_supply/bms/cycle_count",
+        "class/xm_power/fg_master/cycle_count",
+        "class/xm_power/fuelgauge/strategy_fg/cycle_count",
+    };
     int64_t v = 0;
-    if (bms_read_sysfs_ro_i64("class/power_supply/battery/cycle_count", &v) == 0 && v >= 0) {
-        return (int32_t)v;
-    }
-    if (bms_read_sysfs_ro_i64("class/power_supply/bms/cycle_count", &v) == 0 && v >= 0) {
-        return (int32_t)v;
+    for (size_t i = 0U; i < 4U; ++i) {
+        if (bms_read_sysfs_ro_i64(kCyclePaths[i], &v) == 0 && v >= 0) {
+            return (int32_t)v;
+        }
     }
     return 0;
 }
@@ -547,13 +552,13 @@ static int32_t bms_read_aligned_fcc_mah(const DijunBatteryRoSnapshot *snap)
     return snap->charge_full_mah;
 }
 
-static bool bms_parse_vterm_val(const char *val, bool is_nondc,
+static bool bms_parse_vterm_val(const char *val, const char *ns_pfx,
                                 char *out_key, size_t key_cap, int *out_mv)
 {
-    if (val == NULL || out_key == NULL || key_cap < 24U || out_mv == NULL || val[0] == '\0') {
+    if (val == NULL || ns_pfx == NULL || out_key == NULL || key_cap < 24U ||
+        out_mv == NULL || val[0] == '\0') {
         return false;
     }
-    const char *pfx = is_nondc ? "n:" : "";
     if (isdigit((unsigned char)val[0]) && strchr(val, ' ') == NULL) {
         char *endp = NULL;
         errno = 0;
@@ -561,7 +566,7 @@ static bool bms_parse_vterm_val(const char *val, bool is_nondc,
         if (errno != 0 || endp == val || *endp != '\0' || mv < 0L || mv > 200L) {
             return false;
         }
-        snprintf(out_key, key_cap, "%s*", pfx);
+        snprintf(out_key, key_cap, "%s*", ns_pfx);
         *out_mv = (int)mv;
         return true;
     }
@@ -596,16 +601,16 @@ static bool bms_parse_vterm_val(const char *val, bool is_nondc,
     if (errno != 0 || endp == p || *endp != '\0' || mv < 0L || mv > 200L) {
         return false;
     }
-    snprintf(out_key, key_cap, "%s%s", pfx, mode);
+    snprintf(out_key, key_cap, "%s%s", ns_pfx, mode);
     *out_mv = (int)mv;
     return true;
 }
 
-static int bms_set_vterm_dec(bool is_nondc, const char *val)
+static int bms_set_vterm_dec(const char *ns_pfx, const char *val)
 {
     char key[24];
     int mv = 0;
-    if (!bms_parse_vterm_val(val, is_nondc, key, sizeof(key), &mv)) {
+    if (!bms_parse_vterm_val(val, ns_pfx, key, sizeof(key), &mv)) {
         return 1;
     }
     pthread_mutex_lock(&g_vterm_mtx);
@@ -704,8 +709,16 @@ int PowerHidlGetState(const char *attr, char *buf)
         return 0;
     }
 
-    if (strcasecmp(attr, "vterm_dec") == 0 || strcasecmp(attr, "nondc_vterm_dec") == 0 ||
-        strcasecmp(attr, "basp_coul_vdec") == 0 || strcasecmp(attr, "smart_fv") == 0) {
+    if (strcasecmp(attr, "ndc_vstep") == 0 || strcasecmp(attr, "basp_ndc_vstep") == 0) {
+        /* XRING O1 smart_fv operates in exact 1 mV integer steps (0..200 mV);
+         * CalcVtermRoundDec((target - 1) / step * step + step) preserves 1 mV accuracy. */
+        snprintf(buf, BMS_OUT_CAP, "1");
+        return 0;
+    }
+
+    if (strcasecmp(attr, "vterm_dec") == 0 || strcasecmp(attr, "dc_vterm_dec") == 0 ||
+        strcasecmp(attr, "nondc_vterm_dec") == 0 || strcasecmp(attr, "basp_coul_vdec") == 0 ||
+        strcasecmp(attr, "smart_fv") == 0) {
         char resp[128];
         memset(resp, 0, sizeof(resp));
         if (bms_ipc_roundtrip("GET smart_fv\n", resp, sizeof(resp)) == 0 &&
@@ -1147,9 +1160,16 @@ int PowerHidlSetState(const char *attr, const char *val)
         return bms_ipc_expect_ok(cmd);
     }
 
-    if (strcasecmp(attr, "vterm_dec") == 0 || strcasecmp(attr, "nondc_vterm_dec") == 0 ||
-        strcasecmp(attr, "basp_coul_vdec") == 0 || strcasecmp(attr, "smart_fv") == 0) {
-        return bms_set_vterm_dec(strcasecmp(attr, "nondc_vterm_dec") == 0, val);
+    if (strcasecmp(attr, "vterm_dec") == 0 || strcasecmp(attr, "dc_vterm_dec") == 0 ||
+        strcasecmp(attr, "nondc_vterm_dec") == 0 || strcasecmp(attr, "basp_coul_vdec") == 0 ||
+        strcasecmp(attr, "smart_fv") == 0) {
+        const char *ns_pfx = "";
+        if (strcasecmp(attr, "nondc_vterm_dec") == 0) {
+            ns_pfx = "n:";
+        } else if (strcasecmp(attr, "dc_vterm_dec") == 0) {
+            ns_pfx = "d:";
+        }
+        return bms_set_vterm_dec(ns_pfx, val);
     }
 
     if (strcasecmp(attr, "cccv_ichg_ratio") == 0) {

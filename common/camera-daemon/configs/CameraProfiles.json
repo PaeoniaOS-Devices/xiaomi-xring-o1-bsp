@@ -91,22 +91,7 @@
                     "profileWidth": 3840,
                     "profileHeight": 2160,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
-                    ],
-                    "frameRateArray": [
-                      30
-                    ]
-                  },
-                  {
-                    "ratio": "full",
-                    "profileWidth": 2336,
-                    "profileHeight": 1080,
-                    "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30
@@ -117,9 +102,7 @@
                     "profileWidth": 1920,
                     "profileHeight": 1080,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30
@@ -130,9 +113,7 @@
                     "profileWidth": 1280,
                     "profileHeight": 720,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30
@@ -145,19 +126,7 @@
                     "profileWidth": 1920,
                     "profileHeight": 1080,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
-                    ]
-                  },
-                  {
-                    "ratio": "full",
-                    "profileWidth": 2336,
-                    "profileHeight": 1080,
-                    "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ]
                   },
                   {
@@ -165,9 +134,7 @@
                     "profileWidth": 1920,
                     "profileHeight": 1080,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ]
                   },
                   {
@@ -175,9 +142,7 @@
                     "profileWidth": 1280,
                     "profileHeight": 720,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ]
                   }
                 ]
@@ -627,22 +592,7 @@
                     "profileWidth": 3840,
                     "profileHeight": 2160,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
-                    ],
-                    "frameRateArray": [
-                      30
-                    ]
-                  },
-                  {
-                    "ratio": "full",
-                    "profileWidth": 2336,
-                    "profileHeight": 1080,
-                    "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30
@@ -653,9 +603,7 @@
                     "profileWidth": 1920,
                     "profileHeight": 1080,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30
@@ -666,9 +614,7 @@
                     "profileWidth": 1280,
                     "profileHeight": 720,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30
@@ -774,23 +720,7 @@
                     "profileWidth": 3840,
                     "profileHeight": 2160,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
-                    ],
-                    "frameRateArray": [
-                      30,
-                      60
-                    ]
-                  },
-                  {
-                    "ratio": "full",
-                    "profileWidth": 2336,
-                    "profileHeight": 1080,
-                    "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30,
@@ -802,9 +732,7 @@
                     "profileWidth": 1920,
                     "profileHeight": 1080,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30,
@@ -816,9 +744,7 @@
                     "profileWidth": 1280,
                     "profileHeight": 720,
                     "format": [
-                      "YUV_420_SP",
-                      "YCBCR_P010",
-                      "YCRCB_P010"
+                      "YUV_420_SP"
                     ],
                     "frameRateArray": [
                       30,
@@ -1128,27 +1054,12 @@
                 "profileWidth": 3840,
                 "profileHeight": 2160,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ],
                 "frameRateArray": [
                   30,
-                  60
-                ]
-              },
-              {
-                "ratio": "full",
-                "profileWidth": 2336,
-                "profileHeight": 1080,
-                "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
-                ],
-                "frameRateArray": [
-                  30,
-                  60
+                  60,
+                  120
                 ]
               },
               {
@@ -1156,9 +1067,7 @@
                 "profileWidth": 1920,
                 "profileHeight": 1080,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ],
                 "frameRateArray": [
                   30,
@@ -1170,9 +1079,7 @@
                 "profileWidth": 1280,
                 "profileHeight": 720,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ],
                 "frameRateArray": [
                   30,
@@ -1186,9 +1093,7 @@
                 "profileWidth": 1920,
                 "profileHeight": 1080,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ]
               },
               {
@@ -1196,19 +1101,7 @@
                 "profileWidth": 1920,
                 "profileHeight": 1080,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
-                ]
-              },
-              {
-                "ratio": "full",
-                "profileWidth": 2336,
-                "profileHeight": 1080,
-                "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ]
               },
               {
@@ -1216,9 +1109,7 @@
                 "profileWidth": 1920,
                 "profileHeight": 1080,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ]
               },
               {
@@ -1226,9 +1117,7 @@
                 "profileWidth": 1280,
                 "profileHeight": 720,
                 "format": [
-                  "YUV_420_SP",
-                  "YCBCR_P010",
-                  "YCRCB_P010"
+                  "YUV_420_SP"
                 ]
               }
             ]
@@ -1250,17 +1139,6 @@
                     "ratio": "4K",
                     "profileWidth": 3840,
                     "profileHeight": 2160,
-                    "format": [
-                      "YUV_420_SP"
-                    ],
-                    "frameRateArray": [
-                      30
-                    ]
-                  },
-                  {
-                    "ratio": "full",
-                    "profileWidth": 2336,
-                    "profileHeight": 1080,
                     "format": [
                       "YUV_420_SP"
                     ],
@@ -1295,14 +1173,6 @@
                   {
                     "ratio": "4K",
                     "profileWidth": 1920,
-                    "profileHeight": 1080,
-                    "format": [
-                      "YUV_420_SP"
-                    ]
-                  },
-                  {
-                    "ratio": "full",
-                    "profileWidth": 2336,
                     "profileHeight": 1080,
                     "format": [
                       "YUV_420_SP"
@@ -1707,18 +1577,6 @@
                 ]
               },
               {
-                "ratio": "full",
-                "profileWidth": 2336,
-                "profileHeight": 1080,
-                "format": [
-                  "YUV_420_SP"
-                ],
-                "frameRateArray": [
-                  30,
-                  60
-                ]
-              },
-              {
                 "ratio": "16:9 1080p",
                 "profileWidth": 1920,
                 "profileHeight": 1080,
@@ -1747,14 +1605,6 @@
               {
                 "ratio": "4K",
                 "profileWidth": 1920,
-                "profileHeight": 1080,
-                "format": [
-                  "YUV_420_SP"
-                ]
-              },
-              {
-                "ratio": "full",
-                "profileWidth": 2336,
                 "profileHeight": 1080,
                 "format": [
                   "YUV_420_SP"
@@ -2364,9 +2214,8 @@
     ]
   },
   "startupGuidancePages": [
-    "XMAGE_SMART_CAPTURE",
+    "HALD8_COLOR_IMAGE_STYLE",
     "POSE_RECOMMEND",
-    "CELIA_SMART_SHOT",
     "CUSTOM_COLOR_STYLE",
     "AI_COMPOSITION",
     "HITCHCOCK"
@@ -2448,8 +2297,8 @@
     "isVideoThreeLevelsStabilization": true,
     "isSupportedRealTimeFilterFunction": false,
     "isSupportedSuperMacroTelephoto": true,
-    "isSupportHDRVividFunction": true,
-    "isSupportedXmageFunction": true,
+    "isSupportHDRVividFunction": false,
+    "isSupportedXmageFunction": false,
     "isSupportedFrontZoomSlide": true,
     "isSupportedHighQualityPhotoFunction": true,
     "highQualityPhotoFuncDefaultValue": false,
@@ -2466,14 +2315,14 @@
     "isSupportedOverHotHidePip": true,
     "isSupportedHeifPhotoFormat": false,
     "isHeifFormatFuncDefaultValue": false,
-    "isSupportedStabilizationWithHDRVivid": true,
-    "supportedXmageStylesNum": 4,
+    "isSupportedStabilizationWithHDRVivid": false,
+    "supportedXmageStylesNum": 0,
     "superSlowMoFrameRate": 240,
     "ringLightConfigBrightness": 0.34,
     "isSupportedDepthFusion": true,
     "superMacroLivePhotoFuncDefaultValue": false,
     "is60fpsDefaultCloseEfficientVideo": true,
-    "is60fpsSupportHdrVivid": true,
+    "is60fpsSupportHdrVivid": false,
     "isSupportedNightFrontZoom": true,
     "isSupportGlobalExposure": true,
     "isSupportedDynamicFramerate": false,
@@ -2484,7 +2333,7 @@
     "isSupportedHighColorSpace": true,
     "isSupportedFestivalWatermark": true,
     "isSupportedLogStyle": true,
-    "isSupportedClassicXmageFunction": true,
+    "isSupportedClassicXmageFunction": false,
     "isSupportedScanCode": true,
     "isSupportedNightSubMode": true,
     "isSupportPortraitBeautyPro": true,
@@ -2504,7 +2353,7 @@
     "isSupportStageVideo": false,
     "isSupportedCycleClickZoom": true,
     "isSupportedRightSwipeRecordSwapSurface": true,
-    "isSupportedNewXmage": true,
+    "isSupportedNewXmage": false,
     "isSupportLiveAndAudioControlAndRightSwipeRecord": true,
     "AICompositionVersion": 3,
     "isSmartRotateSwingOpen": true,

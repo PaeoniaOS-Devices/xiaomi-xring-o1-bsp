@@ -634,7 +634,7 @@ void TestT4AndT5IpcCoalesceDwellShieldAndPreOnUnblock(const std::string &themeRo
 	g_mock.mock_aod_control_enabled = 1;
 	g_mock.mock_aod_conf_present = 1;
 	std::snprintf(g_mock.mock_aod_conf_text, sizeof(g_mock.mock_aod_conf_text),
-		"enable=1\nmax_dwell_ms=180000\n");
+		"enable=1\nmax_dwell_ms=180000\ndoze_mode=lbm_force\n");
 
 	check(RegHotPlugCallback(DummyHotplug, nullptr) == 0, "T4 RegHotPlugCallback");
 	const int fdsAfterReg = CountOpenFds();

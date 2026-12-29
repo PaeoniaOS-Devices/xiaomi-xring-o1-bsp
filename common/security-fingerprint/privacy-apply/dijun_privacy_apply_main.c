@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     int reset_all = 0;
     int self_test = 0;
     int has_mask_override = 0;
-    uint32_t mask_override = 0x3FU;
+    uint32_t mask_override = PA_DEFAULT_SAFE_MASK;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--apply") == 0) {
@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "SELFTEST_FAIL rc=%d\n", st);
             return 1;
         }
-        printf("SELFTEST_OK dualstack=v4+v6 drop_blocked=1 uid1202_3060_protected=1 const_param_protected=1 heap_plan=1\n");
+        printf("SELFTEST_OK dualstack=v4+v6 drop_blocked=1 uid1202_3060_protected=1 protected_uids=7 safe_mask=0x07 const_param_protected=1 heap_plan=1\n");
         return 0;
     }
 
@@ -125,6 +125,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     int exit_code = 0;
+    int held_lfd = -1;
+    int lock_held = 0;
 
     if (pa_init(ctx, &cfg) != 0) {
         fprintf(stderr, "dijun_privacy_apply: init failed: %s\n", ctx->last_error);
@@ -139,6 +141,15 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     }
+    if (!cfg.dry_run) {
+        int lrc = pa_lock_acquire(&cfg, &held_lfd);
+        if (lrc != 0) {
+            fprintf(stderr, "dijun_privacy_apply: lock acquire failed (rc=%d)\n", lrc);
+            exit_code = 1;
+            goto cleanup;
+        }
+        lock_held = 1;
+    }
     if (reset_all) {
         pa_set_module_mask(ctx, 0U);
     } else if (has_mask_override) {
@@ -149,6 +160,23 @@ int main(int argc, char **argv) {
             fprintf(stderr, "dijun_privacy_apply: state load failed (rc=%d): %s\n", src, ctx->last_error);
             exit_code = 1;
             goto cleanup;
+        }
+        if (!cfg.dry_run && ctx->legacy_state_detected) {
+            char bak_path[320];
+            int migrated = 0;
+            int bn = snprintf(bak_path, sizeof(bak_path), "%s.pre_mig.bak", cfg.state_path);
+            if (bn <= 0 || (size_t)bn >= sizeof(bak_path)) {
+                fprintf(stderr, "dijun_privacy_apply: backup path overflow\n");
+                exit_code = 1;
+                goto cleanup;
+            }
+            int mrc = pa_migrate_legacy_state_file_locked(ctx, cfg.state_path, bak_path, &migrated);
+            if (mrc != 0) {
+                fprintf(stderr, "dijun_privacy_apply: legacy migration failed (rc=%d): %s\n",
+                        mrc, ctx->last_error);
+                exit_code = 1;
+                goto cleanup;
+            }
         }
     }
     {
@@ -193,7 +221,7 @@ int main(int argc, char **argv) {
     }
 
     {
-        int erc = pa_execute_plan(ctx, plan);
+        int erc = lock_held ? pa_execute_plan_locked(ctx, plan) : pa_execute_plan(ctx, plan);
         if (erc != 0) {
             fprintf(stderr,
                     "dijun_privacy_apply: execute failed (rc=%d, rolled_back=%d, rollback_failed=%d, "
@@ -224,6 +252,7 @@ int main(int argc, char **argv) {
     }
 
 cleanup:
+    if (lock_held) pa_lock_release(held_lfd);
     free(plan);
     free(ctx);
     return exit_code;

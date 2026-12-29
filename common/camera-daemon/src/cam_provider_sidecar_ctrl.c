@@ -25,6 +25,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -125,7 +126,9 @@ _Static_assert(sizeof(struct cam_binder_frozen_state_info) == 16u, "frozen_state
 
 #define CAM_BC_TRANSACTION     ((uint32_t)_IOW('c', 0, struct cam_binder_transaction_data))
 #define CAM_BC_FREE_BUFFER     ((uint32_t)_IOW('c', 3, uint64_t))
-#define CAM_BC_RELEASE         ((uint32_t)_IOW('c', 6, uint32_t))
+/* Note: Do NOT issue BC_RELEASE on a reply handle without prior BC_ACQUIRE;
+ * kernel binder_transaction_buffer_release() releases the sole reply ref during BC_FREE_BUFFER. */
+#define CAM_BINDER_PING_TRANSACTION 0x5f504e47u /* '_PNG' IBinder::pingBinder */
 
 #define CAM_BR_ERROR           ((uint32_t)_IOR('r', 0, int32_t))
 #define CAM_BR_OK              ((uint32_t)_IO('r', 1))
@@ -251,16 +254,17 @@ void cam_prov_config_init_defaults(struct cam_prov_config *cfg)
 {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->enable = false;
-    cfg->legacy_os4_bridge_keep = true;
-    cfg->backend_mode = CAM_PROV_MODE_LEGACY_RCI;
+    cfg->enable = true;
+    cfg->backend_mode = CAM_PROV_MODE_AIDL_DUAL;
     cfg->isolate_mount_ns = true;
     cfg->require_mivi_plugins = true;
     cfg->require_bgservice_probe = true;
     cfg->require_postproc_probe = false;
+    cfg->require_gcb_probe = false;
     cfg->min_mivi_plugin_count = 20u;
     cfg->min_suite_count = 15u;
     cfg->idle_timeout_ms = CAM_PROV_DEFAULT_IDLE_TIMEOUT_MS;
+    cfg->idle_peer_timeout_ms = CAM_PROV_DEFAULT_IDLE_PEER_TIMEOUT_MS;
     cfg->start_timeout_ms = CAM_PROV_DEFAULT_START_TIMEOUT_MS;
     cfg->stop_grace_ms = CAM_PROV_DEFAULT_STOP_GRACE_MS;
     cfg->probe_interval_ms = 25u;
@@ -273,6 +277,7 @@ void cam_prov_config_init_defaults(struct cam_prov_config *cfg)
     copy_str(cfg->servicemanager_bin, sizeof(cfg->servicemanager_bin), CAM_PROV_DEFAULT_SM_BIN);
     copy_str(cfg->vndservicemanager_bin, sizeof(cfg->vndservicemanager_bin), CAM_PROV_DEFAULT_VNDSM_BIN);
     copy_str(cfg->allocator_bin, sizeof(cfg->allocator_bin), CAM_PROV_DEFAULT_ALLOC_BIN);
+    copy_str(cfg->gcb_bin, sizeof(cfg->gcb_bin), CAM_PROV_DEFAULT_GCB_BIN);
     cfg->aidlbgservice_bin[0] = '\0';
     cfg->postprocservice_bin[0] = '\0';
     copy_str(cfg->hal_core_so, sizeof(cfg->hal_core_so), CAM_PROV_DEFAULT_HAL_CORE_SO);
@@ -329,11 +334,8 @@ int cam_prov_config_load_file(const char *conf_path, struct cam_prov_config *cfg
             }
             if (strcmp(key, "enable") == 0) {
                 if (!parse_bool01(val, &tmp.enable)) return -EINVAL;
-            } else if (strcmp(key, "legacy_os4_bridge_keep") == 0) {
-                if (!parse_bool01(val, &tmp.legacy_os4_bridge_keep)) return -EINVAL;
             } else if (strcmp(key, "backend_mode") == 0) {
-                if (strcmp(val, "legacy_rci") == 0) tmp.backend_mode = CAM_PROV_MODE_LEGACY_RCI;
-                else if (strcmp(val, "aidl_dual") == 0) tmp.backend_mode = CAM_PROV_MODE_AIDL_DUAL;
+                if (strcmp(val, "aidl_dual") == 0) tmp.backend_mode = CAM_PROV_MODE_AIDL_DUAL;
                 else if (strcmp(val, "aidl_only") == 0) tmp.backend_mode = CAM_PROV_MODE_AIDL_ONLY;
                 else return -EINVAL;
             } else if (strcmp(key, "isolate_mount_ns") == 0) {
@@ -344,12 +346,20 @@ int cam_prov_config_load_file(const char *conf_path, struct cam_prov_config *cfg
                 if (!parse_bool01(val, &tmp.require_bgservice_probe)) return -EINVAL;
             } else if (strcmp(key, "require_postproc_probe") == 0) {
                 if (!parse_bool01(val, &tmp.require_postproc_probe)) return -EINVAL;
+            } else if (strcmp(key, "require_gcb_probe") == 0) {
+                if (!parse_bool01(val, &tmp.require_gcb_probe)) return -EINVAL;
             } else if (strcmp(key, "min_mivi_plugin_count") == 0) {
                 if (!parse_u32_strict(val, 0u, 256u, &tmp.min_mivi_plugin_count)) return -EINVAL;
             } else if (strcmp(key, "min_suite_count") == 0) {
                 if (!parse_u32_strict(val, 0u, 64u, &tmp.min_suite_count)) return -EINVAL;
             } else if (strcmp(key, "idle_timeout_ms") == 0) {
                 if (!parse_u32_strict(val, CAM_PROV_MIN_IDLE_TIMEOUT_MS, CAM_PROV_MAX_IDLE_TIMEOUT_MS, &tmp.idle_timeout_ms)) return -EINVAL;
+            } else if (strcmp(key, "idle_peer_timeout_ms") == 0) {
+                if (strcmp(val, "0") == 0) {
+                    tmp.idle_peer_timeout_ms = 0u;
+                } else if (!parse_u32_strict(val, 100u, CAM_PROV_MAX_IDLE_TIMEOUT_MS, &tmp.idle_peer_timeout_ms)) {
+                    return -EINVAL;
+                }
             } else if (strcmp(key, "start_timeout_ms") == 0) {
                 if (!parse_u32_strict(val, 50u, 30000u, &tmp.start_timeout_ms)) return -EINVAL;
             } else if (strcmp(key, "stop_grace_ms") == 0) {
@@ -383,6 +393,12 @@ int cam_prov_config_load_file(const char *conf_path, struct cam_prov_config *cfg
                 else {
                     if (!cam_prov_path_is_safe(val)) return -EINVAL;
                     copy_str(tmp.allocator_bin, sizeof(tmp.allocator_bin), val);
+                }
+            } else if (strcmp(key, "gcb_bin") == 0) {
+                if (val[0] == '\0' || strcmp(val, "none") == 0) tmp.gcb_bin[0] = '\0';
+                else {
+                    if (!cam_prov_path_is_safe(val)) return -EINVAL;
+                    copy_str(tmp.gcb_bin, sizeof(tmp.gcb_bin), val);
                 }
             } else if (strcmp(key, "aidlbgservice_bin") == 0) {
                 if (val[0] == '\0' || strcmp(val, "embedded") == 0 || strcmp(val, "none") == 0) {
@@ -474,6 +490,73 @@ static bool is_reg_readable_nofollow(const char *path)
     return access(path, R_OK) == 0;
 }
 
+/* Enforce /linkerconfig/ld.config.txt isolated [vendor] <-> [system] whitelist:
+ *   - [vendor] namespace permits /odm, /vendor, /system/vendor, /data/vendor, /mnt/vendor
+ *     and STRICTLY FORBIDS /system/lib64 or /system_ext/lib64 (except /system/vendor).
+ *   - [system] namespace permits /system, /system_ext, /apex, /data and forbids /vendor, /odm. */
+bool cam_prov_ld_preload_matches_namespace(bool is_vendor_ns, const char *ld_preload)
+{
+    if (!ld_preload || ld_preload[0] == '\0') return true;
+    const char *p = ld_preload;
+    while (*p != '\0') {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (len == 0u) return false;
+        if (is_vendor_ns) {
+            bool is_sys_vendor = (len >= 15u && strncmp(p, "/system/vendor/", 15u) == 0);
+            if (!is_sys_vendor &&
+                ((len >= 8u && strncmp(p, "/system/", 8u) == 0) ||
+                 (len >= 12u && strncmp(p, "/system_ext/", 12u) == 0) ||
+                 (len >= 6u && strncmp(p, "/apex/", 6u) == 0))) {
+                return false;
+            }
+        } else {
+            if ((len >= 8u && strncmp(p, "/vendor/", 8u) == 0) ||
+                (len >= 5u && strncmp(p, "/odm/", 5u) == 0)) {
+                return false;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return true;
+}
+
+int cam_prov_compose_ld_preload(const char *base_preload,
+                                const char *primary_extra_so,
+                                const char *fallback_extra_so,
+                                char *out_buf,
+                                size_t out_cap)
+{
+    if (!out_buf || out_cap == 0u) return -EINVAL;
+    out_buf[0] = '\0';
+
+    const char *extra = NULL;
+    if (primary_extra_so && primary_extra_so[0] && is_reg_readable_nofollow(primary_extra_so)) {
+        extra = primary_extra_so;
+    } else if (fallback_extra_so && fallback_extra_so[0] &&
+               is_reg_readable_nofollow(fallback_extra_so)) {
+        extra = fallback_extra_so;
+    }
+
+    const bool has_base = (base_preload && base_preload[0] != '\0');
+    int n = 0;
+    if (has_base && extra) {
+        n = snprintf(out_buf, out_cap, "%s:%s", base_preload, extra);
+    } else if (has_base) {
+        n = snprintf(out_buf, out_cap, "%s", base_preload);
+    } else if (extra) {
+        n = snprintf(out_buf, out_cap, "%s", extra);
+    } else {
+        return 0;
+    }
+    if (n < 0 || (size_t)n >= out_cap) {
+        out_buf[0] = '\0';
+        return -ENOSPC;
+    }
+    return 0;
+}
+
 static uint32_t count_so_files_in_dir(const char *dir_path)
 {
     if (!cam_prov_path_is_safe(dir_path)) return 0u;
@@ -528,6 +611,7 @@ int cam_prov_preflight_assets(const struct cam_prov_config *cfg,
 
     local.provider_bin_ok = is_reg_exec_nofollow(cfg->provider_bin);
     local.servicemanager_bin_ok = is_reg_exec_nofollow(cfg->servicemanager_bin);
+    local.gcb_bin_ok = (cfg->gcb_bin[0] != '\0') && is_reg_exec_nofollow(cfg->gcb_bin);
     local.hal_core_ok = is_reg_readable_nofollow(cfg->hal_core_so);
     local.mialgo_ok = is_reg_readable_nofollow(cfg->mialgo_so);
     local.mivi_plugin_count = count_so_files_in_dir(cfg->mivi_plugins_dir);
@@ -550,6 +634,9 @@ int cam_prov_preflight_assets(const struct cam_prov_config *cfg,
     } else if (!local.provider_bin_ok) {
         local.err_code = -ENOENT;
         copy_str(local.reason, sizeof(local.reason), "missing_provider_bin");
+    } else if (cfg->require_gcb_probe && !local.gcb_bin_ok) {
+        local.err_code = -ENOENT;
+        copy_str(local.reason, sizeof(local.reason), "missing_gcb_bin");
     } else if (!local.hal_core_ok) {
         local.err_code = -ENOENT;
         copy_str(local.reason, sizeof(local.reason), "missing_libmicamera_hal_core");
@@ -607,10 +694,20 @@ const char *cam_prov_slot_name(enum cam_prov_service_slot slot)
         case CAM_SLOT_SERVICEMANAGER:    return "cam_servicemanager";
         case CAM_SLOT_VNDSERVICEMANAGER: return "cam_vndservicemanager";
         case CAM_SLOT_ALLOCATOR:         return "cam_allocator_v2";
+        case CAM_SLOT_GCB:               return "vendor.xring.graphics.gcb-service-default";
         case CAM_SLOT_PROVIDER:          return "vendor.xring.camera.provider-service";
         case CAM_SLOT_AIDLBGSERVICE:     return "aidlbgservice";
         case CAM_SLOT_POSTPROCSERVICE:   return "postprocservice";
         default:                         return "unknown";
+    }
+}
+
+const char *cam_prov_backend_mode_name(enum cam_prov_backend_mode mode)
+{
+    switch (mode) {
+        case CAM_PROV_MODE_AIDL_DUAL:  return "aidl_dual";
+        case CAM_PROV_MODE_AIDL_ONLY:  return "aidl_only";
+        default:                       return "unknown";
     }
 }
 
@@ -652,6 +749,192 @@ int cam_prov_enter_isolated_binderfs_mount_ns(const char *binderfs_dir,
     (void)mkdir(target_binderfs_dir, 0755);
     if (mount(binderfs_dir, target_binderfs_dir, NULL, MS_BIND, NULL) != 0) {
         return -errno;
+    }
+    return 0;
+}
+
+static bool tz_value_is_safe_ascii(const char *s, size_t max_len)
+{
+    if (!s || !s[0]) return false;
+    size_t n = 0u;
+    for (; s[n] != '\0'; n++) {
+        unsigned char c = (unsigned char)s[n];
+        if (n >= max_len || c < 0x21u || c >= 0x7fu) return false;
+    }
+    return n > 0u;
+}
+
+static const char *map_iana_to_posix_tz(const char *line)
+{
+    if (!line || !line[0]) return NULL;
+    if (strcmp(line, "Asia/Shanghai") == 0 ||
+        strcmp(line, "Asia/Chongqing") == 0 ||
+        strcmp(line, "Asia/Harbin") == 0 ||
+        strcmp(line, "Asia/Hong_Kong") == 0 ||
+        strcmp(line, "Asia/Macau") == 0 ||
+        strcmp(line, "Asia/Taipei") == 0 ||
+        strcmp(line, "Asia/Urumqi") == 0 ||
+        strcmp(line, "PRC") == 0) {
+        return "CST-8";
+    }
+    if (strcmp(line, "UTC") == 0 || strcmp(line, "Etc/UTC") == 0 ||
+        strcmp(line, "GMT") == 0 || strcmp(line, "Etc/GMT") == 0) {
+        return "UTC0";
+    }
+    if (strcmp(line, "Asia/Tokyo") == 0) return "JST-9";
+    if (strcmp(line, "Asia/Seoul") == 0) return "KST-9";
+    if (strcmp(line, "Asia/Singapore") == 0) return "SGT-8";
+    return NULL;
+}
+
+int cam_prov_resolve_effective_tz(const char *env_tz,
+                                  const char *etc_timezone_path,
+                                  char *out_tz,
+                                  size_t out_cap)
+{
+    if (!out_tz || out_cap < 8u) return -EINVAL;
+    if (tz_value_is_safe_ascii(env_tz, 63u)) {
+        const char *mapped = map_iana_to_posix_tz(env_tz);
+        const char *use = mapped ? mapped : env_tz;
+        int n = snprintf(out_tz, out_cap, "%s", use);
+        return (n > 0 && (size_t)n < out_cap) ? 0 : -ENOSPC;
+    }
+    if (etc_timezone_path && cam_prov_path_is_safe(etc_timezone_path)) {
+        int fd = open(etc_timezone_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 256) {
+                char buf[260];
+                ssize_t rd = read(fd, buf, sizeof(buf) - 1u);
+                close(fd);
+                if (rd > 0) {
+                    buf[rd] = '\0';
+                    char *p = buf;
+                    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+                    char *end = p;
+                    while (*end != '\0' && *end != '\r' && *end != '\n' && *end != ' ' && *end != '\t') end++;
+                    *end = '\0';
+                    const char *mapped = map_iana_to_posix_tz(p);
+                    if (mapped) {
+                        int n = snprintf(out_tz, out_cap, "%s", mapped);
+                        return (n > 0 && (size_t)n < out_cap) ? 0 : -ENOSPC;
+                    }
+                    if (tz_value_is_safe_ascii(p, 63u) && strchr(p, '/') == NULL) {
+                        int n = snprintf(out_tz, out_cap, "%s", p);
+                        return (n > 0 && (size_t)n < out_cap) ? 0 : -ENOSPC;
+                    }
+                }
+            } else {
+                close(fd);
+            }
+        }
+    }
+    int n = snprintf(out_tz, out_cap, "%s", CAM_PROV_DEFAULT_EXIF_TZ);
+    return (n > 0 && (size_t)n < out_cap) ? 0 : -ENOSPC;
+}
+
+int cam_prov_sync_sdsr_version_file(const char *src_path,
+                                    const char *dst_path,
+                                    uid_t owner_uid,
+                                    gid_t owner_gid)
+{
+    if (!cam_prov_path_is_safe(src_path) || !cam_prov_path_is_safe(dst_path)) {
+        return -EINVAL;
+    }
+    int sfd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return -errno;
+
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || sst.st_size <= 0 || sst.st_size > 4096) {
+        close(sfd);
+        return -EINVAL;
+    }
+    char sbuf[4097];
+    size_t sgot = 0u;
+    while (sgot < (size_t)sst.st_size) {
+        ssize_t r = read(sfd, sbuf + sgot, (size_t)sst.st_size - sgot);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            int e = -errno;
+            close(sfd);
+            return e;
+        }
+        if (r == 0) break;
+        sgot += (size_t)r;
+    }
+    close(sfd);
+    if (sgot == 0u || sbuf[0] < '0' || sbuf[0] > '9') {
+        return -EINVAL;
+    }
+
+    struct stat dst_st;
+    if (lstat(dst_path, &dst_st) == 0) {
+        if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
+            return -ELOOP;
+        }
+        if ((size_t)dst_st.st_size == sgot) {
+            int dfd = open(dst_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (dfd >= 0) {
+                char dbuf[4097];
+                size_t dgot = 0u;
+                while (dgot < sgot) {
+                    ssize_t r = read(dfd, dbuf + dgot, sgot - dgot);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    dgot += (size_t)r;
+                }
+                close(dfd);
+                if (dgot == sgot && memcmp(dbuf, sbuf, sgot) == 0) {
+                    return 0; /* already byte-identical */
+                }
+            }
+        }
+    } else if (errno != ENOENT) {
+        return -errno;
+    }
+
+    /* Ensure immediate parent directory exists (best-effort; ignores EEXIST) */
+    char parent[CAM_PROV_PATH_MAX];
+    int pn = snprintf(parent, sizeof(parent), "%s", dst_path);
+    if (pn <= 0 || (size_t)pn >= sizeof(parent)) return -ENAMETOOLONG;
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        (void)mkdir(parent, 0770);
+    }
+
+    char tmp_path[CAM_PROV_PATH_MAX + 48u];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", dst_path, (long)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return -ENAMETOOLONG;
+    (void)unlink(tmp_path);
+
+    int tfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (tfd < 0) return -errno;
+    size_t woff = 0u;
+    while (woff < sgot) {
+        ssize_t w = write(tfd, sbuf + woff, sgot - woff);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = -errno;
+            close(tfd);
+            (void)unlink(tmp_path);
+            return e;
+        }
+        woff += (size_t)w;
+    }
+    (void)fchmod(tfd, 0644);
+    if (geteuid() == 0u && (owner_uid != 0u || owner_gid != 0u)) {
+        (void)fchown(tfd, owner_uid, owner_gid);
+    }
+    if (close(tfd) != 0) {
+        int e = -errno;
+        (void)unlink(tmp_path);
+        return e;
+    }
+    if (rename(tmp_path, dst_path) != 0) {
+        int e = -errno;
+        (void)unlink(tmp_path);
+        return e;
     }
     return 0;
 }
@@ -877,11 +1160,80 @@ int cam_prov_write_exec_secon(const char *attr_path, const char *secon)
     return 0;
 }
 
+static const gid_t k_cam_prov_default_cam_gids[] = {
+    1000, /* system */
+    1003, /* graphics (/dev/graphics/{cmdlist,dpu_iommu} 0660 system:graphics; /dev/dri/card0 stays blocked) */
+    1004, /* input */
+    1005, /* audio */
+    1006, /* camera */
+    1007, /* log */
+    1013, /* media */
+    1026, /* drmrpc */
+    1047, /* cameraserver */
+    3010, /* wakelock */
+    3012, /* readtracefs */
+    3028, /* camera_host */
+    3090, /* dev_camera */
+};
+
+const gid_t *cam_prov_default_cam_gids(size_t *out_count)
+{
+    if (out_count) {
+        *out_count = sizeof(k_cam_prov_default_cam_gids) / sizeof(k_cam_prov_default_cam_gids[0]);
+    }
+    return k_cam_prov_default_cam_gids;
+}
+
+static void child_log_errno_stderr(const char *what, int err)
+{
+    char buf[160];
+    size_t pos = 0u;
+    static const char prefix[] = "cam_prov_ctrl: ERROR default_spawn_service ";
+    static const char mid[] = " failed errno=";
+    size_t plen = sizeof(prefix) - 1u;
+    size_t mlen = sizeof(mid) - 1u;
+    if (plen < sizeof(buf)) {
+        memcpy(buf + pos, prefix, plen);
+        pos += plen;
+    }
+    if (what) {
+        size_t wlen = strlen(what);
+        if (pos + wlen + mlen + 16u < sizeof(buf)) {
+            memcpy(buf + pos, what, wlen);
+            pos += wlen;
+        }
+    }
+    if (pos + mlen + 16u < sizeof(buf)) {
+        memcpy(buf + pos, mid, mlen);
+        pos += mlen;
+    }
+    int v = (err < 0) ? -err : err;
+    char digits[16];
+    size_t dlen = 0u;
+    if (v == 0) {
+        digits[dlen++] = '0';
+    } else {
+        while (v > 0 && dlen < sizeof(digits)) {
+            digits[dlen++] = (char)('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    while (dlen > 0u && pos + 2u < sizeof(buf)) {
+        buf[pos++] = digits[--dlen];
+    }
+    if (pos + 1u < sizeof(buf)) {
+        buf[pos++] = '\n';
+    }
+    ssize_t wr = write(STDERR_FILENO, buf, pos);
+    (void)wr;
+}
+
 static pid_t default_spawn_service(const struct cam_prov_spawn_req *req, void *ctx)
 {
     (void)ctx;
     if (!req || !req->bin_path || !req->bin_path[0]) return -EINVAL;
 
+    const pid_t orig_ppid = getpid();
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (pid > 0) {
@@ -891,7 +1243,6 @@ static pid_t default_spawn_service(const struct cam_prov_spawn_req *req, void *c
 
     /* Child: place in isolated process group to prevent orphan leaks on reclaim */
     (void)setpgid(0, 0);
-    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
 
     /* Enter private mount-ns and bind-mount isolated binderfs onto /dev/binderfs BEFORE
      * dropping privileges or transitioning SELinux domain so stock binaries hardcoding
@@ -922,21 +1273,9 @@ static pid_t default_spawn_service(const struct cam_prov_spawn_req *req, void *c
                 _exit(126);
             }
         } else {
-            static const gid_t cam_gids[] = {
-                1000, /* system */
-                1004, /* input */
-                1005, /* audio */
-                1006, /* camera */
-                1007, /* log */
-                1013, /* media */
-                1026, /* drmrpc */
-                1047, /* cameraserver */
-                3010, /* wakelock */
-                3012, /* readtracefs */
-                3028, /* camera_host */
-                3090, /* dev_camera */
-            };
-            if (setgroups(sizeof(cam_gids) / sizeof(cam_gids[0]), cam_gids) != 0) {
+            size_t ngids = 0u;
+            const gid_t *cam_gids = cam_prov_default_cam_gids(&ngids);
+            if (setgroups(ngids, cam_gids) != 0) {
                 _exit(126);
             }
         }
@@ -979,6 +1318,51 @@ static pid_t default_spawn_service(const struct cam_prov_spawn_req *req, void *c
     } else {
         unsetenv("LD_PRELOAD");
     }
+    /* b000041 Track T4: Ensure MIVI swjpegencode inside XrCamProvider uses local CST-8
+     * (or host /etc/timezone / explicit TZ) instead of UTC, eliminating the 8h rear EXIF offset. */
+    {
+        char tz_buf[64];
+        const char *tz_path = (req->etc_timezone_path && req->etc_timezone_path[0])
+                                  ? req->etc_timezone_path
+                                  : "/etc/timezone";
+        if (cam_prov_resolve_effective_tz(getenv("TZ"), tz_path, tz_buf, sizeof(tz_buf)) == 0) {
+            setenv("TZ", tz_buf, 1);
+        }
+    }
+
+    /* Zero RLIMIT_CORE (inherited across execve to prevent vfs_coredump D-state
+     * deadlocks like b000035 XrCamProvider:9658) and clear dumpable (protects the
+     * fork-to-execve window) strictly AFTER setresgid/setresuid/capset/ambient
+     * so credential transitions cannot reset dumpable or pdeath_signal. */
+    struct rlimit rl_core;
+    rl_core.rlim_cur = 0;
+    rl_core.rlim_max = 0;
+    if (setrlimit(RLIMIT_CORE, &rl_core) != 0) {
+        child_log_errno_stderr("setrlimit(RLIMIT_CORE,0)", errno);
+    }
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        child_log_errno_stderr("prctl(PR_SET_DUMPABLE,0)", errno);
+    }
+
+    /* Arm PR_SET_PDEATHSIG unconditionally AFTER setresgid/setresuid/capset/ambient
+     * (credential transitions clear pdeath_signal in Linux commit_creds) and verify
+     * orig_ppid immediately before execve to close the fork-vs-parent-death race. */
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0) {
+        child_log_errno_stderr("prctl(PR_SET_PDEATHSIG,SIGTERM)", errno);
+    }
+    if (getppid() != orig_ppid) {
+        _exit(125);
+    }
+
+    /* Guarantee deterministic "/" CWD inside Sidecar chroot/mount-ns before execve so stock
+     * OS4 HAL relative paths such as "odm/etc/camera/xiaomi/ecoenginevendorstreamconfig.json"
+     * (mihal::MiviSettings::initialize @ libmicamera_hal_core.so) always resolve strictly inside
+     * the chroot root with zero host path escape. */
+    if (req->bin_path[0] == '/') {
+        if (chdir("/") != 0) {
+            _exit(125);
+        }
+    }
 
     char *argv_exec[3];
     argv_exec[0] = (char *)req->bin_path;
@@ -988,24 +1372,21 @@ static pid_t default_spawn_service(const struct cam_prov_spawn_req *req, void *c
     _exit(127);
 }
 
-static void binder_send_cleanup_cmds(int fd, uint64_t reply_buf, bool has_handle, uint32_t handle)
+size_t cam_prov_binder_build_free_buffer_cmd(uint64_t reply_buf,
+                                             uint8_t *out_buf,
+                                             size_t out_cap)
 {
-    uint8_t wbuf[32];
-    size_t wlen = 0u;
-    if (has_handle) {
-        uint32_t cmd_rel = CAM_BC_RELEASE;
-        memcpy(wbuf + wlen, &cmd_rel, 4u);
-        wlen += 4u;
-        memcpy(wbuf + wlen, &handle, 4u);
-        wlen += 4u;
-    }
-    if (reply_buf != 0ULL) {
-        uint32_t cmd_free = CAM_BC_FREE_BUFFER;
-        memcpy(wbuf + wlen, &cmd_free, 4u);
-        wlen += 4u;
-        memcpy(wbuf + wlen, &reply_buf, 8u);
-        wlen += 8u;
-    }
+    if (reply_buf == 0ULL || !out_buf || out_cap < 12u) return 0u;
+    uint32_t cmd_free = CAM_BC_FREE_BUFFER;
+    memcpy(out_buf, &cmd_free, 4u);
+    memcpy(out_buf + 4u, &reply_buf, 8u);
+    return 12u;
+}
+
+static void binder_send_cleanup_cmds(int fd, uint64_t reply_buf)
+{
+    uint8_t wbuf[16];
+    size_t wlen = cam_prov_binder_build_free_buffer_cmd(reply_buf, wbuf, sizeof(wbuf));
     if (wlen > 0u) {
         struct cam_binder_write_read bwr;
         memset(&bwr, 0, sizeof(bwr));
@@ -1013,6 +1394,194 @@ static void binder_send_cleanup_cmds(int fd, uint64_t reply_buf, bool has_handle
         bwr.write_buffer = (uint64_t)(uintptr_t)wbuf;
         (void)ioctl(fd, CAM_BINDER_WRITE_READ, &bwr);
     }
+}
+
+static bool binder_dev_name_is_safe(const char *name)
+{
+    if (!name || !name[0]) return false;
+    size_t len = strlen(name);
+    if (len == 0u || len >= 32u) return false;
+    if (strstr(name, "..") != NULL) return false;
+    for (size_t i = 0u; i < len; i++) {
+        char c = name[i];
+        bool ok = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '_' || c == '-');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Tier 1A: Probe whether isolated servicemanager / vndservicemanager has registered
+ * as binder context manager (handle 0) via zero-payload PING_TRANSACTION ('_PNG').
+ * Returns 0 on BR_REPLY (ready), -EAGAIN if context manager not yet registered, or
+ * -ENOSYS when binderfs char device is absent (host/mock environment, zero wait). */
+int cam_prov_probe_binder_ctx_mgr_ready(const char *binderfs_dir,
+                                        const char *binder_dev_name,
+                                        uint32_t timeout_ms)
+{
+    if (!cam_prov_path_is_safe(binderfs_dir) || !binder_dev_name_is_safe(binder_dev_name)) {
+        return -EINVAL;
+    }
+    if (timeout_ms == 0u) timeout_ms = 15u;
+
+    char bdev[CAM_PROV_PATH_MAX + 48u];
+    int n = snprintf(bdev, sizeof(bdev), "%s/%s", binderfs_dir, binder_dev_name);
+    if (n <= 0 || (size_t)n >= sizeof(bdev)) return -ENAMETOOLONG;
+
+    int fd = open(bdev, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        int err = errno;
+        if (err == ENOENT || err == ENOTDIR || err == ENODEV) return -ENOSYS;
+        return -err;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        close(fd);
+        return -ENOSYS;
+    }
+
+    struct cam_binder_version ver;
+    memset(&ver, 0, sizeof(ver));
+    if (ioctl(fd, CAM_BINDER_VERSION, &ver) != 0 || ver.protocol_version != CAM_BINDER_PROTO_V8) {
+        close(fd);
+        return -EAGAIN;
+    }
+
+    void *mapped = mmap(NULL, CAM_BINDER_MMAP_SIZE, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+        close(fd);
+        return -EAGAIN;
+    }
+
+    uint8_t wbuf[4u + sizeof(struct cam_binder_transaction_data)];
+    uint32_t bc_cmd = CAM_BC_TRANSACTION;
+    struct cam_binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.handle = 0u; /* Context Manager (servicemanager / vndservicemanager) */
+    tr.code = CAM_BINDER_PING_TRANSACTION;
+    tr.flags = 0u;
+    tr.data_size = 0ULL;
+    tr.offsets_size = 0ULL;
+    tr.data.ptr.buffer = 0ULL;
+    tr.data.ptr.offsets = 0ULL;
+    memcpy(wbuf, &bc_cmd, 4u);
+    memcpy(wbuf + 4u, &tr, sizeof(tr));
+
+    struct cam_binder_write_read bwr;
+    memset(&bwr, 0, sizeof(bwr));
+    bwr.write_size = (int64_t)sizeof(wbuf);
+    bwr.write_buffer = (uint64_t)(uintptr_t)wbuf;
+    if (ioctl(fd, CAM_BINDER_WRITE_READ, &bwr) != 0) {
+        munmap(mapped, CAM_BINDER_MMAP_SIZE);
+        close(fd);
+        return -EAGAIN;
+    }
+
+    int rc = -EAGAIN;
+    uint64_t deadline = default_now_ms(NULL) + (uint64_t)timeout_ms;
+    int slice_cap = (timeout_ms > 10u) ? 10 : (int)timeout_ms;
+    uint8_t rbuf[512];
+
+    for (int iter = 0; iter < 64; iter++) {
+        uint64_t now = default_now_ms(NULL);
+        if (now >= deadline) break;
+        int wait_ms = (int)(deadline - now);
+        if (wait_ms > slice_cap) wait_ms = slice_cap;
+
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        if (!(pfd.revents & POLLIN)) continue;
+
+        memset(&bwr, 0, sizeof(bwr));
+        bwr.read_size = (int64_t)sizeof(rbuf);
+        bwr.read_buffer = (uint64_t)(uintptr_t)rbuf;
+        if (ioctl(fd, CAM_BINDER_WRITE_READ, &bwr) != 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+
+        size_t pos = 0u;
+        size_t lim = (bwr.read_consumed > 0) ? (size_t)bwr.read_consumed : 0u;
+        if (lim > sizeof(rbuf)) lim = sizeof(rbuf);
+
+        bool done = false;
+        while (pos + 4u <= lim) {
+            uint32_t br = 0u;
+            memcpy(&br, rbuf + pos, 4u);
+            pos += 4u;
+
+            if (br == CAM_BR_NOOP || br == CAM_BR_OK || br == CAM_BR_TXN_COMPLETE ||
+                br == CAM_BR_SPAWN_LOOPER || br == CAM_BR_FINISHED ||
+                br == CAM_BR_ONEWAY_SPAM || br == CAM_BR_TXN_PEND_FROZEN) {
+                continue;
+            }
+            if (br == CAM_BR_DEAD_REPLY || br == CAM_BR_FAILED_REPLY || br == CAM_BR_FROZEN_REPLY) {
+                rc = -EAGAIN;
+                done = true;
+                break;
+            }
+            if (br == CAM_BR_ERROR || br == CAM_BR_ACQUIRE_RESULT) {
+                if (pos + 4u > lim) { done = true; break; }
+                pos += 4u;
+                if (br == CAM_BR_ERROR) { rc = -EAGAIN; done = true; break; }
+                continue;
+            }
+            if (br == CAM_BR_INCREFS || br == CAM_BR_ACQUIRE ||
+                br == CAM_BR_RELEASE || br == CAM_BR_DECREFS) {
+                if (pos + sizeof(struct cam_binder_ptr_cookie) > lim) { done = true; break; }
+                pos += sizeof(struct cam_binder_ptr_cookie);
+                continue;
+            }
+            if (br == CAM_BR_ATTEMPT_ACQUIRE) {
+                if (pos + sizeof(struct cam_binder_pri_ptr_cookie) > lim) { done = true; break; }
+                pos += sizeof(struct cam_binder_pri_ptr_cookie);
+                continue;
+            }
+            if (br == CAM_BR_DEAD_BINDER || br == CAM_BR_CLEAR_DEATH_DN || br == CAM_BR_CLEAR_FREEZE_DN) {
+                if (pos + 8u > lim) { done = true; break; }
+                pos += 8u;
+                continue;
+            }
+            if (br == CAM_BR_FROZEN_BINDER) {
+                if (pos + sizeof(struct cam_binder_frozen_state_info) > lim) { done = true; break; }
+                pos += sizeof(struct cam_binder_frozen_state_info);
+                continue;
+            }
+            if (br == CAM_BR_TRANSACTION) {
+                if (pos + sizeof(struct cam_binder_transaction_data) > lim) { done = true; break; }
+                pos += sizeof(struct cam_binder_transaction_data);
+                continue;
+            }
+            if (br == CAM_BR_TRANSACTION_SC) {
+                if (pos + sizeof(struct cam_binder_transaction_data_secctx) > lim) { done = true; break; }
+                pos += sizeof(struct cam_binder_transaction_data_secctx);
+                continue;
+            }
+            if (br == CAM_BR_REPLY) {
+                if (pos + sizeof(struct cam_binder_transaction_data) > lim) { done = true; break; }
+                struct cam_binder_transaction_data rtr;
+                memcpy(&rtr, rbuf + pos, sizeof(rtr));
+                pos += sizeof(rtr);
+                binder_send_cleanup_cmds(fd, rtr.data.ptr.buffer);
+                rc = 0;
+                done = true;
+                break;
+            }
+            done = true;
+            break;
+        }
+        if (done) break;
+    }
+
+    munmap(mapped, CAM_BINDER_MMAP_SIZE);
+    close(fd);
+    return rc;
 }
 
 /* Native Linux 6.18 Binder ioctl IServiceManager::checkService probe directly on
@@ -1178,7 +1747,6 @@ int cam_prov_probe_aidl_service_timeout(const char *binderfs_dir,
                 pos += sizeof(rtr);
 
                 uint32_t handle = 0u;
-                bool has_handle = false;
                 uintptr_t dbuf = (uintptr_t)rtr.data.ptr.buffer;
                 uintptr_t obuf = (uintptr_t)rtr.data.ptr.offsets;
                 if (dbuf >= map_lo && dbuf <= map_hi &&
@@ -1198,9 +1766,8 @@ int cam_prov_probe_aidl_service_timeout(const char *binderfs_dir,
                         offs_cnt > 0u ? offs_local : NULL,
                         offs_cnt,
                         &handle);
-                    if (rc == 0 && handle != 0u) has_handle = true;
                 }
-                binder_send_cleanup_cmds(fd, rtr.data.ptr.buffer, has_handle, handle);
+                binder_send_cleanup_cmds(fd, rtr.data.ptr.buffer);
                 done = true;
                 break;
             }
@@ -1222,14 +1789,23 @@ static int default_probe_aidl_service(const char *binderfs_dir, const char *aidl
     return cam_prov_probe_aidl_service_timeout(binderfs_dir, aidl_name, 150u);
 }
 
+static int default_probe_sm_ready(const char *binderfs_dir, const char *binder_dev_name, void *ctx)
+{
+    (void)ctx;
+    return cam_prov_probe_binder_ctx_mgr_ready(binderfs_dir, binder_dev_name, 15u);
+}
+
 static int default_send_signal(pid_t pid, int sig, void *ctx)
 {
     (void)ctx;
     if (pid <= 1) return -EINVAL;
     /* Signal whole process group first if possible, fall back to single pid */
     if (kill(-pid, sig) == 0) return 0;
+    int err_pg = errno;
     if (kill(pid, sig) == 0) return 0;
-    return -errno;
+    int err_p = errno;
+    if (err_pg == EPERM) return -EPERM;
+    return -err_p;
 }
 
 static pid_t default_waitpid_nb(pid_t pid, int *wstatus, void *ctx)
@@ -1246,6 +1822,71 @@ static void default_log_line(const char *msg, void *ctx)
     (void)fprintf(stderr, "cam_prov_ctrl: %s\n", msg);
 }
 
+static int default_read_proc_stat(pid_t pid,
+                                  char *out_state,
+                                  char *out_wchan,
+                                  size_t wchan_cap,
+                                  void *ctx)
+{
+    (void)ctx;
+    if (pid <= 0) return -EINVAL;
+    if (out_state) *out_state = '?';
+    if (out_wchan && wchan_cap > 0u) out_wchan[0] = '\0';
+
+    char spath[64];
+    int sn = snprintf(spath, sizeof(spath), "/proc/%d/stat", (int)pid);
+    if (sn <= 0 || (size_t)sn >= sizeof(spath)) return -ENAMETOOLONG;
+
+    int sfd = open(spath, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return -errno;
+    char sbuf[512];
+    ssize_t nr = read(sfd, sbuf, sizeof(sbuf) - 1u);
+    int rerr = (nr < 0) ? errno : 0;
+    close(sfd);
+    if (nr <= 0) return (rerr != 0) ? -rerr : -EIO;
+    sbuf[(size_t)nr] = '\0';
+
+    /* Parse state strictly after the LAST ')' because comm may contain spaces or parens. */
+    char *rp = strrchr(sbuf, ')');
+    if (!rp || rp[1] != ' ' || rp[2] == '\0') return -EIO;
+    if (out_state) *out_state = rp[2];
+
+    if (out_wchan && wchan_cap > 0u) {
+        char wpath[64];
+        int wn = snprintf(wpath, sizeof(wpath), "/proc/%d/wchan", (int)pid);
+        if (wn <= 0 || (size_t)wn >= sizeof(wpath)) {
+            copy_str(out_wchan, wchan_cap, "err");
+            return 0;
+        }
+        int wfd = open(wpath, O_RDONLY | O_CLOEXEC);
+        if (wfd < 0) {
+            copy_str(out_wchan, wchan_cap, (errno == ENOENT) ? "gone" : "unreadable");
+            return 0;
+        }
+        size_t max_r = (wchan_cap > 1u) ? (wchan_cap - 1u) : 0u;
+        ssize_t wnr = (max_r > 0u) ? read(wfd, out_wchan, max_r) : 0;
+        close(wfd);
+        if (wnr <= 0) {
+            copy_str(out_wchan, wchan_cap, "-");
+            return 0;
+        }
+        out_wchan[(size_t)wnr] = '\0';
+        size_t wlen = (size_t)wnr;
+        for (size_t i = 0u; i < wlen; i++) {
+            unsigned char c = (unsigned char)out_wchan[i];
+            if (c == '\r' || c == '\n' || c == '\0') {
+                out_wchan[i] = '\0';
+                break;
+            }
+            if (c < 0x20u || c == 0x7fu || c == ' ' || c == '\t') {
+                out_wchan[i] = '_';
+            }
+        }
+        if (out_wchan[0] == '\0') copy_str(out_wchan, wchan_cap, "-");
+    }
+    return 0;
+}
+
 void cam_prov_default_sys_ops(struct cam_prov_sys_ops *ops)
 {
     if (!ops) return;
@@ -1258,19 +1899,269 @@ void cam_prov_default_sys_ops(struct cam_prov_sys_ops *ops)
     ops->send_signal = default_send_signal;
     ops->waitpid_nb = default_waitpid_nb;
     ops->log_line = default_log_line;
+    ops->read_proc_stat = default_read_proc_stat;
+    ops->probe_sm_ready = default_probe_sm_ready;
 }
 
 /* ==================== Lifecycle Controller State Machine ==================== */
 
+static bool crash_tail_is_ascii_digit(char c)
+{
+    return (c >= '0' && c <= '9');
+}
+
+static char crash_tail_ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool crash_tail_has_sensitive_key_at(const char *s, size_t pos, size_t *out_val_start)
+{
+    static const char *const kKeys[] = {
+        "imei=", "imsi=", "iccid=", "token=", "secret=", "serialno=", "phone=", "mac=",
+    };
+    for (size_t ki = 0u; ki < sizeof(kKeys) / sizeof(kKeys[0]); ki++) {
+        const char *k = kKeys[ki];
+        size_t j = 0u;
+        while (k[j] && s[pos + j] && crash_tail_ascii_lower(s[pos + j]) == k[j]) {
+            j++;
+        }
+        if (k[j] == '\0') {
+            if (out_val_start) *out_val_start = pos + j;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sanitize_crash_tail_line(const char *src, char *dst, size_t cap)
+{
+    if (!dst || cap == 0u) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t si = 0u;
+    size_t di = 0u;
+    const size_t lim = cap - 1u;
+    while (src[si] != '\0' && di < lim) {
+        if (src[si] == '\r' || src[si] == '\n') {
+            si++;
+            continue;
+        }
+        size_t val_start = 0u;
+        if (crash_tail_has_sensitive_key_at(src, si, &val_start)) {
+            while (si < val_start && di < lim) {
+                dst[di++] = src[si++];
+            }
+            const char *red = "[REDACTED]";
+            for (size_t ri = 0u; red[ri] && di < lim; ri++) {
+                dst[di++] = red[ri];
+            }
+            while (src[si] != '\0' && src[si] != ' ' && src[si] != '\t' &&
+                   src[si] != ',' && src[si] != ';' && src[si] != '\r' && src[si] != '\n') {
+                si++;
+            }
+            continue;
+        }
+        if (crash_tail_is_ascii_digit(src[si])) {
+            size_t run = 0u;
+            while (crash_tail_is_ascii_digit(src[si + run])) run++;
+            if (run >= 12u) {
+                const char *red = "[REDACTED_ID]";
+                for (size_t ri = 0u; red[ri] && di < lim; ri++) {
+                    dst[di++] = red[ri];
+                }
+                si += run;
+                continue;
+            }
+        }
+        unsigned char uc = (unsigned char)src[si++];
+        if (uc == '\t') {
+            dst[di++] = ' ';
+        } else if (uc >= 0x20u && uc <= 0x7eu) {
+            dst[di++] = (char)uc;
+        } else {
+            dst[di++] = '?';
+        }
+    }
+    dst[di] = '\0';
+}
+
+static void crash_tail_ring_push_safe(struct cam_prov_ctrl *ctrl, const char *line)
+{
+    if (!ctrl || !ctrl->initialized || !line || !line[0]) return;
+    char clean[CAM_PROV_CRASH_TAIL_LINE_CAP];
+    sanitize_crash_tail_line(line, clean, sizeof(clean));
+    if (!clean[0]) return;
+    pthread_mutex_lock(&ctrl->crash_tail_mu);
+    uint32_t idx = ctrl->crash_tail_ring_head % CAM_PROV_CRASH_TAIL_MAX_LINES;
+    copy_str(ctrl->crash_tail_ring[idx], sizeof(ctrl->crash_tail_ring[idx]), clean);
+    ctrl->crash_tail_ring_head = (idx + 1u) % CAM_PROV_CRASH_TAIL_MAX_LINES;
+    if (ctrl->crash_tail_ring_count < CAM_PROV_CRASH_TAIL_MAX_LINES) {
+        ctrl->crash_tail_ring_count++;
+    }
+    pthread_mutex_unlock(&ctrl->crash_tail_mu);
+}
+
+static bool write_all_fd(int fd, const char *buf, size_t len)
+{
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        off += (size_t)w;
+    }
+    return true;
+}
+
+static void dump_crash_tail_locked(struct cam_prov_ctrl *ctrl,
+                                   int idx,
+                                   pid_t pid,
+                                   const char *wstatus_desc)
+{
+    if (!ctrl || !ctrl->initialized) return;
+    char dst_path[CAM_PROV_PATH_MAX];
+    char src_path[CAM_PROV_PATH_MAX];
+    char ring_copy[CAM_PROV_CRASH_TAIL_MAX_LINES][CAM_PROV_CRASH_TAIL_LINE_CAP];
+    uint32_t ring_cnt = 0u;
+
+    pthread_mutex_lock(&ctrl->crash_tail_mu);
+    copy_str(dst_path, sizeof(dst_path), ctrl->crash_tail_path);
+    copy_str(src_path, sizeof(src_path), ctrl->crash_tail_src_log_path);
+    ring_cnt = ctrl->crash_tail_ring_count;
+    if (ring_cnt > CAM_PROV_CRASH_TAIL_MAX_LINES) ring_cnt = CAM_PROV_CRASH_TAIL_MAX_LINES;
+    uint32_t oldest = (ctrl->crash_tail_ring_head + CAM_PROV_CRASH_TAIL_MAX_LINES - ring_cnt) %
+                      CAM_PROV_CRASH_TAIL_MAX_LINES;
+    for (uint32_t i = 0u; i < ring_cnt; i++) {
+        uint32_t slot = (oldest + i) % CAM_PROV_CRASH_TAIL_MAX_LINES;
+        copy_str(ring_copy[i], sizeof(ring_copy[i]), ctrl->crash_tail_ring[slot]);
+    }
+    pthread_mutex_unlock(&ctrl->crash_tail_mu);
+
+    if (!dst_path[0] || !cam_prov_path_is_safe(dst_path)) return;
+
+    char src_lines[CAM_PROV_CRASH_TAIL_MAX_LINES][CAM_PROV_CRASH_TAIL_LINE_CAP];
+    uint32_t src_cnt = 0u;
+    if (src_path[0] && cam_prov_path_is_safe(src_path)) {
+        int sfd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (sfd >= 0) {
+            struct stat sst;
+            if (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_size > 0) {
+                const off_t kMaxTailBytes = 8192;
+                off_t start_off = (sst.st_size > kMaxTailBytes) ? (sst.st_size - kMaxTailBytes) : 0;
+                if (start_off == 0 || lseek(sfd, start_off, SEEK_SET) >= 0) {
+                    char raw_buf[8193];
+                    size_t got = 0u;
+                    while (got < (size_t)kMaxTailBytes) {
+                        ssize_t n = read(sfd, raw_buf + got, (size_t)kMaxTailBytes - got);
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        if (n == 0) break;
+                        got += (size_t)n;
+                    }
+                    raw_buf[got] = '\0';
+                    char *p = raw_buf;
+                    if (start_off > 0) {
+                        char *first_nl = strchr(p, '\n');
+                        if (first_nl) p = first_nl + 1;
+                    }
+                    uint32_t src_head = 0u;
+                    while (*p) {
+                        char *nl = strchr(p, '\n');
+                        if (nl) *nl = '\0';
+                        char clean[CAM_PROV_CRASH_TAIL_LINE_CAP];
+                        sanitize_crash_tail_line(p, clean, sizeof(clean));
+                        if (clean[0]) {
+                            uint32_t pos = src_head % CAM_PROV_CRASH_TAIL_MAX_LINES;
+                            copy_str(src_lines[pos], sizeof(src_lines[pos]), clean);
+                            src_head = (pos + 1u) % CAM_PROV_CRASH_TAIL_MAX_LINES;
+                            if (src_cnt < CAM_PROV_CRASH_TAIL_MAX_LINES) src_cnt++;
+                        }
+                        if (!nl) break;
+                        p = nl + 1;
+                    }
+                    if (src_cnt == CAM_PROV_CRASH_TAIL_MAX_LINES && src_head != 0u) {
+                        char ordered[CAM_PROV_CRASH_TAIL_MAX_LINES][CAM_PROV_CRASH_TAIL_LINE_CAP];
+                        for (uint32_t i = 0u; i < src_cnt; i++) {
+                            uint32_t pos = (src_head + i) % CAM_PROV_CRASH_TAIL_MAX_LINES;
+                            copy_str(ordered[i], sizeof(ordered[i]), src_lines[pos]);
+                        }
+                        memcpy(src_lines, ordered, sizeof(src_lines));
+                    }
+                }
+            }
+            close(sfd);
+        }
+    }
+
+    uint32_t ring_keep = ring_cnt;
+    uint32_t src_keep = src_cnt;
+    if (ring_keep + src_keep > CAM_PROV_CRASH_TAIL_MAX_LINES) {
+        if (ring_keep >= CAM_PROV_CRASH_TAIL_MAX_LINES) {
+            uint32_t want_src = (src_keep > 32u) ? 32u : src_keep;
+            src_keep = want_src;
+            ring_keep = CAM_PROV_CRASH_TAIL_MAX_LINES - src_keep;
+        } else {
+            src_keep = CAM_PROV_CRASH_TAIL_MAX_LINES - ring_keep;
+        }
+    }
+    const uint32_t src_start = (src_cnt > src_keep) ? (src_cnt - src_keep) : 0u;
+    const uint32_t ring_start = (ring_cnt > ring_keep) ? (ring_cnt - ring_keep) : 0u;
+
+    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (dfd < 0) return;
+
+    uint64_t now_ms = ctrl->ops.now_ms ? ctrl->ops.now_ms(ctrl->ops_ctx) : 0ULL;
+    char line_buf[320];
+    int hn = snprintf(line_buf, sizeof(line_buf),
+                      "CAM_CRASH_TAIL slot=%s pid=%d state=%s %s ts_ms=%llu lines=%u\n",
+                      cam_prov_slot_name((enum cam_prov_service_slot)idx),
+                      (int)pid,
+                      cam_prov_state_name(ctrl->state),
+                      (wstatus_desc && wstatus_desc[0]) ? wstatus_desc : "unknown",
+                      (unsigned long long)now_ms,
+                      (unsigned)(src_keep + ring_keep));
+    bool ok = (hn > 0) && write_all_fd(dfd, line_buf,
+                                       ((size_t)hn < sizeof(line_buf)) ? (size_t)hn : (sizeof(line_buf) - 1u));
+    for (uint32_t i = src_start; ok && i < src_cnt; i++) {
+        int ln = snprintf(line_buf, sizeof(line_buf), "SRC: %s\n", src_lines[i]);
+        if (ln > 0) {
+            ok = write_all_fd(dfd, line_buf,
+                              ((size_t)ln < sizeof(line_buf)) ? (size_t)ln : (sizeof(line_buf) - 1u));
+        }
+    }
+    for (uint32_t i = ring_start; ok && i < ring_cnt; i++) {
+        int ln = snprintf(line_buf, sizeof(line_buf), "CTL: %s\n", ring_copy[i]);
+        if (ln > 0) {
+            ok = write_all_fd(dfd, line_buf,
+                              ((size_t)ln < sizeof(line_buf)) ? (size_t)ln : (sizeof(line_buf) - 1u));
+        }
+    }
+    close(dfd);
+    if (ok) {
+        pthread_mutex_lock(&ctrl->crash_tail_mu);
+        ctrl->crash_tail_dump_count++;
+        pthread_mutex_unlock(&ctrl->crash_tail_mu);
+    }
+}
+
 static void ctrl_logf(struct cam_prov_ctrl *ctrl, const char *fmt, ...)
 {
-    if (!ctrl || !ctrl->ops.log_line) return;
-    char msg[256];
+    if (!ctrl) return;
+    char msg[640];
     va_list ap;
     va_start(ap, fmt);
     (void)vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
-    ctrl->ops.log_line(msg, ctrl->ops_ctx);
+    crash_tail_ring_push_safe(ctrl, msg);
+    if (ctrl->ops.log_line) {
+        ctrl->ops.log_line(msg, ctrl->ops_ctx);
+    }
 }
 
 static uint32_t count_resident_locked(const struct cam_prov_ctrl *ctrl)
@@ -1306,9 +2197,62 @@ static void snapshot_locked(const struct cam_prov_ctrl *ctrl, struct cam_prov_sn
     out->start_count = ctrl->start_count;
     out->singleflight_coalesced_count = ctrl->singleflight_coalesced_count;
     out->reclaim_count = ctrl->reclaim_count;
+    out->reclaim_signal_err_count = ctrl->reclaim_signal_err_count;
+    out->cgroup_io_err_count = __atomic_load_n(&ctrl->cgroup_io_err_count, __ATOMIC_RELAXED);
     out->preflight_reject_count = ctrl->preflight_reject_count;
     out->idle_since_ms = ctrl->idle_since_ms;
     out->backoff_until_ms = ctrl->backoff_until_ms;
+    out->enable = ctrl->cfg.enable;
+    out->backend_mode = ctrl->cfg.backend_mode;
+    out->last_start_err = ctrl->last_start_err;
+    out->prewarm_active = ctrl->prewarm_active;
+    out->prewarm_deadline_ms = ctrl->prewarm_deadline_ms;
+    out->prewarm_count = ctrl->prewarm_count;
+    out->prewarm_coalesced_count = ctrl->prewarm_coalesced_count;
+    out->prewarm_expired_reclaim_count = ctrl->prewarm_expired_reclaim_count;
+}
+
+static uint32_t clamp_prewarm_ttl_ms(uint32_t req_ttl_ms)
+{
+    if (req_ttl_ms == 0u) return CAM_PROV_PREWARM_DEFAULT_TTL_MS;
+    if (req_ttl_ms < CAM_PROV_PREWARM_MIN_TTL_MS) return CAM_PROV_PREWARM_MIN_TTL_MS;
+    if (req_ttl_ms > CAM_PROV_PREWARM_MAX_TTL_MS) return CAM_PROV_PREWARM_MAX_TTL_MS;
+    return req_ttl_ms;
+}
+
+static bool parse_prewarm_ttl_clamped(const char *val, uint32_t *out)
+{
+    if (!val || !val[0] || !out) return false;
+    for (const char *p = val; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(val, &end, 10);
+    if (!end || *end != '\0') return false;
+    if (errno == ERANGE || v > (unsigned long long)CAM_PROV_PREWARM_MAX_TTL_MS) {
+        *out = CAM_PROV_PREWARM_MAX_TTL_MS;
+        return true;
+    }
+    if (v < (unsigned long long)CAM_PROV_PREWARM_MIN_TTL_MS) {
+        *out = CAM_PROV_PREWARM_MIN_TTL_MS;
+        return true;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static void clear_prewarm_state_locked(struct cam_prov_ctrl *ctrl, bool coalesced, const char *reason_tag)
+{
+    if (!ctrl || !ctrl->prewarm_active) return;
+    ctrl->prewarm_active = false;
+    ctrl->prewarm_deadline_ms = 0ULL;
+    ctrl->prewarm_tag[0] = '\0';
+    if (coalesced) {
+        ctrl->prewarm_coalesced_count++;
+        ctrl_logf(ctrl, "prewarm: formal ACQUIRE coalesced (%s); prewarm timer cleared",
+                  (reason_tag && reason_tag[0]) ? reason_tag : "acquire");
+    }
 }
 
 static uint64_t alloc_lease_locked(struct cam_prov_ctrl *ctrl,
@@ -1327,6 +2271,7 @@ static uint64_t alloc_lease_locked(struct cam_prov_ctrl *ctrl,
                      (client_tag && client_tag[0]) ? client_tag : "anon");
             ctrl->active_leases++;
             ctrl->idle_since_ms = 0ULL;
+            clear_prewarm_state_locked(ctrl, true, ctrl->leases[i].client_tag);
             if (ctrl->state == CAM_PROV_STATE_DRAINING) {
                 ctrl->state = CAM_PROV_STATE_READY;
             }
@@ -1344,10 +2289,88 @@ static bool is_slot_critical_locked(const struct cam_prov_ctrl *ctrl, enum cam_p
     if (slot == CAM_SLOT_VNDSERVICEMANAGER) {
         return ctrl->cfg.vndservicemanager_bin[0] != '\0';
     }
+    if (slot == CAM_SLOT_GCB) {
+        return ctrl->cfg.require_gcb_probe;
+    }
     if (slot == CAM_SLOT_AIDLBGSERVICE) {
         return ctrl->bgservice_mode == CAM_AUX_STANDALONE_PROCESS;
     }
     return false;
+}
+
+static void format_slot_wstatus(int wstatus, bool valid, char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) return;
+    if (!valid) {
+        snprintf(buf, cap, "exit_status=unknown(ECHILD)");
+        return;
+    }
+    if (WIFEXITED(wstatus)) {
+        snprintf(buf, cap, "WIFEXITED=1 WIFSIGNALED=0 exit_code=%d raw=0x%x",
+                 WEXITSTATUS(wstatus), wstatus);
+    } else if (WIFSIGNALED(wstatus)) {
+        snprintf(buf, cap, "WIFEXITED=0 WIFSIGNALED=1 term_sig=%d raw=0x%x",
+                 WTERMSIG(wstatus), wstatus);
+    } else {
+        snprintf(buf, cap, "WIFEXITED=0 WIFSIGNALED=0 raw=0x%x", wstatus);
+    }
+}
+
+static bool siginfo_to_wstatus(const siginfo_t *si, int *out_wstatus)
+{
+    if (!si || !out_wstatus) return false;
+    if (si->si_code == CLD_EXITED) {
+        *out_wstatus = (si->si_status & 0xff) << 8;
+        return true;
+    }
+    if (si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED) {
+        *out_wstatus = (si->si_status & 0x7f) | ((si->si_code == CLD_DUMPED) ? 0x80 : 0);
+        return true;
+    }
+    return false;
+}
+
+static void record_and_log_slot_reap_locked(struct cam_prov_ctrl *ctrl,
+                                            int idx,
+                                            pid_t pid,
+                                            int wstatus,
+                                            bool valid)
+{
+    if (idx < 0 || idx >= CAM_SLOT_COUNT) return;
+    ctrl->slot_last_pid[idx] = pid;
+    ctrl->slot_last_wstatus[idx] = valid ? wstatus : 0;
+    ctrl->slot_last_reaped_valid[idx] = valid;
+    char sbuf[96];
+    format_slot_wstatus(wstatus, valid, sbuf, sizeof(sbuf));
+    ctrl_logf(ctrl, "slot %s pid=%d reaped (%s) state=%s",
+              cam_prov_slot_name((enum cam_prov_service_slot)idx),
+              (int)pid, sbuf, cam_prov_state_name(ctrl->state));
+
+    /* b000046 P0-NEW-2: On abnormal exit / SIGABRT of XrCamProvider (or unexpected critical slot exit),
+     * boundedly persist last <=64 sanitized log lines to crash_tail_path (0 new CIL, 0 PII). */
+    bool is_abnormal = false;
+    if (valid) {
+        const bool unexpected_state =
+            (ctrl->state == CAM_PROV_STATE_STARTING || ctrl->state == CAM_PROV_STATE_READY);
+        if (WIFSIGNALED(wstatus)) {
+            int sig = WTERMSIG(wstatus);
+            const bool fatal_sig = (sig == SIGABRT || sig == SIGSEGV || sig == SIGBUS ||
+                                    sig == SIGFPE || sig == SIGILL || sig == SIGSYS);
+            if (fatal_sig ||
+                (unexpected_state &&
+                 (idx == CAM_SLOT_PROVIDER || is_slot_critical_locked(ctrl, (enum cam_prov_service_slot)idx)))) {
+                is_abnormal = true;
+            }
+        } else if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) != 0) {
+            if (idx == CAM_SLOT_PROVIDER ||
+                (unexpected_state && is_slot_critical_locked(ctrl, (enum cam_prov_service_slot)idx))) {
+                is_abnormal = true;
+            }
+        }
+    }
+    if (is_abnormal) {
+        dump_crash_tail_locked(ctrl, idx, pid, sbuf);
+    }
 }
 
 /* Reap one slot safely: for real OS children, drive reaping strictly through
@@ -1373,17 +2396,31 @@ static bool reap_slot_reclaim_locked(struct cam_prov_ctrl *ctrl, int idx)
                 return false;
             }
             /* Confirmed zombie pinned by WNOWAIT -> wipe entire pgrp before reaping */
-            (void)kill(-pid, SIGKILL);
+            if (kill(-pid, SIGKILL) != 0 && errno != ESRCH) {
+                int kerr = -errno;
+                ctrl->reclaim_signal_err_count++;
+                ctrl_logf(ctrl, "ERROR reap_slot kill(-%d, SIGKILL) failed rc=%d (err_count=%llu)",
+                          (int)pid, kerr, (unsigned long long)ctrl->reclaim_signal_err_count);
+            }
             int wst = 0;
             pid_t r = waitpid(pid, &wst, WNOHANG);
-            if (r == pid || (r < 0 && errno == ECHILD)) {
+            if (r == pid) {
                 ctrl->slot_pids[idx] = -1;
+                record_and_log_slot_reap_locked(ctrl, idx, pid, wst, true);
+                return true;
+            }
+            if (r < 0 && errno == ECHILD) {
+                int si_wst = 0;
+                bool si_valid = siginfo_to_wstatus(&si, &si_wst);
+                ctrl->slot_pids[idx] = -1;
+                record_and_log_slot_reap_locked(ctrl, idx, pid, si_wst, si_valid);
                 return true;
             }
             return false;
         }
         if (errno == ECHILD) {
             ctrl->slot_pids[idx] = -1;
+            record_and_log_slot_reap_locked(ctrl, idx, pid, 0, false);
             return true;
         }
         return false;
@@ -1391,8 +2428,14 @@ static bool reap_slot_reclaim_locked(struct cam_prov_ctrl *ctrl, int idx)
 
     int wst = 0;
     pid_t r = ctrl->ops.waitpid_nb(pid, &wst, ctrl->ops_ctx);
-    if (r == pid || (r < 0 && errno == ECHILD)) {
+    if (r == pid) {
         ctrl->slot_pids[idx] = -1;
+        record_and_log_slot_reap_locked(ctrl, idx, pid, wst, true);
+        return true;
+    }
+    if (r < 0 && errno == ECHILD) {
+        ctrl->slot_pids[idx] = -1;
+        record_and_log_slot_reap_locked(ctrl, idx, pid, 0, false);
         return true;
     }
     return false;
@@ -1418,16 +2461,347 @@ static bool poll_any_critical_dead_locked(struct cam_prov_ctrl *ctrl, enum cam_p
     return false;
 }
 
-/* Non-blocking single reap pass; returns true once resident==0 & binderfs unmounted. */
+static bool can_probe_proc_stat_locked(const struct cam_prov_ctrl *ctrl)
+{
+    if (!ctrl || !ctrl->ops.read_proc_stat) return false;
+    /* Only read host /proc/<pid>/stat for real OS children, or when a custom hook is injected. */
+    return (ctrl->ops.read_proc_stat != default_read_proc_stat) ||
+           (ctrl->ops.spawn_service == default_spawn_service);
+}
+
+static void reset_d_state_tracking_locked(struct cam_prov_ctrl *ctrl)
+{
+    if (!ctrl) return;
+    ctrl->ready_stat_last_ms = 0ULL;
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        ctrl->slot_d_state_since_ms[i] = 0ULL;
+        ctrl->slot_d_state_hits[i] = 0u;
+    }
+}
+
+static uint64_t calc_reclaim_retry_delay_ms(uint32_t step)
+{
+    static const uint64_t k_schedule_ms[] = {
+        500ULL,
+        2000ULL,
+        10000ULL,
+        (uint64_t)CAM_PROV_RECLAIM_BACKOFF_MAX_MS,
+    };
+    static const size_t k_len = sizeof(k_schedule_ms) / sizeof(k_schedule_ms[0]);
+    return k_schedule_ms[(step < k_len) ? step : (k_len - 1u)];
+}
+
+static void format_stuck_slots_diag_locked(struct cam_prov_ctrl *ctrl, char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) return;
+    buf[0] = '\0';
+    size_t off = 0u;
+    bool probe_ok = can_probe_proc_stat_locked(ctrl);
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        pid_t pid = ctrl->slot_pids[i];
+        if (pid <= 0) continue;
+        char st_ch = '?';
+        char wchan[64];
+        copy_str(wchan, sizeof(wchan), probe_ok ? "-" : "mock");
+        if (probe_ok) {
+            int rc = ctrl->ops.read_proc_stat(pid, &st_ch, wchan, sizeof(wchan), ctrl->ops_ctx);
+            if (rc != 0) {
+                st_ch = '?';
+                copy_str(wchan, sizeof(wchan), (rc == -ENOENT) ? "gone" : "err");
+            }
+        }
+        if (off >= cap - 1u) break;
+        int w = snprintf(buf + off, cap - off, "%s%s:%d(state=%c,wchan=%s)",
+                         (off > 0u) ? "," : "",
+                         cam_prov_slot_name((enum cam_prov_service_slot)i),
+                         (int)pid, st_ch, wchan);
+        if (w <= 0) break;
+        if ((size_t)w >= cap - off) {
+            off = cap - 1u;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (off == 0u) copy_str(buf, cap, "none");
+}
+
+static bool poll_any_critical_health_locked(struct cam_prov_ctrl *ctrl,
+                                            uint64_t now,
+                                            enum cam_prov_service_slot *out_slot,
+                                            pid_t *out_pid,
+                                            char *out_state,
+                                            char *out_wchan,
+                                            size_t wchan_cap,
+                                            uint64_t *out_dur_ms,
+                                            uint32_t *out_hits)
+{
+    if (!can_probe_proc_stat_locked(ctrl)) return false;
+    if (ctrl->ready_stat_last_ms != 0ULL &&
+        now >= ctrl->ready_stat_last_ms &&
+        (now - ctrl->ready_stat_last_ms) < (uint64_t)CAM_PROV_STAT_POLL_INTERVAL_MS) {
+        return false;
+    }
+    ctrl->ready_stat_last_ms = now;
+
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        enum cam_prov_service_slot slot = (enum cam_prov_service_slot)i;
+        pid_t pid = ctrl->slot_pids[i];
+        if (!is_slot_critical_locked(ctrl, slot) || pid <= 0) {
+            ctrl->slot_d_state_since_ms[i] = 0ULL;
+            ctrl->slot_d_state_hits[i] = 0u;
+            continue;
+        }
+        char st_ch = '?';
+        int rc = ctrl->ops.read_proc_stat(pid, &st_ch, NULL, 0u, ctrl->ops_ctx);
+        if (rc != 0) {
+            ctrl->slot_d_state_since_ms[i] = 0ULL;
+            ctrl->slot_d_state_hits[i] = 0u;
+            continue;
+        }
+        if (st_ch == 'Z') {
+            bool reaped = reap_slot_reclaim_locked(ctrl, i);
+            if (out_slot) *out_slot = slot;
+            if (out_pid) *out_pid = pid;
+            if (out_state) *out_state = 'Z';
+            if (out_dur_ms) *out_dur_ms = 0ULL;
+            if (out_hits) *out_hits = 1u;
+            if (out_wchan && wchan_cap > 0u) {
+                if (!reaped && ctrl->slot_pids[i] > 0) {
+                    char dummy_st = 'Z';
+                    if (ctrl->ops.read_proc_stat(pid, &dummy_st, out_wchan, wchan_cap, ctrl->ops_ctx) != 0) {
+                        copy_str(out_wchan, wchan_cap, "zombie");
+                    }
+                } else {
+                    copy_str(out_wchan, wchan_cap, "zombie_reaped");
+                }
+            }
+            ctrl->slot_d_state_since_ms[i] = 0ULL;
+            ctrl->slot_d_state_hits[i] = 0u;
+            return true;
+        }
+        if (st_ch == 'D') {
+            if (ctrl->slot_d_state_since_ms[i] == 0ULL || now < ctrl->slot_d_state_since_ms[i]) {
+                ctrl->slot_d_state_since_ms[i] = now;
+                ctrl->slot_d_state_hits[i] = 1u;
+            } else {
+                ctrl->slot_d_state_hits[i]++;
+            }
+            uint64_t dur = now - ctrl->slot_d_state_since_ms[i];
+            if (ctrl->slot_d_state_hits[i] >= CAM_PROV_D_STATE_MIN_SAMPLES &&
+                dur >= (uint64_t)CAM_PROV_D_STATE_FAULT_MS) {
+                if (out_slot) *out_slot = slot;
+                if (out_pid) *out_pid = pid;
+                if (out_state) *out_state = 'D';
+                if (out_dur_ms) *out_dur_ms = dur;
+                if (out_hits) *out_hits = ctrl->slot_d_state_hits[i];
+                if (out_wchan && wchan_cap > 0u) {
+                    char dummy_st = 'D';
+                    if (ctrl->ops.read_proc_stat(pid, &dummy_st, out_wchan, wchan_cap, ctrl->ops_ctx) != 0) {
+                        copy_str(out_wchan, wchan_cap, "unreadable");
+                    }
+                }
+                return true;
+            }
+        } else {
+            ctrl->slot_d_state_since_ms[i] = 0ULL;
+            ctrl->slot_d_state_hits[i] = 0u;
+        }
+    }
+    return false;
+}
+
+static int send_signal_checked_locked(struct cam_prov_ctrl *ctrl,
+                                      pid_t pid,
+                                      int sig,
+                                      const char *origin)
+{
+    int rc = ctrl->ops.send_signal(pid, sig, ctrl->ops_ctx);
+    if (rc != 0 && rc != -ESRCH) {
+        ctrl->reclaim_signal_err_count++;
+        ctrl_logf(ctrl, "ERROR %s send_signal(pid=%d, sig=%d) failed rc=%d (sig_errs=%llu)",
+                  origin ? origin : "reclaim",
+                  (int)pid, sig, rc,
+                  (unsigned long long)ctrl->reclaim_signal_err_count);
+    }
+    return rc;
+}
+
+static bool pid_in_slot_table_locked(const struct cam_prov_ctrl *ctrl, pid_t pid)
+{
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        if (ctrl->slot_pids[i] == pid) return true;
+    }
+    return false;
+}
+
+static size_t scan_cgroup_procs_locked(struct cam_prov_ctrl *ctrl,
+                                       pid_t *out_pids,
+                                       size_t max_pids)
+{
+    if (!ctrl || !out_pids || max_pids == 0u || !ctrl->cgroup_armed) {
+        return 0u;
+    }
+    int fd = -1;
+    if (ctrl->cgroup_dirfd >= 0) {
+        fd = openat(ctrl->cgroup_dirfd, "cgroup.procs",
+                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } else if (ctrl->cgroup_procs_path[0] != '\0') {
+        fd = open(ctrl->cgroup_procs_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } else {
+        uint64_t cg_errs = __atomic_add_fetch(&ctrl->cgroup_io_err_count, 1ULL, __ATOMIC_RELAXED);
+        ctrl_logf(ctrl, "ERROR cgroup_scan armed without valid dirfd or path (cg_errs=%llu)",
+                  (unsigned long long)cg_errs);
+        return 0u;
+    }
+    if (fd < 0) {
+        int oerr = errno;
+        uint64_t cg_errs = __atomic_add_fetch(&ctrl->cgroup_io_err_count, 1ULL, __ATOMIC_RELAXED);
+        ctrl_logf(ctrl, "ERROR cgroup_scan open(%s, dirfd=%d) failed errno=%d (cg_errs=%llu)",
+                  (ctrl->cgroup_dirfd >= 0) ? "cgroup.procs" : ctrl->cgroup_procs_path,
+                  ctrl->cgroup_dirfd, oerr,
+                  (unsigned long long)cg_errs);
+        return 0u;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        int serr = errno;
+        close(fd);
+        uint64_t cg_errs = __atomic_add_fetch(&ctrl->cgroup_io_err_count, 1ULL, __ATOMIC_RELAXED);
+        ctrl_logf(ctrl, "ERROR cgroup_scan fstat(%s, dirfd=%d) non-regular or failed errno=%d (cg_errs=%llu)",
+                  (ctrl->cgroup_dirfd >= 0) ? "cgroup.procs" : ctrl->cgroup_procs_path,
+                  ctrl->cgroup_dirfd, serr,
+                  (unsigned long long)cg_errs);
+        return 0u;
+    }
+    char buf[8192];
+    size_t total = 0u;
+    while (total + 1u < sizeof(buf)) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1u - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int rerr = errno;
+            uint64_t cg_errs = __atomic_add_fetch(&ctrl->cgroup_io_err_count, 1ULL, __ATOMIC_RELAXED);
+            ctrl_logf(ctrl, "ERROR cgroup_scan read(%s, dirfd=%d) failed errno=%d (cg_errs=%llu)",
+                      (ctrl->cgroup_dirfd >= 0) ? "cgroup.procs" : ctrl->cgroup_procs_path,
+                      ctrl->cgroup_dirfd, rerr,
+                      (unsigned long long)cg_errs);
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+
+    pid_t self_pid = getpid();
+    size_t count = 0u;
+    char *p = buf;
+    while (*p != '\0' && count < max_pids) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == '\0') break;
+        char *endp = p;
+        while (*endp >= '0' && *endp <= '9') endp++;
+        if (endp > p && (*endp == '\0' || *endp == ' ' || *endp == '\t' ||
+                         *endp == '\r' || *endp == '\n')) {
+            char saved = *endp;
+            *endp = '\0';
+            errno = 0;
+            char *conv_end = NULL;
+            long v = strtol(p, &conv_end, 10);
+            *endp = saved;
+            if (errno == 0 && conv_end == endp && v > 1L && v <= (long)INT32_MAX) {
+                pid_t cand = (pid_t)v;
+                if (cand != self_pid) {
+                    bool dup = false;
+                    for (size_t j = 0u; j < count; j++) {
+                        if (out_pids[j] == cand) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        out_pids[count++] = cand;
+                    }
+                }
+            }
+        }
+        while (*p != '\0' && *p != '\n') p++;
+    }
+    return count;
+}
+
+static size_t count_live_cgroup_procs_locked(struct cam_prov_ctrl *ctrl,
+                                             pid_t *out_live,
+                                             size_t max_live)
+{
+    pid_t scanned[128];
+    size_t n = scan_cgroup_procs_locked(ctrl, scanned, 128u);
+    size_t live = 0u;
+    bool real_os = (ctrl->ops.send_signal == default_send_signal &&
+                    ctrl->ops.waitpid_nb == default_waitpid_nb);
+    for (size_t i = 0u; i < n; i++) {
+        pid_t pid = scanned[i];
+        /* Strictly skip managed slot PIDs: reap_slot_reclaim_locked() exclusively
+         * owns waitid(WNOWAIT) -> kill(-pid, SIGKILL) -> waitpid() so slot crash
+         * wstatus and pgrp cleanup are NEVER stolen or bypassed here. */
+        if (pid_in_slot_table_locked(ctrl, pid)) {
+            continue;
+        }
+        if (real_os) {
+            int wst = 0;
+            (void)waitpid(pid, &wst, WNOHANG);
+            if (kill(pid, 0) != 0 && errno == ESRCH) {
+                continue;
+            }
+        }
+        if (out_live && live < max_live) {
+            out_live[live] = pid;
+        }
+        live++;
+    }
+    return live;
+}
+
+static size_t signal_extra_cgroup_procs_locked(struct cam_prov_ctrl *ctrl,
+                                               const pid_t *cg_pids,
+                                               size_t cg_cnt,
+                                               int sig,
+                                               const char *origin)
+{
+    size_t still_alive = 0u;
+    bool real_os = (ctrl->ops.send_signal == default_send_signal &&
+                    ctrl->ops.waitpid_nb == default_waitpid_nb);
+    for (size_t i = 0u; i < cg_cnt; i++) {
+        pid_t pid = cg_pids[i];
+        if (pid_in_slot_table_locked(ctrl, pid)) continue;
+        int rc = send_signal_checked_locked(ctrl, pid, sig, origin);
+        if (rc == -ESRCH) continue;
+        if (real_os) {
+            int wst = 0;
+            (void)waitpid(pid, &wst, WNOHANG);
+            if (kill(pid, 0) != 0 && errno == ESRCH) continue;
+        }
+        still_alive++;
+    }
+    return still_alive;
+}
+
+/* Non-blocking single reap pass; returns true once resident==0, cam_provider cgroup
+ * has 0 surviving PIDs, and binderfs is unmounted. Production path NEVER force-clears
+ * live slot_pids[] or reports fake resident=0 on signal failure. */
 static bool stop_step_locked(struct cam_prov_ctrl *ctrl)
 {
-    bool any_alive = false;
+    bool any_slot_alive = false;
     for (int i = CAM_SLOT_COUNT - 1; i >= 0; i--) {
         if (ctrl->slot_pids[i] <= 0) continue;
         if (!reap_slot_reclaim_locked(ctrl, i)) {
-            any_alive = true;
+            any_slot_alive = true;
         }
     }
+
+    pid_t cg_pids[128];
+    size_t cg_alive = count_live_cgroup_procs_locked(ctrl, cg_pids, 128u);
+    bool any_alive = any_slot_alive || (cg_alive > 0u);
 
     if (any_alive) {
         uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
@@ -1435,25 +2809,103 @@ static bool stop_step_locked(struct cam_prov_ctrl *ctrl)
             if (!ctrl->stop_sigkill_sent) {
                 for (int i = CAM_SLOT_COUNT - 1; i >= 0; i--) {
                     if (ctrl->slot_pids[i] > 0) {
-                        (void)ctrl->ops.send_signal(ctrl->slot_pids[i], SIGKILL, ctrl->ops_ctx);
+                        (void)send_signal_checked_locked(ctrl, ctrl->slot_pids[i], SIGKILL, "stop_sigkill_slot");
                     }
                 }
+                size_t cg_sig_alive = signal_extra_cgroup_procs_locked(ctrl, cg_pids, cg_alive,
+                                                                       SIGKILL, "stop_sigkill_cgroup");
                 ctrl->stop_sigkill_sent = true;
-                ctrl->stop_deadline_ms = now + 500ULL;
-                /* Immediate zero-sleep reap check after SIGKILL */
-                any_alive = false;
+                ctrl->stop_reclaim_backoff_step = 0u;
+                ctrl->stop_deadline_ms = now + calc_reclaim_retry_delay_ms(0u);
+                /* Immediate zero-sleep reap & cgroup re-check after SIGKILL */
+                any_slot_alive = false;
                 for (int i = CAM_SLOT_COUNT - 1; i >= 0; i--) {
                     if (ctrl->slot_pids[i] <= 0) continue;
                     if (!reap_slot_reclaim_locked(ctrl, i)) {
-                        any_alive = true;
+                        any_slot_alive = true;
                     }
                 }
-            } else {
-                /* Force-clear table slots if custom mock ignores SIGKILL past deadline */
+                size_t cg_after = count_live_cgroup_procs_locked(ctrl, cg_pids, 128u);
+                if (cg_after == 0u || cg_sig_alive == 0u) {
+                    cg_alive = cg_after;
+                    if (cg_sig_alive == 0u && cg_after > 0u &&
+                        ctrl->ops.send_signal != default_send_signal) {
+                        /* Mock returned -ESRCH for all non-slot cgroup PIDs */
+                        bool only_non_slot = true;
+                        for (size_t k = 0u; k < cg_after; k++) {
+                            if (pid_in_slot_table_locked(ctrl, cg_pids[k])) {
+                                only_non_slot = false;
+                                break;
+                            }
+                        }
+                        if (only_non_slot) cg_alive = 0u;
+                    }
+                } else {
+                    cg_alive = cg_after;
+                }
+                any_alive = any_slot_alive || (cg_alive > 0u);
+            } else if (ctrl->force_clear_unreapable_slots &&
+                       ctrl->ops.send_signal != default_send_signal &&
+                       ctrl->ops.waitpid_nb != default_waitpid_nb) {
+                /* Explicit unit-test mock escape hatch ONLY (unreachable in production) */
                 for (int i = 0; i < CAM_SLOT_COUNT; i++) {
                     ctrl->slot_pids[i] = -1;
                 }
                 any_alive = false;
+            } else {
+                /* Production Fail-Closed path: NEVER force-clear live slot_pids[] or fake resident=0;
+                 * keep STOPPING, alarm, and retry SIGKILL across slots + cam_provider cgroup.procs. */
+                for (int i = CAM_SLOT_COUNT - 1; i >= 0; i--) {
+                    if (ctrl->slot_pids[i] > 0) {
+                        (void)send_signal_checked_locked(ctrl, ctrl->slot_pids[i], SIGKILL, "stop_retry_sigkill");
+                    }
+                }
+                size_t cg_sig_alive = signal_extra_cgroup_procs_locked(ctrl, cg_pids, cg_alive,
+                                                                       SIGKILL, "stop_retry_cgroup_sigkill");
+                uint32_t next_step = (ctrl->stop_reclaim_backoff_step < 3u)
+                                         ? (ctrl->stop_reclaim_backoff_step + 1u)
+                                         : 3u;
+                ctrl->stop_reclaim_backoff_step = next_step;
+                uint64_t next_delay_ms = calc_reclaim_retry_delay_ms(next_step);
+                ctrl->stop_deadline_ms = now + next_delay_ms;
+                ctrl->stop_retry_count++;
+                any_slot_alive = false;
+                for (int i = CAM_SLOT_COUNT - 1; i >= 0; i--) {
+                    if (ctrl->slot_pids[i] <= 0) continue;
+                    if (!reap_slot_reclaim_locked(ctrl, i)) {
+                        any_slot_alive = true;
+                    }
+                }
+                size_t cg_after = count_live_cgroup_procs_locked(ctrl, cg_pids, 128u);
+                if (cg_sig_alive == 0u && cg_after > 0u &&
+                    ctrl->ops.send_signal != default_send_signal) {
+                    bool only_non_slot = true;
+                    for (size_t k = 0u; k < cg_after; k++) {
+                        if (pid_in_slot_table_locked(ctrl, cg_pids[k])) {
+                            only_non_slot = false;
+                            break;
+                        }
+                    }
+                    cg_alive = only_non_slot ? 0u : cg_after;
+                } else {
+                    cg_alive = cg_after;
+                }
+                any_alive = any_slot_alive || (cg_alive > 0u);
+                if (any_alive) {
+                    ctrl->stop_reclaim_stuck_warned = true;
+                    ctrl->reclaim_stuck_log_count++;
+                    pthread_cond_broadcast(&ctrl->cv);
+                    char slots_diag[384];
+                    format_stuck_slots_diag_locked(ctrl, slots_diag, sizeof(slots_diag));
+                    ctrl_logf(ctrl, "ERROR reclaim_stuck: processes still alive past SIGKILL deadline (resident=%u cgroup_alive=%zu sig_errs=%llu cg_errs=%llu retry=%llu next_retry_ms=%llu slots=[%s]); keeping STOPPING and retrying SIGKILL",
+                              count_resident_locked(ctrl),
+                              cg_alive,
+                              (unsigned long long)ctrl->reclaim_signal_err_count,
+                              (unsigned long long)__atomic_load_n(&ctrl->cgroup_io_err_count, __ATOMIC_RELAXED),
+                              (unsigned long long)ctrl->stop_retry_count,
+                              (unsigned long long)next_delay_ms,
+                              slots_diag);
+                }
             }
         }
     }
@@ -1486,6 +2938,9 @@ static bool stop_step_locked(struct cam_prov_ctrl *ctrl)
     ctrl->stop_is_reclaim = false;
     ctrl->stop_enters_backoff = false;
     ctrl->stop_sigkill_sent = false;
+    ctrl->stop_reclaim_stuck_warned = false;
+    ctrl->stop_reclaim_backoff_step = 0u;
+    reset_d_state_tracking_locked(ctrl);
     pthread_cond_broadcast(&ctrl->cv);
     return true;
 }
@@ -1493,38 +2948,166 @@ static bool stop_step_locked(struct cam_prov_ctrl *ctrl)
 /* Initiate non-blocking reverse-order SIGTERM teardown (ZERO sleep). Returns true if already done. */
 static bool stop_begin_locked(struct cam_prov_ctrl *ctrl, bool is_reclaim, bool enters_backoff)
 {
-    bool had_any = (count_resident_locked(ctrl) > 0u);
+    pid_t cg_pids[128];
+    size_t cg_alive = count_live_cgroup_procs_locked(ctrl, cg_pids, 128u);
+    bool had_any = (count_resident_locked(ctrl) > 0u) || (cg_alive > 0u);
     ctrl->state = CAM_PROV_STATE_STOPPING;
+    ctrl->start_spawning = false;
+    clear_prewarm_state_locked(ctrl, false, "stop");
     ctrl->stop_is_reclaim = (is_reclaim && had_any);
     ctrl->stop_enters_backoff = enters_backoff;
     ctrl->stop_sigkill_sent = false;
+    ctrl->stop_reclaim_stuck_warned = false;
+    ctrl->stop_reclaim_backoff_step = 0u;
+    reset_d_state_tracking_locked(ctrl);
     ctrl->stop_deadline_ms = ctrl->ops.now_ms(ctrl->ops_ctx) + (uint64_t)ctrl->cfg.stop_grace_ms;
 
     if (had_any) {
         for (int i = CAM_SLOT_COUNT - 1; i >= 0; i--) {
             if (ctrl->slot_pids[i] > 0) {
-                (void)ctrl->ops.send_signal(ctrl->slot_pids[i], SIGTERM, ctrl->ops_ctx);
+                (void)send_signal_checked_locked(ctrl, ctrl->slot_pids[i], SIGTERM, "stop_begin");
             }
         }
+        (void)signal_extra_cgroup_procs_locked(ctrl, cg_pids, cg_alive, SIGTERM, "stop_begin_cgroup");
     }
-    return stop_step_locked(ctrl);
+    bool done = stop_step_locked(ctrl);
+    if (!done) {
+        /* Wake any waiter blocked on STARTING so it observes the transition to STOPPING. */
+        pthread_cond_broadcast(&ctrl->cv);
+    }
+    return done;
 }
 
-/* Drain an in-progress STOPPING state synchronously (for sync callers / destroy). */
-static void stop_drain_sync_locked(struct cam_prov_ctrl *ctrl)
+/* Drain an in-progress STOPPING state synchronously with bounded retry cap so sync callers
+ * and destroy() never deadlock if kernel/permissions block SIGKILL (still keeping STOPPING
+ * and intact slot_pids[] without faking resident=0). */
+static bool stop_drain_sync_locked(struct cam_prov_ctrl *ctrl)
 {
+    uint64_t t0 = ctrl->ops.now_ms(ctrl->ops_ctx);
+    uint64_t max_wait = (uint64_t)ctrl->cfg.stop_grace_ms + 1500ULL;
+    if (max_wait < 2000ULL) max_wait = 2000ULL;
+    uint32_t iters = 0u;
     while (ctrl->state == CAM_PROV_STATE_STOPPING) {
-        if (stop_step_locked(ctrl)) break;
+        if (stop_step_locked(ctrl)) return true;
+        uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+        if (ctrl->stop_sigkill_sent &&
+            ((now >= t0 && (now - t0) >= max_wait) || iters >= 1000u)) {
+            ctrl_logf(ctrl, "ERROR stop_drain_sync bounded exit with resident=%u sig_errs=%llu; keeping STOPPING",
+                      count_resident_locked(ctrl),
+                      (unsigned long long)ctrl->reclaim_signal_err_count);
+            ctrl->stop_reclaim_stuck_warned = true;
+            pthread_cond_broadcast(&ctrl->cv);
+            return false;
+        }
         uint32_t step = ctrl->stop_sigkill_sent ? 5u : 10u;
+        iters++;
         pthread_mutex_unlock(&ctrl->mu);
         ctrl->ops.sleep_ms(step, ctrl->ops_ctx);
         pthread_mutex_lock(&ctrl->mu);
     }
+    return true;
 }
 
-/* Non-blocking startup wave: preflight -> mount binderfs -> spawn services (ZERO sleep). */
+/* Check whether a single already-spawned slot exited prematurely (safe during start_spawning
+ * before PROVIDER has been spawned). */
+static bool is_spawned_slot_dead_locked(struct cam_prov_ctrl *ctrl, enum cam_prov_service_slot slot)
+{
+    int idx = (int)slot;
+    if (idx < 0 || idx >= CAM_SLOT_COUNT) return true;
+    if (ctrl->slot_pids[idx] <= 0) return true;
+    return reap_slot_reclaim_locked(ctrl, idx);
+}
+
+/* Tier 1A: Bounded millisecond-level non-busy-wait readiness barrier confirming that
+ * servicemanager / vndservicemanager registered as binder context manager (handle 0)
+ * BEFORE spawning allocator / gcb / camera.provider-service (eliminates the 1,001 ms
+ * libbinder "cannot find target node" race). */
+static int wait_sm_ready_locked(struct cam_prov_ctrl *ctrl,
+                                enum cam_prov_service_slot slot,
+                                const char *binder_dev_name)
+{
+    if (!ctrl || !ctrl->ops.probe_sm_ready || !binder_dev_name || !binder_dev_name[0]) {
+        return 0;
+    }
+    const uint64_t t0 = ctrl->ops.now_ms(ctrl->ops_ctx);
+    uint64_t deadline = t0 + (uint64_t)CAM_PROV_SM_READY_TIMEOUT_MS;
+    if (ctrl->prewarm_active && ctrl->prewarm_deadline_ms > 0ULL &&
+        ctrl->prewarm_deadline_ms < deadline) {
+        deadline = ctrl->prewarm_deadline_ms;
+    }
+    const uint64_t my_gen = ctrl->start_generation;
+    char mount_copy[CAM_PROV_PATH_MAX];
+    copy_str(mount_copy, sizeof(mount_copy), ctrl->cfg.binderfs_mount_dir);
+
+    for (uint32_t iter = 0u; iter < 200u; iter++) {
+        if (ctrl->state != CAM_PROV_STATE_STARTING || ctrl->start_generation != my_gen) {
+            return ctrl->last_start_err ? ctrl->last_start_err : -ECANCELED;
+        }
+        if (is_spawned_slot_dead_locked(ctrl, slot) ||
+            (slot == CAM_SLOT_VNDSERVICEMANAGER &&
+             is_spawned_slot_dead_locked(ctrl, CAM_SLOT_SERVICEMANAGER))) {
+            ctrl_logf(ctrl, "startup aborted during %s readiness barrier: critical slot exited prematurely",
+                      cam_prov_slot_name(slot));
+            return -ECHILD;
+        }
+
+        pthread_mutex_unlock(&ctrl->mu);
+        int prc = ctrl->ops.probe_sm_ready(mount_copy, binder_dev_name, ctrl->ops_ctx);
+        pthread_mutex_lock(&ctrl->mu);
+
+        if (ctrl->state != CAM_PROV_STATE_STARTING || ctrl->start_generation != my_gen) {
+            return ctrl->last_start_err ? ctrl->last_start_err : -ECANCELED;
+        }
+        if (prc == 0) {
+            uint64_t now_ok = ctrl->ops.now_ms(ctrl->ops_ctx);
+            uint64_t elapsed = (now_ok >= t0) ? (now_ok - t0) : 0ULL;
+            ctrl_logf(ctrl, "tier1a: %s (%s) binder context manager ready in %llums (probes=%u)",
+                      cam_prov_slot_name(slot), binder_dev_name,
+                      (unsigned long long)elapsed, (unsigned)(iter + 1u));
+            return 0;
+        }
+        if (prc == -ENOSYS) {
+            /* Non-binderfs host/mock environment: skip barrier with 0ms delay */
+            return 0;
+        }
+        if (prc == -EACCES || prc == -EPERM) {
+            /* Permanent permission refusal: fail-fast without wasting 250ms retry budget */
+            ctrl_logf(ctrl, "warn tier1a: %s (%s) readiness probe permission denied rc=%d; proceeding",
+                      cam_prov_slot_name(slot), binder_dev_name, prc);
+            return 0;
+        }
+        if (is_spawned_slot_dead_locked(ctrl, slot) ||
+            (slot == CAM_SLOT_VNDSERVICEMANAGER &&
+             is_spawned_slot_dead_locked(ctrl, CAM_SLOT_SERVICEMANAGER))) {
+            ctrl_logf(ctrl, "startup aborted during %s readiness barrier: critical slot exited prematurely",
+                      cam_prov_slot_name(slot));
+            return -ECHILD;
+        }
+        uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+        if (ctrl->prewarm_active && ctrl->prewarm_deadline_ms > 0ULL &&
+            now >= ctrl->prewarm_deadline_ms) {
+            ctrl_logf(ctrl, "prewarm: TTL expired during %s readiness barrier; aborting startup",
+                      cam_prov_slot_name(slot));
+            return -ETIMEDOUT;
+        }
+        if (now >= deadline || iter == 199u) {
+            ctrl_logf(ctrl, "warn tier1a: %s (%s) readiness barrier reached cap %ums (probes=%u); proceeding",
+                      cam_prov_slot_name(slot), binder_dev_name,
+                      (unsigned)CAM_PROV_SM_READY_TIMEOUT_MS, (unsigned)(iter + 1u));
+            return 0;
+        }
+        pthread_mutex_unlock(&ctrl->mu);
+        ctrl->ops.sleep_ms(CAM_PROV_SM_READY_POLL_STEP_MS, ctrl->ops_ctx);
+        pthread_mutex_lock(&ctrl->mu);
+    }
+    return 0;
+}
+
+/* Startup wave: preflight -> mount binderfs -> spawn servicemanager(s) -> readiness barrier
+ * -> spawn allocator/gcb/provider/aux services. */
 static int start_begin_locked(struct cam_prov_ctrl *ctrl)
 {
+    const uint64_t my_gen = ctrl->start_generation;
     struct cam_prov_preflight_report pre;
     int prc = cam_prov_preflight_assets(&ctrl->cfg, &pre);
     if (prc != 0) {
@@ -1534,11 +3117,25 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
     }
     ctrl->bgservice_mode = pre.bgservice_mode;
     ctrl->postproc_mode = pre.postproc_mode;
+    ctrl->start_spawning = true;
+    ctrl->prov_ready = false;
+    ctrl->gcb_ready = !ctrl->cfg.require_gcb_probe;
+    ctrl->bg_ready = !ctrl->cfg.require_bgservice_probe;
+    ctrl->pp_ready = !ctrl->cfg.require_postproc_probe;
+    ctrl->start_deadline_ms = ctrl->ops.now_ms(ctrl->ops_ctx) + (uint64_t)ctrl->cfg.start_timeout_ms;
+    ctrl->last_probe_ms = 0ULL;
+    reset_d_state_tracking_locked(ctrl);
+    for (int i = 0; i < CAM_SLOT_COUNT; i++) {
+        ctrl->slot_last_wstatus[i] = 0;
+        ctrl->slot_last_pid[i] = -1;
+        ctrl->slot_last_reaped_valid[i] = false;
+    }
 
     /* 1. Mount isolated camera binderfs */
     uint32_t bmajor = 0u;
     int mrc = ctrl->ops.mount_binderfs(ctrl->cfg.binderfs_mount_dir, &bmajor, ctrl->ops_ctx);
     if (mrc != 0) {
+        ctrl->start_spawning = false;
         ctrl_logf(ctrl, "mount isolated binderfs(%s) failed rc=%d", ctrl->cfg.binderfs_mount_dir, mrc);
         return mrc;
     }
@@ -1552,6 +3149,25 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
 
     const char *sm_arg = ctrl->cfg.isolate_mount_ns ? "/dev/binder" : binder_dev;
     const char *vnd_arg = ctrl->cfg.isolate_mount_ns ? "/dev/vndbinder" : vndbinder_dev;
+    const char *notrace_sys = (ctrl->notrace_shim_system_so && ctrl->notrace_shim_system_so[0])
+                                  ? ctrl->notrace_shim_system_so
+                                  : CAM_PROV_DEFAULT_NOTRACE_SHIM_SYS;
+    const char *notrace_vnd = (ctrl->notrace_shim_vendor_so && ctrl->notrace_shim_vendor_so[0])
+                                  ? ctrl->notrace_shim_vendor_so
+                                  : CAM_PROV_DEFAULT_NOTRACE_SHIM_VND;
+    char sm_preload[CAM_PROV_PATH_MAX * 2u];
+    char cam_preload[CAM_PROV_PATH_MAX * 2u];
+    (void)cam_prov_compose_ld_preload(CAM_PROV_DEFAULT_SELINUX_SHIM_SO, notrace_sys, NULL,
+                                      sm_preload, sizeof(sm_preload));
+    /* Strict [vendor] namespace isolation: NEVER fall back to /system/lib64 for vendor binaries. */
+    (void)cam_prov_compose_ld_preload(NULL, notrace_vnd, NULL,
+                                      cam_preload, sizeof(cam_preload));
+    if (!cam_prov_ld_preload_matches_namespace(false, sm_preload)) {
+        copy_str(sm_preload, sizeof(sm_preload), CAM_PROV_DEFAULT_SELINUX_SHIM_SO);
+    }
+    if (!cam_prov_ld_preload_matches_namespace(true, cam_preload)) {
+        cam_preload[0] = '\0';
+    }
 
     /* 2. Spawn isolated servicemanager */
     struct cam_prov_spawn_req sm_req;
@@ -1562,15 +3178,17 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
     sm_req.binderfs_dir = ctrl->cfg.binderfs_mount_dir;
     sm_req.binder_dev_path = binder_dev;
     sm_req.secon = "u:r:dijun_sidecar_sm:s0";
-    sm_req.ld_preload = "/system/lib64/libsidecar_selinux_shim.so";
+    sm_req.ld_preload = sm_preload[0] ? sm_preload : CAM_PROV_DEFAULT_SELINUX_SHIM_SO;
     sm_req.uid = 1000u;
     sm_req.gid = 1000u;
     sm_req.caps_mask = (1ULL << CAP_SYS_NICE);
     sm_req.arg1 = sm_arg;
     sm_req.isolate_mount_ns = ctrl->cfg.isolate_mount_ns;
+    sm_req.etc_timezone_path = ctrl->etc_timezone_path;
 
     pid_t sm_pid = ctrl->ops.spawn_service(&sm_req, ctrl->ops_ctx);
     if (sm_pid <= 1) {
+        ctrl->start_spawning = false;
         return (sm_pid < 0) ? (int)sm_pid : -ECHILD;
     }
     ctrl->slot_pids[CAM_SLOT_SERVICEMANAGER] = sm_pid;
@@ -1583,6 +3201,7 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
                                   ? ctrl->cfg.vndservicemanager_bin
                                   : ctrl->cfg.servicemanager_bin;
         if (!is_reg_exec_nofollow(vnd_bin)) {
+            ctrl->start_spawning = false;
             return -ENOENT;
         }
         struct cam_prov_spawn_req vnd_req = sm_req;
@@ -1591,11 +3210,43 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
         vnd_req.bin_path = vnd_bin;
         vnd_req.binder_dev_path = vndbinder_dev;
         vnd_req.arg1 = vnd_arg;
+        /* Native /vendor/bin/vndservicemanager runs in [vendor] linker namespace and MUST NOT
+         * preload /system/lib64; fallback /system/bin/servicemanager stays in [system] namespace. */
+        if (strncmp(vnd_bin, "/vendor/", 8u) == 0 || strncmp(vnd_bin, "/odm/", 5u) == 0) {
+            vnd_req.ld_preload = cam_preload[0] ? cam_preload : NULL;
+        }
+        ctrl_logf(ctrl, "spawning %s bin=%s arg1=%s",
+                  vnd_req.name, vnd_req.bin_path, vnd_req.arg1 ? vnd_req.arg1 : "-");
         pid_t vpid = ctrl->ops.spawn_service(&vnd_req, ctrl->ops_ctx);
         if (vpid <= 1) {
+            ctrl->start_spawning = false;
             return (vpid < 0) ? (int)vpid : -ECHILD;
         }
         ctrl->slot_pids[CAM_SLOT_VNDSERVICEMANAGER] = vpid;
+    }
+
+    /* 3b. Tier 1A Readiness Barrier: confirm servicemanager (and vndservicemanager) registered
+     *     as binder context manager before spawning allocator/gcb/provider so no client ever
+     *     hits "cannot find target node" and sleeps 1,000.56 ms inside libbinder. */
+    {
+        int sm_rc = wait_sm_ready_locked(ctrl, CAM_SLOT_SERVICEMANAGER, "binder");
+        if (sm_rc != 0) {
+            if (ctrl->start_generation == my_gen) ctrl->start_spawning = false;
+            return sm_rc;
+        }
+        if (ctrl->state != CAM_PROV_STATE_STARTING || ctrl->start_generation != my_gen) {
+            return ctrl->last_start_err ? ctrl->last_start_err : -ECANCELED;
+        }
+        if (ctrl->slot_pids[CAM_SLOT_VNDSERVICEMANAGER] > 1) {
+            int vnd_rc = wait_sm_ready_locked(ctrl, CAM_SLOT_VNDSERVICEMANAGER, "vndbinder");
+            if (vnd_rc != 0) {
+                if (ctrl->start_generation == my_gen) ctrl->start_spawning = false;
+                return vnd_rc;
+            }
+            if (ctrl->state != CAM_PROV_STATE_STARTING || ctrl->start_generation != my_gen) {
+                return ctrl->last_start_err ? ctrl->last_start_err : -ECANCELED;
+            }
+        }
     }
 
     /* 4. Optional Graphics Allocator V2 on isolated binderfs */
@@ -1610,17 +3261,74 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
         al_req.secon = "u:r:dijun_sidecar_cam:s0";
         /* Keep NULL so Bionic linker64 enforces /linkerconfig/ld.config.txt GRF isolation */
         al_req.ld_library_path = NULL;
+        al_req.ld_preload = cam_preload[0] ? cam_preload : NULL;
         al_req.uid = 1000u;
         al_req.gid = 1000u;
         al_req.caps_mask = 0ULL;
         al_req.isolate_mount_ns = ctrl->cfg.isolate_mount_ns;
+        al_req.etc_timezone_path = ctrl->etc_timezone_path;
         pid_t apid = ctrl->ops.spawn_service(&al_req, ctrl->ops_ctx);
         if (apid > 1) {
             ctrl->slot_pids[CAM_SLOT_ALLOCATOR] = apid;
         }
     }
 
-    /* 5. Spawn Stock OS4 Camera AIDL Provider (ZERO CAP_DAC_OVERRIDE, stock .rc caps) */
+    /* 4b. Stock OS4 VEU/GCB AIDL Service (vendor.xring.graphics.gcb.IGcb/default) on
+     *     isolated cam_binderfs, spawned BEFORE camera provider so RCamVEUWrapper::GetGcbService()
+     *     never stalls 5s x2 and fails ConfigureStreams with -19. Reclaimed cleanly to resident=0. */
+    if (ctrl->cfg.gcb_bin[0] != '\0' && is_reg_exec_nofollow(ctrl->cfg.gcb_bin)) {
+        struct cam_prov_spawn_req gcb_req;
+        memset(&gcb_req, 0, sizeof(gcb_req));
+        gcb_req.slot = CAM_SLOT_GCB;
+        gcb_req.name = cam_prov_slot_name(CAM_SLOT_GCB);
+        gcb_req.bin_path = ctrl->cfg.gcb_bin;
+        gcb_req.binderfs_dir = ctrl->cfg.binderfs_mount_dir;
+        gcb_req.binder_dev_path = binder_dev;
+        gcb_req.secon = "u:r:dijun_sidecar_cam:s0";
+        /* Keep NULL so Bionic linker64 enforces /linkerconfig/ld.config.txt GRF isolation */
+        gcb_req.ld_library_path = NULL;
+        gcb_req.ld_preload = cam_preload[0] ? cam_preload : NULL;
+        gcb_req.uid = 1000u; /* stock gcb.rc: user system */
+        gcb_req.gid = 1000u; /* stock gcb.rc: group system */
+        gcb_req.caps_mask = 0ULL;
+        gcb_req.isolate_mount_ns = ctrl->cfg.isolate_mount_ns;
+        gcb_req.etc_timezone_path = ctrl->etc_timezone_path;
+        pid_t gpid = ctrl->ops.spawn_service(&gcb_req, ctrl->ops_ctx);
+        if (gpid <= 1) {
+            if (ctrl->cfg.require_gcb_probe) {
+                ctrl->start_spawning = false;
+                return (gpid < 0) ? (int)gpid : -ECHILD;
+            }
+        } else {
+            ctrl->slot_pids[CAM_SLOT_GCB] = gpid;
+        }
+    } else if (ctrl->cfg.require_gcb_probe) {
+        ctrl->start_spawning = false;
+        return -ENOENT;
+    }
+
+    /* 5. Sync /odm/etc/camera/sdsr_version.txt -> /data/vendor/camera/sdsr_version.txt (zero new CIL)
+     *    before spawning Stock OS4 Camera AIDL Provider regardless of spawn_service adapter
+     *    (production cam_prov_sidecar_spawn_adapter overrides default_spawn_service). */
+    {
+        const char *sdsr_src = (ctrl->sdsr_ver_src && ctrl->sdsr_ver_src[0])
+                                   ? ctrl->sdsr_ver_src
+                                   : CAM_PROV_DEFAULT_SDSR_VER_SRC;
+        const char *sdsr_dst = (ctrl->sdsr_ver_dst && ctrl->sdsr_ver_dst[0])
+                                   ? ctrl->sdsr_ver_dst
+                                   : CAM_PROV_DEFAULT_SDSR_VER_DST;
+        int sdsr_rc = cam_prov_sync_sdsr_version_file(
+            sdsr_src,
+            sdsr_dst,
+            1047u, /* cameraserver */
+            1006u  /* camera */);
+        if (sdsr_rc != 0 && sdsr_rc != -ENOENT) {
+            ctrl_logf(ctrl, "warn sdsr_version sync failed src=%s dst=%s rc=%d",
+                      sdsr_src, sdsr_dst, sdsr_rc);
+        }
+    }
+
+    /* 5b. Spawn Stock OS4 Camera AIDL Provider (ZERO CAP_DAC_OVERRIDE, stock .rc caps) */
     struct cam_prov_spawn_req pr_req;
     memset(&pr_req, 0, sizeof(pr_req));
     pr_req.slot = CAM_SLOT_PROVIDER;
@@ -1631,14 +3339,19 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
     pr_req.secon = "u:r:dijun_sidecar_cam:s0";
     /* Keep NULL so Bionic linker64 enforces /linkerconfig/ld.config.txt GRF isolation */
     pr_req.ld_library_path = NULL;
+    pr_req.ld_preload = cam_preload[0] ? cam_preload : NULL;
     pr_req.uid = 1047u; /* cameraserver */
     pr_req.gid = 1006u; /* camera */
     pr_req.caps_mask = (1ULL << CAP_SYS_NICE) | (1ULL << CAP_SYS_RESOURCE) |
                        (1ULL << CAP_BLOCK_SUSPEND) | (1ULL << CAP_IPC_LOCK) |
                        (1ULL << CAP_FOWNER);
     pr_req.isolate_mount_ns = ctrl->cfg.isolate_mount_ns;
+    pr_req.sdsr_ver_src = ctrl->sdsr_ver_src;
+    pr_req.sdsr_ver_dst = ctrl->sdsr_ver_dst;
+    pr_req.etc_timezone_path = ctrl->etc_timezone_path;
     pid_t pr_pid = ctrl->ops.spawn_service(&pr_req, ctrl->ops_ctx);
     if (pr_pid <= 1) {
+        ctrl->start_spawning = false;
         return (pr_pid < 0) ? (int)pr_pid : -ECHILD;
     }
     ctrl->slot_pids[CAM_SLOT_PROVIDER] = pr_pid;
@@ -1651,6 +3364,7 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
         bg_req.bin_path = ctrl->cfg.aidlbgservice_bin;
         pid_t bpid = ctrl->ops.spawn_service(&bg_req, ctrl->ops_ctx);
         if (bpid <= 1) {
+            ctrl->start_spawning = false;
             return (bpid < 0) ? (int)bpid : -ECHILD;
         }
         ctrl->slot_pids[CAM_SLOT_AIDLBGSERVICE] = bpid;
@@ -1662,14 +3376,13 @@ static int start_begin_locked(struct cam_prov_ctrl *ctrl)
         pp_req.bin_path = ctrl->cfg.postprocservice_bin;
         pid_t ppid = ctrl->ops.spawn_service(&pp_req, ctrl->ops_ctx);
         if (ppid <= 1) {
+            ctrl->start_spawning = false;
             return (ppid < 0) ? (int)ppid : -ECHILD;
         }
         ctrl->slot_pids[CAM_SLOT_POSTPROCSERVICE] = ppid;
     }
 
-    ctrl->prov_ready = false;
-    ctrl->bg_ready = !ctrl->cfg.require_bgservice_probe;
-    ctrl->pp_ready = !ctrl->cfg.require_postproc_probe;
+    ctrl->start_spawning = false;
     ctrl->start_deadline_ms = ctrl->ops.now_ms(ctrl->ops_ctx) + (uint64_t)ctrl->cfg.start_timeout_ms;
     ctrl->last_probe_ms = 0ULL;
     return 0;
@@ -1688,10 +3401,22 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
                    ? 0
                    : (ctrl->last_start_err ? ctrl->last_start_err : -ECANCELED);
     }
+    if (ctrl->start_spawning) {
+        return 1;
+    }
 
     enum cam_prov_service_slot dead_slot = CAM_SLOT_COUNT;
     if (poll_any_critical_dead_locked(ctrl, &dead_slot)) {
-        ctrl_logf(ctrl, "startup aborted: critical slot %s exited prematurely", cam_prov_slot_name(dead_slot));
+        char sbuf[96];
+        int d_idx = (dead_slot < CAM_SLOT_COUNT) ? (int)dead_slot : 0;
+        bool has_d = (dead_slot < CAM_SLOT_COUNT);
+        format_slot_wstatus(has_d ? ctrl->slot_last_wstatus[d_idx] : 0,
+                            has_d && ctrl->slot_last_reaped_valid[d_idx],
+                            sbuf, sizeof(sbuf));
+        ctrl_logf(ctrl, "startup aborted: critical slot %s exited prematurely (pid=%d %s)",
+                  cam_prov_slot_name(dead_slot),
+                  has_d ? (int)ctrl->slot_last_pid[d_idx] : -1,
+                  sbuf);
         ctrl->last_start_err = -ECHILD;
         (void)stop_begin_locked(ctrl, false, true);
         return -ECHILD;
@@ -1706,6 +3431,7 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
     ctrl->last_probe_ms = now;
 
     bool p_ready = ctrl->prov_ready;
+    bool g_ready = ctrl->gcb_ready;
     bool b_ready = ctrl->bg_ready;
     bool pp_ready = ctrl->pp_ready;
     char mount_copy[CAM_PROV_PATH_MAX];
@@ -1717,6 +3443,10 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
         if (!p_ready) {
             if (ctrl->ops.probe_aidl_service(mount_copy, CAM_PROV_AIDL_PROVIDER_NAME, ctrl->ops_ctx) == 0) {
                 p_ready = true;
+            }
+        } else if (!g_ready) {
+            if (ctrl->ops.probe_aidl_service(mount_copy, CAM_PROV_AIDL_GCB_NAME, ctrl->ops_ctx) == 0) {
+                g_ready = true;
             }
         } else if (!b_ready) {
             if (ctrl->ops.probe_aidl_service(mount_copy, CAM_PROV_AIDL_BGSERVICE_NAME, ctrl->ops_ctx) == 0) {
@@ -1734,7 +3464,15 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
                 p_ready = true;
             }
         }
-        if (p_ready && !b_ready) {
+        if (p_ready && !g_ready) {
+            uint64_t t_g = ctrl->ops.now_ms(ctrl->ops_ctx);
+            if (t_g < step_start_ms || (t_g - step_start_ms) < 15ULL) {
+                if (ctrl->ops.probe_aidl_service(mount_copy, CAM_PROV_AIDL_GCB_NAME, ctrl->ops_ctx) == 0) {
+                    g_ready = true;
+                }
+            }
+        }
+        if (p_ready && g_ready && !b_ready) {
             uint64_t t1 = ctrl->ops.now_ms(ctrl->ops_ctx);
             if (t1 < step_start_ms || (t1 - step_start_ms) < 15ULL) {
                 if (ctrl->ops.probe_aidl_service(mount_copy, CAM_PROV_AIDL_BGSERVICE_NAME, ctrl->ops_ctx) == 0) {
@@ -1742,7 +3480,7 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
                 }
             }
         }
-        if (p_ready && b_ready && !pp_ready) {
+        if (p_ready && g_ready && b_ready && !pp_ready) {
             uint64_t t2 = ctrl->ops.now_ms(ctrl->ops_ctx);
             if (t2 < step_start_ms || (t2 - step_start_ms) < 15ULL) {
                 if (ctrl->ops.probe_aidl_service(mount_copy, CAM_PROV_AIDL_POSTPROC_NAME, ctrl->ops_ctx) == 0) {
@@ -1759,11 +3497,17 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
                    : (ctrl->last_start_err ? ctrl->last_start_err : -ECANCELED);
     }
 
+    bool prev_p = ctrl->prov_ready;
+    bool prev_g = ctrl->gcb_ready;
+    bool prev_b = ctrl->bg_ready;
+    bool prev_pp = ctrl->pp_ready;
+
     ctrl->prov_ready = p_ready;
+    ctrl->gcb_ready = g_ready;
     ctrl->bg_ready = b_ready;
     ctrl->pp_ready = pp_ready;
 
-    if (p_ready && b_ready && pp_ready) {
+    if (p_ready && g_ready && b_ready && pp_ready) {
         if (poll_any_critical_dead_locked(ctrl, &dead_slot)) {
             ctrl->last_start_err = -ECHILD;
             (void)stop_begin_locked(ctrl, false, true);
@@ -1774,17 +3518,26 @@ static int start_probe_step_locked(struct cam_prov_ctrl *ctrl,
         ctrl->backoff_until_ms = 0ULL;
         ctrl->last_start_err = 0;
         ctrl->state = CAM_PROV_STATE_READY;
-        ctrl_logf(ctrl, "READY binderfs=%s provider_pid=%d resident=%u",
+        ctrl_logf(ctrl, "READY binderfs=%s provider_pid=%d gcb_pid=%d resident=%u",
                   ctrl->cfg.binderfs_mount_dir,
                   (int)ctrl->slot_pids[CAM_SLOT_PROVIDER],
+                  (int)ctrl->slot_pids[CAM_SLOT_GCB],
                   count_resident_locked(ctrl));
         pthread_cond_broadcast(&ctrl->cv);
         return 0;
     }
 
+    /* Tier 1A tail-poll trim: when a service transitions unready->ready, clear the probe
+     * interval gate so the next 1ms tick immediately probes the next service (preserving
+     * max_one_probe=true while eliminating 3x26ms = 78ms tail polling). */
+    if ((!prev_p && p_ready) || (!prev_g && g_ready) ||
+        (!prev_b && b_ready) || (!prev_pp && pp_ready)) {
+        ctrl->last_probe_ms = 0ULL;
+    }
+
     if (ctrl->ops.now_ms(ctrl->ops_ctx) >= ctrl->start_deadline_ms) {
-        ctrl_logf(ctrl, "startup health probe timed out (prov=%d bg=%d pp=%d); rolling back",
-                  p_ready ? 1 : 0, b_ready ? 1 : 0, pp_ready ? 1 : 0);
+        ctrl_logf(ctrl, "startup health probe timed out (prov=%d gcb=%d bg=%d pp=%d); rolling back",
+                  p_ready ? 1 : 0, g_ready ? 1 : 0, b_ready ? 1 : 0, pp_ready ? 1 : 0);
         ctrl->last_start_err = -ETIMEDOUT;
         (void)stop_begin_locked(ctrl, false, true);
         return -ETIMEDOUT;
@@ -1820,14 +3573,43 @@ int cam_prov_ctrl_init(struct cam_prov_ctrl *ctrl,
     if (!ctrl->ops.send_signal) ctrl->ops.send_signal = defs.send_signal;
     if (!ctrl->ops.waitpid_nb) ctrl->ops.waitpid_nb = defs.waitpid_nb;
     if (!ctrl->ops.log_line) ctrl->ops.log_line = defs.log_line;
+    if (!ctrl->ops.read_proc_stat) ctrl->ops.read_proc_stat = defs.read_proc_stat;
+    if (!ctrl->ops.probe_sm_ready) ctrl->ops.probe_sm_ready = defs.probe_sm_ready;
 
     ctrl->ops_ctx = ops_ctx;
+    ctrl->cgroup_dirfd = -1;
+    ctrl->cgroup_armed = true;
+    copy_str(ctrl->cgroup_procs_path, sizeof(ctrl->cgroup_procs_path), CAM_PROV_DEFAULT_CGROUP_PROCS_PATH);
+    ctrl->force_clear_unreapable_slots = false;
+    ctrl->stop_reclaim_stuck_warned = false;
+    ctrl->stop_reclaim_backoff_step = 0u;
+    ctrl->reclaim_stuck_log_count = 0ULL;
+    ctrl->stop_retry_count = 0ULL;
+    ctrl->sdsr_ver_src = CAM_PROV_DEFAULT_SDSR_VER_SRC;
+    ctrl->sdsr_ver_dst = CAM_PROV_DEFAULT_SDSR_VER_DST;
+    ctrl->etc_timezone_path = "/etc/timezone";
+    copy_str(ctrl->crash_tail_path, sizeof(ctrl->crash_tail_path), CAM_PROV_DEFAULT_CRASH_TAIL_PATH);
+    copy_str(ctrl->crash_tail_src_log_path, sizeof(ctrl->crash_tail_src_log_path), CAM_PROV_DEFAULT_CRASH_TAIL_SRC_LOG);
+    ctrl->crash_tail_ring_head = 0u;
+    ctrl->crash_tail_ring_count = 0u;
+    ctrl->crash_tail_dump_count = 0ULL;
+    reset_d_state_tracking_locked(ctrl);
+    ctrl->reclaim_signal_err_count = 0ULL;
+    __atomic_store_n(&ctrl->cgroup_io_err_count, 0ULL, __ATOMIC_RELAXED);
     for (int i = 0; i < CAM_SLOT_COUNT; i++) {
         ctrl->slot_pids[i] = -1;
+        ctrl->slot_last_pid[i] = -1;
+        ctrl->slot_last_wstatus[i] = 0;
+        ctrl->slot_last_reaped_valid[i] = false;
     }
     ctrl->state = CAM_PROV_STATE_IDLE;
     if (pthread_mutex_init(&ctrl->mu, NULL) != 0) return -ENOMEM;
     if (pthread_cond_init(&ctrl->cv, NULL) != 0) {
+        pthread_mutex_destroy(&ctrl->mu);
+        return -ENOMEM;
+    }
+    if (pthread_mutex_init(&ctrl->crash_tail_mu, NULL) != 0) {
+        pthread_cond_destroy(&ctrl->cv);
         pthread_mutex_destroy(&ctrl->mu);
         return -ENOMEM;
     }
@@ -1842,9 +3624,14 @@ void cam_prov_ctrl_destroy(struct cam_prov_ctrl *ctrl)
     (void)stop_begin_locked(ctrl, false, false);
     stop_drain_sync_locked(ctrl);
     clear_all_leases_locked(ctrl);
+    if (ctrl->cgroup_dirfd >= 0) {
+        close(ctrl->cgroup_dirfd);
+        ctrl->cgroup_dirfd = -1;
+    }
     ctrl->state = CAM_PROV_STATE_IDLE;
     pthread_cond_broadcast(&ctrl->cv);
     pthread_mutex_unlock(&ctrl->mu);
+    pthread_mutex_destroy(&ctrl->crash_tail_mu);
     pthread_cond_destroy(&ctrl->cv);
     pthread_mutex_destroy(&ctrl->mu);
     ctrl->initialized = false;
@@ -1894,6 +3681,7 @@ int cam_prov_ctrl_acquire_ex(struct cam_prov_ctrl *ctrl,
         if (ctrl->state == CAM_PROV_STATE_STARTING) {
             uint64_t my_gen = ctrl->start_generation;
             ctrl->singleflight_coalesced_count++;
+            clear_prewarm_state_locked(ctrl, true, client_tag);
             while (ctrl->state == CAM_PROV_STATE_STARTING && ctrl->start_generation == my_gen) {
                 pthread_cond_wait(&ctrl->cv, &ctrl->mu);
             }
@@ -1922,7 +3710,7 @@ int cam_prov_ctrl_acquire_ex(struct cam_prov_ctrl *ctrl,
                 return 0;
             }
             if (ctrl->state == CAM_PROV_STATE_STOPPING) {
-                while (ctrl->state == CAM_PROV_STATE_STOPPING) {
+                while (ctrl->state == CAM_PROV_STATE_STOPPING && !ctrl->stop_reclaim_stuck_warned) {
                     pthread_cond_wait(&ctrl->cv, &ctrl->mu);
                 }
             }
@@ -1938,8 +3726,15 @@ int cam_prov_ctrl_acquire_ex(struct cam_prov_ctrl *ctrl,
         }
 
         if (ctrl->state == CAM_PROV_STATE_STOPPING) {
-            while (ctrl->state == CAM_PROV_STATE_STOPPING) {
-                pthread_cond_wait(&ctrl->cv, &ctrl->mu);
+            if (ctrl->stop_reclaim_stuck_warned) {
+                snapshot_locked(ctrl, out_snap);
+                pthread_mutex_unlock(&ctrl->mu);
+                return -EAGAIN;
+            }
+            if (!stop_drain_sync_locked(ctrl)) {
+                snapshot_locked(ctrl, out_snap);
+                pthread_mutex_unlock(&ctrl->mu);
+                return -EAGAIN;
             }
             continue;
         }
@@ -1956,14 +3751,19 @@ int cam_prov_ctrl_acquire_ex(struct cam_prov_ctrl *ctrl,
         /* Leader acquires single-flight slot */
         ctrl->state = CAM_PROV_STATE_STARTING;
         ctrl->start_generation++;
+        const uint64_t leader_gen = ctrl->start_generation;
         ctrl->last_start_err = 0;
 
         int brc = start_begin_locked(ctrl);
         if (brc != 0) {
-            ctrl->last_start_err = brc;
-            bool enter_bo = !(brc == -ENOENT || brc == -EPERM || brc == -EINVAL);
-            (void)stop_begin_locked(ctrl, false, enter_bo);
-            stop_drain_sync_locked(ctrl);
+            if (ctrl->state == CAM_PROV_STATE_STARTING && ctrl->start_generation == leader_gen) {
+                ctrl->last_start_err = brc;
+                bool enter_bo = !(brc == -ENOENT || brc == -EPERM || brc == -EINVAL);
+                (void)stop_begin_locked(ctrl, false, enter_bo);
+            }
+            if (ctrl->start_generation == leader_gen && ctrl->state == CAM_PROV_STATE_STOPPING) {
+                stop_drain_sync_locked(ctrl);
+            }
             snapshot_locked(ctrl, out_snap);
             pthread_mutex_unlock(&ctrl->mu);
             return brc;
@@ -2056,6 +3856,7 @@ int cam_prov_ctrl_begin_acquire_nb(struct cam_prov_ctrl *ctrl,
 
     if (ctrl->state == CAM_PROV_STATE_STARTING) {
         ctrl->singleflight_coalesced_count++;
+        clear_prewarm_state_locked(ctrl, true, client_tag);
         if (out_pending) *out_pending = true;
         snapshot_locked(ctrl, out_snap);
         pthread_mutex_unlock(&ctrl->mu);
@@ -2076,16 +3877,19 @@ int cam_prov_ctrl_begin_acquire_nb(struct cam_prov_ctrl *ctrl,
         return -EAGAIN;
     }
 
-    /* IDLE -> launch non-blocking startup wave (ZERO sleep!) */
+    /* IDLE -> launch non-blocking startup wave */
     ctrl->state = CAM_PROV_STATE_STARTING;
     ctrl->start_generation++;
+    const uint64_t leader_gen = ctrl->start_generation;
     ctrl->last_start_err = 0;
 
     int brc = start_begin_locked(ctrl);
     if (brc != 0) {
-        ctrl->last_start_err = brc;
-        bool enter_bo = !(brc == -ENOENT || brc == -EPERM || brc == -EINVAL);
-        (void)stop_begin_locked(ctrl, false, enter_bo);
+        if (ctrl->state == CAM_PROV_STATE_STARTING && ctrl->start_generation == leader_gen) {
+            ctrl->last_start_err = brc;
+            bool enter_bo = !(brc == -ENOENT || brc == -EPERM || brc == -EINVAL);
+            (void)stop_begin_locked(ctrl, false, enter_bo);
+        }
         snapshot_locked(ctrl, out_snap);
         pthread_mutex_unlock(&ctrl->mu);
         return brc;
@@ -2112,6 +3916,184 @@ int cam_prov_ctrl_begin_acquire_nb(struct cam_prov_ctrl *ctrl,
     }
 
     if (out_pending) *out_pending = true;
+    snapshot_locked(ctrl, out_snap);
+    pthread_mutex_unlock(&ctrl->mu);
+    return 0;
+}
+
+int cam_prov_ctrl_prewarm_nb(struct cam_prov_ctrl *ctrl,
+                             uint32_t req_ttl_ms,
+                             const char *client_tag,
+                             uint32_t *out_clamped_ttl_ms,
+                             bool *out_ready,
+                             struct cam_prov_snapshot *out_snap)
+{
+    if (!ctrl || !ctrl->initialized) return -EINVAL;
+    const uint32_t eff_ttl = clamp_prewarm_ttl_ms(req_ttl_ms);
+    if (out_clamped_ttl_ms) *out_clamped_ttl_ms = eff_ttl;
+    if (out_ready) *out_ready = false;
+
+    pthread_mutex_lock(&ctrl->mu);
+    uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+
+    if (ctrl->state == CAM_PROV_STATE_BACKOFF && now >= ctrl->backoff_until_ms) {
+        ctrl->state = CAM_PROV_STATE_IDLE;
+    }
+
+    if (ctrl->state == CAM_PROV_STATE_READY || ctrl->state == CAM_PROV_STATE_DRAINING) {
+        enum cam_prov_service_slot dead_slot = CAM_SLOT_COUNT;
+        if (poll_any_critical_dead_locked(ctrl, &dead_slot)) {
+            ctrl_logf(ctrl, "runtime crash detected on %s during prewarm_nb; entering backoff",
+                      cam_prov_slot_name(dead_slot));
+            clear_all_leases_locked(ctrl);
+            ctrl->last_start_err = -ECHILD;
+            (void)stop_begin_locked(ctrl, false, true);
+            snapshot_locked(ctrl, out_snap);
+            pthread_mutex_unlock(&ctrl->mu);
+            return -ECHILD;
+        }
+        if (ctrl->active_leases > 0u) {
+            if (out_ready) *out_ready = true;
+            if (out_clamped_ttl_ms) *out_clamped_ttl_ms = eff_ttl;
+            snapshot_locked(ctrl, out_snap);
+            pthread_mutex_unlock(&ctrl->mu);
+            return 0;
+        }
+        if (ctrl->prewarm_active) {
+            /* Anti-extension A10 guardrail: repeated PREWARM NEVER extends deadline past <=1500ms. */
+            if (now >= ctrl->prewarm_deadline_ms) {
+                ctrl->prewarm_active = false;
+                ctrl->prewarm_deadline_ms = 0ULL;
+                ctrl->prewarm_tag[0] = '\0';
+                ctrl->prewarm_expired_reclaim_count++;
+                (void)stop_begin_locked(ctrl, true, false);
+                snapshot_locked(ctrl, out_snap);
+                pthread_mutex_unlock(&ctrl->mu);
+                return -EAGAIN;
+            }
+            uint64_t rem = ctrl->prewarm_deadline_ms - now;
+            if (rem > (uint64_t)CAM_PROV_PREWARM_MAX_TTL_MS) rem = CAM_PROV_PREWARM_MAX_TTL_MS;
+            if (out_clamped_ttl_ms) *out_clamped_ttl_ms = (uint32_t)rem;
+            if (out_ready) *out_ready = true;
+            snapshot_locked(ctrl, out_snap);
+            pthread_mutex_unlock(&ctrl->mu);
+            return 0;
+        }
+        /* Stack is already warm in DRAINING (active_leases == 0): arm bounded prewarm window */
+        ctrl->prewarm_active = true;
+        ctrl->prewarm_deadline_ms = now + (uint64_t)eff_ttl;
+        ctrl->prewarm_count++;
+        copy_str(ctrl->prewarm_tag, sizeof(ctrl->prewarm_tag),
+                 (client_tag && client_tag[0]) ? client_tag : "prewarm");
+        if (out_ready) *out_ready = true;
+        if (out_clamped_ttl_ms) *out_clamped_ttl_ms = eff_ttl;
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return 0;
+    }
+
+    if (ctrl->state == CAM_PROV_STATE_STARTING) {
+        if (ctrl->prewarm_active) {
+            if (ctrl->active_leases == 0u && now >= ctrl->prewarm_deadline_ms) {
+                ctrl->prewarm_active = false;
+                ctrl->prewarm_deadline_ms = 0ULL;
+                ctrl->prewarm_tag[0] = '\0';
+                ctrl->prewarm_expired_reclaim_count++;
+                ctrl->last_start_err = -ETIMEDOUT;
+                (void)stop_begin_locked(ctrl, true, false);
+                snapshot_locked(ctrl, out_snap);
+                pthread_mutex_unlock(&ctrl->mu);
+                return -EAGAIN;
+            }
+            uint64_t rem = (ctrl->prewarm_deadline_ms > now) ? (ctrl->prewarm_deadline_ms - now) : 0ULL;
+            if (rem > (uint64_t)CAM_PROV_PREWARM_MAX_TTL_MS) rem = CAM_PROV_PREWARM_MAX_TTL_MS;
+            if (out_clamped_ttl_ms) *out_clamped_ttl_ms = (uint32_t)rem;
+        } else {
+            if (out_clamped_ttl_ms) *out_clamped_ttl_ms = eff_ttl;
+        }
+        if (out_ready) *out_ready = false;
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return 0;
+    }
+
+    if (ctrl->state == CAM_PROV_STATE_STOPPING) {
+        if (!stop_step_locked(ctrl)) {
+            snapshot_locked(ctrl, out_snap);
+            pthread_mutex_unlock(&ctrl->mu);
+            return -EAGAIN;
+        }
+    }
+
+    if (ctrl->state == CAM_PROV_STATE_BACKOFF) {
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return -EAGAIN;
+    }
+
+    /* IDLE -> launch bounded <=1500ms non-blocking PREWARM startup wave (NEVER opens camera) */
+    ctrl->state = CAM_PROV_STATE_STARTING;
+    ctrl->start_generation++;
+    const uint64_t leader_gen = ctrl->start_generation;
+    ctrl->last_start_err = 0;
+    ctrl->prewarm_active = true;
+    ctrl->prewarm_deadline_ms = now + (uint64_t)eff_ttl;
+    ctrl->prewarm_count++;
+    copy_str(ctrl->prewarm_tag, sizeof(ctrl->prewarm_tag),
+             (client_tag && client_tag[0]) ? client_tag : "prewarm");
+    ctrl_logf(ctrl, "prewarm: starting stack ttl=%ums tag=%s", (unsigned)eff_ttl, ctrl->prewarm_tag);
+
+    int brc = start_begin_locked(ctrl);
+    if (brc != 0) {
+        if (ctrl->start_generation == leader_gen) {
+            bool was_prewarm_to = (brc == -ETIMEDOUT && ctrl->prewarm_active);
+            clear_prewarm_state_locked(ctrl, false, "prewarm_start_err");
+            if (was_prewarm_to) {
+                ctrl->prewarm_expired_reclaim_count++;
+            }
+            if (ctrl->state == CAM_PROV_STATE_STARTING) {
+                ctrl->last_start_err = brc;
+                bool enter_bo = !(brc == -ENOENT || brc == -EPERM || brc == -EINVAL || was_prewarm_to);
+                (void)stop_begin_locked(ctrl, was_prewarm_to, enter_bo);
+            }
+        }
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return brc;
+    }
+
+    /* Enforce hard prewarm TTL cap cleanly upon start-begin completion (only for our generation) */
+    uint64_t now_after = ctrl->ops.now_ms(ctrl->ops_ctx);
+    if (ctrl->start_generation == leader_gen && ctrl->state == CAM_PROV_STATE_STARTING &&
+        ctrl->prewarm_active && now_after >= ctrl->prewarm_deadline_ms) {
+        ctrl->prewarm_active = false;
+        ctrl->prewarm_deadline_ms = 0ULL;
+        ctrl->prewarm_tag[0] = '\0';
+        ctrl->prewarm_expired_reclaim_count++;
+        ctrl->last_start_err = -ETIMEDOUT;
+        (void)stop_begin_locked(ctrl, true, false);
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return -ETIMEDOUT;
+    }
+
+    int prc = start_probe_step_locked(ctrl, true, false);
+    if (prc == 0 && ctrl->state == CAM_PROV_STATE_READY) {
+        if (out_ready) *out_ready = true;
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return 0;
+    }
+    if (prc < 0) {
+        if (ctrl->start_generation == leader_gen) {
+            clear_prewarm_state_locked(ctrl, false, "prewarm_probe_err");
+        }
+        snapshot_locked(ctrl, out_snap);
+        pthread_mutex_unlock(&ctrl->mu);
+        return prc;
+    }
+
+    if (out_ready) *out_ready = false;
     snapshot_locked(ctrl, out_snap);
     pthread_mutex_unlock(&ctrl->mu);
     return 0;
@@ -2178,6 +4160,28 @@ int cam_prov_ctrl_tick(struct cam_prov_ctrl *ctrl)
         ctrl->state = CAM_PROV_STATE_IDLE;
     }
 
+    /* A10 hard redline: bounded <=1500ms PREWARM expiry with active_leases==0 forces
+     * immediate reclaim to resident=0, binderfs=unmounted regardless of STARTING/READY/DRAINING. */
+    if (ctrl->prewarm_active && ctrl->active_leases == 0u &&
+        (ctrl->state == CAM_PROV_STATE_STARTING ||
+         ctrl->state == CAM_PROV_STATE_READY ||
+         ctrl->state == CAM_PROV_STATE_DRAINING) &&
+        now >= ctrl->prewarm_deadline_ms) {
+        ctrl_logf(ctrl, "prewarm: TTL expired with active_leases=0 (state=%s tag=%s); forcing A10 reclaim -> resident=0",
+                  cam_prov_state_name(ctrl->state),
+                  ctrl->prewarm_tag[0] ? ctrl->prewarm_tag : "-");
+        ctrl->prewarm_active = false;
+        ctrl->prewarm_deadline_ms = 0ULL;
+        ctrl->prewarm_tag[0] = '\0';
+        ctrl->prewarm_expired_reclaim_count++;
+        if (ctrl->state == CAM_PROV_STATE_STARTING) {
+            ctrl->last_start_err = -ETIMEDOUT;
+        }
+        bool done = stop_begin_locked(ctrl, true, false);
+        pthread_mutex_unlock(&ctrl->mu);
+        return done ? 2 : 0;
+    }
+
     if (ctrl->state == CAM_PROV_STATE_STARTING) {
         (void)start_probe_step_locked(ctrl, false, true);
         pthread_mutex_unlock(&ctrl->mu);
@@ -2205,6 +4209,28 @@ int cam_prov_ctrl_tick(struct cam_prov_ctrl *ctrl)
             pthread_mutex_unlock(&ctrl->mu);
             return 1;
         }
+        pid_t fault_pid = -1;
+        char fault_state = '?';
+        char fault_wchan[64];
+        fault_wchan[0] = '\0';
+        uint64_t fault_dur_ms = 0ULL;
+        uint32_t fault_hits = 0u;
+        if (poll_any_critical_health_locked(ctrl, now, &dead_slot, &fault_pid,
+                                            &fault_state, fault_wchan, sizeof(fault_wchan),
+                                            &fault_dur_ms, &fault_hits)) {
+            ctrl_logf(ctrl, "ERROR runtime health fault: critical slot %s pid=%d state=%c dur_ms=%llu samples=%u wchan=%s; tearing down stack",
+                      cam_prov_slot_name(dead_slot),
+                      (int)fault_pid,
+                      fault_state,
+                      (unsigned long long)fault_dur_ms,
+                      fault_hits,
+                      fault_wchan[0] ? fault_wchan : "-");
+            clear_all_leases_locked(ctrl);
+            ctrl->last_start_err = -ECHILD;
+            (void)stop_begin_locked(ctrl, false, true);
+            pthread_mutex_unlock(&ctrl->mu);
+            return 1;
+        }
     }
 
     if (ctrl->state == CAM_PROV_STATE_READY && ctrl->active_leases == 0u) {
@@ -2212,7 +4238,7 @@ int cam_prov_ctrl_tick(struct cam_prov_ctrl *ctrl)
         ctrl->state = CAM_PROV_STATE_DRAINING;
     }
 
-    if (ctrl->state == CAM_PROV_STATE_DRAINING && ctrl->active_leases == 0u) {
+    if (ctrl->state == CAM_PROV_STATE_DRAINING && ctrl->active_leases == 0u && !ctrl->prewarm_active) {
         if (ctrl->idle_since_ms == 0ULL) {
             ctrl->idle_since_ms = now;
         } else if (now >= ctrl->idle_since_ms &&
@@ -2240,10 +4266,21 @@ int cam_prov_ctrl_reclaim_now(struct cam_prov_ctrl *ctrl, bool force)
             return -EBUSY;
         }
     } else {
-        while (ctrl->state == CAM_PROV_STATE_STARTING || ctrl->state == CAM_PROV_STATE_STOPPING) {
-            pthread_cond_wait(&ctrl->cv, &ctrl->mu);
+        if (ctrl->state == CAM_PROV_STATE_STARTING) {
+            ctrl->last_start_err = -ECANCELED;
         }
         clear_all_leases_locked(ctrl);
+        if (ctrl->state == CAM_PROV_STATE_STOPPING) {
+            uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+            uint32_t fast_grace = (ctrl->cfg.stop_grace_ms < 50u) ? ctrl->cfg.stop_grace_ms : 50u;
+            if (!ctrl->stop_sigkill_sent && ctrl->stop_deadline_ms > now + (uint64_t)fast_grace) {
+                ctrl->stop_deadline_ms = now + (uint64_t)fast_grace;
+            }
+            bool drained = stop_drain_sync_locked(ctrl);
+            int ret = drained ? 0 : ((ctrl->reclaim_signal_err_count > 0ULL) ? -EPERM : -EBUSY);
+            pthread_mutex_unlock(&ctrl->mu);
+            return ret;
+        }
     }
 
     if ((ctrl->state == CAM_PROV_STATE_IDLE || (!force && ctrl->state == CAM_PROV_STATE_BACKOFF)) &&
@@ -2252,9 +4289,17 @@ int cam_prov_ctrl_reclaim_now(struct cam_prov_ctrl *ctrl, bool force)
         return 0;
     }
     (void)stop_begin_locked(ctrl, true, false);
-    stop_drain_sync_locked(ctrl);
+    if (force && ctrl->state == CAM_PROV_STATE_STOPPING && !ctrl->stop_sigkill_sent) {
+        uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+        uint32_t fast_grace = (ctrl->cfg.stop_grace_ms < 50u) ? ctrl->cfg.stop_grace_ms : 50u;
+        if (ctrl->stop_deadline_ms > now + (uint64_t)fast_grace) {
+            ctrl->stop_deadline_ms = now + (uint64_t)fast_grace;
+        }
+    }
+    bool drained = stop_drain_sync_locked(ctrl);
+    int ret = drained ? 0 : ((ctrl->reclaim_signal_err_count > 0ULL) ? -EPERM : -EBUSY);
     pthread_mutex_unlock(&ctrl->mu);
-    return 0;
+    return ret;
 }
 
 int cam_prov_ctrl_begin_reclaim_nb(struct cam_prov_ctrl *ctrl, bool force)
@@ -2267,6 +4312,13 @@ int cam_prov_ctrl_begin_reclaim_nb(struct cam_prov_ctrl *ctrl, bool force)
         return -EBUSY;
     }
     if (ctrl->state == CAM_PROV_STATE_STOPPING) {
+        if (force && !ctrl->stop_sigkill_sent) {
+            uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+            uint32_t fast_grace = (ctrl->cfg.stop_grace_ms < 50u) ? ctrl->cfg.stop_grace_ms : 50u;
+            if (ctrl->stop_deadline_ms > now + (uint64_t)fast_grace) {
+                ctrl->stop_deadline_ms = now + (uint64_t)fast_grace;
+            }
+        }
         (void)stop_step_locked(ctrl);
         pthread_mutex_unlock(&ctrl->mu);
         return 0;
@@ -2283,6 +4335,13 @@ int cam_prov_ctrl_begin_reclaim_nb(struct cam_prov_ctrl *ctrl, bool force)
         return 0;
     }
     (void)stop_begin_locked(ctrl, true, false);
+    if (force && ctrl->state == CAM_PROV_STATE_STOPPING && !ctrl->stop_sigkill_sent) {
+        uint64_t now = ctrl->ops.now_ms(ctrl->ops_ctx);
+        uint32_t fast_grace = (ctrl->cfg.stop_grace_ms < 50u) ? ctrl->cfg.stop_grace_ms : 50u;
+        if (ctrl->stop_deadline_ms > now + (uint64_t)fast_grace) {
+            ctrl->stop_deadline_ms = now + (uint64_t)fast_grace;
+        }
+    }
     pthread_mutex_unlock(&ctrl->mu);
     return 0;
 }
@@ -2290,15 +4349,17 @@ int cam_prov_ctrl_begin_reclaim_nb(struct cam_prov_ctrl *ctrl, bool force)
 bool cam_prov_ctrl_on_child_reaped(struct cam_prov_ctrl *ctrl, pid_t pid, int wstatus)
 {
     if (!ctrl || !ctrl->initialized || pid <= 0) return false;
-    (void)wstatus;
     pthread_mutex_lock(&ctrl->mu);
     bool matched = false;
     bool critical = false;
+    int matched_idx = -1;
     for (int i = 0; i < CAM_SLOT_COUNT; i++) {
         if (ctrl->slot_pids[i] == pid) {
             ctrl->slot_pids[i] = -1;
             matched = true;
+            matched_idx = i;
             critical = is_slot_critical_locked(ctrl, (enum cam_prov_service_slot)i);
+            record_and_log_slot_reap_locked(ctrl, i, pid, wstatus, true);
             break;
         }
     }
@@ -2307,10 +4368,18 @@ bool cam_prov_ctrl_on_child_reaped(struct cam_prov_ctrl *ctrl, pid_t pid, int ws
             (void)stop_step_locked(ctrl);
         } else if (critical &&
                    (ctrl->state == CAM_PROV_STATE_READY || ctrl->state == CAM_PROV_STATE_DRAINING)) {
+            char sbuf[96];
+            format_slot_wstatus(wstatus, true, sbuf, sizeof(sbuf));
+            ctrl_logf(ctrl, "runtime crash: critical slot %s exited (pid=%d %s); entering backoff",
+                      cam_prov_slot_name((enum cam_prov_service_slot)matched_idx), (int)pid, sbuf);
             clear_all_leases_locked(ctrl);
             ctrl->last_start_err = -ECHILD;
             (void)stop_begin_locked(ctrl, false, true);
         } else if (critical && ctrl->state == CAM_PROV_STATE_STARTING) {
+            char sbuf[96];
+            format_slot_wstatus(wstatus, true, sbuf, sizeof(sbuf));
+            ctrl_logf(ctrl, "startup aborted: critical slot %s exited prematurely (pid=%d %s)",
+                      cam_prov_slot_name((enum cam_prov_service_slot)matched_idx), (int)pid, sbuf);
             ctrl->last_start_err = -ECHILD;
             (void)stop_begin_locked(ctrl, false, true);
         }
@@ -2327,14 +4396,117 @@ void cam_prov_ctrl_get_snapshot(struct cam_prov_ctrl *ctrl, struct cam_prov_snap
     pthread_mutex_unlock(&ctrl->mu);
 }
 
+void cam_prov_ctrl_set_cgroup_procs_path(struct cam_prov_ctrl *ctrl, const char *path)
+{
+    if (!ctrl || !ctrl->initialized) return;
+    pthread_mutex_lock(&ctrl->mu);
+    if (ctrl->cgroup_dirfd >= 0) {
+        close(ctrl->cgroup_dirfd);
+        ctrl->cgroup_dirfd = -1;
+    }
+    if (!path || path[0] == '\0') {
+        ctrl->cgroup_procs_path[0] = '\0';
+        ctrl->cgroup_armed = false;
+    } else if (cam_prov_path_is_safe(path)) {
+        copy_str(ctrl->cgroup_procs_path, sizeof(ctrl->cgroup_procs_path), path);
+        ctrl->cgroup_armed = true;
+    }
+    pthread_mutex_unlock(&ctrl->mu);
+}
+
+int cam_prov_ctrl_set_cgroup_dirfd(struct cam_prov_ctrl *ctrl, int dirfd)
+{
+    if (!ctrl || !ctrl->initialized) return -EINVAL;
+    int dup_fd = -1;
+    if (dirfd >= 0) {
+        struct stat st;
+        if (fstat(dirfd, &st) != 0) {
+            return -errno;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            return -ENOTDIR;
+        }
+        dup_fd = fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
+        if (dup_fd < 0) {
+            return -errno;
+        }
+    }
+    pthread_mutex_lock(&ctrl->mu);
+    if (ctrl->cgroup_dirfd >= 0) {
+        close(ctrl->cgroup_dirfd);
+        ctrl->cgroup_dirfd = -1;
+    }
+    if (dup_fd >= 0) {
+        ctrl->cgroup_dirfd = dup_fd;
+        ctrl->cgroup_armed = true;
+    }
+    pthread_mutex_unlock(&ctrl->mu);
+    return 0;
+}
+
+void cam_prov_ctrl_note_cgroup_io_err(struct cam_prov_ctrl *ctrl)
+{
+    if (!ctrl || !ctrl->initialized) return;
+    /* Lock-free atomic so spawn_service callbacks invoked under ctrl->mu never self-deadlock. */
+    (void)__atomic_add_fetch(&ctrl->cgroup_io_err_count, 1ULL, __ATOMIC_RELAXED);
+}
+
+void cam_prov_ctrl_set_crash_tail_path(struct cam_prov_ctrl *ctrl, const char *path)
+{
+    if (!ctrl || !ctrl->initialized) return;
+    pthread_mutex_lock(&ctrl->crash_tail_mu);
+    if (path && path[0] && cam_prov_path_is_safe(path)) {
+        copy_str(ctrl->crash_tail_path, sizeof(ctrl->crash_tail_path), path);
+    } else {
+        ctrl->crash_tail_path[0] = '\0';
+    }
+    pthread_mutex_unlock(&ctrl->crash_tail_mu);
+}
+
+void cam_prov_ctrl_set_crash_tail_src_log_path(struct cam_prov_ctrl *ctrl, const char *path)
+{
+    if (!ctrl || !ctrl->initialized) return;
+    pthread_mutex_lock(&ctrl->crash_tail_mu);
+    if (path && path[0] && cam_prov_path_is_safe(path)) {
+        copy_str(ctrl->crash_tail_src_log_path, sizeof(ctrl->crash_tail_src_log_path), path);
+    } else {
+        ctrl->crash_tail_src_log_path[0] = '\0';
+    }
+    pthread_mutex_unlock(&ctrl->crash_tail_mu);
+}
+
+void cam_prov_ctrl_record_log_line(struct cam_prov_ctrl *ctrl, const char *line)
+{
+    crash_tail_ring_push_safe(ctrl, line);
+}
+
+uint64_t cam_prov_ctrl_get_crash_tail_dump_count(struct cam_prov_ctrl *ctrl)
+{
+    if (!ctrl || !ctrl->initialized) return 0ULL;
+    pthread_mutex_lock(&ctrl->crash_tail_mu);
+    uint64_t v = ctrl->crash_tail_dump_count;
+    pthread_mutex_unlock(&ctrl->crash_tail_mu);
+    return v;
+}
+
 int cam_prov_ctrl_recommended_epoll_timeout_ms(struct cam_prov_ctrl *ctrl)
 {
     if (!ctrl || !ctrl->initialized) return 100;
     pthread_mutex_lock(&ctrl->mu);
     enum cam_prov_state st = ctrl->state;
     uint32_t pi = ctrl->cfg.probe_interval_ms;
+    bool fast_tail = (st == CAM_PROV_STATE_STARTING && ctrl->prov_ready &&
+                      ctrl->last_probe_ms == 0ULL &&
+                      (!ctrl->gcb_ready || !ctrl->bg_ready || !ctrl->pp_ready));
+    bool prewarm_tight = (ctrl->prewarm_active && ctrl->active_leases == 0u &&
+                          (st == CAM_PROV_STATE_STARTING ||
+                           st == CAM_PROV_STATE_READY ||
+                           st == CAM_PROV_STATE_DRAINING));
     pthread_mutex_unlock(&ctrl->mu);
-    if (st == CAM_PROV_STATE_STARTING || st == CAM_PROV_STATE_STOPPING) {
+    if (fast_tail) {
+        return 1;
+    }
+    if (st == CAM_PROV_STATE_STARTING || st == CAM_PROV_STATE_STOPPING || prewarm_tight) {
         if (pi == 0u || pi > 25u) pi = 25u;
         return (int)pi;
     }
@@ -2439,6 +4611,7 @@ int cam_prov_sock_server_init_locked(struct cam_prov_sock_server *srv,
     for (size_t i = 0; i < CAM_PROV_MAX_PEERS; i++) {
         srv->peers[i].fd = -1;
         srv->peers[i].lease_id = 0ULL;
+        srv->peers[i].last_activity_ms = 0ULL;
         srv->peers[i].awaiting_acquire = false;
         srv->peers[i].awaiting_detached = false;
         srv->peers[i].pending_tag[0] = '\0';
@@ -2505,8 +4678,10 @@ bool cam_prov_sock_server_owns_fd(const struct cam_prov_sock_server *srv, int fd
 static void close_peer_slot(struct cam_prov_sock_server *srv, size_t idx)
 {
     if (!srv || idx >= CAM_PROV_MAX_PEERS) return;
+    const bool was_awaiting = srv->peers[idx].awaiting_acquire;
     srv->peers[idx].awaiting_acquire = false;
     srv->peers[idx].awaiting_detached = false;
+    srv->peers[idx].last_activity_ms = 0ULL;
     srv->peers[idx].pending_tag[0] = '\0';
     if (srv->peers[idx].lease_id != 0ULL) {
         (void)cam_prov_ctrl_release(srv->ctrl, srv->peers[idx].lease_id);
@@ -2516,6 +4691,27 @@ static void close_peer_slot(struct cam_prov_sock_server *srv, size_t idx)
         epoll_del_fd_best_effort(srv->ep_fd, srv->peers[idx].fd);
         close(srv->peers[idx].fd);
         srv->peers[idx].fd = -1;
+    }
+    /* P0-2 / A10 0_resident: if the last awaiting ACQUIRE peer disconnects while Layer-4
+     * is still STARTING (0 active leases), abort STARTING immediately instead of letting
+     * XrCamProvider finish booting and linger in DRAINING (resident=5, binderfs=1) for 30s. */
+    if (was_awaiting && srv->ctrl && srv->ctrl->initialized) {
+        bool any_other_awaiting = false;
+        for (size_t i = 0; i < CAM_PROV_MAX_PEERS; i++) {
+            if (srv->peers[i].fd >= 0 && srv->peers[i].awaiting_acquire) {
+                any_other_awaiting = true;
+                break;
+            }
+        }
+        if (!any_other_awaiting) {
+            struct cam_prov_snapshot snap;
+            cam_prov_ctrl_get_snapshot(srv->ctrl, &snap);
+            if (snap.state == CAM_PROV_STATE_STARTING && snap.active_leases == 0u) {
+                ctrl_logf(srv->ctrl,
+                          "last awaiting ACQUIRE peer disconnected during STARTING; aborting startup -> 0_resident");
+                (void)cam_prov_ctrl_begin_reclaim_nb(srv->ctrl, true);
+            }
+        }
     }
 }
 
@@ -2588,7 +4784,7 @@ static void flush_pending_acquire_peers(struct cam_prov_sock_server *srv)
             break;
         }
 
-        char resp[256];
+        char resp[512];
         uint64_t detached_lid = 0ULL;
         if (snap.state == CAM_PROV_STATE_READY || snap.state == CAM_PROV_STATE_DRAINING) {
             uint64_t lid = 0ULL;
@@ -2645,7 +4841,7 @@ static void handle_peer_command(struct cam_prov_sock_server *srv, size_t idx, co
     char buf[256];
     copy_str(buf, sizeof(buf), cmd_in);
     char *cmd = trim_ws(buf);
-    char resp[256];
+    char resp[512];
     resp[0] = '\0';
     uint64_t new_detached_lid = 0ULL;
 
@@ -2744,21 +4940,81 @@ static void handle_peer_command(struct cam_prov_sock_server *srv, size_t idx, co
             }
             snprintf(resp, sizeof(resp), "ERR %d no_lease", rc);
         }
+    } else if (strncmp(cmd, "PREWARM", 7) == 0 && (cmd[7] == '\0' || cmd[7] == ' ')) {
+        uint32_t req_ttl = CAM_PROV_PREWARM_DEFAULT_TTL_MS;
+        const char *tag = "prewarm";
+        bool bad_arg = false;
+        if (cmd[7] == ' ') {
+            char *args = trim_ws(cmd + 8);
+            if (args[0] != '\0') {
+                char *sp = strchr(args, ' ');
+                if (sp) {
+                    *sp = '\0';
+                    char *t = trim_ws(sp + 1);
+                    if (t[0] != '\0') tag = t;
+                }
+                if (!parse_prewarm_ttl_clamped(args, &req_ttl)) {
+                    bad_arg = true;
+                }
+            }
+        }
+        if (bad_arg) {
+            snprintf(resp, sizeof(resp), "ERR %d invalid_ttl", -EINVAL);
+        } else {
+            uint32_t clamped_ttl = CAM_PROV_PREWARM_DEFAULT_TTL_MS;
+            bool is_ready = false;
+            struct cam_prov_snapshot snap;
+            int rc = cam_prov_ctrl_prewarm_nb(srv->ctrl, req_ttl, tag,
+                                              &clamped_ttl, &is_ready, &snap);
+            if (rc == 0) {
+                if (is_ready) {
+                    snprintf(resp, sizeof(resp),
+                             "OK READY prewarm=%d ttl=%u provider_pid=%d resident=%u",
+                             snap.prewarm_active ? 1 : 0,
+                             (unsigned)clamped_ttl,
+                             (int)snap.slot_pids[CAM_SLOT_PROVIDER],
+                             snap.resident_procs);
+                } else {
+                    snprintf(resp, sizeof(resp),
+                             "OK PREWARMING ttl=%u prewarm=%d",
+                             (unsigned)clamped_ttl,
+                             snap.prewarm_active ? 1 : 0);
+                }
+            } else {
+                snprintf(resp, sizeof(resp), "ERR %d %s", rc, cam_prov_state_name(snap.state));
+            }
+        }
     } else if (strcmp(cmd, "STATUS") == 0) {
         struct cam_prov_snapshot snap;
         cam_prov_ctrl_get_snapshot(srv->ctrl, &snap);
         snprintf(resp, sizeof(resp),
-                 "OK STATE=%s active=%u resident=%u binderfs=%d starts=%llu coalesced=%llu reclaims=%llu",
+                 "OK STATE=%s active=%u resident=%u binderfs=%d starts=%llu coalesced=%llu reclaims=%llu mode=%s enable=%d last_err=%d preflight_rejects=%llu sig_errs=%llu cg_errs=%llu prewarm=%d",
                  cam_prov_state_name(snap.state),
                  snap.active_leases,
                  snap.resident_procs,
                  snap.binderfs_mounted ? 1 : 0,
                  (unsigned long long)snap.start_count,
                  (unsigned long long)snap.singleflight_coalesced_count,
-                 (unsigned long long)snap.reclaim_count);
-    } else if (strcmp(cmd, "RECLAIM") == 0) {
-        int rc = cam_prov_ctrl_begin_reclaim_nb(srv->ctrl, false);
+                 (unsigned long long)snap.reclaim_count,
+                 cam_prov_backend_mode_name(snap.backend_mode),
+                 snap.enable ? 1 : 0,
+                 snap.last_start_err,
+                 (unsigned long long)snap.preflight_reject_count,
+                 (unsigned long long)snap.reclaim_signal_err_count,
+                 (unsigned long long)snap.cgroup_io_err_count,
+                 snap.prewarm_active ? 1 : 0);
+    } else if (strcmp(cmd, "RECLAIM") == 0 ||
+               strcmp(cmd, "RECLAIM FORCE") == 0 ||
+               strcmp(cmd, "RECLAIM_FORCE") == 0) {
+        const bool force_reclaim = (strcmp(cmd, "RECLAIM") != 0);
+        int rc = cam_prov_ctrl_begin_reclaim_nb(srv->ctrl, force_reclaim);
         if (rc == 0) {
+            if (force_reclaim) {
+                for (size_t pi = 0; pi < CAM_PROV_MAX_PEERS; pi++) {
+                    srv->peers[pi].lease_id = 0ULL;
+                }
+                flush_pending_acquire_peers(srv);
+            }
             struct cam_prov_snapshot snap;
             cam_prov_ctrl_get_snapshot(srv->ctrl, &snap);
             if (snap.state == CAM_PROV_STATE_IDLE) {
@@ -2807,6 +5063,9 @@ static bool poll_single_peer_readable(struct cam_prov_sock_server *srv, size_t i
         return false;
     }
     msg[(size_t)rn] = '\0';
+    if (srv->ctrl && srv->ctrl->ops.now_ms) {
+        srv->peers[idx].last_activity_ms = srv->ctrl->ops.now_ms(srv->ctrl->ops_ctx);
+    }
     handle_peer_command(srv, idx, msg);
     return (srv->peers[idx].fd < 0);
 }
@@ -2826,6 +5085,10 @@ int cam_prov_sock_server_handle_listen_readable(struct cam_prov_sock_server *srv
             if (srv->peers[s].fd < 0) {
                 srv->peers[s].fd = cfd;
                 srv->peers[s].lease_id = 0ULL;
+                srv->peers[s].last_activity_ms =
+                    (srv->ctrl && srv->ctrl->ops.now_ms)
+                        ? srv->ctrl->ops.now_ms(srv->ctrl->ops_ctx)
+                        : 0ULL;
                 srv->peers[s].awaiting_acquire = false;
                 srv->peers[s].awaiting_detached = false;
                 srv->peers[s].pending_tag[0] = '\0';
@@ -2852,6 +5115,39 @@ int cam_prov_sock_server_handle_listen_readable(struct cam_prov_sock_server *srv
 void cam_prov_sock_server_flush_pending(struct cam_prov_sock_server *srv)
 {
     flush_pending_acquire_peers(srv);
+}
+
+size_t cam_prov_sock_server_reap_idle_peers(struct cam_prov_sock_server *srv)
+{
+    if (!srv || !srv->ctrl || !srv->ctrl->initialized) return 0u;
+    const uint32_t idle_peer_ms = srv->ctrl->cfg.idle_peer_timeout_ms;
+    if (idle_peer_ms == 0u || !srv->ctrl->ops.now_ms) return 0u;
+    const uint64_t now = srv->ctrl->ops.now_ms(srv->ctrl->ops_ctx);
+    size_t reaped = 0u;
+    for (size_t i = 0; i < CAM_PROV_MAX_PEERS; i++) {
+        if (srv->peers[i].fd < 0) continue;
+        if (srv->peers[i].lease_id != 0ULL || srv->peers[i].awaiting_acquire) continue;
+        if (srv->peers[i].last_activity_ms == 0ULL) {
+            srv->peers[i].last_activity_ms = now;
+            continue;
+        }
+        if (now >= srv->peers[i].last_activity_ms &&
+            (now - srv->peers[i].last_activity_ms) >= (uint64_t)idle_peer_ms) {
+            close_peer_slot(srv, i);
+            reaped++;
+        }
+    }
+    return reaped;
+}
+
+size_t cam_prov_sock_server_active_peers(const struct cam_prov_sock_server *srv)
+{
+    if (!srv) return 0u;
+    size_t count = 0u;
+    for (size_t i = 0; i < CAM_PROV_MAX_PEERS; i++) {
+        if (srv->peers[i].fd >= 0) count++;
+    }
+    return count;
 }
 
 bool cam_prov_sock_server_handle_fd(struct cam_prov_sock_server *srv, int fd)
@@ -2939,6 +5235,7 @@ int cam_prov_sock_server_poll_once(struct cam_prov_sock_server *srv, int timeout
 
     (void)cam_prov_ctrl_tick(srv->ctrl);
     flush_pending_acquire_peers(srv);
+    (void)cam_prov_sock_server_reap_idle_peers(srv);
     return n;
 }
 

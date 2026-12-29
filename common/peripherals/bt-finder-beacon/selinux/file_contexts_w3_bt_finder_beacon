@@ -1,0 +1,2 @@
+/vendor/bin/dijun_bt_finder_beacond         u:object_r:dijun_bt_finder_beacon_exec:s0
+/dev/unix/socket/dijun_bt_finder_beacon\.v1 u:object_r:dijun_bt_finder_sock:s0
