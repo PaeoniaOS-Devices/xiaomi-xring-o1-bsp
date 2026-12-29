@@ -64,6 +64,8 @@
 # 3. Device nodes shadowed by system /dev(/.*)? (OHOS type dev_block_file, NOT Android block_device)
 /dev/conninfra_dev                                      u:object_r:dev_mt6639_wmt:s0
 /dev/block/bootdevice                                   u:object_r:dev_block_file:s0
+/dev/dijun_gpu_conf                                     u:object_r:dijun_gpu_state_file:s0
+/dev/dijun_gpu_conf/gpu_engine\.conf                    u:object_r:dijun_gpu_state_file:s0
 #
 # 4. Calibration & baseband read-only mountpoints
 /mnt/vendor/persist                                     u:object_r:dijun_sidecar_file:s0
@@ -87,6 +89,7 @@
 # Regex rules required in system/etc/selinux/targeted/contexts/file_contexts
 # (beats sb_fc:16 /dev(/.*)?, sb_fc:36 /dev/unix(/.*)?, sb_fc:266 /data/vendor/(.*)?)
 /dev/unix/socket/dijun(/.*)?                            u:object_r:dijun_sidecar_socket:s0
+/dev/dijun_gpu_conf(/.*)?                               u:object_r:dijun_gpu_state_file:s0
 /data/vendor/dijun(/.*)?                                u:object_r:dijun_sidecar_data_file:s0
 /data/vendor/dijun/selinux_audit(/.*)?                  u:object_r:dijun_sidecar_data_file:s0
 # Preserve more-specific vendor_b sub-regexes under /data/vendor/dijun so the
@@ -152,6 +155,8 @@
 /data/vendor/dijun/gpu_engine\.conf                      u:object_r:dijun_sidecar_data_file:s0
 /dev/conninfra_dev                                      u:object_r:dev_mt6639_wmt:s0
 /dev/block/bootdevice                                   u:object_r:dev_block_file:s0
+/dev/dijun_gpu_conf                                     u:object_r:dijun_gpu_state_file:s0
+/dev/dijun_gpu_conf/gpu_engine\.conf                    u:object_r:dijun_gpu_state_file:s0
 /mnt/vendor/persist                                     u:object_r:dijun_sidecar_file:s0
 /mnt/vendor/persist(/.*)?                               u:object_r:dijun_sidecar_file:s0
 /mnt/vendor/nvdata                                      u:object_r:dijun_nvdata_file:s0

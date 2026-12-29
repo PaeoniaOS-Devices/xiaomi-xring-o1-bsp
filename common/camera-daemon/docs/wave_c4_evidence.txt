@@ -325,4 +325,4 @@ WAVE_C2_JOINT_3MODE=PASS
   [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): src/omnisu: doc_sha=147ded3f -> real_head=e83b75f (ahead 2)
   [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): src/xiaomi-xring-o1-kernel-modules: doc_sha=76ffc015 -> real_head=1cc83ef (ahead 7)
   [WARN] BKY_LOCK_STATE_MISMATCH (bky-w20n/.agents/ROADMAP.md): SESSION-REGISTRY lock state is 'BUSY' while ROADMAP states 'IDLE'
-  [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): paeonia-store: doc_sha=fe8696ba -> real_head=6450834 (ahead 11)
+  [WARN] GIT_HEAD_AHEAD (ACTIVE-PLAN.md): [redacted-private-repo]

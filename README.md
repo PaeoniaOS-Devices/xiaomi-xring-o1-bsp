@@ -47,9 +47,9 @@ Device-specific overlays live under `profiles/<vendor>/<codename>/` on `main`, s
 <details>
 <summary>Build environment variables and optional plugins</summary>
 
-Build scripts read `UNIOHOS_LLVM_ROOT`, `UNIOHOS_LLVM_BIN`, `UNIOHOS_MUSL_INC`, `OHOS_SYSROOT`, `PAEONIA_WORKSPACE` (fallback `UNIOHOS_WORKSPACE`), and `PAEONIA_CORE_DIR` (fallback `UNIOHOS_CORE_DIR`).
+Build scripts read `PAEONIA_LLVM_ROOT`, `PAEONIA_LLVM_BIN`, `PAEONIA_MUSL_INC`, `OHOS_SYSROOT`, `PAEONIA_WORKSPACE`, and `PAEONIA_CORE_DIR`.
 
-Optional dynamic HDR processing (`libuniohos_cb1_hdr.so`, `GPL-2.0-or-later`) is isolated under [`PaeoniaOS/plugin`](https://github.com/PaeoniaOS/plugin/tree/main/plugins/cb1-hdr) so this BSP repository stays `Apache-2.0`. Generic sidecar launch and USB composite monitoring live in [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core), `fs-tools` lives in [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder), and GPL kernel modules live in [`xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel).
+Optional dynamic HDR processing (`libpaeonia_cb1_hdr.so`, `GPL-2.0-or-later`) is isolated under [`PaeoniaOS/plugin`](https://github.com/PaeoniaOS/plugin/tree/main/plugins/cb1-hdr) so this BSP repository stays `Apache-2.0`. Generic sidecar launch and USB composite monitoring live in [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core), `fs-tools` lives in [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder), and GPL kernel modules live in [`xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel).
 
 External DP Alt-Mode output status: **Partial** (see [hardware status](profiles/xiaomi/dijun/HARDWARE.md) for details).
 
@@ -61,6 +61,13 @@ External DP Alt-Mode output status: **Partial** (see [hardware status](profiles/
 python3 scripts/check_hygiene.py
 make check
 ```
+
+## References & Credits
+
+- [OpenHarmony](https://www.openharmony.cn/) (`Apache-2.0`) and [GitCode Mirror](https://gitcode.com/openharmony) — HDI/VDI contracts and system service interfaces.
+- [Linux Kernel](https://www.kernel.org/) (`GPL-2.0-only`), [DRM/KMS](https://docs.kernel.org/gpu/index.html), and [DMA-BUF](https://docs.kernel.org/driver-api/dma-buf.html).
+- [AOSP](https://source.android.com/) (`Apache-2.0`), [libhybris](https://github.com/libhybris/libhybris) (`Apache-2.0`), and [Mesa 3D](https://www.mesa3d.org/) (`MIT`, [PanVK/Panfrost](https://docs.mesa3d.org/drivers/panfrost.html)).
+- [Khronos Vulkan](https://www.vulkan.org/) and [SPDX License List](https://spdx.org/licenses/).
 
 ## Related
 

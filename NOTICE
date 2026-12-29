@@ -14,9 +14,8 @@ identifiers are stored in this repository.
 
 Vendor-specific display brightness LUT XMLs, NXP SN220U RF tuning headers and
 middleware configs, and unverified proprietary game scheduler XMLs are excluded
-from this repository under a Bring-Your-Own-Files (BYOF) policy. Users generate
-them locally from files extracted from their own devices via
-`tools/byof/generate_byof_configs.py`.
+from this repository under a Bring-Your-Own-Files (BYOF) policy. Users may supply
+locally generated headers (for example `dijun_drm_o2s_bl_lut_byof.h`) out of tree.
 
 Third-Party Open-Source Attributions:
 

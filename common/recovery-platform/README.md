@@ -14,6 +14,6 @@ Xiaomi `XRING O1` hardware adaptation layer and Stage-1 dynamic A/B boot router 
 ## Joint Verification with `PaeoniaOS/recovery`
 
 ```bash
-# Point PAEONIA_RECOVERY_DIR (legacy UNIOHOS_RECOVERY_DIR also accepted) to a local checkout of PaeoniaOS/recovery
-make PAEONIA_RECOVERY_DIR=/path/to/PaeoniaOS/recovery verify
+# Point PAEONIA_RECOVERY_DIR to a local checkout of PaeoniaOS/recovery
+make PAEONIA_RECOVERY_DIR="$PAEONIA_RECOVERY_DIR" verify
 ```
