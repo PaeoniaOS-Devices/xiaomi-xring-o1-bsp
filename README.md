@@ -15,7 +15,7 @@ Userspace hardware adaptation layer (BSP) for Xiaomi XRING O1 devices running Ha
 </div>
 
 > [!NOTE]
-> PaeoniaOS brings HarmonyOS and OpenHarmony to non-native hardware and is not a standalone operating system. Repositories hold only open-source code, configs, and documentation; no firmware or prebuilt images are hosted. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> PaeoniaOS is not a standalone operating system; it provides open-source porting code for HarmonyOS and OpenHarmony with zero hosted firmware ([`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md)).
 
 <p align="center">
   <picture>
@@ -57,6 +57,8 @@ External DP Alt-Mode output status: **Partial** (see [hardware status](profiles/
 
 ## Quick Start
 
+CI scope: runs hygiene, shell/Python syntax checks, and `bench-suite` host tests; subsystem ARM64 cross-builds require external OHOS/NDK toolchains.
+
 ```bash
 python3 scripts/check_hygiene.py
 make check
@@ -79,4 +81,4 @@ make check
 ## License
 
 - [Apache-2.0](LICENSE) (selected auxiliary files carry `MIT` headers; see [`NOTICE`](NOTICE), [`LICENSE-MIT`](LICENSE-MIT), and [`CREDITS.md`](CREDITS.md)).
-- Source code and configuration only; no proprietary binaries. Please sign commits with `git commit -s` (DCO 1.1). Unofficial community project; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+Legal & DCO 1.1: [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) | [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
