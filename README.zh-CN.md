@@ -47,9 +47,9 @@
 <details>
 <summary>构建环境变量与可选插件说明</summary>
 
-构建脚本读取 `UNIOHOS_LLVM_ROOT`、`UNIOHOS_LLVM_BIN`、`UNIOHOS_MUSL_INC`、`OHOS_SYSROOT`、`PAEONIA_WORKSPACE`（回退 `UNIOHOS_WORKSPACE`）与 `PAEONIA_CORE_DIR`（回退 `UNIOHOS_CORE_DIR`）。
+构建脚本读取 `PAEONIA_LLVM_ROOT`、`PAEONIA_LLVM_BIN`、`PAEONIA_MUSL_INC`、`OHOS_SYSROOT`、`PAEONIA_WORKSPACE` 与 `PAEONIA_CORE_DIR`。
 
-可选的动态 HDR 处理插件（`libuniohos_cb1_hdr.so`，`GPL-2.0-or-later`）按插件目录独立隔离在 [`PaeoniaOS/plugin`](https://github.com/PaeoniaOS/plugin/tree/main/plugins/cb1-hdr)，确保本 BSP 仓维持 `Apache-2.0`。通用 Sidecar 启动与 USB 复合通道监控位于 [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core)，`fs-tools` 位于 [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)，GPL 内核模块位于 [`xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)。
+可选的动态 HDR 处理插件（`libpaeonia_cb1_hdr.so`，`GPL-2.0-or-later`）按插件目录独立隔离在 [`PaeoniaOS/plugin`](https://github.com/PaeoniaOS/plugin/tree/main/plugins/cb1-hdr)，确保本 BSP 仓维持 `Apache-2.0`。通用 Sidecar 启动与 USB 复合通道监控位于 [`PaeoniaOS/core`](https://github.com/PaeoniaOS/core)，`fs-tools` 位于 [`PaeoniaOS/builder`](https://github.com/PaeoniaOS/builder)，GPL 内核模块位于 [`xiaomi-xring-o1-kernel`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel)。
 
 外接 DP Alt-Mode 输出状态：当前为**部分正常**（具体进展见[硬件状态表](profiles/xiaomi/dijun/HARDWARE.zh-CN.md)）。
 
@@ -61,6 +61,13 @@
 python3 scripts/check_hygiene.py
 make check
 ```
+
+## 参考资料与致谢
+
+- [OpenHarmony](https://www.openharmony.cn/)（`Apache-2.0`）与 [官方代码仓](https://gitcode.com/openharmony)：HDI/VDI 与系统服务接口规范。
+- [Linux Kernel](https://www.kernel.org/)（`GPL-2.0-only`）、[DRM/KMS](https://docs.kernel.org/gpu/index.html) 与 [DMA-BUF](https://docs.kernel.org/driver-api/dma-buf.html)。
+- [AOSP](https://source.android.com/)（`Apache-2.0`）、[libhybris](https://github.com/libhybris/libhybris)（`Apache-2.0`）与 [Mesa 3D](https://www.mesa3d.org/)（`MIT`，[PanVK/Panfrost](https://docs.mesa3d.org/drivers/panfrost.html)）。
+- [Khronos Vulkan](https://www.vulkan.org/) 与 [SPDX License List](https://spdx.org/licenses/)。
 
 ## 相关仓库
 

@@ -816,6 +816,8 @@
 # 6. Merged [G1..G5] Residual Enforcing Zero-Gap file_contexts (#104/#105, 02a0fc8d...)
 /data/vendor/dijun/gpu_auto_fallback\.list                      u:object_r:dijun_gpu_state_file:s0
 /data/vendor/dijun/gpu_sentinels(/.*)?                           u:object_r:dijun_gpu_state_file:s0
+/dev/dijun_gpu_conf                                              u:object_r:dijun_gpu_state_file:s0
+/dev/dijun_gpu_conf/gpu_engine\.conf                             u:object_r:dijun_gpu_state_file:s0
 /data/vendor/dijun/mali_hybris/dijun_mali_dual_probe             u:object_r:dijun_hw_diag_exec:s0
 /data/vendor/dijun/mali_hybris/dijun_mali_p2c_probe              u:object_r:dijun_hw_diag_exec:s0
 /data/vendor/dijun/mali_hybris/dijun_mali_p3_dlopen_probe        u:object_r:dijun_hw_diag_exec:s0

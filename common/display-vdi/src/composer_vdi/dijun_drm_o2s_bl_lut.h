@@ -5,12 +5,8 @@
  * backlight calibration LUT.
  *
  * No measured OEM panel calibration table is stored in this public repository.
- * Generate `dijun_drm_o2s_bl_lut_byof.h` locally from your own device's panel
- * calibration JSON:
- *
- *   python3 tools/byof/generate_byof_configs.py bl-lut-header \
- *       --panel-json /path/to/panel_bl.json \
- *       --out-header common/display-vdi/src/composer_vdi/dijun_drm_o2s_bl_lut_byof.h
+ * If you supply a locally generated `dijun_drm_o2s_bl_lut_byof.h` alongside
+ * this header, it is included automatically at compile time via __has_include.
  *
  * When absent, this header falls back cleanly to a generic 4-anchor linear
  * range table (zero floating point, zero libm dependency, zero OEM data).

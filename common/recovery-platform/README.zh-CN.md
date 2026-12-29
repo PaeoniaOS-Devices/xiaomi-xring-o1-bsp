@@ -14,6 +14,6 @@
 ## 联合编译与三模验证
 
 ```bash
-# 将 PAEONIA_RECOVERY_DIR（兼容旧变量 UNIOHOS_RECOVERY_DIR）指向本地检出的 PaeoniaOS/recovery 目录
-make PAEONIA_RECOVERY_DIR=/path/to/PaeoniaOS/recovery verify
+# 将 PAEONIA_RECOVERY_DIR 指向本地检出的 PaeoniaOS/recovery 目录
+make PAEONIA_RECOVERY_DIR="$PAEONIA_RECOVERY_DIR" verify
 ```
