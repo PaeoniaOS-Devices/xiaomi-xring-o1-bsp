@@ -15,7 +15,7 @@
 </div>
 
 > [!NOTE]
-> PaeoniaOS 并非独立操作系统，只为在非原生硬件上移植 HarmonyOS 与 OpenHarmony 提供开源适配代码与工具。仓库不托管固件或预编译镜像，完整说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
+> PaeoniaOS 并非独立操作系统，仅为 HarmonyOS 与 OpenHarmony 非原生硬件移植提供开源适配代码，不托管固件（[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)）。
 
 <p align="center">
   <picture>
@@ -57,6 +57,8 @@
 
 ## 快速验证
 
+CI 范围：自动校验仓库卫生、脚本语法与 `bench-suite` 宿主机测试；各子系统 ARM64 交叉编译需自备外部工具链。
+
 ```bash
 python3 scripts/check_hygiene.py
 make check
@@ -79,4 +81,4 @@ make check
 ## 许可
 
 - [Apache-2.0](LICENSE)（部分辅助文件带 `MIT` 头，详见 [`NOTICE`](NOTICE)、[`LICENSE-MIT`](LICENSE-MIT) 与 [`CREDITS.zh-CN.md`](CREDITS.zh-CN.md)）。
-- 仅收录开源代码与配置，不含闭源二进制；提交请附带 `git commit -s`（DCO 1.1）。非官方社区项目，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+合规与 DCO 1.1：[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) | [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。

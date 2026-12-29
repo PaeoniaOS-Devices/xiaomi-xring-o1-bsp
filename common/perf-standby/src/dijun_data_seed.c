@@ -2342,6 +2342,614 @@ static unsigned seed_default_themes_if_needed(const char *root, bool live_root)
     return seeded_users;
 }
 
+/* ============================================================================
+ * D2 One-Time User Re-Signing Certificate Import Channel (post-fs-data only)
+ *
+ * Source (dijun_sidecar_data_file, full rw/stat/unlink/rmdir):
+ *   <root>/data/vendor/dijun/user_certs_import/
+ * Status receipt (0644, non-secret):
+ *   <root>/data/vendor/dijun/user_certs_import.status
+ * Destination (intersection of data_service_el1_file_40 & dijun_hap_installd_data_file):
+ *   <root>/data/service/el1/public/dijun_hap_installd/certs/
+ *   - Dir ops allowed:  search, write, add_name (NEVER stat/lstat/fstat/opendir/remove_name)
+ *   - File ops allowed: create, open, write, setattr (NEVER stat/lstat/fstat/read/rename/unlink)
+ * ============================================================================ */
+enum {
+    DIJ_UCI_COUNT     = 5,
+    DIJ_UCI_MIN_BYTES = 64,
+    DIJ_UCI_MAX_BYTES = 65536,
+    DIJ_UCI_MIN_DER   = 16,
+};
+
+enum uci_kind {
+    DIJ_UCI_CERT = 0,
+    DIJ_UCI_KEY  = 1,
+};
+
+struct uci_file_spec {
+    const char *name;
+    mode_t mode;
+    enum uci_kind kind;
+};
+
+static const struct uci_file_spec k_uci_specs[DIJ_UCI_COUNT] = {
+    { "dijun_sub_ca.cert.pem",          0644, DIJ_UCI_CERT },
+    { "dijun_app_signing.cert.pem",     0644, DIJ_UCI_CERT },
+    { "dijun_app_signing.key.pem",      0600, DIJ_UCI_KEY  },
+    { "dijun_profile_signing.cert.pem", 0644, DIJ_UCI_CERT },
+    { "dijun_profile_signing.key.pem",  0600, DIJ_UCI_KEY  },
+};
+
+struct uci_loaded_file {
+    unsigned char *pem;
+    size_t pem_cap;
+    size_t pem_len;
+    size_t orig_size;
+    dev_t dev;
+    ino_t ino;
+    unsigned char *der;
+    size_t der_cap;
+    size_t der_len;
+};
+
+static void uci_secure_zero(void *ptr, size_t len)
+{
+    if (!ptr || len == 0u) return;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len-- > 0u) {
+        *p++ = 0u;
+    }
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+}
+
+static bool uci_is_ascii_space(unsigned char c)
+{
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f');
+}
+
+static int uci_write_all(int fd, const void *buf, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        if (w == 0) return -EIO;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static void uci_write_status_at(int dijun_fd, const char *text)
+{
+    if (dijun_fd < 0 || !text) return;
+    static const char k_status_name[] = "user_certs_import.status";
+    struct stat st;
+    if (fstatat(dijun_fd, k_status_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode)) {
+        return;
+    }
+    static unsigned s_uci_seq = 0u;
+    unsigned seq = __atomic_add_fetch(&s_uci_seq, 1u, __ATOMIC_RELAXED);
+    char tmp[96];
+    int tn = snprintf(tmp, sizeof(tmp), ".user_certs_import.status.%ld.%u", (long)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
+    int tfd = openat(dijun_fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (tfd < 0) return;
+    size_t len = strlen(text);
+    int werr = uci_write_all(tfd, text, len);
+    if (werr == 0 && fchmod(tfd, 0644) != 0) werr = -errno;
+    if (werr == 0) (void)fsync(tfd);
+    if (close(tfd) != 0 && werr == 0) werr = -errno;
+    if (werr != 0) {
+        (void)unlinkat(dijun_fd, tmp, 0);
+        return;
+    }
+    if (fstatat(dijun_fd, k_status_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(st.st_mode)) {
+        (void)unlinkat(dijun_fd, tmp, 0);
+        return;
+    }
+    if (renameat(dijun_fd, tmp, dijun_fd, k_status_name) != 0) {
+        (void)unlinkat(dijun_fd, tmp, 0);
+    }
+}
+
+static void uci_write_rejected(int dijun_fd, const char *reason)
+{
+    char msg[160];
+    int n = snprintf(msg, sizeof(msg), "status=rejected reason=%s\n", reason);
+    if (n > 0 && (size_t)n < sizeof(msg)) {
+        uci_write_status_at(dijun_fd, msg);
+    }
+}
+
+static int uci_b64_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    if (c == '=') return 64;
+    return -1;
+}
+
+static const char *uci_validate_der_sequence(const unsigned char *der, size_t der_len)
+{
+    if (der_len < (size_t)DIJ_UCI_MIN_DER) return "der_invalid";
+    if (der[0] != 0x30u) return "der_invalid";
+
+    unsigned char l0 = der[1];
+    size_t hdr_len = 2u;
+    size_t content_len = 0u;
+    if ((l0 & 0x80u) == 0u) {
+        content_len = (size_t)l0;
+    } else {
+        size_t nlen = (size_t)(l0 & 0x7fu);
+        if (nlen == 0u || nlen > 4u || nlen > sizeof(size_t)) return "der_invalid";
+        if (2u + nlen > der_len) return "der_invalid";
+        if (der[2] == 0u) return "der_invalid";
+        for (size_t i = 0; i < nlen; i++) {
+            if (content_len > (SIZE_MAX >> 8)) return "der_invalid";
+            content_len = (content_len << 8) | (size_t)der[2u + i];
+        }
+        if (content_len < 128u) return "der_invalid";
+        hdr_len = 2u + nlen;
+    }
+    if (content_len != der_len - hdr_len) return "der_invalid";
+    return NULL;
+}
+
+static const char *uci_decode_pem_strict(const unsigned char *pem, size_t pem_len,
+                                         enum uci_kind kind,
+                                         unsigned char *der_out, size_t der_cap,
+                                         size_t *out_der_len)
+{
+    *out_der_len = 0u;
+    size_t pos = 0u;
+    size_t end = pem_len;
+    while (pos < end && (pem[pos] == '\r' || pem[pos] == '\n')) pos++;
+    while (end > pos && uci_is_ascii_space(pem[end - 1u])) end--;
+    if (pos >= end) return "pem_invalid";
+
+    const char *hdr = NULL;
+    const char *ftr = NULL;
+    static const char k_cert_hdr[] = "-----BEGIN CERTIFICATE-----";
+    static const char k_cert_ftr[] = "-----END CERTIFICATE-----";
+    static const char k_pk8_hdr[]  = "-----BEGIN " "PRIVATE KEY-----";
+    static const char k_pk8_ftr[]  = "-----END PRIVATE KEY-----";
+    static const char k_ec_hdr[]   = "-----BEGIN " "EC PRIVATE KEY-----";
+    static const char k_ec_ftr[]   = "-----END EC PRIVATE KEY-----";
+
+    size_t line_end = pos;
+    while (line_end < end && pem[line_end] != '\n') line_end++;
+    if (line_end >= end) return "pem_invalid";
+    size_t h_end = line_end;
+    if (h_end > pos && pem[h_end - 1u] == '\r') h_end--;
+    size_t h_len = h_end - pos;
+
+    if (kind == DIJ_UCI_CERT) {
+        if (h_len == sizeof(k_cert_hdr) - 1u && memcmp(pem + pos, k_cert_hdr, h_len) == 0) {
+            hdr = k_cert_hdr;
+            ftr = k_cert_ftr;
+        }
+    } else {
+        if (h_len == sizeof(k_pk8_hdr) - 1u && memcmp(pem + pos, k_pk8_hdr, h_len) == 0) {
+            hdr = k_pk8_hdr;
+            ftr = k_pk8_ftr;
+        } else if (h_len == sizeof(k_ec_hdr) - 1u && memcmp(pem + pos, k_ec_hdr, h_len) == 0) {
+            hdr = k_ec_hdr;
+            ftr = k_ec_ftr;
+        }
+    }
+    if (!hdr || !ftr) return "pem_invalid";
+
+    size_t body_start = line_end + 1u;
+    size_t ftr_len = strlen(ftr);
+    size_t body_end = 0u;
+    bool found_ftr = false;
+    size_t scan = body_start;
+    while (scan < end) {
+        size_t nl = scan;
+        while (nl < end && pem[nl] != '\n') nl++;
+        size_t le = nl;
+        if (le > scan && pem[le - 1u] == '\r') le--;
+        size_t llen = le - scan;
+        if (llen >= 5u && memcmp(pem + scan, "-----", 5u) == 0) {
+            if (llen == ftr_len && memcmp(pem + scan, ftr, ftr_len) == 0 && nl == end) {
+                body_end = scan;
+                found_ftr = true;
+                break;
+            }
+            return "pem_invalid";
+        }
+        if (nl == end) break;
+        scan = nl + 1u;
+    }
+    if (!found_ftr || body_end <= body_start) return "pem_invalid";
+
+    int q[4] = { 0, 0, 0, 0 };
+    size_t qlen = 0u;
+    bool seen_pad = false;
+    bool pad_quartet_done = false;
+    size_t out_len = 0u;
+    const char *err = NULL;
+
+    for (size_t i = body_start; i < body_end; i++) {
+        unsigned char c = pem[i];
+        if (c == '\r' || c == '\n') continue;
+        if (pad_quartet_done) {
+            err = "b64_invalid";
+            break;
+        }
+        int v = uci_b64_val(c);
+        if (v < 0) {
+            err = "b64_invalid";
+            break;
+        }
+        if (v == 64) {
+            if (qlen < 2u) {
+                err = "b64_invalid";
+                break;
+            }
+            seen_pad = true;
+        } else if (seen_pad) {
+            err = "b64_invalid";
+            break;
+        }
+        q[qlen++] = v;
+        if (qlen == 4u) {
+            if (q[2] == 64 && q[3] == 64) {
+                if ((q[1] & 0x0fu) != 0 || out_len + 1u > der_cap) {
+                    err = "b64_invalid";
+                    break;
+                }
+                der_out[out_len++] = (unsigned char)((q[0] << 2) | (q[1] >> 4));
+                pad_quartet_done = true;
+            } else if (q[2] < 64 && q[3] == 64) {
+                if ((q[2] & 0x03u) != 0 || out_len + 2u > der_cap) {
+                    err = "b64_invalid";
+                    break;
+                }
+                der_out[out_len++] = (unsigned char)((q[0] << 2) | (q[1] >> 4));
+                der_out[out_len++] = (unsigned char)(((q[1] & 0x0fu) << 4) | (q[2] >> 2));
+                pad_quartet_done = true;
+            } else if (q[2] < 64 && q[3] < 64) {
+                if (out_len + 3u > der_cap) {
+                    err = "b64_invalid";
+                    break;
+                }
+                der_out[out_len++] = (unsigned char)((q[0] << 2) | (q[1] >> 4));
+                der_out[out_len++] = (unsigned char)(((q[1] & 0x0fu) << 4) | (q[2] >> 2));
+                der_out[out_len++] = (unsigned char)(((q[2] & 0x03u) << 6) | q[3]);
+            } else {
+                err = "b64_invalid";
+                break;
+            }
+            qlen = 0u;
+        }
+    }
+    uci_secure_zero(q, sizeof(q));
+    if (err) return err;
+    if (qlen != 0u) return "b64_invalid";
+
+    const char *derr = uci_validate_der_sequence(der_out, out_len);
+    if (derr) return derr;
+    *out_der_len = out_len;
+    return NULL;
+}
+
+static bool uci_der_equal(const struct uci_loaded_file *a, const struct uci_loaded_file *b)
+{
+    return (a->der_len == b->der_len && memcmp(a->der, b->der, a->der_len) == 0);
+}
+
+static int uci_find_spec(const char *name)
+{
+    for (int i = 0; i < DIJ_UCI_COUNT; i++) {
+        if (strcmp(name, k_uci_specs[i].name) == 0) return i;
+    }
+    return -1;
+}
+
+static const char *uci_load_and_verify_file(int src_dir_fd, const struct uci_file_spec *spec,
+                                            struct uci_loaded_file *out)
+{
+    int fd = openat(src_dir_fd, spec->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return "src_file_invalid";
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return "src_file_invalid";
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return "src_file_invalid";
+    }
+    if (st.st_nlink != 1) {
+        close(fd);
+        return "hardlink_rejected";
+    }
+    if (st.st_size < (off_t)DIJ_UCI_MIN_BYTES || st.st_size > (off_t)DIJ_UCI_MAX_BYTES) {
+        close(fd);
+        return "size_invalid";
+    }
+
+    size_t expected = (size_t)st.st_size;
+    size_t der_cap = ((expected + 3u) / 4u) * 3u;
+    unsigned char *pem_buf = (unsigned char *)calloc(1u, expected);
+    unsigned char *der_buf = (unsigned char *)calloc(1u, der_cap > 0u ? der_cap : 1u);
+    if (!pem_buf || !der_buf) {
+        uci_secure_zero(pem_buf, expected);
+        uci_secure_zero(der_buf, der_cap);
+        free(pem_buf);
+        free(der_buf);
+        close(fd);
+        return "oom";
+    }
+    out->pem = pem_buf;
+    out->pem_cap = expected;
+    out->der = der_buf;
+    out->der_cap = der_cap;
+    out->orig_size = expected;
+    out->dev = st.st_dev;
+    out->ino = st.st_ino;
+
+    size_t total = 0u;
+    while (total < expected) {
+        ssize_t r = read(fd, pem_buf + total, expected - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return "read_failed";
+        }
+        if (r == 0) {
+            close(fd);
+            return "size_mismatch";
+        }
+        total += (size_t)r;
+    }
+
+    unsigned char extra = 0u;
+    for (;;) {
+        ssize_t r = read(fd, &extra, 1u);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            uci_secure_zero(&extra, 1u);
+            close(fd);
+            return "read_failed";
+        }
+        if (r > 0) {
+            uci_secure_zero(&extra, 1u);
+            close(fd);
+            return "size_mismatch";
+        }
+        break;
+    }
+    uci_secure_zero(&extra, 1u);
+    close(fd);
+
+    if (memchr(pem_buf, '\0', expected) != NULL) {
+        return "nul_byte";
+    }
+    out->pem_len = expected;
+    return uci_decode_pem_strict(pem_buf, expected, spec->kind, der_buf, der_cap, &out->der_len);
+}
+
+static void uci_scrub_and_remove_source(int dijun_fd, int *src_dir_fd_ptr,
+                                        const struct uci_loaded_file items[DIJ_UCI_COUNT])
+{
+    int src_dir_fd = *src_dir_fd_ptr;
+    unsigned char zeros[4096];
+    memset(zeros, 0, sizeof(zeros));
+    for (int i = 0; i < DIJ_UCI_COUNT; i++) {
+        int rfd = openat(src_dir_fd, k_uci_specs[i].name,
+                         O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (rfd >= 0) {
+            struct stat rst;
+            bool match = (fstat(rfd, &rst) == 0 &&
+                          S_ISREG(rst.st_mode) &&
+                          rst.st_nlink == 1 &&
+                          rst.st_dev == items[i].dev &&
+                          rst.st_ino == items[i].ino);
+            if (match) {
+                if ((rst.st_mode & 0200) == 0) {
+                    (void)fchmod(rfd, (rst.st_mode & 0777) | 0200);
+                }
+                int wfd = openat(src_dir_fd, k_uci_specs[i].name,
+                                 O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                if (wfd >= 0) {
+                    struct stat wst;
+                    if (fstat(wfd, &wst) == 0 &&
+                        S_ISREG(wst.st_mode) &&
+                        wst.st_nlink == 1 &&
+                        wst.st_dev == items[i].dev &&
+                        wst.st_ino == items[i].ino &&
+                        wst.st_size > 0) {
+                        size_t rem = (size_t)wst.st_size;
+                        while (rem > 0u) {
+                            size_t chunk = (rem > sizeof(zeros)) ? sizeof(zeros) : rem;
+                            if (uci_write_all(wfd, zeros, chunk) != 0) break;
+                            rem -= chunk;
+                        }
+                        (void)fsync(wfd);
+                    }
+                    close(wfd);
+                }
+            }
+            close(rfd);
+        }
+        (void)unlinkat(src_dir_fd, k_uci_specs[i].name, 0);
+    }
+    close(src_dir_fd);
+    *src_dir_fd_ptr = -1;
+    (void)unlinkat(dijun_fd, "user_certs_import", AT_REMOVEDIR);
+}
+
+__attribute__((unused))
+static unsigned import_user_signing_certs_if_staged(const char *root, bool live_root)
+{
+    if (!root || !root[0]) return 0u;
+
+    int rfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rfd < 0) return 0u;
+
+    int dijun_fd = -1;
+    int src_dir_fd = -1;
+    int pub_fd = -1;
+    int ih_fd = -1;
+    int certs_fd = -1;
+    unsigned imported = 0u;
+    struct uci_loaded_file items[DIJ_UCI_COUNT];
+    memset(items, 0, sizeof(items));
+
+    static const char *const k_src_parents[] = { "data", "vendor", "dijun" };
+    int cur = dup(rfd);
+    if (cur < 0) goto out;
+    for (size_t i = 0; i < 3; i++) {
+        int nxt = openat(cur, k_src_parents[i], O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(cur);
+        if (nxt < 0) {
+            goto out;
+        }
+        cur = nxt;
+    }
+    dijun_fd = cur;
+
+    src_dir_fd = openat(dijun_fd, "user_certs_import", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (src_dir_fd < 0) {
+        if (errno != ENOENT) {
+            uci_write_rejected(dijun_fd, "src_dir_invalid");
+        }
+        goto out;
+    }
+
+    int dup_src = dup(src_dir_fd);
+    if (dup_src < 0) {
+        uci_write_rejected(dijun_fd, "src_dir_invalid");
+        goto out;
+    }
+    DIR *dirp = fdopendir(dup_src);
+    if (!dirp) {
+        close(dup_src);
+        uci_write_rejected(dijun_fd, "src_dir_invalid");
+        goto out;
+    }
+
+    unsigned seen_mask = 0u;
+    bool unexpected = false;
+    int readdir_err = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dirp);
+        if (!de) {
+            readdir_err = errno;
+            break;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int idx = uci_find_spec(de->d_name);
+        if (idx < 0 || (seen_mask & (1u << (unsigned)idx)) != 0u) {
+            unexpected = true;
+            break;
+        }
+        seen_mask |= (1u << (unsigned)idx);
+    }
+    closedir(dirp);
+
+    if (unexpected) {
+        uci_write_rejected(dijun_fd, "unexpected_entry");
+        goto out;
+    }
+    if (readdir_err != 0) {
+        uci_write_rejected(dijun_fd, "src_dir_invalid");
+        goto out;
+    }
+    if (seen_mask != ((1u << DIJ_UCI_COUNT) - 1u)) {
+        uci_write_rejected(dijun_fd, "incomplete_bundle");
+        goto out;
+    }
+
+    for (int i = 0; i < DIJ_UCI_COUNT; i++) {
+        const char *verr = uci_load_and_verify_file(src_dir_fd, &k_uci_specs[i], &items[i]);
+        if (verr) {
+            uci_write_rejected(dijun_fd, verr);
+            goto out;
+        }
+    }
+
+    /* Cross-file mutual exclusion (anti-slot-swap): 3 certs pairwise distinct, 2 keys distinct */
+    if (uci_der_equal(&items[0], &items[1]) ||
+        uci_der_equal(&items[0], &items[3]) ||
+        uci_der_equal(&items[1], &items[3]) ||
+        uci_der_equal(&items[2], &items[4])) {
+        uci_write_rejected(dijun_fd, "duplicate_slot");
+        goto out;
+    }
+
+    /* Traverse /data/service/el1/public via O_PATH only (zero mkdirat/stat/opendir) */
+    static const char *const k_dst_pub[] = { "data", "service", "el1", "public" };
+    pub_fd = theme_open_dir_chain_path(rfd, k_dst_pub, 4);
+    if (pub_fd < 0) {
+        uci_write_status_at(dijun_fd, "status=error reason=dest_write_failed\n");
+        goto out;
+    }
+    ih_fd = theme_ensure_parent_path_at(pub_fd, "dijun_hap_installd", 0750);
+    if (ih_fd < 0) {
+        uci_write_status_at(dijun_fd, "status=error reason=dest_write_failed\n");
+        goto out;
+    }
+    certs_fd = theme_ensure_parent_path_at(ih_fd, "certs", 0700);
+    if (certs_fd < 0) {
+        uci_write_status_at(dijun_fd, "status=error reason=dest_write_failed\n");
+        goto out;
+    }
+
+    /* Zero-AVC file writes: create/open/write/setattr only (never stat/fstat/lstat/read/rename/unlink) */
+    bool check_chown = (live_root && geteuid() == 0);
+    for (int i = 0; i < DIJ_UCI_COUNT; i++) {
+        int dfd = openat(certs_fd, k_uci_specs[i].name,
+                         O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                         k_uci_specs[i].mode);
+        if (dfd < 0) {
+            uci_write_status_at(dijun_fd, "status=error reason=dest_write_failed\n");
+            goto out;
+        }
+        int werr = 0;
+        if (check_chown && fchown(dfd, 0, 0) != 0) werr = -errno;
+        if (werr == 0 && fchmod(dfd, k_uci_specs[i].mode) != 0) werr = -errno;
+        if (werr == 0) werr = uci_write_all(dfd, items[i].pem, items[i].pem_len);
+        if (werr == 0 && fsync(dfd) != 0) werr = -errno;
+        if (close(dfd) != 0 && werr == 0) werr = -errno;
+        if (werr != 0) {
+            uci_write_status_at(dijun_fd, "status=error reason=dest_write_failed\n");
+            goto out;
+        }
+    }
+
+    uci_scrub_and_remove_source(dijun_fd, &src_dir_fd, items);
+    uci_write_status_at(dijun_fd,
+                        "status=imported count=5 dest=/data/service/el1/public/dijun_hap_installd/certs\n");
+    imported = (unsigned)DIJ_UCI_COUNT;
+
+out:
+    for (int i = 0; i < DIJ_UCI_COUNT; i++) {
+        uci_secure_zero(items[i].pem, items[i].pem_cap);
+        free(items[i].pem);
+        uci_secure_zero(items[i].der, items[i].der_cap);
+        free(items[i].der);
+    }
+    if (certs_fd >= 0) close(certs_fd);
+    if (ih_fd >= 0) close(ih_fd);
+    if (pub_fd >= 0) close(pub_fd);
+    if (src_dir_fd >= 0) close(src_dir_fd);
+    if (dijun_fd >= 0) close(dijun_fd);
+    close(rfd);
+    return imported;
+}
+
 static int ensure_existing_or_empty_file(const char *path, mode_t mode,
                                          bool live_root, uid_t uid, gid_t gid)
 {
@@ -2723,9 +3331,11 @@ int main(int argc, char **argv)
     }
 
     unsigned themes_seeded = 0u;
+    unsigned user_certs_imported = 0u;
     if (!pre_el1) {
         seed_hotspot_conf_if_needed(root, live_root);
         themes_seeded = seed_default_themes_if_needed(root, live_root);
+        user_certs_imported = import_user_signing_certs_if_staged(root, live_root);
     }
     unsigned purged_so = purge_zero_byte_mali_fallbacks(root);
     unsigned pruned_huks = pre_el1 ? 0u : prune_stale_huks_keys_once(root);
@@ -2749,9 +3359,9 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("DIJUN_DATA_SEED_DONE seeded=%u upgraded=%u unattended=%d pre_el1=%d purged_so=%u pruned_huks=%u kmod_wait_ms=%u themes_seeded=%u ready_rc=%d\n",
+    printf("DIJUN_DATA_SEED_DONE seeded=%u upgraded=%u unattended=%d pre_el1=%d purged_so=%u pruned_huks=%u kmod_wait_ms=%u themes_seeded=%u ready_rc=%d user_certs_imported=%u\n",
            seeded, upgraded, unattended ? 1 : 0, pre_el1 ? 1 : 0,
-           purged_so, pruned_huks, kmod_wait_ms, themes_seeded, ready_rc);
+           purged_so, pruned_huks, kmod_wait_ms, themes_seeded, ready_rc, user_certs_imported);
     return (ready_rc == 0) ? 0 : 1;
 }
 #endif
