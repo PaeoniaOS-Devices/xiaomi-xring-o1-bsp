@@ -87,9 +87,20 @@ typedef sa_family_t __kernel_sa_family_t;
 #ifndef DIJUN_SOCPERF_HINT_RX_SEPARATE_TU
 #include "socperf_hint_rx.c"
 #endif
+#include "dijun_mali_prfcnt.h"
+#include "dijun_fas_dvfs.h"
+#ifndef DIJUN_P2_1B_FAS_SEPARATE_TU
+#include "dijun_mali_prfcnt.c"
+#include "dijun_fas_dvfs.c"
+#endif
 
 #define PERF_SOCPERF_RX_REV      "r8r10-3a-socperf-20261218"
 #define PERF_IDLE_MAINT_REV      "r8r10-idle-maint-20261219"
+#define PERF_FAS_DVFS_REV        DIJUN_FAS_DVFS_REV
+#define DEFAULT_FAS_DVFS_CONF_PATH DIJUN_FAS_DVFS_DEFAULT_CONF_PATH
+#define FAS_DVFS_PRFCNT_REOPEN_MS  5000ULL
+#define THERMD_CEILING_STALE_MS    30000ULL
+#define THERMD_WAKE_GRACE_MS       15000ULL
 #define DEFAULT_PARAMSERVICE_SOCK "/dev/unix/socket/paramservice"
 #define IDLE_MAINT_TRIGGER_PARAM "dijun.idle_maint.trigger"
 #define IDLE_MAINT_DWELL_MS      300000ULL   /* 5 min monotonic screen-off dwell */
@@ -169,6 +180,9 @@ struct dijun_dma_heap_alloc_data {
 #define MAX_THERMAL_SCAN_IDX     128
 #define MAX_TRACKED_PROCS        64
 #define MAX_CGROUP_BIND_CACHE    128
+#define MAX_PROC_EACCES_CACHE    1024
+#define PROC_EACCES_TTL_MS       3600000ULL
+#define PROC_EACCES_NOINO_TTL_MS 300000ULL
 #define MAX_WALT_KNOBS           8
 #define MAX_XRES_KNOBS           7
 
@@ -226,12 +240,17 @@ struct dijun_dma_heap_alloc_data {
 #define AOD_MAX_BRIGHTNESS_HW    327LL
 #define RENDER_BUSY_JIFFY_DELTA  4ULL
 
-/* Scene-Aware Dual Skin Thermal Wall:
- *   - Daily / Video / Social (POWERSAVE / BALANCE): skin <= 40.5 C (40500 mC)
- *   - Heavy 3D Gaming (PERFORMANCE): skin <= 44.5 C (44500 mC) + auto-bypass signal
- *   - Geek Monster Override (MONSTER): skin <= 47.0 C (47000 mC), emerg ceiling 50.0 C */
-#define TEMP_SKIN_DAILY_WARN_MC  39000
-#define TEMP_SKIN_DAILY_CRIT_MC  40500
+/* b000041 T3 (P0-4) Scene-Aware Skin Thermal Wall:
+ *   - Daily / Video / Social (POWERSAVE / BALANCE): skin WARN 41.5 C / CRIT 43.5 C, hyst 1.5 C
+ *     (eliminates 39.0 C / 36.0 C trap that locked THERMAL_GUARD immediately after wake)
+ *   - Heavy 3D Gaming / Local Heavy Foreground GPU (PERFORMANCE or local_heavy_gpu_active):
+ *     skin WARN 42.5 C / CRIT 44.5 C + auto-bypass signal
+ *   - Geek Monster Override (MONSTER): skin WARN 45.5 C / CRIT 47.0 C, emerg ceiling 50.0 C */
+#define TEMP_SKIN_DAILY_WARN_MC  41500
+#define TEMP_SKIN_DAILY_CRIT_MC  43500
+#define TEMP_SKIN_HYST_MC        1500
+#define TEMP_SKIN_CRIT_HYST_MC   2000   /* Wave G1-FIX NEW-Q: widened CRIT exit deadband (2.0 C) */
+#define TEMP_SKIN_CRIT_HYST_OPTIN_MC 2500 /* ThermalAware OPT_IN ultra-smooth CRIT deadband (2.5 C) */
 #define TEMP_SKIN_GAME_WARN_MC   42500
 #define TEMP_SKIN_GAME_CRIT_MC   44500
 #define TEMP_SKIN_MONSTER_WARN_MC 45500
@@ -239,6 +258,25 @@ struct dijun_dma_heap_alloc_data {
 #define TEMP_SKIN_WARN_MC        TEMP_SKIN_DAILY_WARN_MC
 #define TEMP_SKIN_CRIT_MC        TEMP_SKIN_DAILY_CRIT_MC
 #define TEMP_SKIN_EMERG_MC       50000
+/* Wave G1-FIX NEW-Q: non-EMERG thermal wall debounce, stepped ceiling ramp & reversible OPT_IN */
+#define THERM_TRANSITION_DEBOUNCE_MS    1000ULL
+#define THERM_OPTIN_DEBOUNCE_MS         1400ULL
+#define THERM_RAMP_STEP_DEFAULT         2U
+#define THERM_RAMP_STEP_OPTIN           1U
+#define THERM_RAMP_INTERVAL_MS          1000ULL
+#define THERM_WARN_FAS_JUMP_COOLDOWN_MS 500ULL
+#define DEFAULT_THERMAL_AWARE_OPTIN_PATH "/data/vendor/dijun/thermal_aware.optin"
+#define DIJUN_THERMAL_AWARE_OPTIN_ENV    "DIJUN_THERMAL_AWARE_OPT_IN"
+/* Local HUKS-independent foreground heavy GPU/render workload detector (b000041 T3) */
+#define LOCAL_HEAVY_GPU_SAMPLE_MS          500ULL
+#define LOCAL_HEAVY_GPU_UTIL_ENTER_PCT     55U
+#define LOCAL_HEAVY_GPU_NORM_ENTER_PCT     30U
+#define LOCAL_HEAVY_GPU_UTIL_EXIT_PCT      30U
+#define LOCAL_HEAVY_GPU_NORM_EXIT_PCT      15U
+#define LOCAL_HEAVY_GPU_FREQ_ENTER_HZ      556800000ULL
+#define LOCAL_HEAVY_GPU_ENTER_STREAK       2U
+#define LOCAL_HEAVY_GPU_EXIT_STREAK        3U
+#define LOCAL_HEAVY_GPU_EXIT_HOLD_MS       3000ULL
 #define DEFAULT_THERMAL_SCENE_PATH "/data/vendor/dijun/thermal_scene.state"
 #define DEFAULT_GAME_BRIDGE_PATH   "/data/vendor/dijun/game_bridge.state"
 #define DEFAULT_SCHED_RTG_DEV_PATH "/dev/sched_rtg_ctrl"
@@ -315,7 +353,26 @@ typedef int (*perf_walt_rtg_ioctl_hook_t)(int *io_fd, struct perf_rtg_grp_data *
 #define TEMP_JUNC_WARN_MC        88000
 #define TEMP_JUNC_CRIT_MC        93000
 #define TEMP_JUNC_EMERG_MC       96000
+/* b000042 P0-4a: OS4.0.5.0-calibrated PCB & aux-board NTC thresholds + explicit EMERG hysteresis.
+ * OS4 dtbo sets all 9 board NTC passive trips to 100 C and thermal-chg-only.conf only folds
+ * cpu_therm as low-weight input into VIRTUAL-SENSOR-FORMULA (no 62 C standalone clamp).
+ * Real-silicon b000041 hit pcb_mc=61.9..62.0+ C during ordinary video (skin=38.5 C, die=86 C)
+ * and torch_state.conf hit flash_therm=62.2 C at 500 mA LED (skin=28.8 C, torch shutoff=75 C).
+ * Keep hardware safety deadlines (die 96 C, battery 52 C, skin 50 C, conn 65 C) strictly intact. */
+#define TEMP_PCB_WARN_MC         58000
+#define TEMP_PCB_CRIT_MC         66000
+#define TEMP_PCB_EMERG_MC        74000
+#define TEMP_CONN_WARN_MC        55000
+#define TEMP_CONN_CRIT_MC        62000
+#define TEMP_CONN_EMERG_MC       65000
+#define TEMP_AUX_BOARD_WARN_MC   58000
+#define TEMP_AUX_BOARD_CRIT_MC   66000
+#define TEMP_AUX_BOARD_EMERG_MC  72000
+#define TEMP_FLASH_WARN_MC       62000
+#define TEMP_FLASH_CRIT_MC       70000
+#define TEMP_FLASH_EMERG_MC      78000
 #define TEMP_HYST_MC             3000
+#define TEMP_EMERG_HYST_MC       3000
 
 typedef enum {
     PERF_STATE_UNINIT = -1,
@@ -423,6 +480,7 @@ typedef struct {
     char temp_path[PATH_MAX];
     bool relevant;
     bool last_read_ok;
+    therm_level_t last_level;
     int last_temp_mc;
     uint64_t last_sample_ms;
 } thermal_sensor_t;
@@ -439,6 +497,14 @@ typedef struct {
     uint8_t grp_id; /* 1=top-app, 2=vip, 3=background, 4=system-background */
     uint64_t last_gen;
 } cgroup_bind_entry_t;
+
+typedef struct {
+    pid_t pid;
+    uint64_t d_ino;         /* /proc/<pid> inode (lstat st_ino or readdir d_ino); 0 only if getattr denied */
+    uint64_t last_seen_ms;  /* monotonic timestamp when EACCES was recorded */
+    uint64_t last_scan_gen; /* proc_scan_count when seen in /proc scan */
+    bool from_targeted;     /* true if recorded in targeted cgroup scan (pruned on cgroup exit) */
+} proc_eacces_entry_t;
 
 typedef struct {
     uint64_t ts_ms;
@@ -479,13 +545,42 @@ typedef struct {
     cached_sysfs_knob_t gpu_dyn_policy;
     cached_sysfs_knob_t gpu_dyn_policy_index;
     cached_sysfs_knob_t gpu_polling_knob;
+    char gpu_util_path[PATH_MAX];
+    char gpu_norm_util_path[PATH_MAX];
+    char gpu_cur_freq_path[PATH_MAX];
+    bool local_heavy_gpu_active;
+    uint32_t local_heavy_gpu_enter_streak;
+    uint32_t local_heavy_gpu_exit_streak;
+    uint64_t local_heavy_gpu_last_sample_ms;
+    uint64_t local_heavy_gpu_last_active_ms;
+    uint64_t local_heavy_gpu_entries;
+    uint32_t last_gpu_util_pct;
+    uint32_t last_gpu_norm_util_pct;
+    uint64_t last_gpu_cur_freq_hz;
+    int last_skin_warn_mc;
+    int last_skin_crit_mc;
 
     /* Opt4 DTPC-v1 thermd decoupling + 64KB heaps prewarm + boot 500mA cleanup */
     char thermd_ceiling_path[PATH_MAX];
     bool thermd_online;
+    bool thermd_ceiling_loaded_once;
+    pid_t thermd_pid;
+    uint64_t thermd_ceiling_ts_ms;
+    bool thermd_ceiling_has_ts;
+    bool thermd_standby_yield;
+    uint64_t last_screen_wake_ms;
+    bool (*thermd_pid_alive_fn)(pid_t pid, void *user);
+    void *thermd_pid_alive_user;
     uint64_t thermd_cpu_ceiling_khz[MAX_CLUSTERS];
     uint64_t thermd_gpu_ceiling_hz;
     uint64_t thermd_ddr_ceiling_hz;
+    uint64_t thermd_npu_ceiling_hz;
+    int thermd_overall_level;
+    int thermd_skin_level;
+    int thermd_cpu_level;
+    int thermd_gpu_level;
+    int thermd_ddr_level;
+    int thermd_skin_temp_mc;
     time_t thermd_ceiling_mtime_sec;
     long thermd_ceiling_mtime_nsec;
     off_t thermd_ceiling_size;
@@ -696,6 +791,16 @@ typedef struct {
     cgroup_bind_entry_t cg_cache[MAX_CGROUP_BIND_CACHE];
     size_t cg_cache_count;
 
+    proc_eacces_entry_t proc_eacces_cache[MAX_PROC_EACCES_CACHE];
+    size_t proc_eacces_count;
+    uint64_t proc_eacces_hits;
+    uint64_t proc_eacces_misses;
+    uint64_t proc_eacces_evictions;
+    uint64_t proc_eacces_full_skips;
+    uint64_t proc_targeted_scan_count;
+    uint64_t proc_full_scan_count;
+    uint64_t proc_targeted_candidates_total;
+
     uint64_t transitions;
     uint64_t touch_bursts;
     uint64_t render_bursts;
@@ -847,6 +952,50 @@ typedef struct {
     perf_idle_maint_hook_t idle_maint_hook;
     void *idle_maint_user;
 
+    /* Wave6 P2-1B: Default-OFF fas-rs cross-subsystem DVFS + Mali KINSTR_PRFCNT */
+    char fas_dvfs_conf_path[PATH_MAX];
+    bool fas_dvfs_conf_present;
+    bool fas_dvfs_env_default;
+    bool fas_dvfs_api_override;
+    time_t fas_dvfs_conf_mtime_sec;
+    long fas_dvfs_conf_mtime_nsec;
+    off_t fas_dvfs_conf_size;
+    uint64_t fas_dvfs_conf_reloads;
+    dijun_mali_prfcnt_t mali_prfcnt;
+    dijun_mali_prfcnt_cfg_t mali_prfcnt_cfg;
+    dijun_mali_prfcnt_ops_t mali_prfcnt_ops_storage;
+    bool mali_prfcnt_has_custom_ops;
+    dijun_mali_prfcnt_sample_t last_prfcnt_sample;
+    uint64_t mali_prfcnt_last_open_try_ms;
+    dijun_fas_dvfs_t fas_dvfs;
+    dijun_fas_dvfs_decision_t fas_dvfs_decision;
+    bool fas_dvfs_decision_valid;
+
+    /* Wave G1-FIX NEW-Q: Reversible ThermalAware OPT_IN + thermal wall debounce/hysteresis/ramp */
+    char thermal_aware_optin_path[PATH_MAX];
+    bool thermal_aware_opt_in;
+    bool thermal_aware_optin_present;
+    bool thermal_aware_optin_env_default;
+    bool thermal_aware_optin_api_override;
+    time_t thermal_aware_optin_mtime_sec;
+    long thermal_aware_optin_mtime_nsec;
+    off_t thermal_aware_optin_size;
+    uint64_t thermal_aware_optin_reloads;
+    uint64_t last_therm_transition_ms;
+    uint64_t therm_debounce_skips;
+    uint64_t therm_ramp_steps;
+    uint64_t last_therm_ramp_ms;
+    bool therm_ramp_pending;
+    bool therm_ramp_active_now;
+    bool therm_ramp_step_allowed;
+    bool therm_ramp_stepped_now;
+    uint64_t fas_last_warn_jump_ms;
+    uint64_t fas_therm_suppressed_jumps;
+#ifdef DIJUN_PERF_DAEMON_TEST
+    void (*test_sysfs_write_hook)(const char *path, const char *val, void *user);
+    void *test_sysfs_write_user;
+#endif
+
     pthread_mutex_t lock;
 } perf_ctx_t;
 
@@ -989,6 +1138,7 @@ static void log_msg(const perf_ctx_t *ctx, const char *fmt, ...)
 static int read_text_file(const char *path, char *buf, size_t cap)
 {
     if (!path || path[0] == '\0' || !buf || cap < 2) {
+        errno = EINVAL;
         return -1;
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -996,9 +1146,11 @@ static int read_text_file(const char *path, char *buf, size_t cap)
         return -1;
     }
     ssize_t n = read(fd, buf, cap - 1);
+    int saved_errno = (n < 0) ? errno : 0;
     close(fd);
     if (n <= 0) {
         buf[0] = '\0';
+        errno = saved_errno;
         return -1;
     }
     buf[n] = '\0';
@@ -1045,6 +1197,11 @@ static int write_sysfs_str(perf_ctx_t *ctx, const char *path, const char *val)
     if (!path || path[0] == '\0' || !val) {
         return -1;
     }
+#ifdef DIJUN_PERF_DAEMON_TEST
+    if (ctx && ctx->test_sysfs_write_hook) {
+        ctx->test_sysfs_write_hook(path, val, ctx->test_sysfs_write_user);
+    }
+#endif
     if (ctx && ctx->dry_run) {
         ctx->sysfs_writes++;
         return 0;
@@ -1141,6 +1298,29 @@ static uint64_t snap_to_opp(const uint64_t *opps, size_t cnt, uint64_t target,
         }
     }
     return opps[cnt - 1];
+}
+
+static uint64_t snap_to_opp_floor(const uint64_t *opps, size_t cnt, uint64_t target,
+                                  uint64_t fallback_min, uint64_t fallback_max)
+{
+    if (cnt == 0) {
+        if (fallback_min > 0 && target < fallback_min) {
+            return fallback_min;
+        }
+        if (fallback_max > 0 && target > fallback_max) {
+            return fallback_max;
+        }
+        return target;
+    }
+    uint64_t best = opps[0];
+    for (size_t i = 0; i < cnt; i++) {
+        if (opps[i] <= target) {
+            best = opps[i];
+        } else {
+            break;
+        }
+    }
+    return best;
 }
 
 static uint64_t pick_opp_percent(const uint64_t *opps, size_t cnt, unsigned pct,
@@ -1453,6 +1633,21 @@ static bool probe_missing_devfreq_nodes(perf_ctx_t *ctx)
             if (access(poll_p, F_OK) == 0) {
                 snprintf(ctx->gpu_polling_knob.path, sizeof(ctx->gpu_polling_knob.path), "%s", poll_p);
                 ctx->gpu_polling_knob.present = true;
+            }
+            {
+                char util_p[PATH_MAX], nutil_p[PATH_MAX], cf_p[PATH_MAX];
+                snprintf(util_p, sizeof(util_p), "%s/util", full);
+                if (access(util_p, R_OK) == 0) {
+                    snprintf(ctx->gpu_util_path, sizeof(ctx->gpu_util_path), "%s", util_p);
+                }
+                snprintf(nutil_p, sizeof(nutil_p), "%s/normalized_util", full);
+                if (access(nutil_p, R_OK) == 0) {
+                    snprintf(ctx->gpu_norm_util_path, sizeof(ctx->gpu_norm_util_path), "%s", nutil_p);
+                }
+                snprintf(cf_p, sizeof(cf_p), "%s/cur_freq", full);
+                if (access(cf_p, R_OK) == 0) {
+                    snprintf(ctx->gpu_cur_freq_path, sizeof(ctx->gpu_cur_freq_path), "%s", cf_p);
+                }
             }
         }
         if (kind == DEVFREQ_KIND_DDR || kind == DEVFREQ_KIND_L3) {
@@ -2424,11 +2619,12 @@ static void discover_display_and_thermal(perf_ctx_t *ctx)
             ctx->tz_discovered_mask |= (1ULL << TZ_BIT_QUIET);
             match = true;
         } else if (strcmp(tbuf, "cpu_therm") == 0) {
-            /* Match cpu_therm PCB NTC BEFORE generic "cpu" so it is never misclassified as die */
+            /* Match cpu_therm PCB NTC BEFORE generic "cpu" so it is never misclassified as die.
+             * Calibrated to OS4.0.5.0 board NTC margin (74 C emerg + 3 C exit hysteresis). */
             dom = THERM_DOM_PCB;
-            w_mc = 48000;
-            c_mc = 54000;
-            e_mc = 62000;
+            w_mc = TEMP_PCB_WARN_MC;
+            c_mc = TEMP_PCB_CRIT_MC;
+            e_mc = TEMP_PCB_EMERG_MC;
             ctx->tz_discovered_mask |= (1ULL << TZ_BIT_PCB);
             match = true;
         } else if (strcmp(tbuf, "battery") == 0 || strcmp(tbuf, "bms") == 0) {
@@ -2441,22 +2637,30 @@ static void discover_display_and_thermal(perf_ctx_t *ctx)
             match = true;
         } else if (strcmp(tbuf, "conn_therm") == 0) {
             dom = THERM_DOM_CONNECTOR;
-            w_mc = 55000;
-            c_mc = 62000;
-            e_mc = 65000;
+            w_mc = TEMP_CONN_WARN_MC;
+            c_mc = TEMP_CONN_CRIT_MC;
+            e_mc = TEMP_CONN_EMERG_MC;
             ctx->tz_discovered_mask |= (1ULL << TZ_BIT_CONN);
             match = true;
-        } else if (strcmp(tbuf, "flash_therm") == 0 ||
-                   strcmp(tbuf, "charger_therm") == 0 ||
+        } else if (strcmp(tbuf, "flash_therm") == 0) {
+            /* Dual-LED flash/torch NTC hits 62.2 C at 500 mA normal torch (torch daemon
+             * owns 68 C derate & 75 C LED hard shutoff); keep 78 C runaway backstop here. */
+            dom = THERM_DOM_AUX_BOARD;
+            w_mc = TEMP_FLASH_WARN_MC;
+            c_mc = TEMP_FLASH_CRIT_MC;
+            e_mc = TEMP_FLASH_EMERG_MC;
+            ctx->tz_discovered_mask |= (1ULL << TZ_BIT_AUX_BOARD);
+            match = true;
+        } else if (strcmp(tbuf, "charger_therm") == 0 ||
                    strcmp(tbuf, "wifi_therm") == 0 ||
                    strcmp(tbuf, "wireless_therm") == 0 ||
                    strcmp(tbuf, "pa_therm0") == 0 ||
                    strcmp(tbuf, "pa_therm1") == 0 ||
                    strcmp(tbuf, "subboard_therm") == 0) {
             dom = THERM_DOM_AUX_BOARD;
-            w_mc = 52000;
-            c_mc = 58000;
-            e_mc = 65000;
+            w_mc = TEMP_AUX_BOARD_WARN_MC;
+            c_mc = TEMP_AUX_BOARD_CRIT_MC;
+            e_mc = TEMP_AUX_BOARD_EMERG_MC;
             ctx->tz_discovered_mask |= (1ULL << TZ_BIT_AUX_BOARD);
             match = true;
         } else if (strcmp(tbuf, "gpu-ss-max") == 0 ||
@@ -2530,6 +2734,7 @@ static void discover_display_and_thermal(perf_ctx_t *ctx)
             snprintf(s->temp_path, sizeof(s->temp_path), "%s", p_v);
             s->relevant = true;
             s->last_read_ok = false;
+            s->last_level = THERM_NORMAL;
             s->last_temp_mc = TEMP_INVALID_MC;
             s->last_sample_ms = 0ULL;
         }
@@ -3460,24 +3665,71 @@ static perf_mode_t effective_perf_mode(const perf_ctx_t *ctx)
     return ctx->perf_mode;
 }
 
+static bool write_atomic_file_mode(const char *target_path, const char *body, size_t len,
+                                   mode_t mode, mode_t mask_val)
+{
+    if (!target_path || target_path[0] == '\0' || !body || len == 0U) {
+        return false;
+    }
+    ensure_parent_dir(target_path);
+    char tmp_path[PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", target_path, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        return false;
+    }
+    mode_t old_mask = umask(mask_val);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    umask(old_mask);
+    if (fd < 0) {
+        return false;
+    }
+    size_t off = 0U;
+    bool ok = true;
+    while (off < len) {
+        ssize_t w = write(fd, body + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    if (rename(tmp_path, target_path) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
 static void export_thermal_scene_v2(perf_ctx_t *ctx, uint64_t now_ms)
 {
     if (!ctx || ctx->dry_run) {
         return;
     }
-    char spath[PATH_MAX], tmp_p[PATH_MAX], sig[768], sbody[1024];
+    char spath[PATH_MAX], sig[768], sbody[1024];
     build_path(ctx, spath, sizeof(spath), DIJUN_R4P10_THERMAL_SCENE_PATH);
-    int tn = snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", spath);
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp_p)) {
-        return;
-    }
 
     const perf_mode_t eff_mode = effective_perf_mode(ctx);
     const bool is_game = ctx->game_bridge_active ||
                          (eff_mode == PERF_MODE_PERFORMANCE || eff_mode == PERF_MODE_MONSTER);
+    const bool active_heavy_wall = is_game ||
+                                   (eff_mode == PERF_MODE_BALANCE && ctx->local_heavy_gpu_active);
     const int wall_mc = (eff_mode == PERF_MODE_MONSTER)
                             ? TEMP_SKIN_MONSTER_CRIT_MC
-                            : (is_game ? TEMP_SKIN_GAME_CRIT_MC : TEMP_SKIN_DAILY_CRIT_MC);
+                            : (active_heavy_wall ? TEMP_SKIN_GAME_CRIT_MC : TEMP_SKIN_DAILY_CRIT_MC);
     const bool quiet_valid = dijun_r4p10_tz_mask_is_valid(ctx->tz_valid_mask, TZ_BIT_QUIET);
     const bool batt_valid = dijun_r4p10_tz_mask_is_valid(ctx->tz_valid_mask, TZ_BIT_BATTERY);
     const bool die_valid = dijun_r4p10_tz_mask_is_valid(ctx->tz_valid_mask, TZ_BIT_DIE);
@@ -3558,20 +3810,10 @@ static void export_thermal_scene_v2(perf_ctx_t *ctx, uint64_t now_ms)
     if (slen <= 0 || (size_t)slen >= sizeof(sbody)) {
         return;
     }
-    ensure_parent_dir(spath);
-    mode_t old_mask = umask(0022);
-    int sfd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-    umask(old_mask);
-    if (sfd >= 0) {
-        ssize_t wr = write(sfd, sbody, (size_t)slen);
-        close(sfd);
-        if (wr == (ssize_t)slen && rename(tmp_p, spath) == 0) {
-            snprintf(ctx->last_thermal_scene_sig, sizeof(ctx->last_thermal_scene_sig), "%s", sig);
-            snprintf(ctx->last_thermal_scene_body, sizeof(ctx->last_thermal_scene_body), "%s", sbody);
-            ctx->last_thermal_scene_write_ms = now_ms;
-        } else {
-            (void)unlink(tmp_p);
-        }
+    if (write_atomic_file_mode(spath, sbody, (size_t)slen, 0644, 0022)) {
+        snprintf(ctx->last_thermal_scene_sig, sizeof(ctx->last_thermal_scene_sig), "%s", sig);
+        snprintf(ctx->last_thermal_scene_body, sizeof(ctx->last_thermal_scene_body), "%s", sbody);
+        ctx->last_thermal_scene_write_ms = now_ms;
     }
 }
 
@@ -3726,12 +3968,14 @@ static void update_ztt_feedforward_and_cooler(perf_ctx_t *ctx, uint64_t now_ms)
         raw_budget = ZTT_BUDGET_MAX_PCT;
         ctx->ztt_budget_pct = ZTT_BUDGET_MAX_PCT;
     } else if (ctx->screen_on && !ctx->aod_doze_active && !ctx->boot_guard_active) {
+        const bool active_heavy_wall = is_game ||
+                                       (eff_mode == PERF_MODE_BALANCE && ctx->local_heavy_gpu_active);
         int wall_mc = (eff_mode == PERF_MODE_MONSTER)
                           ? TEMP_SKIN_MONSTER_CRIT_MC
-                          : (is_game ? TEMP_SKIN_GAME_CRIT_MC : TEMP_SKIN_DAILY_CRIT_MC);
+                          : (active_heavy_wall ? TEMP_SKIN_GAME_CRIT_MC : TEMP_SKIN_DAILY_CRIT_MC);
         int knee_mc = (eff_mode == PERF_MODE_MONSTER)
                           ? 43500
-                          : (is_game ? 40500 : 37500);
+                          : (active_heavy_wall ? 40500 : 39500);
         int span_mc = (wall_mc + 2500) - knee_mc;
         int skin_budget = ZTT_BUDGET_MAX_PCT;
         if (ctx->pred_skin_mc != TEMP_INVALID_MC && ctx->pred_skin_mc > knee_mc && span_mc > 0) {
@@ -3823,9 +4067,13 @@ static void sample_thermal(perf_ctx_t *ctx, uint64_t now_ms)
     uint64_t valid_mask = 0ULL;
     uint32_t valid_cnt = 0U;
     uint32_t read_fail_cnt = 0U;
-    therm_level_t prev = ctx->therm;
     therm_level_t next_lvl = THERM_NORMAL;
+    therm_level_t cand_lvl[MAX_THERMAL_ZONES];
+    bool any_skin_wall_raised = false;
     const perf_mode_t eff_mode = effective_perf_mode(ctx);
+    for (size_t i = 0; i < ctx->sensor_count && i < MAX_THERMAL_ZONES; i++) {
+        cand_lvl[i] = ctx->sensors[i].last_level;
+    }
 
     for (size_t i = 0; i < ctx->sensor_count; i++) {
         thermal_sensor_t *s = &ctx->sensors[i];
@@ -3902,35 +4150,58 @@ static void sample_thermal(perf_ctx_t *ctx, uint64_t now_ms)
 
         int eff_warn = s->warn_mc;
         int eff_crit = s->crit_mc;
+        int eff_warn_hyst = TEMP_HYST_MC;
+        int eff_crit_hyst = TEMP_HYST_MC;
+        bool allow_warn_hyst = true;
+        bool allow_crit_hyst = true;
         if (s->domain == THERM_DOM_SKIN) {
+            eff_warn_hyst = TEMP_SKIN_HYST_MC;
+            eff_crit_hyst = ctx->thermal_aware_opt_in
+                                ? TEMP_SKIN_CRIT_HYST_OPTIN_MC
+                                : TEMP_SKIN_CRIT_HYST_MC;
             if (eff_mode == PERF_MODE_MONSTER) {
                 eff_warn = TEMP_SKIN_MONSTER_WARN_MC;
                 eff_crit = TEMP_SKIN_MONSTER_CRIT_MC;
-            } else if (eff_mode == PERF_MODE_PERFORMANCE) {
+            } else if (eff_mode == PERF_MODE_PERFORMANCE ||
+                       (eff_mode == PERF_MODE_BALANCE && ctx->local_heavy_gpu_active)) {
                 eff_warn = TEMP_SKIN_GAME_WARN_MC;
                 eff_crit = TEMP_SKIN_GAME_CRIT_MC;
             } else {
                 eff_warn = TEMP_SKIN_DAILY_WARN_MC;
                 eff_crit = TEMP_SKIN_DAILY_CRIT_MC;
             }
-        }
-        therm_level_t slvl = THERM_NORMAL;
-        if (s->domain == THERM_DOM_PCB || s->domain == THERM_DOM_AUX_BOARD || s->domain == THERM_DOM_CONNECTOR) {
-            if (mc >= s->emerg_mc) {
-                slvl = THERM_EMERG;
+            /* When skin wall rises (e.g. entering local_heavy_gpu_active or performance mode),
+             * do not trap the user in stale downward hysteresis from the older lower wall. */
+            if (ctx->last_skin_warn_mc > 0 && eff_warn > ctx->last_skin_warn_mc) {
+                allow_warn_hyst = false;
+                any_skin_wall_raised = true;
             }
-        } else {
-            if (mc >= s->emerg_mc ||
-                (prev == THERM_EMERG && mc >= s->emerg_mc - TEMP_HYST_MC)) {
-                slvl = THERM_EMERG;
-            } else if (mc >= eff_crit ||
-                       (prev >= THERM_CRIT && mc >= eff_crit - TEMP_HYST_MC)) {
+            if (ctx->last_skin_crit_mc > 0 && eff_crit > ctx->last_skin_crit_mc) {
+                allow_crit_hyst = false;
+                any_skin_wall_raised = true;
+            }
+        }
+        therm_level_t sprev = s->last_level;
+        therm_level_t slvl = THERM_NORMAL;
+        /* b000042 P0-4a + Wave G1-FIX NEW-Q: Zero-delay instant EMERG entry + >=3000 mC
+         * exit hysteresis across ALL domains, widened CRIT exit deadband (2.0 C default /
+         * 2.5 C ThermalAware OPT_IN), and tentative per-sensor levels committed only when
+         * non-EMERG debounce accepts the transition. */
+        if (mc >= s->emerg_mc ||
+            (sprev >= THERM_EMERG && mc >= s->emerg_mc - TEMP_EMERG_HYST_MC)) {
+            slvl = THERM_EMERG;
+        } else if (s->domain != THERM_DOM_PCB &&
+                   s->domain != THERM_DOM_AUX_BOARD &&
+                   s->domain != THERM_DOM_CONNECTOR) {
+            if (mc >= eff_crit ||
+                (allow_crit_hyst && sprev >= THERM_CRIT && mc >= eff_crit - eff_crit_hyst)) {
                 slvl = THERM_CRIT;
             } else if (mc >= eff_warn ||
-                       (prev >= THERM_WARN && mc >= eff_warn - TEMP_HYST_MC)) {
+                       (allow_warn_hyst && sprev >= THERM_WARN && mc >= eff_warn - eff_warn_hyst)) {
                 slvl = THERM_WARN;
             }
         }
+        cand_lvl[i] = slvl;
         if (slvl > next_lvl) {
             next_lvl = slvl;
         }
@@ -3964,10 +4235,143 @@ static void sample_thermal(perf_ctx_t *ctx, uint64_t now_ms)
         /* Fail-Closed: missing critical thermal sensor read never pretends THERM_NORMAL */
         next_lvl = THERM_WARN;
     }
-    ctx->therm = next_lvl;
+
+    /* Non-EMERG transition debounce window: suppress sub-second WARN/CRIT chatter while
+     * ALWAYS allowing instant 0-delay THERM_EMERG preemption, instant Fail-Closed WARN
+     * when critical sensors are missing (!tz_critical_valid), clean EMERG exit after
+     * >=3000 mC hysteresis, and immediate wall-raise relief. */
+    bool missing_crit_failclosed = (ctx->sensor_count > 0U && !ctx->tz_critical_valid);
+    bool debounced = false;
+    if (next_lvl != THERM_EMERG && ctx->therm != THERM_EMERG &&
+        next_lvl != ctx->therm && !any_skin_wall_raised &&
+        !missing_crit_failclosed &&
+        ctx->last_therm_transition_ms != 0ULL &&
+        now_ms >= ctx->last_therm_transition_ms) {
+        uint64_t deb_ms = ctx->thermal_aware_opt_in
+                              ? THERM_OPTIN_DEBOUNCE_MS
+                              : THERM_TRANSITION_DEBOUNCE_MS;
+        if ((now_ms - ctx->last_therm_transition_ms) < deb_ms) {
+            debounced = true;
+            ctx->therm_debounce_skips++;
+        }
+    }
+    if (!debounced) {
+        for (size_t i = 0; i < ctx->sensor_count; i++) {
+            if (ctx->sensors[i].last_read_ok) {
+                ctx->sensors[i].last_level = cand_lvl[i];
+            }
+        }
+        if (next_lvl != ctx->therm) {
+            ctx->last_therm_transition_ms = (now_ms > 0ULL) ? now_ms : 1ULL;
+        }
+        ctx->therm = next_lvl;
+    }
+    if (eff_mode == PERF_MODE_MONSTER) {
+        ctx->last_skin_warn_mc = TEMP_SKIN_MONSTER_WARN_MC;
+        ctx->last_skin_crit_mc = TEMP_SKIN_MONSTER_CRIT_MC;
+    } else if (eff_mode == PERF_MODE_PERFORMANCE ||
+               (eff_mode == PERF_MODE_BALANCE && ctx->local_heavy_gpu_active)) {
+        ctx->last_skin_warn_mc = TEMP_SKIN_GAME_WARN_MC;
+        ctx->last_skin_crit_mc = TEMP_SKIN_GAME_CRIT_MC;
+    } else {
+        ctx->last_skin_warn_mc = TEMP_SKIN_DAILY_WARN_MC;
+        ctx->last_skin_crit_mc = TEMP_SKIN_DAILY_CRIT_MC;
+    }
 
     update_ztt_feedforward_and_cooler(ctx, now_ms);
     export_thermal_scene_v2(ctx, now_ms);
+}
+
+static bool sample_local_heavy_gpu(perf_ctx_t *ctx, uint64_t now_ms)
+{
+    if (!ctx) {
+        return false;
+    }
+    /* Zero reads and strict fail-closed reset during STANDBY, AOD_DOZE, POWERSAVE, or game_bridge */
+    if (!ctx->screen_on || ctx->aod_doze_active ||
+        ctx->perf_mode != PERF_MODE_BALANCE || ctx->game_bridge_active) {
+        bool was_active = ctx->local_heavy_gpu_active;
+        ctx->local_heavy_gpu_active = false;
+        ctx->local_heavy_gpu_enter_streak = 0U;
+        ctx->local_heavy_gpu_exit_streak = 0U;
+        ctx->last_gpu_util_pct = 0U;
+        ctx->last_gpu_norm_util_pct = 0U;
+        ctx->last_gpu_cur_freq_hz = 0ULL;
+        return was_active;
+    }
+    if (ctx->gpu_util_path[0] == '\0' && ctx->gpu_norm_util_path[0] == '\0' &&
+        ctx->gpu_cur_freq_path[0] == '\0') {
+        return false;
+    }
+    if (ctx->local_heavy_gpu_last_sample_ms != 0ULL &&
+        now_ms >= ctx->local_heavy_gpu_last_sample_ms &&
+        (now_ms - ctx->local_heavy_gpu_last_sample_ms) < LOCAL_HEAVY_GPU_SAMPLE_MS) {
+        return false;
+    }
+    ctx->local_heavy_gpu_last_sample_ms = now_ms;
+
+    uint64_t util_raw = 0ULL, norm_raw = 0ULL, freq_raw = 0ULL;
+    bool got_any = false;
+    if (ctx->gpu_util_path[0] != '\0' && read_u64_file(ctx->gpu_util_path, &util_raw)) {
+        if (util_raw > 100ULL) util_raw = 100ULL;
+        got_any = true;
+    }
+    if (ctx->gpu_norm_util_path[0] != '\0' && read_u64_file(ctx->gpu_norm_util_path, &norm_raw)) {
+        if (norm_raw > 100ULL) norm_raw = 100ULL;
+        got_any = true;
+    }
+    if (ctx->gpu_cur_freq_path[0] != '\0' && read_u64_file(ctx->gpu_cur_freq_path, &freq_raw)) {
+        got_any = true;
+    }
+    ctx->last_gpu_util_pct = (uint32_t)util_raw;
+    ctx->last_gpu_norm_util_pct = (uint32_t)norm_raw;
+    ctx->last_gpu_cur_freq_hz = freq_raw;
+    if (!got_any) {
+        return false;
+    }
+
+    const bool render_hint = ctx->frame_busy || ctx->fas_stream_active;
+    const bool heavy_now =
+        (ctx->last_gpu_util_pct >= LOCAL_HEAVY_GPU_UTIL_ENTER_PCT) ||
+        (ctx->last_gpu_norm_util_pct >= LOCAL_HEAVY_GPU_NORM_ENTER_PCT) ||
+        (ctx->last_gpu_cur_freq_hz >= LOCAL_HEAVY_GPU_FREQ_ENTER_HZ &&
+         (ctx->last_gpu_util_pct >= 35U || render_hint));
+    const bool quiet_now =
+        (ctx->last_gpu_util_pct < LOCAL_HEAVY_GPU_UTIL_EXIT_PCT) &&
+        (ctx->last_gpu_norm_util_pct < LOCAL_HEAVY_GPU_NORM_EXIT_PCT) &&
+        (ctx->last_gpu_cur_freq_hz < LOCAL_HEAVY_GPU_FREQ_ENTER_HZ);
+
+    if (heavy_now) {
+        ctx->local_heavy_gpu_last_active_ms = now_ms;
+        ctx->local_heavy_gpu_exit_streak = 0U;
+        if (ctx->local_heavy_gpu_enter_streak < 10U) {
+            ctx->local_heavy_gpu_enter_streak++;
+        }
+        if (!ctx->local_heavy_gpu_active &&
+            ctx->local_heavy_gpu_enter_streak >= LOCAL_HEAVY_GPU_ENTER_STREAK) {
+            ctx->local_heavy_gpu_active = true;
+            ctx->local_heavy_gpu_entries++;
+            return true;
+        }
+    } else if (quiet_now) {
+        ctx->local_heavy_gpu_enter_streak = 0U;
+        if (ctx->local_heavy_gpu_active) {
+            if (ctx->local_heavy_gpu_exit_streak < 10U) {
+                ctx->local_heavy_gpu_exit_streak++;
+            }
+            bool hold_expired = (ctx->local_heavy_gpu_last_active_ms == 0ULL ||
+                                 now_ms < ctx->local_heavy_gpu_last_active_ms ||
+                                 (now_ms - ctx->local_heavy_gpu_last_active_ms) >= LOCAL_HEAVY_GPU_EXIT_HOLD_MS);
+            if (ctx->local_heavy_gpu_exit_streak >= LOCAL_HEAVY_GPU_EXIT_STREAK && hold_expired) {
+                ctx->local_heavy_gpu_active = false;
+                ctx->local_heavy_gpu_exit_streak = 0U;
+                return true;
+            }
+        }
+    } else {
+        ctx->local_heavy_gpu_exit_streak = 0U;
+    }
+    return false;
 }
 
 static bool read_proc_jiffies(const perf_ctx_t *ctx, pid_t pid, uint64_t *out_jiffies)
@@ -4300,18 +4704,458 @@ static bool is_obvious_kthread_comm(const char *comm)
            strncmp(comm, "ksoftirqd/", 10) == 0;
 }
 
-static void scan_and_bind_processes(perf_ctx_t *ctx)
+static bool proc_eacces_has_nonzero_ino(const perf_ctx_t *ctx, pid_t pid)
+{
+    if (!ctx || pid <= 2) {
+        return false;
+    }
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        if (ctx->proc_eacces_cache[i].pid == pid) {
+            return ctx->proc_eacces_cache[i].d_ino != 0ULL;
+        }
+    }
+    return false;
+}
+
+static bool proc_eacces_cache_hit(perf_ctx_t *ctx, pid_t pid, uint64_t d_ino,
+                                  uint64_t now_ms, uint64_t scan_gen)
+{
+    if (!ctx || pid <= 2) {
+        return false;
+    }
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        proc_eacces_entry_t *e = &ctx->proc_eacces_cache[i];
+        if (e->pid != pid) {
+            continue;
+        }
+        /* Strict st_ino/d_ino match: NEVER allow d_ino == 0 to wildcard-match a non-zero
+         * cached inode (prevents 1h stale EACCES entry from skipping a reused PID). */
+        bool ino_match = (e->d_ino == d_ino);
+        uint64_t ttl_ms = (e->d_ino == 0ULL) ? PROC_EACCES_NOINO_TTL_MS : PROC_EACCES_TTL_MS;
+        bool expired = (now_ms < e->last_seen_ms) ||
+                       ((now_ms - e->last_seen_ms) >= ttl_ms);
+        if (!ino_match || expired) {
+            /* PID reused (inode changed) or TTL elapsed: drop entry and retry */
+            ctx->proc_eacces_count--;
+            if (i < ctx->proc_eacces_count) {
+                ctx->proc_eacces_cache[i] = ctx->proc_eacces_cache[ctx->proc_eacces_count];
+            }
+            return false;
+        }
+        e->last_scan_gen = scan_gen;
+        ctx->proc_eacces_hits++;
+        return true;
+    }
+    return false;
+}
+
+static void proc_eacces_cache_record_ex(perf_ctx_t *ctx, pid_t pid, uint64_t d_ino,
+                                        uint64_t now_ms, uint64_t scan_gen,
+                                        bool from_targeted)
+{
+    if (!ctx || pid <= 2) {
+        return;
+    }
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        if (ctx->proc_eacces_cache[i].pid == pid) {
+            ctx->proc_eacces_cache[i].d_ino = d_ino;
+            ctx->proc_eacces_cache[i].last_seen_ms = now_ms;
+            ctx->proc_eacces_cache[i].last_scan_gen = scan_gen;
+            ctx->proc_eacces_cache[i].from_targeted = from_targeted;
+            return;
+        }
+    }
+    if (ctx->proc_eacces_count < MAX_PROC_EACCES_CACHE) {
+        proc_eacces_entry_t *e = &ctx->proc_eacces_cache[ctx->proc_eacces_count++];
+        e->pid = pid;
+        e->d_ino = d_ino;
+        e->last_seen_ms = now_ms;
+        e->last_scan_gen = scan_gen;
+        e->from_targeted = from_targeted;
+        return;
+    }
+    /* Full table: evict only true stale (absent in previous completed scan AND current scan)
+     * or already expired entries. Never evict active unexpired entries (prevents thrashing). */
+    size_t victim = 0;
+    bool victim_found_stale = false;
+    bool victim_found_expired = false;
+    for (size_t i = 0; i < MAX_PROC_EACCES_CACHE; i++) {
+        const proc_eacces_entry_t *e = &ctx->proc_eacces_cache[i];
+        bool is_stale = (scan_gen > 1ULL && e->last_scan_gen < scan_gen - 1ULL);
+        uint64_t ttl_ms = (e->d_ino == 0ULL) ? PROC_EACCES_NOINO_TTL_MS : PROC_EACCES_TTL_MS;
+        bool is_expired = (now_ms < e->last_seen_ms) ||
+                          ((now_ms - e->last_seen_ms) >= ttl_ms);
+        if (is_stale) {
+            if (!victim_found_stale ||
+                e->last_seen_ms < ctx->proc_eacces_cache[victim].last_seen_ms ||
+                (e->last_seen_ms == ctx->proc_eacces_cache[victim].last_seen_ms &&
+                 e->last_scan_gen < ctx->proc_eacces_cache[victim].last_scan_gen)) {
+                victim = i;
+                victim_found_stale = true;
+            }
+            continue;
+        }
+        if (victim_found_stale) {
+            continue;
+        }
+        if (is_expired) {
+            if (!victim_found_expired ||
+                e->last_seen_ms < ctx->proc_eacces_cache[victim].last_seen_ms ||
+                (e->last_seen_ms == ctx->proc_eacces_cache[victim].last_seen_ms &&
+                 e->last_scan_gen < ctx->proc_eacces_cache[victim].last_scan_gen)) {
+                victim = i;
+                victim_found_expired = true;
+            }
+        }
+    }
+    if (!victim_found_stale && !victim_found_expired) {
+        ctx->proc_eacces_full_skips++;
+        return;
+    }
+    ctx->proc_eacces_cache[victim].pid = pid;
+    ctx->proc_eacces_cache[victim].d_ino = d_ino;
+    ctx->proc_eacces_cache[victim].last_seen_ms = now_ms;
+    ctx->proc_eacces_cache[victim].last_scan_gen = scan_gen;
+    ctx->proc_eacces_cache[victim].from_targeted = from_targeted;
+    ctx->proc_eacces_evictions++;
+}
+
+static void proc_eacces_cache_record(perf_ctx_t *ctx, pid_t pid, uint64_t d_ino,
+                                     uint64_t now_ms, uint64_t scan_gen)
+{
+    proc_eacces_cache_record_ex(ctx, pid, d_ino, now_ms, scan_gen, false);
+}
+
+static void prune_stale_proc_eacces_cache(perf_ctx_t *ctx, uint64_t current_gen)
+{
+    size_t keep = 0;
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        if (ctx->proc_eacces_cache[i].last_scan_gen == current_gen) {
+            if (keep != i) {
+                ctx->proc_eacces_cache[keep] = ctx->proc_eacces_cache[i];
+            }
+            keep++;
+        }
+    }
+    ctx->proc_eacces_count = keep;
+}
+
+/* Targeted-only scans do not traverse all of /proc: preserve full-scan entries
+ * (from_targeted == false, d_ino != 0) until TTL expires or st_ino mismatch, while
+ * immediately pruning expired entries and targeted-origin entries that exited foreground cgroups. */
+static void prune_expired_proc_eacces_cache(perf_ctx_t *ctx, uint64_t now_ms, uint64_t current_gen)
+{
+    size_t keep = 0;
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        const proc_eacces_entry_t *e = &ctx->proc_eacces_cache[i];
+        uint64_t ttl_ms = (e->d_ino == 0ULL) ? PROC_EACCES_NOINO_TTL_MS : PROC_EACCES_TTL_MS;
+        bool expired = (now_ms < e->last_seen_ms) ||
+                       ((now_ms - e->last_seen_ms) >= ttl_ms);
+        bool targeted_gone = ((e->from_targeted || e->d_ino == 0ULL) &&
+                              e->last_scan_gen != current_gen);
+        if (!expired && !targeted_gone) {
+            if (keep != i) {
+                ctx->proc_eacces_cache[keep] = ctx->proc_eacces_cache[i];
+            }
+            keep++;
+        }
+    }
+    ctx->proc_eacces_count = keep;
+}
+
+#define MAX_TARGETED_PROC_CANDS 256U
+
+static bool pid_in_list(const pid_t *list, size_t count, pid_t pid)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (list[i] == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void append_targeted_candidate_pid(pid_t *cands, size_t *count, pid_t pid, pid_t self_pid)
+{
+    if (!cands || !count || pid <= 2 || pid == self_pid) {
+        return;
+    }
+    if (*count >= MAX_TARGETED_PROC_CANDS || pid_in_list(cands, *count, pid)) {
+        return;
+    }
+    cands[(*count)++] = pid;
+}
+
+static bool read_cgroup_procs_candidates(const char *path, pid_t *cands, size_t *count, pid_t self_pid)
+{
+    if (!path || path[0] == '\0' || !cands || !count) {
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[8192];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+    close(fd);
+    if (n <= 0 || *count >= MAX_TARGETED_PROC_CANDS) {
+        return true;
+    }
+    buf[n] = '\0';
+    const char *p = buf;
+    while (*p != '\0' && *count < MAX_TARGETED_PROC_CANDS) {
+        while (*p != '\0' && !isdigit((unsigned char)*p)) {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        char *endp = NULL;
+        long val = strtol(p, &endp, 10);
+        if (endp == p) {
+            break;
+        }
+        if (val > 2L && val < INT_MAX) {
+            append_targeted_candidate_pid(cands, count, (pid_t)val, self_pid);
+        }
+        p = endp;
+    }
+    return true;
+}
+
+/* Wave R3 (P1-12): Enumerate UI/foreground PIDs strictly from cgroup_40
+ * top-app/foreground/vip/foreground-app cgroup.procs plus previously cached live core/focus PIDs
+ * and active game_bridge_pid, avoiding blind /proc/<other_domain> dir {search} AVCs. */
+static size_t collect_targeted_cgroup_pids(const perf_ctx_t *ctx,
+                                           pid_t prev_rs,
+                                           pid_t prev_comp,
+                                           pid_t prev_sb,
+                                           pid_t prev_focus,
+                                           pid_t self_pid,
+                                           pid_t *cands,
+                                           size_t *cg_procs_readable_out)
+{
+    static const char *const k_fg_groups[] = {"top-app", "foreground", "vip", "foreground-app"};
+    size_t count = 0;
+    size_t readable = 0;
+    if (cg_procs_readable_out) {
+        *cg_procs_readable_out = 0;
+    }
+    if (!ctx || !cands) {
+        return 0;
+    }
+
+    append_targeted_candidate_pid(cands, &count, prev_rs, self_pid);
+    append_targeted_candidate_pid(cands, &count, prev_comp, self_pid);
+    append_targeted_candidate_pid(cands, &count, prev_sb, self_pid);
+    append_targeted_candidate_pid(cands, &count, prev_focus, self_pid);
+    if (ctx->game_bridge_active && ctx->game_bridge_pid > 2) {
+        append_targeted_candidate_pid(cands, &count, ctx->game_bridge_pid, self_pid);
+    }
+
+    char p[PATH_MAX];
+    if (ctx->cpuset_ready && ctx->cpuset_root[0] != '\0') {
+        for (size_t i = 0; i < sizeof(k_fg_groups) / sizeof(k_fg_groups[0]); i++) {
+            int wn = snprintf(p, sizeof(p), "%s/%s/cgroup.procs", ctx->cpuset_root, k_fg_groups[i]);
+            if (wn > 0 && (size_t)wn < sizeof(p)) {
+                if (read_cgroup_procs_candidates(p, cands, &count, self_pid)) {
+                    readable++;
+                }
+            }
+        }
+    }
+    if (ctx->cpuctl_root[0] != '\0') {
+        for (size_t i = 0; i < sizeof(k_fg_groups) / sizeof(k_fg_groups[0]); i++) {
+            int wn = snprintf(p, sizeof(p), "%s/%s/cgroup.procs", ctx->cpuctl_root, k_fg_groups[i]);
+            if (wn > 0 && (size_t)wn < sizeof(p)) {
+                if (read_cgroup_procs_candidates(p, cands, &count, self_pid)) {
+                    readable++;
+                }
+            }
+        }
+    }
+    if (cg_procs_readable_out) {
+        *cg_procs_readable_out = readable;
+    }
+    return count;
+}
+
+static void scan_classify_one_pid(perf_ctx_t *ctx,
+                                  const char *proc_dir,
+                                  const char *pid_name,
+                                  pid_t pid,
+                                  uint64_t d_ino,
+                                  bool from_targeted,
+                                  bool live_root,
+                                  uint64_t now_ms,
+                                  bool *sb_exact_match,
+                                  pid_t *best_app_pid,
+                                  char *best_app_comm,
+                                  size_t best_app_comm_cap,
+                                  uint64_t *best_app_delta,
+                                  uint32_t *vip_cnt,
+                                  uint32_t *bg_cnt)
+{
+    if (proc_eacces_cache_hit(ctx, pid, d_ino, now_ms, ctx->proc_scan_count)) {
+        return;
+    }
+
+    char comm_p[PATH_MAX], comm[64] = {0}, cmdline[192] = {0};
+    snprintf(comm_p, sizeof(comm_p), "%s/%s/comm", proc_dir, pid_name);
+    errno = 0;
+    if (read_text_file(comm_p, comm, sizeof(comm)) <= 0) {
+        if (errno == EACCES || errno == EPERM) {
+            ctx->proc_eacces_misses++;
+            proc_eacces_cache_record_ex(ctx, pid, d_ino, now_ms, ctx->proc_scan_count, from_targeted);
+        }
+        return;
+    }
+
+    /* Fast comm-first classification to cut unnecessary /proc/<pid>/{cmdline,status,stat}
+     * opens and SELinux proc AVC records on live systems. */
+    if (strcmp(comm, "render_service") == 0) {
+        ctx->cached_rs_pid = pid;
+        ctx->seen_rs_ever = true;
+        snprintf(ctx->cached_rs_comm, sizeof(ctx->cached_rs_comm), "%s", comm);
+        write_cgroup_member(ctx, "top-app", false, (int)pid);
+        *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+        return;
+    }
+    if (strcmp(comm, "composer_host") == 0) {
+        ctx->cached_composer_pid = pid;
+        ctx->seen_composer_ever = true;
+        snprintf(ctx->cached_composer_comm, sizeof(ctx->cached_composer_comm), "%s", comm);
+        write_cgroup_member(ctx, "top-app", false, (int)pid);
+        *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+        return;
+    }
+    if (is_sceneboard_main_comm(comm)) {
+        read_proc_cmdline_str(proc_dir, pid_name, cmdline, sizeof(cmdline));
+        if (cmdline[0] != '\0') {
+            if (is_exact_argv0_token(cmdline, "com.ohos.sceneboard")) {
+                ctx->cached_sceneboard_pid = pid;
+                ctx->seen_sceneboard_ever = true;
+                *sb_exact_match = true;
+                snprintf(ctx->cached_sceneboard_comm, sizeof(ctx->cached_sceneboard_comm), "%s", comm);
+                write_cgroup_member(ctx, "top-app", false, (int)pid);
+                *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+                return;
+            }
+            if (is_sceneboard_subproc_cmdline(cmdline)) {
+                return;
+            }
+        } else if (!(*sb_exact_match) && ctx->cached_sceneboard_pid == 0 &&
+                   (strcmp(comm, "ohos.sceneboard") == 0 || strcmp(comm, "sceneboard") == 0)) {
+            /* Comm-only fallback when cmdline is empty (never trust truncated "com.ohos.sceneb") */
+            ctx->cached_sceneboard_pid = pid;
+            ctx->seen_sceneboard_ever = true;
+            snprintf(ctx->cached_sceneboard_comm, sizeof(ctx->cached_sceneboard_comm), "%s", comm);
+            write_cgroup_member(ctx, "top-app", false, (int)pid);
+            *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+            return;
+        }
+    }
+    if (is_background_daemon_name(comm, "")) {
+        write_cgroup_member(ctx, "background", false, (int)pid);
+        (*bg_cnt)++;
+        return;
+    }
+    if (live_root && is_obvious_kthread_comm(comm)) {
+        return;
+    }
+
+    /* Obtain UID via stat(/proc/<pid>) on live root (zero /proc/<pid>/status opens);
+     * under synthetic mock sys_root fall back to read_proc_uid(). */
+    uint32_t uid = 0;
+    bool have_uid = false;
+    if (live_root) {
+        char pid_dir[32];
+        struct stat pst;
+        snprintf(pid_dir, sizeof(pid_dir), "/proc/%d", (int)pid);
+        errno = 0;
+        if (stat(pid_dir, &pst) == 0) {
+            uid = (uint32_t)pst.st_uid;
+            have_uid = true;
+        } else if (errno == EACCES || errno == EPERM) {
+            ctx->proc_eacces_misses++;
+            proc_eacces_cache_record_ex(ctx, pid, d_ino, now_ms, ctx->proc_scan_count, from_targeted);
+            return;
+        }
+    } else {
+        have_uid = read_proc_uid(ctx, pid, &uid);
+    }
+
+    /* Only read cmdline for mock sys_root, app UIDs (>=10000), or generic host wrappers */
+    bool need_cmdline = (!live_root) ||
+                        (have_uid && uid >= 10000U) ||
+                        (strcmp(comm, "sa_main") == 0) ||
+                        (strcmp(comm, "hdf_devhost") == 0) ||
+                        (strncmp(comm, "dijun_", 6) == 0);
+    if (need_cmdline) {
+        read_proc_cmdline_str(proc_dir, pid_name, cmdline, sizeof(cmdline));
+        if (is_exact_argv0_token(cmdline, "render_service")) {
+            ctx->cached_rs_pid = pid;
+            ctx->seen_rs_ever = true;
+            snprintf(ctx->cached_rs_comm, sizeof(ctx->cached_rs_comm), "%s", comm);
+            write_cgroup_member(ctx, "top-app", false, (int)pid);
+            *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+            return;
+        }
+        if (is_exact_argv0_token(cmdline, "composer_host")) {
+            ctx->cached_composer_pid = pid;
+            ctx->seen_composer_ever = true;
+            snprintf(ctx->cached_composer_comm, sizeof(ctx->cached_composer_comm), "%s", comm);
+            write_cgroup_member(ctx, "top-app", false, (int)pid);
+            *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+            return;
+        }
+        if (is_exact_argv0_token(cmdline, "com.ohos.sceneboard")) {
+            ctx->cached_sceneboard_pid = pid;
+            ctx->seen_sceneboard_ever = true;
+            *sb_exact_match = true;
+            snprintf(ctx->cached_sceneboard_comm, sizeof(ctx->cached_sceneboard_comm), "%s", comm);
+            write_cgroup_member(ctx, "top-app", false, (int)pid);
+            *vip_cnt += bind_render_threads_to_vip(ctx, pid);
+            return;
+        }
+        if (is_sceneboard_subproc_cmdline(cmdline)) {
+            /* Skip SceneBoard UIExtAbility/EngineServiceAbility subprocesses */
+            return;
+        }
+        if (is_background_daemon_name(comm, cmdline)) {
+            write_cgroup_member(ctx, "background", false, (int)pid);
+            (*bg_cnt)++;
+            return;
+        }
+    }
+
+    /* Detect active foreground OHOS application (UID >= 10000) */
+    if (have_uid && uid >= 10000U) {
+        uint64_t jif = 0;
+        if (read_proc_jiffies(ctx, pid, &jif)) {
+            uint64_t delta = lookup_and_update_proc_ticks(ctx, pid, jif);
+            if (delta >= *best_app_delta && (delta > 0 || *best_app_pid == 0)) {
+                *best_app_delta = delta;
+                *best_app_pid = pid;
+                snprintf(best_app_comm, best_app_comm_cap, "%s", comm);
+            }
+        }
+    }
+}
+
+static void scan_and_bind_processes_at(perf_ctx_t *ctx, uint64_t now_ms)
 {
     ctx->proc_scan_count++;
     char proc_dir[PATH_MAX];
     build_path(ctx, proc_dir, sizeof(proc_dir), "/proc");
-    DIR *d = opendir(proc_dir);
-    if (!d) {
-        return;
-    }
 
     const bool live_root = (ctx->sys_root[0] == '\0');
     pid_t self_pid = getpid();
+    pid_t prev_rs = ctx->cached_rs_pid;
+    pid_t prev_comp = ctx->cached_composer_pid;
+    pid_t prev_sb = ctx->cached_sceneboard_pid;
+    pid_t prev_focus = ctx->cached_focus_app_pid;
+
     pid_t best_app_pid = 0;
     char best_app_comm[64] = {0};
     uint64_t best_app_delta = 0;
@@ -4326,149 +5170,80 @@ static void scan_and_bind_processes(perf_ctx_t *ctx)
     ctx->cached_sceneboard_comm[0] = '\0';
     bool sb_exact_match = false;
 
-    struct dirent *de = NULL;
-    while ((de = readdir(d)) != NULL) {
-        if (!isdigit((unsigned char)de->d_name[0])) {
-            continue;
-        }
-        pid_t pid = (pid_t)atoi(de->d_name);
-        if (pid <= 2 || pid == self_pid) {
-            continue;
-        }
+    /* Pass 1 (cgroup-targeted): inspect ONLY top-app/foreground/vip/foreground-app
+     * cgroup.procs + previously cached live UI/focus PIDs + active game_bridge_pid. */
+    pid_t cands[MAX_TARGETED_PROC_CANDS];
+    size_t cg_procs_readable = 0U;
+    size_t cand_count = collect_targeted_cgroup_pids(
+        ctx, prev_rs, prev_comp, prev_sb, prev_focus, self_pid, cands, &cg_procs_readable);
+    for (size_t i = 0; i < cand_count; i++) {
+        char pid_name[24];
+        snprintf(pid_name, sizeof(pid_name), "%d", (int)cands[i]);
 
-        char comm_p[PATH_MAX], comm[64] = {0}, cmdline[192] = {0};
-        snprintf(comm_p, sizeof(comm_p), "%s/%s/comm", proc_dir, de->d_name);
-        if (read_text_file(comm_p, comm, sizeof(comm)) <= 0) {
-            continue;
-        }
-
-        /* Fast comm-first classification to cut unnecessary /proc/<pid>/{cmdline,status,stat}
-         * opens and SELinux proc AVC records on live systems. */
-        if (strcmp(comm, "render_service") == 0) {
-            ctx->cached_rs_pid = pid;
-            ctx->seen_rs_ever = true;
-            snprintf(ctx->cached_rs_comm, sizeof(ctx->cached_rs_comm), "%s", comm);
-            write_cgroup_member(ctx, "top-app", false, (int)pid);
-            vip_cnt += bind_render_threads_to_vip(ctx, pid);
-            continue;
-        }
-        if (strcmp(comm, "composer_host") == 0) {
-            ctx->cached_composer_pid = pid;
-            ctx->seen_composer_ever = true;
-            snprintf(ctx->cached_composer_comm, sizeof(ctx->cached_composer_comm), "%s", comm);
-            write_cgroup_member(ctx, "top-app", false, (int)pid);
-            vip_cnt += bind_render_threads_to_vip(ctx, pid);
-            continue;
-        }
-        if (is_sceneboard_main_comm(comm)) {
-            read_proc_cmdline_str(proc_dir, de->d_name, cmdline, sizeof(cmdline));
-            if (cmdline[0] != '\0') {
-                if (is_exact_argv0_token(cmdline, "com.ohos.sceneboard")) {
-                    ctx->cached_sceneboard_pid = pid;
-                    ctx->seen_sceneboard_ever = true;
-                    sb_exact_match = true;
-                    snprintf(ctx->cached_sceneboard_comm, sizeof(ctx->cached_sceneboard_comm), "%s", comm);
-                    write_cgroup_member(ctx, "top-app", false, (int)pid);
-                    vip_cnt += bind_render_threads_to_vip(ctx, pid);
-                    continue;
-                }
-                if (is_sceneboard_subproc_cmdline(cmdline)) {
-                    continue;
-                }
-            } else if (!sb_exact_match && ctx->cached_sceneboard_pid == 0 &&
-                       (strcmp(comm, "ohos.sceneboard") == 0 || strcmp(comm, "sceneboard") == 0)) {
-                /* Comm-only fallback when cmdline is empty (never trust truncated "com.ohos.sceneb") */
-                ctx->cached_sceneboard_pid = pid;
-                ctx->seen_sceneboard_ever = true;
-                snprintf(ctx->cached_sceneboard_comm, sizeof(ctx->cached_sceneboard_comm), "%s", comm);
-                write_cgroup_member(ctx, "top-app", false, (int)pid);
-                vip_cnt += bind_render_threads_to_vip(ctx, pid);
-                continue;
-            }
-        }
-        if (is_background_daemon_name(comm, "")) {
-            write_cgroup_member(ctx, "background", false, (int)pid);
-            bg_cnt++;
-            continue;
-        }
-        if (live_root && is_obvious_kthread_comm(comm)) {
-            continue;
-        }
-
-        /* Obtain UID via stat(/proc/<pid>) on live root (zero /proc/<pid>/status opens);
-         * under synthetic mock sys_root fall back to read_proc_uid(). */
-        uint32_t uid = 0;
-        bool have_uid = false;
-        if (live_root) {
-            char pid_dir[32];
+        /* Verify /proc/<pid> st_ino on host mock roots and whenever a non-zero cached
+         * EACCES inode exists (prevents 1h stale entry from skipping a reused PID, while
+         * avoiding repeat dir:getattr AVCs on targeted-only denied foreground HAPs). */
+        uint64_t cand_ino = 0ULL;
+        bool has_nonzero_cached = proc_eacces_has_nonzero_ino(ctx, cands[i]);
+        if (!live_root || has_nonzero_cached) {
+            char pid_dir[PATH_MAX];
             struct stat pst;
-            snprintf(pid_dir, sizeof(pid_dir), "/proc/%d", (int)pid);
-            if (stat(pid_dir, &pst) == 0) {
-                uid = (uint32_t)pst.st_uid;
-                have_uid = true;
-            }
-        } else {
-            have_uid = read_proc_uid(ctx, pid, &uid);
-        }
-
-        /* Only read cmdline for mock sys_root, app UIDs (>=10000), or generic host wrappers */
-        bool need_cmdline = (!live_root) ||
-                            (have_uid && uid >= 10000U) ||
-                            (strcmp(comm, "sa_main") == 0) ||
-                            (strcmp(comm, "hdf_devhost") == 0) ||
-                            (strncmp(comm, "dijun_", 6) == 0);
-        if (need_cmdline) {
-            read_proc_cmdline_str(proc_dir, de->d_name, cmdline, sizeof(cmdline));
-            if (is_exact_argv0_token(cmdline, "render_service")) {
-                ctx->cached_rs_pid = pid;
-                ctx->seen_rs_ever = true;
-                snprintf(ctx->cached_rs_comm, sizeof(ctx->cached_rs_comm), "%s", comm);
-                write_cgroup_member(ctx, "top-app", false, (int)pid);
-                vip_cnt += bind_render_threads_to_vip(ctx, pid);
-                continue;
-            }
-            if (is_exact_argv0_token(cmdline, "composer_host")) {
-                ctx->cached_composer_pid = pid;
-                ctx->seen_composer_ever = true;
-                snprintf(ctx->cached_composer_comm, sizeof(ctx->cached_composer_comm), "%s", comm);
-                write_cgroup_member(ctx, "top-app", false, (int)pid);
-                vip_cnt += bind_render_threads_to_vip(ctx, pid);
-                continue;
-            }
-            if (is_exact_argv0_token(cmdline, "com.ohos.sceneboard")) {
-                ctx->cached_sceneboard_pid = pid;
-                ctx->seen_sceneboard_ever = true;
-                sb_exact_match = true;
-                snprintf(ctx->cached_sceneboard_comm, sizeof(ctx->cached_sceneboard_comm), "%s", comm);
-                write_cgroup_member(ctx, "top-app", false, (int)pid);
-                vip_cnt += bind_render_threads_to_vip(ctx, pid);
-                continue;
-            }
-            if (is_sceneboard_subproc_cmdline(cmdline)) {
-                /* Skip SceneBoard UIExtAbility/EngineServiceAbility subprocesses */
-                continue;
-            }
-            if (is_background_daemon_name(comm, cmdline)) {
-                write_cgroup_member(ctx, "background", false, (int)pid);
-                bg_cnt++;
-                continue;
-            }
-        }
-
-        /* Detect active foreground OHOS application (UID >= 10000) */
-        if (have_uid && uid >= 10000U) {
-            uint64_t jif = 0;
-            if (read_proc_jiffies(ctx, pid, &jif)) {
-                uint64_t delta = lookup_and_update_proc_ticks(ctx, pid, jif);
-                if (delta >= best_app_delta && (delta > 0 || best_app_pid == 0)) {
-                    best_app_delta = delta;
-                    best_app_pid = pid;
-                    snprintf(best_app_comm, sizeof(best_app_comm), "%s", comm);
+            int wn = snprintf(pid_dir, sizeof(pid_dir), "%s/%s", proc_dir, pid_name);
+            if (wn > 0 && (size_t)wn < sizeof(pid_dir)) {
+                errno = 0;
+                if (lstat(pid_dir, &pst) == 0) {
+                    cand_ino = (uint64_t)pst.st_ino;
+                } else if (has_nonzero_cached && (errno == EACCES || errno == EPERM)) {
+                    /* Confirmed still denied on live SELinux; downgrade to targeted no-ino
+                     * entry so subsequent scans avoid repeat dir:getattr AVCs. */
+                    proc_eacces_cache_record_ex(ctx, cands[i], 0ULL, now_ms, ctx->proc_scan_count, true);
+                    ctx->proc_eacces_hits++;
+                    continue;
                 }
             }
         }
+
+        scan_classify_one_pid(ctx, proc_dir, pid_name, cands[i], cand_ino, true,
+                              live_root, now_ms, &sb_exact_match,
+                              &best_app_pid, best_app_comm, sizeof(best_app_comm),
+                              &best_app_delta, &vip_cnt, &bg_cnt);
     }
-    closedir(d);
+
+    /* Wave R3 (P1-12 / P1-2): Whenever foreground cgroup.procs files are mounted and
+     * readable (cg_procs_readable > 0), NEVER fall back to blind opendir("/proc") even
+     * during early boot before all three core UI daemons start (strict_max=0 AVCs).
+     * Full /proc traversal is retained strictly for cgroup-less environments (cg_procs_readable == 0). */
+    bool ran_full_scan = false;
+    if (cg_procs_readable == 0U) {
+        DIR *d = opendir(proc_dir);
+        if (d) {
+            ran_full_scan = true;
+            ctx->proc_full_scan_count++;
+            struct dirent *de = NULL;
+            while ((de = readdir(d)) != NULL) {
+                if (!isdigit((unsigned char)de->d_name[0])) {
+                    continue;
+                }
+                pid_t pid = (pid_t)atoi(de->d_name);
+                if (pid <= 2 || pid == self_pid) {
+                    continue;
+                }
+                if (pid_in_list(cands, cand_count, pid)) {
+                    continue;
+                }
+                scan_classify_one_pid(ctx, proc_dir, de->d_name, pid, (uint64_t)de->d_ino, false,
+                                      live_root, now_ms, &sb_exact_match,
+                                      &best_app_pid, best_app_comm, sizeof(best_app_comm),
+                                      &best_app_delta, &vip_cnt, &bg_cnt);
+            }
+            closedir(d);
+        } else if (cand_count == 0U) {
+            return;
+        }
+    } else {
+        ctx->proc_targeted_scan_count++;
+        ctx->proc_targeted_candidates_total += (uint64_t)cand_count;
+    }
 
     /* Pin self daemon into system-background (0-3) so perf daemon never steals X925 cycles */
     if (live_root) {
@@ -4484,9 +5259,19 @@ static void scan_and_bind_processes(perf_ctx_t *ctx)
         ctx->cached_focus_app_pid = 0;
         ctx->cached_focus_app_comm[0] = '\0';
     }
+    /* Always prune stale cg_cache entries on BOTH targeted and full scans so cg_cache[128]
+     * never leaks/saturates during long steady-state uptime. */
     prune_stale_cgroup_cache(ctx, ctx->proc_scan_count);
+    if (ran_full_scan) {
+        prune_stale_proc_eacces_cache(ctx, ctx->proc_scan_count);
+        ctx->bound_bg_pids = bg_cnt;
+    } else {
+        prune_expired_proc_eacces_cache(ctx, now_ms, ctx->proc_scan_count);
+        if (bg_cnt > 0U) {
+            ctx->bound_bg_pids = bg_cnt;
+        }
+    }
     ctx->bound_vip_tids = vip_cnt;
-    ctx->bound_bg_pids = bg_cnt;
 }
 
 static void maintain_cached_processes(perf_ctx_t *ctx, uint64_t now_ms)
@@ -4522,6 +5307,7 @@ static void maintain_cached_processes(perf_ctx_t *ctx, uint64_t now_ms)
             !verify_cached_pid_alive(ctx, ctx->cached_focus_app_pid, ctx->cached_focus_app_comm)) {
             ctx->cached_focus_app_pid = 0;
             ctx->cached_focus_app_comm[0] = '\0';
+            need_full = true;
         }
         /* Bounded single early-boot catch-up scan if a core UI daemon started late */
         if (!need_full && ctx->proc_warmup_rescans == 0U &&
@@ -4544,7 +5330,7 @@ static void maintain_cached_processes(perf_ctx_t *ctx, uint64_t now_ms)
     if (need_full) {
         ctx->last_proc_scan_ms = now_ms;
         ctx->last_proc_verify_ms = now_ms;
-        scan_and_bind_processes(ctx);
+        scan_and_bind_processes_at(ctx, now_ms);
     }
 }
 
@@ -4614,8 +5400,11 @@ static bool is_watched_perf_conf_name(const char *name)
            strcmp(name, "refresh_mode.conf") == 0 ||
            strcmp(name, "wifi_ps_policy.conf") == 0 ||
            strcmp(name, "thermal_ceiling.conf") == 0 ||
+           strcmp(name, "thermal_aware.optin") == 0 ||
+           strcmp(name, "fas_dvfs.conf") == 0 ||
            strcmp(name, "aod.conf") == 0 ||
            strcmp(name, "smart_aod.conf") == 0 ||
+           strcmp(name, "smart_aod.state") == 0 ||
            strcmp(name, "aod_gesture.conf") == 0 ||
            strcmp(name, "game_bridge.state") == 0 ||
            strcmp(name, "safe500.lock") == 0;
@@ -4803,7 +5592,8 @@ static __attribute__((unused)) int drain_uevent_socket(perf_ctx_t *ctx, perf_sta
                 }
             }
         } else if (strstr(buf, "SUBSYSTEM=backlight") != NULL ||
-                   strstr(buf, "SUBSYSTEM=drm") != NULL) {
+                   strstr(buf, "SUBSYSTEM=drm") != NULL ||
+                   strstr(buf, "SUBSYSTEM=mi_display") != NULL) {
             int k = display_sleeping ? PERF_UEV_IMMEDIATE : PERF_UEV_COALESCE_BL;
             if (k > wake_kind) {
                 wake_kind = k;
@@ -6566,41 +7356,187 @@ static bool reload_perf_mode_if_needed(perf_ctx_t *ctx, bool force)
 
 /* ---------- 3d. Opt4 Anti-Fight: DTPC-v1 thermd Decoupling, 64KB Heaps Prewarm, Boot 500mA Cleanup ---------- */
 
-static bool reload_thermd_ceiling_if_needed(perf_ctx_t *ctx, bool force)
+static void invalidate_freq_write_caches(perf_ctx_t *ctx)
+{
+    if (!ctx) {
+        return;
+    }
+    for (size_t i = 0; i < MAX_CLUSTERS; i++) {
+        ctx->clusters[i].last_written_max_khz = 0ULL;
+    }
+    for (size_t i = 0; i < ctx->devfreq_count && i < MAX_DEVFREQ_DEVS; i++) {
+        ctx->devfreqs[i].last_written_max_hz = 0ULL;
+    }
+}
+
+/* Check PID liveness strictly via /proc/<pid>/stat (O_NOFOLLOW).
+ * Never calls kill(pid, 0), which checks CAP_KILL (capability=5) on cross-UID
+ * targets such as dijun_xring_thermd (uid=system) from dijun_xring_perf_daemon
+ * (uid=root) and emits SELinux { kill } AVCs on every poll tick.
+ * When /proc/<pid> exists but SELinux denies dir:search / file:open (e.g.,
+ * vendor_common.cil dontaudit on dijun_xring_thermd), open() fails with
+ * EACCES/EPERM rather than ENOENT; treat that as alive so the timestamp
+ * freshness check remains the authoritative hang/PID-reuse backstop. */
+static bool proc_pid_stat_is_alive(const char *proc_root, pid_t pid)
+{
+    if (!proc_root || proc_root[0] == '\0' || pid <= 0) {
+        return false;
+    }
+    char path[PATH_MAX];
+    int pn = snprintf(path, sizeof(path), "%s/%d/stat", proc_root, (int)pid);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) {
+        return false;
+    }
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return (errno == EPERM || errno == EACCES);
+    }
+    char buf[512];
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    int saved_errno = (n < 0) ? errno : 0;
+    close(fd);
+    if (n <= 0) {
+        return (n < 0 && (saved_errno == EPERM || saved_errno == EACCES));
+    }
+    buf[n] = '\0';
+    const char *rparen = strrchr(buf, ')');
+    if (!rparen || !rparen[1]) {
+        return false;
+    }
+    const char *p = rparen + 1;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0' || *p == 'Z' || *p == 'X' || *p == 'x') {
+        return false;
+    }
+    return true;
+}
+
+static bool thermd_pid_is_alive(const perf_ctx_t *ctx, pid_t pid)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    if (ctx && ctx->thermd_pid_alive_fn) {
+        return ctx->thermd_pid_alive_fn(pid, ctx->thermd_pid_alive_user);
+    }
+    /* In synthetic sys_root tests without an injected PID probe, never query host PID table */
+    if (ctx && ctx->sys_root[0] != '\0') {
+        return true;
+    }
+    return proc_pid_stat_is_alive("/proc", pid);
+}
+
+static bool thermd_ceiling_is_fresh_active(const perf_ctx_t *ctx,
+                                           pid_t pid,
+                                           bool has_ts,
+                                           uint64_t ts_ms,
+                                           bool standby_yield,
+                                           uint64_t now_ms)
+{
+    /* Strictly preserve #10B screen-off STANDBY_YIELD zero-heartbeat deep sleep */
+    if (!ctx || !ctx->screen_on || ctx->aod_doze_active) {
+        return true;
+    }
+    if (pid > 0 && !thermd_pid_is_alive(ctx, pid)) {
+        return false;
+    }
+    if (has_ts && ts_ms > 0ULL && now_ms > ts_ms) {
+        /* Grant brief post-wake grace for thermd to exit STANDBY_YIELD and refresh */
+        if (ctx->last_screen_wake_ms > 0ULL && now_ms >= ctx->last_screen_wake_ms &&
+            (now_ms - ctx->last_screen_wake_ms) < THERMD_WAKE_GRACE_MS) {
+            return true;
+        }
+        if ((now_ms - ts_ms) > THERMD_CEILING_STALE_MS) {
+            return false;
+        }
+    }
+    (void)standby_yield;
+    return true;
+}
+
+static void clear_thermd_ceiling_state(perf_ctx_t *ctx)
+{
+    ctx->thermd_online = false;
+    for (size_t i = 0; i < MAX_CLUSTERS; i++) ctx->thermd_cpu_ceiling_khz[i] = 0ULL;
+    ctx->thermd_gpu_ceiling_hz = 0ULL;
+    ctx->thermd_ddr_ceiling_hz = 0ULL;
+    ctx->thermd_npu_ceiling_hz = 0ULL;
+    ctx->thermd_overall_level = 0;
+    ctx->thermd_skin_level = 0;
+    ctx->thermd_cpu_level = 0;
+    ctx->thermd_gpu_level = 0;
+    ctx->thermd_ddr_level = 0;
+    ctx->thermd_skin_temp_mc = TEMP_INVALID_MC;
+}
+
+static bool reload_thermd_ceiling_ex(perf_ctx_t *ctx, bool force, uint64_t now_ms)
 {
     if (!ctx || ctx->thermd_ceiling_path[0] == '\0') {
         return false;
     }
     struct stat st;
     if (stat(ctx->thermd_ceiling_path, &st) != 0) {
+        ctx->thermd_ceiling_loaded_once = false;
+        ctx->thermd_pid = 0;
+        ctx->thermd_ceiling_ts_ms = 0ULL;
+        ctx->thermd_ceiling_has_ts = false;
+        ctx->thermd_standby_yield = false;
         if (ctx->thermd_online) {
-            ctx->thermd_online = false;
-            for (size_t i = 0; i < MAX_CLUSTERS; i++) ctx->thermd_cpu_ceiling_khz[i] = 0;
-            ctx->thermd_gpu_ceiling_hz = 0;
-            ctx->thermd_ddr_ceiling_hz = 0;
+            clear_thermd_ceiling_state(ctx);
+            invalidate_freq_write_caches(ctx);
             return true;
         }
         return false;
     }
-    if (!force && ctx->thermd_online &&
+    if (!force && ctx->thermd_ceiling_loaded_once &&
         st.st_mtim.tv_sec == ctx->thermd_ceiling_mtime_sec &&
         st.st_mtim.tv_nsec == ctx->thermd_ceiling_mtime_nsec &&
         st.st_size == ctx->thermd_ceiling_size) {
+        /* Even on unchanged file, verify active screen-on PID & timestamp freshness */
+        if (ctx->thermd_online &&
+            !thermd_ceiling_is_fresh_active(ctx, ctx->thermd_pid,
+                                            ctx->thermd_ceiling_has_ts,
+                                            ctx->thermd_ceiling_ts_ms,
+                                            ctx->thermd_standby_yield,
+                                            now_ms)) {
+            clear_thermd_ceiling_state(ctx);
+            invalidate_freq_write_caches(ctx);
+            return true;
+        }
+        return false;
+    }
+
+    char buf[2048] = {0};
+    if (read_text_file(ctx->thermd_ceiling_path, buf, sizeof(buf)) <= 0) {
+        /* Transient read error while file exists: preserve prior state and retry next cycle */
+        ctx->thermd_ceiling_mtime_sec = 0;
+        ctx->thermd_ceiling_mtime_nsec = 0;
+        ctx->thermd_ceiling_size = 0;
+        ctx->thermd_ceiling_loaded_once = false;
         return false;
     }
     ctx->thermd_ceiling_mtime_sec = st.st_mtim.tv_sec;
     ctx->thermd_ceiling_mtime_nsec = st.st_mtim.tv_nsec;
     ctx->thermd_ceiling_size = st.st_size;
-
-    char buf[2048] = {0};
-    if (read_text_file(ctx->thermd_ceiling_path, buf, sizeof(buf)) <= 0) {
-        ctx->thermd_online = false;
-        return false;
-    }
+    ctx->thermd_ceiling_loaded_once = true;
 
     bool alive = false;
+    pid_t pid_v = 0;
+    uint64_t ts_v = 0ULL;
+    bool has_ts_v = false;
+    bool sb_yield_v = false;
     uint64_t c[MAX_CLUSTERS] = {0, 0, 0, 0};
-    uint64_t gpu_c = 0, ddr_c = 0;
+    uint64_t gpu_c = 0, ddr_c = 0, npu_c = 0;
+    int ov_lvl = 0, sk_lvl = 0, cp_lvl = 0, gp_lvl = 0, dd_lvl = 0;
+    int sk_mc = TEMP_INVALID_MC;
     char *saveptr = NULL;
     for (char *line = strtok_r(buf, "\n", &saveptr); line != NULL; line = strtok_r(NULL, "\n", &saveptr)) {
         while (*line == ' ' || *line == '\t') line++;
@@ -6621,6 +7557,14 @@ static bool reload_thermd_ceiling_if_needed(perf_ctx_t *ctx, bool force)
         while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) v[--vlen] = '\0';
         if (strcmp(k, "thermd_alive") == 0) {
             alive = (strcmp(v, "1") == 0 || strcmp(v, "true") == 0);
+        } else if (strcmp(k, "thermd_pid") == 0) {
+            long pv = strtol(v, NULL, 10);
+            if (pv > 0L) pid_v = (pid_t)pv;
+        } else if (strcmp(k, "timestamp_ms") == 0) {
+            ts_v = (uint64_t)strtoull(v, NULL, 10);
+            has_ts_v = true;
+        } else if (strcmp(k, "owner_mode") == 0) {
+            sb_yield_v = (strcmp(v, "STANDBY_YIELD") == 0);
         } else if (strcmp(k, "cpu0_ceiling_khz") == 0 || strcmp(k, "policy0_ceiling_khz") == 0) {
             c[0] = (uint64_t)strtoull(v, NULL, 10);
         } else if (strcmp(k, "cpu2_ceiling_khz") == 0 || strcmp(k, "policy2_ceiling_khz") == 0) {
@@ -6633,8 +7577,40 @@ static bool reload_thermd_ceiling_if_needed(perf_ctx_t *ctx, bool force)
             gpu_c = (uint64_t)strtoull(v, NULL, 10);
         } else if (strcmp(k, "ddr_ceiling_hz") == 0) {
             ddr_c = (uint64_t)strtoull(v, NULL, 10);
+        } else if (strcmp(k, "npu_ceiling_hz") == 0) {
+            npu_c = (uint64_t)strtoull(v, NULL, 10);
+        } else if (strcmp(k, "overall_level") == 0) {
+            ov_lvl = atoi(v);
+        } else if (strcmp(k, "skin_level") == 0) {
+            sk_lvl = atoi(v);
+        } else if (strcmp(k, "cpu_level") == 0) {
+            cp_lvl = atoi(v);
+        } else if (strcmp(k, "gpu_level") == 0) {
+            gp_lvl = atoi(v);
+        } else if (strcmp(k, "ddr_level") == 0) {
+            dd_lvl = atoi(v);
+        } else if (strcmp(k, "skin_temp_mc") == 0) {
+            sk_mc = atoi(v);
         }
     }
+
+    ctx->thermd_pid = pid_v;
+    ctx->thermd_ceiling_ts_ms = ts_v;
+    ctx->thermd_ceiling_has_ts = has_ts_v;
+    ctx->thermd_standby_yield = sb_yield_v;
+    if (alive && !thermd_ceiling_is_fresh_active(ctx, pid_v, has_ts_v, ts_v, sb_yield_v, now_ms)) {
+        alive = false;
+    }
+
+    bool prev_online = ctx->thermd_online;
+    uint64_t prev_cpu[MAX_CLUSTERS];
+    for (size_t i = 0; i < MAX_CLUSTERS; i++) {
+        prev_cpu[i] = ctx->thermd_cpu_ceiling_khz[i];
+    }
+    uint64_t prev_gpu = ctx->thermd_gpu_ceiling_hz;
+    uint64_t prev_ddr = ctx->thermd_ddr_ceiling_hz;
+    int prev_ov = ctx->thermd_overall_level;
+    int prev_sk = ctx->thermd_skin_level;
 
     ctx->thermd_online = alive;
     for (size_t i = 0; i < MAX_CLUSTERS; i++) {
@@ -6642,8 +7618,41 @@ static bool reload_thermd_ceiling_if_needed(perf_ctx_t *ctx, bool force)
     }
     ctx->thermd_gpu_ceiling_hz = alive ? gpu_c : 0ULL;
     ctx->thermd_ddr_ceiling_hz = alive ? ddr_c : 0ULL;
+    ctx->thermd_npu_ceiling_hz = alive ? npu_c : 0ULL;
+    ctx->thermd_overall_level = alive ? ov_lvl : 0;
+    ctx->thermd_skin_level = alive ? sk_lvl : 0;
+    ctx->thermd_cpu_level = alive ? cp_lvl : 0;
+    ctx->thermd_gpu_level = alive ? gp_lvl : 0;
+    ctx->thermd_ddr_level = alive ? dd_lvl : 0;
+    ctx->thermd_skin_temp_mc = alive ? sk_mc : TEMP_INVALID_MC;
     ctx->thermd_ceiling_reloads++;
-    return true;
+
+    bool eff_changed = (ctx->thermd_online != prev_online) ||
+                       (ctx->thermd_gpu_ceiling_hz != prev_gpu) ||
+                       (ctx->thermd_ddr_ceiling_hz != prev_ddr) ||
+                       (ctx->thermd_overall_level != prev_ov) ||
+                       (ctx->thermd_skin_level != prev_sk);
+    bool ceiling_lifted = (prev_online && !ctx->thermd_online) ||
+                          (prev_gpu > 0ULL && (ctx->thermd_gpu_ceiling_hz == 0ULL || ctx->thermd_gpu_ceiling_hz > prev_gpu)) ||
+                          (prev_ddr > 0ULL && (ctx->thermd_ddr_ceiling_hz == 0ULL || ctx->thermd_ddr_ceiling_hz > prev_ddr));
+    for (size_t i = 0; i < MAX_CLUSTERS; i++) {
+        if (ctx->thermd_cpu_ceiling_khz[i] != prev_cpu[i]) {
+            eff_changed = true;
+        }
+        if (prev_cpu[i] > 0ULL &&
+            (ctx->thermd_cpu_ceiling_khz[i] == 0ULL || ctx->thermd_cpu_ceiling_khz[i] > prev_cpu[i])) {
+            ceiling_lifted = true;
+        }
+    }
+    if (ceiling_lifted) {
+        invalidate_freq_write_caches(ctx);
+    }
+    return eff_changed;
+}
+
+static bool reload_thermd_ceiling_if_needed(perf_ctx_t *ctx, bool force)
+{
+    return reload_thermd_ceiling_ex(ctx, force, ctx ? ctx->perf_hb_mono_ms : 0ULL);
 }
 
 static void prewarm_xring_heaps_64k(perf_ctx_t *ctx)
@@ -6760,6 +7769,134 @@ static void cleanup_boot_500ma_limit_once(perf_ctx_t *ctx)
 
 /* ---------- 4. Coordinated 4-Cluster CPU + Devfreq + Cgroup Actuation ---------- */
 
+/* Wave G1-FIX NEW-Q: Stepped OPP ceiling ramp helper for smooth non-EMERG thermal wall
+ * entry & recovery (never used on THERM_EMERG, STANDBY, or AOD_DOZE). */
+static uint64_t step_thermal_ceiling_opp(uint64_t cur, uint64_t tgt,
+                                         const uint64_t *opps, size_t opp_count,
+                                         unsigned max_steps,
+                                         uint64_t *steps_counter,
+                                         bool *still_ramping_out)
+{
+    if (cur == 0ULL || tgt == 0ULL || cur == tgt || !opps || opp_count < 2U || max_steps == 0U) {
+        return tgt;
+    }
+    size_t cur_idx = 0U;
+    size_t tgt_idx = 0U;
+    uint64_t best_cur_diff = UINT64_MAX;
+    uint64_t best_tgt_diff = UINT64_MAX;
+    for (size_t i = 0U; i < opp_count; i++) {
+        uint64_t dc = (opps[i] >= cur) ? (opps[i] - cur) : (cur - opps[i]);
+        uint64_t dt = (opps[i] >= tgt) ? (opps[i] - tgt) : (tgt - opps[i]);
+        if (dc < best_cur_diff) {
+            best_cur_diff = dc;
+            cur_idx = i;
+        }
+        if (dt < best_tgt_diff) {
+            best_tgt_diff = dt;
+            tgt_idx = i;
+        }
+    }
+    if (cur_idx == tgt_idx) {
+        return tgt;
+    }
+    size_t dist = (tgt_idx > cur_idx) ? (tgt_idx - cur_idx) : (cur_idx - tgt_idx);
+    if (dist <= (size_t)max_steps) {
+        if (steps_counter) (*steps_counter)++;
+        return tgt;
+    }
+    size_t next_idx = (tgt_idx > cur_idx) ? (cur_idx + (size_t)max_steps)
+                                          : (cur_idx - (size_t)max_steps);
+    if (steps_counter) (*steps_counter)++;
+    if (still_ramping_out) *still_ramping_out = true;
+    return opps[next_idx];
+}
+
+static bool parse_optin_bool_token(const char *raw, bool *out_val)
+{
+    if (!raw || !out_val) {
+        return false;
+    }
+    while (*raw && isspace((unsigned char)*raw)) {
+        raw++;
+    }
+    if (*raw == '\0' || *raw == '#') {
+        return false;
+    }
+    if (strncmp(raw, "thermal_aware_opt_in=", 21U) == 0) {
+        raw += 21U;
+    } else if (strncmp(raw, "enable=", 7U) == 0) {
+        raw += 7U;
+    }
+    char tok[16];
+    size_t n = 0U;
+    while (raw[n] && !isspace((unsigned char)raw[n]) && n + 1U < sizeof(tok)) {
+        tok[n] = (char)tolower((unsigned char)raw[n]);
+        n++;
+    }
+    tok[n] = '\0';
+    if (strcmp(tok, "1") == 0 || strcmp(tok, "true") == 0 ||
+        strcmp(tok, "on") == 0 || strcmp(tok, "yes") == 0 || strcmp(tok, "enable") == 0) {
+        *out_val = true;
+        return true;
+    }
+    if (strcmp(tok, "0") == 0 || strcmp(tok, "false") == 0 ||
+        strcmp(tok, "off") == 0 || strcmp(tok, "no") == 0 || strcmp(tok, "disable") == 0) {
+        *out_val = false;
+        return true;
+    }
+    return false;
+}
+
+static bool reload_thermal_aware_optin_if_needed(perf_ctx_t *ctx, bool force)
+{
+    if (!ctx || ctx->thermal_aware_optin_path[0] == '\0' || ctx->thermal_aware_optin_api_override) {
+        return false;
+    }
+    struct stat st;
+    if (stat(ctx->thermal_aware_optin_path, &st) != 0) {
+        bool was_present = ctx->thermal_aware_optin_present;
+        ctx->thermal_aware_optin_present = false;
+        ctx->thermal_aware_optin_mtime_sec = 0;
+        ctx->thermal_aware_optin_mtime_nsec = 0;
+        ctx->thermal_aware_optin_size = 0;
+        bool want = ctx->thermal_aware_optin_env_default;
+        bool prev = ctx->thermal_aware_opt_in;
+        if (was_present || force || prev != want) {
+            ctx->thermal_aware_opt_in = want;
+            return (prev != want);
+        }
+        return false;
+    }
+    if (!force && ctx->thermal_aware_optin_present &&
+        st.st_mtim.tv_sec == ctx->thermal_aware_optin_mtime_sec &&
+        st.st_mtim.tv_nsec == ctx->thermal_aware_optin_mtime_nsec &&
+        st.st_size == ctx->thermal_aware_optin_size) {
+        return false;
+    }
+    char buf[256] = {0};
+    if (read_text_file(ctx->thermal_aware_optin_path, buf, sizeof(buf)) < 0) {
+        return false;
+    }
+    ctx->thermal_aware_optin_present = true;
+    ctx->thermal_aware_optin_mtime_sec = st.st_mtim.tv_sec;
+    ctx->thermal_aware_optin_mtime_nsec = st.st_mtim.tv_nsec;
+    ctx->thermal_aware_optin_size = st.st_size;
+    ctx->thermal_aware_optin_reloads++;
+
+    bool parsed = ctx->thermal_aware_optin_env_default;
+    char *saveptr = NULL;
+    for (char *ln = strtok_r(buf, "\n", &saveptr); ln != NULL; ln = strtok_r(NULL, "\n", &saveptr)) {
+        bool v = false;
+        if (parse_optin_bool_token(ln, &v)) {
+            parsed = v;
+            break;
+        }
+    }
+    bool changed = (ctx->thermal_aware_opt_in != parsed);
+    ctx->thermal_aware_opt_in = parsed;
+    return changed;
+}
+
 static void apply_cluster_bounds(perf_ctx_t *ctx, size_t idx, uint64_t req_min_khz, uint64_t req_max_khz)
 {
     if (idx >= MAX_CLUSTERS || !ctx->clusters[idx].present) {
@@ -6772,18 +7909,66 @@ static void apply_cluster_bounds(perf_ctx_t *ctx, size_t idx, uint64_t req_min_k
         }
     }
     cpu_cluster_t *c = &ctx->clusters[idx];
-    if (!ctx->cooler_clip_active && ctx->ztt_cpu_ceil_khz[idx] > 0ULL &&
-        ctx->ztt_cpu_ceil_khz[idx] < req_max_khz) {
-        req_max_khz = ctx->ztt_cpu_ceil_khz[idx];
+    uint64_t hard_cap_khz = 0ULL;
+    if (!ctx->cooler_clip_active && ctx->ztt_cpu_ceil_khz[idx] > 0ULL) {
+        hard_cap_khz = ctx->ztt_cpu_ceil_khz[idx];
     }
-    if (ctx->thermd_online && ctx->thermd_cpu_ceiling_khz[idx] > 0ULL &&
-        ctx->thermd_cpu_ceiling_khz[idx] < req_max_khz) {
-        req_max_khz = ctx->thermd_cpu_ceiling_khz[idx];
+    if (ctx->thermd_online && ctx->thermd_cpu_ceiling_khz[idx] > 0ULL) {
+        if (hard_cap_khz == 0ULL || ctx->thermd_cpu_ceiling_khz[idx] < hard_cap_khz) {
+            hard_cap_khz = ctx->thermd_cpu_ceiling_khz[idx];
+        }
+    }
+    if (hard_cap_khz > 0ULL && hard_cap_khz < req_max_khz) {
+        req_max_khz = hard_cap_khz;
+    }
+    uint64_t hard_cap_opp_khz = 0ULL;
+    if (hard_cap_khz > 0ULL) {
+        hard_cap_opp_khz = snap_to_opp_floor(c->opp_khz, c->opp_count, hard_cap_khz,
+                                             c->cpuinfo_min_khz, c->cpuinfo_max_khz);
+        if (c->opp_count == 0 && hard_cap_opp_khz > hard_cap_khz) {
+            hard_cap_opp_khz = hard_cap_khz;
+        }
     }
     uint64_t tgt_min = snap_to_opp(c->opp_khz, c->opp_count, req_min_khz,
                                    c->cpuinfo_min_khz, c->cpuinfo_max_khz);
-    uint64_t tgt_max = snap_to_opp(c->opp_khz, c->opp_count, req_max_khz,
-                                   c->cpuinfo_min_khz, c->cpuinfo_max_khz);
+    bool floor_max = (hard_cap_khz > 0ULL) ||
+                     (ctx->fas_dvfs_decision_valid && ctx->fas_dvfs_decision.active);
+    uint64_t tgt_max = floor_max
+                           ? snap_to_opp_floor(c->opp_khz, c->opp_count, req_max_khz,
+                                               c->cpuinfo_min_khz, c->cpuinfo_max_khz)
+                           : snap_to_opp(c->opp_khz, c->opp_count, req_max_khz,
+                                         c->cpuinfo_min_khz, c->cpuinfo_max_khz);
+    if (hard_cap_opp_khz > 0ULL && tgt_max > hard_cap_opp_khz) {
+        tgt_max = hard_cap_opp_khz;
+    }
+    if (ctx->therm_ramp_active_now && ctx->therm < THERM_EMERG &&
+        c->last_written_max_khz > 0ULL && idx >= 2U && c->opp_count >= 2U) {
+        uint64_t desired_tgt_max = tgt_max;
+        if (ctx->therm_ramp_step_allowed) {
+            unsigned rstep = ctx->thermal_aware_opt_in ? THERM_RAMP_STEP_OPTIN : THERM_RAMP_STEP_DEFAULT;
+            uint64_t steps_before = ctx->therm_ramp_steps;
+            bool dummy_pending = false;
+            tgt_max = step_thermal_ceiling_opp(c->last_written_max_khz, desired_tgt_max,
+                                               c->opp_khz, c->opp_count, rstep,
+                                               &ctx->therm_ramp_steps, &dummy_pending);
+            if (ctx->therm_ramp_steps > steps_before) {
+                ctx->therm_ramp_stepped_now = true;
+            }
+        } else if (desired_tgt_max != c->last_written_max_khz) {
+            /* Hold ramped ceiling between 1s ramp ticks (50ms frame updates cannot rush ramp) */
+            tgt_max = c->last_written_max_khz;
+        }
+        /* Hard invariant (P0-3): ramp/hold may NEVER exceed active thermd/ztt hard ceiling */
+        if (hard_cap_opp_khz > 0ULL && tgt_max > hard_cap_opp_khz) {
+            tgt_max = hard_cap_opp_khz;
+        }
+        if (tgt_max != desired_tgt_max) {
+            ctx->therm_ramp_pending = true;
+        }
+    }
+    if (hard_cap_opp_khz > 0ULL && tgt_max > hard_cap_opp_khz) {
+        tgt_max = hard_cap_opp_khz;
+    }
     if (tgt_min < c->cpuinfo_min_khz) tgt_min = c->cpuinfo_min_khz;
     if (tgt_max > c->cpuinfo_max_khz) tgt_max = c->cpuinfo_max_khz;
     if (tgt_min > tgt_max) tgt_min = tgt_max;
@@ -6839,27 +8024,72 @@ static void apply_devfreq_pct(perf_ctx_t *ctx, devfreq_node_t *df, unsigned min_
             tgt_min = snap_to_opp(df->opp_hz, df->opp_count, sp_hz, df->hw_min_hz, df->hw_max_hz);
         }
     }
+    uint64_t hard_cap_hz = 0ULL;
     if (!ctx->cooler_clip_active && df->kind == DEVFREQ_KIND_GPU &&
-        ctx->ztt_gpu_ceil_hz > 0ULL && ctx->ztt_gpu_ceil_hz < tgt_max) {
-        tgt_max = snap_legal_xring_gpu_opp_hz(ctx->ztt_gpu_ceil_hz, true);
+        ctx->ztt_gpu_ceil_hz > 0ULL) {
+        hard_cap_hz = snap_legal_xring_gpu_opp_hz(ctx->ztt_gpu_ceil_hz, true);
     }
     if (ctx->thermd_online) {
         uint64_t cap_hz = 0ULL;
         if (df->kind == DEVFREQ_KIND_GPU) cap_hz = ctx->thermd_gpu_ceiling_hz;
         else if (df->kind == DEVFREQ_KIND_DDR) cap_hz = ctx->thermd_ddr_ceiling_hz;
-        if (cap_hz > 0ULL && cap_hz < tgt_max) {
-            tgt_max = snap_to_opp(df->opp_hz, df->opp_count, cap_hz, df->hw_min_hz, df->hw_max_hz);
-            if (tgt_max > cap_hz && df->opp_count > 0) {
+        if (cap_hz > 0ULL) {
+            uint64_t snapped_cap = snap_to_opp(df->opp_hz, df->opp_count, cap_hz,
+                                               df->hw_min_hz, df->hw_max_hz);
+            if (snapped_cap > cap_hz && df->opp_count > 0) {
                 /* Floor-snap so effective max never exceeds thermd thermal ceiling */
                 uint64_t best = df->opp_hz[0];
                 for (size_t j = 0; j < df->opp_count; j++) {
                     if (df->opp_hz[j] <= cap_hz) best = df->opp_hz[j];
                 }
-                tgt_max = best;
+                snapped_cap = best;
+            }
+            if (df->kind == DEVFREQ_KIND_GPU && !is_legal_xring_gpu_opp_hz(snapped_cap)) {
+                snapped_cap = snap_legal_xring_gpu_opp_hz(snapped_cap, true);
+            }
+            if (hard_cap_hz == 0ULL || snapped_cap < hard_cap_hz) {
+                hard_cap_hz = snapped_cap;
             }
         }
     }
+    if (hard_cap_hz > 0ULL && hard_cap_hz < tgt_max) {
+        tgt_max = hard_cap_hz;
+    }
     if (df->kind == DEVFREQ_KIND_GPU) {
+        if (!is_legal_xring_gpu_opp_hz(tgt_max)) {
+            tgt_max = snap_legal_xring_gpu_opp_hz(tgt_max, true);
+        }
+        if (ctx->therm_ramp_active_now && ctx->therm < THERM_EMERG &&
+            df->last_written_max_hz > 0ULL && df->opp_count >= 2U) {
+            uint64_t desired_tgt_max = tgt_max;
+            if (ctx->therm_ramp_step_allowed) {
+                unsigned rstep = ctx->thermal_aware_opt_in ? THERM_RAMP_STEP_OPTIN : THERM_RAMP_STEP_DEFAULT;
+                uint64_t steps_before = ctx->therm_ramp_steps;
+                bool dummy_pending = false;
+                tgt_max = step_thermal_ceiling_opp(df->last_written_max_hz, desired_tgt_max,
+                                                   df->opp_hz, df->opp_count, rstep,
+                                                   &ctx->therm_ramp_steps, &dummy_pending);
+                if (ctx->therm_ramp_steps > steps_before) {
+                    ctx->therm_ramp_stepped_now = true;
+                }
+            } else if (desired_tgt_max != df->last_written_max_hz) {
+                /* Hold ramped GPU ceiling between 1s ramp ticks (50ms frames cannot rush ramp) */
+                tgt_max = df->last_written_max_hz;
+            }
+            /* Hard invariant (P0-3): ramp/hold may NEVER exceed active thermd/ztt hard ceiling */
+            if (hard_cap_hz > 0ULL && tgt_max > hard_cap_hz) {
+                tgt_max = hard_cap_hz;
+            }
+            if (!is_legal_xring_gpu_opp_hz(tgt_max)) {
+                tgt_max = snap_legal_xring_gpu_opp_hz(tgt_max, true);
+            }
+            if (tgt_max != desired_tgt_max) {
+                ctx->therm_ramp_pending = true;
+            }
+        }
+        if (hard_cap_hz > 0ULL && tgt_max > hard_cap_hz) {
+            tgt_max = hard_cap_hz;
+        }
         if (!is_legal_xring_gpu_opp_hz(tgt_min)) {
             tgt_min = snap_legal_xring_gpu_opp_hz(tgt_min, false);
         }
@@ -7001,21 +8231,58 @@ static void apply_walt_xres_gpu_policy(perf_ctx_t *ctx, perf_state_t target)
         /* R4P10-W5 P0: Fixed illegal 300000000 -> legal 334230000 (550mV sweetspot) */
         gpu_pol = "0:90:334230000:12,85:441600000:92:556800000:96";
     } else if (target == PERF_STATE_THERMAL_GUARD) {
-        walt_vals[0] = "92 92 92";
-        walt_vals[1] = "82 82 82";
-        walt_vals[2] = "105";
-        walt_vals[3] = "92";
-        walt_vals[4] = "51";
-        walt_vals[5] = "45";
-        walt_vals[6] = "0";
-        walt_vals[7] = "0";
-        hl_c[0] = "90"; hl_c[1] = "90"; hl_c[2] = "92"; hl_c[3] = "94";
-        mst_s = "10000"; rl_s = "10000";
-        hf_c[0] = "1228800"; hf_c[1] = "1363200"; hf_c[2] = "1555200"; hf_c[3] = "2198400";
-        rtg_c[0] = "1228800"; rtg_c[1] = "1363200"; rtg_c[2] = "2083200"; rtg_c[3] = "2198400";
-        pl_c[0] = "1228800"; pl_c[1] = "1363200"; pl_c[2] = "2083200"; pl_c[3] = "2198400";
-        tl_c = k_tl_eco;
-        gpu_pol = "0:88:441600000:10,82:334230000:90:556800000:95";
+        bool emerg = (ctx->therm >= THERM_EMERG);
+        bool crit  = (ctx->therm >= THERM_CRIT);
+        if (emerg) {
+            walt_vals[0] = "92 92 92";
+            walt_vals[1] = "82 82 82";
+            walt_vals[2] = "105";
+            walt_vals[3] = "92";
+            walt_vals[4] = "51";
+            walt_vals[5] = "45";
+            walt_vals[6] = "0";
+            walt_vals[7] = "0";
+            hl_c[0] = "90"; hl_c[1] = "90"; hl_c[2] = "92"; hl_c[3] = "94";
+            mst_s = "10000"; rl_s = "10000";
+            hf_c[0] = "1228800"; hf_c[1] = "1363200"; hf_c[2] = "1555200"; hf_c[3] = "2198400";
+            rtg_c[0] = "1228800"; rtg_c[1] = "1363200"; rtg_c[2] = "2083200"; rtg_c[3] = "2198400";
+            pl_c[0] = "1228800"; pl_c[1] = "1363200"; pl_c[2] = "2083200"; pl_c[3] = "2198400";
+            tl_c = k_tl_eco;
+            gpu_pol = "0:85:334230000:10,80:334230000:88:441600000:92";
+        } else if (crit) {
+            walt_vals[0] = "88 88 88";
+            walt_vals[1] = "78 78 78";
+            walt_vals[2] = "100";
+            walt_vals[3] = "88";
+            walt_vals[4] = "40";
+            walt_vals[5] = "35";
+            walt_vals[6] = "1";
+            walt_vals[7] = "60";
+            hl_c[0] = "86"; hl_c[1] = "88"; hl_c[2] = "90"; hl_c[3] = "92";
+            mst_s = "15000"; rl_s = "6000";
+            hf_c[0] = "1228800"; hf_c[1] = "1363200"; hf_c[2] = "1555200"; hf_c[3] = "2198400";
+            rtg_c[0] = "1228800"; rtg_c[1] = "1363200"; rtg_c[2] = "2083200"; rtg_c[3] = "2198400";
+            pl_c[0] = "1228800"; pl_c[1] = "1363200"; pl_c[2] = "2083200"; pl_c[3] = "2198400";
+            tl_c = k_tl_eco;
+            gpu_pol = "0:78:441600000:8,72:334230000:80:556800000:86:672000000:90";
+        } else {
+            /* b000041 T3: THERM_WARN keeps foreground apps responsive without 88-95% GPU trap */
+            walt_vals[0] = "82 82 82";
+            walt_vals[1] = "72 72 72";
+            walt_vals[2] = "94";
+            walt_vals[3] = "80";
+            walt_vals[4] = "30";
+            walt_vals[5] = "25";
+            walt_vals[6] = "1";
+            walt_vals[7] = "100";
+            hl_c[0] = "82"; hl_c[1] = "84"; hl_c[2] = "86"; hl_c[3] = "90";
+            mst_s = "20000"; rl_s = "3000";
+            hf_c[0] = "1228800"; hf_c[1] = "1363200"; hf_c[2] = "2083200"; hf_c[3] = "2198400";
+            rtg_c[0] = "1228800"; rtg_c[1] = "1363200"; rtg_c[2] = "2380800"; rtg_c[3] = "2553600";
+            pl_c[0] = "1228800"; pl_c[1] = "1363200"; pl_c[2] = "2380800"; pl_c[3] = "2553600";
+            tl_c = k_tl_daily;
+            gpu_pol = "0:70:556800000:6,62:441600000:74:672000000:80:806400000:86";
+        }
     } else if (target == PERF_STATE_INTERACTION) {
         if (ctx->perf_mode == PERF_MODE_POWERSAVE) {
             walt_vals[0] = "85 85 85";
@@ -7065,7 +8332,9 @@ static void apply_walt_xres_gpu_policy(perf_ctx_t *ctx, perf_state_t target)
             rtg_c[0] = "1228800"; rtg_c[1] = "1363200"; rtg_c[2] = "2544000"; rtg_c[3] = "2793600";
             pl_c[0] = "1228800"; pl_c[1] = "1363200"; pl_c[2] = "2544000"; pl_c[3] = "2793600";
             tl_c = k_tl_daily;
-            gpu_pol = "0:78:556800000:6,72:441600000:78:672000000:86";
+            gpu_pol = ctx->local_heavy_gpu_active
+                ? "0:62:672000000:5,55:556800000:72:960000000:82"
+                : "0:74:556800000:6,68:441600000:76:672000000:84";
         }
     } else {
         /* PERF_STATE_IDLE */
@@ -7334,26 +8603,48 @@ static bool sample_and_update_pure_p_fas(perf_ctx_t *ctx, uint64_t now_ms)
         upper_ns = target_ns + FAS_DEADBAND_NS;
     }
 
-    /* R4P10 P1-16: True stateless Pure-P proportional offset (ZERO integral windup / drift!).
-     * On-target frames inside [target_ns - deadband, upper_ns] immediately return offset == 0. */
+    /* R4P10 P1-16 + Wave G1-FIX NEW-Q: True stateless Pure-P proportional offset with
+     * thermal-wall anti-sawtooth damping. Under THERM_CRIT/EMERG, hardware ceilings forbid
+     * upward boosts so thermal-capped frames are accounted in fas_therm_suppressed_jumps
+     * rather than churning fas_jank_jumps and +6 sawtooth OPP jumps. Under THERM_WARN,
+     * upward jumps are bounded to +1 and rate-limited by THERM_WARN_FAS_JUMP_COOLDOWN_MS. */
     int next_off = 0;
     uint64_t actual_ns = s.actual_frame_ns;
     bool hard_jank = (actual_ns >= (target_ns * 135ULL) / 100ULL) ||
                      (s.jank_streak >= 2U) ||
                      (floor_ns > 0ULL && actual_ns > floor_ns);
     if (hard_jank) {
-        uint64_t err_pct = (actual_ns > target_ns)
-                               ? (((actual_ns - target_ns) * 100ULL) / target_ns)
-                               : 35ULL;
-        next_off = 2 + (int)(err_pct / 25ULL);
-        if (next_off < 2) next_off = 2;
-        ctx->fas_jank_jumps++;
-        ctx->fas_last_down_ms = now_ms;
+        if (ctx->therm >= THERM_CRIT) {
+            next_off = 0;
+            ctx->fas_therm_suppressed_jumps++;
+        } else if (ctx->therm == THERM_WARN) {
+            next_off = 1;
+            if (ctx->fas_last_warn_jump_ms == 0ULL || now_ms < ctx->fas_last_warn_jump_ms ||
+                (now_ms - ctx->fas_last_warn_jump_ms) >= THERM_WARN_FAS_JUMP_COOLDOWN_MS) {
+                ctx->fas_jank_jumps++;
+                ctx->fas_last_warn_jump_ms = (now_ms > 0ULL) ? now_ms : 1ULL;
+            } else {
+                ctx->fas_therm_suppressed_jumps++;
+            }
+            ctx->fas_last_down_ms = now_ms;
+        } else {
+            uint64_t err_pct = (actual_ns > target_ns)
+                                   ? (((actual_ns - target_ns) * 100ULL) / target_ns)
+                                   : 35ULL;
+            next_off = 2 + (int)(err_pct / 25ULL);
+            if (next_off < 2) next_off = 2;
+            ctx->fas_jank_jumps++;
+            ctx->fas_last_down_ms = now_ms;
+        }
     } else if (actual_ns > upper_ns) {
-        uint64_t err_pct = ((actual_ns - target_ns) * 100ULL) / target_ns;
-        next_off = (err_pct >= 20ULL) ? 2 : 1;
-        ctx->fas_up_steps++;
-        ctx->fas_last_down_ms = now_ms;
+        if (ctx->therm >= THERM_CRIT) {
+            next_off = 0;
+        } else {
+            uint64_t err_pct = ((actual_ns - target_ns) * 100ULL) / target_ns;
+            next_off = (ctx->therm == THERM_WARN) ? 1 : ((err_pct >= 20ULL) ? 2 : 1);
+            ctx->fas_up_steps++;
+            ctx->fas_last_down_ms = now_ms;
+        }
     } else if (actual_ns + FAS_DEADBAND_NS < target_ns && s.jank_streak == 0U) {
         uint64_t slack_pct = ((target_ns - actual_ns) * 100ULL) / target_ns;
         int want_neg = (slack_pct >= 30ULL) ? -2 : -1;
@@ -7400,7 +8691,7 @@ static void apply_devfreq_hz_bounds(perf_ctx_t *ctx, devfreq_node_t *df, uint64_
         }
     }
     uint64_t tgt_min = snap_to_opp(df->opp_hz, df->opp_count, req_min_hz, df->hw_min_hz, df->hw_max_hz);
-    uint64_t tgt_max = snap_to_opp(df->opp_hz, df->opp_count, req_max_hz, df->hw_min_hz, df->hw_max_hz);
+    uint64_t tgt_max = snap_to_opp_floor(df->opp_hz, df->opp_count, req_max_hz, df->hw_min_hz, df->hw_max_hz);
     if (!ctx->cooler_clip_active && df->kind == DEVFREQ_KIND_GPU &&
         ctx->ztt_gpu_ceil_hz > 0ULL && ctx->ztt_gpu_ceil_hz < tgt_max) {
         tgt_max = snap_legal_xring_gpu_opp_hz(ctx->ztt_gpu_ceil_hz, true);
@@ -7500,6 +8791,233 @@ static void apply_pure_p_fas_overlay(perf_ctx_t *ctx, perf_state_t target,
     }
 }
 
+static bool reload_fas_dvfs_conf_if_needed(perf_ctx_t *ctx, bool force)
+{
+    if (!ctx || ctx->fas_dvfs_conf_path[0] == '\0' || ctx->fas_dvfs_api_override) {
+        return false;
+    }
+    struct stat st;
+    if (stat(ctx->fas_dvfs_conf_path, &st) != 0) {
+        bool was_present = ctx->fas_dvfs_conf_present;
+        ctx->fas_dvfs_conf_present = false;
+        ctx->fas_dvfs_conf_mtime_sec = 0;
+        ctx->fas_dvfs_conf_mtime_nsec = 0;
+        ctx->fas_dvfs_conf_size = 0;
+        bool want = ctx->fas_dvfs_env_default;
+        bool prev_en = dijun_fas_dvfs_is_enabled(&ctx->fas_dvfs);
+        if (was_present || force || prev_en != want) {
+            dijun_fas_dvfs_set_enabled(&ctx->fas_dvfs, want);
+            if (!want) {
+                dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+                memset(&ctx->last_prfcnt_sample, 0, sizeof(ctx->last_prfcnt_sample));
+                ctx->fas_dvfs_decision_valid = false;
+                invalidate_freq_write_caches(ctx);
+            }
+            return (prev_en != want);
+        }
+        return false;
+    }
+    if (!force && ctx->fas_dvfs_conf_present &&
+        st.st_mtim.tv_sec == ctx->fas_dvfs_conf_mtime_sec &&
+        st.st_mtim.tv_nsec == ctx->fas_dvfs_conf_mtime_nsec &&
+        st.st_size == ctx->fas_dvfs_conf_size) {
+        return false;
+    }
+    char buf[1024] = {0};
+    if (read_text_file(ctx->fas_dvfs_conf_path, buf, sizeof(buf)) < 0) {
+        return false;
+    }
+    ctx->fas_dvfs_conf_present = true;
+    ctx->fas_dvfs_conf_mtime_sec = st.st_mtim.tv_sec;
+    ctx->fas_dvfs_conf_mtime_nsec = st.st_mtim.tv_nsec;
+    ctx->fas_dvfs_conf_size = st.st_size;
+    ctx->fas_dvfs_conf_reloads++;
+
+    bool changed = dijun_fas_dvfs_apply_conf_text(&ctx->fas_dvfs, buf);
+    if (!dijun_fas_dvfs_is_enabled(&ctx->fas_dvfs)) {
+        dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+        memset(&ctx->last_prfcnt_sample, 0, sizeof(ctx->last_prfcnt_sample));
+        ctx->fas_dvfs_decision_valid = false;
+        if (changed) {
+            invalidate_freq_write_caches(ctx);
+        }
+    }
+    return changed;
+}
+
+static bool step_fas_prfcnt_dvfs(perf_ctx_t *ctx, uint64_t now_ms, perf_state_t target_state)
+{
+    if (!ctx) {
+        return false;
+    }
+    bool prev_valid = ctx->fas_dvfs_decision_valid;
+    dijun_fas_dvfs_decision_t prev_dec = ctx->fas_dvfs_decision;
+
+    if (!dijun_fas_dvfs_is_enabled(&ctx->fas_dvfs)) {
+        if (dijun_mali_prfcnt_is_open(&ctx->mali_prfcnt)) {
+            dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+        }
+        memset(&ctx->last_prfcnt_sample, 0, sizeof(ctx->last_prfcnt_sample));
+        ctx->fas_dvfs_decision_valid = false;
+        memset(&ctx->fas_dvfs_decision, 0, sizeof(ctx->fas_dvfs_decision));
+        return prev_valid;
+    }
+
+    perf_mode_t eff_mode = effective_perf_mode(ctx);
+    bool has_frame_stream = ctx->fas_stream_active && (ctx->fas_last_actual_ns > 0ULL);
+    bool can_run = (target_state == PERF_STATE_INTERACTION) &&
+                   ctx->screen_on && !ctx->aod_doze_active &&
+                   !ctx->boot_guard_active && eff_mode != PERF_MODE_POWERSAVE &&
+                   has_frame_stream;
+    if (!can_run) {
+        /* Close /dev/mali0 in IDLE/THERMAL_GUARD/STANDBY/no-stream so Mali CSF PM can sleep */
+        if (dijun_mali_prfcnt_is_open(&ctx->mali_prfcnt)) {
+            dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+        }
+        memset(&ctx->last_prfcnt_sample, 0, sizeof(ctx->last_prfcnt_sample));
+        dijun_fas_dvfs_input_t off_in;
+        memset(&off_in, 0, sizeof(off_in));
+        off_in.now_ms = now_ms;
+        off_in.screen_on = ctx->screen_on;
+        off_in.aod_doze_active = ctx->aod_doze_active;
+        off_in.boot_guard_active = ctx->boot_guard_active;
+        off_in.frame_valid = false;
+        off_in.perf_mode = (int)eff_mode;
+        (void)dijun_fas_dvfs_evaluate(&ctx->fas_dvfs, &off_in, &ctx->fas_dvfs_decision);
+        ctx->fas_dvfs_decision_valid = false;
+        return prev_valid;
+    }
+
+    /* Sample Mali KINSTR_PRFCNT (lazy open with backoff when /dev/mali0 absent) */
+    memset(&ctx->last_prfcnt_sample, 0, sizeof(ctx->last_prfcnt_sample));
+    if (dijun_fas_dvfs_is_prfcnt_enabled(&ctx->fas_dvfs)) {
+        if (!dijun_mali_prfcnt_is_open(&ctx->mali_prfcnt)) {
+            bool retry_ok = (ctx->mali_prfcnt_last_open_try_ms == 0ULL) ||
+                            (now_ms < ctx->mali_prfcnt_last_open_try_ms) ||
+                            ((now_ms - ctx->mali_prfcnt_last_open_try_ms) >= FAS_DVFS_PRFCNT_REOPEN_MS);
+            if (retry_ok) {
+                ctx->mali_prfcnt_last_open_try_ms = (now_ms > 0ULL) ? now_ms : 1ULL;
+                dijun_mali_prfcnt_cfg_t cfg = ctx->mali_prfcnt_cfg;
+                if (ctx->mali_prfcnt_has_custom_ops) {
+                    cfg.ops = &ctx->mali_prfcnt_ops_storage;
+                }
+                (void)dijun_mali_prfcnt_open(&ctx->mali_prfcnt, &cfg);
+            }
+        }
+        if (dijun_mali_prfcnt_is_open(&ctx->mali_prfcnt)) {
+            int prc = dijun_mali_prfcnt_sample(&ctx->mali_prfcnt,
+                                               ctx->last_gpu_cur_freq_hz,
+                                               &ctx->last_prfcnt_sample);
+            if (prc < 0 && prc != -EAGAIN && prc != -EBADMSG) {
+                dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+                if (prc == -EBUSY) {
+                    /* Protocol desync / unrecoverable full ring -> allow immediate next-step reopen */
+                    ctx->mali_prfcnt_last_open_try_ms = 0ULL;
+                }
+            }
+        }
+    } else if (dijun_mali_prfcnt_is_open(&ctx->mali_prfcnt)) {
+        dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+    }
+
+    dijun_fas_dvfs_input_t in;
+    memset(&in, 0, sizeof(in));
+    in.now_ms = now_ms;
+    in.screen_on = ctx->screen_on;
+    in.aod_doze_active = ctx->aod_doze_active;
+    in.boot_guard_active = ctx->boot_guard_active;
+    in.frame_valid = ctx->fas_stream_active && (ctx->fas_last_actual_ns > 0ULL);
+    in.frame_time_ns = ctx->fas_last_actual_ns;
+    in.target_fps = (ctx->fas_active_hz >= 24U && ctx->fas_active_hz <= 144U)
+                        ? ctx->fas_active_hz
+                        : 60U;
+    in.jank_streak = ctx->fas_jank_streak;
+    in.perf_mode = (int)eff_mode;
+    in.socperf_scene = ctx->socperf_target_valid ? (int)ctx->socperf_target.scene : 0;
+    in.prfcnt = ctx->last_prfcnt_sample;
+
+    in.thermal.thermd_alive = ctx->thermd_online;
+    in.thermal.overall_level = ctx->thermd_overall_level;
+    in.thermal.skin_level = ctx->thermd_skin_level;
+    in.thermal.cpu_level = ctx->thermd_cpu_level;
+    in.thermal.gpu_level = ctx->thermd_gpu_level;
+    in.thermal.ddr_level = ctx->thermd_ddr_level;
+    in.thermal.local_therm_level = (int)ctx->therm;
+    in.thermal.shell_frame_active = (ctx->thermd_skin_level >= 2) ||
+                                    (ctx->thermd_skin_temp_mc != TEMP_INVALID_MC &&
+                                     ctx->thermd_skin_temp_mc >= 43000) ||
+                                    (ctx->therm >= THERM_CRIT);
+    for (size_t i = 0; i < MAX_CLUSTERS; i++) {
+        in.thermal.cpu_ceiling_khz[i] = ctx->thermd_cpu_ceiling_khz[i];
+    }
+    in.thermal.gpu_ceiling_hz = ctx->thermd_gpu_ceiling_hz;
+    in.thermal.ddr_ceiling_hz = ctx->thermd_ddr_ceiling_hz;
+    in.thermal.npu_ceiling_hz = ctx->thermd_npu_ceiling_hz;
+
+    (void)dijun_fas_dvfs_evaluate(&ctx->fas_dvfs, &in, &ctx->fas_dvfs_decision);
+    ctx->fas_dvfs_decision_valid = ctx->fas_dvfs_decision.active;
+
+    if (prev_valid != ctx->fas_dvfs_decision_valid) {
+        return true;
+    }
+    if (!ctx->fas_dvfs_decision_valid) {
+        return false;
+    }
+    return prev_dec.gpu_min_hz != ctx->fas_dvfs_decision.gpu_min_hz ||
+           prev_dec.gpu_max_hz != ctx->fas_dvfs_decision.gpu_max_hz ||
+           prev_dec.ddr_min_hz != ctx->fas_dvfs_decision.ddr_min_hz ||
+           prev_dec.ddr_max_hz != ctx->fas_dvfs_decision.ddr_max_hz ||
+           prev_dec.cpu_min_khz[2] != ctx->fas_dvfs_decision.cpu_min_khz[2] ||
+           prev_dec.cpu_max_khz[2] != ctx->fas_dvfs_decision.cpu_max_khz[2] ||
+           prev_dec.cpu_min_khz[3] != ctx->fas_dvfs_decision.cpu_min_khz[3] ||
+           prev_dec.cpu_max_khz[3] != ctx->fas_dvfs_decision.cpu_max_khz[3] ||
+           prev_dec.bottleneck != ctx->fas_dvfs_decision.bottleneck;
+}
+
+static void apply_fas_prfcnt_dvfs_overlay(perf_ctx_t *ctx, perf_state_t target)
+{
+    if (!ctx || !ctx->fas_dvfs_decision_valid || !ctx->fas_dvfs_decision.active ||
+        target != PERF_STATE_INTERACTION) {
+        return;
+    }
+    const dijun_fas_dvfs_decision_t *dec = &ctx->fas_dvfs_decision;
+
+    /* Apply strictly clamped cross-subsystem CPU bounds (whitelisted paths only) */
+    for (size_t i = 0; i < MAX_CLUSTERS; i++) {
+        if (!ctx->clusters[i].present) {
+            continue;
+        }
+        char chk_min[PATH_MAX], chk_max[PATH_MAX];
+        snprintf(chk_min, sizeof(chk_min), "%s/scaling_min_freq", ctx->clusters[i].dir_path);
+        snprintf(chk_max, sizeof(chk_max), "%s/scaling_max_freq", ctx->clusters[i].dir_path);
+        if (!dijun_fas_dvfs_is_allowed_write_path(ctx->sys_root, chk_min) ||
+            !dijun_fas_dvfs_is_allowed_write_path(ctx->sys_root, chk_max)) {
+            continue;
+        }
+        apply_cluster_bounds(ctx, i, dec->cpu_min_khz[i], dec->cpu_max_khz[i]);
+    }
+
+    /* Apply strictly clamped GPU & DDR devfreq bounds */
+    for (size_t i = 0; i < ctx->devfreq_count; i++) {
+        devfreq_node_t *df = &ctx->devfreqs[i];
+        if (!df->present) {
+            continue;
+        }
+        char chk_min[PATH_MAX], chk_max[PATH_MAX];
+        snprintf(chk_min, sizeof(chk_min), "%s/min_freq", df->dir_path);
+        snprintf(chk_max, sizeof(chk_max), "%s/max_freq", df->dir_path);
+        if (!dijun_fas_dvfs_is_allowed_write_path(ctx->sys_root, chk_min) ||
+            !dijun_fas_dvfs_is_allowed_write_path(ctx->sys_root, chk_max)) {
+            continue;
+        }
+        if (df->kind == DEVFREQ_KIND_GPU) {
+            apply_devfreq_hz_bounds(ctx, df, dec->gpu_min_hz, dec->gpu_max_hz);
+        } else if (df->kind == DEVFREQ_KIND_DDR) {
+            apply_devfreq_hz_bounds(ctx, df, dec->ddr_min_hz, dec->ddr_max_hz);
+        }
+    }
+}
+
 static void apply_ddr_governor(perf_ctx_t *ctx, perf_state_t target)
 {
     (void)target;
@@ -7530,6 +9048,15 @@ static void apply_perf_profile(perf_ctx_t *ctx, perf_state_t target)
     uint64_t c8_min = ctx->clusters[3].present ? ctx->clusters[3].cpuinfo_min_khz : 1891200ULL;
 
     apply_ddr_governor(ctx, target);
+    bool was_ramp_pending = ctx->therm_ramp_pending;
+    ctx->therm_ramp_pending = false;
+    ctx->therm_ramp_active_now = (ctx->profile_applied_once &&
+                                  target != PERF_STATE_STANDBY &&
+                                  target != PERF_STATE_AOD_DOZE &&
+                                  ctx->therm < THERM_EMERG &&
+                                  (target == PERF_STATE_THERMAL_GUARD ||
+                                   ctx->state == PERF_STATE_THERMAL_GUARD ||
+                                   was_ramp_pending));
     ctx->socperf_apply_overlay = (target == PERF_STATE_INTERACTION &&
                                   ctx->socperf_target_valid &&
                                   ctx->socperf_target.active &&
@@ -7663,6 +9190,9 @@ static void apply_perf_profile(perf_ctx_t *ctx, perf_state_t target)
 
     case PERF_STATE_INTERACTION: {
         perf_mode_t eff_mode = effective_perf_mode(ctx);
+        bool fas_dvfs_owns_freq = (ctx->fas_dvfs_decision_valid &&
+                                   ctx->fas_dvfs_decision.active &&
+                                   eff_mode != PERF_MODE_POWERSAVE);
         if (eff_mode == PERF_MODE_POWERSAVE) {
             apply_cluster_bounds(ctx, 0, 835200ULL,  1411200ULL);
             apply_cluster_bounds(ctx, 1, 1017600ULL, 1536000ULL);
@@ -7680,11 +9210,16 @@ static void apply_perf_profile(perf_ctx_t *ctx, perf_state_t target)
             write_uclamp_dedup(ctx, "foreground", "cpu.uclamp.min", 5,  &ctx->last_fg_uclamp_min);
             write_uclamp_dedup(ctx, "background", "cpu.uclamp.max", 30, &ctx->last_bg_uclamp_max);
         } else if (eff_mode == PERF_MODE_PERFORMANCE) {
-            apply_cluster_bounds(ctx, 0, O1_P0_SWEET_650MV_KHZ, c0_max);
-            apply_cluster_bounds(ctx, 1, O1_P2_SWEET_650MV_KHZ, c2_max);
-            apply_cluster_bounds(ctx, 2, O1_P4_SWEET_850MV_KHZ, c4_max);
-            apply_cluster_bounds(ctx, 3, O1_P8_SWEET_850MV_KHZ, c8_max);
+            if (!fas_dvfs_owns_freq) {
+                apply_cluster_bounds(ctx, 0, O1_P0_SWEET_650MV_KHZ, c0_max);
+                apply_cluster_bounds(ctx, 1, O1_P2_SWEET_650MV_KHZ, c2_max);
+                apply_cluster_bounds(ctx, 2, O1_P4_SWEET_850MV_KHZ, c4_max);
+                apply_cluster_bounds(ctx, 3, O1_P8_SWEET_850MV_KHZ, c8_max);
+            }
             for (size_t i = 0; i < ctx->devfreq_count; i++) {
+                if (fas_dvfs_owns_freq && ctx->devfreqs[i].kind != DEVFREQ_KIND_L3) {
+                    continue;
+                }
                 unsigned min_pct = 60U;
                 if (ctx->devfreqs[i].kind == DEVFREQ_KIND_GPU) min_pct = 67U;
                 if (ctx->devfreqs[i].kind == DEVFREQ_KIND_DDR) min_pct = 60U;
@@ -7700,11 +9235,16 @@ static void apply_perf_profile(perf_ctx_t *ctx, perf_state_t target)
             write_uclamp_dedup(ctx, "foreground", "cpu.uclamp.min", 25,  &ctx->last_fg_uclamp_min);
             write_uclamp_dedup(ctx, "background", "cpu.uclamp.max", 35,  &ctx->last_bg_uclamp_max);
         } else if (eff_mode == PERF_MODE_MONSTER) {
-            apply_cluster_bounds(ctx, 0, O1_P0_SWEET_650MV_KHZ, c0_max);
-            apply_cluster_bounds(ctx, 1, O1_P2_SWEET_650MV_KHZ, c2_max);
-            apply_cluster_bounds(ctx, 2, O1_P4_SWEET_950MV_KHZ, c4_max);
-            apply_cluster_bounds(ctx, 3, O1_P8_SWEET_950MV_KHZ, c8_max);
+            if (!fas_dvfs_owns_freq) {
+                apply_cluster_bounds(ctx, 0, O1_P0_SWEET_650MV_KHZ, c0_max);
+                apply_cluster_bounds(ctx, 1, O1_P2_SWEET_650MV_KHZ, c2_max);
+                apply_cluster_bounds(ctx, 2, O1_P4_SWEET_950MV_KHZ, c4_max);
+                apply_cluster_bounds(ctx, 3, O1_P8_SWEET_950MV_KHZ, c8_max);
+            }
             for (size_t i = 0; i < ctx->devfreq_count; i++) {
+                if (fas_dvfs_owns_freq && ctx->devfreqs[i].kind != DEVFREQ_KIND_L3) {
+                    continue;
+                }
                 unsigned min_pct = 80U;
                 if (ctx->devfreqs[i].kind == DEVFREQ_KIND_GPU) min_pct = 80U;
                 if (ctx->devfreqs[i].kind == DEVFREQ_KIND_DDR) min_pct = 75U;
@@ -7727,12 +9267,19 @@ static void apply_perf_profile(perf_ctx_t *ctx, perf_state_t target)
              *   - Under powersave governor (empty get_dev_status stubs on XRING O1), raise
              *     DDR (~3608 MHz at 45%) & L3 (~55% OPP) min_freq floor during active interaction
              *     while cool, step down to 22% on THERM_WARN, and strictly clamp to thermd ceiling.
+             * When fas_dvfs owns INTERACTION frequency actuation, skip CPU/GPU/DDR stock writes
+             * here so apply_fas_prfcnt_dvfs_overlay() performs the single authoritative write.
              */
-            apply_cluster_bounds(ctx, 0, O1_P0_SWEET_650MV_KHZ, c0_max);
-            apply_cluster_bounds(ctx, 1, c2_min, c2_max);
-            apply_cluster_bounds(ctx, 2, c4_min, c4_max);
-            apply_cluster_bounds(ctx, 3, c8_min, c8_max);
+            if (!fas_dvfs_owns_freq) {
+                apply_cluster_bounds(ctx, 0, O1_P0_SWEET_650MV_KHZ, c0_max);
+                apply_cluster_bounds(ctx, 1, c2_min, c2_max);
+                apply_cluster_bounds(ctx, 2, c4_min, c4_max);
+                apply_cluster_bounds(ctx, 3, c8_min, c8_max);
+            }
             for (size_t i = 0; i < ctx->devfreq_count; i++) {
+                if (fas_dvfs_owns_freq && ctx->devfreqs[i].kind != DEVFREQ_KIND_L3) {
+                    continue;
+                }
                 unsigned min_pct = 0U;
                 if (ctx->devfreqs[i].kind == DEVFREQ_KIND_DDR) {
                     min_pct = (ctx->therm == THERM_NORMAL) ? DEVFREQ_BAL_INTER_DDR_MIN_PCT
@@ -7764,22 +9311,27 @@ static void apply_perf_profile(perf_ctx_t *ctx, perf_state_t target)
         apply_cluster_bounds(ctx, 2, c4_min, emerg ? O1_P4_SWEET_750MV_KHZ : (crit ? O1_P4_SWEET_850MV_KHZ : O1_P4_SWEET_950MV_KHZ));
         apply_cluster_bounds(ctx, 3, c8_min, emerg ? O1_P8_SWEET_750MV_KHZ : (crit ? O1_P8_SWEET_850MV_KHZ : O1_P8_SWEET_950MV_KHZ));
         for (size_t i = 0; i < ctx->devfreq_count; i++) {
-            unsigned max_pct = emerg ? 35U : (crit ? 60U : 80U);
+            unsigned max_pct = emerg ? 35U : (crit ? 65U : 85U);
             apply_devfreq_pct(ctx, &ctx->devfreqs[i], 0U, max_pct);
         }
         write_cpuset_cpus_dedup(ctx, "vip",        emerg ? "0-7" : "4-9", ctx->last_vip_cpus, sizeof(ctx->last_vip_cpus));
         write_cpuset_cpus_dedup(ctx, "top-app",    emerg ? "0-7" : "0-9", ctx->last_top_cpus, sizeof(ctx->last_top_cpus));
-        write_cpuset_cpus_dedup(ctx, "foreground", "0-5",                 ctx->last_fg_cpus,  sizeof(ctx->last_fg_cpus));
+        write_cpuset_cpus_dedup(ctx, "foreground", crit  ? "0-5" : "0-7", ctx->last_fg_cpus,  sizeof(ctx->last_fg_cpus));
         write_cpuset_cpus_dedup(ctx, "background", "0-2",                 ctx->last_bg_cpus,  sizeof(ctx->last_bg_cpus));
         write_uclamp_dedup(ctx, "top-app",    "cpu.uclamp.min", 0,  &ctx->last_top_uclamp_min);
-        write_uclamp_dedup(ctx, "top-app",    "cpu.uclamp.max", emerg ? 55 : 80, &ctx->last_top_uclamp_max);
+        write_uclamp_dedup(ctx, "top-app",    "cpu.uclamp.max", emerg ? 55 : (crit ? 80 : 90), &ctx->last_top_uclamp_max);
         write_uclamp_dedup(ctx, "foreground", "cpu.uclamp.min", 0,  &ctx->last_fg_uclamp_min);
         write_uclamp_dedup(ctx, "background", "cpu.uclamp.max", 20, &ctx->last_bg_uclamp_max);
         break;
     }
     }
-    apply_pure_p_fas_overlay(ctx, target, c0_max, c4_max, c8_max);
+    if (ctx->fas_dvfs_decision_valid && ctx->fas_dvfs_decision.active) {
+        apply_fas_prfcnt_dvfs_overlay(ctx, target);
+    } else {
+        apply_pure_p_fas_overlay(ctx, target, c0_max, c4_max, c8_max);
+    }
     ctx->socperf_apply_overlay = false;
+    ctx->therm_ramp_active_now = false;
     apply_walt_xres_gpu_policy(ctx, target);
     apply_mpam_policy(ctx, target);
 }
@@ -7789,14 +9341,16 @@ static void write_status_snapshot_path(const perf_ctx_t *ctx, const char *target
     if (!target_path || target_path[0] == '\0' || ctx->dry_run) {
         return;
     }
-    ensure_parent_dir(target_path);
-    char tmp_path[PATH_MAX];
-    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
-        return;
-    }
 
-    char body[6144];
+    dijun_fas_dvfs_telemetry_t fdt;
+    memset(&fdt, 0, sizeof(fdt));
+    dijun_fas_dvfs_get_telemetry((dijun_fas_dvfs_t *)(uintptr_t)&ctx->fas_dvfs, &fdt);
+    bool prfcnt_open = false;
+    uint64_t prfcnt_samples_ok = 0ULL;
+    dijun_mali_prfcnt_get_stats((dijun_mali_prfcnt_t *)(uintptr_t)&ctx->mali_prfcnt,
+                                &prfcnt_open, &prfcnt_samples_ok);
+
+    char body[8192];
     int len = snprintf(
         body, sizeof(body),
         "version=%s\n"
@@ -7938,7 +9492,18 @@ static void write_status_snapshot_path(const perf_ctx_t *ctx, const char *target
         "idle_maint_aborts=%" PRIu64 "\n"
         "idle_maint_gc_resets=%" PRIu64 "\n"
         "idle_maint_gc_reset_fails=%" PRIu64 "\n"
-        "idle_maint_fails=%" PRIu64 "\n",
+        "idle_maint_fails=%" PRIu64 "\n"
+        "local_heavy_gpu=%d\n"
+        "local_heavy_gpu_entries=%" PRIu64 "\n"
+        "gpu_util_pct=%u\n"
+        "gpu_norm_util_pct=%u\n"
+        "gpu_cur_freq_hz=%" PRIu64 "\n"
+        "skin_daily_warn_mc=%d\n"
+        "skin_daily_crit_mc=%d\n"
+        "pcb_emerg_mc=%d\n"
+        "emerg_hyst_mc=%d\n"
+        "therm_smooth=%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n"
+        "fas_dvfs=%d,%d,%d,%s\n",
         PERF_DAEMON_VERSION,
         PERF_DAEMON_BUILD_TAG,
         perf_state_name(ctx->state),
@@ -8081,24 +9646,85 @@ static void write_status_snapshot_path(const perf_ctx_t *ctx, const char *target
         ctx->idle_maint_aborts,
         ctx->idle_maint_gc_resets,
         ctx->idle_maint_gc_reset_fails,
-        ctx->idle_maint_fail_count);
-    if (len <= 0) {
+        ctx->idle_maint_fail_count,
+        ctx->local_heavy_gpu_active ? 1 : 0,
+        ctx->local_heavy_gpu_entries,
+        ctx->last_gpu_util_pct,
+        ctx->last_gpu_norm_util_pct,
+        ctx->last_gpu_cur_freq_hz,
+        TEMP_SKIN_DAILY_WARN_MC,
+        TEMP_SKIN_DAILY_CRIT_MC,
+        TEMP_PCB_EMERG_MC,
+        TEMP_EMERG_HYST_MC,
+        ctx->thermal_aware_opt_in ? 1 : 0,
+        ctx->thermal_aware_opt_in ? TEMP_SKIN_CRIT_HYST_OPTIN_MC : TEMP_SKIN_CRIT_HYST_MC,
+        (uint64_t)(ctx->thermal_aware_opt_in ? THERM_OPTIN_DEBOUNCE_MS : THERM_TRANSITION_DEBOUNCE_MS),
+        ctx->therm_debounce_skips,
+        ctx->therm_ramp_steps,
+        ctx->fas_therm_suppressed_jumps,
+        fdt.enabled ? 1 : 0,
+        (ctx->fas_dvfs_decision_valid && ctx->fas_dvfs_decision.active) ? 1 : 0,
+        prfcnt_open ? 1 : 0,
+        dijun_fas_bottleneck_name(fdt.last_bottleneck));
+    if (len <= 0 || (size_t)len >= sizeof(body)) {
         return;
     }
-    if ((size_t)len >= sizeof(body)) {
-        len = (int)(sizeof(body) - 1);
-    }
+    (void)write_atomic_file_mode(target_path, body, (size_t)len, 0664, 0002);
 
-    mode_t m = umask(0002);
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
-    umask(m);
-    if (fd >= 0) {
-        ssize_t wr = write(fd, body, (size_t)len);
-        close(fd);
-        if (wr == (ssize_t)len) {
-            (void)rename(tmp_path, target_path);
+    /* Only emit sibling fas_dvfs.status on primary status_path while enabled (stop on stock rollback) */
+    if (fdt.enabled && strcmp(target_path, ctx->status_path) == 0) {
+        char fas_path[PATH_MAX];
+        const char *slash = strrchr(target_path, '/');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - target_path);
+            if (dir_len + 16U < sizeof(fas_path)) {
+                memcpy(fas_path, target_path, dir_len);
+                snprintf(fas_path + dir_len, sizeof(fas_path) - dir_len, "/fas_dvfs.status");
+            } else {
+                fas_path[0] = '\0';
+            }
         } else {
-            (void)unlink(tmp_path);
+            snprintf(fas_path, sizeof(fas_path), "fas_dvfs.status");
+        }
+        if (fas_path[0] != '\0') {
+            char fbody[1024];
+            int flen = snprintf(
+                fbody, sizeof(fbody),
+                "fas_dvfs_rev=%s\n"
+                "fas_dvfs_enabled=%d\n"
+                "fas_dvfs_active=%d\n"
+                "fas_dvfs_bn=%s\n"
+                "fas_dvfs_thermd_clamps=%" PRIu64 "\n"
+                "fas_dvfs_fail_safe=%d\n"
+                "fas_dvfs_thermal_yield=%d\n"
+                "fas_dvfs_oom_events=%" PRIu64 "\n"
+                "fas_dvfs_flush_spikes=%" PRIu64 "\n"
+                "prfcnt_open=%d\n"
+                "prfcnt_samples_ok=%" PRIu64 "\n"
+                "prfcnt_gpu_pm=%u\n"
+                "prfcnt_sc_pm=%u\n"
+                "prfcnt_l2_pm=%u\n"
+                "prfcnt_flush_pm=%u\n"
+                "prfcnt_oom_stall=%" PRIu64 "\n",
+                PERF_FAS_DVFS_REV,
+                fdt.enabled ? 1 : 0,
+                (ctx->fas_dvfs_decision_valid && ctx->fas_dvfs_decision.active) ? 1 : 0,
+                dijun_fas_bottleneck_name(fdt.last_bottleneck),
+                fdt.thermd_clamp_events,
+                (ctx->fas_dvfs_decision_valid && ctx->fas_dvfs_decision.fail_safe_active) ? 1 : 0,
+                (ctx->fas_dvfs_decision_valid && ctx->fas_dvfs_decision.thermal_yield_active) ? 1 : 0,
+                fdt.oom_stall_events,
+                fdt.cache_flush_spike_events,
+                prfcnt_open ? 1 : 0,
+                prfcnt_samples_ok,
+                ctx->last_prfcnt_sample.gpu_active_permille,
+                ctx->last_prfcnt_sample.shader_active_permille,
+                ctx->last_prfcnt_sample.l2_bw_pressure_permille,
+                ctx->last_prfcnt_sample.cache_flush_permille,
+                ctx->last_prfcnt_sample.oom_stall);
+            if (flen > 0 && (size_t)flen < sizeof(fbody)) {
+                (void)write_atomic_file_mode(fas_path, fbody, (size_t)flen, 0664, 0002);
+            }
         }
     }
 }
@@ -8174,12 +9800,34 @@ static int dijun_perf_daemon_init_ex(perf_ctx_t *ctx, const char *sys_root_opt,
     ctx->aux_board_temp_mc = TEMP_INVALID_MC;
     ctx->eff_skin_mc = TEMP_INVALID_MC;
     ctx->pred_skin_mc = TEMP_INVALID_MC;
+    ctx->thermd_skin_temp_mc = TEMP_INVALID_MC;
     build_path(ctx, ctx->perf_mode_path, sizeof(ctx->perf_mode_path), DEFAULT_PERF_MODE_PATH);
     build_path(ctx, ctx->refresh_mode_path, sizeof(ctx->refresh_mode_path), DEFAULT_REFRESH_MODE_PATH);
     build_path(ctx, ctx->wifi_ps_conf_path, sizeof(ctx->wifi_ps_conf_path), DEFAULT_WIFI_PS_CONF_PATH);
     build_path(ctx, ctx->thermd_ceiling_path, sizeof(ctx->thermd_ceiling_path), DEFAULT_THERM_CEILING_PATH);
+    build_path(ctx, ctx->thermal_aware_optin_path, sizeof(ctx->thermal_aware_optin_path), DEFAULT_THERMAL_AWARE_OPTIN_PATH);
+    build_path(ctx, ctx->fas_dvfs_conf_path, sizeof(ctx->fas_dvfs_conf_path), DEFAULT_FAS_DVFS_CONF_PATH);
     build_path(ctx, ctx->game_bridge_path, sizeof(ctx->game_bridge_path), DEFAULT_GAME_BRIDGE_PATH);
     build_path(ctx, ctx->ft_mmap_path, sizeof(ctx->ft_mmap_path), DEFAULT_FRAME_TELEM_PATH);
+    {
+        const char *env_optin = getenv(DIJUN_THERMAL_AWARE_OPTIN_ENV);
+        bool optin_en = false;
+        if (env_optin && parse_optin_bool_token(env_optin, &optin_en)) {
+            ctx->thermal_aware_optin_env_default = optin_en;
+            ctx->thermal_aware_opt_in = optin_en;
+        }
+    }
+    dijun_mali_prfcnt_init(&ctx->mali_prfcnt);
+    dijun_mali_prfcnt_cfg_default(&ctx->mali_prfcnt_cfg);
+    (void)dijun_fas_dvfs_init(&ctx->fas_dvfs);
+    {
+        const char *env_fas = getenv(DIJUN_FAS_DVFS_ENV_KEY);
+        bool env_en = false;
+        if (env_fas && dijun_fas_dvfs_parse_env_value(env_fas, &env_en)) {
+            ctx->fas_dvfs_env_default = env_en;
+            dijun_fas_dvfs_set_enabled(&ctx->fas_dvfs, env_en);
+        }
+    }
     ctx->screen_on = true;
     ctx->dsi_disabled = false;
     ctx->aod_doze_active = false;
@@ -8233,6 +9881,8 @@ static int dijun_perf_daemon_init_ex(perf_ctx_t *ctx, const char *sys_root_opt,
     }
     (void)reload_perf_mode_if_needed(ctx, true);
     (void)reload_thermd_ceiling_if_needed(ctx, true);
+    (void)reload_thermal_aware_optin_if_needed(ctx, true);
+    (void)reload_fas_dvfs_conf_if_needed(ctx, true);
     prewarm_xring_heaps_64k(ctx);
     cleanup_boot_500ma_limit_once(ctx);
     return 0;
@@ -8267,8 +9917,70 @@ void dijun_perf_daemon_destroy(perf_ctx_t *ctx)
         ctx->uevent_fd = -1;
     }
     dijun_socperf_rx_close(&ctx->socperf_rx);
+    dijun_mali_prfcnt_destroy(&ctx->mali_prfcnt);
+    dijun_fas_dvfs_destroy(&ctx->fas_dvfs);
     pthread_mutex_unlock(&ctx->lock);
     pthread_mutex_destroy(&ctx->lock);
+}
+
+static __attribute__((unused)) void dijun_perf_daemon_set_thermal_aware_opt_in(perf_ctx_t *ctx, bool enabled)
+{
+    if (!ctx) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->lock);
+    ctx->thermal_aware_optin_api_override = true;
+    ctx->thermal_aware_opt_in = enabled;
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static __attribute__((unused)) void dijun_perf_daemon_set_fas_dvfs_enabled(perf_ctx_t *ctx, bool enabled)
+{
+    if (!ctx) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->lock);
+    ctx->fas_dvfs_api_override = true;
+    dijun_fas_dvfs_set_enabled(&ctx->fas_dvfs, enabled);
+    if (!enabled) {
+        dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+        memset(&ctx->last_prfcnt_sample, 0, sizeof(ctx->last_prfcnt_sample));
+        ctx->fas_dvfs_decision_valid = false;
+        invalidate_freq_write_caches(ctx);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static __attribute__((unused)) void dijun_perf_daemon_set_mali_prfcnt_ops(
+    perf_ctx_t *ctx, const dijun_mali_prfcnt_ops_t *ops)
+{
+    if (!ctx) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->lock);
+    dijun_mali_prfcnt_close(&ctx->mali_prfcnt);
+    if (ops != NULL) {
+        ctx->mali_prfcnt_ops_storage = *ops;
+        ctx->mali_prfcnt_has_custom_ops = true;
+    } else {
+        memset(&ctx->mali_prfcnt_ops_storage, 0, sizeof(ctx->mali_prfcnt_ops_storage));
+        ctx->mali_prfcnt_has_custom_ops = false;
+    }
+    ctx->mali_prfcnt_last_open_try_ms = 0ULL;
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static __attribute__((unused)) void dijun_perf_daemon_get_fas_dvfs_telemetry(
+    perf_ctx_t *ctx, dijun_fas_dvfs_telemetry_t *out)
+{
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!ctx) {
+        return;
+    }
+    dijun_fas_dvfs_get_telemetry(&ctx->fas_dvfs, out);
 }
 
 /* Fast-path evdev drain when already inside an active INTERACTION boost window:
@@ -8344,7 +10056,11 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
     pthread_mutex_lock(&ctx->lock);
 
     /* Sample display & AOD state FIRST so spurious screen-off input never triggers touch boost! */
+    bool prev_screen_active = ctx->screen_on && !ctx->aod_doze_active;
     sample_display_power_state(ctx);
+    if (!prev_screen_active && ctx->screen_on && !ctx->aod_doze_active) {
+        ctx->last_screen_wake_ms = now_ms;
+    }
     sample_boot_guard_state(ctx, now_ms);
     bool raw_touch = synthetic_touch || drain_touch_events(ctx);
     bool was_boosted = (ctx->state == PERF_STATE_INTERACTION &&
@@ -8385,7 +10101,13 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
         ctx->last_conf_check_ms = now_ms;
         ctx->pending_inotify_dirty = false;
         mode_changed = reload_perf_mode_if_needed(ctx, false);
-        therm_ceil_changed = reload_thermd_ceiling_if_needed(ctx, false);
+        therm_ceil_changed = reload_thermd_ceiling_ex(ctx, false, now_ms);
+        if (reload_thermal_aware_optin_if_needed(ctx, false)) {
+            mode_changed = true;
+        }
+        if (reload_fas_dvfs_conf_if_needed(ctx, false)) {
+            mode_changed = true;
+        }
         if (reload_game_bridge_if_needed(ctx, now_ms, false)) {
             mode_changed = true;
         }
@@ -8404,13 +10126,17 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
         ctx->s2idle_ready = false;
     }
 
+    /* Local HUKS-independent foreground active GPU / heavy-render workload detector
+     * (0 Hz in STANDBY/AOD_DOZE/POWERSAVE; evaluated before thermal wall so skin threshold adapts immediately). */
+    bool local_gpu_changed = sample_local_heavy_gpu(ctx, now_ms);
+
     /* Strictly independent thermal polling throttle:
      *   - Screen-off s2idle_ready STANDBY: skip unless mode_changed
      *   - Screen-off STANDBY (USB online / wake held): >= 60000ms
      *   - Active AOD_DOZE: >= 10000ms
      *   - Screen-on active (IDLE / INTERACTION / THERMAL_GUARD): >= 1000ms (zero per-touch reads!) */
     therm_level_t prev_therm = ctx->therm;
-    if (!mode_changed && ctx->s2idle_ready && ctx->state == PERF_STATE_STANDBY) {
+    if (!mode_changed && !local_gpu_changed && ctx->s2idle_ready && ctx->state == PERF_STATE_STANDBY) {
         ctx->standby_therm_skips++;
     } else {
         uint64_t therm_iv = ACTIVE_THERM_INTERVAL_MS;
@@ -8419,7 +10145,7 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
         } else if (ctx->aod_doze_active && ctx->state == PERF_STATE_AOD_DOZE) {
             therm_iv = AOD_THERM_INTERVAL_MS;
         }
-        if (mode_changed || ctx->last_therm_sample_ms == 0ULL ||
+        if (mode_changed || local_gpu_changed || ctx->last_therm_sample_ms == 0ULL ||
             now_ms < ctx->last_therm_sample_ms ||
             (now_ms - ctx->last_therm_sample_ms) >= therm_iv) {
             ctx->last_therm_sample_ms = now_ms;
@@ -8550,10 +10276,15 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
         next = PERF_STATE_AOD_DOZE;
     } else if (engage_therm_guard) {
         next = PERF_STATE_THERMAL_GUARD;
-    } else if (touch_active || render_active || socperf_active) {
+    } else if (touch_active || render_active || socperf_active || ctx->local_heavy_gpu_active) {
         next = PERF_STATE_INTERACTION;
     } else {
         next = PERF_STATE_IDLE;
+    }
+
+    bool fas_dvfs_changed = step_fas_prfcnt_dvfs(ctx, now_ms, next);
+    if (fas_dvfs_changed) {
+        fas_changed = true;
     }
 
     bool knob_newly_ready = false;
@@ -8608,10 +10339,28 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
     bool ztt_changed = ctx->ztt_ceil_dirty;
     ctx->ztt_ceil_dirty = false;
     bool state_changed = (next != ctx->state);
-    if (!ctx->profile_applied_once || state_changed || mode_changed || therm_ceil_changed ||
-        devfreq_added || therm_changed || knob_newly_ready || fas_changed || ztt_changed ||
-        socperf_changed) {
+    bool woke_from_sleep = ((ctx->state == PERF_STATE_STANDBY || ctx->state == PERF_STATE_AOD_DOZE) &&
+                            next != PERF_STATE_STANDBY && next != PERF_STATE_AOD_DOZE);
+    if (woke_from_sleep) {
+        /* Unconditionally force GPU/DDR/CPU max_freq restore on screen wake from STANDBY/AOD_DOZE */
+        ctx->therm_ramp_pending = false;
+        invalidate_freq_write_caches(ctx);
+    }
+    bool ramp_interval_elapsed = (ctx->last_therm_ramp_ms == 0ULL || now_ms < ctx->last_therm_ramp_ms ||
+                                  (now_ms - ctx->last_therm_ramp_ms) >= THERM_RAMP_INTERVAL_MS);
+    bool ramp_tick_due = ctx->therm_ramp_pending && ramp_interval_elapsed;
+    bool therm_guard_edge = (next == PERF_STATE_THERMAL_GUARD) != (ctx->state == PERF_STATE_THERMAL_GUARD);
+    if (!ctx->profile_applied_once || state_changed || mode_changed || local_gpu_changed ||
+        therm_ceil_changed || devfreq_added || therm_changed || knob_newly_ready ||
+        fas_changed || ztt_changed || socperf_changed || ramp_tick_due) {
+        ctx->therm_ramp_step_allowed = (therm_changed || therm_guard_edge || ramp_interval_elapsed);
+        ctx->therm_ramp_stepped_now = false;
         apply_perf_profile(ctx, next);
+        if (ctx->therm_ramp_stepped_now) {
+            ctx->last_therm_ramp_ms = (now_ms > 0ULL) ? now_ms : 1ULL;
+        }
+        ctx->therm_ramp_step_allowed = false;
+        ctx->therm_ramp_stepped_now = false;
         ctx->profile_applied_once = true;
         ctx->last_applied_therm = ctx->therm;
     }
@@ -8743,7 +10492,9 @@ int dijun_perf_daemon_compute_poll_timeout_ms(const perf_ctx_t *ctx, perf_state_
         return ctx->poll_aod_ms;
     }
     if (st == PERF_STATE_INTERACTION) {
-        int base_ms = ctx->fas_stream_active ? FAS_POLL_ACTIVE_MS : ctx->poll_active_ms;
+        int base_ms = (ctx->fas_stream_active || ctx->fas_dvfs_decision_valid)
+                          ? FAS_POLL_ACTIVE_MS
+                          : ctx->poll_active_ms;
         if (ctx->socperf_target_valid && ctx->socperf_target.active &&
             ctx->socperf_target.next_expire_ms > 0ULL && ctx->perf_hb_mono_ms > 0ULL) {
             if (ctx->socperf_target.next_expire_ms <= ctx->perf_hb_mono_ms) {
@@ -8879,6 +10630,7 @@ int main(int argc, char **argv)
     bool verbose = false;
     bool no_wifi_ps = false;
     bool no_socperf_rx = false;
+    int cli_fas_dvfs = -1;
     uint64_t boost_ms = DEFAULT_BOOST_HOLD_MS;
     uint64_t wifi_ps_debounce_ms = DEFAULT_WIFI_PS_DEBOUNCE_MS;
     uint64_t boot_guard_ms = DEFAULT_BOOT_GUARD_MAX_MS;
@@ -8914,6 +10666,10 @@ int main(int argc, char **argv)
             custom_socperf_sock = argv[++i];
         } else if (strcmp(argv[i], "--no-socperf-rx") == 0) {
             no_socperf_rx = true;
+        } else if (strcmp(argv[i], "--fas-dvfs") == 0) {
+            cli_fas_dvfs = 1;
+        } else if (strcmp(argv[i], "--no-fas-dvfs") == 0) {
+            cli_fas_dvfs = 0;
         } else if (strcmp(argv[i], "--poll-ms") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v >= 40 && v <= 5000) poll_ms = v;
@@ -8954,6 +10710,10 @@ int main(int argc, char **argv)
     ctx->poll_standby_ms = standby_ms;
     if (no_wifi_ps) {
         ctx->wifi_ps_enabled = false;
+    }
+    if (cli_fas_dvfs >= 0) {
+        ctx->fas_dvfs_env_default = (cli_fas_dvfs != 0);
+        dijun_perf_daemon_set_fas_dvfs_enabled(ctx, cli_fas_dvfs != 0);
     }
     if (wifi_ps_debounce_ms != DEFAULT_WIFI_PS_DEBOUNCE_MS) {
         ctx->wifi_ps_debounce_ms = wifi_ps_debounce_ms;

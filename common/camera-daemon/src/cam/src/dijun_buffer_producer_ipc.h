@@ -266,9 +266,40 @@ public:
         const struct DijunPhotoExtraMeta *photo_meta = nullptr);
 
     size_t CachedSlotCount() const;
+    uint64_t CachedMmapHits() const;
+    uint64_t CachedMmapMisses() const;
 
 private:
+    struct CachedSlotEntry {
+        DijunSurfaceBufferSlot slot{};
+        void *mapped_ptr = nullptr;
+        size_t mapped_size = 0u;
+        bool has_dmta = false;
+        bool dmta_probed = false;
+    };
+
     static void CloseSlotFds(struct DijunSurfaceBufferSlot &slot);
+    static void CloseSlotEntry(CachedSlotEntry &ent);
+    int EnsureSlotMappedLocked(CachedSlotEntry &ent);
+    int WriteCachedNv12FrameAndMeta(
+        uint32_t seq,
+        const uint8_t *nv12_src,
+        uint32_t src_w,
+        uint32_t src_h,
+        uint32_t src_stride,
+        int32_t override_format,
+        int32_t color_gamut,
+        int32_t dataspace_hint);
+    int WriteCachedP010FrameAndMeta(
+        uint32_t seq,
+        const uint8_t *p010_src,
+        uint32_t src_w,
+        uint32_t src_h,
+        uint32_t src_stride_bytes,
+        int32_t override_format,
+        bool src_is_vu,
+        int32_t color_gamut,
+        int32_t dataspace_hint);
     bool FindCachedSlotLocked(uint32_t seq, struct DijunSurfaceBufferSlot *out) const;
     void UpsertCachedSlotLocked(const struct DijunSurfaceBufferSlot &slot);
     void EraseCachedSlotLocked(uint32_t seq);
@@ -286,7 +317,9 @@ private:
     uint8_t closing_;
     uint8_t attached_;
     struct DijunParcelOps ops_;
-    std::vector<DijunSurfaceBufferSlot> slots_;
+    std::vector<CachedSlotEntry> slots_;
+    uint64_t mmap_hit_count_;
+    uint64_t mmap_miss_count_;
 };
 
 } // namespace Camera

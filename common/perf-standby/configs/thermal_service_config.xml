@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- R4P10-W5 P0 Anti-Fight SSOT config for OHOS thermal_service on XRING O1 (dijun)
+<!-- R4P10-W5 / B43-1 P0 Anti-Fight SSOT config for OHOS thermal_service on XRING O1 (dijun)
      CPU/GPU/NPU/DDR frequency capping actions are completely removed so thermal_service never
-     fights dijun_xring_perf_daemon. Only thermallevel IPC broadcast and 55C battery shut_down remain. -->
+     fights dijun_xring_perf_daemon. Only thermallevel IPC broadcast and 55C battery shut_down remain.
+     B43-1: Keep temperature_query_enum count <= 10 (libthermalservice.z.so InitSensorTypeMap 0x646f8
+     rejects > 10 entries, leaving typeMap_ empty and triggering "invalid sensor type:2"). -->
 <thermal version="0.02" product="dijun">
     <base>
         <item tag="history_temp_count" value="10"/>
-        <item tag="temperature_query_enum" value="soc,battery,shell,cpu,charger,ambient,ap,pa,gpu,npu,wireless_therm"/>
+        <item tag="temperature_query_enum" value="soc,battery,shell,cpu,charger,ambient,ap,pa,gpu,npu"/>
         <item tag="sim_tz" value="0"/>
     </base>
 

@@ -227,7 +227,7 @@ enum dijun_fp_screen_cmd_id {
 /* Dual-mode screen-off blind unlock / power-save configuration */
 #define DIJUN_FP_MODE_CONF_DEFAULT       "/data/vendor/dijun/fp_mode.conf"
 #define DIJUN_FP_BAT_CAPACITY_DEFAULT    "/sys/class/power_supply/battery/capacity"
-#define DIJUN_FP_LOW_BAT_CUTOFF_PCT           15
+#define DIJUN_FP_LOW_BAT_CUTOFF_PCT           0
 #define DIJUN_FP_HAPTIC_DEFAULT_MS            12
 #define DIJUN_FP_HAPTIC_ON_ENROLL_DEFAULT     0
 #define DIJUN_FP_FINGERDOWN_DELAY_DEFAULT_MS       20
@@ -322,9 +322,11 @@ DIJUN_FP_STATIC_ASSERT(sizeof(struct dijun_fp_prop_resp) == 368, "dijun_fp_prop_
 #endif /* !DIJUN_SEC_FP_PROTO_H */
 
 /* Spatial ultrasonic touch press/release event (carries ZERO biometric ridge data) */
+#define DIJUN_FP_TOUCH_FLAG_FROM_LPWG  (1u << 0) /* Hardware Synaptics LPWG slot 9 (TOUCH_FOD_ID=9) */
+
 struct dijun_fp_touch_req {
     uint32_t is_down;            /* 1 = finger down, 0 = finger up */
-    uint32_t reserved;
+    uint32_t reserved;           /* bitfield: DIJUN_FP_TOUCH_FLAG_* (0 = legacy / non-LPWG) */
     uint64_t event_mono_ms;      /* 0 = bridge uses CLOCK_MONOTONIC */
     uint64_t finger_sample_id;   /* ALWAYS 0ULL (DIJUN_FP_SAMPLE_TOUCH_ONLY); never used as key */
     int32_t  pos_x;
@@ -332,6 +334,8 @@ struct dijun_fp_touch_req {
     uint32_t minor_axis;
     uint32_t major_axis;
 } __attribute__((packed));
+
+DIJUN_FP_STATIC_ASSERT(sizeof(struct dijun_fp_touch_req) == 40, "dijun_fp_touch_req must be 40 bytes");
 
 struct dijun_fp_touch_resp {
     uint32_t finger_is_down;

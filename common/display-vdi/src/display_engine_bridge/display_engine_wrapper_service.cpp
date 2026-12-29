@@ -24,6 +24,7 @@ constexpr int32_t kMaxEffectExtSize = 20000;
 
 pthread_mutex_t g_color_mu = PTHREAD_MUTEX_INITIALIZER;
 dijun_color_pipeline g_color_pipe{};
+dijun_de_mi_disp_policy_cache g_mi_disp_policy{};
 
 using HiLogPrintFn = int (*)(int, int, unsigned int, const char *, const char *, ...);
 
@@ -135,12 +136,18 @@ int32_t DisplayEngineWrapperService::Init()
 
 int32_t DisplayEngineWrapperService::GetSupported(int32_t feature)
 {
+	static uint32_t s_overrideLoggedMask = 0u;
 	if (impl_ == nullptr)
 		return -1;
+	if (feature == DIJUN_DE_FEATURE_MI_DISP_CTRL || feature == DIJUN_DE_FEATURE_AMBIENT_CCT)
+		return 1;
 	int32_t rc = impl_->GetSupported(feature);
 	if ((feature == DIJUN_DE_FEATURE_GMP || feature == DIJUN_DE_FEATURE_XCC) && rc <= 0) {
-		DeHiLogMirror(4, 500u, "get-supported feat=%d backend=%d -> 1",
-			static_cast<int>(feature), static_cast<int>(rc));
+		const uint32_t bit = (feature == DIJUN_DE_FEATURE_GMP) ? 1u : 2u;
+		if ((__atomic_fetch_or(&s_overrideLoggedMask, bit, __ATOMIC_RELAXED) & bit) == 0u) {
+			DeHiLogMirror(5, 0u, "get-supported feat=%d backend=%d -> 1",
+				static_cast<int>(feature), static_cast<int>(rc));
+		}
 		return 1;
 	}
 	return rc;
@@ -157,6 +164,43 @@ int32_t DisplayEngineWrapperService::SetHardwareEffect(int32_t feature, int32_t 
 	int publishRc = 0;
 	int ipcRc = 0;
 	dijun_color_effect_state st{};
+
+	if (feature == DIJUN_DE_FEATURE_MI_DISP_CTRL) {
+		pthread_mutex_lock(&g_color_mu);
+		if (!g_mi_disp_policy.initialized)
+			dijun_de_mi_disp_policy_init(&g_mi_disp_policy);
+		const dijun_de_mi_disp_policy_cache snap = g_mi_disp_policy;
+		handled = dijun_de_mi_disp_policy_apply(&g_mi_disp_policy, mode,
+			data.empty() ? nullptr : data.data(), data.size(), &changed);
+		if (handled < 0) {
+			g_mi_disp_policy = snap;
+		} else if (handled > 0 && changed != 0) {
+			publishRc = dijun_de_mi_disp_policy_publish_and_notify(&g_mi_disp_policy,
+				nullptr, nullptr, &ipcRc);
+			if (publishRc != 0)
+				g_mi_disp_policy = snap;
+		}
+		pthread_mutex_unlock(&g_color_mu);
+		if (handled <= 0 || publishRc != 0)
+			return -1;
+		return 0;
+	}
+
+	if (feature == DIJUN_DE_FEATURE_AMBIENT_CCT) {
+		if (data.size() < 8u)
+			return -1;
+		uint32_t cct_k = 0u;
+		uint32_t lux = 0u;
+		uint64_t ts_ns = 0ull;
+		std::memcpy(&cct_k, data.data(), sizeof(cct_k));
+		std::memcpy(&lux, data.data() + 4u, sizeof(lux));
+		if (data.size() >= 16u)
+			std::memcpy(&ts_ns, data.data() + 8u, sizeof(ts_ns));
+		if (cct_k < 2000u || cct_k > 12000u || lux > 200000u)
+			return -1;
+		(void)dijun_de_notify_ambient_cct_ipc(cct_k, lux, ts_ns, nullptr);
+		return 0;
+	}
 
 	if (feature == DIJUN_DE_FEATURE_GMP || feature == DIJUN_DE_FEATURE_XCC) {
 		bool retriedIpc = false;
@@ -187,10 +231,18 @@ int32_t DisplayEngineWrapperService::SetHardwareEffect(int32_t feature, int32_t 
 		pthread_mutex_unlock(&g_color_mu);
 
 		if (handled > 0 && changed != 0) {
-			DeHiLogMirror(4, 100u,
-				"set-effect feat=%d mode=0x%x len=%zu seq=%u flags=0x%x pub=%d ipc=%d diag=[%d,%d,%d]",
+			/*
+			 * Deduplicated W-level (5) receipt on real mode/matrix changes only
+			 * (changed == 0 is already suppressed so repeated identical frames
+			 * produce zero log spam while Standard/Vivid/ColorTemp transitions
+			 * always appear in live C02515 hilog).
+			 */
+			DeHiLogMirror(5, 0u,
+				"set-effect feat=%d mode=0x%x len=%zu seq=%u flags=0x%x gmp=0x%x xcc=0x%x pub=%d ipc=%d diag=[%d,%d,%d]",
 				static_cast<int>(feature), static_cast<unsigned>(mode), data.size(),
 				static_cast<unsigned>(st.seq), static_cast<unsigned>(st.flags),
+				static_cast<unsigned>(st.color_mode),
+				static_cast<unsigned>(st.xcc_mode),
 				publishRc, ipcRc,
 				static_cast<int>(st.matrix[0]),
 				static_cast<int>(st.matrix[4]),
@@ -201,7 +253,7 @@ int32_t DisplayEngineWrapperService::SetHardwareEffect(int32_t feature, int32_t 
 				static_cast<int>(feature), static_cast<unsigned>(mode),
 				data.size(), handled);
 		} else if (retriedIpc) {
-			DeHiLogMirror(4, 200u,
+			DeHiLogMirror(5, 200u,
 				"set-effect retry-ipc feat=%d mode=0x%x seq=%u ipc=%d",
 				static_cast<int>(feature), static_cast<unsigned>(mode),
 				static_cast<unsigned>(retrySeq), ipcRc);
@@ -281,6 +333,7 @@ extern "C" void dijun_de_wrapper_test_reset(void)
 {
 	pthread_mutex_lock(&g_color_mu);
 	dijun_color_pipeline_init(&g_color_pipe);
+	dijun_de_mi_disp_policy_init(&g_mi_disp_policy);
 	pthread_mutex_unlock(&g_color_mu);
 }
 #endif

@@ -253,7 +253,6 @@
                 <App name="com.dijun.hyperperks" strategy="32"/>
                 <App name="com.dijun.linux.viewport" strategy="32"/>
                 <App name="com.dijun.pcdesktop" strategy="32"/>
-                <App name="com.dijun.agent" strategy="32"/>
                 <App name="com.dijun.euicclpa" strategy="32"/>
                 <App name="com.dijun.torchpanel" strategy="32"/>
                 <App name="com.tencent.wechat" strategy="32"/>

@@ -767,7 +767,7 @@ static void test_t3_anti_poison_and_bridge_s1(const char *wd, const char *bridge
     snprintf(wpath, sizeof(wpath), "%s/wifi.txt", dir);
     snprintf(cpath, sizeof(cpath), "%s/cache.bin", dir);
     snprintf(ppath, sizeof(ppath), "%s/priv.conf", dir);
-    CHECK(write_text_file(wpath, "aa:bb:cc:dd:ee:01,-55,5180\naa:bb:cc:dd:ee:02,-62,5200\n") == 0,
+    CHECK(write_text_file(wpath, "00:bb:cc:dd:ee:01,-55,5180\n00:bb:cc:dd:ee:02,-62,5200\n") == 0,
           "T3A: write wifi scan");
     CHECK(write_text_file(ppath, "offline_privacy_mode=0\n") == 0, "T3A: write priv");
 
@@ -928,10 +928,10 @@ static void test_t3_anti_poison_and_bridge_s1(const char *wd, const char *bridge
         }
     }
 
-    CHECK(loc_cnt >= 1, "T3B: received IP fallback location after HW-first window");
+    CHECK(loc_cnt == 0, "T3B: W4 <150m gate blocks coarse IP fallback from fake HW EVT_LOCATION");
     CHECK(early_nlp == 0, "T3B: HW-first window withheld premature 0ms NLP emission");
-    CHECK(got_acc >= 5000.0f && got_acc <= 25000.0f,
-          "T3B: emitted IP location carries honest 5000..25000m accuracy");
+    CHECK(got_acc == 0.0f,
+          "T3B: zero coarse IP accuracy emitted over HW EVT_LOCATION");
     CHECK(nmea_cnt == 0, "T3B: ZERO fake 6-SV $GNGGA/$GNRMC emitted for NLP fix");
     CHECK(atomic_load(&ms.inject_loc_cnt) == 0,
           "T3B: P0-A blocked 100% of DIJUN_NLP_SRC_IP from hal2mnl 106 (INJECT_LOCATION)!");

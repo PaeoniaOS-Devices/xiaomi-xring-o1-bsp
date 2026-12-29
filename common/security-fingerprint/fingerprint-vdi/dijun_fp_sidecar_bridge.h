@@ -28,7 +28,7 @@ extern "C" {
 
 struct dijun_fp_mode_state {
     int32_t configured_blind_unlock; /* 1 = screen-off blind unlock, 0 = power-save screen-on only */
-    int32_t low_bat_cutoff_pct;      /* default 15% */
+    int32_t low_bat_cutoff_pct;      /* default 0 (disabled; 1..80 opt-in) */
     int32_t haptic_ms;               /* default 12ms CS40L26A micro-click */
     int32_t battery_soc_pct;         /* -1 if battery node unavailable */
     bool    effective_blind_unlock;  /* true iff configured == 1 && (soc < 0 || soc >= cutoff) */
@@ -46,7 +46,7 @@ struct dijun_fp_bridge_cfg {
     const char *fp_mode_conf_path;
     const char *battery_cap_path;
     uint32_t    long_press_ms;
-    int32_t     low_bat_cutoff_pct;      /* 0 = default DIJUN_FP_LOW_BAT_CUTOFF_PCT (15) */
+    int32_t     low_bat_cutoff_pct;      /* 0 = disabled (default DIJUN_FP_LOW_BAT_CUTOFF_PCT=0); 1..80 opt-in */
     int32_t     sensor_y_permil_override;/* 0 = default DIJUN_FP_SENSOR_CENTER_Y_PERMIL (782) */
     bool        allow_self_uid;
     bool        enable_long_press_wheel; /* Default false (ROADMAP v2.1 5.2 Suspended Pool 5) */
@@ -90,6 +90,14 @@ bool dijun_fp_is_container_payment_session(bool host_unlocked,
                                            int32_t screen_state,
                                            bool anco_fg_active,
                                            bool lease_active);
+bool dijun_fp_read_prox_occluded(const char *smart_aod_state_path);
+bool dijun_fp_should_publish_speculative_early_preon(uint32_t enrolled_cnt,
+                                                     bool active_op,
+                                                     uint16_t op_kind,
+                                                     bool locked_out,
+                                                     int32_t screen_state,
+                                                     bool blind_unlock_effective,
+                                                     bool prox_occluded);
 
 #ifdef DIJUN_HOST_TEST_BUILD
 /* Test-only atomic clock offset (ms) for deterministic 30s lockout expiry & coldboot tests. */

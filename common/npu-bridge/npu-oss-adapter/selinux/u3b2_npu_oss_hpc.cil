@@ -38,8 +38,7 @@
 (allow dijun_sidecar_bridge hiaiserver_40 (fd (use)))
 (allow dijun_sidecar_bridge dijun_m4_param (file (getattr map open read)))
 (allow dijun_sidecar_bridge dev_parameters_file_40 (file (getattr map open read)))
-(allow dijun_sidecar_bridge vendor_etc_file_40 (dir (getattr open read search)))
-(allow dijun_sidecar_bridge vendor_etc_file_40 (file (getattr map open read)))
+;; Note: dijun_sidecar_bridge -> vendor_etc_file_40 (dir/file RO) is covered by offline_ocr_selinux_delta.cil.
 
 ;; 4. PID 1 init_40 direct reversible launch & graceful SIGTERM lifecycle for
 ;;    dijun_npu_oss / dijun_npu_oss_fallback (init.dijun.npu_oss.cfg).

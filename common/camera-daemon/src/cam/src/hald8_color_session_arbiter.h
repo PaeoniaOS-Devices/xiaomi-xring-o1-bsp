@@ -59,6 +59,10 @@ struct dijun_hald8_color_arb_stats {
     uint32_t gallery_copy_fallbacks;
     uint64_t last_handover_us;
     uint64_t max_handover_us;
+    uint64_t last_yield_handover_us;
+    uint64_t max_yield_handover_us;
+    uint32_t handover_budget_ms;
+    uint32_t handover_budget_exceeded_count;
     uint64_t last_gallery_sync_us;
     uint64_t max_gallery_sync_us;
     char     active_package[64];
@@ -102,6 +106,7 @@ public:
      * or if preempted by native cellular video call (0x8400). */
     void NotifyScreenState(bool screen_on, uint64_t now_mono_ms = 0ULL);
     int Tick(uint64_t now_mono_ms = 0ULL);
+    void SetHandoverBudgetMs(uint32_t budget_ms);
 
     /* Drain pending inotify events + scan `shared_dcim_dir` once for zero-copy hardlink sync */
     int SyncGalleryOnce();

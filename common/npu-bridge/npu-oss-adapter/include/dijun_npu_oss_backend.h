@@ -27,7 +27,10 @@
 extern "C" {
 #endif
 
-#define DIJUN_NPU_OSS_ADAPTER_VERSION "1.0.0-u3b2"
+#define DIJUN_NPU_OSS_ADAPTER_VERSION "1.1.0-p2-2"
+
+#define DIJUN_NPU_INFER_F_USE_OCM     (1u << 8)
+#define DIJUN_NPU_OSS_OCM_DEFAULT_BYTES 4096u
 
 #define DIJUN_NPU_OSS_MAX_IN_TENSORS   8u
 #define DIJUN_NPU_OSS_MAX_OUT_TENSORS  8u
@@ -68,6 +71,15 @@ enum dijun_npu_exec_route {
     DIJUN_NPU_ROUTE_STOCK              = 1u,
     DIJUN_NPU_ROUTE_OSS_DIRECT         = 2u,
     DIJUN_NPU_ROUTE_OSS_FALLBACK_STOCK = 3u
+};
+
+/* Sanitized structured fallback reason (zero host paths, pointers, or user data). */
+enum dijun_npu_fallback_reason {
+    DIJUN_NPU_FB_NONE                 = 0u,
+    DIJUN_NPU_FB_UNSUPPORTED_OP       = 1u,
+    DIJUN_NPU_FB_UNSUPPORTED_NBG_VER  = 2u,
+    DIJUN_NPU_FB_ENGINE_UNCOMPILED    = 3u,
+    DIJUN_NPU_FB_DEV_NODE_UNAVAILABLE = 4u
 };
 
 /* Controlled switch configuration (default: oss_backend=0, fallback_stock=1). */
@@ -125,6 +137,10 @@ struct dijun_npu_oss_exec_res {
     uint64_t hw_time_us;
 };
 
+struct dijun_npu_ocm_pool;
+struct dijun_npu_ocm_lease;
+struct dijun_vdsp_pil_ctx;
+
 /* Injectable pure open-source VIP9000 engine vtable (bound to libxring_npu_nnrt). */
 struct dijun_npu_oss_ops {
     void *ctx;
@@ -141,6 +157,24 @@ struct dijun_npu_oss_ops {
                        uint32_t num_outputs,
                        const struct dijun_npu_oss_out_slice *outputs,
                        struct dijun_npu_oss_exec_res *out_res);
+    /* Optional real NPU-domain OCM data-plane hooks (required when
+     * DIJUN_NPU_INFER_F_USE_OCM is set; avoids dummy rpmsg_fd=-1 churn). */
+    int (*get_ocm_ctx_fn)(void *ctx,
+                          int32_t *out_rpmsg_fd,
+                          int32_t *out_heap_idr,
+                          int32_t *out_iommu_prot);
+    int (*exec_nbg_ocm_fn)(void *ctx,
+                           const uint8_t *nbg_buf, size_t nbg_len,
+                           enum dijun_npu_oss_perf_level perf_level,
+                           uint32_t priority,
+                           uint32_t ddr_freq_mhz,
+                           uint32_t num_inputs,
+                           const struct dijun_npu_oss_io_slice *inputs,
+                           uint32_t num_outputs,
+                           const struct dijun_npu_oss_out_slice *outputs,
+                           int32_t rpmsg_fd,
+                           const struct dijun_npu_ocm_lease *ocm_lease,
+                           struct dijun_npu_oss_exec_res *out_res);
     int (*set_freq_fn)(void *ctx, enum dijun_npu_oss_perf_level perf_level,
                        uint32_t explicit_hz, uint32_t *out_applied_hz);
     int (*release_idle_fn)(void *ctx, bool force_now, bool *out_released);
@@ -178,6 +212,8 @@ struct dijun_npu_dual_cfg {
     bool                        has_explicit_switch; /* false -> default STOCK_ONLY */
     struct dijun_npu_oss_ops    oss_ops;
     struct dijun_npu_stock_ops  stock_ops;
+    struct dijun_npu_ocm_pool  *ocm_pool;            /* optional borrowed OCM tracker (caller owns) */
+    struct dijun_vdsp_pil_ctx  *vdsp_pil;            /* optional borrowed VDSP PIL ctx (caller owns) */
     uint32_t                    idle_grace_ms;       /* 0 -> default 1000 ms */
     bool                        allow_any_hw_target; /* false in production (0x1000002B only) */
 };
@@ -209,6 +245,8 @@ struct dijun_npu_dual_load_resp {
     uint32_t backend_hw;
     uint32_t oss_supported;
     int32_t  oss_support_rc;
+    enum dijun_npu_fallback_reason fallback_reason;
+    char     fallback_reason_tag[64];
 };
 
 struct dijun_npu_dual_infer_req {
@@ -241,8 +279,13 @@ struct dijun_npu_dual_infer_resp {
     uint64_t                  hw_time_us;
     bool                      ts_hw_fallback_used;
     uint32_t                  out_tensor_bytes[DIJUN_NPU_OSS_MAX_OUT_TENSORS];
+    enum dijun_npu_fallback_reason fallback_reason;
+    char                      fallback_reason_tag[64];
+    uint32_t                  ocm_idr_used;
+    uint64_t                  ocm_alloc_gen;
 };
 
+/* Legacy wire-compatible 64 B telemetry struct for OP_GET_STATS (0x0103). */
 struct dijun_npu_dual_stats {
     enum dijun_npu_backend_mode current_mode;
     uint64_t                    stock_calls;
@@ -254,6 +297,39 @@ struct dijun_npu_dual_stats {
     uint32_t                    active_models;
     uint32_t                    mode_switches;
 };
+
+/* Extended P2-2 telemetry struct served on OP_GET_DUAL_EXT_STATS (0x0104). */
+struct dijun_npu_dual_ext_stats {
+    uint32_t                       struct_version;
+    uint32_t                       struct_size;
+    enum dijun_npu_fallback_reason last_fallback_reason_code;
+    int32_t                        last_fallback_err;
+    uint32_t                       last_fallback_nbg_ver;
+    uint32_t                       reserved0;
+    char                           last_fallback_reason[96];
+    uint32_t                       ocm_active_leases;
+    uint32_t                       ocm_used_bytes;
+    uint32_t                       ocm_power_votes;
+    uint32_t                       ocm_open_fds;
+    uint64_t                       ocm_alloc_calls;
+    uint64_t                       ocm_return_calls;
+    uint64_t                       ocm_aba_rejects;
+    uint64_t                       ocm_unaligned_rejects;
+    uint64_t                       ocm_collision_rejects;
+    uint32_t                       vdsp_pil_active_plugins;
+    uint32_t                       vdsp_pil_active_maps;
+    uint64_t                       vdsp_pil_load_calls;
+    uint64_t                       vdsp_pil_exec_calls;
+    uint64_t                       vdsp_pil_unload_calls;
+    uint64_t                       vdsp_pil_siblings_retired;
+};
+
+#define DIJUN_NPU_DUAL_EXT_STATS_VERSION 1u
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct dijun_npu_dual_stats) == 64u, "dual_stats == 64B");
+_Static_assert(sizeof(struct dijun_npu_dual_ext_stats) == 216u, "dual_ext_stats == 216B");
+#endif
 
 /* OpenHarmony NNRT HDI v2.1 capability summary exposed by the dual adapter. */
 struct dijun_npu_dual_nnrt_caps {
@@ -283,10 +359,16 @@ enum dijun_npu_backend_mode dijun_npu_switch_to_mode(struct dijun_npu_switch_cfg
 struct dijun_npu_switch_cfg dijun_npu_mode_to_switch(enum dijun_npu_backend_mode mode);
 const char *dijun_npu_mode_name(enum dijun_npu_backend_mode mode);
 const char *dijun_npu_route_name(enum dijun_npu_exec_route route);
+const char *dijun_npu_fallback_reason_name(enum dijun_npu_fallback_reason reason);
+int dijun_npu_switch_parse_mode_str(const char *s,
+                                    enum dijun_npu_backend_mode *out_mode);
 int dijun_npu_switch_parse_buffer(const char *buf, size_t len,
                                   struct dijun_npu_switch_cfg *out_sw);
 int dijun_npu_switch_load_file(const char *path,
                                struct dijun_npu_switch_cfg *out_sw);
+int dijun_npu_switch_resolve(const char *cfg_path,
+                             const char *prop_value,
+                             struct dijun_npu_switch_cfg *out_sw);
 
 /* OPP & DDR frequency table helpers (aligned to OS4 & #255). */
 uint32_t dijun_npu_oss_perf_to_mhz(enum dijun_npu_oss_perf_level lvl);
@@ -351,6 +433,9 @@ int dijun_npu_stock_bind_unix_proxy(const char *stock_sock_path,
 
 int dijun_npu_dual_get_stats(struct dijun_npu_dual_ctx *ctx,
                              struct dijun_npu_dual_stats *out_stats);
+int dijun_npu_dual_get_ext_stats(struct dijun_npu_dual_ctx *ctx,
+                                 struct dijun_npu_dual_ext_stats *out_ext);
+bool dijun_npu_dual_is_idle_clean(struct dijun_npu_dual_ctx *ctx);
 
 /* OpenHarmony NNRT HDI v2.1 helpers. */
 int dijun_npu_dual_nnrt_query_caps(struct dijun_npu_dual_ctx *ctx,

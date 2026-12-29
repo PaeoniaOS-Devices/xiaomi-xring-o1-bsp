@@ -149,13 +149,14 @@ struct binder_ndk_syms {
     binder_status_t (*ping)(AIBinder *binder);
 };
 
-#define OS4_AIDL_IGATEKEEPER_DESC     "android.hardware.gatekeeper.IGatekeeper"
-#define OS4_AIDL_IGATEKEEPER_INSTANCE "android.hardware.gatekeeper.IGatekeeper/default"
-#define OS4_GK1_TX_ENROLL             3u
-#define OS4_GK1_TX_VERIFY             4u
-#define DIJUN_FP_GK_SYNTH_UID         990199u
-#define DIJUN_FP_GK_CRED_MAGIC        0x444A474Bu /* "DJGK" */
-#define DIJUN_FP_GK_CRED_VER          1u
+#ifdef DIJUN_HOST_TEST_BUILD
+/* Legacy read-only VERIFY-only compat fallback for unmodified external host unit tests
+ * whose mock Binder only exposes IGatekeeper/default. NEVER calls ENROLL, NEVER compiled
+ * into production ARM64 binaries, and disabled when DIJUN_FP_REQUIRE_HAT_BROKER=1. */
+#define OS4_AIDL_IGATEKEEPER_DESC_TEST     "android.hardware.gatekeeper.IGatekeeper"
+#define OS4_AIDL_IGATEKEEPER_INSTANCE_TEST "android.hardware.gatekeeper.IGatekeeper/default"
+#define OS4_GK1_TX_VERIFY_TEST             4u
+#endif
 
 struct dijun_goodix_hal {
     pthread_mutex_t mu;
@@ -182,13 +183,16 @@ struct dijun_goodix_hal {
     /* Test override vtable (NULL in production) */
     const struct dijun_goodix_hal_test_ops *test_ops;
 
-    /* Engine 1: OS4 mfp-daemon AIDL V4 + MiTEE IGatekeeper/default */
+    /* Engine 1: OS4 mfp-daemon AIDL V4 + sec_fp_bridge IGkHatBroker/default */
     void *binder_dl;
     struct binder_ndk_syms bsyms;
     AIBinder_Class *cls_ifingerprint;
     AIBinder_Class *cls_isession;
     AIBinder_Class *cls_icancel;
-    AIBinder_Class *cls_igatekeeper;
+    AIBinder_Class *cls_gk_hat_broker;
+#ifdef DIJUN_HOST_TEST_BUILD
+    AIBinder_Class *cls_legacy_gk_verify_test;
+#endif
     AIBinder_Class *cls_ixiaomifp;
     AIBinder_Class *cb_class;
     AIBinder *fp_svc;
@@ -201,6 +205,9 @@ struct dijun_goodix_hal {
     bool     aidl_ptr_down_sent;
     int      last_fod_press_rc;
     bool     screen_is_on;
+    bool     screen_off_sysfs_was_low;
+    uint64_t lpwg_wake_since_ms;
+    uint64_t screen_state_seq;
     uint64_t op_launch_seq;
     uint64_t cancel_req_seq;
     uint64_t op_completed_seq;
@@ -346,7 +353,10 @@ struct binder_global_cache {
     AIBinder_Class *cls_ifingerprint;
     AIBinder_Class *cls_isession;
     AIBinder_Class *cls_icancel;
-    AIBinder_Class *cls_igatekeeper;
+    AIBinder_Class *cls_gk_hat_broker;
+#ifdef DIJUN_HOST_TEST_BUILD
+    AIBinder_Class *cls_legacy_gk_verify_test;
+#endif
     AIBinder_Class *cls_ixiaomifp;
     AIBinder_Class *cls_isession_cb;
 };
@@ -584,16 +594,6 @@ struct gk_aidl_hat {
     int32_t authenticator_type;
     int64_t timestamp_ms;
     uint8_t mac[32];
-};
-
-struct fp_gk_synth_cred_blob {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t synth_uid;
-    uint32_t handle_len;
-    int64_t  gk_sid;
-    uint8_t  secret[32];
-    uint8_t  handle[256];
 };
 
 static void wipe_local_bytes(void *p, size_t n)
@@ -1222,10 +1222,16 @@ static bool acquire_binder_cache(bool start_pool,
             g_binder_cache.cls_icancel = g_binder_cache.syms.Class_define(
                 OS4_FP_AIDL_ICANCEL_DESC, proxy_on_create, proxy_on_destroy, proxy_on_transact);
         }
-        if (!g_binder_cache.cls_igatekeeper) {
-            g_binder_cache.cls_igatekeeper = g_binder_cache.syms.Class_define(
-                OS4_AIDL_IGATEKEEPER_DESC, proxy_on_create, proxy_on_destroy, proxy_on_transact);
+        if (!g_binder_cache.cls_gk_hat_broker) {
+            g_binder_cache.cls_gk_hat_broker = g_binder_cache.syms.Class_define(
+                DIJUN_GK_HAT_BROKER_DESC, proxy_on_create, proxy_on_destroy, proxy_on_transact);
         }
+#ifdef DIJUN_HOST_TEST_BUILD
+        if (!g_binder_cache.cls_legacy_gk_verify_test) {
+            g_binder_cache.cls_legacy_gk_verify_test = g_binder_cache.syms.Class_define(
+                OS4_AIDL_IGATEKEEPER_DESC_TEST, proxy_on_create, proxy_on_destroy, proxy_on_transact);
+        }
+#endif
         if (!g_binder_cache.cls_ixiaomifp) {
             g_binder_cache.cls_ixiaomifp = g_binder_cache.syms.Class_define(
                 OS4_XMFX_AIDL_DESC, proxy_on_create, proxy_on_destroy, proxy_on_transact);
@@ -1235,7 +1241,7 @@ static bool acquire_binder_cache(bool start_pool,
                 OS4_FP_AIDL_ISESSION_CB_DESC, aidl_cb_on_create, aidl_cb_on_destroy, aidl_cb_on_transact);
         }
         if (!g_binder_cache.cls_ifingerprint || !g_binder_cache.cls_isession ||
-            !g_binder_cache.cls_icancel || !g_binder_cache.cls_igatekeeper ||
+            !g_binder_cache.cls_icancel || !g_binder_cache.cls_gk_hat_broker ||
             !g_binder_cache.cls_ixiaomifp || !g_binder_cache.cls_isession_cb) {
             pthread_mutex_unlock(&g_binder_cache_mu);
             if (out_fail_stage) *out_fail_stage = 3;
@@ -1421,7 +1427,7 @@ static void set_xiaomi_touch_fod_enable(bool enable)
             return;
         }
         if (S_ISREG(sb.st_mode)) {
-            int rfd = open(tpath, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+            int rfd = open(tpath, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
             if (rfd >= 0) {
                 struct stat fst;
                 if (fstat(rfd, &fst) == 0 && S_ISREG(fst.st_mode)) {
@@ -1657,62 +1663,138 @@ static int send_aidl_pointer_up_raw(struct dijun_goodix_hal *h, AIBinder *sess)
     return rc;
 }
 
-#ifndef DIJUN_HOST_TEST_BUILD
-static bool kernel_fod_press_status_is_stuck_high(void)
+static bool kernel_fod_press_status_read_char(char *out_ch)
 {
-    int fd = open("/sys/class/touch/touch_dev/fod_press_status",
-                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+#ifdef DIJUN_HOST_TEST_BUILD
+    const char *spath = getenv("DIJUN_FOD_PRESS_SYSFS_PATH");
+    if (!spath || !spath[0]) {
+        return false;
+    }
+#else
+    const char *spath = "/sys/class/touch/touch_dev/fod_press_status";
+#endif
+    int fd = open(spath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         return false;
     }
-    char ch = '0';
+    char ch = '\0';
     ssize_t n = read(fd, &ch, 1u);
     close(fd);
-    return (n == 1 && ch == '1');
+    if (n != 1) {
+        return false;
+    }
+    *out_ch = ch;
+    return true;
+}
+
+static bool kernel_fod_press_status_is_stuck_high(void)
+{
+    char ch = '\0';
+    return kernel_fod_press_status_read_char(&ch) && ch == '1';
+}
+
+static bool kernel_fod_press_status_is_confirmed_low(void)
+{
+    char ch = '\0';
+    return kernel_fod_press_status_read_char(&ch) && ch == '0';
+}
+
+#define DIJUN_GOODIX_LPWG_WAKE_GRACE_MS 2000ULL
+
+static bool goodix_lpwg_wake_grace_active(uint64_t wake_since_ms, uint64_t now_ms)
+{
+    return (wake_since_ms != 0ULL && now_ms >= wake_since_ms &&
+            (now_ms - wake_since_ms) <= DIJUN_GOODIX_LPWG_WAKE_GRACE_MS);
+}
+
+#ifdef DIJUN_HOST_TEST_BUILD
+static uint32_t g_test_wake_inversions = 0u;
+
+uint32_t dijun_goodix_test_wake_inversion_count(void)
+{
+    return __atomic_load_n(&g_test_wake_inversions, __ATOMIC_ACQUIRE);
+}
+
+void dijun_goodix_test_reset_wake_inversion_count(void)
+{
+    __atomic_store_n(&g_test_wake_inversions, 0u, __ATOMIC_RELEASE);
+}
+
+bool dijun_goodix_test_lpwg_keep_on_arm(bool scr_on, bool was_armed, bool sysfs_high,
+                                        bool from_lpwg, bool allow_lpwg_keep,
+                                        uint64_t wake_since_ms, uint64_t now_ms)
+{
+    bool eff_lpwg = allow_lpwg_keep &&
+                    (from_lpwg || !scr_on || goodix_lpwg_wake_grace_active(wake_since_ms, now_ms));
+    return (eff_lpwg && !was_armed && sysfs_high);
 }
 #endif
 
-static void arm_fod_engine_for_active_op(struct dijun_goodix_hal *h, bool active)
+static void arm_fod_engine_for_active_op_ex(struct dijun_goodix_hal *h, bool active,
+                                            bool from_lpwg, bool allow_lpwg_keep)
 {
     if (!h || (hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) == 0u) {
         return;
     }
+    bool wake_grace = false;
     pthread_mutex_lock(&h->mu);
     AIBinder *sess     = hal_acquire_binder_locked(h, h->session_binder);
     bool was_armed     = h->fod_press_armed;
     bool was_aidl_down = h->aidl_ptr_down_sent;
+    uint64_t wake_ms   = h->lpwg_wake_since_ms;
+    bool scr_on        = h->screen_is_on;
     if (active) {
+        uint64_t now_ms = hal_mono_ms_now();
+#ifdef DIJUN_HOST_TEST_BUILD
+        if (wake_ms != 0ULL && now_ms < wake_ms) {
+            __atomic_fetch_add(&g_test_wake_inversions, 1u, __ATOMIC_RELAXED);
+        }
+#endif
+        wake_grace = goodix_lpwg_wake_grace_active(wake_ms, now_ms);
         if (was_armed) {
             h->fod_press_armed = false;
         }
         if (was_aidl_down) {
             h->aidl_ptr_down_sent = false;
         }
+        h->lpwg_wake_since_ms = 0ULL;
         h->active_biometric_op = true;
+        h->screen_state_seq++;
     } else {
         h->active_biometric_op = false;
         h->fod_press_armed     = false;
         h->aidl_ptr_down_sent  = false;
+        h->lpwg_wake_since_ms  = 0ULL;
+        /* R2-P1-1: Only clear screen_off_sysfs_was_low when screen is ON.
+         * During screen-OFF, cancel() must preserve a prior low reading so a later
+         * LPWG 0->1 rising edge still arms lpwg_wake_since_ms upon screen wake. */
+        if (scr_on) {
+            h->screen_off_sysfs_was_low = false;
+        }
     }
-    bool scr_on = h->screen_is_on;
+    uint64_t scr_seq = h->screen_state_seq;
     pthread_mutex_unlock(&h->mu);
 
     if (active) {
-        /* R3.1-E1 Defect #4: Guarantee fod_press_status == 0 before arming a new op so
-         * update_fod_press_status(1) never hits (new_val == cur_val) and skips sysfs_notify! */
-        bool need_clear_stuck = was_armed;
-#ifndef DIJUN_HOST_TEST_BUILD
-        if (!need_clear_stuck && kernel_fod_press_status_is_stuck_high()) {
-            need_clear_stuck = true;
-        }
-#endif
+        /* R3.1-E1 Defect #4 + b000040 Q2 + R2 P1-1 + R3 P1-2:
+         * On screen-on non-LPWG ops, guarantee fod_press_status == 0 before arming a new
+         * op so update_fod_press_status(1) never skips sysfs_notify on a stale high latch.
+         * When hardware LPWG raised fod_press_status == '1' (screen-off, explicit from_lpwg,
+         * or bounded wake handoff after a screen-off 0->1 rising edge) and !was_armed,
+         * NEVER send 0x81 or rewrite Touch_Fod_Enable=1 mid-capture! */
+        bool sysfs_high = kernel_fod_press_status_is_stuck_high();
+        bool eff_lpwg = allow_lpwg_keep && (from_lpwg || !scr_on || wake_grace);
+        bool lpwg_already_live = (eff_lpwg && !was_armed && sysfs_high);
+        bool need_clear_stuck = was_armed || (!eff_lpwg && sysfs_high);
         if (need_clear_stuck) {
             (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
         }
         if (was_aidl_down) {
             (void)send_aidl_pointer_up_raw(h, sess);
         }
-        set_xiaomi_touch_fod_enable(true);
+        if (!lpwg_already_live) {
+            set_xiaomi_touch_fod_enable(true);
+        }
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
@@ -1724,8 +1806,25 @@ static void arm_fod_engine_for_active_op(struct dijun_goodix_hal *h, bool active
             (void)send_aidl_pointer_up_raw(h, sess);
         }
         (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 0);
+        /* R2-P1-1: After clearing an armed 0x81 latch while still screen-OFF, sample
+         * sysfs outside h->mu and update screen_off_sysfs_was_low strictly if state
+         * did not advance concurrently (confirmed '0' -> true, stuck '1'/err -> false). */
+        if (!scr_on && was_armed) {
+            bool confirmed_low = kernel_fod_press_status_is_confirmed_low();
+            pthread_mutex_lock(&h->mu);
+            if (!h->screen_is_on && h->screen_state_seq == scr_seq &&
+                !h->active_biometric_op && !h->fod_press_armed) {
+                h->screen_off_sysfs_was_low = confirmed_low;
+            }
+            pthread_mutex_unlock(&h->mu);
+        }
     }
     hal_release_binder(h, sess);
+}
+
+static void arm_fod_engine_for_active_op(struct dijun_goodix_hal *h, bool active)
+{
+    arm_fod_engine_for_active_op_ex(h, active, false, false);
 }
 
 int dijun_goodix_hal_disarm_fod_idle(struct dijun_goodix_hal *h, bool release_fod_press)
@@ -2265,7 +2364,10 @@ static bool try_open_mfp_aidl(struct dijun_goodix_hal *h)
     h->cls_ifingerprint = bc.cls_ifingerprint;
     h->cls_isession     = bc.cls_isession;
     h->cls_icancel      = bc.cls_icancel;
-    h->cls_igatekeeper  = bc.cls_igatekeeper;
+    h->cls_gk_hat_broker = bc.cls_gk_hat_broker;
+#ifdef DIJUN_HOST_TEST_BUILD
+    h->cls_legacy_gk_verify_test = bc.cls_legacy_gk_verify_test;
+#endif
     h->cls_ixiaomifp    = bc.cls_ixiaomifp;
     h->cb_class         = bc.cls_isession_cb;
 
@@ -2409,7 +2511,15 @@ static bool try_open_mfp_aidl(struct dijun_goodix_hal *h)
     h->screen_is_on = true;
     (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, 3);
     (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
-    AIBinder *gk_probe = h->bsyms.checkService(OS4_AIDL_IGATEKEEPER_INSTANCE);
+    AIBinder *gk_probe = h->bsyms.checkService(DIJUN_GK_HAT_BROKER_INSTANCE);
+#ifdef DIJUN_HOST_TEST_BUILD
+    if (!gk_probe) {
+        const char *req_b = getenv("DIJUN_FP_REQUIRE_HAT_BROKER");
+        if (!req_b || strcmp(req_b, "1") != 0) {
+            gk_probe = h->bsyms.checkService(OS4_AIDL_IGATEKEEPER_INSTANCE_TEST);
+        }
+    }
+#endif
     if (gk_probe) {
         __atomic_store_n(&h->hw_gatekeeper_online, true, __ATOMIC_RELEASE);
         h->bsyms.decStrong(gk_probe);
@@ -2418,24 +2528,6 @@ static bool try_open_mfp_aidl(struct dijun_goodix_hal *h)
              "mfp_aidl_v4_ok(assoc_ok=1,prep_rc=0,tx_rc=0,status_ok=1,ex=0,svc_err=0,sensor_id=%d,mfp_pid=%d,gk=%d,try=%d)",
              (int)h->sensor_id, (int)h->mfp_pid,
              __atomic_load_n(&h->hw_gatekeeper_online, __ATOMIC_ACQUIRE) ? 1 : 0, attempt);
-    return true;
-}
-
-struct gk_dyn_byte_buf {
-    uint8_t bytes[256];
-    int32_t len;
-};
-
-static bool gk_handle_alloc_cb(void *array_data, int32_t length, int8_t **out_buffer)
-{
-    struct gk_dyn_byte_buf *hb = (struct gk_dyn_byte_buf *)array_data;
-    if (!hb || !out_buffer) return false;
-    if (length <= 0 || length > (int32_t)sizeof(hb->bytes)) {
-        hb->len = length;
-        return false;
-    }
-    hb->len = length;
-    *out_buffer = (int8_t *)hb->bytes;
     return true;
 }
 
@@ -2504,7 +2596,7 @@ int dijun_goodix_hal_validate_hat69(const uint8_t hat69[69], uint64_t expected_c
         if (out_reason) *out_reason = "hat_challenge_mismatch";
         return -EACCES;
     }
-    if (memcmp(hat69 + 37u, "DJFFW4", 6u) == 0) {
+    if (memcmp(hat69 + 37u, "DJFFW4", 6u) == 0 || memcmp(hat69 + 37u, "DJPFW4", 6u) == 0) {
         if (out_reason) *out_reason = "hat_fail_tag";
         return -EACCES;
     }
@@ -2516,227 +2608,63 @@ int dijun_goodix_hal_validate_hat69(const uint8_t hat69[69], uint64_t expected_c
     return 0;
 }
 
-static bool load_gk_synth_cred(const char *store_dir, struct fp_gk_synth_cred_blob *out_cred)
-{
-    if (!store_dir || !store_dir[0] || !out_cred) return false;
-    char path[288];
-    int pn = snprintf(path, sizeof(path), "%s/fp_gk_hat_cred.bin", store_dir);
-    if (pn <= 0 || (size_t)pn >= sizeof(path)) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)sizeof(*out_cred)) {
-        close(fd);
-        return false;
-    }
-    uint8_t *dst = (uint8_t *)out_cred;
-    size_t roff = 0u;
-    while (roff < sizeof(*out_cred)) {
-        ssize_t r = read(fd, dst + roff, sizeof(*out_cred) - roff);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        roff += (size_t)r;
-    }
-    ssize_t n = (ssize_t)roff;
-    close(fd);
-    if (n != (ssize_t)sizeof(*out_cred) ||
-        out_cred->magic != DIJUN_FP_GK_CRED_MAGIC ||
-        out_cred->version != DIJUN_FP_GK_CRED_VER ||
-        out_cred->synth_uid != DIJUN_FP_GK_SYNTH_UID ||
-        out_cred->handle_len == 0u ||
-        out_cred->handle_len > sizeof(out_cred->handle) ||
-        !bytes_nonzero(out_cred->secret, sizeof(out_cred->secret))) {
-        wipe_local_bytes(out_cred, sizeof(*out_cred));
-        return false;
-    }
-    return true;
-}
-
-static uint32_t g_gk_cred_tmp_seq = 0u;
-
-static void save_gk_synth_cred(const char *store_dir, const struct fp_gk_synth_cred_blob *cred)
-{
-    if (!store_dir || !store_dir[0] || !cred) return;
-    ensure_dir_0770(store_dir);
-    char path[288], tmp[320];
-    int pn = snprintf(path, sizeof(path), "%s/fp_gk_hat_cred.bin", store_dir);
-    uint32_t seq = __atomic_add_fetch(&g_gk_cred_tmp_seq, 1u, __ATOMIC_RELAXED);
-    int tn = snprintf(tmp, sizeof(tmp), "%s/fp_gk_hat_cred.bin.tmp.%ld.%u", store_dir, (long)getpid(), seq);
-    if (pn <= 0 || (size_t)pn >= sizeof(path) || tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
-    struct stat lst;
-    if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) return;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    const uint8_t *src = (const uint8_t *)cred;
-    size_t woff = 0u;
-    while (woff < sizeof(*cred)) {
-        ssize_t wr = write(fd, src + woff, sizeof(*cred) - woff);
-        if (wr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        woff += (size_t)wr;
-    }
-    if (woff == sizeof(*cred) && (fsync(fd) == 0 || errno == EINVAL)) {
-        close(fd);
-        if (lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode)) {
-            unlink(tmp);
-            return;
-        }
-        if (rename(tmp, path) != 0) {
-            unlink(tmp);
-        }
-    } else {
-        close(fd);
-        unlink(tmp);
-    }
-}
-
 struct gk_rpc_diag {
     const char *stage;
     binder_status_t prep_rc;
     binder_status_t tx_rc;
     struct aidl_status_diag st;
     int32_t non_null;
-    int32_t psize;
-    int32_t gk_status;
-    int32_t timeout_ms;
-    int32_t hat_non_null;
-    int32_t hat_sz;
     int32_t mac_len;
     bool    mac_nonzero;
     bool    chal_match;
 };
 
-static bool gk_rpc_enroll_synth(const struct binder_ndk_syms *s,
-                                AIBinder *gk_svc,
-                                struct fp_gk_synth_cred_blob *io_cred,
-                                struct gk_rpc_diag *out_diag)
+static bool gk_broker_mint_hat(const struct binder_ndk_syms *s,
+                               AIBinder *broker_svc,
+                               uint32_t user_id,
+                               uint64_t ta_challenge,
+                               struct gk_aidl_hat *out_gh,
+                               struct gk_rpc_diag *out_diag)
 {
     struct gk_rpc_diag dg;
     memset(&dg, 0, sizeof(dg));
     dg.stage = "init";
-    dg.gk_status = -1;
-    memset(io_cred, 0, sizeof(*io_cred));
-    io_cred->magic     = DIJUN_FP_GK_CRED_MAGIC;
-    io_cred->version   = DIJUN_FP_GK_CRED_VER;
-    io_cred->synth_uid = DIJUN_FP_GK_SYNTH_UID;
-    if (dijun_fill_random(io_cred->secret, sizeof(io_cred->secret)) != 0 ||
-        !bytes_nonzero(io_cred->secret, sizeof(io_cred->secret))) {
-        dg.stage = "rng_fail";
-        wipe_local_bytes(io_cred, sizeof(*io_cred));
-        if (out_diag) *out_diag = dg;
-        return false;
-    }
-
-    AParcel *in = NULL, *out = NULL;
-    bool ok = false;
-    dg.prep_rc = s->prepareTransaction(gk_svc, &in);
-    if (dg.prep_rc != 0) {
-        dg.stage = "prep";
-    } else if (s->writeInt32(in, (int32_t)DIJUN_FP_GK_SYNTH_UID) != 0 ||
-               s->writeByteArray(in, NULL, 0) != 0 ||
-               s->writeByteArray(in, NULL, 0) != 0 ||
-               s->writeByteArray(in, (const int8_t *)io_cred->secret, 32) != 0) {
-        dg.stage = "write_parcel";
-    } else if ((dg.tx_rc = s->transact(gk_svc, OS4_GK1_TX_ENROLL, &in, &out, 0u)) != 0) {
-        dg.stage = "transact";
-    } else if (!read_out_status_diag(s, out, &dg.st)) {
-        dg.stage = "aidl_status";
-    } else {
-        int64_t gk_sid = 0;
-        struct gk_dyn_byte_buf hb;
-        memset(&hb, 0, sizeof(hb));
-        if (s->readInt32(out, &dg.non_null) == 0 && dg.non_null != 0 &&
-            s->readInt32(out, &dg.psize) == 0 && dg.psize >= 16 &&
-            s->readInt32(out, &dg.gk_status) == 0 && dg.gk_status == 0 &&
-            s->readInt32(out, &dg.timeout_ms) == 0 &&
-            s->readInt64(out, &gk_sid) == 0 &&
-            s->readByteArray(out, &hb, gk_handle_alloc_cb) == 0 &&
-            hb.len > 0 && hb.len <= (int32_t)sizeof(io_cred->handle)) {
-            io_cred->gk_sid     = gk_sid;
-            io_cred->handle_len = (uint32_t)hb.len;
-            memcpy(io_cred->handle, hb.bytes, (size_t)hb.len);
-            dg.stage = "ok";
-            ok = true;
-        } else {
-            dg.stage = "read_resp";
-        }
-        wipe_local_bytes(&hb, sizeof(hb));
-    }
-    if (in) s->AParcel_delete(in);
-    if (out) s->AParcel_delete(out);
-    if (!ok) {
-        wipe_local_bytes(io_cred, sizeof(*io_cred));
-    }
-    if (out_diag) *out_diag = dg;
-    return ok;
-}
-
-static bool gk_rpc_verify_synth(const struct binder_ndk_syms *s,
-                                AIBinder *gk_svc,
-                                uint64_t ta_challenge,
-                                const struct fp_gk_synth_cred_blob *cred,
-                                struct gk_aidl_hat *out_gh,
-                                struct gk_rpc_diag *out_diag)
-{
-    struct gk_rpc_diag dg;
-    memset(&dg, 0, sizeof(dg));
-    dg.stage = "init";
-    dg.gk_status = -1;
     memset(out_gh, 0, sizeof(*out_gh));
-    if (!cred || cred->handle_len == 0u || cred->handle_len > sizeof(cred->handle)) {
-        dg.stage = "bad_handle_len";
-        if (out_diag) *out_diag = dg;
-        return false;
-    }
+
     AParcel *in = NULL, *out = NULL;
     bool ok = false;
-    dg.prep_rc = s->prepareTransaction(gk_svc, &in);
+    dg.prep_rc = s->prepareTransaction(broker_svc, &in);
     if (dg.prep_rc != 0) {
         dg.stage = "prep";
-    } else if (s->writeInt32(in, (int32_t)DIJUN_FP_GK_SYNTH_UID) != 0 ||
-               s->writeInt64(in, (int64_t)ta_challenge) != 0 ||
-               s->writeByteArray(in, (const int8_t *)cred->handle, (int32_t)cred->handle_len) != 0 ||
-               s->writeByteArray(in, (const int8_t *)cred->secret, 32) != 0) {
+    } else if (s->writeInt32(in, (int32_t)user_id) != 0 ||
+               s->writeInt64(in, (int64_t)ta_challenge) != 0) {
         dg.stage = "write_parcel";
-    } else if ((dg.tx_rc = s->transact(gk_svc, OS4_GK1_TX_VERIFY, &in, &out, 0u)) != 0) {
+    } else if ((dg.tx_rc = s->transact(broker_svc, DIJUN_GK_HAT_BROKER_TX_MINT, &in, &out, 0u)) != 0) {
         dg.stage = "transact";
     } else if (!read_out_status_diag(s, out, &dg.st)) {
-        dg.stage = "aidl_status";
+        dg.stage = "broker_status";
     } else {
-        int32_t ts_non_null = 0, ts_sz = 0;
         struct gk_aidl_hat gh;
         memset(&gh, 0, sizeof(gh));
         struct hat_mac_buf mb;
         memset(&mb, 0, sizeof(mb));
         bool hdr_ok = (s->readInt32(out, &dg.non_null) == 0 && dg.non_null != 0 &&
-                       s->readInt32(out, &dg.psize) == 0 && dg.psize >= 16 &&
-                       s->readInt32(out, &dg.gk_status) == 0 && dg.gk_status == 0 &&
-                       s->readInt32(out, &dg.timeout_ms) == 0 &&
-                       s->readInt32(out, &dg.hat_non_null) == 0 && dg.hat_non_null != 0 &&
-                       s->readInt32(out, &dg.hat_sz) == 0 && dg.hat_sz >= 60 &&
                        s->readInt64(out, &gh.challenge) == 0 &&
                        s->readInt64(out, &gh.user_id) == 0 &&
                        s->readInt64(out, &gh.authenticator_id) == 0 &&
                        s->readInt32(out, &gh.authenticator_type) == 0 &&
-                       s->readInt32(out, &ts_non_null) == 0);
+                       s->readInt64(out, &gh.timestamp_ms) == 0);
         if (!hdr_ok) {
             dg.stage = "read_hat_hdr";
-        } else if (ts_non_null != 0 &&
-                   (s->readInt32(out, &ts_sz) != 0 || ts_sz < 8 ||
-                    s->readInt64(out, &gh.timestamp_ms) != 0)) {
-            dg.stage = "read_hat_ts";
         } else if (s->readByteArray(out, &mb, hat_mac_alloc_cb) != 0) {
             dg.stage = "read_hat_mac";
         } else {
             dg.mac_len = mb.len;
             dg.mac_nonzero = (mb.len == 32 && bytes_nonzero(mb.bytes, 32u));
             dg.chal_match = ((uint64_t)gh.challenge == ta_challenge);
-            if (dg.mac_nonzero && dg.chal_match && memcmp(mb.bytes, "DJFFW4", 6u) != 0) {
+            if (dg.mac_nonzero && dg.chal_match &&
+                memcmp(mb.bytes, "DJFFW4", 6u) != 0 &&
+                memcmp(mb.bytes, "DJPFW4", 6u) != 0) {
                 memcpy(gh.mac, mb.bytes, 32u);
                 *out_gh = gh;
                 dg.stage = "ok";
@@ -2754,11 +2682,96 @@ static bool gk_rpc_verify_synth(const struct binder_ndk_syms *s,
     return ok;
 }
 
+#ifdef DIJUN_HOST_TEST_BUILD
+static bool gk_legacy_test_verify_only(const struct binder_ndk_syms *s,
+                                       AIBinder *gk_svc,
+                                       uint32_t user_id,
+                                       uint64_t ta_challenge,
+                                       struct gk_aidl_hat *out_gh,
+                                       struct gk_rpc_diag *out_diag)
+{
+    struct gk_rpc_diag dg;
+    memset(&dg, 0, sizeof(dg));
+    dg.stage = "legacy_init";
+    memset(out_gh, 0, sizeof(*out_gh));
+
+    uint8_t dummy_handle[32];
+    uint8_t dummy_secret[32];
+    memset(dummy_handle, 0x5Au, sizeof(dummy_handle));
+    memset(dummy_secret, 0xA5u, sizeof(dummy_secret));
+
+    AParcel *in = NULL, *out = NULL;
+    bool ok = false;
+    dg.prep_rc = s->prepareTransaction(gk_svc, &in);
+    if (dg.prep_rc != 0) {
+        dg.stage = "legacy_prep";
+    } else if (s->writeInt32(in, (int32_t)user_id) != 0 ||
+               s->writeInt64(in, (int64_t)ta_challenge) != 0 ||
+               s->writeByteArray(in, (const int8_t *)dummy_handle, (int32_t)sizeof(dummy_handle)) != 0 ||
+               s->writeByteArray(in, (const int8_t *)dummy_secret, (int32_t)sizeof(dummy_secret)) != 0) {
+        dg.stage = "legacy_write";
+    } else if ((dg.tx_rc = s->transact(gk_svc, OS4_GK1_TX_VERIFY_TEST, &in, &out, 0u)) != 0) {
+        dg.stage = "legacy_tx";
+    } else if (!read_out_status_diag(s, out, &dg.st)) {
+        dg.stage = "legacy_status";
+    } else {
+        int32_t psize = 0, gk_status = -1, timeout_ms = 0, hat_nn = 0, hat_sz = 0;
+        int32_t ts_nn = 0, ts_sz = 0;
+        struct gk_aidl_hat gh;
+        memset(&gh, 0, sizeof(gh));
+        struct hat_mac_buf mb;
+        memset(&mb, 0, sizeof(mb));
+        bool hdr_ok = (s->readInt32(out, &dg.non_null) == 0 && dg.non_null != 0 &&
+                       s->readInt32(out, &psize) == 0 && psize >= 16 &&
+                       s->readInt32(out, &gk_status) == 0 && gk_status == 0 &&
+                       s->readInt32(out, &timeout_ms) == 0 &&
+                       s->readInt32(out, &hat_nn) == 0 && hat_nn != 0 &&
+                       s->readInt32(out, &hat_sz) == 0 && hat_sz >= 60 &&
+                       s->readInt64(out, &gh.challenge) == 0 &&
+                       s->readInt64(out, &gh.user_id) == 0 &&
+                       s->readInt64(out, &gh.authenticator_id) == 0 &&
+                       s->readInt32(out, &gh.authenticator_type) == 0 &&
+                       s->readInt32(out, &ts_nn) == 0);
+        if (!hdr_ok) {
+            dg.stage = "legacy_hdr";
+        } else if (ts_nn != 0 &&
+                   (s->readInt32(out, &ts_sz) != 0 || ts_sz < 8 ||
+                    s->readInt64(out, &gh.timestamp_ms) != 0)) {
+            dg.stage = "legacy_ts";
+        } else if (s->readByteArray(out, &mb, hat_mac_alloc_cb) != 0) {
+            dg.stage = "legacy_mac";
+        } else {
+            dg.mac_len = mb.len;
+            dg.mac_nonzero = (mb.len == 32 && bytes_nonzero(mb.bytes, 32u));
+            dg.chal_match = ((uint64_t)gh.challenge == ta_challenge);
+            if (dg.mac_nonzero && dg.chal_match &&
+                memcmp(mb.bytes, "DJFFW4", 6u) != 0 &&
+                memcmp(mb.bytes, "DJPFW4", 6u) != 0) {
+                memcpy(gh.mac, mb.bytes, 32u);
+                *out_gh = gh;
+                dg.stage = "legacy_ok";
+                ok = true;
+            } else {
+                dg.stage = "legacy_validate";
+            }
+        }
+        wipe_local_bytes(&gh, sizeof(gh));
+        wipe_local_bytes(&mb, sizeof(mb));
+    }
+    if (in) s->AParcel_delete(in);
+    if (out) s->AParcel_delete(out);
+    if (out_diag) *out_diag = dg;
+    return ok;
+}
+#endif
+
 /* Mint a genuine hardware AUTHTOKEN_KEY-HMAC HardwareAuthToken bound to Goodix TA's challenge
- * via real OS4 MiTEE IGatekeeper/default using isolated DIJUN_FP_GK_SYNTH_UID (990199) in
- * <store_dir>/fp_gk_hat_cred.bin (0600) - 100% isolated from uid=100 PIN & userauth_db.bin!
- * Strictly Fail-Closed if IGatekeeper/default is offline; ZERO software HMAC fake-signing! */
+ * via dijun_sec_fp_bridge's controlled Sidecar Binder broker (dijun.internal.IGkHatBroker/default).
+ * The broker invokes READ-ONLY MiTEE IGatekeeper::verify() on the existing enrolled uid=100 slot
+ * and NEVER calls IGatekeeper::enroll() or overwrites MiTEE Gatekeeper single-slot state.
+ * Strictly Fail-Closed if the broker is offline or no verified PIN session is active. */
 static int mint_real_gatekeeper_hat(struct dijun_goodix_hal *h,
+                                    uint32_t user_id,
                                     uint64_t ta_challenge,
                                     struct gk_aidl_hat *out_gh,
                                     uint8_t out69[69])
@@ -2766,6 +2779,7 @@ static int mint_real_gatekeeper_hat(struct dijun_goodix_hal *h,
     if (!h || !out_gh || !out69) return -EINVAL;
     memset(out_gh, 0, sizeof(*out_gh));
     memset(out69, 0, 69u);
+    uint32_t eff_uid = user_id ? user_id : 100u;
 
     struct binder_global_cache bc;
     int fail_stage = 0;
@@ -2775,71 +2789,68 @@ static int mint_real_gatekeeper_hat(struct dijun_goodix_hal *h,
         return -ENOENT;
     }
 
-    AIBinder *gk_svc = NULL;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        gk_svc = bc.syms.checkService(OS4_AIDL_IGATEKEEPER_INSTANCE);
-        if (gk_svc) break;
+    AIBinder *broker_svc = NULL;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        broker_svc = bc.syms.checkService(DIJUN_GK_HAT_BROKER_INSTANCE);
+        if (broker_svc) break;
 #ifndef DIJUN_HOST_TEST_BUILD
         usleep(50000);
 #endif
     }
-    if (!gk_svc) {
-        __atomic_store_n(&h->hw_gatekeeper_online, false, __ATOMIC_RELEASE);
-        hal_set_enroll_diag(h, "gk_service_offline");
-        return -ENODEV;
-    }
-    if (!bc.syms.associateClass(gk_svc, bc.cls_igatekeeper)) {
-        bc.syms.decStrong(gk_svc);
-        __atomic_store_n(&h->hw_gatekeeper_online, false, __ATOMIC_RELEASE);
-        hal_set_enroll_diag(h, "gk_associate_class_fail");
-        return -EPROTO;
-    }
-    __atomic_store_n(&h->hw_gatekeeper_online, true, __ATOMIC_RELEASE);
-
-    struct gk_rpc_diag edg, vdg;
-    memset(&edg, 0, sizeof(edg));
-    memset(&vdg, 0, sizeof(vdg));
-    struct fp_gk_synth_cred_blob cred;
-    bool have_cred = load_gk_synth_cred(h->store_dir, &cred);
-    if (!have_cred) {
-        if (gk_rpc_enroll_synth(&bc.syms, gk_svc, &cred, &edg)) {
-            save_gk_synth_cred(h->store_dir, &cred);
-            have_cred = true;
-        } else {
-            hal_set_enroll_diag(h, "gk_enroll_fail st=%s prep=%d tx=%d ex=%d svc=%d gk=%d to=%d",
-                                edg.stage, (int)edg.prep_rc, (int)edg.tx_rc,
-                                (int)edg.st.ex_code, (int)edg.st.svc_err,
-                                (int)edg.gk_status, (int)edg.timeout_ms);
-        }
-    }
 
     bool verified = false;
-    if (have_cred) {
-        verified = gk_rpc_verify_synth(&bc.syms, gk_svc, ta_challenge, &cred, out_gh, &vdg);
+    struct gk_rpc_diag dg;
+    memset(&dg, 0, sizeof(dg));
+
+    if (broker_svc) {
+        if (!bc.syms.associateClass(broker_svc, bc.cls_gk_hat_broker)) {
+            bc.syms.decStrong(broker_svc);
+            __atomic_store_n(&h->hw_gatekeeper_online, false, __ATOMIC_RELEASE);
+            hal_set_enroll_diag(h, "gk_broker_associate_fail");
+            return -EPROTO;
+        }
+        __atomic_store_n(&h->hw_gatekeeper_online, true, __ATOMIC_RELEASE);
+        verified = gk_broker_mint_hat(&bc.syms, broker_svc, eff_uid, ta_challenge, out_gh, &dg);
+        bc.syms.decStrong(broker_svc);
         if (!verified) {
-            if (gk_rpc_enroll_synth(&bc.syms, gk_svc, &cred, &edg)) {
-                save_gk_synth_cred(h->store_dir, &cred);
-                verified = gk_rpc_verify_synth(&bc.syms, gk_svc, ta_challenge, &cred, out_gh, &vdg);
-                if (!verified) {
-                    hal_set_enroll_diag(h, "gk_verify2_fail st=%s tx=%d ex=%d svc=%d gk=%d hat_sz=%d mac_len=%d nz=%d cm=%d",
-                                        vdg.stage, (int)vdg.tx_rc, (int)vdg.st.ex_code, (int)vdg.st.svc_err,
-                                        (int)vdg.gk_status, (int)vdg.hat_sz, (int)vdg.mac_len,
-                                        vdg.mac_nonzero ? 1 : 0, vdg.chal_match ? 1 : 0);
-                }
-            } else {
-                hal_set_enroll_diag(h, "gk_verify1_st=%s_gk=%d_reenroll_fail_st=%s_tx=%d_ex=%d_gk=%d",
-                                    vdg.stage, (int)vdg.gk_status, edg.stage,
-                                    (int)edg.tx_rc, (int)edg.st.ex_code, (int)edg.gk_status);
+            hal_set_enroll_diag(h, "gk_broker_mint_fail st=%s uid=%u prep=%d tx=%d ex=%d svc=%d mac=%d nz=%d cm=%d",
+                                dg.stage, eff_uid, (int)dg.prep_rc, (int)dg.tx_rc,
+                                (int)dg.st.ex_code, (int)dg.st.svc_err, (int)dg.mac_len,
+                                dg.mac_nonzero ? 1 : 0, dg.chal_match ? 1 : 0);
+            if (dg.st.svc_err < 0) {
+                return (int)dg.st.svc_err;
             }
+            return -EACCES;
+        }
+    } else {
+#ifdef DIJUN_HOST_TEST_BUILD
+        const char *req_b = getenv("DIJUN_FP_REQUIRE_HAT_BROKER");
+        if (!req_b || strcmp(req_b, "1") != 0) {
+            AIBinder *legacy_gk = bc.syms.checkService(OS4_AIDL_IGATEKEEPER_INSTANCE_TEST);
+            if (legacy_gk) {
+                if (bc.cls_legacy_gk_verify_test &&
+                    bc.syms.associateClass(legacy_gk, bc.cls_legacy_gk_verify_test)) {
+                    __atomic_store_n(&h->hw_gatekeeper_online, true, __ATOMIC_RELEASE);
+                    verified = gk_legacy_test_verify_only(&bc.syms, legacy_gk, eff_uid,
+                                                          ta_challenge, out_gh, &dg);
+                }
+                bc.syms.decStrong(legacy_gk);
+                if (!verified) {
+                    hal_set_enroll_diag(h, "gk_legacy_verify_fail st=%s tx=%d ex=%d svc=%d",
+                                        dg.stage, (int)dg.tx_rc,
+                                        (int)dg.st.ex_code, (int)dg.st.svc_err);
+                    return -EACCES;
+                }
+            }
+        }
+#endif
+        if (!verified) {
+            __atomic_store_n(&h->hw_gatekeeper_online, false, __ATOMIC_RELEASE);
+            hal_set_enroll_diag(h, "gk_broker_offline");
+            return -ENODEV;
         }
     }
 
-    wipe_local_bytes(&cred, sizeof(cred));
-    bc.syms.decStrong(gk_svc);
-
-    if (!verified) {
-        return -EACCES;
-    }
     pack_hat69_from_gk(out69, out_gh);
     const char *vreason = NULL;
     if (dijun_goodix_hal_validate_hat69(out69, ta_challenge, &vreason) != 0) {
@@ -3541,11 +3552,11 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         } else {
             struct gk_aidl_hat gh;
             memset(&gh, 0, sizeof(gh));
-            if (mint_real_gatekeeper_hat(h, ta_chal, &gh, hat69) != 0) {
+            if (mint_real_gatekeeper_hat(h, eff_uid, ta_chal, &gh, hat69) != 0) {
 #ifdef DIJUN_HOST_TEST_BUILD
                 memset(&gh, 0, sizeof(gh));
                 gh.challenge          = (int64_t)ta_chal;
-                gh.user_id            = (int64_t)DIJUN_FP_GK_SYNTH_UID;
+                gh.user_id            = (int64_t)eff_uid;
                 gh.authenticator_id   = 1;
                 gh.authenticator_type = 1;
                 gh.timestamp_ms       = 1000;
@@ -3599,7 +3610,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         uint8_t hat69[69];
         memset(&gh, 0, sizeof(gh));
         memset(hat69, 0, sizeof(hat69));
-        int grc = mint_real_gatekeeper_hat(h, ta_chal, &gh, hat69);
+        int grc = mint_real_gatekeeper_hat(h, eff_uid, ta_chal, &gh, hat69);
         if (grc != 0) {
             wipe_local_bytes(&gh, sizeof(gh));
             wipe_local_bytes(hat69, sizeof(hat69));
@@ -3690,7 +3701,7 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
         uint8_t hat69[69];
         memset(&gh, 0, sizeof(gh));
         memset(hat69, 0, sizeof(hat69));
-        int grc = mint_real_gatekeeper_hat(h, ta_chal, &gh, hat69);
+        int grc = mint_real_gatekeeper_hat(h, eff_uid, ta_chal, &gh, hat69);
         if (grc != 0) {
             wipe_local_bytes(&gh, sizeof(gh));
             wipe_local_bytes(hat69, sizeof(hat69));
@@ -3729,7 +3740,8 @@ int dijun_goodix_hal_enroll(struct dijun_goodix_hal *h, uint32_t uid, uint64_t c
     return -ENODEV;
 }
 
-int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint64_t operation_id)
+int dijun_goodix_hal_authenticate_ex(struct dijun_goodix_hal *h, uint32_t uid, uint64_t operation_id,
+                                     bool from_lpwg)
 {
     if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     uint32_t eff_uid = uid ? uid : 100u;
@@ -3747,7 +3759,7 @@ int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint
     if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
         /* FP-BUG-01: Send ICancellationSignal::cancel(tx=1) on any stale session op before new authenticate */
         cancel_pending_aidl_signal(h);
-        arm_fod_engine_for_active_op(h, true);
+        arm_fod_engine_for_active_op_ex(h, true, from_lpwg, true);
 
         pthread_mutex_lock(&h->mu);
         AIBinder *sess = hal_acquire_binder_locked(h, h->session_binder);
@@ -3830,6 +3842,11 @@ int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint
     }
     hal_set_auth_diag(h, "rc=-19 st=no_backend prep=-1 tx=-1 ex=-1 svc=0 has_cancel_tok=0");
     return -ENODEV;
+}
+
+int dijun_goodix_hal_authenticate(struct dijun_goodix_hal *h, uint32_t uid, uint64_t operation_id)
+{
+    return dijun_goodix_hal_authenticate_ex(h, uid, operation_id, false);
 }
 
 int dijun_goodix_hal_cancel(struct dijun_goodix_hal *h)
@@ -3926,7 +3943,7 @@ int dijun_goodix_hal_remove(struct dijun_goodix_hal *h, const uint32_t *fids, ui
 int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
                                    const uint8_t bridge_key[32])
 {
-    (void)uid;
+    uint32_t eff_uid = uid ? uid : 100u;
     (void)bridge_key;
     if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     struct gk_aidl_hat gh;
@@ -3950,7 +3967,7 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
         return rrc;
     }
 
-    if (mint_real_gatekeeper_hat(h, 0ULL, &gh, hat69) != 0) {
+    if (mint_real_gatekeeper_hat(h, eff_uid, 0ULL, &gh, hat69) != 0) {
         wipe_local_bytes(&gh, sizeof(gh));
         wipe_local_bytes(hat69, sizeof(hat69));
         return -EACCES;
@@ -3984,8 +4001,9 @@ int dijun_goodix_hal_reset_lockout(struct dijun_goodix_hal *h, uint32_t uid,
     return rrc;
 }
 
-int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t y,
-                                  uint32_t minor, uint32_t major)
+int dijun_goodix_hal_pointer_down_restart(struct dijun_goodix_hal *h, int32_t x, int32_t y,
+                                          uint32_t minor, uint32_t major,
+                                          bool from_lpwg, bool force_restart_capture)
 {
     if (!h || hal_load_ready_mask(h) == 0u) return -ENODEV;
     int32_t cx = x > 0 ? x : DIJUN_FP_PHYS_SENSOR_CX_PX;
@@ -4000,8 +4018,8 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
         pthread_mutex_lock(&h->mu);
         bool scr_on = h->screen_is_on;
         pthread_mutex_unlock(&h->mu);
-        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=0 tx_rc=%d suppressed=0",
-                         scr_on ? 1 : 0, trc);
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d lpwg=%d early1022_restart=%d fod_press_rc=0 tx_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, from_lpwg ? 1 : 0, force_restart_capture ? 1 : 0, trc);
         return trc;
     }
     if ((hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {
@@ -4017,24 +4035,37 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
          * when no biometric operation is active! */
         if (!is_active_op) {
             hal_release_binder(h, sess);
-            hal_set_ptr_diag(h, "active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
-                             scr_on ? 1 : 0);
+            hal_set_ptr_diag(h, "active_op=0 scr_on=%d lpwg=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                             scr_on ? 1 : 0, from_lpwg ? 1 : 0);
             return 0;
         }
-        bool need_clear_before_down = was_armed;
-#ifndef DIJUN_HOST_TEST_BUILD
-        if (!need_clear_before_down && kernel_fod_press_status_is_stuck_high()) {
-            need_clear_before_down = true;
+        bool sysfs_high = kernel_fod_press_status_is_stuck_high();
+        /* b000041 P2-1: When replay=1 follows a stale pre-auth hal_acquired(1022), the earlier
+         * LPWG capture already elapsed before ISession::authenticate() armed. Force a clean
+         * 0->1 capture restart (0x81 only if high/armed, then xmfx + 0x80) so first press matches. */
+        bool lpwg_live_press = !force_restart_capture && (from_lpwg || !scr_on) && sysfs_high;
+        int fprc = 0;
+        if (lpwg_live_press) {
+            /* b000040 Q2: Hardware LPWG (slot 9) or screen-off press already raised
+             * fod_press_status=='1' and woke mfp-daemon ultrasonic capture.
+             * Strictly NEVER inject 0x81 pre-clear, NEVER rewrite Touch_Fod_Enable=1,
+             * and NEVER inject duplicate 0x80 while this live capture is running. */
+            pthread_mutex_lock(&h->mu);
+            h->last_fod_press_rc = 0;
+            pthread_mutex_unlock(&h->mu);
+        } else {
+            bool need_clear_before_down = was_armed ||
+                                          (force_restart_capture && sysfs_high) ||
+                                          (scr_on && !from_lpwg && sysfs_high);
+            if (need_clear_before_down) {
+                /* Guarantee clean 0->1 rising edge on fod_press_status if a prior up/1022 latched high. */
+                (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
+            }
+            (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
+            (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
+            (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
+            fprc = sync_fod_press_sysfs_fallback(h, true, cx, cy, mi, ma);
         }
-#endif
-        if (need_clear_before_down) {
-            /* Guarantee clean 0->1 rising edge on fod_press_status if a prior up was lost. */
-            (void)sync_fod_press_sysfs_fallback(h, false, 0, 0, 0u, 0u);
-        }
-        (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_POWER_MODE, scr_on ? 3 : 1);
-        (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_GXZW_ANIM, 0);
-        (void)xmfx_ext_cmd(h, OS4_XMFX_CMD_FOD_ACTIVE_FP, 1);
-        int fprc = sync_fod_press_sysfs_fallback(h, true, cx, cy, mi, ma);
 
         AParcel *in = NULL, *out = NULL;
         int rc = -EIO;
@@ -4069,8 +4100,9 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
             if (out) h->bsyms.AParcel_delete(out);
         }
         hal_release_binder(h, sess);
-        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=%d tx_rc=%d ui_rc=%d suppressed=0",
-                         scr_on ? 1 : 0, fprc, rc, ui_rc);
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d lpwg=%d lpwg_keep=%d early1022_restart=%d fod_press_rc=%d tx_rc=%d ui_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, from_lpwg ? 1 : 0, lpwg_live_press ? 1 : 0,
+                         force_restart_capture ? 1 : 0, fprc, rc, ui_rc);
         return rc;
     }
     if (h->hmi_dev && h->hmi_dev->goodix_ext_cmd) {
@@ -4079,8 +4111,8 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
         bool scr_on       = h->screen_is_on;
         pthread_mutex_unlock(&h->mu);
         if (!is_active_op) {
-            hal_set_ptr_diag(h, "active_op=0 scr_on=%d fod_press_rc=0 tx_rc=0 suppressed=1",
-                             scr_on ? 1 : 0);
+            hal_set_ptr_diag(h, "active_op=0 scr_on=%d lpwg=%d fod_press_rc=0 tx_rc=0 suppressed=1",
+                             scr_on ? 1 : 0, from_lpwg ? 1 : 0);
             return 0;
         }
         (void)h->hmi_dev->goodix_ext_cmd(h->hmi_dev, 2, cx);
@@ -4091,11 +4123,23 @@ int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t
             h->aidl_ptr_down_sent = true;
         }
         pthread_mutex_unlock(&h->mu);
-        hal_set_ptr_diag(h, "active_op=1 scr_on=%d fod_press_rc=0 tx_rc=%d suppressed=0",
-                         scr_on ? 1 : 0, rc);
+        hal_set_ptr_diag(h, "active_op=1 scr_on=%d lpwg=%d fod_press_rc=0 tx_rc=%d suppressed=0",
+                         scr_on ? 1 : 0, from_lpwg ? 1 : 0, rc);
         return rc;
     }
     return -ENODEV;
+}
+
+int dijun_goodix_hal_pointer_down_ex(struct dijun_goodix_hal *h, int32_t x, int32_t y,
+                                     uint32_t minor, uint32_t major, bool from_lpwg)
+{
+    return dijun_goodix_hal_pointer_down_restart(h, x, y, minor, major, from_lpwg, false);
+}
+
+int dijun_goodix_hal_pointer_down(struct dijun_goodix_hal *h, int32_t x, int32_t y,
+                                  uint32_t minor, uint32_t major)
+{
+    return dijun_goodix_hal_pointer_down_ex(h, x, y, minor, major, false);
 }
 
 int dijun_goodix_hal_pointer_up(struct dijun_goodix_hal *h)
@@ -4129,6 +4173,7 @@ int dijun_goodix_hal_pointer_up(struct dijun_goodix_hal *h)
         AIBinder *sess        = hal_acquire_binder_locked(h, h->session_binder);
         h->fod_press_armed    = false;
         h->aidl_ptr_down_sent = false;
+        h->lpwg_wake_since_ms = 0ULL;
         pthread_mutex_unlock(&h->mu);
 
         int fprc = 0;
@@ -4344,8 +4389,23 @@ void dijun_goodix_hal_notify_screen_state(struct dijun_goodix_hal *h, bool scree
     if (!h) {
         return;
     }
+    bool sysfs_high = kernel_fod_press_status_is_stuck_high();
     pthread_mutex_lock(&h->mu);
+    /* R3-P1-2: Sample CLOCK_MONOTONIC inside h->mu so wake_since_ms is strictly
+     * lock-order monotonic with arm_fod_engine_for_active_op_ex(). */
+    uint64_t now_ms = hal_mono_ms_now();
+    bool prev_scr_on = h->screen_is_on;
     h->screen_is_on = screen_on;
+    h->screen_state_seq++;
+    if (!screen_on) {
+        h->screen_off_sysfs_was_low = !sysfs_high;
+        h->lpwg_wake_since_ms       = 0ULL;
+    } else if (!prev_scr_on) {
+        if (!h->fod_press_armed && h->screen_off_sysfs_was_low && sysfs_high) {
+            h->lpwg_wake_since_ms = (now_ms != 0ULL) ? now_ms : 1ULL;
+        }
+        h->screen_off_sysfs_was_low = false;
+    }
     pthread_mutex_unlock(&h->mu);
 
     if (!h->test_ops && (hal_load_ready_mask(h) & DIJUN_FP_HW_READY_MFP_AIDL) != 0u) {

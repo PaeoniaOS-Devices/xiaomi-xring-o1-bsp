@@ -1,0 +1,118 @@
+{
+    "schema_version": 1,
+    "purpose": "NEW-M (dha_service SIGKILL) forensic classification and declared 16 GiB RAM critical-daemon protection policy contract for dijun (XRING O1).",
+    "runtime_enforcement_status": "CONTRACT_POLICY_ONLY_PENDING_RUNTIME_WIRING",
+    "active_consumers": [],
+    "pending_runtime_wiring": [
+        "efficiency_manager/process_resource_limit.json overlay",
+        "sys_prod/etc/memmgr/memmgr_config.xml overlay"
+    ],
+    "target_device": "dijun",
+    "ram_gb": 16,
+    "deploy_path": "/vendor/etc/dijun/dha_critical_protect.json",
+    "forensic_root_cause": {
+        "evidence_source": "b000026 dmesg_root.txt L29901-29906 (t=759s) & L36698-36703 (t=1145s)",
+        "primary_mechanism": "dha_service (uid=7780, SA 66138, ondemand=true in system_b:/system/etc/init/dha_service.cfg) calls Huawei tzdriver TA init which returns DHA_TeecInit=0xffff5002 on XRING O1 (MiTEE /dev/tee0, no Kirin /dev/tc_ns_client). After ~330s idle, samgr (pid 479) issues ohos.ctl.stop and OHOS init ServiceStop (init_common_service.c:897) terminates with SIGKILL (signal 9).",
+        "secondary_bsp_risk": "Donor system_b:/system/variant/phone/base/etc/efficiency_manager/process_resource_limit.json caps dha_service at resource_quota=9450 KB and sys_prod_b:/etc/memmgr/memmgr_config.xml <memory size='16'> lacks explicit critical-daemon OOM/kill protection for dha_service and native dijun_* guards.",
+        "distinguishing_signature": {
+            "expected_samgr_ondemand_stop": [
+                "DHA_TeecInit result = 0xffff5002",
+                "ohos.ctl.stop",
+                "ServiceStop"
+            ],
+            "spurious_mem_pressure_kill": [
+                "lowmemorykiller",
+                "Out of memory",
+                "memmgr",
+                "efficiency_manager",
+                "resource_quota"
+            ]
+        }
+    },
+    "dha_service_policy": {
+        "process_name": "dha_service",
+        "uid": 7780,
+        "sa_id": 66138,
+        "donor_resource_quota_kb": 9450,
+        "protected_resource_quota_kb": 32768,
+        "quota_action": "warning",
+        "oom_score_adj": -800,
+        "lmkd_exempt": true,
+        "memmgr_kill_exempt": true,
+        "freezer_exempt": true,
+        "on_tzdriver_absent_teec_err": "0xffff5002",
+        "graceful_stop_before_sigkill_ms": 2000
+    },
+    "critical_daemons_protect": [
+        {
+            "name": "dha_service",
+            "oom_score_adj": -800,
+            "min_quota_kb": 32768,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "batterycare_service",
+            "oom_score_adj": -800,
+            "min_quota_kb": 65536,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_pd_jeita_guard",
+            "oom_score_adj": -900,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_xring_thermd",
+            "oom_score_adj": -900,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_xring_perf_daemon",
+            "oom_score_adj": -900,
+            "min_quota_kb": 32768,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_usb_udc_guard",
+            "oom_score_adj": -900,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_rekernel_unfreeze",
+            "oom_score_adj": -900,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_smart_aod_daemon",
+            "oom_score_adj": -800,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_touch_gesture_guard",
+            "oom_score_adj": -800,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        },
+        {
+            "name": "dijun_typec_audio_router",
+            "oom_score_adj": -800,
+            "min_quota_kb": 16384,
+            "lmkd_exempt": true,
+            "freezer_exempt": true
+        }
+    ]
+}

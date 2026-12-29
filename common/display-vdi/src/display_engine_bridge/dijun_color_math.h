@@ -20,6 +20,19 @@ extern "C" {
 
 #define DIJUN_DE_FEATURE_GMP               3
 #define DIJUN_DE_FEATURE_XCC               4
+/* P2-1A: Production DisplayEngine bridge routes for Xiaomi mi_disp 5 setters + ALS True Tone */
+#define DIJUN_DE_FEATURE_MI_DISP_CTRL      0x4D490001
+#define DIJUN_DE_FEATURE_AMBIENT_CCT       0x4D490002
+
+#define DIJUN_DE_MI_DISP_OP_DC                 8
+#define DIJUN_DE_MI_DISP_OP_DC_BACKLIGHT       18
+#define DIJUN_DE_MI_DISP_OP_GIR_POLICY         19
+#define DIJUN_DE_MI_DISP_OP_DBI_ENABLE         20
+#define DIJUN_DE_MI_DISP_OP_DBI_RAW            21
+#define DIJUN_DE_MI_DISP_OP_MULTI_SAME_COLOR   22
+#define DIJUN_DE_MI_DISP_OP_TRUETONE_ENABLE    23
+#define DIJUN_DE_MI_DISP_OP_CIE2015_D75        24
+#define DIJUN_DE_MI_DISP_OP_COLOR_MODE_PRESET  25
 
 #define DIJUN_DE_MODE_INVALID              (-1)
 #define DIJUN_DE_MODE_DISABLE              0
@@ -93,6 +106,48 @@ int dijun_color_publish_state_and_notify(const struct dijun_color_effect_state *
 	const char *state_path_override,
 	const char *sock_path_override,
 	int *out_ipc_rc);
+
+struct dijun_de_mi_disp_policy_cache {
+	int      initialized;
+	uint32_t seq;
+	uint32_t dc_enable;
+	uint32_t dc_backlight;
+	uint32_t gir_policy;
+	uint32_t dbi_enable;
+	uint32_t dbi_raw;
+	uint32_t multi_screen_same_color;
+	uint32_t color_mode_preset;
+	uint32_t cie2015_d75;
+	uint32_t truetone_enable;
+	uint32_t has_mask;
+	uint32_t dedup_skips;
+};
+
+void dijun_de_mi_disp_policy_init(struct dijun_de_mi_disp_policy_cache *c);
+
+/*
+ * Applies a DIJUN_DE_MI_DISP_OP_* control command (4-byte uint32_t little-endian payload)
+ * with strict parameter bounds and idempotent dedup.
+ * Returns: 1 handled (out_changed set), 0 unknown op, -EINVAL out of bounds / bad payload.
+ */
+int dijun_de_mi_disp_policy_apply(struct dijun_de_mi_disp_policy_cache *c,
+	int32_t op, const uint8_t *data, size_t data_len, int *out_changed);
+
+/*
+ * Atomically persists mi_disp_policy.conf (0644 O_CREAT|O_EXCL|O_NOFOLLOW + rename)
+ * and wakes composer_vdi via DIJUN_AOD_CMD_COLOR_UPDATE over aod_ipc.sock.
+ */
+int dijun_de_mi_disp_policy_publish_and_notify(const struct dijun_de_mi_disp_policy_cache *c,
+	const char *policy_path_override,
+	const char *sock_path_override,
+	int *out_ipc_rc);
+
+/*
+ * Validates and forwards an ambient CCT sample (cct_kelvin in [2000, 12000], lux <= 200000)
+ * from DisplayEngineWrapperService to composer_vdi via DIJUN_AOD_CMD_AMBIENT_CCT.
+ */
+int dijun_de_notify_ambient_cct_ipc(uint32_t cct_kelvin, uint32_t lux,
+	uint64_t timestamp_ns, const char *sock_path_override);
 
 #ifdef __cplusplus
 }

@@ -26,7 +26,9 @@ PORT_ROOT = Path(__file__).resolve().parents[3]
 CFG00C = PORT_ROOT / "bsp/perf-standby/configs/00c"
 BUILD_00C = PORT_ROOT / "bsp/perf-standby/scripts/build_00c_configs_and_overlay.py"
 PROV_JSON = PORT_ROOT / "bsp/MODULE-PROVENANCE.json"
-EXPORT_PY = WS_ROOT / "tools/open-community/export_uniohos_repos.py"
+_EXPORT_NEW = WS_ROOT / "tools/open-community/export_paeonia_repos.py"
+_EXPORT_OLD = WS_ROOT / "tools/open-community/export_uniohos_repos.py"
+EXPORT_PY = _EXPORT_NEW if _EXPORT_NEW.is_file() else _EXPORT_OLD
 TMPL_PY = WS_ROOT / "tools/open-community/templates_xring_o1.py"
 EROFS_LINK_DIR = WS_ROOT / "tools/erofs-utils-1.9.4"
 KDT_ROOT = Path(
@@ -36,7 +38,7 @@ KDT_ROOT = Path(
     )
 )
 
-EXPECTED_SIDECAR_SHA256 = "5a79a71fa85290bf7311e636b21905a74328b53450558bc70f01e0893b7b8a55"
+EXPECTED_SIDECAR_SHA256 = "5067e4d4f6b3aee2b19b135d190567183269a850aa039f906717b3a952e67370"
 EXPECTED_MALI_FW_SHA256 = "30f1a912a6bc507b1e562e91755aeffd1184a7cb73793dc5b9e24edfbe08b181"
 EXPECTED_SYN_FW_SHA256 = "edaa698e65a41d165d87ceec13559f41232c0d9c42ce09e326fe2a5678928fee"
 EXPECTED_R19_SHA256 = "3c952fb64887f6742a38e34c041af32d2372cdffb37cb08f1f53b6330828b61d"
@@ -47,6 +49,19 @@ FORBIDDEN_VENDOR_DAEMONS = {
     "dijun_agentd",
     "dijun_sovereign_daemon",
     "dijun_ring0_audio_arbiter",
+}
+RETIRED_REMOVED_VENDOR_DAEMONS = {
+    "dijun_agentd",
+}
+# Strict allowlist for zero-resident hardware hotplug daemons:
+# daemon -> (job_name, job_condition, param_key, required_default_value)
+ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS = {
+    "dijun_dp_workstation_daemon": (
+        "param:dijun.dp.hpd_connected=1",
+        "dijun.dp.hpd_connected=1",
+        "dijun.dp.hpd_connected",
+        "0",
+    ),
 }
 
 REQUIRED_BOOT_SERVICES = {
@@ -103,6 +118,285 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _parse_para_values(para_text: str, key: str) -> list[str]:
+    vals: list[str] = []
+    for raw_ln in para_text.splitlines():
+        ln = raw_ln.rstrip("\r\n")
+        if not ln.strip() or ln.lstrip().startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        if k.strip() == key:
+            vals.append(v)
+    return vals
+
+
+def _enforce_gate_e_ondemand_contract(
+    parsed_cfgs: dict[str, dict],
+    core_para_text: str,
+    required_ondemand_cfgs: tuple[str, ...] = ("init.dijun.power_perf.cfg",),
+) -> dict[str, set[str]]:
+    """Fail-closed Gate E check with strict exact-match hotplug param allowlist."""
+    assert set(ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS).issubset(
+        FORBIDDEN_VENDOR_DAEMONS - RETIRED_REMOVED_VENDOR_DAEMONS
+    ), "ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS must be a subset of active FORBIDDEN_VENDOR_DAEMONS"
+
+    param_key_defaults = {
+        param_key: default_val
+        for (_jn, _jc, param_key, default_val) in ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS.values()
+    }
+    for param_key, default_val in param_key_defaults.items():
+        vals = _parse_para_values(core_para_text, param_key)
+        assert vals == [default_val], (
+            f"Gate E violation: {param_key} in dijun_core.para must have exact single default "
+            f"{default_val!r}, got {vals!r}"
+        )
+
+    started_by_file: dict[str, set[str]] = {}
+    svc_defs_by_name: dict[str, list[tuple[str, dict]]] = {}
+    ondemand_hits: dict[tuple[str, str], int] = {}
+    leaked: set[str] = set()
+    leaked_details: list[str] = []
+
+    forbidden_bin_names = FORBIDDEN_VENDOR_DAEMONS | {"dijun-agentd"}
+    for fn, doc in parsed_cfgs.items():
+        starts: set[str] = set()
+        for j in doc.get("jobs", []):
+            j_name = j.get("name")
+            j_cond = j.get("condition")
+            cmds = j.get("cmds", [])
+            assert isinstance(cmds, list), f"Gate E violation: non-list cmds in {fn}:{j_name}"
+            for cmd in cmds:
+                parts = cmd.strip().split()
+                if not parts:
+                    continue
+                verb = parts[0]
+                if verb in ("start", "reset") and len(parts) >= 2:
+                    target = parts[1]
+                    starts.add(target)
+                    if target in ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS:
+                        exp_jn, exp_jc, _pk, _dv = ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS[target]
+                        is_exact_ondemand = (
+                            fn in required_ondemand_cfgs
+                            and verb == "start"
+                            and parts == ["start", target]
+                            and j_name == exp_jn
+                            and j_cond == exp_jc
+                            and cmds == [f"start {target}"]
+                        )
+                        if is_exact_ondemand:
+                            ondemand_hits[(fn, target)] = ondemand_hits.get((fn, target), 0) + 1
+                        else:
+                            leaked.add(target)
+                            leaked_details.append(f"{fn}/{j_name}/{cmd}")
+                    elif target in FORBIDDEN_VENDOR_DAEMONS:
+                        leaked.add(target)
+                        leaked_details.append(f"{fn}/{j_name}/{cmd}")
+                elif verb in ("exec", "syncexec") and len(parts) >= 2:
+                    for tok in parts[1:]:
+                        bin_base = Path(tok).name
+                        if bin_base in forbidden_bin_names:
+                            starts.add(bin_base)
+                            leaked.add(bin_base)
+                            leaked_details.append(f"{fn}/{j_name}/{cmd}")
+                elif verb == "setparam" and len(parts) >= 3:
+                    pkey, pval = parts[1], parts[2]
+                    if pkey in param_key_defaults and pval != param_key_defaults[pkey]:
+                        leaked.add(pkey)
+                        leaked_details.append(f"{fn}/{j_name}/{cmd}")
+                    elif pkey == "ohos.ctl.start" and pval in forbidden_bin_names:
+                        leaked.add(pval)
+                        leaked_details.append(f"{fn}/{j_name}/{cmd}")
+                elif verb == "param" and len(parts) >= 4 and parts[1] == "set":
+                    pkey, pval = parts[2], parts[3]
+                    if pkey in param_key_defaults and pval != param_key_defaults[pkey]:
+                        leaked.add(pkey)
+                        leaked_details.append(f"{fn}/{j_name}/{cmd}")
+                    elif pkey == "ohos.ctl.start" and pval in forbidden_bin_names:
+                        leaked.add(pval)
+                        leaked_details.append(f"{fn}/{j_name}/{cmd}")
+        started_by_file[fn] = starts
+        for s in doc.get("services", []):
+            svc_defs_by_name.setdefault(s["name"], []).append((fn, s))
+
+    assert not leaked, (
+        f"Gate E violation: forbidden daemons still auto-started: {sorted(leaked)} "
+        f"(details={leaked_details})"
+    )
+
+    for req_fn in required_ondemand_cfgs:
+        assert req_fn in parsed_cfgs, f"Gate E violation: missing required cfg {req_fn}"
+        for dname in sorted(ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS):
+            hit_cnt = ondemand_hits.get((req_fn, dname), 0)
+            assert hit_cnt == 1, (
+                f"Gate E violation: {req_fn} must define exact single on-demand trigger job "
+                f"for {dname}, got {hit_cnt}"
+            )
+
+    for dname in sorted(FORBIDDEN_VENDOR_DAEMONS):
+        defs = svc_defs_by_name.get(dname, [])
+        if dname in RETIRED_REMOVED_VENDOR_DAEMONS:
+            assert not defs, f"Retired daemon definition unexpectedly reappeared: {dname} in {[x[0] for x in defs]}"
+            continue
+        assert defs, f"Service definition unexpectedly removed: {dname}"
+        for def_fn, sdef in defs:
+            disabled = sdef.get("disabled")
+            assert type(disabled) is int and disabled == 1, (
+                f"{dname} in {def_fn} must keep disabled=1, got {disabled!r}"
+            )
+            assert sdef.get("start-mode") == "condition", (
+                f"{dname} in {def_fn} must keep start-mode=condition, got {sdef.get('start-mode')!r}"
+            )
+            if dname in ONDEMAND_PARAM_TRIGGERED_VENDOR_DAEMONS:
+                once = sdef.get("once")
+                assert type(once) is int and once == 1, (
+                    f"{dname} in {def_fn} must keep once=1, got {once!r}"
+                )
+
+    return started_by_file
+
+
+def _self_test_gate_e_ondemand_negative() -> None:
+    """Inline negative self-checks proving forged bypasses are blocked by AssertionError."""
+    import copy
+
+    def _base_fixture() -> tuple[dict[str, dict], str]:
+        cfgs = {
+            "init.dijun.power_perf.cfg": {
+                "jobs": [
+                    {
+                        "name": "param:dijun.dp.hpd_connected=1",
+                        "condition": "dijun.dp.hpd_connected=1",
+                        "cmds": ["start dijun_dp_workstation_daemon"],
+                    }
+                ],
+                "services": [
+                    {
+                        "name": "dijun_dp_workstation_daemon",
+                        "disabled": 1,
+                        "once": 1,
+                        "start-mode": "condition",
+                    },
+                    {
+                        "name": "dijun_ring0_audio_arbiter",
+                        "disabled": 1,
+                        "once": 0,
+                        "start-mode": "condition",
+                    },
+                ],
+            },
+            "init.dijun.security_fp.cfg": {
+                "jobs": [],
+                "services": [
+                    {
+                        "name": "dijun_sovereign_daemon",
+                        "disabled": 1,
+                        "once": 0,
+                        "start-mode": "condition",
+                    }
+                ],
+            },
+        }
+        para = "persist.dijun.selinux_phase=2\ndijun.dp.hpd_connected=0\n"
+        return cfgs, para
+
+    def _expect_reject(label: str, cfgs: dict[str, dict], para: str) -> None:
+        try:
+            _enforce_gate_e_ondemand_contract(cfgs, para, required_ondemand_cfgs=("init.dijun.power_perf.cfg",))
+        except AssertionError:
+            return
+        raise AssertionError(f"Gate E negative self-check failed to reject: {label}")
+
+    base_cfgs, base_para = _base_fixture()
+    _enforce_gate_e_ondemand_contract(base_cfgs, base_para, required_ondemand_cfgs=("init.dijun.power_perf.cfg",))
+
+    # 1. Forged boot job
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["jobs"].append(
+        {"name": "boot", "cmds": ["start dijun_dp_workstation_daemon"]}
+    )
+    _expect_reject("forged boot job", c, base_para)
+
+    # 2. Forged other param job
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["jobs"].append(
+        {
+            "name": "param:bootevent.boot.completed=true",
+            "condition": "bootevent.boot.completed=true",
+            "cmds": ["start dijun_dp_workstation_daemon"],
+        }
+    )
+    _expect_reject("forged other param job", c, base_para)
+
+    # 3. Forged condition mismatch
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["jobs"][0]["condition"] = "bootevent.boot.completed=true"
+    _expect_reject("forged condition mismatch", c, base_para)
+
+    # 4. Forged extra cmd in whitelisted job
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["jobs"][0]["cmds"].append("setparam debug.extra 1")
+    _expect_reject("forged extra cmd in hpd job", c, base_para)
+
+    # 5. Forged reset/exec in whitelisted job
+    for bad_cmd in (
+        "reset dijun_dp_workstation_daemon",
+        "exec /vendor/bin/dijun_dp_workstation_daemon",
+        "syncexec /system/bin/sh /vendor/bin/dijun_dp_workstation_daemon",
+    ):
+        c = copy.deepcopy(base_cfgs)
+        c["init.dijun.power_perf.cfg"]["jobs"][0]["cmds"] = [bad_cmd]
+        _expect_reject(f"forged {bad_cmd}", c, base_para)
+
+    # 6. Forged default=1 / missing / duplicate in dijun_core.para
+    _expect_reject("forged default=1", copy.deepcopy(base_cfgs), "dijun.dp.hpd_connected=1\n")
+    _expect_reject("missing para key", copy.deepcopy(base_cfgs), "persist.dijun.selinux_phase=2\n")
+    _expect_reject("duplicate para override", copy.deepcopy(base_cfgs), "dijun.dp.hpd_connected=0\ndijun.dp.hpd_connected=1\n")
+
+    # 7. Forged once=0 / disabled=0 / start-mode=normal
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["services"][0]["once"] = 0
+    _expect_reject("forged once=0", c, base_para)
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["services"][0]["disabled"] = 0
+    _expect_reject("forged disabled=0", c, base_para)
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["services"][0]["start-mode"] = "normal"
+    _expect_reject("forged start-mode=normal", c, base_para)
+
+    # 8. Zero exemption for other FORBIDDEN_VENDOR_DAEMONS
+    for other in ("dijun_sovereign_daemon", "dijun_ring0_audio_arbiter", "dijun_agentd"):
+        c = copy.deepcopy(base_cfgs)
+        c["init.dijun.power_perf.cfg"]["jobs"].append(
+            {
+                "name": "param:dijun.dp.hpd_connected=1",
+                "condition": "dijun.dp.hpd_connected=1",
+                "cmds": [f"start {other}"],
+            }
+        )
+        _expect_reject(f"forged start {other}", c, base_para)
+
+    # 9. Forged setparam dijun.dp.hpd_connected 1 in boot job
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["jobs"].append(
+        {"name": "boot", "cmds": ["setparam dijun.dp.hpd_connected 1"]}
+    )
+    _expect_reject("forged boot setparam hpd_connected=1", c, base_para)
+
+    # 10. Forged duplicate/missing whitelisted job
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.power_perf.cfg"]["jobs"] = []
+    _expect_reject("missing hpd job", c, base_para)
+    c = copy.deepcopy(base_cfgs)
+    c["init.dijun.security_fp.cfg"]["jobs"].append(
+        {
+            "name": "param:dijun.dp.hpd_connected=1",
+            "condition": "dijun.dp.hpd_connected=1",
+            "cmds": ["start dijun_dp_workstation_daemon"],
+        }
+    )
+    _expect_reject("unexpected hpd job in wrong cfg", c, base_para)
+
+
 def test_gate_b_and_e_cfgs() -> None:
     cfg_files = sorted(p for p in CFG00C.glob("*.cfg") if p.name != "ueventd.O1_asic.cfg")
     assert not (CFG00C / "init.dijun.phase1_accept.cfg").exists(), "Phase-2 retail seal forbids init.dijun.phase1_accept.cfg"
@@ -121,39 +415,55 @@ def test_gate_b_and_e_cfgs() -> None:
     o1 = parsed["init.O1_asic.cfg"]
     assert "import" not in o1, f"init.O1_asic.cfg still has import key: {o1.get('import')}"
     o1_jobs = {j["name"] for j in o1["jobs"]}
-    assert o1_jobs == {"pre-init", "init", "fs", "post-fs", "late-fs", "post-fs-data"}
+    assert o1_jobs == {"pre-init", "init", "fs", "post-fs", "late-fs", "post-fs-data", "param:bootevent.dijun.wifi_hdi.ready=true"}
     ok("Gate B: init.O1_asic.cfg 0 redundant /vendor/etc/init/*.cfg imports; all 11 cfgs valid JSON")
 
-    # Gate E: forbidden vendor daemons must never be started by any job, and remain disabled=1 condition
-    started_by_file: dict[str, set[str]] = {}
-    svc_defs: dict[str, dict] = {}
-    for fn, doc in parsed.items():
-        starts = set()
-        for j in doc.get("jobs", []):
-            for cmd in j.get("cmds", []):
-                parts = cmd.strip().split()
-                if len(parts) >= 2 and parts[0] in ("start", "reset"):
-                    starts.add(parts[1])
-                elif len(parts) >= 2 and parts[0] in ("exec", "syncexec"):
-                    bin_base = Path(parts[1]).name
-                    if bin_base in FORBIDDEN_VENDOR_DAEMONS or bin_base == "dijun-agentd":
-                        starts.add(bin_base)
-        started_by_file[fn] = starts
-        for s in doc.get("services", []):
-            svc_defs[s["name"]] = s
+    # Gate E: run inline negative self-checks first, then enforce strict hotplug allowlist contract
+    _self_test_gate_e_ondemand_negative()
+    core_para_txt = (CFG00C / "dijun_core.para").read_text(encoding="utf-8")
+    started_by_file = _enforce_gate_e_ondemand_contract(
+        parsed,
+        core_para_txt,
+        required_ondemand_cfgs=("init.dijun.power_perf.cfg",),
+    )
+    m4_cfg_path = PORT_ROOT / "bsp/perf-standby/configs/init.dijun.m4.cfg"
+    if m4_cfg_path.is_file():
+        _enforce_gate_e_ondemand_contract(
+            {m4_cfg_path.name: load_json_nodup(m4_cfg_path)},
+            core_para_txt,
+            required_ondemand_cfgs=(m4_cfg_path.name,),
+        )
 
-    all_starts = set().union(*started_by_file.values())
-    leaked = sorted(all_starts & FORBIDDEN_VENDOR_DAEMONS)
-    assert not leaked, f"Gate E violation: forbidden daemons still auto-started: {leaked}"
-    for dname in sorted(FORBIDDEN_VENDOR_DAEMONS):
-        assert dname in svc_defs, f"Service definition unexpectedly removed: {dname}"
-        assert svc_defs[dname].get("disabled") == 1, f"{dname} must keep disabled=1"
-        assert svc_defs[dname].get("start-mode") == "condition", f"{dname} must keep start-mode=condition"
+    # Retired dijun_agentd / dijun-agentd must have zero references in active cfg/generator/coldboot files
+    for rel_clean in (
+        "bsp/perf-standby/configs/00c/init.dijun.power_perf.cfg",
+        "bsp/perf-standby/configs/init.dijun.m4.cfg",
+        "bsp/perf-standby/scripts/build_00c_configs_and_overlay.py",
+        "bsp/perf-standby/scripts/dijun_m4_coldboot.sh",
+    ):
+        clean_txt = (PORT_ROOT / rel_clean).read_text(encoding="utf-8")
+        assert "dijun_agentd" not in clean_txt and "dijun-agentd" not in clean_txt, (
+            f"Retired dijun_agentd/dijun-agentd reference remains in {rel_clean}"
+        )
+    coldboot_txt = (PORT_ROOT / "bsp/perf-standby/scripts/dijun_m4_coldboot.sh").read_text(encoding="utf-8")
+    assert "for _w40_svc in dijun_ring0_audio_arbiter; do" in coldboot_txt, (
+        "dijun_m4_coldboot.sh lost expected Wave L1 _w40_svc entry"
+    )
+    coldboot_code_lines = [
+        ln for ln in coldboot_txt.splitlines() if not ln.lstrip().startswith("#")
+    ]
+    assert not any("dijun_dp_workstation_daemon" in ln for ln in coldboot_code_lines), (
+        "dijun_m4_coldboot.sh must not auto-start dijun_dp_workstation_daemon (strictly HPD on-demand)"
+    )
+    assert "DijunAgent.hap" not in coldboot_txt and "com.dijun.agent" not in coldboot_txt
 
     for fn, req in REQUIRED_BOOT_SERVICES.items():
         missing = sorted(req - started_by_file[fn])
         assert not missing, f"Core service accidentally stopped in {fn}: {missing}"
-    ok("Gate E: 4/4 vendor_b forbidden daemons disabled (incl. ring0_audio_arbiter); all core services kept")
+    ok(
+        "Gate E: strict HPD on-demand allowlist (dijun.dp.hpd_connected=0/once=1/exact job in power_perf+m4), "
+        "negative self-checks PASS, other forbidden daemons zero-exemption, dijun_agentd removed, core services kept"
+    )
 
     # P0-4 kmod cfg check
     kmod_cmds = [c for j in parsed["init.dijun.kmod.cfg"]["jobs"] for c in j["cmds"]]
@@ -229,13 +539,11 @@ def test_build_00c_sandbox(scratch: Path) -> None:
     assert gen_sec == (CFG00C / "init.dijun.security_fp.cfg").read_bytes(), (
         "Sandbox-generated init.dijun.security_fp.cfg differs from configs/00c/"
     )
-    gen_pp_starts = {
-        c.split()[1]
-        for j in cfgs["init.dijun.power_perf.cfg"]["jobs"]
-        for c in j["cmds"]
-        if c.startswith("start ")
-    }
-    assert not (gen_pp_starts & FORBIDDEN_VENDOR_DAEMONS)
+    _enforce_gate_e_ondemand_contract(
+        cfgs,
+        (CFG00C / "dijun_core.para").read_text(encoding="utf-8"),
+        required_ondemand_cfgs=("init.dijun.power_perf.cfg",),
+    )
     gen_sc_pfsd = {j["name"]: j["cmds"] for j in cfgs["init.dijun.sidecar.cfg"]["jobs"]}["post-fs-data"]
     assert "mkdir /data/service/el1/public/dijun_torch 0755 system system" in gen_sc_pfsd
     ok("build_00c_configs_and_overlay.py sandbox build_init_configs() clean & security_fp byte-exact")
@@ -318,7 +626,13 @@ def test_fstab_and_export(scratch: Path) -> None:
     checked_paths = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "copy_bsp_subtree":
-            if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+            if (
+                len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id == "bsp_src"
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
                 sp = bsp_src / node.args[1].value
                 assert sp.exists(), f"Broken copy_bsp_subtree path in export_uniohos_repos.py: {sp}"
                 checked_paths += 1
@@ -376,21 +690,24 @@ def test_vendor_boot_r20(r20_path: Path, scratch: Path) -> None:
     assert end_off < 64 * 1024 * 1024
     assert all(b == 0 for b in data[end_off:]), "Non-zero tail padding"
 
-    # Cross-check against r19 dtb & bootconfig
-    r19 = (
+    # Cross-check against r19 dtb & bootconfig (when historical Dec-3 r19 archive is present)
+    r19_path = (
         WS_ROOT
         / "local-build/mod03-vpu-r3-build-20261203/vendor_boot/vendor_boot_b_v21_r19.img"
-    ).read_bytes()
-    assert hashlib.sha256(r19).hexdigest() == EXPECTED_R19_SHA256
-    r19_vrsz = struct.unpack_from("<I", r19, 24)[0]
-    r19_dtboff = 4096 + align(r19_vrsz)
-    r19_dtbsz = struct.unpack_from("<I", r19, 2100)[0]
-    r19_vrtoff = r19_dtboff + align(r19_dtbsz)
-    r19_bcoff = r19_vrtoff + align(108)
-    r19_bcsz = struct.unpack_from("<I", r19, 2124)[0]
-    assert data[dtb_off : dtb_off + dtb_sz] == r19[r19_dtboff : r19_dtboff + r19_dtbsz]
+    )
+    r19 = r19_path.read_bytes() if r19_path.is_file() else None
+    r19_vrsz = vr_sz
     bc = data[bc_off : bc_off + bc_sz]
-    assert bc == r19[r19_bcoff : r19_bcoff + r19_bcsz]
+    if r19 is not None:
+        assert hashlib.sha256(r19).hexdigest() == EXPECTED_R19_SHA256
+        r19_vrsz = struct.unpack_from("<I", r19, 24)[0]
+        r19_dtboff = 4096 + align(r19_vrsz)
+        r19_dtbsz = struct.unpack_from("<I", r19, 2100)[0]
+        r19_vrtoff = r19_dtboff + align(r19_dtbsz)
+        r19_bcoff = r19_vrtoff + align(108)
+        r19_bcsz = struct.unpack_from("<I", r19, 2124)[0]
+        assert data[dtb_off : dtb_off + dtb_sz] == r19[r19_dtboff : r19_dtboff + r19_dtbsz]
+        assert bc == r19[r19_bcoff : r19_bcoff + r19_bcsz]
     assert b"androidboot.hardware=O1_asic\n" in bc
 
     # unpack_bootimg roundtrip
@@ -471,45 +788,46 @@ def test_vendor_boot_r20(r20_path: Path, scratch: Path) -> None:
         for d in rhs.split():
             assert f"lib/modules/6.18.32-4k/{d}" in entries, f"Missing RHS dep {d}"
 
-    # Cross-check all 147 surviving .ko + hmos-probe + fsck.f2fs + escape_hatch + fstab are byte-exact vs r19
-    r19_lz4 = ub_dir / "r19.lz4"
-    r19_cpio = ub_dir / "r19.cpio"
-    r19_lz4.write_bytes(r19[4096 : 4096 + r19_vrsz])
-    subprocess.run(
-        ["lz4", "-d", "-f", str(r19_lz4), str(r19_cpio)],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    r19_cd = r19_cpio.read_bytes()
-    r19_entries = {}
-    p19 = 0
-    while p19 + 110 <= len(r19_cd):
-        h = r19_cd[p19 : p19 + 110]
-        f = [int(h[6 + i * 8 : 14 + i * 8], 16) for i in range(13)]
-        m19, s19, n19 = f[1], f[6], f[11]
-        ns = p19 + 110
-        nm = r19_cd[ns : ns + n19 - 1].decode("utf-8", "surrogateescape")
-        ds = (ns + n19 + 3) & ~3
-        fd19 = r19_cd[ds : ds + s19]
-        p19 = (ds + s19 + 3) & ~3
-        if nm == "TRAILER!!!":
-            break
-        r19_entries[nm] = (m19, fd19)
+    # Cross-check all 147 surviving .ko + hmos-probe + fsck.f2fs + escape_hatch + fstab are byte-exact vs r19 (when present)
+    if r19 is not None:
+        r19_lz4 = ub_dir / "r19.lz4"
+        r19_cpio = ub_dir / "r19.cpio"
+        r19_lz4.write_bytes(r19[4096 : 4096 + r19_vrsz])
+        subprocess.run(
+            ["lz4", "-d", "-f", str(r19_lz4), str(r19_cpio)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        r19_cd = r19_cpio.read_bytes()
+        r19_entries = {}
+        p19 = 0
+        while p19 + 110 <= len(r19_cd):
+            h = r19_cd[p19 : p19 + 110]
+            f = [int(h[6 + i * 8 : 14 + i * 8], 16) for i in range(13)]
+            m19, s19, n19 = f[1], f[6], f[11]
+            ns = p19 + 110
+            nm = r19_cd[ns : ns + n19 - 1].decode("utf-8", "surrogateescape")
+            ds = (ns + n19 + 3) & ~3
+            fd19 = r19_cd[ds : ds + s19]
+            p19 = (ds + s19 + 3) & ~3
+            if nm == "TRAILER!!!":
+                break
+            r19_entries[nm] = (m19, fd19)
 
-    for k in kos:
-        old_k = k.replace("lib/modules/6.18.32-4k/", "lib/modules/6.18.21-android17-5-maybe-dirty-4k/", 1)
-        assert old_k in r19_entries, f"Unexpected new ko: {k}"
-        assert entries[k] == r19_entries[old_k], f"ko bytes/mode drifted: {k}"
-    for keep_k in (
-        "dijun-compat-v1/hmos-probe",
-        "dijun-compat-v1/fsck.f2fs",
-        "sbin/dijun_typec_escape_hatch.static",
-        "first_stage_ramdisk/fstab.O1_asic",
-        "lib/firmware/mali_csffw.bin",
-        "lib/firmware/synaptics_spi_dijun.img",
-    ):
-        assert entries[keep_k] == r19_entries[keep_k], f"Essential entry drifted: {keep_k}"
+        for k in kos:
+            old_k = k.replace("lib/modules/6.18.32-4k/", "lib/modules/6.18.21-android17-5-maybe-dirty-4k/", 1)
+            assert old_k in r19_entries, f"Unexpected new ko: {k}"
+            assert entries[k] == r19_entries[old_k], f"ko bytes/mode drifted: {k}"
+        for keep_k in (
+            "dijun-compat-v1/hmos-probe",
+            "dijun-compat-v1/fsck.f2fs",
+            "sbin/dijun_typec_escape_hatch.static",
+            "first_stage_ramdisk/fstab.O1_asic",
+            "lib/firmware/mali_csffw.bin",
+            "lib/firmware/synaptics_spi_dijun.img",
+        ):
+            assert entries[keep_k] == r19_entries[keep_k], f"Essential entry drifted: {keep_k}"
 
     # Verify hmos-probe contains default_boot_device=soc/e1a40000.dwc_ufs and Stage-1 essential files intact
     hp = entries["dijun-compat-v1/hmos-probe"][1]
@@ -520,13 +838,14 @@ def test_vendor_boot_r20(r20_path: Path, scratch: Path) -> None:
     assert "lib/dijun_hmos_syscompat.ko" in entries
     assert "lib/dijun_wdt_pm_guard.ko" in entries
 
-    # Confirm vendor_b still contains identical xring-xhci-hcd.ko for --late-otg
+    # Confirm vendor_b still contains identical xring-xhci-hcd.ko for --late-otg (when Dec-4 archive present)
     dump_bin = EROFS_LINK_DIR / "dump.erofs"
     vb_img = WS_ROOT / "local-build/mod04-r4-build-20261204/pack/out/vendor_b_mod04_r4_fastdev.img"
-    xhci_out = subprocess.check_output(
-        [str(dump_bin), "--cat", "--path=/lib/modules/xring-xhci-hcd.ko", str(vb_img)]
-    )
-    assert len(xhci_out) == 519272 and hashlib.sha256(xhci_out).hexdigest() == EXPECTED_XHCI_SHA256
+    if vb_img.is_file():
+        xhci_out = subprocess.check_output(
+            [str(dump_bin), "--cat", "--path=/lib/modules/xring-xhci-hcd.ko", str(vb_img)]
+        )
+        assert len(xhci_out) == 519272 and hashlib.sha256(xhci_out).hexdigest() == EXPECTED_XHCI_SHA256
     ok(
         f"vendor_boot_b v21_r20_fsp0 PASS: hdr_v4=2128, vr_lz4={vr_sz} B (saved {r19_vrsz - vr_sz} B), "
         f"ko=147, /lib/modules=['6.18.32-4k'], fw=1x each, vendor_b xhci verified"

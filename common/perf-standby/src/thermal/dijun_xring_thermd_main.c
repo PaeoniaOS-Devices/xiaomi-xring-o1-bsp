@@ -303,7 +303,9 @@ int main(int argc, char **argv)
     }
 
     while (!g_stop_requested) {
-        (void)dijun_thermd_step(ctx, dijun_thermd_monotonic_ms());
+        /* Pass 0ULL so thermd samples CLOCK_MONOTONIC strictly after reading perf_daemon.status */
+        (void)dijun_thermd_step(ctx, 0ULL);
+        uint64_t last_step_ms = dijun_thermd_monotonic_ms();
         if (status_mode) {
             char out[2048];
             size_t len = dijun_thermd_format_status(ctx, out, sizeof(out));
@@ -319,13 +321,19 @@ int main(int argc, char **argv)
             perf_inotify_fd = open_perf_inotify_watch(cfg.perf_status_path, &perf_base_name);
         }
         int sleep_ms = dijun_thermd_compute_sleep_ms(ctx);
-        uint64_t deadline = dijun_thermd_monotonic_ms() + (uint64_t)sleep_ms;
+        uint64_t deadline = last_step_ms + (uint64_t)sleep_ms;
+        uint64_t first_ino_event_ms = 0ULL;
+        uint64_t ino_wake_at = 0ULL;
         while (!g_stop_requested) {
             uint64_t cur_ms = dijun_thermd_monotonic_ms();
-            if (cur_ms >= deadline) {
+            uint64_t eff_deadline = deadline;
+            if (ino_wake_at > 0ULL && ino_wake_at < eff_deadline) {
+                eff_deadline = ino_wake_at;
+            }
+            if (cur_ms >= eff_deadline) {
                 break;
             }
-            uint64_t rem = deadline - cur_ms;
+            uint64_t rem = eff_deadline - cur_ms;
             int wait_ms = (rem > 60000ULL) ? 60000 : (int)rem;
             struct pollfd pfds[2];
             nfds_t nfds = 0;
@@ -394,7 +402,15 @@ int main(int argc, char **argv)
                     break;
                 }
                 if (relevant) {
-                    break;
+                    uint64_t ev_now_ms = dijun_thermd_monotonic_ms();
+                    if (first_ino_event_ms == 0ULL) {
+                        first_ino_event_ms = ev_now_ms;
+                    }
+                    ino_wake_at = dijun_thermd_compute_inotify_wake_ms(
+                        ev_now_ms, last_step_ms, first_ino_event_ms, deadline);
+                    if (ev_now_ms >= ino_wake_at) {
+                        break;
+                    }
                 }
             }
         }

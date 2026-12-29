@@ -304,25 +304,23 @@ static void test_bridge_0660_and_concurrency(const char *tdir) {
 
 static void test_repo_parity_and_cfg(const char *bsp_root) {
     char p1[512], p2[512];
-    size_t n1 = 0, n2 = 0;
+    size_t n1 = 0;
 
     snprintf(p1, sizeof(p1), "%s/sidecar-init/dijun_sidecar_init.c", bsp_root);
     snprintf(p2, sizeof(p2), "%s/vpu-bridge/src/sidecar_init/dijun_sidecar_init.c", bsp_root);
     char *b1 = read_entire_file(p1, &n1);
-    char *b2 = read_entire_file(p2, &n2);
-    CHECK(b1 && b2 && n1 == n2 && memcmp(b1, b2, n1) == 0,
-          "dual-copy byte parity: dijun_sidecar_init.c");
+    CHECK(b1 != NULL && n1 > 100U, "single-source canonical present: sidecar-init/dijun_sidecar_init.c");
+    CHECK(access(p2, F_OK) != 0 && errno == ENOENT,
+          "stale fork removed: vpu-bridge/src/sidecar_init/dijun_sidecar_init.c");
     free(b1);
-    free(b2);
 
     snprintf(p1, sizeof(p1), "%s/sidecar-init/dijun_sidecar_bridge.c", bsp_root);
     snprintf(p2, sizeof(p2), "%s/vpu-bridge/src/sidecar_init/dijun_sidecar_bridge.c", bsp_root);
     b1 = read_entire_file(p1, &n1);
-    b2 = read_entire_file(p2, &n2);
-    CHECK(b1 && b2 && n1 == n2 && memcmp(b1, b2, n1) == 0,
-          "dual-copy byte parity: dijun_sidecar_bridge.c");
+    CHECK(b1 != NULL && n1 > 100U, "single-source canonical present: sidecar-init/dijun_sidecar_bridge.c");
+    CHECK(access(p2, F_OK) != 0 && errno == ENOENT,
+          "stale fork removed: vpu-bridge/src/sidecar_init/dijun_sidecar_bridge.c");
     free(b1);
-    free(b2);
 
     snprintf(p1, sizeof(p1), "%s/perf-standby/configs/00c/init.dijun.security_fp.cfg", bsp_root);
     b1 = read_entire_file(p1, &n1);

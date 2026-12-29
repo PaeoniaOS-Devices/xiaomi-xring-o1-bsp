@@ -228,6 +228,47 @@ static void test_t4_clean_root_selftest_e2e(const char *workdir)
         close(rfd);
         TCHECK(strcmp(got, "10:279") == 0, "T4c shub_read_attr resolves direct_channel/dev");
     }
+
+    /* T4d: b000044 OS4 mali_kbase.ko depends on xring-noc.ko (noc_register_exception):
+     *   1) Verify dijun_init.c calls shub_stage0_auto_stage() strictly before gpu_stage0_auto_stage().
+     *   2) Verify gpu_ensure_noc_prereq() is a zero-load no-op when xring_noc is already live,
+     *      and idempotently loads dmd.ko + xring-noc.ko when xring_noc is not yet live. */
+    {
+        char sr[512], dlkm[600], rd[600], p_dmd[700], p_noc[700], p_st[700];
+        snprintf(sr, sizeof(sr), "%s/t4d_gpu_prereq", workdir);
+        snprintf(dlkm, sizeof(dlkm), "%s/dlkm", sr);
+        snprintf(rd, sizeof(rd), "%s/ramdisk", sr);
+        snprintf(p_dmd, sizeof(p_dmd), "%s/extra/xring-modules/drivers/dmd/dmd.ko", rd);
+        snprintf(p_noc, sizeof(p_noc), "%s/extra/xring-modules/drivers/noc/xring-noc.ko", rd);
+        TCHECK(mkdirs(dlkm) == 0, "T4d mkdir dlkm");
+        TCHECK(textfile(p_dmd, "FAKE_DMD_KO_PAYLOAD") == 0, "T4d seed dmd.ko");
+        TCHECK(textfile(p_noc, "FAKE_NOC_KO_PAYLOAD") == 0, "T4d seed xring-noc.ko");
+
+        int rfd = open(sr, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        TCHECK(rfd >= 0, "T4d open mock rootfd");
+        g_gpu_no_load = 1;
+        g_gpu_fail_at = -1;
+        g_gpu_hang_at = -1;
+        unsigned long long dl = uptime_ms() + 3000ull;
+
+        /* Case A: xring_noc absent -> prereq self-heals by loading both dmd & xring-noc */
+        unsigned n_loaded = gpu_ensure_noc_prereq(rfd, dlkm, rd, dl);
+        TCHECK(n_loaded == 2u, "T4d gpu_ensure_noc_prereq loads dmd + xring-noc when absent");
+
+        /* Case B: dmd live, xring_noc absent -> loads only xring-noc */
+        snprintf(p_st, sizeof(p_st), "%s/sys/module/dmd/initstate", sr);
+        TCHECK(textfile(p_st, "live\n") == 0, "T4d mark dmd live");
+        n_loaded = gpu_ensure_noc_prereq(rfd, dlkm, rd, dl);
+        TCHECK(n_loaded == 1u, "T4d gpu_ensure_noc_prereq loads only xring-noc when dmd live");
+
+        /* Case C: xring_noc already live -> zero-cost no-op */
+        snprintf(p_st, sizeof(p_st), "%s/sys/module/xring_noc/initstate", sr);
+        TCHECK(textfile(p_st, "live\n") == 0, "T4d mark xring_noc live");
+        n_loaded = gpu_ensure_noc_prereq(rfd, dlkm, rd, dl);
+        TCHECK(n_loaded == 0u, "T4d gpu_ensure_noc_prereq is no-op when xring_noc already live");
+        close(rfd);
+        g_gpu_no_load = 0;
+    }
 }
 
 struct tsan_arg {

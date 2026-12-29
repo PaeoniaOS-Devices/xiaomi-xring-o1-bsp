@@ -28,6 +28,7 @@ BRIDGE_SRCS := \
 	dijun_sidecar_bridge.c \
 	xr_audio_backend.c \
 	xr_spatial_dap_dap.c \
+	xr_ozo_bridge.c \
 	xr_usb_dac.c \
 	xr_btaudio_offload.c \
 	xr_btaudio_lhdcv5.c
@@ -55,9 +56,9 @@ HOST_CFLAGS := $(COMMON_CFLAGS) \
 	-ffile-prefix-map=$(CURDIR)=/workspace/common/audio-bt-dac/sidecar-audio-bridge \
 	-ffile-prefix-map=$(BUILD_DIR)=/build
 
-.PHONY: all dijun_sidecar_bridge host-xr-audio-obj clean
+.PHONY: all dijun_sidecar_bridge dijun_seaaudio_worker host-xr-audio-obj clean
 
-all: dijun_sidecar_bridge
+all: dijun_sidecar_bridge dijun_seaaudio_worker
 
 dijun_sidecar_bridge: $(BUILD_DIR)/dijun_sidecar_bridge
 
@@ -70,6 +71,17 @@ $(BUILD_DIR)/dijun_sidecar_bridge.unstripped: $(BRIDGE_OBJS)
 	$(BIONIC_CC) $(BRIDGE_OBJS) $(BIONIC_LDFLAGS) -o $@
 
 $(BUILD_DIR)/dijun_sidecar_bridge: $(BUILD_DIR)/dijun_sidecar_bridge.unstripped
+	cp $< $@
+	$(LLVM_STRIP) --strip-all $@
+	chmod 0755 $@
+
+dijun_seaaudio_worker: $(BUILD_DIR)/dijun_seaaudio_worker
+
+$(BUILD_DIR)/dijun_seaaudio_worker.unstripped: dijun_seaaudio_worker.c
+	@mkdir -p $(dir $@)
+	$(BIONIC_CC) $(BIONIC_CFLAGS) $< $(BIONIC_LDFLAGS) -o $@
+
+$(BUILD_DIR)/dijun_seaaudio_worker: $(BUILD_DIR)/dijun_seaaudio_worker.unstripped
 	cp $< $@
 	$(LLVM_STRIP) --strip-all $@
 	chmod 0755 $@

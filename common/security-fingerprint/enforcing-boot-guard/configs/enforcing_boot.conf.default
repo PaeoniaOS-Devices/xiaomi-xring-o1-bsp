@@ -1,9 +1,0 @@
-# Default Cold-Boot SELinux Enforcing Configuration
-# Target path on device: /data/vendor/dijun/enforcing_boot.conf
-enforcing_default=1
-boot_guard_timeout_sec=90
-boot_guard_stable_ticks=2
-boot_guard_crash_loop_limit=3
-ok_marker=/data/vendor/dijun/BOOT_ENFORCING_OK
-avc_rescue_log=/data/vendor/dijun/last_enforcing_avc.log
-recovery_disable_flag=/data/vendor/dijun/disable_enforcing

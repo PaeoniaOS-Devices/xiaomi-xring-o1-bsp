@@ -500,9 +500,65 @@ static void free_internal_dpb_pool(struct dijun_vpu_hw_ctx *ctx, struct dijun_vp
     sess->hw_dec_dpb_buf_sz = 0u;
 }
 
+static int try_init_oss_dec_session(struct dijun_vpu_hw_ctx *ctx,
+                                    struct dijun_vpu_hw_session *sess,
+                                    int *out_attempted)
+{
+    *out_attempted = 0;
+    if (!ctx || !sess || !ctx->oss_ctx) return -ENOSYS;
+    struct dijun_vpu_engine_config ecfg;
+    if (dijun_vpu_oss_ctx_get_config(ctx->oss_ctx, &ecfg) != 0) return -EINVAL;
+    if (dijun_vpu_oss_select_dec_route(&ecfg, sess->codec_type) != DIJUN_VPU_ROUTE_OSS) {
+        return 0;
+    }
+
+    *out_attempted = 1;
+    if (sess->ext_pool_mode != 0) {
+        /* External zero-copy output pool handoff is not yet implemented on OSS path.
+         * Decide cleanly at init time so fallback_stock=1 transparently uses stock
+         * VC8000D instead of failing on the first frame, and fallback_stock=0 fails closed. */
+        if (ecfg.fallback_stock != 0u) {
+            dijun_vpu_oss_ctx_record_fallback(ctx->oss_ctx, "dec_ext_pool_fallback_stock");
+            return 1;
+        }
+        dijun_vpu_oss_ctx_record_reject(ctx->oss_ctx, "dec_ext_pool_unsupported");
+        return -ENOTSUP;
+    }
+
+    struct dijun_vpu_oss_dec_cfg ocfg;
+    memset(&ocfg, 0, sizeof(ocfg));
+    ocfg.codec_type = sess->codec_type;
+    ocfg.width = sess->width;
+    ocfg.height = sess->height;
+    ocfg.out_fmt = (sess->bit_depth == 10u) ? DIJUN_VPU_OSS_FMT_P010 : DIJUN_VPU_OSS_FMT_NV12;
+    ocfg.pp0_stride_align = 128u;
+    ocfg.enable_drc = true;
+    ocfg.mock_mode = (ctx->in_process_preflight != 0);
+
+    dijun_vpu_oss_dec_session_t *os = NULL;
+    int rc = dijun_vpu_oss_dec_open(ctx->oss_ctx, &ocfg, &os);
+    if (rc == 0 && os) {
+        sess->oss_dec = os;
+        sess->dec_engine = DIJUN_DEC_ENGINE_OSS_VCMD;
+        return 0;
+    }
+    if (ecfg.fallback_stock != 0u && dijun_vpu_oss_is_fallback_eligible(rc)) {
+        dijun_vpu_oss_ctx_record_fallback(ctx->oss_ctx, "dec_oss_fallback_stock");
+        return 1; /* Signal clean fallback to stock VC8000D */
+    }
+    return (rc < 0) ? rc : -EIO;
+}
+
 int dijun_vpu_hw_dec_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu_hw_session *sess)
 {
-    if (!ctx || !sess || !ctx->hw_vdec_usable ||
+    if (!ctx || !sess) return -EINVAL;
+    int oss_attempted = 0;
+    int oss_rc = try_init_oss_dec_session(ctx, sess, &oss_attempted);
+    if (oss_attempted) {
+        if (oss_rc == 0) return 0;
+        if (oss_rc < 0) return oss_rc;
+    }
+    if (!ctx->hw_vdec_usable ||
         !ctx->hw_ops.dwl_init || !ctx->hw_ops.vcdec_init) {
         return -ENODEV;
     }
@@ -666,6 +722,12 @@ int dijun_vpu_hw_dec_init_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu
 void dijun_vpu_hw_dec_release_session(struct dijun_vpu_hw_ctx *ctx, struct dijun_vpu_hw_session *sess)
 {
     if (!ctx || !sess) return;
+    if (sess->oss_dec) {
+        dijun_vpu_oss_dec_close(sess->oss_dec);
+        sess->oss_dec = NULL;
+        sess->dec_engine = DIJUN_DEC_ENGINE_NONE;
+        return;
+    }
     if (sess->hw_dec_inst && ctx->hw_ops.vcdec_abort && ctx->hw_ops.vcdec_abort_after) {
         (void)ctx->hw_ops.vcdec_abort(sess->hw_dec_inst);
         (void)ctx->hw_ops.vcdec_abort_after(sess->hw_dec_inst);
@@ -870,7 +932,13 @@ int dijun_vpu_hw_dec_reset_iq_for_reconfig(struct dijun_vpu_hw_session *sess)
 
 void dijun_vpu_hw_dec_flush(struct dijun_vpu_hw_session *sess, uint32_t port_mask)
 {
+    (void)port_mask;
     if (!sess || !sess->ctx) return;
+    if (sess->oss_dec) {
+        dijun_vpu_oss_dec_reset(sess->oss_dec);
+        sess->frame_index = 0u;
+        return;
+    }
     int had_hw_inst = (sess->hw_dec_inst != NULL) ? 1 : 0;
 
     /* R3.6: Release old hardware decoder FIRST so all in-flight VCMD/DMA exits 100%
@@ -2801,13 +2869,10 @@ static void trigger_ext_hdr_reconfig(struct dijun_vpu_hw_session *sess,
                           ? prev_ext_sb
                           : base_sb;
     uint64_t eff_next_sz = next_buf_sz;
-    if (!allow_inherit_stride && !sess->ext_afbc_active &&
-        eff_next_sz > 0u && prev_cfg_sb > req_sb && req_sb > 0u) {
+    if (!sess->ext_afbc_active &&
+        eff_next_sz > 0u && prev_cfg_sb > 0u && prev_cfg_sb != req_sb && req_sb > 0u) {
         eff_next_sz = (eff_next_sz * (uint64_t)req_sb + (uint64_t)prev_cfg_sb - 1ULL) /
                       (uint64_t)prev_cfg_sb;
-    }
-    if (eff_next_sz > 0u) {
-        sess->hw_dec_min_buf_sz = eff_next_sz;
     }
     uint32_t sh_align = (sess->codec_type == DIJUN_VPU_CODEC_AVC) ? 16u : 8u;
     uint32_t req_sh = (sess->hw_dec_ppu_crop_active && !sess->ext_afbc_active &&
@@ -2822,6 +2887,16 @@ static void trigger_ext_hdr_reconfig(struct dijun_vpu_hw_session *sess,
         if (need_sha > req_sh && need_sha <= 8192u) {
             req_sh = need_sha;
         }
+        if (req_sb > prev_cfg_sb) {
+            uint64_t min_geo_sz = (uint64_t)req_sb * (uint64_t)req_sh +
+                                  (uint64_t)req_sb * (((uint64_t)req_sh + 1ULL) / 2ULL);
+            if (eff_next_sz < min_geo_sz) {
+                eff_next_sz = min_geo_sz;
+            }
+        }
+    }
+    if (eff_next_sz > 0u) {
+        sess->hw_dec_min_buf_sz = eff_next_sz;
     }
 
     resp->out_bytes_written = 0u;
@@ -2832,6 +2907,10 @@ static void trigger_ext_hdr_reconfig(struct dijun_vpu_hw_session *sess,
     resp->out_color_format = cfg_fmt;
     resp->out_pool_gen = sess->active_pool_gen;
     resp->out_buf_id = dijun_vpu_pack_res_chg_min_bufs(eff_sugg);
+    resp->crop_x = (sess->hw_dec_ppu_crop_active && !sess->ext_afbc_active) ? 0u : sess->hw_dec_crop_x;
+    resp->crop_y = (sess->hw_dec_ppu_crop_active && !sess->ext_afbc_active) ? 0u : sess->hw_dec_crop_y;
+    resp->crop_w = vis_w;
+    resp->crop_h = vis_h;
     resp->backend_used = DIJUN_VPU_BACKEND_OS4_HW;
     resp->out_flags = DIJUN_VPU_FLAG_RES_CHANGED | DIJUN_VPU_FLAG_NEED_MORE_INPUT |
                       build_dec_hdr_wire_flags(sess);
@@ -3503,6 +3582,11 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                 sess->ext_iq_reset_done = 0;
                 sess->pending_res_reconfig = 1;
                 sess->hw_dec_info_set = 0;
+                sess->ext_stride_bytes = 0u;
+                sess->ext_chroma_stride = 0u;
+                sess->ext_slice_height = 0u;
+                sess->headroom_reconfig_done = 0u;
+                sess->recal_deferred_logs = 0u;
 
                 if (ctx->hw_ops.vcdec_get_info) {
                     memset(seq_inf, 0, 0x500u);
@@ -3543,7 +3627,11 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                 if (sess->ext_fallback_active) {
                     free_internal_dpb_pool(ctx, sess);
                 }
-                (void)stash_res_chg_packet(sess, cur_va, cur_len, pts, is_eos, in_flags);
+                {
+                    const uint8_t *stash_va = (subframes_decoded == 0) ? base_va : cur_va;
+                    size_t stash_len = (subframes_decoded == 0) ? total_len : cur_len;
+                    (void)stash_res_chg_packet(sess, stash_va, stash_len, pts, is_eos, in_flags);
+                }
                 break;
             }
 
@@ -3552,6 +3640,7 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                 sess->hw_dec_hdrs_ready = 1;
                 sess->dec_consec_strm_err = 0u;
                 uint32_t prev_sess_w = sess->width;
+                uint32_t prev_sess_h = sess->height;
                 uint32_t prev_seq_w = sess->hw_dec_seq_w;
                 uint32_t prev_seq_h = sess->hw_dec_seq_h;
                 uint32_t prev_vis_w = sess->hw_dec_vis_w;
@@ -3618,16 +3707,58 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                         }
                     }
                 }
-                int dims_changed = (prev_seq_w != 0u &&
-                                    (sess->hw_dec_seq_w != prev_seq_w ||
-                                     sess->hw_dec_seq_h != prev_seq_h ||
-                                     sess->hw_dec_vis_w != prev_vis_w ||
-                                     sess->hw_dec_vis_h != prev_vis_h ||
-                                     sess->hw_dec_crop_x != prev_cx ||
-                                     sess->hw_dec_crop_y != prev_cy ||
-                                     sess->hw_dec_crop_w != prev_cw ||
-                                     sess->hw_dec_crop_h != prev_ch ||
-                                     sess->hw_dec_interlaced != prev_inter)) ? 1 : 0;
+                int geom_dims_changed = (prev_seq_w != 0u &&
+                                         (sess->hw_dec_seq_w != prev_seq_w ||
+                                          sess->hw_dec_seq_h != prev_seq_h ||
+                                          sess->hw_dec_vis_w != prev_vis_w ||
+                                          sess->hw_dec_vis_h != prev_vis_h)) ? 1 : 0;
+                int dims_changed = (geom_dims_changed ||
+                                    (prev_seq_w != 0u &&
+                                     (sess->hw_dec_crop_x != prev_cx ||
+                                      sess->hw_dec_crop_y != prev_cy ||
+                                      sess->hw_dec_crop_w != prev_cw ||
+                                      sess->hw_dec_crop_h != prev_ch ||
+                                      sess->hw_dec_interlaced != prev_inter))) ? 1 : 0;
+                if (dret == DIJUN_VCDEC_HDRS_RDY &&
+                    (sess->ext_pool_mode || sess->ext_fallback_active) &&
+                    sess->hw_dec_info_set && geom_dims_changed) {
+                    /* T6 (P0-5): OS4 libvpudec.so (HEVC DASH adaptive switch, e.g. 1280x720->1920x1080)
+                     * may return DIJUN_VCDEC_HDRS_RDY (4) instead of RESOLUTION_CHANGED (11) mid-stream.
+                     * Never call VCDecSetInfo in-place against active old-gen slots (which leaves stale
+                     * next_buf_size, cur_ys vs ext_sb stride mismatch, dret=12 stalls, and OMX crop
+                     * mismatch). Route mid-stream dimension changes through the 4-step drain + Port 1
+                     * reconfig state machine identically to DIJUN_VCDEC_RESOLUTION_CHANGED! */
+                    uint32_t old_gen = sess->active_pool_gen;
+                    dijun_vpu_hw_mem_mark_gen_retiring(sess, old_gen);
+                    sess->retiring_pool_gen = old_gen;
+                    sess->active_pool_gen = old_gen + 1u;
+                    sess->ext_iq_reset_done = 0;
+                    sess->pending_res_reconfig = 1;
+                    sess->hw_dec_info_set = 0;
+                    sess->hw_dec_res_chg_crop_stale = 1u;
+                    sess->ext_stride_bytes = 0u;
+                    sess->ext_chroma_stride = 0u;
+                    sess->ext_slice_height = 0u;
+                    sess->headroom_reconfig_done = 0u;
+                    sess->recal_deferred_logs = 0u;
+                    if (sess->ext_fallback_active) {
+                        free_internal_dpb_pool(ctx, sess);
+                    }
+                    dijun_vpu_hw_logf(ctx,
+                        "hdrs_rdy mid_stream_res_chg: sid=%u codec=%u gen=%u->%u %ux%u(%ux%u)->%ux%u(%ux%u) owned=%u",
+                        sess->session_id, sess->codec_type, old_gen, sess->active_pool_gen,
+                        prev_seq_w, prev_seq_h, prev_vis_w, prev_vis_h,
+                        sess->hw_dec_seq_w, sess->hw_dec_seq_h,
+                        sess->hw_dec_vis_w, sess->hw_dec_vis_h,
+                        count_ext_owned_by_client_slots(sess));
+                    {
+                        const uint8_t *stash_va = (subframes_decoded == 0) ? base_va : cur_va;
+                        size_t stash_len = (subframes_decoded == 0) ? total_len : cur_len;
+                        (void)stash_res_chg_packet(sess, stash_va, stash_len, pts, is_eos, in_flags);
+                    }
+                    ext_res_change_stop = 1;
+                    break;
+                }
                 if (sess->ext_pool_mode && sess->hw_dec_info_set && !dims_changed) {
                     /* R3.6: Same-dimension repeated HDRS_RDY while InputQueue is live: skip
                      * VCDecSetInfo/VCDecGetBufferInfo (prevents InputQueueReset wipe), feed any
@@ -3647,10 +3778,18 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                         sess->hw_dec_seq_w ? sess->hw_dec_seq_w : sess->width,
                         sess->hw_dec_seq_h ? sess->hw_dec_seq_h : sess->height,
                         skip_sb, avail_same, fed_same, owned_same);
-                    if (data_left > 0u && data_left < cur_len &&
-                        next_va >= cur_va && next_va < base_va + total_len) {
-                        cur_va = next_va;
-                        cur_ba = (next_ba != 0u) ? next_ba : (base_ba + (uint64_t)(cur_va - base_va));
+                    if (data_left == 0u && (next_va != NULL || next_ba != 0u)) {
+                        break;
+                    }
+                    if (data_left > 0u && data_left < cur_len) {
+                        if (next_va > cur_va && next_va < base_va + total_len) {
+                            cur_va = next_va;
+                            cur_ba = (next_ba != 0u) ? next_ba : (base_ba + (uint64_t)(cur_va - base_va));
+                        } else {
+                            size_t consumed = cur_len - (size_t)data_left;
+                            cur_va += consumed;
+                            cur_ba += (uint64_t)consumed;
+                        }
                         cur_len = data_left;
                     }
                     continue;
@@ -3749,11 +3888,50 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                 if (ctx->hw_ops.vcdec_get_buf_info) {
                     (void)drain_vcdec_get_buf_info(sess, buf_inf, &next_buf_sz, &req_buf_num);
                 }
+                uint32_t geo_h = (sess->hw_dec_ppu_crop_active && sess->hw_dec_ppu_crop_h >= 16u)
+                                     ? sess->hw_dec_ppu_crop_h
+                                     : ((sess->codec_type == DIJUN_VPU_CODEC_AVC)
+                                            ? ((cfg_h + 15u) & ~15u)
+                                            : ((sess->codec_type == DIJUN_VPU_CODEC_HEVC)
+                                                   ? ((cfg_h + 7u) & ~7u)
+                                                   : ((cfg_h + 1u) & ~1u)));
+                {
+                    uint64_t geo_min_sz = 0u;
+                    if (cfg_afbc) {
+                        geo_min_sz = dijun_vpu_calc_afbc_min_bytes(
+                            cfg_w, cfg_h, dijun_vpu_fmt_is_p010(cfg_fmt) ? 1 : 0, NULL, NULL);
+                    } else {
+                        geo_min_sz = (uint64_t)cfg_sb * (uint64_t)geo_h +
+                                     (uint64_t)cfg_sb * (((uint64_t)geo_h + 1ULL) / 2ULL);
+                    }
+                    if (next_buf_sz < geo_min_sz) {
+                        next_buf_sz = geo_min_sz;
+                        if (next_buf_sz > sess->hw_dec_min_buf_sz) {
+                            sess->hw_dec_min_buf_sz = next_buf_sz;
+                        }
+                    }
+                }
                 uint32_t log_sb = cfg_afbc ? 0u : cfg_sb;
                 if (sess->ext_pool_mode) {
                     uint32_t valid_slots = 0u, min_slot_sz = 0u;
                     int vrc = dijun_vpu_hw_mem_validate_ext_pool_for_hdrs(sess, next_buf_sz, req_buf_num,
                                                                          &valid_slots, &min_slot_sz);
+                    int is_avc_hevc = (sess->codec_type == DIJUN_VPU_CODEC_AVC ||
+                                       sess->codec_type == DIJUN_VPU_CODEC_HEVC) ? 1 : 0;
+                    if (vrc == 0 && !cfg_afbc && sess->ext_stride_bytes > 0u) {
+                        uint32_t cfg_even_w = (cfg_eff_w + 1u) & ~1u;
+                        uint32_t cfg_min_row_b = cfg_even_w * (dijun_vpu_fmt_is_p010(cfg_fmt) ? 2u : 1u);
+                        uint32_t cfg_base_sb = dijun_vpu_aligned_stride_bytes(cfg_eff_w, cfg_fmt);
+                        if (sess->ext_stride_bytes < cfg_min_row_b ||
+                            (sess->ext_stride_bytes % 64u) != 0u ||
+                            (client_bp && is_avc_hevc && sess->ext_stride_bytes > cfg_base_sb + 128u)) {
+                            vrc = -ENOSPC;
+                        }
+                    }
+                    if (vrc == 0 && !cfg_afbc && sess->ext_slice_height > 0u &&
+                        sess->ext_slice_height < geo_h) {
+                        vrc = -ENOSPC;
+                    }
                     uint32_t eff_req_bufs = (req_buf_num > 0u) ? req_buf_num : 1u;
                     uint32_t need_with_headroom = eff_req_bufs;
                     if (client_bp) {
@@ -3766,7 +3944,17 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                     int headroom_short = (vrc == 0 && valid_slots < need_with_headroom &&
                                           sess->hdr_reconfig_attempts == 0u &&
                                           !sess->headroom_reconfig_done) ? 1 : 0;
-                    if (vrc != 0 || headroom_short) {
+                    uint32_t eff_vis_w = sess->hw_dec_vis_w ? sess->hw_dec_vis_w : cfg_w;
+                    uint32_t eff_vis_h = sess->hw_dec_vis_h ? sess->hw_dec_vis_h : cfg_h;
+                    uint32_t prev_even_w = (prev_sess_w + 1u) & ~1u;
+                    uint32_t prev_even_h = (prev_sess_h + 1u) & ~1u;
+                    uint32_t vis_even_w  = (eff_vis_w + 1u) & ~1u;
+                    uint32_t vis_even_h  = (eff_vis_h + 1u) & ~1u;
+                    int init_dim_mismatch = (client_bp && is_avc_hevc && prev_seq_w == 0u &&
+                                             prev_sess_w >= 16u && prev_sess_h >= 16u &&
+                                             (vis_even_w != prev_even_w || vis_even_h != prev_even_h) &&
+                                             sess->hdr_reconfig_attempts == 0u) ? 1 : 0;
+                    if (vrc != 0 || headroom_short || init_dim_mismatch) {
                         uint32_t owned_rej = count_ext_owned_by_client_slots(sess);
                         dijun_vpu_hw_logf(ctx,
                             "hdrs_rdy dret=%d sid=%u codec=%u %ux%u ext=1 sb=%u need_sz=%llu req_bufs=%u avail=%u fed=0 owned=%u pp_crop=%ux%u",
@@ -3777,7 +3965,7 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                             sess->hw_dec_ppu_crop_active ? sess->hw_dec_ppu_crop_h : 0u);
                         dijun_vpu_hw_logf(ctx,
                             "hdrs_rdy ext_pool %s: sid=%u codec=%u %ux%u rc=%d need_sz=%llu min_slot_sz=%u need_bufs=%u headroom=%u valid_slots=%u reconfig_try=%u",
-                            headroom_short ? "headroom_expand" : "reject",
+                            (vrc != 0) ? "reject" : (init_dim_mismatch ? "init_dim_mismatch" : "headroom_expand"),
                             sess->session_id, sess->codec_type, cfg_w, cfg_h,
                             vrc, (unsigned long long)next_buf_sz, min_slot_sz,
                             req_buf_num, need_with_headroom, valid_slots, sess->hdr_reconfig_attempts);
@@ -3870,10 +4058,18 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                         sess->hw_dec_ppu_crop_active ? sess->hw_dec_ppu_crop_w : 0u,
                         sess->hw_dec_ppu_crop_active ? sess->hw_dec_ppu_crop_h : 0u);
                 }
-                if (data_left > 0u && data_left < cur_len &&
-                    next_va >= cur_va && next_va < base_va + total_len) {
-                    cur_va = next_va;
-                    cur_ba = (next_ba != 0u) ? next_ba : (base_ba + (uint64_t)(cur_va - base_va));
+                if (data_left == 0u && (next_va != NULL || next_ba != 0u)) {
+                    break;
+                }
+                if (data_left > 0u && data_left < cur_len) {
+                    if (next_va > cur_va && next_va < base_va + total_len) {
+                        cur_va = next_va;
+                        cur_ba = (next_ba != 0u) ? next_ba : (base_ba + (uint64_t)(cur_va - base_va));
+                    } else {
+                        size_t consumed = cur_len - (size_t)data_left;
+                        cur_va += consumed;
+                        cur_ba += (uint64_t)consumed;
+                    }
                     cur_len = data_left;
                 }
                 continue;
@@ -4248,6 +4444,7 @@ static int decode_au_vc8000d(struct dijun_vpu_hw_session *sess,
                 }
                 if (ext_res_change_stop) {
                     resp->out_flags |= DIJUN_VPU_FLAG_RES_CHANGED;
+                    resp->out_pool_gen = sess->active_pool_gen;
                     sess->pending_res_reconfig = 2;
                 }
                 {
@@ -4312,6 +4509,11 @@ int dijun_vpu_hw_dec_drain_eos(struct dijun_vpu_hw_session *sess,
     resp->timestamp_us = pr->timestamp_us;
     resp->backend_used = DIJUN_VPU_BACKEND_OS4_HW;
 
+    if (sess->dec_engine == DIJUN_DEC_ENGINE_OSS_VCMD && sess->oss_dec) {
+        resp->backend_used = DIJUN_VPU_BACKEND_OSS_VCMD;
+        resp->out_flags = drain_is_eos ? DIJUN_VPU_FLAG_EOS : DIJUN_VPU_FLAG_NEED_MORE_INPUT;
+        return 0;
+    }
     if (sess->dec_engine != DIJUN_DEC_ENGINE_HW_VC8000D || !sess->hw_dec_inst ||
         !sess->ctx || !sess->ctx->hw_ops.vcdec_next_picture) {
         return -ENODEV;
@@ -4416,6 +4618,7 @@ int dijun_vpu_hw_dec_drain_eos(struct dijun_vpu_hw_session *sess,
         }
         resp->out_color_format = (sess->bit_depth == 10u) ? DIJUN_VPU_FMT_P010 : drain_fmt;
         resp->out_stride_bytes = expected_dec_out_stride_b(sess, resp->out_width, resp->out_color_format);
+        resp->out_pool_gen = sess->active_pool_gen;
         resp->out_flags = DIJUN_VPU_FLAG_RES_CHANGED | DIJUN_VPU_FLAG_NEED_MORE_INPUT |
                           build_dec_hdr_wire_flags(sess);
     } else {
@@ -4430,6 +4633,100 @@ int dijun_vpu_hw_dec_drain_eos(struct dijun_vpu_hw_session *sess,
         unmap_fd_sess(out_map, out_map_sz, out_owned_map);
     }
     return rc;
+}
+
+struct oss_hw_dec_sink {
+    uint8_t *dst;
+    size_t   cap;
+    size_t   written;
+    uint32_t frame_count;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    uint32_t slice_height;
+    uint32_t out_fmt;
+    bool     res_changed;
+};
+
+static int oss_hw_dec_sink_cb(void *ctx,
+                              const struct dijun_vpu_oss_dec_frame_info *info,
+                              const uint8_t *pixels,
+                              size_t pixel_bytes)
+{
+    struct oss_hw_dec_sink *s = (struct oss_hw_dec_sink *)ctx;
+    if (!s || !info || !pixels) return -EINVAL;
+    /* Single out_fd per process_frame cannot carry multiple pictures without overwriting. */
+    if (s->frame_count > 0u) return -ENOTSUP;
+    if (info->width < 16u || info->height < 16u ||
+        (info->width & 1u) != 0u || (info->height & 1u) != 0u) {
+        return -EPROTO;
+    }
+    size_t bpp = (info->out_fmt == DIJUN_VPU_OSS_FMT_P010) ? 2u : 1u;
+    size_t row_bytes = (size_t)info->width * bpp;
+    size_t dst_stride = info->stride_bytes ? (size_t)info->stride_bytes : row_bytes;
+    size_t dst_slice_h = (info->slice_height >= info->height)
+                             ? (size_t)info->slice_height
+                             : (size_t)info->height;
+    if (dst_stride < row_bytes || (dst_slice_h & 1u) != 0u) return -EPROTO;
+
+    uint64_t tight_y = (uint64_t)row_bytes * (uint64_t)info->height;
+    uint64_t tight_total = tight_y + (tight_y / 2u);
+    uint64_t strided_src_y = (uint64_t)dst_stride * (uint64_t)info->height;
+    uint64_t strided_src_total = strided_src_y + (strided_src_y / 2u);
+    uint64_t dst_y_bytes = (uint64_t)dst_stride * (uint64_t)dst_slice_h;
+    uint64_t dst_total = dst_y_bytes + (dst_y_bytes / 2u);
+    if (dst_total > (uint64_t)SIZE_MAX) return -EPROTO;
+
+    size_t src_stride = 0u;
+    if ((uint64_t)pixel_bytes == strided_src_total) {
+        src_stride = dst_stride;
+    } else if ((uint64_t)pixel_bytes == tight_total) {
+        src_stride = row_bytes;
+    } else {
+        return -EPROTO;
+    }
+
+    s->width = info->width;
+    s->height = info->height;
+    s->stride_bytes = (uint32_t)dst_stride;
+    s->slice_height = (uint32_t)dst_slice_h;
+    s->out_fmt = info->out_fmt;
+    if (info->res_changed) s->res_changed = true;
+    if (s->dst && s->cap > 0u) {
+        if ((size_t)dst_total > s->cap) return -ENOSPC;
+        if (src_stride == dst_stride && dst_slice_h == (size_t)info->height) {
+            memcpy(s->dst, pixels, (size_t)dst_total);
+        } else {
+            const uint8_t *src_y = pixels;
+            const uint8_t *src_uv = pixels + (size_t)((uint64_t)src_stride * (uint64_t)info->height);
+            uint8_t *dst_y = s->dst;
+            uint8_t *dst_uv = s->dst + (size_t)dst_y_bytes;
+            size_t row_pad = dst_stride - row_bytes;
+            for (uint32_t y = 0u; y < info->height; y++) {
+                uint8_t *drow = dst_y + (size_t)y * dst_stride;
+                memcpy(drow, src_y + (size_t)y * src_stride, row_bytes);
+                if (row_pad > 0u) memset(drow + row_bytes, 0, row_pad);
+            }
+            if (dst_slice_h > (size_t)info->height) {
+                memset(dst_y + (size_t)info->height * dst_stride, 0,
+                       (dst_slice_h - (size_t)info->height) * dst_stride);
+            }
+            uint32_t uv_h = info->height / 2u;
+            size_t dst_uv_h = dst_slice_h / 2u;
+            for (uint32_t y = 0u; y < uv_h; y++) {
+                uint8_t *drow = dst_uv + (size_t)y * dst_stride;
+                memcpy(drow, src_uv + (size_t)y * src_stride, row_bytes);
+                if (row_pad > 0u) memset(drow + row_bytes, 0, row_pad);
+            }
+            if (dst_uv_h > (size_t)uv_h) {
+                memset(dst_uv + (size_t)uv_h * dst_stride, 0,
+                       (dst_uv_h - (size_t)uv_h) * dst_stride);
+            }
+        }
+        s->written = (size_t)dst_total;
+    }
+    s->frame_count++;
+    return 0;
 }
 
 int dijun_vpu_hw_dec_process_frame(struct dijun_vpu_hw_session *sess,
@@ -4450,6 +4747,205 @@ int dijun_vpu_hw_dec_process_frame(struct dijun_vpu_hw_session *sess,
     resp->out_width = width;
     resp->out_height = height;
     resp->backend_used = DIJUN_VPU_BACKEND_OS4_HW;
+
+    if (sess->dec_engine == DIJUN_DEC_ENGINE_OSS_VCMD && sess->oss_dec) {
+        resp->backend_used = DIJUN_VPU_BACKEND_OSS_VCMD;
+        if (is_eos && pr->in_bytes_used == 0u) {
+            resp->out_flags = DIJUN_VPU_FLAG_EOS;
+            return 0;
+        }
+        if (sess->ext_pool_mode) {
+            /* Defense-in-depth Fail-Closed (already gated at try_init_oss_dec_session). */
+            return -ENOTSUP;
+        }
+        if (in_fd < 0 || pr->in_bytes_used == 0u) return -EINVAL;
+        if ((size_t)pr->in_offset > SIZE_MAX - (size_t)pr->in_bytes_used) return -EINVAL;
+        if (out_fd < 0 && !(pr->flags & DIJUN_VPU_FLAG_CODECCFG)) return -EINVAL;
+
+        void *in_map = NULL, *out_map = NULL;
+        size_t in_map_sz = 0u, out_map_sz = 0u;
+        int in_owned_map = 0, out_owned_map = 0;
+        size_t min_in = (size_t)pr->in_offset + (size_t)pr->in_bytes_used;
+        int rc = map_fd_sess(sess, in_fd, min_in, PROT_READ, &in_map, &in_map_sz, &in_owned_map);
+        if (rc != 0) return rc;
+        if (in_map_sz < min_in) {
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            return -EINVAL;
+        }
+        dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
+
+        const uint8_t *in_ptr = (const uint8_t *)in_map + pr->in_offset;
+        size_t eff_in_len = (size_t)pr->in_bytes_used;
+        uint8_t *conv_buf = NULL;
+        uint8_t *dec_buf = NULL;
+
+        if ((sess->codec_type == DIJUN_VPU_CODEC_AVC || sess->codec_type == DIJUN_VPU_CODEC_HEVC) &&
+            eff_in_len > 0u) {
+            if ((pr->flags & DIJUN_VPU_FLAG_CODECCFG) != 0u && in_ptr[0] == 0x01u) {
+                uint8_t cfg_tmp[sizeof(sess->hdr_cache)];
+                size_t cfg_len = 0u;
+                uint8_t cfg_nls = 4u;
+                if (try_convert_avcc_hvcc_cfg_to_annexb(sess->codec_type, in_ptr, eff_in_len,
+                                                        cfg_tmp, sizeof(cfg_tmp),
+                                                        &cfg_len, &cfg_nls)) {
+                    conv_buf = (uint8_t *)malloc(cfg_len);
+                    if (conv_buf) {
+                        memcpy(conv_buf, cfg_tmp, cfg_len);
+                        in_ptr = conv_buf;
+                        eff_in_len = cfg_len;
+                        sess->nal_len_size = cfg_nls;
+                    }
+                }
+            } else if ((pr->flags & DIJUN_VPU_FLAG_CODECCFG) == 0u) {
+                size_t au_conv_len = 0u;
+                if (try_convert_avcc_au_to_annexb(sess->codec_type, in_ptr, eff_in_len,
+                                                  sess->nal_len_size, &conv_buf, &au_conv_len)) {
+                    in_ptr = conv_buf;
+                    eff_in_len = au_conv_len;
+                }
+            }
+        }
+
+        struct dijun_vpu_bs_scan_info scan;
+        dijun_vpu_scan_bitstream_ex(sess->codec_type, in_ptr, eff_in_len, 0u, &scan);
+
+        /* Standalone CODECCFG (VPS/SPS/PPS without VCL): cache cleanly for subsequent bare IDR. */
+        if (((pr->flags & DIJUN_VPU_FLAG_CODECCFG) != 0u || scan.has_param) && !scan.has_vcl) {
+            cache_hdr_params(sess, in_ptr, eff_in_len);
+            uint32_t dec_w = (scan.parsed_w >= 16u) ? scan.parsed_w : width;
+            uint32_t dec_h = (scan.parsed_h >= 16u) ? scan.parsed_h : height;
+            if (scan.bit_depth == 10u) sess->bit_depth = 10u;
+            uint32_t out_fmt = (sess->bit_depth == 10u) ? DIJUN_VPU_FMT_P010 : DIJUN_VPU_FMT_NV12;
+            uint32_t out_sb = dijun_vpu_aligned_stride_bytes(dec_w, out_fmt);
+            resp->out_width = dec_w;
+            resp->out_height = dec_h;
+            resp->out_stride_bytes = out_sb;
+            resp->out_slice_height = dec_h;
+            resp->out_bytes_written = 0u;
+            resp->out_color_format = out_fmt;
+            resp->out_flags = DIJUN_VPU_FLAG_HDRS_ONLY | DIJUN_VPU_FLAG_NEED_MORE_INPUT;
+            if (dec_w != sess_w || dec_h != sess_h) {
+                resp->out_flags |= DIJUN_VPU_FLAG_RES_CHANGED;
+                sess->width = dec_w;
+                sess->height = dec_h;
+                sess->stride_bytes = out_sb;
+                sess->slice_height = dec_h;
+                sess->color_format = out_fmt;
+            }
+            free(conv_buf);
+            dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            return 0;
+        }
+
+        /* Stateless upstream libxring_vpu_vcmd has no persistent cross-frame DPB per-AU API yet.
+         * Refuse inter P/B standalone AUs and multi-frame packets honestly with -ENOTSUP. */
+        if (scan.has_vcl && !scan.has_idr) {
+            dijun_vpu_oss_ctx_record_reject(sess->ctx->oss_ctx, "dec_inter_au_unsupported");
+            free(conv_buf);
+            dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            return -ENOTSUP;
+        }
+        if (scan.has_vcl && scan.vcl_count > 1u) {
+            dijun_vpu_oss_ctx_record_reject(sess->ctx->oss_ctx, "dec_multiframe_au_unsupported");
+            free(conv_buf);
+            dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            return -ENOTSUP;
+        }
+
+        const uint8_t *dec_ptr = in_ptr;
+        size_t dec_len = eff_in_len;
+        if (scan.has_vcl && scan.has_idr && !scan.has_param) {
+            if (sess->hdr_cache_len == 0u) {
+                free(conv_buf);
+                dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+                unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+                return -EBADMSG;
+            }
+            if (sess->hdr_cache_len > SIZE_MAX - eff_in_len) {
+                free(conv_buf);
+                dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+                unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+                return -EINVAL;
+            }
+            dec_buf = (uint8_t *)malloc(sess->hdr_cache_len + eff_in_len);
+            if (!dec_buf) {
+                free(conv_buf);
+                dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+                unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+                return -ENOMEM;
+            }
+            memcpy(dec_buf, sess->hdr_cache, sess->hdr_cache_len);
+            memcpy(dec_buf + sess->hdr_cache_len, in_ptr, eff_in_len);
+            dec_ptr = dec_buf;
+            dec_len = sess->hdr_cache_len + eff_in_len;
+            sess->hdr_sent_to_hw = 1;
+        } else if (scan.has_param && scan.has_vcl) {
+            maybe_cache_param_prefix(sess, in_ptr, eff_in_len);
+            sess->hdr_sent_to_hw = 1;
+        }
+
+        if (out_fd < 0) {
+            free(dec_buf);
+            free(conv_buf);
+            dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            return -EINVAL;
+        }
+        rc = map_fd_sess(sess, out_fd, pr->out_capacity ? pr->out_capacity : 1u,
+                         PROT_READ | PROT_WRITE, &out_map, &out_map_sz, &out_owned_map);
+        if (rc != 0) {
+            free(dec_buf);
+            free(conv_buf);
+            dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+            unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+            return rc;
+        }
+        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
+        size_t out_cap = (pr->out_capacity > 0u && (size_t)pr->out_capacity <= out_map_sz)
+                             ? (size_t)pr->out_capacity
+                             : out_map_sz;
+        struct oss_hw_dec_sink sink;
+        memset(&sink, 0, sizeof(sink));
+        sink.dst = (uint8_t *)out_map;
+        sink.cap = out_cap;
+        struct dijun_vpu_oss_dec_result ores;
+        memset(&ores, 0, sizeof(ores));
+        rc = dijun_vpu_oss_dec_decode_stream(sess->oss_dec, dec_ptr, dec_len,
+                                             oss_hw_dec_sink_cb, &sink, &ores);
+        dijun_vpu_dmabuf_sync(out_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+        dijun_vpu_dmabuf_sync(in_fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+        unmap_fd_sess(out_map, out_map_sz, out_owned_map);
+        unmap_fd_sess(in_map, in_map_sz, in_owned_map);
+        free(dec_buf);
+        free(conv_buf);
+        if (rc == 0) {
+            if (sink.frame_count != 1u || sink.written == 0u) return -EBADMSG;
+            resp->out_bytes_written = (uint32_t)sink.written;
+            resp->out_width = sink.width ? sink.width : ores.out_width;
+            resp->out_height = sink.height ? sink.height : ores.out_height;
+            resp->out_stride_bytes = sink.stride_bytes ? sink.stride_bytes : ores.out_stride_bytes;
+            resp->out_slice_height = sink.slice_height ? sink.slice_height : ores.out_slice_height;
+            resp->out_color_format = (ores.out_fmt == DIJUN_VPU_OSS_FMT_P010)
+                                         ? DIJUN_VPU_FMT_P010
+                                         : DIJUN_VPU_FMT_NV12;
+            if (sink.res_changed || ores.drc_events > 0u ||
+                (resp->out_width >= 16u && resp->out_height >= 16u &&
+                 (resp->out_width != sess_w || resp->out_height != sess_h))) {
+                resp->out_flags |= DIJUN_VPU_FLAG_RES_CHANGED;
+                sess->stride_bytes = 0u;
+                sess->width = resp->out_width;
+                sess->height = resp->out_height;
+                sess->stride_bytes = resp->out_stride_bytes;
+                sess->slice_height = resp->out_slice_height;
+                sess->oss_drc_switches += ores.drc_events ? ores.drc_events : 1u;
+            }
+            if (is_eos) resp->out_flags |= DIJUN_VPU_FLAG_EOS;
+        }
+        return rc;
+    }
 
     if (sess->dec_engine != DIJUN_DEC_ENGINE_HW_VC8000D) {
         return -ENODEV;
@@ -4557,10 +5053,17 @@ int dijun_vpu_hw_dec_process_frame(struct dijun_vpu_hw_session *sess,
                 memcpy(sess->last_cuva_data, scan.cuva_data, scan.cuva_len);
                 sess->last_cuva_len = scan.cuva_len;
             }
+            uint32_t cfg_out_fmt = (sess->bit_depth == 10u) ? DIJUN_VPU_FMT_P010 : hint_fmt;
             resp->out_width = dec_w;
             resp->out_height = dec_h;
+            resp->out_stride_bytes = dijun_vpu_aligned_stride_bytes(dec_w, cfg_out_fmt);
+            resp->out_slice_height = (dec_h + 1u) & ~1u;
+            resp->crop_x = 0u;
+            resp->crop_y = 0u;
+            resp->crop_w = dec_w;
+            resp->crop_h = dec_h;
             resp->out_bytes_written = 0u;
-            resp->out_color_format = (sess->bit_depth == 10u) ? DIJUN_VPU_FMT_P010 : hint_fmt;
+            resp->out_color_format = cfg_out_fmt;
             resp->out_flags = DIJUN_VPU_FLAG_HDRS_ONLY | DIJUN_VPU_FLAG_NEED_MORE_INPUT |
                               build_dec_hdr_wire_flags(sess);
             if (dec_w != sess_w || dec_h != sess_h ||

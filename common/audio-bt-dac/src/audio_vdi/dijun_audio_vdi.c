@@ -21,7 +21,23 @@
 #include "dijun_speaker_dsp.h"
 #include "xr_spatializer_engine.h"
 #include "xr_head_tracker.h"
+#if defined(__has_include)
+#  if __has_include("dijun_misound_dsp.h")
+#    include "dijun_misound_dsp.h"
+#  else
+#    include "../../include/dijun_misound_dsp.h"
+#  endif
+#  if __has_include("dijun_capture_dsp.h")
+#    include "dijun_capture_dsp.h"
+#  else
+#    include "../../include/dijun_capture_dsp.h"
+#  endif
+#else
+#  include "../../include/dijun_misound_dsp.h"
+#  include "../../include/dijun_capture_dsp.h"
+#endif
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -235,6 +251,87 @@ static void vdi_diag_logf(const char *fmt, ...) {
     pthread_mutex_unlock(&g_diag_mu);
 }
 
+/* Optional runtime-dlopen'd HiLog warning logger (zero hard DT_NEEDED dep). */
+typedef int (*vdi_oh_log_print_fn)(int type, int level, unsigned int domain,
+                                   const char *tag, const char *fmt, ...);
+static pthread_once_t g_vdi_hilog_once = PTHREAD_ONCE_INIT;
+static vdi_oh_log_print_fn g_vdi_oh_log_print = NULL;
+
+static void vdi_init_hilog_once(void) {
+    void *h = dlopen("/system/lib64/ndk/libhilog_ndk.z.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) {
+        h = dlopen("libhilog_ndk.z.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (h) {
+        void *sym = dlsym(h, "OH_LOG_Print");
+        memcpy(&g_vdi_oh_log_print, &sym, sizeof(g_vdi_oh_log_print));
+    }
+}
+
+static void vdi_log_warn(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vdi_log_warn(const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    vdi_diag_logf("W %s", buf);
+    pthread_once(&g_vdi_hilog_once, vdi_init_hilog_once);
+    if (g_vdi_oh_log_print) {
+        (void)g_vdi_oh_log_print(0 /* LOG_APP */, 5 /* LOG_WARN */,
+                                 0xD002B87u, "DIJUN_AUDIO_VDI", "%{public}s", buf);
+    }
+}
+
+static const char *vdi_usage_name(enum AudioCategoryVdi cat) {
+    switch (cat) {
+    case AUDIO_VDI_IN_MEDIA:         return "MEDIA";
+    case AUDIO_VDI_IN_COMMUNICATION: return "COMM";
+    case AUDIO_VDI_IN_RINGTONE:      return "RINGTONE";
+    case AUDIO_VDI_IN_CALL:          return "CALL";
+    case AUDIO_VDI_MMAP_NOIRQ:       return "MMAP_NOIRQ";
+    case AUDIO_VDI_OFFLOAD:          return "OFFLOAD";
+    case AUDIO_VDI_MULTI_CHANNEL:    return "MCH";
+    case AUDIO_VDI_DP:               return "DP";
+    case AUDIO_VDI_MMAP_VOIP:        return "MMAP_VOIP";
+    case AUDIO_VDI_IN_NAVIGATION:    return "NAV";
+    case AUDIO_VDI_DIRECT:           return "DIRECT";
+    default:                         return "OTHER";
+    }
+}
+
+struct vdi_vol_log_snap {
+    bool     emit;
+    bool     is_open;
+    uint32_t sid;
+    uint32_t usage;
+    uint32_t raw_q20;
+    uint32_t cal_q20;
+    uint32_t route;
+    int      reopen;
+    int      rc;
+};
+
+static void vdi_vol_log_emit(const struct vdi_vol_log_snap *sn) {
+    if (!sn || !sn->emit) return;
+    if (sn->is_open) {
+        vdi_log_warn("render_open sid=%u usage=%u(%s) raw_q20=%u cal_q20=%u route=%u reopen=%d rc=%d",
+                     sn->sid, sn->usage, vdi_usage_name((enum AudioCategoryVdi)sn->usage),
+                     sn->raw_q20, sn->cal_q20, sn->route, sn->reopen, sn->rc);
+    } else {
+        vdi_log_warn("render_set_volume sid=%u usage=%u(%s) raw_q20=%u cal_q20=%u route=%u rc=%d",
+                     sn->sid, sn->usage, vdi_usage_name((enum AudioCategoryVdi)sn->usage),
+                     sn->raw_q20, sn->cal_q20, sn->route, sn->rc);
+    }
+}
+
+static void vdi_vol_log_emit_batch(const struct vdi_vol_log_snap *snaps, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        vdi_vol_log_emit(&snaps[i]);
+    }
+}
+
 struct vdi_adapter;
 
 enum vdi_mmap_state {
@@ -266,6 +363,12 @@ struct vdi_render {
     int32_t  last_recover_rc;
     uint32_t last_call_mode;
     float    volume;
+    bool     vol_log_emitted;
+    uint32_t last_vol_log_raw_q20;
+    uint32_t last_vol_log_route;
+    uint64_t last_vol_log_ms;
+    struct vdi_vol_log_snap pending_vol_logs[2];
+    size_t   pending_vol_log_count;
     uint64_t frames_written;
     uint64_t frames_written_atomic; /* (DEF-16): lock-free render_get_pos() mirror */
     uint32_t sample_rate_atomic;    /* (DEF-16): lock-free sampleRate mirror */
@@ -278,6 +381,9 @@ struct vdi_render {
     float    downmix_l[DIJUN_VDI_MAX_CHANNELS];
     float    downmix_r[DIJUN_VDI_MAX_CHANNELS];
     struct dijun_spk_dsp_state spk_dsp;
+    /* Wave H4 B-11 Track A: zero-alloc MiSound DSP (bypassed on Bit-Perfect/DSD/DP exact) */
+    struct dijun_misound_ctx   misound;
+    uint32_t                   misound_seen_gen;
     RenderCallbackVdi reg_cb;
     void             *reg_cb_cookie;
     int               mmap_fd;
@@ -339,6 +445,12 @@ struct vdi_capture {
     float    gain;
     uint64_t frames_read;
     struct vdi_az_hpf_biquad az_hpf;
+    /* Wave H4 B-11 Track A: 2-mic OZO beamformer + coherence WNR + Wiener denoiser fallback */
+    struct dijun_capture_dsp_ctx cap_dsp;
+    /* Lock-free control->RT capture config seqlock staging (0 locks, 0 races in capture_frame) */
+    uint32_t                     b11_cap_seq;
+    uint32_t                     b11_cap_seen_seq;
+    uint32_t                     b11_cap_words[(sizeof(struct dijun_ozo_cfg_v1) + sizeof(struct dijun_seaaudio_cfg_v1)) / sizeof(uint32_t)];
     struct AudioSampleAttributesVdi attrs;
     CaptureCallbackVdi reg_cb;
     void              *reg_cb_cookie;
@@ -422,7 +534,58 @@ struct vdi_adapter {
     bool     warmup_thread_started;
     pthread_t warmup_tid;
     uint32_t extra_unknown_log_cnt;
+    /* Wave H4 B-11 leaf-locked configuration snapshot & active stream registries (control plane ONLY;
+     * RT render_frame/capture_frame NEVER acquire b11_mu and NEVER compile SOS coefficients) */
+    pthread_mutex_t              b11_mu;
+    uint32_t                     b11_ms_gen;
+    uint32_t                     b11_cap_gen;
+    struct dijun_misound_cfg_v1  b11_ms_cfg;
+    struct dijun_ozo_cfg_v1      b11_ozo_cfg;
+    struct dijun_seaaudio_cfg_v1 b11_sea_cfg;
+    struct vdi_render           *b11_renders[16];
+    struct vdi_capture          *b11_captures[16];
 };
+
+static void b11_cap_publish_locked(struct vdi_capture *c,
+                                   const struct dijun_ozo_cfg_v1 *ocfg,
+                                   const struct dijun_seaaudio_cfg_v1 *scfg) {
+    unsigned char buf[sizeof(*ocfg) + sizeof(*scfg)];
+    memcpy(buf, ocfg, sizeof(*ocfg));
+    memcpy(buf + sizeof(*ocfg), scfg, sizeof(*scfg));
+    const size_t nwords = sizeof(buf) / sizeof(uint32_t);
+    uint32_t s = __atomic_load_n(&c->b11_cap_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->b11_cap_seq, s + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (size_t i = 0u; i < nwords; i++) {
+        uint32_t w = 0u;
+        memcpy(&w, buf + i * sizeof(uint32_t), sizeof(w));
+        __atomic_store_n(&c->b11_cap_words[i], w, __ATOMIC_RELAXED);
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&c->b11_cap_seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static void b11_cap_rt_poll(struct vdi_capture *c) {
+    uint32_t s1 = __atomic_load_n(&c->b11_cap_seq, __ATOMIC_ACQUIRE);
+    if (s1 == c->b11_cap_seen_seq || (s1 & 1u) != 0u) return;
+    unsigned char buf[sizeof(struct dijun_ozo_cfg_v1) + sizeof(struct dijun_seaaudio_cfg_v1)];
+    const size_t nwords = sizeof(buf) / sizeof(uint32_t);
+    for (size_t i = 0u; i < nwords; i++) {
+        uint32_t w = __atomic_load_n(&c->b11_cap_words[i], __ATOMIC_RELAXED);
+        memcpy(buf + i * sizeof(uint32_t), &w, sizeof(w));
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint32_t s2 = __atomic_load_n(&c->b11_cap_seq, __ATOMIC_ACQUIRE);
+    if (s2 != s1) return;
+    struct dijun_ozo_cfg_v1 ocfg;
+    struct dijun_seaaudio_cfg_v1 scfg;
+    memcpy(&ocfg, buf, sizeof(ocfg));
+    memcpy(&scfg, buf + sizeof(ocfg), sizeof(scfg));
+    dijun_capture_dsp_apply_ozo_cfg(&c->cap_dsp, &ocfg);
+    c->cap_dsp.sea.enabled = (scfg.enable != 0u) &&
+                             (scfg.track_mode != DIJUN_B11_TRACK_FORCE_SEED);
+    c->b11_cap_seen_seq = s1;
+}
 
 /* P1-1 (R2): Single-point locked setters keeping atomic mirrors 100% in sync */
 static inline void vdi_adapter_set_explicit_in_call_locked(struct vdi_adapter *a, bool in_call) {
@@ -792,10 +955,14 @@ static int sc_rpc_timed(int fd, uint32_t *seq, uint16_t opcode,
 
         int got_fds[DIJUN_SC_MAX_FDS];
         size_t n_fds = 0;
+#if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-compare"
+#endif
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(&rmsg); cm != NULL; cm = CMSG_NXTHDR(&rmsg, cm)) {
+#if defined(__clang__)
 #pragma clang diagnostic pop
+#endif
             if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
                 size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
                 const int *arr = (const int *)CMSG_DATA(cm);
@@ -1451,6 +1618,32 @@ static int render_close_backend_locked(struct vdi_render *r) {
     return rc;
 }
 
+static void vdi_pending_vol_log_push_locked(struct vdi_render *r,
+                                            const struct vdi_vol_log_snap *sn) {
+    if (!r || !sn || !sn->emit) return;
+    if (r->pending_vol_log_count < 2u) {
+        r->pending_vol_logs[r->pending_vol_log_count++] = *sn;
+    } else {
+        r->pending_vol_logs[0] = r->pending_vol_logs[1];
+        r->pending_vol_logs[1] = *sn;
+    }
+}
+
+static void vdi_pending_vol_log_drain_locked(struct vdi_render *r,
+                                             struct vdi_vol_log_snap out[2],
+                                             size_t *out_count) {
+    if (!out_count) return;
+    *out_count = 0u;
+    if (!r || !out) return;
+    size_t n = r->pending_vol_log_count;
+    if (n > 2u) n = 2u;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = r->pending_vol_logs[i];
+    }
+    r->pending_vol_log_count = 0u;
+    *out_count = n;
+}
+
 static int render_ensure_backend_ex_locked(struct vdi_render *r, bool bypass_pnp_usb_promote,
                                            bool arm_pop_guard) {
     if (r->stream_id != 0 && r->ring != NULL) return 0;
@@ -1524,10 +1717,28 @@ static int render_ensure_backend_ex_locked(struct vdi_render *r, bool bypass_pnp
     r->stream_id = oresp.stream_id;
     r->first_frame_logged = false;
     dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
-    if (r->volume != 1.0f) {
+    {
         uint32_t raw_q20 = (uint32_t)(r->volume * 1000000.0f + 0.5f);
+        if (raw_q20 > 1000000u) raw_q20 = 1000000u;
+        /* b000029 Track-3: Single-layer volume control (system XML owns dB curve; identity pass-through). */
         uint32_t cal_q20 = dijun_spk_calibrate_volume_q20(raw_q20);
-        (void)render_ctl(r, DIJUN_AUDIO_OP_SET_VOLUME, cal_q20);
+        int vrc = render_ctl(r, DIJUN_AUDIO_OP_SET_VOLUME, cal_q20);
+        r->vol_log_emitted = true;
+        r->last_vol_log_raw_q20 = raw_q20;
+        r->last_vol_log_route = r->last_route_id;
+        r->last_vol_log_ms = vdi_mono_ms();
+        struct vdi_vol_log_snap sn = {
+            .emit = true,
+            .is_open = true,
+            .sid = r->stream_id,
+            .usage = (uint32_t)r->attrs.type,
+            .raw_q20 = raw_q20,
+            .cal_q20 = cal_q20,
+            .route = r->last_route_id,
+            .reopen = 1,
+            .rc = vrc,
+        };
+        vdi_pending_vol_log_push_locked(r, &sn);
     }
     if (r->muted) {
         (void)render_ctl(r, DIJUN_AUDIO_OP_SET_MUTE, 1u);
@@ -1632,6 +1843,17 @@ static int32_t render_start_ex_locked(struct vdi_render *r, bool bypass_pnp_usb_
     }
     int rc = render_ensure_backend_ex_locked(r, bypass_pnp_usb_promote, arm_pop_guard);
     if (rc != 0) return rc;
+    /* Control plane: ensure precompiled MiSound SOS bank matches active sample rate before RT starts */
+    if (r->adapter && r->attrs.sampleRate >= 8000u) {
+        uint32_t cur_sr = __atomic_load_n(&r->misound.sample_rate, __ATOMIC_RELAXED);
+        if (cur_sr != r->attrs.sampleRate) {
+            struct dijun_misound_cfg_v1 mcfg;
+            pthread_mutex_lock(&r->adapter->b11_mu);
+            mcfg = r->adapter->b11_ms_cfg;
+            pthread_mutex_unlock(&r->adapter->b11_mu);
+            (void)dijun_misound_configure(&r->misound, &mcfg, r->attrs.sampleRate);
+        }
+    }
     rc = render_ctl(r, DIJUN_AUDIO_OP_START_RENDER, 0);
     if (rc == 0) {
         r->running = true;
@@ -1649,17 +1871,65 @@ static int32_t render_start_locked(struct vdi_render *r) {
 static int32_t render_start(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    struct vdi_vol_log_snap vlogs[2];
+    size_t nvlogs = 0u;
     pthread_mutex_lock(&r->lock);
     int rc = render_start_locked(r);
+    vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
     pthread_mutex_unlock(&r->lock);
+    vdi_vol_log_emit_batch(vlogs, nvlogs);
     return rc;
+}
+
+static void render_drain_short_tail_locked(struct vdi_render *r, bool in_call) {
+    /* Wave A2-FIX (P0-3): Drain bounded <=100ms unread tail (e.g. 20-40ms screenshot shutter
+     * sound from SoundPool) before Stop/TurnStandbyMode closes the SHM ring and tinyalsa_pcm.
+     * Preserves #10B deep sleep (tinyalsa_pcm is still closed right after) and never blocks
+     * on stalled/large media buffers or DSD/in-call streams. */
+    if (!r || in_call || r->stream_id == 0 || !r->ring || !r->running || r->paused || r->muted) {
+        return;
+    }
+    if (r->attrs.type == AUDIO_VDI_IN_CALL || r->attrs.type == AUDIO_VDI_IN_COMMUNICATION ||
+        r->attrs.type == AUDIO_VDI_MMAP_VOIP) {
+        return;
+    }
+    uint32_t ring_flags = __atomic_load_n(&r->ring->stream_flags, __ATOMIC_ACQUIRE);
+    if (((r->open_req.stream_flags | ring_flags) &
+         (DIJUN_AUDIO_FLAG_USB_NATIVE_DSD | DIJUN_AUDIO_FLAG_USB_DOP_DSD)) != 0u) {
+        return;
+    }
+    uint32_t sr = (r->attrs.sampleRate >= 8000u && r->attrs.sampleRate <= 384000u)
+                      ? r->attrs.sampleRate
+                      : 48000u;
+    uint32_t max_short_frames = sr / 10u; /* <= 100 ms */
+    uint64_t wr = __atomic_load_n(&r->ring->write_frames, __ATOMIC_RELAXED);
+    uint64_t rd = __atomic_load_n(&r->ring->read_frames, __ATOMIC_ACQUIRE);
+    if (wr <= rd) return;
+    uint64_t pending = wr - rd;
+    if (pending > (uint64_t)max_short_frames) return;
+    struct dijun_audio_stream_cmd ccmd = {
+        .stream_id = r->stream_id,
+        .arg_u32 = (uint32_t)pending,
+    };
+    struct dijun_audio_xfer_resp xresp = {0};
+    (void)sc_rpc(r->sock_fd, &r->req_seq, DIJUN_AUDIO_OP_COMMIT_RENDER,
+                 &ccmd, sizeof(ccmd), &xresp, sizeof(xresp), NULL, NULL, 0, NULL);
 }
 
 static int32_t render_stop(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    bool in_call = false;
+    if (r->adapter) {
+        pthread_mutex_lock(&r->adapter->lock);
+        in_call = (r->adapter->explicit_in_call ||
+                   r->adapter->explicit_call_mode == DIJUN_AUDIO_MODE_IN_CALL ||
+                   r->adapter->explicit_call_mode == DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+        pthread_mutex_unlock(&r->adapter->lock);
+    }
     pthread_mutex_lock(&r->lock);
     render_mmap_stop_begin_locked(r);
+    render_drain_short_tail_locked(r, in_call);
     uint32_t old_sid = r->stream_id;
     int rc = render_close_backend_locked(r);
     dijun_spk_dsp_reset(&r->spk_dsp, r->attrs.sampleRate, r->backend_channels);
@@ -1701,7 +1971,9 @@ static int32_t render_standby(struct IAudioRenderVdi *self) {
              * cold OPEN_RENDER + mmap latency spikes on next voice frame. */
             rc = render_ctl(r, DIJUN_AUDIO_OP_STOP_RENDER, 0);
         } else {
-            /* Non-call standby MUST close tinyalsa_pcm to preserve #10B deep sleep. */
+            /* Drain <=100ms unread tail (e.g. screenshot shutter) then close tinyalsa_pcm
+             * to preserve #10B deep sleep. */
+            render_drain_short_tail_locked(r, keep_warm_call);
             rc = render_close_backend_locked(r);
             closed_backend = true;
         }
@@ -1739,6 +2011,8 @@ static int32_t render_pause(struct IAudioRenderVdi *self) {
 static int32_t render_resume(struct IAudioRenderVdi *self) {
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    struct vdi_vol_log_snap vlogs[2];
+    size_t nvlogs = 0u;
     pthread_mutex_lock(&r->lock);
     if (r->mmap_state == VDI_MMAP_STOPPING ||
         __atomic_load_n(&r->stopping_atomic, __ATOMIC_ACQUIRE) != 0u) {
@@ -1754,7 +2028,9 @@ static int32_t render_resume(struct IAudioRenderVdi *self) {
         r->standby = false;
         render_mmap_maybe_start_locked(r);
     }
+    vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
     pthread_mutex_unlock(&r->lock);
+    vdi_vol_log_emit_batch(vlogs, nvlogs);
     return rc;
 }
 
@@ -1775,16 +2051,45 @@ static int32_t render_flush(struct IAudioRenderVdi *self) {
 static int32_t render_set_volume(struct IAudioRenderVdi *self, float volume) {
     if (!self || !(volume >= 0.0f && volume <= 1.0f)) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    struct vdi_vol_log_snap vol_sn;
+    memset(&vol_sn, 0, sizeof(vol_sn));
     pthread_mutex_lock(&r->lock);
     uint32_t raw_q20 = (uint32_t)(volume * 1000000.0f + 0.5f);
     if (raw_q20 > 1000000u) raw_q20 = 1000000u;
+    /* b000029 Track-3: Single-layer volume control (system XML owns dB curve; identity pass-through). */
     uint32_t cal_q20 = dijun_spk_calibrate_volume_q20(raw_q20);
     int rc = 0;
     if (r->stream_id != 0) {
         rc = render_ctl(r, DIJUN_AUDIO_OP_SET_VOLUME, cal_q20);
     }
     if (rc == 0) r->volume = volume;
+    uint64_t now_ms = vdi_mono_ms();
+    uint32_t diff = (raw_q20 >= r->last_vol_log_raw_q20)
+                        ? (raw_q20 - r->last_vol_log_raw_q20)
+                        : (r->last_vol_log_raw_q20 - raw_q20);
+    bool edge_changed = ((raw_q20 == 0u || raw_q20 == 1000000u) &&
+                         (r->last_vol_log_raw_q20 != raw_q20));
+    bool should_log = (!r->vol_log_emitted) || (rc != 0) ||
+                      (r->last_vol_log_route != r->last_route_id) ||
+                      edge_changed ||
+                      (diff >= 10000u) ||
+                      (now_ms >= r->last_vol_log_ms && (now_ms - r->last_vol_log_ms) >= 500ull);
+    if (should_log) {
+        r->vol_log_emitted = true;
+        r->last_vol_log_raw_q20 = raw_q20;
+        r->last_vol_log_route = r->last_route_id;
+        r->last_vol_log_ms = now_ms;
+        vol_sn.emit = true;
+        vol_sn.is_open = false;
+        vol_sn.sid = r->stream_id;
+        vol_sn.usage = (uint32_t)r->attrs.type;
+        vol_sn.raw_q20 = raw_q20;
+        vol_sn.cal_q20 = cal_q20;
+        vol_sn.route = r->last_route_id;
+        vol_sn.rc = rc;
+    }
     pthread_mutex_unlock(&r->lock);
+    vdi_vol_log_emit(&vol_sn);
     return rc;
 }
 
@@ -2086,6 +2391,8 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
     bool log_first_ok = false;
     bool log_err = false;
     uint32_t sid = 0;
+    struct vdi_vol_log_snap vlogs[2];
+    size_t nvlogs = 0u;
 
     pthread_mutex_lock(&r->lock);
     unsigned sb = format_sample_bytes(r->attrs.format);
@@ -2124,7 +2431,9 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
         auto_resume_rc = render_start_locked(r);
         sid = r->stream_id;
         if (auto_resume_rc != 0) {
+            vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
             pthread_mutex_unlock(&r->lock);
+            vdi_vol_log_emit_batch(vlogs, nvlogs);
             vdi_diag_logf("RenderFrame auto-resume sid=%u was_standby=%d rc=%d",
                           sid, (int)was_standby, auto_resume_rc);
             return auto_resume_rc;
@@ -2179,7 +2488,7 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
                              (ring_bpf > bch * 2u) && ((ring_bpf % ring_ch) == 0u);
         bool bit_exact_mode = (!r->downmix_active) && (ch == bch) &&
                               (ring_sr == 0u || ring_sr == r->attrs.sampleRate) &&
-                              (((cur_flags & (DIJUN_AUDIO_FLAG_USB_BIT_PERFECT | DIJUN_AUDIO_FLAG_DP_BIT_EXACT)) != 0u) ||
+                              (((cur_flags & DIJUN_AUDIO_BIT_EXACT_BYPASS_MASK) != 0u) ||
                                ring_wide_pcm);
         bool bit_exact_raw_copy = bit_exact_mode && (ring_ch == ch) && (ring_bpf == in_bpf) &&
                                   (r->attrs.format != AUDIO_VDI_FORMAT_TYPE_PCM_FLOAT);
@@ -2305,6 +2614,13 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
                 }
             }
 
+            /* Wave H4 B-11 Track A: zero-alloc, zero-lock, zero-SOS-compile MiSound DSP
+             * (hard-bypassed on Bit-Perfect/DoP/Native DSD/DP Bit-Exact). Control plane
+             * precompiles SOS coefficients and publishes them via wait-free seqlock. */
+            if (!bt_spat_rendered && !r->muted && !dijun_misound_should_bypass(cur_flags)) {
+                dijun_misound_process_s16(&r->misound, stage_s16, chunk, bch, cur_flags);
+            }
+
             /* Post-W48: When BRIDGE_SINGLE_DSP is set, Sidecar Bridge owns the unified
              * single-stage speaker chain (rotation swap -> SpatialDap -> outdoor -> HPF -> limiter -> ramp)
              * with zero double attenuation. Fall back to local VDI DSP only on legacy bridges. */
@@ -2317,7 +2633,10 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
                 if (spk_hpf_en) {
                     dijun_spk_apply_hpf_and_trim_s16(&r->spk_dsp, stage_s16, chunk,
                                                      r->attrs.sampleRate, bch);
-                    if (r->volume >= 0.9999f) {
+                    /* b000029 Track-3: Legacy fallback keeps Pre-DSP1 trim (-4.5/-6.0 dB),
+                     * dynamic PEQ (-2/-3 dB), and dual-speaker lookahead soft limiter
+                     * (-1.5/-2.5 dB rel => -6.0/-8.5 dBFS abs). */
+                    if (r->volume > 0.0f) {
                         dijun_spk_apply_dyn_peq_s16(&r->spk_dsp, stage_s16, chunk,
                                                     r->attrs.sampleRate, bch);
                         (void)dijun_spk_apply_lookahead_limiter_s16(&r->spk_dsp, stage_s16, chunk,
@@ -2381,7 +2700,9 @@ static int32_t render_frame(struct IAudioRenderVdi *self, const int8_t *frame,
         log_err = true;
     }
     uint32_t rec_new_route = r->last_route_id;
+    vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
     pthread_mutex_unlock(&r->lock);
+    vdi_vol_log_emit_batch(vlogs, nvlogs);
 
     if (did_io_recover && recover_reopen_rc == 0 && r->adapter) {
         pthread_mutex_lock(&r->adapter->lock);
@@ -2496,6 +2817,8 @@ static int32_t render_set_sample_attributes(struct IAudioRenderVdi *self,
     dijun_spk_dsp_reset(&r->spk_dsp, attrs->sampleRate, r->backend_channels);
 
     int rc = 0;
+    struct vdi_vol_log_snap vlogs[2];
+    size_t nvlogs = 0u;
     if (backend_changed && r->stream_id != 0) {
         bool was_running = r->running;
         (void)render_close_backend_locked(r);
@@ -2513,7 +2836,9 @@ static int32_t render_set_sample_attributes(struct IAudioRenderVdi *self,
             render_mmap_maybe_start_locked(r);
         }
     }
+    vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
     pthread_mutex_unlock(&r->lock);
+    vdi_vol_log_emit_batch(vlogs, nvlogs);
     return rc;
 }
 
@@ -2554,6 +2879,8 @@ static int32_t render_drain_buffer(struct IAudioRenderVdi *self, enum AudioDrain
     (void)type;
     if (!self) return -EINVAL;
     struct vdi_render *r = (struct vdi_render *)self;
+    struct vdi_vol_log_snap vlogs[2];
+    size_t nvlogs = 0u;
     pthread_mutex_lock(&r->lock);
     int rc = 0;
     if (r->stream_id != 0 && r->ring != NULL && r->running && !r->paused) {
@@ -2565,7 +2892,9 @@ static int32_t render_drain_buffer(struct IAudioRenderVdi *self, enum AudioDrain
             if (rc == 1 || rc == 2) rc = 0;
         }
     }
+    vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
     pthread_mutex_unlock(&r->lock);
+    vdi_vol_log_emit_batch(vlogs, nvlogs);
     return rc;
 }
 
@@ -2853,6 +3182,122 @@ static bool vdi_parse_contract_b_dax3_profile(const char *value, uint32_t *out_u
     return false;
 }
 
+static int vdi_parse_b11_extra_locked(struct vdi_adapter *a, const char *value) {
+    if (!a || !value) return 0;
+    bool hit_ms = false, hit_ozo = false, hit_sea = false;
+    struct dijun_misound_cfg_v1 mcfg;
+    struct dijun_ozo_cfg_v1 ocfg;
+    struct dijun_seaaudio_cfg_v1 scfg;
+    pthread_mutex_lock(&a->b11_mu);
+    mcfg = a->b11_ms_cfg;
+    ocfg = a->b11_ozo_cfg;
+    scfg = a->b11_sea_cfg;
+    pthread_mutex_unlock(&a->b11_mu);
+    mcfg.version = 1u;
+    ocfg.version = 1u;
+    scfg.version = 1u;
+
+    int32_t iv = 0;
+    if (strstr(value, "dijun_misound_enable_mask=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_misound_enable_mask=", &iv) || iv < 0) return -EINVAL;
+        mcfg.enable_mask = (uint32_t)iv;
+        hit_ms = true;
+    }
+    if (strstr(value, "dijun_misound_age_preset=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_misound_age_preset=", &iv) || iv < 0 || iv > 3) return -EINVAL;
+        mcfg.age_preset = (uint32_t)iv;
+        hit_ms = true;
+    }
+    if (strstr(value, "dijun_ozo_enable=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_ozo_enable=", &iv) || (iv != 0 && iv != 1)) return -EINVAL;
+        if (iv) ocfg.flags |= DIJUN_OZO_FLAG_ENABLE;
+        else ocfg.flags &= ~DIJUN_OZO_FLAG_ENABLE;
+        hit_ozo = true;
+    }
+    if (strstr(value, "dijun_ozo_wnr=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_ozo_wnr=", &iv) || (iv != 0 && iv != 1)) return -EINVAL;
+        if (iv) ocfg.flags |= DIJUN_OZO_FLAG_WNR;
+        else ocfg.flags &= ~DIJUN_OZO_FLAG_WNR;
+        hit_ozo = true;
+    }
+    if (strstr(value, "dijun_ozo_track_mode=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_ozo_track_mode=", &iv) || iv < 0 || iv > 2) return -EINVAL;
+        ocfg.track_mode = (uint32_t)iv;
+        hit_ozo = true;
+    }
+    {
+        const char *zp = strstr(value, "dijun_ozo_zoom=");
+        if (zp) {
+            char *ep = NULL;
+            double zv = strtod(zp + 15, &ep);
+            if (ep != zp + 15 && dijun_ms_isfinite_d(zv)) {
+                if (zv < 0.0) zv = 0.0;
+                if (zv > 5.0) zv = 5.0;
+                ocfg.zoom_gain = (float)zv;
+                if (zv > 0.01) ocfg.flags |= DIJUN_OZO_FLAG_FOCUS;
+                hit_ozo = true;
+            }
+        }
+    }
+    if (strstr(value, "dijun_seaaudio_enable=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_seaaudio_enable=", &iv) || (iv != 0 && iv != 1)) return -EINVAL;
+        scfg.enable = (uint32_t)iv;
+        if (scfg.sample_rate == 0u) scfg.sample_rate = 48000u;
+        if (scfg.channels == 0u) scfg.channels = 1u;
+        if (scfg.bit_width_flags == 0u) scfg.bit_width_flags = 16u;
+        hit_sea = true;
+    }
+    if (strstr(value, "dijun_seaaudio_track_mode=") != NULL) {
+        if (!parse_int_after_token(value, "dijun_seaaudio_track_mode=", &iv) || iv < 0 || iv > 2) return -EINVAL;
+        scfg.track_mode = (uint32_t)iv;
+        hit_sea = true;
+    }
+    if (!hit_ms && !hit_ozo && !hit_sea) return 0;
+
+    pthread_mutex_lock(&a->b11_mu);
+    if (hit_ms) {
+        a->b11_ms_cfg = mcfg;
+        __atomic_fetch_add(&a->b11_ms_gen, 1u, __ATOMIC_RELEASE);
+        /* Control plane: precompile SOS banks for all registered active render streams */
+        for (size_t i = 0u; i < 16u; i++) {
+            struct vdi_render *rr = a->b11_renders[i];
+            if (rr) {
+                uint32_t sr = __atomic_load_n(&rr->misound.sample_rate, __ATOMIC_RELAXED);
+                if (sr < 8000u) sr = 48000u;
+                (void)dijun_misound_configure(&rr->misound, &mcfg, sr);
+            }
+        }
+    }
+    if (hit_ozo || hit_sea) {
+        if (hit_ozo) a->b11_ozo_cfg = ocfg;
+        if (hit_sea) a->b11_sea_cfg = scfg;
+        __atomic_fetch_add(&a->b11_cap_gen, 1u, __ATOMIC_RELEASE);
+        for (size_t i = 0u; i < 16u; i++) {
+            struct vdi_capture *cc = a->b11_captures[i];
+            if (cc) {
+                b11_cap_publish_locked(cc, &a->b11_ozo_cfg, &a->b11_sea_cfg);
+            }
+        }
+    }
+    pthread_mutex_unlock(&a->b11_mu);
+
+    if (a->ctrl_fd >= 0) {
+        if (hit_ms) {
+            (void)sc_rpc(a->ctrl_fd, &a->req_seq, DIJUN_AUDIO_OP_MISOUND_SET_CFG,
+                         &mcfg, sizeof(mcfg), NULL, 0, NULL, NULL, 0, NULL);
+        }
+        if (hit_ozo) {
+            (void)sc_rpc(a->ctrl_fd, &a->req_seq, DIJUN_AUDIO_OP_OZO_SET_CFG,
+                         &ocfg, sizeof(ocfg), NULL, 0, NULL, NULL, 0, NULL);
+        }
+        if (hit_sea) {
+            (void)sc_rpc(a->ctrl_fd, &a->req_seq, DIJUN_AUDIO_OP_SEAAUDIO_SET_CFG,
+                         &scfg, sizeof(scfg), NULL, 0, NULL, NULL, 0, NULL);
+        }
+    }
+    return 1;
+}
+
 /* Returns: 0 = not matched, 1 = matched & applied after RPC readback confirmation, <0 = Fail-Closed error. */
 static int handle_dijun_profile_extra_locked(struct vdi_adapter *a, const char *value) {
     if (!a || !value) return 0;
@@ -2862,6 +3307,13 @@ static int handle_dijun_profile_extra_locked(struct vdi_adapter *a, const char *
         (strstr(value, DIJUN_R4P10_AUDIO_DEPRECATED_SPATIAL_DAP_PROFILE "=") != NULL ||
          strstr(value, DIJUN_R4P10_AUDIO_DEPRECATED_BT_SPATIAL "=") != NULL ||
          strstr(value, DIJUN_R4P10_AUDIO_DEPRECATED_BT_HEAD_TRACK "=") != NULL);
+    if (has_deprecated) {
+        return -EINVAL;
+    }
+
+    int b11_rc = vdi_parse_b11_extra_locked(a, value);
+    if (b11_rc < 0) return b11_rc;
+    bool hit_b11 = (b11_rc > 0);
 
     bool has_spatial_dap_prof_key = (strstr(value, DIJUN_R4P10_AUDIO_KEY_SPATIAL_DAP_PROFILE "=") != NULL);
     bool has_bt_spatial_key = (strstr(value, DIJUN_R4P10_AUDIO_KEY_BT_SPATIAL_ENABLE "=") != NULL);
@@ -2876,10 +3328,7 @@ static int handle_dijun_profile_extra_locked(struct vdi_adapter *a, const char *
                 strstr(value, "dijun_rotation_deg=") != NULL ||
                 strstr(value, "dijun_usb_bit_perfect=") != NULL);
     if (!hit) {
-        return has_deprecated ? -EINVAL : 0;
-    }
-    if (has_deprecated) {
-        return -EINVAL;
+        return hit_b11 ? 1 : 0;
     }
 
     int final_rc = 1;
@@ -3991,7 +4440,11 @@ static int32_t render_set_extra_params(struct IAudioRenderVdi *self, const char 
             rc = render_reconcile_backend_for_route_locked(r, prev_route);
         }
         uint32_t sid = r->stream_id;
+        struct vdi_vol_log_snap vlogs[2];
+        size_t nvlogs = 0u;
+        vdi_pending_vol_log_drain_locked(r, vlogs, &nvlogs);
         pthread_mutex_unlock(&r->lock);
+        vdi_vol_log_emit_batch(vlogs, nvlogs);
         if (r->adapter) {
             uint64_t now_ms = vdi_now_mono_ms();
             pthread_mutex_lock(&r->adapter->lock);
@@ -4752,6 +5205,13 @@ static int32_t capture_frame(struct IAudioCaptureVdi *self, int8_t *frame,
         __atomic_store_n(&ring->read_frames, rd + chunk, __ATOMIC_RELEASE);
 
         vdi_capture_apply_audio_zoom_s16(c, tmp_s16, chunk, ring_ch, c->attrs.sampleRate, az_packed);
+        /* Wave H4 B-11 Track A: lock-free OZO beamformer + WNR + Wiener denoiser (bit-exact when off) */
+        if (!c->is_incall_rec && !c->is_voice_comm) {
+            b11_cap_rt_poll(c);
+            if (c->cap_dsp.ozo.enabled || c->cap_dsp.sea.enabled) {
+                dijun_capture_dsp_process_s16(&c->cap_dsp, tmp_s16, chunk, ring_ch);
+            }
+        }
         uint8_t *dst = (uint8_t *)frame + (size_t)got_frames * out_bpf;
         capture_pack_from_s16(tmp_s16, chunk, ring_ch, out_ch, c->attrs.format, scale, dst);
         got_frames += chunk;
@@ -5464,6 +5924,47 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
                      (attrs->type == AUDIO_VDI_MMAP_NOIRQ) ? 5u : 20u,
                      __ATOMIC_RELEASE);
     dijun_spk_dsp_reset(&r->spk_dsp, attrs->sampleRate, r->backend_channels);
+    dijun_misound_init(&r->misound, attrs->sampleRate);
+    {
+        pthread_mutex_lock(&a->b11_mu);
+        for (size_t i = 0u; i < 16u; i++) {
+            if (!a->b11_renders[i]) {
+                a->b11_renders[i] = r;
+                break;
+            }
+        }
+        uint32_t mg = __atomic_load_n(&a->b11_ms_gen, __ATOMIC_RELAXED);
+        if (mg != 0u) {
+            (void)dijun_misound_configure(&r->misound, &a->b11_ms_cfg, attrs->sampleRate);
+            r->misound_seen_gen = mg;
+        }
+        pthread_mutex_unlock(&a->b11_mu);
+    }
+    /* b000027 Track-4 (NEW-L): Always explicitly synchronize calibrated volume on initial
+     * open even when r->volume == 1.0f, and emit low-frequency W diagnostics. */
+    {
+        uint32_t raw_q20 = (uint32_t)(r->volume * 1000000.0f + 0.5f);
+        if (raw_q20 > 1000000u) raw_q20 = 1000000u;
+        /* b000029 Track-3: Single-layer volume control (system XML owns dB curve; identity pass-through). */
+        uint32_t cal_q20 = dijun_spk_calibrate_volume_q20(raw_q20);
+        int vrc = render_ctl(r, DIJUN_AUDIO_OP_SET_VOLUME, cal_q20);
+        r->vol_log_emitted = true;
+        r->last_vol_log_raw_q20 = raw_q20;
+        r->last_vol_log_route = r->last_route_id;
+        r->last_vol_log_ms = vdi_mono_ms();
+        struct vdi_vol_log_snap sn = {
+            .emit = true,
+            .is_open = true,
+            .sid = r->stream_id,
+            .usage = (uint32_t)r->attrs.type,
+            .raw_q20 = raw_q20,
+            .cal_q20 = cal_q20,
+            .route = r->last_route_id,
+            .reopen = 0,
+            .rc = vrc,
+        };
+        vdi_vol_log_emit(&sn);
+    }
 
 #define OPT(f) r->api.f = (__typeof__(r->api.f))vdi_unsupported
     OPT(SetRenderSpeed); OPT(GetRenderSpeed); OPT(SetChannelMode); OPT(GetChannelMode);
@@ -5521,7 +6022,14 @@ static int32_t adapter_create_render(struct IAudioAdapterVdi *self,
 
 static int32_t adapter_destroy_render(struct IAudioAdapterVdi *self, struct IAudioRenderVdi *render) {
     if (!self || !render) return -EINVAL;
+    struct vdi_adapter *a = (struct vdi_adapter *)self;
     struct vdi_render *r = (struct vdi_render *)render;
+    /* Unregister from B-11 control-plane broadcast BEFORE freeing r */
+    pthread_mutex_lock(&a->b11_mu);
+    for (size_t i = 0u; i < 16u; i++) {
+        if (a->b11_renders[i] == r) a->b11_renders[i] = NULL;
+    }
+    pthread_mutex_unlock(&a->b11_mu);
     pthread_mutex_lock(&r->lock);
     render_mmap_stop_begin_locked(r);
     (void)render_close_backend_locked(r);
@@ -5535,7 +6043,6 @@ static int32_t adapter_destroy_render(struct IAudioAdapterVdi *self, struct IAud
     pthread_mutex_destroy(&r->lock);
     free(r);
 
-    struct vdi_adapter *a = (struct vdi_adapter *)self;
     pthread_mutex_lock(&a->lock);
     if (a->active_renders > 0) a->active_renders--;
     pthread_mutex_unlock(&a->lock);
@@ -5743,6 +6250,20 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
     c->volume = 1.0f;
     c->gain = 1.0f;
     c->attrs = *attrs;
+    dijun_capture_dsp_init(&c->cap_dsp, attrs->sampleRate);
+    {
+        pthread_mutex_lock(&a->b11_mu);
+        for (size_t i = 0u; i < 16u; i++) {
+            if (!a->b11_captures[i]) {
+                a->b11_captures[i] = c;
+                break;
+            }
+        }
+        if (__atomic_load_n(&a->b11_cap_gen, __ATOMIC_RELAXED) != 0u) {
+            b11_cap_publish_locked(c, &a->b11_ozo_cfg, &a->b11_sea_cfg);
+        }
+        pthread_mutex_unlock(&a->b11_mu);
+    }
 
     c->api.CaptureFrame = capture_frame;
     c->api.CaptureFrameEc = capture_frame_ec;
@@ -5790,7 +6311,14 @@ static int32_t adapter_create_capture(struct IAudioAdapterVdi *self,
 
 static int32_t adapter_destroy_capture(struct IAudioAdapterVdi *self, struct IAudioCaptureVdi *cap) {
     if (!self || !cap) return -EINVAL;
+    struct vdi_adapter *a = (struct vdi_adapter *)self;
     struct vdi_capture *c = (struct vdi_capture *)cap;
+    /* Unregister from B-11 control-plane broadcast BEFORE freeing c */
+    pthread_mutex_lock(&a->b11_mu);
+    for (size_t i = 0u; i < 16u; i++) {
+        if (a->b11_captures[i] == c) a->b11_captures[i] = NULL;
+    }
+    pthread_mutex_unlock(&a->b11_mu);
     pthread_mutex_lock(&c->lock);
     capture_mmap_stop_begin_locked(c);
     (void)capture_ctl(c, DIJUN_AUDIO_OP_CLOSE_CAPTURE, 0);
@@ -5807,7 +6335,6 @@ static int32_t adapter_destroy_capture(struct IAudioAdapterVdi *self, struct IAu
     pthread_mutex_destroy(&c->lock);
     free(c);
 
-    struct vdi_adapter *a = (struct vdi_adapter *)self;
     pthread_mutex_lock(&a->lock);
     if (a->active_captures > 0) a->active_captures--;
     pthread_mutex_unlock(&a->lock);
@@ -6538,6 +7065,10 @@ static int32_t manager_load_adapter(struct IAudioManagerVdi *self,
     struct vdi_adapter *a = calloc(1, sizeof(*a));
     if (!a) { close(fd); return -ENOMEM; }
     pthread_mutex_init(&a->lock, NULL);
+    pthread_mutex_init(&a->b11_mu, NULL);
+    a->b11_ms_cfg.version = 1u;
+    a->b11_ozo_cfg.version = 1u;
+    a->b11_sea_cfg.version = 1u;
     a->ctrl_fd = fd;
     a->spat_ctrl_fd = -1;
     a->ht_ctrl_fd = -1;
@@ -6613,6 +7144,7 @@ static int32_t manager_unload_adapter(struct IAudioManagerVdi *self, struct IAud
     if (a->ht_ctrl_fd >= 0) { close(a->ht_ctrl_fd); a->ht_ctrl_fd = -1; }
     if (a->ctrl_fd >= 0) { close(a->ctrl_fd); a->ctrl_fd = -1; }
     pthread_mutex_unlock(&a->lock);
+    pthread_mutex_destroy(&a->b11_mu);
     pthread_mutex_destroy(&a->lock);
     free(a);
     return 0;

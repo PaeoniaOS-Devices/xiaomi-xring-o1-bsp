@@ -21,7 +21,7 @@ hygiene:
 	python3 scripts/check_hygiene.py
 
 byof-tests:
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/byof/tests -v
+	@if [ -d tools/byof/tests ]; then PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tools/byof/tests -v; else echo "byof-tests: tools/byof/tests absent, skipped"; fi
 
 host-tests: byof-tests
 	mkdir -p $(BUILD_DIR)

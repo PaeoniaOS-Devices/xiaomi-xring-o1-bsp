@@ -421,7 +421,7 @@ static void test_euicc_zero_poll_and_acl(const char *tmp_dir)
     snprintf(d3, sizeof(d3), "%s/40003", fake_proc); mkdir(d3, 0700);
     snprintf(f1, sizeof(f1), "%s/cmdline", d1); assert(write_text_file(f1, "com.evil.thirdparty"));
     snprintf(f2, sizeof(f2), "%s/cmdline", d2); assert(write_text_file(f2, "com.dijun.euicclpa"));
-    snprintf(f3, sizeof(f3), "%s/cmdline", d3); assert(write_text_file(f3, "org.uniohos.device.services"));
+    snprintf(f3, sizeof(f3), "%s/cmdline", d3); assert(write_text_file(f3, "org.paeoniaos.device.services"));
 
     struct ucred cr {};
     cr.uid = 0; cr.pid = 1;
@@ -508,11 +508,11 @@ static void test_euicc_zero_poll_and_acl(const char *tmp_dir)
     cr.uid = 20010047; cr.pid = 40007;
     assert(!is_peer_authorized(&cr, false, fake_proc));
 
-    /* Negative identity migration checks: reject org.uniohos.device.services.evil & legacy com.dijun.control */
+    /* Negative identity migration checks: reject org.paeoniaos.device.services.evil & legacy com.dijun.control */
     char d9[280], d10[280];
     snprintf(d9, sizeof(d9), "%s/40009", fake_proc); mkdir(d9, 0700);
     snprintf(fp_buf, sizeof(fp_buf), "%s/cmdline", d9);
-    assert(write_text_file(fp_buf, "org.uniohos.device.services.evil"));
+    assert(write_text_file(fp_buf, "org.paeoniaos.device.services.evil"));
     cr.uid = 20010049; cr.pid = 40009;
     assert(!is_peer_authorized(&cr, false, fake_proc));
 
@@ -522,11 +522,11 @@ static void test_euicc_zero_poll_and_acl(const char *tmp_dir)
     cr.uid = 20010050; cr.pid = 40010;
     assert(!is_peer_authorized(&cr, false, fake_proc));
 
-    /* R4P10-r2 P0-02: org.uniohos.device.services UIExtension suffixes allowed, spoofed suffix rejected */
+    /* R4P10-r2 P0-02: org.paeoniaos.device.services UIExtension suffixes allowed, spoofed suffix rejected */
     char d11[280], d12[280], d13[280];
     snprintf(d11, sizeof(d11), "%s/40011", fake_proc); mkdir(d11, 0700);
     snprintf(fp_buf, sizeof(fp_buf), "%s/cmdline", d11);
-    assert(write_text_file(fp_buf, "org.uniohos.device.services:SettingsMenuExtAbility"));
+    assert(write_text_file(fp_buf, "org.paeoniaos.device.services:SettingsMenuExtAbility"));
     snprintf(fp_buf, sizeof(fp_buf), "%s/status", d11);
     assert(write_text_file(fp_buf, "Name:\tdevsvc\nUid:\t20010051\t20010051\t20010051\t20010051\n"));
     cr.uid = 20010051; cr.pid = 40011;
@@ -534,7 +534,7 @@ static void test_euicc_zero_poll_and_acl(const char *tmp_dir)
 
     snprintf(d12, sizeof(d12), "%s/40012", fake_proc); mkdir(d12, 0700);
     snprintf(fp_buf, sizeof(fp_buf), "%s/cmdline", d12);
-    assert(write_text_file(fp_buf, "org.uniohos.device.services:sys/commonUI:1"));
+    assert(write_text_file(fp_buf, "org.paeoniaos.device.services:sys/commonUI:1"));
     snprintf(fp_buf, sizeof(fp_buf), "%s/status", d12);
     assert(write_text_file(fp_buf, "Name:\tdevsvc\nUid:\t20010052\t20010052\t20010052\t20010052\n"));
     cr.uid = 20010052; cr.pid = 40012;
@@ -542,7 +542,7 @@ static void test_euicc_zero_poll_and_acl(const char *tmp_dir)
 
     snprintf(d13, sizeof(d13), "%s/40013", fake_proc); mkdir(d13, 0700);
     snprintf(fp_buf, sizeof(fp_buf), "%s/cmdline", d13);
-    assert(write_text_file(fp_buf, "org.uniohos.device.services:evil"));
+    assert(write_text_file(fp_buf, "org.paeoniaos.device.services:evil"));
     snprintf(fp_buf, sizeof(fp_buf), "%s/status", d13);
     assert(write_text_file(fp_buf, "Name:\tdevsvc\nUid:\t20010053\t20010053\t20010053\t20010053\n"));
     cr.uid = 20010053; cr.pid = 40013;

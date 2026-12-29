@@ -67,7 +67,7 @@ int main(int argc, char **argv)
             cfg.battery_cap_path = argv[i] + 14;
         } else if (strncmp(argv[i], "--low-bat-cutoff=", 17) == 0) {
             int c = atoi(argv[i] + 17);
-            if (c >= 1 && c <= 80) {
+            if (c >= 0 && c <= 80) {
                 cfg.low_bat_cutoff_pct = c;
             }
         } else if (strncmp(argv[i], "--sensor-y-permil=", 18) == 0) {

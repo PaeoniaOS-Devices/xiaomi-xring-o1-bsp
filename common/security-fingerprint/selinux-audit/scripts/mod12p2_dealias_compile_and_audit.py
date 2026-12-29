@@ -814,6 +814,25 @@ def build_assertions(option: str, expect_nodontaudit: bool) -> list[str]:
         "AV system_basic_hap dijun_rekernel_device chr_file open DENY",
         "AV dijun_rekernel_unfreeze dijun_rekernel_device chr_file write DENY",
         "AV dijun_ctrl_agent updater_block_file blk_file write DENY",
+        # 11) b000026 Track-1 Display/AOD minimal read-only rules + write/exec DENY guards
+        "AV composer_host sys_prod_file dir search ALLOW",
+        "AV composer_host sys_prod_file dir open ALLOW",
+        "AV composer_host sys_prod_file dir read ALLOW",
+        "AV composer_host sys_prod_file file open ALLOW",
+        "AV composer_host sys_prod_file file read ALLOW",
+        "AV composer_host sys_prod_file file map ALLOW",
+        "AV composer_host sys_prod_file lnk_file read ALLOW",
+        "AV composer_host sys_prod_file file write DENY",
+        "AV composer_host sys_prod_file file execute DENY",
+        "AV aod_service dijun_sidecar_data_file dir search ALLOW",
+        "AV aod_service dijun_sidecar_data_file file getattr ALLOW",
+        "AV aod_service dijun_sidecar_data_file file open ALLOW",
+        "AV aod_service dijun_sidecar_data_file file read ALLOW",
+        "AV aod_service dijun_sidecar_data_file dir open DENY",
+        "AV aod_service dijun_sidecar_data_file file write DENY",
+        "AV aod_service dijun_sidecar_data_file file create DENY",
+        "AV aod_service dijun_sidecar_data_file file unlink DENY",
+        "AV aod_service dijun_sidecar_data_file file execute DENY",
     ]
     if option == "option_a":
         asserts.extend([

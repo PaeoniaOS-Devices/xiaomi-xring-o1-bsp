@@ -1172,7 +1172,7 @@ static void test_r5_p1_10_soft_pending(const char *sysroot) {
     g_hw.fail_all_c0_open = true;
     __atomic_store_n(&ctx.active_out_route, DIJUN_AUDIO_ROUTE_USB_HEADSET, __ATOMIC_RELEASE);
     CHECK(xr_audio_set_route(&ctx, DIJUN_AUDIO_ROUTE_SPEAKER) == 0, "R5a set_route SPK");
-    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == 409,
+    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == XR_SPEAKER_B_DIG_VOL_PROTECTED,
           "R5a ramped when tinyalsa_pcm==NULL (pend=%d vol=%d)",
           (int)ctx.spk_amp_soft_pending, get_ctl_val(0, "B Digital PCM Volume", 0));
     g_hw.fail_all_c0_open = false;
@@ -1182,7 +1182,7 @@ static void test_r5_p1_10_soft_pending(const char *sysroot) {
     ctx.streams[0].dp_bit_exact_active = true;
     __atomic_store_n(&ctx.active_out_route, DIJUN_AUDIO_ROUTE_DP_AUX, __ATOMIC_RELEASE);
     CHECK(xr_audio_set_route(&ctx, DIJUN_AUDIO_ROUTE_SPEAKER) == 0, "R5b set_route SPK");
-    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Amp Gain", 0) == 18,
+    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Amp Gain", 0) == XR_SPEAKER_B_AMP_GAIN_PROTECTED,
           "R5b ramped when only stream is dp_bit_exact_active");
     ctx.streams[0].dp_bit_exact_active = false;
 
@@ -1197,7 +1197,7 @@ static void test_r5_p1_10_soft_pending(const char *sysroot) {
     push_ring_s16(ring, 480u, 1000);
     struct dijun_audio_xfer_resp xr;
     CHECK(xr_audio_commit_render(&ctx, oresp.stream_id, 480u, &xr) == -ENODEV, "R5c commit -ENODEV");
-    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == 409,
+    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == XR_SPEAKER_B_DIG_VOL_PROTECTED,
           "R5c inline fallback fail ramped CS35L43 (pend=%d vol=%d)",
           (int)ctx.spk_amp_soft_pending, get_ctl_val(0, "B Digital PCM Volume", 0));
 
@@ -1211,12 +1211,12 @@ static void test_r5_p1_10_soft_pending(const char *sysroot) {
     ctx.spk_amp_soft_pending = true;
     m_mix_ctl_set(m_mix_get_by_name(&g_hw.c0_mx, "B Digital PCM Volume"), 0, 0);
     CHECK(xr_audio_stream_ctl(&ctx, DIJUN_AUDIO_OP_PAUSE_RENDER, oresp.stream_id, 0u) == 0, "R5d pause");
-    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == 409, "R5d pause flushed");
+    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == XR_SPEAKER_B_DIG_VOL_PROTECTED, "R5d pause flushed");
     CHECK(xr_audio_stream_ctl(&ctx, DIJUN_AUDIO_OP_RESUME_RENDER, oresp.stream_id, 0u) == 0, "R5d resume");
     ctx.spk_amp_soft_pending = true;
     m_mix_ctl_set(m_mix_get_by_name(&g_hw.c0_mx, "B Digital PCM Volume"), 0, 0);
     CHECK(xr_audio_stream_ctl(&ctx, DIJUN_AUDIO_OP_STOP_RENDER, oresp.stream_id, 0u) == 0, "R5d stop");
-    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == 409, "R5d stop flushed");
+    CHECK(!ctx.spk_amp_soft_pending && get_ctl_val(0, "B Digital PCM Volume", 0) == XR_SPEAKER_B_DIG_VOL_PROTECTED, "R5d stop flushed");
 
     close(sfd); close(efd);
     xr_audio_deinit(&ctx);

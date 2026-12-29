@@ -128,6 +128,11 @@ static int client_rpc_ver(struct dijun_vpu_client *cli, uint16_t ver, uint16_t o
         return -EPROTO;
     }
     if (rh.status != 0) {
+        if (rh.status == -ESHUTDOWN && rh.payload_len > 0u &&
+            rh.payload_len <= resp_cap && resp_pl != NULL) {
+            memcpy(resp_pl, raw, rh.payload_len);
+            if (out_resp_len) *out_resp_len = rh.payload_len;
+        }
         for (uint16_t i = 0u; i < rnfds; i++) if (rfds[i] >= 0) close(rfds[i]);
         return rh.status;
     }
@@ -169,12 +174,15 @@ int dijun_vpu_client_query_caps(struct dijun_vpu_client *cli,
     return (rlen == sizeof(*out)) ? 0 : -EPROTO;
 }
 
-int dijun_vpu_client_alloc_dmabuf(struct dijun_vpu_client *cli, uint32_t size, int *out_fd)
+int dijun_vpu_client_alloc_dmabuf_ex(struct dijun_vpu_client *cli, uint32_t size,
+                                     int *out_fd, uint32_t *out_heap_used)
 {
     if (!out_fd) return -EINVAL;
     *out_fd = -1;
+    if (out_heap_used) *out_heap_used = DIJUN_VPU_HEAP_NONE;
     struct dijun_vpu_alloc_req req = { .size = size, .flags = 0u, .alignment = 4096u, .reserved = 0u };
     struct dijun_vpu_alloc_resp resp;
+    memset(&resp, 0, sizeof(resp));
     uint32_t rlen = 0u;
     int rfds[DIJUN_VPU_MAX_FDS];
     uint16_t rnfds = 0u;
@@ -189,7 +197,13 @@ int dijun_vpu_client_alloc_dmabuf(struct dijun_vpu_client *cli, uint32_t size, i
         return -EPROTO;
     }
     *out_fd = rfds[0];
+    if (out_heap_used) *out_heap_used = resp.heap_used;
     return 0;
+}
+
+int dijun_vpu_client_alloc_dmabuf(struct dijun_vpu_client *cli, uint32_t size, int *out_fd)
+{
+    return dijun_vpu_client_alloc_dmabuf_ex(cli, size, out_fd, NULL);
 }
 
 int dijun_vpu_client_create_session(struct dijun_vpu_client *cli,
@@ -302,7 +316,12 @@ int dijun_vpu_client_process_frame_v2(struct dijun_vpu_client *cli,
     int rc = client_rpc_ver(cli, DIJUN_VPU_PROTO_VER_V2, DIJUN_VPU_OP_PROCESS_FRAME,
                             req, sizeof(*req), (nfds > 0u) ? fds : NULL, nfds,
                             raw, sizeof(raw), &rlen, NULL, NULL);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        if (rc == -ESHUTDOWN && rlen >= sizeof(*resp)) {
+            memcpy(resp, raw, sizeof(*resp));
+        }
+        return rc;
+    }
     if (rlen < sizeof(*resp)) return -EPROTO;
     memcpy(resp, raw, sizeof(*resp));
     if (resp->rpu_len > 0u && sizeof(*resp) + resp->rpu_len <= rlen) {
@@ -371,6 +390,51 @@ int dijun_vpu_client_drain_eos_v2(struct dijun_vpu_client *cli,
         resp->rpu_len = 0u;
     }
     return 0;
+}
+
+int dijun_vpu_client_set_dyn_hdr_rpu(struct dijun_vpu_client *cli,
+                                  uint32_t session_id, uint8_t profile,
+                                  int verify_crc,
+                                  const uint8_t *rpu_buf, uint32_t rpu_len,
+                                  struct dijun_vpu_set_dyn_hdr_rpu_resp *resp)
+{
+    if (!cli || !rpu_buf || rpu_len == 0u || rpu_len > DIJUN_VPU_MAX_RPU_BYTES) {
+        return -EINVAL;
+    }
+    uint8_t req_buf[sizeof(struct dijun_vpu_set_dyn_hdr_rpu_req) + DIJUN_VPU_MAX_RPU_BYTES];
+    struct dijun_vpu_set_dyn_hdr_rpu_req req = {
+        .session_id = session_id,
+        .profile = (uint32_t)profile,
+        .verify_crc = verify_crc ? 1u : 0u,
+        .rpu_len = rpu_len,
+    };
+    memcpy(req_buf, &req, sizeof(req));
+    memcpy(req_buf + sizeof(req), rpu_buf, rpu_len);
+
+    struct dijun_vpu_set_dyn_hdr_rpu_resp local_resp;
+    memset(&local_resp, 0, sizeof(local_resp));
+    uint32_t rlen = 0u;
+    int rc = client_rpc_ver(cli, DIJUN_VPU_PROTO_VER_V2, DIJUN_VPU_OP_SET_DYN_HDR_RPU,
+                            req_buf, (uint32_t)(sizeof(req) + rpu_len), NULL, 0u,
+                            &local_resp, sizeof(local_resp), &rlen, NULL, NULL);
+    if (rc != 0) return rc;
+    if (rlen != sizeof(local_resp)) return -EPROTO;
+    if (resp) *resp = local_resp;
+    return 0;
+}
+
+int dijun_vpu_client_query_thermal(struct dijun_vpu_client *cli,
+                                   uint32_t session_id,
+                                   struct dijun_vpu_thermal_state_resp *out)
+{
+    if (!cli || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    uint32_t rlen = 0u;
+    int rc = client_rpc_ver(cli, DIJUN_VPU_PROTO_VER_V2, DIJUN_VPU_OP_QUERY_THERMAL,
+                            &session_id, sizeof(session_id), NULL, 0u,
+                            out, sizeof(*out), &rlen, NULL, NULL);
+    if (rc != 0) return rc;
+    return (rlen == sizeof(*out)) ? 0 : -EPROTO;
 }
 
 int dijun_vpu_client_destroy_session(struct dijun_vpu_client *cli, uint32_t session_id)
@@ -462,4 +526,77 @@ static struct CodecJpegHwi g_jpeg_hwi = {
 struct CodecJpegHwi *GetCodecJpegHwi(void)
 {
     return &g_jpeg_hwi;
+}
+
+int dijun_vpu_vdi_get_engine_status(char *out_buf, size_t out_cap)
+{
+    dijun_vpu_oss_ctx_t *ctx = dijun_vpu_oss_global_ctx();
+    if (!ctx || !out_buf || out_cap == 0u) return -EINVAL;
+    struct dijun_vpu_oss_telemetry tel;
+    int rc = dijun_vpu_oss_ctx_get_telemetry(ctx, &tel);
+    if (rc != 0) return rc;
+    return dijun_vpu_oss_format_status(&tel, out_buf, out_cap, NULL);
+}
+
+static int check_still_oss_gate(dijun_vpu_oss_ctx_t **out_ctx)
+{
+    dijun_vpu_oss_ctx_t *ctx = dijun_vpu_oss_global_ctx();
+    if (!ctx) return -ENOMEM;
+    struct dijun_vpu_engine_config cfg;
+    int rc = dijun_vpu_oss_ctx_get_config(ctx, &cfg);
+    if (rc != 0) return rc;
+    if (dijun_vpu_oss_select_still_route(&cfg) != DIJUN_VPU_ROUTE_OSS) {
+        return -ENOTSUP; /* Default stock mode preserves legacy disabled still-image HDI */
+    }
+    *out_ctx = ctx;
+    return 0;
+}
+
+int dijun_vpu_vdi_still_jpeg_decode(const uint8_t *jpeg_data, size_t jpeg_len,
+                                    const struct dijun_vpu_oss_jpeg_dec_req *req,
+                                    uint8_t **out_pix, size_t *out_pix_len,
+                                    struct dijun_vpu_oss_jpeg_dec_meta *out_meta)
+{
+    dijun_vpu_oss_ctx_t *ctx = NULL;
+    int rc = check_still_oss_gate(&ctx);
+    if (rc != 0) return rc;
+    return dijun_vpu_oss_jpeg_decode(ctx, jpeg_data, jpeg_len, req, out_pix, out_pix_len, out_meta);
+}
+
+int dijun_vpu_vdi_still_jpeg_encode(const uint8_t *raw_in, size_t raw_in_len,
+                                    const struct dijun_vpu_oss_jpeg_enc_req *req,
+                                    uint8_t **out_jpeg, size_t *out_jpeg_len,
+                                    struct dijun_vpu_oss_jpeg_enc_meta *out_meta)
+{
+    dijun_vpu_oss_ctx_t *ctx = NULL;
+    int rc = check_still_oss_gate(&ctx);
+    if (rc != 0) return rc;
+    return dijun_vpu_oss_jpeg_encode(ctx, raw_in, raw_in_len, req, out_jpeg, out_jpeg_len, out_meta);
+}
+
+int dijun_vpu_vdi_still_heif_decode(const uint8_t *heif_data, size_t heif_len,
+                                    const struct dijun_vpu_oss_heif_dec_req *req,
+                                    uint8_t **out_pix, size_t *out_pix_len,
+                                    struct dijun_vpu_oss_heif_dec_meta *out_meta)
+{
+    dijun_vpu_oss_ctx_t *ctx = NULL;
+    int rc = check_still_oss_gate(&ctx);
+    if (rc != 0) return rc;
+    return dijun_vpu_oss_heif_decode(ctx, heif_data, heif_len, req, out_pix, out_pix_len, out_meta);
+}
+
+int dijun_vpu_vdi_still_heif_encode(const uint8_t *raw_in, size_t raw_in_len,
+                                    const struct dijun_vpu_oss_heif_enc_req *req,
+                                    uint8_t **out_heif, size_t *out_heif_len,
+                                    struct dijun_vpu_oss_heif_enc_meta *out_meta)
+{
+    dijun_vpu_oss_ctx_t *ctx = NULL;
+    int rc = check_still_oss_gate(&ctx);
+    if (rc != 0) return rc;
+    return dijun_vpu_oss_heif_encode(ctx, raw_in, raw_in_len, req, out_heif, out_heif_len, out_meta);
+}
+
+void dijun_vpu_vdi_still_free(void *ptr)
+{
+    dijun_vpu_oss_buffer_free(ptr);
 }

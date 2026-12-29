@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "screen_off_icmp_guard": true,
+  "dual_link_allowed": true,
+  "use_embedded_minet": false,
+  "miwill_iface": "miw0",
+  "miwill_mode": "redudancy",
+  "port_5g": "wlan0",
+  "port_24g": "wlan1",
+  "sla_proc_dir": "/proc/sla",
+  "game_uids": [],
+  "sla_ports": [80, 443, 8080, 10012],
+  "min_sleep_guard_ms": 500,
+  "max_wake_events_window": 64
+}

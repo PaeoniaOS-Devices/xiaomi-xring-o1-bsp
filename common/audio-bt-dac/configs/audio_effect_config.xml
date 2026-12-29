@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- dijun R4P10-W2 / R8-r10 Audio Effect Configuration (sys_prod:/etc/audio/audio_effect_config.xml)
      Establishes clean mutual exclusion between HarmonyOS .130 histen chain and
-     Sidecar SpatialDap / spatial audio effect backend (libswdapaidl.so + user-supplied tuning XML), with zero 200% speaker boost.
+     Sidecar SpatialDap / spatial audio effect backend, with zero 200% speaker boost.
      XRING O1 has no Kirin HiFi DSP so the Kirin HVS DSP plugin is omitted; EFFECTCHAIN_BT_MUSIC
      retains label="PERSONALIZED_SPATIALIZATION_AND_HEADTRACKING" for audio_policy_service while
      Sidecar spatializer.v1 + headtracker.v1 provide real BT spatial audio and head tracking. -->
@@ -107,6 +107,8 @@
       <streamUsage name="STREAM_USAGE_VOICE_MESSAGE" scene="SCENE_SPEECH"/>
       <streamUsage name="STREAM_USAGE_NOTIFICATION_RINGTONE" scene="SCENE_RING"/>
       <streamUsage name="STREAM_USAGE_RINGTONE" scene="SCENE_RING"/>
+      <streamUsage name="STREAM_USAGE_SYSTEM" scene="SCENE_MUSIC"/>
+      <streamUsage name="STREAM_USAGE_ENFORCED_TONE" scene="SCENE_MUSIC"/>
       <streamUsage name="STREAM_USAGE_ACCESSIBILITY" scene="SCENE_MUSIC"/>
       <streamUsage name="STREAM_USAGE_MOVIE" scene="SCENE_MOVIE"/>
       <streamUsage name="STREAM_USAGE_GAME" scene="SCENE_GAME"/>

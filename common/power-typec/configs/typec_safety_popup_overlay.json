@@ -1,0 +1,100 @@
+{
+  "schema": "dijun.typec_safety.popup_overlay.v1",
+  "target_config": "sys_prod:/etc/battery/battery_config.json",
+  "selinux_delta_required": false,
+  "neverallow_delta": "+0/+0",
+  "authorized_sender_domain": "power_host_40",
+  "state_source_domain": "dijun_pd_jeita_guard",
+  "state_files": [
+    "/data/vendor/dijun/typec_safety_alert.state",
+    "/data/vendor/dijun/typec_safety_alert.json"
+  ],
+  "popup": {
+    "WIRELESS_TX_STATUS=19": [
+      {
+        "name": "wireless_reverse_charge_timeout_close",
+        "action": 0
+      }
+    ],
+    "TYPEC_SAFETY_ALERT=LPD": [
+      {
+        "name": "typec_liquid_detected_alert",
+        "action": 0
+      }
+    ],
+    "TYPEC_SAFETY_ALERT=ANTIBURN": [
+      {
+        "name": "typec_connector_antiburn_alert",
+        "action": 0
+      }
+    ],
+    "TYPEC_SAFETY_ALERT=LPD_ANTIBURN": [
+      {
+        "name": "typec_liquid_and_antiburn_alert",
+        "action": 0
+      }
+    ],
+    "TYPEC_SAFETY_ALERT=CLEAR": [
+      {
+        "name": "typec_safety_alert_clear",
+        "action": 1
+      }
+    ]
+  },
+  "notification": [
+    {
+      "name": "typec_liquid_detected_alert",
+      "icon": "/etc/battery/resourcesExt/battery_icon.png",
+      "title": "USB-C 接口检测到液体",
+      "text": "已强制停止充电与反向供电，请拔出数据线并保持接口干燥后重试。",
+      "button": [
+        {
+          "name": "",
+          "action": ""
+        },
+        {
+          "name": "",
+          "action": ""
+        }
+      ],
+      "severity": "critical",
+      "dismiss_on": "TYPEC_SAFETY_ALERT=CLEAR"
+    },
+    {
+      "name": "typec_connector_antiburn_alert",
+      "icon": "/etc/battery/resourcesExt/battery_icon.png",
+      "title": "USB-C 接口温度过高",
+      "text": "已触发防烧保护并切断充电，请拔出数据线并等待接口降温至安全范围。",
+      "button": [
+        {
+          "name": "",
+          "action": ""
+        },
+        {
+          "name": "",
+          "action": ""
+        }
+      ],
+      "severity": "critical",
+      "dismiss_on": "TYPEC_SAFETY_ALERT=CLEAR"
+    },
+    {
+      "name": "typec_liquid_and_antiburn_alert",
+      "icon": "/etc/battery/resourcesExt/battery_icon.png",
+      "title": "USB-C 接口异常（进液且过热）",
+      "text": "已立即切断充电与反向供电，请拔出数据线，彻底干燥并降温后再使用。",
+      "button": [
+        {
+          "name": "",
+          "action": ""
+        },
+        {
+          "name": "",
+          "action": ""
+        }
+      ],
+      "severity": "critical",
+      "dismiss_on": "TYPEC_SAFETY_ALERT=CLEAR"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000028 Track-2 Exclusive SELinux Delta: Camera Provider Pipe Forwarding
+;;
+;; Grants strictly least-privilege anonymous pipe write access so
+;; `dijun_sidecar_init` can capture `stdout`/`stderr` from isolated CAM-S1
+;; provider slots (`dijun_sidecar_cam` and `dijun_sidecar_sm`) into `sc_log`
+;; under Day-0 Enforcing=1 without any silent exit black hole.
+;;
+;; Hard Security Invariants:
+;;   - ZERO dontaudit, ZERO typepermissive, ZERO wildcards, ZERO dac_override.
+;;   - Formally registered in enforcing-boot-guard/configs/DELTA_CILS.json (b000028 23-CIL).
+
+(allow dijun_sidecar_cam dijun_sidecar_init (fifo_file (write getattr append ioctl)))
+(allow dijun_sidecar_sm dijun_sidecar_init (fifo_file (write getattr append ioctl)))

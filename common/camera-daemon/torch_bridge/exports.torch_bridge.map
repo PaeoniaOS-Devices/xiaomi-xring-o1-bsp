@@ -1,0 +1,16 @@
+{
+  global:
+    dijun_torch_init;
+    dijun_torch_shutdown;
+    dijun_torch_set;
+    dijun_torch_set_dual;
+    dijun_torch_set_level;
+    dijun_torch_set_camera_busy;
+    dijun_torch_set_watchdog_ms;
+    dijun_torch_set_callback;
+    dijun_torch_get_status;
+    dijun_torch_build_tag;
+    __cfi_check;
+  local:
+    *;
+};

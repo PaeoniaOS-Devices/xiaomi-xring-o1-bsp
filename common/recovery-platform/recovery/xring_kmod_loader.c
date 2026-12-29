@@ -162,7 +162,7 @@ static void kmod_diag_log(const char *ko_base, int rc, int err) {
     int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (kfd >= 0) {
         char kl[300];
-        int kn = snprintf(kl, sizeof(kl), "<4>uniohos-recovery: %s", msg);
+        int kn = snprintf(kl, sizeof(kl), "<4>paeoniaos-recovery: %s", msg);
         if (kn > 0) {
             ssize_t wr = write(kfd, kl, (size_t)kn);
             (void)wr;

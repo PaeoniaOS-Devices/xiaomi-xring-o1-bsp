@@ -32,6 +32,18 @@ sys.dont_write_bytecode = True
 DIJUN_RADIUS_VP = "35"  # 140.00px (OS4.0.5.0) / 4.0 vpr (DPI=640) = 35.0 vp
 EXPECTED_DPI = "640"
 EXPECTED_CUTOUT_PATH = "M 680 44 L 760 44 v 80 h -80 Z"
+EXPECTED_ROTATION_OFFSET = "0"
+EXPECTED_COMPATIBLE_LANDSCAPE = "1"
+
+DIJUN_CUTOUT_SMARTEDGE_PARA_CANONICAL = (
+    "# dijun Single Centered Punch-Hole Cutout & SmartEdge Immersive Fullscreen Parameters\n"
+    "# B43-4: const.window.device.compatible_landscape MUST be numeric \"1\" (NOT \"true\")\n"
+    "# to satisfy donor .130 SCBRotationConfig::isDeviceCompatibleLandscape strict === \"1\".\n"
+    "persist.systemui.hole_count=1\n"
+    "const.window.screen_shape=0\n"
+    "const.window.is_waterfall_display=false\n"
+    "const.window.device.compatible_landscape=1\n"
+)
 
 AOD_DEFAULT_CONF_SAFE = (
     "# dijun (XRING O1 / TCL CSOT M9 o2s) Hardware 1Hz GRAM AOD Default Contract\n"
@@ -129,10 +141,16 @@ def validate_and_annotate_display_xml(text: str) -> tuple[str, dict]:
         raise ValueError(f"Expected root <Configs>, got <{root.tag}>")
     dpi_el = root.find("dpi")
     cutout_el = root.find("defaultDisplayCutoutPath")
+    rot_off_el = root.find("defaultDeviceRotationOffset")
+    build_ori_el = root.find("buildInDefaultOrientation")
     if dpi_el is None or (dpi_el.text or "").strip() != EXPECTED_DPI:
         raise ValueError(f"Unexpected <dpi>: {dpi_el.text if dpi_el is not None else None}")
     if cutout_el is None or (cutout_el.text or "").strip() != EXPECTED_CUTOUT_PATH:
         raise ValueError(f"Unexpected <defaultDisplayCutoutPath>: {cutout_el.text if cutout_el is not None else None}")
+    if rot_off_el is not None and (rot_off_el.text or "").strip() != EXPECTED_ROTATION_OFFSET:
+        raise ValueError(f"Unexpected <defaultDeviceRotationOffset>: {rot_off_el.text}")
+    if build_ori_el is not None and (build_ori_el.text or "").strip() != "0":
+        raise ValueError(f"Unexpected <buildInDefaultOrientation>: {build_ori_el.text}")
 
     radius_note = (
         "     4. Physical corner radius (140.00px / vpr 4.0 = 35 vp) is supplied via\n"
@@ -158,6 +176,75 @@ def validate_and_annotate_display_xml(text: str) -> tuple[str, dict]:
     return out_text, {
         "dpi": EXPECTED_DPI,
         "cutout_path": EXPECTED_CUTOUT_PATH,
+        "input_sha256": sha256_bytes(text.encode("utf-8")),
+        "output_sha256": sha256_bytes(out_text.encode("utf-8")),
+    }
+
+
+def patch_cutout_smartedge_para(text: str) -> tuple[str, dict]:
+    """Patch sys_prod_b:/etc/param/dijun_cutout_smartedge.para fail-closed.
+
+    Donor .130 windowscene_modules.abc (SCBRotationConfig::isDeviceCompatibleLandscape)
+    checks strict string equality `=== "1"` against const.window.device.compatible_landscape.
+    Writing `"true"` evaluates to false, inverting LANDSCAPE(2)/15 to 90 deg (right-earpiece)
+    and causing deterministic Bilibili 180-deg ping-pong and LOLM 180-deg inversion.
+    """
+    if "\r" in text or "\u00b7" in text or "\u30fb" in text:
+        raise ValueError("Unexpected CRLF or interpunct char in dijun_cutout_smartedge.para")
+
+    expected_fixed = {
+        "persist.systemui.hole_count": "1",
+        "const.window.screen_shape": "0",
+        "const.window.is_waterfall_display": "false",
+    }
+    seen_counts: dict[str, int] = {k: 0 for k in expected_fixed}
+    seen_compat = 0
+    prev_compat: str | None = None
+    out_lines: list[str] = []
+
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            out_lines.append(raw_ln + "\n")
+            continue
+        if "=" not in raw_ln:
+            raise ValueError(f"Malformed param line in dijun_cutout_smartedge.para: {raw_ln!r}")
+        key, val = raw_ln.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key in expected_fixed:
+            if val != expected_fixed[key]:
+                raise ValueError(
+                    f"Unexpected value for {key}: got {val!r}, expected {expected_fixed[key]!r}"
+                )
+            seen_counts[key] += 1
+            out_lines.append(f"{key}={val}\n")
+        elif key == "const.window.device.compatible_landscape":
+            if val not in ("true", "1"):
+                raise ValueError(
+                    f"Refusing unexpected const.window.device.compatible_landscape={val!r} (expected 'true' or '1')"
+                )
+            prev_compat = val
+            seen_compat += 1
+            out_lines.append(f"const.window.device.compatible_landscape={EXPECTED_COMPATIBLE_LANDSCAPE}\n")
+        else:
+            out_lines.append(raw_ln + "\n")
+
+    for k, cnt in seen_counts.items():
+        if cnt != 1:
+            raise ValueError(f"Expected exactly 1 {k} line in dijun_cutout_smartedge.para, got {cnt}")
+    if seen_compat != 1:
+        raise ValueError(
+            f"Expected exactly 1 const.window.device.compatible_landscape line, got {seen_compat}"
+        )
+
+    out_text = "".join(out_lines)
+    assert f"const.window.device.compatible_landscape={EXPECTED_COMPATIBLE_LANDSCAPE}\n" in out_text
+    assert "const.window.device.compatible_landscape=true" not in out_text
+    assert "\r" not in out_text and "\u00b7" not in out_text and "\u30fb" not in out_text
+    return out_text, {
+        "previous": {"const.window.device.compatible_landscape": prev_compat},
+        "patched": {"const.window.device.compatible_landscape": EXPECTED_COMPATIBLE_LANDSCAPE},
         "input_sha256": sha256_bytes(text.encode("utf-8")),
         "output_sha256": sha256_bytes(out_text.encode("utf-8")),
     }
@@ -194,8 +281,13 @@ def main() -> int:
     ap.add_argument("--display-xml-out", required=True, type=Path)
     ap.add_argument("--aod-default-out", required=True, type=Path)
     ap.add_argument("--smart-aod-default-out", required=True, type=Path)
+    ap.add_argument("--cutout-smartedge-in", type=Path, default=None)
+    ap.add_argument("--cutout-smartedge-out", type=Path, default=None)
     ap.add_argument("--report-json", type=Path, default=None)
     args = ap.parse_args()
+
+    if args.cutout_smartedge_in is not None and args.cutout_smartedge_out is None:
+        raise SystemExit("--cutout-smartedge-in requires --cutout-smartedge-out")
 
     hw_out, hw_meta = patch_hw_defaults_para(args.hw_defaults_in.read_text(encoding="utf-8"))
     args.hw_defaults_out.parent.mkdir(parents=True, exist_ok=True)
@@ -224,6 +316,16 @@ def main() -> int:
             "sha256": sha256_bytes(SMART_AOD_CONF_DEFAULT_SAFE.encode("utf-8")),
         },
     }
+    if args.cutout_smartedge_out is not None:
+        src_text = (
+            args.cutout_smartedge_in.read_text(encoding="utf-8")
+            if args.cutout_smartedge_in is not None
+            else DIJUN_CUTOUT_SMARTEDGE_PARA_CANONICAL
+        )
+        cs_out, cs_meta = patch_cutout_smartedge_para(src_text)
+        args.cutout_smartedge_out.parent.mkdir(parents=True, exist_ok=True)
+        args.cutout_smartedge_out.write_text(cs_out, encoding="utf-8")
+        rep["dijun_cutout_smartedge_para"] = cs_meta
     if args.report_json:
         args.report_json.parent.mkdir(parents=True, exist_ok=True)
         args.report_json.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")

@@ -136,6 +136,8 @@ struct mock_finit_state {
     const char *fail_mod;
     int fail_errno;
     const char *create_devfreq_root;
+    char last_hwid_params[256];
+    unsigned hwid_calls;
 };
 
 static int find_order_idx(const struct mock_finit_state *st, const char *mod)
@@ -194,6 +196,10 @@ static long mock_finit_cb(int fd, const char *ko_path, const char *mod_name,
     }
 
     pthread_mutex_lock(&st->mu);
+    if (strcmp(mod_name, "hwid") == 0) {
+        snprintf(st->last_hwid_params, sizeof(st->last_hwid_params), "%s", params ? params : "");
+        st->hwid_calls++;
+    }
     if (st->order_count < 256u) {
         snprintf(st->order[st->order_count], sizeof(st->order[0]), "%s", mod_name);
         st->order_count++;
@@ -232,9 +238,16 @@ static void test_t01_dag_invariants_and_blacklist(void)
             assert((k_stage2_mods[i].flags & KMOD_F_NONFATAL) == 0u);
         }
     }
-    assert(total == 201u);
+    assert(total == 204u);
     assert(kmod_find_stage2_wave("omnisu") == 0);
+    assert(kmod_find_stage2_wave("dijun_hmos_code_decrypt") == 0);
+    assert(kmod_find_stage2_wave("dijun_hmos_ucollection") == 0);
+    assert(kmod_find_stage2_wave("dijun_hmos_dubai") == 0);
+    assert(kmod_find_stage2_wave("xhee2kvm") == -1);
     assert(!kmod_is_blacklisted("omnisu.ko"));
+    assert(!kmod_is_blacklisted("dijun_hmos_code_decrypt.ko"));
+    assert(!kmod_is_blacklisted("dijun_hmos_ucollection.ko"));
+    assert(!kmod_is_blacklisted("dijun_hmos_dubai.ko"));
     assert(mod10s_cnt == 16u && saw_l3);
     assert(kmod_find_stage2_wave("dijun_pps_smartfv_unlock") == -1);
     assert(kmod_find_stage2_wave("sched_walt") < kmod_find_stage2_wave("dijun_hmos_vip_bridge"));
@@ -738,6 +751,142 @@ static void test_t05_vi5301_dag_and_hardening(const char *tmp)
     pthread_mutex_destroy(&fst.mu);
 }
 
+/* T06 (b000030 D1): hwid.ko /proc/bootconfig 4-param resolution, 256B param_buf, and negative injection tests */
+static void test_t06_b000030_d1_hwid_bootconfig_params(const char *tmp)
+{
+    /* 1. Verify Stage-2 table default entry includes hwversion=1.9.0 & project_name=dijun (zero hwc/hwlevel) */
+    const size_t total = sizeof(k_stage2_mods) / sizeof(k_stage2_mods[0]);
+    const struct kmod_spec *hwid_sp = NULL;
+    for (size_t i = 0; i < total; i++) {
+        if (strcmp(k_stage2_mods[i].mod_name, "hwid") == 0) {
+            hwid_sp = &k_stage2_mods[i];
+            break;
+        }
+    }
+    assert(hwid_sp != NULL);
+    assert(strcmp(hwid_sp->params,
+                  "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+    assert(strstr(hwid_sp->params, "hwc=") == NULL);
+    assert(strstr(hwid_sp->params, "hwlevel=") == NULL);
+
+    char root[512], mod_dir[576];
+    snprintf(root, sizeof(root), "%s/t06", tmp);
+    snprintf(mod_dir, sizeof(mod_dir), "%s/vendor_dlkm/lib/modules", root);
+    write_file_at(root, "/vendor_dlkm/lib/modules/hwid.ko", "\x7f""ELF_HWID", 0644);
+
+    char pbuf[256];
+    const char *eff = NULL;
+
+    /* 2. Absent /proc/bootconfig -> exact 4-param fallback AND load_one_spec forwards it to finit_module */
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+
+    struct mock_finit_state fst;
+    memset(&fst, 0, sizeof(fst));
+    pthread_mutex_init(&fst.mu, NULL);
+    kmod_set_test_finit_hook(mock_finit_cb, &fst);
+    struct loader_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.sysroot = root;
+    ctx.mod_dir = mod_dir;
+    pthread_mutex_init(&ctx.mu, NULL);
+    load_one_spec(&ctx, hwid_sp);
+    kmod_set_test_finit_hook(NULL, NULL);
+    assert(ctx.loaded == 1u && fst.hwid_calls == 1u);
+    assert(strcmp(fst.last_hwid_params,
+                  "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+
+    /* 3. Real /proc/bootconfig override with quoted/unquoted values + forbidden hwc/hwlevel keys ignored */
+    write_file_at(root, "/proc/bootconfig",
+                  "# Xiaomi 15S Pro dijun bootconfig\n"
+                  "androidboot.hwid_value = \"0x90F0008\"\n"
+                  "androidboot.hwproject = 0x1;\n"
+                  "androidboot.hwversion = \"1.9.0\"\n"
+                  "androidboot.hwproductname = \"dijun\"\n"
+                  "androidboot.hwc = \"CN\"\n"
+                  "androidboot.hwlevel = \"MP\"\n",
+                  0644);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90F0008 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+    assert(strstr(eff, "hwc=") == NULL && strstr(eff, "hwlevel=") == NULL);
+
+    /* 4. load_one_spec passes overridden bootconfig 4-param string into finit_module */
+    fst.hwid_calls = 0u;
+    fst.last_hwid_params[0] = '\0';
+    kmod_set_test_finit_hook(mock_finit_cb, &fst);
+    load_one_spec(&ctx, hwid_sp);
+    kmod_set_test_finit_hook(NULL, NULL);
+    assert(fst.hwid_calls == 1u);
+    assert(strcmp(fst.last_hwid_params,
+                  "hwid_value=0x90F0008 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+
+    /* 5. Partial bootconfig (only hwversion set) -> other 3 fall back cleanly */
+    write_file_at(root, "/proc/bootconfig", "androidboot.hwversion = \"1.2.0\"\n", 0644);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90000 project=0x1 hwversion=1.2.0 project_name=dijun") == 0);
+
+    /* 6. Negative hardening: illegal chars, space/injection, unclosed quote, >31B value, trailing junk */
+    write_file_at(root, "/proc/bootconfig",
+                  "androidboot.hwid_value = \"0x90000 hwc=CN\"\n"
+                  "androidboot.hwproject = 0x2;evil=1\n"
+                  "androidboot.hwversion = \"1.9.0$bad\"\n"
+                  "androidboot.hwproductname = \"unterminated\n"
+                  "androidboot.hwversion = \"12345678901234567890123456789012_too_long\"\n"
+                  "androidboot.hwproject = \"0x2\" extra_garbage\n",
+                  0644);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+    assert(strstr(eff, "hwc=") == NULL && strstr(eff, "hwlevel=") == NULL &&
+           strchr(eff, ';') == NULL && strchr(eff, '$') == NULL);
+
+    /* 7. Embedded NUL & overlong (>1023B) lines rejected without swallowing subsequent valid line */
+    char bc_p[640];
+    assert(kmod_join_sysroot_checked(bc_p, sizeof(bc_p), root, "/proc/bootconfig"));
+    (void)unlink(bc_p);
+    int bfd = open(bc_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    assert(bfd >= 0);
+    static const char kBcNul[] = "androidboot.hwversion = \"9.9.9\"\0junk\nandroidboot.hwversion = \"1.9.0\"\n";
+    assert(write(bfd, kBcNul, sizeof(kBcNul) - 1u) == (ssize_t)(sizeof(kBcNul) - 1u));
+    char overlong[1100];
+    memset(overlong, 'x', 1050);
+    snprintf(overlong + 1050, sizeof(overlong) - 1050, "\nandroidboot.hwproductname = \"dijun_o1\"\n");
+    assert(write(bfd, overlong, strlen(overlong)) == (ssize_t)strlen(overlong));
+    close(bfd);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun_o1") == 0);
+
+    /* 8. Symlink & FIFO /proc/bootconfig rejected Fail-Closed without blocking */
+    write_file_at(root, "/fake_bc_target", "androidboot.hwversion = \"8.8.8\"\n", 0644);
+    char fake_tgt[640];
+    snprintf(fake_tgt, sizeof(fake_tgt), "%s/fake_bc_target", root);
+    (void)unlink(bc_p);
+    assert(symlink(fake_tgt, bc_p) == 0);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+    (void)unlink(bc_p);
+    assert(mkfifo(bc_p, 0644) == 0);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strcmp(eff, "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun") == 0);
+    (void)unlink(bc_p);
+
+    /* 9. 256B param_buf capacity (>128B full 4-param string fits without truncation) + tiny cap fallback */
+    write_file_at(root, "/proc/bootconfig",
+                  "androidboot.hwid_value = \"0x11111111111111111111111111111\"\n"
+                  "androidboot.hwproject = \"0x22222222222222222222222222222\"\n"
+                  "androidboot.hwversion = \"3.3.3.3.3.3.3.3.3.3.3.3.3.3.3.3\"\n"
+                  "androidboot.hwproductname = \"dijun_product_name_31_chars_ok1\"\n",
+                  0644);
+    eff = kmod_resolve_params(root, hwid_sp, pbuf, sizeof(pbuf));
+    assert(strlen(eff) > 150u && strlen(eff) < 256u);
+    assert(strstr(eff, "project_name=dijun_product_name_31_chars_ok1") != NULL);
+    char tiny[32];
+    const char *eff_tiny = kmod_resolve_params(root, hwid_sp, tiny, sizeof(tiny));
+    assert(strcmp(eff_tiny, hwid_sp->params) == 0);
+
+    pthread_mutex_destroy(&ctx.mu);
+    pthread_mutex_destroy(&fst.mu);
+}
+
 int main(void)
 {
     int fd0 = count_open_fds();
@@ -756,12 +905,13 @@ int main(void)
     test_t03_eexist_nonfatal_and_edge_cases(tmp);
     test_t04_dryrun_long_avail_and_async_probe(tmp);
     test_t05_vi5301_dag_and_hardening(tmp);
+    test_t06_b000030_d1_hwid_bootconfig_params(tmp);
 
     cleanup_tree(tmp);
     (void)rmdir(tmp);
 
     int fd1 = count_open_fds();
     assert(fd1 == fd0);
-    printf("TEST_MOD10S_KMOD_LOADER=PASS T01..T05 OK fd_delta=%d\n", fd1 - fd0);
+    printf("TEST_MOD10S_KMOD_LOADER=PASS T01..T06 OK fd_delta=%d\n", fd1 - fd0);
     return 0;
 }

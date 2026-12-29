@@ -1,0 +1,41 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000027 Track-3 Minimal SELinux CIL Delta
+;; Xiaomi Multi-Panel Same-Color (CIE 2015 persist calibration) + DisplayEngine chip_prod XML
+;;
+;; Scope (strictly least-privilege read-only, zero neverallow/neverallowx delta):
+;;   1. composer_host_40 -> /mnt/vendor/persist/display (u:object_r:dijun_sidecar_file:s0):
+;;      Read-only dir (search open read getattr) + file (open read getattr) for
+;;      screenColorCal_panelInfo.txt and LUT_{sRGB,P3}_D{65,75}_0.txt.
+;;      Zero write, create, setattr, unlink, append, or execute permissions.
+;;   2. display_engine_service -> /mnt/vendor/persist/display (u:object_r:dijun_sidecar_file:s0):
+;;      Read-only dir (search open read getattr) + file (open read getattr) for
+;;      CIE 2015 calibration diagnostics and multi-panel color coordination.
+;;      Zero write, create, setattr, unlink, append, or execute permissions.
+;;   3. display_engine_service -> /chip_prod/etc/display/effect/displayengine/display_config.xml
+;;      (u:object_r:chip_prod_file:s0): strictly read-only dir (search) + file (open read getattr).
+;;   4. composer_host_40 -> /sys/devices/virtual/thermal (u:object_r:sysfs_pg:s0,
+;;      vendor_common.cil:232,247): strictly read-only dir/file for dynamic shell-thermal
+;;      zone discovery and DBI(20) temperature polling. Zero write/setattr/execute.
+;;
+;; Note: /mnt/vendor/persist stays mounted ro,noload,context=u:object_r:dijun_sidecar_file:s0
+;; (zero writes to physical persist). Stock HyperOS hwc3-xring.rc:61 creates
+;; /mnt/vendor/persist/display as 0770 system:system (1000:1000). DAC access is closed cleanly
+;; by adding supplementary group "system" (gid=1000) and dropping unused always-denied
+;; DAC_OVERRIDE/DAC_READ_SEARCH caps in chip_prod_b:/etc/init/hdf_devhost/composer_host.cfg
+;; (never granting dac_override or dac_read_search in SELinux).
+
+;; 1. composer_host_40 read-only access to /mnt/vendor/persist/display
+(allow composer_host_40 dijun_sidecar_file (dir (search open read getattr)))
+(allow composer_host_40 dijun_sidecar_file (file (open read getattr)))
+
+;; 2. display_engine_service read-only access to /mnt/vendor/persist/display
+(allow display_engine_service dijun_sidecar_file (dir (search open read getattr)))
+(allow display_engine_service dijun_sidecar_file (file (open read getattr)))
+
+;; 3. display_engine_service read-only access to /chip_prod displayengine XMLs
+(allow display_engine_service chip_prod_file (dir (search)))
+(allow display_engine_service chip_prod_file (file (open read getattr)))
+
+;; 4. composer_host_40 strictly read-only access to thermal sysfs (sysfs_pg, zero write)
+(allow composer_host_40 sysfs_pg (dir (search open read getattr)))
+(allow composer_host_40 sysfs_pg (file (open read getattr)))

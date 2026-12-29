@@ -121,8 +121,10 @@ static const tunable_spec_t g_core_tunables[] = {
     {"vm_dirty_bytes",     "/proc/sys/vm/dirty_bytes",                      "268435456", "268435456", VM_DIRTY_BYTES_TARGET,    CHECK_EXACT_INT, true},
     {"vm_compaction_pro",  "/proc/sys/vm/compaction_proactiveness",         "0",         "0",         0,                    CHECK_EXACT_INT,  true},
     {"vm_watermark_boost", "/proc/sys/vm/watermark_boost_factor",           "0",         "0",         0,                    CHECK_EXACT_INT,  true},
-    {"vm_watermark_scale", "/proc/sys/vm/watermark_scale_factor",           "30",        "30",        30,                   CHECK_EXACT_INT,  true},
-    {"vm_extra_free_kb",   "/proc/sys/vm/extra_free_kbytes",                "32768",     "32768",     32768,                CHECK_EXACT_INT,  true},
+    /* 16 GiB RAM (b000044 R5 order:0 warn_alloc fix): raise min/extra/scale headroom (~1.8% high, <2% cap) */
+    {"vm_min_free_kb",     "/proc/sys/vm/min_free_kbytes",                  "32768",     "32768",     32768,                CHECK_EXACT_INT,  true},
+    {"vm_watermark_scale", "/proc/sys/vm/watermark_scale_factor",           "60",        "60",        60,                   CHECK_EXACT_INT,  true},
+    {"vm_extra_free_kb",   "/proc/sys/vm/extra_free_kbytes",                "65536",     "65536",     65536,                CHECK_EXACT_INT,  true},
     /* RCU & Scheduler uclamp / WALT/EAS boot baseline */
     {"rcu_expedited",      "/sys/kernel/rcu_expedited",                     "0",         "0",         0,                    CHECK_EXACT_INT,  true},
     {"sched_rt_uclamp_min","/proc/sys/kernel/sched_util_clamp_min_rt_default","0",       "0",         0,                    CHECK_EXACT_INT,  true},

@@ -356,7 +356,7 @@ def build_arm64_round(round_dir: Path, log_lines: list[str]) -> dict[str, Path]:
         *prefix_maps,
     ]
     ohos_crt = obj_dir / "ohos_crt_start.o"
-    run_cmd([str(CLANG), *ohos_cflags, "-c", str(SRC_W39 / "ohos_crt_start.c"), "-o", str(ohos_crt)])
+    run_cmd([str(CLANG), *ohos_cflags, "-c", str(W44_ROOT.parent / "common/ohos_crt_start.c"), "-o", str(ohos_crt)])
 
     artifacts: dict[str, Path] = {}
     for name, srcs in W39_SRCS:

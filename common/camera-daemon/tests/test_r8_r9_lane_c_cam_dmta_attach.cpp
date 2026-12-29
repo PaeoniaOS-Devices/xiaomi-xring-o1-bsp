@@ -31,10 +31,9 @@
 #include "cam_wire_protocol.h"
 #include "dijun_buffer_producer_ipc.h"
 #include "jpeg_encoder.h"
-#include "hald8_color_lut_pipeline.h"
 #include "hald8_color_session_arbiter.h"
 #include "ohos_metadata_codec.h"
-#include "os4_hal_bridge.h"
+#include "cam_hal_types.h"
 
 /* Include dijun_camera_daemon.cpp directly for WaitForAnyAttachedStreamUs & loop coverage */
 #include "dijun_camera_daemon.cpp"

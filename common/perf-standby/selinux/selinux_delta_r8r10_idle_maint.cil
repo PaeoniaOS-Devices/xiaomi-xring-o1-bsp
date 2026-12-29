@@ -12,8 +12,12 @@
 ;;     and read-only proc_mounts_file_40 access so `/vendor/bin/dijun_fstrim /data` and
 ;;     mount-option auditing succeed cleanly under Enforcing=1.
 
+;;   - b000021 live kmsg evidence (20:49, 11 min): paramservice peer socket runs in kernel
+;;     domain (tcontext=u:r:kernel:s0), causing 11x (1/60s) Enforcing AVC denials against
+;;     init_40-only rule. Add minimal exact kernel_40 unix_stream_socket connectto grant.
 (allow dijun_xring_perf_daemon paramservice_socket_40 (sock_file (write)))
 (allow dijun_xring_perf_daemon init_40 (unix_stream_socket (connectto)))
+(allow dijun_xring_perf_daemon kernel_40 (unix_stream_socket (connectto)))
 (allow dijun_xring_perf_daemon dijun_m4_param (parameter_service (set)))
 (allow dijun_xring_perf_daemon f2fs_hc_file (dir (getattr open read search)))
 (allow dijun_xring_perf_daemon f2fs_hc_file (file (getattr open read write)))

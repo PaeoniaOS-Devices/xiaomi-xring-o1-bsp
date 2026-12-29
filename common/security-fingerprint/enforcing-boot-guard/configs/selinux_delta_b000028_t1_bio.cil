@@ -1,0 +1,84 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000028 Track-1 (P0 Biometrics & Security) Exclusive SELinux Delta CIL
+;; File: bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000028_t1_bio.cil
+;;
+;; Scope (strictly minimal, zero new neverallow/neverallowx, zero MUST_DENY_87 regressions):
+;;   1. Define missing ohos_recovery_key_service SA domain required by donor
+;;      /system/etc/init/recovery_key_service.cfg ("secon": "u:r:ohos_recovery_key_service:s0"),
+;;      eliminating boot/PIN-change selinux_adp.c:119 "failed to set secon" -> exit 21.
+;;      Note: sa_useriam_useridm_service_40 and sa_useriam_pinauth_service_40 get permissions
+;;      and capability dac_read_search are intentionally omitted because base system/public
+;;      neverallow policies restrict them to a closed allowlist; recovery_key_service
+;;      operates within sadomain + explicit least-privilege IPC/storage rules.
+;;   2. Silence the 6 benign donor useriam -> vendor_etc_file:dir:search AVC denials via
+;;      dontaudit: system.cil:415 neverallow forbids (allow useriam_40 vendor_etc_file_40
+;;      (dir (search))) (+1 neverallow in both Retail and Dev), and dijun useriam-teec-bridge
+;;      performs zero /vendor/etc reads. Kept visible in .nodontaudit debug policies.
+;;
+;; Integration note: formally registered in enforcing-boot-guard/configs/DELTA_CILS.json (b000028 23-CIL).
+
+;; ---- 1. ohos_recovery_key_service SA domain ----
+(type ohos_recovery_key_service)
+(roletype object_r ohos_recovery_key_service)
+(typeattributeset domain (ohos_recovery_key_service))
+(typeattributeset sadomain (ohos_recovery_key_service))
+
+;; init -> ohos_recovery_key_service on-demand SA launch (samain_exec inherited from sadomain)
+(allow init_40 ohos_recovery_key_service (process (rlimitinh siginh transition)))
+(allow ohos_recovery_key_service init_40 (fifo_file (write)))
+
+;; Base logging, parameter read, and ashmem IPC primitives
+(allow ohos_recovery_key_service dev_unix_socket_40 (dir (search)))
+(allow ohos_recovery_key_service dev_unix_socket_40 (sock_file (write)))
+(allow ohos_recovery_key_service hilog_param_40 (file (map open read)))
+(allow ohos_recovery_key_service debug_param_40 (file (map open read)))
+(allow ohos_recovery_key_service dev_ashmem_file_40 (chr_file (open)))
+(allow ohos_recovery_key_service dev_kmsg_file_40 (chr_file (write)))
+
+;; Binder & samgr IPC with samgr, foundation (cesfwk), access token, accountmgr, useriam, storage_manager, huks, param_watcher
+(allow samgr_40 ohos_recovery_key_service (binder (call transfer)))
+
+(allow ohos_recovery_key_service foundation_40 (binder (call transfer)))
+(allow foundation_40 ohos_recovery_key_service (binder (transfer)))
+(allow ohos_recovery_key_service sa_foundation_cesfwk_service_40 (samgr_class (get)))
+
+(allow ohos_recovery_key_service accesstoken_service_40 (binder (call transfer)))
+(allow accesstoken_service_40 ohos_recovery_key_service (binder (transfer)))
+(allow ohos_recovery_key_service accesstoken_service_40 (fd (use)))
+
+(allow ohos_recovery_key_service accountmgr_40 (binder (call transfer)))
+(allow accountmgr_40 ohos_recovery_key_service (binder (call transfer)))
+(allow ohos_recovery_key_service accountmgr_40 (fd (use)))
+(allow accountmgr_40 ohos_recovery_key_service (fd (use)))
+
+(allow ohos_recovery_key_service useriam_40 (binder (call transfer)))
+(allow useriam_40 ohos_recovery_key_service (binder (call transfer)))
+(allow ohos_recovery_key_service useriam_40 (fd (use)))
+
+(allow ohos_recovery_key_service storage_manager_40 (binder (call transfer)))
+(allow storage_manager_40 ohos_recovery_key_service (binder (call transfer)))
+(allow ohos_recovery_key_service storage_manager_40 (fd (use)))
+
+(allow ohos_recovery_key_service huks_service_40 (binder (call transfer)))
+(allow huks_service_40 ohos_recovery_key_service (binder (transfer)))
+
+(allow ohos_recovery_key_service param_watcher_40 (binder (call transfer)))
+(allow param_watcher_40 ohos_recovery_key_service (binder (call transfer)))
+
+(allow ohos_recovery_key_service sa_accountmgr_40 (samgr_class (get)))
+(allow ohos_recovery_key_service sa_useriam_userauth_service_40 (samgr_class (get)))
+(allow ohos_recovery_key_service sa_storage_service_40 (samgr_class (get)))
+(allow ohos_recovery_key_service sa_huks_service_40 (samgr_class (get)))
+(allow ohos_recovery_key_service sa_param_watcher_40 (samgr_class (get)))
+
+;; Service persistent directories under /data/service/el{0,1,2}/[public/]recovery_key_service
+(allow ohos_recovery_key_service data_service_file_40 (dir (search)))
+(allow ohos_recovery_key_service data_service_el0_file_40 (dir (add_name getattr open read remove_name search write)))
+(allow ohos_recovery_key_service data_service_el0_file_40 (file (create getattr ioctl lock map open read rename setattr unlink write)))
+(allow ohos_recovery_key_service data_service_el1_file_40 (dir (add_name getattr open read remove_name search write)))
+(allow ohos_recovery_key_service data_service_el1_file_40 (file (create getattr ioctl lock map open read rename setattr unlink write)))
+(allow ohos_recovery_key_service data_service_el2_file_40 (dir (add_name getattr open read remove_name search write)))
+(allow ohos_recovery_key_service data_service_el2_file_40 (file (create getattr ioctl lock map open read rename setattr unlink write)))
+
+;; ---- 2. Silence 6 benign donor useriam -> vendor_etc_file:dir:search AVCs (+0/+0 neverallow) ----
+(dontaudit useriam_40 vendor_etc_file_40 (dir (search)))

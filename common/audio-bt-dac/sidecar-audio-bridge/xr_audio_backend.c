@@ -8,6 +8,8 @@
  */
 #define _GNU_SOURCE
 #include "xr_audio_backend.h"
+#include "xr_head_tracker.h"
+#include "xr_spatializer_engine.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -23,7 +25,9 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -1319,6 +1323,7 @@ static void xr_bndk_stop_and_join(struct xr_audio_ctx *ctx);
 
 static int mixer_get_int(struct xr_audio_ctx *ctx, void *mixer, const char *name);
 static void mixer_set_int_force(struct xr_audio_ctx *ctx, void *mixer, const char *name, int val);
+static bool mixer_set_int_checked(struct xr_audio_ctx *ctx, void *mixer, const char *name, int val);
 static void mixer_set_enum(struct xr_audio_ctx *ctx, void *mixer, const char *name, const char *enum_str);
 static void sync_persist_smartpa_calr_once(struct xr_audio_ctx *ctx, void *mixer);
 
@@ -1382,6 +1387,7 @@ static bool probe_and_verify_cs35l43_halo_dsp(struct xr_audio_ctx *ctx, void *mi
     if (!mixer || !ctx->fn_mixer_get_ctl_by_name || !ctx->fn_mixer_ctl_get_value) {
         ctx->dsp_hw_verified = false;
         ctx->smartpa_protected = false;
+        __atomic_store_n(&ctx->cal_ambient_set, false, __ATOMIC_RELEASE);
         snprintf(ctx->smartpa_mode_reason, sizeof(ctx->smartpa_mode_reason), "FAIL_NO_MIXER");
         return false;
     }
@@ -1418,6 +1424,20 @@ static bool probe_and_verify_cs35l43_halo_dsp(struct xr_audio_ctx *ctx, void *mi
     ctx->dsp_probe.calr_get_t = mixer_get_int(ctx, mixer, "T DSP Get CAL_R");
     ctx->dsp_probe.calr_init_b = mixer_get_int(ctx, mixer, "B DSP Set CAL_R");
     ctx->dsp_probe.calr_init_t = mixer_get_int(ctx, mixer, "T DSP Set CAL_R");
+    /* b000030 T3: Once cs_dsp.running is confirmed (calr_init > 0), inject nominal 25 degC
+     * ambient temperature baseline for CS35L43 Protect Lite thermal model (matching OS4 libcrussp.so). */
+    bool amb_b_ok = false;
+    bool amb_t_ok = false;
+    if (ctx->dsp_probe.calr_init_b > 0) {
+        amb_b_ok = mixer_set_int_checked(ctx, mixer, "B DSP Set CAL_AMBIENT",
+                                         XR_SPEAKER_CAL_AMBIENT_DEFAULT);
+    }
+    if (ctx->dsp_probe.calr_init_t > 0) {
+        amb_t_ok = mixer_set_int_checked(ctx, mixer, "T DSP Set CAL_AMBIENT",
+                                         XR_SPEAKER_CAL_AMBIENT_DEFAULT);
+    }
+    ctx->dsp_probe.cal_ambient_set = (amb_b_ok && amb_t_ok);
+    __atomic_store_n(&ctx->cal_ambient_set, ctx->dsp_probe.cal_ambient_set, __ATOMIC_RELEASE);
     ctx->dsp_probe.live_calr_b = (ctx->dsp_probe.calr_get_b > 0)
                                      ? ctx->dsp_probe.calr_get_b
                                      : ((ctx->dsp_probe.calr_init_b > 0) ? ctx->dsp_probe.calr_init_b : 0);
@@ -1514,6 +1534,16 @@ static void mixer_set_int_force(struct xr_audio_ctx *ctx, void *mixer,
     if (ctl && ctx->fn_mixer_ctl_set_value) {
         (void)ctx->fn_mixer_ctl_set_value(ctl, 0u, val);
     }
+}
+
+static bool mixer_set_int_checked(struct xr_audio_ctx *ctx, void *mixer,
+                                  const char *name, int val) {
+    if (!ctx || !mixer || !name || !ctx->fn_mixer_get_ctl_by_name || !ctx->fn_mixer_ctl_set_value) {
+        return false;
+    }
+    void *ctl = ctx->fn_mixer_get_ctl_by_name(mixer, name);
+    if (!ctl) return false;
+    return (ctx->fn_mixer_ctl_set_value(ctl, 0u, val) == 0);
 }
 
 static void mixer_set_int_if_zero(struct xr_audio_ctx *ctx, void *mixer,
@@ -1933,15 +1963,19 @@ static void sync_alsa_out_controls(struct xr_audio_ctx *ctx, uint32_t route_id) 
         if (!ctx->out_ctl_logged || (dsp_ok && !was_verified)) {
             ctx->out_ctl_logged = true;
             bridge_diag_logf(
-                "alsa_out route=speaker dsp_hw_verified=%d smartpa=%d pre_pmu_armed=%d reason=%s mode_b=%d mode_t=%d pcm_dsp=%d/%d calr_live=%d/%d calr_ok=%d calr_src=%s b_vol=%d t_vol=%d b_gain=%d t_gain=%d",
+                "alsa_out route=speaker dsp_hw_verified=%d smartpa=%d pre_pmu_armed=%d reason=%s mode_b=%d mode_t=%d pcm_dsp=%d/%d calr_live=%d/%d calr_init=%d/%d cal_ambient_set=%d calr_ok=%d calr_src=%s pretrim_bt_x1000=%u/%u b_vol=%d t_vol=%d b_gain=%d t_gain=%d",
                 (int)ctx->dsp_hw_verified, (int)ctx->smartpa_protected,
                 (int)dsp_armed_pre_pmu,
                 ctx->smartpa_mode_reason[0] ? ctx->smartpa_mode_reason : "UNINIT",
                 ctx->dsp_probe.dsp_mode_b, ctx->dsp_probe.dsp_mode_t,
                 (int)ctx->dsp_probe.pcm_src_dsp_b, (int)ctx->dsp_probe.pcm_src_dsp_t,
                 ctx->dsp_probe.live_calr_b, ctx->dsp_probe.live_calr_t,
+                ctx->dsp_probe.calr_init_b, ctx->dsp_probe.calr_init_t,
+                __atomic_load_n(&ctx->cal_ambient_set, __ATOMIC_ACQUIRE) ? 1 : 0,
                 (int)calr_ok,
                 ctx->calr_source_path[0] ? ctx->calr_source_path : "none",
+                (unsigned)(DIJUN_SPK_BOT_PRETRIM_GAIN * 1000.0f + 0.5f),
+                (unsigned)(DIJUN_SPK_TOP_PRETRIM_GAIN * 1000.0f + 0.5f),
                 mixer_get_int(ctx, mixer, "B Digital PCM Volume"),
                 mixer_get_int(ctx, mixer, "T Digital PCM Volume"),
                 mixer_get_int(ctx, mixer, "B Amp Gain"),
@@ -3444,8 +3478,862 @@ static void xr_audio_build_sibling_path(const char *base_path, const char *leaf,
     }
 }
 
-void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
+#define XR_AUDIO_BT_SPAT_RPC_TIMEOUT_MS 200
+#define XR_AUDIO_BT_SPAT_RETRY_MS       2000ull
+#define XR_AUDIO_BT_SPAT_RETRY_MAX      10u
+#define XR_AUDIO_PROFILE_MAX_BYTES      (XR_AUDIO_MIG_MAX_BYTES + 256u)
+
+static bool xr_parse_u32_strict(const char *s, uint32_t *out) {
+    if (!s || !out || s[0] == '\0') return false;
+    uint64_t acc = 0ull;
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        acc = (acc * 10ull) + (uint64_t)(*p - '0');
+        if (acc > 0xFFFFFFFFull) return false;
+    }
+    *out = (uint32_t)acc;
+    return true;
+}
+
+static bool xr_audio_resolve_ack_path(const struct xr_audio_ctx *ctx,
+                                      const char *prof_path,
+                                      char *out, size_t out_cap) {
+    if (!ctx || !out || out_cap < 8u) return false;
+    out[0] = '\0';
+    const char *env_ack = getenv("DIJUN_AUDIO_BACKEND_ACK_PATH");
+    if (env_ack && env_ack[0] != '\0') {
+        int n = snprintf(out, out_cap, "%s", env_ack);
+        return n > 0 && (size_t)n < out_cap;
+    }
+    if (ctx->bt_ack_path_override[0] != '\0') {
+        int n = snprintf(out, out_cap, "%s", ctx->bt_ack_path_override);
+        return n > 0 && (size_t)n < out_cap;
+    }
+    const char *env_prof = getenv("DIJUN_AUDIO_PROFILE_CONF");
+    if (env_prof && env_prof[0] != '\0') {
+        const char *base = (prof_path && prof_path[0] != '\0') ? prof_path : env_prof;
+        xr_audio_build_sibling_path(base, "audio_backend_ack.state", out, out_cap);
+        return out[0] != '\0';
+    }
+    if (ctx->mock_mode) return false;
+    int n = snprintf(out, out_cap, "%s", XR_AUDIO_BACKEND_ACK_DEFAULT);
+    return n > 0 && (size_t)n < out_cap;
+}
+
+static void xr_audio_resolve_bt_sock_path(const char *override_env,
+                                          const char *ctx_override,
+                                          const char *leaf_name,
+                                          const char *default_path,
+                                          char *out, size_t out_cap) {
+    if (!out || out_cap < 8u) return;
+    out[0] = '\0';
+    const char *env = override_env ? getenv(override_env) : NULL;
+    if (env && env[0] != '\0') {
+        snprintf(out, out_cap, "%s", env);
+        return;
+    }
+    if (ctx_override && ctx_override[0] != '\0') {
+        snprintf(out, out_cap, "%s", ctx_override);
+        return;
+    }
+    const char *audio_env = getenv("DIJUN_AUDIO_SOCK_PATH");
+    if (audio_env && audio_env[0] != '\0') {
+        xr_audio_build_sibling_path(audio_env, leaf_name, out, out_cap);
+        if (out[0] != '\0') return;
+    }
+    snprintf(out, out_cap, "%s", default_path);
+}
+
+/* Atomic, symlink-safe (O_NOFOLLOW + openat + O_EXCL + fsync + renameat + parent fsync) writer
+ * for /data/vendor/dijun/audio_backend_ack.state. Zero fchmod/fchmodat symbols (ELF gate=0). */
+static int xr_audio_atomic_write_ack(const char *dst, const char *data, size_t len) {
+    if (!dst || !dst[0] || (!data && len > 0u)) return -EINVAL;
+    char leaf[256];
+    int dfd = xr_open_parent_opath(dst, leaf, sizeof(leaf));
+    if (dfd < 0) return dfd;
+
+    struct stat dst_st;
+    if (fstatat(dfd, leaf, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dst_st.st_mode)) {
+        close(dfd);
+        return -EPERM;
+    }
+
+    static unsigned s_ack_seq = 0u;
+    unsigned seq = __atomic_add_fetch(&s_ack_seq, 1u, __ATOMIC_RELAXED);
+    char tmp_leaf[256];
+    int tn = snprintf(tmp_leaf, sizeof(tmp_leaf), ".%s.tmp.%ld.%u",
+                      leaf, (long)getpid(), seq);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_leaf)) {
+        close(dfd);
+        return -ENAMETOOLONG;
+    }
+
+    struct stat tst;
+    if (fstatat(dfd, tmp_leaf, &tst, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(tst.st_mode)) {
+            close(dfd);
+            return -EPERM;
+        }
+        (void)unlinkat(dfd, tmp_leaf, 0);
+    }
+
+    int fd = openat(dfd, tmp_leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        int e = -errno;
+        close(dfd);
+        return e;
+    }
+
+    size_t off = 0u;
+    int werr = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            werr = -errno;
+            break;
+        }
+        if (w == 0) {
+            werr = -EIO;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (werr == 0 && fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+        werr = -errno;
+    }
+    if (werr == 0) {
+        struct stat fst, ltst;
+        if (fstat(fd, &fst) != 0 ||
+            fstatat(dfd, tmp_leaf, &ltst, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(ltst.st_mode) ||
+            ltst.st_dev != fst.st_dev || ltst.st_ino != fst.st_ino) {
+            werr = -EPERM;
+        } else if ((fst.st_mode & 0777) != 0644) {
+            char tmp_full[PATH_MAX];
+            const char *sl = strrchr(dst, '/');
+            int fn = -1;
+            if (!sl) {
+                fn = snprintf(tmp_full, sizeof(tmp_full), "%s", tmp_leaf);
+            } else if (sl == dst) {
+                fn = snprintf(tmp_full, sizeof(tmp_full), "/%s", tmp_leaf);
+            } else {
+                fn = snprintf(tmp_full, sizeof(tmp_full), "%.*s/%s",
+                              (int)(sl - dst), dst, tmp_leaf);
+            }
+            if (fn <= 0 || (size_t)fn >= sizeof(tmp_full)) {
+                werr = -ENAMETOOLONG;
+            } else if (chmod(tmp_full, 0644) != 0) {
+                werr = -errno;
+            } else {
+                struct stat fst2, ltst2;
+                if (fstat(fd, &fst2) != 0 ||
+                    fstatat(dfd, tmp_leaf, &ltst2, AT_SYMLINK_NOFOLLOW) != 0 ||
+                    !S_ISREG(ltst2.st_mode) ||
+                    ltst2.st_dev != fst.st_dev || ltst2.st_ino != fst.st_ino ||
+                    (fst2.st_mode & 0777) != 0644) {
+                    werr = -EPERM;
+                }
+            }
+        }
+    }
+    if (close(fd) != 0 && werr == 0) {
+        werr = -errno;
+    }
+    if (werr != 0) {
+        (void)unlinkat(dfd, tmp_leaf, 0);
+        close(dfd);
+        return werr;
+    }
+    if (fstatat(dfd, leaf, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dst_st.st_mode)) {
+        (void)unlinkat(dfd, tmp_leaf, 0);
+        close(dfd);
+        return -EPERM;
+    }
+    if (renameat(dfd, tmp_leaf, dfd, leaf) != 0) {
+        int rerr = -errno;
+        (void)unlinkat(dfd, tmp_leaf, 0);
+        close(dfd);
+        return rerr;
+    }
+    /* dfd was opened with O_PATH (fsync on O_PATH returns EBADF on Linux); open a real
+     * read-only directory descriptor via openat(dfd, ".") so parent dirfsync truly flushes. */
+    int sync_dfd = openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sync_dfd < 0) {
+        int serr = -errno;
+        close(dfd);
+        return serr;
+    }
+    int dir_sync_rc = 0;
+    if (fsync(sync_dfd) != 0 && errno != EINVAL && errno != EROFS) {
+        dir_sync_rc = -errno;
+    }
+    close(sync_dfd);
+    close(dfd);
+    return dir_sync_rc;
+}
+
+static int xr_bt_seqpacket_rpc(const char *sock_path,
+                               const void *req_hdr, size_t hdr_len,
+                               const void *req_pay, size_t pay_len,
+                               void *rx_buf, size_t rx_cap, size_t *out_rx_len,
+                               int timeout_ms) {
+    if (out_rx_len) *out_rx_len = 0u;
+    if (!sock_path || sock_path[0] == '\0' || !req_hdr || hdr_len == 0u) return -EINVAL;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t plen = strlen(sock_path);
+    if (plen >= sizeof(addr.sun_path)) return -ENAMETOOLONG;
+    memcpy(addr.sun_path, sock_path, plen + 1u);
+
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    int crc = 0;
+    do {
+        crc = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
+    } while (crc != 0 && errno == EINTR);
+    if (crc != 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+
+    struct iovec siov[2];
+    int siov_cnt = 1;
+    siov[0].iov_base = (void *)req_hdr;
+    siov[0].iov_len = hdr_len;
+    if (req_pay && pay_len > 0u) {
+        siov[1].iov_base = (void *)req_pay;
+        siov[1].iov_len = pay_len;
+        siov_cnt = 2;
+    }
+    struct msghdr smsg;
+    memset(&smsg, 0, sizeof(smsg));
+    smsg.msg_iov = siov;
+    smsg.msg_iovlen = (size_t)siov_cnt;
+
+    ssize_t sn = -1;
+    do {
+        sn = sendmsg(fd, &smsg, MSG_NOSIGNAL);
+    } while (sn < 0 && errno == EINTR);
+    if (sn != (ssize_t)(hdr_len + pay_len)) {
+        int e = (sn < 0) ? -errno : -EIO;
+        close(fd);
+        return e;
+    }
+
+    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+    int prc = 0;
+    do {
+        prc = poll(&pfd, 1, timeout_ms);
+    } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) {
+        int e = (prc == 0) ? -ETIMEDOUT : -errno;
+        close(fd);
+        return e;
+    }
+
+    ssize_t rn = -1;
+    do {
+        rn = recv(fd, rx_buf, rx_cap, 0);
+    } while (rn < 0 && errno == EINTR);
+    int rerr = (rn < 0) ? -errno : 0;
+    close(fd);
+    if (rn < 0) return rerr;
+    if (out_rx_len) *out_rx_len = (size_t)rn;
+    return 0;
+}
+
+static int xr_bt_spat_rpc(const char *sock_path, uint16_t opcode, uint32_t req_id,
+                          const void *pay, uint32_t pay_len,
+                          struct dijun_spat_state_resp *out_st) {
+    struct dijun_spat_ipc_hdr req;
+    memset(&req, 0, sizeof(req));
+    req.magic = DIJUN_SPAT_IPC_MAGIC;
+    req.version = DIJUN_SPAT_IPC_VERSION;
+    req.opcode = opcode;
+    req.req_id = req_id;
+    req.payload_len = pay_len;
+
+    uint8_t rbuf[sizeof(struct dijun_spat_ipc_hdr) + sizeof(struct dijun_spat_state_resp) + 64u];
+    size_t rlen = 0u;
+    int rc = xr_bt_seqpacket_rpc(sock_path, &req, sizeof(req), pay, pay_len,
+                                 rbuf, sizeof(rbuf), &rlen, XR_AUDIO_BT_SPAT_RPC_TIMEOUT_MS);
+    if (rc != 0) return rc;
+    if (rlen < sizeof(struct dijun_spat_ipc_hdr)) return -EPROTO;
+
+    struct dijun_spat_ipc_hdr rh;
+    memcpy(&rh, rbuf, sizeof(rh));
+    if (rh.magic != DIJUN_SPAT_IPC_MAGIC || rh.version != DIJUN_SPAT_IPC_VERSION ||
+        rh.opcode != opcode || rh.req_id != req_id ||
+        sizeof(rh) + rh.payload_len > rlen) {
+        return -EPROTO;
+    }
+    if (rh.status != 0) return rh.status;
+    if (out_st) {
+        if (rh.payload_len != sizeof(*out_st)) return -EPROTO;
+        memcpy(out_st, rbuf + sizeof(rh), sizeof(*out_st));
+    }
+    return 0;
+}
+
+static int xr_bt_ht_rpc(const char *sock_path, uint16_t opcode, uint32_t req_id) {
+    struct dijun_ht_ipc_hdr req;
+    memset(&req, 0, sizeof(req));
+    req.magic = DIJUN_HT_IPC_MAGIC;
+    req.version = DIJUN_HT_IPC_VER;
+    req.opcode = opcode;
+    req.req_id = req_id;
+    req.payload_len = 0u;
+
+    uint8_t rbuf[sizeof(struct dijun_ht_ipc_hdr) + 64u];
+    size_t rlen = 0u;
+    int rc = xr_bt_seqpacket_rpc(sock_path, &req, sizeof(req), NULL, 0u,
+                                 rbuf, sizeof(rbuf), &rlen, XR_AUDIO_BT_SPAT_RPC_TIMEOUT_MS);
+    if (rc != 0) return rc;
+    if (rlen < sizeof(struct dijun_ht_ipc_hdr)) return -EPROTO;
+
+    struct dijun_ht_ipc_hdr rh;
+    memcpy(&rh, rbuf, sizeof(rh));
+    if (rh.magic != DIJUN_HT_IPC_MAGIC || rh.version != DIJUN_HT_IPC_VER ||
+        rh.opcode != opcode || rh.req_id != req_id) {
+        return -EPROTO;
+    }
+    return rh.status;
+}
+
+static bool xr_bt_err_is_unreachable(int rc) {
+    return (rc == -ENOENT || rc == -ECONNREFUSED || rc == -ENOTSOCK);
+}
+
+static bool xr_bt_err_is_transient(int rc) {
+    return (rc == -ENOENT || rc == -ECONNREFUSED || rc == -EAGAIN ||
+            rc == -EWOULDBLOCK || rc == -ETIMEDOUT || rc == -ECONNRESET);
+}
+
+struct xr_bt_spat_sync_snap {
+    bool     async_mode;
+    bool     route_revoked_disable;
+    uint32_t want_sp;
+    uint32_t want_ht;
+    uint32_t in_seq;
+    uint32_t dax3_ui;
+    uint32_t codec;
+    int32_t  spatial_dap_rc;
+    uint64_t gen;
+    uint32_t prev_applied_sp;
+    uint32_t prev_applied_ht;
+    uint32_t prev_applied_seq;
+    uint32_t prev_route_seen;
+    uint32_t prev_cmode_seen;
+    char     spat_sock[256];
+    char     ht_sock[256];
+    char     prof_path[256];
+    char     ack_override[256];
+};
+
+static int xr_audio_bt_spat_apply_once(struct xr_audio_ctx *ctx,
+                                       const struct xr_bt_spat_sync_snap *s,
+                                       uint32_t *out_applied_sp,
+                                       uint32_t *out_applied_ht,
+                                       uint32_t *out_applied_seq,
+                                       bool *out_wrote_ack,
+                                       bool *out_retryable) {
+    if (!ctx || !s) return -EINVAL;
+    static uint32_t s_bt_rpc_seq = 0u;
+    if (out_wrote_ack) *out_wrote_ack = false;
+    if (out_retryable) *out_retryable = false;
+
+    uint32_t cur_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
+    uint32_t cur_cmode = __atomic_load_n(&ctx->call_mode, __ATOMIC_ACQUIRE);
+    bool route_allows_spatial = (cur_route == DIJUN_AUDIO_ROUTE_BT_A2DP) &&
+                                (cur_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
+                                (cur_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+
+    uint32_t eff_sp = (s->route_revoked_disable ||
+                       (!route_allows_spatial && s->prev_applied_sp != 0u))
+                          ? 0u
+                          : (s->want_sp ? 1u : 0u);
+    /* Contract B Fail-Closed invariant: bt_head_tracker_enable MUST be 0 when spatial == 0 */
+    uint32_t eff_ht = (eff_sp != 0u && s->want_ht != 0u) ? 1u : 0u;
+    uint32_t new_app_sp = s->prev_applied_sp;
+    uint32_t new_app_ht = s->prev_applied_ht;
+    uint32_t new_app_seq = s->prev_applied_seq;
+
+    /* Revoke/disable MUST take precedence over stale spatial_dap_rc != 0; only block enable. */
+    if (eff_sp != 0u && s->spatial_dap_rc != 0) {
+        return s->spatial_dap_rc;
+    }
+
+    struct dijun_audio_spatial_mutex_cfg sm;
+    xr_audio_get_spatial_mutex(ctx, &sm);
+    uint32_t codec = s->codec ? s->codec
+                              : (sm.bt_codec_type ? sm.bt_codec_type : DIJUN_BT_CODEC_LDAC);
+
+    if (eff_sp != 0u) {
+        bool already_active = (s->prev_applied_sp == 1u) &&
+                              (s->prev_applied_ht == eff_ht) &&
+                              (!s->async_mode || sm.dax3_spatial_bypass != 0u);
+        if (!already_active) {
+            struct dijun_spat_cfg_req cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.sample_rate_hz = 48000u;
+            cfg.input_channels = 2u;
+            cfg.bt_codec_type = codec;
+            cfg.enable_spatial = 1u;
+            cfg.enable_head_track = eff_ht;
+
+            struct dijun_spat_state_resp resp;
+            memset(&resp, 0, sizeof(resp));
+            uint32_t rid = __atomic_add_fetch(&s_bt_rpc_seq, 1u, __ATOMIC_RELAXED);
+            int rc = xr_bt_spat_rpc(s->spat_sock, DIJUN_SPAT_OP_CONFIGURE, rid,
+                                    &cfg, (uint32_t)sizeof(cfg), &resp);
+            if (rc != 0) {
+                if (out_retryable && route_allows_spatial && xr_bt_err_is_transient(rc)) {
+                    *out_retryable = true;
+                }
+                bridge_diag_logf("bt_spat_sync enable failed rc=%d route=%u cmode=%u",
+                                 rc, cur_route, cur_cmode);
+                return rc;
+            }
+            if (s->async_mode) {
+                uint32_t chk_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
+                uint32_t chk_cmode = __atomic_load_n(&ctx->call_mode, __ATOMIC_ACQUIRE);
+                bool chk_allow = (chk_route == DIJUN_AUDIO_ROUTE_BT_A2DP) &&
+                                 (chk_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
+                                 (chk_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+                if (!chk_allow) {
+                    /* If route/call_mode revoked while CONFIGURE(1) was in flight, record active
+                     * state so the immediate follow-up disable pass tears down spatializer cleanly. */
+                    if (out_applied_sp) *out_applied_sp = 1u;
+                    if (out_applied_ht) *out_applied_ht = eff_ht;
+                    if (__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+                        pthread_mutex_lock(&ctx->bt_spat_lock);
+                        ctx->bt_spat_route_revoked_pending = true;
+                        ctx->bt_spat_dirty = true;
+                        pthread_mutex_unlock(&ctx->bt_spat_lock);
+                    }
+                    bridge_diag_logf("bt_spat_sync enable revoked in-flight route=%u cmode=%u",
+                                     chk_route, chk_cmode);
+                    return -ECANCELED;
+                }
+            }
+            if (resp.engine_state != XR_SPAT_STATE_LIBSWSPATIALIZERAIDL ||
+                resp.active == 0u ||
+                resp.dax3_mutex_held == 0u ||
+                ((eff_ht != 0u) != (resp.head_tracking_on != 0u))) {
+                bridge_diag_logf("bt_spat_sync fail-closed eng=%u active=%u mutex=%u ht=%u want_ht=%u",
+                                 resp.engine_state, resp.active, resp.dax3_mutex_held,
+                                 resp.head_tracking_on, eff_ht);
+                return -ENODEV;
+            }
+            if (s->async_mode) {
+                xr_audio_get_spatial_mutex(ctx, &sm);
+                if (sm.dax3_spatial_bypass == 0u) {
+                    bridge_diag_logf("bt_spat_sync local dax3_spatial_bypass not held");
+                    return -EBUSY;
+                }
+            }
+        }
+        new_app_sp = 1u;
+        new_app_ht = eff_ht;
+
+        /* Edge-triggered monotonic recenter (only when spatial=1 AND head_tracker=1) */
+        if (dijun_r4p10_bt_recenter_should_trigger(true, eff_ht != 0u,
+                                                   s->in_seq, s->prev_applied_seq) &&
+            s->in_seq > s->prev_applied_seq) {
+            uint32_t rid_ht = __atomic_add_fetch(&s_bt_rpc_seq, 1u, __ATOMIC_RELAXED);
+            int rrc = xr_bt_ht_rpc(s->ht_sock, DIJUN_HT_OP_RECENTER, rid_ht);
+            if (rrc != 0) {
+                uint32_t rid_sp = __atomic_add_fetch(&s_bt_rpc_seq, 1u, __ATOMIC_RELAXED);
+                rrc = xr_bt_spat_rpc(s->spat_sock, DIJUN_SPAT_OP_RECENTER, rid_sp,
+                                     NULL, 0u, NULL);
+            }
+            if (rrc != 0) {
+                if (out_retryable && route_allows_spatial && xr_bt_err_is_transient(rrc)) {
+                    *out_retryable = true;
+                }
+                if (out_applied_sp) *out_applied_sp = new_app_sp;
+                if (out_applied_ht) *out_applied_ht = new_app_ht;
+                if (out_applied_seq) *out_applied_seq = new_app_seq;
+                bridge_diag_logf("bt_spat_sync recenter failed seq=%u rc=%d", s->in_seq, rrc);
+                return rrc;
+            }
+            new_app_seq = s->in_seq;
+        }
+    } else {
+        /* Spatial disabled: force head tracker OFF and never trigger recenter */
+        bool need_disable_rpc = (s->prev_applied_sp != 0u) ||
+                                (s->prev_applied_ht != 0u) ||
+                                (sm.dax3_spatial_bypass != 0u) ||
+                                (sm.spatial_active != 0u);
+        if (s->prev_applied_sp != 0u || s->prev_applied_ht != 0u) {
+            uint32_t rid_ht = __atomic_add_fetch(&s_bt_rpc_seq, 1u, __ATOMIC_RELAXED);
+            (void)xr_bt_ht_rpc(s->ht_sock, DIJUN_HT_OP_DISCONNECT, rid_ht);
+        }
+        if (need_disable_rpc) {
+            struct dijun_spat_cfg_req cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.sample_rate_hz = 48000u;
+            cfg.input_channels = 2u;
+            cfg.bt_codec_type = codec;
+            cfg.enable_spatial = 0u;
+            cfg.enable_head_track = 0u;
+
+            struct dijun_spat_state_resp resp;
+            memset(&resp, 0, sizeof(resp));
+            uint32_t rid = __atomic_add_fetch(&s_bt_rpc_seq, 1u, __ATOMIC_RELAXED);
+            int rc = xr_bt_spat_rpc(s->spat_sock, DIJUN_SPAT_OP_CONFIGURE, rid,
+                                    &cfg, (uint32_t)sizeof(cfg), &resp);
+            if (rc == 0) {
+                if (resp.active != 0u || resp.dax3_mutex_held != 0u) {
+                    if (out_retryable) *out_retryable = true;
+                    bridge_diag_logf("bt_spat_sync disable refused active=%u mutex=%u",
+                                     resp.active, resp.dax3_mutex_held);
+                    return -EBUSY;
+                }
+            } else if (xr_bt_err_is_unreachable(rc)) {
+                /* Worker already exited / absent: force-clear any stale local mutex */
+                if (sm.dax3_spatial_bypass != 0u || sm.spatial_active != 0u) {
+                    struct dijun_audio_spatial_mutex_cfg clr;
+                    memset(&clr, 0, sizeof(clr));
+                    clr.flags = DIJUN_SPAT_MUTEX_FLAG_FORCE_CLEAR;
+                    (void)xr_audio_set_spatial_mutex_owned(ctx, &clr, 0u, 0ull, NULL);
+                }
+            } else {
+                if (out_retryable && xr_bt_err_is_transient(rc)) {
+                    *out_retryable = true;
+                }
+                bridge_diag_logf("bt_spat_sync disable failed rc=%d", rc);
+                return rc;
+            }
+        }
+        new_app_sp = 0u;
+        new_app_ht = 0u;
+        if (s->spatial_dap_rc != 0) {
+            if (out_applied_sp) *out_applied_sp = 0u;
+            if (out_applied_ht) *out_applied_ht = 0u;
+            if (out_applied_seq) *out_applied_seq = new_app_seq;
+            return s->spatial_dap_rc;
+        }
+    }
+
+    if (out_applied_sp) *out_applied_sp = new_app_sp;
+    if (out_applied_ht) *out_applied_ht = new_app_ht;
+    if (out_applied_seq) *out_applied_seq = new_app_seq;
+
+    /* Pre-ACK guard: re-verify live route, call mode, revoke latch and generation before writing ACK */
+    if (__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        uint32_t pre_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
+        uint32_t pre_cmode = __atomic_load_n(&ctx->call_mode, __ATOMIC_ACQUIRE);
+        bool pre_allow = (pre_route == DIJUN_AUDIO_ROUTE_BT_A2DP) &&
+                         (pre_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
+                         (pre_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+        bool superseded = false;
+        pthread_mutex_lock(&ctx->bt_spat_lock);
+        if (new_app_sp != 0u) {
+            if (ctx->bt_spat_route_revoked_pending ||
+                ctx->bt_spat_desired_gen != s->gen ||
+                ctx->bt_spat_desired_enable == 0u ||
+                !pre_allow) {
+                superseded = true;
+                ctx->bt_spat_dirty = true;
+                if (!pre_allow || ctx->bt_spat_route_revoked_pending) {
+                    ctx->bt_spat_route_revoked_pending = true;
+                }
+            }
+        } else {
+            if (ctx->bt_spat_desired_gen != s->gen ||
+                (pre_allow && ctx->bt_spat_desired_enable != 0u &&
+                 !ctx->bt_spat_route_revoked_pending)) {
+                superseded = true;
+                ctx->bt_spat_dirty = true;
+            }
+        }
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+        if (superseded) {
+            bridge_diag_logf("bt_spat_sync pre-ack superseded sp=%u route=%u cmode=%u",
+                             new_app_sp, pre_route, pre_cmode);
+            return -ECANCELED;
+        }
+    }
+
+    char ack_path[512];
+    bool have_ack_path = false;
+    if (s->ack_override[0] != '\0') {
+        int an = snprintf(ack_path, sizeof(ack_path), "%s", s->ack_override);
+        have_ack_path = (an > 0 && (size_t)an < sizeof(ack_path));
+    } else {
+        have_ack_path = xr_audio_resolve_ack_path(ctx, s->prof_path, ack_path, sizeof(ack_path));
+    }
+    if (have_ack_path) {
+        char ack_buf[256];
+        int alen = snprintf(ack_buf, sizeof(ack_buf),
+                            DIJUN_R4P10_AUDIO_KEY_SPATIAL_DAP_PROFILE "=%u\n"
+                            DIJUN_R4P10_AUDIO_KEY_BT_SPATIAL_ENABLE "=%u\n"
+                            DIJUN_R4P10_AUDIO_KEY_BT_HEAD_TRACKER_ENABLE "=%u\n"
+                            DIJUN_R4P10_AUDIO_KEY_BT_HT_RECENTER_SEQ "=%u\n",
+                            s->dax3_ui, new_app_sp, new_app_ht, new_app_seq);
+        if (alen <= 0 || (size_t)alen >= sizeof(ack_buf)) {
+            return -ENOSPC;
+        }
+        int wrc = xr_audio_atomic_write_ack(ack_path, ack_buf, (size_t)alen);
+        if (wrc != 0) {
+            bridge_diag_logf("bt_spat_sync ack write failed path=%s rc=%d", ack_path, wrc);
+            return wrc;
+        }
+        if (out_wrote_ack) *out_wrote_ack = true;
+    }
+
+    /* Post-ACK guard: if revoked or superseded during atomic rename, trigger immediate re-sync */
+    if (new_app_sp != 0u && __atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        uint32_t post_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
+        uint32_t post_cmode = __atomic_load_n(&ctx->call_mode, __ATOMIC_ACQUIRE);
+        bool post_allow = (post_route == DIJUN_AUDIO_ROUTE_BT_A2DP) &&
+                          (post_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
+                          (post_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+        bool post_revoked = false;
+        pthread_mutex_lock(&ctx->bt_spat_lock);
+        if (ctx->bt_spat_route_revoked_pending ||
+            ctx->bt_spat_desired_gen != s->gen ||
+            ctx->bt_spat_desired_enable == 0u ||
+            !post_allow) {
+            post_revoked = true;
+            ctx->bt_spat_dirty = true;
+            if (!post_allow || ctx->bt_spat_route_revoked_pending) {
+                ctx->bt_spat_route_revoked_pending = true;
+            }
+        }
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+        if (post_revoked) {
+            if (out_wrote_ack) *out_wrote_ack = false;
+            bridge_diag_logf("bt_spat_sync post-ack revoked route=%u cmode=%u",
+                             post_route, post_cmode);
+            return -ECANCELED;
+        }
+    }
+
+    bridge_diag_logf("bt_spat_sync ok dax3=%u sp=%u ht=%u seq=%u route=%u ack=%d",
+                     s->dax3_ui, new_app_sp, new_app_ht, new_app_seq, cur_route,
+                     (out_wrote_ack && *out_wrote_ack) ? 1 : 0);
+    return 0;
+}
+
+static void xr_audio_bt_spat_fill_snap_locked(struct xr_audio_ctx *ctx,
+                                              struct xr_bt_spat_sync_snap *snap) {
+    memset(snap, 0, sizeof(*snap));
+    snap->async_mode = ctx->bt_spat_async_enabled;
+    snap->route_revoked_disable = ctx->bt_spat_route_revoked_pending;
+    snap->want_sp = ctx->bt_spat_desired_enable;
+    snap->want_ht = ctx->bt_spat_desired_ht;
+    snap->in_seq = ctx->bt_spat_desired_recenter_seq;
+    snap->dax3_ui = ctx->bt_spat_desired_dax3_ui;
+    snap->codec = ctx->bt_spat_desired_codec;
+    snap->spatial_dap_rc = ctx->bt_spat_desired_spatial_dap_rc;
+    snap->gen = ctx->bt_spat_desired_gen;
+    snap->prev_applied_sp = ctx->bt_spat_applied_enable;
+    snap->prev_applied_ht = ctx->bt_spat_applied_ht;
+    snap->prev_applied_seq = ctx->bt_spat_applied_recenter_seq;
+    snap->prev_route_seen = ctx->bt_spat_last_route_seen;
+    snap->prev_cmode_seen = ctx->bt_spat_last_cmode_seen;
+    snprintf(snap->spat_sock, sizeof(snap->spat_sock), "%s", ctx->bt_spat_sock_path);
+    snprintf(snap->ht_sock, sizeof(snap->ht_sock), "%s", ctx->bt_ht_sock_path);
+    snprintf(snap->prof_path, sizeof(snap->prof_path), "%s", ctx->bt_prof_path_snapshot);
+    snprintf(snap->ack_override, sizeof(snap->ack_override), "%s", ctx->bt_ack_path_override);
+}
+
+static void *xr_audio_bt_spat_worker_fn(void *arg) {
+    struct xr_audio_ctx *ctx = (struct xr_audio_ctx *)arg;
+    for (;;) {
+        struct xr_bt_spat_sync_snap snap;
+        pthread_mutex_lock(&ctx->bt_spat_lock);
+        while (!ctx->bt_spat_stop && !ctx->bt_spat_dirty) {
+            pthread_cond_wait(&ctx->bt_spat_cv, &ctx->bt_spat_lock);
+        }
+        if (ctx->bt_spat_stop) {
+            pthread_mutex_unlock(&ctx->bt_spat_lock);
+            break;
+        }
+        xr_audio_bt_spat_fill_snap_locked(ctx, &snap);
+        ctx->bt_spat_dirty = false;
+        ctx->bt_spat_route_revoked_pending = false;
+        ctx->bt_spat_inflight = true;
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+
+        uint32_t new_sp = snap.prev_applied_sp;
+        uint32_t new_ht = snap.prev_applied_ht;
+        uint32_t new_seq = snap.prev_applied_seq;
+        bool wrote_ack = false;
+        bool retryable = false;
+        int rc = xr_audio_bt_spat_apply_once(ctx, &snap, &new_sp, &new_ht, &new_seq,
+                                             &wrote_ack, &retryable);
+
+        pthread_mutex_lock(&ctx->bt_spat_lock);
+        ctx->bt_spat_inflight = false;
+        ctx->bt_spat_applied_enable = new_sp;
+        ctx->bt_spat_applied_ht = new_ht;
+        ctx->bt_spat_applied_recenter_seq = new_seq;
+        ctx->bt_spat_last_rc = rc;
+        ctx->bt_spat_last_try_ms = br_mono_ms();
+        if (rc == 0 && !ctx->bt_spat_dirty && !ctx->bt_spat_route_revoked_pending) {
+            ctx->bt_spat_applied_dax3_ui = snap.dax3_ui;
+            ctx->bt_spat_applied_gen = snap.gen;
+            ctx->bt_spat_need_retry = false;
+            ctx->bt_spat_retry_count = 0u;
+            if (wrote_ack) ctx->bt_spat_ack_written_once = true;
+        } else if (rc == -ECANCELED) {
+            /* Superseded by newer config/revoke: keep dirty=true so next loop executes immediately */
+            ctx->bt_spat_dirty = true;
+            ctx->bt_spat_need_retry = false;
+        } else if (rc != 0) {
+            ctx->bt_spat_need_retry = retryable && (ctx->bt_spat_retry_count < XR_AUDIO_BT_SPAT_RETRY_MAX);
+        }
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+    }
+    return NULL;
+}
+
+void xr_audio_enable_bt_spat_async(struct xr_audio_ctx *ctx, const char *sock_dir) {
+    if (!ctx || !__atomic_load_n(&ctx->initialized, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t cur_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
+    uint32_t cur_cmode = __atomic_load_n(&ctx->call_mode, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&ctx->bt_spat_lock);
+    ctx->bt_spat_async_enabled = true;
+    if (sock_dir && sock_dir[0] != '\0') {
+        char sp[256], hp[256];
+        snprintf(sp, sizeof(sp), "%s/spatializer.v1", sock_dir);
+        snprintf(hp, sizeof(hp), "%s/headtracker.v1", sock_dir);
+        xr_audio_resolve_bt_sock_path("DIJUN_SPATIALIZER_SOCK_PATH", sp,
+                                      "spatializer.v1", XR_SPAT_SOCK_DEFAULT,
+                                      ctx->bt_spat_sock_path, sizeof(ctx->bt_spat_sock_path));
+        xr_audio_resolve_bt_sock_path("DIJUN_HT_SOCK_PATH", hp,
+                                      "headtracker.v1", XR_HT_SOCK_DEFAULT,
+                                      ctx->bt_ht_sock_path, sizeof(ctx->bt_ht_sock_path));
+    }
+    ctx->bt_spat_last_route_seen = cur_route;
+    ctx->bt_spat_last_cmode_seen = cur_cmode;
+    __atomic_store_n(&ctx->bt_spat_last_route_atomic, cur_route, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->bt_spat_last_cmode_atomic, cur_cmode, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&ctx->bt_spat_lock);
+}
+
+void xr_audio_stop_bt_spat_worker(struct xr_audio_ctx *ctx) {
+    if (!ctx || !__atomic_load_n(&ctx->initialized, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->bt_spat_lock);
+    if (!ctx->bt_spat_worker_started) {
+        ctx->bt_spat_stop = true;
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+        return;
+    }
+    ctx->bt_spat_stop = true;
+    pthread_t tid = ctx->bt_spat_tid;
+    ctx->bt_spat_worker_started = false;
+    pthread_cond_broadcast(&ctx->bt_spat_cv);
+    pthread_mutex_unlock(&ctx->bt_spat_lock);
+    (void)pthread_join(tid, NULL);
+}
+
+int xr_audio_get_bt_spat_state(struct xr_audio_ctx *ctx,
+                               uint32_t *out_enable,
+                               uint32_t *out_ht,
+                               uint32_t *out_recenter_seq,
+                               uint32_t *out_applied_enable,
+                               uint32_t *out_applied_ht,
+                               uint32_t *out_applied_recenter_seq,
+                               int32_t  *out_last_rc) {
+    if (!ctx || !__atomic_load_n(&ctx->initialized, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&ctx->bt_spat_lock);
+    if (out_enable) *out_enable = ctx->bt_spat_desired_enable;
+    if (out_ht) *out_ht = ctx->bt_spat_desired_ht;
+    if (out_recenter_seq) *out_recenter_seq = ctx->bt_spat_desired_recenter_seq;
+    if (out_applied_enable) *out_applied_enable = ctx->bt_spat_applied_enable;
+    if (out_applied_ht) *out_applied_ht = ctx->bt_spat_applied_ht;
+    if (out_applied_recenter_seq) *out_applied_recenter_seq = ctx->bt_spat_applied_recenter_seq;
+    if (out_last_rc) *out_last_rc = ctx->bt_spat_last_rc;
+    pthread_mutex_unlock(&ctx->bt_spat_lock);
+    return 0;
+}
+
+static void xr_audio_bt_spat_notify_route_or_mode(struct xr_audio_ctx *ctx) {
+    if (!ctx || !__atomic_load_n(&ctx->initialized, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t cur_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
+    uint32_t cur_cmode = __atomic_load_n(&ctx->call_mode, __ATOMIC_ACQUIRE);
+    if (cur_route == __atomic_load_n(&ctx->bt_spat_last_route_atomic, __ATOMIC_ACQUIRE) &&
+        cur_cmode == __atomic_load_n(&ctx->bt_spat_last_cmode_atomic, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    bool allow_now = (cur_route == DIJUN_AUDIO_ROUTE_BT_A2DP) &&
+                     (cur_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
+                     (cur_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+
+    pthread_mutex_lock(&ctx->bt_spat_lock);
+    bool allow_prev = (ctx->bt_spat_last_route_seen == DIJUN_AUDIO_ROUTE_BT_A2DP) &&
+                      (ctx->bt_spat_last_cmode_seen != DIJUN_AUDIO_MODE_IN_CALL) &&
+                      (ctx->bt_spat_last_cmode_seen != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
+    ctx->bt_spat_last_route_seen = cur_route;
+    ctx->bt_spat_last_cmode_seen = cur_cmode;
+    __atomic_store_n(&ctx->bt_spat_last_route_atomic, cur_route, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->bt_spat_last_cmode_atomic, cur_cmode, __ATOMIC_RELEASE);
+    if (!ctx->bt_spat_async_enabled || ctx->bt_spat_stop || !ctx->bt_spat_has_profile_keys) {
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+        return;
+    }
+    bool wake = false;
+    if (allow_now && !allow_prev && ctx->bt_spat_desired_enable != 0u) {
+        ctx->bt_spat_route_revoked_pending = false;
+        ctx->bt_spat_retry_count = 0u;
+        ctx->bt_spat_need_retry = false;
+        ctx->bt_spat_dirty = true;
+        wake = true;
+    } else if (!allow_now &&
+               (ctx->bt_spat_applied_enable != 0u ||
+                ctx->bt_spat_inflight ||
+                (allow_prev && ctx->bt_spat_desired_enable != 0u))) {
+        ctx->bt_spat_route_revoked_pending = true;
+        ctx->bt_spat_retry_count = 0u;
+        ctx->bt_spat_need_retry = false;
+        ctx->bt_spat_dirty = true;
+        wake = true;
+    }
+    if (wake && !ctx->bt_spat_worker_started) {
+        if (pthread_create(&ctx->bt_spat_tid, NULL, xr_audio_bt_spat_worker_fn, ctx) == 0) {
+            ctx->bt_spat_worker_started = true;
+        }
+    }
+    if (wake && ctx->bt_spat_worker_started) {
+        pthread_cond_signal(&ctx->bt_spat_cv);
+    }
+    pthread_mutex_unlock(&ctx->bt_spat_lock);
+}
+
+static void xr_audio_reload_profile_conf_ex(struct xr_audio_ctx *ctx, bool force,
+                                            bool allow_sync_io) {
     if (!ctx) return;
+    const char *env_prof = getenv("DIJUN_AUDIO_PROFILE_CONF");
+    if ((!env_prof || env_prof[0] == '\0') && ctx->mock_mode) {
+        return;
+    }
     uint64_t now_ms = br_mono_ms();
     pthread_mutex_lock(&ctx->profile_lock);
     if (!force && ctx->profile_last_stat_ms != 0ull && now_ms >= ctx->profile_last_stat_ms &&
@@ -3457,10 +4345,11 @@ void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
     bool was_present = ctx->profile_file_present;
     int64_t prev_sec = ctx->profile_mtime_sec;
     int64_t prev_nsec = ctx->profile_mtime_nsec;
+    uint64_t prev_ino = ctx->profile_ino;
+    int64_t prev_size = ctx->profile_size;
     pthread_mutex_unlock(&ctx->profile_lock);
 
-    const char *path = getenv("DIJUN_AUDIO_PROFILE_CONF");
-    if (!path || path[0] == '\0') path = XR_AUDIO_PROFILE_CONF_DEFAULT;
+    const char *path = (env_prof && env_prof[0] != '\0') ? env_prof : XR_AUDIO_PROFILE_CONF_DEFAULT;
 
     struct stat st;
     if (xr_stat_reg_nofollow(path, &st) != 0) {
@@ -3471,17 +4360,92 @@ void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
     }
     int64_t ms = (int64_t)st.st_mtim.tv_sec;
     int64_t mn = (int64_t)st.st_mtim.tv_nsec;
-    if (!force && was_present && ms == prev_sec && mn == prev_nsec) {
+    uint64_t ino = (uint64_t)st.st_ino;
+    int64_t fsz = (int64_t)st.st_size;
+    if (!force && was_present && ms == prev_sec && mn == prev_nsec &&
+        ino == prev_ino && fsz == prev_size) {
+        if (__atomic_load_n(&ctx->initialized, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&ctx->bt_spat_lock);
+            if (ctx->bt_spat_async_enabled && !ctx->bt_spat_stop &&
+                ctx->bt_spat_need_retry && ctx->bt_spat_retry_count < XR_AUDIO_BT_SPAT_RETRY_MAX &&
+                now_ms >= ctx->bt_spat_last_try_ms &&
+                (now_ms - ctx->bt_spat_last_try_ms) >= XR_AUDIO_BT_SPAT_RETRY_MS) {
+                ctx->bt_spat_retry_count++;
+                ctx->bt_spat_dirty = true;
+                if (!ctx->bt_spat_worker_started) {
+                    if (pthread_create(&ctx->bt_spat_tid, NULL, xr_audio_bt_spat_worker_fn, ctx) == 0) {
+                        ctx->bt_spat_worker_started = true;
+                    }
+                }
+                if (ctx->bt_spat_worker_started) {
+                    pthread_cond_signal(&ctx->bt_spat_cv);
+                }
+            }
+            pthread_mutex_unlock(&ctx->bt_spat_lock);
+        }
+        return;
+    }
+
+    if (fsz > (int64_t)XR_AUDIO_PROFILE_MAX_BYTES) {
+        pthread_mutex_lock(&ctx->profile_lock);
+        ctx->profile_file_present = true;
+        ctx->profile_mtime_sec = ms;
+        ctx->profile_mtime_nsec = mn;
+        ctx->profile_ino = ino;
+        ctx->profile_size = fsz;
+        pthread_mutex_unlock(&ctx->profile_lock);
+        if (__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&ctx->bt_spat_lock);
+            ctx->bt_spat_desired_enable = 0u;
+            ctx->bt_spat_desired_ht = 0u;
+            ctx->bt_spat_desired_spatial_dap_rc = -EINVAL;
+            ctx->bt_spat_desired_gen++;
+            ctx->bt_spat_last_rc = -EINVAL;
+            ctx->bt_spat_need_retry = false;
+            pthread_mutex_unlock(&ctx->bt_spat_lock);
+        }
+        bridge_diag_logf("audio_profile_conf reject oversized st_size=%lld max=%u",
+                         (long long)fsz, (unsigned)XR_AUDIO_PROFILE_MAX_BYTES);
         return;
     }
 
     int fd = xr_open_reg_nofollow(path, O_RDONLY, 0);
     if (fd < 0) return;
-    char buf[XR_AUDIO_MIG_MAX_BYTES + 256u];
-    ssize_t nr = xr_read_small_fd(fd, buf, sizeof(buf) - 1u);
+    char buf[XR_AUDIO_PROFILE_MAX_BYTES + 2u];
+    ssize_t nr = xr_read_small_fd(fd, buf, XR_AUDIO_PROFILE_MAX_BYTES + 1u);
     close(fd);
     if (nr <= 0) return;
+    bool oversized = (nr > (ssize_t)XR_AUDIO_PROFILE_MAX_BYTES);
+    bool has_nul = (memchr(buf, '\0', (size_t)(oversized ? XR_AUDIO_PROFILE_MAX_BYTES : nr)) != NULL);
+    if (oversized || has_nul) {
+        pthread_mutex_lock(&ctx->profile_lock);
+        ctx->profile_file_present = true;
+        ctx->profile_mtime_sec = ms;
+        ctx->profile_mtime_nsec = mn;
+        ctx->profile_ino = ino;
+        ctx->profile_size = fsz;
+        pthread_mutex_unlock(&ctx->profile_lock);
+        if (__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&ctx->bt_spat_lock);
+            ctx->bt_spat_desired_enable = 0u;
+            ctx->bt_spat_desired_ht = 0u;
+            ctx->bt_spat_desired_spatial_dap_rc = -EINVAL;
+            ctx->bt_spat_desired_gen++;
+            ctx->bt_spat_last_rc = -EINVAL;
+            ctx->bt_spat_need_retry = false;
+            pthread_mutex_unlock(&ctx->bt_spat_lock);
+        }
+        bridge_diag_logf("audio_profile_conf reject nr=%zd oversized=%d has_nul=%d",
+                         nr, oversized ? 1 : 0, has_nul ? 1 : 0);
+        return;
+    }
     buf[nr] = '\0';
+
+    uint32_t next_bt_sp = 0u;
+    uint32_t next_bt_ht = 0u;
+    uint32_t next_bt_seq = 0u;
+    int32_t bt_parse_rc = 0;
 
     pthread_mutex_lock(&ctx->profile_lock);
     char *saveptr = NULL;
@@ -3499,6 +4463,7 @@ void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
         trim_tail_ws(v);
 
         long lv = 0;
+        uint32_t uv = 0u;
         if (strcmp(k, "speaker_full_power") == 0) {
             if (xr_parse_long_strict(v, &lv)) ctx->profile.speaker_full_power = (lv != 0l) ? 1u : 0u;
         } else if (strcmp(k, "outdoor_boost_200") == 0) {
@@ -3534,6 +4499,24 @@ void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
                                               ? DIJUN_SOUND_MODE_SPATIAL_DAP
                                               : DIJUN_SOUND_MODE_ORIGINAL;
             }
+        } else if (strcmp(k, DIJUN_R4P10_AUDIO_KEY_BT_SPATIAL_ENABLE) == 0) {
+            if (xr_parse_u32_strict(v, &uv) && uv <= 1u) {
+                next_bt_sp = uv;
+            } else {
+                bt_parse_rc = -EINVAL;
+            }
+        } else if (strcmp(k, DIJUN_R4P10_AUDIO_KEY_BT_HEAD_TRACKER_ENABLE) == 0) {
+            if (xr_parse_u32_strict(v, &uv) && uv <= 1u) {
+                next_bt_ht = uv;
+            } else {
+                bt_parse_rc = -EINVAL;
+            }
+        } else if (strcmp(k, DIJUN_R4P10_AUDIO_KEY_BT_HT_RECENTER_SEQ) == 0) {
+            if (xr_parse_u32_strict(v, &uv)) {
+                next_bt_seq = uv;
+            } else {
+                bt_parse_rc = -EINVAL;
+            }
         } else if (strcmp(k, "auto_rotate_lr") == 0) {
             if (xr_parse_long_strict(v, &lv)) ctx->profile.auto_rotate_lr = (lv != 0l) ? 1u : 0u;
         } else if (strcmp(k, "rotation_deg") == 0) {
@@ -3562,14 +4545,117 @@ void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
     ctx->profile_file_present = true;
     ctx->profile_mtime_sec = ms;
     ctx->profile_mtime_nsec = mn;
+    ctx->profile_ino = ino;
+    ctx->profile_size = fsz;
     xr_audio_compute_speaker_hw_gains_locked(ctx);
     pthread_mutex_unlock(&ctx->profile_lock);
 
-    int32_t dsp_prof = dijun_r4p10_dax3_ui_to_dsp(ui_prof);
-    if (smode == DIJUN_SOUND_MODE_SPATIAL_DAP && dsp_prof >= 0) {
-        (void)xr_spatial_dap_set_profile(&ctx->spatial_dap, (uint32_t)dsp_prof);
+    /* Contract B Fail-Closed invariant: bt_head_tracker_enable MUST be 0 when spatial is 0 */
+    if (next_bt_sp == 0u || bt_parse_rc != 0) {
+        next_bt_ht = 0u;
     }
-    (void)xr_spatial_dap_set_mode(&ctx->spatial_dap, smode);
+    if (bt_parse_rc != 0) {
+        next_bt_sp = 0u;
+    }
+
+    int32_t dsp_prof = dijun_r4p10_dax3_ui_to_dsp(ui_prof);
+    int spatial_dap_rc = 0;
+    if (smode == DIJUN_SOUND_MODE_SPATIAL_DAP && dsp_prof >= 0) {
+        spatial_dap_rc = xr_spatial_dap_set_profile(&ctx->spatial_dap, (uint32_t)dsp_prof);
+    }
+    int mode_rc = xr_spatial_dap_set_mode(&ctx->spatial_dap, smode);
+    if (spatial_dap_rc == 0) spatial_dap_rc = mode_rc;
+
+    int32_t eff_spatial_dap_rc = (bt_parse_rc != 0) ? bt_parse_rc : spatial_dap_rc;
+
+    char spat_sock_def[256], ht_sock_def[256], ack_path_def[256];
+    xr_audio_resolve_bt_sock_path("DIJUN_SPATIALIZER_SOCK_PATH", NULL,
+                                  "spatializer.v1", XR_SPAT_SOCK_DEFAULT,
+                                  spat_sock_def, sizeof(spat_sock_def));
+    xr_audio_resolve_bt_sock_path("DIJUN_HT_SOCK_PATH", NULL,
+                                  "headtracker.v1", XR_HT_SOCK_DEFAULT,
+                                  ht_sock_def, sizeof(ht_sock_def));
+    ack_path_def[0] = '\0';
+    (void)xr_audio_resolve_ack_path(ctx, path, ack_path_def, sizeof(ack_path_def));
+
+    if (!__atomic_load_n(&ctx->bt_spat_lock_inited, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+
+    bool do_sync_now = false;
+    struct xr_bt_spat_sync_snap sync_snap;
+    memset(&sync_snap, 0, sizeof(sync_snap));
+
+    pthread_mutex_lock(&ctx->bt_spat_lock);
+    ctx->bt_spat_has_profile_keys = true;
+    ctx->bt_spat_desired_enable = next_bt_sp;
+    ctx->bt_spat_desired_ht = next_bt_ht;
+    ctx->bt_spat_desired_recenter_seq = next_bt_seq;
+    ctx->bt_spat_desired_dax3_ui = ui_prof;
+    ctx->bt_spat_desired_spatial_dap_rc = eff_spatial_dap_rc;
+    ctx->bt_spat_desired_gen++;
+    ctx->bt_spat_retry_count = 0u;
+    ctx->bt_spat_need_retry = false;
+    snprintf(ctx->bt_prof_path_snapshot, sizeof(ctx->bt_prof_path_snapshot), "%s", path);
+    const char *env_sp_sock = getenv("DIJUN_SPATIALIZER_SOCK_PATH");
+    if ((env_sp_sock && env_sp_sock[0] != '\0') || ctx->bt_spat_sock_path[0] == '\0') {
+        snprintf(ctx->bt_spat_sock_path, sizeof(ctx->bt_spat_sock_path), "%s", spat_sock_def);
+    }
+    const char *env_ht_sock = getenv("DIJUN_HT_SOCK_PATH");
+    if ((env_ht_sock && env_ht_sock[0] != '\0') || ctx->bt_ht_sock_path[0] == '\0') {
+        snprintf(ctx->bt_ht_sock_path, sizeof(ctx->bt_ht_sock_path), "%s", ht_sock_def);
+    }
+    if (ack_path_def[0] != '\0') {
+        snprintf(ctx->bt_ack_path_override, sizeof(ctx->bt_ack_path_override), "%s", ack_path_def);
+    }
+
+    if (ctx->initialized && !ctx->bt_spat_stop) {
+        if (ctx->bt_spat_async_enabled) {
+            ctx->bt_spat_dirty = true;
+            if (!ctx->bt_spat_worker_started) {
+                if (pthread_create(&ctx->bt_spat_tid, NULL, xr_audio_bt_spat_worker_fn, ctx) == 0) {
+                    ctx->bt_spat_worker_started = true;
+                }
+            }
+            if (ctx->bt_spat_worker_started) {
+                pthread_cond_signal(&ctx->bt_spat_cv);
+            }
+        } else if (allow_sync_io) {
+            xr_audio_bt_spat_fill_snap_locked(ctx, &sync_snap);
+            do_sync_now = true;
+        }
+    }
+    pthread_mutex_unlock(&ctx->bt_spat_lock);
+
+    if (do_sync_now) {
+        uint32_t new_sp = sync_snap.prev_applied_sp;
+        uint32_t new_ht = sync_snap.prev_applied_ht;
+        uint32_t new_seq = sync_snap.prev_applied_seq;
+        bool wrote_ack = false;
+        bool retryable = false;
+        int arc = xr_audio_bt_spat_apply_once(ctx, &sync_snap, &new_sp, &new_ht, &new_seq,
+                                              &wrote_ack, &retryable);
+        pthread_mutex_lock(&ctx->bt_spat_lock);
+        ctx->bt_spat_applied_enable = new_sp;
+        ctx->bt_spat_applied_ht = new_ht;
+        ctx->bt_spat_applied_recenter_seq = new_seq;
+        ctx->bt_spat_last_rc = arc;
+        ctx->bt_spat_last_try_ms = br_mono_ms();
+        if (arc == 0) {
+            ctx->bt_spat_applied_dax3_ui = sync_snap.dax3_ui;
+            ctx->bt_spat_applied_gen = sync_snap.gen;
+            ctx->bt_spat_need_retry = false;
+            ctx->bt_spat_retry_count = 0u;
+            if (wrote_ack) ctx->bt_spat_ack_written_once = true;
+        } else {
+            ctx->bt_spat_need_retry = retryable;
+        }
+        pthread_mutex_unlock(&ctx->bt_spat_lock);
+    }
+}
+
+void xr_audio_reload_profile_conf(struct xr_audio_ctx *ctx, bool force) {
+    xr_audio_reload_profile_conf_ex(ctx, force, true);
 }
 
 /* Inode-preserving write (O_WRONLY | O_CREAT | O_TRUNC, never unlink/rename) for DijunControl.hap */
@@ -3623,6 +4709,7 @@ void xr_audio_write_runtime_state(struct xr_audio_ctx *ctx) {
                      "dsp_calr_get_t=%d\n"
                      "dsp_calr_init_b=%d\n"
                      "dsp_calr_init_t=%d\n"
+                     "cal_ambient_set=%u\n"
                      "calr_valid=%u\n"
                      "b_amp_gain=%u\n"
                      "t_amp_gain=%u\n"
@@ -3663,6 +4750,7 @@ void xr_audio_write_runtime_state(struct xr_audio_ctx *ctx) {
                      ctx->dsp_probe.calr_get_t,
                      ctx->dsp_probe.calr_init_b,
                      ctx->dsp_probe.calr_init_t,
+                     __atomic_load_n(&ctx->cal_ambient_set, __ATOMIC_ACQUIRE) ? 1u : 0u,
                      p.calr_valid,
                      p.active_b_amp_gain,
                      p.active_t_amp_gain,
@@ -3720,6 +4808,13 @@ int xr_audio_init(struct xr_audio_ctx *ctx, bool mock_mode) {
     pthread_mutex_init(&ctx->bndk_lock, NULL);
     pthread_cond_init(&ctx->bndk_cv, NULL);
     pthread_cond_init(&ctx->bndk_idle_cv, NULL);
+    if (pthread_mutex_init(&ctx->bt_spat_lock, NULL) == 0) {
+        if (pthread_cond_init(&ctx->bt_spat_cv, NULL) == 0) {
+            __atomic_store_n(&ctx->bt_spat_lock_inited, true, __ATOMIC_RELEASE);
+        } else {
+            pthread_mutex_destroy(&ctx->bt_spat_lock);
+        }
+    }
     for (size_t i = 0u; i < XR_MAX_AUDIO_STREAMS; i++) {
         ctx->streams[i].shm_fd = -1;
         ctx->streams[i].evt_fd = -1;
@@ -3858,7 +4953,7 @@ int xr_audio_init(struct xr_audio_ctx *ctx, bool mock_mode) {
 
     (void)xr_btaudio_offload_init(&ctx->bt_offload, mock_mode);
     (void)xr_btaudio_lhdcv5_init(&ctx->bt_lhdcv5, mock_mode);
-    ctx->initialized = true;
+    __atomic_store_n(&ctx->initialized, true, __ATOMIC_RELEASE);
     xr_audio_write_runtime_state(ctx);
 #if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
     if (!mock_mode || getenv("UNIODECK_AUDIO_TAP_SOCK") != NULL) {
@@ -3895,10 +4990,11 @@ static int xr_audio_open_usb_with_mixer_locked(struct xr_audio_ctx *ctx,
                                                uint32_t *out_silence_frames);
 
 void xr_audio_deinit(struct xr_audio_ctx *ctx) {
-    if (!ctx || !ctx->initialized) return;
+    if (!ctx || !__atomic_load_n(&ctx->initialized, __ATOMIC_ACQUIRE)) return;
 #if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
     uniodeck_audio_tap_shutdown();
 #endif
+    xr_audio_stop_bt_spat_worker(ctx);
     xr_bndk_stop_and_join(ctx);
     xr_audio_reset_dsp_reprobe_state(ctx, true);
     pthread_mutex_lock(&ctx->stream_lock);
@@ -3937,6 +5033,11 @@ void xr_audio_deinit(struct xr_audio_ctx *ctx) {
     if (ctx->dl_tinyalsa)   { dlclose(ctx->dl_tinyalsa);   ctx->dl_tinyalsa = NULL; }
     if (ctx->dl_crussp)     { dlclose(ctx->dl_crussp);     ctx->dl_crussp = NULL; }
     if (ctx->dl_binder_ndk) { dlclose(ctx->dl_binder_ndk); ctx->dl_binder_ndk = NULL; }
+    __atomic_store_n(&ctx->initialized, false, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&ctx->bt_spat_lock_inited, false, __ATOMIC_ACQ_REL)) {
+        pthread_cond_destroy(&ctx->bt_spat_cv);
+        pthread_mutex_destroy(&ctx->bt_spat_lock);
+    }
     pthread_cond_destroy(&ctx->bndk_idle_cv);
     pthread_cond_destroy(&ctx->bndk_cv);
     pthread_mutex_destroy(&ctx->bndk_lock);
@@ -3946,7 +5047,6 @@ void xr_audio_deinit(struct xr_audio_ctx *ctx) {
     pthread_cond_destroy(&ctx->render_inflight_cv);
     pthread_cond_destroy(&ctx->cap_inflight_cv);
     pthread_mutex_destroy(&ctx->stream_lock);
-    ctx->initialized = false;
 }
 
 void xr_audio_get_status(struct xr_audio_ctx *ctx, struct dijun_audio_status_resp *out) {
@@ -4226,6 +5326,23 @@ static uint32_t xr_cap_decim_s16(struct dijun_src48_state *st,
     return produced;
 }
 
+/* b000030 T3: Synchronize SMARTPA_OK / LIMITER_12DB stream flags from live smartpa_protected
+ * + calr_valid state so pcm_open diagnostics and ring/resp stream_flags never lag behind
+ * sync_alsa_out_controls() activation. */
+static inline void xr_audio_sync_smartpa_flags(const struct xr_audio_ctx *ctx,
+                                               bool is_capture,
+                                               bool bit_perfect,
+                                               bool dp_bit_exact,
+                                               uint32_t *flags) {
+    if (!ctx || !flags) return;
+    *flags &= ~(DIJUN_AUDIO_FLAG_SMARTPA_OK | DIJUN_AUDIO_FLAG_LIMITER_12DB);
+    if (ctx->smartpa_protected && __atomic_load_n(&ctx->calr_valid, __ATOMIC_ACQUIRE)) {
+        *flags |= DIJUN_AUDIO_FLAG_SMARTPA_OK;
+    } else if (!is_capture && !bit_perfect && !dp_bit_exact) {
+        *flags |= DIJUN_AUDIO_FLAG_LIMITER_12DB;
+    }
+}
+
 static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture,
                                        const struct dijun_audio_open_req *req,
                                        struct dijun_audio_open_resp *resp,
@@ -4264,14 +5381,19 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
                                       : (req->channels >= 1u && req->channels <= XR_AUDIO_CAP_MAX_CH))
                      : (want_dp_be ? (req->channels >= 1u && req->channels <= XR_AUDIO_DP_MAX_CH)
                                    : (req->channels == 1u || req->channels == 2u));
-    bool rate_ok = xr_audio_rate_supported(req->sample_rate, !is_capture) ||
-                   (want_native_dsd && req->sample_rate == 705600u);
-    if (!rate_ok || !ch_ok) {
+    uint32_t req_bits = (req->bit_width == 0u) ? 16u : req->bit_width;
+    if (req_bits != 16u && req_bits != 24u && req_bits != 32u) {
         return -ENOTSUP;
     }
 
-    uint32_t req_bits = (req->bit_width == 0u) ? 16u : req->bit_width;
-    if (req_bits != 16u && req_bits != 24u && req_bits != 32u) {
+    bool want_usb_dop_705k = want_usb_card && !want_native_dsd &&
+                             ((req->stream_flags & DIJUN_AUDIO_FLAG_USB_DOP_DSD) != 0u) &&
+                             (req->channels == 2u) && (req_bits >= 24u) &&
+                             (req->sample_rate == 705600u);
+    bool rate_ok = xr_audio_rate_supported(req->sample_rate, !is_capture) ||
+                   (want_native_dsd && req->sample_rate == 705600u) ||
+                   want_usb_dop_705k;
+    if (!rate_ok || !ch_ok) {
         return -ENOTSUP;
     }
 
@@ -4286,7 +5408,7 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
 
     if (!is_capture) {
         refresh_smartpa_status(ctx);
-        xr_audio_reload_profile_conf(ctx, false);
+        xr_audio_reload_profile_conf_ex(ctx, false, false);
     }
 
     /* Probe external USB DAC/headset card1+ whenever routed to USB_HEADSET or Bit-Perfect/Native-DSD */
@@ -4327,6 +5449,14 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
         } else if (want_native_dsd) {
             return -ENODEV;
         }
+    }
+    if (!is_capture && req->sample_rate == 705600u &&
+        (!use_usb_dac_card ||
+         (!want_native_dsd &&
+          (!bit_perfect || dac_plan.rate_hz != 705600u ||
+           dac_plan.dop_dsd_rate != 256u || dac_plan.bit_width < 24u || req->channels != 2u)))) {
+        /* Fail-closed: never demote 705.6 kHz DoP DSD256 onto card0 or wrong USB rate/format */
+        return -ENOTSUP;
     }
 
     /* BUG-USB-2C: Probe external USB headset microphone (pcmC<N>D0c) when routed to USB_MIC(104) */
@@ -4394,9 +5524,10 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
     bool usb_pathb_wide = (use_usb_dac_card && !bit_perfect &&
                            req_bits >= 24u && dac_plan.bit_width >= 24u);
     /* VDI writes left-aligned S32_LE for every 4-byte/sample SHM ring (bytes_per_frame = ch*4).
-     * Never tag a 4-byte PATH B ring as right-aligned S24_LE, or MSB bits get masked off! */
+     * Never tag a 4-byte ring (PATH A Bit-Perfect or PATH B) as right-aligned S24_LE, or MSB bits
+     * get masked off; PATH A converts left-aligned S32_LE -> right-aligned S24_LE (>>8) before write. */
     uint32_t eff_bits = bit_perfect
-                            ? dac_plan.bit_width
+                            ? ((dac_plan.alsa_fmt == DIJUN_ALSA_FMT_S24_LE) ? 32u : dac_plan.bit_width)
                             : (usb_pathb_wide
                                    ? ((dac_plan.alsa_fmt == DIJUN_ALSA_FMT_S24_LE) ? 32u : dac_plan.bit_width)
                                    : (dp_bit_exact
@@ -4409,7 +5540,7 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
                        : (eff_ch * (eff_bits / 8u));
     uint32_t usb_ring_fmt_planned =
         bit_perfect
-            ? dac_plan.alsa_fmt
+            ? ((dac_plan.alsa_fmt == DIJUN_ALSA_FMT_S24_LE) ? DIJUN_ALSA_FMT_S32_LE : dac_plan.alsa_fmt)
             : (usb_pathb_wide
                    ? ((dac_plan.alsa_fmt == DIJUN_ALSA_FMT_S24_LE) ? DIJUN_ALSA_FMT_S32_LE : dac_plan.alsa_fmt)
                    : DIJUN_ALSA_FMT_S16_LE);
@@ -4482,8 +5613,7 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
     if ((req->stream_flags & DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP) != 0u) {
         flags |= DIJUN_AUDIO_FLAG_BRIDGE_SINGLE_DSP;
     }
-    if (ctx->smartpa_protected && __atomic_load_n(&ctx->calr_valid, __ATOMIC_ACQUIRE)) flags |= DIJUN_AUDIO_FLAG_SMARTPA_OK;
-    else if (!is_capture && !bit_perfect && !dp_bit_exact) flags |= DIJUN_AUDIO_FLAG_LIMITER_12DB;
+    xr_audio_sync_smartpa_flags(ctx, is_capture, bit_perfect, dp_bit_exact, &flags);
 
     uint32_t saved_out_route = __atomic_load_n(&ctx->active_out_route, __ATOMIC_ACQUIRE);
     uint32_t fe_cands[XR_AUDIO_PLAYBACK_FE_SLOTS];
@@ -4890,6 +6020,9 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
                 } else {
                     apply_fe_only_xml_route_out(ctx, cand_dev, uc);
                 }
+                /* b000030 T3: Refresh flags AFTER apply_xml_route_out_for_fe -> sync_alsa_out_controls
+                 * has updated smartpa_protected, eliminating stale flags=0x2202 with smartpa=1. */
+                xr_audio_sync_smartpa_flags(ctx, is_capture, bit_perfect, dp_bit_exact, &flags);
 
                 if (is_dp_out) {
                     /* Program already-negotiated FK_XR_MI2S0_RX BE kcontrol strictly BEFORE pcm_open/prepare
@@ -4942,6 +6075,7 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
                             }
                         }
                         sync_alsa_out_controls(ctx, ctx->active_out_route);
+                        xr_audio_sync_smartpa_flags(ctx, is_capture, bit_perfect, dp_bit_exact, &flags);
                     }
                 }
                 if (!hw_pcm && !had_fe_active) {
@@ -5070,6 +6204,7 @@ static int xr_audio_open_stream_locked(struct xr_audio_ctx *ctx, bool is_capture
     if (ctx->mock_mode && is_dp_out) {
         (void)xr_audio_write_dp_mi2s0_kctl(ctx, dp_be_rate, dp_be_bits, dp_be_ch, dp_be_fmt);
     }
+    xr_audio_sync_smartpa_flags(ctx, is_capture, bit_perfect, dp_bit_exact, &flags);
 
     memset(ring, 0, sizeof(*ring));
     ring->magic = DIJUN_AUDIO_RING_MAGIC;
@@ -5204,6 +6339,9 @@ int xr_audio_open_stream(struct xr_audio_ctx *ctx, bool is_capture,
     __atomic_fetch_sub(&ctx->route_switch_waiters, 1u, __ATOMIC_RELEASE);
     int rc = xr_audio_open_stream_locked(ctx, is_capture, req, resp, out_dup_shm_fd, out_dup_evt_fd);
     pthread_mutex_unlock(&ctx->stream_lock);
+    if (!is_capture) {
+        xr_audio_bt_spat_notify_route_or_mode(ctx);
+    }
     return rc;
 }
 
@@ -5775,6 +6913,13 @@ static inline bool xr_audio_is_dsd_stream(const struct xr_audio_stream *s) {
             s->dop_dsd_rate != 0u);
 }
 
+/* Wave A2-FIX (P0-2): Strictly forbid migrating DSD or >384kHz streams onto card0 speaker PCM
+ * (prevents dijun_src48_reset from clamping >384k->48k and spraying noise into speakers). */
+static inline bool xr_audio_stream_forbid_card0_fallback(const struct xr_audio_stream *s) {
+    if (!s) return false;
+    return xr_audio_is_dsd_stream(s) || (s->sample_rate > 384000u) || (s->hw_sample_rate > 384000u);
+}
+
 static bool xr_audio_read_pnp_state(uint32_t *out_event_type,
                                     uint32_t *out_route_id,
                                     uint64_t *out_seq) {
@@ -6092,7 +7237,7 @@ static void xr_audio_detach_dead_usb_stream(struct xr_audio_ctx *ctx,
         int old_fd = xr_audio_detach_stream_usb_fd_locked(s);
         if (old_fd >= 0) close(old_fd);
     }
-    bool was_dsd = xr_audio_is_dsd_stream(s);
+    bool was_dsd = xr_audio_stream_forbid_card0_fallback(s);
     s->bit_perfect_active = false;
     s->bp_preroute_drain_pending = false;
     s->usb_dac_card_idx = -1;
@@ -7280,7 +8425,7 @@ static bool xr_audio_migrate_render_stream_to_card0(struct xr_audio_ctx *ctx,
     if (!ctx || !s || !s->in_use || s->is_capture) {
         return false;
     }
-    bool was_dsd = xr_audio_is_dsd_stream(s);
+    bool was_dsd = xr_audio_stream_forbid_card0_fallback(s);
     bool was_usb = (s->usb_dac_card_idx >= 1 || s->bit_perfect_active || s->usb_dac_fd >= 0);
     bool was_detached_pcm = (!was_usb && !ctx->mock_mode && !s->tinyalsa_pcm && s->usb_dac_fd < 0 && !was_dsd);
     if (!was_usb && !was_detached_pcm) {
@@ -7528,12 +8673,12 @@ static bool xr_audio_inline_fallback_usb_to_card0_locked(struct xr_audio_ctx *ct
      *   (5) immediately emit the 40ms digital-zero pre-roll on card0; caller DROPS the
      *       interrupted USB chunk (never replays full-scale interrupted audio). */
     bool peer_dead[XR_MAX_AUDIO_STREAMS];
-    bool any_card0_capable = (!xr_audio_is_dsd_stream(s) && s->channels >= 1u && s->channels <= 2u);
+    bool any_card0_capable = (!xr_audio_stream_forbid_card0_fallback(s) && s->channels >= 1u && s->channels <= 2u);
     for (size_t i = 0; i < XR_MAX_AUDIO_STREAMS; i++) {
         struct xr_audio_stream *ps = &ctx->streams[i];
         peer_dead[i] = (ps != s && ps->in_use && !ps->is_capture &&
                         xr_stream_uses_usb_out(ps) && (dead_card < 1 || ps->usb_dac_card_idx == dead_card));
-        if (peer_dead[i] && !xr_audio_is_dsd_stream(ps) && ps->channels >= 1u && ps->channels <= 2u) {
+        if (peer_dead[i] && !xr_audio_stream_forbid_card0_fallback(ps) && ps->channels >= 1u && ps->channels <= 2u) {
             any_card0_capable = true;
         }
     }
@@ -7695,7 +8840,7 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
     if (!__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) || s->paused) return -EPIPE;
     uint32_t my_epoch = s->render_epoch;
     if (!ctx->mock_mode && !s->tinyalsa_pcm && s->usb_dac_fd < 0) {
-        if (xr_audio_is_dsd_stream(s) || !xr_audio_inline_fallback_usb_to_card0_locked(ctx, s, -ENODEV)) {
+        if (xr_audio_stream_forbid_card0_fallback(s) || !xr_audio_inline_fallback_usb_to_card0_locked(ctx, s, -ENODEV)) {
             xr_audio_maybe_flush_spk_amp_soft_locked(ctx);
             return -ENODEV;
         }
@@ -7765,7 +8910,7 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
     int16_t *stage_buf = (int16_t *)raw_stage;
 
     /* Snapshot profile flags cleanly */
-    xr_audio_reload_profile_conf(ctx, false);
+    xr_audio_reload_profile_conf_ex(ctx, false, false);
     pthread_mutex_lock(&ctx->profile_lock);
     struct dijun_audio_profile_cfg prof = ctx->profile;
     pthread_mutex_unlock(&ctx->profile_lock);
@@ -7778,12 +8923,8 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                         (!xr_stream_uses_usb_out(s)) &&
                         (cur_out_route == DIJUN_AUDIO_ROUTE_SPEAKER) &&
                         !(ctx->dsp_hw_verified && ctx->smartpa_protected);
-    bool dp_bit_exact = true;
     if (cur_out_route == DIJUN_AUDIO_ROUTE_DP_AUX) {
         refresh_dp_audio_policy_if_changed(ctx, false);
-        pthread_mutex_lock(&ctx->profile_lock);
-        dp_bit_exact = ctx->dp_bit_exact_lpcm;
-        pthread_mutex_unlock(&ctx->profile_lock);
     }
 
     if (s->render_needs_prepare) {
@@ -7883,8 +9024,9 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
              * ZERO resampling, ZERO software volume attenuation, ZERO SpatialDap, ZERO speaker DSP. */
             size_t n_bytes = (size_t)chunk * bpf;
             if (prof.usb_dac_dop_dsd != 0u && s->bit_width >= 24u) {
-                uint32_t dop = xr_usb_dac_detect_dop_marker(raw_stage, n_bytes,
-                                                            s->sample_rate, s->bit_width, s->channels);
+                uint32_t dop = xr_usb_dac_detect_dop_marker_fmt(raw_stage, n_bytes,
+                                                                s->sample_rate, s->bit_width,
+                                                                s->channels, s->ring_sample_fmt);
                 if (dop != 0u && s->dop_dsd_rate != dop) {
                     s->dop_dsd_rate = dop;
                     s->stream_flags |= DIJUN_AUDIO_FLAG_USB_DOP_DSD;
@@ -7899,7 +9041,16 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
             if (!xr_audio_is_dsd_stream(s) &&
                 (s->spk_dsp.mute_ramp.rem_frames > 0u || s->spk_dsp.mute_ramp.gain < 0.9999f)) {
                 xr_audio_apply_mute_ramp_pcm_wire(&s->spk_dsp.mute_ramp, raw_stage, chunk,
-                                                  s->channels, bpf, s->usb_dac_alsa_fmt);
+                                                  s->channels, bpf, s->ring_sample_fmt);
+            }
+            const uint8_t *bp_wire_ptr = raw_stage;
+            if (s->ring_sample_fmt == DIJUN_ALSA_FMT_S32_LE &&
+                s->usb_dac_alsa_fmt == DIJUN_ALSA_FMT_S24_LE) {
+                /* Wave A2-FIX (P0-1): Pack left-aligned VDI S32_LE -> ALSA right-aligned
+                 * sign-extended S24_LE (>>8) so upper 8 MSB bits are never truncated. */
+                xr_usb_dac_pack_s32_to_s24_le(raw_stage, (uint8_t *)usb_s32_stage,
+                                              (size_t)chunk * s->channels);
+                bp_wire_ptr = (const uint8_t *)usb_s32_stage;
             }
 #if defined(DIJUN_DEV_TAP) && (DIJUN_DEV_TAP != 0)
             if (uniodeck_audio_tap_has_client()) {
@@ -7912,7 +9063,7 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
             if (s->usb_dac_fd >= 0) {
                 uint32_t wrote_now = 0u;
                 bool io_retired = false;
-                int irc = xr_audio_render_usb_write_locked(ctx, s, raw_stage, chunk, bpf,
+                int irc = xr_audio_render_usb_write_locked(ctx, s, bp_wire_ptr, chunk, bpf,
                                                            &wrote_now, &io_retired);
                 if (io_retired || !s->in_use || !__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) ||
                     s->paused || s->render_epoch != my_epoch) {
@@ -7940,9 +9091,6 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                                        !(ctx->dsp_hw_verified && ctx->smartpa_protected);
                         if (cur_out_route == DIJUN_AUDIO_ROUTE_DP_AUX) {
                             refresh_dp_audio_policy_if_changed(ctx, false);
-                            pthread_mutex_lock(&ctx->profile_lock);
-                            dp_bit_exact = ctx->dp_bit_exact_lpcm;
-                            pthread_mutex_unlock(&ctx->profile_lock);
                         }
                         continue;
                     }
@@ -7951,7 +9099,7 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                     } else if (wrote_now > 0u && wrote_now <= chunk) {
                         /* Commit exact partial frames already written to ALSA to prevent duplicate replay */
                         size_t partial_bytes = (size_t)wrote_now * bpf;
-                        s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, raw_stage, partial_bytes);
+                        s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, bp_wire_ptr, partial_bytes);
                         s->bit_perfect_bytes_tx += partial_bytes;
                         ctx->stat_bit_perfect_frames += wrote_now;
                         done += wrote_now;
@@ -7966,12 +9114,12 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                     return irc;
                 }
                 bp_write_done = true;
-                s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, raw_stage, n_bytes);
+                s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, bp_wire_ptr, n_bytes);
                 s->bit_perfect_bytes_tx += n_bytes;
                 ctx->stat_bit_perfect_frames += chunk;
             } else if (!s->tinyalsa_pcm) {
                 /* Mock mode or fd-less bit-perfect accounting */
-                s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, raw_stage, n_bytes);
+                s->bit_perfect_crc32 = xr_crc32_update(s->bit_perfect_crc32, bp_wire_ptr, n_bytes);
                 s->bit_perfect_bytes_tx += n_bytes;
                 ctx->stat_bit_perfect_frames += chunk;
             }
@@ -8047,25 +9195,8 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                                                       s->channels, work_bpf, work_fmt);
                 }
                 if (work_fmt == DIJUN_ALSA_FMT_S32_LE && s->usb_dac_alsa_fmt == DIJUN_ALSA_FMT_S24_LE) {
-                    /* Convert left-aligned VDI S32_LE -> ALSA right-aligned sign-extended S24_LE
-                     * (UB-free arithmetic right shift by 8 preserving all 24 MSB bits). */
-                    size_t n_smp = (size_t)chunk * s->channels;
-                    for (size_t i = 0u; i < n_smp; i++) {
-                        uint8_t *p4 = work_buf + i * 4u;
-                        uint32_t u32 = (uint32_t)p4[0] | ((uint32_t)p4[1] << 8u) |
-                                       ((uint32_t)p4[2] << 16u) | ((uint32_t)p4[3] << 24u);
-                        int32_t s32 = 0;
-                        memcpy(&s32, &u32, sizeof(s32));
-                        int32_t s24 = (s32 < 0)
-                                          ? (int32_t)(~((~(uint32_t)s32) >> 8u))
-                                          : (int32_t)((uint32_t)s32 >> 8u);
-                        uint32_t out_u = 0u;
-                        memcpy(&out_u, &s24, sizeof(out_u));
-                        p4[0] = (uint8_t)(out_u & 0xFFu);
-                        p4[1] = (uint8_t)((out_u >> 8u) & 0xFFu);
-                        p4[2] = (uint8_t)((out_u >> 16u) & 0xFFu);
-                        p4[3] = (uint8_t)((out_u >> 24u) & 0xFFu);
-                    }
+                    /* Convert left-aligned VDI S32_LE -> ALSA right-aligned sign-extended S24_LE */
+                    xr_usb_dac_pack_s32_to_s24_le(work_buf, work_buf, (size_t)chunk * s->channels);
                 }
             }
             hw_frames = chunk;
@@ -8150,20 +9281,48 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                     }
 
                     /* 5. High-Level Dynamic Narrowband PEQ + Single-Layer 1.0 ms Lookahead Soft-Limiter
-                     *    (Bottom <= 28000 / Top <= 18860, zero flat-top clipping). */
+                     *    (Bottom <= 18400 / Top <= 15200, zero flat-top clipping).
+                     *    b000027 Track-4: Honor legacy VDI_SPEAKER_COND across ALL volume levels
+                     *    (not only volume_q20 >= 1000000u) to prevent double-limiting at mid-volumes. */
                     bool vdi_full_cond = (!bridge_owns_single_dsp) &&
-                                         ((ring_flags & DIJUN_AUDIO_FLAG_VDI_SPEAKER_COND) != 0u) &&
-                                         (s->volume_q20 >= 1000000u);
+                                         ((ring_flags & DIJUN_AUDIO_FLAG_VDI_SPEAKER_COND) != 0u);
                     if (!vdi_full_cond) {
                         dijun_spk_apply_dyn_peq_s16(&s->spk_dsp, stage_buf, hw_frames,
                                                     hw_sr, s->channels);
+                        uint64_t sl = dijun_spk_apply_lookahead_limiter_s16(&s->spk_dsp, stage_buf, hw_frames,
+                                                                            hw_sr, s->channels,
+                                                                            true, &blk_peak);
+                        used_lookahead = true;
+                        s->limiter_env_gain = s->spk_dsp.env_gain;
+                        if (sl > 0) ctx->stat_soft_limited_samples += sl;
+                    } else {
+                        /* Legacy VDI already applied HPF/trim + dyn_peq + lookahead soft-limiter:
+                         * enforce only non-distorting hard ceiling safety clamp so samples inside
+                         * [knee..ceiling] pass bit-exact without double-limiting. */
+                        uint64_t sl = 0u;
+                        for (size_t f = 0; f < hw_frames; f++) {
+                            int16_t *fr = stage_buf + f * s->channels;
+                            for (uint32_t c = 0; c < s->channels; c++) {
+                                const int32_t ceil_s16 = (s->channels == 2u && c == 0u)
+                                                             ? DIJUN_SPK_TOP_SOFT_CEIL_S16
+                                                             : DIJUN_SPK_SOFT_CEIL_S16;
+                                int32_t v = (int32_t)fr[c];
+                                if (v > ceil_s16) {
+                                    fr[c] = (int16_t)ceil_s16;
+                                    v = ceil_s16;
+                                    sl++;
+                                } else if (v < -ceil_s16) {
+                                    fr[c] = (int16_t)(-ceil_s16);
+                                    v = -ceil_s16;
+                                    sl++;
+                                }
+                                uint32_t av = (uint32_t)(v < 0 ? -v : v);
+                                if (av > blk_peak) blk_peak = av;
+                            }
+                        }
+                        s->limiter_env_gain = s->spk_dsp.env_gain;
+                        if (sl > 0) ctx->stat_soft_limited_samples += sl;
                     }
-                    uint64_t sl = dijun_spk_apply_lookahead_limiter_s16(&s->spk_dsp, stage_buf, hw_frames,
-                                                                        hw_sr, s->channels,
-                                                                        !vdi_full_cond, &blk_peak);
-                    if (!vdi_full_cond) used_lookahead = true;
-                    s->limiter_env_gain = s->spk_dsp.env_gain;
-                    if (sl > 0) ctx->stat_soft_limited_samples += sl;
                     if (blk_peak > ctx->stat_max_speaker_peak) ctx->stat_max_speaker_peak = blk_peak;
                 } else if (enforce_12db) {
                     /* (DEF-16): Fail-Safe Speaker Protection when CS35L43 Halo DSP
@@ -8195,15 +9354,10 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                         int32_t m = stage_buf[i] < 0 ? -stage_buf[i] : stage_buf[i];
                         if ((uint32_t)m > blk_peak) blk_peak = (uint32_t)m;
                     }
-                } else if (cur_out_route == DIJUN_AUDIO_ROUTE_DP_AUX && !dp_bit_exact) {
-                    uint64_t sl = dijun_spk_apply_lookahead_limiter_s16(&s->spk_dsp, stage_buf, hw_frames,
-                                                                        hw_sr, s->channels,
-                                                                        true, &blk_peak);
-                    used_lookahead = true;
-                    s->limiter_env_gain = s->spk_dsp.env_gain;
-                    if (sl > 0) ctx->stat_soft_limited_samples += sl;
                 } else {
-                    /* DP-1 bit-exact LPCM / Earpiece / BT pass-through */
+                    /* DP-1 (both bit-exact and non-bit-exact SRC fallback) / Earpiece / BT symmetric
+                     * pass-through: NEVER reuse the asymmetric CS35L43 speaker limiter (-8.5/-6.0 dBFS
+                     * calibrated for +5.0 dB DSP1 boost) on external DP sinks without DSP1 gain. */
                     if (cur_out_route != DIJUN_AUDIO_ROUTE_SPEAKER && s->spk_dsp.initialized) {
                         struct dijun_mute_ramp_state saved_mr = s->spk_dsp.mute_ramp;
                         dijun_spk_dsp_reset(&s->spk_dsp, hw_sr, s->channels);
@@ -8317,9 +9471,6 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                                    !(ctx->dsp_hw_verified && ctx->smartpa_protected);
                     if (cur_out_route == DIJUN_AUDIO_ROUTE_DP_AUX) {
                         refresh_dp_audio_policy_if_changed(ctx, false);
-                        pthread_mutex_lock(&ctx->profile_lock);
-                        dp_bit_exact = ctx->dp_bit_exact_lpcm;
-                        pthread_mutex_unlock(&ctx->profile_lock);
                     }
                     continue;
                 }
@@ -8429,9 +9580,6 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                                        !(ctx->dsp_hw_verified && ctx->smartpa_protected);
                         if (cur_out_route == DIJUN_AUDIO_ROUTE_DP_AUX) {
                             refresh_dp_audio_policy_if_changed(ctx, false);
-                            pthread_mutex_lock(&ctx->profile_lock);
-                            dp_bit_exact = ctx->dp_bit_exact_lpcm;
-                            pthread_mutex_unlock(&ctx->profile_lock);
                         }
                         continue;
                     }
@@ -8549,6 +9697,14 @@ static int xr_audio_commit_render_locked(struct xr_audio_ctx *ctx, struct xr_aud
                     }
                     pthread_mutex_unlock(&g_dsp_reprobe_mu);
                     if (unlocked) {
+                        if (!s->bit_perfect_active && !s->dp_bit_exact_active) {
+                            xr_audio_sync_smartpa_flags(ctx, false, false, false, &s->stream_flags);
+                            if (s->ring) {
+                                uint32_t cur_rf = __atomic_load_n(&s->ring->stream_flags, __ATOMIC_ACQUIRE);
+                                uint32_t new_rf = (cur_rf & ~DIJUN_AUDIO_FLAG_LIMITER_12DB) | DIJUN_AUDIO_FLAG_SMARTPA_OK;
+                                __atomic_store_n(&s->ring->stream_flags, new_rf, __ATOMIC_RELEASE);
+                            }
+                        }
                         pthread_mutex_lock(&ctx->profile_lock);
                         uint32_t ub_gain = ctx->eff_b_amp_gain;
                         uint32_t ut_gain = ctx->eff_t_amp_gain;
@@ -8653,6 +9809,7 @@ int xr_audio_commit_render(struct xr_audio_ctx *ctx, uint32_t stream_id,
     s->render_inflight = false;
     pthread_cond_broadcast(&ctx->render_inflight_cv);
     pthread_mutex_unlock(&ctx->stream_lock);
+    xr_audio_bt_spat_notify_route_or_mode(ctx);
     return rc;
 }
 
@@ -9946,7 +11103,7 @@ static int xr_audio_set_route_locked(struct xr_audio_ctx *ctx, uint32_t route_id
             for (size_t i = 0; i < XR_MAX_AUDIO_STREAMS; i++) {
                 struct xr_audio_stream *ps = &ctx->streams[i];
                 if (!ps->in_use || ps->is_capture) continue;
-                bool ps_dsd = xr_audio_is_dsd_stream(ps);
+                bool ps_dsd = xr_audio_stream_forbid_card0_fallback(ps);
                 bool ps_usb = xr_stream_uses_usb_out(ps);
                 bool ps_det = (!ps_usb && !ctx->mock_mode && !ps->tinyalsa_pcm && ps->usb_dac_fd < 0 && !ps_dsd);
                 if (ps_usb || ps_det) {
@@ -10218,6 +11375,9 @@ int xr_audio_set_route_ex(struct xr_audio_ctx *ctx, uint32_t route_id, uint32_t 
     __atomic_fetch_sub(&ctx->route_switch_waiters, 1u, __ATOMIC_RELEASE);
     int rc = ctx->initialized ? xr_audio_set_route_locked(ctx, route_id) : -EINVAL;
     pthread_mutex_unlock(&ctx->stream_lock);
+    if (rc == 0) {
+        xr_audio_bt_spat_notify_route_or_mode(ctx);
+    }
     return rc;
 }
 
@@ -10426,6 +11586,9 @@ int xr_audio_set_call_mode_with_route(struct xr_audio_ctx *ctx, uint32_t call_mo
     __atomic_fetch_sub(&ctx->route_switch_waiters, 1u, __ATOMIC_RELEASE);
     int rc = xr_audio_set_call_mode_with_route_locked(ctx, call_mode, route_id);
     pthread_mutex_unlock(&ctx->stream_lock);
+    if (rc == 0) {
+        xr_audio_bt_spat_notify_route_or_mode(ctx);
+    }
     return rc;
 }
 
@@ -10621,7 +11784,7 @@ int xr_audio_pre_route_mute(struct xr_audio_ctx *ctx, const struct dijun_audio_p
     return xr_audio_pre_route_mute_ex(ctx, req, NULL);
 }
 
-/* ---------------- R4P10-W6: Cross-Process BT Spatializer <-> SpatialDap Acoustic Mutex ---------------- */
+/* ---------------- R4P10-W6: Cross-Process BT Spatializer <-> spatial audio effect Acoustic Mutex ---------------- */
 
 int xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
                                      const struct dijun_audio_spatial_mutex_cfg *req,
@@ -10638,7 +11801,7 @@ int xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
                                 (cur_cmode != DIJUN_AUDIO_MODE_IN_CALL) &&
                                 (cur_cmode != DIJUN_AUDIO_MODE_IN_COMMUNICATION);
     if (want_bypass && !route_allows_spatial) {
-        /* Fail-Closed: never engage spatial audio bypass on non-BT routes or during active voice/VoIP call */
+        /* Fail-Closed: never engage spatial audio effect bypass on non-BT routes or during active voice/VoIP call */
         want_bypass = false;
     }
 

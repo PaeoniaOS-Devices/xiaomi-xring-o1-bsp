@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * xr_spatial_dap_dap.c - SpatialDap / spatial audio effect backend engine.
+ * xr_spatial_dap_dap.c - Real SpatialDap / spatial audio effect backend Engine.
  * Dynamically loads OS4.0.5.0 /vendor/lib64/soundfx/libswdapaidl.so (zero MiTEE/Keybox/DMS),
  * parses /odm/etc/spatial_dap/dax-default.xml (62,733 B) tuning parameters, and invokes exact verified
  * dap_cpdp_query_memory / dap_cpdp_query_scratch / dap_cpdp_init / dap_cpdp_prepare /

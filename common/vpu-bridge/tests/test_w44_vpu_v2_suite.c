@@ -2353,11 +2353,13 @@ static void test_bug_venc_0_to_6_all_7_checks(const char *sock_path)
         cr.width = W;
         cr.height = H;
         cr.fps = 60u;
-        cr.bitrate = 250000000u; /* Clamped to 120 Mbps! */
+        cr.bitrate = 250000000u; /* Wave C2 P1-3: >240 Mbps strictly rejected with -EINVAL */
         cr.color_format = fmt;
         cr.bit_depth = (fmt == DIJUN_VPU_FMT_P010) ? 10u : 8u;
 
         struct dijun_vpu_create_resp_v2 cresp;
+        assert(dijun_vpu_client_create_session_v2(&cli, &cr, &cresp) == -EINVAL);
+        cr.bitrate = 240000000u;
         assert(dijun_vpu_client_create_session_v2(&cli, &cr, &cresp) == 0);
         assert(cresp.hw_session_active == 1u);
 

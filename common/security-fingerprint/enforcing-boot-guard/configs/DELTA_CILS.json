@@ -1,0 +1,333 @@
+{
+  "schema": "dijun.selinux.delta_cils_registry.v1",
+  "build_id": "dijun-hmos-7.0.0.130.sp10-alpha.1-20261223-b000036",
+  "display_version": "HarmonyOS 7.0.0.130 SP10 (Alpha 1)",
+  "version_code": 10011,
+  "version_compare_key": [
+    7,
+    0,
+    0,
+    130,
+    10,
+    1,
+    0,
+    11
+  ],
+  "build_sequence": 36,
+  "supersedes_build_id": "dijun-hmos-7.0.0.130.sp10-alpha.1-20261222-b000035",
+  "key_rotation_from_b000035": true,
+  "keep_data_upgrade_from_b000035_supported": false,
+  "super_only_from_b000035_supported": false,
+  "full_5part_preserves_data_without_userdata_wipe": true,
+  "delta_cils_total": 45,
+  "repo_deltas_count": 44,
+  "repo_deltas": [
+    {
+      "label": "stage1a_omnisu_root_t7",
+      "repo_relpath": "src/omnisu/selinux/omnisu_root.cil",
+      "bytes": 19533,
+      "sha256": "0302f28dd3fce4d0a709e5bd96f30a00da3affebc8686daa7d0910255f1b12e9"
+    },
+    {
+      "label": "stage1b_face2d_track_a",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/face-auth-2d/selinux/selinux_delta_r8r10_face2d_track_a.cil",
+      "bytes": 2376,
+      "sha256": "bec93072ad5e846ab25b7dfa2111daea8a04f1f868107339f92891e652f37841"
+    },
+    {
+      "label": "stage1c_dijun_memcg",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/perf-standby/selinux/selinux_delta_r8r10_1c.cil",
+      "bytes": 568,
+      "sha256": "202b3e3a25947084d0cebd967cc3858ece58bb18769c904022f9fde6544999c7"
+    },
+    {
+      "label": "stage1d_display_als_roi",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/display-vdi/selinux/selinux_delta_r8r10_display_stage1d.cil",
+      "bytes": 1883,
+      "sha256": "0e8d9bb484d76f29305fcff767420ddccacf484de0bb0e19c09a25a5c8326bb3"
+    },
+    {
+      "label": "stage1e_ddgr_cache",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/mali-hybris-loader/selinux/selinux_delta_r8r10_ddgr_cache.cil",
+      "bytes": 5024,
+      "sha256": "56555f3dacd6fe9dcfd9d68b473688aec93d6381908924d45acf715b8c135ffb"
+    },
+    {
+      "label": "stage3a_socperf_forward",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/perf-standby/selinux/selinux_delta_r8r10_socperf_forward.cil",
+      "bytes": 1131,
+      "sha256": "537b96499297ceb90f54425a952fc37fefece5bba70fcab12d7997f71d46136e"
+    },
+    {
+      "label": "stage3b_mifind_cloud",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/mitee-find/selinux/selinux_delta_r10_mifind_cloud.cil",
+      "bytes": 2571,
+      "sha256": "15898acbda5d3f2fa073f477a4099c4f850f9cddc43dedb0d1b0907f6d2d544f"
+    },
+    {
+      "label": "stage3c_anco_p03_orphan_reap",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/anco-runtime/opt1-fusion-selinux-tests/selinux/r8r10_anco_p03_enforcing_orphan_reap.cil",
+      "bytes": 2157,
+      "sha256": "139fab08cc3c90c4d22b69fa17529c7e98652f8d2602455dc335e95b2bc659ab"
+    },
+    {
+      "label": "cam_s1_camera_provider_t2",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/camera-daemon/selinux/selinux_delta_r8r10_camera_provider.cil",
+      "bytes": 6180,
+      "sha256": "10b2c0a6ed883f475c634fddcc23b1521ed68365434c13ce8810aab5cc5b2b07"
+    },
+    {
+      "label": "wave_h1b_hw_native",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/peripherals/power-off-alarm/selinux/selinux_delta_wave_h1b_hw_native.cil",
+      "bytes": 2974,
+      "sha256": "d9a4c59e994c2fac42ad47534c26b13a464472cfe0d837dd0d639cebe86615c5"
+    },
+    {
+      "label": "wave_h1a_wallet_tsm",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/anco-opt1-s4b-uwb-ese/configs/wave_h1a_wallet_tsm_selinux_delta.cil",
+      "bytes": 5867,
+      "sha256": "5a410a5eaec271ffa117ede28157d6ee9ebf8a7aa222794c9b4e1edd0bcb76d6"
+    },
+    {
+      "label": "r8r10_idle_maint",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/perf-standby/selinux/selinux_delta_r8r10_idle_maint.cil",
+      "bytes": 1890,
+      "sha256": "5efae738875df5d97cc0c91ba7e4668cb79118f0e610d47679a10e8d0d9a969e"
+    },
+    {
+      "label": "planc7b_torch_lock",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/dijun-control-app/selinux/selinux_delta_r8r10_torch_lock.cil",
+      "bytes": 1613,
+      "sha256": "451e84f8a73ac18851ce3f110b952424f8eb2e3e91520633d6dbeb44926dc155"
+    },
+    {
+      "label": "atom7_wifi_hdi_param",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/perf-standby/selinux/selinux_delta_atom7_wifi_hdi_param.cil",
+      "bytes": 1241,
+      "sha256": "265e0fb0fe6e80d47fdaa08366abee27108cd505439dcc696fe89abc381d1eb7"
+    },
+    {
+      "label": "r8r10_newc_min",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/perf-standby/selinux/selinux_delta_r8r10_newc_min.cil",
+      "bytes": 2991,
+      "sha256": "d742891d65d7fd27e70c716bfddc63eb23643a1700960f797f6b703709222c64"
+    },
+    {
+      "label": "b000026_t1_display_aod",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000026_t1_display_aod.cil",
+      "bytes": 777,
+      "sha256": "a6a1e2014ede2f6488115068083e1ab387c7aeafc906b3125588acc97bc4d8ce"
+    },
+    {
+      "label": "b000027_t3_display_color",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/display-vdi/selinux/selinux_delta_b000027_t3_display_color.cil",
+      "bytes": 2770,
+      "sha256": "d5a212b3320945ed838f5bfbe99db979db2a1a794335f0dedc343f735f735a89"
+    },
+    {
+      "label": "b000027_t6_perf_avc",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/perf-standby/selinux/selinux_delta_b000027_t6_perf_avc.cil",
+      "bytes": 2214,
+      "sha256": "85dcb6b8969e8d771921e5e2d019d25fb5fc2ec7abfa7f76ffc275708027d16b"
+    },
+    {
+      "label": "b000028_t1_bio",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000028_t1_bio.cil",
+      "bytes": 5455,
+      "sha256": "7f1ee349be753d270c150d72401420761dd47f53cf6aee3bc27f2fd8409dac9b"
+    },
+    {
+      "label": "b000028_t2_camera",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000028_t2_camera.cil",
+      "bytes": 775,
+      "sha256": "b40168a28ac08b70e128c76b89dca07c6bd1e1c834eb37bab513b2a7b23e087f"
+    },
+    {
+      "label": "b000028_t5_gnss",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000028_t5_gnss.cil",
+      "bytes": 903,
+      "sha256": "600eefc7dd3db9cade24d97566f72fa47de90180f86739a27eff754ba1eba645"
+    },
+    {
+      "label": "b000028_t6_w49g_t2_theme_lnk_and_aod_ipc",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_w49g_t2.cil",
+      "bytes": 3102,
+      "sha256": "6a77530c0bdb8509fb30c8bfe1aa9869f7db1cc802fd16079393ad5b9c85df6d"
+    },
+    {
+      "label": "b000029_t2_location_nlp_agps",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000029_t2.cil",
+      "bytes": 2455,
+      "sha256": "5c9b60e6c50668b3a3f1d06802f8763a4439cc0146e33ccf678dca521105a07e"
+    },
+    {
+      "label": "b000029_t3_tinymix_ro",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/audio-bt-dac/selinux/selinux_delta_b000029_t3.cil",
+      "bytes": 1258,
+      "sha256": "dc28f1438fbc4dbbca01f18f522910654111efc143fb4904112d5cf6a2cbdeb5"
+    },
+    {
+      "label": "b000029_t4_oobe_bootid",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000029_t4.cil",
+      "bytes": 3579,
+      "sha256": "71355b8e9efd2ebf8e67aef085f6ef77d130bc9ac5e830ce9f52ed6dc57de6e7"
+    },
+    {
+      "label": "b000029_t5_apps_native_ui_perms",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000029_t5.cil",
+      "bytes": 4652,
+      "sha256": "022eca62b573f555e9d00b86e475851b431aaaf915b3e4b08fd408cb04808ff6"
+    },
+    {
+      "label": "b000030_gnss_full_f5_backlight",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_b000030_gnss_full.cil",
+      "bytes": 2436,
+      "sha256": "3b66d6d4940993e8f353012364941c9789f5ebf7bbf1620cbe8041cafb6e4414"
+    },
+    {
+      "label": "u1_open_batterysecret_enforcing",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/npu-oss-adapter/selinux/u1_open_batterysecret_enforcing.cil",
+      "bytes": 3627,
+      "sha256": "250d042fe476dc06de894e8eab999b902e7f96f8ce8c7db617087c254771e578"
+    },
+    {
+      "label": "b000033_d1_cam_gcb",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/camera-daemon/selinux/selinux_delta_b000033_d1_cam_gcb.cil",
+      "bytes": 1308,
+      "sha256": "035afab5af9e76692216051d376122ef2a2bfe5ebbf3e8012d649c91ba22aea9"
+    },
+    {
+      "label": "b000033_feedback_log_agent_v2",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/dijun-control-app/configs/selinux_delta_dijun_log_agent.cil",
+      "bytes": 2683,
+      "sha256": "bba6419549dc1a54e5953fae4b5c515473eafb9db0b6df5273af6f44572c49a4"
+    },
+    {
+      "label": "b000045_dijun_ctrl_omnisu_opt2a",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/dijun-control-app/configs/selinux_delta_dijun_ctrl_omnisu.cil",
+      "bytes": 2940,
+      "sha256": "7545dc7afd76cf9006b9c7a4e99aa77fe0a03af3ef1becadd9868fa2055596ec"
+    },
+    {
+      "label": "b000046_dijun_ota_daemon",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/recovery-updater/daemon/configs/selinux_delta_dijun_ota_daemon.cil",
+      "bytes": 10172,
+      "sha256": "684f435335b603a5c1033d42ade0883807c332e498650488cd901930b4aee0c1"
+    },
+    {
+      "label": "b000046_wave_l1_dp_alt",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/hmos-init-cfg/dp-alt-1a-layer/selinux/selinux_delta_wave_l1_dp_alt.cil",
+      "bytes": 1986,
+      "sha256": "008d9ce1a4da70e5b90e416185693d5ace3da066f66ad94b028b5fb61ddd7a1e"
+    },
+    {
+      "label": "b000046_paeonia_linux_container",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/paeonia-linux/selinux/paeonia_linux_container.cil",
+      "bytes": 24956,
+      "sha256": "1d6b2538933358135953e82e65ab7ef1f4020fb190561b5aca1bb58faa0b3f5b"
+    },
+    {
+      "label": "b000046_paeonia_linux_x86_jit",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/paeonia-linux/x86-overlay/selinux/paeonia_linux_x86_jit.cil",
+      "bytes": 10620,
+      "sha256": "2df862d1fd3b1e2c76fbb0df3c9cc5c6f69c3417796d49e9e9337d44964e73c3"
+    },
+    {
+      "label": "b000046_wave_h3_collab_mta",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/hmos-init-cfg/wave-h3-collab/mta/selinux/wave_h3_collab_mta.cil",
+      "bytes": 6613,
+      "sha256": "388a3622231b0b1b3e5f63e54b77aa0207c44a210dc21bf75724f3f943671993"
+    },
+    {
+      "label": "b000046_w3_bt_finder_beacon",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/peripherals/bt-finder-beacon/selinux/selinux_delta_w3_bt_finder_beacon.cil",
+      "bytes": 4575,
+      "sha256": "0c9d8a91b18ba4e1669eb2b02427e5c2e3839270bf106f670c244bcfe0ea7c7d"
+    },
+    {
+      "label": "b000046_b13_offline_ocr",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/peripherals/offline-ocr/configs/offline_ocr_selinux_delta.cil",
+      "bytes": 2498,
+      "sha256": "d944ce4d8123e06f9aaa370d2865413c6ac6b5cdc99d2f0c9753708d742456b5"
+    },
+    {
+      "label": "b000046_xpm173_step2",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/selinux_delta_xpm173_step2.cil",
+      "bytes": 2361,
+      "sha256": "c3312eb16cf5e4fb20f18c615351a7181ffdb47759100401094245c7c89f96ad"
+    },
+    {
+      "label": "b000046_u3b2_npu_oss_hpc",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/npu-oss-adapter/selinux/u3b2_npu_oss_hpc.cil",
+      "bytes": 3525,
+      "sha256": "3b88842fd9ce40a1fface29569659433fa1d81f3a8232e5a817eac29e86b8e44"
+    },
+    {
+      "label": "b000046_r3_anco_chipset_init_uds_min4",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/anco-r4p3-donor130/selinux/b000046_r3_anco_chipset_init_uds_min4.cil",
+      "bytes": 2721,
+      "sha256": "6adeb5b442fc74b2197bdb8307cdd2f90630f655cb6d9999d5586d341418d009"
+    },
+    {
+      "label": "b000046_r4_anco_fscrypt_p06_rgm_min5",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/anco-r4p3-donor130/selinux/b000046_r4_anco_fscrypt_p06_rgm_min5.cil",
+      "bytes": 3059,
+      "sha256": "96f8f5a3b8d9201a277001e9289c1f83ddf4a5eb10c3af7bf8e62ad5b274c284"
+    },
+    {
+      "label": "b000046_r5_esim_ril_connectto_min1",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/security-codesign/enforcing-boot-guard/configs/b000046_r5_esim_ril_connectto_min1.cil",
+      "bytes": 1222,
+      "sha256": "3493a6a5eb7be708c4dd312d892e80732aa4dbfb8f07a4880fe7c292fcefd3da"
+    },
+    {
+      "label": "b000046_r5_anco_ptmx_linkerconfig_min",
+      "repo_relpath": "src/xiaomi-dijun-bsp/bsp/anco-r4p3-donor130/selinux/b000046_r5_anco_ptmx_linkerconfig_min.cil",
+      "bytes": 5604,
+      "sha256": "eedcee75a98f81ced43e396cb5ebcebefa5f382f6098954a4c9035fd79102dcf"
+    }
+  ],
+  "inline_deltas": [
+    {
+      "label": "bootanim_audio_delta",
+      "description": "bootanim_audio_delta.cil (6 allow rules)"
+    }
+  ],
+  "verification": {
+    "strict_no_n_retail": {
+      "base": "371/27",
+      "post31": "371/27",
+      "delta_na": 0,
+      "delta_nx": 0,
+      "headers_sha256": "f6ce1ab13392c5411a5c9ed66a690a7603b145de31b1deca235102a887323fc6",
+      "headers_sha256_equal": true
+    },
+    "strict_no_n_dev": {
+      "base": "645/37",
+      "post31": "645/37",
+      "delta_na": 0,
+      "delta_nx": 0,
+      "headers_sha256": "dcdcbd961be903e9b207141b1f43adbba975b1e0d41b7d2642a959d5fd85c2af",
+      "headers_sha256_equal": true
+    },
+    "must_deny_87": "348/348",
+    "gcb_avtab_4variants": "76/76",
+    "u1_four_domain_sec_state_deny_4variants": "48/48",
+    "feedback_log_agent_avtab_4variants": "128/128",
+    "b34_u1_4variants": "24/24",
+    "b34_gnss_4variants": "40/40",
+    "b34_onemirror_neg_4variants": "4/4",
+    "pre_deny_flips_on_b000033": "5/5",
+    "cross_track_avtab_4variants": 4044,
+    "b000045_ctrl_omnisu_opt2a": {
+      "delta_rules": 4,
+      "strict_no_n_4variants_delta_na_nx_allowx": "0/0/0",
+      "strict_no_n_4variants_headers_sha256_equal": true,
+      "strict_no_n_4variants_unexp": 0,
+      "must_deny_87_4variants": "348/348",
+      "pos_flips_4variants": "40/40",
+      "baseline_allows_4variants": "40/40",
+      "ext_neg_denies_4variants": "124/124"
+    }
+  }
+}

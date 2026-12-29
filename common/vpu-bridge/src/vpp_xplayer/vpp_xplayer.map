@@ -1,0 +1,8 @@
+{
+  global:
+    __cfi_check;
+    dijun_vpp_*;
+    dijun_xplayer_*;
+  local:
+    *;
+};

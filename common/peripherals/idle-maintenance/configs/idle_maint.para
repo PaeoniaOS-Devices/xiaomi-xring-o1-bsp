@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Target: /vendor/etc/param/idle_maint.para (and policy copy /vendor/etc/idle_maint/idle_maint.para)
+# LOAD_PARAM_ONLY_ADD compatible; distinct namespace dijun.idle_maintd.* avoids
+# colliding with legacy oneshot dijun.idle_maint.trigger in dijun_core.para.
+# FBO/CLD sysfs paths confirmed via ufs-xring-fbo.c & OS4 xr_ufs.ko; daemon stays
+# disabled by default (enable=0), runs as unprivileged uid=system (no DAC_OVERRIDE/SYS_ADMIN),
+# and enforces 5 gates + W_OK (0200 owner check) + Fail-Closed state + fbo_send_lr_list readiness.
+# Battery anti-aging hw trigger stays 0 (SSOT xm_power write boundary).
+persist.dijun.idle_maintd.enable=0
+persist.dijun.idle_maintd.enable_fbo=1
+persist.dijun.idle_maintd.enable_cld=1
+persist.dijun.idle_maintd.enable_antiaging=1
+persist.dijun.idle_maintd.enable_prefetch=1
+dijun.idle_maintd.trigger=0
+dijun.idle_maintd.min_screen_off_sec=600
+dijun.idle_maintd.min_battery_pct=50
+dijun.idle_maintd.max_batt_temp_tc=380
+dijun.idle_maintd.max_board_temp_tc=420
+dijun.idle_maintd.max_load_x100=150
+dijun.idle_maintd.cooldown_sec=86400
+dijun.idle_maintd.abort_backoff_sec=300
+dijun.idle_maintd.prefetch_max_bytes=67108864
+dijun.idle_maintd.fbo_verified=1
+dijun.idle_maintd.cld_verified=1
+dijun.idle_maintd.antiaging_verified=0

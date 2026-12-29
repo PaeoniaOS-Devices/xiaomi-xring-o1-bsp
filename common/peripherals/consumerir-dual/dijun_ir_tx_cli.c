@@ -101,9 +101,13 @@ int main(int argc, char **argv)
     int self_test = 0;
     int serve_v1 = 0;
     int client_freqs = 0;
+    int client_caps = 0;
     int client_tx = 0;
     int client_stats = 0;
     int explicit_dev = 0;
+    int use_ex = 0;
+    struct dijun_ir_tx_params tx_params;
+    memset(&tx_params, 0, sizeof(tx_params));
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--freq") == 0 && i + 1 < argc) {
@@ -112,6 +116,35 @@ int main(int argc, char **argv)
             csv = argv[++i];
         } else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
             sock_path = argv[++i];
+        } else if (strcmp(argv[i], "--emitter") == 0 && i + 1 < argc) {
+            const char *em = argv[++i];
+            if (strcmp(em, "auto") == 0) {
+                tx_params.emitter = DIJUN_IR_EMITTER_AUTO;
+            } else if (strcmp(em, "top") == 0) {
+                tx_params.emitter = DIJUN_IR_EMITTER_TOP;
+            } else if (strcmp(em, "rear") == 0) {
+                tx_params.emitter = DIJUN_IR_EMITTER_REAR;
+            } else {
+                fprintf(stderr, "ERR invalid emitter: %s\n", em);
+                return 2;
+            }
+            use_ex = 1;
+        } else if (strcmp(argv[i], "--duty") == 0 && i + 1 < argc) {
+            long dv = strtol(argv[++i], NULL, 10);
+            if (dv < 0 || dv > 100) {
+                fprintf(stderr, "ERR invalid duty: %ld\n", dv);
+                return 2;
+            }
+            tx_params.duty_pct = (uint32_t)dv;
+            use_ex = 1;
+        } else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
+            long tv = strtol(argv[++i], NULL, 10);
+            if (tv < 0 || tv > (long)DIJUN_IR_MAX_TIMEOUT_MS) {
+                fprintf(stderr, "ERR invalid timeout-ms: %ld\n", tv);
+                return 2;
+            }
+            tx_params.timeout_ms = (uint32_t)tv;
+            use_ex = 1;
         } else if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
             explicit_dev = 1;
             (void)setenv("DIJUN_IR_SPI_DEV", argv[++i], 1);
@@ -123,14 +156,18 @@ int main(int argc, char **argv)
             serve_v1 = 1;
         } else if (strcmp(argv[i], "--client-freqs") == 0) {
             client_freqs = 1;
+        } else if (strcmp(argv[i], "--client-caps") == 0) {
+            client_caps = 1;
         } else if (strcmp(argv[i], "--client-tx") == 0) {
             client_tx = 1;
         } else if (strcmp(argv[i], "--client-stats") == 0) {
             client_stats = 1;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             puts("Usage: dijun-ir-tx [--self-test | --serve-v1 [--sock <p>] | "
-                 "--client-freqs | --client-stats | "
-                 "[--client-tx] --freq <hz> --pattern <u1,u2,...> [--dev <p>] [--lock <p>]]");
+                 "--client-freqs | --client-caps | --client-stats | "
+                 "[--client-tx] --freq <hz> --pattern <u1,u2,...> "
+                 "[--emitter auto|top|rear] [--duty 30..50] [--timeout-ms N] "
+                 "[--dev <p>] [--lock <p>]]");
             return 0;
         } else {
             fprintf(stderr, "ERR unknown arg: %s\n", argv[i]);
@@ -176,6 +213,21 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (client_caps) {
+        struct dijun_ir_capabilities caps;
+        memset(&caps, 0, sizeof(caps));
+        int rc = dijun_ir_v1_client_get_capabilities(sock_path, &caps);
+        if (rc != 0) {
+            fprintf(stderr, "ERR ir.v1 get_caps rc=%d\n", rc);
+            return 1;
+        }
+        printf("IR_V1_CAPS emitters=%u mask=0x%x default=%u freq=[%u..%u] duty=[%u..%u] burst_max_us=%u\n",
+               caps.emitter_count, caps.emitter_mask, caps.default_emitter,
+               caps.min_carrier_hz, caps.max_carrier_hz,
+               caps.min_duty_pct, caps.max_duty_pct, caps.max_burst_us);
+        return 0;
+    }
+
     if (client_stats) {
         struct dijun_ir_stats st;
         memset(&st, 0, sizeof(st));
@@ -212,12 +264,17 @@ int main(int argc, char **argv)
 
     if (client_tx || !explicit_dev) {
         uint32_t spi_bytes = 0U;
-        int rc = dijun_ir_v1_client_transmit_chan(sock_path, freq, pat, plen,
-                                                  DIJUN_IR_CHAN_CLI, &spi_bytes);
+        int rc = use_ex
+                     ? dijun_ir_v1_client_transmit_ex(sock_path, freq, pat, plen,
+                                                      DIJUN_IR_CHAN_CLI, &tx_params, &spi_bytes)
+                     : dijun_ir_v1_client_transmit_chan(sock_path, freq, pat, plen,
+                                                        DIJUN_IR_CHAN_CLI, &spi_bytes);
         if (rc == 0) {
             free(pat);
-            printf("IR_V1_TX_OK build=%s freq=%d segs=%d bytes=%u\n",
-                   DIJUN_IR_BUILD_TAG, freq, plen, spi_bytes);
+            printf("IR_V1_TX_OK build=%s freq=%d segs=%d emitter=%d duty=%u bytes=%u\n",
+                   DIJUN_IR_BUILD_TAG, freq, plen, (int)tx_params.emitter,
+                   tx_params.duty_pct ? tx_params.duty_pct : DIJUN_IR_DEFAULT_DUTY_PCT,
+                   spi_bytes);
             return 0;
         }
         if (client_tx || (rc != -ENOENT && rc != -ECONNREFUSED)) {
@@ -229,15 +286,17 @@ int main(int argc, char **argv)
 
     struct dijun_ir_encode_meta meta;
     memset(&meta, 0, sizeof(meta));
-    int rc = dijun_ir_transmit_serialized(freq, pat, plen, DIJUN_IR_CHAN_CLI, &meta);
+    int rc = dijun_ir_transmit_ex(freq, pat, plen, DIJUN_IR_CHAN_CLI,
+                                  use_ex ? &tx_params : NULL, &meta);
     free(pat);
     if (rc != 0) {
         fprintf(stderr, "ERR transmit rc=%d\n", rc);
         return 1;
     }
-    printf("IR_TX_OK build=%s freq=%d segs=%d bits=%llu period=%u high=%u bytes=%u\n",
-           DIJUN_IR_BUILD_TAG, freq, plen,
+    printf("IR_TX_OK build=%s freq=%d segs=%d emitter=%d bits=%llu period=%u high=%u duty=%.1f%% bytes=%u\n",
+           DIJUN_IR_BUILD_TAG, freq, plen, (int)tx_params.emitter,
            (unsigned long long)meta.total_bits,
-           meta.period_bits, meta.high_bits, meta.byte_len);
+           meta.period_bits, meta.high_bits,
+           (double)meta.duty_pct_x10 / 10.0, meta.byte_len);
     return 0;
 }

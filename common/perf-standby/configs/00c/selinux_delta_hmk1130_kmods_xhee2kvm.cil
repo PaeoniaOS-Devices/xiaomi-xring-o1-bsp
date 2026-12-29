@@ -1,0 +1,68 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; HMK1130-B1: Minimal Enforcing=1 SELinux delta for:
+;;   1. Isolated on-demand /dev/xhee_kvm node (dev_xhee_kvm_file; NEVER dev_kvm_file_40)
+;;   2. Non-root on-demand xhee2kvm trigger parameter (dijun_xhee2kvm_ctrl_param)
+;;      and init-only read-only feedback parameter (dijun_xhee2kvm_state_param)
+;;   3. Linux 6.18 ueventd hotplug chr_file lifecycle for reused stock .130 device types
+;;      (dev_code_decrypt_file, dev_ucollection_40, dev_dubai, dma_reclaim_device_40, hm_binder_info)
+;;
+;; Strict security invariants:
+;;   - ZERO new CAP_SYS_MODULE or system:module_load domains (reuses vendor_modprobe)
+;;   - ZERO dev_kvm_file / dev_kvm_file_40 reference or reuse
+;;   - ZERO vendor_etc_file relaxation, ZERO unlabeled, ZERO permissive, ZERO neverallow
+;;   - ZERO normal_hap / untrusted_app / anco / paeonia_linux access to dev_xhee_kvm_file,
+;;     dev_code_decrypt_file, dev_dubai, or dijun_xhee2kvm_{ctrl,state}_param:set
+;;   - ZERO write permission granted on dev_dubai (strictly read-only)
+
+;; 1. Dedicated isolated /dev/xhee_kvm device type (ueventd lifecycle + init setattr only)
+(type dev_xhee_kvm_file)
+(roletype object_r dev_xhee_kvm_file)
+(typeattributeset dev_attr (dev_xhee_kvm_file))
+(allow dev_xhee_kvm_file tmpfs_40 (filesystem (associate)))
+(allow ueventd_40 dev_xhee_kvm_file (chr_file (create getattr setattr relabelfrom relabelto unlink)))
+(allow init_40 dev_xhee_kvm_file (chr_file (getattr setattr)))
+
+;; 2. Dedicated non-root xhee2kvm on-demand control parameter (vendor.dijun.xhee2kvm.enable)
+;;    Isolated from dijun_m4_param so dijun_anco_container cannot toggle xhee2kvm.
+(type dijun_xhee2kvm_ctrl_param)
+(roletype object_r dijun_xhee2kvm_ctrl_param)
+(typeattributeset parameter_attr (dijun_xhee2kvm_ctrl_param))
+(allow dijun_xhee2kvm_ctrl_param tmpfs_40 (filesystem (associate)))
+(allow init_40 dijun_xhee2kvm_ctrl_param (parameter_service (set)))
+(allow kernel_40 dijun_xhee2kvm_ctrl_param (parameter_service (set)))
+(allow chipset_init_40 dijun_xhee2kvm_ctrl_param (parameter_service (set)))
+(allow sh_40 dijun_xhee2kvm_ctrl_param (parameter_service (set)))
+(allow hdcd_40 dijun_xhee2kvm_ctrl_param (parameter_service (set)))
+(allow dijun_ctrl_agent dijun_xhee2kvm_ctrl_param (parameter_service (set)))
+(allow sh_40 dijun_xhee2kvm_ctrl_param (file (getattr map open read)))
+(allow domain dijun_xhee2kvm_ctrl_param (file (getattr map open read)))
+
+;; 3. Init/vendor_modprobe-only read-only feedback parameters
+;;    (vendor.dijun.xhee2kvm.state, vendor.dijun.xhee2kvm.op_rc)
+;;    vendor_modprobe writes only dijun_xhee2kvm_state_param (op_rc) via paramservice
+;;    before exiting; sh_40/hdcd_40/dijun_ctrl_agent/anco/apps remain strictly DENY.
+(type dijun_xhee2kvm_state_param)
+(roletype object_r dijun_xhee2kvm_state_param)
+(typeattributeset parameter_attr (dijun_xhee2kvm_state_param))
+(allow dijun_xhee2kvm_state_param tmpfs_40 (filesystem (associate)))
+(allow init_40 dijun_xhee2kvm_state_param (parameter_service (set)))
+(allow kernel_40 dijun_xhee2kvm_state_param (parameter_service (set)))
+(allow chipset_init_40 dijun_xhee2kvm_state_param (parameter_service (set)))
+;;    On .130 silicon, /dev/unix/socket/paramservice listening peer runs in kernel_40
+;;    (matching all 16 stock vendor domains and public_common.cil paramservice clients;
+;;    omits init_40 connectto to keep developer stack public_developer.cil:135 delta_hits=0).
+(allow vendor_modprobe dijun_xhee2kvm_state_param (parameter_service (set)))
+(allow vendor_modprobe paramservice_socket_40 (sock_file (write)))
+(allow vendor_modprobe kernel_40 (unix_stream_socket (connectto)))
+(allow sh_40 dijun_xhee2kvm_state_param (file (getattr map open read)))
+(allow domain dijun_xhee2kvm_state_param (file (getattr map open read)))
+
+;; 4. Linux 6.18 ueventd hotplug device node lifecycle for reused stock .130 types
+;;    (Stock .130 already defines these types, file_contexts, consumer allow/allowx rules,
+;;     and ueventd relabelto; Linux 6.18 dynamic kmod load also needs create/getattr/setattr/
+;;     relabelfrom/unlink for ueventd node lifecycle without widening any consumer domain.)
+(allow ueventd_40 dev_code_decrypt_file (chr_file (create getattr setattr relabelfrom unlink)))
+(allow ueventd_40 dev_ucollection_40 (chr_file (create getattr setattr relabelfrom unlink)))
+(allow ueventd_40 dev_dubai (chr_file (create getattr setattr relabelfrom unlink)))
+(allow ueventd_40 dma_reclaim_device_40 (chr_file (create getattr setattr relabelfrom unlink)))
+(allow ueventd_40 hm_binder_info (chr_file (create getattr setattr relabelfrom unlink)))

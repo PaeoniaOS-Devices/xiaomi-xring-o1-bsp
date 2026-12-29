@@ -1,0 +1,37 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; b000030 GNSS Full-Blood Protocol (F5 Backlight tmpfs Minimal Delta)
+;; + b000034 real-silicon GNSS AVC closure (2 minimal rules).
+;; Registered in enforcing-boot-guard/configs/DELTA_CILS.json (31-CIL).
+;;
+;; Scope verified against vendor_common.cil:
+;;   - dijun_gnss_bridge -> dijun_wwan_dev (chr_file: getattr open read write ioctl)
+;;     already ALLOW in vendor_common.cil:10274.
+;;   - dijun_gnss_bridge -> data_vendor_40 (dir/file full RW/create/rename/unlink)
+;;     already ALLOW in vendor_common.cil:7202,7203,9380,9381,9857,9858.
+;;   - dijun_gnss_bridge -> dijun_sidecar_data_file (dir/file/sock_file)
+;;     already ALLOW in vendor_common.cil:9627,9628,9859,15744.
+;;   - dijun_sidecar_ril -> dijun_sidecar_data_file (dir: watch)
+;;     already ALLOW in vendor_common.cil:13784.
+;;   - dijun_location_engine runs in u:r:dijun_gnss_bridge:s0 (zero new rules).
+;;
+;; Minimal F5 requirement (dijun_sidecar_init mounts 64 KiB tmpfs at
+;; <root>/sys/class/leds, creates lcd-backlight/brightness, and bind-mounts
+;; /data/dijun-sidecar/data_vendor/gnss/screen_brightness):
+;;   - Zero new domains/types, zero dontaudit/typepermissive/dac_override/wildcards.
+;;   - b000034 adds:
+;;       * dijun_sidecar_ril -> dijun_sidecar_data_file (file (watch))
+;;         for gnss_daemon inotify watch on bind-mounted lcd-backlight/brightness.
+;;       * dijun_sidecar_ril -> vendor_etc_file_40 (file (getattr open read))
+;;         for dijun_gnss_sidecar_runner lstat/open/fstat/read on /vendor/etc/agps_profiles_conf2.xml
+;;         (vendor_etc_file_40:dir search intentionally NOT widened).
+;;   - dijun_gnss_bridge -> dev_null_file ioctl 0x5413 (dijun_onemirror_aod_seed
+;;     musl printf TIOCGWINSZ probe on exit=0) intentionally NOT widened.
+;;   - Exactly 5 least-privilege allow rules.
+;; ============================================================================
+
+(allow dijun_sidecar_init sysfs_leds_40 (dir (getattr open read search mounton)))
+(allow dijun_sidecar_init tmpfs_40 (dir (add_name create getattr mounton open read remove_name rmdir search setattr write)))
+(allow dijun_sidecar_init tmpfs_40 (file (create getattr mounton open read setattr write)))
+(allow dijun_sidecar_ril dijun_sidecar_data_file (file (watch)))
+(allow dijun_sidecar_ril vendor_etc_file_40 (file (getattr open read)))

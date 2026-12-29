@@ -2056,9 +2056,11 @@ static void test_r3_bare_stream_prefilter_and_tag_only(const char *wd)
     assert(pipe2(pfd, O_NONBLOCK | O_CLOEXEC) == 0);
     char chunk[16384];
     memset(chunk, 'x', sizeof(chunk));
-    chunk[sizeof(chunk) - 1U] = '\n';
-    ssize_t wr1 = write(pfd[1], chunk, sizeof(chunk));
-    assert(wr1 == (ssize_t)sizeof(chunk));
+    int _psz = fcntl(pfd[1], F_GETPIPE_SZ);
+    size_t _send_n = (_psz >= 8192 && (size_t)_psz < sizeof(chunk)) ? (size_t)_psz : sizeof(chunk);
+    chunk[_send_n - 1U] = '\n';
+    ssize_t wr1 = write(pfd[1], chunk, _send_n);
+    assert(wr1 == (ssize_t)_send_n && _send_n >= 8192U);
     hs.fd = pfd[0];
     bool beof = false;
     size_t drained = auditd_hilog_stream_read_bounded(&hs, &st, lfp, 64U, 4096U, &beof);

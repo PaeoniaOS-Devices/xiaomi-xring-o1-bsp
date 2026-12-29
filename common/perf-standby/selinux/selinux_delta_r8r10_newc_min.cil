@@ -1,0 +1,47 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Atom-NEWC-MIN-CIL: Minimal Enforcing=1 SELinux delta for verified OK-NA0 NEW-C / b23 denials
+;;
+;; Scope (6 minimal allow rules + 8 perf_daemon /proc dir:search dontaudit rules):
+;;   - Uses exact compat_40.cil attribute suffixes verified against baseline policies:
+;;     * data_mining_service is a bare type in system_common.cil with no _40 attribute
+;;       in compat_40.cil.
+;;     * dijun_xring_perf_daemon is a vendor type declared in vendor_common.cil.
+;;     * All other referenced system types use their exact _40 compat attribute.
+;;   - Strictly excludes all neverallow-blocked rules:
+;;     * The 4 vendor_etc_file dir:search rules (#3, #6a, #10, #11) hit system.cil:415
+;;       and system_developer.cil:738 (+1 neverallow) under strict NO-N secilc35 and are
+;;       excluded here without touching vendor_etc_file_violator_dir_search.
+;;     * All capability, HAP data dir, dev ioctl, root data traversal, and setattr entries
+;;       flagged during offline triage are strictly omitted.
+;;   - Zero duplicate declarations against b000023 merged vendor_common.cil.
+
+;; #5a: compiler_service reading /sys/devices/system/cpu directory (file read already granted)
+(allow compiler_service_40 sysfs_devices_system_cpu_40 (dir (read)))
+
+;; #7: init writing /proc/<pid>/oom_score_adj for game_accelerate_schedule
+;; (0 hits in Retail and Clean Dev; matches 6 pre-existing init_40 <svc> file write rules)
+(allow init_40 game_accelerate_schedule_40 (file (write)))
+
+;; #14: resource_schedule_service reverse binder call to data_mining_service
+(allow resource_schedule_service_40 data_mining_service (binder (call)))
+
+;; #15: file_system_service traversing app data directories (file getattr already granted)
+(allow file_system_service_40 sceneboard_hap_data_file_40 (dir (search)))
+(allow file_system_service_40 system_basic_hap_data_file_40 (dir (search)))
+
+;; #12 (R2 cross-atom with Atom-THERMD-PROC-AVC): init restorecon /data/vendor/thermal
+;; (relabelto for data_file/data_vendor -> dijun_thermd_data_file on first boot;
+;; getattr + relabelfrom for idempotent lgetfilecon/relabel on subsequent boots;
+;; zero setattr/write/create/file grants, zero chipset_init/typetransition expansion)
+(allow init_40 dijun_thermd_data_file (dir (getattr relabelfrom relabelto)))
+
+;; #13: silence perf_daemon /proc/<pid> dir:search audit noise on 8 unrelated system domains
+;; (zero privilege grant; AVTAB_ALLOWED remains DENY for all 8 domains)
+(dontaudit dijun_xring_perf_daemon samgr_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon param_watcher_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon hiview_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon hdf_devmgr_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon appspawn_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon bms_host_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon accessibility_40 (dir (search)))
+(dontaudit dijun_xring_perf_daemon hdcd_40 (dir (search)))

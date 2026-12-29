@@ -58,7 +58,7 @@ extern "C" char **environ;
 
 namespace {
 
-constexpr const char *kBridgeBuildTag = "r8-r10-stage1d-sensor-bridge-20261218";
+constexpr const char *kBridgeBuildTag = "r10-shub-pickup-prewarm-20261228";
 constexpr const char *kDefaultSubHalPath = "/vendor/lib64/hw/xr_sensor_hal.so";
 constexpr const char *kDefaultBridgeLogPath = "/data/vendor/sensor_bridge_diag.log";
 constexpr const char *kMirrorBridgeLogPath = "/data/vendor/dijun/sensor_bridge_diag.log";
@@ -80,12 +80,31 @@ constexpr int32_t kXrTypeBackCct       = 33171058; /* 0x01FA2672 xiaomi.sensor.b
 constexpr int32_t kXrTypeBackLightStrm = 33171085;
 constexpr int32_t kXrTypeCct           = 33171088;
 constexpr int32_t kXrTypeSar           = 33171015;
+constexpr int32_t kXrTypeNonUi         = 33171027; /* 0x01FA2653 xiaomi.sensor.nonui */
+constexpr int32_t kXrTypePickup        = 33171036; /* 0x01FA265C xiaomi.sensor.pickup (HW Wakeup pickup) */
+constexpr int32_t kXrTypeScreenDown    = 33171037; /* 0x01FA265D xiaomi.sensor.screen_down */
+constexpr int32_t kXrTypePocketMode    = 33171095; /* 0x01FA2697 xiaomi.sensor.pocket_mode */
 constexpr int32_t kXrTypeDigitalHall   = 33171101;
 constexpr int32_t kXrTypeHall          = 33171131;
+constexpr int32_t kAndroidTypeSigMotion = 17;      /* android.sensor.significant_motion */
+constexpr int32_t kAndroidTypeTilt      = 22;      /* android.sensor.tilt_detector */
+constexpr int32_t kAndroidTypePickUp    = 25;      /* android.sensor.pick_up_gesture */
+constexpr int64_t kShubPickupCooldownNs = 1500000000LL; /* 1500ms server-side anti-storm throttle */
+constexpr int64_t kShubPickupDefaultBatchNs = 20000000LL;
 
-constexpr const char *kDefaultFlickerHzPath    = "/data/vendor/dijun/flicker_hz";
-constexpr const char *kDefaultCameraActivePath = "/data/vendor/dijun/camera_active.state";
-constexpr int64_t kFlickerBatchDelayNs         = 200000000LL;  /* 200ms (5Hz; SCP computes 50-120Hz internally) */
+constexpr const char *kDefaultFlickerHzPath         = "/data/vendor/dijun/flicker_hz";
+constexpr const char *kDefaultCameraActivePath      = "/data/vendor/dijun/camera_active.state";
+constexpr const char *kDefaultAmbientCctDijunPath   = "/data/vendor/dijun/ambient_cct.state";
+constexpr const char *kDefaultAmbientCctDisplayPath = "/data/vendor/display/ambient_cct.state";
+constexpr const char *kDefaultMiDispPolicyDijunPath = "/data/vendor/dijun/mi_disp_policy.conf";
+constexpr const char *kDefaultMiDispPolicyDispPath  = "/data/vendor/display/mi_disp_policy.conf";
+constexpr uint32_t kAmbientCctMinK                  = 2500U;
+constexpr uint32_t kAmbientCctMaxK                  = 8500U;
+constexpr int64_t kAmbientCctBatchDelayNs           = 300000000LL; /* 300ms (~3.3Hz) */
+constexpr int64_t kAmbientCctMinWriteIntervalNs     = 200000000LL; /* 200ms min write spacing */
+constexpr int64_t kAmbientCctPolicyCacheNs          = 1000000000LL; /* 1s policy TTL cache */
+constexpr size_t kAmbientCctMaxPayloadBytes         = 192U;
+constexpr int64_t kFlickerBatchDelayNs              = 200000000LL;  /* 200ms (5Hz; SCP computes 50-120Hz internally) */
 constexpr int64_t kFlickerWriteMinIntervalNs   = 500000000LL;  /* 500ms write throttle */
 constexpr int64_t kFlickerRefreshIntervalNs    = 2000000000LL; /* 2.0s steady timestamp refresh */
 constexpr int64_t kFlickerCamCacheTtlNs        = 500000000LL;  /* 500ms camera_active.state cache */
@@ -207,11 +226,14 @@ constexpr float   kDefaultBacklightMax     = 16383.0f;     /* dijun panel0-backl
 constexpr const char *kDefaultActualBacklightPath = "/sys/class/backlight/panel0-backlight/actual_brightness";
 constexpr const char *kDefaultBacklightPath    = "/sys/class/backlight/panel0-backlight/brightness";
 constexpr const char *kDefaultBacklightMaxPath = "/sys/class/backlight/panel0-backlight/max_brightness";
-constexpr const char *kDefaultTorchSysfsDir    = "/sys/kernel/xrisp/xrisp_flash";
-constexpr const char *kFallbackTorchSysfsDir   = "/sys/devices/platform/18500000.xrisp_flash";
-constexpr const char *kDefaultTorchStatePath   = "/data/vendor/torch_state";
-constexpr const char *kDefaultTorchDiagLogPath = "/data/vendor/torch_diag.log";
+constexpr const char *kDefaultTorchExtPowerStatePath = "/data/vendor/dijun/torch_ext_power.state";
+constexpr const char *kDefaultTorchHwStatePath       = "/data/vendor/dijun/torch_hw.state";
+constexpr const char *kDefaultTorchBootIdPath        = "/proc/sys/kernel/random/boot_id";
+constexpr const char *kDefaultTorchStatePath         = "/data/vendor/torch_state";
+constexpr const char *kDefaultTorchDiagLogPath       = "/data/vendor/torch_diag.log";
 constexpr const char *kDefaultBaroAltPath      = "/data/vendor/gnss/baro_alt_m.txt";
+constexpr int64_t kBaroBgPollPeriodNs          = 60000000000LL; /* 60s screen-on one-shot altitude refresh */
+constexpr int64_t kBaroBgSampleTimeoutNs       = 2000000000LL;  /* 2s max wait per one-shot sample */
 
 /* R3.5.6 Dual-ALS strong-backlight contract (aligned with OS4 / .115 threshDeltaPoints):
  * Front under-display TCS3720 + LightBoled (33171111) dominate across normal indoor/dim scenes;
@@ -278,6 +300,43 @@ static int32_t MapDevOrientValToAudioDeg(float raw_val) noexcept
         return deg;
     }
     return -1;
+}
+
+/* Normalize Android SubHAL TYPE_DEVICE_ORIENTATION(27) discrete quadrant to {0,1,2,3}.
+ * Rejects non-finite values and unknown sentinel codes (e.g. 4) so DMS never sees
+ * "unknown displayOrientation 4". */
+static bool NormalizeRawDevOrientCode(float raw_val, int32_t *out_code) noexcept
+{
+    if (out_code == nullptr || !std::isfinite(raw_val) || raw_val < -1000.0f || raw_val > 1000.0f) {
+        return false;
+    }
+    const int32_t code = static_cast<int32_t>(std::lround(raw_val));
+    if (code < 0 || code > 3) {
+        return false;
+    }
+    *out_code = code;
+    return true;
+}
+
+/* Map Android SubHAL TYPE_DEVICE_ORIENTATION(27) (1=90 CCW left-earpiece, 3=270 CW right-earpiece)
+ * to HarmonyOS DMS/WMS ROTATION_* (1=90 right-earpiece cutout=[170,769], 3=270 left-earpiece
+ * cutout=[170,11]). Swap 1<->3 by default; preserve 0 and 2; clamp any invalid code to 0.
+ * Strictly NEVER applied to ACCEL(1)/GYRO(2)/MAG(6)/GRAVITY(257)/ROTV(259) or audio L/R mapping. */
+static int32_t MapDevOrientCodeForOhos(int32_t raw_code, bool swap_90_270) noexcept
+{
+    if (raw_code < 0 || raw_code > 3) {
+        return 0;
+    }
+    if (!swap_90_270) {
+        return raw_code;
+    }
+    if (raw_code == 1) {
+        return 3;
+    }
+    if (raw_code == 3) {
+        return 1;
+    }
+    return raw_code;
 }
 
 static int32_t ComputeHysteresisRotationFromGravity(float x, float y, float z, int32_t cur_deg) noexcept
@@ -487,8 +546,14 @@ struct AlsAuxHandles {
     int64_t backlight_rise_mono_ns = 0LL;
     /* Torch / xrisp_flash mutual-exclusion & post-off anti-rebound cooldown state */
     int64_t torch_poll_mono_ns = 0LL;
-    bool torch_sysfs_wo_detected = false;
-    int64_t torch_sysfs_reprobe_mono_ns = 0LL;
+    bool torch_boot_id_loaded = false;
+    char torch_boot_id[64] {};
+    bool torch_ext_obs_valid = false;
+    bool torch_ext_obs_powered = false;
+    int64_t torch_ext_obs_mono_ns = 0LL;
+    bool torch_hw_obs_valid = false;
+    bool torch_hw_obs_powered = false;
+    int64_t torch_hw_obs_mono_ns = 0LL;
     off_t torch_diag_last_size = -1;
     time_t torch_diag_last_mtime = 0;
     bool torch_diag_active = false;
@@ -499,9 +564,14 @@ struct AlsAuxHandles {
     float torch_pre_lux = kAlsDefaultColdStartLux;
     bool torch_logged_active = false;
     bool torch_logged_cooling = false;
-    /* Barometer ISA altitude snapshot throttle for indoor NLP calibration */
+    /* Barometer ISA altitude snapshot throttle & screen-on background refresh for compass/NLP */
     int64_t baro_export_mono_ns = 0LL;
     float baro_export_last_hpa = 0.0f;
+    uint32_t baro_export_seq = 0U;
+    bool baro_bg_active = false;
+    bool baro_bg_need_deact = false;
+    int64_t baro_bg_start_mono_ns = 0LL;
+    int64_t baro_bg_last_poll_mono_ns = 0LL;
     bool last_cct_lux_valid = false;
     float last_cct_lux = 0.0f;
     int64_t last_cct_lux_mono_ns = 0LL;
@@ -764,6 +834,28 @@ struct PedometerBaselineState {
     uint64_t max_emitted_steps = 0ULL;
 };
 
+struct ShubPickupSubState {
+    bool available = false;
+    int32_t handle = -1;
+    int32_t android_type = 0;
+    uint32_t flags = 0U;
+    int32_t priority = 0;
+    int64_t min_delay_ns = 0LL;
+    int64_t max_delay_ns = 0LL;
+    char name[48] {};
+    char type_as_str[48] {};
+    bool activated = false;
+    bool prox_internal_active = false;
+    bool has_emitted = false;
+    int64_t last_emit_mono_ns = 0LL;
+    uint64_t emitted_cnt = 0ULL;
+    uint64_t suppressed_prox_cnt = 0ULL;
+    uint64_t suppressed_screen_on_cnt = 0ULL;
+    uint64_t suppressed_throttle_cnt = 0ULL;
+    uint64_t ignored_value_cnt = 0ULL;
+    uint64_t dropped_sub_cnt = 0ULL;
+};
+
 struct FlickerSubState {
     int32_t flicker_handle = -1;
     uint32_t flicker_flags = 0U;
@@ -802,6 +894,29 @@ struct PendingFlickerWrite {
     size_t len = 0U;
     uint32_t seq = 0U;
     uint32_t hz = 0U;
+    uint32_t cct_k = 0U;
+    int64_t mono_ns = 0LL;
+};
+
+struct AmbientCctPubState {
+    bool front_cct_activated = false;
+    bool back_cct_activated = false;
+    int64_t policy_cache_mono_ns = 0LL;
+    bool policy_truetone_enabled = false;
+    bool has_smooth = false;
+    uint32_t smooth_cct_k = 0U;
+    uint32_t last_written_cct_k = 0U;
+    int64_t last_write_mono_ns = 0LL;
+    uint32_t write_seq = 0U;
+    uint32_t last_committed_seq = 0U;
+    bool has_committed_write = false;
+    bool valid_logged = false;
+};
+
+struct PendingAmbientCctWrite {
+    char payload[kAmbientCctMaxPayloadBytes] {};
+    size_t len = 0U;
+    uint32_t seq = 0U;
     uint32_t cct_k = 0U;
     int64_t mono_ns = 0LL;
 };
@@ -1773,13 +1888,80 @@ int32_t MapAndroidTypeToOhosId(int32_t android_type, const char *type_as_str, co
     }
 }
 
+/* Priority matcher for XRING O1 SHUB micro-amp hardware Wakeup pickup sensor.
+ * Strict Wakeup gate: (flags & 1U) == 0 NEVER matches (cannot wake AP while screen is off).
+ * Priority order:
+ *   300: xiaomi.sensor.pickup (atype=33171036) with Wakeup=1 (verified in xr_sensor_hal.so:0x4dfa8)
+ *   200: Android TYPE_PICK_UP_GESTURE (atype=25) with Wakeup=1
+ *   100: Any Wakeup=1 sensor whose typeAsString/name contains "pickup"/"pick_up" (excl. putdown)
+ *     0: Non-wakeup or non-pickup (explicitly excludes tilt=22, smd=17, pocket, nonui). */
+int32_t ScoreShubPickupCandidate(int32_t atype, const char *type_as_str,
+                                 const char *name, uint32_t flags) noexcept
+{
+    if ((flags & 1U) == 0U) {
+        return 0;
+    }
+    if (atype == kXrTypePickup ||
+        (type_as_str != nullptr && std::strcmp(type_as_str, "xiaomi.sensor.pickup") == 0)) {
+        return 300;
+    }
+    if (atype == kAndroidTypePickUp ||
+        (type_as_str != nullptr && std::strcmp(type_as_str, "android.sensor.pick_up_gesture") == 0)) {
+        return 200;
+    }
+    const bool has_pickup_kw =
+        ContainsAsciiNoCase(type_as_str, "pickup") ||
+        ContainsAsciiNoCase(type_as_str, "pick_up") ||
+        ContainsAsciiNoCase(name, "pickup") ||
+        ContainsAsciiNoCase(name, "pick_up");
+    const bool is_excluded_kw =
+        ContainsAsciiNoCase(type_as_str, "putdown") ||
+        ContainsAsciiNoCase(type_as_str, "put_down") ||
+        ContainsAsciiNoCase(name, "putdown") ||
+        ContainsAsciiNoCase(name, "put_down");
+    if (has_pickup_kw && !is_excluded_kw) {
+        return 100;
+    }
+    return 0;
+}
+
+bool IsShubPickupDiagCatalogCandidate(int32_t atype, const char *type_as_str, const char *name) noexcept
+{
+    if (atype == kXrTypePickup || atype == kAndroidTypePickUp ||
+        atype == kAndroidTypeTilt || atype == kAndroidTypeSigMotion ||
+        atype == kXrTypePocketMode || atype == kXrTypeNonUi || atype == kXrTypeScreenDown) {
+        return true;
+    }
+    return ContainsAsciiNoCase(type_as_str, "pickup") ||
+           ContainsAsciiNoCase(type_as_str, "pick_up") ||
+           ContainsAsciiNoCase(name, "pickup") ||
+           ContainsAsciiNoCase(name, "pick_up") ||
+           ContainsAsciiNoCase(name, "tilt") ||
+           ContainsAsciiNoCase(name, "pocket");
+}
+
+/* Xiaomi xiaomi.sensor.pickup (33171036) emits 1.0f=pickup, 2.0f=putdown, 0.0f=idle
+ * (xr_sensor_hal.so Pickup::handleHubEvent @ 0x4e230). Ignore putdown (2.0f) and idle (0.0f). */
+bool IsShubPickupTriggerValue(int32_t atype, float val) noexcept
+{
+    if (!IsFiniteFloat(val)) {
+        return false;
+    }
+    if (atype == kXrTypePickup) {
+        return (val >= 0.5f && val < 1.5f);
+    }
+    return (val >= 0.5f);
+}
+
 bool IsAllowedPeerUid(uid_t peer_uid) noexcept
 {
     const uid_t self_uid = ::getuid();
     return peer_uid == 0U ||       /* root */
            peer_uid == 1000U ||    /* system */
-           peer_uid == 3033U ||    /* sensor_host (.115 /system/etc/passwd) */
+           peer_uid == 1114U ||    /* face_auth_host (.130 SP10 /system/etc/passwd) */
+           peer_uid == 3033U ||    /* sensor_host (.115/.130 /system/etc/passwd) */
            peer_uid == 3035U ||    /* light_host */
+           peer_uid == 3065U ||    /* motion_host (.130 SP10 /system/etc/passwd) */
            peer_uid == 6688U ||    /* sensor SA */
            peer_uid == 7050U ||    /* light_sensor */
            peer_uid == self_uid;   /* host unit-test runner UID */
@@ -1843,6 +2025,56 @@ bool SendWireFrame(int fd, uint16_t opcode, uint16_t flags, uint32_t seq_id,
             }
         }
         break;
+    }
+    return false;
+}
+
+/* Strictly non-blocking single-shot SEQPACKET send (zero poll wait): used for async
+ * DIJUN_SENSOR_OP_PICKUP_EVENT (0x0081) so a slow/disconnected subscriber NEVER blocks
+ * HandleSubHalEvents() or the main sensor loop. */
+bool SendWireFrameNonBlocking(int fd, uint16_t opcode, uint16_t flags, uint32_t seq_id,
+                              int32_t status, const void *payload, uint32_t payload_len,
+                              int *out_errno) noexcept
+{
+    if (out_errno != nullptr) {
+        *out_errno = 0;
+    }
+    if (fd < 0 || payload_len > DIJUN_SENSOR_MAX_PAYLOAD) {
+        if (out_errno != nullptr) {
+            *out_errno = EINVAL;
+        }
+        return false;
+    }
+    struct dijun_sc_hdr24 hdr {};
+    hdr.magic = DIJUN_SC_WIRE_MAGIC;
+    hdr.version = DIJUN_SC_WIRE_VERSION;
+    hdr.subsys = DIJUN_SC_SUBSYS_SENSOR;
+    hdr.fd_count = 0U;
+    hdr.opcode = opcode;
+    hdr.flags = flags;
+    hdr.seq_id = seq_id;
+    hdr.status = status;
+    hdr.payload_len = payload_len;
+
+    struct iovec iov[2];
+    iov[0].iov_base = &hdr;
+    iov[0].iov_len = sizeof(hdr);
+    int iovcnt = 1;
+    if (payload != nullptr && payload_len > 0U) {
+        iov[1].iov_base = const_cast<void *>(payload);
+        iov[1].iov_len = payload_len;
+        iovcnt = 2;
+    }
+    struct msghdr msg {};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = static_cast<size_t>(iovcnt);
+    const ssize_t want = static_cast<ssize_t>(sizeof(hdr) + payload_len);
+    const ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n == want) {
+        return true;
+    }
+    if (out_errno != nullptr) {
+        *out_errno = (n < 0) ? errno : EAGAIN;
     }
     return false;
 }
@@ -2097,6 +2329,212 @@ bool AtomicWriteFlickerHzFile(const char *path, const char *data, size_t len, ui
     return true;
 }
 
+/*
+ * b000030 Track-2 (D5): Pure-value ambient CCT clamp/smoothing [2500..8500] K and
+ * symlink-safe atomic writer for Sidecar ambient_cct.state (zero new SELinux AVCs).
+ */
+uint32_t ClampAndSmoothAmbientCctK(float raw_cct_k, bool has_prev, uint32_t prev_k) noexcept
+{
+    if (!IsFiniteFloat(raw_cct_k) || raw_cct_k < 1000.0f || raw_cct_k > 25000.0f) {
+        return 0U; /* Fail-Closed: reject non-finite or physically impossible sample */
+    }
+    float clamped = raw_cct_k;
+    if (clamped < static_cast<float>(kAmbientCctMinK)) {
+        clamped = static_cast<float>(kAmbientCctMinK);
+    } else if (clamped > static_cast<float>(kAmbientCctMaxK)) {
+        clamped = static_cast<float>(kAmbientCctMaxK);
+    }
+    const uint32_t target = static_cast<uint32_t>(clamped + 0.5f);
+    if (!has_prev || prev_k < kAmbientCctMinK || prev_k > kAmbientCctMaxK) {
+        return target;
+    }
+    const int32_t diff = static_cast<int32_t>(target) - static_cast<int32_t>(prev_k);
+    const int32_t abs_diff = (diff >= 0) ? diff : -diff;
+    if (abs_diff < 25) {
+        return prev_k;
+    }
+    int32_t step = diff / 4;
+    if (step == 0) {
+        step = (diff > 0) ? 25 : -25;
+    } else if (step > 0 && step < 25) {
+        step = (abs_diff < 25) ? abs_diff : 25;
+    } else if (step < 0 && step > -25) {
+        step = (abs_diff < 25) ? -abs_diff : -25;
+    }
+    if (step > 250) {
+        step = 250;
+    } else if (step < -250) {
+        step = -250;
+    }
+    int32_t next = static_cast<int32_t>(prev_k) + step;
+    if (next < static_cast<int32_t>(kAmbientCctMinK)) {
+        next = static_cast<int32_t>(kAmbientCctMinK);
+    } else if (next > static_cast<int32_t>(kAmbientCctMaxK)) {
+        next = static_cast<int32_t>(kAmbientCctMaxK);
+    }
+    return static_cast<uint32_t>(next);
+}
+
+size_t FormatAmbientCctStatePayload(uint32_t cct_k, uint32_t lux, uint64_t ts_ns,
+                                    char out[kAmbientCctMaxPayloadBytes]) noexcept
+{
+    if (out == nullptr) {
+        return 0U;
+    }
+    out[0] = '\0';
+    if (cct_k < kAmbientCctMinK || cct_k > kAmbientCctMaxK) {
+        return 0U;
+    }
+    const int n = std::snprintf(out, kAmbientCctMaxPayloadBytes,
+                                "valid=1\ncct_kelvin=%u\nlux=%u\ntimestamp_ns=%llu\n",
+                                static_cast<unsigned>(cct_k),
+                                static_cast<unsigned>(lux),
+                                static_cast<unsigned long long>(ts_ns));
+    if (n > 0 && static_cast<size_t>(n) < kAmbientCctMaxPayloadBytes) {
+        return static_cast<size_t>(n);
+    }
+    out[0] = '\0';
+    return 0U;
+}
+
+bool ReadTruetonePolicyFile(const char *path, bool *out_found) noexcept
+{
+    if (out_found != nullptr) {
+        *out_found = false;
+    }
+    if (path == nullptr || path[0] != '/' || std::strstr(path, "..") != nullptr) {
+        return false;
+    }
+    int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 2048) {
+        ::close(fd);
+        return false;
+    }
+    char buf[2049] {};
+    const ssize_t n = ::read(fd, buf, static_cast<size_t>(st.st_size));
+    ::close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = '\0';
+    if (out_found != nullptr) {
+        *out_found = true;
+    }
+    char *line = buf;
+    while (line != nullptr && *line != '\0') {
+        char *nl = std::strchr(line, '\n');
+        if (nl != nullptr) {
+            *nl = '\0';
+        }
+        while (*line == ' ' || *line == '\t') {
+            ++line;
+        }
+        if (std::strncmp(line, "truetone_enable=", 16U) == 0) {
+            const char *v = line + 16U;
+            while (*v == ' ' || *v == '\t') {
+                ++v;
+            }
+            return (*v == '1');
+        }
+        line = (nl != nullptr) ? (nl + 1) : nullptr;
+    }
+    return false;
+}
+
+bool AtomicWriteAmbientCctFile(const char *path, const char *data, size_t len, uint32_t seq) noexcept
+{
+    if (path == nullptr || data == nullptr || len == 0U || len >= kAmbientCctMaxPayloadBytes) {
+        return false;
+    }
+    const size_t plen = ::strlen(path);
+    if (plen < 2U || plen >= 256U || path[0] != '/' || path[plen - 1U] == '/') {
+        return false;
+    }
+    const char *slash = ::strrchr(path, '/');
+    if (slash == nullptr || slash == path) {
+        return false;
+    }
+    const size_t dlen = static_cast<size_t>(slash - path);
+    const char *base = slash + 1;
+    const size_t blen = ::strlen(base);
+    if (blen == 0U || blen > 64U ||
+        std::strcmp(base, ".") == 0 || std::strcmp(base, "..") == 0) {
+        return false;
+    }
+    char dir_path[256] {};
+    if (dlen >= sizeof(dir_path)) {
+        return false;
+    }
+    std::memcpy(dir_path, path, dlen);
+    dir_path[dlen] = '\0';
+    if (std::strstr(dir_path, "/../") != nullptr ||
+        (dlen >= 3U && std::strcmp(dir_path + dlen - 3U, "/..") == 0)) {
+        return false;
+    }
+
+    int dirfd = ::open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) {
+        return false;
+    }
+    struct stat dst_st {};
+    if (::fstatat(dirfd, base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            ::close(dirfd);
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        ::close(dirfd);
+        return false;
+    }
+
+    char tmp_name[128] {};
+    const int tn = std::snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp.%d.%u",
+                                 base, static_cast<int>(::getpid()), seq);
+    if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmp_name)) {
+        ::close(dirfd);
+        return false;
+    }
+    int tfd = ::openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (tfd < 0) {
+        ::close(dirfd);
+        return false;
+    }
+    size_t off = 0U;
+    bool write_ok = true;
+    while (off < len) {
+        const ssize_t wr = ::write(tfd, data + off, len - off);
+        if (wr > 0) {
+            off += static_cast<size_t>(wr);
+        } else if (wr < 0 && errno == EINTR) {
+            continue;
+        } else {
+            write_ok = false;
+            break;
+        }
+    }
+    const int close_rc = ::close(tfd);
+    if (!write_ok || off != len || close_rc != 0) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+        ::close(dirfd);
+        return false;
+    }
+    if (::fstatat(dirfd, base, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dst_st.st_mode)) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+        ::close(dirfd);
+        return false;
+    }
+    const bool ok = (::renameat(dirfd, tmp_name, dirfd, base) == 0);
+    if (!ok) {
+        (void)::unlinkat(dirfd, tmp_name, 0);
+    }
+    ::close(dirfd);
+    return ok;
+}
+
 /* Callable vtable helpers for std::__1::function */
 HidlSensorListCallable *CallableClone0(HidlSensorListCallable *self) noexcept { return self; }
 void CallableClone1(HidlSensorListCallable *, HidlSensorListCallable *) noexcept {}
@@ -2169,6 +2607,55 @@ public:
         }
         NotifySim();
     }
+    bool TestBaroBgActive() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return als_aux_.baro_bg_active;
+    }
+    bool TestBaroBgNeedDeact() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return als_aux_.baro_bg_need_deact;
+    }
+    int64_t TestBaroExportMonoNs() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return als_aux_.baro_export_mono_ns;
+    }
+    void TestSetBaroSubHal(bool has_subhal, int32_t handle) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        RuntimeSensor *rs = FindSensorLocked(DIJUN_OHOS_SENSOR_BAROMETER);
+        if (rs != nullptr) {
+            rs->has_subhal = has_subhal;
+            rs->subhal_handle = handle;
+        }
+    }
+    void TestResetBaroState() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        als_aux_.baro_export_mono_ns = 0LL;
+        als_aux_.baro_export_last_hpa = 0.0f;
+        als_aux_.baro_bg_active = false;
+        als_aux_.baro_bg_need_deact = false;
+        als_aux_.baro_bg_start_mono_ns = 0LL;
+        als_aux_.baro_bg_last_poll_mono_ns = 0LL;
+    }
+    void TestWriteBaroAltSnapshot(float hpa, int64_t mono_now, bool force) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        WriteBaroAltSnapshotLocked(hpa, mono_now, force);
+    }
+    bool TestPackBaroSample(float hpa, float temp_c, int64_t mono_now,
+                            struct dijun_sensor_event_wire *out) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        RuntimeSensor *rs = FindSensorLocked(DIJUN_OHOS_SENSOR_BAROMETER);
+        if (rs == nullptr || out == nullptr) return false;
+        Event2_1Abi hev {};
+        hev.timestamp = mono_now;
+        hev.sensorType = 6;
+        hev.sensorHandle = rs->subhal_handle;
+        float vals[2] = { hpa, temp_c };
+        std::memcpy(hev.payload, vals, sizeof(vals));
+        return PackSubHalEventLocked(rs, hev, mono_now, mono_now, out);
+    }
+    void TestSyncBaroBgSnapshot() noexcept {
+        SyncBaroBgSnapshot();
+    }
     void TestSetProxNear(bool near) noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         als_aux_.prox_near = near;
@@ -2196,6 +2683,51 @@ public:
         const int64_t mono_poll = NowNs(CLOCK_MONOTONIC);
         std::lock_guard<std::mutex> lk(mu_);
         return ComputeRunLoopPollMsLocked(mono_poll);
+    }
+    void TestSetAmbientCctHandles(int32_t front_cct_h, int32_t back_cct_h) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        als_aux_.cct_handle = front_cct_h;
+        flicker_.back_cct_handle = back_cct_h;
+        RuntimeSensor *col = FindSensorLocked(DIJUN_OHOS_SENSOR_COLOR);
+        if (col != nullptr && front_cct_h >= 0) {
+            col->has_subhal = true;
+            col->subhal_handle = front_cct_h;
+        }
+    }
+    void TestResetAmbientCctPolicyCache() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        ambient_cct_.policy_cache_mono_ns = 0LL;
+        backtap_.screen_cache_mono_ns = 0LL;
+    }
+    void TestRewindAmbientCctWriteNs(int64_t delta_ns) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        ambient_cct_.last_write_mono_ns -= delta_ns;
+    }
+    void TestSyncAmbientCctSubscription() noexcept { SyncAmbientCctSubscription(); }
+    bool TestAmbientCctFrontActivated() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ambient_cct_.front_cct_activated;
+    }
+    bool TestAmbientCctBackActivated() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ambient_cct_.back_cct_activated;
+    }
+    uint32_t TestAmbientCctLastWrittenK() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ambient_cct_.last_written_cct_k;
+    }
+    bool TestAmbientCctHasCommittedWrite() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return ambient_cct_.has_committed_write;
+    }
+    bool TestIsHandleStillNeeded(int32_t h) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return IsHandleStillNeededLocked(h);
+    }
+    void TestFeedSubHalEvent(const Event2_1Abi &ev) noexcept {
+        Event2_1Abi arr[1] { ev };
+        Libcxx1VectorSpan span { arr, arr + 1, arr + 1 };
+        HandleSubHalEvents(&span);
     }
 #endif
     explicit SensorBridgeServer(const BridgeConfig &cfg) noexcept
@@ -2580,10 +3112,16 @@ public:
 
         std::vector<struct dijun_sensor_event_wire> out_frames;
         out_frames.reserve(static_cast<size_t>(count));
+        std::vector<struct dijun_sensor_event_wire> out_internal_prox_frames;
+        std::vector<Event2_1Abi> deferred_pickups;
+        std::vector<struct dijun_pickup_event_wire> out_pickups;
         const int64_t fallback_ts = NowNs(CLOCK_BOOTTIME);
         const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
         int64_t latest_imu_ts = 0LL;
         PendingFlickerWrite pending_flk {};
+        PendingAmbientCctWrite pending_cct {};
+        bool baro_bg_done = false;
+        bool pickup_need_wake_main = false;
 
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2595,6 +3133,13 @@ public:
                 }
                 const int64_t sample_ts = (hev.timestamp > 0LL) ? hev.timestamp : fallback_ts;
 
+                if (pickup_.available && pickup_.handle >= 0 && hev.sensorHandle == pickup_.handle) {
+                    /* Defer pickup evaluation until after all non-pickup events (especially Wakeup
+                     * Proximity h=29) in the same SubHAL batch have updated als_aux_.prox_near. */
+                    deferred_pickups.push_back(hev);
+                    continue;
+                }
+
                 if ((flicker_.flicker_handle >= 0 && hev.sensorHandle == flicker_.flicker_handle) ||
                     hev.sensorType == kXrTypeFlicker) {
                     if (flicker_.flicker_activated && IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
@@ -2604,11 +3149,21 @@ public:
                 }
                 if ((flicker_.back_cct_handle >= 0 && hev.sensorHandle == flicker_.back_cct_handle) ||
                     hev.sensorType == kXrTypeBackCct || hev.sensorType == kXrTypeBackCctStrm) {
-                    if (flicker_.back_cct_activated && IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
+                    if ((flicker_.back_cct_activated || ambient_cct_.back_cct_activated) &&
+                        IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
                         const uint32_t cct_k = ExtractBackCctKelvinFromPayload(hev.payload);
                         if (cct_k >= 1000U && cct_k <= 25000U) {
                             flicker_.last_cct_k = cct_k;
                             flicker_.last_cct_mono_ns = mono_now;
+                            if (ambient_cct_.back_cct_activated && !ambient_cct_.front_cct_activated) {
+                                const uint32_t cur_lux =
+                                    (als_aux_.persistent_front_valid && als_aux_.persistent_front_lux >= 0.0f)
+                                        ? static_cast<uint32_t>(als_aux_.persistent_front_lux + 0.5f)
+                                        : 0U;
+                                RecordAmbientCctSampleLocked(static_cast<float>(cct_k), cur_lux,
+                                                             static_cast<uint64_t>(sample_ts),
+                                                             mono_now, &pending_cct);
+                            }
                         }
                     }
                     continue;
@@ -2744,6 +3299,30 @@ public:
                     }
                 }
                 if (rt == nullptr) {
+                    if (als_aux_.cct_handle >= 0 && hev.sensorHandle == als_aux_.cct_handle) {
+                        float cct_vals[2] {};
+                        std::memcpy(cct_vals, hev.payload, sizeof(cct_vals));
+                        float valid_cct = 0.0f;
+                        if (IsFiniteFloat(cct_vals[0]) && cct_vals[0] >= 1000.0f && cct_vals[0] <= 25000.0f) {
+                            valid_cct = cct_vals[0];
+                        } else if (IsFiniteFloat(cct_vals[1]) && cct_vals[1] >= 1000.0f && cct_vals[1] <= 25000.0f) {
+                            valid_cct = cct_vals[1];
+                        }
+                        if (valid_cct > 0.0f) {
+                            als_aux_.last_cct_kelvin = valid_cct;
+                            als_aux_.persistent_front_cct = valid_cct;
+                            if ((ambient_cct_.front_cct_activated || ambient_cct_.policy_truetone_enabled) &&
+                                IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
+                                const uint32_t cur_lux =
+                                    (als_aux_.persistent_front_valid && als_aux_.persistent_front_lux >= 0.0f)
+                                        ? static_cast<uint32_t>(als_aux_.persistent_front_lux + 0.5f)
+                                        : 0U;
+                                RecordAmbientCctSampleLocked(valid_cct, cur_lux,
+                                                             static_cast<uint64_t>(sample_ts),
+                                                             mono_now, &pending_cct);
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -2764,12 +3343,26 @@ public:
                                       raw8[4], raw8[5], raw8[6], raw8[7]);
                     }
                     als_aux_.last_cct_lux_valid = false;
+                    float valid_cct = 0.0f;
                     if (IsFiniteFloat(cct_vals[0]) && cct_vals[0] >= 1000.0f && cct_vals[0] <= 25000.0f) {
                         als_aux_.last_cct_kelvin = cct_vals[0];
                         als_aux_.persistent_front_cct = cct_vals[0];
+                        valid_cct = cct_vals[0];
                     } else if (IsFiniteFloat(cct_vals[1]) && cct_vals[1] >= 1000.0f && cct_vals[1] <= 25000.0f) {
                         als_aux_.last_cct_kelvin = cct_vals[1];
                         als_aux_.persistent_front_cct = cct_vals[1];
+                        valid_cct = cct_vals[1];
+                    }
+                    if (valid_cct > 0.0f &&
+                        (ambient_cct_.front_cct_activated || ambient_cct_.policy_truetone_enabled) &&
+                        IsScreenOnCachedLocked(mono_now) && !als_aux_.prox_near) {
+                        const uint32_t cur_lux =
+                            (als_aux_.persistent_front_valid && als_aux_.persistent_front_lux >= 0.0f)
+                                ? static_cast<uint32_t>(als_aux_.persistent_front_lux + 0.5f)
+                                : 0U;
+                        RecordAmbientCctSampleLocked(valid_cct, cur_lux,
+                                                     static_cast<uint64_t>(sample_ts),
+                                                     mono_now, &pending_cct);
                     }
                 } else if (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
                     float pval = 5.0f;
@@ -2790,6 +3383,20 @@ public:
                             BridgeDiagLog("prox-transition near=%d hw=%d opt=%d raw=%.3f norm=%.1f",
                                           is_near ? 1 : 0, is_hw_near ? 1 : 0,
                                           als_aux_.opt_prox_near ? 1 : 0, pval, is_near ? 0.0f : 5.0f);
+                            if (!rt->enabled && pickup_.prox_internal_active) {
+                                /* Keep dual-subscribed motion clients (subscribed && pickup_subscribed)
+                                 * synced with live h=29 pocket transitions even after sensor_host
+                                 * disables PROX(12), without sending 0x0080 to sensor_host or face_auth. */
+                                struct dijun_sensor_event_wire ipw {};
+                                ipw.sensor_id = DIJUN_OHOS_SENSOR_PROXIMITY;
+                                ipw.version = 1;
+                                ipw.timestamp_ns = sample_ts;
+                                ipw.option = rt->option;
+                                ipw.mode = rt->mode;
+                                ipw.data_len = sizeof(float);
+                                ipw.values[0] = is_near ? 0.0f : 5.0f;
+                                out_internal_prox_frames.push_back(ipw);
+                            }
                             if (als_aux_.fallback_enabled) {
                                 struct dijun_sensor_event_wire fused_w {};
                                 if (MaybeBuildAuxFusedAlsLocked(hev.timestamp, fallback_ts, mono_now, &fused_w)) {
@@ -2879,16 +3486,22 @@ public:
 
                 const bool needed_for_derived =
                     NeedsSoftwareImuTriggerLocked(rt->meta.sensor_id, mono_now);
+                const bool baro_bg_need =
+                    (rt->meta.sensor_id == DIJUN_OHOS_SENSOR_BAROMETER) && als_aux_.baro_bg_active;
 
-                if (!rt->enabled && geomag_alias == nullptr && !needed_for_derived) {
+                if (!rt->enabled && geomag_alias == nullptr && !needed_for_derived && !baro_bg_need) {
                     continue;
                 }
 
                 struct dijun_sensor_event_wire w {};
                 struct dijun_sensor_event_wire opt_prox_w {};
                 bool has_opt_prox_w = false;
+                const bool prev_baro_bg = als_aux_.baro_bg_active;
                 const bool packed = PackSubHalEventLocked(rt, hev, fallback_ts, mono_now, &w,
                                                           &opt_prox_w, &has_opt_prox_w);
+                if (prev_baro_bg && !als_aux_.baro_bg_active) {
+                    baro_bg_done = true;
+                }
                 if (has_opt_prox_w) {
                     out_frames.push_back(opt_prox_w);
                 }
@@ -2949,6 +3562,9 @@ public:
                     AppendSoftwareDerivedEventsLocked(rt->meta.sensor_id, sample_ts, mono_now, &out_frames);
                 }
             }
+            for (const auto &phev : deferred_pickups) {
+                HandleShubPickupEventLocked(phev, mono_now, &out_pickups, &pickup_need_wake_main);
+            }
         }
 
         bool need_wake_loops = false;
@@ -2956,7 +3572,8 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             const bool screen_on = IsScreenOnCachedLocked(mono_now);
-            if (runloop_screen_known_ && screen_on != runloop_screen_on_) {
+            if ((runloop_screen_known_ && screen_on != runloop_screen_on_) ||
+                baro_bg_done || pickup_need_wake_main) {
                 need_wake_main = true;
             }
             const RuntimeSensor *als_rt = FindSensorLocked(DIJUN_OHOS_SENSOR_AMBIENT_LIGHT);
@@ -2982,8 +3599,17 @@ public:
         for (const auto &ev : out_frames) {
             BroadcastEvent(ev);
         }
+        for (const auto &ipw : out_internal_prox_frames) {
+            BroadcastInternalProxToPickupClients(ipw);
+        }
+        for (const auto &pev : out_pickups) {
+            BroadcastPickupEvent(pev);
+        }
         if (pending_flk.len > 0U) {
             WriteFlickerHzUnlocked(pending_flk);
+        }
+        if (pending_cct.len > 0U) {
+            WriteAmbientCctStateUnlocked(pending_cct);
         }
         FlushPendingBackTapAt(latest_imu_ts > 0LL ? latest_imu_ts : fallback_ts);
         if (need_wake_main) {
@@ -3245,12 +3871,15 @@ public:
                 }
             }
             if (flicker_.back_cct_handle >= 0 && flicker_.back_cct_activated != want) {
-                need_cct = true;
-                cct_en = want;
-                cct_h = flicker_.back_cct_handle;
-                cct_batch_ns = ClampFlickerBatchNs(flicker_.back_cct_min_delay_ns,
-                                                   flicker_.back_cct_max_delay_ns);
+                const bool keep_for_ambient = (!want && ambient_cct_.back_cct_activated);
                 flicker_.back_cct_activated = want;
+                if (!keep_for_ambient) {
+                    need_cct = true;
+                    cct_en = want;
+                    cct_h = flicker_.back_cct_handle;
+                    cct_batch_ns = ClampFlickerBatchNs(flicker_.back_cct_min_delay_ns,
+                                                       flicker_.back_cct_max_delay_ns);
+                }
             }
         }
         if (need_flk && flk_h >= 0) {
@@ -3280,6 +3909,204 @@ public:
             }
             BridgeDiagLog("back-cct-activate h=%d en=%d batch_ns=%lld rc=%d",
                           cct_h, cct_en ? 1 : 0, static_cast<long long>(cct_batch_ns), rc);
+        }
+    }
+
+    bool QueryTruetonePolicyEnabledCachedLocked(int64_t mono_now) noexcept
+    {
+        if (ambient_cct_.policy_cache_mono_ns > 0LL && mono_now >= ambient_cct_.policy_cache_mono_ns &&
+            (mono_now - ambient_cct_.policy_cache_mono_ns) < kAmbientCctPolicyCacheNs) {
+            return ambient_cct_.policy_truetone_enabled;
+        }
+        ambient_cct_.policy_cache_mono_ns = mono_now;
+        const char *env_p = ::getenv("DIJUN_MI_DISP_POLICY_PATH");
+        bool found = false;
+        bool en = false;
+        if (env_p != nullptr && env_p[0] == '/') {
+            en = ReadTruetonePolicyFile(env_p, &found);
+        } else {
+            en = ReadTruetonePolicyFile(kDefaultMiDispPolicyDispPath, &found);
+            if (!found) {
+                en = ReadTruetonePolicyFile(kDefaultMiDispPolicyDijunPath, &found);
+            }
+        }
+        ambient_cct_.policy_truetone_enabled = found ? en : false;
+        return ambient_cct_.policy_truetone_enabled;
+    }
+
+    bool ShouldActivateAmbientCctLocked(int64_t mono_now) noexcept
+    {
+        if (!IsScreenOnCachedLocked(mono_now) || als_aux_.prox_near) {
+            return false;
+        }
+        return QueryTruetonePolicyEnabledCachedLocked(mono_now);
+    }
+
+    void RecordAmbientCctSampleLocked(float raw_cct_k, uint32_t lux, uint64_t sample_ts_ns,
+                                      int64_t mono_now, PendingAmbientCctWrite *out) noexcept
+    {
+        if (out == nullptr) {
+            return;
+        }
+        const uint32_t smoothed = ClampAndSmoothAmbientCctK(
+            raw_cct_k, ambient_cct_.has_smooth, ambient_cct_.smooth_cct_k);
+        if (smoothed < kAmbientCctMinK || smoothed > kAmbientCctMaxK) {
+            return;
+        }
+        ambient_cct_.has_smooth = true;
+        ambient_cct_.smooth_cct_k = smoothed;
+
+        if (ambient_cct_.has_committed_write) {
+            if (smoothed == ambient_cct_.last_written_cct_k) {
+                return;
+            }
+            if (ambient_cct_.last_write_mono_ns > 0LL && mono_now >= ambient_cct_.last_write_mono_ns &&
+                (mono_now - ambient_cct_.last_write_mono_ns) < kAmbientCctMinWriteIntervalNs) {
+                return;
+            }
+        }
+        char buf[kAmbientCctMaxPayloadBytes] {};
+        const size_t len = FormatAmbientCctStatePayload(smoothed, lux, sample_ts_ns, buf);
+        if (len == 0U) {
+            return;
+        }
+        ambient_cct_.write_seq++;
+        std::memcpy(out->payload, buf, len + 1U);
+        out->len = len;
+        out->seq = ambient_cct_.write_seq;
+        out->cct_k = smoothed;
+        out->mono_ns = mono_now;
+    }
+
+    void WriteAmbientCctStateUnlocked(const PendingAmbientCctWrite &pw) noexcept
+    {
+        const char *env_path = ::getenv("DIJUN_AMBIENT_CCT_STATE_PATH");
+        bool wrote = false;
+        {
+            std::lock_guard<std::mutex> iolk(ambient_cct_io_mu_);
+            if (ambient_cct_has_last_io_seq_ &&
+                static_cast<int32_t>(pw.seq - ambient_cct_last_io_seq_) <= 0) {
+                return;
+            }
+            if (env_path != nullptr && env_path[0] == '/') {
+                wrote = AtomicWriteAmbientCctFile(env_path, pw.payload, pw.len, pw.seq);
+            } else {
+                const bool w_dijun = AtomicWriteAmbientCctFile(
+                    kDefaultAmbientCctDijunPath, pw.payload, pw.len, pw.seq);
+                struct stat dst_dir {};
+                bool w_disp = false;
+                if (::lstat("/data/vendor/display", &dst_dir) == 0 && S_ISDIR(dst_dir.st_mode)) {
+                    w_disp = AtomicWriteAmbientCctFile(
+                        kDefaultAmbientCctDisplayPath, pw.payload, pw.len, pw.seq);
+                }
+                wrote = (w_dijun || w_disp);
+            }
+            if (wrote) {
+                ambient_cct_last_io_seq_ = pw.seq;
+                ambient_cct_has_last_io_seq_ = true;
+            }
+        }
+        if (wrote) {
+            bool log_first = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ambient_cct_.has_committed_write ||
+                    static_cast<int32_t>(pw.seq - ambient_cct_.last_committed_seq) > 0) {
+                    ambient_cct_.last_written_cct_k = pw.cct_k;
+                    ambient_cct_.last_write_mono_ns = pw.mono_ns;
+                    ambient_cct_.last_committed_seq = pw.seq;
+                    ambient_cct_.has_committed_write = true;
+                    if (!ambient_cct_.valid_logged) {
+                        ambient_cct_.valid_logged = true;
+                        log_first = true;
+                    }
+                }
+            }
+            if (log_first) {
+                BridgeDiagLog("ambient-cct-state-commit cct=%uK bytes=%zu",
+                              static_cast<unsigned>(pw.cct_k), pw.len);
+            }
+        }
+    }
+
+    void SyncAmbientCctSubscription() noexcept
+    {
+        if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
+            return;
+        }
+        std::lock_guard<std::mutex> synclk(ambient_cct_sync_mu_);
+        bool need_front = false;
+        bool front_en = false;
+        int32_t front_h = -1;
+
+        bool need_back = false;
+        bool back_en = false;
+        int32_t back_h = -1;
+
+        const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool want = ShouldActivateAmbientCctLocked(mono_now);
+            const bool use_front = (als_aux_.cct_handle >= 0);
+            const bool want_front = (want && use_front);
+            const bool want_back = (want && !use_front && flicker_.back_cct_handle >= 0);
+
+            if (als_aux_.cct_handle >= 0 && ambient_cct_.front_cct_activated != want_front) {
+                front_h = als_aux_.cct_handle;
+                const bool was_needed = IsHandleStillNeededLocked(front_h);
+                ambient_cct_.front_cct_activated = want_front;
+                const bool now_needed = IsHandleStillNeededLocked(front_h);
+                if (want_front && !was_needed) {
+                    need_front = true;
+                    front_en = true;
+                } else if (!want_front && !now_needed) {
+                    need_front = true;
+                    front_en = false;
+                }
+            }
+            if (flicker_.back_cct_handle >= 0 && ambient_cct_.back_cct_activated != want_back) {
+                back_h = flicker_.back_cct_handle;
+                const bool was_shared = flicker_.back_cct_activated;
+                ambient_cct_.back_cct_activated = want_back;
+                if (want_back && !was_shared) {
+                    need_back = true;
+                    back_en = true;
+                } else if (!want_back && !was_shared) {
+                    need_back = true;
+                    back_en = false;
+                }
+            }
+            if (!want) {
+                ambient_cct_.has_smooth = false;
+            }
+        }
+        if (need_front && front_h >= 0) {
+            if (front_en) {
+                (void)CallSubHalBatch(front_h, kAmbientCctBatchDelayNs, 0LL);
+            }
+            const int32_t rc = CallSubHalActivate(front_h, front_en);
+            if (rc != 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (als_aux_.cct_handle == front_h) {
+                    ambient_cct_.front_cct_activated = !front_en;
+                }
+            }
+            BridgeDiagLog("ambient-cct-front-activate h=%d en=%d rc=%d",
+                          front_h, front_en ? 1 : 0, rc);
+        }
+        if (need_back && back_h >= 0) {
+            if (back_en) {
+                (void)CallSubHalBatch(back_h, kAmbientCctBatchDelayNs, 0LL);
+            }
+            const int32_t rc = CallSubHalActivate(back_h, back_en);
+            if (rc != 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (flicker_.back_cct_handle == back_h) {
+                    ambient_cct_.back_cct_activated = !back_en;
+                }
+            }
+            BridgeDiagLog("ambient-cct-back-activate h=%d en=%d rc=%d",
+                          back_h, back_en ? 1 : 0, rc);
         }
     }
 
@@ -5757,83 +6584,279 @@ public:
         als_aux_.torch_diag_off_mono_ns = latest_off_ns;
     }
 
-    /* Unified Torch / xrisp_flash mutual-exclusion & post-off cooldown check:
-     *   Layer 1: Readable xrisp_flash sysfs (xrisp_flash_torch_en / xrisp_flash_power, env DIJUN_TORCH_SYSFS_DIR)
-     *   Layer 2: Explicit torch state file (DIJUN_TORCH_STATE_PATH / /data/vendor/torch_state)
-     *   Layer 3: Live /data/vendor/torch_diag.log tail (handles write-only stock xrisp_flash sysfs!) */
-    bool IsTorchSuppressedLocked(int64_t mono_now, bool *out_active = nullptr, bool *out_cooling = nullptr) noexcept
+    static bool ParseKvLineI64(const char *buf, const char *key, int64_t *out_val) noexcept
+    {
+        char vbuf[32] {};
+        if (!ParseKvLineStr(buf, key, vbuf, sizeof(vbuf))) {
+            return false;
+        }
+        char *endp = nullptr;
+        errno = 0;
+        long long lv = ::strtoll(vbuf, &endp, 10);
+        if (endp == vbuf || errno != 0) {
+            return false;
+        }
+        *out_val = static_cast<int64_t>(lv);
+        return true;
+    }
+
+    static bool ParseKvLineStr(const char *buf, const char *key, char *out, size_t cap) noexcept
+    {
+        if (buf == nullptr || key == nullptr || out == nullptr || cap < 2U) {
+            return false;
+        }
+        const size_t klen = std::strlen(key);
+        const char *p = buf;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            const char *eol = std::strchr(p, '\n');
+            const size_t llen = (eol != nullptr) ? static_cast<size_t>(eol - p) : std::strlen(p);
+            if (llen > klen + 1U && std::strncmp(p, key, klen) == 0 && p[klen] == '=') {
+                const char *v = p + klen + 1U;
+                size_t vlen = llen - (klen + 1U);
+                while (vlen > 0U && (v[vlen - 1U] == '\r' || v[vlen - 1U] == ' ' || v[vlen - 1U] == '\t')) {
+                    --vlen;
+                }
+                while (vlen > 0U && (*v == ' ' || *v == '\t')) {
+                    ++v;
+                    --vlen;
+                }
+                if (vlen >= cap) {
+                    vlen = cap - 1U;
+                }
+                std::memcpy(out, v, vlen);
+                out[vlen] = '\0';
+                return true;
+            }
+            if (eol == nullptr) {
+                break;
+            }
+            p = eol + 1;
+        }
+        return false;
+    }
+
+    static bool ParseKvLineBool(const char *buf, const char *key, bool *out_val) noexcept
+    {
+        char vbuf[32] {};
+        if (!ParseKvLineStr(buf, key, vbuf, sizeof(vbuf))) {
+            return false;
+        }
+        if (std::strcmp(vbuf, "1") == 0 || std::strcmp(vbuf, "true") == 0 ||
+            std::strcmp(vbuf, "on") == 0 || std::strcmp(vbuf, "ON") == 0) {
+            *out_val = true;
+            return true;
+        }
+        if (std::strcmp(vbuf, "0") == 0 || std::strcmp(vbuf, "false") == 0 ||
+            std::strcmp(vbuf, "off") == 0 || std::strcmp(vbuf, "OFF") == 0) {
+            *out_val = false;
+            return true;
+        }
+        char *endp = nullptr;
+        long lv = ::strtol(vbuf, &endp, 10);
+        if (endp != vbuf) {
+            *out_val = (lv > 0L);
+            return true;
+        }
+        return false;
+    }
+
+    const char *GetCurrentBootIdLocked() noexcept
+    {
+        const char *env_bid = ::getenv("DIJUN_TORCH_BOOT_ID_PATH");
+        const bool env_override = (env_bid != nullptr && env_bid[0] != '\0');
+        if (!als_aux_.torch_boot_id_loaded || env_override) {
+            als_aux_.torch_boot_id[0] = '\0';
+            char raw[64] {};
+            if (TryReadSmallText(env_override ? env_bid : kDefaultTorchBootIdPath, raw, sizeof(raw), nullptr)) {
+                size_t n = std::strlen(raw);
+                while (n > 0U && (raw[n - 1U] == '\n' || raw[n - 1U] == '\r' || raw[n - 1U] == ' ')) {
+                    raw[--n] = '\0';
+                }
+                std::snprintf(als_aux_.torch_boot_id, sizeof(als_aux_.torch_boot_id), "%s", raw);
+            }
+            if (!env_override) {
+                als_aux_.torch_boot_id_loaded = true;
+            }
+        }
+        return als_aux_.torch_boot_id;
+    }
+
+    /* Unified Torch mutual-exclusion & post-off cooldown check (b000029 Track 4):
+     *   Stock XRING kernel xrisp_flash_core.c:485 sysfs nodes have show == NULL (write-only),
+     *   so production code NEVER relies on default xrisp_flash sysfs reads.
+     *   Layer 1 (Authoritative Dual-Source):
+     *     - /data/vendor/dijun/torch_ext_power.state (dijun_torch_ext_state.h:68, CameraDaemon/torch_bridge)
+     *     - /data/vendor/dijun/torch_hw.state        (dijun_ctrl_agent.c:2980, QuickTile/ControlApp + boot_id guard)
+     *     With race arbitration: if power_owner=system and newer torch_ext_power.state already reports powered=0,
+     *     enter cooldown immediately instead of sticking on a lagged torch_hw.state.
+     *   Layer 2 (Compat / test overrides):
+     *     - DIJUN_TORCH_STATE_PATH (/data/vendor/torch_state)
+     *     - DIJUN_TORCH_SYSFS_DIR (ONLY when explicitly exported in env by host tests)
+     *   Layer 3 (Compat):
+     *     - Live /data/vendor/torch_diag.log tail */
+    bool IsTorchSuppressedLocked(int64_t mono_now, bool *out_active = nullptr,
+                                 bool *out_cooling = nullptr, bool force_reprobe = false) noexcept
     {
         const int64_t poll_ttl = ResolveTorchPollTtlNs();
         const int64_t cool_ns = ResolveTorchCooldownNs();
-        if (poll_ttl <= 0LL || als_aux_.torch_poll_mono_ns <= 0LL ||
+        if (force_reprobe || poll_ttl <= 0LL || als_aux_.torch_poll_mono_ns <= 0LL ||
             (mono_now - als_aux_.torch_poll_mono_ns) < 0LL ||
             (mono_now - als_aux_.torch_poll_mono_ns) >= poll_ttl) {
             als_aux_.torch_poll_mono_ns = mono_now;
 
-            bool sysfs_active = false;
+            bool ext_present = false;
+            bool ext_powered = false;
+            bool ext_has_mono = false;
+            int64_t ext_mono_ms = 0LL;
+
+            bool hw_present = false;
+            bool hw_powered = false;
+            bool hw_owner_system = false;
+            bool hw_has_mono = false;
+            int64_t hw_mono_ms = 0LL;
+
             bool state_active = false;
+            bool sysfs_active = false;
             const char *active_src = "none";
+            const char *cur_bid = GetCurrentBootIdLocked();
 
-            /* Layer 1: Sysfs xrisp_flash_torch_en / xrisp_flash_power (when readable) */
-            const bool env_sysfs_set = (::getenv("DIJUN_TORCH_SYSFS_DIR") != nullptr);
-            if (!als_aux_.torch_sysfs_wo_detected || env_sysfs_set ||
-                (mono_now - als_aux_.torch_sysfs_reprobe_mono_ns) >= 10000000000LL) {
-                als_aux_.torch_sysfs_reprobe_mono_ns = mono_now;
-                const char *sdir = ::getenv("DIJUN_TORCH_SYSFS_DIR");
-                if (sdir == nullptr || sdir[0] == '\0') {
-                    sdir = (::access(kDefaultTorchSysfsDir, F_OK) == 0) ? kDefaultTorchSysfsDir : kFallbackTorchSysfsDir;
-                }
-                char p_en[256] {};
-                char p_pw[256] {};
-                std::snprintf(p_en, sizeof(p_en), "%s/xrisp_flash_torch_en", sdir);
-                std::snprintf(p_pw, sizeof(p_pw), "%s/xrisp_flash_power", sdir);
-                char tbuf[128] {};
-                int err_en = 0;
-                int err_pw = 0;
-                bool rd_en = TryReadSmallText(p_en, tbuf, sizeof(tbuf), &err_en);
-                if (rd_en) {
-                    als_aux_.torch_sysfs_wo_detected = false;
-                    if (ParseTorchEnText(tbuf)) {
-                        sysfs_active = true;
-                        active_src = "sysfs_torch_en";
-                    }
-                }
-                if (!sysfs_active) {
-                    bool rd_pw = TryReadSmallText(p_pw, tbuf, sizeof(tbuf), &err_pw);
-                    if (rd_pw) {
-                        als_aux_.torch_sysfs_wo_detected = false;
-                        if (ParseTorchPowerText(tbuf)) {
-                            sysfs_active = true;
-                            active_src = "sysfs_power";
+            /* Layer 1a: /data/vendor/dijun/torch_ext_power.state (dijun_torch_ext_state.h:68)
+             * Enforces cross-reboot boot_id stale guard and reads CLOCK_MONOTONIC mono_ms
+             * (zero wall-clock st_mtim dependency). */
+            const char *ext_path = ::getenv("DIJUN_TORCH_EXT_POWER_STATE_PATH");
+            if (ext_path == nullptr || ext_path[0] == '\0') {
+                ext_path = kDefaultTorchExtPowerStatePath;
+            }
+            char ext_buf[256] {};
+            if (TryReadSmallText(ext_path, ext_buf, sizeof(ext_buf), nullptr)) {
+                bool parsed_pw = false;
+                if (ParseKvLineBool(ext_buf, "powered", &parsed_pw)) {
+                    char file_bid[64] {};
+                    const bool has_bid = ParseKvLineStr(ext_buf, "boot_id", file_bid, sizeof(file_bid));
+                    bool boot_stale = false;
+                    if (cur_bid != nullptr && cur_bid[0] != '\0') {
+                        if (!has_bid || file_bid[0] == '\0' || std::strcmp(file_bid, cur_bid) != 0) {
+                            boot_stale = true;
                         }
-                    } else if (!rd_en && (err_en == EIO || err_en == EACCES) &&
-                               (err_pw == EIO || err_pw == EACCES)) {
-                        als_aux_.torch_sysfs_wo_detected = true;
+                    }
+                    ext_has_mono = (!boot_stale) && ParseKvLineI64(ext_buf, "mono_ms", &ext_mono_ms);
+                    ext_present = !boot_stale;
+                    ext_powered = (!boot_stale) && parsed_pw;
+                }
+            }
+
+            /* Layer 1b: /data/vendor/dijun/torch_hw.state (dijun_ctrl_agent.c:2980)
+             * Enforces cross-reboot boot_id stale guard and reads CLOCK_MONOTONIC mono_ms. */
+            const char *hw_path = ::getenv("DIJUN_TORCH_HW_STATE_PATH");
+            if (hw_path == nullptr || hw_path[0] == '\0') {
+                hw_path = kDefaultTorchHwStatePath;
+            }
+            char hw_buf[512] {};
+            if (TryReadSmallText(hw_path, hw_buf, sizeof(hw_buf), nullptr)) {
+                bool parsed_hw_pw = false;
+                if (ParseKvLineBool(hw_buf, "hw_powered", &parsed_hw_pw)) {
+                    char file_bid[64] {};
+                    char owner_buf[32] {};
+                    const bool has_bid = ParseKvLineStr(hw_buf, "boot_id", file_bid, sizeof(file_bid));
+                    bool boot_stale = false;
+                    if (cur_bid != nullptr && cur_bid[0] != '\0') {
+                        if (!has_bid || file_bid[0] == '\0' || std::strcmp(file_bid, cur_bid) != 0) {
+                            boot_stale = true;
+                        }
+                    }
+                    if (ParseKvLineStr(hw_buf, "power_owner", owner_buf, sizeof(owner_buf)) &&
+                        std::strcmp(owner_buf, "system") == 0) {
+                        hw_owner_system = true;
+                    }
+                    hw_has_mono = (!boot_stale) && ParseKvLineI64(hw_buf, "mono_ms", &hw_mono_ms);
+                    hw_present = !boot_stale;
+                    hw_powered = (!boot_stale) && parsed_hw_pw;
+                }
+            }
+
+            /* Track in-process CLOCK_MONOTONIC observation transitions as fallback if mono_ms absent. */
+            if (!als_aux_.torch_ext_obs_valid || als_aux_.torch_ext_obs_powered != ext_powered) {
+                als_aux_.torch_ext_obs_valid = ext_present;
+                als_aux_.torch_ext_obs_powered = ext_powered;
+                als_aux_.torch_ext_obs_mono_ns = mono_now;
+            }
+            if (!als_aux_.torch_hw_obs_valid || als_aux_.torch_hw_obs_powered != hw_powered) {
+                als_aux_.torch_hw_obs_valid = hw_present;
+                als_aux_.torch_hw_obs_powered = hw_powered;
+                als_aux_.torch_hw_obs_mono_ns = mono_now;
+            }
+
+            /* Wall-clock-immune monotonic race arbitration (ZERO st_mtim usage):
+             * if CameraDaemon already turned system torch OFF cleanly (torch_ext_power.state
+             * powered=0 with monotonic timestamp >= system-owned torch_hw.state), enter post-off
+             * cooldown immediately even if NTP/RTC wall clock jumped backwards. */
+            if (hw_present && hw_powered && hw_owner_system &&
+                ext_present && !ext_powered) {
+                bool ext_is_newer = false;
+                if (ext_has_mono && hw_has_mono) {
+                    ext_is_newer = (ext_mono_ms >= hw_mono_ms);
+                } else {
+                    ext_is_newer = (als_aux_.torch_ext_obs_mono_ns >= als_aux_.torch_hw_obs_mono_ns);
+                }
+                if (ext_is_newer) {
+                    hw_powered = false;
+                }
+            }
+
+            const bool dual_active = ext_powered || hw_powered;
+            if (ext_powered && hw_powered) {
+                active_src = "dual_ext_hw";
+            } else if (ext_powered) {
+                active_src = "ext_power_state";
+            } else if (hw_powered) {
+                active_src = "torch_hw_state";
+            }
+
+            /* Layer 2a: Legacy explicit torch state file (compat for host tests) */
+            if (!dual_active) {
+                const char *st_path = ::getenv("DIJUN_TORCH_STATE_PATH");
+                if (st_path == nullptr || st_path[0] == '\0') {
+                    st_path = kDefaultTorchStatePath;
+                }
+                char sbuf[64] {};
+                if (TryReadSmallText(st_path, sbuf, sizeof(sbuf), nullptr)) {
+                    if (ParseTorchPowerText(sbuf)) {
+                        state_active = true;
+                        active_src = "state_file";
                     }
                 }
             }
 
-            /* Layer 2: Explicit torch state file (if present) */
-            const char *st_path = ::getenv("DIJUN_TORCH_STATE_PATH");
-            if (st_path == nullptr || st_path[0] == '\0') {
-                st_path = kDefaultTorchStatePath;
-            }
-            char sbuf[64] {};
-            if (TryReadSmallText(st_path, sbuf, sizeof(sbuf), nullptr)) {
-                if (ParseTorchPowerText(sbuf)) {
-                    state_active = true;
-                    active_src = "state_file";
+            /* Layer 2b: Test-only DIJUN_TORCH_SYSFS_DIR override (NEVER poll stock WO xrisp_flash sysfs) */
+            if (!dual_active && !state_active) {
+                const char *sdir = ::getenv("DIJUN_TORCH_SYSFS_DIR");
+                if (sdir != nullptr && sdir[0] != '\0') {
+                    char p_en[256] {};
+                    char p_pw[256] {};
+                    std::snprintf(p_en, sizeof(p_en), "%s/xrisp_flash_torch_en", sdir);
+                    std::snprintf(p_pw, sizeof(p_pw), "%s/xrisp_flash_power", sdir);
+                    char tbuf[128] {};
+                    if (TryReadSmallText(p_en, tbuf, sizeof(tbuf), nullptr) && ParseTorchEnText(tbuf)) {
+                        sysfs_active = true;
+                        active_src = "env_sysfs_torch_en";
+                    } else if (TryReadSmallText(p_pw, tbuf, sizeof(tbuf), nullptr) && ParseTorchPowerText(tbuf)) {
+                        sysfs_active = true;
+                        active_src = "env_sysfs_power";
+                    }
                 }
             }
 
-            /* Layer 3: Live torch_diag.log tail (works on write-only stock kernel) */
+            /* Layer 3: Live torch_diag.log tail fallback */
             PollTorchDiagLogLocked(mono_now);
-            if (!sysfs_active && !state_active && als_aux_.torch_diag_active) {
+            if (!dual_active && !state_active && !sysfs_active && als_aux_.torch_diag_active) {
                 active_src = "torch_diag";
             }
 
             const bool prev_active = als_aux_.torch_active;
-            const bool now_active = sysfs_active || state_active || als_aux_.torch_diag_active;
+            const bool now_active = dual_active || state_active || sysfs_active || als_aux_.torch_diag_active;
             if (now_active) {
                 if (!prev_active) {
                     const float pre = als_aux_.has_emitted
@@ -6014,10 +7037,31 @@ public:
         const bool is_face_down = has_grav_nz && (grav_nz < kPostureFaceDownMaxNz);
 
         /* Torch mutual exclusion: while rear flash/torch is ON or in 2.5s post-off cooldown,
-         * hard-suppress rear BackLight AND clamp LightBoled boost! */
-        const bool torch_suppressed = IsTorchSuppressedLocked(mono_now);
-        const bool back_fresh = !torch_suppressed && HasFreshBackSampleLocked(mono_now);
-        const float raw_back_lux = back_fresh ? ReadFreshRawBackLuxLocked(mono_now) : 0.0f;
+         * hard-suppress rear BackLight AND clamp LightBoled boost!
+         * b000029 T4: If a sudden high rear ALS sample arrives (>= 350 lux, e.g. 537,593 lux flash
+         * direct bleed), force-reprobe the dual torch state files immediately to bypass the 50ms
+         * poll TTL and catch frame 0 with 0ms latency, and purge stale rear latches. */
+        const bool raw_back_probe_fresh = HasFreshBackSampleLocked(mono_now);
+        const float raw_back_probe_lux = raw_back_probe_fresh ? ReadFreshRawBackLuxLocked(mono_now) : 0.0f;
+        const bool spike_reprobe = raw_back_probe_fresh && (raw_back_probe_lux >= kDualAlsBackBrightLux);
+        const bool torch_suppressed = IsTorchSuppressedLocked(mono_now, nullptr, nullptr, spike_reprobe);
+        if (torch_suppressed) {
+            als_aux_.strong_backlight_latched = false;
+            als_aux_.strong_backlight_cand_mono_ns = 0LL;
+            als_aux_.back_handover_latched = false;
+            als_aux_.back_handover_cand_mono_ns = 0LL;
+            als_aux_.indoor_src_is_back = false;
+            als_aux_.indoor_src_last_back_lux = 0.0f;
+            als_aux_.indoor_src_dropout_cand_mono_ns = 0LL;
+            als_aux_.has_back_lux = false;
+            als_aux_.last_back_lux = 0.0f;
+            als_aux_.last_back_mono_ns = 0LL;
+            als_aux_.channels[kAuxSlotBackLight].has_sample = false;
+            als_aux_.channels[kAuxSlotBackLight].last_lux = 0.0f;
+            als_aux_.channels[kAuxSlotBackLight].last_mono_ns = 0LL;
+        }
+        const bool back_fresh = !torch_suppressed && raw_back_probe_fresh;
+        const float raw_back_lux = back_fresh ? raw_back_probe_lux : 0.0f;
         const bool front_handover_ready = IsFrontCalibHandoverReadyLocked(mono_now);
 
         /* Preliminary calibrated front lux for direct-bright-light proximity exemption */
@@ -6803,7 +7847,10 @@ public:
     float ResolveBackLuxForColorLocked(int64_t mono_now, float front_lux) noexcept
     {
         const float safe_front = (IsFiniteFloat(front_lux) && front_lux >= 0.0f) ? front_lux : 0.0f;
-        if (IsTorchSuppressedLocked(mono_now)) {
+        const float probe_back_lux = ReadFreshRawBackLuxLocked(mono_now);
+        const bool spike_reprobe = (probe_back_lux >= kDualAlsBackBrightLux) ||
+                                   (als_aux_.has_back_lux && als_aux_.last_back_lux >= kDualAlsBackBrightLux);
+        if (IsTorchSuppressedLocked(mono_now, nullptr, nullptr, spike_reprobe)) {
             return CompressHighLux(safe_front);
         }
         float raw_back = ReadFreshRawBackLuxLocked(mono_now);
@@ -8252,6 +9299,7 @@ private:
         uid_t uid;
         pid_t pid;
         bool subscribed;
+        bool pickup_subscribed;
         int32_t group_id;
     };
 
@@ -8482,6 +9530,52 @@ private:
         return enabled;
     }
 
+    static bool ParseDevOrientSwapConf(const char *text) noexcept
+    {
+        if (text == nullptr) {
+            return true;
+        }
+        bool enabled = true;
+        const char *p = text;
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                ++p;
+            }
+            if (*p == '\0') {
+                break;
+            }
+            if (*p == '#') {
+                while (*p != '\0' && *p != '\n') {
+                    ++p;
+                }
+                continue;
+            }
+            static constexpr const char kKey[] = "dev_orient_swap_90_270";
+            static constexpr size_t kKeyLen = sizeof(kKey) - 1U;
+            if (std::strncmp(p, kKey, kKeyLen) == 0) {
+                const char *q = p + kKeyLen;
+                while (*q == ' ' || *q == '\t') {
+                    ++q;
+                }
+                if (*q == '=') {
+                    ++q;
+                    while (*q == ' ' || *q == '\t') {
+                        ++q;
+                    }
+                    if ((*q == '0' || *q == '1') &&
+                        (q[1] == '\0' || q[1] == ' ' || q[1] == '\t' ||
+                         q[1] == '\r' || q[1] == '\n' || q[1] == '#')) {
+                        enabled = (*q == '1');
+                    }
+                }
+            }
+            while (*p != '\0' && *p != '\n') {
+                ++p;
+            }
+        }
+        return enabled;
+    }
+
     void RefreshSensorRotationConfLocked(int64_t mono_now) noexcept
     {
         if (rot_conf_poll_mono_ns_ > 0LL && mono_now >= rot_conf_poll_mono_ns_ &&
@@ -8496,6 +9590,7 @@ private:
         int fd = ::open(rpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             flat_grav_hold_enabled_ = false;
+            dev_orient_swap_90_270_ = true;
             rot_conf_size_ = -1;
             rot_conf_ino_ = 0;
             rot_conf_mtime_sec_ = 0;
@@ -8506,6 +9601,7 @@ private:
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
             ::close(fd);
             flat_grav_hold_enabled_ = false;
+            dev_orient_swap_90_270_ = true;
             rot_conf_size_ = -1;
             rot_conf_ino_ = 0;
             rot_conf_mtime_sec_ = 0;
@@ -8532,8 +9628,10 @@ private:
             if (total > 0U) {
                 buf[total] = '\0';
                 flat_grav_hold_enabled_ = ParseFlatGravHoldConf(buf);
+                dev_orient_swap_90_270_ = ParseDevOrientSwapConf(buf);
             } else {
                 flat_grav_hold_enabled_ = false;
+                dev_orient_swap_90_270_ = true;
             }
             rot_conf_ino_ = st.st_ino;
             rot_conf_size_ = st.st_size;
@@ -8671,13 +9769,16 @@ private:
 
     bool FilterDeviceOrientationLocked(float raw_val, int64_t mono_now, float *out_val) noexcept
     {
-        if (!IsFiniteFloat(raw_val) || raw_val < -1000.0f || raw_val > 1000.0f) {
+        int32_t code = 0;
+        if (!NormalizeRawDevOrientCode(raw_val, &code)) {
+            dev_orient_invalid_cnt_++;
             if (has_valid_dev_orient_) {
+                dev_orient_suppressed_cnt_++;
                 return false;
             }
-            raw_val = 0.0f;
+            code = 0;
         }
-        const int32_t code = static_cast<int32_t>(std::lround(raw_val));
+        raw_val = static_cast<float>(code);
         UpdateDevOrientFlatStateLocked(mono_now, nullptr);
 
         /* Always pass the very first frame through and latch last_valid_dev_orient_. */
@@ -8789,16 +9890,19 @@ private:
         if (dev_orient == nullptr || !dev_orient->enabled) {
             return false;
         }
+        RefreshSensorRotationConfLocked(mono_now);
+        const int32_t ohos_code = MapDevOrientCodeForOhos(commit_code, dev_orient_swap_90_270_);
         struct dijun_sensor_event_wire w {};
         w.sensor_id = DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION;
         w.version = 1;
         w.timestamp_ns = ts_ns;
         w.option = dev_orient->option;
         w.mode = dev_orient->mode;
-        w.values[0] = commit_val;
+        w.values[0] = static_cast<float>(ohos_code);
         w.data_len = sizeof(float);
         dev_orient->last_client_emit_mono_ns = mono_now;
         LogSubHalSampleLocked(dev_orient, w);
+        /* Keep raw SubHAL quadrant (1=90 CCW left-earpiece, 3=270 CW right-earpiece) for audio L/R. */
         const int32_t deg = MapDevOrientValToAudioDeg(commit_val);
         if (deg >= 0) {
             MaybeNotifyAudioRotationLocked(deg, mono_now);
@@ -8831,6 +9935,140 @@ private:
             held_grav_[0] = 0.0f;
             held_grav_[1] = 0.0f;
             held_grav_[2] = 0.0f;
+        }
+    }
+
+    void WriteBaroAltSnapshotLocked(float hpa, int64_t mono_now, bool force) noexcept
+    {
+        if (!IsFiniteFloat(hpa) || hpa < 200.0f || hpa > 1200.0f) {
+            return;
+        }
+        if (!force &&
+            (als_aux_.baro_export_mono_ns > 0LL) &&
+            ((mono_now - als_aux_.baro_export_mono_ns) < 5000000000LL) &&
+            (AbsDiff(hpa, als_aux_.baro_export_last_hpa) < 0.30f)) {
+            return;
+        }
+        const char *bpath = ::getenv("DIJUN_GNSS_BARO_ALT_PATH");
+        if (bpath == nullptr || bpath[0] == '\0') {
+            bpath = kDefaultBaroAltPath;
+        }
+        char tmp_p[288] {};
+        int bfd = -1;
+        for (unsigned tries = 0U; tries < 4U; ++tries) {
+            const uint32_t seq = ++als_aux_.baro_export_seq;
+            int tn = std::snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d.%u",
+                                   bpath, static_cast<int>(::getpid()), seq);
+            if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmp_p)) {
+                return;
+            }
+            bfd = ::open(tmp_p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (bfd >= 0 || errno != EEXIST) {
+                break;
+            }
+        }
+        if (bfd < 0) {
+            return;
+        }
+        char lbuf[64] {};
+        int ln = std::snprintf(lbuf, sizeof(lbuf), "%.2f,%.1f,%lld\n",
+                               hpa, ComputeIsaAltitudeMeters(hpa),
+                               static_cast<long long>(mono_now / 1000000000LL));
+        bool ok = false;
+        if (ln > 0 && static_cast<size_t>(ln) < sizeof(lbuf)) {
+            ssize_t wr = ::write(bfd, lbuf, static_cast<size_t>(ln));
+            ok = (wr == static_cast<ssize_t>(ln));
+        }
+        if (::close(bfd) != 0) {
+            ok = false;
+        }
+        if (!ok || ::rename(tmp_p, bpath) != 0) {
+            (void)::unlink(tmp_p);
+            return;
+        }
+        als_aux_.baro_export_mono_ns = mono_now;
+        als_aux_.baro_export_last_hpa = hpa;
+    }
+
+    void SyncBaroBgSnapshot() noexcept
+    {
+        if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
+            return;
+        }
+        int32_t op_handle = -1;
+        bool need_batch = false;
+        bool need_act = false;
+        bool act_val = false;
+        {
+            const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+            std::lock_guard<std::mutex> lk(mu_);
+            RuntimeSensor *baro = FindSensorLocked(DIJUN_OHOS_SENSOR_BAROMETER);
+            if (baro == nullptr || !baro->has_subhal || baro->subhal_handle < 0) {
+                als_aux_.baro_bg_active = false;
+                return;
+            }
+            const bool screen_on = IsScreenOnCachedLocked(mono_now);
+            if (!screen_on || baro->enabled) {
+                if (als_aux_.baro_bg_active || als_aux_.baro_bg_need_deact) {
+                    als_aux_.baro_bg_active = false;
+                    als_aux_.baro_bg_need_deact = false;
+                    if (!baro->enabled && !IsHandleStillNeededLocked(baro->subhal_handle)) {
+                        op_handle = baro->subhal_handle;
+                        need_act = true;
+                        act_val = false;
+                    }
+                }
+            } else if (als_aux_.baro_bg_need_deact) {
+                als_aux_.baro_bg_need_deact = false;
+                if (!IsHandleStillNeededLocked(baro->subhal_handle)) {
+                    op_handle = baro->subhal_handle;
+                    need_act = true;
+                    act_val = false;
+                }
+            } else if (als_aux_.baro_bg_active) {
+                if ((mono_now - als_aux_.baro_bg_start_mono_ns) >= kBaroBgSampleTimeoutNs) {
+                    als_aux_.baro_bg_active = false;
+                    als_aux_.baro_bg_last_poll_mono_ns = mono_now;
+                    if (!IsHandleStillNeededLocked(baro->subhal_handle)) {
+                        op_handle = baro->subhal_handle;
+                        need_act = true;
+                        act_val = false;
+                    }
+                }
+            } else {
+                const bool never_sampled =
+                    (als_aux_.baro_bg_last_poll_mono_ns <= 0LL && als_aux_.baro_export_mono_ns <= 0LL);
+                const bool period_due =
+                    (als_aux_.baro_bg_last_poll_mono_ns > 0LL &&
+                     (mono_now - als_aux_.baro_bg_last_poll_mono_ns) >= kBaroBgPollPeriodNs);
+                if (never_sampled || period_due) {
+                    const bool was_needed = IsHandleStillNeededLocked(baro->subhal_handle);
+                    als_aux_.baro_bg_active = true;
+                    als_aux_.baro_bg_start_mono_ns = mono_now;
+                    als_aux_.baro_bg_last_poll_mono_ns = mono_now;
+                    op_handle = baro->subhal_handle;
+                    need_batch = true;
+                    need_act = !was_needed;
+                    act_val = true;
+                }
+            }
+        }
+        if (op_handle >= 0) {
+            if (need_batch) {
+                (void)CallSubHalBatch(op_handle, 200000000LL, 0LL);
+            }
+            if (need_act) {
+                int32_t rc = CallSubHalActivate(op_handle, act_val);
+                if (rc == 0 && act_val) {
+                    (void)CallSubHalFlush(op_handle);
+                } else if (rc != 0 && act_val) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    als_aux_.baro_bg_active = false;
+                    als_aux_.baro_bg_need_deact = false;
+                }
+                BridgeDiagLog("baro-bg-snapshot h=%d act=%d rc=%d",
+                              op_handle, act_val ? 1 : 0, rc);
+            }
         }
     }
 
@@ -9055,36 +10293,15 @@ private:
                 w.values[0] = hpa;
                 w.values[1] = (IsFiniteFloat(vals[1]) && vals[1] != 0.0f) ? vals[1] : 25.0f;
                 w.data_len = 2U * sizeof(float);
-                /* Rate-limited atomic ISA altitude snapshot for indoor NLP altitude calibration */
-                if ((als_aux_.baro_export_mono_ns <= 0LL) ||
-                    ((mono_now - als_aux_.baro_export_mono_ns) >= 5000000000LL) ||
-                    (AbsDiff(hpa, als_aux_.baro_export_last_hpa) >= 0.30f)) {
-                    const char *bpath = ::getenv("DIJUN_GNSS_BARO_ALT_PATH");
-                    if (bpath == nullptr || bpath[0] == '\0') {
-                        bpath = kDefaultBaroAltPath;
+                /* Rate-limited atomic ISA altitude snapshot for compass & indoor NLP calibration */
+                WriteBaroAltSnapshotLocked(hpa, mono_now, false);
+                if (als_aux_.baro_bg_active) {
+                    als_aux_.baro_bg_active = false;
+                    als_aux_.baro_bg_last_poll_mono_ns = mono_now;
+                    if (!rt->enabled) {
+                        als_aux_.baro_bg_need_deact = true;
+                        return false;
                     }
-                    char tmp_p[280] {};
-                    int tn = std::snprintf(tmp_p, sizeof(tmp_p), "%s.tmp.%d",
-                                           bpath, static_cast<int>(::getpid()));
-                    if (tn > 0 && static_cast<size_t>(tn) < sizeof(tmp_p)) {
-                        int bfd = ::open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                        if (bfd >= 0) {
-                            char lbuf[64] {};
-                            int ln = std::snprintf(lbuf, sizeof(lbuf), "%.2f,%.1f,%lld\n",
-                                                   hpa, ComputeIsaAltitudeMeters(hpa),
-                                                   static_cast<long long>(mono_now / 1000000000LL));
-                            if (ln > 0) {
-                                ssize_t wr = ::write(bfd, lbuf, static_cast<size_t>(ln));
-                                (void)wr;
-                            }
-                            ::close(bfd);
-                            if (::rename(tmp_p, bpath) != 0) {
-                                (void)::unlink(tmp_p);
-                            }
-                        }
-                    }
-                    als_aux_.baro_export_mono_ns = mono_now;
-                    als_aux_.baro_export_last_hpa = hpa;
                 }
                 break;
             }
@@ -9119,14 +10336,18 @@ private:
                 break;
             }
             case DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION: {
+                RefreshSensorRotationConfLocked(mono_now);
                 float raw_val = 0.0f;
                 std::memcpy(&raw_val, hev.payload, sizeof(raw_val));
                 float filtered = 0.0f;
                 if (!FilterDeviceOrientationLocked(raw_val, mono_now, &filtered)) {
                     return false;
                 }
-                w.values[0] = filtered;
+                const int32_t raw_code = static_cast<int32_t>(std::lround(filtered));
+                const int32_t ohos_code = MapDevOrientCodeForOhos(raw_code, dev_orient_swap_90_270_);
+                w.values[0] = static_cast<float>(ohos_code);
                 w.data_len = sizeof(float);
+                /* Keep raw SubHAL quadrant (1=90 CCW left-earpiece, 3=270 CW right-earpiece) for audio L/R. */
                 const int32_t deg = MapDevOrientValToAudioDeg(filtered);
                 if (deg >= 0) {
                     MaybeNotifyAudioRotationLocked(deg, mono_now);
@@ -9540,20 +10761,61 @@ private:
         size_t mapped_count = 0U;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            const bool prev_prox_init = als_aux_.prox_initialized;
-            const bool prev_prox_near = als_aux_.prox_near;
-            als_aux_ = AlsAuxHandles{};
-            als_aux_.fallback_enabled = IsAuxAlsFallbackEnabledEnv();
-            als_aux_.prox_initialized = prev_prox_init;
-            als_aux_.prox_near = prev_prox_near;
-            const uint32_t prev_flk_seq = flicker_.write_seq;
-            flicker_ = FlickerSubState{};
-            flicker_.write_seq = prev_flk_seq;
-            fusion_.has_rotv = false;
-            for (const auto &info : listed) {
+            mapped_count = ApplyEnumeratedSubHalListLocked(listed, str_arena);
+        }
+
+        BridgeDiagLog("subhal-%s total_listed=%zu mapped=%zu als_fallback=%d",
+                      in_probe_child_ ? "preflight-child" : "ready",
+                      listed.size(), mapped_count, als_aux_.fallback_enabled ? 1 : 0);
+        if (mapped_count == 0U) {
+            TeardownSubHal();
+            if (!in_probe_child_ && IsExitOnEmptySubHalEnabledEnv(is_default_hal)) {
+                BridgeDiagLog("subhal-empty-guard exiting after RTLD_NODELETE mapped=0 so supervisor respawns clean process");
+                g_sig_stop.store(true, std::memory_order_release);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    size_t ApplyEnumeratedSubHalListLocked(const std::vector<SensorInfo2_1Abi> &listed,
+                                           const std::vector<char> &str_arena) noexcept
+    {
+        size_t mapped_count = 0U;
+        const bool prev_prox_init = als_aux_.prox_initialized;
+        const bool prev_prox_near = als_aux_.prox_near;
+        als_aux_ = AlsAuxHandles{};
+        als_aux_.fallback_enabled = IsAuxAlsFallbackEnabledEnv();
+        als_aux_.prox_initialized = prev_prox_init;
+        als_aux_.prox_near = prev_prox_near;
+        const uint32_t prev_flk_seq = flicker_.write_seq;
+        flicker_ = FlickerSubState{};
+        flicker_.write_seq = prev_flk_seq;
+        pickup_ = ShubPickupSubState{};
+        fusion_.has_rotv = false;
+        for (const auto &info : listed) {
                 const char *nm = str_arena.data() + reinterpret_cast<uintptr_t>(info.name.mBuffer);
                 const char *vn = str_arena.data() + reinterpret_cast<uintptr_t>(info.vendor.mBuffer);
                 const char *ts = str_arena.data() + reinterpret_cast<uintptr_t>(info.typeAsString.mBuffer);
+
+                /* Enumerate SHUB hardware Wakeup pickup candidates and select highest priority match */
+                const int32_t pickup_score = ScoreShubPickupCandidate(info.type, ts, nm, info.flags);
+                if (pickup_score > 0 || IsShubPickupDiagCatalogCandidate(info.type, ts, nm)) {
+                    BridgeDiagLog("shub-pickup-catalog atype=%d h=%d wakeup=%u flags=0x%x score=%d min_us=%d ts=%.40s name=%.40s",
+                                  info.type, info.sensorHandle, ((info.flags & 1U) != 0U) ? 1U : 0U,
+                                  info.flags, pickup_score, info.minDelay, ts, nm);
+                }
+                if (pickup_score > pickup_.priority) {
+                    pickup_.available = true;
+                    pickup_.handle = info.sensorHandle;
+                    pickup_.android_type = info.type;
+                    pickup_.flags = info.flags;
+                    pickup_.priority = pickup_score;
+                    pickup_.min_delay_ns = (info.minDelay > 0) ? (static_cast<int64_t>(info.minDelay) * 1000LL) : 0LL;
+                    pickup_.max_delay_ns = (info.maxDelay > 0) ? (static_cast<int64_t>(info.maxDelay) * 1000LL) : 0LL;
+                    CopyStr(pickup_.name, sizeof(pickup_.name), nm);
+                    CopyStr(pickup_.type_as_str, sizeof(pickup_.type_as_str), ts);
+                }
 
                 /* Track auxiliary TCS3720 / XRING optical channels for ALS fusion (prefer Non-wakeup handle) */
                 AlsAuxChannel *aux_ch = FindAuxChannelByTypeLocked(info.type);
@@ -9716,20 +10978,11 @@ private:
                                   acc->subhal_handle, mag->subhal_handle);
                 }
             }
-        }
-
-        BridgeDiagLog("subhal-%s total_listed=%zu mapped=%zu als_fallback=%d",
-                      in_probe_child_ ? "preflight-child" : "ready",
-                      listed.size(), mapped_count, als_aux_.fallback_enabled ? 1 : 0);
-        if (mapped_count == 0U) {
-            TeardownSubHal();
-            if (!in_probe_child_ && IsExitOnEmptySubHalEnabledEnv(is_default_hal)) {
-                BridgeDiagLog("subhal-empty-guard exiting after RTLD_NODELETE mapped=0 so supervisor respawns clean process");
-                g_sig_stop.store(true, std::memory_order_release);
-            }
-            return false;
-        }
-        return true;
+            BridgeDiagLog("shub-pickup-catalog selected=%d atype=%d h=%d wakeup=%u flags=0x%x score=%d name=%.40s total_listed=%zu",
+                          pickup_.available ? 1 : 0, pickup_.android_type, pickup_.handle,
+                          ((pickup_.flags & 1U) != 0U) ? 1U : 0U, pickup_.flags, pickup_.priority,
+                          pickup_.available ? pickup_.name : "none", listed.size());
+        return mapped_count;
     }
 
     static constexpr int64_t kNativeFusionStallNs = 250000000LL; /* 250ms silent native -> real IMU Mahony takeover */
@@ -10107,18 +11360,196 @@ private:
         return KeepImuScreenOffEnabled() || IsScreenOnCachedLocked(mono_now);
     }
 
+    bool HasPickupSubscriberLocked() const noexcept
+    {
+        for (const auto &c : clients_) {
+            if (c.pickup_subscribed && c.fd >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void HandleShubPickupEventLocked(const Event2_1Abi &hev, int64_t mono_now,
+                                     std::vector<struct dijun_pickup_event_wire> *out_pickups,
+                                     bool *out_need_wake_main = nullptr) noexcept
+    {
+        if (out_pickups == nullptr || !pickup_.available || pickup_.handle < 0) {
+            return;
+        }
+        /* Android SENSOR_FLAG_ONE_SHOT_MODE ((flags & 0xE) == 4): xr_sensor_hal.so
+         * HubSensor::hubEventCallback (0x30e98) auto-deactivates the sensor after posting a
+         * sample. Mark activated=false and wake RunLoop to re-arm off-callback if still needed. */
+        if ((pickup_.flags & 0xEU) == 4U) {
+            pickup_.activated = false;
+            if (out_need_wake_main != nullptr) {
+                *out_need_wake_main = true;
+            }
+        }
+        float pval = 0.0f;
+        std::memcpy(&pval, hev.payload, sizeof(pval));
+        if (!IsShubPickupTriggerValue(pickup_.android_type, pval)) {
+            ++pickup_.ignored_value_cnt;
+            return;
+        }
+        if (!HasPickupSubscriberLocked()) {
+            return;
+        }
+        /* Hardware pickup is rare human-gesture rate: force-invalidate the 500ms screen cache so
+         * a recent power-button/FOD wake can never emit a stale SCREEN_OFF_CONFIRMED 0x0081 frame. */
+        backtap_.screen_cache_mono_ns = 0LL;
+        if (IsScreenOnCachedLocked(mono_now)) {
+            ++pickup_.suppressed_screen_on_cnt;
+            if (out_need_wake_main != nullptr) {
+                *out_need_wake_main = true;
+            }
+            BridgeDiagLog("shub-pickup-suppress reason=screen_on atype=%d h=%d val=%.2f",
+                          pickup_.android_type, pickup_.handle, pval);
+            return;
+        }
+        if (als_aux_.prox_near) {
+            ++pickup_.suppressed_prox_cnt;
+            BridgeDiagLog("shub-pickup-suppress reason=prox_near atype=%d h=%d val=%.2f",
+                          pickup_.android_type, pickup_.handle, pval);
+            return;
+        }
+        if (pickup_.has_emitted && mono_now >= pickup_.last_emit_mono_ns &&
+            (mono_now - pickup_.last_emit_mono_ns) < kShubPickupCooldownNs) {
+            ++pickup_.suppressed_throttle_cnt;
+            const int64_t rem_ms =
+                (kShubPickupCooldownNs - (mono_now - pickup_.last_emit_mono_ns) + 999999LL) / 1000000LL;
+            BridgeDiagLog("shub-pickup-suppress reason=cooldown rem_ms=%lld atype=%d h=%d",
+                          static_cast<long long>(rem_ms), pickup_.android_type, pickup_.handle);
+            return;
+        }
+        pickup_.has_emitted = true;
+        pickup_.last_emit_mono_ns = mono_now;
+        ++pickup_.emitted_cnt;
+
+        struct dijun_pickup_event_wire pev {};
+        pev.monotonic_ns = (mono_now > 0LL) ? static_cast<uint64_t>(mono_now) : 0ULL;
+        pev.flags = DIJUN_PICKUP_FLAG_HW_SHUB_WAKEUP |
+                    DIJUN_PICKUP_FLAG_SCREEN_OFF_CONFIRMED |
+                    DIJUN_PICKUP_FLAG_PROX_CLEAR_CONFIRMED;
+        pev.source_atype = static_cast<uint32_t>(pickup_.android_type);
+        pev.cooldown_ms = 0U;
+        pev.reserved = 0U;
+        out_pickups->push_back(pev);
+        BridgeDiagLog("shub-pickup-emit atype=%u h=%d flags=0x%x val=%.2f cnt=%llu",
+                      pev.source_atype, pickup_.handle, pev.flags, pval,
+                      static_cast<unsigned long long>(pickup_.emitted_cnt));
+    }
+
+    void SyncShubPickupSubscription() noexcept
+    {
+        if (active_backend_.load(std::memory_order_acquire) != DIJUN_SENSOR_BACKEND_SUBHAL) {
+            return;
+        }
+        bool toggle_pickup = false;
+        bool want_pickup_en = false;
+        int32_t pickup_h = -1;
+        int64_t pickup_batch_ns = kShubPickupDefaultBatchNs;
+        bool toggle_prox = false;
+        bool want_prox_en = false;
+        int32_t prox_h = -1;
+        int64_t prox_batch_ns = 200000000LL;
+        {
+            const int64_t mono_now = NowNs(CLOCK_MONOTONIC);
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool raw_screen_on = IsScreenOnCachedLocked(mono_now);
+            const bool want_pickup = pickup_.available && pickup_.handle >= 0 &&
+                                     HasPickupSubscriberLocked() && !raw_screen_on;
+            if (want_pickup != pickup_.activated) {
+                toggle_pickup = true;
+                want_pickup_en = want_pickup;
+                pickup_h = pickup_.handle;
+                int64_t pk_ns = kShubPickupDefaultBatchNs;
+                if (pickup_.min_delay_ns > 0LL && pk_ns < pickup_.min_delay_ns) {
+                    pk_ns = pickup_.min_delay_ns;
+                }
+                if (pickup_.max_delay_ns > 0LL && pickup_.max_delay_ns >= pickup_.min_delay_ns &&
+                    pk_ns > pickup_.max_delay_ns) {
+                    pk_ns = pickup_.max_delay_ns;
+                }
+                pickup_batch_ns = pk_ns;
+                pickup_.activated = want_pickup;
+            }
+            RuntimeSensor *prox = FindSensorLocked(DIJUN_OHOS_SENSOR_PROXIMITY);
+            const bool has_wakeup_prox = (prox != nullptr && prox->has_subhal &&
+                                          prox->subhal_handle >= 0 && (prox->subhal_flags & 1U) != 0U);
+            if (want_pickup && has_wakeup_prox && !pickup_.prox_internal_active) {
+                const bool was_needed = IsHandleStillNeededLocked(prox->subhal_handle);
+                pickup_.prox_internal_active = true;
+                if (!was_needed) {
+                    toggle_prox = true;
+                    want_prox_en = true;
+                    prox_h = prox->subhal_handle;
+                    /* Use low-power 200ms period clamped to [min_delay_ns, max_delay_ns]
+                     * (never pass h=29's 1ms min_delay_ns during screen-off sleep!). */
+                    int64_t p_ns = 200000000LL;
+                    if (prox->meta.min_delay_ns > 0LL && p_ns < prox->meta.min_delay_ns) {
+                        p_ns = prox->meta.min_delay_ns;
+                    }
+                    if (prox->meta.max_delay_ns > 0LL &&
+                        prox->meta.max_delay_ns >= prox->meta.min_delay_ns &&
+                        p_ns > prox->meta.max_delay_ns) {
+                        p_ns = prox->meta.max_delay_ns;
+                    }
+                    prox_batch_ns = p_ns;
+                }
+            } else if (!want_pickup && pickup_.prox_internal_active) {
+                pickup_.prox_internal_active = false;
+                if (has_wakeup_prox && !IsHandleStillNeededLocked(prox->subhal_handle)) {
+                    toggle_prox = true;
+                    want_prox_en = false;
+                    prox_h = prox->subhal_handle;
+                }
+            }
+        }
+        if (toggle_prox && prox_h >= 0) {
+            if (want_prox_en) {
+                (void)CallSubHalBatch(prox_h, prox_batch_ns, 0LL);
+            }
+            int32_t prc = CallSubHalActivate(prox_h, want_prox_en);
+            if (want_prox_en && prc == 0) {
+                (void)CallSubHalFlush(prox_h);
+            } else if (want_prox_en && prc != 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                pickup_.prox_internal_active = false;
+            }
+            BridgeDiagLog("shub-pickup-prox h=%d en=%d rc=%d", prox_h, want_prox_en ? 1 : 0, prc);
+        }
+        if (toggle_pickup && pickup_h >= 0) {
+            if (want_pickup_en) {
+                (void)CallSubHalBatch(pickup_h, pickup_batch_ns, 0LL);
+            }
+            int32_t rc = CallSubHalActivate(pickup_h, want_pickup_en);
+            if (want_pickup_en && rc != 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                pickup_.activated = false;
+            }
+            BridgeDiagLog("shub-pickup-activate h=%d en=%d rc=%d", pickup_h, want_pickup_en ? 1 : 0, rc);
+        }
+    }
+
     void SyncScreenStateDependentSubHal(bool screen_on) noexcept
     {
         if (screen_on) {
+            SyncShubPickupSubscription();
             SyncScreenOffNonWakeupSubHal();
             SyncBackTapAccelKeepalive();
             SyncFlickerSubscription();
+            SyncAmbientCctSubscription();
             SyncDerivedOrientationDeps();
+            SyncBaroBgSnapshot();
         } else {
+            SyncBaroBgSnapshot();
             SyncBackTapAccelKeepalive();
+            SyncAmbientCctSubscription();
             SyncFlickerSubscription();
             SyncDerivedOrientationDeps();
             SyncScreenOffNonWakeupSubHal();
+            SyncShubPickupSubscription();
         }
     }
 
@@ -10713,6 +12144,42 @@ private:
                     active_handles.push_back(flicker_.back_cct_handle);
                     flicker_.back_cct_activated = false;
                 }
+                if (ambient_cct_.front_cct_activated && als_aux_.cct_handle >= 0) {
+                    active_handles.push_back(als_aux_.cct_handle);
+                    ambient_cct_.front_cct_activated = false;
+                }
+                if (ambient_cct_.back_cct_activated && flicker_.back_cct_handle >= 0) {
+                    active_handles.push_back(flicker_.back_cct_handle);
+                    ambient_cct_.back_cct_activated = false;
+                }
+                if (als_aux_.baro_bg_active || als_aux_.baro_bg_need_deact) {
+                    RuntimeSensor *baro = FindSensorLocked(DIJUN_OHOS_SENSOR_BAROMETER);
+                    if (baro != nullptr && baro->has_subhal && baro->subhal_handle >= 0) {
+                        active_handles.push_back(baro->subhal_handle);
+                    }
+                    als_aux_.baro_bg_active = false;
+                    als_aux_.baro_bg_need_deact = false;
+                }
+                if (pickup_.activated && pickup_.handle >= 0) {
+                    active_handles.push_back(pickup_.handle);
+                    pickup_.activated = false;
+                }
+                if (pickup_.prox_internal_active) {
+                    RuntimeSensor *prox = FindSensorLocked(DIJUN_OHOS_SENSOR_PROXIMITY);
+                    if (prox != nullptr && prox->has_subhal && prox->subhal_handle >= 0) {
+                        bool dup = false;
+                        for (int32_t h : active_handles) {
+                            if (h == prox->subhal_handle) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            active_handles.push_back(prox->subhal_handle);
+                        }
+                    }
+                    pickup_.prox_internal_active = false;
+                }
             }
             for (int32_t h : active_handles) {
                 (void)CallSubHalActivate(h, false);
@@ -10762,14 +12229,20 @@ private:
             }
             int sndbuf = 262144;
             (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
-            clients_.push_back({cfd, peer_uid, peer_pid, false, 0});
+            clients_.push_back({cfd, peer_uid, peer_pid, false, false, 0});
         }
     }
 
-    void RemoveClientLocked(int fd) noexcept
+    void RemoveClientLocked(int fd, bool *out_had_pickup_sub = nullptr) noexcept
     {
+        if (out_had_pickup_sub != nullptr) {
+            *out_had_pickup_sub = false;
+        }
         for (size_t i = 0U; i < clients_.size(); ++i) {
             if (clients_[i].fd == fd) {
+                if (out_had_pickup_sub != nullptr) {
+                    *out_had_pickup_sub = clients_[i].pickup_subscribed;
+                }
                 ::close(clients_[i].fd);
                 clients_[i] = clients_.back();
                 clients_.pop_back();
@@ -10827,7 +12300,26 @@ private:
                     fusion_.internal_grav_active) {
                     return true;
                 }
+                if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_BAROMETER &&
+                    als_aux_.baro_bg_active) {
+                    return true;
+                }
+                if (sensors_[i].meta.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY &&
+                    pickup_.prox_internal_active) {
+                    return true;
+                }
             }
+        }
+        if (pickup_.activated && pickup_.handle >= 0 && subhal_handle == pickup_.handle) {
+            return true;
+        }
+        if (ambient_cct_.front_cct_activated && als_aux_.cct_handle >= 0 &&
+            subhal_handle == als_aux_.cct_handle) {
+            return true;
+        }
+        if (ambient_cct_.back_cct_activated && flicker_.back_cct_handle >= 0 &&
+            subhal_handle == flicker_.back_cct_handle) {
+            return true;
         }
         return false;
     }
@@ -10835,9 +12327,13 @@ private:
     void HandleClientIo(int fd, short revents) noexcept
     {
         if ((revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 && (revents & POLLIN) == 0) {
+            bool had_pickup = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                RemoveClientLocked(fd);
+                RemoveClientLocked(fd, &had_pickup);
+            }
+            if (had_pickup) {
+                SyncShubPickupSubscription();
             }
             NotifySim();
             return;
@@ -10849,17 +12345,25 @@ private:
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 return;
             }
+            bool had_pickup = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                RemoveClientLocked(fd);
+                RemoveClientLocked(fd, &had_pickup);
+            }
+            if (had_pickup) {
+                SyncShubPickupSubscription();
             }
             NotifySim();
             return;
         }
         if (static_cast<size_t>(n) < sizeof(struct dijun_sc_hdr24)) {
+            bool had_pickup = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                RemoveClientLocked(fd);
+                RemoveClientLocked(fd, &had_pickup);
+            }
+            if (had_pickup) {
+                SyncShubPickupSubscription();
             }
             NotifySim();
             return;
@@ -10872,9 +12376,13 @@ private:
             hdr.version != DIJUN_SC_WIRE_VERSION ||
             hdr.subsys != DIJUN_SC_SUBSYS_SENSOR ||
             hdr.payload_len != plen) {
+            bool had_pickup = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                RemoveClientLocked(fd);
+                RemoveClientLocked(fd, &had_pickup);
+            }
+            if (had_pickup) {
+                SyncShubPickupSubscription();
             }
             NotifySim();
             return;
@@ -11105,6 +12613,10 @@ private:
                         }
                         if (req.sensor_id == DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION) {
                             ResetDevOrientDeadzoneLocked(false);
+                        }
+                        if (req.sensor_id == DIJUN_OHOS_SENSOR_BAROMETER && want_en) {
+                            als_aux_.baro_bg_active = false;
+                            als_aux_.baro_bg_need_deact = false;
                         }
                         if (req.sensor_id == DIJUN_OHOS_SENSOR_PROXIMITY) {
                             als_aux_.opt_prox_near = false;
@@ -11491,6 +13003,52 @@ private:
                 (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, 0, nullptr, 0U);
                 break;
             }
+            case DIJUN_SENSOR_OP_SUBSCRIBE_PICKUP: {
+                if (plen != sizeof(struct dijun_pickup_subscribe_req)) {
+                    (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, -EINVAL, nullptr, 0U);
+                    break;
+                }
+                struct dijun_pickup_subscribe_req req {};
+                std::memcpy(&req, payload, sizeof(req));
+                struct dijun_pickup_subscribe_rsp rsp {};
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    const bool subhal_ready =
+                        (active_backend_.load(std::memory_order_acquire) == DIJUN_SENSOR_BACKEND_SUBHAL);
+                    rsp.hw_pickup_available = (subhal_ready && pickup_.available) ? 1U : 0U;
+                }
+                if (req.enable != 0U) {
+                    /* Send RSP strictly BEFORE activating pickup subscription so no 0x0081 frame
+                     * can race ahead of the 0x0009 reply on the same SEQPACKET socket. */
+                    if (SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, 0, &rsp, sizeof(rsp))) {
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            backtap_.screen_cache_mono_ns = 0LL;
+                            for (auto &c : clients_) {
+                                if (c.fd == fd) {
+                                    c.pickup_subscribed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        SyncShubPickupSubscription();
+                    }
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        backtap_.screen_cache_mono_ns = 0LL;
+                        for (auto &c : clients_) {
+                            if (c.fd == fd) {
+                                c.pickup_subscribed = false;
+                                break;
+                            }
+                        }
+                    }
+                    SyncShubPickupSubscription();
+                    (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, 0, &rsp, sizeof(rsp));
+                }
+                break;
+            }
             default:
                 (void)SendWireFrame(fd, hdr.opcode, DIJUN_SC_FLAG_RSP, hdr.seq_id, -ENOSYS, nullptr, 0U);
                 break;
@@ -11523,6 +13081,48 @@ private:
                 (void)SendWireFrame(c.fd, DIJUN_SENSOR_OP_EVENT, DIJUN_SC_FLAG_EVENT,
                                     seq, 0, &ev, sizeof(ev));
             }
+        }
+    }
+
+    void BroadcastInternalProxToPickupClients(const struct dijun_sensor_event_wire &ev) noexcept
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint32_t seq = ++event_seq_;
+        for (const auto &c : clients_) {
+            if (c.subscribed && c.pickup_subscribed && c.fd >= 0) {
+                (void)SendWireFrameNonBlocking(c.fd, DIJUN_SENSOR_OP_EVENT, DIJUN_SC_FLAG_EVENT,
+                                               seq, 0, &ev, sizeof(ev), nullptr);
+            }
+        }
+    }
+
+    void BroadcastPickupEvent(const struct dijun_pickup_event_wire &pev) noexcept
+    {
+        bool wake_main = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint32_t seq = ++event_seq_;
+            for (auto &c : clients_) {
+                if (!c.pickup_subscribed || c.fd < 0) {
+                    continue;
+                }
+                int send_err = 0;
+                if (!SendWireFrameNonBlocking(c.fd, DIJUN_SENSOR_OP_PICKUP_EVENT, DIJUN_SC_FLAG_EVENT,
+                                              seq, 0, &pev, sizeof(pev), &send_err)) {
+                    c.pickup_subscribed = false;
+                    ++pickup_.dropped_sub_cnt;
+                    wake_main = true;
+                    BridgeDiagLog("shub-pickup-drop-sub fd=%d uid=%u err=%d",
+                                  c.fd, static_cast<unsigned>(c.uid), send_err);
+                }
+            }
+        }
+        if (wake_main) {
+            /* NEVER call SyncShubPickupSubscription() / CallSubHalActivate() synchronously from
+             * BroadcastPickupEvent() (which runs on xr_sensor_hal.so's HubManager callback thread
+             * where HubSensor::deactivate() -> HubManager::sendRequest(wait_resp=1) self-deadlocks).
+             * Wake RunLoop so deactivation runs cleanly on the main loop thread. */
+            WakeMainLoop();
         }
     }
 
@@ -11967,6 +13567,8 @@ private:
     OrientationFusionState fusion_ {};
     PedometerBaselineState pedometer_ {};
     FlickerSubState flicker_ {};
+    AmbientCctPubState ambient_cct_ {};
+    ShubPickupSubState pickup_ {};
     /* DEVICE_ORIENTATION(279) Schmitt-trigger flat deadzone & sensor_rotation.conf state */
     float last_grav_z_ = 0.0f;
     float last_grav_norm_ = 0.0f;
@@ -11988,12 +13590,14 @@ private:
     bool has_held_grav_ = false;
     float held_grav_[3] {0.0f, 0.0f, 0.0f};
     bool flat_grav_hold_enabled_ = false;
+    bool dev_orient_swap_90_270_ = true;
     int64_t rot_conf_poll_mono_ns_ = 0LL;
     ino_t rot_conf_ino_ = 0;
     off_t rot_conf_size_ = -1;
     time_t rot_conf_mtime_sec_ = 0;
     long rot_conf_mtime_nsec_ = 0;
     uint64_t dev_orient_suppressed_cnt_ = 0ULL;
+    uint64_t dev_orient_invalid_cnt_ = 0ULL;
 
     /* MOD11-W5: Event-driven screen-on-only landscape dual-speaker L/R rotation producer -> audio.v1 */
     static int AudioV1Rpc(int fd, uint32_t *seq_io, uint16_t opcode,
@@ -12329,6 +13933,10 @@ private:
     std::mutex flicker_sync_mu_;
     uint32_t flicker_last_io_seq_ = 0U;
     bool flicker_has_last_io_seq_ = false;
+    std::mutex ambient_cct_io_mu_;
+    std::mutex ambient_cct_sync_mu_;
+    uint32_t ambient_cct_last_io_seq_ = 0U;
+    bool ambient_cct_has_last_io_seq_ = false;
     RuntimeSensor sensors_[kSensorCount] {};
     std::vector<ClientConn> clients_;
 };

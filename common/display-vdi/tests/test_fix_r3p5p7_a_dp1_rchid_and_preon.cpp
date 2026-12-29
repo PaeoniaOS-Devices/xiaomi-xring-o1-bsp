@@ -225,7 +225,9 @@ void TestOpenSourceRchIdDirectDrm(void)
 	dp.hw_planes[0].rch_id_prop = savedRchProp;
 	g_mock.rch_cap_einvals = 0u;
 
-	/* Negative gate (P1-4): RCH_V_0 (1) enforces 3000px scaler width ceiling in open-source mock */
+	/* Negative gate (P0-2 + P1-4): First verify cross-CRTC Pair 0 protection rejects DP-1
+	 * pinning RCH_V_0 (1) while DSI-1 holds RCH_G_0 (0); then park DSI-1 on RCH_G_2 (4, Pair 2)
+	 * so Pair 0 is free and RCH_V_0 (1) enforces its 3000px scaler width ceiling in mock DRM. */
 	int wideFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	struct dijun_vdi_layer_commit wideLayer;
 	std::memset(&wideLayer, 0, sizeof(wideLayer));
@@ -244,6 +246,15 @@ void TestOpenSourceRchIdDirectDrm(void)
 	wideLayer.blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
 	wideLayer.rotation = DRM_MODE_ROTATE_0;
 	wideLayer.assigned_rch_id = DIJUN_RCH_V_0;
+	pf = -1;
+	int pairBusyRc = dijun_vdi_commit_layers_fences(&dp, &wideLayer, 1u, &pf, nullptr);
+	dijun_vdi_close_owned_fence(pf);
+	check(pairBusyRc == -EBUSY,
+	      "oss-direct cross-CRTC Pair 0 guard rejects DP-1 RCH_V_0(1) while DSI-1 holds RCH_G_0(0)");
+	pf = -1;
+	check(dijun_vdi_commit_client_rch(&pri, &cbuf, -1, 0ULL, DIJUN_RCH_G_2, &pf) == 0,
+	      "oss-direct move DSI-1 to RCH_G_2(4, Pair 2) freeing Pair 0 for RCH_V_0 cap test");
+	dijun_vdi_close_owned_fence(pf);
 	pf = -1;
 	int v0WideRc = dijun_vdi_commit_layers_fences(&dp, &wideLayer, 1u, &pf, nullptr);
 	dijun_vdi_close_owned_fence(pf);

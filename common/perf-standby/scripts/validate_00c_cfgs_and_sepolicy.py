@@ -562,8 +562,13 @@ def validate_plan_and_gpt_contracts(errors: list) -> None:
     if os.path.isfile(kmod_c):
         ktxt = open(kmod_c, "r", encoding="utf-8").read()
         s2_part = ktxt.split("k_stage2_mods[]", 1)[1].split("};", 1)[0] if "k_stage2_mods[]" in ktxt else ""
+        late_part = ktxt.split("k_late_otg_mods[]", 1)[1].split("};", 1)[0] if "k_late_otg_mods[]" in ktxt else ""
         if '"xring-xhci-hcd.ko"' in s2_part:
             errors.append(f"{kmod_c}: xring-xhci-hcd.ko is forbidden in early-fs k_stage2_mods[] (must be --late-otg)")
+        if '"xhee2kvm"' in s2_part or '"xhee2kvm.ko"' in s2_part:
+            errors.append(f"{kmod_c}: xhee2kvm is forbidden in k_stage2_mods[] (AUTOLOAD=0 on-demand only)")
+        if '"xhee2kvm"' in late_part or '"xhee2kvm.ko"' in late_part:
+            errors.append(f"{kmod_c}: xhee2kvm is forbidden in k_late_otg_mods[] (AUTOLOAD=0 on-demand only)")
         # Verify strict DAG wave ordering (zero intra-wave or inverted modules.dep / softdep edges)
         vdlkm_dir = os.path.join(R10_DIR, "vendor_dlkm_b/lib/modules")
         dep_f = os.path.join(vdlkm_dir, "modules.dep")
@@ -678,13 +683,20 @@ def main():
         if len(locs) > 1 and (sn.startswith(must_be_unique_prefixes) or sn in must_be_unique_exact):
             errors.append(f"Duplicate critical/dijun service '{sn}' across merged image: {locs}")
 
-    # 3. Validate ueventd.O1_asic.cfg & merged ueventd.config
-    uev_o1_cnt = validate_ueventd(
-        os.path.join(OVL_DIR, "vendor_b/etc/ueventd.O1_asic.cfg"), uids, gids, fc_rules, True, errors
-    )
-    validate_ueventd(
-        os.path.join(OVL_DIR, "vendor_b/etc/ueventd.config"), uids, gids, fc_rules, False, errors
-    )
+    # 3. Validate ueventd.O1_asic.cfg & merged ueventd.config (incl. /dev/dec 0666 0 1000 lock)
+    uev_o1_path = os.path.join(OVL_DIR, "vendor_b/etc/ueventd.O1_asic.cfg")
+    uev_cfg_path = os.path.join(OVL_DIR, "vendor_b/etc/ueventd.config")
+    uev_o1_cnt = validate_ueventd(uev_o1_path, uids, gids, fc_rules, True, errors)
+    validate_ueventd(uev_cfg_path, uids, gids, fc_rules, False, errors)
+    for up in (uev_o1_path, uev_cfg_path):
+        if os.path.isfile(up):
+            utxt = open(up, "r", encoding="utf-8").read()
+            dec_all = re.findall(r"(?m)^\s*/dev/dec\b[^\n]*$", utxt)
+            dec_ok = re.findall(r"(?m)^/dev/dec\s+0666\s+0\s+1000\s*$", utxt)
+            if len(dec_ok) != 1 or len(dec_all) != 1:
+                errors.append(
+                    f"{up}: /dev/dec must appear once as '0666 0 1000', got ok={dec_ok!r} all={dec_all!r}"
+                )
 
     # 4. Gate 2: Verify 100% file_contexts coverage (unlabeled == 0) across out/super_overlay/
     prefix_map = {

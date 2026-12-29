@@ -17,8 +17,9 @@
 extern "C" {
 #endif
 
-#define DIJUN_CAM_BORROW_SOCKET_PATH "/dev/unix/socket/dijun/camera_borrow.sock"
-#define DIJUN_CAM_LOCK_PATH          "/dev/unix/socket/dijun/cam.v1.lock"
+#define DIJUN_CAM_BORROW_SOCKET_PATH   "/dev/unix/socket/dijun/camera_borrow.sock"
+#define DIJUN_CAM_EXT_CTRL_SOCKET_PATH "/dev/unix/socket/dijun/cam_ext_ctrl.v1"
+#define DIJUN_CAM_LOCK_PATH            "/dev/unix/socket/dijun/cam.v1.lock"
 #define DIJUN_HALD8_COLOR_HOST_CONF_PATH   "/data/vendor/dijun/hald8_color_lut.conf"
 #define DIJUN_HALD8_COLOR_SHARED_CONF_PATH "/dev/unix/socket/dijun/hald8_color_lut.conf"
 
@@ -49,6 +50,7 @@ enum dijun_cam_opcode {
     DIJUN_CAM_OP_STOP_STREAM              = 0x0103, /* Stop active HW stream while keeping session_id alive */
     DIJUN_CAM_OP_SET_COLOR_CUBE           = 0x0104, /* SCM_RIGHTS: [0]=cube_fd (optional); V1_7::SetColorCube */
     DIJUN_CAM_OP_SYNC_HALD8_COLOR_CONFIG        = 0x0105, /* Sync host /data/vendor/dijun/hald8_color_lut.conf into Sidecar */
+    DIJUN_CAM_OP_PRELAUNCH_WARMUP         = 0x0106, /* Non-blocking async provider warm-up with bounded TTL auto-reclaim */
     DIJUN_CAM_OP_QUEUE_FRAME              = 0x0200, /* SCM_RIGHTS: [0]=dmabuf_fd, [1]=acq_fence_fd */
     DIJUN_CAM_OP_BORROW_FRAME             = 0x0201, /* Route A-Share non-preempting NV12 frame borrow */
     DIJUN_CAM_OP_CAPTURE_STAGE1_QUICKVIEW = 0x0300, /* SCM_RIGHTS: [0]=qv_dmabuf_fd, [1]=acq_fence_fd */
@@ -58,6 +60,11 @@ enum dijun_cam_opcode {
     DIJUN_CAM_OP_UPDATE_SETTINGS          = 0x0402, /* Update 3A (AE/AF/AWB), FPS range, crop, orientation */
     DIJUN_CAM_OP_CAPTURE_STILL            = 0x0403, /* Capture + Hald8Color LUT + baseline JPEG/DNG encode */
     DIJUN_CAM_OP_GET_ARBITER_DIAG         = 0x0404, /* Query CameraSessionArbiter, SAT/ISZ & Hald8Color LUT stats */
+
+    /* b000046-r10 Track 2 (0 new CIL): Lightweight read-only provider stack prewarm relay over
+     * camera_borrow.sock -> cam_provider.v1 ("PREWARM <ttl> <tag>"). Hard-clamped <= 1500 ms;
+     * NEVER opens camera session, NEVER captures frames, NEVER unlocks. */
+    DIJUN_CAM_OP_PREWARM_PROVIDER         = 0x0500,
 
     /* Server -> Client events / responses */
     DIJUN_CAM_EVT_FRAME_READY             = 0x8200, /* SCM_RIGHTS: [0]=dmabuf_fd, [1]=rel_fence_fd */
@@ -89,8 +96,8 @@ enum dijun_cam_facing {
 };
 
 enum dijun_cam_hal_backend {
-    DIJUN_CAM_BACKEND_DEGRADED_SW = 0, /* Deterministic software/DMA-BUF ISP fallback */
-    DIJUN_CAM_BACKEND_OS4_HW      = 1, /* OS4.0.5.0 librcam_rci_provider_wrapper + xrisp */
+    DIJUN_CAM_BACKEND_DEGRADED_SW = 0, /* Standby arbiter without HW ISP */
+    DIJUN_CAM_BACKEND_OS4_HW      = 1, /* Stock OS4.0.5.0 AIDL V2 provider + xrisp */
 };
 
 struct dijun_cam_acquire_req {
@@ -122,6 +129,36 @@ struct dijun_cam_release_req {
 struct dijun_cam_stop_stream_req {
     uint64_t session_id;
     uint32_t reason; /* 0 = mode_reset, 1 = idle_stop, 2 = keep_warm_hw */
+    uint32_t reserved;
+};
+
+struct dijun_cam_prelaunch_req {
+    uint32_t sensor_id;
+    uint32_t operation_mode;
+    uint32_t ttl_ms;   /* 0 = server default bounded TTL (auto-reclaims to 0_resident if unused) */
+    uint32_t reserved;
+};
+
+#define DIJUN_CAM_PREWARM_DEFAULT_TTL_MS 1500u
+#define DIJUN_CAM_PREWARM_MIN_TTL_MS      200u
+#define DIJUN_CAM_PREWARM_MAX_TTL_MS     1500u
+
+enum dijun_cam_prewarm_state_code {
+    DIJUN_CAM_PREWARM_STATE_FAILED     = 0u,
+    DIJUN_CAM_PREWARM_STATE_PREWARMING = 1u,
+    DIJUN_CAM_PREWARM_STATE_READY      = 2u,
+};
+
+struct dijun_cam_prewarm_req {
+    uint32_t ttl_ms;  /* Requested prewarm TTL in ms; hard-clamped into [200, 1500] */
+    uint32_t flags;   /* Reserved (0) */
+    char     tag[24]; /* Optional ASCII tag (e.g. "face_pickup") */
+};
+
+struct dijun_cam_prewarm_resp {
+    uint32_t state_code;     /* enum dijun_cam_prewarm_state_code */
+    uint32_t clamped_ttl_ms; /* Effective TTL granted by cam_provider.v1 (<= 1500) */
+    uint32_t prewarm_flag;   /* 1 if prewarm timer active, 0 if formal lease already active */
     uint32_t reserved;
 };
 
@@ -204,6 +241,16 @@ struct dijun_cam_frame_meta {
     uint8_t  applied_color_style_valid; /* 1 -> emit 0x50000006 colorStyleSettingStatus FLOAT[7] */
     uint8_t  reserved_r4a4_meta;
     float    applied_color_style[7];    /* [type, hue, saturation, tone, vignette, noise, lambency] */
+    /* Wave C1 HFR / AI 4x SLMT / Master Lens / SpatialDap / UltraRAW telemetry appended at tail */
+    uint8_t  ai_interpolated;           /* 1 when SLMT 4x AI interpolation active (NEVER fake native 960fps!) */
+    uint8_t  hfr_batch_size;            /* ConstrainedHighSpeed batch size (0=non-HFR, 1..4) */
+    uint8_t  slmt_interp_factor;        /* 1=native, 4=SLMT 4x AI interpolation */
+    uint8_t  active_master_lens_mm;     /* 0=off, 35, 50, 75, 90 */
+    uint8_t  active_spatial_dap_vision;       /* 0=off, 1=Profile 8.4 HLG, 2=Profile 8.1 PQ */
+    uint8_t  active_ultraraw;           /* 0=off, 1=12MP 14-bit UltraRAW, 2=50MP 14-bit UltraRAW */
+    uint8_t  reserved_wave_c1[2];
+    uint32_t native_sensor_fps;         /* True physical sensor readout FPS (e.g. 240) */
+    uint32_t effective_output_fps;      /* Output stream FPS (e.g. 960 ONLY when ai_interpolated==1) */
 };
 
 #define DIJUN_CAM_MAX_SENSORS 5u
@@ -300,8 +347,28 @@ struct dijun_cam_settings {
     uint8_t  color_style_active;     /* 1 when 0x50000005 colorStyleSetting active */
     uint8_t  color_style_type;       /* f0 rounded uint8 (0..10) */
     uint8_t  color_style_stride;     /* 4 (legacy compat) or 7 (.130 full layout) */
-    uint8_t  reserved_r4a4;
+    uint8_t  capture_mirror;         /* OHOS 0x10000019 captureMirror (0=off, 1=on; front mirror consistency) */
     float    color_style_params[7];  /* [type, hue, saturation, tone, vignette, noise, lambency] */
+    /* Wave C1 extended control surface (OHOS ext metadata + cam_ext_ctrl.v1 UDS) appended at tail */
+    uint8_t  master_lens_mm;         /* 0=off, 35, 50, 75, 90 (Master Lens Pack) */
+    uint8_t  spatial_dap_vision_mode;      /* 0=off, 1=SpatialDap Vision HLG (P8.4), 2=SpatialDap Vision PQ (P8.1) */
+    uint8_t  hfr_slmt_mode;          /* 0=off, 1=native 120fps, 2=native 240fps, 3=240fps + AI 4x SLMT (960fps) */
+    uint8_t  ultraraw_mode;          /* 0=off, 1=12MP 14-bit UltraRAW, 2=50MP 14-bit UltraRAW */
+    uint8_t  sdsr_mode;              /* 0=auto, 1=enable 120x SDSR, 2=disable */
+    uint8_t  dps_stage_mode;         /* 0=auto, 1=two-stage DPS, 2=sync single-stage */
+    uint8_t  watermark_mode;         /* 0=off, 1=Hald8Color classic bar, 2=Hald8Color 4-side frame */
+    uint8_t  wave_c1_ext_flags;      /* bitmask of enum dijun_wave_c1_ext_flags */
+};
+
+enum dijun_wave_c1_ext_flags {
+    DIJUN_C1_EXT_FLAG_HALD8_COLOR_STYLE   = 1u << 0,
+    DIJUN_C1_EXT_FLAG_MASTER_LENS   = 1u << 1,
+    DIJUN_C1_EXT_FLAG_SPATIAL_DAP_VISION  = 1u << 2,
+    DIJUN_C1_EXT_FLAG_HFR_SLMT      = 1u << 3,
+    DIJUN_C1_EXT_FLAG_ULTRARAW      = 1u << 4,
+    DIJUN_C1_EXT_FLAG_SDSR          = 1u << 5,
+    DIJUN_C1_EXT_FLAG_DPS_STAGE     = 1u << 6,
+    DIJUN_C1_EXT_FLAG_WATERMARK     = 1u << 7,
 };
 
 enum dijun_pro_manual_flags {

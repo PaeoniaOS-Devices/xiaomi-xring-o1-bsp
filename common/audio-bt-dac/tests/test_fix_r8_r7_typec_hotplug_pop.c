@@ -449,8 +449,9 @@ static void test_xml_premute_and_ramp(const char *td) {
     for (size_t i = 1; i < g_hw.b_gain_hist_n; i++) {
         ACHECK(g_hw.b_gain_hist[i] > g_hw.b_gain_hist[i - 1], "T3 gain strictly monotonic");
     }
-    ACHECK(g_hw.b_vol_hist_n == 8u && g_hw.b_vol_hist[7] == 409 &&
-           g_hw.b_gain_hist_n == 8u && g_hw.b_gain_hist[7] == 18, "T3 final 409/18");
+    ACHECK(g_hw.b_vol_hist_n == 8u && g_hw.b_vol_hist[7] == XR_SPEAKER_B_DIG_VOL_PROTECTED &&
+           g_hw.b_gain_hist_n == 8u && g_hw.b_gain_hist[7] == XR_SPEAKER_B_AMP_GAIN_PROTECTED,
+           "T3 final %d/%d", XR_SPEAKER_B_DIG_VOL_PROTECTED, XR_SPEAKER_B_AMP_GAIN_PROTECTED);
     ACHECK(dt_normal >= 12ull, "T3 settle + 8-step ramp elapsed >= 12ms (got %llu)",
            (unsigned long long)dt_normal);
 

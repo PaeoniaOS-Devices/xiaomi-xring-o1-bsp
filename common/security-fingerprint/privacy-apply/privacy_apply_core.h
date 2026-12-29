@@ -10,10 +10,14 @@
  *      --reject-with icmp-port-unreachable (IPv4) / icmp6-port-unreachable (IPv6).
  *      Any occurrence of DROP in rules or generated commands aborts Fail-Closed (-EPERM).
  *   4. Hard-coded UID allowlist: NEVER block UID 0 (root), UID 1202 (faultloggerd),
- *      or UID 3060 (installs) from either static rules or dynamic package resolution.
+ *      UID 3060 (installs), UID 7788 (security_privacy_server), UID 7995 (cccs),
+ *      UID 7996 (cloud_develop_proxy), or UID 7997 (client_cloud_accelerate)
+ *      from either static rules or dynamic package resolution.
  *   5. Hard-coded loopback/private CIDR protection: always exempt RFC1918, CGNAT,
  *      IPv4/IPv6 loopback, ULA, and link-local; reject any block rule targeting them.
  *   6. R4P9 Class-C contract key redline: refuse setting any const.* sysparam.
+ *   7. Safe default baseline mask is 0x07 (hiview_telemetry without 7995,
+ *      oaid_zero_lock, security_guard_cloud). High-risk toggles default OFF.
  */
 #ifndef DIJUN_PRIVACY_APPLY_CORE_H
 #define DIJUN_PRIVACY_APPLY_CORE_H
@@ -47,9 +51,17 @@ typedef enum {
     PA_ROLLBACK_FAILED         = 3
 } pa_rollback_status_t;
 
-#define PA_UID_ROOT             0U
-#define PA_UID_FAULTLOGGERD     1202U
-#define PA_UID_INSTALLS         3060U
+#define PA_DEFAULT_SAFE_MASK             0x07U
+#define PA_ALL_MODULES_MASK              0x3FU
+
+#define PA_UID_ROOT                      0U
+#define PA_UID_FAULTLOGGERD              1202U
+#define PA_UID_INSTALLS                  3060U
+#define PA_UID_SECURITY_PRIVACY_SERVER   7788U
+#define PA_UID_CCCS                      7995U
+#define PA_UID_CLOUD_DEVELOP_PROXY       7996U
+#define PA_UID_CLIENT_CLOUD_ACCELERATE   7997U
+#define PA_UID_SAFE_BROWSING_SERVICE     7032U
 
 typedef enum {
     PA_STAGE_PREP_V4    = 0,
@@ -126,6 +138,9 @@ typedef struct {
     size_t               dynamic_rules_enabled;
     size_t               dynamic_rules_resolved;
     size_t               dynamic_rules_unresolved;
+    size_t               dynamic_probe_skipped_eacces;
+    int                  legacy_state_detected;
+    int                  legacy_state_migrated;
     char                 unresolved_pkgs[256];
     int                  last_rolled_back;
     int                  last_rollback_failed;
@@ -169,12 +184,31 @@ int  pa_validate_v6_cidr(const char *cidr);
 int  pa_init(pa_context_t *ctx, const pa_config_t *cfg);
 
 /* Load rules from text buffer or file with strict Fail-Closed validation.
- * Rejects DROP (-EPERM), UID 0/1202/3060 (-EACCES), private CIDR block (-EACCES),
- * const.* sysparam (-EACCES), and invalid reject-with (-EINVAL). */
+ * Rejects DROP (-EPERM), protected UIDs 0/1202/3060/7788/7995/7996/7997 (-EACCES),
+ * private CIDR block (-EACCES), const.* sysparam (-EACCES), and invalid reject-with (-EINVAL).
+ * Syncs each module's enabled flag to its parsed default_enabled value. */
 int  pa_load_rules_text(pa_context_t *ctx, const char *text);
 int  pa_load_rules_file(pa_context_t *ctx, const char *path);
 
-/* Load 6-module toggle state from privacy_state.conf (O_NOFOLLOW + S_ISREG). */
+/* Exact fingerprint + SHA-256 check for the untouched legacy 298B all-ON (0x3F)
+ * factory template. Returns 1 only on exact normalized byte + digest match; 0 otherwise. */
+int  pa_is_legacy_w48_factory_state(const char *text);
+
+/* Atomically migrate an untouched legacy 298B factory state file to canonical
+ * safe 0x07 (preserving a single backup_path copy before rename). Never touches user files.
+ * Caller holding pa_lock_acquire() should call pa_migrate_legacy_state_file_locked(). */
+int  pa_migrate_legacy_state_file_locked(pa_context_t *ctx, const char *state_path,
+                                         const char *backup_path, int *migrated_out);
+int  pa_migrate_legacy_state_file(pa_context_t *ctx, const char *state_path,
+                                  const char *backup_path, int *migrated_out);
+
+/* Cross-process flock helpers so load -> migrate -> resolve -> build -> execute share 1 lock. */
+int  pa_lock_acquire(const pa_config_t *cfg, int *out_fd);
+void pa_lock_release(int lfd);
+
+/* Load 6-module toggle state from privacy_state.conf (O_NOFOLLOW + S_ISREG, rejects NUL).
+ * Automatically falls back to rule defaults (0x07) in memory if the file matches the
+ * exact untouched legacy 298B factory template. */
 int  pa_load_state_file(pa_context_t *ctx, const char *path);
 
 /* Set module bitmask directly (bits 0..5). */
@@ -185,7 +219,8 @@ uint32_t pa_get_module_mask(const pa_context_t *ctx);
  *   1. Explicit --uid-map / --packages-list file (supports "pkg uid", "pkg=uid", BMS JSON)
  *   2. Authoritative BMS JSON/KV manifest (cfg.bms_manifest_path)
  *   3. Authoritative OHOS user 100 app directory owner st_uid (cfg.ohos_app_el2_dir/<bundle>)
- * Fails Closed (-EACCES) if any dynamic package resolves to UID 0/1202/3060! */
+ * Fails Closed (-EACCES) if any dynamic package resolves to protected UID
+ * 0/1202/3060/7788/7995/7996/7997! */
 int  pa_resolve_dynamic_uids_text(pa_context_t *ctx, const char *text);
 int  pa_resolve_dynamic_uids_file(pa_context_t *ctx, const char *path);
 int  pa_resolve_dynamic_uids_authoritative(pa_context_t *ctx);
@@ -202,6 +237,7 @@ int  pa_format_plan_text(const pa_plan_t *plan, char *out, size_t cap);
 /* Execute audited plan via direct fork()+execv() (zero shell, zero system/popen).
  * In dry_run mode, validates and returns 0 without spawning binaries. */
 int  pa_execute_plan(pa_context_t *ctx, const pa_plan_t *plan);
+int  pa_execute_plan_locked(pa_context_t *ctx, const pa_plan_t *plan);
 
 /* Convenience one-shot flow: load rules + state + dynamic UIDs + build + audit + execute. */
 int  pa_run_oneshot(pa_context_t *ctx, int reset_all, pa_plan_t *plan_out);

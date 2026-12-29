@@ -869,21 +869,22 @@ ssize_t CbReadlink(const char *path, char *buf, size_t cap, void *user)
 
 void ApplyDrmTransformPixel(uint32_t drmRot, int sx, int sy, int sw, int sh, int &ox, int &oy)
 {
+	/* XRING O1 DPU silicon (dpu_plane.c + veu_wdma.c): CW ROT_* first, then H_FLIP/V_FLIP */
 	int rx = sx;
 	int ry = sy;
 	int rw = sw;
 	int rh = sh;
 	if ((drmRot & DRM_MODE_ROTATE_90) != 0u) {
-		rx = sy;
-		ry = (sw - 1) - sx;
+		rx = (sh - 1) - sy;
+		ry = sx;
 		rw = sh;
 		rh = sw;
 	} else if ((drmRot & DRM_MODE_ROTATE_180) != 0u) {
 		rx = (sw - 1) - sx;
 		ry = (sh - 1) - sy;
 	} else if ((drmRot & DRM_MODE_ROTATE_270) != 0u) {
-		rx = (sh - 1) - sy;
-		ry = sx;
+		rx = sy;
+		ry = (sw - 1) - sx;
 		rw = sh;
 		rh = sw;
 	}

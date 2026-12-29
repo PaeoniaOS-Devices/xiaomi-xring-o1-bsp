@@ -170,6 +170,7 @@ DijunHald8ColorSessionArbiter::DijunHald8ColorSessionArbiter()
     memset(scanner_notify_path_, 0, sizeof(scanner_notify_path_));
     memset(provider_ctl_path_, 0, sizeof(provider_ctl_path_));
     memset(&stats_, 0, sizeof(stats_));
+    stats_.handover_budget_ms = 120u;
     memset(synced_ring_, 0, sizeof(synced_ring_));
     cam_cli_.SetPreemptCallback(&DijunHald8ColorSessionArbiter::OnPreemptedStatic, this);
 }
@@ -297,11 +298,23 @@ int DijunHald8ColorSessionArbiter::YieldRouteBLocked(
     bool is_call_preempt)
 {
     (void)reason;
+    const uint64_t t0_us = arb_mono_us();
     WriteProviderStateLocked("STOPPED\n");
     if (stats_.active_route_b_sid != 0ULL) {
         (void)cam_cli_.ReleaseSessionIfMatches(stats_.active_route_b_sid, 0u);
     } else {
         (void)cam_cli_.ReleaseSession(0u);
+    }
+    /* Wave C4: Drop idle UDS transport immediately on Route B yield (0 lingering FDs/sockets) */
+    cam_cli_.Disconnect();
+    const uint64_t dt_us = arb_mono_us() - t0_us;
+    stats_.last_yield_handover_us = dt_us;
+    if (dt_us > stats_.max_yield_handover_us) {
+        stats_.max_yield_handover_us = dt_us;
+    }
+    const uint32_t bms = stats_.handover_budget_ms ? stats_.handover_budget_ms : 120u;
+    if (dt_us > static_cast<uint64_t>(bms) * 1000ULL) {
+        ++stats_.handover_budget_exceeded_count;
     }
     stats_.active_route_b_sid = 0ULL;
     stats_.state = DIJUN_HALD8_COLOR_ARB_IDLE_HMOS_A;
@@ -315,6 +328,13 @@ int DijunHald8ColorSessionArbiter::YieldRouteBLocked(
     }
     __atomic_store_n(&async_preempted_, 0, __ATOMIC_RELEASE);
     return 0;
+}
+
+void DijunHald8ColorSessionArbiter::SetHandoverBudgetMs(uint32_t budget_ms)
+{
+    pthread_mutex_lock(&mu_);
+    stats_.handover_budget_ms = (budget_ms > 0u) ? budget_ms : 120u;
+    pthread_mutex_unlock(&mu_);
 }
 
 int DijunHald8ColorSessionArbiter::NotifyContainerAppState(
@@ -353,6 +373,10 @@ int DijunHald8ColorSessionArbiter::NotifyContainerAppState(
                     stats_.last_handover_us = dt_us;
                     if (dt_us > stats_.max_handover_us) {
                         stats_.max_handover_us = dt_us;
+                    }
+                    const uint32_t bms = stats_.handover_budget_ms ? stats_.handover_budget_ms : 120u;
+                    if (dt_us > static_cast<uint64_t>(bms) * 1000ULL) {
+                        ++stats_.handover_budget_exceeded_count;
                     }
                     ++stats_.route_b_acquires;
                     copy_str(stats_.active_package, sizeof(stats_.active_package), package_name);

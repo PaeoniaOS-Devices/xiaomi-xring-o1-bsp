@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * xr_usb_dac.h - External USB DAC (snd-usb-audio) Bit-Perfect Hardware Sample-Rate Passthrough.
- * Probes /proc/asound/cardN/{usbid,stream0}, selects exact native rate (44.1kHz..384kHz) &
- * bit depth (S16_LE / S24_3LE / S24_LE / S32_LE / DoP DSD64/128 / native DSD_U32_BE),
+ * Probes /proc/asound/cardN/{usbid,stream0}, selects exact native rate (44.1kHz..768kHz) &
+ * bit depth (S16_LE / S24_3LE / S24_LE / S32_LE / DoP DSD64/128/256 / native DSD_U32_BE),
  * bypasses 48kHz resampling and all speaker/SpatialDap DSP, and configures Linux ALSA hw_params.
  */
 #ifndef XR_USB_DAC_H
@@ -71,7 +71,7 @@ struct xr_usb_dac_hw_plan {
     uint32_t bytes_per_frame;
     uint32_t alsa_fmt;       /* DIJUN_ALSA_FMT_* */
     uint32_t tinyalsa_fmt;   /* TINYALSA_PCM_FORMAT_* */
-    uint32_t dop_dsd_rate;   /* 0=PCM, 64=DSD64 DoP, 128=DSD128 DoP, 256=Native DSD */
+    uint32_t dop_dsd_rate;   /* 0=PCM, 64=DSD64 DoP/Native, 128=DSD128 DoP/Native, 256=DSD256 DoP/Native, 512=Native DSD512 */
     bool     bit_perfect;
 };
 
@@ -100,12 +100,25 @@ int xr_usb_dac_plan_native_dsd_hw_params(const struct xr_usb_dac_caps *caps,
                                          uint32_t req_bit_width,
                                          struct xr_usb_dac_hw_plan *out_plan);
 
-/* Detect standard DoP (DSD over PCM) alternating 0x05 / 0xFA marker bytes in 24/32-bit stereo PCM */
+/* Detect standard DoP (DSD over PCM) alternating 0x05 / 0xFA marker bytes in 24/32-bit stereo PCM.
+ * sample_fmt MUST be DIJUN_ALSA_FMT_S24_3LE (6B/frame, msb=2), DIJUN_ALSA_FMT_S24_LE (8B/frame, msb=2),
+ * or DIJUN_ALSA_FMT_S32_LE (8B/frame, msb=3) to prevent 6B/8B stride misalignment. */
+uint32_t xr_usb_dac_detect_dop_marker_fmt(const uint8_t *pcm_bytes,
+                                          size_t byte_len,
+                                          uint32_t sample_rate_hz,
+                                          uint32_t bit_width,
+                                          uint32_t channels,
+                                          uint32_t sample_fmt);
+
+/* Backward-compatible wrapper (assumes packed S24_3LE for 24-bit and left-aligned S32_LE for 32-bit). */
 uint32_t xr_usb_dac_detect_dop_marker(const uint8_t *pcm_bytes,
                                       size_t byte_len,
                                       uint32_t sample_rate_hz,
                                       uint32_t bit_width,
                                       uint32_t channels);
+
+/* UB-free conversion from left-aligned S32_LE to ALSA right-aligned sign-extended S24_LE (>> 8). */
+void xr_usb_dac_pack_s32_to_s24_le(const uint8_t *src_s32, uint8_t *dst_s24, size_t n_samples);
 
 /* Direct Linux ALSA /dev/snd/pcmC<card>D0p open + SNDRV_PCM_IOCTL_HW_PARAMS configuration
  * (used when libtinyalsav2 is unavailable or when requesting native DSD_U32_BE / 384kHz direct) */

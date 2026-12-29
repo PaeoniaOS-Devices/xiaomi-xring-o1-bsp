@@ -119,7 +119,18 @@ int pa_find_module(const char *name) {
 }
 
 int pa_is_protected_uid(uint32_t uid) {
-    return (uid == PA_UID_ROOT || uid == PA_UID_FAULTLOGGERD || uid == PA_UID_INSTALLS) ? 1 : 0;
+    switch (uid) {
+        case PA_UID_ROOT:
+        case PA_UID_FAULTLOGGERD:
+        case PA_UID_INSTALLS:
+        case PA_UID_SECURITY_PRIVACY_SERVER:
+        case PA_UID_CCCS:
+        case PA_UID_CLOUD_DEVELOP_PROXY:
+        case PA_UID_CLIENT_CLOUD_ACCELERATE:
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 static int parse_v4_cidr_parts(const char *cidr, uint32_t *ip_out, uint32_t *plen_out) {
@@ -336,19 +347,21 @@ static void init_builtin_130_modules(pa_context_t *ctx) {
     memset(ctx->modules, 0, sizeof(ctx->modules));
     for (int i = 0; i < PA_MAX_MODULES; ++i) {
         pa_copy(ctx->modules[i].name, sizeof(ctx->modules[i].name), kModuleNames[i]);
-        ctx->modules[i].default_enabled = 1;
-        ctx->modules[i].enabled = 1;
+        int def_on = ((PA_DEFAULT_SAFE_MASK & (1U << (unsigned)i)) != 0U) ? 1 : 0;
+        ctx->modules[i].default_enabled = def_on;
+        ctx->modules[i].enabled = def_on;
     }
 }
 
 static const char kBuiltinDefaultRules130[] =
-    "# Built-in .130 SP10 dual-stack privacy guard rules (0 B resident)\n"
-    "MODULE hiview_telemetry 1 hiviewdfx.hiview.ue.enable=false,persist.hiview.cloud_upload=0,hiviewdfx.logservice.remotelog.enable=false\n"
+    "# Built-in .130 SP10 dual-stack privacy guard rules (0 B resident, safe mask 0x07)\n"
+    "EXEMPT_HSP com.huawei.hmos.adshsp keep_stub_for_3p_apps\n"
+    "MODULE hiview_telemetry 1 persist.hiviewdfx.hiview.ue.enable=false,persist.hiview.cloud_upload=0,persist.hiviewdfx.logservice.remotelog.on=false\n"
     "MODULE oaid_zero_lock 1 persist.dijun.oaid.zero_lock=1,persist.sys.oaid.disable=1\n"
     "MODULE security_guard_cloud 1 persist.dijun.secguard.cloud=0,persist.security.guard.upload=0\n"
-    "MODULE install_cloud_scan 1 persist.dijun.install.cloud_scan=0,persist.bms.cloud.verify=0\n"
-    "MODULE browser_url_check 1 persist.dijun.browser.url_cloud=0,persist.dijun.ime.cloud_sync=0\n"
-    "MODULE ad_bidding_sink 1 persist.dijun.ads.null_sink=1,persist.dijun.promo.disable=1\n"
+    "MODULE install_cloud_scan 0 persist.dijun.install.cloud_scan=0\n"
+    "MODULE browser_url_check 0 persist.dijun.browser.url_cloud=0,persist.dijun.ime.cloud_sync=0\n"
+    "MODULE ad_bidding_sink 0 persist.dijun.ads.null_sink=1,persist.dijun.promo.disable=1\n"
     "RULE hiview_telemetry tcp 1201 0.0.0.0/0 ::/0 any tcp-reset hiview_cloud\n"
     "RULE hiview_telemetry udp 1201 0.0.0.0/0 ::/0 any icmp-port-unreachable hiview_cloud_udp\n"
     "RULE hiview_telemetry tcp 7234 0.0.0.0/0 ::/0 any tcp-reset hiview_upload\n"
@@ -357,8 +370,6 @@ static const char kBuiltinDefaultRules130[] =
     "RULE hiview_telemetry udp 7444 0.0.0.0/0 ::/0 any icmp-port-unreachable hiviewcare_diag_udp\n"
     "RULE hiview_telemetry tcp 7508 0.0.0.0/0 ::/0 any tcp-reset hianalytics_130\n"
     "RULE hiview_telemetry udp 7508 0.0.0.0/0 ::/0 any icmp-port-unreachable hianalytics_130_udp\n"
-    "RULE hiview_telemetry tcp 7995 0.0.0.0/0 ::/0 any tcp-reset cccs_130\n"
-    "RULE hiview_telemetry udp 7995 0.0.0.0/0 ::/0 any icmp-port-unreachable cccs_130_udp\n"
     "RULE oaid_zero_lock tcp 6101 0.0.0.0/0 ::/0 any tcp-reset oaid_service\n"
     "RULE oaid_zero_lock udp 6101 0.0.0.0/0 ::/0 any icmp-port-unreachable oaid_service_udp\n"
     "RULE security_guard_cloud tcp 3520 0.0.0.0/0 ::/0 any tcp-reset secguard\n"
@@ -367,14 +378,8 @@ static const char kBuiltinDefaultRules130[] =
     "RULE security_guard_cloud udp 3521 0.0.0.0/0 ::/0 any icmp-port-unreachable seccollector_udp\n"
     "RULE security_guard_cloud tcp 3508 0.0.0.0/0 ::/0 any tcp-reset secaudit\n"
     "RULE security_guard_cloud udp 3508 0.0.0.0/0 ::/0 any icmp-port-unreachable secaudit_udp\n"
-    "RULE install_cloud_scan tcp 7996 0.0.0.0/0 ::/0 any tcp-reset cloud_dev_proxy\n"
-    "RULE install_cloud_scan udp 7996 0.0.0.0/0 ::/0 any icmp-port-unreachable cloud_dev_proxy_udp\n"
-    "RULE install_cloud_scan tcp 7997 0.0.0.0/0 ::/0 any tcp-reset cloud_accel\n"
-    "RULE install_cloud_scan udp 7997 0.0.0.0/0 ::/0 any icmp-port-unreachable cloud_accel_udp\n"
-    "RULE install_cloud_scan tcp dynamic:com.huawei.hms.appverify 0.0.0.0/0 ::/0 any tcp-reset appverify_dyn\n"
-    "RULE install_cloud_scan udp dynamic:com.huawei.hms.appverify 0.0.0.0/0 ::/0 any icmp-port-unreachable appverify_dyn_udp\n"
-    "RULE browser_url_check tcp 7788 0.0.0.0/0 ::/0 any tcp-reset sec_privacy_url\n"
-    "RULE browser_url_check udp 7788 0.0.0.0/0 ::/0 any icmp-port-unreachable sec_privacy_url_udp\n"
+    "RULE browser_url_check tcp 7032 0.0.0.0/0 ::/0 any tcp-reset safe_browsing\n"
+    "RULE browser_url_check udp 7032 0.0.0.0/0 ::/0 any icmp-port-unreachable safe_browsing_udp\n"
     "RULE ad_bidding_sink tcp dynamic:com.huawei.hms.adsservice 0.0.0.0/0 ::/0 any tcp-reset adsservice_dyn\n"
     "RULE ad_bidding_sink udp dynamic:com.huawei.hms.adsservice 0.0.0.0/0 ::/0 any icmp-port-unreachable adsservice_dyn_udp\n"
     "RULE ad_bidding_sink tcp dynamic:com.huawei.hms.analyticsservice 0.0.0.0/0 ::/0 any tcp-reset analytics_dyn\n"
@@ -392,36 +397,53 @@ int pa_init(pa_context_t *ctx, const pa_config_t *cfg) {
     return pa_load_rules_text(ctx, kBuiltinDefaultRules130);
 }
 
-static int read_reg_file_bounded(const char *path, char *buf, size_t cap) {
-    if (!path || !path[0] || !buf || cap < 2U) return -EINVAL;
-    buf[0] = '\0';
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -errno;
+static int pa_parse_strict_u32(const char *s, uint32_t *out) {
+    if (!s || !s[0] || !out) return -1;
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    char *endp = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &endp, 10);
+    if (errno != 0 || !endp || *endp != '\0' || v > 0xFFFFFFFFUL) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int read_reg_fd_bounded_nonul(int fd, struct stat *st_out, char *buf, size_t cap) {
     struct stat st;
-    if (fstat(fd, &st) != 0) {
-        int e = -errno;
-        close(fd);
-        return e;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        close(fd);
-        return -ELOOP;
-    }
+    if (fstat(fd, &st) != 0) return -errno;
+    if (!S_ISREG(st.st_mode)) return -ELOOP;
+    if (st.st_size < 0 || (uint64_t)st.st_size >= (uint64_t)cap) return -EFBIG;
     size_t got = 0U;
     while (got < cap - 1U) {
         ssize_t n = read(fd, buf + got, cap - 1U - got);
         if (n > 0) got += (size_t)n;
         else if (n == 0) break;
         else if (errno == EINTR) continue;
-        else {
-            int e = -errno;
-            close(fd);
-            return e;
-        }
+        else return -errno;
     }
-    close(fd);
+    if (got == cap - 1U) {
+        char probe = '\0';
+        ssize_t pn = read(fd, &probe, 1U);
+        if (pn > 0) return -EFBIG;
+        if (pn < 0 && errno != EINTR) return -errno;
+    }
+    if (got > 0U && memchr(buf, '\0', got) != NULL) return -EINVAL;
     buf[got] = '\0';
+    if (st_out) *st_out = st;
     return (int)got;
+}
+
+static int read_reg_file_bounded(const char *path, char *buf, size_t cap) {
+    if (!path || !path[0] || !buf || cap < 2U) return -EINVAL;
+    buf[0] = '\0';
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int r = read_reg_fd_bounded_nonul(fd, NULL, buf, cap);
+    close(fd);
+    if (r < 0) buf[0] = '\0';
+    return r;
 }
 
 int pa_load_rules_text(pa_context_t *ctx, const char *text) {
@@ -435,8 +457,9 @@ int pa_load_rules_text(pa_context_t *ctx, const char *text) {
     memset(tmp_mods, 0, sizeof(tmp_mods));
     for (int i = 0; i < PA_MAX_MODULES; ++i) {
         pa_copy(tmp_mods[i].name, sizeof(tmp_mods[i].name), kModuleNames[i]);
-        tmp_mods[i].default_enabled = 1;
-        tmp_mods[i].enabled = ctx->modules[i].name[0] ? ctx->modules[i].enabled : 1;
+        int def_on = ((PA_DEFAULT_SAFE_MASK & (1U << (unsigned)i)) != 0U) ? 1 : 0;
+        tmp_mods[i].default_enabled = def_on;
+        tmp_mods[i].enabled = def_on;
     }
 
     int fail_rc = 0;
@@ -487,6 +510,7 @@ int pa_load_rules_text(pa_context_t *ctx, const char *text) {
                 break;
             }
             tmp_mods[idx].default_enabled = def_en ? 1 : 0;
+            tmp_mods[idx].enabled = def_en ? 1 : 0;
             int prc = parse_module_params(&tmp_mods[idx], pcsv, ctx->last_error, sizeof(ctx->last_error));
             if (prc != 0) {
                 fail_rc = prc;
@@ -577,22 +601,20 @@ int pa_load_rules_text(pa_context_t *ctx, const char *text) {
                 r->is_dynamic_pkg = 1;
                 pa_copy(r->package_name, sizeof(r->package_name), pkg);
             } else {
-                char *endp = NULL;
-                errno = 0;
-                unsigned long u = strtoul(uid_s, &endp, 10);
-                if (errno != 0 || !endp || *endp != '\0' || uid_s[0] == '-' || u > 0xFFFFFFFFUL) {
+                uint32_t u = 0U;
+                if (pa_parse_strict_u32(uid_s, &u) != 0) {
                     pa_set_err(ctx->last_error, sizeof(ctx->last_error), "静态 UID 格式无效");
                     fail_rc = -EINVAL;
                     break;
                 }
-                if (pa_is_protected_uid((uint32_t)u)) {
+                if (pa_is_protected_uid(u)) {
                     pa_set_err(ctx->last_error, sizeof(ctx->last_error),
-                               "BLOCKED: 硬编码白名单禁止阻断 UID 0 / 1202 (faultloggerd) / 3060 (installs)");
+                               "BLOCKED: 硬编码白名单禁止阻断受保护 UID (0/1202/3060/7788/7995/7996/7997)");
                     fail_rc = -EACCES;
                     break;
                 }
                 r->is_dynamic_pkg = 0;
-                r->uid_owner = (uint32_t)u;
+                r->uid_owner = u;
             }
 
             if (strcmp(dp_s, "any") == 0) {
@@ -650,12 +672,428 @@ int pa_load_rules_file(pa_context_t *ctx, const char *path) {
     return rc;
 }
 
+static const char kCanonicalSafe0x07PrivacyState[] =
+    "# SPDX-License-Identifier: Apache-2.0\n"
+    "# HarmonyOS NEXT 7.0 (.130 SP10) Safe Default Privacy State (mask=0x07)\n"
+    "# Target path: /data/vendor/dijun/privacy_state.conf (mirrored to /data/vendor/dijun_privacy/privacy_state.conf)\n"
+    "hiview_telemetry=1\n"
+    "oaid_zero_lock=1\n"
+    "security_guard_cloud=1\n"
+    "install_cloud_scan=0\n"
+    "browser_url_check=0\n"
+    "ad_bidding_sink=0\n";
+
+/* Exact 298-byte legacy all-ON factory template shipped in R4P8..R4P10-r5
+ * (SHA-256: f2f1e0f41f6027df3898c371d6f53ba7c795b7dbb707fc28393a2db9fcbc783f). */
+static const char kLegacyW48FactoryPrivacyState[] =
+    "# Default-All-ON Privacy & Zero-Ad Purification State\n"
+    "# Target path: /data/vendor/dijun/privacy_state.conf (seeded from /vendor/etc/dijun/privacy_state.conf.default)\n"
+    "hiview_telemetry=1\n"
+    "oaid_zero_lock=1\n"
+    "security_guard_cloud=1\n"
+    "install_cloud_scan=1\n"
+    "browser_url_check=1\n"
+    "ad_bidding_sink=1\n";
+
+static const uint8_t kLegacyW48FactorySha256[32] = {
+    0xf2, 0xf1, 0xe0, 0xf4, 0x1f, 0x60, 0x27, 0xdf,
+    0x38, 0x98, 0xc3, 0x71, 0xd6, 0xf5, 0x3b, 0xa7,
+    0xc7, 0x95, 0xb7, 0xdb, 0xb7, 0x07, 0xfc, 0x28,
+    0x39, 0x3a, 0x2d, 0xb9, 0xfc, 0xbc, 0x78, 0x3f,
+};
+
+static uint32_t pa_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void pa_sha256_transform(uint32_t state[8], const uint8_t blk[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) |
+               ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) |
+               (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = pa_rotr32(w[i - 15], 7U) ^ pa_rotr32(w[i - 15], 18U) ^ (w[i - 15] >> 3U);
+        uint32_t s1 = pa_rotr32(w[i - 2], 17U) ^ pa_rotr32(w[i - 2], 19U) ^ (w[i - 2] >> 10U);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t S1 = pa_rotr32(e, 6U) ^ pa_rotr32(e, 11U) ^ pa_rotr32(e, 25U);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = pa_rotr32(a, 2U) ^ pa_rotr32(a, 13U) ^ pa_rotr32(a, 22U);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void pa_sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t state[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
+    };
+    uint8_t blk[64];
+    size_t pos = 0U;
+    while (len - pos >= 64U) {
+        pa_sha256_transform(state, data + pos);
+        pos += 64U;
+    }
+    size_t rem = len - pos;
+    memset(blk, 0, sizeof(blk));
+    if (rem > 0U) memcpy(blk, data + pos, rem);
+    blk[rem] = 0x80U;
+    if (rem >= 56U) {
+        pa_sha256_transform(state, blk);
+        memset(blk, 0, sizeof(blk));
+    }
+    uint64_t bits = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        blk[63 - i] = (uint8_t)((bits >> (unsigned)(i * 8)) & 0xFFULL);
+    }
+    pa_sha256_transform(state, blk);
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4]     = (uint8_t)((state[i] >> 24) & 0xFFU);
+        out[i * 4 + 1] = (uint8_t)((state[i] >> 16) & 0xFFU);
+        out[i * 4 + 2] = (uint8_t)((state[i] >> 8) & 0xFFU);
+        out[i * 4 + 3] = (uint8_t)(state[i] & 0xFFU);
+    }
+}
+
+static const char *pa_skip_utf8_bom(const char *s) {
+    if (!s) return "";
+    const unsigned char *u = (const unsigned char *)s;
+    if (u[0] == 0xEFU && u[1] == 0xBBU && u[2] == 0xBFU) return s + 3;
+    return s;
+}
+
+static int pa_parse_state_mask_strict(const char *text, uint32_t *mask_out) {
+    if (!text || !text[0] || !mask_out) return 0;
+    int seen[PA_MAX_MODULES] = { 0, 0, 0, 0, 0, 0 };
+    uint32_t mask = 0U;
+    const char *p = pa_skip_utf8_bom(text);
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+        const char *s = p;
+        while (s < eol && (*s == ' ' || *s == '\t')) s++;
+        const char *e = eol;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
+        if (s < e && *s != '#') {
+            const char *eq = NULL;
+            for (const char *q = s; q < e; ++q) {
+                if (*q == '=') { eq = q; break; }
+            }
+            if (!eq || eq == s || eq + 1 >= e) return 0;
+            const char *ke = eq;
+            while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+            const char *vs = eq + 1;
+            while (vs < e && (*vs == ' ' || *vs == '\t')) vs++;
+            size_t kl = (size_t)(ke - s);
+            size_t vl = (size_t)(e - vs);
+            if (vl != 1U || (*vs != '0' && *vs != '1')) return 0;
+            char kbuf[48];
+            if (kl == 0U || kl >= sizeof(kbuf)) return 0;
+            memcpy(kbuf, s, kl);
+            kbuf[kl] = '\0';
+            int idx = pa_find_module(kbuf);
+            if (idx < 0 || seen[idx]) return 0;
+            seen[idx] = 1;
+            if (*vs == '1') mask |= (1U << (unsigned)idx);
+        }
+        p = eol;
+        while (*p == '\n' || *p == '\r') p++;
+    }
+    for (int i = 0; i < PA_MAX_MODULES; ++i) {
+        if (!seen[i]) return 0;
+    }
+    *mask_out = mask;
+    return 1;
+}
+
+int pa_is_legacy_w48_factory_state(const char *text) {
+    if (!text || !text[0]) return 0;
+    const char *p = pa_skip_utf8_bom(text);
+    char norm[512];
+    size_t nlen = 0U;
+    while (*p) {
+        if (*p == '\r' && p[1] == '\n') {
+            p++;
+            continue;
+        }
+        if (nlen + 1U >= sizeof(norm)) return 0;
+        norm[nlen++] = *p++;
+    }
+    norm[nlen] = '\0';
+
+    const size_t exp_len = sizeof(kLegacyW48FactoryPrivacyState) - 1U;
+    if (nlen != exp_len) return 0;
+    if (memcmp(norm, kLegacyW48FactoryPrivacyState, exp_len) != 0) return 0;
+
+    uint8_t digest[32];
+    pa_sha256_compute((const uint8_t *)norm, nlen, digest);
+    if (memcmp(digest, kLegacyW48FactorySha256, 32U) != 0) return 0;
+
+    uint32_t mask = 0U;
+    return (pa_parse_state_mask_strict(norm, &mask) && mask == PA_ALL_MODULES_MASK) ? 1 : 0;
+}
+
+static int pa_write_all_fd(int fd, const char *buf, size_t len) {
+    size_t off = 0U;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w > 0) off += (size_t)w;
+        else if (w < 0 && errno == EINTR) continue;
+        else return -errno;
+    }
+    return 0;
+}
+
+static int open_parent_dir_nosymlink(const char *path, char *base_out, size_t base_cap, int *dirfd_out) {
+    if (!path || !path[0] || !base_out || base_cap < 2U || !dirfd_out) return -EINVAL;
+    *dirfd_out = -1;
+    size_t plen = strlen(path);
+    if (plen == 0U || path[plen - 1U] == '/') return -EINVAL;
+    const char *sl = strrchr(path, '/');
+    char dir_buf[384];
+    const char *base = NULL;
+    if (!sl) {
+        pa_copy(dir_buf, sizeof(dir_buf), ".");
+        base = path;
+    } else if (sl == path) {
+        pa_copy(dir_buf, sizeof(dir_buf), "/");
+        base = sl + 1;
+    } else {
+        size_t dlen = (size_t)(sl - path);
+        if (dlen >= sizeof(dir_buf)) return -ENAMETOOLONG;
+        memcpy(dir_buf, path, dlen);
+        dir_buf[dlen] = '\0';
+        base = sl + 1;
+    }
+    if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0 ||
+        strlen(base) >= base_cap) {
+        return -EINVAL;
+    }
+    int dfd = open(dir_buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        int e = errno;
+        if (e == ENOTDIR) {
+            struct stat lst;
+            if (lstat(dir_buf, &lst) == 0 && S_ISLNK(lst.st_mode)) return -ELOOP;
+        }
+        return -e;
+    }
+    struct stat dst;
+    if (fstat(dfd, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        int e = errno ? -errno : -ENOTDIR;
+        close(dfd);
+        return e;
+    }
+    pa_copy(base_out, base_cap, base);
+    *dirfd_out = dfd;
+    return 0;
+}
+
+static int pa_fsync_dir_strict(int dfd) {
+    if (fsync(dfd) != 0) {
+        if (errno == EINVAL) return 0;
+        return -errno;
+    }
+    return 0;
+}
+
+int pa_migrate_legacy_state_file_locked(pa_context_t *ctx, const char *state_path,
+                                        const char *backup_path, int *migrated_out) {
+    if (migrated_out) *migrated_out = 0;
+    if (!state_path || !state_path[0]) return -EINVAL;
+
+    char sbase[160];
+    int sdirfd = -1;
+    int drc = open_parent_dir_nosymlink(state_path, sbase, sizeof(sbase), &sdirfd);
+    if (drc == -ENOENT) return 0;
+    if (drc != 0) {
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "打开状态文件父目录失败或命中符号链接");
+        return drc;
+    }
+
+    int sfd = openat(sdirfd, sbase, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) {
+        int e = -errno;
+        close(sdirfd);
+        return (e == -ENOENT) ? 0 : e;
+    }
+    char buf[2048];
+    struct stat src_st;
+    int r = read_reg_fd_bounded_nonul(sfd, &src_st, buf, sizeof(buf));
+    close(sfd);
+    if (r < 0) {
+        close(sdirfd);
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "读取待迁移状态文件失败(含非普通文件或NUL截断)");
+        return r;
+    }
+    if (!pa_is_legacy_w48_factory_state(buf)) {
+        close(sdirfd);
+        /* User-modified or already-migrated file: preserve 100% untouched. */
+        return 0;
+    }
+
+    if (backup_path && backup_path[0]) {
+        char bbase[192];
+        int bdirfd = -1;
+        int bdrc = open_parent_dir_nosymlink(backup_path, bbase, sizeof(bbase), &bdirfd);
+        if (bdrc != 0) {
+            close(sdirfd);
+            if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "打开备份父目录失败或命中符号链接");
+            return bdrc;
+        }
+        int bfd = openat(bdirfd, bbase, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (bfd >= 0) {
+            int bw = pa_write_all_fd(bfd, buf, (size_t)r);
+            if (bw == 0 && fsync(bfd) != 0) bw = -errno;
+            if (close(bfd) != 0 && bw == 0) bw = -errno;
+            if (bw == 0) bw = pa_fsync_dir_strict(bdirfd);
+            if (bw != 0) {
+                (void)unlinkat(bdirfd, bbase, 0);
+                close(bdirfd);
+                close(sdirfd);
+                if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "写入旧模板备份失败");
+                return bw;
+            }
+        } else if (errno == EEXIST) {
+            struct stat bst;
+            if (fstatat(bdirfd, bbase, &bst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(bst.st_mode)) {
+                close(bdirfd);
+                close(sdirfd);
+                if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "备份目标已存在且非普通文件(拒绝符号链接)");
+                return -ELOOP;
+            }
+        } else {
+            int e = -errno;
+            close(bdirfd);
+            close(sdirfd);
+            if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "创建旧模板备份失败");
+            return e;
+        }
+        close(bdirfd);
+    }
+
+    char tmp_base[224];
+    int tn = snprintf(tmp_base, sizeof(tmp_base), ".%s.tmp.%ld.%llu",
+                      sbase, (long)getpid(), (unsigned long long)pa_mono_ms_now());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_base)) {
+        close(sdirfd);
+        return -ENAMETOOLONG;
+    }
+
+    int tfd = openat(sdirfd, tmp_base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (tfd < 0) {
+        int e = -errno;
+        close(sdirfd);
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "创建迁移临时文件失败");
+        return e;
+    }
+
+    size_t canon_len = sizeof(kCanonicalSafe0x07PrivacyState) - 1U;
+    int wrc = pa_write_all_fd(tfd, kCanonicalSafe0x07PrivacyState, canon_len);
+    if (wrc == 0 && fsync(tfd) != 0) wrc = -errno;
+    if (close(tfd) != 0 && wrc == 0) wrc = -errno;
+    if (wrc != 0) {
+        (void)unlinkat(sdirfd, tmp_base, 0);
+        close(sdirfd);
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "写入安全 0x07 临时文件失败");
+        return wrc;
+    }
+
+    /* Pre-rename TOCTOU re-verification: confirm inode/dev/size and exact legacy template unchanged */
+    int rfd = openat(sdirfd, sbase, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd < 0) {
+        int e = -errno;
+        (void)unlinkat(sdirfd, tmp_base, 0);
+        close(sdirfd);
+        return e;
+    }
+    char recheck[2048];
+    struct stat st2;
+    int rr = read_reg_fd_bounded_nonul(rfd, &st2, recheck, sizeof(recheck));
+    close(rfd);
+    if (rr < 0 || st2.st_dev != src_st.st_dev || st2.st_ino != src_st.st_ino ||
+        st2.st_size != src_st.st_size || !pa_is_legacy_w48_factory_state(recheck)) {
+        (void)unlinkat(sdirfd, tmp_base, 0);
+        close(sdirfd);
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "迁移前源文件发生并发变更，已中止覆盖");
+        return -EAGAIN;
+    }
+
+    if (renameat(sdirfd, tmp_base, sdirfd, sbase) != 0) {
+        int e = -errno;
+        (void)unlinkat(sdirfd, tmp_base, 0);
+        close(sdirfd);
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "原子替换隐私状态文件失败");
+        return e;
+    }
+    int dsync_rc = pa_fsync_dir_strict(sdirfd);
+    if (dsync_rc != 0) {
+        close(sdirfd);
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "同步状态文件父目录失败");
+        return dsync_rc;
+    }
+
+    int vfd = openat(sdirfd, sbase, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (vfd < 0) {
+        int e = -errno;
+        close(sdirfd);
+        return e;
+    }
+    char verify_buf[2048];
+    int vr = read_reg_fd_bounded_nonul(vfd, NULL, verify_buf, sizeof(verify_buf));
+    close(vfd);
+    close(sdirfd);
+    uint32_t vmask = 0U;
+    if (vr <= 0 || !pa_parse_state_mask_strict(verify_buf, &vmask) || vmask != PA_DEFAULT_SAFE_MASK) {
+        if (ctx) pa_set_err(ctx->last_error, sizeof(ctx->last_error), "迁移回读校验失败");
+        return -EIO;
+    }
+    if (ctx) ctx->legacy_state_migrated = 1;
+    if (migrated_out) *migrated_out = 1;
+    return 0;
+}
+
+int pa_migrate_legacy_state_file(pa_context_t *ctx, const char *state_path,
+                                 const char *backup_path, int *migrated_out) {
+    int lfd = -1;
+    if (ctx && ctx->cfg.lock_path[0]) {
+        int lrc = pa_lock_acquire(&ctx->cfg, &lfd);
+        if (lrc != 0) return lrc;
+    }
+    int rc = pa_migrate_legacy_state_file_locked(ctx, state_path, backup_path, migrated_out);
+    if (lfd >= 0) pa_lock_release(lfd);
+    return rc;
+}
+
 int pa_load_state_file(pa_context_t *ctx, const char *path) {
     if (!ctx || !path || !path[0]) return -EINVAL;
+    ctx->legacy_state_detected = 0;
     char buf[2048];
     int r = read_reg_file_bounded(path, buf, sizeof(buf));
     if (r == -ENOENT) {
-        /* Keep rule defaults when state file has not yet been written */
+        /* Keep rule defaults (0x07) when state file has not yet been written */
         return 0;
     }
     if (r < 0) {
@@ -663,7 +1101,17 @@ int pa_load_state_file(pa_context_t *ctx, const char *path) {
         return r;
     }
 
-    const char *cur = buf;
+    /* Dirty-upgrade safety: exact untouched 298B all-ON (0x3F) factory template
+     * resolves to safe rule defaults (0x07) in memory; user-modified files are honored 100%. */
+    if (pa_is_legacy_w48_factory_state(buf)) {
+        ctx->legacy_state_detected = 1;
+        for (int i = 0; i < PA_MAX_MODULES; ++i) {
+            ctx->modules[i].enabled = ctx->modules[i].default_enabled;
+        }
+        return 0;
+    }
+
+    const char *cur = pa_skip_utf8_bom(buf);
     while (*cur) {
         const char *nl = strchr(cur, '\n');
         size_t llen = nl ? (size_t)(nl - cur) : strlen(cur);
@@ -671,7 +1119,7 @@ int pa_load_state_file(pa_context_t *ctx, const char *path) {
         if (llen < sizeof(line)) {
             memcpy(line, cur, llen);
             line[llen] = '\0';
-            while (llen > 0U && (line[llen - 1U] == '\r' || line[llen - 1U] == ' ')) {
+            while (llen > 0U && (line[llen - 1U] == '\r' || line[llen - 1U] == ' ' || line[llen - 1U] == '\t')) {
                 line[--llen] = '\0';
             }
             char *eq = strchr(line, '=');
@@ -716,7 +1164,7 @@ static int apply_dynamic_pkg_uid(pa_context_t *ctx, const char *pkg, uint32_t ui
             strcmp(ctx->rules[i].package_name, pkg) == 0) {
             if (pa_is_protected_uid(uid)) {
                 pa_set_err(ctx->last_error, sizeof(ctx->last_error),
-                           "BLOCKED: 动态包解析命中受保护系统 UID (0/1202/3060)");
+                           "BLOCKED: 动态包解析命中受保护系统 UID (0/1202/3060/7788/7995/7996/7997)");
                 return -EACCES;
             }
             ctx->rules[i].has_resolved_uid = 1;
@@ -755,6 +1203,37 @@ static void refresh_dynamic_resolution_stats(pa_context_t *ctx) {
     }
 }
 
+static int pa_parse_json_strict_uint(const char *key_end, const char *obj_end, uint32_t *out) {
+    if (!key_end || !out) return -1;
+    const char *q = key_end;
+    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+    if (obj_end && q >= obj_end) return -1;
+    if (*q != ':') return -1;
+    q++;
+    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+    int quoted = 0;
+    if (*q == '"') {
+        quoted = 1;
+        q++;
+    }
+    if (*q < '0' || *q > '9') return -1;
+    uint64_t val = 0ULL;
+    while (*q >= '0' && *q <= '9') {
+        val = val * 10ULL + (uint64_t)(*q - '0');
+        if (val > 0xFFFFFFFFULL) return -1;
+        q++;
+    }
+    if (quoted) {
+        if (*q != '"') return -1;
+        q++;
+    }
+    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+    if (*q != ',' && *q != '}' && *q != ']' && *q != '\0') return -1;
+    if (obj_end && q > obj_end) return -1;
+    *out = (uint32_t)val;
+    return 0;
+}
+
 /* Parse BMS JSON entries like {"bundleName":"com.foo","userId":100,"uid":20010077} */
 static int merge_dynamic_uids_json(pa_context_t *ctx, const char *text) {
     if (!ctx || !text) return 0;
@@ -786,31 +1265,23 @@ static int merge_dynamic_uids_json(pa_context_t *ctx, const char *text) {
         if (*q != '"' || pi == 0U) { p = q; continue; }
         q++;
 
-        /* Enforce userId == 100 filter when explicit "userId" field is present in this JSON object */
+        /* Enforce userId == 100 filter strictly when explicit "userId" field is present */
         int user_ok = 1;
         const char *usk = strstr(obj_start, "\"userId\"");
         if (usk && (!obj_end || usk < obj_end)) {
-            const char *usq = usk + 8;
-            while (*usq == ' ' || *usq == '\t' || *usq == ':' || *usq == '"') usq++;
-            char *uep = NULL;
-            errno = 0;
-            long user_id = strtol(usq, &uep, 10);
-            if (errno == 0 && uep && uep != usq && user_id != 100L) {
+            uint32_t user_id = 0U;
+            if (pa_parse_json_strict_uint(usk + 8, obj_end, &user_id) != 0 || user_id != 100U) {
                 user_ok = 0;
             }
         }
 
         if (user_ok) {
-            /* Search for "uid" within the same JSON object */
+            /* Strictly parse "uid" within the same JSON object (rejects trailing garbage/sign/overflow) */
             const char *uk = strstr(obj_start, "\"uid\"");
             if (uk && (!obj_end || uk < obj_end)) {
-                const char *uq = uk + 5;
-                while (*uq == ' ' || *uq == '\t' || *uq == ':' || *uq == '"') uq++;
-                char *ep = NULL;
-                errno = 0;
-                unsigned long u = strtoul(uq, &ep, 10);
-                if (errno == 0 && ep && ep != uq && u <= 0xFFFFFFFFUL) {
-                    int arc = apply_dynamic_pkg_uid(ctx, pkg, (uint32_t)u);
+                uint32_t u = 0U;
+                if (pa_parse_json_strict_uint(uk + 5, obj_end, &u) == 0) {
+                    int arc = apply_dynamic_pkg_uid(ctx, pkg, u);
                     if (arc != 0) return arc;
                 }
             }
@@ -859,11 +1330,9 @@ static int merge_dynamic_uids_text(pa_context_t *ctx, const char *text) {
                     parsed = 1;
                 }
                 if (parsed) {
-                    char *endp = NULL;
-                    errno = 0;
-                    unsigned long u = strtoul(uid_tok, &endp, 10);
-                    if (errno == 0 && endp && *endp == '\0' && uid_tok[0] != '-' && u <= 0xFFFFFFFFUL) {
-                        int arc = apply_dynamic_pkg_uid(ctx, pkg, (uint32_t)u);
+                    uint32_t u = 0U;
+                    if (pa_parse_strict_u32(uid_tok, &u) == 0) {
+                        int arc = apply_dynamic_pkg_uid(ctx, pkg, u);
                         if (arc != 0) return arc;
                     }
                 }
@@ -885,13 +1354,18 @@ int pa_resolve_dynamic_uids_text(pa_context_t *ctx, const char *text) {
     return rc;
 }
 
-static int merge_dynamic_uids_file(pa_context_t *ctx, const char *path) {
+static int merge_dynamic_uids_file_ex(pa_context_t *ctx, const char *path, int tolerate_read_eacces) {
     if (!ctx || !path || !path[0]) return 0;
     char *buf = (char *)malloc(131072U);
     if (!buf) return -ENOMEM;
     int r = read_reg_file_bounded(path, buf, 131072U);
     if (r == -ENOENT) {
         free(buf);
+        return 0;
+    }
+    if (tolerate_read_eacces && (r == -EACCES || r == -EPERM)) {
+        free(buf);
+        ctx->dynamic_probe_skipped_eacces++;
         return 0;
     }
     if (r < 0) {
@@ -901,6 +1375,10 @@ static int merge_dynamic_uids_file(pa_context_t *ctx, const char *path) {
     int rc = merge_dynamic_uids_text(ctx, buf);
     free(buf);
     return rc;
+}
+
+static int merge_dynamic_uids_file(pa_context_t *ctx, const char *path) {
+    return merge_dynamic_uids_file_ex(ctx, path, 0);
 }
 
 int pa_resolve_dynamic_uids_file(pa_context_t *ctx, const char *path) {
@@ -922,38 +1400,50 @@ int pa_resolve_dynamic_uids_file(pa_context_t *ctx, const char *path) {
  * Reflects user 100 UIDs, shared UIDs, uninstalled missing bundles, and reinstall UID changes. */
 int pa_resolve_dynamic_uids_authoritative(pa_context_t *ctx) {
     if (!ctx) return -EINVAL;
+    ctx->dynamic_probe_skipped_eacces = 0U;
     for (size_t i = 0U; i < ctx->rule_count; ++i) {
         ctx->rules[i].has_resolved_uid = 0;
         ctx->rules[i].resolved_uid = 0U;
     }
 
-    /* Source 1: Authoritative OHOS user 100 app base dir st_uid (strictly non-symlink S_ISDIR) */
+    /* Source 1: Authoritative OHOS user 100 app base dir st_uid (strictly non-symlink S_ISDIR).
+     * Tolerate EACCES/ENOENT on optional per-bundle probes (e.g. analytics_service_hap_data_file
+     * dir:getattr DENY under Enforcing=1) so neither 0x07 nor high-risk toggles fail with exit 1. */
     if (ctx->cfg.ohos_app_el2_dir[0]) {
         int dfd = open(ctx->cfg.ohos_app_el2_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dfd >= 0) {
+        if (dfd < 0) {
+            if (errno == EACCES || errno == EPERM) {
+                ctx->dynamic_probe_skipped_eacces++;
+            }
+        } else {
             for (size_t i = 0U; i < ctx->rule_count; ++i) {
                 pa_rule_t *r = &ctx->rules[i];
                 if (!r->is_dynamic_pkg || r->package_name[0] == '\0') continue;
                 struct stat st;
-                if (fstatat(dfd, r->package_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode)) {
-                    uint32_t owner_uid = (uint32_t)st.st_uid;
-                    if (pa_is_protected_uid(owner_uid)) {
-                        close(dfd);
-                        pa_set_err(ctx->last_error, sizeof(ctx->last_error),
-                                   "BLOCKED: 应用目录属主命中受保护系统 UID (0/1202/3060)");
-                        return -EACCES;
+                if (fstatat(dfd, r->package_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    if (S_ISDIR(st.st_mode)) {
+                        uint32_t owner_uid = (uint32_t)st.st_uid;
+                        if (pa_is_protected_uid(owner_uid)) {
+                            close(dfd);
+                            pa_set_err(ctx->last_error, sizeof(ctx->last_error),
+                                       "BLOCKED: 应用目录属主命中受保护系统 UID (0/1202/3060/7788/7995/7996/7997)");
+                            return -EACCES;
+                        }
+                        r->has_resolved_uid = 1;
+                        r->resolved_uid = owner_uid;
                     }
-                    r->has_resolved_uid = 1;
-                    r->resolved_uid = owner_uid;
+                } else if (errno == EACCES || errno == EPERM) {
+                    ctx->dynamic_probe_skipped_eacces++;
                 }
             }
             close(dfd);
         }
     }
 
-    /* Source 2: Authoritative BMS manifest (JSON or KV) */
+    /* Source 2: Authoritative BMS manifest (JSON or KV); tolerate read EACCES on optional source,
+     * while protected-UID hits inside parsed content still Fail-Closed with -EACCES. */
     if (ctx->cfg.bms_manifest_path[0]) {
-        int rc = merge_dynamic_uids_file(ctx, ctx->cfg.bms_manifest_path);
+        int rc = merge_dynamic_uids_file_ex(ctx, ctx->cfg.bms_manifest_path, 1);
         if (rc != 0) {
             refresh_dynamic_resolution_stats(ctx);
             return rc;
@@ -962,7 +1452,7 @@ int pa_resolve_dynamic_uids_authoritative(pa_context_t *ctx) {
 
     /* Source 3: Explicit UID map file (overrides/supplements when supplied) */
     if (ctx->cfg.packages_list_path[0]) {
-        int rc = merge_dynamic_uids_file(ctx, ctx->cfg.packages_list_path);
+        int rc = merge_dynamic_uids_file_ex(ctx, ctx->cfg.packages_list_path, 1);
         if (rc != 0) {
             refresh_dynamic_resolution_stats(ctx);
             return rc;
@@ -1201,12 +1691,25 @@ int pa_audit_plan(const pa_plan_t *plan, char *err_out, size_t err_cap) {
             if (strcmp(tok, "--reject-with") == 0 && j + 1 < c->argc) {
                 rej_with = c->argv_storage[j + 1];
             }
-            if (strcmp(tok, "--uid-owner") == 0 && j + 1 < c->argc) {
-                char *endp = NULL;
-                unsigned long u = strtoul(c->argv_storage[j + 1], &endp, 10);
-                if (!endp || *endp != '\0' || pa_is_protected_uid((uint32_t)u)) {
+            if (strcmp(tok, "--uid-owner") == 0) {
+                if (j + 1 >= c->argc) {
+                    pa_set_err(err_out, err_cap, "审计拒绝: --uid-owner 缺少参数值");
+                    return -EINVAL;
+                }
+                uint32_t u = 0U;
+                if (pa_parse_strict_u32(c->argv_storage[j + 1], &u) != 0 ||
+                    pa_is_protected_uid(u)) {
                     pa_set_err(err_out, err_cap,
-                               "审计拒绝: 禁止阻断 UID 0 / 1202 (faultloggerd) / 3060 (installs)");
+                               "审计拒绝: 禁止阻断受保护或非法 UID (0/1202/3060/7788/7995/7996/7997)");
+                    return -EACCES;
+                }
+                j++;
+            } else if (strncmp(tok, "--uid-owner=", 12U) == 0) {
+                uint32_t u = 0U;
+                if (pa_parse_strict_u32(tok + 12, &u) != 0 ||
+                    pa_is_protected_uid(u)) {
+                    pa_set_err(err_out, err_cap,
+                               "审计拒绝: 禁止阻断受保护或非法 UID (0/1202/3060/7788/7995/7996/7997)");
                     return -EACCES;
                 }
             }
@@ -1301,45 +1804,111 @@ int pa_format_plan_text(const pa_plan_t *plan, char *out, size_t cap) {
     return 0;
 }
 
+static int pa_stderr_indicates_eperm(const char *err_buf) {
+    if (!err_buf || !err_buf[0]) return 0;
+    return (pa_ascii_contains_ci(err_buf, "permission denied") ||
+            pa_ascii_contains_ci(err_buf, "operation not permitted") ||
+            pa_ascii_contains_ci(err_buf, "must be root") ||
+            pa_ascii_contains_ci(err_buf, "cap_net_admin") ||
+            pa_ascii_contains_ci(err_buf, "eperm")) ? 1 : 0;
+}
+
 static int run_argv_bounded(const char *const argv[], uint32_t timeout_ms) {
     if (!argv || !argv[0]) return -EINVAL;
     uint32_t limit_ms = timeout_ms ? timeout_ms : 5000U;
 
+    int err_pipe[2] = { -1, -1 };
+    if (pipe(err_pipe) == 0) {
+        (void)fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
+        int fl = fcntl(err_pipe[0], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(err_pipe[0], F_SETFL, fl | O_NONBLOCK);
+    }
+
     pid_t pid = fork();
-    if (pid < 0) return -errno;
+    if (pid < 0) {
+        int e = -errno;
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (err_pipe[1] >= 0) close(err_pipe[1]);
+        return e;
+    }
     if (pid == 0) {
         (void)setpgid(0, 0);
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             (void)dup2(dn, STDIN_FILENO);
             (void)dup2(dn, STDOUT_FILENO);
-            (void)dup2(dn, STDERR_FILENO);
+            if (err_pipe[1] >= 0) {
+                (void)dup2(err_pipe[1], STDERR_FILENO);
+            } else {
+                (void)dup2(dn, STDERR_FILENO);
+            }
             if (dn > STDERR_FILENO) close(dn);
+        } else if (err_pipe[1] >= 0) {
+            (void)dup2(err_pipe[1], STDERR_FILENO);
         }
+        if (err_pipe[1] > STDERR_FILENO) close(err_pipe[1]);
         execv(argv[0], (char *const *)argv);
-        _exit(127);
+        _exit((errno == EACCES || errno == EPERM) ? 126 : 127);
     }
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
     (void)setpgid(pid, pid);
+
+    char err_buf[512];
+    size_t err_len = 0U;
+    err_buf[0] = '\0';
 
     uint64_t deadline = pa_mono_ms_now() + (uint64_t)limit_ms;
     int status = 0;
     for (;;) {
+        if (err_pipe[0] >= 0 && err_len + 1U < sizeof(err_buf)) {
+            ssize_t nr = read(err_pipe[0], err_buf + err_len, sizeof(err_buf) - 1U - err_len);
+            if (nr > 0) {
+                err_len += (size_t)nr;
+                err_buf[err_len] = '\0';
+            }
+        }
         pid_t wr = waitpid(pid, &status, WNOHANG);
         if (wr == pid) break;
         if (wr < 0) {
             if (errno == EINTR) continue;
-            return -errno;
+            int e = -errno;
+            if (err_pipe[0] >= 0) close(err_pipe[0]);
+            return e;
         }
         if (pa_mono_ms_now() >= deadline) {
             (void)kill(-pid, SIGKILL);
             (void)kill(pid, SIGKILL);
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            if (err_pipe[0] >= 0) close(err_pipe[0]);
             return -ETIMEDOUT;
         }
         struct timespec ts = { 0, 10000000L }; /* 10 ms */
         (void)nanosleep(&ts, NULL);
     }
-    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -EIO;
+    if (err_pipe[0] >= 0) {
+        while (err_len + 1U < sizeof(err_buf)) {
+            ssize_t nr = read(err_pipe[0], err_buf + err_len, sizeof(err_buf) - 1U - err_len);
+            if (nr > 0) {
+                err_len += (size_t)nr;
+                err_buf[err_len] = '\0';
+            } else {
+                break;
+            }
+        }
+        close(err_pipe[0]);
+    }
+    if (WIFEXITED(status)) {
+        int ec = WEXITSTATUS(status);
+        if (ec == 0) return 0;
+        if (ec == 126) return -EACCES;
+        if (ec == 127) return -ENOENT;
+        /* iptables/ip6tables exits 3 on table init EPERM (missing CAP_NET_ADMIN),
+         * or prints permission-denied / operation-not-permitted on stderr. */
+        if (ec == 3 || pa_stderr_indicates_eperm(err_buf)) return -EPERM;
+    }
+    return -EIO;
 }
 
 static int run_cmd_execv_bounded(const pa_cmd_t *c, uint32_t timeout_ms) {
@@ -1503,7 +2072,15 @@ static int rollback_dualstack_tx(pa_context_t *ctx,
     return (v4_err != 0) ? v4_err : v6_err;
 }
 
-int pa_execute_plan(pa_context_t *ctx, const pa_plan_t *plan) {
+int pa_lock_acquire(const pa_config_t *cfg, int *out_fd) {
+    return acquire_privacy_flock_bounded(cfg, out_fd);
+}
+
+void pa_lock_release(int lfd) {
+    release_privacy_flock(lfd);
+}
+
+int pa_execute_plan_locked(pa_context_t *ctx, const pa_plan_t *plan) {
     if (!ctx || !plan) return -EINVAL;
     ctx->last_rolled_back = 0;
     ctx->last_rollback_failed = 0;
@@ -1513,13 +2090,6 @@ int pa_execute_plan(pa_context_t *ctx, const pa_plan_t *plan) {
     int arc = pa_audit_plan(plan, ctx->last_error, sizeof(ctx->last_error));
     if (arc != 0) return arc;
     if (ctx->cfg.dry_run) return 0;
-
-    int lfd = -1;
-    int lrc = acquire_privacy_flock_bounded(&ctx->cfg, &lfd);
-    if (lrc != 0) {
-        pa_set_err(ctx->last_error, sizeof(ctx->last_error), "获取隐私执行器串行锁失败");
-        return lrc;
-    }
 
     uint32_t tmo = ctx->cfg.cmd_timeout_ms ? ctx->cfg.cmd_timeout_ms : 5000U;
     int first_err = 0;
@@ -1558,12 +2128,18 @@ int pa_execute_plan(pa_context_t *ctx, const pa_plan_t *plan) {
             }
         }
 
-        if (rc != 0 && !c->ignore_rc) {
-            first_err = rc;
+        /* b000029 T5 P0-1: NEVER swallow EPERM/EACCES/ETIMEDOUT/ENOENT even when ignore_rc=1
+         * (e.g. 6-module all-OFF reset without CAP_NET_ADMIN MUST fail loudly instead of fake OK). */
+        int fatal_even_if_ignored = (rc == -EPERM || rc == -EACCES || rc == -ETIMEDOUT || rc == -ENOENT);
+        if (rc != 0 && (!c->ignore_rc || fatal_even_if_ignored)) {
+            if (first_err == 0) first_err = rc;
             if (plan->any_enabled &&
                 (c->stage == PA_STAGE_PREP_V4 || c->stage == PA_STAGE_PREP_V6 ||
                  c->stage == PA_STAGE_COMMIT_V4 || c->stage == PA_STAGE_COMMIT_V6)) {
                 need_rollback = 1;
+                break;
+            }
+            if (fatal_even_if_ignored && c->stage == PA_STAGE_RESET) {
                 break;
             }
         }
@@ -1585,12 +2161,30 @@ int pa_execute_plan(pa_context_t *ctx, const pa_plan_t *plan) {
                      "双栈规则提交失败且回滚未完全恢复 (v4_rb=%d, v6_rb=%d)，需重试清理修复",
                      ctx->last_v4_rollback_rc, ctx->last_v6_rollback_rc);
         }
+    } else if (first_err == -EPERM || first_err == -EACCES) {
+        pa_set_err(ctx->last_error, sizeof(ctx->last_error),
+                   "缺少 CAP_NET_ADMIN 权限，拒绝吞错假成功");
     } else if (first_err != 0) {
         pa_set_err(ctx->last_error, sizeof(ctx->last_error), "部分双栈规则或参数下发失败");
     }
 
-    release_privacy_flock(lfd);
     return first_err;
+}
+
+int pa_execute_plan(pa_context_t *ctx, const pa_plan_t *plan) {
+    if (!ctx || !plan) return -EINVAL;
+    if (ctx->cfg.dry_run) {
+        return pa_execute_plan_locked(ctx, plan);
+    }
+    int lfd = -1;
+    int lrc = pa_lock_acquire(&ctx->cfg, &lfd);
+    if (lrc != 0) {
+        pa_set_err(ctx->last_error, sizeof(ctx->last_error), "获取隐私执行器串行锁失败");
+        return lrc;
+    }
+    int rc = pa_execute_plan_locked(ctx, plan);
+    pa_lock_release(lfd);
+    return rc;
 }
 
 int pa_run_oneshot(pa_context_t *ctx, int reset_all, pa_plan_t *plan_out) {
@@ -1599,30 +2193,63 @@ int pa_run_oneshot(pa_context_t *ctx, int reset_all, pa_plan_t *plan_out) {
         int rrc = pa_load_rules_file(ctx, ctx->cfg.rules_path);
         if (rrc != 0 && rrc != -ENOENT) return rrc;
     }
+    int lfd = -1;
+    int lock_held = 0;
+    if (!ctx->cfg.dry_run) {
+        int lrc = pa_lock_acquire(&ctx->cfg, &lfd);
+        if (lrc != 0) {
+            pa_set_err(ctx->last_error, sizeof(ctx->last_error), "获取隐私执行器串行锁失败");
+            return lrc;
+        }
+        lock_held = 1;
+    }
+    int rc = 0;
     if (reset_all) {
         pa_set_module_mask(ctx, 0U);
     } else if (ctx->cfg.state_path[0]) {
         int src = pa_load_state_file(ctx, ctx->cfg.state_path);
-        if (src != 0) return src;
+        if (src != 0) {
+            rc = src;
+            goto out_unlock;
+        }
+        if (!ctx->cfg.dry_run && ctx->legacy_state_detected) {
+            char bak_path[320];
+            int migrated = 0;
+            int bn = snprintf(bak_path, sizeof(bak_path), "%s.pre_mig.bak", ctx->cfg.state_path);
+            if (bn <= 0 || (size_t)bn >= sizeof(bak_path)) {
+                rc = -ENAMETOOLONG;
+                goto out_unlock;
+            }
+            int mrc = pa_migrate_legacy_state_file_locked(ctx, ctx->cfg.state_path, bak_path, &migrated);
+            if (mrc != 0) {
+                rc = mrc;
+                goto out_unlock;
+            }
+        }
     }
-    int drc = pa_resolve_dynamic_uids_authoritative(ctx);
-    if (drc != 0) return drc;
+    rc = pa_resolve_dynamic_uids_authoritative(ctx);
+    if (rc != 0) goto out_unlock;
 
-    pa_plan_t *heap_plan = NULL;
-    pa_plan_t *plan = plan_out;
-    if (!plan) {
-        heap_plan = (pa_plan_t *)calloc(1U, sizeof(*heap_plan));
-        if (!heap_plan) return -ENOMEM;
-        plan = heap_plan;
-    }
-    int brc = pa_build_and_audit_plan(ctx, plan);
-    if (brc != 0) {
+    {
+        pa_plan_t *heap_plan = NULL;
+        pa_plan_t *plan = plan_out;
+        if (!plan) {
+            heap_plan = (pa_plan_t *)calloc(1U, sizeof(*heap_plan));
+            if (!heap_plan) {
+                rc = -ENOMEM;
+                goto out_unlock;
+            }
+            plan = heap_plan;
+        }
+        rc = pa_build_and_audit_plan(ctx, plan);
+        if (rc == 0) {
+            rc = pa_execute_plan_locked(ctx, plan);
+        }
         free(heap_plan);
-        return brc;
     }
-    int erc = pa_execute_plan(ctx, plan);
-    free(heap_plan);
-    return erc;
+out_unlock:
+    if (lock_held) pa_lock_release(lfd);
+    return rc;
 }
 
 int pa_run_builtin_selftest(void) {
@@ -1638,36 +2265,55 @@ int pa_run_builtin_selftest(void) {
     pa_config_defaults(&cfg);
     cfg.dry_run = 1;
     if (pa_init(ctx, &cfg) != 0) { rc = -1; goto done; }
-    if (pa_resolve_dynamic_uids_text(ctx,
-            "com.huawei.hms.adsservice 20010123\n"
-            "com.huawei.hms.analyticsservice 20010124\n"
-            "com.huawei.hms.appverify 20010125\n") != 0) {
-        rc = -2; goto done;
-    }
+    /* Safe default baseline 0x07: 16 v4 + 16 v6 rules, 12 params, degraded=0 with 0 dynamic maps */
+    if (pa_get_module_mask(ctx) != PA_DEFAULT_SAFE_MASK) { rc = -12; goto done; }
     if (pa_build_and_audit_plan(ctx, plan) != 0) { rc = -3; goto done; }
     if (plan->v4_exempt_rules != 5U || plan->v6_exempt_rules != 3U) { rc = -4; goto done; }
-    if (plan->v4_reject_rules != 30U || plan->v6_reject_rules != 30U) { rc = -5; goto done; }
+    if (plan->v4_reject_rules != 16U || plan->v6_reject_rules != 16U) { rc = -5; goto done; }
+    if (plan->param_cmds != 12U) { rc = -13; goto done; }
     if (plan->degraded != 0 || plan->dynamic_unresolved != 0U) { rc = -11; goto done; }
+
+    /* Full 0x3F toggle with real dynamic packages resolved: 22 v4 + 22 v6 rules */
+    pa_set_module_mask(ctx, PA_ALL_MODULES_MASK);
+    if (pa_resolve_dynamic_uids_text(ctx,
+            "com.huawei.hms.adsservice 20010123\n"
+            "com.huawei.hms.analyticsservice 20010124\n") != 0) {
+        rc = -2; goto done;
+    }
+    if (pa_build_and_audit_plan(ctx, plan) != 0) { rc = -14; goto done; }
+    if (plan->v4_reject_rules != 22U || plan->v6_reject_rules != 22U) { rc = -15; goto done; }
+    if (plan->degraded != 0 || plan->dynamic_unresolved != 0U) { rc = -16; goto done; }
 
     /* Negative 1: DROP must be rejected Fail-Closed */
     if (pa_load_rules_text(ctx, "RULE hiview_telemetry tcp 7508 0.0.0.0/0 ::/0 any DROP bad_drop\n") != -EPERM) {
         rc = -6; goto done;
     }
-    /* Negative 2: UID 1202 (faultloggerd) must be rejected Fail-Closed */
-    if (pa_load_rules_text(ctx, "RULE hiview_telemetry tcp 1202 0.0.0.0/0 ::/0 any tcp-reset bad_1202\n") != -EACCES) {
-        rc = -7; goto done;
+    /* Negative 2: All 7 protected UIDs (0/1202/3060/7788/7995/7996/7997) rejected Fail-Closed */
+    {
+        static const uint32_t kProt[] = { 0U, 1202U, 3060U, 7788U, 7995U, 7996U, 7997U };
+        for (size_t i = 0U; i < sizeof(kProt) / sizeof(kProt[0]); ++i) {
+            char rline[128];
+            snprintf(rline, sizeof(rline),
+                     "RULE hiview_telemetry tcp %u 0.0.0.0/0 ::/0 any tcp-reset bad_prot\n", kProt[i]);
+            if (pa_load_rules_text(ctx, rline) != -EACCES) {
+                rc = -(20 + (int)i); goto done;
+            }
+        }
     }
-    /* Negative 3: UID 3060 (installs) must be rejected Fail-Closed */
-    if (pa_load_rules_text(ctx, "RULE install_cloud_scan tcp 3060 0.0.0.0/0 ::/0 any tcp-reset bad_3060\n") != -EACCES) {
-        rc = -8; goto done;
-    }
-    /* Negative 4: const.* sysparam must be rejected Fail-Closed */
+    /* Negative 3: const.* sysparam must be rejected Fail-Closed */
     if (pa_load_rules_text(ctx, "MODULE hiview_telemetry 1 const.product.device_authentication=NONE\n") != -EACCES) {
         rc = -9; goto done;
     }
-    /* Negative 5: private/loopback block rule must be rejected Fail-Closed */
+    /* Negative 4: private/loopback block rule must be rejected Fail-Closed */
     if (pa_load_rules_text(ctx, "RULE hiview_telemetry tcp 7508 127.0.0.0/8 ::/0 any tcp-reset bad_lo\n") != -EACCES) {
         rc = -10; goto done;
+    }
+    /* Negative 5: Legacy untouched template MUST match; user-saved 0x3F MUST NOT */
+    if (!pa_is_legacy_w48_factory_state(kLegacyW48FactoryPrivacyState)) { rc = -17; goto done; }
+    if (pa_is_legacy_w48_factory_state(
+            "hiview_telemetry=1\noaid_zero_lock=1\nsecurity_guard_cloud=1\n"
+            "install_cloud_scan=1\nbrowser_url_check=1\nad_bidding_sink=1\n")) {
+        rc = -18; goto done;
     }
 done:
     free(plan);

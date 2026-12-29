@@ -300,6 +300,17 @@ int main(int argc, char **argv)
            "LPD liquid fault cuts charging, suspends input, and blocks revchg");
     HCHECK(read_rel(sr, "/sys/class/xm_power/hw_monitor/lpd/lpd_charging", buf, sizeof(buf)) == W39_OK &&
            strcmp(buf, "1") == 0, "LPD lockstep asserts kernel lpd_charging=1");
+    {
+        char abuf[1024];
+        HCHECK(read_rel(sr, "/data/vendor/dijun/typec_safety_alert.json", abuf, sizeof(abuf)) == W39_OK &&
+               strstr(abuf, "\"alert_token\":\"LPD\"") != NULL &&
+               strstr(abuf, "\"popup_event\":\"TYPEC_SAFETY_ALERT=LPD$sendcommonevent\"") != NULL &&
+               strstr(abuf, "\"cutoff_confirmed\":true") != NULL &&
+               strstr(abuf, "\"revchg_blocked\":true") != NULL &&
+               strstr(abuf, "\"action\":\"unplug_and_dry\"") != NULL &&
+               strstr(abuf, "\"dismiss\":false") != NULL,
+               "B-2 LPD alert JSON publishes cutoff_confirmed, revchg_blocked, token, popup_event & action");
+    }
 
     /* Dry recovery clears LPD cleanly */
     (void)w39_write_rel_fmt(sr, "/sys/class/xm_power/hw_monitor/lpd/lpd_status", "0\n");
@@ -327,12 +338,17 @@ int main(int argc, char **argv)
            "58C stays latched inside antiburn hysteresis band");
     /* <=55C releases antiburn cleanly EVEN WITHOUT a new POWER_SUPPLY_CONNECTOR_TEMP uevent (no 60s stale stall) */
     (void)w39_write_rel_fmt(sr, "/sys/class/xm_power/hw_monitor/connector/connector_temp_1", "540\n");
-    static const char kAbClearNoTemp[] = "SUBSYSTEM=xm_power\0POWER_SUPPLY_NTC_ALARM=0\0POWER_SUPPLY_RESET_VSAFE0V=0\0";
+    static const char kAbClearNoTemp[] = "SUBSYSTEM=xm_power\0POWER_SUPPLY_NTC_ALARM=0\0POWER_SUPPLY_ADAPTER_RESET_VSAFE0V=0\0";
     HCHECK(w39_guard_ingest_uevent(&ctx, kAbClearNoTemp, sizeof(kAbClearNoTemp), 142000ULL),
            "ingest recovery uevent without CONNECTOR_TEMP");
     HCHECK(w39_guard_step(&ctx, 142000LL, 142000ULL, &sn) == W39_OK &&
            !sn.typec_antiburn_active && sn.eff_charge_enable == 1 && sn.eff_input_suspend == 0,
            "<=55C sysfs immediately clears antiburn without 60s stale uevent stall");
+    HCHECK(read_rel(sr, "/data/vendor/dijun/typec_safety_alert.json", buf, sizeof(buf)) == W39_OK &&
+           strstr(buf, "\"dismiss\":true") != NULL &&
+           strstr(buf, "\"alert_token\":\"CLEAR\"") != NULL &&
+           strstr(buf, "\"popup_event\":\"TYPEC_SAFETY_ALERT=CLEAR$sendcommonevent\"") != NULL,
+           "B-2 recovery emits structured dismiss=true & CLEAR popup_event");
 
     /* Verify #10B unplugged screen-off backoff stays 30s (zero extra periodic wakeups) */
     (void)w39_write_rel_fmt(sr, "/sys/class/xm_power/hw_monitor/connector/connector_temp_1", "290\n");
@@ -552,6 +568,225 @@ int main(int argc, char **argv)
         for (size_t i = 0; i < sizeof(kDeniedUids) / sizeof(kDeniedUids[0]); ++i) {
             HCHECK(!w39_pd_jeita_peer_uid_allowed(kDeniedUids[i], false, 0U),
                    "P2-2 deny non-allowlisted boundary UID");
+        }
+    }
+
+    /* 9. [Wave P1 B-1 & B-2 R1] Standardized reverse10w contract, full 0/1/2/19 FSM,
+     *    post-TIMEOUT re-enable, cutoff_confirmed alert gating & retry, and LPD_ANTIBURN combo */
+    {
+        char sr3_tmpl[256];
+        snprintf(sr3_tmpl, sizeof(sr3_tmpl), "%s/p1_b1_XXXXXX", base);
+        char *sr3 = mkdtemp(sr3_tmpl);
+        HCHECK(sr3 != NULL, "P1 B-1 mkdtemp");
+        if (sr3) {
+            populate_sysroot(sr3);
+            w39_guard_config_t cfg3;
+            memset(&cfg3, 0, sizeof(cfg3));
+            snprintf(cfg3.sysroot, sizeof(cfg3.sysroot), "%s", sr3);
+            cfg3.policy = W39_CHG_POLICY_DRP_DAILY;
+            cfg3.requested_max_ma = W39_MAX_FASTCHG_MA;
+            cfg3.revchg_request = -1;
+            w39_guard_ctx_t c3;
+            char pbuf[1536];
+            HCHECK(w39_guard_init(&c3, &cfg3) == W39_OK, "P1 B-1 init");
+            HCHECK(w39_guard_step(&c3, 200000LL, 200000ULL, &sn) == W39_OK &&
+                   sn.wireless_tx_status == 0 && sn.reverse10w_available &&
+                   strcmp(sn.reverse10w_reason, "none") == 0,
+                   "P1 B-1 cool unplugged baseline reports reverse10w_available=1 reason=none");
+            HCHECK(w39_pd_jeita_ipc_handle_line(&c3, 200000LL, 200500ULL, "GET reverse10w", resp, sizeof(resp)) == W39_OK &&
+                   strstr(resp, "OK 0 status=0 state=off available=1 reason=none") != NULL,
+                   "P1 B-1 GET reverse10w baseline");
+            HCHECK(read_rel(sr3, "/data/vendor/dijun/charge_policy.state", pbuf, sizeof(pbuf)) == W39_OK &&
+                   strstr(pbuf, "reverse10w=0") != NULL &&
+                   strstr(pbuf, "reverse10w_state=off") != NULL &&
+                   strstr(pbuf, "reverse10w_available=1") != NULL &&
+                   strstr(pbuf, "reverse10w_reason=none") != NULL,
+                   "P1 B-1 charge_policy.state emits standardized reverse10w keys");
+            HCHECK(read_rel(sr3, "/data/vendor/dijun/escape_hatch/pd_jeita_guard.status", pbuf, sizeof(pbuf)) == W39_OK &&
+                   strstr(pbuf, "\"reverse10w\":false") != NULL &&
+                   strstr(pbuf, "\"reverse10w_state\":\"off\"") != NULL &&
+                   strstr(pbuf, "\"reverse10w_available\":true") != NULL &&
+                   strstr(pbuf, "\"reverse10w_reason\":\"none\"") != NULL &&
+                   (size_t)(strstr(pbuf, "\"reverse10w_reason\":\"none\"") - pbuf) < 1024U &&
+                   strstr(pbuf, "\"smart_chg_hex\":") != NULL &&
+                   (size_t)(strstr(pbuf, "\"smart_chg_hex\":") - pbuf) < 1024U &&
+                   strstr(pbuf, "\"capacity\":") != NULL &&
+                   (size_t)(strstr(pbuf, "\"capacity\":") - pbuf) < 1024U,
+                   "P1 B-1 pd_jeita_guard.status emits reverse10w & control_bridge fields inside first 1024B");
+
+            /* Enable via SET reverse10w 1 -> standby(1) -> uevent TRANSFER(4) -> transferring(2) -> TIMEOUT(1)->19 */
+            HCHECK(w39_pd_jeita_ipc_handle_line(&c3, 201000LL, 201000ULL, "SET reverse10w 1", resp, sizeof(resp)) == W39_OK &&
+                   strncmp(resp, "OK 1", 4) == 0,
+                   "P1 B-1 SET reverse10w 1 -> standby");
+            static const char kXferUev[] = "SUBSYSTEM=xm_power\0POWER_SUPPLY_REVERSE_CHG_STATE=4\0";
+            HCHECK(w39_guard_ingest_uevent(&c3, kXferUev, sizeof(kXferUev), 202000ULL),
+                   "P1 B-1 ingest TRANSFER(4) uevent");
+            HCHECK(w39_guard_step(&c3, 202000LL, 202000ULL, &sn) == W39_OK &&
+                   sn.wireless_tx_status == 2,
+                   "P1 B-1 pure uevent TRANSFER(4) promotes standby(1) -> transferring(2)");
+            HCHECK(w39_pd_jeita_ipc_handle_line(&c3, 202000LL, 202100ULL, "GET reverse10w", resp, sizeof(resp)) == W39_OK &&
+                   strstr(resp, "OK 1 status=2 state=transferring available=1 reason=none") != NULL,
+                   "P1 B-1 GET reverse10w transferring");
+
+            /* Simulate kernel REVERSE_STATE_TIMEOUT(1) in sysfs */
+            (void)w39_write_rel_fmt(sr3, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_state", "1\n");
+            (void)w39_write_rel_fmt(sr3, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode", "0\n");
+            HCHECK(w39_guard_step(&c3, 203000LL, 203000ULL, &sn) == W39_OK &&
+                   sn.wireless_tx_status == 19 && sn.eff_revchg_mode == 0 &&
+                   strcmp(sn.reverse10w_reason, "timeout") == 0,
+                   "P1 B-1 kernel TIMEOUT(1) -> wireless_tx_status=19 reason=timeout");
+
+            /* Critical regression: re-enable via SET reverse10w 1 WHILE sysfs still reads stale TIMEOUT(1)! */
+            HCHECK(w39_pd_jeita_ipc_handle_line(&c3, 204000LL, 204000ULL, "SET reverse10w 1", resp, sizeof(resp)) == W39_OK &&
+                   strncmp(resp, "OK 1", 4) == 0,
+                   "P1 B-1 re-enable succeeds despite stale kernel reverse_chg_state=1 (TIMEOUT)");
+            HCHECK(read_rel(sr3, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode", buf, sizeof(buf)) == W39_OK &&
+                   strcmp(buf, "1") == 0,
+                   "P1 B-1 re-enable wrote reverse_chg_mode=1 to kernel");
+
+            /* R1 P1-4: kernel 20s ping timeout now emits POWER_SUPPLY_REVERSE_CHG_STATE=1 (TIMEOUT) -> 19 */
+            static const char kPingToUev[] = "SUBSYSTEM=xm_power\0POWER_SUPPLY_REVERSE_CHG_STATE=1\0";
+            HCHECK(w39_guard_ingest_uevent(&c3, kPingToUev, sizeof(kPingToUev), 204200ULL),
+                   "R1 P1-4 ingest ping timeout POWER_SUPPLY_REVERSE_CHG_STATE=1");
+            HCHECK(w39_guard_step(&c3, 204200LL, 204200ULL, &sn) == W39_OK &&
+                   sn.wireless_tx_status == 19 && sn.eff_revchg_mode == 0 &&
+                   strcmp(sn.reverse10w_reason, "timeout") == 0,
+                   "R1 P1-4 ping timeout uevent(1) maps to wireless_tx_status=19 (timeout_closed)");
+
+            /* Verify honest reason reporting across low_soc, usb_online, and hw_missing */
+            HCHECK(w39_pd_jeita_ipc_handle_line(&c3, 204500LL, 204500ULL, "SET reverse10w 0", resp, sizeof(resp)) == W39_OK,
+                   "P1 B-1 SET reverse10w 0 OK");
+            (void)w39_write_rel_fmt(sr3, "/sys/class/power_supply/battery/capacity", "18\n");
+            HCHECK(w39_guard_step(&c3, 205000LL, 205000ULL, &sn) == W39_OK &&
+                   !sn.reverse10w_available && strcmp(sn.reverse10w_reason, "low_soc") == 0,
+                   "P1 B-1 low_soc reason");
+            (void)w39_write_rel_fmt(sr3, "/sys/class/power_supply/battery/capacity", "70\n");
+            (void)w39_write_rel_fmt(sr3, "/sys/class/power_supply/usb/online", "1\n");
+            HCHECK(w39_guard_step(&c3, 206000LL, 206000ULL, &sn) == W39_OK &&
+                   !sn.reverse10w_available && strcmp(sn.reverse10w_reason, "usb_online") == 0,
+                   "P1 B-1 usb_online reason");
+            (void)w39_write_rel_fmt(sr3, "/sys/class/power_supply/usb/online", "0\n");
+            char mp[W39_PATH_MAX];
+            (void)w39_join_root(mp, sizeof(mp), sr3, "/sys/class/xm_power/charger/wls_rev_charge/reverse_chg_mode");
+            (void)unlink(mp);
+            HCHECK(w39_guard_step(&c3, 207000LL, 207000ULL, &sn) == W39_OK &&
+                   !sn.reverse10w_available && strcmp(sn.reverse10w_reason, "hw_missing") == 0,
+                   "P1 B-1 hw_missing fail-closed reason");
+            HCHECK(w39_pd_jeita_ipc_handle_line(&c3, 207500LL, 207500ULL, "SET reverse10w 1", resp, sizeof(resp)) == -EBUSY,
+                   "P1 B-1 SET reverse10w 1 fails closed when hw_missing");
+            w39_guard_destroy(&c3);
+
+            /* R1 P0-2a: Cutoff write failure (charge_enable=0 fails, then input_suspend=1 fails)
+             * MUST gate alert_active=1 and charge_policy.state typec_lpd_active=1 and NOT bump alert_seq
+             * until cutoff_confirmed == true; retry after writable publishes alert & bumps seq once! */
+            if (geteuid() != 0) {
+                char sr4_tmpl[256];
+                snprintf(sr4_tmpl, sizeof(sr4_tmpl), "%s/p1_b2_r1_XXXXXX", base);
+                char *sr4 = mkdtemp(sr4_tmpl);
+                HCHECK(sr4 != NULL, "R1 P0-2 mkdtemp");
+                if (sr4) {
+                    populate_sysroot(sr4);
+                    w39_guard_config_t cfg4;
+                    memset(&cfg4, 0, sizeof(cfg4));
+                    snprintf(cfg4.sysroot, sizeof(cfg4.sysroot), "%s", sr4);
+                    cfg4.policy = W39_CHG_POLICY_DRP_DAILY;
+                    cfg4.requested_max_ma = W39_MAX_FASTCHG_MA;
+                    cfg4.revchg_request = -1;
+                    w39_guard_ctx_t c4;
+                    char ce_path[W39_PATH_MAX], is_path[W39_PATH_MAX], abuf[1536];
+                    (void)w39_join_root(ce_path, sizeof(ce_path), sr4,
+                                        "/sys/class/xm_power/charger/charge_interface/charge_enable");
+                    (void)w39_join_root(is_path, sizeof(is_path), sr4,
+                                        "/sys/class/xm_power/charger/charge_interface/input_suspend");
+                    HCHECK(w39_guard_init(&c4, &cfg4) == W39_OK, "R1 P0-2 init");
+                    HCHECK(w39_guard_step(&c4, 210000LL, 210000ULL, &sn) == W39_OK &&
+                           sn.typec_alert_seq == 0ULL, "R1 P0-2 baseline step");
+
+                    /* Fail BOTH charge_enable and input_suspend writes first */
+                    HCHECK(chmod(ce_path, 0444) == 0 && chmod(is_path, 0444) == 0,
+                           "R1 P0-2 chmod charge_enable & input_suspend 0444");
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/power_supply/usb/online", "1\n");
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/xm_power/hw_monitor/lpd/lpd_status", "1\n");
+                    HCHECK(w39_guard_step(&c4, 211000LL, 211000ULL, &sn) == W39_OK &&
+                           sn.typec_lpd_active && sn.typec_alert_seq == 0ULL &&
+                           (sn.active_fuses & W39_FUSE_TYPEC_LPD_MOISTURE) != 0U,
+                           "R1 P0-2 both cutoff writes fail keeps fault latch & holds alert_seq=0");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/typec_safety_alert.state", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "alert_active=0") != NULL,
+                           "R1 P0-2 alert.state stays alert_active=0 while both cutoff writes fail");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/charge_policy.state", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "typec_lpd_active=0") != NULL &&
+                           strstr(abuf, "typec_antiburn_active=0") != NULL &&
+                           strstr(abuf, "typec_alert_seq=0") != NULL,
+                           "R1 P0-2 charge_policy.state gates typec_lpd_active=0 while cutoff unconfirmed");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/escape_hatch/pd_jeita_guard.status", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "\"typec_cutoff_confirmed\":0") != NULL,
+                           "R1 P0-2 guard.status reports typec_cutoff_confirmed=0");
+
+                    /* Restore charge_enable only -> input_suspend still fails (partial cutoff MUST stay gated) */
+                    HCHECK(chmod(ce_path, 0644) == 0, "R1 P0-2 restore charge_enable only");
+                    HCHECK(w39_guard_step(&c4, 212000LL, 212000ULL, &sn) == W39_OK &&
+                           sn.typec_lpd_active && sn.typec_alert_seq == 0ULL,
+                           "R1 P0-2 input_suspend fail still gates alert_seq=0");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/charge_policy.state", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "typec_lpd_active=0") != NULL,
+                           "R1 P0-2 charge_policy.state still gates typec_lpd_active=0 on partial cutoff");
+
+                    /* Restore input_suspend -> retry succeeds -> cutoff_confirmed=1 -> publish LPD & seq=1 */
+                    HCHECK(chmod(is_path, 0644) == 0, "R1 P0-2 restore input_suspend 0644");
+                    HCHECK(w39_guard_step(&c4, 213000LL, 213000ULL, &sn) == W39_OK &&
+                           sn.typec_lpd_active && sn.typec_alert_seq == 1ULL,
+                           "R1 P0-2 cutoff retry succeeds & bumps alert_seq=1");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/typec_safety_alert.json", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "\"alert_active\":true") != NULL &&
+                           strstr(abuf, "\"cutoff_confirmed\":true") != NULL &&
+                           strstr(abuf, "\"alert_token\":\"LPD\"") != NULL &&
+                           strstr(abuf, "\"alert_seq\":1") != NULL,
+                           "R1 P0-2 alert.json publishes LPD after cutoff confirmed");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/charge_policy.state", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "typec_lpd_active=1") != NULL &&
+                           strstr(abuf, "typec_alert_seq=1") != NULL,
+                           "R1 P0-2 charge_policy.state publishes typec_lpd_active=1 after cutoff confirmed");
+                    HCHECK(read_rel(sr4, "/sys/class/xm_power/charger/charge_interface/charge_enable", buf, sizeof(buf)) == W39_OK &&
+                           strstr(buf, "0") != NULL &&
+                           read_rel(sr4, "/sys/class/xm_power/charger/charge_interface/input_suspend", buf, sizeof(buf)) == W39_OK &&
+                           strstr(buf, "1") != NULL,
+                           "R1 P0-2 both sysfs cutoff writes committed on retry");
+
+                    /* R1 P0-2b: Combined LPD_ANTIBURN popup token/event/action & recovery clear */
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/xm_power/hw_monitor/connector/ntc_alarm", "1\n");
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/xm_power/hw_monitor/connector/connector_temp_1", "670\n");
+                    HCHECK(w39_guard_step(&c4, 214000LL, 214000ULL, &sn) == W39_OK &&
+                           sn.typec_lpd_active && sn.typec_antiburn_active && sn.typec_alert_seq == 2ULL,
+                           "R1 P0-2 LPD+ANTIBURN combo bumps alert_seq=2");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/typec_safety_alert.json", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "\"alert_token\":\"LPD_ANTIBURN\"") != NULL &&
+                           strstr(abuf, "\"popup_event\":\"TYPEC_SAFETY_ALERT=LPD_ANTIBURN$sendcommonevent\"") != NULL &&
+                           strstr(abuf, "\"action\":\"unplug_dry_and_cool\"") != NULL &&
+                           strstr(abuf, "\"cutoff_confirmed\":true") != NULL &&
+                           strstr(abuf, "\"dismiss\":false") != NULL,
+                           "R1 P0-2 LPD_ANTIBURN alert.json carries exact token, popup_event & action");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/charge_policy.state", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "typec_lpd_active=1") != NULL &&
+                           strstr(abuf, "typec_antiburn_active=1") != NULL,
+                           "R1 P0-2 charge_policy.state publishes both lpd=1 & antiburn=1");
+
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/xm_power/hw_monitor/lpd/lpd_status", "0\n");
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/xm_power/hw_monitor/connector/ntc_alarm", "0\n");
+                    (void)w39_write_rel_fmt(sr4, "/sys/class/xm_power/hw_monitor/connector/connector_temp_1", "450\n");
+                    HCHECK(w39_guard_step(&c4, 215000LL, 215000ULL, &sn) == W39_OK &&
+                           !sn.typec_lpd_active && !sn.typec_antiburn_active && sn.typec_alert_seq == 3ULL,
+                           "R1 P0-2 LPD_ANTIBURN full recovery clears both faults (seq=3)");
+                    HCHECK(read_rel(sr4, "/data/vendor/dijun/typec_safety_alert.json", abuf, sizeof(abuf)) == W39_OK &&
+                           strstr(abuf, "\"alert_active\":false") != NULL &&
+                           strstr(abuf, "\"alert_token\":\"CLEAR\"") != NULL &&
+                           strstr(abuf, "\"dismiss\":true") != NULL,
+                           "R1 P0-2 LPD_ANTIBURN recovery emits dismiss=true & CLEAR");
+                    w39_guard_destroy(&c4);
+                    rm_tree(sr4);
+                }
+            }
+            rm_tree(sr3);
         }
     }
 

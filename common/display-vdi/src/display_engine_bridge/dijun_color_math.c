@@ -150,17 +150,19 @@ static void rebuild_gmp_matrix(struct dijun_color_pipeline *p)
 		   0, 3686,    0,
 		   0,    0, 2949
 	};
-	static const int32_t kNaturalTone[9] = {
-		4096,    0,    0,
-		   0, 3973,    0,
-		   0,    0, 3686
-	};
+	/*
+	 * b000028 Track-3: Natural Color Temperature (0x400001 / 0x47) NO LONGER
+	 * applies a static yellow matrix here. Instead, DIJUN_GMP_BIT_NATURAL_TONE
+	 * signals DIJUN_COLOR_FLAG_NATURAL_TONE to composer_host so real-time
+	 * ambient CCT adaptation (dijun_vdi_apply_truetone_ambient_cct) drives
+	 * PostPQ when a valid sensor sample exists, and stays strictly identity
+	 * when no sample is available.
+	 */
 	static const struct {
 		uint32_t bit;
 		const int32_t *mat;
 	} kLayers[] = {
 		{DIJUN_GMP_BIT_COLOR_ENHANCE, kVivid},
-		{DIJUN_GMP_BIT_NATURAL_TONE,  kNaturalTone},
 		{DIJUN_GMP_BIT_EYE_PROTECT,   kEyeProtect},
 		{DIJUN_GMP_BIT_EBOOK_COLOR,   kEbookColor},
 		{DIJUN_GMP_BIT_EBOOK_MONO,    kEbookMono},
@@ -204,7 +206,12 @@ static int apply_gmp_mode(struct dijun_color_pipeline *p, int32_t eff_mode, int 
 	const uint32_t prev_mask = p->gmp_active_mask;
 	uint32_t high_bits = 0u;
 
-	if ((high & (uint32_t)(DIJUN_DE_MODE_COLOR_ENHANCE | DIJUN_DE_MODE_GMP_PLUS)) != 0u)
+	/*
+	 * b000028 Track-3: Decouple DIJUN_DE_MODE_GMP_PLUS (0x00800000) from kVivid
+	 * so Standard/multi-panel modes carrying bit 23 never stack oversaturation
+	 * or turn off flat_mode / CIE 2015 3DLUT.
+	 */
+	if ((high & (uint32_t)DIJUN_DE_MODE_COLOR_ENHANCE) != 0u)
 		high_bits |= DIJUN_GMP_BIT_COLOR_ENHANCE;
 	if ((high & (uint32_t)DIJUN_DE_MODE_EYE_PROTECT) != 0u)
 		high_bits |= DIJUN_GMP_BIT_EYE_PROTECT;
@@ -212,13 +219,23 @@ static int apply_gmp_mode(struct dijun_color_pipeline *p, int32_t eff_mode, int 
 		high_bits |= DIJUN_GMP_BIT_NATURAL_TONE;
 
 	/*
-	 * Align with DisplayEngineImpl::SetGmp @ 0x2abc00: inspect low byte (eff_mode & 0xff)
-	 * first for disable/reset/toggle commands so high bits never override *_DISABLE
-	 * (e.g. 0x0020004a or 0x00200001). Direct calls with low==0 hit IsDisableMode(0, 0);
-	 * 0xcd dimming packets forward high enable flags via SetGmpParam(real_mode).
+	 * Align with DisplayEngineImpl::SetGmp @ 0x2abc00 and
+	 * libdisplay_engine_service.z.so @ 0x93424:
+	 *  - Direct calls inspect low byte (eff_mode & 0xff) first so high bits never
+	 *    override explicit *_DISABLE or direct 0x00200001/0x00100000 resets.
+	 *  - 0xcd/0xce dimming packets carry real_mode where display_engine_service
+	 *    ORs bit 0 (0x00000001) onto high-bit modes (e.g. Vivid = 0x00100001)
+	 *    and DisplayEngineImpl::SetGmp forwards full real_mode to SetGmpParam.
 	 */
 	switch (low_mode) {
 	case DIJUN_DE_MODE_DEFAULT:
+		if (from_dimming && high_bits != 0u && (high & kHighReset) == 0u)
+			p->gmp_active_mask = high_bits;
+		else
+			p->gmp_active_mask = 0u;
+		p->gmp_mode = eff_mode;
+		rebuild_gmp_matrix(p);
+		return 1;
 	case DIJUN_DE_MODE_HLG_LEGACY:
 	case DIJUN_DE_MODE_DATA_HDR10:
 		p->gmp_active_mask = 0u;
@@ -332,8 +349,8 @@ int dijun_color_pipeline_apply(struct dijun_color_pipeline *p,
 	if (data == NULL && data_len > 0u)
 		return -EINVAL;
 
-	/* Unwrap MODE_DIMMING (0xcd) trailing 16B descriptor: {real_mode, cur, total, rsvd}. */
-	if (mode == DIJUN_DE_MODE_DIMMING) {
+	/* Unwrap MODE_DIMMING (0xcd / 0xce) trailing 16B descriptor: {real_mode, cur, total, rsvd}. */
+	if (mode == DIJUN_DE_MODE_DIMMING || mode == DIJUN_DE_MODE_DIMMING_EX) {
 		uint32_t real_mode = 0u;
 
 		if (data == NULL || data_len < 16u)
@@ -349,9 +366,35 @@ int dijun_color_pipeline_apply(struct dijun_color_pipeline *p,
 
 	snap = *p;
 	if (component == DIJUN_DE_FEATURE_XCC) {
-		/* Align with SetXcc @ 0x20db84: check low-byte DISABLE/DEFAULT before 48B payload. */
-		if (low_mode == DIJUN_DE_MODE_DISABLE ||
-		    low_mode == DIJUN_DE_MODE_DEFAULT) {
+		/*
+		 * Direct calls align with SetXcc @ 0x20db84: low-byte DISABLE/DEFAULT resets
+		 * even if a 48B all-zero buffer is attached.
+		 * 0xcd/0xce dimming packets align with SetXccDimming @ 0x20e6d0: a non-zero
+		 * 48B Q15 color-temp dimming payload is parsed and applied even when
+		 * display_engine_service ORs bit 0 onto real_mode (low_mode == 0 or 1);
+		 * 0B or 48B all-zero dimming payloads with low_mode in {0, 1} reset XCC.
+		 */
+		int dimming_is_reset = 0;
+
+		if (from_dimming && (low_mode == DIJUN_DE_MODE_DISABLE ||
+		    low_mode == DIJUN_DE_MODE_DEFAULT)) {
+			if (data == NULL || payload_len == 0u) {
+				dimming_is_reset = 1;
+			} else if (payload_len == 48u) {
+				size_t zi;
+
+				dimming_is_reset = 1;
+				for (zi = 0u; zi < 48u; zi++) {
+					if (data[zi] != 0u) {
+						dimming_is_reset = 0;
+						break;
+					}
+				}
+			}
+		}
+
+		if ((!from_dimming && (low_mode == DIJUN_DE_MODE_DISABLE ||
+		     low_mode == DIJUN_DE_MODE_DEFAULT)) || dimming_is_reset) {
 			mat_set_identity(p->xcc_mat, p->xcc_off);
 			p->xcc_active = 0;
 			p->xcc_mode = eff_mode;
@@ -375,7 +418,8 @@ int dijun_color_pipeline_apply(struct dijun_color_pipeline *p,
 		} else if (payload_len > 0u &&
 		           (low_mode == DIJUN_DE_MODE_XCC_CHANGE ||
 		            low_mode == DIJUN_DE_MODE_DATA_XCC ||
-		            low_mode == DIJUN_DE_MODE_3D_COLORTMP)) {
+		            low_mode == DIJUN_DE_MODE_3D_COLORTMP ||
+		            from_dimming)) {
 			return -EINVAL;
 		}
 	} else if (component == DIJUN_DE_FEATURE_GMP) {
@@ -416,6 +460,8 @@ int dijun_color_pipeline_apply(struct dijun_color_pipeline *p,
 		next_st.flags |= DIJUN_COLOR_FLAG_HAS_GMP;
 	if (p->ebook_active)
 		next_st.flags |= DIJUN_COLOR_FLAG_EBOOK;
+	if ((p->gmp_active_mask & DIJUN_GMP_BIT_NATURAL_TONE) != 0u)
+		next_st.flags |= DIJUN_COLOR_FLAG_NATURAL_TONE;
 
 	if (p->seq == 0u ||
 	    next_st.flags != p->last_state.flags ||
@@ -572,4 +618,282 @@ int dijun_color_publish_state_and_notify(const struct dijun_color_effect_state *
 	if (out_ipc_rc != NULL)
 		*out_ipc_rc = ipc_rc;
 	return 0;
+}
+
+#define DIJUN_DE_POLICY_BIT_DC          (1u << 0)
+#define DIJUN_DE_POLICY_BIT_DC_BL       (1u << 1)
+#define DIJUN_DE_POLICY_BIT_GIR         (1u << 2)
+#define DIJUN_DE_POLICY_BIT_DBI_EN      (1u << 3)
+#define DIJUN_DE_POLICY_BIT_DBI_RAW     (1u << 4)
+#define DIJUN_DE_POLICY_BIT_MULTI_COLOR (1u << 5)
+#define DIJUN_DE_POLICY_BIT_PRESET      (1u << 6)
+#define DIJUN_DE_POLICY_BIT_D75         (1u << 7)
+#define DIJUN_DE_POLICY_BIT_TRUETONE    (1u << 8)
+
+void dijun_de_mi_disp_policy_init(struct dijun_de_mi_disp_policy_cache *c)
+{
+	if (c == NULL)
+		return;
+	memset(c, 0, sizeof(*c));
+	c->gir_policy = 2u;              /* AUTO_BL default */
+	c->dbi_enable = 1u;              /* Auto shell-thermal DBI default */
+	c->multi_screen_same_color = 1u; /* 小米屏幕多屏同色 default ON */
+	c->initialized = 1;
+}
+
+int dijun_de_mi_disp_policy_apply(struct dijun_de_mi_disp_policy_cache *c,
+	int32_t op, const uint8_t *data, size_t data_len, int *out_changed)
+{
+	uint32_t val = 0u;
+	uint32_t *slot = NULL;
+	uint32_t bit = 0u;
+
+	if (out_changed != NULL)
+		*out_changed = 0;
+	if (c == NULL)
+		return -EINVAL;
+	if (!c->initialized)
+		dijun_de_mi_disp_policy_init(c);
+	if (data == NULL || data_len < sizeof(uint32_t))
+		return -EINVAL;
+	memcpy(&val, data, sizeof(val));
+
+	switch (op) {
+	case DIJUN_DE_MI_DISP_OP_DC:
+		if (val > 1u)
+			return -EINVAL;
+		slot = &c->dc_enable;
+		bit = DIJUN_DE_POLICY_BIT_DC;
+		break;
+	case DIJUN_DE_MI_DISP_OP_DC_BACKLIGHT:
+		if (val > 16383u)
+			return -EINVAL;
+		slot = &c->dc_backlight;
+		bit = DIJUN_DE_POLICY_BIT_DC_BL;
+		break;
+	case DIJUN_DE_MI_DISP_OP_GIR_POLICY:
+		if (val > 2u)
+			return -EINVAL;
+		slot = &c->gir_policy;
+		bit = DIJUN_DE_POLICY_BIT_GIR;
+		break;
+	case DIJUN_DE_MI_DISP_OP_DBI_ENABLE:
+		if (val > 1u)
+			return -EINVAL;
+		if ((c->has_mask & DIJUN_DE_POLICY_BIT_DBI_EN) != 0u &&
+		    c->dbi_enable == val && c->dbi_raw == 0u &&
+		    (c->has_mask & DIJUN_DE_POLICY_BIT_DBI_RAW) == 0u) {
+			c->dedup_skips++;
+			return 1;
+		}
+		c->dbi_enable = val;
+		c->dbi_raw = 0u;
+		c->has_mask |= DIJUN_DE_POLICY_BIT_DBI_EN;
+		c->has_mask &= ~DIJUN_DE_POLICY_BIT_DBI_RAW;
+		c->seq++;
+		if (c->seq == 0u)
+			c->seq = 1u;
+		if (out_changed != NULL)
+			*out_changed = 1;
+		return 1;
+	case DIJUN_DE_MI_DISP_OP_DBI_RAW:
+		if (val != 0u && (val < 20u || val > 52u))
+			return -EINVAL;
+		slot = &c->dbi_raw;
+		bit = DIJUN_DE_POLICY_BIT_DBI_RAW;
+		break;
+	case DIJUN_DE_MI_DISP_OP_MULTI_SAME_COLOR:
+		if (val > 1u)
+			return -EINVAL;
+		slot = &c->multi_screen_same_color;
+		bit = DIJUN_DE_POLICY_BIT_MULTI_COLOR;
+		break;
+	case DIJUN_DE_MI_DISP_OP_TRUETONE_ENABLE:
+		if (val > 1u)
+			return -EINVAL;
+		slot = &c->truetone_enable;
+		bit = DIJUN_DE_POLICY_BIT_TRUETONE;
+		break;
+	case DIJUN_DE_MI_DISP_OP_CIE2015_D75:
+		if (val > 1u)
+			return -EINVAL;
+		slot = &c->cie2015_d75;
+		bit = DIJUN_DE_POLICY_BIT_D75;
+		break;
+	case DIJUN_DE_MI_DISP_OP_COLOR_MODE_PRESET:
+		if (val > 3u)
+			return -EINVAL;
+		slot = &c->color_mode_preset;
+		bit = DIJUN_DE_POLICY_BIT_PRESET;
+		break;
+	default:
+		return 0;
+	}
+
+	if ((c->has_mask & bit) != 0u && *slot == val) {
+		c->dedup_skips++;
+		return 1;
+	}
+	*slot = val;
+	c->has_mask |= bit;
+	c->seq++;
+	if (c->seq == 0u)
+		c->seq = 1u;
+	if (out_changed != NULL)
+		*out_changed = 1;
+	return 1;
+}
+
+int dijun_de_mi_disp_policy_publish_and_notify(const struct dijun_de_mi_disp_policy_cache *c,
+	const char *policy_path_override,
+	const char *sock_path_override,
+	int *out_ipc_rc)
+{
+	const char *dst_path;
+	const char *env_path;
+	const char *slash;
+	char tmp_path[512];
+	char text[1024];
+	int pos = 0;
+	size_t dir_len;
+	size_t off = 0u;
+	int fd;
+	int rc = 0;
+	int ipc_rc = 0;
+
+	if (out_ipc_rc != NULL)
+		*out_ipc_rc = 0;
+	if (c == NULL || !c->initialized)
+		return -EINVAL;
+	if (policy_path_override != NULL && policy_path_override[0] == '/' &&
+	    strstr(policy_path_override, "..") == NULL) {
+		dst_path = policy_path_override;
+	} else {
+		env_path = getenv("DIJUN_MI_DISP_POLICY_PATH");
+		dst_path = (env_path != NULL && env_path[0] == '/' && strstr(env_path, "..") == NULL) ?
+			env_path : "/data/vendor/display/mi_disp_policy.conf";
+	}
+	slash = strrchr(dst_path, '/');
+	if (slash == NULL || slash == dst_path)
+		return -EINVAL;
+	dir_len = (size_t)(slash - dst_path);
+	if (snprintf(tmp_path, sizeof(tmp_path), "%.*s/.mi_disp_policy.tmp.%ld.%u",
+	    (int)dir_len, dst_path, (long)getpid(), (unsigned)c->seq) >= (int)sizeof(tmp_path))
+		return -ENAMETOOLONG;
+
+	pos = snprintf(text, sizeof(text),
+		"# Shared Xiaomi 15S Pro (dijun) display policy contract\n");
+	if (pos < 0 || (size_t)pos >= sizeof(text))
+		return -ENOSPC;
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_D75) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "cie2015_d75=%u\n", c->cie2015_d75);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_PRESET) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "color_mode_preset=%u\n", c->color_mode_preset);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_DC_BL) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "dc_backlight=%u\n", c->dc_backlight);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_DC) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "dc_enable=%u\n", c->dc_enable);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_DBI_EN) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "dbi_enable=%u\n", c->dbi_enable);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_DBI_RAW) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "dbi_raw=%u\n", c->dbi_raw);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_GIR) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "gir_policy=%u\n", c->gir_policy);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_MULTI_COLOR) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "multi_screen_same_color=%u\n",
+			c->multi_screen_same_color);
+	if ((c->has_mask & DIJUN_DE_POLICY_BIT_TRUETONE) != 0u)
+		pos += snprintf(text + pos, sizeof(text) - (size_t)pos, "truetone_enable=%u\n", c->truetone_enable);
+	if (pos <= 0 || (size_t)pos >= sizeof(text))
+		return -ENOSPC;
+
+	(void)unlink(tmp_path);
+	fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return -errno;
+	while (off < (size_t)pos) {
+		ssize_t n = write(fd, text + off, (size_t)pos - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			rc = -errno;
+			break;
+		}
+		if (n == 0) {
+			rc = -EIO;
+			break;
+		}
+		off += (size_t)n;
+	}
+	(void)close(fd);
+	if (rc != 0 || rename(tmp_path, dst_path) != 0) {
+		if (rc == 0)
+			rc = -errno;
+		(void)unlink(tmp_path);
+		return rc;
+	}
+
+	ipc_rc = dijun_color_notify_ipc(c->seq, sock_path_override);
+	if (out_ipc_rc != NULL)
+		*out_ipc_rc = ipc_rc;
+	return 0;
+}
+
+static int send_ambient_cct_ipc_one(const char *sock_path, uint32_t cct_kelvin,
+	uint32_t lux, uint64_t timestamp_ns)
+{
+	struct sockaddr_un addr;
+	struct dijun_aod_ipc_msg msg;
+	size_t len;
+	int sfd;
+	ssize_t n;
+	int rc = 0;
+
+	if (sock_path == NULL || sock_path[0] != '/')
+		return -EINVAL;
+	len = strlen(sock_path);
+	if (len >= sizeof(addr.sun_path))
+		return -ENAMETOOLONG;
+	sfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (sfd < 0)
+		return -errno;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	memcpy(addr.sun_path, sock_path, len + 1u);
+	memset(&msg, 0, sizeof(msg));
+	msg.magic = DIJUN_AOD_IPC_MAGIC;
+	msg.version = DIJUN_AOD_IPC_VERSION;
+	msg.cmd = (uint16_t)DIJUN_AOD_CMD_AMBIENT_CCT;
+	msg.battery_pct = 0xFFu;
+	msg.charging = 0xFFu;
+	msg.ambient_lux = lux;
+	msg.dwell_ms = cct_kelvin;
+	msg.timestamp_ns = timestamp_ns != 0ull ? timestamp_ns : color_now_mono_ns();
+	n = sendto(sfd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL,
+		(const struct sockaddr *)&addr,
+		(socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1u));
+	if (n != (ssize_t)sizeof(msg))
+		rc = (n < 0) ? -errno : -EIO;
+	(void)close(sfd);
+	return rc;
+}
+
+int dijun_de_notify_ambient_cct_ipc(uint32_t cct_kelvin, uint32_t lux,
+	uint64_t timestamp_ns, const char *sock_path_override)
+{
+	if (cct_kelvin < 2000u || cct_kelvin > 12000u || lux > 200000u)
+		return -EINVAL;
+	if (sock_path_override != NULL && sock_path_override[0] == '/')
+		return send_ambient_cct_ipc_one(sock_path_override, cct_kelvin, lux, timestamp_ns);
+	{
+		const char *env_sock = getenv(DIJUN_AOD_IPC_ENV_KEY);
+		int rc;
+
+		if (env_sock != NULL && env_sock[0] == '/' && strstr(env_sock, "..") == NULL)
+			return send_ambient_cct_ipc_one(env_sock, cct_kelvin, lux, timestamp_ns);
+		rc = send_ambient_cct_ipc_one(DIJUN_AOD_IPC_SOCK_DISPLAY, cct_kelvin, lux, timestamp_ns);
+		if (rc != 0)
+			rc = send_ambient_cct_ipc_one(DIJUN_AOD_IPC_SOCK_VENDOR, cct_kelvin, lux, timestamp_ns);
+		return rc;
+	}
 }

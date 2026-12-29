@@ -1,0 +1,41 @@
+{
+  "schema_version": "dijun.cs40l26.rtp_205_contract.v1",
+  "source_partition": "odm.img (/firmware)",
+  "source_odm_bytes": 2043846656,
+  "odm_firmware_total_files": 233,
+  "rtp_total_count": 205,
+  "rtp_non_empty_count": 195,
+  "rtp_placeholder_zero_byte_count": 10,
+  "rtp_total_bytes": 27094743,
+  "rtp_id_min": 0,
+  "rtp_id_max": 521,
+  "sample_rates_hz": [24000],
+  "placeholder_entries": [
+    {"effect_id": 11, "filename": "11_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 12, "filename": "12_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 13, "filename": "13_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 14, "filename": "14_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 15, "filename": "15_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 16, "filename": "16_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 17, "filename": "17_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 18, "filename": "18_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 19, "filename": "19_ringTone4_RTP.bin", "byte_size": 0},
+    {"effect_id": 20, "filename": "20_ringTone4_RTP.bin", "byte_size": 0}
+  ],
+  "cirrus_f_track_base_count": 9,
+  "cirrus_f_track_base": [
+    {"filename": "cs40l26-a2h.bin", "byte_size": 900, "sha256": "9bc8fc6256fe4cc25582ef5a47b438a4d3efa4548301da60a4d010e219b9c785"},
+    {"filename": "cs40l26-a2h1.bin", "byte_size": 904, "sha256": "4d0d26bf6fb272cd6937a9f6b14ebe237310a01c794ea6c4d75a5eb5e5949c35"},
+    {"filename": "cs40l26-calib.bin", "byte_size": 144, "sha256": "d936817b1c5b8d7557f6e195276382a2c7ca496ff2a27ba93294de78c34eb1ee"},
+    {"filename": "cs40l26-calib.wmfw", "byte_size": 47904, "sha256": "a6d7bfaa64cbda0dd987ac44b9bff795e05212c25312ef95d6837a751936037b"},
+    {"filename": "cs40l26-dbc.bin", "byte_size": 148, "sha256": "7cbbafe6627604f5fba94b52c6014855aa5f88be79390fcfaaf58eaec08e216e"},
+    {"filename": "cs40l26-dvl.bin", "byte_size": 216, "sha256": "de605bb3ff5d4e19427080bb99c5efd45eb7b8aa00a7a444ff386b43065b7b8d"},
+    {"filename": "cs40l26-svc.bin", "byte_size": 1168, "sha256": "aa206eaa4774caf6d8d16d8116a3f4e115a6da1ad6adc51f9f60c2713aa05977"},
+    {"filename": "cs40l26.bin", "byte_size": 8432, "sha256": "4516b191b3daafbf40a591e6f1ef9bd98fb6045a817bee366becaba460ef685b"},
+    {"filename": "cs40l26.wmfw", "byte_size": 57264, "sha256": "8542109d6a0f95bcdd72b9bca97e7d450428b9ad3c48c2af1978e256901f24f5"}
+  ],
+  "legacy_doc_corrections": [
+    "research/contracts/08-r8r10-b000022-b000029-subsystem-contracts.md:1061 (historical text used 241; real odm.img count is 205 = 195 non-empty + 10 zero-byte placeholders)",
+    "research/方案-dijun多设备协同边界与HyperOS全量特性收割路线-20261218.md:139,197,207 (historical text used 241; real odm.img count is 205)"
+  ]
+}

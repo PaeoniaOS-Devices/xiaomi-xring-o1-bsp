@@ -194,14 +194,19 @@ enum HksTag {
     HKS_TAG_PWD                        = (5u << 28) | 13u,
     HKS_TAG_ITERATION                  = (2u << 28) | 14u,
     HKS_TAG_KEY_GENERATE_TYPE          = (2u << 28) | 15u,
+    HKS_TAG_DERIVE_MAIN_KEY            = (5u << 28) | 16u,
     HKS_TAG_DERIVE_FACTOR              = (5u << 28) | 17u,
     HKS_TAG_DERIVE_ALG                 = (2u << 28) | 18u,
     HKS_TAG_AGREE_ALG                  = (2u << 28) | 19u,
+    HKS_TAG_AGREE_PUBLIC_KEY_IS_KEY_ALIAS = (4u << 28) | 20u,
+    HKS_TAG_AGREE_PRIVATE_KEY_ALIAS    = (5u << 28) | 21u,
+    HKS_TAG_AGREE_PUBLIC_KEY           = (5u << 28) | 22u,
     HKS_TAG_KEY_ALIAS                  = (5u << 28) | 23u,
     HKS_TAG_DERIVE_KEY_SIZE            = (2u << 28) | 24u,
     HKS_TAG_IMPORT_KEY_TYPE            = (2u << 28) | 25u,
     HKS_TAG_UNWRAP_ALGORITHM_SUITE     = (2u << 28) | 26u,
-    HKS_TAG_MGF_DIGEST                 = (2u << 28) | 31u,
+    HKS_TAG_RSA_PSS_SALT_LEN_TYPE      = (2u << 28) | 30u, /* 0x2000001e: 0=DIGEST, 1=MAX */
+    HKS_TAG_MGF_DIGEST                 = (2u << 28) | 31u, /* 0x2000001f */
     HKS_TAG_USER_ID                    = (2u << 28) | 302u, /* 0x2000012e */
     HKS_TAG_NO_AUTH_REQUIRED           = (4u << 28) | 303u, /* 0x4000012f */
     HKS_TAG_USER_AUTH_TYPE             = (2u << 28) | 304u, /* 0x20000130 */
@@ -226,7 +231,10 @@ enum HksTag {
     HKS_TAG_ATTESTATION_ID_PRODUCT     = (5u << 28) | 505u,
     HKS_TAG_ATTESTATION_ID_MODEL       = (5u << 28) | 510u,
     HKS_TAG_ATTESTATION_MODE           = (2u << 28) | 517u, /* 0x20000205: 0=DEFAULT, 1=ANONYMOUS */
+    HKS_TAG_KEY_OVERRIDE               = (4u << 28) | 520u, /* 0x40000208: bool override existing alias */
     HKS_TAG_AE_TAG_LEN                 = (2u << 28) | 521u,
+    HKS_TAG_KEY_ACCESS_GROUP           = (5u << 28) | 523u, /* 0x5000020b: OHOS group key isolation */
+    HKS_TAG_DEVELOPER_ID               = (5u << 28) | 524u, /* 0x5000020c: OHOS developer id */
     HKS_TAG_AAD                        = (5u << 28) | 527u,
     HKS_TAG_IS_KEY_ALIAS               = (4u << 28) | 1001u,
     HKS_TAG_KEY_STORAGE_FLAG           = (2u << 28) | 1002u,
@@ -278,7 +286,28 @@ DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_MODE           == 0x2000013fu, "HKS_TAG_US
 DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_ENROLL_ID_INFO == 0x5000271eu, "HKS_TAG_USER_AUTH_ENROLL_ID_INFO ABI");
 DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_SECURE_UID     == 0x5000271fu, "HKS_TAG_USER_AUTH_SECURE_UID ABI");
 DIJUN_STATIC_ASSERT(HKS_TAG_USER_AUTH_TYPE_ATL       == 0x2000272fu, "HKS_TAG_USER_AUTH_TYPE_ATL ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_PWD                      == 0x5000000du, "HKS_TAG_PWD ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_KEY_GENERATE_TYPE        == 0x2000000fu, "HKS_TAG_KEY_GENERATE_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_DERIVE_ALG               == 0x20000012u, "HKS_TAG_DERIVE_ALG ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_AGREE_ALG                == 0x20000013u, "HKS_TAG_AGREE_ALG ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_IMPORT_KEY_TYPE          == 0x20000019u, "HKS_TAG_IMPORT_KEY_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_UNWRAP_ALGORITHM_SUITE   == 0x2000001au, "HKS_TAG_UNWRAP_ALGORITHM_SUITE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_RSA_PSS_SALT_LEN_TYPE    == 0x2000001eu, "HKS_TAG_RSA_PSS_SALT_LEN_TYPE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_MGF_DIGEST               == 0x2000001fu, "HKS_TAG_MGF_DIGEST ABI");
 DIJUN_STATIC_ASSERT(HKS_TAG_ATTESTATION_MODE         == 0x20000205u, "HKS_TAG_ATTESTATION_MODE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_KEY_OVERRIDE             == 0x40000208u, "HKS_TAG_KEY_OVERRIDE ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_KEY_ACCESS_GROUP         == 0x5000020bu, "HKS_TAG_KEY_ACCESS_GROUP ABI");
+DIJUN_STATIC_ASSERT(HKS_TAG_DEVELOPER_ID             == 0x5000020cu, "HKS_TAG_DEVELOPER_ID ABI");
+
+#define DIJUN_HKS_TAG_KEY_ACCESS_GROUP ((5u << 28) | 523u) /* 0x5000020b: OHOS group key isolation */
+#define DIJUN_HKS_TAG_DEVELOPER_ID     ((5u << 28) | 524u) /* 0x5000020c: OHOS developer id */
+DIJUN_STATIC_ASSERT(DIJUN_HKS_TAG_KEY_ACCESS_GROUP == HKS_TAG_KEY_ACCESS_GROUP, "DIJUN_HKS_TAG_KEY_ACCESS_GROUP ABI");
+DIJUN_STATIC_ASSERT(DIJUN_HKS_TAG_DEVELOPER_ID     == HKS_TAG_DEVELOPER_ID,     "DIJUN_HKS_TAG_DEVELOPER_ID ABI");
+
+enum HksRsaPssSaltLenType {
+    HKS_RSA_PSS_SALTLEN_DIGEST = 0u,
+    HKS_RSA_PSS_SALTLEN_MAX    = 1u,
+};
 
 enum HksAttestationMode {
     HKS_ATTESTATION_MODE_DEFAULT   = 0u,
@@ -295,6 +324,27 @@ struct HksKeyMaterial25519 {
 } __attribute__((packed));
 DIJUN_STATIC_ASSERT(sizeof(struct HksKeyMaterial25519) == 20, "HksKeyMaterial25519 must be 20 bytes");
 
+enum HksKeyGenerateType {
+    HKS_KEY_GENERATE_TYPE_DEFAULT = 0u,
+    HKS_KEY_GENERATE_TYPE_DERIVE  = 1u,
+    HKS_KEY_GENERATE_TYPE_AGREE   = 2u,
+};
+
+enum HuksAlgSuite {
+    HKS_UNWRAP_SUITE_X25519_AES_256_GCM_NOPADDING                = 1u,
+    HKS_UNWRAP_SUITE_ECDH_AES_256_GCM_NOPADDING                  = 2u,
+    HKS_UNWRAP_SUITE_SM2_SM4_128_CBC_PKCS7_WITH_VERIFY_DIG_SM3   = 3u,
+    HKS_UNWRAP_SUITE_SM2_SM4_128_CBC_PKCS7                       = 4u,
+    HKS_UNWRAP_SUITE_SM2_SM4_ECB_NOPADDING                       = 5u,
+    HKS_UNWRAP_SUITE_KEYSTORE                                    = 255u,
+};
+
+struct Hks25519KeyPair {
+    uint32_t publicBufferSize;
+    uint32_t privateBufferSize;
+} __attribute__((packed));
+DIJUN_STATIC_ASSERT(sizeof(struct Hks25519KeyPair) == 8, "Hks25519KeyPair must be 8 bytes");
+
 enum HksKeyAlg {
     HKS_ALG_RSA    = 1,
     HKS_ALG_ECC    = 2,
@@ -303,10 +353,21 @@ enum HksKeyAlg {
     HKS_ALG_HMAC   = 50,
     HKS_ALG_HKDF   = 51,
     HKS_ALG_PBKDF2 = 52,
+    HKS_ALG_GMKDF  = 53,
     HKS_ALG_ECDH   = 100,
     HKS_ALG_X25519 = 101,
     HKS_ALG_ED25519= 102,
+    HKS_ALG_DH     = 103,
+    HKS_ALG_SM2    = 150,
+    HKS_ALG_SM3    = 151,
+    HKS_ALG_SM4    = 152,
 };
+
+DIJUN_STATIC_ASSERT(HKS_ALG_GMKDF  == 53u,  "HKS_ALG_GMKDF ABI");
+DIJUN_STATIC_ASSERT(HKS_ALG_X25519 == 101u, "HKS_ALG_X25519 ABI");
+DIJUN_STATIC_ASSERT(HKS_ALG_SM2    == 150u, "HKS_ALG_SM2 ABI");
+DIJUN_STATIC_ASSERT(HKS_ALG_SM3    == 151u, "HKS_ALG_SM3 ABI");
+DIJUN_STATIC_ASSERT(HKS_ALG_SM4    == 152u, "HKS_ALG_SM4 ABI");
 
 /* OHOS HUKS user-auth bitmask (HKS_TAG_USER_AUTH_TYPE) */
 enum HksUserAuthType {
@@ -392,6 +453,9 @@ enum HksKeyDigest {
     HKS_DIGEST_SHA384 = 13,
     HKS_DIGEST_SHA512 = 14,
 };
+
+DIJUN_STATIC_ASSERT(HKS_DIGEST_MD5 == 1u, "HKS_DIGEST_MD5 ABI");
+DIJUN_STATIC_ASSERT(HKS_DIGEST_SM3 == 2u, "HKS_DIGEST_SM3 must be 2 per OHOS r206");
 
 enum HksKeyPadding {
     HKS_PADDING_NONE       = 0,

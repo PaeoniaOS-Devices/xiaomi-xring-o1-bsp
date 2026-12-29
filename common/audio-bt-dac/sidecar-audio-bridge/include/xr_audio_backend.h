@@ -43,6 +43,7 @@ extern "C" {
 #define XR_AUDIO_SEED_VERSION_DEFAULT   "/data/vendor/dijun/audio_seed.version"
 #define XR_AUDIO_SEED_VERSION           2u
 #define XR_AUDIO_RUNTIME_STATE_DEFAULT  "/data/vendor/dijun/audio_runtime.state"
+#define XR_AUDIO_BACKEND_ACK_DEFAULT    "/data/vendor/dijun/audio_backend_ack.state"
 #define XR_AUDIO_PNP_STATE_DEFAULT      "/data/vendor/dijun/audio_pnp.state"
 #define XR_AUDIO_DIAG_CAP_BYTES         (256u * 1024u)
 #define XR_AUDIO_PCM_DEV_INCALL_REC     15u /* audio_resource_config.xml:33 <device name="record incall" id="15"/> */
@@ -68,16 +69,22 @@ extern "C" {
 #define XR_AUDIO_POP_GUARD_FADE_MS               30u
 #define XR_AUDIO_USB_DEFERRED_ATTACH_THROTTLE_MS 10ull
 
-/* baseline-T4: Stock Xiaomi OS4.0.5.0 dual CS35L43 hardware gains (18 / 18 dB, 409 / 409 == 0.00 dB),
- * unlocked STRICTLY AND ONLY when BOTH real factory persist CAL_R ([6500..14000] from
+/* b000030 T3: OS4.0.5.0 dual CS35L43 hardware Amp Gain (18 / 18 dB) paired with
+ * post-DSP1 Digital PCM Volume (cs35l43.c:2413 confirms 0.25 dB/step volume sits AFTER DSP1,
+ * 409 = 0.00 dB) aligned to zero-clipping acoustic budget alongside permanent cavity EQ and
+ * lowered dyn_peq/lookahead protection in dijun_speaker_dsp.h:
+ *   - Bottom main speaker: 397 (-3.00 dB) — OS4 Multi-Band DRC + RDL + Protect Lite + NLC ON.
+ *   - Top micro-speaker:   389 (-5.00 dB) — OS4 DRC/NLC bypassed, extra margin for micro-cavity.
+ * Unlocked STRICTLY AND ONLY when BOTH real factory persist CAL_R ([6500..14000] from
  * /mnt/vendor/persist/audio/crus_calr.{bin,txt}) AND live ALSA card0 CS35L43 Halo DSP Protection
  * (DSP Mode==1 Play + PCM Source==DSP + live CAL_R > 0) are verified active. */
 #define XR_SPEAKER_AMP_GAIN_MAX_PROTECTED 18
 #define XR_SPEAKER_B_AMP_GAIN_PROTECTED   18
 #define XR_SPEAKER_T_AMP_GAIN_MEDIA       18
 #define XR_SPEAKER_T_AMP_GAIN_VOICE       13
-#define XR_SPEAKER_B_DIG_VOL_PROTECTED    409 /* 0.00 dB stock OS4.0.5.0 */
-#define XR_SPEAKER_T_DIG_VOL_PROTECTED    409 /* 0.00 dB stock OS4.0.5.0 */
+#define XR_SPEAKER_B_DIG_VOL_PROTECTED    397 /* -3.00 dB b000030 Bottom post-DSP1 headroom */
+#define XR_SPEAKER_T_DIG_VOL_PROTECTED    389 /* -5.00 dB b000030 Top post-DSP1 headroom */
+#define XR_SPEAKER_CAL_AMBIENT_DEFAULT    25  /* 25 degC nominal ambient temp for Protect Lite */
 
 /* Conservative margin when Halo DSP + CAL_R verified but speaker_full_power explicitly set to 0 */
 #define XR_SPEAKER_B_AMP_GAIN_SAFE        15
@@ -111,6 +118,7 @@ struct xr_cs35l43_dsp_probe {
     int  calr_init_b;     /* Live "B DSP Set CAL_R" readback (be32_to_cpu(CAL_R_INIT); 0 when !cs_dsp.running) */
     int  calr_init_t;     /* Live "T DSP Set CAL_R" readback (be32_to_cpu(CAL_R_INIT); 0 when !cs_dsp.running) */
     bool persist_calr_ok; /* Persisted factory CAL_R valid in [6500..14000] */
+    bool cal_ambient_set; /* b000030 T3: true iff B/T "DSP Set CAL_AMBIENT"=25 succeeded with cs_dsp.running */
 };
 
 /* tinyalsav2 PCM flags & 64-bit config ABI (OS4.0.5.0 libtinyalsav2.so & kernel fk-dai-be.h) */
@@ -194,7 +202,7 @@ struct xr_audio_stream {
     int      usb_dac_fd;          /* direct /dev/snd/pcmC<N>D0p fd when opened via ioctl */
     uint32_t usb_dac_alsa_fmt;    /* DIJUN_ALSA_FMT_* */
     uint32_t ring_sample_fmt;     /* immutable SHM ring container format (DIJUN_ALSA_FMT_*) */
-    uint32_t dop_dsd_rate;        /* 0=PCM, 64=DSD64 DoP, 128=DSD128 DoP, 256=Native DSD */
+    uint32_t dop_dsd_rate;        /* 0=PCM, 64=DSD64 DoP/Native, 128=DSD128 DoP/Native, 256=DSD256 DoP/Native, 512=Native DSD512 */
     uint64_t usb_migrate_last_try_ms; /* rate-limiter for deferred USB card1+ attach */
     int32_t  usb_adc_card_idx;    /* >= 1 when capturing from external USB headset mic pcmC<N>D0c */
     int      usb_adc_fd;          /* direct /dev/snd/pcmC<N>D0c fd */
@@ -413,6 +421,7 @@ struct xr_audio_ctx {
     char     calr_env_cached[192];
     char     calr_source_path[192];
     bool     dsp_hw_verified;     /* true ONLY when ALSA card0 CS35L43 Halo DSP verified running */
+    bool     cal_ambient_set;     /* atomic: true iff B/T DSP Set CAL_AMBIENT=25 injected when cs_dsp.running */
     struct xr_cs35l43_dsp_probe dsp_probe;
     char     smartpa_mode_reason[64];
     int32_t  calr_b;
@@ -444,6 +453,8 @@ struct xr_audio_ctx {
     uint64_t                       profile_last_stat_ms;
     int64_t                        profile_mtime_sec;
     int64_t                        profile_mtime_nsec;
+    uint64_t                       profile_ino;
+    int64_t                        profile_size;
     bool                           pre_route_mute_armed;
     struct xr_spatial_dap_ctx            spatial_dap;
     struct xr_usb_dac_caps         usb_dac_caps;
@@ -487,6 +498,45 @@ struct xr_audio_ctx {
     struct dijun_audio_spatial_mutex_cfg spatial_mutex;
     uint64_t                             spatial_mutex_owner_token;
     uint32_t                             spatial_mutex_epoch;
+
+    /* Wave S2-BT-Spatial: Contract B BT Spatial Audio + Head Tracker + Recenter Seq & ACK sync.
+     * Strict lock order: ... -> bndk_lock -> bt_spat_lock (leaf lock; never held across IPC/file I/O). */
+    bool                           bt_spat_lock_inited;
+    bool                           bt_spat_async_enabled;
+    bool                           bt_spat_worker_started;
+    bool                           bt_spat_stop;
+    bool                           bt_spat_dirty;
+    bool                           bt_spat_inflight;
+    bool                           bt_spat_need_retry;
+    bool                           bt_spat_has_profile_keys;
+    bool                           bt_spat_ack_written_once;
+    uint32_t                       bt_spat_retry_count;
+    uint64_t                       bt_spat_last_try_ms;
+    pthread_mutex_t                bt_spat_lock;
+    pthread_cond_t                 bt_spat_cv;
+    pthread_t                      bt_spat_tid;
+    char                           bt_spat_sock_path[256];
+    char                           bt_ht_sock_path[256];
+    char                           bt_ack_path_override[256];
+    char                           bt_prof_path_snapshot[256];
+    uint32_t                       bt_spat_desired_enable;
+    uint32_t                       bt_spat_desired_ht;
+    uint32_t                       bt_spat_desired_recenter_seq;
+    uint32_t                       bt_spat_desired_dax3_ui;
+    uint32_t                       bt_spat_desired_codec;
+    int32_t                        bt_spat_desired_spatial_dap_rc;
+    uint64_t                       bt_spat_desired_gen;
+    uint32_t                       bt_spat_applied_enable;
+    uint32_t                       bt_spat_applied_ht;
+    uint32_t                       bt_spat_applied_recenter_seq;
+    uint32_t                       bt_spat_applied_dax3_ui;
+    uint64_t                       bt_spat_applied_gen;
+    int32_t                        bt_spat_last_rc;
+    uint32_t                       bt_spat_last_route_seen;
+    uint32_t                       bt_spat_last_cmode_seen;
+    uint32_t                       bt_spat_last_route_atomic;
+    uint32_t                       bt_spat_last_cmode_atomic;
+    bool                           bt_spat_route_revoked_pending;
 };
 
 uint32_t xr_audio_select_pcm_device(bool is_capture, uint32_t stream_flags, uint32_t call_mode);
@@ -554,7 +604,7 @@ int  xr_audio_pre_route_mute_ex(struct xr_audio_ctx *ctx,
                                 uint32_t *out_drain_ms);
 int  xr_audio_get_usb_dac_state(struct xr_audio_ctx *ctx, struct dijun_usb_dac_state_resp *out);
 
-/* R4P10-W6 / S2: Single authoritative BT Spatializer <-> spatial audio effect mutex */
+/* R4P10-W6 / S2: Single authoritative BT Spatializer <-> spatial audio effect acoustic mutex */
 int  xr_audio_set_spatial_mutex_owned(struct xr_audio_ctx *ctx,
                                       const struct dijun_audio_spatial_mutex_cfg *req,
                                       uint32_t peer_pid,
@@ -568,6 +618,18 @@ void xr_audio_get_spatial_mutex(struct xr_audio_ctx *ctx,
                                 struct dijun_audio_spatial_mutex_cfg *out);
 void xr_audio_release_spatial_mutex_by_token(struct xr_audio_ctx *ctx, uint64_t owner_token);
 void xr_audio_release_spatial_mutex_on_reap(struct xr_audio_ctx *ctx, uint32_t peer_pid);
+
+/* Wave S2-BT-Spatial: Contract B async bridge control & telemetry */
+void xr_audio_enable_bt_spat_async(struct xr_audio_ctx *ctx, const char *sock_dir);
+void xr_audio_stop_bt_spat_worker(struct xr_audio_ctx *ctx);
+int  xr_audio_get_bt_spat_state(struct xr_audio_ctx *ctx,
+                                uint32_t *out_enable,
+                                uint32_t *out_ht,
+                                uint32_t *out_recenter_seq,
+                                uint32_t *out_applied_enable,
+                                uint32_t *out_applied_ht,
+                                uint32_t *out_applied_recenter_seq,
+                                int32_t  *out_last_rc);
 
 #ifdef __cplusplus
 }

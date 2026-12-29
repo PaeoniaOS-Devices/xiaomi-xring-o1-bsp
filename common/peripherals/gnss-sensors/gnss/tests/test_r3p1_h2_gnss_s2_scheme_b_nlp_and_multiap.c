@@ -341,9 +341,12 @@ static void test_t1_beacondb_body_and_hygiene(const char *bsp_dir)
           "T1: valid Amap /position URL built with RFC-safe %7C delimiter");
     CHECK(dijun_nlp_build_tencent_network_body("TEST-TENC-KEY_02", aps, 2u, &cell, 1u, tbuf, sizeof(tbuf)) > 0 &&
               strstr(tbuf, "\"key\":\"TEST-TENC-KEY_02\"") != NULL &&
-              strstr(tbuf, "\"wifilist\":[") != NULL &&
-              strstr(tbuf, "\"cellinfo\":[{\"mcc\":460,") != NULL,
-          "T1: valid Tencent /network JSON built with numeric cellinfo");
+              strstr(tbuf, "\"wifiinfo\":[") != NULL &&
+              strstr(tbuf, "\"wifilist\"") == NULL &&
+              strstr(tbuf, "\"cellinfo\":[{\"mcc\":460,") != NULL &&
+              strstr(tbuf, "\"cellid\":") != NULL &&
+              strstr(tbuf, "\"rss\":") != NULL,
+          "T1: valid Tencent /network JSON built with official wifiinfo/cellid/rss fields");
 
     /* Zero api.vore.top residue in source + config, and zero hardcoded keys in nlp_config.json */
     if (bsp_dir && bsp_dir[0]) {
@@ -605,7 +608,7 @@ static void test_t4_layered_queue_scheme_b(const char *wd)
     snprintf(wpath, sizeof(wpath), "%s/wifi.txt", dir);
     snprintf(cpath, sizeof(cpath), "%s/cache.json", dir);
     snprintf(ppath, sizeof(ppath), "%s/priv.conf", dir);
-    CHECK(write_text_file(wpath, "aa:bb:cc:dd:ee:01,-52,6155\naa:bb:cc:dd:ee:02,-60,5745\n") == 0,
+    CHECK(write_text_file(wpath, "00:aa:bb:cc:dd:01,-52,6155\n00:aa:bb:cc:dd:02,-60,5745\n") == 0,
           "T4: write wifi.txt");
     CHECK(write_text_file(ppath, "offline_privacy_mode=0\n") == 0, "T4: write priv.conf");
 
@@ -663,34 +666,35 @@ static void test_t4_layered_queue_scheme_b(const char *wd)
               mctx.count == 2 && strstr(mctx.urls[1], "restapi.amap.com") != NULL,
           "T4B: Amap /v3/ip key takes slot 2 after Tencent IP failure");
 
-    /* 4C: L2-A BeaconDB (considerIp:false) -> L2-B Amap /position -> L2-B Tencent /network */
+    /* 4C: b000041 P1-2 domestic key priority: Amap /position -> Tencent /network -> BeaconDB */
     res->cfg.tencent_ip_api_key[0] = '\0';
     res->cfg.amap_ip_api_key[0]    = '\0';
     snprintf(res->cfg.wifi_scan_path, sizeof(res->cfg.wifi_scan_path), "%s", wpath);
     snprintf(res->cfg.amap_network_api_key, sizeof(res->cfg.amap_network_api_key), "USER_AMAP_NET_KEY");
     snprintf(res->cfg.tencent_network_api_key, sizeof(res->cfg.tencent_network_api_key), "USER_TENC_NET_KEY");
     memset(&mctx, 0, sizeof(mctx));
-    mctx.mode = 2; /* BeaconDB 404 -> Amap L2-B succeeds */
+    mctx.mode = 2; /* Amap L2-B prioritized ahead of BeaconDB */
     res->last_api_query_mono_ms = 0ULL;
     CHECK(dijun_nlp_resolve(res, 130000ULL, 1765000120000LL, &fix) == 0 &&
               fix.source == DIJUN_NLP_SRC_API &&
               dijun_nlp_haversine_km(fix.latitude, fix.longitude, 39.9042, 116.4074) * 1000.0 < 1.0 &&
-              mctx.count == 2 &&
-              strstr(mctx.bodies[0], "\"considerIp\":false") != NULL &&
-              strstr(mctx.urls[1], "apilocate.amap.com") != NULL,
-          "T4C: BeaconDB(considerIp:false) 404 -> L2-B Amap /position WGS-84");
+              mctx.count == 1 &&
+              strstr(mctx.urls[0], "apilocate.amap.com") != NULL,
+          "T4C: domestic Amap /position prioritized ahead of BeaconDB (WGS-84)");
 
-    /* Reset in-memory API cache to test L2-B Tencent fallback */
+    /* Reset in-memory API cache to test L2-B Tencent failover ahead of BeaconDB */
     res->cache_count = 0u;
     memset(res->hash_buckets, 0, sizeof(res->hash_buckets));
     memset(&mctx, 0, sizeof(mctx));
-    mctx.mode = 3; /* BeaconDB 404 -> Amap 404 -> Tencent L2-B succeeds (Shanghai) */
+    mctx.mode = 3; /* Amap 404 -> Tencent L2-B succeeds (Shanghai) ahead of BeaconDB */
     res->last_api_query_mono_ms = 0ULL;
     CHECK(dijun_nlp_resolve(res, 170000ULL, 1765000160000LL, &fix) == 0 &&
               fix.source == DIJUN_NLP_SRC_API &&
               dijun_nlp_haversine_km(fix.latitude, fix.longitude, 31.2304, 121.4737) * 1000.0 < 1.0 &&
-              strstr(mctx.urls[2], "apis.map.qq.com") != NULL,
-          "T4C: L2-B Tencent /network succeeds after BeaconDB & Amap miss");
+              mctx.count == 2 &&
+              strstr(mctx.urls[0], "apilocate.amap.com") != NULL &&
+              strstr(mctx.urls[1], "apis.map.qq.com") != NULL,
+          "T4C: Tencent /network succeeds after Amap miss ahead of BeaconDB");
 
     /* 4D: Rogue BeaconDB "fallback":"ipf" MUST NOT hijack over China-direct L3 (uapis.cn)! */
     res->cache_count = 0u;
@@ -722,16 +726,25 @@ static void test_t5_l1_hw_only_and_source_gates(const char *wd)
     snprintf(cellp, sizeof(cellp), "%s/cell.txt", dir);
     snprintf(cpath, sizeof(cpath), "%s/l1_cache.json", dir);
     snprintf(ppath, sizeof(ppath), "%s/priv.conf", dir);
-    CHECK(write_text_file(wpath, "02:00:00:00:00:01,-50,5180\n02:00:00:00:00:02,-58,5745\n") == 0,
+    CHECK(write_text_file(wpath, "02:00:00:00:00:01,-50,5180\n02:00:00:00:00:02,-58,5745\n02:00:00:00:00:03,-75,2412\n") == 0,
           "T5: write wifi");
     CHECK(write_text_file(cellp, "460,0,1001,200200,-80\n") == 0, "T5: write cell");
     CHECK(write_text_file(ppath, "offline_privacy_mode=0\n") == 0, "T5: write priv");
 
-    /* 5A: HW GNSS learning threshold strictly <= 30.0m */
-    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 15.0f) == 1, "T5A: 15m HW GNSS allowed");
-    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 30.0f) == 1, "T5A: 30.0m HW GNSS allowed");
-    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 30.1f) == 0, "T5A: 30.1m rejected");
-    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 35.0f) == 0, "T5A: 35.0m rejected");
+    /* 5A: R9 tightened HW GNSS learning threshold strictly <= 10.0m + open-sky CN0/SV gate */
+    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 8.0f) == 1, "T5A: 8.0m HW GNSS allowed");
+    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 10.0f) == 1, "T5A: 10.0m HW GNSS allowed");
+    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 10.1f) == 0, "T5A: 10.1m rejected");
+    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 15.0f) == 0, "T5A: 15.0m rejected");
+    CHECK(dijun_nlp_hw_may_learn_l1(39.9042, 116.4074, 30.0f) == 0, "T5A: 30.0m rejected");
+    CHECK(dijun_nlp_hw_may_learn_l1_ex(39.9042, 116.4074, 4.0f, 15u, 42.0f, 29.9f) == 0,
+          "T5A: indoor multipath avg_cn0=29.9 rejected by hw_may_learn_l1_ex");
+    CHECK(dijun_nlp_hw_may_learn_l1_ex(39.9042, 116.4074, 4.0f, 7u, 40.0f, 35.0f) == 0,
+          "T5A: sv_used=7 rejected by hw_may_learn_l1_ex");
+    CHECK(dijun_nlp_hw_may_learn_l1_ex(39.9042, 116.4074, 4.0f, 8u, 37.9f, 34.0f) == 0,
+          "T5A: top4_cn0=37.9 rejected by hw_may_learn_l1_ex");
+    CHECK(dijun_nlp_hw_may_learn_l1_ex(39.9042, 116.4074, 10.0f, 8u, 38.0f, 32.0f) == 1,
+          "T5A: clean open-sky boundary allowed by hw_may_learn_l1_ex");
 
     DijunNlpResolver *res = (DijunNlpResolver *)calloc(1u, sizeof(*res));
     CHECK(res != NULL, "T5: alloc res");
@@ -743,10 +756,10 @@ static void test_t5_l1_hw_only_and_source_gates(const char *wd)
     snprintf(res->cfg.privacy_conf_path, sizeof(res->cfg.privacy_conf_path), "%s", ppath);
     (void)unlink(cpath);
 
-    /* Calling learn with 31.0m MUST write 0 entries and create 0 disk file */
-    dijun_nlp_learn_from_hw_fix(res, 39.9042, 116.4074, 45.0, 31.0f, 1765000000000LL);
+    /* Calling learn with 12.0m (>10.0m) MUST write 0 entries and create 0 disk file */
+    dijun_nlp_learn_from_hw_fix(res, 39.9042, 116.4074, 45.0, 12.0f, 1765000000000LL);
     CHECK(res->cache_count == 0u && access(cpath, F_OK) != 0,
-          "T5A: acc=31.0m HW fix wrote 0 entries & 0 disk L1 file");
+          "T5A: acc=12.0m HW fix wrote 0 entries & 0 disk L1 file");
 
     /* Online API (42m) MUST NOT persist to L1 disk file */
     MockNetCtx mctx;
@@ -763,13 +776,14 @@ static void test_t5_l1_hw_only_and_source_gates(const char *wd)
     CHECK(access(cpath, F_OK) != 0,
           "T5B: online API MUST NOT persist to L1 disk cache");
 
-    /* Real HW GNSS (18.0m <= 30m) learns & persists "hw":1 to disk, overriding transient API entry */
-    dijun_nlp_learn_from_hw_fix(res, 39.9042, 116.4074, 48.0, 18.0f, 1765000010000LL);
-    CHECK(access(cpath, F_OK) == 0, "T5C: <=30m HW GNSS persisted L1 cache to disk");
+    /* Real HW GNSS (8.0m <= 10m) learns strong APs (RSSI>=-72) & skips weak -75 dBm AP */
+    dijun_nlp_learn_from_hw_fix(res, 39.9042, 116.4074, 48.0, 8.0f, 1765000010000LL);
+    CHECK(access(cpath, F_OK) == 0, "T5C: <=10m HW GNSS persisted L1 cache to disk");
     char *disk_txt = NULL;
     CHECK(read_file_alloc(cpath, &disk_txt, NULL) == 0 && disk_txt != NULL, "T5C: read L1 disk");
     if (disk_txt) {
         CHECK(strstr(disk_txt, "\"hw\":1") != NULL, "T5C: persisted L1 entries carry hw:1 tag");
+        CHECK(strstr(disk_txt, "\"acc\":45.0") != NULL, "T5C: Wi-Fi L1 entries honor >=45m accuracy floor");
         CHECK(strstr(disk_txt, "39.904200") != NULL && strstr(disk_txt, "31.2304") == NULL,
               "T5C: disk L1 contains only HW GNSS coords (zero online API coords)");
         free(disk_txt);
@@ -805,14 +819,15 @@ static void test_t5_l1_hw_only_and_source_gates(const char *wd)
         free(res2);
     }
 
-    /* 5D: Legacy poisoned cache file (1500m Singapore IP without "hw":1) auto-purged on load! */
+    /* 5D: Legacy poisoned cache file (1500m & 22m without "hw":1) auto-purged on load; <=10m kept! */
     char dirty_p[160], dirty_cfg[160];
     snprintf(dirty_p, sizeof(dirty_p), "%s/dirty_legacy.json", dir);
     snprintf(dirty_cfg, sizeof(dirty_cfg), "%s/dirty_cfg.json", dir);
     const char *dirty_json =
         "{\"entries\":[\n"
         "{\"fp\":\"1111222233334444\",\"lat\":1.352100,\"lon\":103.819800,\"alt\":0.0,\"acc\":1500.0,\"ts\":1765000000000}\n"
-        ",{\"fp\":\"5555666677778888\",\"lat\":39.904200,\"lon\":116.407400,\"alt\":40.0,\"acc\":22.0,\"ts\":1765000001000}\n"
+        ",{\"fp\":\"2222333344445555\",\"lat\":39.905000,\"lon\":116.408000,\"alt\":40.0,\"acc\":22.0,\"ts\":1765000000500}\n"
+        ",{\"fp\":\"5555666677778888\",\"lat\":39.904200,\"lon\":116.407400,\"alt\":40.0,\"acc\":8.0,\"ts\":1765000001000}\n"
         "]}\n";
     CHECK(write_text_file(dirty_p, dirty_json) == 0, "T5D: write legacy dirty cache");
     char dcfg[1024];
@@ -1430,7 +1445,7 @@ static void test_t9_r2_adversarial_regressions(const char *wd)
     char wbuf[1024];
     int wp = 0;
     for (int i = 1; i <= 16; ++i) {
-        wp += snprintf(wbuf + wp, sizeof(wbuf) - (size_t)wp, "aa:bb:cc:dd:ee:%02x,-%d,5180\n",
+        wp += snprintf(wbuf + wp, sizeof(wbuf) - (size_t)wp, "00:aa:bb:cc:dd:%02x,-%d,5180\n",
                        i, 45 + i);
     }
     CHECK(write_text_file(wpath, wbuf) == 0 && write_text_file(ppath, "offline_privacy_mode=0\n") == 0,
@@ -1449,15 +1464,16 @@ static void test_t9_r2_adversarial_regressions(const char *wd)
         MockNetCtx *mctx = (MockNetCtx *)calloc(1u, sizeof(*mctx));
         CHECK(mctx != NULL, "T9-R2-1: alloc MockNetCtx");
         if (mctx) {
-            mctx->mode = 2; /* BeaconDB 404 -> Amap L2-B GET with all 16 APs */
+            mctx->mode = 2; /* Amap L2-B GET prioritized with all 16 APs */
             res->http_transport_hook = mock_net_transport;
             res->http_transport_user = mctx;
             DijunNlpFix fix;
             CHECK(dijun_nlp_resolve(res, 10000ULL, 1765000000000LL, &fix) == 0 &&
-                      mctx->count >= 2 &&
-                      strlen(mctx->urls[1]) > 512u &&
-                      strstr(mctx->urls[1], "aa:bb:cc:dd:ee:10,-61,,0") != NULL,
-                  "T9-R2-1: 16-AP Amap /position URL (>512B) delivered untruncated end-to-end");
+                      mctx->count >= 1 &&
+                      strlen(mctx->urls[0]) > 380u &&
+                      strstr(mctx->urls[0], "00:aa:bb:cc:dd:0c,-57,,0") != NULL &&
+                      strstr(mctx->urls[0], "00:aa:bb:cc:dd:10") == NULL,
+                  "T9-R2-1: 16-AP Amap /position URL delivers W4 Top-12 APs untruncated");
             free(mctx);
         }
 

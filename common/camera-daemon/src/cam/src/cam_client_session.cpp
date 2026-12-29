@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -60,6 +61,28 @@ uint64_t ts_to_ns(const struct timespec &ts)
 {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
            static_cast<uint64_t>(ts.tv_nsec);
+}
+
+uint64_t client_mono_ms()
+{
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(ts.tv_nsec / 1000000L);
+}
+
+uint64_t client_dps_timeout_ms()
+{
+    uint64_t v = 10000ULL;
+    const char *env = getenv("DIJUN_CAM_DPS_JOB_TIMEOUT_MS");
+    if (env && env[0]) {
+        char *end = nullptr;
+        unsigned long long parsed = strtoull(env, &end, 10);
+        if (end && end != env && parsed >= 30ULL && parsed <= 60000ULL) {
+            v = static_cast<uint64_t>(parsed);
+        }
+    }
+    return v;
 }
 
 void wake_eventfd(int efd)
@@ -111,7 +134,9 @@ DijunCamClientSession::DijunCamClientSession()
       soft_aborted_inflight_(0),
       reader_active_(false),
       closing_(false),
+      inflight_rpcs_(0),
       active_io_users_(0),
+      pending_dps_{},
       waiters_head_(nullptr),
       waiters_tail_(nullptr),
       preempt_cb_(nullptr),
@@ -236,6 +261,135 @@ int DijunCamClientSession::Connect(const char *socket_path)
     return rc;
 }
 
+void DijunCamClientSession::SetSocketPath(const char *socket_path)
+{
+    pthread_mutex_lock(&io_lock_);
+    if (socket_path && socket_path[0]) {
+        copy_cstr(last_sock_path_, sizeof(last_sock_path_), socket_path);
+    } else {
+        last_sock_path_[0] = '\0';
+    }
+    pthread_mutex_unlock(&io_lock_);
+}
+
+uint32_t DijunCamClientSession::ReapAndCountPendingDpsLocked()
+{
+    const uint64_t now = client_mono_ms();
+    uint32_t cnt = 0u;
+    for (size_t i = 0; i < kMaxClientPendingDps; ++i) {
+        if (!pending_dps_[i].active) continue;
+        if (pending_dps_[i].deadline_ms > 0ULL && now >= pending_dps_[i].deadline_ms) {
+            pending_dps_[i].active = false;
+            pending_dps_[i].image_id[0] = '\0';
+            pending_dps_[i].deadline_ms = 0ULL;
+            continue;
+        }
+        ++cnt;
+    }
+    return cnt;
+}
+
+void DijunCamClientSession::RegisterPendingDpsLocked(const char *image_id)
+{
+    if (!image_id || !image_id[0]) return;
+    (void)ReapAndCountPendingDpsLocked();
+    const uint64_t deadline = client_mono_ms() + client_dps_timeout_ms();
+    size_t slot = kMaxClientPendingDps;
+    for (size_t i = 0; i < kMaxClientPendingDps; ++i) {
+        if (pending_dps_[i].active && strcmp(pending_dps_[i].image_id, image_id) == 0) {
+            pending_dps_[i].deadline_ms = deadline;
+            return;
+        }
+        if (!pending_dps_[i].active && slot == kMaxClientPendingDps) {
+            slot = i;
+        }
+    }
+    if (slot == kMaxClientPendingDps) {
+        slot = 0u;
+        for (size_t i = 1; i < kMaxClientPendingDps; ++i) {
+            if (pending_dps_[i].deadline_ms < pending_dps_[slot].deadline_ms) {
+                slot = i;
+            }
+        }
+    }
+    pending_dps_[slot].active = true;
+    copy_cstr(pending_dps_[slot].image_id, sizeof(pending_dps_[slot].image_id), image_id);
+    pending_dps_[slot].deadline_ms = deadline;
+}
+
+void DijunCamClientSession::CompletePendingDpsLocked(const char *image_id)
+{
+    if (image_id && image_id[0]) {
+        for (size_t i = 0; i < kMaxClientPendingDps; ++i) {
+            if (pending_dps_[i].active && strcmp(pending_dps_[i].image_id, image_id) == 0) {
+                pending_dps_[i].active = false;
+                pending_dps_[i].image_id[0] = '\0';
+                pending_dps_[i].deadline_ms = 0ULL;
+                break;
+            }
+        }
+    }
+    (void)ReapAndCountPendingDpsLocked();
+}
+
+void DijunCamClientSession::ClearAllPendingDpsLocked()
+{
+    for (size_t i = 0; i < kMaxClientPendingDps; ++i) {
+        pending_dps_[i].active = false;
+        pending_dps_[i].image_id[0] = '\0';
+        pending_dps_[i].deadline_ms = 0ULL;
+    }
+}
+
+uint32_t DijunCamClientSession::ActivePendingDpsCount()
+{
+    pthread_mutex_lock(&io_lock_);
+    const uint32_t cnt = ReapAndCountPendingDpsLocked();
+    pthread_mutex_unlock(&io_lock_);
+    return cnt;
+}
+
+uint64_t DijunCamClientSession::NextPendingDpsDeadlineMs()
+{
+    pthread_mutex_lock(&io_lock_);
+    (void)ReapAndCountPendingDpsLocked();
+    uint64_t best = 0ULL;
+    for (size_t i = 0; i < kMaxClientPendingDps; ++i) {
+        if (!pending_dps_[i].active) continue;
+        if (best == 0ULL || pending_dps_[i].deadline_ms < best) {
+            best = pending_dps_[i].deadline_ms;
+        }
+    }
+    pthread_mutex_unlock(&io_lock_);
+    return best;
+}
+
+bool DijunCamClientSession::DisconnectIfIdle()
+{
+    pthread_mutex_lock(&io_lock_);
+    const uint32_t pending_dps = ReapAndCountPendingDpsLocked();
+    if (closing_ ||
+        __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0 ||
+        __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE) != 0ULL ||
+        __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE) != 0ULL ||
+        inflight_rpcs_ > 0 ||
+        active_io_users_ > 0 ||
+        waiters_head_ != nullptr ||
+        reader_active_ ||
+        pending_dps > 0u) {
+        pthread_mutex_unlock(&io_lock_);
+        return false;
+    }
+    const int close_fd = __atomic_exchange_n(&sock_fd_, -1, __ATOMIC_ACQ_REL);
+    if (close_fd >= 0) {
+        close(close_fd);
+    }
+    __atomic_store_n(&soft_aborted_inflight_, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&last_synced_hald8_color_hash_, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&io_lock_);
+    return (close_fd >= 0);
+}
+
 void DijunCamClientSession::CloseSocketLocked(bool keep_last_aborted_sid, int wake_err)
 {
     if (closing_) {
@@ -283,6 +437,7 @@ void DijunCamClientSession::CloseSocketLocked(bool keep_last_aborted_sid, int wa
 void DijunCamClientSession::Disconnect()
 {
     pthread_mutex_lock(&io_lock_);
+    ClearAllPendingDpsLocked();
     CloseSocketLocked(false, -ENOTCONN);
     __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&last_synced_hald8_color_hash_, 0u, __ATOMIC_RELEASE);
@@ -646,7 +801,8 @@ int DijunCamClientSession::SendAndWaitRpc(
     size_t resp_cap,
     int *rx_fds_out,
     int timeout_ms,
-    uint64_t *sid_field_patch)
+    uint64_t *sid_field_patch,
+    bool auto_connect)
 {
     uint8_t req_copy[2048];
     if (req_len > sizeof(req_copy)) {
@@ -687,7 +843,19 @@ int DijunCamClientSession::SendAndWaitRpc(
 
     pthread_mutex_lock(&tx_lock_);
     pthread_mutex_lock(&io_lock_);
-    if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
+    if (auto_connect) {
+        while (closing_) {
+            pthread_cond_wait(&io_done_cv_, &io_lock_);
+        }
+        if (__atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
+            int crc = ConnectLocked(nullptr);
+            if (crc != 0) {
+                pthread_mutex_unlock(&io_lock_);
+                pthread_mutex_unlock(&tx_lock_);
+                return crc;
+            }
+        }
+    } else if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
         pthread_mutex_unlock(&io_lock_);
         pthread_mutex_unlock(&tx_lock_);
         return -ENOTCONN;
@@ -721,6 +889,7 @@ int DijunCamClientSession::SendAndWaitRpc(
     waiters_tail_ = &w;
 
     const int sfd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+    ++inflight_rpcs_;
     ++active_io_users_;
     pthread_mutex_unlock(&io_lock_);
 
@@ -732,6 +901,7 @@ int DijunCamClientSession::SendAndWaitRpc(
     }
     if (send_rc != 0) {
         UnlinkWaiterLocked(&w);
+        --inflight_rpcs_;
         const bool need_close = (send_rc != -EINVAL && !closing_);
         pthread_mutex_unlock(&io_lock_);
         pthread_mutex_unlock(&tx_lock_);
@@ -747,9 +917,18 @@ int DijunCamClientSession::SendAndWaitRpc(
 
     pthread_mutex_lock(&io_lock_);
     const int wait_rc = WaitRegisteredLocked(&w, timeout_ms);
+    if (wait_rc == 0 && opcode == DIJUN_CAM_OP_ACQUIRE_SESSION &&
+        resp_payload && resp_cap >= sizeof(struct dijun_cam_acquire_resp)) {
+        /* Latch session_id_ atomically under io_lock_ BEFORE releasing inflight_rpcs_
+         * so concurrent DisconnectIfIdle() can NEVER tear down a freshly acquired session. */
+        struct dijun_cam_acquire_resp aresp{};
+        memcpy(&aresp, resp_payload, sizeof(aresp));
+        __atomic_store_n(&session_id_, aresp.session_id, __ATOMIC_RELEASE);
+    }
     if (wait_rc == -ETIMEDOUT && opcode == DIJUN_CAM_OP_STOP_STREAM && !closing_) {
         CloseSocketLocked(false, -ETIMEDOUT);
     }
+    --inflight_rpcs_;
     pthread_mutex_unlock(&io_lock_);
     return wait_rc;
 }
@@ -757,10 +936,31 @@ int DijunCamClientSession::SendAndWaitRpc(
 int DijunCamClientSession::PumpAsyncEvents(int timeout_ms)
 {
     pthread_mutex_lock(&io_lock_);
+    if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
+        pthread_mutex_unlock(&io_lock_);
+        return -ENOTCONN;
+    }
+    ++inflight_rpcs_;
     struct dijun_sc_hdr40 hdr{};
     int rc = WaitMatchingReply(DIJUN_CAM_EVT_PREEMPTED, DIJUN_CAM_EVT_DEVICE_AVAILABLE, &hdr, nullptr, 0, nullptr, timeout_ms);
+    --inflight_rpcs_;
     pthread_mutex_unlock(&io_lock_);
     return rc;
+}
+
+int DijunCamClientSession::ResolveAcquireTimeoutMs(uint32_t route) noexcept
+{
+    /* Cold-start HMOS Route-A AcquireSession triggers EnsureAidlReadyLocked() inside
+     * xring_cam_host (cam_s1 start_timeout_ms=12000 / lease_timeout_ms=13000 + ISP boot
+     * + 11-cam discovery); a 3000ms timeout deterministically fails with -ETIMEDOUT (-110)
+     * from 0-resident STANDBY_IDLE. Keep Route-B / A_SHARE bounded at 3000ms. */
+    int acq_timeout_ms = (route == DIJUN_CAM_ROUTE_HMOS_A) ? 15000 : 3000;
+    const char *env_ato = getenv("DIJUN_CAM_CLIENT_ACQ_TIMEOUT_MS");
+    if (env_ato && env_ato[0]) {
+        int v = atoi(env_ato);
+        if (v >= 50 && v <= 30000) acq_timeout_ms = v;
+    }
+    return acq_timeout_ms;
 }
 
 int DijunCamClientSession::AcquireSession(
@@ -770,10 +970,6 @@ int DijunCamClientSession::AcquireSession(
     struct dijun_cam_acquire_resp *resp_out,
     uint32_t explicit_priority)
 {
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     pthread_mutex_lock(&io_lock_);
     __atomic_store_n(&preempted_flag_, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&io_lock_);
@@ -795,7 +991,8 @@ int DijunCamClientSession::AcquireSession(
 
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_acquire_resp resp{};
-    rc = SendAndWaitRpc(
+    const int acq_timeout_ms = ResolveAcquireTimeoutMs(route);
+    int rc = SendAndWaitRpc(
         false,
         DIJUN_CAM_OP_ACQUIRE_SESSION,
         &req,
@@ -809,7 +1006,9 @@ int DijunCamClientSession::AcquireSession(
         &resp,
         sizeof(resp),
         nullptr,
-        3000);
+        acq_timeout_ms,
+        nullptr,
+        /*auto_connect=*/true);
     if (rc == 0) {
         pthread_mutex_lock(&io_lock_);
         __atomic_store_n(&session_id_, resp.session_id, __ATOMIC_RELEASE);
@@ -841,11 +1040,14 @@ int DijunCamClientSession::ConfigureStreams(
     req.capture_height = capture_h;
     req.dps_enabled = dps_enabled ? 1u : 0u;
 
-    int cfg_timeout_ms = 6000;
+    /* Cold-start budget must exceed cam_s1 start_timeout_ms (12000ms) / lease_timeout_ms
+     * (13000ms) + xrisp-rproc firmware boot + configureStreams so CameraDaemon never fires
+     * premature -110 transient timeouts and overlapping reconnect retries on first open. */
+    int cfg_timeout_ms = 15000;
     const char *env_cto = getenv("DIJUN_CAM_CLIENT_CFG_TIMEOUT_MS");
     if (env_cto && env_cto[0]) {
         int v = atoi(env_cto);
-        if (v >= 50 && v <= 20000) cfg_timeout_ms = v;
+        if (v >= 50 && v <= 30000) cfg_timeout_ms = v;
     }
 
     struct dijun_sc_hdr40 rhdr{};
@@ -1055,6 +1257,11 @@ int DijunCamClientSession::CaptureStage1QuickView(
         if (rhdr.fd_count == 2) {
             *out_qv_dmabuf_fd = rx_fds[0];
             *out_rel_fence_fd = rx_fds[1];
+            if (resp.image_id[0]) {
+                pthread_mutex_lock(&io_lock_);
+                RegisterPendingDpsLocked(resp.image_id);
+                pthread_mutex_unlock(&io_lock_);
+            }
             if (resp_out) {
                 *resp_out = resp;
             }
@@ -1091,8 +1298,10 @@ int DijunCamClientSession::ProcessImageStage2(
     for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
         rx_fds[i] = -1;
     }
+    /* Wave C4 R1 P0-1: Stage-2 DPS MUST execute even after foreground CameraDevice::Close()
+     * cleared session_id_ to 0 (server matches by image_id and defers Layer-4 lease release). */
     int rc = SendAndWaitRpc(
-        true,
+        /*require_session=*/false,
         DIJUN_CAM_OP_DPS_PROCESS_IMAGE,
         &req,
         sizeof(req),
@@ -1106,7 +1315,11 @@ int DijunCamClientSession::ProcessImageStage2(
         sizeof(done),
         rx_fds,
         4000,
-        &req.session_id);
+        &req.session_id,
+        /*auto_connect=*/true);
+    pthread_mutex_lock(&io_lock_);
+    CompletePendingDpsLocked(image_id);
+    pthread_mutex_unlock(&io_lock_);
     if (rc == 0) {
         if (rhdr.fd_count == 2) {
             *out_hq_dmabuf_fd = rx_fds[0];
@@ -1137,6 +1350,12 @@ int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32
     if (expected_sid == 0ULL) {
         target_sid = (cur_sid != 0ULL) ? cur_sid : abt_sid;
     } else if (cur_sid != expected_sid && abt_sid != expected_sid) {
+        if (cur_sid != 0ULL) {
+            fprintf(stderr,
+                    "dijun_cam_client: ReleaseSessionIfMatches mismatch expected=0x%llx active=0x%llx aborted=0x%llx\n",
+                    (unsigned long long)expected_sid, (unsigned long long)cur_sid,
+                    (unsigned long long)abt_sid);
+        }
         pthread_mutex_unlock(&io_lock_);
         pthread_mutex_unlock(&tx_lock_);
         return 0;
@@ -1147,22 +1366,14 @@ int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32
         return 0;
     }
     if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
-        pthread_mutex_unlock(&io_lock_);
-        pthread_mutex_unlock(&tx_lock_);
-        if (Connect() != 0) {
-            pthread_mutex_lock(&io_lock_);
+        int crc = ConnectLocked(nullptr);
+        if (crc != 0) {
             if (expected_sid == 0ULL || __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE) == expected_sid) {
                 __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
             }
             if (expected_sid == 0ULL || __atomic_load_n(&session_id_, __ATOMIC_ACQUIRE) == expected_sid) {
                 __atomic_store_n(&session_id_, 0ULL, __ATOMIC_RELEASE);
             }
-            pthread_mutex_unlock(&io_lock_);
-            return 0;
-        }
-        pthread_mutex_lock(&tx_lock_);
-        pthread_mutex_lock(&io_lock_);
-        if (closing_ || __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE) < 0) {
             pthread_mutex_unlock(&io_lock_);
             pthread_mutex_unlock(&tx_lock_);
             return 0;
@@ -1221,6 +1432,7 @@ int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32
     waiters_tail_ = &w;
 
     const int sfd = __atomic_load_n(&sock_fd_, __ATOMIC_ACQUIRE);
+    ++inflight_rpcs_;
     ++active_io_users_;
     pthread_mutex_unlock(&io_lock_);
 
@@ -1249,19 +1461,16 @@ int DijunCamClientSession::ReleaseSessionIfMatches(uint64_t expected_sid, uint32
     if (expected_sid == 0ULL || __atomic_load_n(&last_aborted_sid_, __ATOMIC_ACQUIRE) == expected_sid) {
         __atomic_store_n(&last_aborted_sid_, 0ULL, __ATOMIC_RELEASE);
     }
+    --inflight_rpcs_;
     pthread_mutex_unlock(&io_lock_);
     return rc;
 }
 
 int DijunCamClientSession::EnumCameras(struct dijun_cam_enum_resp *resp_out)
 {
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_enum_resp resp{};
-    rc = SendAndWaitRpc(
+    int rc = SendAndWaitRpc(
         false,
         DIJUN_CAM_OP_ENUM_CAMERAS,
         nullptr,
@@ -1275,7 +1484,9 @@ int DijunCamClientSession::EnumCameras(struct dijun_cam_enum_resp *resp_out)
         &resp,
         sizeof(resp),
         nullptr,
-        2500);
+        2500,
+        nullptr,
+        /*auto_connect=*/true);
     if (rc == 0 && resp_out) {
         *resp_out = resp;
     }
@@ -1287,17 +1498,13 @@ int DijunCamClientSession::GetCameraAbility(
     const char *camera_id,
     struct dijun_cam_sensor_desc *desc_out)
 {
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     struct dijun_cam_ability_req req{};
     req.sensor_id = sensor_id;
     copy_cstr(req.camera_id, sizeof(req.camera_id), camera_id ? camera_id : "");
 
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_sensor_desc resp{};
-    rc = SendAndWaitRpc(
+    int rc = SendAndWaitRpc(
         false,
         DIJUN_CAM_OP_GET_ABILITY,
         &req,
@@ -1311,7 +1518,9 @@ int DijunCamClientSession::GetCameraAbility(
         &resp,
         sizeof(resp),
         nullptr,
-        2500);
+        2500,
+        nullptr,
+        /*auto_connect=*/true);
     if (rc == 0 && desc_out) {
         *desc_out = resp;
     }
@@ -1374,7 +1583,8 @@ int DijunCamClientSession::CaptureStill(
     req.width = width;
     req.height = height;
     req.jpeg_quality = jpeg_quality ? jpeg_quality : 90u;
-    req.dump_to_disk = (dump_to_disk ? DIJUN_STILL_FLAG_SAVE_DISK : 0u) | (still_flags & ~DIJUN_STILL_FLAG_SAVE_DISK);
+    req.dump_to_disk = (dump_to_disk ? static_cast<uint32_t>(DIJUN_STILL_FLAG_SAVE_DISK) : 0u) |
+                       (still_flags & ~static_cast<uint32_t>(DIJUN_STILL_FLAG_SAVE_DISK));
     copy_cstr(req.out_path, sizeof(req.out_path), out_path ? out_path : "");
 
     struct dijun_sc_hdr40 rhdr{};
@@ -1383,7 +1593,10 @@ int DijunCamClientSession::CaptureStill(
     for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
         rx_fds[i] = -1;
     }
-    const int still_wait_ms = ((still_flags & DIJUN_STILL_FLAG_NIGHT_MULTIFRAME) != 0u) ? 10500 : 6000;
+    /* b000046-r3 P0-C / P0-A: Keep client RPC deadline strictly above backend recovery budget:
+     *   - NIGHT: 5000ms Stage-1 + 1500ms Flush + 250ms Reclaim + 2000ms Reconnect + 3250ms clean 0x9002 = 12000ms (< 14500ms)
+     *   - Still / 50MP reconnect+retry: 8000ms base + bounded reclaim/reconnect headroom (< 11000ms) */
+    const int still_wait_ms = ((still_flags & DIJUN_STILL_FLAG_NIGHT_MULTIFRAME) != 0u) ? 14500 : 11000;
     int rc = SendAndWaitRpc(
         true,
         DIJUN_CAM_OP_CAPTURE_STILL,
@@ -1414,12 +1627,38 @@ int DijunCamClientSession::CaptureStill(
     return rc;
 }
 
+int DijunCamClientSession::PrelaunchWarmup(
+    uint32_t sensor_id,
+    uint32_t operation_mode,
+    uint32_t ttl_ms)
+{
+    struct dijun_cam_prelaunch_req req{};
+    req.sensor_id = sensor_id;
+    req.operation_mode = operation_mode;
+    req.ttl_ms = ttl_ms;
+
+    struct dijun_sc_hdr40 rhdr{};
+    return SendAndWaitRpc(
+        /*require_session=*/false,
+        DIJUN_CAM_OP_PRELAUNCH_WARMUP,
+        &req,
+        sizeof(req),
+        nullptr,
+        0u,
+        nullptr,
+        DIJUN_CAM_OP_PRELAUNCH_WARMUP,
+        0u,
+        &rhdr,
+        nullptr,
+        0u,
+        nullptr,
+        500,
+        nullptr,
+        /*auto_connect=*/true);
+}
+
 int DijunCamClientSession::SetColorCube(int cube_fd, uint32_t byte_size, bool enable)
 {
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     struct dijun_cam_color_cube_req req{};
     req.byte_size = byte_size;
     req.enable = enable ? 1u : 0u;
@@ -1443,7 +1682,8 @@ int DijunCamClientSession::SetColorCube(int cube_fd, uint32_t byte_size, bool en
         0u,
         nullptr,
         3000,
-        &req.session_id);
+        &req.session_id,
+        /*auto_connect=*/true);
 }
 
 int DijunCamClientSession::SyncHald8ColorConfig(
@@ -1451,10 +1691,6 @@ int DijunCamClientSession::SyncHald8ColorConfig(
     uint8_t default_style,
     bool persist_shared)
 {
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     struct dijun_cam_hald8_color_cfg_sync_req req{};
     req.global_enabled = global_enabled ? 1u : 0u;
     req.default_style = default_style;
@@ -1475,7 +1711,9 @@ int DijunCamClientSession::SyncHald8ColorConfig(
         nullptr,
         0u,
         nullptr,
-        1500);
+        1500,
+        nullptr,
+        /*auto_connect=*/true);
 }
 
 int DijunCamClientSession::SyncHostHald8ColorConfIfChanged(const char *host_conf_path)
@@ -1573,10 +1811,6 @@ int DijunCamClientSession::BorrowSharedFrame(
     if (!out_dmabuf_fd) {
         return -EINVAL;
     }
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     struct dijun_cam_borrow_req req{};
     req.sensor_id = sensor_id;
     req.width = width;
@@ -1589,7 +1823,7 @@ int DijunCamClientSession::BorrowSharedFrame(
     for (size_t i = 0; i < DIJUN_SC_MAX_FDS; ++i) {
         rx_fds[i] = -1;
     }
-    rc = SendAndWaitRpc(
+    int rc = SendAndWaitRpc(
         false,
         DIJUN_CAM_OP_BORROW_FRAME,
         &req,
@@ -1603,7 +1837,9 @@ int DijunCamClientSession::BorrowSharedFrame(
         &resp,
         sizeof(resp),
         rx_fds,
-        3000);
+        3000,
+        nullptr,
+        /*auto_connect=*/true);
     if (rc == 0) {
         if (rhdr.fd_count == 1) {
             *out_dmabuf_fd = rx_fds[0];
@@ -1620,13 +1856,9 @@ int DijunCamClientSession::BorrowSharedFrame(
 
 int DijunCamClientSession::GetArbiterDiag(struct dijun_cam_arbiter_diag_resp *diag_out)
 {
-    int rc = Connect();
-    if (rc != 0) {
-        return rc;
-    }
     struct dijun_sc_hdr40 rhdr{};
     struct dijun_cam_arbiter_diag_resp resp{};
-    rc = SendAndWaitRpc(
+    int rc = SendAndWaitRpc(
         false,
         DIJUN_CAM_OP_GET_ARBITER_DIAG,
         nullptr,
@@ -1640,7 +1872,9 @@ int DijunCamClientSession::GetArbiterDiag(struct dijun_cam_arbiter_diag_resp *di
         &resp,
         sizeof(resp),
         nullptr,
-        2500);
+        2500,
+        nullptr,
+        /*auto_connect=*/true);
     if (rc == 0 && diag_out) {
         *diag_out = resp;
     }

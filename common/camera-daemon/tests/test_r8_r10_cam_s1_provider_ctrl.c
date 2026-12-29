@@ -34,6 +34,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -378,6 +380,7 @@ static void mock_log_silent(const char *msg, void *ctx)
 static struct cam_prov_sys_ops make_mock_ops(void)
 {
     struct cam_prov_sys_ops ops;
+    memset(&ops, 0, sizeof(ops));
     ops.now_ms = mock_now_ms;
     ops.sleep_ms = mock_sleep_ms;
     ops.mount_binderfs = mock_mount_binderfs;
@@ -396,30 +399,70 @@ static void test_t1_config_parser(const char *td, const char *bsp_root)
 {
     struct cam_prov_config cfg;
     cam_prov_config_init_defaults(&cfg);
-    CHECK(!cfg.enable, "T1 default enable=0 (dual-switch coexistence)");
-    CHECK(cfg.legacy_os4_bridge_keep, "T1 default keeps legacy os4_hal_bridge");
-    CHECK(cfg.backend_mode == CAM_PROV_MODE_LEGACY_RCI, "T1 default backend_mode=legacy_rci");
+    CHECK(cfg.enable, "T1 Wave C4 default enable=1 (single-engine AIDL)");
+    CHECK(cfg.backend_mode == CAM_PROV_MODE_AIDL_DUAL, "T1 default backend_mode=aidl_dual");
+    CHECK(cfg.idle_peer_timeout_ms == CAM_PROV_DEFAULT_IDLE_PEER_TIMEOUT_MS,
+          "T1 default idle_peer_timeout_ms == CAM_PROV_DEFAULT_IDLE_PEER_TIMEOUT_MS");
+    CHECK(CAM_PROV_DEFAULT_START_TIMEOUT_MS == 12000u && cfg.start_timeout_ms == 12000u,
+          "T1 default CAM_PROV_DEFAULT_START_TIMEOUT_MS == 12000u");
 
     if (bsp_root && bsp_root[0]) {
         char repo_conf[384];
         snprintf(repo_conf, sizeof(repo_conf), "%s/bsp/camera-daemon/configs/camera_provider.conf", bsp_root);
         CHECK(cam_prov_config_load_file(repo_conf, &cfg) == 0, "T1 load real repo camera_provider.conf");
-        CHECK(!cfg.enable && cfg.legacy_os4_bridge_keep, "T1 repo conf preserves default legacy path");
+        CHECK(cfg.enable && cfg.backend_mode == CAM_PROV_MODE_AIDL_DUAL,
+              "T1 repo conf enables CAM-S1/S2 cutover (enable=1, backend_mode=aidl_dual)");
+        CHECK(strcmp(cam_prov_backend_mode_name(cfg.backend_mode), "aidl_dual") == 0,
+              "T1 backend_mode name == aidl_dual");
         CHECK(cfg.isolate_mount_ns, "T1 repo conf enables private mount-ns binderfs isolation");
         CHECK(cfg.idle_timeout_ms == 30000u, "T1 repo conf idle_timeout_ms=30000");
+        CHECK(cfg.start_timeout_ms >= 10000u && cfg.start_timeout_ms == 12000u,
+              "T1 repo conf start_timeout_ms==12000 (>=10000 for cold MIVI+ISP startup)");
+        CHECK(cfg.require_gcb_probe && strcmp(cfg.gcb_bin, CAM_PROV_DEFAULT_GCB_BIN) == 0,
+              "T1 repo conf wires VEU/GCB service binary and require_gcb_probe=1");
+
+        /* b000030 D1-1A: verify init.dijun.sidecar.cfg grants CAP_KILL ("KILL") to dijun_sidecar_init */
+        char sc_cfg_p[512];
+        snprintf(sc_cfg_p, sizeof(sc_cfg_p), "%s/bsp/perf-standby/configs/00c/init.dijun.sidecar.cfg", bsp_root);
+        int scfd = open(sc_cfg_p, O_RDONLY | O_CLOEXEC);
+        CHECK(scfd >= 0, "T1 open real repo init.dijun.sidecar.cfg");
+        if (scfd >= 0) {
+            char scbuf[32768];
+            size_t tot = 0u;
+            while (tot + 1u < sizeof(scbuf)) {
+                ssize_t nr = read(scfd, scbuf + tot, sizeof(scbuf) - 1u - tot);
+                if (nr <= 0) break;
+                tot += (size_t)nr;
+            }
+            close(scfd);
+            scbuf[tot] = '\0';
+            const char *svc = strstr(scbuf, "\"name\": \"dijun_sidecar_init\"");
+            const char *caps = svc ? strstr(svc, "\"caps\": [") : NULL;
+            const char *caps_end = caps ? strchr(caps, ']') : NULL;
+            bool has_kill_cap = false;
+            if (caps && caps_end && caps_end > caps) {
+                const char *kp = strstr(caps, "\"KILL\"");
+                if (kp && kp < caps_end) has_kill_cap = true;
+            }
+            CHECK(has_kill_cap, "T1 init.dijun.sidecar.cfg dijun_sidecar_init caps includes \"KILL\"");
+        }
     }
 
-    char c_ok[192], c_sym[192], c_badk[192], c_trav[192], c_nul[192];
+    char c_ok[192], c_sym[192], c_badk[192], c_trav[192], c_nul[192], c_legm[192], c_legk[192];
     snprintf(c_ok, sizeof(c_ok), "%s/ok.conf", td);
     snprintf(c_sym, sizeof(c_sym), "%s/sym.conf", td);
     snprintf(c_badk, sizeof(c_badk), "%s/badk.conf", td);
     snprintf(c_trav, sizeof(c_trav), "%s/trav.conf", td);
     snprintf(c_nul, sizeof(c_nul), "%s/nul.conf", td);
+    snprintf(c_legm, sizeof(c_legm), "%s/legm.conf", td);
+    snprintf(c_legk, sizeof(c_legk), "%s/legk.conf", td);
 
-    write_file_mode(c_ok, "enable=1\nbackend_mode=aidl_dual\nisolate_mount_ns=0\nidle_timeout_ms=15000\n", 0644);
+    write_file_mode(c_ok, "enable=1\nbackend_mode=aidl_dual\nisolate_mount_ns=0\nidle_timeout_ms=15000\nidle_peer_timeout_ms=25000\n", 0644);
     (void)symlink(c_ok, c_sym);
     write_file_mode(c_badk, "enable=1\nunknown_knob=99\n", 0644);
     write_file_mode(c_trav, "enable=1\nprovider_bin=/vendor/../etc/passwd\n", 0644);
+    write_file_mode(c_legm, "enable=1\nbackend_mode=legacy_rci\n", 0644);
+    write_file_mode(c_legk, "enable=1\nlegacy_os4_bridge_keep=1\n", 0644);
 
     int nfd = open(c_nul, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (nfd >= 0) {
@@ -428,15 +471,19 @@ static void test_t1_config_parser(const char *td, const char *bsp_root)
         close(nfd);
     }
 
-    CHECK(cam_prov_config_load_file(c_ok, &cfg) == 0 && cfg.enable && !cfg.isolate_mount_ns && cfg.idle_timeout_ms == 15000u, "T1 valid conf loads");
+    CHECK(cam_prov_config_load_file(c_ok, &cfg) == 0 && cfg.enable && !cfg.isolate_mount_ns &&
+          cfg.idle_timeout_ms == 15000u && cfg.idle_peer_timeout_ms == 25000u, "T1 valid conf loads");
     CHECK(cam_prov_config_load_file(c_sym, &cfg) < 0, "T1 symlink conf rejected");
     CHECK(cam_prov_config_load_file(c_badk, &cfg) < 0, "T1 unknown key rejected Fail-Closed");
+    CHECK(cam_prov_config_load_file(c_legm, &cfg) == -EINVAL, "T1 Wave C4 legacy_rci mode rejected Fail-Closed");
+    CHECK(cam_prov_config_load_file(c_legk, &cfg) == -EINVAL, "T1 Wave C4 legacy_os4_bridge_keep rejected Fail-Closed");
     CHECK(cam_prov_config_load_file(c_trav, &cfg) < 0, "T1 path traversal rejected");
     CHECK(cam_prov_config_load_file(c_nul, &cfg) < 0, "T1 embedded NUL rejected");
     CHECK(!cam_prov_path_is_safe("../escape"), "T1 relative path unsafe");
     CHECK(!cam_prov_path_is_safe("/a/../b"), "T1 dotdot path unsafe");
 
-    (void)unlink(c_ok); (void)unlink(c_sym); (void)unlink(c_badk); (void)unlink(c_trav); (void)unlink(c_nul);
+    (void)unlink(c_ok); (void)unlink(c_sym); (void)unlink(c_badk); (void)unlink(c_trav);
+    (void)unlink(c_nul); (void)unlink(c_legm); (void)unlink(c_legk);
 }
 
 static void test_t2_preflight_fail_closed(const char *td)
@@ -996,8 +1043,9 @@ static void test_t8_orphan_reclaim_detached_send_fail_and_cmd_validation(const c
 
     struct cam_prov_snapshot snap;
 
-    /* 8A: All waiting clients disconnect during non-blocking STARTING -> orphan stack
-     * MUST transition READY -> DRAINING -> IDLE (resident=0, binderfs=0), NEVER stall! */
+    /* 8A: All waiting clients disconnect during non-blocking STARTING -> P0-2 / A10 0_resident:
+     * last awaiting peer disconnect MUST immediately abort STARTING and reclaim to IDLE
+     * (resident=0, binderfs=0), NEVER finish booting XrCamProvider into a 30s DRAINING window! */
     m.probe_ready_after = 4;
     m.probe_calls = 0;
     int cb = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -1014,45 +1062,64 @@ static void test_t8_orphan_reclaim_detached_send_fail_and_cmd_validation(const c
     CHECK(snap.state == CAM_PROV_STATE_STARTING && snap.active_leases == 0u,
           "T8A entered STARTING with 0 active leases");
 
-    /* Disconnect ALL waiting clients before startup probes complete */
+    /* Disconnect FIRST waiter -> second waiter still awaiting, MUST stay STARTING */
     close(cb);
+    (void)cam_prov_sock_server_poll_once(&srv, 0);
+    cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+    CHECK(snap.state == CAM_PROV_STATE_STARTING && snap.active_leases == 0u,
+          "T8A stays STARTING while 1 awaiting peer remains");
+
+    /* Disconnect LAST waiter -> MUST immediately abort STARTING -> IDLE resident=0 binderfs=0 */
     close(cd);
     (void)cam_prov_sock_server_poll_once(&srv, 0);
-
-    /* Step probes until STARTING completes -> READY with active_leases == 0 */
-    bool reached_ready = false;
-    for (int step = 0; step < 12; step++) {
-        m.clock_ms += 20ULL;
-        (void)cam_prov_sock_server_poll_once(&srv, 0);
-        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
-        if (snap.state == CAM_PROV_STATE_READY || snap.state == CAM_PROV_STATE_DRAINING) {
-            reached_ready = true;
-            break;
-        }
-    }
-    CHECK(reached_ready && snap.active_leases == 0u && snap.start_count == 1ULL && ctrl.next_lease_id == 0ULL,
-          "T8A startup finished with 0 leases allocated after all waiters disconnected");
-
-    /* Next tick MUST move orphan READY(active=0) -> DRAINING and arm idle_since_ms */
     m.clock_ms += 20ULL;
     (void)cam_prov_sock_server_poll_once(&srv, 0);
     cam_prov_ctrl_get_snapshot(&ctrl, &snap);
-    CHECK(snap.state == CAM_PROV_STATE_DRAINING && snap.active_leases == 0u && snap.idle_since_ms > 0ULL,
-          "T8A orphan READY(active=0) automatically enters DRAINING");
-
-    /* Advancing past idle_timeout_ms MUST reclaim stack to IDLE resident=0 */
-    m.clock_ms += 150ULL;
-    (void)cam_prov_sock_server_poll_once(&srv, 0);
-    cam_prov_ctrl_get_snapshot(&ctrl, &snap);
     CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u &&
-          !snap.binderfs_mounted && snap.reclaim_count == 1ULL,
-          "T8A orphan stack automatically reclaimed to IDLE resident=0 binderfs=0");
+          !snap.binderfs_mounted && snap.active_leases == 0u &&
+          snap.start_count == 0ULL && ctrl.next_lease_id == 0ULL && snap.reclaim_count == 1ULL,
+          "T8A last awaiting peer disconnect immediately aborted STARTING -> IDLE resident=0 binderfs=0");
+
+    /* 8A-2: RECLAIM FORCE during STARTING with live awaiting peer immediately aborts STARTING,
+     * flushes awaiting peer with ERR -125 (-ECANCELED), and reclaims to IDLE resident=0 binderfs=0 */
+    {
+        m.probe_ready_after = 6;
+        m.probe_calls = 0;
+        int cw = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        int cf = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        CHECK(cw >= 0 && cf >= 0, "T8A2 sockets");
+        CHECK(connect(cw, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+              connect(cf, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T8A2 connect");
+        (void)send(cw, "ACQUIRE force_waiter", 20, MSG_NOSIGNAL);
+        (void)cam_prov_sock_server_poll_once(&srv, 0);
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_STARTING && snap.resident_procs > 0u && snap.binderfs_mounted,
+              "T8A2 entered STARTING with resident procs and binderfs mounted");
+        (void)send(cf, "RECLAIM FORCE", 13, MSG_NOSIGNAL);
+        (void)cam_prov_sock_server_poll_once(&srv, 0);
+        (void)cam_prov_sock_server_poll_once(&srv, 0);
+        char fresp[160] = {0}, wresp[160] = {0};
+        ssize_t fn = recv(cf, fresp, sizeof(fresp) - 1u, MSG_DONTWAIT);
+        ssize_t wn = recv(cw, wresp, sizeof(wresp) - 1u, MSG_DONTWAIT);
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(fn > 0 && strstr(fresp, "OK IDLE resident=0") != NULL,
+              "T8A2 RECLAIM FORCE replied OK IDLE resident=0 immediately");
+        CHECK(wn > 0 && strstr(wresp, "ERR -125") != NULL,
+              "T8A2 awaiting peer received ERR -125 (-ECANCELED) on RECLAIM FORCE");
+        CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u &&
+              !snap.binderfs_mounted && snap.active_leases == 0u,
+              "T8A2 controller reclaimed cleanly to IDLE resident=0 binderfs=0");
+        close(cw);
+        close(cf);
+        (void)cam_prov_sock_server_poll_once(&srv, 0);
+    }
 
     /* 8B-1: ACQUIRE_DETACHED send() failure in handle_peer_command (instant READY)
      * MUST immediately release detached lease (ZERO leak -> enters DRAINING -> IDLE)! */
     m.probe_ready_after = 1;
     m.probe_calls = 0;
     uint64_t lid_before_8b1 = ctrl.next_lease_id;
+    uint64_t rec_before_8b1 = snap.reclaim_count;
     int c_drop_imm = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     CHECK(c_drop_imm >= 0 && connect(c_drop_imm, (struct sockaddr *)&addr, sizeof(addr)) == 0,
           "T8B1 connect drop client");
@@ -1068,7 +1135,7 @@ static void test_t8_orphan_reclaim_detached_send_fail_and_cmd_validation(const c
     m.clock_ms += 150ULL;
     (void)cam_prov_sock_server_poll_once(&srv, 0);
     cam_prov_ctrl_get_snapshot(&ctrl, &snap);
-    CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u && snap.reclaim_count == 2ULL,
+    CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u && snap.reclaim_count == rec_before_8b1 + 1ULL,
           "T8B1 stack reclaimed after immediate detached send failure");
 
     /* 8B-2: ACQUIRE_DETACHED send() failure in flush_pending_acquire_peers (async STARTING->READY)
@@ -1076,6 +1143,7 @@ static void test_t8_orphan_reclaim_detached_send_fail_and_cmd_validation(const c
     m.probe_ready_after = 3;
     m.probe_calls = 0;
     uint64_t lid_before_8b2 = ctrl.next_lease_id;
+    uint64_t rec_before_8b2 = snap.reclaim_count;
     int c_drop_async = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     CHECK(c_drop_async >= 0 && connect(c_drop_async, (struct sockaddr *)&addr, sizeof(addr)) == 0,
           "T8B2 connect async drop client");
@@ -1101,7 +1169,7 @@ static void test_t8_orphan_reclaim_detached_send_fail_and_cmd_validation(const c
     m.clock_ms += 150ULL;
     (void)cam_prov_sock_server_poll_once(&srv, 0);
     cam_prov_ctrl_get_snapshot(&ctrl, &snap);
-    CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u && snap.reclaim_count == 3ULL,
+    CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u && snap.reclaim_count == rec_before_8b2 + 1ULL,
           "T8B2 stack reclaimed after async flush detached send failure");
 
     /* 8C: Strict RELEASE argument validation & exact HEARTBEAT command matching */
@@ -1999,8 +2067,2511 @@ static void test_t10_p0_p1_p2_hardening_and_real_os_noninstant_exit(const char *
     }
 }
 
+struct t11_log_capture {
+    pthread_mutex_t mu;
+    char buf[8192];
+    size_t len;
+    char vnd_bin[256];
+    char vnd_arg1[128];
+    int vnd_spawns;
+};
+
+static void t11_log_fn(const char *msg, void *ctx)
+{
+    struct t11_log_capture *lc = (struct t11_log_capture *)ctx;
+    if (!lc || !msg) return;
+    pthread_mutex_lock(&lc->mu);
+    size_t mlen = strlen(msg);
+    if (lc->len + mlen + 2u < sizeof(lc->buf)) {
+        memcpy(lc->buf + lc->len, msg, mlen);
+        lc->len += mlen;
+        lc->buf[lc->len++] = '\n';
+        lc->buf[lc->len] = '\0';
+    }
+    pthread_mutex_unlock(&lc->mu);
+}
+
+static int t11_mount_noop(const char *dir, uint32_t *maj, void *ctx)
+{
+    (void)ctx;
+    (void)mkdir(dir, 0755);
+    if (maj) *maj = 511u;
+    return 0;
+}
+
+static int t11_umount_noop(const char *dir, void *ctx)
+{
+    (void)ctx;
+    (void)rmdir(dir);
+    return 0;
+}
+
+static int t11_probe_pending(const char *dir, const char *name, void *ctx)
+{
+    (void)dir;
+    (void)name;
+    (void)ctx;
+    return -EAGAIN;
+}
+
+static pid_t t11_spawn_real_and_record(const struct cam_prov_spawn_req *req, void *ctx)
+{
+    struct t11_log_capture *lc = (struct t11_log_capture *)ctx;
+    if (lc && req && req->slot == CAM_SLOT_VNDSERVICEMANAGER) {
+        pthread_mutex_lock(&lc->mu);
+        lc->vnd_spawns++;
+        snprintf(lc->vnd_bin, sizeof(lc->vnd_bin), "%s", req->bin_path ? req->bin_path : "");
+        snprintf(lc->vnd_arg1, sizeof(lc->vnd_arg1), "%s", req->arg1 ? req->arg1 : "");
+        pthread_mutex_unlock(&lc->mu);
+    }
+    pid_t pid = fork();
+    if (pid < 0) return -errno;
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        char *argv_exec[3];
+        argv_exec[0] = (char *)req->bin_path;
+        argv_exec[1] = (char *)req->arg1;
+        argv_exec[2] = NULL;
+        execv(req->bin_path, argv_exec);
+        _exit(127);
+    }
+    (void)setpgid(pid, pid);
+    return pid;
+}
+
+static void test_t11_b000028_exit_code_logging_and_vndsm_symlink(const char *td)
+{
+    /* 11A: Real OS child exiting with exit_code=42 + vndservicemanager symlink -> servicemanager /dev/vndbinder */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t11a", true);
+        write_file_mode(a.provider, "#!/bin/sh\nexit 42\n", 0755);
+        /* Replace regular vndservicemanager with symlink -> servicemanager (mimicking sidecar shim) */
+        (void)unlink(a.vndsm);
+        CHECK(symlink(a.sm, a.vndsm) == 0, "T11A symlink vndsm -> sm");
+
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = true;
+        cfg.start_timeout_ms = 600u;
+        cfg.probe_interval_ms = 10u;
+
+        struct t11_log_capture lc;
+        memset(&lc, 0, sizeof(lc));
+        pthread_mutex_init(&lc.mu, NULL);
+
+        struct cam_prov_sys_ops ops;
+        cam_prov_default_sys_ops(&ops);
+        ops.mount_binderfs = t11_mount_noop;
+        ops.umount_binderfs = t11_umount_noop;
+        ops.spawn_service = t11_spawn_real_and_record;
+        ops.probe_aidl_service = t11_probe_pending;
+        ops.log_line = t11_log_fn;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &lc) == 0, "T11A init");
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        int rc = cam_prov_ctrl_acquire(&ctrl, "t11a", &lid, &snap);
+        CHECK(rc == -ECHILD && lid == 0ULL && snap.resident_procs == 0u,
+              "T11A premature exit_code=42 aborted cleanly with -ECHILD");
+        pthread_mutex_lock(&lc.mu);
+        CHECK(strstr(lc.buf, "WIFEXITED=1 WIFSIGNALED=0 exit_code=42") != NULL,
+              "T11A reap log captures exact WIFEXITED=1 exit_code=42");
+        CHECK(strstr(lc.buf, "exited prematurely (pid=") != NULL,
+              "T11A abort log includes exact pid & exit status");
+        CHECK(lc.vnd_spawns == 1 && strcmp(lc.vnd_bin, a.sm) == 0 &&
+              strcmp(lc.vnd_arg1, "/dev/vndbinder") == 0,
+              "T11A symlink vndsm falls back to servicemanager with arg1=/dev/vndbinder");
+        pthread_mutex_unlock(&lc.mu);
+
+        cam_prov_ctrl_destroy(&ctrl);
+        pthread_mutex_destroy(&lc.mu);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 11B: Real OS child killed by signal (SIGABRT=6) -> WIFSIGNALED=1 term_sig=6 logged */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t11b", true);
+        write_file_mode(a.provider, "#!/bin/sh\nkill -6 $$\nsleep 1\n", 0755);
+
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.vndservicemanager_bin[0] = '\0';
+        cfg.allocator_bin[0] = '\0';
+        cfg.start_timeout_ms = 600u;
+        cfg.probe_interval_ms = 10u;
+
+        struct t11_log_capture lc;
+        memset(&lc, 0, sizeof(lc));
+        pthread_mutex_init(&lc.mu, NULL);
+
+        struct cam_prov_sys_ops ops;
+        cam_prov_default_sys_ops(&ops);
+        ops.mount_binderfs = t11_mount_noop;
+        ops.umount_binderfs = t11_umount_noop;
+        ops.spawn_service = t11_spawn_real_and_record;
+        ops.probe_aidl_service = t11_probe_pending;
+        ops.log_line = t11_log_fn;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &lc) == 0, "T11B init");
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        int rc = cam_prov_ctrl_acquire(&ctrl, "t11b", &lid, &snap);
+        CHECK(rc == -ECHILD && lid == 0ULL && snap.resident_procs == 0u,
+              "T11B premature SIGABRT aborted cleanly with -ECHILD");
+        pthread_mutex_lock(&lc.mu);
+        CHECK(strstr(lc.buf, "WIFEXITED=0 WIFSIGNALED=1 term_sig=6") != NULL,
+              "T11B reap log captures exact WIFSIGNALED=1 term_sig=6");
+        pthread_mutex_unlock(&lc.mu);
+
+        cam_prov_ctrl_destroy(&ctrl);
+        pthread_mutex_destroy(&lc.mu);
+        cleanup_fake_assets(&a);
+    }
+}
+
+/* ==================== T12 (b000030 D1): -EPERM Fail-Closed & cam_provider cgroup.procs ==================== */
+
+struct t12_eperm_ctx {
+    struct mock_env base;
+    int inject_sig_err;
+    bool ignore_sigkill;
+    char cg_file[256];
+    pid_t cg_escaped_pid;
+    bool cg_escaped_alive;
+    int cg_sigkill_calls;
+    char logs[8192];
+    size_t log_len;
+};
+
+static uint64_t t12_now_ms(void *ctx) { return mock_now_ms(&((struct t12_eperm_ctx *)ctx)->base); }
+static void t12_sleep_ms(uint32_t ms, void *ctx) { mock_sleep_ms(ms, &((struct t12_eperm_ctx *)ctx)->base); }
+static int t12_mount(const char *d, uint32_t *m, void *ctx) { return mock_mount_binderfs(d, m, &((struct t12_eperm_ctx *)ctx)->base); }
+static int t12_umount(const char *d, void *ctx) { return mock_umount_binderfs(d, &((struct t12_eperm_ctx *)ctx)->base); }
+static pid_t t12_spawn(const struct cam_prov_spawn_req *r, void *ctx) { return mock_spawn_service(r, &((struct t12_eperm_ctx *)ctx)->base); }
+static int t12_probe(const char *d, const char *n, void *ctx) { return mock_probe_aidl(d, n, &((struct t12_eperm_ctx *)ctx)->base); }
+static pid_t t12_waitpid(pid_t p, int *st, void *ctx) { return mock_waitpid_nb(p, st, &((struct t12_eperm_ctx *)ctx)->base); }
+
+static void t12_log(const char *msg, void *ctx)
+{
+    struct t12_eperm_ctx *t = (struct t12_eperm_ctx *)ctx;
+    if (!t || !msg) return;
+    pthread_mutex_lock(&t->base.mu);
+    size_t mlen = strlen(msg);
+    if (t->log_len + mlen + 2u < sizeof(t->logs)) {
+        memcpy(t->logs + t->log_len, msg, mlen);
+        t->log_len += mlen;
+        t->logs[t->log_len++] = '\n';
+        t->logs[t->log_len] = '\0';
+    }
+    pthread_mutex_unlock(&t->base.mu);
+}
+
+static int t12_send_signal(pid_t pid, int sig, void *ctx)
+{
+    struct t12_eperm_ctx *t = (struct t12_eperm_ctx *)ctx;
+    pthread_mutex_lock(&t->base.mu);
+    int inj = t->inject_sig_err;
+    bool ign_kill = t->ignore_sigkill;
+    if (sig == SIGTERM) t->base.sigterm_calls++;
+    if (sig == SIGKILL) t->base.sigkill_calls++;
+    if (pid == t->cg_escaped_pid) {
+        if (sig == SIGKILL) t->cg_sigkill_calls++;
+        if (inj != 0) {
+            pthread_mutex_unlock(&t->base.mu);
+            return inj;
+        }
+        if (!t->cg_escaped_alive) {
+            pthread_mutex_unlock(&t->base.mu);
+            return -ESRCH;
+        }
+        if (sig == SIGKILL && !ign_kill) {
+            t->cg_escaped_alive = false;
+            if (t->cg_file[0] != '\0') {
+                write_file_mode(t->cg_file, "", 0644);
+            }
+        }
+        pthread_mutex_unlock(&t->base.mu);
+        return 0;
+    }
+    if (inj != 0) {
+        pthread_mutex_unlock(&t->base.mu);
+        return inj;
+    }
+    if (ign_kill) {
+        pthread_mutex_unlock(&t->base.mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&t->base.mu);
+    return mock_send_signal(pid, sig, &t->base);
+}
+
+static struct cam_prov_sys_ops make_t12_ops(void)
+{
+    struct cam_prov_sys_ops ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.now_ms = t12_now_ms;
+    ops.sleep_ms = t12_sleep_ms;
+    ops.mount_binderfs = t12_mount;
+    ops.umount_binderfs = t12_umount;
+    ops.spawn_service = t12_spawn;
+    ops.probe_aidl_service = t12_probe;
+    ops.send_signal = t12_send_signal;
+    ops.waitpid_nb = t12_waitpid;
+    ops.log_line = t12_log;
+    return ops;
+}
+
+struct t12g_follower_arg {
+    struct cam_prov_ctrl *ctrl;
+    int done;
+    int rc;
+    uint64_t lid;
+};
+
+static void *t12g_follower_thread_fn(void *vp)
+{
+    struct t12g_follower_arg *a = (struct t12g_follower_arg *)vp;
+    struct cam_prov_snapshot snap;
+    a->rc = cam_prov_ctrl_acquire_ex(a->ctrl, "t12g_follower", false, &a->lid, &snap);
+    __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static char g_pdeath_mark_path[256];
+static void pdeath_child_sigterm_handler(int sig)
+{
+    (void)sig;
+    if (g_pdeath_mark_path[0]) {
+        int fd = open(g_pdeath_mark_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            ssize_t w = write(fd, "GOT_SIGTERM\n", 12);
+            (void)w;
+            close(fd);
+        }
+    }
+    _exit(0);
+}
+
+static int maybe_run_pdeathsig_child_mode(int argc, char **argv)
+{
+    if (argc < 2 || strncmp(argv[1], "--pdeathsig-child=", 18) != 0) return -1;
+    char spec[800];
+    snprintf(spec, sizeof(spec), "%s", argv[1] + 18);
+    char *s1 = strchr(spec, '|');
+    if (!s1) _exit(2);
+    *s1++ = '\0';
+    char *s2 = strchr(s1, '|');
+    if (!s2) _exit(2);
+    *s2++ = '\0';
+    snprintf(g_pdeath_mark_path, sizeof(g_pdeath_mark_path), "%s", s2);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = pdeath_child_sigterm_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGTERM, &sa, NULL);
+
+    int pdsig = 0;
+    (void)prctl(PR_GET_PDEATHSIG, &pdsig, 0, 0, 0);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d\n", pdsig);
+    write_file_mode(s1, buf, 0644);
+    snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+    write_file_mode(spec, buf, 0644);
+
+    for (;;) pause();
+    _exit(0);
+}
+
+static void test_t12_b000030_d1_eperm_failclosed_and_cgroup_sweep(const char *td)
+{
+    /* 12A: -EPERM on send_signal MUST NOT clear slot_pids[], MUST NOT fake resident=0,
+     * MUST increment reclaim_signal_err_count, keep STOPPING, reject new ACQUIRE with -EAGAIN,
+     * and recover cleanly once CAP_KILL (-EPERM) is resolved. */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12a", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.stop_grace_ms = 200u;
+
+        struct t12_eperm_ctx tc;
+        memset(&tc, 0, sizeof(tc));
+        mock_env_init(&tc.base);
+        struct cam_prov_sys_ops ops = make_t12_ops();
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &tc) == 0, "T12A init");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, NULL);
+
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t12a_cli", &lid, &snap) == 0 && snap.resident_procs == 4u,
+              "T12A acquired with 4 resident slots");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T12A release lease");
+
+        /* Inject -EPERM (missing CAP_KILL) and trigger non-blocking reclaim */
+        tc.inject_sig_err = -EPERM;
+        CHECK(cam_prov_ctrl_begin_reclaim_nb(&ctrl, false) == 0, "T12A begin reclaim");
+        for (int step = 0; step < 6; step++) {
+            tc.base.clock_ms += 600ULL;
+            (void)cam_prov_ctrl_tick(&ctrl);
+        }
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_STOPPING, "T12A stays STOPPING under -EPERM (never fakes IDLE)");
+        CHECK(snap.resident_procs == 4u, "T12A preserves all 4 live slot_pids[] (NEVER force-cleared)");
+        CHECK(snap.binderfs_mounted, "T12A binderfs remains mounted while orphans alive");
+        CHECK(snap.reclaim_count == 0ULL, "T12A reclaim_count stays 0 while orphans alive");
+        CHECK(snap.reclaim_signal_err_count >= 12ULL, "T12A reclaim_signal_err_count incremented on -EPERM");
+        CHECK(strstr(tc.logs, "ERROR ") != NULL && strstr(tc.logs, "reclaim_stuck") != NULL,
+              "T12A logged ERROR + reclaim_stuck warning");
+        CHECK(strstr(tc.logs, "resident=0") == NULL,
+              "T12A NEVER logged false resident=0");
+        CHECK(strstr(tc.logs, "next_retry_ms=2000") != NULL &&
+              strstr(tc.logs, "next_retry_ms=10000") != NULL,
+              "T12A exponential backoff progressed 500ms -> 2s -> 10s");
+
+        /* Attempt ACQUIRE while stuck in STOPPING -> MUST reject with -EAGAIN (zero new orphans!) */
+        int spawns_before = tc.base.spawn_calls;
+        uint64_t lid2 = 0ULL;
+        bool pending2 = false;
+        CHECK(cam_prov_ctrl_begin_acquire_nb(&ctrl, "t12a_second", false, &lid2, &pending2, &snap) == -EAGAIN &&
+              !pending2 && tc.base.spawn_calls == spawns_before,
+              "T12A rejects ACQUIRE during stuck STOPPING with -EAGAIN (0 new orphans)");
+
+        /* Sync reclaim_now MUST return -EPERM boundedly without hanging */
+        CHECK(cam_prov_ctrl_reclaim_now(&ctrl, true) == -EPERM,
+              "T12A sync reclaim_now returns -EPERM boundedly without deadlock");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_STOPPING && snap.resident_procs == 4u,
+              "T12A still STOPPING with 4 intact slots after bounded sync reclaim");
+
+        /* Restore CAP_KILL (clear -EPERM) and advance past 10s backoff -> next retry SIGKILL cleans stack */
+        tc.inject_sig_err = 0;
+        tc.base.clock_ms += 10000ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 2, "T12A tick completes reclaim once -EPERM clears and backoff elapses");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u &&
+              !snap.binderfs_mounted && snap.reclaim_count == 1ULL,
+              "T12A cleanly reached IDLE resident=0 after real SIGKILL");
+
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&tc.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12B: Explicit mock opt-in flag (force_clear_unreapable_slots) works ONLY when opted-in */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12b", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.stop_grace_ms = 100u;
+
+        struct t12_eperm_ctx tc;
+        memset(&tc, 0, sizeof(tc));
+        mock_env_init(&tc.base);
+        struct cam_prov_sys_ops ops = make_t12_ops();
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &tc) == 0, "T12B init");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, NULL);
+        uint64_t lid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t12b_cli", &lid, NULL) == 0, "T12B acquire");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T12B release");
+
+        tc.ignore_sigkill = true;
+        CHECK(cam_prov_ctrl_begin_reclaim_nb(&ctrl, false) == 0, "T12B begin reclaim");
+        tc.base.clock_ms += 150ULL;
+        (void)cam_prov_ctrl_tick(&ctrl); /* sends SIGKILL */
+        tc.base.clock_ms += 600ULL;
+        (void)cam_prov_ctrl_tick(&ctrl); /* default force_clear=false -> stays STOPPING */
+        struct cam_prov_snapshot snap;
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_STOPPING && snap.resident_procs == 4u,
+              "T12B default force_clear_unreapable_slots=false keeps STOPPING on unkillable mock");
+
+        /* Opt in explicitly for mock-only force clear (advance past 2s backoff) */
+        ctrl.force_clear_unreapable_slots = true;
+        tc.base.clock_ms += 2050ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 2, "T12B explicit mock opt-in clears past deadline");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u,
+              "T12B mock opt-in completed cleanly");
+
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&tc.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12C: cam_provider/cgroup.procs secondary verification & SIGKILL (mock + real OS grandchild) */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12c", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.stop_grace_ms = 120u;
+
+        char cg_p[256];
+        snprintf(cg_p, sizeof(cg_p), "%s/cam_provider_cgroup.procs", a.root);
+        write_file_mode(cg_p, "55555\n", 0644);
+
+        struct t12_eperm_ctx tc;
+        memset(&tc, 0, sizeof(tc));
+        mock_env_init(&tc.base);
+        snprintf(tc.cg_file, sizeof(tc.cg_file), "%s", cg_p);
+        tc.cg_escaped_pid = 55555;
+        tc.cg_escaped_alive = true;
+        struct cam_prov_sys_ops ops = make_t12_ops();
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &tc) == 0, "T12C init");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, cg_p);
+
+        uint64_t lid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t12c_cli", &lid, NULL) == 0, "T12C acquire");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T12C release");
+
+        /* All 6 slots exit on SIGTERM, but escaped grandchild 55555 stays in cgroup.procs */
+        CHECK(cam_prov_ctrl_begin_reclaim_nb(&ctrl, false) == 0, "T12C begin reclaim");
+        struct cam_prov_snapshot snap;
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_STOPPING && snap.resident_procs == 0u && snap.reclaim_count == 0ULL,
+              "T12C refuses IDLE/resident=0 while escaped PID 55555 remains in cam_provider cgroup.procs");
+
+        /* Advance past stop_grace_ms -> secondary SIGKILL wipes escaped PID 55555 */
+        tc.base.clock_ms += 150ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 2, "T12C secondary SIGKILL cleared escaped cgroup PID -> IDLE");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.reclaim_count == 1ULL && tc.cg_sigkill_calls >= 1,
+              "T12C escaped cgroup PID received SIGKILL and reclaim succeeded");
+
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&tc.base);
+        (void)unlink(cg_p);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12D: Real OS forked grandchild listed in fake cam_provider/cgroup.procs is killed by SIGKILL */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12d", true);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false; /* unprivileged host test cannot unshare(CLONE_NEWNS) */
+        cfg.vndservicemanager_bin[0] = '\0';
+        cfg.allocator_bin[0] = '\0';
+        cfg.stop_grace_ms = 100u;
+
+        /* Fork a real OS grandchild detached into its own pgrp (simulating escaped helper) */
+        pid_t gc = fork();
+        CHECK(gc >= 0, "T12D fork escaped grandchild");
+        if (gc == 0) {
+            (void)setpgid(0, 0);
+            signal(SIGTERM, SIG_IGN);
+            for (;;) pause();
+            _exit(0);
+        }
+        (void)setpgid(gc, gc);
+
+        char cg_p[256], cg_txt[64];
+        snprintf(cg_p, sizeof(cg_p), "%s/real_cg.procs", a.root);
+        snprintf(cg_txt, sizeof(cg_txt), "%d\n", (int)gc);
+        write_file_mode(cg_p, cg_txt, 0644);
+
+        struct cam_prov_sys_ops ops;
+        cam_prov_default_sys_ops(&ops);
+        ops.mount_binderfs = e2e_mock_mount;
+        ops.umount_binderfs = e2e_mock_umount;
+        ops.probe_aidl_service = e2e_mock_probe_ok;
+        ops.log_line = mock_log_silent;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, NULL) == 0, "T12D init real ops");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, cg_p);
+
+        uint64_t lid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t12d_real", &lid, NULL) == 0, "T12D real acquire");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T12D real release");
+        CHECK(cam_prov_ctrl_reclaim_now(&ctrl, false) == 0, "T12D real reclaim killed slots + cgroup grandchild");
+
+        int wst = 0;
+        (void)waitpid(gc, &wst, WNOHANG);
+        bool gc_dead = (kill(gc, 0) != 0 && errno == ESRCH);
+        if (!gc_dead) {
+            (void)kill(gc, SIGKILL);
+            (void)waitpid(gc, &wst, 0);
+        }
+        CHECK(gc_dead, "T12D escaped SIGTERM-ignoring real grandchild killed via cam_provider/cgroup.procs SIGKILL");
+
+        cam_prov_ctrl_destroy(&ctrl);
+        (void)unlink(cg_p);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12E (P0-1): Pinned cam_provider cgroup dirfd survives path switch / old-path ENOENT shadowing
+     * (simulating pivot_root + empty /dev tmpfs), AND armed ENOENT path is NEVER silently swallowed. */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12e", true);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false; /* unprivileged host test cannot unshare(CLONE_NEWNS) */
+        cfg.vndservicemanager_bin[0] = '\0';
+        cfg.allocator_bin[0] = '\0';
+        cfg.stop_grace_ms = 100u;
+
+        char old_root[220], moved_root[220], cam_cg_dir[256], moved_procs[280], orig_procs[280];
+        snprintf(old_root, sizeof(old_root), "%s/old_dev_pids", a.root);
+        snprintf(moved_root, sizeof(moved_root), "%s/detached_pids", a.root);
+        snprintf(cam_cg_dir, sizeof(cam_cg_dir), "%s/cam_provider", old_root);
+        snprintf(moved_procs, sizeof(moved_procs), "%s/cam_provider/cgroup.procs", moved_root);
+        snprintf(orig_procs, sizeof(orig_procs), "%s/cgroup.procs", cam_cg_dir);
+        (void)mkdir(old_root, 0755);
+        (void)mkdir(cam_cg_dir, 0755);
+        write_file_mode(orig_procs, "", 0644);
+
+        int dirfd = open(cam_cg_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        CHECK(dirfd >= 0, "T12E open cam_provider dirfd O_DIRECTORY|O_CLOEXEC");
+        int dflags = (dirfd >= 0) ? fcntl(dirfd, F_GETFD, 0) : -1;
+        CHECK(dflags >= 0 && (dflags & FD_CLOEXEC) != 0, "T12E dirfd has FD_CLOEXEC");
+
+        /* Simulate step3 empty /dev tmpfs + step6 pivot_root detaching old mount tree */
+        CHECK(rename(old_root, moved_root) == 0, "T12E detach old_dev_pids tree");
+        CHECK(mkdir(old_root, 0755) == 0, "T12E shadow old_dev_pids with empty dir");
+        CHECK(open(orig_procs, O_RDONLY | O_CLOEXEC) < 0 && errno == ENOENT,
+              "T12E old path strictly returns ENOENT after path switch");
+
+        /* Fork real escaped grandchild and write its PID into moved cgroup.procs */
+        pid_t gc = fork();
+        CHECK(gc >= 0, "T12E fork escaped grandchild");
+        if (gc == 0) {
+            (void)setpgid(0, 0);
+            signal(SIGTERM, SIG_IGN);
+            for (;;) pause();
+            _exit(0);
+        }
+        (void)setpgid(gc, gc);
+        char cg_txt[64];
+        snprintf(cg_txt, sizeof(cg_txt), "%d\n", (int)gc);
+        write_file_mode(moved_procs, cg_txt, 0644);
+
+        struct cam_prov_sys_ops ops;
+        cam_prov_default_sys_ops(&ops);
+        ops.mount_binderfs = e2e_mock_mount;
+        ops.umount_binderfs = e2e_mock_umount;
+        ops.probe_aidl_service = e2e_mock_probe_ok;
+        ops.log_line = mock_log_silent;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, NULL) == 0, "T12E init");
+        CHECK(cam_prov_ctrl_set_cgroup_dirfd(&ctrl, dirfd) == 0, "T12E arm pinned dirfd");
+        close(dirfd); /* ctrl holds its own F_DUPFD_CLOEXEC copy */
+
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t12e_dirfd", &lid, &snap) == 0, "T12E acquire");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T12E release");
+        CHECK(cam_prov_ctrl_reclaim_now(&ctrl, false) == 0, "T12E reclaim via pinned dirfd");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+
+        int wst = 0;
+        (void)waitpid(gc, &wst, WNOHANG);
+        bool gc_dead = (kill(gc, 0) != 0 && errno == ESRCH);
+        if (!gc_dead) {
+            (void)kill(gc, SIGKILL);
+            (void)waitpid(gc, &wst, 0);
+        }
+        CHECK(gc_dead && snap.cgroup_io_err_count == 0ULL,
+              "T12E pinned dirfd penetrated path switch, killed grandchild, cgroup_io_err_count == 0");
+
+        /* Negative: armed controller with missing ENOENT path MUST NOT swallow ENOENT */
+        struct t12_eperm_ctx neg_tc;
+        memset(&neg_tc, 0, sizeof(neg_tc));
+        mock_env_init(&neg_tc.base);
+        struct cam_prov_sys_ops nops = make_t12_ops();
+        struct cam_prov_ctrl nctrl;
+        CHECK(cam_prov_ctrl_init(&nctrl, &cfg, &nops, &neg_tc) == 0, "T12E neg init");
+        cam_prov_ctrl_set_cgroup_procs_path(&nctrl, orig_procs); /* guaranteed ENOENT */
+        uint64_t nlid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&nctrl, "t12e_neg", &nlid, NULL) == 0, "T12E neg acquire");
+        CHECK(cam_prov_ctrl_release(&nctrl, nlid) == 0, "T12E neg release");
+        CHECK(cam_prov_ctrl_reclaim_now(&nctrl, false) == 0, "T12E neg reclaim");
+        struct cam_prov_snapshot nsnap;
+        cam_prov_ctrl_get_snapshot(&nctrl, &nsnap);
+        CHECK(nsnap.cgroup_io_err_count > 0ULL && strstr(neg_tc.logs, "ERROR cgroup_scan") != NULL,
+              "T12E armed ENOENT path NOT swallowed: cgroup_io_err_count > 0 and ERROR logged");
+
+        cam_prov_ctrl_destroy(&nctrl);
+        mock_env_destroy(&neg_tc.base);
+        cam_prov_ctrl_destroy(&ctrl);
+        (void)unlink(moved_procs);
+        (void)rmdir(old_root);
+        char moved_cam[256];
+        snprintf(moved_cam, sizeof(moved_cam), "%s/cam_provider", moved_root);
+        (void)rmdir(moved_cam);
+        (void)rmdir(moved_root);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12F (P0-2): count_live_cgroup_procs_locked MUST skip slot_pids[] so a zombie slot
+     * listed in cgroup.procs keeps its exact SIGABRT wstatus via reap_slot_reclaim_locked()
+     * (waitid WNOWAIT -> kill(-pid, SIGKILL) -> waitpid) instead of unknown(ECHILD). */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12f", true);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false; /* unprivileged host test cannot unshare(CLONE_NEWNS) */
+        cfg.vndservicemanager_bin[0] = '\0';
+        cfg.allocator_bin[0] = '\0';
+        cfg.stop_grace_ms = 200u;
+
+        char cg_dir[240], cg_p[272];
+        snprintf(cg_dir, sizeof(cg_dir), "%s/t12f_cg", a.root);
+        (void)mkdir(cg_dir, 0755);
+        snprintf(cg_p, sizeof(cg_p), "%s/cgroup.procs", cg_dir);
+        write_file_mode(cg_p, "", 0644);
+
+        struct t11_log_capture lc;
+        memset(&lc, 0, sizeof(lc));
+        pthread_mutex_init(&lc.mu, NULL);
+
+        struct cam_prov_sys_ops ops;
+        cam_prov_default_sys_ops(&ops);
+        ops.mount_binderfs = e2e_mock_mount;
+        ops.umount_binderfs = e2e_mock_umount;
+        ops.probe_aidl_service = e2e_mock_probe_ok;
+        ops.log_line = t11_log_fn;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &lc) == 0, "T12F init");
+        int dfd = open(cg_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        CHECK(dfd >= 0 && cam_prov_ctrl_set_cgroup_dirfd(&ctrl, dfd) == 0, "T12F set cgroup dirfd");
+        if (dfd >= 0) close(dfd);
+
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t12f_wstatus", &lid, &snap) == 0, "T12F acquire");
+        pid_t prov_pid = snap.slot_pids[CAM_SLOT_PROVIDER];
+        CHECK(prov_pid > 1, "T12F provider pid valid");
+
+        /* Enroll provider slot PID in cgroup.procs, then crash it with SIGABRT -> real zombie */
+        char cg_txt[64];
+        snprintf(cg_txt, sizeof(cg_txt), "%d\n", (int)prov_pid);
+        write_file_mode(cg_p, cg_txt, 0644);
+        CHECK(kill(prov_pid, SIGABRT) == 0, "T12F send SIGABRT to provider slot");
+
+        /* Wait until provider is a true kernel zombie ('Z' in /proc/<pid>/stat) */
+        bool is_zombie = false;
+        char stat_p[64];
+        snprintf(stat_p, sizeof(stat_p), "/proc/%d/stat", (int)prov_pid);
+        for (int tries = 0; tries < 200; tries++) {
+            int sfd = open(stat_p, O_RDONLY | O_CLOEXEC);
+            if (sfd >= 0) {
+                char sb[256] = {0};
+                ssize_t nr = read(sfd, sb, sizeof(sb) - 1u);
+                close(sfd);
+                if (nr > 0) {
+                    char *rp = strrchr(sb, ')');
+                    if (rp && rp[1] == ' ' && rp[2] == 'Z') {
+                        is_zombie = true;
+                        break;
+                    }
+                }
+            }
+            usleep(5000);
+        }
+        CHECK(is_zombie, "T12F provider slot reached zombie state while listed in cgroup.procs");
+
+        /* Directly invoke begin_reclaim_nb(force=true) -> stop_begin_locked() calls
+         * count_live_cgroup_procs_locked() BEFORE reap_slot_reclaim_locked()! */
+        CHECK(cam_prov_ctrl_begin_reclaim_nb(&ctrl, true) == 0, "T12F begin_reclaim_nb(force=true)");
+        for (int tries = 0; tries < 100; tries++) {
+            (void)cam_prov_ctrl_tick(&ctrl);
+            cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+            if (snap.state == CAM_PROV_STATE_IDLE) break;
+            usleep(10000);
+        }
+        CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u,
+              "T12F reclaimed cleanly to IDLE");
+        CHECK(ctrl.slot_last_reaped_valid[CAM_SLOT_PROVIDER] &&
+              WIFSIGNALED(ctrl.slot_last_wstatus[CAM_SLOT_PROVIDER]) &&
+              WTERMSIG(ctrl.slot_last_wstatus[CAM_SLOT_PROVIDER]) == SIGABRT,
+              "T12F preserved exact SIGABRT wstatus on slot_pids[PROVIDER] (not stolen by cgroup scan)");
+        pthread_mutex_lock(&lc.mu);
+        CHECK(strstr(lc.buf, "WIFEXITED=0 WIFSIGNALED=1 term_sig=6") != NULL,
+              "T12F log records WIFSIGNALED=1 term_sig=6");
+        CHECK(strstr(lc.buf, "unknown(ECHILD)") == NULL,
+              "T12F log has ZERO unknown(ECHILD) stolen-zombie corruption");
+        pthread_mutex_unlock(&lc.mu);
+
+        cam_prov_ctrl_destroy(&ctrl);
+        pthread_mutex_destroy(&lc.mu);
+        (void)unlink(cg_p);
+        (void)rmdir(cg_dir);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12G (P1-1): TSan concurrent wake test - setting stop_reclaim_stuck_warned broadcasts ctrl->cv
+     * so a follower thread blocked in acquire_ex(STARTING -> STOPPING) wakes immediately (no deadlock). */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t12g", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.start_timeout_ms = 200u;
+        cfg.stop_grace_ms = 100u;
+        cfg.probe_interval_ms = 10u;
+
+        struct t12_eperm_ctx tc;
+        memset(&tc, 0, sizeof(tc));
+        mock_env_init(&tc.base);
+        tc.base.probe_always_fail = true; /* force startup timeout -> STOPPING */
+        tc.inject_sig_err = -EPERM; /* force reclaim stuck -> stop_reclaim_stuck_warned = true */
+        struct cam_prov_sys_ops ops = make_t12_ops();
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &tc) == 0, "T12G init");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, NULL);
+
+        /* Start non-blocking wave so state == STARTING without sync leader drain */
+        uint64_t lid0 = 0ULL;
+        bool pending0 = false;
+        CHECK(cam_prov_ctrl_begin_acquire_nb(&ctrl, "t12g_leader_nb", false, &lid0, &pending0, NULL) == 0 && pending0,
+              "T12G non-blocking leader entered STARTING");
+
+        struct t12g_follower_arg farg = { &ctrl, 0, 0, 0ULL };
+        pthread_t ftid;
+        CHECK(pthread_create(&ftid, NULL, t12g_follower_thread_fn, &farg) == 0, "T12G spawn follower");
+
+        /* Wait until follower coalesced onto STARTING condvar */
+        for (int tries = 0; tries < 200; tries++) {
+            struct cam_prov_snapshot s;
+            cam_prov_ctrl_get_snapshot(&ctrl, &s);
+            if (s.singleflight_coalesced_count >= 1ULL) break;
+            usleep(5000);
+        }
+
+        /* 1. Trigger startup timeout -> STOPPING (stop_begin_locked broadcasts cv -> follower moves to STOPPING wait) */
+        pthread_mutex_lock(&tc.base.mu);
+        tc.base.clock_ms += 250ULL;
+        pthread_mutex_unlock(&tc.base.mu);
+        (void)cam_prov_ctrl_tick(&ctrl);
+        usleep(20000);
+        CHECK(__atomic_load_n(&farg.done, __ATOMIC_ACQUIRE) == 0,
+              "T12G follower waits in STOPPING before stuck_warned");
+
+        /* 2. Past stop_grace_ms -> first SIGKILL attempt under -EPERM */
+        pthread_mutex_lock(&tc.base.mu);
+        tc.base.clock_ms += 150ULL;
+        pthread_mutex_unlock(&tc.base.mu);
+        (void)cam_prov_ctrl_tick(&ctrl);
+        usleep(20000);
+
+        /* 3. Past SIGKILL retry deadline -> sets stop_reclaim_stuck_warned=true & MUST broadcast ctrl->cv! */
+        pthread_mutex_lock(&tc.base.mu);
+        tc.base.clock_ms += 600ULL;
+        pthread_mutex_unlock(&tc.base.mu);
+        (void)cam_prov_ctrl_tick(&ctrl);
+
+        bool woke = false;
+        for (int tries = 0; tries < 200; tries++) {
+            if (__atomic_load_n(&farg.done, __ATOMIC_ACQUIRE) != 0) {
+                woke = true;
+                break;
+            }
+            usleep(5000);
+        }
+        CHECK(woke, "T12G follower woken immediately when stop_reclaim_stuck_warned broadcast ctrl->cv (zero deadlock)");
+        if (!woke) {
+            pthread_mutex_lock(&tc.base.mu);
+            tc.inject_sig_err = 0;
+            tc.base.clock_ms += 600ULL;
+            pthread_mutex_unlock(&tc.base.mu);
+            (void)cam_prov_ctrl_tick(&ctrl);
+        }
+        pthread_join(ftid, NULL);
+        CHECK(farg.rc == -ETIMEDOUT && farg.lid == 0ULL,
+              "T12G woken follower returned exact -ETIMEDOUT");
+
+        /* Clean up remaining stuck slots (advance past 2s backoff) */
+        pthread_mutex_lock(&tc.base.mu);
+        tc.inject_sig_err = 0;
+        tc.base.clock_ms += 2050ULL;
+        pthread_mutex_unlock(&tc.base.mu);
+        (void)cam_prov_ctrl_tick(&ctrl);
+
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&tc.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* 12H (P1-2): default_spawn_service unconditionally arms PR_SET_PDEATHSIG=SIGTERM
+     * after credential/caps setup and delivers SIGTERM when parent dies. */
+    {
+        char pd_dir[200], pd_pidf[240], pd_sigf[240], pd_mark[240];
+        snprintf(pd_dir, sizeof(pd_dir), "%s/t12h_pd", td);
+        (void)mkdir(pd_dir, 0755);
+        snprintf(pd_pidf, sizeof(pd_pidf), "%s/gc.pid", pd_dir);
+        snprintf(pd_sigf, sizeof(pd_sigf), "%s/gc.pdsig", pd_dir);
+        snprintf(pd_mark, sizeof(pd_mark), "%s/gc.term", pd_dir);
+
+        char self_exe[512];
+        ssize_t elen = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1u);
+        CHECK(elen > 0, "T12H resolve /proc/self/exe");
+        if (elen > 0) {
+            self_exe[(size_t)elen] = '\0';
+            char arg_spec[800];
+            snprintf(arg_spec, sizeof(arg_spec), "--pdeathsig-child=%s|%s|%s", pd_pidf, pd_sigf, pd_mark);
+
+            pid_t mp = fork();
+            CHECK(mp >= 0, "T12H fork middle parent");
+            if (mp == 0) {
+                struct cam_prov_sys_ops dops;
+                cam_prov_default_sys_ops(&dops);
+                struct cam_prov_spawn_req req;
+                memset(&req, 0, sizeof(req));
+                req.slot = CAM_SLOT_PROVIDER;
+                req.name = "pdeath_default_spawn";
+                req.bin_path = self_exe;
+                req.arg1 = arg_spec;
+                req.uid = geteuid();
+                req.gid = getegid();
+                req.caps_mask = (1ULL << 23); /* CAP_SYS_NICE */
+                req.isolate_mount_ns = false;
+                pid_t gc = dops.spawn_service(&req, NULL);
+                if (gc <= 1) _exit(2);
+                for (;;) pause();
+                _exit(0);
+            }
+
+            pid_t gc_pid = -1;
+            int got_pdsig = -1;
+            for (int tries = 0; tries < 300; tries++) {
+                int pfd = open(pd_pidf, O_RDONLY | O_CLOEXEC);
+                int sfd = open(pd_sigf, O_RDONLY | O_CLOEXEC);
+                if (pfd >= 0 && sfd >= 0) {
+                    char pb[32] = {0}, sb[32] = {0};
+                    ssize_t np = read(pfd, pb, sizeof(pb) - 1u);
+                    ssize_t ns = read(sfd, sb, sizeof(sb) - 1u);
+                    close(pfd);
+                    close(sfd);
+                    if (np > 0 && ns > 0) {
+                        long pv = strtol(pb, NULL, 10);
+                        long sv = strtol(sb, NULL, 10);
+                        if (pv > 1L) {
+                            gc_pid = (pid_t)pv;
+                            got_pdsig = (int)sv;
+                            break;
+                        }
+                    }
+                } else {
+                    if (pfd >= 0) close(pfd);
+                    if (sfd >= 0) close(sfd);
+                }
+                usleep(5000);
+            }
+            CHECK(gc_pid > 1 && got_pdsig == SIGTERM,
+                  "T12H default_spawn_service child observes PR_GET_PDEATHSIG == SIGTERM");
+
+            (void)kill(mp, SIGKILL);
+            int mp_st = 0;
+            (void)waitpid(mp, &mp_st, 0);
+
+            bool got_term = false, gc_gone = false;
+            for (int tries = 0; tries < 300; tries++) {
+                if (!got_term && access(pd_mark, F_OK) == 0) got_term = true;
+                if (gc_pid > 1 && kill(gc_pid, 0) != 0 && errno == ESRCH) gc_gone = true;
+                if (got_term && gc_gone) break;
+                usleep(5000);
+            }
+            if (gc_pid > 1 && !gc_gone) (void)kill(gc_pid, SIGKILL);
+            CHECK(got_term && gc_gone,
+                  "T12H default_spawn_service delivered SIGTERM and terminated child on parent death");
+        }
+        (void)unlink(pd_mark);
+        (void)unlink(pd_sigf);
+        (void)unlink(pd_pidf);
+        (void)rmdir(pd_dir);
+    }
+}
+
+struct gcb_test_ctx {
+    struct mock_env base;
+    bool gcb_probe_ready;
+    int gcb_probe_calls;
+    int gcb_spawn_order;
+    int prov_spawn_order;
+    int spawn_seq;
+    uid_t gcb_uid;
+    gid_t gcb_gid;
+    uint64_t gcb_caps;
+    bool gcb_ld_null;
+    char gcb_secon[64];
+};
+
+static pid_t gcb_mock_spawn(const struct cam_prov_spawn_req *req, void *ctx)
+{
+    struct gcb_test_ctx *gc = (struct gcb_test_ctx *)ctx;
+    pthread_mutex_lock(&gc->base.mu);
+    gc->spawn_seq++;
+    if (req->slot == CAM_SLOT_GCB) {
+        gc->gcb_spawn_order = gc->spawn_seq;
+        gc->gcb_uid = req->uid;
+        gc->gcb_gid = req->gid;
+        gc->gcb_caps = req->caps_mask;
+        gc->gcb_ld_null = (req->ld_library_path == NULL);
+        snprintf(gc->gcb_secon, sizeof(gc->gcb_secon), "%s", req->secon ? req->secon : "");
+    } else if (req->slot == CAM_SLOT_PROVIDER) {
+        gc->prov_spawn_order = gc->spawn_seq;
+    }
+    pthread_mutex_unlock(&gc->base.mu);
+    return mock_spawn_service(req, &gc->base);
+}
+
+static int gcb_mock_probe(const char *dir, const char *name, void *ctx)
+{
+    (void)dir;
+    struct gcb_test_ctx *gc = (struct gcb_test_ctx *)ctx;
+    pthread_mutex_lock(&gc->base.mu);
+    if (strcmp(name, CAM_PROV_AIDL_GCB_NAME) == 0) {
+        gc->gcb_probe_calls++;
+        int rc = gc->gcb_probe_ready ? 0 : -EAGAIN;
+        pthread_mutex_unlock(&gc->base.mu);
+        return rc;
+    }
+    pthread_mutex_unlock(&gc->base.mu);
+    return 0;
+}
+
+static void test_t13_b000033_d1_gcb_service_lifecycle(const char *td)
+{
+    struct fake_assets a;
+    setup_fake_assets(&a, td, "t13", false);
+
+    char gcb_bin[208];
+    snprintf(gcb_bin, sizeof(gcb_bin), "%s/gcb-service-default", a.root);
+
+    /* 1. Config parser validates gcb_bin & require_gcb_probe (including unsafe path rejection) */
+    {
+        char c_gcb_ok[208], c_gcb_bad[208];
+        snprintf(c_gcb_ok, sizeof(c_gcb_ok), "%s/gcb_ok.conf", a.root);
+        snprintf(c_gcb_bad, sizeof(c_gcb_bad), "%s/gcb_bad.conf", a.root);
+        write_file_mode(c_gcb_ok, "enable=1\ngcb_bin=none\nrequire_gcb_probe=0\n", 0644);
+        write_file_mode(c_gcb_bad, "enable=1\ngcb_bin=/vendor/../bin/gcb\n", 0644);
+        struct cam_prov_config cfg_p;
+        CHECK(cam_prov_config_load_file(c_gcb_ok, &cfg_p) == 0 && cfg_p.gcb_bin[0] == '\0' && !cfg_p.require_gcb_probe,
+              "T13 gcb_bin=none and require_gcb_probe=0 parsed cleanly");
+        CHECK(cam_prov_config_load_file(c_gcb_bad, &cfg_p) == -EINVAL,
+              "T13 unsafe path traversal in gcb_bin rejected Fail-Closed");
+        (void)unlink(c_gcb_ok);
+        (void)unlink(c_gcb_bad);
+    }
+
+    /* 2. Preflight Fail-Closed when require_gcb_probe=1 and gcb_bin is missing (0 spawned procs) */
+    struct cam_prov_config cfg;
+    populate_cfg_from_assets(&cfg, &a, false);
+    snprintf(cfg.gcb_bin, sizeof(cfg.gcb_bin), "%s", gcb_bin);
+    cfg.require_gcb_probe = true;
+    {
+        struct cam_prov_preflight_report rep;
+        CHECK(cam_prov_preflight_assets(&cfg, &rep) == -ENOENT &&
+              !rep.gcb_bin_ok && strcmp(rep.reason, "missing_gcb_bin") == 0,
+              "T13 preflight rejects missing gcb_bin Fail-Closed when require_gcb_probe=1");
+    }
+
+    /* 3. Create gcb_bin; verify IGcb/default probe blocks READY until GCB registers, then
+     *    reclaims ALL slots including CAM_SLOT_GCB back to resident=0 */
+    write_file_mode(gcb_bin, "#!/bin/sh\nexit 0\n", 0755);
+    struct gcb_test_ctx gc;
+    memset(&gc, 0, sizeof(gc));
+    mock_env_init(&gc.base);
+    gc.gcb_probe_ready = false;
+
+    struct cam_prov_sys_ops ops = make_mock_ops();
+    ops.spawn_service = gcb_mock_spawn;
+    ops.probe_aidl_service = gcb_mock_probe;
+
+    struct cam_prov_ctrl ctrl;
+    CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &gc) == 0, "T13 ctrl init");
+
+    /* 3a. Non-blocking acquire stays STARTING while IGcb/default returns -EAGAIN */
+    uint64_t lid = 0ULL;
+    bool pending = false;
+    struct cam_prov_snapshot snap;
+    CHECK(cam_prov_ctrl_begin_acquire_nb(&ctrl, "d1_gcb", false, &lid, &pending, &snap) == 0 && pending,
+          "T13 acquire_nb remains STARTING while IGcb/default probe returns -EAGAIN");
+    CHECK(gc.gcb_probe_calls >= 1 && gc.gcb_spawn_order > 0 && gc.gcb_spawn_order < gc.prov_spawn_order,
+          "T13 CAM_SLOT_GCB spawned strictly BEFORE CAM_SLOT_PROVIDER and probed via IGcb/default");
+    CHECK(gc.gcb_uid == 1000u && gc.gcb_gid == 1000u && gc.gcb_caps == 0ULL && gc.gcb_ld_null &&
+          strcmp(gc.gcb_secon, "u:r:dijun_sidecar_cam:s0") == 0,
+          "T13 CAM_SLOT_GCB spawned with uid=1000 gid=1000 caps=0 NULL ld_library_path secon=dijun_sidecar_cam");
+
+    /* 3b. Once IGcb/default reports READY, bounded ticks probe gcb_ready then bg_ready -> READY with resident=5 */
+    gc.gcb_probe_ready = true;
+    for (int t = 0; t < 4; t++) {
+        gc.base.clock_ms += 25ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        if (snap.state == CAM_PROV_STATE_READY) break;
+    }
+    CHECK(snap.state == CAM_PROV_STATE_READY && snap.resident_procs == 5u &&
+          snap.slot_pids[CAM_SLOT_GCB] > 1 && snap.slot_pids[CAM_SLOT_PROVIDER] > 1,
+          "T13 READY with 5 slots (sm, vndsm, alloc, gcb, provider)");
+
+    /* 3c. Idle reclaim cleanly tears down ALL 5 slots incl. CAM_SLOT_GCB -> resident=0 */
+    if (snap.state == CAM_PROV_STATE_READY) {
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "d1_gcb2", &lid, &snap) == 0, "T13 acquire lease on READY stack");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T13 release lease");
+        gc.base.clock_ms += 300ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 2, "T13 idle timeout triggers full Layer-4 reclaim");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_IDLE && snap.resident_procs == 0u &&
+              snap.slot_pids[CAM_SLOT_GCB] <= 0 && !snap.binderfs_mounted,
+              "T13 reclaimed cleanly to IDLE resident=0 (zero GCB orphan)");
+
+        /* 4. Runtime CAM_SLOT_GCB crash triggers immediate full teardown + BACKOFF */
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "d1_gcb_crash", &lid, &snap) == 0, "T13 second acquire");
+        pid_t gcb_pid = snap.slot_pids[CAM_SLOT_GCB];
+        CHECK(gcb_pid > 1 && cam_prov_ctrl_on_child_reaped(&ctrl, gcb_pid, 9),
+              "T13 on_child_reaped catches critical CAM_SLOT_GCB crash");
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_BACKOFF && snap.resident_procs == 0u && snap.active_leases == 0u,
+              "T13 critical GCB crash tears down entire stack to resident=0 + BACKOFF");
+    }
+
+    /* 5. Verify default_spawn_service() supplementary GID table includes GID 1003 (graphics)
+     *    matching dijun_sidecar_init.c cam_prov_gids[], with zero root GID (0) and no duplicates */
+    {
+        static const gid_t expected_gids[] = {
+            1000, 1003, 1004, 1005, 1006, 1007, 1013, 1026, 1047, 3010, 3012, 3028, 3090
+        };
+        size_t ngids = 0u;
+        const gid_t *gids = cam_prov_default_cam_gids(&ngids);
+        bool has_1003 = false;
+        bool has_root = false;
+        bool has_dup = false;
+        bool exact_match = (gids != NULL && ngids == sizeof(expected_gids) / sizeof(expected_gids[0]));
+        for (size_t i = 0u; gids != NULL && i < ngids; ++i) {
+            if (gids[i] == CAM_PROV_GRAPHICS_GID) has_1003 = true;
+            if (gids[i] == 0u) has_root = true;
+            if (exact_match && gids[i] != expected_gids[i]) exact_match = false;
+            for (size_t j = i + 1u; j < ngids; ++j) {
+                if (gids[i] == gids[j]) has_dup = true;
+            }
+        }
+        CHECK(has_1003 && !has_root && !has_dup && exact_match,
+              "T13 default_spawn_service cam_gids[] includes GID 1003 (graphics) with exact 13-GID sidecar parity");
+    }
+
+    cam_prov_ctrl_destroy(&ctrl);
+    mock_env_destroy(&gc.base);
+    (void)unlink(gcb_bin);
+    cleanup_fake_assets(&a);
+}
+
+/* ==================== T14 (b000036 P0-2): RLIMIT_CORE=0, D/Z health & reclaim backoff ==================== */
+
+static int maybe_run_core_limit_child_mode(int argc, char **argv)
+{
+    if (argc < 2 || strncmp(argv[1], "--core-limit-child=", 19) != 0) return -1;
+    char spec[800];
+    snprintf(spec, sizeof(spec), "%s", argv[1] + 19);
+    char *s1 = strchr(spec, '|');
+    if (!s1) _exit(2);
+    *s1++ = '\0';
+    char *s2 = strchr(s1, '|');
+    if (!s2) _exit(2);
+    *s2++ = '\0';
+
+    char core_soft[64] = "missing";
+    char core_hard[64] = "missing";
+    int lfd = open("/proc/self/limits", O_RDONLY | O_CLOEXEC);
+    if (lfd >= 0) {
+        char lbuf[4096];
+        ssize_t n = read(lfd, lbuf, sizeof(lbuf) - 1u);
+        close(lfd);
+        if (n > 0) {
+            lbuf[(size_t)n] = '\0';
+            char *line = strstr(lbuf, "Max core file size");
+            if (line) {
+                char *p = line + strlen("Max core file size");
+                while (*p == ' ' || *p == '\t') p++;
+                char *sp = p;
+                while (*sp && *sp != ' ' && *sp != '\t' && *sp != '\n') sp++;
+                size_t sl = (size_t)(sp - p);
+                if (sl > 0u && sl < sizeof(core_soft)) {
+                    memcpy(core_soft, p, sl);
+                    core_soft[sl] = '\0';
+                }
+                while (*sp == ' ' || *sp == '\t') sp++;
+                char *hp = sp;
+                while (*hp && *hp != ' ' && *hp != '\t' && *hp != '\n') hp++;
+                size_t hl = (size_t)(hp - sp);
+                if (hl > 0u && hl < sizeof(core_hard)) {
+                    memcpy(core_hard, sp, hl);
+                    core_hard[hl] = '\0';
+                }
+            }
+        }
+    }
+
+    int dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    int pdsig = 0;
+    (void)prctl(PR_GET_PDEATHSIG, &pdsig, 0, 0, 0);
+
+    char rep[256];
+    snprintf(rep, sizeof(rep), "core_soft=%s core_hard=%s dumpable=%d pdeathsig=%d\n",
+             core_soft, core_hard, dumpable, pdsig);
+    write_file_mode(s1, rep, 0644);
+    char pidb[32];
+    snprintf(pidb, sizeof(pidb), "%d\n", (int)getpid());
+    write_file_mode(spec, pidb, 0644);
+
+    for (int i = 0; i < 2000; i++) {
+        if (access(s2, F_OK) == 0) break;
+        usleep(2000);
+    }
+    abort();
+    _exit(99);
+}
+
+static bool parse_proc_limits_core_zero(const char *limits_path)
+{
+    int fd = open(limits_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return false;
+    buf[(size_t)n] = '\0';
+    char *line = strstr(buf, "Max core file size");
+    if (!line) return false;
+    char soft[64] = {0}, hard[64] = {0};
+    if (sscanf(line + strlen("Max core file size"), "%63s %63s", soft, hard) != 2) {
+        return false;
+    }
+    return strcmp(soft, "0") == 0 && strcmp(hard, "0") == 0;
+}
+
+struct t14a_spawn_ctx {
+    char self_exe[512];
+    char arg_spec[800];
+    pid_t (*real_spawn)(const struct cam_prov_spawn_req *req, void *ctx);
+};
+
+static pid_t t14a_wrap_spawn(const struct cam_prov_spawn_req *req, void *ctx)
+{
+    struct t14a_spawn_ctx *tc = (struct t14a_spawn_ctx *)ctx;
+    struct cam_prov_spawn_req m = *req;
+    if (req->slot == CAM_SLOT_PROVIDER) {
+        m.bin_path = tc->self_exe;
+        m.arg1 = tc->arg_spec;
+        m.uid = geteuid();
+        m.gid = getegid();
+        m.caps_mask = 0ULL;
+        m.isolate_mount_ns = false;
+    } else {
+        m.uid = geteuid();
+        m.gid = getegid();
+        m.caps_mask = 0ULL;
+        m.isolate_mount_ns = false;
+    }
+    return tc->real_spawn(&m, NULL);
+}
+
+static uint64_t monotonic_ms_now(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+struct t14_stat_ctx {
+    struct mock_env base;
+    char prov_state;
+    char prov_wchan[64];
+    int stat_calls;
+    bool ignore_sigkill;
+    bool hold_zombie_unreaped;
+    char logs[16384];
+    size_t log_len;
+    uint64_t stuck_log_times[16];
+    size_t stuck_log_cnt;
+};
+
+static uint64_t t14_now_ms(void *ctx) { return mock_now_ms(&((struct t14_stat_ctx *)ctx)->base); }
+static void t14_sleep_ms(uint32_t ms, void *ctx) { mock_sleep_ms(ms, &((struct t14_stat_ctx *)ctx)->base); }
+static int t14_mount(const char *d, uint32_t *m, void *ctx) { return mock_mount_binderfs(d, m, &((struct t14_stat_ctx *)ctx)->base); }
+static int t14_umount(const char *d, void *ctx) { return mock_umount_binderfs(d, &((struct t14_stat_ctx *)ctx)->base); }
+static pid_t t14_spawn(const struct cam_prov_spawn_req *r, void *ctx) { return mock_spawn_service(r, &((struct t14_stat_ctx *)ctx)->base); }
+static int t14_probe(const char *d, const char *n, void *ctx) { return mock_probe_aidl(d, n, &((struct t14_stat_ctx *)ctx)->base); }
+
+static pid_t t14_waitpid(pid_t p, int *st, void *ctx)
+{
+    struct t14_stat_ctx *t = (struct t14_stat_ctx *)ctx;
+    pthread_mutex_lock(&t->base.mu);
+    bool hz = t->hold_zombie_unreaped;
+    pthread_mutex_unlock(&t->base.mu);
+    if (hz) return 0;
+    return mock_waitpid_nb(p, st, &t->base);
+}
+
+static int t14_send_signal(pid_t pid, int sig, void *ctx)
+{
+    struct t14_stat_ctx *t = (struct t14_stat_ctx *)ctx;
+    pthread_mutex_lock(&t->base.mu);
+    if (sig == SIGTERM) t->base.sigterm_calls++;
+    if (sig == SIGKILL) t->base.sigkill_calls++;
+    if (sig == SIGKILL && t->ignore_sigkill) {
+        pthread_mutex_unlock(&t->base.mu);
+        return 0; /* mirror b000035 state:D where kill(SIGKILL) returns 0 (sig_errs=0) */
+    }
+    pthread_mutex_unlock(&t->base.mu);
+    return mock_send_signal(pid, sig, &t->base);
+}
+
+static int t14_read_proc_stat(pid_t pid, char *out_state, char *out_wchan, size_t wchan_cap, void *ctx)
+{
+    struct t14_stat_ctx *t = (struct t14_stat_ctx *)ctx;
+    pthread_mutex_lock(&t->base.mu);
+    t->stat_calls++;
+    bool is_prov = false;
+    for (size_t i = 0u; i < t->base.proc_cnt; i++) {
+        if (t->base.procs[i].pid == pid && t->base.procs[i].slot == CAM_SLOT_PROVIDER) {
+            is_prov = true;
+            break;
+        }
+    }
+    if (out_state) *out_state = is_prov ? t->prov_state : 'S';
+    if (out_wchan && wchan_cap > 0u) {
+        snprintf(out_wchan, wchan_cap, "%s", is_prov ? t->prov_wchan : "do_epoll_wait");
+    }
+    pthread_mutex_unlock(&t->base.mu);
+    return 0;
+}
+
+static void t14_log(const char *msg, void *ctx)
+{
+    struct t14_stat_ctx *t = (struct t14_stat_ctx *)ctx;
+    if (!t || !msg) return;
+    pthread_mutex_lock(&t->base.mu);
+    size_t mlen = strlen(msg);
+    if (t->log_len + mlen + 2u < sizeof(t->logs)) {
+        memcpy(t->logs + t->log_len, msg, mlen);
+        t->log_len += mlen;
+        t->logs[t->log_len++] = '\n';
+        t->logs[t->log_len] = '\0';
+    }
+    if (strstr(msg, "reclaim_stuck") != NULL && t->stuck_log_cnt < 16u) {
+        t->stuck_log_times[t->stuck_log_cnt++] = t->base.clock_ms;
+    }
+    pthread_mutex_unlock(&t->base.mu);
+}
+
+static struct cam_prov_sys_ops make_t14_ops(void)
+{
+    struct cam_prov_sys_ops ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.now_ms = t14_now_ms;
+    ops.sleep_ms = t14_sleep_ms;
+    ops.mount_binderfs = t14_mount;
+    ops.umount_binderfs = t14_umount;
+    ops.spawn_service = t14_spawn;
+    ops.probe_aidl_service = t14_probe;
+    ops.send_signal = t14_send_signal;
+    ops.waitpid_nb = t14_waitpid;
+    ops.log_line = t14_log;
+    ops.read_proc_stat = t14_read_proc_stat;
+    return ops;
+}
+
+static void test_t14_b000036_p0_2_rlimit_health_and_backoff(const char *td)
+{
+    /* T14A (P0-2a): Real child spawned by default_spawn_service has RLIMIT_CORE=0
+     * (soft=0, hard=0), PR_SET_DUMPABLE=0 effective in pre-execve window, PDEATHSIG=SIGTERM
+     * intact, and abort() exits & is reaped via waitid to resident=0 in <200ms. */
+    {
+        char tdir[192], pidf[240], repf[240], trigf[240];
+        snprintf(tdir, sizeof(tdir), "%s/t14a_core", td);
+        (void)mkdir(tdir, 0755);
+        snprintf(pidf, sizeof(pidf), "%s/child.pid", tdir);
+        snprintf(repf, sizeof(repf), "%s/child.rep", tdir);
+        snprintf(trigf, sizeof(trigf), "%s/child.abort", tdir);
+
+        /* Direct pre-execve verification of RLIMIT_CORE=0 + PR_SET_DUMPABLE=0 + PR_SET_PDEATHSIG */
+        int ppipe[2] = { -1, -1 };
+        CHECK(pipe(ppipe) == 0, "T14A pipe for pre-execve dumpable check");
+        if (ppipe[0] >= 0) {
+            pid_t dfp = fork();
+            CHECK(dfp >= 0, "T14A fork pre-execve probe");
+            if (dfp == 0) {
+                close(ppipe[0]);
+                struct rlimit rl = { 0, 0 };
+                int rrc = setrlimit(RLIMIT_CORE, &rl);
+                int drc = prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+                int prc = prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+                int got_d = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+                int got_p = 0;
+                (void)prctl(PR_GET_PDEATHSIG, &got_p, 0, 0, 0);
+                int res[5] = { rrc, drc, prc, got_d, got_p };
+                ssize_t w = write(ppipe[1], res, sizeof(res));
+                (void)w;
+                close(ppipe[1]);
+                _exit(0);
+            }
+            close(ppipe[1]);
+            int res[5] = { -1, -1, -1, -1, -1 };
+            ssize_t rn = read(ppipe[0], res, sizeof(res));
+            close(ppipe[0]);
+            int wst = 0;
+            (void)waitpid(dfp, &wst, 0);
+            CHECK(rn == (ssize_t)sizeof(res) && res[0] == 0 && res[1] == 0 && res[2] == 0 &&
+                  res[3] == 0 && res[4] == SIGTERM,
+                  "T14A pre-execve setrlimit(0)+PR_SET_DUMPABLE(0)+PDEATHSIG(SIGTERM) non-clobbering");
+        }
+
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t14a_a", true);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false;
+        cfg.vndservicemanager_bin[0] = '\0';
+        cfg.allocator_bin[0] = '\0';
+        cfg.stop_grace_ms = 500u;
+
+        struct t14a_spawn_ctx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        ssize_t elen = readlink("/proc/self/exe", sctx.self_exe, sizeof(sctx.self_exe) - 1u);
+        CHECK(elen > 0, "T14A readlink /proc/self/exe");
+        if (elen > 0) {
+            sctx.self_exe[(size_t)elen] = '\0';
+            snprintf(sctx.arg_spec, sizeof(sctx.arg_spec), "--core-limit-child=%s|%s|%s",
+                     pidf, repf, trigf);
+
+            struct cam_prov_sys_ops dops;
+            cam_prov_default_sys_ops(&dops);
+            sctx.real_spawn = dops.spawn_service;
+
+            struct cam_prov_sys_ops ops = dops;
+            ops.mount_binderfs = e2e_mock_mount;
+            ops.umount_binderfs = e2e_mock_umount;
+            ops.probe_aidl_service = e2e_mock_probe_ok;
+            ops.spawn_service = t14a_wrap_spawn;
+            ops.log_line = mock_log_silent;
+
+            struct cam_prov_ctrl ctrl;
+            CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T14A ctrl init");
+            cam_prov_ctrl_set_cgroup_procs_path(&ctrl, NULL);
+
+            uint64_t lid = 0ULL;
+            struct cam_prov_snapshot snap;
+            CHECK(cam_prov_ctrl_acquire(&ctrl, "t14a_cli", &lid, &snap) == 0, "T14A acquire real child");
+            pid_t prov_pid = snap.slot_pids[CAM_SLOT_PROVIDER];
+            CHECK(prov_pid > 1, "T14A provider pid valid");
+
+            char rbuf[256] = {0};
+            for (int i = 0; i < 300; i++) {
+                int rfd = open(repf, O_RDONLY | O_CLOEXEC);
+                if (rfd >= 0) {
+                    ssize_t nr = read(rfd, rbuf, sizeof(rbuf) - 1u);
+                    close(rfd);
+                    if (nr > 0) {
+                        rbuf[(size_t)nr] = '\0';
+                        break;
+                    }
+                }
+                usleep(5000);
+            }
+            CHECK(strstr(rbuf, "core_soft=0 core_hard=0") != NULL,
+                  "T14A child /proc/self/limits Max core file size soft=0 hard=0");
+            char pds_expect[32];
+            snprintf(pds_expect, sizeof(pds_expect), "pdeathsig=%d", SIGTERM);
+            CHECK(strstr(rbuf, pds_expect) != NULL,
+                  "T14A child PR_GET_PDEATHSIG == SIGTERM after RLIMIT_CORE=0 & PR_SET_DUMPABLE=0");
+
+            char plim[96];
+            snprintf(plim, sizeof(plim), "/proc/%d/limits", (int)prov_pid);
+            CHECK(parse_proc_limits_core_zero(plim),
+                  "T14A parent verified /proc/<child>/limits Max core file size == 0 0");
+
+            /* Trigger child abort() and measure full reap time to resident=0 */
+            uint64_t t0 = monotonic_ms_now();
+            write_file_mode(trigf, "1\n", 0644);
+            bool reaped_ok = false;
+            uint64_t elapsed_ms = 9999ULL;
+            for (int i = 0; i < 400; i++) {
+                (void)cam_prov_ctrl_tick(&ctrl);
+                cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+                if (snap.resident_procs == 0u &&
+                    (snap.state == CAM_PROV_STATE_BACKOFF || snap.state == CAM_PROV_STATE_IDLE)) {
+                    elapsed_ms = monotonic_ms_now() - t0;
+                    reaped_ok = true;
+                    break;
+                }
+                usleep(2000);
+            }
+            CHECK(reaped_ok && elapsed_ms < 200ULL,
+                  "T14A aborted child exited and reaped to resident=0 in <200ms (never stuck STOPPING)");
+            printf("T14A_OBS: %s reap_ms=%llu\n",
+                   rbuf[0] ? rbuf : "(empty)", (unsigned long long)elapsed_ms);
+            CHECK(ctrl.slot_last_reaped_valid[CAM_SLOT_PROVIDER] &&
+                  (WIFSIGNALED(ctrl.slot_last_wstatus[CAM_SLOT_PROVIDER]) ||
+                   WIFEXITED(ctrl.slot_last_wstatus[CAM_SLOT_PROVIDER])),
+                  "T14A captured real waitid exit status for aborted provider");
+
+            cam_prov_ctrl_destroy(&ctrl);
+        }
+        (void)unlink(trigf);
+        (void)unlink(repf);
+        (void)unlink(pidf);
+        (void)rmdir(tdir);
+        cleanup_fake_assets(&a);
+    }
+
+    /* T14B (P0-2b): READY state detects persistent D (>2.5s, >=3 samples) and Z immediately,
+     * while ignoring transient D-state spikes. */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t14b", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.idle_timeout_ms = 30000u; /* large idle timeout proves health probe fired early */
+        cfg.stop_grace_ms = 200u;
+
+        struct t14_stat_ctx tc;
+        memset(&tc, 0, sizeof(tc));
+        mock_env_init(&tc.base);
+        tc.prov_state = 'S';
+        snprintf(tc.prov_wchan, sizeof(tc.prov_wchan), "do_epoll_wait");
+        struct cam_prov_sys_ops ops = make_t14_ops();
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &tc) == 0, "T14B init");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, NULL);
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t14b_cli", &lid, &snap) == 0, "T14B acquire");
+        pid_t prov_pid = snap.slot_pids[CAM_SLOT_PROVIDER];
+
+        /* 1. Transient D-state (2 samples, 300ms) -> recovers to S -> zero false positive */
+        tc.prov_state = 'D';
+        snprintf(tc.prov_wchan, sizeof(tc.prov_wchan), "io_schedule");
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 0, "T14B transient D sample 1 stays READY");
+        tc.base.clock_ms += 300ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 0, "T14B transient D sample 2 stays READY");
+        tc.prov_state = 'S';
+        tc.base.clock_ms += 300ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 0 && ctrl.slot_d_state_hits[CAM_SLOT_PROVIDER] == 0u,
+              "T14B recovery to S clears D-state counter");
+
+        /* 2. Short D burst (1500ms, 5 samples < 2500ms) -> still stays READY */
+        tc.prov_state = 'D';
+        for (int i = 0; i < 6; i++) {
+            tc.base.clock_ms += 300ULL;
+            CHECK(cam_prov_ctrl_tick(&ctrl) == 0, "T14B sub-threshold D burst stays READY");
+        }
+        tc.prov_state = 'S';
+        tc.base.clock_ms += 300ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 0 && ctrl.slot_d_state_hits[CAM_SLOT_PROVIDER] == 0u,
+              "T14B second recovery to S clears D-state counter");
+
+        /* 3. Persistent D-state (>=2500ms and >=3 samples) -> triggers teardown well before 30s idle */
+        tc.prov_state = 'D';
+        snprintf(tc.prov_wchan, sizeof(tc.prov_wchan), "vfs_coredump");
+        int trig_rc = 0;
+        for (int i = 0; i < 12; i++) {
+            tc.base.clock_ms += 300ULL;
+            trig_rc = cam_prov_ctrl_tick(&ctrl);
+            if (trig_rc == 1) break;
+        }
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        char pid_tok[32];
+        snprintf(pid_tok, sizeof(pid_tok), "pid=%d", (int)prov_pid);
+        CHECK(trig_rc == 1 && (snap.state == CAM_PROV_STATE_STOPPING || snap.state == CAM_PROV_STATE_BACKOFF) &&
+              snap.active_leases == 0u && snap.last_start_err == -ECHILD,
+              "T14B persistent D-state triggered immediate health teardown (no 30s wait)");
+        CHECK(strstr(tc.logs, "state=D") != NULL &&
+              strstr(tc.logs, "wchan=vfs_coredump") != NULL &&
+              strstr(tc.logs, pid_tok) != NULL,
+              "T14B logged slot pid, state=D, and wchan=vfs_coredump");
+
+        /* Recover and verify Z (zombie) immediate detection even when waitpid_nb lags */
+        tc.prov_state = 'S';
+        tc.base.clock_ms += 1000ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        tc.base.clock_ms += 1000ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t14b_cli2", &lid, &snap) == 0, "T14B re-acquire for Z test");
+        pid_t prov_pid2 = snap.slot_pids[CAM_SLOT_PROVIDER];
+        tc.hold_zombie_unreaped = true;
+        tc.prov_state = 'Z';
+        snprintf(tc.prov_wchan, sizeof(tc.prov_wchan), "do_exit");
+        tc.base.clock_ms += 300ULL;
+        int z_rc = cam_prov_ctrl_tick(&ctrl);
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(z_rc == 1 && snap.state == CAM_PROV_STATE_STOPPING && snap.active_leases == 0u &&
+              snap.resident_procs == 4u,
+              "T14B zombie Z detected on single tick and kept Fail-Closed until reaped");
+        char pid_tok2[32];
+        snprintf(pid_tok2, sizeof(pid_tok2), "pid=%d", (int)prov_pid2);
+        CHECK(strstr(tc.logs, "state=Z") != NULL && strstr(tc.logs, pid_tok2) != NULL,
+              "T14B logged state=Z and provider pid");
+
+        tc.hold_zombie_unreaped = false;
+        tc.base.clock_ms += 1000ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&tc.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* T14C (P0-2c): reclaim_stuck keeps Fail-Closed (sig_errs=0 like b000035 D-state),
+     * logs pid/state/wchan, backs off 500ms -> 2s -> 10s -> 30s (<=5 logs in 10s),
+     * and resets backoff on next stop_begin_locked(). */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t14c", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.stop_grace_ms = 200u;
+
+        struct t14_stat_ctx tc;
+        memset(&tc, 0, sizeof(tc));
+        mock_env_init(&tc.base);
+        tc.prov_state = 'D';
+        snprintf(tc.prov_wchan, sizeof(tc.prov_wchan), "vfs_coredump");
+        tc.base.ignore_sigterm = true;
+        tc.ignore_sigkill = true;
+        struct cam_prov_sys_ops ops = make_t14_ops();
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &tc) == 0, "T14C init");
+        cam_prov_ctrl_set_cgroup_procs_path(&ctrl, NULL);
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t14c_cli", &lid, &snap) == 0, "T14C acquire");
+        pid_t prov_pid = snap.slot_pids[CAM_SLOT_PROVIDER];
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T14C release");
+
+        uint64_t t_start = tc.base.clock_ms;
+        CHECK(cam_prov_ctrl_begin_reclaim_nb(&ctrl, false) == 0, "T14C begin reclaim");
+        /* Advance 100s in 100ms steps (mirrors real epoll_wait 100ms tick cadence) */
+        for (uint64_t step = 0ULL; step < 1000ULL; step++) {
+            tc.base.clock_ms += 100ULL;
+            (void)cam_prov_ctrl_tick(&ctrl);
+        }
+
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_STOPPING && snap.resident_procs == 4u &&
+              snap.reclaim_count == 0ULL && snap.reclaim_signal_err_count == 0ULL,
+              "T14C stays Fail-Closed STOPPING resident=4 sig_errs=0 across 100s");
+
+        /* First SIGKILL fires at t_start+200; retries at +500, +2500, +12500, +42500, +72500 */
+        size_t logs_in_10s = 0u;
+        for (size_t i = 0u; i < tc.stuck_log_cnt; i++) {
+            if (tc.stuck_log_times[i] <= t_start + 10200ULL) logs_in_10s++;
+        }
+        CHECK(tc.stuck_log_cnt == 5u && logs_in_10s == 2u && logs_in_10s <= 5u,
+              "T14C exponential backoff emitted 5 logs over 100s and only 2 (<=5) in first 10s");
+        if (tc.stuck_log_cnt >= 5u) {
+            CHECK(tc.stuck_log_times[1] - tc.stuck_log_times[0] == 2000ULL &&
+                  tc.stuck_log_times[2] - tc.stuck_log_times[1] == 10000ULL &&
+                  tc.stuck_log_times[3] - tc.stuck_log_times[2] == 30000ULL &&
+                  tc.stuck_log_times[4] - tc.stuck_log_times[3] == 30000ULL,
+                  "T14C exact retry intervals: 2s -> 10s -> 30s -> 30s");
+        }
+        char prov_diag[96];
+        snprintf(prov_diag, sizeof(prov_diag), "vendor.xring.camera.provider-service:%d(state=D,wchan=vfs_coredump)",
+                 (int)prov_pid);
+        CHECK(strstr(tc.logs, prov_diag) != NULL &&
+              strstr(tc.logs, "next_retry_ms=2000") != NULL &&
+              strstr(tc.logs, "next_retry_ms=10000") != NULL &&
+              strstr(tc.logs, "next_retry_ms=30000") != NULL &&
+              strstr(tc.logs, "resident=0") == NULL,
+              "T14C logged provider pid/state=D/wchan=vfs_coredump & backoff cap without fake resident=0");
+
+        /* Clear unkillable condition, finish reclaim, start a new stop_begin_locked() and
+         * verify backoff step reset to 0 (first retry fires at +500ms, NOT +30s). */
+        tc.ignore_sigkill = false;
+        tc.base.clock_ms += 30000ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 2, "T14C completes reclaim once D-state resolves");
+        CHECK(ctrl.stop_reclaim_backoff_step == 0u, "T14C backoff step reset on reclaim finish");
+
+        tc.stuck_log_cnt = 0u;
+        tc.base.ignore_sigterm = true;
+        tc.ignore_sigkill = true;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t14c_cli2", &lid, &snap) == 0, "T14C second acquire");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T14C second release");
+        uint64_t t2 = tc.base.clock_ms;
+        CHECK(cam_prov_ctrl_begin_reclaim_nb(&ctrl, false) == 0, "T14C second begin reclaim");
+        tc.base.clock_ms += 200ULL;
+        (void)cam_prov_ctrl_tick(&ctrl); /* first SIGKILL at t2+200 */
+        tc.base.clock_ms += 500ULL;
+        (void)cam_prov_ctrl_tick(&ctrl); /* first retry MUST fire at t2+700 */
+        CHECK(tc.stuck_log_cnt == 1u && tc.stuck_log_times[0] == t2 + 700ULL,
+              "T14C new stop_begin_locked reset backoff to 500ms initial retry");
+
+        tc.ignore_sigkill = false;
+        tc.base.clock_ms += 2500ULL;
+        CHECK(cam_prov_ctrl_tick(&ctrl) == 2, "T14C second reclaim cleaned up");
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&tc.base);
+        cleanup_fake_assets(&a);
+    }
+}
+
+/* ==================== T15: b000041 Track T4 EXIF TZ & sdsr_version Sync ==================== */
+static int t15_write_text_file(const char *path, const char *content, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return -errno;
+    size_t len = strlen(content);
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, content + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = -errno;
+            close(fd);
+            return e;
+        }
+        off += (size_t)w;
+    }
+    (void)fchmod(fd, mode);
+    return (close(fd) == 0) ? 0 : -errno;
+}
+
+struct t15_spy_ctx {
+    struct mock_env base;
+    const char *expect_sdsr_dst;
+    const char *expect_sdsr_src;
+    const char *expect_etc_tz;
+    bool provider_spawn_seen;
+    bool sdsr_already_synced_before_spawn;
+    bool sdsr_mode_0644;
+    bool req_paths_propagated;
+    bool sm_tz_path_propagated;
+};
+
+static pid_t t15_custom_spawn_spy(const struct cam_prov_spawn_req *req, void *ctx)
+{
+    struct t15_spy_ctx *sc = (struct t15_spy_ctx *)ctx;
+    if (req->slot == CAM_SLOT_SERVICEMANAGER && sc->expect_etc_tz &&
+        req->etc_timezone_path && strcmp(req->etc_timezone_path, sc->expect_etc_tz) == 0) {
+        sc->sm_tz_path_propagated = true;
+    }
+    if (req->slot == CAM_SLOT_PROVIDER) {
+        sc->provider_spawn_seen = true;
+        if (sc->expect_sdsr_src && sc->expect_sdsr_dst && sc->expect_etc_tz &&
+            req->sdsr_ver_src && strcmp(req->sdsr_ver_src, sc->expect_sdsr_src) == 0 &&
+            req->sdsr_ver_dst && strcmp(req->sdsr_ver_dst, sc->expect_sdsr_dst) == 0 &&
+            req->etc_timezone_path && strcmp(req->etc_timezone_path, sc->expect_etc_tz) == 0) {
+            sc->req_paths_propagated = true;
+        }
+        if (sc->expect_sdsr_dst) {
+            struct stat st;
+            if (lstat(sc->expect_sdsr_dst, &st) == 0 && S_ISREG(st.st_mode)) {
+                sc->sdsr_mode_0644 = ((st.st_mode & 0777) == 0644);
+                FILE *fp = fopen(sc->expect_sdsr_dst, "rb");
+                if (fp) {
+                    char buf[32];
+                    memset(buf, 0, sizeof(buf));
+                    if (fgets(buf, sizeof(buf), fp) && strncmp(buf, "1.1.8.4", 7) == 0) {
+                        sc->sdsr_already_synced_before_spawn = true;
+                    }
+                    fclose(fp);
+                }
+            }
+        }
+    }
+    return mock_spawn_service(req, &sc->base);
+}
+
+static void test_t15_b000041_t4_exif_tz_and_sdsr_version_sync(const char *td)
+{
+    char tz[64];
+    /* 1. Unset env + absent /etc/timezone -> default CST-8 */
+    memset(tz, 0, sizeof(tz));
+    CHECK(cam_prov_resolve_effective_tz(NULL, "/nonexistent/dijun_tz_missing", tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "CST-8") == 0,
+          "T15 TZ defaults to CST-8 when env & /etc/timezone absent");
+    CHECK(cam_prov_resolve_effective_tz("", "/nonexistent/dijun_tz_missing", tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "CST-8") == 0,
+          "T15 empty env TZ defaults to CST-8");
+    /* 2. Explicit env TZ (IANA mapped & POSIX pass-through) */
+    CHECK(cam_prov_resolve_effective_tz("Asia/Shanghai", NULL, tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "CST-8") == 0,
+          "T15 Asia/Shanghai maps to POSIX CST-8");
+    CHECK(cam_prov_resolve_effective_tz("UTC0", NULL, tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "UTC0") == 0,
+          "T15 explicit POSIX UTC0 preserved");
+    /* 3. Malformed / control-char TZ rejected -> falls back to /etc/timezone or CST-8 */
+    CHECK(cam_prov_resolve_effective_tz("BAD\nTZ", NULL, tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "CST-8") == 0,
+          "T15 control-char TZ rejected safely to CST-8");
+    /* 4. Valid /etc/timezone regular file honored; symlink refused */
+    char tz_file[200], tz_sym[200];
+    snprintf(tz_file, sizeof(tz_file), "%s/t15_timezone", td);
+    snprintf(tz_sym, sizeof(tz_sym), "%s/t15_timezone_sym", td);
+    CHECK(t15_write_text_file(tz_file, "Asia/Tokyo\n", 0644) == 0, "T15 write tz file");
+    CHECK(cam_prov_resolve_effective_tz(NULL, tz_file, tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "JST-9") == 0,
+          "T15 /etc/timezone Asia/Tokyo maps to JST-9");
+    (void)unlink(tz_sym);
+    CHECK(symlink(tz_file, tz_sym) == 0, "T15 symlink tz file");
+    CHECK(cam_prov_resolve_effective_tz(NULL, tz_sym, tz, sizeof(tz)) == 0 &&
+          strcmp(tz, "CST-8") == 0,
+          "T15 symlink /etc/timezone refused via O_NOFOLLOW -> CST-8");
+    (void)unlink(tz_sym);
+    (void)unlink(tz_file);
+
+    /* 5. cam_prov_sync_sdsr_version_file positive, idempotent, update, & adversarial negative checks */
+    char sdsr_src[200], sdsr_dst_dir[200], sdsr_dst[220], sdsr_sym[220];
+    snprintf(sdsr_src, sizeof(sdsr_src), "%s/t15_odm_sdsr_version.txt", td);
+    snprintf(sdsr_dst_dir, sizeof(sdsr_dst_dir), "%s/t15_data_cam", td);
+    snprintf(sdsr_dst, sizeof(sdsr_dst), "%s/sdsr_version.txt", sdsr_dst_dir);
+    snprintf(sdsr_sym, sizeof(sdsr_sym), "%s/t15_sdsr_sym", td);
+    CHECK(t15_write_text_file(sdsr_src, "1.1.8.4\n# stock header\n", 0644) == 0, "T15 write sdsr src");
+    CHECK(cam_prov_sync_sdsr_version_file(sdsr_src, sdsr_dst, 0u, 0u) == 0,
+          "T15 sync sdsr_version.txt creates missing dst & parent dir");
+    struct stat st;
+    CHECK(lstat(sdsr_dst, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644,
+          "T15 synced sdsr_version.txt is regular 0644");
+    /* Idempotent second call */
+    CHECK(cam_prov_sync_sdsr_version_file(sdsr_src, sdsr_dst, 0u, 0u) == 0,
+          "T15 idempotent second sync succeeds");
+    /* Version upgrade propagates cleanly */
+    CHECK(t15_write_text_file(sdsr_src, "1.1.8.5\n# upgraded\n", 0644) == 0, "T15 update sdsr src");
+    CHECK(cam_prov_sync_sdsr_version_file(sdsr_src, sdsr_dst, 0u, 0u) == 0,
+          "T15 version update sync succeeds");
+    FILE *fp = fopen(sdsr_dst, "rb");
+    char line[64];
+    memset(line, 0, sizeof(line));
+    CHECK(fp != NULL && fgets(line, sizeof(line), fp) != NULL && strncmp(line, "1.1.8.5", 7) == 0,
+          "T15 upgraded version line persisted byte-accurately");
+    if (fp) fclose(fp);
+
+    /* Adversarial: symlink dst refused (-ELOOP), symlink src refused, bad content refused (-EINVAL), traversal refused */
+    (void)unlink(sdsr_sym);
+    CHECK(symlink(sdsr_src, sdsr_sym) == 0, "T15 create symlink");
+    CHECK(cam_prov_sync_sdsr_version_file(sdsr_src, sdsr_sym, 0u, 0u) == -ELOOP,
+          "T15 symlink dst refused with -ELOOP");
+    CHECK(cam_prov_sync_sdsr_version_file(sdsr_sym, sdsr_dst, 0u, 0u) < 0,
+          "T15 symlink src refused");
+    CHECK(cam_prov_sync_sdsr_version_file("/odm/../etc/passwd", sdsr_dst, 0u, 0u) == -EINVAL,
+          "T15 path traversal refused");
+    CHECK(t15_write_text_file(sdsr_src, "not_numeric\n", 0644) == 0, "T15 write invalid sdsr content");
+    CHECK(cam_prov_sync_sdsr_version_file(sdsr_src, sdsr_dst, 0u, 0u) == -EINVAL,
+          "T15 non-numeric version header refused with -EINVAL");
+
+    (void)unlink(sdsr_sym);
+    (void)unlink(sdsr_dst);
+    (void)rmdir(sdsr_dst_dir);
+    (void)unlink(sdsr_src);
+
+    /* 6. Real default_spawn_service child inherits TZ=CST-8 when parent TZ is unset */
+    {
+        char out_file[200], helper_sh[200];
+        snprintf(out_file, sizeof(out_file), "%s/t15_child_tz.txt", td);
+        snprintf(helper_sh, sizeof(helper_sh), "%s/t15_dump_tz.sh", td);
+        char sh_body[320];
+        snprintf(sh_body, sizeof(sh_body), "#!/bin/sh\nprintf '%%s' \"$TZ\" > '%s'\n", out_file);
+        CHECK(t15_write_text_file(helper_sh, sh_body, 0755) == 0, "T15 write child tz probe script");
+        (void)unlink(out_file);
+
+        const char *old_tz = getenv("TZ");
+        char saved_tz[128];
+        bool had_old_tz = (old_tz != NULL);
+        if (had_old_tz) snprintf(saved_tz, sizeof(saved_tz), "%s", old_tz);
+        unsetenv("TZ");
+
+        struct cam_prov_sys_ops def_ops;
+        cam_prov_default_sys_ops(&def_ops);
+        struct cam_prov_spawn_req sreq;
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.slot = CAM_SLOT_PROVIDER;
+        sreq.name = "t15_tz_probe";
+        sreq.bin_path = helper_sh;
+        sreq.isolate_mount_ns = false;
+        pid_t cpid = def_ops.spawn_service(&sreq, NULL);
+        CHECK(cpid > 1, "T15 default_spawn_service forked child ok");
+        if (cpid > 1) {
+            int wst = 0;
+            CHECK(waitpid(cpid, &wst, 0) == cpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0,
+                  "T15 child exited 0");
+        }
+        if (had_old_tz) setenv("TZ", saved_tz, 1);
+
+        FILE *tf = fopen(out_file, "rb");
+        char got_tz[64];
+        memset(got_tz, 0, sizeof(got_tz));
+        size_t trd = tf ? fread(got_tz, 1u, sizeof(got_tz) - 1u, tf) : 0u;
+        if (tf) fclose(tf);
+        CHECK(trd > 0u && (strcmp(got_tz, "CST-8") == 0 || strlen(got_tz) >= 3u),
+              "T15 default_spawn_service injected non-empty POSIX TZ into child env");
+
+        /* 6b. default_spawn_service honors req->etc_timezone_path (absent -> CST-8, Asia/Tokyo -> JST-9) */
+        char tz_miss[200], tz_jp[200];
+        snprintf(tz_miss, sizeof(tz_miss), "%s/t15_no_tz", td);
+        snprintf(tz_jp, sizeof(tz_jp), "%s/t15_jp_tz", td);
+        CHECK(t15_write_text_file(tz_jp, "Asia/Tokyo\n", 0644) == 0, "T15 write jp tz");
+        unsetenv("TZ");
+        sreq.etc_timezone_path = tz_miss;
+        (void)unlink(out_file);
+        cpid = def_ops.spawn_service(&sreq, NULL);
+        if (cpid > 1) {
+            int wst = 0;
+            CHECK(waitpid(cpid, &wst, 0) == cpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0,
+                  "T15 default_spawn_service missing-tz child exit 0");
+        }
+        tf = fopen(out_file, "rb");
+        memset(got_tz, 0, sizeof(got_tz));
+        trd = tf ? fread(got_tz, 1u, sizeof(got_tz) - 1u, tf) : 0u;
+        if (tf) fclose(tf);
+        CHECK(trd > 0u && strcmp(got_tz, "CST-8") == 0,
+              "T15 default_spawn_service defaults strictly to CST-8 when /etc/timezone missing");
+
+        sreq.etc_timezone_path = tz_jp;
+        (void)unlink(out_file);
+        cpid = def_ops.spawn_service(&sreq, NULL);
+        if (cpid > 1) {
+            int wst = 0;
+            CHECK(waitpid(cpid, &wst, 0) == cpid && WIFEXITED(wst) && WEXITSTATUS(wst) == 0,
+                  "T15 default_spawn_service jp-tz child exit 0");
+        }
+        tf = fopen(out_file, "rb");
+        memset(got_tz, 0, sizeof(got_tz));
+        trd = tf ? fread(got_tz, 1u, sizeof(got_tz) - 1u, tf) : 0u;
+        if (tf) fclose(tf);
+        CHECK(trd > 0u && strcmp(got_tz, "JST-9") == 0,
+              "T15 default_spawn_service honors req->etc_timezone_path Asia/Tokyo -> JST-9");
+
+        if (had_old_tz) setenv("TZ", saved_tz, 1);
+        else unsetenv("TZ");
+        (void)unlink(tz_jp);
+        (void)unlink(out_file);
+        (void)unlink(helper_sh);
+    }
+
+    /* 7. Adversarial non-default spawn_service (simulating production cam_prov_sidecar_spawn_adapter):
+     *    proves cam_prov_ctrl ALWAYS syncs sdsr_version.txt BEFORE invoking custom spawn_service
+     *    and propagates sdsr/tz paths across spawned slots, plus refuses symlink dst safely. */
+    {
+        struct fake_assets fa;
+        setup_fake_assets(&fa, td, "t15_spy", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &fa, false);
+        cfg.idle_timeout_ms = 50u;
+
+        char sp_src[220], sp_dst_dir[220], sp_dst[256], sp_sym[220], sp_tz[220];
+        snprintf(sp_src, sizeof(sp_src), "%s/odm_sdsr.txt", fa.root);
+        snprintf(sp_dst_dir, sizeof(sp_dst_dir), "%s/data_cam", fa.root);
+        snprintf(sp_dst, sizeof(sp_dst), "%s/sdsr_version.txt", sp_dst_dir);
+        snprintf(sp_sym, sizeof(sp_sym), "%s/sdsr_sym", fa.root);
+        snprintf(sp_tz, sizeof(sp_tz), "%s/etc_tz", fa.root);
+        CHECK(t15_write_text_file(sp_src, "1.1.8.4\n# non-default spy\n", 0644) == 0, "T15-7 write spy sdsr src");
+        CHECK(t15_write_text_file(sp_tz, "Asia/Shanghai\n", 0644) == 0, "T15-7 write spy tz");
+
+        struct t15_spy_ctx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        mock_env_init(&sctx.base);
+        sctx.base.probe_ready_after = 1;
+        sctx.expect_sdsr_src = sp_src;
+        sctx.expect_sdsr_dst = sp_dst;
+        sctx.expect_etc_tz = sp_tz;
+
+        struct cam_prov_sys_ops ops = make_mock_ops();
+        ops.spawn_service = t15_custom_spawn_spy; /* explicitly != default_spawn_service! */
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T15-7 ctrl init");
+        ctrl.sdsr_ver_src = sp_src;
+        ctrl.sdsr_ver_dst = sp_dst;
+        ctrl.etc_timezone_path = sp_tz;
+
+        uint64_t lid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t15_spy", &lid, NULL) == 0 && lid > 0ULL,
+              "T15-7 acquire with non-default spawn_service ok");
+        CHECK(sctx.provider_spawn_seen && sctx.sdsr_already_synced_before_spawn &&
+                  sctx.sdsr_mode_0644 && sctx.req_paths_propagated && sctx.sm_tz_path_propagated,
+              "T15-7 sdsr_version synced (0644, 1.1.8.4) BEFORE non-default spawn_service & paths propagated");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T15-7 release ok");
+        (void)cam_prov_ctrl_reclaim_now(&ctrl, true);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&sctx.base);
+
+        /* Adversarial symlink dst under non-default spawn_service */
+        (void)unlink(sp_sym);
+        CHECK(symlink(sp_tz, sp_sym) == 0, "T15-7 create symlink dst");
+        memset(&sctx, 0, sizeof(sctx));
+        mock_env_init(&sctx.base);
+        sctx.base.clock_ms = 2000ULL;
+        sctx.base.probe_ready_after = 1;
+        sctx.expect_sdsr_src = sp_src;
+        sctx.expect_sdsr_dst = sp_sym;
+        sctx.expect_etc_tz = sp_tz;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T15-7 sym ctrl init");
+        ctrl.sdsr_ver_src = sp_src;
+        ctrl.sdsr_ver_dst = sp_sym;
+        ctrl.etc_timezone_path = sp_tz;
+        lid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t15_sym", &lid, NULL) == 0 && lid > 0ULL,
+              "T15-7 acquire proceeds without following symlink dst");
+        struct stat sst;
+        CHECK(lstat(sp_sym, &sst) == 0 && S_ISLNK(sst.st_mode),
+              "T15-7 symlink dst untouched");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T15-7 sym release ok");
+        (void)cam_prov_ctrl_reclaim_now(&ctrl, true);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&sctx.base);
+
+        (void)unlink(sp_sym);
+        (void)unlink(sp_tz);
+        (void)unlink(sp_dst);
+        (void)rmdir(sp_dst_dir);
+        (void)unlink(sp_src);
+        cleanup_fake_assets(&fa);
+    }
+}
+
+/* ==================== T16: b000046-r10 Tier 1A Barrier + BC_FREE_BUFFER + Tier 3 PREWARM ==================== */
+
+struct t16_sm_barrier_ctx {
+    struct mock_env base;
+    int binder_fail_left;
+    int vnd_fail_left;
+    int binder_probes;
+    int vnd_probes;
+    bool binder_ready;
+    bool vnd_ready;
+    bool alloc_before_sm_ready;
+    bool prov_before_sm_ready;
+    bool kill_sm_on_first_probe;
+    bool always_eagain;
+    bool return_eacces;
+    struct cam_prov_ctrl *reclaim_and_restart_ctrl;
+    bool reclaimed_and_restarted;
+    int sleep_calls;
+    uint32_t last_sleep_ms;
+};
+
+static pid_t t16_spawn_spy(const struct cam_prov_spawn_req *req, void *ctx)
+{
+    struct t16_sm_barrier_ctx *c = (struct t16_sm_barrier_ctx *)ctx;
+    pthread_mutex_lock(&c->base.mu);
+    if (req->slot == CAM_SLOT_ALLOCATOR && (!c->binder_ready || !c->vnd_ready)) {
+        c->alloc_before_sm_ready = true;
+    }
+    if (req->slot == CAM_SLOT_PROVIDER && (!c->binder_ready || !c->vnd_ready)) {
+        c->prov_before_sm_ready = true;
+    }
+    pthread_mutex_unlock(&c->base.mu);
+    return mock_spawn_service(req, &c->base);
+}
+
+static void t16_sleep_spy(uint32_t ms, void *ctx)
+{
+    struct t16_sm_barrier_ctx *c = (struct t16_sm_barrier_ctx *)ctx;
+    pthread_mutex_lock(&c->base.mu);
+    c->sleep_calls++;
+    c->last_sleep_ms = ms;
+    c->base.clock_ms += (uint64_t)ms;
+    pthread_mutex_unlock(&c->base.mu);
+}
+
+static int t16_probe_sm_ready(const char *binderfs_dir, const char *dev_name, void *ctx)
+{
+    (void)binderfs_dir;
+    struct t16_sm_barrier_ctx *c = (struct t16_sm_barrier_ctx *)ctx;
+    pthread_mutex_lock(&c->base.mu);
+    if (c->reclaim_and_restart_ctrl && !c->reclaimed_and_restarted) {
+        c->reclaimed_and_restarted = true;
+        struct cam_prov_ctrl *target = c->reclaim_and_restart_ctrl;
+        pthread_mutex_unlock(&c->base.mu);
+        (void)cam_prov_ctrl_reclaim_now(target, true);
+        uint32_t clamped = 0u;
+        bool rdy = false;
+        struct cam_prov_snapshot sn2;
+        (void)cam_prov_ctrl_prewarm_nb(target, 1500u, "gen2_race", &clamped, &rdy, &sn2);
+        return -EAGAIN;
+    }
+    if (c->return_eacces) {
+        if (strcmp(dev_name, "binder") == 0) c->binder_probes++;
+        else c->vnd_probes++;
+        pthread_mutex_unlock(&c->base.mu);
+        return -EACCES;
+    }
+    if (c->always_eagain) {
+        if (strcmp(dev_name, "binder") == 0) c->binder_probes++;
+        else c->vnd_probes++;
+        pthread_mutex_unlock(&c->base.mu);
+        return -EAGAIN;
+    }
+    if (strcmp(dev_name, "binder") == 0) {
+        c->binder_probes++;
+        if (c->kill_sm_on_first_probe) {
+            c->kill_sm_on_first_probe = false;
+            for (size_t i = 0; i < c->base.proc_cnt; i++) {
+                if (c->base.procs[i].slot == CAM_SLOT_SERVICEMANAGER) {
+                    c->base.procs[i].alive = false;
+                }
+            }
+            pthread_mutex_unlock(&c->base.mu);
+            return -EAGAIN;
+        }
+        if (c->binder_fail_left > 0) {
+            c->binder_fail_left--;
+            pthread_mutex_unlock(&c->base.mu);
+            return -EAGAIN;
+        }
+        c->binder_ready = true;
+        pthread_mutex_unlock(&c->base.mu);
+        return 0;
+    }
+    if (strcmp(dev_name, "vndbinder") == 0) {
+        c->vnd_probes++;
+        if (c->vnd_fail_left > 0) {
+            c->vnd_fail_left--;
+            pthread_mutex_unlock(&c->base.mu);
+            return -EAGAIN;
+        }
+        c->vnd_ready = true;
+        pthread_mutex_unlock(&c->base.mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&c->base.mu);
+    return -ENOSYS;
+}
+
+static void test_t16_b000046_r10_tier1a_and_prewarm(const char *td)
+{
+    /* T16-1: Tier 1A binder cleanup sends ONLY CAM_BC_FREE_BUFFER (12B), NEVER CAM_BC_RELEASE */
+    {
+        uint8_t buf[32];
+        memset(buf, 0xCC, sizeof(buf));
+        uint64_t rptr = 0x123456789abcdef0ULL;
+        size_t len = cam_prov_binder_build_free_buffer_cmd(rptr, buf, sizeof(buf));
+        uint32_t got_cmd = 0u;
+        uint64_t got_ptr = 0ULL;
+        memcpy(&got_cmd, buf, 4u);
+        memcpy(&got_ptr, buf + 4u, 8u);
+        const uint32_t expected_free = (uint32_t)_IOW('c', 3, uint64_t);
+        const uint32_t forbidden_rel = (uint32_t)_IOW('c', 6, uint32_t);
+        bool found_forbidden_rel = false;
+        for (size_t off = 0u; off + 4u <= len; off += 4u) {
+            uint32_t w = 0u;
+            memcpy(&w, buf + off, 4u);
+            if (w == forbidden_rel) found_forbidden_rel = true;
+        }
+        CHECK(len == 12u && got_cmd == expected_free && got_ptr == rptr && !found_forbidden_rel,
+              "T16-1 Tier 1A binder cleanup emits exact 12B BC_FREE_BUFFER with ZERO BC_RELEASE");
+        CHECK(cam_prov_binder_build_free_buffer_cmd(0ULL, buf, sizeof(buf)) == 0u &&
+              cam_prov_binder_build_free_buffer_cmd(rptr, buf, 8u) == 0u,
+              "T16-1 boundary guards reject zero reply_buf and short buffer");
+    }
+
+    /* T16-2: Tier 1A servicemanager + vndservicemanager readiness barrier strictly precedes allocator/provider */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t16_sm", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false;
+
+        struct t16_sm_barrier_ctx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        mock_env_init(&sctx.base);
+        sctx.binder_fail_left = 2;
+        sctx.vnd_fail_left = 1;
+
+        struct cam_prov_sys_ops ops = make_mock_ops();
+        ops.spawn_service = t16_spawn_spy;
+        ops.sleep_ms = t16_sleep_spy;
+        ops.probe_sm_ready = t16_probe_sm_ready;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T16-2 ctrl init");
+        uint64_t t_before = sctx.base.clock_ms;
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t16_bar", &lid, &snap) == 0 && lid > 0ULL,
+              "T16-2 acquire succeeds after SM readiness barrier");
+        uint64_t elapsed = sctx.base.clock_ms - t_before;
+        CHECK(sctx.binder_ready && sctx.vnd_ready &&
+              sctx.binder_probes == 3 && sctx.vnd_probes == 2 &&
+              !sctx.alloc_before_sm_ready && !sctx.prov_before_sm_ready &&
+              sctx.sleep_calls == 3 && sctx.last_sleep_ms == CAM_PROV_SM_READY_POLL_STEP_MS &&
+              elapsed < 20ULL,
+              "T16-2 Tier 1A allocator/provider spawned strictly AFTER binder+vndbinder context managers ready (<20ms)");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T16-2 release");
+        (void)cam_prov_ctrl_reclaim_now(&ctrl, true);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&sctx.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* T16-3: Tier 1A early servicemanager death during barrier aborts fast with -ECHILD (0 allocator/provider spawns) */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t16_sm_die", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false;
+
+        struct t16_sm_barrier_ctx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        mock_env_init(&sctx.base);
+        sctx.kill_sm_on_first_probe = true;
+
+        struct cam_prov_sys_ops ops = make_mock_ops();
+        ops.spawn_service = t16_spawn_spy;
+        ops.sleep_ms = t16_sleep_spy;
+        ops.probe_sm_ready = t16_probe_sm_ready;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T16-3 ctrl init");
+        uint64_t lid = 0ULL;
+        struct cam_prov_snapshot snap;
+        int rc = cam_prov_ctrl_acquire(&ctrl, "t16_die", &lid, &snap);
+        bool spawned_provider = false;
+        for (size_t i = 0; i < sctx.base.proc_cnt; i++) {
+            if (sctx.base.procs[i].slot == CAM_SLOT_PROVIDER ||
+                sctx.base.procs[i].slot == CAM_SLOT_ALLOCATOR) {
+                spawned_provider = true;
+            }
+        }
+        CHECK(rc == -ECHILD && lid == 0ULL && !spawned_provider &&
+              snap.resident_procs == 0u && !snap.binderfs_mounted,
+              "T16-3 early SM death during barrier aborts -ECHILD without spawning allocator/provider -> resident=0");
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&sctx.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* T16-4: Tier 1A barrier upper bound cap (<=250ms, never hangs) + 1ms tail-poll epoll trim */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t16_cap_tail", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, true);
+        cfg.isolate_mount_ns = false;
+        cfg.vndservicemanager_bin[0] = '\0';
+        cfg.probe_interval_ms = 25u;
+
+        struct t16_sm_barrier_ctx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        mock_env_init(&sctx.base);
+        sctx.always_eagain = true;
+        sctx.base.probe_ready_after = 2;
+
+        struct cam_prov_sys_ops ops = make_mock_ops();
+        ops.spawn_service = t16_spawn_spy;
+        ops.sleep_ms = t16_sleep_spy;
+        ops.probe_sm_ready = t16_probe_sm_ready;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T16-4 ctrl init");
+        uint64_t t0 = sctx.base.clock_ms;
+        uint64_t lid = 0ULL;
+        bool pending = false;
+        struct cam_prov_snapshot snap;
+        CHECK(cam_prov_ctrl_begin_acquire_nb(&ctrl, "t16_cap", false, &lid, &pending, &snap) == 0 && pending,
+              "T16-4 begin_acquire_nb bounded by SM barrier cap and enters STARTING");
+        uint64_t barrier_dt = sctx.base.clock_ms - t0;
+        CHECK(barrier_dt >= CAM_PROV_SM_READY_TIMEOUT_MS && barrier_dt <= CAM_PROV_SM_READY_TIMEOUT_MS + 10ULL,
+              "T16-4 SM barrier respects exact 250ms upper bound cap without hanging");
+
+        /* Advance 25ms -> prov becomes ready (probe #2) -> recommended epoll timeout drops to 1ms! */
+        sctx.base.clock_ms += 25ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        CHECK(cam_prov_ctrl_recommended_epoll_timeout_ms(&ctrl) == 1,
+              "T16-4 Tier 1A tail-poll trim recommends 1ms epoll timeout after prov_ready");
+        /* Simulate bg NOT ready on immediate +1ms probe: timeout MUST return to 25ms (zero 1000Hz busy-spin!) */
+        sctx.base.probe_ready_after = sctx.base.probe_calls + 2;
+        sctx.base.clock_ms += 1ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        CHECK(cam_prov_ctrl_recommended_epoll_timeout_ms(&ctrl) == 25,
+              "T16-4 unready aux service returns epoll timeout to 25ms (zero 1000Hz busy-spin)");
+        /* Next +25ms probe makes bg ready -> drops back to 1ms for pp -> +1ms READY! */
+        sctx.base.clock_ms += 25ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        CHECK(cam_prov_ctrl_recommended_epoll_timeout_ms(&ctrl) == 1,
+              "T16-4 tail-poll drops to 1ms again immediately when bg transitions ready");
+        sctx.base.clock_ms += 1ULL;
+        (void)cam_prov_ctrl_tick(&ctrl);
+        cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+        CHECK(snap.state == CAM_PROV_STATE_READY,
+              "T16-4 Tier 1A tail-poll completed bg+pp cleanly without busy-spin");
+
+        (void)cam_prov_ctrl_reclaim_now(&ctrl, true);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&sctx.base);
+        cleanup_fake_assets(&a);
+    }
+
+    /* T16-5: Tier 3 PREWARM hard TTL clamp [200,1500]ms, anti-extension, 1.5s A10 reclaim -> resident=0,
+     *        and formal ACQUIRE coalesced zero-cold-start takeover (over real SOCK_SEQPACKET server!) */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t16_prewarm", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false;
+        cfg.idle_timeout_ms = 5000u;
+
+        struct mock_env m;
+        mock_env_init(&m);
+        m.probe_ready_after = 1;
+        struct cam_prov_sys_ops ops = make_mock_ops();
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &m) == 0, "T16-5 ctrl init");
+
+        int lfd = cam_prov_open_listen_socket(a.sock, false);
+        CHECK(lfd >= 0, "T16-5 open listen sock");
+        struct cam_prov_sock_server srv;
+        CHECK(cam_prov_sock_server_init(&srv, &ctrl, lfd, true, a.sock) == 0, "T16-5 srv init");
+
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", a.sock);
+
+        /* Helper lambda-style macro via inline send/poll/recv */
+        char resp[256];
+        /* 5a. Invalid non-numeric TTL rejected with -22 and 0 procs spawned */
+        {
+            int c = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            CHECK(c >= 0 && connect(c, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T16-5a connect");
+            (void)send(c, "PREWARM bogus face_pickup", 25, MSG_NOSIGNAL);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            memset(resp, 0, sizeof(resp));
+            ssize_t rn = recv(c, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+            close(c);
+            struct cam_prov_snapshot sn;
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(rn > 0 && strstr(resp, "ERR -22") != NULL && sn.resident_procs == 0u,
+                  "T16-5a non-numeric PREWARM ttl rejected Fail-Closed with resident=0");
+        }
+
+        /* 5b. Client requests huge 999999ms TTL -> server HARD-CLAMPS to 1500ms!
+         *     Disconnect client -> prewarm stays active; repeat PREWARM at +1000ms does NOT extend deadline;
+         *     at +1500ms tick forces A10 reclaim -> IDLE resident=0 binderfs=0! */
+        {
+            uint64_t t_pw = m.clock_ms;
+            int c = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            CHECK(c >= 0 && connect(c, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T16-5b connect");
+            (void)send(c, "PREWARM 999999 face_pickup", 26, MSG_NOSIGNAL);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            memset(resp, 0, sizeof(resp));
+            ssize_t rn = recv(c, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+            close(c);
+            /* Disconnect of PREWARM client must NOT prematurely kill prewarm */
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            struct cam_prov_snapshot sn;
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(rn > 0 && strstr(resp, "OK READY prewarm=1 ttl=1500") != NULL &&
+                  sn.prewarm_active && sn.active_leases == 0u && sn.resident_procs > 0u &&
+                  sn.prewarm_deadline_ms == t_pw + 1500ULL,
+                  "T16-5b PREWARM 999999 hard-clamped to 1500ms and survives client disconnect");
+            CHECK(cam_prov_ctrl_recommended_epoll_timeout_ms(&ctrl) <= 25,
+                  "T16-5b active PREWARM tightens epoll timeout <= 25ms");
+
+            /* Repeat PREWARM at +1000ms MUST NOT extend prewarm_deadline_ms! */
+            m.clock_ms = t_pw + 1000ULL;
+            int c2 = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            CHECK(c2 >= 0 && connect(c2, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T16-5b repeat connect");
+            (void)send(c2, "PREWARM 1500 face_pickup", 24, MSG_NOSIGNAL);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            memset(resp, 0, sizeof(resp));
+            rn = recv(c2, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+            close(c2);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(rn > 0 && strstr(resp, "ttl=500") != NULL && sn.prewarm_deadline_ms == t_pw + 1500ULL,
+                  "T16-5b repeat PREWARM never extends deadline past original 1500ms hard cap");
+
+            /* At +1499ms still warm; at +1500ms forced A10 reclaim -> IDLE resident=0 binderfs=0! */
+            m.clock_ms = t_pw + 1499ULL;
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(sn.prewarm_active && sn.resident_procs > 0u, "T16-5b still warm at +1499ms");
+
+            m.clock_ms = t_pw + 1500ULL;
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(sn.state == CAM_PROV_STATE_IDLE && !sn.prewarm_active &&
+                  sn.resident_procs == 0u && !sn.binderfs_mounted &&
+                  sn.reclaim_count == 1ULL && sn.prewarm_expired_reclaim_count == 1ULL,
+                  "T16-5b PREWARM 1500ms expiry forced A10 reclaim -> IDLE resident=0 binderfs=0 (no backoff)");
+        }
+
+        /* 5c. Sub-minimum TTL (50ms) clamps to 200ms AND STARTING-state expiry forces A10 reclaim! */
+        {
+            m.probe_ready_after = 99; /* hold in STARTING */
+            m.probe_calls = 0;
+            uint64_t t_pw = m.clock_ms;
+            int c = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            CHECK(c >= 0 && connect(c, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T16-5c connect");
+            (void)send(c, "PREWARM 50 face_pickup", 22, MSG_NOSIGNAL);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            memset(resp, 0, sizeof(resp));
+            ssize_t rn = recv(c, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+            close(c);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            struct cam_prov_snapshot sn;
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(rn > 0 && strstr(resp, "OK PREWARMING ttl=200") != NULL &&
+                  sn.state == CAM_PROV_STATE_STARTING && sn.prewarm_active &&
+                  sn.prewarm_deadline_ms == t_pw + 200ULL,
+                  "T16-5c PREWARM 50 clamped to 200ms and holds STARTING");
+
+            m.clock_ms = t_pw + 200ULL;
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(sn.state == CAM_PROV_STATE_IDLE && !sn.prewarm_active &&
+                  sn.resident_procs == 0u && !sn.binderfs_mounted &&
+                  sn.prewarm_expired_reclaim_count == 2ULL,
+                  "T16-5c PREWARM expiry during STARTING forced A10 reclaim -> IDLE resident=0 binderfs=0");
+        }
+
+        /* 5d. PREWARM -> formal ACQUIRE coalesced takeover (zero second cold start, clears prewarm timer) */
+        {
+            m.probe_ready_after = 1;
+            m.probe_calls = 0;
+            uint64_t starts_before = 0ULL;
+            struct cam_prov_snapshot sn;
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            starts_before = sn.start_count;
+
+            uint64_t t_pw = m.clock_ms;
+            int cp = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            CHECK(cp >= 0 && connect(cp, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T16-5d prewarm connect");
+            (void)send(cp, "PREWARM 1500 face_pickup", 24, MSG_NOSIGNAL);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            memset(resp, 0, sizeof(resp));
+            ssize_t rn = recv(cp, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+            close(cp);
+            CHECK(rn > 0 && strstr(resp, "OK READY prewarm=1 ttl=1500") != NULL, "T16-5d prewarm ready");
+
+            /* Formal ACQUIRE arrives at +400ms -> zero-cold-start coalesced takeover! */
+            m.clock_ms = t_pw + 400ULL;
+            int ca = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            CHECK(ca >= 0 && connect(ca, (struct sockaddr *)&addr, sizeof(addr)) == 0, "T16-5d acquire connect");
+            (void)send(ca, "ACQUIRE face_auth", 17, MSG_NOSIGNAL);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            memset(resp, 0, sizeof(resp));
+            rn = recv(ca, resp, sizeof(resp) - 1u, MSG_DONTWAIT);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(rn > 0 && strstr(resp, "OK READY lease=") != NULL &&
+                  !sn.prewarm_active && sn.active_leases == 1u &&
+                  sn.start_count == starts_before + 1ULL &&
+                  sn.prewarm_coalesced_count == 1ULL,
+                  "T16-5d formal ACQUIRE coalesced onto PREWARM with zero second cold start");
+
+            /* Advance past old +1500ms prewarm deadline -> formal lease stays alive! */
+            m.clock_ms = t_pw + 2500ULL;
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(sn.state == CAM_PROV_STATE_READY && sn.active_leases == 1u && sn.resident_procs > 0u,
+                  "T16-5d formal lease survives past original prewarm deadline");
+
+            /* Close formal client + advance idle_timeout_ms -> cleanly reclaims to resident=0 */
+            close(ca);
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            m.clock_ms += 5000ULL;
+            (void)cam_prov_sock_server_poll_once(&srv, 0);
+            cam_prov_ctrl_get_snapshot(&ctrl, &sn);
+            CHECK(sn.state == CAM_PROV_STATE_IDLE && sn.resident_procs == 0u && !sn.binderfs_mounted,
+                  "T16-5d formal lease release cleanly reclaims to IDLE resident=0 binderfs=0");
+        }
+
+        cam_prov_sock_server_close(&srv);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&m);
+        cleanup_fake_assets(&a);
+    }
+
+    /* T16-6: Barrier concurrency & edge hardening:
+     *   6a. Concurrent RECLAIM FORCE + gen2 PREWARM during gen1 wait_sm_ready_locked MUST NOT clobber gen2
+     *   6b. Repeat PREWARM arriving during STARTING after deadline expired forces immediate A10 reclaim
+     *   6c. -EACCES from probe_sm_ready fails fast in 1 probe (0ms wasted wait) */
+    {
+        struct fake_assets a;
+        setup_fake_assets(&a, td, "t16_races", false);
+        struct cam_prov_config cfg;
+        populate_cfg_from_assets(&cfg, &a, false);
+        cfg.isolate_mount_ns = false;
+
+        struct t16_sm_barrier_ctx sctx;
+        memset(&sctx, 0, sizeof(sctx));
+        mock_env_init(&sctx.base);
+        sctx.base.probe_ready_after = 1;
+
+        struct cam_prov_sys_ops ops = make_mock_ops();
+        ops.spawn_service = t16_spawn_spy;
+        ops.sleep_ms = t16_sleep_spy;
+        ops.probe_sm_ready = t16_probe_sm_ready;
+
+        struct cam_prov_ctrl ctrl;
+        CHECK(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &sctx) == 0, "T16-6 ctrl init");
+
+        /* 6a: Re-entrant RECLAIM FORCE + gen2 PREWARM during gen1 barrier */
+        sctx.reclaim_and_restart_ctrl = &ctrl;
+        uint32_t clamped1 = 0u;
+        bool rdy1 = false;
+        struct cam_prov_snapshot sn1;
+        int rc1 = cam_prov_ctrl_prewarm_nb(&ctrl, 1500u, "gen1_race", &clamped1, &rdy1, &sn1);
+        struct cam_prov_snapshot sn_after;
+        cam_prov_ctrl_get_snapshot(&ctrl, &sn_after);
+        CHECK(rc1 == -ECANCELED && sctx.reclaimed_and_restarted &&
+              sn_after.prewarm_active && sn_after.state == CAM_PROV_STATE_READY &&
+              sn_after.resident_procs > 0u,
+              "T16-6a gen1 barrier cancellation NEVER clobbered gen2 prewarm_active or killed gen2 stack");
+        CHECK(cam_prov_ctrl_reclaim_now(&ctrl, true) == 0, "T16-6a reclaim gen2");
+
+        /* 6b: Expired PREWARM during STARTING forces immediate A10 reclaim on repeat PREWARM */
+        sctx.reclaim_and_restart_ctrl = NULL;
+        sctx.base.probe_ready_after = 99;
+        sctx.base.probe_calls = 0;
+        uint64_t t_st = sctx.base.clock_ms;
+        CHECK(cam_prov_ctrl_prewarm_nb(&ctrl, 200u, "st_exp", &clamped1, &rdy1, &sn1) == 0 &&
+              !rdy1 && sn1.state == CAM_PROV_STATE_STARTING && sn1.prewarm_active,
+              "T16-6b PREWARM 200 entered STARTING");
+        sctx.base.clock_ms = t_st + 250ULL;
+        int rc_rep = cam_prov_ctrl_prewarm_nb(&ctrl, 1500u, "st_rep", &clamped1, &rdy1, &sn1);
+        cam_prov_ctrl_get_snapshot(&ctrl, &sn_after);
+        CHECK(rc_rep == -EAGAIN && sn_after.state == CAM_PROV_STATE_IDLE &&
+              !sn_after.prewarm_active && sn_after.resident_procs == 0u && !sn_after.binderfs_mounted,
+              "T16-6b repeat PREWARM on expired STARTING forced A10 reclaim -> IDLE resident=0");
+
+        /* 6c: -EACCES probe_sm_ready fails fast (1 probe, 0 sleeps) */
+        sctx.return_eacces = true;
+        sctx.binder_probes = 0;
+        sctx.sleep_calls = 0;
+        sctx.base.probe_ready_after = 1;
+        sctx.base.probe_calls = 0;
+        uint64_t lid = 0ULL;
+        CHECK(cam_prov_ctrl_acquire(&ctrl, "t16_eacces", &lid, &sn1) == 0 && lid > 0ULL &&
+              sctx.binder_probes == 1 && sctx.sleep_calls == 0,
+              "T16-6c -EACCES from probe_sm_ready failed fast in 1 probe with 0ms sleep");
+        CHECK(cam_prov_ctrl_release(&ctrl, lid) == 0, "T16-6c release");
+        (void)cam_prov_ctrl_reclaim_now(&ctrl, true);
+        cam_prov_ctrl_destroy(&ctrl);
+        mock_env_destroy(&sctx.base);
+        cleanup_fake_assets(&a);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    int cm = maybe_run_pdeathsig_child_mode(argc, argv);
+    if (cm >= 0) return cm;
+    int cm2 = maybe_run_core_limit_child_mode(argc, argv);
+    if (cm2 >= 0) return cm2;
     const char *base = (argc > 1 && argv[1][0]) ? argv[1] : ".";
     const char *bsp_root = (argc > 2 && argv[2][0]) ? argv[2] : "";
     char td[96];
@@ -2018,6 +4589,12 @@ int main(int argc, char **argv)
     test_t8_orphan_reclaim_detached_send_fail_and_cmd_validation(td);
     test_t9_stale_peer_lease_flush_recovery_dup_acq_backoff_and_framing(td);
     test_t10_p0_p1_p2_hardening_and_real_os_noninstant_exit(td);
+    test_t11_b000028_exit_code_logging_and_vndsm_symlink(td);
+    test_t12_b000030_d1_eperm_failclosed_and_cgroup_sweep(td);
+    test_t13_b000033_d1_gcb_service_lifecycle(td);
+    test_t14_b000036_p0_2_rlimit_health_and_backoff(td);
+    test_t15_b000041_t4_exif_tz_and_sdsr_version_sync(td);
+    test_t16_b000046_r10_tier1a_and_prewarm(td);
     int fd1 = count_open_fds();
     int fd_delta = (fd0 >= 0 && fd1 >= 0) ? (fd1 - fd0) : -1;
     (void)rmdir(td);

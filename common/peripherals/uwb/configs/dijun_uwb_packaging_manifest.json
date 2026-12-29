@@ -1,0 +1,100 @@
+{
+  "schema_version": "dijun-uwb-packaging/v1",
+  "module": "bsp/peripherals/uwb",
+  "errno13_root_cause": {
+    "symptom": "hilog_diag.log: Failed to generate dict: stat fail, elfPath is /vendor/bin/dijun_uwb_bridge, errno is 13; sh ls: Permission denied",
+    "verified_vendor_mode": "0755",
+    "verified_vendor_uid_gid": "0:2000 (root:shell)",
+    "verified_selinux_label": "u:object_r:dijun_sidecar_exec:s0",
+    "actual_cause": "dijun_sidecar_exec lacks hilogd_40 file {getattr map open read} in base vendor_common.cil (causing hilogd dict stat errno=13 across 20+ dijun_* binaries); sh ls Permission denied is expected domain.te:172 develop_domain isolation against non-exec_attr types",
+    "live_spawn_followup": "dijun_sidecar_init.c:6581 checks access(/vendor/bin/dijun_uwb_bridge, X_OK) && access(/dev/sr200, F_OK); re-verify /dev/sr200 node presence on next live window"
+  },
+  "sysfs_contract": {
+    "path": "/sys/uwb/uwb_chip_type",
+    "mode": "0444",
+    "owner": "root:root",
+    "default_value": "rszn",
+    "trailing_newline": false,
+    "module_param": "chip_type",
+    "lifecycle": "registered after sr200_probe() succeeds, removed symmetrically in sr200_remove()",
+    "reason": "HarmonyOS .130 libuwb_service_impl.z.so::GetUwbChipType() freads up to 16 bytes and matches std::map {'wszj':101,'rszn':102} without trimming newline"
+  },
+  "ese_cold_reset_contract": {
+    "sr200_ioctl_return": "-EOPNOTSUPP",
+    "kernel_filp_open_removed": true,
+    "proxy_path": "privileged host userspace dijun_uwb_bridge -> nfc.v1 serialized proxy",
+    "reason": "Preserves SELinux/mount-ns isolation under Enforcing=1; dijun_anco_s4b_uwb_ese never touches /dev/nxp-nci"
+  },
+  "entries": [
+    {
+      "path": "/vendor/bin/dijun_uwb_bridge",
+      "kind": "file",
+      "mode": "0755",
+      "uid": 0,
+      "gid": 2000,
+      "secon": "u:object_r:dijun_sidecar_exec:s0"
+    },
+    {
+      "path": "/vendor/bin/dijun_uwb_ble_wake",
+      "kind": "file",
+      "mode": "0755",
+      "uid": 0,
+      "gid": 1000,
+      "secon": "u:object_r:dijun_sidecar_exec:s0",
+      "notes": "Zero /dev/dijun_rekernel_hmos open (MOD11-W6 single-consumer law); production defaults to anco_freezer.sock UDS THAW delegation (no ohsw_file write perm required); explicit --enable-lease-file enforces P1-06 boot_id= + flock contract"
+    },
+    {
+      "path": "/vendor/etc/uwb/ble_wake_whitelist.json",
+      "kind": "file",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "secon": "u:object_r:dijun_sidecar_file:s0"
+    },
+    {
+      "path": "/vendor/lib64/libuwb_interface_service_1.0.z.so",
+      "kind": "file",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "secon": "u:object_r:vendor_lib_file:s0"
+    },
+    {
+      "path": "/vendor/lib64/libuwb_driver.z.so",
+      "kind": "file",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "secon": "u:object_r:vendor_lib_file:s0"
+    },
+    {
+      "path": "/vendor/etc/init/uwb_host.cfg",
+      "kind": "file",
+      "mode": "0644",
+      "uid": 0,
+      "gid": 0,
+      "secon": "u:object_r:vendor_etc_file:s0"
+    },
+    {
+      "path": "/dev/unix/socket/dijun/uwb.v1",
+      "kind": "sock_file",
+      "mode": "0660",
+      "uid": 0,
+      "gid": 1000,
+      "secon": "u:object_r:dijun_sidecar_socket:s0"
+    },
+    {
+      "path": "/dev/sr200",
+      "kind": "chr_file",
+      "mode": "0660",
+      "uid": 0,
+      "gid": 1000,
+      "secon": "u:object_r:dijun_uwb_sr200_device:s0"
+    }
+  ],
+  "selinux_deltas": [
+    "configs/mod11_w123_selinux_delta.cil",
+    "configs/w4_uwb_bridge_exec_and_sysfs_selinux_delta.cil",
+    "configs/w4_uwb_sr200_device_s4b_addon.cil"
+  ]
+}

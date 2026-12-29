@@ -78,6 +78,9 @@ typedef struct {
     dijun_socperf_scene_t last_scene;
     uint32_t last_seq;
     bool has_last_seq;
+    bool last_therm_clamped;
+    int last_therm_clamp_level;
+    uint64_t last_clamped_rx_pkts;
 
     uint64_t rx_packets_ok;
     uint64_t rx_batches;

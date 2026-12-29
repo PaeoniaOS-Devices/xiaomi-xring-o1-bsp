@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "description": "User-configurable BLE car-key wake whitelist for PaeoniaFusion and Re-Kernel coordination",
+  "rules": [
+    {
+      "label": "iccoa2_adv",
+      "uuid": "0xFCD0",
+      "pkg": "com.xiaomi.digitalkey",
+      "enabled": true,
+      "lease_ms": 5000,
+      "cooldown_ms": 2000,
+      "burst_allow": 3,
+      "max_backoff_ms": 60000
+    },
+    {
+      "label": "iccoa2_gatt",
+      "uuid": "0xFCD1",
+      "pkg": "com.xiaomi.digitalkey",
+      "enabled": true,
+      "lease_ms": 5000,
+      "cooldown_ms": 2000,
+      "burst_allow": 3,
+      "max_backoff_ms": 60000
+    },
+    {
+      "label": "ccc3_adv",
+      "uuid": "5810bbc0-b499-11e9-a2a3-2a2ae2dbcce4",
+      "pkg": "com.xiaomi.digitalkey",
+      "enabled": true,
+      "lease_ms": 5000,
+      "cooldown_ms": 2000,
+      "burst_allow": 3,
+      "max_backoff_ms": 60000
+    },
+    {
+      "label": "ccc3_gatt",
+      "uuid": "0xFFF5",
+      "pkg": "com.xiaomi.digitalkey",
+      "enabled": true,
+      "lease_ms": 5000,
+      "cooldown_ms": 2000,
+      "burst_allow": 3,
+      "max_backoff_ms": 60000
+    },
+    {
+      "label": "xiaomi_auto_ble",
+      "uuid": "0xFCD0",
+      "pkg": "com.xiaomi.auto",
+      "enabled": true,
+      "lease_ms": 5000,
+      "cooldown_ms": 2000,
+      "burst_allow": 3,
+      "max_backoff_ms": 60000
+    }
+  ]
+}

@@ -445,6 +445,53 @@ static void test_t3_uwb_coldboot_and_sidecar_mounts(const char *root)
     assert(strstr(ov_opts, uwb_odm) != nullptr);
 
     /* 3b. SR200 Cold-Start HBCI Firmware Download -> UCI_STATE=READY over OHOS HDI */
+    /* First verify BUG-UWB-3E Fail-Closed when firmware .so is missing */
+    {
+        struct uwb_transport fc_tr;
+        uwb_init_mock_transport(&fc_tr, true);
+        uwb_mock_set_coldboot_needed(&fc_tr, true);
+        char fc_sock[PATH_MAX];
+        char fc_missing[PATH_MAX];
+        snprintf(fc_sock, sizeof(fc_sock), "%s/uwb_fc.v1", root);
+        snprintf(fc_missing, sizeof(fc_missing), "%s/no_such_fw.so", root);
+        struct dijun_uwb_server_cfg fc_cfg;
+        memset(&fc_cfg, 0, sizeof(fc_cfg));
+        fc_cfg.sock_path = fc_sock;
+        fc_cfg.fw_so_path = fc_missing;
+        fc_cfg.mock_mode = true;
+        fc_cfg.allow_self_uid = true;
+        fc_cfg.failsafe_timeout_ms = 50;
+        fc_cfg.external_transport = &fc_tr;
+        struct dijun_uwb_server *fc_srv = dijun_uwb_server_create(&fc_cfg);
+        assert(fc_srv != nullptr);
+        pthread_t fc_th;
+        assert(pthread_create(&fc_th, nullptr, uwb_server_thread, fc_srv) == 0);
+        setenv("DIJUN_UWB_SOCK_PATH", fc_sock, 1);
+        auto *fc_hdi = UwbInterfaceImplGetInstance();
+        assert(fc_hdi != nullptr);
+        OHOS::sptr<TestUwbCallback> fc_cb(new TestUwbCallback());
+        assert(fc_hdi->Open(fc_cb) < 0);
+        UwbInterfaceImplRelease(fc_hdi);
+        dijun_uwb_server_request_stop(fc_srv);
+        pthread_join(fc_th, nullptr);
+        dijun_uwb_server_destroy(fc_srv);
+        uwb_free_mock_transport(&fc_tr);
+    }
+
+    /* Build a synthetic host test .so with heliosA1V2EncryptedProdFwImage for HBCI mock test */
+    char test_fw_src[PATH_MAX], test_fw_so[PATH_MAX], build_cmd[PATH_MAX * 3];
+    snprintf(test_fw_src, sizeof(test_fw_src), "%s/mock_sr200_fw.c", root);
+    snprintf(test_fw_so, sizeof(test_fw_so), "%s/mock_sr200_fw.so", root);
+    FILE *fwfp = fopen(test_fw_src, "w");
+    assert(fwfp != nullptr);
+    fprintf(fwfp,
+            "#include <stdint.h>\n"
+            "const uint8_t heliosA1V2EncryptedProdFwImage[128] = { 0xA5, 0x5A, 0x01, 0x02 };\n"
+            "const uint32_t heliosA1V2EncryptedProdFwImageLen = 128u;\n");
+    fclose(fwfp);
+    snprintf(build_cmd, sizeof(build_cmd), "clang -shared -fPIC -O2 '%s' -o '%s'", test_fw_src, test_fw_so);
+    assert(system(build_cmd) == 0);
+
     struct uwb_transport mock_tr;
     uwb_init_mock_transport(&mock_tr, true);
     uwb_mock_set_coldboot_needed(&mock_tr, true);
@@ -454,6 +501,7 @@ static void test_t3_uwb_coldboot_and_sidecar_mounts(const char *root)
     struct dijun_uwb_server_cfg cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.sock_path = uwb_sock;
+    cfg.fw_so_path = test_fw_so;
     cfg.mock_mode = true;
     cfg.allow_self_uid = true;
     cfg.failsafe_timeout_ms = 50;
@@ -567,7 +615,13 @@ int main(int argc, char **argv)
     int fd_before = count_open_fds();
     assert(fd_before >= 0);
 
-    char tmpl[] = "/tmp/postw48_nfc_ese_uwb_XXXXXX";
+    const char *env_tmp = std::getenv("DIJUN_TEST_TMPDIR");
+    char tmpl[PATH_MAX];
+    if (env_tmp && env_tmp[0] == '/') {
+        snprintf(tmpl, sizeof(tmpl), "%s/postw48_nfc_ese_uwb_XXXXXX", env_tmp);
+    } else {
+        snprintf(tmpl, sizeof(tmpl), "./postw48_nfc_ese_uwb_XXXXXX");
+    }
     char *root = mkdtemp(tmpl);
     assert(root != nullptr);
 

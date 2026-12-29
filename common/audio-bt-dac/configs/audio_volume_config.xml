@@ -1,0 +1,828 @@
+<?xml version="1.0" encoding="utf-8"?>
+<audio_volume_config>
+  <!-- b000030 T3: OS4-aligned single-layer speaker volume curves (-45 dB..0 dB;
+       60:-16.50 / 66:-14.00 / 73:-11.50 / 80:-8.50 / 86:-5.75 / 93:-2.75 / 100:0.00 dB
+       paired with permanent cavity anti-resonance EQ, lowered dyn_peq/lookahead thresholds,
+       and CS35L43 post-DSP1 Digital PCM Volume 397/389 + Amp Gain 18/18), all 16 stream types,
+       idx="0" anchors, bluetooth_nearlink on RING, and explicit minidx/maxidx/defaultidx. -->
+  <volume_type type="VOICE_CALL" minidx="1" maxidx="15" defaultidx="7">
+    <volumecurve deviceClass="headset" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-3000"/>
+      <point idx="6" decibel="-2800"/>
+      <point idx="13" decibel="-2600"/>
+      <point idx="20" decibel="-2400"/>
+      <point idx="26" decibel="-2200"/>
+      <point idx="33" decibel="-2000"/>
+      <point idx="40" decibel="-1800"/>
+      <point idx="47" decibel="-1600"/>
+      <point idx="53" decibel="-1400"/>
+      <point idx="60" decibel="-1200"/>
+      <point idx="67" decibel="-1000"/>
+      <point idx="74" decibel="-800"/>
+      <point idx="80" decibel="-600"/>
+      <point idx="87" decibel="-400"/>
+      <point idx="94" decibel="-200"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-3000"/>
+      <point idx="6" decibel="-2800"/>
+      <point idx="13" decibel="-2600"/>
+      <point idx="20" decibel="-2400"/>
+      <point idx="26" decibel="-2200"/>
+      <point idx="33" decibel="-2000"/>
+      <point idx="40" decibel="-1800"/>
+      <point idx="47" decibel="-1600"/>
+      <point idx="53" decibel="-1400"/>
+      <point idx="60" decibel="-1200"/>
+      <point idx="67" decibel="-1000"/>
+      <point idx="74" decibel="-800"/>
+      <point idx="80" decibel="-600"/>
+      <point idx="87" decibel="-400"/>
+      <point idx="94" decibel="-200"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-3000"/>
+      <point idx="6" decibel="-2800"/>
+      <point idx="13" decibel="-2600"/>
+      <point idx="20" decibel="-2400"/>
+      <point idx="26" decibel="-2200"/>
+      <point idx="33" decibel="-2000"/>
+      <point idx="40" decibel="-1800"/>
+      <point idx="47" decibel="-1600"/>
+      <point idx="53" decibel="-1400"/>
+      <point idx="60" decibel="-1200"/>
+      <point idx="67" decibel="-1000"/>
+      <point idx="74" decibel="-800"/>
+      <point idx="80" decibel="-600"/>
+      <point idx="87" decibel="-400"/>
+      <point idx="94" decibel="-200"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="RING" minidx="0" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="1" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="1" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="bluetooth_nearlink" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="1" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="MUSIC" minidx="0" maxidx="15" defaultidx="5">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="5">
+      <point idx="0" decibel="-6600"/>
+      <point idx="1" decibel="-6600"/>
+      <point idx="6" decibel="-6000"/>
+      <point idx="13" decibel="-5400"/>
+      <point idx="20" decibel="-4800"/>
+      <point idx="26" decibel="-4300"/>
+      <point idx="33" decibel="-3800"/>
+      <point idx="40" decibel="-3300"/>
+      <point idx="46" decibel="-2900"/>
+      <point idx="53" decibel="-2500"/>
+      <point idx="60" decibel="-2100"/>
+      <point idx="66" decibel="-1750"/>
+      <point idx="73" decibel="-1400"/>
+      <point idx="80" decibel="-1050"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-500"/>
+      <point idx="100" decibel="-400"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="5">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-6600"/>
+      <point idx="1" decibel="-6600"/>
+      <point idx="6" decibel="-6000"/>
+      <point idx="13" decibel="-5400"/>
+      <point idx="20" decibel="-4800"/>
+      <point idx="26" decibel="-4300"/>
+      <point idx="33" decibel="-3800"/>
+      <point idx="40" decibel="-3300"/>
+      <point idx="46" decibel="-2900"/>
+      <point idx="53" decibel="-2500"/>
+      <point idx="60" decibel="-2100"/>
+      <point idx="66" decibel="-1750"/>
+      <point idx="73" decibel="-1400"/>
+      <point idx="80" decibel="-1050"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="ALARM" minidx="1" maxidx="15" defaultidx="7">
+    <volumecurve deviceClass="headset" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4950"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4950"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="VOICE_ASSISTANT" minidx="1" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="1" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-5450"/>
+      <point idx="6" decibel="-5000"/>
+      <point idx="13" decibel="-4600"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3600"/>
+      <point idx="33" decibel="-3200"/>
+      <point idx="40" decibel="-2800"/>
+      <point idx="46" decibel="-2400"/>
+      <point idx="53" decibel="-2000"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1350"/>
+      <point idx="73" decibel="-1050"/>
+      <point idx="80" decibel="-800"/>
+      <point idx="86" decibel="-480"/>
+      <point idx="93" decibel="-240"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="1" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="1" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-5450"/>
+      <point idx="6" decibel="-5000"/>
+      <point idx="13" decibel="-4600"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3600"/>
+      <point idx="33" decibel="-3200"/>
+      <point idx="40" decibel="-2800"/>
+      <point idx="46" decibel="-2400"/>
+      <point idx="53" decibel="-2000"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1350"/>
+      <point idx="73" decibel="-1050"/>
+      <point idx="80" decibel="-800"/>
+      <point idx="86" decibel="-480"/>
+      <point idx="93" decibel="-240"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="ACCESSIBILITY" minidx="1" maxidx="15" defaultidx="5">
+    <volumecurve deviceClass="headset" minidx="1" maxidx="15" defaultidx="5">
+      <point idx="0" decibel="-5800"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="60" decibel="-1700"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="1" maxidx="15" defaultidx="5">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="1" maxidx="15" defaultidx="5">
+      <point idx="0" decibel="-5800"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="60" decibel="-1700"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="ULTRASONIC" minidx="0" maxidx="15" defaultidx="15">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="15">
+      <point idx="0" decibel="-2700"/>
+      <point idx="33" decibel="-1800"/>
+      <point idx="66" decibel="-900"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="15">
+      <point idx="0" decibel="-2700"/>
+      <point idx="33" decibel="-1800"/>
+      <point idx="66" decibel="-900"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="15">
+      <point idx="0" decibel="-2700"/>
+      <point idx="33" decibel="-1800"/>
+      <point idx="66" decibel="-900"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="APP" minidx="0" maxidx="100" defaultidx="100">
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="100" defaultidx="100">
+      <point idx="0" decibel="-6000"/>
+      <point idx="15" decibel="-4800"/>
+      <point idx="35" decibel="-2400"/>
+      <point idx="60" decibel="-1200"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="100" defaultidx="100">
+      <point idx="0" decibel="-4500"/>
+      <point idx="15" decibel="-3750"/>
+      <point idx="35" decibel="-2750"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="headset" minidx="0" maxidx="100" defaultidx="100">
+      <point idx="0" decibel="-6000"/>
+      <point idx="15" decibel="-4800"/>
+      <point idx="35" decibel="-2400"/>
+      <point idx="60" decibel="-1200"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="SYSTEM" minidx="0" maxidx="15" defaultidx="7">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="NOTIFICATION" minidx="0" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="SPEECH" minidx="1" maxidx="15" defaultidx="7">
+    <volumecurve deviceClass="headset" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="VOICE_MESSAGE" minidx="0" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="VOICE_RING" minidx="0" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4950"/>
+      <point idx="6" decibel="-4700"/>
+      <point idx="13" decibel="-4350"/>
+      <point idx="20" decibel="-4000"/>
+      <point idx="26" decibel="-3700"/>
+      <point idx="33" decibel="-3350"/>
+      <point idx="40" decibel="-3000"/>
+      <point idx="46" decibel="-2700"/>
+      <point idx="53" decibel="-2350"/>
+      <point idx="60" decibel="-2000"/>
+      <point idx="66" decibel="-1700"/>
+      <point idx="73" decibel="-1350"/>
+      <point idx="80" decibel="-1000"/>
+      <point idx="86" decibel="-700"/>
+      <point idx="93" decibel="-350"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="GAME" minidx="0" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-700"/>
+      <point idx="80" decibel="-600"/>
+      <point idx="86" decibel="-525"/>
+      <point idx="93" decibel="-450"/>
+      <point idx="100" decibel="-400"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="MOVIE" minidx="0" maxidx="15" defaultidx="6">
+    <volumecurve deviceClass="headset" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-700"/>
+      <point idx="80" decibel="-600"/>
+      <point idx="86" decibel="-525"/>
+      <point idx="93" decibel="-450"/>
+      <point idx="100" decibel="-400"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="0" maxidx="15" defaultidx="6">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_type type="NAVIGATION" minidx="1" maxidx="15" defaultidx="7">
+    <volumecurve deviceClass="headset" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="speaker" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4200"/>
+      <point idx="13" decibel="-3850"/>
+      <point idx="20" decibel="-3500"/>
+      <point idx="26" decibel="-3200"/>
+      <point idx="33" decibel="-2850"/>
+      <point idx="40" decibel="-2500"/>
+      <point idx="46" decibel="-2225"/>
+      <point idx="53" decibel="-1925"/>
+      <point idx="60" decibel="-1650"/>
+      <point idx="66" decibel="-1400"/>
+      <point idx="73" decibel="-1150"/>
+      <point idx="80" decibel="-850"/>
+      <point idx="86" decibel="-575"/>
+      <point idx="93" decibel="-275"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+    <volumecurve deviceClass="earpiece" minidx="1" maxidx="15" defaultidx="7">
+      <point idx="0" decibel="-4500"/>
+      <point idx="6" decibel="-4000"/>
+      <point idx="13" decibel="-3500"/>
+      <point idx="20" decibel="-3050"/>
+      <point idx="26" decibel="-2650"/>
+      <point idx="33" decibel="-2250"/>
+      <point idx="40" decibel="-1900"/>
+      <point idx="46" decibel="-1600"/>
+      <point idx="53" decibel="-1300"/>
+      <point idx="60" decibel="-1050"/>
+      <point idx="66" decibel="-825"/>
+      <point idx="73" decibel="-625"/>
+      <point idx="80" decibel="-450"/>
+      <point idx="86" decibel="-290"/>
+      <point idx="93" decibel="-140"/>
+      <point idx="100" decibel="0"/>
+    </volumecurve>
+  </volume_type>
+  <volume_fix type="LOWER_VOLUME_IN_CALL" enable="1">
+    <volume_type type="MUSIC" decibel="-6"/>
+    <volume_type type="SPEECH" decibel="-6"/>
+    <volume_type type="ALARM" decibel="-18"/>
+    <volume_type type="VOICE_MESSAGE" decibel="0"/>
+    <volume_type type="VOICE_RING" decibel="-18"/>
+    <volume_type type="RING" decibel="-18"/>
+    <volume_type type="NOTIFICATION" decibel="-18"/>
+    <volume_type type="SYSTEM" decibel="-18"/>
+    <volume_type type="GAME" decibel="-6"/>
+    <volume_type type="MOVIE" decibel="-6"/>
+    <volume_type type="NAVIGATION" decibel="-6"/>
+  </volume_fix>
+</audio_volume_config>

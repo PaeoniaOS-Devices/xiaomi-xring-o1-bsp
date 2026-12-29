@@ -30,6 +30,7 @@ extern "C" int dijun_vdi_get_virt_wb_cmdlist_pool_for_test(void);
 extern "C" uint32_t dijun_vdi_get_wb_plane_count_for_test(void);
 extern "C" void dijun_vdi_get_wb_plane_cmdlist_for_test(uint32_t idx, int *outHas, uint32_t *outProp);
 extern "C" void dijun_vdi_set_wb_plane_cmdlist_for_test(uint32_t idx, int hasNodeId, uint32_t propId);
+extern "C" struct dijun_vdi *dijun_vdi_get_kms_for_test(uint32_t devId);
 
 namespace {
 
@@ -300,8 +301,10 @@ void TestPeakHdr3200SpatialDapVividUltrahdrAndSdrProtection()
 	uint32_t l_hdr = MakeLayer(0, 3840, 2160, 0, 0, 1440, 3200, FMT_P010, 0, bh_hdr.p);
 	uint32_t l_ui  = MakeLayer(0, 1440, 400, 0, 100, 1440, 400, FMT_RGBA8888, 1, bh_sdr_ui.p);
 
-	/* (a) SpatialDap Vision dynamic metadata -> activates BOTH feat 27 (Peak HDR) AND feat 34 (SpatialDap Status),
+	/* (a) R4P10 P1-09: default-disabled mi_disp cmds 27/34 emit ZERO ioctls; with explicit
+	 *     opt-in + SDRBrightnessRatio (< 1.0), SpatialDap Vision activates BOTH feat 27 & feat 34
 	 *     and applies PrePQ TM SDR OETF clamp on co-existing l_ui! */
+	struct dijun_vdi *kms0 = dijun_vdi_get_kms_for_test(0u);
 	std::vector<int8_t> dyn_hdr_vsif(31, 0);
 	dyn_hdr_vsif[0] = static_cast<int8_t>(0x81u);
 	dyn_hdr_vsif[1] = 0x01;
@@ -313,15 +316,34 @@ void TestPeakHdr3200SpatialDapVividUltrahdrAndSdrProtection()
 	check(SetLayerPerFrameParameter(0, l_hdr, "SpatialDapVisionMetadata", dyn_hdr_vsif) == 0,
 	      "SetLayerPerFrameParameter(SpatialDapVisionMetadata)");
 
+	const int peakCallsDefault = g_mock.peak_hdr_ioctl_calls;
+	const int spatial_dapCallsDefault = g_mock.spatial_dap_status_ioctl_calls;
 	bool needFlush = false;
 	PrepareDisplayLayers(0, needFlush);
 	int32_t fence = -1;
+	check(Commit(0, fence) == 0, "Commit(SpatialDap Vision + SDR UI, default disabled)");
+	if (fence >= 0) (void)dijun_sys_close(fence);
+	DrainReleaseFences(0);
+	check(kms0 != nullptr && kms0->mi_disp_unverified_hdr_feat_enabled == 0u &&
+	      g_mock.peak_hdr_ioctl_calls == peakCallsDefault &&
+	      g_mock.spatial_dap_status_ioctl_calls == spatial_dapCallsDefault &&
+	      g_mock.peak_hdr_cur_val == 0 && g_mock.spatial_dap_status_cur_val == 0,
+	      "R4P10 P1-09: SpatialDap Vision emits ZERO mi_disp feat 27/34 ioctl by default");
+
+	dijun_vdi_set_mi_disp_hdr_feat_optin(kms0, 1);
+	const float sdrRatio = 0.6f;
+	std::vector<int8_t> sdrRatioBytes(sizeof(float));
+	std::memcpy(sdrRatioBytes.data(), &sdrRatio, sizeof(sdrRatio));
+	check(SetDisplayPerFrameParameter(0, "SDRBrightnessRatio", sdrRatioBytes) == 0,
+	      "SetDisplayPerFrameParameter(SDRBrightnessRatio=0.6)");
+	PrepareDisplayLayers(0, needFlush);
+	fence = -1;
 	check(Commit(0, fence) == 0, "Commit(SpatialDap Vision + SDR UI)");
 	if (fence >= 0) (void)dijun_sys_close(fence);
 	DrainReleaseFences(0);
 
 	check(g_mock.peak_hdr_cur_val == 1 && g_mock.spatial_dap_status_cur_val == 1,
-	      "SpatialDap Vision Commit enables mi_disp feat 27=1 AND feat 34=1");
+	      "SpatialDap Vision Commit enables mi_disp feat 27=1 AND feat 34=1 with opt-in");
 	const struct mock_commit &cm_dv = g_mock.last_dsi_commit;
 	bool sdr_ui_tm_enabled = false;
 	for (unsigned int i = 0; i < cm_dv.plane_count; i++) {
@@ -367,10 +389,11 @@ void TestPeakHdr3200SpatialDapVividUltrahdrAndSdrProtection()
 	DrainReleaseFences(0);
 	check(g_mock.peak_hdr_cur_val == 1, "UltraHDR HdrHeadroom=4.0x triggers Peak HDR 3200 nits");
 
-	/* Power OFF cleans up both features */
+	/* Power OFF cleans up both features and restore default disabled state */
 	SetDisplayPowerStatus(0, V1_0::POWER_STATUS_OFF);
 	check(g_mock.peak_hdr_cur_val == 0 && g_mock.spatial_dap_status_cur_val == 0,
 	      "POWER_STATUS_OFF resets feat 27=0 and feat 34=0");
+	dijun_vdi_set_mi_disp_hdr_feat_optin(kms0, 0);
 
 	DestroyLayer(0, l_ui);
 	DestroyLayer(0, l_hdr);

@@ -76,6 +76,8 @@
 #define MAX_THERMAL_ZONES        24
 #define MAX_TRACKED_PROCS        64
 #define MAX_CGROUP_BIND_CACHE    128
+#define MAX_PROC_EACCES_CACHE    128
+#define PROC_EACCES_TTL_MS       600000ULL
 #define MAX_WALT_KNOBS           8
 #define MAX_XRES_KNOBS           3
 
@@ -200,6 +202,13 @@ typedef struct {
 } cgroup_bind_entry_t;
 
 typedef struct {
+    pid_t pid;
+    uint64_t d_ino;         /* readdir("/proc") inode; avoids stat() getattr AVC */
+    uint64_t last_seen_ms;  /* monotonic timestamp when EACCES was recorded */
+    uint64_t last_scan_gen; /* proc_scan_count when seen in /proc scan */
+} proc_eacces_entry_t;
+
+typedef struct {
     char path[PATH_MAX];
     char last_val[96];
     bool present;
@@ -315,6 +324,13 @@ typedef struct {
 
     cgroup_bind_entry_t cg_cache[MAX_CGROUP_BIND_CACHE];
     size_t cg_cache_count;
+
+    proc_eacces_entry_t proc_eacces_cache[MAX_PROC_EACCES_CACHE];
+    size_t proc_eacces_count;
+    uint64_t proc_eacces_hits;
+    uint64_t proc_eacces_misses;
+    uint64_t proc_eacces_evictions;
+    uint64_t proc_eacces_full_skips;
 
     uint64_t transitions;
     uint64_t touch_bursts;
@@ -461,6 +477,7 @@ static void log_msg(const perf_ctx_t *ctx, const char *fmt, ...)
 static int read_text_file(const char *path, char *buf, size_t cap)
 {
     if (!path || path[0] == '\0' || !buf || cap < 2) {
+        errno = EINVAL;
         return -1;
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -468,9 +485,11 @@ static int read_text_file(const char *path, char *buf, size_t cap)
         return -1;
     }
     ssize_t n = read(fd, buf, cap - 1);
+    int saved_errno = (n < 0) ? errno : 0;
     close(fd);
     if (n <= 0) {
         buf[0] = '\0';
+        errno = saved_errno;
         return -1;
     }
     buf[n] = '\0';
@@ -1437,7 +1456,116 @@ static uint64_t lookup_and_update_proc_ticks(perf_ctx_t *ctx, pid_t pid, uint64_
     return 0ULL;
 }
 
-static void scan_and_bind_processes(perf_ctx_t *ctx)
+static bool proc_eacces_cache_hit(perf_ctx_t *ctx, pid_t pid, uint64_t d_ino,
+                                  uint64_t now_ms, uint64_t scan_gen)
+{
+    if (!ctx || pid <= 2) {
+        return false;
+    }
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        proc_eacces_entry_t *e = &ctx->proc_eacces_cache[i];
+        if (e->pid != pid) {
+            continue;
+        }
+        bool ino_match = (e->d_ino == d_ino);
+        bool expired = (now_ms < e->last_seen_ms) ||
+                       ((now_ms - e->last_seen_ms) >= PROC_EACCES_TTL_MS);
+        if (!ino_match || expired) {
+            /* PID reused (d_ino changed) or TTL elapsed: drop entry and retry */
+            ctx->proc_eacces_count--;
+            if (i < ctx->proc_eacces_count) {
+                ctx->proc_eacces_cache[i] = ctx->proc_eacces_cache[ctx->proc_eacces_count];
+            }
+            return false;
+        }
+        e->last_scan_gen = scan_gen;
+        ctx->proc_eacces_hits++;
+        return true;
+    }
+    return false;
+}
+
+static void proc_eacces_cache_record(perf_ctx_t *ctx, pid_t pid, uint64_t d_ino,
+                                     uint64_t now_ms, uint64_t scan_gen)
+{
+    if (!ctx || pid <= 2) {
+        return;
+    }
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        if (ctx->proc_eacces_cache[i].pid == pid) {
+            ctx->proc_eacces_cache[i].d_ino = d_ino;
+            ctx->proc_eacces_cache[i].last_seen_ms = now_ms;
+            ctx->proc_eacces_cache[i].last_scan_gen = scan_gen;
+            return;
+        }
+    }
+    if (ctx->proc_eacces_count < MAX_PROC_EACCES_CACHE) {
+        proc_eacces_entry_t *e = &ctx->proc_eacces_cache[ctx->proc_eacces_count++];
+        e->pid = pid;
+        e->d_ino = d_ino;
+        e->last_seen_ms = now_ms;
+        e->last_scan_gen = scan_gen;
+        return;
+    }
+    /* Full table: evict only true stale (absent in previous completed scan AND current scan)
+     * or already expired entries. Never evict active unexpired entries (prevents thrashing). */
+    size_t victim = 0;
+    bool victim_found_stale = false;
+    bool victim_found_expired = false;
+    for (size_t i = 0; i < MAX_PROC_EACCES_CACHE; i++) {
+        const proc_eacces_entry_t *e = &ctx->proc_eacces_cache[i];
+        bool is_stale = (scan_gen > 1ULL && e->last_scan_gen < scan_gen - 1ULL);
+        bool is_expired = (now_ms < e->last_seen_ms) ||
+                          ((now_ms - e->last_seen_ms) >= PROC_EACCES_TTL_MS);
+        if (is_stale) {
+            if (!victim_found_stale ||
+                e->last_seen_ms < ctx->proc_eacces_cache[victim].last_seen_ms ||
+                (e->last_seen_ms == ctx->proc_eacces_cache[victim].last_seen_ms &&
+                 e->last_scan_gen < ctx->proc_eacces_cache[victim].last_scan_gen)) {
+                victim = i;
+                victim_found_stale = true;
+            }
+            continue;
+        }
+        if (victim_found_stale) {
+            continue;
+        }
+        if (is_expired) {
+            if (!victim_found_expired ||
+                e->last_seen_ms < ctx->proc_eacces_cache[victim].last_seen_ms ||
+                (e->last_seen_ms == ctx->proc_eacces_cache[victim].last_seen_ms &&
+                 e->last_scan_gen < ctx->proc_eacces_cache[victim].last_scan_gen)) {
+                victim = i;
+                victim_found_expired = true;
+            }
+        }
+    }
+    if (!victim_found_stale && !victim_found_expired) {
+        ctx->proc_eacces_full_skips++;
+        return;
+    }
+    ctx->proc_eacces_cache[victim].pid = pid;
+    ctx->proc_eacces_cache[victim].d_ino = d_ino;
+    ctx->proc_eacces_cache[victim].last_seen_ms = now_ms;
+    ctx->proc_eacces_cache[victim].last_scan_gen = scan_gen;
+    ctx->proc_eacces_evictions++;
+}
+
+static void prune_stale_proc_eacces_cache(perf_ctx_t *ctx, uint64_t current_gen)
+{
+    size_t keep = 0;
+    for (size_t i = 0; i < ctx->proc_eacces_count; i++) {
+        if (ctx->proc_eacces_cache[i].last_scan_gen == current_gen) {
+            if (keep != i) {
+                ctx->proc_eacces_cache[keep] = ctx->proc_eacces_cache[i];
+            }
+            keep++;
+        }
+    }
+    ctx->proc_eacces_count = keep;
+}
+
+static void scan_and_bind_processes_at(perf_ctx_t *ctx, uint64_t now_ms)
 {
     ctx->proc_scan_count++;
     char proc_dir[PATH_MAX];
@@ -1467,9 +1595,19 @@ static void scan_and_bind_processes(perf_ctx_t *ctx)
             continue;
         }
 
+        uint64_t d_ino = (uint64_t)de->d_ino;
+        if (proc_eacces_cache_hit(ctx, pid, d_ino, now_ms, ctx->proc_scan_count)) {
+            continue;
+        }
+
         char comm_p[PATH_MAX], cmd_p[PATH_MAX], comm[64] = {0}, cmdline[192] = {0};
         snprintf(comm_p, sizeof(comm_p), "%s/%s/comm", proc_dir, de->d_name);
+        errno = 0;
         if (read_text_file(comm_p, comm, sizeof(comm)) <= 0) {
+            if (errno == EACCES) {
+                ctx->proc_eacces_misses++;
+                proc_eacces_cache_record(ctx, pid, d_ino, now_ms, ctx->proc_scan_count);
+            }
             continue;
         }
         snprintf(cmd_p, sizeof(cmd_p), "%s/%s/cmdline", proc_dir, de->d_name);
@@ -1535,6 +1673,7 @@ static void scan_and_bind_processes(perf_ctx_t *ctx)
         vip_cnt += bind_render_threads_to_vip(ctx, best_app_pid);
     }
     prune_stale_cgroup_cache(ctx, ctx->proc_scan_count);
+    prune_stale_proc_eacces_cache(ctx, ctx->proc_scan_count);
     ctx->bound_vip_tids = vip_cnt;
     ctx->bound_bg_pids = bg_cnt;
 }
@@ -2638,7 +2777,7 @@ perf_state_t dijun_perf_daemon_step(perf_ctx_t *ctx, uint64_t now_ms, bool synth
         if (ctx->last_proc_scan_ms == 0 ||
             (now_ms - ctx->last_proc_scan_ms) >= PROC_RESCAN_INTERVAL_MS) {
             ctx->last_proc_scan_ms = now_ms;
-            scan_and_bind_processes(ctx);
+            scan_and_bind_processes_at(ctx, now_ms);
         }
         ctx->frame_busy = sample_render_busy(ctx);
         if (ctx->frame_busy) {

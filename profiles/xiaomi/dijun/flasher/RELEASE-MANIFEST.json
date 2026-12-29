@@ -1,6 +1,6 @@
 {
   "schema_version": "dijun-release-bundle-kit/v1",
-  "build_version": "MAINLINE-FINAL-R3P5P1-OS4050-ENFORCING-ANCO-OPT1-S1S4B-FASTDEV-20261208",
+  "build_version": "MAINLINE-FINAL-R3P5P1-OS4050-ENFORCING-ANDROID-CONTAINER-OPT1-S1S4B-FASTDEV-20261208",
   "generated_date": "2026-12-08",
   "device_product": "dijun",
   "device_model": "Xiaomi 15S Pro (XRING O1 / 25042PN24C)",

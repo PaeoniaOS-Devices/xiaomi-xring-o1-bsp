@@ -50,6 +50,76 @@
 #define DIJUN_PEND_REF_LOC      (1U << 7)
 #define DIJUN_PEND_DEL_AIDING   (1U << 8)
 #define DIJUN_PEND_SET_ID       (1U << 9)
+#define DIJUN_PEND_GEOFENCE_SYNC (1U << 10)
+
+/* b000030 Track 2B local geofence wire contract (non-overlapping with dijun_gnss_proto.h) */
+#ifndef DIJUN_GNSS_GEOFENCE_PROTO_H
+#define DIJUN_GNSS_GEOFENCE_PROTO_H
+#define DIJUN_GEOFENCE_MAX_COUNT       64U
+#define DIJUN_GEOFENCE_TRANS_ENTER     (1U << 0)
+#define DIJUN_GEOFENCE_TRANS_EXIT      (1U << 1)
+#define DIJUN_GEOFENCE_TRANS_DWELL     (1U << 2)
+#define DIJUN_GEOFENCE_TRANS_MASK      (DIJUN_GEOFENCE_TRANS_ENTER | \
+                                        DIJUN_GEOFENCE_TRANS_EXIT | \
+                                        DIJUN_GEOFENCE_TRANS_DWELL)
+#define DIJUN_GNSS_CMD_GEOFENCE_ADD    0x20U
+#define DIJUN_GNSS_CMD_GEOFENCE_REMOVE 0x21U
+#define DIJUN_GNSS_CMD_GEOFENCE_PAUSE  0x22U
+#define DIJUN_GNSS_CMD_GEOFENCE_RESUME 0x23U
+#define DIJUN_GNSS_EVT_REQ_REF_INFO    0x88U
+#define DIJUN_GNSS_EVT_GEOFENCE_ACK    0x90U
+#define DIJUN_GNSS_EVT_GEOFENCE_TRANS  0x91U
+
+typedef struct __attribute__((packed)) {
+    int32_t fence_id;
+    int32_t monitor_transitions;
+    double  lat;
+    double  lon;
+    double  radius_m;
+} DijunGnssWireGeofenceAdd;
+
+typedef struct __attribute__((packed)) {
+    int32_t  fence_id;
+    uint32_t reserved;
+} DijunGnssWireGeofenceId;
+
+typedef struct __attribute__((packed)) {
+    uint16_t cmd_opcode;
+    int16_t  status;
+    int32_t  fence_id;
+    uint32_t active_count;
+    uint32_t total_count;
+} DijunGnssWireGeofenceAck;
+
+typedef struct __attribute__((packed)) {
+    int32_t  fence_id;
+    int32_t  transition;
+    uint64_t timestamp_ms;
+    double   distance_m;
+    double   latitude;
+    double   longitude;
+    float    accuracy_m;
+    uint32_t reserved;
+} DijunGnssWireGeofenceTrans;
+#endif /* DIJUN_GNSS_GEOFENCE_PROTO_H */
+
+typedef struct {
+    int     used;
+    int     paused;
+    int32_t fence_id;
+    int32_t monitor_transitions;
+    double  lat;
+    double  lon;
+    double  radius_m;
+} AdapterGeofenceSlot;
+
+typedef struct {
+    uint32_t op; /* DIJUN_GNSS_CMD_GEOFENCE_{ADD,REMOVE,PAUSE,RESUME} */
+    DijunGnssWireGeofenceAdd add;
+    int32_t  fence_id;
+} AdapterGeofenceOp;
+
+#define DIJUN_GEOFENCE_QUEUE_CAP 256U
 
 typedef struct {
     uint64_t gen;
@@ -89,6 +159,122 @@ static DijunGnssWireSetId g_cached_setid;
 static int             g_has_cached_setid = 0;
 static uint32_t        g_agps_ack_count = 0;
 static uint32_t        g_fix_dropped_count = 0;
+static uint32_t        g_meas_rx_count = 0;
+static uint32_t        g_meas_dropped_count = 0;
+static uint32_t        g_geofence_evt_count = 0;
+static void           *g_geofence_cb = NULL;
+static AdapterGeofenceSlot g_geofences[DIJUN_GEOFENCE_MAX_COUNT];
+static AdapterGeofenceOp   g_geofence_q[DIJUN_GEOFENCE_QUEUE_CAP];
+static uint32_t        g_geofence_q_head = 0u;
+static uint32_t        g_geofence_q_count = 0u;
+
+static void wake_ctx_locked(SessionCtx *ctx);
+
+static void adapter_geofence_push_raw_locked(uint32_t op, int32_t fence_id,
+                                             const DijunGnssWireGeofenceAdd *add)
+{
+    uint32_t tail = (g_geofence_q_head + g_geofence_q_count) % DIJUN_GEOFENCE_QUEUE_CAP;
+    memset(&g_geofence_q[tail], 0, sizeof(g_geofence_q[tail]));
+    g_geofence_q[tail].op = op;
+    g_geofence_q[tail].fence_id = fence_id;
+    if (add) g_geofence_q[tail].add = *add;
+    g_geofence_q_count++;
+}
+
+static void adapter_geofence_queue_replay_locked(void)
+{
+    g_geofence_q_head = 0u;
+    g_geofence_q_count = 0u;
+    for (uint32_t i = 0u; i < DIJUN_GEOFENCE_MAX_COUNT; ++i) {
+        if (!g_geofences[i].used) continue;
+        DijunGnssWireGeofenceAdd add;
+        memset(&add, 0, sizeof(add));
+        add.fence_id = g_geofences[i].fence_id;
+        add.monitor_transitions = g_geofences[i].monitor_transitions;
+        add.lat = g_geofences[i].lat;
+        add.lon = g_geofences[i].lon;
+        add.radius_m = g_geofences[i].radius_m;
+        adapter_geofence_push_raw_locked(DIJUN_GNSS_CMD_GEOFENCE_ADD, add.fence_id, &add);
+        if (g_geofences[i].paused) {
+            adapter_geofence_push_raw_locked(DIJUN_GNSS_CMD_GEOFENCE_PAUSE, add.fence_id, NULL);
+        }
+    }
+    if (g_geofence_q_count > 0u && g_active_ctx) {
+        g_active_ctx->pending_cmds |= DIJUN_PEND_GEOFENCE_SYNC;
+        wake_ctx_locked(g_active_ctx);
+    }
+}
+
+static void adapter_geofence_compact_same_id_locked(int32_t fence_id, int drop_add_pause_resume)
+{
+    AdapterGeofenceOp kept[DIJUN_GEOFENCE_QUEUE_CAP];
+    uint32_t kn = 0u;
+    for (uint32_t i = 0u; i < g_geofence_q_count; ++i) {
+        uint32_t idx = (g_geofence_q_head + i) % DIJUN_GEOFENCE_QUEUE_CAP;
+        AdapterGeofenceOp *e = &g_geofence_q[idx];
+        int drop = 0;
+        if (e->fence_id == fence_id) {
+            if (e->op == DIJUN_GNSS_CMD_GEOFENCE_PAUSE ||
+                e->op == DIJUN_GNSS_CMD_GEOFENCE_RESUME ||
+                (drop_add_pause_resume && e->op == DIJUN_GNSS_CMD_GEOFENCE_ADD)) {
+                drop = 1;
+            }
+        }
+        if (!drop && kn < DIJUN_GEOFENCE_QUEUE_CAP) {
+            kept[kn++] = *e;
+        }
+    }
+    for (uint32_t i = 0u; i < kn; ++i) {
+        g_geofence_q[i] = kept[i];
+    }
+    g_geofence_q_head = 0u;
+    g_geofence_q_count = kn;
+}
+
+static void adapter_geofence_enqueue_locked(uint32_t op, int32_t fence_id,
+                                            const DijunGnssWireGeofenceAdd *add)
+{
+    if (g_geofence_q_count >= DIJUN_GEOFENCE_QUEUE_CAP) {
+        if (!g_active_ctx) {
+            /* Pre-enable: authoritative g_geofences[] snapshot has <= 128 ops (always fits 256). */
+            adapter_geofence_queue_replay_locked();
+            return;
+        }
+        if (op == DIJUN_GNSS_CMD_GEOFENCE_PAUSE || op == DIJUN_GNSS_CMD_GEOFENCE_RESUME) {
+            adapter_geofence_compact_same_id_locked(fence_id, 0);
+        } else if (op == DIJUN_GNSS_CMD_GEOFENCE_REMOVE) {
+            adapter_geofence_compact_same_id_locked(fence_id, 1);
+        }
+        if (g_geofence_q_count >= DIJUN_GEOFENCE_QUEUE_CAP) {
+            /* Fallback: drop oldest PAUSE/RESUME first before ever evicting ADD/REMOVE. */
+            int victim = -1;
+            for (uint32_t i = 0u; i < g_geofence_q_count; ++i) {
+                uint32_t idx = (g_geofence_q_head + i) % DIJUN_GEOFENCE_QUEUE_CAP;
+                if (g_geofence_q[idx].op == DIJUN_GNSS_CMD_GEOFENCE_PAUSE ||
+                    g_geofence_q[idx].op == DIJUN_GNSS_CMD_GEOFENCE_RESUME) {
+                    victim = (int)i;
+                    break;
+                }
+            }
+            if (victim >= 0) {
+                for (uint32_t i = (uint32_t)victim; i + 1u < g_geofence_q_count; ++i) {
+                    uint32_t dst = (g_geofence_q_head + i) % DIJUN_GEOFENCE_QUEUE_CAP;
+                    uint32_t src = (g_geofence_q_head + i + 1u) % DIJUN_GEOFENCE_QUEUE_CAP;
+                    g_geofence_q[dst] = g_geofence_q[src];
+                }
+                g_geofence_q_count--;
+            } else {
+                g_geofence_q_head = (g_geofence_q_head + 1u) % DIJUN_GEOFENCE_QUEUE_CAP;
+                g_geofence_q_count--;
+            }
+        }
+    }
+    adapter_geofence_push_raw_locked(op, fence_id, add);
+    if (g_active_ctx) {
+        g_active_ctx->pending_cmds |= DIJUN_PEND_GEOFENCE_SYNC;
+        wake_ctx_locked(g_active_ctx);
+    }
+}
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t        g_log_bytes = 0;
@@ -610,16 +796,12 @@ static void handle_frame(SessionCtx *ctx, const DijunGnssFrameHdr *hdr, const ui
                     loc.bearingAccuracy = 0.0f;
                 }
             }
-            const char *src_lbl = ((loc.fieldFlags & OHOS_LOC_H_ACC_VALID) == 0u)
-                                      ? "unknown"
-                                      : ((loc.horizontalAccuracy > 25.0f) ? "nlp_hybrid" : "hw_gnss");
-            /* Privacy-safe diag marker (zero raw coordinates or altitude values in logs) */
-            diag_log("fix-delivered flags=0x%x alt_valid=%u alt_san=%d acc=%.1fm src=%s",
+            /* Privacy-safe diag marker (zero raw coordinates, altitude values, or heuristic source guesses) */
+            diag_log("fix-delivered flags=0x%02x alt_valid=%u alt_san=%d acc=%.1fm",
                      (unsigned)loc.fieldFlags,
                      (unsigned)((loc.fieldFlags & OHOS_LOC_ALTITUDE_VALID) != 0u ? 1u : 0u),
                      alt_sanitized,
-                     (double)loc.horizontalAccuracy,
-                     src_lbl);
+                     (double)loc.horizontalAccuracy);
             cb.locationUpdate(&loc);
         }
         break;
@@ -673,12 +855,85 @@ static void handle_frame(SessionCtx *ctx, const DijunGnssFrameHdr *hdr, const ui
         break;
 
     case DIJUN_GNSS_EVT_MEASUREMENT:
-        if (hdr->payload_len >= sizeof(OhosGnssMeasurementInfo) && has_mcb && mcb.gnssMeasurementUpdate) {
+        if (hdr->payload_len != sizeof(OhosGnssMeasurementInfo)) {
+            uint32_t dcnt = 0u;
+            pthread_mutex_lock(&g_mgr_lock);
+            dcnt = ++g_meas_dropped_count;
+            pthread_mutex_unlock(&g_mgr_lock);
+            if (dcnt <= 3u || (dcnt % 30u) == 0u) {
+                diag_log("meas-dropped reason=bad_payload_len plen=%u expect=%zu dropped=%u",
+                         hdr->payload_len, sizeof(OhosGnssMeasurementInfo), dcnt);
+            }
+            break;
+        }
+        if (has_mcb && mcb.gnssMeasurementUpdate) {
             OhosGnssMeasurementInfo *mi = (OhosGnssMeasurementInfo *)malloc(sizeof(*mi));
             if (mi) {
                 memcpy(mi, payload, sizeof(*mi));
+                if (mi->size != sizeof(*mi) || mi->measurementCount > OHOS_GNSS_MAX_MEASUREMENTS) {
+                    uint32_t dcnt = 0u;
+                    pthread_mutex_lock(&g_mgr_lock);
+                    dcnt = ++g_meas_dropped_count;
+                    pthread_mutex_unlock(&g_mgr_lock);
+                    if (dcnt <= 3u || (dcnt % 30u) == 0u) {
+                        diag_log("meas-dropped reason=bad_hdr sz=%zu cnt=%zu dropped=%u",
+                                 mi->size, mi->measurementCount, dcnt);
+                    }
+                    free(mi);
+                    break;
+                }
+                if (mi->measurementCount < OHOS_GNSS_MAX_MEASUREMENTS) {
+                    size_t tail_cnt = OHOS_GNSS_MAX_MEASUREMENTS - mi->measurementCount;
+                    memset(&mi->measurements[mi->measurementCount], 0,
+                           tail_cnt * sizeof(OhosGnssMeasurement));
+                }
+                uint32_t rcnt = 0u;
+                pthread_mutex_lock(&g_mgr_lock);
+                rcnt = ++g_meas_rx_count;
+                pthread_mutex_unlock(&g_mgr_lock);
+                if (rcnt == 1u || (rcnt % 30u) == 0u) {
+                    diag_log("meas-delivered cnt=%zu total=%u", mi->measurementCount, rcnt);
+                }
                 mcb.gnssMeasurementUpdate(mi);
                 free(mi);
+            }
+        }
+        break;
+
+    case DIJUN_GNSS_EVT_GEOFENCE_ACK:
+        if (hdr->payload_len >= sizeof(DijunGnssWireGeofenceAck)) {
+            DijunGnssWireGeofenceAck ack;
+            memcpy(&ack, payload, sizeof(ack));
+            diag_log("geofence_ack cmd=0x%x id=%d rc=%d active=%u total=%u",
+                     (unsigned)ack.cmd_opcode, ack.fence_id, (int)ack.status,
+                     ack.active_count, ack.total_count);
+        }
+        break;
+
+    case DIJUN_GNSS_EVT_GEOFENCE_TRANS:
+        if (hdr->payload_len >= sizeof(DijunGnssWireGeofenceTrans)) {
+            DijunGnssWireGeofenceTrans tr;
+            memcpy(&tr, payload, sizeof(tr));
+            uint32_t ecnt = 0u;
+            pthread_mutex_lock(&g_mgr_lock);
+            ecnt = ++g_geofence_evt_count;
+            pthread_mutex_unlock(&g_mgr_lock);
+            if (ecnt <= 5u || (ecnt % 30u) == 0u) {
+                diag_log("geofence_trans id=%d trans=%d dist=%.1fm total=%u",
+                         tr.fence_id, tr.transition, tr.distance_m, ecnt);
+            }
+        }
+        break;
+
+    case DIJUN_GNSS_EVT_REQ_REF_INFO:
+        if (hdr->payload_len >= sizeof(uint32_t) && has_cb && cb.requestRefInfo) {
+            uint32_t ref_type = 0u;
+            memcpy(&ref_type, payload, sizeof(ref_type));
+            if (ref_type == (uint32_t)OHOS_GNSS_REF_TIME ||
+                ref_type == (uint32_t)OHOS_GNSS_REF_LOCATION ||
+                ref_type == (uint32_t)OHOS_GNSS_REF_BEST_LOC) {
+                diag_log("requestRefInfo forwarded type=%u", (unsigned)ref_type);
+                cb.requestRefInfo((int)ref_type);
             }
         }
         break;
@@ -785,6 +1040,40 @@ static int flush_pending_cmds(SessionCtx *ctx)
         rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_STOP, NULL, 0u);
         if (rc == 0) sent |= DIJUN_PEND_STOP;
         diag_log("cmd-sent op=STOP rc=%d", rc);
+    }
+    if (rc == 0 && (mask & DIJUN_PEND_GEOFENCE_SYNC)) {
+        for (;;) {
+            AdapterGeofenceOp op;
+            int have_op = 0;
+            pthread_mutex_lock(&g_mgr_lock);
+            if (g_geofence_q_count > 0u) {
+                op = g_geofence_q[g_geofence_q_head];
+                have_op = 1;
+            }
+            pthread_mutex_unlock(&g_mgr_lock);
+            if (!have_op) {
+                sent |= DIJUN_PEND_GEOFENCE_SYNC;
+                break;
+            }
+            if (op.op == DIJUN_GNSS_CMD_GEOFENCE_ADD) {
+                rc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_GEOFENCE_ADD,
+                                   &op.add, sizeof(op.add));
+            } else {
+                DijunGnssWireGeofenceId gid;
+                gid.fence_id = op.fence_id;
+                gid.reserved = 0u;
+                rc = send_wire_cmd(ctx->sock_fd, (uint16_t)op.op, &gid, sizeof(gid));
+            }
+            if (rc != 0) break;
+            pthread_mutex_lock(&g_mgr_lock);
+            if (g_geofence_q_count > 0u &&
+                g_geofence_q[g_geofence_q_head].op == op.op &&
+                g_geofence_q[g_geofence_q_head].fence_id == op.fence_id) {
+                g_geofence_q_head = (g_geofence_q_head + 1u) % DIJUN_GEOFENCE_QUEUE_CAP;
+                g_geofence_q_count--;
+            }
+            pthread_mutex_unlock(&g_mgr_lock);
+        }
     }
     if (rc != 0) {
         uint32_t unsent = mask & ~sent;
@@ -907,6 +1196,7 @@ static void *gnss_rx_thread(void *raw)
                 ctx->pending_cmds |= DIJUN_PEND_START;
                 replay_start = 1u;
             }
+            adapter_geofence_queue_replay_locked();
             pthread_mutex_unlock(&g_mgr_lock);
 
             int erc = send_wire_cmd(ctx->sock_fd, DIJUN_GNSS_CMD_ENABLE, NULL, 0u);
@@ -1061,6 +1351,7 @@ static int dijun_enable_gnss(OhosGnssCallbackStruct *callbacks)
         ctx->pending_cmds |= DIJUN_PEND_SET_ID;
     }
     g_active_ctx = ctx;
+    adapter_geofence_queue_replay_locked();
     pthread_mutex_unlock(&g_mgr_lock);
 
     pthread_attr_t attr;
@@ -1133,46 +1424,115 @@ static int dijun_stop_gnss(uint32_t type)
 
 static int dijun_inject_ref_info(int type, void *data, int length)
 {
-    if (!data || length <= 0) {
-        diag_log("injectRefInfo reject reason=null_or_len type=%d len=%d", type, length);
+    if (!data) {
+        diag_log("injectRefInfo reject reason=null_data type=%d", type);
         return -EINVAL;
     }
     DijunGnssWireAgpsTime local_time;
     DijunGnssWireAgpsLoc  local_loc;
-    if (type == OHOS_GNSS_REF_TIME) {
-        if ((size_t)length < sizeof(local_time)) {
-            diag_log("injectRefInfo reject reason=short_time len=%d", length);
+    memset(&local_time, 0, sizeof(local_time));
+    memset(&local_loc, 0, sizeof(local_loc));
+
+    /* Check .130/.115 libgnss_interface_service_2.0.z.so 2-arg OhosGnssRefInfo ABI FIRST:
+     * caller passes (type, &OhosGnssRefInfo[size=0x68]) and leaves x2 (length) uninitialized. */
+    size_t outer_size = 0u;
+    memcpy(&outer_size, data, sizeof(outer_size));
+    int eff_type = type;
+
+    if (outer_size == sizeof(OhosGnssRefInfo)) {
+        OhosGnssRefInfo info;
+        memcpy(&info, data, sizeof(info));
+        if (info.type != 0u && eff_type != 0 && info.type != (uint32_t)eff_type) {
+            diag_log("injectRefInfo reject reason=type_mismatch arg=%d hdr=%u",
+                     eff_type, (unsigned)info.type);
             return -EINVAL;
         }
-        memcpy(&local_time, data, sizeof(local_time));
-        if (local_time.time_ms <= 0 || local_time.uncertainty_ms < 0) {
-            diag_log("injectRefInfo reject reason=bad_time unc=%d", local_time.uncertainty_ms);
-            return -EINVAL;
+        if (eff_type == 0) {
+            eff_type = (int)info.type;
         }
-    } else if (type == OHOS_GNSS_REF_LOCATION || type == OHOS_GNSS_REF_BEST_LOC) {
-        if ((size_t)length < sizeof(local_loc)) {
-            diag_log("injectRefInfo reject reason=short_loc len=%d", length);
-            return -EINVAL;
-        }
-        memcpy(&local_loc, data, sizeof(local_loc));
-        if (!is_valid_wgs84_lat_lon(local_loc.latitude, local_loc.longitude) ||
-            !__builtin_isfinite(local_loc.accuracy_m) ||
-            local_loc.accuracy_m < 0.0f || local_loc.accuracy_m > 50000.0f) {
-            diag_log("injectRefInfo reject reason=invalid_coord type=%d", type);
+        if (eff_type == OHOS_GNSS_REF_TIME) {
+            if (info.u.time.size != OHOS_GNSS_REF_TIME_HDR_SIZE &&
+                info.u.time.size != sizeof(OhosGnssRefTime)) {
+                diag_log("injectRefInfo reject reason=bad_reftime_sz sz=%zu", info.u.time.size);
+                return -EINVAL;
+            }
+            if (info.u.time.timeMs <= 0 || info.u.time.uncertaintyMs < 0) {
+                diag_log("injectRefInfo reject reason=bad_ohos_time unc=%d",
+                         info.u.time.uncertaintyMs);
+                return -EINVAL;
+            }
+            local_time.time_ms        = info.u.time.timeMs;
+            local_time.time_ref_ms    = info.u.time.timeRefMs;
+            local_time.uncertainty_ms = info.u.time.uncertaintyMs;
+            local_time.reserved       = 0u;
+        } else if (eff_type == OHOS_GNSS_REF_LOCATION || eff_type == OHOS_GNSS_REF_BEST_LOC) {
+            if (info.u.loc.size != sizeof(OhosGnssLocation)) {
+                diag_log("injectRefInfo reject reason=bad_refloc_sz sz=%zu", info.u.loc.size);
+                return -EINVAL;
+            }
+            if (!is_valid_wgs84_lat_lon(info.u.loc.latitude, info.u.loc.longitude) ||
+                !__builtin_isfinite(info.u.loc.horizontalAccuracy) ||
+                info.u.loc.horizontalAccuracy < 0.0f ||
+                info.u.loc.horizontalAccuracy > 1000.0f) {
+                diag_log("injectRefInfo reject reason=invalid_ohos_coord type=%d acc=%.1f",
+                         eff_type, (double)info.u.loc.horizontalAccuracy);
+                return -EINVAL;
+            }
+            local_loc.latitude   = info.u.loc.latitude;
+            local_loc.longitude  = info.u.loc.longitude;
+            local_loc.accuracy_m = (info.u.loc.horizontalAccuracy == 0.0f)
+                                       ? 150.0f
+                                       : info.u.loc.horizontalAccuracy;
+            local_loc.reserved   = 0u;
+        } else {
+            diag_log("injectRefInfo reject reason=unknown_ohos_type type=%d", eff_type);
             return -EINVAL;
         }
     } else {
-        diag_log("injectRefInfo reject reason=unknown_type type=%d len=%d", type, length);
-        return -EINVAL;
+        /* Legacy 3-arg raw wire struct path (kept for direct unit tests) */
+        if (length <= 0) {
+            diag_log("injectRefInfo reject reason=null_or_len type=%d len=%d", type, length);
+            return -EINVAL;
+        }
+        if (eff_type == OHOS_GNSS_REF_TIME) {
+            if ((size_t)length < sizeof(local_time)) {
+                diag_log("injectRefInfo reject reason=short_time len=%d", length);
+                return -EINVAL;
+            }
+            memcpy(&local_time, data, sizeof(local_time));
+            if (local_time.time_ms <= 0 || local_time.uncertainty_ms < 0) {
+                diag_log("injectRefInfo reject reason=bad_time unc=%d", local_time.uncertainty_ms);
+                return -EINVAL;
+            }
+        } else if (eff_type == OHOS_GNSS_REF_LOCATION || eff_type == OHOS_GNSS_REF_BEST_LOC) {
+            if ((size_t)length < sizeof(local_loc)) {
+                diag_log("injectRefInfo reject reason=short_loc len=%d", length);
+                return -EINVAL;
+            }
+            memcpy(&local_loc, data, sizeof(local_loc));
+            if (!is_valid_wgs84_lat_lon(local_loc.latitude, local_loc.longitude) ||
+                !__builtin_isfinite(local_loc.accuracy_m) ||
+                local_loc.accuracy_m < 0.0f || local_loc.accuracy_m > 1000.0f) {
+                diag_log("injectRefInfo reject reason=invalid_coord type=%d acc=%.1f",
+                         eff_type, (double)local_loc.accuracy_m);
+                return -EINVAL;
+            }
+            if (local_loc.accuracy_m == 0.0f) {
+                local_loc.accuracy_m = 150.0f;
+            }
+        } else {
+            diag_log("injectRefInfo reject reason=unknown_type type=%d len=%d", eff_type, length);
+            return -EINVAL;
+        }
     }
 
     pthread_mutex_lock(&g_mgr_lock);
     if (!g_active_ctx) {
         pthread_mutex_unlock(&g_mgr_lock);
-        diag_log("injectRefInfo reject reason=no_active_ctx type=%d", type);
+        diag_log("injectRefInfo reject reason=no_active_ctx type=%d", eff_type);
         return -ENODEV;
     }
-    if (type == OHOS_GNSS_REF_TIME) {
+    if (eff_type == OHOS_GNSS_REF_TIME) {
         g_active_ctx->pend_time = local_time;
         g_active_ctx->pending_cmds |= DIJUN_PEND_INJ_TIME;
     } else {
@@ -1181,13 +1541,14 @@ static int dijun_inject_ref_info(int type, void *data, int length)
     }
     wake_ctx_locked(g_active_ctx);
     pthread_mutex_unlock(&g_mgr_lock);
-    diag_log("injectRefInfo queued type=%d len=%d", type, length);
+    diag_log("injectRefInfo queued type=%d abi=%s", eff_type,
+             (outer_size == sizeof(OhosGnssRefInfo)) ? "ohos_refinfo" : "wire");
     return 0;
 }
 
 static int dijun_set_config_para(void *para)
 {
-    (void)para;
+    diag_log("setGnssConfigPara called non_null=%d", (para != NULL) ? 1 : 0);
     return 0;
 }
 
@@ -1400,25 +1761,137 @@ static void dijun_ni_send_net_initiated_msg(uint8_t *msg, size_t length)
 
 static void dijun_geofence_init(void *callbacks)
 {
-    (void)callbacks;
-    diag_log("geofenceInit ok=1");
+    int has_cb = 0;
+    pthread_mutex_lock(&g_mgr_lock);
+    g_geofence_cb = callbacks;
+    has_cb = (g_geofence_cb != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&g_mgr_lock);
+    diag_log("geofenceInit ok=1 has_cb=%d max=%u", has_cb, (unsigned)DIJUN_GEOFENCE_MAX_COUNT);
 }
 
 static int dijun_geofence_add(int32_t fence_idx, double lat, double lon,
                               double radius, int32_t monitor_transitions)
 {
     if (!is_valid_wgs84_lat_lon(lat, lon) ||
-        !__builtin_isfinite(radius) || radius <= 0.0 || radius > 1000000.0) {
+        !__builtin_isfinite(radius) || radius <= 0.0 || radius > 1000000.0 ||
+        ((uint32_t)monitor_transitions & DIJUN_GEOFENCE_TRANS_MASK) == 0u) {
         diag_log("geofenceAdd reject idx=%d reason=invalid_bounds", fence_idx);
         return -EINVAL;
     }
-    diag_log("geofenceAdd idx=%d trans=%d radius_ok=1", fence_idx, monitor_transitions);
+    int free_slot = -1;
+    uint32_t active_cnt = 0u;
+    pthread_mutex_lock(&g_mgr_lock);
+    for (uint32_t i = 0u; i < DIJUN_GEOFENCE_MAX_COUNT; ++i) {
+        if (g_geofences[i].used) {
+            if (g_geofences[i].fence_id == fence_idx) {
+                pthread_mutex_unlock(&g_mgr_lock);
+                diag_log("geofenceAdd reject idx=%d reason=conflict", fence_idx);
+                return -EEXIST;
+            }
+            if (!g_geofences[i].paused) active_cnt++;
+        } else if (free_slot < 0) {
+            free_slot = (int)i;
+        }
+    }
+    if (free_slot < 0) {
+        pthread_mutex_unlock(&g_mgr_lock);
+        diag_log("geofenceAdd reject idx=%d reason=full", fence_idx);
+        return -ENOSPC;
+    }
+    g_geofences[free_slot].used = 1;
+    g_geofences[free_slot].paused = 0;
+    g_geofences[free_slot].fence_id = fence_idx;
+    g_geofences[free_slot].monitor_transitions = monitor_transitions;
+    g_geofences[free_slot].lat = lat;
+    g_geofences[free_slot].lon = lon;
+    g_geofences[free_slot].radius_m = radius;
+    active_cnt++;
+    DijunGnssWireGeofenceAdd wire;
+    memset(&wire, 0, sizeof(wire));
+    wire.fence_id = fence_idx;
+    wire.monitor_transitions = monitor_transitions;
+    wire.lat = lat;
+    wire.lon = lon;
+    wire.radius_m = radius;
+    adapter_geofence_enqueue_locked(DIJUN_GNSS_CMD_GEOFENCE_ADD, fence_idx, &wire);
+    pthread_mutex_unlock(&g_mgr_lock);
+    diag_log("geofenceAdd idx=%d trans=%d active=%u radius_ok=1",
+             fence_idx, monitor_transitions, active_cnt);
     return 0;
 }
 
 static int dijun_geofence_del(int32_t fence_idx)
 {
-    diag_log("geofenceDel idx=%d", fence_idx);
+    int found = 0;
+    uint32_t active_cnt = 0u;
+    pthread_mutex_lock(&g_mgr_lock);
+    for (uint32_t i = 0u; i < DIJUN_GEOFENCE_MAX_COUNT; ++i) {
+        if (!g_geofences[i].used) continue;
+        if (g_geofences[i].fence_id == fence_idx) {
+            memset(&g_geofences[i], 0, sizeof(g_geofences[i]));
+            found = 1;
+        } else if (!g_geofences[i].paused) {
+            active_cnt++;
+        }
+    }
+    if (found) {
+        adapter_geofence_enqueue_locked(DIJUN_GNSS_CMD_GEOFENCE_REMOVE, fence_idx, NULL);
+    }
+    pthread_mutex_unlock(&g_mgr_lock);
+    if (!found) {
+        diag_log("geofenceDel miss idx=%d", fence_idx);
+        return -ENOENT;
+    }
+    diag_log("geofenceDel idx=%d active=%u", fence_idx, active_cnt);
+    return 0;
+}
+
+__attribute__((unused))
+static int dijun_geofence_pause(int32_t fence_idx)
+{
+    int found = 0;
+    uint32_t active_cnt = 0u;
+    pthread_mutex_lock(&g_mgr_lock);
+    for (uint32_t i = 0u; i < DIJUN_GEOFENCE_MAX_COUNT; ++i) {
+        if (!g_geofences[i].used) continue;
+        if (g_geofences[i].fence_id == fence_idx) {
+            g_geofences[i].paused = 1;
+            found = 1;
+        } else if (!g_geofences[i].paused) {
+            active_cnt++;
+        }
+    }
+    if (found) {
+        adapter_geofence_enqueue_locked(DIJUN_GNSS_CMD_GEOFENCE_PAUSE, fence_idx, NULL);
+    }
+    pthread_mutex_unlock(&g_mgr_lock);
+    if (!found) return -ENOENT;
+    diag_log("geofencePause idx=%d active=%u", fence_idx, active_cnt);
+    return 0;
+}
+
+__attribute__((unused))
+static int dijun_geofence_resume(int32_t fence_idx)
+{
+    int found = 0;
+    uint32_t active_cnt = 0u;
+    pthread_mutex_lock(&g_mgr_lock);
+    for (uint32_t i = 0u; i < DIJUN_GEOFENCE_MAX_COUNT; ++i) {
+        if (!g_geofences[i].used) continue;
+        if (g_geofences[i].fence_id == fence_idx) {
+            g_geofences[i].paused = 0;
+            found = 1;
+        }
+        if (!g_geofences[i].paused) {
+            active_cnt++;
+        }
+    }
+    if (found) {
+        adapter_geofence_enqueue_locked(DIJUN_GNSS_CMD_GEOFENCE_RESUME, fence_idx, NULL);
+    }
+    pthread_mutex_unlock(&g_mgr_lock);
+    if (!found) return -ENOENT;
+    diag_log("geofenceResume idx=%d active=%u", fence_idx, active_cnt);
     return 0;
 }
 

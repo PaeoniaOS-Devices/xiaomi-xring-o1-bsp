@@ -209,7 +209,7 @@ static int mock_http_hook(const char *url, const char *method, const char *conte
         *out_resp_len = 0u;
         return -EIO;
     }
-    if (url && strstr(url, "EPO.DAT") != NULL) {
+    if (url && (strstr(url, "EPO.DAT") != NULL || strstr(url, "QG_R.DAT") != NULL)) {
         size_t elen = DIJUN_NLP_EPO_RECORD_BYTES * 10u; /* 720 B valid multiple of 72 */
         if (elen > resp_cap) return -ENOSPC;
         memset(resp_buf, 0x5A, elen);
@@ -1394,11 +1394,21 @@ static void *mock_sidecar_thread(void *arg)
                         (void)send_wire_frame(sfd, DIJUN_GNSS_EVT_NMEA, nbuf,
                                               (uint32_t)(sizeof(nh) + slen));
                     }
-                    /* Send SV_STATUS with inflated count=999 but only 11 real items (tests clamp!) */
+                    /* Send SV_STATUS with inflated count=999 but only 11 real items (tests clamp!)
+                     * with realistic outdoor CN0 + USED_IN_FIX so subsequent HW fix passes R11 emit gate */
                     uint8_t sbuf[sizeof(DijunGnssWireSvHdr) + 11u * sizeof(DijunGnssWireSvItem)];
                     memset(sbuf, 0, sizeof(sbuf));
                     DijunGnssWireSvHdr svh = { .count = 999u, .reserved = 0u };
                     memcpy(sbuf, &svh, sizeof(svh));
+                    DijunGnssWireSvItem *sitems = (DijunGnssWireSvItem *)(sbuf + sizeof(svh));
+                    for (uint32_t si = 0u; si < 11u; ++si) {
+                        sitems[si].satellite_id = (int16_t)(si + 1u);
+                        sitems[si].constellation_type = OHOS_GNSS_CONSTELLATION_GPS;
+                        sitems[si].elevation = 45.0f;
+                        sitems[si].azimuth = (float)((si * 36u) % 360u);
+                        sitems[si].cn0 = 38.0f + (float)si * 0.5f;
+                        sitems[si].additional_info = OHOS_SV_INFO_USED_IN_FIX;
+                    }
                     (void)send_wire_frame(sfd, DIJUN_GNSS_EVT_SV_STATUS, sbuf, (uint32_t)sizeof(sbuf));
 
                     /* Send 1 valid HW location */
@@ -2005,7 +2015,7 @@ static void test_t9_adversarial_regressions(const char *wd, const char *gnss_bin
         snprintf(wifi_p, sizeof(wifi_p), "%s/wifi_space.txt", dir);
         snprintf(wcfg, sizeof(wcfg), "%s/wcfg.json", dir);
         snprintf(priv_p, sizeof(priv_p), "%s/priv0.conf", dir);
-        const char wtxt[] = "\xEF\xBB\xBF" "02:00:00:00:00:01 -52 5180\n";
+        const char wtxt[] = "\xEF\xBB\xBF" "00:00:00:00:00:01 -52 5180\n";
         CHECK(write_bytes_file(wifi_p, wtxt, sizeof(wtxt) - 1u) == 0, "T9e: write BOM space wifi");
         CHECK(write_text_file(priv_p, "offline_privacy_mode=0\n") == 0, "T9e: write priv0");
         char cfg[1024];

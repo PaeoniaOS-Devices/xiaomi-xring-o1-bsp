@@ -29,22 +29,39 @@ static const double kEarthRadiusM = 6378137.0;
 static const double kKrassA       = 6378245.0;
 static const double kKrassEE      = 0.00669342162296594323;
 
-bool dijun_coord_in_china_box(double lat, double lon) {
+static bool coord_in_china_box_margin(double lat, double lon, double margin_deg) {
     /* Mainland China + Hainan polygon-aligned box set (excludes Singapore, SE Asia,
-     * Taiwan, Korea, Japan so overseas coordinates stay pure WGS-84). */
+     * Taiwan, Korea, Japan, Mongolia so overseas coordinates stay pure WGS-84). */
     if (!isfinite(lat) || !isfinite(lon)) return false;
-    if (lon < 73.4 || lon > 135.1 || lat < 18.1 || lat > 53.6) return false;
+    if (lon < 73.4 - margin_deg || lon > 135.1 + margin_deg ||
+        lat < 15.5 - margin_deg || lat > 53.6 + margin_deg) return false;
+    /* Between 15.5N and 18.1N, only include Xisha / Sansha South China Sea box */
+    if (lat < 18.1 - margin_deg &&
+        (lon < 111.0 - margin_deg || lon > 113.5 + margin_deg)) return false;
     /* Exclude Taiwan main island */
-    if (lat >= 21.8 && lat <= 25.4 && lon >= 119.8 && lon <= 122.2) return false;
+    if (lat >= 21.8 + margin_deg && lat <= 25.4 - margin_deg &&
+        lon >= 119.8 + margin_deg && lon <= 122.2 - margin_deg) return false;
     /* Exclude Korean peninsula / Sea of Japan east of Liaodong/Shandong */
-    if (lon > 124.4 && lat < 39.8) return false;
-    /* Exclude southern Indochina / Gulf of Tonkin west of Hainan */
-    if (lat < 21.5 && lon < 108.0) return false;
+    if (lon > 124.4 + margin_deg && lat < 39.8 - margin_deg) return false;
+    /* Exclude southern Indochina / Gulf of Tonkin west of Hainan & Yunnan Mengla */
+    if (lat < 20.8 - margin_deg && lon < 107.8 - margin_deg) return false;
     /* Exclude northern India / Nepal / Bhutan southwest wedge */
-    if (lat < 27.5 && lon < 97.4) return false;
-    /* Exclude Mongolia northern cutout */
-    if (lat > 42.5 && lon > 96.5 && lon < 115.5) return false;
+    if (lat < 27.5 - margin_deg && lon < 97.4 - margin_deg) return false;
+    /* Exclude Mongolia northern cutout (piecewise polyline preserving Alashan, Erenhot & Xilingol;
+     * zero vertical seam leak at lon=105.0 / 112.0 even under margin expansion). */
+    if (lon > 96.0 + margin_deg && lon < 119.5 - margin_deg) {
+        double max_lat = (lon < 105.0 - margin_deg) ? 42.6
+                       : (lon < 112.0 - margin_deg) ? 44.2
+                       : 45.2;
+        if (lon >= 105.0 - margin_deg && lon <= 105.0 + margin_deg) max_lat = 44.2;
+        if (lon >= 112.0 - margin_deg && lon <= 112.0 + margin_deg) max_lat = 45.2;
+        if (lat > max_lat + margin_deg) return false;
+    }
     return true;
+}
+
+bool dijun_coord_in_china_box(double lat, double lon) {
+    return coord_in_china_box_margin(lat, lon, 0.0);
 }
 
 static double transform_lat(double x, double y) {
@@ -65,15 +82,8 @@ static double transform_lon(double x, double y) {
     return ret;
 }
 
-void dijun_coord_wgs84_to_gcj02(double wgs_lat, double wgs_lon,
-                                double *gcj_lat, double *gcj_lon) {
-    if (!gcj_lat || !gcj_lon) return;
-    if (!isfinite(wgs_lat) || !isfinite(wgs_lon) ||
-        !dijun_coord_in_china_box(wgs_lat, wgs_lon)) {
-        *gcj_lat = wgs_lat;
-        *gcj_lon = wgs_lon;
-        return;
-    }
+static void coord_wgs84_to_gcj02_core(double wgs_lat, double wgs_lon,
+                                      double *gcj_lat, double *gcj_lon) {
     double dlat = transform_lat(wgs_lon - 105.0, wgs_lat - 35.0);
     double dlon = transform_lon(wgs_lon - 105.0, wgs_lat - 35.0);
     double rad_lat = wgs_lat / 180.0 * M_PI;
@@ -86,20 +96,13 @@ void dijun_coord_wgs84_to_gcj02(double wgs_lat, double wgs_lon,
     *gcj_lon = wgs_lon + dlon;
 }
 
-void dijun_coord_gcj02_to_wgs84(double gcj_lat, double gcj_lon,
-                                double *wgs_lat, double *wgs_lon) {
-    if (!wgs_lat || !wgs_lon) return;
-    if (!isfinite(gcj_lat) || !isfinite(gcj_lon) ||
-        !dijun_coord_in_china_box(gcj_lat, gcj_lon)) {
-        *wgs_lat = gcj_lat;
-        *wgs_lon = gcj_lon;
-        return;
-    }
+static void coord_gcj02_to_wgs84_core(double gcj_lat, double gcj_lon,
+                                      double *wgs_lat, double *wgs_lon) {
     double lat = gcj_lat;
     double lon = gcj_lon;
     for (int i = 0; i < 12; ++i) {
         double tmp_lat = 0.0, tmp_lon = 0.0;
-        dijun_coord_wgs84_to_gcj02(lat, lon, &tmp_lat, &tmp_lon);
+        coord_wgs84_to_gcj02_core(lat, lon, &tmp_lat, &tmp_lon);
         double dlat = tmp_lat - gcj_lat;
         double dlon = tmp_lon - gcj_lon;
         lat -= dlat;
@@ -108,6 +111,49 @@ void dijun_coord_gcj02_to_wgs84(double gcj_lat, double gcj_lon,
     }
     *wgs_lat = lat;
     *wgs_lon = lon;
+}
+
+void dijun_coord_wgs84_to_gcj02(double wgs_lat, double wgs_lon,
+                                double *gcj_lat, double *gcj_lon) {
+    if (!gcj_lat || !gcj_lon) return;
+    if (!isfinite(wgs_lat) || !isfinite(wgs_lon) ||
+        !dijun_coord_in_china_box(wgs_lat, wgs_lon)) {
+        *gcj_lat = wgs_lat;
+        *gcj_lon = wgs_lon;
+        return;
+    }
+    coord_wgs84_to_gcj02_core(wgs_lat, wgs_lon, gcj_lat, gcj_lon);
+}
+
+void dijun_coord_gcj02_to_wgs84(double gcj_lat, double gcj_lon,
+                                double *wgs_lat, double *wgs_lon) {
+    if (!wgs_lat || !wgs_lon) return;
+    if (!isfinite(gcj_lat) || !isfinite(gcj_lon)) {
+        *wgs_lat = gcj_lat;
+        *wgs_lon = gcj_lon;
+        return;
+    }
+    if (!dijun_coord_in_china_box(gcj_lat, gcj_lon)) {
+        /* 0.015 deg (~1.5 km) border buffer handles China WGS points shifted across the box edge. */
+        if (!coord_in_china_box_margin(gcj_lat, gcj_lon, 0.015)) {
+            *wgs_lat = gcj_lat;
+            *wgs_lon = gcj_lon;
+            return;
+        }
+        double lat = gcj_lat, lon = gcj_lon;
+        coord_gcj02_to_wgs84_core(gcj_lat, gcj_lon, &lat, &lon);
+        /* 1e-6 deg (~0.11m) absorbs IEEE-754 convergence noise on exact box edges
+         * (e.g. lat=27.5, lon=96.0) while keeping overseas points untouched. */
+        if (coord_in_china_box_margin(lat, lon, 1e-6)) {
+            *wgs_lat = lat;
+            *wgs_lon = lon;
+            return;
+        }
+        *wgs_lat = gcj_lat;
+        *wgs_lon = gcj_lon;
+        return;
+    }
+    coord_gcj02_to_wgs84_core(gcj_lat, gcj_lon, wgs_lat, wgs_lon);
 }
 
 double dijun_coord_haversine_m(double lat1, double lon1, double lat2, double lon2) {

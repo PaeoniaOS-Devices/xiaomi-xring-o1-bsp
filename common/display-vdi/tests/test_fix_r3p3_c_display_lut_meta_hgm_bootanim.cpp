@@ -125,13 +125,7 @@ std::string ExtractParamInner(const std::string &src, const std::string &name, s
 /* T1: Verify engine_brightness_mapping_lut.xml against all 4 CheckBrightnessLut invariants */
 void RunT1BrightnessLutXml(const std::string &cfg_dir)
 {
-	const std::string lut_path = cfg_dir + "/engine_brightness_mapping_lut.xml";
-	if (access(lut_path.c_str(), F_OK) != 0) {
-		std::printf("[SKIP-BYOF] %s absent; generate locally via tools/byof/generate_byof_configs.py display-lut\n",
-			    lut_path.c_str());
-		return;
-	}
-	const std::string xml = ReadFileAll(lut_path);
+	const std::string xml = ReadFileAll(cfg_dir + "/engine_brightness_mapping_lut.xml");
 	Check(!xml.empty() && xml.size() > 500000u, "T1.1: engine_brightness_mapping_lut.xml readable & non-empty");
 	if (xml.empty()) return;
 
@@ -155,9 +149,9 @@ void RunT1BrightnessLutXml(const std::string &cfg_dir)
 			auto half_dbv = ParseUintCsv(ExtractParamInner(sub, "to_half_aod_dbv_Lut"));
 			auto half_alpha = ParseUintCsv(ExtractParamInner(sub, "to_half_aod_alpha_Lut"));
 			Check(half_dbv.size() == 3u && half_alpha.size() == 3u &&
-			      half_dbv[0] == 15u && half_dbv[1] == 5460u && half_dbv[2] == 16383u &&
+			      half_dbv[0] == 15u && half_dbv[1] == 8191u && half_dbv[2] == 16383u &&
 			      half_alpha[0] == 10000u,
-			      "T1.3c: MODE_DC_BRIGHTNESS_OFF half_aod LUT params aligned [15, 5460, 16383]");
+			      "T1.3c: MODE_DC_BRIGHTNESS_OFF half_aod LUT params aligned [15, 8191, 16383]");
 		}
 		if (dbv.size() == 65535u && alpha.size() == 65535u) {
 			bool mono_dbv = true;
@@ -169,8 +163,8 @@ void RunT1BrightnessLutXml(const std::string &cfg_dir)
 			}
 			Check(mono_dbv, "T1.4: to_dbv_lut strictly monotonically non-decreasing (CheckBrightnessLut)");
 			Check(dbv[0] == 0u && dbv[1] == expect_min[mi] &&
-			      dbv[57800] == 5460u && dbv[57801] == 5461u && dbv[65534] == 16383u,
-			      "T1.5: to_dbv_lut endpoints match dijun o2s OLED [0, 15, 5460, 5461, 16383]");
+			      dbv[57800] == 8191u && dbv[57801] == 8192u && dbv[65534] == 16383u,
+			      "T1.5: to_dbv_lut endpoints match dijun o2s OLED [0, 15, 8191, 8192, 16383]");
 			Check(alpha[0] != 0u && alpha[65534] <= 10000u && alpha[65534] == 10000u,
 			      "T1.6: to_alpha_lut satisfies alpha[0]!=0 and alpha[65534]<=10000");
 		}

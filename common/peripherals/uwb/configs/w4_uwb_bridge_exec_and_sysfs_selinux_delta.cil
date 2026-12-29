@@ -1,0 +1,15 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Wave A W4 minimal SELinux delta for UWB host/bridge/hilogd closure:
+;;   1. Fixes hilogd_40 dict stat fail errno=13 on /vendor/bin/dijun_uwb_bridge
+;;      (label u:object_r:dijun_sidecar_exec:s0) and peer dijun_* binaries,
+;;      mirroring selinux_mod12_r3_avc_delta.cil:55.
+;;   2. Intentionally does NOT grant sh_40 (develop_domain) access to
+;;      dijun_sidecar_exec: domain.te:172 neverallows develop_domain on
+;;      non-exempt types (+1/+0 regression). sh `ls` Permission denied is
+;;      expected Enforcing isolation; check via root or vendor_common.cil
+;;      classification of dijun_sidecar_exec into exec_attr if desired.
+;;   3. Ensures uwb_service (system domain) can traverse /sys/uwb/ (sys_file dir)
+;;      to read /sys/uwb/uwb_chip_type.
+;; Invariants: new_domains = 0, new_types = 0, Retail/Dev neverallow +0/+0.
+(allow hilogd_40 dijun_sidecar_exec (file (getattr map open read)))
+(allow uwb_service sys_file (dir (getattr search)))

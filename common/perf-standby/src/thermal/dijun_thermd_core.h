@@ -25,6 +25,12 @@ extern "C" {
 #define DIJUN_THERMD_BACKOFF_TEMP_GUARD_MC   42000
 #define DIJUN_THERMD_SKIN_VIGILANCE_MC       39500
 #define DIJUN_THERMD_STATUS_HB_MS            10000ULL
+#define DIJUN_THERMD_PERF_SNAP_HOLDOVER_MS   1500ULL
+#define DIJUN_THERMD_L05_FAILOVER_DWELL_MS   2000ULL
+#define DIJUN_THERMD_L05_RECOVER_TICKS       2U
+#define DIJUN_THERMD_INOTIFY_COALESCE_MS     80ULL
+#define DIJUN_THERMD_INOTIFY_MAX_COALESCE_MS 250ULL
+#define DIJUN_THERMD_INOTIFY_MIN_GAP_MS      250ULL
 #define DIJUN_PERF_STATUS_STALE_SEC   120ULL
 #define DIJUN_L05_PERF_STALE_SEC      5ULL
 #define DIJUN_L05_DIE_TRIP_MC         92000
@@ -132,6 +138,9 @@ typedef struct {
     uint32_t clear_debounce_ticks;
     uint64_t perf_stale_sec;
     uint64_t l05_perf_stale_sec;
+    uint64_t perf_snap_holdover_ms;
+    uint64_t l05_failover_min_dwell_ms;
+    uint32_t l05_failover_recover_ticks;
 } dijun_thermd_config_t;
 
 typedef struct {
@@ -155,10 +164,17 @@ typedef struct {
     bool critical_tz_ok;
 
     dijun_perf_snapshot_t perf_snap;
+    dijun_perf_snapshot_t last_valid_perf_snap;
+    bool has_last_valid_perf_snap;
+    uint64_t perf_snap_fail_since_ms;
+    uint64_t perf_snap_holdover_hits;
     dijun_thermal_ceiling_t last_ceiling;
     dijun_thermd_owner_mode_t owner_mode;
     bool l05_watchdog_tripped;
     bool l05_failover_active;
+    uint64_t l05_failover_enter_ms;
+    uint32_t l05_recover_clean_ticks;
+    uint64_t last_hyst_step_ms;
     char l05_failover_reason[32];
     bool prev_cpu_throttled;
     bool prev_gpu_throttled;
@@ -201,6 +217,12 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms);
 
 /* Compute adaptive sleep interval: 30s in cool (<42 C) screen-off standby, base interval otherwise. */
 int dijun_thermd_compute_sleep_ms(dijun_thermd_ctx_t *ctx);
+
+/* Compute coalesced wakeup timestamp for perf_daemon.status inotify events. */
+uint64_t dijun_thermd_compute_inotify_wake_ms(uint64_t now_ms,
+                                              uint64_t last_step_ms,
+                                              uint64_t first_event_ms,
+                                              uint64_t deadline_ms);
 
 /* Restore all modified CPU/GPU/NPU/DDR caps cleanly (respects live perf_daemon standby floor). */
 void dijun_thermd_restore_baselines(dijun_thermd_ctx_t *ctx);

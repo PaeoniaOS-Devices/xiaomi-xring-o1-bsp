@@ -9,7 +9,7 @@
 #include "dijun_als_cwb_roi.h"
 
 static const char g_als_roi_build_tag[] __attribute__((used)) =
-	"dijun-als-cwb-roi-r8-r10-1d-20261218";
+	"dijun-als-cwb-roi-p1-10-4ch-anticrush-20261225";
 
 const char *dijun_als_roi_module_tag(void)
 {

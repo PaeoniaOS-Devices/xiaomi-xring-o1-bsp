@@ -104,6 +104,8 @@ typedef struct {
     uint32_t               max_workers;
     DijunDnsOfflineCheckFn is_offline_fn;
     void                  *is_offline_user;
+    DijunDnsOfflineCheckFn is_net_down_fn;  /* Optional: 1=no network route -> 0 getaddrinfo() & 0 total_queries */
+    void                  *is_net_down_user;
     DijunDnsResolveFn      resolve_fn;      /* NULL -> default host getaddrinfo() */
     void                  *resolve_user;
 } DijunDnsProxyCfg;
@@ -112,6 +114,7 @@ typedef struct {
     uint64_t total_queries;
     uint64_t ok_queries;
     uint64_t privacy_blocked;
+    uint64_t net_down_blocked;
     uint64_t err_queries;
     uint64_t rejected_peers;
     uint64_t dropped_busy;

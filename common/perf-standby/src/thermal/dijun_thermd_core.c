@@ -475,7 +475,7 @@ static bool write_atomic_0644(const char *target_path, const char *body, size_t 
         return false;
     }
     mode_t old_mask = umask(0022);
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     umask(old_mask);
     if (fd < 0) {
         return false;
@@ -1097,7 +1097,8 @@ static int compute_raw_hyst_level(int cur_level, int32_t temp_mc, const domain_t
 
 static int update_domain_hyst(dijun_hyst_state_t *hs, int32_t temp_mc,
                               const domain_thresh_t *th,
-                              uint32_t rise_deb, uint32_t clear_deb, bool immediate)
+                              uint32_t rise_deb, uint32_t clear_deb,
+                              bool immediate, bool allow_debounce_advance)
 {
     int desired = compute_raw_hyst_level(hs->current_level, temp_mc, th);
     if (desired == hs->current_level) {
@@ -1108,6 +1109,9 @@ static int update_domain_hyst(dijun_hyst_state_t *hs, int32_t temp_mc,
 
     /* Emergency high-temperature bypass skips rise debounce for silicon safety */
     bool emerg_bypass = (desired > hs->current_level) && (temp_mc >= th->emerg_bypass_mc);
+    if (!allow_debounce_advance && !immediate && !emerg_bypass) {
+        return hs->current_level;
+    }
     uint32_t need = immediate ? 1U : ((desired > hs->current_level) ? rise_deb : clear_deb);
     if (need < 1U || emerg_bypass) {
         need = 1U;
@@ -1214,58 +1218,111 @@ static void sample_panel_brightness_locked(dijun_thermd_ctx_t *ctx)
     }
 }
 
-static void refresh_perf_snapshot_locked(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
+static bool perf_snap_is_alive_at(const dijun_thermd_ctx_t *ctx,
+                                  const dijun_perf_snapshot_t *snap,
+                                  uint64_t eff_now_ms)
+{
+    if (!ctx || !snap || !snap->has_perf_hb) {
+        return false;
+    }
+    bool standby_or_aod = (!snap->screen_on ||
+                           snap->state == DIJUN_PERF_REMOTE_STANDBY ||
+                           snap->state == DIJUN_PERF_REMOTE_AOD_DOZE);
+    if (standby_or_aod) {
+        if (!ctx->panel_bri_known) {
+            standby_or_aod = false;
+        } else if (ctx->panel_bri_val > 0ULL && snap->state == DIJUN_PERF_REMOTE_STANDBY) {
+            standby_or_aod = false;
+        }
+    }
+    return dijun_r4p10_perf_hb_is_alive(snap->perf_hb_mono_ms, snap->perf_hb_ttl_ms,
+                                        standby_or_aod, eff_now_ms);
+}
+
+static void holdover_last_valid_perf_snap_locked(dijun_thermd_ctx_t *ctx, uint64_t eff_now_ms)
+{
+    if (ctx->cfg.once_mode || !ctx->has_last_valid_perf_snap || ctx->cfg.perf_snap_holdover_ms == 0ULL) {
+        ctx->has_last_valid_perf_snap = false;
+        ctx->perf_snap_fail_since_ms = 0ULL;
+        return;
+    }
+    if (ctx->perf_snap_fail_since_ms == 0ULL) {
+        ctx->perf_snap_fail_since_ms = eff_now_ms;
+    }
+    bool within_holdover = (eff_now_ms >= ctx->perf_snap_fail_since_ms) &&
+                           ((eff_now_ms - ctx->perf_snap_fail_since_ms) <= ctx->cfg.perf_snap_holdover_ms);
+    if (within_holdover && perf_snap_is_alive_at(ctx, &ctx->last_valid_perf_snap, eff_now_ms)) {
+        ctx->perf_snap = ctx->last_valid_perf_snap;
+        ctx->perf_snap_holdover_hits++;
+        return;
+    }
+    ctx->has_last_valid_perf_snap = false;
+    ctx->perf_snap_fail_since_ms = 0ULL;
+}
+
+static void refresh_perf_snapshot_locked(dijun_thermd_ctx_t *ctx, uint64_t now_ms,
+                                         uint64_t *out_eff_now_ms)
 {
     memset(&ctx->perf_snap, 0, sizeof(ctx->perf_snap));
     ctx->perf_snap.screen_on = true;
     sample_panel_brightness_locked(ctx);
 
     if (ctx->cfg.perf_status_path[0] == '\0' || path_has_dotdot(ctx->cfg.perf_status_path)) {
+        ctx->has_last_valid_perf_snap = false;
+        ctx->perf_snap_fail_since_ms = 0ULL;
+        if (out_eff_now_ms) {
+            *out_eff_now_ms = (now_ms > 0ULL) ? now_ms : dijun_thermd_monotonic_ms();
+        }
         return;
     }
 
     struct stat st;
-    if (stat(ctx->cfg.perf_status_path, &st) != 0) {
-        return;
-    }
-
-    char buf[4096];
-    if (read_whole_text(ctx->cfg.perf_status_path, buf, sizeof(buf)) <= 0) {
-        return;
-    }
-
+    bool transient_io_err = false;
     dijun_perf_snapshot_t parsed;
     memset(&parsed, 0, sizeof(parsed));
-    if (!dijun_parse_perf_status_text(buf, &parsed)) {
-        return;
-    }
-    parsed.mtime_sec = (uint64_t)st.st_mtime;
-    supplement_perf_hb_from_scene_locked(ctx, &parsed);
 
-    /* R4P10 P0-07 (Contract C): Strictly monotonic liveness via dijun_r4p10_perf_hb_is_alive().
-     * Completely wall-clock independent (ZERO time(NULL) / st_mtime comparisons!).
-     * Standby/AOD bounded ceiling (<=45000ms) requires readable panel backlight confirming
-     * non-active display; if brightness is unknown or active (>0 while STANDBY), enforce
-     * strict screen-on TTL (<=5000ms) and trigger failover on expiry or missing heartbeat! */
-    bool standby_or_aod = (!parsed.screen_on ||
-                           parsed.state == DIJUN_PERF_REMOTE_STANDBY ||
-                           parsed.state == DIJUN_PERF_REMOTE_AOD_DOZE);
-    if (standby_or_aod) {
-        if (!ctx->panel_bri_known) {
-            standby_or_aod = false;
-        } else if (ctx->panel_bri_val > 0ULL && parsed.state == DIJUN_PERF_REMOTE_STANDBY) {
-            standby_or_aod = false;
+    if (stat(ctx->cfg.perf_status_path, &st) != 0) {
+        transient_io_err = true;
+    } else {
+        char buf[8192];
+        int r = read_whole_text(ctx->cfg.perf_status_path, buf, sizeof(buf));
+        if (r <= 0 || (size_t)r >= (sizeof(buf) - 1U) || buf[r - 1] != '\n') {
+            transient_io_err = true;
+        } else if (!dijun_parse_perf_status_text(buf, &parsed)) {
+            transient_io_err = true;
+        } else {
+            parsed.mtime_sec = (uint64_t)st.st_mtime;
+            supplement_perf_hb_from_scene_locked(ctx, &parsed);
+            if (!parsed.has_perf_hb) {
+                transient_io_err = true;
+            }
         }
     }
 
+    /* Sample live CLOCK_MONOTONIC strictly AFTER reading perf_daemon.status when now_ms == 0ULL
+     * so a status written during thermal-zone reads never appears in the future (perf_hb > now). */
     uint64_t eff_now_ms = (now_ms > 0ULL) ? now_ms : dijun_thermd_monotonic_ms();
-    if (!parsed.has_perf_hb ||
-        !dijun_r4p10_perf_hb_is_alive(parsed.perf_hb_mono_ms, parsed.perf_hb_ttl_ms,
-                                      standby_or_aod, eff_now_ms)) {
+    if (out_eff_now_ms) {
+        *out_eff_now_ms = eff_now_ms;
+    }
+
+    if (transient_io_err) {
+        holdover_last_valid_perf_snap_locked(ctx, eff_now_ms);
+        return;
+    }
+
+    /* R4P10 P0-07 (Contract C): Strictly monotonic liveness via dijun_r4p10_perf_hb_is_alive().
+     * Genuine heartbeat expiry / future timestamp on a complete status file never holds over. */
+    if (!perf_snap_is_alive_at(ctx, &parsed, eff_now_ms)) {
+        ctx->has_last_valid_perf_snap = false;
+        ctx->perf_snap_fail_since_ms = 0ULL;
         return;
     }
 
     ctx->perf_snap = parsed;
+    ctx->last_valid_perf_snap = parsed;
+    ctx->has_last_valid_perf_snap = true;
+    ctx->perf_snap_fail_since_ms = 0ULL;
 }
 
 /* ---------- Coordinated Sysfs Actuation ---------- */
@@ -1464,7 +1521,8 @@ static size_t format_ceiling_payload_locked(const dijun_thermd_ctx_t *ctx, bool 
         "l05_failover_active=%d\n"
         "l05_failover_reason=%s\n"
         "panel_bri_known=%d\n"
-        "critical_tz_ok=%d\n",
+        "critical_tz_ok=%d\n"
+        "perf_snap_holdover_hits=%" PRIu64 "\n",
         DIJUN_THERMD_PROTO_VERSION,
         alive ? 1 : 0,
         (int)getpid(),
@@ -1513,7 +1571,8 @@ static size_t format_ceiling_payload_locked(const dijun_thermd_ctx_t *ctx, bool 
         ctx->l05_failover_active ? 1 : 0,
         ctx->l05_failover_reason[0] ? ctx->l05_failover_reason : "none",
         ctx->panel_bri_known ? 1 : 0,
-        ctx->critical_tz_ok ? 1 : 0);
+        ctx->critical_tz_ok ? 1 : 0,
+        ctx->perf_snap_holdover_hits);
     if (n <= 0) {
         return 0U;
     }
@@ -1580,6 +1639,9 @@ void dijun_thermd_config_defaults(dijun_thermd_config_t *cfg)
     cfg->clear_debounce_ticks = 3U;
     cfg->perf_stale_sec = DIJUN_PERF_STATUS_STALE_SEC;
     cfg->l05_perf_stale_sec = DIJUN_L05_PERF_STALE_SEC;
+    cfg->perf_snap_holdover_ms = DIJUN_THERMD_PERF_SNAP_HOLDOVER_MS;
+    cfg->l05_failover_min_dwell_ms = DIJUN_THERMD_L05_FAILOVER_DWELL_MS;
+    cfg->l05_failover_recover_ticks = DIJUN_THERMD_L05_RECOVER_TICKS;
 }
 
 int dijun_thermd_init(dijun_thermd_ctx_t *ctx, const dijun_thermd_config_t *cfg)
@@ -1617,7 +1679,7 @@ int dijun_thermd_init(dijun_thermd_ctx_t *ctx, const dijun_thermd_config_t *cfg)
     discover_thermal_zones_locked(ctx);
     discover_cpu_domains_locked(ctx);
     discover_devfreq_domains_locked(ctx);
-    refresh_perf_snapshot_locked(ctx, dijun_thermd_monotonic_ms());
+    refresh_perf_snapshot_locked(ctx, 0ULL, NULL);
 
     ctx->owner_mode = ctx->perf_snap.alive ? DIJUN_OWNER_COOP_SYNTH : DIJUN_OWNER_FALLBACK_STANDALONE;
     ctx->last_ceiling.proto_version = DIJUN_THERMD_PROTO_VERSION;
@@ -1918,6 +1980,9 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
     pthread_mutex_lock(&ctx->lock);
 
     /* 1. Read real thermal sensors with per-domain validity tracking (NEVER backfill 0 as cool!) */
+    bool live_clock = (now_ms == 0ULL);
+    uint64_t step_now_ms = live_clock ? dijun_thermd_monotonic_ms() : now_ms;
+
     int32_t max_mc[THERM_SENSOR_DOM_CNT];
     bool dom_has_zone[THERM_SENSOR_DOM_CNT];
     bool dom_valid[THERM_SENSOR_DOM_CNT];
@@ -1948,26 +2013,44 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
                           dom_valid[THERM_SENSOR_BATT];
     ctx->critical_tz_ok = critical_tz_ok;
 
-    /* 2. Per-domain hysteresis + debounce update */
+    /* 2. Refresh perf_daemon snapshot (Contract C monotonic heartbeat, live-clock post-read) */
+    refresh_perf_snapshot_locked(ctx, live_clock ? 0ULL : step_now_ms, &step_now_ms);
+
+    /* 3. Per-domain hysteresis + debounce update (sub-interval bursts never accelerate debounce,
+     * while emergency >= critical thresholds always bypass debounce immediately) */
     bool immediate = ctx->cfg.once_mode;
+    uint64_t min_hyst_gap = (uint64_t)(ctx->cfg.interval_ms / 2);
+    bool hyst_tick_due = immediate ||
+                         (ctx->last_hyst_step_ms == 0ULL) ||
+                         (step_now_ms < ctx->last_hyst_step_ms) ||
+                         ((step_now_ms - ctx->last_hyst_step_ms) >= min_hyst_gap);
+    if (hyst_tick_due) {
+        ctx->last_hyst_step_ms = step_now_ms;
+    }
     int soc_lvl = update_domain_hyst(&ctx->hyst[THERM_SENSOR_SOC], max_mc[THERM_SENSOR_SOC],
                                      &k_domain_thresh[THERM_SENSOR_SOC],
-                                     ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks, immediate);
+                                     ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks,
+                                     immediate, hyst_tick_due);
     int gpu_raw_lvl = update_domain_hyst(&ctx->hyst[THERM_SENSOR_GPU], max_mc[THERM_SENSOR_GPU],
                                          &k_domain_thresh[THERM_SENSOR_GPU],
-                                         ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks, immediate);
+                                         ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks,
+                                         immediate, hyst_tick_due);
     int npu_raw_lvl = update_domain_hyst(&ctx->hyst[THERM_SENSOR_NPU], max_mc[THERM_SENSOR_NPU],
                                          &k_domain_thresh[THERM_SENSOR_NPU],
-                                         ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks, immediate);
+                                         ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks,
+                                         immediate, hyst_tick_due);
     int skin_lvl = update_domain_hyst(&ctx->hyst[THERM_SENSOR_SKIN], max_mc[THERM_SENSOR_SKIN],
                                       &k_domain_thresh[THERM_SENSOR_SKIN],
-                                      ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks, immediate);
+                                      ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks,
+                                      immediate, hyst_tick_due);
     int pcb_lvl = update_domain_hyst(&ctx->hyst[THERM_SENSOR_PCB], max_mc[THERM_SENSOR_PCB],
                                      &k_domain_thresh[THERM_SENSOR_PCB],
-                                     ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks, immediate);
+                                     ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks,
+                                     immediate, hyst_tick_due);
     int batt_lvl = update_domain_hyst(&ctx->hyst[THERM_SENSOR_BATT], max_mc[THERM_SENSOR_BATT],
                                       &k_domain_thresh[THERM_SENSOR_BATT],
-                                      ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks, immediate);
+                                      ctx->cfg.rise_debounce_ticks, ctx->cfg.clear_debounce_ticks,
+                                      immediate, hyst_tick_due);
 
     /* Combine chassis comfort (quiet_therm) & PCB NTC (cpu_therm) + battery compute derating */
     int chassis_lvl = max_int(skin_lvl, pcb_lvl);
@@ -1997,8 +2080,7 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
 
     int overall_lvl = max_int(max_int(cpu_lvl, gpu_lvl), max_int(npu_lvl, ddr_lvl));
 
-    /* 3. Refresh perf_daemon snapshot (Contract C monotonic heartbeat) & resolve write ownership */
-    refresh_perf_snapshot_locked(ctx, now_ms);
+    /* 3b. Resolve L0.5 passive yield vs immediate failover + bounded exit hysteresis/dwell */
     bool perf_tz_ok = ctx->perf_snap.has_tz_valid_mask &&
                       ((ctx->perf_snap.tz_valid_mask & 0x7ULL) == 0x7ULL);
     bool perf_standby = ctx->perf_snap.alive &&
@@ -2013,25 +2095,69 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
      *   - panel backlight readability is known, AND
      *   - critical thermal zones (SoC/Skin/Battery) are valid on both thermd and perf_daemon.
      * On timeout, unknown brightness, or critical thermal zone failure, immediately disengage
-     * L0.5 passive yield and take over conservative thermal throttling! */
+     * L0.5 passive yield (0 delay) and require dwell + consecutive clean ticks before releasing. */
     bool l05_yield_npu = false;
-    ctx->l05_failover_active = false;
-    snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "none");
-
-    bool can_yield_l05 = ctx->cfg.l05_watchdog_mode &&
-                         ctx->perf_snap.alive &&
-                         ctx->panel_bri_known &&
-                         critical_tz_ok &&
-                         perf_tz_ok;
-    if (ctx->cfg.l05_watchdog_mode && !can_yield_l05) {
-        ctx->l05_failover_active = true;
-        if (!ctx->perf_snap.alive) {
-            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "hb_timeout");
-        } else if (!ctx->panel_bri_known) {
-            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "bri_unknown");
+    bool raw_can_yield_l05 = ctx->cfg.l05_watchdog_mode &&
+                             ctx->perf_snap.alive &&
+                             ctx->panel_bri_known &&
+                             critical_tz_ok &&
+                             perf_tz_ok;
+    bool can_yield_l05 = raw_can_yield_l05;
+    if (ctx->cfg.l05_watchdog_mode) {
+        if (!raw_can_yield_l05) {
+            if (!ctx->l05_failover_active) {
+                ctx->l05_failover_enter_ms = step_now_ms;
+            }
+            ctx->l05_failover_active = true;
+            ctx->l05_recover_clean_ticks = 0U;
+            if (!ctx->perf_snap.alive) {
+                snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "hb_timeout");
+            } else if (!ctx->panel_bri_known) {
+                snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "bri_unknown");
+            } else {
+                snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "tz_invalid");
+            }
+        } else if (ctx->l05_failover_active) {
+            bool dwell_bypass = ctx->cfg.once_mode ||
+                                (ctx->cfg.l05_failover_min_dwell_ms == 0ULL &&
+                                 ctx->cfg.l05_failover_recover_ticks <= 1U);
+            if (dwell_bypass) {
+                ctx->l05_failover_active = false;
+                ctx->l05_failover_enter_ms = 0ULL;
+                ctx->l05_recover_clean_ticks = 0U;
+                snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "none");
+            } else {
+                if (ctx->l05_recover_clean_ticks < UINT32_MAX) {
+                    ctx->l05_recover_clean_ticks++;
+                }
+                uint64_t dwell_ms = (step_now_ms >= ctx->l05_failover_enter_ms)
+                                        ? (step_now_ms - ctx->l05_failover_enter_ms)
+                                        : 0ULL;
+                uint32_t need_ticks = (ctx->cfg.l05_failover_recover_ticks >= 1U)
+                                          ? ctx->cfg.l05_failover_recover_ticks
+                                          : 1U;
+                if (dwell_ms >= ctx->cfg.l05_failover_min_dwell_ms &&
+                    ctx->l05_recover_clean_ticks >= need_ticks) {
+                    ctx->l05_failover_active = false;
+                    ctx->l05_failover_enter_ms = 0ULL;
+                    ctx->l05_recover_clean_ticks = 0U;
+                    snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "none");
+                } else {
+                    can_yield_l05 = false;
+                    snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "recover_dwell");
+                }
+            }
         } else {
-            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "tz_invalid");
+            ctx->l05_failover_active = false;
+            ctx->l05_failover_enter_ms = 0ULL;
+            ctx->l05_recover_clean_ticks = 0U;
+            snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "none");
         }
+    } else {
+        ctx->l05_failover_active = false;
+        ctx->l05_failover_enter_ms = 0ULL;
+        ctx->l05_recover_clean_ticks = 0U;
+        snprintf(ctx->l05_failover_reason, sizeof(ctx->l05_failover_reason), "none");
     }
     if (!critical_tz_ok || (ctx->cfg.l05_watchdog_mode && ctx->perf_snap.alive && !perf_tz_ok)) {
         /* Missing/failed critical thermal sensor -> enforce conservative L2 safety floor! */
@@ -2094,14 +2220,15 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
         (gpu_lvl != ctx->last_ceiling.gpu_level) ||
         (npu_lvl != ctx->last_ceiling.npu_level) ||
         (ddr_lvl != ctx->last_ceiling.ddr_level) ||
+        (chassis_lvl != ctx->last_ceiling.skin_level) ||
         (next_owner != ctx->owner_mode);
 
     if (level_changed) {
         thermd_log_locked(
             ctx,
-            "transition overall=%d->%d cpu=%d gpu=%d npu=%d ddr=%d owner=%s (soc=%d gpu_t=%d npu_t=%d skin=%d batt=%d)",
+            "transition overall=%d->%d cpu=%d gpu=%d npu=%d ddr=%d skin_lvl=%d owner=%s (soc=%d gpu_t=%d npu_t=%d skin=%d batt=%d)",
             ctx->last_ceiling.overall_level, overall_lvl,
-            cpu_lvl, gpu_lvl, npu_lvl, ddr_lvl,
+            cpu_lvl, gpu_lvl, npu_lvl, ddr_lvl, chassis_lvl,
             dijun_owner_mode_name(next_owner),
             (int)max_mc[THERM_SENSOR_SOC],
             (int)max_mc[THERM_SENSOR_GPU],
@@ -2113,7 +2240,7 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
     ctx->owner_mode = next_owner;
 
     /* 3b. Persist shell-thermal passive-trip guard when real thermal domains are safely cool */
-    guard_shell_thermal_locked(ctx, now_ms, max_mc, critical_tz_ok, overall_lvl);
+    guard_shell_thermal_locked(ctx, step_now_ms, max_mc, critical_tz_ok, overall_lvl);
 
     /* 4. Synthesize ceilings & actuate without fighting perf_daemon */
     bool cpu_active = (cpu_lvl > 0);
@@ -2161,7 +2288,7 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
     ctx->last_ceiling.thermd_alive = true;
     ctx->last_ceiling.thermd_pid = (int32_t)getpid();
     ctx->last_ceiling.seq = ctx->seq;
-    ctx->last_ceiling.timestamp_ms = now_ms;
+    ctx->last_ceiling.timestamp_ms = step_now_ms;
     ctx->last_ceiling.owner_mode = ctx->owner_mode;
     ctx->last_ceiling.overall_level = overall_lvl;
     ctx->last_ceiling.cpu_level = cpu_lvl;
@@ -2186,10 +2313,32 @@ int dijun_thermd_step(dijun_thermd_ctx_t *ctx, uint64_t now_ms)
     ctx->last_ceiling.effective_npu_max_hz = eff_npu;
     ctx->last_ceiling.effective_ddr_max_hz = eff_ddr;
 
-    publish_status_locked(ctx, now_ms, level_changed || ctx->step_count == 1ULL || ctx->cfg.once_mode, true);
+    publish_status_locked(ctx, step_now_ms, level_changed || ctx->step_count == 1ULL || ctx->cfg.once_mode, true);
 
     pthread_mutex_unlock(&ctx->lock);
     return overall_lvl;
+}
+
+uint64_t dijun_thermd_compute_inotify_wake_ms(uint64_t now_ms,
+                                              uint64_t last_step_ms,
+                                              uint64_t first_event_ms,
+                                              uint64_t deadline_ms)
+{
+    uint64_t min_gap_at = (last_step_ms > 0ULL)
+                              ? (last_step_ms + DIJUN_THERMD_INOTIFY_MIN_GAP_MS)
+                              : now_ms;
+    uint64_t coalesce_at = now_ms + DIJUN_THERMD_INOTIFY_COALESCE_MS;
+    uint64_t max_burst_at = (first_event_ms > 0ULL)
+                                ? (first_event_ms + DIJUN_THERMD_INOTIFY_MAX_COALESCE_MS)
+                                : coalesce_at;
+    if (coalesce_at > max_burst_at) {
+        coalesce_at = max_burst_at;
+    }
+    uint64_t wake_at = (coalesce_at > min_gap_at) ? coalesce_at : min_gap_at;
+    if (deadline_ms > 0ULL && wake_at > deadline_ms) {
+        wake_at = deadline_ms;
+    }
+    return wake_at;
 }
 
 int dijun_thermd_compute_sleep_ms(dijun_thermd_ctx_t *ctx)
@@ -2240,7 +2389,7 @@ void dijun_thermd_restore_baselines(dijun_thermd_ctx_t *ctx)
         return;
     }
     pthread_mutex_lock(&ctx->lock);
-    refresh_perf_snapshot_locked(ctx, dijun_thermd_monotonic_ms());
+    refresh_perf_snapshot_locked(ctx, 0ULL, NULL);
 
     for (int i = 0; i < DIJUN_CPU_CLUSTER_COUNT; ++i) {
         dijun_cpu_domain_t *c = &ctx->cpus[i];

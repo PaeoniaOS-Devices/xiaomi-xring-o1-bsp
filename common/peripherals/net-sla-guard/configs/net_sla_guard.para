@@ -1,0 +1,13 @@
+# WaveH4-B9 dijun 5G+Wi-Fi dual-link, game low-latency, and screen-off ICMP wake-guard
+# LOAD_PARAM_ONLY_ADD compatible (unique keys, default disabled=0 for Fail-Closed bringup)
+# Deploy target: vendor_b:/etc/param/net_sla_guard.para
+persist.dijun.net_sla.enabled=0
+const.dijun.net_sla.screen_off_icmp_guard=1
+const.dijun.net_sla.dual_link_allowed=1
+const.dijun.net_sla.use_embedded_minet=0
+const.dijun.net_sla.miwill_iface=miw0
+const.dijun.net_sla.miwill_mode=redudancy
+const.dijun.net_sla.port_5g=wlan0
+const.dijun.net_sla.port_24g=wlan1
+const.dijun.net_sla.sla_proc_dir=/proc/sla
+const.dijun.net_sla.socket_path=/dev/unix/socket/dijun/net_sla.v1

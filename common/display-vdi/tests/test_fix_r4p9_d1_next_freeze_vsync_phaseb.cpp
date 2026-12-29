@@ -284,7 +284,7 @@ void RunCcoreTests(void)
 	lc.alpha = 65535u;
 	lc.blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
 	lc.rotation = DRM_MODE_ROTATE_0;
-	lc.assigned_rch_id = -1;
+	lc.assigned_rch_id = DIJUN_RCH_G_0;
 
 	int32_t pf = -1;
 	Check(dijun_vdi_commit_layers(&v, &lc, 1u, &pf) == 0, "C2: commit 10-bit layer ok");

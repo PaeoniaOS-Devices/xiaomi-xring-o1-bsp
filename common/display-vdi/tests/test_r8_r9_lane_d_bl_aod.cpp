@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Host 3-mode unit test for R8-r9 Lane D BYOF/generic backlight LUT & AOD gate:
+ * Host 3-mode unit test for R8-r9 Lane D o2s 41-point backlight LUT & AOD gate:
  *   - Exhaustive forward monotonicity over all level in [0..65535]
  *   - Exhaustive inverse monotonicity over all hw in [0..16383]
- *   - Dynamic LUT anchor calibration round-trips (4-anchor linear fallback or local BYOF header)
+ *   - Exact 42-entry LUT anchor calibration round-trips (no linear fallback)
  *   - Exact endpoints (0->0, 1->15, 57800->5460, 57801->5461, 65535->16383)
- *   - Reduced/edge hw_max scaling & clamping (0, 10, 15, 1000, 4095, 5460, 8191, 16383, 99999)
+ *   - Reduced/edge hw_max scaling & clamping (0, 10, 15, 1000, 4095, 5460, 12285, 99999)
  *   - AOD gate precedence (force_off, oled_blank.lock, pocket_guard, enable=, persist.dijun.aod.enable)
  */
 #ifndef _GNU_SOURCE

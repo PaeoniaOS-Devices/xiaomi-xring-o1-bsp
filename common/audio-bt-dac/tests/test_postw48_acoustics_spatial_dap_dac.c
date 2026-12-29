@@ -110,12 +110,12 @@ static void test_full_power_and_calr_gating(const char *tmpdir) {
     xr_audio_compute_speaker_hw_gains(&ctx);
     CHECK(ctx.eff_b_amp_gain == 10u && ctx.eff_t_amp_gain == 10u, "unprotected redline Amp Gain == 10");
 
-    /* Protected + valid CAL_R + full_power=1 -> Stock OS4.0.5.0 18 / 18 & 409 / 409 */
+    /* Protected + valid CAL_R + full_power=1 -> b000030 T3 18/18 dB & 397/389 (-3.00/-5.00 dB). */
     ctx.smartpa_protected = true;
     xr_audio_compute_speaker_hw_gains(&ctx);
     CHECK(ctx.calr_valid, "CAL_R loaded & verified in [6500..14000]");
     CHECK(ctx.eff_b_amp_gain == 18u && ctx.eff_t_amp_gain == 18u, "full-power Amp Gain == 18/18");
-    CHECK(ctx.eff_b_dig_vol == 409u && ctx.eff_t_dig_vol == 409u, "full-power Digital PCM Vol == 409/409");
+    CHECK(ctx.eff_b_dig_vol == 397u && ctx.eff_t_dig_vol == 389u, "b000030 Digital PCM Vol == 397/389 (-3/-5 dB)");
 
     /* Protected + invalid CAL_R -> baseline-T4 strict Fail-Safe 10/10 dB & 401/397 (AGENTS.md Rule 8) */
     ctx.calr_b = 0;
@@ -138,19 +138,29 @@ static void test_full_power_and_calr_gating(const char *tmpdir) {
     unsetenv("DIJUN_SMARTPA_CALR_PATH");
 }
 
-/* --- Test 2: +9 dB SPL Gain vs W45, Zero Flat-Top Clipping Across 20Hz..20kHz, 15-Step Volume --- */
+/* --- Test 2: Single-Layer Volume Identity, Top -1 dBFS Lookahead Safeguard, Bottom Bit-Transparent --- */
 static void test_speaker_dsp_fullpower_sweep_and_volume(void) {
-    /* 15-step logarithmic volume curve monotonicity & endpoints */
+    /* 15-step linear volume ramp monotonicity & identity pass-through (zero double -42 dB curve) */
     CHECK(dijun_spk_volume_step_to_q20(0u) == 0u, "vol step 0 == mute");
     CHECK(dijun_spk_volume_step_to_q20(15u) == 1000000u, "vol step 15 == unity");
     for (uint32_t s = 1u; s <= 15u; s++) {
         CHECK(dijun_spk_volume_step_to_q20(s) > dijun_spk_volume_step_to_q20(s - 1u),
-              "15-step log volume strictly monotonic");
+              "15-step linear volume strictly monotonic");
     }
     CHECK(dijun_spk_calibrate_volume_q20(0u) == 0u, "calibrate vol 0");
+    CHECK(dijun_spk_calibrate_volume_q20(250000u) == 250000u, "calibrate vol identity 0.25");
+    CHECK(dijun_spk_calibrate_volume_q20(670000u) == 670000u, "calibrate vol identity 0.67");
     CHECK(dijun_spk_calibrate_volume_q20(1000000u) == 1000000u, "calibrate vol unity");
+    CHECK(dijun_spk_calibrate_volume_q20(1500000u) == 1000000u, "calibrate vol clamp >1.0");
+    CHECK(fabsf(DIJUN_SPK_BOT_PRETRIM_GAIN - 0.595662f) < 1e-5f &&
+          fabsf(DIJUN_SPK_TOP_PRETRIM_GAIN - 0.501187f) < 1e-5f,
+          "b000029 restores Pre-DSP1 trim (-4.50 / -6.00 dB)");
+    CHECK(DIJUN_SPK_HW_DIG_VOL_BASE_0DB == 409u &&
+          DIJUN_SPK_HW_DIG_VOL_BOT_TARGET == 397u &&
+          DIJUN_SPK_HW_DIG_VOL_TOP_TARGET == 389u,
+          "CS35L43 Digital PCM Volume target constants 409 / 397(-3dB) / 389(-5dB)");
 
-    /* Full-scale 0 dBFS 1 kHz sine sweep: check +3.9 dB DSP headroom release + +5.0 dB mixer = ~+9 dB total */
+    /* Full-scale 0 dBFS 1 kHz sine: Top capped <= 10362 (-10.00 dBFS), Bottom <= 13819 (-7.50 dBFS) */
     struct dijun_spk_dsp_state st;
     memset(&st, 0, sizeof(st));
     dijun_spk_dsp_reset(&st, 48000u, 2u);
@@ -163,6 +173,7 @@ static void test_speaker_dsp_fullpower_sweep_and_volume(void) {
     }
     dijun_spk_apply_hpf_and_trim_s16(&st, pcm, N, 48000u, 2u);
     dijun_spk_apply_dyn_peq_s16(&st, pcm, N, 48000u, 2u);
+    CHECK(st.dyn_eq_depth > 0.55f, "b000030 dyn_peq active at 0 dBFS 1kHz post-cavity-EQ");
     uint32_t peak = 0u;
     (void)dijun_spk_apply_lookahead_limiter_s16(&st, pcm, N, 48000u, 2u, true, &peak);
 
@@ -175,17 +186,13 @@ static void test_speaker_dsp_fullpower_sweep_and_volume(void) {
         if (a1 > bot_max) bot_max = a1;
         if (a0 >= 32767u || a1 >= 32767u) flat_clips++;
     }
-    CHECK(flat_clips == 0u, "zero flat-top clipped samples on 0 dBFS 1kHz");
-    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16 && top_max >= 12500u, "Top ceiling in [12500..15200] (W49D DEF-16)");
-    CHECK(bot_max <= DIJUN_SPK_SOFT_CEIL_S16 && bot_max >= 16000u, "Bottom ceiling in [16000..18400] (W49D DEF-16)");
+    CHECK(flat_clips == 0u, "zero flat-top clipped samples on 32000 1kHz");
+    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16 && top_max >= 5500u,
+          "Top 1kHz cavity-EQ + lookahead bounded <= 10362 (-10.00 dBFS)");
+    CHECK(bot_max <= DIJUN_SPK_SOFT_CEIL_S16 && bot_max >= 9500u,
+          "Bottom 1kHz cavity-EQ + lookahead bounded <= 13819 (-7.50 dBFS)");
 
-    /* Total acoustic SPL gain vs W45 baseline (including +4.5 dB CS35L43 Halo PEQ + +5.0 dB mixer restoration) */
-    double dsp_db_gain = 20.0 * log10((double)bot_max / 16623.0) + 4.5;
-    double mixer_db_gain = (18.0 - 15.0) + 2.0; /* +5.0 dB hardware gain restoration */
-    double total_spl_gain = dsp_db_gain + mixer_db_gain;
-    CHECK(total_spl_gain >= 8.2 && total_spl_gain <= 11.5, "total physical SPL gain ~+9.5 dB vs W45");
-
-    /* Log-frequency sweep 20 Hz .. 20 kHz: verify zero flat-top clips & strict asymmetric ceiling */
+    /* Log-frequency sweep 20 Hz .. 20 kHz: verify zero flat-top clips & dual pre-DSP1 ceilings */
     dijun_spk_dsp_reset(&st, 48000u, 2u);
     uint32_t sweep_clips = 0u, sweep_top_max = 0u, sweep_bot_max = 0u;
     double phase = 0.0;
@@ -210,8 +217,8 @@ static void test_speaker_dsp_fullpower_sweep_and_volume(void) {
         }
     }
     CHECK(sweep_clips == 0u, "20Hz..20kHz full-scale sweep zero flat-top clips");
-    CHECK(sweep_top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16, "20Hz..20kHz sweep Top <= 18860");
-    CHECK(sweep_bot_max <= DIJUN_SPK_SOFT_CEIL_S16, "20Hz..20kHz sweep Bot <= 28000");
+    CHECK(sweep_top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16, "20Hz..20kHz sweep Top <= 10362 (-10.00 dBFS)");
+    CHECK(sweep_bot_max <= DIJUN_SPK_SOFT_CEIL_S16 && sweep_bot_max >= 11000u, "20Hz..20kHz sweep Bot <= 13819 (-7.50 dBFS)");
 }
 
 /* --- Test 3: Landscape 180-deg Pre-Crossover L/R Swap & 200% Outdoor Vocal Boost --- */
@@ -240,9 +247,11 @@ static void test_landscape_swap_and_outdoor_boost(void) {
         if (a0 > top_max) top_max = a0;
         if (a1 > bot_max) bot_max = a1;
     }
-    /* Physical Top Ch0 MUST still respect 15200 ceiling; physical Bottom Ch1 passes 140 Hz up to ~17500! */
-    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16, "swapped ROTATION_270 keeps physical Top Ch0 <= 15200");
-    CHECK(bot_max > 15000u && bot_max <= DIJUN_SPK_SOFT_CEIL_S16, "swapped ROTATION_270 routes Left 140Hz to Bottom Ch1");
+    /* Physical Top Ch0 respects 10362 (-10.00 dBFS) ceiling; physical Bottom Ch1 routes
+     * Left 140Hz (-4.50 dB pre-trim) safely under 13819 (-7.50 dBFS). */
+    CHECK(top_max <= DIJUN_SPK_TOP_SOFT_CEIL_S16, "swapped ROTATION_270 keeps physical Top Ch0 <= 10362");
+    CHECK(bot_max >= 9500u && bot_max <= DIJUN_SPK_SOFT_CEIL_S16,
+          "swapped ROTATION_270 routes Left 140Hz at -4.5dB trim to Bottom Ch1");
 
     /* 200% Outdoor Vocal Boost: mid-level 1.5 kHz speech lifts significantly while respecting limiter ceiling */
     int16_t norm_pcm[1024u * 2u], boost_pcm[1024u * 2u];

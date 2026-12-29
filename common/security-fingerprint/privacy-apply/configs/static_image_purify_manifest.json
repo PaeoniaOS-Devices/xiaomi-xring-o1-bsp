@@ -5,16 +5,26 @@
   "invariants": {
     "r4p9_class_c_188_keys_untouched": true,
     "keep_stock_sceneboard": true,
+    "default_safe_mask": "0x07",
     "preserve_ads_service_hsp_stub": "system/app/appServiceFwk/AdsServiceHsp/AdsServiceHsp.hsp",
+    "preserve_ads_service_hsp_bundle": "com.huawei.hmos.adshsp",
     "protected_uids_never_blocked": [
       { "uid": 0, "name": "root" },
       { "uid": 1202, "name": "faultloggerd" },
-      { "uid": 3060, "name": "installs" }
+      { "uid": 3060, "name": "installs" },
+      { "uid": 7788, "name": "security_privacy_server" },
+      { "uid": 7995, "name": "cccs" },
+      { "uid": 7996, "name": "cloud_develop_proxy" },
+      { "uid": 7997, "name": "client_cloud_accelerate" }
     ],
     "obsolete_115_uids_removed": [3111, 6104],
-    "new_130_uids_covered": [7508, 7995]
+    "removed_nonexistent_130_bundles": ["com.huawei.hms.appverify"],
+    "new_130_uids_covered": [7508, 7032],
+    "browser_url_check_uid": 7032,
+    "browser_url_check_service": "safe_browsing_service"
   },
   "hap_pruning": {
+    "total_removed_haps": 9,
     "remove_safe": [
       "system/app/Ads/ads_data.hap",
       "system/app/Ads/ads_service.hap",
@@ -22,15 +32,21 @@
       "system/app/Analytics/analyticsservice.hap",
       "system/app/HiViewX/HiViewX.hap",
       "system/app/FeatureAdvisor/FeatureAdvisor.hap",
-      "system/app/AccountGlobalService/GiftCenter.hap"
-    ],
-    "remove_optional_after_live_verify": [
+      "system/app/AccountGlobalService/GiftCenter.hap",
       "system/app/Tips/Tips.hap",
       "system/app/MyHuaweiHmos/MyHuaweiHmos.hap"
     ],
+    "remove_optional_after_live_verify": [],
     "must_preserve_stubs": [
       "system/app/appServiceFwk/AdsServiceHsp/AdsServiceHsp.hsp",
       "system/app/AccountGlobalService/AccountGlobalService.hap"
+    ],
+    "must_preserve_bundles": [
+      "com.huawei.hmos.adshsp",
+      "com.huawei.hmos.finddevice",
+      "com.huawei.hmsapp.appgallery",
+      "com.huawei.hms.accountglobalservice",
+      "com.huawei.hms.huaweiid"
     ]
   },
   "init_cfg_demotions": [
@@ -67,6 +83,8 @@
     "binary": "/vendor/bin/dijun_privacy_apply",
     "rules": "/vendor/etc/dijun/privacy_rules_130.conf",
     "init_cfg": "/vendor/etc/init/init.dijun.privacy_apply.cfg",
+    "selinux_delta": "selinux_delta_privacy_apply.cil",
+    "default_mask": "0x07",
     "resident_ram_bytes": 0,
     "null_sink_http_revived": false
   }

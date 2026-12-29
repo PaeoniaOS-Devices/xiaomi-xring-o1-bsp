@@ -255,13 +255,14 @@ int main(int argc, char **argv)
               "T2a flat gravity start");
         Check(!srv->flat_latched_, "T2a not latched at 0ms");
 
-        /* First 279 frame passes at +50ms; another passes at +80ms (<120ms dwell) */
+        /* First 279 frame passes at +50ms; another passes at +80ms (<120ms dwell).
+         * Default OHOS mapping swaps 1<->3 (SubHAL 1 -> OHOS 3), preserving raw 1.0 in latch. */
         Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t0 + 50 * kMs, 0.0f), t0 + 50 * kMs, t0 + 50 * kMs, &w) &&
               Near(w.values[0], 0.0f),
               "T2a first 279 frame passes");
         Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t0 + 80 * kMs, 1.0f), t0 + 80 * kMs, t0 + 80 * kMs, &w) &&
-              Near(w.values[0], 1.0f),
-              "T2a <120ms dwell allows transition");
+              Near(w.values[0], 3.0f),
+              "T2a <120ms dwell allows transition (SubHAL 1 -> OHOS 3)");
 
         /* [0, 0, 0] warmup sample must not reset flat_enter_since or clobber cached gravity */
         srv->PackSubHalEventLocked(grv, MakeVec3Ev(257, 9, t0 + 100 * kMs, 0.0f, 0.0f, 0.0f),
@@ -398,8 +399,8 @@ int main(int argc, char **argv)
                                                 t5 + 460 * kMs);
         Check(srv->MaybeFlushPendingDevOrientExitLocked(t5 + 460 * kMs, t5 + 460 * kMs, &w) &&
               w.sensor_id == DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION &&
-              Near(w.values[0], 3.0f) && !srv->flat_latched_,
-              "T3b on-change single event flushed at +260ms");
+              Near(w.values[0], 1.0f) && !srv->flat_latched_,
+              "T3b on-change single event flushed at +260ms (SubHAL 3 -> OHOS 1)");
 
         /* T3c: Rotate while flat (on-change single event 3->1 suppressed while |z|=9.8),
          *      then lift upright (|z|=1.0) with NO second 279 event -> must flush 1.0 after >=250ms! */
@@ -423,8 +424,8 @@ int main(int argc, char **argv)
         srv->RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_GRAVITY, 9.7f, 0.0f, 1.0f,
                                                 t6 + 660 * kMs);
         Check(srv->MaybeFlushPendingDevOrientExitLocked(t6 + 660 * kMs, t6 + 660 * kMs, &w) &&
-              Near(w.values[0], 1.0f) && !srv->flat_latched_,
-              "T3c rotate-while-flat on-change 1.0 flushed after 260ms upright");
+              Near(w.values[0], 3.0f) && !srv->flat_latched_,
+              "T3c rotate-while-flat on-change 1.0 flushed after 260ms upright (SubHAL 1 -> OHOS 3)");
 
         /* T3d: Jitter 1->2->1 while flat, then lift upright -> NO spurious 2.0, unlatches after >=250ms */
         const int64_t t7 = 40000LL * kMs;
@@ -479,11 +480,11 @@ int main(int argc, char **argv)
         Check(!srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t0 + 1150 * kMs, 1.0f),
                                           t0 + 1150 * kMs, t0 + 1150 * kMs, &w),
               "T4 delta==1000ms still fresh and suppressed");
-        /* At t0 + 1151ms (delta==1001ms > 1000ms) EXPIRED -> Fail-Open passthrough */
+        /* At t0 + 1151ms (delta==1001ms > 1000ms) EXPIRED -> Fail-Open passthrough (SubHAL 1 -> OHOS 3) */
         Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t0 + 1151 * kMs, 1.0f),
                                          t0 + 1151 * kMs, t0 + 1151 * kMs, &w) &&
-              Near(w.values[0], 1.0f) && !srv->flat_latched_,
-              "T4 delta==1001ms expired -> Fail-Open unlatched");
+              Near(w.values[0], 3.0f) && !srv->flat_latched_,
+              "T4 delta==1001ms expired -> Fail-Open unlatched (SubHAL 1 -> OHOS 3)");
         delete srv;
     }
 
@@ -816,6 +817,143 @@ int main(int argc, char **argv)
         th1.join();
         th2.join();
         Check(ok.load(), "T8 concurrent TSan stress clean");
+        delete srv;
+    }
+
+    /* T9: b000041 P0-3 DEVICE_ORIENTATION(279) 1<->3 OHOS polarity calibration,
+     *     invalid displayOrientation=4 clamp/drop, hot-config A/B override,
+     *     and audio L/R channel non-inversion check. */
+    {
+        ::unlink(conf_path.c_str());
+        ::unlink(conf_link.c_str());
+        const std::string dead_audio_sock = work + "/no_such_audio.v1";
+        ::setenv("DIJUN_SENSOR_ROTATION_CONF", conf_path.c_str(), 1);
+        ::setenv("DIJUN_AUDIO_SOCK_PATH", dead_audio_sock.c_str(), 1);
+        auto *srv = make_srv();
+        srv->InitCatalog();
+        RuntimeSensor *grv = srv->FindSensorLocked(DIJUN_OHOS_SENSOR_GRAVITY);
+        RuntimeSensor *dor = srv->FindSensorLocked(DIJUN_OHOS_SENSOR_DEVICE_ORIENTATION);
+        dor->enabled = true;
+        struct dijun_sensor_event_wire w {};
+        const int64_t t0 = 300000LL * kMs;
+
+        /* T9a: Default swap enabled: 0->0, 1->3, 2->2, 3->1 + audio keeps raw 90/270 */
+        Check(srv->dev_orient_swap_90_270_, "T9a default dev_orient_swap_90_270_=true");
+        Check(MapDevOrientCodeForOhos(0, true) == 0 &&
+              MapDevOrientCodeForOhos(1, true) == 3 &&
+              MapDevOrientCodeForOhos(2, true) == 2 &&
+              MapDevOrientCodeForOhos(3, true) == 1 &&
+              MapDevOrientCodeForOhos(4, true) == 0 &&
+              MapDevOrientCodeForOhos(-1, true) == 0,
+              "T9a pure MapDevOrientCodeForOhos swap + invalid clamp");
+        Check(MapDevOrientCodeForOhos(0, false) == 0 &&
+              MapDevOrientCodeForOhos(1, false) == 1 &&
+              MapDevOrientCodeForOhos(2, false) == 2 &&
+              MapDevOrientCodeForOhos(3, false) == 3 &&
+              MapDevOrientCodeForOhos(4, false) == 0,
+              "T9a pure MapDevOrientCodeForOhos bypass + invalid clamp");
+        Check(MapDevOrientValToAudioDeg(0.0f) == 0 &&
+              MapDevOrientValToAudioDeg(1.0f) == 90 &&
+              MapDevOrientValToAudioDeg(2.0f) == 180 &&
+              MapDevOrientValToAudioDeg(3.0f) == 270,
+              "T9a MapDevOrientValToAudioDeg unchanged (1->90, 3->270)");
+
+        const float raw_seq[4] = { 0.0f, 1.0f, 2.0f, 3.0f };
+        const float exp_ohos[4] = { 0.0f, 3.0f, 2.0f, 1.0f };
+        const int32_t exp_audio[4] = { 0, 90, 180, 270 };
+        auto read_audio_deg = [&srv]() -> int32_t {
+            ::pthread_mutex_lock(&srv->audio_rot_mu_);
+            const int32_t d = srv->audio_rot_last_deg_;
+            ::pthread_mutex_unlock(&srv->audio_rot_mu_);
+            return d;
+        };
+        for (int i = 0; i < 4; ++i) {
+            int64_t ts = t0 + (i * 100) * kMs;
+            srv->SetScreenOnForTest(true, ts);
+            Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, ts, raw_seq[i]), ts, ts, &w) &&
+                  Near(w.values[0], exp_ohos[i]) &&
+                  Near(srv->last_valid_dev_orient_, raw_seq[i]),
+                  "T9a full-quadrant SubHAL 0/1/2/3 -> OHOS 0/3/2/1 preserving raw latch");
+            Check(read_audio_deg() == exp_audio[i],
+                  "T9a audio rotation keeps physical 0/90/180/270 without inversion");
+        }
+
+        /* T9b: Invalid sentinel 4 / -1 / 5 dropped after valid latch; initial 4 clamped to 0 */
+        const int64_t t_inv = t0 + 1000 * kMs;
+        const uint64_t prev_inv = srv->dev_orient_invalid_cnt_;
+        Check(!srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_inv, 4.0f), t_inv, t_inv, &w),
+              "T9b invalid displayOrientation=4 dropped");
+        Check(!srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_inv + 10 * kMs, -1.0f),
+                                          t_inv + 10 * kMs, t_inv + 10 * kMs, &w),
+              "T9b invalid displayOrientation=-1 dropped");
+        Check(!srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_inv + 20 * kMs, 5.0f),
+                                          t_inv + 20 * kMs, t_inv + 20 * kMs, &w),
+              "T9b invalid displayOrientation=5 dropped");
+        Check(srv->dev_orient_invalid_cnt_ == prev_inv + 3ULL &&
+              Near(srv->last_valid_dev_orient_, 3.0f),
+              "T9b invalid codes counted without poisoning latch");
+
+        srv->ResetDevOrientDeadzoneLocked(true);
+        Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_inv + 100 * kMs, 4.0f),
+                                         t_inv + 100 * kMs, t_inv + 100 * kMs, &w) &&
+              Near(w.values[0], 0.0f) && Near(srv->last_valid_dev_orient_, 0.0f),
+              "T9b initial displayOrientation=4 safely clamped to 0");
+
+        /* T9c: Hot-config A/B override dev_orient_swap_90_270=0 / comment / invalid / symlink */
+        Check(!SensorBridgeServer::ParseDevOrientSwapConf("dev_orient_swap_90_270=0\n"), "T9c parse 0");
+        Check(SensorBridgeServer::ParseDevOrientSwapConf("dev_orient_swap_90_270=1\n"), "T9c parse 1");
+        Check(SensorBridgeServer::ParseDevOrientSwapConf("# dev_orient_swap_90_270=0\n"), "T9c comment ignored");
+        Check(SensorBridgeServer::ParseDevOrientSwapConf("dev_orient_swap_90_270=2\n"), "T9c invalid 2 ignored");
+        Check(SensorBridgeServer::ParseDevOrientSwapConf("dev_orient_swap_90_270=0\ndev_orient_swap_90_270=1\n"),
+              "T9c last valid wins");
+
+        Check(WriteFile(conf_path, "dev_orient_swap_90_270=0\n"), "T9c write swap=0");
+        BumpMtime(conf_path, 1765000010, 1000);
+        const int64_t t_cfg = t0 + 3000 * kMs;
+        Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_cfg, 1.0f), t_cfg, t_cfg, &w) &&
+              !srv->dev_orient_swap_90_270_ && Near(w.values[0], 1.0f),
+              "T9c A/B swap=0 passes SubHAL 1 -> OHOS 1");
+        Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_cfg + 50 * kMs, 3.0f),
+                                         t_cfg + 50 * kMs, t_cfg + 50 * kMs, &w) &&
+              Near(w.values[0], 3.0f),
+              "T9c A/B swap=0 passes SubHAL 3 -> OHOS 3");
+
+        /* Symlink config rejected -> Fail-Safe back to swap=true (1->3) */
+        Check(::symlink(conf_path.c_str(), conf_link.c_str()) == 0, "T9c create symlink");
+        ::setenv("DIJUN_SENSOR_ROTATION_CONF", conf_link.c_str(), 1);
+        const int64_t t_sym = t_cfg + 700 * kMs;
+        Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_sym, 1.0f), t_sym, t_sym, &w) &&
+              srv->dev_orient_swap_90_270_ && Near(w.values[0], 3.0f),
+              "T9c symlink rejected -> Fail-Safe swap=true (1->3)");
+        ::setenv("DIJUN_SENSOR_ROTATION_CONF", conf_path.c_str(), 1);
+        ::unlink(conf_link.c_str());
+        ::unlink(conf_path.c_str());
+
+        /* T9d: Delayed exit flush preserves swap=true & raw audio mapping */
+        const int64_t t_fl = t0 + 6000 * kMs;
+        srv->ResetDevOrientDeadzoneLocked(true);
+        srv->SetScreenOnForTest(true, t_fl);
+        srv->PackSubHalEventLocked(grv, MakeVec3Ev(257, 9, t_fl, 0.0f, 0.0f, 9.8f), t_fl, t_fl, &w);
+        srv->PackSubHalEventLocked(grv, MakeVec3Ev(257, 9, t_fl + 150 * kMs, 0.0f, 0.0f, 9.8f),
+                                   t_fl + 150 * kMs, t_fl + 150 * kMs, &w);
+        Check(srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_fl + 160 * kMs, 0.0f),
+                                         t_fl + 160 * kMs, t_fl + 160 * kMs, &w) &&
+              Near(w.values[0], 0.0f),
+              "T9d latch initial portrait 0");
+        srv->RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_GRAVITY, 9.5f, 0.0f, 2.0f,
+                                                t_fl + 200 * kMs);
+        Check(!srv->PackSubHalEventLocked(dor, MakeScalarEv(279, 27, t_fl + 200 * kMs, 1.0f),
+                                          t_fl + 200 * kMs, t_fl + 200 * kMs, &w),
+              "T9d queued on-change 1.0");
+        srv->RecordDevOrientGravitySampleLocked(DIJUN_OHOS_SENSOR_GRAVITY, 9.5f, 0.0f, 2.0f,
+                                                t_fl + 500 * kMs);
+        srv->SetScreenOnForTest(true, t_fl + 500 * kMs);
+        Check(srv->MaybeFlushPendingDevOrientExitLocked(t_fl + 500 * kMs, t_fl + 500 * kMs, &w) &&
+              Near(w.values[0], 3.0f) && read_audio_deg() == 90,
+              "T9d delayed exit flush emits OHOS 3 while audio stays 90");
+
+        /* Stop audio rotation worker thread cleanly before deleting srv */
+        srv->Shutdown();
         delete srv;
     }
 

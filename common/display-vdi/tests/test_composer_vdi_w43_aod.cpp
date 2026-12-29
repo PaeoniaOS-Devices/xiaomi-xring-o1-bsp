@@ -539,8 +539,8 @@ int main(int argc, char **argv)
     /* 2a. Safe default OFF (no aod.conf, no dijun_aod.enable): DOZE -> BRI=0, mi_doze=0 */
     g_mock.mock_aod_conf_present = 0;
     g_mock.mock_aod_control_present = 0;
-    check_verbose(SetDisplayBacklight(0, 57800) == 0 && g_mock.backlight_hw == 5460u,
-                  "Normal ON backlight == 5460");
+    check_verbose(SetDisplayBacklight(0, 57800) == 0 && g_mock.backlight_hw == 8191u,
+                  "Normal ON backlight == 8191");
     check_verbose(SetDisplayPowerStatus(0, static_cast<V1_0::DispPowerStatus>(7)) == 0,
                   "HDI DOZE default-OFF ok");
     check_verbose(g_mock.backlight_hw == 0u && g_mock.mock_mi_doze_mode == DIJUN_DOZE_BL_NORMAL,
@@ -554,7 +554,7 @@ int main(int argc, char **argv)
     std::snprintf(g_mock.mock_aod_conf_text, sizeof(g_mock.mock_aod_conf_text),
                   "# W43 AOD test\nenable=1\nmax_hw_bl=300\nmax_dwell_ms=60000\ndoze_mode=lbm\n");
     mock_set_now_ms(10000);
-    check_verbose(SetDisplayBacklight(0, 57800) == 0 && g_mock.backlight_hw == 5460u, "Prep ON BL=5460");
+    check_verbose(SetDisplayBacklight(0, 57800) == 0 && g_mock.backlight_hw == 8191u, "Prep ON BL=8191");
     const int blWritesBeforeDoze2 = g_mock.backlight_writes;
     check_verbose(SetDisplayPowerStatus(0, static_cast<V1_0::DispPowerStatus>(7)) == 0, "HDI DOZE opt-in ok");
     check_verbose(g_mock.backlight_writes == blWritesBeforeDoze2 && g_mock.mock_mi_doze_mode == DIJUN_DOZE_BL_LBM,

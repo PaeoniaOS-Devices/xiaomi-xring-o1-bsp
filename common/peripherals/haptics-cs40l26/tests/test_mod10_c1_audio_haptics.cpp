@@ -111,10 +111,25 @@ int dijun_audio_pnp_poll_state_once(const char *state_path,
                                     fn_hdf_update_dev_t upd_fn,
                                     char *out_info, size_t out_cap);
 
+struct typec_audio_routing_config {
+    int      loaded_from;
+    uint32_t valid_fields;
+    uint32_t rejected_fields;
+    uint8_t  priority[4];
+    uint32_t out_id[4];
+    uint32_t in_id[4];
+    char     audio_bridge_sock[108];
+    char     analog_switch_sysfs[128];
+    char     analog_switch_i2c_dev[32];
+    bool     has_sock_override;
+    bool     has_exact_i2c_dev;
+};
+
 struct typec_audio_probe_result {
     int      usb_card_idx;
     int      usb_has_playback;
     int      usb_has_capture;
+    int      usb_dev_node_ready;
     uint32_t usb_dac_max_rate_hz;
     int      usb_dac_bit_perfect_ready;
     int      usb_dac_supports_dsd;
@@ -144,6 +159,7 @@ struct typec_audio_probe_result {
 
     int      typec_accessory_audio;
     int      typec_host_active;
+    struct typec_audio_routing_config routing_cfg;
 };
 
 struct typec_dp_debouncer {
@@ -825,7 +841,7 @@ static void TestXrAudioBackend(const std::string &root)
         ::setenv("DIJUN_AUDIO_RUNTIME_STATE", state_p.c_str(), 1);
     }
 
-    // 1G: CS35L43 6-point protection gate & <= 0.00 dB (409) ceiling
+    // 1G: CS35L43 6-point protection gate & b000030 post-DSP1 Digital PCM Volume balance (397/389)
     {
         struct xr_cs35l43_dsp_probe p {};
         p.preload_b = 1; p.preload_t = 1;
@@ -844,8 +860,8 @@ static void TestXrAudioBackend(const std::string &root)
         ctx.profile.speaker_full_power = 1u;
         xr_audio_compute_speaker_hw_gains(&ctx);
         CHECK(ctx.eff_b_amp_gain == 18u && ctx.eff_t_amp_gain == 18u &&
-              ctx.eff_b_dig_vol == 409u && ctx.eff_t_dig_vol == 409u,
-              "CS35L43 protected 18/18 dB, 409/409 (0.00 dB)");
+              ctx.eff_b_dig_vol == 397u && ctx.eff_t_dig_vol == 389u,
+              "CS35L43 protected 18/18 dB, 397/389 (-3.00/-5.00 dB)");
 
         // Drop one factor -> fail-closed
         p.pcm_src_dsp_t = false;

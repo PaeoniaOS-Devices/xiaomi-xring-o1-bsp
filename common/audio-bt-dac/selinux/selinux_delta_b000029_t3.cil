@@ -1,0 +1,21 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; b000030 D6: Least-privilege /vendor/bin/tinymix ALSA card 0 diagnostic access
+;; Restricted strictly to u:r:omnisu_root:s0; unprivileged sh_40 and normal_hap
+;; remain doubly blocked (DAC 0660 1000:1041 + SELinux DENY).
+;;
+;; Paired file_contexts entry (already registered at file_contexts:1134):
+;;   /vendor/bin/tinymix    u:object_r:dijun_hw_diag_exec:s0
+;;
+;; Strict allowx whitelist (8 ALSA control UAPI ioctls only):
+;;   Read : PVERSION=0x5500, CARD_INFO=0x5501, ELEM_LIST=0x5510,
+;;          ELEM_INFO=0x5511, ELEM_READ=0x5512, TLV_READ=0x551a
+;;   Write: ELEM_WRITE=0x5513, TLV_WRITE=0x551b
+;; All other ALSA ioctls (e.g. 0x5520+) remain XDENY; zero CAP_DAC_OVERRIDE.
+;; ============================================================================
+
+(allow omnisu_root vendor_bin_file_40 (dir (getattr search)))
+(allow omnisu_root dijun_hw_diag_exec (file (execute execute_no_trans getattr ioctl map open read)))
+(allow omnisu_root dev_snd_file_40 (dir (getattr open read search)))
+(allow omnisu_root dev_snd_file_40 (chr_file (getattr ioctl open read write)))
+(allowx omnisu_root dev_snd_file_40 (ioctl chr_file (0x5500 0x5501 (range 0x5510 0x5513) 0x551a 0x551b)))

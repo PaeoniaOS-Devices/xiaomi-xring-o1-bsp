@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -356,6 +357,251 @@ int dijun_sys_get_param(const char *key, const char *def, char *val, uint32_t ca
 	rc = fn(key, def != NULL ? def : "", val, cap);
 	val[cap - 1u] = '\0';
 	return rc >= 0 ? rc : -ENOENT;
+}
+
+/*
+ * Verified .130 SP10 libsensor_agent.z.so / libsensor_client.z.so ABI:
+ *   - SENSOR_TYPE_ID_COLOR = 14
+ *   - struct SensorUser (0x90 = 144 B): name[128] (+0x00), callback (+0x80), userData (+0x88)
+ *   - struct SensorEvent (0x30 = 48 B): sensorTypeId (+0x00), version (+0x04), timestamp (+0x08),
+ *       option (+0x10), mode (+0x14), data (+0x18), dataLen (+0x20), deviceId (+0x24),
+ *       sensorId (+0x28), location (+0x2c)
+ *   - ColorData payload: float[2] = { lightIntensity (lux), colorTemperature (Kelvin) }
+ */
+#define DIJUN_OHOS_SENSOR_TYPE_COLOR 14
+#define DIJUN_OHOS_COLOR_SAMPLE_NS   300000000ll
+
+struct dijun_ohos_sensor_event {
+	int32_t sensor_type_id;
+	int32_t version;
+	int64_t timestamp;
+	uint32_t option;
+	int32_t mode;
+	uint8_t *data;
+	uint32_t data_len;
+	int32_t device_id;
+	int32_t sensor_id;
+	int32_t location;
+};
+
+struct dijun_ohos_sensor_user {
+	char name[128];
+	void (*callback)(struct dijun_ohos_sensor_event *event);
+	void *user_data;
+};
+
+_Static_assert(sizeof(struct dijun_ohos_sensor_event) == 48u,
+	"OHOS SensorEvent ABI size must be 48 bytes");
+_Static_assert(offsetof(struct dijun_ohos_sensor_event, data) == 0x18u &&
+	offsetof(struct dijun_ohos_sensor_event, data_len) == 0x20u,
+	"OHOS SensorEvent data/dataLen offset mismatch");
+_Static_assert(sizeof(struct dijun_ohos_sensor_user) == 144u &&
+	offsetof(struct dijun_ohos_sensor_user, callback) == 0x80u,
+	"OHOS SensorUser ABI layout mismatch");
+
+typedef int32_t (*dijun_sensor_sub_fn)(int32_t sensor_type_id,
+	const struct dijun_ohos_sensor_user *user);
+typedef int32_t (*dijun_sensor_batch_fn)(int32_t sensor_type_id,
+	const struct dijun_ohos_sensor_user *user, int64_t sampling_interval,
+	int64_t report_interval);
+
+static pthread_mutex_t g_cct_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_cct_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *g_sensor_agent_dl;
+static int g_sensor_agent_probed;
+static dijun_sensor_sub_fn g_sensor_subscribe;
+static dijun_sensor_batch_fn g_sensor_set_batch;
+static dijun_sensor_sub_fn g_sensor_activate;
+static dijun_sensor_sub_fn g_sensor_deactivate;
+static dijun_sensor_sub_fn g_sensor_unsubscribe;
+static struct dijun_ohos_sensor_user g_cct_sensor_user;
+static int g_cct_sensor_active;
+static uint32_t g_cct_sub_fail_count;
+static uint64_t g_cct_sub_next_retry_ms;
+static dijun_ambient_cct_cb_fn g_cct_cb;
+static void *g_cct_cb_user;
+
+static void dijun_ohos_color_sensor_trampoline(struct dijun_ohos_sensor_event *event)
+{
+	float vals[2];
+	float cct_f = 0.0f;
+	float lux_f = 0.0f;
+	uint32_t cct_k;
+	uint32_t lux_u;
+	uint64_t ts_ns;
+
+	if (event == NULL || event->sensor_type_id != DIJUN_OHOS_SENSOR_TYPE_COLOR ||
+	    event->data == NULL || event->data_len < sizeof(float))
+		return;
+	if (event->data_len >= 2u * sizeof(float)) {
+		memcpy(vals, event->data, sizeof(vals));
+		lux_f = vals[0];
+		cct_f = vals[1];
+		/* Accept swapped single-channel fallback if [0] is Kelvin and [1] is non-Kelvin */
+		if (!(cct_f >= 2000.0f && cct_f <= 12000.0f) &&
+		    (vals[0] >= 2000.0f && vals[0] <= 12000.0f)) {
+			cct_f = vals[0];
+			lux_f = (vals[1] >= 0.0f && vals[1] <= 200000.0f) ? vals[1] : 0.0f;
+		}
+	} else {
+		memcpy(&cct_f, event->data, sizeof(float));
+		lux_f = 0.0f;
+	}
+	if (!(cct_f >= 2000.0f && cct_f <= 12000.0f))
+		return;
+	if (!(lux_f >= 0.0f && lux_f <= 200000.0f))
+		lux_f = 0.0f;
+	cct_k = (uint32_t)(cct_f + 0.5f);
+	lux_u = (uint32_t)(lux_f + 0.5f);
+	ts_ns = (event->timestamp > 0) ? (uint64_t)event->timestamp : dijun_sys_now_ns();
+
+	pthread_mutex_lock(&g_cct_cb_lock);
+	if (g_cct_cb != NULL)
+		g_cct_cb(g_cct_cb_user, cct_k, lux_u, ts_ns);
+	pthread_mutex_unlock(&g_cct_cb_lock);
+}
+
+static int probe_sensor_agent_locked(void)
+{
+	void *sym;
+
+	if (g_sensor_agent_probed)
+		return (g_sensor_subscribe != NULL && g_sensor_activate != NULL &&
+		        g_sensor_deactivate != NULL && g_sensor_unsubscribe != NULL) ? 0 : -ENOSYS;
+	g_sensor_agent_probed = 1;
+	g_sensor_agent_dl = dlopen("libsensor_agent.z.so", RTLD_LAZY | RTLD_LOCAL);
+	if (g_sensor_agent_dl == NULL)
+		g_sensor_agent_dl = dlopen("/system/lib64/libsensor_agent.z.so", RTLD_LAZY | RTLD_LOCAL);
+	if (g_sensor_agent_dl == NULL)
+		return -ENOSYS;
+
+	sym = dlsym(g_sensor_agent_dl, "SubscribeSensor");
+	if (sym != NULL)
+		memcpy(&g_sensor_subscribe, &sym, sizeof(sym));
+	sym = dlsym(g_sensor_agent_dl, "SetBatch");
+	if (sym != NULL)
+		memcpy(&g_sensor_set_batch, &sym, sizeof(sym));
+	sym = dlsym(g_sensor_agent_dl, "ActivateSensor");
+	if (sym != NULL)
+		memcpy(&g_sensor_activate, &sym, sizeof(sym));
+	sym = dlsym(g_sensor_agent_dl, "DeactivateSensor");
+	if (sym != NULL)
+		memcpy(&g_sensor_deactivate, &sym, sizeof(sym));
+	sym = dlsym(g_sensor_agent_dl, "UnsubscribeSensor");
+	if (sym != NULL)
+		memcpy(&g_sensor_unsubscribe, &sym, sizeof(sym));
+
+	if (g_sensor_subscribe == NULL || g_sensor_activate == NULL ||
+	    g_sensor_deactivate == NULL || g_sensor_unsubscribe == NULL)
+		return -ENOSYS;
+	return 0;
+}
+
+int dijun_sys_ambient_cct_subscribe(dijun_ambient_cct_cb_fn cb, void *user)
+{
+	const char *optin;
+	uint64_t now_ms;
+	int32_t rc;
+
+	if (cb == NULL)
+		return -EINVAL;
+	/*
+	 * b000030 Track-2 (D5): Disable direct composer_host -> ISensorService
+	 * SubscribeSensor(14) by default to permanently eliminate the 120Hz/8ms
+	 * ret:29201 CreateSensorDataChannel storm. Production ambient CCT flows
+	 * over Sidecar dijun_sensor_bridge -> ambient_cct.state / AOD IPC with
+	 * zero cross-service SELinux expansion.
+	 * Opt-in only when DIJUN_ENABLE_NATIVE_SENSOR_AGENT_CCT=1 (guarded by
+	 * bounded exponential backoff + permanent latch after 3 failures).
+	 */
+	optin = getenv("DIJUN_ENABLE_NATIVE_SENSOR_AGENT_CCT");
+	if (optin == NULL || strcmp(optin, "1") != 0)
+		return -EOPNOTSUPP;
+
+	pthread_mutex_lock(&g_cct_lock);
+	if (g_cct_sensor_active) {
+		pthread_mutex_lock(&g_cct_cb_lock);
+		g_cct_cb = cb;
+		g_cct_cb_user = user;
+		pthread_mutex_unlock(&g_cct_cb_lock);
+		pthread_mutex_unlock(&g_cct_lock);
+		return 0;
+	}
+	if (g_cct_sub_fail_count >= 3u) {
+		pthread_mutex_unlock(&g_cct_lock);
+		return -EOPNOTSUPP;
+	}
+	now_ms = (uint64_t)(uint32_t)dijun_sys_now_ms();
+	if (g_cct_sub_next_retry_ms != 0ull && now_ms < g_cct_sub_next_retry_ms) {
+		pthread_mutex_unlock(&g_cct_lock);
+		return -EAGAIN;
+	}
+	if (probe_sensor_agent_locked() != 0) {
+		g_cct_sub_fail_count = 3u;
+		pthread_mutex_unlock(&g_cct_lock);
+		return -ENOSYS;
+	}
+	pthread_mutex_lock(&g_cct_cb_lock);
+	g_cct_cb = cb;
+	g_cct_cb_user = user;
+	pthread_mutex_unlock(&g_cct_cb_lock);
+
+	memset(&g_cct_sensor_user, 0, sizeof(g_cct_sensor_user));
+	(void)snprintf(g_cct_sensor_user.name, sizeof(g_cct_sensor_user.name),
+		"dijun_composer_cct");
+	g_cct_sensor_user.callback = dijun_ohos_color_sensor_trampoline;
+	g_cct_sensor_user.user_data = NULL;
+
+	rc = g_sensor_subscribe(DIJUN_OHOS_SENSOR_TYPE_COLOR, &g_cct_sensor_user);
+	if (rc != 0) {
+		uint64_t backoff_ms = 5000ull << (g_cct_sub_fail_count < 3u ? g_cct_sub_fail_count : 3u);
+		g_cct_sub_fail_count++;
+		g_cct_sub_next_retry_ms = now_ms + backoff_ms;
+		pthread_mutex_lock(&g_cct_cb_lock);
+		g_cct_cb = NULL;
+		g_cct_cb_user = NULL;
+		pthread_mutex_unlock(&g_cct_cb_lock);
+		pthread_mutex_unlock(&g_cct_lock);
+		return -EIO;
+	}
+	if (g_sensor_set_batch != NULL)
+		(void)g_sensor_set_batch(DIJUN_OHOS_SENSOR_TYPE_COLOR, &g_cct_sensor_user,
+			DIJUN_OHOS_COLOR_SAMPLE_NS, DIJUN_OHOS_COLOR_SAMPLE_NS);
+	rc = g_sensor_activate(DIJUN_OHOS_SENSOR_TYPE_COLOR, &g_cct_sensor_user);
+	if (rc != 0) {
+		uint64_t backoff_ms = 5000ull << (g_cct_sub_fail_count < 3u ? g_cct_sub_fail_count : 3u);
+		g_cct_sub_fail_count++;
+		g_cct_sub_next_retry_ms = now_ms + backoff_ms;
+		(void)g_sensor_unsubscribe(DIJUN_OHOS_SENSOR_TYPE_COLOR, &g_cct_sensor_user);
+		pthread_mutex_lock(&g_cct_cb_lock);
+		g_cct_cb = NULL;
+		g_cct_cb_user = NULL;
+		pthread_mutex_unlock(&g_cct_cb_lock);
+		pthread_mutex_unlock(&g_cct_lock);
+		return -EIO;
+	}
+	g_cct_sub_fail_count = 0u;
+	g_cct_sub_next_retry_ms = 0ull;
+	g_cct_sensor_active = 1;
+	pthread_mutex_unlock(&g_cct_lock);
+	return 0;
+}
+
+void dijun_sys_ambient_cct_unsubscribe(void)
+{
+	pthread_mutex_lock(&g_cct_lock);
+	if (g_cct_sensor_active) {
+		if (g_sensor_deactivate != NULL)
+			(void)g_sensor_deactivate(DIJUN_OHOS_SENSOR_TYPE_COLOR, &g_cct_sensor_user);
+		if (g_sensor_unsubscribe != NULL)
+			(void)g_sensor_unsubscribe(DIJUN_OHOS_SENSOR_TYPE_COLOR, &g_cct_sensor_user);
+		g_cct_sensor_active = 0;
+	}
+	pthread_mutex_lock(&g_cct_cb_lock);
+	g_cct_cb = NULL;
+	g_cct_cb_user = NULL;
+	pthread_mutex_unlock(&g_cct_cb_lock);
+	pthread_mutex_unlock(&g_cct_lock);
 }
 
 const char *dijun_sys_log_primary_path(void)

@@ -7,6 +7,8 @@
  */
 #define _GNU_SOURCE
 #include "dijun_sidecar_bridge.h"
+#include "dijun_seaaudio_protocol.h"
+#include "xr_ozo_bridge.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +18,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -29,10 +32,944 @@
 #define TAG_CAP_DONE                  0x30000u
 #define TAG_RENDER_DONE               0x30001u
 #define TAG_CTRL_TIMER                0x30002u
+#define TAG_B11_DONE                  0x30003u
 #define DIJUN_BRIDGE_DEFERRED         1
 #define DIJUN_RENDER_SHUTDOWN_WAIT_MS 2000u
 
 static pthread_mutex_t g_bridge_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Wave H4 B-11: Private per-server state table (keeps dijun_sidecar_bridge.h ABI intact).
+ * Strictly isolates libRecordCNN.so inside external seaaudio.v1 worker process; audio.v1
+ * only hosts libozoaudio.so (0 strong clashes vs libswdapaidl.so) and Track A fallbacks. */
+struct dijun_b11_job {
+    size_t              slot;
+    uint32_t            session_gen;
+    int                 client_fd;
+    int                 in_fd; /* -1 or transferred memfd owned by worker */
+    struct dijun_sc_hdr req_hdr;
+    uint8_t             payload[DIJUN_SC_MAX_PAYLOAD];
+};
+
+struct dijun_b11_done {
+    size_t   slot;
+    uint32_t session_gen;
+    int      send_rc;
+};
+
+struct dijun_b11_bridge_ctx {
+    struct dijun_bridge_server  *srv;
+    struct dijun_b11_bridge_ctx *next;
+    pthread_mutex_t              mu;
+    /* Async worker queue (keeps audio.v1 epoll loop 100% non-blocking) */
+    pthread_mutex_t              q_lock;
+    pthread_cond_t               q_cv;
+    pthread_t                    tid;
+    int                          done_efd;
+    bool                         worker_started;
+    bool                         stop;
+    struct dijun_b11_job         req_q[DIJUN_BRIDGE_MAX_SESSIONS];
+    uint32_t                     req_head;
+    uint32_t                     req_tail;
+    uint32_t                     req_count;
+    struct dijun_b11_done        done_q[DIJUN_BRIDGE_MAX_SESSIONS];
+    uint32_t                     done_head;
+    uint32_t                     done_tail;
+    uint32_t                     done_count;
+    bool                         sess_inflight[DIJUN_BRIDGE_MAX_SESSIONS]; /* epoll thread only */
+    /* MiSound telemetry & config snapshot */
+    struct dijun_misound_cfg_v1  ms_cfg;
+    uint64_t                     ms_gen;
+    uint64_t                     ms_frames;
+    uint64_t                     ms_bypassed;
+    uint32_t                     ms_last_us;
+    uint32_t                     ms_rms_q16;
+    /* OZO Track B (libozoaudio.so inside audio.v1) + Track A fallback */
+    struct xr_ozo_ctx            ozo;
+    /* seaaudio Track B proxy client (-> isolated seaaudio.v1) + Track A fallback */
+    char                         sea_sock_path[256];
+    int                          sea_fd;
+    uint32_t                     sea_seq;
+    bool                         sea_configured;
+    uint32_t                     sea_configured_pid;
+    uint32_t                     sea_configured_sr;
+    uint32_t                     sea_configured_ch;
+    uint32_t                     sea_configured_bw;
+    uint32_t                     sea_configured_pref;
+    struct dijun_seaaudio_cfg_v1 sea_cfg;
+    struct dijun_seaaudio_state_v1 sea_last_st;
+    struct dijun_capture_dsp_ctx sea_track_a;
+    uint64_t                     sea_frames_a;
+    uint64_t                     sea_frames_b;
+    uint64_t                     sea_frames_fb;
+    uint32_t                     sea_fallbacks;
+    uint32_t                     sea_last_us_a;
+    uint32_t                     sea_last_us_b;
+    uint32_t                     sea_rtf_q16_b;
+    uint32_t                     sea_rms_q16_a;
+    uint32_t                     sea_rms_q16_b;
+    uint32_t                     sea_active_track;
+    uint32_t                     sea_restarts_seen;
+    uint32_t                     sea_last_pid;
+    int32_t                      sea_last_err;
+};
+
+static pthread_mutex_t g_b11_tbl_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct dijun_b11_bridge_ctx *g_b11_tbl_head = NULL;
+
+static uint64_t b11_mono_us(void) {
+    struct timespec ts = { 0, 0 };
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000l);
+}
+
+static uint32_t b11_rms_q16_s16(const int16_t *pcm, size_t samples) {
+    if (!pcm || samples == 0u) return 0u;
+    double acc = 0.0;
+    for (size_t i = 0u; i < samples; i++) {
+        double v = (double)pcm[i] / 32768.0;
+        acc += v * v;
+    }
+    double r = dijun_cd_sqrt_d(acc / (double)samples);
+    if (r > 1.0) r = 1.0;
+    return (uint32_t)(r * 65536.0 + 0.5);
+}
+
+static struct dijun_b11_bridge_ctx *b11_ctx_get(struct dijun_bridge_server *srv) {
+    if (!srv) return NULL;
+    pthread_mutex_lock(&g_b11_tbl_mu);
+    struct dijun_b11_bridge_ctx *p = g_b11_tbl_head;
+    while (p) {
+        if (p->srv == srv) {
+            pthread_mutex_unlock(&g_b11_tbl_mu);
+            return p;
+        }
+        p = p->next;
+    }
+    struct dijun_b11_bridge_ctx *c = (struct dijun_b11_bridge_ctx *)calloc(1u, sizeof(*c));
+    if (!c) {
+        pthread_mutex_unlock(&g_b11_tbl_mu);
+        return NULL;
+    }
+    c->srv = srv;
+    c->sea_fd = -1;
+    c->done_efd = -1;
+    for (size_t i = 0u; i < DIJUN_BRIDGE_MAX_SESSIONS; i++) {
+        c->req_q[i].in_fd = -1;
+    }
+    c->ms_cfg.version = 1u;
+    c->sea_cfg.version = 1u;
+    c->sea_cfg.sample_rate = 48000u;
+    c->sea_cfg.channels = 1u;
+    c->sea_cfg.bit_width_flags = 16u;
+    pthread_mutex_init(&c->mu, NULL);
+    pthread_mutex_init(&c->q_lock, NULL);
+    pthread_cond_init(&c->q_cv, NULL);
+    (void)xr_ozo_init(&c->ozo, NULL, NULL);
+    dijun_capture_dsp_init(&c->sea_track_a, 48000u);
+    const char *env_sea = getenv("DIJUN_SEAAUDIO_SOCK_PATH");
+    snprintf(c->sea_sock_path, sizeof(c->sea_sock_path), "%s",
+             (env_sea && env_sea[0]) ? env_sea : DIJUN_SEAAUDIO_SOCK_PATH);
+    c->next = g_b11_tbl_head;
+    g_b11_tbl_head = c;
+    pthread_mutex_unlock(&g_b11_tbl_mu);
+    return c;
+}
+
+static struct dijun_b11_bridge_ctx *b11_ctx_find(const struct dijun_bridge_server *srv) {
+    if (!srv) return NULL;
+    pthread_mutex_lock(&g_b11_tbl_mu);
+    struct dijun_b11_bridge_ctx *p = g_b11_tbl_head;
+    while (p && p->srv != srv) p = p->next;
+    pthread_mutex_unlock(&g_b11_tbl_mu);
+    return p;
+}
+
+static bool b11_sess_inflight(const struct dijun_bridge_server *srv, size_t slot) {
+    if (!srv || slot >= DIJUN_BRIDGE_MAX_SESSIONS) return false;
+    struct dijun_b11_bridge_ctx *b = b11_ctx_find(srv);
+    return b ? b->sess_inflight[slot] : false;
+}
+
+static void b11_stop_worker(struct dijun_bridge_server *srv) {
+    struct dijun_b11_bridge_ctx *b = b11_ctx_find(srv);
+    if (!b) return;
+    if (b->worker_started) {
+        pthread_mutex_lock(&b->q_lock);
+        b->stop = true;
+        pthread_cond_broadcast(&b->q_cv);
+        pthread_mutex_unlock(&b->q_lock);
+        (void)pthread_join(b->tid, NULL);
+        b->worker_started = false;
+    }
+    pthread_mutex_lock(&b->q_lock);
+    while (b->req_count > 0u) {
+        if (b->req_q[b->req_head].in_fd >= 0) {
+            close(b->req_q[b->req_head].in_fd);
+            b->req_q[b->req_head].in_fd = -1;
+        }
+        b->req_head = (b->req_head + 1u) % DIJUN_BRIDGE_MAX_SESSIONS;
+        b->req_count--;
+    }
+    pthread_mutex_unlock(&b->q_lock);
+    if (b->done_efd >= 0) {
+        if (srv->epoll_fd >= 0) {
+            (void)epoll_ctl(srv->epoll_fd, EPOLL_CTL_DEL, b->done_efd, NULL);
+        }
+        close(b->done_efd);
+        b->done_efd = -1;
+    }
+}
+
+static void b11_ctx_destroy(struct dijun_bridge_server *srv) {
+    if (!srv) return;
+    b11_stop_worker(srv);
+    struct dijun_b11_bridge_ctx *victim = NULL;
+    pthread_mutex_lock(&g_b11_tbl_mu);
+    struct dijun_b11_bridge_ctx **pp = &g_b11_tbl_head;
+    while (*pp) {
+        if ((*pp)->srv == srv) {
+            victim = *pp;
+            *pp = victim->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_b11_tbl_mu);
+    if (!victim) return;
+    pthread_mutex_lock(&victim->mu);
+    if (victim->sea_fd >= 0) {
+        close(victim->sea_fd);
+        victim->sea_fd = -1;
+    }
+    pthread_mutex_unlock(&victim->mu);
+    xr_ozo_deinit(&victim->ozo);
+    pthread_cond_destroy(&victim->q_cv);
+    pthread_mutex_destroy(&victim->q_lock);
+    pthread_mutex_destroy(&victim->mu);
+    free(victim);
+}
+
+static int b11_sea_connect_locked(struct dijun_b11_bridge_ctx *b) {
+    if (b->sea_fd >= 0) return 0;
+    if (b->sea_sock_path[0] == '\0' || strlen(b->sea_sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+        return -ENOENT;
+    }
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", b->sea_sock_path);
+    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int e = -errno;
+        close(fd);
+        return e;
+    }
+    b->sea_fd = fd;
+    return 0;
+}
+
+static void b11_sea_drop_locked(struct dijun_b11_bridge_ctx *b) {
+    if (b->sea_fd >= 0) {
+        close(b->sea_fd);
+        b->sea_fd = -1;
+    }
+    /* Force fresh CONFIGURE after any disconnect or worker restart */
+    b->sea_configured = false;
+    b->sea_configured_pid = 0u;
+}
+
+static int b11_sea_rpc_locked(struct dijun_b11_bridge_ctx *b,
+                              uint16_t opcode,
+                              const void *req_pay, uint32_t req_len,
+                              int send_fd,
+                              void *resp_pay, uint32_t resp_cap, uint32_t *out_len) {
+    int crc = b11_sea_connect_locked(b);
+    if (crc != 0) return crc;
+
+    struct dijun_sea_ipc_hdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = DIJUN_SEAAUDIO_IPC_MAGIC;
+    hdr.version = DIJUN_SEAAUDIO_IPC_VERSION;
+    hdr.opcode = opcode;
+    hdr.req_id = ++b->sea_seq;
+    hdr.payload_len = req_len;
+
+    struct iovec iov[2];
+    iov[0].iov_base = &hdr;
+    iov[0].iov_len = sizeof(hdr);
+    size_t n_iov = 1u;
+    if (req_pay && req_len > 0u) {
+        iov[1].iov_base = (void *)req_pay;
+        iov[1].iov_len = req_len;
+        n_iov = 2u;
+    }
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = n_iov;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    if (send_fd >= 0) {
+        memset(cbuf, 0, sizeof(cbuf));
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+    }
+    ssize_t sn = sendmsg(b->sea_fd, &msg, MSG_NOSIGNAL);
+    if (sn != (ssize_t)(sizeof(hdr) + req_len)) {
+        b11_sea_drop_locked(b);
+        return -ECONNRESET;
+    }
+    uint8_t rbuf[sizeof(hdr) + 256u];
+    struct iovec riov = { .iov_base = rbuf, .iov_len = sizeof(rbuf) };
+    struct msghdr rmsg;
+    memset(&rmsg, 0, sizeof(rmsg));
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1u;
+    ssize_t rn = recvmsg(b->sea_fd, &rmsg, MSG_CMSG_CLOEXEC | MSG_TRUNC);
+    if (rn < (ssize_t)sizeof(hdr) || (rmsg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+        (size_t)rn > sizeof(rbuf)) {
+        b11_sea_drop_locked(b);
+        return -ECONNRESET;
+    }
+    struct dijun_sea_ipc_hdr rhdr;
+    memcpy(&rhdr, rbuf, sizeof(rhdr));
+    if (rhdr.magic != DIJUN_SEAAUDIO_IPC_MAGIC || rhdr.version != DIJUN_SEAAUDIO_IPC_VERSION ||
+        sizeof(rhdr) + rhdr.payload_len > (size_t)rn) {
+        b11_sea_drop_locked(b);
+        return -EPROTO;
+    }
+    if (rhdr.payload_len > 0u && resp_pay && rhdr.payload_len <= resp_cap) {
+        memcpy(resp_pay, rbuf + sizeof(rhdr), rhdr.payload_len);
+    }
+    if (out_len) *out_len = rhdr.payload_len;
+    return rhdr.status;
+}
+
+static int b11_sea_send_cfg_locked(struct dijun_b11_bridge_ctx *b,
+                                   const struct dijun_seaaudio_cfg_v1 *cfg,
+                                   struct dijun_seaaudio_state_v1 *out_st) {
+    struct dijun_sea_cfg_req creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.sample_rate = cfg->sample_rate;
+    creq.channels = cfg->channels;
+    creq.bit_width_flags = cfg->bit_width_flags;
+    creq.backend_pref = cfg->backend_pref;
+    const char *env_m = getenv("DIJUN_SEAAUDIO_MODEL_PATH");
+    if (env_m && env_m[0] && strlen(env_m) < sizeof(creq.model_path)) {
+        creq.model_path_len = (uint32_t)strlen(env_m);
+        memcpy(creq.model_path, env_m, creq.model_path_len);
+    }
+    uint32_t rlen = 0u;
+    int rc = b11_sea_rpc_locked(b, DIJUN_SEA_OP_CONFIGURE, &creq, sizeof(creq), -1,
+                                out_st, sizeof(*out_st), &rlen);
+    if (rc == 0 && out_st && out_st->worker_pid != 0u) {
+        if (b->sea_last_pid != 0u && b->sea_last_pid != out_st->worker_pid) {
+            b->sea_restarts_seen++;
+        }
+        b->sea_last_pid = out_st->worker_pid;
+        b->sea_last_st = *out_st;
+        if (out_st->model_loaded != 0u) {
+            b->sea_configured = true;
+            b->sea_configured_pid = out_st->worker_pid;
+            b->sea_configured_sr = cfg->sample_rate;
+            b->sea_configured_ch = cfg->channels;
+            b->sea_configured_bw = cfg->bit_width_flags;
+            b->sea_configured_pref = cfg->backend_pref;
+        } else {
+            b->sea_configured = false;
+            b->sea_configured_pid = 0u;
+        }
+    } else {
+        b->sea_configured = false;
+        b->sea_configured_pid = 0u;
+    }
+    return rc;
+}
+
+static void b11_sea_run_track_a_s16_locked(struct dijun_b11_bridge_ctx *b,
+                                           const int16_t *in_pcm,
+                                           int16_t *out_pcm,
+                                           uint32_t frames,
+                                           uint32_t sr,
+                                           uint32_t ch);
+
+static int b11_validate_sealed_memfd(int mfd, size_t need_bytes, size_t *out_map_sz) {
+    if (mfd < 0 || !out_map_sz) return -EINVAL;
+    struct stat st;
+    if (fstat(mfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (size_t)st.st_size > DIJUN_SEAAUDIO_MAX_MEMFD_BYTES) {
+        return -EINVAL;
+    }
+    int seals = fcntl(mfd, F_GET_SEALS);
+    if (seals < 0 || (seals & F_SEAL_SHRINK) == 0) {
+        return -EPERM;
+    }
+    if (need_bytes == 0u || need_bytes > (size_t)st.st_size) {
+        return -EINVAL;
+    }
+    *out_map_sz = (size_t)st.st_size;
+    return 0;
+}
+
+static int b11_execute_deferred_op(struct dijun_b11_bridge_ctx *b11,
+                                   const struct dijun_sc_hdr *req_hdr,
+                                   const uint8_t *req_payload,
+                                   int in_fd,
+                                   struct dijun_sc_hdr *resp_hdr,
+                                   uint8_t *resp_payload) {
+    int rc = 0;
+    resp_hdr->payload_len = 0u;
+    switch (req_hdr->opcode) {
+    case DIJUN_AUDIO_OP_OZO_SET_CFG: {
+        if (req_hdr->payload_len != sizeof(struct dijun_ozo_cfg_v1)) {
+            rc = -EINVAL;
+            break;
+        }
+        struct dijun_ozo_cfg_v1 ocfg;
+        memcpy(&ocfg, req_payload, sizeof(ocfg));
+        rc = xr_ozo_set_cfg(&b11->ozo, &ocfg);
+        break;
+    }
+    case DIJUN_AUDIO_OP_OZO_PROCESS_PCM: {
+        if (req_hdr->payload_len < sizeof(struct dijun_b11_pcm_req_hdr)) {
+            rc = -EINVAL;
+            break;
+        }
+        struct dijun_b11_pcm_req_hdr ph;
+        memcpy(&ph, req_payload, sizeof(ph));
+        if (ph.frames == 0u || ph.frames > XR_OZO_MAX_BLOCK_FRAMES ||
+            ph.channels < 1u || ph.channels > 2u) {
+            rc = -EINVAL;
+            break;
+        }
+        size_t pbytes = (size_t)ph.frames * (size_t)ph.channels * sizeof(int16_t);
+        struct dijun_b11_pcm_resp_hdr rh;
+        memset(&rh, 0, sizeof(rh));
+        if (in_fd >= 0 && req_hdr->payload_len == sizeof(ph)) {
+            /* Zero-copy sealed memfd mode */
+            size_t map_sz = 0u;
+            rc = b11_validate_sealed_memfd(in_fd, pbytes, &map_sz);
+            if (rc != 0) break;
+            void *map = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
+            if (map == MAP_FAILED) { rc = -ENOMEM; break; }
+            rc = xr_ozo_process_s16(&b11->ozo, (const int16_t *)map, (int16_t *)map,
+                                    ph.frames, ph.sample_rate, ph.channels,
+                                    ph.track_mode, &rh);
+            munmap(map, map_sz);
+            if (rc == 0) {
+                memcpy(resp_payload, &rh, sizeof(rh));
+                resp_hdr->payload_len = (uint32_t)sizeof(rh);
+            }
+        } else {
+            if (pbytes > DIJUN_B11_MAX_INLINE_PCM_BYTES ||
+                req_hdr->payload_len != sizeof(ph) + pbytes) {
+                rc = -EINVAL;
+                break;
+            }
+            rc = xr_ozo_process_s16(&b11->ozo,
+                                    (const int16_t *)(req_payload + sizeof(ph)),
+                                    (int16_t *)(resp_payload + sizeof(rh)),
+                                    ph.frames, ph.sample_rate, ph.channels,
+                                    ph.track_mode, &rh);
+            if (rc == 0) {
+                memcpy(resp_payload, &rh, sizeof(rh));
+                resp_hdr->payload_len = (uint32_t)(sizeof(rh) + pbytes);
+            }
+        }
+        break;
+    }
+    case DIJUN_AUDIO_OP_SEAAUDIO_SET_CFG: {
+        if (req_hdr->payload_len != sizeof(struct dijun_seaaudio_cfg_v1)) {
+            rc = -EINVAL;
+            break;
+        }
+        struct dijun_seaaudio_cfg_v1 scfg;
+        memcpy(&scfg, req_payload, sizeof(scfg));
+        if ((scfg.version != 0u && scfg.version != 1u) ||
+            scfg.track_mode > DIJUN_B11_TRACK_FORCE_SEED ||
+            scfg.backend_pref > 3u) {
+            rc = -EINVAL;
+            break;
+        }
+        scfg.version = 1u;
+        pthread_mutex_lock(&b11->mu);
+        b11->sea_cfg = scfg;
+        if (scfg.enable == 0u) {
+            b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_OFF;
+            b11->sea_track_a.sea.enabled = false;
+            rc = 0;
+        } else if (scfg.track_mode == DIJUN_B11_TRACK_FORCE_OPEN) {
+            b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_A;
+            b11->sea_track_a.sea.enabled = true;
+            rc = 0;
+        } else {
+            struct dijun_seaaudio_state_v1 wst;
+            memset(&wst, 0, sizeof(wst));
+            int wrc = b11_sea_send_cfg_locked(b11, &scfg, &wst);
+            if (wrc == 0 && wst.model_loaded != 0u) {
+                b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_B;
+                b11->sea_last_err = 0;
+                rc = 0;
+            } else {
+                b11->sea_last_err = wrc ? wrc : -ENOENT;
+                if (scfg.track_mode == DIJUN_B11_TRACK_FORCE_SEED) {
+                    b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_OFF;
+                    rc = b11->sea_last_err;
+                } else {
+                    b11->sea_fallbacks++;
+                    b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_A;
+                    b11->sea_track_a.sea.enabled = true;
+                    rc = 0;
+                }
+            }
+        }
+        pthread_mutex_unlock(&b11->mu);
+        break;
+    }
+    case DIJUN_AUDIO_OP_SEAAUDIO_GET_STATE: {
+        struct dijun_seaaudio_state_v1 st;
+        memset(&st, 0, sizeof(st));
+        st.version = 1u;
+        pthread_mutex_lock(&b11->mu);
+        struct dijun_seaaudio_state_v1 wst;
+        memset(&wst, 0, sizeof(wst));
+        uint32_t rlen = 0u;
+        if (b11_sea_rpc_locked(b11, DIJUN_SEA_OP_GET_STATE, NULL, 0u, -1,
+                               &wst, sizeof(wst), &rlen) == 0 && rlen == sizeof(wst)) {
+            if (b11->sea_last_pid != 0u && wst.worker_pid != 0u && b11->sea_last_pid != wst.worker_pid) {
+                b11->sea_restarts_seen++;
+            }
+            if (wst.worker_pid != 0u) b11->sea_last_pid = wst.worker_pid;
+            /* Invalidate configured flag whenever worker restarted or lost its model */
+            if (wst.worker_pid != b11->sea_configured_pid || wst.model_loaded == 0u) {
+                b11->sea_configured = false;
+                b11->sea_configured_pid = 0u;
+            }
+            b11->sea_last_st = wst;
+            st = wst;
+        } else {
+            st.version = 1u;
+            st.worker_alive = 0u;
+            st.last_err = b11->sea_last_err;
+        }
+        st.active_track = b11->sea_active_track;
+        st.frames_processed = b11->sea_frames_a + b11->sea_frames_b;
+        st.frames_fallback = b11->sea_frames_fb;
+        st.fallback_count = b11->sea_fallbacks;
+        if (b11->sea_active_track == DIJUN_B11_ACTIVE_TRACK_A) {
+            st.last_frame_us = b11->sea_last_us_a;
+        } else if (b11->sea_last_us_b > 0u) {
+            st.last_frame_us = b11->sea_last_us_b;
+            st.rtf_q16 = b11->sea_rtf_q16_b;
+        }
+        pthread_mutex_unlock(&b11->mu);
+        memcpy(resp_payload, &st, sizeof(st));
+        resp_hdr->payload_len = sizeof(st);
+        break;
+    }
+    case DIJUN_AUDIO_OP_SEAAUDIO_PROCESS_PCM: {
+        if (req_hdr->payload_len < sizeof(struct dijun_b11_pcm_req_hdr)) {
+            rc = -EINVAL;
+            break;
+        }
+        struct dijun_b11_pcm_req_hdr ph;
+        memcpy(&ph, req_payload, sizeof(ph));
+        uint32_t bw = ph.bit_width_flags ? ph.bit_width_flags : 16u;
+        uint32_t bps = dijun_sea_bit_width_bytes(bw);
+        if (ph.frames == 0u || ph.channels < 1u || ph.channels > 2u || bps == 0u) {
+            rc = -EINVAL;
+            break;
+        }
+        size_t pbytes = (size_t)ph.frames * (size_t)ph.channels * (size_t)bps;
+        bool memfd_mode = (in_fd >= 0 && req_hdr->payload_len == sizeof(ph));
+        size_t map_sz = 0u;
+        void *map = NULL;
+        int work_fd = -1;
+        bool owns_work_fd = false;
+
+        if (memfd_mode) {
+            rc = b11_validate_sealed_memfd(in_fd, pbytes, &map_sz);
+            if (rc != 0) break;
+            work_fd = in_fd;
+        } else {
+            if (pbytes > DIJUN_B11_MAX_INLINE_PCM_BYTES ||
+                req_hdr->payload_len != sizeof(ph) + pbytes) {
+                rc = -EINVAL;
+                break;
+            }
+        }
+
+        struct dijun_b11_pcm_resp_hdr rh;
+        memset(&rh, 0, sizeof(rh));
+        uint8_t *out_pcm = resp_payload + sizeof(rh);
+        if (!memfd_mode) memcpy(out_pcm, req_payload + sizeof(ph), pbytes);
+
+        pthread_mutex_lock(&b11->mu);
+        uint32_t mode = (ph.track_mode <= DIJUN_B11_TRACK_FORCE_SEED)
+                            ? ph.track_mode
+                            : b11->sea_cfg.track_mode;
+        uint64_t t0 = b11_mono_us();
+        bool did_b = false;
+        int b_err = 0;
+
+        if (b11->sea_cfg.enable == 0u) {
+            rh.frames = ph.frames;
+            rh.channels = ph.channels;
+            rh.active_track = DIJUN_B11_ACTIVE_TRACK_OFF;
+            pthread_mutex_unlock(&b11->mu);
+            memcpy(resp_payload, &rh, sizeof(rh));
+            resp_hdr->payload_len = (uint32_t)(memfd_mode ? sizeof(rh) : (sizeof(rh) + pbytes));
+            break;
+        }
+
+        if (mode != DIJUN_B11_TRACK_FORCE_OPEN) {
+            if (!memfd_mode) {
+                work_fd = memfd_create("b11_sea_pcm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+                if (work_fd >= 0 && ftruncate(work_fd, (off_t)pbytes) == 0) {
+                    owns_work_fd = true;
+                    map_sz = pbytes;
+                    map = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, work_fd, 0);
+                    if (map != MAP_FAILED) {
+                        memcpy(map, out_pcm, pbytes);
+                        (void)fcntl(work_fd, F_ADD_SEALS,
+                                    F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+                    } else {
+                        map = NULL;
+                        b_err = -ENOMEM;
+                    }
+                } else {
+                    b_err = work_fd < 0 ? -errno : -EIO;
+                }
+            }
+            if (work_fd >= 0 && (memfd_mode || map != NULL)) {
+                bool need_cfg = (b11->sea_fd < 0) ||
+                                (!b11->sea_configured) ||
+                                (b11->sea_configured_pid == 0u) ||
+                                (b11->sea_configured_sr != ph.sample_rate) ||
+                                (b11->sea_configured_ch != ph.channels) ||
+                                (b11->sea_configured_bw != bw);
+                for (int attempt = 0; attempt < 2 && !did_b; attempt++) {
+                    if (need_cfg || attempt > 0) {
+                        struct dijun_seaaudio_state_v1 wst;
+                        memset(&wst, 0, sizeof(wst));
+                        struct dijun_seaaudio_cfg_v1 tmpc = b11->sea_cfg;
+                        tmpc.sample_rate = ph.sample_rate;
+                        tmpc.channels = ph.channels;
+                        tmpc.bit_width_flags = bw;
+                        int crc = b11_sea_send_cfg_locked(b11, &tmpc, &wst);
+                        if (crc != 0 || wst.model_loaded == 0u) {
+                            b_err = crc ? crc : -ENOENT;
+                            break;
+                        }
+                    }
+                    struct dijun_sea_memfd_req mreq = {
+                        .frame_bytes = (uint32_t)pbytes,
+                        .sample_rate = ph.sample_rate,
+                        .channels = ph.channels,
+                        .flags = 0u,
+                    };
+                    struct dijun_sea_memfd_resp mresp;
+                    memset(&mresp, 0, sizeof(mresp));
+                    uint32_t rlen = 0u;
+                    b_err = b11_sea_rpc_locked(b11, DIJUN_SEA_OP_PROCESS_MEMFD,
+                                               &mreq, sizeof(mreq), work_fd,
+                                               &mresp, sizeof(mresp), &rlen);
+                    if (b_err == 0 && rlen == sizeof(mresp) && mresp.fallback_used == 0u) {
+                        if (!memfd_mode && map) memcpy(out_pcm, map, pbytes);
+                        did_b = true;
+                        uint32_t dt = (uint32_t)(b11_mono_us() - t0);
+                        uint32_t fdur = (uint32_t)(((uint64_t)ph.frames * 1000000ull) / (ph.sample_rate ? ph.sample_rate : 48000u));
+                        b11->sea_last_us_b = dt;
+                        b11->sea_rtf_q16_b = fdur ? (uint32_t)(((uint64_t)dt << 16) / fdur) : 0u;
+                        if (bps == 2u) {
+                            const int16_t *pcm_ref = memfd_mode ? NULL : (const int16_t *)out_pcm;
+                            if (memfd_mode) {
+                                void *rmap = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, work_fd, 0);
+                                if (rmap != MAP_FAILED) {
+                                    b11->sea_rms_q16_b = b11_rms_q16_s16((const int16_t *)rmap,
+                                                                         (size_t)ph.frames * (size_t)ph.channels);
+                                    munmap(rmap, map_sz);
+                                }
+                            } else {
+                                b11->sea_rms_q16_b = b11_rms_q16_s16(pcm_ref,
+                                                                     (size_t)ph.frames * (size_t)ph.channels);
+                            }
+                        }
+                        b11->sea_frames_b += ph.frames;
+                        b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_B;
+                        b11->sea_last_err = 0;
+                        rh.active_track = DIJUN_B11_ACTIVE_TRACK_B;
+                        rh.proc_us = dt;
+                    } else if (b_err == 0 && rlen == sizeof(mresp) && mresp.fallback_used != 0u) {
+                        /* Worker restarted or lost config: clear flag and retry CONFIGURE once */
+                        b11->sea_configured = false;
+                        b11->sea_configured_pid = 0u;
+                        b_err = -ENOENT;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (map) munmap(map, map_sz);
+            if (owns_work_fd && work_fd >= 0) close(work_fd);
+        }
+
+        if (!did_b) {
+            if (mode == DIJUN_B11_TRACK_FORCE_SEED) {
+                b11->sea_last_err = b_err ? b_err : -ENOENT;
+                pthread_mutex_unlock(&b11->mu);
+                rc = b11->sea_last_err;
+                break;
+            }
+            if (mode != DIJUN_B11_TRACK_FORCE_OPEN) {
+                b11->sea_fallbacks++;
+                b11->sea_frames_fb += ph.frames;
+                b11->sea_last_err = b_err;
+                rh.fallback_triggered = 1u;
+            }
+            if (bps == 2u) {
+                if (memfd_mode) {
+                    void *wmap = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
+                    if (wmap != MAP_FAILED) {
+                        b11_sea_run_track_a_s16_locked(b11, (const int16_t *)wmap, (int16_t *)wmap,
+                                                       ph.frames, ph.sample_rate, ph.channels);
+                        b11->sea_rms_q16_a = b11_rms_q16_s16((const int16_t *)wmap,
+                                                             (size_t)ph.frames * (size_t)ph.channels);
+                        munmap(wmap, map_sz);
+                    }
+                } else {
+                    b11_sea_run_track_a_s16_locked(b11, (const int16_t *)out_pcm, (int16_t *)out_pcm,
+                                                   ph.frames, ph.sample_rate, ph.channels);
+                    b11->sea_rms_q16_a = b11_rms_q16_s16((const int16_t *)out_pcm,
+                                                         (size_t)ph.frames * (size_t)ph.channels);
+                }
+            }
+            uint32_t dt_a = (uint32_t)(b11_mono_us() - t0);
+            b11->sea_last_us_a = dt_a;
+            b11->sea_frames_a += ph.frames;
+            b11->sea_active_track = DIJUN_B11_ACTIVE_TRACK_A;
+            rh.active_track = DIJUN_B11_ACTIVE_TRACK_A;
+            rh.proc_us = dt_a;
+        }
+        pthread_mutex_unlock(&b11->mu);
+        rh.frames = ph.frames;
+        rh.channels = ph.channels;
+        memcpy(resp_payload, &rh, sizeof(rh));
+        resp_hdr->payload_len = (uint32_t)(memfd_mode ? sizeof(rh) : (sizeof(rh) + pbytes));
+        break;
+    }
+    default:
+        rc = -ENOTSUP;
+        break;
+    }
+    resp_hdr->status = rc;
+    return rc;
+}
+
+static void *b11_worker_main(void *arg) {
+    struct dijun_b11_bridge_ctx *b = (struct dijun_b11_bridge_ctx *)arg;
+    for (;;) {
+        struct dijun_b11_job job;
+        pthread_mutex_lock(&b->q_lock);
+        while (!b->stop && b->req_count == 0u) {
+            pthread_cond_wait(&b->q_cv, &b->q_lock);
+        }
+        if (b->stop) {
+            pthread_mutex_unlock(&b->q_lock);
+            break;
+        }
+        job = b->req_q[b->req_head];
+        b->req_q[b->req_head].in_fd = -1;
+        b->req_head = (b->req_head + 1u) % DIJUN_BRIDGE_MAX_SESSIONS;
+        b->req_count--;
+        pthread_mutex_unlock(&b->q_lock);
+
+        struct dijun_sc_hdr resp_hdr;
+        memset(&resp_hdr, 0, sizeof(resp_hdr));
+        resp_hdr.magic = DIJUN_SC_MAGIC;
+        resp_hdr.version = DIJUN_SC_VERSION;
+        resp_hdr.subsys = DIJUN_SUBSYS_AUDIO;
+        resp_hdr.msg_type = DIJUN_MSG_RESP;
+        resp_hdr.opcode = job.req_hdr.opcode;
+        resp_hdr.req_id = job.req_hdr.req_id;
+        uint8_t resp_payload[DIJUN_SC_MAX_PAYLOAD];
+        memset(resp_payload, 0, sizeof(resp_payload));
+
+        (void)b11_execute_deferred_op(b, &job.req_hdr, job.payload, job.in_fd,
+                                      &resp_hdr, resp_payload);
+        if (job.in_fd >= 0) {
+            close(job.in_fd);
+            job.in_fd = -1;
+        }
+        int s_rc = dijun_sc_send_frame(job.client_fd, &resp_hdr, resp_payload, NULL, 0u);
+
+        pthread_mutex_lock(&b->q_lock);
+        if (b->done_count < DIJUN_BRIDGE_MAX_SESSIONS) {
+            b->done_q[b->done_tail].slot = job.slot;
+            b->done_q[b->done_tail].session_gen = job.session_gen;
+            b->done_q[b->done_tail].send_rc = s_rc;
+            b->done_tail = (b->done_tail + 1u) % DIJUN_BRIDGE_MAX_SESSIONS;
+            b->done_count++;
+        }
+        pthread_mutex_unlock(&b->q_lock);
+
+        if (b->done_efd >= 0) {
+            uint64_t one = 1ull;
+            ssize_t wr = write(b->done_efd, &one, sizeof(one));
+            (void)wr;
+        }
+    }
+    return NULL;
+}
+
+static bool b11_ensure_worker_started(struct dijun_bridge_server *srv,
+                                      struct dijun_b11_bridge_ctx *b) {
+    if (!srv || !b) return false;
+    if (b->worker_started) return true;
+    if (srv->epoll_fd < 0) return false;
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return false;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.u32 = TAG_B11_DONE;
+    if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, efd, &ev) != 0) {
+        close(efd);
+        return false;
+    }
+    b->done_efd = efd;
+    pthread_mutex_lock(&b->q_lock);
+    b->stop = false;
+    pthread_mutex_unlock(&b->q_lock);
+    if (pthread_create(&b->tid, NULL, b11_worker_main, b) != 0) {
+        (void)epoll_ctl(srv->epoll_fd, EPOLL_CTL_DEL, efd, NULL);
+        close(efd);
+        b->done_efd = -1;
+        return false;
+    }
+    b->worker_started = true;
+    return true;
+}
+
+static bool render_sess_inflight(const struct dijun_bridge_server *srv, size_t slot);
+static void reap_session(struct dijun_bridge_server *srv, size_t slot);
+
+static void drain_b11_done(struct dijun_bridge_server *srv) {
+    struct dijun_b11_bridge_ctx *b = b11_ctx_find(srv);
+    if (!b) return;
+    if (b->done_efd >= 0) {
+        uint64_t cnt = 0ull;
+        while (read(b->done_efd, &cnt, sizeof(cnt)) > 0) {
+        }
+    }
+    for (;;) {
+        struct dijun_b11_done item;
+        bool has_item = false;
+        pthread_mutex_lock(&b->q_lock);
+        if (b->done_count > 0u) {
+            item = b->done_q[b->done_head];
+            b->done_head = (b->done_head + 1u) % DIJUN_BRIDGE_MAX_SESSIONS;
+            b->done_count--;
+            has_item = true;
+        }
+        pthread_mutex_unlock(&b->q_lock);
+        if (!has_item) break;
+        if (item.slot >= DIJUN_BRIDGE_MAX_SESSIONS) continue;
+        b->sess_inflight[item.slot] = false;
+        struct dijun_client_session *sess = &srv->sessions[item.slot];
+        if (!sess->active || item.session_gen == 0u || item.session_gen != sess->session_gen) {
+            continue;
+        }
+        if (sess->cap_inflight || render_sess_inflight(srv, item.slot)) {
+            continue;
+        }
+        if (item.send_rc != 0 || sess->fd < 0) {
+            reap_session(srv, item.slot);
+            continue;
+        }
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
+        ev.data.u32 = TAG_SESS_BASE + (uint32_t)item.slot;
+        (void)epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, sess->fd, &ev);
+    }
+}
+
+static bool b11_is_async_opcode(uint16_t opcode) {
+    return (opcode == DIJUN_AUDIO_OP_OZO_SET_CFG ||
+            opcode == DIJUN_AUDIO_OP_OZO_PROCESS_PCM ||
+            opcode == DIJUN_AUDIO_OP_SEAAUDIO_SET_CFG ||
+            opcode == DIJUN_AUDIO_OP_SEAAUDIO_GET_STATE ||
+            opcode == DIJUN_AUDIO_OP_SEAAUDIO_PROCESS_PCM);
+}
+
+static int b11_dispatch_async(struct dijun_bridge_server *srv,
+                              struct dijun_client_session *sess,
+                              size_t slot,
+                              const struct dijun_sc_hdr *hdr,
+                              const uint8_t *payload,
+                              int *io_in_fd) {
+    int fd_in = io_in_fd ? *io_in_fd : -1;
+    struct dijun_b11_bridge_ctx *b = b11_ctx_get(srv);
+    if (!b || !b11_ensure_worker_started(srv, b)) {
+        if (fd_in >= 0) { close(fd_in); *io_in_fd = -1; }
+        return -ENOMEM;
+    }
+    if (epoll_ctl(srv->epoll_fd, EPOLL_CTL_DEL, sess->fd, NULL) != 0 && errno != ENOENT) {
+        if (fd_in >= 0) { close(fd_in); *io_in_fd = -1; }
+        return -errno;
+    }
+    pthread_mutex_lock(&b->q_lock);
+    if (b->req_count >= DIJUN_BRIDGE_MAX_SESSIONS) {
+        pthread_mutex_unlock(&b->q_lock);
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
+        ev.data.u32 = TAG_SESS_BASE + (uint32_t)slot;
+        (void)epoll_ctl(srv->epoll_fd, EPOLL_CTL_ADD, sess->fd, &ev);
+        if (fd_in >= 0) { close(fd_in); *io_in_fd = -1; }
+        return -EAGAIN;
+    }
+    struct dijun_b11_job *j = &b->req_q[b->req_tail];
+    j->slot = slot;
+    j->session_gen = sess->session_gen;
+    j->client_fd = sess->fd;
+    j->in_fd = fd_in;
+    if (io_in_fd) *io_in_fd = -1;
+    j->req_hdr = *hdr;
+    if (hdr->payload_len > 0u && hdr->payload_len <= sizeof(j->payload)) {
+        memcpy(j->payload, payload, hdr->payload_len);
+    }
+    b->req_tail = (b->req_tail + 1u) % DIJUN_BRIDGE_MAX_SESSIONS;
+    b->req_count++;
+    pthread_cond_signal(&b->q_cv);
+    pthread_mutex_unlock(&b->q_lock);
+    b->sess_inflight[slot] = true;
+    return DIJUN_BRIDGE_DEFERRED;
+}
+
+static void b11_sea_run_track_a_s16_locked(struct dijun_b11_bridge_ctx *b,
+                                           const int16_t *in_pcm,
+                                           int16_t *out_pcm,
+                                           uint32_t frames,
+                                           uint32_t sr,
+                                           uint32_t ch) {
+    if (b->sea_track_a.sea.sample_rate != sr) {
+        dijun_sea_track_a_init(&b->sea_track_a.sea, sr);
+    }
+    b->sea_track_a.sea.enabled = true;
+    size_t n_samp = (size_t)frames * (size_t)ch;
+    if (in_pcm != out_pcm) memcpy(out_pcm, in_pcm, n_samp * sizeof(int16_t));
+    dijun_capture_dsp_process_s16(&b->sea_track_a, out_pcm, frames, ch);
+}
 
 /* R8-r5: Private per-server async render worker state (keeps dijun_sidecar_bridge.h ABI intact).
  * Offloads blocking COMMIT_RENDER from the epoll loop so STATUS / PRE_ROUTE_MUTE / SET_ROUTE
@@ -1426,6 +2363,111 @@ static int handle_audio_request(struct dijun_bridge_server *srv,
         resp_hdr.payload_len = sizeof(mresp);
         break;
     }
+    /* ---------------- Wave H4 B-11 Flagship Audio Trio (0x0050..0x0058) ---------------- */
+    case DIJUN_AUDIO_OP_OZO_GET_STATE: {
+        struct dijun_b11_bridge_ctx *b11 = b11_ctx_get(srv);
+        if (!b11) { rc = -ENOMEM; break; }
+        struct dijun_ozo_state_v1 ost;
+        xr_ozo_get_state(&b11->ozo, &ost);
+        memcpy(resp_payload, &ost, sizeof(ost));
+        resp_hdr.payload_len = sizeof(ost);
+        break;
+    }
+    case DIJUN_AUDIO_OP_MISOUND_SET_CFG: {
+        if (req_hdr->payload_len != sizeof(struct dijun_misound_cfg_v1)) {
+            rc = -EINVAL;
+            break;
+        }
+        struct dijun_b11_bridge_ctx *b11 = b11_ctx_get(srv);
+        if (!b11) { rc = -ENOMEM; break; }
+        struct dijun_misound_cfg_v1 mcfg;
+        memcpy(&mcfg, req_payload, sizeof(mcfg));
+        if ((mcfg.version != 0u && mcfg.version != 1u) || mcfg.age_preset > 3u) {
+            rc = -EINVAL;
+            break;
+        }
+        mcfg.version = 1u;
+        pthread_mutex_lock(&b11->mu);
+        b11->ms_cfg = mcfg;
+        b11->ms_gen++;
+        pthread_mutex_unlock(&b11->mu);
+        break;
+    }
+    case DIJUN_AUDIO_OP_MISOUND_GET_STATE: {
+        struct dijun_b11_bridge_ctx *b11 = b11_ctx_get(srv);
+        if (!b11) { rc = -ENOMEM; break; }
+        struct dijun_misound_state_v1 mst;
+        memset(&mst, 0, sizeof(mst));
+        mst.version = 1u;
+        pthread_mutex_lock(&b11->mu);
+        mst.active = (b11->ms_cfg.enable_mask != 0u) ? 1u : 0u;
+        mst.frames_processed = b11->ms_frames;
+        mst.frames_bypassed = b11->ms_bypassed;
+        mst.config_gen = b11->ms_gen;
+        mst.cfg = b11->ms_cfg;
+        pthread_mutex_unlock(&b11->mu);
+        memcpy(resp_payload, &mst, sizeof(mst));
+        resp_hdr.payload_len = sizeof(mst);
+        break;
+    }
+    case DIJUN_AUDIO_OP_OZO_SET_CFG:
+    case DIJUN_AUDIO_OP_OZO_PROCESS_PCM:
+    case DIJUN_AUDIO_OP_SEAAUDIO_SET_CFG:
+    case DIJUN_AUDIO_OP_SEAAUDIO_GET_STATE:
+    case DIJUN_AUDIO_OP_SEAAUDIO_PROCESS_PCM: {
+        struct dijun_b11_bridge_ctx *b11 = b11_ctx_get(srv);
+        if (!b11) { rc = -ENOMEM; break; }
+        rc = b11_execute_deferred_op(b11, req_hdr, req_payload, -1, &resp_hdr, resp_payload);
+        break;
+    }
+    case DIJUN_AUDIO_OP_B11_AB_TELEMETRY: {
+        struct dijun_b11_bridge_ctx *b11 = b11_ctx_get(srv);
+        if (!b11) { rc = -ENOMEM; break; }
+        struct dijun_b11_ab_telemetry_v1 tel;
+        memset(&tel, 0, sizeof(tel));
+        tel.version = 1u;
+        uint32_t sea_trk = DIJUN_B11_ACTIVE_TRACK_OFF;
+        pthread_mutex_lock(&b11->mu);
+        sea_trk = b11->sea_active_track;
+        if (b11->ms_cfg.enable_mask != 0u) tel.active_flags |= DIJUN_AUDIO_FLAG_MISOUND_ACTIVE;
+        if (sea_trk != DIJUN_B11_ACTIVE_TRACK_OFF) tel.active_flags |= DIJUN_AUDIO_FLAG_SEAAUDIO_ACTIVE;
+        tel.misound_frames = b11->ms_frames;
+        tel.misound_bypassed = b11->ms_bypassed;
+        tel.misound_last_us = b11->ms_last_us;
+        tel.misound_rms_q16 = b11->ms_rms_q16;
+        tel.sea_track_a_frames = b11->sea_frames_a;
+        tel.sea_track_b_frames = b11->sea_frames_b;
+        tel.sea_fallbacks = b11->sea_fallbacks;
+        tel.sea_last_us_a = b11->sea_last_us_a;
+        tel.sea_last_us_b = b11->sea_last_us_b;
+        tel.sea_rtf_q16_b = b11->sea_rtf_q16_b;
+        tel.sea_rms_q16_a = b11->sea_rms_q16_a;
+        tel.sea_rms_q16_b = b11->sea_rms_q16_b;
+        tel.sea_worker_restarts = b11->sea_restarts_seen;
+        tel.sea_worker_alive = (b11->sea_fd >= 0) ? 1u : 0u;
+        tel.sea_rss_kib = b11->sea_last_st.rss_kib;
+        pthread_mutex_unlock(&b11->mu);
+
+        pthread_mutex_lock(&b11->ozo.lock);
+        if (b11->ozo.active_track != DIJUN_B11_ACTIVE_TRACK_OFF) tel.active_flags |= DIJUN_AUDIO_FLAG_OZO_ACTIVE;
+        if (b11->ozo.active_track == DIJUN_B11_ACTIVE_TRACK_B ||
+            sea_trk == DIJUN_B11_ACTIVE_TRACK_B) {
+            tel.active_flags |= DIJUN_AUDIO_FLAG_B11_SEEDED_PREFER;
+        }
+        tel.ozo_track_a_frames = b11->ozo.frames_track_a;
+        tel.ozo_track_b_frames = b11->ozo.frames_track_b;
+        tel.ozo_fallbacks = b11->ozo.fallback_count;
+        tel.ozo_last_us_a = b11->ozo.last_us_a;
+        tel.ozo_last_us_b = b11->ozo.last_us_b;
+        tel.ozo_rtf_q16_b = b11->ozo.rtf_q16_b;
+        tel.ozo_rms_q16_a = b11->ozo.rms_q16_a;
+        tel.ozo_rms_q16_b = b11->ozo.rms_q16_b;
+        pthread_mutex_unlock(&b11->ozo.lock);
+
+        memcpy(resp_payload, &tel, sizeof(tel));
+        resp_hdr.payload_len = sizeof(tel);
+        break;
+    }
     default:
         rc = -ENOTSUP;
         break;
@@ -1455,11 +2497,22 @@ static int handle_session_readable(struct dijun_bridge_server *srv, size_t slot)
         return rc;
     }
 
+    int b11_in_fd = -1;
+    bool keep_first_fd = (sess->endpoint_subsys == DIJUN_SUBSYS_AUDIO &&
+                          hdr.subsys == DIJUN_SUBSYS_AUDIO &&
+                          (hdr.opcode == DIJUN_AUDIO_OP_OZO_PROCESS_PCM ||
+                           hdr.opcode == DIJUN_AUDIO_OP_SEAAUDIO_PROCESS_PCM) &&
+                          in_fd_cnt == 1u);
+    if (keep_first_fd) {
+        b11_in_fd = in_fds[0];
+        in_fds[0] = -1;
+    }
     for (size_t i = 0; i < in_fd_cnt; i++) {
         if (in_fds[i] >= 0) close(in_fds[i]);
     }
 
     if (hdr.msg_type == DIJUN_MSG_PING_PONG) {
+        if (b11_in_fd >= 0) close(b11_in_fd);
         struct dijun_ping_resp pong;
         memset(&pong, 0, sizeof(pong));
         pong.bridge_pid = (uint32_t)getpid();
@@ -1486,11 +2539,32 @@ static int handle_session_readable(struct dijun_bridge_server *srv, size_t slot)
     }
 
     if (sess->endpoint_subsys == DIJUN_SUBSYS_AUDIO && hdr.subsys == DIJUN_SUBSYS_AUDIO) {
+        if (b11_is_async_opcode(hdr.opcode)) {
+            int drc = b11_dispatch_async(srv, sess, slot, &hdr, payload, &b11_in_fd);
+            if (b11_in_fd >= 0) close(b11_in_fd);
+            if (drc == DIJUN_BRIDGE_DEFERRED) return 0;
+            struct dijun_sc_hdr ehdr = {
+                .magic = DIJUN_SC_MAGIC,
+                .version = DIJUN_SC_VERSION,
+                .subsys = hdr.subsys,
+                .msg_type = DIJUN_MSG_RESP,
+                .opcode = hdr.opcode,
+                .fd_count = 0,
+                .req_id = hdr.req_id,
+                .payload_len = 0,
+                .status = drc,
+            };
+            if (dijun_sc_send_frame(sess->fd, &ehdr, NULL, NULL, 0) != 0)
+                reap_session(srv, slot);
+            return 0;
+        }
+        if (b11_in_fd >= 0) close(b11_in_fd);
         int arc = handle_audio_request(srv, sess, slot, &hdr, payload);
         if (arc == DIJUN_BRIDGE_DEFERRED) return 0;
         if (arc != 0) reap_session(srv, slot);
         return 0;
     }
+    if (b11_in_fd >= 0) close(b11_in_fd);
 
     struct dijun_sc_hdr rhdr = {
         .magic = DIJUN_SC_MAGIC,
@@ -1712,6 +2786,8 @@ int dijun_bridge_init(struct dijun_bridge_server *srv, const struct dijun_bridge
             return e;
         }
     }
+    xr_audio_enable_bt_spat_async(&srv->audio, norm_dir);
+    xr_audio_reload_profile_conf(&srv->audio, true);
     return 0;
 }
 
@@ -1728,6 +2804,8 @@ int dijun_bridge_poll_once(struct dijun_bridge_server *srv, int timeout_ms) {
             drain_cap_done(srv);
         } else if (tag == TAG_RENDER_DONE) {
             drain_render_done(srv);
+        } else if (tag == TAG_B11_DONE) {
+            drain_b11_done(srv);
         } else if (tag == TAG_CTRL_TIMER) {
             service_pending_ctrl(srv);
         } else if (tag >= TAG_LISTEN_BASE && tag < TAG_LISTEN_BASE + DIJUN_BRIDGE_ENDPOINTS) {
@@ -1739,11 +2817,14 @@ int dijun_bridge_poll_once(struct dijun_bridge_server *srv, int timeout_ms) {
                 (void)handle_session_readable(srv, slot);
             }
             if (srv->sessions[slot].active && !srv->sessions[slot].cap_inflight &&
-                !render_sess_inflight(srv, slot) &&
+                !render_sess_inflight(srv, slot) && !b11_sess_inflight(srv, slot) &&
                 (ev & (EPOLLHUP | EPOLLRDHUP | EPOLLERR))) {
                 reap_session(srv, slot);
             }
         }
+    }
+    if (srv->audio.initialized) {
+        xr_audio_reload_profile_conf(&srv->audio, false);
     }
     return n;
 }
@@ -1821,6 +2902,7 @@ bool dijun_bridge_shutdown(struct dijun_bridge_server *srv) {
         close(srv->cap_done_efd);
         srv->cap_done_efd = -1;
     }
+    b11_stop_worker(srv);
     if (!worker_stuck) {
         for (size_t i = 0; i < DIJUN_BRIDGE_MAX_SESSIONS; i++) {
             srv->sessions[i].cap_inflight = false;
@@ -1839,8 +2921,10 @@ bool dijun_bridge_shutdown(struct dijun_bridge_server *srv) {
         srv->epoll_fd = -1;
     }
     if (!worker_stuck) {
+        xr_audio_stop_bt_spat_worker(&srv->audio);
         xr_audio_deinit(&srv->audio);
     }
+    b11_ctx_destroy(srv);
     if (srv->cap_lock_inited) {
         pthread_cond_destroy(&srv->cap_q_cv);
         pthread_mutex_destroy(&srv->cap_q_lock);

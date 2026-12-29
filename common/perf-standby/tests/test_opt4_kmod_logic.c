@@ -70,7 +70,25 @@ struct mock_vip_env {
 	_Atomic int walt_binds;
 	_Atomic int walt_detaches;
 	_Atomic int walt_inject_err;
+	_Atomic int apply_inject_err;
+	_Atomic int last_min_util_tid;
+	_Atomic unsigned int last_min_util;
+	_Atomic int min_util_calls;
+	_Atomic int min_util_inject_err;
 };
+
+static int mock_set_task_min_util(int tid, unsigned int util, void *ctx)
+{
+	struct mock_vip_env *e = (struct mock_vip_env *)ctx;
+	int inj = atomic_load(&e->min_util_inject_err);
+
+	if (inj != 0)
+		return inj;
+	atomic_store(&e->last_min_util_tid, tid);
+	atomic_store(&e->last_min_util, util);
+	atomic_fetch_add(&e->min_util_calls, 1);
+	return 0;
+}
 
 static int mock_set_walt_group(int tid, unsigned int gid, void *ctx)
 {
@@ -94,7 +112,10 @@ static int mock_set_walt_group(int tid, unsigned int gid, void *ctx)
 static int mock_apply_sched(int tid, const struct dijun_vip_sched_req *req, void *ctx)
 {
 	struct mock_vip_env *e = (struct mock_vip_env *)ctx;
+	int inj = atomic_load(&e->apply_inject_err);
 
+	if (inj != 0)
+		return inj;
 	if (!atomic_load(&e->sym_vip_present))
 		return -ENOSYS;
 	atomic_store(&e->last_tid, tid);
@@ -155,6 +176,7 @@ static void test_vip_bridge_protocol_and_fallback(void)
 	assert((unsigned int)DIJUN_QOS_CTRL_POLICY_OP == 0xc0b0cc02U);
 	assert((unsigned int)DIJUN_RTG_CMD_SET_ENABLE == 0xc010ab01U);
 	assert((unsigned int)DIJUN_RTG_CMD_SET_RTG == 0xc010ab02U);
+	assert((unsigned int)DIJUN_HISI_PERF_CMD_MIN_UTIL == 0x4008781cU);
 
 	memset(&env, 0, sizeof(env));
 	atomic_store(&env.sym_vip_present, 1);
@@ -162,6 +184,7 @@ static void test_vip_bridge_protocol_and_fallback(void)
 	atomic_store(&env.sym_walt_present, 1);
 	memset(&ops, 0, sizeof(ops));
 	ops.apply_sched = mock_apply_sched;
+	ops.set_task_min_util = mock_set_task_min_util;
 	ops.set_walt_group = mock_set_walt_group;
 	ops.signal_hwc_fence = mock_signal_hwc;
 	ops.query_task = mock_query_task;
@@ -242,10 +265,90 @@ static void test_vip_bridge_protocol_and_fallback(void)
 	assert(atomic_load(&env.last_walt_gid) == 0U && atomic_load(&env.walt_detaches) == 1);
 	assert(st->active_count == 0U);
 
+	/* Transactional rollback: apply_sched failure rolls back WALT group binding */
+	{
+		unsigned int grps_before = st->active_rtg_groups;
+
+		atomic_store(&env.apply_inject_err, -EINVAL);
+		memset(&gd, 0, sizeof(gd));
+		gd.rtg_cmd = DIJUN_CMD_CREATE_RTG_GRP;
+		gd.tid_num = 1;
+		gd.tids[0] = 703;
+		assert(dijun_vip_bridge_handle_rtg_grp(st, &gd, &caller, &ops) == -EINVAL);
+		assert(st->active_count == 0U && st->active_rtg_groups == grps_before);
+		assert(atomic_load(&env.last_walt_gid) == 0U);
+		atomic_store(&env.apply_inject_err, 0);
+	}
+
 	assert(dijun_vip_bridge_handle_rtg_state_cmd(
 		st, DIJUN_RTG_NR_HWC_FENCE_SIGNAL, 2, 0, 0, 0ULL, &caller, &ops) == 0);
 	assert(atomic_load(&env.hwc_calls) == 1);
 	assert(atomic_load(&env.last_ts) == 1234567890ULL);
+
+	/* hisi_perf_ctrl SetTaskMinUtil (0x4008781c) validation, perm gate, and dispatch */
+	{
+		struct dijun_hisi_perf_task_min_util mu = { .pid = 601, .util = 512U };
+		struct dijun_vip_caller_ctx unpriv = {
+			.tid = 900, .tgid = 900, .uid = 20020001U,
+			.cap_sys_nice = false, .owner_tag = 0x2222ULL,
+		};
+		struct dijun_vip_bridge_ops no_mu_ops = ops;
+		struct dijun_vip_bridge_ops no_query_ops = ops;
+		struct dijun_vip_caller_ctx gfx = {
+			.tid = 1003, .tgid = 1003, .uid = DIJUN_UID_GRAPHICS,
+			.cap_sys_nice = false, .owner_tag = 0x3333ULL,
+		};
+
+		/* Disabled bridge permits util==0 reset only */
+		assert(dijun_hisi_perf_allowed_when_disabled(0U));
+		assert(!dijun_hisi_perf_allowed_when_disabled(512U));
+
+		/* FMODE_WRITE check: read-only fd denied with -EPERM */
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &ops, false) == -EPERM);
+		assert(atomic_load(&env.min_util_calls) == 0);
+
+		/* Privileged graphics/root boost (incl. exact 1024 ceiling) & release to 0 */
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &gfx, &ops, true) == 0);
+		assert(atomic_load(&env.last_min_util_tid) == 601);
+		assert(atomic_load(&env.last_min_util) == 512U);
+		assert(st->hisi_perf_min_util_ok == 1ULL);
+		mu.util = 1024U;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &ops, true) == 0);
+		assert(atomic_load(&env.last_min_util) == 1024U);
+		assert(st->hisi_perf_min_util_ok == 2ULL);
+		mu.util = 0U;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &ops, true) == 0);
+		assert(atomic_load(&env.last_min_util) == 0U);
+		assert(st->hisi_perf_min_util_ok == 3ULL);
+
+		/* Bounds rejection */
+		mu.pid = 0;
+		mu.util = 128U;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &ops, true) == -EINVAL);
+		mu.pid = 601;
+		mu.util = 1025U;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &ops, true) == -EINVAL);
+
+		/* Unprivileged cross-task denied (with and without query_task), self permitted */
+		mu.pid = 601;
+		mu.util = 256U;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &unpriv, &ops, true) == -EPERM);
+		no_query_ops.query_task = NULL;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &unpriv, &no_query_ops, true) == -EPERM);
+		mu.pid = 900;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &unpriv, &ops, true) == 0);
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &unpriv, &no_query_ops, true) == 0);
+
+		/* Error propagation & missing callback fail-closed */
+		atomic_store(&env.min_util_inject_err, -ESRCH);
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &ops, true) == -ESRCH);
+		atomic_store(&env.min_util_inject_err, 0);
+		no_mu_ops.set_task_min_util = NULL;
+		assert(dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, &mu, &caller, &no_mu_ops, true) == -ENOSYS);
+		assert(st->hisi_perf_min_util_ok == 5ULL);
+		assert(st->hisi_perf_unsupported == 1ULL);
+		assert(st->vip_fallback_calls == 0ULL);
+	}
 
 	/* Graceful degradation when stock symbols are absent (no panic, no error!) */
 	atomic_store(&env.sym_vip_present, 0);
@@ -356,10 +459,16 @@ static void *conc_worker(void *arg)
 		pthread_mutex_lock(&c->vip_lock);
 		assert(dijun_vip_bridge_handle_qos_basic(&c->vip, &qd, &caller, &c->vip_ops) == 0);
 		if ((i & 7) == 0) {
+			struct dijun_hisi_perf_task_min_util mu = {
+				.pid = base_tid + (i & 15),
+				.util = (unsigned int)((i * 32) & 1023),
+			};
 			assert(dijun_vip_bridge_handle_rtg_state_cmd(
 				&c->vip, DIJUN_RTG_NR_HWC_FENCE_SIGNAL,
 				wa->id + 2, 0, 0, (u64)(i + 1) * 8333333ULL,
 				&caller, &c->vip_ops) == 0);
+			assert(dijun_vip_bridge_handle_hisi_perf_min_util(
+				&c->vip, &mu, &caller, &c->vip_ops) == 0);
 		}
 		pthread_mutex_unlock(&c->vip_lock);
 
@@ -391,6 +500,7 @@ static void test_concurrency_8threads(void)
 	atomic_store(&c->vip_env.sym_hwc_present, 1);
 	atomic_store(&c->vip_env.sym_walt_present, 1);
 	c->vip_ops.apply_sched = mock_apply_sched;
+	c->vip_ops.set_task_min_util = mock_set_task_min_util;
 	c->vip_ops.set_walt_group = mock_set_walt_group;
 	c->vip_ops.signal_hwc_fence = mock_signal_hwc;
 	c->vip_ops.query_task = mock_query_task;
@@ -407,6 +517,7 @@ static void test_concurrency_8threads(void)
 	}
 	assert(c->vip.qos_apply_ok + c->vip.qos_leave_ok == 8ULL * 400ULL);
 	assert(c->vip.rtg_hwc_fence_calls == 8ULL * 50ULL);
+	assert(c->vip.hisi_perf_min_util_ok == 8ULL * 50ULL);
 	assert(c->rk.events_emitted > 0 && atomic_load(&c->popped) > 0);
 
 	dijun_vip_bridge_reset_all(&c->vip, &c->vip_ops);

@@ -197,6 +197,8 @@ struct RefBinderState {
     std::atomic<int> enum_tx{0};
     std::atomic<int> rev_tx{0};
     std::atomic<int> alive_tx{0};
+    std::atomic<int> broker_mint_tx{0};
+    std::atomic<int> gk_enroll_tx{0};
 };
 static RefBinderState g_rb;
 
@@ -236,6 +238,7 @@ extern "C" {
 static AIBinder *rb_chk(const char *s) {
     if (s && std::strstr(s, "IFingerprint")) return &g_rb.fp;
     if (s && std::strstr(s, "IXiaomiFingerprint")) return &g_rb.xm;
+    if (s && std::strstr(s, "IGkHatBroker")) return &g_rb.gk;
     if (s && std::strstr(s, "IGatekeeper")) return &g_rb.gk;
     return nullptr;
 }
@@ -355,17 +358,8 @@ static int32_t rb_tx(AIBinder *b, uint32_t code, AParcel **in, AParcel **out, ui
         g_rb.reset_created.fetch_add(1, std::memory_order_acq_rel);
         rb_w32(po, 0);
         rb_wptr(po, ns);
-    } else if (b == &g_rb.gk && code == 3u) { /* OS4_GK1_TX_ENROLL */
-        uint8_t handle[16];
-        std::memset(handle, 0x42, sizeof(handle));
-        rb_w32(po, 0);        /* status OK */
-        rb_w32(po, 1);        /* non_null */
-        rb_w32(po, 32);       /* psize */
-        rb_w32(po, 0);        /* gk_status */
-        rb_w32(po, 0);        /* timeout_ms */
-        rb_w64(po, 0x1122LL); /* gk_sid */
-        rb_wba_raw(po, handle, sizeof(handle));
-    } else if (b == &g_rb.gk && code == 4u) { /* OS4_GK1_TX_VERIFY */
+    } else if (b == &g_rb.gk && code == DIJUN_GK_HAT_BROKER_TX_MINT) {
+        g_rb.broker_mint_tx.fetch_add(1, std::memory_order_relaxed);
         int32_t uid = 0;
         int64_t chal = 0;
         if (in && *in) {
@@ -376,20 +370,16 @@ static int32_t rb_tx(AIBinder *b, uint32_t code, AParcel **in, AParcel **out, ui
         uint8_t mac[32];
         std::memset(mac, 0x7Au, sizeof(mac));
         rb_w32(po, 0);        /* status OK */
-        rb_w32(po, 1);        /* non_null */
-        rb_w32(po, 96);       /* psize */
-        rb_w32(po, 0);        /* gk_status */
-        rb_w32(po, 0);        /* timeout_ms */
-        rb_w32(po, 1);        /* hat_non_null */
-        rb_w32(po, 64);       /* hat_sz */
+        rb_w32(po, 1);        /* hat_present */
         rb_w64(po, chal);     /* challenge */
         rb_w64(po, 0x1122LL); /* user_id */
         rb_w64(po, 0x3344LL); /* auth_id */
         rb_w32(po, 1);        /* auth_type */
-        rb_w32(po, 1);        /* ts_non_null */
-        rb_w32(po, 8);        /* ts_sz */
         rb_w64(po, 12345LL);  /* timestamp_ms */
         rb_wba_raw(po, mac, sizeof(mac));
+    } else if (b == &g_rb.gk && code == 3u) { /* OS4_GK1_TX_ENROLL (MUST NEVER BE CALLED) */
+        g_rb.gk_enroll_tx.fetch_add(1, std::memory_order_relaxed);
+        rb_w32(po, -8);
     } else if (b == &g_rb.xm) {
         rb_w32(po, 0); rb_w32(po, 0);
     } else if (b->tag == 2) {
@@ -472,6 +462,7 @@ static void test_p02a_binder_refcount_stress(const std::string &base)
     g_rb.remove_tx.store(0); g_rb.reset_lockout_tx.store(0); g_rb.auth_tx.store(0);
     g_rb.pdown_tx.store(0); g_rb.pup_tx.store(0); g_rb.enum_tx.store(0);
     g_rb.rev_tx.store(0); g_rb.alive_tx.store(0);
+    g_rb.broker_mint_tx.store(0); g_rb.gk_enroll_tx.store(0);
 
     static const struct dijun_binder_ndk_test_ops kOps = {
         rb_chk, rb_pool, rb_def, rb_assoc, rb_vintf, rb_new, rb_dec,
@@ -512,6 +503,8 @@ static void test_p02a_binder_refcount_stress(const std::string &base)
     EXPECT_R6(reset_ok == 120 && g_rb.reset_created.load() == 121, "p02a: 120 reset_session swaps completed");
     EXPECT_R6(g_rb.remove_tx.load() >= 10, "p02a: concurrent remove transacted >= 10");
     EXPECT_R6(g_rb.reset_lockout_tx.load() >= 10, "p02a: concurrent reset_lockout transacted >= 10");
+    EXPECT_R6(g_rb.broker_mint_tx.load() >= 10, "p02a: IGkHatBroker mint transacted >= 10");
+    EXPECT_R6(g_rb.gk_enroll_tx.load() == 0, "p02a: ZERO IGatekeeper::ENROLL calls");
     EXPECT_R6(g_rb.auth_tx.load() >= 10, "p02a: concurrent authenticate transacted >= 10");
     EXPECT_R6(g_rb.enum_tx.load() >= 10, "p02a: enumerate transacted >= 10");
     EXPECT_R6(g_rb.pdown_tx.load() >= 10 && g_rb.pup_tx.load() >= 10, "p02a: pointer_down/up transacted >= 10");

@@ -1,0 +1,162 @@
+{
+  "pass_4k60_full": {
+    "serial": "192.0.2.10:5555",
+    "escape_hatch": {
+      "wlan0_operstate": "up",
+      "tcp_dbg_listeners": 2
+    },
+    "hotplug_drm": {
+      "connector": "card0-DP-1",
+      "states": ["disconnected", "connected", "connected", "disconnected"],
+      "connected_enabled": true,
+      "oops_count": 0,
+      "d_state_count": 0,
+      "dpcd_err_count": 0,
+      "flip_timeout_count": 0,
+      "hotplug_cb_dev1_count": 2
+    },
+    "edid_and_hmos7_params": {
+      "edid_bytes": 256,
+      "edid_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "modes": ["3840x2160", "2560x1440", "1920x1080"],
+      "pkg_huaweicast": true,
+      "pkg_pcmode": true,
+      "pkg_virtualtouchpad": true,
+      "sys_cast_bundle": "com.huawei.hmos.huaweicast",
+      "sysprod_cast_bundle": "com.huawei.hmos.huaweicast",
+      "sys_cast_ability": "CastSourceServiceAbility",
+      "sysprod_cast_ability": "CastSourceServiceAbility",
+      "persist.display.expand.enabled": "1",
+      "const.window.support_window_pcmode_switch": "unset",
+      "const.settings.extend_display_function_list": "4",
+      "const.settings.support_expand": "true",
+      "const.systemui.virtualtouchpad_enabled": "true",
+      "persist.virtualtouchpad.isexpand": "0"
+    },
+    "dp_audio_mi2s0": {
+      "policy_has_dp_speaker_out": true,
+      "policy_device_type": "DEVICE_TYPE_DP",
+      "policy_pin": "PIN_OUT_DP",
+      "dp_audio_policy_conf_present": true,
+      "state_connected": 1,
+      "state_audio_sink": 1,
+      "mi2s0_rx_active": true
+    },
+    "bypass_and_zero_resident": {
+      "smart_chg_while_plugged": "dp",
+      "smart_chg_after_unplug": "auto",
+      "unplug_exit_ms": 1520,
+      "idle_resident_after_unplug": 0,
+      "dp_ws_forced_bri_zero": false,
+      "bri_now": 2048,
+      "bri_plugged": 2048,
+      "bri_min_all_snapshots": 2048
+    }
+  },
+  "blocked_usb_serial": {
+    "serial": "USB123456789",
+    "escape_hatch": {
+      "wlan0_operstate": "up",
+      "tcp_dbg_listeners": 1
+    },
+    "hotplug_drm": {
+      "connector": "card0-DP-1",
+      "states": ["disconnected"],
+      "connected_enabled": false,
+      "oops_count": 0,
+      "d_state_count": 0,
+      "dpcd_err_count": 0,
+      "flip_timeout_count": 0,
+      "hotplug_cb_dev1_count": 0
+    },
+    "edid_and_hmos7_params": {
+      "edid_bytes": 256,
+      "modes": ["3840x2160"],
+      "pkg_huaweicast": true,
+      "pkg_pcmode": true,
+      "pkg_virtualtouchpad": true,
+      "sys_cast_bundle": "com.huawei.hmos.huaweicast",
+      "sysprod_cast_bundle": "com.huawei.hmos.huaweicast",
+      "sys_cast_ability": "CastSourceServiceAbility",
+      "sysprod_cast_ability": "CastSourceServiceAbility",
+      "persist.display.expand.enabled": "1",
+      "const.window.support_window_pcmode_switch": "unset",
+      "const.settings.extend_display_function_list": "4",
+      "const.settings.support_expand": "true",
+      "const.systemui.virtualtouchpad_enabled": "true",
+      "persist.virtualtouchpad.isexpand": "0"
+    },
+    "dp_audio_mi2s0": {
+      "policy_has_dp_speaker_out": true,
+      "policy_device_type": "DEVICE_TYPE_DP",
+      "dp_audio_policy_conf_present": true,
+      "state_connected": 1,
+      "state_audio_sink": 1,
+      "mi2s0_rx_active": true
+    },
+    "bypass_and_zero_resident": {
+      "smart_chg_while_plugged": "dp",
+      "smart_chg_after_unplug": "auto",
+      "unplug_exit_ms": 1500,
+      "idle_resident_after_unplug": 0,
+      "dp_ws_forced_bri_zero": false,
+      "bri_now": 2048,
+      "bri_plugged": 2048,
+      "bri_min_all_snapshots": 2048
+    }
+  },
+  "fail_legacy_locks_and_bri0": {
+    "serial": "192.0.2.10:5555",
+    "escape_hatch": {
+      "wlan0_operstate": "down",
+      "tcp_dbg_listeners": 0
+    },
+    "hotplug_drm": {
+      "connector": "card0-DP-1",
+      "states": ["disconnected", "connected"],
+      "connected_enabled": true,
+      "oops_count": 0,
+      "d_state_count": 0,
+      "dpcd_err_count": 0,
+      "flip_timeout_count": 0,
+      "hotplug_cb_dev1_count": 0
+    },
+    "edid_and_hmos7_params": {
+      "edid_bytes": 256,
+      "edid_raw_hex": "00ffffff",
+      "modes": ["1920x1080"],
+      "pkg_huaweicast": true,
+      "pkg_pcmode": true,
+      "pkg_virtualtouchpad": true,
+      "sys_cast_bundle": "",
+      "sysprod_cast_bundle": "com.huawei.hmos.huaweicast",
+      "sys_cast_ability": "",
+      "sysprod_cast_ability": "CastSourceServiceAbility",
+      "persist.display.expand.enabled": "true",
+      "const.window.support_window_pcmode_switch": "true",
+      "const.settings.extend_display_function_list": "15",
+      "const.settings.support_expand": "true",
+      "const.systemui.virtualtouchpad_enabled": "true",
+      "persist.virtualtouchpad.isexpand": "false"
+    },
+    "dp_audio_mi2s0": {
+      "policy_has_dp_speaker_out": false,
+      "policy_device_type": "",
+      "policy_pin": "",
+      "dp_audio_policy_conf_present": false,
+      "state_connected": 0,
+      "state_audio_sink": 0,
+      "mi2s0_rx_active": false
+    },
+    "bypass_and_zero_resident": {
+      "smart_chg_while_plugged": "auto",
+      "smart_chg_after_unplug": "dp",
+      "unplug_exit_ms": 4200,
+      "idle_resident_after_unplug": 1,
+      "dp_ws_forced_bri_zero": true,
+      "bri_now": 0,
+      "bri_plugged": 0,
+      "bri_min_all_snapshots": 0
+    }
+  }
+}

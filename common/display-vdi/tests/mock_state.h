@@ -56,6 +56,14 @@ struct mock_commit {
 	unsigned int post_3dlut_blob;
 	unsigned int post_3dlut_enable;
 	int post_3dlut_en_seen;
+	unsigned int post_gamma_blob;
+	unsigned int post_gamma_enable;
+	int post_gamma_en_seen;
+	unsigned int post_dither_enable;
+	int post_dither_en_seen;
+	unsigned int post_hist_blob;
+	unsigned int post_hist_read_mode;
+	int post_hist_read_mode_seen;
 	int update_en_seen;
 	unsigned int update_en;
 	int crtc_ext_seen;
@@ -64,6 +72,8 @@ struct mock_commit {
 	uint64_t frame_no;
 	int plane_ext_seen[MOCK_MAX_PLANES];
 	uint8_t plane_ext_bytes[MOCK_MAX_PLANES][16];
+	int plane_protected_seen[MOCK_MAX_PLANES];
+	uint64_t plane_protected_val[MOCK_MAX_PLANES];
 	int plane_sram_seen[MOCK_MAX_PLANES];
 	struct dijun_dpu_sram_param plane_sram[MOCK_MAX_PLANES];
 	int plane_sharefd_seen[MOCK_MAX_PLANES];
@@ -177,6 +187,16 @@ struct mock_state {
 	char mock_fp_theme_param_val[64];
 	int mock_aod_enable_param_present;
 	char mock_aod_enable_param_val[64];
+	int mock_oobe_param_present;
+	char mock_after_oobe_cust_val[32];
+	char mock_vtp_oobe_val[32];
+	char mock_bootanim_finished_val[32];
+	char mock_launcher_ready_val[32];
+	char mock_boot_completed_val[32];
+	int mock_ambient_cct_sub_fail_rc;
+	int mock_ambient_cct_subscribed;
+	uint32_t mock_ambient_cct_sub_calls;
+	uint32_t mock_ambient_cct_unsub_calls;
 	int mock_native_aod_disable_present;
 	int mock_backlight_write_sleep_ms;
 	int mock_backlight_nonzero_writes;
@@ -210,6 +230,8 @@ struct mock_state {
 	int mock_mi_doze_write_sleep_ms;
 	int ltpo_phaseb_state_writes;
 	char ltpo_phaseb_state_text[512];
+	int dpu_gamut_status_writes;
+	char dpu_gamut_status_text[512];
 	int allow_seamless_vrr_nonblock;
 	int nonblock_atomic_errno;
 	int nonblock_atomic_errno_times;
@@ -316,6 +338,7 @@ struct mock_state {
 	int mock_aod_control_present;
 	int mock_aod_control_enabled;
 	int mock_aod_conf_present;
+	int mock_aod_conf_open_count;
 	char mock_aod_conf_text[256];
 	int mock_mi_doze_present;
 	uint32_t mock_mi_doze_mode;
@@ -344,6 +367,9 @@ struct mock_state {
 	uint32_t hw_vsync_last_event_type;
 	uint32_t hw_vsync_register_calls;
 	uint32_t hw_vsync_unregister_calls;
+	uint32_t hw_vsync_os4_attempts;
+	uint32_t hw_vsync_legacy_attempts;
+	struct dijun_dpu_tm_cfg last_tm_blob_data;
 
 	/* W49D-R7B bootanim window sustained brightness & composer_host service UID mock */
 	int mock_uid_override;
@@ -375,6 +401,8 @@ struct mock_state {
 	int32_t mock_mi_gir_last;
 	int mock_mi_dbi_writes;
 	int32_t mock_mi_dbi_last;
+	int mock_mi_apl_writes;
+	int32_t mock_mi_apl_last;
 	int last_dsi_power_mode;
 
 	/* W49H cold-boot splash UOB1 & dumb FB mmap inspection mock */
@@ -386,6 +414,23 @@ struct mock_state {
 	uint32_t last_mmap_nonzero_u32;
 	uint32_t last_mmap_max_r;
 	uint64_t last_mmap_fnv1a64;
+
+	/* P2-1A additive mock controls (all default 0 so legacy tests stay 100% invariant) */
+	int expose_p2_1a_postpq_hist_gamma;
+	int expose_rch_protected_prop;
+	int dp_edid_colorimetry_mode; /* 0=legacy, 1=CEA Colorimetry DCI-P3+BT2020, 2=sRGB-only */
+	int dp_hdr_caps_sdr_only;
+	int mock_hist_event_registered;
+	uint32_t mock_hist_event_reg_calls;
+	uint32_t mock_hist_event_unreg_calls;
+	int post_hist_blob_created_seen;
+	uint32_t last_post_hist_blob_len;
+	struct dijun_dpu_hist_cfg last_post_hist_cfg;
+	uint32_t mock_hist_blob_id;
+	struct dijun_dpu_hist_data mock_hist_blob_data;
+	int mock_hist_blob_ready;
+	uint32_t rmfb_history[128];
+	uint32_t rmfb_history_count;
 
 	struct mock_commit last_test_commit;
 	struct mock_commit last_dsi_commit;
@@ -417,6 +462,7 @@ void mock_set_smart_aod_conf(const char *content);
 void mock_set_native_aod_disable(int present);
 void mock_set_perf_status(const char *content, uint64_t age_ms);
 int mock_get_ltpo_phaseb_state(char *out, size_t cap);
+int mock_get_dpu_gamut_status(char *out, size_t cap);
 uint16_t mock_get_last_dsi_mode_hskew(void);
 unsigned int mock_get_nonblock_atomic_calls(void);
 unsigned int mock_get_nonblock_allow_modeset_calls(void);
@@ -425,6 +471,11 @@ void mock_emit_dp_uevent(int connected);
 void mock_emit_raw_uevent(const char *buf, size_t len);
 void mock_emit_vblank(uint64_t seq, int64_t time_ns, uint64_t user_data);
 void mock_emit_hw_vsync(int64_t time_ns);
+void mock_emit_hist_event(uint32_t blob_id, const uint32_t bins[DIJUN_HIST_DATA_SIZE]);
+int mock_rmfb_contains(uint32_t fb_id);
+void mock_set_dp_state(int conn_status, int edid_has_cea_audio,
+	int edid_colorimetry_mode, int hdr_caps_sdr_only);
+int mock_get_close_calls_tsan(void);
 struct mock_hw_vsync_stats {
 	int registered;
 	uint32_t last_event_type;
@@ -440,6 +491,7 @@ void mock_advance_now_ms(int delta_ms);
 void mock_set_now_ns(uint64_t ns);
 void mock_set_boot_splash_ro(const uint8_t *data, uint32_t len);
 void mock_set_boot_splash_data(const uint8_t *data, uint32_t len);
+void mock_emit_ambient_cct(uint32_t cct_kelvin, uint32_t lux, uint64_t timestamp_ns);
 const char *mock_logs(void);
 
 #ifdef __cplusplus

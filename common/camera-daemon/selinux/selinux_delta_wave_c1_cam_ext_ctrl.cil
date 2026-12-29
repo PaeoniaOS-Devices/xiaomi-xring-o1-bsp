@@ -1,0 +1,52 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; Wave C1 (CAM-S2 Deep Engine Completion) Least-Privilege SELinux CIL Delta
+;;
+;; Scope:
+;;   - Dedicated isolated fallback control-plane socket type `dijun_cam_ext_ctrl_socket`
+;;     (/dev/unix/socket/dijun/cam_ext_ctrl.v1, AF_UNIX SOCK_SEQPACKET, 0660).
+;;   - Linux kernel SELinux maps AF_UNIX SOCK_SEQPACKET to class `unix_stream_socket`.
+;;   - Owned & bound strictly by `cameradaemon_40` via named typetransition under
+;;     `dijun_sidecar_socket` (/dev/unix/socket/dijun/).
+;;   - Client access (`sock_file:{write open getattr}` + `unix_stream_socket:connectto`)
+;;     is strictly restricted to verified camera domains (`camera_service_40`,
+;;     `camera_host_40`, `cameradaemon_40`, `dijun_sidecar_cam`).
+;;
+;; Hard Security Invariants (verified via secilc35 strict NO-N 4-variant + AVTAB):
+;;   - ZERO dontaudit, ZERO typepermissive, ZERO wildcards, ZERO dac_override.
+;;   - ZERO neverallow / neverallowx delta across Retail (371/27 +0/+0) & Dev (645/37 +0/+0).
+;;   - normal_hap, system_basic_hap, sh, hdcd, audio_host, riladapter_host, and
+;;     dijun_anco_container are strictly DENIED on dijun_cam_ext_ctrl_socket.
+
+;; 1. Dedicated least-privilege socket type for /dev/unix/socket/dijun/cam_ext_ctrl.v1
+(type dijun_cam_ext_ctrl_socket)
+(roletype object_r dijun_cam_ext_ctrl_socket)
+(typeattributeset dev_attr (dijun_cam_ext_ctrl_socket))
+(typeattributeset file_attr (dijun_cam_ext_ctrl_socket))
+(typeattributeset mlstrustedobject (dijun_cam_ext_ctrl_socket))
+(allow dijun_cam_ext_ctrl_socket tmpfs_40 (filesystem (associate)))
+
+(typetransition cameradaemon_40 dijun_sidecar_socket sock_file "cam_ext_ctrl.v1" dijun_cam_ext_ctrl_socket)
+
+;; 2. Server lifecycle permissions strictly for cameradaemon_40 (and init relabel/cleanup)
+(allow cameradaemon_40 dijun_sidecar_socket (dir (search open read getattr write add_name remove_name)))
+(allow cameradaemon_40 dijun_cam_ext_ctrl_socket (sock_file (create open read write getattr setattr unlink)))
+(allow init_40 dijun_cam_ext_ctrl_socket (sock_file (getattr relabelfrom relabelto setattr unlink)))
+(allow chipset_init_40 dijun_cam_ext_ctrl_socket (sock_file (getattr relabelfrom relabelto setattr unlink)))
+
+;; 3. Least-privilege client IPC strictly for authorized camera domains (NO normal_hap/sh/hdcd/anco)
+;;    Wave C3 (P0-1): Camera.hap (`com_huawei_hmos_camera_hap_40`, isolated in sehap_contexts from
+;;    `normal_hap` and `system_basic_hap`) connects ONLY over Linux abstract namespace UDS
+;;    `@dijun_cam_ext_ctrl_v1` (ZERO VFS 0666 file, ZERO `/dev/unix/socket/dijun` dir/sock_file access).
+;;    Kernel SELinux enforces `unix_stream_socket:connectto` identically on abstract namespace sockets.
+(allow camera_service_40 dijun_cam_ext_ctrl_socket (sock_file (write open getattr)))
+(allow camera_host_40 dijun_cam_ext_ctrl_socket (sock_file (write open getattr)))
+(allow dijun_sidecar_cam dijun_cam_ext_ctrl_socket (sock_file (write open getattr)))
+
+(allow camera_service_40 cameradaemon_40 (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow camera_host_40 cameradaemon_40 (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow dijun_sidecar_cam cameradaemon_40 (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow com_huawei_hmos_camera_hap_40 cameradaemon_40 (unix_stream_socket (connectto read write getattr getopt setopt)))
+(allow cameradaemon_40 camera_service_40 (unix_stream_socket (read write getattr getopt setopt)))
+(allow cameradaemon_40 camera_host_40 (unix_stream_socket (read write getattr getopt setopt)))
+(allow cameradaemon_40 dijun_sidecar_cam (unix_stream_socket (read write getattr getopt setopt)))
+(allow cameradaemon_40 com_huawei_hmos_camera_hap_40 (unix_stream_socket (read write getattr getopt setopt)))

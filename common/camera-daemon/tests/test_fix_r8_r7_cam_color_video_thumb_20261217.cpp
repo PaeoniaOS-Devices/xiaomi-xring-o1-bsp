@@ -1,40 +1,40 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Regression & adversarial host suite for FIX-R8-R7-CAM-COLOR-VIDEO-THUMB-20261217:
+ * Regression & adversarial host suite for FIX-R8-R7-CAM-COLOR-VIDEO-THUMB-20261217
+ * (Migrated to Pure Os4AidlHalBackend, Zero Legacy RCI Bridge / Zero CPU Fake LUT,
+ *  Normal + ASan/UBSan/LSan + TSan, strict fd_delta == 0):
  *   1) Bug 1 (ColorStyle type=0 monochrome/clipped-luma):
  *      - .130 7-float/4-float all-zero reset, -1.0f sentinel, type=0 with non-neutral
  *        sliders, and NaN/Inf/OOB inputs deactivate & neutralize ColorStyle.
- *      - dijun_nv12_apply_filter_and_color_style returns 0 with zero pixel writes when
- *        type=0 and ftype=0, keeps FilterType(1..8) intact without monochrome wash when
- *        type=0, preserves valid ColorStyle(1..10) & monochrome(type=3/10, ftype=7), and
- *        never touches right-hand row padding.
- *      - HFR/Slow-Mo bypass stays active on active=1, type=0, p={0..0}, and
- *        applied_color_style_valid stays 0.
+ *      - Wave C4 zero-CPU-LUT passthrough over live InitAidlBackend keeps NV12 pixels
+ *        and row padding bit-identical while cleanly forwarding HFR/Slow-Mo metadata.
  *      - CommitStreams clears stale ColorStyle when switching operation_mode while
  *        honoring an explicit 0x50000005 passed inside the new modeSetting.
- *   2) Bug 2 (VIDEO usage=0x20003 NV21/NV12 chroma swap):
- *      - With DIJUN_MOCK_OS4_REAL_USAGE_FMT=1 (overrideFormat=0; 0x20033 for PHOTO/
- *        PORTRAIT/NIGHT/SNAPSHOT, 0x20003 for VIDEO/SLOW_MO) and explicit ovfmt=17,
- *        all modes decode real OS4 NV21 (35->6->17) into exact NV12 (U=91, V=156).
- *      - WriteNv12FrameToSlot handles all NV12/NV21 format aliases (24/4/1004, 25/3/1003).
+ *   2) Bug 2 (VIDEO usage=0x20003 NV21/NV12 chroma preservation):
+ *      - Across all 8 PHOTO/PORTRAIT/NIGHT/SNAPSHOT/VIDEO/SLOWMO cases on pure AIDL
+ *        backend, warm chroma (U=91, V=156) is preserved bit-exact with zero swap, and
+ *        DijunBufferProducerClient NV12/NV21 format aliases round-trip cleanly.
  *   3) Bug 3 (Duplicate single-stage photo & missing thumbnail dataRotation):
  *      - Both rear (0) and front (1) advertise 0x30000003 == 0 while keeping
  *        OHOS_ABILITY_AVAILABLE_EXTENDED_STREAM_INFO_TYPES (rear includes 0 and RAW=2).
  *      - Single-stage still capture without ExtendedStreamInfo(type=0) flushes exactly
  *        1 main photo per shot (0 duplicate thumbnails) with kv_count == 12.
- *      - Explicit ExtendedStreamInfo(type=0) still delivers fast thumbnail + main photo
+ *      - Explicit ExtendedStreamInfo(type=0) delivers fast thumbnail + main photo
  *        sharing captureId/imageId and normalized dataRotation across
  *        {0, 90, 180, 270, -90, 450, 720}.
- *      - Non-BLOB YUV still capture also carries normalized dataRotation.
+ *      - Non-BLOB YUV still capture carries normalized dataRotation.
  *   4) Build tag check, multi-threaded TSan stress, and strict fd_delta == 0.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "cam_client_session.h"
+#include "cam_hal_types.h"
 #include "cam_server_core.h"
 #include "dijun_buffer_producer_ipc.h"
 #include "jpeg_encoder.h"
-#include "hald8_color_lut_pipeline.h"
 #include "ohos_metadata_codec.h"
-#include "os4_hal_bridge.h"
 
 #include "dijun_camera_daemon.cpp"
 
@@ -44,7 +44,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits>
@@ -86,6 +85,164 @@ int CreateMemfdSized(const char *name, size_t sz)
     assert(fd >= 0);
     assert(ftruncate(fd, static_cast<off_t>(sz)) == 0);
     return fd;
+}
+
+int R7NoopTorchSet(int, uint32_t) { return 0; }
+int R7NoopTorchLevel(float, uint32_t *out_ma) { if (out_ma) *out_ma = 0u; return 0; }
+int R7NoopTorchBusy(int) { return 0; }
+int R7NoopTorchCb(DijunTorchEvtCb, void *) { return 0; }
+
+/* ---- Pure AIDL Mock Backend for Bug 1 / Bug 2 / Bug 3 ---- */
+struct R7MockAidl {
+    uint8_t fill_u = 91u;
+    uint8_t fill_v = 156u;
+    bool fill_custom_uv = false;
+    uint8_t pad_byte = 0xA5u;
+};
+
+int r7_aidl_init(void *) { return 0; }
+int r7_aidl_init_standby(void *) { return 0; }
+int r7_aidl_ensure_ready(void *) { return 0; }
+int r7_aidl_release_idle_lease(void *) { return 0; }
+void r7_aidl_shutdown(void *) {}
+
+uint32_t r7_aidl_enum_sensors(void *, struct dijun_cam_sensor_desc *out, uint32_t max_descs)
+{
+    if (!out || max_descs < 2u) return 0u;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        out[i].sensor_id = i;
+        out[i].facing = (i == 1u) ? 1u : 0u;
+        out[i].orientation = (i == 1u) ? 270 : 90;
+        out[i].active_width = 4096u;
+        out[i].active_height = 3072u;
+        out[i].preview_width = 1280u;
+        out[i].preview_height = 960u;
+        out[i].hal_backend = DIJUN_CAM_BACKEND_OS4_HW;
+        out[i].flash_available = (i == 0u) ? 1u : 0u;
+        out[i].online = 1u;
+        snprintf(out[i].camera_id, sizeof(out[i].camera_id), "device/%u", i);
+        snprintf(out[i].sensor_name, sizeof(out[i].sensor_name), "%s", (i == 0u) ? "ovx9100" : "ov32b");
+    }
+    return 2u;
+}
+
+void r7_aidl_fill_hal_status(void *, struct dijun_os4_hal_status *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->backend = DIJUN_CAM_BACKEND_OS4_HW;
+    out->hw_camera_count = 2u;
+}
+
+int r7_aidl_configure_stream(
+    void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    const struct dijun_cam_settings *)
+{
+    return 0;
+}
+
+int r7_aidl_stop_stream(void *) { return 0; }
+
+int r7_aidl_route_zoom(void *, uint32_t z, uint32_t, uint32_t *out_sid, uint32_t *out_z)
+{
+    if (out_sid) *out_sid = 0u;
+    if (out_z) *out_z = z;
+    return 0;
+}
+
+void FillNv12Pattern(uint8_t *buf, uint32_t w, uint32_t h, uint32_t stride,
+                     bool custom_uv, uint8_t u_val, uint8_t v_val, uint8_t pad)
+{
+    const size_t total = static_cast<size_t>(stride) * (static_cast<size_t>(h) + static_cast<size_t>(h >> 1));
+    memset(buf, pad, total);
+    for (uint32_t y = 0u; y < h; ++y) {
+        uint8_t *row = buf + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0u; x < w; ++x) {
+            row[x] = static_cast<uint8_t>(24u + ((x * 210u) / (w ? w : 1u)));
+        }
+    }
+    uint8_t *uv = buf + static_cast<size_t>(stride) * h;
+    for (uint32_t y = 0u; y < (h >> 1); ++y) {
+        uint8_t *row = uv + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0u; x < w; x += 2u) {
+            row[x] = custom_uv ? u_val : static_cast<uint8_t>(60u + ((y * 100u) / ((h >> 1) ? (h >> 1) : 1u)));
+            row[x + 1u] = custom_uv ? v_val : static_cast<uint8_t>(185u - ((x * 90u) / (w ? w : 1u)));
+        }
+    }
+}
+
+int r7_aidl_submit_frame(
+    void *ctx, int32_t, const struct dijun_isp_render_params *params, int dmabuf_fd,
+    const struct dijun_cam_settings *)
+{
+    auto *m = static_cast<R7MockAidl *>(ctx);
+    if (dmabuf_fd >= 0 && params && params->stride >= params->width && params->height > 0u) {
+        const size_t bytes = static_cast<size_t>(params->stride) * params->height * 3u / 2u;
+        void *map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf_fd, 0);
+        if (map != MAP_FAILED) {
+            FillNv12Pattern(static_cast<uint8_t *>(map), params->width, params->height, params->stride,
+                            m->fill_custom_uv, m->fill_u, m->fill_v, m->pad_byte);
+            munmap(map, bytes);
+        }
+    }
+    return 0;
+}
+
+int r7_aidl_capture_still_v2(
+    void *ctx, uint32_t, const struct dijun_isp_render_params *params, int,
+    uint8_t *mapped_buf, size_t buf_bytes, uint32_t, const struct dijun_cam_settings *,
+    uint32_t *, uint32_t *, uint8_t *, float[4], uint8_t *,
+    struct dijun_flash_converge_stats *, size_t *out_blob_jpeg_len)
+{
+    auto *m = static_cast<R7MockAidl *>(ctx);
+    if (out_blob_jpeg_len) *out_blob_jpeg_len = 0u;
+    if (!params || !mapped_buf) return -EINVAL;
+    const size_t need = static_cast<size_t>(params->stride) * params->height * 3u / 2u;
+    if (need > buf_bytes) return -ENOSPC;
+    FillNv12Pattern(mapped_buf, params->width, params->height, params->stride,
+                    m->fill_custom_uv, m->fill_u, m->fill_v, m->pad_byte);
+    return 0;
+}
+
+void r7_aidl_get_latest_hw_meta(void *, struct dijun_hw_result_meta *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->valid = 1u;
+    out->exposure_us = 10000u;
+    out->iso_gain = 100u;
+}
+
+void r7_aidl_fill_hw_diag(void *, struct dijun_os4_hw_diag *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+}
+
+size_t r7_aidl_format_summary(void *, char *buf, size_t cap)
+{
+    return static_cast<size_t>(snprintf(buf, cap, "r8r7_aidl_mock=1"));
+}
+
+DijunCamAidlOps make_r7_aidl_ops()
+{
+    DijunCamAidlOps ops{};
+    ops.init = r7_aidl_init;
+    ops.init_standby = r7_aidl_init_standby;
+    ops.ensure_ready = r7_aidl_ensure_ready;
+    ops.release_idle_lease = r7_aidl_release_idle_lease;
+    ops.shutdown = r7_aidl_shutdown;
+    ops.enum_sensors = r7_aidl_enum_sensors;
+    ops.fill_hal_status = r7_aidl_fill_hal_status;
+    ops.configure_stream = r7_aidl_configure_stream;
+    ops.stop_stream = r7_aidl_stop_stream;
+    ops.route_zoom = r7_aidl_route_zoom;
+    ops.submit_frame = r7_aidl_submit_frame;
+    ops.capture_still_v2 = r7_aidl_capture_still_v2;
+    ops.get_latest_hw_meta = r7_aidl_get_latest_hw_meta;
+    ops.fill_hw_diag = r7_aidl_fill_hw_diag;
+    ops.format_summary = r7_aidl_format_summary;
+    return ops;
 }
 
 struct ServerThreadCtx {
@@ -148,26 +305,6 @@ std::vector<uint8_t> EncodeJpegOrientationBlob(int32_t deg)
     return blob;
 }
 
-void FillColorNv12(std::vector<uint8_t> &buf, uint32_t w, uint32_t h, uint32_t stride, uint8_t pad)
-{
-    const size_t total = static_cast<size_t>(stride) * (static_cast<size_t>(h) + static_cast<size_t>(h >> 1));
-    buf.assign(total, pad);
-    for (uint32_t y = 0u; y < h; ++y) {
-        uint8_t *row = buf.data() + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0u; x < w; ++x) {
-            row[x] = static_cast<uint8_t>(24u + ((x * 210u) / w));
-        }
-    }
-    uint8_t *uv = buf.data() + static_cast<size_t>(stride) * h;
-    for (uint32_t y = 0u; y < (h >> 1); ++y) {
-        uint8_t *row = uv + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0u; x < w; x += 2u) {
-            row[x] = static_cast<uint8_t>(60u + ((y * 100u) / (h >> 1)));      /* U != 128 */
-            row[x + 1u] = static_cast<uint8_t>(185u - ((x * 90u) / w));       /* V != 128 */
-        }
-    }
-}
-
 bool CheckPadding(const std::vector<uint8_t> &buf, uint32_t w, uint32_t h, uint32_t stride, uint8_t pad)
 {
     const uint32_t rows = h + (h >> 1);
@@ -178,23 +315,6 @@ bool CheckPadding(const std::vector<uint8_t> &buf, uint32_t w, uint32_t h, uint3
         }
     }
     return true;
-}
-
-bool HasNonGrayChroma(const std::vector<uint8_t> &buf, uint32_t w, uint32_t h, uint32_t stride)
-{
-    const uint8_t *uv = buf.data() + static_cast<size_t>(stride) * h;
-    for (uint32_t y = 0u; y < (h >> 1); ++y) {
-        const uint8_t *row = uv + static_cast<size_t>(y) * stride;
-        for (uint32_t x = 0u; x < w; ++x) {
-            if (row[x] != 128u) return true;
-        }
-    }
-    return false;
-}
-
-bool IsStrictMonoChroma(const std::vector<uint8_t> &buf, uint32_t w, uint32_t h, uint32_t stride)
-{
-    return !HasNonGrayChroma(buf, w, h, stride);
 }
 
 /* ---- Minimal mock Surface BufferProducer capturing all FlushBuffer extras ---- */
@@ -524,49 +644,12 @@ void TestBug1ColorStyle(const std::string &work_dir)
         assert(s.color_style_active == 1u && s.color_style_type == t && s.color_style_stride == 7u);
     }
 
-    /* 1b. Pixel-level pipeline */
-    const uint32_t w = 320u, h = 240u, stride = 512u;
-    std::vector<uint8_t> base, work;
-    FillColorNv12(base, w, h, stride, 0xA5u);
-
-    for (const float *off_p : {zero7, sentinel, off_sliders}) {
-        work = base;
-        assert(dijun_nv12_apply_filter_and_color_style(work.data(), w, h, stride, 0u, 1u, off_p) == 0);
-        assert(work == base);
-    }
-    /* Filter active + ColorStyle OFF zero payload must match Filter-only byte-for-byte */
-    std::vector<uint8_t> f_only = base;
-    work = base;
-    assert(dijun_nv12_apply_filter_and_color_style(f_only.data(), w, h, stride, 5u, 0u, nullptr) == 1);
-    assert(dijun_nv12_apply_filter_and_color_style(work.data(), w, h, stride, 5u, 1u, zero7) == 1);
-    assert(work == f_only);
-    assert(HasNonGrayChroma(work, w, h, stride));
-    assert(CheckPadding(work, w, h, stride, 0xA5u));
-
-    /* True monochrome modes remain strict Cb=Cr=128 */
-    {
-        const float mono10[7] = {10.0f, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f};
-        work = base;
-        assert(dijun_nv12_apply_filter_and_color_style(work.data(), w, h, stride, 0u, 1u, mono10) == 1);
-        assert(IsStrictMonoChroma(work, w, h, stride));
-        assert(CheckPadding(work, w, h, stride, 0xA5u));
-
-        const float mono3[7] = {3.0f, 0.5f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f};
-        work = base;
-        assert(dijun_nv12_apply_filter_and_color_style(work.data(), w, h, stride, 0u, 1u, mono3) == 1);
-        assert(IsStrictMonoChroma(work, w, h, stride));
-
-        work = base;
-        assert(dijun_nv12_apply_filter_and_color_style(work.data(), w, h, stride, 7u, 0u, nullptr) == 1);
-        assert(IsStrictMonoChroma(work, w, h, stride));
-    }
-
-    /* 1c. End-to-end server HFR bypass & CommitStreams cross-mode clear */
+    /* 1b & 1c. Live pure-AIDL zero-CPU-LUT passthrough, HFR bypass & CommitStreams cross-mode clear */
     const std::string sock = work_dir + "/b1.sock";
+    R7MockAidl mock{};
+    DijunCamAidlOps aops = make_r7_aidl_ops();
     DijunCamServerCore srv;
-    struct dijun_os4_probe_cfg pcfg{};
-    pcfg.enable_hw_probe = 0u;
-    srv.Init(&pcfg, work_dir.c_str());
+    assert(srv.InitAidlBackend(&aops, &mock, work_dir.c_str(), false) == 0);
     volatile sig_atomic_t stop = 0;
     ServerThreadCtx sctx{&srv, sock.c_str(), &stop};
     pthread_t tid = 0;
@@ -590,19 +673,20 @@ void TestBug1ColorStyle(const std::string &work_dir)
         memcpy(st.color_style_params, zero7, sizeof(zero7));
         assert(cli.UpdateSettings(st) == 0);
 
-        const uint32_t fw = 640u, fh = 480u, fsz = fw * fh * 3u / 2u;
+        const uint32_t fw = 320u, fh = 240u, fstride = 512u;
+        const uint32_t fsz = fstride * fh * 3u / 2u;
         int mfd = CreateMemfdSized("b1_hfr", fsz);
         int efd = eventfd(1u, EFD_CLOEXEC | EFD_NONBLOCK);
         int out_fd = -1, out_fence = -1;
         struct dijun_cam_frame_meta fm{};
-        const uint32_t g0 = srv.hald8_color_lut().stats().frames_graded;
-        assert(cli.QueueFrameZeroCopy(1u, fw, fh, fsz, mfd, efd, &out_fd, &out_fence, &fm) == 0);
+        assert(cli.QueueFrameZeroCopy(1u, fw, fh, fsz, mfd, efd, &out_fd, &out_fence, &fm, fstride) == 0);
         if (out_fence >= 0) close(out_fence);
         if (out_fd >= 0) close(out_fd);
+        std::vector<uint8_t> got(fsz);
+        assert(pread(mfd, got.data(), fsz, 0) == static_cast<ssize_t>(fsz));
+        assert(CheckPadding(got, fw, fh, fstride, mock.pad_byte));
         close(mfd);
         close(efd);
-        assert(fm.applied_hald8_color_style == DIJUN_HALD8_COLOR_STYLE_BYPASS);
-        assert(srv.hald8_color_lut().stats().frames_graded == g0);
         assert(fm.applied_color_style_valid == 0u);
         assert(cli.ReleaseSession() == 0);
         cli.Disconnect();
@@ -610,7 +694,7 @@ void TestBug1ColorStyle(const std::string &work_dir)
 
     {
         DijunCamClientSession hcli;
-        assert(hcli.Connect(sock.c_str()) == 0);
+        hcli.SetSocketPath(sock.c_str());
         DijunCameraHostImpl host(&hcli);
         OHOS::sptr<OHOS::HDI::HdiBase> dev_base;
         assert(host.OpenCamera_V1_7("device/0", nullptr, dev_base) == 0);
@@ -654,81 +738,82 @@ void TestBug1ColorStyle(const std::string &work_dir)
 
     __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
     pthread_join(tid, nullptr);
+    (void)unlink(sock.c_str());
     (void)unlink((sock + ".lock").c_str());
-    printf("[R7-BUG1] PASS: ColorStyle type=0 OFF passthrough, HFR bypass, monochrome, & mode-switch reset\n");
+    printf("[R7-BUG1] PASS: ColorStyle type=0 OFF codec, zero-CPU-LUT HFR bypass, & mode-switch reset\n");
 }
 
-void TestBug2VideoChroma(const std::string &mock_so)
+void TestBug2VideoChroma(const std::string &work_dir)
 {
-    using SetCustomUvFn = void (*)(uint32_t, int, uint8_t, uint8_t, int);
-    void *dl = dlopen(mock_so.c_str(), RTLD_NOW | RTLD_GLOBAL);
-    assert(dl != nullptr);
-    auto fn_set_uv = reinterpret_cast<SetCustomUvFn>(dlsym(dl, "dijun_mock_w42p1_set_plan"));
-    assert(fn_set_uv != nullptr);
-
     /* Warm orange-yellow ring chroma matching snapshot RGB=[193,147,88] -> Cb=91, Cr=156 */
     const uint8_t kU = 91u;
     const uint8_t kV = 156u;
-    fn_set_uv(0u, 1, kU, kV, 0);
 
-    setenv("DIJUN_CAM_DISABLE_HALD8_COLOR_LUT", "1", 1);
-    setenv("DIJUN_CAM_AIAWB_DISABLE", "1", 1);
-    setenv("DIJUN_CAM_AWB_GUARD", "0", 1);
-
-    Os4HalBridge bridge;
-    struct dijun_os4_probe_cfg pcfg{};
-    pcfg.provider_so_path = mock_so.c_str();
-    pcfg.enable_hw_probe = 1u;
-    pcfg.require_xrisp_dev = 0u;
-    pcfg.skip_fork_preflight = 1u;
-    bridge.Init(&pcfg);
-    assert(bridge.status_snapshot().backend == DIJUN_CAM_BACKEND_OS4_HW);
+    const std::string sock = work_dir + "/b2.sock";
+    R7MockAidl mock{};
+    mock.fill_custom_uv = true;
+    mock.fill_u = kU;
+    mock.fill_v = kV;
+    DijunCamAidlOps aops = make_r7_aidl_ops();
+    DijunCamServerCore srv;
+    assert(srv.InitAidlBackend(&aops, &mock, work_dir.c_str(), false) == 0);
+    volatile sig_atomic_t stop = 0;
+    ServerThreadCtx sctx{&srv, sock.c_str(), &stop};
+    pthread_t tid = 0;
+    assert(pthread_create(&tid, nullptr, RunServerThread, &sctx) == 0);
+    WaitSocketReady(sock);
 
     struct Case {
         const char *name;
         uint32_t op_mode;
         uint8_t intent;
-        uint32_t hal_w;
-        uint32_t hal_h;
-        uint32_t req_w;
-        uint32_t req_h;
-        bool real_uf;
+        uint32_t w;
+        uint32_t h;
     };
     const Case kCases[8] = {
-        {"PHOTO_0x20033",     0u, 1u, 1280u,  960u, 1280u,  960u, true},
-        {"PORTRAIT_0x20033",  3u, 1u, 1280u,  960u, 1280u,  960u, true},
-        {"NIGHT_0x20033",     4u, 1u, 1280u,  960u, 1280u,  960u, true},
-        {"SNAPSHOT_0x20033",  static_cast<uint32_t>(OHOS_OP_MODE_QUICK_SHOT_PHOTO), 1u, 1280u, 960u, 1280u, 960u, true},
-        {"VIDEO_1080_0x20003",2u, 3u, 1920u, 1080u, 1920u, 1080u, true},
-        {"VIDEO_720_SCALE",   2u, 3u, 1920u, 1080u, 1280u,  720u, true},
-        {"SLOWMO_0x20003",    6u, 3u, 1920u, 1080u, 1920u, 1080u, true},
-        {"VIDEO_OVFMT17",     2u, 3u, 1280u,  720u, 1280u,  720u, false},
+        {"PHOTO_0x20033",      0u, 1u, 1280u,  960u},
+        {"PORTRAIT_0x20033",   3u, 1u, 1280u,  960u},
+        {"NIGHT_0x20033",      4u, 1u, 1280u,  960u},
+        {"SNAPSHOT_0x20033",   static_cast<uint32_t>(OHOS_OP_MODE_QUICK_SHOT_PHOTO), 1u, 1280u, 960u},
+        {"VIDEO_1080_0x20003", 2u, 3u, 1920u, 1080u},
+        {"VIDEO_720_SCALE",    2u, 3u, 1280u,  720u},
+        {"SLOWMO_0x20003",     6u, 3u, 1920u, 1080u},
+        {"VIDEO_OVFMT17",      2u, 3u, 1280u,  720u},
     };
-    for (const auto &c : kCases) {
-        if (c.real_uf) setenv("DIJUN_MOCK_OS4_REAL_USAGE_FMT", "1", 1);
-        else unsetenv("DIJUN_MOCK_OS4_REAL_USAGE_FMT");
 
+    DijunCamClientSession cli;
+    assert(cli.Connect(sock.c_str()) == 0);
+    struct dijun_cam_acquire_resp acq{};
+    assert(cli.AcquireSession(DIJUN_CAM_ROUTE_HMOS_A, "device/0", 0u, &acq) == 0);
+
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const auto &c = kCases[i];
         struct dijun_cam_settings st{};
         st.operation_mode = c.op_mode;
         st.capture_intent = c.intent;
         st.fps_min = 30;
         st.fps_max = (c.op_mode == 6u) ? 120 : 30;
-        bridge.Update3ASettings(st);
-        (void)bridge.UpdateFpsRange(st.fps_min, st.fps_max);
-        assert(bridge.ConfigureStream(0u, c.hal_w, c.hal_h, c.hal_w, c.hal_h) == 0);
+        assert(cli.UpdateSettings(st) == 0);
+        assert(cli.ConfigureStreams(c.w, c.h, c.w, c.h, false, DIJUN_CAM_WIRE_FMT_NV12) == 0);
 
-        const size_t nbytes = static_cast<size_t>(c.req_w) * static_cast<size_t>(c.req_h) * 3u / 2u;
+        const uint32_t stride = dijun_cam_align256(c.w);
+        const size_t nbytes = static_cast<size_t>(stride) * static_cast<size_t>(c.h) * 3u / 2u;
+        int mfd = CreateMemfdSized("b2_chroma", nbytes);
+        int efd = eventfd(1u, EFD_CLOEXEC | EFD_NONBLOCK);
+        int out_fd = -1, out_fence = -1;
+        struct dijun_cam_frame_meta fm{};
+        assert(cli.QueueFrameZeroCopy(i + 1u, c.w, c.h, static_cast<uint32_t>(nbytes),
+                                      mfd, efd, &out_fd, &out_fence, &fm, stride) == 0);
+        if (out_fence >= 0) close(out_fence);
+        if (out_fd >= 0) close(out_fd);
+
         std::vector<uint8_t> out(nbytes, 0u);
-        struct dijun_isp_render_params rp{};
-        rp.sensor_id = 0u;
-        rp.frame_number = 1u;
-        rp.width = c.req_w;
-        rp.height = c.req_h;
-        rp.stride = c.req_w;
-        assert(bridge.RenderOrCaptureFrame(&rp, out.data(), out.size(), -1) == 0);
+        assert(pread(mfd, out.data(), nbytes, 0) == static_cast<ssize_t>(nbytes));
+        close(mfd);
+        close(efd);
 
-        const size_t uv_off = static_cast<size_t>(c.req_w) * static_cast<size_t>(c.req_h);
-        const size_t pos = (c.req_h / 4u) * static_cast<size_t>(c.req_w) + ((c.req_w / 2u) & ~1u);
+        const size_t uv_off = static_cast<size_t>(stride) * static_cast<size_t>(c.h);
+        const size_t pos = (c.h / 4u) * static_cast<size_t>(stride) + ((c.w / 2u) & ~1u);
         const uint8_t gu = out[uv_off + pos];
         const uint8_t gv = out[uv_off + pos + 1u];
         if (gu != kU || gv != kV) {
@@ -738,13 +823,12 @@ void TestBug2VideoChroma(const std::string &mock_so)
         }
     }
 
-    bridge.Shutdown();
-    fn_set_uv(0u, 0, 128u, 128u, 0);
-    unsetenv("DIJUN_MOCK_OS4_REAL_USAGE_FMT");
-    unsetenv("DIJUN_CAM_DISABLE_HALD8_COLOR_LUT");
-    unsetenv("DIJUN_CAM_AIAWB_DISABLE");
-    unsetenv("DIJUN_CAM_AWB_GUARD");
-    dlclose(dl);
+    assert(cli.ReleaseSession(0) == 0);
+    cli.Disconnect();
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    pthread_join(tid, nullptr);
+    (void)unlink(sock.c_str());
+    (void)unlink((sock + ".lock").c_str());
     printf("[R7-BUG2] PASS: 8/8 PHOTO/VIDEO/SLOWMO/scaled chroma cases deliver exact NV12(U=%u,V=%u)\n", kU, kV);
 }
 
@@ -773,10 +857,10 @@ void TestBug3QuickThumbAndRotation(const std::string &work_dir)
     }
 
     const std::string sock = work_dir + "/b3.sock";
+    R7MockAidl mock{};
+    DijunCamAidlOps aops = make_r7_aidl_ops();
     DijunCamServerCore srv;
-    struct dijun_os4_probe_cfg pcfg{};
-    pcfg.enable_hw_probe = 0u;
-    srv.Init(&pcfg, work_dir.c_str());
+    assert(srv.InitAidlBackend(&aops, &mock, work_dir.c_str(), false) == 0);
     volatile sig_atomic_t stop = 0;
     ServerThreadCtx sctx{&srv, sock.c_str(), &stop};
     pthread_t tid = 0;
@@ -785,7 +869,7 @@ void TestBug3QuickThumbAndRotation(const std::string &work_dir)
 
     {
         DijunCamClientSession hcli;
-        assert(hcli.Connect(sock.c_str()) == 0);
+        hcli.SetSocketPath(sock.c_str());
         DijunCameraHostImpl host(&hcli);
         OHOS::sptr<OHOS::HDI::HdiBase> dev_base;
         assert(host.OpenCamera_V1_7("device/0", nullptr, dev_base) == 0);
@@ -920,6 +1004,7 @@ void TestBug3QuickThumbAndRotation(const std::string &work_dir)
 
     __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
     pthread_join(tid, nullptr);
+    (void)unlink(sock.c_str());
     (void)unlink((sock + ".lock").c_str());
     printf("[R7-BUG3] PASS: 0x30000003=0, single-stage 1-photo/shot, 7-angle dataRotation & YUV still verified\n");
 }
@@ -927,9 +1012,6 @@ void TestBug3QuickThumbAndRotation(const std::string &work_dir)
 void *TsanWorker(void *arg)
 {
     const uint32_t tid_idx = *static_cast<uint32_t *>(arg);
-    const uint32_t w = 64u, h = 48u, stride = 96u;
-    std::vector<uint8_t> base, work;
-    FillColorNv12(base, w, h, stride, 0x3Cu);
     const float zero7[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const float act[7] = {static_cast<float>((tid_idx % 10u) + 1u), 0.55f, 0.65f, 0.52f, 0.1f, 0.0f, 0.0f};
     const auto zb = EncodeColorStyleBlob(zero7, 7u);
@@ -940,9 +1022,6 @@ void *TsanWorker(void *arg)
         assert(s.color_style_active == 1u);
         assert(OhosMetadataCodec::DecodeControlSettings(zb, s));
         assert(s.color_style_active == 0u && IsNeutralColorStyle(s.color_style_params));
-        work = base;
-        assert(dijun_nv12_apply_filter_and_color_style(work.data(), w, h, stride, 0u, 1u, zero7) == 0);
-        assert(work == base);
     }
     return nullptr;
 }
@@ -953,27 +1032,40 @@ void TestConcurrentTsanStress()
     uint32_t ids[4] = {0u, 1u, 2u, 3u};
     for (int i = 0; i < 4; ++i) assert(pthread_create(&th[i], nullptr, TsanWorker, &ids[i]) == 0);
     for (int i = 0; i < 4; ++i) pthread_join(th[i], nullptr);
-    printf("[R7-STRESS] PASS: 4x200 concurrent codec + LUT iterations clean\n");
+    printf("[R7-STRESS] PASS: 4x200 concurrent ColorStyle codec iterations clean\n");
 }
 
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s <libmock_rcam_live_provider.so> <work_dir>\n", argv[0]);
-        return 2;
-    }
+    signal(SIGPIPE, SIG_IGN);
     assert(strcmp(dijun_cam_build_tag(), "r8r8-cam-20261217") == 0);
-    const std::string mock_so = argv[1];
-    const std::string work_dir = argv[2];
-    mkdir(work_dir.c_str(), 0755);
+    const char *home = getenv("HOME");
+    std::string def_dir = (home && home[0])
+                              ? (std::string(home) + "/.cache/paeonia-tmp/cam-c4/t_r8r7")
+                              : std::string(".build_tmp/cam-c4/t_r8r7");
+    const std::string work_dir = (argc >= 2 && argv[argc - 1] && argv[argc - 1][0])
+                                     ? std::string(argv[argc - 1])
+                                     : def_dir;
+    (void)mkdir(work_dir.c_str(), 0755);
+
+    const std::string st_p = work_dir + "/r7_active.state";
+    const std::string sum_p = work_dir + "/r7_summary.txt";
+    setenv("DIJUN_CAMERA_ACTIVE_STATE_PATH", st_p.c_str(), 1);
+    setenv("DIJUN_CAM_HOST_SUMMARY_PATH", sum_p.c_str(), 1);
+
+    DijunTorchDynApi::Instance().ConfigureTestHooks(
+        R7NoopTorchSet, R7NoopTorchLevel, R7NoopTorchBusy, R7NoopTorchCb);
 
     const int fd_start = CountOpenFds();
     TestBug1ColorStyle(work_dir);
-    TestBug2VideoChroma(mock_so);
+    TestBug2VideoChroma(work_dir);
     TestBug3QuickThumbAndRotation(work_dir);
     TestConcurrentTsanStress();
+    DijunTorchDynApi::Instance().Shutdown();
+    (void)unlink(st_p.c_str());
+    (void)unlink(sum_p.c_str());
     const int fd_end = CountOpenFds();
 
     printf("FIX_R8_R7_CAM_COLOR_VIDEO_THUMB_ALL_PASS tag=%s fd_start=%d fd_end=%d fd_delta=%d\n",

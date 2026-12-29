@@ -1,0 +1,11 @@
+# LOAD_PARAM_ONLY_ADD
+# Wave P4-A B-13 Plan 1 on-demand zero-resident offline OCR defaults
+const.dijun.offline_ocr.seeded_only=true
+const.dijun.offline_ocr.zero_cloud=true
+const.dijun.offline_ocr.bionic_bridge_required=true
+const.dijun.offline_ocr.plan=plan1_zero_jni_libocr_api
+const.dijun.offline_ocr.engine_api=libocr_api.so
+const.dijun.offline_ocr.aio_version=V0.1.40-240607
+persist.dijun.offline_ocr.enabled=false
+persist.dijun.offline_ocr.idle_unload_ms=15000
+persist.dijun.offline_ocr.timeout_ms=5000

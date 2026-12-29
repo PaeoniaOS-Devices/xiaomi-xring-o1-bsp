@@ -462,10 +462,10 @@ void WriteApp1ExifSegment(
     PutU32LE(tiff + 4u, 8u);
 
     constexpr uint16_t kIfd0Cnt = 10u;
-    constexpr uint16_t kExifCnt = 16u;
+    constexpr uint16_t kExifCnt = 21u;
     constexpr size_t kIfd0Off = 8u;
     constexpr size_t kExifOff = kIfd0Off + 2u + kIfd0Cnt * 12u + 4u; /* 134 */
-    constexpr size_t kArenaStart = kExifOff + 2u + kExifCnt * 12u + 4u; /* 332 */
+    constexpr size_t kArenaStart = kExifOff + 2u + kExifCnt * 12u + 4u; /* 392 */
 
     TiffWriter tw{tiff, sizeof(tiff), kArenaStart};
     size_t make_off = tw.AppendBytes("Xiaomi", 7u);
@@ -500,21 +500,27 @@ void WriteApp1ExifSegment(
     static const uint8_t kExifVer[4] = {'0', '2', '3', '2'};
     static const uint8_t kCompCfg[4] = {1u, 2u, 3u, 0u};
     uint32_t iso_clamped = (info.iso_speed > 65535u) ? 65535u : info.iso_speed;
+    uint32_t wb_mode_exif = (info.white_balance_mode != 0u) ? 1u : 0u;
     tw.WriteEntryInline(e, 0x829Au, 5u, 1u,  static_cast<uint32_t>(exp_off));   e += 12u;
     tw.WriteEntryInline(e, 0x829Du, 5u, 1u,  static_cast<uint32_t>(fnum_off));  e += 12u;
     tw.WriteEntryInline(e, 0x8822u, 3u, 1u,  2u);                               e += 12u;
     tw.WriteEntryInline(e, 0x8827u, 3u, 1u,  iso_clamped);                      e += 12u;
+    tw.WriteEntryInline(e, 0x8830u, 3u, 1u,  3u);                               e += 12u; /* SensitivityType: REI */
+    tw.WriteEntryInline(e, 0x8832u, 4u, 1u,  info.iso_speed);                   e += 12u; /* RecommendedExposureIndex */
+    tw.WriteEntryInline(e, 0x8833u, 4u, 1u,  info.iso_speed);                   e += 12u; /* ISOSpeed */
     tw.WriteEntryRaw4  (e, 0x9000u, 7u, 4u,  kExifVer);                         e += 12u;
     tw.WriteEntryInline(e, 0x9003u, 2u, 20u, static_cast<uint32_t>(dt_off));    e += 12u;
     tw.WriteEntryInline(e, 0x9004u, 2u, 20u, static_cast<uint32_t>(dt_off));    e += 12u;
     tw.WriteEntryInline(e, 0x9010u, 2u, 7u,  static_cast<uint32_t>(tz_off));    e += 12u;
     tw.WriteEntryInline(e, 0x9011u, 2u, 7u,  static_cast<uint32_t>(tz_off));    e += 12u;
+    tw.WriteEntryInline(e, 0x9012u, 2u, 7u,  static_cast<uint32_t>(tz_off));    e += 12u;
     tw.WriteEntryRaw4  (e, 0x9101u, 7u, 4u,  kCompCfg);                         e += 12u;
     tw.WriteEntryInline(e, 0x920Au, 5u, 1u,  static_cast<uint32_t>(focal_off)); e += 12u;
     tw.WriteEntryRaw4  (e, 0x9291u, 2u, 4u,  subsec_ascii);                     e += 12u;
     tw.WriteEntryInline(e, 0xA001u, 3u, 1u,  1u);                               e += 12u;
     tw.WriteEntryInline(e, 0xA002u, 4u, 1u,  width);                            e += 12u;
     tw.WriteEntryInline(e, 0xA003u, 4u, 1u,  height);                           e += 12u;
+    tw.WriteEntryInline(e, 0xA403u, 3u, 1u,  wb_mode_exif);                     e += 12u; /* WhiteBalance: 0=Auto, 1=Manual */
     tw.WriteEntryInline(e, 0xA405u, 3u, 1u,  info.focal_35mm);                  e += 12u;
     PutU32LE(tiff + e, 0u);
 
@@ -1459,4 +1465,1469 @@ int dijun_write_file_exact(const char *path, const uint8_t *data, size_t len)
 extern "C" const char *dijun_cam_build_tag(void)
 {
     return "r8r8-cam-20261217";
+}
+
+namespace {
+
+inline uint16_t ReadU16BE(const uint8_t *p)
+{
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint16_t ReadU16LE(const uint8_t *p)
+{
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline uint32_t ReadU32LE(const uint8_t *p)
+{
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint32_t ReadU32BE(const uint8_t *p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline uint16_t ReadTiffU16(const uint8_t *p, bool le)
+{
+    return le ? ReadU16LE(p) : ReadU16BE(p);
+}
+
+inline uint32_t ReadTiffU32(const uint8_t *p, bool le)
+{
+    return le ? ReadU32LE(p) : ReadU32BE(p);
+}
+
+bool ValidateJpegStructureAndSof(
+    const uint8_t *buf,
+    size_t len,
+    size_t *out_eoi_end,
+    uint32_t *out_w,
+    uint32_t *out_h)
+{
+    if (out_eoi_end) *out_eoi_end = 0u;
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (!buf || len < 64u || buf[0] != 0xFFu || buf[1] != 0xD8u) {
+        return false;
+    }
+
+    size_t pos = 2u;
+    bool found_sof = false;
+    bool found_sos = false;
+    uint32_t sof_w = 0u;
+    uint32_t sof_h = 0u;
+
+    while (pos + 2u <= len) {
+        if (buf[pos] != 0xFFu) {
+            return false;
+        }
+        while (pos < len && buf[pos] == 0xFFu) {
+            ++pos;
+        }
+        if (pos >= len) {
+            return false;
+        }
+        const uint8_t marker = buf[pos++];
+        if (marker == 0xD9u) {
+            /* EOI reached before SOS -> invalid empty JPEG */
+            return false;
+        }
+        if (marker == 0x00u || marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) {
+            continue;
+        }
+        if (pos + 2u > len) {
+            return false;
+        }
+        const uint16_t seg_len = ReadU16BE(buf + pos);
+        if (seg_len < 2u || pos + seg_len > len) {
+            return false;
+        }
+        if ((marker == 0xC0u || marker == 0xC1u || marker == 0xC2u) && seg_len >= 8u) {
+            const uint8_t prec = buf[pos + 2u];
+            const uint16_t h = ReadU16BE(buf + pos + 3u);
+            const uint16_t w = ReadU16BE(buf + pos + 5u);
+            const uint8_t ncomp = buf[pos + 7u];
+            if (prec != 8u || w < 16u || h < 16u || w > 16384u || h > 16384u ||
+                (ncomp != 1u && ncomp != 3u)) {
+                return false;
+            }
+            sof_w = w;
+            sof_h = h;
+            found_sof = true;
+        }
+        pos += seg_len;
+        if (marker == 0xDAu) {
+            found_sos = true;
+            break;
+        }
+    }
+
+    if (!found_sof || !found_sos) {
+        return false;
+    }
+
+    /* Scan entropy-coded segment skipping stuffed 0xFF 0x00 and RST0..RST7 until EOI (0xFF 0xD9). */
+    while (pos + 1u < len) {
+        if (buf[pos] != 0xFFu) {
+            ++pos;
+            continue;
+        }
+        size_t mpos = pos + 1u;
+        while (mpos < len && buf[mpos] == 0xFFu) {
+            ++mpos;
+        }
+        if (mpos >= len) {
+            return false;
+        }
+        const uint8_t m = buf[mpos];
+        if (m == 0x00u || (m >= 0xD0u && m <= 0xD7u)) {
+            pos = mpos + 1u;
+            continue;
+        }
+        if (m == 0xD9u) {
+            const size_t eoi_end = mpos + 1u;
+            /* Sanity floor: reject suspiciously tiny stub files for real photos */
+            const size_t min_bytes = (sof_w >= 640u && sof_h >= 480u) ? 1024u : 128u;
+            if (eoi_end < min_bytes) {
+                return false;
+            }
+            if (out_eoi_end) *out_eoi_end = eoi_end;
+            if (out_w) *out_w = sof_w;
+            if (out_h) *out_h = sof_h;
+            return true;
+        }
+        /* For progressive/multi-scan JPEG (SOF2), tolerate embedded DHT/SOS segments before EOI */
+        if (m == 0xC4u || m == 0xDAu || m == 0xDDu || m == 0xDBu || (m >= 0xE0u && m <= 0xFEu)) {
+            if (mpos + 3u > len) {
+                return false;
+            }
+            const uint16_t sl = ReadU16BE(buf + mpos + 1u);
+            if (sl < 2u || mpos + 1u + sl > len) {
+                return false;
+            }
+            pos = mpos + 1u + sl;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+/* ==================== Self-Contained Baseline JPEG Decoder (-nostdlib++ safe) ==================== */
+
+struct DecHuffTable {
+    bool     valid;
+    int32_t  mincode[17];
+    int32_t  maxcode[17];
+    uint16_t valptr[17];
+    uint8_t  huffval[256];
+};
+
+void InitDecHuffTable(const uint8_t nrcodes[17], const uint8_t *vals, size_t val_count, DecHuffTable *tbl)
+{
+    memset(tbl, 0, sizeof(*tbl));
+    for (int i = 0; i <= 16; ++i) {
+        tbl->maxcode[i] = -1;
+    }
+    if (val_count > 256u) {
+        return;
+    }
+    memcpy(tbl->huffval, vals, val_count);
+    int32_t code = 0;
+    uint16_t idx = 0u;
+    for (int bits = 1; bits <= 16; ++bits) {
+        const uint8_t cnt = nrcodes[bits];
+        if (cnt > 0u) {
+            tbl->valptr[bits] = idx;
+            tbl->mincode[bits] = code;
+            code += static_cast<int32_t>(cnt);
+            tbl->maxcode[bits] = code - 1;
+            idx = static_cast<uint16_t>(idx + cnt);
+        }
+        code <<= 1;
+    }
+    tbl->valid = (idx == val_count);
+}
+
+struct JpegBitReader {
+    const uint8_t *data;
+    size_t         len;
+    size_t         pos;
+    uint32_t       bitbuf;
+    int            bitcnt;
+    bool           hit_marker;
+    bool           error;
+
+    void ResetBits()
+    {
+        bitbuf = 0u;
+        bitcnt = 0;
+        hit_marker = false;
+    }
+
+    uint8_t NextByte()
+    {
+        if (hit_marker || pos >= len) {
+            hit_marker = true;
+            return 0u;
+        }
+        uint8_t b = data[pos++];
+        if (b != 0xFFu) {
+            return b;
+        }
+        while (pos < len && data[pos] == 0xFFu) {
+            ++pos;
+        }
+        if (pos >= len) {
+            hit_marker = true;
+            return 0u;
+        }
+        uint8_t next = data[pos];
+        if (next == 0x00u) {
+            ++pos;
+            return 0xFFu;
+        }
+        /* Rewind to marker 0xFF so caller can consume RST/EOI cleanly */
+        --pos;
+        hit_marker = true;
+        return 0u;
+    }
+
+    int GetBit()
+    {
+        if (bitcnt == 0) {
+            bitbuf = NextByte();
+            bitcnt = 8;
+        }
+        --bitcnt;
+        return static_cast<int>((bitbuf >> bitcnt) & 1u);
+    }
+
+    int GetBits(int n)
+    {
+        int v = 0;
+        for (int i = 0; i < n; ++i) {
+            v = (v << 1) | GetBit();
+        }
+        return v;
+    }
+
+    int DecodeHuff(const DecHuffTable &tbl)
+    {
+        if (!tbl.valid) {
+            error = true;
+            return -1;
+        }
+        int32_t code = 0;
+        for (int bits = 1; bits <= 16; ++bits) {
+            code = (code << 1) | GetBit();
+            if (tbl.maxcode[bits] >= 0 && code <= tbl.maxcode[bits]) {
+                const uint32_t off = static_cast<uint32_t>(tbl.valptr[bits] + (code - tbl.mincode[bits]));
+                if (off < 256u) {
+                    return static_cast<int>(tbl.huffval[off]);
+                }
+                error = true;
+                return -1;
+            }
+        }
+        error = true;
+        return -1;
+    }
+
+    void ConsumeRestartMarker()
+    {
+        ResetBits();
+        while (pos < len && data[pos] != 0xFFu) {
+            ++pos;
+        }
+        while (pos < len && data[pos] == 0xFFu) {
+            ++pos;
+        }
+        if (pos < len && data[pos] >= 0xD0u && data[pos] <= 0xD7u) {
+            ++pos;
+        }
+    }
+};
+
+inline int ExtendSign(int v, int nbits)
+{
+    if (nbits <= 0) return 0;
+    const int vt = 1 << (nbits - 1);
+    if (v < vt) {
+        return v - ((1 << nbits) - 1);
+    }
+    return v;
+}
+
+void ComputeIdctBlock(const int16_t du_zz[64], const uint16_t quant_zz[64], uint8_t out_px[64])
+{
+    static const float kInvSqrt2 = 0.7071067811865475f;
+    float coeff[64];
+    for (int v = 0; v < 8; ++v) {
+        for (int u = 0; u < 8; ++u) {
+            const size_t zz = kZigzag[v * 8 + u];
+            coeff[v * 8 + u] = static_cast<float>(du_zz[zz]) * static_cast<float>(quant_zz[zz]);
+        }
+    }
+
+    float tmp[64];
+    for (int v = 0; v < 8; ++v) {
+        for (int x = 0; x < 8; ++x) {
+            float sum = coeff[v * 8 + 0] * kInvSqrt2 * kDctCos[0][x];
+            for (int u = 1; u < 8; ++u) {
+                sum += coeff[v * 8 + u] * kDctCos[u][x];
+            }
+            tmp[v * 8 + x] = 0.5f * sum;
+        }
+    }
+
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            float sum = tmp[0 * 8 + x] * kInvSqrt2 * kDctCos[0][y];
+            for (int v = 1; v < 8; ++v) {
+                sum += tmp[v * 8 + x] * kDctCos[v][y];
+            }
+            int iv = static_cast<int>(0.5f * sum + 128.5f);
+            if (iv < 0) iv = 0;
+            else if (iv > 255) iv = 255;
+            out_px[y * 8 + x] = static_cast<uint8_t>(iv);
+        }
+    }
+}
+
+bool DecodeOneDataUnit(
+    JpegBitReader &br,
+    const DecHuffTable &dc_tbl,
+    const DecHuffTable &ac_tbl,
+    int16_t &prev_dc,
+    int16_t out_du_zz[64])
+{
+    memset(out_du_zz, 0, sizeof(int16_t) * 64u);
+    const int t = br.DecodeHuff(dc_tbl);
+    if (t < 0 || t > 11 || br.error) {
+        return false;
+    }
+    const int diff = (t > 0) ? ExtendSign(br.GetBits(t), t) : 0;
+    const int dc_val = static_cast<int>(prev_dc) + diff;
+    prev_dc = static_cast<int16_t>(dc_val);
+    out_du_zz[0] = prev_dc;
+
+    int k = 1;
+    while (k < 64) {
+        const int rs = br.DecodeHuff(ac_tbl);
+        if (rs < 0 || br.error) {
+            return false;
+        }
+        const int r = (rs >> 4) & 0x0F;
+        const int s = rs & 0x0F;
+        if (s == 0) {
+            if (r == 15) {
+                k += 16;
+                continue;
+            }
+            break; /* EOB */
+        }
+        k += r;
+        if (k >= 64) {
+            return false;
+        }
+        out_du_zz[k] = static_cast<int16_t>(ExtendSign(br.GetBits(s), s));
+        ++k;
+    }
+    return true;
+}
+
+} // namespace
+
+int dijun_jpeg_extract_blob_payload(
+    const uint8_t *blob_buf,
+    size_t blob_cap,
+    size_t *out_offset,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h)
+{
+    if (out_offset) *out_offset = 0u;
+    if (out_len) *out_len = 0u;
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (!blob_buf || blob_cap < 64u) {
+        return -EINVAL;
+    }
+
+    /* Fast path: verify stock camera3_jpeg_blob_t trailer at the end of 1D BLOB buffer:
+     *   offset (blob_cap - 8): uint16_t jpeg_blob_id == 0x00FF (+ 2B pad)
+     *   offset (blob_cap - 4): uint32_t jpeg_size */
+    size_t candidate_len = 0u;
+    bool had_trailer = false;
+    if (blob_cap >= 16u) {
+        const uint16_t blob_id = ReadU16LE(blob_buf + blob_cap - 8u);
+        const uint32_t trailer_sz = ReadU32LE(blob_buf + blob_cap - 4u);
+        if (blob_id == 0x00FFu) {
+            had_trailer = true;
+            if (trailer_sz < 64u || static_cast<size_t>(trailer_sz) > blob_cap - 8u) {
+                return -EBADMSG;
+            }
+            candidate_len = static_cast<size_t>(trailer_sz);
+        }
+    }
+
+    if (blob_buf[0] != 0xFFu || blob_buf[1] != 0xD8u) {
+        return -EBADMSG;
+    }
+
+    if (had_trailer) {
+        /* Trim at most 16 bytes of zero-padding if HAL aligned trailer_sz, then strictly require EOI 0xFFD9 */
+        size_t eff_len = candidate_len;
+        size_t trim = 0u;
+        while (eff_len >= 2u && trim < 16u &&
+               !(blob_buf[eff_len - 2u] == 0xFFu && blob_buf[eff_len - 1u] == 0xD9u) &&
+               blob_buf[eff_len - 1u] == 0x00u) {
+            --eff_len;
+            ++trim;
+        }
+        if (eff_len < 64u || blob_buf[eff_len - 2u] != 0xFFu || blob_buf[eff_len - 1u] != 0xD9u) {
+            return -EBADMSG;
+        }
+        size_t parsed_eoi = 0u;
+        uint32_t sw = 0u, sh = 0u;
+        if (!ValidateJpegStructureAndSof(blob_buf, eff_len, &parsed_eoi, &sw, &sh) ||
+            parsed_eoi == 0u || parsed_eoi > eff_len) {
+            return -EBADMSG;
+        }
+        if (out_offset) *out_offset = 0u;
+        if (out_len) *out_len = parsed_eoi;
+        if (out_w) *out_w = sw;
+        if (out_h) *out_h = sh;
+        return 0;
+    }
+
+    /* Fallback when caller passes a raw JPEG stream without trailing camera3_jpeg_blob_t */
+    size_t parsed_eoi = 0u;
+    uint32_t sw = 0u, sh = 0u;
+    if (!ValidateJpegStructureAndSof(blob_buf, blob_cap, &parsed_eoi, &sw, &sh) || parsed_eoi == 0u) {
+        return -EBADMSG;
+    }
+    if (out_offset) *out_offset = 0u;
+    if (out_len) *out_len = parsed_eoi;
+    if (out_w) *out_w = sw;
+    if (out_h) *out_h = sh;
+    return 0;
+}
+
+int dijun_jpeg_inspect_exif(
+    const uint8_t *jpeg,
+    size_t len,
+    uint8_t *out_has_orientation,
+    uint8_t *out_has_focal_length,
+    uint8_t *out_has_focal_35mm)
+{
+    if (out_has_orientation) *out_has_orientation = 0u;
+    if (out_has_focal_length) *out_has_focal_length = 0u;
+    if (out_has_focal_35mm) *out_has_focal_35mm = 0u;
+    if (!jpeg || len < 4u || jpeg[0] != 0xFFu || jpeg[1] != 0xD8u) {
+        return -EINVAL;
+    }
+
+    size_t pos = 2u;
+    while (pos + 2u <= len) {
+        if (jpeg[pos] != 0xFFu) break;
+        while (pos < len && jpeg[pos] == 0xFFu) ++pos;
+        if (pos >= len) break;
+        const uint8_t marker = jpeg[pos++];
+        if (marker == 0xDAu || marker == 0xD9u) break;
+        if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) continue;
+        if (pos + 2u > len) break;
+        const uint16_t seg_len = ReadU16BE(jpeg + pos);
+        if (seg_len < 2u || pos + seg_len > len) break;
+
+        if (marker == 0xE1u && seg_len >= 16u &&
+            memcmp(jpeg + pos + 2u, "Exif\0\0", 6u) == 0) {
+            const uint8_t *tiff = jpeg + pos + 8u;
+            const size_t tiff_len = static_cast<size_t>(seg_len) - 8u;
+            if (tiff_len >= 8u &&
+                ((tiff[0] == 'I' && tiff[1] == 'I') || (tiff[0] == 'M' && tiff[1] == 'M'))) {
+                const bool le = (tiff[0] == 'I');
+                const uint16_t magic = ReadTiffU16(tiff + 2u, le);
+                const uint32_t ifd0_off = ReadTiffU32(tiff + 4u, le);
+                if (magic == 42u && ifd0_off + 2u <= tiff_len) {
+                    const uint16_t n0 = ReadTiffU16(tiff + ifd0_off, le);
+                    uint32_t exif_sub_off = 0u;
+                    for (uint16_t i = 0u; i < n0; ++i) {
+                        const size_t eoff = static_cast<size_t>(ifd0_off) + 2u + static_cast<size_t>(i) * 12u;
+                        if (eoff + 12u > tiff_len) break;
+                        const uint16_t tag = ReadTiffU16(tiff + eoff, le);
+                        if (tag == 0x0112u && out_has_orientation) {
+                            *out_has_orientation = 1u;
+                        } else if (tag == 0x8769u) {
+                            exif_sub_off = ReadTiffU32(tiff + eoff + 8u, le);
+                        }
+                    }
+                    if (exif_sub_off > 0u && exif_sub_off + 2u <= tiff_len) {
+                        const uint16_t ne = ReadTiffU16(tiff + exif_sub_off, le);
+                        for (uint16_t i = 0u; i < ne; ++i) {
+                            const size_t eoff = static_cast<size_t>(exif_sub_off) + 2u + static_cast<size_t>(i) * 12u;
+                            if (eoff + 12u > tiff_len) break;
+                            const uint16_t tag = ReadTiffU16(tiff + eoff, le);
+                            if (tag == 0x920Au && out_has_focal_length) {
+                                *out_has_focal_length = 1u;
+                            } else if (tag == 0xA405u && out_has_focal_35mm) {
+                                *out_has_focal_35mm = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        pos += seg_len;
+    }
+    return 0;
+}
+
+int dijun_jpeg_inspect_exif_offset_time(
+    const uint8_t *jpeg,
+    size_t len,
+    uint8_t *out_has_offset,
+    uint8_t *out_has_offset_orig,
+    uint8_t *out_has_offset_digit)
+{
+    if (out_has_offset) *out_has_offset = 0u;
+    if (out_has_offset_orig) *out_has_offset_orig = 0u;
+    if (out_has_offset_digit) *out_has_offset_digit = 0u;
+    if (!jpeg || len < 4u || jpeg[0] != 0xFFu || jpeg[1] != 0xD8u) {
+        return -EINVAL;
+    }
+
+    size_t pos = 2u;
+    while (pos + 2u <= len) {
+        if (jpeg[pos] != 0xFFu) break;
+        while (pos < len && jpeg[pos] == 0xFFu) ++pos;
+        if (pos >= len) break;
+        const uint8_t marker = jpeg[pos++];
+        if (marker == 0xDAu || marker == 0xD9u) break;
+        if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) continue;
+        if (pos + 2u > len) break;
+        const uint16_t seg_len = ReadU16BE(jpeg + pos);
+        if (seg_len < 2u || pos + seg_len > len) break;
+
+        if (marker == 0xE1u && seg_len >= 16u &&
+            memcmp(jpeg + pos + 2u, "Exif\0\0", 6u) == 0) {
+            const uint8_t *tiff = jpeg + pos + 8u;
+            const size_t tiff_len = static_cast<size_t>(seg_len) - 8u;
+            if (tiff_len >= 8u &&
+                ((tiff[0] == 'I' && tiff[1] == 'I') || (tiff[0] == 'M' && tiff[1] == 'M'))) {
+                const bool le = (tiff[0] == 'I');
+                const uint16_t magic = ReadTiffU16(tiff + 2u, le);
+                const uint32_t ifd0_off = ReadTiffU32(tiff + 4u, le);
+                if (magic == 42u && ifd0_off <= tiff_len && tiff_len - ifd0_off >= 2u) {
+                    const uint16_t n0 = ReadTiffU16(tiff + ifd0_off, le);
+                    uint32_t exif_sub_off = 0u;
+                    for (uint16_t i = 0u; i < n0; ++i) {
+                        const size_t eoff = static_cast<size_t>(ifd0_off) + 2u + static_cast<size_t>(i) * 12u;
+                        if (eoff + 12u > tiff_len) break;
+                        const uint16_t tag = ReadTiffU16(tiff + eoff, le);
+                        if (tag == 0x8769u) {
+                            exif_sub_off = ReadTiffU32(tiff + eoff + 8u, le);
+                            break;
+                        }
+                    }
+                    if (exif_sub_off > 0u && exif_sub_off <= tiff_len && tiff_len - exif_sub_off >= 2u) {
+                        const uint16_t ne = ReadTiffU16(tiff + exif_sub_off, le);
+                        for (uint16_t i = 0u; i < ne; ++i) {
+                            const size_t eoff = static_cast<size_t>(exif_sub_off) + 2u + static_cast<size_t>(i) * 12u;
+                            if (eoff + 12u > tiff_len) break;
+                            const uint16_t tag = ReadTiffU16(tiff + eoff, le);
+                            const uint16_t type = ReadTiffU16(tiff + eoff + 2u, le);
+                            const uint32_t cnt = ReadTiffU32(tiff + eoff + 4u, le);
+                            if (type != 2u || cnt < 6u) continue;
+                            if (tag == 0x9010u && out_has_offset) *out_has_offset = 1u;
+                            else if (tag == 0x9011u && out_has_offset_orig) *out_has_offset_orig = 1u;
+                            else if (tag == 0x9012u && out_has_offset_digit) *out_has_offset_digit = 1u;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        pos += seg_len;
+    }
+    return 0;
+}
+
+static inline void WriteTiffU16(uint8_t *p, uint16_t v, bool le)
+{
+    if (le) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    } else {
+        p[0] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[1] = static_cast<uint8_t>(v & 0xFFu);
+    }
+}
+
+static inline void WriteTiffU32(uint8_t *p, uint32_t v, bool le)
+{
+    if (le) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    } else {
+        p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        p[3] = static_cast<uint8_t>(v & 0xFFu);
+    }
+}
+
+int dijun_jpeg_ensure_exif_offset_time(
+    const uint8_t *src_jpeg,
+    size_t src_len,
+    const char *offset_str,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len)
+{
+    if (out_len) *out_len = 0u;
+    if (!src_jpeg || !out_buf || !out_len || src_len < 64u ||
+        src_jpeg[0] != 0xFFu || src_jpeg[1] != 0xD8u) {
+        return -EINVAL;
+    }
+
+    const char *tz = (offset_str && offset_str[0] != '\0') ? offset_str : "+08:00";
+    /* Validate RFC/EXIF 2.32 offset string format "+HH:MM" / "-HH:MM" (6 chars + NUL = 7 bytes) */
+    if (strlen(tz) != 6u || (tz[0] != '+' && tz[0] != '-') || tz[3] != ':' ||
+        tz[1] < '0' || tz[1] > '9' || tz[2] < '0' || tz[2] > '9' ||
+        tz[4] < '0' || tz[4] > '9' || tz[5] < '0' || tz[5] > '9') {
+        return -EINVAL;
+    }
+
+    size_t eoi_end = 0u;
+    uint32_t sof_w = 0u, sof_h = 0u;
+    if (!ValidateJpegStructureAndSof(src_jpeg, src_len, &eoi_end, &sof_w, &sof_h) ||
+        eoi_end < 64u || eoi_end > src_len) {
+        return -EBADMSG;
+    }
+
+    /* Locate first valid APP1 "Exif\0\0" segment strictly before SOS */
+    size_t app1_seg_start = 0u;
+    size_t app1_seg_end = 0u;
+    size_t app1_len_field_pos = 0u;
+    bool found_app1 = false;
+    size_t pos = 2u;
+    while (pos + 2u <= eoi_end) {
+        if (src_jpeg[pos] != 0xFFu) return -EBADMSG;
+        const size_t seg_start = pos;
+        while (pos < eoi_end && src_jpeg[pos] == 0xFFu) ++pos;
+        if (pos >= eoi_end) return -EBADMSG;
+        const uint8_t marker = src_jpeg[pos++];
+        if (marker == 0xDAu || marker == 0xD9u) break;
+        if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) continue;
+        if (pos + 2u > eoi_end) return -EBADMSG;
+        const uint16_t seg_len = ReadU16BE(src_jpeg + pos);
+        if (seg_len < 2u || pos + seg_len > eoi_end) return -EBADMSG;
+        if (marker == 0xE1u && seg_len >= 16u &&
+            memcmp(src_jpeg + pos + 2u, "Exif\0\0", 6u) == 0) {
+            app1_seg_start = seg_start;
+            app1_len_field_pos = pos;
+            app1_seg_end = pos + seg_len;
+            found_app1 = true;
+            break;
+        }
+        pos += seg_len;
+    }
+    if (!found_app1) {
+        return -ENOENT;
+    }
+
+    const uint8_t *orig_tiff = src_jpeg + app1_len_field_pos + 8u;
+    const size_t orig_tiff_len = app1_seg_end - (app1_len_field_pos + 8u);
+    if (orig_tiff_len < 16u ||
+        !((orig_tiff[0] == 'I' && orig_tiff[1] == 'I') ||
+          (orig_tiff[0] == 'M' && orig_tiff[1] == 'M'))) {
+        return -EBADMSG;
+    }
+    const bool le = (orig_tiff[0] == 'I');
+    if (ReadTiffU16(orig_tiff + 2u, le) != 42u) {
+        return -EBADMSG;
+    }
+    const uint32_t ifd0_off = ReadTiffU32(orig_tiff + 4u, le);
+    if (ifd0_off < 8u || ifd0_off > orig_tiff_len || orig_tiff_len - ifd0_off < 2u) {
+        return -EBADMSG;
+    }
+    const uint16_t n0 = ReadTiffU16(orig_tiff + ifd0_off, le);
+    if (static_cast<size_t>(n0) > (orig_tiff_len - ifd0_off - 2u) / 12u) {
+        return -EBADMSG;
+    }
+
+    bool found_exif_ptr = false;
+    size_t ifd0_exif_ptr_val_off = 0u;
+    uint32_t exif_sub_off = 0u;
+    for (uint16_t i = 0u; i < n0; ++i) {
+        const size_t eoff = static_cast<size_t>(ifd0_off) + 2u + static_cast<size_t>(i) * 12u;
+        const uint16_t tag = ReadTiffU16(orig_tiff + eoff, le);
+        const uint16_t type = ReadTiffU16(orig_tiff + eoff + 2u, le);
+        const uint32_t cnt = ReadTiffU32(orig_tiff + eoff + 4u, le);
+        if (tag == 0x8769u && (type == 4u || type == 13u) && cnt == 1u) {
+            ifd0_exif_ptr_val_off = eoff + 8u;
+            exif_sub_off = ReadTiffU32(orig_tiff + eoff + 8u, le);
+            found_exif_ptr = true;
+            break;
+        }
+    }
+    if (!found_exif_ptr || exif_sub_off < 8u || exif_sub_off > orig_tiff_len ||
+        orig_tiff_len - exif_sub_off < 2u) {
+        return -ENOENT;
+    }
+
+    const uint16_t ne = ReadTiffU16(orig_tiff + exif_sub_off, le);
+    if (ne > 512u || static_cast<size_t>(ne) > (orig_tiff_len - exif_sub_off - 2u) / 12u) {
+        return -EBADMSG;
+    }
+
+    bool has_9010 = false;
+    bool has_9011 = false;
+    bool has_9012 = false;
+    for (uint16_t i = 0u; i < ne; ++i) {
+        const size_t eoff = static_cast<size_t>(exif_sub_off) + 2u + static_cast<size_t>(i) * 12u;
+        const uint16_t tag = ReadTiffU16(orig_tiff + eoff, le);
+        const uint16_t type = ReadTiffU16(orig_tiff + eoff + 2u, le);
+        const uint32_t cnt = ReadTiffU32(orig_tiff + eoff + 4u, le);
+        if (type == 2u && cnt >= 6u) {
+            if (tag == 0x9010u) has_9010 = true;
+            else if (tag == 0x9011u) has_9011 = true;
+            else if (tag == 0x9012u) has_9012 = true;
+        }
+    }
+
+    /* Idempotent fast path: all 3 EXIF timezone tags already present -> preserve exact bytes */
+    if (has_9010 && has_9011 && has_9012) {
+        if (out_cap < eoi_end) return -ENOSPC;
+        if (out_buf != src_jpeg) {
+            memmove(out_buf, src_jpeg, eoi_end);
+        }
+        *out_len = eoi_end;
+        return 0;
+    }
+
+    uint16_t add_tags[3];
+    size_t add_cnt = 0u;
+    if (!has_9010) add_tags[add_cnt++] = 0x9010u;
+    if (!has_9011) add_tags[add_cnt++] = 0x9011u;
+    if (!has_9012) add_tags[add_cnt++] = 0x9012u;
+
+    /* Preserve original TIFF [0..orig_tiff_len) verbatim so IFD0, MakerNote, GPS, and
+     * IFD1 thumbnail offsets remain 100% invariant. Append a relocated Exif SubIFD at
+     * the 2-byte aligned end of the TIFF payload, merging existing entries (skipping any
+     * broken/short entry for a tag we are replacing) with the missing offset tags in
+     * strictly ascending tag order, then repoint IFD0 tag 0x8769 to the new SubIFD. */
+    struct RawIfdEntry {
+        uint16_t tag;
+        uint8_t  raw[12];
+    };
+    RawIfdEntry merged[515];
+    size_t merged_cnt = 0u;
+    for (uint16_t i = 0u; i < ne; ++i) {
+        const size_t eoff = static_cast<size_t>(exif_sub_off) + 2u + static_cast<size_t>(i) * 12u;
+        const uint16_t tag = ReadTiffU16(orig_tiff + eoff, le);
+        if ((tag == 0x9010u && !has_9010) ||
+            (tag == 0x9011u && !has_9011) ||
+            (tag == 0x9012u && !has_9012)) {
+            continue;
+        }
+        merged[merged_cnt].tag = tag;
+        memcpy(merged[merged_cnt].raw, orig_tiff + eoff, 12u);
+        ++merged_cnt;
+    }
+
+    const size_t new_exif_off = (orig_tiff_len + 1u) & ~static_cast<size_t>(1u);
+    const size_t final_ne = merged_cnt + add_cnt;
+    const size_t new_ifd_bytes = 2u + final_ne * 12u + 4u;
+    const size_t tz_data_base = new_exif_off + new_ifd_bytes;
+    const size_t new_tiff_len = tz_data_base + add_cnt * 8u; /* 7B "+08:00\0" + 1B even pad each */
+    const size_t new_app1_len_field = 2u + 6u + new_tiff_len;
+    if (new_app1_len_field > 0xFFFFu || new_exif_off > 0xFFFFu || tz_data_base > 0xFFFFu) {
+        return -EOVERFLOW;
+    }
+
+    const size_t prefix_bytes = app1_seg_start;
+    const size_t suffix_bytes = eoi_end - app1_seg_end;
+    const size_t total_out = prefix_bytes + 2u + new_app1_len_field + suffix_bytes;
+    if (total_out > out_cap) {
+        return -ENOSPC;
+    }
+    if (out_buf == src_jpeg) {
+        return -EINVAL; /* Non-idempotent expansion requires distinct output buffer */
+    }
+
+    for (size_t ai = 0u; ai < add_cnt; ++ai) {
+        RawIfdEntry ne_ent{};
+        ne_ent.tag = add_tags[ai];
+        WriteTiffU16(ne_ent.raw + 0u, add_tags[ai], le);
+        WriteTiffU16(ne_ent.raw + 2u, 2u /* ASCII */, le);
+        WriteTiffU32(ne_ent.raw + 4u, 7u /* "+08:00\0" */, le);
+        WriteTiffU32(ne_ent.raw + 8u, static_cast<uint32_t>(tz_data_base + ai * 8u), le);
+        merged[merged_cnt++] = ne_ent;
+    }
+    /* Insertion sort keeps original relative order for equal tags while sorting strictly ascending */
+    for (size_t i = 1u; i < merged_cnt; ++i) {
+        const RawIfdEntry key = merged[i];
+        size_t j = i;
+        while (j > 0u && merged[j - 1u].tag > key.tag) {
+            merged[j] = merged[j - 1u];
+            --j;
+        }
+        merged[j] = key;
+    }
+
+    uint32_t orig_exif_next_ifd = 0u;
+    const size_t orig_next_off = static_cast<size_t>(exif_sub_off) + 2u + static_cast<size_t>(ne) * 12u;
+    if (orig_next_off + 4u <= orig_tiff_len) {
+        orig_exif_next_ifd = ReadTiffU32(orig_tiff + orig_next_off, le);
+    }
+
+    size_t wpos = 0u;
+    memcpy(out_buf + wpos, src_jpeg, prefix_bytes);
+    wpos += prefix_bytes;
+
+    /* Emit updated APP1 header + "Exif\0\0" */
+    out_buf[wpos++] = 0xFFu;
+    out_buf[wpos++] = 0xE1u;
+    out_buf[wpos++] = static_cast<uint8_t>((new_app1_len_field >> 8) & 0xFFu);
+    out_buf[wpos++] = static_cast<uint8_t>(new_app1_len_field & 0xFFu);
+    static const uint8_t kExifSig6[6] = {'E', 'x', 'i', 'f', 0u, 0u};
+    memcpy(out_buf + wpos, kExifSig6, 6u);
+    wpos += 6u;
+
+    uint8_t *dst_tiff = out_buf + wpos;
+    memcpy(dst_tiff, orig_tiff, orig_tiff_len);
+    if (new_exif_off > orig_tiff_len) {
+        dst_tiff[orig_tiff_len] = 0u;
+    }
+    /* Repoint IFD0 0x8769 entry to relocated Exif SubIFD */
+    WriteTiffU32(dst_tiff + ifd0_exif_ptr_val_off, static_cast<uint32_t>(new_exif_off), le);
+
+    /* Write relocated Exif SubIFD */
+    WriteTiffU16(dst_tiff + new_exif_off, static_cast<uint16_t>(merged_cnt), le);
+    size_t ep = new_exif_off + 2u;
+    for (size_t i = 0u; i < merged_cnt; ++i) {
+        memcpy(dst_tiff + ep, merged[i].raw, 12u);
+        ep += 12u;
+    }
+    WriteTiffU32(dst_tiff + ep, orig_exif_next_ifd, le);
+    ep += 4u;
+    for (size_t ai = 0u; ai < add_cnt; ++ai) {
+        memcpy(dst_tiff + ep, tz, 7u);
+        dst_tiff[ep + 7u] = 0u;
+        ep += 8u;
+    }
+    wpos += new_tiff_len;
+
+    /* Copy remaining segments + untouched DCT scan stream + EOI */
+    memcpy(out_buf + wpos, src_jpeg + app1_seg_end, suffix_bytes);
+    wpos += suffix_bytes;
+
+    *out_len = wpos;
+    return 0;
+}
+
+int dijun_jpeg_inject_exif_lossless(
+    const uint8_t *src_jpeg,
+    size_t src_len,
+    uint32_t width,
+    uint32_t height,
+    const struct dijun_jpeg_exif_info *exif,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len)
+{
+    if (out_len) *out_len = 0u;
+    if (!src_jpeg || src_len < 64u || !out_buf || out_cap < src_len + 128u ||
+        src_jpeg[0] != 0xFFu || src_jpeg[1] != 0xD8u) {
+        return -EINVAL;
+    }
+
+    size_t eoi_end = 0u;
+    uint32_t sof_w = 0u, sof_h = 0u;
+    if (!ValidateJpegStructureAndSof(src_jpeg, src_len, &eoi_end, &sof_w, &sof_h)) {
+        return -EBADMSG;
+    }
+    const uint32_t eff_w = sof_w;
+    const uint32_t eff_h = sof_h;
+    (void)width;
+    (void)height;
+
+    BitWriter bw{};
+    bw.buf = out_buf;
+    bw.cap = out_cap;
+    bw.PutU16BE(0xFFD8u);
+
+    size_t pos = 2u;
+    bool exif_written = false;
+
+    while (pos + 2u <= eoi_end) {
+        if (src_jpeg[pos] != 0xFFu) {
+            return -EBADMSG;
+        }
+        const size_t seg_start = pos;
+        while (pos < eoi_end && src_jpeg[pos] == 0xFFu) ++pos;
+        if (pos >= eoi_end) {
+            return -EBADMSG;
+        }
+        const uint8_t marker = src_jpeg[pos++];
+        if (marker == 0xDAu) {
+            /* Inject APP1 Exif immediately before SOS if not already placed right after SOI/APP0 */
+            if (!exif_written) {
+                WriteApp1ExifSegment(bw, eff_w, eff_h, exif);
+                exif_written = true;
+            }
+            /* Byte-exact copy of SOS header + untouched entropy-coded scan stream + EOI */
+            bw.PutBytes(src_jpeg + seg_start, eoi_end - seg_start);
+            if (bw.overflow) {
+                return -ENOSPC;
+            }
+            if (out_len) *out_len = bw.pos;
+            return 0;
+        }
+        if (marker == 0xD9u) {
+            return -EBADMSG;
+        }
+        if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) {
+            bw.PutBytes(src_jpeg + seg_start, pos - seg_start);
+            continue;
+        }
+        if (pos + 2u > eoi_end) {
+            return -EBADMSG;
+        }
+        const uint16_t seg_len = ReadU16BE(src_jpeg + pos);
+        if (seg_len < 2u || pos + seg_len > eoi_end) {
+            return -EBADMSG;
+        }
+        const size_t seg_end = pos + seg_len;
+
+        if (marker == 0xE0u) {
+            /* Keep original APP0 JFIF first, then emit new APP1 EXIF right after it */
+            bw.PutBytes(src_jpeg + seg_start, seg_end - seg_start);
+            if (!exif_written) {
+                WriteApp1ExifSegment(bw, eff_w, eff_h, exif);
+                exif_written = true;
+            }
+        } else if (marker == 0xE1u && seg_len >= 8u &&
+                   memcmp(src_jpeg + pos + 2u, "Exif\0\0", 6u) == 0) {
+            /* Replace existing APP1 Exif segment cleanly without altering any other APP1 (e.g. XMP) */
+            if (!exif_written) {
+                WriteApp1ExifSegment(bw, eff_w, eff_h, exif);
+                exif_written = true;
+            }
+        } else {
+            if (!exif_written) {
+                WriteApp1ExifSegment(bw, eff_w, eff_h, exif);
+                exif_written = true;
+            }
+            bw.PutBytes(src_jpeg + seg_start, seg_end - seg_start);
+        }
+        if (bw.overflow) {
+            return -ENOSPC;
+        }
+        pos = seg_end;
+    }
+    return -EBADMSG;
+}
+
+int dijun_jpeg_decode_baseline_to_nv12(
+    const uint8_t *jpeg,
+    size_t len,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint8_t *out_nv12,
+    size_t nv12_cap,
+    uint32_t dst_stride)
+{
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (!jpeg || len < 64u || !out_nv12 || jpeg[0] != 0xFFu || jpeg[1] != 0xD8u) {
+        return -EINVAL;
+    }
+
+    uint16_t quant[4][64];
+    bool quant_valid[4] = {false, false, false, false};
+    memset(quant, 0, sizeof(quant));
+
+    DecHuffTable dc_tbls[4];
+    DecHuffTable ac_tbls[4];
+    memset(dc_tbls, 0, sizeof(dc_tbls));
+    memset(ac_tbls, 0, sizeof(ac_tbls));
+    /* Seed standard Annex K tables as defaults in case hardware JPEG omits DHT */
+    InitDecHuffTable(kDcLumNrcodes, kDcLumValues, sizeof(kDcLumValues), &dc_tbls[0]);
+    InitDecHuffTable(kDcChrNrcodes, kDcChrValues, sizeof(kDcChrValues), &dc_tbls[1]);
+    InitDecHuffTable(kAcLumNrcodes, kAcLumValues, sizeof(kAcLumValues), &ac_tbls[0]);
+    InitDecHuffTable(kAcChrNrcodes, kAcChrValues, sizeof(kAcChrValues), &ac_tbls[1]);
+
+    struct CompInfo {
+        uint8_t id;
+        uint8_t h_samp;
+        uint8_t v_samp;
+        uint8_t q_id;
+        uint8_t dc_id;
+        uint8_t ac_id;
+    };
+    CompInfo comps[3];
+    memset(comps, 0, sizeof(comps));
+    uint32_t img_w = 0u, img_h = 0u;
+    uint8_t ncomp = 0u;
+    uint16_t restart_interval = 0u;
+    bool found_sof0 = false;
+    bool found_sos = false;
+    size_t sos_data_pos = 0u;
+
+    size_t pos = 2u;
+    while (pos + 2u <= len) {
+        if (jpeg[pos] != 0xFFu) return -EBADMSG;
+        while (pos < len && jpeg[pos] == 0xFFu) ++pos;
+        if (pos >= len) return -EBADMSG;
+        const uint8_t marker = jpeg[pos++];
+        if (marker == 0xD9u) return -EBADMSG;
+        if (marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u)) continue;
+        if (pos + 2u > len) return -EBADMSG;
+        const uint16_t seg_len = ReadU16BE(jpeg + pos);
+        if (seg_len < 2u || pos + seg_len > len) return -EBADMSG;
+        const uint8_t *seg = jpeg + pos + 2u;
+        const size_t payload_len = static_cast<size_t>(seg_len) - 2u;
+
+        if (marker == 0xDBu) {
+            /* DQT: one or more quantization tables */
+            size_t qpos = 0u;
+            while (qpos < payload_len) {
+                const uint8_t pq_tq = seg[qpos++];
+                const uint8_t pq = (pq_tq >> 4) & 0x0Fu;
+                const uint8_t tq = pq_tq & 0x0Fu;
+                if (tq >= 4u || (pq != 0u && pq != 1u)) return -EBADMSG;
+                const size_t qbytes = (pq == 0u) ? 64u : 128u;
+                if (qpos + qbytes > payload_len) return -EBADMSG;
+                for (size_t i = 0u; i < 64u; ++i) {
+                    quant[tq][i] = (pq == 0u)
+                                       ? static_cast<uint16_t>(seg[qpos + i])
+                                       : ReadU16BE(seg + qpos + i * 2u);
+                }
+                quant_valid[tq] = true;
+                qpos += qbytes;
+            }
+        } else if (marker == 0xC4u) {
+            /* DHT: one or more Huffman tables */
+            size_t hpos = 0u;
+            while (hpos < payload_len) {
+                if (hpos + 17u > payload_len) return -EBADMSG;
+                const uint8_t tc_th = seg[hpos++];
+                const uint8_t tc = (tc_th >> 4) & 0x0Fu;
+                const uint8_t th = tc_th & 0x0Fu;
+                if (tc > 1u || th >= 4u) return -EBADMSG;
+                uint8_t nrcodes[17];
+                nrcodes[0] = 0u;
+                size_t total_syms = 0u;
+                for (int b = 1; b <= 16; ++b) {
+                    nrcodes[b] = seg[hpos++];
+                    total_syms += nrcodes[b];
+                }
+                if (total_syms > 256u || hpos + total_syms > payload_len) return -EBADMSG;
+                DecHuffTable *dst_tbl = (tc == 0u) ? &dc_tbls[th] : &ac_tbls[th];
+                InitDecHuffTable(nrcodes, seg + hpos, total_syms, dst_tbl);
+                if (!dst_tbl->valid) return -EBADMSG;
+                hpos += total_syms;
+            }
+        } else if (marker == 0xDDu) {
+            if (payload_len < 2u) return -EBADMSG;
+            restart_interval = ReadU16BE(seg);
+        } else if (marker == 0xC0u) {
+            if (payload_len < 6u) return -EBADMSG;
+            const uint8_t prec = seg[0];
+            img_h = ReadU16BE(seg + 1u);
+            img_w = ReadU16BE(seg + 3u);
+            ncomp = seg[5];
+            if (prec != 8u || img_w < 16u || img_h < 16u || img_w > 16384u || img_h > 16384u ||
+                (ncomp != 1u && ncomp != 3u) || payload_len < 6u + static_cast<size_t>(ncomp) * 3u) {
+                return -ENOTSUP;
+            }
+            for (uint8_t c = 0u; c < ncomp; ++c) {
+                comps[c].id = seg[6u + c * 3u];
+                const uint8_t hv = seg[7u + c * 3u];
+                comps[c].h_samp = (hv >> 4) & 0x0Fu;
+                comps[c].v_samp = hv & 0x0Fu;
+                comps[c].q_id = seg[8u + c * 3u];
+                if (comps[c].h_samp < 1u || comps[c].h_samp > 2u ||
+                    comps[c].v_samp < 1u || comps[c].v_samp > 2u ||
+                    comps[c].q_id >= 4u) {
+                    return -ENOTSUP;
+                }
+            }
+            found_sof0 = true;
+        } else if (marker == 0xC2u) {
+            /* Progressive JPEG unsupported in lightweight baseline decoder */
+            return -ENOTSUP;
+        } else if (marker == 0xDAu) {
+            if (!found_sof0 || payload_len < 1u + static_cast<size_t>(ncomp) * 2u + 3u) {
+                return -EBADMSG;
+            }
+            const uint8_t ns = seg[0];
+            if (ns != ncomp) return -ENOTSUP;
+            for (uint8_t s = 0u; s < ns; ++s) {
+                const uint8_t cid = seg[1u + s * 2u];
+                const uint8_t td_ta = seg[2u + s * 2u];
+                bool matched = false;
+                for (uint8_t c = 0u; c < ncomp; ++c) {
+                    if (comps[c].id == cid) {
+                        comps[c].dc_id = (td_ta >> 4) & 0x0Fu;
+                        comps[c].ac_id = td_ta & 0x0Fu;
+                        if (comps[c].dc_id >= 4u || comps[c].ac_id >= 4u) return -EBADMSG;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return -EBADMSG;
+            }
+            sos_data_pos = pos + seg_len;
+            found_sos = true;
+            break;
+        }
+        pos += seg_len;
+    }
+
+    if (!found_sof0 || !found_sos) {
+        return -EBADMSG;
+    }
+    for (uint8_t c = 0u; c < ncomp; ++c) {
+        if (!quant_valid[comps[c].q_id]) return -EBADMSG;
+    }
+
+    const uint32_t stride = (dst_stride >= img_w) ? dst_stride : img_w;
+    const size_t need_nv12 = static_cast<size_t>(stride) * static_cast<size_t>(img_h + ((img_h + 1u) / 2u));
+    if (nv12_cap < need_nv12) {
+        return -ENOSPC;
+    }
+
+    uint8_t max_h = 1u, max_v = 1u;
+    for (uint8_t c = 0u; c < ncomp; ++c) {
+        if (comps[c].h_samp > max_h) max_h = comps[c].h_samp;
+        if (comps[c].v_samp > max_v) max_v = comps[c].v_samp;
+    }
+    const uint32_t mcu_w = static_cast<uint32_t>(max_h) * 8u;
+    const uint32_t mcu_h = static_cast<uint32_t>(max_v) * 8u;
+    const uint32_t mcu_cols = (img_w + mcu_w - 1u) / mcu_w;
+    const uint32_t mcu_rows = (img_h + mcu_h - 1u) / mcu_h;
+
+    uint8_t *y_plane = out_nv12;
+    uint8_t *uv_plane = out_nv12 + static_cast<size_t>(stride) * img_h;
+    if (ncomp == 1u) {
+        memset(uv_plane, 128, static_cast<size_t>(stride) * (img_h / 2u));
+    }
+
+    JpegBitReader br{};
+    br.data = jpeg;
+    br.len = len;
+    br.pos = sos_data_pos;
+
+    int16_t prev_dc[3] = {0, 0, 0};
+    uint32_t mcu_done = 0u;
+
+    /* Scratch buffers for up to 2x2 blocks per component (max 16x16 per MCU) */
+    uint8_t comp_buf[3][16 * 16];
+
+    for (uint32_t my = 0u; my < mcu_rows; ++my) {
+        for (uint32_t mx = 0u; mx < mcu_cols; ++mx) {
+            if (restart_interval > 0u && mcu_done > 0u && (mcu_done % restart_interval) == 0u) {
+                br.ConsumeRestartMarker();
+                prev_dc[0] = prev_dc[1] = prev_dc[2] = 0;
+            }
+            for (uint8_t c = 0u; c < ncomp; ++c) {
+                const uint32_t cw = static_cast<uint32_t>(comps[c].h_samp) * 8u;
+                for (uint8_t by = 0u; by < comps[c].v_samp; ++by) {
+                    for (uint8_t bx = 0u; bx < comps[c].h_samp; ++bx) {
+                        int16_t du_zz[64];
+                        if (!DecodeOneDataUnit(br, dc_tbls[comps[c].dc_id], ac_tbls[comps[c].ac_id],
+                                               prev_dc[c], du_zz)) {
+                            return -EBADMSG;
+                        }
+                        uint8_t blk[64];
+                        ComputeIdctBlock(du_zz, quant[comps[c].q_id], blk);
+                        for (uint32_t r = 0u; r < 8u; ++r) {
+                            memcpy(comp_buf[c] + (static_cast<size_t>(by) * 8u + r) * cw + static_cast<size_t>(bx) * 8u,
+                                   blk + r * 8u, 8u);
+                        }
+                    }
+                }
+            }
+
+            /* Write Y plane */
+            const uint32_t base_x = mx * mcu_w;
+            const uint32_t base_y = my * mcu_h;
+            const uint32_t y_cw = static_cast<uint32_t>(comps[0].h_samp) * 8u;
+            const uint32_t y_ch = static_cast<uint32_t>(comps[0].v_samp) * 8u;
+            for (uint32_t ry = 0u; ry < mcu_h; ++ry) {
+                const uint32_t py = base_y + ry;
+                if (py >= img_h) break;
+                uint8_t *dst_row = y_plane + static_cast<size_t>(py) * stride;
+                const uint32_t sy = (ry * y_ch) / mcu_h;
+                if (y_cw == mcu_w) {
+                    const uint32_t copy_w = (base_x + mcu_w <= img_w) ? mcu_w : (img_w - base_x);
+                    memcpy(dst_row + base_x, comp_buf[0] + static_cast<size_t>(sy) * y_cw, copy_w);
+                } else {
+                    for (uint32_t rx = 0u; rx < mcu_w; ++rx) {
+                        const uint32_t px = base_x + rx;
+                        if (px >= img_w) break;
+                        const uint32_t sx = (rx * y_cw) / mcu_w;
+                        dst_row[px] = comp_buf[0][sy * y_cw + sx];
+                    }
+                }
+            }
+
+            /* Write interleaved UV plane (4:2:0 NV12) */
+            if (ncomp == 3u) {
+                const uint32_t cb_w = static_cast<uint32_t>(comps[1].h_samp) * 8u;
+                const uint32_t cb_h = static_cast<uint32_t>(comps[1].v_samp) * 8u;
+                const uint32_t cr_w = static_cast<uint32_t>(comps[2].h_samp) * 8u;
+                const uint32_t cr_h = static_cast<uint32_t>(comps[2].v_samp) * 8u;
+                const uint32_t uv_mcu_w = mcu_w / 2u;
+                const uint32_t uv_mcu_h = mcu_h / 2u;
+                const uint32_t uv_img_w = img_w / 2u;
+                const uint32_t uv_img_h = img_h / 2u;
+                const uint32_t uv_base_x = base_x / 2u;
+                const uint32_t uv_base_y = base_y / 2u;
+
+                for (uint32_t ry = 0u; ry < uv_mcu_h; ++ry) {
+                    const uint32_t uvy = uv_base_y + ry;
+                    if (uvy >= uv_img_h) break;
+                    uint8_t *uv_row = uv_plane + static_cast<size_t>(uvy) * stride;
+                    const uint32_t cb_y = (ry * cb_h) / uv_mcu_h;
+                    const uint32_t cr_y = (ry * cr_h) / uv_mcu_h;
+                    for (uint32_t rx = 0u; rx < uv_mcu_w; ++rx) {
+                        const uint32_t uvx = uv_base_x + rx;
+                        if (uvx >= uv_img_w) break;
+                        const uint32_t cb_x = (rx * cb_w) / uv_mcu_w;
+                        const uint32_t cr_x = (rx * cr_w) / uv_mcu_w;
+                        uv_row[uvx * 2u + 0u] = comp_buf[1][cb_y * cb_w + cb_x];
+                        uv_row[uvx * 2u + 1u] = comp_buf[2][cr_y * cr_w + cr_x];
+                    }
+                }
+            }
+            ++mcu_done;
+        }
+    }
+
+    if (out_w) *out_w = img_w;
+    if (out_h) *out_h = img_h;
+    return 0;
+}
+
+int dijun_nv12_check_stride_integrity(
+    const uint8_t *nv12_buf,
+    size_t buf_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride,
+    uint32_t preview_w,
+    uint32_t preview_h)
+{
+    if (!nv12_buf || width < 16u || height < 16u || stride < width) {
+        return -EINVAL;
+    }
+    const size_t need = static_cast<size_t>(stride) * (static_cast<size_t>(height) + static_cast<size_t>(height / 2u));
+    if (buf_bytes < need) {
+        return -EBADMSG;
+    }
+
+    /* Check global luma non-zero / non-degenerate signal */
+    uint64_t sum_y = 0ULL;
+    uint64_t cnt = 0ULL;
+    const uint32_t y_step = (height >= 128u) ? (height / 64u) : 1u;
+    const uint32_t x_step = (width >= 128u) ? (width / 64u) : 1u;
+    for (uint32_t y = 0u; y < height; y += y_step) {
+        const uint8_t *row = nv12_buf + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0u; x < width; x += x_step) {
+            sum_y += row[x];
+            ++cnt;
+        }
+    }
+    if (cnt == 0u || sum_y == 0ULL) {
+        return -EBADMSG;
+    }
+
+    /* b000044 R6-1 (P0-3 Defense B): Detect UV plane truncation / all-zero tail (e.g. 8192x6144
+     * 72.000 MiB NV12 cut at 64.000 MiB leaving y_uv=2048..3071 as U=0,V=0 -> fluorescent green
+     * left 1/3 band after 90-deg EXIF rotation). Legitimate grayscale/dark/bright NV12 frames
+     * carry neutral chroma U=128,V=128 (0x80 != 0x00) and pass cleanly; zero-filled UV tails
+     * or empty UV planes are rejected fail-closed with -EBADMSG. */
+    const uint32_t uv_h = height / 2u;
+    const uint32_t uv_w = width & ~1u;
+    if (uv_h >= 8u && uv_w >= 16u) {
+        const uint8_t *uv_plane = nv12_buf + static_cast<size_t>(stride) * static_cast<size_t>(height);
+
+        /* 1) Exact byte scan of the final min(uv_h/4, 16) UV rows: all-zero tail is impossible
+         *    in any valid camera/monochrome NV12 frame (neutral gray is 0x80). */
+        uint32_t last_rows = uv_h / 4u;
+        if (last_rows > 16u) last_rows = 16u;
+        if (last_rows < 2u) last_rows = 2u;
+        uint64_t last_rows_nonzero = 0ULL;
+        for (uint32_t r = uv_h - last_rows; r < uv_h; ++r) {
+            const uint8_t *row = uv_plane + static_cast<size_t>(r) * stride;
+            for (uint32_t x = 0u; x < uv_w; ++x) {
+                if (row[x] != 0u) {
+                    ++last_rows_nonzero;
+                }
+            }
+        }
+        if (last_rows_nonzero == 0ULL) {
+            return -EBADMSG;
+        }
+
+        /* 2) Compare upper UV half [0..uv_h/2) vs bottom 1/8 tail band [uv_h - tail_band..uv_h):
+         *    reject near-total (>99.5% zero) chroma collapse when upper UV carries dense chroma. */
+        const uint32_t upper_lim = uv_h / 2u;
+        const uint32_t upper_step = (upper_lim >= 32u) ? (upper_lim / 32u) : 1u;
+        uint64_t upper_total = 0ULL;
+        uint64_t upper_nonzero = 0ULL;
+        for (uint32_t r = 0u; r < upper_lim; r += upper_step) {
+            const uint8_t *row = uv_plane + static_cast<size_t>(r) * stride;
+            for (uint32_t x = 0u; x < uv_w; ++x) {
+                if (row[x] != 0u) ++upper_nonzero;
+            }
+            upper_total += uv_w;
+        }
+
+        uint32_t tail_band = uv_h / 8u;
+        if (tail_band < 4u) tail_band = (uv_h >= 8u) ? 4u : uv_h;
+        const uint32_t tail_start = uv_h - tail_band;
+        const uint32_t tail_step = (tail_band >= 32u) ? (tail_band / 32u) : 1u;
+        uint64_t tail_total = 0ULL;
+        uint64_t tail_nonzero = 0ULL;
+        for (uint32_t r = tail_start; r < uv_h; r += tail_step) {
+            const uint8_t *row = uv_plane + static_cast<size_t>(r) * stride;
+            for (uint32_t x = 0u; x < uv_w; ++x) {
+                if (row[x] != 0u) ++tail_nonzero;
+            }
+            tail_total += uv_w;
+        }
+        if (upper_total > 0ULL && upper_nonzero * 2ULL >= upper_total &&
+            tail_total > 0ULL && tail_nonzero * 200ULL < tail_total) {
+            return -EBADMSG;
+        }
+    }
+
+    /* Detect 1920->4096-style row-stride wrap corruption when still resolution exceeds preview:
+     * Under dst[r, x] = src[r * P + x], for every textured row r and x < width - P:
+     *   dst[r, x + P] == dst[r + 1, x]  (shifted MAE ~ 0 while adjacent vertical MAE >> 0)!
+     * Also detect hard zero-truncation below y == preview_h when top half has valid content. */
+    if (preview_w >= 64u && preview_h >= 64u && width > preview_w + 64u && height > preview_h + 64u) {
+        uint64_t top_sum = 0ULL;
+        uint64_t bot_sum = 0ULL;
+        uint64_t bot_cnt = 0ULL;
+        const uint32_t top_lim = (preview_h < height) ? preview_h : height;
+        for (uint32_t y = 0u; y < top_lim; y += 16u) {
+            const uint8_t *row = nv12_buf + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0u; x < width; x += 32u) top_sum += row[x];
+        }
+        for (uint32_t y = preview_h + 16u; y < height; y += 16u) {
+            const uint8_t *row = nv12_buf + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0u; x < width; x += 32u) {
+                bot_sum += row[x];
+                ++bot_cnt;
+            }
+        }
+        if (top_sum > 0ULL && bot_cnt >= 64ULL && bot_sum == 0ULL) {
+            return -EBADMSG;
+        }
+
+        const uint32_t cand_p[4] = {
+            preview_w,
+            (preview_w + 63u) & ~63u,
+            (preview_w + 127u) & ~127u,
+            (preview_w + 255u) & ~255u,
+        };
+        const uint32_t max_test_r = (height > 260u) ? 256u : (height - 2u);
+        for (size_t ci = 0u; ci < 4u; ++ci) {
+            const uint32_t p = cand_p[ci];
+            if (p < 64u || p + 64u >= width) continue;
+            bool dup = false;
+            for (size_t cj = 0u; cj < ci; ++cj) {
+                if (cand_p[cj] == p) { dup = true; break; }
+            }
+            if (dup) continue;
+
+            uint64_t shift_sad = 0ULL;
+            uint64_t vert_sad = 0ULL;
+            uint64_t horiz_sad = 0ULL;
+            uint64_t samples = 0ULL;
+            const uint32_t x_lim = width - p;
+            const uint32_t xs = (x_lim > 256u) ? (x_lim / 64u) : 4u;
+            for (uint32_t r = 0u; r < max_test_r; r += 4u) {
+                const uint8_t *r0 = nv12_buf + static_cast<size_t>(r) * stride;
+                const uint8_t *r1 = nv12_buf + static_cast<size_t>(r + 1u) * stride;
+                for (uint32_t x = 0u; x + 4u < x_lim; x += xs) {
+                    const int d_shift = static_cast<int>(r0[x + p]) - static_cast<int>(r1[x]);
+                    const int d_vert  = static_cast<int>(r0[x]) - static_cast<int>(r1[x]);
+                    const int d_horiz = static_cast<int>(r0[x]) - static_cast<int>(r0[x + 4u]);
+                    shift_sad += static_cast<uint64_t>(d_shift < 0 ? -d_shift : d_shift);
+                    vert_sad  += static_cast<uint64_t>(d_vert < 0 ? -d_vert : d_vert);
+                    horiz_sad += static_cast<uint64_t>(d_horiz < 0 ? -d_horiz : d_horiz);
+                    ++samples;
+                }
+            }
+            /* Signature of dst[r,x]=src[r*P+x]: shift_sad is effectively 0 (<0.5/px) while
+             * real texture exists (vert_sad >= 4/px and horiz_sad >= 2/px). */
+            if (samples >= 128ULL &&
+                vert_sad >= samples * 4ULL &&
+                (horiz_sad >= samples * 2ULL || vert_sad >= samples * 8ULL) &&
+                shift_sad * 2ULL <= samples) {
+                return -EBADMSG;
+            }
+        }
+    }
+    return 0;
+}
+
+int dijun_nv12_mirror_horizontal(
+    uint8_t *nv12_buf,
+    uint32_t width,
+    uint32_t height,
+    uint32_t stride)
+{
+    if (!nv12_buf || width < 2u || height < 2u || stride < width) {
+        return -EINVAL;
+    }
+    for (uint32_t y = 0u; y < height; ++y) {
+        uint8_t *row = nv12_buf + static_cast<size_t>(y) * stride;
+        uint32_t l = 0u, r = width - 1u;
+        while (l < r) {
+            const uint8_t tmp = row[l];
+            row[l] = row[r];
+            row[r] = tmp;
+            ++l;
+            --r;
+        }
+    }
+    uint8_t *uv = nv12_buf + static_cast<size_t>(stride) * height;
+    const uint32_t uv_h = height / 2u;
+    const uint32_t uv_pairs = width / 2u;
+    for (uint32_t y = 0u; y < uv_h; ++y) {
+        uint8_t *row = uv + static_cast<size_t>(y) * stride;
+        uint32_t l = 0u, r = (uv_pairs > 0u) ? (uv_pairs - 1u) : 0u;
+        while (l < r) {
+            const uint8_t u0 = row[l * 2u + 0u];
+            const uint8_t v0 = row[l * 2u + 1u];
+            row[l * 2u + 0u] = row[r * 2u + 0u];
+            row[l * 2u + 1u] = row[r * 2u + 1u];
+            row[r * 2u + 0u] = u0;
+            row[r * 2u + 1u] = v0;
+            ++l;
+            --r;
+        }
+    }
+    return 0;
 }

@@ -334,6 +334,9 @@ static int run_forked_smoke(struct dijun_vpu_hw_ctx *ctx, int is_enc)
     return ok;
 }
 
+static int overlay_oss_probe_caps(struct dijun_vpu_hw_ctx *ctx,
+                                  struct dijun_vpu_probe_resp_v2 *caps);
+
 static void ensure_os4_and_fuses_probed(struct dijun_vpu_hw_ctx *ctx)
 {
     if (!ctx) return;
@@ -479,6 +482,7 @@ static void ensure_os4_and_fuses_probed(struct dijun_vpu_hw_ctx *ctx)
                          sizeof(caps.base.backend_desc) - dlen, " zc=1 repack=1 dpb=34");
             }
         }
+        (void)overlay_oss_probe_caps(ctx, &caps);
         ctx->cached_caps = caps;
         dijun_vpu_hw_logf(ctx,
                           "hw_probe_v2: hw_vdec=%d hw_venc=%d dec_caps=0x%x enc_caps=0x%x max_dec=%ux%u d=0x%llx e=0x%llx",
@@ -500,6 +504,9 @@ int dijun_vpu_hw_ctx_init(struct dijun_vpu_hw_ctx *ctx,
     memset(ctx, 0, sizeof(*ctx));
     pthread_mutex_init(&ctx->vdec_lifecycle_mu, NULL);
     pthread_mutex_init(&ctx->venc_lifecycle_mu, NULL);
+    pthread_mutex_init(&ctx->thermal_mu, NULL);
+    snprintf(ctx->thermal_ceiling_path, sizeof(ctx->thermal_ceiling_path), "%s",
+             DIJUN_VPU_THERMAL_CEILING_DEFAULT);
     ctx->log_fn = log_fn;
     ctx->in_process_preflight = in_process_preflight ? 1 : 0;
 
@@ -513,19 +520,87 @@ int dijun_vpu_hw_ctx_init(struct dijun_vpu_hw_ctx *ctx,
         ctx->hw_ops = *hw_ops;
         ctx->os4_loaded = 1;
     }
+    (void)dijun_vpu_oss_ctx_create(NULL, &ctx->oss_ctx);
+    if (ctx->oss_ctx) {
+        struct dijun_vpu_engine_config ecfg;
+        if (dijun_vpu_oss_ctx_get_config(ctx->oss_ctx, &ecfg) == 0 &&
+            (strcmp(ecfg.thermal_ceiling_path, DIJUN_VPU_THERMAL_CEILING_DEFAULT) == 0 ||
+             strcmp(ecfg.thermal_ceiling_path, DIJUN_VPU_THERMAL_CEILING_MIRROR) == 0)) {
+            snprintf(ctx->thermal_ceiling_path, sizeof(ctx->thermal_ceiling_path),
+                     "%s", ecfg.thermal_ceiling_path);
+        }
+    }
     ensure_os4_and_fuses_probed(ctx);
+    if (ctx->oss_ctx) {
+        dijun_vpu_oss_ctx_maybe_write_status(ctx->oss_ctx, true);
+    }
     return 0;
 }
 
 void dijun_vpu_hw_ctx_destroy(struct dijun_vpu_hw_ctx *ctx)
 {
     if (!ctx) return;
+    if (ctx->oss_ctx) {
+        dijun_vpu_oss_ctx_destroy(ctx->oss_ctx);
+        ctx->oss_ctx = NULL;
+    }
     if (ctx->dl_sdk)    { dlclose(ctx->dl_sdk); ctx->dl_sdk = NULL; }
     if (ctx->dl_enc)    { dlclose(ctx->dl_enc); ctx->dl_enc = NULL; }
     if (ctx->dl_dec)    { dlclose(ctx->dl_dec); ctx->dl_dec = NULL; }
     if (ctx->dl_common) { dlclose(ctx->dl_common); ctx->dl_common = NULL; }
+    pthread_mutex_destroy(&ctx->thermal_mu);
     pthread_mutex_destroy(&ctx->venc_lifecycle_mu);
     pthread_mutex_destroy(&ctx->vdec_lifecycle_mu);
+}
+
+static int overlay_oss_probe_caps(struct dijun_vpu_hw_ctx *ctx,
+                                  struct dijun_vpu_probe_resp_v2 *caps)
+{
+    if (!ctx || !ctx->oss_ctx || !caps) return 0;
+    struct dijun_vpu_engine_config ecfg;
+    if (dijun_vpu_oss_ctx_get_config(ctx->oss_ctx, &ecfg) != 0) return 0;
+
+    int oss_enc = (dijun_vpu_oss_select_enc_route(&ecfg) == DIJUN_VPU_ROUTE_OSS) ? 1 : 0;
+    int oss_dh264 = (dijun_vpu_oss_select_dec_route(&ecfg, DIJUN_VPU_CODEC_AVC) == DIJUN_VPU_ROUTE_OSS) ? 1 : 0;
+    int oss_dhevc = (dijun_vpu_oss_select_dec_route(&ecfg, DIJUN_VPU_CODEC_HEVC) == DIJUN_VPU_ROUTE_OSS) ? 1 : 0;
+    if (!oss_enc && !oss_dh264 && !oss_dhevc) return 0;
+
+    if (dijun_vpu_oss_ctx_ensure_loaded(ctx->oss_ctx) != 0 ||
+        !dijun_vpu_oss_ctx_is_loaded(ctx->oss_ctx)) {
+        return 0;
+    }
+
+    if (oss_enc) {
+        caps->enc_caps_mask |= DIJUN_VPU_CAP_ENC_H264 |
+                               DIJUN_VPU_CAP_ENC_HEVC |
+                               DIJUN_VPU_CAP_ENC_10BIT_P010 |
+                               DIJUN_VPU_CAP_ENC_VBR;
+        if (caps->enc_max_width < 4096u) caps->enc_max_width = 4096u;
+        if (caps->enc_max_height < 4096u) caps->enc_max_height = 4096u;
+    }
+    if (oss_dh264) {
+        caps->dec_caps_mask |= DIJUN_VPU_CAP_DEC_H264;
+    }
+    if (oss_dhevc) {
+        caps->dec_caps_mask |= DIJUN_VPU_CAP_DEC_HEVC |
+                               DIJUN_VPU_CAP_DEC_10BIT_P010;
+    }
+    if (oss_dh264 || oss_dhevc) {
+        if (caps->dec_max_width < 4096u) caps->dec_max_width = 4096u;
+        if (caps->dec_max_height < 4096u) caps->dec_max_height = 4096u;
+    }
+    if (!ctx->hw_venc_usable && !ctx->hw_vdec_usable) {
+        caps->base.backend_flags = DIJUN_VPU_BACKEND_OSS_VCMD;
+    }
+    if (strstr(caps->base.backend_desc, "oss_vcmd=1") == NULL) {
+        size_t dlen = strlen(caps->base.backend_desc);
+        if (dlen + 12u < sizeof(caps->base.backend_desc)) {
+            snprintf(caps->base.backend_desc + dlen,
+                     sizeof(caps->base.backend_desc) - dlen,
+                     "%soss_vcmd=1", dlen ? " " : "");
+        }
+    }
+    return 1;
 }
 
 int dijun_vpu_hw_probe(struct dijun_vpu_hw_ctx *ctx,
@@ -534,6 +609,7 @@ int dijun_vpu_hw_probe(struct dijun_vpu_hw_ctx *ctx,
     if (!ctx || !out) return -EINVAL;
     ensure_os4_and_fuses_probed(ctx);
     *out = ctx->cached_caps;
+    (void)overlay_oss_probe_caps(ctx, out);
     return 0;
 }
 
@@ -555,9 +631,27 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
                          ? (ctx->cached_caps.enc_max_height ? ctx->cached_caps.enc_max_height : 4096u)
                          : (ctx->cached_caps.dec_max_height ? ctx->cached_caps.dec_max_height : 8192u);
 
+    uint32_t req_long = (req->width >= req->height) ? req->width : req->height;
+    uint32_t req_short = (req->width <= req->height) ? req->width : req->height;
+    uint32_t cap_long = (max_w >= max_h) ? max_w : max_h;
+    uint32_t cap_short = (max_w <= max_h) ? max_w : max_h;
+    if (req->is_encoder && cap_long >= 7680u) {
+        /* 8K-fused encoder accepts both 8192x4320 landscape and 4320x8192/4320x7680 portrait. */
+        cap_long = DIJUN_VPU_ENC_MAX_WIDTH;
+        cap_short = DIJUN_VPU_ENC_MAX_HEIGHT;
+    }
     if (req->width < 16u || req->height < 16u ||
-        req->width > max_w || req->height > max_h ||
+        req_long > cap_long || req_short > cap_short ||
         (uint64_t)req->width * (uint64_t)req->height > 8192ULL * 4320ULL) {
+        return -EINVAL;
+    }
+    if (req->fps > DIJUN_VPU_ENC_MAX_FPS) {
+        return -EINVAL;
+    }
+    if (req->is_encoder && req->bitrate > DIJUN_VPU_MAX_BITRATE_BPS_V2) {
+        return -EINVAL;
+    }
+    if (req->is_encoder && req->bitrate > 0u && req->bitrate < DIJUN_VPU_MIN_BITRATE_BPS) {
         return -EINVAL;
     }
     if (req->codec_type != DIJUN_VPU_CODEC_AVC &&
@@ -592,9 +686,14 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
     sess->stride_bytes = dijun_vpu_aligned_stride_bytes(req->width, req->color_format);
     sess->stride_pixels = dijun_vpu_aligned_stride_pixels(req->width, req->color_format);
     sess->slice_height = (req->height + 15u) & ~15u;
-    sess->fps = (req->fps >= 1u && req->fps <= 240u) ? req->fps : 30u;
+    sess->fps = (req->fps >= 1u) ? req->fps : 30u;
     uint32_t max_dim = (req->width >= req->height) ? req->width : req->height;
-    sess->bitrate = dijun_vpu_clamp_bitrate_ex(req->bitrate, max_dim, sess->fps);
+    sess->bitrate = (req->bitrate == 0u)
+                        ? dijun_vpu_clamp_bitrate_ex(0u, max_dim, sess->fps)
+                        : (req->is_encoder ? req->bitrate
+                                           : dijun_vpu_clamp_bitrate_ex(req->bitrate, max_dim, sess->fps));
+    sess->target_req_fps = sess->fps;
+    sess->target_req_bitrate = sess->bitrate;
     uint32_t eff_gop = (req->profile >> 16) & 0xFFFFu;
     if (eff_gop == 0u) eff_gop = sess->fps;
     else if (eff_gop > 300u) eff_gop = 300u;
@@ -609,6 +708,18 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
             sess->hw_vui_matrix = vm;
             sess->hw_vui_full_range = vfr;
             if (vhm == 2u) sess->hw_hdr_vivid = 1u;
+        }
+        uint8_t dv_prof = dijun_vpu_unpack_dyn_hdr_profile_u32(req->reserved_v2);
+        if (sess->is_encoder && dv_prof != DIJUN_DYN_HDR_ENC_PROFILE_NONE) {
+            sess->hw_dyn_hdr_profile = dv_prof;
+        } else if (sess->is_encoder && (req->flags & DIJUN_VPU_FLAG_RPU_ATTACHED)) {
+            /* Match OS4.0.5.0 libspatial_dapottcameracontrol.so:0x18304f (default Profile 8.4 HLG, or 8.1 if PQ) */
+            if ((req->flags & DIJUN_VPU_FLAG_HDR_PQ) ||
+                (sess->hw_vui_present && sess->hw_vui_transfer == 16u)) {
+                sess->hw_dyn_hdr_profile = DIJUN_DYN_HDR_ENC_PROFILE_8_1;
+            } else {
+                sess->hw_dyn_hdr_profile = DIJUN_DYN_HDR_ENC_PROFILE_8_4;
+            }
         }
         if (req->flags & DIJUN_VPU_FLAG_HDR_VIVID) {
             sess->hw_hdr_vivid = 1u;
@@ -629,6 +740,13 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
                 sess->hw_vui_matrix = 9u;
                 sess->hw_vui_full_range = 0u;
             }
+        } else if (sess->is_encoder && sess->hw_dyn_hdr_profile != DIJUN_DYN_HDR_ENC_PROFILE_NONE &&
+                   sess->hw_dyn_hdr_profile != 0xFFu && !sess->hw_vui_present) {
+            sess->hw_vui_present = 1u;
+            sess->hw_vui_primaries = 9u;
+            sess->hw_vui_transfer = (sess->hw_dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_1) ? 16u : 18u;
+            sess->hw_vui_matrix = 9u;
+            sess->hw_vui_full_range = 0u;
         }
     }
     sess->ext_pool_mode = (!sess->is_encoder && (req->flags & DIJUN_VPU_FLAG_EXT_POOL_MODE)) ? 1 : 0;
@@ -650,14 +768,18 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
         if (err == 0) {
             int enc_err = dijun_vpu_hw_enc_init_session(ctx, sess);
             if (strict_hw_enc &&
-                (enc_err != 0 || sess->enc_engine != DIJUN_ENC_ENGINE_HW_VC8000E)) {
+                (enc_err != 0 ||
+                 (sess->enc_engine != DIJUN_ENC_ENGINE_HW_VC8000E &&
+                  sess->enc_engine != DIJUN_ENC_ENGINE_OSS_VCMD))) {
                 err = (enc_err != 0) ? enc_err : -ENODEV;
             }
         }
     } else {
         err = dijun_vpu_hw_dec_init_session(ctx, sess);
         /* Anti-Gray Contract: NEVER create a silent SW fallback decoder session! */
-        if (err != 0 || sess->dec_engine != DIJUN_DEC_ENGINE_HW_VC8000D) {
+        if (err != 0 ||
+            (sess->dec_engine != DIJUN_DEC_ENGINE_HW_VC8000D &&
+             sess->dec_engine != DIJUN_DEC_ENGINE_OSS_VCMD)) {
             err = (err != 0) ? err : -ENODEV;
         }
     }
@@ -676,7 +798,9 @@ int dijun_vpu_hw_session_create(struct dijun_vpu_hw_ctx *ctx,
     resp->in_buf_size = sess->is_encoder ? yuv_sz : bs_sz;
     resp->out_buf_size = sess->is_encoder ? bs_sz : yuv_sz;
     resp->hw_session_active = (sess->enc_engine == DIJUN_ENC_ENGINE_HW_VC8000E ||
-                               sess->dec_engine == DIJUN_DEC_ENGINE_HW_VC8000D) ? 1u : 0u;
+                               sess->enc_engine == DIJUN_ENC_ENGINE_OSS_VCMD ||
+                               sess->dec_engine == DIJUN_DEC_ENGINE_HW_VC8000D ||
+                               sess->dec_engine == DIJUN_DEC_ENGINE_OSS_VCMD) ? 1u : 0u;
     resp->stride = sess->stride_bytes;
     resp->slice_height = sess->slice_height;
     resp->min_out_bufs = sess->is_encoder ? 2u : 8u;

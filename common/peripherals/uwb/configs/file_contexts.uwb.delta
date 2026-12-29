@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Wave A W4 UWB & BLE car-key wake daemon file_contexts baseline & delta.
+# Existing labels match b000043 vendor_b.img:/etc/selinux/targeted/contexts/file_contexts;
+# new ble-wake entries reuse existing types (zero new domains/types).
+/vendor/bin/dijun_uwb_bridge                                    u:object_r:dijun_sidecar_exec:s0
+/vendor/bin/dijun_uwb_ble_wake                                  u:object_r:dijun_sidecar_exec:s0
+/vendor/etc/uwb                                                 u:object_r:dijun_sidecar_file:s0
+/vendor/etc/uwb/ble_wake_whitelist\.json                        u:object_r:dijun_sidecar_file:s0
+/data/vendor/dijun/uwb_ble_wake_whitelist\.json                 u:object_r:dijun_sidecar_data_file:s0
+/vendor/lib64/libuwb_interface_service_1\.0\.z\.so              u:object_r:vendor_lib_file:s0
+/vendor/lib64/libuwb_driver\.z\.so                              u:object_r:vendor_lib_file:s0
+/vendor/etc/init/uwb_host\.cfg                                  u:object_r:vendor_etc_file:s0
+/vendor/etc/sidecar/uwb_fw\.erofs                               u:object_r:dijun_sidecar_file:s0
+/data/dijun-ext/uwb_fw\.erofs                                   u:object_r:dijun_sidecar_data_file:s0
+/dev/sr200                                                      u:object_r:dijun_uwb_sr200_device:s0
+/dev/unix/socket/dijun/uwb\.v1                                  u:object_r:dijun_sidecar_socket:s0

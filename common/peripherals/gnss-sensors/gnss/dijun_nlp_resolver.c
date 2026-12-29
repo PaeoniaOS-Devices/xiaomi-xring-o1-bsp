@@ -22,6 +22,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -97,14 +98,38 @@ double dijun_nlp_haversine_km(double lat1, double lon1, double lat2, double lon2
 
 /* ==================== Closed-Form Krasovsky-1940 GCJ-02 <-> WGS-84 & BD-09 ==================== */
 
+static int nlp_in_china_box_margin(double lat, double lon, double margin_deg)
+{
+    if (!isfinite(lat) || !isfinite(lon)) return 0;
+    if (lon < 73.4 - margin_deg || lon > 135.1 + margin_deg ||
+        lat < 15.5 - margin_deg || lat > 53.6 + margin_deg) return 0;
+    /* Between 15.5N and 18.1N, only include Xisha / Sansha South China Sea box */
+    if (lat < 18.1 - margin_deg &&
+        (lon < 111.0 - margin_deg || lon > 113.5 + margin_deg)) return 0;
+    /* Exclude Taiwan main island */
+    if (lat >= 21.8 + margin_deg && lat <= 25.4 - margin_deg &&
+        lon >= 119.8 + margin_deg && lon <= 122.2 - margin_deg) return 0;
+    /* Exclude Korean peninsula / Sea of Japan east of Liaodong/Shandong */
+    if (lon > 124.4 + margin_deg && lat < 39.8 - margin_deg) return 0;
+    /* Exclude southern Indochina / Gulf of Tonkin west of Hainan & Yunnan Mengla */
+    if (lat < 20.8 - margin_deg && lon < 107.8 - margin_deg) return 0;
+    /* Exclude northern India / Nepal / Bhutan southwest wedge */
+    if (lat < 27.5 - margin_deg && lon < 97.4 - margin_deg) return 0;
+    /* Exclude Mongolia northern cutout (matches dijun_coord_in_china_box exactly; zero 105/112 seam leak) */
+    if (lon > 96.0 + margin_deg && lon < 119.5 - margin_deg) {
+        double max_lat = (lon < 105.0 - margin_deg) ? 42.6
+                       : (lon < 112.0 - margin_deg) ? 44.2
+                       : 45.2;
+        if (lon >= 105.0 - margin_deg && lon <= 105.0 + margin_deg) max_lat = 44.2;
+        if (lon >= 112.0 - margin_deg && lon <= 112.0 + margin_deg) max_lat = 45.2;
+        if (lat > max_lat + margin_deg) return 0;
+    }
+    return 1;
+}
+
 int dijun_nlp_is_out_of_china(double lat, double lon)
 {
-    if (!isfinite(lat) || !isfinite(lon)) return 1;
-    if (lon < 72.004 || lon > 137.8347) return 1;
-    if (lat < 3.85 || lat > 55.8271) return 1;
-    /* Exclude SE Asia southwest of Hainan/South China Sea (e.g. Singapore, Malaysia, Thailand) */
-    if (lat < 18.0 && lon < 108.0) return 1;
-    return 0;
+    return nlp_in_china_box_margin(lat, lon, 0.0) ? 0 : 1;
 }
 
 static double gcj_transform_lat(double x, double y)
@@ -154,47 +179,91 @@ void dijun_nlp_wgs84_to_gcj02(double wgs_lat, double wgs_lon,
     *out_gcj_lon = wgs_lon + dlon;
 }
 
+static void nlp_gcj02_to_wgs84_core(double gcj_lat, double gcj_lon,
+                                    double *out_wgs_lat, double *out_wgs_lon)
+{
+    /* 12-step exact fixed-point iteration with no box check inside loop: < 0.001m residual */
+    double wlat = gcj_lat;
+    double wlon = gcj_lon;
+    for (int i = 0; i < 12; ++i) {
+        double dlat = 0.0, dlon = 0.0;
+        gcj_delta(wlat, wlon, &dlat, &dlon);
+        double err_lat = (wlat + dlat) - gcj_lat;
+        double err_lon = (wlon + dlon) - gcj_lon;
+        wlat -= err_lat;
+        wlon -= err_lon;
+        if (fabs(err_lat) < 1e-12 && fabs(err_lon) < 1e-12) break;
+    }
+    *out_wgs_lat = wlat;
+    *out_wgs_lon = wlon;
+}
+
 void dijun_nlp_gcj02_to_wgs84(double gcj_lat, double gcj_lon,
                               double *out_wgs_lat, double *out_wgs_lon)
 {
     if (!out_wgs_lat || !out_wgs_lon) return;
-    if (!isfinite(gcj_lat) || !isfinite(gcj_lon) || dijun_nlp_is_out_of_china(gcj_lat, gcj_lon)) {
+    if (!isfinite(gcj_lat) || !isfinite(gcj_lon)) {
         *out_wgs_lat = gcj_lat;
         *out_wgs_lon = gcj_lon;
         return;
     }
-    /* 4-step exact fixed-point Newton iteration: < 0.001m (< 1mm) residual across China */
-    double wlat = gcj_lat;
-    double wlon = gcj_lon;
-    for (int i = 0; i < 4; ++i) {
-        double est_glat = 0.0, est_glon = 0.0;
-        dijun_nlp_wgs84_to_gcj02(wlat, wlon, &est_glat, &est_glon);
-        double dlat = est_glat - gcj_lat;
-        double dlon = est_glon - gcj_lon;
-        wlat -= dlat;
-        wlon -= dlon;
-        if (fabs(dlat) < 1e-10 && fabs(dlon) < 1e-10) break;
+    if (dijun_nlp_is_out_of_china(gcj_lat, gcj_lon)) {
+        if (!nlp_in_china_box_margin(gcj_lat, gcj_lon, 0.015)) {
+            *out_wgs_lat = gcj_lat;
+            *out_wgs_lon = gcj_lon;
+            return;
+        }
+        double wlat = gcj_lat, wlon = gcj_lon;
+        nlp_gcj02_to_wgs84_core(gcj_lat, gcj_lon, &wlat, &wlon);
+        if (nlp_in_china_box_margin(wlat, wlon, 1e-6)) {
+            *out_wgs_lat = wlat;
+            *out_wgs_lon = wlon;
+            return;
+        }
+        *out_wgs_lat = gcj_lat;
+        *out_wgs_lon = gcj_lon;
+        return;
     }
-    *out_wgs_lat = wlat;
-    *out_wgs_lon = wlon;
+    nlp_gcj02_to_wgs84_core(gcj_lat, gcj_lon, out_wgs_lat, out_wgs_lon);
 }
 
 void dijun_nlp_bd09_to_wgs84(double bd_lat, double bd_lon,
                              double *out_wgs_lat, double *out_wgs_lon)
 {
     if (!out_wgs_lat || !out_wgs_lon) return;
-    if (!isfinite(bd_lat) || !isfinite(bd_lon) || dijun_nlp_is_out_of_china(bd_lat, bd_lon)) {
+    if (!isfinite(bd_lat) || !isfinite(bd_lon) ||
+        bd_lat < -90.0 || bd_lat > 90.0 || bd_lon < -180.0 || bd_lon > 180.0 ||
+        !nlp_in_china_box_margin(bd_lat - 0.006, bd_lon - 0.0065, 0.025)) {
         *out_wgs_lat = bd_lat;
         *out_wgs_lon = bd_lon;
         return;
     }
     double x = bd_lon - 0.0065;
     double y = bd_lat - 0.006;
-    double z = sqrt(x * x + y * y) - 0.00002 * sin(y * DIJUN_BD_X_PI);
-    double theta = atan2(y, x) - 0.000003 * cos(x * DIJUN_BD_X_PI);
-    double gcj_lon = z * cos(theta);
-    double gcj_lat = z * sin(theta);
-    dijun_nlp_gcj02_to_wgs84(gcj_lat, gcj_lon, out_wgs_lat, out_wgs_lon);
+    double z0 = sqrt(x * x + y * y) - 0.00002 * sin(y * DIJUN_BD_X_PI);
+    double th0 = atan2(y, x) - 0.000003 * cos(x * DIJUN_BD_X_PI);
+    double gcj_lon = z0 * cos(th0);
+    double gcj_lat = z0 * sin(th0);
+    /* 8-step fixed-point inversion reversing forward GCJ-02 -> BD-09 (< 0.001m residual) */
+    for (int i = 0; i < 8; ++i) {
+        double z = sqrt(gcj_lon * gcj_lon + gcj_lat * gcj_lat) +
+                   0.00002 * sin(gcj_lat * DIJUN_BD_X_PI);
+        double theta = atan2(gcj_lat, gcj_lon) + 0.000003 * cos(gcj_lon * DIJUN_BD_X_PI);
+        double dlon = (z * cos(theta) + 0.0065) - bd_lon;
+        double dlat = (z * sin(theta) + 0.006) - bd_lat;
+        gcj_lon -= dlon;
+        gcj_lat -= dlat;
+        if (fabs(dlat) < 1e-12 && fabs(dlon) < 1e-12) break;
+    }
+    double twlat = gcj_lat, twlon = gcj_lon;
+    dijun_nlp_gcj02_to_wgs84(gcj_lat, gcj_lon, &twlat, &twlon);
+    if (twlat == gcj_lat && twlon == gcj_lon) {
+        *out_wgs_lat = bd_lat;
+        *out_wgs_lon = bd_lon;
+        return;
+    }
+    *out_wgs_lat = twlat;
+    *out_wgs_lon = twlon;
 }
 
 uint64_t dijun_nlp_fnv1a64(const void *data, size_t len)
@@ -755,8 +824,9 @@ void dijun_nlp_config_defaults(DijunNlpConfig *cfg)
     cfg->allow_container_assist = 0; /* W49B-T5: strictly zero Android container assist by default */
     cfg->allow_public_api       = 1;
     cfg->inject_agps_ref_loc    = 1;
-    cfg->qepo_enabled           = 1;
-    cfg->fallback_delay_ms      = 150u;
+    cfg->emit_hw_location       = 0; /* b000028 T5: never spoof NLP as HW GNSS EVT_LOCATION */
+    cfg->qepo_enabled           = 0; /* b000030 F6: gnss_daemon uniquely owns 5-file ephemeris */
+    cfg->fallback_delay_ms      = 60000u;
     cfg->tier2_min_interval_ms  = DIJUN_NLP_TIER2_MIN_MS;
     cfg->tier2_timeout_ms       = 1200u;
     cfg->min_query_interval_ms  = 15000u;
@@ -791,6 +861,7 @@ void dijun_nlp_config_defaults(DijunNlpConfig *cfg)
     copy_str(cfg->qepo_fallback_url,  sizeof(cfg->qepo_fallback_url),  DIJUN_NLP_QEPO_FALLBACK_URL);
     copy_str(cfg->epo_output_path,    sizeof(cfg->epo_output_path),    DIJUN_NLP_EPO_DEFAULT_PATH);
     copy_str(cfg->epo_mirror_path,    sizeof(cfg->epo_mirror_path),    DIJUN_NLP_EPO_MIRROR_PATH);
+    cfg->epo_gps_mirror_path[0] = '\0';
 }
 
 static void load_cache_file(DijunNlpResolver *res)
@@ -1544,6 +1615,7 @@ int dijun_nlp_init(DijunNlpResolver *res, const char *config_path)
         if (json_find_bool(buf, "allow_container_assist", &b) == 0) res->cfg.allow_container_assist = b;
         if (json_find_bool(buf, "allow_public_api", &b) == 0) res->cfg.allow_public_api = b;
         if (json_find_bool(buf, "inject_agps_ref_loc", &b) == 0) res->cfg.inject_agps_ref_loc = b;
+        if (json_find_bool(buf, "nlp_emit_hw_location", &b) == 0) res->cfg.emit_hw_location = b;
         if (json_find_bool(buf, "qepo_enabled", &b) == 0) res->cfg.qepo_enabled = b;
         if (json_find_bool(buf, "active_scan_enabled", &b) == 0) res->cfg.active_scan_enabled = b;
         if (json_find_number(buf, "active_scan_cooldown_ms", &d) == 0 &&
@@ -1553,7 +1625,7 @@ int dijun_nlp_init(DijunNlpResolver *res, const char *config_path)
         if (json_find_number(buf, "active_scan_wait_ms", &d) == 0 && d >= 100.0 && d <= 2500.0) {
             res->cfg.active_scan_wait_ms = (uint32_t)d;
         }
-        if (json_find_number(buf, "nlp_fallback_delay_ms", &d) == 0 && d >= 0.0 && d <= 60000.0) {
+        if (json_find_number(buf, "nlp_fallback_delay_ms", &d) == 0 && d >= 0.0 && d <= 300000.0) {
             res->cfg.fallback_delay_ms = (uint32_t)d;
         }
         if (json_find_number(buf, "tier2_min_interval_ms", &d) == 0 && d >= (double)DIJUN_NLP_TIER2_MIN_MS && d <= 600000.0) {
@@ -1613,6 +1685,7 @@ int dijun_nlp_init(DijunNlpResolver *res, const char *config_path)
         (void)json_find_string(buf, "qepo_fallback_url",  res->cfg.qepo_fallback_url,  sizeof(res->cfg.qepo_fallback_url));
         (void)json_find_string(buf, "epo_output_path",    res->cfg.epo_output_path,    sizeof(res->cfg.epo_output_path));
         (void)json_find_string(buf, "epo_mirror_path",    res->cfg.epo_mirror_path,    sizeof(res->cfg.epo_mirror_path));
+        (void)json_find_string(buf, "epo_gps_mirror_path", res->cfg.epo_gps_mirror_path, sizeof(res->cfg.epo_gps_mirror_path));
     }
 
     const char *env_cell = getenv("DIJUN_GNSS_CELL_INFO_PATH");
@@ -2903,19 +2976,67 @@ static void bump_nl_rcvbuf(int fd, int want_bytes)
 
 /* Multi-AP nl80211 harvester: read-only GET_SCAN + optional throttled TRIGGER_SCAN +
  * GET_STATION fallback with real 2.4/5/6GHz GET_INTERFACE frequency (zero hardcoded 2412). */
+static uint32_t probe_wireless_ifindex(void)
+{
+    char ifbuf[32] = {0};
+    if (read_small_file("/sys/class/net/wlan0/ifindex", ifbuf, sizeof(ifbuf)) > 0) {
+        uint32_t ifidx = (uint32_t)strtoul(ifbuf, NULL, 10);
+        if (ifidx > 0u) return ifidx;
+    }
+    DIR *nd = opendir("/sys/class/net");
+    if (!nd) return 0u;
+    uint32_t found = 0u;
+    struct dirent *de = NULL;
+    while ((de = readdir(nd)) != NULL) {
+        const char *name = de->d_name;
+        if (!name[0] || name[0] == '.' || strlen(name) > 32u) continue;
+        char probe_p[128];
+        struct stat st;
+        int is_wifi = (strncmp(name, "wlan", 4u) == 0);
+        if (!is_wifi) {
+            snprintf(probe_p, sizeof(probe_p), "/sys/class/net/%s/wireless", name);
+            if (stat(probe_p, &st) == 0 && S_ISDIR(st.st_mode)) {
+                is_wifi = 1;
+            }
+        }
+        if (!is_wifi) {
+            snprintf(probe_p, sizeof(probe_p), "/sys/class/net/%s/phy80211", name);
+            if (stat(probe_p, &st) == 0) {
+                is_wifi = 1;
+            }
+        }
+        if (!is_wifi) continue;
+        snprintf(probe_p, sizeof(probe_p), "/sys/class/net/%s/ifindex", name);
+        memset(ifbuf, 0, sizeof(ifbuf));
+        if (read_small_file(probe_p, ifbuf, sizeof(ifbuf)) > 0) {
+            uint32_t ifidx = (uint32_t)strtoul(ifbuf, NULL, 10);
+            if (ifidx > 0u) {
+                found = ifidx;
+                break;
+            }
+        }
+    }
+    closedir(nd);
+    return found;
+}
+
+void dijun_nlp_set_active_scan_mirror(DijunNlpResolver *res,
+                                      DijunNlpActiveScanMirrorFn fn, void *user)
+{
+    if (!res) return;
+    res->active_scan_mirror_fn = fn;
+    res->active_scan_mirror_user = user;
+}
+
 static uint32_t harvest_nl80211_scan_aps(DijunNlpResolver *res, int allow_active_scan,
-                                         uint64_t now_mono_ms,
+                                         uint64_t now_mono_ms, int64_t now_utc_ms,
                                          DijunNlpWifiAp *aps, uint32_t cur_cnt, uint32_t max_aps)
 {
     if (!aps || cur_cnt >= max_aps) return cur_cnt;
     const char *dis = getenv("DIJUN_NLP_DISABLE_NL80211");
     if (dis && dis[0] == '1') return cur_cnt;
 
-    char ifbuf[32] = {0};
-    if (read_small_file("/sys/class/net/wlan0/ifindex", ifbuf, sizeof(ifbuf)) <= 0) {
-        return cur_cnt;
-    }
-    uint32_t ifidx = (uint32_t)strtoul(ifbuf, NULL, 10);
+    uint32_t ifidx = probe_wireless_ifindex();
     if (ifidx == 0u) return cur_cnt;
 
     int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_GENERIC);
@@ -2952,6 +3073,12 @@ static uint32_t harvest_nl80211_scan_aps(DijunNlpResolver *res, int allow_active
         if (res->last_active_scan_mono_ms == 0ULL) res->last_active_scan_mono_ms = 1ULL;
         res->active_scan_triggered++;
         res->last_active_scan_rc = act_rc;
+        if (cur_cnt > start_cnt && !res->cfg.offline_privacy_mode &&
+            res->active_scan_mirror_fn && res->cfg.wifi_scan_path[0] != '\0') {
+            res->active_scan_mirror_fn(res->cfg.wifi_scan_path,
+                                       aps + start_cnt, cur_cnt - start_cnt,
+                                       act_rc, now_utc_ms, res->active_scan_mirror_user);
+        }
     }
 
     /* If GET_SCAN did not finish cleanly and yielded 0 APs, open a fresh non-blocking
@@ -2977,13 +3104,23 @@ static uint32_t harvest_nl80211_scan_aps(DijunNlpResolver *res, int allow_active
 }
 
 static uint32_t read_wifi_aps_ex(DijunNlpResolver *res, uint64_t now_mono_ms,
-                                 int allow_active_scan, DijunNlpWifiAp *aps, uint32_t max_aps)
+                                 int64_t now_utc_ms, int allow_active_scan,
+                                 DijunNlpWifiAp *aps, uint32_t max_aps)
 {
-    uint32_t cnt = harvest_nl80211_scan_aps(res, allow_active_scan, now_mono_ms, aps, 0u, max_aps);
+    uint32_t cnt = harvest_nl80211_scan_aps(res, allow_active_scan, now_mono_ms, now_utc_ms,
+                                            aps, 0u, max_aps);
+    const char *candidates[2] = {
+        res->cfg.wifi_scan_path,
+        (strcmp(res->cfg.wifi_scan_path, "/data/vendor/gnss/wifi_scan.txt") == 0)
+            ? "/data/dijun-sidecar/data_vendor/gnss/wifi_scan.txt"
+            : NULL
+    };
     char buf[4096];
-    int trunc = 0;
-    int nread = (cnt < max_aps) ? read_small_file_ex(res->cfg.wifi_scan_path, buf, sizeof(buf), &trunc) : -1;
-    if (cnt < max_aps && nread > 0) {
+    for (int ci = 0; ci < 2 && cnt < max_aps; ++ci) {
+        if (!candidates[ci] || !candidates[ci][0]) continue;
+        int trunc = 0;
+        int nread = read_small_file_ex(candidates[ci], buf, sizeof(buf), &trunc);
+        if (nread <= 0) continue;
         char *p = buf;
         if (nread >= 3 &&
             (unsigned char)p[0] == 0xEFu &&
@@ -3036,7 +3173,7 @@ static uint32_t read_wifi_aps_ex(DijunNlpResolver *res, uint64_t now_mono_ms,
 
 static uint32_t read_wifi_aps(DijunNlpResolver *res, DijunNlpWifiAp *aps, uint32_t max_aps)
 {
-    return read_wifi_aps_ex(res, 0ULL, 0, aps, max_aps);
+    return read_wifi_aps_ex(res, 0ULL, 0LL, 0, aps, max_aps);
 }
 
 static int parse_strict_i64(const char *s, int64_t *out)
@@ -3197,7 +3334,8 @@ static uint32_t read_cells(const DijunNlpResolver *res, DijunNlpCellInfo *cells,
     return cnt;
 }
 
-static int read_baro_isa_altitude_m(const DijunNlpResolver *res, double *out_alt_m)
+static int read_baro_isa_altitude_m_ex(const DijunNlpResolver *res, int64_t now_mono_s,
+                                       int64_t max_age_s, double *out_alt_m)
 {
     if (!res || !out_alt_m) return -1;
     const char *candidates[3] = {
@@ -3231,12 +3369,18 @@ static int read_baro_isa_altitude_m(const DijunNlpResolver *res, double *out_alt
                 continue;
             }
             double v1 = 0.0, v2 = 0.0;
-            int n = sscanf(p, " %lf , %lf", &v1, &v2);
+            long long ts_s = -1LL;
+            int n = sscanf(p, " %lf , %lf , %lld", &v1, &v2, &ts_s);
             if (n >= 2 && v1 >= 200.0 && v1 <= 1200.0 && is_valid_altitude(v2)) {
+                if (max_age_s > 0 && now_mono_s > 0) {
+                    if (n < 3 || ts_s <= 0LL || now_mono_s < ts_s || (now_mono_s - ts_s) > max_age_s) {
+                        break;
+                    }
+                }
                 *out_alt_m = v2;
                 return 0;
             }
-            if (n == 1 && is_valid_altitude(v1)) {
+            if (n == 1 && is_valid_altitude(v1) && max_age_s <= 0) {
                 *out_alt_m = v1;
                 return 0;
             }
@@ -3244,6 +3388,17 @@ static int read_baro_isa_altitude_m(const DijunNlpResolver *res, double *out_alt
         }
     }
     return -1;
+}
+
+static int read_baro_isa_altitude_m(const DijunNlpResolver *res, double *out_alt_m)
+{
+    return read_baro_isa_altitude_m_ex(res, 0, 0, out_alt_m);
+}
+
+int dijun_nlp_read_baro_altitude_m_fresh(const DijunNlpResolver *res, int64_t now_mono_s,
+                                         int64_t max_age_s, double *out_alt_m)
+{
+    return read_baro_isa_altitude_m_ex(res, now_mono_s, max_age_s, out_alt_m);
 }
 
 static void enrich_fix_altitude(const DijunNlpResolver *res, DijunNlpFix *fix)
@@ -3354,10 +3509,20 @@ int dijun_nlp_hw_may_learn_l1(double lat, double lon, float acc_m)
     return 1;
 }
 
+int dijun_nlp_hw_may_learn_l1_ex(double lat, double lon, float acc_m,
+                                 uint32_t sv_used, float top4_cn0, float avg_cn0)
+{
+    if (!dijun_nlp_hw_may_learn_l1(lat, lon, acc_m)) return 0;
+    if (sv_used < DIJUN_NLP_HW_LEARN_MIN_SV_USED) return 0;
+    if (!isfinite(top4_cn0) || top4_cn0 < DIJUN_NLP_HW_LEARN_MIN_TOP4_CN0) return 0;
+    if (!isfinite(avg_cn0) || avg_cn0 < DIJUN_NLP_HW_LEARN_MIN_AVG_CN0) return 0;
+    return 1;
+}
+
 void dijun_nlp_learn_from_hw_fix(DijunNlpResolver *res, double lat, double lon,
                                  double alt, float accuracy_m, int64_t now_utc_ms)
 {
-    /* S2 hard gate: ONLY genuine hardware GNSS fixes with acc <= 30m may learn L1 fingerprints */
+    /* R9 hard gate: ONLY clean open-sky HW GNSS fixes with acc <= 10m may learn L1 fingerprints */
     if (!res || !res->cfg.enabled || !dijun_nlp_hw_may_learn_l1(lat, lon, accuracy_m)) {
         return;
     }
@@ -3370,17 +3535,27 @@ void dijun_nlp_learn_from_hw_fix(DijunNlpResolver *res, double lat, double lon,
     uint32_t n_cells = read_cells(res, cells, DIJUN_NLP_MAX_CELLS);
     if (n_aps == 0u && n_cells == 0u) return;
 
-    float wifi_acc = (accuracy_m < 20.0f) ? 20.0f : accuracy_m;
+    float wifi_acc = (accuracy_m < DIJUN_NLP_WIFI_L1_MIN_ACC_M)
+                         ? DIJUN_NLP_WIFI_L1_MIN_ACC_M
+                         : accuracy_m;
     float cell_acc = 200.0f;
+    uint32_t learned = 0u;
     for (uint32_t i = 0; i < n_aps; ++i) {
+        if (aps[i].rssi_dbm < DIJUN_NLP_HW_LEARN_MIN_RSSI_DBM || aps[i].rssi_dbm > -15) {
+            continue;
+        }
         upsert_cache_entry_ex(res, aps[i].bssid_hash, lat, lon, alt, wifi_acc,
                               now_utc_ms, DIJUN_NLP_CACHE_ORIGIN_HW_GNSS);
+        learned++;
     }
     for (uint32_t i = 0; i < n_cells; ++i) {
         upsert_cache_entry_ex(res, cells[i].cell_hash, lat, lon, alt, cell_acc,
                               now_utc_ms, DIJUN_NLP_CACHE_ORIGIN_HW_GNSS);
+        learned++;
     }
-    save_cache_file(res);
+    if (learned > 0u) {
+        save_cache_file(res);
+    }
 }
 
 static int cache_entry_is_expired(const DijunNlpCacheEntry *e, int64_t now_utc_ms)
@@ -3552,6 +3727,7 @@ typedef int CURLINFO;
 #define OPT_POSTFIELDSIZE     60
 #define OPT_SSL_VERIFYPEER    64
 #define OPT_SSL_VERIFYHOST    81
+#define OPT_DNS_CACHE_TIMEOUT 92
 #define OPT_NOSIGNAL          99
 #define OPT_IPRESOLVE         113
 #define OPT_TIMEOUT_MS        155
@@ -3708,6 +3884,7 @@ static int https_curl_exchange(const char *url, const char *method, const char *
     (void)g_curl_api.easy_setopt(c, OPT_URL, url);
     (void)g_curl_api.easy_setopt(c, OPT_USERAGENT, DIJUN_NLP_UA);
     (void)g_curl_api.easy_setopt(c, OPT_NOSIGNAL, 1L);
+    (void)g_curl_api.easy_setopt(c, OPT_DNS_CACHE_TIMEOUT, 300L);
     (void)g_curl_api.easy_setopt(c, OPT_IPRESOLVE, 0L); /* CURL_IPRESOLVE_WHATEVER = AF_UNSPEC */
     (void)g_curl_api.easy_setopt(c, OPT_FOLLOWLOCATION, 1L);
     (void)g_curl_api.easy_setopt(c, OPT_CONNECTTIMEOUT_MS, c_ms);
@@ -3918,6 +4095,53 @@ static int execute_web_request(DijunNlpResolver *res,
             copy_str(res->last_curl_lib, sizeof(res->last_curl_lib), dijun_nlp_curl_lib_name());
         }
         return rc;
+    }
+
+    char parsed_host[DIJUN_NLP_HOST_MAX];
+    char parsed_path[512];
+    parsed_host[0] = '\0';
+    parsed_path[0] = '\0';
+    if ((!host || !host[0]) && strncasecmp(url, "http://", 7) == 0) {
+        const char *p = url + 7;
+        const char *slash = strchr(p, '/');
+        const char *hend = slash ? slash : (p + strlen(p));
+        const char *colon = NULL;
+        uint16_t pport = 80u;
+        if (*p == '[') {
+            const char *rb = strchr(p, ']');
+            if (rb && rb < hend) {
+                size_t hl = (size_t)(rb - (p + 1));
+                if (hl > 0u && hl < sizeof(parsed_host)) {
+                    memcpy(parsed_host, p + 1, hl);
+                    parsed_host[hl] = '\0';
+                }
+                if (rb + 1 < hend && rb[1] == ':') colon = rb + 1;
+            }
+        } else {
+            for (const char *q = p; q < hend; ++q) {
+                if (*q == ':') { colon = q; break; }
+            }
+            const char *hstop = colon ? colon : hend;
+            size_t hl = (size_t)(hstop - p);
+            if (hl > 0u && hl < sizeof(parsed_host)) {
+                memcpy(parsed_host, p, hl);
+                parsed_host[hl] = '\0';
+            }
+        }
+        if (colon && colon + 1 < hend) {
+            unsigned long pv = strtoul(colon + 1, NULL, 10);
+            if (pv >= 1ul && pv <= 65535ul) pport = (uint16_t)pv;
+        }
+        if (parsed_host[0] != '\0') {
+            host = parsed_host;
+            port = pport;
+            if (slash && strlen(slash) < sizeof(parsed_path)) {
+                snprintf(parsed_path, sizeof(parsed_path), "%s", slash);
+                path = parsed_path;
+            } else {
+                path = "/";
+            }
+        }
     }
 
     if (!host || !host[0] || port == 0u) return -1;
@@ -4191,7 +4415,7 @@ int dijun_nlp_build_tencent_network_body(const char *api_key,
     if (pos <= 0 || (size_t)pos >= out_cap) return -ENOSPC;
 
     if (valid_aps > 0u && (size_t)pos + 32u < out_cap) {
-        int n = snprintf(out_buf + pos, out_cap - (size_t)pos, ",\"wifilist\":[");
+        int n = snprintf(out_buf + pos, out_cap - (size_t)pos, ",\"wifiinfo\":[");
         if (n <= 0 || (size_t)(pos + n) >= out_cap) return -ENOSPC;
         pos += n;
         uint32_t emitted = 0u;
@@ -4215,7 +4439,7 @@ int dijun_nlp_build_tencent_network_body(const char *api_key,
         pos += n;
         for (uint32_t i = 0u; i < valid_cells && (size_t)pos + 96u < out_cap; ++i) {
             n = snprintf(out_buf + pos, out_cap - (size_t)pos,
-                         "%s{\"mcc\":%d,\"mnc\":%d,\"lac\":%d,\"ci\":%lld,\"rssi\":%d}",
+                         "%s{\"mcc\":%d,\"mnc\":%d,\"lac\":%d,\"cellid\":%lld,\"rss\":%d}",
                          (i > 0u) ? "," : "", cells[i].mcc, cells[i].mnc, cells[i].lac,
                          (long long)cells[i].cid, cells[i].signal_dbm);
             if (n <= 0 || (size_t)(pos + n) >= out_cap) return -ENOSPC;
@@ -4231,8 +4455,59 @@ int dijun_nlp_build_tencent_network_body(const char *api_key,
     return pos;
 }
 
+static int maybe_trip_dns_offline(DijunNlpResolver *res, uint64_t now_mono_ms, int curl_rc)
+{
+    if (!res || curl_rc != 6 /* CURLE_COULDNT_RESOLVE_HOST */) return 0;
+    res->dns_offline_until_mono_ms = now_mono_ms + 30000ULL;
+    copy_str(res->last_err_stage, sizeof(res->last_err_stage), "net_offline");
+    return 1;
+}
+
+static int nlp_ap_eff_score_dbm(const DijunNlpWifiAp *ap)
+{
+    int score = ap->rssi_dbm;
+    if (ap->freq_mhz >= 4900) score += 6;
+    return score;
+}
+
+static uint32_t nlp_filter_and_sort_aps(const DijunNlpWifiAp *src, uint32_t n_src,
+                                        DijunNlpWifiAp *dst, uint32_t max_out)
+{
+    if (!src || !dst || n_src == 0u || max_out == 0u) return 0u;
+    DijunNlpWifiAp tmp[DIJUN_NLP_MAX_WIFI_APS];
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < n_src && i < DIJUN_NLP_MAX_WIFI_APS && cnt < DIJUN_NLP_MAX_WIFI_APS; ++i) {
+        char norm[20];
+        if (normalize_mac(src[i].bssid, norm) != 0) continue;
+        unsigned int b0 = 0u;
+        if (sscanf(norm, "%2x:", &b0) == 1 && ((b0 & 0x02u) != 0u || (b0 & 0x01u) != 0u)) {
+            continue; /* Exclude locally-administered randomized hotspots & multicast MACs */
+        }
+        if (src[i].rssi_dbm < -88 || src[i].rssi_dbm > -10) continue;
+        tmp[cnt] = src[i];
+        copy_str(tmp[cnt].bssid, sizeof(tmp[cnt].bssid), norm);
+        cnt++;
+    }
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        DijunNlpWifiAp key = tmp[i];
+        int kscore = nlp_ap_eff_score_dbm(&key);
+        uint32_t j = i;
+        while (j > 0u && nlp_ap_eff_score_dbm(&tmp[j - 1u]) < kscore) {
+            tmp[j] = tmp[j - 1u];
+            j--;
+        }
+        tmp[j] = key;
+    }
+    uint32_t out_cnt = (cnt > max_out) ? max_out : cnt;
+    for (uint32_t i = 0u; i < out_cnt; ++i) {
+        dst[i] = tmp[i];
+    }
+    return out_cnt;
+}
+
 static int query_public_geolocate_api(DijunNlpResolver *res,
-                                      const DijunNlpWifiAp *aps, uint32_t n_aps,
+                                      uint64_t now_mono_ms,
+                                      const DijunNlpWifiAp *raw_aps, uint32_t raw_n_aps,
                                       const DijunNlpCellInfo *cells, uint32_t n_cells,
                                       DijunNlpFix *out_fix,
                                       DijunNlpFix *out_deferred_ip,
@@ -4242,6 +4517,9 @@ static int query_public_geolocate_api(DijunNlpResolver *res,
     if (!res->cfg.allow_public_api || !res->cfg.geolocate_host[0] || res->cfg.geolocate_port == 0u) {
         return -1;
     }
+    DijunNlpWifiAp filt_aps[12];
+    uint32_t n_aps = nlp_filter_and_sort_aps(raw_aps, raw_n_aps, filt_aps, 12u);
+    const DijunNlpWifiAp *aps = filt_aps;
     if (n_aps == 0u && n_cells == 0u) return -1;
 
     uint8_t resp[4096];
@@ -4252,9 +4530,12 @@ static int query_public_geolocate_api(DijunNlpResolver *res,
     int is_tenc_prov = (strcasecmp(res->cfg.geolocate_provider, "tencent") == 0);
 
     if (is_amap_prov) {
-        if (!is_safe_api_key(res->cfg.geolocate_api_key)) return -1;
+        const char *eff_key = is_safe_api_key(res->cfg.geolocate_api_key)
+                                  ? res->cfg.geolocate_api_key
+                                  : res->cfg.amap_network_api_key;
+        if (!is_safe_api_key(eff_key)) return -1;
         char apath[2048];
-        if (dijun_nlp_build_amap_position_path(res->cfg.geolocate_api_key, aps, n_aps,
+        if (dijun_nlp_build_amap_position_path(eff_key, aps, n_aps,
                                                cells, n_cells, apath, sizeof(apath)) <= 0) {
             return -1;
         }
@@ -4262,13 +4543,18 @@ static int query_public_geolocate_api(DijunNlpResolver *res,
                                 res->cfg.geolocate_port, apath, NULL,
                                 "GET", NULL, NULL, 0u, tmo,
                                 resp, sizeof(resp) - 1u, &rlen) != 0) {
-            copy_str(res->last_err_stage, sizeof(res->last_err_stage), "api_net");
+            if (!maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+                copy_str(res->last_err_stage, sizeof(res->last_err_stage), "api_net");
+            }
             return -1;
         }
     } else if (is_tenc_prov) {
-        if (!is_safe_api_key(res->cfg.geolocate_api_key)) return -1;
+        const char *eff_key = is_safe_api_key(res->cfg.geolocate_api_key)
+                                  ? res->cfg.geolocate_api_key
+                                  : res->cfg.tencent_network_api_key;
+        if (!is_safe_api_key(eff_key)) return -1;
         char tbody[2048];
-        int tlen = dijun_nlp_build_tencent_network_body(res->cfg.geolocate_api_key, aps, n_aps,
+        int tlen = dijun_nlp_build_tencent_network_body(eff_key, aps, n_aps,
                                                         cells, n_cells, tbody, sizeof(tbody));
         if (tlen <= 0) return -1;
         if (execute_web_request(res, res->cfg.geolocate_scheme, res->cfg.geolocate_host,
@@ -4276,7 +4562,9 @@ static int query_public_geolocate_api(DijunNlpResolver *res,
                                 res->cfg.geolocate_path[0] ? res->cfg.geolocate_path : "/ws/location/v1/network",
                                 NULL, "POST", "application/json", tbody, (size_t)tlen, tmo,
                                 resp, sizeof(resp) - 1u, &rlen) != 0) {
-            copy_str(res->last_err_stage, sizeof(res->last_err_stage), "api_net");
+            if (!maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+                copy_str(res->last_err_stage, sizeof(res->last_err_stage), "api_net");
+            }
             return -1;
         }
     } else {
@@ -4297,7 +4585,9 @@ static int query_public_geolocate_api(DijunNlpResolver *res,
                                 res->cfg.geolocate_port, path_with_key, NULL,
                                 "POST", "application/json", body, (size_t)bpos, tmo,
                                 resp, sizeof(resp) - 1u, &rlen) != 0) {
-            copy_str(res->last_err_stage, sizeof(res->last_err_stage), "api_net");
+            if (!maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+                copy_str(res->last_err_stage, sizeof(res->last_err_stage), "api_net");
+            }
             return -1;
         }
     }
@@ -4365,11 +4655,16 @@ static int query_public_geolocate_api(DijunNlpResolver *res,
 
 /* L2-B: Optional user-supplied enterprise keys for Amap /position and Tencent /ws/location/v1/network */
 static int query_l2b_optional_key_apis(DijunNlpResolver *res,
-                                       const DijunNlpWifiAp *aps, uint32_t n_aps,
+                                       uint64_t now_mono_ms,
+                                       const DijunNlpWifiAp *raw_aps, uint32_t raw_n_aps,
                                        const DijunNlpCellInfo *cells, uint32_t n_cells,
                                        DijunNlpFix *out_fix)
 {
-    if (!res || !res->cfg.allow_public_api || (n_aps == 0u && n_cells == 0u)) return -1;
+    if (!res || !res->cfg.allow_public_api || (raw_n_aps == 0u && n_cells == 0u)) return -1;
+    DijunNlpWifiAp filt_aps[12];
+    uint32_t n_aps = nlp_filter_and_sort_aps(raw_aps, raw_n_aps, filt_aps, 12u);
+    const DijunNlpWifiAp *aps = filt_aps;
+    if (n_aps == 0u && n_cells == 0u) return -1;
     uint32_t tmo = res->cfg.http_timeout_ms > 0u ? res->cfg.http_timeout_ms : 3000u;
     const float max_non_ip_acc_m = nlp_max_non_ip_acc_m(aps, n_aps, cells, n_cells);
     uint8_t resp[4096];
@@ -4404,6 +4699,8 @@ static int query_l2b_optional_key_apis(DijunNlpResolver *res,
                     enrich_fix_altitude(res, out_fix);
                     return 0;
                 }
+            } else if (maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+                return -1;
             }
         }
     }
@@ -4441,6 +4738,8 @@ static int query_l2b_optional_key_apis(DijunNlpResolver *res,
                     enrich_fix_altitude(res, out_fix);
                     return 0;
                 }
+            } else if (maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+                return -1;
             }
         }
     }
@@ -4531,8 +4830,8 @@ static int url_host_equals(const char *url, const char *host)
 /* L3 Scheme B: Optional Tencent/Amap personal IP keys -> configured primary fallback ->
  * verified China-direct keyless JSON sources -> overseas fallback last.
  * Applies >300km soft consistency demotion against trusted non-IP ref (ZERO MCC=460 hard block). */
-static int query_fallback_http_api(DijunNlpResolver *res, int64_t now_utc_ms,
-                                   DijunNlpFix *out_fix)
+static int query_fallback_http_api(DijunNlpResolver *res, uint64_t now_mono_ms,
+                                   int64_t now_utc_ms, DijunNlpFix *out_fix)
 {
     int has_personal_ip_keys = (is_safe_api_key(res->cfg.tencent_ip_api_key) ||
                                 is_safe_api_key(res->cfg.amap_ip_api_key));
@@ -4571,6 +4870,8 @@ static int query_fallback_http_api(DijunNlpResolver *res, int64_t now_utc_ms,
                 }
                 record_soft_demoted_ip(res, &cand, &demoted_fix, &has_demoted);
             }
+        } else if (maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+            return -1;
         }
     }
 
@@ -4621,6 +4922,11 @@ static int query_fallback_http_api(DijunNlpResolver *res, int64_t now_utc_ms,
                 }
                 record_soft_demoted_ip(res, &cand, &demoted_fix, &has_demoted);
             }
+        } else if (!res->http_transport_hook && res->last_curl_rc == 6 /* CURLE_COULDNT_RESOLVE_HOST */) {
+            /* Short-circuit remaining cascade hosts when NetsysNativeService DNS is offline (-2). */
+            res->dns_offline_until_mono_ms = now_mono_ms + 30000ULL;
+            copy_str(res->last_err_stage, sizeof(res->last_err_stage), "net_offline");
+            return -1;
         }
     }
 
@@ -4674,6 +4980,8 @@ static int query_fallback_http_api(DijunNlpResolver *res, int64_t now_utc_ms,
                 }
                 record_soft_demoted_ip(res, &cand, &demoted_fix, &has_demoted);
             }
+        } else if (maybe_trip_dns_offline(res, now_mono_ms, res->last_curl_rc)) {
+            break;
         }
     }
     /* Soft consistency never hard-blocks legitimate long-distance travel or overseas roaming */
@@ -4687,6 +4995,133 @@ static int query_fallback_http_api(DijunNlpResolver *res, int64_t now_utc_ms,
 }
 
 /* ==================== MediaTek 6h HTTPS :443 QEPO/EPO.DAT Ephemeris ==================== */
+
+static int path_has_dotdot_seg(const char *p)
+{
+    if (!p) return 0;
+    const char *s = p;
+    while (*s != '\0') {
+        while (*s == '/') ++s;
+        if (*s == '\0') break;
+        const char *seg = s;
+        while (*s != '\0' && *s != '/') {
+            if ((unsigned char)*s < 0x20u || (unsigned char)*s == 0x7Fu) return 1;
+            ++s;
+        }
+        if ((size_t)(s - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void normalize_abs_path(const char *src, char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!src || !src[0]) return;
+    size_t len = 0u;
+    const char *p = src;
+    int is_abs = (*p == '/');
+    if (is_abs) {
+        if (cap < 2u) return;
+        out[len++] = '/';
+        while (*p == '/') ++p;
+    }
+    while (*p != '\0') {
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') ++p;
+        size_t slen = (size_t)(p - seg);
+        while (*p == '/') ++p;
+        if (slen == 0u || (slen == 1u && seg[0] == '.')) continue;
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            if (is_abs) {
+                while (len > 1u && out[len - 1u] != '/') len--;
+                if (len > 1u && out[len - 1u] == '/') len--;
+                out[len] = '\0';
+            } else {
+                out[0] = '\0';
+                return;
+            }
+            continue;
+        }
+        if (len > 1u || (len == 1u && out[0] != '/')) {
+            if (len + 1u >= cap) { out[0] = '\0'; return; }
+            out[len++] = '/';
+        }
+        if (len + slen >= cap) { out[0] = '\0'; return; }
+        memcpy(out + len, seg, slen);
+        len += slen;
+    }
+    out[len] = '\0';
+}
+
+/* b000030 F6 + b000044 R6-4: Sidecar gnss_daemon + T800 sAP mnld uniquely manage all 5-slot
+ * ephemeris staging and promoted persistent files under /data/vendor/gnss and
+ * /data/dijun-sidecar/data_vendor/gnss. Never overwrite any managed staging or promoted file
+ * even if a stale /data config sets qepo_enabled=1. */
+static int is_gnss_daemon_managed_gnss_dir(const char *dir)
+{
+    if (!dir || !dir[0]) return 0;
+    return (strcmp(dir, "/data/vendor/gnss") == 0 ||
+            strcmp(dir, "/data/dijun-sidecar/data_vendor/gnss") == 0) ? 1 : 0;
+}
+
+static int is_gnss_daemon_managed_epo_basename(const char *base)
+{
+    if (!base || !base[0]) return 0;
+    static const char *const kManagedNames[] = {
+        "EPO.DAT",
+        "EPOHAL.DAT",
+        "QEPO.DAT",
+        "QEPOHAL.DAT",
+        "QEPO_BD.DAT",
+        "QEPOTMP_BD.DAT",
+        "QEPO_GA.DAT",
+        "QEPOTMP_GA.DAT",
+        "MTKNAV.DAT",
+        "MTKNAVHAL.DAT",
+        "MTKNAV.MD5",
+        "MTKNAVHAL.MD5",
+    };
+    for (size_t i = 0u; i < sizeof(kManagedNames) / sizeof(kManagedNames[0]); ++i) {
+        if (strcmp(base, kManagedNames[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int path_matches_managed_gnss_epo(const char *abs_path, int resolve_parent_dir)
+{
+    const char *slash = strrchr(abs_path, '/');
+    if (!slash || !is_gnss_daemon_managed_epo_basename(slash + 1)) return 0;
+    size_t dlen = (size_t)(slash - abs_path);
+    char dir[PATH_MAX];
+    if (dlen == 0u || dlen >= sizeof(dir)) return 0;
+    memcpy(dir, abs_path, dlen);
+    dir[dlen] = '\0';
+    if (is_gnss_daemon_managed_gnss_dir(dir)) return 1;
+    if (resolve_parent_dir) {
+        char rdir[PATH_MAX];
+        if (realpath(dir, rdir) != NULL && is_gnss_daemon_managed_gnss_dir(rdir)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_gnss_daemon_managed_epo_path(const char *path)
+{
+    if (!path || !path[0]) return 0;
+    char norm[DIJUN_NLP_PATH_MAX + 32];
+    normalize_abs_path(path, norm, sizeof(norm));
+    if (norm[0] == '\0') return 0;
+    if (path_matches_managed_gnss_epo(norm, 1)) return 1;
+    char rfile[PATH_MAX];
+    if (realpath(norm, rfile) != NULL && path_matches_managed_gnss_epo(rfile, 0)) {
+        return 1;
+    }
+    return 0;
+}
 
 static int derive_epohal_path(const char *epo_path, char *out, size_t cap)
 {
@@ -4702,19 +5137,54 @@ static int derive_epohal_path(const char *epo_path, char *out, size_t cap)
     return 1;
 }
 
-static void mirror_epo_siblings(const DijunNlpResolver *res, const void *buf, size_t len)
+static void mirror_epo_siblings_ex(const DijunNlpResolver *res, const void *buf, size_t len,
+                                   const void *hal_buf, size_t hal_len, int write_src_hal)
 {
+    const void *eff_hal = (hal_buf && hal_len >= DIJUN_NLP_EPO_RECORD_BYTES) ? hal_buf : buf;
+    size_t eff_hal_len  = (hal_buf && hal_len >= DIJUN_NLP_EPO_RECORD_BYTES) ? hal_len : len;
     char hal_path[DIJUN_NLP_PATH_MAX + 16];
-    if (derive_epohal_path(res->cfg.epo_output_path, hal_path, sizeof(hal_path))) {
-        (void)atomic_write_binary(hal_path, buf, len, 0644);
+    if (write_src_hal && derive_epohal_path(res->cfg.epo_output_path, hal_path, sizeof(hal_path)) &&
+        !path_has_dotdot_seg(hal_path) &&
+        !is_gnss_daemon_managed_epo_path(hal_path)) {
+        (void)atomic_write_binary(hal_path, eff_hal, eff_hal_len, 0644);
     }
-    if (res->cfg.epo_mirror_path[0] &&
-        strcmp(res->cfg.epo_mirror_path, res->cfg.epo_output_path) != 0) {
-        (void)atomic_write_binary(res->cfg.epo_mirror_path, buf, len, 0644);
-        if (derive_epohal_path(res->cfg.epo_mirror_path, hal_path, sizeof(hal_path))) {
-            (void)atomic_write_binary(hal_path, buf, len, 0644);
+    const char *mirrors[3] = {
+        res->cfg.epo_mirror_path,
+        res->cfg.epo_gps_mirror_path,
+        NULL
+    };
+    if (res->cfg.epo_gps_mirror_path[0] &&
+        strcmp(res->cfg.epo_gps_mirror_path, DIJUN_NLP_EPO_GPS_PATH) == 0) {
+        mirrors[2] = DIJUN_NLP_EPO_GPS_MIRROR_PATH;
+    } else if (!res->cfg.epo_gps_mirror_path[0] &&
+               strcmp(res->cfg.epo_output_path, DIJUN_NLP_EPO_DEFAULT_PATH) == 0) {
+        mirrors[1] = DIJUN_NLP_EPO_GPS_PATH;
+        mirrors[2] = DIJUN_NLP_EPO_GPS_MIRROR_PATH;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!mirrors[i] || !mirrors[i][0] || path_has_dotdot_seg(mirrors[i])) continue;
+        if (strcmp(mirrors[i], res->cfg.epo_output_path) == 0) continue;
+        if (is_gnss_daemon_managed_epo_path(mirrors[i])) continue;
+        int dup = 0;
+        for (int j = 0; j < i; ++j) {
+            if (mirrors[j] && strcmp(mirrors[j], mirrors[i]) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        (void)atomic_write_binary(mirrors[i], buf, len, 0644);
+        if (derive_epohal_path(mirrors[i], hal_path, sizeof(hal_path)) &&
+            !path_has_dotdot_seg(hal_path) &&
+            !is_gnss_daemon_managed_epo_path(hal_path)) {
+            (void)atomic_write_binary(hal_path, eff_hal, eff_hal_len, 0644);
         }
     }
+}
+
+static void mirror_epo_siblings(const DijunNlpResolver *res, const void *buf, size_t len)
+{
+    mirror_epo_siblings_ex(res, buf, len, NULL, 0u, 1);
 }
 
 static void sync_fresh_epo_mirrors_from_disk(const DijunNlpResolver *res, size_t file_sz)
@@ -4722,19 +5192,53 @@ static void sync_fresh_epo_mirrors_from_disk(const DijunNlpResolver *res, size_t
     if (!res || file_sz < DIJUN_NLP_EPO_RECORD_BYTES || file_sz > (512u * 1024u)) return;
     int need_sync = 0;
     char hal_path[DIJUN_NLP_PATH_MAX + 16];
+    char src_hal_path[DIJUN_NLP_PATH_MAX + 16];
+    int has_src_hal = 0;
+    size_t src_hal_sz = 0u;
     struct stat mst;
-    if (res->cfg.epo_mirror_path[0] &&
-        strcmp(res->cfg.epo_mirror_path, res->cfg.epo_output_path) != 0) {
-        if (stat(res->cfg.epo_mirror_path, &mst) != 0 || (size_t)mst.st_size != file_sz) {
+    if (derive_epohal_path(res->cfg.epo_output_path, src_hal_path, sizeof(src_hal_path)) &&
+        lstat(src_hal_path, &mst) == 0 && S_ISREG(mst.st_mode) &&
+        mst.st_size >= (off_t)DIJUN_NLP_EPO_RECORD_BYTES &&
+        (mst.st_size % (off_t)DIJUN_NLP_EPO_RECORD_BYTES) == 0 &&
+        mst.st_size <= (off_t)(512u * 1024u)) {
+        has_src_hal = 1;
+        src_hal_sz = (size_t)mst.st_size;
+    }
+    const char *mirrors[3] = {
+        res->cfg.epo_mirror_path,
+        res->cfg.epo_gps_mirror_path,
+        NULL
+    };
+    if (res->cfg.epo_gps_mirror_path[0] &&
+        strcmp(res->cfg.epo_gps_mirror_path, DIJUN_NLP_EPO_GPS_PATH) == 0) {
+        mirrors[2] = DIJUN_NLP_EPO_GPS_MIRROR_PATH;
+    } else if (!res->cfg.epo_gps_mirror_path[0] &&
+               strcmp(res->cfg.epo_output_path, DIJUN_NLP_EPO_DEFAULT_PATH) == 0) {
+        mirrors[1] = DIJUN_NLP_EPO_GPS_PATH;
+        mirrors[2] = DIJUN_NLP_EPO_GPS_MIRROR_PATH;
+    }
+    size_t exp_hal_sz = has_src_hal ? src_hal_sz : file_sz;
+    for (int i = 0; i < 3; ++i) {
+        if (!mirrors[i] || !mirrors[i][0] || path_has_dotdot_seg(mirrors[i]) ||
+            strcmp(mirrors[i], res->cfg.epo_output_path) == 0 ||
+            is_gnss_daemon_managed_epo_path(mirrors[i])) {
+            continue;
+        }
+        if (stat(mirrors[i], &mst) != 0 || (size_t)mst.st_size != file_sz) {
             need_sync = 1;
-        } else if (derive_epohal_path(res->cfg.epo_mirror_path, hal_path, sizeof(hal_path)) &&
-                   (stat(hal_path, &mst) != 0 || (size_t)mst.st_size != file_sz)) {
+            break;
+        }
+        if (derive_epohal_path(mirrors[i], hal_path, sizeof(hal_path)) &&
+            !path_has_dotdot_seg(hal_path) &&
+            !is_gnss_daemon_managed_epo_path(hal_path) &&
+            (stat(hal_path, &mst) != 0 || (size_t)mst.st_size != exp_hal_sz)) {
             need_sync = 1;
+            break;
         }
     }
     if (!need_sync) return;
 
-    int fd = open(res->cfg.epo_output_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(res->cfg.epo_output_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return;
     uint8_t *buf = (uint8_t *)malloc(file_sz);
     if (!buf) {
@@ -4748,15 +5252,44 @@ static void sync_fresh_epo_mirrors_from_disk(const DijunNlpResolver *res, size_t
         off += (size_t)n;
     }
     close(fd);
-    if (off == file_sz) {
-        mirror_epo_siblings(res, buf, off);
+    uint8_t *hal_buf = NULL;
+    size_t hal_off = 0u;
+    if (has_src_hal) {
+        int hfd = open(src_hal_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (hfd >= 0) {
+            hal_buf = (uint8_t *)malloc(src_hal_sz);
+            if (hal_buf) {
+                while (hal_off < src_hal_sz) {
+                    ssize_t hn = read(hfd, hal_buf + hal_off, src_hal_sz - hal_off);
+                    if (hn <= 0) break;
+                    hal_off += (size_t)hn;
+                }
+            }
+            close(hfd);
+        }
     }
+    if (off == file_sz) {
+        int use_hal = (hal_buf && hal_off == src_hal_sz);
+        mirror_epo_siblings_ex(res, buf, off,
+                               use_hal ? hal_buf : NULL,
+                               use_hal ? hal_off : 0u,
+                               !has_src_hal);
+    }
+    free(hal_buf);
     free(buf);
 }
 
-int dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms)
+void dijun_nlp_reset_net_backoff(DijunNlpResolver *res)
 {
-    if (!res || !res->cfg.enabled || !res->cfg.qepo_enabled) return -ENOENT;
+    if (!res) return;
+    res->dns_offline_until_mono_ms = 0ULL;
+    res->last_qepo_attempt_mono_ms = 0ULL;
+}
+
+int dijun_nlp_maybe_refresh_epo_ex(DijunNlpResolver *res, uint64_t now_mono_ms,
+                                   int64_t now_utc_ms, int bypass_backoff)
+{
+    if (!res || !res->cfg.enabled) return -ENOENT;
     (void)dijun_nlp_reload_privacy_conf(res, 0);
     if (res->cfg.offline_privacy_mode) {
         res->privacy_blocked_queries++;
@@ -4766,6 +5299,16 @@ int dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int
         res->epo_write_errno = 0;
         copy_str(res->epo_fail_stage, sizeof(res->epo_fail_stage), "privacy_block");
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "privacy_block");
+        return -EPERM;
+    }
+    if (!res->cfg.qepo_enabled) return -ENOENT;
+    if (path_has_dotdot_seg(res->cfg.epo_output_path) ||
+        is_gnss_daemon_managed_epo_path(res->cfg.epo_output_path)) {
+        res->last_epo_rc = -EPERM;
+        res->epo_last_curl_rc = 0;
+        res->epo_last_http_code = 0;
+        res->epo_write_errno = 0;
+        copy_str(res->epo_fail_stage, sizeof(res->epo_fail_stage), "managed_mnld");
         return -EPERM;
     }
     if (strcmp(res->last_err_stage, "privacy_block") == 0) {
@@ -4818,8 +5361,22 @@ int dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int
         }
     }
 
-    /* Rate-limit failed retry attempts to once per 60s (preserve prior EPO diagnostics) */
-    if (res->last_qepo_attempt_mono_ms != 0ULL &&
+    /* Skip QEPO network hits during active DNS-offline backoff window unless explicitly bypassed
+     * on fresh CMD_START / bounded recovery probe after boot-time offline failure. */
+    if (!bypass_backoff &&
+        res->dns_offline_until_mono_ms != 0ULL &&
+        now_mono_ms < res->dns_offline_until_mono_ms) {
+        res->last_epo_rc = -EAGAIN;
+        res->epo_last_curl_rc = 6;
+        res->epo_last_http_code = 0;
+        res->epo_write_errno = 0;
+        copy_str(res->epo_fail_stage, sizeof(res->epo_fail_stage), "net_offline");
+        return -EAGAIN;
+    }
+
+    /* Rate-limit failed retry attempts to once per 60s unless bypassed by active session start. */
+    if (!bypass_backoff &&
+        res->last_qepo_attempt_mono_ms != 0ULL &&
         now_mono_ms >= res->last_qepo_attempt_mono_ms &&
         (now_mono_ms - res->last_qepo_attempt_mono_ms) < 60000ULL) {
         res->last_epo_rc = -EAGAIN;
@@ -4880,6 +5437,9 @@ int dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int
                 break;
             }
             fail_stage = "net";
+            if (maybe_trip_dns_offline(res, now_mono_ms, epo_curl_rc)) {
+                break;
+            }
             continue;
         }
         if (got < DIJUN_NLP_EPO_RECORD_BYTES || (got % DIJUN_NLP_EPO_RECORD_BYTES) != 0u) {
@@ -4925,8 +5485,14 @@ int dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int
     }
     res->last_epo_rc = 0;
     res->last_epo_bytes = saved_bytes;
+    res->dns_offline_until_mono_ms = 0ULL;
     copy_str(res->epo_fail_stage, sizeof(res->epo_fail_stage), "none");
     return 0;
+}
+
+int dijun_nlp_maybe_refresh_epo(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms)
+{
+    return dijun_nlp_maybe_refresh_epo_ex(res, now_mono_ms, now_utc_ms, 0);
 }
 
 /* Optional legacy Unix assist (inactive when allow_container_assist == 0) */
@@ -5103,6 +5669,90 @@ static void cache_writeback_fix(DijunNlpResolver *res,
     }
 }
 
+static void nlp_save_last_fix(DijunNlpResolver *res, const DijunNlpFix *fix,
+                              const DijunNlpWifiAp *aps, uint32_t n_aps, uint64_t now_mono_ms)
+{
+    res->last_fix             = *fix;
+    res->has_last_fix         = 1;
+    res->last_resolve_mono_ms = now_mono_ms;
+    uint32_t c = (aps && n_aps > 0u) ? ((n_aps > DIJUN_NLP_MAX_WIFI_APS) ? DIJUN_NLP_MAX_WIFI_APS : n_aps) : 0u;
+    res->last_fix_ap_count = c;
+    if (c > 0u) {
+        memcpy(res->last_fix_aps, aps, c * sizeof(DijunNlpWifiAp));
+    }
+}
+
+static int nlp_may_reuse_last_fix(const DijunNlpResolver *res,
+                                  const DijunNlpWifiAp *aps, uint32_t n_aps,
+                                  uint64_t now_mono_ms, DijunNlpFix *out_fix)
+{
+    if (!res || !out_fix || !res->has_last_fix || n_aps == 0u || !aps || res->last_fix_ap_count == 0u) {
+        return 0;
+    }
+    if (now_mono_ms < res->last_resolve_mono_ms) return 0;
+    uint64_t age_ms = now_mono_ms - res->last_resolve_mono_ms;
+    if (age_ms > 30000ULL) return 0;
+
+    double sum_min = 0.0, sum_max = 0.0;
+    int top_old_idx = 0, top_new_idx = 0;
+    for (uint32_t i = 0u; i < res->last_fix_ap_count; ++i) {
+        if (nlp_ap_eff_score_dbm(&res->last_fix_aps[i]) >
+            nlp_ap_eff_score_dbm(&res->last_fix_aps[top_old_idx])) {
+            top_old_idx = (int)i;
+        }
+    }
+    for (uint32_t i = 0u; i < n_aps; ++i) {
+        if (nlp_ap_eff_score_dbm(&aps[i]) > nlp_ap_eff_score_dbm(&aps[top_new_idx])) {
+            top_new_idx = (int)i;
+        }
+    }
+    if (strcasecmp(aps[top_new_idx].bssid, res->last_fix_aps[top_old_idx].bssid) != 0) {
+        return 0;
+    }
+    if (abs(aps[top_new_idx].rssi_dbm - res->last_fix_aps[top_old_idx].rssi_dbm) > 8) {
+        return 0;
+    }
+    uint8_t matched_old[DIJUN_NLP_MAX_WIFI_APS];
+    memset(matched_old, 0, sizeof(matched_old));
+    for (uint32_t i = 0u; i < n_aps && i < DIJUN_NLP_MAX_WIFI_APS; ++i) {
+        int s_new = nlp_ap_eff_score_dbm(&aps[i]);
+        if (s_new < -95) s_new = -95;
+        if (s_new > -35) s_new = -35;
+        double w_new = pow(10.0, ((double)s_new + 95.0) / 25.0);
+        int found = -1;
+        for (uint32_t j = 0u; j < res->last_fix_ap_count && j < DIJUN_NLP_MAX_WIFI_APS; ++j) {
+            if (strcasecmp(aps[i].bssid, res->last_fix_aps[j].bssid) == 0) {
+                found = (int)j;
+                break;
+            }
+        }
+        if (found >= 0) {
+            matched_old[found] = 1u;
+            int s_old = nlp_ap_eff_score_dbm(&res->last_fix_aps[found]);
+            if (s_old < -95) s_old = -95;
+            if (s_old > -35) s_old = -35;
+            double w_old = pow(10.0, ((double)s_old + 95.0) / 25.0);
+            sum_min += (w_new < w_old) ? w_new : w_old;
+            sum_max += (w_new > w_old) ? w_new : w_old;
+        } else {
+            sum_max += w_new;
+        }
+    }
+    for (uint32_t j = 0u; j < res->last_fix_ap_count && j < DIJUN_NLP_MAX_WIFI_APS; ++j) {
+        if (!matched_old[j]) {
+            int s_old = nlp_ap_eff_score_dbm(&res->last_fix_aps[j]);
+            if (s_old < -95) s_old = -95;
+            if (s_old > -35) s_old = -35;
+            sum_max += pow(10.0, ((double)s_old + 95.0) / 25.0);
+        }
+    }
+    if (sum_max <= 0.0 || (sum_min / sum_max) < 0.70) return 0;
+
+    *out_fix = res->last_fix;
+    out_fix->accuracy_m += 1.5f * ((float)age_ms / 1000.0f);
+    return 1;
+}
+
 int dijun_nlp_resolve_local(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_utc_ms,
                             DijunNlpFix *out_fix)
 {
@@ -5119,23 +5769,17 @@ int dijun_nlp_resolve_local(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t
     if ((n_aps > 0u || n_cells > 0u) &&
         resolve_from_cache(res, aps, n_aps, cells, n_cells, now_utc_ms, out_fix) == 0) {
         res->tier1_hits++;
-        res->last_fix             = *out_fix;
-        res->has_last_fix         = 1;
-        res->last_resolve_mono_ms = now_mono_ms;
+        nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "tier1_cache");
         return 0;
     }
     if (resolve_from_anchor(res, out_fix) == 0) {
         update_trusted_ref(res, out_fix->latitude, out_fix->longitude, now_utc_ms);
-        res->last_fix             = *out_fix;
-        res->has_last_fix         = 1;
-        res->last_resolve_mono_ms = now_mono_ms;
+        nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "anchor");
         return 0;
     }
-    if (res->has_last_fix && now_mono_ms >= res->last_resolve_mono_ms &&
-        (now_mono_ms - res->last_resolve_mono_ms) <= 60000ULL) {
-        *out_fix = res->last_fix;
+    if (nlp_may_reuse_last_fix(res, aps, n_aps, now_mono_ms, out_fix)) {
         enrich_fix_altitude(res, out_fix);
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "last_fix");
         return 0;
@@ -5155,7 +5799,7 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
     DijunNlpWifiAp aps[DIJUN_NLP_MAX_WIFI_APS];
     DijunNlpCellInfo cells[DIJUN_NLP_MAX_CELLS];
     /* First perform strictly read-only AP harvest; only consider throttled active scan if L1 misses */
-    uint32_t n_aps   = read_wifi_aps_ex(res, now_mono_ms, 0, aps, DIJUN_NLP_MAX_WIFI_APS);
+    uint32_t n_aps   = read_wifi_aps_ex(res, now_mono_ms, now_utc_ms, 0, aps, DIJUN_NLP_MAX_WIFI_APS);
     uint32_t n_cells = read_cells(res, cells, DIJUN_NLP_MAX_CELLS);
     res->last_n_aps   = n_aps;
     res->last_n_cells = n_cells;
@@ -5164,9 +5808,7 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
     if ((n_aps > 0u || n_cells > 0u) &&
         resolve_from_cache(res, aps, n_aps, cells, n_cells, now_utc_ms, out_fix) == 0) {
         res->tier1_hits++;
-        res->last_fix             = *out_fix;
-        res->has_last_fix         = 1;
-        res->last_resolve_mono_ms = now_mono_ms;
+        nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "tier1_cache");
         return 0;
     }
@@ -5178,14 +5820,12 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
     } else {
         /* S2 controlled on-demand multi-AP scan when <=1 AP cached and all 6 gates allow */
         if (n_aps <= 1u && dijun_nlp_should_trigger_active_scan(res, n_aps, now_mono_ms)) {
-            n_aps = read_wifi_aps_ex(res, now_mono_ms, 1, aps, DIJUN_NLP_MAX_WIFI_APS);
+            n_aps = read_wifi_aps_ex(res, now_mono_ms, now_utc_ms, 1, aps, DIJUN_NLP_MAX_WIFI_APS);
             res->last_n_aps = n_aps;
             if ((n_aps > 0u || n_cells > 0u) &&
                 resolve_from_cache(res, aps, n_aps, cells, n_cells, now_utc_ms, out_fix) == 0) {
                 res->tier1_hits++;
-                res->last_fix             = *out_fix;
-                res->has_last_fix         = 1;
-                res->last_resolve_mono_ms = now_mono_ms;
+                nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
                 copy_str(res->last_err_stage, sizeof(res->last_err_stage), "tier1_cache");
                 return 0;
             }
@@ -5210,9 +5850,7 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
                     res->tier2_hits++;
                     cache_writeback_fix(res, aps, n_aps, cells, n_cells, out_fix, now_utc_ms);
                     update_trusted_ref(res, out_fix->latitude, out_fix->longitude, now_utc_ms);
-                    res->last_fix             = *out_fix;
-                    res->has_last_fix         = 1;
-                    res->last_resolve_mono_ms = now_mono_ms;
+                    nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
                     copy_str(res->last_err_stage, sizeof(res->last_err_stage), "container_ok");
                     return 0;
                 }
@@ -5223,7 +5861,9 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
 
         /* Layered online geolocation: L2-A (BeaconDB considerIp:false) -> L2-B (Optional Amap/Tencent) ->
          * L3 (Scheme-B China-direct-first IP fallback with >300km soft consistency demotion) */
-        if (res->cfg.allow_public_api) {
+        if (res->cfg.allow_public_api &&
+            (res->dns_offline_until_mono_ms == 0ULL ||
+             now_mono_ms >= res->dns_offline_until_mono_ms)) {
             uint64_t req_gap_ms = res->has_last_fix ? (uint64_t)res->cfg.min_query_interval_ms
                                                     : (res->cfg.min_query_interval_ms < 3000u
                                                            ? (uint64_t)res->cfg.min_query_interval_ms
@@ -5240,21 +5880,53 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
 
                 if (n_aps > 0u || n_cells > 0u) {
                     tried_api = 1;
-                    /* L2-A: Public BeaconDB / configured geolocate provider */
-                    api_ok = query_public_geolocate_api(res, aps, n_aps, cells, n_cells, out_fix,
-                                                        &deferred_ip, &has_deferred_ip);
-                    /* L2-B: Optional user-configured Amap /position or Tencent /network keys */
-                    if (api_ok != 0) {
-                        api_ok = query_l2b_optional_key_apis(res, aps, n_aps, cells, n_cells, out_fix);
+                    /* Retry Mode A 0600 vault load if domestic keys are still empty (handles early-boot race). */
+                    if (!is_safe_api_key(res->cfg.amap_network_api_key) &&
+                        !is_safe_api_key(res->cfg.tencent_network_api_key) &&
+                        (res->last_vault_retry_mono_ms == 0ULL ||
+                         (now_mono_ms >= res->last_vault_retry_mono_ms &&
+                          (now_mono_ms - res->last_vault_retry_mono_ms) >= 60000ULL))) {
+                        res->last_vault_retry_mono_ms = (now_mono_ms > 0ULL) ? now_mono_ms : 1ULL;
+                        (void)dijun_nlp_merge_location_keys(res, NULL);
+                    }
+                    int has_domestic_keys = (is_safe_api_key(res->cfg.amap_network_api_key) ||
+                                             is_safe_api_key(res->cfg.tencent_network_api_key)) ? 1 : 0;
+                    int prov_is_default_beacondb =
+                        (res->cfg.geolocate_provider[0] == '\0' ||
+                         strcasecmp(res->cfg.geolocate_provider, "beacondb") == 0) ? 1 : 0;
+                    int prefer_domestic_keys =
+                        (has_domestic_keys && prov_is_default_beacondb &&
+                         !is_safe_api_key(res->cfg.geolocate_api_key)) ? 1 : 0;
+
+                    if (prefer_domestic_keys) {
+                        /* Prefer domestic high-accuracy Amap/Tencent Wi-Fi+Cell NLP when valid keys exist. */
+                        api_ok = query_l2b_optional_key_apis(res, now_mono_ms, aps, n_aps, cells, n_cells, out_fix);
+                        if (api_ok != 0 &&
+                            (res->dns_offline_until_mono_ms == 0ULL ||
+                             now_mono_ms >= res->dns_offline_until_mono_ms)) {
+                            api_ok = query_public_geolocate_api(res, now_mono_ms, aps, n_aps, cells, n_cells, out_fix,
+                                                                &deferred_ip, &has_deferred_ip);
+                        }
+                    } else {
+                        /* No domestic keys (or explicit provider/key override): configured provider first, then L2-B. */
+                        api_ok = query_public_geolocate_api(res, now_mono_ms, aps, n_aps, cells, n_cells, out_fix,
+                                                            &deferred_ip, &has_deferred_ip);
+                        if (api_ok != 0 &&
+                            (res->dns_offline_until_mono_ms == 0ULL ||
+                             now_mono_ms >= res->dns_offline_until_mono_ms)) {
+                            api_ok = query_l2b_optional_key_apis(res, now_mono_ms, aps, n_aps, cells, n_cells, out_fix);
+                        }
                     }
                 }
-                if (api_ok != 0) {
+                if (api_ok != 0 &&
+                    (res->dns_offline_until_mono_ms == 0ULL ||
+                     now_mono_ms >= res->dns_offline_until_mono_ms)) {
                     /* L3: Scheme-B China-direct-first IP city fallback */
                     int has_l3_cfg = (is_safe_api_key(res->cfg.tencent_ip_api_key) ||
                                       is_safe_api_key(res->cfg.amap_ip_api_key) ||
                                       (res->cfg.fallback_host[0] != '\0' && res->cfg.fallback_port != 0u));
                     if (has_l3_cfg) {
-                        api_ok = query_fallback_http_api(res, now_utc_ms, out_fix);
+                        api_ok = query_fallback_http_api(res, now_mono_ms, now_utc_ms, out_fix);
                     } else if (!tried_api) {
                         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "no_aps_cells");
                     }
@@ -5276,9 +5948,7 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
                     if (out_fix->source == DIJUN_NLP_SRC_API) {
                         update_trusted_ref(res, out_fix->latitude, out_fix->longitude, now_utc_ms);
                     }
-                    res->last_fix             = *out_fix;
-                    res->has_last_fix         = 1;
-                    res->last_resolve_mono_ms = now_mono_ms;
+                    nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
                     return 0;
                 }
             } else {
@@ -5292,19 +5962,31 @@ int dijun_nlp_resolve(DijunNlpResolver *res, uint64_t now_mono_ms, int64_t now_u
 
     if (resolve_from_anchor(res, out_fix) == 0) {
         update_trusted_ref(res, out_fix->latitude, out_fix->longitude, now_utc_ms);
-        res->last_fix             = *out_fix;
-        res->has_last_fix         = 1;
-        res->last_resolve_mono_ms = now_mono_ms;
+        nlp_save_last_fix(res, out_fix, aps, n_aps, now_mono_ms);
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "anchor");
         return 0;
     }
 
-    if (res->has_last_fix && now_mono_ms >= res->last_resolve_mono_ms &&
-        (now_mono_ms - res->last_resolve_mono_ms) <= 60000ULL) {
-        *out_fix = res->last_fix;
+    if (nlp_may_reuse_last_fix(res, aps, n_aps, now_mono_ms, out_fix)) {
         enrich_fix_altitude(res, out_fix);
         copy_str(res->last_err_stage, sizeof(res->last_err_stage), "last_fix");
         return 0;
     }
     return -1;
+}
+
+uint64_t dijun_nlp_compute_epo_backoff_ms(int fail_streak, uint32_t base_ms, uint32_t max_ms)
+{
+    uint64_t cap = (max_ms >= DIJUN_NLP_EPO_RETRY_MAX_MS)
+                       ? (uint64_t)max_ms
+                       : (uint64_t)DIJUN_NLP_EPO_RETRY_MAX_MS;
+    uint64_t b = (base_ms > 0u) ? (uint64_t)base_ms : 10000ULL;
+    if (b > cap) return cap;
+    int shift = (fail_streak < 0) ? 0 : ((fail_streak > 20) ? 20 : fail_streak);
+    uint64_t delay = b;
+    for (int i = 0; i < shift; ++i) {
+        if (delay >= cap / 2ULL) return cap;
+        delay *= 2ULL;
+    }
+    return (delay > cap) ? cap : delay;
 }

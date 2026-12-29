@@ -17,6 +17,7 @@
 #define DIJUN_VPU_CODEC_VDI_H
 
 #include "../vpu_hw_core/dijun_vpu_codec_sw.h"
+#include "../vpu_oss_bridge/dijun_vpu_oss_bridge.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -128,6 +129,9 @@ _Static_assert(OMX_EventPortSettingsChanged == 3u,
 #define OMX_IndexExtDijunLastFrameFlags         0x7F000202u
 #define OMX_IndexExtDijunSwFallbackFrames       0x7F000203u
 #define OMX_IndexExtDijunLastBackendUsed        0x7F000204u
+/* Wave C2 (CAM-S4) Additive Vendor Extension Indices (header-only, zero ABI break) */
+#define OMX_IndexExtDijunSpatialDapEncConfig         0x7F000205u
+#define OMX_IndexExtDijunThermalState           0x7F000206u
 
 /* OHOS CodecBufferType bitflags */
 #define OHOS_CODEC_BUF_TYPE_AVSHARE             0x01u
@@ -452,6 +456,24 @@ typedef struct OMX_PARAM_U32TYPE {
     OMX_U32 nU32;
 } OMX_PARAM_U32TYPE;
 
+typedef struct OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG {
+    OMX_U32 nSize;
+    OMX_U32 nVersion;
+    OMX_U32 nPortIndex;
+    OMX_U32 dyn_hdrProfile;   /* 0=off, 81=Profile 8.1 (PQ), 84=Profile 8.4 (HLG) */
+    OMX_U32 verifyCrc;     /* 1 = strict MPEG-2 CRC32 + 0x80 terminator check */
+    OMX_U32 rpuLen;        /* Optional RPU payload bytes in rpuData (0..DIJUN_VPU_MAX_RPU_BYTES) */
+    OMX_U32 reserved;
+    uint8_t rpuData[DIJUN_VPU_MAX_RPU_BYTES];
+} OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG;
+
+typedef struct OMX_EXT_DIJUN_THERMAL_STATE {
+    OMX_U32 nSize;
+    OMX_U32 nVersion;
+    OMX_U32 nPortIndex;
+    struct dijun_vpu_thermal_state_resp state;
+} OMX_EXT_DIJUN_THERMAL_STATE;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(OMX_BUFFERHEADERTYPE) == 112u, "OMX_BUFFERHEADERTYPE == 112B");
 _Static_assert(offsetof(OMX_BUFFERHEADERTYPE, nFilledLen) == 0x14u, "nFilledLen @ +0x14");
@@ -475,6 +497,8 @@ _Static_assert(offsetof(ohos_buffer_handle_full, usage) == 0x18u, "usage @ +0x18
 _Static_assert(offsetof(ohos_buffer_handle_full, phyAddr) == 0x28u, "phyAddr @ +0x28");
 _Static_assert(offsetof(ohos_buffer_handle_full, reserveFds) == 0x30u, "reserveFds @ +0x30");
 _Static_assert(offsetof(ohos_buffer_handle_full, reserveInts) == 0x34u, "reserveInts @ +0x34");
+_Static_assert(sizeof(OMX_EXT_DIJUN_THERMAL_STATE) == 52u, "OMX_EXT_DIJUN_THERMAL_STATE == 52B");
+_Static_assert(offsetof(OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG, rpuData) == 28u, "SPATIAL_DAP_ENC_CONFIG rpuData @ +28");
 #endif
 
 typedef struct OMX_COMPONENTTYPE {
@@ -530,6 +554,8 @@ void dijun_vpu_client_close(struct dijun_vpu_client *cli);
 /* Wire v1 Client RPCs (100% preserved) */
 int  dijun_vpu_client_probe(struct dijun_vpu_client *cli, struct dijun_vpu_probe_resp *out);
 int  dijun_vpu_client_alloc_dmabuf(struct dijun_vpu_client *cli, uint32_t size, int *out_fd);
+int  dijun_vpu_client_alloc_dmabuf_ex(struct dijun_vpu_client *cli, uint32_t size,
+                                      int *out_fd, uint32_t *out_heap_used);
 int  dijun_vpu_client_create_session(struct dijun_vpu_client *cli,
                                      const struct dijun_vpu_create_req *req,
                                      struct dijun_vpu_create_resp *resp);
@@ -570,6 +596,14 @@ int  dijun_vpu_client_drain_eos_v2(struct dijun_vpu_client *cli,
                                    int out_fd,
                                    struct dijun_vpu_process_resp_v2 *resp,
                                    uint8_t *out_rpu, uint32_t rpu_cap);
+int  dijun_vpu_client_set_dyn_hdr_rpu(struct dijun_vpu_client *cli,
+                                   uint32_t session_id, uint8_t profile,
+                                   int verify_crc,
+                                   const uint8_t *rpu_buf, uint32_t rpu_len,
+                                   struct dijun_vpu_set_dyn_hdr_rpu_resp *resp);
+int  dijun_vpu_client_query_thermal(struct dijun_vpu_client *cli,
+                                    uint32_t session_id,
+                                    struct dijun_vpu_thermal_state_resp *out);
 
 /* CB1 SpatialDap Vision Profile 7 Full FEL / Profile 5 / Profile 8.1 Side-Channel Helpers */
 uint32_t dijun_vpu_omx_pop_rpu(OMX_HANDLETYPE hComp, int64_t *out_pts,
@@ -590,6 +624,26 @@ OMX_U32 OMX_SetupTunnel(OMX_HANDLETYPE hOutput, OMX_U32 nPortOutput,
                         OMX_HANDLETYPE hInput, OMX_U32 nPortInput);
 OMX_U32 OMX_GetContentPipe(OMX_HANDLETYPE *hPipe, OMX_STRING szURI);
 struct CodecJpegHwi *GetCodecJpegHwi(void);
+
+/* P3-1B Reversible OSS VPU Still-Image & Sanitized Telemetry VDI Exports */
+int  dijun_vpu_vdi_get_engine_status(char *out_buf, size_t out_cap);
+int  dijun_vpu_vdi_still_jpeg_decode(const uint8_t *jpeg_data, size_t jpeg_len,
+                                     const struct dijun_vpu_oss_jpeg_dec_req *req,
+                                     uint8_t **out_pix, size_t *out_pix_len,
+                                     struct dijun_vpu_oss_jpeg_dec_meta *out_meta);
+int  dijun_vpu_vdi_still_jpeg_encode(const uint8_t *raw_in, size_t raw_in_len,
+                                     const struct dijun_vpu_oss_jpeg_enc_req *req,
+                                     uint8_t **out_jpeg, size_t *out_jpeg_len,
+                                     struct dijun_vpu_oss_jpeg_enc_meta *out_meta);
+int  dijun_vpu_vdi_still_heif_decode(const uint8_t *heif_data, size_t heif_len,
+                                     const struct dijun_vpu_oss_heif_dec_req *req,
+                                     uint8_t **out_pix, size_t *out_pix_len,
+                                     struct dijun_vpu_oss_heif_dec_meta *out_meta);
+int  dijun_vpu_vdi_still_heif_encode(const uint8_t *raw_in, size_t raw_in_len,
+                                     const struct dijun_vpu_oss_heif_enc_req *req,
+                                     uint8_t **out_heif, size_t *out_heif_len,
+                                     struct dijun_vpu_oss_heif_enc_meta *out_meta);
+void dijun_vpu_vdi_still_free(void *ptr);
 
 #ifdef __cplusplus
 }

@@ -60,6 +60,27 @@ struct gk_pin_record {
 static struct gk_pin_record g_pin_rec;
 static uint64_t g_next_pin_tid = 0x50494E0000000001ULL;
 
+/* RAM-only, TTL-bounded verified PIN session used solely by dijun_gk_mint_fp_hat()
+ * to request a ta_challenge-bound hardware HardwareAuthToken via gk1_verify() on the
+ * existing uid=100 slot without ever calling gk1_enroll() or touching disk. */
+#define DIJUN_GK_HAT_SESSION_ENROLL_TTL_MS 300000ULL /* 5 min */
+#define DIJUN_GK_HAT_SESSION_RESET_TTL_MS  600000ULL /* 10 min */
+
+struct gk_verified_session {
+    bool     valid;
+    uint32_t uid;
+    uint64_t template_id;
+    uint64_t verified_mono_ms;
+    uint32_t handle_len;
+    uint32_t handle_crc32;
+    uint32_t secret_len;
+    uint8_t  secret[64];
+};
+
+static struct gk_verified_session g_gk_hat_session;
+static uint64_t g_bio_state_gen = 0ULL;
+static bool     g_broker_active = false;
+
 /* Goodix Ultrasonic Fingerprint state */
 #define DIJUN_MAX_FP_TEMPLATES 5
 struct fp_template_rec {
@@ -156,6 +177,63 @@ struct bio_sealed_disk_hdr {
 static void wipe_mem(void *p, size_t n);
 static uint64_t monotonic_ms(void);
 
+static uint32_t bio_crc32(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0u) {
+        return 0u;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static bool bio_bytes_nonzero(const uint8_t *p, size_t n)
+{
+    if (!p || n == 0u) {
+        return false;
+    }
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        acc |= p[i];
+    }
+    return acc != 0u;
+}
+
+static void gk_hat_session_clear_locked(void)
+{
+    wipe_mem(&g_gk_hat_session, sizeof(g_gk_hat_session));
+}
+
+static void gk_hat_session_record_locked(uint32_t uid,
+                                         uint64_t template_id,
+                                         uint32_t handle_len,
+                                         uint32_t handle_crc32,
+                                         const uint8_t *secret,
+                                         uint32_t secret_len)
+{
+    wipe_mem(&g_gk_hat_session, sizeof(g_gk_hat_session));
+    if (!secret || secret_len == 0u || secret_len > sizeof(g_gk_hat_session.secret) ||
+        handle_len == 0u) {
+        return;
+    }
+    g_gk_hat_session.valid            = true;
+    g_gk_hat_session.uid              = uid;
+    g_gk_hat_session.template_id      = template_id;
+    g_gk_hat_session.verified_mono_ms = monotonic_ms();
+    g_gk_hat_session.handle_len       = handle_len;
+    g_gk_hat_session.handle_crc32     = handle_crc32;
+    g_gk_hat_session.secret_len       = secret_len;
+    memcpy(g_gk_hat_session.secret, secret, secret_len);
+}
+
+static void gk_hat_broker_ensure_registered(void);
+
 DIJUN_STATIC_ASSERT(offsetof(struct bio_persist_blob, pin_uid) == 104,
                     "bio_persist_blob layout must stay 100% binary compatible with live DJBW v2");
 
@@ -246,6 +324,7 @@ static uint32_t bio_load_wait_budget_ms(void)
 static bool save_bio_state_disk_locked(bool nonblock)
 {
     if (g_bio_state_dir[0] == '\0') {
+        __atomic_add_fetch(&g_bio_state_gen, 1ULL, __ATOMIC_ACQ_REL);
         return true;
     }
     if (!nonblock && !dijun_crypto_hw_is_ready()) {
@@ -349,6 +428,7 @@ static bool save_bio_state_disk_locked(bool nonblock)
             if (rename(tmp, path) == 0) {
                 persisted = true;
                 __atomic_store_n(&g_bio_has_disk_state, true, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&g_bio_state_gen, 1ULL, __ATOMIC_ACQ_REL);
             } else {
                 unlink(tmp);
             }
@@ -529,11 +609,13 @@ static bool load_bio_state_disk_locked(bool nonblock, bool *out_busy, int *out_d
                         if (g_fp_tmpls[i].valid) fp_cnt++;
                     }
                     uint32_t pin_enr = g_pin_rec.enrolled ? 1u : 0u;
+                    gk_hat_session_clear_locked();
                     pthread_mutex_unlock(&g_fp_mu);
                     pthread_mutex_unlock(&g_gk_mu);
                     wipe_mem(&v1, sizeof(v1));
                     __atomic_store_n(&g_bio_disk_err, DIJUN_BIO_DISK_ERR_OK, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_bio_state_synced, true, __ATOMIC_RELEASE);
+                    __atomic_add_fetch(&g_bio_state_gen, 1ULL, __ATOMIC_ACQ_REL);
                     /* Re-seal under hardware MiTEE KeyMint V3 hw_wrap.km3blob */
                     (void)save_bio_state_disk_locked(nonblock);
                     if (out_disk_err) *out_disk_err = DIJUN_BIO_DISK_ERR_OK;
@@ -659,11 +741,13 @@ static bool load_bio_state_disk_locked(bool nonblock, bool *out_busy, int *out_d
         if (g_fp_tmpls[i].valid) fp_cnt++;
     }
     uint32_t pin_enr = g_pin_rec.enrolled ? 1u : 0u;
+    gk_hat_session_clear_locked();
     pthread_mutex_unlock(&g_fp_mu);
     pthread_mutex_unlock(&g_gk_mu);
     wipe_mem(&b, sizeof(b));
     __atomic_store_n(&g_bio_disk_err, DIJUN_BIO_DISK_ERR_OK, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bio_state_synced, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_bio_state_gen, 1ULL, __ATOMIC_ACQ_REL);
     if (out_disk_err) *out_disk_err = DIJUN_BIO_DISK_ERR_OK;
     if (out_pin_enr) *out_pin_enr = pin_enr;
     if (out_fp_cnt) *out_fp_cnt = fp_cnt;
@@ -690,6 +774,18 @@ void dijun_hal_test_advance_clock_ms(uint64_t delta_ms)
 void dijun_hal_test_reset_clock(void)
 {
     __atomic_store_n(&g_test_mono_offset_ms, 0ULL, __ATOMIC_RELEASE);
+}
+
+uint64_t dijun_hal_test_get_bio_state_gen(void)
+{
+    return __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+}
+
+void dijun_hal_test_corrupt_pin_handle_len(uint32_t bad_len)
+{
+    pthread_mutex_lock(&g_gk_mu);
+    g_pin_rec.gk_handle_len = bad_len;
+    pthread_mutex_unlock(&g_gk_mu);
 }
 #endif
 
@@ -908,6 +1004,8 @@ int dijun_hal_global_init(const char *state_dir, struct dijun_hal_probe_state *o
     memset(&g_pin_rec, 0, sizeof(g_pin_rec));
     g_pin_rec.remain_attempts = 5;
     dijun_crypto_rand_bytes(g_pin_rec.executor_pub_key, sizeof(g_pin_rec.executor_pub_key));
+    gk_hat_session_clear_locked();
+    __atomic_store_n(&g_bio_state_gen, 0ULL, __ATOMIC_RELEASE);
 
     memset(g_fp_tmpls, 0, sizeof(g_fp_tmpls));
     memset(&g_fp_op, 0, sizeof(g_fp_op));
@@ -943,6 +1041,8 @@ int dijun_hal_global_init(const char *state_dir, struct dijun_hal_probe_state *o
     }
     pthread_mutex_unlock(&g_bio_disk_mu);
     pthread_mutex_unlock(&g_gk_op_mu);
+    __atomic_store_n(&g_broker_active, true, __ATOMIC_RELEASE);
+    gk_hat_broker_ensure_registered();
     dijun_sec_diag_log_event("bio", "INIT", (init_derr == DIJUN_BIO_DISK_ERR_CORRUPT) ? -EBADMSG : 0,
                              0u, pin_enr, fp_cnt, fp_present,
                              bio_loaded ? "loaded"
@@ -953,11 +1053,14 @@ int dijun_hal_global_init(const char *state_dir, struct dijun_hal_probe_state *o
 
 void dijun_hal_global_cleanup(void)
 {
+    __atomic_store_n(&g_broker_active, false, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_gk_op_mu);
     pthread_mutex_lock(&g_bio_disk_mu);
     pthread_mutex_lock(&g_gk_mu);
     pthread_mutex_lock(&g_fp_mu);
     wipe_mem(&g_pin_rec, sizeof(g_pin_rec));
+    gk_hat_session_clear_locked();
+    __atomic_store_n(&g_bio_state_gen, 0ULL, __ATOMIC_RELEASE);
     wipe_mem(g_fp_tmpls, sizeof(g_fp_tmpls));
     wipe_mem(&g_fp_op, sizeof(g_fp_op));
     __atomic_store_n(&g_fp_active_op_cnt, 0u, __ATOMIC_RELEASE);
@@ -1007,6 +1110,581 @@ static void fp_sign_local_auth_token(struct dijun_hw_auth_token *tok)
                                    tok->hmac);
 }
 
+int32_t dijun_gk_mint_fp_hat(uint32_t user_id,
+                             uint64_t ta_challenge,
+                             struct gk1_hw_auth_token *out_hat)
+{
+    if (!out_hat) {
+        return -EINVAL;
+    }
+    memset(out_hat, 0, sizeof(*out_hat));
+    uint32_t eff_uid = user_id ? user_id : 100u;
+    if (!gk1_is_online()) {
+        char det[192];
+        uint64_t gen = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+        snprintf(det, sizeof(det),
+                 "gk_offline uid=%u vrc=-11 handle_len=0 handle_crc32=0x00000000 "
+                 "pin_blob_len=0 pin_blob_crc32=0x00000000 bio_state_gen=%llu",
+                 eff_uid, (unsigned long long)gen);
+        dijun_sec_diag_log_event_ex("gk", "MINT_FP_HAT", -11, eff_uid, 0u, 0u, 0u, det, false, true);
+        return -11;
+    }
+
+    ensure_bio_state_loaded_timed(false, 0u);
+    int32_t uerr = bio_state_unsynced_err();
+    if (uerr != 0) {
+        char det[192];
+        uint64_t gen = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+        snprintf(det, sizeof(det),
+                 "%s uid=%u vrc=%d handle_len=0 handle_crc32=0x00000000 "
+                 "pin_blob_len=0 pin_blob_crc32=0x00000000 bio_state_gen=%llu",
+                 (uerr == -EBADMSG) ? "bio_state_corrupt" : "bio_state_deferred",
+                 eff_uid, uerr, (unsigned long long)gen);
+        dijun_sec_diag_log_event_ex("gk", "MINT_FP_HAT", uerr, eff_uid, 0u, 0u, 0u, det, false, true);
+        return uerr;
+    }
+
+    uint32_t snap_uid = 0u;
+    uint8_t  snap_handle[sizeof(g_pin_rec.gk_handle)];
+    uint32_t snap_handle_len = 0u;
+    uint8_t  snap_secret[sizeof(g_gk_hat_session.secret)];
+    uint32_t snap_secret_len = 0u;
+    uint64_t cur_gen = 0ULL;
+    const char *reject_reason = NULL;
+    int32_t reject_rc = 0;
+
+    pthread_mutex_lock(&g_gk_op_mu);
+    pthread_mutex_lock(&g_gk_mu);
+    (void)refresh_pin_lockout_locked();
+    cur_gen = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+    uint32_t raw_hlen = g_pin_rec.gk_handle_len;
+    uint32_t diag_hlen = (raw_hlen <= sizeof(g_pin_rec.gk_handle))
+                         ? raw_hlen
+                         : (uint32_t)sizeof(g_pin_rec.gk_handle);
+    if (!g_pin_rec.enrolled || raw_hlen == 0u || raw_hlen > sizeof(g_pin_rec.gk_handle)) {
+        reject_reason = "no_pin_enrolled";
+        reject_rc = -ENOENT;
+    } else if (g_pin_rec.uid != eff_uid && !(eff_uid == 100u && g_pin_rec.uid == 0u)) {
+        reject_reason = "uid_mismatch";
+        reject_rc = -EACCES;
+    } else if (g_pin_rec.remain_attempts <= 0 || g_pin_rec.lockout_duration_ms > 0) {
+        gk_hat_session_clear_locked();
+        reject_reason = "pin_locked";
+        reject_rc = -EACCES;
+    } else {
+        uint32_t cur_hcrc = bio_crc32(g_pin_rec.gk_handle, raw_hlen);
+        if (!g_gk_hat_session.valid ||
+            g_gk_hat_session.uid != g_pin_rec.uid ||
+            g_gk_hat_session.template_id != g_pin_rec.template_id ||
+            g_gk_hat_session.handle_len != raw_hlen ||
+            g_gk_hat_session.handle_crc32 != cur_hcrc ||
+            g_gk_hat_session.secret_len == 0u ||
+            g_gk_hat_session.secret_len > sizeof(g_gk_hat_session.secret)) {
+            reject_reason = "no_verified_session";
+            reject_rc = -EACCES;
+        } else {
+            uint64_t now = monotonic_ms();
+            uint64_t ttl = (ta_challenge == 0ULL)
+                           ? DIJUN_GK_HAT_SESSION_RESET_TTL_MS
+                           : DIJUN_GK_HAT_SESSION_ENROLL_TTL_MS;
+            if (now < g_gk_hat_session.verified_mono_ms) {
+                gk_hat_session_clear_locked();
+                reject_reason = "session_clock_skew";
+                reject_rc = -EACCES;
+            } else {
+                uint64_t age = now - g_gk_hat_session.verified_mono_ms;
+                if (age > DIJUN_GK_HAT_SESSION_RESET_TTL_MS) {
+                    /* Wipe RAM session only after the full 600s reset_lockout window expires. */
+                    gk_hat_session_clear_locked();
+                    reject_reason = "session_expired";
+                    reject_rc = -EACCES;
+                } else if (age > ttl) {
+                    /* 300s enroll window expired; preserve RAM session for 600s reset_lockout. */
+                    reject_reason = "enroll_session_expired";
+                    reject_rc = -EACCES;
+                } else {
+                    snap_uid = g_pin_rec.uid;
+                    snap_handle_len = raw_hlen;
+                    memcpy(snap_handle, g_pin_rec.gk_handle, snap_handle_len);
+                    snap_secret_len = g_gk_hat_session.secret_len;
+                    memcpy(snap_secret, g_gk_hat_session.secret, snap_secret_len);
+                }
+            }
+        }
+    }
+    uint32_t diag_hcrc = bio_crc32(g_pin_rec.gk_handle, diag_hlen);
+    pthread_mutex_unlock(&g_gk_mu);
+
+    if (reject_rc != 0) {
+        pthread_mutex_unlock(&g_gk_op_mu);
+        char det[224];
+        snprintf(det, sizeof(det),
+                 "%s uid=%u vrc=%d handle_len=%u handle_crc32=0x%08x "
+                 "pin_blob_len=0 pin_blob_crc32=0x00000000 bio_state_gen=%llu",
+                 reject_reason, eff_uid, reject_rc, diag_hlen, diag_hcrc,
+                 (unsigned long long)cur_gen);
+        dijun_sec_diag_log_event_ex("gk", "MINT_FP_HAT", reject_rc, eff_uid, 0u, 0u, 0u,
+                                    det, false, true);
+        return reject_rc;
+    }
+
+    uint32_t h_crc = bio_crc32(snap_handle, snap_handle_len);
+    uint32_t p_crc = bio_crc32(snap_secret, snap_secret_len);
+
+    /* Strictly READ-ONLY gk1_verify() on the existing enrolled uid slot; NEVER call gk1_enroll()! */
+    struct gk1_verify_res vres;
+    memset(&vres, 0, sizeof(vres));
+    int32_t vrc = gk1_verify((int32_t)snap_uid, (int64_t)ta_challenge,
+                             snap_handle, snap_handle_len,
+                             snap_secret, snap_secret_len, &vres);
+    wipe_mem(snap_handle, sizeof(snap_handle));
+    wipe_mem(snap_secret, sizeof(snap_secret));
+
+    int32_t out_rc = 0;
+    const char *tag = "ok";
+    if (vrc < 0) {
+        out_rc = -11;
+        tag = "gk_ipc_fail";
+    } else if ((vres.status_code != GK1_STATUS_OK && vres.status_code != GK1_STATUS_REENROLL) ||
+               !vres.has_auth_token) {
+        pthread_mutex_lock(&g_gk_mu);
+        gk_hat_session_clear_locked();
+        pthread_mutex_unlock(&g_gk_mu);
+        out_rc = -EACCES;
+        tag = "gk_verify_fail";
+    } else if ((uint64_t)vres.auth_token.challenge != ta_challenge ||
+               !bio_bytes_nonzero(vres.auth_token.mac, sizeof(vres.auth_token.mac)) ||
+               memcmp(vres.auth_token.mac, "DJFFW4", 6u) == 0 ||
+               memcmp(vres.auth_token.mac, "DJPFW4", 6u) == 0) {
+        out_rc = -EACCES;
+        tag = "hat_invalid";
+    } else {
+        *out_hat = vres.auth_token;
+    }
+    wipe_mem(&vres, sizeof(vres));
+    pthread_mutex_unlock(&g_gk_op_mu);
+
+    char det[256];
+    snprintf(det, sizeof(det),
+             "%s uid=%u vrc=%d gk_st=%d handle_len=%u handle_crc32=0x%08x "
+             "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+             tag, snap_uid, vrc, (out_rc == 0) ? 0 : -1,
+             snap_handle_len, h_crc, snap_secret_len, p_crc,
+             (unsigned long long)cur_gen);
+    dijun_sec_diag_log_event_ex("gk", "MINT_FP_HAT", out_rc, snap_uid,
+                                (ta_challenge != 0ULL) ? 1u : 0u, snap_handle_len, 0u,
+                                det, false, true);
+    return out_rc;
+}
+
+DIJUN_STATIC_ASSERT(EBADMSG == 74, "EBADMSG must equal 74 for STATUS_UNKNOWN_TRANSACTION / bad opcode");
+
+typedef struct AIBinder AIBinder;
+typedef struct AIBinder_Class AIBinder_Class;
+typedef struct AParcel AParcel;
+typedef struct AStatus AStatus;
+typedef int32_t gk_binder_status_t;
+typedef uint32_t gk_tx_code_t;
+
+struct gk_broker_bnd_api {
+    void *dl;
+    AIBinder_Class *(*classDefine)(const char *desc,
+                                   void *(*onCreate)(void *),
+                                   void (*onDestroy)(void *),
+                                   gk_binder_status_t (*onTransact)(AIBinder *, gk_tx_code_t,
+                                                                    const AParcel *, AParcel *));
+    AIBinder *(*binderNew)(const AIBinder_Class *clazz, void *args);
+    void (*markVintfStability)(AIBinder *binder);
+    void (*decStrong)(AIBinder *binder);
+    gk_binder_status_t (*addService)(AIBinder *binder, const char *instance);
+    bool (*setMaxThreads)(uint32_t numThreads);
+    void (*startThreadPool)(void);
+    uid_t (*getCallingUid)(void);
+    pid_t (*getCallingPid)(void);
+    gk_binder_status_t (*readInt32)(const AParcel *p, int32_t *v);
+    gk_binder_status_t (*readInt64)(const AParcel *p, int64_t *v);
+    gk_binder_status_t (*writeInt32)(AParcel *p, int32_t v);
+    gk_binder_status_t (*writeInt64)(AParcel *p, int64_t v);
+    gk_binder_status_t (*writeByteArray)(AParcel *p, const int8_t *data, int32_t length);
+    gk_binder_status_t (*writeStatusHeader)(AParcel *p, const AStatus *status);
+    AStatus *(*statusNewOk)(void);
+    AStatus *(*statusFromServiceSpecific)(int32_t err);
+    void (*statusDelete)(AStatus *status);
+};
+
+static pthread_mutex_t g_broker_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct gk_broker_bnd_api g_broker_bnd;
+static AIBinder_Class *g_broker_cls = NULL;
+static AIBinder *g_broker_binder = NULL;
+static bool g_broker_registered = false;
+static bool g_broker_pool_started = false;
+
+#ifdef DIJUN_HOST_TEST_BUILD
+static bool g_broker_test_api_installed = false;
+static struct gk_broker_bnd_api g_broker_test_api;
+static char g_broker_test_proc_root[256] = "";
+static ssize_t (*g_broker_test_read_fn)(int fd, void *buf, size_t n) = NULL;
+#endif
+
+static void *broker_on_create(void *args) { return args; }
+static void broker_on_destroy(void *userData) { (void)userData; }
+
+static ssize_t broker_do_read(int fd, void *buf, size_t n)
+{
+#ifdef DIJUN_HOST_TEST_BUILD
+    ssize_t (*fn)(int, void *, size_t) = __atomic_load_n(&g_broker_test_read_fn, __ATOMIC_ACQUIRE);
+    if (fn) {
+        return fn(fd, buf, n);
+    }
+#endif
+    return read(fd, buf, n);
+}
+
+static bool broker_read_proc_text(pid_t pid, const char *leaf, char *buf, size_t cap)
+{
+    if (pid <= 1 || !leaf || !buf || cap < 2u) {
+        return false;
+    }
+    const char *proc_root = "/proc";
+#ifdef DIJUN_HOST_TEST_BUILD
+    pthread_mutex_lock(&g_broker_mu);
+    char root_copy[256];
+    snprintf(root_copy, sizeof(root_copy), "%s",
+             g_broker_test_proc_root[0] ? g_broker_test_proc_root : "/proc");
+    pthread_mutex_unlock(&g_broker_mu);
+    proc_root = root_copy;
+#endif
+    char path[320];
+    int pn = snprintf(path, sizeof(path), "%s/%d/%s", proc_root, (int)pid, leaf);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) {
+        return false;
+    }
+    int fd = -1;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        buf[0] = '\0';
+        return false;
+    }
+    size_t total = 0u;
+    while (total < cap - 1u) {
+        ssize_t n = broker_do_read(fd, buf + total, cap - 1u - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            buf[0] = '\0';
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    if (total == 0u) {
+        buf[0] = '\0';
+        return false;
+    }
+    buf[total] = '\0';
+    return true;
+}
+
+static bool broker_cmdline_is_allowed_caller(const char *argv0)
+{
+    if (!argv0 || !argv0[0]) {
+        return false;
+    }
+    const char *base = strrchr(argv0, '/');
+    const char *name = base ? (base + 1) : argv0;
+    return strcmp(name, "dijun_fp_sidecar_bridge") == 0 ||
+           strcmp(name, "dijun_misa_probe") == 0;
+}
+
+static bool broker_authorize_caller_prod(uint32_t *out_uid, int32_t *out_pid)
+{
+    uid_t cuid = g_broker_bnd.getCallingUid ? g_broker_bnd.getCallingUid() : (uid_t)-1;
+    pid_t cpid = g_broker_bnd.getCallingPid ? g_broker_bnd.getCallingPid() : -1;
+    if (out_uid) *out_uid = (uint32_t)cuid;
+    if (out_pid) *out_pid = (int32_t)cpid;
+    if (cuid != 0u || cpid <= 1) {
+        return false;
+    }
+    /* In Sidecar Enforcing=1, kernel SELinux already enforces that only dijun_sidecar_domain
+     * peers can reach this binder and that dijun_sidecar_bridge can open /proc/<cpid>/cmdline
+     * without triggering process::getattr (which /proc/<cpid>/attr/current would require).
+     * Reject truncated argv[0] that fills the buffer without an embedded NUL terminator. */
+    char cmdline[256];
+    if (!broker_read_proc_text(cpid, "cmdline", cmdline, sizeof(cmdline))) {
+        return false;
+    }
+    if (strlen(cmdline) >= sizeof(cmdline) - 1u) {
+        return false;
+    }
+    return broker_cmdline_is_allowed_caller(cmdline);
+}
+
+static gk_binder_status_t broker_write_err_status(AParcel *out, int32_t err)
+{
+    if (!out || !g_broker_bnd.statusFromServiceSpecific ||
+        !g_broker_bnd.writeStatusHeader || !g_broker_bnd.statusDelete) {
+        return -EINVAL;
+    }
+    AStatus *st = g_broker_bnd.statusFromServiceSpecific(err);
+    if (!st) {
+        return -ENOMEM;
+    }
+    gk_binder_status_t rc = g_broker_bnd.writeStatusHeader(out, st);
+    g_broker_bnd.statusDelete(st);
+    return rc;
+}
+
+static gk_binder_status_t broker_on_transact(AIBinder *binder,
+                                             gk_tx_code_t code,
+                                             const AParcel *in,
+                                             AParcel *out)
+{
+    (void)binder;
+    if (code != DIJUN_GK_HAT_BROKER_TX_MINT) {
+        return -EBADMSG; /* -74: explicit unknown transaction / bad message */
+    }
+    if (!out) {
+        return -EINVAL;
+    }
+    if (!__atomic_load_n(&g_broker_active, __ATOMIC_ACQUIRE)) {
+        return broker_write_err_status(out, -ENODEV);
+    }
+    uint32_t cuid = 0u;
+    int32_t cpid = -1;
+    if (!broker_authorize_caller_prod(&cuid, &cpid)) {
+        dijun_sec_diag_log_event_ex("gk", "MINT_FP_HAT_DENY", -EPERM,
+                                    cuid, (uint32_t)(cpid > 0 ? cpid : 0), 0u, 0u,
+                                    "unauth_caller", false, true);
+        return broker_write_err_status(out, -EPERM);
+    }
+    int32_t req_uid = 0;
+    int64_t ta_chal = 0;
+    if (!in ||
+        g_broker_bnd.readInt32(in, &req_uid) != 0 ||
+        g_broker_bnd.readInt64(in, &ta_chal) != 0 ||
+        req_uid < 0) {
+        return broker_write_err_status(out, -EINVAL);
+    }
+    struct gk1_hw_auth_token hat;
+    memset(&hat, 0, sizeof(hat));
+    int32_t mrc = dijun_gk_mint_fp_hat((uint32_t)req_uid, (uint64_t)ta_chal, &hat);
+    if (mrc != 0) {
+        wipe_mem(&hat, sizeof(hat));
+        return broker_write_err_status(out, mrc);
+    }
+    AStatus *ok = g_broker_bnd.statusNewOk();
+    if (!ok) {
+        wipe_mem(&hat, sizeof(hat));
+        return -ENOMEM;
+    }
+    gk_binder_status_t wrc = g_broker_bnd.writeStatusHeader(out, ok);
+    g_broker_bnd.statusDelete(ok);
+    if (wrc == 0) {
+        if (g_broker_bnd.writeInt32(out, 1) != 0 ||
+            g_broker_bnd.writeInt64(out, hat.challenge) != 0 ||
+            g_broker_bnd.writeInt64(out, hat.user_id) != 0 ||
+            g_broker_bnd.writeInt64(out, hat.authenticator_id) != 0 ||
+            g_broker_bnd.writeInt32(out, hat.authenticator_type) != 0 ||
+            g_broker_bnd.writeInt64(out, hat.timestamp_ms) != 0 ||
+            g_broker_bnd.writeByteArray(out, (const int8_t *)hat.mac, 32) != 0) {
+            wrc = -EIO;
+        }
+    }
+    wipe_mem(&hat, sizeof(hat));
+    return wrc;
+}
+
+#ifndef DIJUN_HOST_TEST_BUILD
+static bool broker_load_sym(void *dl, const char *name, void **out, bool required)
+{
+    void *p = dlsym(dl, name);
+    if (!p && required) {
+        return false;
+    }
+    *out = p;
+    return true;
+}
+#endif
+
+static void gk_hat_broker_ensure_registered(void)
+{
+    if (__atomic_load_n(&g_broker_registered, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    pthread_mutex_lock(&g_broker_mu);
+    if (__atomic_load_n(&g_broker_registered, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_broker_mu);
+        return;
+    }
+#ifdef DIJUN_HOST_TEST_BUILD
+    if (!g_broker_test_api_installed) {
+        pthread_mutex_unlock(&g_broker_mu);
+        return;
+    }
+    if (!g_broker_bnd.classDefine) {
+        g_broker_bnd = g_broker_test_api;
+    }
+#else
+    if (!g_broker_bnd.dl) {
+        void *dl = dlopen("/system/lib64/libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        if (!dl) {
+            dl = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        }
+        if (!dl) {
+            pthread_mutex_unlock(&g_broker_mu);
+            return;
+        }
+        struct gk_broker_bnd_api api;
+        memset(&api, 0, sizeof(api));
+        api.dl = dl;
+        bool ok = true;
+        ok &= broker_load_sym(dl, "AIBinder_Class_define", (void **)&api.classDefine, true);
+        ok &= broker_load_sym(dl, "AIBinder_new", (void **)&api.binderNew, true);
+        /* Do NOT load or invoke AIBinder_markVintfStability for internal Sidecar broker:
+         * OS4 servicemanager enforces Stability::requiresVintfDeclaration() == true whenever
+         * stability == VINTF (0x3f), rejecting addService() unless declared in a VINTF XML
+         * manifest. Leaving internal local/compilation-unit stability avoids VINTF rejection
+         * while both dijun_sec_fp_bridge and dijun_fp_sidecar_bridge link the same
+         * /system/lib64/libbinder_ndk.so inside Sidecar. */
+        api.markVintfStability = NULL;
+        ok &= broker_load_sym(dl, "AIBinder_decStrong", (void **)&api.decStrong, true);
+        ok &= broker_load_sym(dl, "AServiceManager_addService", (void **)&api.addService, true);
+        ok &= broker_load_sym(dl, "ABinderProcess_setThreadPoolMaxThreadCount", (void **)&api.setMaxThreads, false);
+        ok &= broker_load_sym(dl, "ABinderProcess_startThreadPool", (void **)&api.startThreadPool, true);
+        ok &= broker_load_sym(dl, "AIBinder_getCallingUid", (void **)&api.getCallingUid, true);
+        ok &= broker_load_sym(dl, "AIBinder_getCallingPid", (void **)&api.getCallingPid, true);
+        ok &= broker_load_sym(dl, "AParcel_readInt32", (void **)&api.readInt32, true);
+        ok &= broker_load_sym(dl, "AParcel_readInt64", (void **)&api.readInt64, true);
+        ok &= broker_load_sym(dl, "AParcel_writeInt32", (void **)&api.writeInt32, true);
+        ok &= broker_load_sym(dl, "AParcel_writeInt64", (void **)&api.writeInt64, true);
+        ok &= broker_load_sym(dl, "AParcel_writeByteArray", (void **)&api.writeByteArray, true);
+        ok &= broker_load_sym(dl, "AParcel_writeStatusHeader", (void **)&api.writeStatusHeader, true);
+        ok &= broker_load_sym(dl, "AStatus_newOk", (void **)&api.statusNewOk, true);
+        ok &= broker_load_sym(dl, "AStatus_fromServiceSpecificError", (void **)&api.statusFromServiceSpecific, true);
+        ok &= broker_load_sym(dl, "AStatus_delete", (void **)&api.statusDelete, true);
+        if (!ok) {
+            pthread_mutex_unlock(&g_broker_mu);
+            dijun_sec_diag_log_event_ex("gk", "BROKER_INIT", -ENOENT, 0u, 0u, 0u, 0u,
+                                        "binder_syms_missing", false, true);
+            return;
+        }
+        g_broker_bnd = api;
+    }
+#endif
+    if (!g_broker_pool_started) {
+        if (g_broker_bnd.setMaxThreads) {
+            (void)g_broker_bnd.setMaxThreads(2u);
+        }
+        if (g_broker_bnd.startThreadPool) {
+            g_broker_bnd.startThreadPool();
+        }
+        g_broker_pool_started = true;
+    }
+    if (!g_broker_cls && g_broker_bnd.classDefine) {
+        g_broker_cls = g_broker_bnd.classDefine(DIJUN_GK_HAT_BROKER_DESC,
+                                                broker_on_create,
+                                                broker_on_destroy,
+                                                broker_on_transact);
+    }
+    if (g_broker_cls && !g_broker_binder && g_broker_bnd.binderNew) {
+        /* Internal Sidecar service (dijun.internal.IGkHatBroker/default): intentionally
+         * NOT marked VINTF-stable so servicemanager registers it without a VINTF manifest
+         * entry while SELinux dijun_sidecar_domain + caller PID cmdline gate access. */
+        g_broker_binder = g_broker_bnd.binderNew(g_broker_cls, NULL);
+    }
+    if (g_broker_binder && g_broker_bnd.addService) {
+        gk_binder_status_t arc = g_broker_bnd.addService(g_broker_binder, DIJUN_GK_HAT_BROKER_INSTANCE);
+        if (arc == 0) {
+            __atomic_store_n(&g_broker_registered, true, __ATOMIC_RELEASE);
+            dijun_sec_diag_log_event_ex("gk", "BROKER_REG", 0, 0u, 0u, 0u, 0u, "ok", false, true);
+        } else {
+            dijun_sec_diag_log_event_ex("gk", "BROKER_REG", arc, 0u, 0u, 0u, 0u, "add_service_fail", false, true);
+        }
+    }
+    pthread_mutex_unlock(&g_broker_mu);
+}
+
+#ifdef DIJUN_HOST_TEST_BUILD
+void dijun_gk_hat_broker_set_test_binder_api(const struct dijun_gk_broker_test_binder_api *api)
+{
+    pthread_mutex_lock(&g_broker_mu);
+    if (g_broker_binder && g_broker_bnd.decStrong) {
+        g_broker_bnd.decStrong(g_broker_binder);
+    }
+    g_broker_binder = NULL;
+    g_broker_cls = NULL;
+    g_broker_pool_started = false;
+    __atomic_store_n(&g_broker_registered, false, __ATOMIC_RELEASE);
+    memset(&g_broker_bnd, 0, sizeof(g_broker_bnd));
+    memset(&g_broker_test_api, 0, sizeof(g_broker_test_api));
+    g_broker_test_api_installed = false;
+    if (api) {
+        g_broker_test_api.classDefine = api->classDefine;
+        g_broker_test_api.binderNew = api->binderNew;
+        g_broker_test_api.markVintfStability = api->markVintfStability;
+        g_broker_test_api.decStrong = api->decStrong;
+        g_broker_test_api.addService = api->addService;
+        g_broker_test_api.setMaxThreads = api->setMaxThreads;
+        g_broker_test_api.startThreadPool = api->startThreadPool;
+        g_broker_test_api.getCallingUid = api->getCallingUid;
+        g_broker_test_api.getCallingPid = api->getCallingPid;
+        g_broker_test_api.readInt32 = api->readInt32;
+        g_broker_test_api.readInt64 = api->readInt64;
+        g_broker_test_api.writeInt32 = api->writeInt32;
+        g_broker_test_api.writeInt64 = api->writeInt64;
+        g_broker_test_api.writeByteArray = api->writeByteArray;
+        g_broker_test_api.writeStatusHeader = api->writeStatusHeader;
+        g_broker_test_api.statusNewOk = api->statusNewOk;
+        g_broker_test_api.statusFromServiceSpecific = api->statusFromServiceSpecific;
+        g_broker_test_api.statusDelete = api->statusDelete;
+        g_broker_test_api_installed = true;
+    }
+    pthread_mutex_unlock(&g_broker_mu);
+}
+
+void dijun_gk_hat_broker_set_test_proc_root(const char *proc_root)
+{
+    pthread_mutex_lock(&g_broker_mu);
+    if (proc_root && proc_root[0]) {
+        snprintf(g_broker_test_proc_root, sizeof(g_broker_test_proc_root), "%s", proc_root);
+    } else {
+        g_broker_test_proc_root[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_broker_mu);
+}
+
+void dijun_gk_hat_broker_set_test_read_fn(ssize_t (*fn)(int fd, void *buf, size_t n))
+{
+    __atomic_store_n(&g_broker_test_read_fn, fn, __ATOMIC_RELEASE);
+}
+
+int32_t dijun_gk_hat_broker_test_mint(uint32_t caller_uid,
+                                      int32_t caller_pid,
+                                      bool enforce_caller_auth,
+                                      uint32_t user_id,
+                                      uint64_t ta_challenge,
+                                      struct gk1_hw_auth_token *out_hat)
+{
+    if (!__atomic_load_n(&g_broker_active, __ATOMIC_ACQUIRE)) {
+        return -ENODEV;
+    }
+    if (enforce_caller_auth && (caller_uid != 0u || caller_pid <= 1)) {
+        dijun_sec_diag_log_event_ex("gk", "MINT_FP_HAT_DENY", -EPERM,
+                                    caller_uid, (uint32_t)(caller_pid > 0 ? caller_pid : 0),
+                                    0u, 0u, "unauth_caller", false, true);
+        return -EPERM;
+    }
+    return dijun_gk_mint_fp_hat(user_id, ta_challenge, out_hat);
+}
+#endif
+
 int32_t dijun_gk_dispatch(uint32_t peer_uid,
                           uint16_t opcode,
                           const uint8_t *req, uint32_t req_len,
@@ -1016,9 +1694,13 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
     int32_t rc = 0;
     const char *gk_op = NULL;
     const char *gk_det = NULL;
+    char gk_det_buf[256];
+    gk_det_buf[0] = '\0';
+    bool gk_bypass_cap = false;
     int32_t gk_diag_rc = 0;
     uint32_t gk_a0 = 0u, gk_a1 = 0u, gk_a2 = 0u;
 
+    gk_hat_broker_ensure_registered();
     if (opcode == DIJUN_GK_OP_GET_EXECUTOR_INFO) {
         ensure_bio_state_loaded_timed(true, bio_load_wait_budget_ms());
     } else {
@@ -1147,9 +1829,14 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             break;
         }
 
+        gk_hat_broker_ensure_registered();
+        uint32_t pin_blob_len = er.pin_len;
+        uint32_t pin_blob_crc = bio_crc32(er.pin_data, pin_blob_len);
+
         pthread_mutex_lock(&g_gk_mu);
         bool prev_enrolled = g_pin_rec.enrolled;
         uint32_t prev_uid  = g_pin_rec.uid;
+        gk_hat_session_clear_locked();
         pthread_mutex_unlock(&g_gk_mu);
 
         (void)gk1_delete_user((int32_t)er.user_id);
@@ -1161,15 +1848,25 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         memset(&eres, 0, sizeof(eres));
         int32_t erc = gk1_enroll((int32_t)er.user_id, NULL, 0, NULL, 0,
                                  er.pin_data, er.pin_len, &eres);
+        uint32_t hlen_enr = (eres.handle && eres.handle_len <= sizeof(g_pin_rec.gk_handle))
+                            ? eres.handle_len : 0u;
+        uint32_t hcrc_enr = bio_crc32(eres.handle, hlen_enr);
         if (erc != 0 || eres.status_code != GK1_STATUS_OK || !eres.handle ||
             eres.handle_len == 0 || eres.handle_len > sizeof(g_pin_rec.gk_handle)) {
+            uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
             gk_a0 = (erc < 0) ? (uint32_t)(-erc) : (uint32_t)(-eres.status_code);
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "gk_enroll_fail uid=%u vrc=%d gk_st=%d handle_len=%u handle_crc32=0x%08x "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     er.user_id, erc, eres.status_code, eres.handle_len, hcrc_enr,
+                     pin_blob_len, pin_blob_crc, (unsigned long long)gen_now);
             gk1_free_enroll_res(&eres);
             wipe_mem(&er, sizeof(er));
             pthread_mutex_unlock(&g_gk_op_mu);
             rc = -11;
             gk_diag_rc = rc;
-            gk_det = "gk_enroll_fail";
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             break;
         }
 
@@ -1183,13 +1880,20 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         if (vrc != 0 ||
             (vres.status_code != GK1_STATUS_OK && vres.status_code != GK1_STATUS_REENROLL) ||
             !vres.has_auth_token) {
+            uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
             gk_a0 = (vrc < 0) ? (uint32_t)(-vrc) : (uint32_t)(-vres.status_code);
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "gk_token_fail uid=%u vrc=%d gk_st=%d handle_len=%u handle_crc32=0x%08x "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     er.user_id, vrc, vres.status_code, hlen_enr, hcrc_enr,
+                     pin_blob_len, pin_blob_crc, (unsigned long long)gen_now);
             gk1_free_enroll_res(&eres);
             wipe_mem(&er, sizeof(er));
             pthread_mutex_unlock(&g_gk_op_mu);
             rc = -11;
             gk_diag_rc = rc;
-            gk_det = "gk_token_fail";
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             break;
         }
 
@@ -1230,6 +1934,7 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         pthread_mutex_lock(&g_bio_disk_mu);
         if (g_bio_state_dir[0] == '\0') {
             __atomic_store_n(&g_bio_state_synced, true, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_bio_state_gen, 1ULL, __ATOMIC_ACQ_REL);
             enroll_saved = true;
         } else if (save_bio_state_disk_locked(false)) {
             __atomic_store_n(&g_bio_disk_err, DIJUN_BIO_DISK_ERR_OK, __ATOMIC_RELEASE);
@@ -1238,21 +1943,34 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         }
         pthread_mutex_unlock(&g_bio_disk_mu);
         if (!enroll_saved) {
+            uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
             pthread_mutex_lock(&g_gk_mu);
             g_pin_rec              = prev_pin_rec;
             g_next_pin_tid         = prev_next_pin_tid;
             g_pin_lockout_until_ms = prev_lockout_until;
+            gk_hat_session_clear_locked();
             pthread_mutex_unlock(&g_gk_mu);
             pthread_mutex_unlock(&g_gk_op_mu);
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "bio_state_save_fail uid=%u vrc=%d handle_len=%u handle_crc32=0x%08x "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     er.user_id, vrc, hlen_enr, hcrc_enr,
+                     pin_blob_len, pin_blob_crc, (unsigned long long)gen_now);
             wipe_mem(&prev_pin_rec, sizeof(prev_pin_rec));
             wipe_mem(&out, sizeof(out));
             wipe_mem(&er, sizeof(er));
             gk1_free_enroll_res(&eres);
             rc = -EAGAIN;
             gk_diag_rc = rc;
-            gk_det = "bio_state_save_fail";
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             break;
         }
+        uint64_t post_gen = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+        pthread_mutex_lock(&g_gk_mu);
+        gk_hat_session_record_locked(er.user_id, out.template_id, hlen_enr, hcrc_enr,
+                                     er.pin_data, pin_blob_len);
+        pthread_mutex_unlock(&g_gk_mu);
         pthread_mutex_unlock(&g_gk_op_mu);
         wipe_mem(&prev_pin_rec, sizeof(prev_pin_rec));
 
@@ -1263,7 +1981,13 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         gk_a0 = er.user_id;
         gk_a1 = (uint32_t)out.auth_sub_type;
         gk_a2 = 1u;
-        gk_det = "ok";
+        snprintf(gk_det_buf, sizeof(gk_det_buf),
+                 "ok uid=%u vrc=%d handle_len=%u handle_crc32=0x%08x "
+                 "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                 er.user_id, vrc, hlen_enr, hcrc_enr,
+                 pin_blob_len, pin_blob_crc, (unsigned long long)post_gen);
+        gk_det = gk_det_buf;
+        gk_bypass_cap = true;
         wipe_mem(&er, sizeof(er));
         break;
     }
@@ -1322,15 +2046,25 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         bool is_locked = false;
         int32_t locked_dur = 0;
 
+        uint32_t vr_plen = vr.pin_len <= sizeof(vr.pin_data) ? vr.pin_len : (uint32_t)sizeof(vr.pin_data);
+        uint32_t vr_pcrc = bio_crc32(vr.pin_data, vr_plen);
+
         pthread_mutex_lock(&g_gk_mu);
         if (!g_pin_rec.enrolled || g_pin_rec.gk_handle_len == 0u) {
+            uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+            uint32_t cur_uid = g_pin_rec.uid;
             pthread_mutex_unlock(&g_gk_mu);
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "no_tmpl uid=%u vrc=-2 handle_len=0 handle_crc32=0x00000000 "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     cur_uid, vr_plen, vr_pcrc, (unsigned long long)gen_now);
             wipe_mem(&vr, sizeof(vr));
             pthread_mutex_unlock(&g_gk_op_mu);
             rc = -ENOENT;
             gk_diag_rc = rc;
             gk_a0 = 0u;
-            gk_det = "no_tmpl";
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             break;
         }
         if (vr.template_id != 0ULL && vr.template_id != g_pin_rec.template_id) {
@@ -1346,25 +2080,36 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
                 (vr.template_id < g_pin_rec.template_id) &&
                 (g_pin_rec.uid == 100u || g_pin_rec.uid == 0u);
             if (!valid_hist_tid) {
+                uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+                uint32_t cur_uid = g_pin_rec.uid;
+                uint32_t cur_hlen = g_pin_rec.gk_handle_len;
+                uint32_t cur_hcrc = bio_crc32(g_pin_rec.gk_handle, cur_hlen);
                 pthread_mutex_unlock(&g_gk_mu);
+                snprintf(gk_det_buf, sizeof(gk_det_buf),
+                         "no_tmpl_tid uid=%u vrc=-2 handle_len=%u handle_crc32=0x%08x "
+                         "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                         cur_uid, cur_hlen, cur_hcrc, vr_plen, vr_pcrc,
+                         (unsigned long long)gen_now);
                 wipe_mem(&vr, sizeof(vr));
                 pthread_mutex_unlock(&g_gk_op_mu);
                 rc = -ENOENT;
                 gk_diag_rc = rc;
                 gk_a0 = 1u;
-                gk_det = "no_tmpl";
+                gk_det = gk_det_buf;
+                gk_bypass_cap = true;
                 break;
             }
             tid_heal_candidate = true;
         }
         expired_save = refresh_pin_lockout_locked();
         snap_tid = g_pin_rec.template_id;
+        snap_uid = g_pin_rec.uid;
+        snap_handle_len = g_pin_rec.gk_handle_len;
         if (g_pin_rec.remain_attempts <= 0 || g_pin_rec.lockout_duration_ms > 0) {
             is_locked = true;
             locked_dur = g_pin_rec.lockout_duration_ms > 0 ? g_pin_rec.lockout_duration_ms : 30000;
+            memcpy(snap_handle, g_pin_rec.gk_handle, snap_handle_len);
         } else {
-            snap_uid = g_pin_rec.uid;
-            snap_handle_len = g_pin_rec.gk_handle_len;
             memcpy(snap_handle, g_pin_rec.gk_handle, snap_handle_len);
         }
         pthread_mutex_unlock(&g_gk_mu);
@@ -1373,6 +2118,9 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             (void)save_bio_state(false);
         }
         if (is_locked) {
+            uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+            uint32_t locked_hcrc = bio_crc32(snap_handle, snap_handle_len);
+            wipe_mem(snap_handle, sizeof(snap_handle));
             out.verify_result        = 3; /* LOCKED */
             out.remain_attempts      = 0;
             out.lockout_duration_ms  = locked_dur;
@@ -1384,33 +2132,54 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             gk_a0 = (uint32_t)out.verify_result;
             gk_a1 = 0u;
             gk_a2 = (uint32_t)out.lockout_duration_ms;
-            gk_det = "locked";
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "locked uid=%u vrc=0 handle_len=%u handle_crc32=0x%08x "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     snap_uid, snap_handle_len, locked_hcrc, vr_plen, vr_pcrc,
+                     (unsigned long long)gen_now);
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             wipe_mem(&vr, sizeof(vr));
             pthread_mutex_unlock(&g_gk_op_mu);
             break;
         }
 
+        gk_hat_broker_ensure_registered();
         struct gk1_verify_res vres;
         memset(&vres, 0, sizeof(vres));
         uint32_t plen = vr.pin_len <= sizeof(vr.pin_data) ? vr.pin_len : (uint32_t)sizeof(vr.pin_data);
+        uint32_t h_crc = bio_crc32(snap_handle, snap_handle_len);
+        uint32_t p_crc = bio_crc32(vr.pin_data, plen);
         int64_t chal64 = ensure_nonzero_gk_challenge(vr.challenge, vr.schedule_id);
         int32_t vrc = gk1_verify((int32_t)snap_uid, chal64,
                                  snap_handle, snap_handle_len,
                                  vr.pin_data, plen, &vres);
         if (vrc < 0) {
+            uint64_t gen_now = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+            pthread_mutex_lock(&g_gk_mu);
+            gk_hat_session_clear_locked();
+            pthread_mutex_unlock(&g_gk_mu);
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "gk_ipc_fail uid=%u vrc=%d handle_len=%u handle_crc32=0x%08x "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     snap_uid, vrc, snap_handle_len, h_crc,
+                     plen, p_crc, (unsigned long long)gen_now);
             wipe_mem(snap_handle, sizeof(snap_handle));
             wipe_mem(&vr, sizeof(vr));
             pthread_mutex_unlock(&g_gk_op_mu);
             rc = -11;
             gk_diag_rc = rc;
             gk_a0 = (uint32_t)(-vrc);
-            gk_det = "gk_ipc_fail";
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             break;
         }
 
         bool reenrolled = false;
         uint8_t new_handle[sizeof(g_pin_rec.gk_handle)];
         uint32_t new_handle_len = 0u;
+        uint32_t eff_hlen = snap_handle_len;
+        uint32_t eff_hcrc = h_crc;
         if ((vres.status_code == GK1_STATUS_REENROLL) && vres.has_auth_token) {
             struct gk1_enroll_res re_res;
             memset(&re_res, 0, sizeof(re_res));
@@ -1422,6 +2191,8 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
                 re_res.handle_len > 0u && re_res.handle_len <= sizeof(new_handle)) {
                 memcpy(new_handle, re_res.handle, re_res.handle_len);
                 new_handle_len = re_res.handle_len;
+                eff_hlen = new_handle_len;
+                eff_hcrc = bio_crc32(new_handle, new_handle_len);
                 reenrolled = true;
             }
             gk1_free_enroll_res(&re_res);
@@ -1429,6 +2200,7 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         wipe_mem(snap_handle, sizeof(snap_handle));
 
         bool tid_healed_now = false;
+        const char *ver_tag = "mismatch";
         pthread_mutex_lock(&g_gk_mu);
         uint64_t prev_tid = g_pin_rec.template_id;
         if ((vres.status_code == GK1_STATUS_OK || vres.status_code == GK1_STATUS_REENROLL) &&
@@ -1456,9 +2228,10 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             km3_auth_token_serialize_69b(&vres.auth_token, raw69);
             memcpy(&out.auth_token, raw69, sizeof(raw69));
             wipe_mem(raw69, sizeof(raw69));
-            gk_det = tid_heal_candidate ? "match_tid_healed"
-                                        : (reenrolled ? "match_reenroll" : "match");
+            ver_tag = tid_heal_candidate ? "match_tid_healed"
+                                         : (reenrolled ? "match_reenroll" : "match");
         } else if (vres.status_code == GK1_ERR_RETRY_TIMEOUT) {
+            gk_hat_session_clear_locked();
             int32_t dur = (vres.timeout_ms > 0) ? vres.timeout_ms : 30000;
             g_pin_rec.remain_attempts     = 0;
             g_pin_rec.lockout_duration_ms = dur;
@@ -1468,8 +2241,9 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             out.lockout_duration_ms       = dur;
             out.next_fail_lockout_ms      = 30000ULL;
             out.template_id               = g_pin_rec.template_id;
-            gk_det = "gk_throttle";
+            ver_tag = "gk_throttle";
         } else {
+            gk_hat_session_clear_locked();
             g_pin_rec.remain_attempts--;
             if (g_pin_rec.remain_attempts <= 0) {
                 int32_t dur = (vres.timeout_ms > 0) ? vres.timeout_ms : 30000;
@@ -1485,25 +2259,44 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             out.lockout_duration_ms  = g_pin_rec.lockout_duration_ms;
             out.next_fail_lockout_ms = (g_pin_rec.remain_attempts <= 1) ? 30000ULL : 0ULL;
             out.template_id          = g_pin_rec.template_id;
-            gk_det = (out.verify_result == 3) ? "lockout_armed" : "mismatch";
+            ver_tag = (out.verify_result == 3) ? "lockout_armed" : "mismatch";
         }
         pthread_mutex_unlock(&g_gk_mu);
         wipe_mem(new_handle, sizeof(new_handle));
 
         bool state_saved = save_bio_state(false);
+        uint64_t post_gen = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
         if (tid_healed_now && !state_saved) {
             /* Fail-Closed atomicity: never allow RAM template_id to diverge from sealed disk state */
             pthread_mutex_lock(&g_gk_mu);
             g_pin_rec.template_id = prev_tid;
+            gk_hat_session_clear_locked();
             pthread_mutex_unlock(&g_gk_mu);
             pthread_mutex_unlock(&g_gk_op_mu);
+            snprintf(gk_det_buf, sizeof(gk_det_buf),
+                     "tid_heal_save_fail uid=%u vrc=%d gk_st=%d handle_len=%u handle_crc32=0x%08x "
+                     "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                     snap_uid, vrc, vres.status_code, eff_hlen, eff_hcrc,
+                     plen, p_crc, (unsigned long long)post_gen);
             wipe_mem(&out, sizeof(out));
             wipe_mem(&vr, sizeof(vr));
             rc = -EIO;
             gk_diag_rc = rc;
             gk_a0 = 1u;
-            gk_det = "tid_heal_save_fail";
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
             break;
+        }
+        if (out.verify_result == 0) {
+            pthread_mutex_lock(&g_gk_mu);
+            if (g_pin_rec.enrolled && g_pin_rec.uid == snap_uid &&
+                g_pin_rec.template_id == out.template_id) {
+                uint32_t cur_hcrc_ok = bio_crc32(g_pin_rec.gk_handle, g_pin_rec.gk_handle_len);
+                gk_hat_session_record_locked(snap_uid, out.template_id,
+                                             g_pin_rec.gk_handle_len, cur_hcrc_ok,
+                                             vr.pin_data, plen);
+            }
+            pthread_mutex_unlock(&g_gk_mu);
         }
         pthread_mutex_unlock(&g_gk_op_mu);
         memcpy(resp, &out, sizeof(out));
@@ -1512,6 +2305,13 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         gk_a0 = (uint32_t)out.verify_result;
         gk_a1 = (uint32_t)out.remain_attempts;
         gk_a2 = (uint32_t)out.lockout_duration_ms;
+        snprintf(gk_det_buf, sizeof(gk_det_buf),
+                 "%s uid=%u vrc=%d gk_st=%d handle_len=%u handle_crc32=0x%08x "
+                 "pin_blob_len=%u pin_blob_crc32=0x%08x bio_state_gen=%llu",
+                 ver_tag, snap_uid, vrc, vres.status_code, eff_hlen, eff_hcrc,
+                 plen, p_crc, (unsigned long long)post_gen);
+        gk_det = gk_det_buf;
+        gk_bypass_cap = true;
         wipe_mem(&vr, sizeof(vr));
         break;
     }
@@ -1564,6 +2364,7 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
             g_pin_rec.remain_attempts     = 5;
             g_pin_rec.lockout_duration_ms = 0;
             g_pin_lockout_until_ms        = 0ULL;
+            gk_hat_session_clear_locked();
             pthread_mutex_unlock(&g_gk_mu);
             (void)save_bio_state(false);
         }
@@ -1571,7 +2372,13 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
         gk_diag_rc = 0;
         gk_a0 = dr.template_id != 0 ? 1u : 0u;
         gk_a1 = del_hit ? 1u : 0u;
-        gk_det = del_hit ? "deleted" : "noop";
+        {
+            uint64_t post_gen = __atomic_load_n(&g_bio_state_gen, __ATOMIC_ACQUIRE);
+            snprintf(gk_det_buf, sizeof(gk_det_buf), "%s uid=%u bio_state_gen=%llu",
+                     del_hit ? "deleted" : "noop", del_uid, (unsigned long long)post_gen);
+            gk_det = gk_det_buf;
+            gk_bypass_cap = true;
+        }
         break;
     }
 
@@ -1585,8 +2392,8 @@ int32_t dijun_gk_dispatch(uint32_t peer_uid,
     }
 
     if (gk_op != NULL) {
-        dijun_sec_diag_log_event("gk", gk_op, gk_diag_rc, peer_uid,
-                                 gk_a0, gk_a1, gk_a2, gk_det);
+        dijun_sec_diag_log_event_ex("gk", gk_op, gk_diag_rc, peer_uid,
+                                    gk_a0, gk_a1, gk_a2, gk_det, false, gk_bypass_cap);
     }
     return rc;
 }

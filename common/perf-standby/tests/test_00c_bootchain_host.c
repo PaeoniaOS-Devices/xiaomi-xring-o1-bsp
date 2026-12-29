@@ -69,8 +69,12 @@ static void test_t01_kmod_parallel_and_blacklist(const char *tmp)
     assert(kmod_is_blacklisted("tcpc_sc660x.ko"));
     assert(kmod_is_blacklisted("/vendor_dlkm/lib/modules/mca_xring_usb.ko"));
     assert(!kmod_is_blacklisted("xring-drm.ko"));
+    assert(kmod_find_stage2_wave("dijun_hmos_code_decrypt") == 0);
+    assert(kmod_find_stage2_wave("dijun_hmos_ucollection") == 0);
+    assert(kmod_find_stage2_wave("dijun_hmos_dubai") == 0);
+    assert(kmod_find_stage2_wave("xhee2kvm") == -1);
 
-    char root[512], mod_dir[512], rdy_p[600];
+    char root[512], mod_dir[600], rdy_p[600];
     snprintf(root, sizeof(root), "%s/t01", tmp);
     snprintf(mod_dir, sizeof(mod_dir), "%s/vendor_dlkm/lib/modules", root);
     write_fixture(root, "/sys/module/firmware_class/parameters/path", "stale\n", 0644);
@@ -209,7 +213,11 @@ int main(int argc, char **argv)
         ? argv[1]
         : "bsp/perf-standby/scripts/dijun_early_hw_once.sh";
 
-    char tmpl[] = "/tmp/test_00c_host_XXXXXX";
+    const char *tbase = getenv("TMPDIR");
+    if (!tbase || !tbase[0]) tbase = "/tmp";
+    char tmpl[512];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s/test_00c_host_XXXXXX", tbase);
+    assert(tn > 0 && (size_t)tn < sizeof(tmpl));
     char *tmp = mkdtemp(tmpl);
     assert(tmp != NULL);
 

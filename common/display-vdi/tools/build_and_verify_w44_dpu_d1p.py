@@ -51,6 +51,7 @@ LLVM_CLANGXX = LLVM_BIN / "clang++"
 LLVM_READELF = LLVM_BIN / "llvm-readelf"
 LLVM_NM = LLVM_BIN / "llvm-nm"
 LLVM_OBJDUMP = LLVM_BIN / "llvm-objdump"
+LLVM_STRIP = LLVM_BIN / "llvm-strip"
 CLANG_INC = str(HOME_DIR / "paeonia-toolchains/llvm/lib/clang/18/include")
 CXX_INC = str(HOME_DIR / "paeonia-toolchains/llvm/include/c++/v1")
 
@@ -74,9 +75,18 @@ FORBIDDEN_NEEDED = {
     "libchinadrm_opk_hw.z.so", "libteec_vendor.so", "libhisysevent.z.so",
 }
 FORBIDDEN_SYMS = {
-    "fchmod", "fchmodat", "fchmodat2", "chmod", "chown", "fchown", "fchownat", "lchown",
+    "fchmod", "fchmodat", "fchmodat2", "fchown", "fchownat", "lchown",
     "abort", "__assert_fail", "exit", "_exit", "_Exit",
     "__emutls_get_address", "__emutls_register_common",
+}
+# Audited lstat-verified file-level permission sites (#09 WS-A AOD IPC socket & R4P10 P2-04 telemetry mmap;
+# zero fchmod/fchmodat, zero process-wide umask mutation). Any other chmod/chown call fails the gate.
+AUDITED_LSTAT_CHMOD_CHOWN_PATTERNS = {
+    "dijun_drm.c": (r"\(void\)chmod\(path,\s*0640\);",),
+    "dijun_vdi_entry.cpp": (
+        r"::chown\(path,\s*static_cast<uid_t>\(-1\),",
+        r"::chmod\(path,\s*static_cast<mode_t>\(DIJUN_AOD_IPC_SOCK_MODE\)\)",
+    ),
 }
 DONOR_DIRS = [
     DONOR_SYSROOT,
@@ -143,10 +153,12 @@ def donor_exported_syms(lib_name: str) -> set[str]:
 
 def lexical_scan_dir(src_dir: Path, label: str) -> None:
     forbidden_re = re.compile(
-        r"\b(abort|assert|exit|_exit|_Exit|std::terminate|fchmod|fchmodat|chmod|chown|fchown)\b"
+        r"\b(abort|assert|exit|_exit|_Exit|std::terminate|fchmod|fchmodat|fchmodat2|fchown|fchownat|lchown)\b"
     )
+    audited_re = re.compile(r"\b(chmod|chown)\b")
     for sf in sorted(src_dir.rglob("*")):
         if sf.is_file() and sf.suffix in (".c", ".cpp", ".h") and "target-include" not in sf.parts:
+            allow_pats = AUDITED_LSTAT_CHMOD_CHOWN_PATTERNS.get(sf.name, ())
             for idx, ln in enumerate(sf.read_text(encoding="utf-8").splitlines(), 1):
                 s = ln.lstrip()
                 if s.startswith("*") or s.startswith("//") or s.startswith("/*"):
@@ -155,6 +167,10 @@ def lexical_scan_dir(src_dir: Path, label: str) -> None:
                 code_only = re.sub(r"//.*$", "", code_only)
                 m = forbidden_re.search(code_only)
                 assert not m, f"{label} lexical violation {sf.name}:{idx}: {m.group(1)}"
+                ma = audited_re.search(code_only)
+                if ma:
+                    ok = any(re.search(pat, code_only) for pat in allow_pats)
+                    assert ok, f"{label} unaudited {ma.group(1)} violation {sf.name}:{idx}: {code_only.strip()}"
 
 
 def audit_ohos_elf(
@@ -205,6 +221,8 @@ def audit_ohos_elf(
 
     missing_req = [s for s in required_exports if s not in exports]
     assert not missing_req, f"{expected_soname}: missing required exports: {missing_req}"
+    leaked_test_syms = sorted(s for s in exports if "test" in s.lower())
+    assert not leaked_test_syms, f"{expected_soname}: leaked test exports: {leaked_test_syms}"
     assert len(exports) == expected_export_count, (
         f"{expected_soname}: export count={len(exports)} != {expected_export_count}"
     )
@@ -232,6 +250,7 @@ def audit_ohos_elf(
         "sha256": hashlib.sha256(raw).hexdigest(),
         "dt_needed": needed,
         "export_count": len(exports),
+        "leaked_test_syms": 0,
         "und_count": len(undef),
         "donor_unresolved": 0,
         "pac_insns": pac,
@@ -244,7 +263,8 @@ def audit_ohos_elf(
         "pac_plt": 0,
         "autia1716": 0,
         "fchmod": 0,
-        "chmod": 0,
+        "fchown": 0,
+        "chmod_audited_lstat_only": True,
         "abort": 0,
         "assert_fail": 0,
         "exit": 0,
@@ -261,7 +281,13 @@ def compute_src_id(target_dir: Path) -> str:
     return h_all.hexdigest()[:12]
 
 
-def build_composer_round(work_root: Path, rname: str, src_id: str) -> tuple[Path, list[Path]]:
+def build_composer_round(
+    work_root: Path,
+    rname: str,
+    src_id: str,
+    build_tag: str = D1P_BUILD_TAG,
+    strip_out: bool = False,
+) -> tuple[Path, list[Path]]:
     rdir = work_root / f"comp_{rname}"
     objs_dir, out_dir, tmp_dir = rdir / "objs", rdir / "out", rdir / "tmp"
     for d in (objs_dir, out_dir, tmp_dir):
@@ -277,19 +303,19 @@ def build_composer_round(work_root: Path, rname: str, src_id: str) -> tuple[Path
         "-g0",
     ]
     build_defs = [
-        f'-DDIJUN_VDI_BUILD_TAG="{D1P_BUILD_TAG}"',
+        f'-DDIJUN_VDI_BUILD_TAG="{build_tag}"',
         f'-DDIJUN_VDI_BUILD_SRC="{src_id}"',
         "-DNDEBUG",
     ]
     cflags = [
         "--target=aarch64-linux-ohos", "-mbranch-protection=pac-ret+b-key+bti", "-std=c11", "-O2", "-fPIC",
-        "-fno-emulated-tls", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-fno-builtin-bcmp", "-fno-emulated-tls", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
         "-D_LIBCPP_HAS_MUSL_LIBC=1", "-nostdinc",
         "-isystem", str(MUSL_INCLUDE), "-isystem", CLANG_INC, "-I", str(COMP_SRC),
     ] + build_defs + prefix_flags
     cxxflags = [
         "--target=aarch64-linux-ohos", "-mbranch-protection=pac-ret+b-key+bti", "-std=c++17", "-O2", "-fPIC",
-        "-fno-emulated-tls", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        "-fno-builtin-bcmp", "-fno-emulated-tls", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
         "-D_LIBCPP_HAS_MUSL_LIBC=1", "-D_LIBCPP_PSTL_CPU_BACKEND_SERIAL=1", "-nostdinc", "-nostdinc++",
         "-isystem", CXX_INC, "-isystem", CLANG_INC, "-isystem", str(MUSL_INCLUDE),
         "-isystem", str(COMP_SRC / "target-include"), "-isystem", str(UPSTREAM_DISP_INC / "vdi-only"),
@@ -299,11 +325,21 @@ def build_composer_round(work_root: Path, rname: str, src_id: str) -> tuple[Path
 
     o_drm = objs_dir / "dijun_drm.o"
     o_aod = objs_dir / "dijun_aod_renderer.o"
+    o_dyn_hdr = objs_dir / "dijun_dyn_hdr_3dlut.o"
+    o_midisp = objs_dir / "dijun_mi_disp_ctrl.o"
+    o_veu = objs_dir / "dijun_veu_offload.o"
+    o_hist = objs_dir / "dijun_hist_sdr2hdr.o"
+    o_cb1 = objs_dir / "dijun_cb1_bridge.o"
     o_sys = objs_dir / "dijun_sys.o"
     o_ent = objs_dir / "dijun_vdi_entry.o"
     compile_cmds = [
         [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)],
         [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_dyn_hdr_3dlut.c"), "-o", str(o_dyn_hdr)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_mi_disp_ctrl.c"), "-o", str(o_midisp)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_veu_offload.c"), "-o", str(o_veu)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_hist_sdr2hdr.c"), "-o", str(o_hist)],
+        [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_cb1_bridge.c"), "-o", str(o_cb1)],
         [str(LLVM_CLANG), *cflags, "-c", str(COMP_SRC / "dijun_sys.c"), "-o", str(o_sys)],
         [str(LLVM_CLANGXX), *cxxflags, "-c", str(COMP_SRC / "dijun_vdi_entry.cpp"), "-o", str(o_ent)],
     ]
@@ -318,10 +354,13 @@ def build_composer_round(work_root: Path, rname: str, src_id: str) -> tuple[Path
         "-Wl,-z,defs,-z,relro,-z,now,-z,noexecstack,-z,force-bti",
         "-Wl,-z,max-page-size=4096", "-Wl,--build-id=none",
         f"-Wl,--version-script={COMP_SRC / 'exports.map'}",
-        str(o_drm), str(o_aod), str(o_sys), str(o_ent), str(RUNTIME_CXX), str(RUNTIME_LIBC), "-o", str(out_so),
+        str(o_drm), str(o_aod), str(o_dyn_hdr), str(o_midisp), str(o_veu), str(o_hist), str(o_cb1),
+        str(o_sys), str(o_ent), str(RUNTIME_CXX), str(RUNTIME_LIBC), "-o", str(out_so),
     ], env=env, check=True)
+    if strip_out:
+        subprocess.run([str(LLVM_STRIP), "--strip-unneeded", "--remove-section=.comment", str(out_so)], env=env, check=True)
     out_so.chmod(0o644)
-    return out_so, [o_drm, o_aod, o_sys, o_ent]
+    return out_so, [o_drm, o_aod, o_dyn_hdr, o_midisp, o_veu, o_hist, o_cb1, o_sys, o_ent]
 
 
 def build_buffer_round(work_root: Path, rname: str, src_id: str) -> tuple[Path, list[Path]]:
@@ -384,10 +423,19 @@ def run_composer_host_suite(work_root: Path, mode: str, san_flags: list[str], te
         "-isystem", str(DONOR_BUF_INC),
         "-I", str(COMP_SRC), "-I", str(TEST_DIR),
     ]
-    o_drm, o_aod, o_mock, o_ent = hdir / "drm.o", hdir / "aod.o", hdir / "mock.o", hdir / "ent.o"
+    o_drm, o_aod, o_dyn_hdr, o_midisp, o_veu, o_hist, o_cb1, o_mock, o_ent = (
+        hdir / "drm.o", hdir / "aod.o", hdir / "dyn_hdr.o",
+        hdir / "midisp.o", hdir / "veu.o", hdir / "hist.o", hdir / "cb1.o",
+        hdir / "mock.o", hdir / "ent.o"
+    )
     base_cmds = [
         [c_host, *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)],
         [c_host, *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)],
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_dyn_hdr_3dlut.c"), "-o", str(o_dyn_hdr)],
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_mi_disp_ctrl.c"), "-o", str(o_midisp)],
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_veu_offload.c"), "-o", str(o_veu)],
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_hist_sdr2hdr.c"), "-o", str(o_hist)],
+        [c_host, *cflags, "-c", str(COMP_SRC / "dijun_cb1_bridge.c"), "-o", str(o_cb1)],
         [c_host, *cflags, "-c", str(TEST_DIR / "mock_drm.c"), "-o", str(o_mock)],
         [cxx_host, *cxxflags, "-c", str(COMP_SRC / "dijun_vdi_entry.cpp"), "-o", str(o_ent)],
     ]
@@ -408,7 +456,10 @@ def run_composer_host_suite(work_root: Path, mode: str, san_flags: list[str], te
         tbin = hdir / tname
         subprocess.run([cxx_host, *cxxflags, "-c", str(TEST_DIR / tname), "-o", str(tobj)], check=True)
         subprocess.run([
-            cxx_host, *san_flags, str(o_drm), str(o_aod), str(o_mock), str(o_ent), str(tobj),
+            cxx_host, *san_flags, str(o_drm), str(o_aod), str(o_dyn_hdr),
+            str(o_midisp), str(o_veu), str(o_hist), str(o_cb1),
+            str(o_mock), str(o_ent), str(tobj),
+            *(["-Wl,--wrap=mmap"] if tname == "test_w2_cpa_protected_plane.cpp" else []),
             "-lpthread", "-ldl", "-o", str(tbin),
         ], check=True)
         p = subprocess.run([str(tbin)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -454,10 +505,20 @@ def run_buffer_host_suite(work_root: Path, mode: str, san_flags: list[str], test
     o_buf = hdir / "buf_vdi.o"
     o_drm = hdir / "drm_for_buf.o"
     o_aod = hdir / "aod_for_buf.o"
+    o_dyn_hdr = hdir / "dyn_hdr_for_buf.o"
+    o_midisp = hdir / "midisp_for_buf.o"
+    o_veu = hdir / "veu_for_buf.o"
+    o_hist = hdir / "hist_for_buf.o"
+    o_cb1 = hdir / "cb1_for_buf.o"
     o_mock = hdir / "mock_for_buf.o"
     subprocess.run([cxx_host, *cxxflags, "-c", str(BUF_SRC / "dijun_buffer_vdi.cpp"), "-o", str(o_buf)], check=True)
     subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_drm.c"), "-o", str(o_drm)], check=True)
     subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_aod_renderer.c"), "-o", str(o_aod)], check=True)
+    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_dyn_hdr_3dlut.c"), "-o", str(o_dyn_hdr)], check=True)
+    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_mi_disp_ctrl.c"), "-o", str(o_midisp)], check=True)
+    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_veu_offload.c"), "-o", str(o_veu)], check=True)
+    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_hist_sdr2hdr.c"), "-o", str(o_hist)], check=True)
+    subprocess.run([c_host, *cflags, "-c", str(COMP_SRC / "dijun_cb1_bridge.c"), "-o", str(o_cb1)], check=True)
     subprocess.run([c_host, *cflags, "-c", str(TEST_DIR / "mock_drm.c"), "-o", str(o_mock)], check=True)
 
     results: dict[str, str] = {}
@@ -472,9 +533,11 @@ def run_buffer_host_suite(work_root: Path, mode: str, san_flags: list[str], test
         tobj = hdir / f"{tname}.o"
         tbin = hdir / tname
         subprocess.run([cxx_host, *cxxflags, "-c", str(TEST_DIR / tname), "-o", str(tobj)], check=True)
+        extra_wraps = ["-Wl,--wrap=mmap"] if tname == "test_w2_buffer_mmap_wrap.cpp" else []
         subprocess.run([
-            cxx_host, *san_flags, str(o_buf), str(o_drm), str(o_aod), str(o_mock), str(tobj),
-            *buf_wraps, "-lpthread", "-ldl", "-o", str(tbin),
+            cxx_host, *san_flags, str(o_buf), str(o_drm), str(o_aod), str(o_dyn_hdr),
+            str(o_midisp), str(o_veu), str(o_hist), str(o_cb1), str(o_mock), str(tobj),
+            *buf_wraps, *extra_wraps, "-lpthread", "-ldl", "-o", str(tbin),
         ], check=True)
         p = subprocess.run([str(tbin)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (LOG_DIR / f"{mode}_{tname}.log").write_text(p.stdout, encoding="utf-8")
@@ -490,6 +553,8 @@ def main() -> int:
     ap.add_argument("--phase", choices=["build", "all"], default="all")
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--log-dir", type=Path, default=None)
+    ap.add_argument("--build-tag", type=str, default=D1P_BUILD_TAG)
+    ap.add_argument("--strip", action="store_true", help="Strip --strip-unneeded + .comment on composer DSO before ELF gate")
     args = ap.parse_args()
 
     if args.out_dir is not None:
@@ -498,14 +563,16 @@ def main() -> int:
         LOG_DIR = args.log_dir.resolve()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="dijun_w48_dpu_"))
+    nvme_tmp = Path(os.environ.get("TMPDIR", str(HOME_DIR / ".cache/paeonia-tmp")))
+    nvme_tmp.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="dijun_w48_dpu_", dir=str(nvme_tmp)))
     try:
         comp_src_id = compute_src_id(COMP_SRC)
         buf_src_id = compute_src_id(BUF_SRC)
 
         with ThreadPoolExecutor(max_workers=4) as ex:
-            fc1 = ex.submit(build_composer_round, work, "r1", comp_src_id)
-            fc2 = ex.submit(build_composer_round, work, "r2", comp_src_id)
+            fc1 = ex.submit(build_composer_round, work, "r1", comp_src_id, args.build_tag, args.strip)
+            fc2 = ex.submit(build_composer_round, work, "r2", comp_src_id, args.build_tag, args.strip)
             fb1 = ex.submit(build_buffer_round, work, "r1", buf_src_id)
             fb2 = ex.submit(build_buffer_round, work, "r2", buf_src_id)
             c_r1, c_objs1 = fc1.result()
@@ -568,7 +635,8 @@ def main() -> int:
         )
 
         report: dict = {
-            "build_tag": D1P_BUILD_TAG,
+            "build_tag": args.build_tag,
+            "stripped": bool(args.strip),
             "composer_src_id": comp_src_id,
             "buffer_src_id": buf_src_id,
             "r1_eq_r2": {
@@ -594,12 +662,20 @@ def main() -> int:
                 "test_w49g_t2_aod_ltpo_callbacks.cpp",
                 "test_w49h_boot_splash90_handoff.cpp",
                 "test_mod03_r3p3_dmta_crop_slice.cpp",
+                "test_p1_a1_aod_hdr_brightness.cpp",
+                "test_b000026_t1_color_aod_preon.cpp",
+                "test_b000041_t3_gamut_afbc_vsync.cpp",
+                "test_p2_1a_dpu_hw_offload_display.cpp",
+                "test_w2_cpa_protected_plane.cpp",
+                "test_b000046_r10_fp_anim_preempt.cpp",
+                "test_b000046_r11_early_preon_and_doze_skip.cpp",
             ]
             buf_tests = [
                 "test_buffer_vdi_d1p.cpp",
                 "test_w49b_t1_buffer_dmta.cpp",
                 "test_w49f_t2_buffer_vpu_afbc.cpp",
                 "test_gralloc_priv_compat.cpp",
+                "test_w2_buffer_mmap_wrap.cpp",
             ]
             report["host_tests"] = {
                 "composer_normal": run_composer_host_suite(work, "normal", [], comp_tests),

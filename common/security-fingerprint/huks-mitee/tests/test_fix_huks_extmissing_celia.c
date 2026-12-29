@@ -78,7 +78,7 @@ extern struct IHuks *HuksImplGetInstance(void);
 extern void HuksImplRelease(struct IHuks *instance);
 extern int32_t HuksHdiDeleteKey(const struct HksBlob *keyAlias, const struct HksParamSet *paramSet);
 
-#define TEST_HKS_TAG_KEY_ACCESS_GROUP ((5u << 28) | 524u) /* 0x5000020c */
+#define TEST_HKS_TAG_KEY_ACCESS_GROUP ((5u << 28) | 523u) /* 0x5000020b */
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -879,7 +879,7 @@ static void test_t2_scope_dimensions_and_long_alias(void)
               "T2 huge ps_cnt fails closed with zero UB");
     }
 
-    /* HKS_TAG_KEY_ACCESS_GROUP (0x5000020c): private vs group_alpha vs group_beta isolation */
+    /* HKS_TAG_KEY_ACCESS_GROUP (0x5000020b): private vs group_alpha vs group_beta isolation */
     {
         uint32_t gpuid = 20020044u;
         ps_item_t p_it[] = {

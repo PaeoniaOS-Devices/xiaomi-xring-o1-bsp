@@ -6,6 +6,8 @@
  */
 #define _GNU_SOURCE
 #include "dijun_npu_oss_backend.h"
+#include "dijun_npu_ocm.h"
+#include "dijun_vdsp_pil.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,6 +46,7 @@ struct dijun_npu_dual_slot {
     bool                             oss_checked;
     bool                             oss_supported;
     int32_t                          oss_support_rc;
+    enum dijun_npu_fallback_reason   fallback_reason;
     bool                             stock_loaded;
     uint32_t                         stock_handle;
 };
@@ -54,6 +57,8 @@ struct dijun_npu_dual_ctx {
     bool                       allow_any_hw_target;
     struct dijun_npu_oss_ops   oss_ops;
     struct dijun_npu_stock_ops stock_ops;
+    struct dijun_npu_ocm_pool *ocm_pool;
+    struct dijun_vdsp_pil_ctx *vdsp_pil;
     uint32_t                   idle_grace_ms;
     uint64_t                   last_activity_us;
     bool                       hw_possibly_awake;
@@ -65,6 +70,10 @@ struct dijun_npu_dual_ctx {
     uint64_t                   fail_closed_rejects;
     uint64_t                   ts_hw_glitches_caught;
     uint32_t                   mode_switches;
+    enum dijun_npu_fallback_reason last_fallback_reason_code;
+    int32_t                    last_fallback_err;
+    uint32_t                   last_fallback_nbg_ver;
+    char                       last_fallback_reason[96];
     struct dijun_npu_dual_slot slots[DIJUN_NPU_OSS_MAX_SLOTS];
 };
 
@@ -118,7 +127,60 @@ static int validate_safe_file_path(const char *path)
 
 static bool is_fallback_eligible_err(int rc)
 {
-    return (rc == -ENOTSUP || rc == -EPROTONOSUPPORT);
+    return (rc == -ENOTSUP || rc == -EPROTONOSUPPORT || rc == -ENODEV);
+}
+
+static enum dijun_npu_fallback_reason classify_fallback_reason(int rc, bool engine_missing)
+{
+    if (engine_missing) return DIJUN_NPU_FB_ENGINE_UNCOMPILED;
+    if (rc == -EPROTONOSUPPORT) return DIJUN_NPU_FB_UNSUPPORTED_NBG_VER;
+    if (rc == -ENOTSUP) return DIJUN_NPU_FB_UNSUPPORTED_OP;
+    if (rc == -ENODEV) return DIJUN_NPU_FB_DEV_NODE_UNAVAILABLE;
+    return DIJUN_NPU_FB_NONE;
+}
+
+const char *dijun_npu_fallback_reason_name(enum dijun_npu_fallback_reason reason)
+{
+    switch (reason) {
+    case DIJUN_NPU_FB_UNSUPPORTED_OP:       return "unsupported_op";
+    case DIJUN_NPU_FB_UNSUPPORTED_NBG_VER:  return "unsupported_nbg_version";
+    case DIJUN_NPU_FB_ENGINE_UNCOMPILED:    return "oss_engine_uncompiled";
+    case DIJUN_NPU_FB_DEV_NODE_UNAVAILABLE: return "oss_dev_node_unavailable";
+    case DIJUN_NPU_FB_NONE:
+    default:                                return "none";
+    }
+}
+
+static void record_fallback_locked(struct dijun_npu_dual_ctx *ctx,
+                                   enum dijun_npu_fallback_reason reason,
+                                   int32_t err,
+                                   uint32_t nbg_ver)
+{
+    ctx->last_fallback_reason_code = reason;
+    ctx->last_fallback_err = err;
+    ctx->last_fallback_nbg_ver = nbg_ver;
+    snprintf(ctx->last_fallback_reason, sizeof(ctx->last_fallback_reason),
+             "reason=%s err=%d nbg_ver=0x%x",
+             dijun_npu_fallback_reason_name(reason), err, nbg_ver);
+}
+
+int dijun_npu_switch_parse_mode_str(const char *s,
+                                    enum dijun_npu_backend_mode *out_mode)
+{
+    if (!s || !out_mode) return -EINVAL;
+    if (strcmp(s, "stock") == 0) {
+        *out_mode = DIJUN_NPU_MODE_STOCK_ONLY;
+        return 0;
+    }
+    if (strcmp(s, "oss") == 0 || strcmp(s, "oss-strict") == 0) {
+        *out_mode = DIJUN_NPU_MODE_OSS_STRICT;
+        return 0;
+    }
+    if (strcmp(s, "oss-fallback") == 0) {
+        *out_mode = DIJUN_NPU_MODE_OSS_WITH_FALLBACK;
+        return 0;
+    }
+    return -EINVAL;
 }
 
 struct dijun_npu_switch_cfg dijun_npu_switch_default(void)
@@ -286,6 +348,8 @@ int dijun_npu_switch_parse_buffer(const char *buf, size_t len,
                                   struct dijun_npu_switch_cfg *out_sw)
 {
     struct dijun_npu_switch_cfg sw;
+    enum dijun_npu_backend_mode mode_from_key = DIJUN_NPU_MODE_STOCK_ONLY;
+    bool seen_mode = false;
     bool seen_oss = false;
     bool seen_fb = false;
     size_t pos = 0u;
@@ -362,7 +426,23 @@ int dijun_npu_switch_parse_buffer(const char *buf, size_t len,
             }
             klen = ke - ks;
             vlen = ve - vs;
-            if (klen == 0u || vlen != 1u || (buf[vs] != '0' && buf[vs] != '1')) {
+            if (klen == 0u || vlen == 0u) {
+                return -EINVAL;
+            }
+
+            if (klen == 4u && memcmp(buf + ks, "mode", 4u) == 0) {
+                char mstr[32];
+                enum dijun_npu_backend_mode pm;
+                if (seen_mode || vlen >= sizeof(mstr)) return -EINVAL;
+                memcpy(mstr, buf + vs, vlen);
+                mstr[vlen] = '\0';
+                if (dijun_npu_switch_parse_mode_str(mstr, &pm) != 0) return -EINVAL;
+                seen_mode = true;
+                mode_from_key = pm;
+                continue;
+            }
+
+            if (vlen != 1u || (buf[vs] != '0' && buf[vs] != '1')) {
                 return -EINVAL;
             }
             vnum = (uint32_t)(buf[vs] - '0');
@@ -381,7 +461,36 @@ int dijun_npu_switch_parse_buffer(const char *buf, size_t len,
         }
     }
 
+    if (seen_mode) {
+        struct dijun_npu_switch_cfg msw = dijun_npu_mode_to_switch(mode_from_key);
+        if (seen_oss && sw.oss_backend != msw.oss_backend) return -EINVAL;
+        if (seen_fb && sw.fallback_stock != msw.fallback_stock) return -EINVAL;
+        sw = msw;
+    }
+
     *out_sw = sw;
+    return 0;
+}
+
+int dijun_npu_switch_resolve(const char *cfg_path,
+                             const char *prop_value,
+                             struct dijun_npu_switch_cfg *out_sw)
+{
+    if (!out_sw) return -EINVAL;
+    *out_sw = dijun_npu_switch_default();
+
+    /* Read-only property takes precedence when explicitly set and valid. */
+    if (prop_value && prop_value[0] != '\0') {
+        enum dijun_npu_backend_mode pm;
+        if (dijun_npu_switch_parse_mode_str(prop_value, &pm) != 0) {
+            return -EINVAL;
+        }
+        *out_sw = dijun_npu_mode_to_switch(pm);
+        return 0;
+    }
+    if (cfg_path && cfg_path[0] != '\0') {
+        return dijun_npu_switch_load_file(cfg_path, out_sw);
+    }
     return 0;
 }
 
@@ -503,6 +612,8 @@ int dijun_npu_dual_create(const struct dijun_npu_dual_cfg *cfg,
         ctx->allow_any_hw_target = cfg->allow_any_hw_target;
         ctx->oss_ops = cfg->oss_ops;
         ctx->stock_ops = cfg->stock_ops;
+        ctx->ocm_pool = cfg->ocm_pool;
+        ctx->vdsp_pil = cfg->vdsp_pil;
         ctx->idle_grace_ms = cfg->idle_grace_ms ? cfg->idle_grace_ms : 1000u;
     } else {
         ctx->idle_grace_ms = 1000u;
@@ -792,14 +903,21 @@ int dijun_npu_dual_load_model(struct dijun_npu_dual_ctx *ctx,
     } else if (mode == DIJUN_NPU_MODE_STOCK_ONLY) {
         rc = ensure_stock_slot_loaded_locked(ctx, sl);
     } else {
-        /* OSS_WITH_FALLBACK: prefer OSS; fall back ONLY on -ENOTSUP/-EPROTONOSUPPORT
-         * (or when OSS engine is uncompiled and check_model_fn was never invoked).
+        /* OSS_WITH_FALLBACK: prefer OSS; fall back ONLY on -ENOTSUP/-EPROTONOSUPPORT/-ENODEV
+         * (after parse_nbg_prefix already validated VPMN + 0x1000002B), or when OSS engine
+         * is uncompiled and check_model_fn was never invoked.
          * Validation / bounds / I/O errors are ALWAYS strict Fail-Closed. */
         if (sl->oss_supported && ctx->oss_ops.exec_nbg_fn) {
             rc = 0;
         } else if (is_fallback_eligible_err(sl->oss_support_rc) ||
                    (!ctx->oss_ops.exec_nbg_fn && !sl->oss_checked)) {
+            bool eng_missing = (!ctx->oss_ops.exec_nbg_fn && !sl->oss_checked);
+            enum dijun_npu_fallback_reason fb_r = classify_fallback_reason(sl->oss_support_rc, eng_missing);
             rc = ensure_stock_slot_loaded_locked(ctx, sl);
+            if (rc == 0) {
+                sl->fallback_reason = fb_r;
+                record_fallback_locked(ctx, fb_r, sl->oss_support_rc, sl->meta.format_ver);
+            }
         } else {
             rc = (sl->oss_support_rc < 0) ? sl->oss_support_rc : -ENOTSUP;
         }
@@ -828,6 +946,9 @@ int dijun_npu_dual_load_model(struct dijun_npu_dual_ctx *ctx,
     out_resp->backend_hw = 1u;
     out_resp->oss_supported = sl->oss_supported ? 1u : 0u;
     out_resp->oss_support_rc = sl->oss_support_rc;
+    out_resp->fallback_reason = sl->fallback_reason;
+    snprintf(out_resp->fallback_reason_tag, sizeof(out_resp->fallback_reason_tag),
+             "%s", dijun_npu_fallback_reason_name(sl->fallback_reason));
 
     pthread_mutex_unlock(&ctx->lock);
     return 0;
@@ -1063,22 +1184,105 @@ static int run_oss_dmabuf_locked(struct dijun_npu_dual_ctx *ctx,
     struct dijun_npu_oss_io_slice in_slices[DIJUN_NPU_OSS_MAX_IN_TENSORS];
     struct dijun_npu_oss_out_slice out_slices[DIJUN_NPU_OSS_MAX_OUT_TENSORS];
     struct dijun_npu_oss_exec_res eres;
+    struct dijun_npu_ocm_lease ocm_lease;
+    bool has_ocm_lease = false;
+    bool use_ocm_data_plane = ((req->flags & DIJUN_NPU_INFER_F_USE_OCM) != 0u);
+    int32_t ocm_rpmsg_fd = -1;
+    int32_t ocm_heap_idr = 0;
+    int32_t ocm_iommu_prot = 0;
+    bool dma_reg_in[DIJUN_NPU_OSS_MAX_IN_TENSORS] = { 0 };
+    bool dma_reg_out[DIJUN_NPU_OSS_MAX_OUT_TENSORS] = { 0 };
+    uint64_t ocm_owner_tag = (uint64_t)(uintptr_t)ctx;
     uint32_t target_mhz;
     uint32_t ddr_mhz;
     uint32_t i;
     uint32_t j;
     int rc = 0;
 
-    if (!ctx->oss_ops.exec_nbg_fn) {
-        return -ENOSYS;
-    }
     if (!sl->oss_supported) {
         return (sl->oss_support_rc < 0) ? sl->oss_support_rc : -ENOTSUP;
+    }
+    if (use_ocm_data_plane) {
+        /* P1-4: never perform unused rpmsg_fd=-1 OCM churn; require real data-plane hooks. */
+        if (!ctx->ocm_pool || !ctx->oss_ops.get_ocm_ctx_fn || !ctx->oss_ops.exec_nbg_ocm_fn) {
+            return -ENOTSUP;
+        }
+    } else if (!ctx->oss_ops.exec_nbg_fn) {
+        return -ENOSYS;
     }
 
     memset(in_slices, 0, sizeof(in_slices));
     memset(out_slices, 0, sizeof(out_slices));
     memset(&eres, 0, sizeof(eres));
+    memset(&ocm_lease, 0, sizeof(ocm_lease));
+
+    if (ctx->ocm_pool) {
+        for (i = 0u; i < req->num_inputs; i++) {
+            bool dup_same = false;
+            for (uint32_t k = 0u; k < i; k++) {
+                if (in_v[k].fd == in_v[i].fd && in_v[k].bytes == in_v[i].bytes) {
+                    dup_same = true;
+                    break;
+                }
+            }
+            if (!dup_same) {
+                int rrc = dijun_npu_ocm_register_dma_ref(ctx->ocm_pool, in_v[i].fd, in_v[i].bytes);
+                if (rrc == 0) {
+                    dma_reg_in[i] = true;
+                } else if (rrc == -EEXIST) {
+                    rc = rrc;
+                    goto cleanup;
+                }
+            }
+        }
+        for (j = 0u; j < req->num_outputs; j++) {
+            bool dup_same = false;
+            for (uint32_t k = 0u; k < req->num_inputs; k++) {
+                if (in_v[k].fd == out_v[j].fd && in_v[k].bytes == out_v[j].bytes) {
+                    dup_same = true;
+                    break;
+                }
+            }
+            if (!dup_same) {
+                for (uint32_t k = 0u; k < j; k++) {
+                    if (out_v[k].fd == out_v[j].fd && out_v[k].bytes == out_v[j].bytes) {
+                        dup_same = true;
+                        break;
+                    }
+                }
+            }
+            if (!dup_same) {
+                int rrc = dijun_npu_ocm_register_dma_ref(ctx->ocm_pool, out_v[j].fd, out_v[j].bytes);
+                if (rrc == 0) {
+                    dma_reg_out[j] = true;
+                } else if (rrc == -EEXIST) {
+                    rc = rrc;
+                    goto cleanup;
+                }
+            }
+        }
+        if (use_ocm_data_plane) {
+            int grc = ctx->oss_ops.get_ocm_ctx_fn(ctx->oss_ops.ctx,
+                                                  &ocm_rpmsg_fd,
+                                                  &ocm_heap_idr,
+                                                  &ocm_iommu_prot);
+            if (grc < 0) {
+                rc = grc;
+                goto cleanup;
+            }
+            if (ocm_rpmsg_fd < 0 || ocm_heap_idr <= 0) {
+                rc = -ENOTSUP;
+                goto cleanup;
+            }
+            rc = dijun_npu_ocm_alloc(ctx->ocm_pool, DIJUN_NPU_OSS_OCM_DEFAULT_BYTES,
+                                     ocm_owner_tag, ocm_rpmsg_fd, ocm_heap_idr,
+                                     ocm_iommu_prot, &ocm_lease);
+            if (rc != 0) {
+                goto cleanup;
+            }
+            has_ocm_lease = true;
+        }
+    }
 
     /* Genuine kernel DMA-BUF (DMA_BUF_IOCTL_SYNC succeeds, immutable size -> SIGBUS impossible)
      * maps zero-copy directly; untrusted regular/memfd files use SIGBUS-proof pread/pwrite staging. */
@@ -1142,12 +1346,22 @@ static int run_oss_dmabuf_locked(struct dijun_npu_dual_ctx *ctx,
     ctx->oss_calls++;
     ctx->hw_possibly_awake = true;
     ctx->last_activity_us = mono_now_us();
-    rc = ctx->oss_ops.exec_nbg_fn(ctx->oss_ops.ctx,
-                                  sl->nbg_copy, sl->nbg_len,
-                                  req->perf_level, req->priority, ddr_mhz,
-                                  req->num_inputs, in_slices,
-                                  req->num_outputs, out_slices,
-                                  &eres);
+    if (has_ocm_lease) {
+        rc = ctx->oss_ops.exec_nbg_ocm_fn(ctx->oss_ops.ctx,
+                                          sl->nbg_copy, sl->nbg_len,
+                                          req->perf_level, req->priority, ddr_mhz,
+                                          req->num_inputs, in_slices,
+                                          req->num_outputs, out_slices,
+                                          ocm_rpmsg_fd, &ocm_lease,
+                                          &eres);
+    } else {
+        rc = ctx->oss_ops.exec_nbg_fn(ctx->oss_ops.ctx,
+                                      sl->nbg_copy, sl->nbg_len,
+                                      req->perf_level, req->priority, ddr_mhz,
+                                      req->num_inputs, in_slices,
+                                      req->num_outputs, out_slices,
+                                      &eres);
+    }
 
     if (rc == 0) {
         for (j = 0u; j < req->num_outputs; j++) {
@@ -1213,10 +1427,28 @@ static int run_oss_dmabuf_locked(struct dijun_npu_dual_ctx *ctx,
         out_resp->ts_hw = eres.ts_hw;
         out_resp->hw_time_us = safe_hw_us;
         out_resp->ts_hw_fallback_used = fb_used;
+        out_resp->ocm_idr_used = has_ocm_lease ? (uint32_t)ocm_lease.ocm_idr : 0u;
+        out_resp->ocm_alloc_gen = has_ocm_lease ? ocm_lease.alloc_gen : 0u;
         ctx->current_freq_mhz = out_resp->voted_freq_mhz;
     }
 
 cleanup:
+    if (has_ocm_lease && ctx->ocm_pool) {
+        (void)dijun_npu_ocm_return(ctx->ocm_pool, &ocm_lease, ocm_owner_tag, ocm_rpmsg_fd);
+        has_ocm_lease = false;
+    }
+    if (ctx->ocm_pool) {
+        for (j = req->num_outputs; j > 0u; j--) {
+            if (dma_reg_out[j - 1u]) {
+                (void)dijun_npu_ocm_unregister_dma_ref(ctx->ocm_pool, out_v[j - 1u].fd, out_v[j - 1u].bytes);
+            }
+        }
+        for (i = req->num_inputs; i > 0u; i--) {
+            if (dma_reg_in[i - 1u]) {
+                (void)dijun_npu_ocm_unregister_dma_ref(ctx->ocm_pool, in_v[i - 1u].fd, in_v[i - 1u].bytes);
+            }
+        }
+    }
     for (j = req->num_outputs; j > 0u; j--) {
         if (out_sync_started[j - 1u]) {
             (void)try_dmabuf_sync(out_v[j - 1u].fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
@@ -1351,13 +1583,49 @@ int dijun_npu_dual_infer_dmabuf(struct dijun_npu_dual_ctx *ctx,
     } else if (mode == DIJUN_NPU_MODE_OSS_STRICT) {
         rc = run_oss_dmabuf_locked(ctx, sl, req, in_v, out_v, out_resp);
     } else {
-        /* OSS_WITH_FALLBACK: attempt OSS first; fall back ONLY on -ENOTSUP/-EPROTONOSUPPORT. */
-        rc = run_oss_dmabuf_locked(ctx, sl, req, in_v, out_v, out_resp);
-        if (rc != 0 && is_fallback_eligible_err(rc)) {
-            memset(out_resp, 0, sizeof(*out_resp));
+        /* P0-7: OSS_WITH_FALLBACK honors pre-decided load_model fallback (uncompiled
+         * engine, missing /dev/hpc-* node, unsupported op/NBG) and eligible OSS errors. */
+        bool pre_decided_fallback =
+            !sl->oss_supported &&
+            (sl->fallback_reason == DIJUN_NPU_FB_ENGINE_UNCOMPILED ||
+             sl->fallback_reason == DIJUN_NPU_FB_DEV_NODE_UNAVAILABLE ||
+             sl->fallback_reason == DIJUN_NPU_FB_UNSUPPORTED_OP ||
+             sl->fallback_reason == DIJUN_NPU_FB_UNSUPPORTED_NBG_VER ||
+             (!ctx->oss_ops.exec_nbg_fn && !sl->oss_checked));
+        if (pre_decided_fallback) {
+            enum dijun_npu_fallback_reason fb_r = sl->fallback_reason;
+            bool eng_missing = (!ctx->oss_ops.exec_nbg_fn && !sl->oss_checked);
+            if (fb_r == DIJUN_NPU_FB_NONE) {
+                fb_r = classify_fallback_reason(sl->oss_support_rc, eng_missing);
+            }
             ctx->fallback_calls++;
+            record_fallback_locked(ctx, fb_r, sl->oss_support_rc, sl->meta.format_ver);
             rc = run_stock_dmabuf_locked(ctx, sl, req, in_fds, out_fds,
                                          DIJUN_NPU_ROUTE_OSS_FALLBACK_STOCK, out_resp);
+            if (rc == 0) {
+                out_resp->fallback_reason = fb_r;
+                snprintf(out_resp->fallback_reason_tag, sizeof(out_resp->fallback_reason_tag),
+                         "%s", dijun_npu_fallback_reason_name(fb_r));
+            }
+        } else {
+            rc = run_oss_dmabuf_locked(ctx, sl, req, in_v, out_v, out_resp);
+            if (rc != 0 &&
+                (is_fallback_eligible_err(rc) ||
+                 (rc == -ENOSYS && !ctx->oss_ops.exec_nbg_fn))) {
+                int oss_err = rc;
+                bool eng_missing = (oss_err == -ENOSYS && !ctx->oss_ops.exec_nbg_fn);
+                enum dijun_npu_fallback_reason fb_r = classify_fallback_reason(oss_err, eng_missing);
+                memset(out_resp, 0, sizeof(*out_resp));
+                ctx->fallback_calls++;
+                record_fallback_locked(ctx, fb_r, oss_err, sl->meta.format_ver);
+                rc = run_stock_dmabuf_locked(ctx, sl, req, in_fds, out_fds,
+                                             DIJUN_NPU_ROUTE_OSS_FALLBACK_STOCK, out_resp);
+                if (rc == 0) {
+                    out_resp->fallback_reason = fb_r;
+                    snprintf(out_resp->fallback_reason_tag, sizeof(out_resp->fallback_reason_tag),
+                             "%s", dijun_npu_fallback_reason_name(fb_r));
+                }
+            }
         }
     }
 
@@ -1399,6 +1667,12 @@ int dijun_npu_dual_unload_model(struct dijun_npu_dual_ctx *ctx,
         }
         if (ctx->stock_ops.release_idle_fn) {
             (void)ctx->stock_ops.release_idle_fn(ctx->stock_ops.ctx, false);
+        }
+        if (ctx->ocm_pool) {
+            (void)dijun_npu_ocm_release_idle(ctx->ocm_pool, NULL);
+        }
+        if (ctx->vdsp_pil) {
+            (void)dijun_vdsp_pil_release_idle(ctx->vdsp_pil, NULL);
         }
         if (rel_oss) {
             ctx->hw_possibly_awake = false;
@@ -1500,6 +1774,18 @@ int dijun_npu_dual_release_idle(struct dijun_npu_dual_ctx *ctx,
             if (src != 0 && rc == 0) rc = src;
             if (src == 0) rel = true;
         }
+        if (ctx->ocm_pool) {
+            bool ocm_clean = false;
+            int orc2 = dijun_npu_ocm_release_idle(ctx->ocm_pool, &ocm_clean);
+            if (orc2 != 0 && rc == 0) rc = orc2;
+            if (ocm_clean) rel = true;
+        }
+        if (ctx->vdsp_pil) {
+            bool vdsp_clean = false;
+            int vrc = dijun_vdsp_pil_release_idle(ctx->vdsp_pil, &vdsp_clean);
+            if (vrc != 0 && rc == 0) rc = vrc;
+            if (vdsp_clean) rel = true;
+        }
         if (rel || force_now) {
             ctx->current_freq_mhz = 0u;
             ctx->hw_possibly_awake = false;
@@ -1540,6 +1826,12 @@ int dijun_npu_dual_idle_grace_timeout_ms(struct dijun_npu_dual_ctx *ctx)
         if (ctx->stock_ops.release_idle_fn) {
             (void)ctx->stock_ops.release_idle_fn(ctx->stock_ops.ctx, true);
         }
+        if (ctx->ocm_pool) {
+            (void)dijun_npu_ocm_release_idle(ctx->ocm_pool, NULL);
+        }
+        if (ctx->vdsp_pil) {
+            (void)dijun_vdsp_pil_release_idle(ctx->vdsp_pil, NULL);
+        }
         ctx->current_freq_mhz = 0u;
         ctx->hw_possibly_awake = false;
         timeout_ms = -1;
@@ -1570,6 +1862,82 @@ int dijun_npu_dual_get_stats(struct dijun_npu_dual_ctx *ctx,
     out_stats->mode_switches = ctx->mode_switches;
     pthread_mutex_unlock(&ctx->lock);
     return 0;
+}
+
+int dijun_npu_dual_get_ext_stats(struct dijun_npu_dual_ctx *ctx,
+                                 struct dijun_npu_dual_ext_stats *out_ext)
+{
+    if (!ctx || !out_ext) {
+        return -EINVAL;
+    }
+    memset(out_ext, 0, sizeof(*out_ext));
+    out_ext->struct_version = DIJUN_NPU_DUAL_EXT_STATS_VERSION;
+    out_ext->struct_size = (uint32_t)sizeof(*out_ext);
+    pthread_mutex_lock(&ctx->lock);
+    out_ext->last_fallback_reason_code = ctx->last_fallback_reason_code;
+    out_ext->last_fallback_err = ctx->last_fallback_err;
+    out_ext->last_fallback_nbg_ver = ctx->last_fallback_nbg_ver;
+    memcpy(out_ext->last_fallback_reason, ctx->last_fallback_reason,
+           sizeof(out_ext->last_fallback_reason));
+    if (ctx->ocm_pool) {
+        struct dijun_npu_ocm_stats os;
+        if (dijun_npu_ocm_get_stats(ctx->ocm_pool, &os) == 0) {
+            out_ext->ocm_active_leases = os.active_leases;
+            out_ext->ocm_used_bytes = os.used_bytes;
+            out_ext->ocm_power_votes = os.power_vote_count;
+            out_ext->ocm_open_fds = os.open_ocm_fds;
+            out_ext->ocm_alloc_calls = os.alloc_calls;
+            out_ext->ocm_return_calls = os.return_calls;
+            out_ext->ocm_aba_rejects = os.aba_rejects;
+            out_ext->ocm_unaligned_rejects = os.unaligned_rejects;
+            out_ext->ocm_collision_rejects = os.collision_rejects;
+        }
+    }
+    if (ctx->vdsp_pil) {
+        struct dijun_vdsp_pil_stats vs;
+        if (dijun_vdsp_pil_get_stats(ctx->vdsp_pil, &vs) == 0) {
+            out_ext->vdsp_pil_active_plugins = vs.active_plugins;
+            out_ext->vdsp_pil_active_maps = vs.active_maps;
+            out_ext->vdsp_pil_load_calls = vs.load_calls;
+            out_ext->vdsp_pil_exec_calls = vs.exec_calls;
+            out_ext->vdsp_pil_unload_calls = vs.unload_calls;
+            out_ext->vdsp_pil_siblings_retired = vs.siblings_retired_on_close;
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return 0;
+}
+
+bool dijun_npu_dual_is_idle_clean(struct dijun_npu_dual_ctx *ctx)
+{
+    bool clean;
+    if (!ctx) return true;
+    pthread_mutex_lock(&ctx->lock);
+    clean = (count_active_slots_locked(ctx) == 0u &&
+             !ctx->hw_possibly_awake &&
+             ctx->current_freq_mhz == 0u);
+    if (clean && ctx->ocm_pool) {
+        struct dijun_npu_ocm_stats os;
+        if (dijun_npu_ocm_get_stats(ctx->ocm_pool, &os) == 0) {
+            if (os.active_leases != 0u || os.used_bytes != 0u ||
+                os.power_vote_count != 0u || os.open_ocm_fds != 0u ||
+                os.quarantined_leases != 0u || os.dev_fd_open) {
+                clean = false;
+            }
+        }
+    }
+    if (clean && ctx->vdsp_pil) {
+        struct dijun_vdsp_pil_stats vs;
+        if (dijun_vdsp_pil_get_stats(ctx->vdsp_pil, &vs) == 0) {
+            if (vs.active_plugins != 0u || vs.active_maps != 0u ||
+                vs.active_ocm_leases != 0u || vs.quarantined_slots != 0u ||
+                vs.xvp_fd_open) {
+                clean = false;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return clean;
 }
 
 int dijun_npu_dual_nnrt_query_caps(struct dijun_npu_dual_ctx *ctx,

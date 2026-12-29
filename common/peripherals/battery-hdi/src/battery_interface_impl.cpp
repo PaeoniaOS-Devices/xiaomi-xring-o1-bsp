@@ -2561,6 +2561,8 @@ int32_t BatteryInterfaceImpl::GetBatteryConfig(const std::string& sceneName, std
         strcasecmp(sc, "charge_temp_limit") == 0 ||
         strcasecmp(sc, "typec_safety") == 0 ||
         strcasecmp(sc, "battery_health_pct") == 0 ||
+        strcasecmp(sc, "cycle_count") == 0 ||
+        strcasecmp(sc, "batt_cycle") == 0 ||
         strcasecmp(sc, "charge_full_mah") == 0 ||
         strcasecmp(sc, "charge_design_mah") == 0 ||
         strcasecmp(sc, "charged_mah") == 0) {
@@ -2597,6 +2599,9 @@ int32_t BatteryInterfaceImpl::GetBatteryConfig(const std::string& sceneName, std
             value = FormatTypeCSafetyReason(snap);
         } else if (strcasecmp(sc, "battery_health_pct") == 0) {
             value = std::to_string(snap.battery_health_pct);
+        } else if (strcasecmp(sc, "cycle_count") == 0 ||
+                   strcasecmp(sc, "batt_cycle") == 0) {
+            value = std::to_string(snap.cycle_count);
         } else if (strcasecmp(sc, "charge_full_mah") == 0) {
             value = std::to_string(snap.charge_full_mah);
         } else if (strcasecmp(sc, "charge_design_mah") == 0) {
@@ -2648,6 +2653,8 @@ int32_t BatteryInterfaceImpl::IsBatteryConfigSupported(const std::string& sceneN
              strcasecmp(sc, "charge_temp_limit") == 0 ||
              strcasecmp(sc, "typec_safety") == 0 ||
              strcasecmp(sc, "battery_health_pct") == 0 ||
+             strcasecmp(sc, "cycle_count") == 0 ||
+             strcasecmp(sc, "batt_cycle") == 0 ||
              strcasecmp(sc, "charge_full_mah") == 0 ||
              strcasecmp(sc, "charge_design_mah") == 0 ||
              strcasecmp(sc, "charged_mah") == 0);

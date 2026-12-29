@@ -773,6 +773,68 @@ int main(int argc, char** argv)
             (void)unlink(socdec_p.c_str());
             (void)unlink(pol_p.c_str());
         }
+
+        /* Case 11 (P1-2 SOH & Xiaomi BMS parity): fg_master ui_soh (+10% raw soh guardrail),
+         * soh_new ignored, fg_master cycle_count & charge_full_design fallbacks. */
+        {
+            const std::string bat_cyc_p = mock_root + "/sys/class/power_supply/battery/cycle_count";
+            const std::string bms_cyc_p = mock_root + "/sys/class/power_supply/bms/cycle_count";
+            const std::string bat_des_p = mock_root + "/sys/class/power_supply/battery/charge_full_design";
+            const std::string bms_des_p = mock_root + "/sys/class/power_supply/bms/charge_full_design";
+            const std::string fg_ui_p   = mock_root + "/sys/class/xm_power/fg_master/ui_soh";
+            const std::string fg_soh_p  = mock_root + "/sys/class/xm_power/fg_master/soh";
+            const std::string fg_new_p  = mock_root + "/sys/class/xm_power/fg_master/soh_new";
+            const std::string fg_cyc_p  = mock_root + "/sys/class/xm_power/fg_master/cycle_count";
+            const std::string fg_des_p  = mock_root + "/sys/class/xm_power/fg_master/charge_full_design";
+
+            (void)unlink(bat_cyc_p.c_str());
+            (void)unlink(bms_cyc_p.c_str());
+            (void)unlink(bat_des_p.c_str());
+            (void)unlink(bms_des_p.c_str());
+            (void)unlink(fg_ui_p.c_str());
+            (void)unlink(fg_soh_p.c_str());
+            write_node(mock_root, "sys/class/xm_power/fg_master/cycle_count", "137", 0444);
+            write_node(mock_root, "sys/class/xm_power/fg_master/charge_full_design", "6100000", 0444);
+            write_node(mock_root, "sys/class/power_supply/battery/charge_full", "5421000", 0444);
+            write_node(mock_root, "sys/class/xm_power/fg_master/soh_new", "100", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 11.1 reset");
+
+            bool sup = false;
+            std::string cv;
+            check_eq_i64(batt->IsBatteryConfigSupported("cycle_count", sup), HDF_SUCCESS, "Case 11 cycle_count supported");
+            check_true(sup, "Case 11 cycle_count == true");
+            check_eq_i64(batt->IsBatteryConfigSupported("batt_cycle", sup), HDF_SUCCESS, "Case 11 batt_cycle supported");
+            check_true(sup, "Case 11 batt_cycle == true");
+            check_eq_i64(batt->GetBatteryConfig("cycle_count", cv), HDF_SUCCESS, "Case 11.1 get cycle_count");
+            check_true(cv == "137", "Case 11.1 fg_master cycle_count == 137");
+            check_eq_i64(batt->GetBatteryConfig("charge_design_mah", cv), HDF_SUCCESS, "Case 11.1 get design");
+            check_true(cv == "6100", "Case 11.1 fg_master design == 6100");
+            check_eq_i64(batt->GetBatteryConfig("battery_health_pct", cv), HDF_SUCCESS, "Case 11.1 get health");
+            check_true(cv == "89", "Case 11.1 soh_new ignored -> fallback 89%");
+            check_eq_i64(batt->GetBatteryConfig("charge_full_mah", cv), HDF_SUCCESS, "Case 11.1 get full");
+            check_true(cv == "5421", "Case 11.1 fallback full == 5421");
+
+            write_node(mock_root, "sys/class/xm_power/fg_master/ui_soh", "95 252 1 4 95", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 11.2 reset");
+            check_eq_i64(batt->GetBatteryConfig("battery_health_pct", cv), HDF_SUCCESS, "Case 11.2 ui_soh health");
+            check_true(cv == "95", "Case 11.2 ui_soh[0] == 95");
+            check_eq_i64(batt->GetBatteryConfig("charge_full_mah", cv), HDF_SUCCESS, "Case 11.2 aligned fcc");
+            check_true(cv == "5795", "Case 11.2 aligned full == round(6100*95/100)=5795");
+
+            write_node(mock_root, "sys/class/xm_power/fg_master/soh", "84", 0444);
+            check_eq_i64(batt->SetBatteryConfig("__dijun_test_sysroot", mock_root), HDF_SUCCESS, "Case 11.3 reset");
+            check_eq_i64(batt->GetBatteryConfig("battery_health_pct", cv), HDF_SUCCESS, "Case 11.3 guardrail health");
+            check_true(cv == "94", "Case 11.3 ui_soh 95 clamped to raw_soh 84 + 10 == 94");
+            check_eq_i64(batt->GetBatteryConfig("charge_full_mah", cv), HDF_SUCCESS, "Case 11.3 guardrail fcc");
+            check_true(cv == "5734", "Case 11.3 clamped full == round(6100*94/100)=5734");
+
+            (void)unlink(fg_ui_p.c_str());
+            (void)unlink(fg_soh_p.c_str());
+            (void)unlink(fg_new_p.c_str());
+            (void)unlink(fg_cyc_p.c_str());
+            (void)unlink(fg_des_p.c_str());
+            write_node(mock_root, "sys/class/power_supply/battery/charge_full_design", "6100000", 0444);
+        }
     }
 
 #if defined(__has_feature)

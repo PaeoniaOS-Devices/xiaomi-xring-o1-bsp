@@ -1,0 +1,15 @@
+; SPDX-License-Identifier: Apache-2.0
+;; ============================================================================
+;; b000028 Track 5 (P0 Hardware GPS/GNSS T800 SAP + /dev/gps2scp)
+;; Formally registered in enforcing-boot-guard/configs/DELTA_CILS.json (b000028 23-CIL).
+;;
+;; Root cause:
+;;   dijun_sidecar_init binds /dev/gps2scp (u:object_r:dev_mt6639_gnss:s0) into
+;;   Sidecar rootfs, and gnss_daemon runs in u:r:dijun_sidecar_ril:s0 (fallback
+;;   dijun_sidecar_bridge) to open/ioctl /dev/gps2scp. Base vendor_common.cil
+;;   had zero allow rules for those Sidecar domains on dev_mt6639_gnss.
+;; ============================================================================
+
+(allow dijun_sidecar_init dev_mt6639_gnss (chr_file (getattr open read write ioctl)))
+(allow dijun_sidecar_ril dev_mt6639_gnss (chr_file (getattr open read write ioctl)))
+(allow dijun_sidecar_bridge dev_mt6639_gnss (chr_file (getattr open read write ioctl)))

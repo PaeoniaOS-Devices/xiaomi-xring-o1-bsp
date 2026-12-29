@@ -1615,6 +1615,21 @@ static int self_test_key_capture_cb(uint16_t key_code, void *user) {
     return 0;
 }
 
+static int touch_guard_tick_and_mark_dirty(touch_aod_ctx_t *ctx,
+                                           uint64_t now_ms, bool *snap_dirty) {
+    aod_disp_state_t prev_disp = ctx->disp_state;
+    uint64_t prev_ticks = ctx->aod_1hz_ticks;
+    uint64_t prev_sleeps = ctx->aod_auto_sleeps;
+    uint32_t prev_bri = ctx->last_written_bri;
+    int timeout_ms = touch_aod_tick(ctx, now_ms);
+    if (timeout_ms >= 0 || ctx->disp_state != prev_disp ||
+        ctx->aod_1hz_ticks != prev_ticks || ctx->aod_auto_sleeps != prev_sleeps ||
+        ctx->last_written_bri != prev_bri) {
+        if (snap_dirty) *snap_dirty = true;
+    }
+    return timeout_ms;
+}
+
 #ifdef DIJUN_TOUCH_GUARD_HOST_TEST
 int dijun_touch_guard_main(int argc, char **argv) {
 #else
@@ -1822,6 +1837,7 @@ int main(int argc, char **argv) {
     }
     (void)touch_aod_sync_hw_modes_at(&ctx, wired, wless, daemon_start_ms);
     (void)touch_aod_write_state_snapshot(&ctx);
+    bool snap_dirty = false;
 
     while (!g_stop_flag) {
         loop_iters++;
@@ -1848,6 +1864,7 @@ int main(int argc, char **argv) {
                                                  scr_chk, ctx.on_lockscreen);
                     (void)touch_aod_coldboot_health_sync(&ctx, now0);
                     (void)touch_aod_sync_hw_modes_at(&ctx, wired, wless, now0);
+                    snap_dirty = true;
                     coldboot_wait_ms = 2500;
                 } else if (up_ms < 30000ULL && !(ctx.policy.force_aod_off || !ctx.policy.aod_enabled)) {
                     touch_hand_set_screen_on(&hand_ctx, false);
@@ -1874,6 +1891,7 @@ int main(int argc, char **argv) {
                         touch_hand_set_screen_on(&hand_ctx, false);
                         ctx.coldboot_sync_attempts = 2U;
                     }
+                    snap_dirty = true;
                 } else {
                     coldboot_wait_ms = (int)(2500ULL - since_on);
                 }
@@ -1894,16 +1912,20 @@ int main(int argc, char **argv) {
                                          scr_rt, ctx.on_lockscreen);
             (void)touch_aod_sync_hw_modes_at(&ctx, wired, wless, now0);
             retry_ms = touch_aod_next_retry_timeout_ms(&ctx, now0);
+            snap_dirty = true;
         }
 
-        int timeout_ms = touch_aod_tick(&ctx, now0);
+        int timeout_ms = touch_guard_tick_and_mark_dirty(&ctx, now0, &snap_dirty);
         if (coldboot_wait_ms > 0 && (timeout_ms < 0 || coldboot_wait_ms < timeout_ms)) {
             timeout_ms = coldboot_wait_ms;
         }
         if (retry_ms > 0 && (timeout_ms < 0 || retry_ms < timeout_ms)) {
             timeout_ms = retry_ms;
         }
-        (void)touch_aod_write_state_snapshot(&ctx);
+        if (snap_dirty) {
+            (void)touch_aod_write_state_snapshot(&ctx);
+            snap_dirty = false;
+        }
 
         struct pollfd pfds[TOUCH_GUARD_MAX_EV_FDS + 4];
         int ev_map[TOUCH_GUARD_MAX_EV_FDS];
@@ -2136,6 +2158,7 @@ int main(int argc, char **argv) {
             }
 
             if (state_dirty || ev_handled || fd_changed) {
+                snap_dirty = true;
                 break;
             }
             /* Ignored non-config inotify / non-power uevents drained -> zero sysfs/disk churn! */

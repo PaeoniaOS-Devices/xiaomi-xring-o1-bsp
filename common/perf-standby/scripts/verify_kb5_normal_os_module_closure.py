@@ -37,9 +37,23 @@ from typing import Any
 sys.dont_write_bytecode = True
 
 EXPECTED_VERMAGIC_DEFAULT = "6.18.67-4k SMP preempt mod_unload modversions aarch64"
+EXPECTED_VERMAGIC_61870 = "6.18.70-4k SMP preempt mod_unload modversions aarch64"
 MODULE_SIG_MARKER = b"~Module signature appended~\n"
 LZ4_LEGACY_MAGIC = b"\x02\x21\x4c\x18"
 LEGACY_KVER_MARKERS = (b"6.18.32-4k", b"6.18.21-")
+LEGACY_KVER_MARKERS_61870 = (b"6.18.67-4k", b"6.18.32-4k", b"6.18.21-")
+
+HMOS_61870_ADDED_3_MODULES = (
+    "dijun_hmos_code_decrypt",
+    "dijun_hmos_dubai",
+    "dijun_hmos_ucollection",
+)
+
+OPTIONAL_ONDEMAND_XHEE2KVM_RELPATH = "lib/modules/xhee2kvm.ko"
+OPTIONAL_ONDEMAND_MODULES = frozenset({"xhee2kvm"})
+DEFAULT_KMOD_LOADER_C = Path(__file__).resolve().parents[1] / "src/dijun_kmod_loader.c"
+SUPPORTED_PROFILES = ("6.18.67", "6.18.70")
+_UNSET = object()
 
 VENDOR_13_KO_RELPATHS = (
     "lib/modules/dijun/dijun_hmos_exagear.ko",
@@ -117,6 +131,63 @@ ACTIVE_213_BASELINE = (
     "xring_usb_reset", "xring_vdec", "xring_venc", "xring_vpu_memmap",
     "xring_xhci_hcd", "xrisp_wl28661d", "xrisp_wl28681c", "xrsp_driver",
 )
+
+ACTIVE_216_BASELINE_61870 = tuple(sorted(set(ACTIVE_213_BASELINE) | set(HMOS_61870_ADDED_3_MODULES)))
+
+
+def _strip_c_comments_simple(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def check_kmod_loader_no_autoload_xhee2kvm(kmod_c: Path) -> list[str]:
+    """Fail-Closed check that xhee2kvm never enters k_stage2_mods[] or k_late_otg_mods[]."""
+    if not kmod_c.is_file():
+        return [f"Missing kmod loader source: {kmod_c}"]
+    code = _strip_c_comments_simple(kmod_c.read_text(encoding="utf-8"))
+    errs: list[str] = []
+    for arr_name in ("k_stage2_mods", "k_late_otg_mods"):
+        m = re.search(rf"\b{arr_name}\s*\[\s*\]\s*=\s*\{{(.*?)\}}\s*;", code, flags=re.S)
+        if not m:
+            errs.append(f"Could not locate {arr_name}[] in {kmod_c}")
+            continue
+        blk = m.group(1)
+        for em in re.finditer(r'\{\s*\d+[uU]?\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"', blk):
+            mn = norm_mod(em.group(1))
+            kf = norm_mod(em.group(2))
+            if mn in OPTIONAL_ONDEMAND_MODULES or kf in OPTIONAL_ONDEMAND_MODULES:
+                errs.append(f"{arr_name}[] contains forbidden on-demand module {em.group(1)!r}/{em.group(2)!r}")
+    return errs
+
+
+def profile_defaults(profile: str) -> dict[str, Any]:
+    if profile == "6.18.67":
+        return {
+            "active_baseline": ACTIVE_213_BASELINE,
+            "expected_vermagic": EXPECTED_VERMAGIC_DEFAULT,
+            "expected_vdlkm_count": 247,
+            "legacy_kver_markers": LEGACY_KVER_MARKERS,
+        }
+    if profile == "6.18.70":
+        return {
+            "active_baseline": ACTIVE_216_BASELINE_61870,
+            "expected_vermagic": EXPECTED_VERMAGIC_61870,
+            "expected_vdlkm_count": None,
+            "legacy_kver_markers": LEGACY_KVER_MARKERS_61870,
+        }
+    raise ValueError(f"Unsupported profile {profile!r}; expected one of {SUPPORTED_PROFILES}")
+
+
+def _default_scratch_parent() -> str | None:
+    env_tmp = os.environ.get("TMPDIR")
+    if env_tmp and not (env_tmp == "/tmp" or env_tmp.startswith("/tmp/") or env_tmp.startswith("/dev/shm")):
+        Path(env_tmp).mkdir(parents=True, exist_ok=True)
+        return env_tmp
+    nvme_dir = Path.home() / ".cache/paeonia-tmp"
+    if nvme_dir.is_dir():
+        return str(nvme_dir)
+    return None
 
 
 def norm_mod(name: str) -> str:
@@ -285,9 +356,13 @@ def inspect_closure(
     vboot_kos: dict[str, bytes],
     vdlkm_kos: dict[str, bytes],
     vendor_kos: dict[str, bytes],
-    active_baseline: tuple[str, ...] = ACTIVE_213_BASELINE,
-    expected_vermagic: str = EXPECTED_VERMAGIC_DEFAULT,
-    expected_vdlkm_count: int | None = 247,
+    profile: str = "6.18.67",
+    active_baseline: tuple[str, ...] | None = None,
+    expected_vermagic: str | None = None,
+    expected_vdlkm_count: Any = _UNSET,
+    legacy_kver_markers: tuple[bytes, ...] | None = None,
+    require_ondemand_xhee2kvm: bool = False,
+    kmod_loader_c: Path | None = None,
     require_signed_marker: bool = True,
     cert_der: Path | None = None,
     abi_gate_py: Path | None = None,
@@ -298,6 +373,12 @@ def inspect_closure(
     clang_bin_dir: Path | None = None,
     scratch_root: Path | None = None,
 ) -> dict[str, Any]:
+    pdef = profile_defaults(profile)
+    eff_baseline: tuple[str, ...] = pdef["active_baseline"] if active_baseline is None else active_baseline
+    eff_vermagic: str = pdef["expected_vermagic"] if expected_vermagic is None else expected_vermagic
+    eff_vdlkm_count: int | None = pdef["expected_vdlkm_count"] if expected_vdlkm_count is _UNSET else expected_vdlkm_count
+    eff_legacy_markers: tuple[bytes, ...] = pdef["legacy_kver_markers"] if legacy_kver_markers is None else legacy_kver_markers
+
     violations: list[dict[str, Any]] = []
     parts = {
         "vendor_boot": vboot_kos,
@@ -333,10 +414,10 @@ def inspect_closure(
             mi = parse_modinfo_fields(data)
             vm_list = mi.get("vermagic", [])
             vm = vm_list[0] if vm_list else ""
-            if expected_vermagic and vm != expected_vermagic:
-                vermagic_bad.append({"partition": pname, "path": rel, "vermagic": vm, "expected": expected_vermagic})
+            if eff_vermagic and vm != eff_vermagic:
+                vermagic_bad.append({"partition": pname, "path": rel, "vermagic": vm, "expected": eff_vermagic})
 
-            for leg in LEGACY_KVER_MARKERS:
+            for leg in eff_legacy_markers:
                 if leg in vm.encode("utf-8", errors="ignore") or leg.decode("ascii") in rel:
                     legacy_hits.append({"partition": pname, "path": rel, "marker": leg.decode("ascii")})
 
@@ -398,27 +479,68 @@ def inspect_closure(
         violations.append({"rule": "UNSIGNED_KO", "hits": unsigned_hits})
 
     # 6. vendor_dlkm count check
-    if expected_vdlkm_count is not None and len(vdlkm_kos) != expected_vdlkm_count:
+    if eff_vdlkm_count is not None and len(vdlkm_kos) != eff_vdlkm_count:
         violations.append({
             "rule": "VDLKM_COUNT_MISMATCH",
-            "expected": expected_vdlkm_count,
+            "expected": eff_vdlkm_count,
             "actual": len(vdlkm_kos),
         })
 
-    # 7. Active 213/213 baseline coverage
+    # 7. Active baseline coverage (213 for 6.18.67, 216 for 6.18.70)
     union_mods = set(by_norm_partitions.keys())
-    missing_213 = sorted(m for m in active_baseline if m not in union_mods)
-    if missing_213:
+    if OPTIONAL_ONDEMAND_MODULES & {norm_mod(m) for m in eff_baseline}:
+        violations.append({
+            "rule": "HMK1130_XHEE2KVM_IN_ACTIVE_BASELINE",
+            "detail": "On-demand module xhee2kvm must never be included in boot-active baseline",
+        })
+    missing_baseline = sorted(m for m in eff_baseline if m not in union_mods)
+    if missing_baseline:
         violations.append({
             "rule": "ACTIVE_213_GAP",
-            "missing_count": len(missing_213),
-            "missing": missing_213,
+            "missing_count": len(missing_baseline),
+            "missing": missing_baseline,
         })
+
+    # 7b. HMK1130 on-demand xhee2kvm placement & zero-autoload topology guard
+    xhee_locs = [
+        (pname, rel)
+        for pname, kmap in parts.items()
+        for rel in sorted(kmap.keys())
+        if norm_mod(rel) == "xhee2kvm"
+    ]
+    xhee_in_vdlkm_exact = OPTIONAL_ONDEMAND_XHEE2KVM_RELPATH in vdlkm_kos
+    xhee_wrong_locs = [
+        {"partition": pname, "path": rel}
+        for pname, rel in xhee_locs
+        if not (pname == "vendor_dlkm" and rel == OPTIONAL_ONDEMAND_XHEE2KVM_RELPATH)
+    ]
+    if xhee_wrong_locs:
+        violations.append({
+            "rule": "HMK1130_XHEE2KVM_WRONG_PARTITION",
+            "detail": f"xhee2kvm.ko allowed ONLY at vendor_dlkm:{OPTIONAL_ONDEMAND_XHEE2KVM_RELPATH}",
+            "hits": xhee_wrong_locs,
+        })
+    if require_ondemand_xhee2kvm and not xhee_in_vdlkm_exact:
+        violations.append({
+            "rule": "HMK1130_XHEE2KVM_MISSING",
+            "expected": f"vendor_dlkm:{OPTIONAL_ONDEMAND_XHEE2KVM_RELPATH}",
+        })
+    autoload_errs: list[str] = []
+    check_loader_path = kmod_loader_c
+    if check_loader_path is None and (require_ondemand_xhee2kvm or bool(xhee_locs)):
+        check_loader_path = DEFAULT_KMOD_LOADER_C
+    if check_loader_path is not None:
+        autoload_errs = check_kmod_loader_no_autoload_xhee2kvm(check_loader_path)
+        if autoload_errs:
+            violations.append({
+                "rule": "HMK1130_XHEE2KVM_AUTOLOAD_VIOLATION",
+                "errors": autoload_errs,
+            })
 
     # 8. Optional external gates (CMS, ABI, KCFI, non-stub)
     ext_gates: dict[str, Any] = {}
     own_tmp = scratch_root is None
-    work_dir = Path(tempfile.mkdtemp(prefix="kb5_closure_")) if own_tmp else scratch_root
+    work_dir = Path(tempfile.mkdtemp(prefix="kb5_closure_", dir=_default_scratch_parent())) if own_tmp else scratch_root
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
         # Materialize unique .ko union for ABI/KCFI/non-stub
@@ -462,7 +584,7 @@ def inspect_closure(
                     sys.executable, str(abi_gate_py),
                     "--our-symvers", str(symvers_path),
                     "--modules", str(union_dir),
-                    "--expect-vermagic", expected_vermagic,
+                    "--expect-vermagic", eff_vermagic,
                     "--json", str(abi_json),
                 ],
                 capture_output=True,
@@ -557,6 +679,8 @@ def inspect_closure(
 
     return {
         "schema_version": "dijun.kb5.normal_os_module_closure.v1",
+        "profile": profile,
+        "expected_vermagic": eff_vermagic,
         "passed": len(violations) == 0,
         "counts": {
             "vendor_boot_kos": len(vboot_kos),
@@ -564,10 +688,10 @@ def inspect_closure(
             "vendor_kos": len(vendor_kos),
             "total_instances": len(all_instances),
             "unique_modules": len(by_norm_partitions),
-            "active_baseline_total": len(active_baseline),
-            "active_baseline_covered": len(active_baseline) - len(missing_213),
-            "active_baseline_gaps": len(missing_213),
-            "expected_live_os_modules": len(active_baseline) + (1 if (peri_in_vb and peri_in_vd) else 0),
+            "active_baseline_total": len(eff_baseline),
+            "active_baseline_covered": len(eff_baseline) - len(missing_baseline),
+            "active_baseline_gaps": len(missing_baseline),
+            "expected_live_os_modules": len(eff_baseline) + (1 if (peri_in_vb and peri_in_vd) else 0),
         },
         "blocker_checks": {
             "KB5_P0_BLK1_peri_dvfs_in_vendor_boot": peri_in_vb,
@@ -582,6 +706,10 @@ def inspect_closure(
             "KB5_P1_HYG4_forbidden_modules": len(forbidden_hits),
             "unsigned_kos": len(unsigned_hits),
             "vermagic_mismatches": len(vermagic_bad),
+            "HMK1130_hmos_3ko_covered": sum(1 for m in HMOS_61870_ADDED_3_MODULES if m in union_mods),
+            "HMK1130_xhee2kvm_in_vdlkm_exact": xhee_in_vdlkm_exact,
+            "HMK1130_xhee2kvm_wrong_partition_hits": len(xhee_wrong_locs),
+            "HMK1130_xhee2kvm_autoload_violations": len(autoload_errs),
         },
         "external_gates": ext_gates,
         "violations": violations,
@@ -589,14 +717,20 @@ def inspect_closure(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="KB-5 Normal-OS 3-Image Module Closure Gate")
+    ap = argparse.ArgumentParser(description="KB-5 / HMK1130 Normal-OS 3-Image Module Closure Gate")
     ap.add_argument("--vendor-boot", required=True, help="Path to vendor_boot*.img or unpacked dir")
     ap.add_argument("--vendor-dlkm", required=True, help="Path to vendor_dlkm*.img or unpacked dir")
     ap.add_argument("--vendor", required=True, help="Path to vendor*.img or 13-ko overlay dir")
+    ap.add_argument("--profile", choices=SUPPORTED_PROFILES, default="6.18.67",
+                    help="Target kernel baseline profile (default: 6.18.67 for full backward compatibility)")
+    ap.add_argument("--require-ondemand-xhee2kvm", action="store_true",
+                    help="Require /vendor_dlkm/lib/modules/xhee2kvm.ko present and absent from autoload topology")
+    ap.add_argument("--kmod-loader-c", default="",
+                    help="Optional path to dijun_kmod_loader.c for zero-autoload verification of xhee2kvm")
     ap.add_argument("--erofs-export", default="", help="Path to erofs-export binary (needed for .img EROFS)")
     ap.add_argument("--audit-baseline", default="", help="Optional kb5_module_closure_audit_213_vs_275.json")
-    ap.add_argument("--expect-vermagic", default=EXPECTED_VERMAGIC_DEFAULT)
-    ap.add_argument("--expect-vdlkm-count", type=int, default=247)
+    ap.add_argument("--expect-vermagic", default="")
+    ap.add_argument("--expect-vdlkm-count", type=int, default=None)
     ap.add_argument("--allow-unsigned", action="store_true")
     ap.add_argument("--cert", default="", help="Optional DER signing cert for full CMS verify")
     ap.add_argument("--abi-gate", default="", help="Optional path to abi-gate.py")
@@ -609,7 +743,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", default="", help="Optional JSON report output path")
     args = ap.parse_args(argv)
 
-    scratch = Path(args.scratch_dir) if args.scratch_dir else Path(tempfile.mkdtemp(prefix="kb5_modgate_"))
+    scratch = (
+        Path(args.scratch_dir)
+        if args.scratch_dir
+        else Path(tempfile.mkdtemp(prefix="kb5_modgate_", dir=_default_scratch_parent()))
+    )
     own_scratch = not bool(args.scratch_dir)
     scratch.mkdir(parents=True, exist_ok=True)
     try:
@@ -630,18 +768,25 @@ def main(argv: list[str] | None = None) -> int:
             assert erofs_bin and erofs_bin.is_file(), "--erofs-export is required for EROFS vendor image"
             vendor_kos = extract_kos_from_erofs(vn_p, erofs_bin, scratch)
 
-        baseline = ACTIVE_213_BASELINE
+        baseline = None
         if args.audit_baseline:
             doc = json.loads(Path(args.audit_baseline).read_text(encoding="utf-8"))
             baseline = tuple(doc["active_213_full_list"])
+
+        exp_vdlkm: Any = _UNSET
+        if args.expect_vdlkm_count is not None:
+            exp_vdlkm = None if args.expect_vdlkm_count < 0 else args.expect_vdlkm_count
 
         report = inspect_closure(
             vboot_kos=vboot_kos,
             vdlkm_kos=vdlkm_kos,
             vendor_kos=vendor_kos,
+            profile=args.profile,
             active_baseline=baseline,
-            expected_vermagic=args.expect_vermagic,
-            expected_vdlkm_count=None if args.expect_vdlkm_count < 0 else args.expect_vdlkm_count,
+            expected_vermagic=args.expect_vermagic or None,
+            expected_vdlkm_count=exp_vdlkm,
+            require_ondemand_xhee2kvm=args.require_ondemand_xhee2kvm,
+            kmod_loader_c=Path(args.kmod_loader_c) if args.kmod_loader_c else None,
             require_signed_marker=not args.allow_unsigned,
             cert_der=Path(args.cert) if args.cert else None,
             abi_gate_py=Path(args.abi_gate) if args.abi_gate else None,

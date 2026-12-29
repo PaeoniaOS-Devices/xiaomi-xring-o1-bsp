@@ -505,8 +505,12 @@ static void mock_trace_push(int ev)
 
 static int mock_sys_open(const char *path, int flags, ...)
 {
-    (void)flags;
+    const int accmode = (flags & O_ACCMODE);
     if (strcmp(path, DIJUN_DMA_HEAP_SYSTEM_PATH) == 0) {
+        if (accmode != O_RDONLY) {
+            errno = EACCES;
+            return -1;
+        }
         if (g_r2 && atomic_load(&g_r2->dma_heap_enoent_mode)) {
             errno = ENOENT;
             return -1;
@@ -523,10 +527,28 @@ static int mock_sys_open(const char *path, int flags, ...)
         return -1;
     }
     if (strcmp(path, "/dev/hpc-cdev") == 0) {
+        /* b000041 Track T4: Enforce stock OS4.0.5.0 0444 system:system DAC strictly!
+         * Non-root callers opening /dev/hpc-cdev with O_RDWR/O_WRONLY receive -EACCES. */
+        if (accmode != O_RDONLY) {
+            errno = EACCES;
+            return -1;
+        }
         atomic_fetch_add(&g_hw.hpc_cdev_open_cnt, 1);
         return MOCK_FD_HPC_CDEV;
     }
+    if (strcmp(path, "/dev/hpc-heap") == 0 || strcmp(path, "/dev/ocm-buf") == 0) {
+        /* Stock OS4.0.5.0 0444 system:system ioctl-only nodes: reject O_RDWR/O_WRONLY */
+        if (accmode != O_RDONLY) {
+            errno = EACCES;
+            return -1;
+        }
+        return MOCK_FD_OTHER_DEV;
+    }
     if (strcmp(path, "/dev/hpc-rpmsg") == 0) {
+        if (accmode != O_RDWR) {
+            errno = EACCES;
+            return -1;
+        }
         if (!atomic_load(&g_hw.hpc_booted)) {
             atomic_fetch_add(&g_hw.rpmsg_open_before_boot_hits, 1);
             errno = ENODEV;

@@ -124,13 +124,26 @@ static void read_hwcodec_mode_str(char *buf, size_t cap)
         return;
     }
     char path[128];
+    int has_override = 0;
     pthread_mutex_lock(&g_mode_mu);
     if (g_mode_file_override[0]) {
         snprintf(path, sizeof(path), "%s", g_mode_file_override);
+        has_override = 1;
     } else {
-        snprintf(path, sizeof(path), "%s", DIJUN_HWCODEC_MODE_PATH);
+        path[0] = '\0';
     }
     pthread_mutex_unlock(&g_mode_mu);
+
+    if (!has_override) {
+        /* T6 (P0-5): Production service domains (e.g. av_codec_service OS_HCodecLoop) MUST NOT
+         * probe /data/local/tmp (triggers data_local_tmp:dir search AVC under Enforcing=1).
+         * Only root (uid 0) or shell/hdc (uid 2000) CLI probes consult DIJUN_HWCODEC_MODE_PATH. */
+        uid_t euid = geteuid();
+        if (euid != 0u && euid != 2000u) {
+            return;
+        }
+        snprintf(path, sizeof(path), "%s", DIJUN_HWCODEC_MODE_PATH);
+    }
 
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
@@ -376,6 +389,7 @@ static void calc_surface_handle_layout(uint32_t raw_w, uint32_t raw_h, int32_t b
 #define DMTA_V4_MAX_KEYS        32u
 #define DMTA_V4_ARENA_SIZE      3680u
 #define DMTA_V4_MOD_TRAILER_SZ  64u
+#define DMTA_V4_FLAG_CACHED_HEAP     (1u << 0) /* META_FLAG_CACHED_HEAP */
 #define DMTA_V4_FLAG_HAS_MOD_TRAILER (1u << 1)
 #define DMTA_V4_MAX_VAL_SIZE    2048u
 #define DMTA_KEY_CS_INFO        1u
@@ -823,7 +837,7 @@ static void write_dec_out_dmta_v4_page(struct omx_dmta_v4_page *pg,
 static void init_surface_dmta_v4_buffer(int fd, uint8_t *base, uint32_t aligned_pixels,
                                         uint32_t total_size, uint32_t stride,
                                         uint32_t height, uint32_t vis_w, uint32_t vis_h,
-                                        int32_t bh_fmt)
+                                        int32_t bh_fmt, uint32_t heap_used)
 {
     if (!base || total_size < aligned_pixels + 4096u) return;
     dijun_vpu_dmabuf_sync(fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_WRITE);
@@ -860,7 +874,10 @@ static void init_surface_dmta_v4_buffer(int fd, uint8_t *base, uint32_t aligned_
     pg->seq = 2u;
     pg->count = 0u;
     pg->arena_used = 0u;
-    pg->reserved0 = 1u;
+    /* P0-3-C: Only mark META_FLAG_CACHED_HEAP when backed by cached /dev/dma_heap/system,
+     * memfd fallback, or unknown heap; keep 0u for system-uncached so dijun_drm.c skips
+     * redundant per-frame mmap + poll + DMA_BUF_IOCTL_SYNC on uncached video frames. */
+    pg->reserved0 = dijun_vpu_heap_is_cached(heap_used) ? DMTA_V4_FLAG_CACHED_HEAP : 0u;
     pg->reserved1 = 0u;
     int is_p010 = (bh_fmt == OHOS_PIXEL_FMT_YCBCR_P010 || bh_fmt == OHOS_PIXEL_FMT_YCRCB_P010) ? 1 : 0;
     uint32_t cs_info[4] = {
@@ -902,6 +919,7 @@ static const struct omx_comp_desc g_omx_comps[] = {
     { "OMX.dijun.video.decoder.av1",        "video_decoder.av1",  "video/av1",  "video/av01", DIJUN_VPU_CODEC_AV1,  0u },
     { "OMX.xring.video.encoder.avc",        "video_encoder.avc",  "video/avc",  NULL,         DIJUN_VPU_CODEC_AVC,  1u },
     { "OMX.xring.video.encoder.hevc",       "video_encoder.hevc", "video/hevc", NULL,         DIJUN_VPU_CODEC_HEVC, 1u },
+    { "c2.xring.spatial_dap.encoder",             "video_encoder.spatial_dap-vision", "video/spatial_dap-vision", NULL, DIJUN_VPU_CODEC_HEVC, 1u },
 };
 
 static const size_t g_omx_comp_cnt = sizeof(g_omx_comps) / sizeof(g_omx_comps[0]);
@@ -1044,6 +1062,11 @@ struct omx_vpu_priv {
     uint32_t crop_y;
     uint32_t crop_w;
     uint32_t crop_h;
+    int      crop_reported_valid;
+    uint32_t crop_reported_x;
+    uint32_t crop_reported_y;
+    uint32_t crop_reported_w;
+    uint32_t crop_reported_h;
     struct dijun_vpu_process_resp_v2 last_dec_resp;
     uint8_t  last_hdr_meta_buf[DIJUN_VPU_MAX_RPU_BYTES];
     uint32_t last_hdr_meta_len;
@@ -1112,6 +1135,13 @@ struct omx_vpu_priv {
     struct omx_rpu_item rpu_fifo[MAX_RPU_OUT_FIFO];
     uint32_t rpu_head;
     uint32_t rpu_count;
+
+    /* Wave C2: c2.xring.spatial_dap.encoder / SpatialDap Vision P8.4/P8.1 encode routing state */
+    uint8_t  dyn_hdr_enc_profile;
+    uint8_t  dyn_hdr_rpu_verify_crc;
+    uint8_t  dyn_hdr_rpu_pending;
+    uint32_t dyn_hdr_rpu_len;
+    uint8_t  dyn_hdr_rpu_buf[DIJUN_VPU_MAX_RPU_BYTES];
 
     pthread_mutex_t mu;
     pthread_mutex_t cli_mu; /* BUG-GFX-04: leaf Sidecar RPC socket lock (strictly mu -> cli_mu) */
@@ -1408,6 +1438,11 @@ static void init_default_ports(struct omx_vpu_priv *p)
     p->crop_y = 0u;
     p->crop_w = 0u;
     p->crop_h = 0u;
+    p->crop_reported_valid = 0;
+    p->crop_reported_x = 0u;
+    p->crop_reported_y = 0u;
+    p->crop_reported_w = 0u;
+    p->crop_reported_h = 0u;
 
     p->port_buf_type[0] = 0u;
     p->port_buf_type[1] = 0u;
@@ -1435,7 +1470,7 @@ static void init_default_ports(struct omx_vpu_priv *p)
             pd->nBufferCountActual = (idx == 0u) ? 8u : 6u;
             pd->nBufferCountMin = 2u;
         } else {
-            pd->nBufferCountActual = (idx == 0u) ? 4u : 16u;
+            pd->nBufferCountActual = (idx == 0u) ? 8u : 16u;
             pd->nBufferCountMin = (idx == 0u) ? 2u : 12u;
         }
         pd->bEnabled = 1u;
@@ -1506,7 +1541,7 @@ static void refresh_port_sizes(struct omx_vpu_priv *p)
         int is_bs = (p->desc.is_encoder && idx == 1u) || (!p->desc.is_encoder && idx == 0u);
         uint32_t min_sz = is_bs ? bs_sz : yuv_sz;
         if (is_bs) {
-            if (p->port[idx].nBufferSize < 524288u) p->port[idx].nBufferSize = bs_sz;
+            if (p->port[idx].nBufferSize < min_sz) p->port[idx].nBufferSize = min_sz;
             if (p->port[idx].nBufferSize > max_bs) p->port[idx].nBufferSize = max_bs;
         } else {
             if (p->port[idx].nBufferSize < min_sz) p->port[idx].nBufferSize = min_sz;
@@ -2223,6 +2258,10 @@ static OMX_U32 ensure_vpu_session_locked(struct omx_vpu_priv *p)
                                    is_hevc_10bit_profile(p->hevc_param.profile)) ? 1 : 0;
             int is_p010_in = dijun_vpu_fmt_is_p010(dij_fmt) || hevc_prof_10bit;
             if (p->desc.is_encoder) {
+                if (p->dyn_hdr_enc_profile != DIJUN_DYN_HDR_ENC_PROFILE_NONE) {
+                    hevc_prof_10bit = 1;
+                    is_p010_in = 1;
+                }
                 if (hevc_prof_10bit && !dijun_vpu_fmt_is_p010(dij_fmt)) {
                     dij_fmt = DIJUN_VPU_FMT_P010;
                 }
@@ -2231,6 +2270,15 @@ static OMX_U32 ensure_vpu_session_locked(struct omx_vpu_priv *p)
                 if ((is_p010_in || enc_cs_10bit) && p->desc.codec_type == DIJUN_VPU_CODEC_HEVC &&
                     !is_hevc_10bit_profile(p->hevc_param.profile)) {
                     p->hevc_param.profile = 2u; /* Auto-upgrade HEVC Main -> Main10 */
+                }
+                if (p->dyn_hdr_enc_profile != DIJUN_DYN_HDR_ENC_PROFILE_NONE) {
+                    uint8_t dv_tc = (p->dyn_hdr_enc_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_1) ? 16u : 18u;
+                    uint32_t dv_hdr_bit = (p->dyn_hdr_enc_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_1)
+                                              ? DIJUN_VPU_FLAG_HDR_PQ
+                                              : DIJUN_VPU_FLAG_HDR_HLG;
+                    enc_hdr_flags |= DIJUN_VPU_FLAG_RPU_ATTACHED | DIJUN_VPU_FLAG_BT2020 | dv_hdr_bit;
+                    enc_vui_packed = dijun_vpu_pack_vui_dyn_hdr_u32(
+                        9u, dv_tc, 9u, 0u, 0u, p->dyn_hdr_enc_profile);
                 }
             }
             uint32_t wire_prof = (p->desc.codec_type == DIJUN_VPU_CODEC_HEVC)
@@ -2567,18 +2615,91 @@ static uint32_t compute_ext_slot_filled_bytes(const struct omx_buf_slot *sl,
     return (r->out_bytes_written <= sl->hdr.nAllocLen) ? r->out_bytes_written : sl->hdr.nAllocLen;
 }
 
+static int omx_crop_fits_port_locked(const struct omx_vpu_priv *p, uint32_t pidx,
+                                     uint32_t cx, uint32_t cy, uint32_t cw, uint32_t ch)
+{
+    if (!p || pidx >= 2u || cw < 16u || ch < 16u) return 0;
+    uint32_t fw = p->port[pidx].video.nFrameWidth ? p->port[pidx].video.nFrameWidth : 1280u;
+    uint32_t fh = p->port[pidx].video.nFrameHeight ? p->port[pidx].video.nFrameHeight : 720u;
+    if (cw > fw || ch > fh) return 0;
+    uint32_t bpp = is_p010_color(p->port[pidx].video.eColorFormat) ? 2u : 1u;
+    uint32_t max_w = fw;
+    if (p->port[pidx].video.nStride > 0) {
+        uint32_t spx = (uint32_t)p->port[pidx].video.nStride / bpp;
+        if (spx > max_w) max_w = spx;
+    }
+    uint32_t max_h = fh;
+    if (p->port[pidx].video.nSliceHeight > max_h) {
+        max_h = p->port[pidx].video.nSliceHeight;
+    }
+    if (cx >= max_w || cy >= max_h) return 0;
+    if (cw > max_w - cx || ch > max_h - cy) return 0;
+    return 1;
+}
+
+static void reset_reported_crop_locked(struct omx_vpu_priv *p)
+{
+    if (!p) return;
+    p->crop_reported_valid = 0;
+    p->crop_reported_x = 0u;
+    p->crop_reported_y = 0u;
+    p->crop_reported_w = 0u;
+    p->crop_reported_h = 0u;
+}
+
+static int omx_record_sub16_crop_event_locked(struct omx_vpu_priv *p,
+                                              const struct dijun_vpu_process_resp_v2 *r,
+                                              uint32_t ow, uint32_t oh)
+{
+    if (!p || !r || p->desc.is_encoder) return 0;
+    uint32_t cx = r->crop_x;
+    uint32_t cy = r->crop_y;
+    uint32_t cw = (r->crop_w >= 16u) ? r->crop_w : ow;
+    uint32_t ch = (r->crop_h >= 16u) ? r->crop_h : oh;
+    if (!omx_crop_fits_port_locked(p, 1u, cx, cy, cw, ch)) return 0;
+    p->crop_x = cx;
+    p->crop_y = cy;
+    p->crop_w = cw;
+    p->crop_h = ch;
+    p->crop_valid = 1;
+    if (p->crop_reported_valid &&
+        p->crop_reported_x == cx && p->crop_reported_y == cy &&
+        p->crop_reported_w == cw && p->crop_reported_h == ch) {
+        return 0;
+    }
+    p->crop_reported_valid = 1;
+    p->crop_reported_x = cx;
+    p->crop_reported_y = cy;
+    p->crop_reported_w = cw;
+    p->crop_reported_h = ch;
+    return 1;
+}
+
 static void sync_dec_port1_layout_locked(struct omx_vpu_priv *p,
                                          const struct dijun_vpu_process_resp_v2 *r,
                                          int allow_stride_update)
 {
     if (!p || !r || p->desc.is_encoder) return;
     if (r->out_width < 16u || r->out_height < 16u) return;
-    p->crop_x = r->crop_x;
-    p->crop_y = r->crop_y;
-    p->crop_w = r->out_width;
-    p->crop_h = r->out_height;
-    p->crop_valid = 1;
     if ((r->out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u) return;
+    uint32_t p1_fw = p->port[1].video.nFrameWidth;
+    uint32_t p1_fh = p->port[1].video.nFrameHeight;
+    if (p1_fw >= 16u && p1_fh >= 16u &&
+        (r->out_width > p1_fw || r->out_height > p1_fh ||
+         (p1_fw - r->out_width) >= 16u || (p1_fh - r->out_height) >= 16u)) {
+        return;
+    }
+    if (r->out_bytes_written > 0u) {
+        uint32_t cw = (r->crop_w >= 16u) ? r->crop_w : r->out_width;
+        uint32_t ch = (r->crop_h >= 16u) ? r->crop_h : r->out_height;
+        if (omx_crop_fits_port_locked(p, 1u, r->crop_x, r->crop_y, cw, ch)) {
+            p->crop_x = r->crop_x;
+            p->crop_y = r->crop_y;
+            p->crop_w = cw;
+            p->crop_h = ch;
+            p->crop_valid = 1;
+        }
+    }
     if (r->out_slice_height >= r->out_height) {
         p->port[1].video.nSliceHeight = r->out_slice_height;
     }
@@ -3273,11 +3394,24 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
         uint8_t rpu_tmp[DIJUN_VPU_MAX_RPU_BYTES];
         memset(&resp2, 0, sizeof(resp2));
 
+        uint8_t dv_rpu_local[DIJUN_VPU_MAX_RPU_BYTES];
+        uint32_t dv_rpu_len = 0u;
+        uint8_t dv_prof = 0u;
+        int dv_vcrc = 1;
         pthread_mutex_lock(&p->mu);
         if (p->desc.is_encoder) {
             uint32_t frame_hdr_flags = 0u;
             extract_enc_vui_and_hdr_locked(p, rpc_in_fd, is_p010, NULL, &frame_hdr_flags, NULL);
             pr2.flags |= frame_hdr_flags;
+            if (p->dyn_hdr_rpu_pending && p->dyn_hdr_rpu_len > 0u &&
+                p->dyn_hdr_rpu_len <= sizeof(dv_rpu_local)) {
+                dv_rpu_len = p->dyn_hdr_rpu_len;
+                dv_prof = p->dyn_hdr_enc_profile;
+                dv_vcrc = p->dyn_hdr_rpu_verify_crc ? 1 : 0;
+                memcpy(dv_rpu_local, p->dyn_hdr_rpu_buf, dv_rpu_len);
+                p->dyn_hdr_rpu_pending = 0u;
+                p->dyn_hdr_rpu_len = 0u;
+            }
         }
         int v2_sup = p->bridge_v2_supported;
         pthread_mutex_unlock(&p->mu);
@@ -3285,7 +3419,14 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
         /* BUG-GFX-04: Hold ONLY leaf cli_mu across blocking Sidecar VPU RPC so EmptyThisBuffer /
          * FillThisBuffer / GetParameter run concurrently with 0 us p->mu contention! */
         pthread_mutex_lock(&p->cli_mu);
-        if (v2_sup) {
+        if (dv_rpu_len > 0u && v2_sup) {
+            rc = dijun_vpu_client_set_dyn_hdr_rpu(&p->cli, sess_id, dv_prof, dv_vcrc,
+                                               dv_rpu_local, dv_rpu_len, NULL);
+            if (rc == 0) {
+                rc = dijun_vpu_client_process_frame_v2(&p->cli, &pr2, rpc_in_fd, rpc_out_fd,
+                                                       &resp2, rpu_tmp, sizeof(rpu_tmp));
+            }
+        } else if (v2_sup) {
             rc = dijun_vpu_client_process_frame_v2(&p->cli, &pr2, rpc_in_fd, rpc_out_fd,
                                                    &resp2, rpu_tmp, sizeof(rpu_tmp));
         } else {
@@ -3371,6 +3512,11 @@ static int process_pair_unlocked(struct omx_vpu_priv *p, struct omx_buf_slot *in
         }
 
         pthread_mutex_lock(&p->mu);
+        if (rc == -ESHUTDOWN) {
+            p->last_frame_wire_flags = resp2.out_flags;
+            p->last_dec_resp = resp2;
+            p->last_backend_used = resp2.backend_used;
+        }
         if (rc == 0) {
             p->last_frame_wire_flags = resp2.out_flags;
             p->last_dec_resp = resp2;
@@ -3720,6 +3866,10 @@ static void apply_res_chg_port1_hints_locked(struct omx_vpu_priv *p,
                                              uint32_t ow, uint32_t oh)
 {
     if (!p) return;
+    uint32_t old_w = p->port[1].video.nFrameWidth;
+    uint32_t old_h = p->port[1].video.nFrameHeight;
+    OMX_U32 old_cf = p->port[1].video.eColorFormat;
+    OMX_S32 old_sb = p->port[1].video.nStride;
     if (ow >= 16u && oh >= 16u) {
         p->port[0].video.nFrameWidth = ow;
         p->port[0].video.nFrameHeight = oh;
@@ -3730,19 +3880,29 @@ static void apply_res_chg_port1_hints_locked(struct omx_vpu_priv *p,
         p->port[1].video.eColorFormat = (OMX_U32)OHOS_PIXEL_FMT_YCBCR_P010;
         p->port_pix_fmt[1] = OHOS_PIXEL_FMT_YCBCR_P010;
     }
+    if ((ow >= 16u && oh >= 16u && (ow != old_w || oh != old_h)) ||
+        p->port[1].video.eColorFormat != old_cf ||
+        (r && r->out_stride_bytes >= 64u && old_sb > 0 && (uint32_t)old_sb > r->out_stride_bytes)) {
+        p->port[1].nBufferSize = 0u;
+    }
     refresh_port_sizes(p);
     if (r) {
         uint32_t p1_fmt = omx_to_dijun_fmt(p->port[1].video.eColorFormat);
         uint32_t eff_ow = (ow >= 16u) ? ow : p->port[1].video.nFrameWidth;
         uint32_t p1_sb = dijun_vpu_aligned_stride_bytes(eff_ow, p1_fmt);
-        if (r->out_stride_bytes > p1_sb && r->out_stride_bytes <= 32768u) {
+        if (r->out_stride_bytes > p1_sb &&
+            r->out_stride_bytes <= p1_sb + 128u &&
+            (r->out_stride_bytes % 64u) == 0u) {
             p1_sb = r->out_stride_bytes;
         }
         if (p1_sb > (uint32_t)p->port[1].video.nStride) {
             p->port[1].video.nStride = (OMX_S32)p1_sb;
         }
         uint32_t eff_sh = p->port[1].video.nSliceHeight;
-        if (oh >= 16u && r->out_slice_height >= oh) {
+        int sh_hint_valid = ((r->out_flags & DIJUN_VPU_FLAG_RES_CHANGED) != 0u ||
+                             r->out_slice_height <= oh + 64u) ? 1 : 0;
+        if (oh >= 16u && sh_hint_valid &&
+            r->out_slice_height >= oh && r->out_slice_height <= 8192u) {
             p->port[1].video.nSliceHeight = r->out_slice_height;
             eff_sh = r->out_slice_height;
         } else if (eff_sh < oh) {
@@ -3753,6 +3913,25 @@ static void apply_res_chg_port1_hints_locked(struct omx_vpu_priv *p,
         if (p1_need <= 0x7FFFFFFFULL && (OMX_U32)p1_need > p->port[1].nBufferSize) {
             p->port[1].nBufferSize = (OMX_U32)p1_need;
         }
+    }
+    if (!p->desc.is_encoder && ow >= 16u && oh >= 16u) {
+        uint32_t cw = (r && r->crop_w >= 16u) ? r->crop_w : ow;
+        uint32_t ch = (r && r->crop_h >= 16u) ? r->crop_h : oh;
+        uint32_t cx = r ? r->crop_x : 0u;
+        uint32_t cy = r ? r->crop_y : 0u;
+        if (omx_crop_fits_port_locked(p, 1u, cx, cy, cw, ch)) {
+            p->crop_x = cx;
+            p->crop_y = cy;
+            p->crop_w = cw;
+            p->crop_h = ch;
+        } else {
+            p->crop_x = 0u;
+            p->crop_y = 0u;
+            p->crop_w = p->port[1].video.nFrameWidth;
+            p->crop_h = p->port[1].video.nFrameHeight;
+        }
+        p->crop_valid = 1;
+        reset_reported_crop_locked(p);
     }
     uint32_t sugg_bufs = 0u;
     if (r) {
@@ -3945,6 +4124,7 @@ static void *omx_worker_main(void *arg)
                     p->draining_eos = 0;
                     p->poll_more_out = 0;
                     reset_ext_dpb_floor_locked(p);
+                    reset_reported_crop_locked(p);
                     p->port1_reconfig_pending = 0;
                     p->port1_reconfig_priming = 0;
                     p->port_disabling[0] = 0;
@@ -3997,6 +4177,7 @@ static void *omx_worker_main(void *arg)
                         p->port_enabling[0] = 0;
                         p->port_enabling[1] = 0;
                         if (prev_state == OMX_StateExecuting || prev_state == OMX_StatePause) {
+                            reset_reported_crop_locked(p);
                             p->sw_frame_idx = 0u;
                             p->enc_codeccfg_emitted = 0;
                             enc_clear_pending_locked(p, 0);
@@ -4091,7 +4272,10 @@ static void *omx_worker_main(void *arg)
                 p->local_sw_h264.frame_num = 0u;
                 p->sw_frame_idx = 0u;
                 p->enc_codeccfg_emitted = 0;
-                if (flush_out) enc_clear_pending_locked(p, 0);
+                if (flush_out) {
+                    enc_clear_pending_locked(p, 0);
+                    reset_reported_crop_locked(p);
+                }
                 p->force_idr_pending = 1u;
                 p->draining_eos = 0;
                 p->poll_more_out = 0;
@@ -4107,6 +4291,8 @@ static void *omx_worker_main(void *arg)
                 p->hw_error_emitted = 0;
                 p->rpu_head = 0u;
                 p->rpu_count = 0u;
+                p->dyn_hdr_rpu_pending = 0u;
+                p->dyn_hdr_rpu_len = 0u;
                 p->codec_cfg_pending = (p->codec_cfg_len > 0u) ? 1 : 0;
                 /* #7C-2: Idempotent Flush in OMX_StateLoaded / OMX_StateIdle ("configured"):
                  * only invoke IPC flush when a live session exists outside OMX_StateLoaded. */
@@ -4155,6 +4341,7 @@ static void *omx_worker_main(void *arg)
                     memcpy(fl_out, p->out_q, no * sizeof(fl_out[0]));
                     p->out_q_len = 0u;
                     enc_clear_pending_locked(p, 0);
+                    reset_reported_crop_locked(p);
                     p->port_enabling[1] = 0;
                     p->port1_reconfig_priming = 0;
                     p->poll_more_out = 0;
@@ -4438,8 +4625,7 @@ static void *omx_worker_main(void *arg)
                         if (cfg_res_chg || cfg_fmt_chg) {
                             apply_res_chg_port1_hints_locked(p, has_cresp2 ? &cresp2 : NULL, pw, ph);
                             reset_ext_dpb_floor_locked(p);
-                            if (p->port[1].bEnabled &&
-                                (p->ext_pool_active || count_port_bufs_locked(p, 1u) > 0u)) {
+                            if (p->port[1].bEnabled && count_port_bufs_locked(p, 1u) > 0u) {
                                 p->port1_reconfig_pending = 1;
                                 p->port1_reconfig_priming = 0;
                                 p->poll_more_out = 0;
@@ -4468,14 +4654,14 @@ static void *omx_worker_main(void *arg)
                 OMX_CALLBACKTYPE cbs = p->cbs;
                 OMX_PTR app = p->app_data;
                 pthread_mutex_unlock(&p->mu);
-                if (emit_port_changed && cbs.EventHandler) {
-                    cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
-                                     1u, OMX_IndexParamPortDefinition, NULL);
-                }
                 if (cbs.EmptyBufferDone) {
                     cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
                 }
                 slot_inflight_end(p, in_sl);
+                if (emit_port_changed && cbs.EventHandler) {
+                    cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
+                                     1u, OMX_IndexParamPortDefinition, NULL);
+                }
                 continue;
             }
             if (p->out_q_len == 0u || !p->port[1].bEnabled) {
@@ -4781,11 +4967,25 @@ static void *omx_worker_main(void *arg)
                     emit_sl->hdr.nFlags = ((dresp.out_flags & DIJUN_VPU_FLAG_KEYFRAME) ? OMX_BUFFERFLAG_SYNCFRAME : 0u) |
                                           (attach_eos ? OMX_BUFFERFLAG_EOS : 0u);
                     emit_sl->hdr.pAppPrivate = NULL;
+                    int fire_drain_crop = 0;
+                    if (!p->desc.is_encoder && p->ext_pool_active &&
+                        (dresp.out_flags & DIJUN_VPU_FLAG_RES_CHANGED) == 0u &&
+                        dresp.out_width >= 16u && dresp.out_height >= 16u &&
+                        dresp.out_width <= cur_w && dresp.out_height <= cur_h &&
+                        (cur_w - dresp.out_width) < 16u && (cur_h - dresp.out_height) < 16u &&
+                        (dresp.out_width != cur_w || dresp.out_height != cur_h || p->crop_reported_valid)) {
+                        fire_drain_crop = omx_record_sub16_crop_event_locked(
+                            p, &dresp, dresp.out_width, dresp.out_height);
+                    }
                     pthread_mutex_unlock(&p->mu);
                     if (cbs.FillBufferDone) {
                         cbs.FillBufferDone(&p->comp, app, &emit_sl->hdr);
                     }
                     slot_inflight_end(p, emit_sl);
+                    if (fire_drain_crop && cbs.EventHandler) {
+                        cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
+                                         1u, OMX_IndexConfigCommonOutputCropAlt, NULL);
+                    }
                     continue;
                 } else if (p->ext_pool_active && dresp.out_buf_id != 0u) {
                     /* R3.3-G2: Never fabricate FillBufferDone on mismatched out_q[0]; return orphan HW slot! */
@@ -5057,20 +5257,6 @@ static void *omx_worker_main(void *arg)
                 continue;
             }
 
-            int fire_port_changed = 0;
-            if (prc == 0 && !p->desc.is_encoder && ow >= 16u && oh >= 16u &&
-                (res_changed || ow != out_cur_w || oh != out_cur_h)) {
-                pthread_mutex_lock(&p->mu);
-                apply_res_chg_port1_hints_locked(p, &p->last_dec_resp, ow, oh);
-                p->port1_reconfig_pending = 1; /* R3.4-C3: Always pause in_q & drain until Port 1 reconfig + priming completes */
-                p->port1_reconfig_priming = 0;
-                p->poll_more_out = 0; /* Do NOT poll before old pool disabled & new pool primed */
-                p->ext_miss_wait = 0;
-                reset_ext_dpb_floor_locked(p);
-                pthread_mutex_unlock(&p->mu);
-                fire_port_changed = 1;
-            }
-
             if (in_sl->is_dyn_handle) {
                 pthread_mutex_lock(&p->mu);
                 release_dyn_slot_fd_locked(in_sl);
@@ -5078,7 +5264,18 @@ static void *omx_worker_main(void *arg)
             }
 
             if (prc == 0 && need_more_in) {
+                int fire_port_changed = 0;
                 pthread_mutex_lock(&p->mu);
+                if (!p->desc.is_encoder && ow >= 16u && oh >= 16u &&
+                    (res_changed || ow != out_cur_w || oh != out_cur_h)) {
+                    apply_res_chg_port1_hints_locked(p, &p->last_dec_resp, ow, oh);
+                    p->port1_reconfig_pending = 1; /* R3.4-C3: Always pause in_q & drain until Port 1 reconfig + priming completes */
+                    p->port1_reconfig_priming = 0;
+                    p->poll_more_out = 0; /* Do NOT poll before old pool disabled & new pool primed */
+                    p->ext_miss_wait = 0;
+                    reset_ext_dpb_floor_locked(p);
+                    fire_port_changed = 1;
+                }
                 if (!p->ext_pool_active && out_sl && p->out_q_len < MAX_OMX_BUFFERS) {
                     memmove(&p->out_q[1], &p->out_q[0], p->out_q_len * sizeof(out_sl));
                     p->out_q[0] = out_sl;
@@ -5089,21 +5286,21 @@ static void *omx_worker_main(void *arg)
                 }
                 if (in_was_eos) {
                     p->eos_pending_ts = in_ts;
-                    if (!res_changed) {
+                    if (!res_changed && !fire_port_changed) {
                         p->draining_eos = 1;
                         reset_ext_dpb_floor_locked(p);
                         pthread_cond_signal(&p->cv);
                     }
                 }
                 pthread_mutex_unlock(&p->mu);
-                if (fire_port_changed && cbs.EventHandler) {
-                    cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
-                                     1u, OMX_IndexParamPortDefinition, NULL);
-                }
                 if (cbs.EmptyBufferDone) {
                     cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
                 }
                 slot_inflight_end(p, in_sl);
+                if (fire_port_changed && cbs.EventHandler) {
+                    cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
+                                     1u, OMX_IndexParamPortDefinition, NULL);
+                }
                 continue;
             }
 
@@ -5136,15 +5333,25 @@ static void *omx_worker_main(void *arg)
                 continue;
             }
 
+            /* P0-2: Snapshot response and compute old-frame FillBufferDone geometry BEFORE
+             * mutating port[1] for any pending resolution change, then deliver EBD + FBD
+             * prior to updating port[1] and emitting OMX_EventPortSettingsChanged. */
+            struct dijun_vpu_process_resp_v2 saved_dec_resp;
+            memset(&saved_dec_resp, 0, sizeof(saved_dec_resp));
+            int need_post_layout_check = 0;
+            int is_sub16_crop_only = 0;
+            int will_reconfig_port1 = 0;
+            uint32_t orphan_gen = 0u, orphan_sid = 0u;
+            int return_orphan = 0;
+
+            pthread_mutex_lock(&p->mu);
+            saved_dec_resp = p->last_dec_resp;
             if (p->ext_pool_active) {
-                uint32_t orphan_gen = 0u, orphan_sid = 0u;
-                int return_orphan = 0;
-                pthread_mutex_lock(&p->mu);
                 if (written > 0u && ext_bid != 0u) {
                     out_sl = pop_ext_slot_from_out_q_locked(p, ext_bid);
                     if (out_sl) {
                         slot_inflight_begin_locked(out_sl);
-                        struct dijun_vpu_process_resp_v2 tmp_r = p->last_dec_resp;
+                        struct dijun_vpu_process_resp_v2 tmp_r = saved_dec_resp;
                         tmp_r.out_bytes_written = written;
                         tmp_r.out_width = ow;
                         tmp_r.out_height = oh;
@@ -5169,7 +5376,7 @@ static void *omx_worker_main(void *arg)
                         }
                     } else {
                         /* R3.3-G2: Never fabricate FillBufferDone on mismatched out_q[0]; return orphan HW slot! */
-                        orphan_gen = p->last_dec_resp.out_pool_gen;
+                        orphan_gen = saved_dec_resp.out_pool_gen;
                         orphan_sid = p->vpu_session_id;
                         return_orphan = (p->cli_connected && orphan_sid != 0u) ? 1 : 0;
                     }
@@ -5179,16 +5386,24 @@ static void *omx_worker_main(void *arg)
                     p->out_q_len--;
                     slot_inflight_begin_locked(out_sl);
                 }
-                pthread_mutex_unlock(&p->mu);
-                if (return_orphan) {
-                    pthread_mutex_lock(&p->cli_mu);
-                    (void)dijun_vpu_client_return_out_buf(&p->cli, orphan_sid, orphan_gen, ext_bid);
-                    pthread_mutex_unlock(&p->cli_mu);
+            }
+
+            if (prc == 0 && !p->desc.is_encoder && ow >= 16u && oh >= 16u) {
+                int dim_diff = (res_changed || ow != out_cur_w || oh != out_cur_h) ? 1 : 0;
+                int sub16_cand = (!res_changed && p->ext_pool_active && written > 0u &&
+                                  ow <= out_cur_w && oh <= out_cur_h &&
+                                  (out_cur_w - ow) < 16u && (out_cur_h - oh) < 16u &&
+                                  (dim_diff || p->crop_reported_valid)) ? 1 : 0;
+                if (sub16_cand) {
+                    need_post_layout_check = 1;
+                    is_sub16_crop_only = 1;
+                } else if (dim_diff) {
+                    need_post_layout_check = 1;
+                    will_reconfig_port1 = 1;
                 }
             }
 
-            if (prc == 0 && more_out && !res_changed && !fire_port_changed) {
-                pthread_mutex_lock(&p->mu);
+            if (prc == 0 && more_out && !res_changed && !will_reconfig_port1) {
                 p->poll_more_out = 1;
                 if (in_was_eos || (!p->desc.is_encoder && (p->last_frame_wire_flags & DIJUN_VPU_FLAG_EOS) != 0u)) {
                     p->draining_eos = 1;
@@ -5196,27 +5411,58 @@ static void *omx_worker_main(void *arg)
                     p->eos_pending_ts = in_ts;
                 }
                 pthread_cond_signal(&p->cv);
-                pthread_mutex_unlock(&p->mu);
             }
-
-            if (fire_port_changed && cbs.EventHandler) {
-                cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
-                                 1u, OMX_IndexParamPortDefinition, NULL);
-            }
-            if (cbs.EmptyBufferDone) {
-                cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
-            }
-            slot_inflight_end(p, in_sl);
             if (out_sl) {
                 out_sl->hdr.nOffset = 0u;
                 out_sl->hdr.nFilledLen = (prc == 0) ? written : 0u;
                 out_sl->hdr.nTimeStamp = (prc == 0) ? out_pts : in_ts;
                 out_sl->hdr.nFlags = (prc == 0) ? out_flags : 0u;
                 out_sl->hdr.pAppPrivate = NULL;
+            }
+            pthread_mutex_unlock(&p->mu);
+
+            if (return_orphan) {
+                pthread_mutex_lock(&p->cli_mu);
+                (void)dijun_vpu_client_return_out_buf(&p->cli, orphan_sid, orphan_gen, ext_bid);
+                pthread_mutex_unlock(&p->cli_mu);
+            }
+
+            if (cbs.EmptyBufferDone) {
+                cbs.EmptyBufferDone(&p->comp, app, &in_sl->hdr);
+            }
+            slot_inflight_end(p, in_sl);
+            if (out_sl) {
                 if (cbs.FillBufferDone) {
                     cbs.FillBufferDone(&p->comp, app, &out_sl->hdr);
                 }
                 slot_inflight_end(p, out_sl);
+            }
+
+            if (need_post_layout_check) {
+                int fire_port_changed = 0;
+                int fire_crop_changed = 0;
+                pthread_mutex_lock(&p->mu);
+                if (!p->stop_worker && p->state == OMX_StateExecuting && p->hw_fatal_err == OMX_ErrorNone) {
+                    if (is_sub16_crop_only) {
+                        fire_crop_changed = omx_record_sub16_crop_event_locked(p, &saved_dec_resp, ow, oh);
+                    } else if (will_reconfig_port1) {
+                        apply_res_chg_port1_hints_locked(p, &saved_dec_resp, ow, oh);
+                        p->port1_reconfig_pending = 1; /* R3.4-C3: Pause in_q & drain until Port 1 reconfig + priming completes */
+                        p->port1_reconfig_priming = 0;
+                        p->poll_more_out = 0; /* Do NOT poll before old pool disabled & new pool primed */
+                        p->ext_miss_wait = 0;
+                        reset_ext_dpb_floor_locked(p);
+                        fire_port_changed = 1;
+                    }
+                }
+                pthread_mutex_unlock(&p->mu);
+                if (fire_port_changed && cbs.EventHandler) {
+                    cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
+                                     1u, OMX_IndexParamPortDefinition, NULL);
+                } else if (fire_crop_changed && cbs.EventHandler) {
+                    cbs.EventHandler(&p->comp, app, OMX_EventPortSettingsChanged,
+                                     1u, OMX_IndexConfigCommonOutputCropAlt, NULL);
+                }
             }
             continue;
         }
@@ -5568,6 +5814,33 @@ static OMX_U32 comp_get_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
         u->nU32 = p->last_backend_used;
         break;
     }
+    case OMX_IndexExtDijunSpatialDapEncConfig: {
+        OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *dv = (OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *)pCompParam;
+        if (dv->nSize < 28u) { rc = OMX_ErrorBadParameter; break; }
+        dv->dyn_hdrProfile = p->dyn_hdr_enc_profile;
+        dv->verifyCrc = p->dyn_hdr_rpu_verify_crc;
+        dv->rpuLen = p->dyn_hdr_rpu_pending ? p->dyn_hdr_rpu_len : 0u;
+        dv->reserved = 0u;
+        if (dv->rpuLen > 0u && dv->nSize >= 28u + dv->rpuLen) {
+            memcpy(dv->rpuData, p->dyn_hdr_rpu_buf, dv->rpuLen);
+        }
+        break;
+    }
+    case OMX_IndexExtDijunThermalState: {
+        OMX_EXT_DIJUN_THERMAL_STATE *ts = (OMX_EXT_DIJUN_THERMAL_STATE *)pCompParam;
+        if (ts->nSize < sizeof(*ts)) { rc = OMX_ErrorBadParameter; break; }
+        memset(&ts->state, 0, sizeof(ts->state));
+        if (!p->cli_connected || !p->bridge_v2_supported) {
+            rc = OMX_ErrorInsufficientResources;
+            break;
+        }
+        uint32_t qsid = p->vpu_session_id;
+        pthread_mutex_lock(&p->cli_mu);
+        int qrc = dijun_vpu_client_query_thermal(&p->cli, qsid, &ts->state);
+        pthread_mutex_unlock(&p->cli_mu);
+        if (qrc != 0) rc = map_vpu_rc_to_omx_err(qrc);
+        break;
+    }
     default:
         break;
     }
@@ -5611,12 +5884,28 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
                    pd->nBufferCountActual <= MAX_OMX_BUFFERS) {
             p->port[idx].nBufferCountActual = pd->nBufferCountActual;
         }
+        OMX_U32 prev_p1_w = p->port[1].video.nFrameWidth;
+        OMX_U32 prev_p1_h = p->port[1].video.nFrameHeight;
         if (pd->video.nFrameWidth >= 16u && pd->video.nFrameHeight >= 16u &&
             pd->video.nFrameWidth <= 8192u && pd->video.nFrameHeight <= 8192u) {
             p->port[0].video.nFrameWidth = pd->video.nFrameWidth;
             p->port[0].video.nFrameHeight = pd->video.nFrameHeight;
             p->port[1].video.nFrameWidth = pd->video.nFrameWidth;
             p->port[1].video.nFrameHeight = pd->video.nFrameHeight;
+            if (p->crop_valid &&
+                (p->port[1].video.nFrameWidth != prev_p1_w ||
+                 p->port[1].video.nFrameHeight != prev_p1_h ||
+                 !omx_crop_fits_port_locked(p, 1u, p->crop_x, p->crop_y, p->crop_w, p->crop_h))) {
+                p->crop_valid = 0;
+                p->crop_x = 0u;
+                p->crop_y = 0u;
+                p->crop_w = 0u;
+                p->crop_h = 0u;
+                reset_reported_crop_locked(p);
+            } else if (p->port[1].video.nFrameWidth != prev_p1_w ||
+                       p->port[1].video.nFrameHeight != prev_p1_h) {
+                reset_reported_crop_locked(p);
+            }
         }
         OMX_S32 prev_stride = p->port[idx].video.nStride;
         OMX_U32 prev_slice_h = p->port[idx].video.nSliceHeight;
@@ -5661,15 +5950,17 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
             p->port_pix_fmt[idx] = gfmt;
             p->port[idx].video.eColorFormat = (OMX_U32)gfmt;
         }
+        int dims_changed_sp = (p->port[1].video.nFrameWidth != prev_p1_w ||
+                               p->port[1].video.nFrameHeight != prev_p1_h) ? 1 : 0;
         if (pd->nBufferSize > p->port[idx].nBufferSize) p->port[idx].nBufferSize = pd->nBufferSize;
         refresh_port_sizes(p);
         omx_refresh_dec_out_buf_count_locked(p);
-        if (pd->video.nStride != prev_stride &&
+        if ((!dims_changed_sp || pd->video.nStride != prev_stride) &&
             pd->video.nStride > p->port[idx].video.nStride && pd->video.nStride <= 32768) {
             p->port[idx].video.nStride = pd->video.nStride;
             p->port[0].video.nStride = pd->video.nStride;
         }
-        if (pd->video.nSliceHeight != prev_slice_h &&
+        if ((!dims_changed_sp || pd->video.nSliceHeight != prev_slice_h) &&
             pd->video.nSliceHeight > p->port[idx].video.nSliceHeight && pd->video.nSliceHeight <= 8192u) {
             p->port[idx].video.nSliceHeight = pd->video.nSliceHeight;
             p->port[0].video.nSliceHeight = pd->video.nSliceHeight;
@@ -5835,6 +6126,46 @@ static OMX_U32 comp_set_parameter(OMX_HANDLETYPE hComp, OMX_U32 nParamIndex, OMX
         p->want_afbc_out = (u->nU32 != 0u) ? 1 : 0;
         break;
     }
+    case OMX_IndexExtDijunSpatialDapEncConfig: {
+        const OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *dv = (const OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *)pCompParam;
+        if (dv->nSize < 28u) { rc = OMX_ErrorBadParameter; break; }
+        if (!p->desc.is_encoder || p->desc.codec_type != DIJUN_VPU_CODEC_HEVC) {
+            rc = OMX_ErrorUnsupportedSetting;
+            break;
+        }
+        if (dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_NONE &&
+            dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_8_4 &&
+            dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_8_1) {
+            rc = OMX_ErrorUnsupportedSetting;
+            break;
+        }
+        if (dv->rpuLen > DIJUN_VPU_MAX_RPU_BYTES ||
+            (dv->rpuLen > 0u && dv->nSize < 28u + dv->rpuLen)) {
+            rc = OMX_ErrorBadParameter;
+            break;
+        }
+        p->dyn_hdr_enc_profile = (uint8_t)dv->dyn_hdrProfile;
+        p->dyn_hdr_rpu_verify_crc = dv->verifyCrc ? 1u : 0u;
+        if (dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_NONE) {
+            p->hevc_param.profile = 2u;
+            p->port[0].video.eColorFormat = OMX_COLOR_FormatVendorP010;
+            p->port_pix_fmt[0] = OHOS_PIXEL_FMT_YCBCR_P010;
+            p->colorspace.primary = 9u;
+            p->colorspace.transfer = (dv->dyn_hdrProfile == DIJUN_DYN_HDR_ENC_PROFILE_8_1) ? 16u : 18u;
+            p->colorspace.matrix = 9u;
+            p->colorspace.isFullRange = 0u;
+            p->colorspace_user_set = 1;
+        }
+        if (dv->rpuLen > 0u) {
+            memcpy(p->dyn_hdr_rpu_buf, dv->rpuData, dv->rpuLen);
+            p->dyn_hdr_rpu_len = dv->rpuLen;
+            p->dyn_hdr_rpu_pending = 1u;
+        } else {
+            p->dyn_hdr_rpu_len = 0u;
+            p->dyn_hdr_rpu_pending = 0u;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -5877,7 +6208,10 @@ static OMX_U32 comp_get_config(OMX_HANDLETYPE hComp, OMX_U32 nIndex, OMX_PTR pCo
         OMX_CONFIG_RECTTYPE *cr = (OMX_CONFIG_RECTTYPE *)pCompConfig;
         if (cr->nSize < sizeof(*cr)) { rc = OMX_ErrorBadParameter; break; }
         uint32_t pidx = (cr->nPortIndex < 2u) ? cr->nPortIndex : 1u;
-        if (!p->desc.is_encoder && p->crop_valid && p->crop_w >= 16u && p->crop_h >= 16u) {
+        uint32_t fw = p->port[pidx].video.nFrameWidth ? p->port[pidx].video.nFrameWidth : 1280u;
+        uint32_t fh = p->port[pidx].video.nFrameHeight ? p->port[pidx].video.nFrameHeight : 720u;
+        if (!p->desc.is_encoder && p->crop_valid &&
+            omx_crop_fits_port_locked(p, pidx, p->crop_x, p->crop_y, p->crop_w, p->crop_h)) {
             cr->nLeft = (OMX_S32)p->crop_x;
             cr->nTop = (OMX_S32)p->crop_y;
             cr->nWidth = p->crop_w;
@@ -5885,8 +6219,8 @@ static OMX_U32 comp_get_config(OMX_HANDLETYPE hComp, OMX_U32 nIndex, OMX_PTR pCo
         } else {
             cr->nLeft = 0;
             cr->nTop = 0;
-            cr->nWidth = p->port[pidx].video.nFrameWidth ? p->port[pidx].video.nFrameWidth : 1280u;
-            cr->nHeight = p->port[pidx].video.nFrameHeight ? p->port[pidx].video.nFrameHeight : 720u;
+            cr->nWidth = fw;
+            cr->nHeight = fh;
         }
         break;
     }
@@ -5923,6 +6257,33 @@ static OMX_U32 comp_get_config(OMX_HANDLETYPE hComp, OMX_U32 nIndex, OMX_PTR pCo
         rc = omx_get_hdr_content_light_locked(
             p, (OMX_EXT_HDR_CONTENT_LIGHT_LEVEL *)pCompConfig);
         break;
+    case OMX_IndexExtDijunThermalState: {
+        OMX_EXT_DIJUN_THERMAL_STATE *ts = (OMX_EXT_DIJUN_THERMAL_STATE *)pCompConfig;
+        if (ts->nSize < sizeof(*ts)) { rc = OMX_ErrorBadParameter; break; }
+        memset(&ts->state, 0, sizeof(ts->state));
+        if (!p->cli_connected || !p->bridge_v2_supported) {
+            rc = OMX_ErrorInsufficientResources;
+            break;
+        }
+        uint32_t qsid = p->vpu_session_id;
+        pthread_mutex_lock(&p->cli_mu);
+        int qrc = dijun_vpu_client_query_thermal(&p->cli, qsid, &ts->state);
+        pthread_mutex_unlock(&p->cli_mu);
+        if (qrc != 0) rc = map_vpu_rc_to_omx_err(qrc);
+        break;
+    }
+    case OMX_IndexExtDijunSpatialDapEncConfig: {
+        OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *dv = (OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *)pCompConfig;
+        if (dv->nSize < 28u) { rc = OMX_ErrorBadParameter; break; }
+        dv->dyn_hdrProfile = p->dyn_hdr_enc_profile;
+        dv->verifyCrc = p->dyn_hdr_rpu_verify_crc;
+        dv->rpuLen = p->dyn_hdr_rpu_pending ? p->dyn_hdr_rpu_len : 0u;
+        dv->reserved = 0u;
+        if (dv->rpuLen > 0u && dv->nSize >= 28u + dv->rpuLen) {
+            memcpy(dv->rpuData, p->dyn_hdr_rpu_buf, dv->rpuLen);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -5991,6 +6352,35 @@ static OMX_U32 comp_set_config(OMX_HANDLETYPE hComp, OMX_U32 nIndex, OMX_PTR pCo
         rc = omx_set_hdr_content_light_locked(
             p, (const OMX_EXT_HDR_CONTENT_LIGHT_LEVEL *)pCompConfig);
         break;
+    case OMX_IndexExtDijunSpatialDapEncConfig: {
+        const OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *dv = (const OMX_EXT_DIJUN_SPATIAL_DAP_ENC_CONFIG *)pCompConfig;
+        if (dv->nSize < 28u) { rc = OMX_ErrorBadParameter; break; }
+        if (!p->desc.is_encoder || p->desc.codec_type != DIJUN_VPU_CODEC_HEVC) {
+            rc = OMX_ErrorUnsupportedSetting;
+            break;
+        }
+        if (dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_NONE &&
+            dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_8_4 &&
+            dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_8_1) {
+            rc = OMX_ErrorUnsupportedSetting;
+            break;
+        }
+        if (dv->rpuLen > DIJUN_VPU_MAX_RPU_BYTES ||
+            (dv->rpuLen > 0u && dv->nSize < 28u + dv->rpuLen)) {
+            rc = OMX_ErrorBadParameter;
+            break;
+        }
+        if (dv->dyn_hdrProfile != DIJUN_DYN_HDR_ENC_PROFILE_NONE) {
+            p->dyn_hdr_enc_profile = (uint8_t)dv->dyn_hdrProfile;
+        }
+        p->dyn_hdr_rpu_verify_crc = dv->verifyCrc ? 1u : 0u;
+        if (dv->rpuLen > 0u) {
+            memcpy(p->dyn_hdr_rpu_buf, dv->rpuData, dv->rpuLen);
+            p->dyn_hdr_rpu_len = dv->rpuLen;
+            p->dyn_hdr_rpu_pending = 1u;
+        }
+        break;
+    }
     default:
         break;
     }
@@ -6039,6 +6429,14 @@ static OMX_U32 comp_get_ext_index(OMX_HANDLETYPE hComp, OMX_STRING cParameterNam
     }
     if (strstr(cParameterName, "LastBackendUsed") != NULL) {
         *pIndexType = OMX_IndexExtDijunLastBackendUsed;
+        return OMX_ErrorNone;
+    }
+    if (strstr(cParameterName, "SpatialDapEncConfig") != NULL) {
+        *pIndexType = OMX_IndexExtDijunSpatialDapEncConfig;
+        return OMX_ErrorNone;
+    }
+    if (strstr(cParameterName, "ThermalState") != NULL) {
+        *pIndexType = OMX_IndexExtDijunThermalState;
         return OMX_ErrorNone;
     }
     if (strstr(cParameterName, "SupportBufferType") != NULL) {
@@ -6326,13 +6724,15 @@ static OMX_U32 comp_allocate_buffer(OMX_HANDLETYPE hComp, OMX_BUFFERHEADERTYPE *
     }
 
     int fd = -1;
+    uint32_t alloc_heap_used = DIJUN_VPU_HEAP_NONE;
     if (p->cli_connected) {
         pthread_mutex_lock(&p->cli_mu);
-        (void)dijun_vpu_client_alloc_dmabuf(&p->cli, alloc_total, &fd);
+        (void)dijun_vpu_client_alloc_dmabuf_ex(&p->cli, alloc_total, &fd, &alloc_heap_used);
         pthread_mutex_unlock(&p->cli_mu);
     }
     if (fd < 0) {
-        (void)dijun_vpu_alloc_dmabuf_with_ops(NULL, alloc_total, &fd, NULL);
+        alloc_heap_used = DIJUN_VPU_HEAP_NONE;
+        (void)dijun_vpu_alloc_dmabuf_with_ops(NULL, alloc_total, &fd, &alloc_heap_used);
     }
     if (fd < 0) {
         pthread_mutex_unlock(&p->mu);
@@ -6376,7 +6776,8 @@ static OMX_U32 comp_allocate_buffer(OMX_HANDLETYPE hComp, OMX_BUFFERHEADERTYPE *
          * unshadowed to dynamically convey coded slice_h on rare uncropped/interlaced fallbacks! */
         uint32_t bh_res_slice_h = (!p->desc.is_encoder) ? bh_h : bh_slice_h;
         init_surface_dmta_v4_buffer(fd, sl->mapped, aligned_pixels, alloc_total,
-                                    bh_stride, bh_res_slice_h, vis_w, vis_h, bh_fmt);
+                                    bh_stride, bh_res_slice_h, vis_w, vis_h, bh_fmt,
+                                    alloc_heap_used);
         sl->is_handle_buf = 1;
         sl->has_alloc_bh = 1;
         sl->bh_width = bh_w;
@@ -6897,6 +7298,22 @@ OMX_U32 OMX_GetHandle(OMX_HANDLETYPE *pHandle, OMX_STRING cComponentName,
     for (size_t i = 0u; i < MAX_OMX_BUFFERS; i++) p->bufs[i].owned_fd = -1;
 
     init_default_ports(p);
+    if (strcmp(found->name, "c2.xring.spatial_dap.encoder") == 0) {
+        p->dyn_hdr_enc_profile = DIJUN_DYN_HDR_ENC_PROFILE_8_4;
+        p->dyn_hdr_rpu_verify_crc = 1u;
+        p->hevc_param.profile = 2u; /* HEVC Main10 */
+        p->port[0].video.eColorFormat = OMX_COLOR_FormatVendorP010;
+        p->port_pix_fmt[0] = OHOS_PIXEL_FMT_YCBCR_P010;
+        uint32_t p010_sb = dijun_vpu_aligned_stride_bytes(p->port[0].video.nFrameWidth,
+                                                          DIJUN_VPU_FMT_P010);
+        p->port[0].video.nStride = (OMX_S32)p010_sb;
+        p->port[0].nBufferSize = p010_sb * p->port[0].video.nSliceHeight * 3u / 2u;
+        p->colorspace.primary = 9u;
+        p->colorspace.transfer = 18u;
+        p->colorspace.matrix = 9u;
+        p->colorspace.isFullRange = 0u;
+        p->colorspace_user_set = 1;
+    }
     pthread_mutex_init(&p->mu, NULL);
     pthread_mutex_init(&p->cli_mu, NULL);
     pthread_cond_init(&p->cv, NULL);

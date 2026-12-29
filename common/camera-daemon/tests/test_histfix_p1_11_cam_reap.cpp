@@ -1,16 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0
- * test_histfix_p1_11_cam_reap.cpp - Adversarial test for P1-11:
- *   Isolated ISP worker RPC timeout termination uses bounded WNOHANG polling
- *   instead of unbounded blocking waitpid(0), enters explicit reap_pending state
- *   when the old PID refuses to exit within budget, strictly forbids respawning
- *   a new hardware worker while old PID is unreaped, and recovers cleanly once
- *   the old PID exits.
+ * test_histfix_p1_11_cam_reap.cpp - Adversarial test for P1-11 (migrated in Wave C4
+ * from removed legacy isolated-worker bridge to active Layer-4 cam_provider_sidecar_ctrl):
+ *   1. Bounded non-blocking WNOHANG reaping in CAM_PROV_STATE_STOPPING never hangs the
+ *      event loop when a managed camera provider PID is wedged in kernel D-state.
+ *   2. Production Fail-Closed anti-respawn guard NEVER fakes resident_procs==0 or clears
+ *      live slot_pids[] on wedged PIDs, stays in STOPPING with exponential SIGKILL retry
+ *      backoff, and blocks new ACQUIRE attempts (-EAGAIN) while the old PID is unreaped.
+ *   3. Clean recovery on delayed reap (both normal exit status and ECHILD): unmounts
+ *      isolated binderfs, transitions STOPPING -> IDLE (resident_procs == 0), and permits
+ *      fresh ACQUIRE with fd_delta == 0.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 
-#include "cam_server_core.h"
+#include "cam_provider_sidecar_ctrl.h"
 
 #include <atomic>
 #include <cerrno>
@@ -18,8 +22,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <sys/socket.h>
-#include <time.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -35,14 +40,6 @@ int g_fail = 0;
         fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
     } \
 } while (0)
-
-uint64_t mono_ms()
-{
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
-           static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
-}
 
 int count_open_fds()
 {
@@ -60,155 +57,292 @@ int count_open_fds()
     return cnt;
 }
 
-struct FakeDStateCtx {
-    pid_t target_pid = 42424;
-    std::atomic<int> wedged{1};
-    std::atomic<int> return_echild{0};
-    std::atomic<int> sigkill_count{0};
-    std::atomic<int> waitpid_calls{0};
-};
-
-pid_t fake_waitpid(pid_t pid, int *status, int options, void *ctx)
+void write_stub_file(const char *path, const char *body, mode_t mode)
 {
-    auto *c = static_cast<FakeDStateCtx *>(ctx);
-    (void)options;
-    if (status) *status = 0;
-    c->waitpid_calls.fetch_add(1, std::memory_order_relaxed);
-    if (pid != c->target_pid) {
-        errno = ECHILD;
-        return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd >= 0) {
+        (void)write(fd, body, strlen(body));
+        (void)fchmod(fd, mode);
+        close(fd);
     }
-    if (c->wedged.load(std::memory_order_acquire) != 0) {
-        return 0; /* Simulates kernel D-state uninterruptible process */
-    }
-    if (c->return_echild.load(std::memory_order_acquire) != 0) {
-        errno = ECHILD;
-        return -1;
-    }
-    if (status) *status = 9; /* SIGKILL */
-    return pid;
 }
 
-int fake_kill(pid_t pid, int sig, void *ctx)
+struct FakeAssets {
+    char root[192]{};
+    char sm[224]{};
+    char vndsm[224]{};
+    char alloc[224]{};
+    char gcb[224]{};
+    char prov[224]{};
+    char hal_core[224]{};
+    char mialgo[224]{};
+    char plugins[224]{};
+    char suite[224]{};
+    char binderfs[224]{};
+};
+
+void setup_assets(FakeAssets *a, const char *base, const char *tag)
 {
-    auto *c = static_cast<FakeDStateCtx *>(ctx);
-    if (pid == c->target_pid && sig == SIGKILL) {
-        c->sigkill_count.fetch_add(1, std::memory_order_relaxed);
+    snprintf(a->root, sizeof(a->root), "%s/p1_11_%s_%d", base, tag, (int)getpid());
+    (void)mkdir(a->root, 0755);
+    snprintf(a->sm, sizeof(a->sm), "%s/sm", a->root);
+    snprintf(a->vndsm, sizeof(a->vndsm), "%s/vndsm", a->root);
+    snprintf(a->alloc, sizeof(a->alloc), "%s/alloc", a->root);
+    snprintf(a->gcb, sizeof(a->gcb), "%s/gcb", a->root);
+    snprintf(a->prov, sizeof(a->prov), "%s/prov", a->root);
+    snprintf(a->hal_core, sizeof(a->hal_core), "%s/hal.so", a->root);
+    snprintf(a->mialgo, sizeof(a->mialgo), "%s/mialgo.so", a->root);
+    snprintf(a->plugins, sizeof(a->plugins), "%s/plugins", a->root);
+    snprintf(a->suite, sizeof(a->suite), "%s/suite", a->root);
+    snprintf(a->binderfs, sizeof(a->binderfs), "%s/binderfs", a->root);
+    (void)mkdir(a->plugins, 0755);
+    (void)mkdir(a->suite, 0755);
+    (void)mkdir(a->binderfs, 0755);
+    write_stub_file(a->sm, "#!/bin/sh\n", 0755);
+    write_stub_file(a->vndsm, "#!/bin/sh\n", 0755);
+    write_stub_file(a->alloc, "#!/bin/sh\n", 0755);
+    write_stub_file(a->gcb, "#!/bin/sh\n", 0755);
+    write_stub_file(a->prov, "#!/bin/sh\n", 0755);
+    write_stub_file(a->hal_core, "ELF", 0644);
+    write_stub_file(a->mialgo, "ELF", 0644);
+}
+
+void cleanup_assets(const FakeAssets *a)
+{
+    (void)unlink(a->sm); (void)unlink(a->vndsm); (void)unlink(a->alloc);
+    (void)unlink(a->gcb); (void)unlink(a->prov); (void)unlink(a->hal_core);
+    (void)unlink(a->mialgo); (void)rmdir(a->plugins); (void)rmdir(a->suite);
+    (void)rmdir(a->binderfs); (void)rmdir(a->root);
+}
+
+struct MockDStateEnv {
+    uint64_t clock_ms = 1000ULL;
+    pid_t next_pid = 42000;
+    pid_t wedged_pid = -1;
+    bool arm_wedge = true;
+    std::atomic<int> wedged{1};
+    std::atomic<int> return_echild{0};
+    std::atomic<int> sigterm_count{0};
+    std::atomic<int> sigkill_count{0};
+    std::atomic<int> waitpid_calls{0};
+    std::atomic<int> umount_calls{0};
+    std::atomic<int> spawn_calls{0};
+    bool dead_pids[16]{};
+    pid_t spawned_pids[16]{};
+    int spawned_cnt = 0;
+};
+
+uint64_t mock_now_ms(void *ctx)
+{
+    return static_cast<MockDStateEnv *>(ctx)->clock_ms;
+}
+
+void mock_sleep_ms(uint32_t ms, void *ctx)
+{
+    static_cast<MockDStateEnv *>(ctx)->clock_ms += ms;
+}
+
+int mock_mount(const char *, uint32_t *maj, void *)
+{
+    if (maj) *maj = 511u;
+    return 0;
+}
+
+int mock_umount(const char *, void *ctx)
+{
+    static_cast<MockDStateEnv *>(ctx)->umount_calls.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+pid_t mock_spawn(const struct cam_prov_spawn_req *req, void *ctx)
+{
+    auto *e = static_cast<MockDStateEnv *>(ctx);
+    pid_t p = e->next_pid++;
+    e->spawn_calls.fetch_add(1, std::memory_order_relaxed);
+    if (e->spawned_cnt < 16) {
+        e->spawned_pids[e->spawned_cnt] = p;
+        e->dead_pids[e->spawned_cnt] = false;
+        e->spawned_cnt++;
+    }
+    if (req->slot == CAM_SLOT_PROVIDER && e->arm_wedge && e->wedged_pid < 0) {
+        e->wedged_pid = p;
+    }
+    return p;
+}
+
+int mock_probe(const char *, const char *, void *) { return 0; }
+
+int mock_signal(pid_t pid, int sig, void *ctx)
+{
+    auto *e = static_cast<MockDStateEnv *>(ctx);
+    if (sig == SIGTERM) e->sigterm_count.fetch_add(1, std::memory_order_relaxed);
+    if (sig == SIGKILL) e->sigkill_count.fetch_add(1, std::memory_order_relaxed);
+    for (int i = 0; i < e->spawned_cnt; ++i) {
+        if (e->spawned_pids[i] == pid && pid != e->wedged_pid) {
+            e->dead_pids[i] = true;
+        }
     }
     return 0;
 }
 
+pid_t mock_waitpid_nb(pid_t pid, int *wstatus, void *ctx)
+{
+    auto *e = static_cast<MockDStateEnv *>(ctx);
+    e->waitpid_calls.fetch_add(1, std::memory_order_relaxed);
+    if (wstatus) *wstatus = 0;
+    if (pid == e->wedged_pid) {
+        if (e->wedged.load(std::memory_order_acquire) != 0) {
+            return 0; /* Uninterruptible D-state */
+        }
+        if (e->return_echild.load(std::memory_order_acquire) != 0) {
+            errno = ECHILD;
+            return -1;
+        }
+        if (wstatus) *wstatus = 9;
+        return pid;
+    }
+    for (int i = 0; i < e->spawned_cnt; ++i) {
+        if (e->spawned_pids[i] == pid && e->dead_pids[i]) {
+            if (wstatus) *wstatus = 0;
+            return pid;
+        }
+    }
+    return 0;
+}
+
+int mock_read_proc_stat(pid_t pid, char *out_state, char *out_wchan, size_t wchan_cap, void *ctx)
+{
+    auto *e = static_cast<MockDStateEnv *>(ctx);
+    if (pid == e->wedged_pid && e->wedged.load(std::memory_order_acquire) != 0) {
+        if (out_state) *out_state = 'D';
+        if (out_wchan && wchan_cap > 0u) snprintf(out_wchan, wchan_cap, "xrisp_cmd_wait");
+        return 0;
+    }
+    if (out_state) *out_state = 'S';
+    if (out_wchan && wchan_cap > 0u) snprintf(out_wchan, wchan_cap, "ep_poll");
+    return 0;
+}
+
+void mock_log_silent(const char *, void *) {}
+
+void run_case(const char *tmp, const char *tag, bool use_echild)
+{
+    FakeAssets a{};
+    setup_assets(&a, tmp, tag);
+
+    struct cam_prov_config cfg{};
+    cam_prov_config_init_defaults(&cfg);
+    cfg.enable = true;
+    cfg.backend_mode = CAM_PROV_MODE_AIDL_DUAL;
+    cfg.isolate_mount_ns = false;
+    cfg.require_mivi_plugins = false;
+    cfg.require_gcb_probe = false;
+    cfg.idle_timeout_ms = 50u;
+    cfg.stop_grace_ms = 100u;
+    cfg.start_timeout_ms = 500u;
+    snprintf(cfg.binderfs_mount_dir, sizeof(cfg.binderfs_mount_dir), "%s", a.binderfs);
+    snprintf(cfg.servicemanager_bin, sizeof(cfg.servicemanager_bin), "%s", a.sm);
+    snprintf(cfg.vndservicemanager_bin, sizeof(cfg.vndservicemanager_bin), "%s", a.vndsm);
+    snprintf(cfg.allocator_bin, sizeof(cfg.allocator_bin), "%s", a.alloc);
+    snprintf(cfg.gcb_bin, sizeof(cfg.gcb_bin), "%s", a.gcb);
+    snprintf(cfg.provider_bin, sizeof(cfg.provider_bin), "%s", a.prov);
+    snprintf(cfg.hal_core_so, sizeof(cfg.hal_core_so), "%s", a.hal_core);
+    snprintf(cfg.mialgo_so, sizeof(cfg.mialgo_so), "%s", a.mialgo);
+    snprintf(cfg.mivi_plugins_dir, sizeof(cfg.mivi_plugins_dir), "%s", a.plugins);
+    snprintf(cfg.mivi_suite_dir, sizeof(cfg.mivi_suite_dir), "%s", a.suite);
+
+    MockDStateEnv env{};
+    env.wedged.store(1);
+    env.return_echild.store(use_echild ? 1 : 0);
+
+    struct cam_prov_sys_ops ops{};
+    ops.now_ms = mock_now_ms;
+    ops.sleep_ms = mock_sleep_ms;
+    ops.mount_binderfs = mock_mount;
+    ops.umount_binderfs = mock_umount;
+    ops.spawn_service = mock_spawn;
+    ops.probe_aidl_service = mock_probe;
+    ops.send_signal = mock_signal;
+    ops.waitpid_nb = mock_waitpid_nb;
+    ops.read_proc_stat = mock_read_proc_stat;
+    ops.log_line = mock_log_silent;
+
+    struct cam_prov_ctrl ctrl{};
+    EXPECT(cam_prov_ctrl_init(&ctrl, &cfg, &ops, &env) == 0, "ctrl_init");
+
+    uint64_t lid = 0ULL;
+    struct cam_prov_snapshot snap{};
+    EXPECT(cam_prov_ctrl_acquire(&ctrl, tag, &lid, &snap) == 0, "initial acquire READY");
+    EXPECT(snap.state == CAM_PROV_STATE_READY && env.wedged_pid > 0, "provider spawned & READY");
+    EXPECT(cam_prov_ctrl_release(&ctrl, lid) == 0, "release lease -> DRAINING");
+
+    /* Trigger non-blocking Layer-4 reclaim */
+    EXPECT(cam_prov_ctrl_begin_reclaim_nb(&ctrl, false) == 0, "begin_reclaim_nb enters STOPPING");
+    env.clock_ms += 150ULL; /* past stop_grace_ms -> SIGKILL */
+    (void)cam_prov_ctrl_tick(&ctrl);
+    env.clock_ms += 600ULL; /* past first retry delay -> reclaim_stuck */
+    (void)cam_prov_ctrl_tick(&ctrl);
+
+    cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+    EXPECT(snap.state == CAM_PROV_STATE_STOPPING, "wedged D-state PID keeps state == STOPPING");
+    EXPECT(snap.resident_procs == 1u && snap.slot_pids[CAM_SLOT_PROVIDER] == env.wedged_pid,
+           "never fakes resident_procs == 0 while provider PID unreaped");
+    EXPECT(env.sigkill_count.load() >= 1, "SIGKILL sent to wedged provider PID");
+    EXPECT(env.waitpid_calls.load() >= 2, "WNOHANG polled multiple times");
+    EXPECT(env.umount_calls.load() == 0, "binderfs NOT unmounted while provider still wedged");
+
+    /* Anti-respawn guard: new acquire MUST be rejected (-EAGAIN) with zero new spawns */
+    const int spawns_before = env.spawn_calls.load();
+    uint64_t blocked_lid = 0ULL;
+    bool pending = false;
+    int brc = cam_prov_ctrl_begin_acquire_nb(&ctrl, "blocked_retry", false, &blocked_lid, &pending, &snap);
+    EXPECT(brc == -EAGAIN && blocked_lid == 0ULL, "begin_acquire_nb blocked (-EAGAIN) while unreaped");
+    EXPECT(cam_prov_ctrl_acquire(&ctrl, "blocked_sync", &blocked_lid, &snap) == -EAGAIN,
+           "sync acquire blocked (-EAGAIN) once reclaim_stuck warned");
+    EXPECT(env.spawn_calls.load() == spawns_before, "zero respawns while old PID unreaped");
+
+    /* Release D-state: wedged PID exits (or ECHILD) -> tick cleanly reaps and transitions to IDLE */
+    env.wedged.store(0, std::memory_order_release);
+    (void)cam_prov_ctrl_tick(&ctrl);
+    cam_prov_ctrl_get_snapshot(&ctrl, &snap);
+    EXPECT(snap.state == CAM_PROV_STATE_IDLE, "reap clears STOPPING -> IDLE");
+    EXPECT(snap.resident_procs == 0u && !snap.binderfs_mounted, "resident_procs == 0 & binderfs unmounted");
+    EXPECT(env.umount_calls.load() == 1, "binderfs unmounted exactly once");
+
+    /* Fresh acquire succeeds after clean reap */
+    env.arm_wedge = false;
+    env.wedged_pid = -1;
+    uint64_t lid2 = 0ULL;
+    EXPECT(cam_prov_ctrl_acquire(&ctrl, "post_reap_ok", &lid2, &snap) == 0 && lid2 > 0ULL,
+           "fresh acquire succeeds cleanly after old PID reaped");
+    EXPECT(cam_prov_ctrl_release(&ctrl, lid2) == 0, "release post_reap_ok");
+    EXPECT(cam_prov_ctrl_reclaim_now(&ctrl, false) == 0, "final clean reclaim to 0 resident");
+
+    cam_prov_ctrl_destroy(&ctrl);
+    cleanup_assets(&a);
+}
+
 } /* namespace */
 
-int main()
+int main(int argc, char **argv)
 {
     int fd0 = count_open_fds();
     EXPECT(fd0 >= 0, "baseline fd count");
 
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !tmp[0]) tmp = "/tmp";
-    char sum_path[256], st_path[256], ev_path[256];
-    snprintf(sum_path, sizeof(sum_path), "%s/p1_11_summary_%d.txt", tmp, (int)getpid());
-    snprintf(st_path, sizeof(st_path), "%s/p1_11_status_%d.txt", tmp, (int)getpid());
-    snprintf(ev_path, sizeof(ev_path), "%s/p1_11_events_%d.log", tmp, (int)getpid());
-    setenv("DIJUN_CAM_HOST_SUMMARY_PATH", sum_path, 1);
-    setenv("DIJUN_CAM_HOST_STATUS_PATH", st_path, 1);
-    setenv("DIJUN_CAM_HOST_EVENT_LOG", ev_path, 1);
-
-    /* Case 1: Wedged D-state worker triggers bounded reap timeout, enters reap_pending,
-     * blocks respawn across all entry points, then clears once old PID exits. */
-    {
-        FakeDStateCtx fctx{};
-        fctx.target_pid = 42424;
-        fctx.wedged.store(1);
-
-        DijunCamServerCore::TestWorkerReapHooks hooks{};
-        hooks.waitpid_fn = fake_waitpid;
-        hooks.kill_fn = fake_kill;
-        hooks.ctx = &fctx;
-        hooks.reap_budget_ms = 25ULL;
-        DijunCamServerCore::TestSetWorkerReapHooks(&hooks);
-
-        DijunCamServerCore core;
-        struct dijun_os4_probe_cfg cfg{};
-        cfg.enable_hw_probe = 1;
-        cfg.require_xrisp_dev = 0;
-        core.InitIsolatedWorker(&cfg, tmp, "/bin/true");
-
-        int sv[2] = { -1, -1 };
-        EXPECT(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0, "socketpair");
-        core.TestInjectWorkerForReap(fctx.target_pid, sv[0], 2);
-
-        const uint64_t t0 = mono_ms();
-        core.TestTriggerRpcTimeoutWatchdog(0xF010u /* DIJUN_ISP_WKR_OP_CONFIGURE */, true);
-        const uint64_t dt = mono_ms() - t0;
-
-        EXPECT(dt >= 20ULL && dt < 500ULL, "watchdog reap is bounded and does not hang");
-        EXPECT(fctx.sigkill_count.load() >= 1, "SIGKILL sent to hung worker");
-        EXPECT(fctx.waitpid_calls.load() >= 2, "WNOHANG polled multiple times");
-        EXPECT(core.worker_reap_pending_pid() == fctx.target_pid, "reap_pending_pid recorded");
-        EXPECT(core.worker_reap_timeouts() == 1u, "reap_timeouts incremented");
-
-        DijunCamServerCore::WorkerWatchdogDiag diag{};
-        core.GetWorkerWatchdogDiag(&diag);
-        EXPECT(diag.worker_state == 5, "worker_state == 5 (reap_pending)");
-        EXPECT(strcmp(diag.reason, "worker_reap_pending") == 0, "reason == worker_reap_pending");
-
-        /* While old PID is unreaped, ALL respawn / reprobe paths MUST be blocked! */
-        EXPECT(core.PollPendingWorkerReap() == false, "PollPendingWorkerReap false while wedged");
-        EXPECT(core.TestTrySpawnIspWorker("forced_retry") == -EBUSY, "SpawnIspWorker forbidden (-EBUSY)");
-        EXPECT(core.TestTryDispatchPendingRpcRespawn(mono_ms() + 60000ULL) == false,
-               "pending RPC respawn blocked while unreaped");
-        EXPECT(core.TryRequestOnDemandReprobe(DijunCamServerCore::ReprobeTrigger::kClientAcquire) == false,
-               "on-demand reprobe blocked while unreaped");
-
-        /* Release D-state: old worker finally exits */
-        fctx.wedged.store(0, std::memory_order_release);
-        EXPECT(core.PollPendingWorkerReap() == true, "PollPendingWorkerReap clears exited PID");
-        EXPECT(core.worker_reap_pending_pid() == -1, "reap_pending_pid cleared to -1");
-
-        core.GetWorkerWatchdogDiag(&diag);
-        EXPECT(diag.worker_state == 3, "worker_state transitions 5 -> 3 (degraded, ready for respawn)");
-
-        close(sv[1]);
-        DijunCamServerCore::TestSetWorkerReapHooks(nullptr);
+    const char *home = getenv("HOME");
+    char default_tmp[256];
+    if (home && home[0]) {
+        snprintf(default_tmp, sizeof(default_tmp), "%s/.cache/paeonia-tmp/cam-c4", home);
+    } else {
+        snprintf(default_tmp, sizeof(default_tmp), ".build_tmp/cam-c4");
     }
+    const char *tmp = (argc > 1 && argv[1] && argv[1][0])
+                          ? argv[1]
+                          : ((getenv("TMPDIR") && getenv("TMPDIR")[0]) ? getenv("TMPDIR") : default_tmp);
+    (void)mkdir(tmp, 0755);
 
-    /* Case 2: ECHILD on delayed reap also clears pending state cleanly */
-    {
-        FakeDStateCtx fctx{};
-        fctx.target_pid = 51515;
-        fctx.wedged.store(1);
-        fctx.return_echild.store(1);
-
-        DijunCamServerCore::TestWorkerReapHooks hooks{};
-        hooks.waitpid_fn = fake_waitpid;
-        hooks.kill_fn = fake_kill;
-        hooks.ctx = &fctx;
-        hooks.reap_budget_ms = 20ULL;
-        DijunCamServerCore::TestSetWorkerReapHooks(&hooks);
-
-        DijunCamServerCore core;
-        struct dijun_os4_probe_cfg cfg{};
-        cfg.enable_hw_probe = 1;
-        cfg.require_xrisp_dev = 0;
-        core.InitIsolatedWorker(&cfg, tmp, "/bin/true");
-        core.TestInjectWorkerForReap(fctx.target_pid, -1, 2);
-
-        core.TestTriggerRpcTimeoutWatchdog(0xF012u /* DIJUN_ISP_WKR_OP_STOP_STREAM */, true);
-        EXPECT(core.worker_reap_pending_pid() == fctx.target_pid, "case2 reap_pending_pid set");
-        EXPECT(core.TestTrySpawnIspWorker("case2_retry") == -EBUSY, "case2 spawn blocked");
-
-        fctx.wedged.store(0, std::memory_order_release);
-        EXPECT(core.PollPendingWorkerReap() == true, "case2 ECHILD clears reap_pending");
-        EXPECT(core.worker_reap_pending_pid() == -1, "case2 reap_pending_pid == -1");
-
-        DijunCamServerCore::TestSetWorkerReapHooks(nullptr);
-    }
-
-    (void)unlink(sum_path);
-    (void)unlink(st_path);
-    (void)unlink(ev_path);
+    run_case(tmp, "exit_status", false);
+    run_case(tmp, "echild", true);
 
     int fd1 = count_open_fds();
     int fd_delta = fd1 - fd0;

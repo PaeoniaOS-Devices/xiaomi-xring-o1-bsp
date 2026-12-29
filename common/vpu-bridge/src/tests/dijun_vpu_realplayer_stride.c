@@ -1069,16 +1069,30 @@ finish:
 }
 
 /* ============================================================================
- * Public Entrypoint: Case 8 - rp8_non128_stride_mali_oes
+ * Shared Multi-Subcase Non-128 Stride Case Runner (Case 8 & Case 9)
  * ============================================================================ */
 
-void rp_run_case_8_non128_stride_mali_oes(const struct dijun_rp_run_opts *opts,
-                                          const struct dijun_ohos_media_api *oh,
-                                          struct rp_case_result *r)
+struct rp_stride_subcase_spec {
+    const char    *sub_id;
+    const char    *file_name;
+    const uint8_t *embedded_bs;
+    size_t         embedded_len;
+    uint32_t       w, h, fps;
+    int32_t        exp_stride;
+    int32_t        bad64_stride;
+};
+
+static void rp_run_stride_case_common(const struct dijun_rp_run_opts *opts,
+                                      const struct dijun_ohos_media_api *oh,
+                                      const char *case_id,
+                                      const char *codec_tag,
+                                      const struct rp_stride_subcase_spec *subs,
+                                      uint32_t sub_count,
+                                      struct rp_case_result *r)
 {
     memset(r, 0, sizeof(*r));
-    snprintf(r->case_id, sizeof(r->case_id), "rp8_non128_stride_mali_oes");
-    snprintf(r->codec, sizeof(r->codec), "h264_non128");
+    snprintf(r->case_id, sizeof(r->case_id), "%s", case_id);
+    snprintf(r->codec, sizeof(r->codec), "%s", codec_tag);
     r->stride_mode = 1;
     r->bit_depth = 8u;
     r->fd_before = dijun_bench_count_open_fds();
@@ -1189,35 +1203,9 @@ void rp_run_case_8_non128_stride_mali_oes(const struct dijun_rp_run_opts *opts,
     g.glBufferData(RP8_GL_ARRAY_BUFFER, (intptr_t)sizeof(quad_verts), quad_verts, RP8_GL_STATIC_DRAW);
     g.glBindBuffer(RP8_GL_ARRAY_BUFFER, 0u);
 
-    const struct {
-        const char    *sub_id;
-        const char    *file_name;
-        const uint8_t *embedded_bs;
-        size_t         embedded_len;
-        uint32_t       w, h, fps;
-        int32_t        exp_stride;
-        int32_t        bad64_stride;
-    } subs[2] = {
-        {
-            "rp8a_aimax_1440x810",
-            "rp8a_aimax_1440x810_h264.h264",
-            k_dijun_rp8a_1440x810_h264,
-            sizeof(k_dijun_rp8a_1440x810_h264),
-            DIJUN_RP8A_WIDTH, DIJUN_RP8A_HEIGHT, DIJUN_RP8A_FPS,
-            (int32_t)DIJUN_RP8A_STRIDE, (int32_t)DIJUN_RP8A_BAD64,
-        },
-        {
-            "rp8b_portrait_1080x1920",
-            "rp8b_portrait_1080x1920_h264.h264",
-            k_dijun_rp8b_1080x1920_h264,
-            sizeof(k_dijun_rp8b_1080x1920_h264),
-            DIJUN_RP8B_WIDTH, DIJUN_RP8B_HEIGHT, DIJUN_RP8B_FPS,
-            (int32_t)DIJUN_RP8B_STRIDE, (int32_t)DIJUN_RP8B_BAD64,
-        },
-    };
-
-    r->subcase_count = 2u;
-    for (uint32_t i = 0u; i < 2u; i++) {
+    if (sub_count > DIJUN_RP_MAX_SUBCASES) sub_count = DIJUN_RP_MAX_SUBCASES;
+    r->subcase_count = sub_count;
+    for (uint32_t i = 0u; i < sub_count; i++) {
         rp8_run_one_subcase(opts, oh, &g, dpy, prog, vbo,
                             subs[i].sub_id, subs[i].file_name,
                             subs[i].embedded_bs, subs[i].embedded_len,
@@ -1266,4 +1254,63 @@ finish:
     }
     r->passed = (r->fail_reason[0] == '\0') ? 1 : 0;
     rp_print_case_summary(r);
+}
+
+/* ============================================================================
+ * Public Entrypoint: Case 8 - rp8_non128_stride_mali_oes
+ * ============================================================================ */
+
+void rp_run_case_8_non128_stride_mali_oes(const struct dijun_rp_run_opts *opts,
+                                          const struct dijun_ohos_media_api *oh,
+                                          struct rp_case_result *r)
+{
+    const struct rp_stride_subcase_spec subs[2] = {
+        {
+            "rp8a_aimax_1440x810",
+            "rp8a_aimax_1440x810_h264.h264",
+            k_dijun_rp8a_1440x810_h264,
+            sizeof(k_dijun_rp8a_1440x810_h264),
+            DIJUN_RP8A_WIDTH, DIJUN_RP8A_HEIGHT, DIJUN_RP8A_FPS,
+            (int32_t)DIJUN_RP8A_STRIDE, (int32_t)DIJUN_RP8A_BAD64,
+        },
+        {
+            "rp8b_portrait_1080x1920",
+            "rp8b_portrait_1080x1920_h264.h264",
+            k_dijun_rp8b_1080x1920_h264,
+            sizeof(k_dijun_rp8b_1080x1920_h264),
+            DIJUN_RP8B_WIDTH, DIJUN_RP8B_HEIGHT, DIJUN_RP8B_FPS,
+            (int32_t)DIJUN_RP8B_STRIDE, (int32_t)DIJUN_RP8B_BAD64,
+        },
+    };
+    rp_run_stride_case_common(opts, oh, "rp8_non128_stride_mali_oes", "h264_non128", subs, 2u, r);
+}
+
+/* ============================================================================
+ * Public Entrypoint: Case 9 - rp9_ultrawide_lolm_3360x1440_1680x720 (NEW-P)
+ * ============================================================================ */
+
+void rp_run_case_9_ultrawide_lolm(const struct dijun_rp_run_opts *opts,
+                                  const struct dijun_ohos_media_api *oh,
+                                  struct rp_case_result *r)
+{
+    const struct rp_stride_subcase_spec subs[2] = {
+        {
+            "rp9a_lolm_3360x1440",
+            "rp9a_lolm_3360x1440_h264.h264",
+            NULL,
+            0u,
+            3360u, 1440u, 30u,
+            3456, 3392,
+        },
+        {
+            "rp9b_lolm_1680x720",
+            "rp9b_lolm_1680x720_h264.h264",
+            NULL,
+            0u,
+            1680u, 720u, 30u,
+            1792, 1728,
+        },
+    };
+    rp_run_stride_case_common(opts, oh, "rp9_ultrawide_lolm_3360x1440_1680x720",
+                              "h264_ultrawide", subs, 2u, r);
 }

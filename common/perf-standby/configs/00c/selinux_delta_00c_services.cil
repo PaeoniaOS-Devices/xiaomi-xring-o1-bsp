@@ -104,6 +104,12 @@
 (allow dijun_wlan_init dev_unix_socket_40 (dir (getattr search)))
 (allow dijun_wlan_init hilog_input_socket_40 (sock_file (getattr open write)))
 (allow dijun_wlan_init hilogd_40 (unix_dgram_socket (sendto)))
+;; Atom-7 P1-15: emit volatile bootevent.dijun.wifi_hdi.ready=true over paramservice
+;; ONLY on confirmed zero-CAP_SYS_PTRACE readiness (bootevent_param:parameter_service set
+;; already granted via native_chipset_domain; peer runs in kernel/init on b000021).
+(allow dijun_wlan_init paramservice_socket_40 (sock_file (write)))
+(allow dijun_wlan_init init_40 (unix_stream_socket (connectto)))
+(allow dijun_wlan_init kernel_40 (unix_stream_socket (connectto)))
 
 ;; ----------------------------------------------------------------------------
 ;; Section 2: Independent Domain 2 - dijun_fod_bridge (split from dijun_oled_guard)

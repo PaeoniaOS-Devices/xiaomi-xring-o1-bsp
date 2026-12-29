@@ -65,6 +65,7 @@
 #define SP_THERM_NORMAL          0
 #define SP_THERM_WARN            1
 #define SP_THERM_CRIT            2
+#define SP_THERM_EMERG           3
 #define SP_MODE_POWERSAVE        0
 
 const char *dijun_socperf_scene_name(dijun_socperf_scene_t scene)
@@ -263,6 +264,8 @@ bool dijun_socperf_rx_clear_active(dijun_socperf_rx_t *rx)
     rx->scenario_camera_mode = false;
     rx->scenario_game_mode = false;
     rx->last_scene = DIJUN_SP_SCENE_NONE;
+    rx->last_therm_clamped = false;
+    rx->last_therm_clamp_level = 0;
     return had_any;
 }
 
@@ -837,6 +840,8 @@ bool dijun_socperf_rx_arbitrate(dijun_socperf_rx_t *rx,
 
     bool any_scene_latch = (rx->scenario_perf_mode || rx->scenario_camera_mode || rx->scenario_game_mode);
     if (!has_boost_signal && !any_scene_latch) {
+        rx->last_therm_clamped = false;
+        rx->last_therm_clamp_level = 0;
         if (rx->last_scene != DIJUN_SP_SCENE_NONE) {
             rx->last_scene = DIJUN_SP_SCENE_NONE;
             state_changed = true;
@@ -844,10 +849,19 @@ bool dijun_socperf_rx_arbitrate(dijun_socperf_rx_t *rx,
         return state_changed;
     }
 
-    /* Hard thermal CRIT/EMERG or SocPerf hard/force thermal limit cutoff: zero all lifts */
+    /* Hard thermal CRIT/EMERG or SocPerf hard/force thermal limit cutoff: zero all lifts.
+     * Count rx_therm_clamps on genuine clamp entry, severity escalation, or newly arriving
+     * packets suppressed under thermal wall (eliminating 50ms idle repoll counter inflation). */
     if (therm_level >= SP_THERM_CRIT || has_therm_hard_limit) {
+        int clamp_lvl = (therm_level >= SP_THERM_EMERG) ? 3 : 2;
         out->therm_clamped = true;
-        rx->rx_therm_clamps++;
+        if (!rx->last_therm_clamped || rx->last_therm_clamp_level != clamp_lvl ||
+            rx->rx_packets_ok != rx->last_clamped_rx_pkts) {
+            rx->rx_therm_clamps++;
+            rx->last_therm_clamped = true;
+            rx->last_therm_clamp_level = clamp_lvl;
+            rx->last_clamped_rx_pkts = rx->rx_packets_ok;
+        }
         if (rx->last_scene != DIJUN_SP_SCENE_NONE) {
             rx->last_scene = DIJUN_SP_SCENE_NONE;
             state_changed = true;
@@ -980,7 +994,13 @@ bool dijun_socperf_rx_arbitrate(dijun_socperf_rx_t *rx,
     /* Thermal WARN attenuation: disable prime X925 lift, cap uclamp & GPU/DDR floors */
     if (therm_level == SP_THERM_WARN) {
         out->therm_clamped = true;
-        rx->rx_therm_clamps++;
+        if (!rx->last_therm_clamped || rx->last_therm_clamp_level != 1 ||
+            rx->rx_packets_ok != rx->last_clamped_rx_pkts) {
+            rx->rx_therm_clamps++;
+            rx->last_therm_clamped = true;
+            rx->last_therm_clamp_level = 1;
+            rx->last_clamped_rx_pkts = rx->rx_packets_ok;
+        }
         out->cpu_min_khz[2] = sp_clamp_u64(out->cpu_min_khz[2], SP_O1_P4_FLING_KHZ);
         out->cpu_min_khz[3] = 0ULL;
         out->gpu_min_hz = sp_clamp_u64(out->gpu_min_hz, SP_O1_GPU_TOUCH_HZ);
@@ -988,6 +1008,9 @@ bool dijun_socperf_rx_arbitrate(dijun_socperf_rx_t *rx,
         if (out->l3_min_pct > 40U) out->l3_min_pct = 40U;
         if (out->top_uclamp_min > 30) out->top_uclamp_min = 30;
         if (out->fg_uclamp_min > 15) out->fg_uclamp_min = 15;
+    } else {
+        rx->last_therm_clamped = false;
+        rx->last_therm_clamp_level = 0;
     }
 
     /* PowerSave attenuation: never force X925 lift or aggressive uclamp */

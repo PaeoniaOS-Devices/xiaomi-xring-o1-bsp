@@ -1,0 +1,153 @@
+{
+  "schema_version": 1,
+  "feature_id": "WaveH4-B12",
+  "service_name": "dijun_idle_maintd",
+  "abi_version": 1,
+  "ssot_write_boundary": {
+    "owned_by_others": [
+      "dijun_xring_perf_daemon (CPU/GPU/DDR/NPU freq & governor writes)",
+      "dijun_xring_thermd (thermal cooling & charger thermal limits)",
+      "battery-hdi (read-only telemetry contract)"
+    ],
+    "idle_maintd_policy": "READ_ONLY sampling only; zero writes to perf/thermal/charger sysfs"
+  },
+  "window_gates": {
+    "min_screen_off_sec": 600,
+    "require_charging": true,
+    "forbid_typec_lpd": true,
+    "forbid_typec_antiburn": true,
+    "min_battery_pct": 50,
+    "max_batt_temp_tenth_c": 380,
+    "max_board_temp_tenth_c": 420,
+    "require_temp_valid": true,
+    "forbid_foreground_active": true,
+    "max_load_x100": 150,
+    "cooldown_sec": 86400,
+    "abort_backoff_sec": 300
+  },
+  "ufs_health_thresholds": {
+    "fbo_min_frag_pct": 15,
+    "fbo_max_life_used_pct": 80
+  },
+  "prefetch_policy": {
+    "engine": "iorap2_allowlist_bounded",
+    "prefetch_root": "/data/app",
+    "max_total_bytes": 67108864,
+    "max_file_bytes": 8388608,
+    "forbid_dotdot": true,
+    "forbid_symlink_chain": true,
+    "allowlist": []
+  },
+  "nodes": {
+    "battery_capacity": {
+      "paths": [
+        "/sys/class/power_supply/battery/capacity",
+        "/sys/class/power_supply/bms/capacity"
+      ],
+      "access": "read_only",
+      "verified_from_device": true,
+      "source": "bsp/peripherals/battery-hdi/src/dijun_battery_ro.c"
+    },
+    "battery_temp": {
+      "paths": [
+        "/sys/class/power_supply/battery/temp",
+        "/sys/class/power_supply/bms/temp"
+      ],
+      "access": "read_only",
+      "verified_from_device": true,
+      "source": "bsp/peripherals/battery-hdi/src/dijun_battery_ro.c"
+    },
+    "battery_cycle_count": {
+      "paths": [
+        "/sys/class/power_supply/battery/cycle_count",
+        "/sys/class/power_supply/bms/cycle_count"
+      ],
+      "access": "read_only",
+      "verified_from_device": true,
+      "source": "bsp/peripherals/battery-hdi/src/bms_hidl/bms_hidl_interface.c"
+    },
+    "charge_policy_state": {
+      "paths": [
+        "/data/vendor/dijun/charge_policy.state"
+      ],
+      "access": "read_only",
+      "verified_from_device": true,
+      "source": "bsp/peripherals/battery-hdi/src/dijun_battery_ro.c"
+    },
+    "ufs_fbo_support_ro": {
+      "paths": [
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_support",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_version",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_prog_state",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_exe_threshold",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_rec_lrs",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_max_lrs",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_min_lrs",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_max_lrc",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_lra",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/is_ufs31"
+      ],
+      "access": "read_only",
+      "verified_from_device": true,
+      "source": "ufs-xring-fbo.c + include/xring_k4_logic.h + OS4 xr_ufs.ko + dijun_soc_10s_bench.sh (MICRON UFS 4.1 fbo_support=1 fbo_version=0200)"
+    },
+    "ufs_fbo_trigger": {
+      "path": "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_operation_control",
+      "access": "write_trigger",
+      "kernel_mode": "0200 (root:root in ufs-xring-fbo.c)",
+      "service_uid": "system",
+      "owner_requirement": "init.dijun.idle_maint.cfg intentionally runs as uid=system without DAC_OVERRIDE/SYS_ADMIN; deployment must chown/chgrp system:system 0220 via ueventd/init boot rule (or run an isolated helper) or adapter safely fails closed with -EACCES.",
+      "lr_list_precondition": "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_send_lr_list (0200) must be prepared first so fbo_get_lr_frag_level is non-empty; otherwise adapter skips with -EAGAIN.",
+      "verified_from_device": true,
+      "runtime_guards": [
+        "5_window_gates_all_pass",
+        "fbo_support==1",
+        "trigger_exists_S_ISREG_O_NOFOLLOW_and_W_OK",
+        "fbo_prog_state_readable_and_idle_or_done (0, 2, 4, or 0xFF; read error/non-numeric/-EPROTO fails closed)",
+        "fbo_send_lr_list_prepared_check (fbo_get_lr_frag_level non-empty, else -EAGAIN skip)",
+        "exact_allowlist_op_ctrl_range_0_to_0x0F (start=1, rollback=0)"
+      ],
+      "source": "xiaomi-xring-o1-kernel-modules/xring-modules/drivers/ufs/xring-ufs/ufs-xring-fbo.c:378,515,594,775 + OS4 allmods/xr_ufs.ko + JEDEC JESD220F"
+    },
+    "ufs_fbo_frag_metric": {
+      "path": "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufsfbo/fbo_get_lr_frag_level",
+      "access": "read_only",
+      "verified_from_device": false,
+      "verification_recipe": "Requires prior SCSI 0x3B fbo_send_lr_list and emits hex dump rows (not scalar pct); keep disabled for scalar threshold gate until range-list helper is deployed."
+    },
+    "ufs_fbo_life_metric": {
+      "path": "",
+      "access": "read_only",
+      "verified_from_device": false,
+      "verification_recipe": "xr_ufs.ko (OS4 and 6.18.67-4k) does not expose a scalar life_used_pct sysfs attr; keep Fail-Closed read skip (no synthetic data)."
+    },
+    "ufs_cld_trigger": {
+      "path": "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufscld/cld_trigger",
+      "status_paths": [
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufscld/cld_operation_status",
+        "/sys/devices/platform/soc/e1a40000.dwc_ufs/ufscld/cld_req_stat"
+      ],
+      "access": "write_trigger",
+      "verified_from_device": true,
+      "runtime_guards": [
+        "5_window_gates_all_pass",
+        "cld_operation_status!=1 (CLD_OPER_PROCESSING)",
+        "exact_allowlist_and_O_NOFOLLOW_S_ISREG",
+        "returns -ENOENT cleanly while 6.18.67-4k xr_ufs.ko lacks ufscld port"
+      ],
+      "source": "OS4 allmods/xr_ufs.ko (ufscld sysfs: cld_trigger, cld_operation_status, cld_req_stat) + MiuiCldService.java"
+    },
+    "battery_antiaging_trigger": {
+      "path": "",
+      "aidl_contract": "vendor.xiaomi.hardware.batteryantiaging.IBatteryAntiAging/default::sendBatteryantiagingCmd(0, CMD_SET_SMART_FV, <fn>:<state>)",
+      "os4_backing_domains": [
+        "vendor_sysfs_xm_power (/devices/virtual/xm_power/*)",
+        "vendor_sysfs_battery_supply (/sys/class/power_supply/*)"
+      ],
+      "access": "read_only_model_only",
+      "verified_from_device": false,
+      "fail_closed_rc": -95,
+      "verification_recipe": "SSOT write boundary: idle_maintd computes advisory recommended_charge_cap_pct read-only and never writes xm_power or power_supply owned by dijun_xring_thermd / battery-hdi."
+    }
+  }
+}

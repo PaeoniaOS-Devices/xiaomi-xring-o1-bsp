@@ -10,10 +10,20 @@
  *   - Calibrated strictly to Xiaomi 15S Pro physical ultrasonic bullseye:
  *     center=(720, 2502), r=92px, ODM us.target=[616,2388,824,2616] (old 2848 offset removed).
  *   - Dual-mode screen-off blind unlock via /data/vendor/dijun/fp_mode.conf + battery SOC:
- *       * blind_unlock=1 && SOC >= 15%: BRI=0 press triggers safe 12ms CS40L26A Bank-0
- *         RAM[5] micro-vibration (FF_PERIODIC + FF_CUSTOM only, gain <= 64%) and dispatches
- *         ultrasonic capture.
- *       * blind_unlock=0 || SOC < 15%: BRI=0 touch completely suppressed (zero scan power).
+ *       * Screen-off FOD haptics are OFF by default (immune to --keep-data legacy haptic_ms=12):
+ *         evdev open and EVIOCSFF/write are short-circuited unless fp_mode.conf explicitly sets
+ *         fod_haptic_enable=1 AND a valid fod_haptic_profile (crisp|blue_switch|ram7) AND
+ *         haptic_ms > 0.
+ *       * When explicitly enabled, blind_unlock=1 && SOC >= low_bat_cutoff_pct triggers
+ *         CS40L26A OWT Bank-2 Type-12 DVL+CLAB PWLE (crisp/blue_switch) or Bank-0 RAM[7]
+ *         (default crisp peak 60% VBST, taper 24%, explicit kernel-legal EV_FF/FF_GAIN=100
+ *         [0 dB] reset before playback, style=7 mute, optional fod_peak_pct clamped [36%, 64%];
+ *         fallback Bank-0 RAM[5] 14ms, never RAM[1] or FF_RUMBLE), protected by triple
+ *         anti-reentry single-buzz lock (>=450ms cooldown + per-op_gen single fire + >=50ms lift).
+ *       * Screen-off lpwg=0->1 micro-glitch suppression: 30ms deferred UP confirmation window
+ *         absorbs kernel syna_dev_enter_lowpwr_sensing synthetic UP + LPWG slot 9 re-press
+ *         without premature UP, without swallowing genuine lifts, and without duplicate buzz.
+ *       * blind_unlock=0 || SOC < cutoff: BRI=0 touch completely suppressed (zero scan power).
  *   - ZERO /dev/dri/card0 opens, ZERO /dev/rpmb0 opens, ZERO OLED HBM spot,
  *     ZERO fchmod(), ZERO abort(), ZERO EVIOCGRAB.
  */
@@ -30,6 +40,7 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -71,14 +82,43 @@
 #define DIJUN_XM_TOUCH_FOD_VAL_DOWN   0x80  /* syna_touch_fod_down_event -> update_fod_press_status(1) */
 #define DIJUN_XM_TOUCH_FOD_VAL_UP     0x81  /* syna_touch_fod_up_event   -> update_fod_press_status(0) */
 #define DIJUN_XM_TOUCH_BTN_INFO       0x152 /* 338: THP screen-off FOD gesture key */
-#define DIJUN_CS40L26_GAIN_CAP        0x4000u /* <= 64% VBST safety ceiling */
-#define DIJUN_CS40L26_BANK0_RAM_CLICK 5       /* RAM[5]: 13ms crisp active-braked click (28% VBST) */
+#define DIJUN_FOD_HAPTICS_PROFILE_DEFAULT   "/data/vendor/dijun/haptics_profile.conf"
+#define DIJUN_FOD_HAPTICS_OVERLAY_DEFAULT   "/data/vendor/dijun/haptics_cs40l26.conf"
+#define DIJUN_CS40L26_GAIN_CAP              0x4000u /* <= 64% VBST safety ceiling (eff.u.periodic.magnitude) */
+#define DIJUN_CS40L26_SAFE_VBST_CAP_PCT     64u     /* <= 64% VBST excursion cap (Ipk=0.817A @ 11V/8.618 Ohm) */
+#define DIJUN_CS40L26_SAFE_PWLE_MAX_DRIVE_QMS 11u   /* <= 2.75 ms hard crisp drive ceiling (0.36 T0) */
+#define DIJUN_CS40L26_FOD_MIN_PEAK_PCT      36u     /* >= 36% VBST crisp tactile floor */
+#define DIJUN_CS40L26_FOD_BASE_PEAK_PCT     60u     /* R12 Cand-1 CrispTick default peak (60% VBST = 0x04CC) */
+#define DIJUN_CS40L26_FOD_BASE_TAPER_PCT    24u     /* R12 Cand-1 CrispTick default taper (24% VBST = 0x01EB) */
+#define DIJUN_CS40L26_FOD_REF_TAP_PCT       60u     /* Reference full-scale FOD peak % VBST */
+#define DIJUN_CS40L26_FOD_ATK_QMS           6u      /* 1.50 ms crisp overdrive attack (6 * 0.25 ms) */
+#define DIJUN_CS40L26_FOD_TAPER_QMS         4u      /* 1.00 ms taper (4 * 0.25 ms; 10 qms = 2.50 ms = 0.32 T0 <= 11) */
+#define DIJUN_CS40L26_FOD_BRAKE_QMS         22u     /* 5.50 ms 30 Hz CLAB active brake (total 32 qms = 8.00 ms) */
+#define DIJUN_CS40L26_FOD_ATK_HZ            200u    /* 200 Hz Cand-1 CrispTick attack start frequency */
+#define DIJUN_CS40L26_FOD_SETTLE_HZ         135u    /* 135 Hz Cand-1 CrispTick settle frequency */
+#define DIJUN_CS40L26_FOD_PWLE_REPLAY_MS    16u     /* replay.length floor >= 16 ms so DSP never clips CLAB */
+#define DIJUN_CS40L26_FOD_RAM5_REPLAY_MS    14u     /* replay.length=14 ms for 12.38 ms Bank-0 RAM[5] fallback */
+#define DIJUN_CS40L26_FF_GAIN_FULL_PCT      100u    /* Kernel-legal 0..100% FF_GAIN (cs40l26_set_gain rejects >=101 incl. 0xFFFF) -> 0 dB */
+#define DIJUN_CS40L26_BANK0_RAM_FALLBACK    5       /* Bank-0 RAM[5]: 12.38 ms smooth Gaussian sine (27.6% VBST); NEVER RAM[1] */
+#define DIJUN_CS40L26_BANK0_RAM7            7       /* Bank-0 RAM[7]: 8 ms optional native RAM slot (fp_mode.conf ram7) */
+#define DIJUN_CS40L26_PWLE_WORDS_S16        32u     /* 64 bytes = 32 int16_t */
+#define DIJUN_CS40L26_PWLE_HEADER_DVL_WORD  0x02000Cu /* PWLE_FTR_DVL_BIT (0x02) | WT_TYPE_V6_PWLE (0x0C) */
+#define DIJUN_CS40L26_PWLE_CLAB_FREQ_Q10_2  0x0078u /* 30.0 Hz CLAB sentinel (30 * 4 = 120 = 0x78) */
+#define DIJUN_CS40L26_PWLE_FLAG_VALID       0x01u
+#define DIJUN_CS40L26_PWLE_FLAG_BRAKE       0x05u   /* PWLE_BRAKE_BIT (0x04) | VALID (0x01) */
+#define DIJUN_CS40L26_PWLE_FLAG_CHIRP       0x09u   /* PWLE_CHIRP_BIT (0x08) | VALID (0x01) */
+#define DIJUN_CS40L26_PWLE_LVL12_MIN        0x02E1u /* (36 * 0x07FF + 50) / 100 = 737 = 0x02E1 */
+#define DIJUN_CS40L26_PWLE_LVL12_MAX        0x051Eu /* (64 * 0x07FF + 50) / 100 = 1310 = 0x051E */
+#define DIJUN_FOD_HAPTIC_COOLDOWN_MS        450ULL  /* R10: >= 450 ms minimum haptic cooldown window */
+#define DIJUN_FOD_OP_END_LIFT_HOLD_MS       50ULL   /* R10: >= 50 ms continuous all-slots physical lift after op_end */
+#define DIJUN_FOD_LPWG_GLITCH_UP_WINDOW_MS  30ULL   /* R11: 30 ms deferred UP confirmation for screen-off lpwg=0->1 micro-glitch */
 #define DIJUN_FOD_WAKE_COOLDOWN_MS    400ULL
 #define DIJUN_FOD_WAKE_WINDOW_MS      10000ULL
 #define DIJUN_FOD_WAKE_MAX_WINDOW     8u
 #define DIJUN_FOD_WAKE_LOCKOUT_MS     15000ULL
 #define DIJUN_FOD_PHYS_PWRKEY_GUARD_MS  1500ULL
 #define DIJUN_FOD_LPWG_HANDOFF_GRACE_MS 2000ULL
+#define DIJUN_FOD_LPWG_ORPHAN_RELEASE_MS 500ULL
 #define DIJUN_FOD_MAX_PWRKEY_FDS        4
 
 enum dijun_fod_disp_pwr {
@@ -141,6 +181,8 @@ struct fod_bridge_cfg {
     const char *sock_name;
     const char *diag_path;
     const char *fp_mode_conf_path;
+    const char *haptics_profile_conf_path;
+    const char *haptics_overlay_conf_path;
     const char *battery_cap_path;
     const char *backlight_path;
     const char *sysfs_root;
@@ -171,6 +213,69 @@ struct dijun_fod_haptic_ctx {
     int16_t effect_id;
     int32_t uploaded_ms;
     bool    uploaded;
+};
+
+struct dijun_fod_haptics_conf {
+    bool     muted;
+    bool     has_tap_pct;
+    int32_t  style;
+    uint32_t tap_pct;
+    uint32_t peak_pct;
+    uint32_t taper_pct;
+    bool     has_fod_peak_pct;
+    uint32_t fod_peak_pct;
+};
+
+struct dijun_fod_haptic_result {
+    bool     owt_ok;
+    bool     fallback_ram5;
+    bool     muted;
+    uint32_t peak_pct;
+    uint32_t taper_pct;
+    bool     ff_gain_applied;
+    uint16_t ff_gain_val;
+};
+
+struct dijun_fod_up_glitch_state {
+    bool     pending;
+    uint64_t since_ms;
+    uint64_t due_ms;
+    int32_t  last_x;
+    int32_t  last_y;
+    bool     was_from_lpwg;
+    uint32_t merged_cnt;
+    uint32_t flushed_cnt;
+};
+
+enum dijun_fod_haptic_deny_reason {
+    DIJUN_FOD_HAPTIC_ALLOW               = 0,
+    DIJUN_FOD_HAPTIC_DENY_POLICY         = 1,
+    DIJUN_FOD_HAPTIC_DENY_AWAIT_LIFT     = 2,
+    DIJUN_FOD_HAPTIC_DENY_OP_GEN_REENTRY = 3,
+    DIJUN_FOD_HAPTIC_DENY_COOLDOWN       = 4
+};
+
+enum dijun_fod_haptic_profile {
+    DIJUN_FOD_HAPTIC_PROFILE_OFF         = -1,
+    DIJUN_FOD_HAPTIC_PROFILE_CRISP       = 0,
+    DIJUN_FOD_HAPTIC_PROFILE_BLUE_SWITCH = 1,
+    DIJUN_FOD_HAPTIC_PROFILE_RAM7        = 2
+};
+
+struct dijun_fod_pwle_spec {
+    uint32_t atk_qms, taper_qms, brake_qms, base_peak_pct, base_taper_pct, atk_hz, settle_hz;
+};
+
+struct dijun_fod_haptic_guard {
+    bool     has_last_haptic;
+    uint64_t last_haptic_mono_ms;
+    uint64_t cur_op_gen;
+    uint64_t haptic_fired_op_gen;
+    bool     await_finger_lift_after_op_end;
+    bool     lift_clear_tracking;
+    uint64_t lift_clear_since_ms;
+    uint32_t suppressed_reentry_cnt;
+    uint32_t suppressed_cooldown_cnt;
 };
 
 struct dijun_fod_haptic_ops {
@@ -206,6 +311,7 @@ struct fod_bridge_state {
     bool    fod_pressed;
     bool    fod_pressed_from_lpwg_slot;
     uint64_t lpwg_screen_on_since_ms;
+    uint64_t lpwg_op_end_defer_ms;
     bool    wait_lift_before_rearm;
     int32_t wait_lift_slot;
     int32_t wait_lift_tid;
@@ -225,10 +331,13 @@ struct fod_bridge_state {
     struct dijun_fod_debounce_state debounce;
     int32_t debounce_slot;
     int32_t debounce_tid;
+    struct dijun_fod_up_glitch_state up_glitch;
+    bool    up_glitch_redeliver_on_merge;
     bool    ev_stream_has_ts;
     uint64_t cur_ev_ms;
     int32_t last_delay_ms;
     int32_t last_xm_fod_en;
+    bool    pending_fod_enable_refresh;
     int32_t last_screen_on;
     int64_t last_touch_raw_resets;
     uint32_t evdev_attach_cnt;
@@ -237,6 +346,9 @@ struct fod_bridge_state {
     bool    last_active_op;
     bool    last_enroll_op;
     struct dijun_fod_haptic_ctx haptic;
+    struct dijun_fod_haptic_guard haptic_guard;
+    uint32_t haptic_eacces_cnt;
+    uint32_t ghost_drop_cnt;
     int     uinput_fd;
     bool    uinput_is_real;
     uint32_t sent_downs;
@@ -273,32 +385,26 @@ static uint64_t fod_mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+#define DIJUN_FOD_DIAG_MAX_BYTES (256u * 1024u)
+
+static pthread_mutex_t g_fod_diag_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void fod_diag_ensure_0644(const char *diag_path, const struct stat *st)
+{
+    if (!diag_path || !st || (st->st_mode & 0777) == 0644) {
+        return;
+    }
+    struct stat lst;
+    if (lstat(diag_path, &lst) == 0 && S_ISREG(lst.st_mode) &&
+        lst.st_dev == st->st_dev && lst.st_ino == st->st_ino) {
+        (void)chmod(diag_path, 0644);
+    }
+}
+
 static int fod_diag_write_v(const char *diag_path, const char *fmt, va_list ap)
 {
     if (!diag_path || !diag_path[0] || !fmt) {
         return -EINVAL;
-    }
-    int fd = open(diag_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
-    if (fd < 0) {
-        return -errno;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        return -EINVAL;
-    }
-    /* Ensure world-readable 0644 for non-privileged shell diagnostics (self-heals legacy 0640
-     * or umask-restricted files without following symlinks and without calling fchmod). */
-    if ((st.st_mode & 0777) != 0644) {
-        struct stat lst;
-        if (lstat(diag_path, &lst) == 0 && S_ISREG(lst.st_mode) &&
-            lst.st_dev == st.st_dev && lst.st_ino == st.st_ino) {
-            (void)chmod(diag_path, 0644);
-        }
-    }
-    if (st.st_size >= 256 * 1024) {
-        close(fd);
-        return -EFBIG;
     }
     char line[320];
     int n = snprintf(line, sizeof(line), "[%llu] %s: ",
@@ -318,6 +424,81 @@ static int fod_diag_write_v(const char *diag_path, const char *fmt, va_list ap)
         }
     }
     line[pos++] = '\n';
+
+    pthread_mutex_lock(&g_fod_diag_mu);
+    int fd = open(diag_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    if (fd < 0) {
+        int err = -errno;
+        pthread_mutex_unlock(&g_fod_diag_mu);
+        return err;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        pthread_mutex_unlock(&g_fod_diag_mu);
+        return -EINVAL;
+    }
+    /* Ensure world-readable 0644 for non-privileged shell diagnostics (self-heals legacy 0640
+     * or umask-restricted files without following symlinks and without calling fchmod). */
+    fod_diag_ensure_0644(diag_path, &st);
+
+    /* b000042 P1-2: Safe 256 KiB log rotation (single .prev generation + O_NOFOLLOW + in-place
+     * ftruncate fallback when rename is disallowed or .prev is non-regular), NEW_CIL_RULES=0. */
+    if (st.st_size >= (off_t)DIJUN_FOD_DIAG_MAX_BYTES ||
+        (st.st_size > 0 && st.st_size + (off_t)pos > (off_t)DIJUN_FOD_DIAG_MAX_BYTES)) {
+        bool rotated = false;
+        char prev_path[PATH_MAX];
+        int pn = snprintf(prev_path, sizeof(prev_path), "%s.prev", diag_path);
+        if (pn > 0 && (size_t)pn < sizeof(prev_path)) {
+            struct stat lst;
+            struct stat pst;
+            bool src_same = (lstat(diag_path, &lst) == 0 && S_ISREG(lst.st_mode) &&
+                             lst.st_dev == st.st_dev && lst.st_ino == st.st_ino);
+            int prc = lstat(prev_path, &pst);
+            bool prev_safe = (prc != 0 && errno == ENOENT) ||
+                             (prc == 0 && S_ISREG(pst.st_mode));
+            if (src_same && prev_safe) {
+                close(fd);
+                fd = -1;
+                if (rename(diag_path, prev_path) == 0) {
+                    fd = open(diag_path,
+                              O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                              0644);
+                    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                        fod_diag_ensure_0644(diag_path, &st);
+                        rotated = true;
+                    } else if (fd >= 0) {
+                        close(fd);
+                        fd = -1;
+                    }
+                }
+                if (!rotated && fd < 0) {
+                    /* Re-open original regular file for safe in-place truncate fallback. */
+                    fd = open(diag_path,
+                              O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                              0644);
+                    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+                        close(fd);
+                        fd = -1;
+                    }
+                }
+            }
+        }
+        if (!rotated) {
+            if (fd < 0) {
+                pthread_mutex_unlock(&g_fod_diag_mu);
+                return -EIO;
+            }
+            if (ftruncate(fd, 0) != 0) {
+                int err = -errno;
+                close(fd);
+                pthread_mutex_unlock(&g_fod_diag_mu);
+                return err;
+            }
+            (void)lseek(fd, 0, SEEK_SET);
+        }
+    }
+
     int rc = 0;
     size_t off = 0u;
     while (off < pos) {
@@ -330,6 +511,7 @@ static int fod_diag_write_v(const char *diag_path, const char *fmt, va_list ap)
         off += (size_t)wr;
     }
     close(fd);
+    pthread_mutex_unlock(&g_fod_diag_mu);
     return rc;
 }
 
@@ -854,6 +1036,14 @@ bool dijun_fod_should_force_fod_enable_refresh(int32_t prev_screen_on,
     return false;
 }
 
+bool dijun_fod_should_defer_fod_enable_refresh(int32_t last_xm_fod_en, int32_t want_en,
+                                               bool finger_actively_pressed,
+                                               bool touch_resets_increased, bool evdev_reattached)
+{
+    if (last_xm_fod_en != 1 || want_en != 1 || touch_resets_increased || evdev_reattached) return false;
+    return finger_actively_pressed;
+}
+
 int dijun_fod_parse_touch_raw_resets(const char *state_path, int64_t *out_resets)
 {
     if (!state_path || !state_path[0] || !out_resets) {
@@ -947,6 +1137,28 @@ bool dijun_fod_should_accept_slot(int32_t slot,
         return false;
     }
     return (!screen_on || lpwg_slot_latched);
+}
+
+bool dijun_fod_should_defer_lpwg_op_end(bool slot9_active,
+                                         bool host_fod_press_armed,
+                                         bool screen_on,
+                                         uint64_t defer_since_ms,
+                                         uint64_t now_ms)
+{
+    if (!slot9_active || host_fod_press_armed) {
+        return false;
+    }
+    if (!screen_on) {
+        return true;
+    }
+    if (defer_since_ms == 0ULL) {
+        return true;
+    }
+    if (now_ms >= defer_since_ms &&
+        (now_ms - defer_since_ms) >= DIJUN_FOD_LPWG_ORPHAN_RELEASE_MS) {
+        return false;
+    }
+    return true;
 }
 
 bool dijun_fod_should_release_kernel_slot9(bool op_ended,
@@ -1046,7 +1258,7 @@ static int fod_parse_mode_conf_ex(const char *conf_path,
             if (strncmp(s, "blind_unlock=", 13) == 0 && parse_strict_i32(s + 13, &v)) {
                 out_conf->blind_unlock = (v != 0) ? 1 : 0;
             } else if (strncmp(s, "low_bat_cutoff_pct=", 19) == 0 && parse_strict_i32(s + 19, &v)) {
-                if (v >= 1 && v <= 80) out_conf->low_bat_cutoff_pct = v;
+                if (v >= 0 && v <= 80) out_conf->low_bat_cutoff_pct = v;
             } else if (strncmp(s, "haptic_ms=", 10) == 0 && parse_strict_i32(s + 10, &v)) {
                 if (v >= 0 && v <= 40) out_conf->haptic_ms = v;
             } else if (strncmp(s, "haptic_on_enroll_touch=", 23) == 0 && parse_strict_i32(s + 23, &v)) {
@@ -1100,17 +1312,184 @@ int32_t dijun_fod_should_trigger_haptic(int32_t brightness,
         return 0;
     }
     if (brightness == 0) {
+        /* Screen-off blind unlock: emit crisp single confirmation pulse. */
         return haptic_ms;
     }
     if (!active_op) {
         return 0;
     }
-    if (enroll_op && haptic_on_enroll_touch == 0) {
+    if (!enroll_op) {
+        /* Screen-on unlock: stay silent so framework/SceneBoard haptic never double-vibrates. */
+        return 0;
+    }
+    if (haptic_on_enroll_touch == 0) {
         /* Suppress bridge touch haptic during screen-on enroll so framework vibrator_agent
          * (triggered by OnTip 10002/10003/10005) produces a single crisp vibration. */
         return 0;
     }
     return haptic_ms;
+}
+
+void dijun_fod_haptic_guard_init(struct dijun_fod_haptic_guard *g)
+{
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+    g->cur_op_gen = 1ULL;
+}
+
+void dijun_fod_haptic_guard_on_op_start(struct dijun_fod_haptic_guard *g, bool screen_is_on)
+{
+    if (!g) return;
+    g->cur_op_gen++;
+    if (g->cur_op_gen == 0ULL) {
+        g->cur_op_gen = 1ULL;
+    }
+    if (screen_is_on) {
+        /* Screen-ON new biometric session re-arms cleanly even if prior op_end lift was missed. */
+        g->await_finger_lift_after_op_end = false;
+        g->lift_clear_tracking = false;
+        g->lift_clear_since_ms = 0ULL;
+    }
+}
+
+void dijun_fod_haptic_guard_on_op_end(struct dijun_fod_haptic_guard *g)
+{
+    if (!g) return;
+    g->await_finger_lift_after_op_end = true;
+    g->lift_clear_tracking = false;
+    g->lift_clear_since_ms = 0ULL;
+}
+
+bool dijun_fod_haptic_guard_update_lift(struct dijun_fod_haptic_guard *g,
+                                        bool all_phys_slots_clear,
+                                        uint64_t now_ms)
+{
+    if (!g || !g->await_finger_lift_after_op_end) {
+        return false;
+    }
+    if (!all_phys_slots_clear) {
+        g->lift_clear_tracking = false;
+        g->lift_clear_since_ms = 0ULL;
+        return true;
+    }
+    if (!g->lift_clear_tracking || now_ms < g->lift_clear_since_ms) {
+        g->lift_clear_tracking = true;
+        g->lift_clear_since_ms = now_ms;
+        return true;
+    }
+    if ((now_ms - g->lift_clear_since_ms) >= DIJUN_FOD_OP_END_LIFT_HOLD_MS) {
+        g->await_finger_lift_after_op_end = false;
+        g->lift_clear_tracking = false;
+        g->lift_clear_since_ms = 0ULL;
+        return false;
+    }
+    return true;
+}
+
+int32_t dijun_fod_should_trigger_haptic_guarded(struct dijun_fod_haptic_guard *g,
+                                                int32_t brightness,
+                                                bool active_op,
+                                                bool enroll_op,
+                                                int32_t haptic_ms,
+                                                int32_t haptic_on_enroll_touch,
+                                                uint64_t now_ms,
+                                                uint64_t op_gen,
+                                                int32_t *out_deny_reason)
+{
+    if (out_deny_reason) *out_deny_reason = DIJUN_FOD_HAPTIC_ALLOW;
+    int32_t base_ms = dijun_fod_should_trigger_haptic(brightness, active_op, enroll_op,
+                                                      haptic_ms, haptic_on_enroll_touch);
+    if (base_ms <= 0) {
+        if (out_deny_reason) *out_deny_reason = DIJUN_FOD_HAPTIC_DENY_POLICY;
+        return 0;
+    }
+    if (!g) {
+        return base_ms;
+    }
+    if (g->await_finger_lift_after_op_end) {
+        g->suppressed_reentry_cnt++;
+        if (out_deny_reason) *out_deny_reason = DIJUN_FOD_HAPTIC_DENY_AWAIT_LIFT;
+        return 0;
+    }
+    if (op_gen != 0ULL && g->haptic_fired_op_gen == op_gen) {
+        g->suppressed_reentry_cnt++;
+        if (out_deny_reason) *out_deny_reason = DIJUN_FOD_HAPTIC_DENY_OP_GEN_REENTRY;
+        return 0;
+    }
+    if (g->has_last_haptic &&
+        (now_ms < g->last_haptic_mono_ms ||
+         (now_ms - g->last_haptic_mono_ms) < DIJUN_FOD_HAPTIC_COOLDOWN_MS)) {
+        g->suppressed_cooldown_cnt++;
+        if (out_deny_reason) *out_deny_reason = DIJUN_FOD_HAPTIC_DENY_COOLDOWN;
+        return 0;
+    }
+    return base_ms;
+}
+
+void dijun_fod_haptic_guard_record_fired(struct dijun_fod_haptic_guard *g,
+                                         uint64_t now_ms,
+                                         uint64_t op_gen)
+{
+    if (!g) return;
+    g->has_last_haptic = true;
+    g->last_haptic_mono_ms = now_ms;
+    if (op_gen != 0ULL) {
+        g->haptic_fired_op_gen = op_gen;
+    }
+}
+
+bool dijun_fod_should_defer_lpwg_glitch_up(bool fod_pressed,
+                                           bool from_lpwg_slot,
+                                           bool screen_is_on,
+                                           bool allow_defer)
+{
+    return (fod_pressed && !from_lpwg_slot && !screen_is_on && allow_defer);
+}
+
+void dijun_fod_up_glitch_arm(struct dijun_fod_up_glitch_state *ug,
+                             uint64_t now_ms,
+                             int32_t last_x,
+                             int32_t last_y,
+                             bool was_from_lpwg)
+{
+    if (!ug || ug->pending) {
+        return;
+    }
+    ug->pending       = true;
+    ug->since_ms      = now_ms;
+    ug->due_ms        = (now_ms > (UINT64_MAX - DIJUN_FOD_LPWG_GLITCH_UP_WINDOW_MS))
+                            ? UINT64_MAX
+                            : (now_ms + DIJUN_FOD_LPWG_GLITCH_UP_WINDOW_MS);
+    ug->last_x        = last_x;
+    ug->last_y        = last_y;
+    ug->was_from_lpwg = was_from_lpwg;
+}
+
+bool dijun_fod_up_glitch_expired(const struct dijun_fod_up_glitch_state *ug, uint64_t now_ms)
+{
+    if (!ug || !ug->pending) {
+        return false;
+    }
+    if (now_ms < ug->since_ms) {
+        return true;
+    }
+    return (now_ms >= ug->due_ms);
+}
+
+bool dijun_fod_up_glitch_try_merge(struct dijun_fod_up_glitch_state *ug, uint64_t now_ms)
+{
+    if (!ug || !ug->pending) {
+        return false;
+    }
+    if (dijun_fod_up_glitch_expired(ug, now_ms)) {
+        return false;
+    }
+    ug->pending       = false;
+    ug->since_ms      = 0ULL;
+    ug->due_ms        = 0ULL;
+    ug->was_from_lpwg = false;
+    ug->merged_cnt++;
+    return true;
 }
 
 bool dijun_fod_debounce_step(struct dijun_fod_debounce_state *db,
@@ -1164,12 +1543,13 @@ static bool mode_conf_allows_dispatch(int32_t brightness,
     if (brightness != 0) {
         return true;
     }
-    /* Screen OFF (BRI == 0): gate by blind_unlock=1 AND SOC >= low_bat_cutoff_pct */
+    /* Screen OFF (BRI == 0): gate by blind_unlock=1 AND (low_bat_cutoff_pct == 0 || SOC >= cutoff) */
     if (!mc || !mc->blind_unlock) {
         return false;
     }
     int32_t soc = -1;
-    if (bat_cap_path && bat_cap_path[0] && fod_read_int_file(bat_cap_path, &soc) == 0) {
+    if (mc->low_bat_cutoff_pct > 0 &&
+        bat_cap_path && bat_cap_path[0] && fod_read_int_file(bat_cap_path, &soc) == 0) {
         if (soc >= 0 && soc < mc->low_bat_cutoff_pct) {
             return false;
         }
@@ -1191,24 +1571,446 @@ bool dijun_fod_should_dispatch_touch(int32_t brightness,
     return mode_conf_allows_dispatch(brightness, &mc, bat_cap_path);
 }
 
-int dijun_fod_build_safe_cs40l26_effect(int32_t duration_ms,
-                                        struct ff_effect *out_eff,
-                                        int16_t custom_data[2])
+static void fod_write_unpacked24_be(uint8_t dst[4], uint32_t word24)
 {
-    if (!out_eff || !custom_data) {
+    dst[0] = 0x00u;
+    dst[1] = (uint8_t)((word24 >> 16) & 0xFFu);
+    dst[2] = (uint8_t)((word24 >> 8) & 0xFFu);
+    dst[3] = (uint8_t)(word24 & 0xFFu);
+}
+
+uint32_t dijun_fod_resolve_pwle_peak_pct(bool has_tap_pct, int32_t tap_pct)
+{
+    uint32_t peak = DIJUN_CS40L26_FOD_BASE_PEAK_PCT;
+    if (has_tap_pct) {
+        /* Direct 1:1 linear mapping from haptics_cs40l26.conf tap_pct (% VBST) without
+         * double attenuation against a reduced baseline, hard-clamped to [36%, 64%] VBST. */
+        peak = (tap_pct <= 0) ? 0u : ((tap_pct > 200) ? 200u : (uint32_t)tap_pct);
+    }
+    if (peak < DIJUN_CS40L26_FOD_MIN_PEAK_PCT) {
+        peak = DIJUN_CS40L26_FOD_MIN_PEAK_PCT;
+    }
+    if (peak > DIJUN_CS40L26_SAFE_VBST_CAP_PCT) {
+        peak = DIJUN_CS40L26_SAFE_VBST_CAP_PCT;
+    }
+    return peak;
+}
+
+uint32_t dijun_fod_resolve_pwle_taper_pct(uint32_t peak_pct)
+{
+    uint32_t pk = peak_pct;
+    if (pk < DIJUN_CS40L26_FOD_MIN_PEAK_PCT) {
+        pk = DIJUN_CS40L26_FOD_MIN_PEAK_PCT;
+    }
+    if (pk > DIJUN_CS40L26_SAFE_VBST_CAP_PCT) {
+        pk = DIJUN_CS40L26_SAFE_VBST_CAP_PCT;
+    }
+    uint32_t tp = (pk * DIJUN_CS40L26_FOD_BASE_TAPER_PCT +
+                   (DIJUN_CS40L26_FOD_BASE_PEAK_PCT / 2u)) /
+                  DIJUN_CS40L26_FOD_BASE_PEAK_PCT;
+    uint32_t max_tp = (pk * 50u) / 100u;
+    if (max_tp < 4u) max_tp = 4u;
+    if (tp < 4u) tp = 4u;
+    if (tp > max_tp) tp = max_tp;
+    return tp;
+}
+
+static bool fod_parse_haptics_style_val(const char *val, int32_t *out_style)
+{
+    if (!val || !val[0] || !out_style) return false;
+    int32_t v = 0;
+    if (parse_strict_i32(val, &v) && v >= 0 && v <= 7) {
+        *out_style = v;
+        return true;
+    }
+    if (strcmp(val, "off") == 0) {
+        *out_style = 7;
+        return true;
+    }
+    if (strcmp(val, "taptic_heavy") == 0) {
+        *out_style = 0;
+        return true;
+    }
+    if (strcmp(val, "blue_switch") == 0) {
+        *out_style = 1;
+        return true;
+    }
+    if (strcmp(val, "hald8_color_shutter") == 0) {
+        *out_style = 2;
+        return true;
+    }
+    if (strcmp(val, "pebble_night") == 0) {
+        *out_style = 3;
+        return true;
+    }
+    if (strcmp(val, "heavy_cannon") == 0) {
+        *out_style = 4;
+        return true;
+    }
+    if (strcmp(val, "stock_xiaomi_ram") == 0) {
+        *out_style = 5;
+        return true;
+    }
+    if (strcmp(val, "custom_lab") == 0) {
+        *out_style = 6;
+        return true;
+    }
+    return false;
+}
+
+static void fod_merge_haptics_conf_buf(const char *buf, size_t len,
+                                       struct dijun_fod_haptics_conf *io_conf)
+{
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t lstart = pos;
+        while (pos < len && buf[pos] != '\n' && buf[pos] != '\r') pos++;
+        size_t lend = pos;
+        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) pos++;
+        while (lstart < lend && (buf[lstart] == ' ' || buf[lstart] == '\t')) lstart++;
+        if (lstart >= lend || buf[lstart] == '#') continue;
+
+        size_t eq = lstart;
+        while (eq < lend && buf[eq] != '=') eq++;
+        if (eq >= lend) continue;
+
+        size_t kend = eq;
+        while (kend > lstart && (buf[kend - 1u] == ' ' || buf[kend - 1u] == '\t')) kend--;
+        size_t vstart = eq + 1u;
+        while (vstart < lend && (buf[vstart] == ' ' || buf[vstart] == '\t')) vstart++;
+        size_t vend = lend;
+        for (size_t c = vstart; c < vend; ++c) {
+            if (buf[c] == '#') {
+                vend = c;
+                break;
+            }
+        }
+        while (vend > vstart && (buf[vend - 1u] == ' ' || buf[vend - 1u] == '\t')) vend--;
+
+        size_t klen = kend - lstart;
+        size_t vlen = vend - vstart;
+        if (klen == 0u || vlen == 0u || klen >= 48u || vlen >= 48u) continue;
+
+        char key[48];
+        char val[48];
+        memcpy(key, buf + lstart, klen);
+        key[klen] = '\0';
+        memcpy(val, buf + vstart, vlen);
+        val[vlen] = '\0';
+
+        if (strcmp(key, "style") == 0 || strcmp(key, "preset_id") == 0) {
+            int32_t st = 0;
+            if (fod_parse_haptics_style_val(val, &st)) {
+                io_conf->style = st;
+                io_conf->muted = (st == 7);
+            }
+        } else if (strcmp(key, "tap_pct") == 0) {
+            int32_t v = 0;
+            if (parse_strict_i32(val, &v) && v >= 0 && v <= 200) {
+                io_conf->has_tap_pct = true;
+                io_conf->tap_pct = (uint32_t)v;
+            }
+        } else if (strcmp(key, "fod_peak_pct") == 0) {
+            int32_t v = 0;
+            if (parse_strict_i32(val, &v) && v >= 0 && v <= 200) {
+                io_conf->has_fod_peak_pct = true;
+                io_conf->fod_peak_pct = (uint32_t)v;
+            }
+        }
+    }
+}
+
+static bool fod_read_reg_small_file(const char *path, char *buf, size_t cap,
+                                    size_t *out_len, struct timespec *out_mtim)
+{
+    if (!path || !path[0] || !buf || cap < 2u || !out_len) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        return false;
+    }
+    size_t off = 0u;
+    while (off < cap - 1u) {
+        ssize_t n = read(fd, buf + off, cap - 1u - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off == 0u || memchr(buf, '\0', off) != NULL) {
+        return false;
+    }
+    buf[off] = '\0';
+    *out_len = off;
+    if (out_mtim) {
+        *out_mtim = sb.st_mtim;
+    }
+    return true;
+}
+
+int dijun_fod_load_haptics_conf(const char *profile_path,
+                                const char *overlay_path,
+                                struct dijun_fod_haptics_conf *out_conf)
+{
+    if (!out_conf) {
+        return -EINVAL;
+    }
+    out_conf->muted            = false;
+    out_conf->has_tap_pct      = false;
+    out_conf->style            = 0;
+    out_conf->tap_pct          = DIJUN_CS40L26_FOD_REF_TAP_PCT;
+    out_conf->peak_pct         = DIJUN_CS40L26_FOD_BASE_PEAK_PCT;
+    out_conf->taper_pct        = DIJUN_CS40L26_FOD_BASE_TAPER_PCT;
+    out_conf->has_fod_peak_pct = false;
+    out_conf->fod_peak_pct     = DIJUN_CS40L26_FOD_BASE_PEAK_PCT;
+
+    char pbuf[2048];
+    char obuf[2048];
+    size_t plen = 0u;
+    size_t olen = 0u;
+    struct timespec pmt = { 0, 0 };
+    struct timespec omt = { 0, 0 };
+    bool p_ok = fod_read_reg_small_file(profile_path, pbuf, sizeof(pbuf), &plen, &pmt);
+    bool o_ok = fod_read_reg_small_file(overlay_path, obuf, sizeof(obuf), &olen, &omt);
+
+    if (p_ok && o_ok) {
+        /* Match cs40l26_evdev.cpp mtime merge order; overlay wins on equal mtime. */
+        bool o_newer_or_eq = (omt.tv_sec > pmt.tv_sec) ||
+                             (omt.tv_sec == pmt.tv_sec && omt.tv_nsec >= pmt.tv_nsec);
+        if (o_newer_or_eq) {
+            fod_merge_haptics_conf_buf(pbuf, plen, out_conf);
+            fod_merge_haptics_conf_buf(obuf, olen, out_conf);
+        } else {
+            fod_merge_haptics_conf_buf(obuf, olen, out_conf);
+            fod_merge_haptics_conf_buf(pbuf, plen, out_conf);
+        }
+    } else if (p_ok) {
+        fod_merge_haptics_conf_buf(pbuf, plen, out_conf);
+    } else if (o_ok) {
+        fod_merge_haptics_conf_buf(obuf, olen, out_conf);
+    }
+
+    /* R11 Scheme A: screen-off FOD runs at full 64% VBST safety ceiling by default so UI
+     * tap_pct (e.g. tap_pct=52) never weakens blind-unlock click; honor explicit fod_peak_pct
+     * overrides clamped strictly to [36%, 64%] VBST and honor style=7 / off mute. */
+    out_conf->peak_pct  = dijun_fod_resolve_pwle_peak_pct(out_conf->has_fod_peak_pct,
+                                                          (int32_t)out_conf->fod_peak_pct);
+    out_conf->taper_pct = dijun_fod_resolve_pwle_taper_pct(out_conf->peak_pct);
+    return 0;
+}
+
+/* Encodes 64-byte (32 x int16_t) OWT Bank-2 Type-12 DVL+CLAB PWLE (R11 Scheme A Touch ID click):
+ *   - Driver cs40l26.c:2874 checks raw_custom_data[1] == CS40L26_WT_TYPE12_IDENTIFIER (0x0C00),
+ *     which matches LE bytes [2..4] of big-endian unpacked 24-bit Header word0 0x02000C (DVL on).
+ *   - Measured board LRA: f0=129.85 Hz (T0=7.70 ms), Q=12.29, ReDC=8.618 Ohm, VBST=11.0 V.
+ *   - Drive: 140 Hz -> 130 Hz ATK 22 qms (5.50 ms) @ 64% VBST (0x051E, Ipk=0.817A) +
+ *     130 Hz TAPER 9 qms (2.25 ms, 64%->24% VBST, 0x01EB) = 7.75 ms (1.00 T0);
+ *   - CLAB active brake: 30 Hz (0x0078), 26 qms (6.50 ms); total = 57 qms = 14.25 ms (114 samples @ 8 kHz).
+ *   - replay.length floor >= 18 ms so DSP TIMEOUT_MS never clips the 6.50 ms CLAB tail. */
+static const struct dijun_fod_pwle_spec k_pwle_spec_crisp = {
+    DIJUN_CS40L26_FOD_ATK_QMS, DIJUN_CS40L26_FOD_TAPER_QMS, DIJUN_CS40L26_FOD_BRAKE_QMS,
+    DIJUN_CS40L26_FOD_BASE_PEAK_PCT, DIJUN_CS40L26_FOD_BASE_TAPER_PCT,
+    DIJUN_CS40L26_FOD_ATK_HZ, DIJUN_CS40L26_FOD_SETTLE_HZ
+};
+static const struct dijun_fod_pwle_spec k_pwle_spec_blue_switch = { 5u, 3u, 21u, 58u, 22u, 215u, 140u };
+
+static bool fod_conf_tail_clean(const char *tail)
+{
+    if (!tail) return false;
+    while (*tail == ' ' || *tail == '\t') tail++;
+    return (*tail == '\0' || *tail == '\r' || *tail == '\n' || *tail == '#');
+}
+
+/* Explicit opt-in gate for screen-off FOD haptics (immune to --keep-data legacy haptic_ms=12):
+ * returns 1 ONLY when conf_path explicitly contains fod_haptic_enable=1; otherwise returns 0. */
+int32_t dijun_fod_parse_haptic_enable(const char *conf_path)
+{
+    char buf[4096];
+    size_t len = 0u;
+    int32_t enabled = 0;
+    if (!fod_read_reg_small_file(conf_path, buf, sizeof(buf), &len, NULL)) return 0;
+    for (const char *p = buf; *p; ) {
+        const char *eol = strchr(p, '\n');
+        const char *s = p;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s != '#' && strncmp(s, "fod_haptic_enable=", 18) == 0) {
+            const char *vp = s + 18;
+            while (*vp == ' ' || *vp == '\t') vp++;
+            size_t vn = strcspn(vp, " \t\r\n#");
+            if (fod_conf_tail_clean(vp + vn) && vn == 1u && vp[0] == '1') {
+                enabled = 1;
+            } else {
+                enabled = 0;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return enabled;
+}
+
+int32_t dijun_fod_parse_haptic_profile(const char *conf_path)
+{
+    char buf[4096];
+    size_t len = 0u;
+    int32_t prof = DIJUN_FOD_HAPTIC_PROFILE_OFF;
+    if (!fod_read_reg_small_file(conf_path, buf, sizeof(buf), &len, NULL)) return prof;
+    for (const char *p = buf; *p; ) {
+        const char *eol = strchr(p, '\n');
+        const char *s = p;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s != '#' && strncmp(s, "fod_haptic_profile=", 19) == 0) {
+            const char *vp = s + 19;
+            while (*vp == ' ' || *vp == '\t') vp++;
+            size_t vn = strcspn(vp, " \t\r\n#");
+            if (!fod_conf_tail_clean(vp + vn)) {
+                prof = DIJUN_FOD_HAPTIC_PROFILE_OFF;
+            } else if (vn == 3u && memcmp(vp, "off", 3u) == 0) {
+                prof = DIJUN_FOD_HAPTIC_PROFILE_OFF;
+            } else if (vn == 5u && memcmp(vp, "crisp", 5u) == 0) {
+                prof = DIJUN_FOD_HAPTIC_PROFILE_CRISP;
+            } else if (vn == 11u && memcmp(vp, "blue_switch", 11u) == 0) {
+                prof = DIJUN_FOD_HAPTIC_PROFILE_BLUE_SWITCH;
+            } else if (vn == 4u && memcmp(vp, "ram7", 4u) == 0) {
+                prof = DIJUN_FOD_HAPTIC_PROFILE_RAM7;
+            } else {
+                prof = DIJUN_FOD_HAPTIC_PROFILE_OFF;
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return prof;
+}
+
+int dijun_fod_build_cs40l26_pwle_effect_spec(const struct dijun_fod_pwle_spec *spec,
+                                             uint32_t peak_pct,
+                                             int32_t duration_ms,
+                                             struct ff_effect *out_eff,
+                                             int16_t custom_data[DIJUN_CS40L26_PWLE_WORDS_S16])
+{
+    if (!spec || !out_eff || !custom_data || spec->atk_qms < 3u || spec->taper_qms < 2u ||
+        (spec->atk_qms + spec->taper_qms) > DIJUN_CS40L26_SAFE_PWLE_MAX_DRIVE_QMS ||
+        spec->brake_qms < 18u || spec->brake_qms > 28u || spec->base_peak_pct == 0u ||
+        spec->atk_hz < 120u || spec->atk_hz > 260u || spec->settle_hz < 120u || spec->settle_hz > 200u) {
+        return -EINVAL;
+    }
+    uint32_t pk = peak_pct;
+    if (pk < DIJUN_CS40L26_FOD_MIN_PEAK_PCT) pk = DIJUN_CS40L26_FOD_MIN_PEAK_PCT;
+    if (pk > DIJUN_CS40L26_SAFE_VBST_CAP_PCT) pk = DIJUN_CS40L26_SAFE_VBST_CAP_PCT;
+    uint32_t tp = (pk * spec->base_taper_pct + (spec->base_peak_pct / 2u)) / spec->base_peak_pct;
+    uint32_t max_tp = (pk * 50u) / 100u;
+    if (max_tp < 4u) max_tp = 4u;
+    if (tp < 4u) tp = 4u;
+    if (tp > max_tp) tp = max_tp;
+
+    uint32_t pk_lvl12 = (pk * 0x07FFu + 50u) / 100u;
+    if (pk_lvl12 < DIJUN_CS40L26_PWLE_LVL12_MIN) pk_lvl12 = DIJUN_CS40L26_PWLE_LVL12_MIN;
+    if (pk_lvl12 > DIJUN_CS40L26_PWLE_LVL12_MAX) pk_lvl12 = DIJUN_CS40L26_PWLE_LVL12_MAX;
+    uint32_t tp_lvl12 = (tp * 0x07FFu + 50u) / 100u;
+    if (tp_lvl12 > DIJUN_CS40L26_PWLE_LVL12_MAX) tp_lvl12 = DIJUN_CS40L26_PWLE_LVL12_MAX;
+
+    const uint32_t aq = spec->atk_qms;
+    const uint32_t tq = spec->taper_qms;
+    const uint32_t bq = spec->brake_qms;
+    const uint32_t seg_cnt = 5u;
+    const uint32_t payload_words = 2u + seg_cnt * 2u + 1u; /* 13 words */
+    const uint32_t atk_fq = spec->atk_hz * 4u;
+    const uint32_t set_fq = spec->settle_hz * 4u;
+    const uint32_t clab_fq = DIJUN_CS40L26_PWLE_CLAB_FREQ_Q10_2; /* 30.0 Hz = 0x0078 */
+
+    uint8_t raw[64];
+    memset(raw, 0, sizeof(raw));
+
+    /* Header (3 unpacked 24-bit BE words = 12 bytes) */
+    fod_write_unpacked24_be(&raw[0], DIJUN_CS40L26_PWLE_HEADER_DVL_WORD);
+    fod_write_unpacked24_be(&raw[4], 0x000003u);
+    fod_write_unpacked24_be(&raw[8], payload_words);
+
+    /* Payload word 0: 0x800000 | samples@8kHz (2 samples/qms -> 57*2 = 114 = 0x72) */
+    uint32_t total_qms = aq + tq + bq;
+    uint32_t wlen_samples = (total_qms * 2u) & 0x3FFFFFu;
+    fod_write_unpacked24_be(&raw[12], 0x800000u | wlen_samples);
+    fod_write_unpacked24_be(&raw[16], 0x000000u);
+
+    const uint32_t seg_hdr[5]   = { seg_cnt, 0u, 0u, 0u, 0u };
+    const uint32_t seg_qms[5]   = { 0u, aq, tq, 0u, bq };
+    const uint32_t seg_lv[5]    = { pk_lvl12, pk_lvl12, tp_lvl12, 0u, 0u };
+    const uint32_t seg_fq[5]    = { atk_fq, set_fq, set_fq, clab_fq, clab_fq };
+    const uint32_t seg_flags[5] = {
+        DIJUN_CS40L26_PWLE_FLAG_VALID,
+        DIJUN_CS40L26_PWLE_FLAG_CHIRP,
+        DIJUN_CS40L26_PWLE_FLAG_VALID,
+        DIJUN_CS40L26_PWLE_FLAG_BRAKE,
+        DIJUN_CS40L26_PWLE_FLAG_BRAKE,
+    };
+    for (size_t i = 0u; i < 5u; ++i) {
+        uint32_t hi = ((seg_hdr[i] & 0x0Fu) << 20) |
+                      ((seg_qms[i] & 0xFFFFu) << 4) |
+                      ((seg_lv[i] >> 8) & 0x0Fu);
+        uint32_t lo = ((seg_lv[i] & 0xFFu) << 16) |
+                      ((seg_fq[i] & 0x0FFFu) << 4) |
+                      (seg_flags[i] & 0x0Fu);
+        size_t off = 12u + (2u + i * 2u) * 4u;
+        fod_write_unpacked24_be(&raw[off], hi);
+        fod_write_unpacked24_be(&raw[off + 4u], lo);
+    }
+    fod_write_unpacked24_be(&raw[60], 0x000000u);
+
+    memcpy(custom_data, raw, sizeof(raw));
+
+    int32_t dur = duration_ms;
+    if (dur < (int32_t)DIJUN_CS40L26_FOD_PWLE_REPLAY_MS) {
+        dur = (int32_t)DIJUN_CS40L26_FOD_PWLE_REPLAY_MS;
+    }
+    if (dur > 30) dur = 30;
+
+    memset(out_eff, 0, sizeof(*out_eff));
+    out_eff->type                   = FF_PERIODIC;
+    out_eff->id                     = -1;
+    out_eff->direction              = 0x0000u;
+    out_eff->replay.length          = (uint16_t)dur;
+    out_eff->replay.delay           = 0u;
+    out_eff->u.periodic.waveform    = FF_CUSTOM;
+    out_eff->u.periodic.magnitude   = (int16_t)DIJUN_CS40L26_GAIN_CAP;
+    out_eff->u.periodic.custom_len  = DIJUN_CS40L26_PWLE_WORDS_S16;
+    out_eff->u.periodic.custom_data = custom_data;
+    return 0;
+}
+
+int dijun_fod_build_cs40l26_pwle_effect(uint32_t peak_pct, int32_t duration_ms,
+                                        struct ff_effect *out_eff,
+                                        int16_t custom_data[DIJUN_CS40L26_PWLE_WORDS_S16])
+{
+    return dijun_fod_build_cs40l26_pwle_effect_spec(&k_pwle_spec_crisp, peak_pct,
+                                                    duration_ms, out_eff, custom_data);
+}
+
+int dijun_fod_build_cs40l26_ram_slot_effect(int16_t slot, int32_t duration_ms,
+                                            struct ff_effect *out_eff, int16_t custom_data[2])
+{
+    if (!out_eff || !custom_data ||
+        (slot != DIJUN_CS40L26_BANK0_RAM_FALLBACK && slot != DIJUN_CS40L26_BANK0_RAM7)) {
         return -EINVAL;
     }
     int32_t dur = duration_ms;
-    if (dur <= 0) dur = DIJUN_FP_HAPTIC_DEFAULT_MS;
+    if (dur <= 0) dur = (int32_t)DIJUN_CS40L26_FOD_RAM5_REPLAY_MS;
     if (dur < 5)  dur = 5;
     if (dur > 30) dur = 30;
 
     memset(out_eff, 0, sizeof(*out_eff));
     custom_data[0] = 0x0000; /* Bank-0 RAM bank */
-    custom_data[1] = DIJUN_CS40L26_BANK0_RAM_CLICK; /* RAM[5]: 13ms crisp active-braked click */
+    custom_data[1] = slot;
 
     out_eff->type                   = FF_PERIODIC;
     out_eff->id                     = -1;
+    out_eff->direction              = 0x0000u;
     out_eff->replay.length          = (uint16_t)dur;
     out_eff->replay.delay           = 0u;
     out_eff->u.periodic.waveform    = FF_CUSTOM;
@@ -1216,6 +2018,13 @@ int dijun_fod_build_safe_cs40l26_effect(int32_t duration_ms,
     out_eff->u.periodic.custom_len  = 2u;
     out_eff->u.periodic.custom_data = custom_data;
     return 0;
+}
+
+int dijun_fod_build_safe_cs40l26_effect(int32_t duration_ms, struct ff_effect *out_eff,
+                                        int16_t custom_data[2])
+{
+    return dijun_fod_build_cs40l26_ram_slot_effect(DIJUN_CS40L26_BANK0_RAM_FALLBACK,
+                                                   duration_ms, out_eff, custom_data);
 }
 
 void dijun_fod_haptic_init(struct dijun_fod_haptic_ctx *ctx)
@@ -1245,23 +2054,93 @@ void dijun_fod_haptic_release_with_ops(struct dijun_fod_haptic_ctx *ctx,
     ctx->uploaded    = false;
 }
 
-int dijun_fod_haptic_trigger_with_ops(struct dijun_fod_haptic_ctx *ctx,
-                                      const struct dijun_fod_haptic_ops *ops,
-                                      int32_t duration_ms)
+static ssize_t fod_haptic_write_retry_eintr(const struct dijun_fod_haptic_ops *ops,
+                                            int fd,
+                                            const void *buf,
+                                            size_t len,
+                                            int *out_err)
 {
+    int last_err = EIO;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        errno = 0;
+        ssize_t n = ops->write_fn(ops->user_ctx, fd, buf, len);
+        if (n == (ssize_t)len) {
+            if (out_err) *out_err = 0;
+            return n;
+        }
+        last_err = (errno != 0) ? errno : EIO;
+        if (n < 0 && last_err == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (out_err) *out_err = last_err;
+    return -1;
+}
+
+int dijun_fod_haptic_trigger_with_ops_v3(struct dijun_fod_haptic_ctx *ctx,
+                                         const struct dijun_fod_haptic_ops *ops,
+                                         int32_t duration_ms,
+                                         const char *profile_path,
+                                         const char *overlay_path,
+                                         int32_t haptic_profile,
+                                         struct dijun_fod_haptic_result *out_res)
+{
+    if (out_res) {
+        memset(out_res, 0, sizeof(*out_res));
+    }
     if (!ctx || !ops || !ops->open_fn || !ops->ioctl_sff_fn || !ops->write_fn) {
         return -EINVAL;
     }
-    if (duration_ms <= 0) {
+    if (duration_ms <= 0 ||
+        haptic_profile == DIJUN_FOD_HAPTIC_PROFILE_OFF ||
+        haptic_profile < DIJUN_FOD_HAPTIC_PROFILE_CRISP ||
+        haptic_profile > DIJUN_FOD_HAPTIC_PROFILE_RAM7) {
+        if (out_res) {
+            out_res->muted = true;
+        }
         return 0;
     }
-    struct ff_effect eff;
-    int16_t custom_data[2];
-    int brc = dijun_fod_build_safe_cs40l26_effect(duration_ms, &eff, custom_data);
+
+    struct dijun_fod_haptics_conf hconf;
+    (void)dijun_fod_load_haptics_conf(profile_path, overlay_path, &hconf);
+    const struct dijun_fod_pwle_spec *spec =
+        (haptic_profile == DIJUN_FOD_HAPTIC_PROFILE_BLUE_SWITCH) ? &k_pwle_spec_blue_switch : &k_pwle_spec_crisp;
+    uint32_t eff_peak = hconf.has_fod_peak_pct ? hconf.peak_pct
+                        : ((haptic_profile == DIJUN_FOD_HAPTIC_PROFILE_RAM7) ? 37u : spec->base_peak_pct);
+    uint32_t eff_taper = (haptic_profile == DIJUN_FOD_HAPTIC_PROFILE_RAM7) ? 0u
+                         : ((eff_peak * spec->base_taper_pct + (spec->base_peak_pct / 2u)) / spec->base_peak_pct);
+    if (out_res) {
+        out_res->muted     = hconf.muted;
+        out_res->peak_pct  = eff_peak;
+        out_res->taper_pct = eff_taper;
+    }
+    if (hconf.muted) {
+        /* style=7 (off): skip vibration completely with zero evdev ioctl/write. */
+        return 0;
+    }
+
+    struct ff_effect pwle_eff;
+    int16_t pwle_data[DIJUN_CS40L26_PWLE_WORDS_S16];
+    int16_t ram7_data[2];
+    int32_t fb_dur = (duration_ms < (int32_t)DIJUN_CS40L26_FOD_RAM5_REPLAY_MS)
+                         ? (int32_t)DIJUN_CS40L26_FOD_RAM5_REPLAY_MS
+                         : duration_ms;
+    if (fb_dur > 30) fb_dur = 30;
+    int brc = (haptic_profile == DIJUN_FOD_HAPTIC_PROFILE_RAM7)
+                  ? dijun_fod_build_cs40l26_ram_slot_effect(DIJUN_CS40L26_BANK0_RAM7, fb_dur, &pwle_eff, ram7_data)
+                  : dijun_fod_build_cs40l26_pwle_effect_spec(spec, eff_peak, duration_ms, &pwle_eff, pwle_data);
     if (brc != 0) {
         return brc;
     }
-    const int32_t clamped_ms = (int32_t)eff.replay.length;
+    const int32_t want_pwle_sig = ((haptic_profile == DIJUN_FOD_HAPTIC_PROFILE_RAM7) ? 0x30000 : 0x10000) |
+                                  ((haptic_profile & 0x3) << 18) |
+                                  ((int32_t)(eff_peak & 0xFFu) << 8) |
+                                  ((int32_t)pwle_eff.replay.length & 0xFF);
+    const int32_t want_ram5_sig = 0x20000 |
+                                  ((haptic_profile & 0x3) << 18) |
+                                  ((int32_t)(eff_peak & 0xFFu) << 8) |
+                                  (fb_dur & 0xFF);
 
     if (ctx->fd < 0) {
         errno = 0;
@@ -1275,67 +2154,124 @@ int dijun_fod_haptic_trigger_with_ops(struct dijun_fod_haptic_ctx *ctx,
         ctx->uploaded    = false;
     }
 
-    if (!ctx->uploaded || ctx->uploaded_ms != clamped_ms) {
-        if (ctx->uploaded && ctx->effect_id >= 0) {
-            eff.id = ctx->effect_id;
-            errno = 0;
-            if (ops->ioctl_sff_fn(ops->user_ctx, ctx->fd, &eff) == 0 && eff.id >= 0) {
-                ctx->effect_id   = eff.id;
-                ctx->uploaded_ms = clamped_ms;
-                ctx->uploaded    = true;
-            } else {
-                int uerr = (errno != 0) ? errno : EIO;
-                if (uerr != EBADF && ops->ioctl_rmff_fn) {
-                    (void)ops->ioctl_rmff_fn(ops->user_ctx, ctx->fd, ctx->effect_id);
-                }
-                ctx->effect_id   = -1;
-                ctx->uploaded    = false;
-                ctx->uploaded_ms = 0;
-                if (uerr == EBADF) {
-                    ctx->fd = -1;
-                    return -uerr;
-                }
-                if (uerr == ENODEV || uerr == EIO || uerr == ENXIO) {
-                    dijun_fod_haptic_release_with_ops(ctx, ops);
-                    return -uerr;
-                }
-            }
+    if (!ctx->uploaded || ctx->effect_id < 0 ||
+        (ctx->uploaded_ms != want_pwle_sig && ctx->uploaded_ms != want_ram5_sig)) {
+        /* Always erase previous effect via EVIOCRMFF before uploading a new OWT waveform so
+         * cs40l26_erase_owt() reclaims DSP OWT memory and never leaks OWT slots. */
+        if (ctx->uploaded && ctx->effect_id >= 0 && ops->ioctl_rmff_fn) {
+            (void)ops->ioctl_rmff_fn(ops->user_ctx, ctx->fd, ctx->effect_id);
         }
-        if (!ctx->uploaded) {
-            (void)dijun_fod_build_safe_cs40l26_effect(duration_ms, &eff, custom_data);
-            eff.id = -1;
-            errno = 0;
-            if (ops->ioctl_sff_fn(ops->user_ctx, ctx->fd, &eff) != 0 || eff.id < 0) {
-                int serr = (errno != 0) ? errno : EIO;
-                if (serr == EBADF) {
-                    dijun_fod_haptic_init(ctx);
-                } else if (serr == ENODEV || serr == EIO || serr == ENXIO) {
-                    dijun_fod_haptic_release_with_ops(ctx, ops);
-                }
+        ctx->effect_id   = -1;
+        ctx->uploaded    = false;
+        ctx->uploaded_ms = 0;
+
+        pwle_eff.id = -1;
+        errno = 0;
+        if (ops->ioctl_sff_fn(ops->user_ctx, ctx->fd, &pwle_eff) == 0 && pwle_eff.id >= 0) {
+            ctx->effect_id   = pwle_eff.id;
+            ctx->uploaded_ms = want_pwle_sig;
+            ctx->uploaded    = true;
+        } else {
+            int serr = (errno != 0) ? errno : EIO;
+            if (serr == EBADF) {
+                dijun_fod_haptic_init(ctx);
+                return -EBADF;
+            }
+            if (serr == ENODEV || serr == ENXIO) {
+                dijun_fod_haptic_release_with_ops(ctx, ops);
                 return -serr;
             }
-            ctx->effect_id   = eff.id;
-            ctx->uploaded_ms = clamped_ms;
+            /* OWT PWLE upload failed: fall back strictly to smooth Bank-0 RAM[5] (14 ms),
+             * NEVER RAM[1] and NEVER FF_RUMBLE. */
+            struct ff_effect fb_eff;
+            int16_t fb_data[2];
+            (void)dijun_fod_build_safe_cs40l26_effect(fb_dur, &fb_eff, fb_data);
+            fb_eff.id = -1;
+            errno = 0;
+            if (ops->ioctl_sff_fn(ops->user_ctx, ctx->fd, &fb_eff) != 0 || fb_eff.id < 0) {
+                int ferr = (errno != 0) ? errno : EIO;
+                if (ferr == EBADF) {
+                    dijun_fod_haptic_init(ctx);
+                } else if (ferr == ENODEV || ferr == EIO || ferr == ENXIO) {
+                    dijun_fod_haptic_release_with_ops(ctx, ops);
+                }
+                return -ferr;
+            }
+            ctx->effect_id   = fb_eff.id;
+            ctx->uploaded_ms = want_ram5_sig;
             ctx->uploaded    = true;
         }
     }
 
-    /* Persist Bank-0 RAM effect across presses: NEVER remove effect right after write(EV_FF). */
+    /* R11 Scheme A: Explicitly reset DSP SOURCE_ATTENUATION to 0 dB before every screen-off
+     * playback so residual tap/kbd scene attenuation (-1.75..-2.75 dB) from vibrator_host never
+     * crushes OWT PWLE amplitude. Kernel cs40l26_set_gain() validates gain < 101 (0..100%),
+     * mapping 100 -> 0 dB on the ordered highpri vibe_workqueue strictly before playback, and
+     * vibrator_host calls SetGainLocked() before every screen-on effect (zero side effects). */
+    struct input_event gain_ev;
+    memset(&gain_ev, 0, sizeof(gain_ev));
+    gain_ev.type  = EV_FF;
+    gain_ev.code  = FF_GAIN;
+    gain_ev.value = (int32_t)DIJUN_CS40L26_FF_GAIN_FULL_PCT;
+    int gerr = 0;
+    ssize_t gwr = fod_haptic_write_retry_eintr(ops, ctx->fd, &gain_ev, sizeof(gain_ev), &gerr);
+    if (gwr != (ssize_t)sizeof(gain_ev)) {
+        if (gerr != EAGAIN && gerr != EINTR) {
+            dijun_fod_haptic_release_with_ops(ctx, ops);
+        }
+        return -gerr;
+    }
+
     struct input_event play;
     memset(&play, 0, sizeof(play));
     play.type  = EV_FF;
     play.code  = (uint16_t)ctx->effect_id;
     play.value = 1;
-    errno = 0;
-    ssize_t wr = ops->write_fn(ops->user_ctx, ctx->fd, &play, sizeof(play));
+    int werr = 0;
+    ssize_t wr = fod_haptic_write_retry_eintr(ops, ctx->fd, &play, sizeof(play), &werr);
     if (wr != (ssize_t)sizeof(play)) {
-        int werr = (errno != 0) ? errno : EIO;
         if (werr != EAGAIN && werr != EINTR) {
             dijun_fod_haptic_release_with_ops(ctx, ops);
         }
         return -werr;
     }
+    if (out_res) {
+        out_res->owt_ok          = (ctx->uploaded_ms == want_pwle_sig &&
+                                    haptic_profile != DIJUN_FOD_HAPTIC_PROFILE_RAM7);
+        out_res->fallback_ram5   = (ctx->uploaded_ms == want_ram5_sig);
+        out_res->ff_gain_applied = true;
+        out_res->ff_gain_val     = (uint16_t)DIJUN_CS40L26_FF_GAIN_FULL_PCT;
+    }
     return 0;
+}
+
+int dijun_fod_haptic_trigger_with_ops_v2(struct dijun_fod_haptic_ctx *ctx,
+                                         const struct dijun_fod_haptic_ops *ops,
+                                         int32_t duration_ms, const char *profile_path,
+                                         const char *overlay_path,
+                                         struct dijun_fod_haptic_result *out_res)
+{
+    return dijun_fod_haptic_trigger_with_ops_v3(ctx, ops, duration_ms, profile_path, overlay_path,
+                                                DIJUN_FOD_HAPTIC_PROFILE_CRISP, out_res);
+}
+
+int dijun_fod_haptic_trigger_with_ops_ex(struct dijun_fod_haptic_ctx *ctx,
+                                         const struct dijun_fod_haptic_ops *ops,
+                                         int32_t duration_ms,
+                                         const char *profile_path,
+                                         const char *overlay_path)
+{
+    return dijun_fod_haptic_trigger_with_ops_v2(ctx, ops, duration_ms,
+                                                profile_path, overlay_path, NULL);
+}
+
+int dijun_fod_haptic_trigger_with_ops(struct dijun_fod_haptic_ctx *ctx,
+                                      const struct dijun_fod_haptic_ops *ops,
+                                      int32_t duration_ms)
+{
+    return dijun_fod_haptic_trigger_with_ops_ex(ctx, ops, duration_ms,
+                                                DIJUN_FOD_HAPTICS_PROFILE_DEFAULT,
+                                                DIJUN_FOD_HAPTICS_OVERLAY_DEFAULT);
 }
 
 static bool fod_is_strict_event_name(const char *name)
@@ -1570,25 +2506,57 @@ bool dijun_fod_wakeup_rate_allow(struct dijun_fod_wake_limiter *lim, uint64_t no
     return true;
 }
 
-static int sys_haptic_open(void *user_ctx)
+static bool fod_sysfs_evdev_name_is_cs40l26(const char *sysfs_root, const char *ev_name)
 {
-    const struct fod_bridge_cfg *cfg = (const struct fod_bridge_cfg *)user_ctx;
-    if (cfg && cfg->haptics_evdev_override && cfg->haptics_evdev_override[0]) {
-        return open(cfg->haptics_evdev_override, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    }
-    DIR *d = opendir("/dev/input");
+    if (!sysfs_root || !sysfs_root[0] || !ev_name || !ev_name[0]) return false;
+    char p_name[288];
+    int pn = snprintf(p_name, sizeof(p_name), "%s/class/input/%s/device/name", sysfs_root, ev_name);
+    if (pn <= 0 || (size_t)pn >= sizeof(p_name)) return false;
+    int fd = open(p_name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    char nbuf[128];
+    ssize_t n = read(fd, nbuf, sizeof(nbuf) - 1u);
+    close(fd);
+    if (n <= 0) return false;
+    nbuf[n] = '\0';
+    return contains_icase(nbuf, "cs40l26");
+}
+
+int dijun_fod_scan_cs40l26_evdev(const char *dev_input_dir,
+                                 const char *sysfs_root,
+                                 uint32_t *out_eacces_cnt)
+{
+    if (out_eacces_cnt) *out_eacces_cnt = 0u;
+    const char *idir = (dev_input_dir && dev_input_dir[0]) ? dev_input_dir : "/dev/input";
+    const char *sroot = (sysfs_root && sysfs_root[0]) ? sysfs_root : "/sys";
+    DIR *d = opendir(idir);
     if (!d) {
         return -1;
     }
     int fd = -1;
+    uint32_t eacces_cnt = 0u;
+    bool saw_cs40l26_eacces = false;
+    int first_perm_err = 0;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (!fod_is_strict_event_name(de->d_name)) continue;
-        char path[128];
-        int pn = snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+        char path[256];
+        int pn = snprintf(path, sizeof(path), "%s/%s", idir, de->d_name);
         if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
+        errno = 0;
         int cfd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-        if (cfd < 0) continue;
+        if (cfd < 0) {
+            int oerr = errno;
+            if (oerr == EACCES || oerr == EPERM) {
+                eacces_cnt++;
+                if (fod_sysfs_evdev_name_is_cs40l26(sroot, de->d_name)) {
+                    saw_cs40l26_eacces = true;
+                } else if (first_perm_err == 0) {
+                    first_perm_err = oerr;
+                }
+            }
+            continue;
+        }
         struct stat fst;
         struct input_id id;
         memset(&id, 0, sizeof(id));
@@ -1598,7 +2566,7 @@ static int sys_haptic_open(void *user_ctx)
             ioctl(cfd, EVIOCGID, &id) == 0 &&
             ioctl(cfd, EVIOCGNAME(sizeof(name) - 1u), name) >= 0 &&
             dijun_fod_evdev_id_allowed(&id, name) &&
-            fod_sysfs_evdev_is_physical_or_xm_touch(de->d_name, &id, name, cfd, false) &&
+            dijun_fod_sysfs_evdev_allowed_at(sroot, de->d_name, &id, name, NULL, false) &&
             contains_icase(name, "cs40l26")) {
             fd = cfd;
             break;
@@ -1606,10 +2574,28 @@ static int sys_haptic_open(void *user_ctx)
         close(cfd);
     }
     closedir(d);
+    if (out_eacces_cnt) *out_eacces_cnt = eacces_cnt;
     if (fd < 0) {
-        errno = ENODEV;
+        /* Never mask DAC permission denial as ENODEV! */
+        if (saw_cs40l26_eacces) {
+            errno = EACCES;
+        } else if (first_perm_err != 0) {
+            errno = first_perm_err;
+        } else {
+            errno = ENODEV;
+        }
     }
     return fd;
+}
+
+static int sys_haptic_open(void *user_ctx)
+{
+    const struct fod_bridge_cfg *cfg = (const struct fod_bridge_cfg *)user_ctx;
+    if (cfg && cfg->haptics_evdev_override && cfg->haptics_evdev_override[0]) {
+        return open(cfg->haptics_evdev_override, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    }
+    const char *sroot = (cfg && cfg->sysfs_root && cfg->sysfs_root[0]) ? cfg->sysfs_root : "/sys";
+    return dijun_fod_scan_cs40l26_evdev("/dev/input", sroot, NULL);
 }
 
 static int sys_haptic_ioctl_sff(void *user_ctx, int fd, struct ff_effect *eff)
@@ -1655,15 +2641,41 @@ static void release_safe_cs40l26_haptic(struct fod_bridge_state *st)
     dijun_fod_haptic_release_with_ops(&st->haptic, &ops);
 }
 
-static void trigger_safe_cs40l26_haptic(struct fod_bridge_state *st, int32_t duration_ms)
+static void trigger_safe_cs40l26_haptic(struct fod_bridge_state *st, int32_t duration_ms, uint64_t now_ms)
 {
     if (!st || duration_ms <= 0) {
         return;
     }
+    int32_t haptic_enable = dijun_fod_parse_haptic_enable(st->cfg.fp_mode_conf_path);
+    int32_t hprof = dijun_fod_parse_haptic_profile(st->cfg.fp_mode_conf_path);
+    if (!haptic_enable || hprof == DIJUN_FOD_HAPTIC_PROFILE_OFF) {
+        return;
+    }
     struct dijun_fod_haptic_ops ops = make_sys_haptic_ops(&st->cfg);
-    int rc = dijun_fod_haptic_trigger_with_ops(&st->haptic, &ops, duration_ms);
-    if (rc != 0 && rc != -ENODEV) {
-        fod_diag_log(&st->cfg, "cs40l26_haptic_err dur=%d rc=%d", duration_ms, rc);
+    struct dijun_fod_haptic_result hres;
+    memset(&hres, 0, sizeof(hres));
+    int rc = dijun_fod_haptic_trigger_with_ops_v3(&st->haptic, &ops, duration_ms,
+                                                  st->cfg.haptics_profile_conf_path,
+                                                  st->cfg.haptics_overlay_conf_path,
+                                                  hprof, &hres);
+    if (!hres.muted) {
+        dijun_fod_haptic_guard_record_fired(&st->haptic_guard, now_ms, st->haptic_guard.cur_op_gen);
+    }
+    fod_diag_log(&st->cfg,
+                 "fod_haptic owt_ok=%d fallback_ram5=%d muted=%d peak_pct=%u ff_gain=%u op_gen=%llu suppressed_reentry=%u suppressed_cooldown=%u ghost_drop=%u rc=%d",
+                 hres.owt_ok ? 1 : 0, hres.fallback_ram5 ? 1 : 0, hres.muted ? 1 : 0,
+                 hres.peak_pct, (unsigned)hres.ff_gain_val,
+                 (unsigned long long)st->haptic_guard.cur_op_gen,
+                 st->haptic_guard.suppressed_reentry_cnt,
+                 st->haptic_guard.suppressed_cooldown_cnt,
+                 st->ghost_drop_cnt, rc);
+    if (rc == -EACCES || rc == -EPERM) {
+        st->haptic_eacces_cnt++;
+        fod_diag_log(&st->cfg, "cs40l26_haptic_eacces dur=%d rc=%d eacces_cnt=%u",
+                     duration_ms, rc, st->haptic_eacces_cnt);
+    } else if (rc != 0 && rc != -ENODEV) {
+        fod_diag_log(&st->cfg, "cs40l26_haptic_err dur=%d rc=%d eacces_cnt=%u",
+                     duration_ms, rc, st->haptic_eacces_cnt);
     }
 }
 
@@ -1866,8 +2878,19 @@ static int read_fod_press_status_char(const struct fod_bridge_cfg *cfg)
     return (unsigned char)buf[0];
 }
 
-static int send_touch_event_to_fp(const struct fod_bridge_cfg *cfg,
-                                  bool is_down, int32_t raw_x, int32_t raw_y);
+static int send_touch_event_to_fp_ex(const struct fod_bridge_cfg *cfg,
+                                     bool is_down, int32_t raw_x, int32_t raw_y,
+                                     bool from_lpwg);
+static void complete_fod_finger_up(struct fod_bridge_state *st,
+                                   bool any_normal_slot_active,
+                                   bool screen_is_on,
+                                   bool was_from_lpwg,
+                                   int32_t up_x,
+                                   int32_t up_y);
+static void flush_pending_up_glitch(struct fod_bridge_state *st,
+                                    bool force_flush,
+                                    bool screen_is_on,
+                                    const char *reason);
 
 static bool fod_has_active_normal_slot(const struct fod_bridge_state *st)
 {
@@ -1880,6 +2903,22 @@ static bool fod_has_active_normal_slot(const struct fod_bridge_state *st)
         }
     }
     return false;
+}
+
+static bool fod_all_phys_slots_clear(const struct fod_bridge_state *st)
+{
+    if (!st) {
+        return true;
+    }
+    for (int i = 0; i < DIJUN_FOD_MAX_SLOTS; ++i) {
+        if (st->slots[i].active) {
+            return false;
+        }
+    }
+    if (st->fod_btn_info_down || st->single_touch_down) {
+        return false;
+    }
+    return true;
 }
 
 static bool fod_can_read_press_sysfs(const struct fod_bridge_cfg *cfg)
@@ -1929,12 +2968,23 @@ static void release_kernel_fod_slot9_if_safe(struct fod_bridge_state *st,
     if (urc == 0) {
         st->host_fod_press_armed = false;
         st->pending_kernel_fod_up = false;
+        st->lpwg_op_end_defer_ms = 0ULL;
         st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active = false;
         st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].tracking_id = -1;
         st->kernel_fod_ups_sent++;
         /* Never clear wait_lift_before_rearm while screen is OFF/AOD or while BTN_INFO /
-         * single-touch / normal slots remain held; only clear on screen-ON empty touch state. */
-        if (screen_is_on && !st->fod_btn_info_down && !st->single_touch_down) {
+         * single-touch / normal slots remain held; only clear on screen-ON empty touch state
+         * when post-op_end lift hold is no longer active. */
+        if (st->haptic_guard.await_finger_lift_after_op_end) {
+            uint64_t lift_now = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                    ? st->cur_ev_ms
+                                    : now;
+            (void)dijun_fod_haptic_guard_update_lift(&st->haptic_guard,
+                                                     fod_all_phys_slots_clear(st),
+                                                     lift_now);
+        }
+        if (screen_is_on && !st->fod_btn_info_down && !st->single_touch_down &&
+            !st->haptic_guard.await_finger_lift_after_op_end) {
             st->wait_lift_before_rearm = false;
             st->wait_lift_slot = -1;
             st->wait_lift_tid  = -1;
@@ -1974,6 +3024,12 @@ static void sync_xiaomi_touch_fod_lpwg(struct fod_bridge_state *st, bool force, 
                                 ? 1
                                 : ((disp_pwr == DIJUN_FOD_DISP_OFF || disp_pwr == DIJUN_FOD_DISP_DOZE) ? 0 : -1);
 
+    if (st->up_glitch.pending) {
+        bool flush_for_screen_on = (cur_screen_on == 1);
+        flush_pending_up_glitch(st, flush_for_screen_on, cur_screen_on == 1,
+                                flush_for_screen_on ? "sync_screen_on" : "sync_timeout");
+    }
+
     int64_t cur_resets = -1;
     if (st->cfg.touch_aod_state_path && st->cfg.touch_aod_state_path[0]) {
         if (dijun_fod_parse_touch_raw_resets(st->cfg.touch_aod_state_path, &cur_resets) != 0) {
@@ -1992,12 +3048,19 @@ static void sync_xiaomi_touch_fod_lpwg(struct fod_bridge_state *st, bool force, 
         st->last_enroll_op    = enroll_op;
     }
 
-    /* R3.1-E1 Fix 1 + R3.5.5-F2 Fix 1d: When active_op transitions 1 -> 0 (auth/enroll ended),
-     * immediately emit paired UP to fp bridge if pressed, and ALWAYS release kernel slot 9 via
-     * 0x81 (with multi-touch deferral if normal slots 0..8 are still down) even when the FOD
-     * press originated from hardware LPWG slot 9 or Sidecar 0x80 (host_fod_press_armed == false). */
+    /* R3.1-E1 Fix 1 + R3.5.5-F2 Fix 1d + R10-FOD-Display: When active_op transitions 1 -> 0
+     * (auth/enroll ended), immediately emit paired UP to fp bridge if pressed, arm the
+     * await_finger_lift_after_op_end lock (>=50 ms continuous all-slots physical lift or
+     * screen-ON new session required before re-arming down=1 & haptic), and release kernel
+     * slot 9 via 0x81 (with LPWG/multi-touch deferral). */
     if (prev_active_op && !st->last_active_op) {
         bool was_fod_pressed = st->fod_pressed;
+        bool was_from_lpwg = st->fod_pressed_from_lpwg_slot;
+        st->up_glitch.pending       = false;
+        st->up_glitch.since_ms      = 0ULL;
+        st->up_glitch.due_ms        = 0ULL;
+        st->up_glitch.was_from_lpwg = false;
+        st->up_glitch_redeliver_on_merge = false;
         if (was_fod_pressed) {
             st->fod_pressed = false;
             st->fod_pressed_from_lpwg_slot = false;
@@ -2005,19 +3068,45 @@ static void sync_xiaomi_touch_fod_lpwg(struct fod_bridge_state *st, bool force, 
             st->wait_lift_before_rearm = true;
             st->wait_lift_slot = st->active_press_slot;
             st->wait_lift_tid  = st->active_press_tid;
-            if (send_touch_event_to_fp(&st->cfg, false, st->last_fod_x, st->last_fod_y) == 0) {
+            st->debounce.pending = false;
+            st->debounce.since_ms = 0ULL;
+            st->debounce_slot = -1;
+            st->debounce_tid  = -1;
+            dijun_fod_haptic_guard_on_op_end(&st->haptic_guard);
+            if (send_touch_event_to_fp_ex(&st->cfg, false, st->last_fod_x, st->last_fod_y,
+                                          was_from_lpwg) == 0) {
                 st->sent_ups++;
             }
-            fod_diag_log(&st->cfg, "fod_paired_up_on_op_end xy=(%d,%d)", st->last_fod_x, st->last_fod_y);
+            fod_diag_log(&st->cfg,
+                         "fod_paired_up_on_op_end xy=(%d,%d) lpwg=%d await_lift=1 op_gen=%llu",
+                         st->last_fod_x, st->last_fod_y, was_from_lpwg ? 1 : 0,
+                         (unsigned long long)st->haptic_guard.cur_op_gen);
+        } else if (!fod_all_phys_slots_clear(st)) {
+            dijun_fod_haptic_guard_on_op_end(&st->haptic_guard);
         }
         bool slot9_act = st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active;
         bool sysfs_hi = fod_can_read_press_sysfs(&st->cfg) &&
                         (read_fod_press_status_char(&st->cfg) == '1');
-        if (dijun_fod_should_release_kernel_slot9(true, false, cur_screen_on == 1,
-                                                  st->last_active_op, st->last_enroll_op,
-                                                  was_fod_pressed, false,
-                                                  st->host_fod_press_armed, slot9_act,
-                                                  sysfs_hi, st->pending_kernel_fod_up)) {
+        uint64_t defer_now = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                 ? st->cur_ev_ms
+                                 : now;
+        if (slot9_act && !st->host_fod_press_armed) {
+            /* b000040 Q2: Finger is still resting on hardware LPWG slot 9 at op_end.
+             * DO NOT eagerly emit 0x81 (which causes synaptics_tcm2.ko to re-fire a ghost
+             * FOD DOWN 5-6ms later). Wait for genuine slot 9 lift (TRACKING_ID=-1), or
+             * bounded >=500ms screen-on orphan recovery if syna_dev_resume dropped the lift. */
+            st->pending_kernel_fod_up = true;
+            if (st->lpwg_op_end_defer_ms == 0ULL) {
+                st->lpwg_op_end_defer_ms = (defer_now != 0ULL) ? defer_now : 1ULL;
+            }
+            fod_diag_log(&st->cfg,
+                         "fod_slot9_up_deferred_lpwg_held=1 reason=op_end slot9=1 sysfs_hi=%d scr_on=%d",
+                         sysfs_hi ? 1 : 0, cur_screen_on);
+        } else if (dijun_fod_should_release_kernel_slot9(true, false, cur_screen_on == 1,
+                                                         st->last_active_op, st->last_enroll_op,
+                                                         was_fod_pressed, false,
+                                                         st->host_fod_press_armed, slot9_act,
+                                                         sysfs_hi, st->pending_kernel_fod_up)) {
             release_kernel_fod_slot9_if_safe(st, fod_has_active_normal_slot(st), true,
                                              cur_screen_on == 1, "op_end");
         }
@@ -2027,38 +3116,88 @@ static void sync_xiaomi_touch_fod_lpwg(struct fod_bridge_state *st, bool force, 
      * and is STILL holding their finger down when OHOS lockscreen wakes and starts Authenticate
      * (active_op 0 -> 1), re-deliver TOUCH_EVENT(down=1) so Sidecar triggers onPointerDown without
      * requiring the user to lift and press a second time! */
-    if (!prev_active_op && st->last_active_op && st->fod_pressed) {
-        int rrc = send_touch_event_to_fp(&st->cfg, true, st->last_fod_x, st->last_fod_y);
-        if (rrc == 0) {
-            st->sent_downs++;
-            bool check_fb = (!st->host_fod_press_armed) &&
-                            (!st->cfg.read_stream_until_eof ||
-                             (st->cfg.fod_press_sysfs_override && st->cfg.fod_press_sysfs_override[0]));
-            if (check_fb && read_fod_press_status_char(&st->cfg) == '0') {
-                int32_t pos_x = st->last_fod_x, pos_y = st->last_fod_y;
-                normalize_to_phys_sensor(&st->cfg, st->last_fod_x, st->last_fod_y, &pos_x, &pos_y);
-                int frc = dijun_fod_apply_xiaomi_fod_press(st->cfg.xiaomi_touch_override,
-                                                           true, pos_x, pos_y, 64, 64);
-                if (frc == 0) {
-                    st->host_fod_press_armed = true;
-                }
-                fod_diag_log(&st->cfg, "xiaomi_touch fod_press_fallback down=1 held_on_op_start=1 xy=(%d,%d) rc=%d",
-                             pos_x, pos_y, frc);
+    if (!prev_active_op && st->last_active_op) {
+        dijun_fod_haptic_guard_on_op_start(&st->haptic_guard, cur_screen_on == 1);
+        if (cur_screen_on == 1) {
+            st->wait_lift_before_rearm = false;
+            st->wait_lift_slot = -1;
+            st->wait_lift_tid  = -1;
+        }
+        if (st->lpwg_op_end_defer_ms != 0ULL) {
+            if (!st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active) {
+                st->lpwg_op_end_defer_ms = 0ULL;
+                st->pending_kernel_fod_up = false;
+            } else if (st->fod_pressed && !st->host_fod_press_armed) {
+                /* Held-finger handover re-acquired slot 9 without emitting 0x81. */
+                st->lpwg_op_end_defer_ms = 0ULL;
+                st->pending_kernel_fod_up = false;
+            } else if (!st->host_fod_press_armed) {
+                /* b000040 R2 P0-2: Hardware LPWG slot 9 is still physically held after
+                 * op_end (fod_pressed==false). Keep lpwg_op_end_defer_ms and
+                 * pending_kernel_fod_up intact so restarting auth emits ZERO 0x81; real
+                 * lift or screen-on >=500ms lpwg_orphan_timeout will still reclaim slot 9. */
+            } else {
+                st->lpwg_op_end_defer_ms = 0ULL;
             }
         }
-        fod_diag_log(&st->cfg, "fod_held_finger_redeliver_on_op_start xy=(%d,%d) rc=%d",
-                     st->last_fod_x, st->last_fod_y, rrc);
+        if (st->fod_pressed) {
+            if (st->up_glitch.pending) {
+                /* R11: Finger is currently off-sensor inside the 30 ms lpwg=0->1 glitch window.
+                 * NEVER redeliver a phantom down=1 to a newly started auth op for a genuine lift;
+                 * defer redelivery until a real lpwg=1 glitch merge confirms the finger is held. */
+                st->up_glitch_redeliver_on_merge = true;
+                fod_diag_log(&st->cfg,
+                             "fod_held_finger_redeliver_deferred_up_glitch xy=(%d,%d)",
+                             st->last_fod_x, st->last_fod_y);
+            } else {
+                bool redel_lpwg = st->fod_pressed_from_lpwg_slot;
+                int rrc = send_touch_event_to_fp_ex(&st->cfg, true, st->last_fod_x, st->last_fod_y,
+                                                    redel_lpwg);
+                if (rrc == 0) {
+                    st->sent_downs++;
+                    bool check_fb = (!st->host_fod_press_armed) &&
+                                    (!st->cfg.read_stream_until_eof ||
+                                     (st->cfg.fod_press_sysfs_override && st->cfg.fod_press_sysfs_override[0]));
+                    if (check_fb && read_fod_press_status_char(&st->cfg) == '0') {
+                        int32_t pos_x = st->last_fod_x, pos_y = st->last_fod_y;
+                        normalize_to_phys_sensor(&st->cfg, st->last_fod_x, st->last_fod_y, &pos_x, &pos_y);
+                        int frc = dijun_fod_apply_xiaomi_fod_press(st->cfg.xiaomi_touch_override,
+                                                                   true, pos_x, pos_y, 64, 64);
+                        if (frc == 0) {
+                            st->host_fod_press_armed = true;
+                        }
+                        fod_diag_log(&st->cfg, "xiaomi_touch fod_press_fallback down=1 held_on_op_start=1 xy=(%d,%d) rc=%d",
+                                     pos_x, pos_y, frc);
+                    }
+                }
+                fod_diag_log(&st->cfg, "fod_held_finger_redeliver_on_op_start xy=(%d,%d) lpwg=%d rc=%d",
+                             st->last_fod_x, st->last_fod_y, redel_lpwg ? 1 : 0, rrc);
+            }
+        }
     }
 
-    /* R3.5.5-F2 Fix 1d periodic sweep: flush deferred kernel slot 9 UP or recover screen-on
-     * orphan slot 9 / fod_press_status=='1' even when no further evdev frames arrive. */
+    /* R3.5.5-F2 Fix 1d + b000040 Q2 periodic sweep: flush deferred kernel slot 9 UP or recover
+     * screen-on orphan slot 9 / fod_press_status=='1' once LPWG finger lifts or >=500ms orphan
+     * grace period elapses after screen turns ON. */
     if (!((st->last_active_op || st->last_enroll_op) && st->fod_pressed)) {
         bool any_norm = fod_has_active_normal_slot(st);
-        if (st->pending_kernel_fod_up && !any_norm && !st->fod_pressed) {
-            release_kernel_fod_slot9_if_safe(st, false, false, cur_screen_on == 1, "poll_pending_flush");
+        bool slot9_act = st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active;
+        uint64_t sweep_now = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                 ? st->cur_ev_ms
+                                 : now;
+        bool lpwg_held_defer = (st->lpwg_op_end_defer_ms != 0ULL) &&
+                               dijun_fod_should_defer_lpwg_op_end(slot9_act,
+                                                                  st->host_fod_press_armed,
+                                                                  cur_screen_on == 1,
+                                                                  st->lpwg_op_end_defer_ms,
+                                                                  sweep_now);
+        if (st->pending_kernel_fod_up && !any_norm && !st->fod_pressed && !lpwg_held_defer) {
+            const char *flush_reason = (st->lpwg_op_end_defer_ms != 0ULL && slot9_act)
+                                           ? "lpwg_orphan_timeout"
+                                           : "poll_pending_flush";
+            release_kernel_fod_slot9_if_safe(st, false, false, cur_screen_on == 1, flush_reason);
         } else if (cur_screen_on == 1 && !st->last_active_op && !st->last_enroll_op &&
-                   !st->fod_pressed && !st->debounce.pending) {
-            bool slot9_act = st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active;
+                   !st->fod_pressed && !st->debounce.pending && !lpwg_held_defer) {
             bool sysfs_hi = (!slot9_act && !st->host_fod_press_armed && fod_can_read_press_sysfs(&st->cfg))
                                 ? (read_fod_press_status_char(&st->cfg) == '1')
                                 : false;
@@ -2085,6 +3224,28 @@ static void sync_xiaomi_touch_fod_lpwg(struct fod_bridge_state *st, bool force, 
         }
     }
 
+    if (st->haptic_guard.await_finger_lift_after_op_end) {
+        uint64_t lift_now = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                ? st->cur_ev_ms
+                                : now;
+        if (!dijun_fod_haptic_guard_update_lift(&st->haptic_guard,
+                                                fod_all_phys_slots_clear(st),
+                                                lift_now)) {
+            st->wait_lift_before_rearm = false;
+            st->wait_lift_slot = -1;
+            st->wait_lift_tid  = -1;
+        }
+    }
+
+    /* R10-FOD-Display: Screen ON -> OFF lock transition starts a fresh blind-unlock cycle
+     * when no active biometric op is running (single +1 increment, zero duplicate bump). */
+    if (prev_screen_on == 1 && cur_screen_on == 0 && !st->last_active_op) {
+        st->haptic_guard.cur_op_gen++;
+        if (st->haptic_guard.cur_op_gen == 0ULL) {
+            st->haptic_guard.cur_op_gen = 1ULL;
+        }
+    }
+
     if (cur_screen_on >= 0) {
         st->last_screen_on = cur_screen_on;
     }
@@ -2095,13 +3256,25 @@ static void sync_xiaomi_touch_fod_lpwg(struct fod_bridge_state *st, bool force, 
     /* Enable Touch_Fod_Enable=1 when either screen-off blind unlock has enrolled templates
      * OR an active biometric session (e.g., first-time Enroll with enrolled==0) is running. */
     int32_t want_en = ((allow_blind && st->last_enrolled_cnt > 0u) || st->last_active_op) ? 1 : 0;
-    bool eff_force = force || transition_force;
+    bool resets_inc = (prev_resets >= 0 && cur_resets > prev_resets);
+    bool evdev_reatt = (force && force_reason && strcmp(force_reason, "evdev_reattach") == 0);
+    bool finger_active = (st->fod_pressed || st->debounce.pending || st->up_glitch.pending ||
+                          st->fod_btn_info_down || st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active);
+    bool eff_force = force || transition_force || st->pending_fod_enable_refresh;
+    if (!force && !transition_force && st->pending_fod_enable_refresh) reason = "deferred_post_lift";
     if (!eff_force && st->last_xm_fod_en == want_en) {
+        return;
+    }
+    if (dijun_fod_should_defer_fod_enable_refresh(st->last_xm_fod_en, want_en,
+                                                  finger_active, resets_inc, evdev_reatt)) {
+        st->pending_fod_enable_refresh = true;
+        fod_diag_log(&st->cfg, "xiaomi_touch Touch_Fod_Enable=1 deferred_active_press=1 reason=%s", reason);
         return;
     }
     int rc = dijun_fod_apply_xiaomi_touch_enable(st->cfg.xiaomi_touch_override, want_en != 0);
     if (rc == 0) {
         st->last_xm_fod_en = want_en;
+        st->pending_fod_enable_refresh = false;
         fod_diag_log(&st->cfg,
                      "xiaomi_touch Touch_Fod_Enable=%d enrolled=%u active_op=%d enroll_op=%d force=%d reason=%s resets=%lld rc=0",
                      want_en, st->last_enrolled_cnt, st->last_active_op ? 1 : 0,
@@ -2287,8 +3460,9 @@ static void flush_pending_wakeup(struct fod_bridge_state *st)
                  st->wakeups_fallback_fired);
 }
 
-static int send_touch_event_to_fp(const struct fod_bridge_cfg *cfg,
-                                  bool is_down, int32_t raw_x, int32_t raw_y)
+static int send_touch_event_to_fp_ex(const struct fod_bridge_cfg *cfg,
+                                     bool is_down, int32_t raw_x, int32_t raw_y,
+                                     bool from_lpwg)
 {
     int32_t pos_x = raw_x;
     int32_t pos_y = raw_y;
@@ -2297,6 +3471,7 @@ static int send_touch_event_to_fp(const struct fod_bridge_cfg *cfg,
     struct dijun_fp_touch_req req;
     memset(&req, 0, sizeof(req));
     req.is_down          = is_down ? 1u : 0u;
+    req.reserved         = from_lpwg ? DIJUN_FP_TOUCH_FLAG_FROM_LPWG : 0u;
     req.event_mono_ms    = 0ULL; /* Bridge uses CLOCK_MONOTONIC */
     /* W43 SECURITY INVARIANT: Touch notifications carry ZERO biometric sample data.
      * DIJUN_FP_SAMPLE_TOUCH_ONLY (0ULL) is strictly rejected as a match key and only
@@ -2313,7 +3488,8 @@ static int send_touch_event_to_fp(const struct fod_bridge_cfg *cfg,
 
     int fd = connect_fp_sock(cfg);
     if (fd < 0) {
-        fod_diag_log(cfg, "fod_touch_connect_fail down=%u rc=%d", req.is_down, fd);
+        fod_diag_log(cfg, "fod_touch_connect_fail down=%u lpwg=%u rc=%d",
+                     req.is_down, from_lpwg ? 1u : 0u, fd);
         return fd;
     }
 
@@ -2339,8 +3515,8 @@ static int send_touch_event_to_fp(const struct fod_bridge_cfg *cfg,
         }
     }
     close(fd);
-    fod_diag_log(cfg, "fod_touch down=%u raw=(%d,%d) hal=(%d,%d) rc=%d completed=%u matched=%llu hbm=%u",
-                 req.is_down, raw_x, raw_y, pos_x, pos_y, rc, resp.active_op_completed,
+    fod_diag_log(cfg, "fod_touch down=%u lpwg=%u raw=(%d,%d) hal=(%d,%d) rc=%d completed=%u matched=%llu hbm=%u",
+                 req.is_down, from_lpwg ? 1u : 0u, raw_x, raw_y, pos_x, pos_y, rc, resp.active_op_completed,
                  (unsigned long long)resp.matched_template_id, resp.oled_hbm_spot);
     return rc;
 }
@@ -2364,7 +3540,17 @@ static void commit_fod_finger_down(struct fod_bridge_state *st, int32_t hit_x, i
         fod_diag_log(&st->cfg, "fod_suppressed_powersave bri=%d xy=(%d,%d)", bri, hit_x, hit_y);
         return;
     }
-    if (st->wait_lift_before_rearm) {
+    if (st->haptic_guard.await_finger_lift_after_op_end && cur_screen_on != 1) {
+        st->haptic_guard.suppressed_reentry_cnt++;
+        fod_diag_log(&st->cfg,
+                     "fod_down_suppressed_reentry await_lift=1 bri=%d xy=(%d,%d) op_gen=%llu suppressed_reentry=%u suppressed_cooldown=%u ghost_drop=%u",
+                     bri, hit_x, hit_y, (unsigned long long)st->haptic_guard.cur_op_gen,
+                     st->haptic_guard.suppressed_reentry_cnt,
+                     st->haptic_guard.suppressed_cooldown_cnt,
+                     st->ghost_drop_cnt);
+        return;
+    }
+    if (st->wait_lift_before_rearm && !st->haptic_guard.await_finger_lift_after_op_end) {
         return;
     }
     int32_t prev_screen_on = st->last_screen_on;
@@ -2392,6 +3578,21 @@ static void commit_fod_finger_down(struct fod_bridge_state *st, int32_t hit_x, i
             st->last_enroll_op = false;
         }
     }
+    if (!prev_active_op && st->last_active_op) {
+        dijun_fod_haptic_guard_on_op_start(&st->haptic_guard, cur_screen_on == 1);
+        if (cur_screen_on == 1) {
+            st->wait_lift_before_rearm = false;
+            st->wait_lift_slot = -1;
+            st->wait_lift_tid  = -1;
+        }
+    } else if (prev_active_op && !st->last_active_op) {
+        dijun_fod_haptic_guard_on_op_end(&st->haptic_guard);
+    } else if (prev_screen_on == 1 && cur_screen_on == 0 && !st->last_active_op) {
+        st->haptic_guard.cur_op_gen++;
+        if (st->haptic_guard.cur_op_gen == 0ULL) {
+            st->haptic_guard.cur_op_gen = 1ULL;
+        }
+    }
     bool need_force_refresh = dijun_fod_should_force_fod_enable_refresh(
         prev_screen_on, cur_screen_on, prev_active_op, st->last_active_op,
         prev_resets, cur_resets, false);
@@ -2404,8 +3605,21 @@ static void commit_fod_finger_down(struct fod_bridge_state *st, int32_t hit_x, i
     }
     /* R3.1-E1 Fix 1: When screen is ON and no biometric session is active, skip sending
      * DIJUN_FP_OP_TOUCH_EVENT altogether (even when enrolled > 0) so idle touches never flood
-     * bridge or mfp-daemon ISession. Keep last_screen_on/last_touch_raw_resets unconsumed. */
+     * bridge or mfp-daemon ISession and never falsely inflate suppressed_reentry counters. */
     if (dijun_fod_should_skip_screen_on_idle(bri, st->last_active_op, st->last_enroll_op)) {
+        return;
+    }
+    if (st->haptic_guard.await_finger_lift_after_op_end) {
+        st->haptic_guard.suppressed_reentry_cnt++;
+        fod_diag_log(&st->cfg,
+                     "fod_down_suppressed_reentry await_lift=1 bri=%d xy=(%d,%d) op_gen=%llu suppressed_reentry=%u suppressed_cooldown=%u ghost_drop=%u",
+                     bri, hit_x, hit_y, (unsigned long long)st->haptic_guard.cur_op_gen,
+                     st->haptic_guard.suppressed_reentry_cnt,
+                     st->haptic_guard.suppressed_cooldown_cnt,
+                     st->ghost_drop_cnt);
+        return;
+    }
+    if (st->wait_lift_before_rearm) {
         return;
     }
     /* R3.1-E1 Fix 2: Immediately arm/re-arm Touch_Fod_Enable=1 before press #1 whenever uncached
@@ -2413,9 +3627,16 @@ static void commit_fod_finger_down(struct fod_bridge_state *st, int32_t hit_x, i
      * both active biometric sessions and screen-off blind-unlock presses). */
     bool want_fod_en_now = (st->last_active_op || st->last_enroll_op) ||
                            (bri == 0 && st->last_enrolled_cnt > 0u);
+    bool resets_inc = (prev_resets >= 0 && cur_resets > prev_resets);
     if (want_fod_en_now && (st->last_xm_fod_en != 1 || need_force_refresh)) {
-        if (dijun_fod_apply_xiaomi_touch_enable(st->cfg.xiaomi_touch_override, true) == 0) {
+        if (dijun_fod_should_defer_fod_enable_refresh(st->last_xm_fod_en, 1, true, resets_inc, false)) {
+            st->pending_fod_enable_refresh = true;
+            if (cur_screen_on >= 0) st->last_screen_on = cur_screen_on;
+            if (cur_resets >= 0) st->last_touch_raw_resets = cur_resets;
+            fod_diag_log(&st->cfg, "xiaomi_touch Touch_Fod_Enable=1 deferred_active_press=1 immediate=0");
+        } else if (dijun_fod_apply_xiaomi_touch_enable(st->cfg.xiaomi_touch_override, true) == 0) {
             st->last_xm_fod_en = 1;
+            st->pending_fod_enable_refresh = false;
             if (cur_screen_on >= 0) {
                 st->last_screen_on = cur_screen_on;
             }
@@ -2436,21 +3657,54 @@ static void commit_fod_finger_down(struct fod_bridge_state *st, int32_t hit_x, i
             st->last_touch_raw_resets = cur_resets;
         }
     }
-    int32_t eff_hms = dijun_fod_should_trigger_haptic(bri, st->last_active_op, st->last_enroll_op,
-                                                      mc->haptic_ms, mc->haptic_on_enroll_touch);
+    uint64_t now_h = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                         ? st->cur_ev_ms
+                         : fod_mono_ms();
+    int32_t haptic_enable = dijun_fod_parse_haptic_enable(st->cfg.fp_mode_conf_path);
+    int32_t hprof = dijun_fod_parse_haptic_profile(st->cfg.fp_mode_conf_path);
+    int32_t haptic_deny = DIJUN_FOD_HAPTIC_ALLOW;
+    int32_t eff_hms = (!haptic_enable || hprof == DIJUN_FOD_HAPTIC_PROFILE_OFF || mc->haptic_ms <= 0)
+                          ? 0
+                          : dijun_fod_should_trigger_haptic_guarded(&st->haptic_guard,
+                                                                    bri, st->last_active_op, st->last_enroll_op,
+                                                                    mc->haptic_ms, mc->haptic_on_enroll_touch,
+                                                                    now_h, st->haptic_guard.cur_op_gen,
+                                                                    &haptic_deny);
     if (eff_hms > 0) {
-        trigger_safe_cs40l26_haptic(st, eff_hms);
-    } else if (bri != 0 && st->last_active_op && st->last_enroll_op &&
+        trigger_safe_cs40l26_haptic(st, eff_hms, now_h);
+    } else if (haptic_deny == DIJUN_FOD_HAPTIC_DENY_COOLDOWN ||
+               haptic_deny == DIJUN_FOD_HAPTIC_DENY_OP_GEN_REENTRY ||
+               haptic_deny == DIJUN_FOD_HAPTIC_DENY_AWAIT_LIFT) {
+        const char *rname = (haptic_deny == DIJUN_FOD_HAPTIC_DENY_COOLDOWN)
+                                ? "cooldown"
+                                : ((haptic_deny == DIJUN_FOD_HAPTIC_DENY_OP_GEN_REENTRY)
+                                       ? "op_gen_reentry"
+                                       : "await_lift");
+        fod_diag_log(&st->cfg,
+                     "fod_haptic_suppressed reason=%s op_gen=%llu fired_gen=%llu suppressed_reentry=%u suppressed_cooldown=%u ghost_drop=%u",
+                     rname, (unsigned long long)st->haptic_guard.cur_op_gen,
+                     (unsigned long long)st->haptic_guard.haptic_fired_op_gen,
+                     st->haptic_guard.suppressed_reentry_cnt,
+                     st->haptic_guard.suppressed_cooldown_cnt,
+                     st->ghost_drop_cnt);
+    } else if (haptic_enable && hprof != DIJUN_FOD_HAPTIC_PROFILE_OFF &&
+               bri != 0 && st->last_active_op && st->last_enroll_op &&
                mc->haptic_ms > 0 && mc->haptic_on_enroll_touch == 0) {
         fod_diag_log(&st->cfg, "fod_haptic_dedup enroll_op=1 haptic_on_enroll_touch=0");
     }
     st->fod_pressed = true;
     st->fod_pressed_from_lpwg_slot = from_lpwg_slot;
+    st->up_glitch.pending       = false;
+    st->up_glitch.since_ms      = 0ULL;
+    st->up_glitch.due_ms        = 0ULL;
+    st->up_glitch.was_from_lpwg = false;
+    st->up_glitch_redeliver_on_merge = false;
     st->pending_kernel_fod_up = false;
+    st->lpwg_op_end_defer_ms = 0ULL;
     st->lpwg_screen_on_since_ms = 0ULL;
     st->last_fod_x = hit_x;
     st->last_fod_y = hit_y;
-    int touch_rc = send_touch_event_to_fp(&st->cfg, true, hit_x, hit_y);
+    int touch_rc = send_touch_event_to_fp_ex(&st->cfg, true, hit_x, hit_y, from_lpwg_slot);
     if (touch_rc == 0) {
         st->sent_downs++;
         /* Host fallback: if an active biometric op is running and Sidecar has not flipped
@@ -2562,6 +3816,98 @@ static void flush_pending_fod_down(struct fod_bridge_state *st)
     }
 }
 
+static void complete_fod_finger_up(struct fod_bridge_state *st,
+                                   bool any_normal_slot_active,
+                                   bool screen_is_on,
+                                   bool was_from_lpwg,
+                                   int32_t up_x,
+                                   int32_t up_y)
+{
+    if (!st) {
+        return;
+    }
+    st->fod_pressed = false;
+    st->fod_pressed_from_lpwg_slot = false;
+    st->lpwg_screen_on_since_ms = 0ULL;
+    if (send_touch_event_to_fp_ex(&st->cfg, false, up_x, up_y, was_from_lpwg) == 0) {
+        st->sent_ups++;
+    }
+    bool was_host_armed = st->host_fod_press_armed;
+    bool slot9_act = st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active;
+    bool can_sysfs = fod_can_read_press_sysfs(&st->cfg);
+    bool sysfs_hi = false;
+    bool sysfs_confirmed_clear = false;
+    if (can_sysfs) {
+        int uch = read_fod_press_status_char(&st->cfg);
+        if (!st->cfg.read_stream_until_eof) {
+            for (int w = 0; w < 5 && uch == '1'; ++w) {
+                struct timespec ts = { 0, 2000000L }; /* 2ms */
+                nanosleep(&ts, NULL);
+                uch = read_fod_press_status_char(&st->cfg);
+            }
+        }
+        if (uch == '1') {
+            sysfs_hi = true;
+        } else if (uch == '0') {
+            sysfs_confirmed_clear = true;
+        }
+    }
+    if (was_host_armed && sysfs_confirmed_clear && !slot9_act && !was_from_lpwg) {
+        st->host_fod_press_armed = false;
+        fod_diag_log(&st->cfg, "xiaomi_touch fod_press_fallback down=0 skipped_already_clear=1");
+    } else {
+        bool eff_armed = was_host_armed && !sysfs_confirmed_clear;
+        if (dijun_fod_should_release_kernel_slot9(false, true, screen_is_on,
+                                                  st->last_active_op, st->last_enroll_op,
+                                                  false, was_from_lpwg, eff_armed,
+                                                  slot9_act, sysfs_hi,
+                                                  st->pending_kernel_fod_up)) {
+            release_kernel_fod_slot9_if_safe(st, any_normal_slot_active, true,
+                                             screen_is_on, "finger_lift");
+        }
+    }
+    if (st->pending_fod_enable_refresh && !st->fod_pressed && !st->debounce.pending &&
+        !st->up_glitch.pending && fod_all_phys_slots_clear(st)) {
+        sync_xiaomi_touch_fod_lpwg(st, true, "deferred_post_lift");
+    }
+}
+
+static void flush_pending_up_glitch(struct fod_bridge_state *st,
+                                    bool force_flush,
+                                    bool screen_is_on,
+                                    const char *reason)
+{
+    if (!st || !st->up_glitch.pending) {
+        return;
+    }
+    uint64_t now_ms = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                          ? st->cur_ev_ms
+                          : fod_mono_ms();
+    if (!force_flush && !dijun_fod_up_glitch_expired(&st->up_glitch, now_ms)) {
+        return;
+    }
+    uint64_t waited = (now_ms >= st->up_glitch.since_ms) ? (now_ms - st->up_glitch.since_ms) : 0ULL;
+    int32_t up_x = st->up_glitch.last_x;
+    int32_t up_y = st->up_glitch.last_y;
+    bool was_lpwg = st->up_glitch.was_from_lpwg;
+    st->up_glitch.pending       = false;
+    st->up_glitch.since_ms      = 0ULL;
+    st->up_glitch.due_ms        = 0ULL;
+    st->up_glitch.was_from_lpwg = false;
+    st->up_glitch_redeliver_on_merge = false;
+    st->up_glitch.flushed_cnt++;
+    if (st->fod_pressed) {
+        fod_diag_log(&st->cfg,
+                     "fod_lpwg_glitch_up_flushed reason=%s waited_ms=%llu flushed_cnt=%u merged_cnt=%u",
+                     reason ? reason : "timeout",
+                     (unsigned long long)waited,
+                     st->up_glitch.flushed_cnt,
+                     st->up_glitch.merged_cnt);
+        complete_fod_finger_up(st, fod_has_active_normal_slot(st), screen_is_on,
+                               was_lpwg, up_x, up_y);
+    }
+}
+
 static void evaluate_fod_frame(struct fod_bridge_state *st)
 {
     bool any_in_fod = false;
@@ -2580,31 +3926,42 @@ static void evaluate_fod_frame(struct fod_bridge_state *st)
 
     bool screen_is_on = true;
     bool lpwg_latched = false;
-    if (st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active) {
+    if (st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active || st->up_glitch.pending ||
+        (st->fod_pressed && !st->fod_pressed_from_lpwg_slot)) {
         int32_t q_bri = -1;
         bool q_drm = false;
         int q_pwr = dijun_fod_query_display_power_at(fod_effective_sysfs_root(&st->cfg),
                                                      st->cfg.backlight_path, &q_bri, &q_drm);
         screen_is_on = !(q_pwr == DIJUN_FOD_DISP_OFF || q_pwr == DIJUN_FOD_DISP_DOZE);
-        bool lpwg_active = (st->fod_pressed && st->fod_pressed_from_lpwg_slot) ||
-                           (st->debounce.pending && st->debounce_slot == DIJUN_FOD_SYNTH_ECHO_SLOT);
-        if (lpwg_active) {
-            if (!screen_is_on) {
-                st->lpwg_screen_on_since_ms = 0ULL;
-                lpwg_latched = true;
-            } else {
-                uint64_t now_h = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
-                                     ? st->cur_ev_ms
-                                     : fod_mono_ms();
-                if (st->lpwg_screen_on_since_ms == 0ULL) {
-                    st->lpwg_screen_on_since_ms = now_h;
-                }
-                if (now_h >= st->lpwg_screen_on_since_ms &&
-                    (now_h - st->lpwg_screen_on_since_ms) <= DIJUN_FOD_LPWG_HANDOFF_GRACE_MS) {
+        if (st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active) {
+            bool lpwg_active = (st->fod_pressed && st->fod_pressed_from_lpwg_slot) ||
+                               (st->debounce.pending && st->debounce_slot == DIJUN_FOD_SYNTH_ECHO_SLOT);
+            if (lpwg_active) {
+                if (!screen_is_on) {
+                    st->lpwg_screen_on_since_ms = 0ULL;
                     lpwg_latched = true;
+                } else {
+                    uint64_t now_h = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                         ? st->cur_ev_ms
+                                         : fod_mono_ms();
+                    if (st->lpwg_screen_on_since_ms == 0ULL) {
+                        st->lpwg_screen_on_since_ms = now_h;
+                    }
+                    if (now_h >= st->lpwg_screen_on_since_ms &&
+                        (now_h - st->lpwg_screen_on_since_ms) <= DIJUN_FOD_LPWG_HANDOFF_GRACE_MS) {
+                        lpwg_latched = true;
+                    }
                 }
             }
         }
+    }
+
+    /* R11: If a deferred lpwg=0->1 UP confirmation window has already expired (or screen
+     * turned ON) before this frame arrived, flush the genuine UP BEFORE evaluating the new
+     * frame so consecutive genuine presses never stick together. */
+    if (st->up_glitch.pending) {
+        flush_pending_up_glitch(st, screen_is_on, screen_is_on,
+                                screen_is_on ? "screen_on_before_frame" : "timeout_before_frame");
     }
 
     if (st->debounce.pending && st->debounce_slot >= 0 && st->debounce_slot < DIJUN_FOD_MAX_SLOTS &&
@@ -2662,12 +4019,56 @@ static void evaluate_fod_frame(struct fod_bridge_state *st)
         hit_y = st->cfg.fod_cy;
     }
 
+    /* R11: If a screen-off lpwg=0 synthetic UP was deferred and the finger re-appears within
+     * the 30 ms window (typically slot 9 lpwg=1 or BTN_INFO=1 from syna_dev_enter_lowpwr_sensing),
+     * merge seamlessly into the ongoing press: ZERO premature UP, ZERO duplicate DOWN, ZERO
+     * second buzz, and ZERO disruption to fod_blind_wakeup. */
+    if (any_in_fod && st->fod_pressed && st->up_glitch.pending) {
+        uint64_t merge_now_ms = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                    ? st->cur_ev_ms
+                                    : fod_mono_ms();
+        uint64_t gap_ms = (merge_now_ms >= st->up_glitch.since_ms)
+                              ? (merge_now_ms - st->up_glitch.since_ms)
+                              : 0ULL;
+        if (dijun_fod_up_glitch_try_merge(&st->up_glitch, merge_now_ms)) {
+            bool hit_is_lpwg = (hit_slot == DIJUN_FOD_SYNTH_ECHO_SLOT) ||
+                               (!any_normal_slot_active && st->fod_btn_info_down);
+            st->active_press_slot = hit_slot;
+            st->active_press_tid  = hit_tid;
+            st->last_fod_x        = hit_x;
+            st->last_fod_y        = hit_y;
+            if (hit_is_lpwg) {
+                st->fod_pressed_from_lpwg_slot = true;
+                st->lpwg_screen_on_since_ms    = 0ULL;
+            }
+            fod_diag_log(&st->cfg,
+                         "fod_lpwg_glitch_up_merged gap_ms=%llu new_slot=%d new_lpwg=%d merged_cnt=%u",
+                         (unsigned long long)gap_ms, hit_slot, hit_is_lpwg ? 1 : 0,
+                         st->up_glitch.merged_cnt);
+            if (st->up_glitch_redeliver_on_merge) {
+                st->up_glitch_redeliver_on_merge = false;
+                if (st->last_active_op) {
+                    int rrc = send_touch_event_to_fp_ex(&st->cfg, true, hit_x, hit_y, hit_is_lpwg);
+                    if (rrc == 0) {
+                        st->sent_downs++;
+                    }
+                    fod_diag_log(&st->cfg,
+                                 "fod_held_finger_redeliver_after_glitch_merge xy=(%d,%d) lpwg=%d rc=%d",
+                                 hit_x, hit_y, hit_is_lpwg ? 1 : 0, rrc);
+                }
+            }
+        } else {
+            flush_pending_up_glitch(st, true, screen_is_on, "expired_at_merge");
+        }
+    }
+
     if (any_in_fod && !st->fod_pressed) {
         /* If a genuinely distinct normal contact (slot 0..8, different slot or tracking_id,
          * with neither BTN_INFO nor single-touch held) arrives after a previous op_end on another
-         * contact (e.g. LPWG slot 9 released via 0x81), unlock rearm cleanly while keeping
-         * screen-off held-finger BTN_INFO / LPWG slot 9 suppressed until real lift! */
-        if (st->wait_lift_before_rearm &&
+         * contact (e.g. LPWG slot 9 released via 0x81), unlock rearm cleanly ONLY when the
+         * post-op_end >=50ms physical lift lock is NOT active (prevents Class-B slot-switch
+         * re-entry buzz while finger rests on screen-off FOD). */
+        if (st->wait_lift_before_rearm && !st->haptic_guard.await_finger_lift_after_op_end &&
             !st->fod_btn_info_down && !st->single_touch_down &&
             hit_slot >= 0 && !dijun_fod_is_synthetic_echo_slot(hit_slot) &&
             (st->wait_lift_slot != hit_slot ||
@@ -2706,34 +4107,35 @@ static void evaluate_fod_frame(struct fod_bridge_state *st)
             st->debounce_tid  = hit_tid;
         }
     } else if (!any_in_fod) {
-        st->wait_lift_before_rearm = false;
-        st->wait_lift_slot = -1;
-        st->wait_lift_tid  = -1;
+        uint64_t lift_now_ms = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                   ? st->cur_ev_ms
+                                   : fod_mono_ms();
+        if (!dijun_fod_haptic_guard_update_lift(&st->haptic_guard,
+                                                fod_all_phys_slots_clear(st),
+                                                lift_now_ms)) {
+            st->wait_lift_before_rearm = false;
+            st->wait_lift_slot = -1;
+            st->wait_lift_tid  = -1;
+        }
         if (st->debounce.pending) {
-            uint64_t now_ms = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
-                              ? st->cur_ev_ms
-                              : fod_mono_ms();
-            bool mono_ok = (now_ms >= st->debounce.since_ms);
-            uint64_t held_ms = mono_ok ? (now_ms - st->debounce.since_ms) : 0ULL;
+            bool mono_ok = (lift_now_ms >= st->debounce.since_ms);
+            uint64_t held_ms = mono_ok ? (lift_now_ms - st->debounce.since_ms) : 0ULL;
             int32_t armed_delay = (st->last_delay_ms > 0) ? st->last_delay_ms : 0;
-            int32_t pend_x = st->debounce.x;
-            int32_t pend_y = st->debounce.y;
-            int32_t pend_slot = st->debounce_slot;
-            int32_t pend_tid  = st->debounce_tid;
-            bool pend_from_lpwg = (pend_slot == DIJUN_FOD_SYNTH_ECHO_SLOT);
-            (void)dijun_fod_debounce_step(&st->debounce, false, 0, 0, now_ms, 0, NULL, NULL);
+            (void)dijun_fod_debounce_step(&st->debounce, false, 0, 0, lift_now_ms, 0, NULL, NULL);
             st->debounce_slot = -1;
             st->debounce_tid  = -1;
-            if (!st->fod_pressed && mono_ok && held_ms >= (uint64_t)armed_delay) {
-                /* Stationary hold (or BTN_INFO press) lasted >= delay_ms before lift:
-                 * commit paired DOWN now so the UP below completes a valid press. */
-                struct dijun_fod_mode_conf mc;
-                int32_t wakeup_delay_ms = DIJUN_FP_WAKEUP_FALLBACK_DELAY_DEFAULT_MS;
-                (void)fod_parse_mode_conf_ex(st->cfg.fp_mode_conf_path, &mc, &wakeup_delay_ms);
-                st->active_press_slot = pend_slot;
-                st->active_press_tid  = pend_tid;
-                commit_fod_finger_down(st, pend_x, pend_y, &mc, pend_from_lpwg, wakeup_delay_ms);
-            } else {
+            if (!st->fod_pressed && !st->haptic_guard.await_finger_lift_after_op_end &&
+                mono_ok && held_ms >= (uint64_t)armed_delay) {
+                /* R10-FOD-Display: Finger has ALREADY left FOD (!any_in_fod).
+                 * NEVER emit ghost down=1 or haptic on lift/slot-clear! Only clear debounce
+                 * state and log ghost_drop for forensic observability. */
+                st->ghost_drop_cnt++;
+                fod_diag_log(&st->cfg,
+                             "fod_debounce_ghost_drop ghost_drop=%u held_ms=%llu delay_ms=%d suppressed_reentry=%u suppressed_cooldown=%u",
+                             st->ghost_drop_cnt, (unsigned long long)held_ms, armed_delay,
+                             st->haptic_guard.suppressed_reentry_cnt,
+                             st->haptic_guard.suppressed_cooldown_cnt);
+            } else if (!st->haptic_guard.await_finger_lift_after_op_end) {
                 int32_t cur_bri = -1;
                 if (st->cfg.backlight_path && st->cfg.backlight_path[0]) {
                     (void)fod_read_int_file(st->cfg.backlight_path, &cur_bri);
@@ -2750,57 +4152,65 @@ static void evaluate_fod_frame(struct fod_bridge_state *st)
             }
         }
         bool was_from_lpwg = st->fod_pressed_from_lpwg_slot;
-        st->fod_pressed_from_lpwg_slot = false;
-        st->lpwg_screen_on_since_ms = 0ULL;
         if (st->fod_pressed) {
-            st->fod_pressed = false;
-            if (send_touch_event_to_fp(&st->cfg, false, st->last_fod_x, st->last_fod_y) == 0) {
-                st->sent_ups++;
-            }
-            bool was_host_armed = st->host_fod_press_armed;
-            bool slot9_act = st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active;
-            bool can_sysfs = fod_can_read_press_sysfs(&st->cfg);
-            bool sysfs_hi = false;
-            bool sysfs_confirmed_clear = false;
-            if (can_sysfs) {
-                int uch = read_fod_press_status_char(&st->cfg);
-                if (!st->cfg.read_stream_until_eof) {
-                    for (int w = 0; w < 5 && uch == '1'; ++w) {
-                        struct timespec ts = { 0, 2000000L }; /* 2ms */
-                        nanosleep(&ts, NULL);
-                        uch = read_fod_press_status_char(&st->cfg);
-                    }
+            bool can_defer_glitch = (!st->cfg.read_stream_until_eof || st->ev_stream_has_ts);
+            if (dijun_fod_should_defer_lpwg_glitch_up(st->fod_pressed, was_from_lpwg,
+                                                      screen_is_on, can_defer_glitch)) {
+                if (!st->up_glitch.pending) {
+                    dijun_fod_up_glitch_arm(&st->up_glitch, lift_now_ms,
+                                            st->last_fod_x, st->last_fod_y, was_from_lpwg);
+                    fod_diag_log(&st->cfg,
+                                 "fod_lpwg_glitch_up_deferred window_ms=%llu xy=(%d,%d)",
+                                 (unsigned long long)DIJUN_FOD_LPWG_GLITCH_UP_WINDOW_MS,
+                                 st->last_fod_x, st->last_fod_y);
                 }
-                if (uch == '1') {
-                    sysfs_hi = true;
-                } else if (uch == '0') {
-                    sysfs_confirmed_clear = true;
-                }
-            }
-            if (was_host_armed && sysfs_confirmed_clear && !slot9_act && !was_from_lpwg) {
-                st->host_fod_press_armed = false;
-                fod_diag_log(&st->cfg, "xiaomi_touch fod_press_fallback down=0 skipped_already_clear=1");
             } else {
-                bool eff_armed = was_host_armed && !sysfs_confirmed_clear;
-                if (dijun_fod_should_release_kernel_slot9(false, true, screen_is_on,
-                                                          st->last_active_op, st->last_enroll_op,
-                                                          false, was_from_lpwg, eff_armed,
-                                                          slot9_act, sysfs_hi,
-                                                          st->pending_kernel_fod_up)) {
-                    release_kernel_fod_slot9_if_safe(st, any_normal_slot_active, true,
-                                                     screen_is_on, "finger_lift");
-                }
+                st->up_glitch.pending       = false;
+                st->up_glitch.since_ms      = 0ULL;
+                st->up_glitch.due_ms        = 0ULL;
+                st->up_glitch.was_from_lpwg = false;
+                st->up_glitch_redeliver_on_merge = false;
+                complete_fod_finger_up(st, any_normal_slot_active, screen_is_on,
+                                       was_from_lpwg, st->last_fod_x, st->last_fod_y);
             }
+        } else {
+            st->fod_pressed_from_lpwg_slot = false;
+            st->lpwg_screen_on_since_ms = 0ULL;
         }
     }
 
-    /* R3.5.5-F2 Fix 1d per-frame guard: flush deferred kernel slot 9 release as soon as all
-     * normal slots 0..8 lift, and self-heal orphan screen-on slot 9 contacts. */
+    /* R3.5.5-F2 Fix 1d + b000040 Q2 per-frame guard: flush deferred kernel slot 9 release as
+     * soon as all normal slots 0..8 and held LPWG slot 9 lift, and self-heal orphan screen-on
+     * slot 9 contacts once the >=500ms LPWG deferral grace period expires. */
+    uint64_t frame_now_ms = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                                ? st->cur_ev_ms
+                                : fod_mono_ms();
+    if (st->haptic_guard.await_finger_lift_after_op_end) {
+        if (!dijun_fod_haptic_guard_update_lift(&st->haptic_guard,
+                                                fod_all_phys_slots_clear(st),
+                                                frame_now_ms)) {
+            st->wait_lift_before_rearm = false;
+            st->wait_lift_slot = -1;
+            st->wait_lift_tid  = -1;
+        }
+    }
+    bool slot9_now = st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active;
+    bool lpwg_frame_defer = (st->lpwg_op_end_defer_ms != 0ULL) &&
+                            dijun_fod_should_defer_lpwg_op_end(slot9_now,
+                                                               st->host_fod_press_armed,
+                                                               screen_is_on,
+                                                               st->lpwg_op_end_defer_ms,
+                                                               frame_now_ms);
     if ((st->last_active_op || st->last_enroll_op) && st->fod_pressed) {
         st->pending_kernel_fod_up = false;
-    } else if (st->pending_kernel_fod_up && !any_normal_slot_active && !st->fod_pressed) {
-        release_kernel_fod_slot9_if_safe(st, false, true, screen_is_on, "pending_after_lift");
-    } else if (st->slots[DIJUN_FOD_SYNTH_ECHO_SLOT].active &&
+        st->lpwg_op_end_defer_ms = 0ULL;
+    } else if (st->pending_kernel_fod_up && !any_normal_slot_active && !st->fod_pressed &&
+               !lpwg_frame_defer) {
+        const char *f_reason = (st->lpwg_op_end_defer_ms != 0ULL && slot9_now)
+                                   ? "lpwg_orphan_timeout"
+                                   : "pending_after_lift";
+        release_kernel_fod_slot9_if_safe(st, false, true, screen_is_on, f_reason);
+    } else if (slot9_now && !lpwg_frame_defer &&
                dijun_fod_should_release_kernel_slot9(false, false, screen_is_on,
                                                      st->last_active_op, st->last_enroll_op,
                                                      st->fod_pressed, lpwg_latched,
@@ -2840,6 +4250,18 @@ static void handle_input_event(struct fod_bridge_state *st, const struct input_e
     if (ts_nz) {
         st->ev_stream_has_ts = true;
         st->cur_ev_ms = ev_ms;
+    }
+    if (st->haptic_guard.await_finger_lift_after_op_end &&
+        st->haptic_guard.lift_clear_tracking &&
+        fod_all_phys_slots_clear(st)) {
+        uint64_t pre_now = (st->cfg.read_stream_until_eof && st->ev_stream_has_ts)
+                               ? st->cur_ev_ms
+                               : fod_mono_ms();
+        if (!dijun_fod_haptic_guard_update_lift(&st->haptic_guard, true, pre_now)) {
+            st->wait_lift_before_rearm = false;
+            st->wait_lift_slot = -1;
+            st->wait_lift_tid  = -1;
+        }
     }
     if (ev->type == EV_ABS) {
         if (ev->code == ABS_MT_SLOT) {
@@ -3199,9 +4621,12 @@ int main(int argc, char **argv)
     st.active_press_tid      = -1;
     st.last_delay_ms         = DIJUN_FP_FINGERDOWN_DELAY_DEFAULT_MS;
     dijun_fod_haptic_init(&st.haptic);
+    dijun_fod_haptic_guard_init(&st.haptic_guard);
     st.cfg.sock_name         = DIJUN_FP_SOCK_NAME;
     st.cfg.diag_path         = DIJUN_FOD_DIAG_LOG;
     st.cfg.fp_mode_conf_path = DIJUN_FP_MODE_CONF_DEFAULT;
+    st.cfg.haptics_profile_conf_path = DIJUN_FOD_HAPTICS_PROFILE_DEFAULT;
+    st.cfg.haptics_overlay_conf_path = DIJUN_FOD_HAPTICS_OVERLAY_DEFAULT;
     st.cfg.battery_cap_path  = DIJUN_FP_BAT_CAPACITY_DEFAULT;
     st.cfg.backlight_path    = DIJUN_FOD_BACKLIGHT_DEFAULT;
     st.cfg.touch_aod_state_path = DIJUN_FOD_TOUCH_AOD_STATE_DEF;
@@ -3226,6 +4651,10 @@ int main(int argc, char **argv)
             st.cfg.uinput_override = argv[i] + 9;
         } else if (strncmp(argv[i], "--fp-mode-conf=", 15) == 0) {
             st.cfg.fp_mode_conf_path = argv[i] + 15;
+        } else if (strncmp(argv[i], "--haptics-profile-conf=", 23) == 0) {
+            st.cfg.haptics_profile_conf_path = argv[i] + 23;
+        } else if (strncmp(argv[i], "--haptics-overlay-conf=", 23) == 0) {
+            st.cfg.haptics_overlay_conf_path = argv[i] + 23;
         } else if (strncmp(argv[i], "--battery-cap=", 14) == 0) {
             st.cfg.battery_cap_path = argv[i] + 14;
         } else if (strncmp(argv[i], "--backlight=", 12) == 0) {
@@ -3350,12 +4779,52 @@ int main(int argc, char **argv)
         }
 
         while (!g_stop_req) {
+            if (!st.cfg.read_stream_until_eof && st.haptic_guard.await_finger_lift_after_op_end) {
+                if (!dijun_fod_haptic_guard_update_lift(&st.haptic_guard,
+                                                        fod_all_phys_slots_clear(&st),
+                                                        fod_mono_ms())) {
+                    st.wait_lift_before_rearm = false;
+                    st.wait_lift_slot = -1;
+                    st.wait_lift_tid  = -1;
+                }
+            }
+            if (!st.cfg.read_stream_until_eof && st.up_glitch.pending) {
+                int32_t u_bri = -1;
+                bool u_drm = false;
+                int u_pwr = dijun_fod_query_display_power_at(fod_effective_sysfs_root(&st.cfg),
+                                                             st.cfg.backlight_path, &u_bri, &u_drm);
+                bool u_scr_on = !(u_pwr == DIJUN_FOD_DISP_OFF || u_pwr == DIJUN_FOD_DISP_DOZE);
+                flush_pending_up_glitch(&st, u_scr_on, u_scr_on,
+                                        u_scr_on ? "poll_screen_on" : "poll_timeout");
+            }
             flush_pending_fod_down(&st);
             sync_xiaomi_touch_fod_lpwg(&st, false, NULL);
             flush_pending_wakeup(&st);
             if (!st.cfg.read_stream_until_eof) {
                 int poll_ms = 250;
                 uint64_t now_p = fod_mono_ms();
+                if (st.up_glitch.pending) {
+                    if (now_p >= st.up_glitch.due_ms || now_p < st.up_glitch.since_ms) {
+                        poll_ms = 1;
+                    } else {
+                        uint64_t rem_ug = st.up_glitch.due_ms - now_p;
+                        if (rem_ug < (uint64_t)poll_ms) poll_ms = (int)rem_ug;
+                        if (poll_ms < 1) poll_ms = 1;
+                    }
+                }
+                if (st.haptic_guard.await_finger_lift_after_op_end &&
+                    st.haptic_guard.lift_clear_tracking) {
+                    uint64_t elapsed_l = (now_p >= st.haptic_guard.lift_clear_since_ms)
+                                             ? (now_p - st.haptic_guard.lift_clear_since_ms)
+                                             : 0ULL;
+                    if (elapsed_l >= DIJUN_FOD_OP_END_LIFT_HOLD_MS) {
+                        poll_ms = 1;
+                    } else {
+                        uint64_t rem_l = DIJUN_FOD_OP_END_LIFT_HOLD_MS - elapsed_l;
+                        if (rem_l < (uint64_t)poll_ms) poll_ms = (int)rem_l;
+                        if (poll_ms < 1) poll_ms = 1;
+                    }
+                }
                 if (st.debounce.pending && st.last_delay_ms > 0) {
                     uint64_t elapsed_p = (now_p >= st.debounce.since_ms) ? (now_p - st.debounce.since_ms) : 0ULL;
                     if (elapsed_p >= (uint64_t)st.last_delay_ms) {
@@ -3375,6 +4844,9 @@ int main(int argc, char **argv)
                         if (cap_w < 1) cap_w = 1;
                         if (cap_w < poll_ms) poll_ms = cap_w;
                     }
+                }
+                if (st.lpwg_op_end_defer_ms != 0ULL && st.last_screen_on == 1) {
+                    if (poll_ms > 100) poll_ms = 100;
                 }
                 int pfd_src_idx[1 + DIJUN_FOD_MAX_PWRKEY_FDS];
                 struct pollfd pfds[1 + DIJUN_FOD_MAX_PWRKEY_FDS];
@@ -3431,6 +4903,7 @@ int main(int argc, char **argv)
             }
             if (r == 0) {
                 if (st.cfg.read_stream_until_eof) {
+                    flush_pending_up_glitch(&st, true, false, "eof");
                     flush_pending_fod_down(&st);
                     flush_pending_wakeup(&st);
                     if (st.host_fod_press_armed || st.pending_kernel_fod_up) {
@@ -3472,13 +4945,24 @@ int main(int argc, char **argv)
         st.wait_lift_before_rearm = false;
         st.wait_lift_slot = -1;
         st.wait_lift_tid = -1;
+        st.haptic_guard.await_finger_lift_after_op_end = false;
+        st.haptic_guard.lift_clear_tracking = false;
+        st.haptic_guard.lift_clear_since_ms = 0ULL;
         st.active_press_slot = -1;
         st.active_press_tid = -1;
+        bool had_from_lpwg = st.fod_pressed_from_lpwg_slot;
+        st.up_glitch.pending       = false;
+        st.up_glitch.since_ms      = 0ULL;
+        st.up_glitch.due_ms        = 0ULL;
+        st.up_glitch.was_from_lpwg = false;
+        st.up_glitch_redeliver_on_merge = false;
         st.fod_pressed_from_lpwg_slot = false;
         st.lpwg_screen_on_since_ms = 0ULL;
+        st.lpwg_op_end_defer_ms = 0ULL;
         if (st.fod_pressed) {
             st.fod_pressed = false;
-            if (send_touch_event_to_fp(&st.cfg, false, st.last_fod_x, st.last_fod_y) == 0) {
+            if (send_touch_event_to_fp_ex(&st.cfg, false, st.last_fod_x, st.last_fod_y,
+                                          had_from_lpwg) == 0) {
                 st.sent_ups++;
             }
         }
@@ -3488,6 +4972,7 @@ int main(int argc, char **argv)
         flush_pending_wakeup(&st);
         sleep_ms_capped_for_wakeup(&st, 250);
     }
+    flush_pending_up_glitch(&st, true, false, "daemon_exit");
     if (st.host_fod_press_armed || st.pending_kernel_fod_up) {
         release_kernel_fod_slot9_if_safe(&st, false, true, false, "daemon_exit");
     }

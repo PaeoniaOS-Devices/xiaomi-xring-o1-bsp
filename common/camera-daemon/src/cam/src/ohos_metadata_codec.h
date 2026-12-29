@@ -159,12 +159,15 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_ABILITY_LENS_APERTURES                    = 0x20000020u, /* f32[]: cameraPhysicalApertureRange (GetSupportedPhysicalApertures @ 0x27c128) */
     OHOS_STATUS_SLOW_MOTION_DETECTION              = 0x20000026u, /* u8[1]: superSlowMotionStatus (0=DISABLED; SlowMotionSession::OnSlowMotionStateChange @ 0x9a754) */
     OHOS_ABILITY_MOTION_DETECTION_SUPPORT          = 0x20000027u, /* u8[1]: motionDetectionSupportValue (0=unsupported; SlowMotionSession::IsSlowMotionDetectionSupported @ 0x9b3e8) */
+    OHOS_STATUS_PREVIEW_PHYSICAL_CAMERA_ID         = 0x2000002Cu, /* u8[1]: .130 previewPhysicalCameraId (live active physical lens ID) */
     OHOS_ABILITY_NIGHT_SUB_MODES                   = 0x20000033u, /* i32[]: supportedNightSubModes [mode=4, spec=0, 0,1,2, -1,-1] */
     OHOS_CONTROL_NIGHT_SUB_MODE                    = 0x20000034u, /* u8[1]: controlNightSubMode (NightSession::SetNightSubModeType @ 0x89424) */
     OHOS_ABILITY_AVAILABLE_PROFILE_LEVEL           = 0x2000003Eu, /* i32[]: availableProfileLevel (mode, spec, type, (fmt,w,h,fixed,min,max,-1)+, -1, -1, -1) */
     OHOS_ABILITY_AVAILABLE_CONFIGURATIONS          = 0x20000043u, /* i32[]: CameraAbilityParseUtil::GetAvailableConfiguration @ 0x15ec0c */
     OHOS_ABILITY_CONFLICT_CONFIGURATIONS           = 0x20000044u, /* i32[]: CameraAbilityParseUtil::GetConflictConfiguration @ 0x15f238 */
     OHOS_ABILITY_LCD_FLASH                         = 0x20000051u, /* i32[1]: lcdFlash (0=unsupported, 1=supported) */
+    OHOS_ABILITY_IS_LOGICAL_CAMERA                 = 0x2000006Cu, /* u8[1]: .130 isLogicalCamera (CameraDevice::init @ 0x16fc3c) */
+    OHOS_ABILITY_CONSTITUENT_CAMERA_DEVICES        = 0x2000006Du, /* u8[]: .130 constituentCameraDevices (SetConstituentCameraDevices @ 0x189ab4) */
     OHOS_ABILITY_LENS_DISTORTION                   = 0x2000006Eu, /* f32[5]: lensDistortion (CameraDevice::InitLensDistortion @ 0x16c2c8) */
     OHOS_ABILITY_LENS_INTRINSIC_CALIBRATION        = 0x2000006Fu, /* f32[5]: lensIntrinsicCalibration (CameraDevice::InitLensIntrinsicCalibration @ 0x16c4fc) */
     OHOS_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT      = 0x20000070u, /* u8[1]: colorFilterArrangement (0=BGGR, 1=GBRG, 2=GRBG, 3=RGGB) */
@@ -193,6 +196,20 @@ enum DijunOhosMetaTag : uint32_t {
     OHOS_STATUS_COLOR_STYLE_SETTING_STATUS         = 0x50000006u, /* f32[7]: colorStyleSettingStatus (.130 libmetadata=FLOAT) */
     OHOS_ABILITY_COLOR_STYLE_SUPPORT_PHOTO_TYPE    = 0x50000007u, /* u8[1]: colorStyleSupportPhotoType (.130 libmetadata=BYTE) */
     OHOS_ABILITY_COLOR_STYLE_SETTING_STRIDE        = 0x5000000Eu, /* u8[1]: colorStyleSettingStride=7 (.130 libmetadata=BYTE; 0x50000004+0xa) */
+    /* Wave C1 private vendor-extension OHOS control/status tags (0x80C10000..0x80C1001F).
+     * Strictly disjoint from stock .130 libmetadata.z.so 0x00000000..0x5000000E schema;
+     * decoded by DecodeControlSettings & emitted ONLY via BuildWaveC1ExtStatus (never in stock BuildCaptureResult). */
+    OHOS_DIJUN_EXT_HALD8_COLOR_STYLE                     = 0x80C10001u, /* u8[1]: 0=Classic,1=Vivid,2=MonoNat,3=MonoHC,0xFF=Off */
+    OHOS_DIJUN_EXT_MASTER_LENS_MM                  = 0x80C10002u, /* i32[1]: 0=Off, 35, 50, 75, 90 */
+    OHOS_DIJUN_EXT_SPATIAL_DAP_VISION_MODE               = 0x80C10003u, /* u8[1]: 0=Off, 1=HLG_P84, 2=PQ_P81 */
+    OHOS_DIJUN_EXT_HFR_SLMT_MODE                   = 0x80C10004u, /* u8[1]: 0=Off, 1=120fps, 2=240fps, 3=AI4x_960fps */
+    OHOS_DIJUN_EXT_ULTRARAW_MODE                   = 0x80C10005u, /* u8[1]: 0=Off, 1=12MP_14bit, 2=50MP_14bit */
+    OHOS_DIJUN_EXT_SDSR_120X_MODE                  = 0x80C10006u, /* u8[1]: 0=Auto, 1=Enable, 2=Disable */
+    OHOS_DIJUN_EXT_DPS_STAGE_MODE                  = 0x80C10007u, /* u8[1]: 0=Auto, 1=TwoStageDps, 2=SyncSingle */
+    OHOS_DIJUN_EXT_WATERMARK_MODE                  = 0x80C10008u, /* u8[1]: 0=Off, 1=Hald8ColorBar, 2=Hald8Color4Side */
+    OHOS_DIJUN_EXT_AI_INTERP_STATUS                = 0x80C10010u, /* u8[1]: 0=Native, 1=AI_Interpolated_4x */
+    OHOS_DIJUN_EXT_NATIVE_SENSOR_FPS               = 0x80C10011u, /* u32[1]: True physical readout FPS */
+    OHOS_DIJUN_EXT_EFFECTIVE_OUTPUT_FPS            = 0x80C10012u, /* u32[1]: Output stream FPS (with AI interp flag) */
 };
 
 /* Verified `.115` `g_metaColorSpaceMap_` @ 0xdb9fc (`libcamera_framework.z.so`):
@@ -251,9 +268,12 @@ static inline bool IsSlowMoOrHfrOpMode(uint32_t op_mode)
     return op_mode == OHOS_OP_MODE_SLOW_MOTION || op_mode == OHOS_OP_MODE_HIGH_FRAME_RATE;
 }
 
-/* Verified `.115` metadata enum values from `libcamera_framework.z.so` `.rodata`:
- *   metaToFwCameraType_   @ 0xdbc74: 0->1(WIDE), 1->2(UW), 2->3(TELE), 3->4(DEPTH), 4->-1, 5->0(DEFAULT)
- *   metaToFwCameraFormat_ @ 0xdbd9c: 1->3(RGBA), 3->1003(YUV_420_SP), 4->1004, 5->2000(JPEG)
+/* Verified `.115`/`.130` metadata enum values from `libcamera_framework.z.so`:
+ *   metaToFwCameraType_   : 0->1(WIDE_ANGLE), 1->2(ULTRA_WIDE), 2->3(TELEPHOTO),
+ *                           3->4(TRUE_DEPTH), 4->-1(LOGICAL),
+ *                           5->0(CAMERA_TYPE_DEFAULT; required by stock Camera.hap on device/0 & device/1)
+ *   metaToFwCameraFormat_ : 1->3(RGBA), 3->1003(YUV_420_SP), 4->1004, 5->2000(JPEG),
+ *                           8->4(CAMERA_FORMAT_DNG, authentic 14-bit Bayer RAW16)
  */
 enum DijunOhosMetaCameraType : uint8_t {
     OHOS_META_CAMERA_TYPE_WIDE_ANGLE  = 0u, /* -> FW 1 */
@@ -403,6 +423,9 @@ public:
         uint8_t video_stab_mode = 0u,
         float zoom_range_min = 1.0f,
         float zoom_range_max = 10.0f);
+    /* Wave C1 primary control-plane metadata passthrough & AI-interpolation status codec */
+    static bool EncodeWaveC1ExtControl(const struct dijun_cam_settings &settings, std::vector<uint8_t> &out);
+    static void BuildWaveC1ExtStatus(const struct dijun_cam_frame_meta &meta, std::vector<uint8_t> &out);
 };
 
 } // namespace Camera

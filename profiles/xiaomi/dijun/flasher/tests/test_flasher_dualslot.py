@@ -81,7 +81,7 @@ def make_mock_kit(root: Path, *, images_subdir: bool = True) -> tuple[Path, Path
         "boot": ("boot_b.img", b"MOCK_BOOT_V337_R351_0001"),
         "vendor_boot": ("vendor_boot_b.img", b"MOCK_VENDOR_BOOT_R351_0002"),
         "init_boot": ("init_boot_b.img", b"MOCK_INIT_BOOT_R351_0003"),
-        "recovery": ("recovery_b.img", b"MOCK_UNIOHOS_RECOVERY_390_0004"),
+        "recovery": ("recovery_b.img", b"MOCK_PAEONIAOS_RECOVERY_390_0004"),
         "super": ("super.img", b"MOCK_SUPER_DUAL_AB_R351_0005"),
     }
 

@@ -358,7 +358,8 @@ static void run_6daemons_2500ms_idle_cpu_gate(const char *bin_dir)
                            (char *)"--no-uinput", (char *)"--metrics-out", procs[i].metrics_path, NULL };
             procs[i].pid = spawn_daemon(exe, av);
         } else {
-            char *av[] = { exe, (char *)"--sysroot", root, (char *)"--idle-poll-ms", (char *)"15000",
+            char *av[] = { exe, (char *)"--sysroot", root, (char *)"--wait-for-hpd",
+                           (char *)"--idle-poll-ms", (char *)"15000",
                            (char *)"--metrics-out", procs[i].metrics_path, NULL };
             procs[i].pid = spawn_daemon(exe, av);
         }

@@ -557,8 +557,9 @@ static int apply_tuning(const char *sysroot, const char *state_rel,
             (void)unlink(state_tmp);
     }
 
-    printf("SCHED_TUNE_SUMMARY dry_run=%d max_cpu=%d cpuset_prefix=%d cpuset=%d cpuctl=%d policies=%d errs=%d\n",
-           dry_run, max_cpu, use_prefix, touched_cpuset, touched_cpuctl, touched_policy, err_count);
+    printf("SCHED_TUNE_SUMMARY dry_run=%d max_cpu=%d cpuset_prefix=%d cpuset=%d cpuctl=%d policies=%d errs=%d uid=%u gid=%u\n",
+           dry_run, max_cpu, use_prefix, touched_cpuset, touched_cpuctl, touched_policy, err_count,
+           (unsigned)uid, (unsigned)gid);
     return (err_count > 0 && !dry_run) ? 1 : 0;
 }
 
@@ -872,7 +873,7 @@ int main(int argc, char **argv)
     const char *sysroot = "/";
     const char *state_rel = DEFAULT_STATE_REL;
     uid_t uid = 1096; /* resource_schedule_service default uid */
-    gid_t gid = 1096;
+    gid_t gid = 1000; /* system group: keeps policy{0,2,4,8} writable by dijun_xring_thermd & ressched */
     int dry_run = 0;
     int status_only = 0;
     int restore_only = 0;

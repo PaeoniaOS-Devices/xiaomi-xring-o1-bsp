@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- B43-1 XRING O1 (dijun, 2+4+2+2 ten-core) plaintext ThermalAware SSOT template.
+     Verified against donor .130:
+       - libsuspend_manager_service.z.so (0x20ba08..0x20c02c): GetExtConfig(4) accepts
+         plaintext XML starting with "<?xml" without encryption.
+       - libthermal_aware_plugin.z.so (0x847dc..0x84b90): <base>/<item tag="thermal_info"
+         value="fittingSize,threshold,maxTrend"/> (3 ints, fittingSize >= 1; defaults 6000,25000).
+       - libthermal_aware_plugin.z.so (0x8fa90..0x900f4): <blueair version="1|2">/<item
+         little_cluster="..." medium_cluster="..." big_cluster="..." prime_cluster="..."/>
+         with non-negative comma-separated CPU indices matching XRING O1 clusterTopology:
+         policy0 (0,1), policy2 (2,3,4,5), policy4 (6,7), policy8 (8,9).
+     Deployment policy: OPT_IN_CLUSTER_OVERLAY (do NOT blindly overwrite encrypted donor
+     sys_prod_b:/etc/thermal_config/thermal_aware_config.xml 16,977 B until live verification
+     confirms shell_frame delivery and checks whether any encrypted donor section is needed). -->
+<thermal_aware version="1.0" product="dijun">
+    <base>
+        <item tag="thermal_info" value="5,6000,25000"/>
+    </base>
+    <blueair version="1">
+        <item little_cluster="0,1" medium_cluster="2,3,4,5" big_cluster="6,7" prime_cluster="8,9"/>
+    </blueair>
+</thermal_aware>

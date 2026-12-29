@@ -26,7 +26,16 @@ enum dijun_ir_v1_opcode {
     DIJUN_IR_OP_GET_CARRIER_FREQ = 2U,
     DIJUN_IR_OP_TRANSMIT         = 3U,
     DIJUN_IR_OP_GET_STATS        = 4U,
+    DIJUN_IR_OP_GET_CAPABILITIES = 5U,
+    DIJUN_IR_OP_TRANSMIT_EX      = 6U,
 };
+
+/* 8B extension header preceding pattern[] for DIJUN_IR_OP_TRANSMIT_EX */
+struct dijun_ir_v1_tx_ext {
+    uint16_t emitter_id; /* enum dijun_ir_emitter_id */
+    uint16_t duty_pct;   /* 0 = default (40%); else 30..50 */
+    uint32_t timeout_ms; /* 0 = default (2000ms); else <= 5000ms */
+} __attribute__((packed));
 
 struct dijun_ir_v1_req_hdr {
     uint32_t magic;         /* DIJUN_IR_V1_MAGIC */
@@ -51,6 +60,7 @@ struct dijun_ir_v1_resp_hdr {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct dijun_ir_v1_req_hdr) == 24, "dijun_ir_v1_req_hdr must be 24B");
 _Static_assert(sizeof(struct dijun_ir_v1_resp_hdr) == 24, "dijun_ir_v1_resp_hdr must be 24B");
+_Static_assert(sizeof(struct dijun_ir_v1_tx_ext) == 8, "dijun_ir_v1_tx_ext must be 8B");
 #endif
 
 /* Server-side helpers (pure blocking poll/accept, zero busy-wait) */
@@ -75,6 +85,13 @@ int dijun_ir_v1_client_transmit(const char *sock_path, int carrier_hz,
                                 const int32_t *pattern, int pattern_len,
                                 uint32_t *out_spi_bytes);
 int dijun_ir_v1_client_get_stats(const char *sock_path, struct dijun_ir_stats *out_stats);
+int dijun_ir_v1_client_get_capabilities(const char *sock_path,
+                                        struct dijun_ir_capabilities *out_caps);
+int dijun_ir_v1_client_transmit_ex(const char *sock_path, int carrier_hz,
+                                   const int32_t *pattern, int pattern_len,
+                                   enum dijun_ir_channel chan,
+                                   const struct dijun_ir_tx_params *params,
+                                   uint32_t *out_spi_bytes);
 
 #ifdef __cplusplus
 }

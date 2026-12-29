@@ -99,6 +99,7 @@ static int uevent_buf_wake_kind(const char *buf, ssize_t len)
             strstr(s, "mca_event") != NULL ||
             strstr(s, "LPD_STATUS=") != NULL ||
             strstr(s, "POWER_SUPPLY_NTC_ALARM") != NULL ||
+            strstr(s, "POWER_SUPPLY_CONNECTOR_TEMP=") != NULL ||
             strstr(s, "POWER_SUPPLY_ADAPTER_RESET_VSAFE0V") != NULL ||
             strstr(s, "POWER_SUPPLY_REVERSE_CHG_STATE=") != NULL ||
             strstr(s, "POWER_SUPPLY_REVERSE_CHG_MODE=") != NULL ||
@@ -190,7 +191,9 @@ static void print_snap(const w39_guard_snapshot_t *s, bool as_json)
                "\"revchg_mode\":%d,\"wls_rx_sleep\":%d,\"capacity\":%d,"
                "\"eff_temp_dc\":%d,\"vbat_mv\":%d,\"fod_detected\":%d,"
                "\"wireless_escape_online\":%s,\"escape_lost_ms\":%llu,"
-               "\"fallback_trips\":%llu,\"card0_fd_violations\":%u}\n",
+               "\"fallback_trips\":%llu,\"card0_fd_violations\":%u,"
+               "\"wireless_tx_status\":%d,\"reverse10w\":%s,\"reverse10w_state\":\"%s\","
+               "\"reverse10w_available\":%s,\"reverse10w_reason\":\"%s\"}\n",
                s->active_fuses, w39_port_mode_name(s->port_mode), s->xr_force_role,
                s->eff_iin_ma, s->eff_ichg_ma, s->eff_wired_chg_ua, s->eff_wired_ctrl_lvl,
                s->eff_wls_ctrl_lvl, s->eff_charge_enable, s->eff_input_suspend,
@@ -199,7 +202,13 @@ static void print_snap(const w39_guard_snapshot_t *s, bool as_json)
                s->wireless_escape_online ? "true" : "false",
                (unsigned long long)s->escape_lost_ms,
                (unsigned long long)s->fallback_trip_count,
-               s->card0_fd_violations);
+               s->card0_fd_violations,
+               s->wireless_tx_status,
+               (s->wireless_tx_status == W39_WLS_TX_STATUS_STANDBY ||
+                s->wireless_tx_status == W39_WLS_TX_STATUS_TRANSFERRING) ? "true" : "false",
+               w39_wls_tx_status_name(s->wireless_tx_status),
+               s->reverse10w_available ? "true" : "false",
+               s->reverse10w_reason[0] ? s->reverse10w_reason : "none");
     } else {
         printf("pd_jeita_guard fuses=0x%x mode=%s role=%d iin=%dmA ichg=%dmA chg_en=%d "
                "susp=%d revchg=%d fod=%d cap=%d%% temp=%.1fC esc=%d(lost=%llums)\n",

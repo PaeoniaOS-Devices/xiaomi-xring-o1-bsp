@@ -989,3 +989,558 @@ uint32_t dijun_vpu_hw_copy_last_rpu(struct dijun_vpu_hw_session *sess,
     pthread_mutex_unlock(&sess->op_mu);
     return n;
 }
+
+/* ============================================================================
+ * Wave C2 (CAM-S4): 10-bit SpatialDap Vision RPU Validation, CRC32/MPEG-2 Check,
+ * Emulation-Prevention NAL_UNSPEC62 (0x7c 0x01 0x19) Encapsulation & Injection.
+ *
+ * Byte-verified against OS4.0.5.0:
+ *   - vendor/lib64/libspatial_dapottcameracontrol.so @ 0x1ad73a: 00 00 00 01 7c 01 19
+ *   - vendor/lib64/libspatial_dapottcameracontrol.so @ 0x1791af / 0x18304f: Profile 8.4 default
+ *   - vendor/lib64/libspatial_dapottcameracontrol.so @ 0x174652 / 0x19313b: BT.2020 HLG / ST 2084 PQ
+ * ============================================================================ */
+
+static void rpu_bw_put_bit(uint8_t *buf, size_t cap_bits, size_t *bp, uint32_t bit, int *ovf)
+{
+    if (*bp >= cap_bits) {
+        *ovf = 1;
+        return;
+    }
+    size_t byte_idx = (*bp) >> 3;
+    uint32_t shift = 7u - (uint32_t)((*bp) & 7u);
+    if (bit & 1u) buf[byte_idx] |= (uint8_t)(1u << shift);
+    else          buf[byte_idx] &= (uint8_t)~(1u << shift);
+    (*bp)++;
+}
+
+static void rpu_bw_put_bits(uint8_t *buf, size_t cap_bits, size_t *bp,
+                            uint32_t val, uint32_t n, int *ovf)
+{
+    for (uint32_t i = n; i > 0u; i--) {
+        rpu_bw_put_bit(buf, cap_bits, bp, (val >> (i - 1u)) & 1u, ovf);
+    }
+}
+
+static void rpu_bw_put_ue(uint8_t *buf, size_t cap_bits, size_t *bp,
+                          uint32_t val, int *ovf)
+{
+    uint32_t code = val + 1u;
+    uint32_t bits = 0u;
+    uint32_t tmp = code;
+    while (tmp > 0u) {
+        bits++;
+        tmp >>= 1;
+    }
+    if (bits == 0u || bits > 31u) {
+        *ovf = 1;
+        return;
+    }
+    for (uint32_t i = 0u; i < bits - 1u; i++) {
+        rpu_bw_put_bit(buf, cap_bits, bp, 0u, ovf);
+    }
+    rpu_bw_put_bits(buf, cap_bits, bp, code, bits, ovf);
+}
+
+static void rpu_bw_put_se(uint8_t *buf, size_t cap_bits, size_t *bp,
+                          int32_t val, int *ovf)
+{
+    uint32_t code = (val > 0) ? ((uint32_t)val * 2u - 1u) : ((uint32_t)(-val) * 2u);
+    rpu_bw_put_ue(buf, cap_bits, bp, code, ovf);
+}
+
+uint32_t dijun_vpu_rpu_crc32_mpeg2(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    if (!data) return crc;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= ((uint32_t)data[i]) << 24;
+        for (uint32_t b = 0u; b < 8u; b++) {
+            if (crc & 0x80000000u) crc = (crc << 1) ^ 0x04C11DB7u;
+            else                   crc <<= 1;
+        }
+    }
+    return crc;
+}
+
+static int rpu_escape_rbsp_to_ebsp(const uint8_t *src, size_t src_len,
+                                   uint8_t *dst, size_t dst_cap,
+                                   size_t *out_len)
+{
+    if (!src || !dst || !out_len) return -EINVAL;
+    size_t j = 0u;
+    uint32_t zeros = 0u;
+    for (size_t i = 0u; i < src_len; i++) {
+        uint8_t b = src[i];
+        if (zeros >= 2u && b <= 0x03u) {
+            if (j >= dst_cap) return -EMSGSIZE;
+            dst[j++] = 0x03u;
+            zeros = 0u;
+        }
+        if (j >= dst_cap) return -EMSGSIZE;
+        dst[j++] = b;
+        zeros = (b == 0x00u) ? (zeros + 1u) : 0u;
+    }
+    *out_len = j;
+    return 0;
+}
+
+static int rpu_unescape_ebsp_strict(const uint8_t *src, size_t src_len,
+                                    uint8_t *dst, size_t dst_cap,
+                                    size_t *out_len)
+{
+    if (!src || !dst || !out_len) return -EINVAL;
+    size_t j = 0u;
+    uint32_t zeros = 0u;
+    for (size_t i = 0u; i < src_len; i++) {
+        uint8_t b = src[i];
+        if (zeros >= 2u) {
+            if (b == 0x03u) {
+                /* Must be followed by {00,01,02,03} or end-of-RBSP per ITU-T H.265 7.4.1 */
+                if (i + 1u < src_len && src[i + 1u] > 0x03u) return -EPROTO;
+                zeros = 0u;
+                continue;
+            }
+            if (b == 0x00u || b == 0x01u || b == 0x02u) {
+                /* ITU-T H.265 7.4.1: 00 00 {00,01,02} forbidden unescaped inside EBSP */
+                return -EPROTO;
+            }
+        }
+        if (j >= dst_cap) return -EMSGSIZE;
+        dst[j++] = b;
+        zeros = (b == 0x00u) ? (zeros + 1u) : 0u;
+    }
+    *out_len = j;
+    return 0;
+}
+
+int dijun_vpu_dyn_hdr_validate_enc_cfg(uint32_t codec_type, uint32_t color_fmt,
+                                    uint32_t bit_depth, uint32_t width, uint32_t height,
+                                    uint8_t dyn_hdr_profile,
+                                    uint8_t primaries, uint8_t transfer,
+                                    uint8_t matrix, uint8_t full_range)
+{
+    if (dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_NONE) return 0;
+    if (dyn_hdr_profile != DIJUN_DYN_HDR_ENC_PROFILE_8_4 &&
+        dyn_hdr_profile != DIJUN_DYN_HDR_ENC_PROFILE_8_1) {
+        return -ENOTSUP;
+    }
+    if (codec_type != DIJUN_VPU_CODEC_HEVC) {
+        return -ENOTSUP;
+    }
+    if (!dijun_vpu_fmt_is_p010(color_fmt) && bit_depth != 10u) {
+        return -EINVAL;
+    }
+    if (bit_depth != 10u && bit_depth != 0u) {
+        return -EINVAL;
+    }
+    uint32_t max_dim = (width >= height) ? width : height;
+    uint32_t min_dim = (width <= height) ? width : height;
+    if (width < 16u || height < 16u ||
+        max_dim > DIJUN_VPU_ENC_MAX_WIDTH || min_dim > DIJUN_VPU_ENC_MAX_HEIGHT ||
+        (width & 1u) != 0u || (height & 1u) != 0u) {
+        return -EINVAL;
+    }
+    if (primaries != 9u || matrix != 9u || full_range != 0u) {
+        return -EINVAL; /* BT.2020 NCL limited range required for OS4 SpatialDap P8.4/P8.1 */
+    }
+    if (dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_4 && transfer != 18u) {
+        return -EINVAL; /* Profile 8.4 requires ARIB STD-B67 HLG (tc=18) */
+    }
+    if (dyn_hdr_profile == DIJUN_DYN_HDR_ENC_PROFILE_8_1 && transfer != 16u) {
+        return -EINVAL; /* Profile 8.1 requires SMPTE ST 2084 PQ (tc=16) */
+    }
+    return 0;
+}
+
+static int rpu_extract_rbsp_slice(const uint8_t *in_buf, size_t in_len,
+                                  const uint8_t **out_ebsp, size_t *out_ebsp_len,
+                                  uint8_t *out_has_sc, uint8_t *out_has_nal_hdr)
+{
+    if (!in_buf || in_len < 5u || in_len > DIJUN_VPU_MAX_RPU_BYTES) return -EINVAL;
+    size_t pos = 0u;
+    uint8_t has_sc = 0u;
+    uint8_t has_hdr = 0u;
+    if (in_len >= 4u && in_buf[0] == 0x00u && in_buf[1] == 0x00u &&
+        in_buf[2] == 0x00u && in_buf[3] == 0x01u) {
+        pos = 4u;
+        has_sc = 1u;
+    } else if (in_len >= 3u && in_buf[0] == 0x00u && in_buf[1] == 0x00u &&
+               in_buf[2] == 0x01u) {
+        pos = 3u;
+        has_sc = 1u;
+    }
+    if (pos + 2u > in_len) return -EPROTO;
+    if (has_sc || in_buf[pos] != 0x19u) {
+        uint8_t forbidden = (uint8_t)((in_buf[pos] >> 7) & 0x01u);
+        uint8_t nut = (uint8_t)((in_buf[pos] >> 1) & 0x3Fu);
+        uint8_t layer_id = (uint8_t)(((in_buf[pos] & 0x01u) << 5) |
+                                     ((in_buf[pos + 1u] >> 3) & 0x1Fu));
+        uint8_t tid_plus1 = (uint8_t)(in_buf[pos + 1u] & 0x07u);
+        if (forbidden != 0u || nut != 62u || layer_id != 0u || tid_plus1 != 1u) {
+            return -EPROTO; /* Must be valid HEVC NAL_UNSPEC62 (0x7c 0x01, forbidden=0) */
+        }
+        pos += 2u;
+        has_hdr = 1u;
+    }
+    if (pos >= in_len || in_len - pos < 5u) return -EPROTO;
+    *out_ebsp = in_buf + pos;
+    *out_ebsp_len = in_len - pos;
+    if (out_has_sc) *out_has_sc = has_sc;
+    if (out_has_nal_hdr) *out_has_nal_hdr = has_hdr;
+    return 0;
+}
+
+int dijun_vpu_rpu_validate_and_parse(const uint8_t *in_buf, size_t in_len,
+                                     int verify_crc,
+                                     struct dijun_vpu_dyn_hdr_rpu_info *out_info)
+{
+    if (!in_buf || !out_info) return -EINVAL;
+    memset(out_info, 0, sizeof(*out_info));
+    const uint8_t *ebsp = NULL;
+    size_t ebsp_len = 0u;
+    uint8_t has_sc = 0u, has_hdr = 0u;
+    int rc = rpu_extract_rbsp_slice(in_buf, in_len, &ebsp, &ebsp_len, &has_sc, &has_hdr);
+    if (rc != 0) return rc;
+
+    uint8_t rbsp[DIJUN_VPU_MAX_RPU_BYTES];
+    size_t rlen = 0u;
+    if (has_sc == 0u && has_hdr == 0u) {
+        /* Raw unescaped 0x19 RBSP payload (no Annex-B start code or NAL header). */
+        if (ebsp_len > sizeof(rbsp)) return -EMSGSIZE;
+        memcpy(rbsp, ebsp, ebsp_len);
+        rlen = ebsp_len;
+    } else {
+        rc = rpu_unescape_ebsp_strict(ebsp, ebsp_len, rbsp, sizeof(rbsp), &rlen);
+        if (rc != 0) return rc;
+    }
+    if (rlen < 5u || rbsp[0] != 0x19u) return -EPROTO;
+
+    out_info->has_start_code = has_sc;
+    out_info->has_nal_hdr = has_hdr;
+    out_info->rpu_prefix = rbsp[0];
+    out_info->rbsp_len = (uint32_t)rlen;
+
+    if (verify_crc) {
+        if (rlen < 10u || rbsp[rlen - 1u] != 0x80u) return -EPROTO;
+        size_t crc_off = rlen - 5u;
+        uint32_t expected_crc = ((uint32_t)rbsp[crc_off + 0u] << 24) |
+                                ((uint32_t)rbsp[crc_off + 1u] << 16) |
+                                ((uint32_t)rbsp[crc_off + 2u] << 8)  |
+                                ((uint32_t)rbsp[crc_off + 3u]);
+        uint32_t actual_crc = dijun_vpu_rpu_crc32_mpeg2(rbsp + 1u, crc_off - 1u);
+        out_info->crc_checked = 1u;
+        out_info->crc32_expected = expected_crc;
+        out_info->crc32_actual = actual_crc;
+        out_info->crc_ok = (expected_crc == actual_crc) ? 1u : 0u;
+        if (!out_info->crc_ok) return -EBADMSG;
+    }
+
+    size_t payload_end = verify_crc ? (rlen - 5u) : rlen;
+    if (payload_end <= 4u) return -EPROTO;
+    struct rpu_bitreader br = { rbsp + 1u, payload_end - 1u, 0u, 0 };
+    uint32_t rpu_type = rpu_br_bits(&br, 6u);
+    uint32_t rpu_fmt = rpu_br_bits(&br, 11u);
+    uint32_t vdr_prof = rpu_br_bits(&br, 4u);
+    (void)rpu_br_bits(&br, 4u); /* vdr_rpu_level */
+    uint32_t seq_pres = rpu_br_bit(&br);
+    if (br.overflow || rpu_type != 2u || vdr_prof > 2u) return -EPROTO;
+
+    uint8_t ext_map_04 = 0u;
+    uint8_t disable_res = (vdr_prof == 1u) ? 0u : 1u;
+    uint32_t coef_type = 0u;
+    uint32_t coef_log2_denom = 23u;
+    uint32_t bl_bit_depth = 10u;
+    uint32_t el_bit_depth = 10u;
+    if (seq_pres) {
+        (void)rpu_br_bit(&br); /* chroma_resampling_explicit_filter_flag */
+        coef_type = rpu_br_bits(&br, 2u);
+        if (coef_type > 1u) return -EPROTO;
+        if (coef_type == 0u) {
+            coef_log2_denom = rpu_br_ue(&br);
+            if (br.overflow || coef_log2_denom > 32u) return -EPROTO;
+        }
+        (void)rpu_br_bits(&br, 2u); /* vdr_rpu_normalized_idc */
+        (void)rpu_br_bit(&br);      /* BL_video_full_range_flag */
+        if ((rpu_fmt & 0x700u) == 0u) {
+            uint32_t bl_m8 = rpu_br_ue(&br);
+            uint32_t el_raw = rpu_br_ue(&br);
+            uint32_t vdr_m8 = rpu_br_ue(&br);
+            uint32_t el_m8 = el_raw & 0x0Fu;
+            if (br.overflow || bl_m8 > 8u || el_m8 > 8u || vdr_m8 > 8u) return -EPROTO;
+            bl_bit_depth = bl_m8 + 8u;
+            el_bit_depth = el_m8 + 8u;
+            ext_map_04 = (uint8_t)((el_raw >> 4u) & 0x1Fu);
+            (void)rpu_br_bit(&br);      /* spatial_resampling_filter_flag */
+            (void)rpu_br_bits(&br, 3u); /* reserved_zero_3bits */
+            (void)rpu_br_bit(&br);      /* el_spatial_resampling_filter_flag */
+            disable_res = (uint8_t)rpu_br_bit(&br);
+        }
+        if (br.overflow) return -EPROTO;
+    }
+
+    uint32_t dm_pres = rpu_br_bit(&br); /* vdr_dm_metadata_present_flag */
+    uint32_t use_prev = rpu_br_bit(&br); /* use_prev_vdr_rpu_flag */
+    if (br.overflow) return -EPROTO;
+    (void)dm_pres;
+    if (use_prev) {
+        (void)rpu_br_ue(&br); /* prev_vdr_rpu_id */
+        if (br.overflow) return -EPROTO;
+    } else if (seq_pres) {
+        /* ETSI GS CCM 001 / FFmpeg dyn_hdr_rpudec.c rpu_data_mapping() syntax order. */
+        uint32_t vdr_rpu_id = rpu_br_ue(&br);
+        (void)rpu_br_ue(&br); /* mapping_color_space */
+        (void)rpu_br_ue(&br); /* mapping_chroma_format_idc */
+        if (br.overflow || vdr_rpu_id > 255u) return -EPROTO;
+
+        /* Pass 1: all 3 components' num_pivots_minus2 & differential pred_pivot_value
+         * using dynamic BL_bit_depth from header (never hardcoded 10b). */
+        uint32_t np_m2_arr[3] = { 0u, 0u, 0u };
+        for (uint32_t c = 0u; c < 3u; c++) {
+            uint32_t np_m2 = rpu_br_ue(&br);
+            if (br.overflow || np_m2 > 7u) return -EPROTO;
+            np_m2_arr[c] = np_m2;
+            rpu_br_skip(&br, (size_t)(np_m2 + 2u) * (size_t)bl_bit_depth);
+            if (br.overflow) return -EPROTO;
+        }
+
+        if ((rpu_fmt & 0x700u) == 0u && !disable_res) {
+            uint32_t nlq_idc = rpu_br_bits(&br, 3u);
+            uint32_t nlq_np_m2 = rpu_br_bits(&br, 1u);
+            if (br.overflow || nlq_idc != 0u || nlq_np_m2 != 0u) return -EPROTO;
+        }
+
+        uint32_t num_x_m1 = rpu_br_ue(&br);
+        uint32_t num_y_m1 = rpu_br_ue(&br);
+        if (br.overflow || num_x_m1 > 15u || num_y_m1 > 15u) return -EPROTO;
+        if (num_x_m1 != 0u || num_y_m1 != 0u) return -ENOTSUP;
+
+        /* Pass 2: all 3 components' per-piece mapping_idc (Polynomial or MMR) & coefficients
+         * using dynamic coef_data_type / coef_log2_denom (never hardcoded 23b). */
+        for (uint32_t c = 0u; c < 3u; c++) {
+            for (uint32_t i = 0u; i <= np_m2_arr[c]; i++) {
+                uint32_t map_idc = rpu_br_ue(&br);
+                if (br.overflow) return -EPROTO;
+                if (map_idc == 0u) {
+                    uint32_t poly_m1 = rpu_br_ue(&br);
+                    if (br.overflow || poly_m1 > 1u) return -EPROTO;
+                    if (poly_m1 == 0u) {
+                        uint32_t lin_interp = rpu_br_bit(&br);
+                        if (br.overflow || lin_interp != 0u) return -EPROTO;
+                    }
+                    for (uint32_t o = 0u; o <= poly_m1 + 1u; o++) {
+                        if (coef_type == 0u) {
+                            (void)rpu_br_se(&br);
+                            rpu_br_skip(&br, coef_log2_denom);
+                        } else {
+                            rpu_br_skip(&br, 32u); /* IEEE-754 float per ETSI GS CCM 001 */
+                        }
+                        if (br.overflow) return -EPROTO;
+                    }
+                } else if (map_idc == 1u) {
+                    /* MMR (Multivariate Multiple Regression) per ETSI GS CCM 001 */
+                    uint32_t mmr_ord_m1 = rpu_br_bits(&br, 2u);
+                    if (br.overflow || mmr_ord_m1 > 2u) return -EPROTO;
+                    if (coef_type == 0u) {
+                        (void)rpu_br_se(&br);
+                        rpu_br_skip(&br, coef_log2_denom);
+                    } else {
+                        rpu_br_skip(&br, 32u);
+                    }
+                    if (br.overflow) return -EPROTO;
+                    for (uint32_t o = 0u; o <= mmr_ord_m1; o++) {
+                        for (uint32_t t = 0u; t < 7u; t++) {
+                            if (coef_type == 0u) {
+                                (void)rpu_br_se(&br);
+                                rpu_br_skip(&br, coef_log2_denom);
+                            } else {
+                                rpu_br_skip(&br, 32u);
+                            }
+                            if (br.overflow) return -EPROTO;
+                        }
+                    }
+                } else {
+                    return -EPROTO;
+                }
+            }
+        }
+
+        if ((rpu_fmt & 0x700u) == 0u && !disable_res) {
+            /* Skip 3-component NLQ linear deadzone parameters for Profile 7 compatibility */
+            for (uint32_t c = 0u; c < 3u; c++) {
+                rpu_br_skip(&br, el_bit_depth);
+                for (uint32_t k = 0u; k < 3u; k++) {
+                    if (coef_type == 0u) {
+                        (void)rpu_br_ue(&br);
+                        rpu_br_skip(&br, coef_log2_denom);
+                    } else {
+                        rpu_br_skip(&br, 32u);
+                    }
+                    if (br.overflow) return -EPROTO;
+                }
+            }
+        }
+    }
+
+    out_info->rpu_type = (uint8_t)rpu_type;
+    out_info->rpu_format = (uint16_t)rpu_fmt;
+    out_info->vdr_rpu_profile = (uint8_t)vdr_prof;
+    out_info->ext_mapping_idc_0_4 = ext_map_04;
+    out_info->disable_residual_flag = disable_res;
+    if (vdr_prof == 0u) {
+        out_info->detected_profile = 5u;
+    } else if (vdr_prof == 1u) {
+        out_info->detected_profile = (disable_res == 0u) ? 71u : 70u;
+    } else if (vdr_prof == 2u) {
+        out_info->detected_profile = (ext_map_04 == 4u) ? 84u : 81u;
+    }
+    out_info->valid = 1u;
+    return 0;
+}
+
+int dijun_vpu_rpu_encapsulate_nal62(const uint8_t *in_buf, size_t in_len,
+                                    uint8_t expected_profile, int verify_crc,
+                                    uint8_t *out_nal, size_t out_cap,
+                                    size_t *out_len)
+{
+    if (!in_buf || !out_nal || !out_len || out_cap < 12u) return -EINVAL;
+    *out_len = 0u;
+    struct dijun_vpu_dyn_hdr_rpu_info info;
+    int rc = dijun_vpu_rpu_validate_and_parse(in_buf, in_len, verify_crc, &info);
+    if (rc != 0) return rc;
+    if (expected_profile != 0u && info.detected_profile != expected_profile) {
+        return -EPROTO;
+    }
+    const uint8_t *ebsp = NULL;
+    size_t ebsp_len = 0u;
+    uint8_t has_sc = 0u, has_hdr = 0u;
+    rc = rpu_extract_rbsp_slice(in_buf, in_len, &ebsp, &ebsp_len, &has_sc, &has_hdr);
+    if (rc != 0) return rc;
+    uint8_t rbsp[DIJUN_VPU_MAX_RPU_BYTES];
+    size_t rlen = 0u;
+    if (has_sc == 0u && has_hdr == 0u) {
+        if (ebsp_len > sizeof(rbsp)) return -EMSGSIZE;
+        memcpy(rbsp, ebsp, ebsp_len);
+        rlen = ebsp_len;
+    } else {
+        rc = rpu_unescape_ebsp_strict(ebsp, ebsp_len, rbsp, sizeof(rbsp), &rlen);
+        if (rc != 0) return rc;
+    }
+
+    size_t eff_cap = (out_cap < DIJUN_VPU_MAX_RPU_BYTES) ? out_cap : DIJUN_VPU_MAX_RPU_BYTES;
+    if (eff_cap < 6u + rlen) {
+        /* Exact space check after escaping happens below; fast-reject if even unescaped cannot fit */
+        return -EMSGSIZE;
+    }
+    out_nal[0] = 0x00u;
+    out_nal[1] = 0x00u;
+    out_nal[2] = 0x00u;
+    out_nal[3] = 0x01u;
+    out_nal[4] = 0x7Cu; /* HEVC NAL_UNSPEC62 (62 << 1) */
+    out_nal[5] = 0x01u; /* nuh_layer_id=0, nuh_temporal_id_plus1=1 */
+    size_t esc_len = 0u;
+    rc = rpu_escape_rbsp_to_ebsp(rbsp, rlen, out_nal + 6u, eff_cap - 6u, &esc_len);
+    if (rc != 0) return rc;
+    *out_len = 6u + esc_len;
+    return 0;
+}
+
+/* Structural container-compliant SpatialDap Vision Profile 8.4 (HLG) / 8.1 (PQ) NAL_UNSPEC62
+ * framing helper for offline pipeline tests when closed-source libspatial_dapencoderprocessor.so
+ * dynamic metadata is absent. Does NOT synthesize proprietary SpatialDap L1/DM tuning curves. */
+int dijun_vpu_rpu_build_profile8_passthrough_nal(uint8_t profile,
+                                                 uint8_t *out_nal, size_t out_cap,
+                                                 size_t *out_len)
+{
+    if (!out_nal || !out_len || out_cap < 64u) return -EINVAL;
+    if (profile != DIJUN_DYN_HDR_ENC_PROFILE_8_4 && profile != DIJUN_DYN_HDR_ENC_PROFILE_8_1) {
+        return -ENOTSUP;
+    }
+    uint8_t rbsp[128];
+    memset(rbsp, 0, sizeof(rbsp));
+    rbsp[0] = 0x19u; /* SpatialDap Vision RPU prefix byte verified @ libspatial_dapottcameracontrol.so:0x1ad73e */
+
+    size_t bp = 0u;
+    size_t cap_bits = (sizeof(rbsp) - 6u) * 8u;
+    int ovf = 0;
+    uint32_t ext_map_04 = (profile == DIJUN_DYN_HDR_ENC_PROFILE_8_4) ? 4u : 1u;
+    uint32_t el_raw = (ext_map_04 << 4) | 2u; /* 10-bit EL minus8=2 + ext_mapping_idc_0_4 */
+
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 2u, 6u, &ovf);   /* rpu_type = 2 */
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 18u, 11u, &ovf); /* rpu_format = 18 (P8) */
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 2u, 4u, &ovf);   /* vdr_rpu_profile = 2 (Profile 8) */
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 0u, 4u, &ovf);   /* vdr_rpu_level = 0 */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 1u, &ovf);        /* vdr_seq_info_present_flag = 1 */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* chroma_resampling_explicit_filter_flag */
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 0u, 2u, &ovf);   /* coef_data_type = 0 (fixed point) */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 23u, &ovf);        /* coef_log2_denom = 23 */
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 1u, 2u, &ovf);   /* vdr_rpu_normalized_idc = 1 */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* BL_video_full_range_flag = 0 */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 2u, &ovf);         /* BL_bit_depth_minus8 = 2 (10-bit) */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, el_raw, &ovf);     /* EL_bit_depth_minus8 + ext_map_04 */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 2u, &ovf);         /* vdr_bit_depth_minus8 = 2 (10-bit) */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* spatial_resampling_filter_flag */
+    rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 0u, 3u, &ovf);   /* reserved_zero_3bits */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* el_spatial_resampling_filter_flag */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 1u, &ovf);        /* disable_residual_flag = 1 */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* vdr_dm_metadata_present_flag = 0 */
+    rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* use_prev_vdr_rpu_flag = 0 */
+    /* rpu_data_mapping(): ETSI GS CCM 001 3-component identity linear polynomial [0, 1023] */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* vdr_rpu_id = 0 */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* mapping_color_space = 0 (YCbCr) */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* mapping_chroma_format_idc = 0 (4:2:0) */
+    /* Pass 1: all 3 components' pivot definitions before partitions */
+    for (uint32_t c = 0u; c < 3u; c++) {
+        rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);          /* num_pivots_minus2[c] = 0 (2 pivots) */
+        rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 0u, 10u, &ovf);   /* pred_pivot_value[c][0] = 0 */
+        rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 1023u, 10u, &ovf);/* pred_pivot_value[c][1] = 1023 */
+    }
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* num_x_partitions_minus1 = 0 */
+    rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* num_y_partitions_minus1 = 0 */
+    /* Pass 2: all 3 components' mapping curves (identity polynomial order 1, coef_log2_denom=23) */
+    for (uint32_t c = 0u; c < 3u; c++) {
+        rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* mapping_idc = 0 (polynomial) */
+        rpu_bw_put_ue(rbsp + 1u, cap_bits, &bp, 0u, &ovf);         /* poly_order_minus1 = 0 (order 1) */
+        rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);        /* linear_interp_flag = 0 (only when poly_order_minus1==0) */
+        rpu_bw_put_se(rbsp + 1u, cap_bits, &bp, 0, &ovf);          /* c0 int = 0 */
+        rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 0u, 23u, &ovf);  /* c0 frac = 0 */
+        rpu_bw_put_se(rbsp + 1u, cap_bits, &bp, 1, &ovf);          /* c1 int = 1 (identity slope) */
+        rpu_bw_put_bits(rbsp + 1u, cap_bits, &bp, 0u, 23u, &ovf);  /* c1 frac = 0 */
+    }
+    while ((bp & 7u) != 0u) rpu_bw_put_bit(rbsp + 1u, cap_bits, &bp, 0u, &ovf);
+    if (ovf) return -EMSGSIZE;
+
+    size_t pay_bytes = bp >> 3;
+    uint32_t crc = dijun_vpu_rpu_crc32_mpeg2(rbsp + 1u, pay_bytes);
+    size_t crc_off = 1u + pay_bytes;
+    rbsp[crc_off + 0u] = (uint8_t)((crc >> 24) & 0xFFu);
+    rbsp[crc_off + 1u] = (uint8_t)((crc >> 16) & 0xFFu);
+    rbsp[crc_off + 2u] = (uint8_t)((crc >> 8) & 0xFFu);
+    rbsp[crc_off + 3u] = (uint8_t)(crc & 0xFFu);
+    rbsp[crc_off + 4u] = 0x80u;
+    return dijun_vpu_rpu_encapsulate_nal62(rbsp, crc_off + 5u, profile, 1,
+                                           out_nal, out_cap, out_len);
+}
+
+int dijun_vpu_rpu_inject_into_hevc_au(uint8_t *au_buf, size_t au_len, size_t au_cap,
+                                      const uint8_t *rpu_nal62, size_t rpu_len,
+                                      size_t *out_new_len)
+{
+    if (!au_buf || !rpu_nal62 || !out_new_len || au_len < 5u || rpu_len < 11u) {
+        return -EINVAL;
+    }
+    if (!dijun_vpu_has_annexb_start(au_buf, au_len)) return -EPROTO;
+    if (rpu_len > DIJUN_VPU_MAX_RPU_BYTES) return -EMSGSIZE;
+    if (!(rpu_nal62[0] == 0x00u && rpu_nal62[1] == 0x00u &&
+          rpu_nal62[2] == 0x00u && rpu_nal62[3] == 0x01u &&
+          rpu_nal62[4] == 0x7Cu && rpu_nal62[5] == 0x01u)) {
+        return -EPROTO;
+    }
+    size_t max_allowed = (au_cap < DIJUN_VPU_MAX_PKT_BYTES_V2) ? au_cap : DIJUN_VPU_MAX_PKT_BYTES_V2;
+    if (au_len > max_allowed || rpu_len > max_allowed - au_len) {
+        return -ENOSPC;
+    }
+    /* Append UNSPEC62 as suffix NAL so VPS/SPS/PPS stay at offset 0 for OHOS Mpeg4Muxer */
+    memcpy(au_buf + au_len, rpu_nal62, rpu_len);
+    *out_new_len = au_len + rpu_len;
+    return 0;
+}

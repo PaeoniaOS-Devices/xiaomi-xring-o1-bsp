@@ -104,7 +104,7 @@ static void rec_usb_logf(const char *fmt, ...) {
     int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (kfd >= 0) {
         char kline[340];
-        int kn = snprintf(kline, sizeof(kline), "<6>uniohos-recovery: %s", line);
+        int kn = snprintf(kline, sizeof(kline), "<6>paeoniaos-recovery: %s", line);
         if (kn > 0) {
             ssize_t wr = write(kfd, kline, (size_t)kn);
             (void)wr;

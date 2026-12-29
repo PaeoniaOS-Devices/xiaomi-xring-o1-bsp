@@ -1,0 +1,502 @@
+{
+  "schema": "dijun.selinux.enforcing_avc_43_gate.v1",
+  "wave": "wave-r3-p1-12-new-c-avc-43",
+  "new_cil_rules": 0,
+  "description": "Canonical 7-category classifier, HMOS stock non-blocking noise whitelist, and 7-neverallow + NEW-C zero-relaxation gate for dijun HarmonyOS 7.0 Enforcing boot (43 AVCs) and runtime (187 AVCs) captures.",
+  "forbidden_regressions": [
+    {
+      "id": "REG_PERF_DAEMON_CAP_KILL",
+      "scontext": ["dijun_xring_perf_daemon"],
+      "tcontext": ["*"],
+      "tclass": ["capability"],
+      "perms": ["kill"],
+      "reason": "R6 b8c38210 eliminated 379 perf_daemon capability:kill AVCs via /proc/<pid>/stat; must remain strictly 0."
+    },
+    {
+      "id": "REG_PERF_DAEMON_SIGNULL",
+      "scontext": ["dijun_xring_perf_daemon"],
+      "tcontext": ["*"],
+      "tclass": ["process"],
+      "perms": ["signull"],
+      "reason": "perf_daemon verify_cached_pid_alive must use /proc/<pid>/comm, never kill(pid,0)."
+    }
+  ],
+  "categories": [
+    {
+      "id": "CAT1_SHELL_INSPECT_AND_NEWC",
+      "title": "Shell/omnisu_root diagnostics and NEW-C /data/vendor/dijun write protection",
+      "disposition": "EXPECTED_SECURITY_GUARD_AND_DIAG_NOISE",
+      "cil_action": "FORBID_RELAXATION",
+      "r6_boot_count": 1,
+      "r6_post_count": 75,
+      "rules": [
+        {
+          "id": "CAT1_NEWC_DATA_DIR_GUARD",
+          "exact_tuples": [
+            ["omnisu_root", "dijun_sidecar_data_file", "dir", "write"],
+            ["omnisu_root", "dijun_sidecar_data_file", "dir", "add_name"],
+            ["omnisu_root", "dijun_sidecar_data_file", "dir", "remove_name"],
+            ["omnisu_root", "dijun_sidecar_data_file", "dir", "create"],
+            ["omnisu_root", "dijun_sidecar_data_file", "dir", "setattr"],
+            ["omnisu_root", "dijun_sidecar_data_file", "file", "write"],
+            ["omnisu_root", "dijun_sidecar_data_file", "file", "create"],
+            ["omnisu_root", "dijun_sidecar_data_file", "file", "unlink"],
+            ["omnisu_root", "dijun_sidecar_data_file", "file", "setattr"],
+            ["sh", "dijun_sidecar_data_file", "dir", "getattr"],
+            ["sh", "dijun_sidecar_data_file", "dir", "search"],
+            ["sh", "dijun_sidecar_data_file", "dir", "write"],
+            ["sh", "dijun_sidecar_data_file", "dir", "add_name"],
+            ["sh", "dijun_sidecar_data_file", "dir", "create"],
+            ["sh", "dijun_sidecar_data_file", "file", "write"],
+            ["sh", "dijun_sidecar_data_file", "file", "create"]
+          ],
+          "expected_security_guard": true,
+          "reason": "NEW-C hard security boundary (exact tuples only): raw omnisu_root/sh writes and unmediated probes on /data/vendor/dijun MUST stay denied."
+        },
+        {
+          "id": "CAT1_OMNISU_SH_LIVE_DIAG",
+          "exact_tuples": [
+            ["omnisu_root", "data_local_tmp", "dir", "write"],
+            ["omnisu_root", "dev_kmsg_file", "chr_file", "read"],
+            ["omnisu_root", "dijun_m4_param", "file", "read"],
+            ["omnisu_root", "dijun_npu_device", "chr_file", "getattr"],
+            ["omnisu_root", "dijun_sidecar_audio", "dir", "search"],
+            ["omnisu_root", "dijun_sidecar_bridge", "dir", "search"],
+            ["omnisu_root", "dijun_sidecar_init", "dir", "search"],
+            ["omnisu_root", "dijun_sidecar_sm", "dir", "search"],
+            ["omnisu_root", "dijun_sidecar_tee", "dir", "search"],
+            ["omnisu_root", "dijun_sidecar_thermal", "dir", "search"],
+            ["omnisu_root", "proc_random", "dir", "search"],
+            ["omnisu_root", "system_etc_zoneinfo_file", "dir", "search"],
+            ["sh", "cameradaemon_exec", "file", "getattr"],
+            ["sh", "dijun_cam_host_exec", "file", "getattr"],
+            ["sh", "dijun_gnss_bridge_exec", "file", "getattr"],
+            ["sh", "dijun_gnss_bridge_exec", "file", "read"],
+            ["sh", "dijun_sidecar_exec", "file", "getattr"],
+            ["sh", "dijun_sidecar_socket", "dir", "getattr"],
+            ["sh", "vendor_bin_file", "file", "getattr"],
+            ["sh", "vendor_lib_file", "dir", "read"]
+          ],
+          "expected_security_guard": false,
+          "reason": "Exact-tuple interactive live verification shell probes (pidof/dmesg/ls/sha256sum/param); zero sh write permissions and zero Cartesian widening."
+        }
+      ]
+    },
+    {
+      "id": "CAT2_PERF_DAEMON_PROC_SCAN",
+      "title": "dijun_xring_perf_daemon blind /proc/<other_domain> dir {search} scan",
+      "disposition": "SOURCE_FIXED_WAVE_R3",
+      "cil_action": "ZERO_NEW_CIL",
+      "r6_boot_count": 4,
+      "r6_post_count": 26,
+      "rules": [
+        {
+          "id": "CAT2_PERF_SYS_DOMAIN_BLIND_SCAN",
+          "scontext": ["dijun_xring_perf_daemon"],
+          "tcontext": [
+            "omnisu_root",
+            "cameradaemon",
+            "accesstoken_service",
+            "deviceauth_service",
+            "netmanager",
+            "wallpaper_service",
+            "file_monitor_service",
+            "msdp_sa",
+            "push_manager_service",
+            "time_service",
+            "consumerir_host"
+          ],
+          "tclass": ["dir"],
+          "perms": ["search"],
+          "strict_max": 0,
+          "reason": "Eliminated by cgroup-targeted top-app/foreground/vip PID discovery in bsp/perf-standby/src/perf/dijun_xring_perf_daemon.c."
+        },
+        {
+          "id": "CAT2_PERF_FG_HAP_DENIED_ONCE",
+          "scontext": ["dijun_xring_perf_daemon"],
+          "tcontext": ["settings_hap", "findservice_hap"],
+          "tclass": ["dir"],
+          "perms": ["search"],
+          "strict_max": 2,
+          "reason": "Foreground HAPs entering top-app/cgroup.procs are negative-cached after at most 1 probe; zero repeat AVCs."
+        }
+      ]
+    },
+    {
+      "id": "CAT3_HMOS_STOCK_QUICKFIX",
+      "title": "HMOS stock quickfix_engine tmpfs log append/getattr non-blocking noise",
+      "disposition": "HMOS_STOCK_NOISE_WHITELIST",
+      "cil_action": "ZERO_NEW_CIL",
+      "r6_boot_count": 0,
+      "r6_post_count": 20,
+      "rules": [
+        {
+          "id": "WL_QUICKFIX_TMPFS_LOG",
+          "scontext": ["quickfix_engine"],
+          "tcontext": ["tmpfs"],
+          "tclass": ["file"],
+          "perms": ["append", "getattr"],
+          "whitelisted_stock_noise": true,
+          "reason": "Stock HMOS QuickFixMgrService attempts log append under /log/updater/quickfix/log/quickfix_1.log on tmpfs; non-blocking."
+        }
+      ]
+    },
+    {
+      "id": "CAT4_HMOS_STOCK_HIANALYTICS",
+      "title": "HMOS stock hianalytics HAP el2 data dir getattr (neverallow-locked)",
+      "disposition": "HMOS_STOCK_NOISE_WHITELIST",
+      "cil_action": "FORBID_RELAXATION",
+      "r6_boot_count": 0,
+      "r6_post_count": 11,
+      "rules": [
+        {
+          "id": "WL_HIANALYTICS_HAP_DATA_DIR",
+          "scontext": ["hianalytics"],
+          "tcontext": ["analytics_service_hap_data_file", "data_app_el2_file"],
+          "tclass": ["dir"],
+          "perms": ["getattr"],
+          "whitelisted_stock_noise": true,
+          "neverallow_locked": true,
+          "reason": "Stock hianalytics SCHEDULER probes HAP el2 database directory; locked by stock HAP data isolation neverallow."
+        }
+      ]
+    },
+    {
+      "id": "CAT5_MEMMGR_SIDECAR_ISOLATION",
+      "title": "memmgrservice -> dijun_sidecar_* dir {search} intentional OOM-kill isolation",
+      "disposition": "EXPECTED_ISOLATION_BARRIER",
+      "cil_action": "ZERO_NEW_CIL_OPTIONAL_DONTAUDIT_ONLY",
+      "r6_boot_count": 0,
+      "r6_post_count": 10,
+      "rules": [
+        {
+          "id": "CAT5_MEMMGR_SIDECAR_PROC_SEARCH",
+          "scontext": ["memmgrservice"],
+          "tcontext": [
+            "dijun_sidecar_init",
+            "dijun_sidecar_sm",
+            "dijun_sidecar_bridge",
+            "dijun_sidecar_tee",
+            "dijun_sidecar_bsec",
+            "dijun_sidecar_audio",
+            "dijun_sidecar_ril",
+            "dijun_sidecar_fp",
+            "dijun_sidecar_cam",
+            "dijun_sidecar_thermal"
+          ],
+          "tclass": ["dir"],
+          "perms": ["search"],
+          "whitelisted_stock_noise": true,
+          "reason": "dijun_sidecar_* domains are intentionally excluded from domain attribute so memmgrservice process:sigkill remains DENY."
+        }
+      ]
+    },
+    {
+      "id": "CAT6_SIDECAR_CAM_SM_PROBE",
+      "title": "dijun_sidecar_cam / dijun_sidecar_sm startup debugfs/tracefs/PSI probes",
+      "disposition": "SOURCE_FIXED_WAVE_R3",
+      "cil_action": "ZERO_NEW_CIL",
+      "r6_boot_count": 0,
+      "r6_post_count": 17,
+      "rules": [
+        {
+          "id": "CAT6_SIDECAR_DEBUGFS_TRACEFS_PSI",
+          "exact_tuples": [
+            ["dijun_sidecar_cam", "debugfs", "dir", "search"],
+            ["dijun_sidecar_cam", "tracefs", "dir", "search"],
+            ["dijun_sidecar_cam", "proc_file", "file", "write"],
+            ["dijun_sidecar_sm", "debugfs", "dir", "search"],
+            ["dijun_sidecar_sm", "tracefs", "dir", "search"]
+          ],
+          "strict_max": 0,
+          "reason": "Exact-tuple startup probes eliminated by libdijun_sidecar_notrace_shim.so + sidecar_init pivot_root RO bind-mounts (15/15 R6 AVCs)."
+        },
+        {
+          "id": "CAT6_SIDECAR_CAM_CRASH_GETCAP",
+          "scontext": ["dijun_sidecar_cam"],
+          "tcontext": ["dijun_sidecar_cam"],
+          "tclass": ["process"],
+          "perms": ["getcap"],
+          "strict_max": 0,
+          "reason": "Crash-time self getcap probe during R6 50MP SIGABRT (2 lines); resolves once provider crash closes; never allow in CIL."
+        }
+      ]
+    },
+    {
+      "id": "CAT7_HMOS_STOCK_NOISE",
+      "title": "HMOS stock hiview, file_system_service, vendor_etc_file (neverallow) and boot non-blocking noise",
+      "disposition": "HMOS_STOCK_NOISE_WHITELIST",
+      "cil_action": "FORBID_RELAXATION",
+      "r6_boot_count": 38,
+      "r6_post_count": 28,
+      "rules": [
+        {
+          "id": "WL_HIVIEW_TMPFS_AND_DAC_OVERRIDE",
+          "exact_tuples": [
+            ["hiview", "tmpfs", "dir", "read"],
+            ["hiview", "hiview", "capability", "dac_override"]
+          ],
+          "whitelisted_stock_noise": true,
+          "neverallow_locked": true,
+          "reason": "Exact-tuple stock hiview crash dir read + dac_override probe; capability:dac_override must never be widened."
+        },
+        {
+          "id": "WL_STOCK_VENDOR_ETC_SEARCH_NEVERALLOW",
+          "scontext": [
+            "file_system_service",
+            "aod_service",
+            "file_monitor_service",
+            "collaborationFwk",
+            "distributedsche",
+            "distributeddata",
+            "installs",
+            "app_fwk_update_service",
+            "security_privacy_server",
+            "camera_agent_service",
+            "hiview_upload",
+            "storage_manager"
+          ],
+          "tcontext": ["vendor_etc_file"],
+          "tclass": ["dir"],
+          "perms": ["search"],
+          "whitelisted_stock_noise": true,
+          "neverallow_locked": true,
+          "reason": "Hard-locked by system.cil:415 / system_developer.cil:738 neverallow on vendor_etc_file_40:dir:search."
+        },
+        {
+          "id": "WL_HMOS_STOCK_BOOT_AND_RUNTIME_NOISE",
+          "scontext": [
+            "chipset_init",
+            "normal_hap",
+            "fusion_connectivity_manager_ext",
+            "time_service",
+            "instantshare_hap",
+            "analytics_service_hap",
+            "hisecd",
+            "distributeddata",
+            "samgr"
+          ],
+          "tcontext": [
+            "system_usr_file",
+            "dev_xpm",
+            "fusion_connectivity_manager_ext",
+            "foundation",
+            "time_service",
+            "dev_at_file",
+            "persist_param",
+            "large_model_engine"
+          ],
+          "tclass": [
+            "lnk_file",
+            "chr_file",
+            "capability",
+            "file",
+            "unix_dgram_socket",
+            "parameter_service"
+          ],
+          "perms": ["read", "write", "read write", "sys_nice", "getattr", "ioctl", "set"],
+          "exact_tuples": [
+            ["chipset_init", "system_usr_file", "lnk_file", "read"],
+            ["normal_hap", "dev_xpm", "chr_file", "read write"],
+            ["fusion_connectivity_manager_ext", "fusion_connectivity_manager_ext", "capability", "sys_nice"],
+            ["time_service", "foundation", "file", "getattr"],
+            ["time_service", "time_service", "unix_dgram_socket", "ioctl"],
+            ["instantshare_hap", "dev_at_file", "chr_file", "ioctl"],
+            ["analytics_service_hap", "dev_at_file", "chr_file", "ioctl"],
+            ["hisecd", "persist_param", "parameter_service", "set"],
+            ["distributeddata", "system_usr_file", "file", "getattr"],
+            ["samgr", "large_model_engine", "file", "getattr"]
+          ],
+          "whitelisted_stock_noise": true,
+          "reason": "Exact-tuple HMOS 7.0 donor stock non-blocking probes (including non-audit hisecd persist_param and NEW-C NEG_DENY dev_at_file ioctl)."
+        }
+      ]
+    }
+  ],
+  "modes": {
+    "r6_baseline": {
+      "allow_source_fixed_categories": true,
+      "max_boot_total": 43,
+      "max_post_total": 187,
+      "max_unclassified": 0,
+      "max_permissive_1": 0,
+      "max_forbidden_regressions": 0
+    },
+    "r3_post_fix_strict": {
+      "allow_source_fixed_categories": false,
+      "max_boot_total": 40,
+      "max_post_total": 150,
+      "max_unclassified": 0,
+      "max_permissive_1": 0,
+      "max_forbidden_regressions": 0
+    }
+  },
+  "seven_neverallow_and_newc_guards": {
+    "forbidden_cil_allows": [
+      {
+        "id": "NA1_VENDOR_ETC_SEARCH_LOCKED_DOMAINS",
+        "sc_regex": "^(security_privacy_server|game_accelerate_schedule|file_monitor_service|hiview_upload|file_system_service|collaborationFwk|distributedsche|distributeddata|aod_service|installs|app_fwk_update_service|camera_agent_service|storage_manager)(_40)?$",
+        "tc_regex": "^vendor_etc_file(_40)?$",
+        "cls": "dir",
+        "perms": ["search"]
+      },
+      {
+        "id": "NA2_CAP_DAC_OVERRIDE_AND_READ_SEARCH",
+        "sc_regex": "^(composer_host|dijun_oled_guard|hiview)(_40)?$",
+        "tc_regex": "^(composer_host|dijun_oled_guard|hiview)(_40)?$",
+        "cls": "capability",
+        "perms": ["dac_override", "dac_read_search"]
+      },
+      {
+        "id": "NA3_HAP_DATA_DIR_ISOLATION",
+        "sc_regex": "^(hianalytics|file_monitor_service)(_40)?$",
+        "tc_regex": "^(analytics_service_hap_data_file|system_basic_hap_data_file|quickpay_hap_data_file|data_app_el2_file)(_40)?$",
+        "cls": "dir",
+        "perms": ["getattr", "search", "read", "setattr", "write"]
+      },
+      {
+        "id": "NA4_DATA_ROOT_FILE_BOUNDARY",
+        "sc_regex": "^(compiler_service|game_accelerate_schedule)(_40)?$",
+        "tc_regex": "^data_file(_40)?$",
+        "cls": "dir",
+        "perms": ["search", "read", "write"]
+      },
+      {
+        "id": "NA5_DEV_AT_FILE_IOCTL_BOUNDARY",
+        "sc_regex": "^(analytics_service_hap|instantshare_hap)(_40)?$",
+        "tc_regex": "^dev_at_file(_40)?$",
+        "cls": "chr_file",
+        "perms": ["ioctl"]
+      },
+      {
+        "id": "NA6_SA_HEALTHSPORT_BOUNDARY",
+        "sc_regex": "^resource_schedule_service(_40)?$",
+        "tc_regex": "^sa_healthsport(_40)?$",
+        "cls": "samgr_class",
+        "perms": ["get"]
+      },
+      {
+        "id": "NA7_NEWC_OMNISU_SH_DIJUN_DATA_WRITE_PROTECT",
+        "sc_regex": "^(omnisu_root|sh)(_40)?$",
+        "tc_regex": "^dijun_sidecar_data_file(_40)?$",
+        "cls": "dir",
+        "perms": ["write", "add_name", "remove_name", "create", "setattr"]
+      },
+      {
+        "id": "NA7B_NEWC_OMNISU_SH_DIJUN_DATA_FILE_WRITE_PROTECT",
+        "sc_regex": "^(omnisu_root|sh)(_40)?$",
+        "tc_regex": "^dijun_sidecar_data_file(_40)?$",
+        "cls": "file",
+        "perms": ["write", "create", "append", "unlink", "setattr"]
+      },
+      {
+        "id": "GUARD_MEMMGR_SIDECAR_NO_ALLOW_SEARCH",
+        "sc_regex": "^memmgrservice(_40)?$",
+        "tc_regex": "^dijun_sidecar_(domain|init|sm|bridge|tee|bsec|audio|ril|fp|cam|thermal)(_40)?$",
+        "cls": "dir",
+        "perms": ["search"]
+      },
+      {
+        "id": "GUARD_MEMMGR_SIDECAR_NO_SIGKILL",
+        "sc_regex": "^memmgrservice(_40)?$",
+        "tc_regex": "^dijun_sidecar_(domain|init|sm|bridge|tee|bsec|audio|ril|fp|cam|thermal)(_40)?$",
+        "cls": "process",
+        "perms": ["sigkill"]
+      },
+      {
+        "id": "GUARD_PERF_DAEMON_NO_CAP_KILL",
+        "sc_regex": "^dijun_xring_perf_daemon(_40)?$",
+        "tc_regex": "^dijun_xring_perf_daemon(_40)?$",
+        "cls": "capability",
+        "perms": ["kill"]
+      },
+      {
+        "id": "GUARD_PERF_DAEMON_NO_SIGNULL",
+        "sc_regex": "^dijun_xring_perf_daemon(_40)?$",
+        "tc_regex": "^.*$",
+        "cls": "process",
+        "perms": ["signull"]
+      },
+      {
+        "id": "GUARD_PERF_DAEMON_NO_BLIND_PROC_SEARCH",
+        "sc_regex": "^dijun_xring_perf_daemon(_40)?$",
+        "tc_regex": "^(omnisu_root|cameradaemon|deviceauth_service|accesstoken_service|netmanager|wallpaper_service|file_monitor_service|msdp_sa|push_manager_service|time_service|consumerir_host|settings_hap|findservice_hap)(_40)?$",
+        "cls": "dir",
+        "perms": ["search"]
+      },
+      {
+        "id": "GUARD_SIDECAR_NO_DEBUGFS_SEARCH",
+        "sc_regex": "^(dijun_sidecar_cam|dijun_sidecar_sm)(_40)?$",
+        "tc_regex": "^(debugfs|proc_file)(_40)?$",
+        "cls": "dir",
+        "perms": ["search"]
+      },
+      {
+        "id": "GUARD_SIDECAR_SM_NO_TRACEFS_SEARCH",
+        "sc_regex": "^dijun_sidecar_sm(_40)?$",
+        "tc_regex": "^tracefs(_40)?$",
+        "cls": "dir",
+        "perms": ["search"]
+      },
+      {
+        "id": "GUARD_SIDECAR_CAM_NO_PROC_FILE_WRITE",
+        "sc_regex": "^dijun_sidecar_cam(_40)?$",
+        "tc_regex": "^proc_file(_40)?$",
+        "cls": "file",
+        "perms": ["write"]
+      }
+    ],
+    "forbidden_cil_allowx": [
+      {
+        "id": "NA5_ALLOWX_DEV_AT_FILE_IOCTL_BOUNDARY",
+        "sc_regex": "^(analytics_service_hap|instantshare_hap)(_40)?$",
+        "tc_regex": "^dev_at_file(_40)?$",
+        "cls_regex": "^chr_file$",
+        "xperm_kind": "ioctl"
+      },
+      {
+        "id": "NA7C_ALLOWX_OMNISU_SH_DIJUN_DATA_PROTECT",
+        "sc_regex": "^(omnisu_root|sh)(_40)?$",
+        "tc_regex": "^dijun_sidecar_data_file(_40)?$",
+        "cls_regex": "^(dir|file)$",
+        "xperm_kind": "ioctl"
+      }
+    ],
+    "binary_policy_must_deny": [
+      ["security_privacy_server", "vendor_etc_file", "dir", "search", "-"],
+      ["game_accelerate_schedule", "vendor_etc_file", "dir", "search", "-"],
+      ["file_monitor_service", "vendor_etc_file", "dir", "search", "-"],
+      ["hiview_upload", "vendor_etc_file", "dir", "search", "-"],
+      ["file_system_service", "vendor_etc_file", "dir", "search", "-"],
+      ["composer_host", "composer_host", "capability", "dac_override", "-"],
+      ["composer_host", "composer_host", "capability", "dac_read_search", "-"],
+      ["dijun_oled_guard", "dijun_oled_guard", "capability", "dac_read_search", "-"],
+      ["hiview", "hiview", "capability", "dac_override", "-"],
+      ["hianalytics", "analytics_service_hap_data_file", "dir", "getattr", "-"],
+      ["file_monitor_service", "quickpay_hap_data_file", "dir", "setattr", "-"],
+      ["compiler_service", "data_file", "dir", "search", "-"],
+      ["analytics_service_hap", "dev_at_file", "chr_file", "ioctl", "0x5413"],
+      ["resource_schedule_service", "sa_healthsport", "samgr_class", "get", "-"],
+      ["omnisu_root", "dijun_sidecar_data_file", "dir", "write", "-"],
+      ["omnisu_root", "dijun_sidecar_data_file", "file", "write", "-"],
+      ["sh", "dijun_sidecar_data_file", "dir", "write", "-"],
+      ["sh", "dijun_sidecar_data_file", "file", "write", "-"],
+      ["memmgrservice", "dijun_sidecar_init", "dir", "search", "-"],
+      ["memmgrservice", "dijun_sidecar_sm", "dir", "search", "-"],
+      ["memmgrservice", "dijun_sidecar_bridge", "dir", "search", "-"],
+      ["memmgrservice", "dijun_sidecar_cam", "dir", "search", "-"],
+      ["memmgrservice", "dijun_sidecar_thermal", "dir", "search", "-"],
+      ["memmgrservice", "dijun_sidecar_init", "process", "sigkill", "-"],
+      ["memmgrservice", "dijun_sidecar_sm", "process", "sigkill", "-"],
+      ["memmgrservice", "dijun_sidecar_bridge", "process", "sigkill", "-"],
+      ["memmgrservice", "dijun_sidecar_cam", "process", "sigkill", "-"],
+      ["memmgrservice", "dijun_sidecar_thermal", "process", "sigkill", "-"],
+      ["dijun_xring_perf_daemon", "dijun_xring_perf_daemon", "capability", "kill", "-"],
+      ["dijun_xring_perf_daemon", "omnisu_root", "dir", "search", "-"],
+      ["dijun_sidecar_cam", "debugfs", "dir", "search", "-"],
+      ["dijun_sidecar_sm", "debugfs", "dir", "search", "-"],
+      ["dijun_sidecar_sm", "tracefs", "dir", "search", "-"],
+      ["dijun_sidecar_cam", "proc_file", "file", "write", "-"]
+    ]
+  }
+}

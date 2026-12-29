@@ -1,0 +1,64 @@
+;; SPDX-License-Identifier: Apache-2.0
+;; b000029 Track-5 Minimal SELinux CIL Delta (PaeoniaOS Device Services / MiFind / AnCo)
+;;
+;; Scope (strictly least-privilege, zero neverallow / neverallowx delta, zero t5_hits_in_stderr, zero NEW-C touch):
+;;   1. Display & Xiaomi Multi-Panel Same-Color (composer_host_40):
+;;      - SA 3601 (sa_sensor_service_40 samgr_class:get + sensors_40 binder/fd):
+;;        eliminates 1,052x live samgr AVC denials blocking ambient color-temp sensor access.
+;;      - /vendor/etc/dijun/als_cwb_roi.conf (vendor_file_40 read-only) & /mnt/vendor/persist
+;;        traversal (rootfs_40/tmpfs_40/vendor_file_40 dir:search, zero dir:getattr on vendor_file):
+;;        eliminates 118x als_cwb_roi.conf AVC denials and CIE 2015 3DLUT NO_PERSIST (-2).
+;;   2. Touch HAL & Profile Path (tp_host_40):
+;;      - /dev/xiaomi-touch (dev_thp chr_file) & read-only sys_file_40/vendor_etc_file_40 dir
+;;        traversal: closes tp_host HwTsRunCommandAsync -22 access gap without touching dev_file.
+;;   3. Privacy Purify Oneshot Executor (dijun_privacy_apply -> ohos_container_engine_plugin_service):
+;;      - init -> ohos_container_engine_plugin_service (process (transition siginh rlimitinh)) is
+;;        already present in baseline policy (verified via avtab_query; omitted here to avoid
+;;        duplicate rule noise). Grants dijun_ctrl_agent process:noatsecure handoff and read-only
+;;        vendor_etc_file_40/vendor_file_40 access for /vendor/etc/dijun/privacy_rules_130.conf.
+;;   4. Android Compatibility Launch Chain (AnCo Option 1):
+;;      - dijun_ctrl_agent -> dijun_anco_container process (noatsecure rlimitinh siginh).
+;;      - dijun_anco_container self:fifo_file ioctl 0x5413 (TIOCGWINSZ): Linux pipe_ioctl does not
+;;        implement TIOCGWINSZ; musl isatty() probes pipes expecting -ENOTTY, so dontaudit/dontauditx
+;;        silences benign AVC log noise without tripping domain.te:158 neverallow.
+;;      - system_basic_hap_40 read-only access to virt_service_rgm_state_param
+;;        (virt_service.rgm_state.rgm_hmos) so AnCoBridge.ts never triggers param AVC.
+;;   5. MiTEE Find Device TA Load (dijun_sidecar_init -> dijun_mitee_ta_file):
+;;      - Classify dijun_mitee_ta_file under file_attr (missing in vendor_common.cil) and grant
+;;        strictly read-only dir/file access for tee-supplicant loading mtd.ta / mfidoca.ta,
+;;        eliminating 8x live AVC denials and optee_open_session 0xffff0008 with zero neverallow hit.
+
+;; 1. composer_host_40 -> SA 3601 (sa_sensor_service_40) + sensors_40 binder/fd
+(allow composer_host_40 sa_sensor_service_40 (samgr_class (get)))
+(allow composer_host_40 sensors_40 (binder (call transfer)))
+(allow sensors_40 composer_host_40 (binder (call transfer)))
+(allow composer_host_40 sensors_40 (fd (use)))
+
+;; 2. composer_host_40 -> als_cwb_roi.conf (vendor_file_40) & /mnt/vendor/persist traversal (3dlut)
+(allow composer_host_40 vendor_file_40 (dir (search)))
+(allow composer_host_40 vendor_file_40 (file (read open getattr)))
+(allow composer_host_40 rootfs_40 (dir (search)))
+(allow composer_host_40 tmpfs_40 (dir (search)))
+
+;; 3. tp_host_40 -> /dev/xiaomi-touch (dev_thp) & sysfs/vendor_etc dir search (tp -22)
+(allow tp_host_40 dev_thp (chr_file (getattr open read write ioctl)))
+(allow tp_host_40 sys_file_40 (dir (getattr open read search)))
+(allow tp_host_40 vendor_etc_file_40 (dir (getattr open read search)))
+
+;; 4. dijun_privacy_apply (ohos_container_engine_plugin_service) agent handoff & rules read
+(allow dijun_ctrl_agent ohos_container_engine_plugin_service (process (noatsecure)))
+(allow ohos_container_engine_plugin_service vendor_file_40 (dir (search)))
+(allow ohos_container_engine_plugin_service vendor_file_40 (file (getattr open read)))
+(allow ohos_container_engine_plugin_service vendor_etc_file_40 (dir (search)))
+(allow ohos_container_engine_plugin_service vendor_etc_file_40 (file (getattr open read)))
+
+;; 5. AnCo Option 1 launch chain, benign pipe isatty() TIOCGWINSZ silence & RGM state param read
+(allow dijun_ctrl_agent dijun_anco_container (process (noatsecure rlimitinh siginh)))
+(dontaudit dijun_anco_container dijun_anco_container (fifo_file (ioctl)))
+(dontauditx dijun_anco_container dijun_anco_container (ioctl fifo_file (0x5413)))
+(allow system_basic_hap_40 virt_service_rgm_state_param (file (read open map getattr)))
+
+;; 6. MiTEE Find Device TA load (dijun_sidecar_init / tee-supplicant read-only, file_attr classified)
+(typeattributeset file_attr (dijun_mitee_ta_file))
+(allow dijun_sidecar_init dijun_mitee_ta_file (dir (search getattr open read)))
+(allow dijun_sidecar_init dijun_mitee_ta_file (file (getattr open read)))

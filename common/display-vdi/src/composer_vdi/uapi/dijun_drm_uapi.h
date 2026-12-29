@@ -63,6 +63,8 @@
 #define DRM_EVENT_VBLANK 0x01u
 #define DRM_EVENT_FLIP_COMPLETE 0x02u
 #define DRM_EVENT_CRTC_SEQUENCE 0x03u
+#define DRM_PRIVATE_EVENT_HISTOGRAM       0xE0000001u
+#define DRM_PRIVATE_EVENT_VCHN0_HISTOGRAM 0xE0000002u
 #define DRM_PRIVATE_EVENT_VSYNC_OS4    0xE0000006u
 #define DRM_PRIVATE_EVENT_VSYNC_LEGACY 0xE0000003u
 #define DRM_PRIVATE_EVENT_VSYNC        DRM_PRIVATE_EVENT_VSYNC_OS4
@@ -243,15 +245,20 @@ static inline uint64_t dijun_dpu_encode_rch_cmdlist_prop(uint8_t rch_id)
 #define DIJUN_DISP_FEATURE_GIR           19u /* gir: enum gir_mode {0=OFF, 1=ON} */
 #define DIJUN_DISP_FEATURE_DBI           20u /* dbi: 0=off or 20..52 degC (O2S_PANEL_PA) */
 #define DIJUN_DISP_FEATURE_PEAK_HDR_MODE 27u
-#define DIJUN_DISP_FEATURE_SPATIAL_DAP_STATUS  34u
+#define DIJUN_DISP_FEATURE_GAMUT         32u /* kernel unhandled: silent/single-latch */
+#define DIJUN_DISP_FEATURE_COLORMODE_NOTIFY 33u /* kernel unhandled: silent/single-latch */
+#define DIJUN_DISP_FEATURE_SPATIAL_DAP_STATUS  34u /* kernel unhandled: silent/single-latch */
 #define DIJUN_DISP_FEATURE_FULLSCREEN_AOD 35u
+#define DIJUN_DISP_FEATURE_APL_DIMMING   36u /* 0..254 (0=ON, 254=OFF), 16ms step */
 
-/* Kernel mi_disp.h enum gir_mode & DBI temperature bounds */
+/* Kernel mi_disp.h enum gir_mode, DBI temperature bounds & APL dimming bounds */
 #define DIJUN_MI_DISP_GIR_OFF 0u
 #define DIJUN_MI_DISP_GIR_ON  1u
 #define DIJUN_MI_DISP_DBI_OFF 0u
 #define DIJUN_MI_DISP_DBI_TEMP_MIN 20u
 #define DIJUN_MI_DISP_DBI_TEMP_MAX 52u
+#define DIJUN_MI_DISP_APL_ON  0u
+#define DIJUN_MI_DISP_APL_OFF 254u
 
 /* ITU-T T.35 country & provider codes for HDR Vivid (CUVA 005) & HDR10+ (ST 2094-40) */
 #define DIJUN_ITUT_T35_COUNTRY_CHINA      0x26u
@@ -815,6 +822,110 @@ struct dijun_dpu_lut_3d_cfg {
 
 DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_lut_3d_cfg) == 31216u,
 	"dijun_dpu_lut_3d_cfg must be 31216 bytes (0x79f0)");
+
+/*
+ * XRing O1 DPU PostPQ User Gamma & 100ms Hardware Histogram UAPI
+ * (calibrated against kernel xring_dpu_color.h:47-84 & dpu_post_color.c:167-172):
+ *   - struct dijun_dpu_gamma_cfg: exact field order r[257], b[257], g[257] (1544 B)
+ *   - struct dijun_dpu_hist_data: 256 x u32 bin counts (1024 B)
+ */
+#define DIJUN_GAMMA_CURVE_SIZE 257u
+#define DIJUN_HIST_DATA_SIZE   256u
+
+struct dijun_dpu_gamma_cfg {
+	uint16_t r[DIJUN_GAMMA_CURVE_SIZE];
+	uint16_t b[DIJUN_GAMMA_CURVE_SIZE];
+	uint16_t g[DIJUN_GAMMA_CURVE_SIZE];
+} __attribute__((aligned(8)));
+
+enum dijun_dpu_hist_bit_type {
+	DIJUN_HIST_BIT_TYPE_10 = 0,
+	DIJUN_HIST_BIT_TYPE_8  = 1,
+	DIJUN_HIST_BIT_TYPE_6  = 2,
+};
+
+enum dijun_dpu_hist_chnl_type {
+	DIJUN_HIST_CHNL_TYPE_SINGLE = 0,
+	DIJUN_HIST_CHNL_TYPE_FOUR   = 1,
+};
+
+enum dijun_dpu_hist_calc_mode {
+	DIJUN_HIST_CALC_MODE_MAXRGB = 0,
+	DIJUN_HIST_CALC_MODE_WEIGHT = 1,
+};
+
+enum dijun_dpu_hist_read_mode {
+	DIJUN_HIST_READ_DISABLE = 0,
+	DIJUN_HIST_READ_ALWAYS  = 1,
+	DIJUN_HIST_READ_ONCE    = 2,
+};
+
+enum dijun_dpu_hist_update_mode {
+	DIJUN_HIST_UPDATE_EACH_FRAME     = 0,
+	DIJUN_HIST_UPDATE_WHEN_READ_DONE = 1,
+};
+
+/* Byte-exact mirror of kernel xring-uapi/display/xring_dpu_color.h:259-390 */
+struct dijun_dpu_hist_region {
+	uint16_t x_begin;
+	uint16_t x_end;
+	uint16_t y_begin;
+	uint16_t y_end;
+} __attribute__((aligned(8)));
+
+struct dijun_dpu_hist_mode {
+	uint32_t hist_chnl;          /* enum dpu_hist_chnl_type */
+	uint32_t hist_cal_mode;      /* enum dpu_hist_calc_mode */
+	uint16_t hist_cal_weight[3]; /* R/G/B weights */
+} __attribute__((aligned(8)));
+
+struct dijun_dpu_hist_data {
+	uint32_t data[DIJUN_HIST_DATA_SIZE];
+} __attribute__((aligned(8)));
+
+struct dijun_dpu_hist_cfg {
+	uint8_t  hist_pos;           /* +0x00: postpq 0=after mixer, 1=after dpp */
+	uint32_t read_mode;          /* +0x04: enum dpu_hist_update_mode */
+	uint32_t hist_input_bit;     /* +0x08: enum dpu_hist_bit_type */
+	uint8_t  roi_enable;         /* +0x0c: bool */
+	struct dijun_dpu_hist_region roi_region;    /* +0x10 */
+	uint8_t  blk_enable;         /* +0x18: bool */
+	struct dijun_dpu_hist_region blk_region;    /* +0x20 */
+	uint8_t  roi_se_enable;      /* +0x28: bool */
+	struct dijun_dpu_hist_region roi_se_region; /* +0x30 */
+	struct dijun_dpu_hist_mode   mode_cfg;      /* +0x38 */
+	uint8_t  hist_left;          /* +0x48: bool (1 in postpq) */
+} __attribute__((aligned(8)));
+
+DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_gamma_cfg) == 1544u,
+	"dijun_dpu_gamma_cfg must be 1544 bytes (r[257], b[257], g[257])");
+DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_hist_region) == 8u,
+	"dijun_dpu_hist_region must be 8 bytes (align 8)");
+DIJUN_UAPI_ASSERT(__alignof__(struct dijun_dpu_hist_region) == 8u,
+	"dijun_dpu_hist_region align must be 8");
+DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_hist_mode) == 16u,
+	"dijun_dpu_hist_mode must be 16 bytes (align 8)");
+DIJUN_UAPI_ASSERT(__alignof__(struct dijun_dpu_hist_mode) == 8u,
+	"dijun_dpu_hist_mode align must be 8");
+DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_hist_data) == 1024u,
+	"dijun_dpu_hist_data must be 1024 bytes (align 8)");
+DIJUN_UAPI_ASSERT(__alignof__(struct dijun_dpu_hist_data) == 8u,
+	"dijun_dpu_hist_data align must be 8");
+DIJUN_UAPI_ASSERT(sizeof(struct dijun_dpu_hist_cfg) == 80u,
+	"dijun_dpu_hist_cfg must be exact 80 bytes matching xring_dpu_color.h");
+DIJUN_UAPI_ASSERT(__alignof__(struct dijun_dpu_hist_cfg) == 8u,
+	"dijun_dpu_hist_cfg align must be 8");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, hist_pos) == 0u, "hist_pos +0x00");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, read_mode) == 4u, "read_mode +0x04");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, hist_input_bit) == 8u, "hist_input_bit +0x08");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, roi_enable) == 12u, "roi_enable +0x0c");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, roi_region) == 16u, "roi_region +0x10");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, blk_enable) == 24u, "blk_enable +0x18");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, blk_region) == 32u, "blk_region +0x20");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, roi_se_enable) == 40u, "roi_se_enable +0x28");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, roi_se_region) == 48u, "roi_se_region +0x30");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, mode_cfg) == 56u, "mode_cfg +0x38");
+DIJUN_UAPI_ASSERT(offsetof(struct dijun_dpu_hist_cfg, hist_left) == 72u, "hist_left +0x48");
 
 #define DRM_IOCTL_BASE 'd'
 #define DRM_IOWR(nr, type) _IOWR(DRM_IOCTL_BASE, nr, type)

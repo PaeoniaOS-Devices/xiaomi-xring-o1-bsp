@@ -472,7 +472,9 @@ DijunBufferProducerClient::DijunBufferProducerClient()
       has_custom_ops_(false),
       closing_(0u),
       attached_(0u),
-      ops_{}
+      ops_{},
+      mmap_hit_count_(0u),
+      mmap_miss_count_(0u)
 {
     pthread_mutex_init(&lock_, nullptr);
 #if !defined(DIJUN_HOST_UNITTEST)
@@ -503,10 +505,22 @@ void DijunBufferProducerClient::CloseSlotFds(struct DijunSurfaceBufferSlot &slot
     slot.in_use = false;
 }
 
+void DijunBufferProducerClient::CloseSlotEntry(CachedSlotEntry &ent)
+{
+    if (ent.mapped_ptr && ent.mapped_size > 0u) {
+        (void)munmap(ent.mapped_ptr, ent.mapped_size);
+        ent.mapped_ptr = nullptr;
+        ent.mapped_size = 0u;
+    }
+    ent.has_dmta = false;
+    ent.dmta_probed = false;
+    CloseSlotFds(ent.slot);
+}
+
 void DijunBufferProducerClient::ClearAllSlotsLocked()
 {
     for (size_t i = 0; i < slots_.size(); ++i) {
-        CloseSlotFds(slots_[i]);
+        CloseSlotEntry(slots_[i]);
     }
     slots_.clear();
 }
@@ -678,9 +692,9 @@ size_t DijunBufferProducerClient::CachedSlotCount() const
 bool DijunBufferProducerClient::FindCachedSlotLocked(uint32_t seq, struct DijunSurfaceBufferSlot *out) const
 {
     for (size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].in_use && slots_[i].sequence == seq) {
+        if (slots_[i].slot.in_use && slots_[i].slot.sequence == seq) {
             if (out) {
-                *out = slots_[i];
+                *out = slots_[i].slot;
             }
             return true;
         }
@@ -691,30 +705,90 @@ bool DijunBufferProducerClient::FindCachedSlotLocked(uint32_t seq, struct DijunS
 void DijunBufferProducerClient::UpsertCachedSlotLocked(const struct DijunSurfaceBufferSlot &slot)
 {
     for (size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].sequence == slot.sequence) {
-            CloseSlotFds(slots_[i]);
-            slots_[i] = slot;
-            slots_[i].in_use = true;
+        if (slots_[i].slot.sequence == slot.sequence) {
+            CloseSlotEntry(slots_[i]);
+            slots_[i].slot = slot;
+            slots_[i].slot.in_use = true;
             return;
         }
     }
     if (slots_.size() >= kMaxCachedSlots) {
-        CloseSlotFds(slots_[0]);
+        CloseSlotEntry(slots_[0]);
         slots_.erase(slots_.begin());
     }
-    slots_.push_back(slot);
-    slots_.back().in_use = true;
+    CachedSlotEntry ent{};
+    ent.slot = slot;
+    ent.slot.in_use = true;
+    slots_.push_back(std::move(ent));
 }
 
 void DijunBufferProducerClient::EraseCachedSlotLocked(uint32_t seq)
 {
     for (size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].sequence == seq) {
-            CloseSlotFds(slots_[i]);
+        if (slots_[i].slot.sequence == seq) {
+            CloseSlotEntry(slots_[i]);
             slots_.erase(slots_.begin() + static_cast<ptrdiff_t>(i));
             return;
         }
     }
+}
+
+uint64_t DijunBufferProducerClient::CachedMmapHits() const
+{
+    pthread_mutex_lock(&lock_);
+    uint64_t v = mmap_hit_count_;
+    pthread_mutex_unlock(&lock_);
+    return v;
+}
+
+uint64_t DijunBufferProducerClient::CachedMmapMisses() const
+{
+    pthread_mutex_lock(&lock_);
+    uint64_t v = mmap_miss_count_;
+    pthread_mutex_unlock(&lock_);
+    return v;
+}
+
+int DijunBufferProducerClient::EnsureSlotMappedLocked(CachedSlotEntry &ent)
+{
+    if (ent.mapped_ptr && ent.mapped_size > 0u) {
+        ++mmap_hit_count_;
+        return 0;
+    }
+    if (ent.slot.fd < 0) {
+        return -EINVAL;
+    }
+    struct stat st{};
+    size_t file_sz = 0u;
+    if (fstat(ent.slot.fd, &st) == 0 && st.st_size > 0) {
+        file_sz = static_cast<size_t>(st.st_size);
+    }
+    size_t slot_sz = (ent.slot.size > 0) ? static_cast<size_t>(ent.slot.size) : 0u;
+    /* Map full file_sz when it is page-aligned and >= slot_sz so a trailing 4096B 'DMTA'
+     * MetadataPage appended past slot.size stays accessible on the exact same cached mapping. */
+    size_t map_sz = (slot_sz > 0u) ? slot_sz : file_sz;
+    if (file_sz > 0u) {
+        if (file_sz < map_sz) {
+            map_sz = file_sz;
+        } else if (file_sz > map_sz && file_sz >= 8192u && (file_sz & 4095u) == 0u) {
+            map_sz = file_sz;
+        }
+    }
+    if (map_sz == 0u) {
+        return -EINVAL;
+    }
+    void *mapped = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, ent.slot.fd, 0);
+    if (mapped == MAP_FAILED) {
+        return -errno;
+    }
+    dma_sync(ent.slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ);
+    ent.has_dmta = HasDmtaTailHeader(static_cast<const uint8_t *>(mapped), map_sz);
+    dma_sync(ent.slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+    ent.mapped_ptr = mapped;
+    ent.mapped_size = map_sz;
+    ent.dmta_probed = true;
+    ++mmap_miss_count_;
+    return 0;
 }
 
 int32_t DijunBufferProducerClient::EnsureConnectedLocked()
@@ -1238,7 +1312,43 @@ int32_t DijunBufferProducerClient::Disconnect()
     return rc;
 }
 
-int DijunBufferProducerClient::WriteNv12FrameToSlot(
+static inline void SwapUvPairsFast(uint8_t *dst, const uint8_t *src, uint32_t uv_bytes)
+{
+    uint32_t x = 0u;
+    for (; x + 8u <= uv_bytes; x += 8u) {
+        uint64_t v = 0ULL;
+        memcpy(&v, src + x, sizeof(v));
+        v = ((v & 0x00FF00FF00FF00FFULL) << 8) | ((v >> 8) & 0x00FF00FF00FF00FFULL);
+        memcpy(dst + x, &v, sizeof(v));
+    }
+    for (; x + 1u < uv_bytes; x += 2u) {
+        dst[x] = src[x + 1u];
+        dst[x + 1u] = src[x];
+    }
+}
+
+static inline void SwapP010UvPairsFast(uint8_t *dst, const uint8_t *src, uint32_t uv_pairs)
+{
+    uint32_t px = 0u;
+    for (; px + 2u <= uv_pairs; px += 2u) {
+        const size_t off = static_cast<size_t>(px) * 4u;
+        uint64_t v = 0ULL;
+        memcpy(&v, src + off, sizeof(v));
+        v = ((v & 0x0000FFFF0000FFFFULL) << 16) | ((v >> 16) & 0x0000FFFF0000FFFFULL);
+        memcpy(dst + off, &v, sizeof(v));
+    }
+    for (; px < uv_pairs; ++px) {
+        const size_t off = static_cast<size_t>(px) * 4u;
+        uint32_t v = 0u;
+        memcpy(&v, src + off, sizeof(v));
+        v = (v << 16) | (v >> 16);
+        memcpy(dst + off, &v, sizeof(v));
+    }
+}
+
+static void WriteNv12PixelsToMapped(
+    uint8_t *dst,
+    size_t payload_limit,
     const struct DijunSurfaceBufferSlot &slot,
     const uint8_t *nv12_src,
     uint32_t src_w,
@@ -1246,33 +1356,6 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
     uint32_t src_stride,
     int32_t override_format)
 {
-    if (slot.fd < 0 || !nv12_src || src_w < 2u || src_h < 2u) {
-        return -EINVAL;
-    }
-
-    struct stat st{};
-    size_t file_sz = 0;
-    if (fstat(slot.fd, &st) == 0 && st.st_size > 0) {
-        file_sz = static_cast<size_t>(st.st_size);
-    }
-    size_t map_sz = (slot.size > 0) ? static_cast<size_t>(slot.size) : file_sz;
-    if (file_sz > 0 && map_sz > file_sz) {
-        map_sz = file_sz;
-    }
-    if (map_sz == 0) {
-        return -EINVAL;
-    }
-
-    void *mapped = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0);
-    if (mapped == MAP_FAILED) {
-        return -errno;
-    }
-
-    dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
-
-    uint8_t *dst = static_cast<uint8_t *>(mapped);
-    /* Preserve tail 4096B MetadataPage ('DMTA') so pixel writes can never clobber ColorSpace metadata */
-    const size_t payload_limit = HasDmtaTailHeader(dst, map_sz) ? (map_sz - 4096u) : map_sz;
     const int32_t fmt = NormalizeRequestPixelFormat((slot.format > 0) ? slot.format : override_format);
     const uint32_t dst_w = (slot.width > 0) ? static_cast<uint32_t>(slot.width) : src_w;
     const uint32_t dst_h = (slot.height > 0) ? static_cast<uint32_t>(slot.height) : src_h;
@@ -1363,20 +1446,26 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
             d_stride = dst_w;
         }
         const bool swap_uv = (fmt != DIJUN_PIXEL_FMT_YCBCR_420_SP);
-        for (uint32_t y = 0; y < copy_h; ++y) {
-            size_t row_off = static_cast<size_t>(y) * d_stride;
-            if (row_off + copy_w > payload_limit) {
-                break;
-            }
-            const uint8_t *s_row = nv12_src + static_cast<size_t>(y) * s_stride;
-            uint8_t *d_row = dst + row_off;
-            memcpy(d_row, s_row, copy_w);
-            /* R7: 填充 d_stride > copy_w 右侧步幅空洞，避免编码器 2048-stride 采样绿边，严格守住 payload_limit */
-            if (d_stride > copy_w && copy_w > 0u) {
-                size_t avail_row = payload_limit - row_off;
-                size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
-                if (fill_end > copy_w) {
-                    memset(d_row + copy_w, d_row[copy_w - 1u], fill_end - copy_w);
+        if (d_stride == s_stride && copy_w == d_stride &&
+            static_cast<size_t>(d_stride) * static_cast<size_t>(copy_h) <= payload_limit) {
+            /* Contiguous Y-plane fast memcpy when strides match */
+            memcpy(dst, nv12_src, static_cast<size_t>(d_stride) * static_cast<size_t>(copy_h));
+        } else {
+            for (uint32_t y = 0; y < copy_h; ++y) {
+                size_t row_off = static_cast<size_t>(y) * d_stride;
+                if (row_off + copy_w > payload_limit) {
+                    break;
+                }
+                const uint8_t *s_row = nv12_src + static_cast<size_t>(y) * s_stride;
+                uint8_t *d_row = dst + row_off;
+                memcpy(d_row, s_row, copy_w);
+                /* R7: 填充 d_stride > copy_w 右侧步幅空洞，避免编码器 2048-stride 采样绿边，严格守住 payload_limit */
+                if (d_stride > copy_w && copy_w > 0u) {
+                    size_t avail_row = payload_limit - row_off;
+                    size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
+                    if (fill_end > copy_w) {
+                        memset(d_row + copy_w, d_row[copy_w - 1u], fill_end - copy_w);
+                    }
                 }
             }
         }
@@ -1384,31 +1473,71 @@ int DijunBufferProducerClient::WriteNv12FrameToSlot(
         const size_t dst_uv_base = static_cast<size_t>(d_stride) * static_cast<size_t>(plane_h);
         const uint32_t uv_h = copy_h >> 1;
         const uint32_t uv_w = copy_w & ~1u;
-        for (uint32_t y = 0; y < uv_h; ++y) {
-            size_t row_off = dst_uv_base + static_cast<size_t>(y) * d_stride;
-            if (row_off + uv_w > payload_limit) {
-                break;
-            }
-            const uint8_t *s_uv = src_uv + static_cast<size_t>(y) * s_stride;
-            uint8_t *d_uv = dst + row_off;
-            if (!swap_uv) {
-                memcpy(d_uv, s_uv, uv_w);
-            } else {
-                for (uint32_t x = 0; x < uv_w; x += 2u) {
-                    d_uv[x] = s_uv[x + 1u];
-                    d_uv[x + 1u] = s_uv[x];
+        if (!swap_uv && d_stride == s_stride && uv_w == d_stride &&
+            dst_uv_base + static_cast<size_t>(d_stride) * static_cast<size_t>(uv_h) <= payload_limit) {
+            memcpy(dst + dst_uv_base, src_uv, static_cast<size_t>(d_stride) * static_cast<size_t>(uv_h));
+        } else {
+            for (uint32_t y = 0; y < uv_h; ++y) {
+                size_t row_off = dst_uv_base + static_cast<size_t>(y) * d_stride;
+                if (row_off + uv_w > payload_limit) {
+                    break;
                 }
-            }
-            if (d_stride > uv_w && uv_w >= 2u) {
-                size_t avail_row = payload_limit - row_off;
-                size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
-                for (size_t x = uv_w; x + 1u < fill_end; x += 2u) {
-                    d_uv[x] = d_uv[uv_w - 2u];
-                    d_uv[x + 1u] = d_uv[uv_w - 1u];
+                const uint8_t *s_uv = src_uv + static_cast<size_t>(y) * s_stride;
+                uint8_t *d_uv = dst + row_off;
+                if (!swap_uv) {
+                    memcpy(d_uv, s_uv, uv_w);
+                } else {
+                    SwapUvPairsFast(d_uv, s_uv, uv_w);
+                }
+                if (d_stride > uv_w && uv_w >= 2u) {
+                    size_t avail_row = payload_limit - row_off;
+                    size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
+                    for (size_t x = uv_w; x + 1u < fill_end; x += 2u) {
+                        d_uv[x] = d_uv[uv_w - 2u];
+                        d_uv[x + 1u] = d_uv[uv_w - 1u];
+                    }
                 }
             }
         }
     }
+}
+
+int DijunBufferProducerClient::WriteNv12FrameToSlot(
+    const struct DijunSurfaceBufferSlot &slot,
+    const uint8_t *nv12_src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride,
+    int32_t override_format)
+{
+    if (slot.fd < 0 || !nv12_src || src_w < 2u || src_h < 2u) {
+        return -EINVAL;
+    }
+
+    struct stat st{};
+    size_t file_sz = 0;
+    if (fstat(slot.fd, &st) == 0 && st.st_size > 0) {
+        file_sz = static_cast<size_t>(st.st_size);
+    }
+    size_t map_sz = (slot.size > 0) ? static_cast<size_t>(slot.size) : file_sz;
+    if (file_sz > 0 && map_sz > file_sz) {
+        map_sz = file_sz;
+    }
+    if (map_sz == 0) {
+        return -EINVAL;
+    }
+
+    void *mapped = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0);
+    if (mapped == MAP_FAILED) {
+        return -errno;
+    }
+
+    dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
+
+    uint8_t *dst = static_cast<uint8_t *>(mapped);
+    /* Preserve tail 4096B MetadataPage ('DMTA') so pixel writes can never clobber ColorSpace metadata */
+    const size_t payload_limit = HasDmtaTailHeader(dst, map_sz) ? (map_sz - 4096u) : map_sz;
+    WriteNv12PixelsToMapped(dst, payload_limit, slot, nv12_src, src_w, src_h, src_stride, override_format);
 
     dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
     munmap(mapped, map_sz);
@@ -1626,7 +1755,9 @@ bool DijunBufferProducerClient::ConvertP010ToNv12(
     return true;
 }
 
-int DijunBufferProducerClient::WriteP010FrameToSlot(
+static void WriteP010PixelsToMapped(
+    uint8_t *dst,
+    size_t payload_limit,
     const struct DijunSurfaceBufferSlot &slot,
     const uint8_t *p010_src,
     uint32_t src_w,
@@ -1635,33 +1766,6 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
     int32_t override_format,
     bool src_is_vu)
 {
-    if (slot.fd < 0 || !p010_src || src_w < 2u || src_h < 2u ||
-        src_w > 0x1FFFFFFFu || src_h > 0x1FFFFFFFu) {
-        return -EINVAL;
-    }
-
-    struct stat st{};
-    size_t file_sz = 0;
-    if (fstat(slot.fd, &st) == 0 && st.st_size > 0) {
-        file_sz = static_cast<size_t>(st.st_size);
-    }
-    size_t map_sz = (slot.size > 0) ? static_cast<size_t>(slot.size) : file_sz;
-    if (file_sz > 0 && map_sz > file_sz) {
-        map_sz = file_sz;
-    }
-    if (map_sz == 0) {
-        return -EINVAL;
-    }
-
-    void *mapped = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0);
-    if (mapped == MAP_FAILED) {
-        return -errno;
-    }
-
-    dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
-
-    uint8_t *dst = static_cast<uint8_t *>(mapped);
-    const size_t payload_limit = HasDmtaTailHeader(dst, map_sz) ? (map_sz - 4096u) : map_sz;
     const int32_t fmt = NormalizeRequestPixelFormat((slot.format > 0) ? slot.format : override_format);
     const uint32_t dst_w = (slot.width > 0) ? static_cast<uint32_t>(slot.width) : src_w;
     const uint32_t dst_h = (slot.height > 0) ? static_cast<uint32_t>(slot.height) : src_h;
@@ -1676,21 +1780,26 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
             d_stride = dst_w * 2u;
         }
         const size_t copy_row_b = static_cast<size_t>(copy_w) * 2u;
-        for (uint32_t y = 0; y < copy_h; ++y) {
-            const size_t row_off = static_cast<size_t>(y) * d_stride;
-            if (row_off + copy_row_b > payload_limit) {
-                break;
-            }
-            const uint8_t *s_row = p010_src + static_cast<size_t>(y) * s_stride_b;
-            uint8_t *d_row = dst + row_off;
-            memcpy(d_row, s_row, copy_row_b);
-            if (d_stride > copy_row_b && copy_w > 0u) {
-                uint16_t last_y = 0u;
-                memcpy(&last_y, d_row + copy_row_b - 2u, 2u);
-                const size_t avail_row = payload_limit - row_off;
-                const size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
-                for (size_t xb = copy_row_b; xb + 1u < fill_end; xb += 2u) {
-                    memcpy(d_row + xb, &last_y, 2u);
+        if (d_stride == s_stride_b && copy_row_b == d_stride &&
+            static_cast<size_t>(d_stride) * static_cast<size_t>(copy_h) <= payload_limit) {
+            memcpy(dst, p010_src, static_cast<size_t>(d_stride) * static_cast<size_t>(copy_h));
+        } else {
+            for (uint32_t y = 0; y < copy_h; ++y) {
+                const size_t row_off = static_cast<size_t>(y) * d_stride;
+                if (row_off + copy_row_b > payload_limit) {
+                    break;
+                }
+                const uint8_t *s_row = p010_src + static_cast<size_t>(y) * s_stride_b;
+                uint8_t *d_row = dst + row_off;
+                memcpy(d_row, s_row, copy_row_b);
+                if (d_stride > copy_row_b && copy_w > 0u) {
+                    uint16_t last_y = 0u;
+                    memcpy(&last_y, d_row + copy_row_b - 2u, 2u);
+                    const size_t avail_row = payload_limit - row_off;
+                    const size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
+                    for (size_t xb = copy_row_b; xb + 1u < fill_end; xb += 2u) {
+                        memcpy(d_row + xb, &last_y, 2u);
+                    }
                 }
             }
         }
@@ -1700,32 +1809,30 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
         const uint32_t uv_pairs = copy_w >> 1;
         const size_t uv_row_b = static_cast<size_t>(uv_pairs) * 4u;
         const bool swap_uv = ((fmt == DIJUN_PIXEL_FMT_YCRCB_P010) != src_is_vu);
-        for (uint32_t y = 0; y < uv_h; ++y) {
-            const size_t row_off = dst_uv_base + static_cast<size_t>(y) * d_stride;
-            if (row_off + uv_row_b > payload_limit) {
-                break;
-            }
-            const uint8_t *s_uv = src_uv + static_cast<size_t>(y) * s_stride_b;
-            uint8_t *d_uv = dst + row_off;
-            if (!swap_uv) {
-                memcpy(d_uv, s_uv, uv_row_b);
-            } else {
-                for (uint32_t px = 0; px < uv_pairs; ++px) {
-                    const size_t off = static_cast<size_t>(px) * 4u;
-                    uint16_t u16 = 0u, v16 = 0u;
-                    memcpy(&u16, s_uv + off, 2u);
-                    memcpy(&v16, s_uv + off + 2u, 2u);
-                    memcpy(d_uv + off, &v16, 2u);
-                    memcpy(d_uv + off + 2u, &u16, 2u);
+        if (!swap_uv && d_stride == s_stride_b && uv_row_b == d_stride &&
+            dst_uv_base + static_cast<size_t>(d_stride) * static_cast<size_t>(uv_h) <= payload_limit) {
+            memcpy(dst + dst_uv_base, src_uv, static_cast<size_t>(d_stride) * static_cast<size_t>(uv_h));
+        } else {
+            for (uint32_t y = 0; y < uv_h; ++y) {
+                const size_t row_off = dst_uv_base + static_cast<size_t>(y) * d_stride;
+                if (row_off + uv_row_b > payload_limit) {
+                    break;
                 }
-            }
-            if (d_stride > uv_row_b && uv_pairs > 0u) {
-                uint32_t last_pair = 0u;
-                memcpy(&last_pair, d_uv + uv_row_b - 4u, 4u);
-                const size_t avail_row = payload_limit - row_off;
-                const size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
-                for (size_t xb = uv_row_b; xb + 3u < fill_end; xb += 4u) {
-                    memcpy(d_uv + xb, &last_pair, 4u);
+                const uint8_t *s_uv = src_uv + static_cast<size_t>(y) * s_stride_b;
+                uint8_t *d_uv = dst + row_off;
+                if (!swap_uv) {
+                    memcpy(d_uv, s_uv, uv_row_b);
+                } else {
+                    SwapP010UvPairsFast(d_uv, s_uv, uv_pairs);
+                }
+                if (d_stride > uv_row_b && uv_pairs > 0u) {
+                    uint32_t last_pair = 0u;
+                    memcpy(&last_pair, d_uv + uv_row_b - 4u, 4u);
+                    const size_t avail_row = payload_limit - row_off;
+                    const size_t fill_end = (d_stride < avail_row) ? static_cast<size_t>(d_stride) : avail_row;
+                    for (size_t xb = uv_row_b; xb + 3u < fill_end; xb += 4u) {
+                        memcpy(d_uv + xb, &last_pair, 4u);
+                    }
                 }
             }
         }
@@ -1806,6 +1913,45 @@ int DijunBufferProducerClient::WriteP010FrameToSlot(
             pad_nv12_uv_tail(d_uv, uv_w, d_stride, payload_limit - row_off);
         }
     }
+}
+
+int DijunBufferProducerClient::WriteP010FrameToSlot(
+    const struct DijunSurfaceBufferSlot &slot,
+    const uint8_t *p010_src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride_bytes,
+    int32_t override_format,
+    bool src_is_vu)
+{
+    if (slot.fd < 0 || !p010_src || src_w < 2u || src_h < 2u ||
+        src_w > 0x1FFFFFFFu || src_h > 0x1FFFFFFFu) {
+        return -EINVAL;
+    }
+
+    struct stat st{};
+    size_t file_sz = 0;
+    if (fstat(slot.fd, &st) == 0 && st.st_size > 0) {
+        file_sz = static_cast<size_t>(st.st_size);
+    }
+    size_t map_sz = (slot.size > 0) ? static_cast<size_t>(slot.size) : file_sz;
+    if (file_sz > 0 && map_sz > file_sz) {
+        map_sz = file_sz;
+    }
+    if (map_sz == 0) {
+        return -EINVAL;
+    }
+
+    void *mapped = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0);
+    if (mapped == MAP_FAILED) {
+        return -errno;
+    }
+
+    dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
+
+    uint8_t *dst = static_cast<uint8_t *>(mapped);
+    const size_t payload_limit = HasDmtaTailHeader(dst, map_sz) ? (map_sz - 4096u) : map_sz;
+    WriteP010PixelsToMapped(dst, payload_limit, slot, p010_src, src_w, src_h, src_stride_bytes, override_format, src_is_vu);
 
     dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
     munmap(mapped, map_sz);
@@ -1850,39 +1996,16 @@ int DijunBufferProducerClient::WriteBlobToSlot(
     return 0;
 }
 
-int DijunBufferProducerClient::WriteColorSpaceMetaToSlot(
-    const struct DijunSurfaceBufferSlot &slot,
+static bool WriteDmtaColorSpaceToPage(
+    DmtaPage *page,
+    int32_t slot_format,
     int32_t color_gamut,
     int32_t dataspace_hint)
 {
-    if (slot.fd < 0) {
-        return -EINVAL;
-    }
-    struct stat st{};
-    size_t file_sz = 0;
-    if (fstat(slot.fd, &st) == 0 && st.st_size > 0) {
-        file_sz = static_cast<size_t>(st.st_size);
-    }
-    size_t tot = (file_sz >= 8192u && (file_sz & 4095u) == 0u)
-                     ? file_sz
-                     : ((slot.size >= 8192 && (slot.size & 4095) == 0) ? static_cast<size_t>(slot.size) : 0u);
-    if (tot == 0u) {
-        return 0; /* Slot without aligned tail MetadataPage */
-    }
-
-    const off_t tail_off = static_cast<off_t>(tot - 4096u);
-    void *mapped = mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, tail_off);
-    if (mapped == MAP_FAILED) {
-        return -errno;
-    }
-    dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
-
-    auto *page = static_cast<DmtaPage *>(mapped);
-    if (__atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) != kDmtaMagic ||
+    if (!page ||
+        __atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) != kDmtaMagic ||
         __atomic_load_n(&page->version, __ATOMIC_RELAXED) != kDmtaVersion) {
-        dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
-        munmap(mapped, 4096u);
-        return 0;
+        return false;
     }
 
     /* Map OHOS GraphicColorGamut / dataspace -> CM_ColorSpaceInfo + CM_ColorSpaceType + HDR Vivid DMTA v4 */
@@ -1894,7 +2017,7 @@ int DijunBufferProducerClient::WriteColorSpaceMetaToSlot(
     } cs_info = {1, 2, 3, 1}; /* CM_SRGB_FULL */
     uint32_t cs_type = 0x00230201u; /* 2294273 */
     uint32_t hdr_meta_type = 0u;    /* CM_HDR_METADATA_NONE */
-    const int32_t norm_slot_fmt = NormalizeRequestPixelFormat(slot.format);
+    const int32_t norm_slot_fmt = NormalizeRequestPixelFormat(slot_format);
     const bool is_p010_slot =
         (norm_slot_fmt == DIJUN_PIXEL_FMT_YCBCR_P010 || norm_slot_fmt == DIJUN_PIXEL_FMT_YCRCB_P010);
 
@@ -1959,9 +2082,139 @@ int DijunBufferProducerClient::WriteColorSpaceMetaToSlot(
     if (locked) {
         __atomic_store_n(&page->writeLock, 0u, __ATOMIC_RELEASE);
     }
+    return true;
+}
+
+int DijunBufferProducerClient::WriteColorSpaceMetaToSlot(
+    const struct DijunSurfaceBufferSlot &slot,
+    int32_t color_gamut,
+    int32_t dataspace_hint)
+{
+    if (slot.fd < 0) {
+        return -EINVAL;
+    }
+    struct stat st{};
+    size_t file_sz = 0;
+    if (fstat(slot.fd, &st) == 0 && st.st_size > 0) {
+        file_sz = static_cast<size_t>(st.st_size);
+    }
+    size_t tot = (file_sz >= 8192u && (file_sz & 4095u) == 0u)
+                     ? file_sz
+                     : ((slot.size >= 8192 && (slot.size & 4095) == 0) ? static_cast<size_t>(slot.size) : 0u);
+    if (tot == 0u) {
+        return 0; /* Slot without aligned tail MetadataPage */
+    }
+
+    const off_t tail_off = static_cast<off_t>(tot - 4096u);
+    void *mapped = mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, tail_off);
+    if (mapped == MAP_FAILED) {
+        return -errno;
+    }
+    dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
+
+    auto *page = static_cast<DmtaPage *>(mapped);
+    if (!WriteDmtaColorSpaceToPage(page, slot.format, color_gamut, dataspace_hint)) {
+        dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_READ);
+        munmap(mapped, 4096u);
+        return 0;
+    }
 
     dma_sync(slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
     munmap(mapped, 4096u);
+    return 0;
+}
+
+int DijunBufferProducerClient::WriteCachedNv12FrameAndMeta(
+    uint32_t seq,
+    const uint8_t *nv12_src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride,
+    int32_t override_format,
+    int32_t color_gamut,
+    int32_t dataspace_hint)
+{
+    if (!nv12_src || src_w < 2u || src_h < 2u) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&lock_);
+    CachedSlotEntry *ent = nullptr;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].slot.in_use && slots_[i].slot.sequence == seq) {
+            ent = &slots_[i];
+            break;
+        }
+    }
+    if (!ent || ent->slot.fd < 0) {
+        pthread_mutex_unlock(&lock_);
+        return -EAGAIN;
+    }
+    int mrc = EnsureSlotMappedLocked(*ent);
+    if (mrc != 0) {
+        pthread_mutex_unlock(&lock_);
+        return mrc;
+    }
+    uint8_t *dst = static_cast<uint8_t *>(ent->mapped_ptr);
+    size_t payload_limit = ent->has_dmta ? (ent->mapped_size - 4096u) : ent->mapped_size;
+    if (ent->slot.size > 0 && static_cast<size_t>(ent->slot.size) < payload_limit) {
+        payload_limit = static_cast<size_t>(ent->slot.size);
+    }
+    dma_sync(ent->slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
+    WriteNv12PixelsToMapped(dst, payload_limit, ent->slot, nv12_src, src_w, src_h, src_stride, override_format);
+    if (ent->has_dmta && ent->mapped_size >= 8192u) {
+        auto *page = reinterpret_cast<DmtaPage *>(dst + (ent->mapped_size - 4096u));
+        (void)WriteDmtaColorSpaceToPage(page, ent->slot.format, color_gamut, dataspace_hint);
+    }
+    dma_sync(ent->slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+    pthread_mutex_unlock(&lock_);
+    return 0;
+}
+
+int DijunBufferProducerClient::WriteCachedP010FrameAndMeta(
+    uint32_t seq,
+    const uint8_t *p010_src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride_bytes,
+    int32_t override_format,
+    bool src_is_vu,
+    int32_t color_gamut,
+    int32_t dataspace_hint)
+{
+    if (!p010_src || src_w < 2u || src_h < 2u || src_w > 0x1FFFFFFFu || src_h > 0x1FFFFFFFu) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&lock_);
+    CachedSlotEntry *ent = nullptr;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].slot.in_use && slots_[i].slot.sequence == seq) {
+            ent = &slots_[i];
+            break;
+        }
+    }
+    if (!ent || ent->slot.fd < 0) {
+        pthread_mutex_unlock(&lock_);
+        return -EAGAIN;
+    }
+    int mrc = EnsureSlotMappedLocked(*ent);
+    if (mrc != 0) {
+        pthread_mutex_unlock(&lock_);
+        return mrc;
+    }
+    uint8_t *dst = static_cast<uint8_t *>(ent->mapped_ptr);
+    size_t payload_limit = ent->has_dmta ? (ent->mapped_size - 4096u) : ent->mapped_size;
+    if (ent->slot.size > 0 && static_cast<size_t>(ent->slot.size) < payload_limit) {
+        payload_limit = static_cast<size_t>(ent->slot.size);
+    }
+    dma_sync(ent->slot.fd, DIJUN_DMA_BUF_SYNC_START | DIJUN_DMA_BUF_SYNC_READ | DIJUN_DMA_BUF_SYNC_WRITE);
+    WriteP010PixelsToMapped(
+        dst, payload_limit, ent->slot, p010_src, src_w, src_h, src_stride_bytes, override_format, src_is_vu);
+    if (ent->has_dmta && ent->mapped_size >= 8192u) {
+        auto *page = reinterpret_cast<DmtaPage *>(dst + (ent->mapped_size - 4096u));
+        (void)WriteDmtaColorSpaceToPage(page, ent->slot.format, color_gamut, dataspace_hint);
+    }
+    dma_sync(ent->slot.fd, DIJUN_DMA_BUF_SYNC_END | DIJUN_DMA_BUF_SYNC_WRITE);
+    pthread_mutex_unlock(&lock_);
     return 0;
 }
 
@@ -1975,6 +2228,11 @@ int32_t DijunBufferProducerClient::SubmitNv12Frame(
     int32_t *out_flush_format,
     const struct DijunPhotoExtraMeta *photo_meta)
 {
+    /* b000044 B44-2 (P1-3): 1D BLOB (eff_fmt=38) surfaces MUST go through SubmitBlobBytes()
+     * (height=1, align=4096); 2D RequestBuffer with PIXEL_FMT_BLOB causes IAllocator -5. */
+    if (cfg.format == DIJUN_PIXEL_FMT_BLOB) {
+        return -EINVAL;
+    }
     struct DijunSurfaceBufferSlot slot{};
     slot.fd = -1;
     int32_t rc = RequestBuffer(cfg, &slot);
@@ -1997,13 +2255,13 @@ int32_t DijunBufferProducerClient::SubmitNv12Frame(
         *out_flush_format = eff_fmt;
     }
 
-    int wrc = WriteNv12FrameToSlot(slot, nv12_src, src_w, src_h, src_stride, cfg.format);
+    const int32_t cs_hint = (photo_meta && photo_meta->color_space_dataspace != 0) ? photo_meta->color_space_dataspace : 0;
+    int wrc = WriteCachedNv12FrameAndMeta(
+        slot.sequence, nv12_src, src_w, src_h, src_stride, cfg.format, cfg.color_gamut, cs_hint);
     if (wrc != 0) {
         (void)CancelBuffer(slot.sequence);
         return wrc;
     }
-    const int32_t cs_hint = (photo_meta && photo_meta->color_space_dataspace != 0) ? photo_meta->color_space_dataspace : 0;
-    (void)WriteColorSpaceMetaToSlot(slot, cfg.color_gamut, cs_hint);
 
     const int32_t dw = (slot.width > 0) ? slot.width : static_cast<int32_t>(src_w);
     const int32_t dh = (slot.height > 0) ? slot.height : static_cast<int32_t>(src_h);
@@ -2081,18 +2339,18 @@ int32_t DijunBufferProducerClient::SubmitP010Frame(
         *out_flush_format = eff_fmt;
     }
 
-    int wrc = WriteP010FrameToSlot(slot, p010_src, src_w, src_h, src_stride_bytes, req_cfg.format, src_is_vu);
-    if (wrc != 0) {
-        (void)CancelBuffer(slot.sequence);
-        return wrc;
-    }
     const bool eff_is_p010 = (eff_fmt == DIJUN_PIXEL_FMT_YCBCR_P010 || eff_fmt == DIJUN_PIXEL_FMT_YCRCB_P010);
     const int32_t cs_hint =
         (photo_meta && photo_meta->color_space_dataspace != 0)
             ? photo_meta->color_space_dataspace
             : ((eff_is_p010 || req_cfg.color_gamut == 10) ? 0x00440504 : 0); /* CM_BT2020_HLG_LIMIT */
     const int32_t eff_gamut = req_cfg.color_gamut ? req_cfg.color_gamut : (eff_is_p010 ? 10 : 4);
-    (void)WriteColorSpaceMetaToSlot(slot, eff_gamut, cs_hint);
+    int wrc = WriteCachedP010FrameAndMeta(
+        slot.sequence, p010_src, src_w, src_h, src_stride_bytes, req_cfg.format, src_is_vu, eff_gamut, cs_hint);
+    if (wrc != 0) {
+        (void)CancelBuffer(slot.sequence);
+        return wrc;
+    }
 
     const int32_t dw = (slot.width > 0) ? slot.width : static_cast<int32_t>(src_w);
     const int32_t dh = (slot.height > 0) ? slot.height : static_cast<int32_t>(src_h);

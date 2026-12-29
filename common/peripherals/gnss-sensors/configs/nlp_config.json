@@ -4,7 +4,8 @@
   "allow_container_assist": false,
   "allow_public_api": true,
   "inject_agps_ref_loc": true,
-  "nlp_fallback_delay_ms": 4000,
+  "nlp_fallback_delay_ms": 60000,
+  "nlp_emit_hw_location": false,
   "tier2_min_interval_ms": 15000,
   "tier2_timeout_ms": 1200,
   "min_query_interval_ms": 15000,
@@ -35,10 +36,11 @@
   "active_scan_cooldown_ms": 60000,
   "active_scan_wait_ms": 1200,
   "backlight_path": "/sys/class/backlight/panel0-backlight/brightness",
-  "qepo_enabled": true,
+  "qepo_enabled": false,
   "qepo_interval_ms": 21600000,
-  "qepo_primary_url": "https://epodownload.mediatek.com/EPO.DAT",
-  "qepo_fallback_url": "https://epodownload.mediatek.com/EPO.DAT",
+  "qepo_primary_url": "https://tgepodownload.mediatek.com/QG_R.DAT?retryCount=0",
+  "qepo_fallback_url": "https://tepodownload.mediatek.com/QG_R.DAT?retryCount=2",
   "epo_output_path": "/data/vendor/gnss/EPO.DAT",
-  "epo_mirror_path": "/data/dijun-sidecar/data_vendor/gnss/EPO.DAT"
+  "epo_mirror_path": "/data/dijun-sidecar/data_vendor/gnss/EPO.DAT",
+  "epo_gps_mirror_path": "/data/vendor/gps/EPO.DAT"
 }

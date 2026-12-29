@@ -493,6 +493,7 @@ static void test_w49b_omx_4k60_p010_hdr_vivid_and_empty_eos(const char *sock_pat
 
     assert(comp->FillThisBuffer(hComp, out_hdrs[0]) == OMX_ErrorNone);
     assert(comp->FillThisBuffer(hComp, out_hdrs[1]) == OMX_ErrorNone);
+    assert(comp->FillThisBuffer(hComp, out_hdrs[2]) == OMX_ErrorNone);
 
     /* Attach DMTA v4 HDR Vivid to input DMA-BUF fd[0] without manually setting Main10! */
     struct stat sb;
@@ -523,18 +524,40 @@ static void test_w49b_omx_4k60_p010_hdr_vivid_and_empty_eos(const char *sock_pat
     pthread_mutex_unlock(&ctx.mu);
     assert(out_hdrs[0]->nFilledLen > 32u);
 
-    const uint8_t *bs_p = (const uint8_t *)mmap(NULL, out_hdrs[0]->nFilledLen, PROT_READ, MAP_SHARED, out_fds[0], 0);
-    assert(bs_p != MAP_FAILED);
+    uint8_t comb_au[65536];
+    size_t comb_len = 0u;
+    const uint8_t *bs_p0 = (const uint8_t *)mmap(NULL, out_hdrs[0]->nFilledLen, PROT_READ, MAP_SHARED, out_fds[0], 0);
+    assert(bs_p0 != MAP_FAILED);
+    assert(out_hdrs[0]->nFilledLen <= sizeof(comb_au));
+    memcpy(comb_au, bs_p0, out_hdrs[0]->nFilledLen);
+    comb_len = out_hdrs[0]->nFilledLen;
+    munmap((void *)(uintptr_t)bs_p0, out_hdrs[0]->nFilledLen);
+
+    /* Defect 1A (Mpeg4Muxer compat) emits standalone CODECCONFIG (VPS+SPS+PPS) first and
+     * delivers the CUVA HDR Vivid PREFIX_SEI + IDR slice in the immediately following buffer. */
+    if ((out_hdrs[0]->nFlags & OMX_BUFFERFLAG_CODECCONFIG) != 0u &&
+        (out_hdrs[0]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u) {
+        pthread_mutex_lock(&ctx.mu);
+        while (ctx.fbd_count < 2u) pthread_cond_wait(&ctx.cv, &ctx.mu);
+        pthread_mutex_unlock(&ctx.mu);
+        assert(out_hdrs[1]->nFilledLen > 0u);
+        assert(comb_len + out_hdrs[1]->nFilledLen <= sizeof(comb_au));
+        const uint8_t *bs_p1 = (const uint8_t *)mmap(NULL, out_hdrs[1]->nFilledLen, PROT_READ, MAP_SHARED, out_fds[1], 0);
+        assert(bs_p1 != MAP_FAILED);
+        memcpy(comb_au + comb_len, bs_p1, out_hdrs[1]->nFilledLen);
+        comb_len += out_hdrs[1]->nFilledLen;
+        munmap((void *)(uintptr_t)bs_p1, out_hdrs[1]->nFilledLen);
+    }
+
     struct dijun_vpu_bs_scan_info sc;
-    dijun_vpu_scan_bitstream(DIJUN_VPU_CODEC_HEVC, bs_p, out_hdrs[0]->nFilledLen, &sc);
+    dijun_vpu_scan_bitstream(DIJUN_VPU_CODEC_HEVC, comb_au, comb_len, &sc);
     assert(sc.bit_depth == 10u); /* Auto-switched to HEVC Main10! */
     assert(sc.vui_present == 1u && sc.color_primaries == 9u && sc.transfer_char == 18u && sc.matrix_coeffs == 9u);
     assert(sc.hdr_type == 2u && sc.cuva_len >= 6u);
     if (out_main10_au && out_main10_len) {
-        *out_main10_len = out_hdrs[0]->nFilledLen;
-        memcpy(out_main10_au, bs_p, out_hdrs[0]->nFilledLen);
+        *out_main10_len = comb_len;
+        memcpy(out_main10_au, comb_au, comb_len);
     }
-    munmap((void *)(uintptr_t)bs_p, out_hdrs[0]->nFilledLen);
 
     /* VPU-BUG-07: Send empty EOS buffer (nFilledLen == 0, OMX_BUFFERFLAG_EOS) -> MUST call drain_eos! */
     in_hdrs[1]->nOffset = 0u;
@@ -956,6 +979,7 @@ static void test_w49f_t2_async_lock_split_main10_portrait_zc_and_syncframe(const
         nanosleep(&slp5, NULL);
         uint64_t t0 = w49f_mono_us();
         assert(enc->FillThisBuffer(hEnc, out_h[1]) == OMX_ErrorNone);
+        assert(enc->FillThisBuffer(hEnc, out_h[2]) == OMX_ErrorNone);
         in_h[1]->nOffset = 0u;
         in_h[1]->nFilledLen = 640u * 192u * 3u / 2u;
         in_h[1]->nTimeStamp = 16666;
@@ -968,11 +992,21 @@ static void test_w49f_t2_async_lock_split_main10_portrait_zc_and_syncframe(const
         pthread_mutex_lock(&ctx.mu);
         while (ctx.fbd_count < 2u) pthread_cond_wait(&ctx.cv, &ctx.mu);
         pthread_mutex_unlock(&ctx.mu);
-        __atomic_store_n(&g_sim_hw_delay_us, 0u, __ATOMIC_RELEASE);
-
-        assert(__atomic_load_n(&g_spy_in_type, __ATOMIC_ACQUIRE) == DIJUN_VCENC_YUV420_PLANAR_10BIT_P010);
-        assert((out_h[0]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
-        assert((out_h[1]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u);
+        if ((out_h[0]->nFlags & OMX_BUFFERFLAG_CODECCONFIG) != 0u &&
+            (out_h[0]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u) {
+            pthread_mutex_lock(&ctx.mu);
+            while (ctx.fbd_count < 3u) pthread_cond_wait(&ctx.cv, &ctx.mu);
+            pthread_mutex_unlock(&ctx.mu);
+            __atomic_store_n(&g_sim_hw_delay_us, 0u, __ATOMIC_RELEASE);
+            assert(__atomic_load_n(&g_spy_in_type, __ATOMIC_ACQUIRE) == DIJUN_VCENC_YUV420_PLANAR_10BIT_P010);
+            assert((out_h[1]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
+            assert((out_h[2]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u);
+        } else {
+            __atomic_store_n(&g_sim_hw_delay_us, 0u, __ATOMIC_RELEASE);
+            assert(__atomic_load_n(&g_spy_in_type, __ATOMIC_ACQUIRE) == DIJUN_VCENC_YUV420_PLANAR_10BIT_P010);
+            assert((out_h[0]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) != 0u);
+            assert((out_h[1]->nFlags & OMX_BUFFERFLAG_SYNCFRAME) == 0u);
+        }
 
         assert(enc->SendCommand(hEnc, OMX_CommandStateSet, OMX_StateIdle, NULL) == OMX_ErrorNone);
         w49b_wait_state(&ctx, OMX_StateIdle);
@@ -1073,9 +1107,9 @@ static void test_w49f_t2_async_lock_split_main10_portrait_zc_and_syncframe(const
 
         __atomic_store_n(&g_mock_hdrs_coded_h_pad64, 1, __ATOMIC_RELEASE);
 
-        /* Frame 0: IDR + SpatialDap Vision NAL_UNSPEC62 RPU */
+        /* Frame 0: IDR + SpatialDap Vision Profile 8.1 single-layer NAL_UNSPEC62 RPU (vdr_prof=2) */
         static const uint8_t dyn_hdr_rpu_nal[] = {
-            0x00u, 0x00u, 0x00u, 0x01u, 0x7Cu, 0x01u, 0x19u, 0x08u, 0x09u, 0x0Au, 0x80u
+            0x00u, 0x00u, 0x00u, 0x01u, 0x7Cu, 0x01u, 0x19u, 0x08u, 0x09u, 0x12u, 0x80u
         };
         uint8_t au0[256], au1[256];
         size_t n0 = build_djv2_hevc_au(au0, pw, ph, 0, 0u, 0u, dyn_hdr_rpu_nal, sizeof(dyn_hdr_rpu_nal));

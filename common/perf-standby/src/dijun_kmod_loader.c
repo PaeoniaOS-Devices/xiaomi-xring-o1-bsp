@@ -20,14 +20,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -38,6 +42,28 @@
 #define __NR_finit_module 313
 #endif
 #endif
+
+#ifndef __NR_delete_module
+#if defined(__aarch64__)
+#define __NR_delete_module 106
+#elif defined(__x86_64__)
+#define __NR_delete_module 176
+#endif
+#endif
+
+#define DIJUN_XHEE2KVM_MOD_NAME      "xhee2kvm"
+#define DIJUN_XHEE2KVM_KO_FILE       "xhee2kvm.ko"
+#define DIJUN_XHEE2KVM_DEFAULT_DIR   "/vendor_dlkm/lib/modules"
+#define DIJUN_XHEE2KVM_PARAMS        "devname=xhee_kvm max_vcpus=1"
+#define DIJUN_XHEE2KVM_OP_RC_PARAM   "vendor.dijun.xhee2kvm.op_rc"
+#define DIJUN_PARAMSERVICE_SOCK      "/dev/unix/socket/paramservice"
+#define DIJUN_PARAM_IPC_TIMEOUT_MS   200U
+#define DIJUN_PARAM_MSG_SET_PARAM    0U
+#define DIJUN_PARAM_CONTENT_VALUE    1U
+#define DIJUN_PARAM_NAME_MAX         96U
+#define DIJUN_PARAM_MSG_BASE         112U
+#define DIJUN_PARAM_CONTENT_HDR      4U
+#define DIJUN_PARAM_RESP_MIN         116U
 
 struct kmod_spec {
     unsigned wave;
@@ -73,7 +99,7 @@ static const struct kmod_spec k_stage2_mods[] = {
     { 0, "hmdfs", "hmdfs.ko", "", KMOD_F_NONE },
     { 0, "dse", "dse.ko", "", KMOD_F_NONE },
     { 0, "flowctrl", "flowctrl.ko", "", KMOD_F_NONE },
-    { 0, "hwid", "hwid.ko", "hwid_value=0x90000 project=0x1", KMOD_F_NONE },
+    { 0, "hwid", "hwid.ko", "hwid_value=0x90000 project=0x1 hwversion=1.9.0 project_name=dijun", KMOD_F_NONE },
     { 0, "miev", "miev.ko", "", KMOD_F_NONE },
     { 0, "os_cpu_plat_common", "os_cpu_plat_common.ko", "", KMOD_F_NONE },
     { 0, "perf_actuator", "perf-actuator.ko", "", KMOD_F_NONE },
@@ -88,6 +114,9 @@ static const struct kmod_spec k_stage2_mods[] = {
     { 0, "dijun_hmos_xpm_codesign", "dijun_hmos_xpm_codesign.ko", "", KMOD_F_NONE },
     { 0, "dijun_hmos_sec_dlp", "dijun_hmos_sec_dlp.ko", "ced_scan_ms=0", KMOD_F_NONE },
     { 0, "dijun_hmos_exagear", "dijun_hmos_exagear.ko", "", KMOD_F_NONE },
+    { 0, "dijun_hmos_code_decrypt", "dijun_hmos_code_decrypt.ko", "", KMOD_F_NONE },
+    { 0, "dijun_hmos_ucollection", "dijun_hmos_ucollection.ko", "", KMOD_F_NONE },
+    { 0, "dijun_hmos_dubai", "dijun_hmos_dubai.ko", "", KMOD_F_NONE },
     { 0, "xring_smmu", "xring_smmu.ko", "", KMOD_F_NONE },
     { 0, "xring_usb_reset", "xring_usb_reset.ko", "", KMOD_F_NONE },
     { 0, "dijun_hmos_net_mem_qos", "dijun_hmos_net_mem_qos.ko", "", KMOD_F_NONE },
@@ -563,6 +592,7 @@ static bool find_ko_path(const char *sysroot, const char *mod_dir, const char *k
     return false;
 }
 
+__attribute__((unused))
 static void sanitize_firmware_path(const char *sysroot, bool dry_run)
 {
     if (dry_run) return;
@@ -611,6 +641,29 @@ static void kmod_set_test_finit_hook(kmod_finit_hook_fn fn, void *ud)
 {
     g_kmod_test_finit_hook = fn;
     g_kmod_test_finit_ud = ud;
+}
+
+typedef long (*kmod_delete_hook_fn)(const char *mod_name, unsigned int flags, void *ud);
+static kmod_delete_hook_fn g_kmod_test_delete_hook = NULL;
+static void *g_kmod_test_delete_ud = NULL;
+
+__attribute__((unused))
+static void kmod_set_test_delete_hook(kmod_delete_hook_fn fn, void *ud)
+{
+    g_kmod_test_delete_hook = fn;
+    g_kmod_test_delete_ud = ud;
+}
+
+typedef int (*kmod_param_set_hook_fn)(const char *sockpath, const char *key,
+                                      const char *val, void *ud);
+static kmod_param_set_hook_fn g_kmod_test_param_set_hook = NULL;
+static void *g_kmod_test_param_set_ud = NULL;
+
+__attribute__((unused))
+static void kmod_set_test_param_set_hook(kmod_param_set_hook_fn fn, void *ud)
+{
+    g_kmod_test_param_set_hook = fn;
+    g_kmod_test_param_set_ud = ud;
 }
 #endif
 
@@ -842,17 +895,154 @@ static void apply_wlan_param_file(const char *cfg_path,
     fclose(fp);
 }
 
-/* Resolve effective module parameters with strict whitelisted override support
- * for wlan_drv_gen4m_eap_6639 (cn_6ghz_ext=0|1, cn_fw_domain_us=0|1).
- * Reads <sysroot>/vendor/etc/wifi/wlan_kmod_params.conf first (available during early-fs
- * before /data is mounted), then overlays <sysroot>/data/vendor/dijun/wlan_kmod_params.conf.
- * Accepts both one-per-line and whitespace-separated modprobe syntax on regular non-symlink files. */
+static bool kmod_is_hwid_param_char(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static void kmod_parse_bootconfig_hwid_line(const char *line,
+                                            char *hwid_val, size_t hwid_cap,
+                                            char *hw_proj, size_t proj_cap,
+                                            char *hw_ver, size_t ver_cap,
+                                            char *hw_prod, size_t prod_cap)
+{
+    struct {
+        const char *key;
+        size_t key_len;
+        char *dst;
+        size_t cap;
+    } fields[] = {
+        { "androidboot.hwid_value",    sizeof("androidboot.hwid_value") - 1u,    hwid_val, hwid_cap },
+        { "androidboot.hwproject",     sizeof("androidboot.hwproject") - 1u,     hw_proj,  proj_cap },
+        { "androidboot.hwversion",     sizeof("androidboot.hwversion") - 1u,     hw_ver,   ver_cap  },
+        { "androidboot.hwproductname", sizeof("androidboot.hwproductname") - 1u, hw_prod,  prod_cap },
+    };
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '#' || *p == ';' || *p == '\r' || *p == '\n') return;
+
+    const char *key_end = p;
+    while (*key_end != '\0' && *key_end != ' ' && *key_end != '\t' &&
+           *key_end != '=' && *key_end != '\r' && *key_end != '\n') {
+        key_end++;
+    }
+    size_t key_len = (size_t)(key_end - p);
+    char *dst = NULL;
+    size_t dst_cap = 0u;
+    for (size_t i = 0u; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (key_len == fields[i].key_len && memcmp(p, fields[i].key, key_len) == 0) {
+            dst = fields[i].dst;
+            dst_cap = fields[i].cap;
+            break;
+        }
+    }
+    if (!dst || dst_cap == 0u) return;
+
+    p = key_end;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '=') return;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') return;
+
+    char tmp[32];
+    size_t out_n = 0u;
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        while (*p != '\0' && *p != q && *p != '\r' && *p != '\n') {
+            unsigned char c = (unsigned char)*p++;
+            if (!kmod_is_hwid_param_char(c) || out_n + 1u >= sizeof(tmp)) {
+                return; /* Fail-Closed on illegal characters or overlong value */
+            }
+            tmp[out_n++] = (char)c;
+        }
+        if (*p != q) return; /* Unterminated quote */
+        p++;
+    } else {
+        while (*p != '\0' && *p != ' ' && *p != '\t' &&
+               *p != '#' && *p != ';' && *p != '\r' && *p != '\n') {
+            unsigned char c = (unsigned char)*p++;
+            if (!kmod_is_hwid_param_char(c) || out_n + 1u >= sizeof(tmp)) {
+                return; /* Fail-Closed on illegal characters or overlong value */
+            }
+            tmp[out_n++] = (char)c;
+        }
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    if (*p == ';') {
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    }
+    if (*p != '\0' && *p != '#') {
+        return; /* Reject trailing garbage tokens on the same assignment */
+    }
+    if (out_n == 0u || out_n + 1u > dst_cap) return;
+    memcpy(dst, tmp, out_n);
+    dst[out_n] = '\0';
+}
+
+static const char *kmod_resolve_hwid_params(const char *sysroot, const char *def,
+                                            char *out_buf, size_t cap)
+{
+    char hwid_val[32] = "0x90000";
+    char hw_proj[32]  = "0x1";
+    char hw_ver[32]   = "1.9.0";
+    char hw_prod[32]  = "dijun";
+
+    char bc_path[512];
+    if (kmod_join_sysroot_checked(bc_path, sizeof(bc_path), sysroot, "/proc/bootconfig")) {
+        int bfd = open(bc_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (bfd >= 0) {
+            struct stat bst;
+            if (fstat(bfd, &bst) == 0 && S_ISREG(bst.st_mode)) {
+                FILE *fp = fdopen(bfd, "r");
+                if (fp) {
+                    char line[1024];
+                    size_t llen = 0u;
+                    bool saw_nul = false;
+                    bool truncated = false;
+                    while (kmod_read_line_bounded(fp, line, sizeof(line), &llen, &saw_nul, &truncated)) {
+                        if (saw_nul || truncated) continue;
+                        kmod_parse_bootconfig_hwid_line(line,
+                                                        hwid_val, sizeof(hwid_val),
+                                                        hw_proj, sizeof(hw_proj),
+                                                        hw_ver, sizeof(hw_ver),
+                                                        hw_prod, sizeof(hw_prod));
+                    }
+                    fclose(fp);
+                } else {
+                    close(bfd);
+                }
+            } else {
+                close(bfd);
+            }
+        }
+    }
+
+    int n = snprintf(out_buf, cap, "hwid_value=%s project=%s hwversion=%s project_name=%s",
+                     hwid_val, hw_proj, hw_ver, hw_prod);
+    if (n <= 0 || (size_t)n >= cap) {
+        return def;
+    }
+    return out_buf;
+}
+
+/* Resolve effective module parameters with strict whitelisted override support:
+ *   - hwid: parses <sysroot>/proc/bootconfig for androidboot.{hwid_value,hwproject,
+ *     hwversion,hwproductname} into strict 4-param string (never injects hwc/hwlevel).
+ *   - wlan_drv_gen4m_eap_6639: cn_6ghz_ext=0|1, cn_fw_domain_us=0|1 from early-fs & /data. */
 static const char *kmod_resolve_params(const char *sysroot, const struct kmod_spec *sp,
                                        char *out_buf, size_t cap)
 {
     const char *def = (sp && sp->params) ? sp->params : "";
-    if (!sp || !out_buf || cap == 0 ||
-        strcmp(sp->mod_name, "wlan_drv_gen4m_eap_6639") != 0) {
+    if (!sp || !out_buf || cap == 0) {
+        return def;
+    }
+    if (strcmp(sp->mod_name, "hwid") == 0) {
+        return kmod_resolve_hwid_params(sysroot, def, out_buf, cap);
+    }
+    if (strcmp(sp->mod_name, "wlan_drv_gen4m_eap_6639") != 0) {
         return def;
     }
     unsigned cn_6ghz_ext = 1u;
@@ -948,7 +1138,7 @@ static void load_one_spec(struct loader_ctx *ctx, const struct kmod_spec *sp)
         pthread_mutex_unlock(&ctx->mu);
         return;
     }
-    char param_buf[128];
+    char param_buf[256];
     const char *eff_params = kmod_resolve_params(ctx->sysroot, sp, param_buf, sizeof(param_buf));
     errno = 0;
     long rc;
@@ -997,6 +1187,7 @@ static void load_one_spec(struct loader_ctx *ctx, const struct kmod_spec *sp)
     pthread_mutex_unlock(&ctx->mu);
 }
 
+__attribute__((unused))
 static void *wave_worker(void *arg)
 {
     struct loader_ctx *ctx = (struct loader_ctx *)arg;
@@ -1015,6 +1206,7 @@ static void *wave_worker(void *arg)
     return NULL;
 }
 
+__attribute__((unused))
 static int write_ready_marker(const char *path, const struct loader_ctx *ctx)
 {
     if (!path || !path[0]) return 0;
@@ -1068,6 +1260,413 @@ static bool kmod_ko_filename_valid(const char *kf)
     return true;
 }
 
+static void kmod_put16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8u) & 0xffu);
+}
+
+static void kmod_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8u) & 0xffu);
+    p[2] = (uint8_t)((v >> 16u) & 0xffu);
+    p[3] = (uint8_t)((v >> 24u) & 0xffu);
+}
+
+static uint32_t kmod_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) |
+           ((uint32_t)p[3] << 24u);
+}
+
+static uint64_t kmod_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int kmod_poll_fd_deadline(int fd, short events, uint64_t deadline_ms)
+{
+    for (;;) {
+        uint64_t now = kmod_monotonic_ms();
+        int rem = (now < deadline_ms) ? (int)(deadline_ms - now) : 0;
+        if (rem <= 0) return -ETIMEDOUT;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = events;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, rem);
+        if (rc > 0) return 0;
+        if (rc == 0) return -ETIMEDOUT;
+        if (errno != EINTR) return -errno;
+    }
+}
+
+/* Pure-C11 OHOS paramservice SET_PARAM client (matching dijun_wmt_init.c wire protocol:
+ * 112B ParamMessage base + 4B ParamMsgContent hdr + 4B-aligned NUL value -> 116B resp). */
+__attribute__((unused))
+static int kmod_paramservice_set_uds_id(const char *sockpath,
+                                        const char *key,
+                                        const char *val,
+                                        uint32_t msg_id)
+{
+    if (!sockpath || sockpath[0] != '/' || !key || !val) return -EINVAL;
+    if (msg_id == 0u) msg_id = 1u;
+    size_t klen = strlen(key);
+    size_t vlen = strlen(val);
+    if (klen == 0u || klen >= DIJUN_PARAM_NAME_MAX || vlen >= 96u) return -EINVAL;
+
+    size_t need = DIJUN_PARAM_MSG_BASE + DIJUN_PARAM_CONTENT_HDR + ((vlen + 1u + 3u) & ~3u);
+    uint8_t msg[256];
+    uint8_t rsp[256];
+    if (need > sizeof(msg)) return -ENAMETOOLONG;
+    memset(msg, 0, need);
+    memset(rsp, 0, sizeof(rsp));
+
+    kmod_put32(msg + 0u, DIJUN_PARAM_MSG_SET_PARAM);
+    kmod_put32(msg + 4u, (uint32_t)need);
+    kmod_put32(msg + 8u, msg_id);
+    memcpy(msg + 12u, key, klen);
+    msg[DIJUN_PARAM_MSG_BASE] = (uint8_t)DIJUN_PARAM_CONTENT_VALUE;
+    msg[DIJUN_PARAM_MSG_BASE + 1u] = 0u;
+    kmod_put16(msg + DIJUN_PARAM_MSG_BASE + 2u, (uint16_t)(vlen + 1u));
+    memcpy(msg + DIJUN_PARAM_MSG_BASE + DIJUN_PARAM_CONTENT_HDR, val, vlen);
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    size_t slen = strlen(sockpath);
+    if (slen >= sizeof(sa.sun_path)) return -ENAMETOOLONG;
+    memcpy(sa.sun_path, sockpath, slen + 1u);
+
+    uint64_t deadline_ms = kmod_monotonic_ms() + (uint64_t)DIJUN_PARAM_IPC_TIMEOUT_MS;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -errno;
+
+    socklen_t salen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + slen + 1u);
+    for (;;) {
+        if (connect(fd, (const struct sockaddr *)&sa, salen) == 0) break;
+        int err = errno;
+        if (err == EINTR) {
+            if (kmod_monotonic_ms() >= deadline_ms) {
+                close(fd);
+                return -ETIMEDOUT;
+            }
+            continue;
+        }
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            /* Linux AF_UNIX SOCK_NONBLOCK connect() returns EAGAIN when peer
+             * listen backlog is full and leaves the socket unconnected; retry
+             * connect() with bounded backoff until deadline (never poll+break
+             * or getsockopt). */
+            uint64_t now = kmod_monotonic_ms();
+            if (now >= deadline_ms) {
+                close(fd);
+                return -ETIMEDOUT;
+            }
+            uint64_t rem = deadline_ms - now;
+            uint64_t wait_ms = (rem < 2ULL) ? rem : 2ULL;
+            struct timespec ts;
+            ts.tv_sec = (time_t)(wait_ms / 1000ULL);
+            ts.tv_nsec = (long)((wait_ms % 1000ULL) * 1000000ULL);
+            (void)nanosleep(&ts, NULL);
+            continue;
+        }
+        close(fd);
+        return -err;
+    }
+
+    size_t sent = 0u;
+    while (sent < need) {
+        int pr = kmod_poll_fd_deadline(fd, POLLOUT, deadline_ms);
+        if (pr != 0) {
+            close(fd);
+            return pr;
+        }
+        ssize_t w = send(fd, msg + sent, need - sent, MSG_NOSIGNAL);
+        if (w > 0) {
+            sent += (size_t)w;
+        } else if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            int e = (w < 0) ? -errno : -EIO;
+            close(fd);
+            return e;
+        }
+    }
+
+    size_t got = 0u;
+    while (got < DIJUN_PARAM_RESP_MIN) {
+        int pr = kmod_poll_fd_deadline(fd, POLLIN, deadline_ms);
+        if (pr != 0) {
+            close(fd);
+            return pr;
+        }
+        ssize_t z = recv(fd, rsp + got, sizeof(rsp) - got, 0);
+        if (z > 0) {
+            got += (size_t)z;
+        } else if (z == 0) {
+            break;
+        } else if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        } else {
+            int e = -errno;
+            close(fd);
+            return e;
+        }
+    }
+    close(fd);
+    if (got < DIJUN_PARAM_RESP_MIN) return -EPROTO;
+    uint32_t rsp_type = kmod_get32(rsp + 0u);
+    uint32_t rsp_id = kmod_get32(rsp + 8u);
+    if (rsp_type != DIJUN_PARAM_MSG_SET_PARAM || rsp_id != msg_id) return -EPROTO;
+    uint32_t ret = kmod_get32(rsp + DIJUN_PARAM_MSG_BASE);
+    return (ret == 0u) ? 0 : -EIO;
+}
+
+__attribute__((unused))
+static int kmod_paramservice_set_uds(const char *sockpath, const char *key, const char *val)
+{
+    static uint32_t s_msg_id = 0u;
+    uint32_t id = __atomic_add_fetch(&s_msg_id, 1u, __ATOMIC_RELAXED);
+    if (id == 0u) id = __atomic_add_fetch(&s_msg_id, 1u, __ATOMIC_RELAXED);
+    return kmod_paramservice_set_uds_id(sockpath, key, val, id);
+}
+
+static bool kmod_path_is_safe_dir(const char *p, bool allow_empty)
+{
+    if (!p || !p[0]) return allow_empty;
+    if (p[0] != '/') return false;
+    const char *s = p;
+    while (*s != '\0') {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20u || c == 0x7fu) return false;
+        if (*s == '/') {
+            s++;
+            continue;
+        }
+        const char *seg = s;
+        while (*s != '\0' && *s != '/') {
+            c = (unsigned char)*s;
+            if (c < 0x20u || c == 0x7fu) return false;
+            s++;
+        }
+        size_t slen = (size_t)(s - seg);
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int kmod_report_xhee2kvm_op_rc(const char *sysroot, bool dry_run, const char *op_rc)
+{
+    if (dry_run || !op_rc || !op_rc[0]) return 0;
+    char sock_path[512];
+    if (!kmod_join_sysroot_checked(sock_path, sizeof(sock_path), sysroot, DIJUN_PARAMSERVICE_SOCK)) {
+        return -ENAMETOOLONG;
+    }
+#ifdef DIJUN_KMOD_LOADER_UNIT_TEST
+    if (g_kmod_test_param_set_hook != NULL) {
+        return g_kmod_test_param_set_hook(sock_path, DIJUN_XHEE2KVM_OP_RC_PARAM,
+                                          op_rc, g_kmod_test_param_set_ud);
+    }
+#endif
+    return kmod_paramservice_set_uds(sock_path, DIJUN_XHEE2KVM_OP_RC_PARAM, op_rc);
+}
+
+static bool kmod_build_xhee2kvm_path(const char *sysroot, const char *mod_dir,
+                                     char *out_path, size_t cap)
+{
+    if (!out_path || cap == 0u) return false;
+    out_path[0] = '\0';
+    if (!kmod_path_is_safe_dir(sysroot, true)) return false;
+
+    if (mod_dir && mod_dir[0]) {
+        if (!kmod_path_is_safe_dir(mod_dir, false)) return false;
+        size_t mlen = strlen(mod_dir);
+        while (mlen > 1u && mod_dir[mlen - 1u] == '/') mlen--;
+        if (mlen > (size_t)INT_MAX) return false;
+        int n = (mlen == 1u && mod_dir[0] == '/')
+            ? snprintf(out_path, cap, "/%s", DIJUN_XHEE2KVM_KO_FILE)
+            : snprintf(out_path, cap, "%.*s/%s", (int)mlen, mod_dir, DIJUN_XHEE2KVM_KO_FILE);
+        if (n <= 0 || (size_t)n >= cap) {
+            out_path[0] = '\0';
+            return false;
+        }
+        return true;
+    }
+
+    return kmod_join_sysroot_checked(
+        out_path, cap, sysroot, DIJUN_XHEE2KVM_DEFAULT_DIR "/" DIJUN_XHEE2KVM_KO_FILE);
+}
+
+__attribute__((unused))
+static int kmod_xhee2kvm_load(const char *sysroot, const char *mod_dir, bool dry_run)
+{
+    char ko_path[512];
+    if (!kmod_build_xhee2kvm_path(sysroot, mod_dir, ko_path, sizeof(ko_path))) {
+        if (kmod_path_is_safe_dir(sysroot, true)) {
+            (void)kmod_report_xhee2kvm_op_rc(sysroot, dry_run, "fail");
+        }
+        fprintf(stderr, "DIJUN_XHEE2KVM_LOAD=FAIL_BAD_PATH\n");
+        return 2;
+    }
+
+    if (kmod_is_live(sysroot, DIJUN_XHEE2KVM_MOD_NAME)) {
+        if (dry_run) {
+            printf("DIJUN_XHEE2KVM_LOAD=ALREADY_LOADED mod=%s op_rc_ipc=dry_run\n",
+                   DIJUN_XHEE2KVM_MOD_NAME);
+            return 0;
+        }
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "ok");
+        printf("DIJUN_XHEE2KVM_LOAD=ALREADY_LOADED mod=%s op_rc_ipc=%d\n",
+               DIJUN_XHEE2KVM_MOD_NAME, prc);
+        return 0;
+    }
+
+    int fd = open(ko_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        int oerr = errno;
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, dry_run, "fail");
+        fprintf(stderr, "DIJUN_XHEE2KVM_LOAD=FAIL_OPEN path=%s errno=%d op_rc_ipc=%d\n",
+                ko_path, oerr, prc);
+        return 1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4) {
+        close(fd);
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, dry_run, "fail");
+        fprintf(stderr, "DIJUN_XHEE2KVM_LOAD=FAIL_NOT_REG path=%s op_rc_ipc=%d\n",
+                ko_path, prc);
+        return 1;
+    }
+
+    unsigned char hdr[4] = {0};
+    size_t got = 0u;
+    unsigned eintr_cnt = 0u;
+    while (got < sizeof(hdr)) {
+        ssize_t r = pread(fd, hdr + got, sizeof(hdr) - got, (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR && eintr_cnt < 8u) {
+                eintr_cnt++;
+                continue;
+            }
+            break;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    if (got != sizeof(hdr) ||
+        hdr[0] != 0x7fu || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') {
+        close(fd);
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, dry_run, "fail");
+        fprintf(stderr, "DIJUN_XHEE2KVM_LOAD=FAIL_BAD_ELF path=%s op_rc_ipc=%d\n",
+                ko_path, prc);
+        return 1;
+    }
+
+    if (dry_run) {
+        close(fd);
+        printf("DIJUN_XHEE2KVM_LOAD=DRY_RUN path=%s params=\"%s\"\n",
+               ko_path, DIJUN_XHEE2KVM_PARAMS);
+        return 0;
+    }
+
+    errno = 0;
+    long rc;
+#ifdef DIJUN_KMOD_LOADER_UNIT_TEST
+    if (g_kmod_test_finit_hook != NULL) {
+        rc = g_kmod_test_finit_hook(fd, ko_path, DIJUN_XHEE2KVM_MOD_NAME,
+                                    DIJUN_XHEE2KVM_PARAMS, g_kmod_test_finit_ud);
+    } else {
+        rc = syscall((long)__NR_finit_module, (long)fd, DIJUN_XHEE2KVM_PARAMS, 0L);
+    }
+#else
+    rc = syscall((long)__NR_finit_module, (long)fd, DIJUN_XHEE2KVM_PARAMS, 0L);
+#endif
+    int err = (rc < 0) ? errno : 0;
+    close(fd);
+
+    if (rc == 0) {
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "ok");
+        printf("DIJUN_XHEE2KVM_LOAD=OK path=%s params=\"%s\" op_rc_ipc=%d\n",
+               ko_path, DIJUN_XHEE2KVM_PARAMS, prc);
+        return 0;
+    }
+    if (err == EEXIST || kmod_is_live(sysroot, DIJUN_XHEE2KVM_MOD_NAME)) {
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "ok");
+        printf("DIJUN_XHEE2KVM_LOAD=ALREADY_LOADED path=%s op_rc_ipc=%d\n", ko_path, prc);
+        return 0;
+    }
+    int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "fail");
+    fprintf(stderr, "DIJUN_XHEE2KVM_LOAD=FAIL path=%s errno=%d op_rc_ipc=%d\n",
+            ko_path, err, prc);
+    return 1;
+}
+
+__attribute__((unused))
+static int kmod_xhee2kvm_unload(const char *sysroot, bool dry_run)
+{
+    if (!kmod_path_is_safe_dir(sysroot, true)) {
+        fprintf(stderr, "DIJUN_XHEE2KVM_UNLOAD=FAIL_BAD_PATH\n");
+        return 2;
+    }
+
+    if (dry_run) {
+        if (!kmod_is_live(sysroot, DIJUN_XHEE2KVM_MOD_NAME)) {
+            printf("DIJUN_XHEE2KVM_UNLOAD=DRY_RUN_ALREADY_UNLOADED mod=%s\n",
+                   DIJUN_XHEE2KVM_MOD_NAME);
+        } else {
+            printf("DIJUN_XHEE2KVM_UNLOAD=DRY_RUN mod=%s flags=O_NONBLOCK\n",
+                   DIJUN_XHEE2KVM_MOD_NAME);
+        }
+        return 0;
+    }
+
+    errno = 0;
+    long rc;
+#ifdef DIJUN_KMOD_LOADER_UNIT_TEST
+    if (g_kmod_test_delete_hook != NULL) {
+        rc = g_kmod_test_delete_hook(DIJUN_XHEE2KVM_MOD_NAME, (unsigned int)O_NONBLOCK,
+                                     g_kmod_test_delete_ud);
+    } else {
+        rc = syscall((long)__NR_delete_module, DIJUN_XHEE2KVM_MOD_NAME, (long)O_NONBLOCK);
+    }
+#else
+    rc = syscall((long)__NR_delete_module, DIJUN_XHEE2KVM_MOD_NAME, (long)O_NONBLOCK);
+#endif
+    int err = (rc < 0) ? errno : 0;
+
+    if (rc == 0) {
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "ok");
+        printf("DIJUN_XHEE2KVM_UNLOAD=OK mod=%s op_rc_ipc=%d\n",
+               DIJUN_XHEE2KVM_MOD_NAME, prc);
+        return 0;
+    }
+    if (err == ENOENT) {
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "ok");
+        printf("DIJUN_XHEE2KVM_UNLOAD=ALREADY_UNLOADED mod=%s op_rc_ipc=%d\n",
+               DIJUN_XHEE2KVM_MOD_NAME, prc);
+        return 0;
+    }
+    if (err == EBUSY || err == EAGAIN || err == EWOULDBLOCK) {
+        int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "busy");
+        fprintf(stderr, "DIJUN_XHEE2KVM_UNLOAD=BUSY mod=%s errno=%d op_rc_ipc=%d\n",
+                DIJUN_XHEE2KVM_MOD_NAME, err, prc);
+        return 1;
+    }
+    int prc = kmod_report_xhee2kvm_op_rc(sysroot, false, "fail");
+    fprintf(stderr, "DIJUN_XHEE2KVM_UNLOAD=FAIL mod=%s errno=%d op_rc_ipc=%d\n",
+            DIJUN_XHEE2KVM_MOD_NAME, err, prc);
+    return 1;
+}
+
 static int run_blacklist_selftest(void)
 {
     const char *bad[] = {
@@ -1101,6 +1700,10 @@ static int run_blacklist_selftest(void)
         if (strcmp(ni, "xring_xhci_hcd") == 0 || strcmp(nkf, "xring_xhci_hcd") == 0) {
             fprintf(stderr, "BLACKLIST_SELFTEST_FAIL: xring_xhci_hcd forbidden in stage2 table\n");
             return 3;
+        }
+        if (strcmp(ni, DIJUN_XHEE2KVM_MOD_NAME) == 0 || strcmp(nkf, DIJUN_XHEE2KVM_MOD_NAME) == 0) {
+            fprintf(stderr, "BLACKLIST_SELFTEST_FAIL: xhee2kvm forbidden in stage2 table (AUTOLOAD=0)\n");
+            return 15;
         }
         if (i > 0 && k_stage2_mods[i].wave < k_stage2_mods[i - 1].wave) {
             fprintf(stderr, "BLACKLIST_SELFTEST_FAIL: non-monotonic wave at %s\n",
@@ -1147,6 +1750,10 @@ static int run_blacklist_selftest(void)
                 fprintf(stderr, "BLACKLIST_SELFTEST_FAIL: late_otg duplicate module %s\n", lni);
                 return 12;
             }
+        }
+        if (strcmp(lni, DIJUN_XHEE2KVM_MOD_NAME) == 0 || strcmp(lnkf, DIJUN_XHEE2KVM_MOD_NAME) == 0) {
+            fprintf(stderr, "BLACKLIST_SELFTEST_FAIL: xhee2kvm forbidden in late_otg table (AUTOLOAD=0)\n");
+            return 16;
         }
         if (strcmp(lni, "xring_xhci_hcd") == 0) saw_late_xhci = true;
     }
@@ -1254,9 +1861,14 @@ int main(int argc, char **argv)
     const char *sysroot = "/";
     const char *mod_dir = "";
     const char *ready_file = "";
+    const char *check_mod_arg = NULL;
+    bool mod_dir_seen = false;
     bool dry_run = false;
     bool list_only = false;
     bool late_otg = false;
+    bool xhee2kvm_load = false;
+    bool xhee2kvm_unload = false;
+    bool test_blacklist = false;
     unsigned jobs = 4;
 
     for (int i = 1; i < argc; i++) {
@@ -1266,8 +1878,10 @@ int main(int argc, char **argv)
             sysroot = argv[i] + 10;
         } else if (strcmp(argv[i], "--mod-dir") == 0 && i + 1 < argc) {
             mod_dir = argv[++i];
+            mod_dir_seen = true;
         } else if (strncmp(argv[i], "--mod-dir=", 10) == 0) {
             mod_dir = argv[i] + 10;
+            mod_dir_seen = true;
         } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
             ready_file = argv[++i];
         } else if (strncmp(argv[i], "--ready-file=", 13) == 0) {
@@ -1284,21 +1898,50 @@ int main(int argc, char **argv)
             list_only = true;
         } else if (strcmp(argv[i], "--late-otg") == 0) {
             late_otg = true;
+        } else if (strcmp(argv[i], "--xhee2kvm-load") == 0) {
+            xhee2kvm_load = true;
+        } else if (strcmp(argv[i], "--xhee2kvm-unload") == 0) {
+            xhee2kvm_unload = true;
         } else if (strcmp(argv[i], "--test-blacklist") == 0) {
-            return run_blacklist_selftest();
+            test_blacklist = true;
         } else if ((strcmp(argv[i], "--check-mod") == 0 || strcmp(argv[i], "--force-load") == 0) &&
                    i + 1 < argc) {
-            const char *m = argv[++i];
-            if (kmod_is_blacklisted(m)) {
-                fprintf(stderr, "KMOD_BLACKLIST_BLOCKED=%s\n", m);
-                return 99;
-            }
-            printf("KMOD_ALLOWED=%s\n", m);
-            return 0;
+            check_mod_arg = argv[++i];
         } else {
             fprintf(stderr, "dijun_kmod_loader: unknown arg: %s\n", argv[i]);
             return 2;
         }
+    }
+
+    if (xhee2kvm_load && xhee2kvm_unload) {
+        fprintf(stderr, "dijun_kmod_loader: --xhee2kvm-load and --xhee2kvm-unload are mutually exclusive\n");
+        return 2;
+    }
+    if ((xhee2kvm_load || xhee2kvm_unload) &&
+        (late_otg || list_only || test_blacklist || check_mod_arg != NULL)) {
+        fprintf(stderr, "dijun_kmod_loader: --xhee2kvm-{load,unload} cannot be combined with other mode flags\n");
+        return 2;
+    }
+    if (xhee2kvm_unload && mod_dir_seen) {
+        fprintf(stderr, "dijun_kmod_loader: --mod-dir is not allowed with --xhee2kvm-unload\n");
+        return 2;
+    }
+    if (test_blacklist) {
+        return run_blacklist_selftest();
+    }
+    if (check_mod_arg != NULL) {
+        if (kmod_is_blacklisted(check_mod_arg)) {
+            fprintf(stderr, "KMOD_BLACKLIST_BLOCKED=%s\n", check_mod_arg);
+            return 99;
+        }
+        printf("KMOD_ALLOWED=%s\n", check_mod_arg);
+        return 0;
+    }
+    if (xhee2kvm_load) {
+        return kmod_xhee2kvm_load(sysroot, mod_dir, dry_run);
+    }
+    if (xhee2kvm_unload) {
+        return kmod_xhee2kvm_unload(sysroot, dry_run);
     }
 
     const struct kmod_spec *table = late_otg ? k_late_otg_mods : k_stage2_mods;
@@ -1307,7 +1950,7 @@ int main(int argc, char **argv)
         : (sizeof(k_stage2_mods) / sizeof(k_stage2_mods[0]));
     if (list_only) {
         for (size_t i = 0; i < total; i++) {
-            char pbuf[128];
+            char pbuf[256];
             const char *ep = kmod_resolve_params(sysroot, &table[i], pbuf, sizeof(pbuf));
             printf("%u\t%s\t%s\t%s\n", table[i].wave,
                    table[i].mod_name, table[i].ko_file,
