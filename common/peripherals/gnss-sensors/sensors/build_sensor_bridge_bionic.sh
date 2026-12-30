@@ -11,7 +11,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NDK_BIN="${NDK_BIN:-${ANDROID_NDK_HOME:-$HOME/.local/share/androidsdk/android-ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin}"
+NDK_BIN="${NDK_BIN:-${ANDROID_NDK_HOME:-/opt/android-ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin}"
 BIONIC_CXX="${BIONIC_CXX:-$NDK_BIN/aarch64-linux-android35-clang++}"
 LLVM_STRIP="${LLVM_STRIP:-$NDK_BIN/llvm-strip}"
 LLVM_READELF="${LLVM_READELF:-$(command -v llvm-readelf || echo "$NDK_BIN/llvm-readelf")}"

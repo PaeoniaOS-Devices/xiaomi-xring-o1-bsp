@@ -51,7 +51,7 @@ VPU_LIB_SRCS = sorted(
     if p.name not in ("ohos_crt_start.c", "xring_vpu_vcmd_ctl_main.c")
 )
 
-OHOS_CLANG_ROOT = HOME / "paeonia-toolchains/llvm"
+OHOS_CLANG_ROOT = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
 READELF = OHOS_CLANG_ROOT / "bin/llvm-readelf"
 OBJDUMP = OHOS_CLANG_ROOT / "bin/llvm-objdump"
 HOST_CC = "clang"

@@ -2,7 +2,7 @@
 # Standalone static zero-dependency ARM64 tinymix for dijun (b000029 Track-3).
 # Runs on HarmonyOS musl shell, Sidecar Bionic chroot, OmniSU root, and Recovery.
 
-NDK_BIN    ?= $(HOME)/.local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
+NDK_BIN    ?= $(if $(ANDROID_NDK_HOME),$(ANDROID_NDK_HOME),/opt/android-ndk)/toolchains/llvm/prebuilt/linux-x86_64/bin
 BIONIC_CC  ?= $(NDK_BIN)/aarch64-linux-android35-clang
 LLVM_STRIP ?= $(NDK_BIN)/llvm-strip
 BUILD_DIR  ?= build

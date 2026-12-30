@@ -28,18 +28,18 @@ MAIN_WS = Path(
 )
 HBASE = MAIN_WS / "local-build"
 
-LLVM_ROOT = HOME / "paeonia-toolchains/llvm"
+LLVM_ROOT = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
 LLVM_BIN = LLVM_ROOT / "bin"
 LLVM_CLANG = LLVM_BIN / "clang"
 LLVM_STRIP = LLVM_BIN / "llvm-strip"
 LLVM_READELF = LLVM_BIN / "llvm-readelf"
 LLVM_NM = LLVM_BIN / "llvm-nm"
 CLANG_INC = str(LLVM_ROOT / "lib/clang/18/include")
-MUSL_INCLUDE = HOME / "uniohos-sysroot/aarch64-linux-musl/include"
+MUSL_INCLUDE = (Path(os.environ.get("PAEONIA_SYSROOT", "").strip() or "/opt/ohos-sysroot") / "aarch64-linux-musl/include")
 DONOR_SYSROOT = HBASE / "vblank-source-closure/local-byof-sysroot"
 RUNTIME_LIBC = DONOR_SYSROOT / "libc.so"
 
-NDK_BIN = HOME / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_BIN = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin")
 NDK_CLANG35 = NDK_BIN / "aarch64-linux-android35-clang"
 NDK_CLANG37 = NDK_BIN / "aarch64-linux-android37-clang"
 NDK_STRIP = NDK_BIN / "llvm-strip"

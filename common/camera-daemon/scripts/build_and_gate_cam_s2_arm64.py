@@ -27,7 +27,7 @@ HOME = Path.home().resolve()
 MAIN_WS = Path(os.environ.get("DIJUN_MAIN_WS", str(HOME / "uniohos-workspace")))
 HBASE = MAIN_WS / "local-build"
 
-OHOS_ROOT = HOME / "paeonia-toolchains/llvm"
+OHOS_ROOT = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
 OHOS_CC = OHOS_ROOT / "bin/clang"
 OHOS_CXX = OHOS_ROOT / "bin/clang++"
 OHOS_NM = OHOS_ROOT / "bin/llvm-nm"
@@ -36,41 +36,41 @@ OHOS_STRIP = OHOS_ROOT / "bin/llvm-strip"
 OHOS_CLANG_INC = OHOS_ROOT / "lib/clang/18/include"
 OHOS_CXX_INC = OHOS_ROOT / "include/c++/v1"
 OHOS_BUILTINS = OHOS_ROOT / "lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a"
-MUSL_INC = HOME / "uniohos-sysroot/aarch64-linux-musl/include"
-UPSTREAM_CPP_CONFIG = HOME / "uniohos-deps/ohos-headers/compat/platform/platform_cpp_config.h"
+MUSL_INC = (Path(os.environ.get("PAEONIA_SYSROOT", "").strip() or "/opt/ohos-sysroot") / "aarch64-linux-musl/include")
+UPSTREAM_CPP_CONFIG = (Path(os.environ.get("PAEONIA_OHOS_DEPS", "").strip() or "/opt/ohos-deps") / "ohos-headers/compat/platform/platform_cpp_config.h")
 
 CAM_SYSROOT = HBASE / "phase2-ril-codec-camera-20261118/local-byof/system/sysroot"
 CAM_VND = HBASE / "phase2-ril-codec-camera-20261118/local-byof/system/vendor/lib64"
 UA_FALLBACK_INC = HBASE / "w43-p0-fp-security-20261126/src/ua_include"
 HDF_HDI_INC = next(
-    p for p in (
-        HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/hdi",
+    (p for p in (
+        (Path(os.environ.get("PAEONIA_OHOS_DEPS", "").strip() or "/opt/ohos-deps") / "ohos-foundation/drivers_hdf_core/interfaces/inner_api/hdi"),
         UA_FALLBACK_INC,
     ) if (p / "hdi_base.h").is_file()
-)
+), UA_FALLBACK_INC)
 HDF_UTILS_INC = next(
-    p for p in (
-        HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/utils",
+    (p for p in (
+        (Path(os.environ.get("PAEONIA_OHOS_DEPS", "").strip() or "/opt/ohos-deps") / "ohos-foundation/drivers_hdf_core/interfaces/inner_api/utils"),
         UA_FALLBACK_INC,
     ) if (p / "hdf_base.h").is_file()
-)
+), UA_FALLBACK_INC)
 OH_IPC_INC = next(
-    p for p in (
-        HOME / "uniohos-deps/ohos-ipc/ipc/interfaces/innerkits/ipc_core/include",
+    (p for p in (
+        (Path(os.environ.get("PAEONIA_OHOS_DEPS", "").strip() or "/opt/ohos-deps") / "ohos-ipc/ipc/interfaces/innerkits/ipc_core/include"),
         UA_FALLBACK_INC,
     ) if (p / "iremote_broker.h").is_file()
-)
+), UA_FALLBACK_INC)
 CAM_LIBSURFACE = next(
-    p for p in (
+    (p for p in (
         HBASE / "w38-cam-flash-ae-20261124/cam_ae_ref/work/ref115/libsurface.z.so",
         HBASE / "cam-profile-ref/cam_ref/work/ref115/libsurface.z.so",
         HBASE / "gpu-bridge-followup/scratch/m90-bins/libsurface.z.so",
     ) if p.is_file()
-)
+), CAM_SYSROOT / "libsurface.z.so")
 DONOR_MUSL_130 = HOME / ".cache/paeonia-tmp/r8_r10_3b_mitee_find/r8r9_extracted/ld-musl-aarch64.so.1"
 V17_INTERPOSE_SYM = "_ZN4OHOS3HDI6Camera4V1_714CameraHostStub15OnRemoteRequestEjRNS_13MessageParcelES5_RNS_13MessageOptionE"
 
-NDK_BIN = HOME / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_BIN = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin")
 BIONIC_CXX = NDK_BIN / "aarch64-linux-android35-clang++"
 
 

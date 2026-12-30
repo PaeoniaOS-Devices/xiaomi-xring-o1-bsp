@@ -41,7 +41,7 @@ IDL_GEN = P2_ROOT / "idl-gen"
 BASELINE_SO = REPO_ROOT / "local-build/w49f-t5-loc-nfc-fp-chg-20261130/out/libbattery_interface_service_2.0.z.so"
 TMP_CACHE = HOME / ".cache/paeonia-tmp"
 
-LLVM_ROOT = HOME / "paeonia-toolchains/llvm"
+LLVM_ROOT = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
 LLVM_BIN = LLVM_ROOT / "bin"
 CLANG = LLVM_BIN / "clang"
 CLANGXX = LLVM_BIN / "clang++"
@@ -49,7 +49,7 @@ READELF = LLVM_BIN / "llvm-readelf"
 OBJDUMP = LLVM_BIN / "llvm-objdump"
 LLVM_STRIP = LLVM_BIN / "llvm-strip"
 CXX_HEADERS = LLVM_ROOT / "include/c++/v1"
-MUSL_INCLUDE = HOME / "uniohos-sysroot/aarch64-linux-musl/include"
+MUSL_INCLUDE = (Path(os.environ.get("PAEONIA_SYSROOT", "").strip() or "/opt/ohos-sysroot") / "aarch64-linux-musl/include")
 HOST_CC = Path(shutil.which("clang") or "/usr/bin/clang")
 HOST_CXX = Path(shutil.which("clang++") or "/usr/bin/clang++")
 

@@ -16,14 +16,14 @@ KEEP_WORK="${DIJUN_BT_KEEP_WORK:-0}"
 BASE_OUT="$WS_ROOT/local-build"
 DONOR_LIB="${DIJUN_DONOR_MUSL_DIR:-$BASE_OUT/vblank-source-closure/local-byof-sysroot}"
 
-NDK_CLANG="${DIJUN_NDK_CLANG:-${HOME}/.local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang}"
-CLANG_BIN="${DIJUN_UNIOHOS_LLVM_BIN:-${HOME}/paeonia-toolchains/llvm/bin}"
+NDK_CLANG="${DIJUN_NDK_CLANG:-${ANDROID_NDK_HOME:-/opt/android-ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang}"
+CLANG_BIN="${DIJUN_UNIOHOS_LLVM_BIN:-${PAEONIA_LLVM_ROOT:-/opt/ohos-llvm}/bin}"
 OHOS_CC="$CLANG_BIN/clang"
 LLVM_STRIP="$CLANG_BIN/llvm-strip"
 
-MUSL_INC="${UNIOHOS_MUSL_INC:-${HOME}/uniohos-sysroot/aarch64-linux-musl/include}"
-CLANG_INC="${DIJUN_CLANG_INC:-${HOME}/paeonia-toolchains/llvm/lib/clang/18/include}"
-BUILTINS="${DIJUN_BUILTINS:-${HOME}/paeonia-toolchains/llvm/lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
+MUSL_INC="${UNIOHOS_MUSL_INC:-${PAEONIA_SYSROOT:-/opt/ohos-sysroot}/aarch64-linux-musl/include}"
+CLANG_INC="${DIJUN_CLANG_INC:-${PAEONIA_LLVM_ROOT:-/opt/ohos-llvm}/lib/clang/18/include}"
+BUILTINS="${DIJUN_BUILTINS:-${PAEONIA_LLVM_ROOT:-/opt/ohos-llvm}/lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a}"
 HOST_CC="${DIJUN_HOST_CC:-/usr/bin/clang}"
 
 for _req in "$NDK_CLANG" "$OHOS_CC" "$LLVM_STRIP" "$DONOR_LIB/ld-musl-aarch64.so.1" "$BUILTINS" "$HOST_CC"; do

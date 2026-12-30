@@ -49,7 +49,7 @@ def parse_sidecar_ld_config_from_source(sidecar_init_c: Path) -> dict[str, list[
 
 def _find_nm_tool() -> str:
     for cand in (
-        Path.home() / "paeonia-toolchains/llvm/bin/llvm-nm",
+        (Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm") / "bin/llvm-nm"),
         Path("/usr/bin/llvm-nm"),
         Path("/usr/bin/nm"),
     ):

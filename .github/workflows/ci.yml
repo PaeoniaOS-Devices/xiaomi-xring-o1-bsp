@@ -1,3 +1,6 @@
+# CI Scope — Verifies: hygiene, shell/Python syntax checks, and bench-suite host C11 unit tests.
+# CI Scope — Does NOT verify: subsystem ARM64 cross-builds requiring external OHOS/NDK toolchains, flashing, or on-device hardware validation.
+
 name: xiaomi-xring-o1-bsp Hygiene & Static Gate
 
 on:
