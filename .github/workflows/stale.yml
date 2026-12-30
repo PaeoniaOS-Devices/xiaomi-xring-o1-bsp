@@ -1,3 +1,6 @@
+# CI Scope — Verifies: scheduled stale issue and PR lifecycle labeling via PaeoniaOS/.github reusable-stale.yml.
+# CI Scope — Does NOT verify: source builds, unit tests, security hygiene gates, or on-device hardware behavior.
+
 name: Stale Issue & PR Lifecycle
 
 on:

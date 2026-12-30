@@ -102,8 +102,8 @@ DUMP_EROFS = _resolve_optional_pair(
     if (WS_ROOT is not None and (WS_ROOT / "uniohos-tools/erofs-utils/bin/dump.erofs").is_file())
     else (Path(_which_dump) if _which_dump else None),
 )
-LLVM_OBJDUMP = Path.home() / "paeonia-toolchains/llvm/bin/llvm-objdump"
-LLVM_READELF = Path.home() / "paeonia-toolchains/llvm/bin/llvm-readelf"
+LLVM_OBJDUMP = Path(os.environ.get("PAEONIA_LLVM_BIN", "").strip() or "/opt/ohos-llvm/bin") / "llvm-objdump"
+LLVM_READELF = Path(os.environ.get("PAEONIA_LLVM_BIN", "").strip() or "/opt/ohos-llvm/bin") / "llvm-readelf"
 
 R2_ORIG_SHA256 = "595fba79b69930cf9e0a0a029e53674b7da7df5ffcea7a3af86a3a9a5a2f3b68"
 R2_PATCHED_SHA256 = "572baf8c1220707491df5b61305ffb4ce339e789eae3d16f37158b22a1c2ba4d"

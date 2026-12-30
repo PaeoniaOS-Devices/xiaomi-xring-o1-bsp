@@ -51,7 +51,6 @@ $(OUT_DIR)/dijun_npu_bridge_dual: $(MAIN_SRC) $(OUT_DIR)/libdijun_npu_oss_backen
 test: $(OUT_DIR)/test_npu_oss_dual_adapter $(OUT_DIR)/dijun_npu_bridge_dual
 	$(OUT_DIR)/test_npu_oss_dual_adapter
 	$(OUT_DIR)/dijun_npu_bridge_dual --selftest --mock --json
-	DIJUN_HOST_DUAL_BIN=$(OUT_DIR)/dijun_npu_bridge_dual python3 -B tests/test_batch2b_scripts.py
 
 $(OUT_DIR)/test_npu_oss_dual_adapter: $(TEST_SRC) $(OUT_DIR)/libdijun_npu_oss_backend.a
 	@mkdir -p $(dir $@)

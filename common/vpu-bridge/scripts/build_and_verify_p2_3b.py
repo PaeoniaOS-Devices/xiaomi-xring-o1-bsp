@@ -56,14 +56,14 @@ KERNEL_UAPI_DIR = next(
     None,
 )
 
-OHOS_CLANG_ROOT = HOME / "paeonia-toolchains/llvm"
+OHOS_CLANG_ROOT = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
 OHOS_CC = OHOS_CLANG_ROOT / "bin/clang"
 READELF = OHOS_CLANG_ROOT / "bin/llvm-readelf"
 OBJDUMP = OHOS_CLANG_ROOT / "bin/llvm-objdump"
 LLVM_NM = OHOS_CLANG_ROOT / "bin/llvm-nm"
 OHOS_CLANG_INC = OHOS_CLANG_ROOT / "lib/clang/18/include"
 OHOS_BUILTINS = OHOS_CLANG_ROOT / "lib/clang/18/lib/linux/aarch64-unknown-linux-musl/lib/linux/libclang_rt.builtins-aarch64.a"
-MUSL_INC = HOME / "uniohos-sysroot/aarch64-linux-musl/include"
+MUSL_INC = (Path(os.environ.get("PAEONIA_SYSROOT", "").strip() or "/opt/ohos-sysroot") / "aarch64-linux-musl/include")
 HMOS_MUSL_SO = next(
     (
         p / "local-build/phase2-ril-codec-camera-20261118/local-byof/system/sysroot/ld-musl-aarch64.so.1"

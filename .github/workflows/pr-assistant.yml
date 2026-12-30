@@ -1,3 +1,6 @@
+# CI Scope — Verifies: PR compliance metadata and triage automation via PaeoniaOS/.github reusable-pr-assistant.yml.
+# CI Scope — Does NOT verify: source builds, unit tests, kernel/BSP compilation, or on-device hardware behavior.
+
 name: PR Compliance & Triage Assistant
 
 on:

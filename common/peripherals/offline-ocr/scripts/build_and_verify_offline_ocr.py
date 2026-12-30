@@ -185,7 +185,7 @@ def detect_ndk_bin(explicit: Path | None) -> Path:
         v = os.environ.get(env_k)
         if v:
             cands.append(Path(v) / "toolchains/llvm/prebuilt/linux-x86_64/bin")
-    for base in (HOME / ".local/share/androidsdk", Path("/opt")):
+    for base in (Path(os.environ.get("ANDROID_SDK_ROOT", "").strip() or "/opt/android-sdk"), Path("/opt")):
         if base.is_dir():
             for d in sorted(base.glob("android-ndk*"), reverse=True):
                 cands.append(d / "toolchains/llvm/prebuilt/linux-x86_64/bin")

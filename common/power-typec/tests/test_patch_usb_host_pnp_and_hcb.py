@@ -29,7 +29,7 @@ def _resolve_ws_root() -> Path:
 WS_ROOT = _resolve_ws_root()
 DUMP_EROFS = WS_ROOT / "tools/erofs-utils-1.9.4/dump.erofs"
 VENDOR_IMG = WS_ROOT / "local-build/mainline-final-release-20261206/images/vendor_b.img"
-_CLANG_OBJDUMP = Path.home() / "paeonia-toolchains/llvm/bin/llvm-objdump"
+_CLANG_OBJDUMP = (Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm") / "bin/llvm-objdump")
 _SYS_OBJDUMP = shutil.which("llvm-objdump")
 LLVM_OBJDUMP = _CLANG_OBJDUMP if _CLANG_OBJDUMP.is_file() else (Path(_SYS_OBJDUMP) if _SYS_OBJDUMP else _CLANG_OBJDUMP)
 

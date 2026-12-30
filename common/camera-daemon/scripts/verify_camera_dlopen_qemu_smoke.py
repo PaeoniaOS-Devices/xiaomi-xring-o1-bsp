@@ -51,7 +51,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import extract_and_pack_camera_mivi_erofs as packer  # noqa: E402
 
 HOME = Path.home().resolve()
-NDK_BIN = HOME / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+NDK_BIN = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin")
 
 # Audited offline-hardware .init_array constructors encountered ONLY AFTER Bionic linker64
 # succeeds Phase 1 (find_libraries + namespace check) and Phase 2 (RTLD_NOW full symbol

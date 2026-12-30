@@ -13,7 +13,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LLVM_ROOT="${OHOS_LLVM_ROOT:-$HOME/paeonia-toolchains/llvm}"
+LLVM_ROOT="${OHOS_LLVM_ROOT:-${PAEONIA_LLVM_ROOT:-/opt/ohos-llvm}}"
 CLANGXX="${OHOS_CLANGXX:-$LLVM_ROOT/bin/clang++}"
 LLVM_STRIP="${LLVM_STRIP:-$LLVM_ROOT/bin/llvm-strip}"
 LLVM_READELF="${LLVM_READELF:-$(command -v llvm-readelf || echo "$LLVM_ROOT/bin/llvm-readelf")}"

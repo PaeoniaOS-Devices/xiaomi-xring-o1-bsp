@@ -63,7 +63,7 @@ def find_repo_root(start: Path) -> Path:
 
 REPO = find_repo_root(DELIV)
 
-LLVM_ROOT = configured_path("UNIOHOS_LLVM_ROOT", HOME / "paeonia-toolchains/llvm")
+LLVM_ROOT = configured_path("PAEONIA_LLVM_ROOT", Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm"))
 LLVM_BIN = LLVM_ROOT / "bin"
 OHOS_CC = LLVM_BIN / "clang"
 READELF = Path(shutil.which("readelf") or str(LLVM_BIN / "llvm-readelf"))
@@ -77,7 +77,7 @@ if not OHOS_BUILTINS.exists():
 
 MUSL_INC = configured_path(
     "UNIOHOS_MUSL_INC",
-    HOME / "uniohos-sysroot/aarch64-linux-musl/include",
+    (Path(os.environ.get("PAEONIA_SYSROOT", "").strip() or "/opt/ohos-sysroot") / "aarch64-linux-musl/include"),
 )
 HMOS_LIBC = configured_path(
     "DIJUN_HMOS_LIBC",

@@ -41,7 +41,7 @@ BUILD_ROOT = Path(
 ).resolve()
 
 CLANG_ROOT = Path(
-    os.environ.get("DIJUN_OHOS_CLANG_ROOT", str(HOME / "paeonia-toolchains/llvm"))
+    os.environ.get("DIJUN_OHOS_CLANG_ROOT", str(Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")))
 )
 OHOS_CLANG = CLANG_ROOT / "bin/clang"
 OHOS_READELF = CLANG_ROOT / "bin/llvm-readelf"

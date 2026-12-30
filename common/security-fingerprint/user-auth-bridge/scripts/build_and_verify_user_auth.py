@@ -42,10 +42,10 @@ W43_VDI_INC = W43_ROOT / "src/hmos_vdi/include"
 W43_UA_INC = W43_ROOT / "src/ua_include"
 VDI_SYSROOT = HMOS_BASE / "phase2-mitee-huks-biometrics-20261118/work/donor115/sysroot"
 BASELINE_SO = HMOS_BASE / "w49g-t5-fp-selinux-20261130/out/libuser_auth_interface_service_4.1.z.so"
-HDF_HDI_INC = HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/hdi"
-HDF_UTILS_INC = HOME / "uniohos-deps/ohos-foundation/drivers_hdf_core/interfaces/inner_api/utils"
+HDF_HDI_INC = (Path(os.environ.get("PAEONIA_OHOS_DEPS", "").strip() or "/opt/ohos-deps") / "ohos-foundation/drivers_hdf_core/interfaces/inner_api/hdi")
+HDF_UTILS_INC = (Path(os.environ.get("PAEONIA_OHOS_DEPS", "").strip() or "/opt/ohos-deps") / "ohos-foundation/drivers_hdf_core/interfaces/inner_api/utils")
 
-LLVM_ROOT = HOME / "paeonia-toolchains/llvm"
+LLVM_ROOT = Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm")
 LLVM_BIN = LLVM_ROOT / "bin"
 OHOS_CXX = LLVM_BIN / "clang++"
 LLVM_STRIP = LLVM_BIN / "llvm-strip"
@@ -53,7 +53,7 @@ READELF = LLVM_BIN / "llvm-readelf"
 OBJDUMP = LLVM_BIN / "llvm-objdump"
 NM = LLVM_BIN / "llvm-nm"
 CXX_INC = LLVM_ROOT / "include/c++/v1"
-MUSL_INC = HOME / "uniohos-sysroot/aarch64-linux-musl/include"
+MUSL_INC = (Path(os.environ.get("PAEONIA_SYSROOT", "").strip() or "/opt/ohos-sysroot") / "aarch64-linux-musl/include")
 
 BUILTINS_AARCH64 = LLVM_ROOT / "lib/clang/18/lib/linux/libclang_rt.builtins-aarch64.a"
 if not BUILTINS_AARCH64.is_file():

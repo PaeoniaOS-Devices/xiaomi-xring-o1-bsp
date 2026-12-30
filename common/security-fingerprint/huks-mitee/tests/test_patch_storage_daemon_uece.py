@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline regression & adversarial test suite for P0-2 storage_daemon::UnlockUece patcher."""
 from __future__ import annotations
+import os
 
 import importlib.util
 import shutil
@@ -27,7 +28,7 @@ def _resolve_ws_root() -> Path:
 WS_ROOT = _resolve_ws_root()
 DUMP_EROFS = WS_ROOT / "tools/erofs-utils-1.9.4/dump.erofs"
 SYSTEM_IMG = WS_ROOT / "local-build/mainline-final-release-20261206/images/system_b.img"
-LLVM_OBJDUMP = Path.home() / "paeonia-toolchains/llvm/bin/llvm-objdump"
+LLVM_OBJDUMP = (Path(os.environ.get("PAEONIA_LLVM_ROOT", "").strip() or "/opt/ohos-llvm") / "bin/llvm-objdump")
 
 
 def load_tool():

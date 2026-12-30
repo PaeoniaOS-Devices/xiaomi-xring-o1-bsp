@@ -24,7 +24,7 @@ BT_DIR = PROD_ROOT / ".build_tmp"
 
 BASE_VB_R11 = HMOS_BASE / "w49g-r11-vb-f2fs-fsck-20261130/out/vendor_boot_b_v21_r11.img"
 VB_SIZE = 100663296
-NDK_CLANG35 = Path.home() / ".local/share/androidsdk/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+NDK_CLANG35 = (Path(os.environ.get("ANDROID_NDK_HOME", "").strip() or "/opt/android-ndk") / "toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang")
 
 sys.path.insert(0, str(HMOS_BASE / "w49-t4-net-loc-enf-20261128/tools"))
 import build_vendor_boot_v21_r5 as vb_mod  # noqa: E402
