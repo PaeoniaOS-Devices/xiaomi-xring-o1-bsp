@@ -60,7 +60,7 @@
 CI 范围：自动校验仓库卫生、脚本语法与 `bench-suite` 宿主机 C11 单元测试；依赖外部 OHOS/NDK 工具链的子系统 ARM64 交叉编译、刷写与真机硬件验收在 CI 外执行。
 
 ```bash
-python3 scripts/check_hygiene.py
+make hygiene
 make check
 ```
 

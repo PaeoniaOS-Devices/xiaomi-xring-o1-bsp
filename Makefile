@@ -18,7 +18,19 @@ BENCH_SRCS := \
 all: host-tests
 
 hygiene:
-	python3 scripts/check_hygiene.py
+	@GATE=""; \
+	if [ -n "$$PAEONIA_ORG_GITHUB_DIR" ] && [ -f "$$PAEONIA_ORG_GITHUB_DIR/scripts/hygiene_gate.py" ]; then \
+		GATE="$$PAEONIA_ORG_GITHUB_DIR/scripts/hygiene_gate.py"; \
+	elif [ -f "../../PaeoniaOS/.github/scripts/hygiene_gate.py" ]; then \
+		GATE="../../PaeoniaOS/.github/scripts/hygiene_gate.py"; \
+	elif [ -f "../.github/scripts/hygiene_gate.py" ]; then \
+		GATE="../.github/scripts/hygiene_gate.py"; \
+	else \
+		echo "error: PaeoniaOS/.github/scripts/hygiene_gate.py not found." >&2; \
+		echo "hint: clone https://github.com/PaeoniaOS/.github and set PAEONIA_ORG_GITHUB_DIR=<dir>." >&2; \
+		exit 1; \
+	fi; \
+	PYTHONDONTWRITEBYTECODE=1 python3 -O -B "$$GATE" --root . --profile default
 
 host-tests:
 	mkdir -p $(BUILD_DIR)
