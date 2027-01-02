@@ -8,11 +8,11 @@
 ## 2. Directory Ownership & Key Symbols
 - `common/`: 12 subsystems (`display-vdi`, `gpu-hdr-opencl`, `vpu-bridge`, `npu-bridge`, `ril-bridge`, `camera-daemon`, `power-typec`, `peripherals`, `audio-bt-dac`, `security-fingerprint`, `perf-standby`, `recovery-platform`).
 - `profiles/xiaomi/dijun/`: `board.conf`, `HARDWARE.md`, `android-container/`, `fs/`, `flasher/` (`flash_mainline_final_r3p5p1.{sh,bat}`).
-- `Makefile` (`hygiene`, `host-tests`, `check`), `scripts/check_hygiene.py`.
+- `Makefile` (`hygiene` thin wrapper delegating to `PaeoniaOS/.github`, `host-tests`, `check`).
 
 ## 3. Clean-Container Verified Commands & CI Boundary
 ```bash
-python3 scripts/check_hygiene.py
+make hygiene
 make CC=gcc check
 ```
 - **CI Verifies**: hygiene, shell/Python syntax checks, and bench-suite host C11 unit tests.

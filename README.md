@@ -60,7 +60,7 @@ External DP Alt-Mode output status: **Partial** (see [hardware status](profiles/
 CI scope: runs hygiene, shell/Python syntax checks, and `bench-suite` host C11 unit tests; subsystem ARM64 cross-builds requiring external OHOS/NDK toolchains, flashing, and on-device hardware validation run outside CI.
 
 ```bash
-python3 scripts/check_hygiene.py
+make hygiene
 make check
 ```
 
